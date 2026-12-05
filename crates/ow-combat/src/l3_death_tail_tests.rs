@@ -2301,3 +2301,332 @@ fn add_hit_location_rejects_unrelated_three_float_struct() {
     }
     assert_eq!(t.vm.space.heap.committed_writes(), before, "zero writes on mismatched HitLocation struct type");
 }
+
+/// Sol r2 P2 (`l3_death_tail.rs:767`): a den's own root `WillowAIDenComponent` (whose `Owner`/`AI` is the den and
+/// whose den points back to it via `AIComponent`) must be allowed to run `ClearState` when the den has no parent above
+/// it, while a pawn component beneath the den, a nested den under a parent den, or a den without a matching component
+/// link must still refuse write-free.
+#[test]
+fn clear_state_allows_dens_own_root_component_and_refuses_pawn_under_den() {
+    let mut t = Toy::new(ParityMode::Off);
+    let obj_k = PropKind::Object { class: t.object };
+    let decl = |names: &mut ow_object::names::NameTable, name: &str, kind: PropKind| {
+        PropertyDecl::new(names.intern(name), kind)
+    };
+    let actor_cls = t
+        .vm
+        .space
+        .classes
+        .define("Test.DenActorBase", Some(t.object), vec![decl(&mut t.vm.space.names, "Owner", obj_k.clone())])
+        .unwrap();
+    let den_cls = t
+        .vm
+        .space
+        .classes
+        .define(
+            "WillowGame.PopulationOpportunityDen",
+            Some(actor_cls),
+            vec![decl(&mut t.vm.space.names, "AIComponent", obj_k.clone())],
+        )
+        .unwrap();
+    let den_comp_cls = t
+        .vm
+        .space
+        .classes
+        .define(
+            "WillowGame.WillowAIDenComponent",
+            Some(t.willow_ai_comp),
+            vec![decl(&mut t.vm.space.names, "Owner", obj_k.clone())],
+        )
+        .unwrap();
+    let mind_cls = t
+        .vm
+        .space
+        .classes
+        .define(
+            "Test.DenMemberMind",
+            Some(actor_cls),
+            vec![decl(&mut t.vm.space.names, "AIComponent", obj_k)],
+        )
+        .unwrap();
+
+    // 1. Den's own root WillowAIDenComponent (den.AIComponent == den_comp, den.Owner == None) -> ALLOWED!
+    let den = t.make(den_cls, "PopDen_Root");
+    let den_comp = t.make(den_comp_cls, "DenComp_Root");
+    let den_aidef = t.make(t.ai_def_cls, "AIDef_DenRoot");
+    t.vm.space.heap.get_mut(den_aidef).unwrap().outer = Some(den_comp);
+    t.set(den_comp, "AIDef", Value::Object(Some(den_aidef)));
+    t.set(den_comp, "Owner", Value::Object(Some(den)));
+    t.set(den_comp, "AI", Value::Interface(Some(den)));
+    t.set(den, "AIComponent", Value::Object(Some(den_comp)));
+    t.call_method(den_comp, "ClearState", vec![]).unwrap();
+    assert_eq!(t.get(den_comp, "AIDef"), Value::Object(None), "den's own root component clears AIDef");
+
+    // 2. Same den root component when the den itself sits under a parent den -> REFUSED write-free!
+    let outer_den = t.make(den_cls, "PopDen_Parent");
+    let den_aidef2 = t.make(t.ai_def_cls, "AIDef_DenNested");
+    t.vm.space.heap.get_mut(den_aidef2).unwrap().outer = Some(den_comp);
+    t.set(den_comp, "AIDef", Value::Object(Some(den_aidef2)));
+    t.set(den, "Owner", Value::Object(Some(outer_den)));
+    let before = t.vm.space.heap.committed_writes();
+    match t.call_method(den_comp, "ClearState", vec![]) {
+        Err(VmError::NotYet(n)) => {
+            assert_eq!(n.missing, Missing::NotRead, "{n}");
+            assert_eq!(n.what.as_ref(), CLEAR_STATE_PARENT_NOT_READ);
+        }
+        other => panic!("expected NotRead when den has parent den above it, got {other:?}"),
+    }
+    assert_eq!(t.vm.space.heap.committed_writes(), before);
+    assert_eq!(t.get(den_comp, "AIDef"), Value::Object(Some(den_aidef2)));
+    t.set(den, "Owner", Value::Object(None));
+
+    // 3. Pawn component beneath the den (den.AIComponent == den_comp != pawn_comp) -> REFUSED write-free!
+    let pawn_comp = t.make(t.willow_ai_comp, "AIComp_Pawn");
+    let pawn_aidef = t.make(t.ai_def_cls, "AIDef_Pawn");
+    t.vm.space.heap.get_mut(pawn_aidef).unwrap().outer = Some(pawn_comp);
+    t.set(pawn_comp, "AIDef", Value::Object(Some(pawn_aidef)));
+    let mind = t.make(mind_cls, "Mind_Pawn");
+    t.set(mind, "AIComponent", Value::Object(Some(pawn_comp)));
+    t.set(mind, "Owner", Value::Object(Some(den)));
+    t.set(pawn_comp, "AI", Value::Interface(Some(mind)));
+    let before = t.vm.space.heap.committed_writes();
+    match t.call_method(pawn_comp, "ClearState", vec![]) {
+        Err(VmError::NotYet(n)) => {
+            assert_eq!(n.missing, Missing::NotRead, "{n}");
+            assert_eq!(n.what.as_ref(), CLEAR_STATE_PARENT_NOT_READ);
+        }
+        other => panic!("expected NotRead for pawn component beneath den, got {other:?}"),
+    }
+    assert_eq!(t.vm.space.heap.committed_writes(), before);
+    assert_eq!(t.get(pawn_comp, "AIDef"), Value::Object(Some(pawn_aidef)));
+
+    // 4. Den with unlinked/null AIComponent -> REFUSED write-free!
+    t.set(den, "AIComponent", Value::Object(None));
+    let before = t.vm.space.heap.committed_writes();
+    match t.call_method(den_comp, "ClearState", vec![]) {
+        Err(VmError::NotYet(n)) => {
+            assert_eq!(n.missing, Missing::NotRead, "{n}");
+            assert_eq!(n.what.as_ref(), CLEAR_STATE_PARENT_NOT_READ);
+        }
+        other => panic!("expected NotRead when den.AIComponent is None, got {other:?}"),
+    }
+    assert_eq!(t.vm.space.heap.committed_writes(), before);
+}
+
+/// Sol r2 P2 (`l3_death_tail.rs:712, 797`): a skipped `Owner` tag on a resident ancestor leaves a null slot that must
+/// NOT trick `ClearState` into thinking the parent chain ended; it must refuse with typed `NotRead` and zero writes.
+#[test]
+fn clear_state_refuses_skipped_owner_tag_with_zero_writes() {
+    use ow_package::testkit::ints;
+
+    let dir = std::env::temp_dir().join(format!(
+        "ow-combat-l3-skipped-owner-{}-{}",
+        std::process::id(),
+        NEXT_PKG.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let gbx = {
+        let mut t = ScriptToy::with_imports(&["Class", "ScriptStruct", "ObjectProperty", "ArrayProperty", "StructProperty"]);
+        let obj = t.class("Object", 0);
+        let tree_st = {
+            let mut e = ow_package::testkit::Export::new(t.import("ScriptStruct"), "AITreeData", vec![0u8; 16]);
+            e.outer = obj;
+            t.p.add_export_with(e)
+        };
+        t.prop("Object", tree_st, "Resource", 0, obj);
+        let ai_def = t.class("AIDefinition", obj);
+        ow_package::testkit::reflect::toy_array_of(&mut t, ai_def, "NodeList", "Struct", tree_st);
+        let ai_comp = t.class("AIComponent", obj);
+        t.prop("Object", ai_comp, "AIDef", 0, ai_def);
+        t.prop("Object", ai_comp, "AI", 0, obj);
+        let mind = t.class("OwnedMind", obj);
+        t.prop("Object", mind, "Owner", 0, obj);
+        t.build()
+    };
+    let data = {
+        let mut t = ScriptToy::with_imports(&["Class"]);
+        let pkg = t.p.add_import("Core", "Package", 0, "GearboxFramework");
+        let mind_imp = t.p.add_import("Core", "Class", pkg, "OwnedMind");
+        // Tag Owner with a malformed 1-byte ObjectProperty payload so DefStore skips it and leaves None in the slot.
+        let mut body = ints(&[0]);
+        body.extend(t.p.tag("Owner", "ObjectProperty", &[0x01]));
+        body.extend_from_slice(&t.none);
+        t.p.add_export(mind_imp, "Mind_SkippedOwner", body);
+        t.build()
+    };
+    let defs = DefStore::from_synthetic(
+        &dir,
+        &[("GearboxFramework.upk", gbx.as_slice()), ("GD_SkippedOwner.upk", data.as_slice())],
+        IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+    )
+    .unwrap();
+    let mut vm = Vm::new(
+        ObjectSpace::new(),
+        defs,
+        Rc::new(AttributeSystem::new_empty()),
+        ParityMode::Off,
+    );
+    let ai_comp_cls = vm.find_class("GearboxFramework.AIComponent").unwrap();
+    let ai_def_cls = vm.find_class("GearboxFramework.AIDefinition").unwrap();
+    let mind_cls = vm.find_class("GearboxFramework.OwnedMind").unwrap();
+    let f_clear = vm
+        .declare_function(
+            FunctionDecl::native(ObjectPath::parse(AI_CLEAR_STATE).unwrap(), AI_CLEAR_STATE).with_owner(ai_comp_cls),
+        )
+        .unwrap();
+    vm.register_native_for(f_clear, Rc::new(ai_clear_state)).unwrap();
+
+    let mind = vm
+        .defs
+        .find(&mut vm.space, &ObjectPath::parse("GD_SkippedOwner.Mind_SkippedOwner").unwrap())
+        .unwrap()
+        .unwrap();
+    let p_owner = vm.space.prop(mind_cls, "Owner").unwrap();
+    assert!(vm.defs.is_skipped_or_inherited(&vm.space, mind, p_owner), "fixture must mark Mind.Owner as skipped");
+    assert_eq!(vm.space.read(mind, PropAddr::scalar(p_owner)).unwrap(), &Value::Object(None));
+
+    let comp = vm.instantiate(ai_comp_cls, "Comp_SkippedOwner").unwrap();
+    let aidef = vm.instantiate(ai_def_cls, "AIDef_Private").unwrap();
+    vm.space.heap.get_mut(aidef).unwrap().outer = Some(comp);
+    let p_ad = vm.space.prop(ai_comp_cls, "AIDef").unwrap();
+    let p_ai = vm.space.prop(ai_comp_cls, "AI").unwrap();
+    vm.space.write(comp, PropAddr::scalar(p_ad), Value::Object(Some(aidef))).unwrap();
+    vm.space.write(comp, PropAddr::scalar(p_ai), Value::Object(Some(mind))).unwrap();
+
+    let before = vm.space.heap.committed_writes();
+    match vm.call(f_clear, Some(comp), vec![]) {
+        Err(VmError::NotYet(n)) => {
+            assert_eq!(n.missing, Missing::NotRead, "{n}");
+            assert!(n.what.contains("Owner was skipped"), "{n}");
+        }
+        other => panic!("expected NotRead on skipped Owner tag, got {other:?}"),
+    }
+    assert_eq!(vm.space.heap.committed_writes(), before, "zero writes when Owner tag was skipped");
+    assert_eq!(vm.space.read(comp, PropAddr::scalar(p_ad)).unwrap(), &Value::Object(Some(aidef)));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Sol r2 P2 (`l3_death_tail.rs:946`, `ow-defs/src/store.rs`): when an archetype skipped `NodeList` and a child `AIDef`
+/// export omits `NodeList`, `ClearState` must refuse with typed `NotRead` and zero writes; when another child export
+/// validly overrides `NodeList`, `ClearState` succeeds.
+#[test]
+fn clear_state_refuses_inherited_skipped_aidef_node_list_and_allows_child_override() {
+    use ow_package::testkit::{Export, ints};
+
+    let dir = std::env::temp_dir().join(format!(
+        "ow-combat-l3-inherited-skipped-nodelist-{}-{}",
+        std::process::id(),
+        NEXT_PKG.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let gbx = {
+        let mut t = ScriptToy::with_imports(&["Class", "ScriptStruct", "ObjectProperty", "ArrayProperty", "StructProperty"]);
+        let obj = t.class("Object", 0);
+        let tree_st = {
+            let mut e = Export::new(t.import("ScriptStruct"), "AITreeData", vec![0u8; 16]);
+            e.outer = obj;
+            t.p.add_export_with(e)
+        };
+        t.prop("Object", tree_st, "Resource", 0, obj);
+        let ai_def = t.class("AIDefinition", obj);
+        ow_package::testkit::reflect::toy_array_of(&mut t, ai_def, "NodeList", "Struct", tree_st);
+        let ai_comp = t.class("AIComponent", obj);
+        t.prop("Object", ai_comp, "AIDef", 0, ai_def);
+        t.build()
+    };
+    let data = {
+        let mut t = ScriptToy::with_imports(&["Class"]);
+        let pkg = t.p.add_import("Core", "Package", 0, "GearboxFramework");
+        let ai_def_imp = t.p.add_import("Core", "Class", pkg, "AIDefinition");
+
+        // Archetype export with skipped NodeList.
+        let mut arch_body = ints(&[0]);
+        arch_body.extend(t.p.tag("NodeList", "ArrayProperty", &[0x01]));
+        arch_body.extend_from_slice(&t.none);
+        let arch = t.p.add_export(ai_def_imp, "AIDef_ArchSkipped", arch_body);
+
+        // Child export over archetype that omits NodeList -> inherits skip mark.
+        let mut inh_body = ints(&[0]);
+        inh_body.extend_from_slice(&t.none);
+        let mut child_inh = Export::new(ai_def_imp, "AIDef_ChildInherits", inh_body);
+        child_inh.archetype = arch;
+        t.p.add_export_with(child_inh);
+
+        // Child export over archetype that overrides NodeList with a valid empty array -> clears inherited skip mark.
+        let mut ovr_body = ints(&[0]);
+        ovr_body.extend(t.p.array_tag("NodeList", 0, &[]));
+        ovr_body.extend_from_slice(&t.none);
+        let mut child_ovr = Export::new(ai_def_imp, "AIDef_ChildOverrides", ovr_body);
+        child_ovr.archetype = arch;
+        t.p.add_export_with(child_ovr);
+
+        t.build()
+    };
+    let defs = DefStore::from_synthetic(
+        &dir,
+        &[("GearboxFramework.upk", gbx.as_slice()), ("GD_InheritedSkipAI.upk", data.as_slice())],
+        IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+    )
+    .unwrap();
+    let mut vm = Vm::new(
+        ObjectSpace::new(),
+        defs,
+        Rc::new(AttributeSystem::new_empty()),
+        ParityMode::Off,
+    );
+    let ai_comp_cls = vm.find_class("GearboxFramework.AIComponent").unwrap();
+    let ai_def_cls = vm.find_class("GearboxFramework.AIDefinition").unwrap();
+    let f_clear = vm
+        .declare_function(
+            FunctionDecl::native(ObjectPath::parse(AI_CLEAR_STATE).unwrap(), AI_CLEAR_STATE).with_owner(ai_comp_cls),
+        )
+        .unwrap();
+    vm.register_native_for(f_clear, Rc::new(ai_clear_state)).unwrap();
+
+    let p_nodes = vm.space.prop(ai_def_cls, "NodeList").unwrap();
+    let p_ad = vm.space.prop(ai_comp_cls, "AIDef").unwrap();
+
+    let child_inh = vm
+        .defs
+        .find(&mut vm.space, &ObjectPath::parse("GD_InheritedSkipAI.AIDef_ChildInherits").unwrap())
+        .unwrap()
+        .unwrap();
+    assert!(!vm.defs.is_skipped(&vm.space, child_inh, p_nodes), "child export itself did not tag NodeList");
+    assert!(
+        vm.defs.is_skipped_or_inherited(&vm.space, child_inh, p_nodes),
+        "child must inherit skipped NodeList from archetype"
+    );
+
+    let comp = vm.instantiate(ai_comp_cls, "Comp_InheritedSkip").unwrap();
+    vm.space.write(comp, PropAddr::scalar(p_ad), Value::Object(Some(child_inh))).unwrap();
+    let before = vm.space.heap.committed_writes();
+    match vm.call(f_clear, Some(comp), vec![]) {
+        Err(VmError::NotYet(n)) => {
+            assert_eq!(n.missing, Missing::NotRead, "{n}");
+            assert!(n.what.contains("AIDef.NodeList was skipped"), "{n}");
+        }
+        other => panic!("expected NotRead on inherited skipped AIDef.NodeList, got {other:?}"),
+    }
+    assert_eq!(vm.space.heap.committed_writes(), before, "zero writes on inherited skipped AIDef.NodeList");
+    assert_eq!(vm.space.read(comp, PropAddr::scalar(p_ad)).unwrap(), &Value::Object(Some(child_inh)));
+
+    // Child that validly overrides NodeList with an empty array succeeds and clears AIDef.
+    let child_ovr = vm
+        .defs
+        .find(&mut vm.space, &ObjectPath::parse("GD_InheritedSkipAI.AIDef_ChildOverrides").unwrap())
+        .unwrap()
+        .unwrap();
+    assert!(
+        !vm.defs.is_skipped_or_inherited(&vm.space, child_ovr, p_nodes),
+        "valid child override clears inherited skip mark"
+    );
+    vm.space.write(comp, PropAddr::scalar(p_ad), Value::Object(Some(child_ovr))).unwrap();
+    vm.call(f_clear, Some(comp), vec![]).unwrap();
+    assert_eq!(vm.space.read(comp, PropAddr::scalar(p_ad)).unwrap(), &Value::Object(None));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

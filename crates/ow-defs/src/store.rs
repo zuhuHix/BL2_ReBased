@@ -496,6 +496,10 @@ struct Handles {
     /// Loaded definition -> the declared top-level properties its load skipped (`DecodeState::skipped`, keyed by the
     /// handle the load moved into; [`DefStore::is_skipped`]).
     skipped: FixedHashMap<ObjRef, Vec<PropId>>,
+    /// Loaded definition -> the declared top-level properties inherited from a skipped decode on an archetype or class
+    /// default object (`ParityMode::Off` only; [`DefStore::is_skipped_or_inherited`]). Cleared for a property when the
+    /// export (or an intermediate archetype) validly decodes a whole-slot tag for that property.
+    inherited_skipped: FixedHashMap<ObjRef, Vec<PropId>>,
     /// The export paths of every candidate file a holder lookup read, or why it could not be read: read once, and no
     /// package kept for it (only a holder's file is loaded into the package store).
     files: FixedHashMap<PathBuf, Result<Rc<FileIndex>, PackageError>>,
@@ -602,6 +606,7 @@ impl Handles {
         self.by_target.retain(|_, o| live(o));
         self.entries.retain(|o, _| live(o));
         self.skipped.retain(|o, _| live(o));
+        self.inherited_skipped.retain(|o, _| live(o));
     }
 }
 
@@ -1044,6 +1049,18 @@ impl Loader<'_, '_> {
         for entry in self.cx.state.skipped.iter_mut().filter(|e| e.0 == made) {
             entry.0 = o;
         }
+        let moved_inherited = self.linker.handles.borrow_mut().inherited_skipped.remove(&made);
+        if let Some(inherited) = moved_inherited
+            && !inherited.is_empty()
+        {
+            let mut handles = self.linker.handles.borrow_mut();
+            let dst = handles.inherited_skipped.entry(o).or_default();
+            for prop in inherited {
+                if !dst.contains(&prop) {
+                    dst.push(prop);
+                }
+            }
+        }
         let class = built.class;
         {
             let object = self.cx.space.heap.get_mut(o)?;
@@ -1183,6 +1200,55 @@ impl Loader<'_, '_> {
         }
     }
 
+    /// Declared top-level properties skipped when `obj` (such as a class default object) was decoded, checking both
+    /// the store's drained map and the current call's `DecodeState::skipped`.
+    fn skipped_of(&self, obj: ObjRef) -> Vec<PropId> {
+        let mut out = self
+            .linker
+            .handles
+            .borrow()
+            .skipped
+            .get(&obj)
+            .cloned()
+            .unwrap_or_default();
+        for &(o, prop) in &self.cx.state.skipped {
+            if o == obj && !out.contains(&prop) {
+                out.push(prop);
+            }
+        }
+        out
+    }
+
+    /// Removes `decoded_whole` entries for `obj` from `DecodeState` and strips them from `inherited`.
+    fn strip_decoded_whole(&mut self, obj: ObjRef, inherited: &mut Vec<PropId>) {
+        let mut decoded = Vec::new();
+        self.cx.state.decoded_whole.retain(|&(o, prop)| {
+            if o == obj {
+                decoded.push(prop);
+                false
+            } else {
+                true
+            }
+        });
+        if !decoded.is_empty() {
+            inherited.retain(|prop| !decoded.contains(prop));
+        }
+    }
+
+    /// Records `inherited` skipped properties against `obj` in `Handles::inherited_skipped`.
+    fn record_inherited_skipped(&self, obj: ObjRef, inherited: Vec<PropId>) {
+        if inherited.is_empty() {
+            return;
+        }
+        let mut handles = self.linker.handles.borrow_mut();
+        let dst = handles.inherited_skipped.entry(obj).or_default();
+        for prop in inherited {
+            if !dst.contains(&prop) {
+                dst.push(prop);
+            }
+        }
+    }
+
     /// A new object made from export `index` of `package`, and where its tags ended (from the payload start): the
     /// decoder's `cdo::instantiate_export` (class defaults, then the export's tags from `prefix`) in
     /// `ParityMode::Reference` and for an export with no archetype to apply; otherwise, in `ParityMode::Off`, the
@@ -1193,31 +1259,47 @@ impl Loader<'_, '_> {
         index: i32,
         prefix: PropertyPrefix,
     ) -> Result<(ObjRef, usize), DefError> {
-        let base = if self.cx.mode == ParityMode::Reference {
-            None
-        } else {
-            self.archetype_slots(package, index, &mut Vec::new())?
-        };
+        if self.cx.mode == ParityMode::Reference {
+            let made = cdo::instantiate_export(self.cx, package, index, prefix)?;
+            return Ok((made.object, made.tags_end));
+        }
+        let base = self.archetype_slots(package, index, &mut Vec::new())?;
         match base {
             None => {
                 let made = cdo::instantiate_export(self.cx, package, index, prefix)?;
+                let pkg = self.cx.store.shared(package);
+                let entry_class = pkg.object(index).map_err(package_error)?.class;
+                let mut inherited = match self.cx.code.class_at(self.cx.store, package, entry_class)? {
+                    Some(class) => {
+                        let defaults = cdo::class_default(self.cx, class)?;
+                        self.skipped_of(defaults)
+                    }
+                    None => Vec::new(),
+                };
+                self.strip_decoded_whole(made.object, &mut inherited);
+                self.record_inherited_skipped(made.object, inherited);
                 Ok((made.object, made.tags_end))
             }
-            Some(base) => self.build_over(package, index, prefix, base),
+            Some((base_slots, base_skipped)) => {
+                let (made, tags_end, inherited) =
+                    self.build_over(package, index, prefix, base_slots, base_skipped)?;
+                self.record_inherited_skipped(made, inherited);
+                Ok((made, tags_end))
+            }
         }
     }
 
-    /// `ParityMode::Off`: the slots of export `index` of `package`'s archetype, with that archetype's own archetype
-    /// applied first, and so on; `None` where the class default object is the base (no archetype, or the class
-    /// default object of the export's own class). `chain` holds the archetypes already followed, for the cycle guard
-    /// and the depth budget. Every other archetype that cannot be followed is a `NotYet`, never class defaults
-    /// instead.
+    /// `ParityMode::Off`: the slots and effective skipped properties of export `index` of `package`'s archetype, with
+    /// that archetype's own archetype applied first, and so on; `None` where the class default object is the base (no
+    /// archetype, or the class default object of the export's own class). `chain` holds the archetypes already followed,
+    /// for the cycle guard and the depth budget. Every other archetype that cannot be followed is a `NotYet`, never
+    /// class defaults instead.
     fn archetype_slots(
         &mut self,
         package: PackageId,
         index: i32,
         chain: &mut Vec<(PackageId, i32)>,
-    ) -> Result<Option<Vec<Value>>, DefError> {
+    ) -> Result<Option<(Vec<Value>, Vec<PropId>)>, DefError> {
         let pkg = self.cx.store.shared(package);
         let entry = pkg.object(index).map_err(package_error)?.clone();
         if entry.archetype == 0 {
@@ -1269,33 +1351,52 @@ impl Loader<'_, '_> {
                 return Ok(None);
             }
             let defaults = cdo::class_default(self.cx, arch_class)?;
-            return Ok(Some(self.cx.space.heap.get(defaults)?.slots.clone()));
+            let slots = self.cx.space.heap.get(defaults)?.slots.clone();
+            let skipped = self.skipped_of(defaults);
+            return Ok(Some((slots, skipped)));
         }
         let prefix = self.derive_prefix(target.0, target.1, &path)?;
-        let base = match self.archetype_slots(target.0, target.1, chain)? {
+        let (base_slots, base_skipped) = match self.archetype_slots(target.0, target.1, chain)? {
             Some(base) => base,
             None => {
                 let defaults = cdo::class_default(self.cx, arch_class)?;
-                self.cx.space.heap.get(defaults)?.slots.clone()
+                (
+                    self.cx.space.heap.get(defaults)?.slots.clone(),
+                    self.skipped_of(defaults),
+                )
             }
         };
-        let (made, _) = self.build_over(target.0, target.1, prefix, base)?;
+        let (made, _, mut effective_skipped) =
+            self.build_over(target.0, target.1, prefix, base_slots, base_skipped)?;
         let slots = self.cx.space.free_newest(made)?.slots;
-        Ok(Some(slots))
+        self.cx.state.skipped.retain(|&(o, prop)| {
+            if o == made {
+                if !effective_skipped.contains(&prop) {
+                    effective_skipped.push(prop);
+                }
+                false
+            } else {
+                true
+            }
+        });
+        Ok(Some((slots, effective_skipped)))
     }
 
     /// A new object of export `index`'s class: its class default object's slots, `base` over the first of them (an
-    /// archetype's slots, of the class or a class it derives from), then the export's tags from `prefix`.
+    /// archetype's slots, of the class or a class it derives from), then the export's tags from `prefix`. Also returns
+    /// the inherited skipped properties that were not overwritten by a non-skipped whole-slot tag on this export.
     fn build_over(
         &mut self,
         package: PackageId,
         index: i32,
         prefix: PropertyPrefix,
         base: Vec<Value>,
-    ) -> Result<(ObjRef, usize), DefError> {
+        mut base_skipped: Vec<PropId>,
+    ) -> Result<(ObjRef, usize, Vec<PropId>), DefError> {
         let pkg = self.cx.store.shared(package);
         let entry = pkg.object(index).map_err(package_error)?.clone();
-        let made = self.cx.load(|cx| {
+        let base_len = base.len();
+        let (object, tags_end, id, defaults) = self.cx.load(|cx| {
             let class = cx
                 .code
                 .class_at(cx.store, package, entry.class)?
@@ -1320,7 +1421,7 @@ impl Loader<'_, '_> {
                     .alloc(id, &entry.name, None, Origin::Export { package, index })?;
             cx.space.heap.get_mut(object)?.slots = slots;
             match cx.apply_tags(object, class, package, index, prefix.bytes()) {
-                Ok(end) => Ok((object, end)),
+                Ok(end) => Ok((object, end, id, defaults)),
                 Err(error) => {
                     // Nothing refers to the new object yet; freeing it only gives its slot back.
                     let _ = cx.space.free(object);
@@ -1328,7 +1429,21 @@ impl Loader<'_, '_> {
                 }
             }
         })?;
-        Ok(made)
+        // Tail slots beyond `base_len` came from `defaults`, not `base`.
+        for prop in self.skipped_of(defaults) {
+            if !base_skipped.contains(&prop)
+                && self
+                    .cx
+                    .space
+                    .classes
+                    .resolve(id, PropAddr::scalar(prop))
+                    .is_ok_and(|slot| slot >= base_len)
+            {
+                base_skipped.push(prop);
+            }
+        }
+        self.strip_decoded_whole(object, &mut base_skipped);
+        Ok((object, tags_end, base_skipped))
     }
 
     /// Whether the export chain of outers from `outer` (an export reference of `package`) reaches a class default
@@ -1784,6 +1899,7 @@ impl DefStore {
         };
         // The skips of this call's loads, by live object (an object a discarded or failed load freed is dropped).
         let skipped = std::mem::take(&mut state.skipped);
+        state.decoded_whole.clear();
         let mut handles = handles.borrow_mut();
         for (o, prop) in skipped {
             if w.heap.contains(o) {
@@ -1793,6 +1909,7 @@ impl DefStore {
                 }
             }
         }
+        handles.inherited_skipped.retain(|o, _| w.heap.contains(*o));
         out
     }
 
@@ -1922,9 +2039,26 @@ impl DefStore {
     /// a property that decoded (empty included), one the export does not tag, and any object the store did not load.
     /// Read only. Fields skipped inside a struct and undeclared tags are not tracked. The mark describes the slot **as
     /// loaded**: it is never cleared, and a later write to the slot (by script or a native) is not tracked (review r1
-    /// of #737). An export built over a non-default archetype does not inherit the archetype's marks.
+    /// of #737). An export built over a non-default archetype does not inherit the archetype's marks here (see
+    /// [`DefStore::is_skipped_or_inherited`]).
     pub fn is_skipped(&self, w: &ObjectSpace, obj: ObjRef, prop: PropId) -> bool {
         w.heap.contains(obj) && self.handles.borrow().skipped.get(&obj).is_some_and(|props| props.contains(&prop))
+    }
+
+    /// Whether `obj`'s slot for declared top-level property `prop` is tainted by a skipped decode: either loading `obj`
+    /// itself skipped `prop` ([`DefStore::is_skipped`]), or (in [`ParityMode::Off`]) `obj` inherited the slot from an
+    /// archetype or class default object that skipped `prop` without an intervening non-skipped whole-slot tag
+    /// overriding it. Read only; matches [`DefStore::is_skipped`] in [`ParityMode::Reference`].
+    pub fn is_skipped_or_inherited(&self, w: &ObjectSpace, obj: ObjRef, prop: PropId) -> bool {
+        if !w.heap.contains(obj) {
+            return false;
+        }
+        let handles = self.handles.borrow();
+        handles.skipped.get(&obj).is_some_and(|props| props.contains(&prop))
+            || handles
+                .inherited_skipped
+                .get(&obj)
+                .is_some_and(|props| props.contains(&prop))
     }
 
     /// Whether `obj` is a handle whose load already failed: [`DefStore::ensure_loaded`] returns that error again and

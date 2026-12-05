@@ -432,6 +432,10 @@ pub struct DecodeState {
     /// IMPL-AIMOFFSET-PROFILES). Undeclared tags (`dropped`) and fields skipped inside a struct are not listed. The
     /// definition store drains it per load (`ow_defs::DefStore::is_skipped`).
     pub skipped: Vec<(ObjRef, PropId)>,
+    /// In `ParityMode::Off`, declared top-level whole-slot properties (scalar or dynamic array) that
+    /// [`ValueCx::apply_tags`] decoded without skipping, so `ow_defs` can tell when a child export overrode an
+    /// inherited skipped property (`ow_defs::DefStore::is_skipped_or_inherited`). Drained per load by `ow_defs`.
+    pub decoded_whole: Vec<(ObjRef, PropId)>,
     /// The engine-native classes defined for stand-ins, by path, in order ([`ValueCx::resource`]).
     pub native_classes: Vec<String>,
     /// How many [`ReferenceResolver`] calls are under way ([`MAX_RESOLVE_DEPTH`]).
@@ -475,6 +479,7 @@ impl Default for DecodeState {
             log: Vec::new(),
             dropped: Vec::new(),
             skipped: Vec::new(),
+            decoded_whole: Vec::new(),
             native_classes: Vec::new(),
             resolve_depth: 0,
             resolve_budget: MAX_RESOLVES_PER_LOAD,
@@ -837,6 +842,7 @@ impl<'a> ValueCx<'a> {
                 .names
                 .find(&h.name)
                 .and_then(|n| self.space.classes.prop(class_id, n));
+            let mut whole_slot = false;
             let outcome = match prop {
                 Some(prop) => {
                     let decl = self
@@ -845,6 +851,7 @@ impl<'a> ValueCx<'a> {
                         .decl(prop)
                         .cloned()
                         .ok_or(LayoutError::NotAProperty(prop))?;
+                    whole_slot = decl.array_dim <= 1 || matches!(decl.kind, PropKind::Array(_));
                     self.value(&mut r, &pkg, package, &h, &decl, stream)
                         .and_then(|v| {
                             if r.pos() == end {
@@ -888,6 +895,11 @@ impl<'a> ValueCx<'a> {
                 if let Some(prop) = prop {
                     self.state.skipped.push((object, prop));
                 }
+            } else if self.mode == ParityMode::Off
+                && let Some(prop) = prop
+                && whole_slot
+            {
+                self.state.decoded_whole.push((object, prop));
             }
         }
         Ok(r.pos() - offset)

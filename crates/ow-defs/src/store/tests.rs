@@ -504,6 +504,81 @@ fn a_skipped_property_is_marked_and_a_decoded_or_absent_one_is_not() {
     }
 }
 
+/// Archetype/default inheritance of skipped properties (`DefStore::is_skipped_or_inherited`):
+/// - In `ParityMode::Off`, a child built over an archetype whose property was skipped inherits the skip mark in
+///   `is_skipped_or_inherited` (while `is_skipped` stays false for the child's own export), across multiple archetype
+///   hops, and a child that validly decodes a whole-slot tag clears the inherited mark for itself and its descendants.
+/// - In `ParityMode::Reference`, `is_skipped_or_inherited` matches `is_skipped` (no archetype inheritance).
+#[test]
+fn inherited_skipped_tracks_archetype_chain_and_clears_on_whole_slot_override() {
+    use ow_package::testkit::Export;
+
+    let files = {
+        let mut p = PackageBuilder::new_empty();
+        let (thing, _, _, _, _) = class_imports(&mut p);
+        let none = p.none();
+
+        let mut arch_body = ints(&[0]);
+        arch_body.extend(p.tag("ClipSize", "IntProperty", &ints(&[1, 2]))); // skipped (8 bytes for IntProperty)
+        arch_body.extend(p.array_tag("List", 0, &[]));
+        arch_body.extend_from_slice(&none);
+        let arch = p.add_export(thing, "Arch_Skipped", arch_body);
+
+        let mut child_inh_body = ints(&[0]);
+        child_inh_body.extend_from_slice(&none);
+        let mut child_inh = Export::new(thing, "Child_Inherits", child_inh_body);
+        child_inh.archetype = arch;
+        let child_inh_idx = p.add_export_with(child_inh);
+
+        let mut grand_inh_body = ints(&[0]);
+        grand_inh_body.extend_from_slice(&none);
+        let mut grand_inh = Export::new(thing, "GrandChild_Inherits", grand_inh_body);
+        grand_inh.archetype = child_inh_idx;
+        p.add_export_with(grand_inh);
+
+        let mut child_ovr_body = ints(&[0]);
+        child_ovr_body.extend(p.int_tag("ClipSize", 42));
+        child_ovr_body.extend_from_slice(&none);
+        let mut child_ovr = Export::new(thing, "Child_Overrides", child_ovr_body);
+        child_ovr.archetype = arch;
+        let child_ovr_idx = p.add_export_with(child_ovr);
+
+        let mut grand_ovr_body = ints(&[0]);
+        grand_ovr_body.extend_from_slice(&none);
+        let mut grand_ovr = Export::new(thing, "GrandChild_AfterOverride", grand_ovr_body);
+        grand_ovr.archetype = child_ovr_idx;
+        p.add_export_with(grand_ovr);
+
+        vec![("GD_SkipArch.upk", p.build())]
+    };
+
+    for mode in [ParityMode::Off, ParityMode::Reference] {
+        let mut t = World::with_extra("skiparch", IdentityPolicy::FirstInScanOrder, mode, files.clone());
+        let (clip, list) = (t.key("ClipSize"), t.key("List"));
+
+        let child_inh = t.get("GD_SkipArch.Child_Inherits");
+        let grand_inh = t.get("GD_SkipArch.GrandChild_Inherits");
+        let child_ovr = t.get("GD_SkipArch.Child_Overrides");
+        let grand_ovr = t.get("GD_SkipArch.GrandChild_AfterOverride");
+
+        assert!(!t.defs.is_skipped(&t.w, child_inh, clip), "{mode:?}: own export did not skip ClipSize");
+        assert!(!t.defs.is_skipped(&t.w, grand_inh, clip), "{mode:?}: own export did not skip ClipSize");
+
+        if mode == ParityMode::Off {
+            assert!(t.defs.is_skipped_or_inherited(&t.w, child_inh, clip), "Off: inherits archetype skip");
+            assert!(!t.defs.is_skipped_or_inherited(&t.w, child_inh, list), "Off: decoded archetype prop not skipped");
+            assert!(t.defs.is_skipped_or_inherited(&t.w, grand_inh, clip), "Off: multi-hop archetype skip");
+            assert!(!t.defs.is_skipped_or_inherited(&t.w, child_ovr, clip), "Off: child override clears inherited skip");
+            assert_eq!(t.read(child_ovr, "ClipSize"), Value::Int(42));
+            assert!(!t.defs.is_skipped_or_inherited(&t.w, grand_ovr, clip), "Off: descendant of override is clean");
+            assert_eq!(t.read(grand_ovr, "ClipSize"), Value::Int(42));
+        } else {
+            assert!(!t.defs.is_skipped_or_inherited(&t.w, child_inh, clip), "Reference: no archetype skip inheritance");
+            assert!(!t.defs.is_skipped_or_inherited(&t.w, grand_inh, clip), "Reference: no archetype skip inheritance");
+        }
+    }
+}
+
 #[test]
 fn candidate_lists_are_the_store_s_and_a_prefetched_holder_is_adopted_once() {
     // Lane FIX-SCENE-LOAD: the cached candidate lists are the package store's own, whatever the case or form of the

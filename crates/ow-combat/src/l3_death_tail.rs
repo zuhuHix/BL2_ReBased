@@ -703,16 +703,30 @@ fn current_state_is_set(v: &Value) -> bool {
 
 fn read_opt_bool_if_declared(vm: &Vm, obj: ObjRef, name: &str, what: &str) -> Result<bool, VmError> {
     let class = vm.space.heap.get(obj)?.class;
-    if vm.space.prop(class, name).is_none() {
+    let Some(prop) = vm.space.prop(class, name) else {
         return Ok(false);
+    };
+    if vm.defs.is_skipped_or_inherited(&vm.space, obj, prop) {
+        return Err(NotYet::not_read(
+            format!("{what}: {name} was skipped when decoded"),
+            RECORD_AI_CLEAR_STATE,
+        )
+        .into());
     }
     Ok(read_bool(vm, obj, name, what)?.1)
 }
 
 fn read_opt_obj_if_declared(vm: &Vm, obj: ObjRef, name: &str, what: &str) -> Result<Option<ObjRef>, VmError> {
     let class = vm.space.heap.get(obj)?.class;
-    if vm.space.prop(class, name).is_none() {
+    let Some(prop) = vm.space.prop(class, name) else {
         return Ok(None);
+    };
+    if vm.defs.is_skipped_or_inherited(&vm.space, obj, prop) {
+        return Err(NotYet::not_read(
+            format!("{what}: {name} was skipped when decoded"),
+            RECORD_AI_CLEAR_STATE,
+        )
+        .into());
     }
     Ok(read_obj_or_iface(vm, obj, name, what)?.1)
 }
@@ -739,8 +753,9 @@ fn is_den_class(vm: &Vm, obj: ObjRef) -> Result<bool, VmError> {
 }
 
 /// Walks an `Owner` chain starting from `start` (cycle-guarded and bounded), checking residency load-free and
-/// returning `Ok(true)` if any ancestor is a parent `AIComponent`, a Den actor, owns a distinct `AIComponent`, or
-/// holds `MyDen` / `SpawnParent` / `ParentComponent` / `MyBlackboard` / `ParentDenAI`.
+/// returning `Ok(true)` if any ancestor is a parent `AIComponent`, owns a distinct `AIComponent`, is a Den actor whose
+/// component link does not point to `me` itself (so a den's own root component is allowed unless the den has a parent
+/// above it), or holds `MyDen` / `SpawnParent` / `ParentComponent` / `MyBlackboard` / `ParentDenAI`.
 fn walk_owner_chain_for_parent(
     vm: &Vm,
     start: ObjRef,
@@ -764,14 +779,16 @@ fn walk_owner_chain_for_parent(
             )
             .into());
         }
-        if is_a_loaded(vm, cur, "GearboxFramework.AIComponent")? || is_den_class(vm, cur)? {
+        if is_a_loaded(vm, cur, "GearboxFramework.AIComponent")? {
             return Ok(true);
         }
-        let check_distinct_comp = !(start_is_bound_ai && hops == 1);
+        let is_den = is_den_class(vm, cur)?;
+        let check_distinct_comp = is_den || !(start_is_bound_ai && hops == 1);
         let cur_class = vm.space.heap.get(cur)?.class;
-        let has_parent_or_owner = ["MyDen", "SpawnParent", "ParentComponent", "MyBlackboard", "ParentDenAI", "Owner"]
-            .iter()
-            .any(|name| vm.space.prop(cur_class, name).is_some())
+        let has_parent_or_owner = is_den
+            || ["MyDen", "SpawnParent", "ParentComponent", "MyBlackboard", "ParentDenAI", "Owner"]
+                .iter()
+                .any(|name| vm.space.prop(cur_class, name).is_some())
             || (check_distinct_comp
                 && ["AIComponent", "MyAIComponent", "DenAIComponent"]
                     .iter()
@@ -781,16 +798,24 @@ fn walk_owner_chain_for_parent(
         }
         require_resident(vm, cur, "Owner chain ancestor", what, RECORD_AI_CLEAR_STATE)?;
         if check_distinct_comp {
+            let mut den_owns_me = false;
             for comp_prop in ["AIComponent", "MyAIComponent", "DenAIComponent"] {
-                if let Some(comp) = read_opt_obj_if_declared(vm, cur, comp_prop, what)?
-                    && comp != me
-                {
-                    return Ok(true);
+                if let Some(comp) = read_opt_obj_if_declared(vm, cur, comp_prop, what)? {
+                    if comp != me {
+                        return Ok(true);
+                    }
+                    den_owns_me = true;
                 }
+            }
+            if is_den && !den_owns_me {
+                return Ok(true);
             }
         }
         for parent_prop in ["MyDen", "SpawnParent", "ParentComponent", "MyBlackboard", "ParentDenAI"] {
-            if read_opt_obj_if_declared(vm, cur, parent_prop, what)?.is_some() {
+            if let Some(parent) = read_opt_obj_if_declared(vm, cur, parent_prop, what)?
+                && parent != cur
+                && parent != me
+            {
                 return Ok(true);
             }
         }
@@ -808,16 +833,25 @@ fn detect_parent_ai_component(
     this_ai: Option<ObjRef>,
     what: &str,
 ) -> Result<bool, VmError> {
-    for prop_name in ["MyDen", "MyBlackboard", "ParentDenAI", "ParentComponent", "SpawnParent"] {
+    if let Some(my_den) = read_opt_obj_if_declared(vm, me, "MyDen", what)?
+        && (!is_den_class(vm, my_den)? || walk_owner_chain_for_parent(vm, my_den, me, false, what)?)
+    {
+        return Ok(true);
+    }
+    for prop_name in ["MyBlackboard", "ParentDenAI", "ParentComponent", "SpawnParent"] {
         if read_opt_obj_if_declared(vm, me, prop_name, what)?.is_some() {
             return Ok(true);
         }
     }
     if let Some(outer) = vm.space.heap.get(me)?.outer
         && outer != me
-        && is_a_loaded(vm, outer, "GearboxFramework.AIComponent")?
     {
-        return Ok(true);
+        if is_a_loaded(vm, outer, "GearboxFramework.AIComponent")? {
+            return Ok(true);
+        }
+        if is_den_class(vm, outer)? && walk_owner_chain_for_parent(vm, outer, me, false, what)? {
+            return Ok(true);
+        }
     }
     if let Some(owner) = read_opt_obj_if_declared(vm, me, "Owner", what)?
         && walk_owner_chain_for_parent(vm, owner, me, false, what)?
@@ -851,6 +885,13 @@ fn read_required_leader(
     let Some(prop) = vm.space.prop(class, name) else {
         return Err(NotYet::not_read(format!("{what}: root {name} property cannot be read"), RECORD_AI_CLEAR_STATE).into());
     };
+    if vm.defs.is_skipped_or_inherited(&vm.space, root, prop) {
+        return Err(NotYet::not_read(
+            format!("{what}: root {name} was skipped when decoded"),
+            RECORD_AI_CLEAR_STATE,
+        )
+        .into());
+    }
     let Some(decl) = vm.space.classes.decl(prop) else {
         return Err(NotYet::not_read(format!("{what}: root {name} declaration missing"), RECORD_AI_CLEAR_STATE).into());
     };
@@ -878,20 +919,37 @@ fn ai_clear_state(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     require_resident(c.vm, me, "receiver", WHAT, RECORD_AI_CLEAR_STATE)?;
 
     let class = c.vm.space.heap.get(me)?.class;
-    let this_ai = if c.vm.space.prop(class, "AI").is_some() {
-        read_obj_or_iface(c.vm, me, "AI", WHAT)?.1
-    } else {
-        None
-    };
+    let this_ai = read_opt_obj_if_declared(c.vm, me, "AI", WHAT)?;
     let (p_aidef, aidef_opt) = read_obj(c.vm, me, "AIDef", WHAT)?;
+    if c.vm.defs.is_skipped_or_inherited(&c.vm.space, me, p_aidef) {
+        return Err(NotYet::not_read(
+            format!("{WHAT}: AIDef was skipped when decoded"),
+            RECORD_AI_CLEAR_STATE,
+        )
+        .into());
+    }
     let initialized = read_opt_bool_if_declared(c.vm, me, "bInitialized", WHAT)?;
     let has_current_state = if c.vm.space.prop(class, "CurrentState").is_some() {
         let (prop, _) = scalar_prop(c.vm, me, "CurrentState", WHAT)?;
+        if c.vm.defs.is_skipped_or_inherited(&c.vm.space, me, prop) {
+            return Err(NotYet::not_read(
+                format!("{WHAT}: CurrentState was skipped when decoded"),
+                RECORD_AI_CLEAR_STATE,
+            )
+            .into());
+        }
         current_state_is_set(c.vm.space.read(me, PropAddr::scalar(prop))?)
     } else {
         false
     };
-    let resource_data_empty = if c.vm.space.prop(class, "ResourceData").is_some() {
+    let resource_data_empty = if let Some(prop) = c.vm.space.prop(class, "ResourceData") {
+        if c.vm.defs.is_skipped_or_inherited(&c.vm.space, me, prop) {
+            return Err(NotYet::not_read(
+                format!("{WHAT}: ResourceData was skipped when decoded"),
+                RECORD_AI_CLEAR_STATE,
+            )
+            .into());
+        }
         read_array(c.vm, me, "ResourceData", WHAT)?.is_empty()
     } else {
         true
@@ -943,7 +1001,7 @@ fn ai_clear_state(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
                 )
                 .into());
             };
-            if c.vm.defs.is_skipped(&c.vm.space, aidef, p_nodes) {
+            if c.vm.defs.is_skipped_or_inherited(&c.vm.space, aidef, p_nodes) {
                 return Err(NotYet::not_read(
                     format!("{WHAT}: AIDef.NodeList was skipped when decoded"),
                     RECORD_AI_CLEAR_STATE,

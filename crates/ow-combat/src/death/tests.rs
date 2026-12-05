@@ -405,3 +405,81 @@ fn failed_animation_parent_body_preload_leaves_pawn_unadopted_for_retry() {
     assert!(crate::hit::adopt(&mut vm, pawn, 5, 5).is_err(), "retry after failed preload must still fail");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Sol r2 P3 (`hit.rs:1481`): in `ParityMode::Reference`, `hit::adopt` must preserve the `origin/main` write order
+/// (`Role`, `WorldInfo`, `ExpLevel`, `GameStage` written before checking `AIClass`), while `ParityMode::Off` validates
+/// `AIClass` before writing those fields.
+#[test]
+fn adopt_reference_mode_preserves_pre_aiclass_writes_on_missing_aiclass() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    use ow_attr::AttributeSystem;
+    use ow_defs::identity::IdentityPolicy;
+    use ow_defs::store::DefStore;
+    use ow_object::heap::ObjectSpace;
+    use ow_object::layout::{PropKind, PropertyDecl};
+
+    static NEXT_REF: AtomicU32 = AtomicU32::new(0);
+
+    for mode in [ParityMode::Reference, ParityMode::Off] {
+        let dir = std::env::temp_dir().join(format!(
+            "ow-combat-adopt-ref-order-{mode:?}-{}-{}",
+            std::process::id(),
+            NEXT_REF.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = DefStore::from_synthetic(&dir, &[], IdentityPolicy::FirstInScanOrder, mode).unwrap();
+        let mut vm = Vm::new(ObjectSpace::new(), store, Rc::new(AttributeSystem::new_empty()), mode);
+
+        let obj_cls = vm.space.classes.define("Core.Object", None, vec![]).unwrap();
+        let obj_k = PropKind::Object { class: obj_cls };
+        let decl = |names: &mut ow_object::names::NameTable, name: &str, kind: PropKind| {
+            PropertyDecl::new(names.intern(name), kind)
+        };
+        let wi_cls = vm.space.classes.define("Engine.WorldInfo", Some(obj_cls), vec![]).unwrap();
+        let pawn_cls = vm
+            .space
+            .classes
+            .define(
+                "WillowGame.WillowPawn",
+                Some(obj_cls),
+                vec![
+                    decl(&mut vm.space.names, "MyWillowMind", obj_k.clone()),
+                    decl(&mut vm.space.names, "Role", PropKind::Byte { enum_: None }),
+                    decl(&mut vm.space.names, "WorldInfo", obj_k.clone()),
+                    decl(&mut vm.space.names, "ExpLevel", PropKind::Int),
+                    decl(&mut vm.space.names, "GameStage", PropKind::Int),
+                    decl(&mut vm.space.names, "AIClass", obj_k),
+                ],
+            )
+            .unwrap();
+        let wi = vm.space.alloc(wi_cls, "WI", None, ow_object::heap::Origin::Runtime).unwrap();
+        let pawn = vm.space.alloc(pawn_cls, "Pawn_NoAIClass", None, ow_object::heap::Origin::Runtime).unwrap();
+        vm.add_service(crate::hit::CombatState::default()).unwrap();
+        with_state(&vm, |s| {
+            s.authority = 3;
+            s.world = Some(wi);
+        })
+        .unwrap();
+
+        let err = crate::hit::adopt(&mut vm, pawn, 7, 9).unwrap_err();
+        assert!(format!("{err}").contains("no AI class"), "{mode:?}: {err}");
+
+        let role = crate::hit::access::get(&mut vm, pawn, "Role").unwrap().unwrap();
+        let world_info = crate::hit::access::get(&mut vm, pawn, "WorldInfo").unwrap().unwrap();
+        let exp = crate::hit::access::get(&mut vm, pawn, "ExpLevel").unwrap().unwrap();
+        let stage = crate::hit::access::get(&mut vm, pawn, "GameStage").unwrap().unwrap();
+        if mode == ParityMode::Reference {
+            assert_eq!(role, Value::Byte(3), "Reference: Role written before AIClass check");
+            assert_eq!(world_info, Value::Object(Some(wi)), "Reference: WorldInfo written before AIClass check");
+            assert_eq!(exp, Value::Int(7), "Reference: ExpLevel written before AIClass check");
+            assert_eq!(stage, Value::Int(9), "Reference: GameStage written before AIClass check");
+        } else {
+            assert_eq!(role, Value::Byte(0), "Off: Role untouched when AIClass is missing");
+            assert_eq!(world_info, Value::Object(None), "Off: WorldInfo untouched when AIClass is missing");
+            assert_eq!(exp, Value::Int(0), "Off: ExpLevel untouched when AIClass is missing");
+            assert_eq!(stage, Value::Int(0), "Off: GameStage untouched when AIClass is missing");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
