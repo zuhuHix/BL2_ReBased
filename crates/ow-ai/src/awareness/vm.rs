@@ -35,7 +35,8 @@ use std::rc::Rc;
 use ow_combat::hit::access::{field, get, is_a, number, object, set, set_field, truth};
 use ow_core::units::Rotator;
 use ow_core::{DetMap, NotYet, ParityMode};
-use ow_object::ids::ObjRef;
+use ow_object::ids::{ObjRef, PropAddr};
+use ow_object::layout::PropKind;
 use ow_object::value::Value;
 use ow_vm::api::{NativeCall, NativeFn, NativePack, Vm};
 use ow_vm::error::VmError;
@@ -414,6 +415,58 @@ pub fn tick_mind(vm: &mut Vm, host: &mut dyn Host, mind: ObjRef, globals: ObjRef
     result
 }
 
+/// Load-free, write-free scalar object property read (`array_dim == 1`) with residency check, for Off preflight guards.
+fn scalar_object_no_load(vm: &Vm, o: ObjRef, name: &str) -> Result<Option<ObjRef>, VmError> {
+    let entry = vm.space.heap.get(o)?;
+    let slotless = vm
+        .space
+        .classes
+        .get_layout(entry.class)
+        .is_some_and(|l| entry.slots.len() < l.slot_count() as usize);
+    if vm.defs.is_unloaded(&vm.space, o) || vm.defs.is_failed(&vm.space, o) || slotless {
+        return Err(NotYet::not_read(
+            format!("WillowMind.NotifyAttackedBy: unloaded object ({name})"),
+            RECORD_AWARENESS,
+        )
+        .into());
+    }
+    let Some(prop) = vm.space.prop(entry.class, name) else {
+        return Err(missing(vm, o, name));
+    };
+    let Some(decl) = vm.space.classes.decl(prop) else {
+        return Err(missing(vm, o, name));
+    };
+    if decl.array_dim != 1 || !matches!(decl.kind, PropKind::Object { .. }) {
+        return Err(VmError::Script {
+            function: "WillowMind.NotifyAttackedBy".to_string(),
+            message: format!("{name} is not declared as a scalar object"),
+        });
+    }
+    match vm.space.read(o, PropAddr::scalar(prop))? {
+        Value::Object(x) => Ok(*x),
+        Value::None => Ok(None),
+        other => Err(VmError::Script {
+            function: "WillowMind.NotifyAttackedBy".to_string(),
+            message: format!("{name} holds {}, not an object", other.kind_name()),
+        }),
+    }
+}
+
+/// Load-free check of whether `o`'s class chain contains `wanted` (never loads a missing class).
+fn is_class_no_load(vm: &Vm, o: ObjRef, wanted: &str) -> Result<bool, VmError> {
+    let mut cur = Some(vm.space.heap.get(o)?.class);
+    while let Some(c) = cur {
+        let Some(layout) = vm.space.classes.get_layout(c) else {
+            break;
+        };
+        if layout.path().as_str().eq_ignore_ascii_case(wanted) {
+            return Ok(true);
+        }
+        cur = layout.super_class();
+    }
+    Ok(false)
+}
+
 /// `WillowMind.NotifyAttackedBy(Attacker, bDamaged)` on `mind` at the VM's world time ([`threat::mind_attacked_by`]);
 /// the three `Last*` fields are written on the component when it declares them.
 pub fn mind_attacked_by(
@@ -427,21 +480,15 @@ pub fn mind_attacked_by(
     // NATIVE_AI_AWARENESS.md ("WillowMind.NotifyAttackedBy", UNVERIFIED): requires the mind to have a pawn and a
     // Willow AI component (`WillowGame.WillowAIComponent`); when either is absent (e.g. `WillowAIPawn.TakeDamage`
     // calling `MyWillowMind.NotifyAttackedBy` after `PawnDied -> UnPossess` clears `mind.Pawn = None`), it is a
-    // no-op. Off only; `ParityMode::Reference` is unchanged.
+    // no-op. Strictly load-free and write-free; Off only (`ParityMode::Reference` is unchanged).
     if vm.parity == ParityMode::Off {
-        if get(vm, mind, "Pawn")?.is_none() {
-            return Err(missing(vm, mind, "Pawn"));
-        }
-        if object(vm, mind, "Pawn")?.is_none() {
+        if scalar_object_no_load(vm, mind, "Pawn")?.is_none() {
             return Ok(());
         }
-        if get(vm, mind, "AIComponent")?.is_none() {
-            return Err(missing(vm, mind, "AIComponent"));
-        }
-        let Some(component) = object(vm, mind, "AIComponent")? else {
+        let Some(component) = scalar_object_no_load(vm, mind, "AIComponent")? else {
             return Ok(());
         };
-        if !is_a(vm, component, "WillowGame.WillowAIComponent")? {
+        if !is_class_no_load(vm, component, "WillowGame.WillowAIComponent")? {
             return Ok(());
         }
     }

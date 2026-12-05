@@ -501,10 +501,32 @@ fn notify_attacked_by_is_no_op_without_pawn_or_willow_component_in_off_only() {
             e.vm.call(f, Some(e.mind), args.clone()).unwrap();
             assert!(state(&e.vm, e.mind).is_none());
 
-            // 4. Schema mismatch (class does not declare Pawn) still errors.
+            // 4. Schema mismatch (undeclared Pawn or non-object Pawn) still errors, never silently no-ops.
             let broken = make(&mut e.vm, e.object, "BrokenMind_0");
-            let err = e.vm.call(f, Some(broken), args).unwrap_err();
+            let err = e.vm.call(f, Some(broken), args.clone()).unwrap_err();
             assert!(matches!(err, VmError::Script { .. }), "undeclared Pawn still errors: {err:?}");
+            let bad_pawn_decl = decl(&mut e.vm, "Pawn", PropKind::Int);
+            let bad_pawn_cls = e
+                .vm
+                .space
+                .classes
+                .define("Test.BadPawnMind", Some(e.object), vec![bad_pawn_decl])
+                .unwrap();
+            let bad_mind = make(&mut e.vm, bad_pawn_cls, "BadMind_0");
+            let err = e.vm.call(f, Some(bad_mind), args.clone()).unwrap_err();
+            assert!(matches!(err, VmError::Script { .. }), "non-object Pawn must error, not no-op: {err:?}");
+
+            // 5. Unloaded/slotless stand-in mind refuses with NotRead without loading.
+            let stand_in = e
+                .vm
+                .space
+                .alloc_stand_in(mind_class, "LazyMind_0", Origin::Default { class: mind_class })
+                .unwrap();
+            let err = e.vm.call(f, Some(stand_in), args).unwrap_err();
+            assert!(
+                matches!(err, VmError::NotYet(ref n) if n.missing == ow_core::Missing::NotRead),
+                "unloaded mind: {err:?}"
+            );
         }
     }
 }

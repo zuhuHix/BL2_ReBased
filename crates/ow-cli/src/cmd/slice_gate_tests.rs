@@ -730,19 +730,29 @@ fn combat_awareness_host_exposure_targetables_and_can_be_targeted() {
     ow_combat::reset_ai::harness_register_targetable(&mut vm, target).unwrap();
     assert_eq!(host.targetables(&mut vm).unwrap(), vec![viewer, target]);
 
-    // can_be_targeted() reads Actor.bCanTarget (false by default, true when set, false if undeclared).
+    // can_be_targeted() reads Actor.bCanTarget (false by default, true when set, false if undeclared, NotRead if unloaded).
     assert!(!host.can_be_targeted(&mut vm, target).unwrap());
     let p = vm.space.prop(actor_cls, "bCanTarget").unwrap();
     vm.space.write(target, PropAddr::scalar(p), Value::Bool(true)).unwrap();
     assert!(host.can_be_targeted(&mut vm, target).unwrap());
     assert!(!host.can_be_targeted(&mut vm, bare).unwrap());
+    let unloaded = vm.space.alloc_stand_in(actor_cls, "LazyTarget", Origin::Default { class: actor_cls }).unwrap();
+    assert!(matches!(
+        host.can_be_targeted(&mut vm, unloaded),
+        Err(ow_vm::error::VmError::NotYet(n)) if n.missing == Missing::NotRead
+    ));
 
-    // install_combat_awareness_host succeeds in Off and refuses in Reference.
+    // install_combat_awareness_host succeeds in Off and refuses in Reference; exposure also refuses in Reference.
     install_combat_awareness_host(&mut vm, bare).unwrap();
     let mut vm_ref = bare_vm(ParityMode::Reference);
     let ref_obj = vm_ref.space.alloc(vm_ref.space.classes.by_path("Core.Object").unwrap(), "G", None, Origin::Runtime).unwrap();
     assert!(matches!(
         install_combat_awareness_host(&mut vm_ref, ref_obj),
         Err(ow_vm::error::VmError::Registration { .. })
+    ));
+    ow_world::placement::install_collision(&mut vm_ref, Rc::new(ow_world::placement::NoLevel)).unwrap();
+    assert!(matches!(
+        host.exposure(&mut vm_ref, ref_obj, ref_obj),
+        Err(ow_vm::error::VmError::NotYet(n)) if n.missing == Missing::LayerAbsent("level visibility raycast")
     ));
 }

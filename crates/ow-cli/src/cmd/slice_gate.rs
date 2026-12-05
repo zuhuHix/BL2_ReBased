@@ -704,7 +704,9 @@ impl ow_ai::awareness::vm::Host for CombatAwarenessHost {
         _viewer: ow_object::ids::ObjRef,
         _target: ow_object::ids::ObjRef,
     ) -> Result<f32, ow_vm::error::VmError> {
-        if ow_world::placement::collision_model(vm)?.is_some_and(|m| m.holds_no_geometry()) {
+        if vm.parity == ParityMode::Off
+            && ow_world::placement::collision_model(vm)?.is_some_and(|m| m.holds_no_geometry())
+        {
             vm.log.push(AWARENESS_EXPOSURE_NO_LEVEL_LINE.to_string());
             return Ok(1.0);
         }
@@ -725,7 +727,20 @@ impl ow_ai::awareness::vm::Host for CombatAwarenessHost {
         vm: &mut ow_vm::api::Vm,
         actor: ow_object::ids::ObjRef,
     ) -> Result<bool, ow_vm::error::VmError> {
-        let class = vm.space.heap.get(actor)?.class;
+        let entry = vm.space.heap.get(actor)?;
+        let slotless = vm
+            .space
+            .classes
+            .get_layout(entry.class)
+            .is_some_and(|l| entry.slots.len() < l.slot_count() as usize);
+        if vm.defs.is_unloaded(&vm.space, actor) || vm.defs.is_failed(&vm.space, actor) || slotless {
+            return Err(ow_core::NotYet::not_read(
+                "CombatAwarenessHost.can_be_targeted: unloaded actor",
+                "NATIVE_AI_AWARENESS.md",
+            )
+            .into());
+        }
+        let class = entry.class;
         let Some(prop) = vm.space.prop(class, "bCanTarget") else {
             return Ok(false);
         };
