@@ -1,7 +1,7 @@
 # Link 14 (`bleed_out_respawn` / `bleed:50`) Bleed-Out and Respawn Natives (2026-12-05)
 
 AI-assisted (Antigravity / Gemini 4 Neon), analyst lane `ANALYST-L14-BLEED-OUT-RESPAWN` (decision
-`docs/decisions/2026-12/2026-12-05-NNN-native-l14-bleed-out-respawn.md`, number pending). Analyst only: zero code edits,
+`docs/decisions/2026-12/2026-12-05-11-native-l14-bleed-out-respawn.md`). Analyst only: zero code edits,
 zero Rust builds, and no real-game session. A separate clean-room lane implements any `ParityMode::Off` bindings from
 this note alone.
 
@@ -298,7 +298,7 @@ heap/output writes before committing. `ParityMode::Reference` remains unchanged.
     - **Strict default (without a headless pose stand-in):** refuse with typed `LayerAbsent` (layer: skeletal animation /
       bone pose evaluation) so the headless world never silently pretends a skeletal mesh is posed at the world origin;
       **or**
-    - **Under proposed Hub ruling L14-R1 (Section 5):** allow `GetBoneLocation` on a headless pawn with unpopulated
+    - **Under approved Hub ruling L14-R1 (Section 5, `2026-12-05-11`):** allow `GetBoneLocation` on a headless pawn with unpopulated
       `SpaceBases` to return the component's owner `Location` (or `(0, 0, 0)` matching native's unpopulated-`SpaceBases`
       fallback) with an explicit `harness input:` log line when `HeadlessPresentation` is enabled, since Link 14 uses
       `GetBoneLocation` solely to place the death camera.
@@ -378,7 +378,7 @@ candidate for extending Hub ruling `2026-12-04-05` (`HeadlessPresentation`, see 
     and `LastRenderTime` (`WorldInfo.TimeSeconds`).
   - If `HeadlessPresentation` is **off**, refuse with typed `NotPorted` (particle emitter teardown and audio stop)
     before writing anything.
-  - Under proposed Hub ruling **L14-R2** (`HeadlessPresentation` enabled), commit those four reflected property writes,
+  - Under approved Hub ruling **L14-R2** (`2026-12-05-11`) (`HeadlessPresentation` enabled), commit those four reflected property writes,
     skip native emitter-instance teardown and Wwise particle stop-audio, and log one `harness input:` line.
 
 ### 4.3 `Engine.Emitter.SetTemplate(ParticleSystem NewTemplate, optional bool bDestroyOnFinish)`
@@ -399,7 +399,7 @@ candidate for extending Hub ruling `2026-12-04-05` (`HeadlessPresentation`, see 
   - If `ParticleSystemComponent` is `None`: commit `bDestroyOnSystemFinish` and return cleanly (no stand-in needed).
   - If `ParticleSystemComponent` is non-`None`: require it resident. If `HeadlessPresentation` is **off**, refuse with
     typed `NotPorted` (delegating to `ParticleSystemComponent.SetTemplate` / reattach context) before writing anything.
-    Under proposed Hub ruling **L14-R2** (`HeadlessPresentation` enabled), write `bDestroyOnSystemFinish`, update
+    Under approved Hub ruling **L14-R2** (`2026-12-05-11`) (`HeadlessPresentation` enabled), write `bDestroyOnSystemFinish`, update
     `ParticleSystemComponent.Template` to `NewTemplate` (preflighted first), skip particle activation / render reattach,
     and log one `harness input:` line.
 
@@ -422,7 +422,7 @@ candidate for extending Hub ruling `2026-12-04-05` (`HeadlessPresentation`, see 
   - Require resident `EmitterPool` receiver; validate argument types and defaults.
   - If `EmitterTemplate` is `None`, return `None` cleanly with zero writes (no stand-in needed).
   - If `EmitterTemplate` is non-`None`: when `HeadlessPresentation` is **off**, refuse with typed `NotPorted` before
-    writing anything. Under proposed Hub ruling **L14-R2** (`HeadlessPresentation` enabled), return `None` with zero
+    writing anything. Under approved Hub ruling **L14-R2** (`2026-12-05-11`) (`HeadlessPresentation` enabled), return `None` with zero
     heap writes and log one `harness input:` line (callers guard the returned `ParticleSystemComponent` against `None`).
 
 ### 4.5 `Engine.WorldSoundManager.StaticPlayWorldAkEvent(...)`
@@ -440,7 +440,7 @@ candidate for extending Hub ruling `2026-12-04-05` (`HeadlessPresentation`, see 
   - Validate argument types and `AkPlayingInfo` return struct layout.
   - If `InSoundCue` is `None`, return a zeroed `AkPlayingInfo` with zero writes (no stand-in needed).
   - If `InSoundCue` is non-`None`: when `HeadlessPresentation` is **off**, refuse with typed `NotPorted` (Wwise audio
-    playback) before any write. Under proposed Hub ruling **L14-R2** (`HeadlessPresentation` enabled), return a zeroed
+    playback) before any write. Under approved Hub ruling **L14-R2** (`2026-12-05-11`) (`HeadlessPresentation` enabled), return a zeroed
     `AkPlayingInfo` and log one `harness input:` line (mirroring `WillowPawn.StopSounds` and `Actor.PlayAkEvent`).
 
 ### 4.6 `WillowGame.WillowEffectCoordinator.PushEffect` and `PopEffect` (Completes `NATIVE_RESPAWN_STATIONS.md` §3.4)
@@ -490,7 +490,7 @@ candidate for extending Hub ruling `2026-12-04-05` (`HeadlessPresentation`, see 
     - When `HeadlessPresentation` is **off**: `PushEffect` refuses with typed `NotPorted` (coordinated VFX/material/audio
       stack) before writing; `PopEffect` refuses with typed `NotPorted` when a matching process entry exists (or returns
       `false` when `Processes` is empty, consistent with `HasEffect` returning `false` on an empty `Processes` list).
-    - Under proposed Hub ruling **L14-R2** (`HeadlessPresentation` enabled): `PushEffect` validates resident `Target`
+    - Under approved Hub ruling **L14-R2** (`2026-12-05-11`) (`HeadlessPresentation` enabled): `PushEffect` validates resident `Target`
       and `TheDefinition`, reads `TheDefinition.EffectDuration`, returns `EffectDuration * (1.0 - StartingPercent)`
       (clamped at `0.0` if `StartingPercent >= 1.0`, or `0.0` if `EffectDuration <= 0.0`) without spawning managed
       particles/audio/override materials, and logs one `harness input:` line; `PopEffect` returns `false` on an empty
@@ -498,11 +498,10 @@ candidate for extending Hub ruling `2026-12-04-05` (`HeadlessPresentation`, see 
 
 ---
 
-## 5. Remaining Link 14 Blockers and Proposed Hub Rulings
+## 5. Remaining Link 14 Blockers and Approved Hub Rulings (`2026-12-05-11`)
 
 Beyond the newly read natives above, tracing the full `bleed:50` call chain exposed **one already-bound runtime stop**
-in `crates/ow-combat/src/bleed_natives.rs` and **three crisp headless-policy questions** for the Hub to settle before
-implementation lanes wire Link 14:
+in `crates/ow-combat/src/bleed_natives.rs` and **three headless-policy rulings** approved in decision `2026-12-05-11`:
 
 ### Blocker in `crates/ow-combat/src/bleed_natives.rs`: `Actor.SetLocation` in `ResurrectAtLocation`
 In `WillowPlayerPawn.ResurrectAtLocation`, UnrealScript calls:
@@ -516,24 +515,20 @@ On `origin/main`, `crates/ow-combat/src/bleed_natives.rs:859` refuses `Actor.Set
 collision model is installed) or `NotRead` (even when a no-geometry collision model is installed) whenever
 `bCollideWorld || (bCollideWhenPlacing && !is_client) || !bNoEncroachCheck`, because Hub ruling `2026-12-04-05`
 restricted `HeadlessNoGeometryTeleport` strictly to `NoFailSetPawnLocation` and `Actor.SetRotation`. Consequently,
-Link 14 will stop inside `Actor.SetLocation` and never reach `NoFailSetPawnLocation` or `NotifyTeleported` unless the
-Hub chooses one of the following:
+Link 14 would stop inside `Actor.SetLocation` and never reach `NoFailSetPawnLocation` or `NotifyTeleported`. Decision `2026-12-05-11` settles this:
 
-- **Proposed Hub Ruling L14-R3 (`Actor.SetLocation` under `HeadlessNoGeometryTeleport`):**
-  - **Option A (Recommended — headless no-geometry teleport):** When `HeadlessNoGeometryTeleport` is enabled **and** no
+- **Approved Hub Ruling L14-R3 (`Actor.SetLocation` under `HeadlessNoGeometryTeleport`, Option A selected in `2026-12-05-11`):**
+  - **Option A (Approved — headless no-geometry teleport):** When `HeadlessNoGeometryTeleport` is enabled **and** no
     collision geometry is held (`collision_model` is `None` or `holds_no_geometry()`) **and** `Base` is `None` and
     `Attached` is empty, allow `Actor.SetLocation` to write `bJustTeleported = true` and `Location = NewLocation`,
     return `true`, and log a `harness input:` line noting that spot search, encroachment check, and collision touch
     update were skipped in the geometry-free headless world. Keep the refusal whenever any collision geometry is held or
     `HeadlessNoGeometryTeleport` is off.
-  - **Option B (Fallback to `NoFailSetPawnLocation`):** Keep `Actor.SetLocation` returning `false` under
-    `HeadlessNoGeometryTeleport` when no collision geometry is held (logged as `harness input:`), forcing
-    `ResurrectAtLocation` onto its `NoFailSetPawnLocation` branch. Less faithful to a clear respawn station (where the
-    real game succeeds in `SetLocation` on the first try), so Option A is preferred.
+  - **Option B (Rejected):** Keeping `Actor.SetLocation` returning `false` under `HeadlessNoGeometryTeleport` to force `NoFailSetPawnLocation` is less faithful to a clear respawn station (where the real game succeeds in `SetLocation` on the first try) and was rejected in favor of Option A.
 
-### Proposed Hub Rulings for Link 14 Headless Presentation (Extending `2026-12-04-05`)
+### Approved Hub Rulings for Link 14 Headless Presentation (Extending `2026-12-04-05`)
 
-- **Proposed Hub Ruling L14-R1 (`SkeletalMeshComponent.GetBoneLocation` with unpopulated `SpaceBases`):**
+- **Approved Hub Ruling L14-R1 (`SkeletalMeshComponent.GetBoneLocation` with unpopulated `SpaceBases`):**
   When `HeadlessPresentation` is enabled and `SkeletalMesh` is non-`None` but `SpaceBases` is empty (no skeletal
   animation pose evaluated in headless mode), allow `GetBoneLocation` to return the zero vector `(0, 0, 0)` (matching
   the native `GetBoneMatrix` fallback on empty `SpaceBases`) and log a `harness input:` line instead of returning
@@ -541,7 +536,7 @@ Hub chooses one of the following:
   whenever `SkeletalMesh` is non-`None` and `SpaceBases` is empty. (When `BoneName == None` or `SkeletalMesh == None`,
   always return `(0, 0, 0)` with no stand-in.)
 
-- **Proposed Hub Ruling L14-R2 (Extend `HeadlessPresentation` from `2026-12-04-05` to Link 14 VFX/Audio hooks):**
+- **Approved Hub Ruling L14-R2 (Extend `HeadlessPresentation` from `2026-12-04-05` to Link 14 VFX/Audio hooks):**
   Extend the existing Off-only `HeadlessPresentation` setting (default off; `ParityMode::Reference` unchanged) to cover
   five pure presentation/audio natives in Link 14, logging one `harness input:` line per call while keeping all
   reflected gameplay state strict:
@@ -629,7 +624,7 @@ verify load-free/write-free preflight on every refusal:
     - Active paths refuse with `NotPorted` and zero writes when `HeadlessPresentation` is off; succeed with expected
       state updates, return values (`EffectDuration * (1 - StartingPercent)` for `PushEffect`), and `harness input:`
       log lines when `HeadlessPresentation` is enabled.
-13. **`Actor.SetLocation` (if L14-R3 approved):**
+13. **`Actor.SetLocation` (approved L14-R3 Option A):**
     - Refuses without `HeadlessNoGeometryTeleport` or when collision geometry is held; commits `Location` and
       `bJustTeleported` + logs when `HeadlessNoGeometryTeleport` is enabled and no geometry is held, with `Base == None`
       and `Attached` empty.

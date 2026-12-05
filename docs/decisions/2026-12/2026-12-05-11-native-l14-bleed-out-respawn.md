@@ -56,15 +56,15 @@ dependency, and no bounds check changed.
   - **Already-bound runtime stop identified:** `ResurrectAtLocation` calls `Actor.SetLocation(SpawnLoc)` before falling
     back to `NoFailSetPawnLocation`, and `bleed_natives.rs` currently refuses `Actor.SetLocation` on colliding actors
     even when `HeadlessNoGeometryTeleport` is enabled and no collision geometry is held.
-- **Proposed Hub rulings (awaiting Hub sign-off; Off only, `Reference` unchanged, UNVERIFIED):**
-  - **L14-R1:** under `HeadlessPresentation`, allow `SkeletalMeshComponent.GetBoneLocation` with non-`None`
+- **Hub rulings (approved 2026-12-05, extending `2026-12-04-05`; Off only, `Reference` unchanged, UNVERIFIED):**
+  - **L14-R1 (approved):** under `HeadlessPresentation`, allow `SkeletalMeshComponent.GetBoneLocation` with non-`None`
     `SkeletalMesh` and empty `SpaceBases` to return `(0, 0, 0)` with a `harness input:` log line (`LayerAbsent` when
     off).
-  - **L14-R2:** extend `HeadlessPresentation` (`2026-12-04-05`) to `ParticleSystemComponent.DeactivateSystem`,
+  - **L14-R2 (approved):** extend `HeadlessPresentation` (`2026-12-04-05`) to `ParticleSystemComponent.DeactivateSystem`,
     `Emitter.SetTemplate` (non-`None` component), `EmitterPool.SpawnEmitter` (non-`None` template),
     `WorldSoundManager.StaticPlayWorldAkEvent` (non-`None` cue), and `WillowEffectCoordinator.PushEffect` / `PopEffect`
     (non-`None` target and definition), preserving all reflected property writes and returning `NotPorted` before any
     write when off.
-  - **L14-R3:** extend `HeadlessNoGeometryTeleport` (`2026-12-04-05`) to `Actor.SetLocation` when no collision geometry
+  - **L14-R3 (approved, Option A):** extend `HeadlessNoGeometryTeleport` (`2026-12-04-05`) to `Actor.SetLocation` when no collision geometry
     is held (`Base == None`, `Attached` empty), committing `Location` and `bJustTeleported` with a `harness input:` log
     line (keeping refusals whenever collision geometry is held or the setting is off).

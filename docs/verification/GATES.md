@@ -71,9 +71,9 @@ future Off implementations of all 18 remaining unread/partial/unported Link 14 n
 `PrimitiveComponent.SetRBCollidesWithChannel`, `MaterialInterface.GetMaterial`,
 `ParticleSystemComponent.DeactivateSystem`, `Emitter.SetTemplate`, `EmitterPool.SpawnEmitter`,
 `WorldSoundManager.StaticPlayWorldAkEvent`, and `WillowEffectCoordinator.PushEffect` / `PopEffect`), plus
-`Actor.Trace`'s `WillowPlayerPawn` source virtual (`T3` closed) and proposed Hub rulings L14-R1..L14-R3 (including
+`Actor.Trace`'s `WillowPlayerPawn` source virtual (`T3` closed) and approved Hub rulings L14-R1..L14-R3 (Option A) (including
 `Actor.SetLocation` in `ResurrectAtLocation`). No code changed, so no measured number moved. UNVERIFIED in game.
-Decision `2026-12-05-NNN` (pending Hub numbering).
+Decision `2026-12-05-11`.
 
 **ANALYST-ACTOR-DESTROY-ENGINE-NOTIFICATION (2026-12-05, pc-hummer, docs only, on
 docs/native-actor-destroy-engine-notification from main 0e7f48d1):** AI-assisted (Antigravity / Gemini 4 Neon).
