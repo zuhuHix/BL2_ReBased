@@ -127,11 +127,14 @@ verified by the follow-up implementation lane and live `bl-sdk` checks:
 
 ### 1.4 `ParityMode::Off` contract for `TryFullBodyGib` (`crates/ow-combat/src/bcyl_tail.rs`)
 
-- **Residency and input validation:** Require the pawn receiver to be resident (`NotRead` if
-  unloaded), validate its declared `bGibbed`, `MyDeathDef`, and `bDidServerGibPawn` properties, and
-  validate the first four arguments (`Damage` as float, `InstigatedBy` as object or `None`,
-  `DamageType` as class or `None`, `DamageTypeDefinition` as object or `None`). Return `bGibbed`
-  with zero writes when `bGibbed` is already true or `MyDeathDef` is absent.
+- **Early exits before later-branch validation:** Require the pawn receiver to be resident
+  (`NotRead` if unloaded), validate only `WillowPawn.bGibbed` and `WillowPawn.MyDeathDef`, and
+  return `bGibbed` immediately with zero writes whenever `bGibbed` is already true or `MyDeathDef`
+  is absent (matching the existing early-return boundary in `crates/ow-combat/src/bcyl_tail.rs` so
+  inputs used only by later branches are never required on early exits).
+- **Subsequent input validation:** Only after both early exits pass, validate
+  `WillowPawn.bDidServerGibPawn` and the first four arguments (`Damage` as float, `InstigatedBy` as
+  object or `None`, `DamageType` as class or `None`, `DamageTypeDefinition` as object or `None`).
 - **Eligibility evaluation (write-free, load-free):** When `bDidServerGibPawn` is false, read
   maximum health and current health via the world resource-pool helpers. When current health is
   strictly positive, return `false` immediately without requiring `MyDeathDef` to be resident.
@@ -145,8 +148,9 @@ verified by the follow-up implementation lane and live `bl-sdk` checks:
 - **Triggered execution:**
   - On `WillowPlayerPawn` (and subclasses): verify that `CheckGoToDyingState` resolves in loaded
     script code before running, dispatch `CheckGoToDyingState()` twice in sequence (respecting
-    state-based dispatch such as `injured.CheckGoToDyingState`), and return `WillowPawn.bGibbed`
-    (`false`). Any error raised after any state mutation carries `after_partial_writes`.
+    state-based dispatch such as `injured.CheckGoToDyingState` on each dispatch), and return
+    `WillowPawn.bGibbed` (`false`). Any error raised after any committed state mutation carries
+    `after_partial_writes`.
   - On non-player `WillowPawn` classes (`WillowPawn`, `WillowAIPawn`, `WillowAICranePawn`,
     `DeployableTurretActor` and script subclasses): execute the §1.5 `FullBodyGib` contract, then
     dispatch `CheckGoToDyingState()` once, and return `WillowPawn.bGibbed`.
@@ -154,71 +158,83 @@ verified by the follow-up implementation lane and live `bl-sdk` checks:
 
 ### 1.5 `FullBodyGib` execution contract (`WillowPawn` / `WillowAIPawn`) (UNVERIFIED)
 
-This section describes the observable effects, ordering, and branch-scoped preflight rules of the
-shared `WillowPawn::FullBodyGib` routine (inherited unchanged by `WillowAIPawn`,
-`WillowAICranePawn`, and `DeployableTurretActor`; overridden only by `WillowPlayerPawn` as
-described in §1.2):
+This section describes the observable native behavior of the shared `WillowPawn::FullBodyGib`
+routine (inherited unchanged by `WillowAIPawn`, `WillowAICranePawn`, and `DeployableTurretActor`;
+overridden only by `WillowPlayerPawn` as described in §1.2), followed by its `ParityMode::Off`
+preflight and partial-write contract.
 
-- **Re-entry guard:** Performs no effects if `WillowPawn.bGibbed` is already true.
-- **Gore censorship gate:** Censorship suppresses the gib body effects only when both gore
+#### Observable native effects and ordering
+
+- **Re-entry guard:** An already-gibbed pawn (`WillowPawn.bGibbed` true) undergoes no further
+  effects.
+- **Gore censorship gate:** The uncensored gib effects below are suppressed whenever gore
   censorship is active (`AWillowGameInfo::ShouldCensorContent()`) and `MyDeathDef.bCensorGibs` is
   true. Natively, `ShouldCensorContent()` checks whether `Default__GameInfo.GoreLevel` is strictly
-  positive (the cooked default in `Engine.upk` is `0`) and inspects local player profile censorship
-  settings (`WPS_ShouldCensorContent`), caching the outcome for 10 frames. In a headless Off world
-  without local player profiles, treat censorship as active when a loaded `GameInfo` default object
-  has `GoreLevel > 0`, and inactive otherwise.
-- **Uncensored gib effects (skipped completely when censored, run in this order when uncensored):**
-  1. **Mark gibbed:** Set `WillowPawn.bGibbed` to `true`.
-  2. **Death-gib behavior event:** Dispatch `BodyClassDeathDefinition.OnDeathGib` through
-     `BehaviorKernel` on `WillowPawn.ConsumerHandle`, resolving event `'OnDeathGib'` on
-     `MyDeathDef.BehaviorProviderDefinition` with `InstigatedBy` as instigator (a clean no-op when
-     no behavior provider, no `'OnDeathGib'` event, or no outgoing links exist).
-  3. **Hide pawn:** Perform `Actor.SetHidden(true)` following the existing Off contract in
-     `crates/ow-combat/src/bleed_natives.rs` (decision `2026-12-04-05`): no-op if `Actor.bHidden`
-     is already true; otherwise set `Actor.bHidden = true` and `Actor.bNetDirty = true`, skipping
-     `ForceUpdateComponents(false)` when `Components` is empty or when `HeadlessPresentation` is
-     enabled (logging `SET_HIDDEN_HEADLESS_LINE`), and refusing with typed `NotPorted` in preflight
-     when `Components` is non-empty and `HeadlessPresentation` is disabled.
-  4. **Targetable-list removal:** Query `GearboxEngineGlobals.TheTargetableList`. Following
-     [NATIVE_ACTOR_DESTROY_ENGINE_NOTIFICATION.md](NATIVE_ACTOR_DESTROY_ENGINE_NOTIFICATION.md) §1
-     (decision `2026-12-05-07`), this is an exact no-op when globals are absent, `TheTargetableList`
-     is `None`, or both `FullTargetableList` and `TargetableAllegianceMap` are empty; when either
-     container is populated, refuse with typed `NotRead` in preflight regardless of
-     `HeadlessPresentation` until `TargetableList` removal is ported.
-  5. **Dying-scream audio stop (`GearboxPawn.DyingScream`):** `FullBodyGib` performs **no**
-     component, mesh, collision, particle, or actor-attachment teardown; its final uncensored action
-     stops `GearboxPawn.DyingScream` (`Engine.AkEvent.AkPlayingInfo` fields `SourceComponent` and
-     `AkPlayingId`).
-     - When `SourceComponent` is `None` or `AkPlayingId` is `0` (always true in headless worlds
-       without Wwise playback), this is an **exact native no-op**.
-     - When both `SourceComponent` is non-`None` and `AkPlayingId` is non-zero, native stops the
-       Wwise playing ID on the audio device and clears both fields. In `ParityMode::Off`, do **not**
-       extend `2026-12-04-05` to clear an active record — refuse with typed `LayerAbsent` (Wwise
-       audio device) or `NotPorted` in preflight under either `HeadlessPresentation` setting.
-- **Always-run tail effects (run after the uncensored block, even when censored):**
-  1. **Server replication flags:** Whenever `WorldInfo` is present and `WorldInfo.NetMode` is not
-     `NM_Client` (`3`), set `WillowPawn.bDidServerGibPawn = true`, `Actor.bNetDirty = true`, and
-     `Actor.bSkipHiddenReplication = true` (correcting an earlier note that named `bForceNetUpdate`).
-  2. **Gib-kill stat increment:** When `InstigatedBy` is a `WillowPlayerController` (or subclass)
-     with a non-`None` `PlayerStats`, native invokes
-     `PlayerStats.IncrementIntStat('STAT_PLAYER_NUM_GIB_KILLS', 1)`. When `InstigatedBy` is `None`,
-     not a `WillowPlayerController`, or has `PlayerStats == None`, this is an exact native no-op.
-     When `PlayerStats` is non-`None`, follow Approved Hub Ruling R2 in
-     [NATIVE_L13_INJURED_TAIL.md](NATIVE_L13_INJURED_TAIL.md) §4.3 / §6 (decision `2026-12-05-06`)
-     and refuse with typed `NotRead` in preflight regardless of `HeadlessPresentation`.
-- **Branch-scoped preflight and partial-write tracking:**
-  - Preflight before the first write must validate **only** the objects, fields, and gates used by
-    the scheduled branch. On the **censored** branch (`ShouldCensorContent()` true and
-    `MyDeathDef.bCensorGibs` true), the uncensored block is skipped, so preflight must **not**
-    reject the call for non-empty `Components` with `HeadlessPresentation` off, a populated
-    `TheTargetableList`, or an active `DyingScream`. Conversely, `WorldInfo` (for off-client
-    replication flags), `InstigatedBy` and its `PlayerStats` (when `InstigatedBy` is a
-    `WillowPlayerController`), and script resolution of `CheckGoToDyingState` are needed on both
-    branches and are preflighted before any write.
-  - Once **any** mutation has been committed — including `bGibbed` / `bHidden` on the uncensored
-    branch or off-client replication flags (`bDidServerGibPawn`, `bNetDirty`,
-    `bSkipHiddenReplication`) on the censored branch — any subsequent error raised inside
-    `OnDeathGib` or `CheckGoToDyingState()` must be marked `after_partial_writes`.
+  positive (the cooked default in `Engine.upk` is zero) and inspects local player profile
+  censorship settings (`WPS_ShouldCensorContent`), caching the result for ten frames.
+- **Uncensored gib effects (omitted when censored; observable order when uncensored):**
+  When gore censorship does not suppress the gib, the pawn first marks `WillowPawn.bGibbed` true
+  and then dispatches `BodyClassDeathDefinition.OnDeathGib` through `BehaviorKernel` on
+  `WillowPawn.ConsumerHandle` (resolving event `'OnDeathGib'` on
+  `MyDeathDef.BehaviorProviderDefinition` with `InstigatedBy` as instigator; this has no effect
+  when no behavior provider, no `'OnDeathGib'` event, or no outgoing links exist). Next, the pawn
+  hides itself via `Actor.SetHidden(true)` (leaving state untouched when `Actor.bHidden` is already
+  true, and otherwise marking `Actor.bHidden` and `Actor.bNetDirty` true and refreshing components)
+  and removes itself from `GearboxEngineGlobals.TheTargetableList` when globals and the targetable
+  list are present and populated. Finally, `FullBodyGib` performs no component, mesh, collision,
+  particle, or actor-attachment teardown; its last uncensored effect handles
+  `GearboxPawn.DyingScream` (`Engine.AkEvent.AkPlayingInfo` fields `SourceComponent` and
+  `AkPlayingId`). When `SourceComponent` is absent or `AkPlayingId` is zero, this has no effect.
+  When both `SourceComponent` is present and `AkPlayingId` is non-zero, native checks whether the
+  sound is still playing on `SourceComponent`, stops the playing ID on the Wwise audio device if
+  the audio device is active, and clears `SourceComponent` to `None` and `AkPlayingId` to zero.
+- **Always-run tail effects (run after the uncensored effects, even when censored):**
+  Whenever `WorldInfo` is present and `WorldInfo.NetMode` is not `NM_Client` (byte `3`), the pawn
+  marks `WillowPawn.bDidServerGibPawn`, `Actor.bNetDirty`, and `Actor.bSkipHiddenReplication` true
+  (correcting an earlier note that named `bForceNetUpdate`). Afterward, when `InstigatedBy` is a
+  `WillowPlayerController` (or subclass) with a present `PlayerStats` object, native increments
+  `'STAT_PLAYER_NUM_GIB_KILLS'` by `1` through `PlayerStats.IncrementIntStat`; when `InstigatedBy`
+  is absent, is not a `WillowPlayerController`, or has an absent `PlayerStats`, this has no effect.
+
+#### `ParityMode::Off` preflight and partial-write contract
+
+- **Censorship determination in headless Off worlds:** Without local player profiles, treat gore
+  censorship as active when a loaded `GameInfo` default object has strictly positive `GoreLevel`,
+  and inactive otherwise.
+- **Branch-scoped preflight (before the first write):** Validate only the objects, fields, and
+  gates used by the scheduled branch:
+  - *Uncensored branch only:*
+    - `Actor.SetHidden(true)` follows the existing Off contract in
+      `crates/ow-combat/src/bleed_natives.rs` (decision `2026-12-04-05`): skip
+      `ForceUpdateComponents(false)` when `Components` is empty or when `HeadlessPresentation` is
+      enabled (logging `SET_HIDDEN_HEADLESS_LINE`), and refuse with typed `NotPorted` in preflight
+      when `Actor.bHidden` is false, `Components` is non-empty, and `HeadlessPresentation` is
+      disabled.
+    - `GearboxEngineGlobals.TheTargetableList` follows
+      [NATIVE_ACTOR_DESTROY_ENGINE_NOTIFICATION.md](NATIVE_ACTOR_DESTROY_ENGINE_NOTIFICATION.md) §1
+      (decision `2026-12-05-07`): exact no-op when globals are absent, `TheTargetableList` is
+      absent, or both `FullTargetableList` and `TargetableAllegianceMap` are empty; when either
+      container is populated, refuse with typed `NotRead` in preflight regardless of
+      `HeadlessPresentation` until targetable-list removal is ported.
+    - `GearboxPawn.DyingScream`: exact native no-op when `SourceComponent` is absent or
+      `AkPlayingId` is zero. When both `SourceComponent` is present and `AkPlayingId` is non-zero,
+      do **not** extend `2026-12-04-05` to clear an active record — refuse with typed `LayerAbsent`
+      (Wwise audio device) or `NotPorted` in preflight under **either** `HeadlessPresentation`
+      setting.
+  - *Censored branch (`ShouldCensorContent()` active and `MyDeathDef.bCensorGibs` true):* Because
+    the uncensored effects are skipped, preflight must **not** reject the call for non-empty
+    `Components` with `HeadlessPresentation` disabled, a populated `TheTargetableList`, or an
+    active `DyingScream`.
+  - *Both branches:* Preflight `WorldInfo` (for off-client replication flags), `InstigatedBy` and
+    its `PlayerStats` (when `InstigatedBy` is a `WillowPlayerController`), and script resolution of
+    `CheckGoToDyingState` before the first write. Whenever `InstigatedBy` is a
+    `WillowPlayerController` with a non-`None` `PlayerStats`, follow Approved Hub Ruling R2 in
+    [NATIVE_L13_INJURED_TAIL.md](NATIVE_L13_INJURED_TAIL.md) §4.3 / §6 (decision `2026-12-05-06`)
+    and refuse with typed `NotRead` in preflight regardless of `HeadlessPresentation`.
+- **General partial-write rule:** Once **any** mutation has been committed on either branch
+  (whether uncensored gib flags, behavior-event writes, or off-client replication flags), **every**
+  subsequent error — including failures encountered while executing later effects or callbacks such
+  as `OnDeathGib` or `CheckGoToDyingState()` — must carry `after_partial_writes`.
 
 ---
 
@@ -254,9 +270,9 @@ described in §1.2):
 
 All tests must use **synthetic fixtures only** (`AGENTS.md` rule 9):
 
-1. **Early exits and liveness:** `bGibbed` true returns `true` write-free; `MyDeathDef` absent
-   returns `false` write-free; positive `Health` returns `false` write-free even with an unloaded
-   `MyDeathDef`.
+1. **Early exits and liveness:** `bGibbed` true returns `true` write-free and `MyDeathDef` absent
+   returns `false` write-free before validating `bDidServerGibPawn` or the first four arguments;
+   positive `Health` returns `false` write-free even with an unloaded `MyDeathDef`.
 2. **Empty triggers:** Non-positive `Health` with empty `MyDeathDef.GibTriggers` returns `false`
    write-free.
 3. **`GibTriggers` and `DeathTime` eligibility:**
@@ -272,10 +288,17 @@ All tests must use **synthetic fixtures only** (`AGENTS.md` rule 9):
      `OnDeathGib` with `InstigatedBy`, sets `bHidden`, sets `bDidServerGibPawn`, `bNetDirty`, and
      `bSkipHiddenReplication`, dispatches `CheckGoToDyingState()` **once**, and returns `true`.
    - Matching trigger with absolute `TimeSeconds - DeathTime` strictly less than `0.0001` on
-     `WillowPlayerPawn` dispatches `CheckGoToDyingState()` **twice** in sequence (testing both the
-     base `CheckGoToDyingState` transition and the `injured`-state override calling
-     `HandlePlayerDeathResurrection` with reason `Gibbed`), leaves `bGibbed` false, and returns
-     `false`.
+     `WillowPlayerPawn` (separate starting-state fixtures asserting two state-aware dispatches,
+     always leaving `bGibbed` false and returning `false`):
+     - *Starting outside state `injured` (default state):* the first `CheckGoToDyingState()`
+       dispatch runs the base `WillowPawn.CheckGoToDyingState()` and transitions into state
+       `'Dying'`, and the second dispatch resolves against the updated `'Dying'` state and returns
+       immediately.
+     - *Starting in state `injured` (with `InjuredDeadState` at `IDS_None`):* the first dispatch
+       invokes `WillowPlayerPawn.injured.CheckGoToDyingState()`, and the second dispatch resolves
+       against whatever state the first dispatch leaves (including a fixture where the first
+       dispatch changes state to prove the second dispatch is re-resolved against the new state,
+       not cached from entry).
 4. **`FullBodyGib` preflight, censorship, and partial-write boundaries on `WillowAIPawn`:**
    - Uncensored with non-empty `Components`, `bHidden` false, and `HeadlessPresentation` disabled:
      refuses `NotPorted` before any write; with `HeadlessPresentation` enabled: commits `bHidden`
@@ -308,9 +331,10 @@ All tests must use **synthetic fixtures only** (`AGENTS.md` rule 9):
 1. Take a lethal melee hit as Maya into FFYL in Sanctuary/Southern Shelf: confirm `TryFullBodyGib`
    returns `False`, `Maya.bGibbed` stays `False`, and `Maya.DeathTime` is not updated to
    `WorldInfo.TimeSeconds`.
-2. Trigger `TryFullBodyGib` on a `WillowPlayerPawn` in state `injured` with a forced match and
-   confirm `CheckGoToDyingState` runs twice and routes through `HandlePlayerDeathResurrection` with
-   the `Gibbed` death reason while leaving `bGibbed` false.
+2. Trigger `TryFullBodyGib` on a `WillowPlayerPawn` in state `injured` with `InjuredDeadState`
+   starting at `IDS_None` (zero) and a forced match, and confirm `CheckGoToDyingState` runs twice
+   and routes through `HandlePlayerDeathResurrection` with the `Gibbed` death reason while leaving
+   `bGibbed` false.
 3. Kill an enemy AI pawn with a non-explosive low-overkill shot versus a high-overkill shot
    matching `MyDeathDef.GibTriggers`: confirm `False` on the non-gibbing kill, and on the gibbing
    kill confirm `TryFullBodyGib` returns `True` with `bGibbed`, `bHidden`, `bDidServerGibPawn`, and
