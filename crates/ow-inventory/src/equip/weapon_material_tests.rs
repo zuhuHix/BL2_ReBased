@@ -1,12 +1,14 @@
-//! `BuildWeaponMaterial` in Off (NATIVE_WEAPON_VISUALS.md section 1.1.2, the note's tests 1 to 12, as amended at
-//! #698's review r1) on two invented packages in a synthetic store (AGENTS.md rule 9):
-//! - `Engine`: `Object`, `MaterialInterface`, `MaterialInstanceConstant` (`Parent`), `ToyMIC` and `ToyColdMIC` under it,
-//!   `ToyNotMIC` outside the family, `SkeletalMeshComponent`, and a parent material export `Mati_Toy`;
-//! - `WillowGame`: `WillowWeapon` with the static native and its `WeaponDefinitionData`, `WeaponTypeDefinition`
-//!   (`MaterialClass`), the part classes with `Material` and `MaterialVectorParameterValues`, and a holder whose
-//!   references stay store handles.
+//! `BuildWeaponMaterial` in Off (`NATIVE_WEAPON_VISUALS.md` §1.1 + `NATIVE_NAV_POINTS_AND_WEAPON_MATERIAL_GAPS.md`
+//! §§3–4, decision `2026-12-05-72`) on invented synthetic packages (AGENTS.md rule 9):
+//! - `Engine`: `Object` (`Guid`, `LinearColor`, `InterpCurveVector`), `MaterialInterface`, `MaterialInstance`
+//!   (`Parent`), `MaterialInstanceConstant` (`VectorParameterValues`), `MaterialInstanceTimeVarying`
+//!   (`VectorParameterValues`), `ToyMIC`, `ToyColdMIC`, `ToyMITV`, `ToyBaseMI`, `ToyNotMI`, `MeshComponent`,
+//!   `SkeletalMesh`, `SkeletalMeshComponent`, `StaticMeshComponent`, and material/mesh exports;
+//! - `WillowGame`: `WillowWeapon` with static native `BuildWeaponMaterial` and `WeaponDefinitionData`,
+//!   `WeaponTypeDefinition` (`MaterialClass`), part classes with `Material` and `MaterialVectorParameterValues`
+//!   (carrying `LinearColor`), and a holder whose references stay unloaded store handles.
 //!
-//! Every value is invented; every call goes through the VM. AI-assisted (Claude Code).
+//! Every value is invented; every call goes through the VM. AI-assisted (Antigravity).
 
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -22,7 +24,7 @@ use ow_object::ids::{ObjRef, StructId};
 use ow_object::layout::PropKind;
 use ow_object::value::Value;
 use ow_package::testkit::ints;
-use ow_package::testkit::reflect::{toy_array_of, toy_struct};
+use ow_package::testkit::reflect::{DEFAULT_CLASS_FLAGS, Declarations, toy_array_of, toy_struct};
 use ow_package::testkit::script::{FunctionSpec, Param, ScriptToy};
 use ow_vm::api::Vm;
 use ow_vm::error::VmError;
@@ -30,7 +32,7 @@ use ow_vm::error::VmError;
 use super::*;
 
 static NEXT: AtomicU32 = AtomicU32::new(0);
-const IMPORTS: [&str; 10] = [
+const IMPORTS: [&str; 12] = [
     "Class",
     "Function",
     "ScriptStruct",
@@ -41,23 +43,72 @@ const IMPORTS: [&str; 10] = [
     "NameProperty",
     "FloatProperty",
     "IntProperty",
+    "BoolProperty",
+    "ByteProperty",
 ];
 const PATH: &str = "WillowGame.WillowWeapon.BuildWeaponMaterial";
 
 fn engine() -> Vec<u8> {
     let mut t = ScriptToy::with_imports(&IMPORTS);
     let object = t.class("Object", 0);
+    let guid = toy_struct(&mut t, object, "Guid", None);
+    for f in ["A", "B", "C", "D"] {
+        t.prop("Int", guid, f, 0, 0);
+    }
+    let linear_color = toy_struct(&mut t, object, "LinearColor", None);
+    for f in ["R", "G", "B", "A"] {
+        t.prop("Float", linear_color, f, 0, 0);
+    }
+    let curve = toy_struct(&mut t, object, "InterpCurveVector", None);
+    toy_array_of(&mut t, curve, "Points", "Int", 0);
+    t.prop("Byte", curve, "InterpMethod", 0, 0);
+
     let interface = t.class("MaterialInterface", object);
-    let mic = t.class("MaterialInstanceConstant", interface);
-    t.prop("Object", mic, "Parent", 0, interface);
+    let mi = t.class("MaterialInstance", interface);
+    t.prop("Object", mi, "Parent", 0, interface);
+
+    let mic = t.class("MaterialInstanceConstant", mi);
+    let vpv = toy_struct(&mut t, mic, "VectorParameterValue", None);
+    t.prop("Name", vpv, "ParameterName", 0, 0);
+    t.prop("Struct", vpv, "ParameterValue", 0, linear_color);
+    t.prop("Struct", vpv, "ExpressionGUID", 0, guid);
+    toy_array_of(&mut t, mic, "VectorParameterValues", "Struct", vpv);
+
+    let mitv = t.class("MaterialInstanceTimeVarying", mi);
+    let vpvot = toy_struct(&mut t, mitv, "VectorParameterValueOverTime", None);
+    t.prop("Struct", vpvot, "ExpressionGUID", 0, guid);
+    t.prop("Float", vpvot, "StartTime", 0, 0);
+    t.prop("Name", vpvot, "ParameterName", 0, 0);
+    t.prop("Bool", vpvot, "bLoop", 0, 0);
+    t.prop("Bool", vpvot, "bAutoActivate", 0, 0);
+    t.prop("Float", vpvot, "CycleTime", 0, 0);
+    t.prop("Bool", vpvot, "bNormalizeTime", 0, 0);
+    t.prop("Float", vpvot, "OffsetTime", 0, 0);
+    t.prop("Bool", vpvot, "bOffsetFromEnd", 0, 0);
+    t.prop("Struct", vpvot, "ParameterValue", 0, linear_color);
+    t.prop("Struct", vpvot, "ParameterValueCurve", 0, curve);
+    toy_array_of(&mut t, mitv, "VectorParameterValues", "Struct", vpvot);
+
     t.class("ToyMIC", mic);
     t.class("ToyColdMIC", mic);
-    let not_mic = t.class("ToyNotMIC", interface);
-    t.prop("Object", not_mic, "Parent", 0, interface);
-    t.class("SkeletalMeshComponent", object);
+    t.class("ToyMITV", mitv);
+    t.class("ToyBaseMI", mi);
+    let not_mi = t.class("ToyNotMI", interface);
+    t.prop("Object", not_mi, "Parent", 0, interface);
+
+    let mesh_comp = t.class("MeshComponent", object);
+    toy_array_of(&mut t, mesh_comp, "Materials", "Object", interface);
+    let skel_mesh = t.class("SkeletalMesh", object);
+    toy_array_of(&mut t, skel_mesh, "Materials", "Object", interface);
+    let skel_comp = t.class("SkeletalMeshComponent", mesh_comp);
+    t.prop("Object", skel_comp, "SkeletalMesh", 0, skel_mesh);
+    t.class("StaticMeshComponent", mesh_comp);
+
     let mut empty = ints(&[0]);
     empty.extend_from_slice(&t.none);
-    t.p.add_export(mic, "Mati_Toy", empty);
+    t.p.add_export(mic, "Mati_Toy", empty.clone());
+    t.p.add_export(mic, "Mati_CompSlot0", empty.clone());
+    t.p.add_export(mic, "Mati_SkelSlot0", empty);
     t.build()
 }
 
@@ -68,6 +119,9 @@ fn willow(mistyped: bool) -> Vec<u8> {
     let object = t.p.add_import("Core", "Class", engine, "Object");
     let interface = t.p.add_import("Core", "Class", engine, "MaterialInterface");
     let mic = t.p.add_import("Core", "Class", engine, "MaterialInstanceConstant");
+    let skel_mesh = t.p.add_import("Core", "Class", engine, "SkeletalMesh");
+    let linear_color = t.p.add_import("Core", "ScriptStruct", object, "LinearColor");
+
     let part = t.class("WillowInventoryPartDefinition", object);
     t.prop("Object", part, "Material", 0, mic);
     if mistyped {
@@ -75,7 +129,7 @@ fn willow(mistyped: bool) -> Vec<u8> {
     } else {
         let vpv = toy_struct(&mut t, part, "VectorParameterValue", None);
         t.prop("Name", vpv, "ParameterName", 0, 0);
-        t.prop("Float", vpv, "ParameterValue", 0, 0);
+        t.prop("Struct", vpv, "ParameterValue", 0, linear_color);
         toy_array_of(&mut t, part, "MaterialVectorParameterValues", "Struct", vpv);
     }
     let weapon_part = t.class("WeaponPartDefinition", part);
@@ -98,17 +152,21 @@ fn willow(mistyped: bool) -> Vec<u8> {
     ];
     let spec = FunctionSpec::new(0x400 | 0x20000 | 0x2000, "BuildWeaponMaterial");
     t.function(weapon, "BuildWeaponMaterial", &params, Some(("Object", object)), &[], &spec, |_| None);
-    // Store handles: a Material part and a material, held by a holder export.
+
+    // Store handles: lazy Material part, lazy Material, and lazy SkeletalMesh held by a holder export.
     let holder = t.class("ToyHolder", object);
     t.prop("Object", holder, "Part", 0, weapon_part);
     t.prop("Object", holder, "Mat", 0, mic);
+    t.prop("Object", holder, "SkelMesh", 0, skel_mesh);
     let mut empty = ints(&[0]);
     empty.extend_from_slice(&t.none);
     let stored_part = t.p.add_export(weapon_part, "ToyStoredPart", empty.clone());
-    let stored_mat = t.p.add_export(mic, "ToyStoredMat", empty);
+    let stored_mat = t.p.add_export(mic, "ToyStoredMat", empty.clone());
+    let stored_skel = t.p.add_export(skel_mesh, "ToyStoredSkelMesh", empty);
     let mut h = ints(&[0]);
     h.extend(t.p.object_tag("Part", stored_part));
     h.extend(t.p.object_tag("Mat", stored_mat));
+    h.extend(t.p.object_tag("SkelMesh", stored_skel));
     h.extend_from_slice(&t.none);
     t.p.add_export(holder, "ToyHolderObject", h);
     t.build()
@@ -128,17 +186,27 @@ impl Drop for Fx {
 }
 
 fn fx_with(mode: ParityMode, mistyped: bool) -> Fx {
-    let dir = std::env::temp_dir().join(format!("ow-inventory-bwm-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+    let dir = std::env::temp_dir().join(format!(
+        "ow-inventory-bwm-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
     let _ = std::fs::remove_dir_all(&dir);
     let (e, w) = (engine(), willow(mistyped));
     let files: Vec<(&str, &[u8])> = vec![("Engine.upk", &e), ("WillowGame.upk", &w)];
     let defs = DefStore::from_synthetic(&dir, &files, IdentityPolicy::FirstInScanOrder, mode).unwrap();
     let mut vm = Vm::new(ObjectSpace::new(), defs, Rc::new(AttributeSystem::new_empty()), mode);
     for c in [
+        "Engine.MaterialInstance",
         "Engine.MaterialInstanceConstant",
+        "Engine.MaterialInstanceTimeVarying",
         "Engine.ToyMIC",
-        "Engine.ToyNotMIC",
+        "Engine.ToyMITV",
+        "Engine.ToyBaseMI",
+        "Engine.ToyNotMI",
+        "Engine.SkeletalMesh",
         "Engine.SkeletalMeshComponent",
+        "Engine.StaticMeshComponent",
         "WillowGame.WeaponPartDefinition",
         "WillowGame.WeaponNamePartDefinition",
         "WillowGame.WeaponTypeDefinition",
@@ -146,10 +214,15 @@ fn fx_with(mode: ParityMode, mistyped: bool) -> Fx {
     ] {
         vm.find_class(c).unwrap();
     }
-    // The material class's default object, as the weapon's set-up would have it (the construction copies it).
-    vm.defs.class_default(&mut vm.space, "Engine.ToyMIC").unwrap();
+    for c in ["Engine.ToyMIC", "Engine.ToyMITV", "Engine.ToyBaseMI"] {
+        vm.defs.class_default(&mut vm.space, c).unwrap();
+    }
     register(&mut vm).unwrap();
-    let data = vm.space.classes.struct_by_path("WillowGame.WillowWeapon.WeaponDefinitionData").unwrap();
+    let data = vm
+        .space
+        .classes
+        .struct_by_path("WillowGame.WillowWeapon.WeaponDefinitionData")
+        .unwrap();
     let weapon = {
         let c = vm.space.classes.by_path("WillowGame.WillowWeapon").unwrap();
         ow_vm::interp::instantiate_from_defaults(&mut vm, c).unwrap()
@@ -202,23 +275,56 @@ impl Fx {
         t
     }
 
-    /// A weapon part of `class` with `Material` `material` and one vector parameter when `entry`.
-    fn part(&mut self, class: &str, material: Option<ObjRef>, entry: bool) -> ObjRef {
+    fn linear_color(&self, rgba: [f32; 4]) -> Value {
+        let ty = self.vm.space.classes.struct_by_path("Engine.Object.LinearColor").unwrap();
+        let mut c = self.vm.space.classes.struct_defaults(ty).unwrap();
+        let layout = self.vm.space.classes.struct_layout(ty).unwrap();
+        for (name, val) in ["R", "G", "B", "A"].iter().zip(rgba) {
+            let id = self.vm.space.names.find(name).unwrap();
+            let at = layout.field(id).unwrap().0 as usize;
+            c.struct_mut().unwrap().fields[at] = Value::Float(val);
+        }
+        c
+    }
+
+    fn part_entry(&mut self, param_name: &str, rgba: [f32; 4]) -> Value {
+        let owner = self
+            .vm
+            .space
+            .classes
+            .by_path("WillowGame.WillowInventoryPartDefinition")
+            .unwrap();
+        let p_decl = self.vm.space.prop(owner, "MaterialVectorParameterValues").unwrap();
+        let PropKind::Array(inner) = self.vm.space.classes.decl(p_decl).unwrap().kind.clone() else {
+            panic!();
+        };
+        let PropKind::Struct(ty) = *inner else { panic!() };
+        let mut e = self.vm.space.classes.struct_defaults(ty).unwrap();
+        let name = Value::Name(self.vm.space.names.intern(param_name));
+        let color = self.linear_color(rgba);
+        let layout = self.vm.space.classes.struct_layout(ty).unwrap();
+        let name_at = layout.field(self.vm.space.names.find("ParameterName").unwrap()).unwrap().0 as usize;
+        let val_at = layout.field(self.vm.space.names.find("ParameterValue").unwrap()).unwrap().0 as usize;
+        e.struct_mut().unwrap().fields[name_at] = name;
+        e.struct_mut().unwrap().fields[val_at] = color;
+        e
+    }
+
+    /// A weapon part of `class` with `Material` `material` and `entries` in `MaterialVectorParameterValues`.
+    fn part_with(&mut self, class: &str, material: Option<ObjRef>, entries: &[(&str, [f32; 4])]) -> ObjRef {
         let p = self.obj(class);
         self.set(p, "Material", Value::Object(material));
-        if entry {
-            let owner = self.vm.space.classes.by_path("WillowGame.WillowInventoryPartDefinition").unwrap();
-            let p_decl = self.vm.space.prop(owner, "MaterialVectorParameterValues").unwrap();
-            let PropKind::Array(inner) = self.vm.space.classes.decl(p_decl).unwrap().kind.clone() else { panic!() };
-            let PropKind::Struct(ty) = *inner else { panic!() };
-            let mut e = self.vm.space.classes.struct_defaults(ty).unwrap();
-            let name = Value::Name(self.vm.space.names.intern("p_EmissiveColor"));
-            let id = self.vm.space.names.find("ParameterName").unwrap();
-            let at = self.vm.space.classes.struct_layout(ty).unwrap().field(id).unwrap().0;
-            e.struct_mut().unwrap().fields[at as usize] = name;
-            self.set(p, "MaterialVectorParameterValues", Value::array(vec![e]));
+        if !entries.is_empty() {
+            let built: Vec<Value> = entries.iter().map(|&(n, c)| self.part_entry(n, c)).collect();
+            self.set(p, "MaterialVectorParameterValues", Value::array(built));
         }
         p
+    }
+
+    /// A weapon part with optional single default `p_EmissiveColor` entry.
+    fn part(&mut self, class: &str, material: Option<ObjRef>, entry: bool) -> ObjRef {
+        let entries: &[(&str, [f32; 4])] = if entry { &[("p_EmissiveColor", [0.25, 0.5, 0.75, 1.0])] } else { &[] };
+        self.part_with(class, material, entries)
     }
 
     /// The definition data with `fields`.
@@ -271,6 +377,22 @@ fn not_yet(r: Result<Value, VmError>) -> (Missing, String) {
     }
 }
 
+fn script_err(r: Result<Value, VmError>) -> String {
+    match r {
+        Err(VmError::Script { message, .. }) => message,
+        other => panic!("expected VmError::Script, got {other:?}"),
+    }
+}
+
+fn rgba_of(vm: &Vm, entry: &Value) -> [f32; 4] {
+    let color = ow_attr::eval::field(&vm.space, entry, "ParameterValue").unwrap();
+    let ch = |n| match ow_attr::eval::field(&vm.space, color, n).unwrap() {
+        Value::Float(f) => *f,
+        other => panic!("{other:?}"),
+    };
+    [ch("R"), ch("G"), ch("B"), ch("A")]
+}
+
 /// Test 1: no `WeaponTypeDefinition`: None, nothing created (and no weapon needed).
 #[test]
 fn no_weapon_type_answers_none() {
@@ -279,9 +401,8 @@ fn no_weapon_type_answers_none() {
     assert_eq!(x.same(None, None, data).unwrap(), Value::Object(None));
 }
 
-/// Test 2 (with the hub's point 4: a mesh component passed, as `InitMeshes` always does): a Material part with a
-/// `Material` and a `ToyMIC` class: one new object of that class, its outer the weapon, its `Parent` that material; the
-/// heap grows by one object, the class's code and default untouched.
+/// Test 2: a Material part's `Material` overrides the fallback mesh and becomes `Parent`; heap grows by one object,
+/// zero class/store loads, CDO untouched.
 #[test]
 fn a_material_part_s_material_is_the_parent() {
     let mut x = fx();
@@ -289,19 +410,29 @@ fn a_material_part_s_material_is_the_parent() {
     let mat = x.export("Engine.Mati_Toy");
     let part = x.part("WillowGame.WeaponPartDefinition", Some(mat), false);
     let mesh = x.obj("Engine.SkeletalMeshComponent");
-    let data = x.data(&[("WeaponTypeDefinition", Some(weapon_type)), ("MaterialPartDefinition", Some(part))]);
+    let data = x.data(&[
+        ("WeaponTypeDefinition", Some(weapon_type)),
+        ("MaterialPartDefinition", Some(part)),
+    ]);
     let default_of = |x: &Fx| {
         let c = x.vm.space.classes.by_path("Engine.ToyMIC").unwrap();
-        x.vm.space.heap.handles().into_iter().filter(|&o| {
-            let o = x.vm.space.heap.get(o).unwrap();
-            o.class == c && matches!(o.origin, Origin::Default { .. })
-        }).collect::<Vec<_>>()
+        x.vm.space
+            .heap
+            .handles()
+            .into_iter()
+            .filter(|&o| {
+                let o = x.vm.space.heap.get(o).unwrap();
+                o.class == c && matches!(o.origin, Origin::Default { .. })
+            })
+            .collect::<Vec<_>>()
     };
     let (objects, loads, store_loads, defaults) =
         (x.objects(), x.vm.class_code_loads(), x.vm.defs.load_transitions(), default_of(&x));
     assert_eq!(defaults.len(), 1, "one default object");
     let weapon = x.weapon;
-    let Value::Object(Some(instance)) = x.call(Some(weapon), Some(mesh), data).unwrap() else { panic!("an instance") };
+    let Value::Object(Some(instance)) = x.call(Some(weapon), Some(mesh), data).unwrap() else {
+        panic!("an instance");
+    };
     assert_eq!(x.objects(), objects + 1, "one new object");
     assert_eq!(x.vm.class_code_loads(), loads, "no class code loaded");
     assert_eq!(x.vm.defs.load_transitions(), store_loads, "no store load");
@@ -311,7 +442,7 @@ fn a_material_part_s_material_is_the_parent() {
     assert_eq!(x.get(instance, "Parent"), Value::Object(Some(mat)));
 }
 
-/// Test 3, and a Material part whose `Material` is None (the hub's point 4): no mesh component: `Parent` None.
+/// Test 3: no Material part's material and no mesh component: `Parent` is `None`.
 #[test]
 fn no_material_and_no_mesh_gives_no_parent() {
     let mut x = fx();
@@ -319,38 +450,118 @@ fn no_material_and_no_mesh_gives_no_parent() {
     let weapon = x.weapon;
     let empty = x.part("WillowGame.WeaponPartDefinition", None, false);
     for part in [None, Some(empty)] {
-        let data = x.data(&[("WeaponTypeDefinition", Some(weapon_type)), ("MaterialPartDefinition", part)]);
-        let Value::Object(Some(instance)) = x.call(Some(weapon), None, data).unwrap() else { panic!() };
+        let data = x.data(&[
+            ("WeaponTypeDefinition", Some(weapon_type)),
+            ("MaterialPartDefinition", part),
+        ]);
+        let Value::Object(Some(instance)) = x.call(Some(weapon), None, data).unwrap() else {
+            panic!();
+        };
         assert_eq!(x.get(instance, "Parent"), Value::Object(None), "{part:?}");
     }
 }
 
-/// Test 4: no Material part's material, a mesh component passed: the material-0 `NotRead`, nothing created.
+/// `NATIVE_NAV_POINTS_AND_WEAPON_MATERIAL_GAPS.md` §4.1 step 4: `FallbackMeshComp` resolves slot 0 via
+/// `SkeletalMeshComponent.GetMaterial(0)` (`Materials[0]` else `SkeletalMesh.Materials[0]` else `None`), refusing
+/// unloaded mesh/material with `NotPorted`, non-skeletal `MeshComponent` with `NotPorted`, and non-`MeshComponent`
+/// with `VmError::Script`.
 #[test]
-fn a_mesh_without_a_material_part_is_not_read() {
+fn fallback_mesh_material_uses_skeletal_mesh_get_material_0() {
     let mut x = fx();
     let weapon_type = x.weapon_type(Some("Engine.ToyMIC"));
-    let mesh = x.obj("Engine.SkeletalMeshComponent");
     let weapon = x.weapon;
-    let empty = x.part("WillowGame.WeaponPartDefinition", None, false);
-    for part in [None, Some(empty)] {
-        let data = x.data(&[("WeaponTypeDefinition", Some(weapon_type)), ("MaterialPartDefinition", part)]);
-        assert_eq!(not_yet(x.same(Some(weapon), Some(mesh), data)), (Missing::NotRead, MESH_MATERIAL.to_string()));
-    }
+    let comp_mat = x.export("Engine.Mati_CompSlot0");
+    let skel_mat = x.export("Engine.Mati_SkelSlot0");
+    let lazy_skel = x.handle("SkelMesh");
+    let lazy_mat = x.handle("Mat");
+
+    // 1. SkeletalMeshComponent.Materials[0] wins even when SkeletalMesh is unloaded.
+    let mesh = x.obj("Engine.SkeletalMeshComponent");
+    x.set(mesh, "Materials", Value::array(vec![Value::Object(Some(comp_mat))]));
+    x.set(mesh, "SkeletalMesh", Value::Object(Some(lazy_skel)));
+    let data = x.data(&[("WeaponTypeDefinition", Some(weapon_type))]);
+    let Value::Object(Some(inst)) = x.call(Some(weapon), Some(mesh), data).unwrap() else {
+        panic!();
+    };
+    assert_eq!(x.get(inst, "Parent"), Value::Object(Some(comp_mat)));
+    assert!(x.vm.defs.is_unloaded(&x.vm.space, lazy_skel), "SkeletalMesh not touched when Materials[0] is set");
+
+    // 2. Empty/None Materials[0] falls back to SkeletalMesh.Materials[0].
+    let skel = x.obj("Engine.SkeletalMesh");
+    x.set(skel, "Materials", Value::array(vec![Value::Object(Some(skel_mat))]));
+    let mesh2 = x.obj("Engine.SkeletalMeshComponent");
+    x.set(mesh2, "Materials", Value::array(vec![Value::Object(None)]));
+    x.set(mesh2, "SkeletalMesh", Value::Object(Some(skel)));
+    let empty_part = x.part("WillowGame.WeaponPartDefinition", None, false);
+    let data = x.data(&[
+        ("WeaponTypeDefinition", Some(weapon_type)),
+        ("MaterialPartDefinition", Some(empty_part)),
+    ]);
+    let Value::Object(Some(inst2)) = x.call(Some(weapon), Some(mesh2), data).unwrap() else {
+        panic!();
+    };
+    assert_eq!(x.get(inst2, "Parent"), Value::Object(Some(skel_mat)));
+
+    // 3. Both empty -> Parent is None.
+    let mesh3 = x.obj("Engine.SkeletalMeshComponent");
+    let data = x.data(&[("WeaponTypeDefinition", Some(weapon_type))]);
+    let Value::Object(Some(inst3)) = x.call(Some(weapon), Some(mesh3), data).unwrap() else {
+        panic!();
+    };
+    assert_eq!(x.get(inst3, "Parent"), Value::Object(None));
+
+    // 4. Unloaded SkeletalMesh or unloaded slot-0 material -> NotPorted, write-free and load-free.
+    let mesh_lazy_skel = x.obj("Engine.SkeletalMeshComponent");
+    x.set(mesh_lazy_skel, "SkeletalMesh", Value::Object(Some(lazy_skel)));
+    let data = x.data(&[("WeaponTypeDefinition", Some(weapon_type))]);
+    assert_eq!(not_yet(x.same(Some(weapon), Some(mesh_lazy_skel), data)), (Missing::NotPorted, NOT_LOADED.to_string()));
+    assert!(x.vm.defs.is_unloaded(&x.vm.space, lazy_skel));
+
+    let mesh_lazy_mat = x.obj("Engine.SkeletalMeshComponent");
+    x.set(mesh_lazy_mat, "Materials", Value::array(vec![Value::Object(Some(lazy_mat))]));
+    let data = x.data(&[("WeaponTypeDefinition", Some(weapon_type))]);
+    assert_eq!(not_yet(x.same(Some(weapon), Some(mesh_lazy_mat), data)), (Missing::NotPorted, NOT_LOADED.to_string()));
+    assert!(x.vm.defs.is_unloaded(&x.vm.space, lazy_mat));
+
+    // 5. Non-skeletal MeshComponent -> NotPorted; non-MeshComponent -> VmError::Script.
+    let static_mesh = x.obj("Engine.StaticMeshComponent");
+    let data = x.data(&[("WeaponTypeDefinition", Some(weapon_type))]);
+    assert_eq!(
+        not_yet(x.same(Some(weapon), Some(static_mesh), data)),
+        (Missing::NotPorted, NON_SKELETAL_MESH.to_string())
+    );
+    let data = x.data(&[("WeaponTypeDefinition", Some(weapon_type))]);
+    let msg = script_err(x.same(Some(weapon), Some(weapon), data));
+    assert!(msg.contains("MeshComponent"), "{msg}");
 }
 
-/// Test 5, and the hub's point 1: `MaterialClass` None, a class outside the family, and a cold `MaterialClass` (its
-/// layout defined, its code not loaded) are each `NotRead` naming it, with no class-code load.
+/// `NATIVE_NAV_POINTS_AND_WEAPON_MATERIAL_GAPS.md` §4.1 step 5:
+/// - `MaterialClass == None` and non-`MaterialInstance` classes are `VmError::Script`;
+/// - abstract `Engine.MaterialInstance` (and any class carrying `CLASS_Abstract`) returns `None` write-free;
+/// - cold / declared-only classes and missing CDOs are `NotPorted`.
 #[test]
-fn the_class_refusals() {
+fn the_class_refusals_and_abstract_none() {
     let mut x = fx();
     let weapon = x.weapon;
+
+    // MaterialClass == None -> VmError::Script.
     let none = x.weapon_type(None);
     let data = x.data(&[("WeaponTypeDefinition", Some(none))]);
-    assert_eq!(not_yet(x.same(Some(weapon), None, data)), (Missing::NotRead, NO_CLASS.to_string()));
-    let not_mic = x.weapon_type(Some("Engine.ToyNotMIC"));
-    let data = x.data(&[("WeaponTypeDefinition", Some(not_mic))]);
-    assert_eq!(not_yet(x.same(Some(weapon), None, data)), (Missing::NotRead, outside_family("Engine.ToyNotMIC")));
+    let msg = script_err(x.same(Some(weapon), None, data));
+    assert!(msg.contains("MaterialClass"), "{msg}");
+
+    // Outside Engine.MaterialInstance -> VmError::Script.
+    let not_mi = x.weapon_type(Some("Engine.ToyNotMI"));
+    let data = x.data(&[("WeaponTypeDefinition", Some(not_mi))]);
+    let msg = script_err(x.same(Some(weapon), None, data));
+    assert!(msg.contains("ToyNotMI") && msg.contains(MATERIAL_INSTANCE), "{msg}");
+
+    // Abstract Engine.MaterialInstance -> None write-free (zero objects allocated).
+    let abs_mi = x.weapon_type(Some("Engine.MaterialInstance"));
+    let data = x.data(&[("WeaponTypeDefinition", Some(abs_mi))]);
+    assert_eq!(x.same(Some(weapon), None, data).unwrap(), Value::Object(None));
+
+    // Cold class (layout defined, code not loaded) -> NotPorted, stays cold.
     let cold = {
         let vm = &mut x.vm;
         let (code, store) = vm.defs.code_mut();
@@ -361,21 +572,96 @@ fn the_class_refusals() {
     let t = x.obj("WillowGame.WeaponTypeDefinition");
     x.set(t, "MaterialClass", Value::Class(Some(cold)));
     let data = x.data(&[("WeaponTypeDefinition", Some(t))]);
-    assert_eq!(not_yet(x.same(Some(weapon), None, data)), (Missing::NotRead, class_not_ready("Engine.ToyColdMIC")));
+    assert_eq!(
+        not_yet(x.same(Some(weapon), None, data)),
+        (Missing::NotPorted, class_not_ready("Engine.ToyColdMIC"))
+    );
     assert!(!x.vm.class_code_loaded(cold), "still cold");
-    // Review r1 of #702: a declared-only class (no defined layout, no super chain) is not ready, not outside the family.
+
+    // Declared-only class (no defined layout, no super chain) -> NotPorted, not VmError::Script.
     let declared = x.vm.space.classes.declare("Engine.ToyDeclaredMIC").unwrap();
     let t = x.obj("WillowGame.WeaponTypeDefinition");
-    // Past the heap's metaclass check (a fixture value: a declared class has no super chain to check).
     let class = x.vm.space.heap.get(t).unwrap().class;
     let p = x.vm.space.prop(class, "MaterialClass").unwrap();
     *x.vm.space.slot_mut(t, ow_object::ids::PropAddr::scalar(p)).unwrap() = Value::Class(Some(declared));
     let data = x.data(&[("WeaponTypeDefinition", Some(t))]);
-    assert_eq!(not_yet(x.same(Some(weapon), None, data)), (Missing::NotRead, class_not_ready("Engine.ToyDeclaredMIC")));
+    assert_eq!(
+        not_yet(x.same(Some(weapon), None, data)),
+        (Missing::NotPorted, class_not_ready("Engine.ToyDeclaredMIC"))
+    );
 }
 
-/// The hub's point 1: a ready class whose default object is not built yet is refused too (the construction would
-/// build it, a load).
+/// Abstract subclass carrying `CLASS_Abstract` (`0x1`) in its decoded `ClassBody` also returns `None` write-free.
+#[test]
+fn abstract_subclass_with_class_flag_returns_none_write_free() {
+    let dir = std::env::temp_dir().join(format!(
+        "ow-inventory-bwm-abs-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let eng_bytes = {
+        let mut d = Declarations::with_imports(&[
+            "Class",
+            "ScriptStruct",
+            "ObjectProperty",
+            "ClassProperty",
+            "ArrayProperty",
+            "StructProperty",
+            "NameProperty",
+            "FloatProperty",
+            "IntProperty",
+        ]);
+        let obj = d.real_class("Object", 0, 0, DEFAULT_CLASS_FLAGS, &[], None);
+        let iface = d.real_class("MaterialInterface", obj, obj, DEFAULT_CLASS_FLAGS, &[], None);
+        let mi = d.real_class("MaterialInstance", iface, obj, DEFAULT_CLASS_FLAGS | CLASS_ABSTRACT, &[], None);
+        d.real_class("ToyAbstractSubMI", mi, obj, DEFAULT_CLASS_FLAGS | CLASS_ABSTRACT, &[], None);
+        d.real_class("MaterialInstanceConstant", mi, obj, DEFAULT_CLASS_FLAGS, &[], None);
+        d.real_class("SkeletalMesh", obj, obj, DEFAULT_CLASS_FLAGS, &[], None);
+        // LinearColor struct on Object for WillowGame import.
+        let lc = d.struct_in(obj, "LinearColor", 0, None);
+        for f in ["R", "G", "B", "A"] {
+            d.prop("Float", lc, f, 0);
+        }
+        d.build()
+    };
+    let w = willow(false);
+    let files: Vec<(&str, &[u8])> = vec![("Engine.upk", &eng_bytes), ("WillowGame.upk", &w)];
+    let defs = DefStore::from_synthetic(&dir, &files, IdentityPolicy::FirstInScanOrder, ParityMode::Off).unwrap();
+    let mut vm = Vm::new(ObjectSpace::new(), defs, Rc::new(AttributeSystem::new_empty()), ParityMode::Off);
+    for c in [
+        "Engine.MaterialInstance",
+        "Engine.ToyAbstractSubMI",
+        "WillowGame.WeaponTypeDefinition",
+        "WillowGame.WillowWeapon",
+    ] {
+        vm.find_class(c).unwrap();
+    }
+    register(&mut vm).unwrap();
+    let wt_cls = vm.space.classes.by_path("WillowGame.WeaponTypeDefinition").unwrap();
+    let wt = ow_vm::interp::instantiate_from_defaults(&mut vm, wt_cls).unwrap();
+    let abs_sub = vm.space.classes.by_path("Engine.ToyAbstractSubMI").unwrap();
+    let p = vm.space.prop(wt_cls, "MaterialClass").unwrap();
+    vm.space.write(wt, ow_object::ids::PropAddr::scalar(p), Value::Class(Some(abs_sub))).unwrap();
+    let w_cls = vm.space.classes.by_path("WillowGame.WillowWeapon").unwrap();
+    let weapon = ow_vm::interp::instantiate_from_defaults(&mut vm, w_cls).unwrap();
+    let data_ty = vm.space.classes.struct_by_path("WillowGame.WillowWeapon.WeaponDefinitionData").unwrap();
+    let mut data = vm.space.classes.struct_defaults(data_ty).unwrap();
+    let layout = vm.space.classes.struct_layout(data_ty).unwrap();
+    let at = layout.field(vm.space.names.find("WeaponTypeDefinition").unwrap()).unwrap().0 as usize;
+    data.struct_mut().unwrap().fields[at] = Value::Object(Some(wt));
+
+    let writes_before = vm.space.heap.committed_writes();
+    let objs_before = vm.space.heap.handles().len();
+    let f = vm.find_function(PATH).unwrap();
+    let ret = vm.call(f, None, vec![Value::Object(Some(weapon)), Value::Object(None), data]).unwrap().ret;
+    assert_eq!(ret, Value::Object(None));
+    assert_eq!(vm.space.heap.committed_writes(), writes_before);
+    assert_eq!(vm.space.heap.handles().len(), objs_before);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Ready class whose default object is not built yet is `NotPorted` (the construction would build it, a load).
 #[test]
 fn a_class_whose_default_is_not_built_is_not_ready() {
     let mut x = fx();
@@ -383,23 +669,136 @@ fn a_class_whose_default_is_not_built_is_not_ready() {
     x.vm.find_class("Engine.ToyColdMIC").unwrap();
     let t = x.weapon_type(Some("Engine.ToyColdMIC"));
     let class = x.vm.space.classes.by_path("Engine.ToyColdMIC").unwrap();
-    assert!(!x.vm.space.heap.handles().into_iter().any(|o| matches!(x.vm.space.heap.get(o).unwrap().origin, Origin::Default { class: c } if c == class)));
+    assert!(!x.vm.space.heap.handles().into_iter().any(|o| {
+        matches!(x.vm.space.heap.get(o).unwrap().origin, Origin::Default { class: c } if c == class)
+    }));
     let data = x.data(&[("WeaponTypeDefinition", Some(t))]);
-    assert_eq!(not_yet(x.same(Some(weapon), None, data)), (Missing::NotRead, class_not_ready("Engine.ToyColdMIC")));
+    assert_eq!(
+        not_yet(x.same(Some(weapon), None, data)),
+        (Missing::NotPorted, class_not_ready("Engine.ToyColdMIC"))
+    );
 }
 
-/// Test 6: an elemental part with one `p_EmissiveColor` entry: the setter's `NotRead`, nothing created.
+/// `NATIVE_NAV_POINTS_AND_WEAPON_MATERIAL_GAPS.md` §3 step 6 & §4.1 step 6:
+/// - `MaterialInstanceConstant`: appends/overwrites `VectorParameterValues` in slot & entry order, zeroed GUID;
+/// - `MaterialInstanceTimeVarying`: appends `VectorParameterValueOverTime` (`StartTime = -1.0`, `bAutoActivate = true`,
+///   `CycleTime = 1.0`, other flags false/0) and updates existing CDO entry RGBA without clobbering timing fields;
+/// - Concrete base `MaterialInstance` subclass (`ToyBaseMI`): writes `Parent` unconditionally and skips vector params.
 #[test]
-fn a_vector_parameter_is_not_read() {
+fn vector_parameters_applied_for_mic_mitv_and_base() {
     let mut x = fx();
-    let weapon_type = x.weapon_type(Some("Engine.ToyMIC"));
-    let elemental = x.part("WillowGame.WeaponPartDefinition", None, true);
     let weapon = x.weapon;
-    let data = x.data(&[("WeaponTypeDefinition", Some(weapon_type)), ("ElementalPartDefinition", Some(elemental))]);
-    assert_eq!(not_yet(x.same(Some(weapon), None, data)), (Missing::NotRead, VECTOR_SETTER.to_string()));
+    let mat = x.export("Engine.Mati_Toy");
+
+    // 1. MIC: two parts in slot order; later slot overwrites same ParameterName; Prefix/Title ignored.
+    let wt_mic = x.weapon_type(Some("Engine.ToyMIC"));
+    let body = x.part_with(
+        "WillowGame.WeaponPartDefinition",
+        None,
+        &[("p_EmissiveColor", [1.0, 0.0, 0.0, 1.0]), ("p_Tint", [0.1, 0.2, 0.3, 1.0])],
+    );
+    let elemental = x.part_with(
+        "WillowGame.WeaponPartDefinition",
+        None,
+        &[("p_EmissiveColor", [0.0, 1.0, 0.5, 1.0])],
+    );
+    let prefix = x.part_with(
+        "WillowGame.WeaponNamePartDefinition",
+        None,
+        &[("p_IgnoredNamePart", [9.0, 9.0, 9.0, 1.0])],
+    );
+    let data = x.data(&[
+        ("WeaponTypeDefinition", Some(wt_mic)),
+        ("BodyPartDefinition", Some(body)),
+        ("ElementalPartDefinition", Some(elemental)),
+        ("PrefixPartDefinition", Some(prefix)),
+    ]);
+    let Value::Object(Some(mic_inst)) = x.call(Some(weapon), None, data).unwrap() else {
+        panic!();
+    };
+    let Value::Array(vpvs) = x.get(mic_inst, "VectorParameterValues") else {
+        panic!();
+    };
+    assert_eq!(vpvs.len(), 2, "two unique parameters (Prefix ignored, Elemental overwrote Body)");
+    assert_eq!(
+        ow_attr::eval::field(&x.vm.space, &vpvs[0], "ParameterName").unwrap(),
+        &Value::Name(x.vm.space.names.find("p_EmissiveColor").unwrap())
+    );
+    assert_eq!(rgba_of(&x.vm, &vpvs[0]), [0.0, 1.0, 0.5, 1.0]);
+    assert_eq!(
+        ow_attr::eval::field(&x.vm.space, &vpvs[1], "ParameterName").unwrap(),
+        &Value::Name(x.vm.space.names.find("p_Tint").unwrap())
+    );
+    assert_eq!(rgba_of(&x.vm, &vpvs[1]), [0.1, 0.2, 0.3, 1.0]);
+
+    // 2. MITV: pre-seed CDO with one entry (custom StartTime=2.5, CycleTime=4.0) to verify update preserves timing,
+    //    and append a brand-new parameter to verify native defaults (StartTime=-1.0, bAutoActivate=true, CycleTime=1.0).
+    let mitv_cls = x.vm.space.classes.by_path("Engine.ToyMITV").unwrap();
+    let mitv_cdo = default_object(&x.vm, mitv_cls).unwrap();
+    let vpv_prop = x.vm.space.prop(mitv_cls, "VectorParameterValues").unwrap();
+    let PropKind::Array(inner) = x.vm.space.classes.decl(vpv_prop).unwrap().kind.clone() else {
+        panic!();
+    };
+    let PropKind::Struct(tv_ty) = *inner else { panic!() };
+    let mut existing = x.vm.space.classes.struct_layout(tv_ty).unwrap().zero().clone();
+    let name_id = x.vm.space.names.intern("p_Tint");
+    let color = x.linear_color([0.1, 0.2, 0.3, 1.0]);
+    {
+        let layout = x.vm.space.classes.struct_layout(tv_ty).unwrap();
+        let idx = |n: &str| layout.field(x.vm.space.names.find(n).unwrap()).unwrap().0 as usize;
+        let s = existing.struct_mut().unwrap();
+        s.fields[idx("ParameterName")] = Value::Name(name_id);
+        s.fields[idx("StartTime")] = Value::Float(2.5);
+        s.fields[idx("CycleTime")] = Value::Float(4.0);
+        s.fields[idx("ParameterValue")] = color;
+    }
+    x.set(mitv_cdo, "VectorParameterValues", Value::array(vec![existing]));
+
+    let wt_mitv = x.weapon_type(Some("Engine.ToyMITV"));
+    let body_tv = x.part_with(
+        "WillowGame.WeaponPartDefinition",
+        None,
+        &[("p_Tint", [0.4, 0.5, 0.6, 1.0]), ("p_NewTV", [0.8, 0.7, 0.6, 1.0])],
+    );
+    let data = x.data(&[
+        ("WeaponTypeDefinition", Some(wt_mitv)),
+        ("BodyPartDefinition", Some(body_tv)),
+    ]);
+    let Value::Object(Some(mitv_inst)) = x.call(Some(weapon), None, data).unwrap() else {
+        panic!();
+    };
+    let Value::Array(tv_vpvs) = x.get(mitv_inst, "VectorParameterValues") else {
+        panic!();
+    };
+    assert_eq!(tv_vpvs.len(), 2);
+    // Entry 0 (updated existing): RGBA updated, StartTime/CycleTime preserved!
+    assert_eq!(rgba_of(&x.vm, &tv_vpvs[0]), [0.4, 0.5, 0.6, 1.0]);
+    assert_eq!(ow_attr::eval::field(&x.vm.space, &tv_vpvs[0], "StartTime").unwrap(), &Value::Float(2.5));
+    assert_eq!(ow_attr::eval::field(&x.vm.space, &tv_vpvs[0], "CycleTime").unwrap(), &Value::Float(4.0));
+    // Entry 1 (fresh append): native defaults applied!
+    assert_eq!(rgba_of(&x.vm, &tv_vpvs[1]), [0.8, 0.7, 0.6, 1.0]);
+    assert_eq!(ow_attr::eval::field(&x.vm.space, &tv_vpvs[1], "StartTime").unwrap(), &Value::Float(-1.0));
+    assert_eq!(ow_attr::eval::field(&x.vm.space, &tv_vpvs[1], "bLoop").unwrap(), &Value::Bool(false));
+    assert_eq!(ow_attr::eval::field(&x.vm.space, &tv_vpvs[1], "bAutoActivate").unwrap(), &Value::Bool(true));
+    assert_eq!(ow_attr::eval::field(&x.vm.space, &tv_vpvs[1], "CycleTime").unwrap(), &Value::Float(1.0));
+    assert_eq!(ow_attr::eval::field(&x.vm.space, &tv_vpvs[1], "bNormalizeTime").unwrap(), &Value::Bool(false));
+    assert_eq!(ow_attr::eval::field(&x.vm.space, &tv_vpvs[1], "OffsetTime").unwrap(), &Value::Float(0.0));
+    assert_eq!(ow_attr::eval::field(&x.vm.space, &tv_vpvs[1], "bOffsetFromEnd").unwrap(), &Value::Bool(false));
+
+    // 3. Base MaterialInstance concrete subclass (ToyBaseMI): Parent written, vector params are an exact no-op.
+    let wt_base = x.weapon_type(Some("Engine.ToyBaseMI"));
+    let mat_part = x.part_with("WillowGame.WeaponPartDefinition", Some(mat), &[("p_BaseIgnored", [1.0, 1.0, 1.0, 1.0])]);
+    let data = x.data(&[
+        ("WeaponTypeDefinition", Some(wt_base)),
+        ("MaterialPartDefinition", Some(mat_part)),
+    ]);
+    let Value::Object(Some(base_inst)) = x.call(Some(weapon), None, data).unwrap() else {
+        panic!();
+    };
+    assert_eq!(x.get(base_inst, "Parent"), Value::Object(Some(mat)));
 }
 
-/// The hub's point 4: a name part carrying an entry, and a part whose array is empty, refuse nothing.
+/// Name parts carrying an entry and empty part arrays refuse nothing.
 #[test]
 fn name_parts_and_empty_arrays_refuse_nothing() {
     let mut x = fx();
@@ -412,51 +811,65 @@ fn name_parts_and_empty_arrays_refuse_nothing() {
         ("PrefixPartDefinition", Some(prefix)),
         ("BodyPartDefinition", Some(body)),
     ]);
-    assert!(matches!(x.call(Some(weapon), None, data).unwrap(), Value::Object(Some(_))));
+    let Value::Object(Some(inst)) = x.call(Some(weapon), None, data).unwrap() else {
+        panic!();
+    };
+    let Value::Array(vpvs) = x.get(inst, "VectorParameterValues") else {
+        panic!();
+    };
+    assert!(vpvs.is_empty());
 }
 
-/// Test 7: a lazy Material part, or a lazy `Material`: the "not loaded" `NotRead`, nothing loaded.
+/// Lazy Material part or lazy `Material`: `NotPorted` (`NOT_LOADED`), nothing loaded.
 #[test]
-fn lazy_parts_and_materials_are_not_read() {
+fn lazy_parts_and_materials_are_not_ported() {
     let mut x = fx();
     let weapon_type = x.weapon_type(Some("Engine.ToyMIC"));
     let weapon = x.weapon;
     let lazy_part = x.handle("Part");
-    let data = x.data(&[("WeaponTypeDefinition", Some(weapon_type)), ("MaterialPartDefinition", Some(lazy_part))]);
-    assert_eq!(not_yet(x.same(Some(weapon), None, data)), (Missing::NotRead, NOT_LOADED.to_string()));
+    let data = x.data(&[
+        ("WeaponTypeDefinition", Some(weapon_type)),
+        ("MaterialPartDefinition", Some(lazy_part)),
+    ]);
+    assert_eq!(not_yet(x.same(Some(weapon), None, data)), (Missing::NotPorted, NOT_LOADED.to_string()));
     let lazy_mat = x.handle("Mat");
     let part = x.part("WillowGame.WeaponPartDefinition", Some(lazy_mat), false);
-    let data = x.data(&[("WeaponTypeDefinition", Some(weapon_type)), ("MaterialPartDefinition", Some(part))]);
-    assert_eq!(not_yet(x.same(Some(weapon), None, data)), (Missing::NotRead, NOT_LOADED.to_string()));
+    let data = x.data(&[
+        ("WeaponTypeDefinition", Some(weapon_type)),
+        ("MaterialPartDefinition", Some(part)),
+    ]);
+    assert_eq!(not_yet(x.same(Some(weapon), None, data)), (Missing::NotPorted, NOT_LOADED.to_string()));
     for o in [lazy_part, lazy_mat] {
         assert!(x.vm.defs.is_unloaded(&x.vm.space, o), "still unloaded");
     }
 }
 
-/// Test 8: `MaterialVectorParameterValues` not an array of `VectorParameterValue`: a script error naming it.
+/// `MaterialVectorParameterValues` not an array of `VectorParameterValue`: a script error naming it.
 #[test]
 fn a_mistyped_vector_parameter_array_is_a_script_error() {
     let mut x = fx_with(ParityMode::Off, true);
     let weapon_type = x.weapon_type(Some("Engine.ToyMIC"));
     let body = x.obj("WillowGame.WeaponPartDefinition");
     let weapon = x.weapon;
-    let data = x.data(&[("WeaponTypeDefinition", Some(weapon_type)), ("BodyPartDefinition", Some(body))]);
-    match x.same(Some(weapon), None, data) {
-        Err(VmError::Script { message, .. }) => assert!(message.contains("MaterialVectorParameterValues"), "{message}"),
-        other => panic!("{other:?}"),
-    }
+    let data = x.data(&[
+        ("WeaponTypeDefinition", Some(weapon_type)),
+        ("BodyPartDefinition", Some(body)),
+    ]);
+    let message = script_err(x.same(Some(weapon), None, data));
+    assert!(message.contains("MaterialVectorParameterValues"), "{message}");
 }
 
-/// The hub's point 3: no weapon passed (the game's default outer): `NotRead`, nothing created.
+/// `NATIVE_NAV_POINTS_AND_WEAPON_MATERIAL_GAPS.md` §4.1 step 5: `Weapon == None` returns `None` write-free
+/// (`StaticAllocateObject` logs `"NotPackaged"` and returns null).
 #[test]
-fn no_weapon_is_not_read() {
+fn no_weapon_returns_none_write_free() {
     let mut x = fx();
     let weapon_type = x.weapon_type(Some("Engine.ToyMIC"));
     let data = x.data(&[("WeaponTypeDefinition", Some(weapon_type))]);
-    assert_eq!(not_yet(x.same(None, None, data)), (Missing::NotRead, NO_WEAPON.to_string()));
+    assert_eq!(x.same(None, None, data).unwrap(), Value::Object(None));
 }
 
-/// Test 9: Reference binds nothing.
+/// `ParityMode::Reference` binds nothing.
 #[test]
 fn reference_binds_nothing() {
     let x = fx_with(ParityMode::Reference, false);
