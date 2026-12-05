@@ -21,13 +21,14 @@ Record the complete behavior specifications and host-boundary reclassifications 
 
 1. **`crates/ow-world/src/actors/component_attach.rs` (6 of 6 `NotRead` sites closed):**
    - **`AllComponents` pre-pass (`PRE_PASS`):** `ForceUpdateComponents(false, false)` runs `MarkComponentsAsDirty(false)`
-     when `GIsGame` is set: snapshots `AllComponents` and, for non-`bStatic` actors, calls `BeginDeferredReattach()`
-     (setting `bNeedsReattach = true`, with immediate `UpdateComponentsInternal(false)` only if `Owner` has `bStatic` or
-     `bTickIsDisabled`); for `bStatic` actors, detaches attached entries and clears `Scene`/`Owner`.
+     when the engine's active gameplay-mode flag is set: snapshots `AllComponents` and, for non-`bStatic` actors, calls
+     `BeginDeferredReattach()` (setting `bNeedsReattach = true`, with immediate `UpdateComponentsInternal(false)` only
+     if `Owner` has `bStatic` or `bTickIsDisabled`); for `bStatic` actors, detaches attached entries and clears
+     `Scene`/`Owner`.
    - **Non-copy `Components` entry (`NOT_A_COPY`):** `UpdateComponentsInternal(false)` checks no copy guard and attaches
      every non-null entry; protecting shared uncloned components is a host instancing boundary (`NotPorted`).
    - **Duplicate `Components` entry (`LISTED_TWICE`):** Second visit enters `ConditionalAttach` with `bAttached == true`
-     and both dirty bits clear -> exact reflected no-op (no duplicate append to `AllComponents`).
+     and both dirty bits clear, yielding an exact reflected no-op (no duplicate append to `AllComponents`).
    - **Unloaded / short-slot component:** Reclassified to `NotPorted` (host residency boundary).
    - **Already-attached component (`ATTACHED`):** `ConditionalAttach` detaches and re-attaches when `bNeedsReattach` is
      true, clears `bNeedsUpdateTransform` and calls `UpdateTransform` when only `bNeedsUpdateTransform` is true, and

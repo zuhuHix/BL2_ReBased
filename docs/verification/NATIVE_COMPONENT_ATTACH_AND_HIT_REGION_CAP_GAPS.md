@@ -46,19 +46,19 @@ This note closes all **12** remaining `NotRead` stops across two native modules:
 |---|---|---|---|
 | CA1 | `plan` (line 274, `PRE_PASS`) | Source's `AllComponents` is non-empty | Implement `MarkComponentsAsDirty` pre-pass rule (section 2.2); shared/unowned entries or unmodeled `bStatic`/non-`AIComponent` detach reclassify to `NotPorted` |
 | CA2 | `plan` (line 286, `NOT_A_COPY`) | A `Components` entry is not one of this spawn's template-instanced copies | Native performs no copy guard (section 2.3); host shared-object protection reclassifies from `NotRead` to `NotPorted` |
-| CA3 | `plan` (line 295, `LISTED_TWICE`) | Same component appears more than once in `Components` | Implement directly (section 2.4): second visit enters the `bAttached == true` path with both dirty bits clear -> reflected no-op (no duplicate append to `AllComponents`) |
+| CA3 | `plan` (line 295, `LISTED_TWICE`) | Same component appears more than once in `Components` | Implement directly (section 2.4): second visit enters the `bAttached == true` path with both dirty bits clear, yielding a reflected no-op (no duplicate append to `AllComponents`) |
 | CA4 | `plan` (line 300, unloaded / short-slot component) | Template component is an unloaded definition handle or short-slot stand-in | Reclassify to `NotPorted` (host residency / lazy-load boundary) |
 | CA5 | `plan` (line 319, `ATTACHED`) | Component already has `bAttached == true` | Implement `ConditionalAttach` already-attached branches (section 2.5); unmodeled non-`AIComponent` scene detach/transform refresh reclassifies to `NotPorted` |
 | CA6 | `plan` (line 324, `OTHER_AI_CLASS`) | `AIComponent` subclass other than `GearboxFramework.AIComponent` and `WillowGame.WillowAIComponent` | Implement directly for ALL `AIComponent` subclasses (section 2.6): all 5 classes share identical native attach/detach/transform/validity entries |
 
-### 2.2 The `AllComponents` pre-pass (`ForceUpdateComponents` -> `MarkComponentsAsDirty`, closes CA1)
+### 2.2 The `AllComponents` pre-pass (`ForceUpdateComponents` and `MarkComponentsAsDirty`, closes CA1)
 
 Status: **UNVERIFIED** in the running game (high confidence from binary inspection).
 
-During actor spawn, `UWorld::SpawnActor` calls `AActor::ForceUpdateComponents(bCollisionUpdate = false, bTransformOnly = false)`
+During actor spawn, world actor spawning calls `Engine.Actor.ForceUpdateComponents(bCollisionUpdate = false, bTransformOnly = false)`
 after setting `Location` and `Rotation`:
 
-1. **Gameplay gate:** When the engine's gameplay flag (`GIsGame`) is set (always true in gameplay, false in editor
+1. **Gameplay gate:** When the engine's active gameplay-mode flag is set (always true during gameplay, false in editor
    commandlets), `ForceUpdateComponents` first invokes `MarkComponentsAsDirty(bTransformOnly = false)`:
    - Copies `this.AllComponents` into a temporary local snapshot array.
    - Iterates each non-null component `c` in the snapshot in order:
@@ -91,10 +91,11 @@ after setting `Location` and `Rotation`:
 
 Status: **UNVERIFIED** in the running game (high confidence from binary inspection).
 
-`AActor::UpdateComponentsInternal(false)` performs **no** ownership or template-copy check on `this.Components`. It
-iterates every non-null entry of `this.Components` in array order and invokes `ConditionalAttach(World.Scene, this,
-LocalToWorld, bUseOrthonormalizedLighting ? &DrawScale3D : null, false)` directly. If an entry was not cloned by
-sub-object instancing, the native overwrites `Owner` and flags on that shared object.
+`Engine.Actor.UpdateComponentsInternal(false)` performs **no** ownership or template-copy check on `this.Components`. It
+iterates every non-null entry of `this.Components` in array order and invokes `ConditionalAttach` with the world's
+scene, `this`, the actor's local-to-world transform, optional `DrawScale3D` when `bUseOrthonormalizedLighting` is set,
+and `bCollisionUpdate = false`. If an entry was not cloned by sub-object instancing, the native overwrites `Owner` and
+flags on that shared object.
 
 **Host implementation guidance:**
 
@@ -106,7 +107,7 @@ sub-object instancing, the native overwrites `Owner` and flags on that shared ob
 
 Status: **UNVERIFIED** in the running game (high confidence from binary inspection).
 
-`AActor::UpdateComponentsInternal(false)` does **not** deduplicate `this.Components`; it calls `ConditionalAttach` once
+`Engine.Actor.UpdateComponentsInternal(false)` does **not** deduplicate `this.Components`; it calls `ConditionalAttach` once
 per non-null slot in array order. On the second visit to a component `c` that was already attached on its first visit:
 
 1. The first visit's `Attach` cleared `c.bNeedsReattach = false` and `c.bNeedsUpdateTransform = false`, set
@@ -129,7 +130,7 @@ per non-null slot in array order. On the second visit to a component `c` that wa
 
 Status: **UNVERIFIED** in the running game (high confidence from binary inspection).
 
-`UActorComponent::ConditionalAttach(InScene, InOwner, LocalToWorld, InDrawScale3D, bCollisionUpdate)` executes the
+`Engine.ActorComponent.ConditionalAttach(InScene, InOwner, LocalToWorld, InDrawScale3D, bCollisionUpdate)` executes the
 following exact sequence when `bCollisionUpdate` is false:
 
 1. Sets `this.bSkipChildComponentUpdate = true`.
@@ -183,11 +184,11 @@ Across all 9 cooked script packages, `GearboxFramework.AIComponent` has **exactl
 4. `WillowGame.WillowAIDenComponent` (native, extends `WillowAIComponent`)
 5. `WillowGame.WillowAIEncounterComponent` (script-only, extends `WillowAIDenComponent`)
 
-Binary vtable inspection confirms that **all 4 native classes** (and therefore `WillowAIEncounterComponent` and any
-script subclass) share the **exact same** virtual entries for `SetParentToWorld`, `SetOwner`/scale, `Attach`
-(`UActorComponent::Attach`: sets `bAttached = true` and appends `this` to `Owner.AllComponents`), `UpdateTransform`
-(exact no-op), `Detach` (`UActorComponent::Detach`: clears `bAttached = false` and removes `this` from
-`Owner.AllComponents`), and `IsValidComponent`.
+Binary dispatch-table inspection confirms that **all 4 native classes** (and therefore `WillowAIEncounterComponent`
+and any script subclass) share the **exact same** virtual entries for `SetParentToWorld`, `SetOwner`/scale, `Attach`
+(`Engine.ActorComponent.Attach`: sets `bAttached = true` and appends `this` to `Owner.AllComponents`),
+`UpdateTransform` (exact no-op), `Detach` (`Engine.ActorComponent.Detach`: clears `bAttached = false` and removes
+`this` from `Owner.AllComponents`), and `IsValidComponent`.
 
 **Host implementation guidance:**
 
@@ -215,18 +216,18 @@ Status: **UNVERIFIED** in the running game (high confidence from binary inspecti
 
 Across all 9 cooked script packages, **exactly 3** native class families implement `WillowGame.IHitRegionConsumer`:
 
-1. **`WillowGame.WillowPawn`** (and all subclasses, 5 native vtables):
+1. **`WillowGame.WillowPawn`** (and all subclasses, 5 native dispatch tables):
    - Checks `this.MyHitRegionHelper != None`; if null, returns immediately (no-op).
-   - Calls `MyHitRegionHelper.AddDamageToHitRegion(this, &this.ReplicatedBehaviorConsumerState, DamageSummary,
-     InstigatedBy, DamageType, DamageTypeDefinition, HitRegion, this.HitRegionHealthScaleAttribute, HitLocation,
-     HitMomentum)`.
-2. **`WillowGame.WillowVehicle`** (and all subclasses, 5 native vtables):
+   - Calls `MyHitRegionHelper.AddDamageToHitRegion` passing `this`, `this.ReplicatedBehaviorConsumerState`,
+     `DamageSummary`, `InstigatedBy`, `DamageType`, `DamageTypeDefinition`, `HitRegion`,
+     `this.HitRegionHealthScaleAttribute`, `HitLocation`, and `HitMomentum`.
+2. **`WillowGame.WillowVehicle`** (and all subclasses, 5 native dispatch tables):
    - Identical: checks `this.MyHitRegionHelper != None`; if null, returns immediately (no-op).
-   - Calls `MyHitRegionHelper.AddDamageToHitRegion` with `this`, `&this.ReplicatedBehaviorConsumerState`, and
+   - Calls `MyHitRegionHelper.AddDamageToHitRegion` with `this`, `this.ReplicatedBehaviorConsumerState`, and
      `this.HitRegionHealthScaleAttribute`.
-3. **`WillowGame.WillowInteractiveObject`** (and all subclasses, 13 native vtables):
+3. **`WillowGame.WillowInteractiveObject`** (and all subclasses, 13 native dispatch tables):
    - Identical: checks `this.MyHitRegionHelper != None`; if null, returns immediately (no-op).
-   - Calls `MyHitRegionHelper.AddDamageToHitRegion` with `this`, `&this.ConsumerHandle`, and
+   - Calls `MyHitRegionHelper.AddDamageToHitRegion` with `this`, `this.ConsumerHandle`, and
      `this.HitRegionHealthScaleAttribute`.
 
 **Any other actor class** does not implement `IHitRegionConsumer`. In `WillowDamagePipeline.AdjustDamage`, the
@@ -329,7 +330,7 @@ When a reaction passes all checks above:
        `IBehaviorProvider.SpecializedBehaviorEvent`) on `HitRegion.BehaviorProviderDefinition` through the consumer
        handle with 5 arguments: `(InstigatedBy, local_hit_location, HitMomentum, DamageType, DamageTypeDefinition)`,
        where `local_hit_location` is `HitLocation` transformed into `Owner`'s local space (`WorldToLocal`).
-     - **Consumer reaction hook (`IHitRegionConsumer::PlayDamageReaction`):**
+     - **Consumer reaction hook (`WillowGame.IHitRegionConsumer.PlayDamageReaction`):**
        - **`WillowPawn`:** If `reaction.DamageSpecialMove` is null, exact no-op. Otherwise, when `!dies` (or the pawn
          has no death-special-move override), plays `reaction.DamageSpecialMove` via `SpecialMoveComponent` (play rate
          1.0); when dying without override, sets `this.CurrentDeathAnimation = reaction.DamageSpecialMove` and updates
@@ -337,7 +338,7 @@ When a reaction passes all checks above:
        - **`WillowInteractiveObject`:** If `reaction.DamageSpecialMove` is non-null, notifies its special-move/effect
          hook and plays `reaction.DamageSpecialMove` on its `SpecialMoveComponent` (if non-null).
        - **`WillowVehicle`:** Exact no-op.
-2. **Replication hook (`IHitRegionConsumer::ReplicateDamageEffect`):**
+2. **Replication hook (`WillowGame.IHitRegionConsumer.ReplicateDamageEffect`):**
    - **`WillowPawn`:** Only when `this.Role == ROLE_Authority` (enum value 3):
      - If `ReplicatedGoreEffect.HitRegion != HitRegion`, OR `ReplicatedGoreEffect.InstigatedBy != InstigatedBy`, OR
        `ReplicatedGoreEffect.Momentum != HitMomentum`, OR bit 0 of `ReplicatedGoreEffect.GoreDataIndex` differs from
@@ -366,12 +367,12 @@ Status: **UNVERIFIED** in the running game (high confidence from binary inspecti
 When `left <= 0.001` and `!record.bHasGored`:
 
 1. Sets `record.Damage = M`.
-2. **Runs `HitRegion.RegionDeathBehaviors` (`UBehaviorBase::RunBehaviors`):**
+2. **Runs `HitRegion.RegionDeathBehaviors` (`GearboxFramework.BehaviorBase.RunBehaviors`):**
    - Iterates `HitRegion.RegionDeathBehaviors` in index order, skipping any null (`None`) element.
    - For each non-null `BehaviorBase`, runs it with context `Owner` and instigator `Owner.Instigator`.
    - Note: if `RegionDeathBehaviors` is empty or contains only null (`None`) entries, this step is an exact no-op.
 3. Sets `record.bHasGored = true`.
-4. **Raises `OnRegionDeath` (`UBodyHitRegionDefinition::OnRegionDeath`):**
+4. **Raises `OnRegionDeath` (`WillowGame.BodyHitRegionDefinition.OnRegionDeath`):**
    - Evaluates `ShouldCensorContent()`.
    - Raises the `"OnRegionDeath"` behavior event on `HitRegion.BehaviorProviderDefinition` through the consumer handle
      with the censorship flag and 3 arguments: `(InstigatedBy, local_hit_location, HitMomentum)`.

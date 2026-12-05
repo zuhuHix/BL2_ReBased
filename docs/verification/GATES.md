@@ -65,7 +65,7 @@ docs/native-component-attach-and-hit-region-cap-gaps from main 36afe723):** AI-a
 `NATIVE_COMPONENT_ATTACH_AND_HIT_REGION_CAP_GAPS.md` closes all 12 remaining `NotRead` stops across
 `crates/ow-world/src/actors/component_attach.rs` (6 sites) and `crates/ow-combat/src/hit_region_cap.rs` (6 sites):
 (1) `Actor.ForceUpdateComponents` / `ActorComponent.ConditionalAttach` records the `MarkComponentsAsDirty` pre-pass
-over `AllComponents` (gated on `GIsGame` and `bStatic`), confirms `UpdateComponentsInternal` has no copy guard (host
+over `AllComponents` (gated on the engine's active gameplay-mode flag and `bStatic`), confirms `UpdateComponentsInternal` has no copy guard (host
 shared-object protection reclassifies to `NotPorted`), confirms duplicate `Components` entries are a reflected no-op on
 their second visit, documents the three `bAttached == true` branches (`bNeedsReattach`, `bNeedsUpdateTransform`, or
 neither), and confirms all 5 `AIComponent` classes (`AIComponent`, `WillowAIComponent`, `WillowAIBlackboardComponent`,
