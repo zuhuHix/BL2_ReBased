@@ -38,7 +38,11 @@ fn fx_in(mode: ParityMode) -> Fx {
     vm.space.classes.define("Test.EngineWithNoLevel", Some(object), vec![]).unwrap();
     let props = vec![decl(&mut vm, "PhysXLevel", PropKind::Float)];
     vm.space.classes.define("Test.EngineWithAFloatLevel", Some(object), props).unwrap();
-    let props = vec![decl(&mut vm, "bHasPhysicsAssetInstance", PropKind::Bool), decl(&mut vm, "bSkelCompFixed", PropKind::Bool)];
+    let props = vec![
+        decl(&mut vm, "bHasPhysicsAssetInstance", PropKind::Bool),
+        decl(&mut vm, "bSkelCompFixed", PropKind::Bool),
+        decl(&mut vm, "PhysicsAssetInstance", PropKind::Object { class: object }),
+    ];
     let skeletal = vm.space.classes.define("Engine.SkeletalMeshComponent", Some(object), props).unwrap();
     let field = vm.space.classes.define("Engine.NxForceFieldComponent", Some(object), vec![]).unwrap();
     let declare = |vm: &mut Vm, path: &str, key: &str, owner: ClassId, params: Vec<PropertyDecl>, result: Option<PropertyDecl>| {
@@ -204,8 +208,10 @@ fn the_harness_setting_writes_0_to_2_and_logs_it() {
 }
 
 /// Test 8: `SetHasPhysicsAssetInstance(true)` with the flag set writes nothing; with it clear, the physics
-/// `LayerAbsent`, the flag still clear. True to false is the tear-down `NotRead`; an unloaded component the not-loaded
-/// `NotRead`.
+/// `LayerAbsent`, the flag still clear. True to false checks `PhysicsAssetInstance` (gaps section 6.2): when `None`,
+/// `TermArticulated(NULL)` is a no-op so `bHasPhysicsAssetInstance` clears directly (leaving `bSkelCompFixed`
+/// untouched); when non-`None`, tearing down live PhysX state is `LayerAbsent(RIGID_LAYER)` write-free. An unloaded
+/// component is `NotPorted`.
 #[test]
 fn set_has_physics_asset_instance_refuses_the_instance() {
     let mut x = fx();
@@ -216,11 +222,39 @@ fn set_has_physics_asset_instance_refuses_the_instance() {
     assert_eq!(x.get(c, "bHasPhysicsAssetInstance"), Value::Bool(false));
     assert_eq!(x.set_has(c, false).unwrap(), Value::None, "clear and asked clear: nothing");
     x.set(c, "bHasPhysicsAssetInstance", Value::Bool(true));
+    x.set(c, "bSkelCompFixed", Value::Bool(true));
     assert_eq!(x.set_has(c, true).unwrap(), Value::None, "set and asked set: nothing");
-    assert_eq!(not_yet(x.set_has(c, false)), (Missing::NotRead, TEAR_DOWN.to_string()));
+    // True -> false with PhysicsAssetInstance == None: TermArticulated(NULL) no-op, flag cleared, bSkelCompFixed kept.
+    let f = x.set_has;
+    assert_eq!(x.vm.call(f, Some(c), vec![Value::Bool(false), Value::Bool(false)]).unwrap().ret, Value::None);
+    assert_eq!(x.get(c, "bHasPhysicsAssetInstance"), Value::Bool(false));
+    assert_eq!(x.get(c, "bSkelCompFixed"), Value::Bool(true), "bSkelCompFixed untouched");
+    // True -> false with PhysicsAssetInstance != None: LayerAbsent(RIGID_LAYER) write-free.
+    let phys_inst = x.make("Core.Object");
+    x.set(c, "bHasPhysicsAssetInstance", Value::Bool(true));
+    x.set(c, "PhysicsAssetInstance", Value::Object(Some(phys_inst)));
+    let before = x.marks();
+    match x.set_has(c, false) {
+        Err(VmError::NotYet(n)) => {
+            assert!(matches!(&n.missing, Missing::LayerAbsent(l) if *l == RIGID_LAYER), "{n:?}");
+            assert_eq!(n.what.as_ref(), TEAR_DOWN);
+            assert_eq!(n.record, RECORD_GAPS);
+        }
+        other => panic!("expected LayerAbsent, got {other:?}"),
+    }
+    assert_eq!(x.marks(), before, "tear-down with live instance must be write-free");
+    assert_eq!(x.get(c, "bHasPhysicsAssetInstance"), Value::Bool(true));
+    // Unloaded/lazy component: NotPorted (gaps section 6.1).
     let skeletal = x.skeletal;
     let lazy = x.vm.space.alloc_stand_in(skeletal, "Lazy", Origin::Default { class: skeletal }).unwrap();
-    assert_eq!(not_yet(x.set_has(lazy, true)), (Missing::NotRead, NOT_LOADED.to_string()));
+    match x.set_has(lazy, true) {
+        Err(VmError::NotYet(n)) => {
+            assert_eq!(n.missing, Missing::NotPorted);
+            assert_eq!(n.what.as_ref(), NOT_LOADED);
+            assert_eq!(n.record, RECORD_GAPS);
+        }
+        other => panic!("expected NotPorted, got {other:?}"),
+    }
 }
 
 /// 2.C: `DoInitRBPhys` is the physics `LayerAbsent`, nothing written.

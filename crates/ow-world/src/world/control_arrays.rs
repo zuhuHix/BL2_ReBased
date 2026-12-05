@@ -32,16 +32,19 @@
 //!
 //! **Preflight refusals** (each before any write, so never marked "stopped after partial writes"):
 //! - a field missing or of another kind: `VmError::Script` naming it;
-//! - more than 255 lists: `NotYet { NotRead }` ([`TOO_MANY_LISTS`]);
-//! - a reached template control whose saved `ControlTickTag` already is the new tag: `NotYet { NotRead }`
-//!   ([`TAG_COLLISION`]), as #561's node rule.
+//! - `SkelControlLists` with >255 entries mirror native `(u8)i` byte truncation (`NATIVE_WORLD_LEVEL_CONTROL_AND_SPAWN_GAPS.md`
+//!   section 5.1, UNVERIFIED in game: index 255 stores `255 == NO_LIST`, allowing a later list for the same bone to
+//!   overwrite it; index 256 wraps to `0`, etc.);
+//! - a reached control whose `ControlTickTag` already equals `tag` (either shared across lists or pre-tagged) is skipped
+//!   without error or duplicate append while `bPostPhysicsController` and `NextControl` continue unchanged (section 5.2,
+//!   UNVERIFIED in game).
 //!
 //! A looping chain and an unloaded control are the copy's own gather's refusals (#557's rule, before this runs).
 //! The note's texts, kinds and the order of the checks are kept in this file only.
 
 use std::rc::Rc;
 
-use ow_core::{DetMap, NotYet};
+use ow_core::{DetMap, DetSet, NotYet};
 use ow_object::ids::ObjRef;
 use ow_object::layout::PropKind;
 use ow_object::value::Value;
@@ -54,6 +57,8 @@ use crate::world::skeletal::ReferenceSkeleton;
 
 /// The analyst note.
 pub const RECORD: &str = "docs/verification/NATIVE_COPY_COMPONENT_PASS.md";
+/// The follow-up analyst record closing all remaining `NotRead` stops in this module (UNVERIFIED in game).
+pub const RECORD_GAPS: &str = "docs/verification/NATIVE_WORLD_LEVEL_CONTROL_AND_SPAWN_GAPS.md";
 /// The component pass's refusal for a set `MorphSets` entry (section 6, rule 1).
 pub const MORPH_SETS: &str = "the tree initialisation's component pass: the morph-target map of MorphSets";
 /// More lists than a byte index can tell apart from 255 (section 6, rule 3).
@@ -163,9 +168,6 @@ pub fn plan(vm: &Vm, component: ObjRef, tree: ObjRef, tick_tag: i32, ticks: usiz
         return Ok(base);
     };
     let skeleton = crate::world::per_bone_weights::skeleton(vm, mesh)?;
-    if lists.len() > MAX_LISTS {
-        return Err(NotYet::not_read(TOO_MANY_LISTS, RECORD).into());
-    }
     build(vm, &skeleton, &lists, Arrays { tag, build: true, ..base })
 }
 
@@ -176,7 +178,9 @@ fn build(vm: &Vm, skeleton: &Rc<ReferenceSkeleton>, lists: &[Value], mut out: Ar
     out.index = vec![NO_LIST; bones];
     let mut tags: DetMap<ObjRef, i32> = DetMap::new();
     for (i, list) in lists.iter().enumerate() {
-        let byte = u8::try_from(i).map_err(|_| NotYet::not_read(TOO_MANY_LISTS, RECORD))?;
+        // Section 5.1 (UNVERIFIED in game): native InitSkelControls iterates i with no >255 check and truncates to u8
+        // (so index 255 stores 255 == NO_LIST and 256 wraps to 0).
+        let byte = (i & 0xFF) as u8;
         let name = match field(vm, list, "BoneName", "SkelControlListHead")? {
             Value::Name(n) => n,
             other => return Err(script(format!("SkelControlLists.BoneName holds {}, not a name", other.kind_name()))),
@@ -194,19 +198,19 @@ fn build(vm: &Vm, skeleton: &Rc<ReferenceSkeleton>, lists: &[Value], mut out: Ar
             continue;
         }
         out.index[bone] = byte;
-        // The copy's gather refused a loop before this runs (#557's rule), so the chain ends.
+        // Guard against looping NextControl chains even when called directly outside anim_tree_copy::plan.
+        let mut chain_seen = DetSet::new();
         let mut next = head;
         while let Some(c) = next {
+            if !chain_seen.insert(c) {
+                return Err(script("a skeletal control list that loops back on itself".into()));
+            }
             control_fields(vm, c)?;
+            // Section 5.2 (UNVERIFIED in game): if ControlTickTag already equals tag, skip modifying/appending
+            // without error while still checking bPostPhysicsController and advancing NextControl.
             let now = match tags.get(&c) {
                 Some(&t) => t,
-                None => {
-                    let saved = int_of(vm, c, "ControlTickTag")?;
-                    if saved == tag {
-                        return Err(NotYet::not_read(TAG_COLLISION, RECORD).into());
-                    }
-                    saved
-                }
+                None => int_of(vm, c, "ControlTickTag")?,
             };
             if now != tag {
                 tags.insert(c, tag);
