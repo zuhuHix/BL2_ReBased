@@ -3,20 +3,22 @@
 //! `WillowInventory.IsDLCRequirementMet`, `WillowWeapon.GetResourcePoolContext` and
 //! `AttributeExpression.EvaluateExpressions`. AI-assisted (Claude Code).
 //!
-//! **Clean room.** Implemented from docs/verification/NATIVE_UPDATE_AMMO_COUNTS_AND_TAKE.md sections 3.1, 3.2, 3.6,
-//! 3.8 and 4.2 alone (lane ANALYST-UPDATEAMMOCOUNTS, #785, landed at 0195ce94); this lane did not read the executable. **Every
-//! rule is UNVERIFIED in the running game.** Reference binds nothing (the stub policy answers).
+//! **Clean room.** Implemented from `docs/verification/NATIVE_UPDATE_AMMO_COUNTS_AND_TAKE.md` sections 3.1, 3.2, 3.6,
+//! 3.8 and 4.2 alone (lane ANALYST-UPDATEAMMOCOUNTS, #785, landed at 0195ce94) and
+//! `docs/verification/NATIVE_INVENTORY_PICKUP_TAKE_AND_HUD_HARNESS_GAPS.md` section 1 (decision 2026-12-05-99); this
+//! lane did not read the executable. **Every rule is UNVERIFIED in the running game.** Reference binds nothing (the
+//! stub policy answers).
 //!
-//! **`UpdateAmmoCounts(bSilent)`** (3.1). The preflight writes and loads nothing:
+//! **`UpdateAmmoCounts(bSilent)`** (3.1; gaps 1.1). The preflight writes and loads nothing:
 //! - no world globals object: nothing;
 //! - the globals definition resident (`globals::globals_definition_resident`'s refusals);
-//! - the eight definition fields declared as objects on its class, and the eight caches as floats on the controller's,
-//!   else `VmError::Script`;
-//! - each set definition resident, else [`AMMO_NOT_LOADED`] (`NotRead`);
+//! - the eight definition fields declared as scalar objects on its class, and the eight caches as scalar floats on the
+//!   controller's (verified writable before any lookup), else `VmError::Script`;
+//! - each set definition resident, else [`AMMO_NOT_LOADED`] (`NotPorted`, host residency: zero lazy loads in native);
 //! - all eight lookups' own pre-write refusals checked against the state before the call (the hub's correction on
 //!   #785), through `pools::controller_pool_preflight` (review r1 of #789), which mirrors `pools::controller_pool`: a
 //!   controller whose pawn is a vehicle and whose existing manager holds no pool for that definition is
-//!   [`VEHICLE_POOL`] (`NotRead`); one whose manager already holds the pool is not refused; with an existing manager,
+//!   [`VEHICLE_POOL`]; one whose manager already holds the pool is not refused; with an existing manager,
 //!   a missing pool-map service is its `LayerAbsent`. A later lookup's refusal (a pool definition's load, a creation)
 //!   comes after a write and carries the prefix.
 //!
@@ -36,11 +38,16 @@
 //! `Rotation`, with the stand-in line [`AT_REST_LINE`], UNVERIFIED. Every other world, Reference included, keeps the
 //! `LayerAbsent`. Malformed `Physics`, `CollisionComponent` or `Rotation`: `VmError::Script`.
 //!
-//! **`IsDLCRequirementMet(Other)`** (3.6), for a receiver whose first native class is `WillowGame.WillowWeapon`: no
-//! `DefinitionData.BalanceDefinition`, or a balance whose `DlcItemSet` is None: true. `DefinitionData` (a struct),
-//! its `BalanceDefinition` and the balance's `DlcItemSet` (objects) must each be declared, else `VmError::Script`. A set item set is
-//! [`DLC_ITEM_SET`] (`NotRead`); a balance the store has not loaded is [`BALANCE_NOT_LOADED`] (`NotRead`); any other
-//! first native class is [`OTHER_INVENTORY`] (`NotRead`). Reads only.
+//! **`IsDLCRequirementMet(Other)`** (3.6; gaps 1.2–1.3), complete 15-class `Engine.WillowInventory` census:
+//! - base group (`Engine.WillowInventory`, `Engine.Weapon`, plus synthetic `WillowGame.WillowInventory`): returns
+//!   **true** unconditionally without reading `DefinitionData`;
+//! - `WillowWeapon` family (4 classes) and `WillowItem` family (9 classes): reads `DefinitionData.BalanceDefinition`
+//!   (scalar struct and scalar object, else `VmError::Script`). None `BalanceDefinition` or None `DlcItemSet`: true.
+//!   An unloaded/failed `BalanceDefinition` or `DlcItemSet` is `NotPorted` (zero lazy loads). When `DlcItemSet` is
+//!   non-None and resident: declare-checks scalar `PackageDef` (object) and `LicenseMask` (int); None `PackageDef` or
+//!   zero `LicenseMask` returns **false** immediately (`IsContentInstalled` guarantees false without a DLC manager);
+//!   otherwise returns typed `LayerAbsent` ([`DLC_ENTITLEMENT_LAYER`]);
+//! - any synthetic native class outside the 15-class census is [`OTHER_INVENTORY`] (`NotPorted`). Reads only.
 //!
 //! **`GetResourcePoolContext()`** (3.8): the weapon's `Instigator`'s `Controller`, else that `Instigator`'s
 //! `DrivenVehicle`'s `Controller`; no `Instigator`: None. Each field declared as an object, else `VmError::Script`.
@@ -52,7 +59,7 @@ use std::rc::Rc;
 
 use ow_attr::api::{EvalCx, ExprMode};
 use ow_core::NotYet;
-use ow_object::ids::ObjRef;
+use ow_object::ids::{ObjRef, PropAddr};
 use ow_object::layout::PropKind;
 use ow_object::value::Value;
 use ow_vm::api::{NativeCall, NativeFn, Vm};
@@ -63,6 +70,8 @@ use crate::equip::{bad, field, object_of, read};
 
 /// The record of the rules.
 pub const RECORD: &str = "NATIVE_UPDATE_AMMO_COUNTS_AND_TAKE.md";
+/// The gaps record closing the remaining `NotRead` stops in this module.
+pub const RECORD_GAPS: &str = "NATIVE_INVENTORY_PICKUP_TAKE_AND_HUD_HARNESS_GAPS.md";
 /// The native keys.
 pub const UPDATE_AMMO_COUNTS: &str = "WillowPlayerController.UpdateAmmoCounts(bool)";
 pub const GET_SAVE_ROTATION: &str = "WillowPickup.GetSaveRotation()";
@@ -72,11 +81,38 @@ pub const EVALUATE_EXPRESSIONS: &str = "AttributeExpression.EvaluateExpressions(
 /// The refusals.
 pub const AMMO_NOT_LOADED: &str = "UpdateAmmoCounts: an ammo definition the store has not loaded (a load is a write)";
 pub const DLC_ITEM_SET: &str = "IsDLCRequirementMet: the DLC item set's own check";
+pub const DLC_ENTITLEMENT_LAYER: &str = "downloadable content entitlement manager";
 pub const BALANCE_NOT_LOADED: &str = "IsDLCRequirementMet: a balance definition the store has not loaded (a load is a write)";
+pub const DLC_SET_NOT_LOADED: &str = "IsDLCRequirementMet: a DLC item set definition the store has not loaded (a load is a write)";
 pub const OTHER_INVENTORY: &str = "IsDLCRequirementMet: the DLC check of";
 pub const VEHICLE_POOL: &str = ow_world::pools::VEHICLE_POOL_LOOKUP;
 pub const BODY_POSE: &str = "WillowPickup.GetSaveRotation: a rigid-body pickup's body pose";
 pub const PHYSICS_LAYER: &str = "a physics layer (rigid bodies)";
+
+/// Base inventory native classes whose `IsDLCRequirementMet` returns true unconditionally (gaps 1.2).
+/// Includes the synthetic `WillowGame.WillowInventory` path used by older fixtures.
+const DLC_BASE_CLASSES: [&str; 3] = [
+    "Engine.WillowInventory",
+    "Engine.Weapon",
+    "WillowGame.WillowInventory",
+];
+
+/// `WillowWeapon` and `WillowItem` native families sharing the `DefinitionData.BalanceDefinition.DlcItemSet` rule (gaps 1.2).
+const DLC_BALANCE_CLASSES: [&str; 13] = [
+    "WillowGame.WillowWeapon",
+    "WillowGame.WillowBuzzaxeWeapon",
+    "WillowGame.WillowTurretWeapon",
+    "WillowGame.WillowVehicleWeapon",
+    "WillowGame.WillowItem",
+    "WillowGame.WillowEquipAbleItem",
+    "WillowGame.WillowArtifact",
+    "WillowGame.WillowClassMod",
+    "WillowGame.WillowGrenadeMod",
+    "WillowGame.WillowShield",
+    "WillowGame.WillowUsableItem",
+    "WillowGame.WillowMissionItem",
+    "WillowGame.WillowUsableCustomizationItem",
+];
 /// The eight ammo kinds, in the native's order: (the definition field on `GlobalsDefinition`, the cache field on
 /// `WillowPlayerController`, the event's kind).
 pub const AMMO: [(&str, &str, i32); 8] = [
@@ -94,13 +130,29 @@ fn unloaded(vm: &Vm, o: ObjRef) -> bool {
     ow_world::touch_trace::is_unloaded(vm, o) || vm.defs.is_failed(&vm.space, o)
 }
 
-/// `name` on `o`'s class declared as `want`, else a data error.
-fn declared(vm: &Vm, o: ObjRef, name: &str, want: fn(&PropKind) -> bool, kind: &str, what: &str) -> Result<(), VmError> {
-    match ow_world::world::component_setters::declared(vm, o, name, what) {
-        Ok(k) if want(&k) => Ok(()),
-        Ok(k) => Err(bad(what, format!("{name} is declared as {}, not {kind}", k.kind_name()))),
-        Err(e) => Err(e),
+/// `name` on `o`'s class declared as a scalar (`array_dim == 1`) of `want`, else a data error.
+fn declared(
+    vm: &Vm,
+    o: ObjRef,
+    name: &str,
+    want: fn(&PropKind) -> bool,
+    kind: &str,
+    what: &str,
+) -> Result<(ow_object::ids::PropId, PropKind), VmError> {
+    let class = vm.space.heap.get(o)?.class;
+    let p = vm.space.prop(class, name).ok_or_else(|| {
+        bad(what, format!("{} declares no {name}", ow_attr::eval::class_path(&vm.space, o)))
+    })?;
+    let Some(decl) = vm.space.classes.decl(p) else {
+        return Err(bad(what, format!("{name} has no declaration")));
+    };
+    if decl.array_dim != 1 {
+        return Err(bad(what, format!("{name} is declared as a fixed array [{}], not a scalar {kind}", decl.array_dim)));
     }
+    if !want(&decl.kind) {
+        return Err(bad(what, format!("{name} is declared as {}, not {kind}", decl.kind.kind_name())));
+    }
+    Ok((p, decl.kind.clone()))
 }
 
 fn object_field(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<Option<ObjRef>, VmError> {
@@ -108,6 +160,14 @@ fn object_field(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<Option<Obj
     match read(vm, o, name)? {
         Some(v) => object_of(&v, what),
         None => Ok(None),
+    }
+}
+
+fn int_field(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<i32, VmError> {
+    declared(vm, o, name, |k| matches!(k, PropKind::Int), "an int", what)?;
+    match read(vm, o, name)? {
+        Some(Value::Int(i)) => Ok(i),
+        other => Err(bad(what, format!("{name} holds {other:?}, not an int"))),
     }
 }
 
@@ -165,13 +225,21 @@ pub(crate) fn update_ammo(
 /// [`update_ammo`]'s preflight (module documentation): reads only.
 fn ammo_plan(vm: &Vm, controller: ObjRef, definition: ObjRef) -> Result<Vec<(ObjRef, &'static str, i32)>, VmError> {
     const WHAT: &str = AMMO_WHAT;
+    if unloaded(vm, controller) {
+        return Err(NotYet::not_ported("UpdateAmmoCounts: controller not loaded (a load is a write)", RECORD_GAPS).into());
+    }
+    if unloaded(vm, definition) {
+        return Err(NotYet::not_ported("UpdateAmmoCounts: globals definition not loaded (a load is a write)", RECORD_GAPS).into());
+    }
     let mut planned: Vec<(ObjRef, &'static str, i32)> = Vec::new();
     for (def_field, cache, kind) in AMMO {
         let ammo = object_field(vm, definition, def_field, WHAT)?;
-        declared(vm, controller, cache, |k| matches!(k, PropKind::Float), "a float", WHAT)?;
+        let (cache_prop, _) = declared(vm, controller, cache, |k| matches!(k, PropKind::Float), "a float", WHAT)?;
+        let _ = float_field(vm, controller, cache, WHAT)?;
+        vm.space.heap.check_write_in(&vm.space.classes, controller, PropAddr::scalar(cache_prop), &[], &Value::Float(0.0))?;
         if let Some(a) = ammo {
             if unloaded(vm, a) {
-                return Err(NotYet::not_read(AMMO_NOT_LOADED, RECORD).into());
+                return Err(NotYet::not_ported(AMMO_NOT_LOADED, RECORD_GAPS).into());
             }
             planned.push((a, cache, kind));
         }
@@ -217,6 +285,9 @@ fn get_save_rotation(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     const WHAT: &str = "WillowPickup.GetSaveRotation";
     let pickup = c.this.ok_or_else(|| bad(WHAT, "called without a pickup"))?;
     let vm: &Vm = c.vm;
+    if unloaded(vm, pickup) {
+        return Err(NotYet::not_ported("WillowPickup.GetSaveRotation: pickup not loaded (a load is a write)", RECORD_GAPS).into());
+    }
     declared(vm, pickup, "Rotation", |k| matches!(k, PropKind::Struct(_)), "a struct", WHAT)?;
     let rotation = read(vm, pickup, "Rotation")?.ok_or_else(|| bad(WHAT, "the pickup holds no Rotation"))?;
     let rigid = enum_value(vm, pickup, "Physics", "PHYS_RigidBody", WHAT)?;
@@ -257,13 +328,19 @@ pub fn enable_at_rest_body_pose(vm: &mut Vm) -> Result<(), VmError> {
     vm.add_service(AtRestBodyPose).map(|_| ())
 }
 
-/// The value of enum value `name` in the enum `field` of `o`'s class declares, by name (a lookup only), else a data
-/// error.
+/// The value of enum value `name` in the scalar enum `field` of `o`'s class declares, by name (a lookup only), else a
+/// data error.
 fn enum_value(vm: &Vm, o: ObjRef, field: &str, name: &str, what: &str) -> Result<u8, VmError> {
     let class = vm.space.heap.get(o)?.class;
     let missing = || bad(what, format!("{field} declares no enum with {name}"));
     let p = vm.space.prop(class, field).ok_or_else(missing)?;
-    let Some(PropKind::Byte { enum_: Some(e) }) = vm.space.classes.decl(p).map(|d| d.kind.clone()) else {
+    let Some(decl) = vm.space.classes.decl(p) else {
+        return Err(missing());
+    };
+    if decl.array_dim != 1 {
+        return Err(missing());
+    }
+    let PropKind::Byte { enum_: Some(e) } = decl.kind else {
         return Err(missing());
     };
     let layout = vm.space.classes.enum_layout(e).ok_or_else(missing)?;
@@ -276,31 +353,51 @@ fn is_dlc_requirement_met(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     const WHAT: &str = "WillowInventory.IsDLCRequirementMet";
     let item = c.this.ok_or_else(|| bad(WHAT, "called without an item"))?;
     let vm: &Vm = c.vm;
+    if unloaded(vm, item) {
+        return Err(NotYet::not_ported("IsDLCRequirementMet: receiver not loaded (a load is a write)", RECORD_GAPS).into());
+    }
     let class = vm.space.heap.get(item)?.class;
     let native = ow_world::world::render_hooks::first_native(vm, class);
-    if !native.as_deref().is_some_and(|n| n.eq_ignore_ascii_case("WillowGame.WillowWeapon")) {
-        let named = native.unwrap_or_else(|| ow_attr::eval::class_path(&vm.space, item));
-        return Err(NotYet::not_read(format!("{OTHER_INVENTORY} {named}"), RECORD).into());
+    if native.as_deref().is_some_and(|n| DLC_BASE_CLASSES.iter().any(|c| n.eq_ignore_ascii_case(c))) {
+        return Ok(Value::Bool(true));
     }
-    let data_kind = ow_world::world::component_setters::declared(vm, item, "DefinitionData", WHAT)?;
+    if !native.as_deref().is_some_and(|n| DLC_BALANCE_CLASSES.iter().any(|c| n.eq_ignore_ascii_case(c))) {
+        let named = native.unwrap_or_else(|| ow_attr::eval::class_path(&vm.space, item));
+        return Err(NotYet::not_ported(format!("{OTHER_INVENTORY} {named}"), RECORD_GAPS).into());
+    }
+    if c.arg_count() > 0 {
+        let _ = object_of(c.arg(0)?, WHAT)?;
+    }
+    let (_, data_kind) = declared(vm, item, "DefinitionData", |k| matches!(k, PropKind::Struct(_)), "a struct", WHAT)?;
     let PropKind::Struct(ty) = data_kind else {
         return Err(bad(WHAT, format!("DefinitionData is declared as {}, not a struct", data_kind.kind_name())));
     };
-    let member = vm.space.names.find("BalanceDefinition").and_then(|n| vm.space.classes.struct_layout(ty)?.field(n));
-    if !matches!(member, Some((_, d)) if matches!(d.kind, PropKind::Object { .. })) {
-        return Err(bad(WHAT, "DefinitionData declares no BalanceDefinition object"));
+    let Some(layout) = vm.space.classes.struct_layout(ty) else {
+        return Err(bad(WHAT, "DefinitionData struct layout is undefined"));
+    };
+    let member = vm.space.names.find("BalanceDefinition").and_then(|n| layout.field(n));
+    if !matches!(member, Some((_, d)) if d.array_dim == 1 && matches!(d.kind, PropKind::Object { .. })) {
+        return Err(bad(WHAT, "DefinitionData declares no scalar BalanceDefinition object"));
     }
-    let data = read(vm, item, "DefinitionData")?.ok_or_else(|| bad(WHAT, "the weapon holds no DefinitionData"))?;
+    let data = read(vm, item, "DefinitionData")?.ok_or_else(|| bad(WHAT, "the inventory item holds no DefinitionData"))?;
     let Some(balance) = object_of(&field(vm, &data, "BalanceDefinition")?, WHAT)? else {
         return Ok(Value::Bool(true));
     };
     if unloaded(vm, balance) {
-        return Err(NotYet::not_read(BALANCE_NOT_LOADED, RECORD).into());
+        return Err(NotYet::not_ported(BALANCE_NOT_LOADED, RECORD_GAPS).into());
     }
-    if object_field(vm, balance, "DlcItemSet", WHAT)?.is_some() {
-        return Err(NotYet::not_read(DLC_ITEM_SET, RECORD).into());
+    let Some(dlc_item_set) = object_field(vm, balance, "DlcItemSet", WHAT)? else {
+        return Ok(Value::Bool(true));
+    };
+    if unloaded(vm, dlc_item_set) {
+        return Err(NotYet::not_ported(DLC_SET_NOT_LOADED, RECORD_GAPS).into());
     }
-    Ok(Value::Bool(true))
+    let package_def = object_field(vm, dlc_item_set, "PackageDef", WHAT)?;
+    let license_mask = int_field(vm, dlc_item_set, "LicenseMask", WHAT)?;
+    if package_def.is_none() || license_mask == 0 {
+        return Ok(Value::Bool(false));
+    }
+    Err(NotYet::layer_absent(DLC_ITEM_SET, DLC_ENTITLEMENT_LAYER, RECORD_GAPS).into())
 }
 
 /// `GetResourcePoolContext()` (module documentation). Reads only.
@@ -308,15 +405,24 @@ fn get_resource_pool_context(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     const WHAT: &str = "WillowWeapon.GetResourcePoolContext";
     let weapon = c.this.ok_or_else(|| bad(WHAT, "called without a weapon"))?;
     let vm: &Vm = c.vm;
+    if unloaded(vm, weapon) {
+        return Err(NotYet::not_ported("GetResourcePoolContext: weapon not loaded (a load is a write)", RECORD_GAPS).into());
+    }
     let Some(instigator) = object_field(vm, weapon, "Instigator", WHAT)? else {
         return Ok(Value::Object(None));
     };
+    if unloaded(vm, instigator) {
+        return Err(NotYet::not_ported("GetResourcePoolContext: instigator not loaded (a load is a write)", RECORD_GAPS).into());
+    }
     if let Some(controller) = object_field(vm, instigator, "Controller", WHAT)? {
         return Ok(Value::Object(Some(controller)));
     }
     let Some(vehicle) = object_field(vm, instigator, "DrivenVehicle", WHAT)? else {
         return Ok(Value::Object(None));
     };
+    if unloaded(vm, vehicle) {
+        return Err(NotYet::not_ported("GetResourcePoolContext: driven vehicle not loaded (a load is a write)", RECORD_GAPS).into());
+    }
     Ok(Value::Object(object_field(vm, vehicle, "Controller", WHAT)?))
 }
 
