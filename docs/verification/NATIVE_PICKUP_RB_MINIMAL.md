@@ -284,3 +284,10 @@ branch at rest, and the seeded stream), the native passes on the slice. The run 
 5. The random stream: call `FRand` before and after the native, against a seeded expectation. Expect it not advanced
    by the native. Then repeat with `bTorque` and `bTorqueTemporary` set on the pickup before the call. Expect no spin
    draw, `bTorque` cleared after, and the applied spin equal to `Torque`.
+
+## Read since (2026-12-05, decision `2026-12-05-119`)
+
+[NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md](NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md) sections 2, 4.2,
+and 6 close `NO_ASSET` (calls `InitializeRBPhysics` -> `Actor.InitRBPhys`, pure PhysX at-rest no-op under `#574` /
+decision `2026-12-04-32` R3, then continues all non-physics writes), `REATTACH_OWNER`/`REATTACH_SCENE`, and the
+load-free `UNLOADED_DEFINITION` residency check (`UNVERIFIED` in game).

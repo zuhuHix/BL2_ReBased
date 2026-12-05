@@ -690,3 +690,12 @@ on the deferred reattach's owner branch. Until then the answer stays `NotYet { L
    the component is in the pickup's `Components`.
 5. **No duplicate check.** Call `AttachComponent` twice with the same component on a test actor in a scratch session,
    and read `Components` (expect the component twice, if the rule holds).
+
+## Read since (2026-12-05, decision `2026-12-05-119`)
+
+[NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md](NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md) sections 1-2 and 6
+close `HIDE_BONE`, `ATTACH_DETACH`, `REATTACH_OWNER`, `REATTACH_OWNER_NOT_LOADED`, and `REATTACH_SCENE`: `HideBoneByName`
+updates reflected `BoneVisibilityStates` and zeroes `SpaceBases[idx]` scale (touching PhysX only when
+`PhysBodyOption != 0 && PhysicsAssetInstance != None`); `AttachComponent` on `bAttached` calls `ConditionalDetach` first;
+`BeginDeferredReattach` calls `Owner.ForceUpdateComponents(false)` on static/tick-disabled owners and scoped render-proxy
+reattach when ownerless with non-zero `Scene`; residency checks are confirmed load-free (`UNVERIFIED` in game).
