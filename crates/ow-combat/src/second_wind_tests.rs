@@ -1911,4 +1911,63 @@ fn r3_notify_instinct_update_kill_skills_call_entry_refusal_makes_zero_writes() 
         assert_eq!(get(&vm, pc, "DurationOfLastKillSkillActivation"), Value::Float(0.0));
         assert_eq!(get(&vm, pc, "bNetDirty"), Value::Bool(false));
     }
+
+    // 3. Sol r4 finding 1: hand-declared script UpdateKillSkills (no package bytecode) WITH a host override
+    //    registered via `Vm::override_script` passes `check_call` and runs the override.
+    // 4. Sol r4 finding 2: when `HasTrainedASkillOfType` consumes the last permitted VM step (`step_limit = 2`),
+    //    `check_call` refuses `UpdateKillSkills` with `VmError::StepLimit` BEFORE any controller timer writes.
+    {
+        let override_calls: Rc<RefCell<Vec<bool>>> = Rc::new(RefCell::new(Vec::new()));
+        let calls_ref = override_calls.clone();
+        let (mut vm, fn_notify, pc, _actor_cls, has_kill, _mutate) = build_minimal(move |vm, pc_cls| {
+            let p_activate = decl(vm, "bActivate", PropKind::Bool);
+            let p_ret = decl(vm, "ReturnValue", PropKind::Bool);
+            let f = vm
+                .declare_function(
+                    FunctionDecl::script(
+                        ObjectPath::parse("WillowGame.WillowPlayerController.UpdateKillSkills").unwrap(),
+                    )
+                    .with_owner(pc_cls)
+                    .with_params(vec![p_activate])
+                    .with_result(p_ret),
+                )
+                .unwrap();
+            vm.declare_method(pc_cls, "UpdateKillSkills", None, f).unwrap();
+            let calls = calls_ref.clone();
+            vm.override_script(
+                "WillowGame.WillowPlayerController.UpdateKillSkills",
+                Rc::new(move |c: &mut NativeCall<'_>| {
+                    let flag = matches!(c.arg(0)?, Value::Bool(true));
+                    calls.borrow_mut().push(flag);
+                    Ok(Value::Bool(true))
+                }),
+            )
+            .unwrap();
+        });
+
+        // 3. Host override on bytecode-less script UpdateKillSkills succeeds and invokes the override.
+        has_kill.set(true);
+        vm.call(fn_notify, Some(pc), vec![Value::Byte(ISA_KILLED_ENEMY)])
+            .unwrap();
+        assert_eq!(*override_calls.borrow(), vec![true]);
+        assert_eq!(get(&vm, pc, "bNetDirty"), Value::Bool(true));
+
+        // 4. Reset controller fields and cap step_limit = 2 (step 1: NotifyInstinctSkillAction,
+        //    step 2: HasTrainedASkillOfType -> 0 steps left for UpdateKillSkills).
+        override_calls.borrow_mut().clear();
+        set(&mut vm, pc, "KillSkillTimeRemaining", Value::Float(0.0));
+        set(&mut vm, pc, "DurationOfLastKillSkillActivation", Value::Float(0.0));
+        set(&mut vm, pc, "bNetDirty", Value::Bool(false));
+        vm.limits.step_limit = 2;
+        let before_writes = vm.space.heap.committed_writes();
+        let err = vm
+            .call(fn_notify, Some(pc), vec![Value::Byte(ISA_KILLED_ENEMY)])
+            .unwrap_err();
+        assert_eq!(err, VmError::StepLimit);
+        assert_eq!(vm.space.heap.committed_writes(), before_writes, "zero controller writes on StepLimit");
+        assert!(override_calls.borrow().is_empty(), "UpdateKillSkills override must not run on StepLimit");
+        assert_eq!(get(&vm, pc, "KillSkillTimeRemaining"), Value::Float(0.0));
+        assert_eq!(get(&vm, pc, "DurationOfLastKillSkillActivation"), Value::Float(0.0));
+        assert_eq!(get(&vm, pc, "bNetDirty"), Value::Bool(false));
+    }
 }

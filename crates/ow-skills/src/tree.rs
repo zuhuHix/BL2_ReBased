@@ -883,7 +883,11 @@ pub fn register_initialize(vm: &mut Vm) -> Result<(), VmError> {
             Ok(Value::None)
         }),
     )?;
-    vm.add_service(InitializeBound)?;
+    if let Ok(id) = vm.find_function(init)
+        && vm.is_bound_unaudited(id)
+    {
+        vm.add_service(InitializeBound)?;
+    }
     Ok(())
 }
 
@@ -924,7 +928,11 @@ pub fn register_has_trained_a_skill_of_type(vm: &mut Vm) -> Result<(), VmError> 
             })
         }),
     )?;
-    vm.add_service(HasTrainedASkillOfTypeBound)?;
+    if let Ok(id) = vm.find_function(trained)
+        && vm.is_bound_unaudited(id)
+    {
+        vm.add_service(HasTrainedASkillOfTypeBound)?;
+    }
     Ok(())
 }
 
