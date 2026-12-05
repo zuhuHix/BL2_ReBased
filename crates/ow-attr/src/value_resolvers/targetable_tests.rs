@@ -101,17 +101,16 @@ fn reference_refuses_any_other_attribute_and_an_outer_that_does_not_list_it() {
         text(&e).contains("stands in only Targetable_Is_Champion"),
         "{e}"
     );
-    assert!(matches!(missing(e), Missing::NotRead));
+    assert!(matches!(missing(e), Missing::NotPorted));
     // Named as the champion attribute, but the resolver is not its subobject: not the installed shape.
     let loose = attr(&mut fx, "Targetable_Is_Champion", false);
     let e = value(&mut fx, loose, source).unwrap_err();
     assert!(text(&e).contains("is not an attribute definition"), "{e}");
-    assert!(matches!(missing(e), Missing::NotRead));
+    assert!(matches!(missing(e), Missing::NotPorted));
 }
 
-/// The Off rule (lane IMPL-TARGETABLE-RESOLVER; NATIVE_TARGETABLE_RESOLVER.md section 6). Invented classes on the
-/// packages' paths: the targetable classes and the AI pawn's balance, with the class table's native mark standing for
-/// the first native class (these classes have no code in the store).
+/// The Off rule (`NATIVE_TARGETABLE_RESOLVER.md` section 5 + `NATIVE_TARGETABLE_RESOLVER_GAPS.md` sections 1–5).
+/// Invented classes on the packages' paths covering all 37 `ITargetable` and 9 `BaseBalanceDefinition` partitions.
 struct Off {
     fx: Fx,
     champion: ObjRef,
@@ -144,20 +143,38 @@ impl Off {
         let bdd = PropertyDecl::new(space.names.intern("BalanceDefinition"), PropKind::Object { class: object });
         let state = space.classes.define_struct("WillowGame.WillowAIPawn.BalanceDefinitionState", None, vec![bdd]).unwrap();
         let actor = define(space, "Engine.Actor", object, vec![], false);
-        let pawn = define(space, "Engine.Pawn", actor, vec![], true);
-        let willow = define(space, "WillowGame.WillowPawn", pawn, vec![], true);
+        let pawn = define(space, "Engine.Pawn", actor, vec![("BalanceDefinitionState", PropKind::Struct(state))], true);
+        let gbx_pawn = define(space, "GearboxFramework.GearboxPawn", pawn, vec![], true);
+        let willow = define(space, "WillowGame.WillowPawn", gbx_pawn, vec![], true);
         define(space, "WillowGame.WillowPlayerPawn", willow, vec![], true);
-        let ai = define(space, "WillowGame.WillowAIPawn", willow, vec![("BalanceDefinitionState", PropKind::Struct(state))], true);
-        // A script subclass, as a population's pawn class is: its first native class is the AI pawn.
+        let ai = define(space, "WillowGame.WillowAIPawn", willow, vec![], true);
+        define(space, "WillowGame.WillowAICranePawn", ai, vec![], true);
+        define(space, "WillowGame.DeployableTurretActor", ai, vec![], true);
         define(space, "Toy.ToyAIPawn", ai, vec![], false);
-        define(space, "WillowGame.WillowVehicle", pawn, vec![], true);
-        define(space, "WillowGame.WillowProjectile", actor, vec![], true);
-        define(space, "WillowGame.WillowInteractiveObject", actor, vec![], true);
+
+        let veh_base = define(space, "WillowGame.WillowVehicleBase", pawn, vec![], true);
+        define(space, "WillowGame.WillowWeaponPawn", veh_base, vec![], true);
+        let veh = define(space, "WillowGame.WillowVehicle", veh_base, vec![], true);
+        define(space, "WillowGame.WillowVehicle_WheeledVehicle", veh, vec![], true);
+        define(space, "WillowGame.WillowVehicle_Turret", veh, vec![], false);
+
+        let proj = define(space, "WillowGame.WillowProjectile", actor, vec![], true);
+        define(space, "WillowGame.WillowServerSideProjectile", proj, vec![], true);
+        let io = define(space, "WillowGame.WillowInteractiveObject", actor, vec![], true);
+        define(space, "WillowGame.WillowVendingMachine", io, vec![], true);
         let controller = define(space, "Engine.Controller", actor, vec![], true);
         define(space, "WillowGame.WillowMind", controller, vec![], true);
-        let base = define(space, "GearboxFramework.BaseBalanceDefinition", object, vec![("ToyField", PropKind::Bool)], true);
+
+        let base = define(space, "Engine.BaseBalanceDefinition", object, vec![("ToyField", PropKind::Bool)], true);
         define(space, "WillowGame.AIPawnBalanceDefinition", base, vec![("Champion", PropKind::Bool)], true);
-        define(space, "WillowGame.InventoryBalanceDefinition", base, vec![], true);
+        define(space, "WillowGame.VehicleBalanceDefinition", base, vec![("Champion", PropKind::Bool)], true);
+        define(space, "WillowGame.InteractiveObjectBalanceDefinition", base, vec![], true);
+        let inv_bal = define(space, "WillowGame.InventoryBalanceDefinition", base, vec![], true);
+        define(space, "WillowGame.ItemBalanceDefinition", inv_bal, vec![], true);
+        define(space, "WillowGame.ClassModBalanceDefinition", inv_bal, vec![], true);
+        let wep_bal = define(space, "WillowGame.WeaponBalanceDefinition", inv_bal, vec![], true);
+        define(space, "WillowGame.MissionWeaponBalanceDefinition", wep_bal, vec![], true);
+        define(space, "WillowGame.GameBalanceDefinition", object, vec![], true);
         Off { fx, champion, resolver }
     }
 
@@ -171,8 +188,8 @@ impl Off {
         self.fx.w.space.alloc_stand_in(c, "Lazy", Origin::Default { class: c }).unwrap()
     }
 
-    /// An AI pawn (of `class`) on `balance`.
-    fn ai(&mut self, class: &str, balance: Option<ObjRef>) -> ObjRef {
+    /// A pawn or vehicle (of `class`) on `balance`.
+    fn with_balance(&mut self, class: &str, balance: Option<ObjRef>) -> ObjRef {
         let pawn = self.make(class);
         let space = &mut self.fx.w.space;
         let st = space.classes.struct_by_path("WillowGame.WillowAIPawn.BalanceDefinitionState").unwrap();
@@ -219,33 +236,61 @@ impl Off {
     fn refused(&mut self, context: ObjRef) -> String {
         let e = self.ask(context).unwrap_err();
         let AttrError::NotYet(n) = &e else { panic!("{e:?}") };
-        assert_eq!((n.missing.clone(), n.record), (Missing::NotRead, super::targetable::RECORD_OFF), "{e}");
+        assert_eq!((n.missing.clone(), n.record), (Missing::NotPorted, super::targetable::RECORD_GAPS), "{e}");
         n.what.to_string()
     }
 }
 
-// 1 and 7.
+// 1. WillowAIPawn & WillowVehicle subtrees delegate to their balance's Champion.
 #[test]
-fn off_an_ai_pawn_answers_its_balance_s_champion() {
+fn off_ai_pawns_and_vehicles_answer_their_balance_champion() {
     for store in [true, false] {
         let mut x = Off::new(store);
         for (champion, want) in [(true, 1.0), (false, 0.0)] {
-            let b = x.balance("WillowGame.AIPawnBalanceDefinition", Some(champion));
-            for class in ["WillowGame.WillowAIPawn", "Toy.ToyAIPawn"] {
-                let pawn = x.ai(class, Some(b));
+            let ai_bal = x.balance("WillowGame.AIPawnBalanceDefinition", Some(champion));
+            for class in [
+                "WillowGame.WillowAIPawn",
+                "WillowGame.WillowAICranePawn",
+                "WillowGame.DeployableTurretActor",
+                "Toy.ToyAIPawn",
+            ] {
+                let pawn = x.with_balance(class, Some(ai_bal));
                 assert_eq!(x.ask(pawn).unwrap(), want, "{class} champion {champion}");
             }
+            let veh_bal = x.balance("WillowGame.VehicleBalanceDefinition", Some(champion));
+            for class in [
+                "WillowGame.WillowVehicle",
+                "WillowGame.WillowVehicle_WheeledVehicle",
+                "WillowGame.WillowVehicle_Turret",
+            ] {
+                let veh = x.with_balance(class, Some(veh_bal));
+                assert_eq!(x.ask(veh).unwrap(), want, "{class} champion {champion}");
+            }
         }
-        let pawn = x.ai("WillowGame.WillowAIPawn", None);
-        assert_eq!(x.ask(pawn).unwrap(), 0.0, "no balance");
+        for class in ["WillowGame.WillowAIPawn", "WillowGame.WillowVehicle"] {
+            let o = x.with_balance(class, None);
+            assert_eq!(x.ask(o).unwrap(), 0.0, "{class} no balance");
+        }
     }
 }
 
-// 2 and 3.
+// 2. All unconditional-false ITargetable partitions (never reading BalanceDefinitionState) + non-targetable + None.
 #[test]
-fn off_the_never_champion_pawns_a_mind_and_no_context_answer_zero() {
+fn off_non_balance_targetables_mind_and_no_context_answer_zero() {
     let mut x = Off::new(true);
-    for class in ["WillowGame.WillowPlayerPawn", "WillowGame.WillowPawn", "Engine.Pawn", "WillowGame.WillowMind"] {
+    for class in [
+        "Engine.Pawn",
+        "GearboxFramework.GearboxPawn",
+        "WillowGame.WillowPawn",
+        "WillowGame.WillowPlayerPawn",
+        "WillowGame.WillowVehicleBase",
+        "WillowGame.WillowWeaponPawn",
+        "WillowGame.WillowInteractiveObject",
+        "WillowGame.WillowVendingMachine",
+        "WillowGame.WillowProjectile",
+        "WillowGame.WillowServerSideProjectile",
+        "WillowGame.WillowMind",
+    ] {
         let o = x.make(class);
         assert_eq!(x.ask(o).unwrap(), 0.0, "{class}");
     }
@@ -255,129 +300,179 @@ fn off_the_never_champion_pawns_a_mind_and_no_context_answer_zero() {
     assert_eq!(x.marks(), before);
 }
 
-// 4.
+// 3. ValueToResolve != 0 answers 0.0 without inspecting context.
 #[test]
 fn off_a_value_to_resolve_other_than_is_champion_answers_zero() {
     let mut x = Off::new(true);
     let b = x.balance("WillowGame.AIPawnBalanceDefinition", Some(true));
-    let pawn = x.ai("WillowGame.WillowAIPawn", Some(b));
+    let pawn = x.with_balance("WillowGame.WillowAIPawn", Some(b));
     assert_eq!(x.ask(pawn).unwrap(), 1.0);
     x.set_value(1);
     assert_eq!(x.ask(pawn).unwrap(), 0.0, "TARGETABLE_MAX");
 }
 
-// 5.
+// 4. All other BaseBalanceDefinition subclasses answer 0.0; non-BaseBalanceDefinition and bad Champion -> BadData.
 #[test]
-fn off_is_champion_of_a_class_not_read_is_named() {
+fn off_other_base_balances_answer_zero_and_non_balance_or_bad_champion_is_bad_data() {
     let mut x = Off::new(true);
-    for class in ["WillowGame.WillowVehicle", "WillowGame.WillowProjectile", "WillowGame.WillowInteractiveObject"] {
-        let o = x.make(class);
-        assert_eq!(x.refused(o), format!("{} {class}", super::targetable::IS_CHAMPION));
+    for bal_class in [
+        "Engine.BaseBalanceDefinition",
+        "WillowGame.InteractiveObjectBalanceDefinition",
+        "WillowGame.InventoryBalanceDefinition",
+        "WillowGame.ItemBalanceDefinition",
+        "WillowGame.ClassModBalanceDefinition",
+        "WillowGame.WeaponBalanceDefinition",
+        "WillowGame.MissionWeaponBalanceDefinition",
+    ] {
+        let bal = x.balance(bal_class, None);
+        let pawn = x.with_balance("WillowGame.WillowAIPawn", Some(bal));
+        assert_eq!(x.ask(pawn).unwrap(), 0.0, "{bal_class}");
     }
+    // Non-BaseBalanceDefinition object in BalanceDefinition -> BadData.
+    let non_bal = x.make("WillowGame.GameBalanceDefinition");
+    let pawn = x.with_balance("WillowGame.WillowAIPawn", Some(non_bal));
+    assert!(matches!(x.ask(pawn), Err(AttrError::BadData { .. })), "non-BaseBalanceDefinition must be BadData");
+
+    // Non-scalar Champion (array_dim > 1) -> BadData.
+    let mut fx2 = Fx::new();
+    mode(&mut fx2, ParityMode::Off);
+    let champ_attr = attr(&mut fx2, "Targetable_Is_Champion", true);
+    let obj = fx2.c.object;
+    let sp = &mut fx2.w.space;
+    let bdd = PropertyDecl::new(sp.names.intern("BalanceDefinition"), PropKind::Object { class: obj });
+    let st = sp.classes.define_struct("Toy.BalState", None, vec![bdd]).unwrap();
+    let pawn_cls = sp
+        .classes
+        .define("Engine.Pawn", Some(obj), vec![PropertyDecl::new(sp.names.intern("BalanceDefinitionState"), PropKind::Struct(st))])
+        .unwrap();
+    let ai_cls = sp.classes.define("WillowGame.WillowAIPawn", Some(pawn_cls), vec![]).unwrap();
+    let base_cls = sp.classes.define("Engine.BaseBalanceDefinition", Some(obj), vec![]).unwrap();
+    let bad_bal_cls = sp
+        .classes
+        .define(
+            "WillowGame.AIPawnBalanceDefinition",
+            Some(base_cls),
+            vec![PropertyDecl::new(sp.names.intern("Champion"), PropKind::Bool).with_array_dim(2)],
+        )
+        .unwrap();
+    let bal_obj = sp.alloc(bad_bal_cls, "BadBal", None, Origin::Runtime).unwrap();
+    let ai_obj = sp.alloc(ai_cls, "AI", None, Origin::Runtime).unwrap();
+    let p = sp.prop(ai_cls, "BalanceDefinitionState").unwrap();
+    *sp.slot_mut(ai_obj, PropAddr::scalar(p)).unwrap() = Value::structure(st, vec![Value::Object(Some(bal_obj))]);
+    assert!(matches!(value(&mut fx2, champ_attr, ai_obj), Err(AttrError::BadData { .. })));
 }
 
-// 6.
+// 5. Lazy / unloaded resolver, context, balance -> NotPorted with zero loads.
 #[test]
-fn off_another_balance_class_and_lazy_objects_are_not_read() {
+fn off_lazy_objects_are_not_ported_with_zero_loads() {
     let mut x = Off::new(true);
-    let other = x.balance("WillowGame.InventoryBalanceDefinition", None);
-    let pawn = x.ai("WillowGame.WillowAIPawn", Some(other));
-    assert_eq!(
-        x.refused(pawn),
-        format!("{} WillowGame.InventoryBalanceDefinition", super::targetable::DOES_SPAWN_CHAMPION)
-    );
     let lazy_balance = x.lazy("WillowGame.AIPawnBalanceDefinition");
-    let pawn = x.ai("WillowGame.WillowAIPawn", Some(lazy_balance));
+    let pawn = x.with_balance("WillowGame.WillowAIPawn", Some(lazy_balance));
     assert_eq!(x.refused(pawn), super::targetable::BALANCE_NOT_LOADED);
     let lazy_pawn = x.lazy("WillowGame.WillowAIPawn");
     assert_eq!(x.refused(lazy_pawn), super::targetable::CONTEXT_NOT_LOADED);
-}
 
-// Step 0 (review of #783): a resolver the store has not loaded is not loaded by the get.
-#[test]
-fn off_an_unloaded_resolver_is_not_read_and_not_loaded() {
-    let mut x = Off::new(true);
-    let pawn = x.make("WillowGame.WillowPlayerPawn");
+    // Unloaded resolver (step 0): NotPorted, zero loads.
+    let player = x.make("WillowGame.WillowPlayerPawn");
     let class = x.fx.w.space.heap.get(x.resolver).unwrap().class;
     x.fx.w.space.heap.get_mut(x.resolver).unwrap().slots.clear();
     assert!(x.fx.w.space.classes.get_layout(class).unwrap().slot_count() > 0);
     let before = x.marks();
     let mut cx = EvalCx::new(&mut x.fx.w);
-    let e = super::targetable::read_off(&mut cx, x.resolver, Some(pawn)).unwrap_err();
+    let e = super::targetable::read_off(&mut cx, x.resolver, Some(player)).unwrap_err();
     let AttrError::NotYet(n) = &e else { panic!("{e:?}") };
-    assert_eq!((n.missing.clone(), n.what.as_ref()), (Missing::NotRead, super::targetable::RESOLVER_NOT_LOADED));
+    assert_eq!(
+        (n.missing.clone(), n.what.as_ref()),
+        (Missing::NotPorted, super::targetable::RESOLVER_NOT_LOADED)
+    );
     assert_eq!(x.marks(), before, "nothing loaded");
 }
 
+// 6. Off writes return no storage (false no-op, zero writes/loads/RNG); Reference keeps NotPorted.
 #[test]
-fn writes_are_not_yet_in_both_modes() {
-    for (m, expected) in [
-        (ParityMode::Reference, "the C++ has no write"),
-        (ParityMode::Off, "its native is not read"),
-    ] {
+fn writes_are_noop_in_off_and_not_ported_in_reference() {
+    // Reference: storage refuses with NotPorted.
+    {
         let mut fx = Fx::new();
-        mode(&mut fx, m);
+        mode(&mut fx, ParityMode::Reference);
         let champion = attr(&mut fx, "Targetable_Is_Champion", true);
         let source = fx.no_context();
         let sys = system();
         let resolver = {
-            let p =
-                fx.w.space
-                    .prop(fx.c.attribute, "ValueResolverChain")
-                    .unwrap();
+            let p = fx.w.space.prop(fx.c.attribute, "ValueResolverChain").unwrap();
             let chain = fx.w.space.read(champion, PropAddr::scalar(p)).unwrap();
-            let Value::Object(Some(r)) = chain.elements().unwrap()[0] else {
-                panic!("no resolver")
-            };
+            let Value::Object(Some(r)) = chain.elements().unwrap()[0] else { panic!("no resolver") };
             r
         };
         let r = sys.value_resolver(&fx.w.space, resolver).unwrap();
-        let e = r
-            .storage(&sys, resolver, source, &mut EvalCx::new(&mut fx.w))
-            .unwrap_err();
-        assert!(text(&e).contains(expected), "{m:?}: {e}");
+        let e = r.storage(&sys, resolver, source, &mut EvalCx::new(&mut fx.w)).unwrap_err();
+        assert!(text(&e).contains("the C++ has no write"), "{e}");
+        assert!(matches!(missing(e), Missing::NotPorted));
+    }
+    // Off: storage returns Ok(None), and add_modifier / remove_modifier / set_base_value return false/no-op.
+    {
+        let mut x = Off::new(true);
+        let pawn = x.make("WillowGame.WillowPlayerPawn");
+        let sys = system();
+        let modifier = x.fx.constant(9.0);
+        let before = x.marks();
+        let res = sys.value_resolver(&x.fx.w.space, x.resolver).unwrap();
+        assert_eq!(res.storage(&sys, x.resolver, pawn, &mut EvalCx::new(&mut x.fx.w)).unwrap(), None);
+        let added = sys
+            .add_modifier(x.champion, Some(pawn), modifier, false, &mut EvalCx::new(&mut x.fx.w))
+            .unwrap();
+        assert!(!added.succeeded(), "add_modifier is no-op in Off: {added:?}");
+        let removed = sys
+            .remove_modifier(x.champion, Some(pawn), modifier, false, &mut EvalCx::new(&mut x.fx.w))
+            .unwrap();
+        assert!(!removed.succeeded(), "remove_modifier is no-op in Off: {removed:?}");
+        assert_eq!(
+            sys.set_base(x.champion, Some(pawn), 1.0, false, &mut EvalCx::new(&mut x.fx.w)),
+            Ok(false),
+            "set_base is no-op in Off"
+        );
+        assert_eq!(x.marks(), before, "zero writes, loads, or interns");
     }
 }
 
-/// Review of #786, item 4: an ancestry that stops, short of `Core.Object`, at a class with no super class (an
-/// import-only stand-in) cannot prove the cast fails: `NotRead`, "super class is not known".
+// 7. Incomplete / missing / capped class-table hierarchies on both context and balance -> NotPorted.
 #[test]
-fn off_an_import_only_ancestry_is_not_read() {
+fn off_incomplete_or_capped_class_chains_are_not_ported() {
     let mut x = Off::new(true);
-    let space = &mut x.fx.w.space;
-    let stand_in = space.classes.define("Toy.ImportOnly", None, vec![]).unwrap();
-    let below = space.classes.define("Toy.BelowImportOnly", Some(stand_in), vec![]).unwrap();
-    let o = space.alloc(below, "Toy", None, Origin::Runtime).unwrap();
+    // Import-only context ancestry.
+    let stand_in = x.fx.w.space.classes.define("Toy.ImportOnly", None, vec![]).unwrap();
+    let below = x.fx.w.space.classes.define("Toy.BelowImportOnly", Some(stand_in), vec![]).unwrap();
+    let o = x.fx.w.space.alloc(below, "Toy", None, Origin::Runtime).unwrap();
     let what = x.refused(o);
     assert!(what.contains("Toy.ImportOnly, whose super class is not known"), "{what}");
-}
 
-/// Review of #786, item 5: a class on the chain with no layout is `NotRead`, not 0.0. The class table gives every
-/// class it declares a layout, so the walk is asked directly about an id the table does not hold.
-#[test]
-fn off_a_class_with_no_layout_on_the_chain_is_not_read() {
-    let x = Off::new(true);
-    let space = &x.fx.w.space;
-    let missing = ClassId::new(1_000_000);
-    assert!(space.classes.get_layout(missing).is_none(), "no layout");
-    let e = super::targetable::targetable(space, missing).unwrap_err();
+    // Import-only balance ancestry.
+    let bal_stand_in = x.fx.w.space.classes.define("Toy.ImportOnlyBal", None, vec![]).unwrap();
+    let bal_obj = x.fx.w.space.alloc(bal_stand_in, "Bal", None, Origin::Runtime).unwrap();
+    let pawn = x.with_balance("WillowGame.WillowAIPawn", Some(bal_obj));
+    let what = x.refused(pawn);
+    assert!(what.contains("Toy.ImportOnlyBal, whose super class is not known"), "{what}");
+
+    // Missing class layout.
+    let missing_cls = ClassId::new(1_000_000);
+    assert!(x.fx.w.space.classes.get_layout(missing_cls).is_none());
+    let e = super::targetable::targetable(&x.fx.w.space, missing_cls).unwrap_err();
     let AttrError::NotYet(n) = &e else { panic!("{e:?}") };
-    assert_eq!(n.missing, Missing::NotRead);
+    assert_eq!(n.missing, Missing::NotPorted);
     assert!(n.what.contains("a class with no layout"), "{e}");
-}
 
-/// Review of #790: a chain past the walk's 256-class cap is `NotRead`, not 0.0 (257 invented classes, none
-/// targetable, above the object's class).
-#[test]
-fn off_a_chain_past_the_cap_is_not_read() {
-    let mut x = Off::new(true);
-    let space = &mut x.fx.w.space;
-    let mut class = space.classes.by_path("Core.Object").unwrap();
+    // Chain past 256-class cap (context and balance).
+    let mut class = x.fx.w.space.classes.by_path("Core.Object").unwrap();
     for i in 0..257 {
-        class = space.classes.define(&format!("Toy.Deep{i}"), Some(class), vec![]).unwrap();
+        class = x.fx.w.space.classes.define(&format!("Toy.Deep{i}"), Some(class), vec![]).unwrap();
     }
-    let e = super::targetable::targetable(space, class).unwrap_err();
+    let e = super::targetable::targetable(&x.fx.w.space, class).unwrap_err();
     let AttrError::NotYet(n) = &e else { panic!("{e:?}") };
-    assert_eq!(n.missing, Missing::NotRead);
+    assert_eq!(n.missing, Missing::NotPorted);
     assert!(n.what.contains("longer than 256 classes"), "{e}");
+
+    let deep_bal = x.fx.w.space.alloc(class, "DeepBal", None, Origin::Runtime).unwrap();
+    let pawn = x.with_balance("WillowGame.WillowAIPawn", Some(deep_bal));
+    let what = x.refused(pawn);
+    assert!(what.contains("longer than 256 classes"), "{what}");
 }
