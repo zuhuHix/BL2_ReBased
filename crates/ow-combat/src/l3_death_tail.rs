@@ -717,15 +717,98 @@ fn read_opt_obj_if_declared(vm: &Vm, obj: ObjRef, name: &str, what: &str) -> Res
     Ok(read_obj_or_iface(vm, obj, name, what)?.1)
 }
 
+const OWNER_CHAIN_LIMIT: usize = 64;
+
+fn is_den_class(vm: &Vm, obj: ObjRef) -> Result<bool, VmError> {
+    let mut cursor = Some(vm.space.heap.get(obj)?.class);
+    let mut steps = 0usize;
+    while let Some(c) = cursor {
+        if steps >= 128 {
+            break;
+        }
+        steps += 1;
+        let Some(layout) = vm.space.classes.get_layout(c) else {
+            break;
+        };
+        if layout.path().name().to_ascii_lowercase().ends_with("den") {
+            return Ok(true);
+        }
+        cursor = layout.super_class();
+    }
+    Ok(false)
+}
+
+/// Walks an `Owner` chain starting from `start` (cycle-guarded and bounded), checking residency load-free and
+/// returning `Ok(true)` if any ancestor is a parent `AIComponent`, a Den actor, owns a distinct `AIComponent`, or
+/// holds `MyDen` / `SpawnParent` / `ParentComponent` / `MyBlackboard` / `ParentDenAI`.
+fn walk_owner_chain_for_parent(
+    vm: &Vm,
+    start: ObjRef,
+    me: ObjRef,
+    start_is_bound_ai: bool,
+    what: &str,
+) -> Result<bool, VmError> {
+    let mut visited = BTreeSet::new();
+    visited.insert(me);
+    let mut cursor = Some(start);
+    let mut hops = 0usize;
+    while let Some(cur) = cursor {
+        if !visited.insert(cur) {
+            break;
+        }
+        hops += 1;
+        if hops > OWNER_CHAIN_LIMIT {
+            return Err(NotYet::not_read(
+                format!("{what}: Owner chain depth exceeded while checking parent AI component"),
+                RECORD_AI_CLEAR_STATE,
+            )
+            .into());
+        }
+        if is_a_loaded(vm, cur, "GearboxFramework.AIComponent")? || is_den_class(vm, cur)? {
+            return Ok(true);
+        }
+        let check_distinct_comp = !(start_is_bound_ai && hops == 1);
+        let cur_class = vm.space.heap.get(cur)?.class;
+        let has_parent_or_owner = ["MyDen", "SpawnParent", "ParentComponent", "MyBlackboard", "ParentDenAI", "Owner"]
+            .iter()
+            .any(|name| vm.space.prop(cur_class, name).is_some())
+            || (check_distinct_comp
+                && ["AIComponent", "MyAIComponent", "DenAIComponent"]
+                    .iter()
+                    .any(|name| vm.space.prop(cur_class, name).is_some()));
+        if !has_parent_or_owner {
+            break;
+        }
+        require_resident(vm, cur, "Owner chain ancestor", what, RECORD_AI_CLEAR_STATE)?;
+        if check_distinct_comp {
+            for comp_prop in ["AIComponent", "MyAIComponent", "DenAIComponent"] {
+                if let Some(comp) = read_opt_obj_if_declared(vm, cur, comp_prop, what)?
+                    && comp != me
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        for parent_prop in ["MyDen", "SpawnParent", "ParentComponent", "MyBlackboard", "ParentDenAI"] {
+            if read_opt_obj_if_declared(vm, cur, parent_prop, what)?.is_some() {
+                return Ok(true);
+            }
+        }
+        cursor = read_opt_obj_if_declared(vm, cur, "Owner", what)?;
+    }
+    Ok(false)
+}
+
 /// Load-free, read-only detection of whether an `AIComponent` / `WillowAIComponent` has a parent AI component
-/// (den parent, blackboard parent, parent den AI, owning `AIComponent`, or `SpawnParent` on its bound `AI` / `Owner`).
+/// (den parent, blackboard parent, parent den AI, owning `AIComponent`, or any ancestor along `me.Owner` /
+/// `AIComponent.AI.Owner` leading to a den or parent component).
 fn detect_parent_ai_component(
     vm: &Vm,
     me: ObjRef,
     this_ai: Option<ObjRef>,
     what: &str,
 ) -> Result<bool, VmError> {
-    for prop_name in ["MyDen", "MyBlackboard", "ParentDenAI"] {
+    for prop_name in ["MyDen", "MyBlackboard", "ParentDenAI", "ParentComponent", "SpawnParent"] {
         if read_opt_obj_if_declared(vm, me, prop_name, what)?.is_some() {
             return Ok(true);
         }
@@ -737,29 +820,14 @@ fn detect_parent_ai_component(
         return Ok(true);
     }
     if let Some(owner) = read_opt_obj_if_declared(vm, me, "Owner", what)?
-        && owner != me
+        && walk_owner_chain_for_parent(vm, owner, me, false, what)?
     {
-        if is_a_loaded(vm, owner, "GearboxFramework.AIComponent")? {
-            return Ok(true);
-        }
-        let owner_class = vm.space.heap.get(owner)?.class;
-        if vm.space.prop(owner_class, "SpawnParent").is_some() || vm.space.prop(owner_class, "MyDen").is_some() {
-            require_resident(vm, owner, "Owner", what, RECORD_AI_CLEAR_STATE)?;
-            if read_opt_obj_if_declared(vm, owner, "SpawnParent", what)?.is_some()
-                || read_opt_obj_if_declared(vm, owner, "MyDen", what)?.is_some()
-            {
-                return Ok(true);
-            }
-        }
+        return Ok(true);
     }
-    if let Some(ai_obj) = this_ai {
-        let ai_class = vm.space.heap.get(ai_obj)?.class;
-        if vm.space.prop(ai_class, "SpawnParent").is_some() {
-            require_resident(vm, ai_obj, "AIComponent.AI", what, RECORD_AI_CLEAR_STATE)?;
-            if read_opt_obj_if_declared(vm, ai_obj, "SpawnParent", what)?.is_some() {
-                return Ok(true);
-            }
-        }
+    if let Some(ai_obj) = this_ai
+        && walk_owner_chain_for_parent(vm, ai_obj, me, true, what)?
+    {
+        return Ok(true);
     }
     Ok(false)
 }
@@ -875,6 +943,13 @@ fn ai_clear_state(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
                 )
                 .into());
             };
+            if c.vm.defs.is_skipped(&c.vm.space, aidef, p_nodes) {
+                return Err(NotYet::not_read(
+                    format!("{WHAT}: AIDef.NodeList was skipped when decoded"),
+                    RECORD_AI_CLEAR_STATE,
+                )
+                .into());
+            }
             let (_, nodes_kind) = scalar_prop(c.vm, aidef, "NodeList", WHAT)?;
             let PropKind::Array(node_elem_kind) = nodes_kind else {
                 return Err(script_err(WHAT, "AIDef.NodeList: expected dynamic array property"));
@@ -1156,10 +1231,6 @@ fn struct_field_index(vm: &Vm, v: &Value, name: &str, what: &str) -> Result<(usi
     Ok((i, decl.kind.clone()))
 }
 
-fn read_vector_xyz(vm: &Vm, v: &Value, label: &str, what: &str) -> Result<(f32, f32, f32), VmError> {
-    read_vector_xyz_typed(vm, v, None, label, what)
-}
-
 fn read_vector_xyz_typed(
     vm: &Vm,
     v: &Value,
@@ -1227,7 +1298,14 @@ fn add_hit_location(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     if !c.has(0) {
         return Err(script_err(WHAT, "missing HitLocation argument"));
     }
-    let (hit_x, hit_y, hit_z) = read_vector_xyz(c.vm, c.arg(0)?, "HitLocation", WHAT)?;
+    let expected_hit_ty = match c.vm.function(c.function).and_then(|d| d.params.first()) {
+        Some(p) if p.array_dim == 1 => match p.kind {
+            PropKind::Struct(ty) => ty,
+            _ => return Err(script_err(WHAT, "HitLocation parameter is not declared as a struct")),
+        },
+        _ => return Err(script_err(WHAT, "HitLocation parameter declaration missing or non-scalar")),
+    };
+    let (hit_x, hit_y, hit_z) = read_vector_xyz_typed(c.vm, c.arg(0)?, Some(expected_hit_ty), "HitLocation", WHAT)?;
 
     let (_, body_opt) = read_obj(c.vm, me, "BodyClass", WHAT)?;
     let Some(mut root_body) = body_opt else {

@@ -280,3 +280,128 @@ fn prepare_for_death_preloads_animation_parent_body_chain_in_off_only() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// Sol r1 P2 (`death.rs:207` / `hit.rs:1478`): a failed `AnimationParentBody` preload during `adopt` must run BEFORE
+/// `MyWillowMind` / `ControllerList` adoption writes so the pawn stays unadopted and a retry does not falsely succeed.
+#[test]
+fn failed_animation_parent_body_preload_leaves_pawn_unadopted_for_retry() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use ow_attr::AttributeSystem;
+    use ow_defs::DefStore;
+    use ow_defs::identity::IdentityPolicy;
+    use ow_object::heap::ObjectSpace;
+    use ow_package::testkit::ints;
+    use ow_package::testkit::script::ScriptToy;
+
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+
+    let mut eng = ScriptToy::with_imports(&["Class", "ByteProperty", "IntProperty", "ObjectProperty"]);
+    let obj = eng.class("Object", 0);
+    let actor = eng.class("Actor", obj);
+    eng.prop("Byte", actor, "Role", 0, 0);
+    eng.prop("Object", actor, "WorldInfo", 0, obj);
+    let wi = eng.class("WorldInfo", actor);
+    eng.prop("Object", wi, "ControllerList", 0, obj);
+    let ctrl = eng.class("Controller", actor);
+    eng.prop("Object", ctrl, "NextController", 0, ctrl);
+    eng.prop("Object", ctrl, "Pawn", 0, obj);
+    let pawn_cls = eng.class("Pawn", actor);
+    eng.prop("Object", pawn_cls, "Controller", 0, ctrl);
+    eng.prop("Int", pawn_cls, "ExpLevel", 0, 0);
+    eng.prop("Int", pawn_cls, "GameStage", 0, 0);
+    let body_cls = eng.class("BodyClassDefinition", obj);
+    eng.prop("Object", body_cls, "AnimationParentBody", 0, body_cls);
+    let ai_cls = eng.class("AIClassDefinition", obj);
+    eng.prop("Object", ai_cls, "HealthPoolDefinition", 0, obj);
+    eng.prop("Object", pawn_cls, "BodyClass", 0, body_cls);
+    eng.prop("Object", pawn_cls, "AIClass", 0, ai_cls);
+    eng.prop("Object", pawn_cls, "MyWillowMind", 0, ctrl);
+    let eng_bytes = eng.p.build();
+
+    let mut wg = ScriptToy::with_imports(&["Class", "ObjectProperty"]);
+    let eng_pkg = wg.p.add_import("Core", "Package", 0, "Engine");
+    let ctrl_imp = wg.p.add_import("Core", "Class", eng_pkg, "Controller");
+    let ai_imp = wg.p.add_import("Core", "Class", eng_pkg, "AIClassDefinition");
+    let pawn_imp = wg.p.add_import("Core", "Class", eng_pkg, "Pawn");
+    let mind = wg.class("WillowMind", ctrl_imp);
+    wg.prop("Object", mind, "AIClass", 0, ai_imp);
+    wg.prop("Object", mind, "MyWillowPawn", 0, pawn_imp);
+    wg.prop("Object", mind, "CharacterClass", 0, ai_imp);
+    let wg_bytes = wg.p.build();
+
+    let mut defs_toy = ScriptToy::with_imports(&["Class"]);
+    let eng_pkg = defs_toy.p.add_import("Core", "Package", 0, "Engine");
+    let body_imp = defs_toy.p.add_import("Core", "Class", eng_pkg, "BodyClassDefinition");
+    let ai_imp = defs_toy.p.add_import("Core", "Class", eng_pkg, "AIClassDefinition");
+    let obj_imp = defs_toy.p.add_import("Core", "Class", eng_pkg, "Object");
+    let hp_exp = {
+        let mut b = ints(&[0]);
+        b.extend_from_slice(&defs_toy.none);
+        defs_toy.p.add_export(obj_imp, "HP_Def", b)
+    };
+    {
+        let mut b = ints(&[0]);
+        b.extend(defs_toy.p.tag("HealthPoolDefinition", "ObjectProperty", &ints(&[hp_exp])));
+        b.extend_from_slice(&defs_toy.none);
+        defs_toy.p.add_export(ai_imp, "ToyAIClass", b);
+    }
+    // Truncated/corrupt payload on Body_BrokenParent so `loaded(vm, parent)` fails during preload.
+    let broken_parent_exp = defs_toy.p.add_export(body_imp, "Body_BrokenParent", vec![0xFF, 0xFF]);
+    {
+        let mut child_body = ints(&[0]);
+        child_body.extend(defs_toy.p.tag("AnimationParentBody", "ObjectProperty", &ints(&[broken_parent_exp])));
+        child_body.extend_from_slice(&defs_toy.none);
+        defs_toy.p.add_export(body_imp, "Body_Child", child_body);
+    }
+    let defs_bytes = defs_toy.p.build();
+
+    let dir = std::env::temp_dir().join(format!(
+        "ow-combat-adopt-broken-body-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let files: [(&str, &[u8]); 3] = [
+        ("Engine.upk", &eng_bytes),
+        ("WillowGame.upk", &wg_bytes),
+        ("GD_ToyBrokenBody.upk", &defs_bytes),
+    ];
+    let store = DefStore::from_synthetic(&dir, &files, IdentityPolicy::FirstInScanOrder, ParityMode::Off).unwrap();
+    let mut vm = Vm::new(ObjectSpace::new(), store, Rc::new(AttributeSystem::new_empty()), ParityMode::Off);
+    let actor_id = vm.find_class("Engine.Actor").unwrap();
+    let wi_id = vm.find_class("Engine.WorldInfo").unwrap();
+    let pawn_id = vm.find_class("Engine.Pawn").unwrap();
+    let wi_obj = vm.space.alloc(wi_id, "WI", None, ow_object::heap::Origin::Runtime).unwrap();
+    let actors = vm.add_service(ow_world::actors::Actors::new(actor_id)).unwrap();
+    actors.borrow_mut().place_world_info(wi_obj).unwrap();
+    vm.add_service(crate::hit::CombatState::default()).unwrap();
+    with_state(&vm, |s| {
+        s.world = Some(wi_obj);
+        s.deaths = true;
+    })
+    .unwrap();
+
+    let pawn = vm.space.alloc(pawn_id, "ToyPawn", None, ow_object::heap::Origin::Runtime).unwrap();
+    let ai_class = vm
+        .defs
+        .find(&mut vm.space, &ow_core::ObjectPath::parse("GD_ToyBrokenBody.ToyAIClass").unwrap())
+        .unwrap()
+        .unwrap();
+    let child_body = vm
+        .defs
+        .find(&mut vm.space, &ow_core::ObjectPath::parse("GD_ToyBrokenBody.Body_Child").unwrap())
+        .unwrap()
+        .unwrap();
+    set(&mut vm, pawn, "AIClass", Value::Object(Some(ai_class))).unwrap();
+    set(&mut vm, pawn, "BodyClass", Value::Object(Some(child_body))).unwrap();
+
+    // First adopt must fail on the broken AnimationParentBody preload and leave pawn unadopted.
+    let err1 = crate::hit::adopt(&mut vm, pawn, 5, 5).unwrap_err();
+    assert!(object(&mut vm, pawn, "MyWillowMind").unwrap().is_none(), "pawn must stay unadopted after preload failure: {err1:?}");
+    assert!(object(&mut vm, pawn, "Controller").unwrap().is_none(), "pawn.Controller must stay None");
+    assert!(object(&mut vm, wi_obj, "ControllerList").unwrap().is_none(), "ControllerList must stay empty");
+
+    // Retrying adopt must NOT falsely succeed via a stale MyWillowMind.
+    assert!(crate::hit::adopt(&mut vm, pawn, 5, 5).is_err(), "retry after failed preload must still fail");
+    let _ = std::fs::remove_dir_all(&dir);
+}

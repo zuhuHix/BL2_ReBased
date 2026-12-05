@@ -1875,7 +1875,7 @@ fn add_hit_location_walks_parent_body_throttles_and_writes_relative_offset() {
     let info = t.get(ai, "DamageLocationInfo");
     assert_eq!(struct_field(&t.vm, &info, "Time", "test").unwrap(), &Value::Float(1.0));
     assert_eq!(
-        read_vector_xyz(&t.vm, struct_field(&t.vm, &info, "Location", "test").unwrap(), "loc", "test").unwrap(),
+        read_vector_xyz_typed(&t.vm, struct_field(&t.vm, &info, "Location", "test").unwrap(), Some(t.vec_struct), "loc", "test").unwrap(),
         (5.0, -2.0, 12.0)
     );
 
@@ -1896,7 +1896,7 @@ fn add_hit_location_walks_parent_body_throttles_and_writes_relative_offset() {
     let info = t.get(ai, "DamageLocationInfo");
     assert_eq!(struct_field(&t.vm, &info, "Time", "test").unwrap(), &Value::Float(1.5));
     assert_eq!(
-        read_vector_xyz(&t.vm, struct_field(&t.vm, &info, "Location", "test").unwrap(), "loc", "test").unwrap(),
+        read_vector_xyz_typed(&t.vm, struct_field(&t.vm, &info, "Location", "test").unwrap(), Some(t.vec_struct), "loc", "test").unwrap(),
         (10.0, 5.0, 10.0)
     );
 
@@ -2084,4 +2084,220 @@ fn read_required_leader_propagates_slot_missing_and_stale() {
         matches!(err_stale, VmError::Heap(HeapError::Stale(_))),
         "expected HeapError::Stale, got {err_stale:?}"
     );
+}
+
+/// Sol r1 P2 (`l3_death_tail.rs:739`): `ClearState` must follow the bound AI's (`AIComponent.AI`) `Owner` chain
+/// (cycle-guarded & bounded, checking residency load-free) so a den member with `MyDen == None` is not mistaken for
+/// the root component.
+#[test]
+fn clear_state_follows_owner_chain_to_den_even_when_my_den_is_none() {
+    let mut t = Toy::new(ParityMode::Off);
+    let obj_k = PropKind::Object { class: t.object };
+    let decl = |names: &mut ow_object::names::NameTable, name: &str, kind: PropKind| {
+        PropertyDecl::new(names.intern(name), kind)
+    };
+    let actor_cls = t
+        .vm
+        .space
+        .classes
+        .define("Test.OwnedActor", Some(t.object), vec![decl(&mut t.vm.space.names, "Owner", obj_k.clone())])
+        .unwrap();
+    let den_cls = t
+        .vm
+        .space
+        .classes
+        .define("WillowGame.WillowAIDen", Some(actor_cls), vec![])
+        .unwrap();
+    let mind_cls = t
+        .vm
+        .space
+        .classes
+        .define(
+            "Test.OwnedMind",
+            Some(actor_cls),
+            vec![decl(&mut t.vm.space.names, "AIComponent", obj_k)],
+        )
+        .unwrap();
+
+    let comp = t.make(t.willow_ai_comp, "AIComp_DenMember");
+    let aidef = t.make(t.ai_def_cls, "AIDef_DenMember");
+    t.vm.space.heap.get_mut(aidef).unwrap().outer = Some(comp);
+    t.set(comp, "AIDef", Value::Object(Some(aidef)));
+    // MyDen is explicitly None on comp!
+    assert_eq!(t.get(comp, "MyDen"), Value::Object(None));
+
+    let mind = t.make(mind_cls, "Mind_DenMember");
+    let middle = t.make(actor_cls, "MiddlePawn");
+    let den = t.make(den_cls, "Den_Root");
+    t.set(mind, "AIComponent", Value::Object(Some(comp)));
+    t.set(comp, "AI", Value::Interface(Some(mind)));
+
+    // 1. Direct Owner -> Den (`mind.Owner == den`) while `comp.MyDen == None`: refuses write-free!
+    t.set(mind, "Owner", Value::Object(Some(den)));
+    let before = t.vm.space.heap.committed_writes();
+    match t.call_method(comp, "ClearState", vec![]) {
+        Err(VmError::NotYet(n)) => {
+            assert_eq!(n.missing, Missing::NotRead, "{n}");
+            assert_eq!(n.what.as_ref(), CLEAR_STATE_PARENT_NOT_READ);
+        }
+        other => panic!("expected NotRead for den member via mind.Owner -> Den, got {other:?}"),
+    }
+    assert_eq!(t.vm.space.heap.committed_writes(), before, "zero writes when Owner leads to Den");
+    assert_eq!(t.get(comp, "AIDef"), Value::Object(Some(aidef)));
+
+    // 2. Multi-hop Owner chain (`mind.Owner == middle`, `middle.Owner == den`): refuses write-free!
+    t.set(mind, "Owner", Value::Object(Some(middle)));
+    t.set(middle, "Owner", Value::Object(Some(den)));
+    let before = t.vm.space.heap.committed_writes();
+    match t.call_method(comp, "ClearState", vec![]) {
+        Err(VmError::NotYet(n)) => {
+            assert_eq!(n.missing, Missing::NotRead, "{n}");
+            assert_eq!(n.what.as_ref(), CLEAR_STATE_PARENT_NOT_READ);
+        }
+        other => panic!("expected NotRead for multi-hop Owner -> Den, got {other:?}"),
+    }
+    assert_eq!(t.vm.space.heap.committed_writes(), before);
+
+    // 3. Unloaded Owner ancestor -> typed NotRead, zero writes!
+    let unloaded_owner = t
+        .vm
+        .space
+        .alloc_stand_in(actor_cls, "UnloadedOwner", Origin::Default { class: actor_cls })
+        .unwrap();
+    t.set(mind, "Owner", Value::Object(Some(unloaded_owner)));
+    let before = t.vm.space.heap.committed_writes();
+    match t.call_method(comp, "ClearState", vec![]) {
+        Err(VmError::NotYet(n)) => assert_eq!(n.missing, Missing::NotRead, "{n}"),
+        other => panic!("expected NotRead for unloaded Owner ancestor, got {other:?}"),
+    }
+    assert_eq!(t.vm.space.heap.committed_writes(), before);
+
+    // 4. Lone mind (`mind.Owner == None`, `mind.AIComponent == Some(comp)`) succeeds as root!
+    t.set(mind, "Owner", Value::Object(None));
+    t.call_method(comp, "ClearState", vec![]).unwrap();
+    assert_eq!(t.get(comp, "AIDef"), Value::Object(None));
+}
+
+/// Sol r1 P2 (`l3_death_tail.rs:871`): when `DefStore` skipped decoding `AIDef.NodeList`, `ClearState` must refuse
+/// with typed `NotRead` and zero writes rather than trusting the empty class default in the slot.
+#[test]
+fn clear_state_refuses_skipped_aidef_node_list_with_zero_writes() {
+    use ow_package::testkit::ints;
+
+    let dir = std::env::temp_dir().join(format!(
+        "ow-combat-l3-skipped-nodelist-{}-{}",
+        std::process::id(),
+        NEXT_PKG.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let gbx = {
+        let mut t = ScriptToy::with_imports(&["Class", "ScriptStruct", "ObjectProperty", "ArrayProperty", "StructProperty"]);
+        let obj = t.class("Object", 0);
+        let tree_st = {
+            let mut e = ow_package::testkit::Export::new(t.import("ScriptStruct"), "AITreeData", vec![0u8; 16]);
+            e.outer = obj;
+            t.p.add_export_with(e)
+        };
+        t.prop("Object", tree_st, "Resource", 0, obj);
+        let ai_def = t.class("AIDefinition", obj);
+        ow_package::testkit::reflect::toy_array_of(&mut t, ai_def, "NodeList", "Struct", tree_st);
+        let ai_comp = t.class("AIComponent", obj);
+        t.prop("Object", ai_comp, "AIDef", 0, ai_def);
+        t.build()
+    };
+    let data = {
+        let mut t = ScriptToy::with_imports(&["Class"]);
+        let pkg = t.p.add_import("Core", "Package", 0, "GearboxFramework");
+        let ai_def_imp = t.p.add_import("Core", "Class", pkg, "AIDefinition");
+        // Tag NodeList with a truncated/invalid ArrayProperty payload so DefStore skips it and leaves empty default.
+        let mut body = ints(&[0]);
+        body.extend(t.p.tag("NodeList", "ArrayProperty", &[0x01]));
+        body.extend_from_slice(&t.none);
+        t.p.add_export(ai_def_imp, "AIDef_Skipped", body);
+        t.build()
+    };
+    let defs = DefStore::from_synthetic(
+        &dir,
+        &[("GearboxFramework.upk", gbx.as_slice()), ("GD_SkippedAI.upk", data.as_slice())],
+        IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+    )
+    .unwrap();
+    let mut vm = Vm::new(
+        ObjectSpace::new(),
+        defs,
+        Rc::new(AttributeSystem::new_empty()),
+        ParityMode::Off,
+    );
+    let ai_comp_cls = vm.find_class("GearboxFramework.AIComponent").unwrap();
+    let ai_def_cls = vm.find_class("GearboxFramework.AIDefinition").unwrap();
+    let f_clear = vm
+        .declare_function(
+            FunctionDecl::native(ObjectPath::parse(AI_CLEAR_STATE).unwrap(), AI_CLEAR_STATE).with_owner(ai_comp_cls),
+        )
+        .unwrap();
+    vm.register_native_for(f_clear, Rc::new(ai_clear_state)).unwrap();
+
+    let aidef = vm
+        .defs
+        .find(&mut vm.space, &ObjectPath::parse("GD_SkippedAI.AIDef_Skipped").unwrap())
+        .unwrap()
+        .unwrap();
+    let p_nodes = vm.space.prop(ai_def_cls, "NodeList").unwrap();
+    assert!(vm.defs.is_skipped(&vm.space, aidef, p_nodes), "fixture must mark AIDef.NodeList as skipped");
+
+    let comp = vm.instantiate(ai_comp_cls, "Comp_Skipped").unwrap();
+    let p_ad = vm.space.prop(ai_comp_cls, "AIDef").unwrap();
+    vm.space.write(comp, PropAddr::scalar(p_ad), Value::Object(Some(aidef))).unwrap();
+
+    let before = vm.space.heap.committed_writes();
+    match vm.call(f_clear, Some(comp), vec![]) {
+        Err(VmError::NotYet(n)) => {
+            assert_eq!(n.missing, Missing::NotRead, "{n}");
+            assert!(n.what.contains("skipped"), "{n}");
+        }
+        other => panic!("expected NotRead on skipped AIDef.NodeList, got {other:?}"),
+    }
+    assert_eq!(vm.space.heap.committed_writes(), before, "zero writes when AIDef.NodeList was skipped");
+    assert_eq!(vm.space.read(comp, PropAddr::scalar(p_ad)).unwrap(), &Value::Object(Some(aidef)));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Sol r1 P3 (`l3_death_tail.rs:1230`): `AddHitLocation` must reject an unrelated 3-float struct whose `StructId`
+/// does not match the reflected `HitLocation` `Vector` parameter type.
+#[test]
+fn add_hit_location_rejects_unrelated_three_float_struct() {
+    let mut t = Toy::new(ParityMode::Off);
+    let decl = |names: &mut ow_object::names::NameTable, name: &str| PropertyDecl::new(names.intern(name), PropKind::Float);
+    let fake_vec = t
+        .vm
+        .space
+        .classes
+        .define_struct(
+            "Test.FakeVec3",
+            None,
+            vec![
+                decl(&mut t.vm.space.names, "X"),
+                decl(&mut t.vm.space.names, "Y"),
+                decl(&mut t.vm.space.names, "Z"),
+            ],
+        )
+        .unwrap();
+    let ai = t.make(t.ai_pawn, "Skag_FakeVec");
+    let body = t.make(t.body_cls, "Body_FakeVec");
+    let wi = t.make(t.world_info_cls, "WI_FakeVec");
+    t.set(body, "bShowDamageLocations", Value::Bool(true));
+    t.set(body, "DamageLocationTime", Value::Float(0.0));
+    t.set(wi, "TimeSeconds", Value::Float(5.0));
+    t.set(ai, "BodyClass", Value::Object(Some(body)));
+    t.set(ai, "WorldInfo", Value::Object(Some(wi)));
+
+    let fake_hit = Value::structure(fake_vec, vec![Value::Float(1.0), Value::Float(2.0), Value::Float(3.0)]);
+    let before = t.vm.space.heap.committed_writes();
+    match t.call_method(ai, "AddHitLocation", vec![fake_hit]) {
+        Err(VmError::Script { message, .. }) => assert!(message.contains("unexpected struct type"), "{message}"),
+        other => panic!("expected VmError::Script for unrelated 3-float struct, got {other:?}"),
+    }
+    assert_eq!(t.vm.space.heap.committed_writes(), before, "zero writes on mismatched HitLocation struct type");
 }
