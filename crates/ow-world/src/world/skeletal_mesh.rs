@@ -428,7 +428,7 @@ fn members(
     let path = || vm.space.classes.layout(class).path().to_string();
     let bad = || script(format!("{}.{field} is not declared as a struct of {}", path(), names.join(", ")));
     let p = vm.space.prop(class, field).ok_or_else(|| script(format!("{} declares no {field}", path())))?;
-    let Some(PropKind::Struct(ty)) = vm.space.classes.decl(p).map(|d| d.kind.clone()) else {
+    let Some(PropKind::Struct(ty)) = vm.space.classes.decl(p).filter(|d| d.array_dim == 1).map(|d| d.kind.clone()) else {
         return Err(bad());
     };
     if vm.space.classes.struct_by_path(expected) != Some(ty) {
@@ -463,8 +463,9 @@ fn destination(
     let class = vm.space.heap.get(component)?.class;
     let path = || vm.space.classes.layout(class).path().to_string();
     let p = vm.space.prop(class, name).ok_or_else(|| script(format!("{} declares no {name}", path())))?;
-    let kind = vm.space.classes.decl(p).map(|d| d.kind.clone()).ok_or_else(|| script(format!("{name} has no declaration")))?;
-    if !kind_ok(&kind) {
+    let decl = vm.space.classes.decl(p).ok_or_else(|| script(format!("{name} has no declaration")))?;
+    let kind = decl.kind.clone();
+    if decl.array_dim != 1 || !kind_ok(&kind) {
         return Err(script(format!("{}.{name} is declared as {}, not the kind the mesh change writes", path(), kind.kind_name())));
     }
     vm.space
@@ -479,7 +480,7 @@ fn current_mesh(vm: &Vm, component: ObjRef) -> Result<Option<ObjRef>, VmError> {
     let class = vm.space.heap.get(component)?.class;
     let path = || vm.space.classes.layout(class).path().to_string();
     let p = vm.space.prop(class, "SkeletalMesh").ok_or_else(|| script(format!("{} declares no SkeletalMesh", path())))?;
-    if !matches!(vm.space.classes.decl(p).map(|d| &d.kind), Some(PropKind::Object { .. })) {
+    if !matches!(vm.space.classes.decl(p).map(|d| (&d.kind, d.array_dim)), Some((PropKind::Object { .. }, 1))) {
         return Err(script(format!("{}.SkeletalMesh is not an object field", path())));
     }
     match vm.space.read(component, PropAddr::scalar(p))? {

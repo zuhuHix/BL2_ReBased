@@ -194,7 +194,7 @@ fn child_anims(vm: &Vm, node: ObjRef, what: &str) -> Result<Vec<Option<ObjRef>>,
         .find("Anim")
         .and_then(|n| layout.field(n))
         .ok_or_else(|| bad(what, "the child struct has no Anim"))?;
-    if !matches!(decl.kind, PropKind::Object { .. }) {
+    if !matches!(decl.kind, PropKind::Object { .. }) || decl.array_dim != 1 {
         return Err(bad(what, "the child struct's Anim is not an object reference"));
     }
     let children = read_as(vm, node, "Children", what)?;
@@ -337,7 +337,7 @@ fn with_weight(vm: &Vm, children: &[Value], i: usize, w: f32, what: &str) -> Res
         .find("Weight")
         .and_then(|n| layout.field(n))
         .ok_or_else(|| bad(what, "a child struct with no Weight"))?;
-    if !matches!(decl.kind, PropKind::Float) {
+    if !matches!(decl.kind, PropKind::Float) || decl.array_dim != 1 {
         return Err(bad(what, "a child's Weight is not a float"));
     }
     let mut fields = s.fields.clone();
@@ -363,7 +363,7 @@ fn check_children(vm: &Vm, node: ObjRef, children: &[Value], require_anim: bool,
         .find("Weight")
         .and_then(|n| layout.field(n))
         .ok_or_else(|| bad(what, "the child struct has no Weight"))?;
-    if !matches!(w_decl.kind, PropKind::Float) {
+    if !matches!(w_decl.kind, PropKind::Float) || w_decl.array_dim != 1 {
         return Err(bad(what, "the child struct's Weight is not a float"));
     }
     let a_at = if require_anim {
@@ -373,7 +373,7 @@ fn check_children(vm: &Vm, node: ObjRef, children: &[Value], require_anim: bool,
             .find("Anim")
             .and_then(|n| layout.field(n))
             .ok_or_else(|| bad(what, "the child struct has no Anim"))?;
-        if !matches!(a_decl.kind, PropKind::Object { .. }) {
+        if !matches!(a_decl.kind, PropKind::Object { .. }) || a_decl.array_dim != 1 {
             return Err(bad(what, "the child struct's Anim is not an object reference"));
         }
         Some(at as usize)
@@ -515,13 +515,13 @@ fn resolve_on_anim_play(vm: &Vm, owner: ObjRef) -> Result<Option<FuncId>, VmErro
         let o = vm.space.heap.get(owner)?;
         (o.class, o.state)
     };
-    if state.is_some_and(|s| s != NameId::NONE)
-        && let Some(found) = ow_vm::states::find_loaded_event(vm, owner, "OnAnimPlay")?
-    {
-        return Ok(found);
-    }
-    match vm.find_loaded_method(class, "OnAnimPlay", state.filter(|&s| s != NameId::NONE)) {
-        Some(found) => Ok(found),
+    let found = if state.is_none_or(|s| s == NameId::NONE) {
+        vm.find_loaded_method(class, "OnAnimPlay", None)
+    } else {
+        ow_vm::states::find_loaded_event(vm, owner, "OnAnimPlay")?
+    };
+    match found {
+        Some(f) => Ok(f),
         None => Err(NotYet::not_read(ON_ANIM_PLAY_NOT_LOADED, GAPS_RECORD).into()),
     }
 }
