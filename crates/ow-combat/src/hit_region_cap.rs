@@ -592,8 +592,8 @@ fn plan_damage_numbers(
     hit_location: Option<[f32; 3]>,
     d: f32,
 ) -> Result<Option<DamageEventWrite>, VmError> {
-    resident(vm, instigator)?;
     if is_a(vm, instigator, WILLOW_MIND)? {
+        resident(vm, instigator)?;
         let Some(pawn) = object_scalar(vm, instigator, "MyWillowPawn")? else {
             return Ok(None);
         };
@@ -604,7 +604,6 @@ fn plan_damage_numbers(
         let Some(master) = object_scalar(vm, pawn, "PlayerMaster")? else {
             return Ok(None);
         };
-        resident(vm, master)?;
         if is_a(vm, master, WILLOW_PLAYER_CONTROLLER)? {
             return plan_wpc_damage_number(vm, master, victim, type_definition, hit_location, d);
         }
@@ -686,9 +685,6 @@ pub fn plan_cap_with(
     };
     resident(vm, helper)?;
     let reg = region(vm, r)?;
-    if let Some(p) = reg.provider {
-        resident(vm, p)?;
-    }
     // The record.
     let (mut list, record_ty) = structs(vm, helper, "HitRegionDamageList")?;
     let mut found = None;
@@ -804,6 +800,7 @@ pub fn plan_cap_with(
                 return Err(NotYet::not_ported(format!("{BEHAVIORS} (RegionDeathBehaviors)"), GAPS_RECORD).into());
             }
             if let Some(p) = reg.provider {
+                resident(vm, p)?;
                 let (_, sequences, kind) = read_scalar(vm, p, "BehaviorSequences")?;
                 match (sequences, kind) {
                     (Value::Array(items), PropKind::Array(_)) if !items.is_empty() => {

@@ -709,3 +709,32 @@ fn non_finite_inputs_or_overflow_are_data_errors_and_write_nothing() {
     assert!(matches!(x.hit(10.0, 100.0), Err(VmError::Script { .. })), "Inf recent0");
     assert_eq!(x.writes(), before);
 }
+
+/// Pre-Sol audit regressions (#962):
+/// 1. An unloaded `BehaviorProviderDefinition` is not touched on non-lethal hits (only checked at region death).
+/// 2. An unloaded non-Willow `Controller` instigator on an independent region is a zero-read no-op (not refused).
+#[test]
+fn audit_lazy_provider_on_non_lethal_hit_and_lazy_non_willow_controller_noop() {
+    let mut x = fx();
+    x.set(x.region, "PercentOfMaxHealthLimit", Value::Float(0.5));
+    let prov_cls = x.class("GearboxFramework.BehaviorProviderDefinition");
+    let lazy_prov = x.vm.space.alloc_stand_in(prov_cls, "LazyProv", Origin::Default { class: prov_cls }).unwrap();
+    x.set(x.region, "BehaviorProviderDefinition", Value::Object(Some(lazy_prov)));
+
+    // 1. Non-lethal hit (10 < 50): succeeds without touching lazy BehaviorProviderDefinition.
+    assert_eq!(x.hit(10.0, 100.0).unwrap(), 10.0);
+    // Lethal hit (40 more -> 50 >= 50): now checks lazy BehaviorProviderDefinition and refuses NotPorted write-free.
+    let before = x.writes();
+    assert!(not_ported(x.hit(40.0, 100.0)).contains("not loaded"));
+    assert_eq!(x.writes(), before);
+
+    // 2. Independent region with bShowDamageNumbers = true and an unloaded non-Willow Engine.Controller stand-in:
+    // exact no-op (no property read on the non-Willow controller), D becomes 0.0.
+    let mut x2 = fx();
+    x2.set(x2.region, "bUseIndependentHealth", Value::Bool(true));
+    x2.set(x2.region, "OwnerHealthPercent", Value::Float(1.0));
+    x2.set(x2.region, "bShowDamageNumbers", Value::Bool(true));
+    let ctrl_cls = x2.class("Engine.Controller");
+    let lazy_ctrl = x2.vm.space.alloc_stand_in(ctrl_cls, "LazyCtrl", Origin::Default { class: ctrl_cls }).unwrap();
+    assert_eq!(x2.hit_by(10.0, 100.0, Some(lazy_ctrl), None).unwrap(), 0.0);
+}
