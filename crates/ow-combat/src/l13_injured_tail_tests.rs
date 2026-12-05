@@ -1937,3 +1937,117 @@ fn reference_mode_binds_nothing_from_l13_injured_tail() {
         assert!(!vm.is_bound(id), "{path} must stay unbound in ParityMode::Reference");
     }
 }
+
+/// Approved Hub Ruling L14-R4 (`ParityMode::Off` only):
+/// - With `HeadlessPresentation` ON and NO `ParticleEngineFlags`:
+///   - `SetTemplate` accepts an unloaded lazy `NewTemplate` (without loading) and `None`, rejects a resident
+///     non-`ParticleSystem` write-free, commits `Template` and `bIsViewRelevanceDirty = true`, and logs
+///     `SET_TEMPLATE_HEADLESS_LINE`.
+///   - `ActivateSystem` commits `bIsActive = true`, `bSuppressSpawning = false`, `bWasDeactivated = false`,
+///     `bWasCompleted = false` (and `bJustAttached = true` only when `bFlagAsJustAttached` is true), and logs
+///     `ACTIVATE_SYSTEM_HEADLESS_LINE`.
+/// - When `HeadlessPresentation` is OFF or when `ParticleEngineFlags` IS installed, both natives delegate unchanged
+///   to `run_set_template` / `run_activate_system`.
+#[test]
+fn hub_ruling_l14_r4_headless_particle_set_template_and_activate_system() {
+    let (mut vm, _dir) = setup_vm("l14-r4-headless", ParityMode::Off);
+    let actor_cls = vm.find_class("Engine.Actor").unwrap();
+    let psc_cls = vm.find_class("Engine.ParticleSystemComponent").unwrap();
+    let psys_cls = vm.find_class("Engine.ParticleSystem").unwrap();
+    let wi_cls = vm.find_class("Engine.WorldInfo").unwrap();
+    let f_set_tpl = vm.find_function(SET_TEMPLATE_PATH).unwrap();
+    let f_act = vm.find_function(ACTIVATE_SYSTEM_PATH).unwrap();
+
+    let psc = vm.instantiate(psc_cls, "ScreenPsc").unwrap();
+    let actor = vm.instantiate(actor_cls, "NotAParticleSystem").unwrap();
+    let resident_tpl = vm.instantiate(psys_cls, "ResidentTpl").unwrap();
+    let cold_tpl = lazy_ref(&mut vm, "Engine.HoldDownState");
+    assert!(vm.defs.is_unloaded(&vm.space, cold_tpl));
+
+    // 1. HeadlessPresentation OFF + no ParticleEngineFlags -> delegates to run_set_template / run_activate_system.
+    expect_not_yet(
+        vm.call(f_set_tpl, Some(psc), vec![Value::Object(Some(resident_tpl))]).unwrap_err(),
+        Missing::NotRead,
+    );
+    expect_not_yet(
+        vm.call(f_act, Some(psc), vec![Value::Bool(true)]).unwrap_err(),
+        Missing::NotRead,
+    );
+
+    // 2. Enable HeadlessPresentation (still no ParticleEngineFlags) -> L14-R4 stand-in active!
+    vm.add_service(HeadlessPresentation).unwrap();
+
+    // 2a. SetTemplate with unloaded lazy ParticleSystem commits Template + bIsViewRelevanceDirty without loading!
+    set_prop(&mut vm, psc, "bIsViewRelevanceDirty", Value::Bool(false));
+    let loads_before = vm.defs.load_transitions();
+    let logs_before = vm.log.len();
+    assert_eq!(
+        vm.call(f_set_tpl, Some(psc), vec![Value::Object(Some(cold_tpl))]).unwrap().ret,
+        Value::None
+    );
+    assert_eq!(vm.defs.load_transitions(), loads_before, "L14-R4 SetTemplate must not load lazy NewTemplate");
+    assert!(vm.defs.is_unloaded(&vm.space, cold_tpl));
+    assert_eq!(get_prop(&vm, psc, "Template"), Value::Object(Some(cold_tpl)));
+    assert_eq!(get_prop(&vm, psc, "bIsViewRelevanceDirty"), Value::Bool(true));
+    assert_eq!(vm.log.len(), logs_before + 1);
+    assert_eq!(vm.log.last().map(String::as_str), Some(SET_TEMPLATE_HEADLESS_LINE));
+
+    // 2b. Resident non-ParticleSystem rejected write-free with VmError::Script.
+    let writes_before = vm.space.heap.committed_writes();
+    let err = vm
+        .call(f_set_tpl, Some(psc), vec![Value::Object(Some(actor))])
+        .unwrap_err();
+    assert!(matches!(err, VmError::Script { .. }), "{err:?}");
+    assert_eq!(vm.space.heap.committed_writes(), writes_before, "write-free on bad NewTemplate");
+    assert_eq!(get_prop(&vm, psc, "Template"), Value::Object(Some(cold_tpl)));
+
+    // 2c. SetTemplate(None) clears Template and logs one harness input line.
+    let logs_before = vm.log.len();
+    vm.call(f_set_tpl, Some(psc), vec![Value::Object(None)]).unwrap();
+    assert_eq!(get_prop(&vm, psc, "Template"), Value::Object(None));
+    assert_eq!(vm.log.len(), logs_before + 1);
+    assert_eq!(vm.log.last().map(String::as_str), Some(SET_TEMPLATE_HEADLESS_LINE));
+
+    // 2d. ActivateSystem(false / omitted) commits the 4 flags and leaves bJustAttached untouched.
+    set_prop(&mut vm, psc, "bIsActive", Value::Bool(false));
+    set_prop(&mut vm, psc, "bSuppressSpawning", Value::Bool(true));
+    set_prop(&mut vm, psc, "bWasDeactivated", Value::Bool(true));
+    set_prop(&mut vm, psc, "bWasCompleted", Value::Bool(true));
+    set_prop(&mut vm, psc, "bJustAttached", Value::Bool(false));
+    let logs_before = vm.log.len();
+    assert_eq!(vm.call(f_act, Some(psc), vec![]).unwrap().ret, Value::None);
+    assert_eq!(get_prop(&vm, psc, "bIsActive"), Value::Bool(true));
+    assert_eq!(get_prop(&vm, psc, "bSuppressSpawning"), Value::Bool(false));
+    assert_eq!(get_prop(&vm, psc, "bWasDeactivated"), Value::Bool(false));
+    assert_eq!(get_prop(&vm, psc, "bWasCompleted"), Value::Bool(false));
+    assert_eq!(get_prop(&vm, psc, "bJustAttached"), Value::Bool(false));
+    assert_eq!(vm.log.len(), logs_before + 1);
+    assert_eq!(vm.log.last().map(String::as_str), Some(ACTIVATE_SYSTEM_HEADLESS_LINE));
+
+    // 2e. ActivateSystem(true) also sets bJustAttached = true.
+    set_prop(&mut vm, psc, "bIsActive", Value::Bool(false));
+    set_prop(&mut vm, psc, "bJustAttached", Value::Bool(false));
+    let logs_before = vm.log.len();
+    assert_eq!(vm.call(f_act, Some(psc), vec![Value::Bool(true)]).unwrap().ret, Value::None);
+    assert_eq!(get_prop(&vm, psc, "bIsActive"), Value::Bool(true));
+    assert_eq!(get_prop(&vm, psc, "bJustAttached"), Value::Bool(true));
+    assert_eq!(vm.log.len(), logs_before + 1);
+    assert_eq!(vm.log.last().map(String::as_str), Some(ACTIVATE_SYSTEM_HEADLESS_LINE));
+
+    // 3. Once ParticleEngineFlags IS installed (even with HeadlessPresentation still ON), both delegate to
+    //    run_set_template / run_activate_system (so unloaded NewTemplate refuses with NotRead!).
+    add_particle_engine_flags(&mut vm, ParticleEngineFlags::SLICE).unwrap();
+    let wi = vm.instantiate(wi_cls, "WI").unwrap();
+    set_prop(&mut vm, wi, "TimeSeconds", Value::Float(10.0));
+    vm.add_service(TestWorldInfo(wi)).unwrap();
+    vm.add_service(WorldTimeQuery(test_world_time)).unwrap();
+    let err_unloaded = vm
+        .call(f_set_tpl, Some(psc), vec![Value::Object(Some(cold_tpl))])
+        .unwrap_err();
+    expect_not_yet(err_unloaded, Missing::NotRead);
+    let logs_before = vm.log.len();
+    vm.call(f_set_tpl, Some(psc), vec![Value::Object(Some(resident_tpl))]).unwrap();
+    vm.call(f_act, Some(psc), vec![Value::Bool(true)]).unwrap();
+    assert_eq!(get_prop(&vm, psc, "LastRenderTime"), Value::Float(10.0), "full run_activate_system ran");
+    assert_eq!(vm.log.len(), logs_before, "no headless stand-in line logged when ParticleEngineFlags is installed");
+}

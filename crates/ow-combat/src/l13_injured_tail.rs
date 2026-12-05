@@ -40,7 +40,9 @@ use ow_behavior::kernel::natives::{Kernel, Owner, owner_of, with_provider};
 use ow_behavior::kernel::PayloadElement;
 use ow_behavior::provider::{BehaviorError, stock_path};
 use ow_core::{DetSet, NotYet, ParityMode};
-use ow_inventory::attach_mesh::particle_activation::{run_activate_system, run_set_template};
+use ow_inventory::attach_mesh::particle_activation::{
+    ParticleEngineFlags, run_activate_system, run_set_template,
+};
 use ow_inventory::attach_mesh::{
     OwnerNoSeeHeadlessPolicy, apply_owner_no_see, bind_engine_owner_no_see, install_owner_no_see_headless_policy,
     plan_owner_no_see,
@@ -115,6 +117,11 @@ pub const SET_IN_WORLD_FOREGROUND_HEADLESS_LINE: &str = "harness input: Primitiv
 pub const SET_FLOAT_DOWN_STATE_HEADLESS_LINE: &str = "harness input: ParticleSystemComponent.SetFloatParameter \
      skipped Part_DownState_Screen emitter-distribution lifetime clamp and updated InstanceParameters \
      (headless presentation stand-in, hub ruling R3 2026-12-05-06; UNVERIFIED)";
+pub const SET_TEMPLATE_HEADLESS_LINE: &str = "harness input: ParticleSystemComponent.SetTemplate skipped \
+     particle activation and render reattach (headless presentation stand-in, hub ruling L14-R4; UNVERIFIED)";
+pub const ACTIVATE_SYSTEM_HEADLESS_LINE: &str = "harness input: ParticleSystemComponent.ActivateSystem committed \
+     reflected activation flags and skipped emitter simulation, audio, and render reattach \
+     (headless presentation stand-in, hub ruling L14-R4; UNVERIFIED)";
 
 // Default enum byte values from cooked `WillowGame.upk` / `Engine.upk` (used when a synthetic fixture omits the enum).
 const PP_NONE_DEFAULT: u8 = 0;
@@ -1617,7 +1624,48 @@ fn set_float_parameter(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
 // Cross-crate wired natives (already documented in NATIVE_*.md)
 // ---------------------------------------------------------------------------------------------------------------
 
-/// `Engine.ParticleSystemComponent.SetTemplate(ParticleSystem NewTemplate)` (`NATIVE_PARTICLE_ACTIVATION.md` §2).
+/// Whether `obj` is resident in memory (not unloaded, not failed, and slots match its layout).
+fn is_resident(vm: &Vm, obj: ObjRef) -> Result<bool, VmError> {
+    let x = vm.space.heap.get(obj)?;
+    let short = vm
+        .space
+        .classes
+        .get_layout(x.class)
+        .is_some_and(|l| x.slots.len() < l.slot_count() as usize);
+    Ok(!(vm.defs.is_unloaded(&vm.space, obj) || vm.defs.is_failed(&vm.space, obj) || short))
+}
+
+/// Validates an optional scalar bool property on `obj` when declared (write-free dry-run with `next_val`).
+/// Returns `Ok(None)` if the property is not declared on `obj`'s class, `Ok(Some(prop_id))` when declared as a
+/// scalar `BoolProperty` passing `dry_run_write`, or `Err(VmError::Script)` if declared with the wrong type/dim.
+fn optional_bool_prop_write_plan(
+    vm: &Vm,
+    obj: ObjRef,
+    name: &str,
+    next_val: bool,
+    what: &str,
+) -> Result<Option<PropId>, VmError> {
+    let class = vm.space.heap.get(obj)?.class;
+    let Some(prop) = vm.space.prop(class, name) else {
+        return Ok(None);
+    };
+    let decl = vm
+        .space
+        .classes
+        .decl(prop)
+        .ok_or_else(|| script_err(what, format!("property {name} has no declaration")))?;
+    if decl.array_dim != 1 || !matches!(decl.kind, PropKind::Bool) {
+        return Err(script_err(
+            what,
+            format!("{name}: expected scalar bool property (array_dim == 1)"),
+        ));
+    }
+    dry_run_write(vm, obj, prop, &Value::Bool(next_val), what)?;
+    Ok(Some(prop))
+}
+
+/// `Engine.ParticleSystemComponent.SetTemplate(ParticleSystem NewTemplate)` (`NATIVE_PARTICLE_ACTIVATION.md` §2;
+/// Approved Hub Ruling L14-R4 under `HeadlessPresentation` without `ParticleEngineFlags`, UNVERIFIED).
 fn psc_set_template_native(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     const WHAT: &str = "ParticleSystemComponent.SetTemplate";
     let me = this(c, WHAT)?;
@@ -1626,16 +1674,80 @@ fn psc_set_template_native(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
         return Err(script_err(WHAT, "missing NewTemplate argument"));
     }
     let new_template = opt_arg_obj(c, 0, "NewTemplate", WHAT)?;
+    if has_headless_presentation(c.vm) && c.vm.service::<ParticleEngineFlags>().is_none() {
+        require_resident(c.vm, me, "receiver", WHAT, RECORD)?;
+        if let Some(tpl) = new_template
+            && is_resident(c.vm, tpl)?
+            && !is_a_loaded(c.vm, tpl, "Engine.ParticleSystem")?
+        {
+            return Err(script_err(WHAT, "NewTemplate: expected Engine.ParticleSystem"));
+        }
+        let (p_template, decl_template) = scalar_prop(c.vm, me, "Template", WHAT)?;
+        match decl_template.kind {
+            PropKind::Object { class: expected_cls } => {
+                if let Some(psys_cls) = c.vm.space.classes.by_path("Engine.ParticleSystem")
+                    && !c.vm.space.classes.is_child_of(psys_cls, expected_cls)
+                {
+                    return Err(script_err(
+                        WHAT,
+                        "Template: declared object class is incompatible with Engine.ParticleSystem",
+                    ));
+                }
+            }
+            _ => {
+                return Err(script_err(WHAT, "Template: expected object property"));
+            }
+        }
+        let next_tpl = Value::Object(new_template);
+        dry_run_write(c.vm, me, p_template, &next_tpl, WHAT)?;
+        let opt_dirty = optional_bool_prop_write_plan(c.vm, me, "bIsViewRelevanceDirty", true, WHAT)?;
+        c.vm.space.write(me, PropAddr::scalar(p_template), next_tpl)?;
+        if let Some(p_dirty) = opt_dirty {
+            c.vm.space
+                .write(me, PropAddr::scalar(p_dirty), Value::Bool(true))
+                .map_err(|e| after_writes(e.into()))?;
+        }
+        c.vm.log.push(SET_TEMPLATE_HEADLESS_LINE.to_string());
+        return Ok(Value::None);
+    }
     run_set_template(c.vm, me, new_template)?;
     Ok(Value::None)
 }
 
-/// `Engine.ParticleSystemComponent.ActivateSystem(optional bool bFlagAsJustAttached)` (`NATIVE_PARTICLE_ACTIVATION.md` §3).
+/// `Engine.ParticleSystemComponent.ActivateSystem(optional bool bFlagAsJustAttached)` (`NATIVE_PARTICLE_ACTIVATION.md`
+/// §3; Approved Hub Ruling L14-R4 under `HeadlessPresentation` without `ParticleEngineFlags`, UNVERIFIED).
 fn psc_activate_system_native(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     const WHAT: &str = "ParticleSystemComponent.ActivateSystem";
     let me = this(c, WHAT)?;
     require_is_a(c.vm, me, "Engine.ParticleSystemComponent", WHAT)?;
     let flag_just_attached = opt_arg_bool_or(c, 0, "bFlagAsJustAttached", false, WHAT)?;
+    if has_headless_presentation(c.vm) && c.vm.service::<ParticleEngineFlags>().is_none() {
+        require_resident(c.vm, me, "receiver", WHAT, RECORD)?;
+        let mut planned: Vec<(PropId, bool)> = Vec::with_capacity(5);
+        for (name, val) in [
+            ("bIsActive", true),
+            ("bSuppressSpawning", false),
+            ("bWasDeactivated", false),
+            ("bWasCompleted", false),
+        ] {
+            if let Some(prop) = optional_bool_prop_write_plan(c.vm, me, name, val, WHAT)? {
+                planned.push((prop, val));
+            }
+        }
+        if flag_just_attached
+            && let Some(prop) = optional_bool_prop_write_plan(c.vm, me, "bJustAttached", true, WHAT)?
+        {
+            planned.push((prop, true));
+        }
+        for (idx, (prop, val)) in planned.into_iter().enumerate() {
+            let res = c.vm.space.write(me, PropAddr::scalar(prop), Value::Bool(val));
+            if let Err(e) = res {
+                return Err(if idx > 0 { after_writes(e.into()) } else { e.into() });
+            }
+        }
+        c.vm.log.push(ACTIVATE_SYSTEM_HEADLESS_LINE.to_string());
+        return Ok(Value::None);
+    }
     run_activate_system(c.vm, me, flag_just_attached)?;
     Ok(Value::None)
 }

@@ -100,6 +100,19 @@ kill-skill timer activation and refresh.
      `ActivateSystem`'s step 0 template-object and step 1 `!particles_allowed` / `DetailMode` guards running ahead of
      `Template` resolution) and bound in `l13_injured_tail::register`. `crates/ow-cli/src/cmd/slice_gate.rs` wires the
      approved logged `ParticleEngineFlags::SLICE` input (`#597` ruling 1) into combat slice setup (`Off` only).
+   - **Approved Hub Ruling L14-R4 (`ParityMode::Off` only, extending `2026-12-04-05` & `2026-12-05-11` L14-R2,
+     UNVERIFIED):** when `HeadlessPresentation` is installed AND `ParticleEngineFlags` is NOT installed (e.g.
+     `run_combat` during `ShowScreenParticle` in L14 `bleed_out_respawn`), `psc_set_template_native` requires a
+     resident `ParticleSystemComponent`, validates `NewTemplate` (allowing `None` or unloaded lazy handles without
+     loading, and requiring `Engine.ParticleSystem` when resident) and `Template` / optional `bIsViewRelevanceDirty`
+     declarations write-free, commits `Template` (and `bIsViewRelevanceDirty = true` if declared), skips particle
+     activation / LOD / render reattach, and logs `SET_TEMPLATE_HEADLESS_LINE`; `psc_activate_system_native` requires
+     a resident `ParticleSystemComponent`, validates declared scalar bool properties (`bIsActive`,
+     `bSuppressSpawning`, `bWasDeactivated`, `bWasCompleted`, and `bJustAttached` when `bFlagAsJustAttached` is true)
+     write-free, commits those reflected flags (`true`, `false`, `false`, `false`, and `bJustAttached = true`), skips
+     emitter simulation / audio / render reattach, and logs `ACTIVATE_SYSTEM_HEADLESS_LINE`. Whenever
+     `HeadlessPresentation` is absent OR `ParticleEngineFlags` is installed, both natives delegate unchanged to
+     `run_set_template` and `run_activate_system`. `ParityMode::Reference` remains unchanged.
    - `GearboxFramework.AIComponent.ForceRemoveTarget(Actor)`: no-op when `Target == None` or absent from `CurrentTarget`
      and `Targets`; typed `NotRead` when present.
    - `WillowPlayerController.PlayUIAkEvent` and `GetHUDMovie`: single shared registration owner in
