@@ -467,40 +467,62 @@ pub fn query_cost(vm: &mut Vm, object: ObjRef, ty: u8) -> Result<Option<UseCost>
 /// modes delegates to `Player` being an `Engine.LocalPlayer`.
 fn is_local_controller(vm: &mut Vm, controller: ObjRef) -> Result<bool, VmError> {
     let class = vm.space.heap.get(controller)?.class;
-    if let Some(wi_p) = vm.space.prop(class, "WorldInfo") {
+    let mut wi = if let Some(wi_p) = vm.space.prop(class, "WorldInfo") {
         if !matches!(
             vm.space.classes.decl(wi_p).map(|d| (&d.kind, d.array_dim)),
             Some((PropKind::Object { .. }, 1))
         ) {
             return Err(script_error("WorldInfo is not declared as a scalar object property"));
         }
-        if let Value::Object(Some(wi)) = vm.space.read(controller, PropAddr::scalar(wi_p))?.clone() {
-            require_resident(vm, wi, "GetNumGoldenKeysAvailable (WorldInfo)")?;
-            let wi_class = vm.space.heap.get(wi)?.class;
-            if let Some(nm_p) = vm.space.prop(wi_class, "NetMode") {
-                if !matches!(
-                    vm.space.classes.decl(nm_p).map(|d| (&d.kind, d.array_dim)),
-                    Some((PropKind::Byte { .. }, 1))
-                ) {
-                    return Err(script_error("WorldInfo.NetMode is not declared as a scalar byte property"));
-                }
-                if let Value::Byte(nm) = vm.space.read(wi, PropAddr::scalar(nm_p))?
-                    && *nm != 0
-                {
-                    if let Some(pl_p) = vm.space.prop(class, "Player") {
-                        if !matches!(
-                            vm.space.classes.decl(pl_p).map(|d| (&d.kind, d.array_dim)),
-                            Some((PropKind::Object { .. }, 1))
-                        ) {
-                            return Err(script_error("Player is not declared as a scalar object property"));
-                        }
-                        return match vm.space.read(controller, PropAddr::scalar(pl_p))?.clone() {
-                            Value::Object(Some(p)) => is_a(vm, p, "Engine.LocalPlayer"),
-                            _ => Ok(false),
-                        };
+        match vm.space.read(controller, PropAddr::scalar(wi_p))?.clone() {
+            Value::Object(o) => o,
+            other => {
+                return Err(script_error(format!(
+                    "WorldInfo holds {}, expected object",
+                    other.kind_name()
+                )));
+            }
+        }
+    } else {
+        None
+    };
+    if wi.is_none()
+        && let Some(actors) = vm.service::<ow_world::actors::Actors>()
+    {
+        wi = actors
+            .try_borrow()
+            .map_err(|_| VmError::ServiceBorrowed("Actors"))?
+            .world_info();
+    }
+    if let Some(wi) = wi {
+        require_resident(vm, wi, "GetNumGoldenKeysAvailable (WorldInfo)")?;
+        let wi_class = vm.space.heap.get(wi)?.class;
+        if let Some(nm_p) = vm.space.prop(wi_class, "NetMode") {
+            if !matches!(
+                vm.space.classes.decl(nm_p).map(|d| (&d.kind, d.array_dim)),
+                Some((PropKind::Byte { .. }, 1))
+            ) {
+                return Err(script_error("WorldInfo.NetMode is not declared as a scalar byte property"));
+            }
+            if let Value::Byte(nm) = vm.space.read(wi, PropAddr::scalar(nm_p))?
+                && *nm != 0
+            {
+                if let Some(pl_p) = vm.space.prop(class, "Player") {
+                    if !matches!(
+                        vm.space.classes.decl(pl_p).map(|d| (&d.kind, d.array_dim)),
+                        Some((PropKind::Object { .. }, 1))
+                    ) {
+                        return Err(script_error("Player is not declared as a scalar object property"));
                     }
-                    return Ok(false);
+                    return match vm.space.read(controller, PropAddr::scalar(pl_p))?.clone() {
+                        Value::Object(Some(p)) => {
+                            require_resident(vm, p, "GetNumGoldenKeysAvailable (Player)")?;
+                            is_a(vm, p, "Engine.LocalPlayer")
+                        }
+                        _ => Ok(false),
+                    };
                 }
+                return Ok(false);
             }
         }
     }

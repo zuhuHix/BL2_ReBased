@@ -752,3 +752,26 @@ fn a_repeated_configuration_name_keeps_the_last_one() {
     assert_eq!(m.inventory.len(), 1);
     assert_eq!(m.inventory[0].pool, "Pool.Featured");
 }
+
+#[test]
+fn shop_reset_rejects_post_multiply_overflow_and_out_of_i32_range() {
+    // minutes = f32::MAX overflows minutes * 60.0 to +inf -> rejected before writing state.
+    let s = ShopResetState {
+        seconds_until_reset: 1.0,
+        seconds_until_resend: 10.0,
+        replicated_seconds: 1.0,
+    };
+    assert!(matches!(tick_shop_reset(s, 1.0, 2.0, f32::MAX, false), Err(VendorError::Data(_))));
+    // minutes within f32 but exceeding i32::MAX seconds (~3.6e7 minutes -> ~2.16e9 s) rejected before trunc_i32.
+    assert!(matches!(tick_shop_reset(s, 1.0, 2.0, 40_000_000.0, false), Err(VendorError::Data(_))));
+    // rate * dt overflowing to +inf rejected in both tick_shop_reset and client_reset_countdown.
+    assert!(matches!(tick_shop_reset(s, f32::MAX, 2.0, 20.0, false), Err(VendorError::Data(_))));
+    assert!(matches!(client_reset_countdown(10.0, f32::MAX, 2.0), Err(VendorError::Data(_))));
+    // Replicated resend seconds >= 2^31 rejected before trunc_i32 wraps to i32::MIN.
+    let huge = ShopResetState {
+        seconds_until_reset: 3_000_000_000.0,
+        seconds_until_resend: 5.0,
+        replicated_seconds: 100.0,
+    };
+    assert!(matches!(tick_shop_reset(huge, 1.0, 10.0, 20.0, false), Err(VendorError::Data(_))));
+}

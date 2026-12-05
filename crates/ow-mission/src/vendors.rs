@@ -764,7 +764,19 @@ pub fn client_reset_countdown(seconds_until_reset: f32, shop_timer_rate: f32, dt
             "negative shop countdown rate or dt: rate={shop_timer_rate}, dt={dt}"
         )));
     }
-    Ok((seconds_until_reset - shop_timer_rate * dt).max(0.0))
+    let scaled_dt = shop_timer_rate * dt;
+    if !scaled_dt.is_finite() {
+        return Err(VendorError::Data(format!(
+            "shop countdown step overflowed f32: rate={shop_timer_rate}, dt={dt}"
+        )));
+    }
+    let next = seconds_until_reset - scaled_dt;
+    if !next.is_finite() {
+        return Err(VendorError::Data(format!(
+            "shop countdown arithmetic overflowed f32: seconds={seconds_until_reset}, step={scaled_dt}"
+        )));
+    }
+    Ok(next.max(0.0))
 }
 
 /// Authority shop-reset timer state (`WillowGameInfo.SecondsUntilShopsReset`, `SecondsUntilShopTimerResend`, and
@@ -831,17 +843,41 @@ pub fn tick_shop_reset(
         )));
     }
     let scaled_dt = shop_timer_rate * dt;
-    state.seconds_until_reset -= scaled_dt;
-    if state.seconds_until_reset > 0.0 {
-        state.seconds_until_resend -= scaled_dt;
-        let replicated_update = if state.seconds_until_resend <= 0.0 {
+    if !scaled_dt.is_finite() {
+        return Err(VendorError::Data(format!(
+            "shop reset step overflowed f32: rate={shop_timer_rate}, dt={dt}"
+        )));
+    }
+    let next_reset = state.seconds_until_reset - scaled_dt;
+    if !next_reset.is_finite() {
+        return Err(VendorError::Data(format!(
+            "shop reset countdown overflowed f32: seconds={}, step={scaled_dt}",
+            state.seconds_until_reset
+        )));
+    }
+    if next_reset > 0.0 {
+        let next_resend = state.seconds_until_resend - scaled_dt;
+        if !next_resend.is_finite() {
+            return Err(VendorError::Data(format!(
+                "shop reset resend countdown overflowed f32: resend={}, step={scaled_dt}",
+                state.seconds_until_resend
+            )));
+        }
+        let replicated_update = if next_resend <= 0.0 {
+            if next_reset >= 2_147_483_648.0 {
+                return Err(VendorError::Data(format!(
+                    "shop reset replicated seconds {next_reset} exceeds i32 range"
+                )));
+            }
+            let truncated = trunc_i32(next_reset) as f32;
             state.seconds_until_resend = 10.0;
-            let truncated = trunc_i32(state.seconds_until_reset) as f32;
             state.replicated_seconds = truncated;
             Some(truncated)
         } else {
+            state.seconds_until_resend = next_resend;
             None
         };
+        state.seconds_until_reset = next_reset;
         return Ok(ShopResetTick {
             state,
             reset_fired: false,
@@ -865,6 +901,11 @@ pub fn tick_shop_reset(
         });
     }
     let reloaded = reset_interval_seconds(minutes_between_resets);
+    if !reloaded.is_finite() || reloaded >= 2_147_483_648.0 {
+        return Err(VendorError::Data(format!(
+            "shop reset interval overflowed f32/i32 range: minutes={minutes_between_resets}, seconds={reloaded}"
+        )));
+    }
     state.seconds_until_reset = reloaded;
     state.seconds_until_resend = 10.0;
     let truncated = trunc_i32(reloaded) as f32;

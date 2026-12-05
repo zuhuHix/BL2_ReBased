@@ -268,8 +268,8 @@ pub(crate) fn add_to(
                 ModifierType::PreAdd | ModifierType::PostAdd => ow_core::num::trunc_i32((amount as f32) + m.value),
             };
         }
-        cx.note_writes();
         cx.world.set_currency_on_hand(info, form, amount)?;
+        cx.note_writes();
         return Ok(AddModifierOutcome::AppliedInPlace);
     }
     let forms = cx.forms;
@@ -391,8 +391,8 @@ pub(crate) fn set_base_of(
     cx: &mut EvalCx<'_>,
 ) -> Result<(), AttrError> {
     if let Storage::Currency { info, form } = s {
-        cx.note_writes();
         cx.world.set_currency_on_hand(info, form, ow_core::num::trunc_i32(v))?;
+        cx.note_writes();
         return Ok(());
     }
     let forms = cx.forms;

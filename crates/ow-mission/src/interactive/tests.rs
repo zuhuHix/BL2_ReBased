@@ -547,3 +547,56 @@ fn reference_mode_binds_none_of_the_natives() {
     // No binding: the stub policy refuses the unbound native, as before this pack existed.
     assert!(matches!(env.call(CAN_AFFORD, pc, Some(chest), 0), Err(VmError::UnboundNative(_))));
 }
+
+#[test]
+fn golden_keys_uses_actors_world_info_fallback_and_checks_player_residency() {
+    use ow_core::Missing;
+
+    let mut env = Env::new(ParityMode::Off);
+    let (pc, _) = env.controller(100);
+    let golden = env.costly(INTERACTIVE_OBJECT, 0, GOLDEN_KEYS, 2);
+
+    // Local profile has 5 keys, remote field has 1 key; controller.WorldInfo is None,
+    // while Actors service holds a networked WorldInfo (NetMode = 2) -> falls back to remote (1 < 2 -> false).
+    let mut prof = GoldenKeyProfile::default();
+    prof.set_records(pc, vec![0, 5, 0]);
+    env.vm.add_service(prof).unwrap();
+    env.write(pc, "RemoteNumGoldenKeysAvailable", 0, Value::Int(1));
+
+    let actor_cls = env.vm.space.classes.by_path("Engine.Actor").unwrap();
+    let actors = env.vm.add_service(ow_world::actors::Actors::new(actor_cls)).unwrap();
+    let wi = env.make("Engine.WorldInfo");
+    env.write(wi, "NetMode", 0, Value::Byte(2));
+    actors.borrow_mut().place_world_info(wi).unwrap();
+
+    assert_eq!(env.call(CAN_AFFORD, pc, Some(golden), 0).unwrap(), Value::Bool(false));
+    env.write(pc, "RemoteNumGoldenKeysAvailable", 0, Value::Int(3));
+    assert_eq!(env.call(CAN_AFFORD, pc, Some(golden), 0).unwrap(), Value::Bool(true));
+
+    // Unloaded / short-slot controller.Player refuses with NotYet { NotPorted } instead of reading unresident state.
+    let lp_cls = env
+        .vm
+        .space
+        .classes
+        .define(
+            "Engine.LocalPlayer",
+            Some(actor_cls),
+            vec![ow_object::layout::PropertyDecl::new(
+                env.vm.space.names.intern("DummySlot"),
+                PropKind::Int,
+            )],
+        )
+        .unwrap();
+    let short_player = env
+        .vm
+        .space
+        .alloc(lp_cls, "UnloadedLocalPlayer", None, ow_object::heap::Origin::Runtime)
+        .unwrap();
+    env.vm.space.heap.get_mut(short_player).unwrap().slots.clear();
+    env.write(pc, "Player", 0, Value::Object(Some(short_player)));
+    let err = env.call(CAN_AFFORD, pc, Some(golden), 0).unwrap_err();
+    assert!(
+        matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotPorted),
+        "expected NotPorted for unresident Player, got {err:?}"
+    );
+}

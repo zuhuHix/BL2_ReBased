@@ -633,3 +633,84 @@ fn random_ammo_constraint_off_writes_return_false_and_reference_stays_not_ported
         assert!(matches!(err, AttrError::NotYet(n) if n.missing == Missing::NotPorted));
     }
 }
+
+#[test]
+fn pre_write_layer_absent_in_currency_and_random_is_not_marked_after_partial_writes() {
+    use ow_core::rand::{CrtStream, Rand15};
+    use ow_object::ids::PropId;
+
+    use crate::api::{AttrWorld, GlobalSlots, NumForms, WorldParts};
+    use crate::value_resolvers::testworld::World;
+    // Currency add_modifier & set_base when set_currency_on_hand returns LayerAbsent (zero writes performed).
+    struct ReadOnlyCurrencyWorld<'a>(&'a mut World);
+    impl AttrWorld for ReadOnlyCurrencyWorld<'_> {
+        fn parts(&mut self) -> WorldParts<'_> {
+            self.0.parts()
+        }
+        fn globals(&mut self) -> Result<ObjRef, AttrError> {
+            self.0.globals()
+        }
+        fn game_info(&mut self) -> Result<Option<ObjRef>, AttrError> {
+            self.0.game_info()
+        }
+        fn currency_on_hand(&mut self, _info: ObjRef, _form: u8) -> Result<i32, AttrError> {
+            Ok(50)
+        }
+        fn global_slots(&mut self) -> &mut GlobalSlots {
+            self.0.global_slots()
+        }
+        fn attribute_changed(
+            &mut self,
+            owner: ObjRef,
+            value_prop: PropId,
+            forms: NumForms,
+        ) -> Result<(), AttrError> {
+            self.0.attribute_changed(owner, value_prop, forms)
+        }
+        fn rng(&mut self, s: CrtStream) -> Result<&mut dyn Rand15, AttrError> {
+            self.0.rng(s)
+        }
+    }
+
+    let mut fx = Fx::new();
+    let c = classes(&mut fx);
+    let pri = fx
+        .w
+        .space
+        .classes
+        .define("WillowGame.WillowPlayerReplicationInfo", Some(fx.c.object), vec![])
+        .unwrap();
+    let info = fx.obj(pri, "Toy_PRI_NoSet", vec![]);
+    let r_cur = fx.obj(c.currency, "Toy_CurNoSet", vec![("FormOfCurrency", Value::Byte(0))]);
+    let a_cur = attr(&mut fx, r_cur);
+    let m = make_modifier(&mut fx, 1, 10.0);
+    let sys = system();
+    mode(&mut fx, ParityMode::Off);
+
+    {
+        let mut w = ReadOnlyCurrencyWorld(&mut fx.w);
+        let err = sys.add_modifier(a_cur, Some(info), m, false, &mut EvalCx::new(&mut w)).unwrap_err();
+        let AttrError::NotYet(n) = err else { panic!("expected NotYet, got {err:?}") };
+        assert_eq!(n.missing, Missing::LayerAbsent("ow-vm"));
+        assert!(!n.what.starts_with("stopped after partial writes"), "false partial-write prefix: {n}");
+
+        let err = sys.set_base(a_cur, Some(info), 25.0, false, &mut EvalCx::new(&mut w)).unwrap_err();
+        let AttrError::NotYet(n) = err else { panic!("expected NotYet, got {err:?}") };
+        assert_eq!(n.missing, Missing::LayerAbsent("ow-vm"));
+        assert!(!n.what.starts_with("stopped after partial writes"), "false partial-write prefix: {n}");
+    }
+
+    // Random real & integer draws when RNG layer is absent (zero draws performed).
+    fx.w.rng = None;
+    let source = fx.obj(c.pool, "Toy_Src_NoRng", vec![]);
+    for integer in [false, true] {
+        let a_rand = random(&mut fx, &c, 1.0, 100.0, integer);
+        let err = value(&mut fx, a_rand, source).unwrap_err();
+        let AttrError::NotYet(n) = err else { panic!("expected NotYet, got {err:?}") };
+        assert_eq!(n.missing, Missing::LayerAbsent("ow-world"));
+        assert!(
+            !n.what.starts_with("stopped after partial writes"),
+            "integer={integer} false partial-write prefix: {n}"
+        );
+    }
+}

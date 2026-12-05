@@ -86,11 +86,11 @@ fn draw(sys: &AttributeSystem, cx: &mut EvalCx<'_>, resolver: ObjRef, context: O
     let low = bound(sys, cx, resolver, context, "LowerBound")?;
     let high = bound(sys, cx, resolver, context, "UpperBound")?;
     if !integer {
-        // A draw is a write in Off (review r2 of #523, the hub's ruling).
+        let r = f32::from(cx.world.rng(CrtStream::AttributeVariance)?.rand15());
+        // A draw is a write in Off (review r2 of #523, the hub's ruling); note only after the draw occurs.
         if crate::eval::parity(cx) == ow_core::ParityMode::Off {
             cx.note_writes();
         }
-        let r = f32::from(cx.world.rng(CrtStream::AttributeVariance)?.rand15());
         return Ok((r * RECIP_32767) * (high - low) + low);
     }
     let (first, last) = (trunc("LowerBound", low)?, trunc("UpperBound", high)?);
@@ -99,10 +99,10 @@ fn draw(sys: &AttributeSystem, cx: &mut EvalCx<'_>, resolver: ObjRef, context: O
         // In the int range, so exact up to 2^24 and rounded beyond, as the engine's int-to-float conversion; no draw.
         return Ok(first as f32);
     }
+    let r = f32::from(cx.world.rng(CrtStream::AttributeVariance)?.rand15());
     if crate::eval::parity(cx) == ow_core::ParityMode::Off {
         cx.note_writes();
     }
-    let r = f32::from(cx.world.rng(CrtStream::AttributeVariance)?.rand15());
     let frac = r * RECIP_32768;
     let scaled = frac * (span as f32);
     let pick = ow_core::num::trunc_i32(scaled);
