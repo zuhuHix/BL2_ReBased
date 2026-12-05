@@ -1774,42 +1774,87 @@ fn psc_activate_system_native(c: &mut NativeCall<'_>) -> Result<Value, VmError> 
     Ok(Value::None)
 }
 
-/// Load-free, write-free check for whether `me` (`AIComponent` / `WillowAIComponent` / `WillowAIDenComponent`) has a
-/// parent AI component (`GetParentComponent()`, `NATIVE_ADD_HIT_LOCATION.md` §3.2; UNVERIFIED).
-///
-/// Inspects only declared cooked linkage fields (`ParentDenAI`, `MyDen -> AIComponent`, and `AI` / `MyWillowMind` /
-/// `Owner` via `PopulationOpportunityIndex` -> `PopulationMaster` -> `PopulationOpportunityDen.AIComponent` or
-/// `PopulationOpportunityDen.ParentEncounter -> AIComponent`), checking residency only on objects whose fields are
-/// actually read.
-fn ai_parent_component(vm: &Vm, me: ObjRef, what: &str) -> Result<Option<ObjRef>, VmError> {
-    let me_class = vm.space.heap.get(me)?.class;
-
-    // 1. WillowAIDenComponent.ParentDenAI (direct parent den component).
-    if vm.space.prop(me_class, "ParentDenAI").is_some()
-        && let Some(parent_den_ai) = read_obj(vm, me, "ParentDenAI", what)?.1
-    {
-        if parent_den_ai == me {
-            return Err(script_err(what, "ParentDenAI self-cycle"));
-        }
-        return Ok(Some(parent_den_ai));
-    }
-
-    // 2. WillowAIComponent.MyDen -> PopulationOpportunityDen.AIComponent (when distinct from `me`).
-    if vm.space.prop(me_class, "MyDen").is_some()
-        && let Some(den) = read_obj(vm, me, "MyDen", what)?.1
-    {
-        let den_cls = vm.space.heap.get(den)?.class;
-        if vm.space.prop(den_cls, "AIComponent").is_some() {
-            require_resident(vm, den, "MyDen", what, RECORD_FORCE_REMOVE_TARGET)?;
-            if let Some(den_ai) = read_obj(vm, den, "AIComponent", what)?.1
+/// Inspects a den (`MyDen`, `PopulationOpportunityDen`, or `PopulationMaster` opportunity) for a parent AI component
+/// distinct from `me`: either the den's own `AIComponent` / `MyAIComponent` / `DenAIComponent` or its
+/// `ParentEncounter`'s component. Load-free and write-free; checks residency only when a declared field is read.
+fn den_parent_ai(vm: &Vm, den: ObjRef, me: ObjRef, what: &str) -> Result<Option<ObjRef>, VmError> {
+    let den_cls = vm.space.heap.get(den)?.class;
+    for comp_prop in ["AIComponent", "MyAIComponent", "DenAIComponent"] {
+        if vm.space.prop(den_cls, comp_prop).is_some() {
+            require_resident(vm, den, "PopulationOpportunityDen", what, RECORD_FORCE_REMOVE_TARGET)?;
+            if let Some(den_ai) = read_obj(vm, den, comp_prop, what)?.1
                 && den_ai != me
             {
                 return Ok(Some(den_ai));
             }
         }
     }
+    if vm.space.prop(den_cls, "ParentEncounter").is_some() {
+        require_resident(vm, den, "PopulationOpportunityDen", what, RECORD_FORCE_REMOVE_TARGET)?;
+        if let Some(enc) = read_obj(vm, den, "ParentEncounter", what)?.1 {
+            let enc_cls = vm.space.heap.get(enc)?.class;
+            for comp_prop in ["AIComponent", "MyAIComponent", "DenAIComponent"] {
+                if vm.space.prop(enc_cls, comp_prop).is_some() {
+                    require_resident(vm, enc, "ParentEncounter", what, RECORD_FORCE_REMOVE_TARGET)?;
+                    if let Some(enc_ai) = read_obj(vm, enc, comp_prop, what)?.1
+                        && enc_ai != me
+                    {
+                        return Ok(Some(enc_ai));
+                    }
+                }
+            }
+        }
+    }
+    Ok(None)
+}
 
-    // 3. Owning AI / Mind / Den via AIComponent.AI, WillowAIComponent.MyWillowMind, or ActorComponent.Owner.
+/// Load-free, write-free check for whether `me` (`AIComponent` / `WillowAIComponent` / `WillowAIDenComponent`) has a
+/// parent AI component (`GetParentComponent()`, `NATIVE_ADD_HIT_LOCATION.md` §3.2; UNVERIFIED).
+///
+/// Inspects only declared cooked linkage fields (`ParentDenAI`, `ParentComponent`, `MyDen`, `Outer`, and bounded
+/// cycle-guarded `AI` / `MyWillowMind` / `Owner` chains including `PopulationOpportunityIndex` -> `PopulationMaster`
+/// -> `PopulationOpportunityDen` and `ParentEncounter` -> `AIComponent`), checking residency only on objects whose
+/// fields are actually read.
+fn ai_parent_component(vm: &Vm, me: ObjRef, what: &str) -> Result<Option<ObjRef>, VmError> {
+    const MAX_OWNER_HOPS: usize = 16;
+    let me_class = vm.space.heap.get(me)?.class;
+
+    // 1. Direct parent component fields (`WillowAIDenComponent.ParentDenAI`, `ParentComponent`).
+    for field_name in ["ParentDenAI", "ParentComponent"] {
+        if vm.space.prop(me_class, field_name).is_some()
+            && let Some(parent_ai) = read_obj(vm, me, field_name, what)?.1
+        {
+            if parent_ai == me {
+                return Err(script_err(what, format!("{field_name} self-cycle")));
+            }
+            return Ok(Some(parent_ai));
+        }
+    }
+
+    // 2. WillowAIComponent.MyDen -> Den.AIComponent or Den.ParentEncounter.AIComponent (when distinct from `me`).
+    if vm.space.prop(me_class, "MyDen").is_some()
+        && let Some(den) = read_obj(vm, me, "MyDen", what)?.1
+        && let Some(parent_ai) = den_parent_ai(vm, den, me, what)?
+    {
+        return Ok(Some(parent_ai));
+    }
+
+    // 3. Direct Outer pointing to a parent AIComponent or PopulationOpportunityDen.
+    if let Some(outer) = vm.space.heap.get(me)?.outer
+        && outer != me
+    {
+        if is_a_loaded(vm, outer, "GearboxFramework.AIComponent")? {
+            return Ok(Some(outer));
+        }
+        if is_a_loaded(vm, outer, "WillowGame.PopulationOpportunityDen")?
+            && let Some(parent_ai) = den_parent_ai(vm, outer, me, what)?
+        {
+            return Ok(Some(parent_ai));
+        }
+    }
+
+    // 4. Owning AI / Mind / Den via AIComponent.AI, WillowAIComponent.MyWillowMind, or ActorComponent.Owner,
+    //    walking bounded `Owner` chains and `PopulationMaster` opportunity links.
     let mut owners: Vec<ObjRef> = Vec::new();
     for field_name in ["AI", "MyWillowMind", "Owner"] {
         if vm.space.prop(me_class, field_name).is_some()
@@ -1822,48 +1867,69 @@ fn ai_parent_component(vm: &Vm, me: ObjRef, what: &str) -> Result<Option<ObjRef>
 
     let master = vm.service::<PopulationMaster>();
     for owner in owners {
-        let owner_cls = vm.space.heap.get(owner)?.class;
+        let mut visited: DetSet<ObjRef> = DetSet::new();
+        visited.insert(me);
+        let mut cursor = Some(owner);
+        let mut hops = 0usize;
+        while let Some(cur) = cursor {
+            if !visited.insert(cur) {
+                break;
+            }
+            hops += 1;
+            if hops > MAX_OWNER_HOPS {
+                return Err(NotYet::not_read(
+                    "AIComponent.ForceRemoveTarget: Owner chain depth exceeded while checking parent AI component",
+                    RECORD_FORCE_REMOVE_TARGET,
+                )
+                .into());
+            }
 
-        // 3a. GearboxMind / WillowMind -> PopulationOpportunityIndex -> PopulationMaster -> Den.AIComponent.
-        if let Some(ref master_svc) = master
-            && vm.space.prop(owner_cls, "PopulationOpportunityIndex").is_some()
-        {
-            require_resident(vm, owner, "AI owner", what, RECORD_FORCE_REMOVE_TARGET)?;
-            let (_, opp_index) = read_int(vm, owner, "PopulationOpportunityIndex", what)?;
-            let opp = master_svc
-                .try_borrow()
-                .map_err(|_| VmError::ServiceBorrowed("PopulationMaster"))?
-                .get_opportunity(opp_index);
-            if let Some(opp_ref) = opp {
-                let opp_cls = vm.space.heap.get(opp_ref)?.class;
-                if is_a_loaded(vm, opp_ref, "WillowGame.PopulationOpportunityDen")?
-                    && vm.space.prop(opp_cls, "AIComponent").is_some()
+            if is_a_loaded(vm, cur, "GearboxFramework.AIComponent")? {
+                return Ok(Some(cur));
+            }
+            if is_a_loaded(vm, cur, "WillowGame.PopulationOpportunityDen")?
+                && let Some(parent_ai) = den_parent_ai(vm, cur, me, what)?
+            {
+                return Ok(Some(parent_ai));
+            }
+
+            let cur_cls = vm.space.heap.get(cur)?.class;
+
+            // 4a. Direct owning GearboxMind / WillowMind -> PopulationOpportunityIndex -> PopulationMaster -> Den.
+            if hops == 1
+                && let Some(ref master_svc) = master
+                && vm.space.prop(cur_cls, "PopulationOpportunityIndex").is_some()
+            {
+                require_resident(vm, cur, "AI owner", what, RECORD_FORCE_REMOVE_TARGET)?;
+                let (_, opp_index) = read_int(vm, cur, "PopulationOpportunityIndex", what)?;
+                let opp = master_svc
+                    .try_borrow()
+                    .map_err(|_| VmError::ServiceBorrowed("PopulationMaster"))?
+                    .get_opportunity(opp_index);
+                if let Some(opp_ref) = opp
+                    && is_a_loaded(vm, opp_ref, "WillowGame.PopulationOpportunityDen")?
+                    && let Some(parent_ai) = den_parent_ai(vm, opp_ref, me, what)?
                 {
-                    require_resident(vm, opp_ref, "PopulationOpportunityDen", what, RECORD_FORCE_REMOVE_TARGET)?;
-                    if let Some(den_ai) = read_obj(vm, opp_ref, "AIComponent", what)?.1
-                        && den_ai != me
-                    {
-                        return Ok(Some(den_ai));
-                    }
+                    return Ok(Some(parent_ai));
                 }
             }
-        }
 
-        // 3b. PopulationOpportunityDen -> ParentEncounter -> AIComponent.
-        if is_a_loaded(vm, owner, "WillowGame.PopulationOpportunityDen")?
-            && vm.space.prop(owner_cls, "ParentEncounter").is_some()
-        {
-            require_resident(vm, owner, "PopulationOpportunityDen", what, RECORD_FORCE_REMOVE_TARGET)?;
-            if let Some(enc) = read_obj(vm, owner, "ParentEncounter", what)?.1 {
-                let enc_cls = vm.space.heap.get(enc)?.class;
-                if vm.space.prop(enc_cls, "AIComponent").is_some() {
-                    require_resident(vm, enc, "ParentEncounter", what, RECORD_FORCE_REMOVE_TARGET)?;
-                    if let Some(enc_ai) = read_obj(vm, enc, "AIComponent", what)?.1
-                        && enc_ai != me
-                    {
-                        return Ok(Some(enc_ai));
-                    }
+            // 4b. Ancestor declaring MyDen (e.g., Mind -> Den).
+            if vm.space.prop(cur_cls, "MyDen").is_some() {
+                require_resident(vm, cur, "AI owner", what, RECORD_FORCE_REMOVE_TARGET)?;
+                if let Some(den) = read_obj(vm, cur, "MyDen", what)?.1
+                    && let Some(parent_ai) = den_parent_ai(vm, den, me, what)?
+                {
+                    return Ok(Some(parent_ai));
                 }
+            }
+
+            // 4c. Advance along declared Owner chain (e.g., WillowMind.Owner -> PopulationOpportunityDen).
+            if vm.space.prop(cur_cls, "Owner").is_some() {
+                require_resident(vm, cur, "AI owner", what, RECORD_FORCE_REMOVE_TARGET)?;
+                cursor = read_obj_or_iface(vm, cur, "Owner", what)?.1;
+            } else {
+                break;
             }
         }
     }

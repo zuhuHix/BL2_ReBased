@@ -2190,8 +2190,9 @@ fn force_remove_target_reconciled_off_contract_and_parent_precedence() {
         let object = t.class("Object", 0);
         let actor = t.class("Actor", object);
         t.prop("Object", actor, "Base", 0, actor);
+        t.prop("Object", actor, "Owner", 0, actor);
         let actor_comp = t.class("ActorComponent", object);
-        t.prop("Object", actor_comp, "Owner", 0, actor);
+        t.prop("Object", actor_comp, "Owner", 0, object);
         let pawn = t.class("Pawn", actor);
         let vehicle = t.class("Vehicle", pawn);
         t.prop("Object", pawn, "DrivenVehicle", 0, vehicle);
@@ -2382,13 +2383,58 @@ fn force_remove_target_reconciled_off_contract_and_parent_precedence() {
     expect_not_yet(vm.call(f_rm, Some(child_by_mind), vec![Value::Object(Some(maya))]).unwrap_err(), Missing::NotRead);
     assert_eq!(vm.space.heap.committed_writes(), w0);
 
-    // 2d. Den.ParentEncounter -> Encounter.AIComponent != me.
+    // 2d. Den.ParentEncounter -> Encounter.AIComponent != me (both via MyDen alone AND via AI = den).
     let enc = vm.instantiate(enc_cls, "Enc0").unwrap();
     let enc_comp = vm.instantiate(den_ai_cls, "EncComp").unwrap();
     set_prop(&mut vm, enc, "AIComponent", Value::Object(Some(enc_comp)));
     set_prop(&mut vm, den, "ParentEncounter", Value::Object(Some(enc)));
+    // parent_den_comp currently only has MyDen = den (AI = None, Owner = None): must still refuse via Den.ParentEncounter.
+    let w0 = vm.space.heap.committed_writes();
+    expect_not_yet(vm.call(f_rm, Some(parent_den_comp), vec![Value::Object(Some(maya))]).unwrap_err(), Missing::NotRead);
+    assert_eq!(vm.space.heap.committed_writes(), w0);
     set_prop(&mut vm, parent_den_comp, "AI", Value::Object(Some(den)));
     expect_not_yet(vm.call(f_rm, Some(parent_den_comp), vec![Value::Object(Some(maya))]).unwrap_err(), Missing::NotRead);
+
+    // 2e. Child with MyDen == None whose Owner is Den (Den.AIComponent != me), or whose Mind.Owner is Den (with no
+    //     PopulationMaster entry for that mind), or whose Owner/Outer is a distinct AIComponent -> NotRead, zero writes.
+    let child_by_owner_den = vm.instantiate(wai_cls, "ChildByOwnerDen").unwrap();
+    set_prop(&mut vm, child_by_owner_den, "Owner", Value::Object(Some(den)));
+    let w0 = vm.space.heap.committed_writes();
+    expect_not_yet(
+        vm.call(f_rm, Some(child_by_owner_den), vec![Value::Object(Some(maya))]).unwrap_err(),
+        Missing::NotRead,
+    );
+    assert_eq!(vm.space.heap.committed_writes(), w0);
+
+    let mind_owner_den = vm.instantiate(wmind_cls, "MindOwnerDen").unwrap();
+    set_prop(&mut vm, mind_owner_den, "PopulationOpportunityIndex", Value::Int(99));
+    set_prop(&mut vm, mind_owner_den, "Owner", Value::Object(Some(den)));
+    let child_by_mind_owner = vm.instantiate(wai_cls, "ChildByMindOwner").unwrap();
+    set_prop(&mut vm, child_by_mind_owner, "MyWillowMind", Value::Object(Some(mind_owner_den)));
+    let w0 = vm.space.heap.committed_writes();
+    expect_not_yet(
+        vm.call(f_rm, Some(child_by_mind_owner), vec![Value::Object(Some(maya))]).unwrap_err(),
+        Missing::NotRead,
+    );
+    assert_eq!(vm.space.heap.committed_writes(), w0);
+
+    let child_by_owner_ai = vm.instantiate(wai_cls, "ChildByOwnerAI").unwrap();
+    set_prop(&mut vm, child_by_owner_ai, "Owner", Value::Object(Some(parent_den_comp)));
+    let w0 = vm.space.heap.committed_writes();
+    expect_not_yet(
+        vm.call(f_rm, Some(child_by_owner_ai), vec![Value::Object(Some(maya))]).unwrap_err(),
+        Missing::NotRead,
+    );
+    assert_eq!(vm.space.heap.committed_writes(), w0);
+
+    let child_by_outer_ai = vm.instantiate(wai_cls, "ChildByOuterAI").unwrap();
+    vm.space.heap.get_mut(child_by_outer_ai).unwrap().outer = Some(parent_den_comp);
+    let w0 = vm.space.heap.committed_writes();
+    expect_not_yet(
+        vm.call(f_rm, Some(child_by_outer_ai), vec![Value::Object(Some(maya))]).unwrap_err(),
+        Missing::NotRead,
+    );
+    assert_eq!(vm.space.heap.committed_writes(), w0);
 
     // 3. Active CurrentTarget teardown -> NotRead with zero writes (both empty Targets and matching Targets).
     set_prop(&mut vm, comp, "CurrentTarget", Value::Object(Some(maya)));
