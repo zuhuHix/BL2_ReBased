@@ -1,5 +1,5 @@
 //! Owner: lane IMPL-INITIALIZE-BEHAVIOR-PROVIDERS, extended by lane IMPL-BEHAVIOR-PASS2-AND-PAWN-PROVIDERS
-//! (decision `2026-12-04-NNN`). `WillowPawn.InitializeBehaviorProviders()`, `WillowAIPawn.InitializeBehaviorProviders()`,
+//! (decision `2026-12-05-01`). `WillowPawn.InitializeBehaviorProviders()`, `WillowAIPawn.InitializeBehaviorProviders()`,
 //! and `BehaviorKernel.ProcessReplicatedBehaviorConsumerState()` in `ParityMode::Off`, bound by the kernel pack
 //! ([`super::Pack`]). AI-assisted (Claude Code; Antigravity / Gemini 4 Neon).
 //!

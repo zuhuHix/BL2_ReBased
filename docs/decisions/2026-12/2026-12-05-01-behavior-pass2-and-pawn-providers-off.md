@@ -1,7 +1,7 @@
-## 2026-12-04: BehaviorKernel pass 2 condition hierarchy, per-instance objectives, Hub ruling R1 waypoints, and pawn providers in Off
+## 2026-12-05: BehaviorKernel pass 2 condition hierarchy, per-instance objectives, Hub ruling R1 waypoints, and pawn providers in Off
 
-AI-assisted (Antigravity / Gemini 4 Neon). Lane IMPL-BEHAVIOR-PASS2-AND-PAWN-PROVIDERS, stacked on PR #844
-(`origin/fix/rust-behavior-kernel-pid-reuse` @ `7082b381`). Clean room: implemented solely from the tracked
+AI-assisted (Antigravity / Gemini 4 Neon & Claude Opus 5.5). Lane IMPL-BEHAVIOR-PASS2-AND-PAWN-PROVIDERS, rebased onto
+`origin/main` (`ef0b55b3e`). Clean room: implemented solely from the tracked
 verification notes `docs/verification/NATIVE_BEHAVIOR_KERNEL_PASS2_AND_INSTANCEDATA.md` (sections 2, 4, 5.1, 5.3,
 and 6; PR #870, decision `2026-12-04-48`, including approved Hub ruling R1 extending `2026-12-04-05`),
 `docs/verification/NATIVE_BEHAVIOR_KERNEL_PASS2.md`, and `docs/verification/NATIVE_INITIALIZE_BEHAVIOR_PROVIDERS.md`,
@@ -64,7 +64,7 @@ game.**
       `#870` §4.4 (still `UNVERIFIED` in the running game) and enforced `array_dim == 1` across scalar property and
       struct-field readers.
 - **Tests (synthetic fixtures):**
-  - `crates/ow-behavior/src/kernel/natives/tests.rs`, `tests/pass2.rs`, and `tests/pawn_providers.rs` (185 total
+  - `crates/ow-behavior/src/kernel/natives/tests.rs`, `tests/pass2.rs`, and `tests/pawn_providers.rs` (188 total
     `ow-behavior` unit tests passing): base condition, `MultipleConditions` `EMCL_AND` / `EMCL_OR` / nested
     combinator, per-instance `bRememberItemsWithinObjective` with two `WillowInteractiveObject` consumers +
     non-`IMissionObjective` consumer + `Failed`/`NotStarted` mission statuses, `bCreateWaypoint` with stand-in off
@@ -73,9 +73,9 @@ game.**
     gate and `BodyClass` -> `AIClass` -> `AIClass.AIDef` order + repeat registration + deferred consumption,
     `ProcessReplicatedBehaviorConsumerState` deterministic bits `0..31` vs post-`BeginNondeterministic` bit `32` +
     suspension + snapshot mirror + invalid/dead handle `true`, and `ParityMode::Reference` invariance.
-- **Verified:** `cargo build --workspace`, `cargo test --workspace`, `python tests/crate_edges_test.py`,
-  `python -I -S tools/leak_gate.py`, `git diff --check`, and `tools/decisions_index.py` (exact counts in the lane
-  hand-back).
+- **Verified:** automated `cargo build --workspace`, `cargo test --workspace`, `python tests/crate_edges_test.py`,
+  `python -I -S tools/leak_gate.py`, `git diff --check`, and `tools/decisions_index.py` (CTest and
+  `tools/verify_packages.py` not run for Rust-only `crates/ow-behavior/` change; visual N/A; `--slice-gate` not run).
 - **Not verified:** every rule remains UNVERIFIED in the running game; `crates/ow-behavior/src/kernel/run.rs` (`#870`
   section 3) is owned separately by PR #867 and untouched here.
 - **Sensitive files:** none.

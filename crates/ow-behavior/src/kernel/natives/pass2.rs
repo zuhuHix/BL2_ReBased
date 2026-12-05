@@ -1,5 +1,5 @@
 //! Owner: lane IMPL-BEHAVIOR-KERNEL-PASS2 (decision 2026-11-26-33), extended by lane
-//! IMPL-BEHAVIOR-PASS2-AND-PAWN-PROVIDERS (decision 2026-12-04-NNN). Pass 2 of `IntializeBehaviorProviderForConsumer`,
+//! IMPL-BEHAVIOR-PASS2-AND-PAWN-PROVIDERS (decision 2026-12-05-01). Pass 2 of `IntializeBehaviorProviderForConsumer`,
 //! `CustomEnableCondition` lifecycle hooks (`Link`, `AfterLink`, `Unlink`, `Evaluate`, `BeforeEnable`, `BeforeDisable`,
 //! `AlreadyEnabled`), per-instance objectives, and headless waypoint stand-ins in `ParityMode::Off`. AI-assisted
 //! (Claude Code; Antigravity / Gemini 4 Neon).
