@@ -982,6 +982,9 @@ fn attach_old(e: &mut Env, pawn: ObjRef, old: ObjRef) {
 /// section 6.3, test 5): a pawn whose old `CylinderComponent` is in the attach record under it meets the release of the
 /// old one, `NotRead`, before any write. With an old attached `Mesh`, that release comes before attachment 0's
 /// animation-node `LayerAbsent` (section 4.5.1, review r1 of #542, item 2).
+/// `NATIVE_BODY_COMPOSITION_GAPS.md` §3.6: an old `CylinderComponent` or `Mesh` with `bAttached == true` requires
+/// virtual scene `Detach(false)` (`Missing::LayerAbsent(SCENE_LAYER)`), write-free, while an unattached old component
+/// is detached cleanly from `Owner.Components` with `Owner = None`.
 #[test]
 fn releasing_the_old_cylinder_or_mesh_is_not_read() {
     let mut e = env();
@@ -990,9 +993,10 @@ fn releasing_the_old_cylinder_or_mesh_is_not_read() {
     let p = pawn_with(&mut e, vec![a]);
     let old = make(&mut e.vm, e.cylinder, "OldCylinder");
     put(&mut e.vm, p, "CylinderComponent", Value::Object(Some(old)));
+    put(&mut e.vm, old, "bAttached", Value::Bool(true));
     attach_old(&mut e, p, old);
     let (missing, what) = refused(&mut e, p);
-    assert_eq!(missing, Missing::NotRead);
+    assert_eq!(missing, Missing::LayerAbsent(SCENE_LAYER));
     assert_eq!(what, releasing_old("CylinderComponent"));
     assert_eq!(prop(&e.vm, p, "CylinderComponent"), Value::Object(Some(old)), "untouched");
 
@@ -1002,9 +1006,10 @@ fn releasing_the_old_cylinder_or_mesh_is_not_read() {
     let p = pawn_with(&mut e, vec![a0]);
     let old = make(&mut e.vm, e.skeletal, "OldMesh");
     put(&mut e.vm, p, "Mesh", Value::Object(Some(old)));
+    put(&mut e.vm, old, "bAttached", Value::Bool(true));
     attach_old(&mut e, p, old);
     let (missing, what) = refused(&mut e, p);
-    assert_eq!(missing, Missing::NotRead);
+    assert_eq!(missing, Missing::LayerAbsent(SCENE_LAYER));
     assert_eq!(what, releasing_old("Mesh"));
 }
 
@@ -1036,24 +1041,27 @@ fn an_old_component_not_in_the_attach_record_is_replaced() {
     assert!(matches!(now, Value::Object(Some(m)) if m != old && m != skel), "the new mesh is written: {now:?}");
 }
 
-/// Review of #766, item 1 (NATIVE_INITIALIZE_BODY_COMPOSITION.md section 4.5, "or the port cannot tell"): the release
-/// keeps its `NotRead` where the port cannot tell the old component is unattached. With no scene layer there is no
-/// attach record; with one, an old component whose `Owner` names the pawn but that no record entry holds may have
-/// been attached by a path that does not publish. Nothing is written.
+/// `NATIVE_BODY_COMPOSITION_GAPS.md` §3.6: an unattached (`bAttached == false`) old `CylinderComponent` or `Mesh` is
+/// released cleanly (removed from `Owner.Components`, `Owner = None`) even without a scene layer or when owned by the
+/// pawn; only `bAttached == true` refuses with `LayerAbsent(SCENE_LAYER)`.
 #[test]
 fn the_release_is_refused_where_the_port_cannot_tell() {
-    // No scene layer.
+    // No scene layer, unattached old CylinderComponent -> detached cleanly and replaced.
     let mut e = env();
     let cyl = make(&mut e.vm, e.cylinder, "Cyl_Template");
     let a = attachment(&mut e, A { template: Some(cyl), parent: CYLINDER_ID, collision: 2, ..A::default() });
     let p = pawn_with(&mut e, vec![a]);
     let old = make(&mut e.vm, e.cylinder, "OldCylinder");
     put(&mut e.vm, p, "CylinderComponent", Value::Object(Some(old)));
-    let (missing, what) = refused(&mut e, p);
-    assert_eq!((missing, what), (Missing::NotRead, releasing_old("CylinderComponent")));
-    assert_eq!(prop(&e.vm, p, "CylinderComponent"), Value::Object(Some(old)), "untouched");
+    put(&mut e.vm, p, "Components", Value::array(vec![Value::Object(Some(old))]));
+    put(&mut e.vm, old, "Owner", Value::Object(Some(p)));
+    run(&mut e, p).unwrap();
+    let now = prop(&e.vm, p, "CylinderComponent");
+    assert!(matches!(now, Value::Object(Some(c)) if c != old && c != cyl), "new cylinder written: {now:?}");
+    assert_eq!(prop(&e.vm, old, "Owner"), Value::Object(None), "old owner cleared");
+    assert!(!prop(&e.vm, p, "Components").elements().unwrap().contains(&Value::Object(Some(old))), "old removed");
 
-    // A layer, the old Mesh owned by the pawn but in no record entry.
+    // Attached (`bAttached == true`) old Mesh -> refuses write-free with `LayerAbsent(SCENE_LAYER)`.
     let mut e = env();
     crate::actors::add_empty_scene(&mut e.vm).unwrap();
     let skel = make(&mut e.vm, e.skeletal, "Skel_Template");
@@ -1062,9 +1070,9 @@ fn the_release_is_refused_where_the_port_cannot_tell() {
     let old = make(&mut e.vm, e.skeletal, "OldMesh");
     put(&mut e.vm, p, "Mesh", Value::Object(Some(old)));
     put(&mut e.vm, old, "Owner", Value::Object(Some(p)));
-    assert!(!crate::actors::attached_to(&e.vm, old, p).unwrap(), "not in the record");
+    put(&mut e.vm, old, "bAttached", Value::Bool(true));
     let (missing, what) = refused(&mut e, p);
-    assert_eq!((missing, what), (Missing::NotRead, releasing_old("Mesh")));
+    assert_eq!((missing, what), (Missing::LayerAbsent(SCENE_LAYER), releasing_old("Mesh")));
     assert_eq!(prop(&e.vm, p, "Mesh"), Value::Object(Some(old)), "untouched");
 }
 
@@ -1088,11 +1096,10 @@ fn the_actor_attached_components_are_in_the_record_under_the_pawn() {
     assert_eq!(layer.borrow().len(), 2, "the two made components, nothing else");
 }
 
-/// With the record published, a second `InitializePawnMeshes` finds the old `Mesh` (and `CylinderComponent`) recorded
-/// under the pawn: set and attached, so the release `NotRead` (NATIVE_INITIALIZE_BODY_COMPOSITION.md section 4.5 and
-/// section 7: "set and attached ... releasing the old Mesh/CylinderComponent"), before any write. A second build as it
-/// stands meets the call-wide rebuild refusal first (its entries are there); with the entries cleared, the release
-/// check is reached and refuses on the recorded component.
+/// `NATIVE_BODY_COMPOSITION_GAPS.md` §§3.1 & 3.6: a second `InitializePawnMeshes` rebuilds cleanly when old components
+/// are unattached (`bAttached == false`); when an old component has `bAttached == true`, rebuild refuses with
+/// `LayerAbsent(SCENE_LAYER)` (`REBUILD`), and with `InstanceDataState.Data` cleared the release check refuses with
+/// `LayerAbsent(SCENE_LAYER)` (`releasing_old(name)`), both write-free.
 #[test]
 fn a_second_build_refuses_on_the_old_recorded_mesh() {
     for (parent, name) in [(MESH_ID, "Mesh"), (CYLINDER_ID, "CylinderComponent")] {
@@ -1106,11 +1113,22 @@ fn a_second_build_refuses_on_the_old_recorded_mesh() {
         let a = attachment(&mut e, A { template: Some(template), parent, collision: 2, ..A::default() });
         let p = pawn_with(&mut e, vec![a]);
         run(&mut e, p).unwrap();
-        let Value::Object(Some(old)) = prop(&e.vm, p, name) else { panic!("no {name}") };
-        assert!(crate::actors::attached_to(&e.vm, old, p).unwrap(), "{name} recorded");
+        let Value::Object(Some(first)) = prop(&e.vm, p, name) else { panic!("no {name}") };
+        assert!(crate::actors::attached_to(&e.vm, first, p).unwrap(), "{name} recorded");
+
+        // Unattached rebuild succeeds, detaching `first` and installing a fresh component.
+        run(&mut e, p).unwrap();
+        let Value::Object(Some(old)) = prop(&e.vm, p, name) else { panic!("no {name} after rebuild") };
+        assert_ne!(old, first, "{name} rebuilt");
+        assert_eq!(prop(&e.vm, first, "Owner"), Value::Object(None), "old detached");
+
+        // With `bAttached == true` on `old`: rebuild refuses write-free, then with `Data` cleared release refuses.
+        put(&mut e.vm, old, "bAttached", Value::Bool(true));
         let before = Counters::read(&e.vm);
         match run(&mut e, p) {
-            Err(VmError::NotYet(n)) => assert_eq!((n.missing, n.what.as_ref()), (Missing::NotRead, REBUILD)),
+            Err(VmError::NotYet(n)) => {
+                assert_eq!((n.missing, n.what.as_ref()), (Missing::LayerAbsent(SCENE_LAYER), REBUILD));
+            }
             other => panic!("{other:?}"),
         }
         assert_eq!(Counters::read(&e.vm), before, "write-free");
@@ -1120,7 +1138,7 @@ fn a_second_build_refuses_on_the_old_recorded_mesh() {
         let before = Counters::read(&e.vm);
         match run(&mut e, p) {
             Err(VmError::NotYet(n)) => {
-                assert_eq!((n.missing, n.what.to_string()), (Missing::NotRead, releasing_old(name)));
+                assert_eq!((n.missing, n.what.to_string()), (Missing::LayerAbsent(SCENE_LAYER), releasing_old(name)));
                 assert!(!ow_core::notyet::is_partial_writes(&n.what), "{}", n.what);
             }
             other => panic!("{other:?}"),
@@ -1151,8 +1169,8 @@ fn a_borrowed_attach_record_refuses_before_any_write() {
     assert!(entries(&e, p).is_empty());
 }
 
-/// Review r1 of #542, item 4: a second `CylinderComponent` attachment would release the first one's component, so it
-/// is the release `NotRead` too, before any write.
+/// `NATIVE_BODY_COMPOSITION_GAPS.md` §3.6: a second `CylinderComponent` attachment in the same build releases the
+/// first unattached one (removing it from `Owner.Components` and clearing its `Owner`) and installs the second.
 #[test]
 fn a_second_cylinder_attachment_is_a_release() {
     let mut e = env();
@@ -1161,9 +1179,13 @@ fn a_second_cylinder_attachment_is_a_release() {
     let a0 = attachment(&mut e, A { template: Some(c1), parent: CYLINDER_ID, ..A::default() });
     let a1 = attachment(&mut e, A { template: Some(c2), parent: CYLINDER_ID, index: 2, ..A::default() });
     let p = pawn_with(&mut e, vec![a0, a1]);
-    let (missing, what) = refused(&mut e, p);
-    assert_eq!(missing, Missing::NotRead);
-    assert_eq!(what, releasing_old("CylinderComponent"));
+    run(&mut e, p).unwrap();
+    let list = entries(&e, p);
+    let m0 = made_of(&e, &list[0]);
+    let m1 = made_of(&e, &list[1]);
+    assert_eq!(prop(&e.vm, p, "CylinderComponent"), Value::Object(Some(m1)));
+    assert_eq!(prop(&e.vm, m0, "Owner"), Value::Object(None), "first released");
+    assert!(!prop(&e.vm, p, "Components").elements().unwrap().contains(&Value::Object(Some(m0))));
 }
 
 /// The rendering hooks (lane IMPL-BODYCOMP-RENDER-HOOKS, which replaced ruling 4's refusal of every made component):
@@ -1245,50 +1267,103 @@ fn prop_object(e: &Env, o: ObjRef, name: &str) -> ObjRef {
     x
 }
 
-/// The preflight's other refusals, each its named kind and text, write-free.
+/// The preflight's typed non-`NotRead` boundaries (`NATIVE_BODY_COMPOSITION_GAPS.md` §4), each write-free:
+/// - `REBUILD` with an attached (`bAttached == true`) old component -> `LayerAbsent(SCENE_LAYER)`;
+/// - `CLIENT_APPLY` with a timed switch (`Float >= 1e-8 && BitsRequiredForMaxSwitchValue != 0`) -> `NotPorted`;
+/// - `OBJECT_TEMPLATES` (`IDT_ActorTemplate` with a resident `Engine.Actor` archetype) -> `NotPorted`;
+/// - `HIT_REGION` (`BodyHitRegionDefinition` with non-empty `BehaviorSequences`) -> `NotPorted`;
+/// - `other_target` with a bone-attached non-skeletal parent -> `LayerAbsent(BONE_TRANSFORM_LAYER)`.
 #[test]
 fn the_named_refusals_are_write_free() {
-    for case in ["rebuild", "client", "template", "hit", "actor socket", "other target"] {
+    for case in ["rebuild", "client", "template", "hit", "other target"] {
         let mut e = env();
-        // The later attachments' refusals need the earlier made component past the rendering hooks.
         let skel = make(&mut e.vm, e.skeletal, "Skel_Template");
         let cyl = make(&mut e.vm, e.cylinder, "Cyl_Template");
-        let object = e.object;
-        let thing = make(&mut e.vm, object, "Thing");
-        let (list, want_kind, want): (Vec<Value>, &str, String) = match case {
-            "rebuild" | "client" => (vec![attachment(&mut e, A { template: Some(cyl), ..A::default() })], "NotRead", String::new()),
-            "template" => (vec![attachment(&mut e, A { ty: ACTOR_TEMPLATE, ..A::default() })], "NotRead", OBJECT_TEMPLATES.into()),
-            "hit" => (vec![attachment(&mut e, A { template: Some(cyl), hit_region: Some(thing), ..A::default() })], "NotRead", HIT_REGION.into()),
-            "actor socket" => (vec![attachment(&mut e, A { template: Some(cyl), socket: "Hips", ..A::default() })], "NotRead", ACTOR_SOCKETS.into()),
+        let (list, want_missing, want): (Vec<Value>, Missing, String) = match case {
+            "rebuild" => (
+                vec![attachment(&mut e, A { template: Some(cyl), ..A::default() })],
+                Missing::LayerAbsent(SCENE_LAYER),
+                REBUILD.into(),
+            ),
+            "client" => {
+                let mut sw = attachment(&mut e, A { ty: SWITCH, index: 1, ..A::default() });
+                let mut d = field(&e.vm, &sw, "Data", "b").unwrap();
+                set_field(&e.vm, &mut d, "BitsRequiredForMaxSwitchValue", Value::Byte(1), "u").unwrap();
+                set_field(&e.vm, &mut d, "Float", Value::Float(0.5), "u").unwrap();
+                set_field(&e.vm, &mut sw, "Data", d, "b").unwrap();
+                (vec![sw], Missing::NotPorted, CLIENT_APPLY.into())
+            }
+            "template" => {
+                let actor_cls = e.vm.find_class("Engine.Actor").unwrap();
+                let arch = make(&mut e.vm, actor_cls, "ToyActorArch");
+                let mut a = attachment(&mut e, A { ty: ACTOR_TEMPLATE, ..A::default() });
+                let mut d = field(&e.vm, &a, "Data", "b").unwrap();
+                set_field(&e.vm, &mut d, "Object", Value::Object(Some(arch)), "u").unwrap();
+                set_field(&e.vm, &mut a, "Data", d, "b").unwrap();
+                (vec![a], Missing::NotPorted, OBJECT_TEMPLATES.into())
+            }
+            "hit" => {
+                let obj = e.object;
+                let bpd_cls = class(&mut e.vm, "GearboxFramework.BehaviorProviderDefinition", obj, &[
+                    ("BehaviorSequences", PropKind::Array(Box::new(PropKind::Int))),
+                ]);
+                let hr_cls = class(&mut e.vm, BODY_HIT_REGION, obj, &[
+                    ("BehaviorProviderDefinition", PropKind::Object { class: obj }),
+                ]);
+                let bpd = make(&mut e.vm, bpd_cls, "ToyBPD");
+                put(&mut e.vm, bpd, "BehaviorSequences", Value::array(vec![Value::Int(1)]));
+                let hr = make(&mut e.vm, hr_cls, "ToyHitRegion");
+                put(&mut e.vm, hr, "BehaviorProviderDefinition", Value::Object(Some(bpd)));
+                (vec![attachment(&mut e, A { template: Some(cyl), hit_region: Some(hr), ..A::default() })], Missing::NotPorted, HIT_REGION.into())
+            }
             _ => {
-                let a0 = attachment(&mut e, A { template: Some(cyl), ..A::default() });
-                let a1 = attachment(&mut e, A { base: 0, template: Some(skel), ..A::default() });
-                (vec![a0, a1], "NotRead", other_target(CYLINDER))
+                // Skeletal parent (0) -> bone-attached cylinder (1) -> child of bone-attached cylinder (2).
+                let mesh_path = ObjectPath::parse("GD_ToyBody.ToyBodyMesh").unwrap();
+                let m = e.vm.defs.find(&mut e.vm.space, &mesh_path).unwrap().unwrap();
+                e.vm.defs.ensure_loaded(&mut e.vm.space, m).unwrap();
+                let sock_cls = e.vm.find_class("Engine.SkeletalMeshSocket").unwrap();
+                let sock = make(&mut e.vm, sock_cls, "BoneSock");
+                let sn = name(&mut e.vm, "Hip");
+                let bn = name(&mut e.vm, "HipBone");
+                put(&mut e.vm, sock, "SocketName", sn);
+                put(&mut e.vm, sock, "BoneName", bn);
+                put(&mut e.vm, m, "Sockets", Value::array(vec![Value::Object(Some(sock))]));
+                put(&mut e.vm, skel, "SkeletalMesh", Value::Object(Some(m)));
+                let a0 = attachment(&mut e, A { template: Some(skel), ..A::default() });
+                let a1 = attachment(&mut e, A { base: 0, template: Some(cyl), socket: "Hip", index: 2, ..A::default() });
+                let a2 = attachment(&mut e, A { base: 1, template: Some(skel), index: 3, ..A::default() });
+                (vec![a0, a1, a2], Missing::LayerAbsent(BONE_TRANSFORM_LAYER), other_target(CYLINDER))
             }
         };
         let p = pawn_with(&mut e, list);
-        let want = match case {
+        match case {
             "rebuild" => {
+                let old = make(&mut e.vm, e.cylinder, "OldAttached");
+                put(&mut e.vm, old, "bAttached", Value::Bool(true));
                 let mut set = prop(&e.vm, p, "InstanceDataState");
                 let union = e.union;
-                let zero = e.vm.space.classes.struct_defaults(union).unwrap();
-                set_field(&e.vm, &mut set, "Data", Value::array(vec![zero]), "t").unwrap();
+                let mut u = e.vm.space.classes.struct_defaults(union).unwrap();
+                set_field(&e.vm, &mut u, "Type", Value::Byte(COMPONENT), "u").unwrap();
+                let mut cd = field(&e.vm, &u, "ComponentData", "u").unwrap();
+                set_field(&e.vm, &mut cd, "Component", Value::Object(Some(old)), "cd").unwrap();
+                set_field(&e.vm, &mut u, "ComponentData", cd, "u").unwrap();
+                set_field(&e.vm, &mut set, "Data", Value::array(vec![u]), "t").unwrap();
                 put(&mut e.vm, p, "InstanceDataState", set);
-                REBUILD.to_string()
             }
             "client" => {
                 put(&mut e.vm, p, "Role", Value::Byte(2));
                 let mut r = prop(&e.vm, p, "ReplicatedInstanceDataState");
                 set_field(&e.vm, &mut r, "bNeedToApplyThisState", Value::Bool(true), "t").unwrap();
+                set_field(&e.vm, &mut r, "SwitchStateBitField", Value::Int(1), "t").unwrap();
+                set_field(&e.vm, &mut r, "ActiveSwitchValues", Value::Int(1), "t").unwrap();
                 put(&mut e.vm, p, "ReplicatedInstanceDataState", r);
-                CLIENT_APPLY.to_string()
             }
-            _ => want,
-        };
+            _ => {}
+        }
         let before = Counters::read(&e.vm);
         let err = run(&mut e, p).unwrap_err();
         let VmError::NotYet(n) = &err else { panic!("{case}: {err:?}") };
-        assert_eq!((want_kind, &n.missing), ("NotRead", &Missing::NotRead), "{case}");
+        assert_eq!(n.missing, want_missing, "{case}");
         assert_eq!(n.what, want, "{case}");
         assert_eq!(Counters::read(&e.vm), before, "{case}: write-free");
     }
@@ -1652,8 +1727,8 @@ fn an_unloaded_template_or_tree_is_the_refusal_with_nothing_loaded() {
     assert!(e.vm.defs.is_unloaded(&e.vm.space, tree), "nothing loaded");
 }
 
-/// Section 4.5.1's order: with an old `Mesh` set, its release is refused before the lookups, even on a tree that
-/// would be the refusal.
+/// Section 4.5.1's order: with an attached (`bAttached == true`) old `Mesh` set, its release is refused with
+/// `LayerAbsent(SCENE_LAYER)` before the lookups, even on a tree that would be the refusal.
 #[test]
 fn the_old_mesh_release_comes_before_the_lookups() {
     let mut e = env();
@@ -1664,9 +1739,10 @@ fn the_old_mesh_release_comes_before_the_lookups() {
     let p = mesh_pawn(&mut e, skel);
     let old = make(&mut e.vm, e.skeletal, "OldMesh");
     put(&mut e.vm, p, "Mesh", Value::Object(Some(old)));
+    put(&mut e.vm, old, "bAttached", Value::Bool(true));
     attach_old(&mut e, p, old);
     let (missing, what) = refused(&mut e, p);
-    assert_eq!(missing, Missing::NotRead);
+    assert_eq!(missing, Missing::LayerAbsent(SCENE_LAYER));
     assert_eq!(what, releasing_old("Mesh"));
 }
 
@@ -1864,24 +1940,53 @@ fn off_authority_the_mesh_scale_is_not_replicated() {
     assert_eq!(prop(&e.vm, p, "RepMeshScale"), Value::Float(9.0), "untouched");
 }
 
-/// `ReattachWeapons` with a held weapon (either hand) needs the attach to the third-person mesh, which is not read:
-/// `NotRead`, before any write.
+/// `NATIVE_BODY_COMPOSITION_GAPS.md` §1: `ReattachWeapons` on a held `WillowWeapon` with `ThirdPersonMesh == None`
+/// sets `Instigator = owner` and succeeds; with `ThirdPersonMesh != None` refuses with `Missing::NotPorted`
+/// (`HELD_WEAPON`) write-free; a non-`WillowWeapon` object is a clean no-op.
 #[test]
 fn a_held_weapon_is_not_read_and_write_free() {
     for hand in ["Weapon", "OffHandWeapon"] {
         let mut e = env();
         let (p, _) = mesh_rest_pawn(&mut e);
-        let object = e.object;
-        let gun = make(&mut e.vm, object, "Gun");
+        let obj = e.object;
+        let wp_cls = class(&mut e.vm, WILLOW_WEAPON, obj, &[
+            ("ThirdPersonMesh", PropKind::Object { class: obj }),
+            ("Instigator", PropKind::Object { class: obj }),
+        ]);
+        // ThirdPersonMesh == None -> sets Instigator = p and succeeds.
+        let gun = make(&mut e.vm, wp_cls, "GunNoMesh");
+        put(&mut e.vm, p, hand, Value::Object(Some(gun)));
+        run(&mut e, p).unwrap();
+        assert_eq!(prop(&e.vm, gun, "Instigator"), Value::Object(Some(p)), "{hand}: Instigator set");
+
+        // ThirdPersonMesh != None -> NotPorted write-free.
+        let mut e = env();
+        let (p, _) = mesh_rest_pawn(&mut e);
+        let obj = e.object;
+        let wp_cls = class(&mut e.vm, WILLOW_WEAPON, obj, &[
+            ("ThirdPersonMesh", PropKind::Object { class: obj }),
+            ("Instigator", PropKind::Object { class: obj }),
+        ]);
+        let gun = make(&mut e.vm, wp_cls, "GunWithMesh");
+        let tp = make(&mut e.vm, e.skeletal, "TPMesh");
+        put(&mut e.vm, gun, "ThirdPersonMesh", Value::Object(Some(tp)));
         put(&mut e.vm, p, hand, Value::Object(Some(gun)));
         let (missing, what) = refused(&mut e, p);
-        assert_eq!((missing, what.as_str()), (Missing::NotRead, HELD_WEAPON), "{hand}");
+        assert_eq!((missing, what.as_str()), (Missing::NotPorted, HELD_WEAPON), "{hand}");
         assert_eq!(prop(&e.vm, p, "Mesh"), Value::Object(None));
+
+        // Non-WillowWeapon -> no-op.
+        let mut e = env();
+        let (p, _) = mesh_rest_pawn(&mut e);
+        let non_wp = make(&mut e.vm, e.object, "PlainItem");
+        put(&mut e.vm, p, hand, Value::Object(Some(non_wp)));
+        run(&mut e, p).unwrap();
+        assert!(matches!(prop(&e.vm, p, "Mesh"), Value::Object(Some(_))), "{hand}: non-WillowWeapon no-op");
     }
 }
 
-/// Two `Mesh` attachments: the second would release the first one's component, so it is the release `NotRead`,
-/// before any write.
+/// `NATIVE_BODY_COMPOSITION_GAPS.md` §3.6: two `Mesh` attachments in the same build release the first unattached one
+/// and install the second as `Pawn.Mesh`.
 #[test]
 fn a_second_mesh_attachment_is_a_release() {
     let mut e = env();
@@ -1890,9 +1995,12 @@ fn a_second_mesh_attachment_is_a_release() {
     let a0 = attachment(&mut e, A { template: Some(s1), parent: MESH_ID, ..A::default() });
     let a1 = attachment(&mut e, A { template: Some(s2), parent: MESH_ID, index: 2, ..A::default() });
     let p = pawn_with(&mut e, vec![a0, a1]);
-    let (missing, what) = refused(&mut e, p);
-    assert_eq!(missing, Missing::NotRead);
-    assert_eq!(what, releasing_old("Mesh"));
+    run(&mut e, p).unwrap();
+    let list = entries(&e, p);
+    let m0 = made_of(&e, &list[0]);
+    let m1 = made_of(&e, &list[1]);
+    assert_eq!(prop(&e.vm, p, "Mesh"), Value::Object(Some(m1)));
+    assert_eq!(prop(&e.vm, m0, "Owner"), Value::Object(None), "first mesh released");
 }
 
 /// The kind checks: each destination must take its write; a missing field or another kind is `VmError::Script`.
@@ -1918,52 +2026,66 @@ fn the_flag_and_the_mesh_scale_are_kind_checked() {
     }
 }
 
-/// Section 4, preflight 4.1: a pawn class with no `ReattachWeapons` at all is refused like an override (review r1 of
-/// #570, item 2), write-free.
+/// `NATIVE_BODY_COMPOSITION_GAPS.md` §1.2: a pawn class with no `ReattachWeapons` (`Some(None)`) is an exact no-op.
 #[test]
 fn no_reattach_weapons_is_refused_like_an_override() {
     let mut e = env_with(false);
     let (p, _) = mesh_rest_pawn(&mut e);
-    let (missing, what) = refused(&mut e, p);
-    assert_eq!((missing, what.as_str()), (Missing::NotRead, REATTACH_OVERRIDE));
-    assert_eq!(prop(&e.vm, p, "Mesh"), Value::Object(None));
+    run(&mut e, p).unwrap();
+    assert!(matches!(prop(&e.vm, p, "Mesh"), Value::Object(Some(_))), "mesh written, no ReattachWeapons is no-op");
 }
 
-/// A `ReattachWeapons` that is not `WillowPawn`'s (here the only one, a subclass's own) is raised before a held
-/// weapon, write-free (review r1 of #570, item 4). The fixture's base pawn has none, as `Vm::declare_method` refuses
-/// a registration that would hide an inherited method (review r2). A state-scoped override goes through Off's state
-/// frames, which only package states have; that walk is `ow_vm::states::find_loaded_event`'s test.
+/// `NATIVE_BODY_COMPOSITION_GAPS.md` §1.2: a subclass override of `ReattachWeapons` is dispatched in the write phase
+/// through normal VM event dispatch rather than refusing with `NotRead` in preflight.
 #[test]
 fn an_override_is_refused_before_a_held_weapon() {
+    use std::cell::Cell;
+    let called = Rc::new(Cell::new(false));
+    let called_clone = Rc::clone(&called);
     let mut e = env_with(false);
     let pawn = e.pawn;
     let sub = class(&mut e.vm, "WillowGame.ToyPawnSub", pawn, &[]);
-    declare_reattach(&mut e.vm, sub, "WillowGame.ToyPawnSub.ReattachWeapons");
+    let override_key = "WillowGame.ToyPawnSub.ReattachWeapons";
+    declare_reattach(&mut e.vm, sub, override_key);
+    e.vm.register_native(
+        override_key,
+        Rc::new(move |_call| {
+            called_clone.set(true);
+            Ok(Value::None)
+        }),
+    )
+    .unwrap();
     let skel = skel_with(&mut e, None);
     let a = attachment(&mut e, A { template: Some(skel), parent: MESH_ID, ..A::default() });
     let p = pawn_of(&mut e, sub, vec![a]);
     aim_offset_named(&mut e, p, "AimOffset");
-    let object = e.object;
-    let gun = make(&mut e.vm, object, "Gun");
-    put(&mut e.vm, p, "Weapon", Value::Object(Some(gun)));
-    let (missing, what) = refused(&mut e, p);
-    assert_eq!((missing, what.as_str()), (Missing::NotRead, REATTACH_OVERRIDE));
-    assert_eq!(prop(&e.vm, p, "Mesh"), Value::Object(None));
+    run(&mut e, p).unwrap();
+    assert!(called.get(), "subclass ReattachWeapons override ran in write phase");
+    assert!(matches!(prop(&e.vm, p, "Mesh"), Value::Object(Some(_))));
 }
 
-/// A pawn whose heap names a state but which has no state frame yet: the dispatch would make the frame (a write and
-/// a state read), so the preflight refuses with this port's `NotRead`, before the held weapon and write-free.
+/// `NATIVE_BODY_COMPOSITION_GAPS.md` §1.2: a pawn with a cold state (`find_loaded_event == None`) dispatches
+/// `ReattachWeapons` in the write phase via `send_event` (no `REATTACH_UNREAD` preflight refusal).
 #[test]
 fn a_dispatch_that_needs_a_read_is_refused_before_a_held_weapon() {
+    use std::cell::Cell;
+    let called = Rc::new(Cell::new(false));
+    let called_clone = Rc::clone(&called);
     let mut e = env();
+    e.vm.register_native(
+        REATTACH_WEAPONS,
+        Rc::new(move |_call| {
+            called_clone.set(true);
+            Ok(Value::None)
+        }),
+    )
+    .unwrap();
     let (p, _) = mesh_rest_pawn(&mut e);
     let state = e.vm.space.names.intern("Aiming");
     e.vm.space.heap.get_mut(p).unwrap().state = Some(state);
-    let object = e.object;
-    let gun = make(&mut e.vm, object, "Gun");
-    put(&mut e.vm, p, "OffHandWeapon", Value::Object(Some(gun)));
-    let (missing, what) = refused(&mut e, p);
-    assert_eq!((missing, what.as_str()), (Missing::NotRead, REATTACH_UNREAD));
+    run(&mut e, p).unwrap();
+    assert!(called.get(), "ReattachWeapons dispatched in write phase");
+    assert!(matches!(prop(&e.vm, p, "Mesh"), Value::Object(Some(_))));
 }
 
 /// Review r1 of #570, item 3: on authority a component class whose `Scale` is not a float is `VmError::Script` in the
@@ -2057,11 +2179,17 @@ fn hook_2_s_plan_is_not_applied_before_a_later_refusal() {
     let rc = e.reattach_cylinder;
     let t = make(&mut e.vm, rc, "Cyl_Template");
     let a0 = attachment(&mut e, A { template: Some(t), ..A::default() });
-    let a1 = attachment(&mut e, A { ty: ACTOR_TEMPLATE, ..A::default() });
+    let actor_cls = e.vm.find_class("Engine.Actor").unwrap();
+    let arch = make(&mut e.vm, actor_cls, "ToyActorArch");
+    let mut a1 = attachment(&mut e, A { ty: ACTOR_TEMPLATE, ..A::default() });
+    let mut d = field(&e.vm, &a1, "Data", "b").unwrap();
+    set_field(&e.vm, &mut d, "Object", Value::Object(Some(arch)), "u").unwrap();
+    set_field(&e.vm, &mut a1, "Data", d, "b").unwrap();
     let p = pawn_with(&mut e, vec![a0, a1]);
     controller_for(&mut e, p);
     assert!(hook_2_plan(&e, p, t).unwrap(), "attachment 0's hook 2 plans its write");
-    hooks_not_read(&mut e, p, OBJECT_TEMPLATES);
+    let (missing, what) = refused(&mut e, p);
+    assert_eq!((missing, what.as_str()), (Missing::NotPorted, OBJECT_TEMPLATES));
     assert_eq!(prop(&e.vm, t, "bOwnerNoSee"), Value::Bool(false), "the template untouched");
 }
 
@@ -2858,4 +2986,407 @@ fn is_player_pawn_answers_by_the_pawn_test() {
     r.vm.parity = ParityMode::Reference;
     crate::world::render_hooks::register(&mut r.vm).unwrap();
     assert!(!r.vm.has_native(IS_PLAYER_PAWN));
+}
+
+// ---- NATIVE_BODY_COMPOSITION_GAPS.md section 5 (lane IMPL-BODY-COMPOSITION-GAPS) ------------------------------------
+
+/// Section 5.1: `ParentAttachmentIdentifier == 'Mesh'` on a non-skeletal component sets `Pawn.Mesh = None`, clears
+/// `CollisionComponent = None` when `bUseMeshForCollision == true`, skips skeletal writes, and still runs
+/// `ReattachWeapons` (setting `Instigator = owner` on a held `WillowWeapon` without a third-person mesh).
+#[test]
+fn mesh_not_skeletal_clears_mesh_and_collision_and_runs_reattach() {
+    let mut e = env();
+    let cyl = make(&mut e.vm, e.cylinder, "NonSkelMesh_Template");
+    let a = attachment(&mut e, A { template: Some(cyl), parent: MESH_ID, ..A::default() });
+    let p = pawn_with(&mut e, vec![a]);
+    let body = body_of(&e, p);
+    put(&mut e.vm, body, "bUseMeshForCollision", Value::Bool(true));
+    let stale_mesh = make(&mut e.vm, e.skeletal, "StaleMesh");
+    let stale_col = make(&mut e.vm, e.cylinder, "StaleCol");
+    put(&mut e.vm, p, "Mesh", Value::Object(Some(stale_mesh)));
+    put(&mut e.vm, p, "CollisionComponent", Value::Object(Some(stale_col)));
+    put(&mut e.vm, p, "MeshBodyCompositionIndex", Value::Byte(77));
+    put(&mut e.vm, p, "RepMeshScale", Value::Float(3.5));
+    let obj = e.object;
+    let wp_cls = class(&mut e.vm, WILLOW_WEAPON, obj, &[
+        ("ThirdPersonMesh", PropKind::Object { class: obj }),
+        ("Instigator", PropKind::Object { class: obj }),
+    ]);
+    let gun = make(&mut e.vm, wp_cls, "HeldNoMesh");
+    put(&mut e.vm, p, "Weapon", Value::Object(Some(gun)));
+
+    run(&mut e, p).unwrap();
+    assert_eq!(prop(&e.vm, p, "Mesh"), Value::Object(None), "non-skeletal Mesh cleared");
+    assert_eq!(prop(&e.vm, p, "CollisionComponent"), Value::Object(None), "CollisionComponent cleared");
+    assert_eq!(prop(&e.vm, p, "MeshBodyCompositionIndex"), Value::Byte(77), "skeletal writes skipped");
+    assert_eq!(prop(&e.vm, p, "RepMeshScale"), Value::Float(3.5), "RepMeshScale skipped");
+    assert_eq!(prop(&e.vm, gun, "Instigator"), Value::Object(Some(p)), "ReattachWeapons still ran");
+}
+
+/// Section 5.2 (`ACTOR_SOCKETS` and `other_target`):
+/// 1. `Parent::Owner` with `MeshSocketName` matching an `Engine.SocketComponent` adds its `Translation`/`Rotation`
+///    onto the made `PrimitiveComponent` and attaches to `Owner`.
+/// 2. Missing socket on `Owner` delegates to `Pawn.Mesh` when set (attaching to its skeletal socket) and falls back to
+///    `attach_to_actor` when neither matches.
+/// 3. Non-skeletal actor-attached parent component delegates to `Owner` with `SocketName = None`, adding its local
+///    `Translation`/`Rotation` onto the child.
+#[test]
+fn actor_sockets_and_other_target() {
+    let mut e = env();
+    let vec_s = e.vm.space.classes.struct_by_path("Engine.SkeletalMeshComponent.ToyVector").unwrap();
+    let rot_s = e.vm.space.classes.struct_by_path("Engine.SkeletalMeshComponent.ToyRotator").unwrap();
+    let prim_sub = class(&mut e.vm, "Test.ToyOffsetCylinder", e.cylinder, &[
+        ("Translation", PropKind::Struct(vec_s)),
+        ("Rotation", PropKind::Struct(rot_s)),
+    ]);
+    let sock_comp_cls = class(&mut e.vm, SOCKET_COMPONENT, e.actor_component, &[
+        ("SocketName", PropKind::Name),
+        ("Translation", PropKind::Struct(vec_s)),
+        ("Rotation", PropKind::Struct(rot_s)),
+    ]);
+
+    // 1. SocketComponent hit on Owner.Components.
+    let sc = make(&mut e.vm, sock_comp_cls, "ActorSock");
+    let sn = name(&mut e.vm, "BackMount");
+    put(&mut e.vm, sc, "SocketName", sn);
+    let sc_loc = value(&e.vm, vec_s, vec![("X", Value::Float(10.0)), ("Y", Value::Float(-4.0)), ("Z", Value::Float(2.5))]);
+    let sc_rot = value(&e.vm, rot_s, vec![("Pitch", Value::Int(100)), ("Yaw", Value::Int(200)), ("Roll", Value::Int(-50))]);
+    put(&mut e.vm, sc, "Translation", sc_loc);
+    put(&mut e.vm, sc, "Rotation", sc_rot);
+
+    let kid_tpl = make(&mut e.vm, prim_sub, "OffsetKid");
+    let k_loc = value(&e.vm, vec_s, vec![("X", Value::Float(1.0)), ("Y", Value::Float(2.0)), ("Z", Value::Float(3.0))]);
+    let k_rot = value(&e.vm, rot_s, vec![("Pitch", Value::Int(10)), ("Yaw", Value::Int(20)), ("Roll", Value::Int(30))]);
+    put(&mut e.vm, kid_tpl, "Translation", k_loc);
+    put(&mut e.vm, kid_tpl, "Rotation", k_rot);
+
+    // 2. Non-skeletal actor-attached parent -> child (`other_target`).
+    let parent_tpl = make(&mut e.vm, prim_sub, "OffsetParent");
+    let p_loc = value(&e.vm, vec_s, vec![("X", Value::Float(5.0)), ("Y", Value::Float(6.0)), ("Z", Value::Float(7.0))]);
+    let p_rot = value(&e.vm, rot_s, vec![("Pitch", Value::Int(1)), ("Yaw", Value::Int(2)), ("Roll", Value::Int(3))]);
+    put(&mut e.vm, parent_tpl, "Translation", p_loc);
+    put(&mut e.vm, parent_tpl, "Rotation", p_rot);
+
+    let a0 = attachment(&mut e, A { template: Some(kid_tpl), socket: "BackMount", index: 1, ..A::default() });
+    let a1 = attachment(&mut e, A { template: Some(parent_tpl), index: 2, ..A::default() });
+    let a2 = attachment(&mut e, A { base: 1, template: Some(kid_tpl), socket: "Ignored", index: 3, ..A::default() });
+    let p = pawn_with(&mut e, vec![a0, a1, a2]);
+    put(&mut e.vm, p, "Components", Value::array(vec![Value::Object(Some(sc))]));
+
+    run(&mut e, p).unwrap();
+    let list = entries(&e, p);
+    let m0 = made_of(&e, &list[0]);
+    let m2 = made_of(&e, &list[2]);
+    assert_eq!(prop(&e.vm, m0, "Owner"), Value::Object(Some(p)));
+    let t0 = prop(&e.vm, m0, "Translation");
+    assert_eq!(field(&e.vm, &t0, "X", "v").unwrap(), Value::Float(11.0));
+    assert_eq!(field(&e.vm, &t0, "Y", "v").unwrap(), Value::Float(-2.0));
+    assert_eq!(field(&e.vm, &t0, "Z", "v").unwrap(), Value::Float(5.5));
+    let r0 = prop(&e.vm, m0, "Rotation");
+    assert_eq!(field(&e.vm, &r0, "Pitch", "r").unwrap(), Value::Int(110));
+    assert_eq!(field(&e.vm, &r0, "Yaw", "r").unwrap(), Value::Int(220));
+    assert_eq!(field(&e.vm, &r0, "Roll", "r").unwrap(), Value::Int(-20));
+
+    // `other_target` child attached to Owner with parent's offset added.
+    assert_eq!(prop(&e.vm, m2, "Owner"), Value::Object(Some(p)));
+    let t2 = prop(&e.vm, m2, "Translation");
+    assert_eq!(field(&e.vm, &t2, "X", "v").unwrap(), Value::Float(6.0));
+    assert_eq!(field(&e.vm, &t2, "Y", "v").unwrap(), Value::Float(8.0));
+    assert_eq!(field(&e.vm, &t2, "Z", "v").unwrap(), Value::Float(10.0));
+
+    // 3. Miss on Owner.Components delegates to Pawn.Mesh (and falls back to attach_to_actor on miss).
+    let mut e = env();
+    let mesh_path = ObjectPath::parse("GD_ToyBody.ToyBodyMesh").unwrap();
+    let m = e.vm.defs.find(&mut e.vm.space, &mesh_path).unwrap().unwrap();
+    e.vm.defs.ensure_loaded(&mut e.vm.space, m).unwrap();
+    let sock_cls = e.vm.find_class("Engine.SkeletalMeshSocket").unwrap();
+    let sock = make(&mut e.vm, sock_cls, "MeshSock");
+    let sn = name(&mut e.vm, "Shield");
+    let bn = name(&mut e.vm, "Spine1");
+    put(&mut e.vm, sock, "SocketName", sn);
+    put(&mut e.vm, sock, "BoneName", bn);
+    put(&mut e.vm, m, "Sockets", Value::array(vec![Value::Object(Some(sock))]));
+    let skel = skel_with(&mut e, None);
+    put(&mut e.vm, skel, "SkeletalMesh", Value::Object(Some(m)));
+    let cyl = make(&mut e.vm, e.cylinder, "Cyl_Template");
+    let a_mesh = attachment(&mut e, A { template: Some(skel), parent: MESH_ID, index: 1, ..A::default() });
+    let a_hit = attachment(&mut e, A { template: Some(cyl), socket: "Shield", index: 2, ..A::default() });
+    let a_miss = attachment(&mut e, A { template: Some(cyl), socket: "NoSuchSocket", index: 3, ..A::default() });
+    let p = pawn_with(&mut e, vec![a_mesh, a_hit, a_miss]);
+    struct RootOnlySkel;
+    impl crate::world::skeletal::SkeletonSource for RootOnlySkel {
+        fn skeleton(&self, _p: &str, _pa: &str, _l: &str) -> Result<Option<crate::world::skeletal::ReferenceSkeleton>, String> {
+            Ok(Some(crate::world::skeletal::ReferenceSkeleton {
+                bones: vec![crate::world::skeletal::SkeletonBone { name: "Root".to_string(), parent: None, bind: None }],
+            }))
+        }
+    }
+    crate::world::skeletal::SkeletalMeshes::install(&mut e.vm, Box::new(RootOnlySkel)).unwrap();
+    run(&mut e, p).unwrap();
+    let list = entries(&e, p);
+    let m_mesh = made_of(&e, &list[0]);
+    let m_hit = made_of(&e, &list[1]);
+    let m_miss = made_of(&e, &list[2]);
+    let atts = prop(&e.vm, m_mesh, "Attachments");
+    assert_eq!(atts.elements().unwrap().len(), 1, "miss on Owner delegated to Pawn.Mesh");
+    assert_eq!(field(&e.vm, &atts.elements().unwrap()[0], "Component", "a").unwrap(), Value::Object(Some(m_hit)));
+    assert_eq!(prop(&e.vm, m_miss, "Owner"), Value::Object(Some(p)), "double miss falls back to attach_to_actor");
+}
+
+/// Section 5.3 (`REBUILD`): non-empty `InstanceDataState.Data` with switches, customs, and unattached components tears
+/// down in reverse (removing old components from `Owner.Components` and clearing `Owner`), empties `Data`, and
+/// rebuilds cleanly; deferred `ParticleSystemComponent` (`DeleteByOwner == false`) refuses `NotPorted` write-free;
+/// `IDT_Object` `SkelControlBase` refuses `LayerAbsent(ANIM_LAYER)` write-free.
+#[test]
+fn rebuild_tears_down_in_reverse_and_rebuilds() {
+    let mut e = env();
+    let cyl = make(&mut e.vm, e.cylinder, "FreshCyl");
+    let a = attachment(&mut e, A { template: Some(cyl), index: 1, ..A::default() });
+    let p = pawn_with(&mut e, vec![a]);
+    let old1 = make(&mut e.vm, e.cylinder, "Old1");
+    let old2 = make(&mut e.vm, e.cylinder, "Old2");
+    put(&mut e.vm, old1, "Owner", Value::Object(Some(p)));
+    put(&mut e.vm, old2, "Owner", Value::Object(Some(p)));
+    put(&mut e.vm, p, "Components", Value::array(vec![Value::Object(Some(old1)), Value::Object(Some(old2))]));
+    let union = e.union;
+    let mk_comp = |e: &Env, c: ObjRef| {
+        let mut u = e.vm.space.classes.struct_defaults(union).unwrap();
+        set_field(&e.vm, &mut u, "Type", Value::Byte(COMPONENT), "u").unwrap();
+        let mut cd = field(&e.vm, &u, "ComponentData", "u").unwrap();
+        set_field(&e.vm, &mut cd, "Component", Value::Object(Some(c)), "cd").unwrap();
+        set_field(&e.vm, &mut u, "ComponentData", cd, "u").unwrap();
+        u
+    };
+    let mut sw = e.vm.space.classes.struct_defaults(union).unwrap();
+    set_field(&e.vm, &mut sw, "Type", Value::Byte(SWITCH), "u").unwrap();
+    let mut ch = e.vm.space.classes.struct_defaults(union).unwrap();
+    set_field(&e.vm, &mut ch, "Type", Value::Byte(HEAD), "u").unwrap();
+    let mut set = prop(&e.vm, p, "InstanceDataState");
+    set_field(&e.vm, &mut set, "Data", Value::array(vec![mk_comp(&e, old1), sw, ch, mk_comp(&e, old2)]), "s").unwrap();
+    put(&mut e.vm, p, "InstanceDataState", set);
+
+    run(&mut e, p).unwrap();
+    assert_eq!(entries(&e, p).len(), 1, "rebuilt cleanly");
+    let fresh = made_of(&e, &entries(&e, p)[0]);
+    assert_eq!(prop(&e.vm, old1, "Owner"), Value::Object(None));
+    assert_eq!(prop(&e.vm, old2, "Owner"), Value::Object(None));
+    assert_eq!(prop(&e.vm, p, "Components"), Value::array(vec![Value::Object(Some(fresh))]));
+
+    // ParticleSystemComponent with DeleteByOwner == false -> NotPorted write-free.
+    let mut e = env();
+    let psc_cls = class(&mut e.vm, PARTICLE_SYSTEM, e.actor_component, &[]);
+    let psc = make(&mut e.vm, psc_cls, "OldPSC");
+    let cyl = make(&mut e.vm, e.cylinder, "FreshCyl");
+    let a_fresh = attachment(&mut e, A { template: Some(cyl), ..A::default() });
+    let p = pawn_with(&mut e, vec![a_fresh]);
+    let mut u = e.vm.space.classes.struct_defaults(e.union).unwrap();
+    set_field(&e.vm, &mut u, "Type", Value::Byte(COMPONENT), "u").unwrap();
+    set_field(&e.vm, &mut u, "DeleteByOwner", Value::Bool(false), "u").unwrap();
+    let mut cd = field(&e.vm, &u, "ComponentData", "u").unwrap();
+    set_field(&e.vm, &mut cd, "Component", Value::Object(Some(psc)), "cd").unwrap();
+    set_field(&e.vm, &mut u, "ComponentData", cd, "u").unwrap();
+    let mut set = prop(&e.vm, p, "InstanceDataState");
+    set_field(&e.vm, &mut set, "Data", Value::array(vec![u]), "s").unwrap();
+    put(&mut e.vm, p, "InstanceDataState", set);
+    let before = Counters::read(&e.vm);
+    let VmError::NotYet(n) = run(&mut e, p).unwrap_err() else { panic!("expected NotYet") };
+    assert_eq!((n.missing, n.what.as_ref()), (Missing::NotPorted, REBUILD));
+    assert_eq!(Counters::read(&e.vm), before, "write-free");
+
+    // IDT_Object holding SkelControlBase -> LayerAbsent(ANIM_LAYER) write-free.
+    let mut e = env();
+    let sc_cls = e.vm.find_class(SKEL_CONTROL_BASE).unwrap();
+    let sc = make(&mut e.vm, sc_cls, "OldCtrl");
+    let cyl = make(&mut e.vm, e.cylinder, "FreshCyl");
+    let a_fresh = attachment(&mut e, A { template: Some(cyl), ..A::default() });
+    let p = pawn_with(&mut e, vec![a_fresh]);
+    let mut u = e.vm.space.classes.struct_defaults(e.union).unwrap();
+    set_field(&e.vm, &mut u, "Type", Value::Byte(4), "u").unwrap();
+    set_field(&e.vm, &mut u, "Object", Value::Object(Some(sc)), "u").unwrap();
+    let mut set = prop(&e.vm, p, "InstanceDataState");
+    set_field(&e.vm, &mut set, "Data", Value::array(vec![u]), "s").unwrap();
+    put(&mut e.vm, p, "InstanceDataState", set);
+    let before = Counters::read(&e.vm);
+    let VmError::NotYet(n) = run(&mut e, p).unwrap_err() else { panic!("expected NotYet") };
+    assert_eq!((n.missing, n.what.as_ref()), (Missing::LayerAbsent(ANIM_LAYER), REBUILD));
+    assert_eq!(Counters::read(&e.vm), before, "write-free");
+}
+
+/// Section 5.3 (`CLIENT_APPLY`): non-authority owner with `bNeedToApplyThisState == true` and `SwitchStateBitField != 0`
+/// unpacks `ActiveSwitchValues`, updates the switch's `Int`, builds the matching branch's children (skipping the old
+/// branch), and clears `bNeedToApplyThisState = false`; when `SwitchStateBitField == 0`, keeps it `true`.
+#[test]
+fn client_apply_unpacks_switches_and_clears_flag() {
+    let mut e = env();
+    let c0 = make(&mut e.vm, e.cylinder, "Branch0");
+    let c1 = make(&mut e.vm, e.cylinder, "Branch1");
+    let mut sw = attachment(&mut e, A { ty: SWITCH, index: 1, ..A::default() });
+    let mut d = field(&e.vm, &sw, "Data", "b").unwrap();
+    set_field(&e.vm, &mut d, "BitsRequiredForMaxSwitchValue", Value::Byte(2), "u").unwrap();
+    set_field(&e.vm, &mut d, "MaxSwitchValue", Value::Byte(2), "u").unwrap();
+    set_field(&e.vm, &mut d, "Float", Value::Float(0.0), "u").unwrap();
+    set_field(&e.vm, &mut d, "Int", Value::Int(0), "u").unwrap();
+    set_field(&e.vm, &mut sw, "Data", d, "b").unwrap();
+    let a0 = attachment(&mut e, A { base: 0, switch_id: 0, template: Some(c0), index: 2, ..A::default() });
+    let a1 = attachment(&mut e, A { base: 0, switch_id: 1, template: Some(c1), index: 3, ..A::default() });
+    let p = pawn_with(&mut e, vec![sw, a0, a1]);
+    put(&mut e.vm, p, "Role", Value::Byte(2));
+    let mut r = prop(&e.vm, p, "ReplicatedInstanceDataState");
+    set_field(&e.vm, &mut r, "bNeedToApplyThisState", Value::Bool(true), "r").unwrap();
+    set_field(&e.vm, &mut r, "SwitchStateBitField", Value::Int(1), "r").unwrap();
+    set_field(&e.vm, &mut r, "ActiveSwitchValues", Value::Int(1), "r").unwrap();
+    put(&mut e.vm, p, "ReplicatedInstanceDataState", r);
+
+    run(&mut e, p).unwrap();
+    let list = entries(&e, p);
+    assert_eq!(list.len(), 2, "switch + branch 1 only");
+    assert_eq!(field(&e.vm, &list[0], "Int", "u").unwrap(), Value::Int(1), "unpacked switch value");
+    assert_eq!(field(&e.vm, &list[1], "BodyCompositionIndex", "u").unwrap(), Value::Int(3), "branch 1 built");
+    let r_after = prop(&e.vm, p, "ReplicatedInstanceDataState");
+    assert_eq!(field(&e.vm, &r_after, "bNeedToApplyThisState", "r").unwrap(), Value::Bool(false), "cleared");
+
+    // With SwitchStateBitField == 0, bNeedToApplyThisState stays true.
+    let mut e = env();
+    let c0 = make(&mut e.vm, e.cylinder, "Branch0");
+    let a_c0 = attachment(&mut e, A { template: Some(c0), ..A::default() });
+    let p = pawn_with(&mut e, vec![a_c0]);
+    put(&mut e.vm, p, "Role", Value::Byte(2));
+    let mut r = prop(&e.vm, p, "ReplicatedInstanceDataState");
+    set_field(&e.vm, &mut r, "bNeedToApplyThisState", Value::Bool(true), "r").unwrap();
+    put(&mut e.vm, p, "ReplicatedInstanceDataState", r);
+    run(&mut e, p).unwrap();
+    let r_after = prop(&e.vm, p, "ReplicatedInstanceDataState");
+    assert_eq!(field(&e.vm, &r_after, "bNeedToApplyThisState", "r").unwrap(), Value::Bool(true), "stays true");
+}
+
+/// Section 5.3 (`MENU_MODES`): modes 1, 2, 4, 5 set `DepthPriorityGroup`, `bOnlyOwnerSee`, `HiddenGame`,
+/// `TranslucencySortPriority`, and `bNeedsReattach` via `component_setters`; `Mesh` and `CylinderComponent` hooks are
+/// skipped outside modes 0 and 3; modes 1 and 2 on `WillowPlayerPawn` refuse `NotPorted` write-free.
+#[test]
+fn menu_modes_set_visibility_and_gate_post_init() {
+    for (mode, want_dpg, want_only_owner, want_hidden, want_sort, want_reattach) in [
+        (1u8, 2u8, true, false, 255u8, true),
+        (2u8, 1u8, true, false, 255u8, true),
+        (4u8, 0u8, false, false, 0u8, false),
+        (5u8, 2u8, false, false, 0u8, true),
+    ] {
+        let mut e = env();
+        let menu_cyl = class(&mut e.vm, "Test.ToyMenuCylinder", e.reattach_cylinder, &[
+            ("DepthPriorityGroup", PropKind::Byte { enum_: None }),
+            ("bOnlyOwnerSee", PropKind::Bool),
+            ("HiddenGame", PropKind::Bool),
+            ("TranslucencySortPriority", PropKind::Byte { enum_: None }),
+        ]);
+        let tpl = make(&mut e.vm, menu_cyl, "MenuCyl_Template");
+        let a = attachment(&mut e, A { template: Some(tpl), parent: CYLINDER_ID, ..A::default() });
+        let p = pawn_with(&mut e, vec![a]);
+        let composition = prop(&e.vm, prop_object(&e, p, "BodyClass"), "BodyComposition");
+        let set = prop(&e.vm, p, "InstanceDataState");
+        let replicated = prop(&e.vm, p, "ReplicatedInstanceDataState");
+        build(
+            &mut e.vm,
+            Inputs { owner: Some(p), composition, set, replicated, mode },
+        )
+        .unwrap();
+        let made = made_of(&e, &entries(&e, p)[0]);
+        assert_eq!(prop(&e.vm, made, "DepthPriorityGroup"), Value::Byte(want_dpg), "mode {mode} DPG");
+        assert_eq!(prop(&e.vm, made, "bOnlyOwnerSee"), Value::Bool(want_only_owner), "mode {mode} bOnlyOwnerSee");
+        assert_eq!(prop(&e.vm, made, "HiddenGame"), Value::Bool(want_hidden), "mode {mode} HiddenGame");
+        assert_eq!(prop(&e.vm, made, "TranslucencySortPriority"), Value::Byte(want_sort), "mode {mode} Sort");
+        assert_eq!(prop(&e.vm, made, "bNeedsReattach"), Value::Bool(want_reattach), "mode {mode} bNeedsReattach");
+        assert_eq!(prop(&e.vm, p, "CylinderComponent"), Value::Object(None), "mode {mode} skips CylinderComponent");
+    }
+
+    // Modes 1 and 2 on `WillowPlayerPawn` refuse with `Missing::NotPorted` (`MENU_MODES`), write-free.
+    for mode in [1u8, 2u8] {
+        let mut e = env();
+        let pp_cls = e.player_pawn;
+        let cyl = make(&mut e.vm, e.cylinder, "Cyl");
+        let a_pp = attachment(&mut e, A { template: Some(cyl), ..A::default() });
+        let p = pawn_of(&mut e, pp_cls, vec![a_pp]);
+        let composition = prop(&e.vm, prop_object(&e, p, "BodyClass"), "BodyComposition");
+        let set = prop(&e.vm, p, "InstanceDataState");
+        let replicated = prop(&e.vm, p, "ReplicatedInstanceDataState");
+        let before = Counters::read(&e.vm);
+        let err = build(
+            &mut e.vm,
+            Inputs { owner: Some(p), composition, set, replicated, mode },
+        )
+        .unwrap_err();
+        let VmError::NotYet(n) = err else { panic!("{err:?}") };
+        assert_eq!((n.missing, n.what.as_ref()), (Missing::NotPorted, MENU_MODES), "mode {mode}");
+        assert_eq!(Counters::read(&e.vm), before, "mode {mode} write-free");
+    }
+}
+
+/// Section 5.3 (`OBJECT_TEMPLATES`, `unknown_type`, `HIT_REGION`):
+/// - Unknown `EInstanceDataType` byte -> `Made::No`, zero entries;
+/// - `IDT_Object` with non-`SkelControlBase` -> `Made::No`; with `SkelControlBase` on skeletal parent ->
+///   `LayerAbsent(ANIM_LAYER)` (`OBJECT_TEMPLATES`) write-free;
+/// - `IDT_ActorTemplate` with `IDR_Server` (1) on `NM_Client` (3) -> `Made::No`;
+/// - `BodyHitRegionDefinition` with `BehaviorProviderDefinition == None` or empty `BehaviorSequences` -> exact no-op
+///   with `HitRegionDefinition` preserved in `InstanceDataState.Data`.
+#[test]
+fn object_templates_unknown_type_and_hit_region() {
+    let mut e = env();
+    let cyl = make(&mut e.vm, e.cylinder, "Cyl_Template");
+    let obj = e.object;
+    let plain = make(&mut e.vm, obj, "PlainObj");
+    let actor_cls = e.vm.find_class("Engine.Actor").unwrap();
+    let arch = make(&mut e.vm, actor_cls, "ServerOnlyActor");
+
+    // 1. Unknown type (99) + IDT_Object non-SkelControlBase + IDT_ActorTemplate (IDR_Server on NM_Client).
+    let a_unk = attachment(&mut e, A { ty: 99, index: 1, ..A::default() });
+    let mut a_obj = attachment(&mut e, A { ty: 4, index: 2, ..A::default() });
+    let mut d = field(&e.vm, &a_obj, "Data", "b").unwrap();
+    set_field(&e.vm, &mut d, "Object", Value::Object(Some(plain)), "u").unwrap();
+    set_field(&e.vm, &mut a_obj, "Data", d, "b").unwrap();
+
+    let mut a_srv = attachment(&mut e, A { ty: ACTOR_TEMPLATE, index: 3, ..A::default() });
+    let mut d = field(&e.vm, &a_srv, "Data", "b").unwrap();
+    set_field(&e.vm, &mut d, "Object", Value::Object(Some(arch)), "u").unwrap();
+    set_field(&e.vm, &mut d, "Replication", Value::Byte(0), "u").unwrap(); // IDR_Server
+    set_field(&e.vm, &mut a_srv, "Data", d, "b").unwrap();
+
+    // 2. BodyHitRegionDefinition with BehaviorProviderDefinition == None and empty BehaviorSequences -> exact no-op.
+    let bpd_cls = class(&mut e.vm, "GearboxFramework.BehaviorProviderDefinition", obj, &[
+        ("BehaviorSequences", PropKind::Array(Box::new(PropKind::Int))),
+    ]);
+    let hr_cls = class(&mut e.vm, BODY_HIT_REGION, obj, &[
+        ("BehaviorProviderDefinition", PropKind::Object { class: obj }),
+    ]);
+    let hr_none = make(&mut e.vm, hr_cls, "HitNone");
+    let empty_bpd = make(&mut e.vm, bpd_cls, "EmptyBPD");
+    let hr_empty = make(&mut e.vm, hr_cls, "HitEmpty");
+    put(&mut e.vm, hr_empty, "BehaviorProviderDefinition", Value::Object(Some(empty_bpd)));
+    let a_hr1 = attachment(&mut e, A { template: Some(cyl), hit_region: Some(hr_none), index: 4, ..A::default() });
+    let a_hr2 = attachment(&mut e, A { template: Some(cyl), hit_region: Some(hr_empty), index: 5, ..A::default() });
+
+    let wi_cls = class(&mut e.vm, "Engine.WorldInfo", obj, &[("NetMode", PropKind::Byte { enum_: None })]);
+    let wi = make(&mut e.vm, wi_cls, "ClientWorldInfo");
+    put(&mut e.vm, wi, "NetMode", Value::Byte(3)); // NM_Client
+    let sub_pawn = class(&mut e.vm, "WillowGame.ToyClientPawn", e.pawn, &[("WorldInfo", PropKind::Object { class: wi_cls })]);
+    let p = pawn_of(&mut e, sub_pawn, vec![a_unk, a_obj, a_srv, a_hr1, a_hr2]);
+    put(&mut e.vm, p, "WorldInfo", Value::Object(Some(wi)));
+
+    run(&mut e, p).unwrap();
+    let list = entries(&e, p);
+    assert_eq!(list.len(), 2, "only the two hit-region components made; unknown, non-SkelControl, and client-skipped actor skipped");
+    let cd0 = field(&e.vm, &list[0], "ComponentData", "u").unwrap();
+    let cd1 = field(&e.vm, &list[1], "ComponentData", "u").unwrap();
+    assert_eq!(field(&e.vm, &cd0, "HitRegionDefinition", "cd").unwrap(), Value::Object(Some(hr_none)));
+    assert_eq!(field(&e.vm, &cd1, "HitRegionDefinition", "cd").unwrap(), Value::Object(Some(hr_empty)));
+
+    // 3. IDT_Object holding SkelControlBase on a skeletal parent -> LayerAbsent(ANIM_LAYER) write-free.
+    let mut e = env();
+    let skel = skel_with(&mut e, None);
+    let sc_cls = e.vm.find_class(SKEL_CONTROL_BASE).unwrap();
+    let sc = make(&mut e.vm, sc_cls, "ToyCtrl");
+    let a0 = attachment(&mut e, A { template: Some(skel), index: 1, ..A::default() });
+    let mut a1 = attachment(&mut e, A { base: 0, ty: 4, index: 2, ..A::default() });
+    let mut d = field(&e.vm, &a1, "Data", "b").unwrap();
+    set_field(&e.vm, &mut d, "Object", Value::Object(Some(sc)), "u").unwrap();
+    set_field(&e.vm, &mut a1, "Data", d, "b").unwrap();
+    let p = pawn_with(&mut e, vec![a0, a1]);
+    assert_eq!(refused(&mut e, p), (Missing::LayerAbsent(ANIM_LAYER), OBJECT_TEMPLATES.to_string()));
 }

@@ -298,12 +298,14 @@ fn a_second_attach_of_one_component_overwrites_its_entry() {
     };
     let bone = |e: &mut Env, b: &str| e.vm.space.names.intern(b);
     let sa = |bone: NameId, x: f32| SocketAttach {
-        parent: 0,
+        target: SocketTarget::Made(0),
         bone,
         location: [x, 0.0, 0.0],
         rotation: [0; 3],
-        entry: entry_struct,
+        entry: Some(entry_struct),
         back_link: true,
+        decal_reattach: false,
+        skip_attach_writes: false,
     };
     let (b1, b2) = (bone(&mut e, "Hips"), bone(&mut e, "Spine3"));
     write_socket_attach(&mut e.vm, parent, one, &sa(b1, 1.0)).unwrap();
@@ -371,15 +373,31 @@ fn a_bone_search_without_a_source_refuses() {
     assert!(what.contains("no skeleton source"), "{what}");
 }
 
-/// Test 9: each gate's refusal, write-free, in Off's order; a decal child class and a decal with the flag set pass;
-/// the overlaps report the detach and the parent-animation stop.
+/// Test 9: each gate's behavior in Off's order (`NATIVE_BODY_COMPOSITION_GAPS.md` §2.1-2.3):
+/// - `bAttached` on the child (`SOCKET_DETACH`) refuses with `LayerAbsent(SCENE_LAYER)` write-free;
+/// - `ParentAnimComponent != None` (`SOCKET_PARENT_ANIM`) returns `true` without writing `Attachments` or retrying
+///   on the owner (while still running the decal step when applicable);
+/// - exact `Engine.DecalComponent` when `parent.bAcceptsDynamicDecals` is clear (`SOCKET_DECAL`) sets
+///   `bAcceptsDynamicDecals = true` and `bNeedsReattach = true` on the parent and attaches; a decal subclass and a
+///   decal whose parent already has the flag set do not trigger the reattach;
+/// - `bAttached` on the parent (`SOCKET_PLACEMENT`) refuses with `LayerAbsent(BONE_TRANSFORM_LAYER)` write-free.
 #[test]
 fn each_gate_refuses_write_free_in_order() {
     let decal_class = |e: &Env| e.vm.space.classes.by_path(DECAL).unwrap();
     for case in ["detach", "parent anim", "decal", "placement", "decal child", "decal flag set", "decal detach", "decal parent anim"] {
         let mut e = env();
         let s = socket(&mut e, "Shield", "Hips", [0.0; 3], [0; 3]);
-        let (pt, _) = parent_with(&mut e, vec![s], None);
+        let (pt, m) = parent_with(&mut e, vec![s], None);
+        // Decal cases exercise `BeginDeferredReattach` (`Scene` + `bNeedsReattach` on the parent), so use the
+        // fixture's `Test.ToyReattachSkeletal` subclass that declares those cooked `ActorComponent` fields.
+        let pt = if case.starts_with("decal") {
+            let rs = e.vm.find_class("Test.ToyReattachSkeletal").unwrap();
+            let rpt = make(&mut e.vm, rs, "Body_ReattachTemplate");
+            put(&mut e.vm, rpt, "SkeletalMesh", Value::Object(Some(m)));
+            rpt
+        } else {
+            pt
+        };
         let kid = match case {
             "detach" | "parent anim" | "placement" => child(&mut e, "Head_Template"),
             "decal child" => {
@@ -403,19 +421,52 @@ fn each_gate_refuses_write_free_in_order() {
             _ => {}
         }
         let p = body(&mut e, pt, &[(kid, "Shield")]);
-        let want = match case {
-            "detach" | "decal detach" => Some((Missing::NotRead, SOCKET_DETACH)),
-            "parent anim" | "decal parent anim" => Some((Missing::NotRead, SOCKET_PARENT_ANIM)),
-            "decal" => Some((Missing::NotRead, SOCKET_DECAL)),
-            "placement" => Some((Missing::LayerAbsent(BONE_TRANSFORM_LAYER), SOCKET_PLACEMENT)),
-            _ => None,
-        };
-        match want {
-            Some((missing, what)) => assert_eq!(refusal(&mut e, p), (missing, what.to_string()), "{case}"),
-            None => {
-                run(&mut e, p).unwrap();
-                assert_eq!(parent_list(&e, p).1.len(), 1, "{case}: attached");
+        match case {
+            "detach" | "decal detach" => {
+                assert_eq!(refusal(&mut e, p), (Missing::LayerAbsent(SCENE_LAYER), SOCKET_DETACH.to_string()), "{case}");
             }
+            "placement" => {
+                assert_eq!(
+                    refusal(&mut e, p),
+                    (Missing::LayerAbsent(BONE_TRANSFORM_LAYER), SOCKET_PLACEMENT.to_string()),
+                    "{case}"
+                );
+            }
+            "parent anim" | "decal parent anim" => {
+                run(&mut e, p).unwrap();
+                let (parent, list) = parent_list(&e, p);
+                let made = made_of(&e, &entries(&e, p)[1]);
+                assert!(list.is_empty(), "{case}: ParentAnimComponent skips Attachments write");
+                assert!(
+                    !prop(&e.vm, p, "Components").elements().unwrap().contains(&Value::Object(Some(made))),
+                    "{case}: returns true so owner retry does not run"
+                );
+                if case == "decal parent anim" {
+                    assert_eq!(prop(&e.vm, parent, "bAcceptsDynamicDecals"), Value::Bool(true), "{case}: decal flag set");
+                    assert_eq!(prop(&e.vm, parent, "bNeedsReattach"), Value::Bool(true), "{case}: deferred reattach");
+                }
+            }
+            "decal" => {
+                run(&mut e, p).unwrap();
+                let (parent, list) = parent_list(&e, p);
+                assert_eq!(list.len(), 1, "{case}: attached");
+                assert_eq!(prop(&e.vm, parent, "bAcceptsDynamicDecals"), Value::Bool(true), "{case}: decal flag set");
+                assert_eq!(prop(&e.vm, parent, "bNeedsReattach"), Value::Bool(true), "{case}: deferred reattach");
+            }
+            "decal child" => {
+                run(&mut e, p).unwrap();
+                let (parent, list) = parent_list(&e, p);
+                assert_eq!(list.len(), 1, "{case}: attached");
+                assert_eq!(prop(&e.vm, parent, "bAcceptsDynamicDecals"), Value::Bool(false), "{case}: subclass excluded");
+                assert_eq!(prop(&e.vm, parent, "bNeedsReattach"), Value::Bool(false), "{case}: no reattach");
+            }
+            "decal flag set" => {
+                run(&mut e, p).unwrap();
+                let (parent, list) = parent_list(&e, p);
+                assert_eq!(list.len(), 1, "{case}: attached");
+                assert_eq!(prop(&e.vm, parent, "bNeedsReattach"), Value::Bool(false), "{case}: already set");
+            }
+            _ => unreachable!("{case}"),
         }
     }
 }
@@ -430,7 +481,7 @@ fn a_refusal_on_the_second_attach_writes_nothing() {
     let (one, two) = (child(&mut e, "One_Template"), child(&mut e, "Two_Template"));
     put(&mut e.vm, two, "bAttached", Value::Bool(true));
     let p = body(&mut e, pt, &[(one, "Shield"), (two, "Shield")]);
-    assert_eq!(refusal(&mut e, p), (Missing::NotRead, SOCKET_DETACH.to_string()));
+    assert_eq!(refusal(&mut e, p), (Missing::LayerAbsent(SCENE_LAYER), SOCKET_DETACH.to_string()));
     assert!(prop(&e.vm, pt, "Attachments").elements().unwrap().is_empty(), "the template's list is untouched");
 }
 
