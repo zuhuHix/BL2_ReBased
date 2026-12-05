@@ -12,26 +12,90 @@
 //! 2026-10-23 (NATIVE_WEAPON_RULES.md section 5) went through. A context with no `DefinitionData` (not an item) is
 //! `NotYet { NotRead }`; an item with no manufacturer matches no entry. Status: UNVERIFIED.
 
-use ow_core::NotYet;
-use ow_object::heap::ObjectSpace;
+use ow_core::{NotYet, ParityMode};
 use ow_object::ids::ObjRef;
+use ow_object::heap::ObjectSpace;
 use ow_object::value::Value;
 
 use super::RECORD;
 use crate::api::{AttrError, EvalCx, ValueResolver};
-use crate::eval::{class_path, elements, evaluate_value, field, name, object, property, required};
+use crate::context_resolvers::is_a;
+use crate::eval::{class_path, elements, evaluate_value, field, name, object, parity, property, required};
 use crate::registry::AttributeSystem;
 
 pub(crate) struct Manufacturer;
 
-/// The context item's `DefinitionData` field `name` (an object reference), or `NotYet { NotRead }` for a context
-/// that is not an item (no `DefinitionData`).
+/// The context item's `DefinitionData` field `field_name` (an object reference):
+/// - `ParityMode::Off` (`NATIVE_GAMEPLAY_BALANCE_SKILLS_AND_VM_GAPS.md` §1.1, UNVERIFIED in game): checks the expected
+///   package-qualified base classes (`expected_classes`: `WillowGame.WillowInventory`/`WillowWeapon`/`WillowItem` for
+///   manufacturer, `WillowGame.WillowWeapon` for weapon type) via [`is_a`] (refusing `NotRead` on native stand-in
+///   ancestry); returns `Ok(None)` when `context` does not inherit from them or lacks `DefinitionData` (so [`select`]
+///   evaluates `ValueIfNotMatched`). When `DefinitionData` IS present on a matching context, malformed data
+///   (non-struct, missing field, or `array_dim != 1`) surfaces as [`AttrError::BadData`].
+/// - `ParityMode::Reference`: keeps the pre-gaps `NotYet { NotRead }` refusal when `DefinitionData` is absent.
 pub(super) fn definition_data_object(
     cx: &mut EvalCx<'_>,
     resolver_class: &str,
+    expected_classes: &[&str],
     context: ObjRef,
-    name: &str,
+    field_name: &str,
 ) -> Result<Option<ObjRef>, AttrError> {
+    let mode = parity(cx);
+    if mode == ParityMode::Off {
+        let space = cx.world.parts().space;
+        let mut matched_class = false;
+        for &wanted in expected_classes {
+            if is_a(space, context, wanted)? {
+                matched_class = true;
+                break;
+            }
+        }
+        if !matched_class {
+            return Ok(None);
+        }
+        let class = space.heap.get(context)?.class;
+        if let Some(p) = space.prop(class, "DefinitionData") {
+            let decl = space
+                .classes
+                .decl(p)
+                .ok_or(ow_object::layout::LayoutError::NotAProperty(p))?;
+            if decl.array_dim != 1 {
+                return Err(AttrError::BadData {
+                    reason: format!("DefinitionData has array_dim {}, expected 1", decl.array_dim).into(),
+                });
+            }
+        }
+        let Some(data) = property(cx, context, "DefinitionData")? else {
+            return Ok(None);
+        };
+        let space = cx.world.parts().space;
+        let Value::Struct(sv) = &data else {
+            return Err(AttrError::BadData {
+                reason: format!("DefinitionData holds {}, not a struct", data.kind_name()).into(),
+            });
+        };
+        let Some(layout) = space.classes.struct_layout(sv.ty) else {
+            return Err(AttrError::BadData {
+                reason: "DefinitionData struct has no layout".into(),
+            });
+        };
+        let Some((idx, decl)) = space.names.find(field_name).and_then(|n| layout.field(n)) else {
+            return Err(AttrError::BadData {
+                reason: format!("DefinitionData struct declares no {field_name}").into(),
+            });
+        };
+        if decl.array_dim != 1 {
+            return Err(AttrError::BadData {
+                reason: format!("DefinitionData.{field_name} has array_dim {}, expected 1", decl.array_dim).into(),
+            });
+        }
+        let Some(val) = sv.fields.get(idx as usize) else {
+            return Err(AttrError::BadData {
+                reason: format!("DefinitionData struct missing field {field_name}").into(),
+            });
+        };
+        return object(field_name, val);
+    }
     let Some(data) = property(cx, context, "DefinitionData")? else {
         let class = class_path(cx.world.parts().space, context);
         return Err(NotYet::not_read(
@@ -41,7 +105,7 @@ pub(super) fn definition_data_object(
         .into());
     };
     let space = cx.world.parts().space;
-    object(name, field(space, &data, name)?)
+    object(field_name, field(space, &data, field_name)?)
 }
 
 /// Evaluates the `ValueIfMatched` of the first entry of `entries` that `matches`, else the resolver's
@@ -84,6 +148,11 @@ impl ValueResolver for Manufacturer {
         let maker = definition_data_object(
             cx,
             "ManufacturerAttributeValueResolver",
+            &[
+                "WillowGame.WillowInventory",
+                "WillowGame.WillowWeapon",
+                "WillowGame.WillowItem",
+            ],
             context,
             "ManufacturerDefinition",
         )?;

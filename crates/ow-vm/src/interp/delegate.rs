@@ -23,13 +23,14 @@
 //!
 //! Status: a port of the C++ reading; every rule here is UNVERIFIED in the running game.
 
-use ow_core::{NotYet, ParityMode};
-use ow_object::ids::{ObjRef, PropAddr};
+use ow_core::ParityMode;
+use ow_object::ids::{NameId, ObjRef, PropAddr, PropId};
+use ow_object::layout::PropKind;
 use ow_object::value::{DelegateValue, Value};
 use ow_script::decode::Expr;
 use ow_script::ops::op;
 
-use super::eval::{Ctx, Frame, call_function, eval, local_place_of, read};
+use super::eval::{Ctx, Frame, call_function, eval, local_place_of, read, store};
 use super::load::{function_at, loaded_for_read, script_error};
 use crate::api::Vm;
 use crate::error::VmError;
@@ -94,7 +95,13 @@ fn parts(vm: &Vm, v: &Value) -> (Option<ObjRef>, String) {
     }
 }
 
-/// `DelegateFunction` (C++ `callDelegate`).
+/// `DelegateFunction` (opcode 42, C++ `callDelegate`; `NATIVE_GAMEPLAY_BALANCE_SKILLS_AND_VM_GAPS.md` §6.2,
+/// UNVERIFIED in game).
+///
+/// In `ParityMode::Off`, local and instance delegates share one dispatch path: a bound delegate whose object is
+/// pending kill logs a warning, clears the stored delegate slot in place, and falls through; an unbound-object
+/// delegate with a non-empty `FunctionName` dispatches `FunctionName` on `ctx`; otherwise falls back to the declared
+/// delegate function on `ctx`. `ParityMode::Reference` keeps the C++ reference interpreter behavior unchanged.
 pub(crate) fn call(vm: &mut Vm, f: &mut Frame, e: &Expr, ctx: Ctx) -> Result<Value, VmError> {
     let property = e
         .names
@@ -106,27 +113,149 @@ pub(crate) fn call(vm: &mut Vm, f: &mut Frame, e: &Expr, ctx: Ctx) -> Result<Val
         .refs
         .first()
         .ok_or_else(|| missing(f, e, "a delegate function reference"))?;
-    let held = if local {
-        local_delegate(vm, f, &property)?
+    let (slot, mut held) = if local {
+        let (entry, val) = local_delegate(vm, f, &property)?;
+        (entry.map(DelegateSlot::Local), val)
     } else {
-        property_delegate(vm, f, ctx, &property)?
+        let (prop, val) = property_delegate(vm, f, ctx, &property)?;
+        (prop.map(|(o, p)| DelegateSlot::Property(o, p)), val)
     };
-    let (function, target) = match bound(vm, &held) {
-        Some((object, name)) => {
-            let (class, state) = {
-                let o = vm.space.heap.get(object)?;
-                (o.class, o.state)
-            };
-            (vm.find_method(class, &name, state)?, Some(object))
+    if vm.parity != ParityMode::Off {
+        let (function, target) = match bound(vm, &held) {
+            Some((object, name)) => {
+                let (class, state) = {
+                    let o = vm.space.heap.get(object)?;
+                    (o.class, o.state)
+                };
+                (vm.find_method(class, &name, state)?, Some(object))
+            }
+            None => (function_at(vm, f.code.package, declared)?, ctx),
+        };
+        let Some(function) = function else {
+            vm.log.push(format!("delegate {property} is not bound"));
+            return Ok(Value::None);
+        };
+        return call_function(vm, f, function, target, e);
+    }
+
+    // ParityMode::Off unified local/instance dispatch (NATIVE_GAMEPLAY_BALANCE_SKILLS_AND_VM_GAPS.md §6.2).
+    let mut cleared_slot = false;
+    if let Value::Delegate(Some(DelegateValue {
+        object: Some(object),
+        function: fn_name_id,
+    })) = held
+        && is_pending_kill(vm, object)
+    {
+        let fn_label = vm
+            .space
+            .names
+            .get(fn_name_id)
+            .map_or_else(|| "<invalid>".to_string(), |s| s.into_owned());
+        let obj_label = vm
+            .space
+            .heap
+            .get(object)
+            .ok()
+            .and_then(|o| vm.space.names.get(o.name))
+            .map_or_else(|| "None".to_string(), |s| s.into_owned());
+        vm.log.push(format!(
+            "Delegate {obj_label}.{fn_label} was called, but the object it was called on is pending kill. This delegate will be treated as 'none'."
+        ));
+        clear_delegate_slot(vm, f, slot)?;
+        cleared_slot = slot.is_some();
+        held = Value::Delegate(None);
+    }
+
+    let mark_partial = |e: VmError| match e {
+        VmError::NotYet(n) if cleared_slot => n.after_partial_writes().into(),
+        other => other,
+    };
+
+    let (function, target) = match held {
+        Value::Delegate(Some(DelegateValue {
+            object: Some(object),
+            function: fn_name_id,
+        })) if fn_name_id != NameId::NONE => {
+            let name = vm
+                .space
+                .names
+                .get(fn_name_id)
+                .ok_or_else(|| script_error(f.path(), format!("delegate holds unknown NameId {fn_name_id:?}")))?
+                .into_owned();
+            if name.is_empty() {
+                (function_at(vm, f.code.package, declared).map_err(mark_partial)?, ctx)
+            } else {
+                let (class, state) = {
+                    let o = vm.space.heap.get(object)?;
+                    (o.class, o.state)
+                };
+                (vm.find_method(class, &name, state).map_err(mark_partial)?, Some(object))
+            }
         }
-        // The delegate's own declaration (its default body), on the context object.
-        None => (function_at(vm, f.code.package, declared)?, ctx),
+        Value::Delegate(Some(DelegateValue {
+            object: None,
+            function: fn_name_id,
+        })) if fn_name_id != NameId::NONE => {
+            let name = vm
+                .space
+                .names
+                .get(fn_name_id)
+                .ok_or_else(|| script_error(f.path(), format!("delegate holds unknown NameId {fn_name_id:?}")))?
+                .into_owned();
+            if name.is_empty() {
+                (function_at(vm, f.code.package, declared).map_err(mark_partial)?, ctx)
+            } else if let Some(ctx_obj) = ctx {
+                let (class, state) = {
+                    let o = vm.space.heap.get(ctx_obj)?;
+                    (o.class, o.state)
+                };
+                (vm.find_method(class, &name, state).map_err(mark_partial)?, ctx)
+            } else {
+                (None, None)
+            }
+        }
+        _ => (function_at(vm, f.code.package, declared).map_err(mark_partial)?, ctx),
     };
     let Some(function) = function else {
         vm.log.push(format!("delegate {property} is not bound"));
         return Ok(Value::None);
     };
-    call_function(vm, f, function, target, e)
+    call_function(vm, f, function, target, e).map_err(mark_partial)
+}
+
+#[derive(Clone, Copy)]
+enum DelegateSlot {
+    Local(usize),
+    Property(ObjRef, PropId),
+}
+
+fn is_pending_kill(vm: &Vm, object: ObjRef) -> bool {
+    let Ok(entry) = vm.space.heap.get(object) else {
+        return true;
+    };
+    let class = entry.class;
+    for flag in ["bPendingDelete", "bDeleteMe"] {
+        if let Some(p) = vm.space.prop(class, flag)
+            && matches!(vm.space.read(object, PropAddr::scalar(p)), Ok(Value::Bool(true)))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn clear_delegate_slot(vm: &mut Vm, f: &mut Frame, slot: Option<DelegateSlot>) -> Result<(), VmError> {
+    match slot {
+        Some(DelegateSlot::Local(entry)) => {
+            let place = local_place_of(f, entry);
+            store(vm, &place, Value::Delegate(None))?;
+        }
+        Some(DelegateSlot::Property(owner, prop)) => {
+            vm.space.write(owner, PropAddr::scalar(prop), Value::Delegate(None))?;
+        }
+        None => {}
+    }
+    Ok(())
 }
 
 /// A delegate bound to an object and a function name (the C++ `o && !s.empty()`).
@@ -144,12 +273,17 @@ fn bound(vm: &Vm, v: &Value) -> Option<(ObjRef, String)> {
 }
 
 /// The delegate property `name` of the context object (the C++ `rt.property(*ctx, name)`), None without one.
-fn property_delegate(vm: &mut Vm, f: &Frame, ctx: Ctx, name: &str) -> Result<Value, VmError> {
+fn property_delegate(
+    vm: &mut Vm,
+    f: &Frame,
+    ctx: Ctx,
+    name: &str,
+) -> Result<(Option<(ObjRef, PropId)>, Value), VmError> {
     let Some(object) = ctx else {
-        return Ok(Value::None);
+        return Ok((None, Value::None));
     };
     if !loaded_for_read(vm, object, f.path())? {
-        return Ok(Value::None);
+        return Ok((None, Value::None));
     }
     let class = vm.space.heap.get(object)?.class;
     let Some(prop) = vm
@@ -158,16 +292,28 @@ fn property_delegate(vm: &mut Vm, f: &Frame, ctx: Ctx, name: &str) -> Result<Val
         .find(name)
         .and_then(|n| vm.space.classes.prop(class, n))
     else {
-        return Ok(Value::None);
+        return Ok((None, Value::None));
     };
-    Ok(vm.space.read(object, PropAddr::scalar(prop))?.clone())
+    if vm.parity == ParityMode::Off {
+        let Some(decl) = vm.space.classes.decl(prop) else {
+            return Err(script_error(f.path(), format!("delegate property {name} is undeclared")));
+        };
+        if decl.array_dim != 1 || !matches!(decl.kind, PropKind::Delegate) {
+            return Err(script_error(
+                f.path(),
+                format!("delegate property {name} is not declared as a scalar delegate"),
+            ));
+        }
+    }
+    Ok((Some((object, prop)), vm.space.read(object, PropAddr::scalar(prop))?.clone()))
 }
 
-/// A delegate held in a local variable (module documentation): the C++ reading under Reference, the local's value in
-/// Off mode when it is not bound, `NotYet` when it is.
-fn local_delegate(vm: &mut Vm, f: &Frame, name: &str) -> Result<Value, VmError> {
+/// A delegate held in a local variable (`NATIVE_GAMEPLAY_BALANCE_SKILLS_AND_VM_GAPS.md` §6.2, UNVERIFIED in game):
+/// `ParityMode::Reference` keeps the C++ reading (never reads locals); `ParityMode::Off` reads the local slot and
+/// dispatches identically to an instance delegate property.
+fn local_delegate(vm: &mut Vm, f: &Frame, name: &str) -> Result<(Option<usize>, Value), VmError> {
     if vm.parity == ParityMode::Reference {
-        return Ok(Value::None);
+        return Ok((None, Value::None));
     }
     let wanted = vm.space.names.find(name);
     let entry = f
@@ -176,17 +322,10 @@ fn local_delegate(vm: &mut Vm, f: &Frame, name: &str) -> Result<Value, VmError> 
         .iter()
         .position(|l| Some(l.decl.name) == wanted);
     let value = match entry {
-        Some(entry) => read(vm, &local_place_of(f, entry))?,
+        Some(idx) => read(vm, &local_place_of(f, idx))?,
         None => Value::None,
     };
-    if bound(vm, &value).is_some() {
-        return Err(NotYet::not_read(
-            format!("calling the bound delegate held in local variable {name} of {}", f.path()),
-            "decision 2026-11-15-20 (the C++ calls the declaration; the game's call through a local is not read)",
-        )
-        .into());
-    }
-    Ok(value)
+    Ok((entry, value))
 }
 
 /// Delegate calls, values and comparisons, and the interface query (`QueryInterface`, the casts, `InterfaceContext`,
@@ -194,13 +333,12 @@ fn local_delegate(vm: &mut Vm, f: &Frame, name: &str) -> Result<Value, VmError> 
 /// `aggregate.rs`.
 #[cfg(test)]
 mod tests {
-    use ow_core::{Missing, ParityMode};
+    use ow_core::ParityMode;
     use ow_object::value::{DelegateValue, Value};
     use ow_package::testkit::reflect::{ClassBodySpec, class_body};
     use ow_package::testkit::script::{CPF_OPT, CPF_OUT, FunctionSpec, Param, ScriptToy};
     use ow_package::testkit::{Export, ints};
 
-    use crate::error::VmError;
     use crate::interp::aggregate::tests::{OPERATOR, Run, SCRIPT, Toy, class_param, let_, returns};
 
     const CPF_PARM: u64 = 0x80;
@@ -380,8 +518,7 @@ mod tests {
     }
 
     #[test]
-    fn a_delegate_held_in_a_local_follows_the_cxx_under_reference_and_is_not_yet_bound_in_off_mode()
-    {
+    fn a_delegate_held_in_a_local_dispatches_in_off_and_follows_the_cxx_under_reference() {
         let mut toy = delegates();
         let bytes = toy.t.build();
         for mode in [ParityMode::Off, ParityMode::Reference] {
@@ -394,16 +531,199 @@ mod tests {
             }));
             // Unbound (not supplied): the declaration, in both readings.
             assert_eq!(r.on(a, "Core.Foo.CallLocal", vec![]), obj(a));
-            let called = r.call("Core.Foo.CallLocal", Some(a), vec![bound]);
+            let called = r.call("Core.Foo.CallLocal", Some(a), vec![bound]).unwrap();
             match mode {
-                // The C++ never reads the local: the declaration again.
-                ParityMode::Reference => assert_eq!(called.unwrap().ret, obj(a)),
-                _ => match called {
-                    Err(VmError::NotYet(n)) => assert_eq!(n.missing, Missing::NotRead),
-                    other => panic!("expected NotYet, got {other:?}"),
-                },
+                // Reference keeps the C++ behavior (never reads the local -> declaration on a).
+                ParityMode::Reference => assert_eq!(called.ret, obj(a)),
+                // Off dispatches the bound local delegate identically to an instance delegate (b.Target -> b).
+                ParityMode::Off => assert_eq!(called.ret, obj(b)),
             }
         }
+    }
+
+    #[test]
+    fn off_delegate_pending_kill_clears_slot_in_place_and_unbound_object_calls_function_on_this() {
+        let mut toy = delegates();
+        let foo = toy.foo;
+        toy.t.prop("Bool", foo, "bPendingDelete", 0, 0);
+        let bytes = toy.t.build();
+        let mut r = crate::interp::aggregate::tests::run_on(&bytes, ParityMode::Off);
+        let (a, b) = (r.object("Core.Foo"), r.object("Core.Foo"));
+        let target = r.vm.space.names.intern("Target");
+        let p_pending = r.vm.space.prop(r.vm.space.heap.get(b).unwrap().class, "bPendingDelete").unwrap();
+        let p_del = r.vm.space.prop(r.vm.space.heap.get(a).unwrap().class, "__OnHit__Delegate").unwrap();
+
+        // 1. Instance delegate bound to pending-kill object: clears property in place, logs warning, falls back to OnHit on a.
+        r.on(a, "Core.Foo.Bind", vec![obj(b)]);
+        r.vm.space.write(b, ow_object::ids::PropAddr::scalar(p_pending), Value::Bool(true)).unwrap();
+        assert_eq!(r.on(a, "Core.Foo.CallHit", vec![]), obj(a));
+        assert_eq!(
+            r.vm.space.read(a, ow_object::ids::PropAddr::scalar(p_del)).unwrap(),
+            &Value::Delegate(None),
+            "pending-kill delegate property must be cleared in place"
+        );
+        assert!(r.vm.log.iter().any(|l| l.contains("pending kill")));
+
+        // 2. Local delegate with Object == None and non-empty FunctionName ("Target"): calls Target on `a` (ctx).
+        let self_fn = Value::Delegate(Some(DelegateValue {
+            object: None,
+            function: target,
+        }));
+        assert_eq!(r.on(a, "Core.Foo.CallLocal", vec![self_fn]), obj(a));
+    }
+
+    #[test]
+    fn off_delegate_pending_kill_clear_marks_subsequent_not_yet_partial_and_rejects_bad_property() {
+        use std::rc::Rc;
+        use ow_core::NotYet;
+        use crate::error::VmError;
+
+        // 1. Pending-kill slot clear commits a heap write: if the fallback delegate declaration subsequently raises
+        //    VmError::NotYet, it MUST be wrapped with after_partial_writes.
+        let mut toy = Toy::new();
+        let (foo, object) = (toy.foo, toy.object);
+        toy.t.prop("Bool", foo, "bPendingDelete", 0, 0);
+        let property = toy.t.prop("Delegate", foo, "__OnBoom__Delegate", 0, 0);
+        const FUNC_NATIVE: u32 = 0x400;
+        let on_boom = toy
+            .function(
+                foo,
+                "OnBoom",
+                FUNC_NATIVE | FUNC_DELEGATE,
+                &[],
+                Some(("Object", object)),
+                &[],
+                |_, _| {},
+            )
+            .function;
+        toy.function(
+            foo,
+            "Target",
+            0x2 | 0x20000,
+            &[],
+            Some(("Object", object)),
+            &[],
+            |_, a| {
+                returns(a, |a| {
+                    a.self_();
+                })
+            },
+        );
+        let prop_name = toy.t.p.fname("__OnBoom__Delegate", 0);
+        let target_name = toy.t.p.fname("Target", 0);
+        let o_param = Param {
+            type_ref: object,
+            ..Param::new("Object", "O")
+        };
+        toy.script("BindBoom", std::slice::from_ref(&o_param), None, |ids, a| {
+            a.stmt().raw(&[0x44]).instance(property);
+            a.context(
+                |a| {
+                    a.local(ids.get("O"));
+                },
+                |a| {
+                    a.raw(&[0x4B]).raw(&target_name);
+                },
+            );
+            a.end();
+        });
+        toy.script("CallBoom", &[], Some(("Object", object)), |_, a| {
+            returns(a, |a| {
+                a.raw(&[0x42, 0])
+                    .reference(on_boom)
+                    .raw(&prop_name)
+                    .raw(&[0x16]);
+            })
+        });
+
+        // 2. Non-delegate property (`BadInt`) and static-array delegate property (`ArrDel[2]`) named in
+        //    EX_DelegateFunction must fail cleanly with VmError::Script before any write or pending-kill log.
+        toy.t.prop("Int", foo, "BadInt", 0, 0);
+        let arr_del = toy.t.prop("Delegate", foo, "ArrDel", 0, 0);
+        // Set array_dim = 2 on ArrDel via layout check: we test both BadInt and an array_dim=2 delegate property
+        // directly in the runtime class below, and verify BadInt via bytecode right here.
+        let _ = arr_del;
+        let bad_int_name = toy.t.p.fname("BadInt", 0);
+        toy.script("CallBadInt", &[], Some(("Object", object)), |_, a| {
+            returns(a, |a| {
+                a.raw(&[0x42, 0])
+                    .reference(on_boom)
+                    .raw(&bad_int_name)
+                    .raw(&[0x16]);
+            })
+        });
+
+        let bytes = toy.t.build();
+        let mut r = crate::interp::aggregate::tests::run_on(&bytes, ParityMode::Off);
+        let on_boom_id = r.vm.find_function("Core.Foo.OnBoom").unwrap();
+        r.vm.register_native_for(
+            on_boom_id,
+            Rc::new(|_| Err(NotYet::layer_absent("fallback delegate body", "test", "test").into())),
+        )
+        .unwrap();
+        let (a, b) = (r.object("Core.Foo"), r.object("Core.Foo"));
+        let foo_cls = r.vm.space.heap.get(a).unwrap().class;
+        let p_pending = r.vm.space.prop(foo_cls, "bPendingDelete").unwrap();
+        let p_del = r.vm.space.prop(foo_cls, "__OnBoom__Delegate").unwrap();
+
+        // Bind a.__OnBoom__Delegate = b.Target, mark b pending-kill, then invoke CallBoom.
+        r.on(a, "Core.Foo.BindBoom", vec![obj(b)]);
+        r.vm.space
+            .write(b, ow_object::ids::PropAddr::scalar(p_pending), Value::Bool(true))
+            .unwrap();
+        let err = r.call("Core.Foo.CallBoom", Some(a), vec![]).unwrap_err();
+        match err {
+            VmError::NotYet(n) => {
+                assert!(
+                    ow_core::notyet::is_partial_writes(&n.to_string()),
+                    "NotYet after pending-kill slot clear must be marked after_partial_writes: {n}"
+                );
+            }
+            other => panic!("expected VmError::NotYet, got {other:?}"),
+        }
+        assert_eq!(
+            r.vm.space.read(a, ow_object::ids::PropAddr::scalar(p_del)).unwrap(),
+            &Value::Delegate(None),
+            "pending-kill delegate slot was cleared"
+        );
+
+        // Non-delegate property fails with VmError::Script and zero writes/logs.
+        let writes_before = r.vm.space.heap.committed_writes();
+        let logs_before = r.vm.log.len();
+        let err = r.call("Core.Foo.CallBadInt", Some(a), vec![]).unwrap_err();
+        assert!(
+            matches!(err, VmError::Script { .. }),
+            "non-delegate property must fail with VmError::Script, got {err:?}"
+        );
+        assert_eq!(r.vm.space.heap.committed_writes(), writes_before);
+        assert_eq!(r.vm.log.len(), logs_before);
+
+        // Static-array delegate property (array_dim == 2) on a custom class fails with VmError::Script.
+        let arr_prop = ow_object::layout::PropertyDecl::new(
+            r.vm.space.names.intern("BadInt"),
+            ow_object::layout::PropKind::Delegate,
+        )
+        .with_array_dim(2);
+        let arr_cls = r
+            .vm
+            .space
+            .classes
+            .define("Core.FooArrDel", Some(foo_cls), vec![arr_prop])
+            .unwrap();
+        let c = r
+            .vm
+            .space
+            .alloc(arr_cls, "ArrHost", None, ow_object::heap::Origin::Runtime)
+            .unwrap();
+        let writes_before = r.vm.space.heap.committed_writes();
+        let logs_before = r.vm.log.len();
+        let err = r.call("Core.Foo.CallBadInt", Some(c), vec![]).unwrap_err();
+        assert!(
+            matches!(err, VmError::Script { .. }),
+            "non-scalar delegate property must fail with VmError::Script, got {err:?}"
+        );
+        assert_eq!(r.vm.space.heap.committed_writes(), writes_before);
+        assert_eq!(r.vm.log.len(), logs_before);
     }
 
     // ---- interfaces

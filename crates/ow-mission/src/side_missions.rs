@@ -10,9 +10,10 @@
 //! 1. **Arguments:** each an object reference or None, else `VmError::Script`; a set expansion that is not a
 //!    `WillowGame.DownloadableExpansionDefinition` is `VmError::Script`.
 //! 2. **A None controller:** false.
-//! 3. **The controller:** not a `WillowPlayerController`: `VmError::Script`. A strict subclass: [`SUBCLASS`],
-//!    `NotYet { NotRead }` (whether it overrides the current-playthrough virtual is not read). Otherwise the index is
-//!    the bridge's current playthrough (the caller passes it).
+//! 3. **The controller:** not a `WillowPlayerController` (or subclass): `VmError::Script`. Otherwise the index is the
+//!    bridge's current playthrough (the caller passes it). `WillowPendingLevelPlayerController` is the sole subclass in
+//!    the nine core packages and inherits `GetCurrentPlaythrough` unmodified
+//!    (`docs/verification/NATIVE_GAMEPLAY_BALANCE_SKILLS_AND_VM_GAPS.md` §4, UNVERIFIED in game).
 //! 4. **The index** outside the controller's `MissionPlaythroughs`: false.
 //! 5. **The tracker's list** (the caller's step, `crate::bridge`): the set-up build's refusal replayed, then
 //!    `NotYet { LayerAbsent }` while no list was built, as `GetAllMissions` answers.
@@ -133,9 +134,6 @@ pub fn prepare(vm: &Vm, controller: &Value, expansion: &Value, playthrough: impl
     };
     if !vm.space.classes.is_child_of(class, base) {
         return Err(script(format!("{} is not a WillowPlayerController", class_path(vm, class))));
-    }
-    if class != base {
-        return Err(NotYet::not_read(SUBCLASS, RECORD).into());
     }
     let index = playthrough(vm)?;
     let all = prop(vm, controller, "MissionPlaythroughs")?;

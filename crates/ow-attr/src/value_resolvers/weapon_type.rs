@@ -31,6 +31,7 @@ impl ValueResolver for WeaponType {
         let definition = definition_data_object(
             cx,
             "WeaponTypeAttributeValueResolver",
+            &["WillowGame.WillowWeapon"],
             context,
             "WeaponTypeDefinition",
         )?;

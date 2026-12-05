@@ -433,17 +433,14 @@ fn weapon_is_maker_is_the_manufacturer_resolver() {
             sys.expressions_hold(&[e], ExprMode::And, None, None, &mut EvalCx::new(&mut fx.w));
         assert_eq!(held, Ok(expected == 3.0));
     }
-    // A gun with no manufacturer matches nothing; a context that is not an item is not read.
+    // A gun with no manufacturer matches nothing; a non-inventory context (PRI) falls back to ValueIfNotMatched (0.0) in Off.
     let mut fx = Fx::new();
     let gun = fx.weapon(None, None);
     let attr = maker_attr(&mut fx, gun, "Acme");
     assert_eq!(eval(&mut fx, of_attr(attr), None), Ok(0.0));
     let pri = fx.obj(fx.c.pri, "PRI", vec![]);
     let attr = maker_attr(&mut fx, pri, "Acme");
-    assert_eq!(
-        missing(eval(&mut fx, of_attr(attr), None).unwrap_err()),
-        Missing::NotRead
-    );
+    assert_eq!(eval(&mut fx, of_attr(attr), None), Ok(0.0));
 }
 
 #[test]
@@ -947,6 +944,27 @@ fn weapon_type_matches_the_type_byte() {
             "type {ty}"
         );
     }
+    // Non-weapon object (item / plain object) evaluates ValueIfNotMatched in ParityMode::Off.
+    let mut fx = Fx::new();
+    let plain = fx.obj(fx.c.item, "ShieldItem", vec![]);
+    let c = fx.by_path("WillowGame.WeaponTypeAttributeValueResolver");
+    let (one, fallback) = (fx.k(1.0), fx.k(7.5));
+    let sel = fx.c.type_sel;
+    let entry = fx.st(
+        sel,
+        vec![("WeaponType", Value::Byte(4)), ("ValueIfMatched", one)],
+    );
+    let r = fx.obj(
+        c,
+        "Type",
+        vec![
+            ("WeaponTypes", Value::array(vec![entry])),
+            ("ValueIfNotMatched", fallback),
+        ],
+    );
+    let ctx = fx.target(Some(plain));
+    let attr = fx.attr("Weapon_Is_Assault_Rifle", vec![ctx], vec![r]);
+    assert_eq!(value_of(&mut fx, attr, None, None).map(|v| v.1), Some(7.5));
 }
 
 #[test]
@@ -1327,12 +1345,9 @@ fn player_skill_reads_the_grade_through_the_typed_engine_query() {
     assert_eq!(value_of(&mut fx, attr, None, None), Some((pc, 3.0)));
     let attr_other = player_skill_attr(&mut fx, pc, Some(other));
     assert_eq!(value_of(&mut fx, attr_other, None, None), Some((pc, 0.0)));
-    // A resolver naming no skill is not read.
+    // Off (NATIVE_GAMEPLAY_BALANCE_SKILLS_AND_VM_GAPS.md §1.2): AssociatedSkill == None misses the tree map -> 0.0.
     let none = player_skill_attr(&mut fx, pc, None);
-    let e = sys
-        .value_of(none, None, None, &mut EvalCx::new(&mut fx.w))
-        .unwrap_err();
-    assert_eq!(missing(e), Missing::NotRead);
+    assert_eq!(value_of(&mut fx, none, None, None), Some((pc, 0.0)));
 }
 
 #[test]
@@ -1393,4 +1408,112 @@ fn a_stack_attribute_without_companions_reads_its_value_only() {
         .storage(&sys, r, loose, &mut EvalCx::new(&mut fx.w))
         .unwrap_err();
     assert!(is_bad_data(&e, "Modifier stack not found"), "{e:?}");
+}
+
+#[test]
+fn off_manufacturer_and_weapon_type_check_qualified_ancestry_and_reject_malformed_definition_data() {
+    use ow_object::layout::{PropKind, PropertyDecl};
+
+    // 1. A fake class in another package with the same short name ("FakePkg.WillowWeapon") and a valid DefinitionData
+    //    struct does NOT inherit from WillowGame.WillowWeapon / WillowInventory / WillowItem, so both resolvers
+    //    evaluate ValueIfNotMatched instead of matching by unqualified short name.
+    let mut fx = Fx::new();
+    let maker = fx.obj(fx.c.maker, "Acme", vec![]);
+    let wt = fx.obj(fx.c.weapon_type, "Type", vec![("WeaponType", Value::Byte(4))]);
+    let def_data = fx.c.def_data;
+    let object = fx.c.object;
+    let def_prop = PropertyDecl::new(
+        fx.w.space.names.intern("DefinitionData"),
+        PropKind::Struct(def_data),
+    );
+    let fake_cls = fx
+        .w
+        .space
+        .classes
+        .define("FakePkg.WillowWeapon", Some(object), vec![def_prop])
+        .unwrap();
+    let data = fx.st(
+        def_data,
+        vec![
+            ("ManufacturerDefinition", Value::Object(Some(maker))),
+            ("WeaponTypeDefinition", Value::Object(Some(wt))),
+        ],
+    );
+    let fake = fx.obj(fake_cls, "FakeGun", vec![("DefinitionData", data)]);
+    let m_attr = maker_attr(&mut fx, fake, "Acme");
+    assert_eq!(eval(&mut fx, of_attr(m_attr), None), Ok(0.0));
+
+    let wt_cls = fx.by_path("WillowGame.WeaponTypeAttributeValueResolver");
+    let (one, fallback) = (fx.k(1.0), fx.k(7.5));
+    let sel = fx.c.type_sel;
+    let entry = fx.st(
+        sel,
+        vec![("WeaponType", Value::Byte(4)), ("ValueIfMatched", one)],
+    );
+    let r = fx.obj(
+        wt_cls,
+        "Type",
+        vec![
+            ("WeaponTypes", Value::array(vec![entry])),
+            ("ValueIfNotMatched", fallback),
+        ],
+    );
+    let ctx = fx.target(Some(fake));
+    let wt_attr = fx.attr("Weapon_Is_AR_Fake", vec![ctx], vec![r]);
+    assert_eq!(value_of(&mut fx, wt_attr, None, None).map(|v| v.1), Some(7.5));
+
+    // 2. A genuine WillowGame.WillowWeapon subclass whose DefinitionData is malformed (non-struct, or array_dim > 1,
+    //    or struct missing the expected field) surfaces AttrError::BadData rather than silently returning ValueIfNotMatched.
+    let weapon = fx.c.weapon;
+    let bad_scalar = PropertyDecl::new(
+        fx.w.space.names.intern("DefinitionData"),
+        PropKind::Int,
+    );
+    let bad_scalar_cls = fx
+        .w
+        .space
+        .classes
+        .define("Test.BadScalarWeapon", Some(weapon), vec![bad_scalar])
+        .unwrap();
+    let bad_gun = fx.obj(bad_scalar_cls, "BadScalarGun", vec![("DefinitionData", Value::Int(5))]);
+    let m_bad = maker_attr(&mut fx, bad_gun, "Acme");
+    let err = eval(&mut fx, of_attr(m_bad), None).unwrap_err();
+    assert!(is_bad_data(&err, "DefinitionData"), "{err:?}");
+
+    let arr_prop = PropertyDecl::new(
+        fx.w.space.names.intern("DefinitionData"),
+        PropKind::Struct(def_data),
+    )
+    .with_array_dim(2);
+    let bad_arr_cls = fx
+        .w
+        .space
+        .classes
+        .define("Test.BadArrayWeapon", Some(weapon), vec![arr_prop])
+        .unwrap();
+    let arr_gun = fx.obj(bad_arr_cls, "BadArrGun", vec![]);
+    let m_arr = maker_attr(&mut fx, arr_gun, "Acme");
+    let err = eval(&mut fx, of_attr(m_arr), None).unwrap_err();
+    assert!(is_bad_data(&err, "DefinitionData"), "{err:?}");
+
+    let empty_struct = fx
+        .w
+        .space
+        .classes
+        .define_struct("Test.EmptyDefData", None, vec![])
+        .unwrap();
+    let empty_prop = PropertyDecl::new(
+        fx.w.space.names.intern("DefinitionData"),
+        PropKind::Struct(empty_struct),
+    );
+    let bad_field_cls = fx
+        .w
+        .space
+        .classes
+        .define("Test.BadFieldWeapon", Some(weapon), vec![empty_prop])
+        .unwrap();
+    let empty_gun = fx.obj(bad_field_cls, "EmptyFieldGun", vec![]);
+    let m_empty = maker_attr(&mut fx, empty_gun, "Acme");
+    let err = eval(&mut fx, of_attr(m_empty), None).unwrap_err();
+    assert!(is_bad_data(&err, "ManufacturerDefinition"), "{err:?}");
 }

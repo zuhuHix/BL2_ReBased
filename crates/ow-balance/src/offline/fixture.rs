@@ -727,16 +727,21 @@ impl Fx {
         self.obj(c, "Unlisted", vec![])
     }
 
-    /// A region with a DLC expansion.
-    pub fn dlc_region(&mut self) -> ObjRef {
-        let m = self.mission;
-        let expansion = self.obj(m, "Expansion", vec![]);
+    /// A region with a DLC expansion whose `RegionBalanceData` has one row per `(min, max)`.
+    pub fn dlc_region_with_rows(&mut self, rows: &[(i32, i32)]) -> ObjRef {
         let c = self.region;
-        self.obj(
-            c,
-            "DlcRegion",
-            vec![("DlcExpansion", Value::Object(Some(expansion)))],
-        )
+        let region = self.obj(c, "DlcRegion", vec![]);
+        let mut table = Vec::new();
+        for &(lo, hi) in rows {
+            let row = self.region_row(region, lo, hi, vec![], None);
+            table.push(vec![self.balance_definition(vec![row])]);
+        }
+        let expansion = self.table(table, 0.0);
+        let p = self.space.prop(c, "DlcExpansion").unwrap();
+        self.space
+            .write(region, ow_object::ids::PropAddr::scalar(p), Value::Object(Some(expansion)))
+            .unwrap();
+        region
     }
 
     // ---- kills ----

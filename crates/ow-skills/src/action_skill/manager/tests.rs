@@ -16,7 +16,7 @@ use ow_defs::DefStore;
 use ow_defs::identity::IdentityPolicy;
 use ow_object::heap::ObjectSpace;
 use ow_package::testkit::reflect::{toy_array_of, toy_struct};
-use ow_package::testkit::script::{FunctionSpec, Param, ScriptToy};
+use ow_package::testkit::script::{Asm, FunctionSpec, Param, ScriptToy};
 use ow_vm::api::StubPolicy;
 use ow_world::world::{BalanceState, World};
 
@@ -91,6 +91,32 @@ fn willow_game() -> Vec<u8> {
     let controller = t.class("ToyController", actor);
     let skill = t.class("Skill", object);
     t.prop("Object", skill, "SkillInstigator", 0, controller);
+    let b_deactivated = t.prop("Bool", skill, "bDeactivated", 0, 0);
+    // UnrealScript `function Deactivate() { bDeactivated = true; }`.
+    t.function(
+        skill,
+        "Deactivate",
+        &[],
+        None,
+        &[],
+        &FunctionSpec::new(0x0002_0000, "Deactivate"),
+        |_| {
+            let mut a = Asm::new();
+            a.stmt().raw(&[0x14, 0x01]).reference(b_deactivated).raw(&[0x27]);
+            a.stmt().raw(&[0x04, 0x0B]).raw(&[0x53]);
+            Some(a)
+        },
+    );
+    let hook_skill = t.class("ToyHookSkill", skill);
+    t.function(
+        hook_skill,
+        "Deactivate",
+        &[],
+        None,
+        &[],
+        &FunctionSpec::new(NATIVE, "Deactivate"),
+        |_| None,
+    );
     let manager = t.class("SkillEffectManager", actor);
     toy_array_of(&mut t, manager, "ActiveSkills", "Object", skill);
     t.function(
@@ -295,17 +321,112 @@ fn deactivate_all_is_a_no_op_without_a_skill_of_the_instigator() {
 }
 
 #[test]
-fn deactivate_all_on_a_skill_of_the_instigator_is_not_yet() {
+fn deactivate_all_calls_deactivate_on_matching_instigator_and_none_match() {
     let mut x = fx(ParityMode::Off, 3, true);
     let m = x.get_manager().unwrap().unwrap();
     let pc = make(x.vm(), "WillowGame.ToyController");
+    let other = make(x.vm(), "WillowGame.ToyController");
     let mine = make(x.vm(), "WillowGame.Skill");
+    let theirs = make(x.vm(), "WillowGame.Skill");
+    let unowned = make(x.vm(), "WillowGame.Skill");
     set_required(x.vm(), mine, "SkillInstigator", Value::Object(Some(pc)), "test").unwrap();
-    let list = Value::array(vec![Value::Object(Some(mine))]);
-    set_required(x.vm(), m, "ActiveSkills", list.clone(), "test").unwrap();
+    set_required(x.vm(), theirs, "SkillInstigator", Value::Object(Some(other)), "test").unwrap();
+    let list = Value::array(vec![
+        Value::Object(None),
+        Value::Object(Some(mine)),
+        Value::Object(Some(theirs)),
+        Value::Object(Some(unowned)),
+    ]);
+    set_required(x.vm(), m, "ActiveSkills", list, "test").unwrap();
+
+    // Matching `Some(pc)` deactivates only `mine`.
+    assert_eq!(x.call(NATIVE_PATHS[1], m, vec![Value::Object(Some(pc))]).unwrap(), Value::None);
+    assert_eq!(x.value(mine, "bDeactivated"), Value::Bool(true));
+    assert_eq!(x.value(theirs, "bDeactivated"), Value::Bool(false));
+    assert_eq!(x.value(unowned, "bDeactivated"), Value::Bool(false));
+
+    // Matching `None` deactivates `unowned` (`None == None`).
+    assert_eq!(x.call(NATIVE_PATHS[1], m, vec![Value::Object(None)]).unwrap(), Value::None);
+    assert_eq!(x.value(unowned, "bDeactivated"), Value::Bool(true));
+    assert_eq!(x.value(theirs, "bDeactivated"), Value::Bool(false));
+}
+
+#[test]
+fn deactivate_all_live_index_matches_native_on_synchronous_removal() {
+    use std::cell::RefCell;
+
+    let mut x = fx(ParityMode::Off, 3, true);
+    let m = x.get_manager().unwrap().unwrap();
+    let pc = make(x.vm(), "WillowGame.ToyController");
+    let s0 = make(x.vm(), "WillowGame.ToyHookSkill");
+    let s1 = make(x.vm(), "WillowGame.ToyHookSkill");
+    let s2 = make(x.vm(), "WillowGame.ToyHookSkill");
+    for s in [s0, s1, s2] {
+        set_required(x.vm(), s, "SkillInstigator", Value::Object(Some(pc)), "test").unwrap();
+    }
+    set_required(
+        x.vm(),
+        m,
+        "ActiveSkills",
+        Value::array(vec![Value::Object(Some(s0)), Value::Object(Some(s1)), Value::Object(Some(s2))]),
+        "test",
+    )
+    .unwrap();
+    let log: Rc<RefCell<Vec<ObjRef>>> = Rc::new(RefCell::new(Vec::new()));
+    let log_cb = Rc::clone(&log);
+    bind(
+        x.vm(),
+        "WillowGame.ToyHookSkill.Deactivate",
+        Rc::new(move |c: &mut NativeCall<'_>| {
+            let me = c.this.expect("skill receiver");
+            log_cb.borrow_mut().push(me);
+            if me == s0 {
+                // Synchronously remove s0 from manager.ActiveSkills -> [s1, s2].
+                set_required(
+                    c.vm,
+                    m,
+                    "ActiveSkills",
+                    Value::array(vec![Value::Object(Some(s1)), Value::Object(Some(s2))]),
+                    "test",
+                )?;
+            }
+            Ok(Value::None)
+        }),
+    )
+    .unwrap();
+
+    assert_eq!(x.call(NATIVE_PATHS[1], m, vec![Value::Object(Some(pc))]).unwrap(), Value::None);
+    // Live-index loop: i=0 runs s0 (compacts list to [s1, s2]), i=1 runs s2 (s1 shifted to 0 is skipped).
+    assert_eq!(*log.borrow(), vec![s0, s2]);
+}
+
+#[test]
+fn deactivate_all_marks_after_partial_writes_only_after_mutation() {
+    let mut x = fx(ParityMode::Off, 3, true);
+    let m = x.get_manager().unwrap().unwrap();
+    let pc = make(x.vm(), "WillowGame.ToyController");
+    let first = make(x.vm(), "WillowGame.Skill");
+    let second = make(x.vm(), "WillowGame.ToyHookSkill");
+    set_required(x.vm(), first, "SkillInstigator", Value::Object(Some(pc)), "test").unwrap();
+    set_required(x.vm(), second, "SkillInstigator", Value::Object(Some(pc)), "test").unwrap();
+    set_required(
+        x.vm(),
+        m,
+        "ActiveSkills",
+        Value::array(vec![Value::Object(Some(first)), Value::Object(Some(second))]),
+        "test",
+    )
+    .unwrap();
+    bind(
+        x.vm(),
+        "WillowGame.ToyHookSkill.Deactivate",
+        Rc::new(|_| Err(NotYet::layer_absent("hook refusal", "test", RECORD).into())),
+    )
+    .unwrap();
+
     let n = not_yet(x.call(NATIVE_PATHS[1], m, vec![Value::Object(Some(pc))]));
-    assert_eq!(n.missing, Missing::NotRead);
-    assert_eq!(x.value(m, "ActiveSkills"), list, "nothing changed");
+    assert!(ow_core::notyet::is_partial_writes(&n.to_string()), "{n}");
+    assert_eq!(x.value(first, "bDeactivated"), Value::Bool(true));
 }
 
 #[test]
@@ -352,18 +473,64 @@ fn a_cold_game_info_s_spawn_refusal_loads_no_code() {
     assert_eq!(cold_marks(&x.world.vm), before, "no code load, write, draw, store load or name");
 }
 
-/// COLD-CLASS-AUDIT: `DeactivateAllSkillsForInstigator` on a cold manager holding a cold skill of the instigator: its
-/// `NotRead` refusal loads no class code and writes nothing.
+/// COLD-CLASS-AUDIT: `DeactivateAllSkillsForInstigator` on a cold manager holding a cold skill of *another* instigator
+/// or an unloaded stand-in loads no class code and writes nothing; a matching cold skill loads and runs `Deactivate()`.
 #[test]
 fn a_cold_manager_s_deactivate_refusal_loads_no_code() {
     let mut x = fx(ParityMode::Off, 3, true);
     let pc = make(x.vm(), "WillowGame.ToyController");
+    let other = make(x.vm(), "WillowGame.ToyController");
     let m = cold(x.vm(), "WillowGame.ToyColdManager");
-    let mine = cold(x.vm(), "WillowGame.ToyColdSkill");
-    set_required(x.vm(), mine, "SkillInstigator", Value::Object(Some(pc)), "test").unwrap();
-    set_required(x.vm(), m, "ActiveSkills", Value::array(vec![Value::Object(Some(mine))]), "test").unwrap();
+    let theirs = cold(x.vm(), "WillowGame.ToyColdSkill");
+    set_required(x.vm(), theirs, "SkillInstigator", Value::Object(Some(other)), "test").unwrap();
+    set_required(x.vm(), m, "ActiveSkills", Value::array(vec![Value::Object(Some(theirs))]), "test").unwrap();
+    let before = cold_marks(&x.world.vm);
+    assert_eq!(x.call(NATIVE_PATHS[1], m, vec![Value::Object(Some(pc))]).unwrap(), Value::None);
+    assert_eq!(cold_marks(&x.world.vm), before, "non-matching cold skill: no code load or write");
+
+    // Unloaded stand-in skill refuses write-free as LayerAbsent("ow-defs") with no code loads or partial-writes prefix.
+    let skill_cls = x.vm().space.heap.get(theirs).unwrap().class;
+    let stand_in = x.vm().space.alloc_stand_in(skill_cls, "LazySkill", ow_object::heap::Origin::Default { class: skill_cls }).unwrap();
+    set_required(x.vm(), m, "ActiveSkills", Value::array(vec![Value::Object(Some(stand_in))]), "test").unwrap();
     let before = cold_marks(&x.world.vm);
     let n = not_yet(x.call(NATIVE_PATHS[1], m, vec![Value::Object(Some(pc))]));
-    assert_eq!(n.missing, Missing::NotRead);
-    assert_eq!(cold_marks(&x.world.vm), before, "no code load, write, draw, store load or name");
+    assert!(matches!(n.missing, Missing::LayerAbsent("ow-defs")), "{n}");
+    assert!(!ow_core::notyet::is_partial_writes(&n.to_string()), "{n}");
+    assert_eq!(cold_marks(&x.world.vm), before, "unloaded stand-in refusal: no code load or write");
+
+    // Matching cold skill loads and executes inherited `Skill.Deactivate()`.
+    set_required(x.vm(), theirs, "SkillInstigator", Value::Object(Some(pc)), "test").unwrap();
+    set_required(x.vm(), m, "ActiveSkills", Value::array(vec![Value::Object(Some(theirs))]), "test").unwrap();
+    assert_eq!(x.call(NATIVE_PATHS[1], m, vec![Value::Object(Some(pc))]).unwrap(), Value::None);
+    assert_eq!(x.value(theirs, "bDeactivated"), Value::Bool(true));
+
+    // A skill whose `SkillInstigator` is a static array (`array_dim > 1`) fails with `VmError::Script` and zero writes.
+    let base_skill = x.vm().find_class("WillowGame.Skill").unwrap();
+    let pc_cls = x.vm().find_class("WillowGame.ToyController").unwrap();
+    let arr_inst = ow_object::layout::PropertyDecl::new(
+        x.vm().space.names.intern("SkillInstigator"),
+        ow_object::layout::PropKind::Object { class: pc_cls },
+    )
+    .with_array_dim(2);
+    let bad_skill_cls = x
+        .vm()
+        .space
+        .classes
+        .define("WillowGame.ToyArrayInstigatorSkill", Some(base_skill), vec![arr_inst])
+        .unwrap();
+    let bad_skill = x
+        .vm()
+        .space
+        .alloc(bad_skill_cls, "BadSkill", None, ow_object::heap::Origin::Runtime)
+        .unwrap();
+    set_required(x.vm(), m, "ActiveSkills", Value::array(vec![Value::Object(Some(bad_skill))]), "test").unwrap();
+    let before = cold_marks(&x.world.vm);
+    assert!(
+        matches!(
+            x.call(NATIVE_PATHS[1], m, vec![Value::Object(Some(pc))]),
+            Err(VmError::Script { .. })
+        ),
+        "static-array SkillInstigator must fail with VmError::Script"
+    );
+    assert_eq!(cold_marks(&x.world.vm), before, "no writes or code loads on bad SkillInstigator");
 }

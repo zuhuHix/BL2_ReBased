@@ -11,7 +11,7 @@
 
 use std::rc::Rc;
 
-use ow_core::NotYet;
+use ow_core::{NotYet, ParityMode};
 use ow_core::fmt::{fmt_f, fmt_ostream};
 use ow_core::num::{atan2_f64, cos_f64, sin_f64, sqrt_f64, trunc_i64_wrap_i32};
 use ow_object::decode::native_layout;
@@ -96,7 +96,7 @@ pub(crate) fn cast(vm: &mut Vm, code: u8, v: Value) -> Result<Value, VmError> {
             let t = text_of(vm, &v).to_ascii_lowercase();
             Value::Bool(t == "true" || t == "1")
         }
-        0x4C => Value::Float(c_strtod(&text_of(vm, &v))? as f32),
+        0x4C => Value::Float(c_strtod_for(vm.parity, &text_of(vm, &v))? as f32),
         0x52..=0x5A => Value::string(&describe_for_string(vm, &v)),
         0x60 => {
             let t = text_of(vm, &v);
@@ -155,6 +155,38 @@ pub(crate) fn c_strtol(s: &str) -> i32 {
 /// C `isspace` in the C locale.
 fn is_c_space(c: u8) -> bool {
     c == b' ' || (0x09..=0x0d).contains(&c)
+}
+
+/// String-to-float conversion (`EX_PrimitiveCast` 0x4C):
+/// - `ParityMode::Off` (`NATIVE_GAMEPLAY_BALANCE_SKILLS_AND_VM_GAPS.md` §6.1, UNVERIFIED in game): matches
+///   `MSVCR100.DLL::_wtof` (Visual Studio 2010 CRT), which parses decimal prefixes only and returns `0.0` for C99
+///   hexadecimal floats (`0x...`) and `"inf"`/`"infinity"`/`"nan"`.
+/// - `ParityMode::Reference`: keeps C++ `src/`'s UCRT `strtod` path ([`c_strtod`]) unchanged.
+pub(crate) fn c_strtod_for(parity: ParityMode, s: &str) -> Result<f64, VmError> {
+    if parity != ParityMode::Off {
+        return c_strtod(s);
+    }
+    let Some(ow_core::num::StrtodPrefix {
+        start,
+        end,
+        hexadecimal,
+        ..
+    }) = ow_core::num::strtod_prefix(s)
+    else {
+        return Ok(0.0);
+    };
+    let text = &s[start..end];
+    let negative = text.starts_with('-');
+    if hexadecimal {
+        return Ok(if negative { -0.0 } else { 0.0 });
+    }
+    let lower = text.to_ascii_lowercase();
+    let unsigned = lower.trim_start_matches(['+', '-']);
+    if unsigned.starts_with("inf") || unsigned.starts_with("nan") {
+        return Ok(0.0);
+    }
+    let value = unsigned.parse::<f64>().unwrap_or(0.0);
+    Ok(if negative { -value } else { value })
 }
 
 /// C `strtod(s, nullptr)` for decimal text, `inf`, `infinity` and `nan` (MSVC's UCRT rounds correctly, as Rust's
@@ -453,4 +485,26 @@ pub(crate) fn unicode_text(bytes: &[u8]) -> Rc<str> {
         .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
         .collect::<String>()
         .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use ow_core::ParityMode;
+
+    use super::c_strtod_for;
+
+    #[test]
+    fn off_c_strtod_preserves_negative_zero_on_signed_hex_float() {
+        let neg = c_strtod_for(ParityMode::Off, "-0x1.8p3").unwrap();
+        assert_eq!(neg, 0.0);
+        assert!(neg.is_sign_negative(), "expected -0.0, got {neg:?}");
+
+        let pos = c_strtod_for(ParityMode::Off, "0x1.8p3").unwrap();
+        assert_eq!(pos, 0.0);
+        assert!(pos.is_sign_positive(), "expected +0.0, got {pos:?}");
+
+        let neg_ws = c_strtod_for(ParityMode::Off, "  -0X1p0").unwrap();
+        assert_eq!(neg_ws, 0.0);
+        assert!(neg_ws.is_sign_negative(), "expected -0.0, got {neg_ws:?}");
+    }
 }
