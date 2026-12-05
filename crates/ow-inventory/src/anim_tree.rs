@@ -527,33 +527,38 @@ fn preflight(vm: &Vm, component: ObjRef, template: Option<ObjRef>) -> Result<Pla
         None
     };
 
-    // 5. Preflight post-write owner event dispatches (`PostInitAnimTree` and `AnimTreeUpdated`) via `Vm::check_call`
-    //    before any teardown/install heap writes (strictly load-free via `find_loaded_method`).
-    if let Some(owner) = object_of(&required(vm, component, "Owner", WHAT)?, WHAT)? {
-        let (class, state) = {
-            let x = vm.space.heap.get(owner)?;
-            (x.class, x.state)
-        };
-        let has_parent_anim = match read(vm, component, "ParentAnimComponent")? {
-            Some(v) => object_of(&v, WHAT)?.is_some(),
-            None => false,
-        };
-        if template_plan.is_some()
-            && !has_parent_anim
-            && let Some(Some(f)) = vm.find_loaded_method(class, POST_INIT_EVENT, state)
-        {
-            vm.check_call(f, vec![Value::Object(Some(component))])?;
-        }
-        if let Some(Some(f)) = vm.find_loaded_method(class, EVENT, state) {
-            vm.check_call(f, vec![Value::Object(Some(component))])?;
-        }
-    }
-
     Ok(Plan {
         camera_stops,
         has_registry_matches,
         template: template_plan,
     })
+}
+
+/// Resolves and entry-checks post-write owner event dispatches (`PostInitAnimTree` and `AnimTreeUpdated`)
+/// before `ClearAnimTree` or `install_template` mutates any heap state.
+fn preflight_owner_events(vm: &mut Vm, component: ObjRef, has_template: bool) -> Result<(), VmError> {
+    let Some(owner) = object_of(&required(vm, component, "Owner", WHAT)?, WHAT)? else {
+        return Ok(());
+    };
+    let (class, state) = {
+        let x = vm.space.heap.get(owner)?;
+        (x.class, x.state)
+    };
+    let has_parent_anim = match read(vm, component, "ParentAnimComponent")? {
+        Some(v) => object_of(&v, WHAT)?.is_some(),
+        None => false,
+    };
+    if has_template && !has_parent_anim {
+        let Some(f) = vm.find_method(class, POST_INIT_EVENT, state)? else {
+            return Err(bad(WHAT, NO_POST_INIT_EVENT));
+        };
+        vm.check_call(f, vec![Value::Object(Some(component))])?;
+    }
+    let Some(f) = vm.find_method(class, EVENT, state)? else {
+        return Err(bad(WHAT, NO_EVENT));
+    };
+    vm.check_call(f, vec![Value::Object(Some(component))])?;
+    Ok(())
 }
 
 /// Runs `ClearAnimTree` teardown writes (sections 6.1-6.3).
@@ -596,10 +601,13 @@ fn clear_anim_tree(vm: &mut Vm, component: ObjRef, plan: &Plan) -> Result<(), Vm
             if object_of(&required(vm, entry.node, "SkelComponent", WHAT)?, WHAT)? != Some(component) {
                 continue;
             }
-            let parents: Vec<ObjRef> = ow_attr::eval::elements("ParentNodes", &required(vm, entry.node, "ParentNodes", WHAT)?)?
-                .iter()
-                .filter_map(|v| object_of(v, WHAT).ok().flatten())
-                .collect();
+            let parent_val = required(vm, entry.node, "ParentNodes", WHAT)?;
+            let mut parents = Vec::new();
+            for v in ow_attr::eval::elements("ParentNodes", &parent_val)? {
+                if let Some(p) = object_of(v, WHAT)? {
+                    parents.push(p);
+                }
+            }
             for parent in parents {
                 if !is_a_path(&vm.space, parent, ANIM_NODE_SLOT_CLASS)? {
                     continue;
@@ -977,6 +985,7 @@ fn after_writes(e: VmError) -> VmError {
 /// `SetAnimTreeTemplate(NewTemplate)` on `component` in Off (module documentation).
 pub fn set_anim_tree_template(vm: &mut Vm, component: ObjRef, template: Option<ObjRef>) -> Result<(), VmError> {
     let plan = preflight(vm, component, template)?;
+    preflight_owner_events(vm, component, plan.template.is_some())?;
     let run = |vm: &mut Vm| -> Result<(), VmError> {
         clear_anim_tree(vm, component, &plan)?;
         // Section 6.4 step 1: unconditionally clear bForceNonThreadedSkelUpdate right after ClearAnimTree.

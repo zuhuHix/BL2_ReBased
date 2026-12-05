@@ -657,7 +657,7 @@ fn with_an_owner_the_event_runs_on_it() {
 }
 
 /// A `NotYet` after the first write (from the owner's event) is terminal: marked once, its kind and record kept, the
-/// writes not rolled back. An owner class without the event is a data error after the writes, also not rolled back.
+/// writes not rolled back. An owner class without the event is a data error refused write-free in preflight.
 #[test]
 fn a_not_yet_after_the_writes_is_marked_and_keeps_its_kind() {
     let mut x = fx(ParityMode::Off, true);
@@ -672,12 +672,17 @@ fn a_not_yet_after_the_writes_is_marked_and_keeps_its_kind() {
 
     let mesh = x.dirty_mesh();
     let plain = x.obj("Engine.Actor");
+    let before = x.vm.space.heap.committed_writes();
+    let orig_tpl = x.get(mesh, "AnimTreeTemplate");
     x.set(mesh, "Owner", Value::Object(Some(plain)));
+    let before_call = x.vm.space.heap.committed_writes();
     match x.call(mesh, None) {
         Err(VmError::Script { message, .. }) => assert_eq!(message, NO_EVENT),
         other => panic!("expected a data error, got {other:?}"),
     }
-    assert_eq!(x.get(mesh, "AnimTreeTemplate"), Value::Object(None), "kept");
+    assert_eq!(x.vm.space.heap.committed_writes(), before_call, "missing AnimTreeUpdated must refuse write-free");
+    assert_eq!(x.get(mesh, "AnimTreeTemplate"), orig_tpl, "AnimTreeTemplate untouched");
+    let _ = before;
 }
 
 /// A component class without the declarations is a data error before any write.
@@ -761,4 +766,64 @@ fn uncallable_owner_events_refuse_write_free_via_check_call() {
     assert!(matches!(err2, VmError::NotYet(_)), "expected check_call refusal on PostInitAnimTree, got {err2:?}");
     assert_eq!(x.vm.space.heap.committed_writes(), before_writes, "zero writes on PostInitAnimTree check_call refusal");
     assert_eq!(x.get(mesh2, "bAnimTreeInitialised"), Value::Bool(true));
+}
+
+#[test]
+fn missing_post_init_event_and_malformed_parent_nodes_refuse_write_free() {
+    use ow_object::layout::{PropKind, PropertyDecl};
+    use ow_vm::api::FunctionDecl;
+
+    let mut x = fx(ParityMode::Off, true);
+    let actor_cls = x.vm.find_class("Engine.Actor").unwrap();
+    let comp_cls = x.vm.find_class("Engine.SkeletalMeshComponent").unwrap();
+
+    // 1. Owner declaring AnimTreeUpdated but missing PostInitAnimTree must fail write-free when NewTemplate != None.
+    let only_upd_cls = x
+        .vm
+        .space
+        .classes
+        .define("Engine.OnlyUpdatedOwner", Some(actor_cls), vec![])
+        .unwrap();
+    let p_comp = PropertyDecl::new(x.vm.space.names.intern("SkelComp"), PropKind::Object { class: comp_cls });
+    let upd_decl = FunctionDecl::native(
+        ow_core::ObjectPath::parse("Engine.OnlyUpdatedOwner.AnimTreeUpdated").unwrap(),
+        "OnlyUpdatedOwner.AnimTreeUpdated(SkeletalMeshComponent)",
+    )
+    .with_owner(only_upd_cls)
+    .with_params(vec![p_comp]);
+    let upd_fn = x.vm.declare_function(upd_decl).unwrap();
+    x.vm.declare_method(only_upd_cls, "AnimTreeUpdated", None, upd_fn).unwrap();
+    x.vm.register_native_for(upd_fn, Rc::new(|_| Ok(Value::None))).unwrap();
+
+    let only_upd_owner = x.obj("Engine.OnlyUpdatedOwner");
+    let tmpl = x.obj("Engine.AnimTree");
+    let mesh = x.dirty_mesh();
+    x.set(mesh, "Owner", Value::Object(Some(only_upd_owner)));
+    let before = x.vm.space.heap.committed_writes();
+    match x.call(mesh, Some(tmpl)) {
+        Err(VmError::Script { message, .. }) => assert_eq!(message, NO_POST_INIT_EVENT),
+        other => panic!("expected NO_POST_INIT_EVENT write-free, got {other:?}"),
+    }
+    assert_eq!(x.vm.space.heap.committed_writes(), before, "missing PostInitAnimTree must refuse write-free");
+    assert_eq!(x.get(mesh, "bAnimTreeInitialised"), Value::Bool(true));
+
+    // 2. Malformed non-object ParentNodes entry in a state-2 pooled AnimNodeSequence must fail write-free.
+    let mesh2 = x.dirty_mesh();
+    let seq = x.obj("Engine.AnimNodeSequence");
+    x.set(seq, "SkelComponent", Value::Object(Some(mesh2)));
+    let seq_cls = x.vm.space.heap.get(seq).unwrap().class;
+    let p_parents = x.vm.space.prop(seq_cls, "ParentNodes").unwrap();
+    *x.vm.space.slot_mut(seq, ow_object::ids::PropAddr::scalar(p_parents)).unwrap() =
+        Value::array(vec![Value::Int(42)]);
+    x.vm.service::<ComponentRegistry>()
+        .unwrap()
+        .borrow_mut()
+        .entries
+        .push(PooledSequenceEntry { node: seq, state: 2 });
+    let before2 = x.vm.space.heap.committed_writes();
+    match x.call(mesh2, None) {
+        Err(VmError::Script { .. }) => {}
+        other => panic!("expected VmError::Script on malformed ParentNodes entry, got {other:?}"),
+    }
+    assert_eq!(x.vm.space.heap.committed_writes(), before2, "malformed ParentNodes must refuse write-free");
 }
