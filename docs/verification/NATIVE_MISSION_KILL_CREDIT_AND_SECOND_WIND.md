@@ -219,8 +219,8 @@ with a non-`None` `Mission` (and does not exit early on the non-plot-critical / 
 - It looks up the mission's tracker record. If the record exists, `bHeardKickoff` is false, and the mission's status
   is neither `NotStarted` (0) nor `Failed` (5):
   - If **`Mission.bPlotCritical` is true**, **or** `PendingMissionKickoff.Mission` is currently `None`: it writes
-    `PendingMissionKickoff.Mission := Mission`, `PendingMissionKickoff.PlayerThatAcceptedMission := ActivatingPlayer`,
-    and `PendingMissionKickoff.bFromActivation := bFromActivation`.
+    `Mission`, `ActivatingPlayer`, and `bFromActivation` into `PendingMissionKickoff`'s `Mission`,
+    `PlayerThatAcceptedMission`, and `bFromActivation` fields.
   - If `Mission.bPlotCritical` is false and `PendingMissionKickoff.Mission` is already non-`None`: it leaves
     `PendingMissionKickoff` unchanged.
 - Thus a plot-critical mission **always overwrites** an existing pending kickoff record, whereas a side mission only
@@ -381,11 +381,11 @@ Virtual pair on `WillowPawn`, overridden on `WillowPlayerPawn` and `WillowAIPawn
   - `GetRevivePct`: casts `PlayerReplicationInfo` to `WillowPlayerReplicationInfo`; returns its `RevivePct` float if
     valid, else `0.0`.
   - `SetRevivePct(Pct)`: casts `PlayerReplicationInfo` to `WillowPlayerReplicationInfo`; if `None`, does nothing.
-    Otherwise, before writing `PRI.RevivePct := Pct`, checks the injured dialog-threshold helper: if a dialog event
-    and threshold float are configured, the old `PRI.RevivePct` is strictly less than the threshold, and `Pct` is at
+    Otherwise, before writing `Pct` to `PRI.RevivePct`, checks the injured dialog-threshold helper: if a dialog event
+    and threshold float are configured, the existing `PRI.RevivePct` is strictly less than the threshold, `Pct` is at
     or above the threshold, and this is authority with a valid dialog manager, it triggers that revive-progress dialog
     event with `(Reviver, Self)` (presentation/dialog only; never fires when `Pct` is `-1.0` on Second Wind exit or
-    when `Pct` decreases). Then writes `PRI.RevivePct := Pct`.
+    when `Pct` decreases). Then writes `Pct` to `PRI.RevivePct`.
 - **`WillowAIPawn`:** `SetRevivePct(Pct)` writes `Pct` directly to `WillowAIPawn.RevivePct` (`UNVERIFIED` (fitted):
   `class_layout.py` did not resolve this field; matched by property type and the getter/setter pair); `GetRevivePct`
   returns that field.
@@ -396,28 +396,30 @@ Called by `WillowGameInfo.Killed` with `ISA_KilledEnemy` (2) whenever a player k
 Second Wind kill), driving Maya's Kill-skill activation (e.g. Wreck, Kinetic Reflection, Ward/Inertia, Sweet Release
 allies, etc.):
 
-- **Action filter:** only `ISA_KilledEnemy` (byte 2) does work; every other `EInstinctSkillActions` value returns
+- **Action filter:** only `ISA_KilledEnemy` (value 2) performs work; every other `EInstinctSkillActions` value returns
   immediately with no writes.
 - **Reads:** `KillSkillTimeRemaining` (`UNVERIFIED` (fitted)), `DurationOfLastKillSkillActivation` (`UNVERIFIED`
   (fitted)), `KillSkillDurationMultiplier` (`UNVERIFIED` (fitted)), `PlayerSkillTree` (`UNVERIFIED` (fitted)),
-  `WorldInfo.Game.EffectiveNumPlayers` (fallback 1), and `GlobalsDefinition.KillSkillDurationsPerPlayers`.
-- **Does (when `Action == ISA_KilledEnemy`):**
-  1. Saves `old_remaining = KillSkillTimeRemaining`.
-  2. Resolves `EffectiveNumPlayers` (1 if no world or game info) and `GlobalsDefinition` (if globals exist).
-  3. Checks whether `PlayerSkillTree` is non-`None` and its skill-type presence query reports any active/learned skill
-     of type 3 (Kill skill):
-     - **If no Kill skill is present:** sets `KillSkillTimeRemaining := 0.0`. If `old_remaining > 0.0`, calls script
-       `WillowPlayerController.UpdateKillSkills(false)` (which deactivates every Kill-type skill and hides the kill
-       skill HUD display).
-     - **If at least one Kill skill is present:** reads `base_duration` from
-       `GlobalsDefinition.KillSkillDurationsPerPlayers[EffectiveNumPlayers - 1]` (or `0.0` if globals are absent or
-       `EffectiveNumPlayers - 1` is out of range) and computes `new_duration = base_duration *
-       KillSkillDurationMultiplier`. Sets `KillSkillTimeRemaining := new_duration`. If `old_remaining <= 0.0` (kill
-       skills were not already running), also sets `DurationOfLastKillSkillActivation := new_duration`, calls script
-       `WillowPlayerController.UpdateKillSkills(true)` (which activates every learned Kill-type skill and returns a
-       bool indicating whether any skill activated), and if `UpdateKillSkills(true)` returns false, marks `bNetDirty`
-       true and resets `KillSkillTimeRemaining := 0.0` before returning.
-  4. Marks `Actor.bNetDirty := true`.
+  `WorldInfo.Game.EffectiveNumPlayers` (defaulting to `1` if `WorldInfo` or `WorldInfo.Game` is absent), and
+  `GlobalsDefinition.KillSkillDurationsPerPlayers`.
+- **Duration formula (when a Kill skill is present):** selects
+  `GlobalsDefinition.KillSkillDurationsPerPlayers[EffectiveNumPlayers - 1]` (or `0.0` when `GlobalsDefinition` is
+  absent or `EffectiveNumPlayers - 1` is outside the array) and multiplies it by `KillSkillDurationMultiplier`.
+- **Observable cases when `Action` is `ISA_KilledEnemy` (2):**
+  - **No Kill skill present:** when `PlayerSkillTree` is absent or its skill-type presence query reports no
+    learned/active Kill-type skill (skill type 3), clears `KillSkillTimeRemaining` to `0.0`. If `KillSkillTimeRemaining`
+    was strictly positive before this call, invokes script `WillowPlayerController.UpdateKillSkills(false)` (which
+    deactivates every Kill-type skill and hides the kill-skill HUD display). Marks `Actor.bNetDirty` true.
+  - **First activation (Kill skill present, not already running):** when at least one Kill-type skill is present and
+    `KillSkillTimeRemaining` was zero or negative before this call, writes the computed duration to both
+    `KillSkillTimeRemaining` and `DurationOfLastKillSkillActivation`, then invokes script
+    `WillowPlayerController.UpdateKillSkills(true)` (which activates every learned Kill-type skill and returns whether
+    any skill activated). If `UpdateKillSkills(true)` returns false, resets `KillSkillTimeRemaining` back to `0.0` and
+    marks `Actor.bNetDirty` true before returning; otherwise marks `Actor.bNetDirty` true.
+  - **Refresh (Kill skill present, already running):** when at least one Kill-type skill is present and
+    `KillSkillTimeRemaining` was already strictly positive before this call, writes the computed duration to
+    `KillSkillTimeRemaining` without overwriting `DurationOfLastKillSkillActivation` and without calling
+    `UpdateKillSkills(true)` again, and marks `Actor.bNetDirty` true.
 
 #### 3.2.4 `WillowPlayerStats.IncrementPlayerSecondWindStat(DamageTypeClass, DamageTypeDef, DamageCauser)`
 
@@ -469,8 +471,13 @@ raise `VmError::Script` runs in a **write-free preflight** before any mutation i
      and progress before committing the normal `Active` writes.
 2. **`MissionTracker.SetActiveMission` pending kickoff overwrite:**
    - **Preflight:** tracker resident; `Mission` declaring `bPlotCritical` (bool), else `VmError::Script`.
-   - **Rule:** write `PendingMissionKickoff` when `Mission.bPlotCritical` is true OR `PendingMissionKickoff.Mission` is
-     `None`; leave it unchanged when `!bPlotCritical` and a kickoff is already pending.
+   - **Rule:** apply the pending-kickoff rule **only after** all existing `SetActiveMission` guards from section 2.4.2
+     and `origin/main` pass — authority (`Role == ROLE_Authority`), non-`None` `Mission`, the non-plot-critical /
+     non-activation player-level early-exit gate, an existing tracker record for `Mission`, mission status neither
+     `NotStarted` (0) nor `Failed` (5), and `bHeardKickoff` false. Only when all of those hold: write
+     `PendingMissionKickoff` if `Mission.bPlotCritical` is true or `PendingMissionKickoff.Mission` is `None`, and leave
+     it unchanged if `Mission.bPlotCritical` is false and a kickoff is already pending. If any guard fails (including a
+     `bPlotCritical` mission with `bHeardKickoff` already true), leave `PendingMissionKickoff` untouched.
 3. **`MissionTracker.GetObjectivesProgress` with reset flag:**
    - **Preflight:** tracker and `Mission` resident; `ObjectivesProgress` out-array writable via `check_out`; every
      active objective resident and declaring `bAllOrNothing`, `bRememberItemsWithinObjective`, and `ObjectiveCount`,
@@ -479,12 +486,15 @@ raise `VmError::Script` runs in a **write-free preflight** before any mutation i
      `bRememberItemsWithinObjective` is true; zero each incomplete active `bAllOrNothing` objective's slot in the output
      array.
 4. **`MissionObjectiveDefinition.TranslateObjectiveCount` and `ShouldGrantAlternateReward`:**
-   - **Preflight:** receiver and `InitialObjectiveSet` chain resident (refuse cyclic `NextSet` chains cleanly);
-     `ObjectivesProgress` an array of ints, else `VmError::Script`.
+   - **Preflight:** receiver resident and `ObjectivesProgress` an array of ints, else `VmError::Script`. When
+     `InitialObjectiveSet` is `None`, `ShouldGrantAlternateReward` returns `false` immediately **before** any `NextSet`
+     chain validation; when `InitialObjectiveSet` is non-`None`, validate that the `InitialObjectiveSet` -> `NextSet`
+     chain is resident and acyclic (refusing cyclic `NextSet` chains cleanly).
    - **Rule:** `TranslateObjectiveCount` returns popcount when `bRememberItemsWithinObjective` is true, else identity.
-     `ShouldGrantAlternateReward` follows `NextSet` to the final set and returns true if any final-set objective's
-     progress is below `TranslateObjectiveCount(ObjectiveCount)` (returning false on missing `ObjectiveDefs` entry or
-     index past array end).
+     `ShouldGrantAlternateReward` returns `false` immediately if `InitialObjectiveSet` is `None`; otherwise follows
+     `NextSet` to the final set and returns true if any final-set objective's progress is strictly below
+     `TranslateObjectiveCount(ObjectiveCount)` (returning false on missing `ObjectiveDefs` entry or index past array
+     end).
 5. **`MissionTracker.NotifyPawnDied` stat-keyed objectives and `KillRestrictions`:**
    - **Preflight:** dead pawn resident; if any matching objective has `bUseKillRestrictions` set, validate
      `KillRestrictions` struct fields before enqueueing.
@@ -497,21 +507,23 @@ raise `VmError::Script` runs in a **write-free preflight** before any mutation i
 6. **`Actor.SetCanTarget(bool)`:**
    - **Preflight:** receiver resident `Actor` declaring `bCanTarget` (bool); arg 0 bool; dry-run write via
      `Heap::check_write_in`, else `VmError::Script`.
-   - **Commit:** write `bCanTarget := arg0`.
+   - **Commit:** write arg 0 to `bCanTarget`.
 7. **`WillowPawn.SetRevivePct(float)` and `GetRevivePct()`:**
    - **Preflight:** receiver resident; arg 0 finite float (`SetRevivePct`); for `WillowPlayerPawn`, if `PRI` is a
-     resident `WillowPlayerReplicationInfo`, declare `RevivePct` (float) and dry-run write; for `WillowAIPawn`, declare
-     `RevivePct` (float) and dry-run write.
+     resident `WillowPlayerReplicationInfo`, declare `RevivePct` (float), dry-run write, and check whether an authority
+     upward dialog-threshold crossing would trigger dialog (if so and headless presentation is disabled, refuse with
+     typed `NotPorted` **before** writing `PRI.RevivePct`); for `WillowAIPawn`, declare `RevivePct` (float) and
+     dry-run write.
    - **Commit:** base `WillowPawn` returns `0.0` / no-op; `WillowAIPawn` reads/writes `RevivePct`; `WillowPlayerPawn`
-     reads/writes `PRI.RevivePct` (on the upward threshold-crossing dialog branch, follow Ruling 1 below).
+     reads/writes `PRI.RevivePct` (following Ruling 1 below on the authority upward dialog-threshold crossing branch).
 8. **`WillowPlayerController.NotifyInstinctSkillAction(Action)`:**
    - **Preflight:** receiver resident `WillowPlayerController`; first argument a byte; declare `KillSkillTimeRemaining`,
      `DurationOfLastKillSkillActivation`, `KillSkillDurationMultiplier` (floats), `PlayerSkillTree` (object), and
-     `bNetDirty` (bool), else `VmError::Script`. If `Action != 2` (`ISA_KilledEnemy`), return immediately with no
+     `bNetDirty` (bool), else `VmError::Script`. If `Action` is not `2` (`ISA_KilledEnemy`), return immediately with no
      writes.
    - **Commit:** evaluate `PlayerSkillTree`'s Kill-skill presence, update `KillSkillTimeRemaining` (and
      `DurationOfLastKillSkillActivation` on fresh activation), invoke script `UpdateKillSkills(true/false)` (rolling
-     back `KillSkillTimeRemaining` to `0.0` if `UpdateKillSkills(true)` returns false), and set `bNetDirty := true`.
+     back `KillSkillTimeRemaining` to `0.0` if `UpdateKillSkills(true)` returns false), and set `bNetDirty` true.
 
 ### 4.2 Presentation and telemetry hooks (settled rulings 1 and 2, extending `2026-12-04-05`)
 
@@ -527,9 +539,12 @@ Approved 2026-12-04 (decision `2026-12-04-29`, section 6; `ParityMode::Off` only
     enabled (typed `NotPorted` when disabled).
   - `WillowPlayerPawn.UpdateInjuredOverrideAnimNode()`: preflight receiver and `Mesh`; if `Mesh` is `None`, clean
     no-op; if non-`None`, log and no-op when headless presentation is enabled (typed `NotPorted` when disabled).
-  - `WillowPlayerPawn.SetRevivePct(float)` authority dialog-threshold branch: always commit `PRI.RevivePct := Pct`;
-    only when an upward threshold crossing would trigger dialog, log and skip the dialog call when headless
-    presentation is enabled (typed `NotPorted` when disabled).
+  - `WillowPlayerPawn.SetRevivePct(float)` authority dialog-threshold branch: when no upward dialog-threshold crossing
+    occurs (including `-1.0` on Second Wind exit or any downward/non-crossing update), commit `PRI.RevivePct` directly.
+    When an upward threshold crossing would trigger dialog, check headless presentation **before** writing
+    `PRI.RevivePct`: if headless presentation is disabled, refuse write-free with typed `NotPorted` so the previous
+    `PRI.RevivePct` value survives unchanged; if headless presentation is enabled, log and skip the dialog call, then
+    commit `PRI.RevivePct`.
   - `LocalPlayer.ClearPostProcessSettingsOverride`: when `LocalPlayer` is `None` (headless controller with no
     `LocalPlayer`), script never calls it; whenever a `LocalPlayer` is present, it stays typed `NotRead` with no
     stand-in (Ruling 1, section 6).
@@ -546,16 +561,21 @@ Approved 2026-12-04 (decision `2026-12-04-29`, section 6; `ParityMode::Off` only
 1. **`CanStartMission` and repeatable restart:** `Complete` mission with `bRepeatable == false` returns `false` and
    `SetMissionStatus(Active)` is ignored; with `bRepeatable == true` (dependencies met, unblocked), `CanStartMission`
    returns `true` and `SetMissionStatus(Active)` clears old sets/progress and activates `InitialObjectiveSet`.
-2. **`SetActiveMission` pending kickoff:** non-plot-critical mission fills empty `PendingMissionKickoff`, does NOT
-   overwrite an already pending kickoff; `bPlotCritical` mission DOES overwrite an already pending kickoff with its
-   own mission, player, and `bFromActivation` flag.
+2. **`SetActiveMission` pending kickoff:** non-plot-critical mission (passing authority, record, status,
+   `bHeardKickoff == false`, and early-exit guards) fills empty `PendingMissionKickoff` and does NOT overwrite an
+   already pending kickoff; a `bPlotCritical` mission passing those guards DOES overwrite an already pending kickoff
+   with its own mission, player, and `bFromActivation` flag; a `bPlotCritical` mission whose `bHeardKickoff` is already
+   true (or failing the authority/record/status/early-exit guards) leaves the existing pending kickoff record intact.
 3. **`GetObjectivesProgress` with `bAllOrNothing`:** incomplete active `bAllOrNothing` objective with progress 2 of 3
    reports `2` when flag is false and `0` when flag is true; complete `bAllOrNothing` objective (3 of 3) reports `3`
    with flag true; bitmask `bRememberItemsWithinObjective` objective with mask `0b101` (2 bits) and `ObjectiveCount` 2
    counts as complete.
-4. **`ShouldGrantAlternateReward`:** final set with all objectives at `ObjectiveCount` returns `false`; any final-set
-   objective strictly below `ObjectiveCount` returns `true`; missing `InitialObjectiveSet` or out-of-range progress
-   returns `false`.
+4. **`ShouldGrantAlternateReward`:** final set with all objectives meeting or exceeding
+   `TranslateObjectiveCount(ObjectiveCount)` returns `false`; any final-set objective strictly below
+   `TranslateObjectiveCount(ObjectiveCount)` returns `true`; a bitmask (`bRememberItemsWithinObjective` true) objective
+   with raw `ObjectiveCount = 5` (`0b101`, `TranslateObjectiveCount(5) = 2`) returns `false` when progress is `2`
+   (below raw `5` but meeting popcount `2`) and returns `true` when progress is `1`; missing `InitialObjectiveSet`
+   returns `false` before chain validation; out-of-range progress index returns `false`.
 5. **`NotifyPawnDied` stat multimap and `KillRestrictions`:**
    - Activating a set with `StatId = 'STAT_TEST'` registers it; killing a pawn whose `CharacterClass.KilledStatID` or
      `Allegiance.AllegianceKilledStat` matches enqueues an update; advancing or completing the set unregisters it so
@@ -567,8 +587,10 @@ Approved 2026-12-04 (decision `2026-12-04-29`, section 6; `ParityMode::Off` only
 6. **`Actor.SetCanTarget`:** toggles `Actor.bCanTarget` true and false with zero other mutations; mistyped receiver
    fails write-free with `VmError::Script`.
 7. **`SetRevivePct` / `GetRevivePct`:** base `WillowPawn` returns `0.0` / no-op; `WillowPlayerPawn` reads/writes
-   `PRI.RevivePct` (`-1.0` on Second Wind exit never triggers the upward dialog threshold); `WillowAIPawn` reads/writes
-   its own `RevivePct`.
+   `PRI.RevivePct` (`-1.0` on Second Wind exit never triggers the upward dialog threshold); on an authority upward
+   dialog-threshold crossing with headless presentation disabled, `SetRevivePct` refuses write-free with typed
+   `NotPorted` and the previous `PRI.RevivePct` value survives unchanged (while with headless presentation enabled it
+   logs the dialog skip and commits the new `PRI.RevivePct`); `WillowAIPawn` reads/writes its own `RevivePct`.
 8. **`NotifyInstinctSkillAction`:** action `!= 2` is a write-free no-op; action `2` with no Kill skills zeroes
    `KillSkillTimeRemaining` and calls `UpdateKillSkills(false)` only when previously positive; action `2` with a Kill
    skill computes `KillSkillDurationsPerPlayers[EffectiveNumPlayers - 1] * KillSkillDurationMultiplier`, activates via
@@ -622,7 +644,9 @@ No live game session was run. The following `bl-sdk` observations (the RTSE way,
      `WillowHUDGFxMovie.DisplaySecondWind`, `WillowHUDGFxMovie.DisplayGenericRevive`,
      `WillowPawn.SetInstanceDataOwnerVisibility` (when `PrimitiveComponent` entries exist),
      `WillowPlayerPawn.UpdateInjuredOverrideAnimNode` (when `Mesh` is non-`None`), and the upward-crossing dialog
-     trigger inside `WillowPlayerPawn.SetRevivePct` (while always committing the `PRI.RevivePct` write); keep
+     trigger inside `WillowPlayerPawn.SetRevivePct` (committing `PRI.RevivePct` when headless presentation is enabled or
+     no dialog crossing occurs, and refusing write-free with typed `NotPorted` before writing `PRI.RevivePct` on a
+     dialog-triggering crossing when headless presentation is disabled); keep
      `LocalPlayer.ClearPostProcessSettingsOverride` as typed `NotRead` whenever a `LocalPlayer` is present.
    - **Ruling 2 (Second Wind & mission-reward telemetry stand-ins):** approve explicit headless Off telemetry
      stand-ins for `WillowPlayerStats.IncrementPlayerSecondWindStat` and the `WillowLeviathanService` item-spawned

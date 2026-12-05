@@ -67,8 +67,10 @@ Recorded in
    stand-ins (logged as harness inputs, `Reference` unchanged, `UNVERIFIED`) for `WillowHUDGFxMovie.DisplaySecondWind`,
    `WillowHUDGFxMovie.DisplayGenericRevive`, `WillowPawn.SetInstanceDataOwnerVisibility`,
    `WillowPlayerPawn.UpdateInjuredOverrideAnimNode`, and the authority revive-threshold dialog trigger inside
-   `WillowPlayerPawn.SetRevivePct` (always keeping the `PRI.RevivePct` write); keep
-   `LocalPlayer.ClearPostProcessSettingsOverride` as typed `NotRead` when a `LocalPlayer` is present.
+   `WillowPlayerPawn.SetRevivePct` (committing `PRI.RevivePct` when headless presentation is enabled or no dialog
+   crossing occurs, and refusing write-free with typed `NotPorted` before writing `PRI.RevivePct` on a dialog-triggering
+   crossing when headless presentation is disabled); keep `LocalPlayer.ClearPostProcessSettingsOverride` as typed
+   `NotRead` when a `LocalPlayer` is present.
 2. **Ruling 2 (Second Wind and mission-reward telemetry stand-ins under `2026-12-04-05`):** approve explicit headless
    Off telemetry stand-ins (logged as harness inputs, `Reference` unchanged, `UNVERIFIED`) for
    `WillowPlayerStats.IncrementPlayerSecondWindStat` and the `WillowLeviathanService` item-spawned telemetry call in
@@ -87,3 +89,13 @@ Recorded in
   `MED-2`); updated Verification above for final `-29` (`MED-3`); polished clean-room phrasing (`LOW-4`); stated
   explicitly in §2.5 that `ShouldGrantAlternateReward` returns `false` when `InitialObjectiveSet` is `None` (`LOW-6`);
   and picked one clear `UNVERIFIED` Off rule for `bMissionWeapon` Case C matching §2.3 (`LOW-7`).
+- **Review r2 (#851):** Fixed `WillowPlayerPawn.SetRevivePct` in §4.1/§4.2/§4.3 to refuse write-free with typed
+  `NotPorted` before writing `PRI.RevivePct` on an authority dialog-triggering crossing with headless presentation
+  disabled, plus a test asserting the previous value survives; restored all existing `SetActiveMission` guards
+  (authority, record, status, `bHeardKickoff`, early-exit gate) in §4.1 item 2 before the `bPlotCritical` overwrite
+  rule, plus an already-heard plot-mission test; fixed `ShouldGrantAlternateReward` in §4.1/§4.3 to return `false` for
+  missing `InitialObjectiveSet` before chain validation, compare against `TranslateObjectiveCount(ObjectiveCount)`, and
+  added a bitmask test distinguishing raw count from popcount; rewrote `NotifyInstinctSkillAction` (§3.2.3) as
+  behavioral prose organized by observable cases (no Kill skill, first activation, refresh) without assignment pseudocode;
+  and updated `NATIVE_COMBAT_GROUNDWORK.md` §4.3 and its open-items line to cross-link §2.3 and call out Case C's direct
+  firing-mode match.
