@@ -9,9 +9,10 @@
 //!
 //! **Explicit Off headless settings (hub ruling 2026-12-04, decision `2026-12-04-05`):**
 //! - [`HeadlessPresentation`] ([`enable_headless_presentation`]): enables logged presentation stand-ins in `Off` for
-//!   `WillowPawn.StopSounds`, `WillowPlayerPawn.MarkDLEsForUpdate`, and `Actor.SetHidden`'s component refresh (retaining
-//!   `SetHidden`'s `bHidden`/`bNetDirty` writes). Default off; without it each refuses with typed `NotPorted` before
-//!   writing.
+//!   `WillowPawn.StopSounds`, `WillowPlayerPawn.MarkDLEsForUpdate`, `Actor.SetHidden`'s component refresh (retaining
+//!   `SetHidden`'s `bHidden`/`bNetDirty` writes), and `WillowPawn.RefreshPawnGearLikenessComponents`'s 3D holstered
+//!   gear likeness mesh refresh (Hub ruling L14-R6 extending `2026-12-04-05`, retaining the counter zeroes). Default
+//!   off; without it each refuses with typed `NotPorted` / `NotRead` before writing.
 //! - [`HeadlessNoGeometryTeleport`] ([`enable_headless_no_geometry_teleport`]): enables logged no-geometry collision
 //!   teleport stand-ins in `Off` for `WillowPlayerController.NoFailSetPawnLocation`, `Actor.SetRotation`, and
 //!   `Actor.SetLocation` (approved Hub ruling L14-R3 Option A, decision `2026-12-05-11` extending `2026-12-04-05`) ONLY
@@ -75,6 +76,9 @@ pub const NO_FAIL_TELEPORT_HEADLESS_LINE: &str = "harness input: WillowPlayerCon
      collision touch update (no collision geometry held; headless teleport stand-in, hub ruling 2026-12-04-05; UNVERIFIED)";
 pub const SET_ROTATION_HEADLESS_LINE: &str = "harness input: Actor.SetRotation skipped collision touch update (no \
      collision geometry held; headless teleport stand-in, hub ruling 2026-12-04-05; UNVERIFIED)";
+pub const REFRESH_GEAR_LIKENESS_HEADLESS_LINE: &str = "harness input: WillowPawn.RefreshPawnGearLikenessComponents \
+     skipped holstered gear likeness mesh refresh (headless presentation stand-in, hub ruling L14-R6 extending \
+     2026-12-04-05; UNVERIFIED)";
 
 /// Number of zeroed `OngoingEffectInfo` structs `ClearAllStatusEffects` refills `OngoingEffects` with (§5.1).
 pub const ONGOING_EFFECT_SLOTS: usize = 7;
@@ -1337,7 +1341,8 @@ fn refresh_pawn_gear_likeness(c: &mut NativeCall<'_>) -> Result<Value, VmError> 
     let slots_empty = holstered_slots_all_empty(c.vm, me, "HolsteredWeaponSlots", WHAT)?;
     let display_empty = holstered_slots_all_empty(c.vm, me, "HolsteredWeaponDisplaySlots", WHAT)?;
 
-    if inv_mgr.is_some() || mesh.is_some() || !slots_empty || !display_empty {
+    let has_active = inv_mgr.is_some() || mesh.is_some() || !slots_empty || !display_empty;
+    if has_active && !headless_presentation(c.vm) {
         return Err(NotYet::not_read(
             "WillowPawn.RefreshPawnGearLikenessComponents: active inventory or likeness meshes",
             RECORD,
@@ -1347,6 +1352,9 @@ fn refresh_pawn_gear_likeness(c: &mut NativeCall<'_>) -> Result<Value, VmError> 
 
     check_write(c.vm, me, p_used, &Value::Byte(0), WHAT)?;
     check_write(c.vm, me, p_count, &Value::Byte(0), WHAT)?;
+    if has_active {
+        c.vm.log.push(REFRESH_GEAR_LIKENESS_HEADLESS_LINE.to_string());
+    }
     c.vm.space.write(me, PropAddr::scalar(p_used), Value::Byte(0))?;
     c.vm.space.write(me, PropAddr::scalar(p_count), Value::Byte(0))?;
     Ok(Value::None)

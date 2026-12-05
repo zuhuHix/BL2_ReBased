@@ -42,7 +42,12 @@ resolves on `main`.
     `BaseSkelComponent == None`), validating and `check_write`-dry-running the full tree before logging or committing
     any write; strict `LayerAbsent`/`NotRead` refusals remain whenever geometry is held, root `Base` is non-`None`, an
     `Attached` child is unloaded/colliding-without-headless-teleport/cyclic, or `HeadlessNoGeometryTeleport` is off.
-    Extracted `preflight_set_hidden` / `commit_set_hidden` helpers for shared write-free preflight.
+    Also implemented approved Hub ruling **L14-R6** (extending `2026-12-04-05` `HeadlessPresentation`, Off only,
+    `UNVERIFIED`): in `WillowPawn.RefreshPawnGearLikenessComponents`, active `InvManager` / `Mesh` / holstered slots
+    continue refusing write-free (`NotRead`) by default, and when `HeadlessPresentation` is enabled they commit
+    `HolsteredWeaponSlotUsed := 0` and `CurrentNumOfHolsteredWeaponSlots := 0`, skip 3D holstered gear likeness mesh
+    refresh, and log `REFRESH_GEAR_LIKENESS_HEADLESS_LINE`. Extracted `preflight_set_hidden` / `commit_set_hidden`
+    helpers for shared write-free preflight.
   - **New module `crates/ow-combat/src/l14_respawn_tail.rs` (`pub mod l14_respawn_tail;` in `lib.rs`, wired into
     `crates/ow-combat/src/go_down.rs`):** binds all 19 Link 14 tail natives in `ParityMode::Off` with write-free,
     load-free preflight and zero `audit_native_shadows()` conflicts:
@@ -88,7 +93,9 @@ resolves on `main`.
     succeeds and logs under `HeadlessNoGeometryTeleport` with no geometry and clear root `Base`, and still refuses with
     `Base != None`, held geometry, or setting off) and added recursive `Attached` move tests (#831 §3.1 steps 5–6:
     root + child + grandchild + `None` slot + `RelativeLocation` recompute/preservation, static/immovable child subtree
-    skip, and write-free refusal on unloaded child, colliding child, held geometry, and cycles).
+    skip, and write-free refusal on unloaded child, colliding child, held geometry, and cycles), plus L14-R6 coverage
+    for `RefreshPawnGearLikenessComponents` (active `InvManager`/`Mesh` refuses write-free without
+    `HeadlessPresentation`; zeroes counters and logs `REFRESH_GEAR_LIKENESS_HEADLESS_LINE` with it).
 - **Verified:** automated `cargo build --workspace` (0 warnings), `cargo test --workspace`, `tests/crate_edges_test.py`,
   `tools/decisions_index.py --check --baseline origin/main`, and `tools/leak_gate.py --range origin/main..HEAD` (0
   errors, 0 warnings); exact counts reported in the lane hand-back.

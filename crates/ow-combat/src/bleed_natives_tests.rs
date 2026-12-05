@@ -1475,7 +1475,7 @@ fn refresh_pawn_gear_likeness_zeroes_empty_counters_and_refuses_active_slots_or_
     assert_eq!(get(&mut x.vm, pawn, "HolsteredWeaponSlotUsed").unwrap(), Some(Value::Byte(0)));
     assert_eq!(get(&mut x.vm, pawn, "CurrentNumOfHolsteredWeaponSlots").unwrap(), Some(Value::Byte(0)));
 
-    // Non-None Mesh -> NotRead, counters untouched.
+    // Non-None Mesh (without HeadlessPresentation) -> NotRead, counters untouched.
     set(&mut x.vm, pawn, "HolsteredWeaponSlotUsed", Value::Byte(1)).unwrap();
     let mesh = make(&mut x.vm, x.other_component, "Mesh");
     set(&mut x.vm, pawn, "Mesh", Value::Object(Some(mesh))).unwrap();
@@ -1487,8 +1487,20 @@ fn refresh_pawn_gear_likeness_zeroes_empty_counters_and_refuses_active_slots_or_
     assert_eq!(counters(&x.vm), before);
     assert_eq!(get(&mut x.vm, pawn, "HolsteredWeaponSlotUsed").unwrap(), Some(Value::Byte(1)));
 
-    // Active holstered display slot -> NotRead, counters untouched.
+    // Non-None InvManager (without HeadlessPresentation) -> NotRead, counters untouched.
     set(&mut x.vm, pawn, "Mesh", Value::Object(None)).unwrap();
+    let inv = make(&mut x.vm, x.object, "InvMgr");
+    set(&mut x.vm, pawn, "InvManager", Value::Object(Some(inv))).unwrap();
+    let before = counters(&x.vm);
+    assert!(matches!(
+        x.vm.call(x.f_refresh_gear, Some(pawn), vec![]),
+        Err(VmError::NotYet(n)) if n.missing == Missing::NotRead
+    ));
+    assert_eq!(counters(&x.vm), before);
+    assert_eq!(get(&mut x.vm, pawn, "HolsteredWeaponSlotUsed").unwrap(), Some(Value::Byte(1)));
+
+    // Active holstered display slot (without HeadlessPresentation) -> NotRead, counters untouched.
+    set(&mut x.vm, pawn, "InvManager", Value::Object(None)).unwrap();
     let p_disp = x.vm.space.prop(x.willow_player_pawn, "HolsteredWeaponDisplaySlots").unwrap();
     let active_slot = Value::structure(x.holster_sid, vec![Value::Object(None), Value::Byte(1)]);
     x.vm.space.write(pawn, PropAddr::element(p_disp, 1), active_slot).unwrap();
@@ -1498,6 +1510,18 @@ fn refresh_pawn_gear_likeness_zeroes_empty_counters_and_refuses_active_slots_or_
         Err(VmError::NotYet(n)) if n.missing == Missing::NotRead
     ));
     assert_eq!(counters(&x.vm), before);
+
+    // Hub ruling L14-R6: with HeadlessPresentation enabled, active InvManager + Mesh + slots commit
+    // HolsteredWeaponSlotUsed := 0 and CurrentNumOfHolsteredWeaponSlots := 0 and log REFRESH_GEAR_LIKENESS_HEADLESS_LINE.
+    enable_headless_presentation(&mut x.vm).unwrap();
+    set(&mut x.vm, pawn, "InvManager", Value::Object(Some(inv))).unwrap();
+    set(&mut x.vm, pawn, "Mesh", Value::Object(Some(mesh))).unwrap();
+    set(&mut x.vm, pawn, "HolsteredWeaponSlotUsed", Value::Byte(2)).unwrap();
+    set(&mut x.vm, pawn, "CurrentNumOfHolsteredWeaponSlots", Value::Byte(3)).unwrap();
+    x.vm.call(x.f_refresh_gear, Some(pawn), vec![]).unwrap();
+    assert_eq!(get(&mut x.vm, pawn, "HolsteredWeaponSlotUsed").unwrap(), Some(Value::Byte(0)));
+    assert_eq!(get(&mut x.vm, pawn, "CurrentNumOfHolsteredWeaponSlots").unwrap(), Some(Value::Byte(0)));
+    assert!(x.vm.log.iter().any(|l| l == REFRESH_GEAR_LIKENESS_HEADLESS_LINE));
 
     // Malformed scalar HolsteredWeaponSlots / HolsteredWeaponDisplaySlots (array_dim != 3) -> VmError::Script, zero writes.
     let o = PropKind::Object { class: x.object };
