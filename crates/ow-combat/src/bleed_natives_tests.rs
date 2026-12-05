@@ -1525,38 +1525,59 @@ fn set_hidden_handles_noop_empty_components_and_headless_presentation_setting() 
     assert!(!r.vm.is_bound(r.f_set_hidden));
 }
 
-/// #831 §3 (`Actor.SetLocation`): non-colliding, LayerAbsent without collision service, blocked FindSpot -> false,
-/// held-geometry FindSpot + !bCollideActors -> true, held-geometry + bCollideActors -> NotRead, and Reference unchanged.
+/// #831 §3 (`Actor.SetLocation`, finalized `a103e7e8c`): unified `NotRead` for both `None` and `Some(NoLevel)` when
+/// headless teleport is off (non-colliding -> `SetZone`, colliding/touch-only -> `FindTouchingActors` + `SetZone`),
+/// headless no-geometry commit + log on both `None` and `Some(NoLevel)`, blocked `FindSpot` -> `false` (0 writes),
+/// held-geometry `FindSpot` pass -> write-free `NotRead` (`SetZone` / `FindTouchingActors`), and Reference unchanged.
 #[test]
 fn set_location_covers_non_colliding_blocked_find_spot_and_held_geometry_boundaries() {
-    // 1. Non-colliding actor -> commits with no collision service and no harness log.
-    let mut x = fx(ParityMode::Off);
-    let pawn = make(&mut x.vm, x.willow_player_pawn, "Pawn");
-    set(&mut x.vm, pawn, "bMovable", Value::Bool(true)).unwrap();
-    let loc1 = vec_val(x.vector_sid, 11.0, 22.0, 33.0);
-    assert_eq!(x.vm.call(x.f_set_loc, Some(pawn), vec![loc1.clone()]).unwrap().ret, Value::Bool(true));
-    assert_eq!(get(&mut x.vm, pawn, "Location").unwrap(), Some(loc1));
-    assert_eq!(get(&mut x.vm, pawn, "bJustTeleported").unwrap(), Some(Value::Bool(true)));
-    assert!(x.vm.log.is_empty());
+    // 1. No level geometry (BOTH collision_model == None and Some(NoLevel)) with HeadlessNoGeometryTeleport OFF:
+    //    - !bCollideActors -> unified NotRead ("SetZone"), 0 writes
+    //    - bCollideActors (including touch-only bNoEncroachCheck=true) -> unified NotRead ("FindTouchingActors"), 0 writes.
+    for with_no_level in [false, true] {
+        let mut x = fx(ParityMode::Off);
+        if with_no_level {
+            install_collision(&mut x.vm, Rc::new(NoLevel)).unwrap();
+        }
+        let pawn = make(&mut x.vm, x.willow_player_pawn, "Pawn");
+        set(&mut x.vm, pawn, "bMovable", Value::Bool(true)).unwrap();
+        let loc1 = vec_val(x.vector_sid, 11.0, 22.0, 33.0);
+        let before = counters(&x.vm);
+        assert!(matches!(
+            x.vm.call(x.f_set_loc, Some(pawn), vec![loc1.clone()]),
+            Err(VmError::NotYet(n)) if n.missing == Missing::NotRead && n.what.contains("SetZone (physics zone update)")
+        ));
+        assert_eq!(counters(&x.vm), before);
 
-    // 2. Colliding actor with no collision service and HeadlessNoGeometryTeleport OFF -> LayerAbsent, 0 writes.
-    set(&mut x.vm, pawn, "bCollideWorld", Value::Bool(true)).unwrap();
-    set(&mut x.vm, pawn, "bCollideActors", Value::Bool(true)).unwrap();
-    let loc2 = vec_val(x.vector_sid, 44.0, 55.0, 66.0);
-    let before = counters(&x.vm);
-    assert!(matches!(
-        x.vm.call(x.f_set_loc, Some(pawn), vec![loc2.clone()]),
-        Err(VmError::NotYet(n)) if matches!(n.missing, Missing::LayerAbsent(_))
-    ));
-    assert_eq!(counters(&x.vm), before);
+        // Touch-only actor (bCollideActors=true, bNoEncroachCheck=true, bCollideWorld=false).
+        set(&mut x.vm, pawn, "bCollideActors", Value::Bool(true)).unwrap();
+        set(&mut x.vm, pawn, "bNoEncroachCheck", Value::Bool(true)).unwrap();
+        let before = counters(&x.vm);
+        assert!(matches!(
+            x.vm.call(x.f_set_loc, Some(pawn), vec![loc1.clone()]),
+            Err(VmError::NotYet(n)) if n.missing == Missing::NotRead && n.what.contains("FindTouchingActors overlap query and SetZone")
+        ));
+        assert_eq!(counters(&x.vm), before);
 
-    // 3. HeadlessNoGeometryTeleport ON + NO SpawnCollision service -> commits and logs SET_LOCATION_HEADLESS_LINE.
-    enable_headless_no_geometry_teleport(&mut x.vm).unwrap();
-    assert_eq!(x.vm.call(x.f_set_loc, Some(pawn), vec![loc2.clone()]).unwrap().ret, Value::Bool(true));
-    assert_eq!(get(&mut x.vm, pawn, "Location").unwrap(), Some(loc2));
-    assert!(x.vm.log.iter().any(|l| l == SET_LOCATION_HEADLESS_LINE));
+        // Colliding actor (bCollideWorld=true, bCollideActors=true, bNoEncroachCheck=false) -> same NotRead (not LayerAbsent).
+        set(&mut x.vm, pawn, "bCollideWorld", Value::Bool(true)).unwrap();
+        set(&mut x.vm, pawn, "bNoEncroachCheck", Value::Bool(false)).unwrap();
+        let before = counters(&x.vm);
+        assert!(matches!(
+            x.vm.call(x.f_set_loc, Some(pawn), vec![loc1.clone()]),
+            Err(VmError::NotYet(n)) if n.missing == Missing::NotRead && n.what.contains("FindTouchingActors overlap query and SetZone")
+        ));
+        assert_eq!(counters(&x.vm), before);
 
-    // 4. Blocked world geometry -> FindSpot fails, returns false with 0 writes even when HeadlessNoGeometryTeleport ON!
+        // HeadlessNoGeometryTeleport ON -> commits Location + bJustTeleported and logs SET_LOCATION_HEADLESS_LINE.
+        enable_headless_no_geometry_teleport(&mut x.vm).unwrap();
+        assert_eq!(x.vm.call(x.f_set_loc, Some(pawn), vec![loc1.clone()]).unwrap().ret, Value::Bool(true));
+        assert_eq!(get(&mut x.vm, pawn, "Location").unwrap(), Some(loc1));
+        assert_eq!(get(&mut x.vm, pawn, "bJustTeleported").unwrap(), Some(Value::Bool(true)));
+        assert!(x.vm.log.iter().any(|l| l == SET_LOCATION_HEADLESS_LINE));
+    }
+
+    // 2. Blocked world geometry -> FindSpot fails, returns false with 0 writes even when HeadlessNoGeometryTeleport ON!
     let mut b = fx(ParityMode::Off);
     b.vm.add_service(Actors::new(b.actor)).unwrap();
     install_collision(&mut b.vm, Rc::new(BlockedGeometry)).unwrap();
@@ -1574,7 +1595,10 @@ fn set_location_covers_non_colliding_blocked_find_spot_and_held_geometry_boundar
     assert_eq!(b.vm.call(b.f_set_loc, Some(bpawn), vec![bloc]).unwrap().ret, Value::Bool(false));
     assert_eq!(counters(&b.vm), before);
 
-    // 5. Held clear geometry + bCollideWorld + bCollideActors -> NotRead, 0 writes; with !bCollideActors -> true!
+    // 3. Held clear geometry (WithGeometry, holds_no_geometry == false): HeadlessNoGeometryTeleport never applies!
+    //    - bCollideActors=true (colliding or touch-only) -> NotRead(FindTouchingActors), 0 writes
+    //    - world-only (bCollideWorld=true, bCollideActors=false) passing FindSpot -> NotRead(SetZone), 0 writes
+    //    - non-colliding (!bCollideWorld, !bCollideActors) -> NotRead(SetZone), 0 writes.
     let mut c = fx(ParityMode::Off);
     c.vm.add_service(Actors::new(c.actor)).unwrap();
     install_collision(&mut c.vm, Rc::new(WithGeometry)).unwrap();
@@ -1591,14 +1615,27 @@ fn set_location_covers_non_colliding_blocked_find_spot_and_held_geometry_boundar
     let before = counters(&c.vm);
     assert!(matches!(
         c.vm.call(c.f_set_loc, Some(cpawn), vec![cloc.clone()]),
-        Err(VmError::NotYet(n)) if n.missing == Missing::NotRead
+        Err(VmError::NotYet(n)) if n.missing == Missing::NotRead && n.what.contains("FindTouchingActors overlap query and SetZone")
     ));
     assert_eq!(counters(&c.vm), before);
-    set(&mut c.vm, cpawn, "bCollideActors", Value::Bool(false)).unwrap();
-    assert_eq!(c.vm.call(c.f_set_loc, Some(cpawn), vec![cloc.clone()]).unwrap().ret, Value::Bool(true));
-    assert_eq!(get(&mut c.vm, cpawn, "Location").unwrap(), Some(cloc));
 
-    // 6. Reference unchanged.
+    set(&mut c.vm, cpawn, "bCollideActors", Value::Bool(false)).unwrap();
+    let before = counters(&c.vm);
+    assert!(matches!(
+        c.vm.call(c.f_set_loc, Some(cpawn), vec![cloc.clone()]),
+        Err(VmError::NotYet(n)) if n.missing == Missing::NotRead && n.what.contains("SetZone (physics zone update)")
+    ));
+    assert_eq!(counters(&c.vm), before);
+
+    set(&mut c.vm, cpawn, "bCollideWorld", Value::Bool(false)).unwrap();
+    let before = counters(&c.vm);
+    assert!(matches!(
+        c.vm.call(c.f_set_loc, Some(cpawn), vec![cloc]),
+        Err(VmError::NotYet(n)) if n.missing == Missing::NotRead && n.what.contains("SetZone (physics zone update)")
+    ));
+    assert_eq!(counters(&c.vm), before);
+
+    // 4. Reference unchanged.
     let r = fx(ParityMode::Reference);
     assert!(!r.vm.is_bound(r.f_set_loc));
 }
@@ -1912,14 +1949,20 @@ fn clear_all_status_effects_nonempty_sounds_behaviors_skill_events_den_stats_and
 fn go_down_register_wires_set_location_play_ui_ak_event_and_clear_status_without_shadow() {
     let mut x = fx_with(ParityMode::Off, crate::go_down::register);
 
-    // 1. Actor.SetLocation on non-colliding movable actor commits through `go_down::register`.
+    // 1. Actor.SetLocation through `go_down::register`: refuses NotRead(SetZone) with headless teleport off, commits + logs when enabled.
     let a = make(&mut x.vm, x.willow_player_pawn, "ProdLocActor");
     set(&mut x.vm, a, "bMovable", Value::Bool(true)).unwrap();
     let dest = vec_val(x.vector_sid, 12.0, -4.0, 8.0);
+    assert!(matches!(
+        x.vm.call(x.f_set_loc, Some(a), vec![dest.clone()]),
+        Err(VmError::NotYet(n)) if n.missing == Missing::NotRead && n.what.contains("SetZone")
+    ));
+    enable_headless_no_geometry_teleport(&mut x.vm).unwrap();
     let r = x.vm.call(x.f_set_loc, Some(a), vec![dest.clone()]).unwrap();
     assert_eq!(r.ret, Value::Bool(true));
     assert_eq!(get(&mut x.vm, a, "Location").unwrap(), Some(dest));
     assert_eq!(get(&mut x.vm, a, "bJustTeleported").unwrap(), Some(Value::Bool(true)));
+    assert!(x.vm.log.iter().any(|l| l == SET_LOCATION_HEADLESS_LINE));
 
     // 2. PlayUIAkEvent (PC and Pawn) refuse NotPorted when HeadlessPresentation is off and log when enabled.
     let wpc = make(&mut x.vm, x.willow_player_controller, "ProdWPC");

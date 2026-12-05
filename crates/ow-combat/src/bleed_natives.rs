@@ -15,10 +15,10 @@
 //!   `ActiveEffectSounds` Wwise audio stop/fade (retaining array clearing). Default off; without it each refuses with
 //!   typed `NotPorted` before writing.
 //! - [`HeadlessNoGeometryTeleport`] ([`enable_headless_no_geometry_teleport`]): enables logged no-geometry collision
-//!   touch/spot stand-ins in `Off` for `WillowPlayerController.NoFailSetPawnLocation`, `Actor.SetRotation`, and
+//!   touch/spot/zone stand-ins in `Off` for `WillowPlayerController.NoFailSetPawnLocation`, `Actor.SetRotation`, and
 //!   `Actor.SetLocation` (when `Base` is None, `Attached` is empty, and `Touching` is empty) ONLY when no collision
 //!   geometry is installed (`collision_model` is `None` or `holds_no_geometry()`). Default off; refuses with typed
-//!   `NotRead` / `LayerAbsent` whenever geometry is held or the setting is off.
+//!   `NotRead` whenever geometry is held or the setting is off.
 //!
 //! `WillowGameInfo.ResetAI` moved to `crate::reset_ai` (lane `IMPL-RESET-AI-AND-CLEAR-DEN-STATS`,
 //! `docs/verification/NATIVE_RESET_AI_AND_SHIELD_DEPLETED.md` §2).
@@ -1211,16 +1211,16 @@ fn far_move(vm: &mut Vm, target: ObjRef, new_loc: Value, no_check: bool, what: &
     let (_, b_movable) = read_bool(vm, target, "bMovable", what)?;
     let (_, b_collide_world) = read_bool(vm, target, "bCollideWorld", what)?;
     let (_, b_collide_placing) = read_bool(vm, target, "bCollideWhenPlacing", what)?;
-    let (_, b_no_encroach) = read_bool(vm, target, "bNoEncroachCheck", what)?;
+    let (_, _b_no_encroach) = read_bool(vm, target, "bNoEncroachCheck", what)?;
     let (_, b_collide_actors) = read_bool(vm, target, "bCollideActors", what)?;
     let (p_teleported, _) = read_bool(vm, target, "bJustTeleported", what)?;
     let (p_loc, loc_sid, _) = read_struct(vm, target, "Location", what)?;
     let (_, base) = read_obj(vm, target, "Base", what)?;
     let (_, attached) = read_obj_array(vm, target, "Attached", what)?;
     let touching = if !no_check {
-        if vm.space.prop(vm.space.heap.get(target)?.class, "bCollideComplex").is_some() {
-            let _ = read_bool(vm, target, "bCollideComplex", what)?;
-        }
+        let _ = read_bool(vm, target, "bCollideComplex", what)?;
+        let _ = read_bool(vm, target, "bCollideAsEncroacher", what)?;
+        let _ = read_byte(vm, target, "Physics", what)?;
         Some(read_obj_array(vm, target, "Touching", what)?.1)
     } else {
         None
@@ -1244,58 +1244,53 @@ fn far_move(vm: &mut Vm, target: ObjRef, new_loc: Value, no_check: bool, what: &
         return Err(NotYet::not_read("Actor.SetLocation: FindTouchingActors un-touch", RECORD_SETLOC).into());
     }
 
-    let mut dest = new_loc;
+    let dest = new_loc;
     let mut log_line: Option<&'static str> = None;
 
     if !no_check {
-        let is_client = match resolve_world_info(vm, target, what)? {
-            Some(wi) => {
-                resident(vm, wi)?;
-                if vm.space.prop(vm.space.heap.get(wi)?.class, "NetMode").is_some() {
-                    net_mode_matches(vm, wi, "NM_Client", what)?
-                } else {
-                    false
-                }
-            }
-            None => false,
-        };
-        let find_spot_needed = b_collide_world || (b_collide_placing && !is_client);
-        let encroach_needed = !b_no_encroach && b_collide_actors;
-        let touch_needed = b_collide_actors;
-
-        if find_spot_needed || encroach_needed || touch_needed {
-            let model = ow_world::placement::collision_model(vm)?;
-            let holds_geometry = model.as_ref().is_some_and(|m| !m.holds_no_geometry());
-            if holds_geometry {
-                if find_spot_needed {
-                    match ow_world::placement::spot_search(vm, target, &dest)? {
-                        None => return Ok(false),
-                        Some(adjusted) => dest = adjusted,
-                    }
-                }
-                if encroach_needed || touch_needed {
-                    return Err(NotYet::not_read(
-                        "Actor.SetLocation: encroachment or collision touch update with collision geometry",
-                        RECORD_SETLOC,
-                    )
-                    .into());
-                }
-            } else if headless_no_geometry_teleport(vm)? {
+        let model = ow_world::placement::collision_model(vm)?;
+        let holds_geometry = model.as_ref().is_some_and(|m| !m.holds_no_geometry());
+        if !holds_geometry {
+            // #831 §3.2 (1): no level geometry (`None` or `Some(NoLevel)`). One shared outcome for both:
+            // under explicit HeadlessNoGeometryTeleport commit + log; otherwise refuse write-free with NotRead.
+            if headless_no_geometry_teleport(vm)? {
                 log_line = Some(SET_LOCATION_HEADLESS_LINE);
-            } else if model.is_none() && (find_spot_needed || encroach_needed) {
-                return Err(NotYet::layer_absent(
-                    "Actor.SetLocation: spot search and encroachment check",
-                    "collision (the world's collision service, a SpawnCollision)",
+            } else if b_collide_actors {
+                return Err(NotYet::not_read(
+                    "Actor.SetLocation: FindTouchingActors overlap query and SetZone",
                     RECORD_SETLOC,
                 )
                 .into());
             } else {
+                return Err(NotYet::not_read("Actor.SetLocation: SetZone (physics zone update)", RECORD_SETLOC).into());
+            }
+        } else {
+            // #831 §3.2 (2): geometry-bearing SpawnCollision (`holds_no_geometry() == false`).
+            // HeadlessNoGeometryTeleport never applies. Run FindSpot when required (blocked -> Ok(false) write-free);
+            // otherwise refuse before any write on unread FindTouchingActors / SetZone.
+            let is_client = match resolve_world_info(vm, target, what)? {
+                Some(wi) => {
+                    resident(vm, wi)?;
+                    if vm.space.prop(vm.space.heap.get(wi)?.class, "NetMode").is_some() {
+                        net_mode_matches(vm, wi, "NM_Client", what)?
+                    } else {
+                        false
+                    }
+                }
+                None => false,
+            };
+            let find_spot_needed = b_collide_world || (b_collide_placing && !is_client);
+            if find_spot_needed && ow_world::placement::spot_search(vm, target, &dest)?.is_none() {
+                return Ok(false);
+            }
+            if b_collide_actors {
                 return Err(NotYet::not_read(
-                    "Actor.SetLocation: spot search, encroachment, or collision touch update",
+                    "Actor.SetLocation: FindTouchingActors overlap query and SetZone",
                     RECORD_SETLOC,
                 )
                 .into());
             }
+            return Err(NotYet::not_read("Actor.SetLocation: SetZone (physics zone update)", RECORD_SETLOC).into());
         }
     } else if b_collide_actors {
         if headless_no_geometry_teleport(vm)? {

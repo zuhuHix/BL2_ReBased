@@ -11,22 +11,23 @@ executable or `local/analysis/`. No real-game session was run. **Every rule here
 
 - **What was decided**, in `crates/ow-combat/src/bleed_natives.rs` (with shared `DenRemovalPlan` preflight/commit in
   `crates/ow-combat/src/reset_ai.rs`, registered in `ParityMode::Off`, keep-existing):
-  - **`Actor.SetLocation`** (#831 §3 + hub ruling `2026-12-04-09`):
-    - Validates `Touching` (object array) and optional `bCollideComplex` (scalar bool) alongside existing actor flags;
-      returns `false` with zero writes for static/immovable actors after play began; refuses non-None `Base`, non-empty
-      `Attached`, or non-empty `Touching` with typed `NotRead` before any write.
-    - Non-colliding actors commit `bJustTeleported := true` and `Location := NewLocation` without requiring a collision
-      service.
-    - When collision checks apply and collision geometry IS held (`collision_model` present with
-      `!holds_no_geometry()`): runs shared `ow_world::placement::spot_search` when `bCollideWorld` or off-client
-      `bCollideWhenPlacing` (returning `false` with zero writes on a blocked spot so `ResurrectAtLocation` can fall
-      through to `NoFailSetPawnLocation`), commits when `!bCollideActors`, and refuses with typed `NotRead` when
-      `bCollideActors` requires encroachment/touch checks.
-    - When no collision geometry is held (`collision_model` is `None` or `holds_no_geometry()`): under explicit Off
-      `HeadlessNoGeometryTeleport` (and with `Base == None`, `Attached` empty, `Touching` empty), dry-runs and commits
-      `bJustTeleported := true` and `Location := NewLocation`, logs [`SET_LOCATION_HEADLESS_LINE`], and returns `true`;
-      when `HeadlessNoGeometryTeleport` is off, preserves `LayerAbsent` (when no `SpawnCollision` service is installed)
-      or `NotRead`.
+  - **`Actor.SetLocation`** (#831 §3, aligned with finalized `a103e7e8c` + hub ruling `2026-12-04-09`):
+    - Validates `Touching` (object array), `bCollideComplex` (scalar bool), `bCollideAsEncroacher` (scalar bool), and
+      `Physics` (scalar byte) alongside existing actor flags; returns `false` with zero writes for static/immovable
+      actors after play began; refuses non-None `Base`, non-empty `Attached`, or non-empty `Touching` with typed
+      `NotRead` before any write.
+    - When no level geometry is held (`collision_model` is `None` or `Some(NoLevel)` where `holds_no_geometry() ==
+      true`): under explicit Off `HeadlessNoGeometryTeleport` (and with `Base == None`, `Attached` empty, `Touching`
+      empty), dry-runs and commits `bJustTeleported := true` and `Location := NewLocation`, logs
+      [`SET_LOCATION_HEADLESS_LINE`], and returns `true`; when `HeadlessNoGeometryTeleport` is off, both `None` and
+      `Some(NoLevel)` share the exact same write-free typed `NotRead` outcome (`FindTouchingActors overlap query and
+      SetZone` when `bCollideActors` is true; `SetZone (physics zone update)` when `bCollideActors` is false).
+    - When collision geometry IS held (`collision_model` present with `!holds_no_geometry()`):
+      `HeadlessNoGeometryTeleport` never applies; runs shared `ow_world::placement::spot_search` when `bCollideWorld` or
+      off-client `bCollideWhenPlacing` (returning `false` with zero writes on a blocked spot so `ResurrectAtLocation`
+      can fall through to `NoFailSetPawnLocation`), and refuses before any write with typed `NotRead`
+      (`FindTouchingActors overlap query and SetZone` when `bCollideActors` is true; `SetZone (physics zone update)`
+      when `bCollideActors` is false).
   - **`WillowPlayerController.PlayUIAkEvent` and `WillowPlayerPawn.PlayUIAkEvent`** (#831 §5 + hub ruling
     `2026-12-04-09`):
     - `Event == None` (and on `WillowPlayerPawn`, `Controller == None` or resident non-`WillowPlayerController`) is an
