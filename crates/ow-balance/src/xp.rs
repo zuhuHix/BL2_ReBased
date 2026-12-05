@@ -88,10 +88,10 @@ impl MissionXp {
 ///
 /// plus the same term for each completed optional objective, each truncated on its own. `pct` is evaluated with the
 /// player controller as the source; `m` is [`xp_multiplier`] for quests (1.0 in the first two playthroughs below level
-/// 50, else `NotYet`). The C++ oracle refuses every playthrough but the first and any optional objective; the
-/// record reads both, so this port computes them. The edge case "objectives but no mission tracker gives 0" is the
-/// caller's (it knows whether a tracker exists). Status: verified at stage 8 (395, the Fire mission, live), the
-/// rest UNVERIFIED.
+/// 50, else `BalanceModifierDefinition` in `ParityMode::Off` and `NotYet` in `ParityMode::Reference`). The C++ oracle
+/// refuses every playthrough but the first and any optional objective; the record reads both, so this port computes
+/// them. The edge case "objectives but no mission tracker gives 0" is the caller's (it knows whether a tracker exists).
+/// Status: verified at stage 8 (395, the Fire mission, live), the rest UNVERIFIED.
 pub fn mission_xp(
     sys: &AttributeSystem,
     cx: &mut EvalCx<'_>,
@@ -294,8 +294,9 @@ impl KillCredit {
 /// 2. the level difference `d` (player against victim): equal levels or a missing level leave it; otherwise the entry
 ///    at position `min(|d|, length) - 1` of `ExpScaleByLevelDifference` multiplies by `HigherLevelEnemyExpScale`
 ///    when the victim is above the player, `LowerLevelEnemyExpScale` below (an empty table leaves it);
-/// 3. the combat multiplier [`xp_multiplier`] (1.0 in the first two playthroughs below level 50, else `NotYet`; a
-///    missing player level is `NotYet` there too, since the helper reads it);
+/// 3. the combat multiplier [`xp_multiplier`] (1.0 in the first two playthroughs below level 50, else
+///    `BalanceModifierDefinition` in `ParityMode::Off` and `NotYet` in `ParityMode::Reference`; a missing player level
+///    is `NotYet` there too, since the helper reads it);
 /// 4. truncated toward zero.
 ///
 /// Who is in the party, the loop order and the `ExpEarn` call are the world's. Status: the first-playthrough,
@@ -757,5 +758,79 @@ mod tests {
         }
         // The level the world holds is left as it was.
         assert_eq!(world.player_level(), ExpLevel::new(8));
+    }
+
+    #[test]
+    fn mission_and_kill_xp_apply_populated_playthrough_modifiers() {
+        let mut fx = Fx::new();
+        let curve = fx.xp_curve();
+        let pct = fx.constant_data(0.05);
+        let kill_globals = fx.kill_globals();
+        let pt3 = fx.balance_modifier("BM_UVHM", 3, vec![(50, 1.5, 2.0)], [0.25, 0.5]);
+        let (sys, mut world) = fx.into_world();
+        let wg = world.globals_object();
+        crate::offline::fixture::set(
+            &mut world,
+            wg,
+            "PlayThroughBasedBalanceModifiers",
+            Value::array(vec![
+                Value::Object(None),
+                Value::Object(None),
+                Value::Object(Some(pt3)),
+                Value::Object(None),
+            ]),
+        );
+        let controller = world.controller();
+        let mut cx = EvalCx::new(&mut world);
+
+        // Stage 8 span is 7,918; 7,918 * 0.05 = 395.9.
+        // UVHM L60 quests mult 2.0 -> 791.8 -> 791; Normal L50 attenuation 0.25 -> 98.975 -> 98;
+        // TVHM L50 attenuation 0.5 -> 197.95 -> 197.
+        let r = |pt, level| {
+            MissionXp::new(
+                GameStage(8),
+                pct,
+                Some(controller),
+                pt,
+                ExpLevel::new(level),
+            )
+        };
+        assert_eq!(
+            mission_xp(&sys, &mut cx, curve, &r(Playthrough::UVHM, 60)).unwrap(),
+            791
+        );
+        assert_eq!(
+            mission_xp(&sys, &mut cx, curve, &r(Playthrough::NORMAL, 50)).unwrap(),
+            98
+        );
+        assert_eq!(
+            mission_xp(&sys, &mut cx, curve, &r(Playthrough::TVHM, 50)).unwrap(),
+            197
+        );
+
+        // Kill credit with points = 100.0, single player, equal levels:
+        // UVHM L60 combat mult 1.5 -> 150; Normal L50 attenuation 0.25 -> 25; TVHM L50 attenuation 0.5 -> 50.
+        let c = |pt, level| {
+            KillCredit::new(
+                100.0,
+                PlayerCount::SINGLE,
+                true,
+                Some(ExpLevel::new(level)),
+                Some(ExpLevel::new(level)),
+                pt,
+            )
+        };
+        assert_eq!(
+            kill_xp(&sys, &mut cx, kill_globals, &c(Playthrough::UVHM, 60)).unwrap(),
+            150
+        );
+        assert_eq!(
+            kill_xp(&sys, &mut cx, kill_globals, &c(Playthrough::NORMAL, 50)).unwrap(),
+            25
+        );
+        assert_eq!(
+            kill_xp(&sys, &mut cx, kill_globals, &c(Playthrough::TVHM, 50)).unwrap(),
+            50
+        );
     }
 }
