@@ -307,8 +307,22 @@ fn a_shot_refuses_what_the_notes_do_not_read_in_both_modes() {
         let (text, missing) = refusal(mode, Some("Barrel_Responses"), |_, _| {});
         assert!(text.contains("ImpactResponses"), "{text}");
         assert!(matches!(missing, Missing::NotRead), "{missing:?}");
-        let (text, _) = refusal(mode, Some("Barrel_OwnType"), |_, _| {});
-        assert!(text.contains("its own DamageTypeDefinition"), "{text}");
+        match mode {
+            ParityMode::Off => {
+                // NATIVE_GUN_SHOTS_AND_DIALOG_GROUP.md §3.3: pure override in Off.
+                let (mut run, _dir) = armed_run(mode);
+                let weapon = toy_weapon(&mut run, 10.0);
+                let p = parts(&mut run, None, Some("Barrel_OwnType"));
+                run.hold_weapon(weapon, &p).unwrap();
+                let held_mode = run.held.unwrap().1;
+                let s = shot::shot(&mut run.world().vm, weapon, held_mode).unwrap();
+                assert_eq!(s.damage_type, Some(def(&mut run.world().vm, "ToyWeapons.DamageType_Shock")));
+            }
+            ParityMode::Reference => {
+                let (text, _) = refusal(mode, Some("Barrel_OwnType"), |_, _| {});
+                assert!(text.contains("its own DamageTypeDefinition"), "{text}");
+            }
+        }
         let (text, missing) = refusal(mode, Some("Barrel_Rocket"), |_, _| {});
         assert!(text.contains("a Rocket shot"), "{text}");
         assert!(matches!(missing, Missing::NotPorted), "{missing:?}");
