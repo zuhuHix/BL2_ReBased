@@ -2183,17 +2183,22 @@ fn trigger_group_event_native(c: &mut NativeCall<'_>) -> Result<Value, VmError> 
 }
 
 /// Binds `GearboxDialogManager.TriggerGroupEvent` and `WillowDialogManager.TriggerGroupEvent` in `ParityMode::Off`
-/// (keep-existing; `ParityMode::Reference` binds nothing).
+/// (keep-existing; `ParityMode::Reference` binds nothing). Deduplicates inherited `FuncId`s so `WillowDialogManager`
+/// inheriting `GearboxDialogManager.TriggerGroupEvent` never triggers a second `is_bound` shadow-audit probe.
 pub fn register_trigger_group_event(vm: &mut Vm) -> Result<(), VmError> {
     if vm.parity != ParityMode::Off {
         return Ok(());
     }
+    let mut seen = Vec::new();
     for path in [TRIGGER_GROUP_EVENT_GEARBOX, TRIGGER_GROUP_EVENT_WILLOW] {
-        if let Ok(id) = vm.find_function(path)
-            && vm.function(id).is_some_and(|d| d.is_native())
-            && !vm.is_bound(id)
-        {
-            vm.register_native_for(id, Rc::new(trigger_group_event_native))?;
+        if let Ok(id) = vm.find_function(path) {
+            if seen.contains(&id) {
+                continue;
+            }
+            seen.push(id);
+            if vm.function(id).is_some_and(|d| d.is_native()) && !vm.is_bound(id) {
+                vm.register_native_for(id, Rc::new(trigger_group_event_native))?;
+            }
         }
     }
     Ok(())

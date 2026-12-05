@@ -1583,15 +1583,7 @@ fn combat_and_mission_dialog_trigger_event_compose_in_either_order() {
                             vec![PropertyDecl::new(vm.space.names.intern("TheDialogManager"), o)],
                         )
                         .unwrap();
-                    let mgr_cls = vm
-                        .space
-                        .classes
-                        .define(
-                            "GearboxFramework.GearboxDialogManager",
-                            Some(object),
-                            vec![PropertyDecl::new(vm.space.names.intern("bEnabled"), PropKind::Bool)],
-                        )
-                        .unwrap();
+                    let mgr_cls = vm.find_class("GearboxFramework.GearboxDialogManager").unwrap();
                     let globals_obj = vm.space.alloc(globals_cls, "Globals", None, Origin::Runtime).unwrap();
                     let mgr_obj = vm.space.alloc(mgr_cls, "Mgr", None, Origin::Runtime).unwrap();
                     let q = vm.service::<ow_world::query::WorldQuery>().unwrap();
@@ -1967,6 +1959,7 @@ fn dialog_vocabulary(t: &mut ScriptToy, object: i32) {
     t.prop("Object", behavior, "Group", 0, object);
     t.prop("Bool", behavior, "bForcePlayImmediate", 0, 0);
     let mgr = t.class("GearboxDialogManager", object);
+    t.prop("Bool", mgr, "bEnabled", 0, 0);
     native(
         t,
         mgr,

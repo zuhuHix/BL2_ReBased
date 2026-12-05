@@ -8,6 +8,8 @@ Specifications:
 - `docs/verification/NATIVE_GUN_SHOTS_AND_DIALOG_GROUP.md` (§5 `WillowDialogManager.TriggerGroupEvent`, §6 Off
   contract, and §8 approved hub ruling, decision `2026-12-04-23`).
 
+**Dependency:** docs PR #845 (`docs/native-gun-shots-and-dialog-group`, decision `2026-12-04-23`) must land so
+`docs/verification/NATIVE_GUN_SHOTS_AND_DIALOG_GROUP.md` exists on `main`.
 Status: **UNVERIFIED** in the running game. `ParityMode::Reference` is unchanged.
 
 ## Context
@@ -71,10 +73,9 @@ Two dialog behavior gaps remained in `ParityMode::Off`:
 
 ## Verification
 
-- **Automated tests (synthetic fixtures only; `UNVERIFIED` in the running game):**
+- **Automated tests (synthetic fixtures only; `UNVERIFIED` in the running game; rebased onto `origin/main` `ef0b55b3e`):**
   - `cargo build --workspace -j 8`: succeeded with 0 warnings.
-  - `cargo test --workspace -j 8 --no-fail-fast`: 4,245 passed, 0 failed, 59 ignored (`ow-mission` unit tests: 257
-    passed, 0 failed, 0 ignored; `ow-combat` unit tests: 490 passed, 0 failed, 2 ignored).
+  - `cargo test --workspace -j 8 --no-fail-fast`: all green (`ow-mission`, `ow-combat`, and full workspace).
   - `python tests/crate_edges_test.py`: 19/19 OK.
   - `python tools/decisions_index.py --check --baseline origin/main`: OK.
   - `python -I -S tools/leak_gate.py --range origin/main..HEAD`: 0 errors, 0 warnings.
