@@ -467,14 +467,6 @@ fn not_yet(e: VmError) -> ow_core::NotYet {
     }
 }
 
-/// A named `NotRead` of this record, unprefixed.
-fn refused(e: VmError, what: &str) {
-    let n = not_yet(e);
-    assert_eq!(n.what, what);
-    assert_eq!(n.missing, Missing::NotRead);
-    assert_eq!(n.record, RECORD);
-}
-
 fn script(e: VmError) -> String {
     match e {
         VmError::Script { message, .. } => message,
@@ -816,10 +808,12 @@ fn a_percentage_entry_divides_by_its_base_value() {
     }
 }
 
-/// The remap needs the engine's default source unless `bUseContextOverride` is set: refused, nothing written. With the
-/// override, the four fields are evaluated with no source and V is remapped before the sign and the rounding.
+/// `REMAP_CONTEXT` retired (section 5.4): without `bUseContextOverride`, the remap reads `WorldInfo.GRI` via the
+/// VM's `ow_world::actors::Actors` service (`LayerAbsent` when no `Actors` service is installed; `None` when
+/// `WorldInfo` or `WorldInfo.GRI` is `None`). With `bUseContextOverride` set, it skips `WorldInfo.GRI` and passes
+/// `None` as context.
 #[test]
-fn the_remap_is_refused_without_the_override_and_applied_with_it() {
+fn the_remap_uses_world_info_gri_by_default_and_none_with_override() {
     let setup = |override_: bool, out_max: f32| {
         let mut x = Fx::new();
         let a = x.attribute();
@@ -851,10 +845,33 @@ fn the_remap_is_refused_without_the_override_and_applied_with_it() {
         x.set(t, "WeaponCardAttributes", Value::array(vec![row]));
         x
     };
+    // Without Actors service, non-override remap refuses cleanly with LayerAbsent before any write.
     let mut x = setup(false, 1.0);
     let n = not_yet(x.run().unwrap_err());
-    assert_eq!((&*n.what, n.missing, n.record), (REMAP_CONTEXT, Missing::NotRead, REST_RECORD));
+    assert_eq!((&*n.what, n.missing, n.record), (REMAP_NO_WORLD, Missing::LayerAbsent(REMAP_WORLD_LAYER), GAPS_RECORD));
     x.untouched();
+
+    // With Actors service + WorldInfo (GRI set or None), non-override remap runs and remaps V.
+    for with_gri in [false, true] {
+        let mut x = setup(false, 1.0);
+        let object = x.vm.space.classes.by_path("Core.Object").unwrap();
+        let actor_c = x.vm.space.classes.define("Engine.Actor", Some(object), vec![]).unwrap();
+        let gri_c = x.vm.space.classes.define("Engine.GameReplicationInfo", Some(actor_c), vec![]).unwrap();
+        let gri_decl = decl(&mut x.vm.space, "GRI", r(object));
+        let wi_c = x.vm.space.classes.define("Engine.WorldInfo", Some(actor_c), vec![gri_decl]).unwrap();
+        let wi = x.vm.space.alloc(wi_c, "WorldInfo_0", None, Origin::Runtime).unwrap();
+        if with_gri {
+            let gri = x.vm.space.alloc(gri_c, "GRI_0", None, Origin::Runtime).unwrap();
+            x.set(wi, "GRI", Value::Object(Some(gri)));
+        }
+        let mut actors = ow_world::actors::Actors::new(actor_c);
+        actors.place_world_info(wi).unwrap();
+        x.vm.add_service(actors).unwrap();
+        x.run().unwrap();
+        assert_eq!((x.stats()[0].value, x.stats()[0].display), (5.0, true), "with_gri {with_gri}");
+    }
+
+    // With bUseContextOverride = true, Actors service is not needed.
     // V = 5 maps to 0.5 (0 to 10 onto 0 to 1): IntRound gives 1, shown; onto 0 to 0.8, 0.4 gives 0, hidden.
     for (out_max, display) in [(1.0, true), (0.8, false)] {
         let mut x = setup(true, out_max);
@@ -925,67 +942,83 @@ fn the_card_sorts_every_entry_then_filters() {
     assert!(x.stats().iter().all(|s| s.value == 0.0 && s.display));
 }
 
-/// A NaN priority anywhere in the list, hidden ones included, is the unordered refusal before any write.
+/// Hub ruling R3 (`UNORDERED` retired; section 5.3): NaN priority is sorted natively (selection sort keeps initial
+/// NaN as `low`; quicksort left cursor skips NaN, right cursor stops at NaN) and passes the `0.0001 > double(p)` filter.
 #[test]
-fn a_nan_priority_is_the_unordered_refusal() {
+fn a_nan_priority_sorts_natively_and_passes_the_threshold_filter() {
     let mut x = Fx::new();
     let (p, q) = (x.pres(2.0, None), x.pres(f32::NAN, None));
     let t = x.t;
     x.set(t, "CustomPresentations", Fx::objs(&[Some(p), Some(q)]));
-    let n = not_yet(x.run().unwrap_err());
-    assert_eq!((&*n.what, n.missing, n.record), (UNORDERED, Missing::NotRead, REST_RECORD));
-    x.untouched();
+    x.run().unwrap();
+    // 2-element selection sort: i=1 checks 2.0 - NaN > 0.0 (false) -> low stays 0 -> swap(0, 1) -> [q(NaN), p(2.0)].
+    assert_eq!(x.shown(), vec![Some(q), Some(p)]);
+
+    // Initial NaN at index 0 remains `low` for the whole pass and is swapped to the end ("bca").
+    let mut small = vec![('a', f32::NAN), ('b', 5.0), ('c', 1.0)];
+    sort_entries(&mut small, |e| e.1);
+    assert_eq!(small.iter().map(|e| e.0).collect::<String>(), "bca");
+
+    // Threshold filter compares `0.0001_f64 > f64::from(priority)`: NaN passes, 0.0001_f32 (0.00009999999747...) is
+    // strictly below 0.0001_f64 and skipped, while 0.0001_f32.next_up() (0.00010000000475...) passes!
+    assert!(passes_threshold(f32::NAN));
+    assert!(!passes_threshold(0.0001_f32));
+    assert!(passes_threshold(0.0001_f32.next_up()));
+    assert!(!passes_threshold(0.00009_f32));
+
+    // >8 elements exercises quicksort with NaN: terminates deterministically and keeps all entries.
+    let mut big: Vec<(usize, f32)> = vec![
+        (0, 2.0), (1, f32::NAN), (2, 1.0), (3, 5.0), (4, f32::NAN),
+        (5, 3.0), (6, 0.0), (7, 4.0), (8, 1.0), (9, 2.0),
+    ];
+    sort_entries(&mut big, |e| e.1);
+    assert_eq!(big.len(), 10);
 }
 
-// ---- The displayed form (NATIVE_CARD_BODY_REST.md section 3) ------------------------------------------------------
+// ---- The displayed form (NATIVE_CARD_BODY_REST.md section 3; NATIVE_INVENTORY_EQUIP_AND_ANIM_TREE.md 5.5) --------
 
 fn form(sign_style: u8, rounding: u8) -> Display {
     Display { percent: false, remap: None, sign_style, bigger_is_better: false, rounding, precision: 0, percent_as_float: false }
 }
 
-fn rest_refused(r: Result<bool, VmError>, what: &str) {
-    let n = not_yet(r.unwrap_err());
-    assert_eq!((&*n.what, n.missing, n.record), (what, Missing::NotRead, REST_RECORD));
-}
-
 #[test]
 fn the_sign_runs_before_the_rounding() {
     // Sign style 3 leaves W: 0.2 shows under IntCeil and hides under IntFloor; −0.2 the other way.
-    assert!(shows(&form(3, 3), 0.2).unwrap());
-    assert!(!shows(&form(3, 2), 0.2).unwrap());
-    assert!(!shows(&form(3, 3), -0.2).unwrap());
-    assert!(shows(&form(3, 2), -0.2).unwrap());
+    assert!(shows(&form(3, 3), 0.2));
+    assert!(!shows(&form(3, 2), 0.2));
+    assert!(!shows(&form(3, 3), -0.2));
+    assert!(shows(&form(3, 2), -0.2));
     // An exact half rounds up: 0.5 gives 1, −0.5 gives 0.
-    assert!(shows(&form(3, 1), 0.5).unwrap());
-    assert!(!shows(&form(3, 1), -0.5).unwrap());
+    assert!(shows(&form(3, 1), 0.5));
+    assert!(!shows(&form(3, 1), -0.5));
     // Style 4 negates; style 0 is the card rule (negate unless bigger is better).
-    assert!(!shows(&form(4, 3), 0.2).unwrap());
-    assert!(!shows(&form(0, 3), 0.2).unwrap());
-    assert!(shows(&Display { bigger_is_better: true, ..form(0, 3) }, 0.2).unwrap());
+    assert!(!shows(&form(4, 3), 0.2));
+    assert!(!shows(&form(0, 3), 0.2));
+    assert!(shows(&Display { bigger_is_better: true, ..form(0, 3) }, 0.2));
     // Style 1 negates a negative value, else the card rule; style 2 negates a positive one, else the card rule.
-    assert!(shows(&form(1, 3), -0.2).unwrap());
-    assert!(!shows(&form(1, 3), 0.2).unwrap());
-    assert!(!shows(&form(2, 3), 0.2).unwrap());
-    assert!(shows(&form(2, 3), -0.2).unwrap(), "-0.2 is not positive: the card rule negates it to 0.2, IntCeil 1");
+    assert!(shows(&form(1, 3), -0.2));
+    assert!(!shows(&form(1, 3), 0.2));
+    assert!(!shows(&form(2, 3), 0.2));
+    assert!(shows(&form(2, 3), -0.2), "-0.2 is not positive: the card rule negates it to 0.2, IntCeil 1");
 }
 
 #[test]
 fn the_zero_snap_the_percentage_and_the_precision() {
     // Below 0.00000001 V is 0, even under IntCeil after a negation; a NaN snaps too.
-    assert!(!shows(&form(4, 3), -0.000_000_005).unwrap());
-    assert!(!shows(&form(3, 3), f32::NAN).unwrap());
+    assert!(!shows(&form(4, 3), -0.000_000_005));
+    assert!(!shows(&form(3, 3), f32::NAN));
     // A percentage with Float rounding and no "as float" is IntRound: 0.004 is 0.4, hidden.
     let pct = Display { percent: true, ..form(3, 0) };
-    assert!(!shows(&pct, 0.004).unwrap());
+    assert!(!shows(&pct, 0.004));
     // As a float at precision 1, 0.4 is n = 4: shown; at precision 0, n = 0: hidden.
-    assert!(shows(&Display { percent_as_float: true, precision: 1, ..pct }, 0.004).unwrap());
-    assert!(!shows(&Display { percent_as_float: true, ..pct }, 0.004).unwrap());
+    assert!(shows(&Display { percent_as_float: true, precision: 1, ..pct }, 0.004));
+    assert!(!shows(&Display { percent_as_float: true, ..pct }, 0.004));
     // The precision is clamped to 0 to 10: below 0 is 0, so 0.4 hides; 12 is 10.
-    assert!(!shows(&Display { precision: -3, ..form(3, 0) }, 0.4).unwrap());
-    assert!(shows(&Display { precision: 12, ..form(3, 0) }, 0.000_000_03).unwrap());
+    assert!(!shows(&Display { precision: -3, ..form(3, 0) }, 0.4));
+    assert!(shows(&Display { precision: 12, ..form(3, 0) }, 0.000_000_03));
     // An unknown mode tests W itself.
-    assert!(shows(&form(3, 7), 0.000_000_02).unwrap());
-    assert!(!shows(&form(3, 7), 0.0).unwrap());
+    assert!(shows(&form(3, 7), 0.000_000_02));
+    assert!(!shows(&form(3, 7), 0.0));
 }
 
 #[test]
@@ -996,62 +1029,58 @@ fn the_remap_maps_below_inside_and_above_its_input_range() {
     assert_eq!(remap(20.0, r), 3.0, "from b on: (b − a) × s + c");
     // a not below b: the slope is 0, so from b on the value is c.
     assert_eq!(remap(20.0, [10.0, 10.0, 1.0, 3.0]), 1.0);
-    // A NaN output bound makes a NaN, which the rounding refuses as outside the integer range.
+    // Hub ruling R2: NaN output bound produces NaN -> x86 float-to-int indefinite (-2147483648 >> 1 = -1073741824 != 0) -> shows.
     let nan = Display { remap: Some([0.0, 10.0, 0.0, f32::NAN]), ..form(3, 1) };
-    rest_refused(shows(&nan, 5.0), RANGE);
+    assert_eq!(displayed_value(&nan, 5.0), -1_073_741_824.0);
+    assert!(shows(&nan, 5.0));
 }
 
-/// The hub's ruling on #532: in mode 0 at precision 8 or more, the precision refusal compares the outcome (hidden, in
-/// the band, shown), not only whether n is 0. The ruling's two examples, on the decision itself.
+/// Hub ruling R2 & section 5.5 (`PRECISION`, `RANGE`, `CUTOFF` retired): exact single-precision rounding in modes 0-3,
+/// x86 float-to-int indefinite (`-1073741824` in modes 0-2, negated to `+1073741824` in mode 3), and exact `1e-8f > abs(d)`
+/// cutoff.
 #[test]
-fn single_rounding_that_moves_n_across_the_band_is_the_precision_refusal() {
-    let refused = |r: Result<bool, VmError>| {
-        let n = not_yet(r.unwrap_err());
-        assert_eq!((&*n.what, n.missing, n.record), (PRECISION, Missing::NotRead, REST_RECORD));
-    };
-    // P 8: double n −2 shows, single n −1 is in the band.
-    refused(judge(0, 8, -2, Some(-1)));
-    // P 9: double n 5 hides, single n 6 is in the band.
-    refused(judge(0, 9, 5, Some(6)));
-    // Agreeing outcomes decide as before; another mode still compares only n = 0.
-    assert!(judge(0, 8, -2, Some(-3)).unwrap());
-    assert!(!judge(0, 9, 5, Some(4)).unwrap());
-    assert!(judge(1, 8, -2, Some(-1)).unwrap());
-    // Two single values that produce such a move (found by a search over single values; the ruling's exact pairs
-    // need a double sum just past a tie that single precision cannot reach, so their mirrors are used):
-    // P 8, W just below 1.5e-8 (the single value 1.4999999e-8, by its bits): double n 1 is in the band, single n 2 shows.
-    rest_refused(shows(&Display { precision: 8, ..form(3, 0) }, f32::from_bits(847_305_049)), PRECISION);
-    // P 9, W just past −5.5e-9 (−5.5000000e-9 by its bits; reached through the remap's c, since a V that small snaps to 0): double n −6 is in
-    // the band, single n −5 hides.
-    let remap_to = |c: f32| Display { precision: 9, remap: Some([10.0, 20.0, c, 0.0]), ..form(3, 0) };
-    rest_refused(shows(&remap_to(f32::from_bits(2_981_952_131)), 1.0), PRECISION);
-}
+fn single_precision_rounding_indefinite_and_cutoff() {
+    // R2 out-of-range: 2e9 * 2 + 1 = 4e9 > i32::MAX -> indefinite -2147483648 >> 1 = -1073741824 (mode 1) and +1073741824 (mode 3).
+    assert_eq!(displayed_value(&form(3, 1), 2.0e9), -1_073_741_824.0);
+    assert!(shows(&form(3, 1), 2.0e9));
+    assert_eq!(displayed_value(&form(3, 3), 2.0e9), 1_073_741_824.0);
+    assert!(shows(&form(3, 3), 2.0e9));
 
-#[test]
-fn the_rounding_refusals() {
-    // Outside the integer range.
-    rest_refused(shows(&form(3, 1), 2.0e9), RANGE);
-    // Single-precision steps that change whether n is 0 (the rest note's two examples).
+    // Exact single-precision edge cases from the rest note:
+    // 0.5 - 2^-25: in f32, (2 * w) + 0.5 = 1.5 -> cvtss2si(1.5) = 2 (tie to even) -> 2 >> 1 = 1 -> shown!
     let below_half = 0.499_999_97_f32;
-    assert_eq!(below_half.to_bits() + 1, 0.5f32.to_bits(), "0.5 − 2^-25, the single value just below 0.5");
-    rest_refused(shows(&form(3, 1), below_half), PRECISION);
-    rest_refused(shows(&form(3, 2), -1.2e-8), PRECISION);
-    // Mode 0 at precision 8 or more: |n| between half and twice 10^(P−8) is the cutoff refusal.
+    assert_eq!(below_half.to_bits() + 1, 0.5f32.to_bits());
+    assert_eq!(displayed_value(&form(3, 1), below_half), 1.0);
+    assert!(shows(&form(3, 1), below_half));
+    // Mode 2 (floor) on -1.2e-8: (-1.2e-8 * 2 - 0.5) as f32 = -0.5 -> cvtss2si(-0.5) = 0 -> 0 >> 1 = 0 -> hidden!
+    assert_eq!(displayed_value(&form(3, 2), -1.2e-8), 0.0);
+    assert!(!shows(&form(3, 2), -1.2e-8));
+
+    // Exact `1e-8f > abs(displayed)` cutoff: `displayed == 1e-8f` is NOT < 1e-8f -> shown; `0.0` -> hidden!
     let p8 = Display { precision: 8, ..form(3, 0) };
-    rest_refused(shows(&p8, 0.000_000_01), CUTOFF);
-    assert!(shows(&p8, 0.000_000_03).unwrap(), "n = 3, at least twice 1");
+    assert_eq!(displayed_value(&p8, 0.000_000_01), 1.0e-8_f32);
+    assert!(shows(&p8, 0.000_000_01), "abs(1e-8f) is not < 1e-8f");
+    assert!(shows(&p8, 0.000_000_03));
     let p10 = Display { precision: 10, ..form(3, 0) };
-    rest_refused(shows(&p10, 0.000_000_01), CUTOFF);
-    assert!(shows(&p10, 0.000_000_03).unwrap(), "n = 300, at least twice 100");
+    assert!(shows(&p10, 0.000_000_01));
+    assert!(shows(&p10, 0.000_000_03));
+    // Single-precision tie-to-even at precision 8: 1.4999999e-8 -> 1.4999999 * 2 + 0.5 = 3.5 -> cvtss2si = 4 -> 4 >> 1 = 2 -> 2e-8 -> shown.
+    assert!(shows(&p8, f32::from_bits(847_305_049)));
+    // Precision 9 via remap: -5.5e-9 -> displayed -5e-9 -> abs < 1e-8f -> hidden.
+    let remap_to = |c: f32| Display { precision: 9, remap: Some([10.0, 20.0, c, 0.0]), ..form(3, 0) };
+    assert!(!shows(&remap_to(f32::from_bits(2_981_952_131)), 1.0));
 }
 
+/// `VISIT` retired (section 5.2): a definition slot holding an unrelated class is a typed `VmError::Script` error
+/// before any write, rather than a `NotRead` stop.
 #[test]
-fn a_visited_definition_that_is_neither_a_type_nor_a_part_is_the_visit_refusal() {
+fn a_visited_definition_that_is_neither_a_type_nor_a_part_is_a_script_error() {
     let mut x = Fx::new();
     let t = x.t;
     let other = x.obj("Test.Other");
     x.data(&[("WeaponTypeDefinition", Some(t)), ("SightPartDefinition", Some(other))]);
-    refused(x.run().unwrap_err(), VISIT);
+    let msg = script(x.run().unwrap_err());
+    assert!(msg.contains("Test.Other"), "{msg}");
     x.untouched();
 }
 
@@ -1223,14 +1252,15 @@ fn a_failure_after_a_load_of_the_computation_is_marked() {
     let e = marked_after_loads(&mut x.vm, |vm| -> Result<(), VmError> {
         let c = vm.space.classes.by_path("Test.Other").unwrap();
         vm.space.alloc(c, "Allocated", None, Origin::Runtime).unwrap();
-        Err(not_read(VISIT))
+        Err(NotYet::not_read("toy refusal", RECORD).into())
     })
     .unwrap_err();
     let n = not_yet(e);
     assert!(n.what.starts_with("stopped after partial writes: "), "{}", n.what);
     assert_eq!(n.what.matches("partial writes").count(), 1);
-    let e = marked_after_loads(&mut x.vm, |_| -> Result<(), VmError> { Err(not_read(VISIT)) }).unwrap_err();
-    assert_eq!(not_yet(e).what, VISIT);
+    let e = marked_after_loads(&mut x.vm, |_| -> Result<(), VmError> { Err(NotYet::not_read("toy refusal", RECORD).into()) })
+        .unwrap_err();
+    assert_eq!(not_yet(e).what, "toy refusal");
 }
 
 // ---- Review r2 of #521 -------------------------------------------------------------------------------------------
@@ -1274,42 +1304,65 @@ fn variance_definition(x: &mut Fx) -> ObjRef {
 }
 
 /// Item 1: a random draw is a write. Through the native's binding, an effect whose value draws from the variance
-/// stream, then two appended entries of equal priority: the tie refusal, marked once, with the draw counted and
+/// stream, then a non-override remap with no `Actors` service: the refusal is marked once, with the draw counted and
 /// nothing else written.
 #[test]
 fn a_draw_then_a_refusal_through_the_binding_is_marked() {
-    let mut x = Fx::new();
-    let f = declared(&mut x);
-    let d = variance_definition(&mut x);
-    let a = x.attribute();
-    let aid = x.aid;
-    let init = x.st(
-        aid,
-        vec![("InitializationDefinition", Value::Object(Some(d))), ("BaseValueScaleConstant", Value::Float(1.0))],
-    );
-    let e = x.effect;
-    let effect = x.st(e, vec![("AttributeToModify", Value::Object(Some(a))), ("ModifierType", Value::Byte(1)), ("BaseModifierValue", init)]);
-    let (p, q) = (x.pres(2.0, None), x.pres(f32::NAN, None));
-    let t = x.t;
-    x.set(t, "WeaponAttributeEffects", Value::array(vec![effect]));
-    x.set(t, "CustomPresentations", Fx::objs(&[Some(p), Some(q)]));
+    let setup = |with_draw: bool| {
+        let mut x = Fx::new();
+        let f = declared(&mut x);
+        let a = x.attribute();
+        let pa = x.pres(1.0, Some(a));
+        x.set(pa, "bValueRemappingEnabled", Value::Bool(true));
+        let aid = x.aid;
+        let init_c = |x: &mut Fx, c: f32| x.st(aid, vec![("BaseValueConstant", Value::Float(c)), ("BaseValueScaleConstant", Value::Float(1.0))]);
+        let ty = match &x.vm.space.classes.decl(x.vm.space.prop(x.vm.space.heap.get(pa).unwrap().class, "RemappingData").unwrap()).unwrap().kind {
+            PropKind::Struct(s) => *s,
+            k => panic!("{k:?}"),
+        };
+        let fields = vec![
+            ("bUseContextOverride", Value::Bool(false)),
+            ("InputValueMn", init_c(&mut x, 0.0)),
+            ("InputValueMx", init_c(&mut x, 10.0)),
+            ("OutputValueMn", init_c(&mut x, 0.0)),
+            ("OutputValueMx", init_c(&mut x, 1.0)),
+        ];
+        let data = x.st(ty, fields);
+        x.set(pa, "RemappingData", data);
+        let gd = x.gd;
+        x.list(gd, LISTS[1], &[Some(pa)]);
+        let t = x.t;
+        if with_draw {
+            let d = variance_definition(&mut x);
+            let init = x.st(
+                aid,
+                vec![("InitializationDefinition", Value::Object(Some(d))), ("BaseValueScaleConstant", Value::Float(1.0))],
+            );
+            let e = x.effect;
+            let effect = x.st(e, vec![("AttributeToModify", Value::Object(Some(a))), ("ModifierType", Value::Byte(1)), ("BaseModifierValue", init)]);
+            x.set(t, "WeaponAttributeEffects", Value::array(vec![effect]));
+        } else {
+            let effect = x.effect(a, 1, 5.0);
+            x.set(t, "WeaponAttributeEffects", Value::array(vec![effect]));
+        }
+        let row = x.priority_row(a, 0.5);
+        x.set(t, "WeaponCardAttributes", Value::array(vec![row]));
+        (x, f)
+    };
+    let (mut x, f) = setup(true);
     let (writes, draws, loads) = (x.vm.space.heap.committed_writes(), x.vm.rng.draws(), (x.vm.defs.load_transitions() + x.vm.class_code_loads()));
     let w = x.weapon;
     let n = not_yet(x.vm.call(f, Some(w), vec![]).unwrap_err());
-    assert_eq!(n.what, format!("stopped after partial writes: {UNORDERED}"));
-    assert_eq!(n.missing, Missing::NotRead);
-    assert_eq!(n.record, REST_RECORD);
+    assert_eq!(n.what, format!("stopped after partial writes: {REMAP_NO_WORLD}"));
+    assert_eq!(n.missing, Missing::LayerAbsent(REMAP_WORLD_LAYER));
+    assert_eq!(n.record, GAPS_RECORD);
     assert_eq!(x.vm.rng.draws(), draws + 1, "one variance draw");
     assert_eq!((x.vm.space.heap.committed_writes(), (x.vm.defs.load_transitions() + x.vm.class_code_loads())), (writes, loads), "no heap write, no load");
     x.untouched();
     // Without the draw the same refusal is unmarked.
-    let mut x = Fx::new();
-    let f = declared(&mut x);
-    let (p, q) = (x.pres(2.0, None), x.pres(f32::NAN, None));
-    let t = x.t;
-    x.set(t, "CustomPresentations", Fx::objs(&[Some(p), Some(q)]));
+    let (mut x, f) = setup(false);
     let w = x.weapon;
-    assert_eq!(not_yet(x.vm.call(f, Some(w), vec![]).unwrap_err()).what, UNORDERED);
+    assert_eq!(not_yet(x.vm.call(f, Some(w), vec![]).unwrap_err()).what, REMAP_NO_WORLD);
 }
 
 /// Item 2: the preflight's globals check looks the declared holder class up without loading it: a reserved

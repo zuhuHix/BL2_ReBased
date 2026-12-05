@@ -112,9 +112,40 @@ impl Toy {
         df.push(decl(&mut s, "AttributeSlotMaxActivated", PropKind::Int));
         df.push(decl(&mut s, "AttributeSlotBaseGrade", PropKind::Struct(aid)));
         df.push(decl(&mut s, "AttributeSlotEffectMode", PropKind::Byte { enum_: None }));
+        df.push(decl(&mut s, "AttributeSlotEffectSkillDuration", PropKind::Struct(aid)));
         s.classes.define("Test.Definition", Some(object), df).unwrap();
         let pf = lists(&mut s);
         s.classes.define("Test.Part", Some(object), pf).unwrap();
+        // SkillEffectData and WillowGame.SkillDefinition for section 3.6 runtime skill factory tests.
+        let sef = vec![
+            decl(&mut s, "AttributeToModify", obj.clone()),
+            decl(&mut s, "bIncludeSelfAsTarget", PropKind::Bool),
+            decl(&mut s, "EffectTarget", PropKind::Byte { enum_: None }),
+            decl(&mut s, "TargetInstanceDataName", PropKind::Name),
+            decl(&mut s, "ModifierType", PropKind::Byte { enum_: None }),
+            decl(&mut s, "BaseModifierValue", PropKind::Struct(aid)),
+            decl(&mut s, "GradeToStartApplyingEffect", PropKind::Int),
+            decl(&mut s, "PerGradeUpgradeInterval", PropKind::Int),
+        ];
+        let skill_eff = s.classes.define_struct("WillowGame.SkillEffectData", None, sef).unwrap();
+        let sk_fields = vec![
+            decl(&mut s, "BaseRange", PropKind::Float),
+            decl(&mut s, "DurationType", PropKind::Byte { enum_: None }),
+            decl(&mut s, "InitialDuration", PropKind::Float),
+            decl(&mut s, "SkillEffectDefinitions", PropKind::Array(Box::new(PropKind::Struct(skill_eff)))),
+        ];
+        s.classes.define("WillowGame.SkillDefinition", Some(object), sk_fields).unwrap();
+        // AttributeDefinition + ObjectPropertyAttributeValueResolver for context-dependent evaluation tests.
+        let attr_fields = vec![
+            decl(&mut s, "ContextResolverChain", objs.clone()),
+            decl(&mut s, "ValueResolverChain", objs.clone()),
+        ];
+        s.classes.define("Engine.AttributeDefinition", Some(object), attr_fields).unwrap();
+        let opr_fields = vec![decl(&mut s, "PropertyName", PropKind::Name)];
+        s.classes
+            .define("Engine.ObjectPropertyAttributeValueResolver", Some(object), opr_fields)
+            .unwrap();
+        s.classes.define("Test.Same", Some(object), vec![]).unwrap();
         let mut w = vec![decl(&mut s, "WeaponTypeDefinition", obj.clone())];
         for slot in super::super::natives::WEAPON_ALL_PARTS {
             w.push(decl(&mut s, slot, obj.clone()));
@@ -134,6 +165,7 @@ impl Toy {
             decl(&mut s, "TempStatModifier", PropKind::FloatAttribute).with_flags(PropertyDecl::STACK_ATTRIBUTE),
             decl(&mut s, "TempStatModifierBaseValue", PropKind::FloatAttribute).with_flags(PropertyDecl::PLAIN_ATTRIBUTE),
             decl(&mut s, "TempStatModifierModifierStack", objs),
+            decl(&mut s, "RuntimeAttributeSlotSkill", obj.clone()),
         ];
         if !variant.no_role {
             inv.push(decl(&mut s, "Role", PropKind::Byte { enum_: Some(role) }));
@@ -145,12 +177,32 @@ impl Toy {
             s.names.intern("TempStatModifierModifierStack"),
         );
         s.classes.link_attribute(inventory, v, b, st).unwrap();
+        s.classes.define("Engine.Weapon", Some(inventory), vec![]).unwrap();
         let wf = vec![decl(&mut s, "DefinitionData", PropKind::Struct(wdata))];
-        s.classes.define("WillowGame.WillowWeapon", Some(inventory), wf).unwrap();
+        let weapon_c = s.classes.define("WillowGame.WillowWeapon", Some(inventory), wf).unwrap();
+        s.classes.define("WillowGame.WillowTurretWeapon", Some(weapon_c), vec![]).unwrap();
         let itf = vec![decl(&mut s, "DefinitionData", PropKind::Struct(idata))];
-        s.classes.define("WillowGame.WillowItem", Some(inventory), itf).unwrap();
+        let item_c = s.classes.define("WillowGame.WillowItem", Some(inventory), itf).unwrap();
+        let usable_c = s.classes.define("WillowGame.WillowUsableItem", Some(item_c), vec![]).unwrap();
+        s.classes.define("WillowGame.WillowMissionItem", Some(usable_c), vec![]).unwrap();
         s.classes.define("Test.Thing", Some(object), vec![]).unwrap();
-        let attrs = AttributeSystem::standard().unwrap();
+        struct SameContext;
+        impl ow_attr::api::ContextResolver for SameContext {
+            fn resolve(
+                &self,
+                _sys: &AttributeSystem,
+                _attr: ObjRef,
+                _resolver: ObjRef,
+                source: Option<ObjRef>,
+                _cx: &mut ow_attr::api::EvalCx<'_>,
+            ) -> Result<Option<ObjRef>, ow_attr::api::AttrError> {
+                Ok(source)
+            }
+        }
+        let attrs = AttributeSystem::standard()
+            .unwrap()
+            .with_context_resolver("Test.Same", SameContext)
+            .unwrap();
         let mut vm = Vm::new(s, DefStore::new_empty(), Rc::new(attrs), mode);
         let flag = decl(&mut vm.space, "bIncludeNameParts", PropKind::Bool).with_flags(PropertyDecl::PARAM);
         let mut f = FunctionDecl::native(ObjectPath::parse("WillowGame.WillowInventory.InitializeAttributeSlots").unwrap(), INIT_SLOTS);
@@ -201,11 +253,27 @@ impl Toy {
         self.st(aid, vec![("BaseValueConstant", Value::Float(c)), ("BaseValueScaleConstant", Value::Float(1.0))])
     }
 
-    /// An init value that reads an attribute (not context-free).
-    fn init_attr(&mut self) -> Value {
-        let a = self.obj("Test.Thing", "SomeAttribute");
+    /// An init value that reads an attribute whose context resolver class is unread (`NotYet { NotRead }`).
+    fn init_unread_attr(&mut self) -> Value {
+        let unread = self.obj("Test.Thing", "UnreadResolver");
+        let a = self.obj("Engine.AttributeDefinition", "UnreadAttr");
+        self.set(a, "ContextResolverChain", Value::array(vec![Value::Object(Some(unread))]));
         let aid = self.aid;
         self.st(aid, vec![("BaseValueAttribute", Value::Object(Some(a))), ("BaseValueScaleConstant", Value::Float(1.0))])
+    }
+
+    /// An init value that reads scalar property `prop_name` off the evaluation context (`item`) via
+    /// `Engine.ObjectPropertyAttributeValueResolver`.
+    fn init_prop_attr(&mut self, prop_name: &str, scale: f32) -> Value {
+        let same = self.obj("Test.Same", &format!("Same_{prop_name}"));
+        let vr = self.obj("Engine.ObjectPropertyAttributeValueResolver", &format!("Read_{prop_name}"));
+        let pn = self.name(prop_name);
+        self.set(vr, "PropertyName", pn);
+        let a = self.obj("Engine.AttributeDefinition", &format!("Attr_{prop_name}"));
+        self.set(a, "ContextResolverChain", Value::array(vec![Value::Object(Some(same))]));
+        self.set(a, "ValueResolverChain", Value::array(vec![Value::Object(Some(vr))]));
+        let aid = self.aid;
+        self.st(aid, vec![("BaseValueAttribute", Value::Object(Some(a))), ("BaseValueScaleConstant", Value::Float(scale))])
     }
 
     fn up(&mut self, slot: &str, increase: i32, activate: bool) -> Value {
@@ -442,18 +510,19 @@ fn a_write_that_cannot_be_made_refuses_before_any_write() {
 }
 
 /// The refusal order (review r2 of #468): the value pass's inputs (here a class with no `Role`) are read only when the
-/// value pass runs, so a base-pass refusal comes first.
+/// value pass runs, so a base-pass attribute refusal comes first.
 #[test]
 fn a_base_pass_refusal_comes_before_the_value_pass_inputs() {
     let mut t = Toy::with(ParityMode::Off, Variant { no_role: true, ..Variant::default() });
     let ua = t.up("A", 1, true);
     let ea = t.effect("A", 1.0, 1.0, vec![]);
     let d = t.definition(vec![ua], vec![ea], 19, 1.0);
-    let g = t.init_attr();
+    let g = t.init_unread_attr();
     t.set(d, "AttributeSlotBaseGrade", g);
     let w = t.weapon(Some(d), &[], true);
-    let (_, what) = not_yet(&initialize(&mut t.vm, w, false, false).unwrap_err());
-    assert!(what.starts_with("IAS-BASE-GRADE-CONTEXT: "), "{what}");
+    let (missing, what) = not_yet(&initialize(&mut t.vm, w, false, false).unwrap_err());
+    assert_eq!(missing, Missing::NotRead);
+    assert!(what.contains("Test.Thing"), "{what}");
     // Without the base-pass refusal, the missing Role is the value pass's data error.
     let d2 = t.definition(vec![], vec![], 19, 1.0);
     let w2 = t.weapon(Some(d2), &[], true);
@@ -488,20 +557,28 @@ fn in_place_grades_are_written_per_upgrade_in_upgrade_order() {
     assert_eq!((t.summary(w, 0).2, t.summary(w, 1).2, t.summary(w, 2).2), (Value::Int(3), Value::Int(5), Value::Int(1)));
 }
 
-/// `EffectGrade - 1` that would wrap (a base grade of 0 plus `GradeIncrease` i32::MIN) is the note's
-/// IAS-ROUNDING-RANGE port restriction (hub ruling, review r2 of #468), refused in the plan on the authority.
+/// Hub ruling R2 (`NATIVE_INVENTORY_EQUIP_AND_ANIM_TREE.md` section 3.5): grade additions and `EffectGrade - 1` wrap
+/// in signed 32-bit two's-complement arithmetic instead of refusing.
 #[test]
-fn a_grade_whose_step_would_wrap_is_refused_in_the_plan() {
+fn grade_addition_and_step_wrap_in_32_bit_twos_complement() {
     let mut t = Toy::new(ParityMode::Off);
     let ua = t.up("A", i32::MIN, true);
     let ea = t.effect("A", 1.0, 1.0, vec![]);
     let d = t.definition(vec![ua], vec![ea], 19, 0.0);
     let w = t.weapon(Some(d), &[], true);
-    let before = t.snapshot(w);
-    let (missing, what) = not_yet(&initialize(&mut t.vm, w, false, false).unwrap_err());
-    assert_eq!(missing, Missing::NotRead);
-    assert!(what.starts_with("IAS-ROUNDING-RANGE: "), "{what}");
-    assert_eq!(t.snapshot(w), before, "nothing written");
+    initialize(&mut t.vm, w, false, false).unwrap();
+    // 0 + i32::MIN = i32::MIN; steps = i32::MIN.wrapping_sub(1) = i32::MAX.
+    assert_eq!(t.summary(w, 0).2, Value::Int(i32::MIN));
+    assert_eq!(t.summary(w, 0).3, Value::Float(1.0 + (i32::MAX as f32) * 1.0));
+
+    // Grade addition wrap: base 1 + i32::MAX = i32::MIN.
+    let mut t = Toy::new(ParityMode::Off);
+    let ua = t.up("A", i32::MAX, true);
+    let ea = t.effect("A", 2.0, 0.0, vec![]);
+    let d = t.definition(vec![ua], vec![ea], 19, 1.0);
+    let w = t.weapon(Some(d), &[], true);
+    initialize(&mut t.vm, w, false, false).unwrap();
+    assert_eq!(t.summary(w, 0).2, Value::Int(i32::MIN));
 }
 
 /// The name-part pass (with the bool, and on its own): a name part's upgrade grows an activated slot in place without
@@ -551,102 +628,165 @@ fn an_item_uses_its_definition_and_parts() {
     assert_eq!(t.summary(i, 0), (a, Value::Bool(true), Value::Int(3), Value::Float(3.0)));
 }
 
-/// The note's named NotYets (section 7), each decided before any write and each text starting with its identifier:
-/// a missing definition, a base grade or slot value that is not context-free, a rounding out of range, the runtime
-/// skill outside mode 2, and item slots that are not a packed, unique prefix (an empty slot before an activated one,
-/// with or without a copy to place, and a repeated name).
+/// Hub ruling R1 (`IAS-NO-DEFINITION` -> `VmError::Script` before any write) on a weapon with `None`
+/// `WeaponTypeDefinition`, on base `WillowInventory`, and on `Engine.Weapon`.
 #[test]
-fn the_named_not_yets_come_before_any_write() {
-    type Setup = fn(&mut Toy) -> ObjRef;
-    let cases: [(&str, Setup); 9] = [
-        ("IAS-NO-DEFINITION", |t| t.weapon(None, &[], true)),
-        ("IAS-BASE-GRADE-CONTEXT", |t| {
-            let ua = t.up("A", 1, true);
-            let ea = t.effect("A", 1.0, 1.0, vec![]);
-            let d = t.definition(vec![ua], vec![ea], 19, 1.0);
-            let g = t.init_attr();
-            t.set(d, "AttributeSlotBaseGrade", g);
-            t.weapon(Some(d), &[], true)
-        }),
-        ("IAS-ROUNDING-RANGE", |t| {
-            let ua = t.up("A", 1, true);
-            let ea = t.effect("A", 1.0, 1.0, vec![]);
-            let d = t.definition(vec![ua], vec![ea], 19, 2.0e9);
-            t.weapon(Some(d), &[], true)
-        }),
-        ("IAS-ROUNDING-RANGE", |t| {
-            // A grade sum that would wrap a 32-bit int.
-            let ua = t.up("A", i32::MAX, true);
-            let ea = t.effect("A", 1.0, 1.0, vec![]);
-            let d = t.definition(vec![ua], vec![ea], 19, 1.0);
-            t.weapon(Some(d), &[], true)
-        }),
-        ("IAS-VALUE-CONTEXT", |t| {
-            let ua = t.up("A", 1, true);
-            let b = t.init_attr();
-            let ea = t.effect("A", 1.0, 1.0, vec![("BaseModifierValue", b)]);
-            let d = t.definition(vec![ua], vec![ea], 19, 1.0);
-            t.weapon(Some(d), &[], true)
-        }),
-        ("IAS-RUNTIME-SKILL", |t| {
-            let ua = t.up("A", 1, true);
-            let skill = vec![("bExternalSlot", Value::Bool(true)), ("bRunEffectsAsSkill", Value::Bool(true))];
-            let ea = t.effect("A", 1.0, 1.0, skill);
-            let d = t.definition(vec![ua], vec![ea], 19, 1.0);
-            t.set(d, "AttributeSlotEffectMode", Value::Byte(1));
-            t.weapon(Some(d), &[], true)
-        }),
-        ("IAS-SLOT-SHAPE", |t| {
-            let ub = t.up("B", 1, true);
-            let eb = t.effect("B", 1.0, 1.0, vec![]);
-            let d = t.definition(vec![ub], vec![eb], 19, 1.0);
-            let w = t.weapon(Some(d), &[], false);
-            let a = t.name("A");
-            t.put_slot(w, 1, vec![("SlotName", a), ("bActivated", Value::Bool(true))]);
-            w
-        }),
-        ("IAS-SLOT-SHAPE", |t| {
-            // No copy to place: the shape is refused all the same (the note's step 2).
-            let d = t.definition(vec![], vec![], 19, 1.0);
-            let w = t.weapon(Some(d), &[], false);
-            let a = t.name("A");
-            t.put_slot(w, 2, vec![("SlotName", a), ("bActivated", Value::Bool(true))]);
-            w
-        }),
-        ("IAS-SLOT-SHAPE", |t| {
-            let d = t.definition(vec![], vec![], 19, 1.0);
-            let w = t.weapon(Some(d), &[], false);
-            let a = t.name("A");
-            t.put_slot(w, 0, vec![("SlotName", a.clone()), ("bActivated", Value::Bool(true))]);
-            t.put_slot(w, 1, vec![("SlotName", a), ("bActivated", Value::Bool(true))]);
-            w
-        }),
-    ];
-    for (subject, setup) in cases {
+fn null_definition_and_base_inventory_classes_return_script_error_before_any_write() {
+    for make in [
+        (|t: &mut Toy| t.weapon(None, &[], true)) as fn(&mut Toy) -> ObjRef,
+        |t: &mut Toy| t.obj("WillowGame.WillowInventory", "BaseInv"),
+        |t: &mut Toy| t.obj("Engine.Weapon", "BaseWeapon"),
+    ] {
         let mut t = Toy::new(ParityMode::Off);
-        let w = setup(&mut t);
-        let before = t.snapshot(w);
-        let e = initialize(&mut t.vm, w, false, false).unwrap_err();
-        let (missing, what) = not_yet(&e);
-        assert_eq!(missing, Missing::NotRead, "{subject}");
-        assert!(what.starts_with(&format!("{subject}: ")), "{subject}: {what}");
-        assert!(!what.contains("partial writes"), "{subject}: decided before any write");
-        assert_eq!(t.snapshot(w), before, "{subject}: nothing written");
+        let item = make(&mut t);
+        let before = t.snapshot(item);
+        let e = initialize(&mut t.vm, item, false, false).unwrap_err();
+        assert!(matches!(e, VmError::Script { ref message, .. } if message.starts_with("IAS-NO-DEFINITION:")), "{e:?}");
+        assert_eq!(t.snapshot(item), before, "nothing written");
     }
 }
 
-/// The base grade's rounding (section 3): 2x + 0.5 in single precision, to the nearest int with ties to even, then
-/// halved toward minus infinity. A half goes up for negative values too, and just below a half the single-precision
-/// step rounds up.
+/// Sections 3.3 & 3.4 retired: context-dependent `AttributeSlotBaseGrade`, `BaseModifierValue`, and `PerGradeUpgrade`
+/// evaluate with `(item, None)` against the updated `TempStatModifier`; unpacked and duplicate slots write at
+/// `dest = K` (distinct kept names) and name-part seeding upgrades the highest-index duplicate in place without
+/// re-clamping.
+#[test]
+fn context_eval_and_unpacked_or_duplicate_slots_follow_native_rules() {
+    // Context-dependent evaluation: TempStatModifier is updated to EffectGrade before BaseModifierValue/PerGradeUpgrade
+    // evaluate with (item, None).
+    let mut t = Toy::new(ParityMode::Off);
+    let ua = t.up("A", 4, true); // base 1 + 4 = 5
+    let bmv = t.init_prop_attr("TempStatModifier", 10.0); // reads grade=5 * 10 = 50
+    let per = t.init_prop_attr("TempStatModifier", 2.0); // reads grade=5 * 2 = 10
+    let ea = t.effect("A", 0.0, 0.0, vec![("BaseModifierValue", bmv), ("PerGradeUpgrade", per)]);
+    let d = t.definition(vec![ua], vec![ea], 19, 1.0);
+    let w = t.weapon(Some(d), &[], true);
+    t.set(w, "TempStatModifier", Value::Float(999.0));
+    initialize(&mut t.vm, w, false, false).unwrap();
+    // Base = 50, Per = 10, steps = 5 - 1 = 4 -> Computed = 50 + 4 * 10 = 90.
+    assert_eq!(t.summary(w, 0).2, Value::Int(5));
+    assert_eq!(t.summary(w, 0).3, Value::Float(90.0));
+    assert_eq!(t.get(w, "TempStatModifier"), Value::Float(5.0));
+
+    // Unpacked slots (section 3.4): slot 1 is activated with "A" while slot 0 is inactive.
+    // Distinct kept names K = 1 -> new slot "B" writes at dest = 1 (overwriting slot 1!).
+    let mut t = Toy::new(ParityMode::Off);
+    let ub = t.up("B", 1, true);
+    let eb = t.effect("B", 3.0, 0.0, vec![]);
+    let d = t.definition(vec![ub], vec![eb], 19, 1.0);
+    let w = t.weapon(Some(d), &[], true);
+    let a = t.name("A");
+    t.put_slot(w, 1, vec![("SlotName", a), ("bActivated", Value::Bool(true)), ("EffectGrade", Value::Int(7))]);
+    initialize(&mut t.vm, w, false, false).unwrap();
+    let b = t.name("B");
+    assert_eq!(t.summary(w, 0).1, Value::Bool(false), "slot 0 untouched");
+    assert_eq!(t.summary(w, 1), (b, Value::Bool(true), Value::Int(2), Value::Float(3.0)), "dest = K = 1 overwrote slot 1");
+
+    // Duplicate activated slot names in name-part pass: slots 0 and 2 both activated with "A".
+    // Seeding overwrites duplicate keys in ascending order, so slot 2 (highest index) is upgraded in place!
+    let mut t = Toy::new(ParityMode::Off);
+    let pa = t.up("A", 5, false);
+    let prefix = t.holder("Test.Part", "Prefix", vec![pa], vec![]);
+    let d = t.definition(vec![], vec![], 19, 1.0);
+    let w = t.weapon(Some(d), &[("PrefixPartDefinition", prefix)], false);
+    let a = t.name("A");
+    t.put_slot(w, 0, vec![("SlotName", a.clone()), ("bActivated", Value::Bool(true)), ("EffectGrade", Value::Int(1))]);
+    t.put_slot(w, 2, vec![("SlotName", a), ("bActivated", Value::Bool(true)), ("EffectGrade", Value::Int(2))]);
+    initialize(&mut t.vm, w, false, true).unwrap();
+    assert_eq!(t.summary(w, 0).2, Value::Int(1), "lower index untouched");
+    assert_eq!(t.summary(w, 2).2, Value::Int(7), "highest index upgraded in place (2 + 5)");
+}
+
+/// Section 3.6 (`IAS-RUNTIME-SKILL` retired): 3-tier transient runtime `SkillDefinition` factory (`WillowWeapon` base,
+/// `WillowItem` `DURATION_Infinite (0)`, `WillowUsableItem` `DURATION_Timed (1)` with `InitialDuration = 0.0`), timed
+/// mode (`ATTRSLOTEFFECTMODE_Timed (1)` evaluating `AttributeSlotEffectSkillDuration`), and `InitializeAttributeSlots(true)`
+/// constructing two distinct skills.
+#[test]
+fn runtime_skill_factory_builds_transient_skills_for_all_three_tiers() {
+    let run_tier = |class: &str, mode: u8, dur_const: f32, include_allies: bool, name_parts: bool| {
+        let mut t = Toy::new(ParityMode::Off);
+        let ua = t.up("A", 1, true);
+        let attr_mod = t.obj("Engine.AttributeDefinition", "ModAttr");
+        let attr_con = t.obj("Engine.AttributeDefinition", "ConAttr");
+        let inst_name = t.name("InstData");
+        let skill_flags = vec![
+            ("bExternalSlot", Value::Bool(true)),
+            ("bRunEffectsAsSkill", Value::Bool(true)),
+            ("bIncludeAlliesAsTarget", Value::Bool(include_allies)),
+            ("TargetInstanceDataName", inst_name),
+            ("AttributeToModify", Value::Object(Some(attr_mod))),
+            ("ConstraintAttribute", Value::Object(Some(attr_con))),
+        ];
+        let ea = t.effect("A", 2.0, 3.0, skill_flags);
+        let d = t.definition(vec![ua], vec![ea], 19, 1.0);
+        t.set(d, "AttributeSlotEffectMode", Value::Byte(mode));
+        let dur_init = t.init(dur_const);
+        t.set(d, "AttributeSlotEffectSkillDuration", dur_init);
+        let item = t.obj(class, "TestItem");
+        let is_weapon = t.vm.space.classes.is_child_of(t.class(class), t.class("WillowGame.WillowWeapon"));
+        let (ty, field_name) = if is_weapon { (t.wdata, "WeaponTypeDefinition") } else { (t.idata, "ItemDefinition") };
+        let data = t.st(ty, vec![(field_name, Value::Object(Some(d)))]);
+        t.set(item, "DefinitionData", data);
+        t.set(item, "Role", Value::Byte(3));
+        initialize(&mut t.vm, item, name_parts, false).unwrap();
+        let skill = match t.get(item, "RuntimeAttributeSlotSkill") {
+            Value::Object(Some(s)) => s,
+            other => panic!("expected RuntimeAttributeSlotSkill for {class}, got {other:?}"),
+        };
+        let hdr = t.vm.space.heap.get(skill).unwrap();
+        assert_eq!(hdr.outer, Some(item));
+        assert_eq!(hdr.origin, Origin::Runtime);
+        assert_eq!(hdr.name, ow_object::ids::NameId::NONE);
+        assert_eq!(t.get(skill, "BaseRange"), Value::Float(1_000_000_000.0));
+        let dur_type = t.get(skill, "DurationType");
+        let init_dur = t.get(skill, "InitialDuration");
+        let effs = t.get(skill, "SkillEffectDefinitions");
+        let eff0 = &effs.elements().unwrap()[0];
+        assert_eq!(t.f(eff0, "AttributeToModify"), Value::Object(Some(attr_mod)));
+        assert_eq!(t.f(eff0, "bIncludeSelfAsTarget"), Value::Bool(true));
+        assert_eq!(t.f(eff0, "EffectTarget"), Value::Byte(if include_allies { 2 } else { 0 }));
+        assert_eq!(t.f(eff0, "GradeToStartApplyingEffect"), Value::Int(1));
+        assert_eq!(t.f(eff0, "PerGradeUpgradeInterval"), Value::Int(1));
+        let bmv = t.f(eff0, "BaseModifierValue");
+        assert_eq!(t.f(&bmv, "BaseValueConstant"), Value::Float(1.0));
+        assert_eq!(t.f(&bmv, "BaseValueAttribute"), Value::Object(Some(attr_con)));
+        assert_eq!(t.f(&bmv, "BaseValueScaleConstant"), Value::Float(5.0)); // 2 + (2 - 1) * 3
+        let total_skills = t.vm.space.heap.live(&t.vm.space.classes, t.class("WillowGame.SkillDefinition")).count();
+        (dur_type, init_dur, total_skills)
+    };
+
+    // Tier 1: WillowWeapon / WillowTurretWeapon (Default mode leaves defaults 0 / 0.0; Timed mode sets 1 / 12.5).
+    assert_eq!(run_tier("WillowGame.WillowWeapon", 0, 0.0, false, false), (Value::Byte(0), Value::Float(0.0), 1));
+    assert_eq!(run_tier("WillowGame.WillowTurretWeapon", 1, 12.5, true, false), (Value::Byte(1), Value::Float(12.5), 1));
+    // Tier 2: WillowItem (Default mode sets DURATION_Infinite = 0).
+    assert_eq!(run_tier("WillowGame.WillowItem", 0, 0.0, false, false), (Value::Byte(0), Value::Float(0.0), 1));
+    // Tier 3: WillowUsableItem / WillowMissionItem (Default mode sets DURATION_Timed = 1, InitialDuration = 0.0).
+    assert_eq!(run_tier("WillowGame.WillowUsableItem", 0, 0.0, false, false), (Value::Byte(1), Value::Float(0.0), 1));
+    assert_eq!(run_tier("WillowGame.WillowMissionItem", 0, 0.0, false, false), (Value::Byte(1), Value::Float(0.0), 1));
+    // InitializeAttributeSlots(true): constructs TWO distinct runtime skills (one per value pass).
+    assert_eq!(run_tier("WillowGame.WillowWeapon", 0, 0.0, false, true).2, 2);
+}
+
+/// Hub ruling R2 (section 3.5): `round_base_grade` computes `2.0 * x + 0.5` in double precision rounded to `f32`,
+/// converts via x86 round-ties-to-even (`-2147483648` for NaN/Inf/out-of-range), and shifts right by 1 (`-1073741824`).
 #[test]
 fn the_base_grade_rounds_as_the_note_says() {
-    for (x, n) in [(1.5f32, 2), (2.5, 3), (-0.5, 0), (-1.5, -1), (-2.5, -2), (0.49999997, 1), (0.4, 0), (1.0, 1), (-1_073_741_824.0, -1_073_741_824)] {
+    for (x, n) in [
+        (1.5f32, 2),
+        (2.5, 3),
+        (-0.5, 0),
+        (-1.5, -1),
+        (-2.5, -2),
+        (0.49999997, 1),
+        (0.4, 0),
+        (1.0, 1),
+        (-1_073_741_824.0, -1_073_741_824),
+    ] {
         assert_eq!(round_base_grade(x, "t").unwrap(), n, "{x}");
     }
-    // 2x + 0.5 = -2^31 converts exactly (above); at 2^31 and past -2^31, or not finite, it is refused.
+    // Hub ruling R2: out-of-range / NaN / Inf yield integer-indefinite (-2147483648 >> 1 = -1073741824).
     for x in [1.1e9f32, -1.1e9, 1_073_741_824.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-        let (_, what) = not_yet(&round_base_grade(x, "t").unwrap_err());
-        assert!(what.starts_with("IAS-ROUNDING-RANGE: "), "{x}: {what}");
+        assert_eq!(round_base_grade(x, "t").unwrap(), -1_073_741_824, "{x}");
     }
 }
 
