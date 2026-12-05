@@ -1031,10 +1031,10 @@ pub fn award_combat_experience_to_party_off(
         let Some(owner) = scalar_object_opt(vm, pri, "Owner", WHAT_AWARD)? else {
             continue;
         };
-        resident(vm, owner)?;
         if !is_a(vm, owner, "WillowGame.WillowPlayerController")? {
             continue;
         }
+        resident(vm, owner)?;
         let balanced_fn = if enemy_level_fn.is_some()
             && level_diff_rows.as_ref().is_some_and(|rows| !rows.is_empty())
         {
@@ -1043,15 +1043,11 @@ pub fn award_combat_experience_to_party_off(
             None
         };
         let player_level = match scalar_object_opt(vm, owner, "PlayerReplicationInfo", WHAT_AWARD)? {
-            Some(wpri) => {
+            Some(wpri) if is_a(vm, wpri, "WillowGame.WillowPlayerReplicationInfo")? => {
                 resident(vm, wpri)?;
-                if is_a(vm, wpri, "WillowGame.WillowPlayerReplicationInfo")? {
-                    scalar_int(vm, wpri, "ExpLevel", WHAT_AWARD)?
-                } else {
-                    0
-                }
+                scalar_int(vm, wpri, "ExpLevel", WHAT_AWARD)?
             }
-            None => 0,
+            _ => 0,
         };
         let pt_mult = combat_playthrough_multiplier_off(vm, willow_globals, pt, player_level, WHAT_AWARD)?;
         let earn_fn = preflight_player_exp_earn_off(vm, owner, WHAT_AWARD)?;
@@ -1253,11 +1249,9 @@ pub fn exp_earn_off(
     };
 
     let cap: f32 = if let Some(owner) = pool_owner
-        && {
-            resident(vm, owner)?;
-            is_a(vm, owner, "WillowGame.WillowPlayerController")?
-        }
+        && is_a(vm, owner, "WillowGame.WillowPlayerController")?
     {
+        resident(vm, owner)?;
         let max_level = get_max_exp_level_off(vm, owner)?;
         get_exp_points_required_for_level_off(vm, owner, max_level)? as f32
     } else {
@@ -1377,10 +1371,10 @@ fn preflight_snapshot_exp_pool_off(vm: &Vm, pool: ObjRef) -> Result<(), VmError>
 /// `ExperienceResourcePool.ApplyExpPointsToExpLevel(bool bCheated)` in `ParityMode::Off`
 /// (reconciled #848 @ `081f626` §2.4 step 5; review r1 of #852 MED-4 & LOW-6, UNVERIFIED in game).
 pub fn apply_exp_points_to_exp_level_off(vm: &mut Vm, pool: ObjRef, cheated: bool) -> Result<(), VmError> {
-    resident(vm, pool)?;
     if !is_a(vm, pool, "WillowGame.ExperienceResourcePool")? {
         return Err(bad(WHAT_APPLY, "receiver is not an ExperienceResourcePool"));
     }
+    resident(vm, pool)?;
     let Some(def) = scalar_object_opt(vm, pool, "Definition", WHAT_APPLY)? else {
         return Ok(());
     };
@@ -1388,17 +1382,17 @@ pub fn apply_exp_points_to_exp_level_off(vm: &mut Vm, pool: ObjRef, cheated: boo
     let Some(wpc) = pool_owner_off(vm, pool, WHAT_APPLY)? else {
         return Ok(());
     };
-    resident(vm, wpc)?;
     if !is_a(vm, wpc, "WillowGame.WillowPlayerController")? {
         return Ok(());
     }
+    resident(vm, wpc)?;
     let Some(pri) = scalar_object_opt(vm, wpc, "PlayerReplicationInfo", WHAT_APPLY)? else {
         return Ok(());
     };
-    resident(vm, pri)?;
     if !is_a(vm, pri, "WillowGame.WillowPlayerReplicationInfo")? {
         return Ok(());
     }
+    resident(vm, pri)?;
     // Fitted guard (reconciled #848 §2.4 step 5, UNVERIFIED (fitted)): requires WPC.PlayerClass != None.
     let Some(pclass) = scalar_object_opt(vm, wpc, "PlayerClass", WHAT_APPLY)? else {
         return Ok(());
@@ -1409,6 +1403,15 @@ pub fn apply_exp_points_to_exp_level_off(vm: &mut Vm, pool: ObjRef, cheated: boo
     preflight_snapshot_exp_pool_off(vm, pool)?;
     // Fitted guard flag (reconciled #848 §2.4 step 5, UNVERIFIED (fitted)): WillowPlayerController.bSuppressCoopLevelUpDing.
     let suppress_before = scalar_bool(vm, wpc, "bSuppressCoopLevelUpDing", WHAT_APPLY)?;
+    let wpc_class_pre = vm.space.heap.get(wpc)?.class;
+    let p_suppress = vm
+        .space
+        .prop(wpc_class_pre, "bSuppressCoopLevelUpDing")
+        .ok_or_else(|| bad(WHAT_APPLY, "WPC declares no bSuppressCoopLevelUpDing"))?;
+    vm.space
+        .heap
+        .check_write_in(&vm.space.classes, wpc, PropAddr::scalar(p_suppress), &[], &Value::Bool(false))
+        .map_err(|e| bad(WHAT_APPLY, e.to_string()))?;
     let _ = scalar_int(vm, pri, "LevelUpCount", WHAT_APPLY)?;
 
     let current = scalar_float(vm, pool, "CurrentValue", WHAT_APPLY)?;
@@ -1496,6 +1499,10 @@ pub fn apply_exp_points_to_exp_level_off(vm: &mut Vm, pool: ObjRef, cheated: boo
                     .ok_or_else(|| bad(WHAT_APPLY, "PRI.LevelUpCount overflow"))?;
                 vm.space.write(pri, PropAddr::scalar(p), Value::Int(next_count))?;
                 vm.log.push(HEADLESS_LEVEL_REPLICATION_LINE.into());
+            } else {
+                // Reconciled #848 §2.4 step 5: cap/non-positive stop on entry or all-suppressed loop clears
+                // WPC.bSuppressCoopLevelUpDing = false before running the pool snapshot tail.
+                vm.space.write(wpc, PropAddr::scalar(p_suppress), Value::Bool(false))?;
             }
             // LOW-6 & MED-4: Pool snapshot tail runs unconditionally (even when did_level_up == false), never writing MaxValue.
             snapshot_exp_pool_off(vm, pool)?;
@@ -1505,16 +1512,7 @@ pub fn apply_exp_points_to_exp_level_off(vm: &mut Vm, pool: ObjRef, cheated: boo
     } else {
         // Clear fitted suppress flag (UNVERIFIED (fitted)), then run the pool snapshot tail.
         let before = ow_world::pools::Counters::read(vm);
-        let wpc_class = vm.space.heap.get(wpc)?.class;
-        let p = vm
-            .space
-            .prop(wpc_class, "bSuppressCoopLevelUpDing")
-            .ok_or_else(|| bad(WHAT_APPLY, "WPC declares no bSuppressCoopLevelUpDing"))?;
-        vm.space
-            .heap
-            .check_write_in(&vm.space.classes, wpc, PropAddr::scalar(p), &[], &Value::Bool(false))
-            .map_err(|e| bad(WHAT_APPLY, e.to_string()))?;
-        vm.space.write(wpc, PropAddr::scalar(p), Value::Bool(false))?;
+        vm.space.write(wpc, PropAddr::scalar(p_suppress), Value::Bool(false))?;
         snapshot_exp_pool_off(vm, pool).map_err(|e| ow_world::pools::after_counted_writes(vm, before, e))?;
     }
     Ok(())

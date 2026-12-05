@@ -953,6 +953,7 @@ fn exp_earn_and_apply_exp_handle_clamping_scales_snapshot_tail_and_multi_level_u
     x.vm.call(x.fn_apply, Some(pool), vec![Value::Bool(false)]).unwrap();
     assert_eq!(x.get(pri, "ExpLevel"), Value::Int(4));
     assert_eq!(x.get(pri, "LevelUpCount"), Value::Int(1), "bSuppressCoopLevelUpDing suppressed LevelUpCount");
+    assert_eq!(x.get(wpc, "bSuppressCoopLevelUpDing"), Value::Bool(false), "all-suppressed loop clears suppress flag");
     assert_eq!(x.get(pool, "MaxValue"), Value::Float(77.0), "MaxValue untouched");
     assert_eq!(x.get(pool, "bCreatedAndNotModified"), Value::Bool(false), "tail ran even with did_level_up == false");
     assert_eq!(x.get(pool, "LastCurrentValue"), Value::Float(1600.0));
@@ -961,6 +962,7 @@ fn exp_earn_and_apply_exp_handle_clamping_scales_snapshot_tail_and_multi_level_u
 
     // Else branch (CurrentValue < ExpPointsNextLevelAt): clears bSuppressCoopLevelUpDing = false, keeps
     // bCreatedAndNotModified == true when |CurrentValue - LastCurrentValue| <= 0.0001.
+    x.set(wpc, "bSuppressCoopLevelUpDing", Value::Bool(true));
     x.set(pool, "bCreatedAndNotModified", Value::Bool(true));
     x.set(pool, "CurrentValue", Value::Float(1600.00005));
     x.set(pool, "LastCurrentValue", Value::Float(1600.0));
@@ -979,14 +981,31 @@ fn exp_earn_and_apply_exp_handle_clamping_scales_snapshot_tail_and_multi_level_u
     assert_eq!(x.get(pri, "ExpLevel"), Value::Int(50));
     assert_eq!(x.get(pri, "LevelUpCount"), Value::Int(2));
 
-    // ExpPointsNextLevelAt < 1 stops loop immediately without calling ExpLevelUp, while still running snapshot tail.
+    // ExpPointsNextLevelAt < 1 stops loop immediately without calling ExpLevelUp, clears bSuppressCoopLevelUpDing,
+    // and still runs snapshot tail.
+    x.set(wpc, "bSuppressCoopLevelUpDing", Value::Bool(true));
     x.set(pri, "ExpLevel", Value::Int(4));
     x.set(pri, "ExpPointsNextLevelAt", Value::Int(0));
     x.set(pool, "LastMaxValue", Value::Float(-9.0));
     let log_count = x.level_up_log.borrow().len();
     x.vm.call(x.fn_apply, Some(pool), vec![Value::Bool(false)]).unwrap();
     assert_eq!(x.level_up_log.borrow().len(), log_count);
+    assert_eq!(x.get(wpc, "bSuppressCoopLevelUpDing"), Value::Bool(false));
     assert_eq!(x.get(pool, "LastMaxValue"), Value::Float(77.0));
+
+    // Class ancestry checks precede residency: slotless non-ExperienceResourcePool receiver returns Script error,
+    // and slotless non-WPC pool owner in ApplyExpPointsToExpLevel returns Ok(()) cleanly.
+    let wrong_pool = x.make("Engine.Actor");
+    x.vm.space.heap.get_mut(wrong_pool).unwrap().slots.clear();
+    assert!(matches!(
+        apply_exp_points_to_exp_level_off(&mut x.vm, wrong_pool, false),
+        Err(VmError::Script { .. })
+    ));
+    let non_wpc_owner = x.make("WillowGame.WillowAIPawn");
+    x.vm.space.heap.get_mut(non_wpc_owner).unwrap().slots.clear();
+    x.set(pool, "Owner", Value::Object(Some(non_wpc_owner)));
+    apply_exp_points_to_exp_level_off(&mut x.vm, pool, false).unwrap();
+    x.set(pool, "Owner", Value::Object(Some(wpc)));
 
     // ExpPointsLoadedFromSavedGame > cap is returned by GetExpPoints.
     x.set(wpc, "ExpPointsLoadedFromSavedGame", Value::Int(cap + 500));
