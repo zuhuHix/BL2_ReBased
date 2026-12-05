@@ -20,6 +20,12 @@ the same per-component attach, and the same layer and answers, and contradicts n
 port's spawn never runs the component attach step, so a spawned mind's `WillowAIComponent` keeps `Owner` None, and
 under #600's ruling that component's `QueryInterface` refuses with NotRead.
 
+**Read since (2026-12-05, decision `2026-12-05-86`):** `docs/verification/NATIVE_COMPONENT_ATTACH_AND_HIT_REGION_CAP_GAPS.md`
+section 2 closes all 6 remaining `NotRead` stops in `crates/ow-world/src/actors/component_attach.rs`, recording the
+`MarkComponentsAsDirty` pre-pass over `AllComponents`, duplicate `Components` handling, `ConditionalAttach`
+already-attached branches, identical attach/detach/transform entries across all 5 `AIComponent` classes, and
+`NotPorted` reclassifications for uncloned/unloaded components (all UNVERIFIED in game).
+
 ## Summary
 
 | Question | Answer | Confidence | Status |
