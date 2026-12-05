@@ -48,6 +48,9 @@ fn willow_game() -> Vec<u8> {
     native_function(&mut t, pawn, "InitializeBehaviorProviders");
     let controller = t.class("WillowPlayerController", object);
     native_function(&mut t, controller, "UpdateInputContext");
+    // Lane IMPL-COMBAT-GET-INVENTORY-PAWN: GetInventoryPawn declared so combat::world() and ow_inventory::manager::Pack
+    // both exercise register_get_inventory_pawn with zero duplicate registration and zero shadow-audit record.
+    native_function(&mut t, controller, "GetInventoryPawn");
     let weapon = t.class("WillowWeapon", object);
     script_function(&mut t, weapon, "CalculateWeaponBaseValues");
     // Lane IMPL-COMBAT-INVENTORY-ITERATORS: ItemActors declared so combat::world() and ow_inventory::manager::Pack
