@@ -284,12 +284,18 @@ is marked dirty for replication.
      unbased (the list is copied first, then cleared); each actor in `Touching` whose own touching list includes this actor
      gets an untouch (script `UnTouch` is sent through the normal touch-removal routine); then `SetOwner(None)`
      (which sends `LostChild` to the old owner); then the world and, if present, the net driver are told so they drop the
-     actor. After each step the routine stops if the actor was already finalised.
+     actor. *(The earlier summary "After each step the routine stops if the actor was already finalised" is superseded
+     by [NATIVE_ACTOR_DESTROY_REENTRANT.md](NATIVE_ACTOR_DESTROY_REENTRANT.md) §2: the five exact `bDeleteMe` completion
+     checkpoints are after `EndState`, after receiver `Base` unbasing, immediately after emptying `Attached`, after each
+     reciprocal `EndTouch`, and after `SetOwner(None)` — not immediately after `Destroyed()` or
+     `PostScriptDestroyed()`.)*
   7. The actor is removed from the level list, `bDeleteMe` is set, the component list is cleared and finalised.
 - **Calls into script, in order:** Kismet destroyed events, `EndState`, `Destroyed`, `UnTouch` on touched actors,
   `LostChild` on the old owner.
-- **Edge cases:** destroying inside `BeginState`, `EndState` or `Destroyed` is tolerated: every later step re-checks the
-  destroyed flag. In a world that has not begun play the destroy is the simplified editor path (not read).
+- **Edge cases:** destroying inside `BeginState`, `EndState` or `Destroyed` is tolerated (see
+  [NATIVE_ACTOR_DESTROY_REENTRANT.md](NATIVE_ACTOR_DESTROY_REENTRANT.md) §2 for the exact five `bDeleteMe` completion
+  checkpoints, superseding the earlier "every later step re-checks" summary). In a world that has not begun play the
+  destroy is the simplified editor path (not read).
 - **Implementer checklist:** `Destroy` on a destroyed actor returns true; static and no-delete actors refuse; the event
   order above; clear `Attached` bases and untouch neighbours; `LifeSpan` expiry calls the same routine with no extra
   script event (there is no `LifeSpanExpired` event in this tick path).
