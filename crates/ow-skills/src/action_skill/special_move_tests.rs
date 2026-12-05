@@ -2010,3 +2010,70 @@ fn a_lazy_anim_node_is_not_read() {
     assert!(x.world.vm.defs.is_unloaded(&x.world.vm.space, lazy), "still unloaded");
     assert_eq!(x.get(component, "SMBlendNode"), Value::Object(None), "no cache");
 }
+
+/// Lane IMPL-COMBAT-SPECIAL-MOVE-WIRING: `special_move::register` and `ow_skills::action_skill::Pack` are idempotent
+/// in either order with zero shadows, `Reference` binds nothing, and an external pre-binding still surfaces in the
+/// shadow audit.
+#[test]
+fn special_move_register_is_idempotent_with_pack_in_both_orders() {
+    let dir = std::env::temp_dir().join(format!(
+        "ow-sm-idempotent-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("Engine.upk"), engine(Variant::Good)).unwrap();
+    std::fs::write(dir.join("GearboxFramework.upk"), gearbox(Variant::Good)).unwrap();
+
+    let new_vm = |mode: ParityMode| {
+        let defs = DefStore::open(dir.clone(), IdentityPolicy::FirstInScanOrder, mode).unwrap();
+        let attrs = AttributeSystem::standard().unwrap();
+        let mut vm = Vm::new(ObjectSpace::new(), defs, Rc::new(attrs), mode).with_stub_policy(StubPolicy::refuse_all());
+        vm.audit_native_shadows();
+        vm
+    };
+
+    // Order 1: special_move::register first, then action_skill::Pack.
+    let mut vm1 = new_vm(ParityMode::Off);
+    register(&mut vm1).unwrap();
+    super::super::Pack.register(&mut vm1).unwrap();
+    assert!(vm1.native_shadows().is_empty(), "order 1 shadows: {:#?}", vm1.native_shadows());
+    for path in PATHS {
+        let f = vm1.find_function(path).unwrap();
+        assert!(vm1.is_bound(f), "{path} bound (order 1)");
+    }
+
+    // Order 2: action_skill::Pack first, then special_move::register.
+    let mut vm2 = new_vm(ParityMode::Off);
+    super::super::Pack.register(&mut vm2).unwrap();
+    register(&mut vm2).unwrap();
+    assert!(vm2.native_shadows().is_empty(), "order 2 shadows: {:#?}", vm2.native_shadows());
+    for path in PATHS {
+        let f = vm2.find_function(path).unwrap();
+        assert!(vm2.is_bound(f), "{path} bound (order 2)");
+    }
+
+    // External pre-binding of Play still surfaces in native_shadows on first register().
+    let mut vm3 = new_vm(ParityMode::Off);
+    let play_fn = vm3.find_function(PATHS[5]).unwrap();
+    let play_key = vm3.function(play_fn).unwrap().native_key.clone().unwrap();
+    vm3.register_native(&play_key, Rc::new(|_| Ok(Value::Float(0.0)))).unwrap();
+    register(&mut vm3).unwrap();
+    assert!(
+        vm3.native_shadows().iter().any(|s| s.key == play_key),
+        "external pre-binding must still surface in shadow audit: {:#?}",
+        vm3.native_shadows()
+    );
+
+    // Reference mode binds none of PATHS.
+    let mut vm_ref = new_vm(ParityMode::Reference);
+    register(&mut vm_ref).unwrap();
+    for path in PATHS {
+        let f = vm_ref.find_function(path).unwrap();
+        assert!(!vm_ref.is_bound(f), "{path} unbound in Reference");
+    }
+
+    drop((vm1, vm2, vm3, vm_ref));
+    let _ = std::fs::remove_dir_all(&dir);
+}

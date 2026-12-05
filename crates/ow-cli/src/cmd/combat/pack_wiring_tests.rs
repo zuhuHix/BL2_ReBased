@@ -128,6 +128,43 @@ fn engine() -> Vec<u8> {
     t.build()
 }
 
+/// `GearboxFramework`: `GearboxPawn.GetSMComponent` and `SpecialMoveComponent` / `SpecialMoveDefinition` natives
+/// (lane IMPL-COMBAT-SPECIAL-MOVE-WIRING) so `combat::world()` and `ow_skills::action_skill::Pack` both exercise
+/// `special_move::register` and `register_get_sm_component` with zero duplicate error and zero extra shadow.
+fn gearbox_framework() -> Vec<u8> {
+    let mut t = ScriptToy::with_imports(&[
+        "Class",
+        "Function",
+        "BoolProperty",
+        "FloatProperty",
+        "NameProperty",
+        "ObjectProperty",
+        "ClassProperty",
+        "InterfaceProperty",
+    ]);
+    let object = t.class("Object", 0);
+    let pawn = t.class("GearboxPawn", object);
+    native_with(&mut t, pawn, "GetSMComponent", &[]);
+    let def = t.class("SpecialMoveDefinition", object);
+    native_with(&mut t, def, "GetSMDToPlay", &[("Interface", "SMI", 0, object)]);
+    native_with(&mut t, def, "IsLocalAuthority", &[("Interface", "SMI", 0, object)]);
+    let comp = t.class("SpecialMoveComponent", object);
+    let play_params = [
+        ("Object", "NewSMD", 0, object),
+        ("Float", "PlayRateScale", CPF_OPT, 0),
+        ("Float", "Duration", CPF_OPT, 0),
+        ("Name", "CallbackName", CPF_OPT, 0),
+        ("Object", "CallbackObject", CPF_OPT, object),
+        ("Object", "Data", CPF_OPT, object),
+    ];
+    native_with(&mut t, comp, "Play", &play_params);
+    native_with(&mut t, comp, "PlayLocal", &play_params);
+    native_with(&mut t, comp, "Queue", &play_params);
+    native_with(&mut t, comp, "GetSMNode", &[]);
+    native_with(&mut t, comp, "IsPlayingClass", &[("Class", "SMClass", 0, object)]);
+    t.build()
+}
+
 #[test]
 fn the_slice_gate_s_packs_register_together_with_no_duplicate_key() {
     let dir = std::env::temp_dir().join(format!(
@@ -139,6 +176,7 @@ fn the_slice_gate_s_packs_register_together_with_no_duplicate_key() {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("WillowGame.upk"), willow_game()).unwrap();
     std::fs::write(dir.join("Engine.upk"), engine()).unwrap();
+    std::fs::write(dir.join("GearboxFramework.upk"), gearbox_framework()).unwrap();
     audit_new_vms(true);
     // link 1's world (`--combat-run`): the world's own natives, then its packs, the kernel pack among them.
     let built = world(&dir, ParityMode::Off);
@@ -175,6 +213,13 @@ fn the_slice_gate_s_packs_register_together_with_no_duplicate_key() {
         .filter(|s| s.key == ow_inventory::equip::natives::ADD_MODIFIER)
         .all(|s| s.bound_by.replace('\\', "/").ends_with("ow-combat/src/protection_timer.rs"));
     assert!(combat_add_bound, "the combat world binds AddAttributeModifier first: {all:#?}");
+    // Checked after `native_shadows()` because `is_bound` / `has_native` record shadow checks under audit_new_vms.
+    let sm_play = world.vm.find_function("GearboxFramework.SpecialMoveComponent.Play").unwrap();
+    assert!(world.vm.is_bound(sm_play), "SpecialMoveComponent.Play is bound in Off");
+    assert!(
+        world.vm.has_native(ow_skills::action_skill::GET_SM_COMPONENT),
+        "GearboxPawn.GetSMComponent is bound in Off"
+    );
     // The key answers with the kernel pack's rule: its declaration check, not a placeholder's NotRead.
     let class = world.vm.find_class("WillowGame.WillowPawn").unwrap();
     let pawn = world.vm.instantiate(class, "Pawn").unwrap();

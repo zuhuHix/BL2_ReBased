@@ -1062,9 +1062,19 @@ fn queue(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     Ok(Value::None)
 }
 
-/// Binds the module's natives in `ParityMode::Off`; Reference binds nothing (module documentation).
+/// Marker service: [`register`] already bound the special-move natives on this VM, so repeat calls (for example
+/// `ow_skills::action_skill::Pack` after the combat world's Off set-up, or vice versa) are a no-op with zero extra
+/// shadow records. Any external binding before our first call still runs through `bind` and surfaces in the shadow
+/// audit.
+struct SpecialMoveBound;
+
+/// Binds the module's natives in `ParityMode::Off`; Reference binds nothing (module documentation). Idempotent across
+/// repeat calls on the same VM (`SpecialMoveBound` marker).
 pub fn register(vm: &mut Vm) -> Result<(), VmError> {
     if vm.parity != ow_core::ParityMode::Off {
+        return Ok(());
+    }
+    if vm.service::<SpecialMoveBound>().is_some() {
         return Ok(());
     }
     if vm.service::<Deferred>().is_none() {
@@ -1091,6 +1101,7 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
     for (path, f) in natives {
         bind(vm, path, f)?;
     }
+    vm.add_service(SpecialMoveBound)?;
     Ok(())
 }
 

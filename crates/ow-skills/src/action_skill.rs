@@ -687,7 +687,7 @@ impl NativePack for Pack {
             }),
         )?;
         register_events(vm)?;
-        register_sm_component(vm)?;
+        register_get_sm_component(vm)?;
         special_move::register(vm)?;
         flag_expression::register(vm)?;
         provider_definition::register(vm)?;
@@ -799,7 +799,15 @@ pub const GET_SM_COMPONENT: &str = "GearboxPawn.GetSMComponent()";
 /// The record of the special-move component native.
 pub const RECORD_SM_COMPONENT: &str = "NATIVE_SPECIAL_MOVE_COMPONENT.md";
 
-/// `GearboxPawn.GetSMComponent()`, coded from NATIVE_SPECIAL_MOVE_COMPONENT.md alone (UNVERIFIED in the running game):
+/// Marker service: [`register_get_sm_component`] already bound [`GET_SM_COMPONENT`] on this VM, so repeat calls (for
+/// example `ow_skills::action_skill::Pack` after the combat world's Off set-up, or vice versa) reuse it without a
+/// duplicate-native error. Any external binding of the key still hits `Vm::register_native`'s duplicate error.
+struct GetSmComponentBound;
+
+/// Binds `GearboxPawn.GetSMComponent()` in `ParityMode::Off`; Reference binds nothing (R3). Idempotent across repeat
+/// calls on the same VM (`GetSmComponentBound` marker).
+///
+/// Coded from NATIVE_SPECIAL_MOVE_COMPONENT.md alone (UNVERIFIED in the running game):
 /// the pawn's `SMComponent` as it is, nothing created, checked or registered; None when the field is None.
 ///
 /// The game's pawn is expected to hold its own instance of the component: a default sub-object, copied per actor at
@@ -813,11 +821,16 @@ pub const RECORD_SM_COMPONENT: &str = "NATIVE_SPECIAL_MOVE_COMPONENT.md";
 /// holding a non-object, is a typed error.
 ///
 /// Reference: unbound. The C++ has no stand-in, so the VM's stub policy answers, as before (R3).
-fn register_sm_component(vm: &mut Vm) -> Result<(), VmError> {
+pub fn register_get_sm_component(vm: &mut Vm) -> Result<(), VmError> {
     if vm.parity != ow_core::ParityMode::Off {
         return Ok(());
     }
-    vm.register_native(GET_SM_COMPONENT, Rc::new(get_sm_component))
+    if vm.service::<GetSmComponentBound>().is_some() {
+        return Ok(());
+    }
+    vm.register_native(GET_SM_COMPONENT, Rc::new(get_sm_component))?;
+    vm.add_service(GetSmComponentBound)?;
+    Ok(())
 }
 
 fn get_sm_component(c: &mut NativeCall<'_>) -> Result<Value, VmError> {

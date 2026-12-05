@@ -903,3 +903,101 @@ fn combat_world_binds_inventory_iterators_in_off_only() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// Lane IMPL-COMBAT-SPECIAL-MOVE-WIRING: the Off combat world binds `GearboxFramework.SpecialMoveComponent.*` /
+/// `SpecialMoveDefinition.*` and `GearboxPawn.GetSMComponent()` (idempotent with `ow_skills::action_skill::Pack`),
+/// while `ParityMode::Reference` leaves `GetSMComponent` and the non-stand-in special-move natives unbound (and keeps
+/// `ow-combat`'s Reference stand-in untouched on `Play`).
+#[test]
+fn combat_world_binds_special_move_and_get_sm_component_in_off_only() {
+    use ow_package::testkit::script::{CPF_OPT, FunctionSpec, Param, ScriptToy};
+    use ow_vm::api::NativePack;
+    const NATIVE: u32 = 0x400 | 0x20000;
+
+    let mut t_eng = ScriptToy::with_imports(&["Class", "Function"]);
+    let obj_e = t_eng.class("Object", 0);
+    let actor = t_eng.class("Actor", obj_e);
+    let pawn = t_eng.class("Pawn", actor);
+    t_eng.function(pawn, "IsAliveAndWell", &[], None, &[], &FunctionSpec::new(NATIVE, "IsAliveAndWell"), |_| None);
+    let eng_bytes = t_eng.build();
+
+    let mut t = ScriptToy::with_imports(&[
+        "Class",
+        "Function",
+        "BoolProperty",
+        "FloatProperty",
+        "NameProperty",
+        "ObjectProperty",
+        "ClassProperty",
+        "InterfaceProperty",
+    ]);
+    let object = t.class("Object", 0);
+    let gpawn = t.class("GearboxPawn", object);
+    t.function(gpawn, "GetSMComponent", &[], None, &[], &FunctionSpec::new(NATIVE, "GetSMComponent"), |_| None);
+    let def = t.class("SpecialMoveDefinition", object);
+    let smi_param = vec![Param { type_ref: object, ..Param::new("Interface", "SMI") }];
+    t.function(def, "GetSMDToPlay", &smi_param, None, &[], &FunctionSpec::new(NATIVE, "GetSMDToPlay"), |_| None);
+    t.function(def, "IsLocalAuthority", &smi_param, None, &[], &FunctionSpec::new(NATIVE, "IsLocalAuthority"), |_| None);
+    let comp = t.class("SpecialMoveComponent", object);
+    let play_params = vec![
+        Param { type_ref: object, ..Param::new("Object", "NewSMD") },
+        Param { flags: CPF_OPT, ..Param::new("Float", "PlayRateScale") },
+        Param { flags: CPF_OPT, ..Param::new("Float", "Duration") },
+        Param { flags: CPF_OPT, ..Param::new("Name", "CallbackName") },
+        Param { flags: CPF_OPT, type_ref: object, ..Param::new("Object", "CallbackObject") },
+        Param { flags: CPF_OPT, type_ref: object, ..Param::new("Object", "Data") },
+    ];
+    for name in ["Play", "PlayLocal", "Queue"] {
+        t.function(comp, name, &play_params, None, &[], &FunctionSpec::new(NATIVE, name), |_| None);
+    }
+    t.function(comp, "GetSMNode", &[], None, &[], &FunctionSpec::new(NATIVE, "GetSMNode"), |_| None);
+    let cls_param = vec![Param { type_ref: object, ..Param::new("Class", "SMClass") }];
+    t.function(comp, "IsPlayingClass", &cls_param, None, &[], &FunctionSpec::new(NATIVE, "IsPlayingClass"), |_| None);
+    let gb_bytes = t.build();
+
+    for mode in [ParityMode::Off, ParityMode::Reference] {
+        let dir = std::env::temp_dir().join(format!(
+            "ow-cli-combat-sm-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("Engine.upk"), &eng_bytes).unwrap();
+        std::fs::write(dir.join("GearboxFramework.upk"), &gb_bytes).unwrap();
+
+        let mut w = world(&dir, mode).expect("combat world");
+        let off = mode == ParityMode::Off;
+        let play_fn = w.vm.find_function("GearboxFramework.SpecialMoveComponent.Play").unwrap();
+        let queue_fn = w.vm.find_function("GearboxFramework.SpecialMoveComponent.Queue").unwrap();
+        let node_fn = w.vm.find_function("GearboxFramework.SpecialMoveComponent.GetSMNode").unwrap();
+        let to_play_fn = w.vm.find_function("GearboxFramework.SpecialMoveDefinition.GetSMDToPlay").unwrap();
+        let auth_fn = w.vm.find_function("GearboxFramework.SpecialMoveDefinition.IsLocalAuthority").unwrap();
+        // Play is bound by special_move in Off and by hit::Pack's C++ stand-in in Reference.
+        assert!(w.vm.is_bound(play_fn), "SpecialMoveComponent.Play in {mode:?}");
+        for (label, f) in [
+            ("Queue", queue_fn),
+            ("GetSMNode", node_fn),
+            ("GetSMDToPlay", to_play_fn),
+            ("IsLocalAuthority", auth_fn),
+        ] {
+            assert_eq!(w.vm.is_bound(f), off, "{label} in {mode:?}");
+        }
+        assert_eq!(
+            w.vm.has_native(ow_skills::action_skill::GET_SM_COMPONENT),
+            off,
+            "GearboxPawn.GetSMComponent in {mode:?}"
+        );
+        // Re-running standalone helpers and action_skill::Pack succeeds cleanly in both modes.
+        ow_skills::action_skill::special_move::register(&mut w.vm).unwrap();
+        ow_skills::action_skill::register_get_sm_component(&mut w.vm).unwrap();
+        ow_skills::action_skill::Pack.register(&mut w.vm).unwrap();
+        assert_eq!(
+            w.vm.has_native(ow_skills::action_skill::GET_SM_COMPONENT),
+            off,
+            "GearboxPawn.GetSMComponent after Pack in {mode:?}"
+        );
+        drop(w);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

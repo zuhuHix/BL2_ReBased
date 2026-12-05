@@ -169,6 +169,13 @@ pub fn world(cooked: &Path, mode: ParityMode) -> Result<World, VmError> {
         // Lane IMPL-COMBAT-ADD-MODIFIER-AND-PROT-TIMER (NATIVE_ADD_ATTRIBUTE_MODIFIER.md): bind `AddAttributeModifier`
         // in the combat world with #518's counter-decided partial-writes prefix. Off only, first-wins.
         ow_combat::protection_timer::bind_add_modifier(&mut world.vm)?;
+        // Lane IMPL-COMBAT-SPECIAL-MOVE-WIRING (NATIVE_SPECIAL_MOVE_PLAY.md, NATIVE_SPECIAL_MOVE_COMPONENT.md,
+        // NATIVE_SPECIAL_MOVE_QUEUE.md, UNVERIFIED): bind `SpecialMoveComponent.{Play, PlayLocal, Queue, GetSMNode,
+        // IsPlayingClass}`, `SpecialMoveDefinition.{GetSMDToPlay, IsLocalAuthority}`, and
+        // `GearboxPawn.GetSMComponent` in the combat world so go_down/combat scripts can play special moves. Off only;
+        // idempotent with `ow_skills::action_skill::Pack`.
+        ow_skills::action_skill::special_move::register(&mut world.vm)?;
+        ow_skills::action_skill::register_get_sm_component(&mut world.vm)?;
     }
     Ok(world)
 }
