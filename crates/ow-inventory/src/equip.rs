@@ -1,9 +1,11 @@
-//! Owner: lane W5-EQUIP. Equip and unequip effects, and the two script functions bound to Rust rules
-//! (architecture rule R2, `override_script`). AI-assisted (Claude Code).
+//! Owner: lane W5-EQUIP, extended by lane IMPL-MISSION-AND-EQUIP-GAPS (decision `2026-12-05-108`). Equip and unequip
+//! effects, and the two script functions bound to Rust rules (architecture rule R2, `override_script`).
+//! AI-assisted (Claude Code, Antigravity).
 //!
 //! Every rule here is read from the installed script (`research/script_disasm.py` on `WillowGame.upk` and
 //! `Engine.upk`, 2026-11-16; the listings stay under ignored `local/analysis/`) or from the records named on each
-//! item. None was checked in the running game: **UNVERIFIED** throughout.
+//! item (`NATIVE_MISSION_AND_EQUIP_GAPS.md` section 4). None was checked in the running game: **UNVERIFIED**
+//! throughout.
 //!
 //! **The two overrides** ([`bind_overrides`]):
 //! - `Engine.AttributeEffect.ApplyAttributeEffects(ContextSource, InAttributeEffects, out OutModifiers,
@@ -12,9 +14,10 @@
 //! - `WillowGame.WillowWeapon.CalculateWeaponBaseValues()` is `ow-items`' `weapon_base_values` on the weapon and its
 //!   `DefinitionData.WeaponTypeDefinition` (decision 2026-11-15-24). The script writes each base with the attribute
 //!   let (opcode 0x5F), which this VM recomputes in `CombineForm::Vm5F`; the override passes the same form, so a
-//!   value the script and the rule write is the same in this world. A weapon without a type is
-//!   `NotYet { NotRead }`: the script would read every field through a None context and write the zeros that gives,
-//!   a path not ported ([`weapon_type_of`]).
+//!   value the script and the rule write is the same in this world. When `WeaponTypeDefinition` is `None`, the
+//!   override executes the script's exact zero-base sequence across all 22 non-overheat attributes (including the
+//!   second `InstantHitMomentum = effective * 100.0` write) and skips the 3 overheat attributes
+//!   (`NATIVE_MISSION_AND_EQUIP_GAPS.md` section 4.2, UNVERIFIED).
 //!
 //! **Equip and unequip** (the external effects; an item's or weapon's own effects are applied at its
 //! initialisation, `ow-items` W4-STATS):
@@ -22,30 +25,29 @@
 //!   controller ([`equip_controller`]), the override the item. Nothing happens when the item's
 //!   `ExternalAttributeModifiers` already holds records (the script's guard against applying twice). Otherwise the
 //!   definition's `ExternalAttributeEffects` are appended to `ExternalAttributeModifiers`; then, when
-//!   `PartExternalAttributeModifiers` is empty, each part's `ExternalAttributeEffects` to it; then the external
-//!   attribute slots ([`external_slots`]). Every read and refusal comes before the first apply, and a failed apply
-//!   takes back everything the call added (all or nothing; [`apply_item_external_effects`]); a rollback that fails
-//!   is reported as such, naming both errors.
+//!   `PartExternalAttributeModifiers` is empty, each part's `ExternalAttributeEffects` to it; then the item's
+//!   qualifying external attribute slots ([`external_slots`], `NATIVE_MISSION_AND_EQUIP_GAPS.md` section 4.1) are
+//!   applied and appended to `ExternalAttributeModifiers` (never touching `AppliedAttributeSlotEffects`). Every read
+//!   and preflight check comes before the first apply, and a failed apply takes back everything the call added (all or
+//!   nothing; [`apply_item_external_effects`]); a rollback that fails is reported as such, naming both errors.
 //! - [`apply_weapon_external_effects`] is `WillowWeapon.ApplyAllExternalAttributeEffects`: the same guard, then the
 //!   type's and every part's `ExternalAttributeEffects` into `ExternalAttributeModifiers` (no separate part guard),
 //!   with the instigator's `Controller` as the source (the weapon's script passes `Instigator.Controller` itself, not
-//!   the owning player controller it looks up for the slots), then the external slots.
+//!   the owning player controller it looks up for the slots), then the weapon's qualifying external attribute slots.
 //! - [`remove_item_external_effects`] and [`remove_weapon_external_effects`] are the `RemoveAll...` scripts: each
 //!   record's modifier is removed from its context (`RemoveAttributeModifier`, notification on), then the array is
 //!   emptied; an item also empties its part records the same way. Every record is tried and every array emptied
 //!   even when one removal fails; the first error is returned afterwards.
 //! - The parts are the definition data's part fields in their declared order, the material included and the name
-//!   parts not (the script walks them with the native iterator `AllParts`, whose order and whose `bool` argument are
-//!   not read: UNVERIFIED).
+//!   parts not (binary-confirmed to match `WillowWeapon.AllParts` / `WillowItem.AllParts` indices `0..=8` with
+//!   `bIncludeNameParts == false`; `NATIVE_MISSION_AND_EQUIP_GAPS.md` section 4.3, UNVERIFIED in the running game).
 //! - The records live in the item's own heap arrays as `AppliedAttributeEffect` structs, exactly where the script
 //!   keeps them, so a script remove and a Rust remove see the same records.
 
 use std::rc::Rc;
 
 use ow_attr::api::{AppliedEffect, Applied, EffectData, EvalCx, NumForms, RemoveModifierOutcome};
-use ow_attr::stack::ModifierType;
-use ow_attr::stack::CombineForm;
-use ow_core::NotYet;
+use ow_attr::stack::{CombineForm, Combined, ModifierType, NumKind};
 use ow_items::ItemError;
 use ow_object::ids::{ObjRef, PropAddr, StructId};
 use ow_object::layout::PropKind;
@@ -82,6 +84,8 @@ pub mod firing_mode;
 
 /// The records this module reads.
 pub const RECORD: &str = "NATIVE_ATTRIBUTES.md sections 7 and 9; NATIVE_INVENTORY_EQUIP.md (equip); script read 2026-11-16";
+/// The follow-up analyst record closing all `NotRead` stops in this module (UNVERIFIED in the running game).
+pub const RECORD_GAPS: &str = "docs/verification/NATIVE_MISSION_AND_EQUIP_GAPS.md";
 
 /// The script function `ApplyAttributeEffects` (static).
 pub const APPLY_ATTRIBUTE_EFFECTS: &str = "Engine.AttributeEffect.ApplyAttributeEffects";
@@ -112,11 +116,19 @@ pub(crate) fn bad(what: &str, message: impl Into<String>) -> VmError {
     }
 }
 
-/// The property `name` of `object`, `None` when its class declares none.
+/// The scalar (`array_dim == 1`) property `name` of `object`, `None` when its class declares none.
 pub(crate) fn read(vm: &Vm, object: ObjRef, name: &str) -> Result<Option<Value>, VmError> {
     let class = vm.space.heap.get(object)?.class;
     match vm.space.prop(class, name) {
-        Some(p) => Ok(Some(vm.space.read(object, PropAddr::scalar(p))?.clone())),
+        Some(p) => {
+            if !vm.space.classes.decl(p).is_some_and(|d| d.array_dim == 1) {
+                return Err(bad(
+                    name,
+                    format!("{} declares {name} with array_dim != 1", ow_attr::eval::class_path(&vm.space, object)),
+                ));
+            }
+            Ok(Some(vm.space.read(object, PropAddr::scalar(p))?.clone()))
+        }
         None => Ok(None),
     }
 }
@@ -139,7 +151,7 @@ pub(crate) fn required(vm: &Vm, object: ObjRef, name: &str, what: &str) -> Resul
     })
 }
 
-/// Writes `object`'s property `name` (declared, else a data error).
+/// Writes `object`'s scalar (`array_dim == 1`) property `name` (declared, else a data error).
 pub(crate) fn write(vm: &mut Vm, object: ObjRef, name: &str, v: Value, what: &str) -> Result<(), VmError> {
     let class = vm.space.heap.get(object)?.class;
     let p = vm.space.prop(class, name).ok_or_else(|| {
@@ -151,6 +163,12 @@ pub(crate) fn write(vm: &mut Vm, object: ObjRef, name: &str, v: Value, what: &st
             ),
         )
     })?;
+    if !vm.space.classes.decl(p).is_some_and(|d| d.array_dim == 1) {
+        return Err(bad(
+            what,
+            format!("{} declares {name} with array_dim != 1", ow_attr::eval::class_path(&vm.space, object)),
+        ));
+    }
     vm.space.write(object, PropAddr::scalar(p), v)?;
     Ok(())
 }
@@ -276,12 +294,15 @@ fn record_struct(vm: &Vm, object: ObjRef, name: &str, what: &str) -> Result<Stru
     let p = vm.space.prop(class, name).ok_or_else(|| {
         bad(what, format!("{} declares no {name}", ow_attr::eval::class_path(&vm.space, object)))
     })?;
-    match vm.space.classes.decl(p).map(|d| &d.kind) {
-        Some(PropKind::Array(inner)) => match inner.as_ref() {
-            PropKind::Struct(s) => Ok(*s),
+    match vm.space.classes.decl(p) {
+        Some(d) if d.array_dim == 1 => match &d.kind {
+            PropKind::Array(inner) => match inner.as_ref() {
+                PropKind::Struct(s) => Ok(*s),
+                _ => Err(bad(what, format!("{name} is not an array of records"))),
+            },
             _ => Err(bad(what, format!("{name} is not an array of records"))),
         },
-        _ => Err(bad(what, format!("{name} is not an array of records"))),
+        _ => Err(bad(what, format!("{name} is not a scalar array of records"))),
     }
 }
 
@@ -487,39 +508,39 @@ pub const ITEM_PART_FIELDS: [&str; 9] = [
     "MaterialItemPartDefinition",
 ];
 
-/// `WillowInventory.ApplyExternalSlotEffectModifiers` (NATIVE_ATTRIBUTES.md section 9): applies the item's activated
-/// external slots that are not `bRunEffectsAsSkill`. The item's slot list and each slot's `ComputedModifierValue` are
-/// made by `InitializeAttributeSlots`, which is not read (NATIVE_INVENTORY_EQUIP.md, "Not read yet"), so a
-/// definition that lists such a slot is `NotYet { NotRead }`. A definition that lists none gives the loop nothing to
-/// apply, and the call does nothing (that reading: UNVERIFIED).
-pub fn external_slots(vm: &Vm, definition: ObjRef) -> Result<(), VmError> {
+/// `WillowInventory.ApplyExternalSlotEffectModifiers` (`NATIVE_MISSION_AND_EQUIP_GAPS.md` section 4.1, UNVERIFIED):
+/// collects the item's qualifying external attribute slot effects from `item.AttributeSlots` (first
+/// `GetAttributeSlotMaxActivated` slots where `bActivated && bExternalSlot && !bRunEffectsAsSkill && AttributeToModify
+/// != None`). Returns an empty list when `item`'s class declares no `AttributeSlots` (minimal synthetic fixtures).
+pub fn external_slots(vm: &Vm, item: ObjRef, definition: Option<ObjRef>) -> Result<Vec<EffectData>, VmError> {
     const WHAT: &str = "WillowInventory.ApplyExternalSlotEffectModifiers";
-    let Some(slots) = read(vm, definition, "AttributeSlotEffects")? else {
-        return Ok(());
-    };
-    for slot in ow_attr::eval::elements("AttributeSlotEffects", &slots)? {
-        let flag = |name: &str| -> Result<bool, VmError> {
-            Ok(matches!(field(vm, slot, name)?, Value::Bool(true)))
-        };
-        if flag("bExternalSlot")? && !flag("bRunEffectsAsSkill")? {
-            return Err(NotYet::not_read(
-                format!("{WHAT}: an external attribute slot (the item's slot list and its computed values, InitializeAttributeSlots)"),
-                "NATIVE_INVENTORY_EQUIP.md \"Not read yet\"; NATIVE_ATTRIBUTES.md section 9",
-            )
-            .into());
-        }
+    let item_class = vm.space.heap.get(item)?.class;
+    if vm.space.prop(item_class, "AttributeSlots").is_none() {
+        return Ok(Vec::new());
     }
-    Ok(())
+    let max = match definition {
+        Some(def) => match read(vm, def, "AttributeSlotMaxActivated")? {
+            Some(Value::Int(n)) if (1..=natives::MAX_ATTRIBUTE_SLOTS).contains(&n) => n,
+            Some(Value::Int(_)) | None => natives::MAX_ATTRIBUTE_SLOTS,
+            Some(other) => {
+                return Err(bad(
+                    WHAT,
+                    format!("AttributeSlotMaxActivated holds {}, expected int", other.kind_name()),
+                ));
+            }
+        },
+        None => natives::MAX_ATTRIBUTE_SLOTS,
+    };
+    natives::external_slot_effects(vm, item, max)
 }
 
 /// `WillowItem.ApplyAllExternalAttributeEffects` (module documentation).
 ///
 /// **All or nothing.** Every read comes first (the controller, both record arrays, the parts, every effect list, and
-/// the external-slot check, which the script reaches last but which can only refuse here), so a refusal changes
-/// nothing. If an apply then fails, everything this call added is removed, its modifiers freed, and both arrays get
-/// their old values back, so the apply's own error leaves the stacks and the records as they were and a retry is not
-/// answered `AlreadyApplied`. If that rollback fails too, the error says so and names both ([`cleanup_failed`]): the
-/// stacks may then hold a modifier no record names.
+/// the external-slot effects), so a refusal changes nothing. If an apply then fails, everything this call added is
+/// removed, its modifiers freed, and both arrays get their old values back, so the apply's own error leaves the stacks
+/// and the records as they were and a retry is not answered `AlreadyApplied`. If that rollback fails too, the error
+/// says so and names both ([`cleanup_failed`]): the stacks may then hold a modifier no record names.
 pub fn apply_item_external_effects(vm: &mut Vm, item: ObjRef) -> Result<ExternalOutcome, VmError> {
     const WHAT: &str = "WillowItem.ApplyAllExternalAttributeEffects";
     const OWN: &str = "ExternalAttributeModifiers";
@@ -534,7 +555,7 @@ pub fn apply_item_external_effects(vm: &mut Vm, item: ObjRef) -> Result<External
     let definition = ow_attr::eval::object("ItemDefinition", &field(vm, &data, "ItemDefinition")?)?;
     let ty = record_struct(vm, item, OWN, WHAT)?;
     let pty = record_struct(vm, item, PARTS, WHAT)?;
-    let own = match definition {
+    let mut own = match definition {
         Some(d) => vec![external_effects(vm, d)?],
         None => Vec::new(),
     };
@@ -544,8 +565,9 @@ pub fn apply_item_external_effects(vm: &mut Vm, item: ObjRef) -> Result<External
             parts.push(external_effects(vm, part)?);
         }
     }
-    if let Some(d) = definition {
-        external_slots(vm, d)?;
+    let slot_effects = external_slots(vm, item, definition)?;
+    if !slot_effects.is_empty() {
+        own.push(slot_effects);
     }
     let (mut own_done, mut parts_done) = (Applied::default(), Applied::default());
     let run = apply_lists(vm, controller, item, &own, &mut own_done)
@@ -597,14 +619,25 @@ pub fn apply_weapon_external_effects(vm: &mut Vm, weapon: ObjRef) -> Result<Exte
     for part in parts_of(vm, &data, &WEAPON_PART_FIELDS)? {
         lists.push(external_effects(vm, part)?);
     }
-    if let Some(t) = weapon_type {
-        external_slots(vm, t)?;
-    }
+    let slot_effects = external_slots(vm, weapon, weapon_type)?;
+    let slot_source = if slot_effects.is_empty() {
+        None
+    } else {
+        equip_controller(vm, weapon)?
+    };
     let mut done = Applied::default();
-    let run = apply_lists(vm, source, weapon, &lists, &mut done).and_then(|()| {
-        let a = appended(vm, &records, ty, &done)?;
-        write(vm, weapon, OWN, a, WHAT)
-    });
+    let run = apply_lists(vm, source, weapon, &lists, &mut done)
+        .and_then(|()| {
+            if slot_effects.is_empty() {
+                Ok(())
+            } else {
+                apply_lists(vm, slot_source, weapon, &[slot_effects], &mut done)
+            }
+        })
+        .and_then(|()| {
+            let a = appended(vm, &records, ty, &done)?;
+            write(vm, weapon, OWN, a, WHAT)
+        });
     if let Err(e) = run {
         return Err(undo(vm, weapon, done, &[(OWN, records)], WHAT, e));
     }
@@ -624,21 +657,10 @@ pub fn remove_weapon_external_effects(vm: &mut Vm, weapon: ObjRef) -> Result<(),
     )
 }
 
-/// The weapon type of `weapon` (`DefinitionData.WeaponTypeDefinition`). None is `NotYet { NotRead }`: the script
-/// reads every type field through a None context (an Accessed None, which gives zero values) and writes the bases
-/// from those zeros, and that path (the zero each read gives, `EvaluateInitializationData` on a zeroed struct) is not
-/// ported.
-pub fn weapon_type_of(vm: &Vm, weapon: ObjRef) -> Result<ObjRef, VmError> {
+/// The weapon type of `weapon` (`DefinitionData.WeaponTypeDefinition`), or `None` when absent.
+pub fn weapon_type_of(vm: &Vm, weapon: ObjRef) -> Result<Option<ObjRef>, VmError> {
     let data = required(vm, weapon, "DefinitionData", CALCULATE_WEAPON_BASE_VALUES)?;
-    let t = ow_attr::eval::object("WeaponTypeDefinition", &field(vm, &data, "WeaponTypeDefinition")?)?;
-    t.ok_or_else(|| {
-        NotYet::not_read(
-            "CalculateWeaponBaseValues on a weapon without a WeaponTypeDefinition (the script's Accessed None reads \
-             and the zero bases it writes from them)",
-            RECORD,
-        )
-        .into()
-    })
+    Ok(ow_attr::eval::object("WeaponTypeDefinition", &field(vm, &data, "WeaponTypeDefinition")?)?)
 }
 
 /// The forms of a base written by the attribute let in this VM (module documentation).
@@ -649,9 +671,183 @@ pub fn let_forms() -> NumForms {
     }
 }
 
+/// Exact 22 non-overheat weapon attributes written by `WillowWeapon.CalculateWeaponBaseValues` when
+/// `WeaponTypeDefinition == None`, in script order (`NATIVE_MISSION_AND_EQUIP_GAPS.md` section 4.2, UNVERIFIED).
+const NONE_TYPE_BASE_BEFORE_MOMENTUM_SCALE: [(&str, bool); 9] = [
+    ("ShotCost", true),
+    ("ClipSize", true),
+    ("InstantHitDamage", false),
+    ("InstantHitMomentum", false),
+    ("ProjectilesPerShot", true),
+    ("MeleeDamage", false),
+    ("BaseStatusEffectChanceModifier", false),
+    ("StatusEffectDamage", false),
+    ("ExtraShotDelay", false),
+];
+
+const NONE_TYPE_BASE_AFTER_MOMENTUM_SCALE: [(&str, bool); 13] = [
+    ("AimError", false),
+    ("Spread", false),
+    ("PerShotAccuracyImpulse", false),
+    ("WeaponRange", false),
+    ("FireInterval", false),
+    ("BurstInterval", false),
+    ("AutomaticBurstCount", true),
+    ("BurstShotAccuracyImpulseScale", false),
+    ("ReloadTime", false),
+    ("EquipTime", false),
+    ("PutDownTime", false),
+    ("ZoomedEndFOV", false),
+    ("ZoomedRate", false),
+];
+
+/// `WillowWeapon.CalculateWeaponBaseValues` when `WeaponTypeDefinition == None` (`NATIVE_MISSION_AND_EQUIP_GAPS.md`
+/// section 4.2, UNVERIFIED): preflights every target attribute declaration before writing any base, then writes the
+/// 22 non-overheat bases in exact script order (`CombineForm::Vm5F`, no notifications), scales `InstantHitMomentum`
+/// base to `effective * 100.0` at step 5, and leaves the 3 overheat attributes untouched.
+fn calculate_weapon_base_values_none_type(vm: &mut Vm, weapon: ObjRef) -> Result<(), VmError> {
+    const MOMENTUM_SCALE: f32 = 100.0;
+    let class = vm.space.heap.get(weapon)?.class;
+    let resolve_attr = |name: &str| -> Result<(ow_object::ids::PropId, ow_object::layout::AttrCompanions, NumKind), VmError> {
+        let prop = vm.space.prop(class, name).ok_or_else(|| {
+            bad(
+                CALCULATE_WEAPON_BASE_VALUES,
+                format!("{} declares no {name}", ow_attr::eval::class_path(&vm.space, weapon)),
+            )
+        })?;
+        let decl = vm
+            .space
+            .classes
+            .decl(prop)
+            .ok_or_else(|| bad(CALCULATE_WEAPON_BASE_VALUES, format!("{name} has no declaration")))?;
+        if decl.array_dim != 1 {
+            return Err(bad(
+                CALCULATE_WEAPON_BASE_VALUES,
+                format!("{name} has array_dim {}, expected scalar (1)", decl.array_dim),
+            ));
+        }
+        let companions = decl.attr.ok_or_else(|| {
+            bad(
+                CALCULATE_WEAPON_BASE_VALUES,
+                format!("{name} is not an attribute property (no base or stack companion)"),
+            )
+        })?;
+        let kind = match decl.kind {
+            PropKind::IntAttribute => NumKind::Int,
+            PropKind::ByteAttribute { .. } => NumKind::Byte,
+            PropKind::FloatAttribute => NumKind::Float,
+            _ => {
+                return Err(bad(
+                    CALCULATE_WEAPON_BASE_VALUES,
+                    format!("{name} is declared as {:?}, not a numeric attribute", decl.kind),
+                ));
+            }
+        };
+        // Verify slots exist on weapon before mutating anything.
+        let _ = vm.space.read(weapon, PropAddr::scalar(companions.value))?;
+        let _ = vm.space.read(weapon, PropAddr::scalar(companions.base))?;
+        let _ = vm.space.read(weapon, PropAddr::scalar(companions.stack))?;
+        Ok((prop, companions, kind))
+    };
+
+    // Preflight all 22 attributes before writing any base (write-free on schema/slot error).
+    let mut before_plan = Vec::with_capacity(NONE_TYPE_BASE_BEFORE_MOMENTUM_SCALE.len());
+    let mut momentum_plan = None;
+    for &(name, is_int) in &NONE_TYPE_BASE_BEFORE_MOMENTUM_SCALE {
+        let resolved = resolve_attr(name)?;
+        if name == "InstantHitMomentum" {
+            if resolved.2 != NumKind::Float {
+                return Err(bad(
+                    CALCULATE_WEAPON_BASE_VALUES,
+                    "InstantHitMomentum is not a float attribute",
+                ));
+            }
+            momentum_plan = Some(resolved);
+        }
+        before_plan.push((resolved.1, resolved.2, is_int));
+    }
+    let mut after_plan = Vec::with_capacity(NONE_TYPE_BASE_AFTER_MOMENTUM_SCALE.len());
+    for &(name, is_int) in &NONE_TYPE_BASE_AFTER_MOMENTUM_SCALE {
+        let resolved = resolve_attr(name)?;
+        after_plan.push((resolved.1, resolved.2, is_int));
+    }
+    let (momentum_prop, momentum_companions, _) = momentum_plan.ok_or_else(|| {
+        bad(CALCULATE_WEAPON_BASE_VALUES, "InstantHitMomentum missing from base-value plan")
+    })?;
+
+    let zero_val = |kind: NumKind, is_int: bool| -> Value {
+        match (kind, is_int) {
+            (NumKind::Int, true) => Value::Int(0),
+            (NumKind::Byte, _) => Value::Byte(0),
+            (k, _) => match ow_attr::stack::store_as(0.0, k) {
+                Combined::Float(x) => Value::Float(x),
+                Combined::Int(i) => Value::Int(i),
+                Combined::Byte(b) => Value::Byte(b),
+            },
+        }
+    };
+
+    let form = CombineForm::Vm5F;
+    let mut saved_before = Vec::with_capacity(before_plan.len());
+    for &(companions, _, _) in &before_plan {
+        let old_base = vm.space.read(weapon, PropAddr::scalar(companions.base))?.clone();
+        let old_value = vm.space.read(weapon, PropAddr::scalar(companions.value))?.clone();
+        saved_before.push((companions, old_base, old_value));
+    }
+    let rollback_before = |vm: &mut Vm, saved: Vec<(ow_object::layout::AttrCompanions, Value, Value)>| {
+        for (companions, old_base, old_value) in saved {
+            if let Ok(slot) = vm.space.slot_mut(weapon, PropAddr::scalar(companions.base)) {
+                *slot = old_base;
+            }
+            if let Ok(slot) = vm.space.slot_mut(weapon, PropAddr::scalar(companions.value)) {
+                *slot = old_value;
+            }
+        }
+    };
+    for (companions, kind, is_int) in before_plan {
+        if let Err(e) = ow_attr::registry::let_base(&mut vm.space, weapon, companions, zero_val(kind, is_int), form) {
+            rollback_before(vm, saved_before);
+            return Err(e.into());
+        }
+    }
+    let effective_momentum = match vm.space.read(weapon, PropAddr::scalar(momentum_prop)) {
+        Ok(Value::Float(x)) => *x,
+        Ok(other) => {
+            let kind_name = other.kind_name();
+            rollback_before(vm, saved_before);
+            return Err(bad(
+                CALCULATE_WEAPON_BASE_VALUES,
+                format!("InstantHitMomentum holds {kind_name}, not a float"),
+            ));
+        }
+        Err(e) => {
+            rollback_before(vm, saved_before);
+            return Err(e.into());
+        }
+    };
+    let scaled = effective_momentum * MOMENTUM_SCALE;
+    if !scaled.is_finite() {
+        rollback_before(vm, saved_before);
+        return Err(bad(
+            CALCULATE_WEAPON_BASE_VALUES,
+            format!("InstantHitMomentum * {MOMENTUM_SCALE} is not finite ({scaled})"),
+        ));
+    }
+    if let Err(e) = ow_attr::registry::let_base(&mut vm.space, weapon, momentum_companions, Value::Float(scaled), form) {
+        rollback_before(vm, saved_before);
+        return Err(e.into());
+    }
+    for (companions, kind, is_int) in after_plan {
+        ow_attr::registry::let_base(&mut vm.space, weapon, companions, zero_val(kind, is_int), form)?;
+    }
+    Ok(())
+}
+
 /// `CalculateWeaponBaseValues` on `weapon` (module documentation).
 pub fn calculate_weapon_base_values(vm: &mut Vm, weapon: ObjRef) -> Result<(), VmError> {
-    let weapon_type = weapon_type_of(vm, weapon)?;
+    let Some(weapon_type) = weapon_type_of(vm, weapon)? else {
+        return calculate_weapon_base_values_none_type(vm, weapon);
+    };
     let attrs = vm.attrs.clone();
     let mut cx = EvalCx::new(vm).with_forms(let_forms());
     ow_items::stats::weapon_base_values(weapon, weapon_type, &attrs, &mut cx)

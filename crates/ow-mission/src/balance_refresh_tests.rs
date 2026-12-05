@@ -280,17 +280,18 @@ fn the_preflight_checks() {
     let mut e = env();
     let w = world(&mut e);
     let m = Value::Object(Some(w.mission));
-    // The receiver.
+    // The receiver: WillowPlayerController subclasses inherit the exact same playthrough getter (section 2.1).
     assert!(matches!(plan(&e.vm, w.mission, &m, Some(w.definition), 0), Err(VmError::Script { .. })));
     let sub = e.sub;
     let s = make(&mut e, sub, "SubPC");
-    put(&mut e, s, "RegionGameStages", Value::array(vec![]));
-    match plan(&e.vm, s, &m, Some(w.definition), 0).unwrap_err() {
-        VmError::NotYet(n) => assert_eq!((n.missing, n.what.as_ref()), (Missing::NotRead, SUBCLASS)),
-        other => panic!("{other:?}"),
-    }
+    let st_rec = strukt(&e, e.stage, vec![("RegionDef", Value::Object(Some(w.zone))), ("PlaythroughIdx", Value::Int(0))]);
+    put(&mut e, s, "RegionGameStages", Value::array(vec![st_rec]));
+    let out_sub = plan(&e.vm, s, &Value::Object(Some(w.other)), Some(w.definition), 0).unwrap();
+    assert!(out_sub.matched, "subclass controller runs the exact same refresh rule");
+    assert_eq!(stages(&e, out_sub.stages.as_ref().unwrap()), vec![]);
+    // Negative playthrough index triggers native fatal TArray bounds check -> VmError::Script (section 2.2).
     match plan(&e.vm, w.pc, &m, Some(w.definition), -1).unwrap_err() {
-        VmError::NotYet(n) => assert_eq!((n.missing, n.what.as_ref()), (Missing::NotRead, NEGATIVE)),
+        VmError::Script { message, .. } => assert!(message.contains(NEGATIVE), "{message}"),
         other => panic!("{other:?}"),
     }
     // The mission.
