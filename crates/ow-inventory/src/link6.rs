@@ -277,6 +277,22 @@ fn bind(vm: &mut Vm, path: &str, f: NativeFn) -> Result<(), VmError> {
     vm.register_native_for(id, f)
 }
 
+/// Marker service noting [`register_play_ak_event`] already ran on this VM, keeping repeated registration from
+/// `combat::world` and [`register`] idempotent with zero native shadows.
+#[derive(Debug, Clone, Copy, Default)]
+struct PlayAkEventBound;
+
+/// Binds `Engine.Actor.PlayAkEvent` in `ParityMode::Off` (keep-existing, idempotent with [`register`]; no-op in
+/// `ParityMode::Reference`).
+pub fn register_play_ak_event(vm: &mut Vm) -> Result<(), VmError> {
+    if vm.parity != ParityMode::Off || vm.service::<PlayAkEventBound>().is_some() {
+        return Ok(());
+    }
+    bind(vm, PLAY_AK_EVENT, Rc::new(play_native))?;
+    vm.add_service(PlayAkEventBound)?;
+    Ok(())
+}
+
 /// Binds the four natives in Off (the caller checks the mode; keep-existing).
 pub(crate) fn register(vm: &mut Vm) -> Result<(), VmError> {
     bind(vm, GET_AMMO_COUNT, Rc::new(|c: &mut NativeCall<'_>| {
@@ -284,7 +300,7 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), VmError> {
         Ok(Value::Int(ammo_count(c.vm, weapon)?))
     }))?;
     bind(vm, SELECT_AK_EVENT, Rc::new(select_native))?;
-    bind(vm, PLAY_AK_EVENT, Rc::new(play_native))?;
+    register_play_ak_event(vm)?;
     bind(vm, REMOVE_PICKUP, Rc::new(remove_pickup))?;
     Ok(())
 }

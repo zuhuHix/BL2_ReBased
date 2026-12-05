@@ -82,7 +82,11 @@ landing first so every cross-reference resolves on `main`.
       binding to `ParityMode::Reference`.
     - `crates/ow-combat/src/go_down.rs` (+ `go_down/tests.rs`): removes the `Pawn.SetAnchor` `NotPorted` placeholder
       and partial `WillowGlobals.GetVehicleLifetimeManager` binding, calling `crate::l14_respawn_tail::register(vm)`.
-    - `crates/ow-cli/src/cmd/combat.rs` was not modified.
+    - `crates/ow-cli/src/cmd/combat.rs` and `crates/ow-cli/src/cmd/slice_gate.rs` (+ `crates/ow-inventory/src/link6.rs`
+      + `link6_tests.rs`): wired existing `ow_inventory::link6::PLAY_AK_EVENT` (`register_play_ak_event`, Off only,
+      idempotent with `link6::register`, 0 shadows) into `combat::world` and enabled existing
+      `ow_inventory::link6::enable_audio_stand_in` (`AudioStandIn`, Hub ruling on `NATIVE_ACTOR_SETBASE.md` §4.2,
+      `UNVERIFIED`) in `slice_gate::run_combat`.
 - **Tests (synthetic fixtures):**
   - `crates/ow-combat/src/l14_respawn_tail_tests.rs` (13 tests): covers `NATIVE_L14_BLEED_OUT_RESPAWN.md` §6 test
     groups 1–7 and 9–12, `NATIVE_AI_CLEAR_STATE.md` §2 (`WillowPawn.IsSplitScreen`: `false` for 0/1 local player,
@@ -100,6 +104,9 @@ landing first so every cross-reference resolves on `main`.
     skip, and write-free refusal on unloaded child, colliding child, held geometry, and cycles), plus L14-R6 coverage
     for `RefreshPawnGearLikenessComponents` (active `InvManager`/`Mesh` refuses write-free without
     `HeadlessPresentation`; zeroes counters and logs `REFRESH_GEAR_LIKENESS_HEADLESS_LINE` with it).
+  - `crates/ow-inventory/src/link6_tests.rs`: added `register_play_ak_event_is_off_only_and_idempotent_with_zero_shadows`
+    verifying standalone `register_play_ak_event` binds in Off idempotently with zero shadows and binds nothing in
+    `ParityMode::Reference`.
 - **Verified:** automated `cargo build --workspace` (0 warnings), `cargo test --workspace`, `tests/crate_edges_test.py`,
   `tools/decisions_index.py --check --baseline origin/main`, and `tools/leak_gate.py --range origin/main..HEAD` (0
   errors, 0 warnings); exact counts reported in the lane hand-back.

@@ -157,6 +157,9 @@ pub fn world(cooked: &Path, mode: ParityMode) -> Result<World, VmError> {
         // UNVERIFIED; lane IMPL-COMBAT-INVENTORY-ITERATORS, decision 2026-12-04-28): death/loot paths iterate the
         // inventory chain. Off only; idempotent with `ow_inventory::manager::Pack`.
         ow_inventory::manager::register_iterators(&mut world.vm)?;
+        // Actor.PlayAkEvent (NATIVE_ACTOR_SETBASE.md §4.2, UNVERIFIED): respawn/combat audio events reuse
+        // ow-inventory's existing Off binding (idempotent with `ow_inventory::link6::register`). Off only.
+        ow_inventory::link6::register_play_ak_event(&mut world.vm)?;
         // The attribute starting values' definitions (NATIVE_SPAWN_SETBASEVALUE.md section 3, lane
         // IMPL-SPAWN-SETBASEVALUE): preloaded at set-up for every AI archetype the run can spawn, each a logged,
         // UNVERIFIED harness input, so SetBaseValue's preflight finds them resident. Off only.

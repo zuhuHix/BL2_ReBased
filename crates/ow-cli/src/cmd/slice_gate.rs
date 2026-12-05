@@ -738,6 +738,9 @@ fn run_combat(cooked: &Path, grading: Grading, ran: &mut [Option<Ran>], map: Opt
         // Hub ruling 2026-12-04-05 (lane IMPL-LINK14-BLEED-NATIVES): headless presentation stand-ins for link 13-14
         // bleed-out natives (Off only; logs its own set-up line; UNVERIFIED).
         ow_combat::bleed_natives::enable_headless_presentation(&mut world.vm)?;
+        // Hub ruling on NATIVE_ACTOR_SETBASE.md §4.2: headless audio stand-in for `Actor.PlayAkEvent` in Off
+        // (logs `AUDIO_INPUT`; UNVERIFIED).
+        ow_inventory::link6::enable_audio_stand_in(&mut world.vm)?;
         // The manager's inputs (review r2 of #808, item 1): the default route leaves the globals' TheGlobalsDefinition
         // unset (the mission bridge caches its own), so it is preloaded once (idempotently with `MissionBridge::new`);
         // then the definition and its CombatMusicProperties are loaded when they are handles. Each a logged,
