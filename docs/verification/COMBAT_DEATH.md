@@ -97,7 +97,9 @@ GUID 255, `pool_valid` false), `GetMaxHealth` falls back to `HealthMaxVar`. The 
 ## Not modelled, and things to know
 
 - **`WillowAIPawn.CheckInjured`** (the bullymong's crawl at 20 percent health, `InjuredHealthPct` 0.2) is still a logged stub; it runs after the death as live, and its effect on a live
-  pawn is unread.
+  pawn is unread. *(Read since, 2026-12-04, UNVERIFIED in game: [NATIVE_L3_DEATH_TAIL.md](NATIVE_L3_DEATH_TAIL.md)
+  section 6 reads that the initial check is `IsDead()` and returns immediately with zero writes; sections 2 to 5 also
+  record `IsCharmed`, `IsChampion`, `PlayTechDeath`, and `WillowMind.ActivateEventRule` from the stub list below.)*
 - **Hit region:** the driver sends no bone, so the body class's `DefaultHitRegion` (`HitRegion_Body`) is used; the first hit of a run says so in its events. No head hit, no crit row.
 - **Kill-stat objectives:** the tracker has no registry, so a pawn killed while an objective keyed by `STAT_PLAYER_KILLS_BULLYMONG` is active would not progress it here (logged, not silent
   for the pawn's own objective and for defend entries; the stat registry is not read).

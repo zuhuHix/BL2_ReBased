@@ -60,6 +60,17 @@ A lane adds its row directly under the next line, above the newest row, in the f
 
 Update this file in the commit that changes a number. Paste real output in reports; do not copy these numbers.
 
+**ANALYST-L3-DEATH-TAIL-NATIVES (2026-12-04, pc-hummer, docs only, on docs/native-l3-death-tail-natives from main
+8bda5b94, rebased onto ef0b55b3):** AI-assisted (Antigravity / Gemini 4 Neon). NATIVE_L3_DEATH_TAIL.md supplies evidence
+for future implementation of all five remaining unread L3/L5 death-chain natives: (1) `WillowPawn.IsCharmed()`
+(non-virtual, `CharmedParent != None`, exact Runner R stop); (2) `Pawn.IsChampion()` (direct dispatch to
+`ITargetable.IsChampion()`); (3) `WillowPawn.PlayTechDeath` (gates on `MyDeathDef`, `bGibbed`, `ForceTechDeathIndex` /
+`GetTechDeathIndexForDamageType`, and censorship/`bCensorGibs`; normal kills return `false`); (4)
+`WillowMind.ActivateEventRule` (`MyRuleEngine` + `AIComponent` bound `AI`/`AIDef` gates; exact no-op returning `false`
+when absent); and (5) `WillowAIPawn.CheckInjured` (initial `IsDead()` early exit for post-death calls, plus live
+`BodyClass` `bInjuredUseParent`/`bCanBeInjured`/`InjuredHealthPct` path). No code changed, so no measured number moved.
+UNVERIFIED in game. Decision 2026-12-04-21.
+
 **ANALYST-ACTOR-DESTROY-ENGINE-NOTIFICATION (2026-12-05, pc-hummer, docs only, on
 docs/native-actor-destroy-engine-notification from main 0e7f48d1):** AI-assisted (Antigravity / Gemini 4 Neon).
 NATIVE_ACTOR_DESTROY_ENGINE_NOTIFICATION.md (with updates to NATIVE_ACTOR_DESTROY_CONTROLLER.md) resolves the analyst
