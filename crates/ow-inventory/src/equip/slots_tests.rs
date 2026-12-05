@@ -825,3 +825,45 @@ fn reference_binds_nothing() {
     let o = Toy::new(ParityMode::Off);
     assert!(o.vm.has_native(INIT_SLOTS) && o.vm.has_native(INIT_NAME_PART_SLOTS));
 }
+
+/// Hardening: an incompatible `RuntimeAttributeSlotSkill` object class refuses write-free in `plan_runtime_skill`
+/// instead of failing with `HeapError::WrongClass` after mutating `AttributeSlots` / `TempStatModifier`.
+#[test]
+fn incompatible_runtime_skill_field_class_refuses_write_free() {
+    use ow_object::heap::Origin;
+    use ow_object::layout::{PropKind, PropertyDecl};
+
+    let mut t = Toy::new(ParityMode::Off);
+    let wpn_cls = t.vm.space.classes.by_path("WillowGame.WillowWeapon").unwrap();
+    let obj_cls = t.vm.space.classes.by_path("Core.Object").unwrap();
+    let unrelated = t.vm.space.classes.define("Test.UnrelatedSkill", Some(obj_cls), vec![]).unwrap();
+    let bad_wpn_cls = t
+        .vm
+        .space
+        .classes
+        .define(
+            "Test.BadRuntimeSkillWeapon",
+            Some(wpn_cls),
+            vec![PropertyDecl::new(
+                t.vm.space.names.intern("RuntimeAttributeSlotSkill"),
+                PropKind::Object { class: unrelated },
+            )],
+        )
+        .unwrap();
+    let ua = t.up("A", 1, true);
+    let skill = vec![("bExternalSlot", Value::Bool(true)), ("bRunEffectsAsSkill", Value::Bool(true))];
+    let ea = t.effect("A", 1.0, 1.0, skill);
+    let d = t.definition(vec![ua], vec![ea], 19, 1.0);
+    let w = t.weapon(Some(d), &[], true);
+    let bad_w = t.vm.space.alloc(bad_wpn_cls, "BadSkillWpn", None, Origin::Runtime).unwrap();
+    let mut slots = t.vm.space.heap.get(w).unwrap().slots.clone();
+    slots.push(Value::Object(None));
+    t.vm.space.heap.get_mut(bad_w).unwrap().slots = slots;
+
+    let before = t.vm.space.heap.committed_writes();
+    match initialize(&mut t.vm, bad_w, false, false) {
+        Err(VmError::Script { message, .. }) => assert!(message.contains("RuntimeAttributeSlotSkill"), "{message}"),
+        other => panic!("expected VmError::Script for incompatible RuntimeAttributeSlotSkill class, got {other:?}"),
+    }
+    assert_eq!(t.vm.space.heap.committed_writes(), before, "must refuse write-free");
+}

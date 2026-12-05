@@ -7,7 +7,7 @@
 //!    each `Engine.AnimNodeSequence` subclass whose `ActiveCameraAnimInstance` is non-`None`, stops the instance
 //!    (`bFinished = true`, clears `MoveTrack`/`MoveInst`/`SourceAnimNode`, sets `bAutoReleaseWhenFinished = true`,
 //!    clears `node.ActiveCameraAnimInstance = None`). An `InterpGroupInst` with non-`None` `Group` returns a narrow
-//!    `NotYet { NotRead }` (`CAMERA_INTERP_GROUP`) before any write.
+//!    `NotYet { LayerAbsent }` (`CAMERA_INTERP_GROUP`) before any write.
 //! 2. **Pooled `AnimNodeSequence` registry (`REGISTRY_ENTRY` retired):** requires the [`ComponentRegistry`] service on
 //!    the VM (else `NotYet { LayerAbsent }`), then runs Pass 1 (`state == 2` matching `component`: unlinks first
 //!    matching child in each `Engine.AnimNodeSlot` parent's `Children`, clearing `Anim`/`bMirrorSkeleton`/`bIsAdditive`,
@@ -52,7 +52,7 @@ pub const RECORD_GAPS: &str = "docs/verification/NATIVE_INVENTORY_EQUIP_AND_ANIM
 /// The native key [`register`] binds in Off.
 pub const SET_ANIM_TREE_TEMPLATE: &str = "SkeletalMeshComponent.SetAnimTreeTemplate(object)";
 
-/// Narrow `NotYet { NotRead }` for an active `CameraAnimInst` carrying a non-`None` Matinee `InterpGroupInst.Group`.
+/// Narrow `NotYet { LayerAbsent }` for an active `CameraAnimInst` carrying a non-`None` Matinee `InterpGroupInst.Group`.
 pub const CAMERA_INTERP_GROUP: &str =
     "SkeletalMeshComponent.SetAnimTreeTemplate: terminating CameraAnimInst.InterpGroupInst with a non-None Group requires Matinee teardown";
 /// The absent layer the registry walk names, for a world without a [`ComponentRegistry`].
@@ -468,13 +468,13 @@ fn preflight(vm: &Vm, component: ObjRef, template: Option<ObjRef>) -> Result<Pla
 
     // 4. Preflight WITH_TEMPLATE (section 6.4).
     let template_plan = if let Some(t) = template {
-        require_resident(vm, t, "NewTemplate")?;
         if !is_a_path(&vm.space, t, ANIM_TREE_CLASS)? {
             return Err(bad(
                 WHAT,
                 format!("NewTemplate {} is not an {ANIM_TREE_CLASS}", ow_attr::eval::class_path(&vm.space, t)),
             ));
         }
+        require_resident(vm, t, "NewTemplate")?;
         let pooling = match read(vm, t, "bEnablePooling")? {
             Some(Value::Bool(b)) => b,
             Some(other) => return Err(bad(WHAT, format!("bEnablePooling holds {}, not bool", other.kind_name()))),
@@ -671,16 +671,25 @@ fn clear_anim_tree(vm: &mut Vm, component: ObjRef, plan: &Plan) -> Result<(), Vm
                 && let Some(groups_val) = read(vm, tree, "AnimGroups")?
             {
                 let mut groups = ow_attr::eval::elements("AnimGroups", &groups_val)?.to_vec();
+                let mut any_matched = false;
                 for g in &mut groups {
+                    let mut matched = false;
                     if object_of(&field(vm, g, "SynchMaster")?, WHAT)? == Some(entry.node) {
                         set_struct_field(&vm.space, g, "SynchMaster", Value::Object(None))?;
+                        matched = true;
                     }
                     if object_of(&field(vm, g, "NotifyMaster")?, WHAT)? == Some(entry.node) {
                         set_struct_field(&vm.space, g, "NotifyMaster", Value::Object(None))?;
+                        matched = true;
                     }
-                    set_struct_field(&vm.space, g, "SynchPctPosition", Value::Float(0.0))?;
+                    if matched {
+                        set_struct_field(&vm.space, g, "SynchPctPosition", Value::Float(0.0))?;
+                        any_matched = true;
+                    }
                 }
-                write(vm, tree, "AnimGroups", Value::array(groups), WHAT)?;
+                if any_matched {
+                    write(vm, tree, "AnimGroups", Value::array(groups), WHAT)?;
+                }
             }
         }
     }
@@ -803,7 +812,7 @@ fn install_template(vm: &mut Vm, component: ObjRef, tp: TemplatePlan) -> Result<
         }
         (pooled_tree, pooled_gathered)
     } else {
-        // Fresh instantiation: outer is WorldInfo if bEnablePooling (standing in for UWorld), else component.
+        // Fresh instantiation: outer is WorldInfo if bEnablePooling (world-scoped pool), else component.
         let tree_outer = if tp.pooling {
             vm.service::<ow_world::actors::Actors>()
                 .and_then(|a| a.try_borrow().ok().and_then(|a| a.world_info()))
@@ -875,14 +884,22 @@ fn install_template(vm: &mut Vm, component: ObjRef, tp: TemplatePlan) -> Result<
         _ => false,
     };
 
+    // Re-gather reachable nodes if Step 2 truncated AnimNodeSlot.Children[1..] so detached nodes are excluded from
+    // ParentNodes and AnimTickArray (section 6.4).
+    let active_nodes = if rebuilding {
+        gather_tree(vm, tree)?.nodes
+    } else {
+        copies.nodes.clone()
+    };
+
     // 3. Rebuild ParentNodes unless bParentNodeArrayBuilt is already true and not rebuilding.
     let parents_built = matches!(read(vm, tree, "bParentNodeArrayBuilt")?, Some(Value::Bool(true)));
     if rebuilding || !parents_built {
         let mut parent_map: DetMap<ObjRef, Vec<Value>> = DetMap::new();
-        for &n in &copies.nodes {
+        for &n in &active_nodes {
             parent_map.insert(n, Vec::new());
         }
-        for &n in &copies.nodes {
+        for &n in &active_nodes {
             for ch in child_anims(vm, n)? {
                 parent_map.entry(ch).or_default().push(Value::Object(Some(n)));
             }
@@ -907,8 +924,8 @@ fn install_template(vm: &mut Vm, component: ObjRef, tp: TemplatePlan) -> Result<
         }
         _ => 1,
     };
-    let mut tick_list = Vec::with_capacity(copies.nodes.len());
-    for (idx, &n) in copies.nodes.iter().enumerate() {
+    let mut tick_list = Vec::with_capacity(active_nodes.len());
+    for (idx, &n) in active_nodes.iter().enumerate() {
         if read(vm, n, "SkelComponent")?.is_some() {
             write(vm, n, "SkelComponent", Value::Object(Some(component)), WHAT)?;
         }

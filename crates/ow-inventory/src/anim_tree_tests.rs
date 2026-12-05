@@ -580,8 +580,9 @@ fn with_template_duplicates_initializes_and_runs_events_in_order() {
     assert_eq!(x.get(inst_seq0, "ParentNodes"), Value::array(vec![Value::Object(Some(inst_slot))]));
     assert_eq!(x.get(inst_seq0, "SkelComponent"), Value::Object(Some(mesh)));
 
-    // AnimTickArray has all duplicated nodes and SkelControlTickArray has the duplicated control.
-    assert_eq!(len(&x.get(mesh, "AnimTickArray")), 4);
+    // AnimTickArray has ONLY the 3 reachable nodes after Children[1..] truncation (inst_tree, inst_slot, inst_seq0);
+    // SkelControlTickArray has the duplicated control.
+    assert_eq!(len(&x.get(mesh, "AnimTickArray")), 3);
     let ctrl_arr = x.get(mesh, "SkelControlTickArray");
     assert_eq!(ctrl_arr.elements().unwrap().len(), 1);
     assert_ne!(ctrl_arr.elements().unwrap()[0], Value::Object(Some(tmpl_ctrl)));
@@ -826,4 +827,60 @@ fn missing_post_init_event_and_malformed_parent_nodes_refuse_write_free() {
         other => panic!("expected VmError::Script on malformed ParentNodes entry, got {other:?}"),
     }
     assert_eq!(x.vm.space.heap.committed_writes(), before2, "malformed ParentNodes must refuse write-free");
+}
+
+/// Hardening:
+/// 1. A slotless non-`AnimTree` `NewTemplate` fails with `VmError::Script` (class check precedes residency).
+/// 2. Pass 2 `AnimGroups` cleanup leaves `SynchPctPosition` untouched on groups whose masters do not match the freed node.
+#[test]
+fn non_anim_tree_template_checks_class_first_and_unmatched_anim_group_keeps_pct() {
+    let mut x = fx(ParityMode::Off, true);
+    let mesh = x.dirty_mesh();
+    let bad_tmpl = x.obj("Engine.AnimNodeSequence");
+    x.vm.space.heap.get_mut(bad_tmpl).unwrap().slots.clear();
+    let before = x.vm.space.heap.committed_writes();
+    match x.call(mesh, Some(bad_tmpl)) {
+        Err(VmError::Script { message, .. }) => assert!(message.contains("is not an Engine.AnimTree"), "{message}"),
+        other => panic!("expected VmError::Script for slotless non-AnimTree template, got {other:?}"),
+    }
+    assert_eq!(x.vm.space.heap.committed_writes(), before);
+
+    // Unmatched AnimGroup keeps SynchPctPosition untouched while matched group is zeroed.
+    let mut x = fx(ParityMode::Off, true);
+    let mesh = x.dirty_mesh();
+    let tree = x.obj("Engine.AnimTree");
+    let seq = x.obj("Engine.AnimNodeSequence");
+    let other_seq = x.obj("Engine.AnimNodeSequence");
+    x.set(seq, "SkelComponent", Value::Object(Some(mesh)));
+    let grp_ty = x.anim.anim_group;
+    let matched_grp = x.make_struct(
+        grp_ty,
+        vec![
+            ("SynchMaster", Value::Object(Some(seq))),
+            ("NotifyMaster", Value::Object(None)),
+            ("SynchPctPosition", Value::Float(0.75)),
+        ],
+    );
+    let other_grp = x.make_struct(
+        grp_ty,
+        vec![
+            ("SynchMaster", Value::Object(Some(other_seq))),
+            ("NotifyMaster", Value::Object(Some(other_seq))),
+            ("SynchPctPosition", Value::Float(0.25)),
+        ],
+    );
+    x.set(tree, "AnimGroups", Value::array(vec![matched_grp, other_grp]));
+    x.set(mesh, "Animations", Value::Object(Some(tree)));
+    x.vm.service::<ComponentRegistry>()
+        .unwrap()
+        .borrow_mut()
+        .entries
+        .push(PooledSequenceEntry { node: seq, state: 3 });
+    x.call(mesh, None).unwrap();
+    let groups = x.get(tree, "AnimGroups");
+    let elems = groups.elements().unwrap();
+    assert_eq!(struct_fields(&elems[0])[0], Value::Object(None));
+    assert_eq!(struct_fields(&elems[0])[2], Value::Float(0.0), "matched group pct zeroed");
+    assert_eq!(struct_fields(&elems[1])[0], Value::Object(Some(other_seq)));
+    assert_eq!(struct_fields(&elems[1])[2], Value::Float(0.25), "unmatched group pct preserved");
 }

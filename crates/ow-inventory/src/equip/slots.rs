@@ -684,8 +684,8 @@ impl State {
             vm,
             item_class,
             "RuntimeAttributeSlotSkill",
-            |k| matches!(k, PropKind::Object { .. }),
-            "a scalar object reference",
+            |k| matches!(k, PropKind::Object { class } if vm.space.classes.is_child_of(skill_class, *class)),
+            "a scalar SkillDefinition-compatible object reference",
             what,
         )?;
         let base_range_prop = scalar_prop_of(
@@ -1068,11 +1068,12 @@ impl Rec {
 }
 
 fn resident_cdo(space: &ow_object::heap::ObjectSpace, class: ClassId) -> Option<ObjRef> {
+    let want_slots = space.classes.get_layout(class)?.slot_count() as usize;
     space.heap.live(&space.classes, class).find(|&o| {
         space
             .heap
             .get(o)
-            .is_ok_and(|x| x.origin == Origin::Default { class } && !x.slots.is_empty())
+            .is_ok_and(|x| x.origin == Origin::Default { class } && x.slots.len() == want_slots)
     })
 }
 
