@@ -1,6 +1,6 @@
 # Native rules closing all remaining NotRead stops in mission_list, balance_refresh, material_natives, and equip (2026-12-05)
 
-AI-assisted (Antigravity), analyst lane `ANALYST-MISSION-AND-EQUIP-GAPS` (clean room, `docs/LANE_BRIEF.md`, decision `2026-12-05-105`). This record closes every remaining `NotRead` stop across four files on `origin/main` (`67c36a1af`):
+AI-assisted (Antigravity), analyst lane `ANALYST-MISSION-AND-EQUIP-GAPS` (clean room, `docs/LANE_BRIEF.md`, decision `2026-12-05-105`). This docs-only record supplies clean-room contracts (runtime refusals remain until implemented) for all 11 literal runtime `NotRead` stops across four files on `origin/main` (`67c36a1af`):
 
 - `crates/ow-mission/src/mission_list.rs` (4 literal `NotRead` sites: lines 167, 341, 420, 441)
 - `crates/ow-mission/src/balance_refresh.rs` (2 literal `NotRead` sites: lines 138, 141)
@@ -19,10 +19,10 @@ All binary rules were read locally from `Borderlands2.exe` with Ghidra 12.1.4 (h
 |---|---|---|---|---|---|
 | `crates/ow-mission/src/mission_list.rs:420` (`SECOND_BUILD`) | `NotRead` | Build virtual is `Actor.Spawned`, called by `World.SpawnActor` once per spawned `MissionTracker` (after `InitExecution`, before `PreBeginPlay`); native `BuildMissionList` does not clear `MissionList`, so a second call resets defs and inserts duplicate records | Reclassify second-build guard as `VmError.Script` or `NotPorted` (lifecycle invariant, not `NotRead`) (section 1.1) | high | UNVERIFIED |
 | `crates/ow-mission/src/mission_list.rs:167` (`NEEDS_LOAD`) | `NotRead` | Native `BuildMissionList` iterates resident `MissionDefinition` objects in memory with zero lazy package loads | Reclassify as `NotPorted` or `LayerAbsent` (host preload / residency boundary, not `NotRead`) (section 1.2) | high | UNVERIFIED |
-| `crates/ow-mission/src/mission_list.rs:441` (`TIE`) | `NotRead` | Binary search compares `FName` `(ComparisonIndex, Number)` and steps left on `<= 0`, inserting equal keys before existing ones (reverse `GUObjectArray` visit order) | Reclassify equal-key refusal as `NotPorted` (`GUObjectArray` visit order unmodelled) or apply deterministic reverse-visit insertion (not `NotRead`) (section 1.3) | high | UNVERIFIED |
+| `crates/ow-mission/src/mission_list.rs:441` (`TIE`) | `NotRead` | Binary search compares Unreal name `(ComparisonIndex, Number)` and steps left on `<= 0`, inserting equal keys before existing ones (reverse resident-object-table visit order) | Reclassify equal-key refusal as `NotPorted` (resident-object-table visit order unmodelled) or apply deterministic reverse-visit insertion (not `NotRead`) (section 1.3) | high | UNVERIFIED |
 | `crates/ow-mission/src/mission_list.rs:341` (`EDGE`) | `NotRead` | Exact step-6 loop verified: picks max candidate index `cand`, skips if `cand == target - 1`, else inserts `bucket[cand]` at `target` and removes unadjusted `cand`, then `target -= 1` (real native index-shift defect when `cand > target`) | Either reproduce exact native `insert(target) + remove(cand)` loop or reject the game-defect case as `VmError.Script` (not `NotRead`) (section 1.4) | high | UNVERIFIED |
 | `crates/ow-mission/src/balance_refresh.rs:138` (`SUBCLASS`) | `NotRead` | Complete 9-package census: `WillowPlayerController` has only one subclass (`WillowPendingLevelPlayerController`), which is pure UnrealScript (zero native class, zero vtable) and inherits the exact same current-playthrough virtual | Remove the strict-subclass `NotRead` guard; allow all `WillowPlayerController` subclasses (section 2.1) | high | UNVERIFIED |
-| `crates/ow-mission/src/balance_refresh.rs:141` (`NEGATIVE`) | `NotRead` | Native uses a signed `<` check (`playthrough < RegionBalanceData.Num()`) and indexes directly into `TArray`, tripping the fatal bounds assertion for any negative index | Reclassify negative playthrough index as `VmError.Script` (native fatal bounds check, not `NotRead`) (section 2.2) | high | UNVERIFIED |
+| `crates/ow-mission/src/balance_refresh.rs:141` (`NEGATIVE`) | `NotRead` | Native uses a signed `<` check (`playthrough < RegionBalanceData.Length`) and indexes directly into the dynamic array, tripping the fatal bounds assertion for any negative index | Reclassify negative playthrough index as `VmError.Script` (native fatal bounds check, not `NotRead`) (section 2.2) | high | UNVERIFIED |
 | `crates/ow-inventory/src/equip/material_natives.rs:301` (`scalar_lookup_of`) | `NotRead` | Complete 6-class `MaterialInterface` census: `DecalMaterial` shares `Material`'s exact implementation; `MaterialInstanceTimeVarying` decoded in full (constant or time-evaluated `InterpCurveFloat` with `bLoop`/`bNormalizeTime`, else `Parent` recursion under `ReentrantFlag`); no other subclasses exist | Add `DecalMaterial` (same as `Material`) and `MaterialInstanceTimeVarying` (section 3.1); classify any synthetic unknown native material subclass as `NotPorted` / `VmError.Script` | high | UNVERIFIED |
 | `crates/ow-inventory/src/equip/material_natives.rs:88, 283` (`SET_MATERIAL_NOT_LOADED`, `SCALAR_NOT_LOADED`, `expression_class_not_ready`) | `NotRead` | Verified zero lazy package loads in `MeshComponent.SetMaterial` and all 6 `MaterialInterface.GetScalarParameterValue` bodies (`MaterialExpressionScalarParameter` is a static C++ class pointer); also confirmed grown `Materials` entries are explicitly zeroed to `None` | Reclassify unloaded objects (`L88`) and unloaded `MaterialExpressionScalarParameter` (`L283`) as `NotPorted` / `LayerAbsent` (host residency boundary, not `NotRead`); upgrade `L160` grown-`None` from fitted to binary-confirmed (section 3.2) | high | UNVERIFIED |
 | `crates/ow-inventory/src/equip.rs:505` (`external_slots`) | `NotRead` | Decoded `WillowInventory.ApplyExternalSlotEffectModifiers`: walks first `MaxSlotsActivated` `AttributeSlots` with `bActivated && bExternalSlot && !bRunEffectsAsSkill && AttributeToModify != None`, creates `Core.AttributeModifier`, resolves context (`OptionalOverrideContextSource` then `ContextSource`), adds with notifications on, appends to `out AttributeModifiers` | Implement `ApplyExternalSlotEffectModifiers` over the item's initialized `AttributeSlots` (matching `slots.rs` / `internal_slots.rs`), removing the `L505` `NotRead` (section 4.1) | high | UNVERIFIED |
@@ -48,18 +48,18 @@ This closes `NATIVE_MISSION_LIST_BUILD.md` open questions 1 and 4 and all four `
 
 ### 1.2 Zero lazy package loads (`mission_list.rs:167`, `NEEDS_LOAD`) — UNVERIFIED
 
-- `BuildMissionList` enumerates `MissionDefinition` instances solely via `TObjectIterator` over `GUObjectArray` (objects already resident in memory). Neither `BuildMissionList` nor `NumberMissions` calls any package loader or lazy asset resolver.
+- `BuildMissionList` enumerates `MissionDefinition` instances solely by iterating over the resident object table (objects already resident in memory). Neither `BuildMissionList` nor `NumberMissions` calls any package loader or lazy asset resolver.
 - Therefore, encountering an unloaded `Dependencies`, `NextMissionInChain`, or `DlcExpansion` handle during `mission_list.rs` preflight is a **host residency / preload boundary (`NotPorted` or `LayerAbsent`)**, not `NotRead`.
 
 ### 1.3 Equal-key insertion order (`mission_list.rs:441`, `TIE`) — UNVERIFIED
 
-- `BuildMissionList` sorts `MissionList` using `FName` comparison: `a.ComparisonIndex - b.ComparisonIndex`, falling back to `a.Number - b.Number` when the indices are equal.
+- `BuildMissionList` sorts `MissionList` using Unreal name comparison: `a.ComparisonIndex - b.ComparisonIndex`, falling back to `a.Number - b.Number` when the indices are equal.
 - The binary search starts with `[lo = 0, hi = MissionList.len - 1]`. At `mid = (lo + hi) / 2`, it compares `new_name` against `MissionList[mid].MissionDef.Name`:
   - if `cmp <= 0`: `hi = mid - 1` (search left);
   - if `cmp > 0`: `lo = mid + 1` (search right).
 - It then inserts the new zeroed record at `lo`.
-- Consequently, when two distinct `MissionDefinition` objects share the exact same `(ComparisonIndex, Number)`, the one visited **later** in `GUObjectArray` order is inserted **immediately before** the one visited earlier (reverse `GUObjectArray` order).
-- **Off replacement:** The native tie-breaking rule is completely known; only `GUObjectArray` slot ordering across separate packages is unmodelled in the host. Refusing equal keys is therefore a **host ordering boundary (`NotPorted`)** (or implementers may use deterministic reverse-visit-order insertion), not `NotRead`.
+- Consequently, when two distinct `MissionDefinition` objects share the exact same `(ComparisonIndex, Number)`, the one visited **later** in resident-object-table order is inserted **immediately before** the one visited earlier (reverse resident-object-table order).
+- **Off replacement:** The native tie-breaking rule is completely known; only resident-object-table slot ordering across separate packages is unmodelled in the host. Refusing equal keys is therefore a **host ordering boundary (`NotPorted`)** (or implementers may use deterministic reverse-visit-order insertion), not `NotRead`.
 
 ### 1.4 Step-6 bucket reorder pass edge (`mission_list.rs:341`, `EDGE`) — UNVERIFIED
 
@@ -102,8 +102,8 @@ This closes `NATIVE_REFRESH_BALANCE_DATA_FROM_MISSION_COMPLETION.md` open questi
 
 ### 2.2 Negative playthrough index (`balance_refresh.rs:141`, `NEGATIVE`) — UNVERIFIED
 
-- In `Borderlands2.exe`, `WillowPlayerController.RefreshBalanceDataFromMissionCompletion` compares the returned playthrough index `idx` against `RegionBalanceData.Num()` using a **signed** comparison (`if (idx < RegionBalanceData.Num())`), then immediately indexes `RegionBalanceData[idx]`.
-- When `idx < 0`, `idx < RegionBalanceData.Num()` evaluates to **true** (for every non-negative array length), enters the loop body, and immediately trips `TArray`'s fatal bounds check (`i >= 0 && (i < ArrayNum || (i == 0 && ArrayNum == 0))`).
+- In `Borderlands2.exe`, `WillowPlayerController.RefreshBalanceDataFromMissionCompletion` compares the returned playthrough index `idx` against `RegionBalanceData.Length` using a **signed** less-than test (`idx < RegionBalanceData.Length`), then immediately indexes `RegionBalanceData[idx]`.
+- When `idx < 0`, the signed check `idx < RegionBalanceData.Length` evaluates to **true** (for every non-negative array length), enters the loop body, and immediately trips the dynamic array's fatal bounds assertion (requiring `0 <= idx < Length`, or `idx == 0` on an empty array).
 - **Off replacement:** Reclassify `playthrough < 0` at `balance_refresh.rs:141` from `NotRead` to `VmError.Script` (invalid negative playthrough index that triggers a fatal bounds check in native).
 
 ---
@@ -120,14 +120,14 @@ Across all cooked packages and `Borderlands2.exe`, `Engine.MaterialInterface` ha
 |---|---|
 | `Engine.MaterialInterface` | Always returns `false`; `OutValue` untouched |
 | `Engine.MaterialInstance` | Shares `Engine.MaterialInterface` -> always returns `false`; `OutValue` untouched |
-| `Engine.Material` | Walks `Expressions`; first non-null entry that `IsA(Engine.MaterialExpressionScalarParameter)` with matching `ParameterName` (full `FName`, number included) writes `OutValue = DefaultValue` and returns `true`; else `false` |
+| `Engine.Material` | Walks `Expressions`; first non-null entry that `IsA(Engine.MaterialExpressionScalarParameter)` with matching `ParameterName` (full Unreal `Name`, number included) writes `OutValue = DefaultValue` and returns `true`; else `false` |
 | `Engine.DecalMaterial` | **Shares `Engine.Material`'s exact implementation** (same virtual function) |
 | `Engine.MaterialInstanceConstant` | Checks `ReentrantFlag` -> walks `ScalarParameterValues` for exact `ParameterName` -> recurses on `Parent` with `ReentrantFlag` set/cleared -> else `false` |
 | `Engine.MaterialInstanceTimeVarying` | Time-varying scalar parameter lookup with `Parent` fallback (full rule below) |
 
 **Exact rule for `Engine.MaterialInstanceTimeVarying.GetScalarParameterValue(name ParameterName, out float OutValue)`:**
 1. **Re-entrancy guard:** If `ReentrantFlag` is set, return `false` immediately (`OutValue` untouched).
-2. **Own parameter lookup:** Scan `ScalarParameterValues` (`Array` of `MaterialInstanceTimeVarying.ScalarParameterValueOverTime`) in index order for the first entry `e` whose `ParameterName` equals the requested name (full `FName` comparison including instance number).
+2. **Own parameter lookup:** Scan `ScalarParameterValues` (`Array` of `MaterialInstanceTimeVarying.ScalarParameterValueOverTime`) in index order for the first entry `e` whose `ParameterName` equals the requested name (full Unreal `Name` comparison including instance number).
 3. **If a matching entry `e` is found:**
    - If `e.ParameterValueCurve.Points` is empty (`len < 1`): write `OutValue = e.ParameterValue` and return `true`.
    - Otherwise (`e.ParameterValueCurve.Points` is non-empty): check whether the entry is active: **`e.bAutoActivate` OR `this.bAutoActivateAll` OR `e.StartTime >= 0.0`**.
