@@ -66,7 +66,7 @@ analyst only. Docs only: no code, no dependency, and no bounds check changed.
       writing `CurrentSMData`; `Owner != SMI` actor separation is explicit across both `Play` and
       `Queue`; `Owner == None` in `Queue` dereferences `Owner` unchecked (`VmError::Script` in
       `Off`), and `Owner.Role < ROLE_Authority` in `Queue` forwards unconditionally to
-      `ServerSpecialMove_Queue` (`NotYet { NotPorted }`).
+      `ServerSpecialMove_Queue` (`NotPorted`).
 - **Hub rulings:** Zero new Hub rulings are needed.
 - **Mode split:** `ParityMode::Reference` remains unchanged; all follow-up changes are scoped to
   `ParityMode::Off` with synthetic-only tests (`AGENTS.md` rule 9).

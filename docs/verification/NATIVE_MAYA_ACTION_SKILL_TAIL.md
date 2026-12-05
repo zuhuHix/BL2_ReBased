@@ -24,8 +24,9 @@ AI-assisted (Antigravity / Gemini 4 Neon). Analyst lane
 **Why it matters.** Following `ANALYST-MAYA-SKILL-TREE-GAPS` (PR `#888`), the only remaining
 unread native specs in `crates/ow-skills/` were the `NotRead` stops inside
 `crates/ow-skills/src/action_skill/flag_expression.rs` and
-`crates/ow-skills/src/action_skill/special_move.rs`. This note closes every remaining unread
-native behavior across both modules.
+`crates/ow-skills/src/action_skill/special_move.rs`. This note supplies clean-room behavioural
+contracts for every remaining unread native behavior across both modules (runtime refusals remain
+on `main` until implemented).
 
 ## Summary of target stops closed
 
@@ -224,8 +225,8 @@ six concrete subclasses of `GearboxFramework.FlagValueResolver` exist:
      - `AGGREG_All` (`1`) and `AGGREG_None` (`2`): in the executable, the accumulator initializes
        to `0` (`false`) and requires the prior accumulator to be nonzero on each iteration, so
        both branches always yield `false` (latent executable quirk; in `Off`, if a synthetic
-       object ever implements `IFlagProviderGroup`, keep typed `NotRead` on the unread group
-       iterator unless a test explicitly supplies one).
+       object ever implements `IFlagProviderGroup`, keep typed `NotRead` on the unread
+       group-member iterator).
    - `SetValue`: always returns `false` (read-only no-op).
 5. **`WillowGame.FromContextFlagValueResolver`** (`MyFlagDef` of `FlagDefinition`):
    - If `MyFlagDef` is `None`: returns `false` for all five operations.
@@ -292,7 +293,7 @@ Closes `flag_expression.rs:642, 651, 907`.
   `threshold <= elapsed_false_time`.
 - Support all six `FlagValueResolver` subclasses per §1.4 (including `ObjectFunctionFlagValueResolver`
   missing-function `0.0` fallback, `Float`/`Int`/`Bool`-only return conversion, and
-  round-to-nearest-even `f32::round_ties_even()`).
+  round-to-nearest-even conversion).
 - Support computed-flag + `ValueResolver` hand-off per §1.5 (evaluating `EvaluationExpression`,
   then running `SetValue` with the second `ContextResolverChain` pass before returning / running
   timed test).
@@ -434,14 +435,14 @@ Closes `special_move.rs:873, 874, 1024, 1027, 1030`.
        check, pass `SMI` to `IsLocalAuthority` and `Play` / `ServerSpecialMove_Queue`), removing
        `QUEUE_OWNER_MISMATCH`.
      - `Owner.Role < ROLE_Authority` in `Queue` forwards to the server (`ServerSpecialMove_Queue`)
-       -> reclassify from `NotYet { NotRead }` to **`NotYet { NotPorted }`** (network play,
-       matching `Play`'s `ServerSpecialMove_Play` refusal!).
+       -> reclassify from `NotRead` to **`NotPorted`** (network play, matching `Play`'s
+       `ServerSpecialMove_Play` refusal).
 
 ### 2.6 `ParityMode::Off` contract for Part 2
 
 - Keep all existing load-free residency (`resident` / `loaded`) and code-load (`loaded_method`)
   guards in `special_move.rs` (those are port write-safety guards, not unread native rules).
-- Update `is_local_authority_of`: return `Ok(false)` when `SMI` is `None`.
+- Update `is_local_authority_of`: return `false` when `SMI` is `None`.
 - Update `record_preflight` / `write_record`: allow `GearboxPawn` (and subclasses),
   `WillowInteractiveObject`, `WillowVehicle` (all writing `ReplicatedSMData` + `DirtyCounter` +
   `bNetDirty`), and `WillowPopulationPoint` (exact no-op — no `ReplicatedSMData` or `bNetDirty`
@@ -465,6 +466,11 @@ Closes `special_move.rs:873, 874, 1024, 1027, 1030`.
   `NotRead` to `NotPorted`.
 - Propagate `ClientStarted`'s `out SMData` back into `CurrentSMData` before checking
   `duration <= 0.0`.
+- **Post-write refusal marking (`after_partial_writes`):** any refusal or error raised during
+  script callbacks (`ServerStarted`, `ClientStarted`, `ServerFinished`, `ClientFinished`,
+  completion callback, or nested `Start` from `Stop`'s queue drain) after `CurrentSMData`,
+  `StartTime`, `SMDQueue`, or `ReplicatedSMData` has been mutated must carry
+  `after_partial_writes`.
 - `ParityMode::Reference` remains unchanged (unbound).
 
 ---
@@ -530,7 +536,7 @@ All tests must use **synthetic fixtures only** (`AGENTS.md` rule 9):
    - `Play` with `Owner == None` (gates pass) clears `SMDQueue` and returns `0.0` without writing
      `CurrentSMData`; `Play` with `Owner != SMI` reads `Owner.Role` and writes `SMI.ReplicatedSMData`;
      `Queue` with `Owner == None` returns `VmError::Script` write-free; `Queue` with
-     `Owner.Role < ROLE_Authority` returns `NotYet { NotPorted }`.
+     `Owner.Role < ROLE_Authority` returns `NotPorted`.
    - `ParityMode::Reference` remains unbound for all natives in both modules.
 
 ---

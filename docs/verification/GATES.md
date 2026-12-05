@@ -62,10 +62,10 @@ Update this file in the commit that changes a number. Paste real output in repor
 
 **ANALYST-MAYA-ACTION-SKILL-FLAGS-AND-SPECIAL-MOVE (2026-12-05, pc-hummer, docs only, on
 docs/native-maya-action-skill-flags-and-special-move from main ef0b55b3):** AI-assisted (Antigravity / Gemini 4 Neon).
-`NATIVE_MAYA_ACTION_SKILL_TAIL.md` closes every remaining unread native behavior in
+`NATIVE_MAYA_ACTION_SKILL_TAIL.md` documents clean-room contracts for every remaining unread native behavior in
 `crates/ow-skills/src/action_skill/flag_expression.rs` and `crates/ow-skills/src/action_skill/special_move.rs` (runtime
-implementation awaits a follow-up lane; every rule is UNVERIFIED in the running game; zero new Hub rulings needed):
-(1) `FlagExpressionEvaluator`: timed tests `FLAG_HasBeenTrueForXSeconds` / `FLAG_HasBeenFalseForXSeconds` with
+refusals remain on `main` awaiting a follow-up lane; every rule is UNVERIFIED in the running game; zero new Hub rulings
+needed): (1) `FlagExpressionEvaluator`: timed tests `FLAG_HasBeenTrueForXSeconds` / `FLAG_HasBeenFalseForXSeconds` with
 opposite-timestamp zeroing on state transitions (`flag_expression.rs:833`), 9-UPK `IRuleEngineOwner` census
 (`GearboxMind` only), `IFlagProvider` across all 3 implementers (`RuleEngine`/`GearboxRuleEngine` do not auto-create
 missing entries and use `GetContextSource()`, while `GearboxMind`/`WillowPlayerController` auto-create), all 6
@@ -78,8 +78,7 @@ handling, round-to-nearest-even; `ObjectProperty` copy-on-read; `Multiple` with 
 queue drain, completion callback missing-function no-op and zero-filled extra parameters, missing definition script
 events (`FindFunctionChecked` -> `VmError::Script`) plus `ClientStarted` `out SMData` write-back, and `Owner == None` /
 `Owner != SMI` actor separation in `Play` and `Queue` (`Queue` `Role < ROLE_Authority` unconditional server forward ->
-`NotPorted`). No code, build, or runtime tests were run (docs only); `leak_gate.py --range origin/main..HEAD` and
-`git diff --check` passed cleanly.
+`NotPorted`). No code changed, so no measured number moved. UNVERIFIED in game. Decision `2026-12-05-17`.
 
 **ANALYST-ACTOR-DESTROY-ENGINE-NOTIFICATION (2026-12-05, pc-hummer, docs only, on
 docs/native-actor-destroy-engine-notification from main 0e7f48d1):** AI-assisted (Antigravity / Gemini 4 Neon).
