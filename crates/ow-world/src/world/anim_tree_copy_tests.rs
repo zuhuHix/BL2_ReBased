@@ -3779,5 +3779,13 @@ fn copy_gaps_morph_preflight_and_cache_anim_nodes_residency_boundaries() {
     let before = x2.vm.space.heap.committed_writes();
     assert!(x2.vm.call(fid, Some(pawn), vec![]).is_err(), "unloaded mesh refuses");
     assert_eq!(x2.vm.space.heap.committed_writes(), before);
+    // 3. Unloaded AnimTickArray entry refuses write-free before class_of rather than silently misclassifying.
+    let mesh = x2.component();
+    x2.set(mesh, "AnimTickArray", Value::array(vec![Value::Object(Some(lazy_obj))]));
+    x2.set(pawn, "Mesh", Value::Object(Some(mesh)));
+    let before = x2.vm.space.heap.committed_writes();
+    let err = x2.vm.call(fid, Some(pawn), vec![]).unwrap_err();
+    assert!(matches!(err, VmError::NotYet(_)), "unloaded AnimTickArray entry must refuse NotYet: {err:?}");
+    assert_eq!(x2.vm.space.heap.committed_writes(), before);
     assert!(x2.vm.defs.is_unloaded(&x2.vm.space, lazy_obj), "nothing loaded");
 }

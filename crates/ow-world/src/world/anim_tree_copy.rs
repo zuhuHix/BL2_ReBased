@@ -236,10 +236,11 @@ fn cache_anim_nodes_native(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
         .filter(|&sc| c.vm.space.classes.get_layout(sc).is_some_and(|l| l.is_defined()))
         .ok_or_else(|| event_not_read(cast_undefined(SLOT)))?;
     for entry in ticks {
-        if let Some(node) = object_of(&entry)
-            && c.vm.space.classes.is_child_of(class_of(c.vm, node)?, slot_class)
-        {
-            slot_nodes.push(Value::Object(Some(node)));
+        if let Some(node) = object_of(&entry) {
+            unloaded(c.vm, node)?;
+            if c.vm.space.classes.is_child_of(class_of(c.vm, node)?, slot_class) {
+                slot_nodes.push(Value::Object(Some(node)));
+            }
         }
     }
     write(c.vm, pawn, "SlotNodes", Value::array(slot_nodes))?;
