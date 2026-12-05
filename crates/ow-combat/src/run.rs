@@ -299,7 +299,7 @@ struct Held {
 /// One deferred raise: the pawn, which provider, the event, its output values, whether a pawn whose class has no
 /// provider is skipped (a broadcast's class target, as the C++ catches that error), and where the target provider
 /// stood when the event was deferred ([`Mark`]).
-type Deferred = (ObjRef, Which, String, DetMap<String, String>, bool, Mark);
+type Deferred = (ObjRef, Which, String, DetMap<String, String>, bool, Mark, Vec<Option<ObjRef>>);
 
 /// Where a provider that was running stood when an event was deferred onto it (the order tripwire, [`with_provider`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -743,7 +743,7 @@ fn drain(vm: &mut Vm, service: &Rc<RefCell<Providers>>) -> Result<(), VmError> {
                 Some((item, s.deferred.len()))
             }
         };
-        let Some(((pawn, which, name, outputs, skip_missing, _), rest)) = next else {
+        let Some(((pawn, which, name, outputs, skip_missing, _, payload), rest)) = next else {
             return Ok(());
         };
         let death = if which == Which::Death {
@@ -754,7 +754,7 @@ fn drain(vm: &mut Vm, service: &Rc<RefCell<Providers>>) -> Result<(), VmError> {
         let deferred_again = if skip_missing && !has_class_provider(vm, pawn)? {
             false
         } else {
-            fire_or_defer(vm, pawn, which, death, &name, &outputs)?
+            fire_or_defer(vm, pawn, which, death, &name, &outputs, &payload)?
         };
         let mut s = borrow(service)?;
         if deferred_again {
@@ -784,15 +784,16 @@ fn fire_or_defer(
     death: Option<ObjRef>,
     name: &str,
     outputs: &DetMap<String, String>,
+    payload: &[Option<ObjRef>],
 ) -> Result<bool, VmError> {
     let done = with_provider(vm, pawn, which, death, |vm, p, reported| {
-        p.fire_event(vm, name, outputs, -1, &[])
+        p.fire_event(vm, name, outputs, -1, payload)
             .map_err(provider_error)?;
         report_lines(vm, p, reported)
     })?;
     if done.is_none() {
         let mark = held_mark(vm, pawn, which)?;
-        defer(vm, (pawn, which, name.to_string(), outputs.clone(), false, mark))?;
+        defer(vm, (pawn, which, name.to_string(), outputs.clone(), false, mark, payload.to_vec()))?;
         return Ok(true);
     }
     Ok(false)
@@ -823,17 +824,24 @@ fn report_lines(vm: &Vm, p: &mut Provider, reported: &mut usize) -> Result<(), V
 /// A behavior event of the death chain: raised on the death definition's provider, a broadcast on the pawn's class
 /// provider too (C++ `raiseBehaviorEvent`). An event that reaches a running provider runs after the outermost raise's
 /// own event ([`as_raise`]).
-fn raise_behavior_event(vm: &mut Vm, event: &BehaviorEvent) -> Result<(), VmError> {
+pub(crate) fn raise_behavior_event(vm: &mut Vm, event: &BehaviorEvent) -> Result<(), VmError> {
     as_raise(vm, |vm| {
         let definition = match event.definition {
             Some(d) => Some(d),
             None => object(vm, event.pawn, "MyDeathDef")?,
         };
         let none = DetMap::new();
+        let on_death_gib_payload = [event.killer];
+        let payload: &[Option<ObjRef>] =
+            if vm.parity == ParityMode::Off && event.name.eq_ignore_ascii_case("OnDeathGib") {
+                &on_death_gib_payload
+            } else {
+                &[]
+            };
         let mut death_deferred = false;
         if definition.is_some() {
             death_deferred =
-                fire_or_defer(vm, event.pawn, Which::Death, definition, &event.name, &none)?;
+                fire_or_defer(vm, event.pawn, Which::Death, definition, &event.name, &none, payload)?;
         }
         if event.broadcast {
             // The C++ order is [death provider, class provider]: once the death share waits, the class share waits
@@ -844,12 +852,12 @@ fn raise_behavior_event(vm: &mut Vm, event: &BehaviorEvent) -> Result<(), VmErro
                 let mark = held_mark(vm, event.pawn, Which::Class)?;
                 defer(
                     vm,
-                    (event.pawn, Which::Class, event.name.clone(), none, true, mark),
+                    (event.pawn, Which::Class, event.name.clone(), none, true, mark, Vec::new()),
                 )?;
                 return Ok(());
             }
             if has_class_provider(vm, event.pawn)? {
-                fire_or_defer(vm, event.pawn, Which::Class, None, &event.name, &none)?;
+                fire_or_defer(vm, event.pawn, Which::Class, None, &event.name, &none, &[])?;
             }
         }
         Ok(())
@@ -933,7 +941,7 @@ fn raise_take_damage(vm: &mut Vm, event: &TakeDamageEvent) -> Result<(), VmError
     outputs.insert("DamageSource".to_string(), source);
     let pawn = event.pawn;
     as_raise(vm, |vm| {
-        fire_or_defer(vm, pawn, Which::Class, None, "OnTakeDamage", &outputs).map(|_| ())
+        fire_or_defer(vm, pawn, Which::Class, None, "OnTakeDamage", &outputs, &[]).map(|_| ())
     })
 }
 
@@ -1212,12 +1220,17 @@ impl Run {
                 let text = error_text(&e);
                 self.errors.push(format!("{step}: {text}"));
                 // A NotYet after partial writes (a kill that stopped past its first write; review r1 of #481, item 2)
-                // is sticky and typed, as the class switch's stop: no snapshot runs script getters after it, and no
-                // later step runs.
+                // or a sticky post-commit native failure (such as StepLimit in trailing CheckGoToDyingState after
+                // TryFullBodyGib already committed bGibbed/bHidden) is sticky and typed, as the class switch's stop:
+                // no snapshot runs script getters after it, and no later step runs.
+                let partial_not_yet =
+                    matches!(&e, VmError::NotYet(n) if ow_core::notyet::is_partial_writes(&n.what));
+                let partial_commit = self.world.vm.service::<crate::hit::CombatState>().is_some()
+                    && crate::hit::with_state(&self.world.vm, |s| s.partial_commit_stop.is_some())
+                        .unwrap_or(false);
                 if self.class_switch_stop.is_none()
                     && self.world.vm.parity == ParityMode::Off
-                    && let VmError::NotYet(n) = &e
-                    && ow_core::notyet::is_partial_writes(&n.what)
+                    && (partial_not_yet || partial_commit)
                 {
                     self.class_switch_stop = Some(e.clone());
                 }

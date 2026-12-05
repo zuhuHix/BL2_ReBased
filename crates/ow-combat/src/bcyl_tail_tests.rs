@@ -818,142 +818,371 @@ fn try_full_body_gib_player_override_and_reference_mode() {
     assert_eq!(res, Value::Bool(false));
     assert_eq!(x0.marks(), before);
 
-    // 2a. WillowPlayerPawn starting outside state `injured` (default state): first dispatch runs base
-    //     CheckGoToDyingState and transitions into state `'Dying'`, second dispatch observes the updated `'Dying'`
-    //     state and returns immediately (2 sequential dispatches, bGibbed stays false, returns false).
-    let mut x = fx();
-    let world = x.make("Engine.WorldInfo");
-    x.set(world, "TimeSeconds", Value::Float(4.0));
-    let maya = x.make("WillowGame.WillowPlayerPawn");
-    let death = x.make("WillowGame.BodyClassDeathDefinition");
-    x.set(
-        death,
-        "GibTriggers",
-        Value::Array(Rc::new(vec![Value::Struct(Rc::new(StructValue {
-            ty: x.gore_trigger,
-            fields: vec![Value::Float(0.5), Value::Object(None), Value::Class(None)],
-        }))])),
-    );
-    x.set(maya, "WorldInfo", Value::Object(Some(world)));
-    x.set(maya, "MyDeathDef", Value::Object(Some(death)));
-    x.set(maya, "HealthVar", Value::Float(0.0));
-    x.set(maya, "HealthMaxVar", Value::Float(100.0));
-    x.set(maya, "DeathTime", Value::Float(4.0));
+    // 2a/2b/2c/2d. Real packaged state frames (`GotoState` + `ow_vm::states::find_loaded_event`):
+    //   - 2a: WillowPlayerPawn starting outside state `injured` -> first CheckGoToDyingState calls GotoState('Dying'),
+    //         second observes 'Dying' (2 dispatches, bGibbed stays false, returns false).
+    //   - 2b: WillowPlayerPawn starting in state `injured` -> dispatches injured.CheckGoToDyingState twice.
+    //   - 2c: State cleared (`GotoState('')`) during first dispatch -> second dispatch re-resolves to base class method.
+    //   - 2d (Sol r1 MED 3): Child state `SubInjured` extending `injured` (which does NOT override CheckGoToDyingState)
+    //         resolves parent state `injured.CheckGoToDyingState` via `ow_vm::states::find_loaded_event` on BOTH
+    //         WillowPlayerPawn (twice) and WillowAIPawn (once).
+    {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use ow_defs::identity::IdentityPolicy;
+        use ow_package::testkit::{Export, ints};
+        use ow_package::testkit::reflect::{toy_array_of, toy_struct};
+        use ow_package::testkit::script::{CPF_OPT, CPF_PARM, FunctionSpec, Param, ScriptToy};
 
-    let log_a: Rc<RefCell<Vec<&'static str>>> = Rc::new(RefCell::new(Vec::new()));
-    let log_a1 = Rc::clone(&log_a);
-    let willow_cls = x.class("WillowGame.WillowPawn");
-    let dying_state = x.vm.space.names.intern("Dying");
-    let base_fn = x
-        .vm
-        .declare_function(
-            FunctionDecl::native(
-                ow_core::ObjectPath::parse("WillowGame.WillowPawn.CheckGoToDyingState").unwrap(),
-                "WillowPawn.CheckGoToDyingState()",
+        const NATIVE: u32 = 0x400;
+        const VIRTUAL: u32 = 0x20000;
+        let opt = |kind: &'static str, name: &'static str| Param {
+            kind: kind.to_string(),
+            name: name.to_string(),
+            flags: CPF_PARM | CPF_OPT,
+            type_ref: 0,
+        };
+        static STATE_DIR_SEQ: AtomicU32 = AtomicU32::new(0);
+        let code_free_state = |t: &mut ScriptToy, owner: i32, name: &str, parent: i32| -> i32 {
+            let mut payload = ints(&[0]);
+            payload.extend_from_slice(&t.none);
+            payload.extend_from_slice(&ints(&[0, parent, 0, 0, 0, 0, 0]));
+            payload.extend_from_slice(&ints(&[0, 0]));
+            payload.extend_from_slice(&0u32.to_le_bytes());
+            payload.extend_from_slice(&ow_vm::states::NO_LABEL_TABLE.to_le_bytes());
+            payload.extend_from_slice(&0u16.to_le_bytes());
+            payload.extend_from_slice(&ints(&[0]));
+            let mut export = Export::new(t.import("State"), name, payload);
+            export.outer = owner;
+            export.super_ = parent;
+            t.p.add_export_with(export)
+        };
+        let empty_script = |t: &mut ScriptToy, owner: i32, name: &str| {
+            t.function(owner, name, &[], None, &[], &FunctionSpec::new(NATIVE | VIRTUAL, name), |_| None);
+        };
+
+        let build_packaged_vm = || -> (Vm, std::path::PathBuf) {
+            let mut t = ScriptToy::with_imports(&[
+                "Class",
+                "Function",
+                "State",
+                "ScriptStruct",
+                "IntProperty",
+                "FloatProperty",
+                "BoolProperty",
+                "NameProperty",
+                "ByteProperty",
+                "ObjectProperty",
+                "ArrayProperty",
+                "StructProperty",
+                "ClassProperty",
+            ]);
+            let object = t.class("Object", 0);
+            let mut goto = FunctionSpec::new(NATIVE, "GotoState");
+            goto.native = 113;
+            let goto_params = [
+                opt("Name", "NewState"),
+                opt("Name", "Label"),
+                opt("Bool", "bForceEvents"),
+                opt("Bool", "bKeepStack"),
+            ];
+            t.function(object, "GotoState", &goto_params, None, &[], &goto, |_| None);
+
+            let ak_playing = toy_struct(&mut t, object, "AkPlayingInfo", None);
+            t.prop("Object", ak_playing, "SourceComponent", 0, object);
+            t.prop("Int", ak_playing, "AkPlayingId", 0, 0);
+
+            let world_info = t.class("WorldInfo", object);
+            t.prop("Float", world_info, "TimeSeconds", 0, 0);
+            t.prop("Byte", world_info, "NetMode", 0, 0);
+
+            let death_def = t.class("BodyClassDeathDefinition", object);
+            t.prop("Bool", death_def, "bCensorGibs", 0, 0);
+            t.prop("Object", death_def, "BehaviorProviderDefinition", 0, object);
+
+            let pawn = t.class("WillowPawn", object);
+            t.prop("Object", pawn, "WorldInfo", 0, object);
+            t.prop("Object", pawn, "MyDeathDef", 0, object);
+            t.prop("Bool", pawn, "bGibbed", 0, 0);
+            t.prop("Bool", pawn, "bDidServerGibPawn", 0, 0);
+            t.prop("Bool", pawn, "bHidden", 0, 0);
+            t.prop("Bool", pawn, "bNetDirty", 0, 0);
+            t.prop("Bool", pawn, "bSkipHiddenReplication", 0, 0);
+            t.prop("Float", pawn, "DeathTime", 0, 0);
+            t.prop("Float", pawn, "HealthVar", 0, 0);
+            t.prop("Float", pawn, "HealthMaxVar", 0, 0);
+            toy_array_of(&mut t, pawn, "Components", "Object", object);
+            t.prop("Struct", pawn, "DyingScream", 0, ak_playing);
+            empty_script(&mut t, pawn, "CheckGoToDyingState");
+
+            let player = t.class("WillowPlayerPawn", pawn);
+            let _dying = code_free_state(&mut t, player, "Dying", 0);
+            let injured = code_free_state(&mut t, player, "injured", 0);
+            empty_script(&mut t, injured, "CheckGoToDyingState");
+            let _sub_injured = code_free_state(&mut t, player, "SubInjured", injured);
+
+            let ai = t.class("WillowAIPawn", pawn);
+            let ai_injured = code_free_state(&mut t, ai, "injured", 0);
+            empty_script(&mut t, ai_injured, "CheckGoToDyingState");
+            let _ai_sub_injured = code_free_state(&mut t, ai, "SubInjured", ai_injured);
+
+            // An unloaded helper class to exercise `vm.class_code_loads()` inside `marks`.
+            let extra = t.class("ExtraLazyClass", object);
+            empty_script(&mut t, extra, "Ping");
+
+            let bytes = t.p.build();
+            let dir = std::env::temp_dir().join(format!(
+                "ow-combat-gib-states-{}-{}",
+                std::process::id(),
+                STATE_DIR_SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let defs = DefStore::from_synthetic(
+                &dir,
+                &[("WillowGame.upk", bytes.as_slice())],
+                IdentityPolicy::FirstInScanOrder,
+                ParityMode::Off,
             )
-            .with_owner(willow_cls),
-        )
-        .unwrap();
-    x.vm.declare_method(willow_cls, "CheckGoToDyingState", None, base_fn).unwrap();
-    x.vm.register_native(
-        "WillowPawn.CheckGoToDyingState()",
-        Rc::new(move |c| {
-            let cur = c.vm.space.heap.get(maya).unwrap().state;
-            if cur != Some(dying_state) {
-                log_a1.borrow_mut().push("enter_dying");
-                c.vm.space.heap.get_mut(maya).unwrap().state = Some(dying_state);
-            } else {
-                log_a1.borrow_mut().push("already_dying");
+            .unwrap();
+            let mut vm = Vm::new(
+                ObjectSpace::new(),
+                defs,
+                Rc::new(AttributeSystem::new_empty()),
+                ParityMode::Off,
+            );
+            ow_vm::natives_core::register(&mut vm).unwrap();
+            let _ = vm.find_class("WillowGame.WorldInfo").unwrap();
+            let _ = vm.find_class("WillowGame.BodyClassDeathDefinition").unwrap();
+            let _ = vm.find_class("WillowGame.WillowPlayerPawn").unwrap();
+            let _ = vm.find_class("WillowGame.WillowAIPawn").unwrap();
+            // Load class code for WillowPawn/WillowPlayerPawn/WillowAIPawn so preflight is load-free.
+            for cls_path in [
+                "WillowGame.WillowPawn",
+                "WillowGame.WillowPlayerPawn",
+                "WillowGame.WillowAIPawn",
+            ] {
+                let c = vm.find_class(cls_path).unwrap();
+                let _ = vm.find_method(c, "CheckGoToDyingState", None).unwrap();
             }
-            Ok(Value::None)
-        }),
-    )
-    .unwrap();
+            (vm, dir)
+        };
 
-    assert!(!try_full_body_gib(&mut x.vm, maya, 80.0, None, None, None).unwrap());
-    assert_eq!(*log_a.borrow(), vec!["enter_dying", "already_dying"]);
-    assert_eq!(x.get(maya, "bGibbed"), Value::Bool(false));
+        let set_p = |vm: &mut Vm, o: ObjRef, name: &str, v: Value| {
+            let cls = vm.space.heap.get(o).unwrap().class;
+            let p = vm.space.prop(cls, name).unwrap();
+            vm.space.write(o, PropAddr::scalar(p), v).unwrap();
+        };
+        let get_p = |vm: &Vm, o: ObjRef, name: &str| -> Value {
+            let cls = vm.space.heap.get(o).unwrap().class;
+            let p = vm.space.prop(cls, name).unwrap();
+            vm.space.read(o, PropAddr::scalar(p)).unwrap().clone()
+        };
+        let goto = |vm: &mut Vm, o: ObjRef, state_name: &str| {
+            let f = vm.find_function("WillowGame.Object.GotoState").unwrap();
+            let n = if state_name.is_empty() {
+                ow_object::ids::NameId::NONE
+            } else {
+                vm.space.names.intern(state_name)
+            };
+            vm.call(f, Some(o), vec![Value::Name(n)]).unwrap();
+        };
 
-    // 2b. WillowPlayerPawn starting in state `injured`: dispatches injured.CheckGoToDyingState twice in sequence
-    //     and leaves bGibbed false.
-    let mut xb = fx();
-    let world_b = xb.make("Engine.WorldInfo");
-    xb.set(world_b, "TimeSeconds", Value::Float(4.0));
-    let maya_b = xb.make("WillowGame.WillowPlayerPawn");
-    let death_b = xb.make("WillowGame.BodyClassDeathDefinition");
-    xb.set(maya_b, "WorldInfo", Value::Object(Some(world_b)));
-    xb.set(maya_b, "MyDeathDef", Value::Object(Some(death_b)));
-    xb.set(maya_b, "bDidServerGibPawn", Value::Bool(true));
-    let injured_state = xb.vm.space.names.intern("injured");
-    xb.vm.space.heap.get_mut(maya_b).unwrap().state = Some(injured_state);
+        // 2a: starting outside state `injured`, first dispatch transitions via GotoState('Dying'), second sees 'Dying'.
+        let (mut vm, dir) = build_packaged_vm();
+        let wi_cls = vm.find_class("WillowGame.WorldInfo").unwrap();
+        let dd_cls = vm.find_class("WillowGame.BodyClassDeathDefinition").unwrap();
+        let pp_cls = vm.find_class("WillowGame.WillowPlayerPawn").unwrap();
+        let ai_cls = vm.find_class("WillowGame.WillowAIPawn").unwrap();
+        let world = vm.space.alloc(wi_cls, "WI", None, Origin::Runtime).unwrap();
+        set_p(&mut vm, world, "TimeSeconds", Value::Float(4.0));
+        let death = vm.space.alloc(dd_cls, "Death", None, Origin::Runtime).unwrap();
+        let maya = vm.space.alloc(pp_cls, "Maya", None, Origin::Runtime).unwrap();
+        set_p(&mut vm, maya, "WorldInfo", Value::Object(Some(world)));
+        set_p(&mut vm, maya, "MyDeathDef", Value::Object(Some(death)));
+        set_p(&mut vm, maya, "bDidServerGibPawn", Value::Bool(true));
 
-    let log_b: Rc<RefCell<Vec<&'static str>>> = Rc::new(RefCell::new(Vec::new()));
-    let log_b1 = Rc::clone(&log_b);
-    let player_cls_b = xb.class("WillowGame.WillowPlayerPawn");
-    let inj_fn_b = xb
-        .vm
-        .declare_function(
-            FunctionDecl::native(
-                ow_core::ObjectPath::parse("WillowGame.WillowPlayerPawn.injured.CheckGoToDyingState").unwrap(),
-                "WillowPlayerPawn.injured.CheckGoToDyingState()",
-            )
-            .with_owner(player_cls_b),
+        let log_a: Rc<RefCell<Vec<&'static str>>> = Rc::new(RefCell::new(Vec::new()));
+        let log_a1 = Rc::clone(&log_a);
+        let base_fn = vm.find_function("WillowGame.WillowPawn.CheckGoToDyingState").unwrap();
+        let dying_name = vm.space.names.intern("Dying");
+        let goto_fn = vm.find_function("WillowGame.Object.GotoState").unwrap();
+        vm.register_native_for(
+            base_fn,
+            Rc::new(move |c| {
+                let me = c.this.unwrap();
+                if c.vm.space.heap.get(me).unwrap().state != Some(dying_name) {
+                    log_a1.borrow_mut().push("enter_dying");
+                    c.vm.call(goto_fn, Some(me), vec![Value::Name(dying_name)])?;
+                } else {
+                    log_a1.borrow_mut().push("already_dying");
+                }
+                Ok(Value::None)
+            }),
         )
         .unwrap();
-    xb.vm.declare_method(player_cls_b, "CheckGoToDyingState", Some("injured"), inj_fn_b).unwrap();
-    xb.vm.register_native(
-        "WillowPlayerPawn.injured.CheckGoToDyingState()",
-        Rc::new(move |_| {
-            log_b1.borrow_mut().push("injured");
-            Ok(Value::None)
-        }),
-    )
-    .unwrap();
+        assert!(!try_full_body_gib(&mut vm, maya, 80.0, None, None, None).unwrap());
+        assert_eq!(*log_a.borrow(), vec!["enter_dying", "already_dying"]);
+        assert_eq!(get_p(&vm, maya, "bGibbed"), Value::Bool(false));
 
-    assert!(!try_full_body_gib(&mut xb.vm, maya_b, 80.0, None, None, None).unwrap());
-    assert_eq!(*log_b.borrow(), vec!["injured", "injured"]);
-    assert_eq!(xb.get(maya_b, "bGibbed"), Value::Bool(false));
-
-    // 2c. State change during first dispatch proves the second dispatch re-resolves against the post-first-dispatch
-    //     state rather than caching the first FuncId (clearing `injured` state makes second resolution miss).
-    let mut xc = fx();
-    let world_c = xc.make("Engine.WorldInfo");
-    xc.set(world_c, "TimeSeconds", Value::Float(4.0));
-    let maya_c = xc.make("WillowGame.WillowPlayerPawn");
-    let death_c = xc.make("WillowGame.BodyClassDeathDefinition");
-    xc.set(maya_c, "WorldInfo", Value::Object(Some(world_c)));
-    xc.set(maya_c, "MyDeathDef", Value::Object(Some(death_c)));
-    xc.set(maya_c, "bDidServerGibPawn", Value::Bool(true));
-    let injured_c = xc.vm.space.names.intern("injured");
-    xc.vm.space.heap.get_mut(maya_c).unwrap().state = Some(injured_c);
-    let player_cls_c = xc.class("WillowGame.WillowPlayerPawn");
-    let inj_fn_c = xc
-        .vm
-        .declare_function(
-            FunctionDecl::native(
-                ow_core::ObjectPath::parse("WillowGame.WillowPlayerPawn.injured.CheckGoToDyingState").unwrap(),
-                "WillowPlayerPawn.injured.CheckGoToDyingState()",
-            )
-            .with_owner(player_cls_c),
+        // 2b & 2d: child state `SubInjured` (extends `injured`) resolves parent `injured.CheckGoToDyingState` via
+        // `ow_vm::states::find_loaded_event` on BOTH WillowPlayerPawn (2x) and WillowAIPawn (1x).
+        let log_b: Rc<RefCell<Vec<&'static str>>> = Rc::new(RefCell::new(Vec::new()));
+        let log_b1 = Rc::clone(&log_b);
+        let maya_b = vm.space.alloc(pp_cls, "MayaSubInjured", None, Origin::Runtime).unwrap();
+        set_p(&mut vm, maya_b, "WorldInfo", Value::Object(Some(world)));
+        set_p(&mut vm, maya_b, "MyDeathDef", Value::Object(Some(death)));
+        set_p(&mut vm, maya_b, "bDidServerGibPawn", Value::Bool(true));
+        goto(&mut vm, maya_b, "SubInjured");
+        let inj_fn = vm
+            .find_function("WillowGame.WillowPlayerPawn.injured.CheckGoToDyingState")
+            .unwrap();
+        vm.register_native_for(
+            inj_fn,
+            Rc::new(move |_| {
+                log_b1.borrow_mut().push("player_injured");
+                Ok(Value::None)
+            }),
         )
         .unwrap();
-    xc.vm.declare_method(player_cls_c, "CheckGoToDyingState", Some("injured"), inj_fn_c).unwrap();
-    let c_calls = Rc::new(std::cell::Cell::new(0u32));
-    let c_calls_in = Rc::clone(&c_calls);
-    xc.vm.register_native(
-        "WillowPlayerPawn.injured.CheckGoToDyingState()",
-        Rc::new(move |c| {
-            c_calls_in.set(c_calls_in.get() + 1);
-            c.vm.space.heap.get_mut(maya_c).unwrap().state = None;
-            Ok(Value::None)
-        }),
-    )
-    .unwrap();
-    match try_full_body_gib(&mut xc.vm, maya_c, 80.0, None, None, None).unwrap_err() {
-        VmError::Script { message, .. } => assert!(message.contains("CheckGoToDyingState"), "{message}"),
-        other => panic!("expected Script error on second state-aware resolution, got {other:?}"),
+        // Verify `find_loaded_method` alone would have missed the parent state, while `try_full_body_gib` finds it!
+        let sub_name = vm.space.names.intern("SubInjured");
+        assert_ne!(
+            vm.find_loaded_method(pp_cls, "CheckGoToDyingState", Some(sub_name)),
+            Some(Some(inj_fn)),
+            "find_loaded_method alone skips parent state"
+        );
+        assert!(!try_full_body_gib(&mut vm, maya_b, 80.0, None, None, None).unwrap());
+        assert_eq!(*log_b.borrow(), vec!["player_injured", "player_injured"]);
+        assert_eq!(get_p(&vm, maya_b, "bGibbed"), Value::Bool(false));
+
+        // 2c: clearing state (`GotoState('')`) during first dispatch makes second dispatch re-resolve to base method.
+        let (mut vm_c, dir_c) = build_packaged_vm();
+        let wi_cls_c = vm_c.find_class("WillowGame.WorldInfo").unwrap();
+        let dd_cls_c = vm_c.find_class("WillowGame.BodyClassDeathDefinition").unwrap();
+        let pp_cls_c = vm_c.find_class("WillowGame.WillowPlayerPawn").unwrap();
+        let world_c = vm_c.space.alloc(wi_cls_c, "WIC", None, Origin::Runtime).unwrap();
+        let death_c = vm_c.space.alloc(dd_cls_c, "DeathC", None, Origin::Runtime).unwrap();
+        let maya_c = vm_c.space.alloc(pp_cls_c, "MayaC", None, Origin::Runtime).unwrap();
+        set_p(&mut vm_c, maya_c, "WorldInfo", Value::Object(Some(world_c)));
+        set_p(&mut vm_c, maya_c, "MyDeathDef", Value::Object(Some(death_c)));
+        set_p(&mut vm_c, maya_c, "bDidServerGibPawn", Value::Bool(true));
+        let goto_fn_c = vm_c.find_function("WillowGame.Object.GotoState").unwrap();
+        let base_fn_c = vm_c.find_function("WillowGame.WillowPawn.CheckGoToDyingState").unwrap();
+        let inj_fn_c = vm_c
+            .find_function("WillowGame.WillowPlayerPawn.injured.CheckGoToDyingState")
+            .unwrap();
+        let log_c: Rc<RefCell<Vec<&'static str>>> = Rc::new(RefCell::new(Vec::new()));
+        let log_c_inj = Rc::clone(&log_c);
+        let log_c_base = Rc::clone(&log_c);
+        vm_c.register_native_for(
+            inj_fn_c,
+            Rc::new(move |c| {
+                log_c_inj.borrow_mut().push("injured_first");
+                let me = c.this.unwrap();
+                c.vm.call(goto_fn_c, Some(me), vec![Value::Name(ow_object::ids::NameId::NONE)])?;
+                Ok(Value::None)
+            }),
+        )
+        .unwrap();
+        vm_c.register_native_for(
+            base_fn_c,
+            Rc::new(move |_| {
+                log_c_base.borrow_mut().push("base_second");
+                Ok(Value::None)
+            }),
+        )
+        .unwrap();
+        goto(&mut vm_c, maya_c, "injured");
+        assert!(!try_full_body_gib(&mut vm_c, maya_c, 80.0, None, None, None).unwrap());
+        assert_eq!(*log_c.borrow(), vec!["injured_first", "base_second"]);
+        let _ = std::fs::remove_dir_all(&dir_c);
+
+        // 2d (AI pawn in child state `SubInjured` extending `injured`): dispatches `WillowAIPawn.injured.CheckGoToDyingState`.
+        let log_ai: Rc<RefCell<Vec<&'static str>>> = Rc::new(RefCell::new(Vec::new()));
+        let log_ai1 = Rc::clone(&log_ai);
+        let ai_p = vm.space.alloc(ai_cls, "AISubInjured", None, Origin::Runtime).unwrap();
+        set_p(&mut vm, ai_p, "WorldInfo", Value::Object(Some(world)));
+        set_p(&mut vm, ai_p, "MyDeathDef", Value::Object(Some(death)));
+        set_p(&mut vm, ai_p, "bDidServerGibPawn", Value::Bool(true));
+        goto(&mut vm, ai_p, "SubInjured");
+        let ai_inj_fn = vm
+            .find_function("WillowGame.WillowAIPawn.injured.CheckGoToDyingState")
+            .unwrap();
+        vm.register_native_for(
+            ai_inj_fn,
+            Rc::new(move |_| {
+                log_ai1.borrow_mut().push("ai_injured");
+                Ok(Value::None)
+            }),
+        )
+        .unwrap();
+        assert!(try_full_body_gib(&mut vm, ai_p, 80.0, None, None, None).unwrap());
+        assert_eq!(*log_ai.borrow(), vec!["ai_injured"]);
+        assert_eq!(get_p(&vm, ai_p, "bGibbed"), Value::Bool(true));
+
+        // 2e (Sol r1 HIGH 1 — `marks` includes `class_code_loads()`): first CheckGoToDyingState loads an unloaded
+        // packaged class's code (0 heap writes, 0 RNG draws, 0 DefStore loads), second returns NotYet -> must carry
+        // "stopped after partial writes:".
+        let (mut vm_cl, dir_cl) = build_packaged_vm();
+        let wi_cls_cl = vm_cl.find_class("WillowGame.WorldInfo").unwrap();
+        let dd_cls_cl = vm_cl.find_class("WillowGame.BodyClassDeathDefinition").unwrap();
+        let pp_cls_cl = vm_cl.find_class("WillowGame.WillowPlayerPawn").unwrap();
+        let world_cl = vm_cl.space.alloc(wi_cls_cl, "WICL", None, Origin::Runtime).unwrap();
+        let death_cl = vm_cl.space.alloc(dd_cls_cl, "DeathCL", None, Origin::Runtime).unwrap();
+        let maya_cl = vm_cl.space.alloc(pp_cls_cl, "MayaClassLoad", None, Origin::Runtime).unwrap();
+        set_p(&mut vm_cl, maya_cl, "WorldInfo", Value::Object(Some(world_cl)));
+        set_p(&mut vm_cl, maya_cl, "MyDeathDef", Value::Object(Some(death_cl)));
+        set_p(&mut vm_cl, maya_cl, "bDidServerGibPawn", Value::Bool(true));
+        let base_fn_cl = vm_cl.find_function("WillowGame.WillowPawn.CheckGoToDyingState").unwrap();
+        let cl_calls = Rc::new(std::cell::Cell::new(0u32));
+        let cl_calls_in = Rc::clone(&cl_calls);
+        vm_cl
+            .register_native_for(
+                base_fn_cl,
+                Rc::new(move |c| {
+                    let n = cl_calls_in.get() + 1;
+                    cl_calls_in.set(n);
+                    if n == 1 {
+                        let writes_before = c.vm.space.heap.committed_writes();
+                        let draws_before = c.vm.rng.draws();
+                        let defs_before = c.vm.defs.load_transitions();
+                        let loads_before = c.vm.class_code_loads();
+                        let extra_cls = c.vm.find_class("WillowGame.ExtraLazyClass")?;
+                        let _ = c.vm.find_method(extra_cls, "Ping", None)?;
+                        assert!(c.vm.class_code_loads() > loads_before, "callback loaded class code");
+                        assert_eq!(c.vm.space.heap.committed_writes(), writes_before, "0 heap writes");
+                        assert_eq!(c.vm.rng.draws(), draws_before, "0 RNG draws");
+                        assert_eq!(c.vm.defs.load_transitions(), defs_before, "0 DefStore loads");
+                        Ok(Value::None)
+                    } else {
+                        Err(NotYet::not_ported("second dispatch after class code load", RECORD_TRY_GIB).into())
+                    }
+                }),
+            )
+            .unwrap();
+        let err_cl = try_full_body_gib(&mut vm_cl, maya_cl, 80.0, None, None, None).unwrap_err();
+        match err_cl {
+            VmError::NotYet(n) => {
+                assert_eq!(n.missing, Missing::NotPorted);
+                assert!(
+                    n.what.starts_with("stopped after partial writes:"),
+                    "class_code_loads() must mark second NotYet as after_partial_writes: {n}"
+                );
+            }
+            other => panic!("expected NotYet after class_code_loads(), got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&dir_cl);
+        let _ = std::fs::remove_dir_all(&dir);
     }
-    assert_eq!(c_calls.get(), 1, "second dispatch re-resolved against cleared state instead of reusing cached FuncId");
+
+    // Direct Reference-mode call to `try_full_body_gib` (Sol r1 LOW 5) refuses with NotPorted and zero writes.
+    {
+        let mut xr = fx_in(ParityMode::Reference);
+        let ai_r = xr.make("WillowGame.WillowAIPawn");
+        let before = xr.marks();
+        let err = try_full_body_gib(&mut xr.vm, ai_r, 10.0, None, None, None).unwrap_err();
+        assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotPorted), "{err:?}");
+        assert_eq!(xr.marks(), before);
+    }
 
     // Post-write NotYet inside second CheckGoToDyingState (after first mutates) carries "stopped after partial writes:".
     let mut x2 = fx();
@@ -1172,16 +1401,20 @@ fn undeclared_fields_are_script_errors() {
 fn try_full_body_gib_rejects_malformed_targetable_allegiance_map_fields() {
     let mut x = fx();
     let obj_cls = x.class("Core.Object");
+    let willow_cls = x.class("WillowGame.WillowPawn");
     let fn_id = x
         .vm
         .declare_function(
-            FunctionDecl::script(
+            FunctionDecl::native(
                 ow_core::ObjectPath::parse("WillowGame.WillowPawn.CheckGoToDyingState").unwrap(),
+                "WillowPawn.CheckGoToDyingState()",
             )
-            .with_owner(x.class("WillowGame.WillowPawn")),
+            .with_owner(willow_cls),
         )
         .unwrap();
-    let _ = fn_id;
+    x.vm.declare_method(willow_cls, "CheckGoToDyingState", None, fn_id).unwrap();
+    x.vm.register_native("WillowPawn.CheckGoToDyingState()", Rc::new(|_| Ok(Value::None)))
+        .unwrap();
 
     let world = x.make("Engine.WorldInfo");
     let death = x.make("WillowGame.BodyClassDeathDefinition");
@@ -1225,7 +1458,10 @@ fn try_full_body_gib_rejects_malformed_targetable_allegiance_map_fields() {
 
     let before = x.marks();
     let err = try_full_body_gib(&mut x.vm, ai, 10.0, None, None, None).unwrap_err();
-    assert!(matches!(err, VmError::Script { .. }), "expected Script error for mistyped Pairs, got {err}");
+    assert!(
+        matches!(err, VmError::Script { ref message, .. } if message.contains("Pairs")),
+        "expected Script error mentioning Pairs, got {err}"
+    );
     assert_eq!(x.marks(), before);
 
     // Case 2: NumFreeIndices declared with array_dim == 2 must fail with VmError::Script, not default to 0.
@@ -1266,7 +1502,10 @@ fn try_full_body_gib_rejects_malformed_targetable_allegiance_map_fields() {
 
     let before = x.marks();
     let err = try_full_body_gib(&mut x.vm, ai, 10.0, None, None, None).unwrap_err();
-    assert!(matches!(err, VmError::Script { .. }), "expected Script error for fixed-array NumFreeIndices, got {err}");
+    assert!(
+        matches!(err, VmError::Script { ref message, .. } if message.contains("NumFreeIndices")),
+        "expected Script error mentioning NumFreeIndices, got {err}"
+    );
     assert_eq!(x.marks(), before);
 }
 
@@ -1303,5 +1542,116 @@ fn try_full_body_gib_check_call_refuses_uncallable_check_go_to_dying_state_write
         assert_eq!(x.get(ai, "bGibbed"), Value::Bool(false));
         assert_eq!(x.get(ai, "bHidden"), Value::Bool(false));
         assert_eq!(x.get(ai, "bNetDirty"), Value::Bool(false));
+    }
+}
+
+/// Regression (Sol r1 MED 4): when the pawn's class declares `WorldInfo` and the value is explicitly `None`,
+/// `gib_world_info_opt` must NOT fall back to `CombatState.world`: local eligibility refuses with `LayerAbsent` and
+/// forced gib (`bDidServerGibPawn == true`) skips off-client replication flags.
+#[test]
+fn try_full_body_gib_world_info_explicit_none_does_not_fall_back_to_combat_state() {
+    let mut x = fx();
+    let willow_cls = x.class("WillowGame.WillowPawn");
+    let fn_id = x
+        .vm
+        .declare_function(
+            FunctionDecl::native(
+                ow_core::ObjectPath::parse("WillowGame.WillowPawn.CheckGoToDyingState").unwrap(),
+                "WillowPawn.CheckGoToDyingState()",
+            )
+            .with_owner(willow_cls),
+        )
+        .unwrap();
+    x.vm.declare_method(willow_cls, "CheckGoToDyingState", None, fn_id).unwrap();
+    x.vm.register_native("WillowPawn.CheckGoToDyingState()", Rc::new(|_| Ok(Value::None)))
+        .unwrap();
+
+    let world = x.make("Engine.WorldInfo");
+    x.set(world, "TimeSeconds", Value::Float(4.0));
+    x.set(world, "NetMode", Value::Byte(0));
+    let st = x.vm.add_service(crate::hit::CombatState::default()).unwrap();
+    st.borrow_mut().world = Some(world);
+
+    let death = x.make("WillowGame.BodyClassDeathDefinition");
+    x.set(
+        death,
+        "GibTriggers",
+        Value::Array(Rc::new(vec![Value::Struct(Rc::new(StructValue {
+            ty: x.gore_trigger,
+            fields: vec![Value::Float(0.5), Value::Object(None), Value::Class(None)],
+        }))])),
+    );
+
+    // 1. Local eligibility (`bDidServerGibPawn == false`) with `Pawn.WorldInfo == None` refuses `LayerAbsent` write-free.
+    let ai_local = x.make("WillowGame.WillowAIPawn");
+    x.set(ai_local, "WorldInfo", Value::Object(None));
+    x.set(ai_local, "MyDeathDef", Value::Object(Some(death)));
+    x.set(ai_local, "HealthVar", Value::Float(0.0));
+    x.set(ai_local, "HealthMaxVar", Value::Float(100.0));
+    x.set(ai_local, "DeathTime", Value::Float(4.0));
+    let before = x.marks();
+    let err = try_full_body_gib(&mut x.vm, ai_local, 80.0, None, None, None).unwrap_err();
+    assert!(
+        matches!(err, VmError::NotYet(ref n) if matches!(n.missing, Missing::LayerAbsent(_))),
+        "expected LayerAbsent when Pawn.WorldInfo is explicitly None, got {err:?}"
+    );
+    assert_eq!(x.marks(), before);
+
+    // 2. Forced gib (`bDidServerGibPawn == true`) with `Pawn.WorldInfo == None` skips off-client replication flags.
+    let ai_forced = x.make("WillowGame.WillowAIPawn");
+    x.set(ai_forced, "WorldInfo", Value::Object(None));
+    x.set(ai_forced, "MyDeathDef", Value::Object(Some(death)));
+    x.set(ai_forced, "bDidServerGibPawn", Value::Bool(true));
+    assert!(try_full_body_gib(&mut x.vm, ai_forced, 10.0, None, None, None).unwrap());
+    assert_eq!(x.get(ai_forced, "bGibbed"), Value::Bool(true));
+    assert_eq!(x.get(ai_forced, "bHidden"), Value::Bool(true));
+    assert_eq!(
+        x.get(ai_forced, "bSkipHiddenReplication"),
+        Value::Bool(false),
+        "must not set off-client replication flags from CombatState.world when Pawn.WorldInfo is explicitly None"
+    );
+}
+
+/// Regression (Sol r1 MED 2): when `MyDeathDef.BehaviorProviderDefinition` is `Some(...)` and no behavior dispatch
+/// hook is installed (`CombatState` absent or `on_behavior_event == None`), `try_full_body_gib` must refuse in
+/// preflight with `LayerAbsent` and zero writes rather than silently skipping `OnDeathGib`.
+#[test]
+fn try_full_body_gib_refuses_bpd_without_behavior_hook_write_free() {
+    for install_combat_state in [false, true] {
+        let mut x = fx();
+        let willow_cls = x.class("WillowGame.WillowPawn");
+        let fn_id = x
+            .vm
+            .declare_function(
+                FunctionDecl::native(
+                    ow_core::ObjectPath::parse("WillowGame.WillowPawn.CheckGoToDyingState").unwrap(),
+                    "WillowPawn.CheckGoToDyingState()",
+                )
+                .with_owner(willow_cls),
+            )
+            .unwrap();
+        x.vm.declare_method(willow_cls, "CheckGoToDyingState", None, fn_id).unwrap();
+        x.vm.register_native("WillowPawn.CheckGoToDyingState()", Rc::new(|_| Ok(Value::None)))
+            .unwrap();
+        if install_combat_state {
+            let _ = x.vm.add_service(crate::hit::CombatState::default()).unwrap();
+        }
+        let world = x.make("Engine.WorldInfo");
+        let bpd = x.make("Core.Object");
+        let death = x.make("WillowGame.BodyClassDeathDefinition");
+        x.set(death, "BehaviorProviderDefinition", Value::Object(Some(bpd)));
+        let ai = x.make("WillowGame.WillowAIPawn");
+        x.set(ai, "WorldInfo", Value::Object(Some(world)));
+        x.set(ai, "MyDeathDef", Value::Object(Some(death)));
+        x.set(ai, "bDidServerGibPawn", Value::Bool(true));
+
+        let before = x.marks();
+        let err = try_full_body_gib(&mut x.vm, ai, 10.0, None, None, None).unwrap_err();
+        assert!(
+            matches!(err, VmError::NotYet(ref n) if matches!(n.missing, Missing::LayerAbsent(_))),
+            "install_combat_state={install_combat_state}: expected LayerAbsent, got {err:?}"
+        );
+        assert_eq!(x.marks(), before);
+        assert_eq!(x.get(ai, "bGibbed"), Value::Bool(false));
     }
 }

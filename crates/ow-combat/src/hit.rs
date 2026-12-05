@@ -140,6 +140,9 @@ pub struct CombatState {
     can_cloak: Option<bool>,
     /// `WillowMind`'s process-wide AI-god flag (`GetAIGod`; lane IMPL-LINK34-AFTER-MIND), initially false.
     ai_god: bool,
+    /// Sticky stop recorded when a post-commit native failure (such as `StepLimit` in trailing `CheckGoToDyingState`
+    /// after `TryFullBodyGib` has already mutated pawn state) leaves partial writes that cannot be rolled back.
+    pub(crate) partial_commit_stop: Option<VmError>,
 }
 
 impl CombatState {

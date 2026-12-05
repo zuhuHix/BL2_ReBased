@@ -316,10 +316,8 @@ fn headless_presentation(vm: &Vm) -> bool {
 
 fn gib_world_info_opt(vm: &Vm, pawn: ObjRef, what: &str) -> Result<Option<ObjRef>, VmError> {
     let class = vm.space.heap.get(pawn)?.class;
-    if vm.space.prop(class, "WorldInfo").is_some()
-        && let Some(w) = scalar_object(vm, pawn, "WorldInfo", what)?
-    {
-        return Ok(Some(w));
+    if vm.space.prop(class, "WorldInfo").is_some() {
+        return scalar_object(vm, pawn, "WorldInfo", what);
     }
     if vm.service::<crate::hit::CombatState>().is_some() {
         return with_state(vm, |s| s.world);
@@ -654,12 +652,11 @@ fn check_instigator_stats(vm: &Vm, instigated_by: Option<ObjRef>, what: &str) ->
 }
 
 fn resolve_check_go_to_dying_state(vm: &Vm, pawn: ObjRef, what: &str) -> Result<FuncId, VmError> {
-    let entry = vm.space.heap.get(pawn)?;
-    match vm.find_loaded_method(entry.class, "CheckGoToDyingState", entry.state) {
+    match ow_vm::states::find_loaded_event(vm, pawn, "CheckGoToDyingState")? {
         Some(Some(f)) => Ok(f),
         Some(None) => Err(bad(what, format!("{} declares no CheckGoToDyingState", path(vm, pawn)))),
         None => Err(NotYet::not_read(
-            "TryFullBodyGib: CheckGoToDyingState class code is not loaded (a load is a write)",
+            "TryFullBodyGib: CheckGoToDyingState class or state code is not loaded (a load is a write)",
             RECORD_TRY_GIB,
         )
         .into()),
@@ -810,7 +807,7 @@ fn matches_gib_triggers(
 /// load-free whenever the gib does not trigger or preflight refuses; on `WillowPlayerPawn`, never gibs and dispatches
 /// script `CheckGoToDyingState()`; on non-player `WillowPawn`s (`WillowPawn`, `WillowAIPawn`, `WillowAICranePawn`,
 /// `DeployableTurretActor`), runs §1.5 `FullBodyGib` execution and trailing `CheckGoToDyingState()`.
-pub fn try_full_body_gib(
+pub(crate) fn try_full_body_gib(
     vm: &mut Vm,
     pawn: ObjRef,
     damage: f32,
@@ -819,6 +816,13 @@ pub fn try_full_body_gib(
     damage_type_def: Option<ObjRef>,
 ) -> Result<bool, VmError> {
     const WHAT: &str = "WillowPawn.TryFullBodyGib";
+    if vm.parity != ParityMode::Off {
+        return Err(NotYet::not_ported(
+            "WillowPawn.TryFullBodyGib: Off-only native (Reference leaves unbound)",
+            RECORD_TRY_GIB,
+        )
+        .into());
+    }
     resident(vm, pawn)?;
     let (p_gibbed, gibbed) = scalar_bool_prop(vm, pawn, "bGibbed", WHAT)?;
     let death = scalar_object(vm, pawn, "MyDeathDef", WHAT)?;
@@ -861,12 +865,28 @@ pub fn try_full_body_gib(
         }
     }
 
-    let marks = |vm: &Vm| (vm.space.heap.committed_writes(), vm.rng.draws(), vm.defs.load_transitions());
-    let wrap = |vm: &Vm, before: (u64, u64, u64), err: VmError| -> VmError {
-        match err {
-            VmError::NotYet(n) if marks(vm) != before => n.after_partial_writes().into(),
+    let marks = |vm: &Vm| {
+        (
+            vm.space.heap.committed_writes(),
+            vm.rng.draws(),
+            vm.defs.load_transitions(),
+            vm.class_code_loads(),
+        )
+    };
+    let wrap = |vm: &mut Vm, before: (u64, u64, u64, u64), err: VmError| -> VmError {
+        let committed = marks(vm) != before;
+        let out = match err {
+            VmError::NotYet(n) if committed => n.after_partial_writes().into(),
             other => other,
+        };
+        if committed && vm.service::<crate::hit::CombatState>().is_some() {
+            let _ = with_state(vm, |s| {
+                if s.partial_commit_stop.is_none() {
+                    s.partial_commit_stop = Some(out.clone());
+                }
+            });
         }
+        out
     };
 
     // Gib execution reached: WillowPlayerPawn's FullBodyGib override never gibs and dispatches CheckGoToDyingState()
@@ -908,6 +928,18 @@ pub fn try_full_body_gib(
 
     let bpd = if !censored {
         let bpd = scalar_object(vm, death_def, "BehaviorProviderDefinition", WHAT)?;
+        if bpd.is_some() {
+            let has_hook = vm.service::<crate::hit::CombatState>().is_some()
+                && with_state(vm, |s| s.on_behavior_event.is_some())?;
+            if !has_hook {
+                return Err(NotYet::layer_absent(
+                    "BodyClassDeathDefinition.OnDeathGib behavior provider dispatch",
+                    "ow-combat (CombatState.on_behavior_event / Run)",
+                    RECORD_TRY_GIB,
+                )
+                .into());
+            }
+        }
         let (p_hidden, cur_hidden) = scalar_bool_prop(vm, pawn, "bHidden", WHAT)?;
         let comps = read_obj_array(vm, pawn, "Components", WHAT)?;
         if !cur_hidden && !comps.is_empty() && !headless_presentation(vm) {
@@ -940,22 +972,37 @@ pub fn try_full_body_gib(
     if !censored {
         vm.space.write(pawn, PropAddr::scalar(p_gibbed), Value::Bool(true))?;
 
-        if bpd.is_some() && vm.service::<crate::hit::CombatState>().is_some() {
+        if bpd.is_some() {
+            let hook = if vm.service::<crate::hit::CombatState>().is_some() {
+                with_state(vm, |s| s.on_behavior_event.clone()).map_err(|e| wrap(vm, before, e))?
+            } else {
+                None
+            };
+            let Some(hook) = hook else {
+                return Err(wrap(
+                    vm,
+                    before,
+                    NotYet::layer_absent(
+                        "BodyClassDeathDefinition.OnDeathGib behavior provider dispatch",
+                        "ow-combat (CombatState.on_behavior_event / Run)",
+                        RECORD_TRY_GIB,
+                    )
+                    .into(),
+                ));
+            };
             let shown = crate::hit::access::name_of(vm, pawn);
             crate::hit::note(vm, format!("OnDeathGib pawn={shown}")).map_err(|e| wrap(vm, before, e))?;
-            if let Some(hook) = with_state(vm, |s| s.on_behavior_event.clone()).map_err(|e| wrap(vm, before, e))? {
-                hook(
-                    vm,
-                    &crate::death::BehaviorEvent {
-                        pawn,
-                        definition: Some(death_def),
-                        killer: instigated_by,
-                        name: "OnDeathGib".to_string(),
-                        broadcast: false,
-                    },
-                )
-                .map_err(|e| wrap(vm, before, e))?;
-            }
+            hook(
+                vm,
+                &crate::death::BehaviorEvent {
+                    pawn,
+                    definition: Some(death_def),
+                    killer: instigated_by,
+                    name: "OnDeathGib".to_string(),
+                    broadcast: false,
+                },
+            )
+            .map_err(|e| wrap(vm, before, e))?;
         }
 
         // Actor.SetHidden(true) — live re-check after OnDeathGib.
@@ -972,8 +1019,12 @@ pub fn try_full_body_gib(
                 }
                 vm.log.push(crate::bleed_natives::SET_HIDDEN_HEADLESS_LINE.to_string());
             }
-            vm.space.write(pawn, PropAddr::scalar(p_hidden), Value::Bool(true))?;
-            vm.space.write(pawn, PropAddr::scalar(p_net_dirty), Value::Bool(true))?;
+            vm.space
+                .write(pawn, PropAddr::scalar(p_hidden), Value::Bool(true))
+                .map_err(|e| wrap(vm, before, e.into()))?;
+            vm.space
+                .write(pawn, PropAddr::scalar(p_net_dirty), Value::Bool(true))
+                .map_err(|e| wrap(vm, before, e.into()))?;
         }
 
         // GearboxEngineGlobals.TheTargetableList — live re-check after OnDeathGib.
@@ -998,9 +1049,15 @@ pub fn try_full_body_gib(
         None => false,
     };
     if do_server_now {
-        vm.space.write(pawn, PropAddr::scalar(p_server_gibbed), Value::Bool(true))?;
-        vm.space.write(pawn, PropAddr::scalar(p_net_dirty), Value::Bool(true))?;
-        vm.space.write(pawn, PropAddr::scalar(p_skip_hidden_rep), Value::Bool(true))?;
+        vm.space
+            .write(pawn, PropAddr::scalar(p_server_gibbed), Value::Bool(true))
+            .map_err(|e| wrap(vm, before, e.into()))?;
+        vm.space
+            .write(pawn, PropAddr::scalar(p_net_dirty), Value::Bool(true))
+            .map_err(|e| wrap(vm, before, e.into()))?;
+        vm.space
+            .write(pawn, PropAddr::scalar(p_skip_hidden_rep), Value::Bool(true))
+            .map_err(|e| wrap(vm, before, e.into()))?;
     }
 
     // Instigator stat increment (runs even when censored; live re-check after OnDeathGib).
