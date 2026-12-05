@@ -2805,15 +2805,24 @@ impl MissionScript {
             natives::route(vm, CONSUMER_OWNER, path, f.clone())?;
             natives::fallback(vm, CONSUMER_OWNER, path, f)?;
         }
-        const BOUND: [(&str, Body); 2] = [
-            (
+        bind(
+            vm,
+            "GearboxFramework.BehaviorHelpers.ResolveBehaviorProviderDefinitionReference",
+            self.native(
                 "GearboxFramework.BehaviorHelpers.ResolveBehaviorProviderDefinitionReference",
                 MissionScript::n_resolve_provider,
             ),
-            ("Engine.BehaviorBase.GetBehaviorContext", MissionScript::n_behavior_context),
-        ];
-        for (path, body) in BOUND {
-            bind(vm, path, self.native(path, body))?;
+        )?;
+        // `GetBehaviorContext` has one owner in Off, ow-behavior's `GetContextRoute` (mirroring
+        // `route_dialog_globals` below): composing Off combat setup and mission director in either order produces zero
+        // duplicate-registration errors and zero native shadows, while `ParityMode::Reference` keeps its legacy direct
+        // binding untouched.
+        let get_ctx_path = "Engine.BehaviorBase.GetBehaviorContext";
+        let get_ctx_body = self.native(get_ctx_path, MissionScript::n_behavior_context);
+        if vm.parity == ParityMode::Off {
+            ow_behavior::kernel::route_get_behavior_context(vm, get_ctx_body)?;
+        } else {
+            bind(vm, get_ctx_path, get_ctx_body)?;
         }
         if self.inner.state.borrow().dialog_component.is_some() {
             // `Get` has one owner, ow-combat's (review r1 of #822, item 8): the bridge routes its body there, so a

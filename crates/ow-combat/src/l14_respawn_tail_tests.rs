@@ -14,8 +14,9 @@ use ow_object::ids::{ClassId, EnumId, FuncId, ObjRef, StructId};
 use ow_object::layout::{PropKind, PropertyDecl};
 use ow_object::value::Value;
 use ow_package::PackageStore;
-use ow_package::testkit::reflect::{toy_array_of, toy_struct};
+use ow_package::testkit::reflect::{ClassBodySpec, class_body, toy_array_of, toy_struct};
 use ow_package::testkit::script::ScriptToy;
+use ow_package::testkit::{Export, ints};
 use ow_vm::api::{FunctionDecl, NativePack, Vm};
 use ow_vm::error::VmError;
 use ow_world::actors::Actors;
@@ -57,6 +58,7 @@ struct Fx {
     engine_cls: ClassId,
     effect_coord: ClassId,
     effect_def: ClassId,
+    plain_target: ClassId,
     vector_sid: StructId,
     color_sid: StructId,
     nbop_sid: StructId,
@@ -175,7 +177,25 @@ fn counters(vm: &Vm) -> (u64, u64, u64) {
     )
 }
 
+fn real_decoded_class(t: &mut ScriptToy, name: &str, super_ref: i32, within: i32, flags: u32, table: &[i32]) -> i32 {
+    let at = t.p.next_export();
+    let spec = ClassBodySpec {
+        flags,
+        interfaces: table.iter().map(|&c| (c, 0)).collect(),
+        ..ClassBodySpec::new(super_ref, within, at + 1)
+    };
+    let body = class_body(&mut t.p, &spec);
+    let mut export = Export::new(0, name, body);
+    export.super_ = super_ref;
+    assert_eq!(t.p.add_export_with(export), at);
+    let mut default = ints(&[0]);
+    default.extend_from_slice(&t.none);
+    t.p.add_export_with(Export::new(at, &format!("Default__{name}"), default));
+    at
+}
+
 fn synthetic_vm(parity: ParityMode) -> (Vm, PathBuf) {
+    const INTERFACE: u32 = 2 | 0x4000;
     let dir = std::env::temp_dir().join(format!(
         "ow-combat-l14-respawn-{}-{}",
         std::process::id(),
@@ -184,7 +204,7 @@ fn synthetic_vm(parity: ParityMode) -> (Vm, PathBuf) {
     let _ = std::fs::remove_dir_all(&dir);
     let core = {
         let mut t = ScriptToy::with_imports(&["Class", "ScriptStruct", "FloatProperty", "IntProperty"]);
-        let obj = t.class("Object", 0);
+        let obj = real_decoded_class(&mut t, "Object", 0, 1, 2, &[]);
         let vec_s = toy_struct(&mut t, obj, "Vector", None);
         t.prop("Float", vec_s, "X", 0, 0);
         t.prop("Float", vec_s, "Y", 0, 0);
@@ -208,10 +228,11 @@ fn synthetic_vm(parity: ParityMode) -> (Vm, PathBuf) {
         let obj = t.p.add_import("Core", "Class", c, "Object");
         let vec_s = t.p.add_import("Core", "ScriptStruct", obj, "Vector");
         let rot_s = t.p.add_import("Core", "ScriptStruct", obj, "Rotator");
-        let actor = t.class("Actor", obj);
+        let actor = real_decoded_class(&mut t, "Actor", obj, obj, 2, &[]);
         t.prop("Object", actor, "WorldInfo", 0, obj);
         t.prop("Object", actor, "Owner", 0, obj);
         t.prop("Object", actor, "Instigator", 0, obj);
+        t.prop("Object", actor, "Base", 0, obj);
         t.prop("Float", actor, "CreationTime", 0, 0);
         t.prop("Struct", actor, "Location", 0, vec_s);
         t.prop("Struct", actor, "Rotation", 0, rot_s);
@@ -238,7 +259,9 @@ fn synthetic_vm(parity: ParityMode) -> (Vm, PathBuf) {
         let obj = t.p.add_import("Core", "Class", c, "Object");
         let eng = t.p.add_import("Core", "Package", 0, "Engine");
         let actor = t.p.add_import("Core", "Class", eng, "Actor");
-        let vlm = t.class("VehicleLifetimeManager", actor);
+        let _iproxy = real_decoded_class(&mut t, "ICoordinatedEffectTargetProxy", obj, obj, INTERFACE, &[]);
+        let _plain = real_decoded_class(&mut t, "PlainTarget", actor, obj, 2, &[]);
+        let vlm = real_decoded_class(&mut t, "VehicleLifetimeManager", actor, obj, 2, &[]);
         t.prop("Bool", vlm, "Initialized", 0, 0);
         toy_array_of(&mut t, vlm, "AllVehicles", "Object", obj);
         t.build()
@@ -258,6 +281,8 @@ fn fx(parity: ParityMode) -> Fx {
     let (mut vm, dir) = synthetic_vm(parity);
     let object = vm.find_class("Core.Object").unwrap();
     let actor = vm.find_class("Engine.Actor").unwrap();
+    let _iproxy = vm.find_class(COORDINATOR_TARGET_PROXY_INTERFACE).unwrap();
+    let plain_target = vm.find_class("WillowGame.PlainTarget").unwrap();
     let vlm = vm.find_class("WillowGame.VehicleLifetimeManager").unwrap();
     let package_cls = def_class(&mut vm, "Core.Package", Some(object), &[]);
     let obj_k = PropKind::Object { class: object };
@@ -742,6 +767,7 @@ fn fx(parity: ParityMode) -> Fx {
         engine_cls,
         effect_coord,
         effect_def,
+        plain_target,
         vector_sid,
         color_sid,
         nbop_sid,
@@ -1357,7 +1383,7 @@ fn presentation_natives_headless_gating_and_noops() {
     let pool = make(&mut x.vm, x.emitter_pool, "Pool_0");
     let cue = make(&mut x.vm, x.object, "AkCue");
     let coord = make(&mut x.vm, x.effect_coord, "Coord");
-    let target = make(&mut x.vm, x.player_pawn, "Maya");
+    let target = make(&mut x.vm, x.plain_target, "Maya");
     let edef = make(&mut x.vm, x.effect_def, "Digistruct");
     set(&mut x.vm, edef, "EffectDuration", Value::Float(4.0)).unwrap();
     let loc = vec_val(x.vector_sid, 1.0, 2.0, 3.0);
@@ -1645,11 +1671,11 @@ fn r2_884_vlm_cinematic_emitter_tick_group_and_coordinator_refinements() {
         let edef2 = make(&mut x.vm, x.effect_def, "Def2");
         let owner = make(&mut x.vm, x.actor, "Owner");
         let other_owner = make(&mut x.vm, x.actor, "OtherOwner");
-        let target = make(&mut x.vm, x.actor, "Target");
+        let target = make(&mut x.vm, x.plain_target, "Target");
         let cold_target = x
             .vm
             .space
-            .alloc_stand_in(x.actor, "ColdTarget", Origin::Resource { package: 0, index: -1 })
+            .alloc_stand_in(x.plain_target, "ColdTarget", Origin::Resource { package: 0, index: -1 })
             .unwrap();
 
         // Build tracked-slot CoordinatedEffectProcess with Threads array of CoordinatedEffectThread.
@@ -1883,7 +1909,7 @@ fn pop_effect_and_injured_override_path_reject_malformed_struct_field_decls() {
         ],
     );
     let coord = make(&mut x.vm, bad_coord_cls, "BadCoord");
-    let tgt = make(&mut x.vm, x.actor, "Tgt");
+    let tgt = make(&mut x.vm, x.plain_target, "Tgt");
     let edef = make(&mut x.vm, x.effect_def, "Def");
     let proc_v = Value::structure(bad_proc_sid, vec![Value::Object(Some(tgt)), Value::array(vec![])]);
     set(&mut x.vm, coord, "Processes", Value::array(vec![proc_v])).unwrap();
@@ -1898,26 +1924,31 @@ fn pop_effect_and_injured_override_path_reject_malformed_struct_field_decls() {
         .unwrap_err();
     assert!(matches!(err, VmError::Script { .. }), "malformed EffectID decl must fail write-free: {err:?}");
 
-    // Non-scalar PathComponentNames (`array_dim == 2`) on NameBasedObjectPath is rejected by GetInjuredDefinition.
-    let bad_path_sid = def_struct(&mut x.vm, "Toy.BadPath", &[("PathComponentNames", PropKind::Name, 2)]);
-    let bad_pc_cls = def_class(
-        &mut x.vm,
-        "Toy.BadPlayerClass",
-        Some(x.object),
-        &[
-            ("CharacterInjuredDefinition", obj_k.clone(), 1),
-            ("CharacterInjuredDefinitionOverride", obj_k, 1),
-            ("InjuredDefOverridePath", PropKind::Struct(bad_path_sid), 1),
-        ],
-    );
-    let bad_pc = make(&mut x.vm, bad_pc_cls, "BadPC");
-    let ctrl = make(&mut x.vm, x.wpc, "Ctrl");
-    let pawn = make(&mut x.vm, x.player_pawn, "Pawn");
-    set(&mut x.vm, pawn, "UseInjuredDefinitionOverride", Value::Int(1)).unwrap();
-    set(&mut x.vm, ctrl, "PlayerClass", Value::Object(Some(bad_pc))).unwrap();
-    set(&mut x.vm, ctrl, "Pawn", Value::Object(Some(pawn))).unwrap();
-    let err = x.vm.call(x.f_get_injured_def, Some(ctrl), vec![]).unwrap_err();
-    assert!(matches!(err, VmError::Script { .. }), "array_dim != 1 PathComponentNames must fail: {err:?}");
+    // Unsupported PathComponentNames declaration (e.g. non-name kind or fixed array of dynamic arrays) is rejected.
+    for (name, kind, dim) in [
+        ("Toy.BadPathInt", PropKind::Int, 1i32),
+        ("Toy.BadPathArr2", PropKind::Array(Box::new(PropKind::Name)), 2i32),
+    ] {
+        let bad_path_sid = def_struct(&mut x.vm, name, &[("PathComponentNames", kind, dim)]);
+        let bad_pc_cls = def_class(
+            &mut x.vm,
+            &format!("{name}PC"),
+            Some(x.object),
+            &[
+                ("CharacterInjuredDefinition", obj_k.clone(), 1),
+                ("CharacterInjuredDefinitionOverride", obj_k.clone(), 1),
+                ("InjuredDefOverridePath", PropKind::Struct(bad_path_sid), 1),
+            ],
+        );
+        let bad_pc = make(&mut x.vm, bad_pc_cls, "BadPC");
+        let ctrl = make(&mut x.vm, x.wpc, "Ctrl");
+        let pawn = make(&mut x.vm, x.player_pawn, "Pawn");
+        set(&mut x.vm, pawn, "UseInjuredDefinitionOverride", Value::Int(1)).unwrap();
+        set(&mut x.vm, ctrl, "PlayerClass", Value::Object(Some(bad_pc))).unwrap();
+        set(&mut x.vm, ctrl, "Pawn", Value::Object(Some(pawn))).unwrap();
+        let err = x.vm.call(x.f_get_injured_def, Some(ctrl), vec![]).unwrap_err();
+        assert!(matches!(err, VmError::Script { .. }), "malformed PathComponentNames {name} must fail: {err:?}");
+    }
 }
 
 /// Pre-Sol hardening: forward-declared (undefined) return structs return `VmError::Script` write-free instead of
@@ -1989,7 +2020,7 @@ fn pop_effect_propagates_stale_definition_handle_write_free() {
         ],
     );
     let coord = make(&mut x.vm, coord_cls, "StaleDefCoord");
-    let tgt = make(&mut x.vm, x.actor, "Tgt");
+    let tgt = make(&mut x.vm, x.plain_target, "Tgt");
     let stale_def = make(&mut x.vm, x.effect_def, "StaleDef");
     x.vm.space.free(stale_def).unwrap();
     let proc_v = Value::structure(proc_sid, vec![Value::Object(Some(tgt)), Value::array(vec![])]);
@@ -2396,4 +2427,641 @@ fn pre_sol_hardening_undecoded_proxy_interface_and_skipped_def_properties() {
     assert_eq!(counters(&vm), before);
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// PR #887 Sol r1 finding 1: `GetInjuredDefinition` accepts cooked fixed-size `NameBasedObjectPath.PathComponentNames`
+/// (`Name[6]`, `array_dim == 6`): all-`None` returns base `CharacterInjuredDefinition`, a non-empty name in the last
+/// slot (index 5) refuses write-free `NotRead`, and a foreign `NameId` in slot 5 fails with `VmError::Script`.
+#[test]
+fn sol_r1_get_injured_definition_cooked_fixed_name_array_6() {
+    let mut x = fx(ParityMode::Off);
+    let obj_k = PropKind::Object { class: x.object };
+    let nbop6_sid = def_struct(
+        &mut x.vm,
+        "Toy.CookedNameBasedObjectPath6",
+        &[
+            ("PathComponentNames", PropKind::Name, 6),
+            ("IsSubobjectMask", PropKind::Byte { enum_: None }, 1),
+        ],
+    );
+    let pc6_cls = def_class(
+        &mut x.vm,
+        "Toy.CookedPlayerClass6",
+        Some(x.object),
+        &[
+            ("CharacterInjuredDefinition", obj_k.clone(), 1),
+            ("CharacterInjuredDefinitionOverride", obj_k, 1),
+            ("InjuredDefOverridePath", PropKind::Struct(nbop6_sid), 1),
+        ],
+    );
+    let base_inj = make(&mut x.vm, x.injured_def, "BaseInj6");
+    let pc = make(&mut x.vm, pc6_cls, "PC6");
+    let wpc = make(&mut x.vm, x.wpc, "WPC6");
+    let pawn = make(&mut x.vm, x.player_pawn, "Pawn6");
+    set(&mut x.vm, pc, "CharacterInjuredDefinition", Value::Object(Some(base_inj))).unwrap();
+    set(&mut x.vm, pawn, "UseInjuredDefinitionOverride", Value::Int(1)).unwrap();
+    set(&mut x.vm, wpc, "PlayerClass", Value::Object(Some(pc))).unwrap();
+    set(&mut x.vm, wpc, "Pawn", Value::Object(Some(pawn))).unwrap();
+
+    // (a) All 6 fixed slots None -> returns base CharacterInjuredDefinition with zero writes.
+    let none_name = x.vm.space.names.intern("None");
+    let empty_path = Value::structure(
+        nbop6_sid,
+        vec![
+            Value::Name(none_name),
+            Value::Name(none_name),
+            Value::Name(none_name),
+            Value::Name(none_name),
+            Value::Name(none_name),
+            Value::Name(none_name),
+            Value::Byte(0),
+        ],
+    );
+    set(&mut x.vm, pc, "InjuredDefOverridePath", empty_path).unwrap();
+    let before = counters(&x.vm);
+    assert_eq!(
+        x.vm.call(x.f_get_injured_def, Some(wpc), vec![]).unwrap().ret,
+        Value::Object(Some(base_inj))
+    );
+    assert_eq!(counters(&x.vm), before);
+
+    // (b) Slots 0..5 None, last slot (index 5) non-empty -> refuses write-free NotRead.
+    let leaf_name = x.vm.space.names.intern("InjuredOverrideLeaf");
+    let last_slot_path = Value::structure(
+        nbop6_sid,
+        vec![
+            Value::Name(none_name),
+            Value::Name(none_name),
+            Value::Name(none_name),
+            Value::Name(none_name),
+            Value::Name(none_name),
+            Value::Name(leaf_name),
+            Value::Byte(0),
+        ],
+    );
+    set(&mut x.vm, pc, "InjuredDefOverridePath", last_slot_path).unwrap();
+    let before = counters(&x.vm);
+    let err = x.vm.call(x.f_get_injured_def, Some(wpc), vec![]).unwrap_err();
+    assert!(
+        matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead && n.what.contains("InjuredDefOverridePath")),
+        "expected NotRead on non-empty slot 5, got {err:?}"
+    );
+    assert_eq!(counters(&x.vm), before);
+
+    // (c) Foreign NameId in slot 5 -> VmError::Script without panicking.
+    let mut other_names = ow_object::names::NameTable::new();
+    let mut foreign = other_names.intern("Foreign0Name");
+    for i in 1..2048 {
+        foreign = other_names.intern(&format!("Foreign{i}Name"));
+    }
+    let bad_slot_path = Value::structure(
+        nbop6_sid,
+        vec![
+            Value::Name(none_name),
+            Value::Name(none_name),
+            Value::Name(none_name),
+            Value::Name(none_name),
+            Value::Name(none_name),
+            Value::Name(foreign),
+            Value::Byte(0),
+        ],
+    );
+    set(&mut x.vm, pc, "InjuredDefOverridePath", bad_slot_path).unwrap();
+    let err = x.vm.call(x.f_get_injured_def, Some(wpc), vec![]).unwrap_err();
+    assert!(matches!(err, VmError::Script { .. }), "expected Script error for foreign NameId, got {err:?}");
+}
+
+/// PR #887 Sol r1 finding 3: `WillowGlobals.GetVehicleLifetimeManager` prevents duplicate manager spawns when
+/// (a) a spawn callback (`PostBeginPlay`) re-enters `GetVehicleLifetimeManager`, or (b) `PostBeginPlay` aborts with
+/// `VmError::StepLimit` after `Actors` insertion and the caller retries.
+#[test]
+fn sol_r1_get_vehicle_lifetime_manager_reentrant_and_failed_retry_no_duplicates() {
+    use ow_package::testkit::script::FunctionSpec;
+    const FUNC_NATIVE: u32 = 0x0400;
+
+    fn vlm_callback_fixture() -> (Vm, PathBuf, ObjRef, ObjRef, FuncId, FuncId) {
+        let dir = std::env::temp_dir().join(format!(
+            "ow-combat-l14-vlm-reentry-{}-{}",
+            std::process::id(),
+            NEXT_DIR.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let core = {
+            let mut t = ScriptToy::with_imports(&["Class", "ScriptStruct", "FloatProperty", "IntProperty"]);
+            let obj = real_decoded_class(&mut t, "Object", 0, 1, 2, &[]);
+            let vec_s = toy_struct(&mut t, obj, "Vector", None);
+            t.prop("Float", vec_s, "X", 0, 0);
+            t.prop("Float", vec_s, "Y", 0, 0);
+            t.prop("Float", vec_s, "Z", 0, 0);
+            let rot_s = toy_struct(&mut t, obj, "Rotator", None);
+            t.prop("Int", rot_s, "Pitch", 0, 0);
+            t.prop("Int", rot_s, "Yaw", 0, 0);
+            t.prop("Int", rot_s, "Roll", 0, 0);
+            t.build()
+        };
+        let engine = {
+            let mut t = ScriptToy::with_imports(&[
+                "Class",
+                "ObjectProperty",
+                "BoolProperty",
+                "FloatProperty",
+                "StructProperty",
+                "ArrayProperty",
+            ]);
+            let c = t.p.add_import("Core", "Package", 0, "Core");
+            let obj = t.p.add_import("Core", "Class", c, "Object");
+            let vec_s = t.p.add_import("Core", "ScriptStruct", obj, "Vector");
+            let rot_s = t.p.add_import("Core", "ScriptStruct", obj, "Rotator");
+            let actor = real_decoded_class(&mut t, "Actor", obj, obj, 2, &[]);
+            t.prop("Object", actor, "WorldInfo", 0, obj);
+            t.prop("Object", actor, "Owner", 0, obj);
+            t.prop("Object", actor, "Instigator", 0, obj);
+            t.prop("Object", actor, "Base", 0, obj);
+            t.prop("Float", actor, "CreationTime", 0, 0);
+            t.prop("Struct", actor, "Location", 0, vec_s);
+            t.prop("Struct", actor, "Rotation", 0, rot_s);
+            for flag in [
+                "bStatic",
+                "bNoDelete",
+                "bDeleteMe",
+                "bHidden",
+                "bNetDirty",
+                "bCollideWorld",
+                "bCollideWhenPlacing",
+                "bCollideActors",
+                "bShouldBaseAtStartup",
+            ] {
+                t.prop("Bool", actor, flag, 0, 0);
+            }
+            toy_array_of(&mut t, actor, "Components", "Object", obj);
+            toy_array_of(&mut t, actor, "AllComponents", "Object", obj);
+            t.build()
+        };
+        let willow = {
+            let mut t = ScriptToy::with_imports(&["Class", "Function", "ObjectProperty", "BoolProperty", "ArrayProperty"]);
+            let c = t.p.add_import("Core", "Package", 0, "Core");
+            let obj = t.p.add_import("Core", "Class", c, "Object");
+            let eng = t.p.add_import("Core", "Package", 0, "Engine");
+            let actor = t.p.add_import("Core", "Class", eng, "Actor");
+            let vlm = real_decoded_class(&mut t, "VehicleLifetimeManager", actor, obj, 2, &[]);
+            t.prop("Bool", vlm, "Initialized", 0, 0);
+            toy_array_of(&mut t, vlm, "AllVehicles", "Object", obj);
+            t.function(vlm, "PostBeginPlay", &[], None, &[], &FunctionSpec::new(FUNC_NATIVE, "PostBeginPlay"), |_| None);
+            t.build()
+        };
+        let files = [
+            ("Core.upk", core.as_slice()),
+            ("Engine.upk", engine.as_slice()),
+            ("WillowGame.upk", willow.as_slice()),
+        ];
+        let defs = DefStore::from_synthetic(&dir, &files, IdentityPolicy::FirstInScanOrder, ParityMode::Off).unwrap();
+        let mut vm = Vm::new(ObjectSpace::new(), defs, Rc::new(AttributeSystem::new_empty()), ParityMode::Off);
+        vm.add_service(CombatState::default()).unwrap();
+        let object = vm.find_class("Core.Object").unwrap();
+        let actor = vm.find_class("Engine.Actor").unwrap();
+        let obj_k = PropKind::Object { class: object };
+        let e_net_mode = def_enum(
+            &mut vm,
+            "Engine.WorldInfo.ENetMode",
+            &["NM_Standalone", "NM_DedicatedServer", "NM_ListenServer", "NM_Client"],
+        );
+        let world_info_cls = def_class(
+            &mut vm,
+            "Engine.WorldInfo",
+            Some(actor),
+            &[
+                ("TimeSeconds", PropKind::Float, 1),
+                ("NetMode", PropKind::Byte { enum_: Some(e_net_mode) }, 1),
+            ],
+        );
+        let globals_cls = def_class(
+            &mut vm,
+            "WillowGame.WillowGlobals",
+            Some(object),
+            &[("TheVehicleLifetimeManager", obj_k.clone(), 1)],
+        );
+        let f_get_vlm = def_native(&mut vm, GET_VEHICLE_LIFETIME_MANAGER, globals_cls, &[], Some(obj_k));
+        register(&mut vm).unwrap();
+
+        let wi = make(&mut vm, world_info_cls, "WI");
+        let mut actors = Actors::new(actor);
+        actors.place_world_info(wi).unwrap();
+        actors.begin_play();
+        vm.add_service(actors).unwrap();
+        let g = make(&mut vm, globals_cls, "Globals");
+        let f_pbp = vm.find_function("WillowGame.VehicleLifetimeManager.PostBeginPlay").unwrap();
+        (vm, dir, wi, g, f_get_vlm, f_pbp)
+    }
+
+    // (a) Re-entrant GetVehicleLifetimeManager inside VehicleLifetimeManager.PostBeginPlay.
+    {
+        let (mut vm, dir, _wi, g, f_get_vlm, f_pbp) = vlm_callback_fixture();
+        vm.register_native_for(
+            f_pbp,
+            Rc::new(move |c| {
+                let _ = c.vm.call(f_get_vlm, Some(g), vec![])?;
+                Ok(Value::None)
+            }),
+        )
+        .unwrap();
+
+        let err = vm.call(f_get_vlm, Some(g), vec![]).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                VmError::NotYet(ref n)
+                    if n.missing == Missing::NotPorted
+                        && n.what.starts_with("stopped after partial writes: ")
+                        && n.what.contains("re-entrant")
+            ),
+            "expected partial-writes NotPorted on re-entrant VLM creation, got {err:?}"
+        );
+        let actor_count_after_first = vm.service::<Actors>().unwrap().borrow().list().len();
+        assert_eq!(actor_count_after_first, 2, "only WorldInfo + 1 VLM actor may exist (no duplicate)");
+
+        // Retrying after the latched mid-spawn failure must return the exact latched error and spawn 0 duplicates.
+        let retry_err = vm.call(f_get_vlm, Some(g), vec![]).unwrap_err();
+        assert_eq!(retry_err, err);
+        assert_eq!(
+            vm.service::<Actors>().unwrap().borrow().list().len(),
+            actor_count_after_first,
+            "retry after failed VLM spawn must not spawn a duplicate actor"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // (b) StepLimit inside VehicleLifetimeManager.PostBeginPlay after Actors insertion, followed by retry.
+    {
+        let (mut vm, dir, _wi, g, f_get_vlm, f_pbp) = vlm_callback_fixture();
+        vm.register_native_for(f_pbp, Rc::new(|_c| Err(VmError::StepLimit)))
+            .unwrap();
+
+        let err = vm.call(f_get_vlm, Some(g), vec![]).unwrap_err();
+        assert_eq!(err, VmError::StepLimit, "original StepLimit error must be preserved");
+        let actor_count = vm.service::<Actors>().unwrap().borrow().list().len();
+        assert_eq!(actor_count, 2, "only WorldInfo + 1 VLM actor should be in Actors");
+
+        let retry = vm.call(f_get_vlm, Some(g), vec![]).unwrap_err();
+        assert_eq!(retry, VmError::StepLimit, "retry must preserve original StepLimit error");
+        assert_eq!(
+            vm.service::<Actors>().unwrap().borrow().list().len(),
+            actor_count,
+            "retry after StepLimit must spawn zero duplicate managers"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// PR #887 Sol r1 finding 5: `ParticleSystemComponent.DeactivateSystem` refuses write-free `NotRead` on cooked
+/// `Origin::Export` / `Origin::Resource` components (or runtime components owned by a cooked non-Package/non-Level
+/// archetype) whose `RF_ArchetypeObject` flags are not decoded, keeps CDO-owned cooked templates as exact no-ops, and
+/// succeeds on live `Origin::Runtime` components (including under cooked `Engine.Level` / `Core.Package` outers).
+#[test]
+fn sol_r1_psc_deactivate_system_refuses_cooked_archetype_and_allows_live_runtime() {
+    let mut x = fx(ParityMode::Off);
+    enable_headless_presentation(&mut x.vm).unwrap();
+    let wi = make(&mut x.vm, x.world_info, "WI");
+    set(&mut x.vm, wi, "TimeSeconds", Value::Float(42.0)).unwrap();
+    let mut actors = Actors::new(x.actor);
+    actors.place_world_info(wi).unwrap();
+    x.vm.add_service(actors).unwrap();
+
+    let level_cls = def_class(&mut x.vm, "Engine.Level", Some(x.object), &[]);
+    let pkg = x
+        .vm
+        .space
+        .alloc(x.package_cls, "Sanctuary_P", None, Origin::Export { package: 0, index: 1 })
+        .unwrap();
+    let level = x
+        .vm
+        .space
+        .alloc(level_cls, "PersistentLevel", Some(pkg), Origin::Export { package: 0, index: 2 })
+        .unwrap();
+
+    // (a) Resident cooked archetype outside any CDO chain -> write-free NotRead (0 writes, 0 logs).
+    let cooked_arch = x
+        .vm
+        .space
+        .alloc(x.psc, "PSC_Archetype", Some(pkg), Origin::Export { package: 0, index: 10 })
+        .unwrap();
+    let before = counters(&x.vm);
+    let logs_before = x.vm.log.len();
+    let err = x.vm.call(x.f_deactivate_sys, Some(cooked_arch), vec![]).unwrap_err();
+    assert!(
+        matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead && n.what.contains("archetype")),
+        "expected NotRead on cooked archetype PSC, got {err:?}"
+    );
+    assert_eq!(counters(&x.vm), before);
+    assert_eq!(x.vm.log.len(), logs_before);
+    assert_eq!(get(&mut x.vm, cooked_arch, "bWasDeactivated").unwrap(), Some(Value::Bool(false)));
+
+    // (b) Runtime PSC owned by a cooked non-Package/non-Level actor archetype -> write-free NotRead.
+    let cooked_actor_arch = x
+        .vm
+        .space
+        .alloc(x.actor, "Actor_Archetype", Some(pkg), Origin::Export { package: 0, index: 11 })
+        .unwrap();
+    let child_of_arch = x
+        .vm
+        .space
+        .alloc(x.psc, "PSC_InArch", Some(cooked_actor_arch), Origin::Runtime)
+        .unwrap();
+    let before = counters(&x.vm);
+    let err = x.vm.call(x.f_deactivate_sys, Some(child_of_arch), vec![]).unwrap_err();
+    assert!(
+        matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead && n.what.contains("archetype")),
+        "expected NotRead on PSC owned by cooked archetype, got {err:?}"
+    );
+    assert_eq!(counters(&x.vm), before);
+
+    // (c) Cooked subobject inside a Default__ CDO outer -> exact template no-op (Ok, 0 writes, 0 logs).
+    let cdo_actor = x
+        .vm
+        .space
+        .alloc(x.actor, "Default__Actor", Some(pkg), Origin::Default { class: x.actor })
+        .unwrap();
+    let cooked_cdo_sub = x
+        .vm
+        .space
+        .alloc(x.psc, "PSC_TemplateSub", Some(cdo_actor), Origin::Export { package: 0, index: 12 })
+        .unwrap();
+    let before = counters(&x.vm);
+    let logs_before = x.vm.log.len();
+    x.vm.call(x.f_deactivate_sys, Some(cooked_cdo_sub), vec![]).unwrap();
+    assert_eq!(counters(&x.vm), before);
+    assert_eq!(x.vm.log.len(), logs_before);
+
+    // (d) Live Origin::Runtime PSC owned by a runtime actor under cooked Engine.Level -> Core.Package succeeds!
+    let live_actor = x
+        .vm
+        .space
+        .alloc(x.actor, "LiveActor_0", Some(level), Origin::Runtime)
+        .unwrap();
+    let live_psc = x
+        .vm
+        .space
+        .alloc(x.psc, "LivePSC_0", Some(live_actor), Origin::Runtime)
+        .unwrap();
+    x.vm.call(x.f_deactivate_sys, Some(live_psc), vec![]).unwrap();
+    assert_eq!(get(&mut x.vm, live_psc, "bSuppressSpawning").unwrap(), Some(Value::Bool(true)));
+    assert_eq!(get(&mut x.vm, live_psc, "bWasDeactivated").unwrap(), Some(Value::Bool(true)));
+    assert_eq!(get(&mut x.vm, live_psc, "LastRenderTime").unwrap(), Some(Value::Float(42.0)));
+}
+
+/// PR #887 Sol r1 finding 6: `WillowEffectCoordinator.PushEffect` / `PopEffect` proxy preflight requires a proven
+/// negative on package-backed targets — refusing write-free `NotRead` whenever `ICoordinatedEffectTargetProxy` is
+/// absent from packages, an interface entry is unresolved, an interface target resolved to missing (`Some(None)`), or
+/// a package-backed target's class has no `CodeIndex` entry; succeeding once the class & interface bodies are decoded
+/// and every interface entry resolves cleanly to a non-proxy.
+#[test]
+fn sol_r1_effect_coordinator_proxy_interface_proven_negative() {
+    use ow_core::PackageName;
+    use ow_package::testkit::reflect::{ClassBodySpec, class_body};
+    use ow_package::testkit::{Export, ints};
+
+    const INTERFACE: u32 = 2 | 0x4000;
+
+    fn real_class(t: &mut ScriptToy, name: &str, super_ref: i32, within: i32, flags: u32, table: &[i32]) -> i32 {
+        let at = t.p.next_export();
+        let spec = ClassBodySpec {
+            flags,
+            interfaces: table.iter().map(|&c| (c, 0)).collect(),
+            ..ClassBodySpec::new(super_ref, within, at + 1)
+        };
+        let body = class_body(&mut t.p, &spec);
+        let mut export = Export::new(0, name, body);
+        export.super_ = super_ref;
+        assert_eq!(t.p.add_export_with(export), at);
+        let mut default = ints(&[0]);
+        default.extend_from_slice(&t.none);
+        t.p.add_export_with(Export::new(at, &format!("Default__{name}"), default));
+        at
+    }
+
+    fn setup_coord(vm: &mut Vm, object: ClassId) -> (ObjRef, ObjRef, FuncId, FuncId) {
+        let obj_k = PropKind::Object { class: object };
+        let proc_sid = def_struct(
+            vm,
+            "WillowGame.WillowEffectCoordinator.CoordinatedEffectProcess",
+            &[("Target", obj_k.clone(), 1)],
+        );
+        let coord_cls = def_class(
+            vm,
+            "WillowGame.WillowEffectCoordinator",
+            Some(object),
+            &[
+                ("Processes", PropKind::Array(Box::new(PropKind::Struct(proc_sid))), 1),
+                ("SupportedEffects", PropKind::Array(Box::new(obj_k.clone())), 1),
+            ],
+        );
+        let edef_cls = def_class(
+            vm,
+            "WillowGame.CoordinatedEffectDefinition",
+            Some(object),
+            &[("EffectDuration", PropKind::Float, 1)],
+        );
+        let f_push = def_native(
+            vm,
+            EFFECT_COORDINATOR_PUSH,
+            coord_cls,
+            &[
+                ("Target", obj_k.clone(), false),
+                ("TheDefinition", obj_k.clone(), false),
+                ("EffectOwner", obj_k.clone(), false),
+                ("StartingPercent", PropKind::Float, true),
+                ("IgnoreInstanceData", PropKind::Name, true),
+                ("bViaReplication", PropKind::Bool, true),
+                ("EffectCompleteDelegate", PropKind::Delegate, true),
+            ],
+            Some(PropKind::Float),
+        );
+        let f_pop = def_native(
+            vm,
+            EFFECT_COORDINATOR_POP,
+            coord_cls,
+            &[
+                ("Target", obj_k.clone(), false),
+                ("TheDefinition", obj_k.clone(), false),
+                ("EffectOwner", obj_k, false),
+                ("IncludeChainedEffects", PropKind::Bool, true),
+            ],
+            Some(PropKind::Bool),
+        );
+        vm.register_native_for(f_push, Rc::new(effect_coordinator_push)).unwrap();
+        vm.register_native_for(f_pop, Rc::new(effect_coordinator_pop)).unwrap();
+        let coord = make(vm, coord_cls, "Coord");
+        let edef = make(vm, edef_cls, "EDef");
+        set(vm, edef, "EffectDuration", Value::Float(2.0)).unwrap();
+        (coord, edef, f_push, f_pop)
+    }
+
+    // 1. Package WITHOUT ICoordinatedEffectTargetProxy -> package-backed target refuses write-free NotRead.
+    {
+        let dir = std::env::temp_dir().join(format!(
+            "ow-combat-l14-proxy-missing-iface-{}-{}",
+            std::process::id(),
+            NEXT_DIR.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let bytes = {
+            let mut t = ScriptToy::with_imports(&["Class"]);
+            let object = real_class(&mut t, "Object", 0, 1, 2, &[]);
+            let _pawn = real_class(&mut t, "WillowPlayerPawn", object, object, 2, &[]);
+            t.build()
+        };
+        let defs = DefStore::from_synthetic(
+            &dir,
+            &[("WillowGame.upk", bytes.as_slice())],
+            IdentityPolicy::FirstInScanOrder,
+            ParityMode::Off,
+        )
+        .unwrap();
+        let mut vm = Vm::new(ObjectSpace::new(), defs, Rc::new(AttributeSystem::new_empty()), ParityMode::Off);
+        vm.defs.code_mut().1.load(&PackageName::parse("WillowGame").unwrap()).unwrap();
+        let object = vm.find_class("WillowGame.Object").unwrap();
+        let pawn_cls = vm.find_class("WillowGame.WillowPlayerPawn").unwrap();
+        let (coord, edef, f_push, f_pop) = setup_coord(&mut vm, object);
+        enable_headless_presentation(&mut vm).unwrap();
+        let target = make(&mut vm, pawn_cls, "PawnNoIface");
+
+        let before = counters(&vm);
+        let err_push = vm
+            .call(f_push, Some(coord), vec![Value::Object(Some(target)), Value::Object(Some(edef)), Value::Object(None)])
+            .unwrap_err();
+        let err_pop = vm
+            .call(f_pop, Some(coord), vec![Value::Object(Some(target)), Value::Object(Some(edef)), Value::Object(None)])
+            .unwrap_err();
+        assert!(matches!(err_push, VmError::NotYet(ref n) if n.missing == Missing::NotRead), "{err_push:?}");
+        assert!(matches!(err_pop, VmError::NotYet(ref n) if n.missing == Missing::NotRead), "{err_pop:?}");
+        assert_eq!(counters(&vm), before);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // 2. Package WITH decoded ICoordinatedEffectTargetProxy + decoded classes:
+    //    - CleanPawn (no interfaces): proven negative -> succeeds (even as an unloaded Origin::Resource stand-in!).
+    //    - OtherIfacePawn (implements IOther): unresolved -> NotRead; resolved -> proven negative -> succeeds!
+    //    - BrokenIfacePawn (implements missing import IAbsent): resolved to Some(None) -> interface_target_missing -> NotRead!
+    //    - Subclass of package CleanPawn with no CodeIndex key -> NotRead!
+    //    - Pure synthetic class with Origin::Export -> NotRead!
+    {
+        let dir = std::env::temp_dir().join(format!(
+            "ow-combat-l14-proxy-proven-{}-{}",
+            std::process::id(),
+            NEXT_DIR.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let bytes = {
+            let mut t = ScriptToy::with_imports(&["Class"]);
+            let object = real_class(&mut t, "Object", 0, 1, 2, &[]);
+            let _iproxy = real_class(&mut t, "ICoordinatedEffectTargetProxy", object, object, INTERFACE, &[]);
+            let iother = real_class(&mut t, "IOtherInterface", object, object, INTERFACE, &[]);
+            let missing_pkg = t.p.add_import("Core", "Package", 0, "NoSuchPkg");
+            let missing_iface = t.p.add_import("Core", "Class", missing_pkg, "IAbsentInterface");
+            let _clean = real_class(&mut t, "CleanPawn", object, object, 2, &[]);
+            let _other = real_class(&mut t, "OtherIfacePawn", object, object, 2, &[iother]);
+            let _broken = real_class(&mut t, "BrokenIfacePawn", object, object, 2, &[missing_iface]);
+            t.build()
+        };
+        let defs = DefStore::from_synthetic(
+            &dir,
+            &[("WillowGame.upk", bytes.as_slice())],
+            IdentityPolicy::FirstInScanOrder,
+            ParityMode::Off,
+        )
+        .unwrap();
+        let mut vm = Vm::new(ObjectSpace::new(), defs, Rc::new(AttributeSystem::new_empty()), ParityMode::Off);
+        vm.defs.code_mut().1.load(&PackageName::parse("WillowGame").unwrap()).unwrap();
+        let object = vm.find_class("WillowGame.Object").unwrap();
+        let _iproxy = vm.find_class(COORDINATOR_TARGET_PROXY_INTERFACE).unwrap();
+        let clean_cls = vm.find_class("WillowGame.CleanPawn").unwrap();
+        let other_cls = vm.find_class("WillowGame.OtherIfacePawn").unwrap();
+        let broken_cls = vm.find_class("WillowGame.BrokenIfacePawn").unwrap();
+        let (coord, edef, f_push, f_pop) = setup_coord(&mut vm, object);
+        enable_headless_presentation(&mut vm).unwrap();
+
+        // (a) CleanPawn (even unloaded Origin::Resource stand-in) -> proven negative -> PushEffect returns 2.0!
+        let clean_target = vm
+            .space
+            .alloc_stand_in(clean_cls, "CleanStandIn", Origin::Resource { package: 0, index: -1 })
+            .unwrap();
+        let loads_before = vm.defs.load_transitions();
+        assert_eq!(
+            vm.call(f_push, Some(coord), vec![Value::Object(Some(clean_target)), Value::Object(Some(edef)), Value::Object(None)])
+                .unwrap()
+                .ret,
+            Value::Float(2.0)
+        );
+        assert_eq!(vm.defs.load_transitions(), loads_before, "PushEffect must stay load-free");
+
+        // (b) OtherIfacePawn BEFORE resolve_interface_tables -> unresolved -> NotRead; AFTER -> proven negative -> succeeds!
+        let other_target = make(&mut vm, other_cls, "OtherTarget");
+        let before = counters(&vm);
+        let err = vm
+            .call(f_push, Some(coord), vec![Value::Object(Some(other_target)), Value::Object(Some(edef)), Value::Object(None)])
+            .unwrap_err();
+        assert!(
+            matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead && n.what.contains("unresolved")),
+            "expected NotRead on unresolved interface chain, got {err:?}"
+        );
+        assert_eq!(counters(&vm), before);
+        let resolved = vm.resolve_interface_tables(other_cls);
+        assert_eq!(resolved, 1);
+        assert_eq!(
+            vm.call(f_push, Some(coord), vec![Value::Object(Some(other_target)), Value::Object(Some(edef)), Value::Object(None)])
+                .unwrap()
+                .ret,
+            Value::Float(2.0)
+        );
+
+        // (c) BrokenIfacePawn AFTER resolve_interface_tables -> target cached as Some(None) -> interface_target_missing -> NotRead!
+        let broken_target = make(&mut vm, broken_cls, "BrokenTarget");
+        let _ = vm.resolve_interface_tables(broken_cls);
+        let before = counters(&vm);
+        let err_push = vm
+            .call(f_push, Some(coord), vec![Value::Object(Some(broken_target)), Value::Object(Some(edef)), Value::Object(None)])
+            .unwrap_err();
+        let err_pop = vm
+            .call(f_pop, Some(coord), vec![Value::Object(Some(broken_target)), Value::Object(Some(edef)), Value::Object(None)])
+            .unwrap_err();
+        assert!(
+            matches!(err_push, VmError::NotYet(ref n) if n.missing == Missing::NotRead && n.what.contains("interface target missing")),
+            "expected NotRead on interface_target_missing in PushEffect, got {err_push:?}"
+        );
+        assert!(
+            matches!(err_pop, VmError::NotYet(ref n) if n.missing == Missing::NotRead && n.what.contains("interface target missing")),
+            "expected NotRead on interface_target_missing in PopEffect, got {err_pop:?}"
+        );
+        assert_eq!(counters(&vm), before);
+
+        // (d) Subclass of package CleanPawn with no CodeIndex key -> NotRead (0 writes).
+        let unindexed_sub = def_class(&mut vm, "Toy.UnindexedSub", Some(clean_cls), &[]);
+        let sub_target = make(&mut vm, unindexed_sub, "SubTarget");
+        let before = counters(&vm);
+        let err = vm
+            .call(f_push, Some(coord), vec![Value::Object(Some(sub_target)), Value::Object(Some(edef)), Value::Object(None)])
+            .unwrap_err();
+        assert!(
+            matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead && n.what.contains("CodeIndex")),
+            "expected NotRead on unindexed package subclass, got {err:?}"
+        );
+        assert_eq!(counters(&vm), before);
+
+        // (e) Origin::Export object of a class without CodeIndex key -> NotRead (0 writes).
+        let detached_cls = def_class(&mut vm, "Toy.DetachedExport", None, &[]);
+        let export_target = vm
+            .space
+            .alloc(detached_cls, "CookedDetached", None, Origin::Export { package: 0, index: 99 })
+            .unwrap();
+        let before = counters(&vm);
+        let err = vm
+            .call(f_push, Some(coord), vec![Value::Object(Some(export_target)), Value::Object(Some(edef)), Value::Object(None)])
+            .unwrap_err();
+        assert!(
+            matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead && n.what.contains("CodeIndex")),
+            "expected NotRead on Origin::Export without CodeIndex key, got {err:?}"
+        );
+        assert_eq!(counters(&vm), before);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

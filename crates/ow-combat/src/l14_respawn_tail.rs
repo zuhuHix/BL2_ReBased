@@ -18,6 +18,10 @@
 //!   matching `Processes` entry for `PopEffect`). Without `HeadlessPresentation`, each active path refuses with typed
 //!   `NotPorted` before any write; exact no-op paths stay unconditional.
 
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use ow_core::detmap::{DetMap, DetSet};
 use ow_core::{NotYet, ParityMode};
 use ow_object::heap::Origin;
 use ow_object::ids::{ObjRef, PropAddr, PropId, StructId};
@@ -58,6 +62,8 @@ pub const EMITTER_POOL_SPAWN_EMITTER: &str = "Engine.EmitterPool.SpawnEmitter";
 pub const STATIC_PLAY_WORLD_AK_EVENT: &str = "Engine.WorldSoundManager.StaticPlayWorldAkEvent";
 pub const EFFECT_COORDINATOR_PUSH: &str = "WillowGame.WillowEffectCoordinator.PushEffect";
 pub const EFFECT_COORDINATOR_POP: &str = "WillowGame.WillowEffectCoordinator.PopEffect";
+/// Coordinator target-proxy interface checked load-free by `PushEffect` and `PopEffect` (`#884` §4.6).
+pub const COORDINATOR_TARGET_PROXY_INTERFACE: &str = "WillowGame.ICoordinatedEffectTargetProxy";
 
 /// Per-call `harness input:` log lines under approved Hub rulings L14-R1 and L14-R2 (`2026-12-05-11`).
 pub const GET_BONE_LOCATION_HEADLESS_LINE: &str = "harness input: SkeletalMeshComponent.GetBoneLocation returned \
@@ -699,18 +705,15 @@ fn name_based_path_non_empty(vm: &Vm, path_val: &Value, sid: StructId, what: &st
     let (idx, field_decl) = layout
         .field(field_name)
         .ok_or_else(|| bad(what, "NameBasedObjectPath declares no PathComponentNames"))?;
-    if field_decl.array_dim != 1 {
+    if field_decl.array_dim < 1 {
         return Err(bad(
             what,
             format!(
-                "NameBasedObjectPath.PathComponentNames has array_dim {}, expected scalar 1",
+                "NameBasedObjectPath.PathComponentNames has invalid array_dim {}",
                 field_decl.array_dim
             ),
         ));
     }
-    let Some(slot) = st.fields.get(idx as usize) else {
-        return Err(bad(what, "NameBasedObjectPath.PathComponentNames field is missing"));
-    };
     let is_real_name = |v: &Value| -> Result<bool, VmError> {
         match v {
             Value::Name(n) => {
@@ -724,16 +727,57 @@ fn name_based_path_non_empty(vm: &Vm, path_val: &Value, sid: StructId, what: &st
             )),
         }
     };
-    match slot {
-        Value::Array(items) => {
-            for item in items.iter() {
-                if is_real_name(item)? {
-                    return Ok(true);
+    // Cooked BL2 `NameBasedObjectPath.PathComponentNames` is a fixed-size `Name[6]` (`array_dim == 6`, stored in
+    // `array_dim` contiguous struct field slots); also accept scalar `Name` (`array_dim == 1`) and dynamic
+    // `array<name>` (`PropKind::Array(Name)` with `array_dim == 1`). Validate every slot before answering.
+    match &field_decl.kind {
+        PropKind::Name => {
+            let start = idx as usize;
+            let end = start
+                .checked_add(field_decl.array_dim as usize)
+                .ok_or_else(|| bad(what, "NameBasedObjectPath.PathComponentNames slot range overflow"))?;
+            let Some(slots) = st.fields.get(start..end) else {
+                return Err(bad(
+                    what,
+                    format!(
+                        "NameBasedObjectPath.PathComponentNames missing fixed-array slots (expected {})",
+                        field_decl.array_dim
+                    ),
+                ));
+            };
+            let mut any = false;
+            for slot in slots {
+                if is_real_name(slot)? {
+                    any = true;
                 }
             }
-            Ok(false)
+            Ok(any)
         }
-        single => is_real_name(single),
+        PropKind::Array(inner) if matches!(inner.as_ref(), PropKind::Name) && field_decl.array_dim == 1 => {
+            let Some(slot) = st.fields.get(idx as usize) else {
+                return Err(bad(what, "NameBasedObjectPath.PathComponentNames field is missing"));
+            };
+            let Value::Array(items) = slot else {
+                return Err(bad(
+                    what,
+                    format!("NameBasedObjectPath.PathComponentNames holds {}, not an array", slot.kind_name()),
+                ));
+            };
+            let mut any = false;
+            for item in items.iter() {
+                if is_real_name(item)? {
+                    any = true;
+                }
+            }
+            Ok(any)
+        }
+        other => Err(bad(
+            what,
+            format!(
+                "NameBasedObjectPath.PathComponentNames has unsupported declaration {other:?}[{}]",
+                field_decl.array_dim
+            ),
+        )),
     }
 }
 
@@ -969,6 +1013,24 @@ fn pawn_set_anchor(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
 // §2.8 WillowGame.WillowGlobals.GetVehicleLifetimeManager()
 // ---------------------------------------------------------------------------------------------------------------
 
+/// Per-VM guard against duplicate `VehicleLifetimeManager` publication when `WillowGlobals.GetVehicleLifetimeManager`
+/// re-enters during `PreBeginPlay`/`PostBeginPlay` or is retried after a failed spawn callback once `Actors` already
+/// contains the newly spawned manager actor.
+#[derive(Default)]
+struct VehicleLifetimeManagerGuard {
+    in_progress: DetSet<ObjRef>,
+    failed: DetMap<ObjRef, VmError>,
+}
+
+fn vlm_guard(vm: &mut Vm) -> Result<Rc<RefCell<VehicleLifetimeManagerGuard>>, VmError> {
+    if let Some(svc) = vm.service::<VehicleLifetimeManagerGuard>() {
+        return Ok(svc);
+    }
+    vm.add_service(VehicleLifetimeManagerGuard::default())?;
+    vm.service::<VehicleLifetimeManagerGuard>()
+        .ok_or_else(|| bad(GET_VEHICLE_LIFETIME_MANAGER, "VehicleLifetimeManagerGuard service missing"))
+}
+
 fn get_vehicle_lifetime_manager(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     const WHAT: &str = "WillowGlobals.GetVehicleLifetimeManager";
     const VLM_CLASS: &str = "WillowGame.VehicleLifetimeManager";
@@ -977,6 +1039,21 @@ fn get_vehicle_lifetime_manager(c: &mut NativeCall<'_>) -> Result<Value, VmError
     let (p_vlm, current) = read_obj(c.vm, me, "TheVehicleLifetimeManager", WHAT)?;
     if current.is_some() {
         return Ok(Value::Object(current));
+    }
+    if let Some(svc) = c.vm.service::<VehicleLifetimeManagerGuard>() {
+        let guard = svc
+            .try_borrow()
+            .map_err(|_| VmError::ServiceBorrowed("VehicleLifetimeManagerGuard"))?;
+        if guard.in_progress.contains(&me) {
+            return Err(NotYet::not_ported(
+                "WillowGlobals.GetVehicleLifetimeManager: re-entrant creation while manager spawn is in progress",
+                RECORD,
+            )
+            .into());
+        }
+        if let Some(prev) = guard.failed.get(&me) {
+            return Err(prev.clone());
+        }
     }
 
     // #884 §2.8: resolve WorldInfo and check NetMode FIRST — absent world or NM_Client returns None with zero writes
@@ -1093,15 +1170,29 @@ fn get_vehicle_lifetime_manager(c: &mut NativeCall<'_>) -> Result<Value, VmError
         }
     }
 
+    let actors_before = c
+        .vm
+        .service::<ow_world::actors::Actors>()
+        .ok_or_else(|| bad(WHAT, "Actors service missing"))?
+        .try_borrow()
+        .map_err(|_| VmError::ServiceBorrowed("Actors"))?
+        .list()
+        .len();
+    let guard_svc = vlm_guard(c.vm)?;
+    {
+        let mut guard = guard_svc
+            .try_borrow_mut()
+            .map_err(|_| VmError::ServiceBorrowed("VehicleLifetimeManagerGuard"))?;
+        guard.in_progress.insert(me);
+    }
+
     let req = ow_world::actors::SpawnRequest::new(Some(vlm_class))
         .with_location(zero_loc)
         .with_rotation(zero_rot);
-    let Some(spawned) = ow_world::actors::spawn(c.vm, wi, &req).map_err(|e| after_counted_writes(c.vm, before, e))?
-    else {
-        return Ok(Value::Object(None));
-    };
-
-    let finish = (|| -> Result<(), VmError> {
+    let spawn_and_finish = (|| -> Result<Option<ObjRef>, VmError> {
+        let Some(spawned) = ow_world::actors::spawn(c.vm, wi, &req)? else {
+            return Ok(None);
+        };
         let (p_init, _) = read_bool(c.vm, spawned, "Initialized", WHAT)?;
         let (p_dirty, _) = read_bool(c.vm, spawned, "bNetDirty", WHAT)?;
         check_write(c.vm, spawned, p_init, &Value::Bool(true), WHAT)?;
@@ -1111,10 +1202,39 @@ fn get_vehicle_lifetime_manager(c: &mut NativeCall<'_>) -> Result<Value, VmError
         c.vm.space.write(spawned, PropAddr::scalar(p_dirty), Value::Bool(true))?;
         c.vm.space
             .write(me, PropAddr::scalar(p_vlm), Value::Object(Some(spawned)))?;
-        Ok(())
+        Ok(Some(spawned))
     })();
-    finish.map_err(|e| after_counted_writes(c.vm, before, e))?;
-    Ok(Value::Object(Some(spawned)))
+
+    let actors_after = c
+        .vm
+        .service::<ow_world::actors::Actors>()
+        .and_then(|s| s.try_borrow().ok().map(|a| a.list().len()))
+        .unwrap_or(actors_before);
+
+    match spawn_and_finish {
+        Ok(maybe_spawned) => {
+            let mut guard = guard_svc
+                .try_borrow_mut()
+                .map_err(|_| VmError::ServiceBorrowed("VehicleLifetimeManagerGuard"))?;
+            guard.in_progress.remove(&me);
+            Ok(Value::Object(maybe_spawned))
+        }
+        Err(e) => {
+            let marked = if actors_after > actors_before {
+                after_partial_writes(e)
+            } else {
+                after_counted_writes(c.vm, before, e)
+            };
+            let mut guard = guard_svc
+                .try_borrow_mut()
+                .map_err(|_| VmError::ServiceBorrowed("VehicleLifetimeManagerGuard"))?;
+            guard.in_progress.remove(&me);
+            if actors_after > actors_before {
+                guard.failed.insert(me, marked.clone());
+            }
+            Err(marked)
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1495,9 +1615,13 @@ fn material_interface_get_material(c: &mut NativeCall<'_>) -> Result<Value, VmEr
 // ---------------------------------------------------------------------------------------------------------------
 
 /// Walks `start` and its `outer` chain (cycle- & depth-guarded) to detect CDOs and subobject templates inside a CDO.
+/// Because `ow-package` skips export `ObjectFlags` (`RF_ArchetypeObject`), any cooked `Origin::Export` /
+/// `Origin::Resource` receiver (or non-`Core.Package`/non-`Engine.Level` cooked outer) outside a CDO outer chain cannot
+/// be proven non-template and refuses write-free with `NotRead` rather than mutating a possible shared archetype.
 fn is_template_object(vm: &Vm, start: ObjRef, what: &str) -> Result<bool, VmError> {
     let mut cursor = Some(start);
     let mut visited = Vec::with_capacity(8);
+    let mut ambiguous_cooked: Option<ObjRef> = None;
     while let Some(cur) = cursor {
         if visited.contains(&cur) {
             return Err(bad(what, "outer chain contains a cycle"));
@@ -1512,7 +1636,23 @@ fn is_template_object(vm: &Vm, start: ObjRef, what: &str) -> Result<bool, VmErro
         if matches!(obj.origin, Origin::Default { .. }) || name.starts_with("Default__") {
             return Ok(true);
         }
+        if matches!(obj.origin, Origin::Export { .. } | Origin::Resource { .. })
+            && (cur == start || (!is_a(vm, cur, "Core.Package")? && !is_a(vm, cur, "Engine.Level")?))
+        {
+            ambiguous_cooked.get_or_insert(cur);
+        }
         cursor = obj.outer;
+    }
+    if let Some(cooked_obj) = ambiguous_cooked {
+        return Err(NotYet::not_read(
+            format!(
+                "{what}: cannot prove cooked export/resource {} is not a shared archetype \
+                 (export ObjectFlags / RF_ArchetypeObject are not decoded)",
+                path_of(vm, cooked_obj)
+            ),
+            RECORD,
+        )
+        .into());
     }
     Ok(false)
 }
@@ -1718,30 +1858,74 @@ fn static_play_world_ak_event(c: &mut NativeCall<'_>) -> Result<Value, VmError> 
 
 /// Load-free check of whether `target` is a coordinator target-proxy object/interface implementer (`#884` §4.6).
 /// Evaluated on any non-`None` `Target` BEFORE `TheDefinition == None`, without requiring residency on `target`.
-/// Refuses write-free with `NotRead` if `ICoordinatedEffectTargetProxy` or `target`'s class chain lacks decoded bodies
-/// or has an unresolved interface chain rather than silently answering `Ok(false)`.
+/// For package-backed targets (`CodeIndex` class or ancestor, or cooked `Export`/`Resource` origin), requires a
+/// **proven negative** (target class and `ICoordinatedEffectTargetProxy` indexed with decoded bodies, every interface
+/// entry resolved, and zero entries resolved to missing targets) before returning `Ok(false)`; otherwise refuses
+/// write-free with `NotRead`.
 fn is_coordinator_target_proxy(vm: &Vm, target: ObjRef, what: &str) -> Result<bool, VmError> {
     if is_a(vm, target, "WillowGame.StatusEffectProxyActor")?
         || is_a(vm, target, "WillowGame.InteractionProxy")?
-        || is_a(vm, target, "WillowGame.ICoordinatedEffectTargetProxy")?
+        || is_a(vm, target, COORDINATOR_TARGET_PROXY_INTERFACE)?
     {
         return Ok(true);
     }
-    let class = vm.space.heap.get(target)?.class;
+    let obj = vm.space.heap.get(target)?;
+    let class = obj.class;
     let code = vm.defs.code();
+
+    let mut chain_in_code = false;
+    let mut cursor = Some(class);
+    let mut steps = 0usize;
+    while let Some(c) = cursor {
+        if code.key_of(c).is_some() {
+            chain_in_code = true;
+            break;
+        }
+        steps += 1;
+        if steps > vm.space.classes.len() {
+            return Err(bad(what, "class super chain loops"));
+        }
+        cursor = vm.space.classes.get_layout(c).and_then(|l| l.super_class());
+    }
+    let package_backed = chain_in_code || matches!(obj.origin, Origin::Export { .. } | Origin::Resource { .. });
+    if !package_backed {
+        return Ok(false);
+    }
+
     let Some(c_key) = code.key_of(class) else {
-        return Ok(false);
+        return Err(NotYet::not_read(
+            format!(
+                "{what}: cannot verify {COORDINATOR_TARGET_PROXY_INTERFACE} on {} (class has no CodeIndex entry)",
+                path_of(vm, target)
+            ),
+            RECORD,
+        )
+        .into());
     };
-    let Some(iface) = vm.space.classes.by_path("WillowGame.ICoordinatedEffectTargetProxy") else {
-        return Ok(false);
-    };
-    let Some(i_key) = code.key_of(iface) else {
-        return Ok(false);
+    let i_key = vm
+        .space
+        .classes
+        .by_path(COORDINATOR_TARGET_PROXY_INTERFACE)
+        .and_then(|id| code.key_of(id))
+        .or_else(|| {
+            code.classes()
+                .find(|(_, info)| info.path.eq_ignore_ascii_case(COORDINATOR_TARGET_PROXY_INTERFACE))
+                .map(|(k, _)| k)
+        });
+    let Some(i_key) = i_key else {
+        return Err(NotYet::not_read(
+            format!(
+                "{what}: cannot verify {COORDINATOR_TARGET_PROXY_INTERFACE} on {} (interface class is not indexed)",
+                path_of(vm, target)
+            ),
+            RECORD,
+        )
+        .into());
     };
     if !code.class(i_key).body_decoded() || !code.super_chain(c_key).all(|k| code.class(k).body_decoded()) {
         return Err(NotYet::not_read(
             format!(
-                "{what}: cannot verify ICoordinatedEffectTargetProxy on {} without decoded class bodies",
+                "{what}: cannot verify {COORDINATOR_TARGET_PROXY_INTERFACE} on {} without decoded class bodies",
                 path_of(vm, target)
             ),
             RECORD,
@@ -1749,7 +1933,22 @@ fn is_coordinator_target_proxy(vm: &Vm, target: ObjRef, what: &str) -> Result<bo
         .into());
     }
     match code.implements_resolved_chain(c_key, i_key) {
-        Ok(b) => Ok(b),
+        Ok(true) => Ok(true),
+        Ok(false) => {
+            if let Some(missing) = code.interface_target_missing(c_key) {
+                return Err(NotYet::not_read(
+                    format!(
+                        "{what}: cannot prove {} does not implement {COORDINATOR_TARGET_PROXY_INTERFACE} \
+                         (interface target missing on {})",
+                        path_of(vm, target),
+                        code.class(missing).path
+                    ),
+                    RECORD,
+                )
+                .into());
+            }
+            Ok(false)
+        }
         Err(unresolved) => Err(NotYet::not_read(
             format!(
                 "{what}: cannot resolve interface chain for {} (unresolved {})",

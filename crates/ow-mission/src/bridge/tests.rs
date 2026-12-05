@@ -1540,18 +1540,24 @@ fn combat_and_mission_dialog_trigger_event_compose_in_either_order() {
                 let vm = env.vm();
                 if combat_first {
                     ow_combat::hit::Pack.register(vm).unwrap();
+                    ow_behavior::kernel::register_get_behavior_context(vm).unwrap();
                     s.bind_use(vm).unwrap();
                 } else {
                     s.bind_use(vm).unwrap();
                     ow_combat::hit::Pack.register(vm).unwrap();
+                    ow_behavior::kernel::register_get_behavior_context(vm).unwrap();
                 }
                 let dialog_shadows: Vec<_> = vm
                     .native_shadows()
                     .iter()
-                    .filter(|sh| sh.key.contains("TriggerEvent") || sh.key.contains("WillowDialogGlobalsDefinition.Get"))
+                    .filter(|sh| {
+                        sh.key.contains("TriggerEvent")
+                            || sh.key.contains("WillowDialogGlobalsDefinition.Get")
+                            || sh.key.contains("GetBehaviorContext")
+                    })
                     .cloned()
                     .collect();
-                assert!(dialog_shadows.is_empty(), "{mode:?} {label}: unexpected dialog shadows: {dialog_shadows:#?}");
+                assert!(dialog_shadows.is_empty(), "{mode:?} {label}: unexpected shadows: {dialog_shadows:#?}");
             }
 
             // PR #862 r2 finding 1: in Off, a malformed director call (bad Other, bad ObjectParameter, or bad

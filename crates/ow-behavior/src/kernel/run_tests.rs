@@ -1314,3 +1314,45 @@ fn register_get_behavior_context_skips_missing_package_and_propagates_corrupt_pa
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+/// PR #887 Sol r1 finding 4: `register_get_behavior_context` and `route_get_behavior_context` compose in both orders
+/// on an Off VM with zero duplicate-registration errors and zero native shadows, while a second route fails cleanly.
+#[test]
+fn route_get_behavior_context_composes_in_both_orders_without_shadows() {
+    for register_first in [true, false] {
+        let mut t = toy(ParityMode::Off);
+        t.vm.audit_native_shadows();
+        let sentinel = t.make("Engine.Object", "Sentinel");
+        let override_body: ow_vm::api::NativeFn = Rc::new(move |_c| Ok(Value::Object(Some(sentinel))));
+
+        if register_first {
+            register_get_behavior_context(&mut t.vm).unwrap();
+            route_get_behavior_context(&mut t.vm, override_body.clone()).unwrap();
+        } else {
+            route_get_behavior_context(&mut t.vm, override_body.clone()).unwrap();
+            register_get_behavior_context(&mut t.vm).unwrap();
+        }
+        assert!(
+            t.vm.native_shadows().is_empty(),
+            "register_first={register_first} must record zero native shadows: {:?}",
+            t.vm.native_shadows()
+        );
+
+        let zero = t.vm.space.classes.zero_value(&PropKind::Struct(t.context));
+        let got = t
+            .call(
+                GET_CONTEXT,
+                None,
+                vec![zero, Value::Object(None), Value::Object(None), Value::Object(None)],
+            )
+            .unwrap()
+            .ret;
+        assert_eq!(got, Value::Object(Some(sentinel)));
+
+        let dup = route_get_behavior_context(&mut t.vm, override_body).unwrap_err();
+        assert!(
+            matches!(dup, VmError::Registration { .. }),
+            "duplicate route must fail with Registration, got {dup:?}"
+        );
+    }
+}

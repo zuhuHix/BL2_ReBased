@@ -882,6 +882,14 @@ fn run_combat(cooked: &Path, grading: Grading, ran: &mut [Option<Ran>], map: Opt
         // (each a logged UNVERIFIED harness input).
         ow_combat::links5_13_14::resolve_mind_tables(&mut world.vm)?;
         ow_combat::shield_stage::resolve_player_pawn_tables(&mut world.vm)?;
+        // Preload `WillowGame.ICoordinatedEffectTargetProxy` (logged UNVERIFIED harness input) so Link 14's load-free
+        // `WillowEffectCoordinator.PushEffect`/`PopEffect` proxy check has a proven negative on `WillowPlayerPawn`.
+        {
+            let (line, outcome) =
+                preload_class(&mut world.vm, ow_combat::l14_respawn_tail::COORDINATOR_TARGET_PROXY_INTERFACE);
+            world.vm.log.push(line);
+            outcome?;
+        }
         ow_combat::links5_13_14::enable_down_telemetry_no_op(&mut world.vm)?;
         // Lane IMPL-PLAYER-PAWN-FLAG: the player set-up's Pawn, deferred until #805's three natives, is on (UNVERIFIED;
         // it logs its own set-up line).

@@ -562,10 +562,28 @@ fn get_context(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     Ok(Value::Object(found.first().copied()))
 }
 
-/// Marker service noting [`register_get_behavior_context`] already ran on this VM, keeping repeated registration
-/// idempotent with zero native shadows.
-#[derive(Debug, Clone, Copy, Default)]
-struct GetContextBound;
+/// Single-owner router for `Engine.BehaviorBase.GetBehaviorContext` (mirroring `ow_combat::links34_tail::route_dialog_globals`),
+/// keeping [`register_get_behavior_context`] and `ow-mission`'s `bind_use` composable in either order with zero native
+/// shadows while leaving `ParityMode::Reference` untouched.
+#[derive(Default)]
+struct GetContextRoute {
+    override_fn: Option<ow_vm::api::NativeFn>,
+}
+
+fn get_context_dispatch(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    let override_fn = match c.vm.service::<GetContextRoute>() {
+        Some(svc) => svc
+            .try_borrow()
+            .map_err(|_| VmError::ServiceBorrowed("GetContextRoute"))?
+            .override_fn
+            .clone(),
+        None => None,
+    };
+    if let Some(f) = override_fn {
+        return f(c);
+    }
+    get_context(c)
+}
 
 /// Resolves `path` without masking real package load/corruption errors (matching `ow-combat/src/dialog_templates.rs`):
 /// - empty package root: `find_function_if_any(path)?`;
@@ -604,23 +622,59 @@ fn find_optional_function_if_any(vm: &mut Vm, path: &str) -> Result<Option<ow_ob
     }
 }
 
-/// Binds `Engine.BehaviorBase.GetBehaviorContext` in `ParityMode::Off` (keep-existing, idempotent with zero native
-/// shadows; no-op in `ParityMode::Reference`). Kept out of [`register`] so `ow-mission`'s `bind_use` keeps its own
-/// binding order when the director is placed.
-pub fn register_get_behavior_context(vm: &mut Vm) -> Result<(), VmError> {
-    if vm.parity != ow_core::ParityMode::Off || vm.service::<GetContextBound>().is_some() {
-        return Ok(());
+/// Makes [`get_context_dispatch`] the single owner of `Engine.BehaviorBase.GetBehaviorContext` when nothing else bound
+/// it: returns `Ok(true)` when owned (now or already), `Ok(false)` when not declared, not native, or bound by another
+/// owner.
+fn own_get_behavior_context(vm: &mut Vm) -> Result<bool, VmError> {
+    if vm.service::<GetContextRoute>().is_some() {
+        return Ok(true);
     }
     let Some(id) = find_optional_function_if_any(vm, GET_CONTEXT)? else {
-        return Ok(());
+        return Ok(false);
     };
-    if !vm.function(id).is_some_and(|d| d.is_native()) {
+    if !vm.function(id).is_some_and(|d| d.is_native()) || vm.is_bound(id) {
+        return Ok(false);
+    }
+    vm.register_native_for(id, Rc::new(get_context_dispatch))?;
+    vm.add_service(GetContextRoute::default())?;
+    Ok(true)
+}
+
+/// Binds `Engine.BehaviorBase.GetBehaviorContext` in `ParityMode::Off` via the single-owner [`GetContextRoute`]
+/// dispatcher (idempotent, zero native shadows; no-op in `ParityMode::Reference`). Kept out of [`register`] so
+/// `ow-mission`'s `bind_use` composes in either registration order via [`route_get_behavior_context`].
+pub fn register_get_behavior_context(vm: &mut Vm) -> Result<(), VmError> {
+    if vm.parity != ow_core::ParityMode::Off {
         return Ok(());
     }
-    if !vm.is_bound(id) {
-        vm.register_native_for(id, Rc::new(get_context))?;
+    let _ = own_get_behavior_context(vm)?;
+    Ok(())
+}
+
+/// Routes `Engine.BehaviorBase.GetBehaviorContext` to `body` through the single-owner [`GetContextRoute`] dispatcher
+/// (for `ow-mission`'s `bind_use` in `ParityMode::Off`), whether [`register_get_behavior_context`] ran before or after.
+/// Refuses with `VmError::Registration` if the native is undeclared, bound by another owner, or already routed.
+pub fn route_get_behavior_context(vm: &mut Vm, body: ow_vm::api::NativeFn) -> Result<(), VmError> {
+    if !own_get_behavior_context(vm)? {
+        return Err(VmError::Registration {
+            key: GET_CONTEXT.to_string(),
+            reason: "not declared, or bound by another owner",
+        });
     }
-    vm.add_service(GetContextBound)?;
+    let service = vm.service::<GetContextRoute>().ok_or_else(|| VmError::Registration {
+        key: GET_CONTEXT.to_string(),
+        reason: "GetContextRoute service missing",
+    })?;
+    let mut slot = service
+        .try_borrow_mut()
+        .map_err(|_| VmError::ServiceBorrowed("GetContextRoute"))?;
+    if slot.override_fn.is_some() {
+        return Err(VmError::Registration {
+            key: GET_CONTEXT.to_string(),
+            reason: "duplicate GetBehaviorContext route",
+        });
+    }
+    slot.override_fn = Some(body);
     Ok(())
 }
 
