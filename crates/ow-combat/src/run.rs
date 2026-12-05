@@ -954,27 +954,63 @@ fn latch_partial_commit_error(vm: &Vm, err: VmError) -> VmError {
     out
 }
 
+/// Latches `CombatState::partial_commit_stop` (first error wins, never panics) when a panic unwinds while a committed
+/// deferred behavior event (`d.7 == true`) is queued or in flight in `ParityMode::Off`.
+fn latch_partial_commit_on_unwind(
+    combat_state: &Option<Rc<RefCell<crate::hit::CombatState>>>,
+    parity: ParityMode,
+    what: &str,
+) {
+    if parity != ParityMode::Off {
+        return;
+    }
+    if let Some(cell) = combat_state
+        && let Ok(mut st) = cell.try_borrow_mut()
+        && st.partial_commit_stop.is_none()
+    {
+        st.partial_commit_stop = Some(VmError::Script {
+            function: "combat-run".to_string(),
+            message: format!("stopped after partial writes: {what}"),
+        });
+    }
+}
+
 /// Runs `f` as one raise. The outermost raise then drains the raises deferred meanwhile, in order (each of which may
 /// defer more), at most [`DEFERRED_BUDGET`] of them; an inner raise leaves them to it. A failed outermost raise drops
 /// what it deferred: nothing runs after its error.
 fn as_raise(vm: &mut Vm, f: impl FnOnce(&mut Vm) -> Result<(), VmError>) -> Result<(), VmError> {
     struct RaiseGuard {
         service: Rc<RefCell<Providers>>,
+        combat_state: Option<Rc<RefCell<crate::hit::CombatState>>>,
+        parity: ParityMode,
         depth: u32,
         deferred_len: usize,
         disarmed: bool,
     }
     impl Drop for RaiseGuard {
         fn drop(&mut self) {
-            if !self.disarmed
-                && let Ok(mut s) = self.service.try_borrow_mut()
-            {
-                if self.depth == 1 {
-                    s.deferred.clear();
-                } else {
-                    s.deferred.truncate(self.deferred_len);
+            if !self.disarmed {
+                let mut dropped_committed = false;
+                if let Ok(mut s) = self.service.try_borrow_mut() {
+                    if self.depth == 1 {
+                        dropped_committed = s.deferred.iter().any(|d| d.7);
+                        s.deferred.clear();
+                    } else {
+                        dropped_committed = s
+                            .deferred
+                            .get(self.deferred_len..)
+                            .is_some_and(|slice| slice.iter().any(|d| d.7));
+                        s.deferred.truncate(self.deferred_len);
+                    }
+                    s.depth = s.depth.saturating_sub(1);
                 }
-                s.depth = s.depth.saturating_sub(1);
+                if dropped_committed {
+                    latch_partial_commit_on_unwind(
+                        &self.combat_state,
+                        self.parity,
+                        "panic unwound while a committed deferred behavior event was queued",
+                    );
+                }
             }
         }
     }
@@ -989,6 +1025,8 @@ fn as_raise(vm: &mut Vm, f: impl FnOnce(&mut Vm) -> Result<(), VmError>) -> Resu
     };
     let mut guard = RaiseGuard {
         service: Rc::clone(&service),
+        combat_state: vm.service::<crate::hit::CombatState>(),
+        parity: vm.parity,
         depth,
         deferred_len,
         disarmed: false,
@@ -1028,6 +1066,23 @@ fn as_raise(vm: &mut Vm, f: impl FnOnce(&mut Vm) -> Result<(), VmError>) -> Resu
 /// events deferred ahead of it. No provider runs at the outermost drain, so a drained event that would be deferred
 /// again names a provider held outside every raise: an error at once.
 fn drain(vm: &mut Vm, service: &Rc<RefCell<Providers>>) -> Result<(), VmError> {
+    struct InFlightCommitGuard {
+        combat_state: Option<Rc<RefCell<crate::hit::CombatState>>>,
+        parity: ParityMode,
+        disarmed: bool,
+    }
+    impl Drop for InFlightCommitGuard {
+        fn drop(&mut self) {
+            if !self.disarmed {
+                latch_partial_commit_on_unwind(
+                    &self.combat_state,
+                    self.parity,
+                    "panic unwound during committed deferred behavior event delivery",
+                );
+            }
+        }
+    }
+
     for _ in 0..DEFERRED_BUDGET {
         let next = {
             let mut s = borrow(service)?;
@@ -1041,6 +1096,15 @@ fn drain(vm: &mut Vm, service: &Rc<RefCell<Providers>>) -> Result<(), VmError> {
         let Some(((pawn, which, name, outputs, skip_missing, _, payload, latch_partial_commit), rest)) = next else {
             return Ok(());
         };
+        let mut in_flight = InFlightCommitGuard {
+            combat_state: if latch_partial_commit {
+                vm.service::<crate::hit::CombatState>()
+            } else {
+                None
+            },
+            parity: vm.parity,
+            disarmed: !latch_partial_commit,
+        };
         let wrap_err = |vm: &Vm, e: VmError| {
             if latch_partial_commit {
                 latch_partial_commit_error(vm, e)
@@ -1051,13 +1115,29 @@ fn drain(vm: &mut Vm, service: &Rc<RefCell<Providers>>) -> Result<(), VmError> {
         let death = if which == Which::Death {
             match object(vm, pawn, "MyDeathDef") {
                 Ok(d) => d,
-                Err(e) => return Err(wrap_err(vm, e)),
+                Err(e) => {
+                    in_flight.disarmed = true;
+                    return Err(wrap_err(vm, e));
+                }
             }
         } else {
             None
         };
-        let run_one = if skip_missing && !has_class_provider(vm, pawn).map_err(|e| wrap_err(vm, e))? {
-            Ok(false)
+        let run_one = if skip_missing {
+            match has_class_provider(vm, pawn) {
+                Ok(false) => Ok(false),
+                Ok(true) => fire_or_defer(
+                    vm,
+                    pawn,
+                    which,
+                    death,
+                    &name,
+                    &outputs,
+                    &payload,
+                    latch_partial_commit,
+                ),
+                Err(e) => Err(e),
+            }
         } else {
             fire_or_defer(
                 vm,
@@ -1072,10 +1152,20 @@ fn drain(vm: &mut Vm, service: &Rc<RefCell<Providers>>) -> Result<(), VmError> {
         };
         let deferred_again = match run_one {
             Ok(v) => v,
-            Err(e) => return Err(wrap_err(vm, e)),
+            Err(e) => {
+                in_flight.disarmed = true;
+                return Err(wrap_err(vm, e));
+            }
         };
-        let mut s = borrow(service)?;
+        let mut s = match borrow(service) {
+            Ok(s) => s,
+            Err(e) => {
+                in_flight.disarmed = true;
+                return Err(wrap_err(vm, e));
+            }
+        };
         if deferred_again {
+            in_flight.disarmed = true;
             let which = match which {
                 Which::Class => "class",
                 Which::Death => "death",
@@ -1085,6 +1175,7 @@ fn drain(vm: &mut Vm, service: &Rc<RefCell<Providers>>) -> Result<(), VmError> {
             ));
             return Err(wrap_err(vm, err));
         }
+        in_flight.disarmed = true;
         // What this event deferred (pushed after the `rest` already waiting) runs next.
         let own = s.deferred.split_off(rest);
         s.deferred.splice(0..0, own);

@@ -343,6 +343,8 @@ struct Reentry {
     lending: Rc<std::cell::Cell<bool>>,
     /// When set alongside `lending`, only `Which::Class` lends; `Which::Death` stays non-lending (mixed lending).
     lending_class_only: Rc<std::cell::Cell<bool>>,
+    /// When set, the `Fail` event panics instead of returning `NotYet` (for panic-unwind tests).
+    panic_on_fail: Rc<std::cell::Cell<bool>>,
     _dir: Dir,
 }
 
@@ -514,6 +516,8 @@ fn reentry_vm_in(mode: ParityMode) -> Reentry {
     let lending_flag = Rc::clone(&lending);
     let lending_class_only = Rc::new(std::cell::Cell::new(false));
     let lending_class_only_flag = Rc::clone(&lending_class_only);
+    let panic_on_fail = Rc::new(std::cell::Cell::new(false));
+    let panic_on_fail_flag = Rc::clone(&panic_on_fail);
     let handler = Handler::run(move |vm: &mut Vm, p: &mut Provider, id: BehaviorId, event: &str| {
         // A script behavior of the run lends its provider via `lent` (`run_script_behavior`); the toy handler uses
         // `marked` by default to keep exercising the deferral tripwire, or `lent` when `lending` is set.
@@ -560,6 +564,9 @@ fn reentry_vm_in(mode: ParityMode) -> Reentry {
             "Down" => raise_at(vm, p, death, "Custom", true)?,
             "Loop" => raise_at(vm, p, death, "Loop", false)?,
             "Fail" => {
+                if panic_on_fail_flag.get() {
+                    panic!("boom in flight");
+                }
                 return Err(BehaviorError::Vm(
                     NotYet::not_read("inner reentrant stop", "test").into(),
                 ));
@@ -580,6 +587,7 @@ fn reentry_vm_in(mode: ParityMode) -> Reentry {
         unmarked,
         lending,
         lending_class_only,
+        panic_on_fail,
         _dir: Dir(dir),
     }
 }
@@ -1374,6 +1382,111 @@ fn inner_failed_as_raise_dropping_committed_deferred_event_latches_partial_commi
             );
         } else {
             assert!(latched.is_none(), "Reference must never latch partial_commit_stop: {latched:?}");
+        }
+    }
+}
+
+/// PR #826 merge review (panic-unwind cleanup):
+/// (a) A caught panic inside `as_raise` while a committed deferred event (`d.7 == true`) is queued in `s.deferred`
+///     (both at `depth == 1` and `depth > 1`) latches `CombatState::partial_commit_stop` in `Off`, preserves any
+///     earlier latched error (first error wins), leaves `Reference` unlatched, and propagates the original panic.
+/// (b) A caught panic inside the committed deferred event itself while in flight in `drain` (after `s.deferred.remove(0)`
+///     emptied the queue) latches `CombatState::partial_commit_stop` in `Off`, preserves any earlier latched error,
+///     leaves `Reference` unlatched, and propagates the original panic.
+#[test]
+fn panic_unwind_with_queued_or_in_flight_committed_deferred_event_latches_partial_commit_stop() {
+    for mode in [ParityMode::Off, ParityMode::Reference] {
+        // (a1) Outer panic (`depth == 1`) while a committed event is queued in `s.deferred`.
+        {
+            let mut r = reentry_vm_in(mode);
+            let pawn = r.pawn;
+            let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = as_raise(&mut r.vm, |vm| {
+                    defer(
+                        vm,
+                        (pawn, Which::Death, "OnDeathGib".into(), DetMap::new(), false, Mark::NotHeld, Vec::new(), true),
+                    )?;
+                    panic!("boom queued outer");
+                });
+            }));
+            let payload = caught.expect_err("original panic must propagate");
+            assert_eq!(payload.downcast_ref::<&str>(), Some(&"boom queued outer"));
+            let service = providers(&r.vm).unwrap();
+            assert_eq!(service.borrow().depth, 0);
+            assert!(service.borrow().deferred.is_empty());
+            let latched = with_state(&r.vm, |s| s.partial_commit_stop.clone()).unwrap();
+            if mode == ParityMode::Off {
+                assert!(latched.is_some(), "Off must latch partial_commit_stop on outer panic unwind");
+            } else {
+                assert!(latched.is_none(), "Reference must never latch on panic unwind: {latched:?}");
+            }
+        }
+
+        // (a2) Inner panic (`depth == 2`) truncating a committed event, AND first-error-wins when already latched.
+        {
+            let mut r = reentry_vm_in(mode);
+            let pawn = r.pawn;
+            let earlier = VmError::Script {
+                function: "earlier".into(),
+                message: "first error wins".into(),
+            };
+            if mode == ParityMode::Off {
+                with_state(&r.vm, |s| s.partial_commit_stop = Some(earlier.clone())).unwrap();
+            }
+            let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = as_raise(&mut r.vm, |vm| {
+                    defer(
+                        vm,
+                        (pawn, Which::Class, "Outer".into(), DetMap::new(), false, Mark::NotHeld, Vec::new(), false),
+                    )?;
+                    let _ = as_raise(vm, |vm| {
+                        defer(
+                            vm,
+                            (pawn, Which::Death, "OnDeathGib".into(), DetMap::new(), false, Mark::NotHeld, Vec::new(), true),
+                        )?;
+                        panic!("boom queued inner");
+                    });
+                    Ok(())
+                });
+            }));
+            let payload = caught.expect_err("inner panic must propagate");
+            assert_eq!(payload.downcast_ref::<&str>(), Some(&"boom queued inner"));
+            let latched = with_state(&r.vm, |s| s.partial_commit_stop.clone()).unwrap();
+            if mode == ParityMode::Off {
+                assert_eq!(latched, Some(earlier), "earlier partial_commit_stop must win over unwind latch");
+            } else {
+                assert!(latched.is_none(), "Reference must never latch: {latched:?}");
+            }
+        }
+
+        // (b) Panic inside the committed deferred event while in flight in `drain` (after `s.deferred.remove(0)`).
+        {
+            let mut r = reentry_vm_in(mode);
+            r.panic_on_fail.set(true);
+            let pawn = r.pawn;
+            let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = as_raise(&mut r.vm, |vm| {
+                    defer(
+                        vm,
+                        (pawn, Which::Death, "Fail".into(), DetMap::new(), false, Mark::NotHeld, Vec::new(), true),
+                    )?;
+                    Ok(())
+                });
+            }));
+            let payload = caught.expect_err("in-flight drain panic must propagate");
+            assert_eq!(payload.downcast_ref::<&str>(), Some(&"boom in flight"));
+            let service = providers(&r.vm).unwrap();
+            assert_eq!(service.borrow().depth, 0);
+            assert!(service.borrow().deferred.is_empty());
+            let latched = with_state(&r.vm, |s| s.partial_commit_stop.clone()).unwrap();
+            if mode == ParityMode::Off {
+                assert!(
+                    matches!(latched, Some(VmError::Script { ref message, .. }) if message.contains("committed deferred behavior event delivery")),
+                    "Off must latch partial_commit_stop on in-flight drain panic: {latched:?}"
+                );
+            } else {
+                assert!(latched.is_none(), "Reference must never latch on in-flight drain panic: {latched:?}");
+            }
         }
     }
 }
