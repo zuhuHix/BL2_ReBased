@@ -3033,10 +3033,11 @@ fn the_attach_check_plans_the_passed_owner_s_event() {
     assert_eq!(counts(&x), before, "nothing written, made, loaded, interned or drawn");
 }
 
-/// Test 19 and `NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md` §1.1–1.2: no tree is None; an empty tick list or a
-/// tree whose `AnimTickArray[0]` is not `Animations` runs the `GetNodes` pre-order gather walk over `Children[*].Anim`
-/// (with cycle protection); names match whole (`Name_1` is not `Name_2`); a None name finds no control; a looping
-/// control chain is a script error.
+/// Test 19 and `NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md` §5.3: no tree is None; fast path scans
+/// `SkelComponent.AnimTickArray` when `SkelComponent != None && SkelComponent.Animations == Animations &&
+/// !AnimTickArray.is_empty()` (even when `AnimTickArray[0]` is not the root); otherwise runs the `GetNodes` pre-order
+/// gather walk over `Children[*].Anim` (with cycle protection); names match whole (`Name_1` is not `Name_2`); a None
+/// name finds no control; a looping control chain is a script error.
 #[test]
 fn the_lookups_follow_the_scoped_binding() {
     let (mut x, _dir) = owner_fx(OwnerShape::Good);
@@ -3046,7 +3047,7 @@ fn the_lookups_follow_the_scoped_binding() {
     x.set(aim, "NodeName", Value::Name(one));
     assert_eq!(find_anim_node(&x.vm, comp, one).unwrap(), None, "no tree");
     assert_eq!(find_skel_control(&x.vm, comp, one).unwrap(), None, "no tree");
-    // Un-instanced tree (`AnimTickArray` empty): falls back to `GetNodes` gather from `Animations`.
+    // Un-instanced tree (`SkelComponent` None, `AnimTickArray` empty): falls back to `GetNodes` gather from `Animations`.
     x.set(comp, "Animations", Value::Object(Some(t.root)));
     assert_eq!(find_anim_node(&x.vm, comp, one).unwrap(), Some(aim), "GetNodes finds template node");
     x.set(comp, "Animations", Value::Object(None));
@@ -3058,12 +3059,19 @@ fn the_lookups_follow_the_scoped_binding() {
     let ticks = x.get(comp, "AnimTickArray");
     x.set(comp, "AnimTickArray", Value::array(Vec::new()));
     assert_eq!(find_anim_node(&x.vm, comp, one).unwrap(), Some(aim_copy), "GetNodes on empty AnimTickArray");
-    // Mismatched `AnimTickArray[0]` (not `Animations`): falls back to `GetNodes` instead of trusting stale list.
+    // Non-root first entry in `AnimTickArray` with matching `SkelComponent.Animations == root`: takes the fast path!
+    let a_name = x.vm.space.names.intern("ToyFirstEntry");
+    x.set(t.a, "NodeName", Value::Name(a_name));
     x.set(comp, "AnimTickArray", Fx::objects(&[t.a]));
-    assert_eq!(find_anim_node(&x.vm, comp, one).unwrap(), Some(aim_copy), "GetNodes on mismatched AnimTickArray[0]");
+    assert_eq!(find_anim_node(&x.vm, comp, a_name).unwrap(), Some(t.a), "fast path scans non-root AnimTickArray[0]");
+    assert_eq!(find_anim_node(&x.vm, comp, one).unwrap(), None, "fast path does not fall back when SkelComponent matches");
+    // Clearing `root.SkelComponent` disables the fast path and falls back to `GetNodes`.
+    let root = object_of(&x.get(comp, "Animations")).unwrap();
+    x.set(root, "SkelComponent", Value::Object(None));
+    assert_eq!(find_anim_node(&x.vm, comp, one).unwrap(), Some(aim_copy), "GetNodes when SkelComponent is None");
+    x.set(root, "SkelComponent", Value::Object(Some(comp)));
     x.set(comp, "AnimTickArray", ticks);
     assert_eq!(find_skel_control(&x.vm, comp, NameId::NONE).unwrap(), None);
-    let root = object_of(&x.get(comp, "Animations")).unwrap();
     let k2 = Fx::list(&x.get(comp, "SkelControlTickArray")).into_iter().flatten().find(|&k| x.name_of(k) == x.name_of(t.k2));
     let lists = x.get(root, "SkelControlLists");
     let head = object_of(&field(&x.vm, &lists.elements().unwrap()[0], "ControlHead", "t").unwrap()).unwrap();
@@ -3176,21 +3184,27 @@ fn a_component_with_a_parent_animation_component_is_not_initialised() {
     attach_check(&x.vm, template, Some(over)).unwrap();
 }
 
-/// `NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md` §1.1–1.2: native `FindAnimNode` and `FindSkelControl` have no
-/// `Outer` or copy-membership filter — they walk `AnimTickArray` (when `AnimTickArray[0] == Animations`) or gather
-/// `Animations` via `GetNodes`, and walk `Animations.SkelControlLists` directly, including shared templates and trees
-/// copied on another component; `GetNodes` also handles cycles without looping forever.
+/// `NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md` §5.3: native `FindAnimNode` and `FindSkelControl` have no
+/// `Outer` or copy-membership filter — they walk `SkelComponent.AnimTickArray` when `SkelComponent != None &&
+/// SkelComponent.Animations == Animations && !AnimTickArray.is_empty()` or gather `Animations` via `GetNodes`, and
+/// walk `Animations.SkelControlLists` directly, including shared templates and trees copied on another component;
+/// `GetNodes` also handles cycles without looping forever.
 #[test]
 fn the_lookups_walk_shared_and_foreign_trees_without_outer_filter() {
     let (mut x, _dir) = owner_fx(OwnerShape::Good);
     let (t, aim, comp) = player_tree(&mut x);
     let grip = x.vm.space.names.intern("LeftHandGrip");
     let aim_name = x.vm.space.names.intern("AimOffset");
-    // The shared template as the component's tree: both lookups work without `record_copy`.
+    // The shared template as the component's tree: `t.root.SkelComponent` is None, so `FindAnimNode` runs `GetNodes`
+    // even when `other.AnimTickArray` is non-empty; setting `t.root.SkelComponent = Some(other)` enables the fast path
+    // (even with a non-root first entry in `AnimTickArray`).
     let other = x.component();
     x.set(other, "Animations", Value::Object(Some(t.root)));
-    x.set(other, "AnimTickArray", Fx::objects(&[t.root, t.a]));
-    assert_eq!(find_anim_node(&x.vm, other, aim_name).unwrap(), None, "fast path scans AnimTickArray when [0] == Animations");
+    x.set(other, "AnimTickArray", Fx::objects(&[t.a]));
+    assert_eq!(find_anim_node(&x.vm, other, aim_name).unwrap(), Some(aim), "SkelComponent == None runs GetNodes gather");
+    x.set(t.root, "SkelComponent", Value::Object(Some(other)));
+    assert_eq!(find_anim_node(&x.vm, other, aim_name).unwrap(), None, "fast path scans non-root AnimTickArray when SkelComponent.Animations == root");
+    x.set(t.root, "SkelComponent", Value::Object(None));
     x.set(other, "AnimTickArray", Value::array(Vec::new()));
     assert_eq!(find_anim_node(&x.vm, other, aim_name).unwrap(), Some(aim), "gather path finds AimOffset on shared template");
     assert_eq!(find_skel_control(&x.vm, other, grip).unwrap(), Some(t.k1), "FindSkelControl walks shared template directly");
@@ -3336,9 +3350,11 @@ fn first_head(x: &Fx, root: ObjRef) -> ObjRef {
     object_of(&field(&x.vm, &lists.elements().unwrap()[0], "ControlHead", "t").unwrap()).unwrap()
 }
 
-/// `NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md` §1.1–1.2: native `FindAnimNode` trusts `AnimTickArray` whenever
-/// `AnimTickArray[0] == Animations`, and `FindSkelControl` walks `SkelControlLists` / `NextControl` directly with no
-/// copy-membership check (so any node in `AnimTickArray` or control reachable via `NextControl`/`ControlHead` is found).
+/// `NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md` §5.3: native `FindAnimNode` trusts `SkelComponent.AnimTickArray`
+/// whenever `SkelComponent != None && SkelComponent.Animations == Animations && !AnimTickArray.is_empty()` (even when
+/// `AnimTickArray[0]` is not `Animations`), and `FindSkelControl` walks `SkelControlLists` / `NextControl` directly
+/// with no copy-membership check (so any node in `AnimTickArray` or control reachable via `NextControl`/`ControlHead`
+/// is found).
 #[test]
 fn the_lookups_follow_direct_tick_and_control_links() {
     let (mut x, _dir) = owner_fx(OwnerShape::Good);
@@ -3349,12 +3365,15 @@ fn the_lookups_follow_direct_tick_and_control_links() {
     let stale_aim = copy_of(&x, comp, aim);
     let stale_grip = first_head(&x, first);
     assert_eq!(find_skel_control(&x.vm, comp, grip).unwrap(), Some(stale_grip), "the first copy answers");
-    // A second copy on the same, now initialised, component.
+    // A second copy on the same, now initialised, component (bAnimTreeInitialised skipped build_tick_list, so set
+    // SkelComponent = Some(comp) to bind the fast path).
     let second = instance(&mut x.vm, comp, t.root).unwrap();
     assert_ne!(second, first);
     assert_eq!(x.outer(stale_aim), Some(comp), "the stale node shares the outer");
-    x.set(comp, "AnimTickArray", Fx::objects(&[second, stale_aim]));
-    assert_eq!(find_anim_node(&x.vm, comp, name).unwrap(), Some(stale_aim), "fast path scans AnimTickArray directly");
+    x.set(second, "SkelComponent", Value::Object(Some(comp)));
+    // Non-root first entry (`[stale_aim]`) still takes the fast path when SkelComponent.Animations == second.
+    x.set(comp, "AnimTickArray", Fx::objects(&[stale_aim]));
+    assert_eq!(find_anim_node(&x.vm, comp, name).unwrap(), Some(stale_aim), "fast path scans non-root AnimTickArray directly");
     x.set(comp, "AnimTickArray", Fx::objects(&[second]));
     assert_eq!(find_anim_node(&x.vm, comp, name).unwrap(), None, "the current copy alone");
     // A control reached through NextControl: found directly without Outer/copy filtering.

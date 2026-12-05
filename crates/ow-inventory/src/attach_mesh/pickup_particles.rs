@@ -274,18 +274,41 @@ fn preflight(vm: &mut Vm, pickup: ObjRef) -> Result<Plan, VmError> {
             )
             .into());
         }
+        // `apply` forgets `comp` from `SceneLayer` after writing; check the service is not borrowed first.
+        ow_world::actors::record_ready(vm)?;
         schemas(vm, comp, &[("bAttached", Want::Bool), ("Owner", Want::Object)], WHAT)?;
         let mut comps = match required(vm, pickup, "Components", WHAT)? {
             Value::Array(a) => a.as_ref().clone(),
             other => return Err(bad(WHAT, format!("Components holds {}, not an array", other.kind_name()))),
         };
         comps.retain(|v| *v != Value::Object(Some(comp)));
-        let writes = vec![
-            (pickup, "Components", Value::array(comps)),
+        let mut writes = vec![(pickup, "Components", Value::array(comps))];
+        // If `comp.Owner` points at another actor (`other != pickup`), remove `comp` from `other.Components` as well
+        // so `comp` is never left dangling after `comp.Owner` is cleared.
+        if let Some(other) = object_of(&required(vm, comp, "Owner", WHAT)?, WHAT)?
+            && other != pickup
+        {
+            if unloaded(vm, other)? || vm.defs.is_failed(&vm.space, other) {
+                return Err(NotYet::layer_absent(
+                    "WillowPickup.DestroyPickupParticles: PickupParticleComponent.Owner is not loaded (a load is a write)",
+                    DEFS_LAYER,
+                    RECORD_PARTICLES,
+                )
+                .into());
+            }
+            schemas(vm, other, &[("Components", Want::Array)], WHAT)?;
+            let mut other_comps = match required(vm, other, "Components", WHAT)? {
+                Value::Array(a) => a.as_ref().clone(),
+                other_val => return Err(bad(WHAT, format!("Owner.Components holds {}, not an array", other_val.kind_name()))),
+            };
+            other_comps.retain(|v| *v != Value::Object(Some(comp)));
+            writes.push((other, "Components", Value::array(other_comps)));
+        }
+        writes.extend([
             (comp, "bAttached", Value::Bool(false)),
             (comp, "Owner", Value::Object(None)),
             (pickup, "PickupParticleComponent", Value::Object(None)),
-        ];
+        ]);
         for (o, name, v) in &writes {
             super::fits(vm, *o, name, v, WHAT)?;
             required(vm, *o, name, WHAT)?;
@@ -359,8 +382,22 @@ fn preflight(vm: &mut Vm, pickup: ObjRef) -> Result<Plan, VmError> {
                     // null; refuse as `LayerAbsent("ow-defs")` when the DLC package is installed but not preloaded.
                     let anemone_path = ow_core::ObjectPath::parse(ANEMONE_ITEM_SET)
                         .map_err(|e| bad(WHAT, format!("invalid Anemone item-set path: {e}")))?;
+                    if let Some(err) = vm.defs.failed_error_at(&vm.space, &anemone_path) {
+                        return Err(err.into());
+                    }
                     if let Some(anemone) = vm.defs.find_loaded(&vm.space, &anemone_path) {
                         schemas(vm, anemone, &[("RainbowRarityLocatorStickOverride", Want::Object)], WHAT)?;
+                        let cls = vm.space.heap.get(anemone)?.class;
+                        let prop = vm.space.prop(cls, "RainbowRarityLocatorStickOverride").ok_or_else(|| {
+                            bad(WHAT, "ItemSetDef_Anemone declares no RainbowRarityLocatorStickOverride")
+                        })?;
+                        if vm.defs.is_skipped(&vm.space, anemone, prop) {
+                            return Err(NotYet::not_read(
+                                "WillowPickup.SpawnPickupParticles: ItemSetDef_Anemone.RainbowRarityLocatorStickOverride was skipped during decode",
+                                RECORD_PARTICLES,
+                            )
+                            .into());
+                        }
                         if let Some(override_tpl) =
                             object_of(&required(vm, anemone, "RainbowRarityLocatorStickOverride", WHAT)?, WHAT)?
                         {

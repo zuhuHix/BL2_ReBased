@@ -266,6 +266,19 @@ fn component_checks(vm: &mut Vm, pickup: ObjRef, c: ObjRef) -> Result<WithCompon
                 if unloaded(vm, definition)? {
                     return Err(NotYet::layer_absent(UNLOADED_DEFINITION, DEFS_LAYER, RECORD_RB).into());
                 }
+                schemas(vm, definition, &[("PhysicsAsset", Want::Object)], WHAT)?;
+                let def_cls = vm.space.heap.get(definition)?.class;
+                let prop = vm
+                    .space
+                    .prop(def_cls, "PhysicsAsset")
+                    .ok_or_else(|| bad(WHAT, "InventoryDefinition declares no PhysicsAsset"))?;
+                if vm.defs.is_skipped(&vm.space, definition, prop) {
+                    return Err(NotYet::not_read(
+                        "WillowPickup.InitializePickupForRBPhysics: InventoryDefinition.PhysicsAsset was skipped during decode",
+                        RECORD_RB,
+                    )
+                    .into());
+                }
                 object_of(&required(vm, definition, "PhysicsAsset", WHAT)?, WHAT)?
             } else {
                 None

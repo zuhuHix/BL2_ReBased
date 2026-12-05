@@ -9,13 +9,14 @@
 //!
 //! - **The component's own tree:** `Animations` is set, its class derives from `Engine.AnimTree`, and its heap outer is
 //!   the component (the copy's outer, #561).
-//! - **Animation node by name:** None when `Animations` is None. With a non-empty `AnimTickArray` whose first entry
-//!   is `Animations`, scans `AnimTickArray` in order for the first node whose `NodeName` equals the name (whole name).
-//!   Otherwise falls back to the cycle-guarded `GetNodes` pre-order walk over `Children[*].Anim` from `Animations`
-//!   (`NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md` §1.1; UNVERIFIED).
+//! - **Animation node by name:** None when `Animations` is None. Fast path scans `SkelComponent.AnimTickArray` in
+//!   order when `SkelComponent != None && SkelComponent.Animations == Animations && !AnimTickArray.is_empty()` for the
+//!   first node whose `NodeName` equals the name (whole name). Otherwise falls back to the cycle-guarded `GetNodes`
+//!   pre-order walk over `Children[*].Anim` from `Animations` (`NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md`
+//!   §5.3; UNVERIFIED).
 //! - **Skeletal control by name:** None at once for a None name; None when there is no tree or the tree is not an
 //!   `AnimTree`. Otherwise walks `SkelControlLists` in array order, each list's `ControlHead`, then the `NextControl`
-//!   chain directly with no `Outer`/copy filter (`NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md` §1.2; UNVERIFIED);
+//!   chain directly with no `Outer`/copy filter (`NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md` §5.3; UNVERIFIED);
 //!   the first control whose `ControlName` equals the name (a whole name). A chain that loops is a `VmError::Script`.
 //! - An unloaded or failed handle met on the way is #543's refusal ([`crate::world::anim_node_lookup::refusal`]),
 //!   raised with nothing loaded. Nothing is written.
@@ -168,22 +169,34 @@ fn gather_anim_nodes(vm: &Vm, root: ObjRef) -> Result<Vec<ObjRef>, VmError> {
 }
 
 /// `FindAnimNode(name)` on `component` (`NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md` §5.3; UNVERIFIED in game):
-/// fast path scans `AnimTickArray` when non-empty and `AnimTickArray[0] == Animations`; otherwise runs the pre-order
-/// cycle-guarded `GetNodes` walk over `Animations` (`Children[*].Anim`). No `Outer` or copy-membership filter.
+/// fast path scans `SkelComponent.AnimTickArray` when `SkelComponent != None && SkelComponent.Animations == Animations
+/// && !AnimTickArray.is_empty()`; otherwise runs the pre-order cycle-guarded `GetNodes` walk over `Animations`
+/// (`Children[*].Anim`). No `Outer` or copy-membership filter.
 pub fn find_anim_node(vm: &Vm, component: ObjRef, name: NameId) -> Result<Option<ObjRef>, VmError> {
     let Some(root) = tree_of(vm, component)? else {
         return Ok(None);
     };
-    let ticks = elements(&read(vm, component, "AnimTickArray")?, "AnimTickArray")?;
-    if ticks.first().and_then(object_of) == Some(root) {
-        for t in &ticks {
-            let Some(node) = object_of(t) else { continue };
-            let node = readable(vm, node)?;
-            if name_in(vm, node, "NodeName")? == name {
-                return Ok(Some(node));
+    let root_cls = vm.space.heap.get(root)?.class;
+    let fast_owner = if vm.space.prop(root_cls, "SkelComponent").is_some() {
+        object_of(&read(vm, root, "SkelComponent")?)
+    } else {
+        Some(component)
+    };
+    if let Some(skel) = fast_owner {
+        let skel = if skel == component { skel } else { readable(vm, skel)? };
+        if tree_of(vm, skel)? == Some(root) {
+            let ticks = elements(&read(vm, skel, "AnimTickArray")?, "AnimTickArray")?;
+            if !ticks.is_empty() {
+                for t in &ticks {
+                    let Some(node) = object_of(t) else { continue };
+                    let node = readable(vm, node)?;
+                    if name_in(vm, node, "NodeName")? == name {
+                        return Ok(Some(node));
+                    }
+                }
+                return Ok(None);
             }
         }
-        return Ok(None);
     }
     for node in gather_anim_nodes(vm, root)? {
         if name_in(vm, node, "NodeName")? == name {

@@ -148,6 +148,20 @@ pub fn set_force_ref_pose(vm: &mut Vm, component: ObjRef, value: bool) -> Result
 /// populated. Write-free preflight before any write.
 pub fn hide_bone_by_name(vm: &mut Vm, component: ObjRef, bone: NameId, phys_body_option: u8) -> Result<(), VmError> {
     const WHAT: &str = "SkeletalMeshComponent.HideBoneByName";
+    let cx = vm.space.heap.get(component)?;
+    let short = vm
+        .space
+        .classes
+        .get_layout(cx.class)
+        .is_some_and(|l| cx.slots.len() < l.slot_count() as usize);
+    if vm.defs.is_unloaded(&vm.space, component) || vm.defs.is_failed(&vm.space, component) || short {
+        return Err(NotYet::layer_absent(
+            "SkeletalMeshComponent.HideBoneByName: component is not loaded (a load is a write)",
+            DEFS_LAYER,
+            RECORD,
+        )
+        .into());
+    }
     schemas(vm, component, &[(SKELETAL_MESH, Want::Object)], WHAT)?;
     if bone == NameId::NONE {
         return Ok(());
@@ -224,42 +238,62 @@ pub fn hide_bone_by_name(vm: &mut Vm, component: ObjRef, bone: NameId, phys_body
     fits(vm, component, "BoneVisibilityStates", &vis_val, WHAT)?;
 
     // Optional `SpaceBases[bone_idx]` scale zeroing when `SpaceBases` is declared and populated at `bone_idx`.
-    let space_bases_val = if let Some(sb_p) = vm.space.prop(comp_class, "SpaceBases")
-        && vm
-            .space
-            .classes
-            .decl(sb_p)
-            .is_some_and(|d| d.array_dim == 1 && matches!(d.kind, ow_object::layout::PropKind::Array(_)))
-    {
+    let space_bases_val = if let Some(sb_p) = vm.space.prop(comp_class, "SpaceBases") {
+        let Some(sb_decl) = vm.space.classes.decl(sb_p) else {
+            return Err(bad(WHAT, "SpaceBases has no property declaration"));
+        };
+        if sb_decl.array_dim != 1 || !matches!(sb_decl.kind, ow_object::layout::PropKind::Array(_)) {
+            return Err(bad(
+                WHAT,
+                format!(
+                    "SpaceBases is declared as ({:?}, dim {}), expected a scalar dynamic array",
+                    sb_decl.kind, sb_decl.array_dim
+                ),
+            ));
+        }
         let sb = required(vm, component, "SpaceBases", WHAT)?;
-        if let Some(elems) = sb.elements()
-            && bone_idx < elems.len()
-            && let Value::Struct(atom) = &elems[bone_idx]
-            && let Some(layout) = vm.space.classes.struct_layout(atom.ty)
-        {
-            let mut updated_atom = None;
-            if let Some((fi, d)) = vm.space.names.find("Scale").and_then(|id| layout.field(id))
-                && d.array_dim == 1
-                && matches!(d.kind, ow_object::layout::PropKind::Float)
-            {
-                let mut fields = atom.fields.clone();
-                if let Some(slot) = fields.get_mut(fi as usize) {
-                    *slot = Value::Float(0.0);
-                    updated_atom = Some(Value::Struct(Rc::new(ow_object::value::StructValue {
-                        ty: atom.ty,
-                        fields,
-                    })));
-                }
+        let elems = sb
+            .elements()
+            .ok_or_else(|| bad(WHAT, format!("SpaceBases holds {}, not an array", sb.kind_name())))?;
+        if bone_idx < elems.len() {
+            let Value::Struct(atom) = &elems[bone_idx] else {
+                return Err(bad(
+                    WHAT,
+                    format!(
+                        "SpaceBases[{bone_idx}] holds {}, not a BoneAtom struct",
+                        elems[bone_idx].kind_name()
+                    ),
+                ));
+            };
+            let Some(layout) = vm.space.classes.struct_layout(atom.ty) else {
+                return Err(bad(WHAT, "SpaceBases element struct has no layout"));
+            };
+            let Some((fi, d)) = vm.space.names.find("Scale").and_then(|id| layout.field(id)) else {
+                return Err(bad(WHAT, "SpaceBases BoneAtom struct declares no Scale field"));
+            };
+            if d.array_dim != 1 || !matches!(d.kind, ow_object::layout::PropKind::Float) {
+                return Err(bad(
+                    WHAT,
+                    format!(
+                        "SpaceBases BoneAtom.Scale is declared as ({:?}, dim {}), expected a scalar float",
+                        d.kind, d.array_dim
+                    ),
+                ));
             }
-            if let Some(new_atom) = updated_atom {
-                let mut new_elems = elems.to_vec();
-                new_elems[bone_idx] = new_atom;
-                let v = Value::array(new_elems);
-                fits(vm, component, "SpaceBases", &v, WHAT)?;
-                Some(v)
-            } else {
-                None
-            }
+            let mut fields = atom.fields.clone();
+            let Some(slot) = fields.get_mut(fi as usize) else {
+                return Err(bad(WHAT, "SpaceBases BoneAtom struct missing Scale slot"));
+            };
+            *slot = Value::Float(0.0);
+            let new_atom = Value::Struct(Rc::new(ow_object::value::StructValue {
+                ty: atom.ty,
+                fields,
+            }));
+            let mut new_elems = elems.to_vec();
+            new_elems[bone_idx] = new_atom;
+            let v = Value::array(new_elems);
+            fits(vm, component, "SpaceBases", &v, WHAT)?;
+            Some(v)
         } else {
             None
         }
@@ -342,6 +376,14 @@ pub fn attach_plan(vm: &Vm, actor: ObjRef, component: Option<ObjRef>) -> Result<
                 };
                 old_list.retain(|v| *v != Value::Object(Some(component)));
                 plan.push((old_owner, "Components", Value::array(old_list)));
+            }
+        } else {
+            let comp_cls = vm.space.heap.get(component)?.class;
+            if vm.space.prop(comp_cls, "Scene").is_some() {
+                schemas(vm, component, &[("Scene", Want::Struct)], WHAT)?;
+                if !is_zero(&required(vm, component, "Scene", WHAT)?, WHAT)? {
+                    return Err(NotYet::layer_absent(REATTACH_SCENE, SCENE_RENDER_LAYER, RECORD).into());
+                }
             }
         }
         plan.push((component, "bAttached", Value::Bool(false)));

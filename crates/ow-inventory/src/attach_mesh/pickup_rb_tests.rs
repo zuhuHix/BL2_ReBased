@@ -163,7 +163,13 @@ fn willow_game() -> Vec<u8> {
     let data = toy_struct(&mut t, weapon, "WeaponDefinitionData", None);
     t.prop("Object", data, "WeaponTypeDefinition", 0, object);
     t.prop("Struct", weapon, "DefinitionData", 0, data);
-    t.class("WeaponTypeDefinition", definition);
+    let weapon_type = t.class("WeaponTypeDefinition", definition);
+    // An export whose `PhysicsAsset` tag has the wrong type (`IntProperty` for `ObjectProperty`) so `DefStore`
+    // skips it and marks `is_skipped == true`.
+    let mut skipped_def = ints(&[0]);
+    skipped_def.extend(t.p.int_tag("PhysicsAsset", 7));
+    skipped_def.extend_from_slice(&t.none);
+    t.p.add_export(weapon_type, "SkippedPhysicsDef", skipped_def);
     let pickup = t.class("WillowPickup", actor);
     for b in ["bUseRBPhysics", "bForceRBToSleep", "bTorque", "bTorqueTemporary"] {
         t.prop("Bool", pickup, b, 0, 0);
@@ -779,4 +785,30 @@ fn the_owned_reattach_reads_no_scene() {
     x.call().expect("the owned path reads no Scene");
     assert_eq!(x.get(owned, "bNeedsReattach"), Value::Bool(true));
     assert_eq!(x.get(owned, "CollideActors"), Value::Bool(true));
+}
+
+/// Pre-Sol fix: when `InventoryDefinition.PhysicsAsset` was skipped during decode (`DefStore::is_skipped`),
+/// `InitializePickupForRBPhysics` refuses write-free as `NotRead` instead of silently falling back to `None`.
+#[test]
+fn skipped_physics_asset_refuses_not_read_before_any_write() {
+    let mut x = fx();
+    let skipped = x
+        .vm
+        .defs
+        .find(&mut x.vm.space, &ObjectPath::parse("WillowGame.SkippedPhysicsDef").unwrap())
+        .unwrap()
+        .unwrap();
+    let cls = x.vm.space.heap.get(skipped).unwrap().class;
+    let prop = x.vm.space.prop(cls, "PhysicsAsset").unwrap();
+    assert!(x.vm.defs.is_skipped(&x.vm.space, skipped, prop), "store marked PhysicsAsset skipped");
+    x.set_definition(Some(skipped));
+    let before = x.state();
+    match x.call() {
+        Err(VmError::NotYet(n)) => {
+            assert_eq!(n.missing, Missing::NotRead, "{n}");
+            assert!(n.what.contains("PhysicsAsset"), "{n}");
+        }
+        other => panic!("expected NotRead for skipped PhysicsAsset, got {other:?}"),
+    }
+    assert_eq!(x.state(), before, "nothing written");
 }

@@ -436,6 +436,19 @@ fn with_the_empty_scene_the_attach_makes_only_the_script_visible_writes() {
     assert_eq!(x.call(ATTACH_FN, actor, vec![Value::Object(Some(attached))]).unwrap(), Value::None);
     assert_eq!(x.get(actor, "Components"), Value::array(vec![Value::Object(Some(attached))]));
     assert_eq!(x.get(attached, "bAttached"), Value::Bool(false));
+    // Already-attached ownerless component (`bAttached == true, Owner == None`): non-zero Scene refuses REATTACH_SCENE
+    // write-free; zero Scene detaches and attaches cleanly.
+    let ownerless = x.obj("Engine.SkeletalMeshComponent");
+    x.set(ownerless, "bAttached", Value::Bool(true));
+    x.with_scene(ownerless);
+    let w0 = x.vm.space.heap.committed_writes();
+    let n = not_yet(x.call(ATTACH_FN, actor, vec![Value::Object(Some(ownerless))]));
+    unmarked(&n, Missing::LayerAbsent(SCENE_RENDER_LAYER), REATTACH_SCENE);
+    assert_eq!(x.vm.space.heap.committed_writes(), w0, "non-zero Scene refusal is write-free");
+    x.set(ownerless, "Scene", scene.clone());
+    assert_eq!(x.call(ATTACH_FN, actor, vec![Value::Object(Some(ownerless))]).unwrap(), Value::None);
+    assert_eq!(x.get(ownerless, "bAttached"), Value::Bool(false));
+    assert_eq!(x.get(ownerless, "Owner"), Value::Object(Some(actor)));
     // Clean `actor.Components` back to empty before testing the fresh `mesh` attach plan below.
     x.set(actor, "Components", Value::array(Vec::new()));
 
@@ -990,5 +1003,46 @@ fn hide_bone_by_name_rebuilds_visibility_zeroes_scale_and_checks_physics() {
         get_field(&vm, fresh, "BoneVisibilityStates"),
         Value::array(vec![Value::Byte(2), Value::Byte(1), Value::Byte(1), Value::Byte(1)])
     );
+
+    // 6. Unloaded / short-slot stand-in component refuses LayerAbsent(DEFS_LAYER) instead of Heap(SlotOutOfRange).
+    let stand_in = vm
+        .space
+        .alloc_stand_in(skel_comp_cls, "ShortComp", ow_object::heap::Origin::Default { class: skel_comp_cls })
+        .unwrap();
+    let w2 = vm.space.heap.committed_writes();
+    let n = not_yet(hide_bone_by_name(&mut vm, stand_in, arm, 0).map(|()| Value::None));
+    assert_eq!(n.missing, Missing::LayerAbsent(DEFS_LAYER), "{n}");
+    assert_eq!(vm.space.heap.committed_writes(), w2, "stand-in refusal is write-free");
+
+    // 7. Malformed `SpaceBases` (non-array) and malformed `BoneAtom.Scale` (Int instead of Float) return VmError::Script
+    //    write-free instead of being silently ignored.
+    let bad_sb_props = vec![
+        decl(&mut vm, "SkeletalMesh", PropKind::Object { class: skel_cls }),
+        decl(&mut vm, "BoneVisibilityStates", PropKind::Array(Box::new(PropKind::Byte { enum_: None }))),
+        decl(&mut vm, "SpaceBases", PropKind::Int),
+    ];
+    let bad_sb_cls = vm.space.classes.define("Test.BadSpaceBasesComp", Some(obj_cls), bad_sb_props).unwrap();
+    let bad_sb = vm.space.alloc(bad_sb_cls, "BadSB", None, ow_object::heap::Origin::Runtime).unwrap();
+    set_field(&mut vm, bad_sb, "SkeletalMesh", Value::Object(Some(mesh)));
+    let w3 = vm.space.heap.committed_writes();
+    assert!(matches!(hide_bone_by_name(&mut vm, bad_sb, arm, 0), Err(VmError::Script { .. })));
+    assert_eq!(vm.space.heap.committed_writes(), w3, "malformed SpaceBases is write-free");
+
+    let bad_scale_decl = PropertyDecl::new(vm.space.names.intern("Scale"), PropKind::Int);
+    let bad_atom_ty = vm.space.classes.define_struct("Test.BadBoneAtom", None, vec![bad_scale_decl]).unwrap();
+    let bad_atom_props = vec![
+        decl(&mut vm, "SkeletalMesh", PropKind::Object { class: skel_cls }),
+        decl(&mut vm, "BoneVisibilityStates", PropKind::Array(Box::new(PropKind::Byte { enum_: None }))),
+        decl(&mut vm, "SpaceBases", PropKind::Array(Box::new(PropKind::Struct(bad_atom_ty)))),
+    ];
+    let bad_atom_cls = vm.space.classes.define("Test.BadBoneAtomComp", Some(obj_cls), bad_atom_props).unwrap();
+    let bad_atom_comp = vm.space.alloc(bad_atom_cls, "BadAtom", None, ow_object::heap::Origin::Runtime).unwrap();
+    set_field(&mut vm, bad_atom_comp, "SkeletalMesh", Value::Object(Some(mesh)));
+    let mk_bad_atom = || Value::Struct(Rc::new(StructValue { ty: bad_atom_ty, fields: vec![Value::Int(1)] }));
+    set_field(&mut vm, bad_atom_comp, "SpaceBases", Value::array(vec![mk_bad_atom(), mk_bad_atom()]));
+    let w4 = vm.space.heap.committed_writes();
+    assert!(matches!(hide_bone_by_name(&mut vm, bad_atom_comp, arm, 0), Err(VmError::Script { .. })));
+    assert_eq!(vm.space.heap.committed_writes(), w4, "malformed BoneAtom.Scale is write-free");
+
     let _ = std::fs::remove_dir_all(&dir);
 }

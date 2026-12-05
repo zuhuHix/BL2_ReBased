@@ -1193,24 +1193,42 @@ fn activate_system_with_none_template_runs_without_template_reads() {
     assert_eq!(x.get(c, "AccumTickTime"), Value::Float(0.0));
     assert_eq!(x.get(c, "LastRenderTime"), Value::Float(0.0));
 
-    // 2. force_lowest = true with Template == None sets bOverrideLODMethod, LODMethod = 1, LODLevel = 0.
+    // 2. force_lowest = true with Template == None refuses LOD_CHANGE write-free when LODLevel != 0,
+    //    and succeeds cleanly (writing bOverrideLODMethod + LODMethod = 1) when LODLevel == 0.
     let lowest = ParticleEngineFlags { force_lowest: true, ..ParticleEngineFlags::SLICE };
     let mut x = slice_with(Opts { flags: Some(lowest), ..OPTS });
     let c = x.held();
     x.set(c, "Template", Value::Object(None));
     x.set(c, "LODLevel", Value::Int(3));
+    let w0 = x.vm.space.heap.committed_writes();
+    match run_activate_system(&mut x.vm, c, false) {
+        Err(VmError::NotYet(n)) => assert_eq!((n.missing, &*n.what), (Missing::NotPorted, LOD_CHANGE)),
+        other => panic!("expected LOD_CHANGE, got {other:?}"),
+    }
+    assert_eq!(x.vm.space.heap.committed_writes(), w0, "force_lowest LOD change refusal is write-free");
+    assert_eq!(x.get(c, "LODLevel"), Value::Int(3));
+    x.set(c, "LODLevel", Value::Int(0));
     run_activate_system(&mut x.vm, c, false).unwrap();
     assert_eq!(x.get(c, "bOverrideLODMethod"), Value::Bool(true));
     assert_eq!(x.get(c, "LODMethod"), Value::Byte(1));
     assert_eq!(x.get(c, "LODLevel"), Value::Int(0));
 
-    // 3. Automatic LOD (`bOverrideLODMethod = true`, `LODMethod = 0`, `game_thread_lod = true`) sets LODLevel = 0.
+    // 3. Automatic LOD (`bOverrideLODMethod = true`, `LODMethod = 0`, `game_thread_lod = true`) with Template == None
+    //    refuses LOD_CHANGE write-free when LODLevel != 0, and no-ops on LOD when LODLevel == 0.
     let mut x = slice();
     let c = x.held();
     x.set(c, "Template", Value::Object(None));
     x.set(c, "bOverrideLODMethod", Value::Bool(true));
     x.set(c, "LODMethod", Value::Byte(0));
     x.set(c, "LODLevel", Value::Int(2));
+    let w0 = x.vm.space.heap.committed_writes();
+    match run_activate_system(&mut x.vm, c, false) {
+        Err(VmError::NotYet(n)) => assert_eq!((n.missing, &*n.what), (Missing::NotPorted, LOD_CHANGE)),
+        other => panic!("expected LOD_CHANGE, got {other:?}"),
+    }
+    assert_eq!(x.vm.space.heap.committed_writes(), w0, "automatic LOD change refusal is write-free");
+    assert_eq!(x.get(c, "LODLevel"), Value::Int(2));
+    x.set(c, "LODLevel", Value::Int(0));
     run_activate_system(&mut x.vm, c, false).unwrap();
     assert_eq!(x.get(c, "LODLevel"), Value::Int(0));
 
@@ -1322,4 +1340,145 @@ fn rainbow_rarity_uses_anemone_override_or_refuses_unloaded_dlc() {
     x.set(anemone, "RainbowRarityLocatorStickOverride", Value::Object(None));
     x.call().unwrap();
     assert_eq!(x.get(c, "Template"), Value::Object(Some(x.template)), "falls back when override is None");
+}
+
+/// Pre-Sol fixes on `DestroyPickupParticles` (`Plan::Remove`):
+/// 1. Borrowed `SceneLayer` refuses write-free (`ServiceBorrowed("SceneLayer")`, 0 heap writes);
+/// 2. When `PickupParticleComponent.Owner` is another actor (`other != pickup`), removes `comp` from BOTH
+///    `pickup.Components` and `other.Components` so `comp` is never left dangling.
+#[test]
+fn destroy_pickup_particles_checks_scene_borrow_and_detaches_other_owner() {
+    let mut x = slice();
+    let comp = x.held();
+    let other = make(&mut x.vm, "WillowGame.WillowPickup");
+    let sibling = make(&mut x.vm, COMPONENT_CLASS);
+    x.set(x.pickup, "PickupParticles", Value::Object(None));
+    x.set(x.pickup, "PickupParticleComponent", Value::Object(Some(comp)));
+    x.set(x.pickup, "Components", Value::array(vec![Value::Object(Some(comp))]));
+    x.set(other, "Components", Value::array(vec![Value::Object(Some(comp)), Value::Object(Some(sibling))]));
+    x.set(comp, "bAttached", Value::Bool(true));
+    x.set(comp, "Owner", Value::Object(Some(other)));
+    ow_world::actors::publish_attach(&mut x.vm, comp, other).unwrap();
+
+    // 1. Borrowed SceneLayer fails in preflight with zero heap writes (call `spawn_pickup_particles` directly so
+    //    `preflight`'s `record_ready` runs rather than `Vm::call`'s entry check).
+    let w0 = x.vm.space.heap.committed_writes();
+    {
+        let layer = x.vm.service::<ow_world::actors::SceneLayer>().unwrap();
+        let _hold = layer.borrow();
+        let err = super::spawn_pickup_particles(&mut x.vm, x.pickup).unwrap_err();
+        assert!(matches!(err, VmError::ServiceBorrowed("SceneLayer")), "{err:?}");
+    }
+    assert_eq!(x.vm.space.heap.committed_writes(), w0, "borrowed SceneLayer must write nothing");
+    assert_eq!(x.get(x.pickup, "PickupParticleComponent"), Value::Object(Some(comp)));
+    assert_eq!(x.get(comp, "bAttached"), Value::Bool(true));
+
+    // 2. Once unborrowed, removes `comp` from both `pickup.Components` and `other.Components` and forgets it.
+    x.call().unwrap();
+    assert_eq!(x.get(x.pickup, "PickupParticleComponent"), Value::Object(None));
+    assert_eq!(x.get(x.pickup, "Components"), Value::array(Vec::new()));
+    assert_eq!(x.get(other, "Components"), Value::array(vec![Value::Object(Some(sibling))]));
+    assert_eq!(x.get(comp, "bAttached"), Value::Bool(false));
+    assert_eq!(x.get(comp, "Owner"), Value::Object(None));
+    assert_eq!(x.vm.service::<ow_world::actors::SceneLayer>().unwrap().borrow().recorded_owner(comp), None);
+}
+
+/// Pre-Sol fixes on `RARITY_Rainbow` Anemone lookup:
+/// 1. Skipped `RainbowRarityLocatorStickOverride` tag (`DefStore::is_skipped`) refuses write-free as `NotRead`;
+/// 2. Failed load (`Entry::Failed`) on `ItemSetDef_Anemone` surfaces the `DefError` rather than `LayerAbsent`.
+#[test]
+fn rainbow_rarity_refuses_skipped_override_and_failed_anemone_load() {
+    fn anemone_with_body(body: impl FnOnce(&mut ScriptToy, i32) -> Vec<u8>) -> Vec<u8> {
+        let mut t = ScriptToy::with_imports(&IMPORTS);
+        let engine = t.p.add_import("Core", "Package", 0, "Engine");
+        let object = t.p.add_import("Core", "Class", engine, "Object");
+        let system = t.p.add_import("Core", "Class", engine, "ParticleSystem");
+        let item_set = t.class("DownloadableItemSetDefinition", object);
+        t.prop("Object", item_set, "RainbowRarityLocatorStickOverride", 0, system);
+        let def = body(&mut t, item_set);
+        t.p.add_export(item_set, "ItemSetDef_Anemone", def);
+        t.build()
+    }
+
+    let make_fx = |a: Vec<u8>| -> Fx {
+        let dir = std::env::temp_dir().join(format!(
+            "ow-inventory-pickup-particles-anemone-edge-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (e, g, w) = (engine(), gearbox(), willow_game());
+        let files = [
+            ("Engine.upk", e.as_slice()),
+            ("GearboxFramework.upk", g.as_slice()),
+            ("WillowGame.upk", w.as_slice()),
+            ("GD_AnemonePackageDef.upk", a.as_slice()),
+        ];
+        let defs = DefStore::from_synthetic(&dir, &files, IdentityPolicy::FirstInScanOrder, ParityMode::Off).unwrap();
+        let mut vm = Vm::new(ObjectSpace::new(), defs, Rc::new(AttributeSystem::new_empty()), ParityMode::Off)
+            .with_stub_policy(StubPolicy::refuse_all());
+        for c in ["Engine.ParticleSystemComponent", "WillowGame.WillowPickup", "WillowGame.GlobalsDefinition"] {
+            vm.find_class(c).unwrap();
+        }
+        register(&mut vm).unwrap();
+        add_empty_scene(&mut vm).unwrap();
+        add_particle_engine_flags(&mut vm, ParticleEngineFlags::SLICE).unwrap();
+        vm.add_service(WorldTimeQuery(|_| Ok(None))).unwrap();
+        let class = vm.find_class(COMPONENT_CLASS).unwrap();
+        let defaults = vm.defs.class_default(&mut vm.space, COMPONENT_CLASS).unwrap();
+        add_particle_preload(&mut vm, ParticlePreload { class, defaults }).unwrap();
+        let holder = vm.defs.find(&mut vm.space, &ObjectPath::parse("Engine.ToyHolderObject").unwrap()).unwrap().unwrap();
+        let Value::Object(Some(unloaded)) = get(&vm, holder, "Target") else { panic!() };
+        let template = make(&mut vm, "Engine.ParticleSystem");
+        let pickup = make(&mut vm, "WillowGame.WillowPickup");
+        set(&mut vm, pickup, "PickupParticles", Value::Object(Some(template)));
+        set(&mut vm, pickup, "InventoryRarityLevel", Value::Int(12));
+        let definition = make(&mut vm, "WillowGame.WeaponTypeDefinition");
+        let weapon = make(&mut vm, "WillowGame.WillowWeapon");
+        let data = with(&vm, &get(&vm, weapon, "DefinitionData"), &[("WeaponTypeDefinition", Value::Object(Some(definition)))]);
+        set(&mut vm, weapon, "DefinitionData", data);
+        set(&mut vm, pickup, "Inventory", Value::Object(Some(weapon)));
+        let globals = make(&mut vm, "WillowGame.WillowGlobals");
+        let gd = make(&mut vm, "WillowGame.GlobalsDefinition");
+        set(&mut vm, globals, "TheGlobalsDefinition", Value::Object(Some(gd)));
+        let q = ow_world::query::install(&mut vm).unwrap();
+        q.borrow_mut().set_globals(globals);
+        let mut x = Fx { vm, dir, pickup, template, unloaded, defaults, gd, globals, definition };
+        x.bands(&[(0, 9, 2), (10, 19, 1)]);
+        x
+    };
+
+    // 1. Skipped `RainbowRarityLocatorStickOverride` tag (int tag for object property) -> NotRead, 0 writes.
+    let skipped_pkg = anemone_with_body(|t, _| {
+        let mut def = ints(&[0]);
+        def.extend(t.p.int_tag("RainbowRarityLocatorStickOverride", 7));
+        def.extend_from_slice(&t.none);
+        def
+    });
+    let mut x = make_fx(skipped_pkg);
+    let anemone_path = ObjectPath::parse("GD_AnemonePackageDef.ItemSetDef_Anemone").unwrap();
+    let anemone = x.vm.defs.find(&mut x.vm.space, &anemone_path).unwrap().unwrap();
+    let prop = x.vm.space.prop(x.vm.space.heap.get(anemone).unwrap().class, "RainbowRarityLocatorStickOverride").unwrap();
+    assert!(x.vm.defs.is_skipped(&x.vm.space, anemone, prop), "store marked property skipped");
+    let w0 = x.vm.space.heap.committed_writes();
+    match x.call() {
+        Err(VmError::NotYet(n)) => {
+            assert_eq!(n.missing, Missing::NotRead, "{n}");
+            assert!(n.what.contains("RainbowRarityLocatorStickOverride"), "{n}");
+        }
+        other => panic!("expected NotRead for skipped override, got {other:?}"),
+    }
+    assert_eq!(x.vm.space.heap.committed_writes(), w0);
+
+    // 2. Failed load (`Entry::Failed`) on `ItemSetDef_Anemone` (truncated export) -> surfaces DefError, not LayerAbsent.
+    let failed_pkg = anemone_with_body(|_, _| vec![0u8; 2]);
+    let mut x = make_fx(failed_pkg);
+    assert!(x.vm.defs.find(&mut x.vm.space, &anemone_path).is_err(), "truncated export fails load");
+    assert!(x.vm.defs.failed_error_at(&x.vm.space, &anemone_path).is_some(), "Entry::Failed recorded");
+    let w0 = x.vm.space.heap.committed_writes();
+    match x.call() {
+        Err(VmError::Def(_)) => {}
+        other => panic!("expected VmError::Def for Entry::Failed Anemone, got {other:?}"),
+    }
+    assert_eq!(x.vm.space.heap.committed_writes(), w0);
 }
