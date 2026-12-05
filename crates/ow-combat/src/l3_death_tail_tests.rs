@@ -2905,3 +2905,158 @@ fn clear_state_refuses_partially_decoded_node_list_with_malformed_nested_action(
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Sol r4 P2: a malformed `Action` tag inside `AITreeData`'s cached struct defaults must be tracked per field slot,
+/// carried into each `NodeList` element decoded from those defaults, and cleared ONLY when an element explicitly
+/// decodes `Action` cleanly:
+/// - `NodeList` elements that omit `Action` (whether overriding a skipped archetype or standalone) stay tainted so
+///   `ClearState` refuses write-free with `NotRead`;
+/// - `NodeList` elements that explicitly decode a valid `Action` clear the inherited default skip and allow
+///   `ClearState` to clear `AIDef`.
+#[test]
+fn clear_state_refuses_node_list_inheriting_malformed_struct_default_action() {
+    use ow_package::testkit::{Export, ints};
+
+    let dir = std::env::temp_dir().join(format!(
+        "ow-combat-l3-struct-default-action-skip-{}-{}",
+        std::process::id(),
+        NEXT_PKG.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let gbx = {
+        let mut t = ScriptToy::with_imports(&["Class", "ScriptStruct", "ObjectProperty", "ArrayProperty", "StructProperty"]);
+        let obj = t.class("Object", 0);
+        // ScriptStruct `AITreeData` with a default tag stream whose `Action` tag is malformed (1-byte ObjectProperty).
+        let mut default_tags = Vec::new();
+        default_tags.extend(t.p.tag("Action", "ObjectProperty", &[0x01]));
+        default_tags.extend_from_slice(&t.none);
+        let tree_st = ow_package::testkit::reflect::toy_struct(&mut t, obj, "AITreeData", Some(&default_tags));
+        t.prop("Object", tree_st, "Resource", 0, obj);
+        t.prop("Object", tree_st, "Action", 0, obj);
+        let ai_def = t.class("AIDefinition", obj);
+        ow_package::testkit::reflect::toy_array_of(&mut t, ai_def, "NodeList", "Struct", tree_st);
+        let ai_comp = t.class("AIComponent", obj);
+        t.prop("Object", ai_comp, "AIDef", 0, ai_def);
+        t.build()
+    };
+    let data = {
+        let mut t = ScriptToy::with_imports(&["Class"]);
+        let pkg = t.p.add_import("Core", "Package", 0, "GearboxFramework");
+        let ai_def_imp = t.p.add_import("Core", "Class", pkg, "AIDefinition");
+
+        // Base archetype with top-level skipped NodeList.
+        let mut arch_body = ints(&[0]);
+        arch_body.extend(t.p.tag("NodeList", "ArrayProperty", &[0x01]));
+        arch_body.extend_from_slice(&t.none);
+        let arch = t.p.add_export(ai_def_imp, "AIDef_BaseSkipped", arch_body);
+
+        // Element omitting `Action` (only sets `Resource = None`): inherits malformed `Action` from struct defaults.
+        let mut omit_elem = Vec::new();
+        omit_elem.extend(t.p.object_tag("Resource", 0));
+        omit_elem.extend_from_slice(&t.none);
+        let mut omit_body = ints(&[0]);
+        omit_body.extend(t.p.array_tag("NodeList", 1, &omit_elem));
+        omit_body.extend_from_slice(&t.none);
+
+        // 1. Child over skipped archetype omitting `Action` -> must NOT clear archetype skip!
+        let mut child_omit = Export::new(ai_def_imp, "AIDef_ChildOmitAction", omit_body.clone());
+        child_omit.archetype = arch;
+        t.p.add_export_with(child_omit);
+
+        // 2. Standalone object (no archetype skip) omitting `Action` -> must ALSO be tainted!
+        t.p.add_export(ai_def_imp, "AIDef_StandaloneOmitAction", omit_body);
+
+        // 3. Child over skipped archetype explicitly decoding valid `Action = None` -> clears default skip AND base skip!
+        let mut explicit_elem = Vec::new();
+        explicit_elem.extend(t.p.object_tag("Action", 0));
+        explicit_elem.extend(t.p.object_tag("Resource", 0));
+        explicit_elem.extend_from_slice(&t.none);
+        let mut explicit_body = ints(&[0]);
+        explicit_body.extend(t.p.array_tag("NodeList", 1, &explicit_elem));
+        explicit_body.extend_from_slice(&t.none);
+        let mut child_explicit = Export::new(ai_def_imp, "AIDef_ChildExplicitAction", explicit_body);
+        child_explicit.archetype = arch;
+        t.p.add_export_with(child_explicit);
+
+        // 4. Multi-element NodeList: element 0 omits `Action` (tainted), element 1 explicitly sets `Action` (clean)
+        //    -> whole array MUST remain tainted (element 1 must not clear element 0's skip!).
+        let mut mixed_elems = Vec::new();
+        mixed_elems.extend_from_slice(&omit_elem);
+        mixed_elems.extend_from_slice(&explicit_elem);
+        let mut mixed_body = ints(&[0]);
+        mixed_body.extend(t.p.array_tag("NodeList", 2, &mixed_elems));
+        mixed_body.extend_from_slice(&t.none);
+        t.p.add_export(ai_def_imp, "AIDef_MixedOmitThenExplicit", mixed_body);
+
+        t.build()
+    };
+    let defs = DefStore::from_synthetic(
+        &dir,
+        &[("GearboxFramework.upk", gbx.as_slice()), ("GD_StructDefaultSkip.upk", data.as_slice())],
+        IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+    )
+    .unwrap();
+    let mut vm = Vm::new(
+        ObjectSpace::new(),
+        defs,
+        Rc::new(AttributeSystem::new_empty()),
+        ParityMode::Off,
+    );
+    let ai_comp_cls = vm.find_class("GearboxFramework.AIComponent").unwrap();
+    let ai_def_cls = vm.find_class("GearboxFramework.AIDefinition").unwrap();
+    let f_clear = vm
+        .declare_function(
+            FunctionDecl::native(ObjectPath::parse(AI_CLEAR_STATE).unwrap(), AI_CLEAR_STATE).with_owner(ai_comp_cls),
+        )
+        .unwrap();
+    vm.register_native_for(f_clear, Rc::new(ai_clear_state)).unwrap();
+
+    let p_nodes = vm.space.prop(ai_def_cls, "NodeList").unwrap();
+    let p_ad = vm.space.prop(ai_comp_cls, "AIDef").unwrap();
+    let comp = vm.instantiate(ai_comp_cls, "Comp_StructDefaultSkip").unwrap();
+
+    for path in [
+        "GD_StructDefaultSkip.AIDef_ChildOmitAction",
+        "GD_StructDefaultSkip.AIDef_StandaloneOmitAction",
+        "GD_StructDefaultSkip.AIDef_MixedOmitThenExplicit",
+    ] {
+        let aidef = vm
+            .defs
+            .find(&mut vm.space, &ObjectPath::parse(path).unwrap())
+            .unwrap()
+            .unwrap();
+        assert!(
+            vm.defs.is_skipped_or_inherited(&vm.space, aidef, p_nodes),
+            "{path}: omitted Action inheriting malformed struct default must taint NodeList"
+        );
+        vm.space.write(comp, PropAddr::scalar(p_ad), Value::Object(Some(aidef))).unwrap();
+        let before = vm.space.heap.committed_writes();
+        match vm.call(f_clear, Some(comp), vec![]) {
+            Err(VmError::NotYet(n)) => {
+                assert_eq!(n.missing, Missing::NotRead, "{path}: {n}");
+                assert!(n.what.contains("AIDef.NodeList was skipped"), "{path}: {n}");
+            }
+            other => panic!("{path}: expected NotRead on omitted Action from malformed struct defaults, got {other:?}"),
+        }
+        assert_eq!(vm.space.heap.committed_writes(), before, "{path}: zero writes");
+        assert_eq!(vm.space.read(comp, PropAddr::scalar(p_ad)).unwrap(), &Value::Object(Some(aidef)));
+    }
+
+    // Explicit valid `Action` on the element clears the inherited struct-default skip (and base archetype skip).
+    let child_explicit = vm
+        .defs
+        .find(&mut vm.space, &ObjectPath::parse("GD_StructDefaultSkip.AIDef_ChildExplicitAction").unwrap())
+        .unwrap()
+        .unwrap();
+    assert!(
+        !vm.defs.is_skipped_or_inherited(&vm.space, child_explicit, p_nodes),
+        "explicit valid Action clears inherited struct-default skip"
+    );
+    vm.space.write(comp, PropAddr::scalar(p_ad), Value::Object(Some(child_explicit))).unwrap();
+    vm.call(f_clear, Some(comp), vec![]).unwrap();
+    assert_eq!(vm.space.read(comp, PropAddr::scalar(p_ad)).unwrap(), &Value::Object(None));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
