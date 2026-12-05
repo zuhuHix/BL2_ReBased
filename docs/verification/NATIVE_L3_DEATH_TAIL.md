@@ -98,7 +98,7 @@ Its very first statement calls `IsDead()` (already read: `bDeleteMe` or `bIsDead
 completely explains the live call order in `COMBAT_DEATH.md` lines 85 and 99 where `CheckInjured` runs after death on
 the dying bullymong.
 
-### 6.2 Live-pawn path (`!IsDead()`)
+### 6.2 Live-pawn path (when `IsDead()` is false)
 
 1. **Null guards:** returns immediately if `BodyClass` is None or `MyWillowMind` is None.
 2. **Parent-chain walk:** starting at `BodyClass`, follows `AnimationParentBody` while `bInjuredUseParent` is set and
@@ -137,35 +137,45 @@ the dying bullymong.
    - **Synthetic tests:** `WillowPawn` and `WillowPlayerPawn` return `false`; `WillowAIPawn` with non-champion balance
      returns `false` and with champion balance returns `true`; unknown subclass returns `NotRead`.
 3. **`WillowPawn.PlayTechDeath(DamageType, HitInfo)` (Off):**
-   - Preflight validates `MyDeathDef`, `bGibbed`, and `ForceTechDeathIndex`.
-   - Return `false` (no writes) if `MyDeathDef == None` or `bGibbed`.
-   - If `ForceTechDeathIndex >= MyDeathDef.TechDeaths.Length`, compute index via
-     `GetTechDeathIndexForDamageType(DamageType)` (`NATIVE_STAGE15_ARM_AND_TECH_DEATH.md` section 3) and write
-     `ForceTechDeathIndex = (idx as u8)` (wrapping `-1` to `255`). Note: in non-censored mode (headless default
-     censorship = false), if `ForceTechDeathIndex >= MyDeathDef.TechDeaths.Length`, return `false`.
-   - If `ForceTechDeathIndex < MyDeathDef.TechDeaths.Length`, refuse `NotRead` (active tech-death `ProcessEvent` and
-     provider event unread; no L3/L5 normal kill reaches this branch).
+   - Preflight validates receiver residency and declarations for `MyDeathDef`, `bGibbed`, and `ForceTechDeathIndex`
+     (plus `MyDeathDef` residency when non-`None`, refusing write-free with `NotRead` if unloaded).
+   - Return `false` (zero writes) if `MyDeathDef == None` or `bGibbed` is true.
+   - Compute the effective index **before writing `ForceTechDeathIndex`**: start with `ForceTechDeathIndex`; when it is
+     at least `MyDeathDef.TechDeaths.Length`, compute the candidate index via
+     `GetTechDeathIndexForDamageType(DamageType)` (`NATIVE_STAGE15_ARM_AND_TECH_DEATH.md` section 3, wrapping `-1` to
+     unsigned byte `255`).
+   - In non-censored mode (headless default censorship = false), if the effective index is strictly less than
+     `MyDeathDef.TechDeaths.Length`, refuse **write-free** with `NotRead` (before mutating `ForceTechDeathIndex`,
+     since the active tech-death `ProcessEvent` and provider event are unread; no L3/L5 normal kill reaches this
+     branch).
+   - Otherwise (effective index at least `MyDeathDef.TechDeaths.Length`), commit `ForceTechDeathIndex` (if recomputed)
+     and return `false`.
    - **Synthetic tests:** `MyDeathDef == None` or `bGibbed` returns `false`; normal damage type (`DmgType_Normal`) with
      default `ForceTechDeathIndex = 255` writes `255` and returns `false`; matching active status effect +
-     `TechDeaths` trigger refuses `NotRead`.
+     `TechDeaths` trigger refuses `NotRead` **write-free** (leaving `ForceTechDeathIndex` unchanged).
 4. **`WillowMind.ActivateEventRule(EventName)` (Off):**
-   - Register for `GearboxMind` and `WillowMind`.
+   - Register for `GearboxMind` and `WillowMind` (requiring resident receiver, and resident `AIComponent` when non-`None`
+     on `WillowMind`, refusing write-free with `NotRead` if unloaded).
    - When `MyRuleEngine == None` and (for `WillowMind`) either `AIComponent == None`, `AIComponent.AI` is unbound, or
      `AIComponent.AIDef == None`: exact no-op returning `false`.
-   - When `MyRuleEngine != None` or `AIComponent` has both bound `AI` and non-None `AIDef`: refuse `NotRead` until
-     `RuleEngine.ActivateEventRule` and `AIDef.NodeList` dispatch are read.
+   - When `MyRuleEngine != None` or `AIComponent` has both bound `AI` and non-None `AIDef`: refuse write-free with
+     `NotRead` until `RuleEngine.ActivateEventRule` and `AIDef.NodeList` dispatch are read.
    - **Synthetic tests:** `WillowMind` with `MyRuleEngine == None` and `AIComponent.AIDef == None` returns `false`;
      `MyRuleEngine != None` refuses `NotRead`; `AIComponent` with bound `AI` and non-None `AIDef` refuses `NotRead`.
 5. **`WillowAIPawn.CheckInjured(...)` (Off):**
-   - If `bDeleteMe` or `bIsDead` is true: exact early-return no-op (covers L3/L5 post-death call).
-   - Else if `BodyClass == None`, `MyWillowMind == None`, resolved `bCanBeInjured` is false (walking
-     `AnimationParentBody` while `bInjuredUseParent`, with cycle guard), or `(bInjured != 0) == (GetHealth() /
-     GetMaxHealth() < InjuredHealthPct)`: exact no-op (no state transition).
-   - Else (a live transition into or out of `bInjured`): refuse `NotRead` until the injured entry/exit helpers and
-     injured special-move launcher are read.
+   - Require resident `WillowAIPawn` receiver. If `bDeleteMe` or `bIsDead` is true: exact early-return no-op (covers
+     L3/L5 post-death call; requires no residency on `BodyClass` or `MyWillowMind`).
+   - Else if `BodyClass == None` or `MyWillowMind == None`: exact no-op (no residency needed on `MyWillowMind` until a
+     live transition inspects `AIComponent.OnHold()`). Otherwise require `BodyClass` and each walked
+     `AnimationParentBody` (while `bInjuredUseParent` is true, with cycle guard) to be resident (refusing write-free
+     with `NotRead` if unloaded). If resolved `bCanBeInjured` is false, or if the current `bInjured` state already
+     matches whether `GetHealth() / GetMaxHealth() < InjuredHealthPct` (with `GetMaxHealth() > 0.0`): exact no-op (no
+     state transition).
+   - Else (a live transition into or out of `bInjured`, or non-positive `GetMaxHealth()` on a live injurable pawn):
+     refuse write-free with `NotRead` until the injured entry/exit helpers and injured special-move launcher are read.
    - **Synthetic tests:** dead pawn (`bIsDead == true`) returns cleanly with zero writes even if `BodyClass` has
      `bCanBeInjured == true` and `Health == 0`; live pawn above `InjuredHealthPct` with `bInjured == 0` no-ops; live
-     pawn below `InjuredHealthPct` with `bCanBeInjured == true` refuses `NotRead`.
+     pawn below `InjuredHealthPct` with `bCanBeInjured == true` refuses `NotRead` write-free.
 
 ## 8. Live bl-sdk confirmation checks (not yet run)
 
