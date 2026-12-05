@@ -537,7 +537,7 @@ fn run(vm: &mut Vm, f: &mut Frame, script: &Code) -> Result<(), VmError> {
         let s = &statements[pc];
         vm.tick()?;
         if let Some(o) = state_object {
-            crate::states::at_statement(vm, o, pc)?;
+            crate::states::at_statement(vm, o, pc, iterators.is_empty())?;
         }
         match s.op {
             op::END_OF_SCRIPT | op::STOP => return Ok(()),
@@ -577,7 +577,14 @@ fn run(vm: &mut Vm, f: &mut Frame, script: &Code) -> Result<(), VmError> {
                 }
             }
             op::DYN_ARRAY_ITERATOR | op::ITERATOR | op::ITERATOR_NEXT | op::ITERATOR_POP => {
+                let was_in_loop = !iterators.is_empty();
                 pc = iter::statement(vm, f, &mut iterators, script, s, pc)?;
+                if let Some(o) = state_object
+                    && was_in_loop
+                    && iterators.is_empty()
+                {
+                    crate::states::end_foreach(vm, o, pc)?;
+                }
             }
             // A label table is data.
             op::LABEL_TABLE => pc += 1,
@@ -586,9 +593,10 @@ fn run(vm: &mut Vm, f: &mut Frame, script: &Code) -> Result<(), VmError> {
             op::GOTO_LABEL => match state_object {
                 Some(o) => {
                     let label = eval(vm, f, &s.kids[0], f.this)?;
-                    match crate::states::goto_label(vm, o, &label)? {
+                    match crate::states::goto_label(vm, o, &label, iterators.is_empty())? {
                         Some(next) => pc = next,
-                        None => return Ok(()),
+                        None if iterators.is_empty() => return Ok(()),
+                        None => pc += 1,
                     }
                 }
                 None if vm.parity == ParityMode::Reference => pc += 1,
