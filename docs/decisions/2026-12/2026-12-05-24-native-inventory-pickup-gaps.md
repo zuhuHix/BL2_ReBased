@@ -1,7 +1,9 @@
 ## 2026-12-05: Native rules for remaining ow-inventory pickup, targeting, and cost gaps
 
-AI-assisted (Antigravity / Gemini 4 Neon). Analyst lane `ANALYST-INVENTORY-PICKUP-GAPS` (docs only, clean room, closing
-the remaining `NotRead` stops across `crates/ow-inventory/src/pickup.rs`, `pickup_targeting.rs`, and `pickup_cost.rs`).
+AI-assisted (Antigravity / Gemini 4 Neon). Analyst lane `ANALYST-INVENTORY-PICKUP-GAPS` (docs only, clean room,
+supplying behavioural contracts for a follow-up implementation lane to close the remaining `NotRead` stops across
+`crates/ow-inventory/src/pickup.rs`, `pickup_targeting.rs`, and `pickup_cost.rs`; runtime refusals remain on `main`
+until implemented).
 
 ## Context
 
@@ -51,4 +53,4 @@ Record the own-words native behaviour and `ParityMode::Off` implementation contr
   `tools/ue_lock.ps1` plus full class/interface/enum/script inspection across all nine cooked code packages.
 - Checked against `origin/docs/native-inventory-equip-and-anim-tree` (PR `#864`): zero overlap.
 - Docs-only lane: no runtime code edited and no Rust or C++ test suites run; verified with
-  `tools/leak_gate.py --range origin/main..HEAD` and `git diff --check origin/main..HEAD`.
+  `python tools/decisions_index.py --check`, `python -I -S tools/leak_gate.py`, and `git diff --check`.

@@ -1,9 +1,10 @@
 # Native rules for remaining `ow-inventory` pickup, targeting, and cost gaps (2026-12-05)
 
-AI-assisted (Antigravity / Gemini 4 Neon), analyst lane `ANALYST-INVENTORY-PICKUP-GAPS` (decision `2026-12-05-NNN`).
-Closes every remaining unread native gap (`NotRead`) in `crates/ow-inventory/src/pickup.rs`,
-`crates/ow-inventory/src/pickup_targeting.rs`, and `crates/ow-inventory/src/pickup_cost.rs` for Phase 4 loot pickup,
-HUD pickup targeting, currency/golden-key affordability, and vehicle/pawn inventory resolution.
+AI-assisted (Antigravity / Gemini 4 Neon), analyst lane `ANALYST-INVENTORY-PICKUP-GAPS` (decision `2026-12-05-24`).
+Supplies clean-room behavioural contracts for a follow-up implementation lane to close every remaining unread native
+gap (`NotRead`) in `crates/ow-inventory/src/pickup.rs`, `crates/ow-inventory/src/pickup_targeting.rs`, and
+`crates/ow-inventory/src/pickup_cost.rs` for Phase 4 loot pickup, HUD pickup targeting, currency/golden-key
+affordability, and vehicle/pawn inventory resolution (runtime refusals remain on `main` until implemented).
 
 **How it was read.** No `bl-sdk` session was granted and no live evidence was recorded for this pass. Native behaviour
 was read from the installed `Borderlands2.exe` with Ghidra 12.1.4 in read-only mode under the machine run lock
@@ -108,20 +109,21 @@ code packages:
   unloaded objects/classes and malformed-data `VmError::Script` checks.
 - **`GetInventoryPawn` / `GetPawnInventoryManager`:** replace the `WillowPlayerPawn`-only / `ON_FOOT_PAWNS` allowlists
   with a resident class-chain test against `Engine.Vehicle`:
-  - If `Controller.Pawn` is resident and its class chain reaches `Engine.Vehicle`, follow `Vehicle.Driver` (refusing
-    with `NotRead` if `Driver` is non-`None` and unloaded in `GetPawnInventoryManager`).
+  - If `Controller.Pawn` is resident and its class chain reaches `Engine.Vehicle`, follow `Vehicle.Driver` (returning
+    that handle directly in `GetInventoryPawn` without requiring `Driver` residency; refusing with `NotRead` if
+    `Driver` is non-`None` and unloaded in `GetPawnInventoryManager`, which reads `Driver.InvManager`).
   - If its class chain reaches `Engine.Pawn` without reaching `Engine.Vehicle`, use `Controller.Pawn` directly.
-  - In `GetPawnInventoryManager`, read `Pawn.InvManager`, require residency if non-`None`, and check whether its class
-    chain reaches `WillowGame.WillowInventoryManager` (returning `None` if it does not).
+  - In `GetPawnInventoryManager`, read `Pawn.InvManager` and check whether a non-`None` handle's class chain reaches
+    `WillowGame.WillowInventoryManager` (returning `None` if it does not; because no fields of `InvManager` are read,
+    residency on `InvManager` is not required).
 - **`TouchPickupTrace`:** accept any class whose resident class chain reaches `Engine.DroppedPickup` (and whose
   `TouchPickupTrace` method resolves to the native declaration).
-- **`Pickupable_IsEnabled`:** for exact class `Engine.DroppedPickup`, return `Ok(Value::Bool(true))`; for
-  `WillowGame.WillowPickup` and its subclasses, return `bPickupable` as today; for any hypothetical synthetic class
-  outside `Engine.DroppedPickup`, retain `PICKUPABLE_OTHER` (`NotRead`).
-- **`GetPickupableInventoryDefinition`:** return `Ok(Value::Object(None))` when `Inventory == None`; when
-  `Inventory != None`, require residency and dispatch through `GetInventoryDefinition` (adding `Engine.Weapon` to the
-  `None`-returning base set alongside `Engine.WillowInventory`, and retaining the native-method guard against synthetic
-  script overrides).
+- **`Pickupable_IsEnabled`:** for exact class `Engine.DroppedPickup`, return `true`; for `WillowGame.WillowPickup` and
+  its subclasses, return `bPickupable` as today; for any hypothetical synthetic class outside `Engine.DroppedPickup`,
+  retain `PICKUPABLE_OTHER` (`NotRead`).
+- **`GetPickupableInventoryDefinition`:** return `None` when `Inventory == None`; when `Inventory != None`, require
+  residency and dispatch through `GetInventoryDefinition` (adding `Engine.Weapon` to the `None`-returning base set
+  alongside `Engine.WillowInventory`, and retaining the native-method guard against synthetic script overrides).
 - **`ParityMode::Reference`:** unchanged.
 
 ---
@@ -219,32 +221,34 @@ code packages:
     `TheGlobalsDefinition` during `pickup_targeting`'s read-only pass remains a named `NotYet` (load/write required)
     unless a host pre-populates `TheGlobalsDefinition` via a `WillowGlobals.GetGlobalsDefinition()` native call first.
   - A standalone `WillowGlobals.GetGlobalsDefinition()` VM native (outside the read-only HUD plan) may implement the
-    full section 2.1 first-load + challenge numbering rule, returning a named `NotYet` / error instead of crashing if
-    `DefaultGlobalsDefinitionName` fails to resolve to a `GlobalsDefinition`.
+    full section 2.1 first-load and challenge-numbering rule, returning `VmError::Script` if
+    `DefaultGlobalsDefinitionName` fails to resolve to a `GlobalsDefinition` (matching native's unguarded null
+    dereference) and marking any error raised after writing `TheGlobalsDefinition` `after_partial_writes`.
 - **`suspended(owner, pawn)`:**
-  - If `owner` is in state `Dead`, return `Ok(true)`.
-  - Otherwise, if `pawn`'s resident class chain reaches `Engine.Vehicle`, return `Ok(true)`.
-  - Otherwise, read `Pawn.DrivenVehicle`: if non-`None`, require residency and if its class chain reaches
-    `Engine.Vehicle`, return `Ok(true)`.
-  - Otherwise, if `pawn`'s class chain reaches `Engine.Pawn`, return `Ok(false)`. (Keep `NotRead` only if `pawn` or
-    `DrivenVehicle` is unloaded or does not reach `Engine.Pawn`.)
+  - If `owner` is in state `Dead`, return `true`.
+  - Otherwise, if `pawn`'s class chain reaches `Engine.Vehicle`, return `true`.
+  - Otherwise, require `pawn` resident and read `Pawn.DrivenVehicle`: if non-`None` and its handle's class chain
+    reaches `Engine.Vehicle` (no fields on `DrivenVehicle` are read, so residency on `DrivenVehicle` is not required),
+    return `true`.
+  - Otherwise, if `pawn`'s class chain reaches `Engine.Pawn`, return `false`. (Keep `NotRead` only if `pawn` is
+    unloaded or does not reach `Engine.Pawn`.)
 - **`checked_winner(hud, pawn, ...)`:**
   - Gate the `bDeleteMe` / `bIsInjured` / `bIsDead` check on `pawn`'s class chain reaching
     `WillowGame.WillowPlayerPawn`; for any other non-vehicle `Pawn` class, skip that check and proceed directly to the
     line check.
 - **`shrink_step` (`SPLIT_SCREEN`):**
   - If `owner.Player == None`: shrinking enabled (`IsSplitscreenPlayer == false`), unchanged.
-  - If `owner.Player` is resident and its class chain reaches `Engine.LocalPlayer`: read the local-player list if the
-    host/VM exposes `Engine.GamePlayers` (read-only): `GamePlayers.Length <= 1` or `owner.Player` at index `0` ->
-    shrinking enabled; `GamePlayers.Length > 1` and `owner.Player` not at index `0` -> shrinking disabled. If no
-    `GamePlayers` list is exposed by the host, retain `SPLIT_SCREEN` (`NotRead`) rather than guessing.
+  - If `owner.Player` has a class chain reaching `Engine.LocalPlayer`: read the local-player list if the host/VM
+    exposes `Engine.GamePlayers` (read-only): `GamePlayers.Length <= 1` or `owner.Player` at index `0` -> shrinking
+    enabled; `GamePlayers.Length > 1` and `owner.Player` not at index `0` -> shrinking disabled. If no `GamePlayers`
+    list is exposed by the host, retain `SPLIT_SCREEN` (`NotRead`) rather than guessing.
   - If `owner.Player` reaches `Engine.NetConnection` or `Engine.ChildConnection` (whose native `Children` / `Parent`
     pointers are not reflected UnrealScript properties), retain `NotRead` until a network layer exposes them.
-  - For any other resident `Engine.Player` subclass (not `LocalPlayer` and not `NetConnection`), `IsSplitscreenPlayer`
-    is `false` -> shrinking enabled.
+  - For any other `Engine.Player` subclass (not `LocalPlayer` and not `NetConnection`), `IsSplitscreenPlayer` is
+    `false` -> shrinking enabled.
 - **`WPlayerOwner == None`:** keep the existing plan-time refusal when the tick would raise `SawPickupable` or
   `ClearSeenPickupable`, and allow `WPlayerOwner == None` when neither event fires.
-- **`inventory_definition_of`:** add `Engine.Weapon` alongside `Engine.WillowInventory` returning `Ok(None)`, completing
+- **`inventory_definition_of`:** add `Engine.Weapon` alongside `Engine.WillowInventory` returning `None`, completing
   all 15 `WillowInventory` classes.
 - **`ParityMode::Reference`:** unchanged.
 
@@ -288,7 +292,7 @@ out CurrencyType, out CostAmount)`:
   2. **Non-local controller (`IsLocalController() == false`):** returns
      **`WillowPlayerController.RemoteNumGoldenKeysAvailable`** (`i32`, directly from the controller; no profile read).
   3. **Local controller (`IsLocalController() == true`):** calls `WillowPlayerController.GetAllAcquiredGoldenKeyData()`,
-     then sums `u32::from(entry.NumKeys) - u32::from(entry.NumKeysSpent)` (accumulated as signed `i32`) over every
+     then sums `NumKeys - NumKeysSpent` (each byte widened to unsigned 32-bit, accumulated as signed 32-bit) over every
      returned `WillowDownloadableContentManager.GoldenKeySource` entry (`0` when the list is empty).
 - **Exact behaviour of `WillowPlayerController.GetAllAcquiredGoldenKeyData()`:**
   1. Dispatches `GetProfileSettings()` on the controller via `ProcessEvent`. In the cooked script,
@@ -305,9 +309,9 @@ out CurrencyType, out CostAmount)`:
   - If `CostAmount > 0`: invokes `SpendGoldenKey()` on the controller via `ProcessEvent` exactly `CostAmount` times.
 - **Summary of `WillowPlayerController.SpendGoldenKey()` and `WriteGoldenKeyListToProfile()`:**
   - `SpendGoldenKey()` calls `GetAllAcquiredGoldenKeyData()`, locates the first entry where `NumKeysSpent < NumKeys`,
-    increments `NumKeysSpent` by `1`, calls `WriteGoldenKeyListToProfile(list)`, and if `GetNeedsProfileWrite()`
-    returns `true` and `!WorldInfo.IsMenuLevel()`, calls `SaveGame("")`. If no entry has `NumKeysSpent < NumKeys`
-    (including an empty list when `CachedProfileSettings == None`), `SpendGoldenKey()` is an exact no-op.
+    increments `NumKeysSpent` by `1`, calls `WriteGoldenKeyListToProfile(list)`, and when `GetNeedsProfileWrite()`
+    returns `true` and `WorldInfo.IsMenuLevel()` is `false`, calls `SaveGame("")`. If no entry has `NumKeysSpent <
+    NumKeys` (including an empty list when `CachedProfileSettings == None`), `SpendGoldenKey()` is an exact no-op.
   - `WriteGoldenKeyListToProfile(list)` repacks each entry into 3 bytes (collapsing `SourceId == 0` entries to
     `(0, NumKeys - NumKeysSpent, 0)`), writes setting `162` (`WPS_GoldenKeysEarned`) via
     `OnlinePlayerStorage.SetProfileSettingValueBinary` on `GetProfileSettings()`, and if that succeeds: calls
@@ -317,28 +321,30 @@ out CurrencyType, out CostAmount)`:
 ### 3.3 `ParityMode::Off` contract for Area 3
 
 - **Load-free / write-free `CanAffordToPickUpPickupable`:**
-  - **`cost_of`:** for exact class `Engine.DroppedPickup`, return `Ok(None)` (no cost); for `WillowGame.WillowPickup`
-    and its subclasses, read `bCostsToPickUp`, `CostsToPickUpType`, `CostsToPickUpAmount` as today (confirming the
-    formerly "by fit" rule); for any hypothetical synthetic `IPickupable` outside `Engine.DroppedPickup`, retain
-    `COST_QUERY` (`NotRead`).
+  - **`cost_of`:** for exact class `Engine.DroppedPickup`, return no cost (`None`); for `WillowGame.WillowPickup` and
+    its subclasses, read `bCostsToPickUp`, `CostsToPickUpType`, `CostsToPickUpAmount` as today (confirming the formerly
+    "by fit" rule); for any hypothetical synthetic `IPickupable` outside `Engine.DroppedPickup`, retain `COST_QUERY`
+    (`NotRead`).
   - **Golden-key branch (`CurrencyType == 3`):**
-    1. Determine `local`: read `WorldInfo` (refuse with `NotRead` if unloaded; if `None`, refuse with a data/null error
-       because native dereferences `WorldInfo` in `IsLocalController`). If `WorldInfo.NetMode == 0`, `local = true`;
-       else read `PlayerController.Player` (if `None`, `local = false`; else require residency and test class chain
-       against `Engine.LocalPlayer`).
-    2. If `!local`: read `WillowPlayerController.RemoteNumGoldenKeysAvailable` (`i32`) and return
-       `Ok(Value::Bool(cost_amount <= available))`.
-    3. If `local`: resolve `GetProfileSettings` on the controller (read-only when it resolves to
-       `GearboxPlayerController.GetProfileSettings`, reading `GearboxPlayerController.CachedProfileSettings`; refuse
-       with `NotRead` on a script override).
-       - If `CachedProfileSettings == None`: available keys is `0` -> return `Ok(Value::Bool(cost_amount <= 0))` (clean
-         native answer with zero Hub rulings needed!).
-       - If `CachedProfileSettings != None`: retain `GOLDEN_KEY_COUNT` (`NotRead`) until `OnlinePlayerStorage` binary
-         profile setting `162` (`WPS_GoldenKeysEarned`) is ported.
+    - Determine whether the controller is local: read `WorldInfo` (refuse write-free with `NotRead` if unloaded; if
+      `None`, return `VmError::Script` because native dereferences `WorldInfo` in `IsLocalController`). When
+      `WorldInfo.NetMode == 0` (`NM_Standalone`), the controller is local; otherwise it is local iff
+      `PlayerController.Player` is non-`None` and its handle's class chain reaches `Engine.LocalPlayer` (no fields on
+      `Player` are read, so residency on `Player` is not required).
+    - When non-local: read `WillowPlayerController.RemoteNumGoldenKeysAvailable` (`i32`) and return
+      `cost_amount <= available`.
+    - When local: resolve `GetProfileSettings` on the controller (read-only when it resolves to
+      `GearboxPlayerController.GetProfileSettings`, reading `GearboxPlayerController.CachedProfileSettings`; refuse
+      write-free with `NotRead` on a script override).
+      - When `CachedProfileSettings == None`: available keys is `0`, returning `cost_amount <= 0` (clean native answer
+        with zero Hub rulings needed).
+      - When `CachedProfileSettings != None`: retain `GOLDEN_KEY_COUNT` (`NotRead`) until `OnlinePlayerStorage` binary
+        profile setting `162` (`WPS_GoldenKeysEarned`) is ported.
 - **`PayForPickupable`:**
   - Uses the same `cost_of` rule (`Engine.DroppedPickup` -> no-op; `WillowPickup` -> read cost fields).
-  - For `CurrencyType == 3`: when `CostAmount <= 0`, exact no-op; when `CostAmount > 0`, preflight and invoke
-    `SpendGoldenKey` `CostAmount` times (note: `SpendGoldenKey` itself is a no-op when `CachedProfileSettings == None`
+  - For `CurrencyType == 3`: when `CostAmount <= 0`, exact no-op; when `CostAmount > 0`, preflight `SpendGoldenKey`
+    method lookup before invoking it `CostAmount` times, marking any error or refusal raised after a prior iteration
+    mutated state `after_partial_writes` (note: `SpendGoldenKey` itself is a no-op when `CachedProfileSettings == None`
     and can be bound separately using section 3.2).
 - **`ParityMode::Reference`:** unchanged.
 
