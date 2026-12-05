@@ -343,13 +343,22 @@ fn ensure_resident_off(vm: &Vm, o: ObjRef, what: &str) -> Result<(), VmError> {
     Ok(())
 }
 
-/// Plain property read on a resident object in Off (loads nothing).
+/// Plain scalar (`array_dim == 1`) property read on a resident object in Off (loads nothing).
 fn resident_prop_off(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<Option<Value>, VmError> {
     ensure_resident_off(vm, o, what)?;
     let class = vm.space.heap.get(o)?.class;
     let Some(p) = vm.space.prop(class, name) else {
         return Ok(None);
     };
+    if !vm.space.classes.decl(p).is_some_and(|d| d.array_dim == 1) {
+        return Err(script_error(
+            what,
+            format!(
+                "{}.{name} is not a scalar property (array_dim != 1)",
+                ow_attr::eval::class_path(&vm.space, o)
+            ),
+        ));
+    }
     Ok(Some(
         vm.space
             .read(o, ow_object::ids::PropAddr::scalar(p))?
@@ -1451,3 +1460,38 @@ mod class_achievement_tests;
 
 #[cfg(test)]
 mod effects_lifecycle_tests;
+
+#[cfg(test)]
+mod resident_prop_array_dim_tests {
+    use super::*;
+    use ow_attr::AttributeSystem;
+    use ow_core::ParityMode;
+    use ow_defs::DefStore;
+    use ow_object::heap::{ObjectSpace, Origin};
+    use ow_object::layout::{PropKind, PropertyDecl};
+
+    #[test]
+    fn resident_prop_off_rejects_static_array_property_write_free() {
+        let mut space = ObjectSpace::new();
+        let obj_cls = space.classes.define("Core.Object", None, vec![]).unwrap();
+        let mut decl = PropertyDecl::new(space.names.intern("SkillEffect"), PropKind::Bool);
+        decl.array_dim = 2;
+        let bad_cls = space
+            .classes
+            .define("Test.StaticSkillProp", Some(obj_cls), vec![decl])
+            .unwrap();
+        let obj = space.alloc(bad_cls, "BadSkill", None, Origin::Runtime).unwrap();
+        let vm = Vm::new(
+            space,
+            DefStore::new_empty(),
+            Rc::new(AttributeSystem::new_empty()),
+            ParityMode::Off,
+        );
+        let before = vm.space.heap.committed_writes();
+        match resident_prop_off(&vm, obj, "SkillEffect", "Test.ResidentPropOff") {
+            Err(VmError::Script { message, .. }) => assert!(message.contains("array_dim"), "{message}"),
+            other => panic!("expected VmError::Script for static-array SkillEffect, got {other:?}"),
+        }
+        assert_eq!(vm.space.heap.committed_writes(), before, "static-array refusal must be write-free");
+    }
+}
