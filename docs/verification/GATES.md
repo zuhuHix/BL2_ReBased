@@ -66,15 +66,16 @@ supplies evidence for future Off extensions of (1) kill XP deltas over `NATIVE_C
 `NATIVE_MISSION_SCRIPT_BRIDGE.md`, and `COMBAT_KILL_XP.md` (`CalculateExperiencePointsForKill` vehicle /
 `DamageTypeExpModifiers`, `AwardCombatExperienceToParty` `IBalancedActor.GetExpLevel()` +
 `PlayThroughBasedBalanceModifiers` at `PlaythroughToBalance - 1`, `ExpEarn(int, Source, optional ExpType)`,
-`GetExpPointsRequiredForLevel`, `GetMaxExpLevel`, `ApplyExpPointsToExpLevel` with `WPC.PlayerClass`,
-`bSuppressCoopLevelUpDing`, and `Last*Value` snapshot without `MaxValue` writes); (2) Maya's unread context resolvers
-(`SkillAttributeContextResolver` native C++ override with `AssociatedSkillPathName.PathComponentNames[5]`,
-`WillowMindAttributeContextResolver`, `StatusEffectChanceModifierResolver`,
-`CurrentProficiencySkillAttributeContextResolver`, plus scripted `DesignerAttributeContextResolver*` and
-`AIComponentAttributeContextResolver`); and (3) all remaining `NotRead` branches in Maya's evaluators
-(`WeaponActionAvailableExpressionEvaluator`, `HealthStateExpressionEvaluator`, `VehiclePassengerExpressionEvaluator`,
-`PostureStateExpressionEvaluator`, `SkillExpressionEvaluator`). No code changed, so no measured number moved. UNVERIFIED
-in game (7 on-foot lower-level kills already verified in `COMBAT_KILL_XP.md`). Decision 2026-12-04-26.
+`GetExpPointsRequiredForLevel`, `GetMaxExpLevel`, `GetExpPoints` (correcting `NATIVE_SAVE_LOAD.md:325`),
+`ApplyExpPointsToExpLevel(optional bool bCheated)` with `WPC.PlayerClass`, `bSuppressCoopLevelUpDing`, and `Last*Value`
+snapshot without `MaxValue` writes); (2) Maya's unread context resolvers (`SkillAttributeContextResolver` native C++
+override with `AssociatedSkillPathName.PathComponentNames[5]`, `WillowMindAttributeContextResolver`,
+`StatusEffectChanceModifierResolver`, `CurrentProficiencySkillAttributeContextResolver`, plus scripted
+`DesignerAttributeContextResolver*` and `AIComponentAttributeContextResolver`); and (3) all remaining `NotRead`
+branches in Maya's evaluators (`WeaponActionAvailableExpressionEvaluator`, `HealthStateExpressionEvaluator`,
+`VehiclePassengerExpressionEvaluator`, `PostureStateExpressionEvaluator`, `SkillExpressionEvaluator`). No code changed,
+so no measured number moved. UNVERIFIED in game (resulting XP for 7 on-foot lower-level kills `d = 1..4` already
+verified in `COMBAT_KILL_XP.md`; getter identity and remaining deltas UNVERIFIED). Decision 2026-12-04-26.
 
 **ANALYST-L5-LOOT-TOSS-AND-PICKUP-SPAWN (2026-12-04, pc-hummer, docs only, on
 docs/native-l5-loot-toss-and-pickup-spawn from main 98e8f38a, rebased onto ee2fe65c):** AI-assisted (Antigravity /
