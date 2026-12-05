@@ -68,13 +68,13 @@ Link 14 (`crates/ow-combat/src/run.rs`, `bleed_step` -> `bleed` -> `bleed_frame`
 
 | Native | Status on `origin/main` | Documentation Source |
 |---|---|---|
-| `StatusEffectsComponent.ClearAllStatusEffects`, `ClearPostProcessOverlayQueue`, `PlayCameraAnim`/`StopCameraAnim`, `IsLocalController`, `StopSounds`, `SetCollision`, `IsUsingVehicleEx`, `TermRagdoll`, `SetLocation`, `NoFailSetPawnLocation`, `SetRotation`, `MarkDLEsForUpdate`, `RefreshPawnGearLikenessComponents`, `SetHidden` | Bound in `crates/ow-combat/src/bleed_natives.rs` (`SetLocation` stops on collision checks / `SetZone`; see Section 5) | `NATIVE_RECENT_DAMAGE_AND_LINK14_BLEED.md`, `NATIVE_SHIELD_PENETRATION_AND_SETLOCATION.md` |
+| `StatusEffectsComponent.ClearAllStatusEffects`, `ClearPostProcessOverlayQueue`, `PlayCameraAnim`/`StopCameraAnim`, `IsLocalController`, `StopSounds`, `SetCollision`, `IsUsingVehicleEx`, `TermRagdoll`, `SetLocation`, `NoFailSetPawnLocation`, `SetRotation`, `MarkDLEsForUpdate`, `RefreshPawnGearLikenessComponents`, `SetHidden` | Bound in `crates/ow-combat/src/bleed_natives.rs` (on `origin/main`, `far_move` stops on collision checks with no `SetZone` guard and commits non-colliding moves; approved `2026-12-04-09` contract adds write-free `SetZone` `NotRead` outside the headless exception — see Section 5) | `NATIVE_RECENT_DAMAGE_AND_LINK14_BLEED.md`, `NATIVE_SHIELD_PENETRATION_AND_SETLOCATION.md` (`2026-12-04-09`) |
 | `WillowGameInfo.ResetAI` | Bound in `crates/ow-combat/src/reset_ai.rs` (`reset_ai::register`, line 195) | `NATIVE_RESET_AI_AND_SHIELD_DEPLETED.md` (decision `2026-12-04-07`) |
 | `InitRagdoll`, `SetShadowCasting`, `GetCurrentWorldInfo`, `IsSplitScreen`, `GetEffectCoordinator`, `GetCustomizationManager`, `RecordCharacterKilledEventForPlayer`, `RecordCharacterRevivedEventForPlayer`, `StopTalking` | Bound in `ow-combat/src/go_down.rs` | `NATIVE_GO_DOWN_PATH.md`, `NATIVE_STAGE15_ARM_AND_TECH_DEATH.md` |
 | `Actor.SpawnForMap`, `ActorComponent.DetachFromAny` | Bound in `ow-combat/src/l5_pickup_spawn.rs` | `NATIVE_L5_LOOT_TOSS_AND_PICKUP_SPAWN.md` |
 | `StaticTriggerTemplateEvent`, `NotifySkillEvent` | Bound in `ow-combat` (`dialog_templates.rs`, `links5_13_14.rs`) | `NATIVE_DIALOG_TEMPLATE_AND_LOOT_GAMESTAGE.md`, `NATIVE_SKILL_EVENT_DISPATCH_AND_STATUS_CLEAR.md` |
 | `WorldInfo.AllControllers`, `Actor.SetPhysics` | Bound in `ow-world` (`all_controllers.rs`, `set_physics.rs`) | `NATIVE_LINK6_AFTER_TAKE.md`, `NATIVE_ACTOR_SET_PHYSICS.md`, `NATIVE_FLOOR_TRACE_FLAGS.md` |
-| `SetInjuredDeadState`, `SetupInjuredInteraction`, `ShowScreenParticle`/`HideScreenParticle` helpers | Bound in `crates/ow-combat/src/l13_injured_tail.rs` (decision `2026-12-05-06`) | `NATIVE_L13_INJURED_TAIL.md` (`#879`) |
+| `SetInjuredDeadState`, `SetupInjuredInteraction`, `ShowScreenParticle`/`HideScreenParticle` (UnrealScript helpers — not native bindings themselves) | Natives reached by these UnrealScript helpers are bound in `crates/ow-combat/src/l13_injured_tail.rs` (implementation: decision `2026-12-05-08`) | `NATIVE_L13_INJURED_TAIL.md` (`#879`, analysis: decision `2026-12-05-06`) |
 | `Actor.SetCanTarget` | Documented in sibling analyst PR (`#851`) | `NATIVE_MISSION_KILL_CREDIT_AND_SECOND_WIND.md` |
 | `ParticleSystemComponent.SetTemplate`, `ActivateSystem` | Bound in `crates/ow-combat/src/l13_injured_tail.rs` (`l13_injured_tail::register`, lines 2009–2011); Link 13–14 slice engine flags (`ParticleEngineFlags::SLICE`) supplied in `crates/ow-cli/src/cmd/slice_gate.rs` (lines 738–754) | `NATIVE_PARTICLE_ACTIVATION.md` |
 | `PrimitiveComponent.SetRBChannel`, `SetBlockRigidBody`; `SetRBCollidesWithChannel` | `SetRBChannel` / `SetBlockRigidBody` have Off rules in `crates/ow-world/src/world/collision_setters.rs` (verify Link 14 harness registration); `SetRBCollidesWithChannel` has a presentation no-op in `crates/ow-combat/src/death.rs` | `NATIVE_LINK1_TAIL_SETTERS.md` §§2.D–2.E + Section 3.3 below |
@@ -528,12 +528,16 @@ When `WillowPlayerPawn.ResurrectAtLocation` attempts to relocate the resurrected
 `SetCollision(true, true)` (leaving `bCollideActors` and `bBlockActors` true while `WillowPlayerPawn` retains
 `bCollideWorld` true and `bNoEncroachCheck` false). `ResurrectAtLocation` invokes `Actor.SetLocation(SpawnLoc)` first
 and falls back to `WillowPlayerController.NoFailSetPawnLocation(Self, SpawnLoc)` only when `SetLocation` returns
-`false`. On `origin/main`, `crates/ow-combat/src/bleed_natives.rs` refuses `Actor.SetLocation` with `LayerAbsent` (when
-no collision model is installed) or `NotRead` (even when a no-geometry collision model is installed) whenever world
-collision, non-client placement collision, or encroachment checking is active, because Hub ruling `2026-12-04-05`
-restricted `HeadlessNoGeometryTeleport` strictly to `NoFailSetPawnLocation` and `Actor.SetRotation`. A host refusal
-aborts script execution inside `SetLocation` rather than returning `false`, so `ResurrectAtLocation` can never reach its
-`NoFailSetPawnLocation` fallback or proceed to `NotifyTeleported`. Decision `2026-12-05-11` settles this:
+`false`. On `origin/main`, `crates/ow-combat/src/bleed_natives.rs` (`far_move`) currently has no `SetZone` guard (so it
+commits non-colliding moves directly) while refusing `Actor.SetLocation` with `LayerAbsent` (when no collision model is
+installed) or `NotRead` (even when a no-geometry collision model is installed) whenever world collision, non-client
+placement collision, or encroachment checking is active, because Hub ruling `2026-12-04-05` restricted
+`HeadlessNoGeometryTeleport` strictly to `NoFailSetPawnLocation` and `Actor.SetRotation`. By contrast, the approved
+contract in `NATIVE_SHIELD_PENETRATION_AND_SETLOCATION.md` section 3.2 (decision `2026-12-04-09`) requires a write-free
+`NotRead` for the unread `SetZone` update on non-colliding moves whenever the headless no-geometry teleport exception
+does not apply. On the current `origin/main` implementation, a host refusal aborts script execution inside `SetLocation`
+rather than returning `false`, so `ResurrectAtLocation` can never reach its `NoFailSetPawnLocation` fallback or proceed
+to `NotifyTeleported`. Decision `2026-12-05-11` settles this in alignment with `2026-12-04-09`:
 
 - **Approved Hub Ruling L14-R3 (`Actor.SetLocation` under `HeadlessNoGeometryTeleport`, Option A selected in `2026-12-05-11`, aligned with `NATIVE_SHIELD_PENETRATION_AND_SETLOCATION.md` section 3.2 / decision `2026-12-04-09`):**
   - **Option A (Approved — headless no-geometry teleport exception aligned with decision `2026-12-04-09`):** Cover
@@ -703,10 +707,15 @@ verify load-free/write-free preflight on every refusal:
     - Static or immovable actor after `BegunPlay` returns `false` with zero writes and zero `harness input:` logs both
       with `HeadlessNoGeometryTeleport` off and with `HeadlessNoGeometryTeleport` enabled.
     - Outside the headless no-geometry teleport exception (when `HeadlessNoGeometryTeleport` is off, or when level
-      geometry is held with `holds_no_geometry() == false`): non-colliding moves refuse write-free with typed `NotRead`
-      for unread `SetZone` (zero writes to `Location` and `bJustTeleported`, zero `harness input:` logs), and colliding
-      moves refuse write-free (`NotRead` for `FindTouchingActors`/`SetZone`, or `false` when geometry-bearing `FindSpot`
-      reports a blocked spot).
+      geometry is held with `holds_no_geometry() == false`), matching the approved `2026-12-04-09` contract:
+      - non-colliding moves refuse write-free with typed `NotRead` for unread `SetZone` (zero writes to `Location` and
+        `bJustTeleported`, zero `harness input:` logs);
+      - world-only actors (`!bCollideActors`) that pass `FindSpot` under level geometry refuse write-free with
+        `SetZone`-only `NotRead` (zero writes to `Location` and `bJustTeleported`);
+      - colliding moves refuse write-free across all geometry/collision boundaries: `false` with zero writes when
+        geometry-bearing `FindSpot` reports a blocked spot, write-free `CheckEncroachment` `NotRead` when
+        `bCollideActors && !bNoEncroachCheck` hits an encroaching attach/overlap boundary, and write-free `NotRead` for
+        `FindTouchingActors`/`SetZone` otherwise.
     - When `HeadlessNoGeometryTeleport` is enabled and no level geometry is held (`collision_model` is `None` or
       `Some(NoLevel)` with `holds_no_geometry() == true`), with `Base == None`, `Attached` empty, and `Touching` empty:
       preflights both writes via `Heap::check_write_in` before logging or mutating either field, commits
