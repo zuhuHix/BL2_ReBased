@@ -646,9 +646,103 @@ fn the_combat_set_up_lines_have_no_runs_of_spaces() {
     for line in [
         TRACE_MISS_SETUP,
         COMBAT_COLLISION_SETUP,
+        AWARENESS_EXPOSURE_NO_LEVEL_LINE,
         ow_world::world::set_physics::BASE_STAND_IN_INPUT,
         &ow_combat::spawn_positions::setup_line(),
     ] {
         assert!(!line.contains("  "), "{line}");
     }
+}
+
+/// Lane IMPL-COMBAT-AWARENESS-WIRING (hub ruling L3-R1): `CombatAwarenessHost` answers `exposure = 1.0` (logged) ONLY
+/// when `NoLevel` (`holds_no_geometry() == true`) is installed, refuses with `LayerAbsent` when geometry is held or no
+/// collision model is installed, reads `TargetableList` via `ow_combat::reset_ai::targetables`, reads `Actor.bCanTarget`,
+/// and `install_combat_awareness_host` refuses in `ParityMode::Reference`.
+#[test]
+fn combat_awareness_host_exposure_targetables_and_can_be_targeted() {
+    use ow_ai::awareness::vm::Host;
+    use ow_core::Missing;
+    use ow_object::heap::Origin;
+    use ow_object::ids::PropAddr;
+    use ow_object::layout::{PropKind, PropertyDecl};
+    use ow_object::value::Value;
+    use ow_world::placement::{Mode, SpawnCollision, Sweep, Test};
+
+    struct WithGeometry;
+    impl SpawnCollision for WithGeometry {
+        fn box_test(&self, _: [f32; 3], _: [f32; 3], _: Mode) -> Result<Test, ow_vm::error::VmError> {
+            Ok(Test::Clear)
+        }
+        fn box_sweep(&self, _: [f32; 3], _: [f32; 3], _: [f32; 3]) -> Result<Sweep, ow_vm::error::VmError> {
+            Ok(Sweep::Clear)
+        }
+        fn point_sweep(&self, _: [f32; 3], _: [f32; 3]) -> Result<Sweep, ow_vm::error::VmError> {
+            Ok(Sweep::Clear)
+        }
+        fn holds_no_geometry(&self) -> bool {
+            false
+        }
+    }
+
+    let mut vm = bare_vm(ParityMode::Off);
+    let obj_cls = vm.space.classes.by_path("Core.Object").unwrap();
+    let b_can_target = PropertyDecl::new(vm.space.names.intern("bCanTarget"), PropKind::Bool);
+    let actor_cls = vm.space.classes.define("Engine.Actor", Some(obj_cls), vec![b_can_target]).unwrap();
+    let viewer = vm.space.alloc(actor_cls, "Viewer", None, Origin::Runtime).unwrap();
+    let target = vm.space.alloc(actor_cls, "Target", None, Origin::Runtime).unwrap();
+    let bare = vm.space.alloc(obj_cls, "Bare", None, Origin::Runtime).unwrap();
+
+    let mut host = CombatAwarenessHost;
+
+    // Without collision model -> LayerAbsent.
+    match host.exposure(&mut vm, viewer, target) {
+        Err(ow_vm::error::VmError::NotYet(n)) => {
+            assert_eq!(n.missing, Missing::LayerAbsent("level visibility raycast"));
+            assert_eq!(n.what.as_ref(), "AI line-of-sight exposure");
+        }
+        other => panic!("expected LayerAbsent without collision model, got {other:?}"),
+    }
+
+    // With non-NoLevel geometry collision model -> LayerAbsent.
+    ow_world::placement::install_collision(&mut vm, Rc::new(WithGeometry)).unwrap();
+    match host.exposure(&mut vm, viewer, target) {
+        Err(ow_vm::error::VmError::NotYet(n)) => {
+            assert_eq!(n.missing, Missing::LayerAbsent("level visibility raycast"));
+        }
+        other => panic!("expected LayerAbsent with geometry collision model, got {other:?}"),
+    }
+
+    // With NoLevel (`holds_no_geometry() == true`) -> Ok(1.0) and logs AWARENESS_EXPOSURE_NO_LEVEL_LINE.
+    let mut vm_nolevel = bare_vm(ParityMode::Off);
+    let obj2 = vm_nolevel.space.classes.by_path("Core.Object").unwrap();
+    let b2 = PropertyDecl::new(vm_nolevel.space.names.intern("bCanTarget"), PropKind::Bool);
+    let actor2 = vm_nolevel.space.classes.define("Engine.Actor", Some(obj2), vec![b2]).unwrap();
+    let v2 = vm_nolevel.space.alloc(actor2, "V2", None, Origin::Runtime).unwrap();
+    let t2 = vm_nolevel.space.alloc(actor2, "T2", None, Origin::Runtime).unwrap();
+    combat_world_collision(&mut vm_nolevel).unwrap();
+    let log_before = vm_nolevel.log.len();
+    assert_eq!(host.exposure(&mut vm_nolevel, v2, t2).unwrap(), 1.0);
+    assert_eq!(vm_nolevel.log[log_before..], [AWARENESS_EXPOSURE_NO_LEVEL_LINE.to_string()]);
+
+    // targetables() reads TargetableList.
+    assert!(host.targetables(&mut vm).unwrap().is_empty());
+    ow_combat::reset_ai::harness_register_targetable(&mut vm, viewer).unwrap();
+    ow_combat::reset_ai::harness_register_targetable(&mut vm, target).unwrap();
+    assert_eq!(host.targetables(&mut vm).unwrap(), vec![viewer, target]);
+
+    // can_be_targeted() reads Actor.bCanTarget (false by default, true when set, false if undeclared).
+    assert!(!host.can_be_targeted(&mut vm, target).unwrap());
+    let p = vm.space.prop(actor_cls, "bCanTarget").unwrap();
+    vm.space.write(target, PropAddr::scalar(p), Value::Bool(true)).unwrap();
+    assert!(host.can_be_targeted(&mut vm, target).unwrap());
+    assert!(!host.can_be_targeted(&mut vm, bare).unwrap());
+
+    // install_combat_awareness_host succeeds in Off and refuses in Reference.
+    install_combat_awareness_host(&mut vm, bare).unwrap();
+    let mut vm_ref = bare_vm(ParityMode::Reference);
+    let ref_obj = vm_ref.space.alloc(vm_ref.space.classes.by_path("Core.Object").unwrap(), "G", None, Origin::Runtime).unwrap();
+    assert!(matches!(
+        install_combat_awareness_host(&mut vm_ref, ref_obj),
+        Err(ow_vm::error::VmError::Registration { .. })
+    ));
 }

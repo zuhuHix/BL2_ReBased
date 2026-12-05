@@ -623,3 +623,136 @@ fn an_unresolved_archetype_reference_is_refused_in_off_mode_and_kept_in_referenc
         }
     }
 }
+
+/// Lane IMPL-COMBAT-AWARENESS-WIRING: `adopt` binds `AIComponent.AIDef` (from `AIClass.AIDef`) and
+/// `AIComponent.TargetingDef` (from `AIDef.TargetingDef`) with logged `harness input:` lines in `ParityMode::Off`,
+/// while leaving `ParityMode::Reference` completely untouched.
+#[test]
+fn adopt_binds_ai_def_and_targeting_def_in_off_only() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use ow_attr::AttributeSystem;
+    use ow_defs::DefStore;
+    use ow_defs::identity::IdentityPolicy;
+    use ow_object::heap::ObjectSpace;
+    use ow_package::testkit::ints;
+    use ow_package::testkit::script::{Asm, FunctionSpec, Param, ScriptToy};
+
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    const SCRIPT: u32 = 0x1 | 0x2 | 0x20000;
+    let empty_script = |t: &mut ScriptToy, owner: i32, name: &str, params: &[Param]| {
+        t.function(owner, name, params, None, &[], &FunctionSpec::new(SCRIPT, name), |_| {
+            let mut a = Asm::new();
+            a.stmt().return_nothing();
+            a.end();
+            Some(a)
+        });
+    };
+
+    let mut w = ScriptToy::with_imports(&["Class", "Function", "ObjectProperty", "ByteProperty", "IntProperty"]);
+    let obj = w.class("Object", 0);
+    let actor = w.class("Actor", obj);
+    w.prop("Byte", actor, "Role", 0, 0);
+    w.prop("Object", actor, "WorldInfo", 0, obj);
+    let pawn_cls = w.class("WillowAIPawn", actor);
+    w.prop("Int", pawn_cls, "ExpLevel", 0, 0);
+    w.prop("Int", pawn_cls, "GameStage", 0, 0);
+    w.prop("Object", pawn_cls, "AIClass", 0, obj);
+    w.prop("Object", pawn_cls, "Controller", 0, obj);
+    w.prop("Object", pawn_cls, "MyWillowMind", 0, obj);
+    let pool_params = [
+        Param { type_ref: obj, ..Param::new("Object", "Def") },
+        Param { type_ref: obj, ..Param::new("Object", "Mgr") },
+    ];
+    empty_script(&mut w, pawn_cls, "SetHealthResourcePoolDefinition", &pool_params);
+    let mind_cls = w.class("WillowMind", actor);
+    w.prop("Object", mind_cls, "AIClass", 0, obj);
+    w.prop("Object", mind_cls, "Pawn", 0, obj);
+    w.prop("Object", mind_cls, "AIComponent", 0, obj);
+    w.prop("Object", mind_cls, "MyWillowPawn", 0, obj);
+    w.prop("Object", mind_cls, "CharacterClass", 0, obj);
+    w.prop("Object", mind_cls, "ResourcePoolManager", 0, obj);
+    empty_script(&mut w, mind_cls, "InitializeCharacterClass", &[]);
+    let comp_cls = w.class("WillowAIComponent", obj);
+    w.prop("Object", comp_cls, "AIDef", 0, obj);
+    w.prop("Object", comp_cls, "TargetingDef", 0, obj);
+    let ai_class_def = w.class("AIClassDefinition", obj);
+    w.prop("Object", ai_class_def, "HealthPoolDefinition", 0, obj);
+    w.prop("Object", ai_class_def, "AIDef", 0, obj);
+    let ai_def_cls = w.class("WillowAIDefinition", obj);
+    w.prop("Object", ai_def_cls, "TargetingDef", 0, obj);
+    let targeting_cls = w.class("TargetingDefinition", obj);
+    let hp_def_cls = w.class("ResourcePoolDefinition", obj);
+    let _ = (targeting_cls, hp_def_cls);
+    let wg_bytes = w.p.build();
+
+    let mut d = ScriptToy::with_imports(&["Class"]);
+    let wg_pkg = d.p.add_import("Core", "Package", 0, "WillowGame");
+    let ai_class_imp = d.p.add_import("Core", "Class", wg_pkg, "AIClassDefinition");
+    let ai_def_imp = d.p.add_import("Core", "Class", wg_pkg, "WillowAIDefinition");
+    let tgt_imp = d.p.add_import("Core", "Class", wg_pkg, "TargetingDefinition");
+    let hp_imp = d.p.add_import("Core", "Class", wg_pkg, "ResourcePoolDefinition");
+    let mut empty = ints(&[0]);
+    empty.extend_from_slice(&d.none);
+    let hp_exp = d.p.add_export(hp_imp, "HP_Toy", empty.clone());
+    let tgt_exp = d.p.add_export(tgt_imp, "Targeting_Toy", empty);
+    let mut aidef_body = ints(&[0]);
+    aidef_body.extend(d.p.tag("TargetingDef", "ObjectProperty", &ints(&[tgt_exp])));
+    aidef_body.extend_from_slice(&d.none);
+    let aidef_exp = d.p.add_export(ai_def_imp, "AIDef_Toy", aidef_body);
+    let mut cls_body = ints(&[0]);
+    cls_body.extend(d.p.tag("HealthPoolDefinition", "ObjectProperty", &ints(&[hp_exp])));
+    cls_body.extend(d.p.tag("AIDef", "ObjectProperty", &ints(&[aidef_exp])));
+    cls_body.extend_from_slice(&d.none);
+    d.p.add_export(ai_class_imp, "CharClass_Toy", cls_body);
+    let defs_bytes = d.p.build();
+
+    for mode in [ParityMode::Off, ParityMode::Reference] {
+        let dir = std::env::temp_dir().join(format!(
+            "ow-combat-adopt-aidef-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let files: [(&str, &[u8]); 2] = [("WillowGame.upk", &wg_bytes), ("GD_ToyAI.upk", &defs_bytes)];
+        let store = DefStore::from_synthetic(&dir, &files, IdentityPolicy::FirstInScanOrder, mode).unwrap();
+        let mut vm = Vm::new(ObjectSpace::new(), store, Rc::new(AttributeSystem::new_empty()), mode);
+        vm.add_service(CombatState::default()).unwrap();
+        let pawn_id = vm.find_class("WillowGame.WillowAIPawn").unwrap();
+        let pawn = vm
+            .space
+            .alloc(pawn_id, "ToyAI", None, ow_object::heap::Origin::Runtime)
+            .unwrap();
+        let ai_cls_path = ow_core::ObjectPath::parse("GD_ToyAI.CharClass_Toy").unwrap();
+        let ai_cls_obj = vm.defs.find(&mut vm.space, &ai_cls_path).unwrap().unwrap();
+        access::set(&mut vm, pawn, "AIClass", Value::Object(Some(ai_cls_obj))).unwrap();
+
+        let enemy = adopt(&mut vm, pawn, 4, 4).unwrap();
+        let comp = access::object(&mut vm, enemy.mind, "AIComponent").unwrap().unwrap();
+        let aidef = access::object(&mut vm, comp, "AIDef").unwrap();
+        let targeting = access::object(&mut vm, comp, "TargetingDef").unwrap();
+        match mode {
+            ParityMode::Off => {
+                let aidef = aidef.expect("Off binds AIComponent.AIDef");
+                let targeting = targeting.expect("Off binds AIComponent.TargetingDef");
+                assert!(!vm.defs.is_unloaded(&vm.space, aidef), "AIDef loaded");
+                assert!(!vm.defs.is_unloaded(&vm.space, targeting), "TargetingDef loaded");
+                assert!(
+                    vm.log.iter().any(|l| l.contains("adopt bound AIComponent.AIDef")),
+                    "logs AIDef binding: {:?}",
+                    vm.log
+                );
+                assert!(
+                    vm.log.iter().any(|l| l.contains("adopt bound AIComponent.TargetingDef")),
+                    "logs TargetingDef binding: {:?}",
+                    vm.log
+                );
+            }
+            ParityMode::Reference => {
+                assert_eq!(aidef, None, "Reference leaves AIComponent.AIDef None");
+                assert_eq!(targeting, None, "Reference leaves AIComponent.TargetingDef None");
+                assert!(!vm.log.iter().any(|l| l.contains("adopt bound AIComponent.")));
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

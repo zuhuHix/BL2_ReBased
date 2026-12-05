@@ -169,6 +169,10 @@ pub fn world(cooked: &Path, mode: ParityMode) -> Result<World, VmError> {
         // Lane IMPL-COMBAT-ADD-MODIFIER-AND-PROT-TIMER (NATIVE_ADD_ATTRIBUTE_MODIFIER.md): bind `AddAttributeModifier`
         // in the combat world with #518's counter-decided partial-writes prefix. Off only, first-wins.
         ow_combat::protection_timer::bind_add_modifier(&mut world.vm)?;
+        // Lane IMPL-COMBAT-AWARENESS-WIRING (NATIVE_AI_AWARENESS.md, UNVERIFIED): bind `WillowMind.NotifyAttackedBy`,
+        // `WillowMind.IsAwareOfTarget`, and `WillowAIComponent.GetThreatLevel` in Off only (0 shadows; Reference
+        // unchanged). Without `ow_ai::awareness::vm::install`, callers receive `NotYet { LayerAbsent }`.
+        ow_ai::awareness::vm::Pack.register(&mut world.vm)?;
     }
     Ok(world)
 }

@@ -59,6 +59,13 @@ fn willow_game() -> Vec<u8> {
         Param { flags: CPF_OPT, ..Param::new("Bool", "bOnlyReadied") },
     ];
     t.function(inv_mgr, "ItemActors", &item_params, None, &[], &FunctionSpec::new(NATIVE_ITERATOR, "ItemActors"), |_| None);
+    // Lane IMPL-COMBAT-AWARENESS-WIRING: declare the three awareness natives so combat::world() binds them in Off
+    // with zero shadows and leaves them unbound in Reference.
+    let mind = t.class("WillowMind", object);
+    native_with(&mut t, mind, "NotifyAttackedBy", &[("Object", "Attacker", 0, object), ("Bool", "bDamaged", 0, 0)]);
+    native_with(&mut t, mind, "IsAwareOfTarget", &[("Object", "PotentialTarget", 0, object)]);
+    let ai_comp = t.class("WillowAIComponent", object);
+    native_with(&mut t, ai_comp, "GetThreatLevel", &[("Object", "Target", 0, object)]);
     t.build()
 }
 
@@ -208,6 +215,14 @@ fn the_combat_world_binds_the_three_once_unbound_keys_in_off_only() {
         let off = mode == ParityMode::Off;
         let attach = world.vm.find_function("Engine.Actor.AttachComponent").unwrap();
         assert_eq!(world.vm.is_bound(attach), off, "Actor.AttachComponent in {mode:?}");
+        for path in [
+            ow_ai::awareness::vm::NOTIFY_ATTACKED_BY,
+            ow_ai::awareness::vm::IS_AWARE,
+            ow_ai::awareness::vm::GET_THREAT,
+        ] {
+            let f = world.vm.find_function(path).unwrap();
+            assert_eq!(world.vm.is_bound(f), off, "{path} in {mode:?}");
+        }
         for key in [IS_PLAYER_PAWN, MIC_SET_PARENT, MIC_SET_VECTOR_PARAMETER_VALUE] {
             assert_eq!(world.vm.has_native(key), off, "{key} in {mode:?}");
         }

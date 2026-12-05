@@ -685,6 +685,84 @@ pub const COMBAT_COLLISION_SETUP: &str = "harness input: the combat world's coll
      UNVERIFIED stand-in, the hub's ruling for lane IMPL-COMBAT-WORLD-COLLISION: this world loads no level, so no \
      level geometry answers a trace or a box test)";
 
+/// Per-call harness input line when [`CombatAwarenessHost::exposure`] answers `1.0` in a mapless `NoLevel` world
+/// (approved hub ruling L3-R1; UNVERIFIED).
+pub const AWARENESS_EXPOSURE_NO_LEVEL_LINE: &str = "harness input: CombatAwarenessHost answered AI line-of-sight \
+     exposure = 1.0 (mapless NoLevel holds no occluding level geometry; hub ruling L3-R1, UNVERIFIED)";
+
+/// The Off combat slice world's [`ow_ai::awareness::vm::Host`] (lane `IMPL-COMBAT-AWARENESS-WIRING`, hub ruling L3-R1;
+/// UNVERIFIED). Reads `TargetableList` via `ow_combat::reset_ai::targetables`, reads cooked `Actor.bCanTarget`, and
+/// answers `exposure = 1.0` (logged) ONLY when the installed collision model holds no geometry (`NoLevel`); on `--map`
+/// worlds with geometry it refuses honestly with `NotYet { LayerAbsent }`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CombatAwarenessHost;
+
+impl ow_ai::awareness::vm::Host for CombatAwarenessHost {
+    fn exposure(
+        &mut self,
+        vm: &mut ow_vm::api::Vm,
+        _viewer: ow_object::ids::ObjRef,
+        _target: ow_object::ids::ObjRef,
+    ) -> Result<f32, ow_vm::error::VmError> {
+        if ow_world::placement::collision_model(vm)?.is_some_and(|m| m.holds_no_geometry()) {
+            vm.log.push(AWARENESS_EXPOSURE_NO_LEVEL_LINE.to_string());
+            return Ok(1.0);
+        }
+        Err(ow_core::NotYet::layer_absent(
+            "AI line-of-sight exposure",
+            "level visibility raycast",
+            "NATIVE_AI_AWARENESS.md",
+        )
+        .into())
+    }
+
+    fn targetables(&mut self, vm: &mut ow_vm::api::Vm) -> Result<Vec<ow_object::ids::ObjRef>, ow_vm::error::VmError> {
+        ow_combat::reset_ai::targetables(vm)
+    }
+
+    fn can_be_targeted(
+        &mut self,
+        vm: &mut ow_vm::api::Vm,
+        actor: ow_object::ids::ObjRef,
+    ) -> Result<bool, ow_vm::error::VmError> {
+        let class = vm.space.heap.get(actor)?.class;
+        let Some(prop) = vm.space.prop(class, "bCanTarget") else {
+            return Ok(false);
+        };
+        let decl = vm.space.classes.decl(prop).ok_or_else(|| ow_vm::error::VmError::Script {
+            function: "CombatAwarenessHost.can_be_targeted".to_string(),
+            message: "bCanTarget has no declaration".to_string(),
+        })?;
+        if !matches!(decl.kind, ow_object::layout::PropKind::Bool) || decl.array_dim != 1 {
+            return Err(ow_vm::error::VmError::Script {
+                function: "CombatAwarenessHost.can_be_targeted".to_string(),
+                message: "bCanTarget is not declared as a scalar bool".to_string(),
+            });
+        }
+        match vm.space.read(actor, ow_object::ids::PropAddr::scalar(prop))? {
+            ow_object::value::Value::Bool(b) => Ok(*b),
+            other => Err(ow_vm::error::VmError::Script {
+                function: "CombatAwarenessHost.can_be_targeted".to_string(),
+                message: format!("bCanTarget holds {}, not a bool", other.kind_name()),
+            }),
+        }
+    }
+}
+
+/// Installs [`CombatAwarenessHost`] on `vm` over `globals_def` (`GD_Globals.General.Globals`), Off only.
+pub(crate) fn install_combat_awareness_host(
+    vm: &mut ow_vm::api::Vm,
+    globals_def: ow_object::ids::ObjRef,
+) -> Result<(), ow_vm::error::VmError> {
+    if vm.parity != ParityMode::Off {
+        return Err(ow_vm::error::VmError::Registration {
+            key: "CombatAwarenessHost".to_string(),
+            reason: "CombatAwarenessHost is an Off harness setting; Reference installs nothing",
+        });
+    }
+    ow_ai::awareness::vm::install(vm, Rc::new(std::cell::RefCell::new(CombatAwarenessHost)), globals_def)
+}
+
 /// The slice's combat world without a map (lane IMPL-COMBAT-WORLD-COLLISION, the hub's ruling): link 9's `NoLevel`
 /// collision service, logged as [`COMBAT_COLLISION_SETUP`], then `SetPhysics`' no-floor base search under its harness
 /// setting (review of #798, R1), which logs its own line, then the combat run's spawn positions
@@ -740,6 +818,24 @@ fn run_combat(cooked: &Path, grading: Grading, ran: &mut [Option<Ran>], map: Opt
         // then the definition and its CombatMusicProperties are loaded when they are handles. Each a logged,
         // UNVERIFIED harness input.
         combat::preload_globals_definition(&mut world)?;
+        // Lane IMPL-COMBAT-AWARENESS-WIRING (hub ruling L3-R1; UNVERIFIED): install CombatAwarenessHost over the
+        // preloaded GlobalsDefinition so `WillowMind.NotifyAttackedBy` has targetables, `bCanTarget`, and mapless
+        // `NoLevel` exposure = 1.0 (while `--map` routes with geometry still refuse with `LayerAbsent`).
+        let willow_globals = world
+            .query()
+            .try_borrow()
+            .map_err(|_| ow_vm::error::VmError::ServiceBorrowed("WorldQuery"))?
+            .globals();
+        if let Some(wg) = willow_globals
+            && let Some(ow_object::value::Value::Object(Some(gdef))) =
+                ow_inventory::equip::read_prop(&world.vm, wg, "TheGlobalsDefinition")
+        {
+            if world.vm.defs.is_unloaded(&world.vm.space, gdef) {
+                world.vm.defs.ensure_loaded(&mut world.vm.space, gdef)?;
+                world.vm.log.extend(world.vm.defs.take_log());
+            }
+            install_combat_awareness_host(&mut world.vm, gdef)?;
+        }
         ow_combat::combat_music::preload_manager_inputs(&mut world.vm)?;
         // The dialog globals `AddKillStreakScore` reads (lane IMPL-LINKS-3-4-TAIL; a logged UNVERIFIED harness input).
         ow_combat::links34_tail::preload_dialog_globals(&mut world.vm)?;

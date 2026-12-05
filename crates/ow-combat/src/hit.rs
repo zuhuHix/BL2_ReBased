@@ -1507,6 +1507,36 @@ pub fn adopt(vm: &mut Vm, pawn: ObjRef, level: i32, game_stage: i32) -> Result<E
     {
         let component = instantiate_from_defaults(vm, component_class)?;
         set(vm, mind, "AIComponent", Value::Object(Some(component)))?;
+        // Off only (lane IMPL-COMBAT-AWARENESS-WIRING; UNVERIFIED): bind `AIComponent.AIDef` from `AIClass.AIDef`
+        // and `AIComponent.TargetingDef` from `AIDef.TargetingDef` when declared and present, matching live game
+        // AI start-up (`ow_ai::awareness::vm` module docs). `ParityMode::Reference` is unchanged.
+        if vm.parity == ParityMode::Off
+            && vm.space.prop(component_class, "AIDef").is_some()
+            && let Some(aidef) = object(vm, class, "AIDef")?
+        {
+            let aidef = loaded(vm, aidef)?;
+            set(vm, component, "AIDef", Value::Object(Some(aidef)))?;
+            let aidef_path = vm
+                .defs
+                .handle_path(aidef)
+                .unwrap_or_else(|| access::name_of(vm, aidef));
+            vm.log.push(format!(
+                "harness input: adopt bound AIComponent.AIDef = {aidef_path} from AIClass (UNVERIFIED)"
+            ));
+            if vm.space.prop(component_class, "TargetingDef").is_some()
+                && let Some(targeting) = object(vm, aidef, "TargetingDef")?
+            {
+                let targeting = loaded(vm, targeting)?;
+                set(vm, component, "TargetingDef", Value::Object(Some(targeting)))?;
+                let targeting_path = vm
+                    .defs
+                    .handle_path(targeting)
+                    .unwrap_or_else(|| access::name_of(vm, targeting));
+                vm.log.push(format!(
+                    "harness input: adopt bound AIComponent.TargetingDef = {targeting_path} from AIDef (UNVERIFIED)"
+                ));
+            }
+        }
     }
     set_required(vm, pawn, "Controller", Value::Object(Some(mind)), unit)?;
     set_required(vm, pawn, "MyWillowMind", Value::Object(Some(mind)), unit)?;
