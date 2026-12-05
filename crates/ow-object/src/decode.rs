@@ -1444,8 +1444,15 @@ impl<'a> ValueCx<'a> {
             return Ok(Some(o));
         }
         let pkg = self.store.shared(owner);
-        let (name, class) = match pkg.object(index) {
-            Ok(entry) => (entry.name.clone(), self.object_class(owner, &pkg, index)?),
+        let (name, class, flags, outer_template) = match pkg.object(index) {
+            Ok(entry) => (
+                entry.name.clone(),
+                self.object_class(owner, &pkg, index)?,
+                (index > 0).then_some(entry.object_flags),
+                (index > 0)
+                    .then(|| ow_package::tables::export_outer_template(&pkg.exports, index))
+                    .flatten(),
+            ),
             Err(_) if self.mode == ParityMode::Reference => {
                 let object = self
                     .space
@@ -1460,7 +1467,7 @@ impl<'a> ValueCx<'a> {
                     .ok_or_else(|| DecodeError::NoClass {
                         object: "?".to_string(),
                     })?;
-                ("?".to_string(), object)
+                ("?".to_string(), object, None, None)
             }
             Err(e) => return Err(e.into()),
         };
@@ -1472,6 +1479,11 @@ impl<'a> ValueCx<'a> {
                 index,
             },
         )?;
+        {
+            let h = self.space.heap.get_mut(o)?;
+            h.object_flags = flags;
+            h.package_outer_template = outer_template;
+        }
         self.state.resources.insert((owner, index), o);
         self.allocated(o);
         Ok(Some(o))
