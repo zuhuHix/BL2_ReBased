@@ -38,7 +38,7 @@ use std::fmt::Write as _;
 use std::rc::Rc;
 use std::time::Instant;
 
-use ow_behavior::kernel::{BehaviorId, Provider};
+use ow_behavior::kernel::{BehaviorId, PayloadElement, Provider};
 use ow_behavior::provider::BehaviorError;
 use ow_behavior::registry::Handler;
 use ow_core::fmt::{fmt_g, json_quote};
@@ -50,7 +50,7 @@ use ow_vm::api::Vm;
 use ow_vm::error::VmError;
 use ow_world::world::World;
 
-use crate::death::BehaviorEvent;
+use crate::death::{BehaviorEvent, BehaviorTarget};
 use crate::hit::access::{
     class_name, error, error_text, field, get, integer, loaded, number, object, object_of, path_of,
     set, truth,
@@ -287,6 +287,9 @@ enum Which {
     Class,
     /// Its death definition's.
     Death,
+    /// An AI definition's own provider (`AIDefinition` / `WillowAIDefinition`), keyed by definition handle so it
+    /// never collides with a cached death provider.
+    Ai(ObjRef),
 }
 
 /// One provider and how many of its trace lines the events already list. `provider` is `None` while it runs (and
@@ -297,9 +300,17 @@ struct Held {
 }
 
 /// One deferred raise: the pawn, which provider, the event, its output values, whether a pawn whose class has no
-/// provider is skipped (a broadcast's class target, as the C++ catches that error), and where the target provider
-/// stood when the event was deferred ([`Mark`]).
-type Deferred = (ObjRef, Which, String, DetMap<String, String>, bool, Mark);
+/// provider is skipped (a broadcast's class target, as the C++ catches that error), where the target provider
+/// stood when the event was deferred ([`Mark`]), and any typed event payload (`OnKilledPawn`).
+type Deferred = (
+    ObjRef,
+    Which,
+    String,
+    DetMap<String, String>,
+    bool,
+    Mark,
+    Option<Vec<PayloadElement>>,
+);
 
 /// Where a provider that was running stood when an event was deferred onto it (the order tripwire, [`with_provider`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -533,9 +544,40 @@ fn make_provider(
                 p.report_at_boundary(class, None, Vec::new());
             }
         }
+        Which::Ai(_) => {
+            for class in [
+                "GearboxFramework.Behavior_CustomEvent",
+                "GearboxFramework.Behavior_CompareBool",
+                "WillowGame.Behavior_Conditional",
+            ] {
+                p.handle(class, Handler::run(script));
+            }
+        }
     }
     p.register_consumer(vm).map_err(provider_error)?;
     Ok(p)
+}
+
+/// Resolves an `AIDefinition` / `WillowAIDefinition`'s behavior provider definition (`BehaviorProviderDefinition`,
+/// `AIBehaviorProviderDefinition`, or `ai_def` itself if it is a `BehaviorProviderDefinition`).
+fn ai_provider_definition(vm: &mut Vm, ai_def: ObjRef) -> Result<Option<ObjRef>, VmError> {
+    let class = vm.space.heap.get(ai_def)?.class;
+    for field_name in ["BehaviorProviderDefinition", "AIBehaviorProviderDefinition"] {
+        if vm.space.prop(class, field_name).is_some()
+            && let Some(prov) = object(vm, ai_def, field_name)?
+        {
+            return Ok(Some(prov));
+        }
+    }
+    if vm
+        .space
+        .classes
+        .get_layout(class)
+        .is_some_and(|l| l.path().as_str().ends_with("BehaviorProviderDefinition"))
+    {
+        return Ok(Some(ai_def));
+    }
+    Ok(None)
 }
 
 /// The definition the provider of `which` of `pawn` is made over.
@@ -554,11 +596,13 @@ fn definition_of(
             Some(d) => object(vm, d, "BehaviorProviderDefinition")?,
             None => None,
         },
+        Which::Ai(ai_def) => ai_provider_definition(vm, ai_def)?,
     };
     found.ok_or_else(|| {
         error(match which {
             Which::Class => "combat-run: the pawn's AI class has no behavior provider",
             Which::Death => "combat-run: the death definition has no behavior provider",
+            Which::Ai(_) => "combat-run: the AI definition has no behavior provider",
         })
     })
 }
@@ -743,24 +787,25 @@ fn drain(vm: &mut Vm, service: &Rc<RefCell<Providers>>) -> Result<(), VmError> {
                 Some((item, s.deferred.len()))
             }
         };
-        let Some(((pawn, which, name, outputs, skip_missing, _), rest)) = next else {
+        let Some(((pawn, which, name, outputs, skip_missing, _, payload), rest)) = next else {
             return Ok(());
         };
-        let death = if which == Which::Death {
-            object(vm, pawn, "MyDeathDef")?
-        } else {
-            None
+        let death = match which {
+            Which::Death => object(vm, pawn, "MyDeathDef")?,
+            Which::Ai(ai_def) => Some(ai_def),
+            Which::Class => None,
         };
         let deferred_again = if skip_missing && !has_class_provider(vm, pawn)? {
             false
         } else {
-            fire_or_defer(vm, pawn, which, death, &name, &outputs)?
+            fire_or_defer(vm, pawn, which, death, &name, &outputs, payload.as_deref())?
         };
         let mut s = borrow(service)?;
         if deferred_again {
             let which = match which {
                 Which::Class => "class",
                 Which::Death => "death",
+                Which::Ai(_) => "AI definition",
             };
             return Err(error(format!(
                 "combat-run: {name} was raised on the {which} provider of a pawn while that provider is held outside the raise"
@@ -775,8 +820,8 @@ fn drain(vm: &mut Vm, service: &Rc<RefCell<Providers>>) -> Result<(), VmError> {
     )))
 }
 
-/// Fires `name` with `outputs` on the provider of `which` of `pawn` and lists what ran, or defers it when that
-/// provider is running. True when it was deferred.
+/// Fires `name` with `outputs` (and optional typed `payload`) on the provider of `which` of `pawn` and lists what ran,
+/// or defers it when that provider is running. True when it was deferred.
 fn fire_or_defer(
     vm: &mut Vm,
     pawn: ObjRef,
@@ -784,15 +829,41 @@ fn fire_or_defer(
     death: Option<ObjRef>,
     name: &str,
     outputs: &DetMap<String, String>,
+    payload: Option<&[PayloadElement]>,
 ) -> Result<bool, VmError> {
     let done = with_provider(vm, pawn, which, death, |vm, p, reported| {
-        p.fire_event(vm, name, outputs, -1, &[])
-            .map_err(provider_error)?;
+        if let Some(elems) = payload {
+            p.check_payload(name, elems).map_err(provider_error)?;
+            let p_before = p.state_snapshot();
+            if let Err(e) = p.fire_event_with(vm, name, outputs, 0, Some(elems)) {
+                let err = provider_error(e);
+                return Err(match err {
+                    VmError::NotYet(n) if p.state_snapshot() != p_before => {
+                        n.after_partial_writes().into()
+                    }
+                    other => other,
+                });
+            }
+        } else {
+            p.fire_event(vm, name, outputs, -1, &[])
+                .map_err(provider_error)?;
+        }
         report_lines(vm, p, reported)
     })?;
     if done.is_none() {
         let mark = held_mark(vm, pawn, which)?;
-        defer(vm, (pawn, which, name.to_string(), outputs.clone(), false, mark))?;
+        defer(
+            vm,
+            (
+                pawn,
+                which,
+                name.to_string(),
+                outputs.clone(),
+                false,
+                mark,
+                payload.map(<[PayloadElement]>::to_vec),
+            ),
+        )?;
         return Ok(true);
     }
     Ok(false)
@@ -825,6 +896,22 @@ fn report_lines(vm: &Vm, p: &mut Provider, reported: &mut usize) -> Result<(), V
 /// own event ([`as_raise`]).
 fn raise_behavior_event(vm: &mut Vm, event: &BehaviorEvent) -> Result<(), VmError> {
     as_raise(vm, |vm| {
+        if event.target == BehaviorTarget::AiDefinition {
+            if let Some(ai_def) = event.definition
+                && ai_provider_definition(vm, ai_def)?.is_some()
+            {
+                fire_or_defer(
+                    vm,
+                    event.pawn,
+                    Which::Ai(ai_def),
+                    Some(ai_def),
+                    &event.name,
+                    &DetMap::new(),
+                    event.payload.as_deref(),
+                )?;
+            }
+            return Ok(());
+        }
         let definition = match event.definition {
             Some(d) => Some(d),
             None => object(vm, event.pawn, "MyDeathDef")?,
@@ -832,8 +919,15 @@ fn raise_behavior_event(vm: &mut Vm, event: &BehaviorEvent) -> Result<(), VmErro
         let none = DetMap::new();
         let mut death_deferred = false;
         if definition.is_some() {
-            death_deferred =
-                fire_or_defer(vm, event.pawn, Which::Death, definition, &event.name, &none)?;
+            death_deferred = fire_or_defer(
+                vm,
+                event.pawn,
+                Which::Death,
+                definition,
+                &event.name,
+                &none,
+                event.payload.as_deref(),
+            )?;
         }
         if event.broadcast {
             // The C++ order is [death provider, class provider]: once the death share waits, the class share waits
@@ -844,12 +938,28 @@ fn raise_behavior_event(vm: &mut Vm, event: &BehaviorEvent) -> Result<(), VmErro
                 let mark = held_mark(vm, event.pawn, Which::Class)?;
                 defer(
                     vm,
-                    (event.pawn, Which::Class, event.name.clone(), none, true, mark),
+                    (
+                        event.pawn,
+                        Which::Class,
+                        event.name.clone(),
+                        none,
+                        true,
+                        mark,
+                        event.payload.clone(),
+                    ),
                 )?;
                 return Ok(());
             }
             if has_class_provider(vm, event.pawn)? {
-                fire_or_defer(vm, event.pawn, Which::Class, None, &event.name, &none)?;
+                fire_or_defer(
+                    vm,
+                    event.pawn,
+                    Which::Class,
+                    None,
+                    &event.name,
+                    &none,
+                    event.payload.as_deref(),
+                )?;
             }
         }
         Ok(())
@@ -933,7 +1043,7 @@ fn raise_take_damage(vm: &mut Vm, event: &TakeDamageEvent) -> Result<(), VmError
     outputs.insert("DamageSource".to_string(), source);
     let pawn = event.pawn;
     as_raise(vm, |vm| {
-        fire_or_defer(vm, pawn, Which::Class, None, "OnTakeDamage", &outputs).map(|_| ())
+        fire_or_defer(vm, pawn, Which::Class, None, "OnTakeDamage", &outputs, None).map(|_| ())
     })
 }
 

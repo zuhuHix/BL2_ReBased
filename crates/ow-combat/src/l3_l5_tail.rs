@@ -41,7 +41,7 @@ use ow_vm::api::{NativeCall, Vm};
 use ow_vm::error::VmError;
 use ow_world::pools::after_partial_writes;
 
-use crate::death::BehaviorEvent;
+use crate::death::{BehaviorEvent, BehaviorTarget};
 use crate::hit::{bind_fn, this, with_state};
 
 /// Where these rules are recorded.
@@ -91,9 +91,9 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
     bind_fn(vm, UNCHARM, uncharm)?;
     bind_fn(vm, ON_REVIVED_PLAYER_MASTER, on_revived_player_master)?;
     bind_fn(vm, ON_KILLED_PAWN, on_killed_pawn)?;
-    bind_fn(vm, ENGINE_GLOBALS_NOTIFY_ACTOR_DIED, notify_actor_died)?;
-    bind_fn(vm, GEARBOX_GLOBALS_NOTIFY_ACTOR_DIED, notify_actor_died)?;
-    bind_fn(vm, WILLOW_GLOBALS_NOTIFY_ACTOR_DIED, notify_actor_died)?;
+    bind_fn(vm, ENGINE_GLOBALS_NOTIFY_ACTOR_DIED, notify_actor_died_engine_base)?;
+    bind_fn(vm, GEARBOX_GLOBALS_NOTIFY_ACTOR_DIED, notify_actor_died_subclass)?;
+    bind_fn(vm, WILLOW_GLOBALS_NOTIFY_ACTOR_DIED, notify_actor_died_subclass)?;
     bind_fn(vm, SEQ_ACT_LATENT_ABORT_FOR, seq_act_latent_abort_for)?;
     bind_fn(vm, ACTOR_SET_NET_UPDATE_TIME, actor_set_net_update_time)?;
     bind_fn(vm, GET_WILLOW_PLAYER_PAWN, get_willow_player_pawn)?;
@@ -426,13 +426,16 @@ fn enemy_target_changed(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
             false
         } else {
             require_resident(c.vm, enemy, "Enemy", WHAT)?;
-            let enemy_dead = c
-                .vm
-                .space
-                .heap
-                .get(enemy)?
-                .state
-                .is_some_and(|n| c.vm.space.names.text(n).eq_ignore_ascii_case("Dead"));
+            let enemy_dead = match ow_vm::states::is_in_state_load_free(c.vm, enemy, "Dead")? {
+                Some(dead) => dead,
+                None => {
+                    return Err(NotYet::not_read(
+                        format!("{WHAT}: Enemy state chain for IsInState('Dead') is not loaded"),
+                        RECORD,
+                    )
+                    .into());
+                }
+            };
             if enemy_dead {
                 false
             } else {
@@ -748,7 +751,9 @@ fn get_hit_region_from_bone_name(c: &mut NativeCall<'_>) -> Result<Value, VmErro
         }
     };
 
-    let want_text = c.vm.space.names.text(bone_name).into_owned();
+    if c.vm.space.names.get(bone_name).is_none() {
+        return Err(bad(WHAT, format!("BoneName: unknown NameId {bone_name:?}")));
+    }
     for region in region_list.into_iter().flatten() {
         require_resident(c.vm, region, "HitRegionList element", WHAT)?;
         let (p_bones, kind) = scalar_prop(c.vm, region, "RegionBoneNames", WHAT)?;
@@ -771,7 +776,10 @@ fn get_hit_region_from_bone_name(c: &mut NativeCall<'_>) -> Result<Value, VmErro
                     format!("RegionBoneNames[{bi}] holds {}, not a name", b.kind_name()),
                 ));
             };
-            if *bn == bone_name || c.vm.space.names.text(*bn).eq_ignore_ascii_case(&want_text) {
+            if c.vm.space.names.get(*bn).is_none() {
+                return Err(bad(WHAT, format!("RegionBoneNames[{bi}]: unknown NameId {bn:?}")));
+            }
+            if *bn == bone_name {
                 return Ok(Value::Object(Some(region)));
             }
         }
@@ -1111,37 +1119,66 @@ fn dispatch_ai_provider_event(
 
             let payload_vec: Option<Vec<PayloadElement>> = killed_arg.map(|k| vec![PayloadElement::object(k)]);
 
-            // Preflight check_payload across every matching provider before firing any event.
+            // Preflight check_payload across every matching provider before firing any event; propagate BOTH layers.
             if let Some(ref payload) = payload_vec {
                 for path in &matched_paths {
-                    kernel_natives::with_provider(c.vm, pid, path, |_vm, prov| {
+                    if let Some(inner) = kernel_natives::with_provider(c.vm, pid, path, |_vm, prov| {
                         prov.check_payload(event_name, payload)
                             .map_err(|e| match e {
                                 BehaviorError::Vm(v) => v,
                                 other => bad(what, other.to_string()),
                             })
-                    })?;
+                    })? {
+                        inner?;
+                    }
                 }
             }
 
-            // Fire events with #518 counter-guarded partial-writes marking.
-            let marks = |vm: &Vm| (vm.space.heap.committed_writes(), vm.rng.draws(), vm.defs.load_transitions());
+            // Fire events with VM-counter + provider-state partial-writes tracking, propagating BOTH Result layers.
+            let marks = |vm: &Vm| {
+                (
+                    vm.space.heap.committed_writes(),
+                    vm.rng.draws(),
+                    vm.defs.load_transitions(),
+                    vm.class_code_loads(),
+                )
+            };
             let before = marks(c.vm);
+            let mut any_provider_mutated = false;
             let empty_outputs = DetMap::new();
             for path in &matched_paths {
-                let res = kernel_natives::with_provider(c.vm, pid, path, |vm, prov| {
-                    prov.fire_event_with(vm, event_name, &empty_outputs, 0, payload_vec.as_deref())
+                let outer = kernel_natives::with_provider(c.vm, pid, path, |vm, prov| {
+                    let p_before = prov.state_snapshot();
+                    let inner = prov
+                        .fire_event_with(vm, event_name, &empty_outputs, 0, payload_vec.as_deref())
                         .map_err(|e| match e {
                             BehaviorError::Vm(v) => v,
                             other => bad(what, other.to_string()),
-                        })
+                        });
+                    let p_mutated = prov.state_snapshot() != p_before;
+                    (inner, p_mutated)
                 });
-                match res {
-                    Ok(_) => {}
-                    Err(VmError::NotYet(n)) if marks(c.vm) != before => {
-                        return Err(n.after_partial_writes().into());
+                match outer {
+                    Ok(Some((Ok(()), p_mutated))) => {
+                        if p_mutated {
+                            any_provider_mutated = true;
+                        }
                     }
-                    Err(e) => return Err(e),
+                    Ok(Some((Err(e), p_mutated))) => {
+                        let moved = any_provider_mutated || p_mutated || marks(c.vm) != before;
+                        return Err(match e {
+                            VmError::NotYet(n) if moved => n.after_partial_writes().into(),
+                            other => other,
+                        });
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        let moved = any_provider_mutated || marks(c.vm) != before;
+                        return Err(match e {
+                            VmError::NotYet(n) if moved => n.after_partial_writes().into(),
+                            other => other,
+                        });
+                    }
                 }
             }
             Ok(Value::None)
@@ -1150,7 +1187,14 @@ fn dispatch_ai_provider_event(
             let (pawn_opt, hook_opt) =
                 with_state(c.vm, |s| (s.consumers.get(&pid).copied(), s.on_behavior_event.clone()))?;
             if let (Some(pawn), Some(hook)) = (pawn_opt, hook_opt) {
-                let marks = |vm: &Vm| (vm.space.heap.committed_writes(), vm.rng.draws(), vm.defs.load_transitions());
+                let marks = |vm: &Vm| {
+                    (
+                        vm.space.heap.committed_writes(),
+                        vm.rng.draws(),
+                        vm.defs.load_transitions(),
+                        vm.class_code_loads(),
+                    )
+                };
                 let before = marks(c.vm);
                 let event = BehaviorEvent {
                     pawn,
@@ -1158,6 +1202,8 @@ fn dispatch_ai_provider_event(
                     killer: killed,
                     name: event_name.to_string(),
                     broadcast: false,
+                    target: BehaviorTarget::AiDefinition,
+                    payload: killed_arg.map(|k| vec![PayloadElement::object(k)]),
                 };
                 match hook(c.vm, &event) {
                     Ok(()) => {}
@@ -1412,23 +1458,34 @@ fn targetable_allegiance_map_non_empty(vm: &Vm, tlist: ObjRef, what: &str) -> Re
     }
 }
 
-fn notify_actor_died(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+fn notify_actor_died_engine_base(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    notify_actor_died_impl(c, false)
+}
+
+fn notify_actor_died_subclass(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    notify_actor_died_impl(c, true)
+}
+
+fn notify_actor_died_impl(c: &mut NativeCall<'_>, check_population: bool) -> Result<Value, VmError> {
     const WHAT: &str = "GearboxEngineGlobals.NotifyActorDied";
     let me = this(c, WHAT)?;
     require_resident(c.vm, me, "receiver", WHAT)?;
     let actor_opt = opt_obj_arg(c, 0, "TheActor", WHAT)?;
     let _keep_body = bool_arg(c, 1, "bKeepBody", WHAT)?;
 
-    // GearboxGlobals / WillowGlobals layer: ThePopulationMaster (when declared on receiver).
-    let class = c.vm.space.heap.get(me)?.class;
-    if c.vm.space.prop(class, "ThePopulationMaster").is_some() {
-        let (_, pop_master) = read_obj(c.vm, me, "ThePopulationMaster", WHAT)?;
-        if pop_master.is_some() {
-            return Err(NotYet::not_read(
-                "GearboxGlobals.NotifyActorDied: ThePopulationMaster actor-died notification",
-                RECORD,
-            )
-            .into());
+    // GearboxGlobals / WillowGlobals layer ONLY (not Engine.GearboxEngineGlobals base entry point):
+    // ThePopulationMaster when declared on receiver.
+    if check_population {
+        let class = c.vm.space.heap.get(me)?.class;
+        if c.vm.space.prop(class, "ThePopulationMaster").is_some() {
+            let (_, pop_master) = read_obj(c.vm, me, "ThePopulationMaster", WHAT)?;
+            if pop_master.is_some() {
+                return Err(NotYet::not_read(
+                    "GearboxGlobals.NotifyActorDied: ThePopulationMaster actor-died notification",
+                    RECORD,
+                )
+                .into());
+            }
         }
     }
 
@@ -1498,7 +1555,7 @@ fn notify_actor_died(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
         .into());
     }
 
-    let mut kept: Vec<Value> = Vec::with_capacity(entries.len());
+    let mut found_match = false;
     for (i, item) in entries.iter().enumerate() {
         let target_obj = match item {
             Value::Interface(o) | Value::Object(o) => *o,
@@ -1511,19 +1568,21 @@ fn notify_actor_died(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
             }
         };
         if target_obj == Some(actor) {
-            continue;
+            found_match = true;
         }
-        kept.push(item.clone());
     }
 
-    if kept.len() == entries.len() {
+    if !found_match {
         return Ok(Value::None);
     }
 
-    let next = Value::Array(Rc::new(kept));
-    check_write(c.vm, tlist, PropAddr::scalar(p_full), &next)?;
-    c.vm.space.write(tlist, PropAddr::scalar(p_full), next)?;
-    Ok(Value::None)
+    // NATIVE_ACTOR_DESTROY_ENGINE_NOTIFICATION.md §1.1 (Layer 4): UnRegisterTargetable evaluates an unresolved
+    // ITargetable guard virtual that can block removal before editing FullTargetableList -> refuse write-free.
+    Err(NotYet::not_read(
+        "TargetableList.UnRegisterTargetable: ITargetable unregister guard virtual on matching FullTargetableList entry",
+        "docs/verification/NATIVE_ACTOR_DESTROY_ENGINE_NOTIFICATION.md",
+    )
+    .into())
 }
 
 // ---------------------------------------------------------------------------------------------------------------

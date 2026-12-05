@@ -897,11 +897,25 @@ fn notify_actor_died_unregisters_targetable_and_refuses_population_master_or_all
     let gbx = f.vm.instantiate(f.willow_globals_cls, "WillowGlobals_0").unwrap();
     f.set(gbx, "TheTargetableList", Value::Object(Some(tlist)));
 
-    // PopulationMaster == None -> unregisters target_a from FullTargetableList.
-    f.vm.call(fn_gbx, Some(gbx), vec![Value::Object(Some(target_a)), Value::Bool(false)])
+    // Non-matching ITargetable with empty allegiance map -> exact no-op (0 writes).
+    let target_c = f.vm.instantiate(targ_pawn_cls, "TargetC").unwrap();
+    let w_noop = f.vm.space.heap.committed_writes();
+    f.vm.call(fn_gbx, Some(gbx), vec![Value::Object(Some(target_c)), Value::Bool(false)])
         .unwrap();
+    assert_eq!(f.vm.space.heap.committed_writes(), w_noop);
+
+    // Matching ITargetable in FullTargetableList -> refuses write-free with NotRead for unresolved ITargetable guard.
+    let e_guard = f
+        .vm
+        .call(fn_gbx, Some(gbx), vec![Value::Object(Some(target_a)), Value::Bool(false)])
+        .unwrap_err();
+    assert!(
+        matches!(e_guard, VmError::NotYet(ref n) if n.missing == Missing::NotRead && n.what.contains("ITargetable unregister guard")),
+        "expected ITargetable unregister guard refusal, got {e_guard:?}"
+    );
+    assert_eq!(f.vm.space.heap.committed_writes(), w_noop);
     let Value::Array(rem) = f.get(tlist, "FullTargetableList") else { panic!() };
-    assert_eq!(*rem, vec![Value::Interface(Some(target_b))]);
+    assert_eq!(*rem, vec![Value::Interface(Some(target_a)), Value::Interface(Some(target_b))]);
 
     // Non-empty TargetableAllegianceMap -> NotRead with 0 writes.
     f.set(
@@ -1253,4 +1267,350 @@ fn enemy_target_changed_rejects_non_finite_threat_sum_before_clamping() {
         .unwrap_err();
     assert!(matches!(err, VmError::Script { .. }), "expected Script error on threat overflow, got {err:?}");
     assert_eq!(f.vm.space.heap.committed_writes(), w0);
+}
+
+/// PR #889 Sol r1 findings 3 & 4:
+/// - Finding 4: direct Engine.GearboxEngineGlobals.NotifyActorDied on a WillowGlobals receiver skips the subclass
+///   ThePopulationMaster check and goes straight to TheTargetableList; GearboxGlobals / WillowGlobals run it.
+/// - Finding 3: matching FullTargetableList entry refuses write-free for the unresolved ITargetable unregister guard.
+#[test]
+fn sol_r1_notify_actor_died_engine_base_skips_population_check_and_matching_entry_refuses_guard() {
+    let mut f = Fixture::new(ParityMode::Off);
+    let obj = PropKind::Object { class: f.object };
+    let fn_eng = f.declare(
+        f.eng_globals_cls,
+        ENGINE_GLOBALS_NOTIFY_ACTOR_DIED,
+        vec![("TheActor", obj.clone(), 0), ("bKeepBody", PropKind::Bool, 0)],
+        None,
+    );
+    let fn_gbx = f.declare(
+        f.gbx_globals_cls,
+        GEARBOX_GLOBALS_NOTIFY_ACTOR_DIED,
+        vec![("TheActor", obj.clone(), 0), ("bKeepBody", PropKind::Bool, 0)],
+        None,
+    );
+    let fn_wil = f.declare(
+        f.willow_globals_cls,
+        WILLOW_GLOBALS_NOTIFY_ACTOR_DIED,
+        vec![("TheActor", obj, 0), ("bKeepBody", PropKind::Bool, 0)],
+        None,
+    );
+    register(&mut f.vm).unwrap();
+
+    let targ_cls = f
+        .vm
+        .space
+        .classes
+        .define("WillowGame.SolR1TargetPawn", Some(f.itargetable_cls), vec![])
+        .unwrap();
+    let listed = f.vm.instantiate(targ_cls, "ListedPawn").unwrap();
+    let unlisted = f.vm.instantiate(targ_cls, "UnlistedPawn").unwrap();
+    let tlist = f.vm.instantiate(f.targetable_list_cls, "TList_SolR1").unwrap();
+    f.set(
+        tlist,
+        "FullTargetableList",
+        Value::Array(Rc::new(vec![Value::Interface(Some(listed))])),
+    );
+
+    let gbx = f.vm.instantiate(f.willow_globals_cls, "WillowGlobals_SolR1").unwrap();
+    let pop = f.vm.instantiate(f.object, "PopMaster_SolR1").unwrap();
+    f.set(gbx, "ThePopulationMaster", Value::Object(Some(pop)));
+    f.set(gbx, "TheTargetableList", Value::Object(Some(tlist)));
+
+    // 1. Subclass entry points (GearboxGlobals / WillowGlobals) hit ThePopulationMaster -> NotRead, 0 writes.
+    let w0 = f.vm.space.heap.committed_writes();
+    for f_sub in [fn_gbx, fn_wil] {
+        let e = f
+            .vm
+            .call(f_sub, Some(gbx), vec![Value::Object(Some(unlisted)), Value::Bool(false)])
+            .unwrap_err();
+        assert!(
+            matches!(e, VmError::NotYet(ref n) if n.missing == Missing::NotRead && n.what.contains("ThePopulationMaster")),
+            "subclass NotifyActorDied must check ThePopulationMaster: {e:?}"
+        );
+    }
+    assert_eq!(f.vm.space.heap.committed_writes(), w0);
+
+    // 2. Engine-base entry point skips ThePopulationMaster on a WillowGlobals receiver:
+    //    - unlisted target -> clean Ok(None) with 0 writes;
+    //    - listed target -> reaches TheTargetableList and refuses write-free on ITargetable guard (NOT ThePopulationMaster).
+    f.vm.call(fn_eng, Some(gbx), vec![Value::Object(Some(unlisted)), Value::Bool(false)])
+        .unwrap();
+    assert_eq!(f.vm.space.heap.committed_writes(), w0);
+    let e_base = f
+        .vm
+        .call(fn_eng, Some(gbx), vec![Value::Object(Some(listed)), Value::Bool(false)])
+        .unwrap_err();
+    assert!(
+        matches!(e_base, VmError::NotYet(ref n) if n.missing == Missing::NotRead && n.what.contains("ITargetable unregister guard")),
+        "engine-base NotifyActorDied must bypass ThePopulationMaster and hit the ITargetable guard: {e_base:?}"
+    );
+    assert_eq!(f.vm.space.heap.committed_writes(), w0);
+    let Value::Array(items) = f.get(tlist, "FullTargetableList") else { panic!() };
+    assert_eq!(*items, vec![Value::Interface(Some(listed))]);
+}
+
+/// PR #889 Sol r1 finding 6: `EnemyTargetChanged` must treat states derived from `Dead` as dead (via load-free state
+/// chain query) and refuse write-free with `NotRead` when the enemy's state chain is not yet loaded.
+#[test]
+fn sol_r1_enemy_target_changed_handles_child_state_of_dead_and_refuses_unloaded_chain() {
+    use ow_defs::identity::IdentityPolicy;
+    use ow_package::testkit::reflect::{property_payload, toy_array_of, toy_struct};
+    use ow_package::testkit::script::{FunctionSpec, Param, ScriptToy};
+    use ow_package::testkit::{Export, ints};
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    static NEXT_ST: AtomicU32 = AtomicU32::new(0);
+
+    fn add_state(t: &mut ScriptToy, owner: i32, name: &str, parent: i32) -> i32 {
+        let none = t.none;
+        let mut payload = ints(&[0]);
+        payload.extend_from_slice(&none);
+        payload.extend_from_slice(&ints(&[0, parent, 0, 0, 0, 0, 0]));
+        payload.extend_from_slice(&ints(&[0, 0])); // memory_size, script_size
+        payload.extend_from_slice(&0u32.to_le_bytes()); // probe_mask
+        payload.extend_from_slice(&0xFFFFu16.to_le_bytes()); // NO_LABEL_TABLE
+        payload.extend_from_slice(&0u16.to_le_bytes()); // state flags
+        payload.extend_from_slice(&ints(&[0])); // function map count
+        let mut export = Export::new(t.import("State"), name, payload);
+        export.outer = owner;
+        export.super_ = parent;
+        t.p.add_export_with(export)
+    }
+
+    let mut t = ScriptToy::with_imports(&[
+        "Class",
+        "Function",
+        "State",
+        "ScriptStruct",
+        "ObjectProperty",
+        "FloatProperty",
+        "BoolProperty",
+        "NameProperty",
+        "ArrayProperty",
+        "StructProperty",
+    ]);
+    let obj = t.class("Object", 0);
+    // Core.Object.GotoState(optional name NewState, optional name Label, optional bool bForceEvents, optional bool bKeepStack).
+    let goto_spec = FunctionSpec::new(0x0400, "GotoState");
+    let opt = |kind: &str, name: &str| Param {
+        flags: 0x10, // CPF_OptionalParm
+        ..Param::new(kind, name)
+    };
+    t.function(
+        obj,
+        "GotoState",
+        &[
+            opt("Name", "NewState"),
+            opt("Name", "Label"),
+            opt("Bool", "bForceEvents"),
+            opt("Bool", "bKeepStack"),
+        ],
+        None,
+        &[],
+        &goto_spec,
+        |_| None,
+    );
+
+    let actor = t.class("Actor", obj);
+    let wi = t.class("WorldInfo", actor);
+    t.prop("Float", wi, "TimeSeconds", 0, 0);
+    t.prop("Object", actor, "WorldInfo", 0, wi);
+
+    let ai_comp = t.class("AIComponent", obj);
+    t.prop("Object", ai_comp, "CurrentTarget", 0, actor);
+
+    let mind = t.class("ToyEnemyMind", actor);
+    t.prop("Object", mind, "AIComponent", 0, ai_comp);
+    let dead_state = add_state(&mut t, mind, "Dead", 0);
+    let _dead_child = add_state(&mut t, mind, "DeadRagdoll", dead_state);
+    let _alive_state = add_state(&mut t, mind, "AlivePatrol", 0);
+
+    let cm_params = t.class("CombatMusicParams", obj);
+    t.prop("Float", cm_params, "HighestThreatAllowed", 0, 0);
+    t.prop("Float", cm_params, "RequiredThreatValueIfTargeted", 0, 0);
+    let cm_mgr = t.class("CombatMusicManager", actor);
+    let tps = toy_struct(&mut t, cm_mgr, "TargetedPlayerState", None);
+    t.prop("Object", tps, "Enemy", 0, actor);
+    t.prop("Object", tps, "Player", 0, actor);
+    t.prop("Float", tps, "InitialThreat", 0, 0);
+    t.prop("Float", tps, "StoppedTargetingPlayerTime", 0, 0);
+    toy_array_of(&mut t, cm_mgr, "TargetedPlayerStates", "Struct", tps);
+    t.prop("Float", cm_mgr, "CurrentThreatValue", 0, 0);
+    t.prop("Float", cm_mgr, "TimeOfNewCombatAction", 0, 0);
+    t.prop("Float", cm_mgr, "UpdateThreatDelta", 0, 0);
+    t.prop("Bool", cm_mgr, "bCombatMusicManagerEnabled", 0, 0);
+    t.prop("Float", cm_mgr, "LastTimeMusicTimedOut", 0, 0);
+    t.prop("Float", cm_mgr, "MaxDurationOfThisMoratorium", 0, 0);
+    t.prop("Object", cm_mgr, "CombatMusicParams", 0, cm_params);
+    let etc_spec = FunctionSpec::new(0x0400, "EnemyTargetChanged");
+    let enemy_p = Param { type_ref: actor, ..Param::new("Object", "Enemy") };
+    let force_p = Param { flags: 0x10, ..Param::new("Bool", "bForceRemove") };
+    t.function(cm_mgr, "EnemyTargetChanged", &[enemy_p, force_p], None, &[], &etc_spec, |_| None);
+    let _ = property_payload;
+
+    let bytes = t.p.build();
+    let dir = std::env::temp_dir().join(format!(
+        "ow-combat-solr1-f6-{}-{}",
+        std::process::id(),
+        NEXT_ST.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let defs = DefStore::from_synthetic(
+        &dir,
+        &[("WillowGame.upk", &bytes)],
+        IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+    )
+    .unwrap();
+    let mut vm = Vm::new(
+        ObjectSpace::new(),
+        defs,
+        Rc::new(AttributeSystem::new_empty()),
+        ParityMode::Off,
+    );
+    ow_vm::natives_core::register(&mut vm).unwrap();
+    register(&mut vm).unwrap();
+
+    let wi_cls = vm.find_class("WillowGame.WorldInfo").unwrap();
+    let mind_cls = vm.find_class("WillowGame.ToyEnemyMind").unwrap();
+    let aic_cls = vm.find_class("WillowGame.AIComponent").unwrap();
+    let params_cls = vm.find_class("WillowGame.CombatMusicParams").unwrap();
+    let mgr_cls = vm.find_class("WillowGame.CombatMusicManager").unwrap();
+    let tps_sid = vm.space.classes.struct_by_path("WillowGame.CombatMusicManager.TargetedPlayerState").unwrap();
+    let fn_etc = vm.find_method(mgr_cls, "EnemyTargetChanged", None).unwrap().unwrap();
+    let fn_goto = vm.find_method(mind_cls, "GotoState", None).unwrap().unwrap();
+
+    let world = vm.instantiate(wi_cls, "World_0").unwrap();
+    let p_ts = vm.space.prop(wi_cls, "TimeSeconds").unwrap();
+    vm.space.write(world, PropAddr::scalar(p_ts), Value::Float(10.0)).unwrap();
+
+    let params = vm.instantiate(params_cls, "Params_0").unwrap();
+    let enemy = vm.instantiate(mind_cls, "Enemy_0").unwrap();
+    let aic = vm.instantiate(aic_cls, "AIC_0").unwrap();
+    let player = vm.instantiate(wi_cls, "Player_0").unwrap();
+    let p_ct = vm.space.prop(aic_cls, "CurrentTarget").unwrap();
+    vm.space.write(aic, PropAddr::scalar(p_ct), Value::Object(Some(player))).unwrap();
+    let p_aic = vm.space.prop(mind_cls, "AIComponent").unwrap();
+    vm.space.write(enemy, PropAddr::scalar(p_aic), Value::Object(Some(aic))).unwrap();
+
+    let mgr = vm.instantiate(mgr_cls, "Mgr_0").unwrap();
+    let p_wi = vm.space.prop(mgr_cls, "WorldInfo").unwrap();
+    vm.space.write(mgr, PropAddr::scalar(p_wi), Value::Object(Some(world))).unwrap();
+    let p_params = vm.space.prop(mgr_cls, "CombatMusicParams").unwrap();
+    vm.space.write(mgr, PropAddr::scalar(p_params), Value::Object(Some(params))).unwrap();
+    let p_cur = vm.space.prop(mgr_cls, "CurrentThreatValue").unwrap();
+    vm.space.write(mgr, PropAddr::scalar(p_cur), Value::Float(20.0)).unwrap();
+    let p_tps = vm.space.prop(mgr_cls, "TargetedPlayerStates").unwrap();
+    let tps_layout = vm.space.classes.struct_layout(tps_sid).unwrap();
+    let mut fields = vec![Value::None; tps_layout.fields().count()];
+    for (fname, fval) in [
+        ("Enemy", Value::Object(Some(enemy))),
+        ("Player", Value::Object(Some(player))),
+        ("InitialThreat", Value::Float(10.0)),
+        ("StoppedTargetingPlayerTime", Value::Float(0.0)),
+    ] {
+        let nid = vm.space.names.find(fname).unwrap();
+        let (idx, _) = tps_layout.field(nid).unwrap();
+        fields[idx as usize] = fval;
+    }
+    let entry_val = Value::Struct(Rc::new(StructValue { ty: tps_sid, fields }));
+    vm.space.write(mgr, PropAddr::scalar(p_tps), Value::array(vec![entry_val])).unwrap();
+
+    // Case A: heap.state = DeadRagdoll BEFORE any GotoState loaded its parent chain -> refuses write-free NotRead.
+    let dead_ragdoll_name = vm.space.names.intern("DeadRagdoll");
+    vm.space.heap.get_mut(enemy).unwrap().state = Some(dead_ragdoll_name);
+    let w0 = vm.space.heap.committed_writes();
+    let l0 = vm.defs.load_transitions();
+    let err = vm
+        .call(fn_etc, Some(mgr), vec![Value::Object(Some(enemy)), Value::Bool(false)])
+        .unwrap_err();
+    assert!(
+        matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead),
+        "unloaded state chain must refuse write-free NotRead: {err:?}"
+    );
+    assert_eq!(vm.space.heap.committed_writes(), w0);
+    assert_eq!(vm.defs.load_transitions(), l0);
+
+    // Case B: Once enemy enters DeadRagdoll via GotoState (loading DeadRagdoll -> Dead), EnemyTargetChanged
+    // recognizes IsInState('Dead') == true and REMOVES the entry (instead of retaining it despite CurrentTarget != None).
+    vm.space.heap.get_mut(enemy).unwrap().state = None;
+    vm.call(fn_goto, Some(enemy), vec![Value::Name(dead_ragdoll_name)]).unwrap();
+    vm.call(fn_etc, Some(mgr), vec![Value::Object(Some(enemy)), Value::Bool(false)])
+        .unwrap();
+    let Value::Array(after) = vm.space.read(mgr, PropAddr::scalar(p_tps)).unwrap() else { panic!() };
+    assert!(
+        after.is_empty(),
+        "enemy in child state DeadRagdoll extending Dead must be removed (not retained), got {after:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// PR #889 Sol r1 finding 7: `GetHitRegionFromBoneName` must reject a foreign `NameId` (interned in another VM) with
+/// a clean `VmError::Script` instead of panicking in `NameTable::text`.
+#[test]
+fn sol_r1_get_hit_region_from_bone_name_rejects_foreign_name_id_without_panicking() {
+    let mut f = Fixture::new(ParityMode::Off);
+    let obj = PropKind::Object { class: f.object };
+    let arr_obj = PropKind::Array(Box::new(obj.clone()));
+    let fn_id = f.declare(
+        f.hit_helper_cls,
+        GET_HIT_REGION_FROM_BONE_NAME,
+        vec![
+            ("BoneName", PropKind::Name, 0),
+            ("DefaultRegion", obj, 0),
+            ("HitRegionList", arr_obj, PropertyDecl::OUT),
+        ],
+        Some(PropKind::Object { class: f.object }),
+    );
+    register(&mut f.vm).unwrap();
+
+    let helper = f.vm.instantiate(f.hit_helper_cls, "Helper_Foreign").unwrap();
+    let region = f.vm.instantiate(f.hit_region_cls, "Region_Foreign").unwrap();
+    let valid_bone = f.vm.space.names.intern("Head");
+    f.set(region, "RegionBoneNames", Value::array(vec![Value::Name(valid_bone)]));
+
+    // Intern enough names in an unrelated ObjectSpace so its NameId index is outside `f.vm.space.names`.
+    let mut other_space = ObjectSpace::new();
+    let mut foreign = NameId::NONE;
+    let target_n = f.vm.space.names.len() + 32;
+    for i in 0..target_n {
+        foreign = other_space.names.intern(&format!("ForeignBoneA{i}Z"));
+    }
+    assert!(f.vm.space.names.get(foreign).is_none());
+
+    // 1. Foreign BoneName argument -> clean VmError::Script, no panic.
+    let err_arg = f
+        .vm
+        .call(
+            fn_id,
+            Some(helper),
+            vec![
+                Value::Name(foreign),
+                Value::Object(None),
+                Value::array(vec![Value::Object(Some(region))]),
+            ],
+        )
+        .unwrap_err();
+    assert!(matches!(err_arg, VmError::Script { .. }), "expected Script error for foreign BoneName, got {err_arg:?}");
+
+    // 2. Foreign NameId inside RegionBoneNames -> clean VmError::Script, no panic.
+    f.set(region, "RegionBoneNames", Value::array(vec![Value::Name(foreign)]));
+    let err_elem = f
+        .vm
+        .call(
+            fn_id,
+            Some(helper),
+            vec![
+                Value::Name(valid_bone),
+                Value::Object(None),
+                Value::array(vec![Value::Object(Some(region))]),
+            ],
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err_elem, VmError::Script { .. }),
+        "expected Script error for foreign RegionBoneNames entry, got {err_elem:?}"
+    );
 }

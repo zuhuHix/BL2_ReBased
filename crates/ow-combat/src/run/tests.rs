@@ -504,6 +504,8 @@ fn reentry_vm_in(mode: ParityMode) -> Reentry {
                 killer: None,
                 name: name.into(),
                 broadcast,
+                target: BehaviorTarget::Death,
+                payload: None,
             };
             match at {
                 Some((which, len)) => marked(vm, pawn, which, len, |vm| hook(vm, &raised)),
@@ -518,6 +520,8 @@ fn reentry_vm_in(mode: ParityMode) -> Reentry {
                 killer: None,
                 name: name.into(),
                 broadcast,
+                target: BehaviorTarget::Death,
+                payload: None,
             };
             hook(vm, &raised)
         };
@@ -571,6 +575,8 @@ fn raise_death(r: &mut Reentry, name: &str) {
         killer: None,
         name: name.into(),
         broadcast: false,
+        target: BehaviorTarget::Death,
+        payload: None,
     };
     raise_behavior_event(&mut r.vm, &event).unwrap();
 }
@@ -655,6 +661,8 @@ fn a_broadcast_in_the_middle_of_a_death_sequence_is_not_yet_in_off_and_a_note_in
         killer: None,
         name: "Chain".into(),
         broadcast: false,
+        target: BehaviorTarget::Death,
+        payload: None,
     };
     let e = raise_behavior_event(&mut r.vm, &event).unwrap_err();
     assert!(matches!(&e, VmError::NotYet(n) if matches!(n.missing, ow_core::Missing::NotPorted)), "{e:?}");
@@ -697,6 +705,8 @@ fn a_raise_by_the_last_behavior_is_not_tripped_and_an_unmarked_one_is_judged_con
             killer: None,
             name: "Late".into(),
             broadcast: false,
+            target: BehaviorTarget::Death,
+            payload: None,
         };
         let raised = raise_behavior_event(&mut r.vm, &event);
         match mode {
@@ -737,6 +747,8 @@ fn events_deferred_by_a_deferred_event_trip_on_the_second_deferral_onto_one_prov
         killer: None,
         name: "E1".into(),
         broadcast: false,
+        target: BehaviorTarget::Death,
+        payload: None,
     };
     let e = raise_behavior_event(&mut r.vm, &event).unwrap_err();
     assert!(matches!(&e, VmError::NotYet(n) if matches!(n.missing, ow_core::Missing::NotPorted)), "{e:?}");
@@ -756,7 +768,7 @@ fn a_broadcasts_class_share_onto_the_running_class_provider_is_checked() {
         let mut r = reentry_vm_in(mode);
         let pawn = r.pawn;
         let raised = as_raise(&mut r.vm, |vm| {
-            fire_or_defer(vm, pawn, Which::Class, None, "Up", &DetMap::new()).map(|_| ())
+            fire_or_defer(vm, pawn, Which::Class, None, "Up", &DetMap::new(), None).map(|_| ())
         });
         match mode {
             ParityMode::Off => {
@@ -3922,4 +3934,404 @@ fn spawn_player_joins_controller_before_writing_pawn_role_and_world_info() {
         "expected literal harness join log line: {:?}",
         vm.log
     );
+}
+
+/// PR #889 Sol r1 finding 1: Kernel-owned `AIDefinition.OnKilledPawn` must propagate BOTH `with_provider` Result
+/// layers during preflight and firing, and mark post-provider-mutation refusals with `after_partial_writes` even when
+/// `heap.committed_writes()` did not change.
+#[test]
+fn sol_r1_kernel_on_killed_pawn_propagates_errors_and_marks_provider_partial_writes() {
+    use ow_behavior::kernel::natives as kernel_natives;
+    use ow_behavior::registry::{Handler, register as register_behavior};
+    use ow_core::ObjectPath;
+    use ow_object::layout::{PropKind, PropertyDecl};
+    use ow_object::value::StructValue;
+    use ow_vm::api::{FunctionDecl, NativePack};
+    use packages::{Seq, Spec, VLink, beh, ev, install, provider_package};
+
+    // 1. BadPayloadProv: OnKilledPawn outputs to a BVAR_NamedKismetVariable -> check_payload refuses with NotYet.
+    let mut bad_ev = ev("OnKilledPawn", (0, 1));
+    bad_ev.vars = (0, 1);
+    let bad_seq = Seq {
+        name: "BadSeq",
+        enabled_on_spawn: Some(true),
+        events: vec![bad_ev],
+        behaviors: vec![beh("B0", "Behavior_ToySame", (0, 0))],
+        links: vec![(0, 0, 0.0)],
+        variables: vec![("KismetKilled", "BVAR_NamedKismetVariable")],
+        vlinks: vec![VLink("Killed", "BVARLINK_Output", 0, (0, 1))],
+        linked: vec![0],
+        ..Seq::default()
+    };
+
+    // 2. FailFireProv: OnKilledPawn outputs to a BVAR_Object (passes check_payload), fires (mutating trigger_count
+    //    and variable live object with 0 heap writes!), and its behavior handler refuses with NotYet.
+    let mut fail_ev = ev("OnKilledPawn", (0, 1));
+    fail_ev.vars = (0, 1);
+    let fail_seq = Seq {
+        name: "FailSeq",
+        enabled_on_spawn: Some(true),
+        events: vec![fail_ev],
+        behaviors: vec![beh("B1", "Behavior_ToySame", (0, 0))],
+        links: vec![(0, 0, 0.0)],
+        variables: vec![("KilledObj", "BVAR_Object")],
+        vlinks: vec![VLink("Killed", "BVARLINK_Output", 0, (0, 1))],
+        linked: vec![0],
+        ..Seq::default()
+    };
+
+    let mut d = ow_package::testkit::reflect::Declarations::new(&["Object", "Int", "Struct"]);
+    let core = d.p.add_import("Core", "Package", 0, "Core");
+    let object = d.p.add_import("Core", "Class", core, "Object");
+    let ai_def_cls = d.cls("AIDefinition", object);
+    d.prop("Object", ai_def_cls, "BehaviorProviderDefinition", object);
+
+    let mut files = install(&[
+        ("BadPayloadProv", provider_package(&Spec::new("BadPayloadProv", vec![bad_seq], vec![]))),
+        ("FailFireProv", provider_package(&Spec::new("FailFireProv", vec![fail_seq], vec![]))),
+    ]);
+    files.push(("SolR1Kernel.upk".into(), d.build()));
+    let dir = std::env::temp_dir().join(format!(
+        "ow-combat-solr1-f1-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let refs: Vec<(&str, &[u8])> = files.iter().map(|(n, b)| (n.as_str(), b.as_slice())).collect();
+    let defs = DefStore::from_synthetic(&dir, &refs, IdentityPolicy::FirstInScanOrder, ParityMode::Off).unwrap();
+    let mut vm = Vm::new(
+        ObjectSpace::new(),
+        defs,
+        Rc::new(AttributeSystem::new_empty()),
+        ParityMode::Off,
+    );
+    let _guard = Dir(dir);
+
+    let obj_cls = vm.find_class("Core.Object").unwrap();
+    let n_pid = vm.space.names.intern("PID");
+    let handle_st = vm
+        .space
+        .classes
+        .define_struct(
+            "GearboxFramework.BehaviorConsumerHandle",
+            None,
+            vec![PropertyDecl::new(n_pid, PropKind::Int)],
+        )
+        .unwrap();
+    let bk_cls = vm
+        .space
+        .classes
+        .define("GearboxFramework.BehaviorKernel", Some(obj_cls), vec![])
+        .unwrap();
+    let p_consumer = PropertyDecl::new(
+        vm.space.names.intern("Consumer"),
+        PropKind::Object { class: obj_cls },
+    );
+    let r_handle = PropertyDecl::new(
+        vm.space.names.intern("ReturnValue"),
+        PropKind::Struct(handle_st),
+    );
+    let p_handle_out = PropertyDecl::new(
+        vm.space.names.intern("ConsumerHandle"),
+        PropKind::Struct(handle_st),
+    )
+    .with_flags(PropertyDecl::OUT);
+    let p_prov_def = PropertyDecl::new(
+        vm.space.names.intern("ProviderDefinition"),
+        PropKind::Object { class: obj_cls },
+    );
+    let p_killed = PropertyDecl::new(
+        vm.space.names.intern("Killed"),
+        PropKind::Object { class: obj_cls },
+    );
+    let f_reg_consumer = vm
+        .declare_function(
+            FunctionDecl::native(
+                ObjectPath::parse("GearboxFramework.BehaviorKernel.RegisterBehaviorConsumer").unwrap(),
+                "BehaviorKernel.RegisterBehaviorConsumer(object)",
+            )
+            .with_owner(bk_cls)
+            .with_params(vec![p_consumer])
+            .with_result(r_handle),
+        )
+        .unwrap();
+    let f_init_prov = vm
+        .declare_function(
+            FunctionDecl::native(
+                ObjectPath::parse("GearboxFramework.BehaviorKernel.IntializeBehaviorProviderForConsumer").unwrap(),
+                "BehaviorKernel.IntializeBehaviorProviderForConsumer(out BehaviorConsumerHandle,object)",
+            )
+            .with_owner(bk_cls)
+            .with_params(vec![p_handle_out.clone(), p_prov_def]),
+        )
+        .unwrap();
+    let ai_cls = vm.find_class("SolR1Kernel.AIDefinition").unwrap();
+    let f_on_killed = vm
+        .declare_function(
+            FunctionDecl::native(
+                ObjectPath::parse(crate::l3_l5_tail::ON_KILLED_PAWN).unwrap(),
+                "AIDefinition.OnKilledPawn(out BehaviorConsumerHandle,object)",
+            )
+            .with_owner(ai_cls)
+            .with_params(vec![p_handle_out, p_killed]),
+        )
+        .unwrap();
+
+    ow_behavior::kernel::natives::Pack.register(&mut vm).unwrap();
+    crate::l3_l5_tail::register(&mut vm).unwrap();
+    register_behavior(
+        &mut vm,
+        "WillowGame.Behavior_ToySame",
+        Handler::run(|_vm, _p, _id, _ev| {
+            Err(BehaviorError::Vm(
+                NotYet::not_ported("synthetic failing behavior with zero heap writes", crate::l3_l5_tail::RECORD)
+                    .into(),
+            ))
+        }),
+    )
+    .unwrap();
+
+    let consumer = vm.instantiate(obj_cls, "Consumer_0").unwrap();
+    let victim = vm.instantiate(obj_cls, "Victim_0").unwrap();
+    let bad_bpd = def(&mut vm, "BadPayloadProv");
+    let fail_bpd = def(&mut vm, "FailFireProv");
+    let bad_path = ow_behavior::provider::stock_path(&vm, bad_bpd).unwrap();
+    let fail_path = ow_behavior::provider::stock_path(&vm, fail_bpd).unwrap();
+
+    let reg = vm.call(f_reg_consumer, None, vec![Value::Object(Some(consumer))]).unwrap();
+    let handle_val = reg.ret.clone();
+    let pid = kernel_natives::consumer_pid(&vm, &handle_val).unwrap();
+    vm.call(f_init_prov, None, vec![handle_val.clone(), Value::Object(Some(bad_bpd))])
+        .unwrap();
+    vm.call(f_init_prov, None, vec![handle_val.clone(), Value::Object(Some(fail_bpd))])
+        .unwrap();
+
+    // Case A: Unsupported payload fails in preflight (NOT swallowed) and consumes 0 triggers.
+    let ai_bad = vm.instantiate(ai_cls, "AiBad").unwrap();
+    crate::hit::access::set(&mut vm, ai_bad, "BehaviorProviderDefinition", Value::Object(Some(bad_bpd))).unwrap();
+    let err_pre = vm
+        .call(f_on_killed, Some(ai_bad), vec![handle_val.clone(), Value::Object(Some(victim))])
+        .unwrap_err();
+    assert!(
+        matches!(&err_pre, VmError::NotYet(n) if !ow_core::notyet::is_partial_writes(&n.what)),
+        "unsupported payload must propagate preflight NotYet cleanly without partial-writes: {err_pre:?}"
+    );
+    let bad_triggers = kernel_natives::with_provider(&mut vm, pid, &bad_path, |_vm, p| {
+        p.event_trigger_count("OnKilledPawn")
+    })
+    .unwrap()
+    .unwrap();
+    assert_eq!(bad_triggers, 0, "preflight refusal must not consume any trigger");
+
+    // Case B: Firing error propagates (NOT swallowed) AND carries after_partial_writes because provider state
+    // (trigger_count + variable) mutated even though heap.committed_writes() did NOT change.
+    let ai_fail = vm.instantiate(ai_cls, "AiFail").unwrap();
+    crate::hit::access::set(&mut vm, ai_fail, "BehaviorProviderDefinition", Value::Object(Some(fail_bpd))).unwrap();
+    let writes_before = vm.space.heap.committed_writes();
+    let err_fire = vm
+        .call(f_on_killed, Some(ai_fail), vec![handle_val, Value::Object(Some(victim))])
+        .unwrap_err();
+    assert_eq!(vm.space.heap.committed_writes(), writes_before, "0 heap writes occurred");
+    assert!(
+        matches!(&err_fire, VmError::NotYet(n) if ow_core::notyet::is_partial_writes(&n.what)),
+        "post-provider-mutation firing error must propagate with after_partial_writes: {err_fire:?}"
+    );
+    let fail_triggers = kernel_natives::with_provider(&mut vm, pid, &fail_path, |_vm, p| {
+        p.event_trigger_count("OnKilledPawn")
+    })
+    .unwrap()
+    .unwrap();
+    assert_eq!(fail_triggers, 1, "provider trigger_count moved before handler refused");
+    let _ = StructValue { ty: handle_st, fields: vec![] };
+}
+
+/// PR #889 Sol r1 finding 2: Combat-owned `AIDefinition.OnKilledPawn` must route to `Which::Ai(ai_def)` (NOT
+/// `Which::Death`), even when a death provider is already cached on the pawn, and carry the `Killed` payload through
+/// both immediate and deferred dispatch.
+#[test]
+fn sol_r1_combat_owned_ai_event_routes_to_ai_provider_with_killed_payload_despite_cached_death_provider() {
+    use ow_behavior::kernel::natives as kernel_natives;
+    use ow_behavior::registry::{Handler, register as register_behavior};
+    use ow_core::ObjectPath;
+    use ow_object::layout::{PropKind, PropertyDecl};
+    use ow_object::value::StructValue;
+    use ow_vm::api::{FunctionDecl, NativePack};
+    use packages::{Seq, Spec, VLink, beh, ev, install, provider_package};
+
+    let death_seq = Seq {
+        name: "DeathSeq",
+        enabled_on_spawn: Some(true),
+        events: vec![ev("OnPlayDeathPizazz", (0, 1)), ev("OnKilledPawn", (1, 1))],
+        behaviors: vec![
+            beh("DeathPizazz", "Behavior_ToySame", (0, 0)),
+            beh("DeathWrongTarget", "Behavior_ToySame", (0, 0)),
+        ],
+        links: vec![(0, -1, 0.0), (1, -1, 0.0)],
+        ..Seq::default()
+    };
+    let mut ai_ev = ev("OnKilledPawn", (0, 1));
+    ai_ev.vars = (0, 1);
+    let ai_seq = Seq {
+        name: "AiSeq",
+        enabled_on_spawn: Some(true),
+        events: vec![ai_ev],
+        behaviors: vec![beh("AiGotKill", "Behavior_ToySame", (0, 0))],
+        links: vec![(0, 0, 0.0)],
+        variables: vec![("KilledPawn", "BVAR_Object")],
+        vlinks: vec![VLink("Killed", "BVARLINK_Output", 0, (0, 1))],
+        linked: vec![0],
+        ..Seq::default()
+    };
+
+    let mut d = ow_package::testkit::reflect::Declarations::new(&["Object"]);
+    let core = d.p.add_import("Core", "Package", 0, "Core");
+    let object = d.p.add_import("Core", "Class", core, "Object");
+    let pawn_cls = d.cls("ToyAiPawn", object);
+    d.prop("Object", pawn_cls, "AIClass", object);
+    d.prop("Object", pawn_cls, "MyDeathDef", object);
+    let holder_cls = d.cls("ToyHolder", object);
+    d.prop("Object", holder_cls, "BehaviorProviderDefinition", object);
+
+    let mut files = install(&[
+        ("ToyDeathOnly", provider_package(&Spec::new("ToyDeathOnly", vec![death_seq], vec![]))),
+        ("ToyAiDef", provider_package(&Spec::new("ToyAiDef", vec![ai_seq], vec![]))),
+    ]);
+    files.push(("SolR1AiRoute.upk".into(), d.build()));
+    let dir = std::env::temp_dir().join(format!(
+        "ow-combat-solr1-f2-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let refs: Vec<(&str, &[u8])> = files.iter().map(|(n, b)| (n.as_str(), b.as_slice())).collect();
+    let defs = DefStore::from_synthetic(&dir, &refs, IdentityPolicy::FirstInScanOrder, ParityMode::Off).unwrap();
+    let mut vm = Vm::new(
+        ObjectSpace::new(),
+        defs,
+        Rc::new(AttributeSystem::new_empty()),
+        ParityMode::Off,
+    );
+    let _guard = Dir(dir);
+
+    ow_vm::natives_core::register(&mut vm).unwrap();
+    crate::hit::Pack.register(&mut vm).unwrap();
+    vm.add_service(Providers::default()).unwrap();
+    crate::hit::with_state(&vm, |s| {
+        s.on_behavior_event = Some(Rc::new(raise_behavior_event));
+    })
+    .unwrap();
+
+    let obj_cls = vm.find_class("Core.Object").unwrap();
+    let holder_id = vm.find_class("SolR1AiRoute.ToyHolder").unwrap();
+    let n_pid = vm.space.names.intern("PID");
+    let handle_st = vm
+        .space
+        .classes
+        .define_struct(
+            "GearboxFramework.BehaviorConsumerHandle",
+            None,
+            vec![PropertyDecl::new(n_pid, PropKind::Int)],
+        )
+        .unwrap();
+    let p_handle_out = PropertyDecl::new(
+        vm.space.names.intern("ConsumerHandle"),
+        PropKind::Struct(handle_st),
+    )
+    .with_flags(PropertyDecl::OUT);
+    let p_killed = PropertyDecl::new(
+        vm.space.names.intern("Killed"),
+        PropKind::Object { class: obj_cls },
+    );
+    let f_on_killed = vm
+        .declare_function(
+            FunctionDecl::native(
+                ObjectPath::parse(crate::l3_l5_tail::ON_KILLED_PAWN).unwrap(),
+                "AIDefinition.OnKilledPawn(out BehaviorConsumerHandle,object)",
+            )
+            .with_owner(holder_id)
+            .with_params(vec![p_handle_out, p_killed]),
+        )
+        .unwrap();
+    crate::l3_l5_tail::register(&mut vm).unwrap();
+
+    let pawn = make(&mut vm, "SolR1AiRoute.ToyAiPawn");
+    let victim1 = make(&mut vm, "SolR1AiRoute.ToyAiPawn");
+    let victim2 = make(&mut vm, "SolR1AiRoute.ToyAiPawn");
+    let death_bpd = def(&mut vm, "ToyDeathOnly");
+    let ai_bpd = def(&mut vm, "ToyAiDef");
+    let death_holder = make(&mut vm, "SolR1AiRoute.ToyHolder");
+    let ai_holder = make(&mut vm, "SolR1AiRoute.ToyHolder");
+    crate::hit::access::set(&mut vm, death_holder, "BehaviorProviderDefinition", Value::Object(Some(death_bpd))).unwrap();
+    crate::hit::access::set(&mut vm, ai_holder, "BehaviorProviderDefinition", Value::Object(Some(ai_bpd))).unwrap();
+    crate::hit::access::set(&mut vm, pawn, "MyDeathDef", Value::Object(Some(death_holder))).unwrap();
+
+    let pid = kernel_natives::allocate(&mut vm, crate::death::CONSUMER_OWNER, 200).unwrap();
+    crate::hit::with_state(&vm, |s| {
+        s.consumers.insert(pid, pawn);
+    })
+    .unwrap();
+    let handle_val = Value::Struct(Rc::new(StructValue {
+        ty: handle_st,
+        fields: vec![Value::Int(pid)],
+    }));
+
+    // Track every (behavior_name, live_killed_object) observed; on the first AiGotKill, raise a nested
+    // OnKilledPawn(victim2) onto the SAME running AI provider to exercise deferred dispatch with payload.
+    let seen: Rc<RefCell<Vec<(String, Option<ObjRef>)>>> = Rc::new(RefCell::new(Vec::new()));
+    let seen_c = Rc::clone(&seen);
+    let nested_sent = Rc::new(std::cell::Cell::new(false));
+    let nested_flag = Rc::clone(&nested_sent);
+    let handle_nested = handle_val.clone();
+    register_behavior(
+        &mut vm,
+        "WillowGame.Behavior_ToySame",
+        Handler::run(move |vm, p, id, _ev| {
+            let bname = p.behavior(id).name.clone();
+            let live = p.variables("AiSeq").first().and_then(|v| v.live);
+            seen_c.borrow_mut().push((bname.clone(), live));
+            if bname == "AiGotKill" && !nested_flag.get() {
+                nested_flag.set(true);
+                vm.call(f_on_killed, Some(ai_holder), vec![handle_nested.clone(), Value::Object(Some(victim2))])
+                    .map_err(BehaviorError::Vm)?;
+            }
+            Ok(Vec::new())
+        }),
+    )
+    .unwrap();
+
+    // 1. Pre-populate and cache Which::Death on `pawn`.
+    let death_ev = BehaviorEvent {
+        pawn,
+        definition: Some(death_holder),
+        killer: None,
+        name: "OnPlayDeathPizazz".into(),
+        broadcast: false,
+        target: BehaviorTarget::Death,
+        payload: None,
+    };
+    raise_behavior_event(&mut vm, &death_ev).unwrap();
+    assert_eq!(seen.borrow().as_slice(), &[("DeathPizazz".to_string(), None)]);
+
+    // 2. Call AIDefinition.OnKilledPawn(handle, victim1): must hit Which::Ai(ai_holder) (NOT cached Which::Death)
+    //    with Killed == Some(victim1), then drain the deferred nested OnKilledPawn with Killed == Some(victim2).
+    vm.call(f_on_killed, Some(ai_holder), vec![handle_val, Value::Object(Some(victim1))])
+        .unwrap();
+    assert_eq!(
+        seen.borrow().as_slice(),
+        &[
+            ("DeathPizazz".to_string(), None),
+            ("AiGotKill".to_string(), Some(victim1)),
+            ("AiGotKill".to_string(), Some(victim2)),
+        ],
+        "AI provider must receive both immediate (victim1) and deferred (victim2) Killed payloads without hitting DeathWrongTarget"
+    );
+    let death_kill_count = providers(&vm)
+        .unwrap()
+        .borrow()
+        .held
+        .get(&(pawn, Which::Death))
+        .and_then(|h| h.provider.as_ref())
+        .map(|p| p.event_trigger_count("OnKilledPawn"))
+        .unwrap();
+    assert_eq!(death_kill_count, 0, "cached Which::Death provider must not receive AI events");
 }

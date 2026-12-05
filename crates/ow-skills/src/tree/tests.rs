@@ -1420,3 +1420,133 @@ fn register_initialize_and_has_trained_defer_markers_until_actually_bound() {
         vm.native_shadows()
     );
 }
+
+/// PR #889 Sol r1 finding 5: Registering `init::Pack` (or `register_query_natives`) before `AllSkillsOfType`,
+/// `AllSkills`, `HasTrainedASkillOfType`, and `GetActionSkill` are declared must NOT permanently skip declarations
+/// arriving later; registering `tree::Pack` afterwards binds every iterator and native with zero `native_shadows()`
+/// and zero duplicate-iterator errors.
+#[test]
+fn sol_r1_register_query_natives_defers_markers_for_iterators_and_action_skill_until_declared() {
+    use ow_core::ObjectPath;
+    use ow_object::heap::ObjectSpace;
+    use ow_vm::api::{FunctionDecl, NativePack};
+
+    let mut vm = Vm::new(
+        ObjectSpace::new(),
+        DefStore::new_empty(),
+        Rc::new(AttributeSystem::new_empty()),
+        ParityMode::Off,
+    );
+    vm.audit_native_shadows();
+
+    // 1. Register init::Pack + register_query_natives BEFORE WillowGame.PlayerSkillTree functions are declared.
+    super::init::Pack.register(&mut vm).unwrap();
+    register_query_natives(&mut vm).unwrap();
+
+    // 2. Declare AllSkillsOfType, AllSkills, HasTrainedASkillOfType, GetActionSkill, and Initialize later.
+    let obj_cls = vm.space.classes.define("Core.Object", None, vec![]).unwrap();
+    let pst_cls = vm
+        .space
+        .classes
+        .define("WillowGame.PlayerSkillTree", Some(obj_cls), vec![])
+        .unwrap();
+    let p_type = PropertyDecl::new(vm.space.names.intern("SkillType"), PropKind::Byte { enum_: None });
+    let p_out = PropertyDecl::new(vm.space.names.intern("SkillDef"), PropKind::Object { class: obj_cls })
+        .with_flags(PropertyDecl::OUT);
+    let f_of_type = vm
+        .declare_function(
+            FunctionDecl::native(
+                ObjectPath::parse(ALL_SKILLS_OF_TYPE).unwrap(),
+                "PlayerSkillTree.AllSkillsOfType(byte,out object)",
+            )
+            .with_owner(pst_cls)
+            .with_params(vec![p_type.clone(), p_out.clone()]),
+        )
+        .unwrap();
+    let f_all = vm
+        .declare_function(
+            FunctionDecl::native(
+                ObjectPath::parse(ALL_SKILLS).unwrap(),
+                "PlayerSkillTree.AllSkills(out object)",
+            )
+            .with_owner(pst_cls)
+            .with_params(vec![p_out]),
+        )
+        .unwrap();
+    let r_bool = PropertyDecl::new(vm.space.names.intern("ReturnValue"), PropKind::Bool);
+    let r_obj = PropertyDecl::new(
+        vm.space.names.intern("ReturnValue"),
+        PropKind::Object { class: obj_cls },
+    );
+    let p_def = PropertyDecl::new(
+        vm.space.names.intern("Definition"),
+        PropKind::Object { class: obj_cls },
+    );
+    let f_trained = vm
+        .declare_function(
+            FunctionDecl::native(
+                ObjectPath::parse(HAS_TRAINED_OF_TYPE).unwrap(),
+                "PlayerSkillTree.HasTrainedASkillOfType(byte)",
+            )
+            .with_owner(pst_cls)
+            .with_params(vec![p_type])
+            .with_result(r_bool),
+        )
+        .unwrap();
+    let f_action = vm
+        .declare_function(
+            FunctionDecl::native(
+                ObjectPath::parse(GET_ACTION_SKILL).unwrap(),
+                "PlayerSkillTree.GetActionSkill()",
+            )
+            .with_owner(pst_cls)
+            .with_result(r_obj),
+        )
+        .unwrap();
+    let f_init = vm
+        .declare_function(
+            FunctionDecl::native(
+                ObjectPath::parse(NATIVE_PATHS[0]).unwrap(),
+                "PlayerSkillTree.Initialize(object)",
+            )
+            .with_owner(pst_cls)
+            .with_params(vec![p_def]),
+        )
+        .unwrap();
+    for (name, fid) in [
+        ("AllSkillsOfType", f_of_type),
+        ("AllSkills", f_all),
+        ("HasTrainedASkillOfType", f_trained),
+        ("GetActionSkill", f_action),
+        ("Initialize", f_init),
+    ] {
+        vm.declare_method(pst_cls, name, None, fid).unwrap();
+    }
+
+    assert!(!vm.is_bound_unaudited(f_trained));
+    assert!(!vm.is_bound_unaudited(f_action));
+    assert!(!vm.is_bound_unaudited(f_init));
+
+    // 3. Registering tree::Pack now binds both iterators and all three natives cleanly.
+    Pack.register(&mut vm).unwrap();
+    assert!(vm.is_bound_unaudited(f_trained), "HasTrainedASkillOfType must bind once declared");
+    assert!(vm.is_bound_unaudited(f_action), "GetActionSkill must bind once declared");
+    assert!(vm.is_bound_unaudited(f_init), "Initialize must bind once declared");
+    assert!(
+        vm.iterator_for(f_of_type).is_some(),
+        "AllSkillsOfType iterator must bind once declared after earlier init::Pack"
+    );
+    assert!(
+        vm.iterator_for(f_all).is_some(),
+        "AllSkills iterator must bind once declared after earlier init::Pack"
+    );
+
+    // 4. Subsequent re-registration of both packs remains idempotent (0 duplicate iterator errors, 0 shadows).
+    register_query_natives(&mut vm).unwrap();
+    super::init::Pack.register(&mut vm).unwrap();
+    assert!(
+        vm.native_shadows().is_empty(),
+        "expected 0 native shadows, got {:?}",
+        vm.native_shadows()
+    );
+}

@@ -1260,10 +1260,23 @@ fn get_action_skill_native(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     }
 }
 
-/// Marker service: [`register_query_natives`] already bound `AllSkillsOfType`, `AllSkills`, `HasTrainedASkillOfType`,
-/// and `GetActionSkill` on this VM, so registering both [`Pack`] and [`init::Pack`] on the same VM incurs zero
-/// duplicate-iterator errors and zero native shadows.
-struct TreeQueryNativesBound;
+/// Per-function bound flags for [`register_query_natives`]: each entry is marked ONLY after its target function or
+/// iterator is actually bound on the VM, so calling `init::Pack` before `WillowGame.PlayerSkillTree` functions are
+/// declared never permanently skips later declarations, while repeated calls incur zero duplicate-iterator errors and
+/// zero `native_shadows()`.
+#[derive(Default)]
+struct TreeQueryBound {
+    all_skills_of_type: bool,
+    all_skills: bool,
+    get_action_skill: bool,
+}
+
+fn tree_query_bound(vm: &mut Vm) -> Result<Rc<RefCell<TreeQueryBound>>, VmError> {
+    match vm.service::<TreeQueryBound>() {
+        Some(s) => Ok(s),
+        None => vm.add_service(TreeQueryBound::default()),
+    }
+}
 
 /// Resolves `path` in `WillowGame` without masking real package load/corruption errors (matching
 /// `ow-combat/src/dialog_templates.rs`):
@@ -1304,28 +1317,51 @@ fn find_willow_function_if_any(vm: &mut Vm, path: &str) -> Result<Option<ow_obje
 
 /// Binds `PlayerSkillTree.AllSkillsOfType`, `PlayerSkillTree.AllSkills`, `PlayerSkillTree.HasTrainedASkillOfType`,
 /// and `PlayerSkillTree.GetActionSkill` in `ParityMode::Off` only (`ParityMode::Reference` binds nothing). Idempotent
-/// across [`Pack`] and [`init::Pack`].
+/// across [`Pack`] and [`init::Pack`], deferring per-entry bound markers until each declaration is actually bound.
 pub fn register_query_natives(vm: &mut Vm) -> Result<(), VmError> {
     if vm.parity != ParityMode::Off {
         return Ok(());
     }
-    if vm.service::<TreeQueryNativesBound>().is_some() {
-        return Ok(());
-    }
     install(vm)?;
-    for (path, handler) in [
-        (ALL_SKILLS_OF_TYPE, all_skills_of_type_iter as fn(&mut NativeCall<'_>) -> Result<IteratorResult, VmError>),
-        (ALL_SKILLS, all_skills_iter as fn(&mut NativeCall<'_>) -> Result<IteratorResult, VmError>),
-    ] {
-        if let Some(id) = find_willow_function_if_any(vm, path)?
-            && let Some(key) = vm.function(id).and_then(|d| d.native_key.clone())
-        {
-            vm.register_iterator(&key, Rc::new(handler))?;
-        }
+    let state = tree_query_bound(vm)?;
+    let (bound_of_type, bound_all, bound_action) = {
+        let g = state
+            .try_borrow()
+            .map_err(|_| VmError::ServiceBorrowed("ow_skills::tree::TreeQueryBound"))?;
+        (g.all_skills_of_type, g.all_skills, g.get_action_skill)
+    };
+    if !bound_of_type
+        && let Some(id) = find_willow_function_if_any(vm, ALL_SKILLS_OF_TYPE)?
+        && let Some(key) = vm.function(id).and_then(|d| d.native_key.clone())
+    {
+        vm.register_iterator(&key, Rc::new(all_skills_of_type_iter))?;
+        state
+            .try_borrow_mut()
+            .map_err(|_| VmError::ServiceBorrowed("ow_skills::tree::TreeQueryBound"))?
+            .all_skills_of_type = true;
+    }
+    if !bound_all
+        && let Some(id) = find_willow_function_if_any(vm, ALL_SKILLS)?
+        && let Some(key) = vm.function(id).and_then(|d| d.native_key.clone())
+    {
+        vm.register_iterator(&key, Rc::new(all_skills_iter))?;
+        state
+            .try_borrow_mut()
+            .map_err(|_| VmError::ServiceBorrowed("ow_skills::tree::TreeQueryBound"))?
+            .all_skills = true;
     }
     register_has_trained_a_skill_of_type(vm)?;
-    bind(vm, GET_ACTION_SKILL, Rc::new(get_action_skill_native))?;
-    vm.add_service(TreeQueryNativesBound)?;
+    if !bound_action {
+        bind(vm, GET_ACTION_SKILL, Rc::new(get_action_skill_native))?;
+        if let Ok(id) = vm.find_function(GET_ACTION_SKILL)
+            && vm.is_bound_unaudited(id)
+        {
+            state
+                .try_borrow_mut()
+                .map_err(|_| VmError::ServiceBorrowed("ow_skills::tree::TreeQueryBound"))?
+                .get_action_skill = true;
+        }
+    }
     Ok(())
 }
 
