@@ -82,21 +82,39 @@ fn fx_in(mode: ParityMode) -> Fx {
     vm.space.classes.define("Test.AmmoDefinition", Some(object), props).unwrap();
     let dropped = vm.space.classes.define("Engine.DroppedPickup", Some(actor), vec![]).unwrap();
     let pickup = vm.space.classes.define("WillowGame.WillowPickup", Some(dropped), vec![]).unwrap();
-    // The inventory classes: the weapon and an item native, a script subclass of the weapon.
+    // The inventory classes: base classes, weapon family, item family, script subclass, and an unknown native outside
+    // the 15-class census.
+    let engine_inv = vm.space.classes.define("Engine.WillowInventory", Some(actor), vec![]).unwrap();
+    let engine_weapon = vm.space.classes.define("Engine.Weapon", Some(engine_inv), vec![]).unwrap();
     let inventory = vm.space.classes.define("WillowGame.WillowInventory", Some(actor), vec![]).unwrap();
     let member = decl(&mut vm, "BalanceDefinition", o.clone());
     let data = vm.space.classes.define_struct("WillowGame.WillowWeapon.WeaponDefinitionData", None, vec![member]).unwrap();
+    let item_member = decl(&mut vm, "BalanceDefinition", o.clone());
+    let item_data = vm.space.classes.define_struct("WillowGame.WillowItem.ItemDefinitionData", None, vec![item_member]).unwrap();
     let props = vec![decl(&mut vm, "DefinitionData", PropKind::Struct(data))];
     let weapon = vm.space.classes.define("WillowGame.WillowWeapon", Some(inventory), props).unwrap();
-    let item = vm.space.classes.define("WillowGame.WillowItem", Some(inventory), vec![]).unwrap();
+    let buzzaxe = vm.space.classes.define("WillowGame.WillowBuzzaxeWeapon", Some(weapon), vec![]).unwrap();
+    let item_props = vec![decl(&mut vm, "DefinitionData", PropKind::Struct(item_data))];
+    let item = vm.space.classes.define("WillowGame.WillowItem", Some(inventory), item_props).unwrap();
+    let shield = vm.space.classes.define("WillowGame.WillowShield", Some(item), vec![]).unwrap();
+    let unknown_native = vm.space.classes.define("Test.UnknownNativeInventory", Some(inventory), vec![]).unwrap();
     vm.space.classes.define("Test.ToyScriptWeapon", Some(weapon), vec![]).unwrap();
-    for c in [inventory, weapon, item] {
+    for c in [engine_inv, engine_weapon, inventory, weapon, buzzaxe, item, shield, unknown_native] {
         vm.space.classes.mark_native(c).unwrap();
     }
     let props = vec![decl(&mut vm, "DlcItemSet", o.clone())];
     vm.space.classes.define("WillowGame.WeaponBalanceDefinition", Some(object), props).unwrap();
     let props = vec![decl(&mut vm, "DlcItemSet", PropKind::Int)];
     vm.space.classes.define("Test.MistypedBalance", Some(object), props).unwrap();
+    let props = vec![decl(&mut vm, "DlcItemSet", o.clone()).with_array_dim(2)];
+    vm.space.classes.define("Test.ArrayBalance", Some(object), props).unwrap();
+    let props = vec![decl(&mut vm, "PackageDef", o.clone()), decl(&mut vm, "LicenseMask", PropKind::Int)];
+    vm.space.classes.define("WillowGame.DownloadableItemSetDefinition", Some(object), props).unwrap();
+    let props = vec![decl(&mut vm, "PackageDef", o.clone()), decl(&mut vm, "LicenseMask", PropKind::Float)];
+    vm.space.classes.define("Test.MistypedDlcItemSet", Some(object), props).unwrap();
+    let mut array_caches: Vec<_> = AMMO.iter().skip(1).map(|(_, cache, _)| decl(&mut vm, cache, PropKind::Float)).collect();
+    array_caches.push(decl(&mut vm, AMMO[0].1, PropKind::Float).with_array_dim(2));
+    vm.space.classes.define("Test.ArrayCacheController", Some(controller), array_caches).unwrap();
     let expression = vm.space.classes.define("GearboxFramework.AttributeExpression", Some(object), vec![]).unwrap();
     let declare = |vm: &mut Vm, path: &str, key: &str, owner: ClassId, params: Vec<PropertyDecl>, result: Option<PropertyDecl>| {
         let mut d = FunctionDecl::native(ObjectPath::parse(path).unwrap(), key).with_owner(owner).with_params(params);
@@ -273,7 +291,27 @@ fn not_read(e: VmError) -> String {
             assert_eq!(n.missing, Missing::NotRead, "{n}");
             n.what.to_string()
         }
-        other => panic!("expected NotYet, got {other:?}"),
+        other => panic!("expected NotYet(NotRead), got {other:?}"),
+    }
+}
+
+fn not_ported(e: VmError) -> String {
+    match e {
+        VmError::NotYet(n) => {
+            assert_eq!(n.missing, Missing::NotPorted, "{n}");
+            n.what.to_string()
+        }
+        other => panic!("expected NotYet(NotPorted), got {other:?}"),
+    }
+}
+
+fn layer_absent(e: VmError, want_layer: &'static str) -> String {
+    match e {
+        VmError::NotYet(n) => {
+            assert_eq!(n.missing, Missing::LayerAbsent(want_layer), "{n}");
+            n.what.to_string()
+        }
+        other => panic!("expected NotYet(LayerAbsent({want_layer})), got {other:?}"),
     }
 }
 
@@ -338,8 +376,9 @@ fn a_none_definition_is_skipped() {
     assert_eq!(x.get(pc, AMMO[4].1), Value::Float(8.0), "its cache untouched");
 }
 
-/// 3.1's preflight: an ammo definition the store has not loaded is the `NotRead`, before any lookup, with nothing
-/// written, loaded or interned; so is a controller whose pawn is a vehicle (the lookups' own refusal).
+/// 3.1's preflight (gaps 1.1): an ammo definition the store has not loaded is `NotPorted` (host residency), before any
+/// lookup, with nothing written, loaded or interned; a controller whose pawn is a vehicle delegates to
+/// `controller_pool_preflight`.
 #[test]
 fn the_preflight_refuses_before_any_write() {
     let mut x = fx();
@@ -349,7 +388,7 @@ fn the_preflight_refuses_before_any_write() {
     x.set(d, AMMO[5].0, Value::Object(Some(lazy)));
     let before = x.marks();
     let (r, asked) = x.update(pc, d, false, &[]);
-    assert_eq!(not_read(r.unwrap_err()), AMMO_NOT_LOADED);
+    assert_eq!(not_ported(r.unwrap_err()), AMMO_NOT_LOADED);
     assert!(asked.is_empty(), "no lookup ran");
     assert_eq!(x.marks(), before);
     // The vehicle.
@@ -413,8 +452,8 @@ fn a_later_lookup_refusal_is_after_partial_writes() {
     }
 }
 
-/// 3.1 through the bound native: no world globals is nothing; with the globals, an unloaded ammo definition is the
-/// `NotRead`, nothing written.
+/// 3.1 through the bound native: no world globals is nothing; with the globals, an unloaded ammo definition is
+/// `NotPorted` (host residency), nothing written.
 #[test]
 fn the_native_reads_the_world_s_globals() {
     let mut x = fx();
@@ -428,7 +467,7 @@ fn the_native_reads_the_world_s_globals() {
     x.globals(d);
     let before = x.marks();
     let e = x.vm.call(x.update, Some(pc), vec![Value::Bool(false)]).unwrap_err();
-    assert_eq!(not_read(e), AMMO_NOT_LOADED);
+    assert_eq!(not_ported(e), AMMO_NOT_LOADED);
     assert_eq!(x.marks(), before);
 }
 
@@ -479,33 +518,95 @@ fn the_at_rest_ruling_answers_the_rotation_with_its_line() {
 // IsDLCRequirementMet
 // ---------------------------------------------------------------------------------------------------------------
 
-/// 3.6: no balance, or a balance with no `DlcItemSet`: true (through a script subclass of the weapon too); a set
-/// item set is its `NotRead`; an unloaded balance its `NotRead`; another first native class names it.
+/// 3.6 & gaps 1.2–1.3: exact 15-class rule + DLC entitlement chain.
+/// - Base classes (`Engine.WillowInventory`, `Engine.Weapon`, synthetic `WillowGame.WillowInventory`): true unconditionally.
+/// - `WillowWeapon` family (4) & `WillowItem` family (9): `DefinitionData.BalanceDefinition.DlcItemSet` rule.
+/// - Unloaded `BalanceDefinition` or `DlcItemSet`: `NotPorted` (host residency).
+/// - `DlcItemSet` with `PackageDef == None` or `LicenseMask == 0`: false without DLC manager.
+/// - `DlcItemSet` with non-None `PackageDef` and nonzero `LicenseMask`: `LayerAbsent` (`DLC_ENTITLEMENT_LAYER`).
+/// - Unknown synthetic native class outside the 15-class census: `NotPorted`.
 #[test]
 fn is_dlc_requirement_met_s_cases() {
     let mut x = fx();
+    // Base group: unconditionally true without DefinitionData.
+    for base in ["Engine.WillowInventory", "Engine.Weapon", "WillowGame.WillowInventory"] {
+        let obj = x.make(base);
+        assert_eq!(x.dlc(obj).unwrap(), Value::Bool(true), "{base}");
+    }
+    // WillowWeapon family (direct, subclass, script subclass).
     let w = x.weapon("WillowGame.WillowWeapon", None);
     assert_eq!(x.dlc(w).unwrap(), Value::Bool(true));
+    let buzz = x.weapon("WillowGame.WillowBuzzaxeWeapon", None);
+    assert_eq!(x.dlc(buzz).unwrap(), Value::Bool(true));
     let balance = x.make("WillowGame.WeaponBalanceDefinition");
     let w = x.weapon("Test.ToyScriptWeapon", Some(balance));
     assert_eq!(x.dlc(w).unwrap(), Value::Bool(true));
-    let set = x.make("Core.Object");
+    // WillowItem family (direct and subclass): identical rule to WillowWeapon.
+    let item_struct = x.vm.space.classes.struct_by_path("WillowGame.WillowItem.ItemDefinitionData").unwrap();
+    for item_path in ["WillowGame.WillowItem", "WillowGame.WillowShield"] {
+        let it = x.make(item_path);
+        assert_eq!(x.dlc(it).unwrap(), Value::Bool(true), "{item_path} None balance");
+        x.set(it, "DefinitionData", Value::structure(item_struct, vec![Value::Object(Some(balance))]));
+        assert_eq!(x.dlc(it).unwrap(), Value::Bool(true), "{item_path} None DlcItemSet");
+    }
+    // DlcItemSet: PackageDef == None -> false; LicenseMask == 0 -> false; both set -> LayerAbsent.
+    let set = x.make("WillowGame.DownloadableItemSetDefinition");
+    x.set(set, "LicenseMask", Value::Int(1));
     x.set(balance, "DlcItemSet", Value::Object(Some(set)));
-    assert_eq!(not_read(x.dlc(w).unwrap_err()), DLC_ITEM_SET);
+    assert_eq!(x.dlc(w).unwrap(), Value::Bool(false), "None PackageDef -> false");
+    let pkg = x.make("Core.Object");
+    x.set(set, "PackageDef", Value::Object(Some(pkg)));
+    x.set(set, "LicenseMask", Value::Int(0));
+    assert_eq!(x.dlc(w).unwrap(), Value::Bool(false), "zero LicenseMask -> false");
+    x.set(set, "LicenseMask", Value::Int(4));
+    assert_eq!(layer_absent(x.dlc(w).unwrap_err(), DLC_ENTITLEMENT_LAYER), DLC_ITEM_SET);
+    // Unloaded DlcItemSet -> NotPorted.
+    let lazy_set = x.stand_in("WillowGame.DownloadableItemSetDefinition");
+    x.set(balance, "DlcItemSet", Value::Object(Some(lazy_set)));
+    assert_eq!(not_ported(x.dlc(w).unwrap_err()), DLC_SET_NOT_LOADED);
+    // Unloaded BalanceDefinition -> NotPorted.
     let lazy = x.stand_in("WillowGame.WeaponBalanceDefinition");
     let w = x.weapon("WillowGame.WillowWeapon", Some(lazy));
-    assert_eq!(not_read(x.dlc(w).unwrap_err()), BALANCE_NOT_LOADED);
-    let item = x.make("WillowGame.WillowItem");
-    assert_eq!(not_read(x.dlc(item).unwrap_err()), format!("{OTHER_INVENTORY} WillowGame.WillowItem"));
+    assert_eq!(not_ported(x.dlc(w).unwrap_err()), BALANCE_NOT_LOADED);
+    // Unknown native class outside 15-class census -> NotPorted.
+    let unknown = x.make("Test.UnknownNativeInventory");
+    assert_eq!(not_ported(x.dlc(unknown).unwrap_err()), format!("{OTHER_INVENTORY} Test.UnknownNativeInventory"));
 }
 
-/// 3.6 and the hub's correction on #785: a `DlcItemSet` declared as other than an object is a data error.
+/// 3.6, gaps 1.2–1.3, and scalar `array_dim == 1` hardening: mistyped/fixed-array declarations are data errors
+/// (`VmError::Script`) and truncated runtime slots preserve `HeapError::SlotMissing`, all write-free.
 #[test]
 fn is_dlc_requirement_met_checks_the_declarations() {
     let mut x = fx();
     let balance = x.make("Test.MistypedBalance");
     let w = x.weapon("WillowGame.WillowWeapon", Some(balance));
     script(x.dlc(w).unwrap_err());
+    // Fixed-array DlcItemSet on balance -> VmError::Script.
+    let arr_balance = x.make("Test.ArrayBalance");
+    let w_arr = x.weapon("WillowGame.WillowWeapon", Some(arr_balance));
+    script(x.dlc(w_arr).unwrap_err());
+    // Mistyped LicenseMask on DlcItemSet -> VmError::Script.
+    let ok_balance = x.make("WillowGame.WeaponBalanceDefinition");
+    let bad_set = x.make("Test.MistypedDlcItemSet");
+    x.set(ok_balance, "DlcItemSet", Value::Object(Some(bad_set)));
+    let w_set = x.weapon("WillowGame.WillowWeapon", Some(ok_balance));
+    script(x.dlc(w_set).unwrap_err());
+    // Fixed-array ammo cache on controller -> VmError::Script write-free.
+    let arr_pc = x.make("Test.ArrayCacheController");
+    let (d, _) = x.definition();
+    let before = x.marks();
+    let (r, asked) = x.update(arr_pc, d, false, &[]);
+    script(r.unwrap_err());
+    assert!(asked.is_empty());
+    assert_eq!(x.marks(), before);
+    // Truncated non-empty runtime controller preserves HeapError::SlotMissing (not misclassified as NotPorted).
+    let trunc_pc = x.make("WillowGame.WillowPlayerController");
+    x.vm.space.heap.get_mut(trunc_pc).unwrap().slots.truncate(1);
+    let before = x.marks();
+    let (r, asked) = x.update(trunc_pc, d, false, &[]);
+    assert!(matches!(r.unwrap_err(), VmError::Heap(ow_object::heap::HeapError::SlotMissing { .. })));
+    assert!(asked.is_empty());
+    assert_eq!(x.marks(), before);
 }
 
 // ---------------------------------------------------------------------------------------------------------------
