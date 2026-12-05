@@ -602,8 +602,19 @@ fn parse_c_atoi(prefix: &str) -> i32 {
     if digits.is_empty() {
         return 0;
     }
-    let n = digits.parse::<i64>().unwrap_or(if neg { i64::from(i32::MIN) } else { i64::from(i32::MAX) });
-    if neg { (-n).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32 } else { n.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32 }
+    match digits.parse::<i64>() {
+        Ok(n) => {
+            let signed = if neg { -n } else { n };
+            signed.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+        }
+        Err(_) => {
+            if neg {
+                i32::MIN
+            } else {
+                i32::MAX
+            }
+        }
+    }
 }
 
 struct AchievementRow {

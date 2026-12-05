@@ -642,3 +642,13 @@ fn the_dialog_globals_get_has_one_owner_in_either_registration_order() {
     assert!(matches!(route_dialog_globals(&mut vm, body(10)), Err(VmError::Registration { .. })));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn parse_c_atoi_clamps_overflowing_negative_and_positive_strings() {
+    assert_eq!(parse_c_atoi("-99999999999999999999"), i32::MIN);
+    assert_eq!(parse_c_atoi("99999999999999999999"), i32::MAX);
+    assert_eq!(parse_c_atoi("-2147483648"), i32::MIN);
+    assert_eq!(parse_c_atoi("2147483647"), i32::MAX);
+    assert_eq!(parse_c_atoi("  -2147483649xyz"), i32::MIN);
+    assert_eq!(parse_c_atoi("  +2147483648xyz"), i32::MAX);
+}
