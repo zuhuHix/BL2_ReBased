@@ -4046,4 +4046,96 @@ mod resource_pool_gaps {
             let _ = std::fs::remove_dir_all(&dir);
         });
     }
+
+    #[test]
+    fn off_delete_pool_preflights_shutdown_undefined_struct_param_and_script_call_write_free() {
+        run(|| {
+            let mut x = fx();
+            let (ctrl, mgr) = x.controller_with_manager("Controller");
+            let (res, def) = x.resource();
+            let (r, _) = x.create(Some(mgr), Some(ctrl), Some(def), false);
+            let pool = r.data.unwrap();
+
+            // Define a fresh pool class (no inherited package ShutDown) whose `ShutDown` carries an undefined struct
+            // parameter -> must refuse via safe_zero_value BEFORE mutating PoolMaps or ResourcePools[slot].
+            let undef_sid = x.vm().space.classes.declare_struct("Test.UndefinedShutdownParam").unwrap();
+            let obj_cls = x.vm().find_class("Engine.Object").unwrap();
+            let p_guid = ow_object::layout::PropertyDecl::new(
+                x.vm().space.names.intern("PoolGUID"),
+                PropKind::Byte { enum_: None },
+            );
+            let p_def = ow_object::layout::PropertyDecl::new(
+                x.vm().space.names.intern("Definition"),
+                PropKind::Object { class: obj_cls },
+            );
+            let bad_pool_cls = x
+                .vm()
+                .space
+                .classes
+                .define("Test.PoolWithBadShutDown", Some(obj_cls), vec![p_guid, p_def])
+                .unwrap();
+            let p_extra = ow_object::layout::PropertyDecl::new(
+                x.vm().space.names.intern("Extra"),
+                PropKind::Struct(undef_sid),
+            );
+            let sd_decl = ow_vm::api::FunctionDecl::script(
+                ow_core::ObjectPath::parse("Test.PoolWithBadShutDown.ShutDown").unwrap(),
+            )
+            .with_owner(bad_pool_cls)
+            .with_params(vec![p_extra]);
+            let sd_fn = x.vm().declare_function(sd_decl).unwrap();
+            x.vm().declare_method(bad_pool_cls, "ShutDown", None, sd_fn).unwrap();
+
+            // Point a second authoritative manager's slot 0 + PoolMaps[res] at `bad_pool` (Wait: `ResourcePools` holds
+            // `Object` in synthetic `Engine.upk` or `ResourcePool`? Use a standalone manager class with `Object[16]`).
+            let p_role = ow_object::layout::PropertyDecl::new(
+                x.vm().space.names.intern("Role"),
+                PropKind::Byte { enum_: None },
+            );
+            let p_pools = ow_object::layout::PropertyDecl::new(
+                x.vm().space.names.intern("ResourcePools"),
+                PropKind::Object { class: obj_cls },
+            )
+            .with_array_dim(16);
+            let bad_mgr_cls = x
+                .vm()
+                .space
+                .classes
+                .define("Test.ManagerWithBadPool", Some(obj_cls), vec![p_role, p_pools])
+                .unwrap();
+            let bad_mgr = x
+                .vm()
+                .space
+                .alloc(bad_mgr_cls, "BadMgr", None, ow_object::heap::Origin::Runtime)
+                .unwrap();
+            x.set(bad_mgr, "Role", Value::Byte(3));
+            let bad_pool = x
+                .vm()
+                .space
+                .alloc(bad_pool_cls, "BadPool", None, ow_object::heap::Origin::Runtime)
+                .unwrap();
+            x.set(bad_pool, "PoolGUID", Value::Byte(r.guid));
+            x.set(bad_pool, "Definition", Value::Object(Some(def)));
+            let p_slots = x.vm().space.prop(bad_mgr_cls, "ResourcePools").unwrap();
+            x.vm()
+                .space
+                .write(bad_mgr, PropAddr::element(p_slots, 0), Value::Object(Some(bad_pool)))
+                .unwrap();
+            map_edit(x.vm(), |m| m.set(bad_mgr, res, 0)).unwrap();
+
+            let r_val = x.ref_value(r);
+            let writes = x.vm().space.heap.committed_writes();
+            let err = x
+                .call("ResourcePoolManager.DeletePool", None, vec![Value::Object(Some(bad_mgr)), r_val])
+                .unwrap_err();
+            assert!(matches!(err, VmError::Script { .. }), "expected Script error for undefined ShutDown param, got {err:?}");
+            assert_eq!(x.vm().space.heap.committed_writes(), writes, "zero heap writes on ShutDown preflight failure");
+            assert_eq!(
+                existing_pool(x.vm(), bad_mgr, res).unwrap().data,
+                Some(bad_pool),
+                "PoolMaps entry and slot must remain intact when ShutDown preflight fails"
+            );
+            assert_eq!(existing_pool(x.vm(), mgr, res).unwrap().data, Some(pool));
+        });
+    }
 }

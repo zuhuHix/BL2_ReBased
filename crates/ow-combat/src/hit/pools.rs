@@ -255,16 +255,18 @@ fn shield_plan(vm: &Vm, pool: ObjRef, prospective_current: Option<f32>) -> Resul
                     RECORD_SHIELD,
                 )
             })?;
-        if let Some(f) = method
-            && let Some(d) = vm.function(f)
-            && let Some(key) = &d.native_key
-            && !vm.is_bound_unaudited(f)
-        {
-            return Err(NotYet::not_ported(
-                format!("ShieldResourcePool idle-reset hook: unbound native {SHIELD_EVENT} ({key})"),
-                RECORD_SHIELD,
-            )
-            .into());
+        if let Some(f) = method {
+            if let Some(d) = vm.function(f)
+                && let Some(key) = &d.native_key
+                && !vm.is_bound_unaudited(f)
+            {
+                return Err(NotYet::not_ported(
+                    format!("ShieldResourcePool idle-reset hook: unbound native {SHIELD_EVENT} ({key})"),
+                    RECORD_SHIELD,
+                )
+                .into());
+            }
+            vm.check_call(f, Vec::new())?;
         }
     }
     Ok((now != was).then_some((shield, now)))

@@ -193,6 +193,42 @@ fn require_resident(vm: &Vm, o: ObjRef, what: &str) -> Result<(), VmError> {
     Ok(())
 }
 
+fn check_struct_defined_rec(
+    vm: &Vm,
+    sid: StructId,
+    seen: &mut Vec<StructId>,
+    what: &str,
+) -> Result<(), VmError> {
+    if seen.contains(&sid) {
+        return Err(rule_error(what, format!("cyclic struct layout {sid:?}")));
+    }
+    let layout = vm
+        .space
+        .classes
+        .struct_layout(sid)
+        .ok_or_else(|| rule_error(what, format!("struct {sid:?} has no layout")))?;
+    seen.push(sid);
+    let nested: Vec<StructId> = layout
+        .fields()
+        .filter_map(|(_, d)| match d.kind {
+            PropKind::Struct(inner) => Some(inner),
+            _ => None,
+        })
+        .collect();
+    for inner in nested {
+        check_struct_defined_rec(vm, inner, seen, what)?;
+    }
+    seen.pop();
+    Ok(())
+}
+
+fn safe_zero_value(vm: &Vm, kind: &PropKind, what: &str) -> Result<Value, VmError> {
+    if let PropKind::Struct(sid) = kind {
+        check_struct_defined_rec(vm, *sid, &mut Vec::new(), what)?;
+    }
+    Ok(vm.space.classes.zero_value(kind))
+}
+
 /// `o.name` as an object, after loading `o`.
 fn data_object(vm: &mut Vm, o: ObjRef, name: &str) -> Result<Option<ObjRef>, VmError> {
     loaded(vm, o)?;
@@ -1973,6 +2009,15 @@ fn natives() -> [(&'static str, Body); 26] {
             if def.is_none() {
                 return Ok(Value::Object(None));
             }
+            if let Some(dim) = c.arg_out_array_dim(0)
+                && dim != 1
+            {
+                return Err(rule_error(
+                    CREATE_POOL_AT_INDEX,
+                    format!("out Mgr aliases storage declared with array_dim == {dim}, expected scalar (1)"),
+                ));
+            }
+            c.check_out(0, &Value::Object(None))?;
             let m = ensure_manager(c.vm, mgr, owner)?;
             let spawned = mgr.is_none() && m.is_some();
             if let Err(e) = c.set_out(0, Value::Object(m)) {
@@ -2089,16 +2134,27 @@ fn natives() -> [(&'static str, Body); 26] {
                         GAPS_RECORD,
                     )
                 })?;
-            if let Some(f) = shutdown
-                && let Some(decl) = c.vm.function(f)
-                && let Some(key) = &decl.native_key
-                && !c.vm.is_bound_unaudited(f)
-            {
-                return Err(NotYet::not_ported(
-                    format!("ResourcePoolManager.DeletePool: unbound native ShutDown ({key})"),
-                    GAPS_RECORD,
-                )
-                .into());
+            if let Some(f) = shutdown {
+                if let Some(decl) = c.vm.function(f)
+                    && let Some(key) = &decl.native_key
+                    && !c.vm.is_bound_unaudited(f)
+                {
+                    return Err(NotYet::not_ported(
+                        format!("ResourcePoolManager.DeletePool: unbound native ShutDown ({key})"),
+                        GAPS_RECORD,
+                    )
+                    .into());
+                }
+                let kinds: Vec<PropKind> = c
+                    .vm
+                    .function(f)
+                    .map(|d| d.params.iter().map(|p| p.kind.clone()).collect())
+                    .unwrap_or_default();
+                let mut pre_args = Vec::with_capacity(kinds.len());
+                for k in &kinds {
+                    pre_args.push(safe_zero_value(c.vm, k, DELETE_POOL)?);
+                }
+                c.vm.check_call(f, pre_args)?;
             }
             delete_pool_at_index(c.vm, mgr, i32::from(i))?;
             Ok(none())
