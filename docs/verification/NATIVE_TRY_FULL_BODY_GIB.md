@@ -1,7 +1,7 @@
 # Native `WillowPawn.TryFullBodyGib` and `GearboxEngineGlobals.GetGearboxEngineGlobals` (2026-12-05)
 
 AI-assisted (Antigravity / Gemini 4 Neon). Analyst lane `ANALYST-TRY-FULL-BODY-GIB`, decision
-`2026-12-05-NNN`.
+`2026-12-05-19`.
 
 **How this was read.**
 
