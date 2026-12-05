@@ -3466,3 +3466,52 @@ fn register_handles_missing_package_propagates_corrupt_package_and_is_idempotent
     drop(vm);
     let _ = std::fs::remove_dir_all(&dir_corrupt);
 }
+
+/// Regression: `Skill.NotifySkillEvent` with an undefined struct parameter kind must return `VmError::Script`
+/// write-free instead of panicking in `ClassTable::zero_value`, and uncallable post-write script callbacks
+/// (`ActionSkillStarted`, `Skill.Activate`) must fail in `Vm::check_call` preflight with zero heap writes.
+#[test]
+fn lifecycle_check_call_and_notify_skill_event_undefined_struct_param_are_write_free() {
+    // 1. Undefined struct trailing parameter on `Skill.NotifySkillEvent` -> VmError::Script, zero writes.
+    let mut h = Harness::new(ParityMode::Off);
+    let undef_sid = h.vm.space.classes.declare_struct("Test.UndefinedEventParam").unwrap();
+    let p0 = PropertyDecl::new(h.vm.space.names.intern("EventId"), PropKind::Byte { enum_: None });
+    let p1 = PropertyDecl::new(h.vm.space.names.intern("Extra"), PropKind::Struct(undef_sid));
+    let nse_decl = ow_vm::api::FunctionDecl::script(
+        ow_core::ObjectPath::parse("WillowGame.Skill.NotifySkillEvent").unwrap(),
+    )
+    .with_owner(h.skill_c)
+    .with_params(vec![p0, p1]);
+    let nse_fn = h.vm.declare_function(nse_decl).unwrap();
+    h.vm.declare_method(h.skill_c, "NotifySkillEvent", None, nse_fn).unwrap();
+
+    let def = h.make_skill_def("Def_BadNotifyParam");
+    let skill = h.make_skill("Skill_BadNotifyParam", def, 1);
+    let writes = h.vm.space.heap.committed_writes();
+    let err = skill_activate(&mut h.vm, skill).unwrap_err();
+    assert!(matches!(err, VmError::Script { .. }), "expected Script error for undefined struct param, got {err:?}");
+    assert_eq!(h.vm.space.heap.committed_writes(), writes, "zero heap writes on undefined struct param");
+
+    // 2. Uncallable (unbound native) `Skill.Activate` in `manager_activate_skill` refuses via `check_call`
+    //    BEFORE instantiating a skill or mutating `ActiveSkills`.
+    let mut h2 = Harness::new(ParityMode::Off);
+    let act_decl = ow_vm::api::FunctionDecl::native(
+        ow_core::ObjectPath::parse("WillowGame.Skill.Activate").unwrap(),
+        "Skill.Activate()",
+    )
+    .with_owner(h2.skill_c);
+    let act_fn = h2.vm.declare_function(act_decl).unwrap();
+    h2.vm.declare_method(h2.skill_c, "Activate", None, act_fn).unwrap();
+
+    let def2 = h2.make_skill_def("Def_UncallableActivate");
+    let writes = h2.vm.space.heap.committed_writes();
+    let err = manager_activate_skill(&mut h2.vm, h2.manager, Some(h2.controller), Some(def2), None, 1).unwrap_err();
+    assert!(matches!(err, VmError::NotYet(_)), "expected check_call refusal for unbound Activate, got {err:?}");
+    assert_eq!(h2.vm.space.heap.committed_writes(), writes, "zero heap writes before Activate check_call");
+    let mgr_cls = h2.vm.space.heap.get(h2.manager).unwrap().class;
+    let p_active = h2.vm.space.prop(mgr_cls, "ActiveSkills").unwrap();
+    assert_eq!(
+        h2.vm.space.read(h2.manager, PropAddr::scalar(p_active)).unwrap(),
+        &Value::array(Vec::new())
+    );
+}

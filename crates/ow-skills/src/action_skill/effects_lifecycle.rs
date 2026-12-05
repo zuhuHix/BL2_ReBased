@@ -672,13 +672,64 @@ fn find_skill_manager_load_free(vm: &mut Vm, skill: ObjRef, what: &str) -> Resul
 /// code is not cold, and when a `SkillEffectManager` is reachable reuses `ow_combat::skill_event::preflight_notify_skill_event`
 /// BEFORE any transition state or modifier write occurs (catching non-empty `DeferredSkillActivationList` or matched
 /// skill-handler refusals write-free).
+fn check_struct_defined_rec(
+    vm: &Vm,
+    sid: StructId,
+    seen: &mut Vec<StructId>,
+    what: &str,
+) -> Result<(), VmError> {
+    if seen.contains(&sid) {
+        return Err(script_error(what, format!("cyclic struct layout {sid:?}")));
+    }
+    let layout = vm
+        .space
+        .classes
+        .struct_layout(sid)
+        .ok_or_else(|| script_error(what, format!("struct {sid:?} has no layout")))?;
+    seen.push(sid);
+    let nested: Vec<StructId> = layout
+        .fields()
+        .filter_map(|(_, d)| match d.kind {
+            PropKind::Struct(inner) => Some(inner),
+            _ => None,
+        })
+        .collect();
+    for inner in nested {
+        check_struct_defined_rec(vm, inner, seen, what)?;
+    }
+    seen.pop();
+    Ok(())
+}
+
+fn safe_zero_value(vm: &Vm, kind: &PropKind, what: &str) -> Result<Value, VmError> {
+    if let PropKind::Struct(sid) = kind {
+        check_struct_defined_rec(vm, *sid, &mut Vec::new(), what)?;
+    }
+    Ok(vm.space.classes.zero_value(kind))
+}
+
+fn build_notify_skill_event_args(vm: &Vm, f: FuncId, event_id: u8, what: &str) -> Result<Vec<Value>, VmError> {
+    let params = vm.function(f).map(|d| d.params.clone()).unwrap_or_default();
+    let mut args = Vec::with_capacity(params.len());
+    if !params.is_empty() {
+        args.push(Value::Byte(event_id));
+    }
+    for p in params.iter().skip(1) {
+        args.push(safe_zero_value(vm, &p.kind, what)?);
+    }
+    Ok(args)
+}
+
 fn preflight_skill_event_transition(
     vm: &mut Vm,
     skill: ObjRef,
     event_id: u8,
     what: &str,
 ) -> Result<(), VmError> {
-    let _ = loaded_method_of(vm, skill, "NotifySkillEvent", what)?;
+    if let Some(f) = loaded_method_of(vm, skill, "NotifySkillEvent", what)? {
+        let args = build_notify_skill_event_args(vm, f, event_id, what)?;
+        vm.check_call(f, args)?;
+    }
     if let Some(manager) = find_skill_manager_load_free(vm, skill, what)? {
         let (_, inst_opt) = read_obj(vm, skill, "SkillInstigator", what)?;
         if let Some(inst) = inst_opt {
@@ -2672,20 +2723,11 @@ fn client_console_command_native(c: &mut NativeCall<'_>) -> Result<Value, VmErro
 // ---------------------------------------------------------------------------------------------------------------
 
 fn fire_skill_event_if_declared(vm: &mut Vm, skill: ObjRef, event_id: u8) -> Result<(), VmError> {
-    let Some(f) = loaded_method_of(vm, skill, "NotifySkillEvent", "Skill.NotifySkillEvent")? else {
+    const WHAT: &str = "Skill.NotifySkillEvent";
+    let Some(f) = loaded_method_of(vm, skill, "NotifySkillEvent", WHAT)? else {
         return Ok(());
     };
-    let nparams = vm.function(f).map(|d| d.params.len()).unwrap_or(0);
-    let mut args = Vec::with_capacity(nparams);
-    if nparams >= 1 {
-        args.push(Value::Byte(event_id));
-    }
-    if nparams > 1 {
-        let params = vm.function(f).map(|d| d.params[1..].to_vec()).unwrap_or_default();
-        for p in params {
-            args.push(vm.space.classes.zero_value(&p.kind));
-        }
-    }
+    let args = build_notify_skill_event_args(vm, f, event_id, WHAT)?;
     vm.call(f, Some(skill), args)?;
     Ok(())
 }
@@ -2909,6 +2951,36 @@ fn skill_activate_inner(vm: &mut Vm, skill: ObjRef) -> Result<bool, VmError> {
         .into());
     }
 
+    if let Some(reg_fn) = bk_register {
+        vm.check_call(reg_fn, vec![Value::Object(Some(skill))])?;
+        let handle_kind = vm
+            .function(reg_fn)
+            .and_then(|d| d.result.as_ref().map(|r| r.kind.clone()))
+            .or_else(|| {
+                consumer_handle_prop
+                    .and_then(|hp| vm.space.classes.decl(hp).map(|d| d.kind.clone()))
+            });
+        let zero_handle = match handle_kind {
+            Some(ref k) => safe_zero_value(vm, k, WHAT)?,
+            None => Value::None,
+        };
+        if let Some(hp) = consumer_handle_prop {
+            check_write(vm, skill, hp, &zero_handle, WHAT)?;
+        }
+        if let Some(init_fn) = bk_init {
+            vm.check_call(init_fn, vec![zero_handle.clone(), Value::Object(bpd)])?;
+        }
+        if let Some(begin_fn) = bk_begin {
+            vm.check_call(begin_fn, vec![zero_handle])?;
+        }
+    }
+    if let Some((_, f)) = action_started_fn {
+        vm.check_call(f, vec![Value::Object(Some(def))])?;
+    }
+    if let Some((_, del_fn)) = state_changed_delegate {
+        vm.check_call(del_fn, vec![Value::Object(Some(skill)), Value::Bool(true)])?;
+    }
+
     check_write(vm, skill, state_prop, &Value::Byte(new_state.byte()), WHAT)?;
 
     // --- COMMIT (exact §4 / cooked Skill.Activate order) ---
@@ -3035,6 +3107,16 @@ fn skill_deactivate_inner(vm: &mut Vm, skill: ObjRef) -> Result<(), VmError> {
     } else {
         None
     };
+
+    if let Some((_, del_fn)) = state_changed_delegate {
+        vm.check_call(del_fn, vec![Value::Object(Some(skill)), Value::Bool(false)])?;
+    }
+    if let Some((_, f)) = action_ended_fn {
+        vm.check_call(f, Vec::new())?;
+    }
+    if let (Some(unreg_fn), Some((_, handle))) = (bk_unregister, &consumer_handle_slot) {
+        vm.check_call(unreg_fn, vec![handle.clone()])?;
+    }
 
     let remove_ops = plan_adjust_modifiers(vm, skill, AdjustModifierMode::RemoveModifier, WHAT)?;
 
@@ -3505,6 +3587,36 @@ fn manager_activate_skill_inner(
     };
 
     let (active_prop, existing) = read_obj_array(vm, manager, "ActiveSkills", WHAT)?;
+
+    // Preflight post-write script calls (`RefreshSkillsForInstigator` and `Skill.Activate`) BEFORE instantiating
+    // the skill or mutating `ActiveSkills`.
+    let kill_refresh_fn = if skill_type == SkillType::Kill {
+        let f = loaded_method_of(vm, manager, "RefreshSkillsForInstigator", WHAT)?;
+        if let Some(f) = f {
+            vm.check_call(f, vec![Value::Object(Some(inst))])?;
+        }
+        f
+    } else {
+        None
+    };
+    let activate_fn = match vm.find_loaded_method(skill_class, "Activate", None) {
+        Some(Some(f)) => {
+            vm.check_call(f, Vec::new())?;
+            Some(f)
+        }
+        Some(None) => None,
+        None => {
+            return Err(NotYet::not_read(
+                format!(
+                    "{WHAT}: {}.Activate code is not loaded (a load is a write)",
+                    vm.space.classes.layout(skill_class).path().as_str()
+                ),
+                RECORD,
+            )
+            .into());
+        }
+    };
+
     let next_idx = existing.len();
     let skill_name = format!("Skill_{next_idx}");
     let skill = vm.instantiate(skill_class, &skill_name)?;
@@ -3524,14 +3636,14 @@ fn manager_activate_skill_inner(
 
     // §4: for Kill skills, call RefreshSkillsForInstigator(Instigator) BEFORE invoking Skill.Activate().
     if skill_type == SkillType::Kill {
-        if let Some(f) = loaded_method_of(vm, manager, "RefreshSkillsForInstigator", WHAT)? {
+        if let Some(f) = kill_refresh_fn {
             vm.call(f, Some(manager), vec![Value::Object(Some(inst))])?;
         } else {
             manager_refresh_for_instigator(vm, manager, Some(inst))?;
         }
     }
 
-    if let Some(f) = loaded_method_of(vm, skill, "Activate", WHAT)? {
+    if let Some(f) = activate_fn {
         match vm.call(f, Some(skill), Vec::new())?.ret {
             Value::Bool(b) => Ok(b),
             other => Err(script_error(WHAT, format!("Skill.Activate returned {}, not a bool", other.kind_name()))),
