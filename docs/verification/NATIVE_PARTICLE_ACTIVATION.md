@@ -411,3 +411,11 @@ compared as the raw byte 1):
 2. **The flags.** Read `WorldInfo.GetDetailMode()`, and `IsGame()` / `IsEditor()` from script.
 3. **The draw.** Call `FRand` before and after `ActivateSystem` on a template with `bUseDelayRange` set, against a
    seeded expectation, to learn whether script `FRand` shares the C runtime's `rand()`.
+
+## Read since (2026-12-05, decision `2026-12-05-119`)
+
+[NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md](NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md) sections 2-3 and 6
+close `LOOPING_UNREAD` (`StopAudio` requires `SourceComponent != None && AkPlayingId != 0 && IsPlaying`, so
+`AkPlayingId == 0` is not playing), `PHYSX` (rendering-tier config boundary), `SetTemplate(None)` (resets, clears
+`bAcceptsLights` and `WarmupTime`, skips activate/reattach), `ActivateSystem` with `Template == None`, deferred reattach/
+transform (`REATTACH_OWNER`/`REATTACH_SCENE`/`C2`/`D`), and load-free residency/engine-flag guards (`UNVERIFIED` in game).

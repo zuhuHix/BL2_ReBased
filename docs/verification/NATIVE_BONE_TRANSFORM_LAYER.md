@@ -290,3 +290,12 @@ On synthetic classes and an invented skeleton source (`package()` / `tag()`, eve
 2. On a tree-less skeletal component (a dropped gun's mesh, if it has none), compare `SpaceBases` with the reference
    pose composed from the mesh's bones.
 3. On an unattached component after `SetSkeletalMesh`, expect `SpaceBases` empty until it is attached.
+
+## Read since (2026-12-05, decision `2026-12-05-119`)
+
+[NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md](NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md) sections 5.1 and 6
+close `bone_transform.rs:53` (load-free residency guard -> `LayerAbsent("ow-defs")`) and `bone_transform.rs:67`
+(`FORCE_ATTACHED`: when `bAttached`, temporarily stamps `LastRenderTime = WorldInfo.TimeSeconds`, calls
+`TickAnimNodes(0.0)` and `TickMorphTargets(0.0)` when visible/animated, calls `UpdateLOD`, `UpdateSkelPose(0.0, true)`,
+and `ConditionalUpdateTransform`, clears any deferred-skel-update queue entry, and restores `LastRenderTime`,
+`UNVERIFIED` in game).

@@ -60,6 +60,33 @@ A lane adds its row directly under the next line, above the newest row, in the f
 
 Update this file in the commit that changes a number. Paste real output in reports; do not copy these numbers.
 
+**ANALYST-COMPONENT-ATTACH-SKELETAL-AND-TREE-GAPS (2026-12-05, pc-hummer, docs only, on
+docs/native-component-attach-skeletal-and-tree-gaps from main 46d458852):** AI-assisted (Antigravity). Final Analyst
+Batch 2 of 2: NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md closes all 44 literal `NotYet::not_read` sites across
+the final 10 uncovered simulation-engine files (`ow-inventory` `attach_mesh.rs`, `particle_activation.rs`,
+`pickup_particles.rs`, `pickup_rb.rs`, `psc_color.rs`, `equip/particle_effect.rs`; `ow-world` `bone_transform.rs`,
+`collision_setters.rs`, `component_setters.rs`, `tree_lookup.rs`) on `origin/main` `46d458852`: (1)
+`SkeletalMeshComponent.HideBoneByName` updates reflected `BoneVisibilityStates` (`2` explicit / `0` hidden-by-parent /
+`1` visible) and zeroes `SpaceBases[idx]` scale, touching PhysX only when `PhysBodyOption != 0 && PhysicsAssetInstance != None`;
+`Actor.AttachComponent` on `bAttached` calls `ConditionalDetach` (detaching from prior `Owner.Components` / nested
+skeletal attachments or ownerless `Scene`) before attaching; (2) `BeginDeferredReattach` (`REATTACH_OWNER`) and
+`BeginDeferredUpdateTransform` (`C2`) call `Owner.ForceUpdateComponents(false)` on static/tick-disabled live non-template
+owners, while ownerless `REATTACH_SCENE` and `D` are pure scene/render proxy refreshes (`LayerAbsent` /
+`HeadlessPresentation`); (3) `ParticleSystemComponent` `StopAudio` tests `SourceComponent != None && AkPlayingId != 0 && IsPlaying`
+(`LOOPING_UNREAD` `AkPlayingId == 0` is not playing), `PHYSX` is a rendering-tier config boundary, `SetTemplate(None)`
+resets/clears `bAcceptsLights` and `WarmupTime` without activate/reattach, and `ActivateSystem` with `Template == None`
+skips delay/audio steps while setting `bIsActive`/`bHasBeenActivated`/`LastRenderTime`; (4) `SpawnPickupParticles` calls
+`DestroyPickupParticles` when `PickupParticles == None`, loads `GD_AnemonePackageDef.ItemSetDef_Anemone` and reads
+`RainbowRarityLocatorStickOverride` on `RARITY_Rainbow`, and `InitializePickupForRBPhysics` `NO_ASSET` calls
+`InitializeRBPhysics` (`Actor.InitRBPhys`, at-rest physics no-op under `#574`/`2026-12-04-32` R3); (5) `ForceSkelUpdate`
+runs zero-dt `TickAnimNodes` + `TickMorphTargets` + `UpdateLOD` + `UpdateSkelPose` + `ConditionalUpdateTransform` with
+temporary `LastRenderTime`, `SetActorCollision` `OWNER_STEP` calls `Owner.FindTouchingActors` (`LayerAbsent("spatial collision")`),
+and `FindAnimNode` (`GATHER`: depth-first pre-order `GetNodes`) / `FindSkelControl` (`FOREIGN`) perform zero `Outer`/copy
+checks; (6) all 17 remaining residency/harness guards (including load-free `FlagExpressionEvaluator.Evaluate`) reclassify
+from `NotRead` to `LayerAbsent`. Workspace sanity census on `origin/main` `46d458852`: 1,114 non-comment `NotRead` calls
+across 204 production files (pending Off implementer lanes for the recent docs wave + asset/host/error modules). No code
+changed in this branch, so no measured number on `main` moved. UNVERIFIED in game. Decision `2026-12-05-119`.
+
 **ANALYST-AI-FACTORY-RETURN-AIDEF (2026-12-05, pc-hummer, docs only, on docs/native-ai-factory-return-aidef from main
 36afe723):** AI-assisted (Antigravity). Addendum in NATIVE_AI_CLEAR_STATE.md section 1.6 records the analysis for the
 pre-landing integration blocker observed when combining `#906` (`ClearState` `NodeList` guard) with an earlier revision

@@ -337,3 +337,11 @@ stop at `SetAnimTreeTemplate`. That stop comes from the #573 stack, which this b
 3. A pickup whose definition sets `LootBeamColorOverride`, and one at a level whose `RarityLevelColors` entry is
    `RARITY_Rainbow`. Record the template chosen and the colour.
 4. `FRand` before and after against a seeded expectation: the native itself should not advance it.
+
+## Read since (2026-12-05, decision `2026-12-05-119`)
+
+[NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md](NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md) sections 2, 4.1,
+and 6 close `PARTICLES_REMOVAL` (`PickupParticles == None` calls `DestroyPickupParticles()`), refusal `A` (`RARITY_Rainbow`
+lazy-loads `GD_AnemonePackageDef.ItemSetDef_Anemone` and uses `RainbowRarityLocatorStickOverride` when non-null else
+`PickupParticles`), `C2`/`D` deferred transform updates, and load-free residency/preload guards (`B`, `G`,
+`UNLOADED_DEFINITION`) (`UNVERIFIED` in game).

@@ -264,3 +264,10 @@ Once `SetActiveProfileByName` answers (it is a `LayerAbsent` today, #730):
 1. After Maya spawns, read each `UBMoveBlend` node's `Child2Weight` and child weights. Expect 1, (1, 1).
 2. Read her `Mesh`'s `RBChannel`, `BlockRigidBody`, `CollideActors`, `BlockActors`, `AlwaysCheckCollision`,
    `BlockZeroExtent` and `BlockNonZeroExtent`. Expect 1, true, true, false, false, true and true.
+
+## Read since (2026-12-05, decision `2026-12-05-119`)
+
+[NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md](NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md) section 5.2 closes
+`PrimitiveComponent.SetActorCollision`'s `OWNER_STEP` (`collision_setters.rs:152`): when `CollideActors` changes to
+`true` with `AlwaysCheckCollision == true` and `Owner != None`, it calls `Owner.FindTouchingActors()` (reclassify from
+`NotRead` to `LayerAbsent("spatial collision")`, `UNVERIFIED` in game).
