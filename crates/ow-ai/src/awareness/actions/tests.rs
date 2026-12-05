@@ -1624,3 +1624,47 @@ fn actions_pack_register_in_off_has_zero_native_shadows_and_residency_is_on_dere
     let on_hold_f = vm.find_function(WILLOW_BASE_KIND[2]).unwrap();
     assert_eq!(vm.call(on_hold_f, Some(comp), vec![]).unwrap().ret, Value::Bool(false));
 }
+
+#[test]
+fn goto_state_auto_tolerates_missing_core_package_and_propagates_corrupt_core_package() {
+    let dir = std::env::temp_dir().join(format!(
+        "ow_ai_goto_state_auto_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let make_vm = |root: &std::path::Path| {
+        Vm::new(
+            ow_object::heap::ObjectSpace::new(),
+            ow_defs::DefStore::new(
+                ow_package::store::PackageStore::open(root.to_path_buf()).unwrap(),
+                ow_defs::identity::IdentityPolicy::default(),
+                ParityMode::Off,
+            ),
+            Rc::new(ow_attr::registry::AttributeSystem::new_empty()),
+            ParityMode::Off,
+        )
+    };
+
+    // 1. Minimal toy directory omitting Core.upk: falls back cleanly without PackageNotFound error.
+    let mut vm = make_vm(&dir);
+    let root = vm.space.classes.define("Core.Object", None, vec![]).unwrap();
+    let act_cls = vm.space.classes.define("Toy.ToyAction", Some(root), vec![]).unwrap();
+    let action = make(&mut vm, act_cls, "Action_0");
+    let fake_state = vm.space.names.intern("Working");
+    vm.space.heap.get_mut(action).unwrap().state = Some(fake_state);
+    goto_state_auto(&mut vm, action).unwrap();
+    assert_eq!(vm.space.heap.get(action).unwrap().state, None);
+
+    // 2. Corrupt Core.upk in the directory: real package load error is propagated.
+    std::fs::write(dir.join("Core.upk"), b"NOT_A_VALID_UPK").unwrap();
+    let mut vm_corrupt = make_vm(&dir);
+    let root2 = vm_corrupt.space.classes.define("Core.Object", None, vec![]).unwrap();
+    let act_cls2 = vm_corrupt.space.classes.define("Toy.ToyAction", Some(root2), vec![]).unwrap();
+    let action2 = make(&mut vm_corrupt, act_cls2, "Action_1");
+    let err = goto_state_auto(&mut vm_corrupt, action2).unwrap_err();
+    assert!(matches!(err, VmError::Script { .. }), "corrupt Core.upk must propagate error, got {err:?}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

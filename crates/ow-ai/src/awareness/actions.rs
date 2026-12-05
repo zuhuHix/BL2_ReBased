@@ -1159,9 +1159,36 @@ fn owner_is_live(vm: &Vm, mind: ObjRef) -> Result<bool, VmError> {
     Ok(true)
 }
 
+/// Looks up `Core.Object.GotoState` without failing on minimal toy directories that omit `Core.upk`, while
+/// propagating real package load/corruption errors (`dialog_templates.rs` `StoreError::PackageNotFound` pattern).
+fn find_goto_state_if_present(vm: &mut Vm) -> Result<Option<ow_object::ids::FuncId>, VmError> {
+    const GOTO_STATE: &str = "Core.Object.GotoState";
+    if vm.defs.packages().root().as_os_str().is_empty() {
+        return vm.find_function_if_any(GOTO_STATE);
+    }
+    let pkg = ow_core::PackageName::parse("Core")
+        .map_err(|e| bad(GOTO_STATE, format!("invalid package name: {e}")))?;
+    let pkg_present = {
+        let (_, store) = vm.defs.code_mut();
+        match store.load(&pkg) {
+            Ok(_) => true,
+            Err(ow_package::store::StoreError::PackageNotFound(_)) => false,
+            Err(e) => return Err(bad(GOTO_STATE, format!("{e}"))),
+        }
+    };
+    if pkg_present {
+        vm.find_function_if_any(GOTO_STATE)
+    } else {
+        match vm.find_function_if_any(GOTO_STATE) {
+            Ok(id) => Ok(id),
+            Err(_) => Ok(None),
+        }
+    }
+}
+
 /// Calls `action.GotoState('Auto', '', false, false)` through the VM state machine in Off (section 1.3, UNVERIFIED).
 fn goto_state_auto(vm: &mut Vm, action: ObjRef) -> Result<(), VmError> {
-    if let Some(f) = vm.find_function_if_any("Core.Object.GotoState")?
+    if let Some(f) = find_goto_state_if_present(vm)?
         && vm.is_bound(f)
     {
         let auto_name = vm.space.names.intern("Auto");
