@@ -529,6 +529,7 @@ fn resolve(
     let Some(base) = base else {
         return Ok(Vec::new());
     };
+    vm.space.heap.get(base)?;
     if !named {
         return Ok(vec![base]);
     }

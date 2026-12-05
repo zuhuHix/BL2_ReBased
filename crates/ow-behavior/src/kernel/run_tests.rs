@@ -12,7 +12,7 @@ use ow_core::{Missing, ObjectPath, ParityMode};
 use ow_defs::DefStore;
 use ow_defs::identity::IdentityPolicy;
 use ow_package::testkit::reflect::{toy_array_of, toy_struct};
-use ow_package::testkit::script::{Asm, CPF_OUT, FunctionSpec, Param, ScriptToy};
+use ow_package::testkit::script::{Asm, CPF_OPT, CPF_OUT, CPF_PARM, FunctionSpec, Param, ScriptToy};
 use ow_object::heap::{ObjectSpace, Origin};
 use ow_object::ids::{ClassId, FuncId, ObjRef, PropAddr, StructId};
 use ow_object::layout::{PropKind, PropertyDecl};
@@ -274,11 +274,11 @@ fn toy_with(mode: ParityMode, extra: &[(&str, &[u8])]) -> Toy {
             ps.push(param(vm, "Contexts", PropKind::Array(Box::new(o.clone())), PropertyDecl::OUT));
         }
         ps.extend([
-            param(vm, "ContextData", PropKind::Struct(context), 0),
+            param(vm, "ContextData", PropKind::Struct(context), PropertyDecl::OUT),
             param(vm, "SelfObject", o.clone(), 0),
-            param(vm, "MyInstigatorObject", o.clone(), 0),
-            param(vm, "OtherEventParticipantObject", o.clone(), 0),
-            param(vm, "EventData", PropKind::Struct(params), PropertyDecl::OPTIONAL),
+            param(vm, "MyInstigatorObject", o.clone(), PropertyDecl::OPTIONAL),
+            param(vm, "OtherEventParticipantObject", o.clone(), PropertyDecl::OPTIONAL),
+            param(vm, "EventData", PropKind::Struct(params), PropertyDecl::OPTIONAL | PropertyDecl::OUT),
         ]);
         ps
     };
@@ -989,4 +989,207 @@ fn another_package_s_query_with_the_stock_key_is_refused() {
     }
     assert!(!called.get(), "the other package's query was not invoked");
     assert!(t.log.borrow().is_empty(), "no behavior ran");
+}
+
+/// Review r1 of #867 (item 2): a freed/dangling `ObjRef` passed to `StaticGetAllBehaviorContexts` (or
+/// `StaticGetBehaviorContext`) via either `SelfObject` or `ContextData.ContextObject` is rejected by `heap.get(base)?`
+/// before returning or writing back `Contexts`.
+#[test]
+fn static_all_contexts_rejects_freed_dangling_object() {
+    let mut t = toy(ParityMode::Off);
+    let [caller, alive, dangling] = ["Caller", "Alive", "Dangling"].map(|n| t.make("Engine.Object", n));
+    t.vm.space.free(dangling).unwrap();
+    let zero = t.vm.space.classes.default_value(&PropKind::Struct(t.context)).unwrap();
+    let none = t.vm.space.names.intern("None");
+    let self_data = with(
+        &t.vm,
+        &with(&t.vm, &zero, "BehaviorContext", Value::Byte(0)),
+        "InstancedDataContextName",
+        Value::Name(none),
+    );
+    // Dangling SelfObject on StaticGetAllBehaviorContexts.
+    let err = t
+        .call(
+            STATIC_ALL_CONTEXTS,
+            None,
+            vec![
+                Value::Object(Some(caller)),
+                Value::Array(Rc::new(Vec::new())),
+                self_data.clone(),
+                Value::Object(Some(dangling)),
+            ],
+        )
+        .unwrap_err();
+    assert!(matches!(err, VmError::Heap(_)), "expected Heap error for dangling SelfObject, got {err:?}");
+    // Dangling ContextData.ContextObject (selector 4) on StaticGetAllBehaviorContexts.
+    let ctx_obj_data = with(
+        &t.vm,
+        &with(
+            &t.vm,
+            &with(&t.vm, &zero, "BehaviorContext", Value::Byte(4)),
+            "InstancedDataContextName",
+            Value::Name(none),
+        ),
+        "ContextObject",
+        Value::Object(Some(dangling)),
+    );
+    let err = t
+        .call(
+            STATIC_ALL_CONTEXTS,
+            None,
+            vec![
+                Value::Object(Some(caller)),
+                Value::Array(Rc::new(Vec::new())),
+                ctx_obj_data,
+                Value::Object(Some(alive)),
+            ],
+        )
+        .unwrap_err();
+    assert!(matches!(err, VmError::Heap(_)), "expected Heap error for dangling ContextObject, got {err:?}");
+    // Dangling SelfObject on StaticGetBehaviorContext too.
+    let err = t
+        .call(
+            STATIC_CONTEXT,
+            None,
+            vec![Value::Object(Some(caller)), self_data, Value::Object(Some(dangling))],
+        )
+        .unwrap_err();
+    assert!(matches!(err, VmError::Heap(_)), "expected Heap error on StaticGetBehaviorContext, got {err:?}");
+}
+
+/// Review r1 of #867 (item 1): synthetic UnrealScript bytecode caller invoking `BehaviorBase.StaticGetAllBehaviorContexts`
+/// declared with the exact cooked `Engine.upk` parameter flags (`Contexts` `out` at index 1, `ContextData` `out`,
+/// `MyInstigatorObject`/`OtherEventParticipantObject` `optional`, `EventData` `optional out`), omitting the optional
+/// arguments via `EmptyParmValue` (`0x4A`), and verifying writeback into the caller's `LocalContexts` local variable.
+#[test]
+fn static_all_contexts_bytecode_caller_omits_optional_args_and_writes_back_local() {
+    let mut s = ScriptToy::with_imports(&[
+        "Class",
+        "Function",
+        "ScriptStruct",
+        "IntProperty",
+        "BoolProperty",
+        "NameProperty",
+        "ByteProperty",
+        "ObjectProperty",
+        "ArrayProperty",
+        "StructProperty",
+    ]);
+    let object = s.class("Object", 0);
+    let params = toy_struct(&mut s, object, "BehaviorParameters", None);
+    s.prop("Int", params, "ToyTag", 0, 0);
+    let context = toy_struct(&mut s, object, "BehaviorContextData", None);
+    s.prop("Byte", context, "BehaviorContext", 0, 0);
+    s.prop("Name", context, "InstancedDataContextName", 0, 0);
+    s.prop("Object", context, "ContextObject", 0, object);
+    let base = s.class("BehaviorBase", object);
+
+    // Patch an ArrayProperty child export to hold an ObjectProperty inner element of `object`.
+    let patch_obj_array = |s: &mut ScriptToy, arr_id: i32, flags: u64| {
+        let inner = s.prop("Object", arr_id, "Inner", 0, object);
+        let mut payload = ow_package::testkit::ints(&[0]);
+        payload.extend_from_slice(&s.none);
+        payload.extend_from_slice(&ow_package::testkit::ints(&[0, 1]));
+        payload.extend_from_slice(&flags.to_le_bytes());
+        payload.extend_from_slice(&s.none);
+        payload.extend_from_slice(&ow_package::testkit::ints(&[0, inner]));
+        s.p.set_payload(arr_id, payload);
+    };
+
+    let with_ref = |kind: &str, name: &str, flags: u64, type_ref: i32| Param { flags, type_ref, ..Param::new(kind, name) };
+    let all_params = [
+        with_ref("Object", "DebugCaller", 0, object),
+        with_ref("Array", "Contexts", CPF_OUT, 0),
+        with_ref("Struct", "ContextData", CPF_OUT, context),
+        with_ref("Object", "SelfObject", 0, object),
+        with_ref("Object", "MyInstigatorObject", CPF_OPT, object),
+        with_ref("Object", "OtherEventParticipantObject", CPF_OPT, object),
+        with_ref("Struct", "EventData", CPF_OPT | CPF_OUT, params),
+    ];
+    let static_spec = FunctionSpec::new(NATIVE | 0x2000 /* FUNC_Static */, "StaticGetAllBehaviorContexts");
+    let all_ids = s.function(base, "StaticGetAllBehaviorContexts", &all_params, Some(("Bool", 0)), &[], &static_spec, |_| None);
+    patch_obj_array(&mut s, all_ids.get("Contexts"), CPF_PARM | CPF_OUT);
+
+    // Script caller: passes LocalContexts as the out array, omits optional args 4..=6 with EmptyParmValue (0x4A),
+    // copies LocalContexts into OutResult, and returns the bool result.
+    let caller_params = [
+        with_ref("Struct", "Data", CPF_OUT, context),
+        with_ref("Object", "Target", 0, object),
+        with_ref("Array", "OutResult", CPF_OUT, 0),
+    ];
+    let caller_spec = FunctionSpec::new(0x1 | 0x2 | 0x20000, "ToyCallAll");
+    let caller_ids = s.function(
+        base,
+        "ToyCallAll",
+        &caller_params,
+        Some(("Bool", 0)),
+        &[("Array", "LocalContexts"), ("Bool", "Ok")],
+        &caller_spec,
+        |ids| {
+            let mut a = Asm::new();
+            // Ok = StaticGetAllBehaviorContexts(Self, LocalContexts, Data, Target, <omitted>, <omitted>, <omitted>);
+            a.stmt()
+                .raw(&[0x14]) // EX_LetBool
+                .local(ids.get("Ok"))
+                .final_function(all_ids.function, |a| {
+                    a.self_()
+                        .local(ids.get("LocalContexts"))
+                        .local(ids.get("Data"))
+                        .local(ids.get("Target"))
+                        .raw(&[0x4A, 0x4A, 0x4A]); // omitted optional args 4, 5, 6
+                });
+            // OutResult = LocalContexts;
+            a.stmt()
+                .raw(&[0x0F]) // EX_Let
+                .local(ids.get("OutResult"))
+                .local(ids.get("LocalContexts"));
+            // return Ok;
+            a.stmt().raw(&[0x04]).local(ids.get("Ok"));
+            a.end();
+            Some(a)
+        },
+    );
+    patch_obj_array(&mut s, caller_ids.get("OutResult"), CPF_PARM | CPF_OUT);
+    patch_obj_array(&mut s, caller_ids.get("LocalContexts"), 0);
+
+    let bytes = s.build();
+    let dir = std::env::temp_dir().join(format!(
+        "ow-behavior-run-bytecode-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let defs = DefStore::from_synthetic(&dir, &[("Engine.upk", &bytes)], IdentityPolicy::FirstInScanOrder, ParityMode::Off).unwrap();
+    let mut vm = Vm::new(ObjectSpace::new(), defs, Rc::new(AttributeSystem::new_empty()), ParityMode::Off);
+    let base_class = vm.find_class("Engine.BehaviorBase").unwrap();
+    let obj_class = vm.find_class("Engine.Object").unwrap();
+    // Ensure class code is loaded so Pack registers our native against the package's StaticGetAllBehaviorContexts.
+    let call_all = vm.find_method(base_class, "ToyCallAll", None).unwrap().unwrap();
+    Pack.register(&mut vm).unwrap();
+
+    let caller_obj = vm.space.alloc(base_class, "CallerBehavior", None, Origin::Runtime).unwrap();
+    let target_obj = vm.space.alloc(obj_class, "TargetActor", None, Origin::Runtime).unwrap();
+    let data_kind = vm.function(call_all).unwrap().params[0].kind.clone();
+    let zero_data = vm.space.classes.default_value(&data_kind).unwrap();
+    let none = vm.space.names.intern("None");
+    let data = with(
+        &vm,
+        &with(&vm, &zero_data, "BehaviorContext", Value::Byte(0)),
+        "InstancedDataContextName",
+        Value::Name(none),
+    );
+    let r = vm
+        .call(
+            call_all,
+            Some(caller_obj),
+            vec![data, Value::Object(Some(target_obj)), Value::Array(Rc::new(Vec::new()))],
+        )
+        .unwrap();
+    assert_eq!(r.ret, Value::Bool(true));
+    assert_eq!(
+        r.outs[2],
+        Value::Array(Rc::new(vec![Value::Object(Some(target_obj))])),
+        "StaticGetAllBehaviorContexts wrote resolved object back into caller's LocalContexts local"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }
