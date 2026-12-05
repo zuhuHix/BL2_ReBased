@@ -1562,3 +1562,23 @@ fn fixed_array_flag_properties_are_rejected_write_free() {
     assert!(matches!(err, VmError::Script { ref message, .. } if message.contains("array_dim 2")), "{err:?}");
     assert_eq!(x.vm.space.heap.committed_writes(), before);
 }
+
+#[test]
+fn slotless_resource_definition_routes_through_load_refusal_write_free() {
+    let mut x = fx();
+    let mind = x.obj("GearboxFramework.GearboxMind", "Mind");
+    let flag_cls = x.class("GearboxFramework.FlagDefinition");
+    let stand_in = x
+        .vm
+        .space
+        .alloc_stand_in(flag_cls, "StandInFlagDef", Origin::Resource { package: 0, index: 7 })
+        .unwrap();
+    let eval = x.evaluator(&[(0, Some(stand_in))], 0);
+    let before = x.vm.space.heap.committed_writes();
+    let err = x.eval(eval, Some(mind)).unwrap_err();
+    assert!(
+        matches!(err, VmError::NotYet(_)),
+        "expected NotYet from load/slotless_refusal rather than SlotMissing, got {err:?}"
+    );
+    assert_eq!(x.vm.space.heap.committed_writes(), before);
+}

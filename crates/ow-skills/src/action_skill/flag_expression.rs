@@ -449,8 +449,10 @@ pub fn evaluate(vm: &mut Vm, me: Option<ObjRef>, context: Option<ObjRef>) -> Res
                     engine = Some(rule_engine(vm, context)?);
                 }
                 // Check whether a loaded definition takes the RuleEngine store path and misses cleanly (zero writes,
-                // no IFlagProvider needed).
+                // no IFlagProvider needed). `is_unloaded` already covers failed DefStore handles; `is_slotless_resource`
+                // ensures stand-in resource definitions still route through `load()` for `slotless_refusal`.
                 let on_store_path = !vm.defs.is_unloaded(&vm.space, definition)
+                    && !is_slotless_resource(vm, definition)
                     && takes_store_path(vm, definition, engine.flatten())?;
                 if on_store_path {
                     let re = engine.flatten().expect("takes_store_path requires engine");
@@ -497,10 +499,22 @@ pub fn evaluate(vm: &mut Vm, me: Option<ObjRef>, context: Option<ObjRef>) -> Res
     Ok(result)
 }
 
+/// Whether `o` is a slotless `Origin::Resource` stand-in (not in `DefStore` as unloaded, yet holding no slots for a
+/// class that declares properties). Such handles must route through `load()` so `slotless_refusal` reports a typed
+/// `NotYet` instead of `HeapError::SlotMissing`.
+fn is_slotless_resource(vm: &Vm, o: ObjRef) -> bool {
+    vm.space.heap.get(o).is_ok_and(|obj| {
+        matches!(obj.origin, ow_object::heap::Origin::Resource { .. })
+            && obj.slots.is_empty()
+            && vm.space.classes.get_layout(obj.class).is_some_and(|l| l.slot_count() > 0)
+    })
+}
+
 /// Checks read-only whether a resident `RuleEngine` store already contains `definition`. Returns `Ok(true)` if the
-/// store is unloaded or has out-of-step arrays so the main path handles its error cleanly.
+/// store is unloaded, failed, a slotless resource stand-in, or has out-of-step arrays so the main path handles its
+/// error cleanly.
 fn store_has_definition_ro(vm: &Vm, store: ObjRef, definition: ObjRef) -> Result<bool, VmError> {
-    if vm.defs.is_unloaded(&vm.space, store) {
+    if vm.defs.is_unloaded(&vm.space, store) || is_slotless_resource(vm, store) {
         return Ok(true);
     }
     let Ok(definitions) = field(vm, store, "DynamicFlagDefinitions") else {
@@ -551,7 +565,7 @@ fn provider_first(
                 if engine.is_none() {
                     *engine = Some(rule_engine(vm, context)?);
                 }
-                let resident = !vm.defs.is_unloaded(&vm.space, definition);
+                let resident = !vm.defs.is_unloaded(&vm.space, definition) && !is_slotless_resource(vm, definition);
                 if resident && takes_store_path(vm, definition, engine.flatten()).unwrap_or(false) {
                     let re = engine.flatten().expect("takes_store_path requires engine");
                     if !store_has_definition_ro(vm, re, definition).unwrap_or(true) {
@@ -640,7 +654,7 @@ fn first_resolver(vm: &Vm, definition: ObjRef) -> Result<Option<ObjRef>, VmError
 /// loaded yet, or a set `ValueResolver` or `EvaluationExpression`. A field the class does not declare, or one that
 /// holds no object reference, counts as "may": the reads after the load report it.
 fn may_need_store(vm: &Vm, definition: ObjRef) -> Result<bool, VmError> {
-    if vm.defs.is_unloaded(&vm.space, definition) {
+    if vm.defs.is_unloaded(&vm.space, definition) || is_slotless_resource(vm, definition) {
         return Ok(true);
     }
     let class = vm.space.heap.get(definition)?.class;
@@ -667,7 +681,7 @@ fn may_need_store(vm: &Vm, definition: ObjRef) -> Result<bool, VmError> {
 /// ([`first_resolver`], None entries skipped) is an [`AI_COMPONENT_RESOLVER`] (its script asks its source, the
 /// context, first).
 fn may_ask_ai_first(vm: &Vm, definition: ObjRef) -> Result<bool, VmError> {
-    if vm.defs.is_unloaded(&vm.space, definition) {
+    if vm.defs.is_unloaded(&vm.space, definition) || is_slotless_resource(vm, definition) {
         return Ok(false);
     }
     match first_resolver(vm, definition) {
