@@ -34,8 +34,20 @@ pub const RECORD: &str = "COMBAT_DEATH.md; NATIVE_COMBAT_GROUNDWORK.md section 4
 /// This crate's name as the owner of the consumer handles it gives out (`ow_behavior::kernel::natives`).
 pub const CONSUMER_OWNER: &str = "ow-combat";
 
+/// Which provider family a [`BehaviorEvent`] targets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BehaviorTarget {
+    /// Death definition's provider (plus class provider when `broadcast` is true).
+    #[default]
+    Death,
+    /// AI definition's own provider (`AIDefinition` / `WillowAIDefinition`), never colliding with a pawn's cached
+    /// death provider.
+    AiDefinition,
+}
+
 /// A behavior event the death chain raises on a pawn's providers (`BodyClassDeathDefinition.OnKilledBy`,
-/// `OnPlayDeathPizazz`, `OnDeathNonGib`, `OnDeathGib`, and a custom event a script behavior broadcasts). The owner of
+/// `OnPlayDeathPizazz`, `OnDeathNonGib`, `OnDeathGib`, a custom event a script behavior broadcasts, or an AI
+/// definition event such as `AIDefinition.OnKilledPawn` / `WillowAIDefinition.OnRevivedPlayerMaster`). The owner of
 /// the providers raises it ([`crate::hit::CombatState::on_behavior_event`]).
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,6 +58,10 @@ pub struct BehaviorEvent {
     pub name: String,
     /// `BehaviorKernel.BroadcastBehaviorEventFromScript`: every provider of the consumer, not the death definition's.
     pub broadcast: bool,
+    /// Which provider family the event targets (`Death` vs `AiDefinition`).
+    pub target: BehaviorTarget,
+    /// Optional typed payload (`OnKilledPawn`: `[PayloadElement::object(killed)]`); `None` for payload-less events.
+    pub payload: Option<Vec<ow_behavior::kernel::PayloadElement>>,
 }
 
 /// The death definition events the natives raise.
@@ -85,6 +101,11 @@ pub(crate) fn bind_presentation_no_ops(vm: &mut Vm) -> Result<(), VmError> {
         // In Off, StopSounds has its own rule (crate::bleed_natives, NATIVE_RECENT_DAMAGE_AND_LINK14_BLEED.md §5.6;
         // lane IMPL-LINK14-BLEED-NATIVES); Reference keeps this no-op.
         if path == crate::bleed_natives::STOP_SOUNDS && vm.parity == ow_core::ParityMode::Off {
+            continue;
+        }
+        // In Off, SetVehicleRBActorEnabled has its own rule (crate::l3_l5_tail, NATIVE_L3_L5_TAIL.md §4.5; lane
+        // IMPL-L3-L5-TAIL-AND-UNINIT-SKILL-TREE); Reference keeps this no-op.
+        if path == crate::l3_l5_tail::SET_VEHICLE_RB_ACTOR_ENABLED && vm.parity == ow_core::ParityMode::Off {
             continue;
         }
         // In Off, SetRBCollidesWithChannel has its own rule (crate::l14_respawn_tail,
@@ -373,6 +394,8 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), VmError> {
                             killer,
                             name: name.to_string(),
                             broadcast: false,
+                            target: BehaviorTarget::Death,
+                            payload: None,
                         },
                     )?;
                 }
@@ -405,6 +428,8 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), VmError> {
                     killer: None,
                     name: event,
                     broadcast: true,
+                    target: BehaviorTarget::Death,
+                    payload: None,
                 },
             )?;
         }

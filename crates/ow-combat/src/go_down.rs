@@ -134,6 +134,8 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), VmError> {
     crate::l5_pickup_spawn::register(vm)?;
     // Link 13 injured-state tail natives (lane IMPL-L13-INJURED-TAIL-NATIVES, NATIVE_L13_INJURED_TAIL.md, #881).
     crate::l13_injured_tail::register(vm)?;
+    // Link 3/5 tail natives (lane IMPL-L3-L5-TAIL-AND-UNINIT-SKILL-TREE, NATIVE_L3_L5_TAIL.md §§2, 4).
+    crate::l3_l5_tail::register(vm)?;
     // Second Wind exit, kill-skill activation, and headless stand-ins (lane IMPL-SECOND-WIND-EXIT-AND-KILL-SKILLS,
     // decision 2026-12-04-33; unified with l13_injured_tail with zero overlapping native keys).
     crate::second_wind::register(vm)?;
