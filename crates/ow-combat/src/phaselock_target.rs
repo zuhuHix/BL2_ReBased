@@ -1,34 +1,51 @@
-//! Owner: lane IMPL-PHASELOCK-TARGETING-AND-HOLDS (decision 2026-12-04-20).
+//! Owner: lane IMPL-PHASELOCK-TARGETING-AND-HOLDS (decision 2026-12-04-20), extended by lane
+//! IMPL-PHASELOCK-TARGET-GAPS (decision 2026-12-05-79).
 //! `Pawn.IsAliveAndWell` and the five `ITargetable` Phaselock targeting queries in `ParityMode::Off`. AI-assisted
-//! (Antigravity / Gemini 4 Neon).
+//! (Antigravity).
 //!
 //! **Clean room.** Implemented from `docs/verification/NATIVE_STATUS_EFFECTS_APPLY_AND_PHASELOCK.md` (#839, sections 3
-//! and 5.2), `docs/verification/NATIVE_PHASELOCK_TARGETING.md`, `docs/verification/NATIVE_DOWN_TIMERS.md`, and hub
-//! ruling 2 of `2026-12-04-17` alone; this lane did not read the executable, `local/analysis/`, Ghidra or REA output.
+//! and 5.2), `docs/verification/NATIVE_PHASELOCK_TARGETING.md`, `docs/verification/NATIVE_DOWN_TIMERS.md`, hub ruling
+//! 2 of `2026-12-04-17`, and `docs/verification/NATIVE_PHASELOCK_TARGET_AND_ACTOR_TRACE_GAPS.md` (PR #950, section 2)
+//! alone; this lane did not read the executable, `local/analysis/`, Ghidra or REA output.
 //! **Every rule is UNVERIFIED in the running game.** `ParityMode::Reference` is unchanged.
 //!
-//! - **[`is_alive_and_well`]:** shared body across `Pawn`, `GearboxPawn`, `WillowPawn`, `WillowPlayerPawn`, and
-//!   `WillowAIPawn`: returns `!bDeleteMe && !bIsInjured && !bIsDead`, ignoring `HealthPool`. Zero writes, loads, or
-//!   draws.
-//! - **The five `ITargetable` queries called by `WillowAutoAimStrategy`:**
-//!   1. [`is_auto_aim_target`]: checks `bAutoAimTarget` (and `!bHidden` on `WillowAIPawn`), refusing `NotRead` when
-//!      `DrivenVehicle` is non-None (unread vehicle virtual).
-//!   2. [`is_targetable`]: on `WillowAIPawn`, when `!bIgnoreCloak`, `BodyClass != None`, and `bCloaked != 0`, walks
-//!      `BodyClass` along `AnimationParentBody` while `bCloakUseParentData` is set (cycle-guarded, refusing `NotRead`
-//!      on a cycle) and returns `false` if `CloakStyle != CLOAKSTYLE_VisibleHUD`, else `!bDeleteMe && !bIsDead` (no
-//!      injured fallback). On `GearboxPawn` / `WillowPawn` / `WillowPlayerPawn`: `!bDeleteMe && !bIsDead`, else
-//!      `bIsInjured` (and `InjuredDeadState == INJUREDDEAD_None` on `WillowPawn` / `WillowPlayerPawn`).
-//!   3. [`auto_aim_center`]: on `WillowAIPawn` with `bOverrideAutoAimOrigin`, rotates `AutoAimOriginOverride` by
-//!      `Actor.Rotation` (UE3 `GetAxes` matrix) and adds `Actor.Location`; otherwise `Mesh.Bounds.Origin` when `Mesh`
-//!      is non-None, else `Actor.Location`.
-//!   4. [`auto_aim_radius`]: on `WillowAIPawn` with `bOverrideAutoAimRange`, returns `AutoAimRangeOverride`; otherwise
-//!      `Mesh.Bounds.SphereRadius` when `Mesh` is non-None, else `0.0`.
-//!   5. [`los_aim_point`]: on `Pawn` / `GearboxPawn`, returns `Actor.Location + (0, 0, BaseEyeHeight)`. On
-//!      `WillowPawn` / `WillowPlayerPawn` / `WillowAIPawn`, returns `Actor.Location + (0, 0, BaseEyeHeight)` when
-//!      either `Mesh` or `BodyClass` is None, and refuses `NotRead` ([`LOS_SOCKET_LOOKUP`]) when both are non-None.
+//! - **[`is_alive_and_well`]:** shared body across `Engine.Pawn` and subclasses: returns
+//!   `!bDeleteMe && !bIsInjured && !bIsDead`, ignoring `HealthPool`. Non-`Pawn` or unresident receiver -> `NotPorted`.
+//! - **The five `ITargetable` queries across all three `ITargetable` families (`Pawn`, `WillowProjectile`,
+//!   `WillowInteractiveObject`; classes outside those three families -> `NotPorted`):**
+//!   1. [`is_auto_aim_target`]:
+//!      - `WillowProjectile`: returns `bAutoAimTarget`.
+//!      - `WillowInteractiveObject`: unconditionally returns `true`.
+//!      - `WillowVehicle`: unported vehicle visibility/accessibility check -> `NotPorted`.
+//!      - All other `Pawn` classes (`Pawn`, `GearboxPawn`, `WillowPawn`, `WillowPlayerPawn`, `WillowAIPawn`, `Vehicle`,
+//!        `SVehicle`, `WillowVehicleBase`, `WillowWeaponPawn`): checks `bHidden` (on `WillowAIPawn`) and
+//!        `bAutoAimTarget` **first** (short-circuiting to `false` before reading `DrivenVehicle`), then evaluates the
+//!        exact `DrivenVehicle` virtuals (Virtual A `IsAttachedRiderSeat` on `WillowWeaponPawn` for non-AI pawns;
+//!        Virtual B `DisplayHealthBarForPassenger` on `WillowVehicle` / `WillowWeaponPawn` for `WillowAIPawn`;
+//!        constant `false` on the remaining vehicle classes).
+//!   2. [`is_targetable`]:
+//!      - `WillowProjectile` and `WillowInteractiveObject`: unconditionally return `true`.
+//!      - `WillowVehicle`: walks `Seats`, testing `Driver != None` when `SeatPawn == self` else recursing on `SeatPawn`
+//!        (cycle-guarded -> `NotPorted`).
+//!      - `WillowVehicleBase` / `WillowWeaponPawn`: returns `Driver != None`.
+//!      - `WillowAIPawn`: cloak parent walk (`AnimationParentBody` while `bCloakUseParentData`; cycle or missing cloak
+//!        field -> `NotPorted`), then `!bDeleteMe && !bIsDead`.
+//!      - Other `Pawn` classes: `!bDeleteMe && !bIsDead`, else `bIsInjured` (and `InjuredDeadState == INJUREDDEAD_None`
+//!        on `WillowPawn`).
+//!   3. [`auto_aim_center`]: `WillowProjectile` returns `Actor.Location`; `WillowInteractiveObject` resolves
+//!      `InteractiveObjectDefinition.TargetableSocket` / `TargetableOffset` (unported socket bone transform ->
+//!      `NotPorted`); `Pawn` uses `WillowAIPawn` override or `Mesh.Bounds.Origin` / `Actor.Location`.
+//!   4. [`auto_aim_radius`]: `WillowProjectile` returns `MyMeshClone.Bounds.SphereRadius` or `0.0`;
+//!      `WillowInteractiveObject` returns `NotPorted` (staged multi-component bounding-sphere merge); `Pawn` uses
+//!      `WillowAIPawn` override or `Mesh.Bounds.SphereRadius` / `0.0`.
+//!   5. [`los_aim_point`]: `WillowProjectile` returns `Actor.Location`; `WillowInteractiveObject` shares
+//!      `auto_aim_center`; `WillowVehicle` checks `VehicleDef.TargetableSocket` on `Mesh` (falling back to `Pawn`
+//!      when socket is `None` or `Mesh.SkeletalMesh == None`, else `NotPorted`); `WillowPawn` checks
+//!      `Mesh.SkeletalMesh` when both `Mesh` and `BodyClass` are non-None (`None` -> immediate fallback to
+//!      `Location + (0, 0, BaseEyeHeight)`, non-None -> `NotPorted` for `"SnapZoom"` bone transform); other `Pawn`
+//!      classes return `Location + (0, 0, BaseEyeHeight)`.
 //! - **Headless harness input (hub ruling 2 of `2026-12-04-17`, Off only):** [`HeadlessTargetBoundsHarness`] gates
-//!   logged harness helpers [`set_headless_mesh_bounds`] and [`set_headless_auto_aim_range_override`]. It never
-//!   bypasses [`LOS_SOCKET_LOOKUP`] when both `Mesh` and `BodyClass` are non-None.
+//!   logged harness helpers [`set_headless_mesh_bounds`] and [`set_headless_auto_aim_range_override`].
 
 use ow_core::num::{cos_f64, sin_f64};
 use ow_core::{NotYet, ParityMode};
@@ -38,12 +55,14 @@ use ow_object::value::Value;
 use ow_vm::api::{NativeCall, Vm};
 use ow_vm::error::VmError;
 
-use crate::combat_music::{bad, is_a};
+use crate::combat_music::{bad, is_a, path as obj_path};
 use crate::hit::bind_fn;
-use crate::links34_tail::{finite, resident};
+use crate::links34_tail::finite;
 
-/// The record of the rules.
+/// The original record of the rules.
 pub const RECORD: &str = "docs/verification/NATIVE_STATUS_EFFECTS_APPLY_AND_PHASELOCK.md (section 3)";
+/// The record closing all remaining `NotRead` stops in this module (decision 2026-12-05-79, UNVERIFIED in game).
+pub const RECORD_GAPS: &str = "docs/verification/NATIVE_PHASELOCK_TARGET_AND_ACTOR_TRACE_GAPS.md (section 2)";
 
 pub const BASE_IS_ALIVE_AND_WELL_KEY: &str = "Engine.Pawn.IsAliveAndWell";
 /// Subclass `IsAliveAndWell` keys bound by [`register`] (avoiding shadowing `ow-skills`'s `Engine.Pawn.IsAliveAndWell`).
@@ -56,11 +75,19 @@ pub const SUBCLASS_IS_ALIVE_AND_WELL_KEYS: [&str; 4] = [
 
 pub const DRIVEN_VEHICLE_AUTO_AIM: &str =
     "ITargetable.IsAutoAimTarget: Vehicle virtual auto-aim check (DrivenVehicle non-None)";
+pub const WILLOW_VEHICLE_AUTO_AIM_VISIBILITY: &str =
+    "ITargetable.IsAutoAimTarget: WillowVehicle visibility/accessibility check";
 pub const LOS_SOCKET_LOOKUP: &str =
     "ITargetable.GetTargetLocation: WillowPawn static socket FName lookup (Mesh and BodyClass non-None)";
+pub const SOCKET_LOOKUP_UNPORTED: &str =
+    "ITargetable.GetTargetLocation: skeletal mesh socket world transform lookup";
+pub const INTERACTIVE_MULTI_MESH_RADIUS: &str =
+    "ITargetable.AutoAimRadius: WillowInteractiveObject multi-component bounding sphere merge";
+pub const SEAT_CYCLE: &str =
+    "ITargetable.IsTargetable: cycle or depth limit in WillowVehicle.Seats recursion";
 pub const CLOAK_PARENT_CYCLE: &str = "ITargetable.IsTargetable: cycle in BodyClass.AnimationParentBody";
 pub const CLOAK_MISSING_FIELD: &str = "ITargetable.IsTargetable: missing cloak field on WillowAIPawn or BodyClass";
-pub const UNSUPPORTED_TARGET_CLASS: &str = "ITargetable: target class outside Pawn";
+pub const UNSUPPORTED_TARGET_CLASS: &str = "ITargetable: target class outside Pawn, WillowProjectile, and WillowInteractiveObject";
 pub const UNSUPPORTED_ALIVE_CLASS: &str = "Pawn.IsAliveAndWell: receiver class outside Pawn";
 
 /// `INJUREDDEAD_None` byte value (`docs/verification/NATIVE_DOWN_TIMERS.md`, line 95).
@@ -78,8 +105,14 @@ const WHAT_RADIUS: &str = "ITargetable.AutoAimRadius";
 const WHAT_LOS: &str = "ITargetable.LosAimPoint";
 
 const PAWN: &str = "Engine.Pawn";
+const VEHICLE: &str = "Engine.Vehicle";
 const WILLOW_PAWN: &str = "WillowGame.WillowPawn";
 const WILLOW_AI_PAWN: &str = "WillowGame.WillowAIPawn";
+const WILLOW_VEHICLE_BASE: &str = "WillowGame.WillowVehicleBase";
+const WILLOW_VEHICLE: &str = "WillowGame.WillowVehicle";
+const WILLOW_WEAPON_PAWN: &str = "WillowGame.WillowWeaponPawn";
+const WILLOW_PROJECTILE: &str = "WillowGame.WillowProjectile";
+const WILLOW_INTERACTIVE_OBJECT: &str = "WillowGame.WillowInteractiveObject";
 
 /// Explicit Off-only harness service enabling logged `Mesh.Bounds` / `AutoAimRangeOverride` setup for headless
 /// Phaselock targeting runs (hub ruling 2 of `2026-12-04-17`). Reference refuses installation.
@@ -99,12 +132,84 @@ pub fn enable_headless_target_bounds_harness(vm: &mut Vm) -> Result<(), VmError>
     Ok(())
 }
 
+/// Verifies `o` is resident with all declared slots present (unloaded, failed, or slotless stand-in -> `NotPorted`).
+fn resident(vm: &Vm, o: ObjRef) -> Result<(), VmError> {
+    let x = vm.space.heap.get(o)?;
+    let short = vm.space.classes.get_layout(x.class).is_none_or(|l| x.slots.len() < l.slot_count() as usize);
+    if vm.defs.is_unloaded(&vm.space, o) || vm.defs.is_failed(&vm.space, o) || short {
+        let name = vm.defs.handle_path(o).unwrap_or_else(|| obj_path(vm, o));
+        return Err(NotYet::not_ported(
+            format!("{name}: an object the store has not loaded (a load is a write)"),
+            RECORD_GAPS,
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// Refuses with `NotPorted` when `o`'s super chain runs through an engine-native stand-in class (missing its real
+/// package class hierarchy).
+fn require_non_standin_chain(vm: &Vm, o: ObjRef, what: &'static str) -> Result<(), VmError> {
+    let mut cursor = Some(vm.space.heap.get(o)?.class);
+    for _ in 0..256 {
+        let Some(cid) = cursor else {
+            return Ok(());
+        };
+        if vm.space.classes.is_native(cid) {
+            return Err(NotYet::not_ported(what, RECORD_GAPS).into());
+        }
+        let Some(layout) = vm.space.classes.get_layout(cid) else {
+            return Err(NotYet::not_ported(what, RECORD_GAPS).into());
+        };
+        cursor = layout.super_class();
+    }
+    Err(NotYet::not_ported(what, RECORD_GAPS).into())
+}
+
 fn scalar_prop(vm: &Vm, o: ObjRef, name: &str, want: &str, fits: fn(&PropKind) -> bool, what: &str) -> Result<PropId, VmError> {
     let class = vm.space.heap.get(o)?.class;
     let p = vm.space.prop(class, name).ok_or_else(|| bad(what, format!("declares no {name}")))?;
     match vm.space.classes.decl(p) {
         Some(d) if d.array_dim == 1 && fits(&d.kind) => Ok(p),
         other => Err(bad(what, format!("{name} is declared as {other:?}, not a scalar {want}"))),
+    }
+}
+
+fn scalar_int(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<i32, VmError> {
+    let p = scalar_prop(vm, o, name, "int", |k| matches!(k, PropKind::Int), what)?;
+    match vm.space.read(o, PropAddr::scalar(p))? {
+        Value::Int(i) => Ok(*i),
+        other => Err(bad(what, format!("{name} holds {}, not an int", other.kind_name()))),
+    }
+}
+
+fn scalar_name(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<String, VmError> {
+    let p = scalar_prop(vm, o, name, "name", |k| matches!(k, PropKind::Name), what)?;
+    match vm.space.read(o, PropAddr::scalar(p))? {
+        Value::Name(n) => Ok(vm.space.names.text(*n).into_owned()),
+        other => Err(bad(what, format!("{name} holds {}, not a name", other.kind_name()))),
+    }
+}
+
+fn scalar_struct_array(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<Vec<Value>, VmError> {
+    let p = scalar_prop(
+        vm,
+        o,
+        name,
+        "struct array",
+        |k| matches!(k, PropKind::Array(inner) if matches!(inner.as_ref(), PropKind::Struct(_))),
+        what,
+    )?;
+    match vm.space.read(o, PropAddr::scalar(p))? {
+        Value::Array(items) => Ok((**items).clone()),
+        other => Err(bad(what, format!("{name} holds {}, not an array", other.kind_name()))),
+    }
+}
+
+fn struct_object_field(vm: &Vm, v: &Value, name: &str, what: &str) -> Result<Option<ObjRef>, VmError> {
+    match struct_field(vm, v, name, what)? {
+        (Value::Object(r), PropKind::Object { .. }) => Ok(*r),
+        (other, kind) => Err(bad(what, format!("{name} holds {} (declared {kind:?}), not an object", other.kind_name()))),
     }
 }
 
@@ -250,12 +355,13 @@ fn enum_value_by_name(vm: &Vm, enum_id: ow_object::ids::EnumId, entry: &str, wha
 
 // --- 1. Pawn.IsAliveAndWell -----------------------------------------------------------------------------------------
 
-/// `Pawn.IsAliveAndWell()` across `Pawn`, `GearboxPawn`, `WillowPawn`, `WillowPlayerPawn`, and `WillowAIPawn`
-/// (`#839` section 3.1): `!bDeleteMe && !bIsInjured && !bIsDead`, ignoring `HealthPool`. Zero writes, loads, or draws.
+/// `Pawn.IsAliveAndWell()` across `Engine.Pawn` and its subclasses (`#839` section 3.1,
+/// `NATIVE_PHASELOCK_TARGET_AND_ACTOR_TRACE_GAPS.md` section 2.1): `!bDeleteMe && !bIsInjured && !bIsDead`, ignoring
+/// `HealthPool`. Zero writes, loads, or draws.
 pub fn is_alive_and_well(vm: &Vm, pawn: ObjRef) -> Result<bool, VmError> {
     resident(vm, pawn)?;
     if !is_a(vm, pawn, PAWN)? {
-        return Err(NotYet::not_read(UNSUPPORTED_ALIVE_CLASS, RECORD).into());
+        return Err(NotYet::not_ported(UNSUPPORTED_ALIVE_CLASS, RECORD_GAPS).into());
     }
     let delete_me = scalar_bool(vm, pawn, "bDeleteMe", WHAT_ALIVE)?;
     let injured = scalar_bool(vm, pawn, "bIsInjured", WHAT_ALIVE)?;
@@ -268,7 +374,7 @@ pub fn is_alive_and_well(vm: &Vm, pawn: ObjRef) -> Result<bool, VmError> {
 fn cloak_prop(vm: &Vm, o: ObjRef, name: &str, want: &str, fits: fn(&PropKind) -> bool) -> Result<PropId, VmError> {
     let class = vm.space.heap.get(o)?.class;
     let Some(p) = vm.space.prop(class, name) else {
-        return Err(NotYet::not_read(CLOAK_MISSING_FIELD, RECORD).into());
+        return Err(NotYet::not_ported(CLOAK_MISSING_FIELD, RECORD_GAPS).into());
     };
     match vm.space.classes.decl(p) {
         Some(d) if d.array_dim == 1 && fits(&d.kind) => Ok(p),
@@ -307,34 +413,174 @@ fn cloak_scalar_object(vm: &Vm, o: ObjRef, name: &str) -> Result<Option<ObjRef>,
     }
 }
 
-/// `ITargetable.IsAutoAimTarget()` (`#839` section 3.2, query 1; review r1 of #842, finding 4). Refuses `NotRead`
-/// whenever `DrivenVehicle` is non-None BEFORE returning `false` on hidden AI pawn or `!bAutoAimTarget`. Zero writes,
-/// loads, or draws.
+/// Evaluates `DrivenVehicle` auto-aim virtuals across all 9 `Vehicle` classes
+/// (`NATIVE_PHASELOCK_TARGET_AND_ACTOR_TRACE_GAPS.md` section 2.3, **UNVERIFIED**).
+fn driven_vehicle_auto_aim(vm: &Vm, vehicle: ObjRef, is_ai: bool) -> Result<bool, VmError> {
+    resident(vm, vehicle)?;
+    require_non_standin_chain(vm, vehicle, DRIVEN_VEHICLE_AUTO_AIM)?;
+    if !is_a(vm, vehicle, VEHICLE)? {
+        return Err(NotYet::not_ported(DRIVEN_VEHICLE_AUTO_AIM, RECORD_GAPS).into());
+    }
+    if is_ai {
+        // Virtual B (AI passenger health-bar / auto-aim check).
+        if is_a(vm, vehicle, WILLOW_WEAPON_PAWN)? {
+            if scalar_object(vm, vehicle, "Driver", WHAT_AUTO_AIM)?.is_none() {
+                return Ok(false);
+            }
+            let Some(my_vehicle) = scalar_object(vm, vehicle, "MyVehicle", WHAT_AUTO_AIM)? else {
+                return Ok(false);
+            };
+            resident(vm, my_vehicle)?;
+            require_non_standin_chain(vm, my_vehicle, DRIVEN_VEHICLE_AUTO_AIM)?;
+            let Some(vehicle_def) = scalar_object(vm, my_vehicle, "VehicleDef", WHAT_AUTO_AIM)? else {
+                return Ok(false);
+            };
+            resident(vm, vehicle_def)?;
+            require_non_standin_chain(vm, vehicle_def, DRIVEN_VEHICLE_AUTO_AIM)?;
+            let seats = scalar_struct_array(vm, my_vehicle, "Seats", WHAT_AUTO_AIM)?;
+            let mut seat_idx: Option<usize> = None;
+            for (idx, seat) in seats.iter().enumerate() {
+                if struct_object_field(vm, seat, "SeatPawn", WHAT_AUTO_AIM)? == Some(vehicle) {
+                    seat_idx = Some(idx);
+                    break;
+                }
+            }
+            let Some(i) = seat_idx else {
+                return Ok(false);
+            };
+            let def_seats = scalar_struct_array(vm, vehicle_def, "Seats", WHAT_AUTO_AIM)?;
+            let Some(def_seat) = def_seats.get(i) else {
+                return Ok(false);
+            };
+            let Some(seat_def) = struct_object_field(vm, def_seat, "SeatDefinition", WHAT_AUTO_AIM)? else {
+                return Ok(false);
+            };
+            resident(vm, seat_def)?;
+            require_non_standin_chain(vm, seat_def, DRIVEN_VEHICLE_AUTO_AIM)?;
+            return scalar_bool(vm, seat_def, "DisplayHealthBarForPassenger", WHAT_AUTO_AIM);
+        }
+        if is_a(vm, vehicle, WILLOW_VEHICLE)? {
+            if scalar_object(vm, vehicle, "Driver", WHAT_AUTO_AIM)?.is_none() {
+                return Ok(false);
+            }
+            let Some(vehicle_def) = scalar_object(vm, vehicle, "VehicleDef", WHAT_AUTO_AIM)? else {
+                return Ok(false);
+            };
+            resident(vm, vehicle_def)?;
+            require_non_standin_chain(vm, vehicle_def, DRIVEN_VEHICLE_AUTO_AIM)?;
+            let def_seats = scalar_struct_array(vm, vehicle_def, "Seats", WHAT_AUTO_AIM)?;
+            let Some(first_seat) = def_seats.first() else {
+                return Ok(false);
+            };
+            let Some(seat_def) = struct_object_field(vm, first_seat, "SeatDefinition", WHAT_AUTO_AIM)? else {
+                return Ok(false);
+            };
+            resident(vm, seat_def)?;
+            require_non_standin_chain(vm, seat_def, DRIVEN_VEHICLE_AUTO_AIM)?;
+            return scalar_bool(vm, seat_def, "DisplayHealthBarForPassenger", WHAT_AUTO_AIM);
+        }
+        // `Vehicle`, `SVehicle`, and `WillowVehicleBase`: shared constant-false stub.
+        return Ok(false);
+    }
+
+    // Virtual A (non-AI pawn attached-rider check).
+    if is_a(vm, vehicle, WILLOW_WEAPON_PAWN)? {
+        if !scalar_bool(vm, vehicle, "SeatIndexReceived", WHAT_AUTO_AIM)? {
+            return Ok(false);
+        }
+        let Some(my_vehicle) = scalar_object(vm, vehicle, "MyVehicle", WHAT_AUTO_AIM)? else {
+            return Ok(false);
+        };
+        resident(vm, my_vehicle)?;
+        require_non_standin_chain(vm, my_vehicle, DRIVEN_VEHICLE_AUTO_AIM)?;
+        let Some(vehicle_def) = scalar_object(vm, my_vehicle, "VehicleDef", WHAT_AUTO_AIM)? else {
+            return Ok(false);
+        };
+        resident(vm, vehicle_def)?;
+        require_non_standin_chain(vm, vehicle_def, DRIVEN_VEHICLE_AUTO_AIM)?;
+        let idx = scalar_int(vm, vehicle, "MySeatIndex", WHAT_AUTO_AIM)?;
+        let Ok(i) = usize::try_from(idx) else {
+            return Ok(false);
+        };
+        let def_seats = scalar_struct_array(vm, vehicle_def, "Seats", WHAT_AUTO_AIM)?;
+        let Some(def_seat) = def_seats.get(i) else {
+            return Ok(false);
+        };
+        let Some(seat_def) = struct_object_field(vm, def_seat, "SeatDefinition", WHAT_AUTO_AIM)? else {
+            return Ok(false);
+        };
+        resident(vm, seat_def)?;
+        require_non_standin_chain(vm, seat_def, DRIVEN_VEHICLE_AUTO_AIM)?;
+        return scalar_bool(vm, seat_def, "IsAttachedRiderSeat", WHAT_AUTO_AIM);
+    }
+    // All other 8 vehicle classes (`Vehicle`, `SVehicle`, `WillowVehicleBase`, `WillowVehicle` and subclasses).
+    Ok(false)
+}
+
+/// `ITargetable.IsAutoAimTarget()` (`#839` section 3.2, `NATIVE_PHASELOCK_TARGET_AND_ACTOR_TRACE_GAPS.md` sections
+/// 2.2–2.3, **UNVERIFIED**). Checks `bHidden` (on `WillowAIPawn`) and `bAutoAimTarget` before reading `DrivenVehicle`,
+/// then runs the exact `Vehicle` virtuals. Zero writes, loads, or draws.
 pub fn is_auto_aim_target(vm: &Vm, target: ObjRef) -> Result<bool, VmError> {
     resident(vm, target)?;
+    if is_a(vm, target, WILLOW_PROJECTILE)? {
+        return scalar_bool(vm, target, "bAutoAimTarget", WHAT_AUTO_AIM);
+    }
+    if is_a(vm, target, WILLOW_INTERACTIVE_OBJECT)? {
+        return Ok(true);
+    }
     if !is_a(vm, target, PAWN)? {
-        return Err(NotYet::not_read(UNSUPPORTED_TARGET_CLASS, RECORD).into());
+        return Err(NotYet::not_ported(UNSUPPORTED_TARGET_CLASS, RECORD_GAPS).into());
     }
-    if let Some(vehicle) = scalar_object(vm, target, "DrivenVehicle", WHAT_AUTO_AIM)? {
-        resident(vm, vehicle)?;
-        return Err(NotYet::not_read(DRIVEN_VEHICLE_AUTO_AIM, RECORD).into());
+    if is_a(vm, target, WILLOW_VEHICLE)? {
+        return Err(NotYet::not_ported(WILLOW_VEHICLE_AUTO_AIM_VISIBILITY, RECORD_GAPS).into());
     }
-    if is_a(vm, target, WILLOW_AI_PAWN)? && scalar_bool(vm, target, "bHidden", WHAT_AUTO_AIM)? {
+    let is_ai = is_a(vm, target, WILLOW_AI_PAWN)?;
+    if is_ai && scalar_bool(vm, target, "bHidden", WHAT_AUTO_AIM)? {
         return Ok(false);
     }
     if !scalar_bool(vm, target, "bAutoAimTarget", WHAT_AUTO_AIM)? {
         return Ok(false);
     }
+    if let Some(vehicle) = scalar_object(vm, target, "DrivenVehicle", WHAT_AUTO_AIM)? {
+        return driven_vehicle_auto_aim(vm, vehicle, is_ai);
+    }
     Ok(true)
 }
 
-/// `ITargetable.IsTargetable(bIgnoreCloak)` (`#839` section 3.2, query 2 & section 5.2; review r1 of #842, finding 5).
-/// Skips cloak reads when `ignore_cloak` is true, skips `AnimationParentBody` when `bCloakUseParentData` is false, and
-/// returns `NotRead` (`CLOAK_MISSING_FIELD`) when a required cloak field is missing. Zero writes, loads, or draws.
-pub fn is_targetable(vm: &Vm, target: ObjRef, ignore_cloak: bool) -> Result<bool, VmError> {
+fn is_targetable_inner(vm: &Vm, target: ObjRef, ignore_cloak: bool, visited: &mut Vec<ObjRef>) -> Result<bool, VmError> {
     resident(vm, target)?;
+    if is_a(vm, target, WILLOW_PROJECTILE)? || is_a(vm, target, WILLOW_INTERACTIVE_OBJECT)? {
+        return Ok(true);
+    }
     if !is_a(vm, target, PAWN)? {
-        return Err(NotYet::not_read(UNSUPPORTED_TARGET_CLASS, RECORD).into());
+        return Err(NotYet::not_ported(UNSUPPORTED_TARGET_CLASS, RECORD_GAPS).into());
+    }
+    if is_a(vm, target, WILLOW_VEHICLE)? {
+        let seats = scalar_struct_array(vm, target, "Seats", WHAT_TARGETABLE)?;
+        for seat in &seats {
+            let Some(seat_pawn) = struct_object_field(vm, seat, "SeatPawn", WHAT_TARGETABLE)? else {
+                continue;
+            };
+            if seat_pawn == target {
+                if scalar_object(vm, target, "Driver", WHAT_TARGETABLE)?.is_some() {
+                    return Ok(true);
+                }
+            } else {
+                if visited.contains(&seat_pawn) || visited.len() >= 256 {
+                    return Err(NotYet::not_ported(SEAT_CYCLE, RECORD_GAPS).into());
+                }
+                visited.push(seat_pawn);
+                let hit = is_targetable_inner(vm, seat_pawn, ignore_cloak, visited)?;
+                visited.pop();
+                if hit {
+                    return Ok(true);
+                }
+            }
+        }
+        return Ok(false);
+    }
+    if is_a(vm, target, WILLOW_VEHICLE_BASE)? || is_a(vm, target, WILLOW_WEAPON_PAWN)? {
+        return Ok(scalar_object(vm, target, "Driver", WHAT_TARGETABLE)?.is_some());
     }
     if is_a(vm, target, WILLOW_AI_PAWN)? {
         if !ignore_cloak {
@@ -342,7 +588,7 @@ pub fn is_targetable(vm: &Vm, target: ObjRef, ignore_cloak: bool) -> Result<bool
             if cloaked != 0
                 && let Some(bc) = cloak_scalar_object(vm, target, "BodyClass")?
             {
-                let mut visited: Vec<ObjRef> = vec![bc];
+                let mut cloak_visited: Vec<ObjRef> = vec![bc];
                 let mut cur = bc;
                 loop {
                     resident(vm, cur)?;
@@ -350,10 +596,10 @@ pub fn is_targetable(vm: &Vm, target: ObjRef, ignore_cloak: bool) -> Result<bool
                     if use_parent
                         && let Some(next) = cloak_scalar_object(vm, cur, "AnimationParentBody")?
                     {
-                        if visited.contains(&next) || visited.len() >= 256 {
-                            return Err(NotYet::not_read(CLOAK_PARENT_CYCLE, RECORD).into());
+                        if cloak_visited.contains(&next) || cloak_visited.len() >= 256 {
+                            return Err(NotYet::not_ported(CLOAK_PARENT_CYCLE, RECORD_GAPS).into());
                         }
-                        visited.push(next);
+                        cloak_visited.push(next);
                         cur = next;
                         continue;
                     }
@@ -390,11 +636,69 @@ pub fn is_targetable(vm: &Vm, target: ObjRef, ignore_cloak: bool) -> Result<bool
     Ok(true)
 }
 
-/// `ITargetable` auto-aim center (`#839` section 3.2, query 3). Zero writes, loads, or draws.
+/// `ITargetable.IsTargetable(bIgnoreCloak)` (`#839` section 3.2 & section 5.2,
+/// `NATIVE_PHASELOCK_TARGET_AND_ACTOR_TRACE_GAPS.md` sections 2.2 & 2.4, **UNVERIFIED**). Zero writes, loads, or draws.
+pub fn is_targetable(vm: &Vm, target: ObjRef, ignore_cloak: bool) -> Result<bool, VmError> {
+    let mut visited = vec![target];
+    is_targetable_inner(vm, target, ignore_cloak, &mut visited)
+}
+
+/// Checks whether a mesh component's `SkeletalMesh` is definitely `None` (so `GetSocketWorldLocationAndRotation`
+/// returns `false` immediately per section 2.5). Returns `Ok(true)` if `SkeletalMesh` is declared and `None`;
+/// `Ok(false)` if `SkeletalMesh` is non-None or undeclared on the mesh class.
+fn mesh_has_no_skeletal_mesh(vm: &Vm, mesh: ObjRef, what: &str) -> Result<bool, VmError> {
+    resident(vm, mesh)?;
+    let mesh_class = vm.space.heap.get(mesh)?.class;
+    if vm.space.prop(mesh_class, "SkeletalMesh").is_none() {
+        return Ok(false);
+    }
+    Ok(scalar_object(vm, mesh, "SkeletalMesh", what)?.is_none())
+}
+
+fn is_non_empty_socket_name(name: &str) -> bool {
+    !name.is_empty() && !name.eq_ignore_ascii_case("None")
+}
+
+/// `WillowInteractiveObject` target location shared by `AutoAimCenter`, `GetTargetableLocation`, and `LosAimPoint`
+/// (`NATIVE_PHASELOCK_TARGET_AND_ACTOR_TRACE_GAPS.md` section 2.2, **UNVERIFIED**).
+fn interactive_target_location(vm: &Vm, target: ObjRef, what: &str) -> Result<[f32; 3], VmError> {
+    let location = read_vector_prop(vm, target, "Location", what)?;
+    let Some(def) = scalar_object(vm, target, "InteractiveObjectDefinition", what)? else {
+        return Ok(location);
+    };
+    resident(vm, def)?;
+    let socket = scalar_name(vm, def, "TargetableSocket", what)?;
+    if is_non_empty_socket_name(&socket)
+        && let Some(mesh) = scalar_object(vm, target, "ObjectMesh", what)?
+        && !mesh_has_no_skeletal_mesh(vm, mesh, what)?
+    {
+        return Err(NotYet::not_ported(SOCKET_LOOKUP_UNPORTED, RECORD_GAPS).into());
+    }
+    let offset = read_vector_prop(vm, def, "TargetableOffset", what)?;
+    if offset == [0.0, 0.0, 0.0] {
+        return Ok(location);
+    }
+    let rotation = read_rotator_prop(vm, target, "Rotation", what)?;
+    let rotated = rotate_by_rotator(offset, rotation, what)?;
+    Ok([
+        finite(what, "center.X", location[0] + rotated[0])?,
+        finite(what, "center.Y", location[1] + rotated[1])?,
+        finite(what, "center.Z", location[2] + rotated[2])?,
+    ])
+}
+
+/// `ITargetable` auto-aim center (`#839` section 3.2, `NATIVE_PHASELOCK_TARGET_AND_ACTOR_TRACE_GAPS.md` section 2.2,
+/// **UNVERIFIED**). Zero writes, loads, or draws.
 pub fn auto_aim_center(vm: &Vm, target: ObjRef) -> Result<[f32; 3], VmError> {
     resident(vm, target)?;
+    if is_a(vm, target, WILLOW_PROJECTILE)? {
+        return read_vector_prop(vm, target, "Location", WHAT_CENTER);
+    }
+    if is_a(vm, target, WILLOW_INTERACTIVE_OBJECT)? {
+        return interactive_target_location(vm, target, WHAT_CENTER);
+    }
     if !is_a(vm, target, PAWN)? {
-        return Err(NotYet::not_read(UNSUPPORTED_TARGET_CLASS, RECORD).into());
+        return Err(NotYet::not_ported(UNSUPPORTED_TARGET_CLASS, RECORD_GAPS).into());
     }
     let location = read_vector_prop(vm, target, "Location", WHAT_CENTER)?;
     if is_a(vm, target, WILLOW_AI_PAWN)? && scalar_bool(vm, target, "bOverrideAutoAimOrigin", WHAT_CENTER)? {
@@ -419,40 +723,74 @@ pub fn auto_aim_center(vm: &Vm, target: ObjRef) -> Result<[f32; 3], VmError> {
     Ok(location)
 }
 
-/// `ITargetable` auto-aim target radius (`#839` section 3.2, query 4). Zero writes, loads, or draws.
+fn read_mesh_sphere_radius(vm: &Vm, mesh: ObjRef, what: &str) -> Result<f32, VmError> {
+    resident(vm, mesh)?;
+    let (_, bounds) = scalar_struct(vm, mesh, "Bounds", what)?;
+    match struct_field(vm, &bounds, "SphereRadius", what)? {
+        (Value::Float(r), PropKind::Float) => finite(what, "Bounds.SphereRadius", *r),
+        (other, kind) => Err(bad(
+            what,
+            format!("Bounds.SphereRadius holds {} (declared {kind:?}), not a float", other.kind_name()),
+        )),
+    }
+}
+
+/// `ITargetable` auto-aim target radius (`#839` section 3.2, `NATIVE_PHASELOCK_TARGET_AND_ACTOR_TRACE_GAPS.md`
+/// section 2.2, **UNVERIFIED**). Zero writes, loads, or draws.
 pub fn auto_aim_radius(vm: &Vm, target: ObjRef) -> Result<f32, VmError> {
     resident(vm, target)?;
+    if is_a(vm, target, WILLOW_PROJECTILE)? {
+        if let Some(mesh) = scalar_object(vm, target, "MyMeshClone", WHAT_RADIUS)? {
+            return read_mesh_sphere_radius(vm, mesh, WHAT_RADIUS);
+        }
+        return Ok(0.0);
+    }
+    if is_a(vm, target, WILLOW_INTERACTIVE_OBJECT)? {
+        return Err(NotYet::not_ported(INTERACTIVE_MULTI_MESH_RADIUS, RECORD_GAPS).into());
+    }
     if !is_a(vm, target, PAWN)? {
-        return Err(NotYet::not_read(UNSUPPORTED_TARGET_CLASS, RECORD).into());
+        return Err(NotYet::not_ported(UNSUPPORTED_TARGET_CLASS, RECORD_GAPS).into());
     }
     if is_a(vm, target, WILLOW_AI_PAWN)? && scalar_bool(vm, target, "bOverrideAutoAimRange", WHAT_RADIUS)? {
         return scalar_float(vm, target, "AutoAimRangeOverride", WHAT_RADIUS);
     }
     if let Some(mesh) = scalar_object(vm, target, "Mesh", WHAT_RADIUS)? {
-        resident(vm, mesh)?;
-        let (_, bounds) = scalar_struct(vm, mesh, "Bounds", WHAT_RADIUS)?;
-        return match struct_field(vm, &bounds, "SphereRadius", WHAT_RADIUS)? {
-            (Value::Float(r), PropKind::Float) => finite(WHAT_RADIUS, "Bounds.SphereRadius", *r),
-            (other, kind) => Err(bad(
-                WHAT_RADIUS,
-                format!("Bounds.SphereRadius holds {} (declared {kind:?}), not a float", other.kind_name()),
-            )),
-        };
+        return read_mesh_sphere_radius(vm, mesh, WHAT_RADIUS);
     }
     Ok(0.0)
 }
 
-/// `ITargetable` LOS aim point (`#839` section 3.2, query 5). Zero writes, loads, or draws.
+/// `ITargetable` LOS aim point (`#839` section 3.2, `NATIVE_PHASELOCK_TARGET_AND_ACTOR_TRACE_GAPS.md` sections 2.2 &
+/// 2.5, **UNVERIFIED**). Zero writes, loads, or draws.
 pub fn los_aim_point(vm: &Vm, target: ObjRef) -> Result<[f32; 3], VmError> {
     resident(vm, target)?;
-    if !is_a(vm, target, PAWN)? {
-        return Err(NotYet::not_read(UNSUPPORTED_TARGET_CLASS, RECORD).into());
+    if is_a(vm, target, WILLOW_PROJECTILE)? {
+        return read_vector_prop(vm, target, "Location", WHAT_LOS);
     }
-    if is_a(vm, target, WILLOW_PAWN)? {
+    if is_a(vm, target, WILLOW_INTERACTIVE_OBJECT)? {
+        return interactive_target_location(vm, target, WHAT_LOS);
+    }
+    if !is_a(vm, target, PAWN)? {
+        return Err(NotYet::not_ported(UNSUPPORTED_TARGET_CLASS, RECORD_GAPS).into());
+    }
+    if is_a(vm, target, WILLOW_VEHICLE)? {
+        let mesh = scalar_object(vm, target, "Mesh", WHAT_LOS)?;
+        let vehicle_def = scalar_object(vm, target, "VehicleDef", WHAT_LOS)?;
+        if let (Some(mesh_obj), Some(vdef)) = (mesh, vehicle_def) {
+            resident(vm, vdef)?;
+            let socket = scalar_name(vm, vdef, "TargetableSocket", WHAT_LOS)?;
+            if is_non_empty_socket_name(&socket) && !mesh_has_no_skeletal_mesh(vm, mesh_obj, WHAT_LOS)? {
+                return Err(NotYet::not_ported(SOCKET_LOOKUP_UNPORTED, RECORD_GAPS).into());
+            }
+        }
+    } else if is_a(vm, target, WILLOW_PAWN)? {
         let mesh = scalar_object(vm, target, "Mesh", WHAT_LOS)?;
         let body_class = scalar_object(vm, target, "BodyClass", WHAT_LOS)?;
-        if mesh.is_some() && body_class.is_some() {
-            return Err(NotYet::not_read(LOS_SOCKET_LOOKUP, RECORD).into());
+        if let Some(mesh_obj) = mesh
+            && body_class.is_some()
+            && !mesh_has_no_skeletal_mesh(vm, mesh_obj, WHAT_LOS)?
+        {
+            return Err(NotYet::not_ported(LOS_SOCKET_LOOKUP, RECORD_GAPS).into());
         }
     }
     let location = read_vector_prop(vm, target, "Location", WHAT_LOS)?;
