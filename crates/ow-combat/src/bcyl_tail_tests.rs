@@ -483,7 +483,8 @@ fn try_full_body_gib_execution_preflight_and_edge_cases() {
     assert_eq!(x.vm.log[log_len..], [crate::bleed_natives::SET_HIDDEN_HEADLESS_LINE.to_string()]);
     assert_eq!(calls.get(), 1);
 
-    // 2. Active DyingScream: NotPorted write-free when HeadlessPresentation OFF; cleared & logged when ON.
+    // 2. Active DyingScream: NotPorted write-free under EITHER HeadlessPresentation setting (do not clear under 2026-12-04-05);
+    //    empty DyingScream (SourceComponent == None or AkPlayingId == 0) is an exact native no-op.
     let mut x = fx();
     install_check_dying(&mut x);
     let world = x.make("Engine.WorldInfo");
@@ -502,13 +503,22 @@ fn try_full_body_gib_execution_preflight_and_edge_cases() {
         }
         other => panic!("expected NotPorted, got {other:?}"),
     }
-    assert_eq!(x.marks(), before, "write-free on DyingScream NotPorted");
+    assert_eq!(x.marks(), before, "write-free on DyingScream NotPorted (HeadlessPresentation OFF)");
 
     crate::bleed_natives::enable_headless_presentation(&mut x.vm).unwrap();
-    let log_len = x.vm.log.len();
+    let before = x.marks();
+    match try_full_body_gib(&mut x.vm, ai, 10.0, None, None, None).unwrap_err() {
+        VmError::NotYet(n) => {
+            assert_eq!(n.missing, Missing::NotPorted);
+            assert_eq!(n.what.as_ref(), GIB_DYING_SCREAM_NOT_PORTED);
+        }
+        other => panic!("expected NotPorted with HeadlessPresentation ON too, got {other:?}"),
+    }
+    assert_eq!(x.marks(), before, "write-free on DyingScream NotPorted (HeadlessPresentation ON)");
+    assert_eq!(x.get(ai, "DyingScream"), make_scream(&x, Some(ak_comp), 42));
+    // Empty DyingScream (AkPlayingId == 0) is an exact native no-op and succeeds.
+    x.set(ai, "DyingScream", make_scream(&x, Some(ak_comp), 0));
     assert!(try_full_body_gib(&mut x.vm, ai, 10.0, None, None, None).unwrap());
-    assert_eq!(x.get(ai, "DyingScream"), make_scream(&x, None, 0));
-    assert_eq!(x.vm.log[log_len..], [DYING_SCREAM_HEADLESS_LINE.to_string()]);
 
     // 3. WorldInfo.NetMode == NM_Client (3): does NOT set bDidServerGibPawn or bSkipHiddenReplication.
     let mut x = fx();
@@ -635,13 +645,76 @@ fn try_full_body_gib_execution_preflight_and_edge_cases() {
     assert!(err.to_string().contains("stopped after partial writes:"), "{err}");
     assert_eq!(x.get(ai2, "bGibbed"), Value::Bool(true));
 
-    // 7. Gore censorship: Default__GameInfo.GoreLevel > 0 && MyDeathDef.bCensorGibs == true -> skips steps 4-7,
-    // still sets server replication flags and calls CheckGoToDyingState(), returns false.
+    // 7. Gore censorship (branch-scoped preflight + censored after_partial_writes; #892 §1.5 & §4 item 4):
+    // Default__GameInfo.GoreLevel > 0 && MyDeathDef.bCensorGibs == true -> even with non-empty Components +
+    // HeadlessPresentation OFF, populated TheTargetableList, and active DyingScream, preflight does NOT reject;
+    // skips bGibbed/OnDeathGib/SetHidden/TheTargetableList/DyingScream, sets off-client replication flags, calls
+    // CheckGoToDyingState() once, and returns false.
     let mut x = fx();
     let calls = install_check_dying(&mut x);
     let gi_cls = x.class("Engine.GameInfo");
     let gi_cdo = x.vm.space.alloc(gi_cls, "Default__GameInfo", None, Origin::Default { class: gi_cls }).unwrap();
     x.set(gi_cdo, "GoreLevel", Value::Int(1));
+    let globals = x.make("Engine.GearboxEngineGlobals");
+    let tl = x.make("Engine.TargetableList");
+    let target = x.make("Core.Object");
+    x.set(tl, "FullTargetableList", Value::Array(Rc::new(vec![Value::Object(Some(target))])));
+    x.set(globals, "TheTargetableList", Value::Object(Some(tl)));
+    let q = x.vm.add_service(ow_world::query::WorldQuery::default()).unwrap();
+    q.borrow_mut().set_globals(globals);
+    let world = x.make("Engine.WorldInfo");
+    x.set(world, "TimeSeconds", Value::Float(7.0));
+    let death = x.make("WillowGame.BodyClassDeathDefinition");
+    x.set(death, "bCensorGibs", Value::Bool(true));
+    x.set(
+        death,
+        "GibTriggers",
+        Value::Array(Rc::new(vec![Value::Struct(Rc::new(StructValue {
+            ty: x.gore_trigger,
+            fields: vec![Value::Float(0.5), Value::Object(None), Value::Class(None)],
+        }))])),
+    );
+    let comp = x.make("Core.Object");
+    let ak_comp = x.make("Core.Object");
+    let ai = x.make("WillowGame.WillowAIPawn");
+    x.set(ai, "WorldInfo", Value::Object(Some(world)));
+    x.set(ai, "MyDeathDef", Value::Object(Some(death)));
+    x.set(ai, "Components", Value::Array(Rc::new(vec![Value::Object(Some(comp))])));
+    x.set(ai, "DyingScream", make_scream(&x, Some(ak_comp), 99));
+    x.set(ai, "HealthVar", Value::Float(0.0));
+    x.set(ai, "HealthMaxVar", Value::Float(100.0));
+    x.set(ai, "DeathTime", Value::Float(7.0));
+    assert!(!try_full_body_gib(&mut x.vm, ai, 80.0, None, None, None).unwrap(), "censored returns false");
+    assert_eq!(x.get(ai, "bGibbed"), Value::Bool(false));
+    assert_eq!(x.get(ai, "bHidden"), Value::Bool(false));
+    assert_eq!(x.get(ai, "DyingScream"), make_scream(&x, Some(ak_comp), 99));
+    assert_eq!(x.get(ai, "bDidServerGibPawn"), Value::Bool(true));
+    assert_eq!(x.get(ai, "bNetDirty"), Value::Bool(true));
+    assert_eq!(x.get(ai, "bSkipHiddenReplication"), Value::Bool(true));
+    assert_eq!(calls.get(), 1);
+
+    // Censored path: error inside CheckGoToDyingState() after off-client replication flags carries after_partial_writes.
+    let mut x = fx();
+    let gi_cls = x.class("Engine.GameInfo");
+    let gi_cdo = x.vm.space.alloc(gi_cls, "Default__GameInfo", None, Origin::Default { class: gi_cls }).unwrap();
+    x.set(gi_cdo, "GoreLevel", Value::Int(1));
+    let willow_cls = x.class("WillowGame.WillowPawn");
+    let check_fn = x
+        .vm
+        .declare_function(
+            FunctionDecl::native(
+                ow_core::ObjectPath::parse("WillowGame.WillowPawn.CheckGoToDyingState").unwrap(),
+                "WillowPawn.CheckGoToDyingState()",
+            )
+            .with_owner(willow_cls),
+        )
+        .unwrap();
+    x.vm.declare_method(willow_cls, "CheckGoToDyingState", None, check_fn).unwrap();
+    x.vm.register_native(
+        "WillowPawn.CheckGoToDyingState()",
+        Rc::new(|_| Err(NotYet::not_ported("censored dying state error", RECORD_TRY_GIB).into())),
+    )
+    .unwrap();
     let world = x.make("Engine.WorldInfo");
     x.set(world, "TimeSeconds", Value::Float(7.0));
     let death = x.make("WillowGame.BodyClassDeathDefinition");
@@ -660,22 +733,75 @@ fn try_full_body_gib_execution_preflight_and_edge_cases() {
     x.set(ai, "HealthVar", Value::Float(0.0));
     x.set(ai, "HealthMaxVar", Value::Float(100.0));
     x.set(ai, "DeathTime", Value::Float(7.0));
-    assert!(!try_full_body_gib(&mut x.vm, ai, 80.0, None, None, None).unwrap(), "censored returns false");
-    assert_eq!(x.get(ai, "bGibbed"), Value::Bool(false));
-    assert_eq!(x.get(ai, "bHidden"), Value::Bool(false));
+    let err = try_full_body_gib(&mut x.vm, ai, 80.0, None, None, None).unwrap_err();
+    assert!(err.to_string().contains("stopped after partial writes:"), "{err}");
     assert_eq!(x.get(ai, "bDidServerGibPawn"), Value::Bool(true));
-    assert_eq!(x.get(ai, "bNetDirty"), Value::Bool(true));
-    assert_eq!(x.get(ai, "bSkipHiddenReplication"), Value::Bool(true));
-    assert_eq!(calls.get(), 1);
 }
 
-/// `WillowPlayerPawn` never gibs when triggered: dispatches script `CheckGoToDyingState()`, leaves `bGibbed == false`,
-/// marks post-write `NotYet` with `after_partial_writes`, and `ParityMode::Reference` leaves `TryFullBodyGib` unbound
-/// with zero shadows in Off.
+/// `WillowPlayerPawn` never gibs when triggered: dispatches script `CheckGoToDyingState()` twice in sequence with
+/// state-aware resolution (separate starting-state fixtures, including state transition during the first dispatch),
+/// early-returns before validating `bDidServerGibPawn` / args 0..3 through the native entry point, marks post-write
+/// `NotYet` with `after_partial_writes`, and keeps `ParityMode::Reference` unbound with zero shadows in Off.
 #[test]
 fn try_full_body_gib_player_override_and_reference_mode() {
-    use std::cell::Cell;
+    use std::cell::RefCell;
 
+    // 1. Native entry point early returns (bGibbed == true / MyDeathDef == None) happen BEFORE validating args 0..3 or
+    //    bDidServerGibPawn (#892 §1.4 & §4 item 1).
+    let mut x0 = fx();
+    let obj_cls0 = x0.class("Core.Object");
+    let w_cls0 = x0.class("WillowGame.WillowPawn");
+    let param = |vm: &mut Vm, name: &str, kind: PropKind| {
+        PropertyDecl::new(vm.space.names.intern(name), kind).with_flags(PropertyDecl::PARAM)
+    };
+    let params0 = vec![
+        param(&mut x0.vm, "Damage", PropKind::Float),
+        param(&mut x0.vm, "InstigatedBy", PropKind::Object { class: obj_cls0 }),
+        param(&mut x0.vm, "DamageType", PropKind::Class { meta: obj_cls0 }),
+        param(&mut x0.vm, "DamageTypeDefinition", PropKind::Object { class: obj_cls0 }),
+    ];
+    let fn_gib0 = x0
+        .vm
+        .declare_function(
+            FunctionDecl::native(
+                ow_core::ObjectPath::parse(TRY_FULL_BODY_GIB).unwrap(),
+                "WillowPawn.TryFullBodyGib(float,object,class,object,vector,vector)",
+            )
+            .with_owner(w_cls0)
+            .with_params(params0),
+        )
+        .unwrap();
+    register(&mut x0.vm).unwrap();
+    // Minimal receiver declaring ONLY bGibbed and MyDeathDef (no bDidServerGibPawn): early returns still succeed
+    // write-free even with non-finite Damage (NaN).
+    let min_props = vec![
+        PropertyDecl::new(x0.vm.space.names.intern("bGibbed"), PropKind::Bool),
+        PropertyDecl::new(x0.vm.space.names.intern("MyDeathDef"), PropKind::Object { class: obj_cls0 }),
+    ];
+    let min_cls = x0.vm.space.classes.define("Test.MinimalGibPawn", Some(obj_cls0), min_props).unwrap();
+    let p_gibbed = x0.vm.space.alloc(min_cls, "MinGibbed", None, Origin::Runtime).unwrap();
+    x0.set(p_gibbed, "bGibbed", Value::Bool(true));
+    let before = x0.marks();
+    let res = x0
+        .vm
+        .call(fn_gib0, Some(p_gibbed), vec![Value::Float(f32::NAN), Value::Object(None), Value::Class(None), Value::Object(None)])
+        .unwrap()
+        .ret;
+    assert_eq!(res, Value::Bool(true));
+    assert_eq!(x0.marks(), before);
+    let p_no_def = x0.vm.space.alloc(min_cls, "MinNoDef", None, Origin::Runtime).unwrap();
+    let before = x0.marks();
+    let res = x0
+        .vm
+        .call(fn_gib0, Some(p_no_def), vec![Value::Float(f32::NAN), Value::Object(None), Value::Class(None), Value::Object(None)])
+        .unwrap()
+        .ret;
+    assert_eq!(res, Value::Bool(false));
+    assert_eq!(x0.marks(), before);
+
+    // 2a. WillowPlayerPawn starting outside state `injured` (default state): first dispatch runs base
+    //     CheckGoToDyingState and transitions into state `'Dying'`, second dispatch observes the updated `'Dying'`
+    //     state and returns immediately (2 sequential dispatches, bGibbed stays false, returns false).
     let mut x = fx();
     let world = x.make("Engine.WorldInfo");
     x.set(world, "TimeSeconds", Value::Float(4.0));
@@ -695,11 +821,11 @@ fn try_full_body_gib_player_override_and_reference_mode() {
     x.set(maya, "HealthMaxVar", Value::Float(100.0));
     x.set(maya, "DeathTime", Value::Float(4.0));
 
-    // Register CheckGoToDyingState on WillowPawn so WillowPlayerPawn inherits it.
-    let called = Rc::new(Cell::new(0u32));
-    let called_c = Rc::clone(&called);
+    let log_a: Rc<RefCell<Vec<&'static str>>> = Rc::new(RefCell::new(Vec::new()));
+    let log_a1 = Rc::clone(&log_a);
     let willow_cls = x.class("WillowGame.WillowPawn");
-    let check_fn = x
+    let dying_state = x.vm.space.names.intern("Dying");
+    let base_fn = x
         .vm
         .declare_function(
             FunctionDecl::native(
@@ -709,22 +835,108 @@ fn try_full_body_gib_player_override_and_reference_mode() {
             .with_owner(willow_cls),
         )
         .unwrap();
-    x.vm.declare_method(willow_cls, "CheckGoToDyingState", None, check_fn).unwrap();
+    x.vm.declare_method(willow_cls, "CheckGoToDyingState", None, base_fn).unwrap();
     x.vm.register_native(
         "WillowPawn.CheckGoToDyingState()",
-        Rc::new(move |_| {
-            called_c.set(called_c.get() + 1);
+        Rc::new(move |c| {
+            let cur = c.vm.space.heap.get(maya).unwrap().state;
+            if cur != Some(dying_state) {
+                log_a1.borrow_mut().push("enter_dying");
+                c.vm.space.heap.get_mut(maya).unwrap().state = Some(dying_state);
+            } else {
+                log_a1.borrow_mut().push("already_dying");
+            }
             Ok(Value::None)
         }),
     )
     .unwrap();
 
-    // Triggered on WillowPlayerPawn -> invokes CheckGoToDyingState(), returns false, bGibbed stays false.
     assert!(!try_full_body_gib(&mut x.vm, maya, 80.0, None, None, None).unwrap());
-    assert_eq!(called.get(), 1);
+    assert_eq!(*log_a.borrow(), vec!["enter_dying", "already_dying"]);
     assert_eq!(x.get(maya, "bGibbed"), Value::Bool(false));
 
-    // Post-write NotYet inside CheckGoToDyingState carries "stopped after partial writes:".
+    // 2b. WillowPlayerPawn starting in state `injured`: dispatches injured.CheckGoToDyingState twice in sequence
+    //     and leaves bGibbed false.
+    let mut xb = fx();
+    let world_b = xb.make("Engine.WorldInfo");
+    xb.set(world_b, "TimeSeconds", Value::Float(4.0));
+    let maya_b = xb.make("WillowGame.WillowPlayerPawn");
+    let death_b = xb.make("WillowGame.BodyClassDeathDefinition");
+    xb.set(maya_b, "WorldInfo", Value::Object(Some(world_b)));
+    xb.set(maya_b, "MyDeathDef", Value::Object(Some(death_b)));
+    xb.set(maya_b, "bDidServerGibPawn", Value::Bool(true));
+    let injured_state = xb.vm.space.names.intern("injured");
+    xb.vm.space.heap.get_mut(maya_b).unwrap().state = Some(injured_state);
+
+    let log_b: Rc<RefCell<Vec<&'static str>>> = Rc::new(RefCell::new(Vec::new()));
+    let log_b1 = Rc::clone(&log_b);
+    let player_cls_b = xb.class("WillowGame.WillowPlayerPawn");
+    let inj_fn_b = xb
+        .vm
+        .declare_function(
+            FunctionDecl::native(
+                ow_core::ObjectPath::parse("WillowGame.WillowPlayerPawn.injured.CheckGoToDyingState").unwrap(),
+                "WillowPlayerPawn.injured.CheckGoToDyingState()",
+            )
+            .with_owner(player_cls_b),
+        )
+        .unwrap();
+    xb.vm.declare_method(player_cls_b, "CheckGoToDyingState", Some("injured"), inj_fn_b).unwrap();
+    xb.vm.register_native(
+        "WillowPlayerPawn.injured.CheckGoToDyingState()",
+        Rc::new(move |_| {
+            log_b1.borrow_mut().push("injured");
+            Ok(Value::None)
+        }),
+    )
+    .unwrap();
+
+    assert!(!try_full_body_gib(&mut xb.vm, maya_b, 80.0, None, None, None).unwrap());
+    assert_eq!(*log_b.borrow(), vec!["injured", "injured"]);
+    assert_eq!(xb.get(maya_b, "bGibbed"), Value::Bool(false));
+
+    // 2c. State change during first dispatch proves the second dispatch re-resolves against the post-first-dispatch
+    //     state rather than caching the first FuncId (clearing `injured` state makes second resolution miss).
+    let mut xc = fx();
+    let world_c = xc.make("Engine.WorldInfo");
+    xc.set(world_c, "TimeSeconds", Value::Float(4.0));
+    let maya_c = xc.make("WillowGame.WillowPlayerPawn");
+    let death_c = xc.make("WillowGame.BodyClassDeathDefinition");
+    xc.set(maya_c, "WorldInfo", Value::Object(Some(world_c)));
+    xc.set(maya_c, "MyDeathDef", Value::Object(Some(death_c)));
+    xc.set(maya_c, "bDidServerGibPawn", Value::Bool(true));
+    let injured_c = xc.vm.space.names.intern("injured");
+    xc.vm.space.heap.get_mut(maya_c).unwrap().state = Some(injured_c);
+    let player_cls_c = xc.class("WillowGame.WillowPlayerPawn");
+    let inj_fn_c = xc
+        .vm
+        .declare_function(
+            FunctionDecl::native(
+                ow_core::ObjectPath::parse("WillowGame.WillowPlayerPawn.injured.CheckGoToDyingState").unwrap(),
+                "WillowPlayerPawn.injured.CheckGoToDyingState()",
+            )
+            .with_owner(player_cls_c),
+        )
+        .unwrap();
+    xc.vm.declare_method(player_cls_c, "CheckGoToDyingState", Some("injured"), inj_fn_c).unwrap();
+    let c_calls = Rc::new(std::cell::Cell::new(0u32));
+    let c_calls_in = Rc::clone(&c_calls);
+    xc.vm.register_native(
+        "WillowPlayerPawn.injured.CheckGoToDyingState()",
+        Rc::new(move |c| {
+            c_calls_in.set(c_calls_in.get() + 1);
+            c.vm.space.heap.get_mut(maya_c).unwrap().state = None;
+            Ok(Value::None)
+        }),
+    )
+    .unwrap();
+    match try_full_body_gib(&mut xc.vm, maya_c, 80.0, None, None, None).unwrap_err() {
+        VmError::Script { message, .. } => assert!(message.contains("CheckGoToDyingState"), "{message}"),
+        other => panic!("expected Script error on second state-aware resolution, got {other:?}"),
+    }
+    assert_eq!(c_calls.get(), 1, "second dispatch re-resolved against cleared state instead of reusing cached FuncId");
+
+    // Post-write NotYet inside second CheckGoToDyingState (after first mutates) carries "stopped after partial writes:".
     let mut x2 = fx();
     let world2 = x2.make("Engine.WorldInfo");
     x2.set(world2, "TimeSeconds", Value::Float(4.0));
@@ -746,16 +958,25 @@ fn try_full_body_gib_player_override_and_reference_mode() {
         )
         .unwrap();
     x2.vm.declare_method(willow_cls2, "CheckGoToDyingState", None, check_fn2).unwrap();
+    let count2 = Rc::new(std::cell::Cell::new(0u32));
+    let count2_c = Rc::clone(&count2);
     x2.vm.register_native(
         "WillowPawn.CheckGoToDyingState()",
         Rc::new(move |c| {
-            c.vm.space.write(maya2, PropAddr::scalar(p_death_time), Value::Float(9.0))?;
-            Err(NotYet::not_ported("synthetic after write", RECORD_TRY_GIB).into())
+            let n = count2_c.get() + 1;
+            count2_c.set(n);
+            if n == 1 {
+                c.vm.space.write(maya2, PropAddr::scalar(p_death_time), Value::Float(9.0))?;
+                Ok(Value::None)
+            } else {
+                Err(NotYet::not_ported("synthetic after write in second dispatch", RECORD_TRY_GIB).into())
+            }
         }),
     )
     .unwrap();
     let err = try_full_body_gib(&mut x2.vm, maya2, 80.0, None, None, None).unwrap_err();
     assert!(err.to_string().contains("stopped after partial writes:"), "{err}");
+    assert_eq!(count2.get(), 2);
 
     // Reference mode leaves TryFullBodyGib unbound; Off hit::Pack binds it with zero shadows.
     let mut r = fx_in(ParityMode::Reference);

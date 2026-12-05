@@ -11,15 +11,17 @@
 //!   another owner, or stale): the bounding cylinder's refusal L (the hub's ruling on review of #804). Attached: [`TRACE_LINE_CHECK`] (`LayerAbsent`); under the Off-only [`TraceComponentMiss`]
 //!   harness setting (the hub's ruling on #799), a logged miss instead: false, no out written.
 //! - **`WillowPawn.TryFullBodyGib(...)`** (section 4 and `NATIVE_TRY_FULL_BODY_GIB.md` §1 & §1.5): `bGibbed` set or no
-//!   `MyDeathDef`: `bGibbed` (zero writes). Unless `bDidServerGibPawn`, a live pawn (`Health > 0.0`) answers `false`
-//!   (zero writes); a dead pawn computes `damage_ratio = MaxHealth <= 0.0 ? 1.0 : Damage / MaxHealth`, scans
-//!   `MyDeathDef.GibTriggers` (`HealthPctDamageThreshold`, `DamageTypeTrigger`, `DamageSourceTrigger`), and checks
+//!   `MyDeathDef`: `bGibbed` (zero writes, checked before `bDidServerGibPawn` and the first four arguments). Unless
+//!   `bDidServerGibPawn`, a live pawn (`Health > 0.0`) answers `false` (zero writes); a dead pawn computes
+//!   `damage_ratio = MaxHealth <= 0.0 ? 1.0 : Damage / MaxHealth`, scans `MyDeathDef.GibTriggers`
+//!   (`HealthPctDamageThreshold`, `DamageTypeTrigger`, `DamageSourceTrigger`), and checks
 //!   `|WorldInfo.TimeSeconds - Pawn.DeathTime| < 0.0001`, answering `false` with zero writes if either gate fails.
-//!   When triggered: `WillowPlayerPawn` never gibs (dispatches script `CheckGoToDyingState()` and returns `false`);
-//!   non-player `WillowPawn`s (`WillowPawn`, `WillowAIPawn`, `WillowAICranePawn`, `DeployableTurretActor`) run §1.5
-//!   `FullBodyGib` execution (gore censorship gate, `bGibbed = true`, `OnDeathGib`, `SetHidden(true)`,
-//!   `TheTargetableList` emptiness check, `DyingScream` stop, off-client replication flags, `PlayerStats` gate, and
-//!   trailing `CheckGoToDyingState()`), returning `bGibbed`.
+//!   When triggered: `WillowPlayerPawn` never gibs (dispatches script `CheckGoToDyingState()` twice in sequence with
+//!   state-aware resolution and returns `bGibbed`, `false`); non-player `WillowPawn`s (`WillowPawn`, `WillowAIPawn`,
+//!   `WillowAICranePawn`, `DeployableTurretActor`) run §1.5 `FullBodyGib` execution (branch-scoped preflight, gore
+//!   censorship gate, `bGibbed = true`, `OnDeathGib`, `SetHidden(true)`, `TheTargetableList` emptiness check,
+//!   `DyingScream` empty no-op / active refusal under either `HeadlessPresentation` setting, off-client replication
+//!   flags, `PlayerStats` gate, and trailing `CheckGoToDyingState()`), returning `bGibbed`.
 //! - **`WillowPawn.GetParent()`**, **`WillowAIPawn.GetParent()`** (section 5): the AI pawn's `SpawnParent`; else its
 //!   `Base` when its `BodyClass` has `bOnlyDisplayParentInfoWhileAttached` and the base is a `WillowPawn`; else the pawn
 //!   rule: a set `DrivenVehicle` is [`PARENT_VEHICLE`]; an `Owner` that is a `WillowPawn`; else None. Reads only.
@@ -37,7 +39,7 @@
 
 use ow_core::{NotYet, ParityMode};
 use ow_object::heap::Origin;
-use ow_object::ids::{ClassId, FuncId, ObjRef, PropAddr, PropId, StructId};
+use ow_object::ids::{ClassId, FuncId, ObjRef, PropAddr, PropId};
 use ow_object::layout::PropKind;
 use ow_object::value::{StructValue, Value};
 use ow_vm::api::{NativeCall, Vm};
@@ -60,8 +62,6 @@ pub const GIB_TARGETABLE_MAP_NOT_READ: &str =
 pub const GIB_PLAYER_STATS_NOT_READ: &str =
     "TryFullBodyGib: WillowPlayerStats.IncrementIntStat('STAT_PLAYER_NUM_GIB_KILLS', 1)";
 pub const GIB_DYING_SCREAM_NOT_PORTED: &str = "TryFullBodyGib: GearboxPawn.DyingScream Wwise audio stop";
-pub const DYING_SCREAM_HEADLESS_LINE: &str = "harness input: WillowPawn.TryFullBodyGib skipped GearboxPawn.DyingScream \
-     Wwise audio stop and cleared AkPlayingInfo (headless presentation stand-in, hub ruling 2026-12-04-05; UNVERIFIED)";
 const NM_CLIENT: u8 = 3;
 pub const PARENT_VEHICLE: &str = "GetParent: a driven vehicle's two queries";
 pub const SHAKE_OTHER: &str = "ShakeView: the class's own implementation is not resolved";
@@ -472,15 +472,9 @@ fn check_targetable_list_empty(vm: &Vm, what: &str) -> Result<(), VmError> {
     Ok(())
 }
 
-struct DyingScreamState {
-    prop: PropId,
-    sid: StructId,
-    f_src: usize,
-    f_id: usize,
-    active: bool,
-}
-
-fn read_dying_scream(vm: &Vm, pawn: ObjRef, what: &str) -> Result<DyingScreamState, VmError> {
+/// Validates `GearboxPawn.DyingScream` (`Engine.AkEvent.AkPlayingInfo`) and returns whether an active sound record is
+/// present (`SourceComponent != None && AkPlayingId != 0`).
+fn dying_scream_active(vm: &Vm, pawn: ObjRef, what: &str) -> Result<bool, VmError> {
     let (prop, kind) = scalar_prop(vm, pawn, "DyingScream", what)?;
     let PropKind::Struct(sid) = kind else {
         return Err(bad(what, "DyingScream is not declared as an AkPlayingInfo struct"));
@@ -531,17 +525,7 @@ fn read_dying_scream(vm: &Vm, pawn: ObjRef, what: &str) -> Result<DyingScreamSta
         Some(other) => return Err(bad(what, format!("DyingScream.AkPlayingId holds {}, not an int", other.kind_name()))),
         None => return Err(bad(what, "DyingScream missing AkPlayingId")),
     };
-    Ok(DyingScreamState { prop, sid, f_src, f_id, active: src.is_some() && id != 0 })
-}
-
-fn cleared_dying_scream_value(vm: &Vm, pawn: ObjRef, s: &DyingScreamState, what: &str) -> Result<Value, VmError> {
-    let Value::Struct(sv) = vm.space.read(pawn, PropAddr::scalar(s.prop))? else {
-        return Err(bad(what, "DyingScream does not hold a struct"));
-    };
-    let mut fields = sv.fields.clone();
-    fields[s.f_src] = Value::Object(None);
-    fields[s.f_id] = Value::Int(0);
-    Ok(Value::Struct(std::rc::Rc::new(StructValue { ty: s.sid, fields })))
+    Ok(src.is_some() && id != 0)
 }
 
 /// Checks `InstigatedBy` (`WillowPlayerController.PlayerStats`; Approved Hub Ruling R2 in `2026-12-05-06` &
@@ -777,21 +761,23 @@ pub fn try_full_body_gib(
         }
     };
 
-    // Gib execution reached: WillowPlayerPawn overrides to never gib (only invokes script CheckGoToDyingState()).
+    // Gib execution reached: WillowPlayerPawn's FullBodyGib override never gibs and dispatches CheckGoToDyingState()
+    // once, followed immediately by TryFullBodyGib's trailing CheckGoToDyingState() dispatch (two sequential
+    // state-aware dispatches; NATIVE_TRY_FULL_BODY_GIB.md §§1.2, 1.4).
     if is_a(vm, pawn, "WillowGame.WillowPlayerPawn")? {
-        let func = resolve_check_go_to_dying_state(vm, pawn, WHAT)?;
+        let first = resolve_check_go_to_dying_state(vm, pawn, WHAT)?;
         let before = marks(vm);
-        return match vm.call(func, Some(pawn), Vec::new()) {
-            Ok(_) => Ok(false),
-            Err(e) => Err(wrap(vm, before, e)),
-        };
+        vm.call(first, Some(pawn), Vec::new()).map_err(|e| wrap(vm, before, e))?;
+        let second = resolve_check_go_to_dying_state(vm, pawn, WHAT).map_err(|e| wrap(vm, before, e))?;
+        vm.call(second, Some(pawn), Vec::new()).map_err(|e| wrap(vm, before, e))?;
+        return scalar_bool(vm, pawn, "bGibbed", WHAT).map_err(|e| wrap(vm, before, e));
     }
 
     if !is_a(vm, pawn, "WillowGame.WillowPawn")? {
         return Err(NotYet::not_read(THE_GIB, RECORD_TRY_GIB).into());
     }
 
-    // ---- §1.5 FullBodyGib preflight (strictly load-free and write-free before any write) --------------------------
+    // ---- §1.5 FullBodyGib preflight (branch-scoped, strictly load-free and write-free before any write) ----------
     resident(vm, death_def)?;
     let censor_gibs = scalar_bool(vm, death_def, "bCensorGibs", WHAT)?;
     let censored = censor_gibs && should_censor_gore(vm, WHAT)?;
@@ -817,18 +803,15 @@ pub fn try_full_body_gib(
             return Err(NotYet::not_ported("Actor.SetHidden: ForceUpdateComponents", crate::bleed_natives::RECORD).into());
         }
         check_targetable_list_empty(vm, WHAT)?;
-        let scream = read_dying_scream(vm, pawn, WHAT)?;
-        if scream.active && !headless_presentation(vm) {
+        // NATIVE_TRY_FULL_BODY_GIB.md §1.5: empty DyingScream is a native no-op; active DyingScream refuses under
+        // either HeadlessPresentation setting (do not extend 2026-12-04-05 to clear an active record).
+        if dying_scream_active(vm, pawn, WHAT)? {
             return Err(NotYet::not_ported(GIB_DYING_SCREAM_NOT_PORTED, RECORD_TRY_GIB).into());
         }
         check_write(vm, pawn, p_gibbed, &Value::Bool(true))?;
         if !cur_hidden {
             check_write(vm, pawn, p_hidden, &Value::Bool(true))?;
             check_write(vm, pawn, p_net_dirty, &Value::Bool(true))?;
-        }
-        if scream.active {
-            let cleared = cleared_dying_scream_value(vm, pawn, &scream, WHAT)?;
-            check_write(vm, pawn, scream.prop, &cleared)?;
         }
         bpd
     } else {
@@ -841,13 +824,11 @@ pub fn try_full_body_gib(
         check_write(vm, pawn, p_skip_hidden_rep, &Value::Bool(true))?;
     }
 
-    // ---- §1.5 FullBodyGib commit (in exact native order; post-write NotYet marked after_partial_writes) ------------
+    // ---- §1.5 FullBodyGib commit (every post-mutation error carries after_partial_writes) ------------------------
     let before = marks(vm);
     if !censored {
-        // Step 4: mark gibbed.
         vm.space.write(pawn, PropAddr::scalar(p_gibbed), Value::Bool(true))?;
 
-        // Step 5: MyDeathDef.OnDeathGib(ConsumerHandle, InstigatedBy) via BehaviorKernel.
         if bpd.is_some() && vm.service::<crate::hit::CombatState>().is_some() {
             let shown = crate::hit::access::name_of(vm, pawn);
             crate::hit::note(vm, format!("OnDeathGib pawn={shown}")).map_err(|e| wrap(vm, before, e))?;
@@ -866,7 +847,7 @@ pub fn try_full_body_gib(
             }
         }
 
-        // Step 6: Actor.SetHidden(true) — live re-check after OnDeathGib.
+        // Actor.SetHidden(true) — live re-check after OnDeathGib.
         let (p_hidden, cur_hidden) = scalar_bool_prop(vm, pawn, "bHidden", WHAT).map_err(|e| wrap(vm, before, e))?;
         let comps = read_obj_array(vm, pawn, "Components", WHAT).map_err(|e| wrap(vm, before, e))?;
         if !cur_hidden {
@@ -884,26 +865,20 @@ pub fn try_full_body_gib(
             vm.space.write(pawn, PropAddr::scalar(p_net_dirty), Value::Bool(true))?;
         }
 
-        // Step 7a: GearboxEngineGlobals.TheTargetableList — live re-check after OnDeathGib.
+        // GearboxEngineGlobals.TheTargetableList — live re-check after OnDeathGib.
         check_targetable_list_empty(vm, WHAT).map_err(|e| wrap(vm, before, e))?;
 
-        // Step 7b: GearboxPawn.DyingScream — live re-check after OnDeathGib.
-        let scream = read_dying_scream(vm, pawn, WHAT).map_err(|e| wrap(vm, before, e))?;
-        if scream.active {
-            if !headless_presentation(vm) {
-                return Err(wrap(
-                    vm,
-                    before,
-                    NotYet::not_ported(GIB_DYING_SCREAM_NOT_PORTED, RECORD_TRY_GIB).into(),
-                ));
-            }
-            let cleared = cleared_dying_scream_value(vm, pawn, &scream, WHAT).map_err(|e| wrap(vm, before, e))?;
-            vm.log.push(DYING_SCREAM_HEADLESS_LINE.to_string());
-            vm.space.write(pawn, PropAddr::scalar(scream.prop), cleared)?;
+        // GearboxPawn.DyingScream — live re-check after OnDeathGib (active record refuses under either setting).
+        if dying_scream_active(vm, pawn, WHAT).map_err(|e| wrap(vm, before, e))? {
+            return Err(wrap(
+                vm,
+                before,
+                NotYet::not_ported(GIB_DYING_SCREAM_NOT_PORTED, RECORD_TRY_GIB).into(),
+            ));
         }
     }
 
-    // Step 8: Server replication flags (runs even when censored; live re-check after OnDeathGib).
+    // Off-client server replication flags (run even when censored; live re-check after OnDeathGib).
     let do_server_now = match gib_world_info_opt(vm, pawn, WHAT).map_err(|e| wrap(vm, before, e))? {
         Some(w) => {
             resident(vm, w).map_err(|e| wrap(vm, before, e))?;
@@ -917,10 +892,10 @@ pub fn try_full_body_gib(
         vm.space.write(pawn, PropAddr::scalar(p_skip_hidden_rep), Value::Bool(true))?;
     }
 
-    // Step 9: Instigator stat increment (runs even when censored; live re-check after OnDeathGib).
+    // Instigator stat increment (runs even when censored; live re-check after OnDeathGib).
     check_instigator_stats(vm, instigated_by, WHAT).map_err(|e| wrap(vm, before, e))?;
 
-    // Step 10: Trailing WillowPawn.CheckGoToDyingState() script call.
+    // Trailing WillowPawn.CheckGoToDyingState() script call.
     let func = resolve_check_go_to_dying_state(vm, pawn, WHAT).map_err(|e| wrap(vm, before, e))?;
     vm.call(func, Some(pawn), Vec::new()).map_err(|e| wrap(vm, before, e))?;
 
@@ -930,6 +905,14 @@ pub fn try_full_body_gib(
 fn try_full_body_gib_native(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     const WHAT: &str = "WillowPawn.TryFullBodyGib";
     let me = this(c, WHAT)?;
+    // NATIVE_TRY_FULL_BODY_GIB.md §1.4: early exits for bGibbed and absent MyDeathDef run BEFORE validating
+    // bDidServerGibPawn or the first four arguments.
+    resident(c.vm, me)?;
+    let (_, gibbed) = scalar_bool_prop(c.vm, me, "bGibbed", WHAT)?;
+    let death = scalar_object(c.vm, me, "MyDeathDef", WHAT)?;
+    if gibbed || death.is_none() {
+        return Ok(Value::Bool(gibbed));
+    }
     let damage = match c.arg(0)? {
         Value::Float(f) if f.is_finite() => *f,
         Value::Float(f) => return Err(bad(WHAT, format!("Damage is non-finite ({f})"))),
