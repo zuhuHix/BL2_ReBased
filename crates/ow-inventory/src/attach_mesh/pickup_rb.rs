@@ -47,6 +47,7 @@ use ow_vm::api::Vm;
 use ow_vm::error::VmError;
 
 use super::{REATTACH_OWNER, REATTACH_SCENE, RECORD, Want, bool_of, is_zero, schemas};
+use ow_world::world::component_setters::{DEFS_LAYER, SCENE_RENDER_LAYER};
 use crate::equip::{bad, object_of, required};
 
 /// The record of this rule.
@@ -127,6 +128,7 @@ enum Step {
 }
 
 const AT_REST: &str = "InitializePickupForRBPhysics: the physics asset branch answered at rest: no rigid body is made (the hub's ruling, UNVERIFIED)";
+const AT_REST_NO_ASSET: &str = "InitializePickupForRBPhysics: InitializeRBPhysics answered at rest: no rigid body is made (the hub's ruling, UNVERIFIED)";
 
 /// A planned write of `v` to `name` on `o`: the object's slot read at that address and `v` checked against the
 /// declaration by the heap's own write rules, so the commit's write cannot fail (review r1 of #587, item 2).
@@ -218,12 +220,12 @@ fn flag(vm: &Vm, o: ObjRef, name: &str) -> Result<bool, VmError> {
     bool_of(&required(vm, o, name, WHAT)?, name, WHAT)
 }
 
-/// What the preflight settled with C: its globals definition, whether the reattach runs, the asset.
+/// What the preflight settled with C: its globals definition, whether the reattach runs, and the optional physics asset.
 struct WithComponent {
     c: ObjRef,
     g: ObjRef,
     reattach: bool,
-    asset: ObjRef,
+    asset: Option<ObjRef>,
 }
 
 /// The refusal checks with C, in the note's order (section 3, step 4), each field checked only on the branch that
@@ -242,39 +244,43 @@ fn component_checks(vm: &mut Vm, pickup: ObjRef, c: ObjRef) -> Result<WithCompon
         match object_of(&required(vm, c, "Owner", WHAT)?, WHAT)? {
             Some(owner) => {
                 if (flag(vm, owner, "bStatic")? || flag(vm, owner, "bTickIsDisabled")?) && !flag(vm, owner, "bDeleteMe")? {
-                    return Err(NotYet::not_read(REATTACH_OWNER, RECORD).into());
+                    return Err(NotYet::layer_absent(REATTACH_OWNER, SCENE_RENDER_LAYER, RECORD).into());
                 }
             }
             None => {
                 // Only the ownerless path reads Scene (#625 r2, item 2).
                 schemas(vm, c, &[("Scene", Want::Struct)], WHAT)?;
                 if !is_zero(&required(vm, c, "Scene", WHAT)?, WHAT)? {
-                    return Err(NotYet::not_read(REATTACH_SCENE, RECORD).into());
+                    return Err(NotYet::layer_absent(REATTACH_SCENE, SCENE_RENDER_LAYER, RECORD).into());
                 }
             }
         }
     }
-    // 4.4. The physics-asset test (refusals 2 and 5).
-    let no_asset = || -> VmError { NotYet::not_read(NO_ASSET, RECORD_RB).into() };
-    if !is_a(vm, c, "Engine.SkeletalMeshComponent")? {
-        return Err(no_asset());
+    // 4.4. The physics-asset test (`NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md` §4.2): when the component is a
+    // `SkeletalMeshComponent` and `Inventory` -> `InventoryDefinition` -> `PhysicsAsset` is set, take the skeletal
+    // asset branch; otherwise `InitializeRBPhysics` (`Actor.InitRBPhys`) runs at rest with zero reflected writes and
+    // execution continues with the remaining pickup setup.
+    let asset = if is_a(vm, c, "Engine.SkeletalMeshComponent")? {
+        if let Some(inventory) = object_of(&required(vm, pickup, "Inventory", WHAT)?, WHAT)? {
+            if let Some(definition) = crate::definition::inventory_definition_of(vm, inventory)? {
+                if unloaded(vm, definition)? {
+                    return Err(NotYet::layer_absent(UNLOADED_DEFINITION, DEFS_LAYER, RECORD_RB).into());
+                }
+                object_of(&required(vm, definition, "PhysicsAsset", WHAT)?, WHAT)?
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    // 4.5. The declarations of the asset path's own write (when taken) and of G's fields this path copies or reads,
+    // before its first write (#625 r1).
+    if asset.is_some() {
+        schemas(vm, c, &[("PhysicsWeight", Want::Float)], WHAT)?;
     }
-    let Some(inventory) = object_of(&required(vm, pickup, "Inventory", WHAT)?, WHAT)? else {
-        return Err(no_asset());
-    };
-    let Some(definition) = crate::definition::inventory_definition_of(vm, inventory)? else {
-        return Err(no_asset());
-    };
-    if unloaded(vm, definition)? {
-        return Err(NotYet::not_read(UNLOADED_DEFINITION, RECORD_RB).into());
-    }
-    let Some(asset) = object_of(&required(vm, definition, "PhysicsAsset", WHAT)?, WHAT)? else {
-        return Err(no_asset());
-    };
-    // 4.5. The declarations of the asset path's own write (an exact float: a FloatAttribute also holds a float value
-    // and would pass the heap's check, #625 r2 item 1) and of G's fields this path copies or reads, before its first
-    // write (#625 r1).
-    schemas(vm, c, &[("PhysicsWeight", Want::Float)], WHAT)?;
     schemas(vm, g, &IMPACT_FIELDS, WHAT)?;
     Ok(WithComponent { c, g, reattach, asset })
 }
@@ -319,11 +325,16 @@ fn preflight(vm: &mut Vm, pickup: ObjRef) -> Result<Option<Vec<Step>>, VmError> 
             plan.push(planned(vm, c, "bNeedsReattach", Value::Bool(true))?);
         }
         plan.push(planned(vm, c, "BlockActors", Value::Bool(false))?);
-        // 4.5. The asset branch, at rest (the hub's ruling): its non-physics writes, no rigid body.
-        plan.push(planned(vm, c, "PhysicsWeight", Value::Float(1.0))?);
-        plan.push(planned(vm, c, "PhysicsAsset", Value::Object(Some(asset)))?);
-        plan.push(planned(vm, c, "bHasPhysicsAssetInstance", Value::Bool(true))?);
-        plan.push(Step::Log(AT_REST));
+        // 4.5. The asset branch, or `InitializeRBPhysics` when no skeletal physics asset is present, answered at rest
+        // (the hub's rulings on #574 and `2026-12-04-32` R3; `NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md` §4.2).
+        if let Some(asset) = asset {
+            plan.push(planned(vm, c, "PhysicsWeight", Value::Float(1.0))?);
+            plan.push(planned(vm, c, "PhysicsAsset", Value::Object(Some(asset)))?);
+            plan.push(planned(vm, c, "bHasPhysicsAssetInstance", Value::Bool(true))?);
+            plan.push(Step::Log(AT_REST));
+        } else {
+            plan.push(Step::Log(AT_REST_NO_ASSET));
+        }
         // 4.6. The impact fields.
         let max = float_of(&required(vm, g, "DropImpactEffectMax", WHAT)?, "DropImpactEffectMax")?;
         plan.push(planned(vm, pickup, "MaxImpactEffectPlayCount", Value::Int(ow_core::num::trunc_i32(max)))?);

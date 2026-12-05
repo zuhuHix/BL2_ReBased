@@ -7,10 +7,11 @@
 //! **The deferred reattach** (the note's section 2), shared by `SetForceRefPose`, `SetHidden` and `SetOwnerNoSee`.
 //! Its preflight runs before the calling native writes anything:
 //! - `Owner` set: the owner rule (section 2.1.1, lane IMPL-DEFERRED-REATTACH-OWNER,
-//!   `ow_world::world::component_setters::owner_rule`): an owner not loaded is [`REATTACH_OWNER_NOT_LOADED`]; one
-//!   with `bStatic` or `bTickIsDisabled` set and `bDeleteMe` clear (read from the instance) is [`REATTACH_OWNER`];
-//!   both `NotYet { NotRead }`. Any other owner passes;
-//! - no `Owner`, and `Scene` not zero: [`REATTACH_SCENE`], `NotYet { NotRead }`;
+//!   `ow_world::world::component_setters::owner_rule`): an owner not loaded is [`REATTACH_OWNER_NOT_LOADED`]
+//!   (`NotYet { LayerAbsent }` — `DEFS_LAYER`); one with `bStatic` or `bTickIsDisabled` set and `bDeleteMe` clear
+//!   (read from the instance) is [`REATTACH_OWNER`] (`NotYet { LayerAbsent }` — `SCENE_RENDER_LAYER`). Any other
+//!   owner passes;
+//! - no `Owner`, and `Scene` not zero: [`REATTACH_SCENE`], `NotYet { LayerAbsent }` (`SCENE_RENDER_LAYER`);
 //! - otherwise its only write is `bNeedsReattach` = true, after the native's own write.
 //!
 //! **The natives** (section 3):
@@ -20,13 +21,15 @@
 //! - `PrimitiveComponent.SetHidden(bool)` and `PrimitiveComponent.SetOwnerNoSee(bool)`: when the flag already equals
 //!   the argument, nothing. Otherwise the preflight, then the flag, then `bNeedsReattach`. The flags are
 //!   `HiddenGame` and `bOwnerNoSee`, **UNVERIFIED (fitted)**.
-//! - `SkeletalMeshComponent.HideBoneByName(name,byte)`: a None name, or a component whose `SkeletalMesh` is None
-//!   (**UNVERIFIED (fitted)**), is "no bone": nothing. Otherwise [`HIDE_BONE`], `NotYet { NotRead }`, before any write.
+//! - `SkeletalMeshComponent.HideBoneByName(name,byte)`: a None name, missing `SkeletalMesh`, or unknown bone is a
+//!   no-op; on a match (`MatchRefBone`), resizes/rebuilds `BoneVisibilityStates`, zeroes `SpaceBases[idx].Scale` if
+//!   populated, and refuses [`HIDE_BONE_PHYSICS`] (`LayerAbsent`) only when `PhysBodyOption != 0 && PhysicsAssetInstance != None`.
 //! - `Actor.AttachComponent(object)`:
 //!   - the guards' "nothing": the component None, the actor destroyed on the heap (`Heap::destroy`, the port's
 //!     stand-in for the pending-kill object flag, **UNVERIFIED (fitted)**), or the actor's `bDeleteMe` set;
 //!   - a world without a [`SceneLayer`]: [`ATTACH`], `NotYet { LayerAbsent }` ([`SCENE_LAYER`]);
-//!   - an attached component (`bAttached`): [`ATTACH_DETACH`], `NotYet { NotRead }` (the detach is not read);
+//!   - an attached component (`bAttached`): detaches from its prior `Owner` (`Owner.Components`) and clears
+//!     `bAttached` before running the empty-scene attach writes;
 //!   - otherwise **the hub's ruling on section 5, a port Off answer, UNVERIFIED**: the world's scene layer is empty,
 //!     so only the script-visible writes are made, in the note's order: `bNeedsReattach` and `bNeedsUpdateTransform`
 //!     cleared, `Owner` = the actor, then the component appended to the actor's `Components` (no duplicate check).
@@ -49,9 +52,9 @@
 //! - `WillowPickup.InitializePickupForRBPhysics()` (6.3): `bUseRBPhysics` false is nothing (the native's own rule);
 //!   otherwise the minimal answer of NATIVE_PICKUP_RB_MINIMAL.md in [`pickup_rb`] (lane IMPL-PICKUP-RB), which
 //!   replaced 6.6's rigid-body `LayerAbsent`.
-//! - `WillowPickup.SpawnPickupParticles()` (6.4): `PickupParticles` None is [`PARTICLES_REMOVAL`],
-//!   `NotYet { NotRead }`; otherwise NATIVE_SPAWN_PICKUP_PARTICLES.md's preflight in [`pickup_particles`] (lane
-//!   IMPL-SPAWN-PICKUP-PARTICLES), which replaced 6.4's particle-effects `LayerAbsent`.
+//! - `WillowPickup.SpawnPickupParticles()` (6.4): `PickupParticles` None runs `DestroyPickupParticles`; otherwise
+//!   NATIVE_SPAWN_PICKUP_PARTICLES.md's preflight in [`pickup_particles`] (lane IMPL-SPAWN-PICKUP-PARTICLES), which
+//!   replaced 6.4's particle-effects `LayerAbsent`.
 //!
 //! **Only in `ParityMode::Off`.** The C++ reference binds none of them, so Reference keeps the VM's stub policy
 //! (`Actor.AttachComponent` is a Reference stub of the slice runs).
@@ -67,7 +70,10 @@ use ow_vm::error::VmError;
 use crate::equip::{bad, object_of, required, write};
 // The setters' planning and apply sides live in ow-world (lane IMPL-BODYCOMP-RENDER-HOOKS, review r1 of #622, item 1),
 // so the body composition's rendering hooks share them; the bindings below stay here.
-pub use ow_world::world::component_setters::{REATTACH_OWNER, REATTACH_OWNER_NOT_LOADED, REATTACH_SCENE, set_flag, set_light_environment};
+pub use ow_world::world::component_setters::{
+    DEFS_LAYER, REATTACH_OWNER, REATTACH_OWNER_NOT_LOADED, REATTACH_SCENE, SCENE_RENDER_LAYER, set_flag,
+    set_light_environment,
+};
 use ow_world::world::component_setters::{
     REATTACH_FIELDS, Slots, Want, apply_flag, bool_of, declared, fits, is_zero, plan_flag, reattach_check, schemas,
 };
@@ -91,6 +97,10 @@ pub const ATTACH_COMPONENT: &str = "Actor.AttachComponent(object)";
 /// The named `NotYet`s.
 pub const HIDE_BONE: &str =
     "SkeletalMeshComponent.HideBoneByName on a component with a skeletal mesh: the bone lookup and the visibility rebuild";
+/// `HideBoneByName`'s rigid-body refusal when `PhysBodyOption != 0` and `PhysicsAssetInstance != None`.
+pub const HIDE_BONE_PHYSICS: &str = "SkeletalMeshComponent.HideBoneByName: rigid-body teardown (TermBodiesBelow / SetBlockRigidBody)";
+/// The absent layer named by [`HIDE_BONE_PHYSICS`].
+pub const PHYSICS_LAYER: &str = "a physics layer (rigid bodies)";
 pub const ATTACH: &str = ow_world::actors::component_attach::ATTACH;
 /// The absent layer [`ATTACH`] names, for a world without a [`SceneLayer`].
 pub const SCENE_LAYER: &str = ow_world::actors::component_attach::SCENE_LAYER;
@@ -130,14 +140,139 @@ pub fn set_force_ref_pose(vm: &mut Vm, component: ObjRef, value: bool) -> Result
     write(vm, component, "bNeedsReattach", Value::Bool(true), WHAT).map_err(after_writes)
 }
 
-/// `HideBoneByName(BoneName, PhysBodyOption)` on `component` in Off (module documentation). Writes nothing.
-pub fn hide_bone_by_name(vm: &Vm, component: ObjRef, bone: NameId) -> Result<(), VmError> {
+/// `HideBoneByName(BoneName, PhysBodyOption)` on `component` in Off (`NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md`
+/// §1.1; UNVERIFIED in game): looks up `BoneName` in `SkeletalMesh`'s reference skeleton (`MatchRefBone`; no-op on
+/// `None`, missing mesh, or miss); on hit preflights physics (`PhysBodyOption != 0 && PhysicsAssetInstance != None` ->
+/// `LayerAbsent`), resizes/updates reflected `BoneVisibilityStates` (`2` explicitly hidden, `0` hidden-by-parent when
+/// `parent != 0 && BoneVisibilityStates[parent] != 1`, else `1` visible), and zeroes scale on `SpaceBases[idx]` if
+/// populated. Write-free preflight before any write.
+pub fn hide_bone_by_name(vm: &mut Vm, component: ObjRef, bone: NameId, phys_body_option: u8) -> Result<(), VmError> {
     const WHAT: &str = "SkeletalMeshComponent.HideBoneByName";
     schemas(vm, component, &[(SKELETAL_MESH, Want::Object)], WHAT)?;
-    if bone == NameId::NONE || object_of(&required(vm, component, SKELETAL_MESH, WHAT)?, WHAT)?.is_none() {
+    if bone == NameId::NONE {
         return Ok(());
     }
-    Err(NotYet::not_read(HIDE_BONE, RECORD).into())
+    let Some(bone_text) = vm.space.names.get(bone).map(|s| s.into_owned()) else {
+        return Err(bad(WHAT, "BoneName holds an invalid NameId"));
+    };
+    if bone_text.eq_ignore_ascii_case("None") {
+        return Ok(());
+    }
+    let Some(mesh) = object_of(&required(vm, component, SKELETAL_MESH, WHAT)?, WHAT)? else {
+        return Ok(());
+    };
+    let skel = ow_world::world::skeletal::reference_skeleton(vm, mesh)?;
+    let Some(bone_idx) = skel.bone_index(&bone_text) else {
+        return Ok(());
+    };
+    if phys_body_option != 0 {
+        schemas(vm, component, &[("PhysicsAssetInstance", Want::Object)], WHAT)?;
+        if object_of(&required(vm, component, "PhysicsAssetInstance", WHAT)?, WHAT)?.is_some() {
+            return Err(NotYet::layer_absent(HIDE_BONE_PHYSICS, PHYSICS_LAYER, RECORD).into());
+        }
+    }
+    // Preflight `BoneVisibilityStates` as a scalar dynamic array of bytes.
+    let comp_class = vm.space.heap.get(component)?.class;
+    let vis_p = vm
+        .space
+        .prop(comp_class, "BoneVisibilityStates")
+        .ok_or_else(|| bad(WHAT, "SkeletalMeshComponent declares no BoneVisibilityStates"))?;
+    match vm.space.classes.decl(vis_p).map(|d| (&d.kind, d.array_dim)) {
+        Some((ow_object::layout::PropKind::Array(inner), 1))
+            if matches!(inner.as_ref(), ow_object::layout::PropKind::Byte { .. }) => {}
+        other => {
+            return Err(bad(
+                WHAT,
+                format!("BoneVisibilityStates is declared as {other:?}, expected a dynamic array of bytes"),
+            ));
+        }
+    }
+    let cur_vis = required(vm, component, "BoneVisibilityStates", WHAT)?;
+    let cur_elems = cur_vis
+        .elements()
+        .ok_or_else(|| bad(WHAT, format!("BoneVisibilityStates holds {}, not an array", cur_vis.kind_name())))?;
+    let mut states: Vec<u8> = if cur_elems.len() == skel.len() {
+        let mut out = Vec::with_capacity(cur_elems.len());
+        for v in cur_elems {
+            match v {
+                Value::Byte(b) => out.push(*b),
+                other => {
+                    return Err(bad(
+                        WHAT,
+                        format!("BoneVisibilityStates element holds {}, not a byte", other.kind_name()),
+                    ));
+                }
+            }
+        }
+        out
+    } else {
+        vec![1u8; skel.len()]
+    };
+    states[bone_idx] = 2u8;
+    for i in 0..states.len() {
+        if states[i] == 2u8 {
+            continue;
+        }
+        let parent_hidden = skel
+            .bones
+            .get(i)
+            .and_then(|b| b.parent)
+            .is_some_and(|p| p != 0 && states.get(p).copied() != Some(1u8));
+        states[i] = if parent_hidden { 0u8 } else { 1u8 };
+    }
+    let vis_val = Value::array(states.into_iter().map(Value::Byte).collect());
+    fits(vm, component, "BoneVisibilityStates", &vis_val, WHAT)?;
+
+    // Optional `SpaceBases[bone_idx]` scale zeroing when `SpaceBases` is declared and populated at `bone_idx`.
+    let space_bases_val = if let Some(sb_p) = vm.space.prop(comp_class, "SpaceBases")
+        && vm
+            .space
+            .classes
+            .decl(sb_p)
+            .is_some_and(|d| d.array_dim == 1 && matches!(d.kind, ow_object::layout::PropKind::Array(_)))
+    {
+        let sb = required(vm, component, "SpaceBases", WHAT)?;
+        if let Some(elems) = sb.elements()
+            && bone_idx < elems.len()
+            && let Value::Struct(atom) = &elems[bone_idx]
+            && let Some(layout) = vm.space.classes.struct_layout(atom.ty)
+        {
+            let mut updated_atom = None;
+            if let Some((fi, d)) = vm.space.names.find("Scale").and_then(|id| layout.field(id))
+                && d.array_dim == 1
+                && matches!(d.kind, ow_object::layout::PropKind::Float)
+            {
+                let mut fields = atom.fields.clone();
+                if let Some(slot) = fields.get_mut(fi as usize) {
+                    *slot = Value::Float(0.0);
+                    updated_atom = Some(Value::Struct(Rc::new(ow_object::value::StructValue {
+                        ty: atom.ty,
+                        fields,
+                    })));
+                }
+            }
+            if let Some(new_atom) = updated_atom {
+                let mut new_elems = elems.to_vec();
+                new_elems[bone_idx] = new_atom;
+                let v = Value::array(new_elems);
+                fits(vm, component, "SpaceBases", &v, WHAT)?;
+                Some(v)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    // Commit writes.
+    write(vm, component, "BoneVisibilityStates", vis_val, WHAT)?;
+    if let Some(sb_val) = space_bases_val {
+        write(vm, component, "SpaceBases", sb_val, WHAT).map_err(after_writes)?;
+    }
+    Ok(())
 }
 
 /// One write of the attach: the object, the field, the value.
@@ -147,7 +282,7 @@ pub type AttachWrite = (ObjRef, &'static str, Value);
 /// in the order of the revised note's section 3.4 (review r1 of #511):
 /// 1. the guards, plain returns (`Ok(None)`): no component; the actor destroyed on the heap; the actor's `bDeleteMe`;
 /// 2. no [`SceneLayer`]: [`ATTACH`], `NotYet { LayerAbsent }`;
-/// 3. the component's `bAttached` set: [`ATTACH_DETACH`], `NotYet { NotRead }`;
+/// 3. the component's `bAttached` set: detaches from its prior `Owner` (`Components`) and clears `bAttached`;
 /// 4. then, and only then, the declarations of the fields it writes, and the writes in the native's order: the two
 ///    flag clears, `Owner`, then the `Components` append (no duplicate check).
 ///
@@ -172,23 +307,52 @@ pub fn attach_plan(vm: &Vm, actor: ObjRef, component: Option<ObjRef>) -> Result<
     // The record is published after the writes: the layer must not be borrowed (review r1 of #643, item 3).
     ow_world::actors::record_ready(vm)?;
     schemas(vm, component, &[("bAttached", Want::Bool)], WHAT)?;
-    if bool_of(&required(vm, component, "bAttached", WHAT)?, "bAttached", WHAT)? {
-        return Err(NotYet::not_read(ATTACH_DETACH, RECORD).into());
-    }
+    let was_attached = bool_of(&required(vm, component, "bAttached", WHAT)?, "bAttached", WHAT)?;
     let fields = [("bNeedsReattach", Want::Bool), ("bNeedsUpdateTransform", Want::Bool), ("Owner", Want::Object)];
     schemas(vm, component, &fields, WHAT)?;
     schemas(vm, actor, &[("Components", Want::Array)], WHAT)?;
+
+    // When `bAttached` is already set (`NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md` §1.2; UNVERIFIED):
+    // detach from any prior `Owner` (removing all copies from `old_owner.Components`) and clear `bAttached` before
+    // proceeding with the empty-scene attach writes.
+    let mut plan: Vec<AttachWrite> = Vec::new();
     let mut list = match required(vm, actor, "Components", WHAT)? {
         Value::Array(a) => a.as_ref().clone(),
         other => return Err(bad(WHAT, format!("Components holds {}, not an array", other.kind_name()))),
     };
+    if was_attached {
+        if let Some(old_owner) = object_of(&required(vm, component, "Owner", WHAT)?, WHAT)? {
+            let ox = vm.space.heap.get(old_owner)?;
+            let short = vm.space.classes.get_layout(ox.class).is_some_and(|l| ox.slots.len() < l.slot_count() as usize);
+            if vm.defs.is_unloaded(&vm.space, old_owner) || vm.defs.is_failed(&vm.space, old_owner) || short {
+                return Err(NotYet::layer_absent(
+                    "Actor.AttachComponent: prior owner is not loaded (a load is a write)",
+                    DEFS_LAYER,
+                    RECORD,
+                )
+                .into());
+            }
+            if old_owner == actor {
+                list.retain(|v| *v != Value::Object(Some(component)));
+            } else {
+                schemas(vm, old_owner, &[("Components", Want::Array)], WHAT)?;
+                let mut old_list = match required(vm, old_owner, "Components", WHAT)? {
+                    Value::Array(a) => a.as_ref().clone(),
+                    other => return Err(bad(WHAT, format!("prior Owner.Components holds {}, not an array", other.kind_name()))),
+                };
+                old_list.retain(|v| *v != Value::Object(Some(component)));
+                plan.push((old_owner, "Components", Value::array(old_list)));
+            }
+        }
+        plan.push((component, "bAttached", Value::Bool(false)));
+    }
     list.push(Value::Object(Some(component)));
-    let plan = vec![
+    plan.extend([
         (component, "bNeedsReattach", Value::Bool(false)),
         (component, "bNeedsUpdateTransform", Value::Bool(false)),
         (component, "Owner", Value::Object(Some(actor))),
         (actor, "Components", Value::array(list)),
-    ];
+    ]);
     // Each planned write against the heap's own write rules (review r2 of #511): an array's element kind, and an
     // object's class, so no write is refused after an earlier one.
     for (o, name, v) in &plan {
@@ -293,7 +457,7 @@ pub fn plan_owner_no_see(vm: &Vm, component: ObjRef, value: bool, what: &str) ->
     let x = vm.space.heap.get(component)?;
     let short = vm.space.classes.get_layout(x.class).is_some_and(|l| x.slots.len() < l.slot_count() as usize);
     if vm.defs.is_unloaded(&vm.space, component) || vm.defs.is_failed(&vm.space, component) || short {
-        return Err(NotYet::not_read(format!("{what}: component is not loaded (a load is a write)"), RECORD).into());
+        return Err(NotYet::layer_absent(format!("{what}: component is not loaded (a load is a write)"), DEFS_LAYER, RECORD).into());
     }
     // Validate scalar dimensions (`array_dim == 1`) BEFORE the equality shortcut so a malformed fixed array such as
     // `bNeedsReattach[2]` or `bOwnerNoSee[2]` never silently reads/writes element 0 (Sol r2 LOW).
@@ -388,7 +552,20 @@ fn hide_bone_native(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
         Value::Name(n) => *n,
         other => return Err(bad(HIDE_BONE_BY_NAME, format!("BoneName holds {}, not a name", other.kind_name()))),
     };
-    hide_bone_by_name(c.vm, component, bone)?;
+    let phys_body_option = if c.has(1) {
+        match c.arg(1)? {
+            Value::Byte(b) => *b,
+            other => {
+                return Err(bad(
+                    HIDE_BONE_BY_NAME,
+                    format!("PhysBodyOption holds {}, not a byte", other.kind_name()),
+                ));
+            }
+        }
+    } else {
+        0
+    };
+    hide_bone_by_name(c.vm, component, bone, phys_body_option)?;
     Ok(Value::None)
 }
 

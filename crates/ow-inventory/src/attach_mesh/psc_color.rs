@@ -9,7 +9,7 @@
 //! 1. no receiver: a data error;
 //! 2. a None name: nothing, and nothing else is read. This comes before the receiver's load check, because the game
 //!    reads nothing of the receiver then;
-//! 3. a receiver the store has not loaded: [`NOT_LOADED`] (`NotRead`);
+//! 3. a receiver the store has not loaded: [`NOT_LOADED`] (`LayerAbsent(DEFS_LAYER)`);
 //! 4. the declaration: `InstanceParameters`, an array of a struct with `Name` (a name), `ParamType` (a byte) and
 //!    `Color` (a struct of four bytes `R`, `G`, `B`, `A`); else `VmError::Script` naming it. Each element must hold
 //!    those kinds, else `VmError::Script`;
@@ -41,6 +41,8 @@ pub const SET_COLOR_PARAMETER: &str = "ParticleSystemComponent.SetColorParameter
 pub const PARAM_COLOR: u8 = 5;
 /// A receiver the store has not loaded.
 pub const NOT_LOADED: &str = "SetColorParameter on a component not loaded at set-up (a load is a write)";
+/// The absent layer named for an unloaded component handle (NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md §6).
+pub const DEFS_LAYER: &str = "ow-defs (the component must be preloaded; a load is a write)";
 const WHAT: &str = "ParticleSystemComponent.SetColorParameter";
 
 const COLOR: K = K::StructOf(&[("R", K::Byte), ("G", K::Byte), ("B", K::Byte), ("A", K::Byte)]);
@@ -82,7 +84,7 @@ fn resident(vm: &Vm, o: ObjRef) -> Result<(), VmError> {
     let x = vm.space.heap.get(o)?;
     let short = vm.space.classes.get_layout(x.class).is_some_and(|l| x.slots.len() < l.slot_count() as usize);
     if vm.defs.is_unloaded(&vm.space, o) || vm.defs.is_failed(&vm.space, o) || short {
-        return Err(NotYet::not_read(NOT_LOADED, RECORD).into());
+        return Err(NotYet::layer_absent(NOT_LOADED, DEFS_LAYER, RECORD).into());
     }
     Ok(())
 }

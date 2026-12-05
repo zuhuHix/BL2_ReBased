@@ -11,11 +11,11 @@
 //! stored, loaded or not; the native never loads it.
 //!
 //! **The preflight** (section 4; write-free, loads nothing, since under #518 a lazy load is a write):
-//! 1. the collection is an unloaded handle: `NotYet { NotRead }`, [`COLLECTION_NOT_LOADED`];
+//! 1. the collection is an unloaded handle: `NotYet { LayerAbsent }`, [`COLLECTION_NOT_LOADED`];
 //! 2. `ParticleEffects` is declared as a dynamic array of a struct whose `Expression` and `ParticleEffect` are object
 //!    references, else a `VmError::Script` naming the field;
 //! 3. the entries are checked in array order up to and including the first with no `Expression` (later ones can never
-//!    be reached): an `Expression` there that is an unloaded handle is `NotYet { NotRead }`, [`EVALUATOR_NOT_LOADED`].
+//!    be reached): an `Expression` there that is an unloaded handle is `NotYet { LayerAbsent }`, [`EVALUATOR_NOT_LOADED`].
 //!    That is a **port convention, not game behaviour**: the game evaluates on demand and stops at the first entry
 //!    that passes, so this check is stricter than the game's. It keeps the preflight free of evaluator calls.
 //!
@@ -25,7 +25,7 @@
 //!    `RootChild`, a `CompoundExpressionEvaluator`'s `Expression1` and `Expression2`, whose `Evaluate` bindings, in
 //!    `ow-combat`, evaluate those children; review r1 of #686), every node must be resident (else
 //!    [`EVALUATOR_NOT_LOADED`]) and its `Evaluate` must resolve with the class code already loaded
-//!    (`Vm::find_loaded_method`), else `NotYet { NotRead }`, [`EVALUATOR_CODE_NOT_LOADED`] (lane
+//!    (`Vm::find_loaded_method`), else `NotYet { LayerAbsent }`, [`EVALUATOR_CODE_NOT_LOADED`] (lane
 //!    PARTICLE-EFFECT-CODE-LOAD: looking it up would load the class's code, which registers functions and can intern
 //!    names, a write under #518's rule). Only the cold outcome is refused here: a class with no `Evaluate` stays the
 //!    walk's script error when the walk reaches it, so an earlier entry that passes still answers (review r1 of #686).
@@ -33,7 +33,7 @@
 //!    look their children up with `find_method`, which, with every node checked warm here, loads nothing. This is a
 //!    loading discipline, not a rule change: with the code loaded, the answer is the same. Composite evaluator classes
 //!    other than these two are not walked (their children, if any, are not known to this preflight). A
-//!    `FlagExpressionEvaluator` node is refused, `NotYet { NotRead }`, [`EVALUATOR_CHILDREN_NOT_PROVEN`] (review r2 of
+//!    `FlagExpressionEvaluator` node is refused, `NotYet { LayerAbsent }`, [`EVALUATOR_CHILDREN_NOT_PROVEN`] (review r2 of
 //!    #686): its binding (`ow-skills` `action_skill::flag_expression`) loads the definitions, expressions and resolvers
 //!    it reaches and dispatches a nested expression through a lookup that can load class code, a graph this preflight
 //!    cannot prove load-free.
@@ -63,6 +63,8 @@ use super::bad;
 
 /// The record this native follows.
 pub const RECORD: &str = "NATIVE_GET_PARTICLE_EFFECT.md";
+/// The absent layer named for load-free residency guards (NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md §6).
+pub const DEFS_LAYER: &str = "ow-defs (definitions and evaluator class code must be preloaded; a load is a write)";
 
 /// The native key [`register`] binds in Off.
 pub const GET_PARTICLE_EFFECT: &str = "EffectCollectionDefinition.GetParticleEffect(object)";
@@ -103,7 +105,7 @@ fn plan(vm: &Vm, collection: ObjRef) -> Result<Vec<Entry>, VmError> {
         return Err(bad(what, "the collection's load failed"));
     }
     if vm.defs.is_unloaded(&vm.space, collection) {
-        return Err(NotYet::not_read(COLLECTION_NOT_LOADED, RECORD).into());
+        return Err(NotYet::layer_absent(COLLECTION_NOT_LOADED, DEFS_LAYER, RECORD).into());
     }
     let class = vm.space.heap.get(collection)?.class;
     let classes = &vm.space.classes;
@@ -141,7 +143,7 @@ fn plan(vm: &Vm, collection: ObjRef) -> Result<Vec<Entry>, VmError> {
                 return Err(bad(what, "an entry's evaluator failed to load"));
             }
             if vm.defs.is_unloaded(&vm.space, e) {
-                return Err(NotYet::not_read(EVALUATOR_NOT_LOADED, RECORD).into());
+                return Err(NotYet::layer_absent(EVALUATOR_NOT_LOADED, DEFS_LAYER, RECORD).into());
             }
         }
         reachable.push((e, fx));
@@ -215,14 +217,14 @@ fn check_dispatch(vm: &Vm, root: ObjRef) -> Result<(), VmError> {
             return Err(bad(GET_PARTICLE_EFFECT, "an entry's evaluator failed to load"));
         }
         if vm.defs.is_unloaded(&vm.space, node) {
-            return Err(NotYet::not_read(EVALUATOR_NOT_LOADED, RECORD).into());
+            return Err(NotYet::layer_absent(EVALUATOR_NOT_LOADED, DEFS_LAYER, RECORD).into());
         }
         let o = vm.space.heap.get(node)?;
         if flag.is_some_and(|f| vm.space.classes.is_child_of(o.class, f)) {
-            return Err(NotYet::not_read(EVALUATOR_CHILDREN_NOT_PROVEN, RECORD).into());
+            return Err(NotYet::layer_absent(EVALUATOR_CHILDREN_NOT_PROVEN, DEFS_LAYER, RECORD).into());
         }
         if vm.find_loaded_method(o.class, "Evaluate", o.state).is_none() {
-            return Err(NotYet::not_read(EVALUATOR_CODE_NOT_LOADED, RECORD).into());
+            return Err(NotYet::layer_absent(EVALUATOR_CODE_NOT_LOADED, DEFS_LAYER, RECORD).into());
         }
         for &(class, fields) in &composites {
             if vm.space.classes.is_child_of(o.class, class) {
@@ -242,7 +244,7 @@ fn check_dispatch(vm: &Vm, root: ObjRef) -> Result<(), VmError> {
 fn evaluate_fn(vm: &Vm, evaluator: ObjRef) -> Result<ow_object::ids::FuncId, VmError> {
     let o = vm.space.heap.get(evaluator)?;
     match vm.find_loaded_method(o.class, "Evaluate", o.state) {
-        None => Err(NotYet::not_read(EVALUATOR_CODE_NOT_LOADED, RECORD).into()),
+        None => Err(NotYet::layer_absent(EVALUATOR_CODE_NOT_LOADED, DEFS_LAYER, RECORD).into()),
         Some(None) => Err(bad(GET_PARTICLE_EFFECT, "an entry's evaluator has no Evaluate")),
         Some(Some(f)) => Ok(f),
     }

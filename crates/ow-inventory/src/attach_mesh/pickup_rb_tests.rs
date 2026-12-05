@@ -503,41 +503,64 @@ fn the_torque_path_makes_no_draw_and_a_set_collide_flag_no_reattach() {
     assert_eq!(x.get(x.pickup, "bTorque"), Value::Bool(true));
 }
 
-/// Refusal 2 with no inventory, no definition or no physics asset, unmarked, nothing written (no timer, no draw).
+/// `NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md` §4.2: no inventory, no definition or no `PhysicsAsset` runs
+/// `InitializeRBPhysics` at rest (`AT_REST_NO_ASSET`), skipping the skeletal asset writes (`PhysicsWeight`,
+/// `PhysicsAsset`, `bHasPhysicsAssetInstance`) while running the rest of `InitializePickupForRBPhysics`.
 #[test]
-fn the_branch_without_a_physics_asset_is_not_read() {
-    let record = RECORD_RB;
-    let mut x = fx();
-    x.set(x.pickup, "Inventory", Value::Object(None));
-    refused(&mut x, Missing::NotRead, NO_ASSET, record);
-    let mut x = fx();
-    x.set_definition(None);
-    refused(&mut x, Missing::NotRead, NO_ASSET, record);
-    let mut x = fx();
-    let d = x.definition;
-    x.set(d, "PhysicsAsset", Value::Object(None));
-    refused(&mut x, Missing::NotRead, NO_ASSET, record);
+fn the_branch_without_a_physics_asset_runs_at_rest() {
+    for case in ["no_inventory", "no_definition", "no_asset"] {
+        let mut x = fx();
+        match case {
+            "no_inventory" => x.set(x.pickup, "Inventory", Value::Object(None)),
+            "no_definition" => x.set_definition(None),
+            "no_asset" => {
+                let d = x.definition;
+                x.set(d, "PhysicsAsset", Value::Object(None));
+            }
+            _ => unreachable!(),
+        }
+        let draws = x.vm.rng.draws();
+        assert_eq!(x.call().unwrap(), Value::None, "{case}");
+        assert_eq!(x.get(x.mesh, "PhysicsWeight"), Value::Float(0.0), "{case}: no asset write");
+        assert_eq!(x.get(x.mesh, "PhysicsAsset"), Value::Object(None), "{case}: no asset write");
+        assert_eq!(x.get(x.mesh, "bHasPhysicsAssetInstance"), Value::Bool(false), "{case}: no asset write");
+        assert_eq!(x.get(x.mesh, "BlockRigidBody"), Value::Bool(true), "{case}");
+        assert_eq!(x.get(x.mesh, "CollideActors"), Value::Bool(true), "{case}");
+        assert_eq!(x.get(x.mesh, "bNotifyRigidBodyCollision"), Value::Bool(true), "{case}");
+        assert_eq!(x.get(x.pickup, "MaxImpactEffectPlayCount"), Value::Int(3), "{case}");
+        assert_eq!(x.get(x.pickup, "Physics"), Value::Byte(1), "{case}");
+        assert_eq!(x.timer("EnableRagdollCollision"), Some((0.3, false)), "{case}");
+        assert_eq!(x.vm.rng.draws() - draws, 3, "{case}: spin still draws");
+        assert!(x.vm.log.iter().any(|l| l.contains(AT_REST_NO_ASSET)), "{case}: {:?}", x.vm.log);
+    }
 }
 
-/// Refusal 2 for a `PrimitiveComponent` that is not a `SkeletalMeshComponent`.
+/// `NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md` §4.2: a `PrimitiveComponent` that is not a
+/// `SkeletalMeshComponent` runs `InitializeRBPhysics` at rest without requiring skeletal fields.
 #[test]
-fn a_primitive_that_is_not_a_skeletal_mesh_is_not_read() {
+fn a_primitive_that_is_not_a_skeletal_mesh_runs_at_rest() {
     let mut x = fx();
     let primitive = x.obj("Engine.PrimitiveComponent");
     x.set(primitive, "CollideActors", Value::Bool(true));
     x.set(x.pickup, "CollisionComponent", Value::Object(Some(primitive)));
     x.mesh = primitive;
-    refused(&mut x, Missing::NotRead, NO_ASSET, RECORD_RB);
+    assert_eq!(x.call().unwrap(), Value::None);
+    assert_eq!(x.get(primitive, "BlockRigidBody"), Value::Bool(true));
+    assert_eq!(x.get(primitive, "bNotifyRigidBodyCollision"), Value::Bool(true));
+    assert_eq!(x.get(x.pickup, "MaxImpactEffectPlayCount"), Value::Int(3));
+    assert_eq!(x.get(x.pickup, "Physics"), Value::Byte(1));
+    assert_eq!(x.timer("EnableRagdollCollision"), Some((0.3, false)));
+    assert!(x.vm.log.iter().any(|l| l.contains(AT_REST_NO_ASSET)), "{:?}", x.vm.log);
 }
 
-/// Refusal 5: a definition handle the store has not loaded, refused without loading it.
+/// Refusal 5: a definition handle the store has not loaded, refused as `LayerAbsent(DEFS_LAYER)` without loading it.
 #[test]
 fn an_unloaded_definition_is_not_read_and_not_loaded() {
     let mut x = fx();
     let u = x.unloaded;
     x.set_definition(Some(u));
     let loads = x.vm.defs.load_transitions() + x.vm.class_code_loads();
-    refused(&mut x, Missing::NotRead, UNLOADED_DEFINITION, RECORD_RB);
+    refused(&mut x, Missing::LayerAbsent(DEFS_LAYER), UNLOADED_DEFINITION, RECORD_RB);
     assert!(x.vm.defs.is_unloaded(&x.vm.space, u) && (x.vm.defs.load_transitions() + x.vm.class_code_loads()) == loads, "not loaded");
 }
 
@@ -549,7 +572,7 @@ fn the_reattach_refuses_a_static_or_tick_disabled_owner_and_an_ownerless_scene()
         let owner = x.obj("Engine.Actor");
         x.set(owner, flag, Value::Bool(true));
         x.set(x.mesh, "Owner", Value::Object(Some(owner)));
-        refused(&mut x, Missing::NotRead, REATTACH_OWNER, RECORD);
+        refused(&mut x, Missing::LayerAbsent(SCENE_RENDER_LAYER), REATTACH_OWNER, RECORD);
         // The same owner being destroyed: the flag only.
         x.set(owner, "bDeleteMe", Value::Bool(true));
         x.call().unwrap();
@@ -559,7 +582,7 @@ fn the_reattach_refuses_a_static_or_tick_disabled_owner_and_an_ownerless_scene()
     x.set(x.mesh, "Owner", Value::Object(None));
     let scene = filled(&x.get(x.mesh, "Scene"), Value::Int(1));
     x.set(x.mesh, "Scene", scene);
-    refused(&mut x, Missing::NotRead, REATTACH_SCENE, RECORD);
+    refused(&mut x, Missing::LayerAbsent(SCENE_RENDER_LAYER), REATTACH_SCENE, RECORD);
     // No owner and an empty scene: the flag only.
     let scene = filled(&x.get(x.mesh, "Scene"), Value::Int(0));
     x.set(x.mesh, "Scene", scene);
@@ -710,13 +733,15 @@ fn a_malformed_declaration_on_the_chosen_path_refuses_before_any_write() {
     x.mesh = primitive;
     let message = refused_script(&mut x);
     assert!(message.contains("BlockActors"), "{message}");
-    // Refusal 2 with G's malformed declaration: that path never reads the impact fields, so the refusal stands.
+    // A non-skeletal primitive now runs the at-rest path and copies G's impact fields, so G's malformed declaration is
+    // refused as a data error before any write.
     let mut x = fx_with(ParityMode::Off, GD_BAD_IMPACT, true);
     let primitive = x.obj("Engine.PrimitiveComponent");
     x.set(primitive, "CollideActors", Value::Bool(true));
     x.set(x.pickup, "CollisionComponent", Value::Object(Some(primitive)));
     x.mesh = primitive;
-    refused(&mut x, Missing::NotRead, NO_ASSET, RECORD_RB);
+    let message = refused_script(&mut x);
+    assert!(message.contains("DropImpactEffectDelay"), "{message}");
 }
 
 /// #625 r2, item 1: `MaxRBAwakeTime` and the asset path's `PhysicsWeight` must be declared exact floats. A plain

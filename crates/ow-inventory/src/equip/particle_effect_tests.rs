@@ -404,7 +404,7 @@ fn the_effect_lookup_loads_no_class_code() {
     assert!(!f.vm.class_code_loaded(class), "the evaluator's class code is cold");
     let (before, calls) = (f.counters(), f.calls.borrow().len());
     let n = not_yet(f.run(c, None).unwrap_err());
-    assert_eq!((n.what.as_ref(), n.missing, n.record), (EVALUATOR_CODE_NOT_LOADED, Missing::NotRead, RECORD));
+    assert_eq!((n.what.as_ref(), n.missing, n.record), (EVALUATOR_CODE_NOT_LOADED, Missing::LayerAbsent(DEFS_LAYER), RECORD));
     assert_eq!(f.counters(), before, "no write, draw, load or code load");
     assert!(!f.vm.class_code_loaded(class), "still cold");
     assert_eq!(f.calls.borrow().len(), calls, "no evaluator ran");
@@ -429,7 +429,7 @@ fn an_unloaded_collection_refuses_without_a_load() {
     let c = f.handle("Coll");
     let before = f.counters();
     let n = not_yet(f.run(c, None).unwrap_err());
-    assert_eq!((n.what.as_ref(), n.missing, n.record), (COLLECTION_NOT_LOADED, Missing::NotRead, RECORD));
+    assert_eq!((n.what.as_ref(), n.missing, n.record), (COLLECTION_NOT_LOADED, Missing::LayerAbsent(DEFS_LAYER), RECORD));
     assert!(f.vm.defs.is_unloaded(&f.vm.space, c));
     assert_eq!(f.counters(), before);
 }
@@ -444,7 +444,7 @@ fn an_unloaded_reachable_evaluator_refuses_before_any_evaluation() {
     let c = f.collection(&[(Some(e1), Some(a)), (Some(e2), Some(a)), (None, Some(d))]);
     let before = f.counters();
     let n = not_yet(f.run(c, None).unwrap_err());
-    assert_eq!((n.what.as_ref(), n.missing, n.record), (EVALUATOR_NOT_LOADED, Missing::NotRead, RECORD));
+    assert_eq!((n.what.as_ref(), n.missing, n.record), (EVALUATOR_NOT_LOADED, Missing::LayerAbsent(DEFS_LAYER), RECORD));
     assert!(f.called().is_empty(), "E1 would pass, but the preflight comes first");
     assert!(f.vm.defs.is_unloaded(&f.vm.space, e2));
     assert_eq!(f.counters(), before);
@@ -623,7 +623,7 @@ fn a_warm_compound_with_a_cold_child_refuses_before_any_evaluation() {
     let c = f.collection(&[(Some(comp), Some(a))]);
     let before = f.counters();
     let n = not_yet(f.run(c, None).unwrap_err());
-    assert_eq!((n.what.as_ref(), n.missing, n.record), (EVALUATOR_CODE_NOT_LOADED, Missing::NotRead, RECORD));
+    assert_eq!((n.what.as_ref(), n.missing, n.record), (EVALUATOR_CODE_NOT_LOADED, Missing::LayerAbsent(DEFS_LAYER), RECORD));
     assert_eq!(f.counters(), before, "no write, draw, load or code load");
     assert!(f.calls.borrow().is_empty(), "no evaluator ran");
     assert!(!f.vm.class_code_loaded(cold_class), "still cold");
@@ -699,7 +699,7 @@ fn a_warm_flag_evaluator_with_a_cold_child_refuses_before_any_evaluation() {
     let c = f.collection(&[(Some(flag), Some(a))]);
     let before = f.counters();
     let n = not_yet(f.run(c, None).unwrap_err());
-    assert_eq!((n.what.as_ref(), n.missing, n.record), (EVALUATOR_CHILDREN_NOT_PROVEN, Missing::NotRead, RECORD));
+    assert_eq!((n.what.as_ref(), n.missing, n.record), (EVALUATOR_CHILDREN_NOT_PROVEN, Missing::LayerAbsent(DEFS_LAYER), RECORD));
     assert_eq!(f.counters(), before, "no write, draw, load or code load");
     assert!(f.calls.borrow().is_empty(), "zero evaluator calls");
     assert!(!f.vm.class_code_loaded(cold_class), "the child is still cold");

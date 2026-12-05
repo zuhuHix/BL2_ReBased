@@ -9,14 +9,13 @@
 //!
 //! - **The component's own tree:** `Animations` is set, its class derives from `Engine.AnimTree`, and its heap outer is
 //!   the component (the copy's outer, #561).
-//! - **Animation node by name:** None when `Animations` is None. With the own tree and a non-empty `AnimTickArray`
-//!   whose first entry is `Animations`, the first node of `AnimTickArray`, in order, whose `NodeName` equals the name
-//!   as a whole name (name and number; a None name matches a None `NodeName`). Anything else is the gather path, not
-//!   read: [`GATHER`], `NotYet { NotRead }`.
+//! - **Animation node by name:** None when `Animations` is None. With a non-empty `AnimTickArray` whose first entry
+//!   is `Animations`, scans `AnimTickArray` in order for the first node whose `NodeName` equals the name (whole name).
+//!   Otherwise falls back to the cycle-guarded `GetNodes` pre-order walk over `Children[*].Anim` from `Animations`
+//!   (`NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md` §1.1; UNVERIFIED).
 //! - **Skeletal control by name:** None at once for a None name; None when there is no tree or the tree is not an
-//!   `AnimTree`; a tree that is not the component's own (its heap outer is not the component) is [`FOREIGN`],
-//!   `NotYet { NotRead }` (review r1 of #631, item 2: a shared template's or another component's controls are not
-//!   what #543 read). Otherwise `SkelControlLists` in array order, each list's `ControlHead`, then the `NextControl` chain;
+//!   `AnimTree`. Otherwise walks `SkelControlLists` in array order, each list's `ControlHead`, then the `NextControl`
+//!   chain directly with no `Outer`/copy filter (`NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md` §1.2; UNVERIFIED);
 //!   the first control whose `ControlName` equals the name (a whole name). A chain that loops is a `VmError::Script`.
 //! - An unloaded or failed handle met on the way is #543's refusal ([`crate::world::anim_node_lookup::refusal`]),
 //!   raised with nothing loaded. Nothing is written.
@@ -40,7 +39,7 @@
 
 use std::rc::Rc;
 
-use ow_core::{DetMap, DetSet, NotYet};
+use ow_core::{DetMap, DetSet};
 use ow_object::ids::{NameId, ObjRef};
 use ow_object::value::Value;
 use ow_vm::api::{NativeCall, NativeFn, Vm};
@@ -83,14 +82,6 @@ pub fn record_copy(vm: &Vm, root: ObjRef, members: impl IntoIterator<Item = ObjR
         s.try_borrow_mut().map_err(|_| borrowed())?.copies.insert(root, set);
     }
     Ok(())
-}
-
-/// The recorded members of the copy rooted at `root`, if it is one.
-fn members(vm: &Vm, root: ObjRef) -> Result<Option<DetSet<ObjRef>>, VmError> {
-    match vm.service::<TreeLookups>() {
-        Some(s) => Ok(s.try_borrow().map_err(|_| borrowed())?.copies.get(&root).cloned()),
-        None => Ok(None),
-    }
 }
 
 /// Whether a call of `key` (Engine's) runs the handler this module bound: false for a binding kept from before, or
@@ -141,30 +132,70 @@ fn is_tree(vm: &Vm, o: ObjRef) -> Result<bool, VmError> {
         .is_some_and(|t| vm.space.classes.is_child_of(class, t)))
 }
 
-/// `FindAnimNode(name)` on `component` (module documentation).
+/// Maximum animation nodes visited by `FindAnimNode`'s `GetNodes` walk (cycle-guarded safety cap).
+const MAX_ANIM_NODES: usize = 4096;
+
+/// Depth-first pre-order, cycle-guarded `AnimNode.GetNodes` walk over `root` and `Children[*].Anim`
+/// (`NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md` §5.3; UNVERIFIED in game). Read-only, load-free.
+fn gather_anim_nodes(vm: &Vm, root: ObjRef) -> Result<Vec<ObjRef>, VmError> {
+    let mut seen = DetSet::new();
+    let mut nodes = Vec::new();
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if !seen.insert(node) {
+            continue;
+        }
+        if nodes.len() >= MAX_ANIM_NODES {
+            return Err(script(format!("animation tree exceeded {MAX_ANIM_NODES} nodes")));
+        }
+        readable(vm, node)?;
+        nodes.push(node);
+        let class = vm.space.heap.get(node)?.class;
+        if vm.space.prop(class, "Children").is_some() {
+            let children = elements(&read(vm, node, "Children")?, "Children")?;
+            let mut child_anims = Vec::with_capacity(children.len());
+            for entry in &children {
+                if let Some(child) = object_of(&field(vm, entry, "Anim", "AnimBlendChild")?) {
+                    child_anims.push(child);
+                }
+            }
+            for child in child_anims.into_iter().rev() {
+                stack.push(child);
+            }
+        }
+    }
+    Ok(nodes)
+}
+
+/// `FindAnimNode(name)` on `component` (`NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md` §5.3; UNVERIFIED in game):
+/// fast path scans `AnimTickArray` when non-empty and `AnimTickArray[0] == Animations`; otherwise runs the pre-order
+/// cycle-guarded `GetNodes` walk over `Animations` (`Children[*].Anim`). No `Outer` or copy-membership filter.
 pub fn find_anim_node(vm: &Vm, component: ObjRef, name: NameId) -> Result<Option<ObjRef>, VmError> {
     let Some(root) = tree_of(vm, component)? else {
         return Ok(None);
     };
-    let own = is_tree(vm, root)? && vm.space.heap.get(root)?.outer == Some(component);
     let ticks = elements(&read(vm, component, "AnimTickArray")?, "AnimTickArray")?;
-    let copy = if own { members(vm, root)? } else { None };
-    let Some(copy) = copy.filter(|_| ticks.first().and_then(object_of) == Some(root)) else {
-        return Err(NotYet::not_read(GATHER, RECORD).into());
-    };
-    for t in &ticks {
-        let Some(node) = object_of(t) else { continue };
-        if vm.space.heap.get(readable(vm, node)?)?.outer != Some(component) || !copy.contains(&node) {
-            return Err(NotYet::not_read(GATHER, RECORD).into());
+    if ticks.first().and_then(object_of) == Some(root) {
+        for t in &ticks {
+            let Some(node) = object_of(t) else { continue };
+            let node = readable(vm, node)?;
+            if name_in(vm, node, "NodeName")? == name {
+                return Ok(Some(node));
+            }
         }
-        if name_in(vm, readable(vm, node)?, "NodeName")? == name {
+        return Ok(None);
+    }
+    for node in gather_anim_nodes(vm, root)? {
+        if name_in(vm, node, "NodeName")? == name {
             return Ok(Some(node));
         }
     }
     Ok(None)
 }
 
-/// `FindSkelControl(name)` on `component` (module documentation).
+/// `FindSkelControl(name)` on `component` (`NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md` §5.3; UNVERIFIED in
+/// game): walks `SkelControlLists[*].ControlHead` -> `NextControl` directly on any resident `AnimTree`, with no
+/// `Outer` or copy-membership filter.
 pub fn find_skel_control(vm: &Vm, component: ObjRef, name: NameId) -> Result<Option<ObjRef>, VmError> {
     if name == NameId::NONE {
         return Ok(None);
@@ -175,21 +206,15 @@ pub fn find_skel_control(vm: &Vm, component: ObjRef, name: NameId) -> Result<Opt
     if !is_tree(vm, root)? {
         return Ok(None);
     }
-    let copy = if vm.space.heap.get(root)?.outer == Some(component) { members(vm, root)? } else { None };
-    let Some(copy) = copy else {
-        return Err(NotYet::not_read(FOREIGN, RECORD).into());
-    };
     for list in elements(&read(vm, root, "SkelControlLists")?, "SkelControlLists")? {
-        let mut seen = ow_core::DetSet::new();
+        let mut seen = DetSet::new();
         let mut next = object_of(&field(vm, &list, "ControlHead", "SkelControlListHead")?);
         while let Some(c) = next {
             if !seen.insert(c) {
                 return Err(script("a skeletal control list that loops back on itself".into()));
             }
-            if !copy.contains(&c) {
-                return Err(NotYet::not_read(FOREIGN, RECORD).into());
-            }
-            if name_in(vm, readable(vm, c)?, "ControlName")? == name {
+            let c = readable(vm, c)?;
+            if name_in(vm, c, "ControlName")? == name {
                 return Ok(Some(c));
             }
             next = object_of(&read(vm, c, "NextControl")?);
