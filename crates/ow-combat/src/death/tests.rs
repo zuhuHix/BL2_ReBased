@@ -87,6 +87,13 @@ fn the_expression_trees_combine_by_their_operator() {
         let and = def(vm, "Tree_And");
         let or = def(vm, "Tree_Or");
         let xor = def(vm, "Tree_Xor");
+        if mode == ParityMode::Off {
+            // Off CompoundExpressionEvaluator.Evaluate is strictly load-free: preload leaf evaluators and their code.
+            for leaf in ["Phys_Walking", "Phys_NotNone", "Phys_None"] {
+                let _ = def(vm, leaf);
+            }
+            let _ = vm.find_function("GearboxFramework.PhysicsStateExpressionEvaluator.Evaluate").unwrap();
+        }
         let eval = |vm: &mut Vm, tree, pawn| {
             native(
                 vm,

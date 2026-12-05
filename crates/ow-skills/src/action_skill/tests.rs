@@ -542,12 +542,13 @@ fn the_constraint_native_calls_each_evaluators_evaluate_with_the_instigator() {
             .define("Invented.TestEvaluator", Some(object), vec![])
             .unwrap();
     let obj = PropKind::Object { class: object };
-    declare(
+    let f_eval = declare(
         &mut v.vm,
         "Invented.TestEvaluator.Evaluate",
         vec![obj],
         Some(PropKind::Bool),
     );
+    v.vm.declare_method(ec, "Evaluate", None, f_eval).unwrap();
     let answer = Rc::new(Cell::new(true));
     let calls = Rc::new(Cell::new(0));
     bind_answer(

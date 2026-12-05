@@ -805,8 +805,8 @@ impl Vm {
         crate::interp::find_function_if_any(self, path)
     }
 
-    /// The declared function at `path`, if any (paths compare case-insensitively).
-    pub(crate) fn declared_function(&self, path: &str) -> Option<FuncId> {
+    /// The declared function at `path`, if any (paths compare case-insensitively; reads only, loads nothing).
+    pub fn declared_function(&self, path: &str) -> Option<FuncId> {
         ObjectPath::parse(path)
             .ok()
             .and_then(|p| self.function_by_path.get(&p).copied())

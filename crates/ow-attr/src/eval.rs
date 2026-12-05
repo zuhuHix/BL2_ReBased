@@ -1150,6 +1150,122 @@ fn preflight_init_in(
     Ok(())
 }
 
+/// What evaluating the `AttributeInitializationData` value `data` can refuse before it evaluates anything, loading
+/// nothing and drawing no RNG: checks `BaseValueAttribute` via [`preflight_read_resident`], checks any
+/// `InitializationDefinition` for residency (no load, no short-slot stand-in), validates its four struct parts and
+/// two enum modes, and recursively validates all reachable enabled terms (formula, conditional expressions and
+/// branches, random variance bounds without drawing RNG, and range limits) under the evaluator's depth/work/cycle
+/// guard.
+pub(crate) fn preflight_init_resident(
+    sys: &AttributeSystem,
+    data: &InitData,
+    cx: &mut EvalCx<'_>,
+) -> Result<(), AttrError> {
+    let mut done = ow_core::DetSet::new();
+    preflight_init_resident_in(sys, data, cx, &mut done)
+}
+
+fn resident_strict(cx: &mut EvalCx<'_>, obj: ObjRef, what: &str) -> Result<(), AttrError> {
+    resident(cx, obj, what)?;
+    let WorldParts { space, defs, .. } = cx.world.parts();
+    slotless_refusal(space, defs.is_some(), obj)?;
+    let o = space.heap.get(obj)?;
+    let short = space
+        .classes
+        .get_layout(o.class)
+        .is_some_and(|l| o.slots.len() < l.slot_count() as usize);
+    if short {
+        let name = format!(
+            "{} {}",
+            class_path(space, obj),
+            space.names.text(o.name)
+        );
+        return Err(NotYet::not_read(
+            format!("{what} ({name}) has short slots (not loaded; a load is a write)"),
+            CHAINS,
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn preflight_init_resident_in(
+    sys: &AttributeSystem,
+    data: &InitData,
+    cx: &mut EvalCx<'_>,
+    seen: &mut ow_core::DetSet<ObjRef>,
+) -> Result<(), AttrError> {
+    if let Some(attr) = data.base_value_attribute {
+        preflight_read_resident(sys, attr, cx)?;
+    }
+    let Some(definition) = data.initialization_definition else {
+        return Ok(());
+    };
+    if seen.contains(&definition) {
+        return Ok(());
+    }
+    let _guard = Guard::enter(Step::Definition {
+        definition,
+        source: None,
+        override_source: None,
+    })?;
+    resident_strict(cx, definition, "an initialization definition")?;
+    let formula = resident_field(cx, definition, "ValueFormula")?;
+    let conditional = resident_field(cx, definition, "ConditionalInitialization")?;
+    let variance = resident_field(cx, definition, "RandomVariance")?;
+    let range = resident_field(cx, definition, "RangeRestriction")?;
+    let mode_raw = byte("BaseValueMode", &resident_field(cx, definition, "BaseValueMode")?)?;
+    let rounding_raw = byte("RoundingMode", &resident_field(cx, definition, "RoundingMode")?)?;
+    if BaseValueMode::from_raw(i64::from(mode_raw)).is_none() {
+        return Err(AttrError::BadData {
+            reason: format!("BaseValueMode {mode_raw} is outside the enum").into(),
+        });
+    }
+    if RoundingMode::from_value(rounding_raw).is_none() {
+        return Err(AttrError::BadData {
+            reason: format!("RoundingMode {rounding_raw} is outside the enum").into(),
+        });
+    }
+    let enabled = |cx: &mut EvalCx<'_>, v: &Value, name: &str| -> Result<bool, AttrError> {
+        flag(name, &field_of(cx, v, name)?)
+    };
+    let term = |cx: &mut EvalCx<'_>, v: &Value, name: &str, seen: &mut ow_core::DetSet<ObjRef>| -> Result<(), AttrError> {
+        let t = field_of(cx, v, name)?;
+        let nested = init_data(cx.world.parts().space, &t)?;
+        preflight_init_resident_in(sys, &nested, cx, seen)
+    };
+    if enabled(cx, &formula, "bEnabled")? {
+        for name in ["Multiplier", "Level", "Power", "Offset"] {
+            term(cx, &formula, name, seen)?;
+        }
+    } else if enabled(cx, &conditional, "bEnabled")? {
+        let list = field_of(cx, &conditional, "ConditionalExpressionList")?;
+        let mut always = false;
+        for entry in elements("ConditionalExpressionList", &list)? {
+            let exprs = {
+                let space = cx.world.parts().space;
+                crate::expr::read_expressions(space, field(space, entry, "Expressions")?)?
+            };
+            for e in &exprs {
+                for attr in [e.attribute_operand1, e.attribute_operand2].into_iter().flatten() {
+                    preflight_read_resident(sys, attr, cx)?;
+                }
+            }
+            term(cx, entry, "BaseValueIfTrue", seen)?;
+            if exprs.is_empty() {
+                always = true;
+                break;
+            }
+        }
+        if !always {
+            term(cx, &conditional, "DefaultBaseValue", seen)?;
+        }
+    }
+    range_and_variance(cx, &variance, &range, seen, &term)?;
+    seen.insert(definition);
+    Ok(())
+}
+
 /// The check of one initialization-data term of [`preflight_init_in`].
 type Term<'a> = dyn Fn(&mut EvalCx<'_>, &Value, &str, &mut ow_core::DetSet<ObjRef>) -> Result<(), AttrError> + 'a;
 

@@ -15,12 +15,11 @@ use ow_object::layout::{PropKind, PropertyDecl};
 use ow_object::value::{StructValue, Value};
 use ow_package::testkit::script::{Asm, FunctionSpec, ScriptToy};
 use ow_package::testkit::{Export, ints};
-use ow_vm::api::{FunctionDecl, NativePack, Vm};
+use ow_vm::api::{FunctionDecl, Vm};
 use ow_vm::error::VmError;
 use ow_world::actors::Actors;
 
 use super::{SKILL_FORCE_REFRESH, SKILL_REFRESH, force_refresh, refresh};
-use crate::action_skill::Pack;
 use crate::skills::SkillState;
 
 static NEXT_DIR: AtomicU32 = AtomicU32::new(0);
@@ -316,7 +315,7 @@ impl Toy {
             .unwrap();
         }
 
-        Pack.register(&mut vm).unwrap();
+        super::register(&mut vm).unwrap();
 
         let world_info = vm.instantiate(world_info_cls, "WorldInfo_0").unwrap();
         let mut actors = Actors::new(actor_cls);
