@@ -705,16 +705,16 @@ struct PopulationRemoveState {
 }
 
 fn build_name_based_object_path(vm: &Vm, ty: StructId, obj: Option<ObjRef>, what: &str) -> Result<Value, VmError> {
+    let layout = vm
+        .space
+        .classes
+        .struct_layout(ty)
+        .ok_or_else(|| bad(what, "NameBasedObjectPath has no layout"))?;
     let mut val = vm.space.classes.zero_value(&PropKind::Struct(ty));
     let Some(st) = val.struct_mut() else {
         return Err(bad(what, "NameBasedObjectPath zero_value is not a struct"));
     };
     if let Some(target) = obj {
-        let layout = vm
-            .space
-            .classes
-            .struct_layout(ty)
-            .ok_or_else(|| bad(what, "NameBasedObjectPath has no layout"))?;
         if let Some(id) = vm.space.names.find("PathComponentNames")
             && let Some((base, decl)) = layout.field(id)
             && matches!(decl.kind, PropKind::Name)
@@ -897,7 +897,7 @@ fn remove_spawned_actor(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
                 // Compute desired current vehicle per slot for GRI sync.
                 let mut desired_vehicles: [Option<ObjRef>; 2] = [None, None];
                 for (i, sv) in slot_vals.iter().enumerate() {
-                    let st = sv.as_struct().expect("checked");
+                    let st = sv.as_struct().ok_or_else(|| bad(WHAT, "VehicleSpawnStationSlot is not a struct"))?;
                     let Value::Int(idx) = st.fields[pv_idx_field] else {
                         return Err(bad(WHAT, "PooledVehicleIndex is not an int"));
                     };
@@ -1238,11 +1238,8 @@ fn remove_spawned_actor(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
 
         let do_compact = {
             let svc = c.vm.service::<PopulationRemoveState>().expect("installed");
-            let mut st = svc.try_borrow_mut().map_err(|_| VmError::ServiceBorrowed("PopulationRemoveState"))?;
-            if mark_compaction {
-                st.needs_compaction = true;
-            }
-            is_outermost && st.needs_compaction
+            let st = svc.try_borrow().map_err(|_| VmError::ServiceBorrowed("PopulationRemoveState"))?;
+            is_outermost && (mark_compaction || st.needs_compaction)
         };
         if do_compact {
             let (should_rem_idx, _) =
@@ -1300,10 +1297,10 @@ fn remove_spawned_actor(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
             c.vm.space.write(master, PropAddr::scalar(cost_prop), Value::Int(active_cost))?;
             c.vm.space.write(master, PropAddr::scalar(opp_prop), Value::array(opps))?;
         }
-        if do_compact {
+        if do_compact || mark_compaction {
             let svc = c.vm.service::<PopulationRemoveState>().expect("installed");
             let mut st = svc.try_borrow_mut().map_err(|_| VmError::ServiceBorrowed("PopulationRemoveState"))?;
-            st.needs_compaction = false;
+            st.needs_compaction = !do_compact;
         }
         Ok(Value::None)
     })();

@@ -845,3 +845,13 @@ fn willow_population_master_remove_spawned_actor_syncs_vehicle_pool_and_gri() {
     assert_eq!(x.vm.space.read(gri, PropAddr { prop: p_psv, index: 0 }).unwrap(), &Value::Object(None));
     assert_eq!(required(&x.vm, gri, "bNetDirty", "t").unwrap(), Value::Bool(true), "GRI slot changed -> bNetDirty=true");
 }
+
+#[test]
+fn declared_only_name_based_object_path_returns_script_error_not_panic() {
+    let mut x = fx(ParityMode::Off);
+    let ty = x.vm.space.classes.declare_struct("Test.DeclaredOnlyPath").unwrap();
+    match build_name_based_object_path(&x.vm, ty, None, "t") {
+        Err(VmError::Script { message, .. }) => assert!(message.contains("has no layout"), "{message}"),
+        other => panic!("expected VmError::Script, got {other:?}"),
+    }
+}
