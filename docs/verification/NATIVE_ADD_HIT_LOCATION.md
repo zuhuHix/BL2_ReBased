@@ -4,18 +4,28 @@ AI-assisted (Antigravity). Lane `ANALYST-ADD-HIT-LOCATION`, analyst only (placeh
 `2026-12-05-NNN-native-add-hit-location.md`).
 
 - **Scope.** Link 3 (`kill_enemy`, `hit:0:9999::Bullet`) cleared `TryFullBodyGib` cleanly and hit one remaining
-  unbound native near the end of `WillowAIPawn.TakeDamage`: `WillowGame.WillowAIPawn.AddHitLocation(vector)`. This note
-  records the exact native behavior of `WillowAIPawn.AddHitLocation` (and its companion body-chain helper
-  `WillowAIPawn.GetHitLocationBody`), audits every statement after `AddHitLocation` in `WillowAIPawn.TakeDamage` on a
-  lethal kill, and documents the early-exit gates of `WillowAIPawn.PlayHardFlinch` so links 3 and 5 clear the tail of
-  `WillowAIPawn.TakeDamage` in one pass.
+  unbound native near the end of `WillowAIPawn.TakeDamage`: `WillowGame.WillowAIPawn.AddHitLocation(vector)`. Link 14
+  (`bleed_out_respawn`, `bleed:50`) cleared re-entrant `Actor.Destroy` cleanly and hit
+  `WillowGame.PlayerSkillTree.GetActionSkill()` on Maya's uninitialized `PlayerSkillTree` during respawn. This note
+  records:
+  1. `WillowAIPawn.AddHitLocation(vector)` (and its companion body-chain helper `WillowAIPawn.GetHitLocationBody`);
+  2. the post-kill tail audit of `WillowAIPawn.TakeDamage` (including `WillowAIPawn.PlayHardFlinch` early-exit gates);
+  3. `PlayerSkillTree.GetActionSkill()` on an uninitialized tree and the remaining Link 14 respawn tail audit (including
+     `AIComponent.ForceRemoveTarget(Actor)` reached by `WillowPawn.ClearEnemyTargetQueues` at the end of
+     `WillowPlayerPawn.ResurrectAtLocation`).
 - **Method.** Local read-only headless Ghidra 12.1.4 readings of `AWillowAIPawn::execAddHitLocation`,
-  `AWillowAIPawn::execGetHitLocationBody`, and `AWillowAIPawn::execPlayHardFlinch` in `Borderlands2.exe` under
+  `AWillowAIPawn::execGetHitLocationBody`, `AWillowAIPawn::execPlayHardFlinch`, `UPlayerSkillTree::execGetActionSkill`
+  (and `UPlayerSkillTree::GetActionSkill`), and `UAIComponent::execForceRemoveTarget` (with `FindTargetInfo`,
+  `GetParentComponent`, and `AIComponent` / `WillowAIComponent` `OnTargetRemoved`) in `Borderlands2.exe` under
   `tools/ue_lock.ps1`, paired with cooked class and struct layouts (`WillowGame.WillowAIPawn`,
-  `WillowGame.WillowAIPawn.DamageLocationData`, `WillowGame.BodyClassDefinition`) via `tools/ghidra/class_layout.py`
-  and read-only UnrealScript inspection of `WillowGame.upk` (`WillowAIPawn.TakeDamage`,
-  `WillowAIPawn.DamageCanCauseHardFlinch`, `WillowAIPawn.ReplicatedEvent`, `WillowMind.PawnDied`) via
-  `research/script_disasm.py`. All raw analysis files stay under ignored `local/analysis/add_hit_loc/`.
+  `WillowGame.WillowAIPawn.DamageLocationData`, `WillowGame.BodyClassDefinition`, `WillowGame.PlayerSkillTree`,
+  `GearboxFramework.AIComponent`, `GearboxFramework.MindTargetInfo`) via `tools/ghidra/class_layout.py` and read-only
+  UnrealScript inspection of `WillowGame.upk` (`WillowAIPawn.TakeDamage`, `WillowAIPawn.DamageCanCauseHardFlinch`,
+  `WillowAIPawn.ReplicatedEvent`, `WillowMind.PawnDied`, `WillowPlayerController.ResetActionSkill`,
+  `WillowPlayerController.ResetSkillCooldown`, `SkillEffectManager.DeactivateSkill`,
+  `WillowPlayerPawn.ResurrectPlayer`, `WillowPlayerPawn.ResurrectAtLocation`, `WillowPawn.GoFromInjuredToHealthy`,
+  `WillowPawn.ClearEnemyTargetQueues`) via `research/script_disasm.py`. All raw analysis files stay under ignored
+  `local/analysis/add_hit_loc/`.
 - **Clean room.** Docs only; zero production code edits. Own-words behavioral descriptions only: no decompiler output,
   pseudocode, addresses, offsets, storage widths, alignment, listing structure, or pasted script bodies appear here.
 - **Verification status.** No real-game session was run. **Every rule in this note is UNVERIFIED in the running game.**
@@ -128,7 +138,72 @@ So a lethal hit from any damage type with `bCauseHardFlinch == true` cannot hit 
 
 ---
 
-## 3. Synthetic test plan for the implementer (AGENTS.md rule 9)
+## 3. `PlayerSkillTree.GetActionSkill()` on an uninitialized tree and Link 14 respawn tail audit (UNVERIFIED)
+
+### 3.1 `WillowGame.PlayerSkillTree.GetActionSkill()` (exact read behavior)
+
+- **Signature:** `native function SkillDefinition GetActionSkill()` on `WillowGame.PlayerSkillTree`.
+- **Call site in Link 14 (`bleed_out_respawn`, `bleed:50`):** `WillowPlayerController.ResetActionSkill()` calls
+  `ResetSkillCooldown()`, then invokes
+  `WillowGameInfo(WorldInfo.Game).GetSkillManager().DeactivateSkill(Self, PlayerSkillTree.GetActionSkill())`.
+- **Exact read behavior (`UPlayerSkillTree::GetActionSkill`):**
+  1. Reads `FirstSkillTypeIndex[SKILL_TYPE_Action (1)]` (`IntProperty` index into `Skills`).
+  2. Bounds-checks `0 <= idx && idx < Skills.Num()`.
+  3. If in bounds, returns `Skills[idx].Definition` (the `SkillDefinition` pointer of that entry).
+  4. Otherwise (including on any uninitialized `PlayerSkillTree`, where `Skills` is empty so `Skills.Num() == 0`,
+     regardless of whether `FirstSkillTypeIndex[1]` is `0` or `-1`), returns **`None`** immediately with **zero
+     writes**.
+- **`ParityMode::Off` contract (for `crates/ow-skills/src/tree.rs`):**
+  - Match the uninitialized-tree rule already settled for `AllSkillsOfType`, `AllSkills`, and `HasTrainedASkillOfType`
+    (`NATIVE_L3_L5_TAIL.md` §5): when `this` is a resident `PlayerSkillTree` that has no entry in `ow_skills::tree::Trees`
+    (never initialized, `bInitialized == false` and empty `Skills`), return `Ok(Value::Object(None))` immediately with
+    zero writes and zero loads instead of `NotYet { NotRead }`.
+  - When `this` is initialized in `Trees`, keep the existing `SkillTree::action_skill` behavior unchanged.
+  - Following `GetActionSkill()` returning `None`, `SkillEffectManager.DeactivateSkill(Self, None)` is pure UnrealScript
+    that loops `ActiveSkills` and exits cleanly with no native calls needed.
+
+### 3.2 Remaining Link 14 (`bleed:50`) respawn tail audit (`AIComponent.ForceRemoveTarget`)
+
+Auditing `WillowPlayerPawn.ResurrectPlayer` -> `WillowPlayerPawn.ResurrectAtLocation` ->
+`WillowPawn.GoFromInjuredToHealthy` -> `WillowPlayerPawn.NotifyTeleported` -> `WillowPawn.ClearEnemyTargetQueues`
+after `GetActionSkill()`:
+
+- Already covered in `NATIVE_L14_BLEED_OUT_RESPAWN.md` / existing crates: `ResetSkillCooldown` (`IsResourcePoolValid` +
+  `ResourcePool.SetCurrentValue`), `WillowGameInfo.ResetAI`, `WillowPlayerController.NoFailSetPawnLocation`,
+  `Actor.SetLocation`, `Actor.SetRotation`, `Actor.SetPhysics`, `Pawn.SetAnchor` (`NATIVE_L14_BLEED_OUT_RESPAWN.md`
+  §2.7), `WillowPlayerController.UpdateInputContext`, `WillowPlayerController.SetBehindView`, and
+  `WillowPlayerPawn.ForceNetRelevant` (pure UnrealScript).
+- **One remaining unbound native at the very end of `WillowPlayerPawn.ResurrectAtLocation`:**
+  `WillowPawn.ClearEnemyTargetQueues()` iterates all live `WillowMind` actors (`DynamicActors(WillowMind)`) and calls
+  **`GearboxFramework.AIComponent.ForceRemoveTarget(Actor Target)`** on each mind's `AIComponent` (which is reachable
+  in Link 14 whenever the skag's `WillowMind` is still alive during Maya's respawn).
+- **Exact read behavior (`UAIComponent::ForceRemoveTarget(Actor Target)`, shared unchanged by `WillowAIComponent`):**
+  1. Calls `GetParentComponent()` (for an AI component owned by a child AI linked to a parent AI; `None` on standalone
+     `WillowMind` instances); if non-`None`, recurses `ForceRemoveTarget(Target)` on the parent component first.
+  2. Searches `this.Targets` (`ArrayProperty` of `GearboxFramework.MindTargetInfo`) in order for the first non-`None`
+     entry whose `MindTargetInfo.Target == Target` (`FindTargetInfo(Target, bRecurseParent = false)`).
+  3. **Exact no-op condition:** if `Target == None`, or `this.Targets` is empty, or no entry in `this.Targets` has
+     `MindTargetInfo.Target == Target` -> returns immediately with **zero writes**.
+  4. When a matching `MindTargetInfo` entry IS found:
+     - Invokes `OnTargetRemoved(Info)` (no-op on base `AIComponent`; on `WillowAIComponent`, transfers target/threat
+       state to a vehicle/driver/summon owner only when `Info` is a `WillowMindTargetInfo` whose target is a vehicle,
+       mounted occupant, or owned minion — exact no-op when the target is an unmounted `WillowPlayerPawn` with no
+       vehicle/owner transfer target);
+     - Removes `Info` from `this.Targets`;
+     - Returns `Info` to `GearboxGlobals.TheAIFactory`'s `MindTargetInfo` pool if `TheAIFactory` is present.
+- **`ParityMode::Off` contract (`GearboxFramework.AIComponent.ForceRemoveTarget`):**
+  - Validate `this` is resident. If `Target == None`, return `Ok(Value::None)` immediately.
+  - Check `this.Targets` (requiring resident `MindTargetInfo` entries):
+    - If `this.Targets` is empty or contains no entry with `MindTargetInfo.Target == Target`: exact no-op returning
+      `Ok(Value::None)` with zero writes.
+    - If a matching entry exists and `this` is a standalone AI component (no parent AI component) whose removed target
+      is an unmounted `WillowPlayerPawn` (no vehicle/summon owner transfer) and `TheAIFactory` is absent: remove the
+      matching entry from `this.Targets` and return `Ok(Value::None)` (otherwise refuse with typed `NotRead` for parent
+      component delegation, vehicle/minion threat transfer, or `TheAIFactory` pooling).
+
+---
+
+## 4. Synthetic test plan for the implementer (AGENTS.md rule 9)
 
 All tests use invented synthetic classes and objects, zero game payloads:
 
@@ -150,10 +225,18 @@ All tests use invented synthetic classes and objects, zero game payloads:
    - Dead pawn (`bIsDead == true` or `bDeleteMe == true`), or `BodyClass == None`, or `Controller == None`, or
      `MyWillowMind == None`, or `MyWillowMind.SpecialMoveComponent == None` -> exact no-op returning `Ok(Value::None)`.
    - Live pawn with all five present -> refuses with typed `NotRead` and zero writes.
+3. **`PlayerSkillTree.GetActionSkill()` on uninitialized tree:**
+   - Resident `PlayerSkillTree` never registered in `ow_skills::tree::Trees` (`bInitialized == false`, empty `Skills`)
+     -> returns `Ok(Value::Object(None))` with zero writes and zero loads.
+   - Initialized `PlayerSkillTree` -> keeps returning its configured action `SkillDefinition`.
+4. **`AIComponent.ForceRemoveTarget(Actor)`:**
+   - `Target == None` or empty `Targets` or `Targets` containing only other actors -> exact no-op.
+   - `Targets` containing a `MindTargetInfo` whose `Target` matches an unmounted `WillowPlayerPawn` (no parent AI, no
+     `TheAIFactory`) -> removes that entry from `Targets`.
 
 ---
 
-## 4. Real-game `bl-sdk` live-check plan (not run yet)
+## 5. Real-game `bl-sdk` live-check plan (not run yet)
 
 Follow `docs/verification/REALGAME_GROUND_TRUTH.md` (back up saves first, restore byte-identical saves/config/SDK
 settings afterwards, run only in an explicit maintainer-approved real-game session):
@@ -164,3 +247,6 @@ settings afterwards, run only in an explicit maintainer-approved real-game sessi
    elapsed interval is at least `DamageLocationTime`.
 2. Kill a baby skag (`WillowAIPawn`) with lethal bullet damage and confirm `WillowAIPawn.TakeDamage` finishes cleanly
    after `AddHitLocation` -> `CheckInjured` without triggering `PlayHardFlinch` or `NotifyAttackedBy`.
+3. Call `GetActionSkill()` on a newly constructed, uninitialized `PlayerSkillTree` and confirm it returns `None`; during
+   Maya's FFYL bleed-out respawn with a live skag nearby, confirm `ClearEnemyTargetQueues` -> `ForceRemoveTarget(Maya)`
+   removes Maya from the skag's `AIComponent.Targets`.

@@ -61,16 +61,19 @@ A lane adds its row directly under the next line, above the newest row, in the f
 Update this file in the commit that changes a number. Paste real output in reports; do not copy these numbers.
 
 **ANALYST-ADD-HIT-LOCATION (2026-12-05, pc-hummer, docs only, on docs/native-add-hit-location from main ef0b55b3):**
-AI-assisted (Antigravity). NATIVE_ADD_HIT_LOCATION.md resolves the last unbound native on Link 3 (`kill_enemy`) at the
-tail of `WillowAIPawn.TakeDamage`: `WillowAIPawn.AddHitLocation(vector)` walks `BodyClass` along `AnimationParentBody`
-unconditionally to the root `BodyClassDefinition` (shared with `GetHitLocationBody`), checks `WorldInfo` and
-`bShowDamageLocations`, and when `WorldInfo.TimeSeconds - DamageLocationInfo.Time >= DamageLocationTime` writes
-`DamageLocationInfo.Location = HitLocation - Location`, `bNetDirty = true`, and `DamageLocationInfo.Time = TimeSeconds`
-(pure reflected state). Also audits the remaining `WillowAIPawn.TakeDamage` tail (`GetHitRegionForTakenDamage` and
-`CheckInjured` already bound; `MyWillowMind.NotifyAttackedBy` skipped when `MyWillowMind` is destroyed) and documents
-`WillowAIPawn.PlayHardFlinch`'s early-exit gates (`BodyClass == None`, `Controller == None`, `MyWillowMind == None`,
-`MyWillowMind.SpecialMoveComponent == None`, or `IsDead()` -> exact no-op). Zero Hub rulings needed. No code changed, so
-no measured number moved. UNVERIFIED in game. Placeholder decision `2026-12-05-NNN-native-add-hit-location.md`.
+AI-assisted (Antigravity). NATIVE_ADD_HIT_LOCATION.md resolves the final tails for Links 3/5 and Link 14: (1)
+`WillowAIPawn.AddHitLocation(vector)` walks `BodyClass` along `AnimationParentBody` unconditionally to the root
+`BodyClassDefinition` (shared with `GetHitLocationBody`), checks `WorldInfo` and `bShowDamageLocations`, and when
+`WorldInfo.TimeSeconds - DamageLocationInfo.Time >= DamageLocationTime` writes
+`DamageLocationInfo.Location = HitLocation - Location`, `bNetDirty = true`, and `DamageLocationInfo.Time = TimeSeconds`;
+(2) audits the remaining `WillowAIPawn.TakeDamage` tail and documents `WillowAIPawn.PlayHardFlinch`'s early-exit gates
+(`BodyClass == None`, `Controller == None`, `MyWillowMind == None`, `MyWillowMind.SpecialMoveComponent == None`, or
+`IsDead()` -> exact no-op); (3) confirms `PlayerSkillTree.GetActionSkill()` bounds-checks
+`FirstSkillTypeIndex[SKILL_TYPE_Action (1)]` against `Skills` and returns `None` write-free on any uninitialized tree
+(empty `Skills`); and (4) audits the remaining Link 14 respawn tail (`WillowPlayerPawn.ResurrectAtLocation` ->
+`WillowPawn.ClearEnemyTargetQueues` -> `AIComponent.ForceRemoveTarget`: exact no-op when `Target == None` or absent from
+`Targets`, else `OnTargetRemoved` + `Targets` removal). Zero Hub rulings needed. No code changed, so no measured number
+moved. UNVERIFIED in game. Placeholder decision `2026-12-05-NNN-native-add-hit-location.md`.
 
 **ANALYST-ACTOR-DESTROY-ENGINE-NOTIFICATION (2026-12-05, pc-hummer, docs only, on
 docs/native-actor-destroy-engine-notification from main 0e7f48d1):** AI-assisted (Antigravity / Gemini 4 Neon).
