@@ -62,17 +62,19 @@ Update this file in the commit that changes a number. Paste real output in repor
 
 **ANALYST-L3-L5-TAIL-NATIVES (2026-12-05, pc-hummer, docs only, on docs/native-l3-l5-tail-natives from main
 ef0b55b3e):** AI-assisted (Antigravity / Gemini 4 Neon). [NATIVE_L3_L5_TAIL.md](NATIVE_L3_L5_TAIL.md) (with cross-note
-in [NATIVE_SKILLS.md](NATIVE_SKILLS.md) §3) supplies clean-room evidence for future Off implementations of:
-(1) `CombatMusicManager.EnemyTargetChanged(WillowMind, optional bool)` (L3 `WillowMind.PawnDied` blocker — pure
-reflected `TargetedPlayerStates` and `ModifyThreat(-InitialThreat)` bookkeeping with zero audio calls, requiring no
-headless stand-in); (2) `PlayerSkillTree.AllSkillsOfType`, `AllSkills`, and `HasTrainedASkillOfType` on a freshly
-allocated uninitialized `PlayerSkillTree` (L13 `go_down` final `NotRead` — empty `Skills` yields 0 iterations + `None`
-output / `false` across all `ESkillType` values including `Proficiency`); and (3) all 15 remaining unread L3/L5 death
-and ragdoll tail natives (`WillowRadarManager.RemoveDynamicIcon`, `HitRegionHelper.GetHitRegionFromBoneName`,
+in [NATIVE_SKILLS.md](NATIVE_SKILLS.md) §3) supplies clean-room evidence for future Off implementations of the next
+stops identified by static analysis and exploratory probes beyond `ef0b55b3e`'s `Actor.Destroy` (L3) /
+`SpecialMoveComponent.Play` (L13) stops: (1) `CombatMusicManager.EnemyTargetChanged(WillowMind, optional bool)`
+(`WillowMind.PawnDied` — pure reflected `TargetedPlayerStates` and `ModifyThreat(-InitialThreat)` bookkeeping with
+zero audio calls, requiring no headless stand-in); (2) `PlayerSkillTree.AllSkillsOfType`, `AllSkills`, and
+`HasTrainedASkillOfType` on a freshly allocated uninitialized `PlayerSkillTree` (empty `Skills` yields 0 iterations +
+`None` output / `false` across all `ESkillType` values including `Proficiency`, with `FirstSkillTypeIndex` scoped only
+to `AllSkillsOfType` and `HasTrainedASkillOfType`); and (3) remaining L3/L5 death and ragdoll tail natives
+(`WillowRadarManager.RemoveDynamicIcon`, `HitRegionHelper.GetHitRegionFromBoneName`,
 `WillowObstacleUtility.UnRegisterObstacle`, `WillowDamageTypeDefinition` momentum getters,
-`WillowAIPawn.SetVehicleRBActorEnabled`, `PrimitiveComponent`/`SkeletalMeshComponent.AddImpulse`, `WillowPawn.Uncharm`,
-`WillowAIDefinition.OnRevivedPlayerMaster`, `AIDefinition.OnKilledPawn`, `GearboxEngineGlobals`/`WillowGlobals`
-`NotifyActorDied`, `SeqAct_Latent.AbortFor`, `Actor.SetNetUpdateTime`, and
+`WillowAIPawn.SetVehicleRBActorEnabled` replacing its `death.rs` no-op, `PrimitiveComponent`/`SkeletalMeshComponent.AddImpulse`,
+`WillowPawn.Uncharm`, `WillowAIDefinition.OnRevivedPlayerMaster`, `AIDefinition.OnKilledPawn`,
+`GearboxEngineGlobals`/`WillowGlobals.NotifyActorDied`, `SeqAct_Latent.AbortFor`, `Actor.SetNetUpdateTime`, and
 `WillowPlayerController.GetWillowPlayerPawn`), plus a full audit of the L5 `DropLootOnDeath` -> `WillowPickup` chain.
 No code changed, so no measured number moved. UNVERIFIED in game. Decision `2026-12-05-13`.
 

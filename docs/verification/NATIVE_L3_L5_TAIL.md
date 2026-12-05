@@ -25,88 +25,100 @@ metadata is additionally tagged `UNVERIFIED (fitted)`.
 
 ## 1. End-to-End L3 (`kill_enemy`) and L5 (`loot_drop_on_kill`) Script Tail Audit
 
-Following `Actor.Destroy` clearing on L3 (`#826` + `#880` / `#882`), we traced the entire remaining UnrealScript tail
-across `WillowAIPawn.Died` -> `WillowPawn.Died` -> `WillowPawn.DropLootOnDeath` -> `GearboxPawn.Died` -> `Pawn.Died` ->
-`WillowGameInfo.Killed` -> `GameInfo.Killed` -> `WillowAIPawn.PlayDying` -> `WillowPawn.PlayDying` ->
-`WillowPawn.Dying.BeginState` -> `WillowMind.PawnDied` -> `GearboxMind.PawnDied` -> `Controller.PawnDied` ->
-`WillowMind.Destroyed` -> `WillowInventory.DropFrom` -> `WillowInventory.CreatePickup` -> `WillowPickup` (`PostBeginPlay`,
-`InventoryAssociated`, `InitializePickupForRBPhysics`, `InitializeDropLifespan`, `SetPickupability`,
-`SetInteractParticles`).
+To prepare for what follows `origin/main` (`ef0b55b3e`), where L3 still stops earlier at `Actor.Destroy` (and where
+L13's `AllSkillsOfType` stop was identified in exploratory probes / static analysis beyond `ef0b55b3e`), we traced the
+entire remaining UnrealScript tail across `WillowAIPawn.Died` -> `WillowPawn.Died` -> `WillowPawn.DropLootOnDeath` ->
+`GearboxPawn.Died` -> `Pawn.Died` -> `WillowGameInfo.Killed` -> `GameInfo.Killed` -> `WillowAIPawn.PlayDying` ->
+`WillowPawn.PlayDying` -> `WillowPawn.Dying.BeginState` -> `WillowMind.PawnDied` -> `GearboxMind.PawnDied` ->
+`Controller.PawnDied` -> `WillowMind.Destroyed` -> `WillowInventory.DropFrom` -> `WillowInventory.CreatePickup` ->
+`WillowPickup` (`PostBeginPlay`, `InventoryAssociated`, `InitializePickupForRBPhysics`, `InitializeDropLifespan`,
+`SetPickupability`, `SetInteractParticles`).
 
 ### Summary Matrix
 
 | Area / Native | Status on `origin/main` (`ef0b55b3e`) | Documentation Source |
 |---|---|---|
-| **`CombatMusicManager.EnemyTargetChanged`** | **Unbound (active L3 stop in `WillowMind.PawnDied`)** | **Section 2 below** (pure reflected state; zero audio calls) |
-| **`PlayerSkillTree.AllSkillsOfType`, `AllSkills`, `HasTrainedASkillOfType`** (uninitialized tree) | **Refuses with `NotRead` on L13 `go_down`** | **Section 3 below** + cross-note in `NATIVE_SKILLS.md` |
-| `WillowRadarManager.RemoveDynamicIcon`, `HitRegionHelper.GetHitRegionFromBoneName`, `WillowObstacleUtility.UnRegisterObstacle`, `WillowDamageTypeDefinition` momentum getters, `WillowAIPawn.SetVehicleRBActorEnabled`, `PrimitiveComponent`/`SkeletalMeshComponent.AddImpulse`, `WillowPawn.Uncharm`, `WillowAIDefinition.OnRevivedPlayerMaster`, `AIDefinition.OnKilledPawn`, `GearboxEngineGlobals`/`WillowGlobals.NotifyActorDied`, `SeqAct_Latent.AbortFor`, `Actor.SetNetUpdateTime`, `WillowPlayerController.GetWillowPlayerPawn` | Unbound / unread on `origin/main` | **Section 4 below** |
-| `PrimitiveComponent.SetRBChannel`, `SetBlockRigidBody`, `SetTraceBlocking`, `SetActorCollision`, `SetRBCollidesWithChannel` | Documented (not yet wired for L3 `PlayDying` / `Dying.BeginState`) | `NATIVE_LINK1_TAIL_SETTERS.md` §§2.D–2.G, `NATIVE_L14_BLEED_OUT_RESPAWN.md` §3.3 |
-| `BalanceModifierDefinition.GetAmmoDropsPerPlayerMultiplier`, `WillowPickup.InitializePickupForRBPhysics` / `InitializeRBPhysics`, `WillowWeapon.OnUnequip`, `FindBestHolsteredWeapon` / `ReplaceHolsteredWeapon`, `MissionTracker.RegisterMissionDirector` | Documented (awaiting wiring where reached on L5) | `NATIVE_LOOT.md`, `NATIVE_PICKUP_RB_MINIMAL.md`, `NATIVE_L5_LOOT_TOSS_AND_PICKUP_SPAWN.md`, `NATIVE_INVENTORY_EQUIP*`, `NATIVE_USE_INTERACTION.md` |
-| `Actor.SpawnForMap`, `DetachComponent`, `DetachFromAny`, `GetSocketWorldLocationAndRotation`, `SetCylinderSize`, `NotifyWeaponBoneControl`, `RecentDropList.Add`/`Contains`, `WillowInventory.GetUniqueID`, `IsCharmed`, `IsChampion`, `PlayTechDeath`, `ActivateEventRule`, `AIComponent.SetTarget`, `ClearState`, `GetTechDeathIndexForDamageType`, `ResetAI`, `ClearDenStats` | Bound on `origin/main` (`l5_pickup_spawn.rs`, `l3_death_tail.rs`, `reset_ai.rs`) | Existing records |
+| **`CombatMusicManager.EnemyTargetChanged`** | **Unbound** (next L3 stop identified by static analysis / exploratory probes in `WillowMind.PawnDied` beyond `ef0b55b3e`'s `Actor.Destroy` stop) | **Section 2 below** (pure reflected state; zero audio calls) |
+| **`PlayerSkillTree.AllSkillsOfType`, `AllSkills`, `HasTrainedASkillOfType`** (uninitialized tree) | **Refuses with `NotRead` on uninitialized tree** (next L13 `go_down` stop identified by static analysis / exploratory probes beyond `ef0b55b3e`) | **Section 3 below** + cross-note in `NATIVE_SKILLS.md` |
+| `WillowRadarManager.RemoveDynamicIcon`, `HitRegionHelper.GetHitRegionFromBoneName`, `WillowObstacleUtility.UnRegisterObstacle`, `WillowDamageTypeDefinition` momentum getters, `PrimitiveComponent`/`SkeletalMeshComponent.AddImpulse`, `WillowPawn.Uncharm`, `WillowAIDefinition.OnRevivedPlayerMaster`, `AIDefinition.OnKilledPawn`, `GearboxEngineGlobals`/`WillowGlobals.NotifyActorDied`, `SeqAct_Latent.AbortFor`, `Actor.SetNetUpdateTime`, `WillowPlayerController.GetWillowPlayerPawn` | **Unbound / unread** on `origin/main` | **Section 4 below** |
+| `WillowAIPawn.SetVehicleRBActorEnabled` | **Registered presentation no-op** (`crates/ow-combat/src/death.rs` `PRESENTATION_NO_OPS`); replace with Off rule | **Section 4.5 below** |
+| `PrimitiveComponent.SetRBChannel`, `SetBlockRigidBody`, `SetTraceBlocking`, `SetActorCollision`; `PrimitiveComponent.SetRBCollidesWithChannel` | **Off rules already registered** in `crates/ow-world/src/world/collision_setters.rs` (`death.rs` skips its `SetRBChannel` no-op in Off; verify harness registration on L3); `SetRBCollidesWithChannel` has a **registered presentation no-op** in `death.rs` | `NATIVE_LINK1_TAIL_SETTERS.md` §§2.D–2.G |
+| `WillowPickup.InitializePickupForRBPhysics`, `WillowPickup.InitializeRBPhysics` | **Already registered** on `origin/main` (`ow-inventory/src/attach_mesh.rs` and `ow-combat/src/l5_pickup_spawn.rs`; verify harness registration / R3 setting where L5 exercises them) | `NATIVE_PICKUP_RB_MINIMAL.md`, `NATIVE_L5_LOOT_TOSS_AND_PICKUP_SPAWN.md` §4.8 |
+| `BalanceModifierDefinition.GetAmmoDropsPerPlayerMultiplier`, `WillowWeapon.OnUnequip`, `FindBestHolsteredWeapon` / `ReplaceHolsteredWeapon`, `MissionTracker.RegisterMissionDirector`, `WillowItem.OnPickupAssociated` | **Documented** (awaiting wiring only if reached on L5; `ow-combat/src/loot.rs` already covers playthroughs 1–2 for `GetAmmoDropsPerPlayerMultiplier`) | `NATIVE_LOOT.md`, `NATIVE_INVENTORY_EQUIP*`, `NATIVE_USE_INTERACTION.md` |
+| `Actor.SpawnForMap`, `DetachComponent`, `DetachFromAny`, `GetSocketWorldLocationAndRotation`, `SetCylinderSize`, `NotifyWeaponBoneControl`, `RecentDropList.Add`/`Contains`, `WillowInventory.GetUniqueID`, `IsCharmed`, `IsChampion`, `PlayTechDeath`, `ActivateEventRule`, `AIComponent.SetTarget`, `ClearState`, `GetTechDeathIndexForDamageType`, `ResetAI`, `ClearDenStats` | **Already bound** on `origin/main` (`l5_pickup_spawn.rs`, `l3_death_tail.rs`, `reset_ai.rs`) | Existing records |
 
 ---
 
-## 2. `WillowGame.CombatMusicManager.EnemyTargetChanged(WillowMind Enemy, optional bool bForceRemove)` (L3 Unblocker)
+## 2. `WillowGame.CombatMusicManager.EnemyTargetChanged(WillowMind Enemy, optional bool bForceRemove)` (L3 Tail Unblocker)
 
 - **Signature:** `native function EnemyTargetChanged(WillowMind Enemy, optional bool bForceRemove)` (`bForceRemove`
   defaults to `false`).
 - **L3 caller:** `WillowMind.PawnDied` calls `WillowGameInfo.GetCombatMusicManager().EnemyTargetChanged(Self)` with
   `bForceRemove` omitted (`false`), immediately after `AIComponent.SetTarget(None)`.
 - **Native behavior (`UNVERIFIED`):** Pure reflected threat-tracker bookkeeping; **makes no Wwise or audio calls**.
-  1. Checks `CombatMusicManager.CombatMusicParams`. If `None`, returns immediately with no side effects.
-  2. Checks `Enemy`. If `None`, returns immediately with no side effects.
-  3. Walks `CombatMusicManager.TargetedPlayerStates` from the first entry onward:
-     - Whenever an entry's `Enemy` reference is `None`, removes that stale entry from `TargetedPlayerStates` in place
-       and continues at the same position.
-     - When an entry's `Enemy` matches the `Enemy` argument:
-       1. Clears the entry's `Player` reference to `None`.
-       2. Writes the entry's `StoppedTargetingPlayerTime` to `WorldInfo.TimeSeconds`.
-       3. Checks whether the entry should be retained for timeout decay rather than immediately removed: retention
-          occurs only when `bForceRemove` is `false`, `Enemy` is **not** in UnrealScript state `'Dead'`, and either
-          `Enemy.AIComponent` is `None` or `Enemy.AIComponent.CurrentTarget` is non-`None`. If retained, returns
-          immediately (leaving the updated entry in `TargetedPlayerStates`).
-       4. Otherwise (either `bForceRemove` is `true`, `Enemy` is in state `'Dead'`, or `Enemy.AIComponent` is
-          non-`None` with `CurrentTarget == None` — which holds on `WillowMind.PawnDied` right after `SetTarget(None)`):
-          - Runs the manager's threat-adjustment routine with delta equal to `-entry.InitialThreat` (details below).
-          - Removes the entry from `TargetedPlayerStates` and returns.
-     - If no entry matches `Enemy`, returns after pruning any `None`-`Enemy` entries encountered.
-- **Internal threat-adjustment routine (`ModifyThreat`, called with negative `-InitialThreat` here, `UNVERIFIED`):**
-  1. Reads `WorldInfo.TimeSeconds` and the current `CombatMusicManager.CurrentThreatValue`.
-  2. If `CurrentThreatValue` is `0.0` and the delta is strictly positive, writes `TimeOfNewCombatAction` to
-     `WorldInfo.TimeSeconds`.
-  3. If `(delta < 0.0 || bCombatMusicManagerEnabled)` and `(TimeSeconds - LastTimeMusicTimedOut) >
-     MaxDurationOfThisMoratorium` (strictly greater than):
-     - Computes the candidate threat as `min(CurrentThreatValue + delta, CombatMusicParams.HighestThreatAllowed)`.
-     - If `TargetedPlayerStates` is currently non-empty (note: during `EnemyTargetChanged`, the matching entry is
-       removed **after** this call, so `TargetedPlayerStates` is still non-empty here), clamps the candidate threat up
-       to at least `CombatMusicParams.RequiredThreatValueIfTargeted`.
-     - Writes `CurrentThreatValue` to the clamped value.
-  4. If `CurrentThreatValue <= 0.0`, clamps `CurrentThreatValue` to `0.0` and clears `TimeOfNewCombatAction` to `0.0`.
-  5. If `CurrentThreatValue` strictly increased above its value at entry, adds that increase to `UpdateThreatDelta`.
+  - **No-op boundary:** When `CombatMusicManager.CombatMusicParams` is `None` or the `Enemy` argument is `None`, the
+    call has no side effects.
+  - **Stale-entry pruning boundary:** The manager searches `CombatMusicManager.TargetedPlayerStates` from the front for
+    the first entry whose `Enemy` equals the argument. Any entry with `Enemy == None` encountered *before* that first
+    match (or across the entire array if no entry matches) is removed from `TargetedPlayerStates`, preserving the order
+    of remaining entries. Entries appearing *after* the first match (including any `None`-`Enemy` entries or duplicate
+    matches) are left untouched.
+  - **State update on a match:** On the first matching entry, the entry's `Player` reference is cleared to `None` and
+    its `StoppedTargetingPlayerTime` is updated to `WorldInfo.TimeSeconds`.
+  - **Retention versus removal:** The matched entry stays in `TargetedPlayerStates` with no threat adjustment when
+    `bForceRemove` is `false`, `Enemy` is not in UnrealScript state `'Dead'`, and either `Enemy.AIComponent` is `None`
+    or `Enemy.AIComponent.CurrentTarget` is non-`None`. Under all other conditions (`bForceRemove` is `true`, `Enemy` is
+    in state `'Dead'`, or `Enemy.AIComponent` is non-`None` with `CurrentTarget == None` — as in `WillowMind.PawnDied`
+    right after `SetTarget(None)`), the manager applies the threat adjustment below with delta `-entry.InitialThreat`
+    and then removes the matched entry from `TargetedPlayerStates`.
+- **Threat-adjustment formula (`ModifyThreat`, applied with delta `-InitialThreat` prior to removing the matched entry,
+  `UNVERIFIED`):**
+  - **New combat action timestamp:** A strictly positive delta applied while `CurrentThreatValue == 0.0` sets
+    `TimeOfNewCombatAction` to `WorldInfo.TimeSeconds` (negative deltas do not trigger this).
+  - **Moratorium and enable gate:** `CurrentThreatValue` is modified only when `(delta < 0.0 || bCombatMusicManagerEnabled)`
+    and `(WorldInfo.TimeSeconds - LastTimeMusicTimedOut) > MaxDurationOfThisMoratorium` (strictly greater than).
+  - **Clamping rule (before entry removal):** When modified, the candidate value
+    `min(CurrentThreatValue + delta, CombatMusicParams.HighestThreatAllowed)` is clamped upward to at least
+    `CombatMusicParams.RequiredThreatValueIfTargeted` whenever `TargetedPlayerStates` is non-empty. Because
+    `EnemyTargetChanged` runs this adjustment *before* removing the matched entry, `TargetedPlayerStates` is still
+    non-empty during the clamp, so the floor applies even when the removed entry is the last one in the array.
+  - **Zero-floor and delta bookkeeping:** Regardless of the moratorium gate, whenever `CurrentThreatValue <= 0.0` after
+    the adjustment, `CurrentThreatValue` is clamped to `0.0` and `TimeOfNewCombatAction` is cleared to `0.0`. Whenever
+    the final `CurrentThreatValue` is strictly greater than its value at entry, the net increase is added to
+    `UpdateThreatDelta`.
 - **Off contract (no headless stand-in or `ThreatModelNoOp` required; `ParityMode::Reference` unchanged):**
-  - Require resident `CombatMusicManager` receiver; validate `CombatMusicParams`, `TargetedPlayerStates` (and its
-    `TargetedPlayerState` struct fields `Enemy`, `Player`, `InitialThreat`, `StoppedTargetingPlayerTime`), and the
-    argument types (`Enemy` object or `None`, optional `bForceRemove` bool defaulting to `false`).
+  - Require a resident `CombatMusicManager` receiver; validate its declared `CombatMusicParams` and
+    `TargetedPlayerStates` fields (and `TargetedPlayerState` struct fields `Enemy`, `Player`, `InitialThreat`,
+    `StoppedTargetingPlayerTime`), and validate the argument types (`Enemy` object or `None`, optional `bForceRemove`
+    bool defaulting to `false`).
   - If `CombatMusicParams` is `None` or `Enemy` is `None`, return cleanly with zero writes.
-  - Require resident `CombatMusicParams` (when threat adjustment is reached, validating `HighestThreatAllowed` and
-    `RequiredThreatValueIfTargeted`), resident `WorldInfo` (when a matching entry is found, for `TimeSeconds`), and
-    resident `Enemy` and `Enemy.AIComponent` (when a matching entry is found and `!bForceRemove`).
-  - Note: when `TargetedPlayerStates` is empty (the common L3 case after `PlayerDamagedByEnemy` ran under
-    `ThreatModelNoOp`), `EnemyTargetChanged` validates the receiver and `CombatMusicParams` and returns cleanly with
-    zero writes.
-  - When `TargetedPlayerStates` is non-empty, compute the full post-call `TargetedPlayerStates` array and threat scalar
-    updates (`CurrentThreatValue`, `TimeOfNewCombatAction`, `UpdateThreatDelta`) during preflight, dry-run every write
-    with `check_write_in`, and commit atomically.
+  - **Residency checks are strictly conditional on actual dereferences** (never refuse with `NotRead` for an unloaded
+    object whose fields the taken path never reads):
+    - When `TargetedPlayerStates` is empty (or contains no match for `Enemy`), `WorldInfo`, `CombatMusicParams`,
+      `Enemy`, and `Enemy.AIComponent` are never dereferenced — an unloaded reference on those paths must not trigger
+      `NotRead` (only stale `Enemy == None` entries, if any, are pruned).
+    - `WorldInfo` (for `TimeSeconds`) is required resident only when a matching entry is found.
+    - `Enemy` is required resident only when a matching entry is found and `bForceRemove` is `false` (to check state
+      `'Dead'` and read `Enemy.AIComponent`).
+    - `Enemy.AIComponent` is required resident only when a matching entry is found, `bForceRemove` is `false`, `Enemy`
+      is not in `'Dead'`, **and** `Enemy.AIComponent` is non-`None`. When `Enemy.AIComponent` is `None`, the native rule
+      retains the matched entry without refusing.
+    - `CombatMusicParams` (for `HighestThreatAllowed` and `RequiredThreatValueIfTargeted`) is required resident only
+      when a matched entry is being removed and the moratorium/enable gate allows updating `CurrentThreatValue`.
+  - When mutations occur, compute the full post-call `TargetedPlayerStates` array and threat scalar updates
+    (`CurrentThreatValue`, `TimeOfNewCombatAction`, `UpdateThreatDelta`) during preflight, dry-run every write with
+    `check_write_in`, and commit atomically.
 
 ---
 
-## 3. `WillowGame.PlayerSkillTree.AllSkillsOfType`, `AllSkills`, and `HasTrainedASkillOfType` on an Uninitialized Tree (L13 `go_down` Unblocker)
+## 3. `WillowGame.PlayerSkillTree.AllSkillsOfType`, `AllSkills`, and `HasTrainedASkillOfType` on an Uninitialized Tree (L13 `go_down` Tail)
 
-- **Why L13 stopped:** `WillowPlayerController.InitPlayerSkillTree()` allocates a `PlayerSkillTree` object (with
-  `bInitialized == false`, empty `Skills` array, and default zeroed `FirstSkillTypeIndex[5]`) and queues an async
-  `SkillTreeDefinitionLoaded` request. In `combat-run`, before that async callback runs, L13 (`go_down`) reaches
-  `PlayerSkillTree.AllSkillsOfType(SkillType, OutSkill)`, where the port previously refused with `NotRead` on an
-  uninitialized tree.
+- **Why this stop was audited:** `WillowPlayerController.InitPlayerSkillTree()` allocates a `PlayerSkillTree` object
+  (with `bInitialized == false`, empty `Skills` array, and default zeroed `FirstSkillTypeIndex[5]`) and queues an async
+  `SkillTreeDefinitionLoaded` request. Static analysis and exploratory probes beyond `origin/main` (`ef0b55b3e`) showed
+  that when `SpecialMoveComponent.Play` clears before that async callback runs, L13 (`go_down`) reaches
+  `PlayerSkillTree.AllSkillsOfType(SkillType, OutSkill)`, where the port refuses with `NotRead` on an uninitialized
+  tree.
 - **Native behavior (`UNVERIFIED`, confirmed across all three natives):**
   1. **`PlayerSkillTree.AllSkillsOfType(ESkillType SkillType, out SkillDefinition OutSkill)`** (native iterator):
      - Does **not** check `bInitialized` and does **not** assert or error when uninitialized.
@@ -122,8 +134,10 @@ across `WillowAIPawn.Died` -> `WillowPawn.Died` -> `WillowPawn.DropLootOnDeath` 
      - On an initialized tree (non-empty `Skills`), it walks the per-type linked index chain stored in each
        `PlayerSkillTreeSkillData` entry until the next index is out of bounds (`< 0` or `>= Skills.Num()`), yielding
        each entry's `SkillDefinition` and writing `None` on termination.
-  2. **`PlayerSkillTree.AllSkills(out SkillDefinition OutSkill)`** (native iterator):
-     - Iterates `PlayerSkillTree.Skills` sequentially from index `0` while index is strictly less than `Skills.Num()`,
+  2. **`PlayerSkillTree.AllSkills(out SkillDefinition OutSkill)`** (native iterator; takes only `OutSkill`, no
+     `SkillType` parameter):
+     - Does **not** read `FirstSkillTypeIndex` and does **not** check `bInitialized`.
+     - Iterates `PlayerSkillTree.Skills` sequentially from slot `0` while the index is strictly less than `Skills.Num()`,
        stopping early if an entry's `SkillDefinition` is `None`.
      - On a freshly allocated, uninitialized `PlayerSkillTree` (`Skills.Num() == 0`), immediately writes `None` to
        `OutSkill` and exits with **zero loop iterations**.
@@ -133,8 +147,11 @@ across `WillowAIPawn.Died` -> `WillowPawn.Died` -> `WillowPawn.DropLootOnDeath` 
      - On a freshly allocated, uninitialized `PlayerSkillTree` (`Skills.Num() == 0`), immediately returns **`false`**
        for every `ESkillType` (including `Proficiency`) with zero writes.
 - **Off contract (`ParityMode::Reference` unchanged):**
-  - Require resident `PlayerSkillTree` receiver; validate `Skills` (array) and `FirstSkillTypeIndex` (fixed array of
-    ints; validate `SkillType` byte is within the array bounds, else `VmError::Script`).
+  - Require a resident `PlayerSkillTree` receiver and validate its declared `Skills` array.
+  - **`AllSkillsOfType` and `HasTrainedASkillOfType` only:** additionally validate `FirstSkillTypeIndex` (fixed array of
+    ints) and check that the `SkillType` byte argument is within `FirstSkillTypeIndex`'s bounds (else `VmError::Script`).
+  - **`AllSkills` only:** takes only `OutSkill` (no `SkillType` parameter) and must **not** require or validate
+    `FirstSkillTypeIndex`.
   - For `AllSkillsOfType` and `AllSkills`: preflight `check_out` on `OutSkill` before executing. When `Skills` is empty
     (including when `bInitialized == false`), write `None` to `OutSkill` and execute zero loop iterations (no refusal).
   - For `HasTrainedASkillOfType`: when `Skills` is empty (including when `bInitialized == false`), return `false` with
@@ -198,6 +215,9 @@ all writes via `check_write_in` before committing. `ParityMode::Reference` stays
 
 ### 4.5 `WillowGame.WillowAIPawn.SetVehicleRBActorEnabled(bool NewValue)`
 - **Signature:** `native function SetVehicleRBActorEnabled(bool NewValue)`.
+- **Status on `origin/main` (`ef0b55b3e`):** Already registered as a blanket presentation no-op in
+  `crates/ow-combat/src/death.rs` (`PRESENTATION_NO_OPS`); the Off rule below replaces that no-op in `ParityMode::Off`
+  while leaving `ParityMode::Reference` unchanged.
 - **L3 caller:** `WillowAIPawn.PlayDying` calls `SetVehicleRBActorEnabled(false)` as its very first statement.
 - **Native behavior (`UNVERIFIED`):**
   - When `NewValue` is `false`: checks `WillowAIPawn.PhysicsVehicleCollisionBody` (`UNVERIFIED (fitted)` across a
@@ -319,13 +339,15 @@ Auditing the full L5 chain (`WillowPawn.DropLootOnDeath` -> `ItemPool.SpawnBalan
    `GetItemTossVelocity`, `GetUniqueID`, `RecentDropList.Add`/`Contains`, `Actor.SpawnForMap`,
    `GetSocketWorldLocationAndRotation`, `SetCylinderSize`, `DetachComponent`, `DetachFromAny`,
    `NotifyWeaponBoneControl`, `WillowWeapon.PreRemoveNotify`, `SetViewDistanceScaleWeaponZoomFactor`,
+   `WillowPickup.InitializePickupForRBPhysics` (`ow-inventory/src/attach_mesh.rs`),
+   `WillowPickup.InitializeRBPhysics` (`ow-combat/src/l5_pickup_spawn.rs`, honoring Hub ruling R3 in `2026-12-04-32`),
    `WillowPickup.DestroyPickupParticles`, `WillowGlobals.AddPickup`, `LocalPlayerControllers`, `GetGlobalsDefinition`,
-   `GetDropLifeSpanType`, `GetInventoryDefinition`, `SpawnPickupParticles`, `SetLightEnvironment`.
+   `GetDropLifeSpanType`, `GetInventoryDefinition`, `SpawnPickupParticles`, `SetLightEnvironment`. (For the two pickup
+   rigid-body entry points, only harness registration / R3 configuration needs checking where L5 exercises them.)
 2. **Documented and awaiting wiring only if reached on L5:**
-   - `BalanceModifierDefinition.GetAmmoDropsPerPlayerMultiplier` (`NATIVE_LOOT.md`, reached only when a pool's
-     `PoolProbability.InitializationDefinition` is named `'AmmoDrops_PerPlayer'`).
-   - `WillowPickup.InitializePickupForRBPhysics` / `InitializeRBPhysics` (`NATIVE_PICKUP_RB_MINIMAL.md` +
-     `NATIVE_L5_LOOT_TOSS_AND_PICKUP_SPAWN.md` §4.8, approved Hub ruling R3 in `2026-12-04-32`).
+   - `BalanceModifierDefinition.GetAmmoDropsPerPlayerMultiplier` (`NATIVE_LOOT.md`; `ow-combat/src/loot.rs` covers
+     playthroughs 1–2; reached only when a pool's `PoolProbability.InitializationDefinition` is named
+     `'AmmoDrops_PerPlayer'`).
    - `WillowWeapon.OnUnequip`, `FindBestHolsteredWeapon`, `ReplaceHolsteredWeapon` (`NATIVE_INVENTORY_EQUIP*`, reached
      only when dropping a weapon out of an active `WillowInventoryManager` slot).
    - `MissionTracker.RegisterMissionDirector` (`NATIVE_USE_INTERACTION.md`, reached only when a dropped pickup's
@@ -354,21 +376,32 @@ Auditing the full L5 chain (`WillowPawn.DropLootOnDeath` -> `ItemPool.SpawnBalan
 ### 7.1 Synthetic Test Plan (`AGENTS.md` rule 9)
 1. **`CombatMusicManager.EnemyTargetChanged`:**
    - `CombatMusicParams == None` or `Enemy == None` -> clean no-op with zero writes.
-   - Empty `TargetedPlayerStates` -> clean no-op with zero writes (the L3 `WillowMind.PawnDied` path).
-   - Stale `Enemy == None` entries in `TargetedPlayerStates` are pruned in place.
+   - Empty `TargetedPlayerStates` -> clean no-op with zero writes (the L3 `WillowMind.PawnDied` path), **including when
+     `CombatMusicParams` or `Enemy` is an unloaded reference** (no spurious `NotRead` on a path that never dereferences
+     them).
+   - Stale `Enemy == None` entries before the first match (or across the whole array on a miss) are pruned in place,
+     while `None`-`Enemy` entries *after* a match remain untouched.
+   - Matching entry with `bForceRemove == false`, `Enemy` not in `'Dead'`, and `Enemy.AIComponent == None`: clears
+     `Player`, writes `StoppedTargetingPlayerTime = TimeSeconds`, **retains** the entry cleanly (no refusal), and does
+     not change `CurrentThreatValue`.
    - Matching entry with `bForceRemove == false`, `Enemy` not in `'Dead'`, and `Enemy.AIComponent.CurrentTarget !=
-     None`: clears `Player`, writes `StoppedTargetingPlayerTime = TimeSeconds`, keeps the entry, and does not change
+     None`: clears `Player`, writes `StoppedTargetingPlayerTime = TimeSeconds`, retains the entry, and does not change
      `CurrentThreatValue`.
    - Matching entry with `Enemy.AIComponent.CurrentTarget == None` (or `bForceRemove == true`, or `Enemy` in `'Dead'`):
-     subtracts `InitialThreat` via `ModifyThreat` (respecting `LastTimeMusicTimedOut` / `MaxDurationOfThisMoratorium`,
-     `HighestThreatAllowed`, `RequiredThreatValueIfTargeted`, and clamping `<= 0.0` to `0.0` + clearing
-     `TimeOfNewCombatAction`), and removes the entry from `TargetedPlayerStates`.
-   - Unloaded receiver, `CombatMusicParams`, `Enemy`, or `AIComponent` -> `NotRead` with zero writes.
+     subtracts `InitialThreat` via `ModifyThreat` while `TargetedPlayerStates` is still non-empty (respecting
+     `LastTimeMusicTimedOut` / `MaxDurationOfThisMoratorium`, `HighestThreatAllowed`, `RequiredThreatValueIfTargeted`,
+     and clamping `<= 0.0` to `0.0` + clearing `TimeOfNewCombatAction`), and then removes the entry from
+     `TargetedPlayerStates`.
+   - Unloaded receiver (always), unloaded `WorldInfo` (on match), unloaded `Enemy` (on match with `!bForceRemove`),
+     unloaded non-`None` `Enemy.AIComponent` (on match with `!bForceRemove` and `!IsInState('Dead')`), or unloaded
+     `CombatMusicParams` (when threat adjustment modifies threat) -> `NotRead` with zero writes.
 2. **`PlayerSkillTree.AllSkillsOfType`, `AllSkills`, `HasTrainedASkillOfType`:**
    - Freshly allocated uninitialized `PlayerSkillTree` (`bInitialized == false`, `Skills` empty, `FirstSkillTypeIndex`
      zeroed): `AllSkillsOfType` executes 0 iterations and writes `None` to `OutSkill` for every `ESkillType` including
-     `Proficiency`; `AllSkills` executes 0 iterations and writes `None`; `HasTrainedASkillOfType` returns `false`.
-   - Out-of-bounds `SkillType` byte -> `VmError::Script` before writing `OutSkill`.
+     `Proficiency`; `AllSkills` executes 0 iterations and writes `None` (and succeeds even when `FirstSkillTypeIndex` is
+     omitted/absent on a synthetic tree); `HasTrainedASkillOfType` returns `false`.
+   - Out-of-bounds `SkillType` byte on `AllSkillsOfType` or `HasTrainedASkillOfType` -> `VmError::Script` before writing
+     `OutSkill`.
    - Unloaded `PlayerSkillTree` -> `NotRead` before writing `OutSkill`.
 3. **L3 tail bookkeeping natives:**
    - `WillowRadarManager.RemoveDynamicIcon`: clears matching `SourceObject` and `RemoteDynamicIcons[i].bActive` and sets
