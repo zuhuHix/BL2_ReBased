@@ -61,9 +61,9 @@ A lane adds its row directly under the next line, above the newest row, in the f
 Update this file in the commit that changes a number. Paste real output in reports; do not copy these numbers.
 
 **ANALYST-AI-FACTORY-RETURN-AIDEF (2026-12-05, pc-hummer, docs only, on docs/native-ai-factory-return-aidef from main
-36afe723):** AI-assisted (Antigravity). Addendum in NATIVE_AI_CLEAR_STATE.md section 1.6 records the analysis and
-proposed follow-up fix (no code landed on `main` and no measured gate result yet) for the pre-landing integration
-blocker observed when combining `#906` (`ClearState` `NodeList` guard) and `#909` (`adopt` `AIDef` preloading): (1)
+36afe723):** AI-assisted (Antigravity). Addendum in NATIVE_AI_CLEAR_STATE.md section 1.6 records the analysis for the
+pre-landing integration blocker observed when combining `#906` (`ClearState` `NodeList` guard) with an earlier revision
+of `#909` (before commit `4e12108`) that bound the shared cooked `AIDef` onto `AIComponent.AIDef`: (1)
 cooked `Ice_Dynamic.upk` census shows `AIDef_PrimalBeastAdult` carries 10 cooked `Action` templates (and 3 `Resource`
 entries) across 14 `NodeList` entries and `AIDef_PrimalBeastBaby` carries 5 cooked `Action` templates (0 `Resource`)
 across 7 entries; (2) in `Borderlands2.exe`, `AIFactoryBase.ReturnAIDef`, `AIDefinition.Reset`,
@@ -73,9 +73,9 @@ on `ActionSequence` and `Action_Patrol`), returning `ParentSequence`/`ChildSeque
 clearing flags/rule/factory pointers; (3) `Default__WillowAIComponent`, `WillowMind.Possess` /
 `InitializeCharacterClass`, and `WillowAIPawn.PostSpawn` all leave `AIComponent.AIDef == None` until `InitAI` binds a
 private per-AI runtime clone via `TheAIFactory.GetAIDef` / `GetActionSequence` (while the cooked asset stays on
-`AIClass.AIDef`); so the proposed follow-up fix has `adopt` preload `AIClass.AIDef` without binding the shared cooked
-asset onto `AIComponent.AIDef` (expected to unblock L3, L4, L5, L13, L14 in `ResetAI` and `ClearState` once implemented
-and measured). No code changed, so no measured number moved. UNVERIFIED in game. Decision `2026-12-05-52`.
+`AIClass.AIDef`). Commit `4e12108` on open PR `#909` already implements the fix (`adopt` preloads `AIClass.AIDef`
+without binding the shared cooked asset onto `AIComponent.AIDef`), pending landing on `main` and final gate measurement.
+No code changed in this PR, so no measured number on `main` moved. UNVERIFIED in game. Decision `2026-12-05-52`.
 
 **ANALYST-L14-BLEED-OUT-RESPAWN (2026-12-05, pc-hummer, docs only, on docs/native-l14-bleed-out-respawn from main
 c4e7c3cd1):** AI-assisted (Antigravity / Gemini 4 Neon). [NATIVE_L14_BLEED_OUT_RESPAWN.md](NATIVE_L14_BLEED_OUT_RESPAWN.md)
