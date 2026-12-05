@@ -338,9 +338,11 @@ Past those come `BehaviorBase.RunBehaviors` on `InjuredBehaviors` and the rest o
    `SkillInstigator` (a pending controller write, even on no-handler events such as `4` or unmatched
    `11`/`14`/`40`/`41`): typed `NotRead` ("Skill.NotifySkillEvent: WPC overkill field write"), the flag unchanged; with
    an unloaded `Pipeline` or `SkillInstigator`: typed `NotRead` residency refusal; with a malformed resident `Pipeline`
-   (`DamageSummary`): `VmError::Script` before the controller-write check; with event `41` when `ContextObject` is a
-   `StatusEffectDefinition`, `EventRecipient` implements `IStatusEffectTarget`, and `OngoingEffects` fields are
-   unmapped: typed `NotRead` before any write;
+   (`DamageSummary`): `VmError::Script` before the controller-write check; with event `41` (`Pipeline` set to `None`,
+   `ContextObject` a resident `StatusEffectDefinition`, and `EventRecipient` implementing `IStatusEffectTarget` with a
+   resident status-effects component holding an in-range entry): assert that typed `NotRead` comes from the unmapped
+   `OngoingEffects` fields before any write (so neither a pending controller write nor a missing component or
+   out-of-range index can mask it);
 4. one queued struct entry: typed `NotPorted`, the queue and the flag unchanged;
 5. a `None` entry, a mistyped `ActiveSkills`, a `DeferredSkillActivationList` not declared as an array of structs (or
    holding a non-struct stored value), or a wrong value kind at argument 4: `VmError::Script`, nothing written; an
