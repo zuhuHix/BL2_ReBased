@@ -482,7 +482,7 @@ enum Entry {
 }
 
 /// The identity map: object paths and holder exports to the store's objects, and what each object is.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 struct Handles {
     /// How many handles went from unloaded to loaded or to failed ([`DefStore::load_transitions`]).
     transitions: u64,
@@ -1024,7 +1024,7 @@ fn parallel_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Ve
 }
 
 /// One installed overlay.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Installed {
     overlay: Overlay,
     paths: Vec<PropertyPath>,
@@ -1033,7 +1033,7 @@ struct Installed {
 
 /// The overlay layers: the installed overlays, the patches waiting for their object to load, and which overlay wrote
 /// each element last.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 struct Overlays {
     installed: Vec<Installed>,
     pending: FixedHashMap<(PackageId, i32), Vec<(usize, usize)>>,
@@ -1644,29 +1644,6 @@ impl Loader<'_, '_> {
         for (overlay, patch) in waiting {
             self.overlays.installed[overlay].status.pending -= 1;
             self.apply_one(overlay, patch, o);
-        }
-    }
-
-    /// Applies any pending overlays for `target` onto temporary preview object `o` without removing from `pending`,
-    /// recording `origins`, or mutating `OverlayStatus`.
-    fn apply_pending_preview(&mut self, target: (PackageId, i32), o: ObjRef) {
-        let Some(waiting) = self.overlays.pending.get(&target).cloned() else {
-            return;
-        };
-        for (overlay, patch) in waiting {
-            let installed = &self.overlays.installed[overlay];
-            let path = installed.paths[patch].clone();
-            let p = installed.overlay.patches[patch].clone();
-            if installed.overlay.kind == OverlayKind::LiveCapture
-                && self.untagged_empty(o, &path, &p.value)
-            {
-                continue;
-            }
-            let mut link = PatchLink {
-                cx: &mut *self.cx,
-                linker: self.linker,
-            };
-            let _ = write_patch(&mut link, o, &path, &p.value);
         }
     }
 
@@ -2739,76 +2716,55 @@ impl DefStore {
         out
     }
 
-    /// `read` of the effective properties of definition `obj`, **without publishing or mutating VM residency**:
-    /// - if `obj` is already loaded or a runtime object, reads `obj` directly in place with zero allocations;
-    /// - if `obj` is a failed handle, returns its cached error with zero mutations;
-    /// - if `obj` is an unloaded handle (`Entry::Unloaded`), instantiates its exact `(PackageId, export_index)` into a
-    ///   temporary object with full class defaults, struct defaults, archetype chain, and pending overlays applied,
-    ///   passes that preview object to `read`, and rolls back all temporary heap allocations, struct-default cache
-    ///   updates, resolver handles, logs, and heap write counters so `load_transitions`, heap handles, `committed_writes`,
-    ///   and pending overlays remain untouched.
+    /// Isolated throwaway clone for [`DefStore::with_definition_preview`]: shares loaded `Arc<Package>` buffers while
+    /// keeping every subsequent load, package open, class/name registration, overlay application, and cache update off
+    /// the live store.
+    fn preview_clone(&self) -> Self {
+        DefStore {
+            packages: self.packages.preview_clone(),
+            code: self.code.clone(),
+            state: self.state.clone(),
+            policy: self.policy.clone(),
+            mode: self.mode,
+            handles: RefCell::new(self.handles.borrow().clone()),
+            overlays: self.overlays.clone(),
+            keys: self.keys.clone(),
+            tails: self.tails.clone(),
+            class_props: self.class_props.clone(),
+            classes_of_paths: None,
+        }
+    }
+
+    /// `read` of the effective properties of definition `obj` without mutating `self` or `w` (takes shared `&self` and
+    /// `&ObjectSpace`):
+    /// - if `obj` is already loaded or a runtime object, calls `read(w, self, obj)` directly in O(1) with zero cloning;
+    /// - if `obj` is a failed handle, returns its cached error with zero cloning;
+    /// - if `obj` is a stand-in that stays one (`Entry::Stays`), returns `DefError::NotADefinition`;
+    /// - if `obj` is an unloaded handle (`Entry::Unloaded`), clones `(w, self)` into an isolated throwaway preview,
+    ///   runs ordinary [`DefStore::ensure_loaded`] on that clone (preserving exact per-layer resolve budgets, class and
+    ///   struct defaults, archetype chains, pending overlays, and exact `(PackageId, export_index)`), passes
+    ///   `(&preview_space, &preview_defs, obj)` to `read`, and drops the clone on return or panic unwind so the live
+    ///   store, package store, class/name tables, and heap remain untouched.
     pub fn with_definition_preview<R>(
-        &mut self,
-        w: &mut ObjectSpace,
+        &self,
+        w: &ObjectSpace,
         obj: ObjRef,
-        read: impl FnOnce(&ObjectSpace, ObjRef) -> R,
+        read: impl FnOnce(&ObjectSpace, &DefStore, ObjRef) -> R,
     ) -> Result<R, DefError> {
         w.heap.get(obj)?;
         let entry = self.handles.borrow().entries.get(&obj).cloned();
         match entry {
-            Some(Entry::Loaded { .. }) | None => Ok(read(w, obj)),
+            Some(Entry::Loaded { .. }) | None => Ok(read(w, self, obj)),
             Some(Entry::Failed { error, .. }) => Err(error),
             Some(Entry::Stays { path, why }) => Err(DefError::NotADefinition(format!(
                 "{path}: {}",
                 why.reason()
             ))),
-            Some(Entry::Unloaded { path, target }) => {
-                let before: FixedHashSet<ObjRef> = w.heap.handles().into_iter().collect();
-                let writes_before = w.heap.committed_writes();
-                let (logged, holders_before) = {
-                    let h = self.handles.borrow();
-                    (h.no_holder_logged.clone(), h.holders.clone())
-                };
-                let log_len = self.state.log.len();
-                let skipped_len = self.state.skipped.len();
-
-                let out = self.run(w, |l| {
-                    let outermost = l.cx.begin_discarded();
-                    let preview = (|| -> Result<R, DefError> {
-                        let (package, index) = target;
-                        let prefix = l.derive_prefix(package, index, &path)?;
-                        let (made, _) = l.instantiate(package, index, prefix)?;
-                        // Tag `made` with its export origin so `untagged_empty` inside live-capture overlays matches
-                        // `load_unloaded`.
-                        l.cx.space.heap.get_mut(made)?.origin = Origin::Export { package, index };
-                        l.apply_pending_preview(target, made);
-                        Ok(read(l.cx.space, made))
-                    })();
-                    let rollback = l.cx.end_discarded(outermost);
-                    let value = preview?;
-                    rollback?;
-                    Ok(value)
-                });
-
-                let fresh: Vec<ObjRef> = w
-                    .heap
-                    .handles()
-                    .into_iter()
-                    .filter(|o| !before.contains(o))
-                    .collect();
-                if !fresh.is_empty() {
-                    w.free_many(&fresh)
-                        .map_err(|e| DefError::from(ow_object::decode::DecodeError::Heap(e)))?;
-                }
-                w.heap
-                    .restore_discarded_writes(writes_before, |o| before.contains(&o));
-                let mut handles = self.handles.borrow_mut();
-                handles.prune(w);
-                handles.no_holder_logged = logged;
-                handles.holders = holders_before;
-                self.state.log.truncate(log_len);
-                self.state.skipped.truncate(skipped_len);
-                out
+            Some(Entry::Unloaded { .. }) => {
+                let mut preview_space = w.clone();
+                let mut preview_defs = self.preview_clone();
+                preview_defs.ensure_loaded(&mut preview_space, obj)?;
+                Ok(read(&preview_space, &preview_defs, obj))
             }
         }
     }

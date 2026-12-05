@@ -144,7 +144,7 @@ pub struct ResolveCheck {
 }
 
 /// The global fallback's candidates: positions in the scan order, ascending in each list.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 struct GlobalIndex {
     /// A path's first segment, folded -> the files that could hold a path starting with it.
     by_root: FixedHashMap<String, Vec<u32>>,
@@ -181,6 +181,27 @@ impl PackageStore {
     /// An empty store: no root, nothing scanned. Resolving an import in it finds nothing.
     pub fn new_empty() -> Self {
         Self::default()
+    }
+
+    /// An isolated read-only-preview clone of this store, sharing loaded `Arc<Package>` buffers while keeping any
+    /// subsequent package loads, global-fallback caches, and checks completely isolated from `self`.
+    pub fn preview_clone(&self) -> Self {
+        PackageStore {
+            root: self.root.clone(),
+            indexed: self.indexed.clone(),
+            by_name: self.by_name.clone(),
+            packages: self.packages.clone(),
+            loaded: self.loaded.clone(),
+            global_matches: self.global_matches.clone(),
+            global_root_matches: self.global_root_matches.clone(),
+            global_misses: self.global_misses.clone(),
+            global_index: self.global_index.clone(),
+            global_files: self.global_files.clone(),
+            #[cfg(test)]
+            global_file_loads: FixedHashMap::default(),
+            check: None,
+            check_log: Vec::new(),
+        }
     }
 
     /// A store over `cooked_root`, made absolute and lexically normal as the C++ constructor does. Unlike the C++
@@ -637,7 +658,7 @@ impl PackageStore {
 }
 
 /// What the global fallback keeps of a candidate file (module documentation, "Candidate files").
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct FileExports {
     /// `<package name>.`, folded: the prefix `find_export` strips.
     prefix: String,

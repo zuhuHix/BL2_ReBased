@@ -668,7 +668,7 @@ fn ai_provider_definitions(vm: &mut Vm, ai_def: ObjRef) -> Result<Vec<ObjRef>, V
 /// checked load-free via [`ow_behavior::kernel::check_payload_definition`] without mutating VM residency or calling
 /// `register_consumer`.
 fn preflight_ai_providers(
-    vm: &mut Vm,
+    vm: &Vm,
     pawn: ObjRef,
     prov_defs: &[ObjRef],
     event_name: &str,

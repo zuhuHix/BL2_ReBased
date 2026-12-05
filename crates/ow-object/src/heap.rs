@@ -433,13 +433,6 @@ impl Heap {
         self.writes.0 += 1;
     }
 
-    /// Restores `committed_writes` and prunes watched-write entries for handles allocated and subsequently freed during
-    /// a read-only discarded preview (`DefStore::with_definition_preview`) that never modified any pre-existing object.
-    pub fn restore_discarded_writes(&mut self, writes_before: u64, keep: impl Fn(ObjRef) -> bool) {
-        self.writes.0 = writes_before;
-        self.watched.counts.retain(|&(o, _), _| keep(o));
-    }
-
     /// The object `o` names, for changing.
     pub fn get_mut(&mut self, o: ObjRef) -> Result<&mut Object, HeapError> {
         self.entries

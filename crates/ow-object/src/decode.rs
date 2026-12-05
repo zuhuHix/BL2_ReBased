@@ -442,7 +442,7 @@ enum Defaults {
 /// What decoding keeps between calls (the C++ `Runtime`'s caches and log): one stand-in object per referenced
 /// object, the structs whose defaults are read, the class default objects, a per-package export-name index and the
 /// log.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct DecodeState {
     resources: FixedHashMap<(PackageId, i32), ObjRef>,
     struct_defaults: FixedHashMap<StructId, Defaults>,
@@ -673,40 +673,6 @@ impl<'a> ValueCx<'a> {
         outcome
     }
 
-    /// Begins a discarded load transaction (the entry half of [`ValueCx::load_discarded`]); pair with
-    /// [`ValueCx::end_discarded`] using the returned `outermost` flag.
-    pub fn begin_discarded(&mut self) -> bool {
-        if self.state.load_depth != 0 {
-            self.state.load_depth += 1;
-            return false;
-        }
-        self.state.load_resolves = 0;
-        self.state.load_allocated.clear();
-        self.state.discard_log = Some(Vec::new());
-        self.state.load_depth += 1;
-        true
-    }
-
-    /// Ends a discarded load transaction started by [`ValueCx::begin_discarded`], rolling back every object allocated
-    /// and restoring every struct-default cache entry modified inside it when `outermost` is true.
-    pub fn end_discarded(&mut self, outermost: bool) -> Result<(), DecodeError> {
-        self.state.load_depth -= 1;
-        if !outermost {
-            return Ok(());
-        }
-        self.roll_back();
-        self.state.load_allocated.clear();
-        let log = self.state.discard_log.take().unwrap_or_default();
-        for (s, entries, cached) in log.into_iter().rev() {
-            self.space.classes.restore_struct_default_entries(s, entries)?;
-            match cached {
-                Some(c) => self.state.struct_defaults.insert(s, c),
-                None => self.state.struct_defaults.remove(&s),
-            };
-        }
-        Ok(())
-    }
-
     /// [`ValueCx::load`] whose objects are always freed and dropped from the caches when it ends, failed or not: a
     /// read that publishes nothing (lane IMPL-SETTINGS-FILL, review r1 of #464). The struct defaults it read are put
     /// back as they were, entries and cache both (review r3 of #464, item 1), so a default that referred to one of its
@@ -717,9 +683,25 @@ impl<'a> ValueCx<'a> {
         &mut self,
         load: impl FnOnce(&mut ValueCx<'a>) -> Result<T, DecodeError>,
     ) -> Result<T, DecodeError> {
-        let outermost = self.begin_discarded();
+        if self.state.load_depth != 0 {
+            return self.load(load);
+        }
+        self.state.load_resolves = 0;
+        self.state.load_allocated.clear();
+        self.state.discard_log = Some(Vec::new());
+        self.state.load_depth += 1;
         let outcome = load(self);
-        self.end_discarded(outermost)?;
+        self.state.load_depth -= 1;
+        self.roll_back();
+        self.state.load_allocated.clear();
+        let log = self.state.discard_log.take().unwrap_or_default();
+        for (s, entries, cached) in log.into_iter().rev() {
+            self.space.classes.restore_struct_default_entries(s, entries)?;
+            match cached {
+                Some(c) => self.state.struct_defaults.insert(s, c),
+                None => self.state.struct_defaults.remove(&s),
+            };
+        }
         outcome
     }
 

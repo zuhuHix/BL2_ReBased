@@ -7622,3 +7622,197 @@ fn sol_r4_lent_out_preflight_checks_cached_provider_schema_after_heap_definition
         inner_err.borrow()
     );
 }
+
+/// PR #889 Sol r5 finding 1 (High): cold preflight refusal whose archetype lives in an initially **unopened**
+/// dependency package MUST NOT open that package in the live `PackageStore`, register new classes/names in live
+/// `ClassTable`/`NameTable`, bump live `Heap` generations, or change `load_transitions`/`committed_writes`.
+#[test]
+fn sol_r5_cold_preflight_refusal_with_unopened_dep_leaves_package_store_tables_and_heap_gen_unchanged() {
+    use ow_behavior::kernel::natives as kernel_natives;
+    use ow_core::ObjectPath;
+    use ow_object::layout::{PropKind, PropertyDecl};
+    use ow_object::value::StructValue;
+    use ow_package::testkit::{Export, PackageBuilder};
+    use ow_vm::api::{FunctionDecl, NativePack};
+    use packages::{Seq, Spec, VLink, beh, ev, install, provider_package};
+
+    let mut bad_ev = ev("OnKilledPawn", (0, 1));
+    bad_ev.vars = (0, 1);
+    let bad_seq = Seq {
+        name: "UnopenedArchSeq",
+        enabled_on_spawn: Some(true),
+        events: vec![bad_ev],
+        behaviors: vec![beh("UnopenedArchBeh", "Behavior_ToySame", (0, 0))],
+        links: vec![(0, 0, 0.0)],
+        variables: vec![("KismetVar", "BVAR_NamedKismetVariable")],
+        vlinks: vec![VLink("Killed", "BVARLINK_Output", 0, (0, 1))],
+        linked: vec![0],
+        ..Seq::default()
+    };
+
+    // Child provider whose archetype sits in `ToyUnopenedArch.upk`, which is NOT opened before preflight.
+    let child_pkg = {
+        let mut p = PackageBuilder::new_empty();
+        let gearbox = p.add_import("Core", "Package", 0, "GearboxFramework");
+        let bpd_cls = p.add_import("Core", "Class", gearbox, "BehaviorProviderDefinition");
+        let dep_pkg = p.add_import("Core", "Package", 0, "ToyUnopenedArch");
+        let arch_ref = p.add_import("GearboxFramework", "BehaviorProviderDefinition", dep_pkg, "ToyUnopenedArch");
+        let mut empty_payload = 0i32.to_le_bytes().to_vec();
+        empty_payload.extend_from_slice(&p.none());
+        let mut child = Export::new(bpd_cls, "ColdChildOfUnopened", empty_payload);
+        child.archetype = arch_ref;
+        p.add_export_with(child);
+        p.build()
+    };
+
+    let mut d = ow_package::testkit::reflect::Declarations::new(&["Object"]);
+    let core = d.p.add_import("Core", "Package", 0, "Core");
+    let object = d.p.add_import("Core", "Class", core, "Object");
+    let pawn_cls = d.cls("ToyR5Pawn", object);
+    d.prop("Object", pawn_cls, "AIClass", object);
+    d.prop("Object", pawn_cls, "MyDeathDef", object);
+    let ai_cls = d.cls("ToyR5AiDef", object);
+    d.prop("Object", ai_cls, "BehaviorProviderDefinition", object);
+
+    let mut files = install(&[(
+        "ToyUnopenedArch",
+        provider_package(&Spec::new("ToyUnopenedArch", vec![bad_seq], vec![])),
+    )]);
+    files.push(("ToyR5Child.upk".into(), child_pkg));
+    files.push(("SolR5Iso.upk".into(), d.build()));
+    let dir = std::env::temp_dir().join(format!(
+        "ow-combat-solr5-iso-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let refs: Vec<(&str, &[u8])> = files.iter().map(|(n, b)| (n.as_str(), b.as_slice())).collect();
+    let defs = DefStore::from_synthetic(&dir, &refs, IdentityPolicy::FirstInScanOrder, ParityMode::Off).unwrap();
+    let mut vm = Vm::new(
+        ObjectSpace::new(),
+        defs,
+        Rc::new(AttributeSystem::new_empty()),
+        ParityMode::Off,
+    );
+    let _guard = Dir(dir);
+
+    ow_vm::natives_core::register(&mut vm).unwrap();
+    crate::hit::Pack.register(&mut vm).unwrap();
+    vm.add_service(Providers::default()).unwrap();
+    with_state(&vm, |s| s.on_behavior_event = Some(Rc::new(raise_behavior_event))).unwrap();
+
+    let pawn_id = vm.find_class("SolR5Iso.ToyR5Pawn").unwrap();
+    let ai_id = vm.find_class("SolR5Iso.ToyR5AiDef").unwrap();
+    let child_pkg_id = vm
+        .defs
+        .code_mut()
+        .1
+        .load(&ow_core::PackageName::parse("ToyR5Child").unwrap())
+        .unwrap();
+    let child_idx = vm
+        .defs
+        .packages()
+        .get(child_pkg_id)
+        .find_export("ColdChildOfUnopened")
+        .unwrap()
+        .unwrap();
+    let cold_child = vm.defs.handle_of_ref(&mut vm.space, child_pkg_id, child_idx).unwrap();
+    assert!(vm.defs.is_unloaded(&vm.space, cold_child));
+
+    let pawn = vm.space.alloc(pawn_id, "Pawn_0", None, ow_object::heap::Origin::Runtime).unwrap();
+    let victim = vm.space.alloc(pawn_id, "Victim_0", None, ow_object::heap::Origin::Runtime).unwrap();
+    let ai_def = vm.space.alloc(ai_id, "AiR5", None, ow_object::heap::Origin::Runtime).unwrap();
+    set(&mut vm, ai_def, "BehaviorProviderDefinition", Value::Object(Some(cold_child))).unwrap();
+
+    let handle_sid = vm
+        .space
+        .classes
+        .define_struct(
+            "GearboxFramework.BehaviorConsumerHandle",
+            None,
+            vec![PropertyDecl::new(vm.space.names.intern("PID"), PropKind::Int)],
+        )
+        .unwrap();
+    let p_handle = PropertyDecl::new(vm.space.names.intern("ConsumerHandle"), PropKind::Struct(handle_sid))
+        .with_flags(PropertyDecl::OUT);
+    let p_killed = PropertyDecl::new(vm.space.names.intern("Killed"), PropKind::Object { class: pawn_id });
+    let f_killed = vm
+        .declare_function(
+            FunctionDecl::native(
+                ObjectPath::parse(crate::l3_l5_tail::ON_KILLED_PAWN).unwrap(),
+                "AIDefinition.OnKilledPawn(out BehaviorConsumerHandle,object)",
+            )
+            .with_owner(ai_id)
+            .with_params(vec![p_handle, p_killed]),
+        )
+        .unwrap();
+    crate::l3_l5_tail::register(&mut vm).unwrap();
+
+    let pid = kernel_natives::allocate(&mut vm, crate::death::CONSUMER_OWNER, 290).unwrap();
+    with_state(&vm, |s| {
+        s.consumers.insert(pid, pawn);
+    })
+    .unwrap();
+    let handle_val = Value::Struct(Rc::new(StructValue {
+        ty: handle_sid,
+        fields: vec![Value::Int(pid)],
+    }));
+
+    let loaded_pkg_names = |vm: &Vm| -> Vec<String> {
+        let store = vm.defs.packages();
+        (0..store.loaded_count())
+            .map(|i| store.get(i as u32).name.clone())
+            .collect()
+    };
+    let pkgs_before = loaded_pkg_names(&vm);
+    assert!(
+        !pkgs_before.iter().any(|n| n.eq_ignore_ascii_case("ToyUnopenedArch")),
+        "ToyUnopenedArch must start unopened in live PackageStore: {pkgs_before:?}"
+    );
+    let classes_before = format!("{:?}", vm.space.classes);
+    let names_before = format!("{:?}", vm.space.names);
+    let heap_before = format!("{:?}", vm.space.heap);
+    let counters_before = (
+        vm.defs.load_transitions(),
+        vm.space.heap.committed_writes(),
+        vm.class_code_loads(),
+        vm.rng.draws(),
+    );
+    // Capture the exact next ObjRef (index + generation) that an untouched heap hands out.
+    let expected_next = vm
+        .space
+        .clone()
+        .alloc(pawn_id, "GenProbe", None, ow_object::heap::Origin::Runtime)
+        .unwrap();
+
+    let err = vm
+        .call(f_killed, Some(ai_def), vec![handle_val, Value::Object(Some(victim))])
+        .unwrap_err();
+    assert!(
+        matches!(&err, VmError::NotYet(n) if !ow_core::notyet::is_partial_writes(&n.what)),
+        "cold preflight refusal via unopened archetype dep must stay unmarked NotYet: {err:?}"
+    );
+    assert_eq!(loaded_pkg_names(&vm), pkgs_before, "live PackageStore must not open ToyUnopenedArch during preview");
+    assert_eq!(format!("{:?}", vm.space.classes), classes_before, "live ClassTable must be unchanged");
+    assert_eq!(format!("{:?}", vm.space.names), names_before, "live NameTable must be unchanged");
+    assert_eq!(format!("{:?}", vm.space.heap), heap_before, "live Heap must be unchanged");
+    assert_eq!(
+        (
+            vm.defs.load_transitions(),
+            vm.space.heap.committed_writes(),
+            vm.class_code_loads(),
+            vm.rng.draws(),
+        ),
+        counters_before,
+        "load_transitions, committed_writes, class_code_loads, and rng draws must be unchanged"
+    );
+    assert!(vm.defs.is_unloaded(&vm.space, cold_child));
+    let actual_next = vm
+        .space
+        .alloc(pawn_id, "GenProbe", None, ow_object::heap::Origin::Runtime)
+        .unwrap();
+    assert_eq!(
+        actual_next, expected_next,
+        "next Heap allocation must receive the exact same handle index and generation as without preview"
+    );
+}

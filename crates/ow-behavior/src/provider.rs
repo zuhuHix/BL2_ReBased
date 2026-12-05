@@ -808,12 +808,43 @@ pub(crate) struct PayloadSequence {
     pub(crate) events: Vec<PayloadEvent>,
 }
 
-/// Reads the effective event output variable-link schema of `definition` without loading `definition`, any behavior,
-/// or any enable condition into `vm.space` / `vm.defs`. Uses [`ow_defs::DefStore::with_definition_preview`] so cold
-/// handles resolve class defaults, struct defaults, archetype chains, and pending overlays from the handle's exact
-/// `(PackageId, export_index)` and roll back all temporary heap/cache/write state.
+/// Reads enum value names from `defs.packages()` without mutating `defs`: uses an already-loaded package in place
+/// when present, otherwise opens it in a throwaway `preview_clone` so the live package store is never mutated.
+fn enum_names_read_only(
+    defs: &ow_defs::DefStore,
+    package: &str,
+    enum_path: &str,
+) -> Result<Vec<String>, BehaviorError> {
+    let store = defs.packages();
+    for raw in 0..store.loaded_count() {
+        let pkg = store.get(raw as u32);
+        if pkg.name.eq_ignore_ascii_case(package) {
+            let index = match pkg.find_export(enum_path)? {
+                Some(i) if i > 0 => i,
+                _ => return Err(data(format!("enum not found: {package}.{enum_path}"))),
+            };
+            return read_enum(pkg, index, enum_path);
+        }
+    }
+    let name = PackageName::parse(package).map_err(|e| data(format!("{package}: {e}")))?;
+    let mut tmp = store.preview_clone();
+    let id = tmp
+        .load(&name)
+        .map_err(|e| BehaviorError::from(DefError::from(e)))?;
+    let pkg = tmp.get(id);
+    let index = match pkg.find_export(enum_path)? {
+        Some(i) if i > 0 => i,
+        _ => return Err(data(format!("enum not found: {package}.{enum_path}"))),
+    };
+    read_enum(pkg, index, enum_path)
+}
+
+/// Reads the effective event output variable-link schema of `definition` without mutating `vm` (takes shared `&Vm`).
+/// Uses [`ow_defs::DefStore::with_definition_preview`] so cold handles run ordinary loading on an isolated throwaway
+/// clone (preserving exact per-layer resolve budgets, class/struct defaults, archetypes, pending overlays, and exact
+/// `(PackageId, export_index)`) with zero mutations to live VM state.
 pub(crate) fn decode_payload_schema(
-    vm: &mut Vm,
+    vm: &Vm,
     definition: ObjRef,
 ) -> Result<Vec<PayloadSequence>, BehaviorError> {
     vm.space.heap.get(definition)?;
@@ -825,11 +856,11 @@ pub(crate) fn decode_payload_schema(
     if !PROVIDER_CLASSES.contains(&class.as_str()) {
         return Err(data(format!("not a behavior provider: {path} ({class})")));
     }
-    let variable_types = enum_names(vm, ENUM_PACKAGE, VARIABLE_TYPE_ENUM)?;
-    let link_types = enum_names(vm, ENUM_PACKAGE, LINK_TYPE_ENUM)?;
 
     vm.defs
-        .with_definition_preview(&mut vm.space, definition, |space, preview| -> Result<Vec<PayloadSequence>, BehaviorError> {
+        .with_definition_preview(&vm.space, definition, |space, defs, preview| -> Result<Vec<PayloadSequence>, BehaviorError> {
+            let variable_types = enum_names_read_only(defs, ENUM_PACKAGE, VARIABLE_TYPE_ENUM)?;
+            let link_types = enum_names_read_only(defs, ENUM_PACKAGE, LINK_TYPE_ENUM)?;
             let entry = space.heap.get(preview)?;
             let short_slots = space
                 .classes

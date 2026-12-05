@@ -205,7 +205,7 @@ impl PayloadSchema {
 /// matching `event` against `payload` through [`payload_binding`] without calling [`Provider::new`] or mutating VM
 /// residency.
 pub fn check_payload_definition(
-    vm: &mut Vm,
+    vm: &Vm,
     definition: ObjRef,
     event: &str,
     payload: &[PayloadElement],

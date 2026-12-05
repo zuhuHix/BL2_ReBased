@@ -489,7 +489,7 @@ pub struct LayoutSummary {
 /// index files them all under the first it met ([`CodeIndex::filed_id`], decision 2026-11-15-10). Import answers
 /// are cached from the scan they were made in: after `scan()` the index still files second ids correctly, but an
 /// import it answered before keeps that answer, a miss included.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct CodeIndex {
     classes: Vec<ClassInfo>,
     by_export: FixedHashMap<(PackageId, i32), ClassKey>,
