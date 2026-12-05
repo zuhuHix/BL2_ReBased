@@ -592,3 +592,76 @@ fn get_pawn_inventory_manager_refuses_a_vehicle_and_a_cold_pawn() {
     }
     assert_eq!(marks(&x.vm), before_cold);
 }
+
+/// Lane IMPL-COMBAT-GET-INVENTORY-PAWN: `register_get_inventory_pawn` is idempotent with `pickup::register` in both
+/// orders with zero shadow-audit records, still refuses an external duplicate binding, and binds nothing in Reference.
+#[test]
+fn register_get_inventory_pawn_is_idempotent_in_both_orders_and_reference_invariant() {
+    let bare = |mode: ParityMode| -> Fx {
+        let dir = std::env::temp_dir().join(format!(
+            "ow-inventory-get-inv-pawn-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (e, w) = (engine(), willow_game());
+        let defs = DefStore::from_synthetic(
+            &dir,
+            &[("Engine.upk", e.as_slice()), ("WillowGame.upk", w.as_slice())],
+            IdentityPolicy::FirstInScanOrder,
+            mode,
+        )
+        .unwrap();
+        let mut vm = Vm::new(ObjectSpace::new(), defs, Rc::new(AttributeSystem::new_empty()), mode)
+            .with_stub_policy(StubPolicy::refuse_all());
+        vm.audit_native_shadows();
+        vm.find_class("WillowGame.WillowPlayerController").unwrap();
+        Fx { vm, dir }
+    };
+
+    // Order A: register_get_inventory_pawn first (as combat::world does), then pickup::register (as manager::Pack does).
+    {
+        let mut x = bare(ParityMode::Off);
+        register_get_inventory_pawn(&mut x.vm).unwrap();
+        register_get_inventory_pawn(&mut x.vm).unwrap();
+        register(&mut x.vm).unwrap();
+        assert!(x.vm.native_shadows().is_empty(), "expected 0 shadows: {:#?}", x.vm.native_shadows());
+        assert!(x.vm.has_native(GET_INVENTORY_PAWN));
+        let controller = x.obj("WillowGame.WillowPlayerController");
+        let pawn = x.obj("WillowGame.WillowPlayerPawn");
+        x.set(controller, "Pawn", Value::Object(Some(pawn)));
+        assert_eq!(x.call("WillowGame.WillowPlayerController.GetInventoryPawn", controller, vec![]).unwrap(), Value::Object(Some(pawn)));
+    }
+
+    // Order B: pickup::register first, then register_get_inventory_pawn.
+    {
+        let mut x = bare(ParityMode::Off);
+        register(&mut x.vm).unwrap();
+        register_get_inventory_pawn(&mut x.vm).unwrap();
+        assert!(x.vm.native_shadows().is_empty(), "expected 0 shadows: {:#?}", x.vm.native_shadows());
+        assert!(x.vm.has_native(GET_INVENTORY_PAWN));
+        let controller = x.obj("WillowGame.WillowPlayerController");
+        assert_eq!(x.call("WillowGame.WillowPlayerController.GetInventoryPawn", controller, vec![]).unwrap(), Value::Object(None));
+    }
+
+    // External duplicate binding is refused rather than silently shadowed.
+    {
+        let mut x = bare(ParityMode::Off);
+        x.vm.register_native(GET_INVENTORY_PAWN, Rc::new(|_: &mut NativeCall<'_>| Ok(Value::None))).unwrap();
+        let err = register_get_inventory_pawn(&mut x.vm).unwrap_err();
+        assert!(
+            matches!(err, VmError::Registration { reason: "duplicate native registration", .. }),
+            "expected duplicate native registration, got {err:?}"
+        );
+    }
+
+    // ParityMode::Reference: binds nothing and writes/loads nothing.
+    {
+        let mut x = bare(ParityMode::Reference);
+        let before = marks(&x.vm);
+        register_get_inventory_pawn(&mut x.vm).unwrap();
+        assert!(!x.vm.has_native(GET_INVENTORY_PAWN));
+        assert!(x.vm.native_shadows().is_empty());
+        assert_eq!(marks(&x.vm), before);
+    }
+}

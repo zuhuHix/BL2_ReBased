@@ -196,7 +196,7 @@ definition and **the AI's pawn regards the target as an Enemy**, it may raise th
 - `GetTargetLeader` / `GetFormationLeader` return the leader interface stored on the **root** component (the call climbs to the topmost Willow parent first); `SetTargetLeader(NewLeader, bOverride)` forwards to the parent when there is one,
   otherwise first drops a stored leader whose actor no longer exists, then stores `NewLeader` when `bOverride` is true, or no leader is stored, or `NewLeader` is None (which clears it). `SetFormationLeader` is the same for the formation link.
   `HasForcedTarget` is "the root has a target leader"; `GetForcedTarget` is the **current target of the leader's AI component**.
-- `ClearState` (a component virtual): after the base clean-up, and unless the object is flagged in a shutdown style way, it clears the component's own target-leader and formation-leader links when they point at the component itself.
+- `ClearState` (a component virtual): **superseded by [NATIVE_AI_CLEAR_STATE.md](NATIVE_AI_CLEAR_STATE.md) section 1.3.** The older summary here was imprecise: executable inspection (**UNVERIFIED** in the running game) shows that `WillowAIComponent.ClearState` compares the root `TargetLeader` and `FormationLeader` against `this.AI` (`IAIInterface`, not `this`) and clears the root `TargetLeader` on either match (leaving `FormationLeader` untouched unless its actor no longer exists).
 - **Implementer checklist:** not needed for a lone bullymong; keep the accessors returning None.
 - **Live confirmation:** none for the slice.
 
