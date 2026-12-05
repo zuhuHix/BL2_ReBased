@@ -436,11 +436,6 @@ fn build_willow_pkg() -> Vec<u8> {
 
     toy_array_of(&mut t, wpc, "PostProcessOverlayList", "Struct", pp_info);
     t.prop("Float", wpc, "PostProcessDurationMultiplier", 0, 0);
-    t.prop("Float", wpc, "KillSkillTimeRemaining", 0, 0);
-    t.prop("Float", wpc, "DurationOfLastKillSkillActivation", 0, 0);
-    t.prop("Float", wpc, "KillSkillDurationMultiplier", 0, 0);
-    t.prop("Object", wpc, "PlayerSkillTree", 0, object);
-    t.prop("Bool", wpc, "bNetDirty", 0, 0);
     let chain_rec = toy_struct(&mut t, wpc, "PostProcessChainRecord", None);
     t.prop("Int", chain_rec, "Tag", 0, 0);
     toy_array_of(&mut t, wpc, "PostProcessChainRecords", "Struct", chain_rec);
@@ -1110,14 +1105,12 @@ fn notify_instinct_skill_action_off_and_reference() {
     assert_eq!(vm.space.heap.committed_writes(), w0);
 
     // Unified ownership: `crate::second_wind` owns `NotifyInstinctSkillAction` in Off mode (full `ISA_KilledEnemy`
-    // rule): with no skill tree and 0 remaining time, action 2 succeeds cleanly; with an invalid `PlayerSkillTree`
-    // object, action 2 refuses write-free in `second_wind`'s strict preflight (proving it is not a no-op).
-    assert_eq!(vm.call(f, Some(ctrl), vec![Value::Byte(2)]).unwrap().ret, Value::None);
-    set_prop(&mut vm, ctrl, "PlayerSkillTree", Value::Object(Some(ctrl)));
-    let w1 = vm.space.heap.committed_writes();
+    // rule). Non-kill actions (including `ISA_FriendWentDown` == 10) return immediately without requiring kill-skill
+    // fields; action 2 (`ISA_KilledEnemy`) enters kill-skill preflight and refuses write-free on this minimal fixture
+    // (proving it is not a no-op).
     let err = vm.call(f, Some(ctrl), vec![Value::Byte(2)]).unwrap_err();
     assert!(matches!(err, VmError::Script { .. }), "expected second_wind strict preflight error, got {err:?}");
-    assert_eq!(vm.space.heap.committed_writes(), w1);
+    assert_eq!(vm.space.heap.committed_writes(), w0);
 
     // ParityMode::Reference keeps the unconditional no-op unchanged!
     let (mut vm_ref, _dir_ref) = setup_vm("instinct-ref", ParityMode::Reference);

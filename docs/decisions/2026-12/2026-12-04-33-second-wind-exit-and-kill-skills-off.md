@@ -8,8 +8,10 @@ rule is UNVERIFIED in the running game. `ParityMode::Reference` is completely un
 
 - **What was decided**, in `ow-combat` (`crates/ow-combat/src/second_wind.rs`, `crates/ow-combat/src/second_wind_tests.rs`,
   `crates/ow-combat/src/lib.rs`, `crates/ow-combat/src/go_down.rs`, `crates/ow-combat/src/down.rs`,
-  `crates/ow-combat/src/down/tests.rs`, and `crates/ow-combat/src/hit.rs`, with zero edits to `damage.rs`,
-  `shield_stage.rs`, `xp.rs`, `ow-cli`, or `ow-mission`):
+  `crates/ow-combat/src/down/tests.rs`, `crates/ow-combat/src/hit.rs`, `crates/ow-combat/src/l13_injured_tail.rs`,
+  `crates/ow-combat/src/l13_injured_tail_tests.rs`), `ow-skills` (`crates/ow-skills/src/tree.rs`,
+  `crates/ow-skills/src/tree/init.rs`), and `ow-cli` (`crates/ow-cli/src/cmd/combat/pack_wiring_tests.rs`, with zero
+  edits to `damage.rs`, `shield_stage.rs`, `xp.rs`, or `ow-mission`):
   - **`Actor.SetCanTarget(bool)`:** validates receiver residency, `Engine.Actor` class, bool argument, scalar bool
     `bCanTarget`, and `Heap::check_write_in` before writing `Actor.bCanTarget` with zero other mutations.
   - **`WillowPawn` / `WillowPlayerPawn` / `WillowAIPawn` `SetRevivePct(float)` and `GetRevivePct()`:** base `WillowPawn`
@@ -19,30 +21,37 @@ rule is UNVERIFIED in the running game. `ParityMode::Reference` is completely un
     write-free with typed `NotRead` when opt-in is off, or logging `UNVERIFIED: threshold field unread in #851 §3.2.2`
     and committing `PRI.RevivePct` when enabled); `WillowAIPawn` reads and writes its own `RevivePct` float
     (`UNVERIFIED` (fitted)).
-  - **`WillowPlayerController.NotifyInstinctSkillAction(EInstinctSkillActions)`:** preflights receiver residency,
-    `WillowPlayerController` class, byte argument, and controller fields (`KillSkillTimeRemaining`,
+  - **`WillowPlayerController.NotifyInstinctSkillAction(EInstinctSkillActions)`:** validates receiver residency,
+    `WillowPlayerController` class, byte argument, and enum resolution for `ISA_KilledEnemy` first; every non-kill
+    action (including `ISA_FriendWentDown` == 10) returns immediately with zero writes without reading kill-skill
+    fields. On `ISA_KilledEnemy`, validates controller fields (`KillSkillTimeRemaining`,
     `DurationOfLastKillSkillActivation`, `KillSkillDurationMultiplier` as float or float attribute, `PlayerSkillTree`,
-    all `UNVERIFIED` (fitted), plus `bNetDirty`). Action `!= 2` (`ISA_KilledEnemy`) returns immediately with zero writes.
-    Action `2` queries `PlayerSkillTree.HasTrainedASkillOfType(3)` via load-free method lookup: with no Kill skills,
-    zeroes `KillSkillTimeRemaining` and invokes `UpdateKillSkills(false)` only when previously positive; with a Kill
-    skill, computes `GlobalsDefinition.KillSkillDurationsPerPlayers[EffectiveNumPlayers - 1] *
-    KillSkillDurationMultiplier` (fallback `EffectiveNumPlayers = 1` when world/game is absent, `0.0` when globals are
-    absent or index is out of range), writes `KillSkillTimeRemaining`, sets `DurationOfLastKillSkillActivation` and
-    invokes `UpdateKillSkills(true)` on activation from `<= 0.0` (rolling back `KillSkillTimeRemaining` to `0.0` if
+    all `UNVERIFIED` (fitted), plus `bNetDirty`), queries `PlayerSkillTree.HasTrainedASkillOfType(3)` via load-free
+    method lookup (snapshotting mutation counters before dispatch so any override write marks subsequent `NotYet`
+    refusals `after_partial_writes`): with no Kill skills, zeroes `KillSkillTimeRemaining` and invokes
+    `UpdateKillSkills(false)` only when previously positive; with a Kill skill, computes
+    `GlobalsDefinition.KillSkillDurationsPerPlayers[EffectiveNumPlayers - 1].Duration * KillSkillDurationMultiplier`
+    (validating `WillowGame.GlobalsDefinition.KillSkillDuration` struct identity plus both `Players` and `Duration`
+    slots; fallback `EffectiveNumPlayers = 1` when world/game is absent, `0.0` when globals are absent or index is out
+    of range), writes `KillSkillTimeRemaining`, sets `DurationOfLastKillSkillActivation` and invokes
+    `UpdateKillSkills(true)` on activation from `<= 0.0` (rolling back `KillSkillTimeRemaining` to `0.0` if
     `UpdateKillSkills(true)` returns false), and marks `bNetDirty = true`.
   - **Explicit opt-in headless Off presentation and telemetry stand-ins (Hub rulings 1 and 2 of `2026-12-04-29`):**
     `second_wind::enable_headless_second_wind_presentation_no_op(&mut vm)` (Off only; refused in `Reference` and if
     called twice) logs a setup harness-input line and enables labelled UNVERIFIED harness-input no-op stand-ins for
     `WillowHUDGFxMovie.DisplaySecondWind`, `WillowHUDGFxMovie.DisplayGenericRevive`,
-    `WillowPawn.SetInstanceDataOwnerVisibility` (clean no-op when no `PrimitiveComponent` entries exist),
-    `WillowPlayerPawn.UpdateInjuredOverrideAnimNode` (clean no-op when `Mesh` is `None`),
     `WillowPlayerStats.IncrementPlayerSecondWindStat`, and `WillowPlayerPawn.SetRevivePct`'s authority upward-threshold
-    dialog trigger. Without opt-in, every non-empty stand-in refuses write-free with typed `NotYet { NotPorted }`.
+    dialog trigger (`WillowPawn.SetInstanceDataOwnerVisibility` and `WillowPlayerPawn.UpdateInjuredOverrideAnimNode` are
+    owned exclusively by `l13_injured_tail` from PR `#881`). Without opt-in, every non-empty stand-in refuses write-free
+    with typed `NotYet { NotPorted }`.
   - **`LocalPlayer.ClearPostProcessSettingsOverride(optional float)`:** stays typed `NotYet { NotRead }` whenever a
     resident `LocalPlayer` is present, even when `HeadlessSecondWindPresentationNoOp` is enabled.
   - **Production wiring & Reference preservation:** `go_down::register` calls `second_wind::register(&mut vm)` so
-    `ow_combat::hit::Pack` binds all 14 unique keys cleanly in `ParityMode::Off` with zero shadowed keys (the 6 prior
-    lenient stand-ins in `down.rs` and `hit.rs` are gated to `ParityMode::Reference` only, keeping Reference unchanged).
+    `ow_combat::hit::Pack` binds all 12 unique `second_wind` keys cleanly in `ParityMode::Off` with zero shadowed keys
+    (the 6 prior lenient stand-ins in `down.rs` and `hit.rs` are gated to `ParityMode::Reference` only, keeping
+    Reference unchanged), and `ow_skills::tree::register_has_trained_a_skill_of_type` binds
+    `WillowGame.PlayerSkillTree.HasTrainedASkillOfType` idempotently across both `tree::Pack` and `tree::init::Pack` so
+    `ow-cli`'s Off combat world binds it with zero duplicate keys and zero `native_shadows()`.
 - **Tests** (`crates/ow-combat/src/second_wind_tests.rs`, `crates/ow-combat/src/down/tests.rs`): 14 synthetic tests in
   `second_wind_tests.rs` plus `can_target_and_the_revive_percentage` in `down/tests.rs` covering §4 test oracles 6-9,
   write-free and load-free preflight rejections (`array_dim != 1`, non-finite floats, mistyped receivers, unloaded
@@ -79,3 +88,22 @@ rule is UNVERIFIED in the running game. `ParityMode::Reference` is completely un
       `second_wind::ALL_KEYS`).
     - `WillowPlayerController.NotifyInstinctSkillAction` is owned exclusively by `second_wind` (full `ISA_KilledEnemy`
       implementation; removed `l13_injured_tail`'s temporary `NotRead` stub and updated `l13_injured_tail_tests.rs`).
+- **Review r2 (#855, 2026-12-05):**
+  - **HIGH (`ow-skills/src/tree.rs`, `ow-skills/src/tree/init.rs`, `ow-cli/src/cmd/combat/pack_wiring_tests.rs`):**
+    added idempotent `ow_skills::tree::register_has_trained_a_skill_of_type` (marker service matching
+    `register_all_skills_of_type`) called by both `tree::Pack` and `tree::init::Pack` so `ow-cli`'s Off combat world
+    binds `PlayerSkillTree.HasTrainedASkillOfType` with zero duplicate keys and zero `native_shadows()`, plus added
+    an Off combat-world kill-path test.
+  - **MED-2 (`second_wind.rs`, `l13_injured_tail_tests.rs`):** restored `#881` `ISA_KilledEnemy` enum resolution and
+    immediate return for non-kill actions (including `ISA_FriendWentDown` == 10) before reading kill-skill fields;
+    restored the minimal L13 test fixture without kill-skill properties.
+  - **MED-3 (`second_wind.rs`, `second_wind_tests.rs`):** snapshotted `Counters::read(vm)` before dispatching
+    `HasTrainedASkillOfType` and wrapped all post-dispatch errors through `counted_prefix` so an override mutation
+    marks any subsequent `NotYet` refusal `after_partial_writes`.
+  - **MED-4 (`second_wind.rs`, `second_wind_tests.rs`):** validated `WillowGame.GlobalsDefinition.KillSkillDuration`
+    struct identity and checked each selected row's `s.ty == elem_sid` plus both `Players` and `Duration` slots.
+  - **MED-5 (`second_wind.rs`, `second_wind_tests.rs`):** refused non-`Engine.Actor` `DamageCauser` interface
+    implementers write-free with typed `NotYet { NotRead }` where `#851` §2.3's interface-to-actor getter is
+    unavailable instead of silently falling through to `Unknown`.
+  - **LOW-6 (this decision file):** removed the two `#881`-owned natives from the Second Wind summary, corrected
+    14 -> 12 keys, and recorded `.Duration` in the duration formula.

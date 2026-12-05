@@ -343,6 +343,23 @@ fn read_object(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<(PropId, Op
     }
 }
 
+fn resolve_enum_byte(vm: &Vm, kind: &PropKind, variant: &str, fallback: u8, what: &str) -> Result<u8, VmError> {
+    let PropKind::Byte { enum_: Some(eid) } = kind else {
+        return Ok(fallback);
+    };
+    let layout = vm
+        .space
+        .classes
+        .enum_layout(*eid)
+        .ok_or_else(|| bad(what, format!("enum layout missing for {variant}")))?;
+    layout
+        .values()
+        .iter()
+        .position(|v| vm.space.names.text(*v).eq_ignore_ascii_case(variant))
+        .and_then(|i| u8::try_from(i).ok())
+        .ok_or_else(|| bad(what, format!("enum does not declare {variant}")))
+}
+
 fn is_authority_role(vm: &Vm, actor: ObjRef, what: &str) -> Result<bool, VmError> {
     let (prop, kind) = scalar_prop(vm, actor, "Role", what)?;
     let PropKind::Byte { enum_ } = kind else {
@@ -742,18 +759,32 @@ fn kill_skill_base_duration(vm: &Vm, effective_players: i32, what: &str) -> Resu
             format!("KillSkillDurationsPerPlayers element is {elem_kind:?}, not a KillSkillDuration struct"),
         ));
     };
-    // Validate the cooked KillSkillDuration struct schema (Players: Int, Duration: Float) even when the array is empty.
+    // Validate the cooked KillSkillDuration struct identity and schema (`Players: Int`, `Duration: Float`) even when
+    // the array is empty.
     let layout = vm
         .space
         .classes
         .struct_layout(elem_sid)
         .ok_or_else(|| bad(what, "KillSkillDuration struct layout missing"))?;
+    if !layout
+        .path()
+        .as_str()
+        .eq_ignore_ascii_case("WillowGame.GlobalsDefinition.KillSkillDuration")
+    {
+        return Err(bad(
+            what,
+            format!(
+                "KillSkillDurationsPerPlayers element struct is {}, expected WillowGame.GlobalsDefinition.KillSkillDuration",
+                layout.path()
+            ),
+        ));
+    }
     let dur_name = vm
         .space
         .names
         .find("Duration")
         .ok_or_else(|| bad(what, "KillSkillDuration declares no Duration field"))?;
-    let (_, dur_decl) = layout
+    let (dur_idx, dur_decl) = layout
         .field(dur_name)
         .ok_or_else(|| bad(what, "KillSkillDuration declares no Duration field"))?;
     if dur_decl.array_dim != 1 || !matches!(dur_decl.kind, PropKind::Float) {
@@ -764,7 +795,7 @@ fn kill_skill_base_duration(vm: &Vm, effective_players: i32, what: &str) -> Resu
         .names
         .find("Players")
         .ok_or_else(|| bad(what, "KillSkillDuration declares no Players field"))?;
-    let (_, players_decl) = layout
+    let (players_idx, players_decl) = layout
         .field(players_name)
         .ok_or_else(|| bad(what, "KillSkillDuration declares no Players field"))?;
     if players_decl.array_dim != 1 || !matches!(players_decl.kind, PropKind::Int) {
@@ -781,16 +812,50 @@ fn kill_skill_base_duration(vm: &Vm, effective_players: i32, what: &str) -> Resu
     let Some(entry) = elems.get(idx) else {
         return Ok(0.0);
     };
-    let (dur_val, _) = struct_field(vm, entry, "Duration", what)?;
-    match dur_val {
-        Value::Float(d) if d.is_finite() => Ok(*d),
-        Value::Float(d) => Err(bad(
+    let s = entry.as_struct().ok_or_else(|| {
+        bad(
+            what,
+            format!("KillSkillDurationsPerPlayers[{idx}] holds {}, not a KillSkillDuration struct", entry.kind_name()),
+        )
+    })?;
+    if s.ty != elem_sid {
+        return Err(bad(
+            what,
+            format!(
+                "KillSkillDurationsPerPlayers[{idx}] struct type mismatch (expected WillowGame.GlobalsDefinition.KillSkillDuration)"
+            ),
+        ));
+    }
+    let players_idx = usize::try_from(players_idx).map_err(|_| bad(what, "KillSkillDuration.Players index overflow"))?;
+    let dur_idx = usize::try_from(dur_idx).map_err(|_| bad(what, "KillSkillDuration.Duration index overflow"))?;
+    match s.fields.get(players_idx) {
+        Some(Value::Int(_)) => {}
+        Some(other) => {
+            return Err(bad(
+                what,
+                format!("KillSkillDurationsPerPlayers[{idx}].Players holds {}, not an int", other.kind_name()),
+            ));
+        }
+        None => {
+            return Err(bad(
+                what,
+                format!("KillSkillDurationsPerPlayers[{idx}] is missing its Players slot"),
+            ));
+        }
+    }
+    match s.fields.get(dur_idx) {
+        Some(Value::Float(d)) if d.is_finite() => Ok(*d),
+        Some(Value::Float(d)) => Err(bad(
             what,
             format!("KillSkillDurationsPerPlayers[{idx}].Duration holds non-finite float ({d})"),
         )),
-        other => Err(bad(
+        Some(other) => Err(bad(
             what,
             format!("KillSkillDurationsPerPlayers[{idx}].Duration holds {}, not a float", other.kind_name()),
+        )),
+        None => Err(bad(
+            what,
+            format!("KillSkillDurationsPerPlayers[{idx}] is missing its Duration slot"),
         )),
     }
 }
@@ -799,41 +864,61 @@ fn kill_skill_base_duration(vm: &Vm, effective_players: i32, what: &str) -> Resu
 /// `DurationOfLastKillSkillActivation`, `KillSkillDurationMultiplier`, and `PlayerSkillTree` are `UNVERIFIED`
 /// (fitted)).
 ///
-/// - Preflight validates residency, receiver class, and all five controller fields before checking `action != 2`.
-/// - `action != ISA_KILLED_ENEMY (2)` returns immediately with zero writes.
-/// - `action == 2`: queries `PlayerSkillTree.HasTrainedASkillOfType(3)` (load-free lookup), updates or clears
-///   `KillSkillTimeRemaining` (and `DurationOfLastKillSkillActivation` on fresh activation), invokes script
-///   `UpdateKillSkills(true/false)` (rolling back `KillSkillTimeRemaining` to `0.0` if `UpdateKillSkills(true)`
-///   returns false), and marks `bNetDirty = true`.
+/// - Validates receiver residency and `WillowPlayerController` class first, then filters `action != isa_killed_enemy`
+///   immediately with zero writes and without requiring kill-skill fields on non-kill actions (preserving `#881`
+///   `ISA_FriendWentDown` handling).
+/// - On `action == isa_killed_enemy`: validates all five controller fields, queries
+///   `PlayerSkillTree.HasTrainedASkillOfType(3)` (counting effects from before dispatch so any override mutation
+///   marks subsequent `NotYet` refusals `after_partial_writes`), updates or clears `KillSkillTimeRemaining` (and
+///   `DurationOfLastKillSkillActivation` on fresh activation), invokes script `UpdateKillSkills(true/false)` (rolling
+///   back `KillSkillTimeRemaining` to `0.0` if `UpdateKillSkills(true)` returns false), and marks `bNetDirty = true`.
 pub fn notify_instinct_skill_action(vm: &mut Vm, controller: ObjRef, action: u8) -> Result<(), VmError> {
+    notify_instinct_skill_action_for(vm, controller, action, ISA_KILLED_ENEMY)
+}
+
+fn notify_instinct_skill_action_for(
+    vm: &mut Vm,
+    controller: ObjRef,
+    action: u8,
+    isa_killed_enemy: u8,
+) -> Result<(), VmError> {
     const WHAT: &str = "WillowPlayerController.NotifyInstinctSkillAction";
-    // Write-free, load-free preflight on receiver and controller fields.
+    // Write-free, load-free preflight on receiver before action filtering.
     resident(vm, controller, WHAT)?;
     if !is_a(vm, controller, WILLOW_PC_CLASS)? {
         return Err(bad(WHAT, "receiver is not a WillowGame.WillowPlayerController"));
     }
-    // UNVERIFIED (fitted) field identities (§3.2.3).
+    if action != isa_killed_enemy {
+        return Ok(());
+    }
+
+    // UNVERIFIED (fitted) field identities (§3.2.3), read only on ISA_KilledEnemy.
     let (p_remaining, old_remaining) = read_finite_float(vm, controller, "KillSkillTimeRemaining", WHAT)?;
     let (p_last_duration, _) = read_finite_float(vm, controller, "DurationOfLastKillSkillActivation", WHAT)?;
     let (_, multiplier) = read_finite_float_or_attr(vm, controller, "KillSkillDurationMultiplier", WHAT)?;
     let (_, skill_tree) = read_object(vm, controller, "PlayerSkillTree", WHAT)?;
     let (p_dirty, _) = read_bool(vm, controller, "bNetDirty", WHAT)?;
 
-    if action != ISA_KILLED_ENEMY {
-        return Ok(());
-    }
-
-    // Query PlayerSkillTree for any trained Kill skill (ESkillType::Kill == 3), strictly before any writes.
-    let has_kill = match skill_tree {
-        None => false,
+    let tree_call = match skill_tree {
+        None => None,
         Some(tree) => {
             resident(vm, tree, WHAT)?;
             if !is_a(vm, tree, PLAYER_SKILL_TREE_CLASS)? {
                 return Err(bad(WHAT, "PlayerSkillTree is not a WillowGame.PlayerSkillTree"));
             }
-            // Note: `HasTrainedASkillOfType` runs before write dry-runs under the assumption its target native is read-only.
             let f_has_trained = find_loaded_method(vm, tree, "HasTrainedASkillOfType", WHAT)?;
-            match vm.call(f_has_trained, Some(tree), vec![Value::Byte(SKILL_TYPE_KILL)])?.ret {
+            Some((tree, f_has_trained))
+        }
+    };
+
+    // Snapshot counters BEFORE invoking `HasTrainedASkillOfType` so that if a script override mutates state before a
+    // subsequent refusal, `counted_prefix` marks the refusal `after_partial_writes` (while a read-only native keeps
+    // subsequent preflight refusals unprefixed).
+    let before = Counters::read(vm);
+    let run = (|| -> Result<(), VmError> {
+        let has_kill = match tree_call {
+            None => false,
+            Some((tree, f_has_trained)) => match vm.call(f_has_trained, Some(tree), vec![Value::Byte(SKILL_TYPE_KILL)])?.ret {
                 Value::Bool(b) => b,
                 other => {
                     return Err(bad(
@@ -841,92 +926,92 @@ pub fn notify_instinct_skill_action(vm: &mut Vm, controller: ObjRef, action: u8)
                         format!("HasTrainedASkillOfType returned {}, expected bool", other.kind_name()),
                     ));
                 }
+            },
+        };
+
+        // Resolve duration on the has-kill path (load-free, write-free).
+        let new_duration = if has_kill {
+            let players = effective_num_players(vm, controller, WHAT)?;
+            let base_duration = kill_skill_base_duration(vm, players, WHAT)?;
+            let product = base_duration * multiplier;
+            if !product.is_finite() {
+                return Err(bad(
+                    WHAT,
+                    format!("computed kill-skill duration ({base_duration} * {multiplier}) is not finite"),
+                ));
             }
+            product
+        } else {
+            0.0
+        };
+
+        // Resolve UpdateKillSkills before any writes whenever this path will invoke it.
+        let need_update_call = (!has_kill && old_remaining > 0.0) || (has_kill && old_remaining <= 0.0);
+        let f_update = if need_update_call {
+            Some(find_loaded_method(vm, controller, "UpdateKillSkills", WHAT)?)
+        } else {
+            None
+        };
+
+        // Dry-run all planned writes before committing anything.
+        check_write(vm, controller, p_remaining, &Value::Float(new_duration), WHAT)?;
+        if has_kill && old_remaining <= 0.0 {
+            check_write(vm, controller, p_last_duration, &Value::Float(new_duration), WHAT)?;
+            check_write(vm, controller, p_remaining, &Value::Float(0.0), WHAT)?;
         }
-    };
+        check_write(vm, controller, p_dirty, &Value::Bool(true), WHAT)?;
 
-    // Resolve duration on the has-kill path (load-free, write-free).
-    let new_duration = if has_kill {
-        let players = effective_num_players(vm, controller, WHAT)?;
-        let base_duration = kill_skill_base_duration(vm, players, WHAT)?;
-        let product = base_duration * multiplier;
-        if !product.is_finite() {
-            return Err(bad(
-                WHAT,
-                format!("computed kill-skill duration ({base_duration} * {multiplier}) is not finite"),
-            ));
+        // Commit writes and invoke UpdateKillSkills in §3.2.3 order.
+        if !has_kill {
+            vm.space
+                .write(controller, PropAddr::scalar(p_remaining), Value::Float(0.0))?;
+            if let Some(f) = f_update {
+                vm.call(f, Some(controller), vec![Value::Bool(false)])?;
+            }
+            vm.space
+                .write(controller, PropAddr::scalar(p_dirty), Value::Bool(true))?;
+            return Ok(());
         }
-        product
-    } else {
-        0.0
-    };
 
-    // Resolve UpdateKillSkills before any writes whenever this path will invoke it.
-    let need_update_call = (!has_kill && old_remaining > 0.0) || (has_kill && old_remaining <= 0.0);
-    let f_update = if need_update_call {
-        Some(find_loaded_method(vm, controller, "UpdateKillSkills", WHAT)?)
-    } else {
-        None
-    };
-
-    // Dry-run all planned writes before committing anything.
-    check_write(vm, controller, p_remaining, &Value::Float(new_duration), WHAT)?;
-    if has_kill && old_remaining <= 0.0 {
-        check_write(vm, controller, p_last_duration, &Value::Float(new_duration), WHAT)?;
-        check_write(vm, controller, p_remaining, &Value::Float(0.0), WHAT)?;
-    }
-    check_write(vm, controller, p_dirty, &Value::Bool(true), WHAT)?;
-
-    // Commit writes and invoke UpdateKillSkills in §3.2.3 order.
-    let before = Counters::read(vm);
-    if !has_kill {
         vm.space
-            .write(controller, PropAddr::scalar(p_remaining), Value::Float(0.0))?;
+            .write(controller, PropAddr::scalar(p_remaining), Value::Float(new_duration))?;
         if let Some(f) = f_update {
-            vm.call(f, Some(controller), vec![Value::Bool(false)])
-                .map_err(|e| crate::links5_13_14::counted_prefix(vm, before, e))?;
+            vm.space
+                .write(controller, PropAddr::scalar(p_last_duration), Value::Float(new_duration))?;
+            let ret = vm.call(f, Some(controller), vec![Value::Bool(true)])?.ret;
+            let activated = match ret {
+                Value::Bool(b) => b,
+                other => {
+                    return Err(bad(
+                        WHAT,
+                        format!("UpdateKillSkills(true) returned {}, expected bool", other.kind_name()),
+                    ));
+                }
+            };
+            if !activated {
+                vm.space
+                    .write(controller, PropAddr::scalar(p_dirty), Value::Bool(true))?;
+                vm.space
+                    .write(controller, PropAddr::scalar(p_remaining), Value::Float(0.0))?;
+                return Ok(());
+            }
         }
         vm.space
             .write(controller, PropAddr::scalar(p_dirty), Value::Bool(true))?;
-        return Ok(());
-    }
-
-    vm.space
-        .write(controller, PropAddr::scalar(p_remaining), Value::Float(new_duration))?;
-    if let Some(f) = f_update {
-        vm.space
-            .write(controller, PropAddr::scalar(p_last_duration), Value::Float(new_duration))?;
-        let ret = vm
-            .call(f, Some(controller), vec![Value::Bool(true)])
-            .map_err(|e| crate::links5_13_14::counted_prefix(vm, before, e))?
-            .ret;
-        let activated = match ret {
-            Value::Bool(b) => b,
-            other => {
-                return Err(bad(
-                    WHAT,
-                    format!("UpdateKillSkills(true) returned {}, expected bool", other.kind_name()),
-                ));
-            }
-        };
-        if !activated {
-            vm.space
-                .write(controller, PropAddr::scalar(p_dirty), Value::Bool(true))?;
-            vm.space
-                .write(controller, PropAddr::scalar(p_remaining), Value::Float(0.0))?;
-            return Ok(());
-        }
-    }
-    vm.space
-        .write(controller, PropAddr::scalar(p_dirty), Value::Bool(true))?;
-    Ok(())
+        Ok(())
+    })();
+    run.map_err(|e| crate::links5_13_14::counted_prefix(vm, before, e))
 }
 
 fn notify_instinct_skill_action_native(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     const WHAT: &str = "WillowPlayerController.NotifyInstinctSkillAction";
     let me = receiver(c, WHAT)?;
     let action = req_byte_arg(c, 0, WHAT)?;
-    notify_instinct_skill_action(c.vm, me, action)?;
+    let isa_killed_enemy = match c.vm.function(c.function).and_then(|f| f.params.first()) {
+        Some(param) => resolve_enum_byte(c.vm, &param.kind, "ISA_KilledEnemy", ISA_KILLED_ENEMY, WHAT)?,
+        None => ISA_KILLED_ENEMY,
+    };
+    notify_instinct_skill_action_for(c.vm, me, action, isa_killed_enemy)?;
     Ok(Value::None)
 }
 
@@ -1053,6 +1138,21 @@ fn classify_damage_causer_type(
 ) -> Result<u8, VmError> {
     let mut causer_type: u8 = 0;
     let mut cand = damage_causer;
+
+    // #851 §2.3: unwrap DamageCauser to an Actor; a non-Actor interface implementer requires the interface-to-actor
+    // getter, which is not yet read — refuse write-free with NotRead rather than silently falling through to Unknown.
+    if let Some(obj) = cand
+        && !is_a(vm, obj, ACTOR_CLASS)?
+    {
+        return Err(NotYet::not_read(
+            format!(
+                "{what}: non-Actor DamageCauser ({}) interface-to-actor getter is not read (#851 §2.3)",
+                path_of(vm, obj)
+            ),
+            RECORD,
+        )
+        .into());
+    }
 
     if let Some(actor) = cand
         && !is_a(vm, actor, ENGINE_PROJECTILE_CLASS)?

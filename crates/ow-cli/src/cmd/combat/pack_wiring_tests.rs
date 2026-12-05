@@ -42,15 +42,63 @@ fn native_function(t: &mut ScriptToy, owner: i32, name: &str) {
 /// `WillowGame`: `WillowPawn` with its native `InitializeBehaviorProviders()`, `WillowPlayerController` with its native
 /// `UpdateInputContext()`, and `WillowWeapon` with the script `CalculateWeaponBaseValues()`.
 fn willow_game() -> Vec<u8> {
-    let mut t = ScriptToy::with_imports(&["Class", "Function", "BoolProperty", "ObjectProperty", "ClassProperty"]);
+    let mut t = ScriptToy::with_imports(&[
+        "Class",
+        "Function",
+        "BoolProperty",
+        "ByteProperty",
+        "IntProperty",
+        "FloatProperty",
+        "ObjectProperty",
+        "ClassProperty",
+    ]);
     let object = t.class("Object", 0);
     let pawn = t.class("WillowPawn", object);
     native_function(&mut t, pawn, "InitializeBehaviorProviders");
+    let skill_tree = t.class("PlayerSkillTree", object);
+    t.function(
+        skill_tree,
+        "HasTrainedASkillOfType",
+        &[Param::new("Byte", "SkillType")],
+        Some(("Bool", 0)),
+        &[],
+        &FunctionSpec::new(NATIVE, "HasTrainedASkillOfType"),
+        |_| None,
+    );
     let controller = t.class("WillowPlayerController", object);
+    t.prop("Float", controller, "KillSkillTimeRemaining", 0, 0);
+    t.prop("Float", controller, "DurationOfLastKillSkillActivation", 0, 0);
+    t.prop("Float", controller, "KillSkillDurationMultiplier", 0, 0);
+    t.prop("Object", controller, "PlayerSkillTree", 0, skill_tree);
+    t.prop("Bool", controller, "bNetDirty", 0, 0);
     native_function(&mut t, controller, "UpdateInputContext");
     // Lane IMPL-COMBAT-GET-INVENTORY-PAWN: GetInventoryPawn declared so combat::world() and ow_inventory::manager::Pack
     // both exercise register_get_inventory_pawn with zero duplicate registration and zero shadow-audit record.
     native_function(&mut t, controller, "GetInventoryPawn");
+    t.function(
+        controller,
+        "NotifyInstinctSkillAction",
+        &[Param::new("Byte", "Action")],
+        None,
+        &[],
+        &FunctionSpec::new(NATIVE, "NotifyInstinctSkillAction"),
+        |_| None,
+    );
+    t.function(
+        controller,
+        "UpdateKillSkills",
+        &[Param::new("Bool", "bActivate")],
+        Some(("Bool", 0)),
+        &[],
+        &FunctionSpec::new(SCRIPT, "UpdateKillSkills"),
+        |_| {
+            let mut a = Asm::new();
+            // Return(True): opcode 0x04 followed by True (0x27).
+            a.stmt().raw(&[0x04, 0x27]);
+            a.end();
+            Some(a)
+        },
+    );
     let weapon = t.class("WillowWeapon", object);
     script_function(&mut t, weapon, "CalculateWeaponBaseValues");
     // Lane IMPL-COMBAT-INVENTORY-ITERATORS: ItemActors declared so combat::world() and ow_inventory::manager::Pack
@@ -147,8 +195,9 @@ fn the_slice_gate_s_packs_register_together_with_no_duplicate_key() {
     let built = world(&dir, ParityMode::Off);
     audit_new_vms(false);
     let mut world = built.expect("the combat-run world registers with no duplicate key");
-    // The packs the equip, pickup and cast links add, on the same VM.
+    // The packs the equip, pickup, skill-tree and cast links add, on the same VM.
     ow_inventory::manager::Pack.register(&mut world.vm).expect("the inventory pack");
+    ow_skills::tree::Pack.register(&mut world.vm).expect("the skill tree pack");
     ow_skills::action_skill::Pack.register(&mut world.vm).expect("the action skill pack");
     let all = world.vm.native_shadows();
     let shadows: Vec<_> = all.iter().filter(|s| !shared_wrapper_shadow(s)).collect();
@@ -214,7 +263,141 @@ fn the_combat_world_binds_the_three_once_unbound_keys_in_off_only() {
         for key in [IS_PLAYER_PAWN, MIC_SET_PARENT, MIC_SET_VECTOR_PARAMETER_VALUE] {
             assert_eq!(world.vm.has_native(key), off, "{key} in {mode:?}");
         }
+        let has_trained = world.vm.find_function("WillowGame.PlayerSkillTree.HasTrainedASkillOfType").unwrap();
+        assert_eq!(world.vm.is_bound(has_trained), off, "PlayerSkillTree.HasTrainedASkillOfType in {mode:?}");
         drop(world);
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// PR #855 r2 finding 1: `ow-cli`'s Off combat world (`combat::world`) binds `PlayerSkillTree.HasTrainedASkillOfType`
+/// via `ow_skills::tree::init::Pack` so `WillowPlayerController.NotifyInstinctSkillAction(ISA_KilledEnemy)` runs the
+/// kill-skill path end to end with zero shadows and Reference unchanged.
+#[test]
+fn off_combat_world_runs_kill_skill_path_through_bound_has_trained_a_skill_of_type() {
+    use ow_attr::api::EvalCx;
+    use ow_object::heap::Origin;
+    use ow_object::ids::PropAddr;
+    use ow_object::layout::{PropKind, PropertyDecl};
+    use ow_object::value::Value;
+    use ow_skills::tree::{BranchDef, SkillTree, TierDef, TreeDef};
+
+    let dir = std::env::temp_dir().join(format!(
+        "ow-cli-kill-skill-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("WillowGame.upk"), willow_game()).unwrap();
+    std::fs::write(dir.join("Engine.upk"), engine()).unwrap();
+
+    let mut w = world(&dir, ParityMode::Off).expect("combat world Off");
+    let pc_cls = w.vm.find_class("WillowGame.WillowPlayerController").unwrap();
+    let tree_cls = w.vm.find_class("WillowGame.PlayerSkillTree").unwrap();
+    let obj_cls = w.vm.find_class("WillowGame.Object").unwrap();
+
+    let e_skill_type = {
+        let names = [
+            "SKILL_TYPE_Passive",
+            "SKILL_TYPE_Action",
+            "SKILL_TYPE_ActionAugment",
+            "SKILL_TYPE_Kill",
+            "SKILL_TYPE_Proficiency",
+        ]
+        .into_iter()
+        .map(|n| w.vm.space.names.intern(n))
+        .collect();
+        w.vm.space.classes.define_enum("WillowGame.SkillDefinition.ESkillType", names).unwrap()
+    };
+    let e_dur_type = {
+        let names = ["DURATION_Infinite", "DURATION_Timed"]
+            .into_iter()
+            .map(|n| w.vm.space.names.intern(n))
+            .collect();
+        w.vm.space.classes.define_enum("WillowGame.SkillDefinition.EDurationType", names).unwrap()
+    };
+    let d = |vm: &mut ow_vm::api::Vm, name: &str, kind: PropKind| PropertyDecl::new(vm.space.names.intern(name), kind);
+    let skill_props = vec![
+        d(&mut w.vm, "SkillName", PropKind::Str),
+        d(&mut w.vm, "SkillType", PropKind::Byte { enum_: Some(e_skill_type) }),
+        d(&mut w.vm, "DurationType", PropKind::Byte { enum_: Some(e_dur_type) }),
+        d(&mut w.vm, "MaxGrade", PropKind::Int),
+        d(&mut w.vm, "bSubjectToGradeRules", PropKind::Bool),
+        d(&mut w.vm, "InitialDuration", PropKind::Float),
+        d(&mut w.vm, "DefaultStartingGrade", PropKind::Int),
+        d(&mut w.vm, "bCanBeToggledOff", PropKind::Bool),
+        d(&mut w.vm, "ActionSkillArchetype", PropKind::Object { class: obj_cls }),
+        d(&mut w.vm, "SkillEffectDefinitions", PropKind::Array(Box::new(PropKind::Object { class: obj_cls }))),
+        d(&mut w.vm, "SkillConstraints", PropKind::Array(Box::new(PropKind::Object { class: obj_cls }))),
+        d(&mut w.vm, "SkillEffectPresentations", PropKind::Array(Box::new(PropKind::Object { class: obj_cls }))),
+    ];
+    let skill_cls = w
+        .vm
+        .space
+        .classes
+        .define("Test.KillSkillDef", Some(obj_cls), skill_props)
+        .unwrap();
+
+    let pc = w.vm.instantiate(pc_cls, "MayaPC").unwrap();
+    let tree_obj = w.vm.instantiate(tree_cls, "MayaTree").unwrap();
+    let kill_skill = w.vm.space.alloc(skill_cls, "WreckSkill", None, Origin::Runtime).unwrap();
+    let branch_obj = w.vm.instantiate(obj_cls, "RootBranch").unwrap();
+    let def_obj = w.vm.instantiate(obj_cls, "MayaTreeDef").unwrap();
+
+    // SkillType = 3 (ST_Kill), MaxGrade = 5.
+    let p_type = w.vm.space.prop(skill_cls, "SkillType").unwrap();
+    let p_max = w.vm.space.prop(skill_cls, "MaxGrade").unwrap();
+    w.vm.space.write(kill_skill, PropAddr::scalar(p_type), Value::Byte(3)).unwrap();
+    w.vm.space.write(kill_skill, PropAddr::scalar(p_max), Value::Int(5)).unwrap();
+
+    let tree_def = TreeDef {
+        object: def_obj,
+        branches: vec![BranchDef {
+            object: branch_obj,
+            parent: None,
+            children: vec![],
+            tiers: vec![TierDef {
+                skills: vec![kill_skill],
+                points_to_unlock_next: 5,
+                cumulative: 0,
+                cells: 1,
+            }],
+            unlock_total: 5,
+        }],
+    };
+    let mut tree = {
+        let mut cx = EvalCx::new(&mut w.vm);
+        SkillTree::initialize(&mut cx, tree_def, None).unwrap()
+    };
+    let trees = ow_skills::tree::install(&mut w.vm).unwrap();
+    trees.borrow_mut().put(tree_obj, tree.clone());
+
+    let p_tree = w.vm.space.prop(pc_cls, "PlayerSkillTree").unwrap();
+    let p_rem = w.vm.space.prop(pc_cls, "KillSkillTimeRemaining").unwrap();
+    let p_mult = w.vm.space.prop(pc_cls, "KillSkillDurationMultiplier").unwrap();
+    let p_dirty = w.vm.space.prop(pc_cls, "bNetDirty").unwrap();
+    w.vm.space.write(pc, PropAddr::scalar(p_tree), Value::Object(Some(tree_obj))).unwrap();
+    w.vm.space.write(pc, PropAddr::scalar(p_rem), Value::Float(4.0)).unwrap();
+    w.vm.space.write(pc, PropAddr::scalar(p_mult), Value::Float(1.0)).unwrap();
+
+    let f_notify = w.vm.find_function(ow_combat::second_wind::NOTIFY_INSTINCT_SKILL_ACTION).unwrap();
+
+    // 1. With 0 grade on Kill skill: HasTrainedASkillOfType(3) -> false; clears KillSkillTimeRemaining and sets bNetDirty.
+    w.vm.call(f_notify, Some(pc), vec![Value::Byte(ow_combat::second_wind::ISA_KILLED_ENEMY)]).unwrap();
+    assert_eq!(*w.vm.space.read(pc, PropAddr::scalar(p_rem)).unwrap(), Value::Float(0.0));
+    assert_eq!(*w.vm.space.read(pc, PropAddr::scalar(p_dirty)).unwrap(), Value::Bool(true));
+
+    // 2. Train the Kill skill to grade 1: HasTrainedASkillOfType(3) -> true; activates kill skills cleanly via UpdateKillSkills.
+    {
+        let mut cx = EvalCx::new(&mut w.vm);
+        assert!(tree.set_grade(&mut cx, kill_skill, 1).unwrap());
+    }
+    trees.borrow_mut().put(tree_obj, tree);
+    w.vm.space.write(pc, PropAddr::scalar(p_dirty), Value::Bool(false)).unwrap();
+    w.vm.call(f_notify, Some(pc), vec![Value::Byte(ow_combat::second_wind::ISA_KILLED_ENEMY)]).unwrap();
+    assert_eq!(*w.vm.space.read(pc, PropAddr::scalar(p_dirty)).unwrap(), Value::Bool(true));
+
+    drop(w);
+    let _ = std::fs::remove_dir_all(&dir);
 }

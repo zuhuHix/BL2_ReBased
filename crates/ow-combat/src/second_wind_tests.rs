@@ -39,6 +39,7 @@ struct Fx {
     st_weapon_def_data: StructId,
     st_kill_skill_duration: StructId,
     has_kill_skill: Rc<Cell<bool>>,
+    has_kill_mutate: Rc<Cell<Option<(ObjRef, ow_object::ids::PropId)>>>,
     update_kill_calls: Rc<RefCell<Vec<bool>>>,
     update_kill_return: Rc<Cell<bool>>,
     update_kill_fail_notyet: Rc<Cell<bool>>,
@@ -498,7 +499,9 @@ fn fx_in(mode: ParityMode) -> Fx {
 
     // Mock methods on PlayerSkillTree and WillowPlayerController used by NotifyInstinctSkillAction.
     let has_kill_skill = Rc::new(Cell::new(false));
+    let has_kill_mutate: Rc<Cell<Option<(ObjRef, ow_object::ids::PropId)>>> = Rc::new(Cell::new(None));
     let has_kill_clone = has_kill_skill.clone();
+    let has_kill_mutate_clone = has_kill_mutate.clone();
     let p = vec![decl(&mut vm, "SkillType", PropKind::Byte { enum_: None })];
     let r = Some(decl(&mut vm, "ReturnValue", PropKind::Bool));
     let fn_has_trained = define_native_method(
@@ -514,6 +517,9 @@ fn fx_in(mode: ParityMode) -> Fx {
         fn_has_trained,
         Rc::new(move |c: &mut NativeCall<'_>| {
             assert_eq!(c.arg(0)?, &Value::Byte(SKILL_TYPE_KILL));
+            if let Some((target, prop)) = has_kill_mutate_clone.get() {
+                c.vm.space.write(target, PropAddr::scalar(prop), Value::Bool(true))?;
+            }
             Ok(Value::Bool(has_kill_clone.get()))
         }),
     )
@@ -570,6 +576,7 @@ fn fx_in(mode: ParityMode) -> Fx {
         st_weapon_def_data,
         st_kill_skill_duration,
         has_kill_skill,
+        has_kill_mutate,
         update_kill_calls,
         update_kill_return,
         update_kill_fail_notyet,
@@ -1135,12 +1142,14 @@ fn oracle8_notify_instinct_preflight_and_partial_writes_prefix() {
     assert!(matches!(err, VmError::Script { .. }), "{err:?}");
     assert_eq!(x.marks(), before);
 
-    // Array-dim KillSkillTimeRemaining -> VmError::Script, 0 writes.
+    // Array-dim KillSkillTimeRemaining: non-kill action (0) skips kill-skill fields; ISA_KilledEnemy -> VmError::Script, 0 writes.
     let bad_pc = x.make("Test.ArrayKillRemPC");
     let before = x.marks();
+    x.vm.call(x.fn_notify_instinct, Some(bad_pc), vec![Value::Byte(0)]).unwrap();
+    assert_eq!(x.marks(), before);
     let err = x
         .vm
-        .call(x.fn_notify_instinct, Some(bad_pc), vec![Value::Byte(0)])
+        .call(x.fn_notify_instinct, Some(bad_pc), vec![Value::Byte(ISA_KILLED_ENEMY)])
         .unwrap_err();
     assert!(matches!(err, VmError::Script { .. }), "{err:?}");
     assert_eq!(x.marks(), before);
@@ -1450,4 +1459,190 @@ fn hit_pack_off_registration_has_zero_native_shadows() {
     crate::hit::Pack.register(&mut x.vm).unwrap();
     let shadows = x.vm.native_shadows();
     assert!(shadows.is_empty(), "expected zero native shadows, got {shadows:?}");
+}
+
+#[test]
+fn r2_non_kill_action_skips_kill_skill_fields_and_respects_enum_resolution() {
+    // Bare WillowPlayerController without kill-skill fields passes ISA_FriendWentDown (10) and non-kill actions
+    // with 0 writes, while custom ISA_KilledEnemy enum index (7) enters kill-skill preflight.
+    let mut vm = Vm::new(
+        ObjectSpace::new(),
+        DefStore::new_empty(),
+        Rc::new(AttributeSystem::new_empty()),
+        ParityMode::Off,
+    );
+    let obj_cls = vm.space.classes.define("Core.Object", None, vec![]).unwrap();
+    let bare_pc_cls = vm
+        .space
+        .classes
+        .define(WILLOW_PC_CLASS, Some(obj_cls), vec![])
+        .unwrap();
+    let e_names = vec![
+        vm.space.names.intern("ISA_Zero"),
+        vm.space.names.intern("ISA_One"),
+        vm.space.names.intern("ISA_Two"),
+        vm.space.names.intern("ISA_Three"),
+        vm.space.names.intern("ISA_Four"),
+        vm.space.names.intern("ISA_Five"),
+        vm.space.names.intern("ISA_Six"),
+        vm.space.names.intern("ISA_KilledEnemy"),
+    ];
+    let eid = vm
+        .space
+        .classes
+        .define_enum("WillowGame.WillowPlayerController.EInstinctSkillActions", e_names)
+        .unwrap();
+    let p_action = decl(&mut vm, "Action", PropKind::Byte { enum_: Some(eid) });
+    let f = define_native_method(
+        &mut vm,
+        bare_pc_cls,
+        NOTIFY_INSTINCT_SKILL_ACTION,
+        "NotifyInstinctSkillAction",
+        "WillowPlayerController.NotifyInstinctSkillAction(byte)",
+        vec![p_action],
+        None,
+    );
+    register(&mut vm).unwrap();
+    let bare_pc = vm.space.alloc(bare_pc_cls, "BarePC", None, Origin::Runtime).unwrap();
+    let w0 = vm.space.heap.committed_writes();
+    // Action 10 (ISA_FriendWentDown) and action 2 (not ISA_KilledEnemy in this custom enum) are immediate no-ops.
+    for non_kill in [0u8, 2, 10] {
+        assert_eq!(vm.call(f, Some(bare_pc), vec![Value::Byte(non_kill)]).unwrap().ret, Value::None);
+    }
+    assert_eq!(vm.space.heap.committed_writes(), w0);
+    // Custom enum value 7 (ISA_KilledEnemy) enters kill-skill preflight and rejects missing fields write-free.
+    let err = vm.call(f, Some(bare_pc), vec![Value::Byte(7)]).unwrap_err();
+    assert!(matches!(err, VmError::Script { .. }), "custom ISA_KilledEnemy must enter preflight: {err:?}");
+    assert_eq!(vm.space.heap.committed_writes(), w0);
+}
+
+#[test]
+fn r2_has_trained_override_mutation_marks_subsequent_not_yet_after_partial_writes() {
+    let mut x = fx();
+    // Install an unloaded globals object so kill_skill_base_duration refuses with NotRead after HasTrainedASkillOfType.
+    let lazy_globals = x.lazy("WillowGame.WillowGlobals");
+    let mut q = WorldQuery::new();
+    q.set_globals(lazy_globals);
+    x.vm.add_service(q).unwrap();
+
+    let pc = x.make(WILLOW_PC_CLASS);
+    let tree = x.make(PLAYER_SKILL_TREE_CLASS);
+    let actor = x.make(ACTOR_CLASS);
+    let actor_cls = x.vm.space.heap.get(actor).unwrap().class;
+    let p_target = x.vm.space.prop(actor_cls, "bCanTarget").unwrap();
+    x.has_kill_skill.set(true);
+    x.has_kill_mutate.set(Some((actor, p_target)));
+    x.set(pc, "PlayerSkillTree", Value::Object(Some(tree)));
+    x.set(pc, "KillSkillDurationMultiplier", Value::Float(1.0));
+    let err = x
+        .vm
+        .call(x.fn_notify_instinct, Some(pc), vec![Value::Byte(ISA_KILLED_ENEMY)])
+        .unwrap_err();
+    assert!(
+        matches!(err, VmError::NotYet(ref n) if n.what.starts_with(PARTIAL_WRITES_PREFIX)),
+        "mutation inside HasTrainedASkillOfType must mark later NotYet after_partial_writes: {err:?}"
+    );
+}
+
+#[test]
+fn r2_kill_skill_duration_validates_struct_identity_and_row_players_slot() {
+    // 1. Selected row with wrong struct ty or missing/mistyped Players slot is rejected with VmError::Script.
+    let mut x = fx();
+    let (globals, gdef) = x.install_globals(vec![7.0]);
+    let pc = x.make(WILLOW_PC_CLASS);
+    let tree = x.make(PLAYER_SKILL_TREE_CLASS);
+    x.set(pc, "PlayerSkillTree", Value::Object(Some(tree)));
+    x.set(pc, "KillSkillDurationMultiplier", Value::Float(1.0));
+    x.has_kill_skill.set(true);
+
+    let gdef_cls = x.vm.space.heap.get(gdef).unwrap().class;
+    let p_arr = x.vm.space.prop(gdef_cls, "KillSkillDurationsPerPlayers").unwrap();
+
+    // 1a. Missing Players slot (truncated struct fields injected directly into slot).
+    let truncated = Value::Struct(Rc::new(StructValue {
+        ty: x.st_kill_skill_duration,
+        fields: vec![],
+    }));
+    *x.vm.space.slot_mut(gdef, PropAddr::scalar(p_arr)).unwrap() = Value::Array(Rc::new(vec![truncated]));
+    let err = x
+        .vm
+        .call(x.fn_notify_instinct, Some(pc), vec![Value::Byte(ISA_KILLED_ENEMY)])
+        .unwrap_err();
+    assert!(matches!(err, VmError::Script { .. }), "truncated row must error: {err:?}");
+
+    // 1b. Mistyped Players slot (Float instead of Int).
+    let bad_players = Value::Struct(Rc::new(StructValue {
+        ty: x.st_kill_skill_duration,
+        fields: vec![Value::Float(1.0), Value::Float(7.0)],
+    }));
+    *x.vm.space.slot_mut(gdef, PropAddr::scalar(p_arr)).unwrap() = Value::Array(Rc::new(vec![bad_players]));
+    let err = x
+        .vm
+        .call(x.fn_notify_instinct, Some(pc), vec![Value::Byte(ISA_KILLED_ENEMY)])
+        .unwrap_err();
+    assert!(matches!(err, VmError::Script { .. }), "non-int Players slot must error: {err:?}");
+
+    // 1c. Row with a different struct type id (same field layout, wrong struct identity).
+    let wrong_fields = vec![
+        decl(&mut x.vm, "Players", PropKind::Int),
+        decl(&mut x.vm, "Duration", PropKind::Float),
+    ];
+    let wrong_sid = x
+        .vm
+        .space
+        .classes
+        .define_struct("Test.FakeKillSkillDuration", None, wrong_fields)
+        .unwrap();
+    let wrong_row = Value::Struct(Rc::new(StructValue {
+        ty: wrong_sid,
+        fields: vec![Value::Int(1), Value::Float(7.0)],
+    }));
+    *x.vm.space.slot_mut(gdef, PropAddr::scalar(p_arr)).unwrap() = Value::Array(Rc::new(vec![wrong_row]));
+    let err = x
+        .vm
+        .call(x.fn_notify_instinct, Some(pc), vec![Value::Byte(ISA_KILLED_ENEMY)])
+        .unwrap_err();
+    assert!(matches!(err, VmError::Script { .. }), "wrong row struct ty must error: {err:?}");
+
+    // 2. Declared array element struct with wrong struct identity (not WillowGame.GlobalsDefinition.KillSkillDuration).
+    let obj_cls = x.vm.space.classes.by_path("Core.Object").unwrap();
+    let bad_gdef_props = vec![decl(
+        &mut x.vm,
+        "KillSkillDurationsPerPlayers",
+        PropKind::Array(Box::new(PropKind::Struct(wrong_sid))),
+    )];
+    let bad_gdef_cls = x
+        .vm
+        .space
+        .classes
+        .define("Test.BadGlobalsDef", Some(obj_cls), bad_gdef_props)
+        .unwrap();
+    let bad_gdef = x.vm.space.alloc(bad_gdef_cls, "BadGDef", None, Origin::Runtime).unwrap();
+    x.set(globals, "TheGlobalsDefinition", Value::Object(Some(bad_gdef)));
+    let err = x
+        .vm
+        .call(x.fn_notify_instinct, Some(pc), vec![Value::Byte(ISA_KILLED_ENEMY)])
+        .unwrap_err();
+    assert!(matches!(err, VmError::Script { .. }), "wrong declared struct identity must error: {err:?}");
+}
+
+#[test]
+fn r2_non_actor_damage_causer_interface_refuses_write_free_with_not_read() {
+    let mut x = fx();
+    let stats = x.make(PLAYER_STATS_CLASS);
+    let non_actor = x.make("Test.ToyAsset");
+    let before = x.marks();
+    let err = x
+        .vm
+        .call(
+            x.fn_inc_sw_stat,
+            Some(stats),
+            vec![Value::Class(None), Value::Object(None), Value::Interface(Some(non_actor))],
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead),
+        "non-Actor DamageCauser interface must refuse with NotRead, not silently map to Unknown: {err:?}"
+    );
+    assert_eq!(x.marks(), before);
 }
