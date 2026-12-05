@@ -5,6 +5,11 @@ analyst half of the clean room: **another lane implements this note.** Raw outpu
 `local/analysis/physx/`. The note is in our own words: no decompiler output, pseudo-code, addresses, offsets or listing
 structure. **Every rule here is UNVERIFIED in the running game.**
 
+> **Read since (2026-12-05, decision `2026-12-05-109`):** [NATIVE_WORLD_LEVEL_CONTROL_AND_SPAWN_GAPS.md](NATIVE_WORLD_LEVEL_CONTROL_AND_SPAWN_GAPS.md)
+> section 6 closes `physx_level.rs` (`L129` residency -> `LayerAbsent` / `NotPorted`, and `L138` `TermArticulated(NULL)`
+> teardown: no-op flag clear when `PhysicsAssetInstance == None`, else `LayerAbsent` rigid-body physics; `UNVERIFIED`
+> in the running game).
+
 **Why.** NATIVE_LINK1_RIGID_BODY_LAYER.md (#763, in review) predicts that `maya:8`'s next stop, after
 `InitializeRBPhysics`, is the unbound `Engine.GetPhysXLevel`. `WillowPawn.SetupSkeletalMeshPhysicsForPhysXEffects`
 calls it first. This note reads:

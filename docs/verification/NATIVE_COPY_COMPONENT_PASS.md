@@ -23,6 +23,11 @@ There is no bl-sdk session and no recorded live evidence on these steps. Raw out
 `local/analysis/ccp/`. This note is in our own words: no decompiler output, pseudo-code, addresses, offsets or
 listing structure. **Every rule here is UNVERIFIED** in the running game.
 
+> **Read since (2026-12-05, decision `2026-12-05-109`):** [NATIVE_WORLD_LEVEL_CONTROL_AND_SPAWN_GAPS.md](NATIVE_WORLD_LEVEL_CONTROL_AND_SPAWN_GAPS.md)
+> section 5 closes `control_arrays.rs` (`L167` / `L179` native `(u8)i` byte truncation with no >255 check and `L206`
+> `CPF_Transient` `ControlTickTag` + silent skip of duplicate `SkelControlTickArray` append; `UNVERIFIED` in the
+> running game).
+
 **Builds on:**
 - NATIVE_COPY_ANIM_TREE.md (#551, `research/rust-copy-anim-tree` 4a363c0c), section 2, whose step 5 this note reads;
 - NATIVE_ANIM_NODE_INIT.md (#566, 07b2dd68), the per-node initialisation;
