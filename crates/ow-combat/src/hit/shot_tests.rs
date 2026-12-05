@@ -790,11 +790,39 @@ fn impact_responses_surface_lookup_disable_regular_damage_and_run_behaviors_with
     assert!(!td_ran, "preflight refused before TakeDamage");
     assert_eq!(x.counters(), before, "zero writes before refusal");
 
-    // (e) IDamageSurface actor with absent HitInfo refuses with NotRead and zero writes.
+    // (e) IDamageSurface actor with absent HitInfo refuses with NotRead and zero writes;
+    // residency is required only on IDamageSurface actors (plain non-IDamageSurface stand-in returns SURFACE_DEFAULT).
     let before = x.counters();
     let err = damage_surface_type_from_impact(&mut x.vm, Some(surf_actor), None).unwrap_err();
     assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead), "{err}");
     assert_eq!(x.counters(), before, "zero writes on absent HitInfo");
+
+    let plain_cls = x.vm.space.heap.get(plain_actor).unwrap().class;
+    let lazy_plain = x
+        .vm
+        .space
+        .alloc_stand_in(plain_cls, "LazyPlain", ow_object::heap::Origin::Default { class: plain_cls })
+        .unwrap();
+    let before = x.counters();
+    assert_eq!(
+        damage_surface_type_from_impact(&mut x.vm, Some(lazy_plain), None).unwrap(),
+        SURFACE_DEFAULT
+    );
+    assert_eq!(x.counters(), before, "zero writes on non-IDamageSurface stand-in");
+
+    let surf_cls = x.vm.space.heap.get(surf_actor).unwrap().class;
+    let lazy_surf = x
+        .vm
+        .space
+        .alloc_stand_in(surf_cls, "LazySurf", ow_object::heap::Origin::Default { class: surf_cls })
+        .unwrap();
+    // Ensure surf_cls has at least one slot or clear slots on a live object with fields if needed; check via stand-in when slot_count > 0.
+    let before = x.counters();
+    if x.vm.space.classes.get_layout(surf_cls).is_some_and(|l| l.slot_count() > 0) {
+        let err = damage_surface_type_from_impact(&mut x.vm, Some(lazy_surf), None).unwrap_err();
+        assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead), "{err}");
+        assert_eq!(x.counters(), before, "zero writes on IDamageSurface stand-in");
+    }
 
     // (f) Runtime error inside Behavior_Explode after mutating state marks partial writes.
     fail_explode.set(true);

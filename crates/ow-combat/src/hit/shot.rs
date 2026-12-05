@@ -995,11 +995,15 @@ pub fn damage_surface_type_from_impact(
 ) -> Result<u8, VmError> {
     const WHAT: &str = "WillowWeapon.GetDamageSurfaceTypeFromImpact";
     let Some(actor) = hit_actor else { return Ok(SURFACE_DEFAULT) };
-    check_resident(vm, actor, WHAT)?;
+    let class = vm
+        .space
+        .heap
+        .get(actor)
+        .map_err(|e| error(format!("{WHAT}: object is not live ({e})")))?
+        .class;
     let Some(iface) = vm.space.classes.by_path(DAMAGE_SURFACE_INTERFACE) else {
         return Ok(SURFACE_DEFAULT);
     };
-    let class = vm.space.heap.get(actor)?.class;
     let implements = match vm.implements_read_only(class, iface)? {
         Some(yes) => yes,
         None => {
@@ -1013,6 +1017,8 @@ pub fn damage_surface_type_from_impact(
     if !implements {
         return Ok(SURFACE_DEFAULT);
     }
+    // Only check actor residency when it actually implements IDamageSurface and will be dereferenced.
+    check_resident(vm, actor, WHAT)?;
     let state = vm.space.heap.get(actor)?.state;
     let f = match vm.find_loaded_method(class, "GetDamageSurfaceTypeFromHit", state) {
         None => {
