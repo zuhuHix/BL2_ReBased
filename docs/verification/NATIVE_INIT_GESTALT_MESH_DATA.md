@@ -21,6 +21,11 @@ render-side ruling, so the gestalt component state is a port item. This note say
 native does with it, and what one implementer needs to port both natives as one layer. Nothing binds this native on
 main or on any open head.
 
+**Read since (2026-12-05, decision `2026-12-05-89`):** `docs/verification/NATIVE_GESTALT_AND_ACTOR_TAKE_GAPS.md`
+section 2 confirms self-copy (`this == ComponentToCopyFrom`) is an exact no-op (array copy helpers guard
+`this != &other`) and reclassifies `RECEIVER_NOT_LOADED`, `ARGUMENT_NOT_LOADED`, and `NOT_DECODED` in
+`crates/ow-inventory/src/gestalt.rs` to `NotPorted` (UNVERIFIED in game).
+
 ## 1. Callers (script)
 
 `InitGestaltMeshDataFromOther(SkeletalMeshComponent ComponentToCopyFrom)` is a native with no return value. Its
