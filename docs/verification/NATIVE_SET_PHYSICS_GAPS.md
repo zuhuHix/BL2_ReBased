@@ -1,8 +1,10 @@
 # Native rules for remaining `Actor.SetPhysics`, `FindBase`, and `SetBase` gaps (2026-12-05)
 
-AI-assisted (Antigravity), analyst lane `ANALYST-SET-PHYSICS-GAPS` (decision `2026-12-05-NNN`). Closes the remaining
-unread native gaps (`NotRead`) in `crates/ow-world/src/world/set_physics.rs` (and the `Pawn` / `WillowAIPawn` `SetBase`
-overrides blocking `BASE_CLEAR` and `BASE_SETTER`) across the entire `Engine.Actor` class hierarchy.
+AI-assisted (Antigravity), analyst lane `ANALYST-SET-PHYSICS-GAPS` (decision `2026-12-05-27`). Supplies clean-room
+behavioural contracts for a follow-up implementation lane to close the remaining unread native gaps (`NotRead`) in
+`crates/ow-world/src/world/set_physics.rs` (and the `Pawn` / `WillowAIPawn` `SetBase` overrides blocking `BASE_CLEAR`
+and `BASE_SETTER`) across the entire `Engine.Actor` class hierarchy (runtime refusals remain on `main` until
+implemented).
 
 **How it was read.** No `bl-sdk` session was granted and no live evidence was recorded for this pass. Native behaviour
 was read from the installed `Borderlands2.exe` with Ghidra 12.1.4 in read-only mode under the machine run lock
@@ -263,9 +265,8 @@ When `SingleLineCheck` tests a candidate `CylinderComponent` (with center `C` fr
 - **`BASE_CANDIDATE`:** for candidate primitives under `NoLevelBaseSearch` whose owner filter (`NATIVE_FLOOR_TRACE_FLAGS.md`
   section 3) rejects them — or for `CylinderComponent` candidates that `LineCheck` (section 5.1) reports as clear — no
   floor hit occurs. Non-cylinder candidate primitives (`StaticMeshComponent`, `SkeletalMeshComponent`, `BrushComponent`,
-  `TerrainComponent`) still require mesh/collision geometry (`LayerAbsent` / `NotRead`), and the three unread owner
-  filter subcases (`Volume.bPawnsOnly`, Willow interactive-object/blocking-mesh unnamed bits) keep `NotRead` if
-  reached.
+  `TerrainComponent`) require unported mesh/collision geometry (`LayerAbsent`), and the three unread owner filter
+  subcases (`Volume.bPawnsOnly`, Willow interactive-object/blocking-mesh unnamed bits) keep `NotRead` if reached.
 
 ---
 
@@ -278,8 +279,8 @@ All preflight checks remain strictly load-free and write-free; `ParityMode::Refe
    - `WillowGame.WillowAIPawn` -> `WillowAIPawn` + `WillowPawn` + `Pawn` + `Actor`.
    - `WillowGame.WillowPawn`, `WillowGame.WillowPlayerPawn` -> `WillowPawn` + `Pawn` + `Actor`.
    - `Engine.SVehicle` and its subclasses (`WillowVehicleBase`, `WillowVehicle`, `WillowWeaponPawn`, `WillowVehicle_*`)
-     -> `SVehicle` mode gate (`PHYS_RigidBody`, `PHYS_None`, `PHYS_Interpolating`, or `bAllowPhysFlying &&
-     PHYS_Flying`; else early no-op), then `Pawn` + `Actor`.
+     -> `SVehicle` mode gate (`PHYS_RigidBody`, `PHYS_None`, `PHYS_Interpolating`, or `PHYS_Flying` when
+     `bAllowPhysFlying` is true; else early no-op), then `Pawn` + `Actor`.
    - `Engine.Pawn`, `Engine.Vehicle`, `Engine.Scout`, `WillowGame.WillowScout`, `Engine.MatineePawn`,
      `GameFramework.GamePawn`, `GearboxFramework.GearboxPawn` -> `Pawn` + `Actor`.
    - `Engine.ApexDestructibleActor`, `WillowGame.WillowAICranePawn` -> early no-op (nothing read or written).
@@ -288,39 +289,45 @@ All preflight checks remain strictly load-free and write-free; `ParityMode::Refe
 2. **`WillowAIPawn` `NAV_MESH` and `RIGID_EVENT`:**
    - For `mode == PHYS_NavMeshWalking (12)`: read `MyWillowMind` (require residency if non-`None`) and `WillowNav`
      (require residency if non-`None`). If either is `None`, continue with `mode = 12`. If both are non-`None`:
-     - If `old != 12` and `WillowNav.FixMode != PathFix_Failed (4)`, return `NotYet { LayerAbsent }` (nav-mesh
+     - When `old != 12` and `WillowNav.FixMode != PathFix_Failed (4)`, refuse write-free with `LayerAbsent` (nav-mesh
        geometry absent in headless world) before any write.
      - Otherwise (either `old == 12` or `FixMode == PathFix_Failed`), read `CachedPathParams.SearchExtent`: if zero,
-       continue with `mode = 12`; if non-zero, test `ActiveSpecialNavMeshMove == 2`, `Outer`/pawn `Base.Physics == 7`,
-       and `Anchor.NavMesh == None || Anchor.PolyIdx < 0` (refusing with `LayerAbsent` only if `Anchor.NavMesh != None`
-       and `Anchor.PolyIdx >= 0`, which needs `GBXNavMesh`'s native polygon count); downgrade `mode` to
-       `PHYS_Walking (1)` if incompatible or anchor invalid.
-   - For `mode == PHYS_RigidBody (10)` with `!bTearOff && Role != ROLE_Authority`: preflight `WillowAIPawn.Stagger`
-     (1 scalar `Object` parameter, loaded code) and dispatch `Stagger(None)` at commit BEFORE the `bHardAttach` /
-     same-mode exits (keeping preflight validation before any write).
+       continue with `mode = 12`; if non-zero, test `ActiveSpecialNavMeshMove == 2`, `Outer`/pawn `Base.Physics == 7`
+       (requiring `Outer`/pawn and its non-`None` `Base` to be resident, refusing load-free `NotRead` if unloaded), and
+       whether `Anchor.NavMesh` is `None` or `Anchor.PolyIdx < 0` (refusing write-free with `LayerAbsent` only when
+       `Anchor.NavMesh` is non-`None` and `Anchor.PolyIdx >= 0`, which needs `GBXNavMesh`'s native polygon count);
+       downgrade `mode` to `PHYS_Walking (1)` if incompatible or anchor invalid.
+   - For `mode == PHYS_RigidBody (10)` with `bTearOff` false and `Role != ROLE_Authority`: preflight
+     `WillowAIPawn.Stagger` (1 scalar `Object` parameter, loaded code) before any write, and dispatch `Stagger(None)`
+     at commit BEFORE the `bHardAttach` / same-mode exits (marking any subsequent failure after `Stagger(None)` has
+     mutated state `after_partial_writes`).
 3. **`BASE_CLEAR` and `BASE_SETTER` via `set_base.rs`:**
    - Extend `set_base.rs` to cover all 410 `Actor` classes using section 3.2:
      - `Engine.Actor` (and every non-`Pawn` `Actor` subclass): existing `AActor::SetBase` body.
      - `Engine.Pawn` and non-`WillowAIPawn` `Pawn` subclasses: write `Pawn.Floor = NewFloor`, then `AActor::SetBase`.
-     - `WillowGame.WillowAIPawn` (and `WillowAICranePawn`, `DeployableTurretActor`): save `Pawn.Floor`, run `Pawn`'s
-       `SetBase`, then restore `Pawn.Floor` if `AIClass != None && AIClass.bIsCrawler` and saved `Floor != (0, 0, 0)`.
+     - `WillowGame.WillowAIPawn` (and `WillowAICranePawn`, `DeployableTurretActor`): preflight `AIClass` residency when
+       non-`None`, save `Pawn.Floor`, run `Pawn`'s `SetBase`, and restore `Pawn.Floor` when `AIClass` is non-`None`
+       with `AIClass.bIsCrawler` true and saved `Floor != (0, 0, 0)`.
    - In `set_physics.rs`:
-     - On `BASE_CLEAR` (non-base-search mode `!= PHYS_Interpolating` with `Base != None`): preflight and commit
-       `SetBase(None, (0, 0, 1), None, None)` via `set_base.rs` right after writing `Physics` (matching native order!).
+     - On `BASE_CLEAR` (non-base-search mode other than `PHYS_Interpolating` with `Base != None`): preflight and commit
+       `SetBase(None, (0, 0, 1), None, None)` via `set_base.rs` right after writing `Physics` (matching native order;
+       marking any post-write failure inside `Detach`/`BaseChange` `after_partial_writes`).
      - On `BASE_SETTER` (base-search mode when `FindBase` yields `outActor != Base`, including `outActor == None` under
        `NoLevelBaseSearch` with `Base != None`): preflight and commit `SetBase(outActor, outNormal, None, None)` via
-       `set_base.rs` right after writing `Physics`!
+       `set_base.rs` right after writing `Physics` (marking any post-write failure inside `Detach`/`Attach`/`BaseChange`
+       `after_partial_writes`).
      - On `NavigationPoint` / `TargetPoint` / `DynamicPylon` with `WorldInfo.bBegunPlay == true`: `FindBase` is an
-       exact no-op (skips floor trace and base setter completely!).
+       exact no-op (skips floor trace and base setter completely).
 4. **`BASE_EXTENT`:** in `swept_box()`, if `CollisionComponent == None`, use `Location` as trace start and call
    `bounding_cylinder::answer(vm, actor)` for `(radius, half_height)`; if `CollisionComponent` is a non-cylinder
    `PrimitiveComponent`, use `Location + CollisionComponent.Translation` as trace start and call
    `bounding_cylinder::answer(vm, actor)` for `(radius, half_height)`.
-5. **`BASE_CANDIDATE` (optional cylinder test under `NoLevelBaseSearch`):** for a `CylinderComponent` candidate whose
-   owner filter is known (`NATIVE_FLOOR_TRACE_FLAGS.md` section 3), `UCylinderComponent::LineCheck` (section 5.1) may
-   be evaluated to either dismiss misses (for example, starting strictly inside the expanded cylinder, or horizontal
-   distance strictly beyond `Ex + CollisionRadius`) or produce the nearest hit `(Hit.Actor, Hit.Normal)` for `SetBase`.
-   Non-cylinder candidates and unread Willow/Volume filter subcases retain `NotRead` / `LayerAbsent`.
+5. **`BASE_CANDIDATE` (cylinder test under `NoLevelBaseSearch`):** for a `CylinderComponent` candidate whose owner
+   filter is known (`NATIVE_FLOOR_TRACE_FLAGS.md` section 3), evaluate `UCylinderComponent::LineCheck` (section 5.1) to
+   either dismiss misses (for example, starting strictly inside the expanded cylinder, or horizontal distance strictly
+   beyond `Ex + CollisionRadius`) or produce the nearest hit `(Hit.Actor, Hit.Normal)` for `SetBase`. Non-cylinder
+   candidates refuse write-free with `LayerAbsent` (mesh/collision geometry), and unread Willow/Volume filter subcases
+   keep `NotRead`.
 
 ---
 
@@ -336,7 +343,8 @@ Use synthetic fixtures only (`AGENTS.md` rule 9):
    - `DeployableTurretActor` asked for `PHYS_Falling` writes `PHYS_Custom (14)` instead.
    - `ApexDestructibleActor` and `WillowAICranePawn` ignore all `SetPhysics` calls (no writes, no events).
 2. **`WillowAIPawn` `NAV_MESH` and `RIGID_EVENT`:**
-   - `PHYS_NavMeshWalking` with `MyWillowMind == None` or `WillowNav == None` writes `Physics = 12` cleanly.
+   - `PHYS_NavMeshWalking` with `MyWillowMind == None` or `WillowNav == None` writes `Physics = 12` cleanly; with
+     `old != 12` and `FixMode != PathFix_Failed (4)` refuses write-free with `LayerAbsent` (leaving `Physics` untouched).
    - `PHYS_NavMeshWalking` with `FixMode == PathFix_Failed (4)`, non-zero `SearchExtent`, and `Anchor.NavMesh == None`
      downgrades to `PHYS_Walking (1)` (and sets `bForceFloorCheck`).
    - `PHYS_RigidBody` with `bTearOff == false` and `Role != ROLE_Authority` dispatches `Stagger(None)` even when
@@ -345,7 +353,7 @@ Use synthetic fixtures only (`AGENTS.md` rule 9):
    - `Pawn` transitioning from `PHYS_Walking` (with `Base` set) to `PHYS_Falling` clears `Base` to `None`, updates
      `Pawn.Floor` to `(0, 0, 1)`, removes itself from old base's `Attached`, and fires `Detach`/`BaseChange`.
    - `WillowAIPawn` with `AIClass.bIsCrawler == true` and non-zero `Floor` preserves its previous `Floor` across
-     `SetBase`, while a non-crawler `WillowAIPawn` updates `Floor`.
+     `SetBase`, while a non-crawler `WillowAIPawn` updates `Floor`; unloaded `AIClass` refuses write-free with `NotRead`.
    - `NavigationPoint` / `DynamicPylon` with `WorldInfo.bBegunPlay == true` skips `FindBase` completely on
      `SetPhysics(PHYS_None)`.
 4. **`BASE_EXTENT` and `CylinderComponent::LineCheck`:**

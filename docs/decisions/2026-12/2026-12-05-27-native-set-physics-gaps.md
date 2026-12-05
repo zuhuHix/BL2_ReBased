@@ -1,8 +1,9 @@
 ## 2026-12-05: Native rules for remaining `Actor.SetPhysics`, `FindBase`, and `SetBase` gaps
 
-AI-assisted (Antigravity). Analyst lane `ANALYST-SET-PHYSICS-GAPS` (docs only, clean room, closing the remaining
-`NotRead` stops in `crates/ow-world/src/world/set_physics.rs` and expanding `SetBase` / `FindBase` coverage across all
-410 `Engine.Actor` subclasses).
+AI-assisted (Antigravity). Analyst lane `ANALYST-SET-PHYSICS-GAPS` (docs only, clean room, supplying behavioural
+contracts for a follow-up implementation lane to close the remaining `NotRead` stops in
+`crates/ow-world/src/world/set_physics.rs` and expand `SetBase` / `FindBase` coverage across all 410 `Engine.Actor`
+subclasses; runtime refusals remain on `main` until implemented).
 
 ### Context
 
@@ -19,8 +20,8 @@ Record the own-words native behaviour and `ParityMode::Off` implementation contr
 
 1. **Full 410-class `Engine.Actor` `setPhysics` census (339 native + 71 script-only):** exactly 7 distinct native
    implementations exist across the nine cooked code packages — `Engine.Actor` (318 native), `Engine.Pawn` (7 native),
-   `Engine.SVehicle` (8 native: forwards only `PHYS_RigidBody`, `PHYS_None`, `PHYS_Interpolating`, or
-   `bAllowPhysFlying && PHYS_Flying`; ignores all other modes), `WillowGame.WillowPawn` (2 native: `WillowPawn`,
+   `Engine.SVehicle` (8 native: forwards only `PHYS_RigidBody`, `PHYS_None`, `PHYS_Interpolating`, or `PHYS_Flying`
+   when `bAllowPhysFlying` is true; ignores all other modes), `WillowGame.WillowPawn` (2 native: `WillowPawn`,
    `WillowPlayerPawn`), `WillowGame.WillowAIPawn` (1 native), `WillowGame.DeployableTurretActor` (1 native: forces
    `PHYS_Custom (14)` into `WillowAIPawn`), and `Engine.ApexDestructibleActor` / `WillowGame.WillowAICranePawn` (2
    native: exact no-op).
@@ -29,14 +30,14 @@ Record the own-words native behaviour and `ParityMode::Off` implementation contr
    `Physics != 12` (no-op if `FixMode == PathFix_Failed (4)`, else nav-mesh geometry) and downgrades to
    `PHYS_Walking (1)` when `CachedPathParams.SearchExtent != (0, 0, 0)` and either the actor is based on a
    `PHYS_Interpolating` base, `ActiveSpecialNavMeshMove == GBXNAVSPECIALMOVE_ForceMoveToDestination (2)`, or `Anchor`
-   is invalid. `PHYS_RigidBody (10)` with `!bTearOff && Role != ROLE_Authority` dispatches `WillowAIPawn.Stagger(None)`
-   before the `bHardAttach` and same-mode gates.
+   is invalid. `PHYS_RigidBody (10)` with `bTearOff` false and `Role != ROLE_Authority` dispatches
+   `WillowAIPawn.Stagger(None)` before the `bHardAttach` and same-mode gates.
 3. **Full 410-class `SetBase` census (`BASE_CLEAR` and `BASE_SETTER`):** `AActor::setPhysics` clears `Base` via
    `SetBase(None, (0, 0, 1), true, None, None)` and `AActor::FindBase` calls `SetBase(outActor, outNormal, true, None,
    None)` when `outActor != Base`. Across all 410 `Actor` classes, `SetBase` has only 3 distinct behaviours:
    `Engine.Actor` (319 native classes including 5 identical thunks), `Engine.Pawn` (17 native classes: writes
    `Pawn.Floor = NewFloor` before `AActor::SetBase`), and `WillowGame.WillowAIPawn` (3 native classes: restores prior
-   non-zero `Pawn.Floor` after `Pawn`'s `SetBase` when `AIClass != None && AIClass.bIsCrawler`).
+   non-zero `Pawn.Floor` after `Pawn`'s `SetBase` when `AIClass` is non-`None` with `AIClass.bIsCrawler` true).
 4. **Full 410-class `FindBase` / `FindFloor` census and `BASE_EXTENT`:** `AActor::GetCylinderExtent` falls back to
    `Actor.GetBoundingCylinder` when `CollisionComponent` is `None` or not a `CylinderComponent` (using `Location` alone
    when `CollisionComponent == None`). `NavigationPoint`, `TargetPoint`, and `DynamicPylon` `FindBase` are exact no-ops
@@ -51,4 +52,4 @@ Record the own-words native behaviour and `ParityMode::Off` implementation contr
 - **UNVERIFIED in the running game:** all rules come from read-only Ghidra analysis of `Borderlands2.exe` under
   `tools/ue_lock.ps1` and full 410-class cooked UPK inspection across all nine code packages.
 - Docs-only lane: no runtime code edited and no Rust or C++ test suites run; verified with
-  `tools/leak_gate.py --range origin/main..HEAD` and `git diff --check origin/main..HEAD`.
+  `python tools/decisions_index.py --check`, `python -I -S tools/leak_gate.py`, and `git diff --check`.
