@@ -133,16 +133,22 @@ struct Fixture {
     cyl_c: ClassId,
     skel_comp_c: ClassId,
     inv_c: ClassId,
+    engine_weapon_c: ClassId,
     weapon_c: ClassId,
     item_c: ClassId,
     inv_sub_c: ClassId,
     drop_list_c: ClassId,
     pickup_c: ClassId,
     leviathan_c: ClassId,
+    lerp_ctrl_c: ClassId,
+    flap_ctrl_c: ClassId,
+    rot_bone_ctrl_c: ClassId,
+    rot_s: StructId,
     pointer_s: StructId,
     attachment_s: StructId,
     weapon_def_s: StructId,
     item_def_s: StructId,
+    bone_ctrl_entry_s: StructId,
 }
 
 fn define_fixture_unbound(parity: ParityMode) -> Fixture {
@@ -307,17 +313,86 @@ fn define_fixture_unbound(parity: ParityMode) -> Fixture {
         .define("Engine.WillowInventory", Some(actor_c), vec![])
         .unwrap();
 
+    let engine_weapon_props = vec![decl(&mut space, "FireInterval", PropKind::FloatAttribute)];
+    let engine_weapon_c = space
+        .classes
+        .define("Engine.Weapon", Some(inv_c), engine_weapon_props)
+        .unwrap();
+
+    let bone_ctrl_entry_s = {
+        let f = vec![
+            decl(&mut space, "BoneController", obj_kind.clone()),
+            decl(&mut space, "BoneControlType", PropKind::Byte { enum_: None }),
+            decl(&mut space, "SourcePartType", PropKind::Byte { enum_: None }),
+        ];
+        space
+            .classes
+            .define_struct("WillowGame.WillowWeapon.WeaponBoneControllerInstance", None, f)
+            .unwrap()
+    };
+
     let weapon_props = vec![
         decl(&mut space, "DefinitionData", PropKind::Struct(weapon_def_s)),
         decl(
             &mut space,
             "WeaponPartBoneControllers",
-            PropKind::Array(Box::new(obj_kind.clone())),
+            PropKind::Array(Box::new(PropKind::Struct(bone_ctrl_entry_s))),
         ),
     ];
     let weapon_c = space
         .classes
-        .define("WillowGame.WillowWeapon", Some(inv_c), weapon_props)
+        .define("WillowGame.WillowWeapon", Some(engine_weapon_c), weapon_props)
+        .unwrap();
+
+    let skel_ctrl_base_props = vec![decl(&mut space, "ControlName", PropKind::Name)];
+    let skel_ctrl_base_c = space
+        .classes
+        .define("Engine.SkelControlBase", Some(object_c), skel_ctrl_base_props)
+        .unwrap();
+    let skel_ctrl_single_props = vec![decl(&mut space, "BoneRotation", PropKind::Struct(rot_s))];
+    let skel_ctrl_single_c = space
+        .classes
+        .define("Engine.SkelControlSingleBone", Some(skel_ctrl_base_c), skel_ctrl_single_props)
+        .unwrap();
+    let lerp_props = vec![
+        decl(&mut space, "IncrementSize", PropKind::Float),
+        decl(&mut space, "RotationRate", PropKind::Float),
+        decl(&mut space, "bAdjustRotationRateByFireInterval", PropKind::Bool),
+        decl(&mut space, "StartRotation", PropKind::Struct(rot_s)),
+        decl(&mut space, "RotationExtent", PropKind::Struct(rot_s)),
+        decl(&mut space, "DestinationRotation", PropKind::Struct(rot_s)),
+        decl(&mut space, "RemainingRotations", PropKind::Float),
+        decl(&mut space, "CurrentRotationRate", PropKind::Float),
+    ];
+    let lerp_ctrl_c = space
+        .classes
+        .define("WillowGame.WillowSkelControlLerpSingleBone", Some(skel_ctrl_single_c), lerp_props)
+        .unwrap();
+    let rot_firing_props = |sp: &mut ObjectSpace| {
+        vec![
+            decl(sp, "BlendPercent", PropKind::Float),
+            decl(sp, "BlendPercentRate", PropKind::Float),
+            decl(sp, "BlendPercentRateDelay", PropKind::Float),
+            decl(sp, "bPaused", PropKind::Bool),
+        ]
+    };
+    let flap_props = rot_firing_props(&mut space);
+    let flap_ctrl_c = space
+        .classes
+        .define(
+            "WillowGame.WillowSkelControl_RotateFlapFromFiring",
+            Some(skel_ctrl_single_c),
+            flap_props,
+        )
+        .unwrap();
+    let rot_bone_props = rot_firing_props(&mut space);
+    let rot_bone_ctrl_c = space
+        .classes
+        .define(
+            "WillowGame.WillowSkelControl_RotateWeaponBoneFromFiring",
+            Some(skel_ctrl_single_c),
+            rot_bone_props,
+        )
         .unwrap();
 
     let item_props = vec![decl(&mut space, "DefinitionData", PropKind::Struct(item_def_s))];
@@ -560,16 +635,22 @@ fn define_fixture_unbound(parity: ParityMode) -> Fixture {
         cyl_c,
         skel_comp_c,
         inv_c,
+        engine_weapon_c,
         weapon_c,
         item_c,
         inv_sub_c,
         drop_list_c,
         pickup_c,
         leviathan_c,
+        lerp_ctrl_c,
+        flap_ctrl_c,
+        rot_bone_ctrl_c,
+        rot_s,
         pointer_s,
         attachment_s,
         weapon_def_s,
         item_def_s,
+        bone_ctrl_entry_s,
     }
 }
 
@@ -713,14 +794,14 @@ fn oracle_3_leviathan_telemetry_no_ops_and_preflight() {
 
     assert_eq!(marks(&fx.vm), before);
 
-    // Unloaded inventory refuses with NotRead, write-free / load-free.
+    // Unloaded inventory refuses with NotPorted (host residency, gaps section 3.1), write-free / load-free.
     let ny = expect_not_yet(call(
         &mut fx.vm,
         RECORD_ITEM_SPAWNED_ALL,
         Some(svc),
         vec![Value::Byte(3), Value::Object(Some(unloaded))],
     ));
-    assert_eq!(ny.missing, Missing::NotRead);
+    assert_eq!(ny.missing, Missing::NotPorted);
     assert_eq!(marks(&fx.vm), before);
 
     // Wrong argument kind refuses with VmError::Script.
@@ -758,6 +839,7 @@ fn oracle_4_inventory_get_unique_id() {
     );
 
     let base_inv = alloc(&mut fx.vm, fx.inv_c, "BaseInv");
+    let engine_wpn = alloc(&mut fx.vm, fx.engine_weapon_c, "EngineWpn");
     let sub_inv = alloc(&mut fx.vm, fx.inv_sub_c, "UnknownInvSub");
     let actor = alloc(&mut fx.vm, fx.actor_c, "NotAnInv");
 
@@ -790,10 +872,15 @@ fn oracle_4_inventory_get_unique_id() {
         call(&mut fx.vm, INV_GET_UNIQUE_ID, Some(base_inv), vec![]).unwrap().ret,
         Value::Int(0)
     );
+    // Gaps section 3.2: Engine.Weapon shares Engine.WillowInventory's 0-returning stub.
+    assert_eq!(
+        call(&mut fx.vm, INV_GET_UNIQUE_ID, Some(engine_wpn), vec![]).unwrap().ret,
+        Value::Int(0)
+    );
 
-    // Unknown WillowInventory subclass refuses with NotRead.
+    // Unknown synthetic WillowInventory subclass outside 15-class census refuses with NotPorted.
     let ny = expect_not_yet(call(&mut fx.vm, INV_GET_UNIQUE_ID, Some(sub_inv), vec![]));
-    assert_eq!(ny.missing, Missing::NotRead);
+    assert_eq!(ny.missing, Missing::NotPorted);
     assert!(ny.what.contains("unknown WillowInventory subclass"));
 
     // Mistyped receiver or mistyped DefinitionData refuses with VmError::Script.
@@ -1680,10 +1767,14 @@ fn oracle_9_weapon_bone_control_and_r2_headless_presentation_setting() {
     let mut fx = define_fixture(ParityMode::Off);
     let wpn = alloc(&mut fx.vm, fx.weapon_c, "Weapon0");
     let mesh_comp = alloc(&mut fx.vm, fx.skel_comp_c, "WeaponMesh");
-    let ctrl = alloc(&mut fx.vm, fx.object_c, "BoneCtrl0");
+    let ctrl_unknown = alloc(&mut fx.vm, fx.object_c, "BoneCtrlUnknown");
     let ctrl_name = fx.vm.space.names.intern("ReloadCtrl");
+    let none_name = fx.vm.space.names.intern("None");
+    let barrel_name = fx.vm.space.names.intern("BarrelSpin");
+    let flap_name = fx.vm.space.names.intern("SideFlap");
+    let bone_name = fx.vm.space.names.intern("BoltSlide");
 
-    // 1. NotifyWeaponBoneControl: empty WeaponPartBoneControllers is exact no-op; non-empty refuses NotRead.
+    // 1. NotifyWeaponBoneControl: empty WeaponPartBoneControllers is exact no-op.
     let m0 = marks(&fx.vm);
     call(
         &mut fx.vm,
@@ -1694,21 +1785,181 @@ fn oracle_9_weapon_bone_control_and_r2_headless_presentation_setting() {
     .unwrap();
     assert_eq!(marks(&fx.vm), m0);
 
-    write_prop(
-        &mut fx.vm,
-        wpn,
-        "WeaponPartBoneControllers",
-        make_array(vec![Value::Object(Some(ctrl))]),
+    // Unknown IWeaponBoneController class outside 3-class census refuses with NotPorted (write-free).
+    let entry_s = fx.bone_ctrl_entry_s;
+    let unknown_entry = make_struct(
+        entry_s,
+        vec![Value::Object(Some(ctrl_unknown)), Value::Byte(0), Value::Byte(2)],
     );
+    write_prop(&mut fx.vm, wpn, "WeaponPartBoneControllers", make_array(vec![unknown_entry]));
     let m_non_empty = marks(&fx.vm);
     let ny = expect_not_yet(call(
         &mut fx.vm,
         WEAPON_NOTIFY_BONE_CONTROL,
         Some(wpn),
-        vec![Value::Name(ctrl_name), Value::Byte(1)],
+        vec![Value::Name(none_name), Value::Byte(1)],
     ));
-    assert_eq!(ny.missing, Missing::NotRead);
+    assert_eq!(ny.missing, Missing::NotPorted);
     assert_eq!(marks(&fx.vm), m_non_empty);
+
+    // Complete 3-class IWeaponBoneController dispatch across actions 0..=4, Filter, and ControlName (gaps 3.3).
+    let lerp = alloc(&mut fx.vm, fx.lerp_ctrl_c, "Lerp0");
+    write_prop(&mut fx.vm, lerp, "ControlName", Value::Name(barrel_name));
+    write_prop(&mut fx.vm, lerp, "IncrementSize", Value::Float(0.5));
+    write_prop(&mut fx.vm, lerp, "RotationRate", Value::Float(4.0));
+    write_prop(&mut fx.vm, lerp, "bAdjustRotationRateByFireInterval", Value::Bool(true));
+    write_prop(&mut fx.vm, lerp, "StartRotation", make_rot(fx.rot_s, 100, 200, 300));
+    // Pitch 65536 * 0.5 = 32768 -> i16 truncation = -32768!
+    write_prop(&mut fx.vm, lerp, "RotationExtent", make_rot(fx.rot_s, 65536, 16384, -8192));
+    write_prop(&mut fx.vm, wpn, "FireInterval", Value::Float(0.25));
+
+    let flap = alloc(&mut fx.vm, fx.flap_ctrl_c, "Flap0");
+    write_prop(&mut fx.vm, flap, "ControlName", Value::Name(flap_name));
+    write_prop(&mut fx.vm, flap, "BlendPercent", Value::Float(0.75));
+    write_prop(&mut fx.vm, flap, "BlendPercentRate", Value::Float(2.0));
+    write_prop(&mut fx.vm, flap, "BlendPercentRateDelay", Value::Float(0.5));
+    write_prop(&mut fx.vm, flap, "BoneRotation", make_rot(fx.rot_s, 11, 22, 33));
+
+    let rot_bone = alloc(&mut fx.vm, fx.rot_bone_ctrl_c, "RotBone0");
+    write_prop(&mut fx.vm, rot_bone, "ControlName", Value::Name(bone_name));
+    write_prop(&mut fx.vm, rot_bone, "BlendPercent", Value::Float(0.5));
+    write_prop(&mut fx.vm, rot_bone, "BoneRotation", make_rot(fx.rot_s, 5, 6, 7));
+
+    let entries = vec![
+        make_struct(entry_s, vec![Value::Object(None), Value::Byte(0), Value::Byte(0)]),
+        make_struct(entry_s, vec![Value::Object(Some(lerp)), Value::Byte(0), Value::Byte(1)]),
+        make_struct(entry_s, vec![Value::Object(Some(flap)), Value::Byte(0), Value::Byte(2)]),
+        make_struct(entry_s, vec![Value::Object(Some(rot_bone)), Value::Byte(0), Value::Byte(3)]),
+    ];
+    write_prop(&mut fx.vm, wpn, "WeaponPartBoneControllers", make_array(entries));
+
+    // Action 0 with wildcard Filter (omitted = 255) & None name: updates LerpSingleBone only (Flap/RotBone are no-op).
+    call(
+        &mut fx.vm,
+        WEAPON_NOTIFY_BONE_CONTROL,
+        Some(wpn),
+        vec![Value::Name(none_name), Value::Byte(0)],
+    )
+    .unwrap();
+    assert_eq!(
+        read_prop(&fx.vm, lerp, "DestinationRotation"),
+        make_rot(fx.rot_s, 100 - 32768, 200 + 8192, 300 - 4096)
+    );
+    assert_eq!(read_prop(&fx.vm, lerp, "RemainingRotations"), Value::Float(0.5));
+    assert_eq!(read_prop(&fx.vm, lerp, "CurrentRotationRate"), Value::Float(16.0));
+    assert_eq!(read_prop(&fx.vm, flap, "BlendPercent"), Value::Float(0.75), "Action 0 no-op on Flap");
+
+    // Action 0 with bAdjustRotationRateByFireInterval = false (or FireInterval == 0) keeps RotationRate unchanged.
+    write_prop(&mut fx.vm, lerp, "IncrementSize", Value::Float(-0.25));
+    write_prop(&mut fx.vm, wpn, "FireInterval", Value::Float(0.0));
+    call(
+        &mut fx.vm,
+        WEAPON_NOTIFY_BONE_CONTROL,
+        Some(wpn),
+        vec![Value::Name(barrel_name), Value::Byte(0), Value::Byte(1)],
+    )
+    .unwrap();
+    assert_eq!(read_prop(&fx.vm, lerp, "RemainingRotations"), Value::Float(0.25));
+    assert_eq!(read_prop(&fx.vm, lerp, "CurrentRotationRate"), Value::Float(4.0));
+
+    // Action 1 filtered to SourcePartType == 2: resets Flap only, leaves RotBone untouched.
+    call(
+        &mut fx.vm,
+        WEAPON_NOTIFY_BONE_CONTROL,
+        Some(wpn),
+        vec![Value::Name(none_name), Value::Byte(1), Value::Byte(2)],
+    )
+    .unwrap();
+    assert_eq!(read_prop(&fx.vm, flap, "BlendPercent"), Value::Float(0.0));
+    assert_eq!(read_prop(&fx.vm, flap, "BlendPercentRate"), Value::Float(0.0));
+    assert_eq!(read_prop(&fx.vm, flap, "BlendPercentRateDelay"), Value::Float(0.0));
+    assert_eq!(read_prop(&fx.vm, flap, "BoneRotation"), make_rot(fx.rot_s, 0, 0, 0));
+    assert_eq!(read_prop(&fx.vm, rot_bone, "BlendPercent"), Value::Float(0.5), "filtered out");
+
+    // Action 1 by ControlName == BoltSlide resets RotBone; Actions 2 & 3 toggle bPaused; Action 4 is no-op.
+    call(
+        &mut fx.vm,
+        WEAPON_NOTIFY_BONE_CONTROL,
+        Some(wpn),
+        vec![Value::Name(bone_name), Value::Byte(1)],
+    )
+    .unwrap();
+    assert_eq!(read_prop(&fx.vm, rot_bone, "BlendPercent"), Value::Float(0.0));
+    assert_eq!(read_prop(&fx.vm, rot_bone, "BoneRotation"), make_rot(fx.rot_s, 0, 0, 0));
+    call(
+        &mut fx.vm,
+        WEAPON_NOTIFY_BONE_CONTROL,
+        Some(wpn),
+        vec![Value::Name(none_name), Value::Byte(2)],
+    )
+    .unwrap();
+    assert_eq!(read_prop(&fx.vm, flap, "bPaused"), Value::Bool(true));
+    assert_eq!(read_prop(&fx.vm, rot_bone, "bPaused"), Value::Bool(true));
+    call(
+        &mut fx.vm,
+        WEAPON_NOTIFY_BONE_CONTROL,
+        Some(wpn),
+        vec![Value::Name(flap_name), Value::Byte(3)],
+    )
+    .unwrap();
+    assert_eq!(read_prop(&fx.vm, flap, "bPaused"), Value::Bool(false));
+    assert_eq!(read_prop(&fx.vm, rot_bone, "bPaused"), Value::Bool(true));
+    let m_act4 = marks(&fx.vm);
+    call(
+        &mut fx.vm,
+        WEAPON_NOTIFY_BONE_CONTROL,
+        Some(wpn),
+        vec![Value::Name(none_name), Value::Byte(4)],
+    )
+    .unwrap();
+    assert_eq!(marks(&fx.vm), m_act4, "Action >= 4 is exact no-op");
+
+    // Write-free preflight: a later unloaded controller refuses NotPorted without mutating an earlier matching entry.
+    let lazy_ctrl = alloc_unloaded(&mut fx.vm, fx.flap_ctrl_c, "LazyFlap");
+    write_prop(
+        &mut fx.vm,
+        wpn,
+        "WeaponPartBoneControllers",
+        make_array(vec![
+            make_struct(entry_s, vec![Value::Object(Some(flap)), Value::Byte(0), Value::Byte(2)]),
+            make_struct(entry_s, vec![Value::Object(Some(lazy_ctrl)), Value::Byte(0), Value::Byte(2)]),
+        ]),
+    );
+    let m_pre = marks(&fx.vm);
+    let ny = expect_not_yet(call(
+        &mut fx.vm,
+        WEAPON_NOTIFY_BONE_CONTROL,
+        Some(wpn),
+        vec![Value::Name(none_name), Value::Byte(2)],
+    ));
+    assert_eq!(ny.missing, Missing::NotPorted);
+    assert_eq!(read_prop(&fx.vm, flap, "bPaused"), Value::Bool(false), "earlier entry untouched");
+    assert_eq!(marks(&fx.vm), m_pre);
+
+    // Truncated non-empty runtime controller preserves HeapError::SlotMissing (not misclassified as NotPorted).
+    let trunc_flap = alloc(&mut fx.vm, fx.flap_ctrl_c, "TruncFlap");
+    fx.vm.space.heap.get_mut(trunc_flap).unwrap().slots.truncate(1);
+    write_prop(
+        &mut fx.vm,
+        wpn,
+        "WeaponPartBoneControllers",
+        make_array(vec![make_struct(
+            entry_s,
+            vec![Value::Object(Some(trunc_flap)), Value::Byte(0), Value::Byte(2)],
+        )]),
+    );
+    let m_trunc = marks(&fx.vm);
+    assert!(matches!(
+        call(
+            &mut fx.vm,
+            WEAPON_NOTIFY_BONE_CONTROL,
+            Some(wpn),
+            vec![Value::Name(none_name), Value::Byte(2)],
+        ),
+        Err(VmError::Heap(ow_object::heap::HeapError::SlotMissing { .. }))
+    ));
+    assert_eq!(marks(&fx.vm), m_trunc);
+    let m_non_empty = marks(&fx.vm);
 
     // 2. PreRemoveNotify: Mesh == None is exact no-op even with R2 off.
     call(
@@ -1863,4 +2114,50 @@ fn oracle_10_pickup_initialize_rb_physics_and_destroy_particles() {
         read_prop(&fx.vm, pickup, "PickupParticleComponent"),
         Value::Object(None)
     );
+}
+
+#[test]
+fn notify_weapon_bone_control_rejects_non_finite_floats_and_overflow_write_free() {
+    let mut fx = define_fixture(ParityMode::Off);
+    let wpn = alloc(&mut fx.vm, fx.weapon_c, "WpnFin");
+    let lerp = alloc(&mut fx.vm, fx.lerp_ctrl_c, "LerpFin");
+    let none_name = fx.vm.space.names.intern("None");
+    let entry_s = fx.bone_ctrl_entry_s;
+
+    write_prop(
+        &mut fx.vm,
+        wpn,
+        "WeaponPartBoneControllers",
+        make_array(vec![make_struct(
+            entry_s,
+            vec![Value::Object(Some(lerp)), Value::Byte(0), Value::Byte(1)],
+        )]),
+    );
+    write_prop(&mut fx.vm, lerp, "bAdjustRotationRateByFireInterval", Value::Bool(true));
+
+    // 1. Non-finite FireInterval -> VmError::Script, zero writes.
+    write_prop(&mut fx.vm, wpn, "FireInterval", Value::Float(f32::NAN));
+    write_prop(&mut fx.vm, lerp, "IncrementSize", Value::Float(1.0));
+    write_prop(&mut fx.vm, lerp, "RotationRate", Value::Float(10.0));
+    let m0 = marks(&fx.vm);
+    let err = call(&mut fx.vm, WEAPON_NOTIFY_BONE_CONTROL, Some(wpn), vec![Value::Name(none_name), Value::Byte(0)]).unwrap_err();
+    assert!(matches!(err, VmError::Script { ref message, .. } if message.contains("FireInterval")), "{err:?}");
+    assert_eq!(marks(&fx.vm), m0);
+
+    // 2. Non-finite IncrementSize -> VmError::Script, zero writes.
+    write_prop(&mut fx.vm, wpn, "FireInterval", Value::Float(0.25));
+    write_prop(&mut fx.vm, lerp, "IncrementSize", Value::Float(f32::INFINITY));
+    let m1 = marks(&fx.vm);
+    let err = call(&mut fx.vm, WEAPON_NOTIFY_BONE_CONTROL, Some(wpn), vec![Value::Name(none_name), Value::Byte(0)]).unwrap_err();
+    assert!(matches!(err, VmError::Script { ref message, .. } if message.contains("IncrementSize")), "{err:?}");
+    assert_eq!(marks(&fx.vm), m1);
+
+    // 3. Finite RotationRate / tiny FireInterval overflowing to Inf -> VmError::Script, zero writes.
+    write_prop(&mut fx.vm, wpn, "FireInterval", Value::Float(0.5));
+    write_prop(&mut fx.vm, lerp, "IncrementSize", Value::Float(1.0));
+    write_prop(&mut fx.vm, lerp, "RotationRate", Value::Float(f32::MAX));
+    let m2 = marks(&fx.vm);
+    let err = call(&mut fx.vm, WEAPON_NOTIFY_BONE_CONTROL, Some(wpn), vec![Value::Name(none_name), Value::Byte(0)]).unwrap_err();
+    assert!(matches!(err, VmError::Script { ref message, .. } if message.contains("CurrentRotationRate")), "{err:?}");
+    assert_eq!(marks(&fx.vm), m2);
 }

@@ -420,7 +420,7 @@ fn a_cold_entry_is_not_read_and_stays_cold() {
     let left = e.vm.unresolved_interface_entries(class);
     assert!(left > 0, "the fixture's entry is cold");
     let before = e.state();
-    not_yet(e.ask(cold, "Engine.IToyThing"), Missing::NotRead, &["Engine.ColdController", "not resolved at set-up"]);
+    not_yet(e.ask(cold, "Engine.IToyThing"), Missing::NotPorted, &["Engine.ColdController", "not resolved at set-up"]);
     assert_eq!(e.state(), before, "nothing written or resolved");
     assert_eq!(e.vm.unresolved_interface_entries(class), left);
 }
@@ -457,7 +457,7 @@ fn nested_refusals_keep_their_kind_and_change_nothing() {
     assert_eq!(e.state(), before);
     e.link(c, "Pawn", vehicle);
     let before = e.state();
-    not_yet(e.ask(c, "Engine.IToyThing"), Missing::NotRead, &["goes to its pawn", "unloaded Engine.Vehicle"]);
+    not_yet(e.ask(c, "Engine.IToyThing"), Missing::NotPorted, &["goes to its pawn", "unloaded Engine.Vehicle"]);
     assert_eq!(e.state(), before);
 }
 
@@ -540,7 +540,7 @@ fn player_controllers_none_no_code_layer_and_reference() {
 fn the_set_up_resolves_what_the_rule_reaches_and_loads_no_object() {
     let mut e = Env::new(ParityMode::Off);
     let cold = e.make("Engine.ColdController");
-    not_yet(e.ask(cold, "Engine.IOther"), Missing::NotRead, &["not resolved at set-up"]);
+    not_yet(e.ask(cold, "Engine.IOther"), Missing::NotPorted, &["not resolved at set-up"]);
     let path = ow_core::ObjectPath::parse("ToyObjects.Holder").unwrap();
     let holder = e.vm.defs.find(&mut e.vm.space, &path).unwrap().unwrap();
     e.vm.defs.ensure_loaded(&mut e.vm.space, holder).unwrap();
@@ -682,7 +682,7 @@ fn the_rule_reads_the_pawn_only_on_the_branch_that_reaches_it() {
     e.link(c, "Pawn", vehicle);
     assert_eq!(e.ask(c, "Engine.IToyThing").unwrap(), Some(c), "a plain hit, the cold pawn skipped");
     assert_eq!(ask_ordinary(&mut e, c, "Engine.IToyThing").unwrap(), Some(c));
-    not_yet(e.ask(c, "Engine.IOther"), Missing::NotRead, &["goes to its pawn", "unloaded Engine.Vehicle"]);
+    not_yet(e.ask(c, "Engine.IOther"), Missing::NotPorted, &["goes to its pawn", "unloaded Engine.Vehicle"]);
     assert!(e.vm.defs.is_unloaded(&e.vm.space, vehicle), "still cold");
     let controller = e.class("Engine.Controller");
     let p = e.vm.space.prop(controller, "Pawn").unwrap();
