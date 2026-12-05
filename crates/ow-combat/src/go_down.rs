@@ -130,6 +130,8 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), VmError> {
     crate::phaselock_target::register(vm)?;
     // Link 5 loot-drop and pickup-spawn natives (lane IMPL-L5-LOOT-TOSS-AND-PICKUP-NATIVES, decision 2026-12-04-36).
     crate::l5_pickup_spawn::register(vm)?;
+    // Link 13 injured-state tail natives (lane IMPL-L13-INJURED-TAIL-NATIVES, NATIVE_L13_INJURED_TAIL.md, #879).
+    crate::l13_injured_tail::register(vm)?;
     for path in UNRESOLVED {
         let (class, function) = class_and_function(path);
         let what = format!("{class}.{function}: the class's own implementation is not resolved");

@@ -1,0 +1,1719 @@
+//! Synthetic unit tests for `crates/ow-combat/src/l13_injured_tail.rs` (AGENTS.md rule 9: invented fixtures only).
+//! Covers `NATIVE_L13_INJURED_TAIL.md` §7 items 1–9, Hub rulings R1/R2/R3, Sol r1 & r2 refinements (equal-value
+//! malformed-declaration check on `SetOwnerNoSee`, ordinary & unloaded owners on `SetAbsolute`, two-output
+//! `EventOutput` routing + write-free payload preflight on `OnPlayerEvent`, late multi-component refusal atomicity,
+//! load-free `Part_DownState_Screen` classification), cross-crate wiring, and `ParityMode::Reference` invariance.
+//! AI-assisted (Antigravity).
+
+use std::cell::Cell;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use ow_attr::AttributeSystem;
+use ow_behavior::kernel::natives as kernel_natives;
+use ow_behavior::registry::Handler;
+use ow_core::{Missing, ObjectPath, ParityMode};
+use ow_defs::DefStore;
+use ow_defs::identity::IdentityPolicy;
+use ow_inventory::attach_mesh::particle_activation::{ParticleEngineFlags, add_particle_engine_flags};
+use ow_object::heap::ObjectSpace;
+use ow_object::ids::{ObjRef, PropAddr};
+use ow_object::value::Value;
+use ow_package::testkit::Export;
+use ow_package::testkit::reflect::{toy_array_of, toy_struct};
+use ow_package::testkit::script::{Asm, CPF_OPT, CPF_OUT, FunctionSpec, Param, ScriptToy};
+use ow_vm::api::{NativePack, StubPolicy, Vm, WorldTimeQuery};
+use ow_vm::error::VmError;
+
+use super::*;
+use crate::bleed_natives::enable_headless_presentation;
+
+const NATIVE: u32 = 0x400 | 0x20000;
+const NATIVE_ITER: u32 = 0x400 | 0x20000 | 0x4;
+const SCRIPT: u32 = 0x1 | 0x2 | 0x20000;
+static NEXT_DIR: AtomicU32 = AtomicU32::new(0);
+
+fn temp_dir(tag: &str) -> std::path::PathBuf {
+    let d = std::env::temp_dir().join(format!(
+        "ow-combat-l13-tail-{tag}-{}-{}",
+        std::process::id(),
+        NEXT_DIR.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn toy_enum(t: &mut ScriptToy, owner: i32, name: &str, values: &[&str]) -> i32 {
+    let enum_cls = t.p.add_import("Core", "Class", 0, "Enum");
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&0i32.to_le_bytes()); // net index
+    payload.extend_from_slice(&t.p.fname("None", 0)); // next = None
+    payload.extend_from_slice(&0i32.to_le_bytes()); // super
+    payload.extend_from_slice(&i32::try_from(values.len()).unwrap().to_le_bytes());
+    for v in values {
+        payload.extend_from_slice(&t.p.fname(v, 0));
+    }
+    let mut exp = Export::new(enum_cls, name, payload);
+    exp.outer = owner;
+    t.p.add_export_with(exp)
+}
+
+fn obj_prop_payload(t: &mut ScriptToy, prop_name: &str, target_export: i32) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&0i32.to_le_bytes()); // net index
+    out.extend_from_slice(&t.p.fname(prop_name, 0));
+    out.extend_from_slice(&t.p.fname("ObjectProperty", 0));
+    out.extend_from_slice(&4i32.to_le_bytes()); // size = 4
+    out.extend_from_slice(&0i32.to_le_bytes()); // array index = 0
+    out.extend_from_slice(&target_export.to_le_bytes());
+    out.extend_from_slice(&t.p.fname("None", 0));
+    out
+}
+
+fn cold_export(t: &mut ScriptToy, class_idx: i32, name: &str) -> i32 {
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&0i32.to_le_bytes());
+    payload.extend_from_slice(&t.p.fname("None", 0));
+    let exp = Export::new(class_idx, name, payload);
+    t.p.add_export_with(exp)
+}
+
+fn native_fn(t: &mut ScriptToy, owner: i32, name: &str, params: &[(&str, &str, u64, i32)], ret: Option<(&str, i32)>) {
+    let ps: Vec<Param> = params
+        .iter()
+        .map(|&(k, n, flags, tr)| Param { flags, type_ref: tr, ..Param::new(k, n) })
+        .collect();
+    t.function(owner, name, &ps, ret, &[], &FunctionSpec::new(NATIVE, name), |_| None);
+}
+
+fn build_engine_pkg() -> Vec<u8> {
+    let mut t = ScriptToy::new(&["Object", "Bool", "Int", "Float", "Byte", "Name", "Struct", "Array", "Class"]);
+    let object = t.class("Object", 0);
+    let actor = t.class("Actor", object);
+    t.prop("Bool", actor, "bStatic", 0, 0);
+    t.prop("Bool", actor, "bTickIsDisabled", 0, 0);
+    t.prop("Bool", actor, "bDeleteMe", 0, 0);
+    toy_array_of(&mut t, actor, "Components", "Object", object);
+    t.prop("Object", actor, "WorldInfo", 0, object);
+
+    let world_info = t.class("WorldInfo", actor);
+    t.prop("Float", world_info, "TimeSeconds", 0, 0);
+    let hud = t.class("HUD", actor);
+    let controller = t.class("PlayerController", actor);
+    t.prop("Object", controller, "myHUD", 0, hud);
+    let pawn = t.class("Pawn", actor);
+
+    let pointer = toy_struct(&mut t, object, "Pointer", None);
+    t.prop("Int", pointer, "Dummy", 0, 0);
+    let vector = toy_struct(&mut t, object, "Vector", None);
+    for f in ["X", "Y", "Z"] {
+        t.prop("Float", vector, f, 0, 0);
+    }
+    let rotator = toy_struct(&mut t, object, "Rotator", None);
+    for f in ["Pitch", "Yaw", "Roll"] {
+        t.prop("Int", rotator, f, 0, 0);
+    }
+
+    let ak_event = t.class("AkEvent", object);
+    let ak_comp = t.class("AkComponent", object);
+    let mat_iface = t.class("MaterialInterface", object);
+    let _mat_sub = t.class("MaterialInstanceConstant", mat_iface);
+    let _non_mat = t.class("Texture2D", object);
+
+    // ActorComponent / PrimitiveComponent / MalformedPrimitiveComponent / MeshComponent / ParticleSystemComponent
+    let actor_comp = t.class("ActorComponent", object);
+    t.prop("Byte", actor_comp, "TickGroup", 0, 0);
+    t.prop("Object", actor_comp, "Owner", 0, actor);
+    t.prop("Bool", actor_comp, "bAttached", 0, 0);
+    t.prop("Bool", actor_comp, "bNeedsReattach", 0, 0);
+    t.prop("Bool", actor_comp, "bNeedsUpdateTransform", 0, 0);
+    t.prop("Struct", actor_comp, "Scene", 0, pointer);
+    native_fn(&mut t, actor_comp, "SetTickGroup", &[("Byte", "NewTickGroup", 0, 0)], None);
+
+    let prim_comp = t.class("PrimitiveComponent", actor_comp);
+    t.prop("Bool", prim_comp, "bOwnerNoSee", 0, 0);
+    t.prop("Bool", prim_comp, "bOnlyOwnerSee", 0, 0);
+    t.prop("Bool", prim_comp, "bIgnoreOwnerHidden", 0, 0);
+    t.prop("Byte", prim_comp, "DepthPriorityGroup", 0, 0);
+    t.prop("Bool", prim_comp, "bInWorldForeground", 0, 0);
+    t.prop("Bool", prim_comp, "AbsoluteTranslation", 0, 0);
+    t.prop("Bool", prim_comp, "AbsoluteRotation", 0, 0);
+    t.prop("Bool", prim_comp, "AbsoluteScale", 0, 0);
+    t.prop("Bool", prim_comp, "HiddenGame", 0, 0);
+    t.prop("Bool", prim_comp, "bAcceptsLights", 0, 0);
+    t.prop("Byte", prim_comp, "DetailMode", 0, 0);
+    t.prop("Float", prim_comp, "LastRenderTime", 0, 0);
+    t.prop("Struct", prim_comp, "Rotation", 0, rotator);
+    native_fn(&mut t, prim_comp, "SetOwnerNoSee", &[("Bool", "bNewOwnerNoSee", 0, 0)], None);
+    native_fn(
+        &mut t,
+        prim_comp,
+        "SetAbsolute",
+        &[
+            ("Bool", "NewAbsoluteTranslation", CPF_OPT, 0),
+            ("Bool", "NewAbsoluteRotation", CPF_OPT, 0),
+            ("Bool", "NewAbsoluteScale", CPF_OPT, 0),
+        ],
+        None,
+    );
+    native_fn(&mut t, prim_comp, "SetOnlyOwnerSee", &[("Bool", "bNewOnlyOwnerSee", 0, 0)], None);
+    native_fn(&mut t, prim_comp, "SetIgnoreOwnerHidden", &[("Bool", "bNewIgnoreOwnerHidden", 0, 0)], None);
+    native_fn(&mut t, prim_comp, "SetDepthPriorityGroup", &[("Byte", "NewDepthPriorityGroup", 0, 0)], None);
+    native_fn(&mut t, prim_comp, "SetInWorldForeground", &[("Bool", "NewInWorldForegroundState", 0, 0)], None);
+
+    // Subclass of PrimitiveComponent that shadows `Scene` with a malformed Int property (for equal-value schema test).
+    let bad_prim = t.class("BadScenePrimitiveComponent", prim_comp);
+    t.prop("Int", bad_prim, "Scene", 0, 0);
+
+    // AnimNode & MeshComponent
+    let anim_node = t.class("AnimNode", object);
+    t.prop("Name", anim_node, "NodeName", 0, 0);
+    let _anim_tree = t.class("AnimTree", anim_node);
+    let skel_comp = t.class("MeshComponent", prim_comp);
+    t.prop("Object", skel_comp, "Animations", 0, anim_node);
+    toy_array_of(&mut t, skel_comp, "AnimTickArray", "Object", anim_node);
+    t.prop("Object", pawn, "Mesh", 0, skel_comp);
+
+    // ParticleSystem & ParticleSystemComponent
+    let lod_setting = toy_struct(&mut t, object, "ParticleSystemLOD", None);
+    t.prop("Bool", lod_setting, "bLit", 0, 0);
+    let psys = t.class("ParticleSystem", object);
+    t.prop("Object", psys, "PhysxParticleSystemRef", 0, psys);
+    t.prop("Bool", psys, "bLoadIfPhysXLevel0", 0, 0);
+    t.prop("Bool", psys, "bLoadIfPhysXLevel1", 0, 0);
+    t.prop("Bool", psys, "bLoadIfPhysXLevel2", 0, 0);
+    t.prop("Bool", psys, "bUseDelayRange", 0, 0);
+    t.prop("Bool", psys, "bSkipSpawnCountCheck", 0, 0);
+    t.prop("Float", psys, "Delay", 0, 0);
+    t.prop("Float", psys, "DelayLow", 0, 0);
+    t.prop("Float", psys, "fAudioDelaySeconds", 0, 0);
+    t.prop("Float", psys, "WarmupTime", 0, 0);
+    t.prop("Byte", psys, "LODMethod", 0, 0);
+    toy_array_of(&mut t, psys, "LODDistances", "Float", 0);
+    toy_array_of(&mut t, psys, "LODSettings", "Struct", lod_setting);
+    toy_array_of(&mut t, psys, "Emitters", "Object", object);
+    t.prop("Object", psys, "StartAudioEvent", 0, ak_event);
+    t.prop("Object", psys, "StopAudioEvent", 0, ak_event);
+    t.prop("Object", psys, "StartLoopingAudioEvent", 0, ak_event);
+    t.prop("Object", psys, "StopLoopingAudioEvent", 0, ak_event);
+
+    let psc = t.class("ParticleSystemComponent", prim_comp);
+    let pspt_enum = toy_enum(
+        &mut t,
+        psc,
+        "EParticleSysParamType",
+        &[
+            "PSPT_None",
+            "PSPT_Scalar",
+            "PSPT_ScalarRand",
+            "PSPT_Vector",
+            "PSPT_VectorRand",
+            "PSPT_Color",
+            "PSPT_Actor",
+            "PSPT_Material",
+        ],
+    );
+    let ps_param = toy_struct(&mut t, psc, "ParticleSysParam", None);
+    t.prop("Name", ps_param, "Name", 0, 0);
+    t.prop("Byte", ps_param, "ParamType", 0, pspt_enum);
+    t.prop("Float", ps_param, "Scalar", 0, 0);
+    t.prop("Object", ps_param, "Material", 0, mat_iface);
+    toy_array_of(&mut t, psc, "InstanceParameters", "Struct", ps_param);
+    t.prop("Object", psc, "Template", 0, psys);
+    t.prop("Bool", psc, "bIsViewRelevanceDirty", 0, 0);
+    t.prop("Bool", psc, "bAutoActivate", 0, 0);
+    t.prop("Bool", psc, "bIsActive", 0, 0);
+    t.prop("Bool", psc, "bWasDeactivated", 0, 0);
+    t.prop("Bool", psc, "bJustAttached", 0, 0);
+    t.prop("Bool", psc, "bWasCompleted", 0, 0);
+    t.prop("Bool", psc, "bSuppressSpawning", 0, 0);
+    t.prop("Bool", psc, "bHasBeenActivated", 0, 0);
+    t.prop("Bool", psc, "bLODUpdatePending", 0, 0);
+    t.prop("Bool", psc, "bOverrideLODMethod", 0, 0);
+    t.prop("Bool", psc, "bWarmingUp", 0, 0);
+    t.prop("Bool", psc, "bSkipUpdateDynamicDataDuringTick", 0, 0);
+    t.prop("Bool", psc, "bRecacheViewRelevance", 0, 0);
+    t.prop("Bool", psc, "bSkipSpawnCountCheck", 0, 0);
+    t.prop("Bool", psc, "AudioEnabled", 0, 0);
+    t.prop("Bool", psc, "bStartEventPlayed", 0, 0);
+    t.prop("Float", psc, "EmitterDelay", 0, 0);
+    t.prop("Float", psc, "AudioEventDelay", 0, 0);
+    t.prop("Float", psc, "AccumTickTime", 0, 0);
+    t.prop("Float", psc, "WarmupTime", 0, 0);
+    t.prop("Int", psc, "LODLevel", 0, 0);
+    t.prop("Byte", psc, "LODMethod", 0, 0);
+    let looping_info = toy_struct(&mut t, psc, "AkLoopingInfo", None);
+    t.prop("Object", looping_info, "SourceComponent", 0, ak_comp);
+    t.prop("Int", looping_info, "AkPlayingId", 0, 0);
+    t.prop("Struct", psc, "LoopingAkPlayingInfo", 0, looping_info);
+    toy_array_of(&mut t, psc, "EmitterInstances", "Struct", pointer);
+    toy_array_of(&mut t, psc, "SMComponents", "Object", object);
+    toy_array_of(&mut t, psc, "SMMaterialInterfaces", "Object", object);
+
+    native_fn(
+        &mut t,
+        psc,
+        "SetMaterialParameter",
+        &[("Name", "ParameterName", 0, 0), ("Object", "Param", 0, mat_iface)],
+        None,
+    );
+    native_fn(
+        &mut t,
+        psc,
+        "SetFloatParameter",
+        &[("Name", "ParameterName", 0, 0), ("Float", "Param", 0, 0)],
+        None,
+    );
+    native_fn(&mut t, psc, "SetTemplate", &[("Object", "NewTemplate", 0, psys)], None);
+    native_fn(&mut t, psc, "ActivateSystem", &[("Bool", "bFlagAsJustAttached", CPF_OPT, 0)], None);
+
+    // Cold unloaded exports + a holder object that references them lazily without loading them.
+    let holder_cls = t.class("ColdHolder", object);
+    t.prop("Object", holder_cls, "Target", 0, object);
+    let cold_down = cold_export(&mut t, psys, "Part_DownState_Screen");
+    let cold_actor = cold_export(&mut t, actor, "ColdOwnerActor");
+    let holder_down_payload = obj_prop_payload(&mut t, "Target", cold_down);
+    t.p.add_export_with(Export::new(holder_cls, "HoldDownState", holder_down_payload));
+    let holder_owner_payload = obj_prop_payload(&mut t, "Target", cold_actor);
+    t.p.add_export_with(Export::new(holder_cls, "HoldColdOwner", holder_owner_payload));
+
+    t.build()
+}
+
+fn build_gearbox_pkg() -> Vec<u8> {
+    let mut t = ScriptToy::new(&["Object", "Bool", "Int", "Float", "Byte", "Name", "Struct", "Array"]);
+    let eng_pkg = t.p.add_import("Core", "Package", 0, "Engine");
+    let object = t.p.add_import("Core", "Class", eng_pkg, "Object");
+    let actor = t.p.add_import("Core", "Class", eng_pkg, "Actor");
+
+    let handle = toy_struct(&mut t, 0, "BehaviorConsumerHandle", None);
+    t.prop("Int", handle, "PID", 0, 0);
+
+    // BehaviorProviderDefinition with real `provider::decode` schema (EventData2, BehaviorData2, Consolidated*Data)
+    let bpd = t.class("BehaviorProviderDefinition", object);
+    let bvar_enum = toy_enum(
+        &mut t,
+        bpd,
+        "EBehaviorVariableType",
+        &[
+            "BVAR_None",
+            "BVAR_Bool",
+            "BVAR_Int",
+            "BVAR_Float",
+            "BVAR_Vector",
+            "BVAR_Object",
+            "BVAR_NamedKismetVariable",
+        ],
+    );
+    let bvl_enum = toy_enum(
+        &mut t,
+        bpd,
+        "EBehaviorVariableLinkType",
+        &["BVARLINK_Unknown", "BVARLINK_Context", "BVARLINK_Input", "BVARLINK_Output"],
+    );
+    let packed = toy_struct(&mut t, bpd, "BehaviorPackedRange", None);
+    t.prop("Int", packed, "ArrayIndexAndLength", 0, 0);
+
+    let bvar = toy_struct(&mut t, bpd, "BehaviorVariableData", None);
+    t.prop("Name", bvar, "Name", 0, 0);
+    t.prop("Byte", bvar, "Type", 0, bvar_enum);
+
+    let out_link = toy_struct(&mut t, bpd, "BehaviorOutputLinkData", None);
+    t.prop("Int", out_link, "LinkIdAndLinkedBehavior", 0, 0);
+    t.prop("Float", out_link, "ActivateDelay", 0, 0);
+
+    let vlink = toy_struct(&mut t, bpd, "BehaviorVariableLinkData", None);
+    t.prop("Name", vlink, "PropertyName", 0, 0);
+    t.prop("Byte", vlink, "VariableLinkType", 0, bvl_enum);
+    t.prop("Int", vlink, "ConnectionIndex", 0, 0);
+    t.prop("Struct", vlink, "LinkedVariables", 0, packed);
+
+    let ev_user = toy_struct(&mut t, bpd, "BehaviorEventUserData", None);
+    t.prop("Name", ev_user, "EventName", 0, 0);
+    t.prop("Bool", ev_user, "bEnabled", 0, 0);
+    t.prop("Int", ev_user, "MaxTriggerCount", 0, 0);
+    t.prop("Float", ev_user, "ReTriggerDelay", 0, 0);
+
+    let ev2 = toy_struct(&mut t, bpd, "BehaviorEventData2", None);
+    t.prop("Struct", ev2, "UserData", 0, ev_user);
+    t.prop("Struct", ev2, "OutputLinks", 0, packed);
+    t.prop("Struct", ev2, "OutputVariables", 0, packed);
+
+    let beh2 = toy_struct(&mut t, bpd, "BehaviorData2", None);
+    t.prop("Object", beh2, "Behavior", 0, object);
+    t.prop("Struct", beh2, "OutputLinks", 0, packed);
+    t.prop("Struct", beh2, "LinkedVariables", 0, packed);
+
+    let seq = toy_struct(&mut t, bpd, "BehaviorSequenceData", None);
+    t.prop("Name", seq, "BehaviorSequenceName", 0, 0);
+    t.prop("Bool", seq, "bEnabledOnSpawn", 0, 0);
+    toy_array_of(&mut t, seq, "VariableData", "Struct", bvar);
+    toy_array_of(&mut t, seq, "ConsolidatedOutputLinkData", "Struct", out_link);
+    toy_array_of(&mut t, seq, "ConsolidatedVariableLinkData", "Struct", vlink);
+    toy_array_of(&mut t, seq, "ConsolidatedLinkedVariables", "Int", 0);
+    toy_array_of(&mut t, seq, "EventData2", "Struct", ev2);
+    toy_array_of(&mut t, seq, "BehaviorData2", "Struct", beh2);
+    toy_array_of(&mut t, bpd, "BehaviorSequences", "Struct", seq);
+
+    let beh_a = t.class("Behavior_ToyOut19", object);
+    let beh_b = t.class("Behavior_ToyOut20", object);
+    let _beh19_exp = cold_export(&mut t, beh_a, "Beh19Def");
+    let _beh20_exp = cold_export(&mut t, beh_b, "Beh20Def");
+    let _good_bpd_exp = cold_export(&mut t, bpd, "GoodBpdDef");
+    let _bad_bpd_exp = cold_export(&mut t, bpd, "BadBpdDef");
+
+    let bk = t.class("BehaviorKernel", object);
+    native_fn(
+        &mut t,
+        bk,
+        "RegisterBehaviorConsumer",
+        &[("Object", "Consumer", 0, object)],
+        Some(("Struct", handle)),
+    );
+    native_fn(
+        &mut t,
+        bk,
+        "IntializeBehaviorProviderForConsumer",
+        &[("Struct", "ConsumerHandle", CPF_OUT, handle), ("Object", "ProviderDefinition", 0, bpd)],
+        None,
+    );
+
+    // AIComponent & MindTargetInfo
+    let mti = t.class("MindTargetInfo", object);
+    t.prop("Object", mti, "Target", 0, actor);
+    let ai_comp = t.class("AIComponent", object);
+    t.prop("Object", ai_comp, "CurrentTarget", 0, actor);
+    toy_array_of(&mut t, ai_comp, "Targets", "Object", mti);
+    native_fn(&mut t, ai_comp, "ForceRemoveTarget", &[("Object", "Target", 0, actor)], None);
+
+    t.build()
+}
+
+fn build_willow_pkg() -> Vec<u8> {
+    let mut t = ScriptToy::new(&["Object", "Bool", "Int", "Float", "Byte", "Name", "Struct", "Array"]);
+    let eng_pkg = t.p.add_import("Core", "Package", 0, "Engine");
+    let object = t.p.add_import("Core", "Class", eng_pkg, "Object");
+    let actor = t.p.add_import("Core", "Class", eng_pkg, "Actor");
+    let hud = t.p.add_import("Core", "Class", eng_pkg, "HUD");
+    let pc = t.p.add_import("Core", "Class", eng_pkg, "PlayerController");
+    let pawn = t.p.add_import("Core", "Class", eng_pkg, "Pawn");
+    let anim_node = t.p.add_import("Core", "Class", eng_pkg, "AnimNode");
+
+    let willow_hud = t.class("WillowHUD", hud);
+    let movie = t.class("WillowHUDGFxMovie", object);
+    t.prop("Object", willow_hud, "HUDMovie", 0, movie);
+
+    // PostProcessOverlay structs & enum
+    let pp_iface = t.class("IUpdatePostProcessOverride", object);
+    let pp_phase = toy_enum(
+        &mut t,
+        pp_iface,
+        "EPostProcessOverrideUpdatePhase",
+        &[
+            "PPUPDATEPHASE_None",
+            "PPUPDATEPHASE_TransitionIn",
+            "PPUPDATEPHASE_TransitionHold",
+            "PPUPDATEPHASE_TransitionOut",
+        ],
+    );
+    let pp_overlay = toy_struct(&mut t, pp_iface, "PostProcessOverlay", None);
+    t.prop("Name", pp_overlay, "OverlayName", 0, 0);
+    t.prop("Float", pp_overlay, "MinTransitionInDuration", 0, 0);
+    t.prop("Float", pp_overlay, "MaxTransitionInDuration", 0, 0);
+    t.prop("Float", pp_overlay, "MinTransitionHoldDuration", 0, 0);
+    t.prop("Float", pp_overlay, "MaxTransitionHoldDuration", 0, 0);
+    t.prop("Float", pp_overlay, "MinTransitionOutDuration", 0, 0);
+    t.prop("Float", pp_overlay, "MaxTransitionOutDuration", 0, 0);
+    t.prop("Bool", pp_overlay, "ClearOverlayQueueAfterTransition", 0, 0);
+
+    let wpc = t.class("WillowPlayerController", pc);
+    let pp_info = toy_struct(&mut t, wpc, "PostProcessOverlayInfo", None);
+    t.prop("Struct", pp_info, "PostProcessOverlay", 0, pp_overlay);
+    t.prop("Float", pp_info, "SceneInterpolationPhaseTime", 0, 0);
+    t.prop("Float", pp_info, "SceneInterpolationDuration", 0, 0);
+    t.prop("Byte", pp_info, "PostProcessOverlayPhase", 0, pp_phase);
+
+    toy_array_of(&mut t, wpc, "PostProcessOverlayList", "Struct", pp_info);
+    t.prop("Float", wpc, "PostProcessDurationMultiplier", 0, 0);
+    let chain_rec = toy_struct(&mut t, wpc, "PostProcessChainRecord", None);
+    t.prop("Int", chain_rec, "Tag", 0, 0);
+    toy_array_of(&mut t, wpc, "PostProcessChainRecords", "Struct", chain_rec);
+
+    let isa_enum = toy_enum(
+        &mut t,
+        wpc,
+        "EInstinctSkillActions",
+        &[
+            "ISA_Targeting",
+            "ISA_Targeted",
+            "ISA_KilledEnemy",
+            "ISA_AppliedStatusEffect",
+            "ISA_CriticalHit",
+            "ISA_TookPhysicalDamage",
+            "ISA_GaveDamage",
+            "ISA_TookStatusEffectDamage",
+            "ISA_ScoredHit",
+            "ISA_DealtExplosiveDamage",
+            "ISA_FriendWentDown",
+        ],
+    );
+
+    native_fn(
+        &mut t,
+        wpc,
+        "SetupPostProcessOverlay",
+        &[("Int", "Index", 0, 0), ("Bool", "bReset", 0, 0)],
+        None,
+    );
+    native_fn(&mut t, wpc, "UpdatePlayerPostProcessOverlay", &[("Float", "DeltaTime", 0, 0)], None);
+    native_fn(&mut t, wpc, "TickPostProcessChainModifiers", &[("Float", "DeltaTime", 0, 0)], None);
+    native_fn(&mut t, wpc, "NotifyInstinctSkillAction", &[("Byte", "SkillAction", 0, isa_enum)], None);
+    native_fn(&mut t, wpc, "PlayUIAkEvent", &[("Object", "Event", 0, object)], None);
+    native_fn(&mut t, wpc, "GetHUDMovie", &[], Some(("Object", movie)));
+
+    // WillowWeapon
+    let weapon = t.class("WillowWeapon", actor);
+    let zoom_enum = toy_enum(
+        &mut t,
+        weapon,
+        "EZoomState",
+        &["ZST_NotZoomed", "ZST_ZoomingIn", "ZST_Zoomed", "ZST_ZoomingOut"],
+    );
+    t.prop("Byte", weapon, "ZoomState", 0, zoom_enum);
+    native_fn(&mut t, weapon, "bZoomed", &[], Some(("Bool", 0)));
+
+    // InstanceData on WillowPawn
+    let idata_holder = t.class("IInstanceDataMirror", object);
+    let idt_enum = toy_enum(
+        &mut t,
+        idata_holder,
+        "EInstanceDataType",
+        &[
+            "IDT_Bool",
+            "IDT_Int",
+            "IDT_Float",
+            "IDT_Vector",
+            "IDT_Object",
+            "IDT_ActorComponent",
+        ],
+    );
+    let comp_data = toy_struct(&mut t, idata_holder, "ComponentData", None);
+    t.prop("Object", comp_data, "Component", 0, object);
+    let union = toy_struct(&mut t, idata_holder, "InstanceDataUnion", None);
+    t.prop("Byte", union, "Type", 0, idt_enum);
+    t.prop("Struct", union, "ComponentData", 0, comp_data);
+    let data_set = toy_struct(&mut t, idata_holder, "InstanceDataSet", None);
+    toy_array_of(&mut t, data_set, "Data", "Struct", union);
+
+    let wpawn = t.class("WillowPawn", pawn);
+    t.prop("Struct", wpawn, "InstanceDataState", 0, data_set);
+    native_fn(&mut t, wpawn, "SetInstanceDataOwnerVisibility", &[("Bool", "bVisible", 0, 0)], None);
+
+    let wppawn = t.class("WillowPlayerPawn", wpawn);
+    t.prop("Int", wppawn, "UseInjuredDefinitionOverride", 0, 0);
+    native_fn(&mut t, wppawn, "UpdateInjuredOverrideAnimNode", &[], None);
+
+    // WillowAnimNodeBlendSwitch (inherits Engine.AnimNode!)
+    let switch_node = t.class("WillowAnimNodeBlendSwitch", anim_node);
+    t.prop("Name", switch_node, "DesiredSwitch", 0, 0);
+    toy_array_of(&mut t, switch_node, "ChildSwitches", "Name", 0);
+
+    // PlayerEventProviderDefinition
+    let handle = toy_struct(&mut t, 0, "BehaviorConsumerHandle", None);
+    t.prop("Int", handle, "PID", 0, 0);
+    let pepd = t.class("PlayerEventProviderDefinition", object);
+    t.prop("Object", pepd, "BehaviorProviderDefinition", 0, object);
+    native_fn(
+        &mut t,
+        pepd,
+        "OnPlayerEvent",
+        &[
+            ("Struct", "TheConsumerHandle", CPF_OUT, handle),
+            ("Byte", "EventOutput", 0, 0),
+            ("Object", "Instigator", CPF_OPT, object),
+            ("Object", "Other", CPF_OPT, object),
+        ],
+        None,
+    );
+
+    // WillowBaseStats / WillowPlayerStats
+    let base_stats = t.class("WillowBaseStats", object);
+    native_fn(
+        &mut t,
+        base_stats,
+        "IncrementIntStat",
+        &[("Name", "StatId", 0, 0), ("Int", "IncAmount", CPF_OPT, 0)],
+        None,
+    );
+    let _player_stats = t.class("WillowPlayerStats", base_stats);
+
+    // PlayerSkillTree + SkillDefinition + foreach CollectByType script
+    let skill_def = t.class("SkillDefinition", object);
+    t.prop("Byte", skill_def, "SkillType", 0, 0);
+    let pst = t.class("PlayerSkillTree", object);
+    let state_data = toy_struct(&mut t, pst, "SkillTreeSkillStateData", None);
+    t.prop("Object", state_data, "SkillDefinition", 0, skill_def);
+    toy_array_of(&mut t, pst, "Skills", "Struct", state_data);
+    let out_arr = toy_array_of(&mut t, pst, "Collected", "Object", skill_def);
+    let cur_field = t.prop("Object", pst, "CurSkill", 0, skill_def);
+    let iter_params = vec![
+        Param::new("Byte", "SkillType"),
+        Param { flags: CPF_OUT, type_ref: skill_def, ..Param::new("Object", "SkillDef") },
+    ];
+    let iter_ids = t.function(
+        pst,
+        "AllSkillsOfType",
+        &iter_params,
+        None,
+        &[],
+        &FunctionSpec::new(NATIVE_ITER, "AllSkillsOfType"),
+        |_| None,
+    );
+    let collect_params = vec![Param::new("Byte", "Wanted")];
+    t.function(
+        pst,
+        "CollectByType",
+        &collect_params,
+        None,
+        &[],
+        &FunctionSpec::new(SCRIPT, "CollectByType"),
+        |ctx| {
+            let p_wanted = ctx.children.iter().find(|(n, _)| n == "Wanted").unwrap().1;
+            let mut a = Asm::new();
+            // EX_Iterator (0x2F) <call> <u16 end_offset>
+            a.stmt().raw(&[0x2F]).final_function(iter_ids.function, |a| {
+                a.local(p_wanted).instance(cur_field);
+            });
+            let end_pos = a.bytes.len();
+            a.w(0);
+            // EX_DynArrayAddItem (0x55) <array_expr> <skip:u16=0> <item_expr> <EndFunctionParms:0x16>
+            a.stmt().raw(&[0x55]).instance(out_arr).w(0).instance(cur_field).raw(&[0x16]);
+            // EX_IteratorNext (0x31)
+            a.stmt().raw(&[0x31]);
+            // EX_IteratorPop (0x30)
+            a.patch(end_pos);
+            a.stmt().raw(&[0x30]);
+            a.stmt().return_nothing();
+            a.end();
+            Some(a)
+        },
+    );
+
+    // Cold unloaded instances reachable lazily through ColdHolder exports
+    let holder_cls = t.class("WillowColdHolder", object);
+    t.prop("Object", holder_cls, "Target", 0, object);
+    let cold_ctrl = cold_export(&mut t, wpc, "ColdController");
+    let cold_weap = cold_export(&mut t, weapon, "ColdWeapon");
+    let cold_stats = cold_export(&mut t, base_stats, "ColdBaseStats");
+    let p1 = obj_prop_payload(&mut t, "Target", cold_ctrl);
+    t.p.add_export_with(Export::new(holder_cls, "HoldColdController", p1));
+    let p2 = obj_prop_payload(&mut t, "Target", cold_weap);
+    t.p.add_export_with(Export::new(holder_cls, "HoldColdWeapon", p2));
+    let p3 = obj_prop_payload(&mut t, "Target", cold_stats);
+    t.p.add_export_with(Export::new(holder_cls, "HoldColdBaseStats", p3));
+
+    t.build()
+}
+
+fn setup_vm(tag: &str, mode: ParityMode) -> (Vm, std::path::PathBuf) {
+    let dir = temp_dir(tag);
+    std::fs::write(dir.join("Engine.upk"), build_engine_pkg()).unwrap();
+    std::fs::write(dir.join("GearboxFramework.upk"), build_gearbox_pkg()).unwrap();
+    std::fs::write(dir.join("WillowGame.upk"), build_willow_pkg()).unwrap();
+    let defs = DefStore::open(dir.clone(), IdentityPolicy::FirstInScanOrder, mode).unwrap();
+    let attrs = AttributeSystem::standard().unwrap();
+    let policy = match mode {
+        ParityMode::Off => StubPolicy::refuse_all(),
+        ParityMode::Reference => StubPolicy::LogAndZero,
+    };
+    let mut vm = Vm::new(ObjectSpace::new(), defs, Rc::new(attrs), mode).with_stub_policy(policy);
+    ow_vm::natives_core::register(&mut vm).unwrap();
+    crate::hit::Pack.register(&mut vm).unwrap();
+    (vm, dir)
+}
+
+/// Fetches a genuine unloaded lazy handle referenced by a `ColdHolder` export (verifies `is_unloaded == true`).
+fn lazy_ref(vm: &mut Vm, holder_path: &str) -> ObjRef {
+    let path = ObjectPath::parse(holder_path).unwrap();
+    let holder = vm.defs.find(&mut vm.space, &path).unwrap().unwrap();
+    let Value::Object(Some(target)) = get_prop(vm, holder, "Target") else {
+        panic!("holder {holder_path} did not hold an object");
+    };
+    assert!(vm.defs.is_unloaded(&vm.space, target), "{holder_path} target must be unloaded");
+    target
+}
+
+fn prop(vm: &Vm, obj: ObjRef, name: &str) -> PropId {
+    let c = vm.space.heap.get(obj).unwrap().class;
+    vm.space.prop(c, name).unwrap_or_else(|| panic!("no prop {name}"))
+}
+
+fn set_prop(vm: &mut Vm, obj: ObjRef, name: &str, val: Value) {
+    let p = prop(vm, obj, name);
+    vm.space.write(obj, PropAddr::scalar(p), val).unwrap();
+}
+
+fn get_prop(vm: &Vm, obj: ObjRef, name: &str) -> Value {
+    let p = prop(vm, obj, name);
+    vm.space.read(obj, PropAddr::scalar(p)).unwrap().clone()
+}
+
+fn make_overlay_info(
+    vm: &Vm,
+    ctrl: ObjRef,
+    in_minmax: (f32, f32),
+    hold_minmax: (f32, f32),
+    out_minmax: (f32, f32),
+    clear_after: bool,
+    phase: u8,
+    phase_time: f32,
+    duration: f32,
+) -> Value {
+    let p_list = prop(vm, ctrl, "PostProcessOverlayList");
+    let PropKind::Array(inner) = &vm.space.classes.decl(p_list).unwrap().kind else {
+        panic!("expected array");
+    };
+    let zero = vm.space.classes.zero_value(inner);
+    let (ov0, _) = struct_get(vm, &zero, "PostProcessOverlay", "test").unwrap();
+    let ov = struct_set_fields(
+        vm,
+        ov0,
+        &[
+            ("MinTransitionInDuration", Value::Float(in_minmax.0)),
+            ("MaxTransitionInDuration", Value::Float(in_minmax.1)),
+            ("MinTransitionHoldDuration", Value::Float(hold_minmax.0)),
+            ("MaxTransitionHoldDuration", Value::Float(hold_minmax.1)),
+            ("MinTransitionOutDuration", Value::Float(out_minmax.0)),
+            ("MaxTransitionOutDuration", Value::Float(out_minmax.1)),
+            ("ClearOverlayQueueAfterTransition", Value::Bool(clear_after)),
+        ],
+        "test",
+    )
+    .unwrap();
+    struct_set_fields(
+        vm,
+        &zero,
+        &[
+            ("PostProcessOverlay", ov),
+            ("PostProcessOverlayPhase", Value::Byte(phase)),
+            ("SceneInterpolationPhaseTime", Value::Float(phase_time)),
+            ("SceneInterpolationDuration", Value::Float(duration)),
+        ],
+        "test",
+    )
+    .unwrap()
+}
+
+fn expect_not_yet(err: VmError, want: Missing) -> ow_core::NotYet {
+    match err {
+        VmError::NotYet(n) => {
+            assert_eq!(n.missing, want, "expected {want:?}, got {n:?}");
+            assert!(!ow_core::notyet::is_partial_writes(&n.what), "unexpected partial-writes prefix: {}", n.what);
+            n
+        }
+        other => panic!("expected NotYet({want:?}), got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Test 1: SetupPostProcessOverlay + UpdatePlayerPostProcessOverlay (§7 item 1 + Sol r1 #1)
+// ---------------------------------------------------------------------------------------------------------------
+
+#[test]
+fn setup_and_update_post_process_overlay_full_lifecycle() {
+    let (mut vm, _dir) = setup_vm("pp-overlay", ParityMode::Off);
+    let wpc_cls = vm.find_class("WillowGame.WillowPlayerController").unwrap();
+    let ctrl = vm.instantiate(wpc_cls, "PC").unwrap();
+    set_prop(&mut vm, ctrl, "PostProcessDurationMultiplier", Value::Float(1.0));
+
+    let f_setup = vm.find_function(SETUP_POST_PROCESS_OVERLAY).unwrap();
+    let f_update = vm.find_function(UPDATE_PLAYER_POST_PROCESS_OVERLAY).unwrap();
+
+    // Out-of-bounds indices (-1, 0 on empty) -> zero writes.
+    let w0 = vm.space.heap.committed_writes();
+    vm.call(f_setup, Some(ctrl), vec![Value::Int(-1), Value::Bool(true)]).unwrap();
+    vm.call(f_setup, Some(ctrl), vec![Value::Int(0), Value::Bool(false)]).unwrap();
+    vm.call(f_update, Some(ctrl), vec![Value::Float(0.5)]).unwrap();
+    assert_eq!(vm.space.heap.committed_writes(), w0, "OOB and empty list write nothing");
+
+    // L13-like overlay: In=1.0, Hold=-1.0 (hold forever), Out=0.0.
+    let ov_hold_forever = make_overlay_info(&vm, ctrl, (1.0, 1.0), (-1.0, -1.0), (0.0, 0.0), false, 2, 0.5, -1.0);
+    set_prop(&mut vm, ctrl, "PostProcessOverlayList", Value::array(vec![ov_hold_forever]));
+
+    // bReset = true resets phase to None and duration to 0.0, then transitions to TransitionIn (1), duration 1.0, time 0.0.
+    vm.call(f_setup, Some(ctrl), vec![Value::Int(0), Value::Bool(true)]).unwrap();
+    let list = get_prop(&vm, ctrl, "PostProcessOverlayList");
+    let e0 = &list.elements().unwrap()[0];
+    assert_eq!(s_byte(&vm, e0, "PostProcessOverlayPhase", "t").unwrap(), 1);
+    assert_eq!(s_float(&vm, e0, "SceneInterpolationDuration", "t").unwrap(), 1.0);
+    assert_eq!(s_float(&vm, e0, "SceneInterpolationPhaseTime", "t").unwrap(), 0.0);
+
+    // Tick 0.5 -> phase time 0.5, stays in TransitionIn (1).
+    vm.call(f_update, Some(ctrl), vec![Value::Float(0.5)]).unwrap();
+    let list = get_prop(&vm, ctrl, "PostProcessOverlayList");
+    let e0 = &list.elements().unwrap()[0];
+    assert_eq!(s_byte(&vm, e0, "PostProcessOverlayPhase", "t").unwrap(), 1);
+    assert!((s_float(&vm, e0, "SceneInterpolationPhaseTime", "t").unwrap() - 0.5).abs() < 1e-6);
+
+    // Tick 0.6 -> 1.1 > 1.0 strictly -> transitions to TransitionHold (2) with duration -1.0, time 0.0.
+    vm.call(f_update, Some(ctrl), vec![Value::Float(0.6)]).unwrap();
+    let list = get_prop(&vm, ctrl, "PostProcessOverlayList");
+    let e0 = &list.elements().unwrap()[0];
+    assert_eq!(s_byte(&vm, e0, "PostProcessOverlayPhase", "t").unwrap(), 2);
+    assert_eq!(s_float(&vm, e0, "SceneInterpolationDuration", "t").unwrap(), -1.0);
+    assert_eq!(s_float(&vm, e0, "SceneInterpolationPhaseTime", "t").unwrap(), 0.0);
+
+    // Subsequent tick 1.0 -> hits hold-forever guard (duration < 0.0), stays pinned in Hold (2)!
+    vm.call(f_update, Some(ctrl), vec![Value::Float(1.0)]).unwrap();
+    let list = get_prop(&vm, ctrl, "PostProcessOverlayList");
+    assert_eq!(list.elements().unwrap().len(), 1, "hold-forever entry must not be removed");
+    let e0 = &list.elements().unwrap()[0];
+    assert_eq!(s_byte(&vm, e0, "PostProcessOverlayPhase", "t").unwrap(), 2);
+    assert_eq!(s_float(&vm, e0, "SceneInterpolationDuration", "t").unwrap(), -1.0);
+
+    // Positive Hold -> Out with ClearOverlayQueueAfterTransition = true prunes neighbors and puts active entry at slot 0.
+    let dummy_before = make_overlay_info(&vm, ctrl, (1.0, 1.0), (1.0, 1.0), (1.0, 1.0), false, 0, 0.0, 0.0);
+    let clearing = make_overlay_info(&vm, ctrl, (0.0, 0.0), (0.5, 0.5), (0.25, 0.25), true, 2, 0.4, 0.5);
+    let dummy_after = make_overlay_info(&vm, ctrl, (1.0, 1.0), (1.0, 1.0), (1.0, 1.0), false, 0, 0.0, 0.0);
+    set_prop(&mut vm, ctrl, "PostProcessOverlayList", Value::array(vec![dummy_before, clearing, dummy_after]));
+
+    vm.call(f_update, Some(ctrl), vec![Value::Float(0.2)]).unwrap();
+    let list = get_prop(&vm, ctrl, "PostProcessOverlayList");
+    assert_eq!(list.elements().unwrap().len(), 1, "ClearOverlayQueueAfterTransition prunes all other entries");
+    let e0 = &list.elements().unwrap()[0];
+    assert_eq!(s_byte(&vm, e0, "PostProcessOverlayPhase", "t").unwrap(), 3);
+    assert_eq!(s_float(&vm, e0, "SceneInterpolationDuration", "t").unwrap(), 0.25);
+
+    // Finishing TransitionOut removes the entry.
+    vm.call(f_update, Some(ctrl), vec![Value::Float(0.3)]).unwrap();
+    assert!(get_prop(&vm, ctrl, "PostProcessOverlayList").elements().unwrap().is_empty());
+
+    // Sol r1 #1: Min != Max refuses with NotPorted and ZERO partial writes (even with bReset = true).
+    let rng_ov = make_overlay_info(&vm, ctrl, (0.5, 1.5), (0.0, 0.0), (0.0, 0.0), false, 2, 0.25, 1.0);
+    set_prop(&mut vm, ctrl, "PostProcessOverlayList", Value::array(vec![rng_ov]));
+    let w_before = vm.space.heap.committed_writes();
+    expect_not_yet(
+        vm.call(f_setup, Some(ctrl), vec![Value::Int(0), Value::Bool(true)]).unwrap_err(),
+        Missing::NotPorted,
+    );
+    assert_eq!(vm.space.heap.committed_writes(), w_before, "Min != Max must perform zero writes");
+
+    // Non-finite DeltaTime rejected as Script error with zero writes.
+    assert!(matches!(
+        vm.call(f_update, Some(ctrl), vec![Value::Float(f32::NAN)]).unwrap_err(),
+        VmError::Script { .. }
+    ));
+    assert_eq!(vm.space.heap.committed_writes(), w_before);
+
+    // Cold/unloaded receiver refuses with NotRead and zero loads.
+    let cold = lazy_ref(&mut vm, "WillowGame.HoldColdController");
+    let l0 = vm.defs.load_transitions();
+    expect_not_yet(
+        vm.call(f_setup, Some(cold), vec![Value::Int(0), Value::Bool(false)]).unwrap_err(),
+        Missing::NotRead,
+    );
+    assert_eq!(vm.defs.load_transitions(), l0);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Test 2: TickPostProcessChainModifiers guard precedence + R1 (§7 item 2 + Sol r1 #3)
+// ---------------------------------------------------------------------------------------------------------------
+
+#[test]
+fn tick_post_process_chain_modifiers_guard_precedence_and_r1() {
+    let (mut vm, _dir) = setup_vm("pp-chain", ParityMode::Off);
+    let wpc_cls = vm.find_class("WillowGame.WillowPlayerController").unwrap();
+    let wi_cls = vm.find_class("Engine.WorldInfo").unwrap();
+    let ctrl = vm.instantiate(wpc_cls, "PC").unwrap();
+    let wi = vm.instantiate(wi_cls, "WI").unwrap();
+    let f_tick = vm.find_function(TICK_POST_PROCESS_CHAIN_MODIFIERS).unwrap();
+
+    let p_recs = prop(&vm, ctrl, "PostProcessChainRecords");
+    let PropKind::Array(inner) = &vm.space.classes.decl(p_recs).unwrap().kind else {
+        panic!("expected array");
+    };
+    let rec0 = vm.space.classes.zero_value(inner);
+
+    // Guard precedence #1: WorldInfo == None with non-empty records -> exact no-op even with HeadlessPresentation OFF!
+    set_prop(&mut vm, ctrl, "WorldInfo", Value::Object(None));
+    set_prop(&mut vm, ctrl, "PostProcessChainRecords", Value::array(vec![rec0.clone()]));
+    let w0 = vm.space.heap.committed_writes();
+    let log0 = vm.log.len();
+    vm.call(f_tick, Some(ctrl), vec![Value::Float(0.016)]).unwrap();
+    assert_eq!(vm.space.heap.committed_writes(), w0);
+    assert_eq!(vm.log.len(), log0);
+
+    // Guard precedence #2: WorldInfo != None with empty records -> exact no-op even with HeadlessPresentation OFF!
+    set_prop(&mut vm, ctrl, "WorldInfo", Value::Object(Some(wi)));
+    set_prop(&mut vm, ctrl, "PostProcessChainRecords", Value::array(vec![]));
+    let w1 = vm.space.heap.committed_writes();
+    vm.call(f_tick, Some(ctrl), vec![Value::Float(0.016)]).unwrap();
+    assert_eq!(vm.space.heap.committed_writes(), w1);
+    assert_eq!(vm.log.len(), log0);
+
+    // Non-empty records + WorldInfo != None + HeadlessPresentation OFF -> NotPorted, zero writes.
+    set_prop(&mut vm, ctrl, "PostProcessChainRecords", Value::array(vec![rec0]));
+    let w2 = vm.space.heap.committed_writes();
+    expect_not_yet(vm.call(f_tick, Some(ctrl), vec![Value::Float(0.016)]).unwrap_err(), Missing::NotPorted);
+    assert_eq!(vm.space.heap.committed_writes(), w2);
+
+    // HeadlessPresentation ON -> logs harness input and returns Ok(()).
+    enable_headless_presentation(&mut vm).unwrap();
+    let log_before = vm.log.len();
+    vm.call(f_tick, Some(ctrl), vec![Value::Float(0.016)]).unwrap();
+    assert_eq!(vm.log.len(), log_before + 1);
+    assert_eq!(vm.log.last().unwrap(), TICK_PP_CHAIN_HEADLESS_LINE);
+    assert_eq!(vm.space.heap.committed_writes(), w2);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Test 3: WillowWeapon.bZoomed (§7 item 3)
+// ---------------------------------------------------------------------------------------------------------------
+
+#[test]
+fn weapon_b_zoomed_states_and_unloaded() {
+    let (mut vm, _dir) = setup_vm("zoomed", ParityMode::Off);
+    let weap_cls = vm.find_class("WillowGame.WillowWeapon").unwrap();
+    let weap = vm.instantiate(weap_cls, "W").unwrap();
+    let f_zoomed = vm.find_function(WEAPON_B_ZOOMED).unwrap();
+
+    for (state, expect) in [(0u8, false), (1, true), (2, true), (3, true)] {
+        set_prop(&mut vm, weap, "ZoomState", Value::Byte(state));
+        let w0 = vm.space.heap.committed_writes();
+        let ret = vm.call(f_zoomed, Some(weap), vec![]).unwrap().ret;
+        assert_eq!(ret, Value::Bool(expect), "ZoomState={state}");
+        assert_eq!(vm.space.heap.committed_writes(), w0);
+    }
+
+    let cold = lazy_ref(&mut vm, "WillowGame.HoldColdWeapon");
+    let l0 = vm.defs.load_transitions();
+    expect_not_yet(vm.call(f_zoomed, Some(cold), vec![]).unwrap_err(), Missing::NotRead);
+    assert_eq!(vm.defs.load_transitions(), l0);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Test 4: SetInstanceDataOwnerVisibility + SetOwnerNoSee + equal-value schema check + late failure atomicity
+// ---------------------------------------------------------------------------------------------------------------
+
+fn make_idata_entry(vm: &Vm, pawn: ObjRef, ty: u8, comp: Option<ObjRef>) -> Value {
+    let state = get_prop(vm, pawn, "InstanceDataState");
+    let (_, data_decl) = struct_get(vm, &state, "Data", "t").unwrap();
+    let PropKind::Array(union_k) = &data_decl.kind else {
+        panic!("expected array");
+    };
+    let zero_u = vm.space.classes.zero_value(union_k);
+    let (cd0, _) = struct_get(vm, &zero_u, "ComponentData", "t").unwrap();
+    let cd = struct_set_fields(vm, cd0, &[("Component", Value::Object(comp))], "t").unwrap();
+    struct_set_fields(vm, &zero_u, &[("Type", Value::Byte(ty)), ("ComponentData", cd)], "t").unwrap()
+}
+
+fn set_idata(vm: &mut Vm, pawn: ObjRef, entries: Vec<Value>) {
+    let state = get_prop(vm, pawn, "InstanceDataState");
+    let next = struct_set_fields(vm, &state, &[("Data", Value::array(entries))], "t").unwrap();
+    set_prop(vm, pawn, "InstanceDataState", next);
+}
+
+#[test]
+fn set_instance_data_owner_visibility_and_owner_no_see_rules() {
+    let (mut vm, _dir) = setup_vm("idata-vis", ParityMode::Off);
+    let pawn_cls = vm.find_class("WillowGame.WillowPawn").unwrap();
+    let prim_cls = vm.find_class("Engine.PrimitiveComponent").unwrap();
+    let bad_prim_cls = vm.find_class("Engine.BadScenePrimitiveComponent").unwrap();
+    let ac_cls = vm.find_class("Engine.ActorComponent").unwrap();
+    let actor_cls = vm.find_class("Engine.Actor").unwrap();
+
+    let pawn = vm.instantiate(pawn_cls, "P").unwrap();
+    let c1 = vm.instantiate(prim_cls, "C1").unwrap();
+    let c_ignored = vm.instantiate(prim_cls, "CIgnored").unwrap();
+    let c_non_prim = vm.instantiate(ac_cls, "CAc").unwrap();
+    let c_bad_scene = vm.instantiate(bad_prim_cls, "CBadScene").unwrap();
+    set_prop(&mut vm, c_ignored, "bIgnoreOwnerHidden", Value::Bool(true));
+
+    let f_vis = vm.find_function(SET_INSTANCE_DATA_OWNER_VISIBILITY).unwrap();
+    let f_no_see = vm.find_function(SET_OWNER_NO_SEE_PATH).unwrap();
+
+    // Sol r2 #1: Equal-value malformed-declaration check! Even when bOwnerNoSee already equals false,
+    // malformed `Scene` (Int instead of Struct) MUST fail with VmError::Script BEFORE the equality shortcut!
+    assert_eq!(get_prop(&vm, c_bad_scene, "bOwnerNoSee"), Value::Bool(false));
+    assert!(matches!(
+        vm.call(f_no_see, Some(c_bad_scene), vec![Value::Bool(false)]).unwrap_err(),
+        VmError::Script { .. }
+    ));
+
+    // Filtering: empty, non-IDT_ActorComponent, non-PrimitiveComponent, bIgnoreOwnerHidden -> zero writes.
+    let filtered = vec![
+        make_idata_entry(&vm, pawn, 1, Some(c1)),
+        make_idata_entry(&vm, pawn, 5, Some(c_non_prim)),
+        make_idata_entry(&vm, pawn, 5, Some(c_ignored)),
+        make_idata_entry(&vm, pawn, 5, None),
+    ];
+    set_idata(&mut vm, pawn, filtered);
+    let w0 = vm.space.heap.committed_writes();
+    vm.call(f_vis, Some(pawn), vec![Value::Bool(false)]).unwrap();
+    assert_eq!(vm.space.heap.committed_writes(), w0, "filtered entries write nothing");
+
+    // Unowned PrimitiveComponent: inverted polarity (bVisible=false -> bOwnerNoSee=true; bVisible=true -> bOwnerNoSee=false).
+    let single_c1 = vec![make_idata_entry(&vm, pawn, 5, Some(c1))];
+    set_idata(&mut vm, pawn, single_c1);
+    vm.call(f_vis, Some(pawn), vec![Value::Bool(false)]).unwrap();
+    assert_eq!(get_prop(&vm, c1, "bOwnerNoSee"), Value::Bool(true));
+    assert_eq!(get_prop(&vm, c1, "bNeedsReattach"), Value::Bool(true));
+
+    set_prop(&mut vm, c1, "bNeedsReattach", Value::Bool(false));
+    vm.call(f_vis, Some(pawn), vec![Value::Bool(true)]).unwrap();
+    assert_eq!(get_prop(&vm, c1, "bOwnerNoSee"), Value::Bool(false));
+    assert_eq!(get_prop(&vm, c1, "bNeedsReattach"), Value::Bool(true));
+
+    // Equality shortcut on valid declarations: even with non-zero Scene, equal value writes nothing!
+    let scene0 = get_prop(&vm, c1, "Scene");
+    let nonzero_scene = struct_set_fields(&vm, &scene0, &[("Dummy", Value::Int(7))], "t").unwrap();
+    set_prop(&mut vm, c1, "Scene", nonzero_scene);
+    let w_eq = vm.space.heap.committed_writes();
+    vm.call(f_no_see, Some(c1), vec![Value::Bool(false)]).unwrap();
+    assert_eq!(vm.space.heap.committed_writes(), w_eq, "equal value shortcut writes nothing");
+
+    // Late failure atomicity: c_ok (index 0) would mutate, c1 (index 1) fails on REATTACH_SCENE -> ZERO writes!
+    let c_ok = vm.instantiate(prim_cls, "COk").unwrap();
+    let pair_scene = vec![make_idata_entry(&vm, pawn, 5, Some(c_ok)), make_idata_entry(&vm, pawn, 5, Some(c1))];
+    set_idata(&mut vm, pawn, pair_scene);
+    let w_atom = vm.space.heap.committed_writes();
+    expect_not_yet(vm.call(f_vis, Some(pawn), vec![Value::Bool(false)]).unwrap_err(), Missing::NotRead);
+    assert_eq!(vm.space.heap.committed_writes(), w_atom, "late REATTACH_SCENE refusal must write zero");
+    assert_eq!(get_prop(&vm, c_ok, "bOwnerNoSee"), Value::Bool(false));
+
+    // Late failure with unloaded component at index 1 -> NotRead, zero writes on c_ok, zero loads.
+    let cold_owner = lazy_ref(&mut vm, "Engine.HoldColdOwner");
+    let pair_cold = vec![make_idata_entry(&vm, pawn, 5, Some(c_ok)), make_idata_entry(&vm, pawn, 5, Some(cold_owner))];
+    set_idata(&mut vm, pawn, pair_cold);
+    let w_cold = vm.space.heap.committed_writes();
+    let l0 = vm.defs.load_transitions();
+    expect_not_yet(vm.call(f_vis, Some(pawn), vec![Value::Bool(false)]).unwrap_err(), Missing::NotRead);
+    assert_eq!(vm.space.heap.committed_writes(), w_cold);
+    assert_eq!(vm.defs.load_transitions(), l0);
+
+    // Owned static actor: HeadlessPresentation OFF -> NotPorted, zero writes on c_ok (late failure at index 1)!
+    let static_owner = vm.instantiate(actor_cls, "StaticOwner").unwrap();
+    set_prop(&mut vm, static_owner, "bStatic", Value::Bool(true));
+    let c_owned = vm.instantiate(prim_cls, "COwned").unwrap();
+    set_prop(&mut vm, c_owned, "Owner", Value::Object(Some(static_owner)));
+    let pair_owned = vec![make_idata_entry(&vm, pawn, 5, Some(c_ok)), make_idata_entry(&vm, pawn, 5, Some(c_owned))];
+    set_idata(&mut vm, pawn, pair_owned);
+    let w_off = vm.space.heap.committed_writes();
+    expect_not_yet(vm.call(f_vis, Some(pawn), vec![Value::Bool(false)]).unwrap_err(), Missing::NotPorted);
+    assert_eq!(vm.space.heap.committed_writes(), w_off, "late R3-disabled refusal must leave c_ok untouched");
+    assert_eq!(get_prop(&vm, c_ok, "bOwnerNoSee"), Value::Bool(false));
+
+    // Enable HeadlessPresentation:
+    enable_headless_presentation(&mut vm).unwrap();
+
+    // Unloaded owner: STILL NotRead even with HeadlessPresentation ON!
+    let c_cold_owner = vm.instantiate(prim_cls, "CColdOwner").unwrap();
+    set_prop(&mut vm, c_cold_owner, "Owner", Value::Object(Some(cold_owner)));
+    expect_not_yet(vm.call(f_no_see, Some(c_cold_owner), vec![Value::Bool(true)]).unwrap_err(), Missing::NotRead);
+
+    // Ownerless non-zero Scene: STILL NotRead even with HeadlessPresentation ON!
+    expect_not_yet(vm.call(f_no_see, Some(c1), vec![Value::Bool(true)]).unwrap_err(), Missing::NotRead);
+
+    // Active static owner WITH HeadlessPresentation ON -> commits both c_ok and c_owned + logs harness input!
+    let log_before = vm.log.len();
+    vm.call(f_vis, Some(pawn), vec![Value::Bool(false)]).unwrap();
+    assert_eq!(get_prop(&vm, c_ok, "bOwnerNoSee"), Value::Bool(true));
+    assert_eq!(get_prop(&vm, c_owned, "bOwnerNoSee"), Value::Bool(true));
+    assert_eq!(get_prop(&vm, c_owned, "bNeedsReattach"), Value::Bool(true));
+    assert_eq!(vm.log.len(), log_before + 1);
+    assert_eq!(vm.log.last().unwrap(), SET_OWNER_NO_SEE_HEADLESS_LINE);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Test 5: WillowPlayerPawn.UpdateInjuredOverrideAnimNode (§7 item 5)
+// ---------------------------------------------------------------------------------------------------------------
+
+#[test]
+fn update_injured_override_anim_node_rules() {
+    let (mut vm, _dir) = setup_vm("injured-anim", ParityMode::Off);
+    let pawn_cls = vm.find_class("WillowGame.WillowPlayerPawn").unwrap();
+    let mesh_cls = vm.find_class("Engine.MeshComponent").unwrap();
+    let tree_cls = vm.find_class("Engine.AnimTree").unwrap();
+    let sw_cls = vm.find_class("WillowGame.WillowAnimNodeBlendSwitch").unwrap();
+    let base_node_cls = vm.find_class("Engine.AnimNode").unwrap();
+
+    let pawn = vm.instantiate(pawn_cls, "Maya").unwrap();
+    let f_upd = vm.find_function(UPDATE_INJURED_OVERRIDE_ANIM_NODE).unwrap();
+
+    // Mesh == None -> exact no-op.
+    let w0 = vm.space.heap.committed_writes();
+    vm.call(f_upd, Some(pawn), vec![]).unwrap();
+    assert_eq!(vm.space.heap.committed_writes(), w0);
+
+    // Mesh.Animations == None -> exact no-op.
+    let mesh = vm.instantiate(mesh_cls, "Mesh").unwrap();
+    set_prop(&mut vm, pawn, "Mesh", Value::Object(Some(mesh)));
+    let w1 = vm.space.heap.committed_writes();
+    vm.call(f_upd, Some(pawn), vec![]).unwrap();
+    assert_eq!(vm.space.heap.committed_writes(), w1);
+
+    // Empty AnimTickArray -> NotRead (NO_TICK_LIST).
+    let tree = vm.instantiate(tree_cls, "Tree").unwrap();
+    set_prop(&mut vm, mesh, "Animations", Value::Object(Some(tree)));
+    expect_not_yet(vm.call(f_upd, Some(pawn), vec![]).unwrap_err(), Missing::NotRead);
+
+    // Non-matching node -> exact no-op.
+    let other_node = vm.instantiate(base_node_cls, "Other").unwrap();
+    let n_other = vm.space.names.intern("SomethingElse");
+    set_prop(&mut vm, other_node, "NodeName", Value::Name(n_other));
+    set_prop(&mut vm, mesh, "AnimTickArray", Value::array(vec![Value::Object(Some(other_node))]));
+    let w2 = vm.space.heap.committed_writes();
+    vm.call(f_upd, Some(pawn), vec![]).unwrap();
+    assert_eq!(vm.space.heap.committed_writes(), w2);
+
+    // Matching WillowAnimNodeBlendSwitch named 'injuredoverride' (case-insensitive):
+    let sw = vm.instantiate(sw_cls, "Sw").unwrap();
+    let n_inj = vm.space.names.intern("injuredoverride");
+    let n_on = vm.space.names.intern("UseOverride");
+    let n_off = vm.space.names.intern("Normal");
+    set_prop(&mut vm, sw, "NodeName", Value::Name(n_inj));
+    set_prop(&mut vm, sw, "ChildSwitches", Value::array(vec![Value::Name(n_on), Value::Name(n_off)]));
+    set_prop(&mut vm, mesh, "AnimTickArray", Value::array(vec![Value::Object(Some(other_node)), Value::Object(Some(sw))]));
+
+    set_prop(&mut vm, pawn, "UseInjuredDefinitionOverride", Value::Int(1));
+    vm.call(f_upd, Some(pawn), vec![]).unwrap();
+    assert_eq!(get_prop(&vm, sw, "DesiredSwitch"), Value::Name(n_on));
+
+    set_prop(&mut vm, pawn, "UseInjuredDefinitionOverride", Value::Int(0));
+    vm.call(f_upd, Some(pawn), vec![]).unwrap();
+    assert_eq!(get_prop(&vm, sw, "DesiredSwitch"), Value::Name(n_off));
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Test 6: NotifyInstinctSkillAction in Off vs Reference (§7 item 6)
+// ---------------------------------------------------------------------------------------------------------------
+
+#[test]
+fn notify_instinct_skill_action_off_and_reference() {
+    let (mut vm, _dir) = setup_vm("instinct-off", ParityMode::Off);
+    let wpc_cls = vm.find_class("WillowGame.WillowPlayerController").unwrap();
+    let ctrl = vm.instantiate(wpc_cls, "PC").unwrap();
+    let f = vm.find_function(NOTIFY_INSTINCT_SKILL_ACTION).unwrap();
+
+    let w0 = vm.space.heap.committed_writes();
+    for action in [0u8, 1, 3, 4, 5, 10] {
+        assert_eq!(vm.call(f, Some(ctrl), vec![Value::Byte(action)]).unwrap().ret, Value::None);
+    }
+    assert_eq!(vm.space.heap.committed_writes(), w0);
+
+    expect_not_yet(vm.call(f, Some(ctrl), vec![Value::Byte(2)]).unwrap_err(), Missing::NotRead);
+    assert_eq!(vm.space.heap.committed_writes(), w0);
+
+    // ParityMode::Reference keeps the unconditional no-op unchanged!
+    let (mut vm_ref, _dir_ref) = setup_vm("instinct-ref", ParityMode::Reference);
+    let wpc_ref = vm_ref.find_class("WillowGame.WillowPlayerController").unwrap();
+    let ctrl_ref = vm_ref.instantiate(wpc_ref, "PC").unwrap();
+    let f_ref = vm_ref.find_function(NOTIFY_INSTINCT_SKILL_ACTION).unwrap();
+    assert_eq!(vm_ref.call(f_ref, Some(ctrl_ref), vec![Value::Byte(2)]).unwrap().ret, Value::None);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Test 7: PlayerEventProviderDefinition.OnPlayerEvent (§7 item 7 + Sol r1 #2 + Sol r2 #3 two-output routing)
+// ---------------------------------------------------------------------------------------------------------------
+
+fn pack_range(vm: &Vm, sid: StructId, start: u16, len: u16) -> Value {
+    let zero = vm.space.classes.zero_value(&PropKind::Struct(sid));
+    let raw = ((u32::from(start) << 16) | u32::from(len)) as i32;
+    struct_set_fields(vm, &zero, &[("ArrayIndexAndLength", Value::Int(raw))], "t").unwrap()
+}
+
+fn make_two_output_bpd(vm: &mut Vm, def_path: &str, var0_type: u8, var1_type: u8) -> ObjRef {
+    let def = vm.defs.find(&mut vm.space, &ObjectPath::parse(def_path).unwrap()).unwrap().unwrap();
+    let beh19 = vm.defs.find(&mut vm.space, &ObjectPath::parse("GearboxFramework.Beh19Def").unwrap()).unwrap().unwrap();
+    let beh20 = vm.defs.find(&mut vm.space, &ObjectPath::parse("GearboxFramework.Beh20Def").unwrap()).unwrap().unwrap();
+
+    let packed_sid = vm.space.classes.struct_by_path("GearboxFramework.BehaviorProviderDefinition.BehaviorPackedRange").unwrap();
+    let p_seqs = prop(vm, def, "BehaviorSequences");
+    let PropKind::Array(seq_k) = &vm.space.classes.decl(p_seqs).unwrap().kind else { panic!() };
+    let seq0 = vm.space.classes.zero_value(seq_k);
+
+    // VariableData: [0: InstigatorVar (var0_type), 1: OtherVar (var1_type)]
+    let (_, vd_decl) = struct_get(vm, &seq0, "VariableData", "t").unwrap();
+    let PropKind::Array(var_k) = &vd_decl.kind else { panic!() };
+    let v_zero = vm.space.classes.zero_value(var_k);
+    let n_v0 = vm.space.names.intern("InstigatorVar");
+    let n_v1 = vm.space.names.intern("OtherVar");
+    let v0 = struct_set_fields(vm, &v_zero, &[("Name", Value::Name(n_v0)), ("Type", Value::Byte(var0_type))], "t").unwrap();
+    let v1 = struct_set_fields(vm, &v_zero, &[("Name", Value::Name(n_v1)), ("Type", Value::Byte(var1_type))], "t").unwrap();
+
+    // ConsolidatedOutputLinkData: link 0 -> (LinkId=19, beh 0), link 1 -> (LinkId=20, beh 1)
+    let (_, ol_decl) = struct_get(vm, &seq0, "ConsolidatedOutputLinkData", "t").unwrap();
+    let PropKind::Array(ol_k) = &ol_decl.kind else { panic!() };
+    let ol_zero = vm.space.classes.zero_value(ol_k);
+    let link19 = struct_set_fields(
+        vm,
+        &ol_zero,
+        &[("LinkIdAndLinkedBehavior", Value::Int(((19u32 << 24) | 0u32) as i32)), ("ActivateDelay", Value::Float(0.0))],
+        "t",
+    )
+    .unwrap();
+    let link20 = struct_set_fields(
+        vm,
+        &ol_zero,
+        &[("LinkIdAndLinkedBehavior", Value::Int(((20u32 << 24) | 1u32) as i32)), ("ActivateDelay", Value::Float(0.0))],
+        "t",
+    )
+    .unwrap();
+
+    // ConsolidatedVariableLinkData: conn 0 -> var 0, conn 1 -> var 1 (BVARLINK_Output == 3)
+    let (_, vl_decl) = struct_get(vm, &seq0, "ConsolidatedVariableLinkData", "t").unwrap();
+    let PropKind::Array(vl_k) = &vl_decl.kind else { panic!() };
+    let vl_zero = vm.space.classes.zero_value(vl_k);
+    let n_inst = vm.space.names.intern("Instigator");
+    let n_oth = vm.space.names.intern("Other");
+    let vl0 = struct_set_fields(
+        vm,
+        &vl_zero,
+        &[
+            ("PropertyName", Value::Name(n_inst)),
+            ("VariableLinkType", Value::Byte(3)),
+            ("ConnectionIndex", Value::Int(0)),
+            ("LinkedVariables", pack_range(vm, packed_sid, 0, 1)),
+        ],
+        "t",
+    )
+    .unwrap();
+    let vl1 = struct_set_fields(
+        vm,
+        &vl_zero,
+        &[
+            ("PropertyName", Value::Name(n_oth)),
+            ("VariableLinkType", Value::Byte(3)),
+            ("ConnectionIndex", Value::Int(1)),
+            ("LinkedVariables", pack_range(vm, packed_sid, 1, 1)),
+        ],
+        "t",
+    )
+    .unwrap();
+
+    // EventData2: OnPlayerEvent with OutputLinks=(0, 2) and OutputVariables=(0, 2)
+    let (_, ed_decl) = struct_get(vm, &seq0, "EventData2", "t").unwrap();
+    let PropKind::Array(ed_k) = &ed_decl.kind else { panic!() };
+    let ed_zero = vm.space.classes.zero_value(ed_k);
+    let (u0, _) = struct_get(vm, &ed_zero, "UserData", "t").unwrap();
+    let n_ev = vm.space.names.intern("OnPlayerEvent");
+    let user = struct_set_fields(vm, u0, &[("EventName", Value::Name(n_ev)), ("bEnabled", Value::Bool(true))], "t").unwrap();
+    let ev = struct_set_fields(
+        vm,
+        &ed_zero,
+        &[
+            ("UserData", user),
+            ("OutputLinks", pack_range(vm, packed_sid, 0, 2)),
+            ("OutputVariables", pack_range(vm, packed_sid, 0, 2)),
+        ],
+        "t",
+    )
+    .unwrap();
+
+    // BehaviorData2: [beh19, beh20]
+    let (_, bd_decl) = struct_get(vm, &seq0, "BehaviorData2", "t").unwrap();
+    let PropKind::Array(bd_k) = &bd_decl.kind else { panic!() };
+    let bd_zero = vm.space.classes.zero_value(bd_k);
+    let b0 = struct_set_fields(vm, &bd_zero, &[("Behavior", Value::Object(Some(beh19)))], "t").unwrap();
+    let b1 = struct_set_fields(vm, &bd_zero, &[("Behavior", Value::Object(Some(beh20)))], "t").unwrap();
+
+    let n_seq = vm.space.names.intern("DownSeq");
+    let seq = struct_set_fields(
+        vm,
+        &seq0,
+        &[
+            ("BehaviorSequenceName", Value::Name(n_seq)),
+            ("bEnabledOnSpawn", Value::Bool(true)),
+            ("VariableData", Value::array(vec![v0, v1])),
+            ("ConsolidatedOutputLinkData", Value::array(vec![link19, link20])),
+            ("ConsolidatedVariableLinkData", Value::array(vec![vl0, vl1])),
+            ("ConsolidatedLinkedVariables", Value::array(vec![Value::Int(0), Value::Int(1)])),
+            ("EventData2", Value::array(vec![ev])),
+            ("BehaviorData2", Value::array(vec![b0, b1])),
+        ],
+        "t",
+    )
+    .unwrap();
+    set_prop(vm, def, "BehaviorSequences", Value::array(vec![seq]));
+    def
+}
+
+#[test]
+fn on_player_event_guards_two_output_dispatch_and_write_free_refusal() {
+    let (mut vm, _dir) = setup_vm("player-event", ParityMode::Off);
+    let actor_cls = vm.find_class("Engine.Actor").unwrap();
+    let pepd_cls = vm.find_class("WillowGame.PlayerEventProviderDefinition").unwrap();
+    let bk_cls = vm.find_class("GearboxFramework.BehaviorKernel").unwrap();
+    let pepd = vm.instantiate(pepd_cls, "PlayerEvents").unwrap();
+    let bk_obj = vm.instantiate(bk_cls, "Kernel").unwrap();
+    let consumer = vm.instantiate(actor_cls, "Consumer").unwrap();
+    let instigator = vm.instantiate(actor_cls, "Instigator").unwrap();
+    let other = vm.instantiate(actor_cls, "Other").unwrap();
+    let f_ev = vm.find_function(ON_PLAYER_EVENT).unwrap();
+
+    let h_sid = vm.space.classes.struct_by_path("WillowGame.BehaviorConsumerHandle").unwrap();
+    let h_zero = vm.space.classes.zero_value(&PropKind::Struct(h_sid));
+
+    // Guard 1: BehaviorProviderDefinition == None -> exact no-op.
+    assert_eq!(vm.call(f_ev, Some(pepd), vec![h_zero.clone(), Value::Byte(19)]).unwrap().ret, Value::None);
+
+    // Guard 2: Missing BehaviorKernel -> exact no-op even when provider is set.
+    let good_bpd = make_two_output_bpd(&mut vm, "GearboxFramework.GoodBpdDef", 5, 5); // both BVAR_Object
+    set_prop(&mut vm, pepd, "BehaviorProviderDefinition", Value::Object(Some(good_bpd)));
+    assert_eq!(vm.call(f_ev, Some(pepd), vec![h_zero.clone(), Value::Byte(19)]).unwrap().ret, Value::None);
+
+    // Install BehaviorKernel pack and register consumer + providers.
+    kernel_natives::Pack.register(&mut vm).unwrap();
+    let f_reg = vm.find_function("GearboxFramework.BehaviorKernel.RegisterBehaviorConsumer").unwrap();
+    let f_init = vm.find_function("GearboxFramework.BehaviorKernel.IntializeBehaviorProviderForConsumer").unwrap();
+
+    // Guard 3: Inactive PID -> exact no-op; Crate-owned PID -> NotPorted.
+    let h_inactive = struct_set_fields(&vm, &h_zero, &[("PID", Value::Int(999))], "t").unwrap();
+    assert_eq!(vm.call(f_ev, Some(pepd), vec![h_inactive, Value::Byte(19)]).unwrap().ret, Value::None);
+    let crate_pid = kernel_natives::allocate(&mut vm, "test-crate", 100).unwrap();
+    let h_crate = struct_set_fields(&vm, &h_zero, &[("PID", Value::Int(crate_pid))], "t").unwrap();
+    expect_not_yet(vm.call(f_ev, Some(pepd), vec![h_crate, Value::Byte(19)]).unwrap_err(), Missing::NotPorted);
+
+    let handle_val = vm.call(f_reg, Some(bk_obj), vec![Value::Object(Some(consumer))]).unwrap().ret;
+    let pid = kernel_natives::consumer_pid(&vm, &handle_val).unwrap();
+
+    // Guard 4: Unloaded BehaviorProviderDefinition refuses with NotRead and zero loads.
+    let cold_prov = lazy_ref(&mut vm, "WillowGame.HoldColdController");
+    set_prop(&mut vm, pepd, "BehaviorProviderDefinition", Value::Object(Some(cold_prov)));
+    let l0 = vm.defs.load_transitions();
+    expect_not_yet(vm.call(f_ev, Some(pepd), vec![handle_val.clone(), Value::Byte(19)]).unwrap_err(), Missing::NotRead);
+    assert_eq!(vm.defs.load_transitions(), l0);
+
+    // Sol r1 #2 & Sol r2 #3: Two-output fixture proving ONLY the selected EventOutput fires + both object vars bind!
+    vm.call(f_init, Some(bk_obj), vec![handle_val.clone(), Value::Object(Some(good_bpd))]).unwrap();
+    let good_path = stock_path(&vm, good_bpd).unwrap();
+    let fired_19 = Rc::new(Cell::new(0u32));
+    let fired_20 = Rc::new(Cell::new(0u32));
+    let f19 = fired_19.clone();
+    let f20 = fired_20.clone();
+    kernel_natives::with_provider(&mut vm, pid, &good_path, |_vm, p| {
+        p.handle(
+            "GearboxFramework.Behavior_ToyOut19",
+            Handler::Run(Rc::new(move |_, _, _, _| {
+                f19.set(f19.get() + 1);
+                Ok(Vec::new())
+            })),
+        );
+        p.handle(
+            "GearboxFramework.Behavior_ToyOut20",
+            Handler::Run(Rc::new(move |_, _, _, _| {
+                f20.set(f20.get() + 1);
+                Ok(Vec::new())
+            })),
+        );
+    })
+    .unwrap()
+    .unwrap();
+
+    set_prop(&mut vm, pepd, "BehaviorProviderDefinition", Value::Object(Some(good_bpd)));
+    vm.call(
+        f_ev,
+        Some(pepd),
+        vec![handle_val.clone(), Value::Byte(19), Value::Object(Some(instigator)), Value::Object(Some(other))],
+    )
+    .unwrap();
+    assert_eq!(fired_19.get(), 1, "EventOutput 19 must fire Behavior_ToyOut19");
+    assert_eq!(fired_20.get(), 0, "EventOutput 19 must NOT fire Behavior_ToyOut20");
+    let (count, v0_live, v1_live) = kernel_natives::with_provider(&mut vm, pid, &good_path, |_vm, p| {
+        let vars = p.variables("DownSeq");
+        (p.event_trigger_count("OnPlayerEvent"), vars[0].live, vars[1].live)
+    })
+    .unwrap()
+    .unwrap();
+    assert_eq!(count, 1);
+    assert_eq!(v0_live, Some(instigator), "connection 0 bound Instigator");
+    assert_eq!(v1_live, Some(other), "connection 1 bound Other");
+
+    // Firing EventOutput 20 fires ONLY Behavior_ToyOut20!
+    vm.call(f_ev, Some(pepd), vec![handle_val.clone(), Value::Byte(20)]).unwrap();
+    assert_eq!(fired_19.get(), 1, "EventOutput 20 must NOT fire Behavior_ToyOut19");
+    assert_eq!(fired_20.get(), 1, "EventOutput 20 must fire Behavior_ToyOut20");
+
+    // Sol r1 #2: Write-free refusal when output link targets BVAR_NamedKismetVariable (6):
+    // trigger_count stays 0, var 0 stays None, and zero writes happen!
+    let bad_bpd = make_two_output_bpd(&mut vm, "GearboxFramework.BadBpdDef", 5, 6);
+    vm.call(f_init, Some(bk_obj), vec![handle_val.clone(), Value::Object(Some(bad_bpd))]).unwrap();
+    set_prop(&mut vm, pepd, "BehaviorProviderDefinition", Value::Object(Some(bad_bpd)));
+    let w_before = vm.space.heap.committed_writes();
+    expect_not_yet(
+        vm.call(
+            f_ev,
+            Some(pepd),
+            vec![handle_val, Value::Byte(19), Value::Object(Some(instigator)), Value::Object(Some(other))],
+        )
+        .unwrap_err(),
+        Missing::NotRead,
+    );
+    assert_eq!(vm.space.heap.committed_writes(), w_before, "payload preflight refusal must write nothing");
+    let bad_path = stock_path(&vm, bad_bpd).unwrap();
+    let (bad_count, bad_v0) = kernel_natives::with_provider(&mut vm, pid, &bad_path, |_vm, p| {
+        (p.event_trigger_count("OnPlayerEvent"), p.variables("DownSeq")[0].live)
+    })
+    .unwrap()
+    .unwrap();
+    assert_eq!(bad_count, 0, "check_payload must refuse BEFORE incrementing trigger_count");
+    assert_eq!(bad_v0, None, "check_payload must refuse BEFORE binding earlier object variables");
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Test 8: WillowBaseStats.IncrementIntStat strict R2 (§7 item 8 + Sol r1 #4)
+// ---------------------------------------------------------------------------------------------------------------
+
+#[test]
+fn increment_int_stat_strict_r2() {
+    let (mut vm, _dir) = setup_vm("inc-stat", ParityMode::Off);
+    let base_cls = vm.find_class("WillowGame.WillowBaseStats").unwrap();
+    let player_cls = vm.find_class("WillowGame.WillowPlayerStats").unwrap();
+    let base = vm.instantiate(base_cls, "BaseStats").unwrap();
+    let player = vm.instantiate(player_cls, "PlayerStats").unwrap();
+    let f = vm.find_function(INCREMENT_INT_STAT).unwrap();
+    let stat = vm.space.names.intern("STAT_PLAYER_SECOND_WIND");
+
+    for enabled in [false, true] {
+        if enabled {
+            enable_headless_presentation(&mut vm).unwrap();
+        }
+        let n_player = expect_not_yet(
+            vm.call(f, Some(player), vec![Value::Name(stat), Value::Int(1)]).unwrap_err(),
+            Missing::NotRead,
+        );
+        assert!(n_player.what.contains("WillowPlayerStats.IncrementIntStat"));
+
+        let n_base = expect_not_yet(
+            vm.call(f, Some(base), vec![Value::Name(stat)]).unwrap_err(),
+            Missing::NotRead,
+        );
+        assert!(n_base.what.contains("WillowBaseStats.IncrementIntStat"));
+    }
+
+    let cold = lazy_ref(&mut vm, "WillowGame.HoldColdBaseStats");
+    let l0 = vm.defs.load_transitions();
+    expect_not_yet(vm.call(f, Some(cold), vec![Value::Name(stat)]).unwrap_err(), Missing::NotRead);
+    assert_eq!(vm.defs.load_transitions(), l0);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Test 9: Screen-particle & component setters (§7 item 9 + Sol r1 #3 + Sol r2 #2 SetAbsolute ordinary/unloaded owner)
+// ---------------------------------------------------------------------------------------------------------------
+
+#[test]
+fn screen_particle_and_component_setters_r3() {
+    let (mut vm, _dir) = setup_vm("psc-setters", ParityMode::Off);
+    let actor_cls = vm.find_class("Engine.Actor").unwrap();
+    let prim_cls = vm.find_class("Engine.PrimitiveComponent").unwrap();
+    let psc_cls = vm.find_class("Engine.ParticleSystemComponent").unwrap();
+    let psys_cls = vm.find_class("Engine.ParticleSystem").unwrap();
+    let mat_cls = vm.find_class("Engine.MaterialInstanceConstant").unwrap();
+    let tex_cls = vm.find_class("Engine.Texture2D").unwrap();
+
+    let ordinary_owner = vm.instantiate(actor_cls, "OrdinaryOwner").unwrap();
+    let static_owner = vm.instantiate(actor_cls, "StaticOwner").unwrap();
+    set_prop(&mut vm, static_owner, "bStatic", Value::Bool(true));
+    let cold_owner = lazy_ref(&mut vm, "Engine.HoldColdOwner");
+
+    let prim = vm.instantiate(prim_cls, "Prim").unwrap();
+    let psc = vm.instantiate(psc_cls, "Psc").unwrap();
+    let other_tpl = vm.instantiate(psys_cls, "Part_Other").unwrap();
+    let mat1 = vm.instantiate(mat_cls, "Mat1").unwrap();
+    let mat2 = vm.instantiate(mat_cls, "Mat2").unwrap();
+    let not_mat = vm.instantiate(tex_cls, "Tex").unwrap();
+
+    let f_tick = vm.find_function(SET_TICK_GROUP).unwrap();
+    let f_abs = vm.find_function(SET_ABSOLUTE).unwrap();
+    let f_only = vm.find_function(SET_ONLY_OWNER_SEE).unwrap();
+    let f_ign = vm.find_function(SET_IGNORE_OWNER_HIDDEN).unwrap();
+    let f_dpg = vm.find_function(SET_DEPTH_PRIORITY_GROUP).unwrap();
+    let f_fg = vm.find_function(SET_IN_WORLD_FOREGROUND).unwrap();
+    let f_mat = vm.find_function(SET_MATERIAL_PARAMETER).unwrap();
+    let f_flt = vm.find_function(SET_FLOAT_PARAMETER).unwrap();
+
+    // 9.1 ActorComponent.SetTickGroup: full native parity without HeadlessPresentation.
+    vm.call(f_tick, Some(prim), vec![Value::Byte(3)]).unwrap();
+    assert_eq!(get_prop(&vm, prim, "TickGroup"), Value::Byte(3));
+
+    // 9.2 PrimitiveComponent.SetAbsolute:
+    // (a) Unowned & unattached -> full native parity without HeadlessPresentation; omitted args keep current values.
+    set_prop(&mut vm, prim, "AbsoluteRotation", Value::Bool(true));
+    vm.call(f_abs, Some(prim), vec![Value::Bool(true)]).unwrap();
+    assert_eq!(get_prop(&vm, prim, "AbsoluteTranslation"), Value::Bool(true));
+    assert_eq!(get_prop(&vm, prim, "AbsoluteRotation"), Value::Bool(true));
+    assert_eq!(get_prop(&vm, prim, "AbsoluteScale"), Value::Bool(false));
+    assert_eq!(get_prop(&vm, prim, "bNeedsUpdateTransform"), Value::Bool(true));
+
+    // (b) Sol r2 #2: Ordinary owner (!bStatic && !bTickIsDisabled) -> succeeds WITHOUT R3 and WITHOUT headless log!
+    set_prop(&mut vm, prim, "Owner", Value::Object(Some(ordinary_owner)));
+    set_prop(&mut vm, prim, "bNeedsUpdateTransform", Value::Bool(false));
+    let log_ord = vm.log.len();
+    vm.call(f_abs, Some(prim), vec![Value::Bool(false), Value::Bool(false), Value::Bool(true)]).unwrap();
+    assert_eq!(get_prop(&vm, prim, "AbsoluteTranslation"), Value::Bool(false));
+    assert_eq!(get_prop(&vm, prim, "AbsoluteScale"), Value::Bool(true));
+    assert_eq!(get_prop(&vm, prim, "bNeedsUpdateTransform"), Value::Bool(true));
+    assert_eq!(vm.log.len(), log_ord, "ordinary owner must NOT trigger headless R3 bypass");
+
+    // (c) Sol r2 #2: Unloaded owner -> NotRead with HeadlessPresentation OFF (zero loads, zero writes).
+    set_prop(&mut vm, prim, "Owner", Value::Object(Some(cold_owner)));
+    let l_abs = vm.defs.load_transitions();
+    let w_abs_cold = vm.space.heap.committed_writes();
+    expect_not_yet(vm.call(f_abs, Some(prim), vec![Value::Bool(true)]).unwrap_err(), Missing::NotRead);
+    assert_eq!(vm.defs.load_transitions(), l_abs);
+    assert_eq!(vm.space.heap.committed_writes(), w_abs_cold);
+
+    // (d) Static owner (triggers refresh) + HeadlessPresentation OFF -> NotPorted, zero writes!
+    set_prop(&mut vm, prim, "Owner", Value::Object(Some(static_owner)));
+    set_prop(&mut vm, prim, "bNeedsUpdateTransform", Value::Bool(false));
+    let w_abs = vm.space.heap.committed_writes();
+    expect_not_yet(
+        vm.call(f_abs, Some(prim), vec![Value::Bool(true), Value::Bool(true), Value::Bool(false)]).unwrap_err(),
+        Missing::NotPorted,
+    );
+    assert_eq!(vm.space.heap.committed_writes(), w_abs);
+
+    // (e) Attached ownerless (triggers refresh) + HeadlessPresentation OFF -> NotPorted, zero writes!
+    let prim_att = vm.instantiate(prim_cls, "PrimAtt").unwrap();
+    set_prop(&mut vm, prim_att, "bAttached", Value::Bool(true));
+    let w_att = vm.space.heap.committed_writes();
+    expect_not_yet(vm.call(f_abs, Some(prim_att), vec![Value::Bool(true)]).unwrap_err(), Missing::NotPorted);
+    assert_eq!(vm.space.heap.committed_writes(), w_att);
+
+    // 9.3 Four R3 PrimitiveComponent setters: OFF -> NotPorted (bad args still Script error first!).
+    assert!(matches!(vm.call(f_only, Some(prim), vec![Value::Int(1)]).unwrap_err(), VmError::Script { .. }));
+    let w_r3 = vm.space.heap.committed_writes();
+    expect_not_yet(vm.call(f_only, Some(prim), vec![Value::Bool(true)]).unwrap_err(), Missing::NotPorted);
+    expect_not_yet(vm.call(f_ign, Some(prim), vec![Value::Bool(true)]).unwrap_err(), Missing::NotPorted);
+    expect_not_yet(vm.call(f_dpg, Some(prim), vec![Value::Byte(2)]).unwrap_err(), Missing::NotPorted);
+    expect_not_yet(vm.call(f_fg, Some(prim), vec![Value::Bool(true)]).unwrap_err(), Missing::NotPorted);
+    assert_eq!(vm.space.heap.committed_writes(), w_r3);
+
+    // 9.4 SetMaterialParameter: full native parity without HeadlessPresentation.
+    let n_none = vm.space.names.intern("None");
+    let n_mat = vm.space.names.intern("ScreenMat");
+    let w_m0 = vm.space.heap.committed_writes();
+    vm.call(f_mat, Some(psc), vec![Value::Name(n_none), Value::Object(Some(mat1))]).unwrap();
+    assert_eq!(vm.space.heap.committed_writes(), w_m0, "None name writes nothing");
+    assert!(matches!(
+        vm.call(f_mat, Some(psc), vec![Value::Name(n_mat), Value::Object(Some(not_mat))]).unwrap_err(),
+        VmError::Script { .. }
+    ));
+
+    vm.call(f_mat, Some(psc), vec![Value::Name(n_mat), Value::Object(Some(mat1))]).unwrap();
+    assert_eq!(get_prop(&vm, psc, "bIsViewRelevanceDirty"), Value::Bool(true));
+    vm.call(f_mat, Some(psc), vec![Value::Name(n_mat), Value::Object(Some(mat1))]).unwrap();
+    assert_eq!(get_prop(&vm, psc, "bIsViewRelevanceDirty"), Value::Bool(false));
+    vm.call(f_mat, Some(psc), vec![Value::Name(n_mat), Value::Object(Some(mat2))]).unwrap();
+    assert_eq!(get_prop(&vm, psc, "bIsViewRelevanceDirty"), Value::Bool(true));
+
+    // 9.5 SetFloatParameter: normal template -> full parity; cold Part_DownState_Screen -> load-free R3 check!
+    let n_life = vm.space.names.intern("Lifetime");
+    set_prop(&mut vm, psc, "Template", Value::Object(Some(other_tpl)));
+    vm.call(f_flt, Some(psc), vec![Value::Name(n_life), Value::Float(12.5)]).unwrap();
+    assert_eq!(
+        s_float(&vm, &get_prop(&vm, psc, "InstanceParameters").elements().unwrap()[1], "Scalar", "t").unwrap(),
+        12.5
+    );
+
+    let cold_down = lazy_ref(&mut vm, "Engine.HoldDownState");
+    set_prop(&mut vm, psc, "Template", Value::Object(Some(cold_down)));
+    let l0 = vm.defs.load_transitions();
+    let w_f0 = vm.space.heap.committed_writes();
+    expect_not_yet(
+        vm.call(f_flt, Some(psc), vec![Value::Name(n_life), Value::Float(15.0)]).unwrap_err(),
+        Missing::NotPorted,
+    );
+    assert_eq!(vm.defs.load_transitions(), l0, "Part_DownState_Screen classification must be load-free");
+    assert_eq!(vm.space.heap.committed_writes(), w_f0);
+
+    // Enable HeadlessPresentation:
+    enable_headless_presentation(&mut vm).unwrap();
+
+    // Sol r2 #2: Unloaded owner on SetAbsolute STILL returns NotRead even with HeadlessPresentation ON!
+    set_prop(&mut vm, prim, "Owner", Value::Object(Some(cold_owner)));
+    expect_not_yet(vm.call(f_abs, Some(prim), vec![Value::Bool(true)]).unwrap_err(), Missing::NotRead);
+
+    // Ordinary owner on SetAbsolute still succeeds with NO headless log!
+    set_prop(&mut vm, prim, "Owner", Value::Object(Some(ordinary_owner)));
+    let log_ord2 = vm.log.len();
+    vm.call(f_abs, Some(prim), vec![Value::Bool(true), Value::Bool(false), Value::Bool(true)]).unwrap();
+    assert_eq!(vm.log.len(), log_ord2, "ordinary owner does not log headless bypass");
+
+    // Static owner & attached ownerless on SetAbsolute NOW commit + log!
+    set_prop(&mut vm, prim, "Owner", Value::Object(Some(static_owner)));
+    vm.call(f_abs, Some(prim), vec![Value::Bool(true), Value::Bool(true), Value::Bool(false)]).unwrap();
+    assert_eq!(get_prop(&vm, prim, "AbsoluteRotation"), Value::Bool(true));
+    assert_eq!(get_prop(&vm, prim, "AbsoluteScale"), Value::Bool(false));
+    assert_eq!(get_prop(&vm, prim, "bNeedsUpdateTransform"), Value::Bool(true));
+    assert!(vm.log.iter().any(|l| l == SET_ABSOLUTE_HEADLESS_LINE));
+    vm.call(f_abs, Some(prim_att), vec![Value::Bool(true)]).unwrap();
+    assert_eq!(get_prop(&vm, prim_att, "AbsoluteTranslation"), Value::Bool(true));
+
+    // Four R3 setters commit + log!
+    vm.call(f_only, Some(prim), vec![Value::Bool(true)]).unwrap();
+    vm.call(f_ign, Some(prim), vec![Value::Bool(true)]).unwrap();
+    vm.call(f_dpg, Some(prim), vec![Value::Byte(2)]).unwrap();
+    vm.call(f_fg, Some(prim), vec![Value::Bool(true)]).unwrap();
+    assert_eq!(get_prop(&vm, prim, "bOnlyOwnerSee"), Value::Bool(true));
+    assert_eq!(get_prop(&vm, prim, "bIgnoreOwnerHidden"), Value::Bool(true));
+    assert_eq!(get_prop(&vm, prim, "DepthPriorityGroup"), Value::Byte(2));
+    assert_eq!(get_prop(&vm, prim, "bInWorldForeground"), Value::Bool(true));
+    assert!(vm.log.iter().any(|l| l == SET_ONLY_OWNER_SEE_HEADLESS_LINE));
+    assert!(vm.log.iter().any(|l| l == SET_IGNORE_OWNER_HIDDEN_HEADLESS_LINE));
+    assert!(vm.log.iter().any(|l| l == SET_DEPTH_PRIORITY_GROUP_HEADLESS_LINE));
+    assert!(vm.log.iter().any(|l| l == SET_IN_WORLD_FOREGROUND_HEADLESS_LINE));
+
+    // SetFloatParameter on cold Part_DownState_Screen with HeadlessPresentation ON: updates Scalar, zero loads!
+    let l1 = vm.defs.load_transitions();
+    vm.call(f_flt, Some(psc), vec![Value::Name(n_life), Value::Float(15.0)]).unwrap();
+    assert_eq!(vm.defs.load_transitions(), l1, "Part_DownState_Screen headless bypass must stay load-free");
+    assert_eq!(
+        s_float(&vm, &get_prop(&vm, psc, "InstanceParameters").elements().unwrap()[1], "Scalar", "t").unwrap(),
+        15.0
+    );
+    assert!(vm.log.iter().any(|l| l == SET_FLOAT_DOWN_STATE_HEADLESS_LINE));
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Test 10: Cross-crate wired natives + attach_mesh reuse + Reference invariance
+// ---------------------------------------------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+struct TestWorldInfo(ObjRef);
+
+fn test_world_time(vm: &Vm) -> Result<Option<ObjRef>, VmError> {
+    let svc = vm.service::<TestWorldInfo>().unwrap();
+    Ok(Some(svc.borrow().0))
+}
+
+#[test]
+fn cross_crate_wired_natives_and_pack_coordination() {
+    let (mut vm, _dir) = setup_vm("cross-crate", ParityMode::Off);
+    let actor_cls = vm.find_class("Engine.Actor").unwrap();
+    let wi_cls = vm.find_class("Engine.WorldInfo").unwrap();
+    let ai_cls = vm.find_class("GearboxFramework.AIComponent").unwrap();
+    let mti_cls = vm.find_class("GearboxFramework.MindTargetInfo").unwrap();
+    let wpc_cls = vm.find_class("WillowGame.WillowPlayerController").unwrap();
+    let hud_cls = vm.find_class("WillowGame.WillowHUD").unwrap();
+    let base_hud_cls = vm.find_class("Engine.HUD").unwrap();
+    let movie_cls = vm.find_class("WillowGame.WillowHUDGFxMovie").unwrap();
+    let pst_cls = vm.find_class("WillowGame.PlayerSkillTree").unwrap();
+    let skill_cls = vm.find_class("WillowGame.SkillDefinition").unwrap();
+    let psc_cls = vm.find_class("Engine.ParticleSystemComponent").unwrap();
+    let psys_cls = vm.find_class("Engine.ParticleSystem").unwrap();
+
+    // 1. AIComponent.ForceRemoveTarget
+    let ai = vm.instantiate(ai_cls, "AI").unwrap();
+    let a1 = vm.instantiate(actor_cls, "A1").unwrap();
+    let a2 = vm.instantiate(actor_cls, "A2").unwrap();
+    let rec = vm.instantiate(mti_cls, "Rec").unwrap();
+    set_prop(&mut vm, rec, "Target", Value::Object(Some(a1)));
+    set_prop(&mut vm, ai, "Targets", Value::array(vec![Value::Object(Some(rec))]));
+    let f_rm = vm.find_function(FORCE_REMOVE_TARGET).unwrap();
+    vm.call(f_rm, Some(ai), vec![Value::Object(None)]).unwrap();
+    vm.call(f_rm, Some(ai), vec![Value::Object(Some(a2))]).unwrap();
+    expect_not_yet(vm.call(f_rm, Some(ai), vec![Value::Object(Some(a1))]).unwrap_err(), Missing::NotRead);
+
+    // 2. PlayUIAkEvent & GetHUDMovie
+    let ctrl = vm.instantiate(wpc_cls, "PC").unwrap();
+    let f_ak = vm.find_function(PLAY_UI_AK_EVENT).unwrap();
+    let f_hud = vm.find_function(GET_HUD_MOVIE).unwrap();
+    assert_eq!(vm.call(f_ak, Some(ctrl), vec![Value::Object(None)]).unwrap().ret, Value::None);
+    assert_eq!(vm.call(f_ak, Some(ctrl), vec![Value::Object(Some(a1))]).unwrap().ret, Value::None);
+    assert_eq!(vm.call(f_hud, Some(ctrl), vec![]).unwrap().ret, Value::Object(None));
+    let non_willow_hud = vm.instantiate(base_hud_cls, "PlainHUD").unwrap();
+    set_prop(&mut vm, ctrl, "myHUD", Value::Object(Some(non_willow_hud)));
+    assert_eq!(vm.call(f_hud, Some(ctrl), vec![]).unwrap().ret, Value::Object(None));
+    let whud = vm.instantiate(hud_cls, "WHUD").unwrap();
+    let mov = vm.instantiate(movie_cls, "Mov").unwrap();
+    set_prop(&mut vm, whud, "HUDMovie", Value::Object(Some(mov)));
+    set_prop(&mut vm, ctrl, "myHUD", Value::Object(Some(whud)));
+    assert_eq!(vm.call(f_hud, Some(ctrl), vec![]).unwrap().ret, Value::Object(Some(mov)));
+
+    // 3. PlayerSkillTree.AllSkillsOfType (native iterator via foreach bytecode)
+    let pst = vm.instantiate(pst_cls, "Tree").unwrap();
+    let s_passive = vm.instantiate(skill_cls, "S0").unwrap();
+    let s_kill1 = vm.instantiate(skill_cls, "S1").unwrap();
+    let s_kill2 = vm.instantiate(skill_cls, "S2").unwrap();
+    set_prop(&mut vm, s_passive, "SkillType", Value::Byte(0));
+    set_prop(&mut vm, s_kill1, "SkillType", Value::Byte(3));
+    set_prop(&mut vm, s_kill2, "SkillType", Value::Byte(3));
+    let p_skills = prop(&vm, pst, "Skills");
+    let PropKind::Array(st_k) = &vm.space.classes.decl(p_skills).unwrap().kind else { panic!() };
+    let st0 = vm.space.classes.zero_value(st_k);
+    let skills_arr = vec![
+        struct_set_fields(&vm, &st0, &[("SkillDefinition", Value::Object(Some(s_passive)))], "t").unwrap(),
+        struct_set_fields(&vm, &st0, &[("SkillDefinition", Value::Object(Some(s_kill1)))], "t").unwrap(),
+        struct_set_fields(&vm, &st0, &[("SkillDefinition", Value::Object(Some(s_kill2)))], "t").unwrap(),
+    ];
+    set_prop(&mut vm, pst, "Skills", Value::array(skills_arr));
+    let f_collect = vm.find_function("WillowGame.PlayerSkillTree.CollectByType").unwrap();
+    vm.call(f_collect, Some(pst), vec![Value::Byte(3)]).unwrap();
+    assert_eq!(
+        get_prop(&vm, pst, "Collected"),
+        Value::array(vec![Value::Object(Some(s_kill1)), Value::Object(Some(s_kill2))])
+    );
+
+    // 4. ParticleSystemComponent.SetTemplate & ActivateSystem
+    let wi = vm.instantiate(wi_cls, "WI").unwrap();
+    set_prop(&mut vm, wi, "TimeSeconds", Value::Float(42.5));
+    let psc = vm.instantiate(psc_cls, "Psc").unwrap();
+    let tpl = vm.instantiate(psys_cls, "Tpl").unwrap();
+    let f_set_tpl = vm.find_function(SET_TEMPLATE_PATH).unwrap();
+    let f_act = vm.find_function(ACTIVATE_SYSTEM_PATH).unwrap();
+    expect_not_yet(vm.call(f_set_tpl, Some(psc), vec![Value::Object(Some(tpl))]).unwrap_err(), Missing::NotRead);
+    add_particle_engine_flags(&mut vm, ParticleEngineFlags::SLICE).unwrap();
+    vm.add_service(TestWorldInfo(wi)).unwrap();
+    vm.add_service(WorldTimeQuery(test_world_time)).unwrap();
+    vm.call(f_set_tpl, Some(psc), vec![Value::Object(Some(tpl))]).unwrap();
+    assert_eq!(get_prop(&vm, psc, "Template"), Value::Object(Some(tpl)));
+    vm.call(f_act, Some(psc), vec![Value::Bool(true)]).unwrap();
+    assert_eq!(get_prop(&vm, psc, "bIsActive"), Value::Bool(true));
+    assert_eq!(get_prop(&vm, psc, "bJustAttached"), Value::Bool(true));
+    assert_eq!(get_prop(&vm, psc, "LastRenderTime"), Value::Float(42.5));
+
+    // 5. Coordination with ow_inventory::attach_mesh::register: ZERO duplicate registration and ZERO shadows!
+    vm.audit_native_shadows();
+    ow_inventory::attach_mesh::register(&mut vm).unwrap();
+    assert!(
+        vm.native_shadows().is_empty(),
+        "attach_mesh::register after hit::Pack must produce zero shadows: {:?}",
+        vm.native_shadows()
+    );
+}
+
+#[test]
+fn reference_mode_binds_nothing_from_l13_injured_tail() {
+    let (mut vm, _dir) = setup_vm("ref-noop", ParityMode::Reference);
+    for path in [
+        SETUP_POST_PROCESS_OVERLAY,
+        UPDATE_PLAYER_POST_PROCESS_OVERLAY,
+        TICK_POST_PROCESS_CHAIN_MODIFIERS,
+        WEAPON_B_ZOOMED,
+        SET_INSTANCE_DATA_OWNER_VISIBILITY,
+        UPDATE_INJURED_OVERRIDE_ANIM_NODE,
+        ON_PLAYER_EVENT,
+        INCREMENT_INT_STAT,
+        SET_TICK_GROUP,
+        SET_ABSOLUTE,
+        SET_ONLY_OWNER_SEE,
+        SET_IGNORE_OWNER_HIDDEN,
+        SET_DEPTH_PRIORITY_GROUP,
+        SET_IN_WORLD_FOREGROUND,
+        SET_MATERIAL_PARAMETER,
+        SET_FLOAT_PARAMETER,
+        SET_OWNER_NO_SEE_PATH,
+        SET_TEMPLATE_PATH,
+        ACTIVATE_SYSTEM_PATH,
+        FORCE_REMOVE_TARGET,
+        PLAY_UI_AK_EVENT,
+        GET_HUD_MOVIE,
+    ] {
+        let id = vm.find_function(path).unwrap();
+        assert!(!vm.is_bound(id), "{path} must stay unbound in ParityMode::Reference");
+    }
+    let iter_id = vm.find_function("WillowGame.PlayerSkillTree.AllSkillsOfType").unwrap();
+    assert!(vm.iterator_for(iter_id).is_none(), "AllSkillsOfType must stay unbound in ParityMode::Reference");
+}

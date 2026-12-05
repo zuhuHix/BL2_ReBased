@@ -567,15 +567,27 @@ impl<'a> Setup<'a> {
         self.set(self.c, "LastRenderTime", Value::Float(time))
     }
 
-    /// The activation, `ActivateSystem(false)` (section 3; section 7.3, step 6).
+    /// The activation, `ActivateSystem(bFlagAsJustAttached)` (section 3; section 7.3, step 6).
     pub fn activate(&mut self, t: ObjRef) -> Result<(), VmError> {
+        self.activate_with(t, false)
+    }
+
+    /// The activation, `ActivateSystem(bFlagAsJustAttached)` (section 3).
+    pub fn activate_with(&mut self, t: ObjRef, flag_as_just_attached: bool) -> Result<(), VmError> {
         let (c, f) = (self.c, self.flags);
-        // The DetailMode skip: only step 15.
-        if self.byte(c, "DetailMode")? > f.system_detail_mode {
+        // Step 0: a template object does nothing at all.
+        if self.is_template_object()? {
+            return Ok(());
+        }
+        // Step 1: particles not allowed or DetailMode above system detail mode skips to step 15.
+        if !f.particles_allowed || self.byte(c, "DetailMode")? > f.system_detail_mode {
             return self.last_render_time();
         }
         if f.game_thread_lod {
             self.lod_for_location(t)?;
+        }
+        if flag_as_just_attached {
+            self.set(c, "bJustAttached", Value::Bool(true))?;
         }
         if self.flag(t, "bUseDelayRange")? {
             return Err(NotYet::not_ported(DELAY_RANGE, RECORD_ACTIVATION).into());
@@ -592,7 +604,10 @@ impl<'a> Setup<'a> {
         // Step 6, no render proxy: the deferred transform update.
         self.set(c, "bNeedsUpdateTransform", Value::Bool(true))?;
         self.transform_refusals()?;
-        // Step 7: no instances yet (the reset refused any), so the initialisation, once.
+        // Step 7: existing EmitterInstances rewind/resume needs the particle simulation layer; none runs initialise.
+        if !self.array(c, "EmitterInstances")?.is_empty() {
+            return Err(NotYet::layer_absent(INSTANCES_RESET, PARTICLE_LAYER, RECORD_ACTIVATION).into());
+        }
         self.initialise(t)?;
         self.set(c, "bHasBeenActivated", Value::Bool(true))?;
         // Step 10, the owner part.
@@ -665,4 +680,83 @@ pub fn engine_flags(vm: &Vm) -> Result<ParticleEngineFlags, VmError> {
         return Err(NotYet::not_ported(OUTSIDE_SESSION, RECORD_ACTIVATION).into());
     }
     Ok(flags)
+}
+
+fn require_resident_particle(vm: &Vm, o: ObjRef, what: &'static str) -> Result<(), VmError> {
+    let x = vm.space.heap.get(o)?;
+    let short = vm.space.classes.get_layout(x.class).is_some_and(|l| x.slots.len() < l.slot_count() as usize);
+    if vm.defs.is_unloaded(&vm.space, o) || vm.defs.is_failed(&vm.space, o) || short {
+        return Err(NotYet::not_read(what, RECORD_ACTIVATION).into());
+    }
+    Ok(())
+}
+
+/// Standalone `ParticleSystemComponent.SetTemplate(ParticleSystem NewTemplate)` in `ParityMode::Off`
+/// (`NATIVE_PARTICLE_ACTIVATION.md` §2; UNVERIFIED). Write-free preflight before applying any writes.
+pub fn run_set_template(vm: &mut Vm, component: ObjRef, new_template: Option<ObjRef>) -> Result<(), VmError> {
+    require_resident_particle(
+        vm,
+        component,
+        "ParticleSystemComponent.SetTemplate: component not loaded (a load is a write)",
+    )?;
+    let Some(t) = new_template else {
+        return Err(NotYet::not_read(
+            "ParticleSystemComponent.SetTemplate(None): clearing template",
+            RECORD_ACTIVATION,
+        )
+        .into());
+    };
+    require_resident_particle(
+        vm,
+        t,
+        "ParticleSystemComponent.SetTemplate: NewTemplate not loaded (a load is a write)",
+    )?;
+    let flags = engine_flags(vm)?;
+    let writes = {
+        let mut setup = Setup::new(vm, component, false, flags);
+        setup.set_template(t)?;
+        setup.writes
+    };
+    for (idx, (obj, field_name, val)) in writes.into_iter().enumerate() {
+        let res = crate::equip::write(vm, obj, field_name, val, WHAT);
+        if let Err(e) = res {
+            return Err(if idx > 0 { super::after_writes(e) } else { e });
+        }
+    }
+    Ok(())
+}
+
+/// Standalone `ParticleSystemComponent.ActivateSystem(optional bool bFlagAsJustAttached)` in `ParityMode::Off`
+/// (`NATIVE_PARTICLE_ACTIVATION.md` §3; UNVERIFIED). Write-free preflight before applying any writes.
+pub fn run_activate_system(vm: &mut Vm, component: ObjRef, flag_as_just_attached: bool) -> Result<(), VmError> {
+    const ACTIVATE_WHAT: &str = "ParticleSystemComponent.ActivateSystem";
+    require_resident_particle(
+        vm,
+        component,
+        "ParticleSystemComponent.ActivateSystem: component not loaded (a load is a write)",
+    )?;
+    let flags = engine_flags(vm)?;
+    check(vm, component, &COMPONENT_FIELDS, ACTIVATE_WHAT)?;
+    let template = object_of(&required(vm, component, "Template", ACTIVATE_WHAT)?, ACTIVATE_WHAT)?;
+    let Some(t) = template else {
+        return Err(NotYet::not_read(
+            "ParticleSystemComponent.ActivateSystem: component with Template == None",
+            RECORD_ACTIVATION,
+        )
+        .into());
+    };
+    require_resident_particle(vm, t, T_NOT_LOADED)?;
+    check(vm, t, &TEMPLATE_FIELDS, ACTIVATE_WHAT)?;
+    let writes = {
+        let mut setup = Setup::new(vm, component, false, flags);
+        setup.activate_with(t, flag_as_just_attached)?;
+        setup.writes
+    };
+    for (idx, (obj, field_name, val)) in writes.into_iter().enumerate() {
+        let res = crate::equip::write(vm, obj, field_name, val, ACTIVATE_WHAT);
+        if let Err(e) = res {
+            return Err(if idx > 0 { super::after_writes(e) } else { e });
+        }
+    }
+    Ok(())
 }

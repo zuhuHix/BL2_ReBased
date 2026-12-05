@@ -1144,9 +1144,21 @@ impl MissionScript {
             ("WillowGame.MissionTracker.IsObjectiveSetActive", MissionScript::n_set_active),
             ("WillowGame.MissionTracker.UpdateObjective", MissionScript::n_update_objective),
         ];
+        const COMBAT_OFF_SHARED: [&str; 2] = [
+            "WillowGame.WillowPlayerController.GetHUDMovie",
+            "WillowGame.WillowPlayerController.PlayUIAkEvent",
+        ];
         for (path, body) in BOUND {
             // On the map route each globals native has its own owner (module documentation, "The map route").
             if self.inner.adopted && GLOBALS_NATIVES.contains(&path) {
+                continue;
+            }
+            // In Off, when `ow-combat` already bound `GetHUDMovie` / `PlayUIAkEvent` with the general
+            // `NATIVE_CONTROLLER_HELPERS.md` rules, reuse that binding cleanly with no duplicate or shadow.
+            if vm.parity == ParityMode::Off
+                && COMBAT_OFF_SHARED.contains(&path)
+                && native_at(vm, path).is_ok_and(|id| vm.is_bound_unaudited(id))
+            {
                 continue;
             }
             bind(vm, path, self.native(path, body))?;

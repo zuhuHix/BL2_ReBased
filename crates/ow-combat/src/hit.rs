@@ -885,6 +885,12 @@ fn register_hit(vm: &mut Vm) -> Result<(), VmError> {
         },
     )?;
     for path in PRESENTATION_NO_OPS {
+        // In Off, `NotifyInstinctSkillAction` is bound by `l13_injured_tail` with the read rule from
+        // `NATIVE_L13_INJURED_TAIL.md` §4.1 (no-op for != ISA_KilledEnemy, NotRead for ISA_KilledEnemy);
+        // Reference keeps the unconditional no-op unchanged.
+        if vm.parity == ParityMode::Off && path == "WillowGame.WillowPlayerController.NotifyInstinctSkillAction" {
+            continue;
+        }
         bind_fn(vm, path, |_| Ok(Value::None))?;
     }
     if vm.parity == ParityMode::Reference {

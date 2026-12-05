@@ -283,6 +283,26 @@ pub const ATTACH_COMPONENT_PATH: &str = "Engine.Actor.AttachComponent";
 /// The record that [`bind_engine_attach`] bound the attach for `Engine` (a VM service, set once).
 struct EngineAttachBound;
 
+/// The record that `ow-combat` (`l13_injured_tail`) bound `PrimitiveComponent.SetOwnerNoSee` for `Engine`
+/// (with `HeadlessPresentation` support under hub ruling R3, `2026-12-05-06`).
+struct CombatOwnerNoSeeBound;
+
+/// Records that `Engine.PrimitiveComponent.SetOwnerNoSee` was bound for `Engine` by `ow-combat` so a later
+/// [`register`] call on the same VM reuses it without a duplicate registration or shadow.
+pub fn mark_owner_no_see_bound(vm: &mut Vm) -> Result<(), VmError> {
+    if vm.service::<CombatOwnerNoSeeBound>().is_none() {
+        vm.add_service(CombatOwnerNoSeeBound)?;
+    }
+    Ok(())
+}
+
+/// Whether `SET_OWNER_NO_SEE`'s only binding is `ow-combat`'s `Engine` binding.
+fn reuses_combat_owner_no_see(vm: &Vm) -> bool {
+    vm.service::<CombatOwnerNoSeeBound>().is_some()
+        && !vm.native_keys().any(|k| k == SET_OWNER_NO_SEE)
+        && vm.package_bindings(SET_OWNER_NO_SEE) == 1
+}
+
 /// Binds this module's `Actor.AttachComponent` rule to [`ATTACH_COMPONENT_PATH`] alone in `ParityMode::Off`, for the
 /// skill worlds (`ow_skills::action_skill::Pack`, lane BIND-ATTACHCOMPONENT-SKILL-WORLDS), which do not register this
 /// module. Keep-existing: a function the VM does not declare, one that is not native, one declared under another
@@ -324,7 +344,9 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
     }
     vm.register_native(SET_FORCE_REF_POSE, Rc::new(force_ref_pose_native))?;
     vm.register_native(SET_HIDDEN, Rc::new(hidden_native))?;
-    vm.register_native(SET_OWNER_NO_SEE, Rc::new(owner_no_see_native))?;
+    if !reuses_combat_owner_no_see(vm) {
+        vm.register_native(SET_OWNER_NO_SEE, Rc::new(owner_no_see_native))?;
+    }
     vm.register_native(HIDE_BONE_BY_NAME, Rc::new(hide_bone_native))?;
     // The one reuse allowed (review r1 of #623): [`bind_engine_attach`] bound this rule for `Engine` alone, and nothing
     // else binds the key. Any other binding of the key keeps the duplicate-registration error.
