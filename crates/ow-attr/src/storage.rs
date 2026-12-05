@@ -870,7 +870,14 @@ fn scalar_int_trunc(
     let i = match space.read(owner, PropAddr::scalar(p))? {
         Value::Int(i) => *i,
         Value::Byte(b) => i32::from(*b),
-        Value::Float(x) => *x as i32,
+        Value::Float(x) => {
+            if !x.is_finite() || !(-2_147_483_648.0..2_147_483_648.0).contains(x) {
+                return Err(bad(format!(
+                    "{owner_label}.{name} holds non-finite or out-of-range float {x}, expected finite i32-range number"
+                )));
+            }
+            *x as i32
+        }
         other => {
             return Err(bad(format!(
                 "{owner_label}.{name} holds a {}, expected a number",
@@ -2088,5 +2095,43 @@ mod tests {
         let arr_p = w.space.prop(bad_attr_cls, "ArrAttr").unwrap();
         let err = storage_of(&w.space, holder, arr_p).unwrap_err();
         assert!(matches!(err, AttrError::BadData { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn scalar_int_trunc_rejects_non_finite_and_out_of_range_floats_write_free() {
+        let (mut w, c) = world();
+        let weap_decls = vec![
+            prop_decl(&mut w.space, "ClipSize", PropKind::Float),
+            prop_decl(&mut w.space, "ReloadCnt", PropKind::Float),
+            prop_decl(&mut w.space, "bWeaponUsesAmmoPool", PropKind::Bool),
+            prop_decl(&mut w.space, "AmmoResourcePool", PropKind::Object { class: c.object }),
+            prop_decl(&mut w.space, "bUseOverheat", PropKind::Bool),
+            prop_decl(&mut w.space, "OverheatAmmo", PropKind::Int),
+            prop_decl(&mut w.space, "StoredAmmo", PropKind::Int),
+        ];
+        let weap_cls = w
+            .space
+            .classes
+            .define("WillowGame.WillowWeapon", Some(c.object), weap_decls)
+            .unwrap();
+        let weapon = w.obj(weap_cls, "BadFloatWeapon");
+        let clip_p = w.space.prop(weap_cls, "ClipSize").unwrap();
+        w.set(weapon, "ReloadCnt", Value::Float(10.0));
+        w.set(weapon, "StoredAmmo", Value::Int(100));
+
+        for bad_f in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 2_147_483_648.0_f32, -3.0e9_f32] {
+            w.set(weapon, "ClipSize", Value::Float(bad_f));
+            let writes = w.space.heap.committed_writes();
+            let err = owner_notification(&mut w.space, weapon, clip_p).unwrap_err();
+            assert!(matches!(err, AttrError::BadData { .. }), "for {bad_f}: {err:?}");
+            assert_eq!(w.space.heap.committed_writes(), writes, "for {bad_f} must be write-free");
+        }
+        // Out-of-range ReloadCnt is also rejected write-free.
+        w.set(weapon, "ClipSize", Value::Float(12.0));
+        w.set(weapon, "ReloadCnt", Value::Float(f32::NAN));
+        let writes = w.space.heap.committed_writes();
+        let err = owner_notification(&mut w.space, weapon, clip_p).unwrap_err();
+        assert!(matches!(err, AttrError::BadData { .. }), "{err:?}");
+        assert_eq!(w.space.heap.committed_writes(), writes, "NaN ReloadCnt must be write-free");
     }
 }
