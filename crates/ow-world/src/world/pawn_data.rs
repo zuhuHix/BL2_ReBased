@@ -209,7 +209,7 @@ pub(crate) fn lookup(vm: &mut Vm, me: ObjRef, raw_path: &str) -> Result<Option<O
     // loading nothing: a holder (unloaded handle or unreferenced export) or unreadable candidate file is a
     // `LayerAbsent` on-demand package loading boundary (section 3.3), never `NotRead`.
     let holders = match ow_core::ObjectPath::parse(&path) {
-        Ok(parsed) => Some(vm.defs.owners(&parsed).map_err(VmError::Def)?),
+        Ok(parsed) => Some(vm.defs.owners(&parsed)?),
         // A string that is no object path names nothing any package holds.
         Err(_) => None,
     };
@@ -243,7 +243,12 @@ pub(crate) fn lookup(vm: &mut Vm, me: ObjRef, raw_path: &str) -> Result<Option<O
 /// The class `globals`' `ThePlayerPawnDataManager` is declared with.
 fn manager_class(vm: &Vm, globals: ObjRef) -> Result<ow_object::ids::ClassId, VmError> {
     let class = vm.space.heap.get(globals)?.class;
-    let kind = vm.space.prop(class, FIELD).and_then(|p| vm.space.classes.decl(p)).map(|d| d.kind.clone());
+    let kind = vm
+        .space
+        .prop(class, FIELD)
+        .and_then(|p| vm.space.classes.decl(p))
+        .filter(|d| d.array_dim == 1)
+        .map(|d| d.kind.clone());
     match kind {
         Some(PropKind::Object { class }) => Ok(class),
         _ => Err(VmError::Script {

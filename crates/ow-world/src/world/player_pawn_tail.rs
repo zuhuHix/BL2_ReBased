@@ -298,9 +298,9 @@ fn physx_level(vm: &Vm) -> Result<i32, VmError> {
     require_resident(vm, engine)?;
     let class = vm.space.heap.get(engine)?.class;
     let p = vm.space.prop(class, "PhysXLevel").ok_or_else(|| bad(RB, "the engine object declares no PhysXLevel"))?;
-    match vm.space.classes.decl(p).map(|d| &d.kind) {
-        Some(PropKind::Int) => {}
-        Some(k) => return Err(bad(RB, format!("PhysXLevel is declared as {}, not an int", k.kind_name()))),
+    match vm.space.classes.decl(p).map(|d| (&d.kind, d.array_dim)) {
+        Some((PropKind::Int, 1)) => {}
+        Some((k, _)) => return Err(bad(RB, format!("PhysXLevel is declared as {}, not a scalar int", k.kind_name()))),
         None => return Err(bad(RB, "PhysXLevel has no declaration")),
     }
     match vm.space.read(engine, PropAddr::scalar(p))? {
@@ -353,7 +353,7 @@ fn cached_convex_empty(vm: &Vm, entry: ObjRef) -> Result<bool, VmError> {
         .find("CachedConvexElements")
         .and_then(|n| layout.field(n))
         .ok_or_else(|| bad(RB, "CachedPhysBrushData declares no CachedConvexElements"))?;
-    if !matches!(decl.kind, PropKind::Array(_)) {
+    if !matches!(decl.kind, PropKind::Array(_)) || decl.array_dim != 1 {
         return Err(bad(
             RB,
             format!("CachedPhysBrushData.CachedConvexElements is declared as {}, not an array", decl.kind.kind_name()),
