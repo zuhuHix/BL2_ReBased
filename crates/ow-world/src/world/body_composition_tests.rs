@@ -3588,3 +3588,91 @@ fn malformed_optional_and_attachment_fields_refuse_write_free() {
         assert_eq!(Counters::read(&e.vm), before, "malformed sibling Attachment refusal must be write-free");
     }
 }
+
+/// Pre-Sol audit regressions (#907):
+/// 1. `CLIENT_APPLY` switch bit offset >= 32 reads 0 instead of wrapping back to bit 0.
+/// 2. Non-rebuild `releasing_old` (`ReleaseOld::Existing`) preflights sibling skeletal `Attachments` write-free.
+/// 3. `ACTOR_SOCKETS` skips unloaded non-`SocketComponent` siblings instead of refusing them, and rejects non-finite
+///    `Translation` offsets write-free.
+#[test]
+fn body_composition_audit_bit_off_release_preflight_and_actor_sockets() {
+    // 1. CLIENT_APPLY with switch 0 consuming 32 bits (val = 5) and switch 1 at bit_off = 32:
+    // switch 1 must unpack 0 (not wrap around to bit 0 and read 5!).
+    {
+        let mut e = env();
+        let mut sw0 = attachment(&mut e, A { ty: 9, index: 1, int: 0, bits: 32, ..A::default() });
+        let mut sw1 = attachment(&mut e, A { ty: 9, index: 2, int: 0, bits: 4, ..A::default() });
+        for sw in [&mut sw0, &mut sw1] {
+            let mut d = field(&e.vm, sw, "Data", "BodyInstanceDataUnion").unwrap();
+            set_field(&e.vm, &mut d, "Float", Value::Float(0.0), "InstanceDataUnion").unwrap();
+            set_field(&e.vm, &mut d, "MaxSwitchValue", Value::Byte(10), "InstanceDataUnion").unwrap();
+            set_field(&e.vm, sw, "Data", d, "BodyInstanceDataUnion").unwrap();
+        }
+        let p = pawn_with(&mut e, vec![sw0, sw1]);
+        put(&mut e.vm, p, "Role", Value::Byte(2)); // ROLE_SimulatedProxy (non-authority)
+        let mut rep = prop(&e.vm, p, "ReplicatedInstanceDataState");
+        set_field(&e.vm, &mut rep, "bNeedToApplyThisState", Value::Bool(true), "ReplicatedInstanceDataState").unwrap();
+        set_field(&e.vm, &mut rep, "SwitchStateBitField", Value::Int(0b11), "ReplicatedInstanceDataState").unwrap();
+        set_field(&e.vm, &mut rep, "ActiveSwitchValues", Value::Int(5), "ReplicatedInstanceDataState").unwrap();
+        put(&mut e.vm, p, "ReplicatedInstanceDataState", rep.clone());
+        let composition = prop(&e.vm, prop_object(&e, p, "BodyClass"), "BodyComposition");
+        let set = prop(&e.vm, p, "InstanceDataState");
+        build(&mut e.vm, Inputs { owner: Some(p), composition, set, replicated: rep, mode: 0 }).unwrap();
+        let data = field(&e.vm, &prop(&e.vm, p, "InstanceDataState"), "Data", "InstanceDataSet").unwrap();
+        let items = data.elements().unwrap();
+        assert_eq!(int(&field(&e.vm, &items[0], "Int", "InstanceDataUnion").unwrap()), 5);
+        assert_eq!(int(&field(&e.vm, &items[1], "Int", "InstanceDataUnion").unwrap()), 0, "bit_off >= 32 must not wrap");
+    }
+
+    // 2. Non-rebuild ReleaseOld::Existing preflights sibling skeletal Attachments write-free.
+    {
+        let mut e = env();
+        let old_cyl = make(&mut e.vm, e.cylinder, "OldCyl");
+        let new_cyl_tpl = make(&mut e.vm, e.cylinder, "NewCylTpl");
+        let bad_skel_cls = class(&mut e.vm, "Test.ToyBadReleaseSkel", e.skeletal, &[
+            ("Attachments", PropKind::Array(Box::new(PropKind::Int))),
+        ]);
+        let bad_skel = make(&mut e.vm, bad_skel_cls, "SiblingBadRelease");
+        put(&mut e.vm, bad_skel, "Attachments", Value::array(vec![Value::Int(7)]));
+        let a = attachment(&mut e, A { template: Some(new_cyl_tpl), parent: CYLINDER_ID, index: 1, ..A::default() });
+        let p = pawn_with(&mut e, vec![a]);
+        put(&mut e.vm, p, "CylinderComponent", Value::Object(Some(old_cyl)));
+        put(&mut e.vm, p, "Components", Value::array(vec![Value::Object(Some(old_cyl)), Value::Object(Some(bad_skel))]));
+        let before = Counters::read(&e.vm);
+        match run(&mut e, p) {
+            Err(VmError::Script { message, .. }) => assert!(message.contains("Attachment"), "{message}"),
+            other => panic!("expected write-free Script error for sibling Attachment on release_cylinder, got {other:?}"),
+        }
+        assert_eq!(Counters::read(&e.vm), before, "non-rebuild release preflight must be write-free");
+    }
+
+    // 3. ACTOR_SOCKETS skips unloaded non-SocketComponent siblings and rejects non-finite Translation write-free.
+    {
+        let mut e = env();
+        let vec_st = e.vm.space.classes.struct_by_path("Core.Object.Vector").unwrap_or_else(|| {
+            strukt(&mut e.vm, "Core.Object.Vector", &[("X", PropKind::Float), ("Y", PropKind::Float), ("Z", PropKind::Float)])
+        });
+        let sock_comp_cls = class(&mut e.vm, SOCKET_COMPONENT, e.actor_component, &[
+            ("SocketName", PropKind::Name),
+            ("Translation", PropKind::Struct(vec_st)),
+        ]);
+        let unloaded_other = make(&mut e.vm, e.cylinder, "UnloadedNonSocket");
+        e.vm.space.heap.get_mut(unloaded_other).unwrap().slots.clear();
+        let sc = make(&mut e.vm, sock_comp_cls, "NaNSock");
+        let sn = name(&mut e.vm, "MountX");
+        put(&mut e.vm, sc, "SocketName", sn);
+        let mut nan_v = e.vm.space.classes.zero_value(&PropKind::Struct(vec_st));
+        set_field(&e.vm, &mut nan_v, "X", Value::Float(f32::NAN), "Vector").unwrap();
+        put(&mut e.vm, sc, "Translation", nan_v);
+        let kid_tpl = make(&mut e.vm, e.cylinder, "FiniteKid");
+        let a = attachment(&mut e, A { template: Some(kid_tpl), socket: "MountX", index: 1, ..A::default() });
+        let p = pawn_with(&mut e, vec![a]);
+        put(&mut e.vm, p, "Components", Value::array(vec![Value::Object(Some(unloaded_other)), Value::Object(Some(sc))]));
+        let before = Counters::read(&e.vm);
+        match run(&mut e, p) {
+            Err(VmError::Script { message, .. }) => assert!(message.contains("not finite"), "{message}"),
+            other => panic!("expected write-free Script error for NaN socket Translation after skipping non-socket, got {other:?}"),
+        }
+        assert_eq!(Counters::read(&e.vm), before, "NaN socket delta must fail write-free");
+    }
+}

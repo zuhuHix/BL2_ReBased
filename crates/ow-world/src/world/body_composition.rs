@@ -786,7 +786,12 @@ fn apply_reattach(vm: &mut Vm, owner: ObjRef, plan: &ReattachPlan) -> Result<(),
             }
             Ok(())
         }
-        ReattachPlan::CallEvent => crate::actors::send_event(vm, owner, "ReattachWeapons", vec![]).map(|_| ()),
+        ReattachPlan::CallEvent => {
+            if let Some(f) = ow_vm::states::find_event(vm, owner, "ReattachWeapons")? {
+                crate::actors::call_with_zeros(vm, f, Some(owner), vec![])?;
+            }
+            Ok(())
+        }
     }
 }
 
@@ -938,7 +943,10 @@ fn socket_plan(vm: &Vm, x: &Socket, socket: &Value) -> Result<Option<SocketAttac
     let mut decal_reattach = false;
     if class_path(vm, x.class).eq_ignore_ascii_case(DECAL) && !bool_prop(vm, x.pt, "bAcceptsDynamicDecals")? {
         let overrides = [("Owner", Value::Object(Some(x.owner))), ("bNeedsReattach", Value::Bool(false))];
-        let slots = crate::world::component_setters::Slots { object: x.pt, overrides: &overrides };
+        let slots = match x.target {
+            SocketTarget::Existing(_) => crate::world::component_setters::Slots::of(x.pt),
+            SocketTarget::Made(_) => crate::world::component_setters::Slots { object: x.pt, overrides: &overrides },
+        };
         if crate::world::component_setters::plan_flag(vm, slots, "bAcceptsDynamicDecals", true, UNIT)? {
             crate::world::component_setters::reattach_check(vm, slots, UNIT)?;
             decal_reattach = true;
@@ -1223,6 +1231,23 @@ fn plan_menu_writes(vm: &Vm, owner: ObjRef, template: ObjRef, class: ClassId, mo
     let mut needs_reattach = false;
     if let Some(dpg) = want_dpg {
         crate::world::component_setters::schemas(vm, template, &crate::world::component_setters::REATTACH_FIELDS, UNIT)?;
+        let p = vm
+            .space
+            .prop(class, "DepthPriorityGroup")
+            .ok_or_else(|| script(format!("{} has no DepthPriorityGroup", class_path(vm, class))))?;
+        let decl = vm
+            .space
+            .classes
+            .decl(p)
+            .ok_or_else(|| script(format!("{}.DepthPriorityGroup has no declaration", class_path(vm, class))))?;
+        if decl.array_dim != 1 || !matches!(decl.kind, PropKind::Byte { .. }) {
+            return Err(script(format!(
+                "{}.DepthPriorityGroup is declared as {:?} (array_dim {}), not a scalar byte",
+                class_path(vm, class),
+                decl.kind,
+                decl.array_dim
+            )));
+        }
         let cur = read_prop(vm, template, "DepthPriorityGroup")?
             .ok_or_else(|| script(format!("{} has no DepthPriorityGroup", class_path(vm, class))))?;
         if byte(&cur) != dpg {
@@ -1242,11 +1267,21 @@ fn plan_menu_writes(vm: &Vm, owner: ObjRef, template: ObjRef, class: ClassId, mo
         crate::world::component_setters::reattach_check(vm, slots, UNIT)?;
     }
     if want_sort {
-        let kind = crate::world::component_setters::declared(vm, template, "TranslucencySortPriority", UNIT)?;
-        if !matches!(kind, PropKind::Byte { .. } | PropKind::Int) {
+        let p = vm
+            .space
+            .prop(class, "TranslucencySortPriority")
+            .ok_or_else(|| script(format!("{} has no TranslucencySortPriority", class_path(vm, class))))?;
+        let decl = vm
+            .space
+            .classes
+            .decl(p)
+            .ok_or_else(|| script(format!("{}.TranslucencySortPriority has no declaration", class_path(vm, class))))?;
+        if decl.array_dim != 1 || !matches!(decl.kind, PropKind::Byte { .. } | PropKind::Int) {
             return Err(script(format!(
-                "{}.TranslucencySortPriority is declared as {kind:?}, not a byte or int",
-                class_path(vm, class)
+                "{}.TranslucencySortPriority is declared as {:?} (array_dim {}), not a scalar byte or int",
+                class_path(vm, class),
+                decl.kind,
+                decl.array_dim
             )));
         }
         mw.translucency_sort_255 = true;
@@ -1344,16 +1379,43 @@ fn detach_unattached_component(vm: &mut Vm, owner: ObjRef, comp: ObjRef) -> Resu
     Ok(())
 }
 
+/// Preflights `detach_unattached_component` on `owner` and its surviving `Components` list (write-free).
+fn preflight_detach_context(vm: &Vm, owner: ObjRef, existing_owner_comps: &[ObjRef]) -> Result<(), VmError> {
+    let o_class = vm.space.heap.get(owner)?.class;
+    if let Some(p) = vm.space.prop(o_class, "Components") {
+        let decl = vm.space.classes.decl(p).ok_or_else(|| script("Components has no declaration".into()))?;
+        if decl.array_dim != 1 {
+            return Err(script(format!("Components has array_dim {}, expected scalar (1)", decl.array_dim)));
+        }
+    }
+    for &other in existing_owner_comps {
+        let oc = vm.space.heap.get(other)?.class;
+        if is_a(vm, oc, SKELETAL) {
+            require_resident(vm, other)?;
+            if let Some(ap) = vm.space.prop(oc, "Attachments") {
+                let adecl = vm.space.classes.decl(ap).ok_or_else(|| script("Attachments has no declaration".into()))?;
+                if adecl.array_dim != 1 {
+                    return Err(script(format!("Attachments has array_dim {}, expected scalar (1)", adecl.array_dim)));
+                }
+                let alist = vm.space.read(other, PropAddr::scalar(ap))?;
+                if let Some(entries) = alist.elements() {
+                    for e in entries {
+                        let c = field(vm, e, "Component", "Attachment")?;
+                        optional_object(&c, "Attachment.Component")?;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Whether `owner`'s `WorldInfo.NetMode == NM_Client (3)`.
 fn is_net_client(vm: &Vm, owner: ObjRef) -> Result<bool, VmError> {
     let Some(wi) = read_prop(vm, owner, "WorldInfo")?.and_then(|v| object_of(&v)) else {
         return Ok(false);
     };
-    let entry = vm.space.heap.get(wi)?;
-    let slotless = vm.space.classes.get_layout(entry.class).is_some_and(|l| l.slot_count() > 0 && entry.slots.is_empty());
-    if vm.defs.is_unloaded(&vm.space, wi) || vm.defs.is_failed(&vm.space, wi) || slotless {
-        return Ok(false);
-    }
+    require_resident(vm, wi)?;
     Ok(read_prop(vm, wi, "NetMode")?.is_some_and(|v| byte(&v) == 3))
 }
 
@@ -1467,7 +1529,7 @@ pub fn plan(vm: &Vm, i: &Inputs) -> Result<Option<Plan>, VmError> {
                 (template_float as i64).clamp(0, i64::from(u32::MAX)) as u32
             };
             let mask = if width >= 32 { u32::MAX } else { (1u32 << width).saturating_sub(1) };
-            let mut val = (active_switch_values.wrapping_shr(bit_off & 31)) & mask;
+            let mut val = if bit_off >= 32 { 0 } else { (active_switch_values >> bit_off) & mask };
             bit_off = bit_off.saturating_add(width);
             let max_sw = optional_field(vm, &a.data, "MaxSwitchValue", "InstanceDataUnion")?
                 .map(|v| u32::from(byte(&v)))
@@ -1496,25 +1558,7 @@ pub fn plan(vm: &Vm, i: &Inputs) -> Result<Option<Plan>, VmError> {
         .filter(|c| !torn_down_comps.contains(c))
         .collect();
     if !teardown.is_empty() {
-        for &other in &existing_owner_comps {
-            let oc = vm.space.heap.get(other)?.class;
-            if is_a(vm, oc, SKELETAL) {
-                require_resident(vm, other)?;
-                if let Some(ap) = vm.space.prop(oc, "Attachments") {
-                    let adecl = vm.space.classes.decl(ap).ok_or_else(|| script("Attachments has no declaration".into()))?;
-                    if adecl.array_dim != 1 {
-                        return Err(script(format!("Attachments has array_dim {}, expected scalar (1)", adecl.array_dim)));
-                    }
-                    let alist = vm.space.read(other, PropAddr::scalar(ap))?;
-                    if let Some(entries) = alist.elements() {
-                        for e in entries {
-                            let c = field(vm, e, "Component", "Attachment")?;
-                            optional_object(&c, "Attachment.Component")?;
-                        }
-                    }
-                }
-            }
-        }
+        preflight_detach_context(vm, owner, &existing_owner_comps)?;
     }
     // Tracks earlier made components in this build that are actor-attached (so `ACTOR_SOCKETS` sees them in order).
     let mut actor_attached_made: Vec<(usize, ObjRef, ClassId, ([f32; 3], [i32; 3]))> = Vec::new();
@@ -1631,13 +1675,13 @@ pub fn plan(vm: &Vm, i: &Inputs) -> Result<Option<Plan>, VmError> {
                             let Value::Name(want_sock) = socket else { unreachable!() };
                             let mut found_socket: Option<([f32; 3], [i32; 3])> = None;
                             for &ec in &existing_owner_comps {
-                                require_resident(vm, ec)?;
                                 let ec_class = vm.space.heap.get(ec)?.class;
-                                if is_a(vm, ec_class, SOCKET_COMPONENT)
-                                    && read_prop(vm, ec, "SocketName")?.is_some_and(|v| matches!(v, Value::Name(n) if n == want_sock))
-                                {
-                                    found_socket = Some(local_offset_of(vm, ec)?);
-                                    break;
+                                if is_a(vm, ec_class, SOCKET_COMPONENT) {
+                                    require_resident(vm, ec)?;
+                                    if read_prop(vm, ec, "SocketName")?.is_some_and(|v| matches!(v, Value::Name(n) if n == want_sock)) {
+                                        found_socket = Some(local_offset_of(vm, ec)?);
+                                        break;
+                                    }
                                 }
                             }
                             if found_socket.is_none() {
@@ -1746,6 +1790,17 @@ pub fn plan(vm: &Vm, i: &Inputs) -> Result<Option<Plan>, VmError> {
                     }
                 };
                 if let AttachPlan::Actor { delta } = &attach {
+                    if let Some((dloc, drot)) = delta {
+                        require_resident(vm, template)?;
+                        let cur = local_offset_of(vm, template)?;
+                        let total = add_offset(cur, (*dloc, *drot));
+                        if !dloc.iter().all(|f| f.is_finite())
+                            || !cur.0.iter().all(|f| f.is_finite())
+                            || !total.0.iter().all(|f| f.is_finite())
+                        {
+                            return Err(script("actor attach offset Translation is not finite".into()));
+                        }
+                    }
                     actor_attached_made.push((idx, template, class, delta.unwrap_or(([0.0; 3], [0; 3]))));
                 }
                 let skeletal = is_a(vm, class, SKELETAL);
@@ -1768,6 +1823,7 @@ pub fn plan(vm: &Vm, i: &Inputs) -> Result<Option<Plan>, VmError> {
                 };
                 let check_old_release = |name: &str, earlier: Option<usize>| -> Result<Option<ReleaseOld>, VmError> {
                     if let Some(prev_idx) = earlier {
+                        preflight_detach_context(vm, owner, &existing_owner_comps)?;
                         return Ok(Some(ReleaseOld::Earlier(prev_idx)));
                     }
                     let Some(old) = read_prop(vm, owner, name)?.and_then(|v| object_of(&v)) else {
@@ -1780,6 +1836,7 @@ pub fn plan(vm: &Vm, i: &Inputs) -> Result<Option<Plan>, VmError> {
                     if read_prop(vm, old, "bAttached")?.is_some_and(|v| matches!(v, Value::Bool(true))) {
                         return Err(NotYet::layer_absent(releasing_old(name), SCENE_LAYER, RECORD_GAPS).into());
                     }
+                    preflight_detach_context(vm, owner, &existing_owner_comps)?;
                     Ok(Some(ReleaseOld::Existing(old)))
                 };
                 let game_or_preview = matches!(i.mode, 0 | 3);
@@ -1976,6 +2033,7 @@ fn writes(vm: &mut Vm, owner: ObjRef, set: Value, replicated: Value, plan: &Plan
                     };
                     if let Some(oc) = old_comp {
                         detach_unattached_component(vm, owner, oc)?;
+                        recorded.retain(|(c, _)| *c != oc);
                     }
                 }
                 if let Some(m) = &post.mesh {
@@ -1995,6 +2053,7 @@ fn writes(vm: &mut Vm, owner: ObjRef, set: Value, replicated: Value, plan: &Plan
                     };
                     if let Some(oc) = old_comp {
                         detach_unattached_component(vm, owner, oc)?;
+                        recorded.retain(|(c, _)| *c != oc);
                     }
                 }
                 if let Some(collision_too) = post.cylinder {
