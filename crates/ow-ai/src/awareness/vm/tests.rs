@@ -850,3 +850,72 @@ fn is_aware_of_target_requires_host_in_off_for_non_null_target() {
         }
     }
 }
+
+/// Pre-Sol audit (`NATIVE_AI_CLEAR_STATE.md` §1.6): `settings()`'s `AIClass.AIDef` fallback is Off-only (leaving
+/// `AIComponent.AIDef == None` and `ParityMode::Reference` unchanged) and refuses slotless/unloaded `AIClass` or
+/// `AIClass.AIDef` cleanly with `NotYet { NotRead }` and zero lazy loads.
+#[test]
+fn settings_aidef_fallback_is_off_only_and_refuses_slotless_without_loading() {
+    for mode in [ParityMode::Off, ParityMode::Reference] {
+        let mut e = env(mode);
+        let obj = e.object;
+        let o = PropKind::Object { class: obj };
+        let ai_class_ty = class(&mut e.vm, "Toy.ToyAIClassDef", obj, &[("AIDef", o.clone())]);
+        let mind_base = e.vm.space.heap.get(e.mind).unwrap().class;
+        let mind_sub = class(
+            &mut e.vm,
+            "Toy.ToyWillowMindWithClass",
+            mind_base,
+            &[("AIClass", o)],
+        );
+        let mind = make(&mut e.vm, mind_sub, "MindWithClass_0");
+        set(&mut e.vm, mind, "Pawn", Value::Object(Some(e.ai))).unwrap();
+        set(&mut e.vm, mind, "MyWillowPawn", Value::Object(Some(e.ai))).unwrap();
+        set(&mut e.vm, mind, "AIComponent", Value::Object(Some(e.component))).unwrap();
+        set(&mut e.vm, e.component, "AIDef", Value::Object(None)).unwrap();
+
+        let ai_cls = make(&mut e.vm, ai_class_ty, "AIClass_0");
+        set(&mut e.vm, ai_cls, "AIDef", Value::Object(Some(e.aidef))).unwrap();
+        set(&mut e.vm, mind, "AIClass", Value::Object(Some(ai_cls))).unwrap();
+
+        match mode {
+            ParityMode::Off => {
+                let s = settings(&mut e.vm, mind, e.globals).unwrap();
+                assert_eq!(s.search_radius, 4000.0);
+                assert_eq!(object(&mut e.vm, e.component, "AIDef").unwrap(), None);
+
+                // Slotless AIClass.AIDef refuses cleanly with NotRead and 0 loads.
+                let aidef_ty = e.vm.space.heap.get(e.aidef).unwrap().class;
+                let slotless_def = e
+                    .vm
+                    .space
+                    .alloc_stand_in(aidef_ty, "SlotlessAIDef", Origin::Default { class: aidef_ty })
+                    .unwrap();
+                set(&mut e.vm, ai_cls, "AIDef", Value::Object(Some(slotless_def))).unwrap();
+                let loads = e.vm.defs.load_transitions();
+                let err = settings(&mut e.vm, mind, e.globals).unwrap_err();
+                assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead), "{err:?}");
+                assert_eq!(e.vm.defs.load_transitions(), loads);
+
+                // Slotless AIClass refuses cleanly with NotRead and 0 loads.
+                let slotless_cls = e
+                    .vm
+                    .space
+                    .alloc_stand_in(ai_class_ty, "SlotlessAIClass", Origin::Default { class: ai_class_ty })
+                    .unwrap();
+                set(&mut e.vm, mind, "AIClass", Value::Object(Some(slotless_cls))).unwrap();
+                let loads = e.vm.defs.load_transitions();
+                let err = settings(&mut e.vm, mind, e.globals).unwrap_err();
+                assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead), "{err:?}");
+                assert_eq!(e.vm.defs.load_transitions(), loads);
+            }
+            ParityMode::Reference => {
+                let err = settings(&mut e.vm, mind, e.globals).unwrap_err();
+                assert!(
+                    matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead),
+                    "Reference must not fall back to AIClass.AIDef: {err:?}"
+                );
+            }
+        }
+    }
+}

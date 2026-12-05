@@ -208,15 +208,15 @@ pub fn settings(vm: &mut Vm, mind: ObjRef, globals: ObjRef) -> Result<Settings, 
             // `AIComponent.AIDef == None` so shared cooked `NodeList[*].Action` templates are never bound onto
             // `AIComponent.AIDef`; read immutable search/engagement fields from the resident `AIClass.AIDef` template
             // without mutating `AIComponent.AIDef` or triggering lazy loads.
-            let ai_class = match object(vm, mind, "AIClass")? {
+            let ai_class = match opt_object_no_load(vm, mind, "AIClass")? {
                 Some(c) => Some(c),
-                None => object(vm, pawn, "AIClass")?,
+                None => opt_object_no_load(vm, pawn, "AIClass")?,
             };
-            let Some(ai_class) = ai_class.filter(|&c| !vm.defs.is_unloaded(&vm.space, c)) else {
+            let Some(ai_class) = ai_class.filter(|&c| is_resident_no_load(vm, c)) else {
                 return Err(unbound());
             };
             let Some(template) =
-                object(vm, ai_class, "AIDef")?.filter(|&d| !vm.defs.is_unloaded(&vm.space, d))
+                opt_object_no_load(vm, ai_class, "AIDef")?.filter(|&d| is_resident_no_load(vm, d))
             else {
                 return Err(unbound());
             };
@@ -437,15 +437,40 @@ pub fn tick_mind(vm: &mut Vm, host: &mut dyn Host, mind: ObjRef, globals: ObjRef
     result
 }
 
-/// Load-free residency check for Off preflight guards (neither unloaded, failed, nor short-slotted).
-fn require_resident_no_load(vm: &Vm, o: ObjRef, label: &str) -> Result<(), VmError> {
-    let entry = vm.space.heap.get(o)?;
+/// Load-free residency predicate for Off preflight guards (neither unloaded, failed, nor short-slotted).
+fn is_resident_no_load(vm: &Vm, o: ObjRef) -> bool {
+    let Ok(entry) = vm.space.heap.get(o) else {
+        return false;
+    };
     let slotless = vm
         .space
         .classes
         .get_layout(entry.class)
         .is_some_and(|l| entry.slots.len() < l.slot_count() as usize);
-    if vm.defs.is_unloaded(&vm.space, o) || vm.defs.is_failed(&vm.space, o) || slotless {
+    !vm.defs.is_unloaded(&vm.space, o) && !vm.defs.is_failed(&vm.space, o) && !slotless
+}
+
+/// Load-free, write-free optional scalar object property read (`None` when the object is not resident or does not
+/// declare `name`, never triggering a `DefStore` load).
+fn opt_object_no_load(vm: &Vm, o: ObjRef, name: &str) -> Result<Option<ObjRef>, VmError> {
+    if !is_resident_no_load(vm, o) {
+        return Ok(None);
+    }
+    let entry = vm.space.heap.get(o)?;
+    let Some(prop) = vm.space.prop(entry.class, name) else {
+        return Ok(None);
+    };
+    match vm.space.read(o, PropAddr::scalar(prop))? {
+        Value::Object(x) | Value::Interface(x) => Ok(*x),
+        Value::None => Ok(None),
+        _ => Ok(None),
+    }
+}
+
+/// Load-free residency check for Off preflight guards (neither unloaded, failed, nor short-slotted).
+fn require_resident_no_load(vm: &Vm, o: ObjRef, label: &str) -> Result<(), VmError> {
+    let _ = vm.space.heap.get(o)?;
+    if !is_resident_no_load(vm, o) {
         return Err(NotYet::not_read(
             format!("WillowMind.NotifyAttackedBy: unloaded object ({label})"),
             RECORD_AWARENESS,
