@@ -60,6 +60,21 @@ A lane adds its row directly under the next line, above the newest row, in the f
 
 Update this file in the commit that changes a number. Paste real output in reports; do not copy these numbers.
 
+**ANALYST-GET-BOUNDING-CYLINDER-TEMPLATE (2026-12-05, pc-hummer, docs only, on
+docs/native-get-bounding-cylinder-template from main ef0b55b3):** AI-assisted (Antigravity / Gemini 4 Neon).
+NATIVE_IS_TEMPLATE_FLAGS.md (decision `2026-12-05-22`) supplies clean-room evidence for a follow-up implementation lane
+targeting refusal **T** (`Actor.GetBoundingCylinder: whether the actor is a template` in
+`crates/ow-world/src/world/bounding_cylinder.rs`) for links 3 and 5 — refusal **T** remains in the host on `main` (and
+`crates/ow-package/src/tables.rs` still skips the 8 export flag bytes) awaiting implementation: `RF_ClassDefaultObject`
+is bit 9 (`0x200`), `RF_ArchetypeObject` is bit 10 (`0x400`), `Pawn.GetBoundingCylinder` evaluates `UObject::IsTemplate`
+with their union (`0x600`) across the receiver and its `Outer` chain, and `ULinkerLoad::CreateExport` preserves both
+bits directly from the export table's 8-byte little-endian `ObjectFlags`. Checked against cooked-package structural
+oracles (3,339/3,339 exact `Default__*` bit-9 match across 9 code UPKs / 102,676 exports; 574/574 local archetype
+targets in `Engine.upk`/`WillowGame.upk`; 0/6,319 `PersistentLevel` exports in `Sanctuary_P.upk`; 19/19 `WillowAIPawn`
+archetypes bit-10 set vs 10/10 placed instances clear in `Sanctuary_Dynamic.upk`). Zero Hub rulings needed. No live
+confirmation was run (**UNVERIFIED** in the running game). No code changed; ctest, verify_packages, and cargo tests not
+run. `leak_gate.py --range origin/main..HEAD`: 0 error(s), 0 warning(s); `git diff --check origin/main..HEAD`: clean.
+
 **ANALYST-L3-L5-TAIL-NATIVES (2026-12-05, pc-hummer, docs only, on docs/native-l3-l5-tail-natives from main
 ef0b55b3e):** AI-assisted (Antigravity / Gemini 4 Neon). [NATIVE_L3_L5_TAIL.md](NATIVE_L3_L5_TAIL.md) (with cross-note
 in [NATIVE_SKILLS.md](NATIVE_SKILLS.md) §3) supplies clean-room evidence for future Off implementations of the next
