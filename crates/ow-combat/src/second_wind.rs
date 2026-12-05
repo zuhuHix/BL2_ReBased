@@ -945,10 +945,13 @@ fn notify_instinct_skill_action_for(
             0.0
         };
 
-        // Resolve UpdateKillSkills before any writes whenever this path will invoke it.
+        // Resolve and preflight UpdateKillSkills (signature + bytecode) before any controller writes whenever this
+        // path will invoke it, keeping `counted_prefix` for post-dispatch errors.
         let need_update_call = (!has_kill && old_remaining > 0.0) || (has_kill && old_remaining <= 0.0);
         let f_update = if need_update_call {
-            Some(find_loaded_method(vm, controller, "UpdateKillSkills", WHAT)?)
+            let f = find_loaded_method(vm, controller, "UpdateKillSkills", WHAT)?;
+            vm.check_call(f, vec![Value::Bool(has_kill)])?;
+            Some(f)
         } else {
             None
         };

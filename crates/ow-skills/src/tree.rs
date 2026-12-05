@@ -838,6 +838,55 @@ fn skill_type_of_byte(b: u8) -> Option<SkillType> {
 /// Native iterator key for `PlayerSkillTree.AllSkillsOfType(byte SkillType, out SkillDefinition SkillDef)`.
 pub const ALL_SKILLS_OF_TYPE: &str = "PlayerSkillTree.AllSkillsOfType(byte,object)";
 
+/// Marker service ensuring [`register_initialize`] is idempotent when both [`Pack`] and [`init::Pack`] register
+/// on one VM.
+struct InitializeBound;
+
+/// Binds `WillowGame.PlayerSkillTree.Initialize` idempotently (zero duplicate keys and zero `native_shadows()`
+/// when both [`Pack`] and [`init::Pack`] register on one VM).
+pub fn register_initialize(vm: &mut Vm) -> Result<(), VmError> {
+    if vm.service::<InitializeBound>().is_some() {
+        return Ok(());
+    }
+    install(vm)?;
+    let init = NATIVE_PATHS[0];
+    bind(
+        vm,
+        init,
+        Rc::new(move |c: &mut NativeCall<'_>| {
+            let this = this_tree(c, init)?;
+            let trees = install(c.vm)?;
+            if trees
+                .try_borrow()
+                .map_err(|_| VmError::ServiceBorrowed("ow_skills::tree::Trees"))?
+                .get(this)
+                .is_some()
+            {
+                return Ok(Value::None);
+            }
+            let Some(def) = obj_arg(c, 0)? else {
+                return Err(NotYet::not_read(
+                    "PlayerSkillTree.Initialize with no definition",
+                    RECORD,
+                )
+                .into());
+            };
+            let tree = {
+                let mut cx = EvalCx::new(&mut *c.vm);
+                let d = read_tree(&mut cx, def)?;
+                SkillTree::initialize(&mut cx, d, None)?
+            };
+            trees
+                .try_borrow_mut()
+                .map_err(|_| VmError::ServiceBorrowed("ow_skills::tree::Trees"))?
+                .put(this, tree);
+            Ok(Value::None)
+        }),
+    )?;
+    vm.add_service(InitializeBound)?;
+    Ok(())
+}
+
 /// Marker service ensuring [`register_has_trained_a_skill_of_type`] is idempotent when both [`Pack`] and
 /// [`init::Pack`] register on one VM.
 struct HasTrainedASkillOfTypeBound;
@@ -933,40 +982,8 @@ impl NativePack for Pack {
     fn register(&self, vm: &mut Vm) -> Result<(), VmError> {
         install(vm)?;
         register_player_skill_query(vm)?;
-        let [init, upgrade, set, spent, action, _trained] = NATIVE_PATHS;
-        bind(
-            vm,
-            init,
-            Rc::new(move |c: &mut NativeCall<'_>| {
-                let this = this_tree(c, init)?;
-                let trees = install(c.vm)?;
-                if trees
-                    .try_borrow()
-                    .map_err(|_| VmError::ServiceBorrowed("ow_skills::tree::Trees"))?
-                    .get(this)
-                    .is_some()
-                {
-                    return Ok(Value::None);
-                }
-                let Some(def) = obj_arg(c, 0)? else {
-                    return Err(NotYet::not_read(
-                        "PlayerSkillTree.Initialize with no definition",
-                        RECORD,
-                    )
-                    .into());
-                };
-                let tree = {
-                    let mut cx = EvalCx::new(&mut *c.vm);
-                    let d = read_tree(&mut cx, def)?;
-                    SkillTree::initialize(&mut cx, d, None)?
-                };
-                trees
-                    .try_borrow_mut()
-                    .map_err(|_| VmError::ServiceBorrowed("ow_skills::tree::Trees"))?
-                    .put(this, tree);
-                Ok(Value::None)
-            }),
-        )?;
+        let [_init, upgrade, set, spent, action, _trained] = NATIVE_PATHS;
+        register_initialize(vm)?;
         bind(
             vm,
             upgrade,

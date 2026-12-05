@@ -58,6 +58,15 @@ fn willow_game() -> Vec<u8> {
     let skill_tree = t.class("PlayerSkillTree", object);
     t.function(
         skill_tree,
+        "Initialize",
+        &[Param { type_ref: object, ..Param::new("Object", "SkillTreeDef") }],
+        None,
+        &[],
+        &FunctionSpec::new(NATIVE, "Initialize"),
+        |_| None,
+    );
+    t.function(
+        skill_tree,
         "HasTrainedASkillOfType",
         &[Param::new("Byte", "SkillType")],
         Some(("Bool", 0)),
@@ -263,6 +272,8 @@ fn the_combat_world_binds_the_three_once_unbound_keys_in_off_only() {
         for key in [IS_PLAYER_PAWN, MIC_SET_PARENT, MIC_SET_VECTOR_PARAMETER_VALUE] {
             assert_eq!(world.vm.has_native(key), off, "{key} in {mode:?}");
         }
+        let tree_init = world.vm.find_function("WillowGame.PlayerSkillTree.Initialize").unwrap();
+        assert_eq!(world.vm.is_bound(tree_init), off, "PlayerSkillTree.Initialize in {mode:?}");
         let has_trained = world.vm.find_function("WillowGame.PlayerSkillTree.HasTrainedASkillOfType").unwrap();
         assert_eq!(world.vm.is_bound(has_trained), off, "PlayerSkillTree.HasTrainedASkillOfType in {mode:?}");
         drop(world);
@@ -270,17 +281,19 @@ fn the_combat_world_binds_the_three_once_unbound_keys_in_off_only() {
     }
 }
 
-/// PR #855 r2 finding 1: `ow-cli`'s Off combat world (`combat::world`) binds `PlayerSkillTree.HasTrainedASkillOfType`
-/// via `ow_skills::tree::init::Pack` so `WillowPlayerController.NotifyInstinctSkillAction(ISA_KilledEnemy)` runs the
-/// kill-skill path end to end with zero shadows and Reference unchanged.
+/// PR #855 r2/r3: `ow-cli`'s Off combat world (`combat::world`) binds both `PlayerSkillTree.Initialize` and
+/// `PlayerSkillTree.HasTrainedASkillOfType` via `ow_skills::tree::init::Pack` so a tree populated through the
+/// native `PlayerSkillTree.Initialize` entry point drives `WillowPlayerController.NotifyInstinctSkillAction(ISA_KilledEnemy)`
+/// end to end, writing the seeded nonzero kill-skill duration to both `KillSkillTimeRemaining` and
+/// `DurationOfLastKillSkillActivation` on fresh activation with zero shadows and Reference unchanged.
 #[test]
 fn off_combat_world_runs_kill_skill_path_through_bound_has_trained_a_skill_of_type() {
-    use ow_attr::api::EvalCx;
+    use std::rc::Rc;
+
     use ow_object::heap::Origin;
     use ow_object::ids::PropAddr;
     use ow_object::layout::{PropKind, PropertyDecl};
-    use ow_object::value::Value;
-    use ow_skills::tree::{BranchDef, SkillTree, TierDef, TreeDef};
+    use ow_object::value::{StructValue, Value};
 
     let dir = std::env::temp_dir().join(format!(
         "ow-cli-kill-skill-{}-{}",
@@ -339,63 +352,135 @@ fn off_combat_world_runs_kill_skill_path_through_bound_has_trained_a_skill_of_ty
         .define("Test.KillSkillDef", Some(obj_cls), skill_props)
         .unwrap();
 
+    // Synthetic SkillTreeDefinition + SkillTreeBranchDefinition for `PlayerSkillTree.Initialize`.
+    let tier_fields = vec![
+        d(&mut w.vm, "Skills", PropKind::Array(Box::new(PropKind::Object { class: obj_cls }))),
+        d(&mut w.vm, "PointsToUnlockNextTier", PropKind::Int),
+    ];
+    let tier_sid = w
+        .vm
+        .space
+        .classes
+        .define_struct("Test.SkillTreeTier", None, tier_fields)
+        .unwrap();
+    let branch_props = vec![
+        d(&mut w.vm, "Layout", PropKind::Object { class: obj_cls }),
+        d(&mut w.vm, "Tiers", PropKind::Array(Box::new(PropKind::Struct(tier_sid)))),
+        d(&mut w.vm, "Children", PropKind::Array(Box::new(PropKind::Object { class: obj_cls }))),
+    ];
+    let branch_cls = w
+        .vm
+        .space
+        .classes
+        .define("Test.SkillTreeBranchDefinition", Some(obj_cls), branch_props)
+        .unwrap();
+    let tree_def_props = vec![d(&mut w.vm, "Root", PropKind::Object { class: branch_cls })];
+    let tree_def_cls = w
+        .vm
+        .space
+        .classes
+        .define("Test.SkillTreeDefinition", Some(obj_cls), tree_def_props)
+        .unwrap();
+
+    // Seed a nonzero kill-skill duration (7.0s for 1 player) via GlobalsDefinition.KillSkillDurationsPerPlayers.
+    let ksd_fields = vec![
+        d(&mut w.vm, "Players", PropKind::Int),
+        d(&mut w.vm, "Duration", PropKind::Float),
+    ];
+    let ksd_sid = w
+        .vm
+        .space
+        .classes
+        .define_struct("WillowGame.GlobalsDefinition.KillSkillDuration", None, ksd_fields)
+        .unwrap();
+    let gdef_props = vec![d(
+        &mut w.vm,
+        "KillSkillDurationsPerPlayers",
+        PropKind::Array(Box::new(PropKind::Struct(ksd_sid))),
+    )];
+    let gdef_cls = w
+        .vm
+        .space
+        .classes
+        .define("WillowGame.GlobalsDefinition", Some(obj_cls), gdef_props)
+        .unwrap();
+    let globals_props = vec![d(&mut w.vm, "TheGlobalsDefinition", PropKind::Object { class: gdef_cls })];
+    let globals_cls = w
+        .vm
+        .space
+        .classes
+        .define("WillowGame.WillowGlobals", Some(obj_cls), globals_props)
+        .unwrap();
+    let gdef = w.vm.space.alloc(gdef_cls, "ToyGlobalsDef", None, Origin::Runtime).unwrap();
+    let globals = w.vm.space.alloc(globals_cls, "ToyGlobals", None, Origin::Runtime).unwrap();
+    let p_ksd = w.vm.space.prop(gdef_cls, "KillSkillDurationsPerPlayers").unwrap();
+    let ksd_row = Value::Struct(Rc::new(StructValue {
+        ty: ksd_sid,
+        fields: vec![Value::Int(1), Value::Float(7.0)],
+    }));
+    w.vm.space.write(gdef, PropAddr::scalar(p_ksd), Value::array(vec![ksd_row])).unwrap();
+    let p_the_gdef = w.vm.space.prop(globals_cls, "TheGlobalsDefinition").unwrap();
+    w.vm.space.write(globals, PropAddr::scalar(p_the_gdef), Value::Object(Some(gdef))).unwrap();
+    w.query().borrow_mut().set_globals(globals);
+
+    let make_tree_def = |vm: &mut ow_vm::api::Vm, tag: &str, default_grade: i32| {
+        let skill = vm.space.alloc(skill_cls, &format!("WreckSkill_{tag}"), None, Origin::Runtime).unwrap();
+        let p_type = vm.space.prop(skill_cls, "SkillType").unwrap();
+        let p_max = vm.space.prop(skill_cls, "MaxGrade").unwrap();
+        let p_start = vm.space.prop(skill_cls, "DefaultStartingGrade").unwrap();
+        vm.space.write(skill, PropAddr::scalar(p_type), Value::Byte(3)).unwrap();
+        vm.space.write(skill, PropAddr::scalar(p_max), Value::Int(5)).unwrap();
+        vm.space.write(skill, PropAddr::scalar(p_start), Value::Int(default_grade)).unwrap();
+
+        let branch = vm.space.alloc(branch_cls, &format!("RootBranch_{tag}"), None, Origin::Runtime).unwrap();
+        let p_tiers = vm.space.prop(branch_cls, "Tiers").unwrap();
+        let tier = Value::Struct(Rc::new(StructValue {
+            ty: tier_sid,
+            fields: vec![Value::array(vec![Value::Object(Some(skill))]), Value::Int(5)],
+        }));
+        vm.space.write(branch, PropAddr::scalar(p_tiers), Value::array(vec![tier])).unwrap();
+
+        let tree_def = vm.space.alloc(tree_def_cls, &format!("TreeDef_{tag}"), None, Origin::Runtime).unwrap();
+        let p_root = vm.space.prop(tree_def_cls, "Root").unwrap();
+        vm.space.write(tree_def, PropAddr::scalar(p_root), Value::Object(Some(branch))).unwrap();
+        tree_def
+    };
+
     let pc = w.vm.instantiate(pc_cls, "MayaPC").unwrap();
-    let tree_obj = w.vm.instantiate(tree_cls, "MayaTree").unwrap();
-    let kill_skill = w.vm.space.alloc(skill_cls, "WreckSkill", None, Origin::Runtime).unwrap();
-    let branch_obj = w.vm.instantiate(obj_cls, "RootBranch").unwrap();
-    let def_obj = w.vm.instantiate(obj_cls, "MayaTreeDef").unwrap();
-
-    // SkillType = 3 (ST_Kill), MaxGrade = 5.
-    let p_type = w.vm.space.prop(skill_cls, "SkillType").unwrap();
-    let p_max = w.vm.space.prop(skill_cls, "MaxGrade").unwrap();
-    w.vm.space.write(kill_skill, PropAddr::scalar(p_type), Value::Byte(3)).unwrap();
-    w.vm.space.write(kill_skill, PropAddr::scalar(p_max), Value::Int(5)).unwrap();
-
-    let tree_def = TreeDef {
-        object: def_obj,
-        branches: vec![BranchDef {
-            object: branch_obj,
-            parent: None,
-            children: vec![],
-            tiers: vec![TierDef {
-                skills: vec![kill_skill],
-                points_to_unlock_next: 5,
-                cumulative: 0,
-                cells: 1,
-            }],
-            unlock_total: 5,
-        }],
-    };
-    let mut tree = {
-        let mut cx = EvalCx::new(&mut w.vm);
-        SkillTree::initialize(&mut cx, tree_def, None).unwrap()
-    };
-    let trees = ow_skills::tree::install(&mut w.vm).unwrap();
-    trees.borrow_mut().put(tree_obj, tree.clone());
+    let f_tree_init = w.vm.find_function("WillowGame.PlayerSkillTree.Initialize").unwrap();
+    let f_notify = w.vm.find_function(ow_combat::second_wind::NOTIFY_INSTINCT_SKILL_ACTION).unwrap();
 
     let p_tree = w.vm.space.prop(pc_cls, "PlayerSkillTree").unwrap();
     let p_rem = w.vm.space.prop(pc_cls, "KillSkillTimeRemaining").unwrap();
+    let p_last_dur = w.vm.space.prop(pc_cls, "DurationOfLastKillSkillActivation").unwrap();
     let p_mult = w.vm.space.prop(pc_cls, "KillSkillDurationMultiplier").unwrap();
     let p_dirty = w.vm.space.prop(pc_cls, "bNetDirty").unwrap();
-    w.vm.space.write(pc, PropAddr::scalar(p_tree), Value::Object(Some(tree_obj))).unwrap();
+
+    // 1. Initialize an untrained tree through the native `PlayerSkillTree.Initialize` entry point:
+    //    HasTrainedASkillOfType(3) -> false; clears KillSkillTimeRemaining to 0.0 and sets bNetDirty.
+    let untrained_def = make_tree_def(&mut w.vm, "Untrained", 0);
+    let untrained_tree = w.vm.instantiate(tree_cls, "MayaTreeUntrained").unwrap();
+    w.vm.call(f_tree_init, Some(untrained_tree), vec![Value::Object(Some(untrained_def))]).unwrap();
+    w.vm.space.write(pc, PropAddr::scalar(p_tree), Value::Object(Some(untrained_tree))).unwrap();
     w.vm.space.write(pc, PropAddr::scalar(p_rem), Value::Float(4.0)).unwrap();
-    w.vm.space.write(pc, PropAddr::scalar(p_mult), Value::Float(1.0)).unwrap();
-
-    let f_notify = w.vm.find_function(ow_combat::second_wind::NOTIFY_INSTINCT_SKILL_ACTION).unwrap();
-
-    // 1. With 0 grade on Kill skill: HasTrainedASkillOfType(3) -> false; clears KillSkillTimeRemaining and sets bNetDirty.
+    w.vm.space.write(pc, PropAddr::scalar(p_mult), Value::Float(1.5)).unwrap();
+    w.vm.space.write(pc, PropAddr::scalar(p_dirty), Value::Bool(false)).unwrap();
     w.vm.call(f_notify, Some(pc), vec![Value::Byte(ow_combat::second_wind::ISA_KILLED_ENEMY)]).unwrap();
     assert_eq!(*w.vm.space.read(pc, PropAddr::scalar(p_rem)).unwrap(), Value::Float(0.0));
     assert_eq!(*w.vm.space.read(pc, PropAddr::scalar(p_dirty)).unwrap(), Value::Bool(true));
 
-    // 2. Train the Kill skill to grade 1: HasTrainedASkillOfType(3) -> true; activates kill skills cleanly via UpdateKillSkills.
-    {
-        let mut cx = EvalCx::new(&mut w.vm);
-        assert!(tree.set_grade(&mut cx, kill_skill, 1).unwrap());
-    }
-    trees.borrow_mut().put(tree_obj, tree);
+    // 2. Initialize a trained tree (DefaultStartingGrade = 1) through native `PlayerSkillTree.Initialize`:
+    //    HasTrainedASkillOfType(3) -> true; activates kill skills from 0.0 and writes 7.0 * 1.5 = 10.5
+    //    to BOTH `KillSkillTimeRemaining` and `DurationOfLastKillSkillActivation` plus `bNetDirty = true`.
+    let trained_def = make_tree_def(&mut w.vm, "Trained", 1);
+    let trained_tree = w.vm.instantiate(tree_cls, "MayaTreeTrained").unwrap();
+    w.vm.call(f_tree_init, Some(trained_tree), vec![Value::Object(Some(trained_def))]).unwrap();
+    w.vm.space.write(pc, PropAddr::scalar(p_tree), Value::Object(Some(trained_tree))).unwrap();
+    w.vm.space.write(pc, PropAddr::scalar(p_last_dur), Value::Float(0.0)).unwrap();
     w.vm.space.write(pc, PropAddr::scalar(p_dirty), Value::Bool(false)).unwrap();
     w.vm.call(f_notify, Some(pc), vec![Value::Byte(ow_combat::second_wind::ISA_KILLED_ENEMY)]).unwrap();
+    assert_eq!(*w.vm.space.read(pc, PropAddr::scalar(p_rem)).unwrap(), Value::Float(10.5));
+    assert_eq!(*w.vm.space.read(pc, PropAddr::scalar(p_last_dur)).unwrap(), Value::Float(10.5));
     assert_eq!(*w.vm.space.read(pc, PropAddr::scalar(p_dirty)).unwrap(), Value::Bool(true));
 
     drop(w);

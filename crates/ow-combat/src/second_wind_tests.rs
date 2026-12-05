@@ -1721,3 +1721,194 @@ fn residency_only_on_dereference_in_display_generic_revive_and_second_wind_stat(
     .unwrap();
     assert!(x.vm.log.last().unwrap().contains("causer:pistol"));
 }
+
+#[test]
+fn r3_notify_instinct_update_kill_skills_call_entry_refusal_makes_zero_writes() {
+    fn build_minimal(
+        declare_update_kill: impl FnOnce(&mut Vm, ClassId),
+    ) -> (Vm, FuncId, ObjRef, ClassId, Rc<Cell<bool>>, Rc<Cell<Option<(ObjRef, ow_object::ids::PropId)>>>) {
+        let mut vm = Vm::new(
+            ObjectSpace::new(),
+            DefStore::new_empty(),
+            Rc::new(AttributeSystem::new_empty()),
+            ParityMode::Off,
+        );
+        let obj_cls = vm.space.classes.define("Core.Object", None, vec![]).unwrap();
+        let obj = PropKind::Object { class: obj_cls };
+        let actor_props = vec![
+            decl(&mut vm, "bCanTarget", PropKind::Bool),
+            decl(&mut vm, "bNetDirty", PropKind::Bool),
+        ];
+        let actor_cls = vm.space.classes.define(ACTOR_CLASS, Some(obj_cls), actor_props).unwrap();
+        let pc_props = vec![
+            decl(&mut vm, "KillSkillTimeRemaining", PropKind::Float),
+            decl(&mut vm, "DurationOfLastKillSkillActivation", PropKind::Float),
+            decl(&mut vm, "KillSkillDurationMultiplier", PropKind::Float),
+            decl(&mut vm, "PlayerSkillTree", obj.clone()),
+        ];
+        let pc_cls = vm.space.classes.define(WILLOW_PC_CLASS, Some(actor_cls), pc_props).unwrap();
+        let tree_cls = vm
+            .space
+            .classes
+            .define(PLAYER_SKILL_TREE_CLASS, Some(obj_cls), vec![])
+            .unwrap();
+
+        let p_action = decl(&mut vm, "Action", PropKind::Byte { enum_: None });
+        let fn_notify = define_native_method(
+            &mut vm,
+            pc_cls,
+            NOTIFY_INSTINCT_SKILL_ACTION,
+            "NotifyInstinctSkillAction",
+            "WillowPlayerController.NotifyInstinctSkillAction(byte)",
+            vec![p_action],
+            None,
+        );
+        let p_type = decl(&mut vm, "SkillType", PropKind::Byte { enum_: None });
+        let r_bool = decl(&mut vm, "ReturnValue", PropKind::Bool);
+        let fn_has_trained = define_native_method(
+            &mut vm,
+            tree_cls,
+            "WillowGame.PlayerSkillTree.HasTrainedASkillOfType",
+            "HasTrainedASkillOfType",
+            "PlayerSkillTree.HasTrainedASkillOfType(byte)",
+            vec![p_type],
+            Some(r_bool),
+        );
+        let has_kill = Rc::new(Cell::new(true));
+        let mutate: Rc<Cell<Option<(ObjRef, ow_object::ids::PropId)>>> = Rc::new(Cell::new(None));
+        let hk = has_kill.clone();
+        let mut_cell = mutate.clone();
+        vm.register_native_for(
+            fn_has_trained,
+            Rc::new(move |c: &mut NativeCall<'_>| {
+                if let Some((target, prop)) = mut_cell.take() {
+                    c.vm.space.write(target, PropAddr::scalar(prop), Value::Bool(true))?;
+                }
+                Ok(Value::Bool(hk.get()))
+            }),
+        )
+        .unwrap();
+
+        declare_update_kill(&mut vm, pc_cls);
+        register(&mut vm).unwrap();
+
+        let pc = vm.space.alloc(pc_cls, "TestPC", None, Origin::Runtime).unwrap();
+        let tree = vm.space.alloc(tree_cls, "TestTree", None, Origin::Runtime).unwrap();
+        let p_tree = vm.space.prop(pc_cls, "PlayerSkillTree").unwrap();
+        let p_mult = vm.space.prop(pc_cls, "KillSkillDurationMultiplier").unwrap();
+        vm.space.write(pc, PropAddr::scalar(p_tree), Value::Object(Some(tree))).unwrap();
+        vm.space.write(pc, PropAddr::scalar(p_mult), Value::Float(1.5)).unwrap();
+        (vm, fn_notify, pc, actor_cls, has_kill, mutate)
+    }
+
+    let get = |vm: &Vm, obj: ObjRef, name: &str| {
+        let cls = vm.space.heap.get(obj).unwrap().class;
+        let p = vm.space.prop(cls, name).unwrap();
+        vm.space.read(obj, PropAddr::scalar(p)).unwrap().clone()
+    };
+    let set = |vm: &mut Vm, obj: ObjRef, name: &str, val: Value| {
+        let cls = vm.space.heap.get(obj).unwrap().class;
+        let p = vm.space.prop(cls, name).unwrap();
+        vm.space.write(obj, PropAddr::scalar(p), val).unwrap();
+    };
+
+    // 1. Incompatible UpdateKillSkills parameter list (0 params instead of 1 Bool):
+    //    `vm.check_call` rejects BEFORE any controller write on BOTH fresh activation (true) and clearing (false).
+    {
+        let (mut vm, fn_notify, pc, _actor_cls, has_kill, _mutate) = build_minimal(|vm, pc_cls| {
+            let ret = decl(vm, "ReturnValue", PropKind::Bool);
+            let f = define_native_method(
+                vm,
+                pc_cls,
+                "WillowGame.WillowPlayerController.UpdateKillSkills",
+                "UpdateKillSkills",
+                "WillowPlayerController.UpdateKillSkills()",
+                vec![],
+                Some(ret),
+            );
+            vm.register_native_for(f, Rc::new(|_| Ok(Value::Bool(true)))).unwrap();
+        });
+
+        // 1a. Fresh activation path (`has_kill == true`, `old_remaining == 0.0`): rejects write-free.
+        has_kill.set(true);
+        let w0 = vm.space.heap.committed_writes();
+        let err = vm
+            .call(fn_notify, Some(pc), vec![Value::Byte(ISA_KILLED_ENEMY)])
+            .unwrap_err();
+        assert!(matches!(err, VmError::Script { .. }), "0-param UpdateKillSkills must error: {err:?}");
+        assert_eq!(vm.space.heap.committed_writes(), w0);
+        assert_eq!(get(&vm, pc, "KillSkillTimeRemaining"), Value::Float(0.0));
+        assert_eq!(get(&vm, pc, "DurationOfLastKillSkillActivation"), Value::Float(0.0));
+        assert_eq!(get(&vm, pc, "bNetDirty"), Value::Bool(false));
+
+        // 1b. Clearing path (`has_kill == false`, `old_remaining > 0.0`): rejects write-free.
+        has_kill.set(false);
+        set(&mut vm, pc, "KillSkillTimeRemaining", Value::Float(4.5));
+        set(&mut vm, pc, "bNetDirty", Value::Bool(false));
+        let w1 = vm.space.heap.committed_writes();
+        let err = vm
+            .call(fn_notify, Some(pc), vec![Value::Byte(ISA_KILLED_ENEMY)])
+            .unwrap_err();
+        assert!(matches!(err, VmError::Script { .. }), "0-param UpdateKillSkills(false) must error: {err:?}");
+        assert_eq!(vm.space.heap.committed_writes(), w1);
+        assert_eq!(get(&vm, pc, "KillSkillTimeRemaining"), Value::Float(4.5));
+        assert_eq!(get(&vm, pc, "bNetDirty"), Value::Bool(false));
+    }
+
+    // 2. Hand-declared script UpdateKillSkills (no bytecode -> unusable at call entry):
+    //    rejects with NotPorted BEFORE any controller writes (unprefixed when HasTrainedASkillOfType is read-only;
+    //    prefixed via counted_prefix when HasTrainedASkillOfType mutated state first, still with zero controller writes).
+    {
+        let (mut vm, fn_notify, pc, actor_cls, has_kill, mutate) = build_minimal(|vm, pc_cls| {
+            let p_activate = decl(vm, "bActivate", PropKind::Bool);
+            let p_ret = decl(vm, "ReturnValue", PropKind::Bool);
+            let f = vm
+                .declare_function(
+                    FunctionDecl::script(
+                        ObjectPath::parse("WillowGame.WillowPlayerController.UpdateKillSkills").unwrap(),
+                    )
+                    .with_owner(pc_cls)
+                    .with_params(vec![p_activate])
+                    .with_result(p_ret),
+                )
+                .unwrap();
+            vm.declare_method(pc_cls, "UpdateKillSkills", None, f).unwrap();
+        });
+
+        // 2a. Read-only HasTrainedASkillOfType -> clean NotPorted, zero writes, no partial-writes prefix.
+        has_kill.set(true);
+        let w0 = vm.space.heap.committed_writes();
+        let err = vm
+            .call(fn_notify, Some(pc), vec![Value::Byte(ISA_KILLED_ENEMY)])
+            .unwrap_err();
+        match err {
+            VmError::NotYet(ref n) => {
+                assert_eq!(n.missing, Missing::NotPorted);
+                assert!(!n.what.starts_with(PARTIAL_WRITES_PREFIX), "unexpected prefix: {}", n.what);
+            }
+            other => panic!("expected NotPorted for bytecode-less UpdateKillSkills, got {other:?}"),
+        }
+        assert_eq!(vm.space.heap.committed_writes(), w0);
+        assert_eq!(get(&vm, pc, "KillSkillTimeRemaining"), Value::Float(0.0));
+        assert_eq!(get(&vm, pc, "DurationOfLastKillSkillActivation"), Value::Float(0.0));
+        assert_eq!(get(&vm, pc, "bNetDirty"), Value::Bool(false));
+
+        // 2b. Mutating HasTrainedASkillOfType override -> still zero controller writes, counted_prefix marks NotPorted.
+        let actor = vm.space.alloc(actor_cls, "SideActor", None, Origin::Runtime).unwrap();
+        let p_target = vm.space.prop(actor_cls, "bCanTarget").unwrap();
+        mutate.set(Some((actor, p_target)));
+        let err = vm
+            .call(fn_notify, Some(pc), vec![Value::Byte(ISA_KILLED_ENEMY)])
+            .unwrap_err();
+        match err {
+            VmError::NotYet(ref n) => {
+                assert_eq!(n.missing, Missing::NotPorted);
+                assert!(n.what.starts_with(PARTIAL_WRITES_PREFIX), "expected prefix: {}", n.what);
+            }
+            other => panic!("expected prefixed NotPorted, got {other:?}"),
+        }
+        assert_eq!(get(&vm, pc, "KillSkillTimeRemaining"), Value::Float(0.0));
+        assert_eq!(get(&vm, pc, "DurationOfLastKillSkillActivation"), Value::Float(0.0));
+        assert_eq!(get(&vm, pc, "bNetDirty"), Value::Bool(false));
+    }
+}
