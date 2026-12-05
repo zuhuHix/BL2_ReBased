@@ -1,7 +1,7 @@
-## 2026-12-04: Implement behavior run.rs, IInstanceData, anim events, and CanPlayBehaviorData PlayLocal in Off
+## 2026-12-05: Implement behavior run.rs, IInstanceData, anim events, and CanPlayBehaviorData PlayLocal in Off
 
-AI-assisted (Antigravity / Gemini 4 Neon). Lane IMPL-BEHAVIOR-RUN-AND-INSTANCEDATA, stacked on PR #867
-(`origin/fix/rust-l13-behavior-context-byte` @ `2d3af13`). Clean room: implemented strictly from the clean-room
+AI-assisted (Antigravity / Gemini 4 Neon & Claude Opus 5.5). Lane IMPL-BEHAVIOR-RUN-AND-INSTANCEDATA, rebased onto
+`origin/main` (`ef0b55b3e`). Clean room: implemented strictly from the clean-room
 specification in PR #870 (`docs/verification/NATIVE_BEHAVIOR_KERNEL_PASS2_AND_INSTANCEDATA.md`, decision
 `2026-12-04-48`) and cooked package declarations (`Engine.upk`, `GearboxFramework.upk`, `WillowGame.upk`); this lane
 did not open Ghidra, `local/analysis/`, or REA output. No real-game session was run. Every rule remains **UNVERIFIED**
@@ -64,7 +64,7 @@ in the running game. Off only; `ParityMode::Reference` is completely unchanged.
 - **Files touched:**
   - `crates/ow-behavior/src/kernel/run.rs`
   - `crates/ow-behavior/src/kernel/run_tests.rs`
-  - `docs/decisions/2026-12/2026-12-04-NNN-behavior-run-and-instancedata-off.md`
+  - `docs/decisions/2026-12/2026-12-05-03-behavior-run-and-instancedata-off.md`
 - **Tests (`crates/ow-behavior/src/kernel/run_tests.rs`):**
   - Updated and expanded synthetic tests covering `NextExecutionDelayTime` propagation/discard, `StaticGetAllBehaviorContexts`
     append semantics and out-param preflight, `EInstanceDataType` reordered-enum extraction across all three callers plus
@@ -74,7 +74,9 @@ in the running game. Off only; `ParityMode::Reference` is completely unchanged.
     `OnServerStart` single-provider firing and `Actor.GeneratedEvents` preflight (`LayerAbsent`, `NotRead`, no-ops,
     crate-owned `NotPorted`), and `ParityMode::Reference` invariance via `natives::Pack`.
 - **Verified:** automated workspace build (0 warnings), `cargo test --workspace`, `tests/crate_edges_test.py`,
-  `tools/decisions_index.py --check`, and `tools/leak_gate.py` (exact counts reported in the lane hand-back).
+  `tools/decisions_index.py --check --baseline origin/main`, and `tools/leak_gate.py --range origin/main..HEAD` (CTest
+  and `tools/verify_packages.py` not run for Rust-only `crates/ow-behavior/` change; visual N/A; `--slice-gate` not
+  run).
 - **Not verified:** every rule remains UNVERIFIED in the running game; Kismet `WillowSeqEvent_CustomEvent` activation
   remains `LayerAbsent`; unread `SequenceEvent` subclasses remain `NotRead`; live `--slice-gate` runs are handled
   separately.
