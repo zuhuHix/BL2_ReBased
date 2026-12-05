@@ -17,10 +17,17 @@ and `docs/verification/NATIVE_L14_BLEED_OUT_RESPAWN.md`) landing first so every 
   `WillowPlayerController.GetInjuredDefinition` used the C++ mission-bridge hook in `down.rs`; and the remaining 14
   Link 14 natives were unbound in `ParityMode::Off`.
 - **What changed (`ParityMode::Off` only; `ParityMode::Reference` unchanged):**
-  - **`crates/ow-world/src/world/actor_trace.rs` (+ `actor_trace_tests.rs`):** extended `T3` to accept
-    `WillowGame.WillowPlayerPawn` (`PLAYER_SOURCE_CLASS`, and script-only children) alongside
+  - **`crates/ow-world/src/world/actor_trace.rs` (+ `actor_trace_tests.rs`) & `crates/ow-cli/src/cmd/slice_gate.rs`:**
+    extended `T3` to accept `WillowGame.WillowPlayerPawn` (`PLAYER_SOURCE_CLASS`, and script-only children) alongside
     `WillowGame.WillowAIPawn`, preserving `T1` (`NotRead` on unloaded receiver), `T2`, `T4`, and `NATIVE_DESCENDANTS`
-    refusals.
+    refusals. Added approved Hub ruling **L14-R5** (`UNVERIFIED`, `ParityMode::Off` only): opt-in VM service
+    `NoLevelWorldGeometryTraceMiss` (`enable_no_level_world_geometry_trace_miss`, installed only in `run_combat`'s
+    mapless `NoLevel` branch in `slice_gate.rs`, leaving `--map` and `ParityMode::Reference` untouched). After all
+    preflight checks (T1–T4, query finiteness, `check_out`) and a `Sweep::Clear` level sweep, when
+    `bTraceActors == false`, `model.holds_no_geometry() == true`, and `NoLevelWorldGeometryTraceMiss` is enabled,
+    `Actor.Trace` skips the actor bounds walk, zeroes `HitLocation`/`HitNormal`, logs
+    `NO_LEVEL_WORLD_GEOM_TRACE_MISS_LINE`, and returns `None`; `bTraceActors == true`, any geometry-bearing
+    `SpawnCollision`, or leaving the service disabled preserves `NO_BOUNDS`.
   - **`crates/ow-combat/src/bleed_natives.rs` (+ `bleed_natives_tests.rs`):** implemented approved Hub ruling
     **L14-R3 Option A** (`2026-12-05-11` extending `2026-12-04-05`): when `HeadlessNoGeometryTeleport` is enabled, no
     collision geometry is held (`collision_model` is `None` or `holds_no_geometry()`), `Base` is `None`, and `Attached`
@@ -65,7 +72,10 @@ and `docs/verification/NATIVE_L14_BLEED_OUT_RESPAWN.md`) landing first so every 
     groups 1–7 and 9–12, L14-R1/L14-R2 enabled vs disabled, write-free/load-free refusals, `ParityMode::Reference`
     unbound, and `vm.audit_native_shadows()` == 0 across `ow_combat::hit::Pack`.
   - `crates/ow-world/src/world/actor_trace_tests.rs`: updated `T3` coverage verifying `WillowPlayerPawn` passes `T3`
-    (clean miss on empty collision, `T1` `NotRead` when unloaded).
+    (clean miss on empty collision, `T1` `NotRead` when unloaded) and added L14-R5 coverage (default `NoLevel`
+    `bTraceActors=false` still refuses `NO_BOUNDS`; enabled `NoLevel` + `bTraceActors=false` zeroes outs, logs
+    `NO_LEVEL_WORLD_GEOM_TRACE_MISS_LINE`, returns `None`; `bTraceActors=true` and `holds_no_geometry() == false`
+    still refuse `NO_BOUNDS`; `ParityMode::Reference` refuses registration).
   - `crates/ow-combat/src/bleed_natives_tests.rs`: updated §7 item 10 for approved L14-R3 Option A (`Actor.SetLocation`
     succeeds and logs under `HeadlessNoGeometryTeleport` with no geometry and clear `Base`/`Attached`, and still
     refuses with `Base != None`, held geometry, or setting off).

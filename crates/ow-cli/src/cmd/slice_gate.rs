@@ -716,6 +716,9 @@ fn run_combat(cooked: &Path, grading: Grading, ran: &mut [Option<Ran>], map: Opt
                 // Hub ruling 2026-12-04-05 (lane IMPL-LINK14-BLEED-NATIVES): no-geometry teleport stand-in is limited
                 // to the mapless combat world (`NoLevel` holds no collision geometry; UNVERIFIED).
                 ow_combat::bleed_natives::enable_headless_no_geometry_teleport(&mut world.vm)?;
+                // Hub ruling L14-R5: mapless `NoLevel` world-geometry `Actor.Trace` (`bTraceActors=false`) returns a
+                // logged miss because `NoLevel` holds no level geometry or component bounds (Off only; UNVERIFIED).
+                ow_world::world::actor_trace::enable_no_level_world_geometry_trace_miss(&mut world.vm)?;
                 let bridge = combat::MissionBridge::new(&mut world)?;
                 (world, bridge)
             }

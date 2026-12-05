@@ -49,6 +49,12 @@
 //!    `NotRead`, naming the first unread rule: the terrain handling for a terrain actor, otherwise the owner filters
 //!    with a source actor ([`SOURCE_FILTERS`]). The rest of the hash admission (the note's third filter, past its
 //!    necessary condition above) is never reached, since no non-terrain owner gets past the unread source-aware filter.
+//!    **Hub ruling L14-R5 stand-in (UNVERIFIED, Off only):** when the opt-in [`NoLevelWorldGeometryTraceMiss`] service
+//!    is installed ([`enable_no_level_world_geometry_trace_miss`]), `bTraceActors` is `false`, and the collision
+//!    service reports `holds_no_geometry() == true` (mapless `NoLevel` world only), step 8 is skipped after preflight
+//!    and a `Sweep::Clear` level sweep, logging [`NO_LEVEL_WORLD_GEOM_TRACE_MISS_LINE`], zeroing `HitLocation` and
+//!    `HitNormal`, and returning `None`. `--map` worlds (`holds_no_geometry() == false`), `bTraceActors == true`, and
+//!    `ParityMode::Reference` remain unchanged.
 //!
 //! **Nothing is written, loaded or drawn** before the two `set_out` calls of a proven miss, which are the native's
 //! only writes. Every read is of a resident object through lookup-only names (`ObjectSpace::prop`, which never
@@ -99,6 +105,35 @@ pub const BAD_QUERY: &str = "Actor.Trace: a query with a non-finite endpoint or 
 pub const BAD_BOUNDS: &str = "Actor.Trace: a primitive's bounds that are not finite and ordered (they cannot prove a miss)";
 /// The one `ExtraTraceFlags` bit whose effect was read: the blocking bit.
 pub const EXTRA_BLOCKING: i64 = 8;
+/// The set-up line of [`enable_no_level_world_geometry_trace_miss`] (Hub ruling L14-R5; UNVERIFIED).
+pub const NO_LEVEL_WORLD_GEOM_TRACE_MISS_SETUP: &str = "harness input: Actor.Trace: mapless NoLevel world-geometry \
+    trace (bTraceActors=false) returns a logged miss (Hub ruling L14-R5; UNVERIFIED)";
+/// The per-call harness-input line when the L14-R5 stand-in answers a miss (UNVERIFIED).
+pub const NO_LEVEL_WORLD_GEOM_TRACE_MISS_LINE: &str = "harness input: Actor.Trace: NoLevel world-geometry trace miss \
+    (bTraceActors=false, holds_no_geometry=true; Hub ruling L14-R5; UNVERIFIED)";
+/// The registration key of [`NoLevelWorldGeometryTraceMiss`].
+pub const NO_LEVEL_WORLD_GEOM_TRACE_MISS_KEY: &str = "NoLevelWorldGeometryTraceMiss";
+
+/// Off-only harness setting (Hub ruling L14-R5; UNVERIFIED): when installed and the collision service holds no
+/// geometry (`SpawnCollision::holds_no_geometry()`), `Actor.Trace` with `bTraceActors == false` skips the actor bounds
+/// walk after preflight and level sweep clear, logs [`NO_LEVEL_WORLD_GEOM_TRACE_MISS_LINE`], zeroes `HitLocation` and
+/// `HitNormal`, and returns `None`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NoLevelWorldGeometryTraceMiss;
+
+/// Turns on the L14-R5 mapless `NoLevel` world-geometry trace miss stand-in for `vm`'s world (Off only; Reference or
+/// a second call returns `VmError::Registration`), logging [`NO_LEVEL_WORLD_GEOM_TRACE_MISS_SETUP`].
+pub fn enable_no_level_world_geometry_trace_miss(vm: &mut Vm) -> Result<(), VmError> {
+    if vm.parity != ow_core::ParityMode::Off {
+        return Err(VmError::Registration {
+            key: NO_LEVEL_WORLD_GEOM_TRACE_MISS_KEY.to_string(),
+            reason: "the NoLevel world-geometry trace stand-in is an Off harness setting; Reference keeps the refusal",
+        });
+    }
+    vm.add_service(NoLevelWorldGeometryTraceMiss)?;
+    vm.log.push(NO_LEVEL_WORLD_GEOM_TRACE_MISS_SETUP.to_string());
+    Ok(())
+}
 
 /// The parameters, by index.
 const HIT_LOCATION: usize = 0;
@@ -197,17 +232,30 @@ struct Query {
     start: [f32; 3],
     end: [f32; 3],
     extent: [f32; 3],
+    trace_actors: bool,
     flags: u32,
+}
+
+/// How [`answer`] proved a miss.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TraceOutcome {
+    /// Proved clear without a harness stand-in.
+    Clear,
+    /// Hub ruling L14-R5: `bTraceActors == false` on a mapless `NoLevel` world with [`NoLevelWorldGeometryTraceMiss`].
+    NoLevelWorldGeomMiss,
 }
 
 /// The native (module documentation).
 pub fn trace(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     let this = c.this.ok_or_else(|| script("called with no actor".to_string()))?;
     let (query, outs) = preflight(c, this)?;
-    answer(c.vm, this, &query)?;
+    let outcome = answer(c.vm, this, &query)?;
     let [location, normal] = outs;
     c.set_out(HIT_LOCATION, location)?;
     c.set_out(HIT_NORMAL, normal)?;
+    if outcome == TraceOutcome::NoLevelWorldGeomMiss {
+        c.vm.log.push(NO_LEVEL_WORLD_GEOM_TRACE_MISS_LINE.to_string());
+    }
     Ok(Value::Object(None))
 }
 
@@ -315,7 +363,7 @@ fn preflight(c: &NativeCall<'_>, this: ObjRef) -> Result<(Query, [Value; 2]), Vm
     // destination only).
     c.check_out(HIT_LOCATION, &location)?;
     c.check_out(HIT_NORMAL, &normal)?;
-    Ok((Query { start, end, extent, flags: trace_flags(trace_actors, extra) }, [location, normal]))
+    Ok((Query { start, end, extent, trace_actors, flags: trace_flags(trace_actors, extra) }, [location, normal]))
 }
 
 /// The box `extent` swept from `start` to `end`, as bounds.
@@ -328,8 +376,8 @@ fn swept(q: &Query) -> Bounds {
     b
 }
 
-/// Steps 7 and 8: Ok when the trace is a provable miss.
-fn answer(vm: &Vm, source: ObjRef, q: &Query) -> Result<(), VmError> {
+/// Steps 7 and 8: Ok when the trace is a provable miss (or the L14-R5 mapless stand-in).
+fn answer(vm: &Vm, source: ObjRef, q: &Query) -> Result<TraceOutcome, VmError> {
     let model = collision_model(vm)?.ok_or_else(|| NotYet::layer_absent(NO_COLLISION, COLLISION_LAYER, RECORD))?;
     let level = if q.extent == [0.0; 3] {
         model.point_sweep(q.start, q.end)?
@@ -342,7 +390,10 @@ fn answer(vm: &Vm, source: ObjRef, q: &Query) -> Result<(), VmError> {
         Sweep::Clear => {}
     }
     if q.flags & SWEEP_HASH_MASK == 0 {
-        return Ok(());
+        return Ok(TraceOutcome::Clear);
+    }
+    if !q.trace_actors && model.holds_no_geometry() && vm.service::<NoLevelWorldGeometryTraceMiss>().is_some() {
+        return Ok(TraceOutcome::NoLevelWorldGeomMiss);
     }
     let space = &vm.space;
     // No PrimitiveComponent in the table: no package part is a primitive, but a stand-in part is still uncertain
@@ -431,7 +482,7 @@ fn answer(vm: &Vm, source: ObjRef, q: &Query) -> Result<(), VmError> {
             return Err(NotYet::not_read(format!("Actor.Trace: {rule} (the live actor primitive {who}'s {what})"), RECORD).into());
         }
     }
-    Ok(())
+    Ok(TraceOutcome::Clear)
 }
 
 /// The bool `name` on `o` (NATIVE_ACTOR_TRACE.md section 5): its class must declare it as one bool (not an int, not a

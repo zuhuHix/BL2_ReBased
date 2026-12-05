@@ -930,14 +930,151 @@ fn with_no_primitive_class_the_trace_walk_still_refuses_a_stand_in_part() {
         let toy = Rc::new(Toy::default());
         toy.bounds.borrow_mut().insert(part, bounds);
         install_collision(&mut vm, toy).unwrap();
-        let q = Query { start: [0.0, 0.0, -100.0], end: [0.0, 0.0, -100.0], extent: [1.0; 3], flags: trace_flags(true, 0) };
+        let q = Query {
+            start: [0.0, 0.0, -100.0],
+            end: [0.0, 0.0, -100.0],
+            extent: [1.0; 3],
+            trace_actors: true,
+            flags: trace_flags(true, 0),
+        };
         let got = answer(&vm, source, &q);
         if refused {
             let Err(VmError::NotYet(n)) = got else { panic!("{got:?}") };
             assert_eq!((n.missing, n.record), (Missing::NotRead, RECORD));
             assert!(n.what.contains(crate::trace_filter::STAND_IN_PART), "{}", n.what);
         } else {
-            got.unwrap();
+            assert_eq!(got.unwrap(), TraceOutcome::Clear);
         }
     }
+}
+
+/// Hub ruling L14-R5: without `NoLevelWorldGeometryTraceMiss`, a `NoLevel` world with a live colliding actor still
+/// refuses `Actor.Trace(..., bTraceActors=false)` with `NO_BOUNDS`.
+#[test]
+fn l14_r5_disabled_no_level_still_refuses_no_bounds() {
+    let (mut x, _) = fx(None);
+    install_collision(&mut x.vm, Rc::new(crate::placement::NoLevel)).unwrap();
+    let player = x.live("WillowGame.WillowPlayerPawn", "ToyPlayer");
+    x.place(player);
+    x.obstacle("Engine.Actor", "ToyProp");
+    let args = vec![
+        x.vector([9.0; 3]),
+        x.vector([9.0; 3]),
+        x.vector([0.0, 0.0, -200.0]),
+        x.vector([0.0; 3]),
+        Value::Bool(false),
+        x.vector([12.0; 3]),
+    ];
+    x.refuses(player, args, layer(BOUNDS_LAYER), NO_BOUNDS);
+    assert!(x.vm.log.is_empty());
+}
+
+/// Hub ruling L14-R5: with `NoLevelWorldGeometryTraceMiss` enabled on a `NoLevel` world, `bTraceActors=false` returns
+/// a logged miss with zeroed `HitLocation` and `HitNormal`, while preflight refusals remain intact.
+#[test]
+fn l14_r5_enabled_no_level_world_geom_trace_returns_logged_miss() {
+    let (mut x, _) = fx(None);
+    install_collision(&mut x.vm, Rc::new(crate::placement::NoLevel)).unwrap();
+    enable_no_level_world_geometry_trace_miss(&mut x.vm).unwrap();
+    assert_eq!(x.vm.log, vec![NO_LEVEL_WORLD_GEOM_TRACE_MISS_SETUP.to_string()]);
+    let player = x.live("WillowGame.WillowPlayerPawn", "ToyPlayer");
+    x.place(player);
+    x.obstacle("Engine.Actor", "ToyProp");
+    // Preflight checks (e.g. negative extent) still run and refuse before the stand-in.
+    let bad_args = vec![
+        x.vector([9.0; 3]),
+        x.vector([9.0; 3]),
+        x.vector([0.0, 0.0, -200.0]),
+        x.vector([0.0; 3]),
+        Value::Bool(false),
+        x.vector([-1.0, 0.0, 0.0]),
+    ];
+    x.refuses(player, bad_args, not_read(), BAD_QUERY);
+    assert_eq!(x.vm.log.len(), 1);
+    // Valid world-geometry trace (`bTraceActors=false`) returns None, zeroes both outs, and logs the stand-in line.
+    let args = vec![
+        x.vector([9.0; 3]),
+        x.vector([9.0; 3]),
+        x.vector([0.0, 0.0, -200.0]),
+        x.vector([0.0; 3]),
+        Value::Bool(false),
+        x.vector([12.0; 3]),
+    ];
+    let (ret, loc, norm) = x.call(Some(player), args).unwrap();
+    assert_eq!(ret, Value::Object(None));
+    assert_eq!(loc, x.vector([0.0; 3]));
+    assert_eq!(norm, x.vector([0.0; 3]));
+    assert_eq!(
+        x.vm.log,
+        vec![NO_LEVEL_WORLD_GEOM_TRACE_MISS_SETUP.to_string(), NO_LEVEL_WORLD_GEOM_TRACE_MISS_LINE.to_string()]
+    );
+}
+
+/// Hub ruling L14-R5: even with `NoLevelWorldGeometryTraceMiss` enabled on `NoLevel`, `bTraceActors=true` still
+/// refuses with `NO_BOUNDS`.
+#[test]
+fn l14_r5_enabled_no_level_with_trace_actors_true_still_refuses_no_bounds() {
+    let (mut x, _) = fx(None);
+    install_collision(&mut x.vm, Rc::new(crate::placement::NoLevel)).unwrap();
+    enable_no_level_world_geometry_trace_miss(&mut x.vm).unwrap();
+    let player = x.live("WillowGame.WillowPlayerPawn", "ToyPlayer");
+    x.place(player);
+    x.obstacle("Engine.Actor", "ToyProp");
+    let args = vec![
+        x.vector([9.0; 3]),
+        x.vector([9.0; 3]),
+        x.vector([0.0, 0.0, -200.0]),
+        x.vector([0.0; 3]),
+        Value::Bool(true),
+        x.vector([12.0; 3]),
+    ];
+    x.refuses(player, args, layer(BOUNDS_LAYER), NO_BOUNDS);
+    assert_eq!(x.vm.log, vec![NO_LEVEL_WORLD_GEOM_TRACE_MISS_SETUP.to_string()]);
+}
+
+/// Hub ruling L14-R5: on any collision service where `holds_no_geometry() == false` (such as `--map`),
+/// `bTraceActors=false` still refuses with `NO_BOUNDS` even if `NoLevelWorldGeometryTraceMiss` is enabled.
+#[test]
+fn l14_r5_enabled_with_geometry_bearing_service_still_refuses_no_bounds() {
+    let (mut x, _) = fx(Some(Toy::default()));
+    enable_no_level_world_geometry_trace_miss(&mut x.vm).unwrap();
+    let player = x.live("WillowGame.WillowPlayerPawn", "ToyPlayer");
+    x.place(player);
+    x.obstacle("Engine.Actor", "ToyProp");
+    let args = vec![
+        x.vector([9.0; 3]),
+        x.vector([9.0; 3]),
+        x.vector([0.0, 0.0, -200.0]),
+        x.vector([0.0; 3]),
+        Value::Bool(false),
+        x.vector([12.0; 3]),
+    ];
+    x.refuses(player, args, layer(BOUNDS_LAYER), NO_BOUNDS);
+    assert_eq!(x.vm.log, vec![NO_LEVEL_WORLD_GEOM_TRACE_MISS_SETUP.to_string()]);
+}
+
+/// Hub ruling L14-R5: `enable_no_level_world_geometry_trace_miss` refuses `ParityMode::Reference` and duplicate
+/// registration in `ParityMode::Off`.
+#[test]
+fn l14_r5_enable_refuses_reference_and_duplicate() {
+    let mut ref_vm = Vm::new(
+        ObjectSpace::new(),
+        DefStore::new_empty(),
+        Rc::new(AttributeSystem::new_empty()),
+        ParityMode::Reference,
+    );
+    match enable_no_level_world_geometry_trace_miss(&mut ref_vm) {
+        Err(VmError::Registration { key, .. }) => assert_eq!(key, NO_LEVEL_WORLD_GEOM_TRACE_MISS_KEY),
+        other => panic!("expected Registration error in Reference, got {other:?}"),
+    }
+    assert!(ref_vm.log.is_empty());
+
+    let mut off_vm = Vm::new(
+        ObjectSpace::new(),
+        DefStore::new_empty(),
+        Rc::new(AttributeSystem::new_empty()),
+        ParityMode::Off,
+    );
+    enable_no_level_world_geometry_trace_miss(&mut off_vm).unwrap();
+    assert!(matches!(enable_no_level_world_geometry_trace_miss(&mut off_vm), Err(VmError::Registration { .. })));
 }
