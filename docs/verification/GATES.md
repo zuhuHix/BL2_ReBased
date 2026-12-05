@@ -60,6 +60,17 @@ A lane adds its row directly under the next line, above the newest row, in the f
 
 Update this file in the commit that changes a number. Paste real output in reports; do not copy these numbers.
 
+**ANALYST-COMBAT-TIMERS-AND-RECENT-DAMAGE-GAPS (2026-12-05, pc-hummer, docs only, on
+docs/native-combat-timers-and-recent-damage-gaps from main 67c36a1af):** AI-assisted (Antigravity). Decision
+`2026-12-05-111` and verification record `docs/verification/NATIVE_COMBAT_TIMERS_AND_RECENT_DAMAGE_GAPS.md` audit and
+close all 14 remaining literal `NotYet.not_read(...)` stops across three files on `67c36a1af`:
+`crates/ow-combat/src/protection_timer.rs` (`L133`, `L144`, `L156`, `L201`, `L279`),
+`crates/ow-combat/src/recent_damage.rs` (`L254`, `L301`, `L306`, `L309`, `L314`), and
+`crates/ow-world/src/timers.rs` (`L212`, `L224`, `L258`, `L265`), plus 3 `NATIVE_INDEX.md` rows and cross-links in
+`NATIVE_DOWN_TIMERS.md`, `NATIVE_RECENT_DAMAGE_AND_LINK14_BLEED.md`, and `NATIVE_ENGINE_CORE.md`. Every binary-derived
+rule is `UNVERIFIED` in the running game (no bl-sdk session). No Rust code edited; docs gates (`decisions_index`,
+`leak_gate`, `git diff --check`, LF/BOM/7-pipe/hygiene, `merge-tree`) checked on `HEAD`.
+
 **ANALYST-AI-FACTORY-RETURN-AIDEF (2026-12-05, pc-hummer, docs only, on docs/native-ai-factory-return-aidef from main
 36afe723):** AI-assisted (Antigravity). Addendum in NATIVE_AI_CLEAR_STATE.md section 1.6 records the analysis for the
 pre-landing integration blocker observed when combining `#906` (`ClearState` `NodeList` guard) with an earlier revision
