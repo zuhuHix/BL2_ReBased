@@ -6,7 +6,7 @@ dependency, and no bounds check changed.
 - **Why:** Slice link 14 (`bleed_out_respawn`, `bleed:50`) is the final link of the 14-link vertical slice. After
   `#827` (`NATIVE_RECENT_DAMAGE_AND_LINK14_BLEED.md`) and sibling analyst PRs `#851` and `#879`, the full UnrealScript
   bleed-out -> death animation -> ragdoll -> death camera -> New-U respawn -> respawn dialog call chain still reached
-  18 unread, partial, or unported natives (`Skill.GetSkillState`, `Skill.IsSkillForInstigator`,
+  19 unread, partial, or unported native functions (`Skill.GetSkillState`, `Skill.IsSkillForInstigator`,
   `Object.NotEqual_InterfaceInterface`, `WillowPlayerController.GetInjuredDefinition`, `WillowHUD.GetHUDMovie`,
   `WillowHUD.StartFade`, `Pawn.SetAnchor`, `WillowGlobals.GetVehicleLifetimeManager`,
   `VehicleLifetimeManager.NotifySetCinematicMode`, `WorldInfo.GetStreamingPersistentMapName`,
@@ -37,11 +37,13 @@ dependency, and no bounds check changed.
     `Engine.LevelStreamingPersistent` entry's `LoadedLevel`, else the world's `PersistentLevel`, returning its
     outermost package name.
   - **Physics, skeleton, and trace:** `WillowPlayerPawn`'s `Actor.Trace` source virtual is the same shared return-null
-    stub as `WillowAIPawn` (with no native subclasses), so `WillowPlayerPawn` traces as itself (`T3` closed);
-    `SkeletalMeshComponent.GetBoneLocation` returns `(0, 0, 0)` on `None` bone/mesh, unknown bone, or empty
-    `SpaceBases` and transforms component- or world-space bone translations otherwise;
-    `PrimitiveComponent.SetRBCollidesWithChannel` toggles the channel flag in `RBCollideWithChannels` and calls the
-    rigid-body filter sync virtual (no-op without a live physics body).
+    stub as `WillowAIPawn` (with no native subclasses), so `WillowPlayerPawn` traces as itself (`T3` analysis closed;
+    runtime refusal remains on `origin/main` awaiting implementation); `SkeletalMeshComponent.GetBoneLocation` returns
+    `(0, 0, 0)` on `None` bone/mesh or unknown bone, falls back to the identity component-space matrix on empty
+    `SpaceBases` (which still passes through `LocalToWorld` for `Space == 0`), and transforms component- or world-space
+    bone translations otherwise; `PrimitiveComponent.SetRBCollidesWithChannel` toggles the channel flag in
+    `RBCollideWithChannels` and calls the rigid-body filter sync virtual (no-op without a live physics body;
+    `LayerAbsent` when a live rigid body is present).
   - **Presentation, audio, particles, and coordinated effects:** `MaterialInterface.GetMaterial` walks
     `MaterialInstance.Parent` with `ReentrantFlag` cycle protection to `Engine.Material` or `Engine.DefaultMaterial`;
     `ParticleSystemComponent.DeactivateSystem` sets `bSuppressSpawning`, `bWasDeactivated`, clears
@@ -58,13 +60,21 @@ dependency, and no bounds check changed.
     even when `HeadlessNoGeometryTeleport` is enabled and no collision geometry is held.
 - **Hub rulings (approved 2026-12-05, extending `2026-12-04-05`; Off only, `Reference` unchanged, UNVERIFIED):**
   - **L14-R1 (approved):** under `HeadlessPresentation`, allow `SkeletalMeshComponent.GetBoneLocation` with non-`None`
-    `SkeletalMesh` and empty `SpaceBases` to return `(0, 0, 0)` with a `harness input:` log line (`LayerAbsent` when
-    off).
+    `SkeletalMesh` and an unpopulated pose (`SpaceBases` empty and no populated parent pose) to return `(0, 0, 0)` as a
+    headless host result with a `harness input:` log line (`LayerAbsent` when off or on a populated pose until the
+    bone-transform layer is wired).
   - **L14-R2 (approved):** extend `HeadlessPresentation` (`2026-12-04-05`) to `ParticleSystemComponent.DeactivateSystem`,
-    `Emitter.SetTemplate` (non-`None` component), `EmitterPool.SpawnEmitter` (non-`None` template),
-    `WorldSoundManager.StaticPlayWorldAkEvent` (non-`None` cue), and `WillowEffectCoordinator.PushEffect` / `PopEffect`
-    (non-`None` target and definition), preserving all reflected property writes and returning `NotPorted` before any
-    write when off.
-  - **L14-R3 (approved, Option A):** extend `HeadlessNoGeometryTeleport` (`2026-12-04-05`) to `Actor.SetLocation` when no collision geometry
-    is held (`Base == None`, `Attached` empty), committing `Location` and `bJustTeleported` with a `harness input:` log
-    line (keeping refusals whenever collision geometry is held or the setting is off).
+    `Emitter.SetTemplate` (non-`None` component, including its conditional `TickGroup = TG_PostUpdateWork` write when
+    `bPostUpdateTickGroup` is true; the `None`-component path still writes `bDestroyOnSystemFinish` cleanly without a
+    stand-in), `EmitterPool.SpawnEmitter` (non-`None` template), `WorldSoundManager.StaticPlayWorldAkEvent` (non-`None`
+    cue), and `WillowEffectCoordinator.PushEffect` / `PopEffect` (non-`None`, non-proxy target and non-`None`
+    definition; `PushEffect` clamps non-finite inputs, `EffectDuration <= 0.0`, or `StartingPercent >= 1.0` to `0.0`
+    and otherwise returns `EffectDuration * (1.0 - StartingPercent)` without requiring `Target` residency; `PopEffect`
+    keeps its unconditional `false` return when `Processes` has no matching entry for `Target` even with
+    `HeadlessPresentation` off), preserving all reflected property writes and returning `NotPorted` before any write on
+    active presentation branches when off.
+  - **L14-R3 (approved, Option A):** narrow `HeadlessNoGeometryTeleport` (`2026-12-04-05`) for `Actor.SetLocation`
+    strictly to the collision refusals when no collision geometry is held (`Base == None`, `Attached` empty), preserving
+    non-colliding moves, the static/immovable actor guard, and `Base`/`Attached` refusals, preflighting both
+    `bJustTeleported` and `Location` before logging a `harness input:` line or mutating either field, and keeping
+    collision refusals whenever collision geometry is held or the setting is off.
