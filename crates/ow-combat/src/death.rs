@@ -558,7 +558,6 @@ pub fn evaluate_compound_expression_off(
     context: Option<ObjRef>,
 ) -> Result<bool, VmError> {
     const WHAT: &str = COMPOUND_EVALUATE_PATH;
-    loaded(vm, evaluator)?;
     compound_resident(vm, evaluator, WHAT)?;
     let expr1 = compound_scalar_obj(vm, evaluator, "Expression1", WHAT)?;
     let expr2 = compound_scalar_obj(vm, evaluator, "Expression2", WHAT)?;
@@ -610,35 +609,29 @@ pub fn evaluate_compound_expression_off(
         let Some(c_obj) = child else {
             return Ok(true);
         };
-        loaded(vm, c_obj)?;
         compound_resident(vm, c_obj, WHAT)?;
         let (c_class, c_state) = {
             let entry = vm.space.heap.get(c_obj)?;
             (entry.class, entry.state)
         };
-        let f = match vm.find_method(c_class, "Evaluate", c_state)? {
-            Some(f) => f,
+        let f = match vm.find_loaded_method(c_class, "Evaluate", c_state) {
+            Some(Some(f)) => f,
+            Some(None) => {
+                return Err(NotYet::not_read(
+                    format!("{WHAT}: {} declares no Evaluate", class_name(vm, c_obj)),
+                    RECORD_COMPOUND_OFF,
+                )
+                .into());
+            }
             None => {
-                // Fallback for hand-declared native functions on synthetic classes (no package code).
-                let mut cursor = Some(c_class);
-                let mut found = None;
-                let mut steps = 0usize;
-                while let Some(cid) = cursor.filter(|_| steps < 64) {
-                    steps += 1;
-                    let layout = vm.space.classes.layout(cid);
-                    let path = format!("{}.Evaluate", layout.path().as_str());
-                    cursor = layout.super_class();
-                    if let Ok(f) = vm.find_function(&path) {
-                        found = Some(f);
-                        break;
-                    }
-                }
-                found.ok_or_else(|| {
-                    NotYet::not_read(
-                        format!("{WHAT}: {} declares no Evaluate", class_name(vm, c_obj)),
-                        RECORD_COMPOUND_OFF,
-                    )
-                })?
+                return Err(NotYet::not_read(
+                    format!(
+                        "{WHAT}: {}.Evaluate code is not loaded (a load is a write)",
+                        class_name(vm, c_obj)
+                    ),
+                    RECORD_COMPOUND_OFF,
+                )
+                .into());
             }
         };
         match vm.call(f, Some(c_obj), vec![Value::Object(context)])?.ret {

@@ -32,15 +32,15 @@ use ow_attr::resolve_native::ResolveError;
 use ow_attr::stack::{CombineForm, ModifierType};
 use ow_combat::hit::bind_fn;
 use ow_core::{NotYet, ParityMode};
-use ow_object::ids::{NameId, ObjRef, PropAddr, PropId, StructId};
+use ow_object::ids::{ClassId, FuncId, NameId, ObjRef, PropAddr, PropId, StructId};
 use ow_object::layout::{PropKind, PropertyDecl};
 use ow_object::value::Value;
-use ow_vm::api::{NativeCall, Vm};
+use ow_vm::api::{CallResult, NativeCall, ScriptBody, Vm};
 use ow_vm::error::VmError;
 
 pub use ow_combat::bleed_natives::{HeadlessPresentation, enable_headless_presentation};
 
-use super::{call_bool, method_of, script_error, this};
+use super::{script_error, this};
 use crate::skills::{
     Bonus, DurationType, EffectTarget, SkillEffect, SkillState, SkillType, enum_value_name, is_a,
     modifier_type_from_name, modifier_value, passes_min_grade_test, update_grade,
@@ -64,6 +64,15 @@ pub const WPC_CLIENT_CONSOLE_COMMAND: &str = "WillowGame.WillowPlayerController.
 pub const MANAGER_REFRESH_FOR_INSTIGATOR: &str = "WillowGame.SkillEffectManager.RefreshSkillsForInstigator";
 pub const MANAGER_REFRESH_AFFECTING_INSTIGATOR: &str = "WillowGame.SkillEffectManager.RefreshSkillsAffectingInstigator";
 pub const MANAGER_DEFER_ACTIVATE_SKILL: &str = "WillowGame.SkillEffectManager.DeferActivateSkill";
+pub const SKILL_ACTIVATE: &str = "WillowGame.Skill.Activate";
+pub const SKILL_DEACTIVATE: &str = "WillowGame.Skill.Deactivate";
+
+const BK_CLASS: &str = "GearboxFramework.BehaviorKernel";
+const BK_REGISTER: &str = "RegisterBehaviorConsumer";
+const BK_INIT_PROVIDER: &str = "IntializeBehaviorProviderForConsumer";
+const BK_BEGIN_NONDET: &str = "BeginNondeterministicProviderRegistration";
+const BK_UNREGISTER: &str = "ForceUnregisterBehaviorConsumer";
+const ON_SKILL_STATE_CHANGED_DELEGATE: &str = "__OnSkillStateChanged__Delegate";
 
 /// Class path of the skill-attribute shortcut context resolver (`NATIVE_SKILL_EFFECTS_AND_CONSTRAINTS.md` §2.2).
 pub const SKILL_CONTEXT_RESOLVER_CLASS: &str = "WillowGame.SkillAttributeContextResolver";
@@ -105,35 +114,19 @@ pub const SKILL_EVENT_DEACTIVATED: u8 = 1;
 pub const SKILL_EVENT_PAUSED: u8 = 2;
 pub const SKILL_EVENT_RESUMED: u8 = 3;
 
-/// One deferred activation entry recorded by `SkillEffectManager.DeferActivateSkill` when `bAllowSkillActivation` is false.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DeferredActivation {
-    pub manager: ObjRef,
-    pub instigator: Option<ObjRef>,
-    pub definition: Option<ObjRef>,
-    pub additional_target: Option<ObjRef>,
-    pub grade: i32,
-}
+/// Canonical struct path of `SkillEffectManager.DeferredSkillActivationList`'s element
+/// (`ow_combat::skill_event::DEFERRED_ACTIVATION_STRUCT`).
+pub const DEFERRED_ACTIVATION_STRUCT: &str = ow_combat::skill_event::DEFERRED_ACTIVATION_STRUCT;
 
-/// Off-only VM service holding `SkillEffectManager` native re-entry guards (fitted bit, UNVERIFIED) and deferred
-/// activations queued by `DeferActivateSkill`.
+/// Off-only VM service holding `SkillEffectManager` native re-entry guards (fitted bit, UNVERIFIED).
 #[derive(Debug, Default)]
 pub struct SkillManagerState {
     refreshing: BTreeSet<ObjRef>,
-    deferred: Vec<DeferredActivation>,
 }
 
 impl SkillManagerState {
-    pub fn deferred(&self) -> &[DeferredActivation] {
-        &self.deferred
-    }
-
     pub fn is_refreshing(&self, manager: ObjRef) -> bool {
         self.refreshing.contains(&manager)
-    }
-
-    pub fn clear_deferred(&mut self) {
-        self.deferred.clear();
     }
 }
 
@@ -170,7 +163,7 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
     if vm.parity != ParityMode::Off {
         return Ok(());
     }
-    bind_fn(vm, COMPOUND_EVALUATE, ow_combat::death::compound_evaluate_off)?;
+    // `GearboxFramework.CompoundExpressionEvaluator.Evaluate` has one single owner (`ow-combat::death`).
     bind_fn(vm, SKILL_ADD_EFFECT, add_skill_effect_native)?;
     bind_fn(vm, SKILL_ADJUST_MODIFIERS, adjust_modifiers_native)?;
     bind_fn(vm, SKILL_FORCE_REFRESH, force_refresh_native)?;
@@ -184,6 +177,20 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
     bind_fn(vm, MANAGER_REFRESH_FOR_INSTIGATOR, manager_refresh_for_instigator_native)?;
     bind_fn(vm, MANAGER_REFRESH_AFFECTING_INSTIGATOR, manager_refresh_affecting_instigator_native)?;
     bind_fn(vm, MANAGER_DEFER_ACTIVATE_SKILL, defer_activate_skill_native)?;
+    // Keep the UnrealScript `Skill.Activate` / `Skill.Deactivate` lifecycle authoritative (preserving
+    // `OnSkillStateChanged` delegate invocation and `BehaviorKernel` consumer registration/teardown), while wiring
+    // write-free Off preflight (headless presentation stand-in gating + strict BehaviorProviderDefinition gating)
+    // around those script entry points.
+    if let Ok(f) = vm.find_function(SKILL_ACTIVATE)
+        && vm.function(f).is_some_and(|d| !d.is_native())
+    {
+        vm.wrap_script(SKILL_ACTIVATE, Rc::new(wrap_skill_activate))?;
+    }
+    if let Ok(f) = vm.find_function(SKILL_DEACTIVATE)
+        && vm.function(f).is_some_and(|d| !d.is_native())
+    {
+        vm.wrap_script(SKILL_DEACTIVATE, Rc::new(wrap_skill_deactivate))?;
+    }
     Ok(())
 }
 
@@ -235,30 +242,32 @@ fn with_partial_writes<T>(vm: &mut Vm, f: impl FnOnce(&mut Vm) -> Result<T, VmEr
     f(vm).map_err(|e| after_counted_writes(vm, before, e))
 }
 
-/// Strictly load-free method lookup: refuses `NotRead` if `o`'s class has unloaded package code,
-/// falling back to `method_of` only when the class's package code is already loaded or absent.
-fn loaded_method_of(vm: &mut Vm, o: ObjRef, name: &str, what: &str) -> Result<Option<ow_object::ids::FuncId>, VmError> {
+/// Strictly load-free, state-aware method lookup: refuses `NotRead` if any class in `o`'s chain has unloaded
+/// package code, and returns the exact `Option<FuncId>` from `Vm::find_loaded_method` without repeating lookup.
+fn loaded_method_of(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<Option<ow_object::ids::FuncId>, VmError> {
     let entry = vm.space.heap.get(o)?;
-    if vm.find_loaded_method(entry.class, name, entry.state).is_none() {
-        return Err(NotYet::not_read(
+    match vm.find_loaded_method(entry.class, name, entry.state) {
+        Some(opt) => Ok(opt),
+        None => Err(NotYet::not_read(
             format!("{what}: {}.{name} code is not loaded (a load is a write)", ow_attr::eval::class_path(&vm.space, o)),
             RECORD,
         )
-        .into());
+        .into()),
     }
-    method_of(vm, o, name)
 }
 
 fn call_bool_loaded(vm: &mut Vm, o: ObjRef, name: &str, args: Vec<Value>, what: &str) -> Result<bool, VmError> {
-    let entry = vm.space.heap.get(o)?;
-    if vm.find_loaded_method(entry.class, name, entry.state).is_none() {
+    let Some(f) = loaded_method_of(vm, o, name, what)? else {
         return Err(NotYet::not_read(
-            format!("{what}: {}.{name} code is not loaded (a load is a write)", ow_attr::eval::class_path(&vm.space, o)),
+            format!("{what}: {} declares no {name}", ow_attr::eval::class_path(&vm.space, o)),
             RECORD,
         )
         .into());
+    };
+    match vm.call(f, Some(o), args)?.ret {
+        Value::Bool(b) => Ok(b),
+        other => Err(script_error(what, format!("{name} returned {}, not a bool", other.kind_name()))),
     }
-    call_bool(vm, o, name, args)
 }
 
 fn prop_scalar<'a>(vm: &'a Vm, o: ObjRef, name: &str, what: &str) -> Result<(PropId, &'a PropertyDecl), VmError> {
@@ -329,9 +338,16 @@ fn read_opt_bool(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<Option<(P
     }
 }
 
+fn class_is_a(space: &ow_object::heap::ObjectSpace, class: ClassId, ancestor_path: &str) -> bool {
+    let Some(target) = space.classes.by_path(ancestor_path) else {
+        return false;
+    };
+    space.classes.is_child_of(class, target)
+}
+
 fn read_byte(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<(PropId, u8), VmError> {
     let (p, decl) = prop_scalar(vm, o, name, what)?;
-    if !matches!(decl.kind, PropKind::Byte { .. } | PropKind::ByteAttribute { .. }) {
+    if !matches!(decl.kind, PropKind::Byte { .. }) {
         return Err(script_error(what, format!("{name} is not declared as a byte")));
     }
     match vm.space.read(o, PropAddr::scalar(p))? {
@@ -340,10 +356,10 @@ fn read_byte(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<(PropId, u8),
     }
 }
 
-fn read_int(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<(PropId, i32), VmError> {
+fn read_int_attr(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<(PropId, i32), VmError> {
     let (p, decl) = prop_scalar(vm, o, name, what)?;
-    if !matches!(decl.kind, PropKind::Int | PropKind::IntAttribute) {
-        return Err(script_error(what, format!("{name} is not declared as an int")));
+    if !matches!(decl.kind, PropKind::IntAttribute) {
+        return Err(script_error(what, format!("{name} is not declared as an int attribute")));
     }
     match vm.space.read(o, PropAddr::scalar(p))? {
         Value::Int(i) => Ok((p, *i)),
@@ -351,13 +367,39 @@ fn read_int(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<(PropId, i32),
     }
 }
 
-fn read_float_finite(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<(PropId, f32), VmError> {
+fn read_plain_float_finite(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<(PropId, f32), VmError> {
     let (p, decl) = prop_scalar(vm, o, name, what)?;
-    if !matches!(decl.kind, PropKind::Float | PropKind::FloatAttribute) {
+    if !matches!(decl.kind, PropKind::Float) {
         return Err(script_error(what, format!("{name} is not declared as a float")));
     }
     match vm.space.read(o, PropAddr::scalar(p))? {
         Value::Float(x) if x.is_finite() => Ok((p, *x)),
+        Value::Float(x) => Err(script_error(what, format!("{name} is not finite ({x})"))),
+        other => Err(script_error(what, format!("{name} holds {}, not a float", other.kind_name()))),
+    }
+}
+
+fn read_float_attr_finite(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<(PropId, f32), VmError> {
+    let (p, decl) = prop_scalar(vm, o, name, what)?;
+    if !matches!(decl.kind, PropKind::FloatAttribute) {
+        return Err(script_error(what, format!("{name} is not declared as a float attribute")));
+    }
+    match vm.space.read(o, PropAddr::scalar(p))? {
+        Value::Float(x) if x.is_finite() => Ok((p, *x)),
+        Value::Float(x) => Err(script_error(what, format!("{name} is not finite ({x})"))),
+        other => Err(script_error(what, format!("{name} holds {}, not a float", other.kind_name()))),
+    }
+}
+
+fn read_opt_float_attr_finite(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<Option<(PropId, f32)>, VmError> {
+    let Some((p, decl)) = opt_prop_scalar(vm, o, name, what)? else {
+        return Ok(None);
+    };
+    if !matches!(decl.kind, PropKind::FloatAttribute) {
+        return Err(script_error(what, format!("{name} is not declared as a float attribute")));
+    }
+    match vm.space.read(o, PropAddr::scalar(p))? {
+        Value::Float(x) if x.is_finite() => Ok(Some((p, *x))),
         Value::Float(x) => Err(script_error(what, format!("{name} is not finite ({x})"))),
         other => Err(script_error(what, format!("{name} holds {}, not a float", other.kind_name()))),
     }
@@ -440,30 +482,249 @@ fn read_obj_array(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<(PropId,
     Ok((p, out))
 }
 
-fn read_opt_str_array(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<Vec<String>, VmError> {
+/// Reads `SkillActivationActions` or `SkillDeactivationActions` commands: accepts both the cooked `WillowGame.upk`
+/// `array<SkillActionData>` shape (extracting each struct's `ClientConsoleCommand` string) and simplified
+/// `array<string>` test fixtures.
+fn read_opt_skill_action_commands(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<Vec<String>, VmError> {
     let Some((p, decl)) = opt_prop_scalar(vm, o, name, what)? else {
         return Ok(Vec::new());
     };
-    if !matches!(&decl.kind, PropKind::Array(inner) if matches!(**inner, PropKind::Str)) {
-        return Err(script_error(what, format!("{name} is not declared as an array of strings")));
-    }
+    let PropKind::Array(inner) = &decl.kind else {
+        return Err(script_error(what, format!("{name} is not declared as an array")));
+    };
     let val = vm.space.read(o, PropAddr::scalar(p))?;
     let elems = val
         .elements()
         .ok_or_else(|| script_error(what, format!("{name} holds {}, not an array", val.kind_name())))?;
-    let mut out = Vec::with_capacity(elems.len());
-    for e in elems {
-        match e {
-            Value::Str(s) => out.push(s.to_string()),
-            other => {
-                return Err(script_error(
-                    what,
-                    format!("{name} element holds {}, not a string", other.kind_name()),
-                ));
+    match inner.as_ref() {
+        PropKind::Str => {
+            let mut out = Vec::with_capacity(elems.len());
+            for e in elems {
+                match e {
+                    Value::Str(s) => out.push(s.to_string()),
+                    other => {
+                        return Err(script_error(
+                            what,
+                            format!("{name} element holds {}, not a string", other.kind_name()),
+                        ));
+                    }
+                }
             }
+            Ok(out)
+        }
+        PropKind::Struct(_) => {
+            let mut out = Vec::with_capacity(elems.len());
+            for e in elems {
+                let (_, cmd_decl, cmd_val) = struct_field_decl(vm, e, "ClientConsoleCommand", what)?;
+                if !matches!(cmd_decl.kind, PropKind::Str) {
+                    return Err(script_error(
+                        what,
+                        format!("{name}.ClientConsoleCommand is not declared as a string"),
+                    ));
+                }
+                match cmd_val {
+                    Value::Str(s) => out.push(s.to_string()),
+                    other => {
+                        return Err(script_error(
+                            what,
+                            format!("{name}.ClientConsoleCommand holds {}, not a string", other.kind_name()),
+                        ));
+                    }
+                }
+            }
+            Ok(out)
+        }
+        _ => Err(script_error(
+            what,
+            format!("{name} must be an array of SkillActionData structs or strings"),
+        )),
+    }
+}
+
+/// Strictly load-free, unaudited check for a bound `BehaviorKernel` native method.
+fn behavior_kernel_fn_bound_load_free(vm: &Vm, method_name: &str) -> Option<FuncId> {
+    let bk_class = vm.space.classes.by_path(BK_CLASS)?;
+    let Some(Some(f)) = vm.find_loaded_method(bk_class, method_name, None) else {
+        return None;
+    };
+    vm.is_bound_unaudited(f).then_some(f)
+}
+
+/// Strictly load-free lookup of a bound `Skill.__OnSkillStateChanged__Delegate` target `(receiver, FuncId)`.
+fn resolve_state_change_delegate_load_free(
+    vm: &Vm,
+    skill: ObjRef,
+    what: &str,
+) -> Result<Option<(ObjRef, FuncId)>, VmError> {
+    let Some((p, decl)) = opt_prop_scalar(vm, skill, ON_SKILL_STATE_CHANGED_DELEGATE, what)? else {
+        return Ok(None);
+    };
+    if !matches!(decl.kind, PropKind::Delegate) {
+        return Err(script_error(
+            what,
+            format!("{ON_SKILL_STATE_CHANGED_DELEGATE} is not declared as a delegate"),
+        ));
+    }
+    match vm.space.read(skill, PropAddr::scalar(p))? {
+        Value::Delegate(Some(d)) => {
+            let Some(target) = d.object else {
+                return Ok(None);
+            };
+            let fname = vm.space.names.text(d.function).into_owned();
+            if fname.is_empty() || fname.eq_ignore_ascii_case("None") {
+                return Ok(None);
+            }
+            ensure_resident(vm, target, what)?;
+            let Some(f) = loaded_method_of(vm, target, &fname, what)? else {
+                return Err(NotYet::not_read(
+                    format!("{what}: OnSkillStateChanged delegate target declares no {fname}"),
+                    RECORD,
+                )
+                .into());
+            };
+            Ok(Some((target, f)))
+        }
+        Value::Delegate(None) | Value::None => Ok(None),
+        other => Err(script_error(
+            what,
+            format!("{ON_SKILL_STATE_CHANGED_DELEGATE} holds {}, not a delegate", other.kind_name()),
+        )),
+    }
+}
+
+/// Write-free, load-free Off preflight for `WillowGame.Skill.Activate` script entry point (wired via `wrap_script`).
+fn preflight_skill_activate_script(vm: &Vm, skill: ObjRef, what: &str) -> Result<(), VmError> {
+    ensure_resident(vm, skill, what)?;
+    let (_, def_opt) = read_obj(vm, skill, "Definition", what)?;
+    let Some(def) = def_opt else {
+        return Ok(());
+    };
+    ensure_resident(vm, def, what)?;
+    let (_, inst_opt) = read_obj(vm, skill, "SkillInstigator", what)?;
+    let is_wpc = match inst_opt {
+        Some(inst) => {
+            ensure_resident(vm, inst, what)?;
+            class_is_a(&vm.space, vm.space.heap.get(inst)?.class, "WillowGame.WillowPlayerController")
+        }
+        None => false,
+    };
+
+    // Strict BehaviorProviderDefinition gating when BehaviorKernel is absent (hub ruling 2026-12-04-24).
+    let bpd = read_opt_obj(vm, def, "BehaviorProviderDefinition", what)?.and_then(|(_, o)| o);
+    if let Some(bpd_obj) = bpd {
+        ensure_resident(vm, bpd_obj, what)?;
+        if behavior_kernel_fn_bound_load_free(vm, BK_INIT_PROVIDER).is_none() {
+            return Err(NotYet::layer_absent(
+                "Skill.Activate: BehaviorKernel.IntializeBehaviorProviderForConsumer for BehaviorProviderDefinition",
+                "BehaviorKernel",
+                RECORD,
+            )
+            .into());
         }
     }
-    Ok(out)
+
+    // Headless presentation preflight BEFORE script mutates SkillState, ActivatedTime, or modifiers.
+    let activation_actions = read_opt_skill_action_commands(vm, def, "SkillActivationActions", what)?;
+    if is_wpc && !activation_actions.is_empty() && !headless_presentation(vm) {
+        return Err(NotYet::not_ported(
+            "Skill.Activate: PlayerController.ClientConsoleCommand for SkillActivationActions (enable HeadlessPresentation in Off)",
+            RECORD,
+        )
+        .into());
+    }
+    let vision_effect = read_opt_obj(vm, def, "SkillVisionModeCoordinatedEffect", what)?.and_then(|(_, o)| o);
+    if vision_effect.is_some() && !headless_presentation(vm) {
+        return Err(NotYet::not_ported(
+            "Skill.Activate: Skill.AddVisionModeForPawns for SkillVisionModeCoordinatedEffect (enable HeadlessPresentation in Off)",
+            RECORD,
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// Write-free, load-free Off preflight for `WillowGame.Skill.Deactivate` (shared by `wrap_script`, `Refresh`, and
+/// `skill_deactivate_inner`).
+fn preflight_skill_deactivate_checks(vm: &mut Vm, skill: ObjRef, what: &str) -> Result<(), VmError> {
+    ensure_resident(vm, skill, what)?;
+    if read_skill_state(vm, skill, what)? == SkillState::Deactivated {
+        return Ok(());
+    }
+    let (state_prop, _) = read_byte(vm, skill, "SkillState", what)?;
+    let (_, def_opt) = read_obj(vm, skill, "Definition", what)?;
+    let (_, inst_opt) = read_obj(vm, skill, "SkillInstigator", what)?;
+    let (effects_prop, _, _) = read_struct_array(vm, skill, "SkillEffects", what)?;
+
+    let is_wpc = match inst_opt {
+        Some(inst) => {
+            ensure_resident(vm, inst, what)?;
+            class_is_a(&vm.space, vm.space.heap.get(inst)?.class, "WillowGame.WillowPlayerController")
+        }
+        None => false,
+    };
+
+    let (deactivation_actions, archetype, vision_effect) = match def_opt {
+        Some(def) => {
+            ensure_resident(vm, def, what)?;
+            (
+                read_opt_skill_action_commands(vm, def, "SkillDeactivationActions", what)?,
+                read_opt_obj(vm, def, "ActionSkillArchetype", what)?.and_then(|(_, o)| o),
+                read_opt_obj(vm, def, "SkillVisionModeCoordinatedEffect", what)?.and_then(|(_, o)| o),
+            )
+        }
+        None => (Vec::new(), None, None),
+    };
+
+    if is_wpc && !deactivation_actions.is_empty() && !headless_presentation(vm) {
+        return Err(NotYet::not_ported(
+            "Skill.Deactivate: PlayerController.ClientConsoleCommand for SkillDeactivationActions (enable HeadlessPresentation in Off)",
+            RECORD,
+        )
+        .into());
+    }
+    if vision_effect.is_some() && !headless_presentation(vm) {
+        return Err(NotYet::not_ported(
+            "Skill.Deactivate: Skill.RemoveVisionModeFromPawns for SkillVisionModeCoordinatedEffect (enable HeadlessPresentation in Off)",
+            RECORD,
+        )
+        .into());
+    }
+
+    let inst_pawn = resolve_instigator_pawn(vm, inst_opt, what)?;
+    if archetype.is_some() && let Some(pawn) = inst_pawn {
+        let Some(_) = loaded_method_of(vm, pawn, "ActionSkillEnded", what)? else {
+            return Err(NotYet::not_read(
+                "Skill.Deactivate: WillowPawn.ActionSkillEnded is not declared on instigator pawn",
+                RECORD,
+            )
+            .into());
+        };
+    }
+
+    let _ = plan_adjust_modifiers(vm, skill, AdjustModifierMode::RemoveModifier, what)?;
+    check_write(vm, skill, effects_prop, &Value::array(Vec::new()), what)?;
+    check_write(vm, skill, state_prop, &Value::Byte(SkillState::Deactivated.byte()), what)?;
+    Ok(())
+}
+
+fn wrap_skill_activate(
+    vm: &mut Vm,
+    this: Option<ObjRef>,
+    body: &mut ScriptBody<'_>,
+) -> Result<CallResult, VmError> {
+    let skill = this.ok_or_else(|| script_error(SKILL_ACTIVATE, "missing Skill receiver"))?;
+    preflight_skill_activate_script(vm, skill, SKILL_ACTIVATE)?;
+    with_partial_writes(vm, |vm| body(vm))
+}
+
+fn wrap_skill_deactivate(
+    vm: &mut Vm,
+    this: Option<ObjRef>,
+    body: &mut ScriptBody<'_>,
+) -> Result<CallResult, VmError> {
+    let skill = this.ok_or_else(|| script_error(SKILL_DEACTIVATE, "missing Skill receiver"))?;
+    preflight_skill_deactivate_checks(vm, skill, SKILL_DEACTIVATE)?;
+    with_partial_writes(vm, |vm| body(vm))
 }
 
 fn read_struct_array(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<(PropId, StructId, Vec<Value>), VmError> {
@@ -521,7 +782,7 @@ fn world_time_finite(vm: &Vm, what: &str) -> Result<f32, VmError> {
         .into());
     };
     ensure_resident(vm, w, what)?;
-    Ok(read_float_finite(vm, w, "TimeSeconds", what)?.1)
+    Ok(read_plain_float_finite(vm, w, "TimeSeconds", what)?.1)
 }
 
 fn headless_presentation(vm: &Vm) -> bool {
@@ -745,95 +1006,23 @@ pub fn evaluate_compound_expression(
     ow_combat::death::evaluate_compound_expression_off(vm, evaluator, context)
 }
 
-struct ParsedConstraint {
-    evaluator: Option<ObjRef>,
-    evaluator_defs: Vec<Option<ObjRef>>,
-    on_activation: bool,
-    while_active: bool,
-    while_paused: bool,
-    on_failure: SkillState,
-}
-
-fn parse_constraints(vm: &Vm, def: ObjRef, what: &str) -> Result<Vec<ParsedConstraint>, VmError> {
-    let (_, _, rows) = read_struct_array(vm, def, "SkillConstraints", what)?;
-    let mut out = Vec::with_capacity(rows.len());
-    for row in &rows {
-        let (_, ev_decl, ev_val) = struct_field_decl(vm, row, "Evaluator", what)?;
-        if !matches!(ev_decl.kind, PropKind::Object { .. } | PropKind::Interface { .. }) {
-            return Err(script_error(what, "SkillConstraintData.Evaluator is not an object reference"));
-        }
-        let evaluator = match ev_val {
-            Value::Object(o) | Value::Interface(o) => *o,
-            Value::None => None,
-            other => {
-                return Err(script_error(
-                    what,
-                    format!("SkillConstraintData.Evaluator holds {}, not an object", other.kind_name()),
-                ));
-            }
-        };
-
-        let (_, defs_decl, defs_val) = struct_field_decl(vm, row, "EvaluatorDefinitions", what)?;
-        if !matches!(
-            &defs_decl.kind,
-            PropKind::Array(inner) if matches!(**inner, PropKind::Object { .. } | PropKind::Interface { .. })
-        ) {
-            return Err(script_error(
-                what,
-                "SkillConstraintData.EvaluatorDefinitions is not an array of object references",
-            ));
-        }
-        let defs_elems = defs_val
-            .elements()
-            .ok_or_else(|| script_error(what, "EvaluatorDefinitions is not an array"))?;
-        let mut evaluator_defs = Vec::with_capacity(defs_elems.len());
-        for d in defs_elems {
-            match d {
-                Value::Object(o) | Value::Interface(o) => evaluator_defs.push(*o),
-                Value::None => evaluator_defs.push(None),
-                other => {
-                    return Err(script_error(
-                        what,
-                        format!("EvaluatorDefinitions entry holds {}, not an object", other.kind_name()),
-                    ));
-                }
-            }
-        }
-
-        let read_sbool = |fname: &str| -> Result<bool, VmError> {
-            let (_, d, fv) = struct_field_decl(vm, row, fname, what)?;
-            if !matches!(d.kind, PropKind::Bool) {
-                return Err(script_error(what, format!("{fname} is not declared as a bool")));
-            }
-            match fv {
-                Value::Bool(b) => Ok(*b),
-                other => Err(script_error(what, format!("{fname} holds {}, not a bool", other.kind_name()))),
-            }
-        };
-        let on_activation = read_sbool("bApplyConstraintOnActivatation")?;
-        let while_active = read_sbool("bApplyConstraintWhileActive")?;
-        let while_paused = read_sbool("bApplyConstraintWhilePaused")?;
-
-        let (_, fail_decl, fail_val) = struct_field_decl(vm, row, "OnFailure", what)?;
-        let on_failure = parse_skill_state_field(vm, fail_decl, fail_val, "OnFailure", what)?;
-
-        out.push(ParsedConstraint {
-            evaluator,
-            evaluator_defs,
-            on_activation,
-            while_active,
-            while_paused,
-            on_failure,
-        });
+/// Reads a boolean field from a single `SkillConstraintData` struct row.
+fn read_constraint_bool(vm: &Vm, row: &Value, fname: &str, what: &str) -> Result<bool, VmError> {
+    let (_, d, fv) = struct_field_decl(vm, row, fname, what)?;
+    if !matches!(d.kind, PropKind::Bool) {
+        return Err(script_error(what, format!("{fname} is not declared as a bool")));
     }
-    Ok(out)
+    match fv {
+        Value::Bool(b) => Ok(*b),
+        other => Err(script_error(what, format!("{fname} holds {}, not a bool", other.kind_name()))),
+    }
 }
 
 /// `Skill.CalculateStateBasedOnConstraints(bool bActivation)` in `ParityMode::Off` (§3, UNVERIFIED):
-/// starts at `Active`; returns `Active` immediately when `Definition` is None or `SkillConstraints` is empty; evaluates
-/// each applicable constraint in order against `SkillInstigator` (both direct `Evaluator` and `EvaluatorDefinitions`,
-/// where any non-None definition fails on missing `SkillInstigator`, missing `def.Evaluator`, or `Evaluate == false`);
-/// records `OnFailure` and stops immediately on `Deactivated`, continuing past `Paused` so a later `Deactivated` wins.
+/// starts at `Active`; returns `Active` immediately when `Definition` is None or `SkillConstraints` is empty (before
+/// reading `SkillState` or `SkillInstigator`); evaluates applicable rows one at a time, checking phase flags first,
+/// handling missing `SkillInstigator` before dereferencing `EvaluatorDefinitions` entries, recording `OnFailure`, and
+/// short-circuiting immediately on `Deactivated` without parsing later unreachable rows.
 pub fn calculate_state_based_on_constraints(
     vm: &mut Vm,
     skill: ObjRef,
@@ -842,46 +1031,86 @@ pub fn calculate_state_based_on_constraints(
     const WHAT: &str = "WillowGame.Skill.CalculateStateBasedOnConstraints";
     ensure_resident(vm, skill, WHAT)?;
     let (_, def_opt) = read_obj(vm, skill, "Definition", WHAT)?;
-    let (state_prop, state_byte) = read_byte(vm, skill, "SkillState", WHAT)?;
-    let state_decl = vm
-        .space
-        .classes
-        .decl(state_prop)
-        .ok_or_else(|| script_error(WHAT, "SkillState has no declaration"))?;
-    let current = parse_skill_state_field(vm, state_decl, &Value::Byte(state_byte), "SkillState", WHAT)?;
-    let (_, instigator) = read_obj(vm, skill, "SkillInstigator", WHAT)?;
-
     let Some(def) = def_opt else {
         return Ok(SkillState::Active);
     };
     ensure_resident(vm, def, WHAT)?;
-    let constraints = parse_constraints(vm, def, WHAT)?;
-    if constraints.is_empty() {
+    let (_, _, rows) = read_struct_array(vm, def, "SkillConstraints", WHAT)?;
+    if rows.is_empty() {
         return Ok(SkillState::Active);
     }
 
+    let current = read_skill_state(vm, skill, WHAT)?;
+    let (_, instigator) = read_obj(vm, skill, "SkillInstigator", WHAT)?;
+
     let mut candidate = SkillState::Active;
-    for c in constraints {
-        let applies = (c.while_active && current == SkillState::Active)
-            || (c.on_activation && activation)
-            || (c.while_paused && current == SkillState::Paused);
+    for row in &rows {
+        let while_active = read_constraint_bool(vm, row, "bApplyConstraintWhileActive", WHAT)?;
+        let on_activation = read_constraint_bool(vm, row, "bApplyConstraintOnActivatation", WHAT)?;
+        let while_paused = read_constraint_bool(vm, row, "bApplyConstraintWhilePaused", WHAT)?;
+        let applies = (while_active && current == SkillState::Active)
+            || (on_activation && activation)
+            || (while_paused && current == SkillState::Paused);
         if !applies {
             continue;
         }
+
+        let (_, ev_decl, ev_val) = struct_field_decl(vm, row, "Evaluator", WHAT)?;
+        if !matches!(ev_decl.kind, PropKind::Object { .. } | PropKind::Interface { .. }) {
+            return Err(script_error(WHAT, "SkillConstraintData.Evaluator is not an object reference"));
+        }
+        let evaluator = match ev_val {
+            Value::Object(o) | Value::Interface(o) => *o,
+            Value::None => None,
+            other => {
+                return Err(script_error(
+                    WHAT,
+                    format!("SkillConstraintData.Evaluator holds {}, not an object", other.kind_name()),
+                ));
+            }
+        };
+
         let mut passed = true;
-        if let Some(ev) = c.evaluator
+        if let Some(ev) = evaluator
             && !call_evaluator_resident(vm, ev, instigator, WHAT)?
         {
             passed = false;
         }
+
         if passed {
-            for def_entry in c.evaluator_defs.into_iter().flatten() {
-                ensure_resident(vm, def_entry, WHAT)?;
-                let (_, inner_ev) = read_obj(vm, def_entry, "Evaluator", WHAT)?;
+            let (_, defs_decl, defs_val) = struct_field_decl(vm, row, "EvaluatorDefinitions", WHAT)?;
+            if !matches!(
+                &defs_decl.kind,
+                PropKind::Array(inner) if matches!(**inner, PropKind::Object { .. } | PropKind::Interface { .. })
+            ) {
+                return Err(script_error(
+                    WHAT,
+                    "SkillConstraintData.EvaluatorDefinitions is not an array of object references",
+                ));
+            }
+            let defs_elems = defs_val
+                .elements()
+                .ok_or_else(|| script_error(WHAT, "EvaluatorDefinitions is not an array"))?;
+            let mut evaluator_defs = Vec::with_capacity(defs_elems.len());
+            for d in defs_elems {
+                match d {
+                    Value::Object(o) | Value::Interface(o) => evaluator_defs.push(*o),
+                    Value::None => evaluator_defs.push(None),
+                    other => {
+                        return Err(script_error(
+                            WHAT,
+                            format!("EvaluatorDefinitions entry holds {}, not an object", other.kind_name()),
+                        ));
+                    }
+                }
+            }
+            for def_entry in evaluator_defs.into_iter().flatten() {
                 let Some(inst) = instigator else {
                     passed = false;
                     break;
                 };
+                ensure_resident(vm, def_entry, WHAT)?;
+                let (_, inner_ev) = read_obj(vm, def_entry, "Evaluator", WHAT)?;
                 let Some(ev) = inner_ev else {
                     passed = false;
                     break;
@@ -892,9 +1121,12 @@ pub fn calculate_state_based_on_constraints(
                 }
             }
         }
+
         if !passed {
-            candidate = c.on_failure;
-            if c.on_failure == SkillState::Deactivated {
+            let (_, fail_decl, fail_val) = struct_field_decl(vm, row, "OnFailure", WHAT)?;
+            let on_failure = parse_skill_state_field(vm, fail_decl, fail_val, "OnFailure", WHAT)?;
+            candidate = on_failure;
+            if on_failure == SkillState::Deactivated {
                 break;
             }
         }
@@ -1321,10 +1553,31 @@ fn attr_is_simple(vm: &Vm, attr: ObjRef, what: &str) -> Result<bool, VmError> {
     Ok(read_opt_bool(vm, attr, "bIsSimpleAttribute", what)?.is_some_and(|(_, b)| b))
 }
 
-fn validate_modifier_object(vm: &Vm, modifier: ObjRef, what: &str) -> Result<PropId, VmError> {
+fn validate_modifier_object(vm: &Vm, skill: ObjRef, modifier: ObjRef, what: &str) -> Result<PropId, VmError> {
     ensure_resident(vm, modifier, what)?;
+    let entry = vm.space.heap.get(modifier)?;
+    if !class_is_a(&vm.space, entry.class, ow_attr::storage::ATTRIBUTE_MODIFIER_CLASS) {
+        return Err(script_error(
+            what,
+            format!(
+                "SkillEffects.Modifier {} is not a {}",
+                ow_attr::eval::class_path(&vm.space, modifier),
+                ow_attr::storage::ATTRIBUTE_MODIFIER_CLASS
+            ),
+        ));
+    }
+    if entry.outer != Some(skill) {
+        return Err(script_error(
+            what,
+            format!(
+                "SkillEffects.Modifier {} is not owned by skill {}",
+                obj_display_name(vm, modifier),
+                obj_display_name(vm, skill)
+            ),
+        ));
+    }
     let _ = read_byte(vm, modifier, "Type", what)?;
-    let (val_prop, _) = read_float_finite(vm, modifier, "Value", what)?;
+    let (val_prop, _) = read_plain_float_finite(vm, modifier, "Value", what)?;
     Ok(val_prop)
 }
 
@@ -1351,13 +1604,13 @@ pub fn update_skill_effect_contexts(
     let next_update = match def_opt {
         Some(def) => {
             ensure_resident(vm, def, WHAT)?;
-            let (_, interval) = read_float_finite(vm, def, "SkillEffectUpdateIterval", WHAT)?;
+            let (_, interval) = read_plain_float_finite(vm, def, "SkillEffectUpdateIterval", WHAT)?;
             let now = world_time_finite(vm, WHAT)?;
             let next_time = now + interval;
             if !next_time.is_finite() {
                 return Err(script_error(WHAT, "NextContextUpdateTime overflowed to non-finite float"));
             }
-            let (next_prop, _) = read_float_finite(vm, skill, "NextContextUpdateTime", WHAT)?;
+            let (next_prop, _) = read_plain_float_finite(vm, skill, "NextContextUpdateTime", WHAT)?;
             check_write(vm, skill, next_prop, &Value::Float(next_time), WHAT)?;
             Some((next_prop, next_time))
         }
@@ -1393,13 +1646,13 @@ fn get_attribute_contexts_native(c: &mut NativeCall<'_>) -> Result<Value, VmErro
     let next_update = match def_opt {
         Some(def) => {
             ensure_resident(c.vm, def, WHAT)?;
-            let (_, interval) = read_float_finite(c.vm, def, "SkillEffectUpdateIterval", WHAT)?;
+            let (_, interval) = read_plain_float_finite(c.vm, def, "SkillEffectUpdateIterval", WHAT)?;
             let now = world_time_finite(c.vm, WHAT)?;
             let next_time = now + interval;
             if !next_time.is_finite() {
                 return Err(script_error(WHAT, "NextContextUpdateTime overflowed to non-finite float"));
             }
-            let (next_prop, _) = read_float_finite(c.vm, skill, "NextContextUpdateTime", WHAT)?;
+            let (next_prop, _) = read_plain_float_finite(c.vm, skill, "NextContextUpdateTime", WHAT)?;
             check_write(c.vm, skill, next_prop, &Value::Float(next_time), WHAT)?;
             Some((next_prop, next_time))
         }
@@ -1433,7 +1686,7 @@ pub fn add_skill_effect(
         ensure_resident(vm, inst, WHAT)?;
     }
     let (_, def_opt) = read_obj(vm, skill, "Definition", WHAT)?;
-    let (_, grade) = read_int(vm, skill, "Grade", WHAT)?;
+    let (_, grade) = read_int_attr(vm, skill, "Grade", WHAT)?;
     let (effects_prop, applied_sid, mut rows) = read_struct_array(vm, skill, "SkillEffects", WHAT)?;
     let parsed = parse_effect_data(vm, &effect_data, WHAT)?;
 
@@ -1460,13 +1713,13 @@ pub fn add_skill_effect(
         match def_opt {
             Some(def) => {
                 ensure_resident(vm, def, WHAT)?;
-                let (_, interval) = read_float_finite(vm, def, "SkillEffectUpdateIterval", WHAT)?;
+                let (_, interval) = read_plain_float_finite(vm, def, "SkillEffectUpdateIterval", WHAT)?;
                 let now = world_time_finite(vm, WHAT)?;
                 let next_time = now + interval;
                 if !next_time.is_finite() {
                     return Err(script_error(WHAT, "NextContextUpdateTime overflowed to non-finite float"));
                 }
-                let (next_prop, _) = read_float_finite(vm, skill, "NextContextUpdateTime", WHAT)?;
+                let (next_prop, _) = read_plain_float_finite(vm, skill, "NextContextUpdateTime", WHAT)?;
                 check_write(vm, skill, next_prop, &Value::Float(next_time), WHAT)?;
                 Some((next_prop, next_time))
             }
@@ -1561,7 +1814,7 @@ fn plan_adjust_modifiers(
         let Some(mod_obj) = parsed.modifier else {
             continue;
         };
-        let _ = validate_modifier_object(vm, mod_obj, what)?;
+        let _ = validate_modifier_object(vm, skill, mod_obj, what)?;
         let probe_op = match mode {
             AdjustModifierMode::InitialAddModifier | AdjustModifierMode::AddModifier => ProbeOp::Add,
             AdjustModifierMode::RemoveModifier => ProbeOp::Remove(mod_obj),
@@ -1697,10 +1950,117 @@ fn read_skill_state(vm: &Vm, skill: ObjRef, what: &str) -> Result<SkillState, Vm
     parse_skill_state_field(vm, decl, &Value::Byte(b), "SkillState", what)
 }
 
-struct PlannedRefreshEntry {
-    new_contexts: Option<Vec<ObjRef>>,
-    contexts_idx: usize,
-    modifier_write: Option<(ObjRef, PropId, f32)>,
+struct StagedActionSkillExpiry {
+    as_obj: ObjRef,
+    cached_prop: Option<PropId>,
+    write_cached_before_callback: bool,
+    wants_prop: Option<PropId>,
+    on_wants: Option<ow_object::ids::FuncId>,
+    is_blocked: ow_object::ids::FuncId,
+}
+
+struct StagedExpiry {
+    start_shift: Option<(PropId, f32)>,
+    action_skill: Option<StagedActionSkillExpiry>,
+}
+
+/// Write-free, load-free preflight of Step 5 (`SkillEffects` refresh tail) so any unsupported target,
+/// malformed row, foreign modifier, cold resolver, or unwriteable slot refuses BEFORE Step 3 writes
+/// `StartTime`/`CachedActionSkill`/`bWantsToDeactivate` or Step 4 dispatches `Pause`/`Resume`.
+fn preflight_refresh_step5(
+    vm: &mut Vm,
+    skill: ObjRef,
+    def: ObjRef,
+    now: f32,
+    effective_state: SkillState,
+    force_prop: PropId,
+    next_prop: PropId,
+    what: &str,
+) -> Result<f32, VmError> {
+    let (_, interval) = read_plain_float_finite(vm, def, "SkillEffectUpdateIterval", what)?;
+    let next_time = now + interval;
+    if !next_time.is_finite() {
+        return Err(script_error(what, "NextContextUpdateTime overflowed to non-finite float"));
+    }
+    check_write(vm, skill, force_prop, &Value::Bool(false), what)?;
+    check_write(vm, skill, next_prop, &Value::Float(next_time), what)?;
+
+    let effect_instigator = get_effect_instigator(vm, skill)?;
+    let (_, grade) = read_int_attr(vm, skill, "Grade", what)?;
+    let (effects_prop, _, mut probe_rows) = read_struct_array(vm, skill, "SkillEffects", what)?;
+
+    if effective_state == SkillState::Active {
+        let _ = plan_adjust_modifiers(vm, skill, AdjustModifierMode::RemoveModifier, what)?;
+    }
+
+    for row in &mut probe_rows {
+        let parsed = parse_applied_effect(vm, row, what)?;
+        let new_contexts = gather_and_resolve_contexts(vm, skill, effect_instigator, &parsed.effect_data, what)?;
+        let probe_val = evaluate_effect_value_load_free(vm, &parsed.effect_data.effect, grade, effect_instigator, what)?;
+
+        if let Some(mod_obj) = parsed.modifier {
+            let val_prop = validate_modifier_object(vm, skill, mod_obj, what)?;
+            check_write(vm, mod_obj, val_prop, &Value::Float(probe_val), what)?;
+        }
+
+        if effective_state == SkillState::Active
+            && let (Some(attr), Some(_)) = (parsed.effect_data.effect.attribute, parsed.modifier)
+        {
+            ensure_resident(vm, attr, what)?;
+            if !attr_is_simple(vm, attr, what)? {
+                let readd_contexts: Vec<ObjRef> = match &new_contexts {
+                    Some(ctxs) => ctxs.clone(),
+                    None => parsed.contexts.iter().copied().flatten().collect(),
+                };
+                for ctx in readd_contexts {
+                    preflight_modifier_attr_op(vm, attr, ctx, ProbeOp::Add, what)?;
+                }
+            }
+        }
+
+        if let Some(ctxs) = new_contexts {
+            replace_applied_contexts(row, parsed.contexts_idx, ctxs)?;
+        }
+    }
+
+    check_write(vm, skill, effects_prop, &Value::array(probe_rows), what)?;
+    Ok(next_time)
+}
+
+/// Write-free, load-free preflight of a `Skill.Refresh` state transition (`Pause`, `Resume`, or `Deactivate`).
+fn preflight_refresh_transition(
+    vm: &mut Vm,
+    skill: ObjRef,
+    current_state: SkillState,
+    target: SkillState,
+    what: &str,
+) -> Result<(), VmError> {
+    if target == current_state {
+        return Ok(());
+    }
+    match target {
+        SkillState::Deactivated => {
+            let _ = loaded_method_of(vm, skill, "Deactivate", what)?;
+            preflight_skill_deactivate_checks(vm, skill, what)?;
+        }
+        SkillState::Paused => {
+            let _ = loaded_method_of(vm, skill, "Pause", what)?;
+            let (state_prop, _) = read_byte(vm, skill, "SkillState", what)?;
+            let (force_prop, _) = read_bool(vm, skill, "bForceRefreshModifiersNextTick", what)?;
+            let _ = plan_adjust_modifiers(vm, skill, AdjustModifierMode::RemoveModifier, what)?;
+            check_write(vm, skill, state_prop, &Value::Byte(SkillState::Paused.byte()), what)?;
+            check_write(vm, skill, force_prop, &Value::Bool(true), what)?;
+        }
+        SkillState::Active => {
+            let _ = loaded_method_of(vm, skill, "Resume", what)?;
+            let (state_prop, _) = read_byte(vm, skill, "SkillState", what)?;
+            let (force_prop, _) = read_bool(vm, skill, "bForceRefreshModifiersNextTick", what)?;
+            let _ = plan_adjust_modifiers(vm, skill, AdjustModifierMode::AddModifier, what)?;
+            check_write(vm, skill, state_prop, &Value::Byte(SkillState::Active.byte()), what)?;
+            check_write(vm, skill, force_prop, &Value::Bool(true), what)?;
+        }
+    }
+    Ok(())
 }
 
 fn skill_refresh_inner(vm: &mut Vm, skill: ObjRef, force_override: bool) -> Result<(), VmError> {
@@ -1718,19 +2078,24 @@ fn skill_refresh_inner(vm: &mut Vm, skill: ObjRef, force_override: bool) -> Resu
     }
     ensure_resident(vm, def, WHAT)?;
 
-    // Step 2: World time + constraint-derived target state.
+    // Step 2: World time + constraint-derived target state (read-only).
     let now = world_time_finite(vm, WHAT)?;
     let mut target_state = calculate_state_based_on_constraints(vm, skill, false)?;
 
-    // Step 3: Timed expiration (when DurationType != Infinite).
+    // --- STRICT WRITE-FREE, LOAD-FREE PREFLIGHT: STAGE STEPS 3, 4, AND 5 BEFORE ANY WRITE OR DISPATCH ---
+    // Stage Step 3: Timed expiration (when DurationType != Infinite).
+    let mut staged_expiry = StagedExpiry {
+        start_shift: None,
+        action_skill: None,
+    };
     let duration_type = parse_duration_type(vm, def, WHAT)?;
     if duration_type != DurationType::Infinite {
-        let (start_prop, mut start_time) = read_float_finite(vm, skill, "StartTime", WHAT)?;
-        let (_, duration) = read_float_finite(vm, skill, "Duration", WHAT)?;
+        let (start_prop, mut start_time) = read_plain_float_finite(vm, skill, "StartTime", WHAT)?;
+        let (_, duration) = read_float_attr_finite(vm, skill, "Duration", WHAT)?;
         let do_not_shift = read_opt_bool(vm, def, "bDoNotShiftPastCurrentTime", WHAT)?.is_some_and(|(_, b)| b);
         if now < start_time && do_not_shift {
             check_write(vm, skill, start_prop, &Value::Float(now), WHAT)?;
-            vm.space.write(skill, PropAddr::scalar(start_prop), Value::Float(now))?;
+            staged_expiry.start_shift = Some((start_prop, now));
             start_time = now;
         }
         let effective_duration = duration.max(0.0);
@@ -1738,7 +2103,9 @@ fn skill_refresh_inner(vm: &mut Vm, skill: ObjRef, force_override: bool) -> Resu
             let archetype = read_opt_obj(vm, def, "ActionSkillArchetype", WHAT)?.and_then(|(_, o)| o);
             if archetype.is_some() {
                 let cached_slot = read_opt_obj(vm, skill, "CachedActionSkill", WHAT)?;
+                let cached_prop = cached_slot.map(|(cp, _)| cp);
                 let mut cached = cached_slot.and_then(|(_, o)| o);
+                let mut write_cached_before_callback = false;
                 if cached.is_none()
                     && let (_, Some(inst)) = read_obj(vm, skill, "SkillInstigator", WHAT)?
                 {
@@ -1747,9 +2114,9 @@ fn skill_refresh_inner(vm: &mut Vm, skill: ObjRef, force_override: bool) -> Resu
                         ensure_resident(vm, pawn, WHAT)?;
                         if let Some((_, Some(as_obj))) = read_opt_obj(vm, pawn, "MyActionSkill", WHAT)? {
                             cached = Some(as_obj);
-                            if let Some((cp, _)) = cached_slot {
+                            if let Some(cp) = cached_prop {
                                 check_write(vm, skill, cp, &Value::Object(Some(as_obj)), WHAT)?;
-                                vm.space.write(skill, PropAddr::scalar(cp), Value::Object(Some(as_obj)))?;
+                                write_cached_before_callback = true;
                             }
                         }
                     }
@@ -1758,8 +2125,8 @@ fn skill_refresh_inner(vm: &mut Vm, skill: ObjRef, force_override: bool) -> Resu
                     ensure_resident(vm, as_obj, WHAT)?;
                     let wants_slot = read_opt_bool(vm, skill, "bWantsToDeactivate", WHAT)?;
                     let already_wants = wants_slot.is_some_and(|(_, b)| b);
-                    if !already_wants {
-                        let Some(on_wants) = loaded_method_of(vm, as_obj, "OnActionSkillWantsToDeactivate", WHAT)? else {
+                    let on_wants = if !already_wants {
+                        let Some(f) = loaded_method_of(vm, as_obj, "OnActionSkillWantsToDeactivate", WHAT)? else {
                             return Err(NotYet::not_read(
                                 "Skill.Refresh: ActionSkill.OnActionSkillWantsToDeactivate is not declared",
                                 RECORD,
@@ -1768,20 +2135,29 @@ fn skill_refresh_inner(vm: &mut Vm, skill: ObjRef, force_override: bool) -> Resu
                         };
                         if let Some((wp, _)) = wants_slot {
                             check_write(vm, skill, wp, &Value::Bool(true), WHAT)?;
-                            vm.space.write(skill, PropAddr::scalar(wp), Value::Bool(true))?;
                         }
-                        vm.call(on_wants, Some(as_obj), Vec::new())?;
+                        Some(f)
+                    } else {
+                        None
+                    };
+                    let Some(is_blocked) = loaded_method_of(vm, as_obj, "IsDeactivateBlocked", WHAT)? else {
+                        return Err(NotYet::not_read(
+                            "Skill.Refresh: ActionSkill.IsDeactivateBlocked is not declared",
+                            RECORD,
+                        )
+                        .into());
+                    };
+                    if let Some(cp) = cached_prop {
+                        check_write(vm, skill, cp, &Value::Object(None), WHAT)?;
                     }
-                    let blocked = call_bool_loaded(vm, as_obj, "IsDeactivateBlocked", Vec::new(), WHAT)?;
-                    if !blocked {
-                        if let Some((cp, _)) = cached_slot {
-                            check_write(vm, skill, cp, &Value::Object(None), WHAT)?;
-                            vm.space.write(skill, PropAddr::scalar(cp), Value::Object(None))?;
-                        }
-                        target_state = SkillState::Deactivated;
-                    }
-                    // When blocked == true (or cached == None), expiry does NOT force deactivation and preserves
-                    // the constraint-derived `target_state` (§2.1 step 3).
+                    staged_expiry.action_skill = Some(StagedActionSkillExpiry {
+                        as_obj,
+                        cached_prop,
+                        write_cached_before_callback,
+                        wants_prop: wants_slot.map(|(wp, _)| wp),
+                        on_wants,
+                        is_blocked,
+                    });
                 }
             } else {
                 target_state = SkillState::Deactivated;
@@ -1789,61 +2165,127 @@ fn skill_refresh_inner(vm: &mut Vm, skill: ObjRef, force_override: bool) -> Resu
         }
     }
 
-    // Step 4: State transition dispatch when target_state != current_state.
+    // Stage Step 4: Preflight any state transition(s) that could run.
+    if staged_expiry.action_skill.is_some() {
+        preflight_refresh_transition(vm, skill, current_state, SkillState::Deactivated, WHAT)?;
+    }
+    preflight_refresh_transition(vm, skill, current_state, target_state, WHAT)?;
+
+    // Stage Step 5: Preflight the effect refresh tail whenever the skill could remain non-Deactivated and enter Step 5
+    // (remember Pause/Resume sets bForceRefreshModifiersNextTick = true, so any non-Deactivated transition enters Step 5).
+    let (force_prop, force_stored) = read_bool(vm, skill, "bForceRefreshModifiersNextTick", WHAT)?;
+    let auto_update = read_opt_bool(vm, def, "bAutoUpdateContexts", WHAT)?.is_some_and(|(_, b)| b);
+    let (next_prop, next_update_time) = read_plain_float_finite(vm, skill, "NextContextUpdateTime", WHAT)?;
+    let will_need_step5 = target_state != SkillState::Deactivated
+        && (target_state != current_state
+            || force_override
+            || force_stored
+            || (auto_update && next_update_time <= now));
+    let planned_next_time = if will_need_step5 {
+        Some(preflight_refresh_step5(
+            vm,
+            skill,
+            def,
+            now,
+            target_state,
+            force_prop,
+            next_prop,
+            WHAT,
+        )?)
+    } else {
+        None
+    };
+
+    // --- COMMIT (all write-free preflight checks for Steps 3, 4, and 5 succeeded) ---
+    // Commit Step 3: Timed expiration writes and ActionSkill callbacks.
+    if let Some((start_prop, shifted_now)) = staged_expiry.start_shift {
+        vm.space.write(skill, PropAddr::scalar(start_prop), Value::Float(shifted_now))?;
+    }
+    if let Some(as_plan) = staged_expiry.action_skill {
+        if as_plan.write_cached_before_callback
+            && let Some(cp) = as_plan.cached_prop
+        {
+            vm.space.write(skill, PropAddr::scalar(cp), Value::Object(Some(as_plan.as_obj)))?;
+        }
+        if let Some(on_wants) = as_plan.on_wants {
+            if let Some(wp) = as_plan.wants_prop {
+                vm.space.write(skill, PropAddr::scalar(wp), Value::Bool(true))?;
+            }
+            vm.call(on_wants, Some(as_plan.as_obj), Vec::new())?;
+        }
+        let blocked = match vm.call(as_plan.is_blocked, Some(as_plan.as_obj), Vec::new())?.ret {
+            Value::Bool(b) => b,
+            other => {
+                return Err(script_error(
+                    WHAT,
+                    format!("IsDeactivateBlocked returned {}, not a bool", other.kind_name()),
+                ));
+            }
+        };
+        if !blocked {
+            if let Some(cp) = as_plan.cached_prop {
+                vm.space.write(skill, PropAddr::scalar(cp), Value::Object(None))?;
+            }
+            target_state = SkillState::Deactivated;
+        }
+    }
+
+    // Commit Step 4: State transition dispatch when target_state != current_state.
     let before_dispatch = read_skill_state(vm, skill, WHAT)?;
     if target_state != before_dispatch {
         dispatch_state_transition(vm, skill, target_state)?;
     }
 
-    // Step 5: Context and modifier refresh tail (§2.1 step 5 & §6.1).
+    // Commit Step 5: Context and modifier refresh tail (§2.1 step 5 & §6.1).
     let state_now = read_skill_state(vm, skill, WHAT)?;
     if state_now == SkillState::Deactivated {
         return Ok(());
     }
-    let (force_prop, force_stored) = read_bool(vm, skill, "bForceRefreshModifiersNextTick", WHAT)?;
-    let force_flag = force_override || force_stored;
-    let auto_update = read_opt_bool(vm, def, "bAutoUpdateContexts", WHAT)?.is_some_and(|(_, b)| b);
-    let (next_prop, next_update_time) = read_float_finite(vm, skill, "NextContextUpdateTime", WHAT)?;
-    if !(force_flag || (auto_update && next_update_time <= now)) {
+    let (_, force_now) = read_bool(vm, skill, "bForceRefreshModifiersNextTick", WHAT)?;
+    let force_flag = force_override || force_now;
+    let (_, next_now) = read_plain_float_finite(vm, skill, "NextContextUpdateTime", WHAT)?;
+    if !(force_flag || (auto_update && next_now <= now)) {
         return Ok(());
     }
 
-    // --- STRICT WRITE-FREE, LOAD-FREE PREFLIGHT BEFORE REMOVING ANY MODIFIER (§6.1) ---
-    let (_, interval) = read_float_finite(vm, def, "SkillEffectUpdateIterval", WHAT)?;
-    let next_time = now + interval;
-    if !next_time.is_finite() {
-        return Err(script_error(WHAT, "NextContextUpdateTime overflowed to non-finite float"));
-    }
-    check_write(vm, skill, force_prop, &Value::Bool(false), WHAT)?;
-    check_write(vm, skill, next_prop, &Value::Float(next_time), WHAT)?;
-
-    let effect_instigator = get_effect_instigator(vm, skill)?;
-    let (_, grade) = read_int(vm, skill, "Grade", WHAT)?;
-    let (effects_prop, _, mut rows) = read_struct_array(vm, skill, "SkillEffects", WHAT)?;
-
-    // Preflight removal of existing active non-simple modifiers (when SkillState == Active).
-    let remove_ops = if state_now == SkillState::Active {
-        plan_adjust_modifiers(vm, skill, AdjustModifierMode::RemoveModifier, WHAT)?
-    } else {
-        Vec::new()
+    let next_time = match planned_next_time {
+        Some(t) => t,
+        None => {
+            let (_, interval) = read_plain_float_finite(vm, def, "SkillEffectUpdateIterval", WHAT)?;
+            let t = now + interval;
+            if !t.is_finite() {
+                return Err(script_error(WHAT, "NextContextUpdateTime overflowed to non-finite float"));
+            }
+            t
+        }
     };
 
-    // Preflight every entry's context refresh, modifier value recomputation, modifier writeability, and re-add probe.
-    let mut planned_entries = Vec::with_capacity(rows.len());
+    // 5.1: Remove active non-simple modifiers with notifications suppressed BEFORE evaluating init terms so
+    // initialization terms that read attributes modified by this skill see the post-removal state.
+    if state_now == SkillState::Active {
+        let remove_ops = plan_adjust_modifiers(vm, skill, AdjustModifierMode::RemoveModifier, WHAT)?;
+        commit_adjust_modifiers(vm, &remove_ops, AdjustModifierMode::RemoveModifier, true)?;
+    }
+
+    // 5.2–5.3: Evaluate each row's Contexts and CalculateModifierValue against the post-removal state and commit
+    // each row's Contexts and Modifier.Value in order.
+    let effect_instigator = get_effect_instigator(vm, skill)?;
+    let (_, grade) = read_int_attr(vm, skill, "Grade", WHAT)?;
+    let (effects_prop, _, mut rows) = read_struct_array(vm, skill, "SkillEffects", WHAT)?;
     let mut add_ops = Vec::new();
-    for row in &rows {
-        let parsed = parse_applied_effect(vm, row, WHAT)?;
+    for i in 0..rows.len() {
+        let parsed = parse_applied_effect(vm, &rows[i], WHAT)?;
         let new_contexts = gather_and_resolve_contexts(vm, skill, effect_instigator, &parsed.effect_data, WHAT)?;
         let new_val = evaluate_effect_value_load_free(vm, &parsed.effect_data.effect, grade, effect_instigator, WHAT)?;
 
-        let modifier_write = match parsed.modifier {
-            Some(mod_obj) => {
-                let val_prop = validate_modifier_object(vm, mod_obj, WHAT)?;
-                check_write(vm, mod_obj, val_prop, &Value::Float(new_val), WHAT)?;
-                Some((mod_obj, val_prop, new_val))
-            }
-            None => None,
-        };
+        if let Some(ctxs) = &new_contexts {
+            replace_applied_contexts(&mut rows[i], parsed.contexts_idx, ctxs.clone())?;
+            vm.space.write(skill, PropAddr::scalar(effects_prop), Value::array(rows.clone()))?;
+        }
+        if let Some(mod_obj) = parsed.modifier {
+            let val_prop = validate_modifier_object(vm, skill, mod_obj, WHAT)?;
+            vm.space.write(mod_obj, PropAddr::scalar(val_prop), Value::Float(new_val))?;
+        }
 
         if state_now == SkillState::Active
             && let (Some(attr), Some(mod_obj)) = (parsed.effect_data.effect.attribute, parsed.modifier)
@@ -1864,39 +2306,13 @@ fn skill_refresh_inner(vm: &mut Vm, skill: ObjRef, force_override: bool) -> Resu
                 }
             }
         }
-
-        planned_entries.push(PlannedRefreshEntry {
-            new_contexts,
-            contexts_idx: parsed.contexts_idx,
-            modifier_write,
-        });
     }
 
-    // Build and dry-run the updated SkillEffects array before mutating anything.
-    for (row, plan) in rows.iter_mut().zip(planned_entries.iter()) {
-        if let Some(ctxs) = &plan.new_contexts {
-            replace_applied_contexts(row, plan.contexts_idx, ctxs.clone())?;
-        }
-    }
-    let updated_effects = Value::array(rows);
-    check_write(vm, skill, effects_prop, &updated_effects, WHAT)?;
-
-    // --- COMMIT (all preflight checks succeeded) ---
-    // 5.1: Remove active non-simple modifiers with notifications suppressed.
-    if state_now == SkillState::Active {
-        commit_adjust_modifiers(vm, &remove_ops, AdjustModifierMode::RemoveModifier, true)?;
-    }
-    // 5.2–5.3: Update Contexts and overwrite Modifier.Value in place.
-    vm.space.write(skill, PropAddr::scalar(effects_prop), updated_effects)?;
-    for plan in &planned_entries {
-        if let Some((mod_obj, val_prop, new_val)) = plan.modifier_write {
-            vm.space.write(mod_obj, PropAddr::scalar(val_prop), Value::Float(new_val))?;
-        }
-    }
     // 5.4: Re-add active non-simple modifiers with notifications enabled.
     if state_now == SkillState::Active {
         commit_adjust_modifiers(vm, &add_ops, AdjustModifierMode::AddModifier, false)?;
     }
+
     // 5.5: Clear force flag and advance NextContextUpdateTime.
     vm.space.write(skill, PropAddr::scalar(force_prop), Value::Bool(false))?;
     vm.space.write(skill, PropAddr::scalar(next_prop), Value::Float(next_time))?;
@@ -2071,15 +2487,15 @@ pub fn skill_initialize(
     let (def_prop, _) = read_obj(vm, skill, "Definition", WHAT)?;
     let (inst_prop, _) = read_obj(vm, skill, "SkillInstigator", WHAT)?;
     let extra_slot = read_opt_obj(vm, skill, "AdditionalSkillTarget", WHAT)?;
-    let (grade_prop, _) = read_int(vm, skill, "Grade", WHAT)?;
+    let (grade_prop, _) = read_int_attr(vm, skill, "Grade", WHAT)?;
     let (force_prop, _) = read_bool(vm, skill, "bForceRefreshModifiersNextTick", WHAT)?;
-    let (dur_prop, _) = read_float_finite(vm, skill, "Duration", WHAT)?;
-    let range_slot = opt_prop_scalar(vm, skill, "Range", WHAT)?.map(|(p, _)| p);
+    let (dur_prop, _) = read_float_attr_finite(vm, skill, "Duration", WHAT)?;
+    let range_slot = read_opt_float_attr_finite(vm, skill, "Range", WHAT)?.map(|(p, _)| p);
     let (state_prop, _) = read_byte(vm, skill, "SkillState", WHAT)?;
 
-    let (_, init_dur) = read_float_finite(vm, definition, "InitialDuration", WHAT)?;
+    let (_, init_dur) = read_plain_float_finite(vm, definition, "InitialDuration", WHAT)?;
     let base_range = match opt_prop_scalar(vm, definition, "BaseRange", WHAT)? {
-        Some(_) => Some(read_float_finite(vm, definition, "BaseRange", WHAT)?.1),
+        Some(_) => Some(read_plain_float_finite(vm, definition, "BaseRange", WHAT)?.1),
         None => None,
     };
 
@@ -2146,7 +2562,7 @@ fn skill_activate_inner(vm: &mut Vm, skill: ObjRef) -> Result<bool, VmError> {
     let now = world_time_finite(vm, WHAT)?;
     let activated_slot = match opt_prop_scalar(vm, skill, "ActivatedTime", WHAT)? {
         Some((p, _)) => {
-            let _ = read_float_finite(vm, skill, "ActivatedTime", WHAT)?;
+            let _ = read_plain_float_finite(vm, skill, "ActivatedTime", WHAT)?;
             check_write(vm, skill, p, &Value::Float(now), WHAT)?;
             Some(p)
         }
@@ -2155,7 +2571,7 @@ fn skill_activate_inner(vm: &mut Vm, skill: ObjRef) -> Result<bool, VmError> {
 
     let duration_type = parse_duration_type(vm, def, WHAT)?;
     let start_prop = if duration_type != DurationType::Infinite {
-        let (p, _) = read_float_finite(vm, skill, "StartTime", WHAT)?;
+        let (p, _) = read_plain_float_finite(vm, skill, "StartTime", WHAT)?;
         check_write(vm, skill, p, &Value::Float(now), WHAT)?;
         Some(p)
     } else {
@@ -2164,18 +2580,27 @@ fn skill_activate_inner(vm: &mut Vm, skill: ObjRef) -> Result<bool, VmError> {
 
     // Strict BehaviorProviderDefinition check (hub ruling 2026-12-04-24: provider registration remains strict).
     let bpd = read_opt_obj(vm, def, "BehaviorProviderDefinition", WHAT)?.and_then(|(_, o)| o);
+    let bk_register = behavior_kernel_fn_bound_load_free(vm, BK_REGISTER);
+    let bk_init = behavior_kernel_fn_bound_load_free(vm, BK_INIT_PROVIDER);
+    let bk_begin = behavior_kernel_fn_bound_load_free(vm, BK_BEGIN_NONDET);
+    let consumer_handle_prop = opt_prop_scalar(vm, skill, "ConsumerHandle", WHAT)?.map(|(p, _)| p);
     if let Some(bpd_obj) = bpd {
         ensure_resident(vm, bpd_obj, WHAT)?;
-        return Err(NotYet::layer_absent(
-            "Skill.Activate: BehaviorKernel.IntializeBehaviorProviderForConsumer for BehaviorProviderDefinition",
-            "BehaviorKernel",
-            RECORD,
-        )
-        .into());
+        if bk_init.is_none() {
+            return Err(NotYet::layer_absent(
+                "Skill.Activate: BehaviorKernel.IntializeBehaviorProviderForConsumer for BehaviorProviderDefinition",
+                "BehaviorKernel",
+                RECORD,
+            )
+            .into());
+        }
     }
 
+    // Preflight OnSkillStateChanged delegate target if bound.
+    let state_changed_delegate = resolve_state_change_delegate_load_free(vm, skill, WHAT)?;
+
     // Preflight SkillEffectDefinitions: validate every entry, effect instigator, contexts, and modifier add probes.
-    let (_, grade) = read_int(vm, skill, "Grade", WHAT)?;
+    let (_, grade) = read_int_attr(vm, skill, "Grade", WHAT)?;
     let effect_instigator = get_effect_instigator(vm, skill)?;
     let (_, _, effect_defs) = read_struct_array(vm, def, "SkillEffectDefinitions", WHAT)?;
     let mut parsed_defs = Vec::with_capacity(effect_defs.len());
@@ -2215,10 +2640,10 @@ fn skill_activate_inner(vm: &mut Vm, skill: ObjRef) -> Result<bool, VmError> {
 
     // Preflight SkillActivationActions (ClientConsoleCommand) and SkillVisionModeCoordinatedEffect (AddVisionModeForPawns).
     let is_wpc = match inst_opt {
-        Some(inst) => is_a(&vm.space, inst, "WillowGame.WillowPlayerController")?,
+        Some(inst) => class_is_a(&vm.space, vm.space.heap.get(inst)?.class, "WillowGame.WillowPlayerController"),
         None => false,
     };
-    let activation_actions = read_opt_str_array(vm, def, "SkillActivationActions", WHAT)?;
+    let activation_actions = read_opt_skill_action_commands(vm, def, "SkillActivationActions", WHAT)?;
     if is_wpc && !activation_actions.is_empty() && !headless_presentation(vm) {
         return Err(NotYet::not_ported(
             "Skill.Activate: PlayerController.ClientConsoleCommand for SkillActivationActions (enable HeadlessPresentation in Off)",
@@ -2237,14 +2662,26 @@ fn skill_activate_inner(vm: &mut Vm, skill: ObjRef) -> Result<bool, VmError> {
 
     check_write(vm, skill, state_prop, &Value::Byte(new_state.byte()), WHAT)?;
 
-    // --- COMMIT (exact §4 order) ---
+    // --- COMMIT (exact §4 / cooked Skill.Activate order) ---
     // 1. Set SkillState.
     vm.space.write(skill, PropAddr::scalar(state_prop), Value::Byte(new_state.byte()))?;
     // 2. Record ActivatedTime.
     if let Some(ap) = activated_slot {
         vm.space.write(skill, PropAddr::scalar(ap), Value::Float(now))?;
     }
-    // 3. BehaviorKernel registration (already preflighted strict for non-None BehaviorProviderDefinition).
+    // 3. BehaviorKernel consumer registration (when bound).
+    if let Some(reg_fn) = bk_register {
+        let handle = vm.call(reg_fn, None, vec![Value::Object(Some(skill))])?.ret;
+        if let Some(hp) = consumer_handle_prop {
+            vm.space.write(skill, PropAddr::scalar(hp), handle.clone())?;
+        }
+        if let Some(init_fn) = bk_init {
+            vm.call(init_fn, None, vec![handle.clone(), Value::Object(bpd)])?;
+        }
+        if let Some(begin_fn) = bk_begin {
+            vm.call(begin_fn, None, vec![handle])?;
+        }
+    }
     // 4. BuildSkillEffects -> AddSkillEffect per entry.
     for ed in effect_defs {
         add_skill_effect(vm, skill, effect_instigator, ed)?;
@@ -2269,7 +2706,11 @@ fn skill_activate_inner(vm: &mut Vm, skill: ObjRef) -> Result<bool, VmError> {
             client_console_command(vm, inst, cmd)?;
         }
     }
-    // 10. AddVisionModeForPawns if SkillVisionModeCoordinatedEffect != None.
+    // 10. Invoke OnSkillStateChanged(self, true) if bound.
+    if let Some((target, del_fn)) = state_changed_delegate {
+        vm.call(del_fn, Some(target), vec![Value::Object(Some(skill)), Value::Bool(true)])?;
+    }
+    // 11. AddVisionModeForPawns if SkillVisionModeCoordinatedEffect != None.
     if vision_effect.is_some() {
         add_vision_mode_for_pawns(vm, skill)?;
     }
@@ -2302,7 +2743,7 @@ fn skill_deactivate_inner(vm: &mut Vm, skill: ObjRef) -> Result<(), VmError> {
     let is_wpc = match inst_opt {
         Some(inst) => {
             ensure_resident(vm, inst, WHAT)?;
-            is_a(&vm.space, inst, "WillowGame.WillowPlayerController")?
+            class_is_a(&vm.space, vm.space.heap.get(inst)?.class, "WillowGame.WillowPlayerController")
         }
         None => false,
     };
@@ -2311,7 +2752,7 @@ fn skill_deactivate_inner(vm: &mut Vm, skill: ObjRef) -> Result<(), VmError> {
         Some(def) => {
             ensure_resident(vm, def, WHAT)?;
             (
-                read_opt_str_array(vm, def, "SkillDeactivationActions", WHAT)?,
+                read_opt_skill_action_commands(vm, def, "SkillDeactivationActions", WHAT)?,
                 read_opt_obj(vm, def, "ActionSkillArchetype", WHAT)?.and_then(|(_, o)| o),
                 read_opt_obj(vm, def, "SkillVisionModeCoordinatedEffect", WHAT)?.and_then(|(_, o)| o),
             )
@@ -2320,20 +2761,13 @@ fn skill_deactivate_inner(vm: &mut Vm, skill: ObjRef) -> Result<(), VmError> {
     };
 
     // --- STRICT PREFLIGHT BEFORE MUTATING ---
-    if is_wpc && !deactivation_actions.is_empty() && !headless_presentation(vm) {
-        return Err(NotYet::not_ported(
-            "Skill.Deactivate: PlayerController.ClientConsoleCommand for SkillDeactivationActions (enable HeadlessPresentation in Off)",
-            RECORD,
-        )
-        .into());
-    }
-    if vision_effect.is_some() && !headless_presentation(vm) {
-        return Err(NotYet::not_ported(
-            "Skill.Deactivate: Skill.RemoveVisionModeFromPawns for SkillVisionModeCoordinatedEffect (enable HeadlessPresentation in Off)",
-            RECORD,
-        )
-        .into());
-    }
+    preflight_skill_deactivate_checks(vm, skill, WHAT)?;
+    let state_changed_delegate = resolve_state_change_delegate_load_free(vm, skill, WHAT)?;
+    let bk_unregister = behavior_kernel_fn_bound_load_free(vm, BK_UNREGISTER);
+    let consumer_handle = match opt_prop_scalar(vm, skill, "ConsumerHandle", WHAT)? {
+        Some((hp, _)) => Some(vm.space.read(skill, PropAddr::scalar(hp))?.clone()),
+        None => None,
+    };
 
     let inst_pawn = resolve_instigator_pawn(vm, inst_opt, WHAT)?;
     let action_ended_fn = if archetype.is_some() {
@@ -2354,10 +2788,8 @@ fn skill_deactivate_inner(vm: &mut Vm, skill: ObjRef) -> Result<(), VmError> {
     };
 
     let remove_ops = plan_adjust_modifiers(vm, skill, AdjustModifierMode::RemoveModifier, WHAT)?;
-    check_write(vm, skill, effects_prop, &Value::array(Vec::new()), WHAT)?;
-    check_write(vm, skill, state_prop, &Value::Byte(SkillState::Deactivated.byte()), WHAT)?;
 
-    // --- COMMIT (exact §4 order) ---
+    // --- COMMIT (exact §4 / cooked Skill.Deactivate order) ---
     // 1. NotifySkillEvent(1 = SkillDeactivated).
     fire_skill_event_if_declared(vm, skill, SKILL_EVENT_DEACTIVATED)?;
     // 2. SkillDeactivationActions via ClientConsoleCommand.
@@ -2372,13 +2804,21 @@ fn skill_deactivate_inner(vm: &mut Vm, skill: ObjRef) -> Result<(), VmError> {
     vm.space.write(skill, PropAddr::scalar(effects_prop), Value::array(Vec::new()))?;
     // 5. Set SkillState = Deactivated (0).
     vm.space.write(skill, PropAddr::scalar(state_prop), Value::Byte(SkillState::Deactivated.byte()))?;
-    // 6. ActionSkillEnded() if ActionSkillArchetype != None.
+    // 6. Invoke OnSkillStateChanged(self, false) if bound.
+    if let Some((target, del_fn)) = state_changed_delegate {
+        vm.call(del_fn, Some(target), vec![Value::Object(Some(skill)), Value::Bool(false)])?;
+    }
+    // 7. ActionSkillEnded() if ActionSkillArchetype != None.
     if let Some((pawn, f)) = action_ended_fn {
         vm.call(f, Some(pawn), Vec::new())?;
     }
-    // 7. RemoveVisionModeFromPawns() if SkillVisionModeCoordinatedEffect != None.
+    // 8. RemoveVisionModeFromPawns() if SkillVisionModeCoordinatedEffect != None.
     if vision_effect.is_some() {
         remove_vision_mode_from_pawns(vm, skill)?;
+    }
+    // 9. ForceUnregisterBehaviorConsumer(ConsumerHandle) when bound.
+    if let (Some(unreg_fn), Some(handle)) = (bk_unregister, consumer_handle) {
+        vm.call(unreg_fn, None, vec![handle])?;
     }
     Ok(())
 }
@@ -2433,8 +2873,12 @@ fn skill_resume_inner(vm: &mut Vm, skill: ObjRef) -> Result<(), VmError> {
     Ok(())
 }
 
-/// `SkillEffectManager.DeferActivateSkill(...)` in `ParityMode::Off` (§4, UNVERIFIED): appends a deferred activation
-/// entry to [`SkillManagerState`] when `bAllowSkillActivation` is false.
+/// `SkillEffectManager.DeferActivateSkill(...)` in `ParityMode::Off` (§4, UNVERIFIED):
+/// validates `manager`, the canonical `WillowGame.SkillEffectManager.DeferredSkillActivationData` struct layout
+/// (all 5 reflected fields: `SkillInstigator`, `Definition`, `AdditionalSkillTarget`, `SkillGrade`,
+/// `StateChangeDelegate`), and `DeferredSkillActivationList`, then dry-runs and appends the entry to the reflected
+/// `DeferredSkillActivationList` read by `ow-combat::skill_event::notify_skill_event`. Returns the 0-based index of
+/// the appended entry.
 pub fn defer_activate_skill(
     vm: &mut Vm,
     manager: ObjRef,
@@ -2442,17 +2886,112 @@ pub fn defer_activate_skill(
     definition: Option<ObjRef>,
     additional_target: Option<ObjRef>,
     grade: i32,
-) -> Result<(), VmError> {
-    ensure_resident(vm, manager, MANAGER_DEFER_ACTIVATE_SKILL)?;
-    let state = skill_manager_state(vm)?;
-    state.borrow_mut().deferred.push(DeferredActivation {
-        manager,
-        instigator,
-        definition,
-        additional_target,
-        grade,
-    });
-    Ok(())
+    state_change_delegate: Value,
+) -> Result<i32, VmError> {
+    const WHAT: &str = MANAGER_DEFER_ACTIVATE_SKILL;
+    ensure_resident(vm, manager, WHAT)?;
+
+    // Normalize/validate StateChangeDelegate before touching the destination list.
+    let delegate_val = match state_change_delegate {
+        Value::None => Value::Delegate(None),
+        Value::Delegate(d) => {
+            if let Some(dv) = &d
+                && let Some(obj) = dv.object
+            {
+                let _ = vm.space.heap.get(obj)?;
+            }
+            Value::Delegate(d)
+        }
+        other => {
+            return Err(script_error(
+                WHAT,
+                format!("StateChangeDelegate holds {}, not a delegate", other.kind_name()),
+            ));
+        }
+    };
+
+    // Validate `DeferredSkillActivationList` matches the canonical `DeferredSkillActivationData` struct.
+    let (deferred_prop, elem_sid, mut existing) =
+        read_struct_array(vm, manager, "DeferredSkillActivationList", WHAT)?;
+    let canonical_sid = vm
+        .space
+        .classes
+        .struct_by_path(DEFERRED_ACTIVATION_STRUCT)
+        .ok_or_else(|| script_error(WHAT, format!("{DEFERRED_ACTIVATION_STRUCT} is not declared")))?;
+    if elem_sid != canonical_sid {
+        let got = vm
+            .space
+            .classes
+            .struct_layout(elem_sid)
+            .map_or_else(|| format!("{elem_sid:?}"), |l| l.path().to_string());
+        return Err(script_error(
+            WHAT,
+            format!("DeferredSkillActivationList element struct is {got}, expected {DEFERRED_ACTIVATION_STRUCT}"),
+        ));
+    }
+    for item in &existing {
+        match item {
+            Value::Struct(s) if s.ty == canonical_sid => {}
+            Value::Struct(_) => {
+                return Err(script_error(
+                    WHAT,
+                    "DeferredSkillActivationList contains a struct of the wrong type",
+                ));
+            }
+            other => {
+                return Err(script_error(
+                    WHAT,
+                    format!("DeferredSkillActivationList contains {}, not a struct", other.kind_name()),
+                ));
+            }
+        }
+    }
+
+    // Build and validate all 5 reflected fields of `DeferredSkillActivationData`.
+    let mut entry = vm
+        .space
+        .classes
+        .struct_layout(canonical_sid)
+        .ok_or_else(|| script_error(WHAT, format!("{DEFERRED_ACTIVATION_STRUCT} has no layout")))?
+        .zero()
+        .clone();
+
+    let (inst_idx, inst_decl, _) = struct_field_decl(vm, &entry, "SkillInstigator", WHAT)?;
+    if !matches!(inst_decl.kind, PropKind::Object { .. } | PropKind::Interface { .. }) {
+        return Err(script_error(WHAT, "DeferredSkillActivationData.SkillInstigator is not an object"));
+    }
+    let (def_idx, def_decl, _) = struct_field_decl(vm, &entry, "Definition", WHAT)?;
+    if !matches!(def_decl.kind, PropKind::Object { .. } | PropKind::Interface { .. }) {
+        return Err(script_error(WHAT, "DeferredSkillActivationData.Definition is not an object"));
+    }
+    let (extra_idx, extra_decl, _) = struct_field_decl(vm, &entry, "AdditionalSkillTarget", WHAT)?;
+    if !matches!(extra_decl.kind, PropKind::Object { .. } | PropKind::Interface { .. }) {
+        return Err(script_error(WHAT, "DeferredSkillActivationData.AdditionalSkillTarget is not an object"));
+    }
+    let (grade_idx, grade_decl, _) = struct_field_decl(vm, &entry, "SkillGrade", WHAT)?;
+    if !matches!(grade_decl.kind, PropKind::Int) {
+        return Err(script_error(WHAT, "DeferredSkillActivationData.SkillGrade is not an int"));
+    }
+    let (del_idx, del_decl, _) = struct_field_decl(vm, &entry, "StateChangeDelegate", WHAT)?;
+    if !matches!(del_decl.kind, PropKind::Delegate) {
+        return Err(script_error(WHAT, "DeferredSkillActivationData.StateChangeDelegate is not a delegate"));
+    }
+
+    if let Some(sv) = entry.struct_mut() {
+        sv.fields[inst_idx] = Value::Object(instigator);
+        sv.fields[def_idx] = Value::Object(definition);
+        sv.fields[extra_idx] = Value::Object(additional_target);
+        sv.fields[grade_idx] = Value::Int(grade);
+        sv.fields[del_idx] = delegate_val;
+    }
+
+    let new_index = i32::try_from(existing.len())
+        .map_err(|_| script_error(WHAT, "DeferredSkillActivationList length overflowed i32"))?;
+    existing.push(entry);
+    let updated = Value::array(existing);
+    check_write(vm, manager, deferred_prop, &updated, WHAT)?;
+    vm.space.write(manager, PropAddr::scalar(deferred_prop), updated)?;
+    Ok(new_index)
 }
 
 fn defer_activate_skill_native(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
@@ -2470,8 +3009,18 @@ fn defer_activate_skill_native(c: &mut NativeCall<'_>) -> Result<Value, VmError>
     } else {
         0
     };
-    defer_activate_skill(c.vm, manager, inst, def, extra, grade)?;
-    Ok(Value::None)
+    let delegate = if c.has(4) {
+        c.arg(4)?.clone()
+    } else {
+        Value::Delegate(None)
+    };
+    let idx = defer_activate_skill(c.vm, manager, inst, def, extra, grade, delegate)?;
+    let returns_int = c
+        .vm
+        .function(c.function)
+        .and_then(|d| d.result.as_ref())
+        .is_some_and(|r| matches!(r.kind, PropKind::Int));
+    Ok(if returns_int { Value::Int(idx) } else { Value::None })
 }
 
 /// `SkillEffectManager.RefreshSkillsForInstigator(Controller)` in `ParityMode::Off` (§4, UNVERIFIED):
@@ -2640,7 +3189,15 @@ fn manager_activate_skill_inner(
     ensure_resident(vm, manager, WHAT)?;
     let allow = read_opt_bool(vm, manager, "bAllowSkillActivation", WHAT)?.map_or(true, |(_, b)| b);
     if !allow {
-        defer_activate_skill(vm, manager, instigator, definition, additional_target, grade)?;
+        let _ = defer_activate_skill(
+            vm,
+            manager,
+            instigator,
+            definition,
+            additional_target,
+            grade,
+            Value::Delegate(None),
+        )?;
         return Ok(false);
     }
     let (Some(inst), Some(def)) = (instigator, definition) else {
@@ -2654,33 +3211,44 @@ fn manager_activate_skill_inner(
     }
     let skill_type = parse_skill_type(vm, def, WHAT)?;
 
-    // Resolve Skill class: `Definition.SkillClass` if declared and non-None, else `WillowGame.Skill`.
+    // Resolve Skill class: `Definition.SkillClass` if declared and non-None (accepting `Value::Class` and
+    // validating load-free `WillowGame.Skill` ancestry), else `WillowGame.Skill`.
+    let default_skill_class = || {
+        vm.space
+            .classes
+            .by_path("WillowGame.Skill")
+            .ok_or_else(|| script_error(WHAT, "WillowGame.Skill class is not registered"))
+    };
     let skill_class = match opt_prop_scalar(vm, def, "SkillClass", WHAT)? {
         Some((p, decl)) => {
-            if !matches!(decl.kind, PropKind::Object { .. } | PropKind::Class { .. }) {
+            if !matches!(decl.kind, PropKind::Class { .. } | PropKind::Object { .. }) {
                 return Err(script_error(WHAT, "Definition.SkillClass is not a class/object reference"));
             }
-            match vm.space.read(def, PropAddr::scalar(p))? {
+            let cid = match vm.space.read(def, PropAddr::scalar(p))? {
+                Value::Class(Some(cid)) => *cid,
+                Value::Class(None) | Value::Object(None) | Value::None => default_skill_class()?,
                 Value::Object(Some(cls_obj)) => {
+                    ensure_resident(vm, *cls_obj, WHAT)?;
                     let cls_name = ow_attr::eval::object_path(&vm.space, *cls_obj);
                     vm.space
                         .classes
                         .by_path(&cls_name)
                         .ok_or_else(|| script_error(WHAT, format!("SkillClass {cls_name} is not a registered class")))?
                 }
-                Value::Object(None) | Value::None => vm
-                    .space
-                    .classes
-                    .by_path("WillowGame.Skill")
-                    .ok_or_else(|| script_error(WHAT, "WillowGame.Skill class is not registered"))?,
                 other => return Err(script_error(WHAT, format!("SkillClass holds {}", other.kind_name()))),
+            };
+            if !class_is_a(&vm.space, cid, "WillowGame.Skill") {
+                return Err(script_error(
+                    WHAT,
+                    format!(
+                        "Definition.SkillClass {} is not a subclass of WillowGame.Skill",
+                        vm.space.classes.layout(cid).path().as_str()
+                    ),
+                ));
             }
+            cid
         }
-        None => vm
-            .space
-            .classes
-            .by_path("WillowGame.Skill")
-            .ok_or_else(|| script_error(WHAT, "WillowGame.Skill class is not registered"))?,
+        None => default_skill_class()?,
     };
 
     let (active_prop, existing) = read_obj_array(vm, manager, "ActiveSkills", WHAT)?;
