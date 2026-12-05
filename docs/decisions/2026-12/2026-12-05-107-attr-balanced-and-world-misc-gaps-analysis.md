@@ -1,8 +1,8 @@
-# Decision 2026-12-05-107: native analysis closing attribute balanced-context, weapon-hold, proxy, and primitive-scale gaps
+## 2026-12-05: Native analysis closing attribute balanced-context, weapon-hold, proxy, and primitive-scale gaps
 
 AI-assisted (Antigravity).
 
-## Context
+### Context
 
 On `origin/main` (`67c36a1af`), five runtime modules retained **14 literal `NotYet.not_read` stops** (18 call sites)
 blocking clean reclassification or implementation:
@@ -17,7 +17,7 @@ In addition, three fitted or open items remained in their cited notes: `Attribut
 `GetFirstPersonWeaponHoldDef`, and the unnamed `Owner` object-flag bits and 16-byte `Scale` shift in
 `PrimitiveComponent.SetScale`.
 
-## Decision
+### Decision
 
 Record the own-words clean-room analysis in
 [NATIVE_ATTR_BALANCED_AND_WORLD_MISC_GAPS.md](../../verification/NATIVE_ATTR_BALANCED_AND_WORLD_MISC_GAPS.md), index it
@@ -51,7 +51,7 @@ production code edits for separate implementer lanes:
    primitives) and all 23 `Actor.ForceUpdateComponents(false)` bodies (322 actors), reclassifying `L119` and `L126`
    from `NotRead` to `NotPorted` / `LayerAbsent`.
 
-## Verification status
+### Verification status
 
 - **Verified against cooked packages (9 code packages):** class hierarchies, `AttributeDefinitionMultiContext`
   inheritance of `ContextResolverChain`, `BodyClassDefinition` having 0 subclasses, `CollisionChanged` 3-export
