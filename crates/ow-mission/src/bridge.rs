@@ -34,7 +34,8 @@
 //!   (presentation: no-ops), `PlayerController.IsPrimaryPlayer`;
 //! - the mission: `GetExperienceReward`, `GetGameStage`, `GetCurrencyRewardType`, `GetCurrencyReward`,
 //!   `ShouldGrantAlternateReward`, `GetItemRewardsForPlayer` (empty rewards only);
-//! - the globals: `GetWillowGlobals`, `GetGearboxGlobals`, `GetBehaviorKernel`, `GetGlobalsDefinition`;
+//! - the globals: `GetWillowGlobals`, `GetGearboxGlobals`, `GetGearboxEngineGlobals` (Off only), `GetBehaviorKernel`,
+//!   `GetGlobalsDefinition`;
 //!   `WorldInfo.IsMenuLevel`, `Actor.IsPlayerOwned`; the pawn's `GetAWillowPawn` and `SetGameStage`;
 //! - with the director placed, his use chain (`ResolveBehaviorProviderDefinitionReference`, `GetBehaviorContext`,
 //!   the `ClientGFxPlayMovie` override) and the mission screen's stand-in. The behavior kernel's natives
@@ -46,8 +47,8 @@
 //! 8; Off only). On a world the map load built, the bridge makes none of the graph's objects: it takes the map's
 //! `WorldInfo`, its `GRI` and the GRI's `MissionTracker`, the world's first local player controller and its PRI, and
 //! the world's globals object. Every one of them is read before the first write, and a missing one is a `NotYet`. It
-//! binds none of the four globals natives (`GetWillowGlobals`, `GetGearboxGlobals`, `GetGlobalsDefinition`,
-//! `GetBehaviorKernel`): on that route each has one owner (`ow_inventory::globals::register`,
+//! binds none of the five globals natives (`GetWillowGlobals`, `GetGearboxGlobals`, `GetGearboxEngineGlobals`,
+//! `GetGlobalsDefinition`, `GetBehaviorKernel`): on that route each has one owner (`ow_inventory::globals::register`,
 //! `ow_behavior::kernel::natives::register_kernel_getter`), which must have bound it first. It then does what the C++
 //! bridge did and the script does not: the playthrough record (a labelled harness input, Q6), the natives, the
 //! mission data validation reply and the tracker's hooks. The player's pawn is the controller's possessed `Pawn`,
@@ -798,10 +799,11 @@ pub fn waypoint_on_map(path: &str) -> String {
     format!("the waypoint {path} on the map world (the map load did not place it)")
 }
 
-/// The four globals natives, which the bridge binds on its own route and leaves to their owners on the map route.
-pub const GLOBALS_NATIVES: [&str; 4] = [
+/// The five globals natives, which the bridge binds on its own route and leaves to their owners on the map route.
+pub const GLOBALS_NATIVES: [&str; 5] = [
     "WillowGame.WillowGlobals.GetWillowGlobals",
     "GearboxFramework.GearboxGlobals.GetGearboxGlobals",
+    "Engine.GearboxEngineGlobals.GetGearboxEngineGlobals",
     "GearboxFramework.GearboxGlobals.GetBehaviorKernel",
     "WillowGame.WillowGlobals.GetGlobalsDefinition",
 ];
@@ -1179,6 +1181,13 @@ impl MissionScript {
             ];
             for (path, body) in OFF_ONLY {
                 bind_optional(vm, path, self.native(path, body))?;
+            }
+            // Engine.GearboxEngineGlobals.GetGearboxEngineGlobals (NATIVE_ACTOR_DESTROY_ENGINE_NOTIFICATION.md,
+            // NATIVE_WILLOW_GLOBALS.md; UNVERIFIED): same world globals singleton in Off only; Reference unchanged,
+            // and adopted map-route worlds leave it to `ow_inventory::globals::register` (zero shadows).
+            if !self.inner.adopted {
+                let path = "Engine.GearboxEngineGlobals.GetGearboxEngineGlobals";
+                bind_optional(vm, path, self.native(path, MissionScript::n_globals))?;
             }
         }
         bind(
