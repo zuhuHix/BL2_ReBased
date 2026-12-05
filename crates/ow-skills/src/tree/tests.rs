@@ -1457,7 +1457,7 @@ fn sol_r1_register_query_natives_defers_markers_for_iterators_and_action_skill_u
         .declare_function(
             FunctionDecl::native(
                 ObjectPath::parse(ALL_SKILLS_OF_TYPE).unwrap(),
-                "PlayerSkillTree.AllSkillsOfType(byte,out object)",
+                ALL_SKILLS_OF_TYPE_KEY,
             )
             .with_owner(pst_cls)
             .with_params(vec![p_type.clone(), p_out.clone()]),
@@ -1467,7 +1467,7 @@ fn sol_r1_register_query_natives_defers_markers_for_iterators_and_action_skill_u
         .declare_function(
             FunctionDecl::native(
                 ObjectPath::parse(ALL_SKILLS).unwrap(),
-                "PlayerSkillTree.AllSkills(out object)",
+                ALL_SKILLS_KEY,
             )
             .with_owner(pst_cls)
             .with_params(vec![p_out]),
@@ -1523,23 +1523,28 @@ fn sol_r1_register_query_natives_defers_markers_for_iterators_and_action_skill_u
         vm.declare_method(pst_cls, name, None, fid).unwrap();
     }
 
+    // 2b. Canonical iterator keys were bound eagerly by the single earlier init::Pack::register call, so late
+    //     declarations with canonical keys resolve immediately WITHOUT a second registration call (Sol r2 Low).
+    assert!(
+        vm.iterator_for(f_of_type).is_some(),
+        "AllSkillsOfType canonical iterator must resolve immediately after a single init::Pack::register"
+    );
+    assert!(
+        vm.iterator_for(f_all).is_some(),
+        "AllSkills canonical iterator must resolve immediately after a single init::Pack::register"
+    );
+
     assert!(!vm.is_bound_unaudited(f_trained));
     assert!(!vm.is_bound_unaudited(f_action));
     assert!(!vm.is_bound_unaudited(f_init));
 
-    // 3. Registering tree::Pack now binds both iterators and all three natives cleanly.
+    // 3. Registering tree::Pack now binds the three natives cleanly with 0 duplicate-iterator errors.
     Pack.register(&mut vm).unwrap();
     assert!(vm.is_bound_unaudited(f_trained), "HasTrainedASkillOfType must bind once declared");
     assert!(vm.is_bound_unaudited(f_action), "GetActionSkill must bind once declared");
     assert!(vm.is_bound_unaudited(f_init), "Initialize must bind once declared");
-    assert!(
-        vm.iterator_for(f_of_type).is_some(),
-        "AllSkillsOfType iterator must bind once declared after earlier init::Pack"
-    );
-    assert!(
-        vm.iterator_for(f_all).is_some(),
-        "AllSkills iterator must bind once declared after earlier init::Pack"
-    );
+    assert!(vm.iterator_for(f_of_type).is_some());
+    assert!(vm.iterator_for(f_all).is_some());
 
     // 4. Subsequent re-registration of both packs remains idempotent (0 duplicate iterator errors, 0 shadows).
     register_query_natives(&mut vm).unwrap();

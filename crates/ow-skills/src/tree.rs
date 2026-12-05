@@ -46,8 +46,12 @@ pub const RECORD: &str = "NATIVE_SKILLS.md sections 2-3";
 pub const RECORD_UNINIT: &str = "docs/verification/NATIVE_L3_L5_TAIL.md (section 3)";
 /// Iterator path for `PlayerSkillTree.AllSkillsOfType`.
 pub const ALL_SKILLS_OF_TYPE: &str = "WillowGame.PlayerSkillTree.AllSkillsOfType";
+/// Canonical native iterator key for `PlayerSkillTree.AllSkillsOfType(byte,object)` (from PR `#855`).
+pub const ALL_SKILLS_OF_TYPE_KEY: &str = "PlayerSkillTree.AllSkillsOfType(byte,object)";
 /// Iterator path for `PlayerSkillTree.AllSkills`.
 pub const ALL_SKILLS: &str = "WillowGame.PlayerSkillTree.AllSkills";
+/// Canonical native iterator key for `PlayerSkillTree.AllSkills(object)`.
+pub const ALL_SKILLS_KEY: &str = "PlayerSkillTree.AllSkills(object)";
 /// Function path for `PlayerSkillTree.HasTrainedASkillOfType`.
 pub const HAS_TRAINED_OF_TYPE: &str = "WillowGame.PlayerSkillTree.HasTrainedASkillOfType";
 /// Function path for `PlayerSkillTree.GetActionSkill`.
@@ -1266,7 +1270,9 @@ fn get_action_skill_native(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
 /// zero `native_shadows()`.
 #[derive(Default)]
 struct TreeQueryBound {
+    all_skills_of_type_canonical: bool,
     all_skills_of_type: bool,
+    all_skills_canonical: bool,
     all_skills: bool,
     get_action_skill: bool,
 }
@@ -1324,27 +1330,51 @@ pub fn register_query_natives(vm: &mut Vm) -> Result<(), VmError> {
     }
     install(vm)?;
     let state = tree_query_bound(vm)?;
-    let (bound_of_type, bound_all, bound_action) = {
+    let (bound_of_type_canon, bound_of_type, bound_all_canon, bound_all, bound_action) = {
         let g = state
             .try_borrow()
             .map_err(|_| VmError::ServiceBorrowed("ow_skills::tree::TreeQueryBound"))?;
-        (g.all_skills_of_type, g.all_skills, g.get_action_skill)
+        (
+            g.all_skills_of_type_canonical,
+            g.all_skills_of_type,
+            g.all_skills_canonical,
+            g.all_skills,
+            g.get_action_skill,
+        )
     };
+    if !bound_of_type_canon {
+        vm.register_iterator(ALL_SKILLS_OF_TYPE_KEY, Rc::new(all_skills_of_type_iter))?;
+        state
+            .try_borrow_mut()
+            .map_err(|_| VmError::ServiceBorrowed("ow_skills::tree::TreeQueryBound"))?
+            .all_skills_of_type_canonical = true;
+    }
     if !bound_of_type
         && let Some(id) = find_willow_function_if_any(vm, ALL_SKILLS_OF_TYPE)?
         && let Some(key) = vm.function(id).and_then(|d| d.native_key.clone())
     {
-        vm.register_iterator(&key, Rc::new(all_skills_of_type_iter))?;
+        if key != ALL_SKILLS_OF_TYPE_KEY {
+            vm.register_iterator(&key, Rc::new(all_skills_of_type_iter))?;
+        }
         state
             .try_borrow_mut()
             .map_err(|_| VmError::ServiceBorrowed("ow_skills::tree::TreeQueryBound"))?
             .all_skills_of_type = true;
     }
+    if !bound_all_canon {
+        vm.register_iterator(ALL_SKILLS_KEY, Rc::new(all_skills_iter))?;
+        state
+            .try_borrow_mut()
+            .map_err(|_| VmError::ServiceBorrowed("ow_skills::tree::TreeQueryBound"))?
+            .all_skills_canonical = true;
+    }
     if !bound_all
         && let Some(id) = find_willow_function_if_any(vm, ALL_SKILLS)?
         && let Some(key) = vm.function(id).and_then(|d| d.native_key.clone())
     {
-        vm.register_iterator(&key, Rc::new(all_skills_iter))?;
+        if key != ALL_SKILLS_KEY {
+            vm.register_iterator(&key, Rc::new(all_skills_iter))?;
+        }
         state
             .try_borrow_mut()
             .map_err(|_| VmError::ServiceBorrowed("ow_skills::tree::TreeQueryBound"))?
