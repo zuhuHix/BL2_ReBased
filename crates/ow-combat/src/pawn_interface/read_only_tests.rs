@@ -58,83 +58,117 @@ fn real_class(t: &mut ScriptToy, name: &str, super_ref: i32, within: i32, flags:
 
 /// The invented `Engine.upk` (module notes).
 fn engine() -> Vec<u8> {
-    let mut t = ScriptToy::with_imports(&["Class", "ObjectProperty"]);
+    let mut t = ScriptToy::with_imports(&["Class", "ObjectProperty", "BoolProperty"]);
     let object = real_class(&mut t, "Object", 0, 1, 2, &[]);
     let thing = real_class(&mut t, "IToyThing", object, object, INTERFACE, &[]);
     let world = real_class(&mut t, "IWorldBody", object, object, INTERFACE, &[]);
     real_class(&mut t, "ISoundBehavior", object, object, INTERFACE, &[]);
     let other = real_class(&mut t, "IOther", object, object, INTERFACE, &[]);
-    // `Controller` carries the native bit, as the read classes do (review r1 of #640, item 1).
-    let controller = real_class(&mut t, "Controller", object, object, NATIVE, &[]);
+    let anim = real_class(&mut t, "IAnimBehavior", object, object, INTERFACE, &[]);
+    let balanced = real_class(&mut t, "IBalancedActor", object, object, INTERFACE, &[]);
+    let actor = real_class(&mut t, "Actor", object, object, NATIVE, &[]);
+    let controller = real_class(&mut t, "Controller", actor, object, NATIVE, &[]);
     for field in ["Pawn", "PlayerReplicationInfo"] {
         t.prop("Object", controller, field, 0, object);
     }
+    t.prop("Bool", controller, "bIsHumanPlayer", 0, 0);
     real_class(&mut t, "ListingController", controller, object, 2, &[thing, world]);
     real_class(&mut t, "OtherController", controller, object, 2, &[other]);
     real_class(&mut t, "ColdController", controller, object, 2, &[other]);
-    real_class(&mut t, "PlayerController", controller, object, 2, &[]);
-    // Lane FOLLOWUP-602-CLASS-POLICY: a native class under `Controller` whose answer was not read, listing the
-    // interface, and its script child; and a native class for the accessor-apart case.
-    let native = real_class(&mut t, "NativeController", controller, object, NATIVE, &[thing]);
-    real_class(&mut t, "ScriptUnderNative", native, object, 2, &[]);
-    real_class(&mut t, "AccessorController", controller, object, NATIVE, &[thing]);
-    // Review r1 of #640, item 2: a second unread native under the first (the nearest wins), and a class whose body
-    // does not decode (its export names another super than its body: the decoder's "super differs").
-    real_class(&mut t, "NativeUnderNative", native, object, NATIVE, &[]);
-    {
-        let at = t.p.next_export();
-        let body = class_body(&mut t.p, &ClassBodySpec::new(controller, object, at + 1));
-        let mut export = Export::new(0, "UndecodableController", body);
-        export.super_ = native;
-        assert_eq!(t.p.add_export_with(export), at);
-        let mut default = ints(&[0]);
-        default.extend_from_slice(&t.none);
-        t.p.add_export_with(Export::new(at, "Default__UndecodableController", default));
-    }
-    // The production line's first read class below `Controller` (the rest are in [`gearbox`] and [`willow`]).
+    let player = real_class(&mut t, "PlayerController", controller, object, NATIVE, &[]);
+    real_class(&mut t, "DebugCameraController", player, object, NATIVE, &[]);
+    real_class(&mut t, "Admin", player, object, 2, &[]);
     real_class(&mut t, "AIController", controller, object, NATIVE, &[]);
     let mind = real_class(&mut t, "ToyMind", controller, object, 2, &[]);
     t.prop("Object", mind, "MyWillowPawn", 0, object);
     real_class(&mut t, "BareController", object, object, 2, &[thing]);
-    let pawn = real_class(&mut t, "Pawn", object, object, 2, &[]);
+    let pawn = real_class(&mut t, "Pawn", actor, object, NATIVE, &[]);
     for field in ["Controller", "DrivenVehicle", "Mesh"] {
         t.prop("Object", pawn, field, 0, object);
     }
     real_class(&mut t, "ThingPawn", pawn, object, 2, &[thing]);
     real_class(&mut t, "WorldPawn", pawn, object, 2, &[world]);
-    real_class(&mut t, "ToyAIPawn", pawn, object, 2, &[]);
+    let ai_pawn = real_class(&mut t, "ToyAIPawn", pawn, object, 2, &[]);
+    t.prop("Object", ai_pawn, "PlayerMaster", 0, object);
     real_class(&mut t, "EchoPawn", pawn, object, 2, &[]);
-    real_class(&mut t, "Vehicle", pawn, object, 2, &[]);
+    let vehicle = real_class(&mut t, "Vehicle", pawn, object, NATIVE, &[]);
+    t.prop("Object", vehicle, "Driver", 0, object);
+    real_class(&mut t, "BalancedVehicle", vehicle, object, 2, &[balanced]);
+    let actor_component = real_class(&mut t, "ActorComponent", object, object, NATIVE, &[]);
+    t.prop("Object", actor_component, "Owner", 0, actor);
+    t.prop("Bool", actor_component, "bAttached", 0, 0);
+    real_class(&mut t, "ToyCustomComponent", actor_component, object, 2, &[]);
+    real_class(&mut t, "AnimMeshComponent", actor_component, object, 2, &[anim]);
+    real_class(&mut t, "EchoOwnerActor", actor, object, 2, &[other]);
     real_class(&mut t, "ToyPRI", object, object, 2, &[thing]);
     real_class(&mut t, "ToyNotPorted", object, object, 2, &[]);
     t.build()
 }
 
-/// The invented `GearboxFramework.upk`: `GearboxAIController` under `Engine.AIController`, and `GearboxMind` under it,
-/// both with the native bit (review r1 of #640, item 1).
-fn gearbox() -> Vec<u8> {
+/// The invented `GameFramework.upk`: `GamePlayerController` under `Engine.PlayerController`.
+fn game_framework() -> Vec<u8> {
     let mut t = ScriptToy::with_imports(&["Class"]);
     let engine = t.p.add_import("Core", "Package", 0, "Engine");
     let object = t.p.add_import("Core", "Class", engine, "Object");
-    let ai = t.p.add_import("Core", "Class", engine, "AIController");
-    let gai = real_class(&mut t, "GearboxAIController", ai, object, NATIVE, &[]);
-    real_class(&mut t, "GearboxMind", gai, object, NATIVE, &[]);
+    let player = t.p.add_import("Core", "Class", engine, "PlayerController");
+    real_class(&mut t, "GamePlayerController", player, object, NATIVE, &[]);
     t.build()
 }
 
-/// The invented `WillowGame.upk`: `WillowMind` under `GearboxFramework.GearboxMind` with `MyWillowPawn`, an unread
-/// native child of it (`ToyNativeMind`), and `WillowPlayerController` under `Engine.PlayerController`.
+/// The invented `GearboxFramework.upk`: `IAIInterface`, `GearboxAIController`, `GearboxMind`,
+/// `GearboxPlayerController`, and `AIComponent`.
+fn gearbox() -> Vec<u8> {
+    let mut t = ScriptToy::with_imports(&["Class"]);
+    let engine = t.p.add_import("Core", "Package", 0, "Engine");
+    let gf = t.p.add_import("Core", "Package", 0, "GameFramework");
+    let object = t.p.add_import("Core", "Class", engine, "Object");
+    let ai = t.p.add_import("Core", "Class", engine, "AIController");
+    let gpc = t.p.add_import("Core", "Class", gf, "GamePlayerController");
+    let comp = t.p.add_import("Core", "Class", engine, "ActorComponent");
+    real_class(&mut t, "IAIInterface", object, object, INTERFACE, &[]);
+    let gai = real_class(&mut t, "GearboxAIController", ai, object, NATIVE, &[]);
+    real_class(&mut t, "GearboxMind", gai, object, NATIVE, &[]);
+    real_class(&mut t, "GearboxPlayerController", gpc, object, NATIVE, &[]);
+    real_class(&mut t, "AIComponent", comp, object, NATIVE, &[]);
+    t.build()
+}
+
+/// The invented `WillowGame.upk`: `IWeatherBehavior`, `IPlayerMaster`, `WillowMind`, `WillowPlayerController`,
+/// `WillowPendingLevelPlayerController`, `WillowVehicle`, `WillowVehicle_WheeledVehicle`, `WillowWeaponPawn`,
+/// `WillowAIComponent`, `WillowAIBlackboardComponent`, plus test subclasses implementing `IWeatherBehavior`,
+/// `IAIInterface`, `IAnimBehavior`, and `IBalancedActor`.
 fn willow() -> Vec<u8> {
     let mut t = ScriptToy::with_imports(&["Class", "ObjectProperty"]);
     let engine = t.p.add_import("Core", "Package", 0, "Engine");
     let gearbox = t.p.add_import("Core", "Package", 0, "GearboxFramework");
     let object = t.p.add_import("Core", "Class", engine, "Object");
-    let player = t.p.add_import("Core", "Class", engine, "PlayerController");
+    let pawn = t.p.add_import("Core", "Class", engine, "Pawn");
+    let vehicle = t.p.add_import("Core", "Class", engine, "Vehicle");
+    let anim = t.p.add_import("Core", "Class", engine, "IAnimBehavior");
+    let balanced = t.p.add_import("Core", "Class", engine, "IBalancedActor");
+    let ai_iface = t.p.add_import("Core", "Class", gearbox, "IAIInterface");
+    let gpc = t.p.add_import("Core", "Class", gearbox, "GearboxPlayerController");
     let gearbox_mind = t.p.add_import("Core", "Class", gearbox, "GearboxMind");
+    let ai_comp = t.p.add_import("Core", "Class", gearbox, "AIComponent");
+    let weather = real_class(&mut t, "IWeatherBehavior", object, object, INTERFACE, &[]);
+    real_class(&mut t, "IPlayerMaster", object, object, INTERFACE, &[]);
     let mind = real_class(&mut t, "WillowMind", gearbox_mind, object, NATIVE, &[]);
     t.prop("Object", mind, "MyWillowPawn", 0, object);
-    real_class(&mut t, "ToyNativeMind", mind, object, NATIVE, &[]);
-    real_class(&mut t, "WillowPlayerController", player, object, NATIVE, &[]);
+    let wpc = real_class(&mut t, "WillowPlayerController", gpc, object, NATIVE, &[]);
+    t.prop("Object", wpc, "MyWillowPawn", 0, object);
+    real_class(&mut t, "WillowPendingLevelPlayerController", wpc, object, 2, &[]);
+    real_class(&mut t, "WeatherController", wpc, object, 2, &[weather]);
+    real_class(&mut t, "WeatherPawn", pawn, object, 2, &[weather]);
+    real_class(&mut t, "WeatherVehicle", vehicle, object, 2, &[weather]);
+    real_class(&mut t, "WeatherPRI", object, object, 2, &[weather]);
+    real_class(&mut t, "AIPawn", pawn, object, 2, &[ai_iface]);
+    real_class(&mut t, "AIPRI", object, object, 2, &[ai_iface]);
+    let wv = real_class(&mut t, "WillowVehicle", vehicle, object, NATIVE, &[]);
+    real_class(&mut t, "WillowVehicle_WheeledVehicle", wv, object, NATIVE, &[ai_iface, anim]);
+    let wwp = real_class(&mut t, "WillowWeaponPawn", vehicle, object, NATIVE, &[balanced]);
+    t.prop("Object", wwp, "MyVehicle", 0, object);
+    let wai_comp = real_class(&mut t, "WillowAIComponent", ai_comp, object, NATIVE, &[]);
+    real_class(&mut t, "WillowAIBlackboardComponent", wai_comp, object, NATIVE, &[]);
     t.build()
 }
 
@@ -155,21 +189,22 @@ fn objects() -> Vec<u8> {
 }
 
 /// The classes the tests resolve at set-up (all but `ColdController`).
-const RESOLVED: [&str; 23] = [
-    "Engine.NativeUnderNative",
-    "Engine.AIController",
-    "Engine.NativeController",
-    "Engine.ScriptUnderNative",
-    "Engine.AccessorController",
+const RESOLVED: [&str; 27] = [
     "Engine.Object",
+    "Engine.Actor",
     "Engine.IToyThing",
     "Engine.IWorldBody",
     "Engine.ISoundBehavior",
     "Engine.IOther",
+    "Engine.IAnimBehavior",
+    "Engine.IBalancedActor",
     "Engine.Controller",
     "Engine.ListingController",
     "Engine.OtherController",
     "Engine.PlayerController",
+    "Engine.DebugCameraController",
+    "Engine.Admin",
+    "Engine.AIController",
     "Engine.ToyMind",
     "Engine.BareController",
     "Engine.Pawn",
@@ -177,17 +212,43 @@ const RESOLVED: [&str; 23] = [
     "Engine.WorldPawn",
     "Engine.ToyAIPawn",
     "Engine.EchoPawn",
+    "Engine.Vehicle",
+    "Engine.BalancedVehicle",
+    "Engine.ActorComponent",
+    "Engine.ToyCustomComponent",
+    "Engine.AnimMeshComponent",
+];
+
+const RESOLVED_EXTRA: [&str; 3] = [
+    "Engine.EchoOwnerActor",
     "Engine.ToyPRI",
     "Engine.ToyNotPorted",
 ];
 
-/// The production classes of [`gearbox`] and [`willow`].
-const PRODUCTION: [&str; 5] = [
+/// The production classes of [`game_framework`], [`gearbox`], and [`willow`].
+const PRODUCTION: [&str; 22] = [
+    "GameFramework.GamePlayerController",
+    "GearboxFramework.IAIInterface",
     "GearboxFramework.GearboxAIController",
     "GearboxFramework.GearboxMind",
+    "GearboxFramework.GearboxPlayerController",
+    "GearboxFramework.AIComponent",
+    "WillowGame.IWeatherBehavior",
+    "WillowGame.IPlayerMaster",
     "WillowGame.WillowMind",
-    "WillowGame.ToyNativeMind",
     "WillowGame.WillowPlayerController",
+    "WillowGame.WillowPendingLevelPlayerController",
+    "WillowGame.WeatherController",
+    "WillowGame.WeatherPawn",
+    "WillowGame.WeatherVehicle",
+    "WillowGame.WeatherPRI",
+    "WillowGame.AIPawn",
+    "WillowGame.AIPRI",
+    "WillowGame.WillowVehicle",
+    "WillowGame.WillowVehicle_WheeledVehicle",
+    "WillowGame.WillowWeaponPawn",
+    "WillowGame.WillowAIComponent",
+    "WillowGame.WillowAIBlackboardComponent",
 ];
 
 struct Env {
@@ -218,25 +279,27 @@ impl Env {
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         let _ = std::fs::remove_dir_all(&dir);
-        let (engine, objects, gearbox, willow) = (engine(), objects(), gearbox(), willow());
+        let (engine, objects, gf, gearbox, willow) = (engine(), objects(), game_framework(), gearbox(), willow());
         let mut files = vec![("Engine.upk", engine.as_slice()), ("ToyObjects.upk", objects.as_slice())];
         if production {
+            files.push(("GameFramework.upk", gf.as_slice()));
             files.push(("GearboxFramework.upk", gearbox.as_slice()));
             files.push(("WillowGame.upk", willow.as_slice()));
         }
         let defs = DefStore::from_synthetic(&dir, &files, IdentityPolicy::FirstInScanOrder, mode).unwrap();
         let mut vm = Vm::new(ObjectSpace::new(), defs, Rc::new(AttributeSystem::new_empty()), mode);
         vm.defs.code_mut().1.load(&PackageName::parse("Engine").unwrap()).unwrap();
-        for path in RESOLVED.iter().chain(["Engine.ColdController", "Engine.Vehicle"].iter()) {
+        for path in RESOLVED.iter().chain(RESOLVED_EXTRA.iter()).chain(["Engine.ColdController"].iter()) {
             vm.find_class(path).unwrap();
         }
-        let object = vm.find_class("Engine.Object").unwrap();
-        vm.space.classes.define("WillowGame.IPlayerMaster", Some(object), vec![]).unwrap();
         if production {
             for path in PRODUCTION {
                 let c = vm.find_class(path).unwrap();
                 vm.resolve_interface_tables(c);
             }
+        } else {
+            let object = vm.find_class("Engine.Object").unwrap();
+            vm.space.classes.define("WillowGame.IPlayerMaster", Some(object), vec![]).unwrap();
         }
         let echoed = Rc::new(RefCell::new(Vec::new()));
         if mode == ParityMode::Off {
@@ -267,7 +330,7 @@ impl Env {
             )
             .unwrap();
         }
-        for path in RESOLVED {
+        for path in RESOLVED.iter().chain(RESOLVED_EXTRA.iter()) {
             let c = vm.find_class(path).unwrap();
             vm.resolve_interface_tables(c);
         }
@@ -425,9 +488,9 @@ fn a_cold_entry_is_not_read_and_stays_cold() {
     assert_eq!(e.vm.unresolved_interface_entries(class), left);
 }
 
-/// Nested refusals, each typed and changing nothing: a loaded `WillowAIPawn` (the toy one) whose `DrivenVehicle` is
-/// the store's unloaded handle, reached through step 4; the same pawn asked `IPlayerMaster`; and an unloaded handle
-/// asked directly as the pawn.
+/// Nested refusals, each typed as `NotPorted` and changing nothing: a loaded `WillowAIPawn` (the toy one) whose
+/// `DrivenVehicle` is the store's unloaded handle, reached through step 4; `ToyAIPawn` asked `IPlayerMaster` (delegates
+/// to `PlayerMaster` when set, none when absent); and an unloaded handle asked directly as the pawn.
 #[test]
 fn nested_refusals_keep_their_kind_and_change_nothing() {
     let mut e = Env::new(ParityMode::Off);
@@ -445,7 +508,7 @@ fn nested_refusals_keep_their_kind_and_change_nothing() {
     let before = e.state();
     not_yet(
         e.ask(c, "Engine.IToyThing"),
-        Missing::NotRead,
+        Missing::NotPorted,
         &["goes to its pawn, a Engine.ToyAIPawn", "reads its driven vehicle's Controller", "unloaded Engine.Vehicle"],
     );
     assert_eq!(e.state(), before);
@@ -453,11 +516,19 @@ fn nested_refusals_keep_their_kind_and_change_nothing() {
     let runtime = e.make("Engine.ToyAIPawn");
     e.link(c, "Pawn", runtime);
     let before = e.state();
-    not_yet(e.ask(c, "WillowGame.IPlayerMaster"), Missing::NotRead, &["goes to its pawn", "IPlayerMaster"]);
+    assert_eq!(e.ask(c, "WillowGame.IPlayerMaster").unwrap(), None, "absent PlayerMaster -> None");
+    assert_eq!(e.state(), before);
+    e.link(runtime, "PlayerMaster", vehicle);
+    let before = e.state();
+    not_yet(
+        e.ask(c, "WillowGame.IPlayerMaster"),
+        Missing::NotPorted,
+        &["goes to its pawn", "goes to its PlayerMaster, an unloaded Engine.Vehicle"],
+    );
     assert_eq!(e.state(), before);
     e.link(c, "Pawn", vehicle);
     let before = e.state();
-    not_yet(e.ask(c, "Engine.IToyThing"), Missing::NotRead, &["goes to its pawn", "unloaded Engine.Vehicle"]);
+    not_yet(e.ask(c, "Engine.IToyThing"), Missing::NotPorted, &["goes to its pawn, an unloaded Engine.Vehicle"]);
     assert_eq!(e.state(), before);
 }
 
@@ -497,13 +568,15 @@ fn the_guard_is_keyed_by_the_controller_alone() {
     assert_eq!(*e.echoed.borrow(), [None], "the same interface back: none");
 }
 
-/// `Engine.PlayerController` answers `NotRead`, its subclasses too; `None` passed directly is a caller error; a world
-/// with no code layer is `LayerAbsent`; Reference registers none of it.
+/// `Engine.PlayerController` runs `Controller`'s rule using `Pawn` (no `NotRead`); `None` passed directly is a caller
+/// error; a world with no code layer is `LayerAbsent`; Reference registers none of it.
 #[test]
 fn player_controllers_none_no_code_layer_and_reference() {
     let mut e = Env::new(ParityMode::Off);
     let pc = e.make("Engine.PlayerController");
-    not_yet(e.ask(pc, "Engine.IToyThing"), Missing::NotRead, &["PlayerController's own QueryInterface answer"]);
+    let pawn = e.make("Engine.ThingPawn");
+    e.link(pc, "Pawn", pawn);
+    assert_eq!(e.ask(pc, "Engine.IToyThing").unwrap(), Some(pawn));
     let c = e.make("Engine.Controller");
     let before = e.state();
     script(query_read_only(&e.vm, c, None), "no interface class");
@@ -553,9 +626,11 @@ fn the_set_up_resolves_what_the_rule_reaches_and_loads_no_object() {
     };
     let lines = prepare(&mut e.vm, &[holder]).unwrap();
     assert!(lines.iter().all(|l| l.starts_with("harness input: ")), "{lines:?}");
+    assert_eq!(SETUP_CLASSES.len(), 14);
+    assert_eq!(SETUP_FIELDS.len(), 11);
     assert_eq!(lines.iter().filter(|l| l.contains("interface set-up class")).count(), SETUP_CLASSES.len(), "{lines:?}");
     assert!(lines.iter().any(|l| l.contains("interface tables of Engine.ColdController: 1 entries resolved")), "{lines:?}");
-    assert!(lines.iter().any(|l| l.contains("an unloaded Engine.Vehicle is left unloaded")), "{lines:?}");
+    assert!(lines.iter().any(|l| l.contains("an unloaded Engine.Vehicle is left unloaded (the rule refuses it NotPorted)")), "{lines:?}");
     assert!(e.vm.defs.is_unloaded(&e.vm.space, vehicle), "the set-up loads no object");
     assert_eq!(e.ask(cold, "Engine.IOther").unwrap(), Some(cold));
 }
@@ -585,95 +660,278 @@ fn cold_vehicle(e: &mut Env) -> ObjRef {
     vehicle
 }
 
-/// Review point 1: every production binding present. The exact `Controller` and `WillowMind` rules, the
-/// `PlayerController` `NotYet` and `WillowPlayerController`'s open answer each sit on their own class; `AIController`
-/// and `GearboxMind` have none and take `Controller`'s. On both dispatch paths, a `WillowMind` reads `MyWillowPawn`
-/// (never `Pawn`, which names another pawn), a `GearboxMind` reads `Pawn`, and a `PlayerController` is refused.
+/// Complete `Controller` subtree coverage (`NATIVE_PAWN_INTERFACE_GAPS.md` §3.1): `Engine.Controller`,
+/// `WillowGame.WillowMind`, and `WillowGame.WillowPlayerController` each carry their own rule; all other controller
+/// classes (`PlayerController`, `DebugCameraController`, `Admin`, `AIController`, `GamePlayerController`,
+/// `GearboxAIController`, `GearboxMind`, `GearboxPlayerController`) inherit `Controller`'s rule using `Pawn`, while
+/// `WillowMind`, `WillowPlayerController`, and `WillowPendingLevelPlayerController` read `MyWillowPawn`.
 #[test]
 fn every_binding_present_resolves_to_the_nearest_rule_on_both_paths() {
     let mut e = Env::new_with(ParityMode::Off, true);
     for (path, own) in [
         ("Engine.Controller", true),
         ("WillowGame.WillowMind", true),
-        ("Engine.PlayerController", true),
+        ("WillowGame.WillowPlayerController", true),
+        ("Engine.PlayerController", false),
+        ("Engine.DebugCameraController", false),
+        ("Engine.Admin", false),
         ("Engine.AIController", false),
+        ("GameFramework.GamePlayerController", false),
         ("GearboxFramework.GearboxAIController", false),
         ("GearboxFramework.GearboxMind", false),
+        ("GearboxFramework.GearboxPlayerController", false),
+        ("WillowGame.WillowPendingLevelPlayerController", false),
     ] {
         let c = e.class(path);
         assert_eq!(e.vm.has_read_only_interface_rule(c), own, "{path}: read-only form");
         assert_eq!(e.vm.has_interface_rule(c), own, "{path}: ordinary rule");
     }
-    let wpc = e.class("WillowGame.WillowPlayerController");
-    assert!(e.vm.has_interface_rule(wpc) && e.vm.has_read_only_interface_rule(wpc), "the open answer, kept");
     let (a, b) = (e.make("Engine.WorldPawn"), e.make("Engine.WorldPawn"));
-    let mind = e.make("WillowGame.WillowMind");
-    e.link(mind, "Pawn", a);
-    e.link(mind, "MyWillowPawn", b);
-    assert_eq!(e.ask(mind, "Engine.IWorldBody").unwrap(), Some(b), "read-only: MyWillowPawn");
-    assert_eq!(ask_ordinary(&mut e, mind, "Engine.IWorldBody").unwrap(), Some(b), "ordinary: MyWillowPawn");
-    // The four read classes that use `Pawn`, each with the native bit, on both paths.
-    for path in ["Engine.Controller", "Engine.AIController", "GearboxFramework.GearboxAIController", "GearboxFramework.GearboxMind"] {
-        let class = e.class(path);
-        let native = e.vm.defs.code().key_of(class).map(|k| e.vm.defs.code().class(k).body.as_ref().unwrap().is_native());
-        assert_eq!(native, Some(true), "{path}: a decoded class with the native bit");
+    for path in ["WillowGame.WillowMind", "WillowGame.WillowPlayerController", "WillowGame.WillowPendingLevelPlayerController"] {
+        let ctrl = e.make(path);
+        e.link(ctrl, "Pawn", a);
+        e.link(ctrl, "MyWillowPawn", b);
+        assert_eq!(e.ask(ctrl, "Engine.IWorldBody").unwrap(), Some(b), "{path} read-only: MyWillowPawn");
+        assert_eq!(ask_ordinary(&mut e, ctrl, "Engine.IWorldBody").unwrap(), Some(b), "{path} ordinary: MyWillowPawn");
+    }
+    // All 8 non-WillowMind/non-WillowPlayerController controller classes read `Pawn`, on both paths.
+    for path in [
+        "Engine.Controller",
+        "Engine.AIController",
+        "Engine.PlayerController",
+        "Engine.DebugCameraController",
+        "Engine.Admin",
+        "GameFramework.GamePlayerController",
+        "GearboxFramework.GearboxAIController",
+        "GearboxFramework.GearboxMind",
+        "GearboxFramework.GearboxPlayerController",
+    ] {
         let c = e.make(path);
         e.link(c, "Pawn", a);
         assert_eq!(e.ask(c, "Engine.IWorldBody").unwrap(), Some(a), "{path}, read-only: Pawn");
         assert_eq!(ask_ordinary(&mut e, c, "Engine.IWorldBody").unwrap(), Some(a), "{path}, ordinary: Pawn");
     }
-    // An unread native child of `WillowMind`: refused on both paths, naming it.
-    let child = e.make("WillowGame.ToyNativeMind");
-    e.link(child, "MyWillowPawn", b);
-    let words = ["the interface answer of WillowGame.ToyNativeMind", "own answer was not read"];
-    not_yet(e.ask(child, "Engine.IWorldBody"), Missing::NotRead, &words);
-    not_yet(ask_ordinary(&mut e, child, "Engine.IWorldBody"), Missing::NotRead, &words);
-    let player = e.make("Engine.PlayerController");
-    not_yet(e.ask(player, "Engine.IToyThing"), Missing::NotRead, &["PlayerController"]);
-    not_yet(ask_ordinary(&mut e, player, "Engine.IToyThing"), Missing::NotRead, &["PlayerController"]);
-    // Registering again keeps every existing binding.
+    // Registering again keeps every existing binding and introduces zero native shadows.
     register(&mut e.vm).unwrap();
-    assert_eq!(e.ask(mind, "Engine.IWorldBody").unwrap(), Some(b));
+    assert!(e.vm.native_shadows().is_empty());
 }
 
-/// Review point 2: a native class under `Controller` whose own answer was not read, though its class lists the
-/// interface, and its script child, are `NotRead` naming the native class, on both paths, before anything is read.
+/// `WillowPlayerController` (and `WillowPendingLevelPlayerController`) `IAIInterface` and `IWeatherBehavior` rules
+/// (`NATIVE_PAWN_INTERFACE_GAPS.md` §3.2): `IAIInterface` uses `MyWillowPawn` then `PRI` (never `Controller.Pawn`);
+/// `IWeatherBehavior` falls back via base `Controller.Pawn` (non-vehicle) or `Vehicle.Driver` (vehicle) only when
+/// `Controller`'s rule declines, with per-controller cross-interface cycle protection and `NotPorted` on unloaded
+/// handles.
 #[test]
-fn an_unread_native_class_and_its_script_child_are_not_read() {
-    let mut e = Env::new(ParityMode::Off);
-    for path in ["Engine.NativeController", "Engine.ScriptUnderNative"] {
-        let c = e.make(path);
-        let words = ["the interface answer of Engine.NativeController", "own answer was not read", path];
-        not_yet(e.ask(c, "Engine.IToyThing"), Missing::NotRead, &words);
-        not_yet(ask_ordinary(&mut e, c, "Engine.IToyThing"), Missing::NotRead, &words);
+fn willow_player_controller_ai_and_weather_behavior_rules() {
+    let mut e = Env::new_with(ParityMode::Off, true);
+    let ai_pawn = e.make("WillowGame.AIPawn");
+    let ai_pri = e.make("WillowGame.AIPRI");
+    let plain_pawn = e.make("Engine.Pawn");
+    let weather_pawn = e.make("WillowGame.WeatherPawn");
+    let weather_pri = e.make("WillowGame.WeatherPRI");
+    let weather_veh = e.make("WillowGame.WeatherVehicle");
+    let plain_veh = e.make("Engine.Vehicle");
+
+    // 1. IAIInterface on WillowPlayerController & WillowPendingLevelPlayerController:
+    //    uses MyWillowPawn, then PRI only when MyWillowPawn was set and declined; ignores Controller.Pawn.
+    for path in ["WillowGame.WillowPlayerController", "WillowGame.WillowPendingLevelPlayerController"] {
+        let pc = e.make(path);
+        e.link(pc, "Pawn", ai_pawn);
+        e.link(pc, "PlayerReplicationInfo", ai_pri);
+        assert_eq!(e.ask(pc, AI_INTERFACE).unwrap(), None, "{path}: MyWillowPawn absent -> None (ignores Pawn & PRI)");
+        assert_eq!(ask_ordinary(&mut e, pc, AI_INTERFACE).unwrap(), None);
+        e.link(pc, "MyWillowPawn", plain_pawn);
+        assert_eq!(e.ask(pc, AI_INTERFACE).unwrap(), Some(ai_pri), "{path}: MyWillowPawn declined -> PRI");
+        assert_eq!(ask_ordinary(&mut e, pc, AI_INTERFACE).unwrap(), Some(ai_pri));
+        e.link(pc, "MyWillowPawn", ai_pawn);
+        assert_eq!(e.ask(pc, AI_INTERFACE).unwrap(), Some(ai_pawn), "{path}: MyWillowPawn answers");
+        assert_eq!(ask_ordinary(&mut e, pc, AI_INTERFACE).unwrap(), Some(ai_pawn));
     }
-    // A script-only class under a read one inherits the rule: the toy `ListingController` answers itself.
-    let listing = e.make("Engine.ListingController");
-    assert_eq!(e.ask(listing, "Engine.IToyThing").unwrap(), Some(listing));
+
+    // 2. IWeatherBehavior: Controller's rule answers first (own class, MyWillowPawn, or PRI) without reading Pawn.
+    let wc = e.make("WillowGame.WeatherController");
+    assert_eq!(e.ask(wc, WEATHER_BEHAVIOR_INTERFACE).unwrap(), Some(wc), "own class answers");
+    let pc = e.make("WillowGame.WillowPlayerController");
+    e.link(pc, "MyWillowPawn", weather_pawn);
+    e.link(pc, "Pawn", plain_pawn);
+    assert_eq!(e.ask(pc, WEATHER_BEHAVIOR_INTERFACE).unwrap(), Some(weather_pawn), "MyWillowPawn answers");
+    e.link(pc, "MyWillowPawn", plain_pawn);
+    e.link(pc, "PlayerReplicationInfo", weather_pri);
+    assert_eq!(e.ask(pc, WEATHER_BEHAVIOR_INTERFACE).unwrap(), Some(weather_pri), "PRI answers");
+
+    // 3. IWeatherBehavior fallback: Controller's rule declines, Controller.Pawn absent -> None.
+    let pc2 = e.make("WillowGame.WillowPlayerController");
+    assert_eq!(e.ask(pc2, WEATHER_BEHAVIOR_INTERFACE).unwrap(), None);
+    assert_eq!(ask_ordinary(&mut e, pc2, WEATHER_BEHAVIOR_INTERFACE).unwrap(), None);
+
+    // 4. IWeatherBehavior fallback: Controller.Pawn is a non-vehicle WeatherPawn (MyWillowPawn absent or elsewhere).
+    e.link(pc2, "Pawn", weather_pawn);
+    assert_eq!(e.ask(pc2, WEATHER_BEHAVIOR_INTERFACE).unwrap(), Some(weather_pawn));
+    assert_eq!(ask_ordinary(&mut e, pc2, WEATHER_BEHAVIOR_INTERFACE).unwrap(), Some(weather_pawn));
+    e.link(pc2, "MyWillowPawn", plain_pawn);
+    assert_eq!(e.ask(pc2, WEATHER_BEHAVIOR_INTERFACE).unwrap(), Some(weather_pawn));
+
+    // 5. IWeatherBehavior fallback: Controller.Pawn is a Vehicle -> asks Vehicle.Driver (NOT the Vehicle itself!).
+    e.link(pc2, "Pawn", weather_veh);
+    assert_eq!(
+        e.ask(pc2, WEATHER_BEHAVIOR_INTERFACE).unwrap(),
+        None,
+        "vehicle with absent Driver returns None even when vehicle itself implements IWeatherBehavior"
+    );
+    assert_eq!(ask_ordinary(&mut e, pc2, WEATHER_BEHAVIOR_INTERFACE).unwrap(), None);
+    e.link(weather_veh, "Driver", weather_pawn);
+    assert_eq!(e.ask(pc2, WEATHER_BEHAVIOR_INTERFACE).unwrap(), Some(weather_pawn), "delegates to Vehicle.Driver");
+    assert_eq!(ask_ordinary(&mut e, pc2, WEATHER_BEHAVIOR_INTERFACE).unwrap(), Some(weather_pawn));
+
+    // 6. Unloaded Controller.Pawn or Vehicle.Driver -> NotPorted without loading.
+    let cold = cold_vehicle(&mut e);
+    let pc3 = e.make("WillowGame.WillowPlayerController");
+    e.link(pc3, "Pawn", cold);
+    not_yet(e.ask(pc3, WEATHER_BEHAVIOR_INTERFACE), Missing::NotPorted, &["goes to its Pawn, an unloaded"]);
+    assert!(e.vm.defs.is_unloaded(&e.vm.space, cold));
+    e.link(plain_veh, "Driver", cold);
+    e.link(pc3, "Pawn", plain_veh);
+    not_yet(e.ask(pc3, WEATHER_BEHAVIOR_INTERFACE), Missing::NotPorted, &["goes to its vehicle's Driver, an unloaded"]);
+    assert!(e.vm.defs.is_unloaded(&e.vm.space, cold));
+
+    // 7. Cross-interface cycle through Controller.Pawn (EchoPawn asks IOther back to WillowPlayerController) -> None.
+    let pc_cycle = e.make("WillowGame.WillowPlayerController");
+    let echo = e.make("Engine.EchoPawn");
+    e.link(pc_cycle, "Pawn", echo);
+    e.link(echo, "Controller", pc_cycle);
+    e.echoed.borrow_mut().clear();
+    assert_eq!(e.ask(pc_cycle, WEATHER_BEHAVIOR_INTERFACE).unwrap(), None);
+    assert_eq!(*e.echoed.borrow(), [None], "GUARD_WILLOW_PC stopped re-entry");
+
+    // 8. Bad Pawn or Driver slot -> Script error.
+    let ctrl_cls = e.class("Engine.Controller");
+    let p_prop = e.vm.space.prop(ctrl_cls, "Pawn").unwrap();
+    let bad_pc = e.make("WillowGame.WillowPlayerController");
+    *e.vm.space.heap.slot_mut(&e.vm.space.classes, bad_pc, PropAddr::scalar(p_prop)).unwrap() = Value::Int(9);
+    script(e.ask(bad_pc, WEATHER_BEHAVIOR_INTERFACE), "Pawn holds");
+    let veh_cls = e.class("Engine.Vehicle");
+    let d_prop = e.vm.space.prop(veh_cls, "Driver").unwrap();
+    let bad_veh = e.make("Engine.Vehicle");
+    *e.vm.space.heap.slot_mut(&e.vm.space.classes, bad_veh, PropAddr::scalar(d_prop)).unwrap() = Value::Int(9);
+    let pc4 = e.make("WillowGame.WillowPlayerController");
+    e.link(pc4, "Pawn", bad_veh);
+    script(e.ask(pc4, WEATHER_BEHAVIOR_INTERFACE), "Driver holds");
 }
 
-/// Review point 2: an unknown pawn accessor is kept apart from an unknown interface answer. Under a policy that reads
-/// `AccessorController`'s answer but not its accessor, a plain hit answers (the pawn is never needed), and each step
-/// that reads the pawn is `NotRead` naming the accessor.
+/// `ActorComponent` read-only coverage (`NATIVE_PAWN_INTERFACE_GAPS.md` §2 & §6.1): custom subclass delegates to
+/// `Owner`, cross-interface cycle through `Owner` hits `GUARD_COMPONENT`, and unattached `AIComponent` /
+/// `WillowAIComponent` / `WillowAIBlackboardComponent` refuse with `NotPorted`.
 #[test]
-fn an_unread_pawn_accessor_is_named_only_when_a_step_reads_the_pawn() {
-    let mut e = Env::new(ParityMode::Off);
-    let class = e.class("Engine.AccessorController");
-    let policy = ClassPolicy { interface_answer: &["Engine.AccessorController"], pawn_accessor: &["Engine.Controller"] };
-    e.vm.register_read_only_interface_rule(class, controller_rule_with("Pawn", policy)).unwrap();
-    let c = e.make("Engine.AccessorController");
-    let pawn = e.make("Engine.ThingPawn");
-    e.link(c, "Pawn", pawn);
-    assert_eq!(e.ask(c, "Engine.IToyThing").unwrap(), Some(c), "step 3 never reads the pawn");
-    for iface in ["Engine.IOther", "Engine.IWorldBody"] {
-        let r = e.ask(c, iface);
-        not_yet(r, Missing::NotRead, &["the pawn accessor of Engine.AccessorController", "own accessor was not read"]);
+fn actor_component_read_only_delegation_cycle_and_ai_guard() {
+    let mut e = Env::new_with(ParityMode::Off, true);
+    let thing_pawn = e.make("Engine.ThingPawn");
+    let custom = e.make("Engine.ToyCustomComponent");
+    assert_eq!(e.ask(custom, "Engine.IToyThing").unwrap(), None, "absent Owner -> None");
+    e.link(custom, "Owner", thing_pawn);
+    assert_eq!(e.ask(custom, "Engine.IToyThing").unwrap(), Some(thing_pawn));
+    assert_eq!(ask_ordinary(&mut e, custom, "Engine.IToyThing").unwrap(), Some(thing_pawn));
+
+    // Cross-interface cycle through Owner on read-only path: Owner asks back to component for IOther -> None.
+    let echo_owner_cls = e.class("Engine.EchoOwnerActor");
+    let other_iface = e.class("Engine.IOther");
+    let cycle_comp = e.make("Engine.ToyCustomComponent");
+    let echo_owner = e.make("Engine.EchoOwnerActor");
+    e.link(cycle_comp, "Owner", echo_owner);
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let noted = seen.clone();
+    e.vm.register_read_only_interface_rule(
+        echo_owner_cls,
+        Rc::new(move |vm: &Vm, asking: &mut InterfaceAsking, _this: ObjRef, _iface: ClassId| {
+            let back = vm.query_interface_read_only(asking, cycle_comp, other_iface)?;
+            noted.borrow_mut().push(back);
+            Ok(None)
+        }),
+    )
+    .unwrap();
+    assert_eq!(e.ask(cycle_comp, "Engine.IToyThing").unwrap(), None);
+    assert_eq!(*seen.borrow(), [None], "GUARD_COMPONENT stopped cross-interface re-entry");
+
+    // Unattached AI components refuse NotPorted read-only; attached return None.
+    for path in [
+        "GearboxFramework.AIComponent",
+        "WillowGame.WillowAIComponent",
+        "WillowGame.WillowAIBlackboardComponent",
+    ] {
+        let comp = e.make(path);
+        set(&mut e.vm, comp, "bAttached", Value::Bool(false)).unwrap();
+        not_yet(e.ask(comp, "Engine.IToyThing"), Missing::NotPorted, &["has no Owner and is not attached"]);
+        set(&mut e.vm, comp, "bAttached", Value::Bool(true)).unwrap();
+        assert_eq!(e.ask(comp, "Engine.IToyThing").unwrap(), None);
     }
+}
+
+/// `WillowVehicle` and `WillowWeaponPawn` read-only + ordinary own-class precedence tests (`NATIVE_PAWN_INTERFACE_GAPS.md`
+/// §4.2, §4.3, §6.4, §6.5):
+/// - `WillowVehicle_WheeledVehicle` declares both `IAIInterface` and `IAnimBehavior`:
+///   - `IAnimBehavior`: `Mesh` wins ahead of own class; when `Mesh` declines, own class answers via `Pawn`'s rule.
+///   - `IAIInterface` AI (`bIsHumanPlayer == false`): `Controller` wins ahead of own class; when `Controller` declines,
+///     own class answers via `Pawn`'s rule.
+///   - `IAIInterface` human (`bIsHumanPlayer == true`): own class wins ahead of `Controller`.
+/// - `WillowWeaponPawn` declares `IBalancedActor`:
+///   - `MyVehicle` set and answering -> returns `MyVehicle`;
+///   - `MyVehicle` set and declining -> returns **`None`** (does NOT fall through to `WillowWeaponPawn`'s own class!);
+///   - `MyVehicle` absent -> falls through to `Pawn`'s rule (own class answers!).
+#[test]
+fn willow_vehicle_and_weapon_pawn_own_class_precedence_on_both_paths() {
+    let mut e = Env::new_with(ParityMode::Off, true);
+    let veh = e.make("WillowGame.WillowVehicle_WheeledVehicle");
+    let anim_mesh = e.make("Engine.AnimMeshComponent");
+    let plain_mesh = e.make("Engine.ToyCustomComponent");
+    let ctrl = e.make("Engine.Controller");
+    let ai_pawn = e.make("WillowGame.AIPawn");
+    e.link(ctrl, "Pawn", ai_pawn);
+    e.link(veh, "Controller", ctrl);
+    e.link(veh, "Mesh", anim_mesh);
+
+    // IAnimBehavior: Mesh ahead of own class; Mesh declines -> own class via Pawn's rule.
+    assert_eq!(e.ask(veh, "Engine.IAnimBehavior").unwrap(), Some(anim_mesh));
+    assert_eq!(ask_ordinary(&mut e, veh, "Engine.IAnimBehavior").unwrap(), Some(anim_mesh));
+    e.link(veh, "Mesh", plain_mesh);
+    assert_eq!(e.ask(veh, "Engine.IAnimBehavior").unwrap(), Some(veh));
+    assert_eq!(ask_ordinary(&mut e, veh, "Engine.IAnimBehavior").unwrap(), Some(veh));
+
+    // IAIInterface AI (bIsHumanPlayer == false): Controller (which answers ai_pawn) ahead of own class.
+    set(&mut e.vm, ctrl, "bIsHumanPlayer", Value::Bool(false)).unwrap();
+    assert_eq!(e.ask(veh, AI_INTERFACE).unwrap(), Some(ai_pawn));
+    assert_eq!(ask_ordinary(&mut e, veh, AI_INTERFACE).unwrap(), Some(ai_pawn));
+    // Controller declines -> falls through to Pawn's rule -> own class answers!
+    let plain_ctrl = e.make("Engine.Controller");
+    set(&mut e.vm, plain_ctrl, "bIsHumanPlayer", Value::Bool(false)).unwrap();
+    e.link(veh, "Controller", plain_ctrl);
+    assert_eq!(e.ask(veh, AI_INTERFACE).unwrap(), Some(veh));
+    assert_eq!(ask_ordinary(&mut e, veh, AI_INTERFACE).unwrap(), Some(veh));
+
+    // IAIInterface human (bIsHumanPlayer == true): skips shortcut -> own class answers ahead of Controller!
+    set(&mut e.vm, ctrl, "bIsHumanPlayer", Value::Bool(true)).unwrap();
+    e.link(veh, "Controller", ctrl);
+    assert_eq!(e.ask(veh, AI_INTERFACE).unwrap(), Some(veh));
+    assert_eq!(ask_ordinary(&mut e, veh, AI_INTERFACE).unwrap(), Some(veh));
+
+    // WillowWeaponPawn (declares IBalancedActor itself):
+    let wp = e.make("WillowGame.WillowWeaponPawn");
+    let bal_veh = e.make("Engine.BalancedVehicle");
+    let plain_veh = e.make("Engine.Vehicle");
+    // MyVehicle absent -> falls through to Pawn's rule -> own class answers.
+    assert_eq!(e.ask(wp, BALANCED_ACTOR_INTERFACE).unwrap(), Some(wp));
+    assert_eq!(ask_ordinary(&mut e, wp, BALANCED_ACTOR_INTERFACE).unwrap(), Some(wp));
+    // MyVehicle set and answering -> returns MyVehicle ahead of own class.
+    e.link(wp, "MyVehicle", bal_veh);
+    assert_eq!(e.ask(wp, BALANCED_ACTOR_INTERFACE).unwrap(), Some(bal_veh));
+    assert_eq!(ask_ordinary(&mut e, wp, BALANCED_ACTOR_INTERFACE).unwrap(), Some(bal_veh));
+    // MyVehicle set and declining -> returns None WITHOUT falling through to own class!
+    e.link(wp, "MyVehicle", plain_veh);
+    assert_eq!(e.ask(wp, BALANCED_ACTOR_INTERFACE).unwrap(), None);
+    assert_eq!(ask_ordinary(&mut e, wp, BALANCED_ACTOR_INTERFACE).unwrap(), None);
 }
 
 /// Review point 3: field shape and residency only where the ordered rule reaches them. A plain hit answers over a
-/// cold, or a malformed, pawn it never reads; the reached branch refuses the cold pawn; a reserved but undefined
-/// interface is `NotRead` before any step.
+/// cold, or a malformed, pawn it never reads; the reached branch refuses the cold pawn as `NotPorted`; a reserved but
+/// undefined interface is `NotPorted` before any step.
 #[test]
 fn the_rule_reads_the_pawn_only_on_the_branch_that_reaches_it() {
     let mut e = Env::new(ParityMode::Off);
@@ -682,7 +940,7 @@ fn the_rule_reads_the_pawn_only_on_the_branch_that_reaches_it() {
     e.link(c, "Pawn", vehicle);
     assert_eq!(e.ask(c, "Engine.IToyThing").unwrap(), Some(c), "a plain hit, the cold pawn skipped");
     assert_eq!(ask_ordinary(&mut e, c, "Engine.IToyThing").unwrap(), Some(c));
-    not_yet(e.ask(c, "Engine.IOther"), Missing::NotRead, &["goes to its pawn", "unloaded Engine.Vehicle"]);
+    not_yet(e.ask(c, "Engine.IOther"), Missing::NotPorted, &["goes to its pawn, an unloaded Engine.Vehicle"]);
     assert!(e.vm.defs.is_unloaded(&e.vm.space, vehicle), "still cold");
     let controller = e.class("Engine.Controller");
     let p = e.vm.space.prop(controller, "Pawn").unwrap();
@@ -693,51 +951,22 @@ fn the_rule_reads_the_pawn_only_on_the_branch_that_reaches_it() {
     let reserved = e.vm.space.classes.declare("Engine.IReserved").unwrap();
     let before = counters(&e.vm);
     let r = query_read_only(&e.vm, c, Some(reserved));
-    not_yet(r, Missing::NotRead, &["Engine.IReserved", "reserved but not defined"]);
+    not_yet(r, Missing::NotPorted, &["Engine.IReserved", "reserved but not defined"]);
     assert_eq!(counters(&e.vm), before);
 }
 
-/// Review r1 of #640, item 2: precedence. Of two unread native ancestors the nearest is named; a class whose body did
-/// not decode counts as an unread native; each on both paths, with the counters unchanged.
+/// A reserved interface id (declared, no layout), passed straight through both dispatch paths: `NotPorted` with
+/// counters unchanged.
 #[test]
-fn the_fixture_native_bit_is_the_production_constant() {
-    assert_eq!(ow_object::class_body::CLASS_NATIVE, 1 << 7, "the fitted native bit is bit 7 (value 128)");
-}
-
-#[test]
-fn the_nearest_unread_native_wins_and_an_undecodable_body_is_unread() {
-    let mut e = Env::new(ParityMode::Off);
-    let nested = e.make("Engine.NativeUnderNative");
-    for r in [e.ask(nested, "Engine.IToyThing"), ask_ordinary(&mut e, nested, "Engine.IToyThing")] {
-        not_yet(r, Missing::NotRead, &["the interface answer of Engine.NativeUnderNative"]);
-    }
-    let class = e.class("Engine.UndecodableController");
-    let key = e.vm.defs.code().key_of(class).expect("a package class");
-    assert!(e.vm.defs.code().class(key).body.is_err(), "the fixture's body does not decode");
-    let bad = e.make("Engine.UndecodableController");
-    for r in [e.ask(bad, "Engine.IToyThing"), ask_ordinary(&mut e, bad, "Engine.IToyThing")] {
-        not_yet(r, Missing::NotRead, &["the interface answer of Engine.UndecodableController"]);
-    }
-}
-
-/// Review r1 of #640, item 2: a reserved `IWorldBody` id (declared, no layout), passed straight through both dispatch
-/// paths. Asked of a read controller: the reserved-interface refusal (the class policy passes, then the interface
-/// layout check). Asked of an unread native controller: the class policy's refusal comes first.
-#[test]
-fn a_reserved_interface_after_the_class_policy_on_both_paths() {
+fn a_reserved_interface_is_not_ported_on_both_paths() {
     let mut e = Env::new(ParityMode::Off);
     let reserved = e.vm.space.classes.declare("Toy.IWorldBody").unwrap();
     assert!(e.vm.space.classes.get_layout(reserved).is_none_or(|l| !l.is_defined()), "reserved, not defined");
-    let read = e.make("Engine.ListingController");
-    let unread = e.make("Engine.NativeController");
-    for (c, words) in [
-        (read, ["Toy.IWorldBody", "reserved but not defined"]),
-        (unread, ["the interface answer of Engine.NativeController", "own answer was not read"]),
-    ] {
-        let before = counters(&e.vm);
-        not_yet(query_read_only(&e.vm, c, Some(reserved)), Missing::NotRead, &words);
-        not_yet(e.vm.query_interface(c, reserved), Missing::NotRead, &words);
-        assert_eq!(counters(&e.vm), before);
-    }
+    let c = e.make("Engine.ListingController");
+    let before = counters(&e.vm);
+    let words = ["Toy.IWorldBody", "reserved but not defined"];
+    not_yet(query_read_only(&e.vm, c, Some(reserved)), Missing::NotPorted, &words);
+    not_yet(e.vm.query_interface(c, reserved), Missing::NotPorted, &words);
+    assert_eq!(counters(&e.vm), before);
 }
 
