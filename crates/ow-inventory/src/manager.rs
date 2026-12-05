@@ -240,12 +240,19 @@ fn is_a(space: &ObjectSpace, o: ObjRef, path: &str) -> Result<bool, AttrError> {
 fn attr_object(space: &ObjectSpace, o: ObjRef, name: &str) -> Result<Option<ObjRef>, AttrError> {
     let class = space.heap.get(o)?.class;
     match space.prop(class, name) {
-        Some(p) => match space.read(o, PropAddr::scalar(p))? {
-            Value::Object(x) => Ok(*x),
-            other => Err(AttrError::BadData {
-                reason: format!("{name} holds {}, not an object", other.kind_name()).into(),
-            }),
-        },
+        Some(p) => {
+            if !space.classes.decl(p).is_some_and(|d| d.array_dim == 1) {
+                return Err(AttrError::BadData {
+                    reason: format!("{name} is not a scalar property (array_dim != 1)").into(),
+                });
+            }
+            match space.read(o, PropAddr::scalar(p))? {
+                Value::Object(x) => Ok(*x),
+                other => Err(AttrError::BadData {
+                    reason: format!("{name} holds {}, not an object", other.kind_name()).into(),
+                }),
+            }
+        }
         None => Ok(None),
     }
 }
@@ -523,3 +530,32 @@ mod tests;
 
 #[cfg(test)]
 mod script_tests;
+
+#[cfg(test)]
+mod array_dim_tests {
+    use super::*;
+    use ow_object::heap::Origin;
+    use ow_object::layout::{PropKind, PropertyDecl};
+
+    #[test]
+    fn attr_object_rejects_static_array_property_write_free() {
+        let mut space = ObjectSpace::new();
+        let obj_cls = space.classes.define("Core.Object", None, vec![]).unwrap();
+        let mut decl = PropertyDecl::new(
+            space.names.intern("InventoryChain"),
+            PropKind::Object { class: obj_cls },
+        );
+        decl.array_dim = 2;
+        let bad_cls = space
+            .classes
+            .define("Test.StaticChain", Some(obj_cls), vec![decl])
+            .unwrap();
+        let obj = space.alloc(bad_cls, "BadMgr", None, Origin::Runtime).unwrap();
+        let before = space.heap.committed_writes();
+        match attr_object(&space, obj, "InventoryChain") {
+            Err(AttrError::BadData { reason }) => assert!(reason.contains("array_dim"), "{reason}"),
+            other => panic!("expected AttrError::BadData for static-array InventoryChain, got {other:?}"),
+        }
+        assert_eq!(space.heap.committed_writes(), before, "static-array refusal must be write-free");
+    }
+}

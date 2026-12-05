@@ -924,8 +924,7 @@ impl State {
                     check_item_write(PropAddr::scalar(c.stack), &Value::array(Vec::new()))?;
                 }
                 Op::NetDirty => {
-                    let class = vm.space.heap.get(self.item)?.class;
-                    let p = vm.space.prop(class, "bNetDirty").ok_or_else(|| bad(what, "the item declares no bNetDirty"))?;
+                    let p = scalar_net_dirty_prop(vm, self.item, what)?;
                     check_item_write(PropAddr::scalar(p), &Value::Bool(true))?;
                 }
                 Op::RuntimeSkill(ps) => {
@@ -977,8 +976,7 @@ impl State {
                     commit_write(vm, item, PropAddr::scalar(c.stack), Value::array(Vec::new()), &mut wrote)?;
                 }
                 Op::NetDirty => {
-                    let class = vm.space.heap.get(item)?.class;
-                    let p = vm.space.prop(class, "bNetDirty").ok_or_else(|| bad(what, "the item declares no bNetDirty"))?;
+                    let p = scalar_net_dirty_prop(vm, item, what)?;
                     commit_write(vm, item, PropAddr::scalar(p), Value::Bool(true), &mut wrote)?;
                 }
                 Op::RuntimeSkill(ps) => {
@@ -1032,6 +1030,18 @@ impl State {
             }
         }
         Ok(())
+    }
+}
+
+fn scalar_net_dirty_prop(vm: &Vm, item: ObjRef, what: &str) -> Result<PropId, VmError> {
+    let class = vm.space.heap.get(item)?.class;
+    let p = vm
+        .space
+        .prop(class, "bNetDirty")
+        .ok_or_else(|| bad(what, "the item declares no bNetDirty"))?;
+    match vm.space.classes.decl(p) {
+        Some(d) if d.array_dim == 1 && matches!(d.kind, PropKind::Bool) => Ok(p),
+        _ => Err(bad(what, "bNetDirty is not declared as a scalar bool (array_dim != 1)")),
     }
 }
 
@@ -1164,3 +1174,37 @@ mod tests;
 #[cfg(test)]
 #[path = "slots_store_tests.rs"]
 mod store_tests;
+
+#[cfg(test)]
+mod net_dirty_array_dim_tests {
+    use super::*;
+    use ow_attr::AttributeSystem;
+    use ow_defs::DefStore;
+    use ow_object::heap::ObjectSpace;
+    use ow_object::layout::PropertyDecl;
+
+    #[test]
+    fn net_dirty_rejects_static_array_declaration_write_free() {
+        let mut space = ObjectSpace::new();
+        let obj_cls = space.classes.define("Core.Object", None, vec![]).unwrap();
+        let mut dirty_decl = PropertyDecl::new(space.names.intern("bNetDirty"), PropKind::Bool);
+        dirty_decl.array_dim = 2;
+        let bad_cls = space
+            .classes
+            .define("Test.StaticNetDirtyItem", Some(obj_cls), vec![dirty_decl])
+            .unwrap();
+        let item = space.alloc(bad_cls, "BadItem", None, Origin::Runtime).unwrap();
+        let vm = Vm::new(
+            space,
+            DefStore::new_empty(),
+            Rc::new(AttributeSystem::new_empty()),
+            ParityMode::Off,
+        );
+        let before = vm.space.heap.committed_writes();
+        match scalar_net_dirty_prop(&vm, item, INIT_SLOTS) {
+            Err(VmError::Script { message, .. }) => assert!(message.contains("bNetDirty"), "{message}"),
+            other => panic!("expected VmError::Script for static-array bNetDirty, got {other:?}"),
+        }
+        assert_eq!(vm.space.heap.committed_writes(), before, "static-array refusal must be write-free");
+    }
+}
