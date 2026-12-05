@@ -60,6 +60,28 @@ A lane adds its row directly under the next line, above the newest row, in the f
 
 Update this file in the commit that changes a number. Paste real output in reports; do not copy these numbers.
 
+**ANALYST-MAYA-SKILL-TREE-GAPS (2026-12-05, pc-hummer, docs only, on docs/native-maya-skill-tree-gaps from main
+ef0b55b3):** AI-assisted (Antigravity / Gemini 4 Neon). `NATIVE_MAYA_SKILL_TREE_GAPS.md` closes all four remaining
+`NotRead` analyst clusters in `crates/ow-skills/` for Maya's Motion, Harmony, and Cataclysm skill trees (runtime
+implementation awaits a follow-up lane; every rule is UNVERIFIED in the running game): (1) `PlayerSkillTree.Initialize`
+reads `GlobalsDefinition.WeaponProficiencySkills` (appended without a parent tier), `Initialize(None)` still loads
+proficiencies/links/resets/marks initialized, and proficiencies are always unlocked in `UpgradeSkill` / `GetSkillState`
+/ `HasTrainedASkillOfType` while skipping branch unlocks (`UpgradeSkill` grade-1 `Action`/`Kill` stat hook increments
+`STAT_PLAYER_UNLOCKED_ACTION_SKILL` / `STAT_PLAYER_UNLOCKED_ADRENALINE_SKILL` on `PlayerStats`, following approved Hub
+ruling `2026-12-05-06` R2 strict `NotRead` when `PlayerStats` is non-`None`); (2) `InitPlayerSkillTree` P2 on an
+existing tree skips allocation/load and calls `ResetSkillTree(false, false)` (confirming `ClientResetSkillTree` on
+authority when `!bIsCharacterLoad`), `RegisterListener`/`UnRegisterListener` deduplicate/remove listeners,
+`WillowPlayerController.HandleSkillTreeReset` fires `OnSkillTreeReset` then `UpdateSkillsAfterTreeReset()`, and
+`LoadSkillTreeDefinitionAsync` -> `RunStreamingDataEvent('SkillTreeDefinitionLoaded')` delivery contract closes
+`PendingSkillTreeLoads`; (3) `GetSkillState`, `GetBranchState`, and `GetTierState` exact out-structs, untouched-on-miss
+rule, and layout cell cap (`SkillTreeBranchLayoutDefinition.Tiers[TierNumber].bCellIsOccupied`, default 3, min 1 on
+non-empty tier) shared by both `PointsSpentInTier` and `MaxPointsForBranch` (fixing a discrepancy at `tree.rs:550`);
+(4) `GearboxPawn.GetSMComponent` is an unconditional `SMComponent` read with no outer check, and
+`ActionSkill.OnActionSkillActivated` / `OnActionSkillDeactivated` filter a consumer's enabled sequences by
+`ActionSkill.BehaviorProviderDefinition` identity across 0, 1, or multiple providers (silent no-op when 0 match). No
+code, build, or runtime tests were run (docs only); `leak_gate.py --range origin/main..HEAD` and `git diff --check`
+passed cleanly.
+
 **ANALYST-ACTOR-DESTROY-ENGINE-NOTIFICATION (2026-12-05, pc-hummer, docs only, on
 docs/native-actor-destroy-engine-notification from main 0e7f48d1):** AI-assisted (Antigravity / Gemini 4 Neon).
 NATIVE_ACTOR_DESTROY_ENGINE_NOTIFICATION.md (with updates to NATIVE_ACTOR_DESTROY_CONTROLLER.md) resolves the analyst
