@@ -1325,7 +1325,8 @@ fn unloaded_instance_data_target_refuses_without_loading() {
     assert!(t.vm.defs.is_unloaded(&t.vm.space, cold), "cold object must stay unloaded");
     assert_eq!(t.vm.defs.load_transitions(), loads_before);
 
-    // Cold unloaded Player on PlayerController also refuses PlayLocal with NotRead without loading.
+    // Residency-only-on-dereference in PlayLocal:
+    // 1. Cold Player on PlayerController is only class-checked (never dereferenced) -> returns false without loading.
     let component = t.make("GearboxFramework.SpecialMoveComponent", "SMCold");
     let pawn = t.make("Engine.ToyPawn", "MayaCold");
     let pc = t.make("Engine.PlayerController", "PCCold");
@@ -1334,15 +1335,38 @@ fn unloaded_instance_data_target_refuses_without_loading() {
     t.set(pc, "Player", Value::Object(Some(cold)));
     let zero = t.vm.space.classes.zero_value(&PropKind::Struct(t.sm_entry));
     let local = with(&t.vm, &zero, "PlayLocal", Value::Bool(true));
-    match t.call(SM_CAN_PLAY, Some(component), vec![local]).unwrap_err() {
+    assert_eq!(t.call(SM_CAN_PLAY, Some(component), vec![local.clone()]).unwrap().ret, Value::Bool(false));
+    assert!(t.vm.defs.is_unloaded(&t.vm.space, cold), "cold Player must stay unloaded");
+    assert_eq!(t.vm.defs.load_transitions(), loads_before);
+
+    // 2. Non-resident PlayerController (whose Player slot IS dereferenced) refuses write-free with NotRead.
+    let pc_cls = t.vm.space.classes.by_path("Engine.PlayerController").unwrap();
+    let short_pc = t
+        .vm
+        .space
+        .alloc_stand_in(pc_cls, "ShortPC", ow_object::heap::Origin::Default { class: pc_cls })
+        .unwrap();
+    t.set(pawn, "Controller", Value::Object(Some(short_pc)));
+    match t.call(SM_CAN_PLAY, Some(component), vec![local.clone()]).unwrap_err() {
         VmError::NotYet(n) => {
             assert_eq!(n.missing, Missing::NotRead);
             assert!(n.what.contains("not loaded"), "{n}");
         }
-        e => panic!("expected NotYet::NotRead, got {e}"),
+        e => panic!("expected NotYet::NotRead on unloaded PlayerController, got {e}"),
     }
-    assert!(t.vm.defs.is_unloaded(&t.vm.space, cold), "cold Player must stay unloaded");
     assert_eq!(t.vm.defs.load_transitions(), loads_before);
+
+    // 3. Non-resident non-PlayerController (only class-checked) returns false without loading.
+    let ctrl_cls = t.vm.space.classes.by_path("Engine.Controller").unwrap();
+    let short_ctrl = t
+        .vm
+        .space
+        .alloc_stand_in(ctrl_cls, "ShortCtrl", ow_object::heap::Origin::Default { class: ctrl_cls })
+        .unwrap();
+    t.set(pawn, "Controller", Value::Object(Some(short_ctrl)));
+    assert_eq!(t.call(SM_CAN_PLAY, Some(component), vec![local]).unwrap().ret, Value::Bool(false));
+    assert_eq!(t.vm.defs.load_transitions(), loads_before);
+    assert!(t.vm.native_shadows().is_empty(), "zero native shadows");
 }
 
 /// `CanPlayBehaviorData` and `SpecialMoveComponent.RunBehaviors`: `PlayServer`, `PlayClient`, and `PlayLocal`

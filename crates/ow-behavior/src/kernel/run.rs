@@ -410,11 +410,11 @@ struct Walk {
     /// The write-aware policy ([`run_behaviors_counted`]): the counters (heap writes, random draws, load transitions)
     /// at the walk's start; a failure is then [`partial`] only when one of them moved. None: the native's own policy,
     /// partial from the first dispatch.
-    counted: Option<(u64, u64, u64)>,
+    counted: Option<(u64, u64, u64, u64)>,
 }
 
-fn counters(vm: &Vm) -> (u64, u64, u64) {
-    (vm.space.heap.committed_writes(), vm.rng.draws(), vm.defs.load_transitions())
+fn counters(vm: &Vm) -> (u64, u64, u64, u64) {
+    (vm.space.heap.committed_writes(), vm.rng.draws(), vm.defs.load_transitions(), vm.class_code_loads())
 }
 
 impl Walk {
@@ -677,16 +677,20 @@ fn query_instance_data(
     data_name: NameId,
 ) -> Result<(bool, Vec<Value>, bool), VmError> {
     require_resident(vm, target, function, "instance-data target")?;
+    let before = counters(vm);
     let (class, state) = {
         let o = vm.space.heap.get(target)?;
         (o.class, o.state)
     };
-    let f = vm.find_method(class, "GetInstanceData", state)?.ok_or_else(|| {
-        script(
-            function,
-            format!("{} implements Engine.IInstanceData but has no GetInstanceData", ow_attr::eval::class_path(&vm.space, target)),
-        )
-    })?;
+    let f = vm
+        .find_method(class, "GetInstanceData", state)
+        .map_err(|e| if counters(vm) != before { partial(e) } else { e })?
+        .ok_or_else(|| {
+            script(
+                function,
+                format!("{} implements Engine.IInstanceData but has no GetInstanceData", ow_attr::eval::class_path(&vm.space, target)),
+            )
+        })?;
     let params = vm
         .function(f)
         .map(|d| d.params.clone())
@@ -704,8 +708,8 @@ fn query_instance_data(
         ));
     }
     let args = vec![Value::Name(data_name), Value::Array(Rc::new(Vec::new()))];
-    vm.check_call(f, args.clone())?;
-    let before = counters(vm);
+    vm.check_call(f, args.clone())
+        .map_err(|e| if counters(vm) != before { partial(e) } else { e })?;
     let ran = vm
         .call(f, Some(target), args)
         .map_err(|e| if counters(vm) != before { partial(e) } else { e })?;
@@ -1010,7 +1014,6 @@ fn kernel_consumer(vm: &mut Vm, pid: i32, paths: &[String]) -> Result<Option<Obj
 /// Preflights `Actor.GeneratedEvents` on `consumer` for `GearboxAnimDefinition.OnStart` / `OnServerStart`
 /// (`NATIVE_BEHAVIOR_KERNEL_PASS2_AND_INSTANCEDATA.md` §3.4, §5.2 item 4, UNVERIFIED). Read-only, load-free.
 fn preflight_generated_events(vm: &Vm, consumer: ObjRef, event_name: &str, function: &str) -> Result<(), VmError> {
-    require_resident(vm, consumer, function, "consumer actor")?;
     let consumer_class = vm.space.heap.get(consumer)?.class;
     if !is_a_path(vm, consumer_class, "Engine.Actor") {
         return Ok(());
@@ -1024,6 +1027,7 @@ fn preflight_generated_events(vm: &Vm, consumer: ObjRef, event_name: &str, funct
             format!("Actor.GeneratedEvents is {}, not an array property", kind.kind_name()),
         ));
     }
+    require_resident(vm, consumer, function, "consumer actor")?;
     let events: &[Value] = match vm.space.read(consumer, PropAddr::scalar(prop))? {
         Value::Array(items) => items.as_ref(),
         Value::None => &[],
@@ -1038,7 +1042,6 @@ fn preflight_generated_events(vm: &Vm, consumer: ObjRef, event_name: &str, funct
         let Some(ev) = object_of(item) else {
             continue;
         };
-        require_resident(vm, ev, function, "GeneratedEvents entry")?;
         let ev_class = vm.space.heap.get(ev)?.class;
         let ev_path = vm
             .space
@@ -1047,6 +1050,7 @@ fn preflight_generated_events(vm: &Vm, consumer: ObjRef, event_name: &str, funct
             .map(|l| l.path().as_str())
             .unwrap_or("<unknown>");
         if ev_path.eq_ignore_ascii_case("WillowGame.WillowSeqEvent_CustomEvent") {
+            require_resident(vm, ev, function, "GeneratedEvents entry")?;
             let Some((name_prop, name_kind)) = scalar_prop(vm, ev_class, "EventName", function)? else {
                 return Err(script(function, "WillowSeqEvent_CustomEvent declares no EventName"));
             };
@@ -1199,8 +1203,8 @@ pub(crate) fn is_client(vm: &Vm, world: ObjRef, function: &str) -> Result<bool, 
 /// checks directly (non-`Engine.Pawn` -> false; non-`Engine.PlayerController` such as `WillowMind` -> false;
 /// `PlayerController.Player` is `Engine.LocalPlayer` -> true).
 fn can_play(vm: &Vm, owner: ObjRef, data: &Value, function: &str) -> Result<bool, VmError> {
-    require_resident(vm, owner, function, "special-move owner")?;
     let client = |vm: &Vm| -> Result<bool, VmError> {
+        require_resident(vm, owner, function, "special-move owner")?;
         let world = read_scalar_object(vm, owner, "WorldInfo", function)?
             .ok_or_else(|| script(function, "the owner has no WorldInfo"))?;
         is_client(vm, world, function)
@@ -1215,18 +1219,18 @@ fn can_play(vm: &Vm, owner: ObjRef, data: &Value, function: &str) -> Result<bool
         if !is_a_path(vm, vm.space.heap.get(owner)?.class, "Engine.Pawn") {
             return Ok(false);
         }
+        require_resident(vm, owner, function, "special-move owner")?;
         let Some(controller) = read_scalar_object(vm, owner, "Controller", function)? else {
             return Ok(false);
         };
-        require_resident(vm, controller, function, "pawn Controller")?;
         let ctrl_class = vm.space.heap.get(controller)?.class;
         if !is_a_path(vm, ctrl_class, "Engine.PlayerController") {
             return Ok(false);
         }
+        require_resident(vm, controller, function, "pawn Controller")?;
         let Some(player) = read_scalar_object(vm, controller, "Player", function)? else {
             return Ok(false);
         };
-        require_resident(vm, player, function, "PlayerController.Player")?;
         return Ok(is_a_path(vm, vm.space.heap.get(player)?.class, "Engine.LocalPlayer"));
     }
     Ok(false)
