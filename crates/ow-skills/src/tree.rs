@@ -1104,6 +1104,43 @@ fn get_action_skill_native(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
 /// duplicate-iterator errors and zero native shadows.
 struct TreeQueryNativesBound;
 
+/// Resolves `path` in `WillowGame` without masking real package load/corruption errors (matching
+/// `ow-combat/src/dialog_templates.rs`):
+/// - empty package root: `find_function_if_any(path)?`;
+/// - non-empty root: check `store.load("WillowGame")` first — if `PackageNotFound`, still find manually declared
+///   in-memory functions and cleanly return `Ok(None)` when absent; if present, `find_function_if_any(path)?`; any
+///   other `StoreError` (e.g. corrupt package) propagates verbatim.
+fn find_willow_function_if_any(vm: &mut Vm, path: &str) -> Result<Option<ow_object::ids::FuncId>, VmError> {
+    if vm.defs.packages().root().as_os_str().is_empty() {
+        return vm.find_function_if_any(path);
+    }
+    let pkg = ow_core::PackageName::parse("WillowGame").map_err(|e| VmError::Script {
+        function: path.to_string(),
+        message: format!("invalid package name: {e}"),
+    })?;
+    let pkg_present = {
+        let (_, store) = vm.defs.code_mut();
+        match store.load(&pkg) {
+            Ok(_) => true,
+            Err(ow_package::store::StoreError::PackageNotFound(_)) => false,
+            Err(e) => {
+                return Err(VmError::Script {
+                    function: path.to_string(),
+                    message: format!("{e}"),
+                });
+            }
+        }
+    };
+    if pkg_present {
+        vm.find_function_if_any(path)
+    } else {
+        match vm.find_function_if_any(path) {
+            Ok(found) => Ok(found),
+            Err(_) => Ok(None),
+        }
+    }
+}
+
 /// Binds `PlayerSkillTree.AllSkillsOfType`, `PlayerSkillTree.AllSkills`, `PlayerSkillTree.HasTrainedASkillOfType`,
 /// and `PlayerSkillTree.GetActionSkill` in `ParityMode::Off` only (`ParityMode::Reference` binds nothing). Idempotent
 /// across [`Pack`] and [`init::Pack`].
@@ -1119,7 +1156,7 @@ pub fn register_query_natives(vm: &mut Vm) -> Result<(), VmError> {
         (ALL_SKILLS_OF_TYPE, all_skills_of_type_iter as fn(&mut NativeCall<'_>) -> Result<IteratorResult, VmError>),
         (ALL_SKILLS, all_skills_iter as fn(&mut NativeCall<'_>) -> Result<IteratorResult, VmError>),
     ] {
-        if let Some(id) = vm.find_function_if_any(path)?
+        if let Some(id) = find_willow_function_if_any(vm, path)?
             && let Some(key) = vm.function(id).and_then(|d| d.native_key.clone())
         {
             vm.register_iterator(&key, Rc::new(handler))?;

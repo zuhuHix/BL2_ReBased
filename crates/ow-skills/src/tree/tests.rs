@@ -1173,3 +1173,94 @@ fn all_skills_of_type_iterates_initialized_trees_and_enforces_proficiency_policy
     let err = vm.call(f_collect, Some(tree_obj), vec![Value::Byte(9)]).unwrap_err();
     assert!(matches!(err, VmError::Script { .. }), "{err:?}");
 }
+
+#[test]
+fn register_query_natives_skips_missing_willowgame_upk_and_propagates_corrupt_upk() {
+    use ow_object::heap::ObjectSpace;
+    use ow_package::testkit::script::ScriptToy;
+
+    let base = std::env::temp_dir().join(format!(
+        "ow-skills-pkg-not-found-{}",
+        std::process::id(),
+    ));
+    let dir_missing = base.join("missing");
+    let dir_corrupt = base.join("corrupt");
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&dir_missing).unwrap();
+    std::fs::create_dir_all(&dir_corrupt).unwrap();
+
+    // Minimal valid Engine.upk only (no WillowGame.upk).
+    let engine_bytes = {
+        let mut s = ScriptToy::new(&["Object"]);
+        let _ = s.class("Object", 0);
+        s.build()
+    };
+    std::fs::write(dir_missing.join("Engine.upk"), &engine_bytes).unwrap();
+    std::fs::write(dir_corrupt.join("Engine.upk"), &engine_bytes).unwrap();
+    // Corrupt WillowGame.upk in dir_corrupt (invalid header bytes).
+    std::fs::write(dir_corrupt.join("WillowGame.upk"), b"NOT_A_VALID_UPK").unwrap();
+
+    // 1. Missing WillowGame.upk: register_query_natives skips cleanly without failing.
+    {
+        let defs = DefStore::open(
+            dir_missing.clone(),
+            ow_defs::identity::IdentityPolicy::FirstInScanOrder,
+            ParityMode::Off,
+        )
+        .unwrap();
+        let mut vm = Vm::new(
+            ObjectSpace::new(),
+            defs,
+            Rc::new(AttributeSystem::standard().unwrap()),
+            ParityMode::Off,
+        );
+        register_query_natives(&mut vm).unwrap();
+    }
+
+    // 2. Missing WillowGame.upk + manually declared in-memory AllSkillsOfType: still binds it!
+    {
+        let defs = DefStore::open(
+            dir_missing,
+            ow_defs::identity::IdentityPolicy::FirstInScanOrder,
+            ParityMode::Off,
+        )
+        .unwrap();
+        let mut vm = Vm::new(
+            ObjectSpace::new(),
+            defs,
+            Rc::new(AttributeSystem::standard().unwrap()),
+            ParityMode::Off,
+        );
+        let f_id = vm
+            .declare_function(FunctionDecl::native(
+                ow_core::ObjectPath::parse(ALL_SKILLS_OF_TYPE).unwrap(),
+                "PlayerSkillTree.AllSkillsOfType(byte,object)",
+            ))
+            .unwrap();
+        register_query_natives(&mut vm).unwrap();
+        assert!(vm.iterator_for(f_id).is_some(), "manually declared AllSkillsOfType must still bind");
+    }
+
+    // 3. Corrupt WillowGame.upk: register_query_natives propagates the package error!
+    {
+        let defs = DefStore::open(
+            dir_corrupt,
+            ow_defs::identity::IdentityPolicy::FirstInScanOrder,
+            ParityMode::Off,
+        )
+        .unwrap();
+        let mut vm = Vm::new(
+            ObjectSpace::new(),
+            defs,
+            Rc::new(AttributeSystem::standard().unwrap()),
+            ParityMode::Off,
+        );
+        let err = register_query_natives(&mut vm).unwrap_err();
+        assert!(
+            matches!(err, VmError::Script { .. }),
+            "corrupt WillowGame.upk must propagate error, got {err:?}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&base);
+}
