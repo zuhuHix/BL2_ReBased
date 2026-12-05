@@ -1232,3 +1232,88 @@ fn reference_mode_is_completely_unchanged() {
         assert!(!x.vm.is_bound(f), "Reference xp::register must not bind Off-only natives");
     }
 }
+
+/// Cooked UPK layout regression:
+/// - `Engine.ResourcePool` declares `AssociatedProvider` (not `Owner`) and `PoolIdleDelayStartTime` (not `LastModifiedTime`).
+/// - `BalanceModifierDefinition.BalanceModification.MinEffectiveLevel` is a `ByteProperty`.
+#[test]
+fn cooked_upk_associated_provider_idle_time_and_byte_min_effective_level() {
+    let mut vm = Vm::new(
+        ObjectSpace::new(),
+        DefStore::new_empty(),
+        Rc::new(AttributeSystem::standard().unwrap()),
+        ParityMode::Off,
+    );
+    enable_headless_xp_presentation_no_op(&mut vm).unwrap();
+    let obj_c = vm.space.classes.define("Core.Object", None, vec![]).unwrap();
+    let o = PropKind::Object { class: obj_c };
+    let pool_p = vec![
+        decl(&mut vm, "CurrentValue", PropKind::Float),
+        decl(&mut vm, "MinValue", PropKind::Float),
+        decl(&mut vm, "MaxValue", PropKind::Float),
+        decl(&mut vm, "LastCurrentValue", PropKind::Float),
+        decl(&mut vm, "LastMinValue", PropKind::Float),
+        decl(&mut vm, "LastMaxValue", PropKind::Float),
+        decl(&mut vm, "bCreatedAndNotModified", PropKind::Bool),
+        decl(&mut vm, "PoolIdleDelayStartTime", PropKind::Float),
+        decl(&mut vm, "Definition", o.clone()),
+        decl(&mut vm, "AssociatedProvider", o.clone()),
+    ];
+    let pool_c = vm.space.classes.define("WillowGame.ExperienceResourcePool", Some(obj_c), pool_p).unwrap();
+    let wpc_p = vec![
+        decl(&mut vm, "PlayerReplicationInfo", o.clone()),
+        decl(&mut vm, "PlayerClass", o.clone()),
+        decl(&mut vm, "bSuppressCoopLevelUpDing", PropKind::Bool),
+    ];
+    let wpc_c = vm.space.classes.define("WillowGame.WillowPlayerController", Some(obj_c), wpc_p).unwrap();
+    let pri_p = vec![
+        decl(&mut vm, "ExpLevel", PropKind::Int),
+        decl(&mut vm, "ExpPointsNextLevelAt", PropKind::Int),
+        decl(&mut vm, "LevelUpCount", PropKind::Int),
+    ];
+    let pri_c = vm.space.classes.define("WillowGame.WillowPlayerReplicationInfo", Some(obj_c), pri_p).unwrap();
+    let bm_p = vec![
+        decl(&mut vm, "MinEffectiveLevel", PropKind::Byte { enum_: None }),
+        decl(&mut vm, "XPGainedFromCombatMultiplier", PropKind::Float),
+    ];
+    let bm_struct = vm
+        .space
+        .classes
+        .define_struct("WillowGame.BalanceModifierDefinition.BalanceModification", None, bm_p)
+        .unwrap();
+
+    // 1. Byte MinEffectiveLevel reads cleanly via struct_scalar_int.
+    let bm_val = Value::Struct(Rc::new(ow_object::value::StructValue {
+        ty: bm_struct,
+        fields: vec![Value::Byte(50), Value::Float(1.5)],
+    }));
+    assert_eq!(struct_scalar_int(&vm, &bm_val, "MinEffectiveLevel", WHAT_AWARD).unwrap(), 50);
+
+    // 2. Pool with AssociatedProvider (and no Owner) resolves owner and passes preflight up to ExpLevelUp.
+    let def_o = vm.space.alloc(obj_c, "Def", None, Origin::Runtime).unwrap();
+    let pcls_o = vm.space.alloc(obj_c, "PCls", None, Origin::Runtime).unwrap();
+    let wpc_o = vm.space.alloc(wpc_c, "Wpc", None, Origin::Runtime).unwrap();
+    let pri_o = vm.space.alloc(pri_c, "Pri", None, Origin::Runtime).unwrap();
+    let pool_o = vm.space.alloc(pool_c, "Pool", None, Origin::Runtime).unwrap();
+    for (target, field_name, val) in [
+        (wpc_o, "PlayerReplicationInfo", Value::Object(Some(pri_o))),
+        (wpc_o, "PlayerClass", Value::Object(Some(pcls_o))),
+        (pool_o, "Definition", Value::Object(Some(def_o))),
+        (pool_o, "AssociatedProvider", Value::Object(Some(wpc_o))),
+        (pool_o, "CurrentValue", Value::Float(250.0)),
+        (pool_o, "bCreatedAndNotModified", Value::Bool(true)),
+        (pri_o, "ExpLevel", Value::Int(1)),
+        (pri_o, "ExpPointsNextLevelAt", Value::Int(300)),
+    ] {
+        let cls = vm.space.heap.get(target).unwrap().class;
+        let prop = vm.space.prop(cls, field_name).unwrap();
+        vm.space.write(target, PropAddr::scalar(prop), val).unwrap();
+    }
+    assert_eq!(pool_owner_off(&vm, pool_o, WHAT_APPLY).unwrap(), Some(wpc_o));
+    // Below next_at: ApplyExpPointsToExpLevel still snapshots LastCurrentValue and clears bCreatedAndNotModified.
+    apply_exp_points_to_exp_level_off(&mut vm, pool_o, false).unwrap();
+    let p_last = vm.space.prop(pool_c, "LastCurrentValue").unwrap();
+    let p_created = vm.space.prop(pool_c, "bCreatedAndNotModified").unwrap();
+    assert_eq!(*vm.space.read(pool_o, PropAddr::scalar(p_last)).unwrap(), Value::Float(250.0));
+    assert_eq!(*vm.space.read(pool_o, PropAddr::scalar(p_created)).unwrap(), Value::Bool(false));
+}

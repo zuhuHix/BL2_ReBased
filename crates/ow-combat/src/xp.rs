@@ -455,12 +455,29 @@ fn struct_scalar_int(vm: &Vm, v: &Value, name: &str, what: &str) -> Result<i32, 
     let layout = vm.space.classes.struct_layout(s.ty).ok_or_else(|| bad(what, "struct has no layout"))?;
     let id = vm.space.names.find(name).ok_or_else(|| bad(what, format!("struct declares no {name}")))?;
     let (idx, d) = layout.field(id).ok_or_else(|| bad(what, format!("struct declares no {name}")))?;
-    if d.array_dim != 1 || !matches!(d.kind, PropKind::Int | PropKind::IntAttribute) {
-        return Err(bad(what, format!("{name} is declared as {:?}[{}], not a scalar int", d.kind, d.array_dim)));
+    if d.array_dim != 1
+        || !matches!(
+            d.kind,
+            PropKind::Int | PropKind::IntAttribute | PropKind::Byte { .. } | PropKind::ByteAttribute { .. }
+        )
+    {
+        return Err(bad(what, format!("{name} is declared as {:?}[{}], not a scalar int/byte", d.kind, d.array_dim)));
     }
     match s.fields.get(idx as usize) {
         Some(Value::Int(i)) => Ok(*i),
-        other => Err(bad(what, format!("{name} holds {other:?}, not an int"))),
+        Some(Value::Byte(b)) => Ok(i32::from(*b)),
+        other => Err(bad(what, format!("{name} holds {other:?}, not an int/byte"))),
+    }
+}
+
+/// Reads the owning provider/controller of an `Engine.ResourcePool` (`AssociatedProvider` in cooked `Engine.upk`,
+/// falling back to `Owner` only when `AssociatedProvider` is undeclared on synthetic test pools).
+fn pool_owner_off(vm: &Vm, pool: ObjRef, what: &str) -> Result<Option<ObjRef>, VmError> {
+    let class = vm.space.heap.get(pool)?.class;
+    if vm.space.prop(class, "AssociatedProvider").is_some() {
+        scalar_object_opt(vm, pool, "AssociatedProvider", what)
+    } else {
+        scalar_object_opt(vm, pool, "Owner", what)
     }
 }
 
@@ -930,7 +947,7 @@ fn preflight_player_exp_earn_off(vm: &Vm, wpc: ObjRef, what: &str) -> Result<Fun
         let _ = scalar_float(vm, pool, "CurrentValue", what)?;
         let _ = scalar_float_opt(vm, pool, "ExpAllPointsScale", 1.0, what)?;
         let _ = scalar_float_opt(vm, pool, "ExpCombatPointsScale", 1.0, what)?;
-        if let Some(owner) = scalar_object_opt(vm, pool, "Owner", what)? {
+        if let Some(owner) = pool_owner_off(vm, pool, what)? {
             resident(vm, owner)?;
         }
     }
@@ -1209,10 +1226,14 @@ pub fn exp_earn_off(
         EXPERIENCE_MISSION => scalar_float_opt(vm, pool, "ExpMissionPointsScale", 1.0, WHAT_EARN)?,
         _ => 1.0,
     };
-    let pool_owner = scalar_object_opt(vm, pool, "Owner", WHAT_EARN)?;
+    let pool_owner = pool_owner_off(vm, pool, WHAT_EARN)?;
     let pool_class = vm.space.heap.get(pool)?.class;
     let cur_prop = vm.space.prop(pool_class, "CurrentValue").ok_or_else(|| bad(WHAT_EARN, "pool declares no CurrentValue"))?;
-    let last_mod = vm.space.prop(pool_class, "LastModifiedTime");
+    let (last_mod_name, last_mod) = if let Some(p) = vm.space.prop(pool_class, "PoolIdleDelayStartTime") {
+        ("PoolIdleDelayStartTime", Some(p))
+    } else {
+        ("LastModifiedTime", vm.space.prop(pool_class, "LastModifiedTime"))
+    };
     let world_time = if let Some(info) = world_info_off(vm)? {
         resident(vm, info)?;
         Some(scalar_float_opt(vm, info, "TimeSeconds", 0.0, WHAT_EARN)?)
@@ -1251,7 +1272,7 @@ pub fn exp_earn_off(
         if let (Some(lm), Some(t)) = (last_mod, world_time) {
             match vm.space.classes.decl(lm) {
                 Some(d) if d.array_dim == 1 && matches!(d.kind, PropKind::Float) => {}
-                other => return Err(bad(WHAT_EARN, format!("LastModifiedTime is declared as {other:?}, not a scalar float"))),
+                other => return Err(bad(WHAT_EARN, format!("{last_mod_name} is declared as {other:?}, not a scalar float"))),
             }
             vm.space
                 .heap
@@ -1351,7 +1372,7 @@ pub fn apply_exp_points_to_exp_level_off(vm: &mut Vm, pool: ObjRef, cheated: boo
         return Ok(());
     };
     resident(vm, def)?;
-    let Some(wpc) = scalar_object_opt(vm, pool, "Owner", WHAT_APPLY)? else {
+    let Some(wpc) = pool_owner_off(vm, pool, WHAT_APPLY)? else {
         return Ok(());
     };
     resident(vm, wpc)?;
