@@ -60,6 +60,25 @@ A lane adds its row directly under the next line, above the newest row, in the f
 
 Update this file in the commit that changes a number. Paste real output in reports; do not copy these numbers.
 
+**ANALYST-COMPONENT-ATTACH-AND-HIT-REGION-CAP-GAPS (2026-12-05, pc-hummer, docs only, on
+docs/native-component-attach-and-hit-region-cap-gaps from main 36afe723):** AI-assisted (Antigravity).
+`NATIVE_COMPONENT_ATTACH_AND_HIT_REGION_CAP_GAPS.md` closes all 12 remaining `NotRead` stops across
+`crates/ow-world/src/actors/component_attach.rs` (6 sites) and `crates/ow-combat/src/hit_region_cap.rs` (6 sites):
+(1) `Actor.ForceUpdateComponents` / `ActorComponent.ConditionalAttach` records the `MarkComponentsAsDirty` pre-pass
+over `AllComponents` (gated on `GIsGame` and `bStatic`), confirms `UpdateComponentsInternal` has no copy guard (host
+shared-object protection reclassifies to `NotPorted`), confirms duplicate `Components` entries are a reflected no-op on
+their second visit, documents the three `bAttached == true` branches (`bNeedsReattach`, `bNeedsUpdateTransform`, or
+neither), and confirms all 5 `AIComponent` classes (`AIComponent`, `WillowAIComponent`, `WillowAIBlackboardComponent`,
+`WillowAIDenComponent`, `WillowAIEncounterComponent`) share identical native attach/detach/transform/validity entries;
+(2) `IHitRegionConsumer` / `HitRegionHelper.AddDamageToHitRegion` records the complete 3-family consumer dispatch
+(`WillowPawn`, `WillowVehicle`, `WillowInteractiveObject` + exact no-op for non-consumers + `GetHealthValuesForOwner`),
+`SeqEvent_TakeHitRegionDamage.HandleDamage` 6-gate filter and `CurrentDamage` accumulation, `GoreTriggerData`
+(`DamageTriggers`) filtering and `PlayDamage`/`ReplicateDamageEffect` rules, `RegionDeathBehaviors` null-skipping and
+`OnRegionDeath`, and exhaustive 12-class `Controller` damage-number dispatch (no-op on all 9 non-Willow controllers,
+`WillowMind` `PlayerMaster` forward, and `WillowPlayerController` `RecentDamageEvents` ring buffer); and (3)
+reclassifies remaining host residency/instancing and unported Kismet/behavior/HUD hooks to `NotPorted`. No code
+changed, so no measured number moved. UNVERIFIED in game. Decision `2026-12-05-86`.
+
 **ANALYST-ADD-HIT-LOCATION (2026-12-05, pc-hummer, docs only, on docs/native-add-hit-location from main ef0b55b3):**
 AI-assisted (Antigravity). NATIVE_ADD_HIT_LOCATION.md supplies clean-room evidence for follow-up Off implementations on
 the final tails of Links 3/5 and Link 14: (1) `WillowAIPawn.AddHitLocation(vector)` resolves the root

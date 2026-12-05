@@ -9,6 +9,13 @@ is UNVERIFIED in the running game.**
 `AttributeInitializationDefinition.SetBaseValue` ("a definition it names is not loaded"), which lane E is reading. This
 note reads on past that point: link 3's lethal hit and link 4's melee swing, with `SetBaseValue` stood in.
 
+**Read since (2026-12-05, decision `2026-12-05-86`):** `docs/verification/NATIVE_COMPONENT_ATTACH_AND_HIT_REGION_CAP_GAPS.md`
+section 3 closes all 6 remaining `NotRead` stops in `crates/ow-combat/src/hit_region_cap.rs`, recording the complete
+3-family `IHitRegionConsumer` dispatch (`WillowPawn`, `WillowVehicle`, `WillowInteractiveObject`) and owner health
+lookup, `SeqEvent_TakeHitRegionDamage.HandleDamage`, `GoreTriggerData` (`DamageTriggers`) matching and `PlayDamage` /
+`ReplicateDamageEffect`, `RegionDeathBehaviors` / `OnRegionDeath`, and exhaustive 12-class `Controller` damage-number
+dispatch (all UNVERIFIED in game).
+
 ## 1. Evidence
 
 - **bl-sdk live reads:** none. No session was granted.
