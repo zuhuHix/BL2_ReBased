@@ -460,15 +460,23 @@ fn run_script_behavior(
 }
 
 /// A provider over `definition`, with the handlers of `which` (module documentation) and registered on its consumer.
-/// When `preflight` is `Some((event, payload))` in `ParityMode::Off`, validates the payload binding BEFORE registering
-/// a consumer PID so a preflight `NotYet` leaves neither a new PID in `Kernel` nor a cached provider entry.
+/// When `preflight` is `Some((event, payload))` in `ParityMode::Off`, validates the payload binding load-free BEFORE
+/// `Provider::new` or registering a consumer PID so a preflight `NotYet` leaves VM residency, `Kernel`, and
+/// `Providers::held` unchanged. Returns the provider alongside its pre-registration [`ProviderStateSnapshot`] so
+/// `with_provider` tracks any state committed by `register_consumer` (`OnBehaviorSequenceEnabled`).
 fn make_provider(
     vm: &mut Vm,
     definition: ObjRef,
     pawn: ObjRef,
     which: Which,
     preflight: Option<(&str, &[PayloadElement])>,
-) -> Result<Provider, VmError> {
+) -> Result<(Provider, ow_behavior::kernel::ProviderStateSnapshot), VmError> {
+    if vm.parity == ParityMode::Off
+        && let Some((event_name, elems)) = preflight
+    {
+        ow_behavior::kernel::check_payload_definition(vm, definition, event_name, elems)
+            .map_err(provider_error)?;
+    }
     let mut p = Provider::new(vm, definition).map_err(provider_error)?;
     if vm.parity == ParityMode::Off
         && let Some((event_name, elems)) = preflight
@@ -569,8 +577,9 @@ fn make_provider(
             }
         }
     }
+    let pre_reg = p.state_snapshot();
     p.register_consumer(vm).map_err(provider_error)?;
-    Ok(p)
+    Ok((p, pre_reg))
 }
 
 /// Resolves all applicable behavior provider definitions on an `AIDefinition` / `WillowAIDefinition` (both
@@ -600,9 +609,9 @@ fn ai_provider_definitions(vm: &mut Vm, ai_def: ObjRef) -> Result<Vec<ObjRef>, V
 }
 
 /// Preflights `check_payload` across every applicable AI provider definition before firing or registering any new
-/// consumer PID: warm idle providers are checked directly, cold providers are decoded read-only without calling
-/// `register_consumer`, and currently running providers (held on the stack) are skipped here and checked when
-/// `drain()` re-enters them (where `as_raise` marks any failure `after_partial_writes`).
+/// consumer PID: warm idle providers are checked directly in memory, while both currently lent-out (`provider: None`)
+/// and cold (`None`) providers are checked load-free via [`ow_behavior::kernel::check_payload_definition`] without
+/// loading any exports into `vm.space` / `vm.defs` or calling `register_consumer`.
 fn preflight_ai_providers(
     vm: &mut Vm,
     pawn: ObjRef,
@@ -610,25 +619,26 @@ fn preflight_ai_providers(
     event_name: &str,
     elems: &[PayloadElement],
 ) -> Result<(), VmError> {
+    if vm.parity != ParityMode::Off {
+        return Ok(());
+    }
     let service = providers(vm)?;
     for &prov_def in prov_defs {
-        let cold = {
+        let needs_def_check = {
             let s = borrow(&service)?;
             match s.held.get(&(pawn, Which::Ai(prov_def))) {
                 Some(Held { provider: Some(p), .. }) => {
                     p.check_payload(event_name, elems).map_err(provider_error)?;
                     false
                 }
-                Some(Held { provider: None, .. }) => {
-                    // Held on the stack: event will be deferred and checked in drain().
-                    false
-                }
-                None => true,
+                // Lent out on the stack (`provider: None`) or cold (`None`): inspect the provider definition load-free
+                // before firing any sibling provider or loading any export.
+                Some(Held { provider: None, .. }) | None => true,
             }
         };
-        if cold {
-            let p = Provider::new(vm, prov_def).map_err(provider_error)?;
-            p.check_payload(event_name, elems).map_err(provider_error)?;
+        if needs_def_check {
+            ow_behavior::kernel::check_payload_definition(vm, prov_def, event_name, elems)
+                .map_err(provider_error)?;
         }
     }
     Ok(())
@@ -701,15 +711,18 @@ fn with_provider<T>(
             }
         }
     };
-    let (mut p, mut reported) = match taken {
-        Some(pair) => pair,
+    let (mut p, mut reported, p_before) = match taken {
+        Some((p, reported)) => {
+            let snap = p.state_snapshot();
+            (p, reported, snap)
+        }
         None => {
             let made = definition_of(vm, pawn, which, death)
                 .and_then(|d| make_provider(vm, d, pawn, which, preflight));
             match made {
-                Ok(p) => {
+                Ok((p, pre_reg)) => {
                     let reported = p.trace.len();
-                    (p, reported)
+                    (p, reported, pre_reg)
                 }
                 Err(e) => {
                     borrow(&service)?.held.remove(&(pawn, which));
@@ -724,7 +737,6 @@ fn with_provider<T>(
         let mut s = borrow(&service)?;
         (p.trace.len(), s.deferred.len(), s.report_at.take())
     };
-    let p_before = p.state_snapshot();
     let result = f(vm, &mut p, &mut reported);
     let p_mutated = p.state_snapshot() != p_before;
     let end = p.trace.len();

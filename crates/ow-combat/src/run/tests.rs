@@ -5032,3 +5032,539 @@ fn sol_r2_on_revived_player_master_link_filter_matches_kernel_and_combat_routes(
     let combat_seen = seen.borrow().clone();
     assert_eq!(combat_seen, kernel_seen, "combat-owned must match kernel-owned link 0 filter");
 }
+
+/// PR #889 Sol r3 finding 1 (High): when a cold provider's `OnBehaviorSequenceEnabled` commits a trigger count and
+/// queues a deferred event whose payload validation fails in `drain()`, while the original event matches no entry,
+/// the newly cached provider retains its registration trigger count so the escaping `NotYet` MUST carry
+/// `after_partial_writes()`.
+#[test]
+fn sol_r3_cold_provider_registration_trigger_count_before_deferred_failure_marks_partial_writes() {
+    use ow_behavior::registry::{Handler, register as register_behavior};
+    use packages::{Seq, Spec, VLink, beh, ev, install, provider_package};
+
+    let mut bad_killed_ev = ev("OnKilledPawn", (1, 1));
+    bad_killed_ev.vars = (0, 1);
+    let seq = Seq {
+        name: "ColdRegSeq",
+        enabled_on_spawn: Some(true),
+        events: vec![ev("OnBehaviorSequenceEnabled", (0, 1)), bad_killed_ev],
+        behaviors: vec![
+            beh("RegDeferBadKill", "Behavior_ToySame", (0, 0)),
+            beh("NeverRuns", "Behavior_ToySame", (0, 0)),
+        ],
+        links: vec![(0, -1, 0.0), (1, -1, 0.0)],
+        variables: vec![("KismetKilled", "BVAR_NamedKismetVariable")],
+        vlinks: vec![VLink("Killed", "BVARLINK_Output", 0, (0, 1))],
+        linked: vec![0],
+        ..Seq::default()
+    };
+
+    let mut d = ow_package::testkit::reflect::Declarations::new(&["Object"]);
+    let core = d.p.add_import("Core", "Package", 0, "Core");
+    let object = d.p.add_import("Core", "Class", core, "Object");
+    let pawn_cls = d.cls("ToyColdRegPawn", object);
+    d.prop("Object", pawn_cls, "AIClass", object);
+    d.prop("Object", pawn_cls, "MyDeathDef", object);
+    let holder_cls = d.cls("ToyColdRegHolder", object);
+    d.prop("Object", holder_cls, "BehaviorProviderDefinition", object);
+
+    let mut files = install(&[(
+        "ToyColdRegProv",
+        provider_package(&Spec::new("ToyColdRegProv", vec![seq], vec![])),
+    )]);
+    files.push(("SolR3ColdReg.upk".into(), d.build()));
+    let dir = std::env::temp_dir().join(format!(
+        "ow-combat-solr3-coldreg-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let refs: Vec<(&str, &[u8])> = files.iter().map(|(n, b)| (n.as_str(), b.as_slice())).collect();
+    let defs = DefStore::from_synthetic(&dir, &refs, IdentityPolicy::FirstInScanOrder, ParityMode::Off).unwrap();
+    let mut vm = Vm::new(
+        ObjectSpace::new(),
+        defs,
+        Rc::new(AttributeSystem::new_empty()),
+        ParityMode::Off,
+    );
+    let _guard = Dir(dir);
+
+    ow_vm::natives_core::register(&mut vm).unwrap();
+    crate::hit::Pack.register(&mut vm).unwrap();
+    vm.add_service(Providers::default()).unwrap();
+
+    let pawn_id = vm.find_class("SolR3ColdReg.ToyColdRegPawn").unwrap();
+    let holder_id = vm.find_class("SolR3ColdReg.ToyColdRegHolder").unwrap();
+    let bpd = def(&mut vm, "ToyColdRegProv");
+    // Pre-decode bpd so VM load_transitions stay 0-delta during the raise (proving provider registration tracking
+    // alone triggers after_partial_writes).
+    let _ = ow_behavior::provider::decode(&mut vm, bpd).unwrap();
+
+    let pawn = vm.space.alloc(pawn_id, "Pawn_0", None, ow_object::heap::Origin::Runtime).unwrap();
+    let victim = vm.space.alloc(pawn_id, "Victim_0", None, ow_object::heap::Origin::Runtime).unwrap();
+    let holder = vm.space.alloc(holder_id, "DeathHolder_0", None, ow_object::heap::Origin::Runtime).unwrap();
+    set(&mut vm, holder, "BehaviorProviderDefinition", Value::Object(Some(bpd))).unwrap();
+    set(&mut vm, pawn, "MyDeathDef", Value::Object(Some(holder))).unwrap();
+
+    register_behavior(
+        &mut vm,
+        "WillowGame.Behavior_ToySame",
+        Handler::run(move |vm, p, id, _| {
+            if p.behavior(id).name == "RegDeferBadKill" {
+                let deferred_bad = BehaviorEvent {
+                    pawn,
+                    definition: Some(holder),
+                    killer: Some(victim),
+                    name: "OnKilledPawn".to_string(),
+                    broadcast: false,
+                    target: BehaviorTarget::Death,
+                    payload: Some(vec![ow_behavior::kernel::PayloadElement::object(Some(victim))]),
+                };
+                raise_behavior_event(vm, &deferred_bad).map_err(ow_behavior::provider::BehaviorError::Vm)?;
+            }
+            Ok(Vec::new())
+        }),
+    )
+    .unwrap();
+
+    let marks_before = (
+        vm.space.heap.committed_writes(),
+        vm.rng.draws(),
+        vm.defs.load_transitions(),
+        vm.class_code_loads(),
+    );
+    // Original event matches NO entry on the cold provider; only OnBehaviorSequenceEnabled fires during registration.
+    let outer = BehaviorEvent {
+        pawn,
+        definition: Some(holder),
+        killer: None,
+        name: "OnUnmatchedEvent".to_string(),
+        broadcast: false,
+        target: BehaviorTarget::Death,
+        payload: None,
+    };
+    let err = raise_behavior_event(&mut vm, &outer).unwrap_err();
+    assert!(
+        matches!(&err, VmError::NotYet(n) if ow_core::notyet::is_partial_writes(&n.what)),
+        "escaping NotYet after cold provider registration committed trigger counts must carry after_partial_writes: {err:?}"
+    );
+    let marks_after = (
+        vm.space.heap.committed_writes(),
+        vm.rng.draws(),
+        vm.defs.load_transitions(),
+        vm.class_code_loads(),
+    );
+    assert_eq!(marks_after, marks_before, "no VM heap/RNG/load mutations occurred; tracking is provider-state only");
+    let (reg_triggers, kill_triggers) = providers(&vm)
+        .unwrap()
+        .borrow()
+        .held
+        .get(&(pawn, Which::Death))
+        .and_then(|h| h.provider.as_ref())
+        .map(|p| {
+            (
+                p.event_trigger_count("OnBehaviorSequenceEnabled"),
+                p.event_trigger_count("OnKilledPawn"),
+            )
+        })
+        .expect("cold provider remained cached in Providers::held after registration");
+    assert_eq!(reg_triggers, 1, "OnBehaviorSequenceEnabled trigger count survived in cached provider");
+    assert_eq!(kill_triggers, 0, "deferred OnKilledPawn failed check_payload before incrementing its trigger count");
+}
+
+/// PR #889 Sol r3 finding 2 (Med): when provider A is currently lent out (`provider: None`) and raises `OnKilledPawn`
+/// across `[A, B]` (or `[B, A]`) where A has an unsupported payload binding and sibling B is idle, `preflight_ai_providers`
+/// MUST validate A too and refuse BEFORE B runs (zero fires on B).
+#[test]
+fn sol_r3_reentrant_multi_provider_preflight_checks_lent_out_provider_before_idle_sibling() {
+    use ow_behavior::kernel::natives as kernel_natives;
+    use ow_behavior::registry::{Handler, register as register_behavior};
+    use ow_core::ObjectPath;
+    use ow_object::layout::{PropKind, PropertyDecl};
+    use ow_object::value::StructValue;
+    use ow_vm::api::{FunctionDecl, NativePack};
+    use packages::{Seq, Spec, VLink, beh, ev, install, provider_package};
+
+    // Provider A: handles OnRevivedPlayerMaster (raises OnKilledPawn while A is lent out) AND has an unsupported
+    // BVAR_NamedKismetVariable binding on OnKilledPawn.
+    let mut bad_kill_ev = ev("OnKilledPawn", (1, 1));
+    bad_kill_ev.vars = (0, 1);
+    let seq_a = Seq {
+        name: "ProvASeq",
+        enabled_on_spawn: Some(true),
+        events: vec![ev("OnRevivedPlayerMaster", (0, 1)), bad_kill_ev],
+        behaviors: vec![
+            beh("RaiseKillOnBoth", "Behavior_ToySame", (0, 0)),
+            beh("NeverRunsA", "Behavior_ToySame", (0, 0)),
+        ],
+        links: vec![(0, 0, 0.0), (1, 0, 0.0)],
+        variables: vec![("KismetVar", "BVAR_NamedKismetVariable")],
+        vlinks: vec![VLink("Killed", "BVARLINK_Output", 0, (0, 1))],
+        linked: vec![0],
+        ..Seq::default()
+    };
+    // Provider B: idle sibling with a valid BVAR_Object binding on OnKilledPawn.
+    let mut ok_kill_ev = ev("OnKilledPawn", (0, 1));
+    ok_kill_ev.vars = (0, 1);
+    let seq_b = Seq {
+        name: "ProvBSeq",
+        enabled_on_spawn: Some(true),
+        events: vec![ok_kill_ev],
+        behaviors: vec![beh("SiblingBRuns", "Behavior_ToySame", (0, 0))],
+        links: vec![(0, 0, 0.0)],
+        variables: vec![("KilledObj", "BVAR_Object")],
+        vlinks: vec![VLink("Killed", "BVARLINK_Output", 0, (0, 1))],
+        linked: vec![0],
+        ..Seq::default()
+    };
+
+    let mut d = ow_package::testkit::reflect::Declarations::new(&["Object"]);
+    let core = d.p.add_import("Core", "Package", 0, "Core");
+    let object = d.p.add_import("Core", "Class", core, "Object");
+    let pawn_cls = d.cls("ToyReentrantPawn", object);
+    d.prop("Object", pawn_cls, "AIClass", object);
+    d.prop("Object", pawn_cls, "MyDeathDef", object);
+    let ai_cls = d.cls("ToyReentrantAiDef", object);
+    d.prop("Object", ai_cls, "BehaviorProviderDefinition", object);
+    d.prop("Object", ai_cls, "AIBehaviorProviderDefinition", object);
+
+    let mut files = install(&[
+        ("ToyProvA", provider_package(&Spec::new("ToyProvA", vec![seq_a], vec![]))),
+        ("ToyProvB", provider_package(&Spec::new("ToyProvB", vec![seq_b], vec![]))),
+    ]);
+    files.push(("SolR3Reentrant.upk".into(), d.build()));
+    let dir = std::env::temp_dir().join(format!(
+        "ow-combat-solr3-reentrant-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let refs: Vec<(&str, &[u8])> = files.iter().map(|(n, b)| (n.as_str(), b.as_slice())).collect();
+    let defs = DefStore::from_synthetic(&dir, &refs, IdentityPolicy::FirstInScanOrder, ParityMode::Off).unwrap();
+    let mut vm = Vm::new(
+        ObjectSpace::new(),
+        defs,
+        Rc::new(AttributeSystem::new_empty()),
+        ParityMode::Off,
+    );
+    let _guard = Dir(dir);
+
+    ow_vm::natives_core::register(&mut vm).unwrap();
+    crate::hit::Pack.register(&mut vm).unwrap();
+    vm.add_service(Providers::default()).unwrap();
+    with_state(&vm, |s| s.on_behavior_event = Some(Rc::new(raise_behavior_event))).unwrap();
+
+    let pawn_id = vm.find_class("SolR3Reentrant.ToyReentrantPawn").unwrap();
+    let ai_id = vm.find_class("SolR3Reentrant.ToyReentrantAiDef").unwrap();
+    let prov_a = def(&mut vm, "ToyProvA");
+    let prov_b = def(&mut vm, "ToyProvB");
+
+    let pawn = vm.space.alloc(pawn_id, "Pawn_0", None, ow_object::heap::Origin::Runtime).unwrap();
+    let victim = vm.space.alloc(pawn_id, "Victim_0", None, ow_object::heap::Origin::Runtime).unwrap();
+    // Order 1: [prov_b, prov_a] (idle B comes FIRST in prov_defs while lent-out A comes second!).
+    let ai_def_ba = vm.space.alloc(ai_id, "AiDef_BA", None, ow_object::heap::Origin::Runtime).unwrap();
+    set(&mut vm, ai_def_ba, "BehaviorProviderDefinition", Value::Object(Some(prov_b))).unwrap();
+    set(&mut vm, ai_def_ba, "AIBehaviorProviderDefinition", Value::Object(Some(prov_a))).unwrap();
+    // Order 2: [prov_a, prov_b].
+    let ai_def_ab = vm.space.alloc(ai_id, "AiDef_AB", None, ow_object::heap::Origin::Runtime).unwrap();
+    set(&mut vm, ai_def_ab, "BehaviorProviderDefinition", Value::Object(Some(prov_a))).unwrap();
+    set(&mut vm, ai_def_ab, "AIBehaviorProviderDefinition", Value::Object(Some(prov_b))).unwrap();
+
+    let handle_sid = vm
+        .space
+        .classes
+        .define_struct(
+            "GearboxFramework.BehaviorConsumerHandle",
+            None,
+            vec![PropertyDecl::new(vm.space.names.intern("PID"), PropKind::Int)],
+        )
+        .unwrap();
+    let p_handle = PropertyDecl::new(vm.space.names.intern("ConsumerHandle"), PropKind::Struct(handle_sid))
+        .with_flags(PropertyDecl::OUT);
+    let p_killed = PropertyDecl::new(vm.space.names.intern("Killed"), PropKind::Object { class: pawn_id });
+    let f_revive = vm
+        .declare_function(
+            FunctionDecl::native(
+                ObjectPath::parse(crate::l3_l5_tail::ON_REVIVED_PLAYER_MASTER).unwrap(),
+                "WillowAIDefinition.OnRevivedPlayerMaster(out BehaviorConsumerHandle)",
+            )
+            .with_owner(ai_id)
+            .with_params(vec![p_handle.clone()]),
+        )
+        .unwrap();
+    let f_killed = vm
+        .declare_function(
+            FunctionDecl::native(
+                ObjectPath::parse(crate::l3_l5_tail::ON_KILLED_PAWN).unwrap(),
+                "AIDefinition.OnKilledPawn(out BehaviorConsumerHandle,object)",
+            )
+            .with_owner(ai_id)
+            .with_params(vec![p_handle, p_killed]),
+        )
+        .unwrap();
+    crate::l3_l5_tail::register(&mut vm).unwrap();
+
+    let pid = kernel_natives::allocate(&mut vm, crate::death::CONSUMER_OWNER, 240).unwrap();
+    with_state(&vm, |s| {
+        s.consumers.insert(pid, pawn);
+    })
+    .unwrap();
+    let handle_val = Value::Struct(Rc::new(StructValue {
+        ty: handle_sid,
+        fields: vec![Value::Int(pid)],
+    }));
+
+    let b_fires: Rc<std::cell::Cell<usize>> = Rc::new(std::cell::Cell::new(0));
+    let inner_err_ba: Rc<std::cell::RefCell<Option<VmError>>> = Rc::new(std::cell::RefCell::new(None));
+    let inner_err_ab: Rc<std::cell::RefCell<Option<VmError>>> = Rc::new(std::cell::RefCell::new(None));
+    let b_fires_cb = Rc::clone(&b_fires);
+    let err_ba_cb = Rc::clone(&inner_err_ba);
+    let err_ab_cb = Rc::clone(&inner_err_ab);
+    let handle_cb = handle_val.clone();
+    register_behavior(
+        &mut vm,
+        "WillowGame.Behavior_ToySame",
+        Handler::run(move |vm, p, id, _| {
+            let name = p.behavior(id).name.as_str();
+            if name == "SiblingBRuns" {
+                b_fires_cb.set(b_fires_cb.get() + 1);
+            } else if name == "RaiseKillOnBoth" {
+                // Provider A is currently lent out (`provider: None` in Providers::held).
+                let r1 = vm.call(f_killed, Some(ai_def_ba), vec![handle_cb.clone(), Value::Object(Some(victim))]);
+                *err_ba_cb.borrow_mut() = r1.err();
+                let r2 = vm.call(f_killed, Some(ai_def_ab), vec![handle_cb.clone(), Value::Object(Some(victim))]);
+                *err_ab_cb.borrow_mut() = r2.err();
+            }
+            Ok(Vec::new())
+        }),
+    )
+    .unwrap();
+
+    vm.call(f_revive, Some(ai_def_ab), vec![handle_val]).unwrap();
+    assert_eq!(b_fires.get(), 0, "idle sibling provider B must NEVER fire when lent-out provider A fails preflight");
+    assert!(
+        matches!(inner_err_ba.borrow().as_ref(), Some(VmError::NotYet(n)) if !ow_core::notyet::is_partial_writes(&n.what)),
+        "order [B, A] must refuse preflight before B runs: {:?}",
+        inner_err_ba.borrow()
+    );
+    assert!(
+        matches!(inner_err_ab.borrow().as_ref(), Some(VmError::NotYet(n)) if !ow_core::notyet::is_partial_writes(&n.what)),
+        "order [A, B] must refuse preflight before B runs: {:?}",
+        inner_err_ab.borrow()
+    );
+    assert!(
+        providers(&vm)
+            .unwrap()
+            .borrow()
+            .held
+            .get(&(pawn, Which::Ai(prov_b)))
+            .and_then(|h| h.provider.as_ref())
+            .map_or(0, |p| p.event_trigger_count("OnKilledPawn"))
+            == 0,
+        "sibling provider B must have 0 OnKilledPawn triggers"
+    );
+}
+
+/// PR #889 Sol r3 finding 3 (Med): cold preflight on an unloaded provider definition (and on a resident provider whose
+/// child behaviors/conditions are unloaded) MUST NOT mutate VM residency (`loaded` set, `load_transitions`, heap size,
+/// or committed writes) when refusing an unsupported payload binding, while valid cold providers still load and run
+/// cleanly after preflight.
+#[test]
+fn sol_r3_cold_unloaded_provider_preflight_is_load_free_and_leaves_vm_residency_unchanged() {
+    use ow_behavior::kernel::natives as kernel_natives;
+    use ow_behavior::registry::{Handler, register as register_behavior};
+    use ow_core::ObjectPath;
+    use ow_object::layout::{PropKind, PropertyDecl};
+    use ow_object::value::StructValue;
+    use ow_vm::api::{FunctionDecl, NativePack};
+    use packages::{Seq, Spec, VLink, beh, ev, install, provider_package};
+
+    let mut bad_ev = ev("OnKilledPawn", (0, 1));
+    bad_ev.vars = (0, 1);
+    let bad_seq = Seq {
+        name: "ColdBadSeq",
+        enabled_on_spawn: Some(true),
+        condition: true,
+        events: vec![bad_ev],
+        behaviors: vec![beh("ColdBadBeh", "Behavior_ToySame", (0, 0))],
+        links: vec![(0, 0, 0.0)],
+        variables: vec![("KismetVar", "BVAR_NamedKismetVariable")],
+        vlinks: vec![VLink("Killed", "BVARLINK_Output", 0, (0, 1))],
+        linked: vec![0],
+        ..Seq::default()
+    };
+    let mut good_ev = ev("OnKilledPawn", (0, 1));
+    good_ev.vars = (0, 1);
+    let good_seq = Seq {
+        name: "ColdGoodSeq",
+        enabled_on_spawn: Some(true),
+        condition: true,
+        events: vec![good_ev],
+        behaviors: vec![beh("ColdGoodBeh", "Behavior_ToySame", (0, 0))],
+        links: vec![(0, 0, 0.0)],
+        variables: vec![("KilledObj", "BVAR_Object")],
+        vlinks: vec![VLink("Killed", "BVARLINK_Output", 0, (0, 1))],
+        linked: vec![0],
+        ..Seq::default()
+    };
+
+    let mut d = ow_package::testkit::reflect::Declarations::new(&["Object"]);
+    let core = d.p.add_import("Core", "Package", 0, "Core");
+    let object = d.p.add_import("Core", "Class", core, "Object");
+    let pawn_cls = d.cls("ToyColdPrePawn", object);
+    d.prop("Object", pawn_cls, "AIClass", object);
+    d.prop("Object", pawn_cls, "MyDeathDef", object);
+    let ai_cls = d.cls("ToyColdPreAiDef", object);
+    d.prop("Object", ai_cls, "BehaviorProviderDefinition", object);
+
+    let mut files = install(&[
+        ("ToyColdBad1", provider_package(&Spec::new("ToyColdBad1", vec![bad_seq.clone()], vec![]))),
+        ("ToyColdBad2", provider_package(&Spec::new("ToyColdBad2", vec![bad_seq], vec![]))),
+        ("ToyColdGood", provider_package(&Spec::new("ToyColdGood", vec![good_seq], vec![]))),
+    ]);
+    files.push(("SolR3ColdPre.upk".into(), d.build()));
+    let dir = std::env::temp_dir().join(format!(
+        "ow-combat-solr3-coldpre-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let refs: Vec<(&str, &[u8])> = files.iter().map(|(n, b)| (n.as_str(), b.as_slice())).collect();
+    let defs = DefStore::from_synthetic(&dir, &refs, IdentityPolicy::FirstInScanOrder, ParityMode::Off).unwrap();
+    let mut vm = Vm::new(
+        ObjectSpace::new(),
+        defs,
+        Rc::new(AttributeSystem::new_empty()),
+        ParityMode::Off,
+    );
+    let _guard = Dir(dir);
+
+    ow_vm::natives_core::register(&mut vm).unwrap();
+    crate::hit::Pack.register(&mut vm).unwrap();
+    vm.add_service(Providers::default()).unwrap();
+    with_state(&vm, |s| s.on_behavior_event = Some(Rc::new(raise_behavior_event))).unwrap();
+
+    let pawn_id = vm.find_class("SolR3ColdPre.ToyColdPrePawn").unwrap();
+    let ai_id = vm.find_class("SolR3ColdPre.ToyColdPreAiDef").unwrap();
+    let unloaded_def = |vm: &mut Vm, pkg_name: &str, export_name: &str| -> ObjRef {
+        let pkg_id = vm
+            .defs
+            .code_mut()
+            .1
+            .load(&ow_core::PackageName::parse(pkg_name).unwrap())
+            .unwrap();
+        let export_idx = vm
+            .defs
+            .packages()
+            .get(pkg_id)
+            .find_export(export_name)
+            .unwrap()
+            .unwrap();
+        vm.defs.handle_of_ref(&mut vm.space, pkg_id, export_idx).unwrap()
+    };
+    let cold_bad_bpd = unloaded_def(&mut vm, "ToyColdBad1", "ToyColdBad1");
+    let res_bad_bpd = def(&mut vm, "ToyColdBad2");
+    let cold_good_bpd = unloaded_def(&mut vm, "ToyColdGood", "ToyColdGood");
+    assert!(vm.defs.is_unloaded(&vm.space, cold_bad_bpd), "cold_bad_bpd must start unloaded");
+    assert!(vm.defs.is_unloaded(&vm.space, cold_good_bpd), "cold_good_bpd must start unloaded");
+    // res_bad_bpd itself is resident (loaded via `def`), while its child behavior and enable condition remain unloaded.
+    assert!(vm.defs.is_loaded(&vm.space, res_bad_bpd));
+
+    let pawn = vm.space.alloc(pawn_id, "Pawn_0", None, ow_object::heap::Origin::Runtime).unwrap();
+    let victim = vm.space.alloc(pawn_id, "Victim_0", None, ow_object::heap::Origin::Runtime).unwrap();
+    let ai_cold_bad = vm.space.alloc(ai_id, "AiColdBad", None, ow_object::heap::Origin::Runtime).unwrap();
+    set(&mut vm, ai_cold_bad, "BehaviorProviderDefinition", Value::Object(Some(cold_bad_bpd))).unwrap();
+    let ai_res_bad = vm.space.alloc(ai_id, "AiResBad", None, ow_object::heap::Origin::Runtime).unwrap();
+    set(&mut vm, ai_res_bad, "BehaviorProviderDefinition", Value::Object(Some(res_bad_bpd))).unwrap();
+    let ai_cold_good = vm.space.alloc(ai_id, "AiColdGood", None, ow_object::heap::Origin::Runtime).unwrap();
+    set(&mut vm, ai_cold_good, "BehaviorProviderDefinition", Value::Object(Some(cold_good_bpd))).unwrap();
+
+    let handle_sid = vm
+        .space
+        .classes
+        .define_struct(
+            "GearboxFramework.BehaviorConsumerHandle",
+            None,
+            vec![PropertyDecl::new(vm.space.names.intern("PID"), PropKind::Int)],
+        )
+        .unwrap();
+    let p_handle = PropertyDecl::new(vm.space.names.intern("ConsumerHandle"), PropKind::Struct(handle_sid))
+        .with_flags(PropertyDecl::OUT);
+    let p_killed = PropertyDecl::new(vm.space.names.intern("Killed"), PropKind::Object { class: pawn_id });
+    let f_killed = vm
+        .declare_function(
+            FunctionDecl::native(
+                ObjectPath::parse(crate::l3_l5_tail::ON_KILLED_PAWN).unwrap(),
+                "AIDefinition.OnKilledPawn(out BehaviorConsumerHandle,object)",
+            )
+            .with_owner(ai_id)
+            .with_params(vec![p_handle, p_killed]),
+        )
+        .unwrap();
+    crate::l3_l5_tail::register(&mut vm).unwrap();
+
+    let seen: Rc<std::cell::RefCell<Vec<(String, Option<ObjRef>)>>> = Rc::new(std::cell::RefCell::new(Vec::new()));
+    let seen_cb = Rc::clone(&seen);
+    register_behavior(
+        &mut vm,
+        "WillowGame.Behavior_ToySame",
+        Handler::run(move |_vm, p, id, _| {
+            let name = p.behavior(id).name.clone();
+            let live = p.variables("ColdGoodSeq").first().and_then(|v| v.live);
+            seen_cb.borrow_mut().push((name, live));
+            Ok(Vec::new())
+        }),
+    )
+    .unwrap();
+
+    let pid = kernel_natives::allocate(&mut vm, crate::death::CONSUMER_OWNER, 250).unwrap();
+    with_state(&vm, |s| {
+        s.consumers.insert(pid, pawn);
+    })
+    .unwrap();
+    let handle_val = Value::Struct(Rc::new(StructValue {
+        ty: handle_sid,
+        fields: vec![Value::Int(pid)],
+    }));
+
+    let residency = |vm: &Vm| {
+        (
+            vm.defs.load_transitions(),
+            vm.space.heap.len(),
+            vm.space.heap.committed_writes(),
+            vm.class_code_loads(),
+            vm.rng.draws(),
+        )
+    };
+
+    // 1. Fully cold/unloaded provider with unsupported payload binding -> refuses unmarked with ZERO residency changes.
+    let before_cold = residency(&vm);
+    let err_cold = vm
+        .call(f_killed, Some(ai_cold_bad), vec![handle_val.clone(), Value::Object(Some(victim))])
+        .unwrap_err();
+    assert!(
+        matches!(&err_cold, VmError::NotYet(n) if !ow_core::notyet::is_partial_writes(&n.what)),
+        "cold unloaded preflight refusal must stay unmarked NotYet: {err_cold:?}"
+    );
+    assert_eq!(residency(&vm), before_cold, "cold unloaded preflight refusal must not mutate VM residency or heap");
+    assert!(vm.defs.is_unloaded(&vm.space, cold_bad_bpd), "cold_bad_bpd must remain unloaded");
+    assert!(!vm.defs.is_loaded(&vm.space, cold_bad_bpd), "cold_bad_bpd must not become loaded");
+    assert!(!providers(&vm).unwrap().borrow().held.contains_key(&(pawn, Which::Ai(cold_bad_bpd))));
+
+    // 2. Resident provider whose behaviors & enable condition are still unloaded -> refuses unmarked with ZERO loads.
+    let before_res = residency(&vm);
+    let err_res = vm
+        .call(f_killed, Some(ai_res_bad), vec![handle_val.clone(), Value::Object(Some(victim))])
+        .unwrap_err();
+    assert!(
+        matches!(&err_res, VmError::NotYet(n) if !ow_core::notyet::is_partial_writes(&n.what)),
+        "resident preflight refusal must stay unmarked NotYet: {err_res:?}"
+    );
+    assert_eq!(residency(&vm), before_res, "resident preflight refusal must not load child behaviors/conditions");
+    assert!(!providers(&vm).unwrap().borrow().held.contains_key(&(pawn, Which::Ai(res_bad_bpd))));
+
+    // 3. Valid cold/unloaded provider STILL loads cleanly after preflight and executes with Killed == Some(victim).
+    vm.call(f_killed, Some(ai_cold_good), vec![handle_val, Value::Object(Some(victim))]).unwrap();
+    assert!(vm.defs.is_loaded(&vm.space, cold_good_bpd), "valid cold provider must load after passing preflight");
+    assert_eq!(seen.borrow().as_slice(), &[("ColdGoodBeh".to_string(), Some(victim))]);
+}

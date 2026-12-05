@@ -169,6 +169,36 @@ fn payload_binding(element: &str, variable: &str) -> Result<bool, NotYet> {
     }
 }
 
+/// Write-free, load-free payload preflight directly against a `BehaviorProviderDefinition` /
+/// `AIBehaviorProviderDefinition` handle (resident or unloaded): checks every sequence event entry matching `event`
+/// against `payload` through [`payload_binding`] without calling [`Provider::new`], loading `definition`, behaviors,
+/// or enable conditions, or mutating VM residency.
+pub fn check_payload_definition(
+    vm: &mut Vm,
+    definition: ObjRef,
+    event: &str,
+    payload: &[PayloadElement],
+) -> Result<(), BehaviorError> {
+    let sequences = provider::decode_payload_schema(vm, definition)?;
+    for sequence in &sequences {
+        for entry in &sequence.events {
+            if !entry.name.eq_ignore_ascii_case(event) {
+                continue;
+            }
+            for (connection, vars) in &entry.output_links {
+                let Some(element) = usize::try_from(*connection).ok().and_then(|c| payload.get(c)) else {
+                    continue;
+                };
+                for &v in vars {
+                    payload_binding(&element.var_type, &sequence.variable_types[v])
+                        .map_err(|n| BehaviorError::Vm(n.into()))?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Behaviors one thread runs per call before it waits for the next tick (A2).
 pub const THREAD_BEHAVIOR_CAP: usize = 60;
 
