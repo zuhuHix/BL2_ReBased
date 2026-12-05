@@ -46,8 +46,52 @@ pub const RECORD_CONTROLLER: &str = "NATIVE_ACTOR_DESTROY.md (the controller and
 pub const RECORD_UNLINK: &str = "docs/verification/NATIVE_ACTOR_DESTROY_CONTROLLER.md";
 /// The record of the controller list's join (lane IMPL-CONTROLLER-LIST-JOIN, decision 2026-12-04-01).
 pub const RECORD_CONTROLLER_JOIN: &str = "docs/verification/NATIVE_CONTROLLER_LIST_AND_SKILL_EVENT.md (sections 2, 4)";
+/// The record of the actor destroy engine notification, `GearboxMind` destroy tail, and `EndTouch`
+/// (lane IMPL-ACTOR-DESTROY-ENGINE-NOTIFICATION, decision `2026-12-05-07`).
+pub const RECORD_ENGINE_NOTIFICATION: &str = "docs/verification/NATIVE_ACTOR_DESTROY_ENGINE_NOTIFICATION.md";
 /// The mark of a failure after state was written (the hub's ruling; the same text as the other crates' marks).
 pub const PARTIAL_WRITES: &str = "stopped after partial writes";
+
+/// Registration key for [`HeadlessDestroyPresentation`].
+pub const HEADLESS_DESTROY_PRESENTATION_KEY: &str = "HeadlessDestroyPresentation";
+/// Harness input line logged when [`enable_headless_destroy_presentation`] is enabled in `ParityMode::Off`.
+pub const HEADLESS_DESTROY_PRESENTATION_INPUT: &str =
+    "harness input: Actor.Destroy headless presentation stand-ins enabled \
+     (TheEffectsCoordinator.Processes and TheGFxManager.MoviePools; hub ruling 2026-12-05-07 R1 \
+     extending 2026-12-04-05; UNVERIFIED)";
+/// Per-call harness input line logged when `WillowEffectCoordinator.PopAllEffects` is skipped under R1.
+pub const EFFECTS_COORDINATOR_HEADLESS_LINE: &str =
+    "harness input: Actor.Destroy skipped WillowEffectCoordinator.PopAllEffects on non-empty Processes \
+     (headless presentation stand-in, hub ruling 2026-12-05-07 R1; UNVERIFIED)";
+/// Per-call harness input line logged when `GFxMovieManager.UnregisterTarget` is skipped under R1.
+pub const GFX_MANAGER_HEADLESS_LINE: &str =
+    "harness input: Actor.Destroy skipped GFxMovieManager.UnregisterTarget on non-empty MoviePools \
+     (headless presentation stand-in, hub ruling 2026-12-05-07 R1; UNVERIFIED)";
+
+/// Explicit Off-only VM service enabling Approved Hub Ruling R1 (`2026-12-05-07` extending `2026-12-04-05`) for pure
+/// visual/UI manager cleanups (`TheEffectsCoordinator.Processes`, `TheGFxManager.MoviePools` on `IGFxActorMovie`)
+/// during `Actor.Destroy`. Default off: without it those non-empty presentation managers refuse write-free with typed
+/// `NotPorted`. Gameplay managers (`ThePopulationMaster`, `TheTargetableList`) are NEVER skipped under either setting.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct HeadlessDestroyPresentation;
+
+/// Enables [`HeadlessDestroyPresentation`] in `ParityMode::Off`, logging [`HEADLESS_DESTROY_PRESENTATION_INPUT`].
+/// Refuses in `ParityMode::Reference` or if already enabled.
+pub fn enable_headless_destroy_presentation(vm: &mut Vm) -> Result<(), VmError> {
+    if vm.parity != ParityMode::Off {
+        return Err(VmError::Registration {
+            key: HEADLESS_DESTROY_PRESENTATION_KEY.to_string(),
+            reason: "headless destroy presentation stand-ins are an Off harness setting; Reference binds nothing",
+        });
+    }
+    vm.add_service(HeadlessDestroyPresentation)?;
+    vm.log.push(HEADLESS_DESTROY_PRESENTATION_INPUT.to_string());
+    Ok(())
+}
+
+fn headless_destroy_presentation(vm: &Vm) -> bool {
+    vm.parity == ParityMode::Off && vm.service::<HeadlessDestroyPresentation>().is_some()
+}
 
 /// `ROLE_Authority` (NATIVE_ENGINE_CORE.md, "Conventions": the value is 3).
 pub const ROLE_AUTHORITY: u8 = 3;
@@ -1326,12 +1370,17 @@ pub(crate) fn needs_base_search(space: &ObjectSpace, o: ObjRef) -> Result<bool, 
 ///   NATIVE_ACTOR_DESTROY.md and NATIVE_ACTOR_DESTROY_CONTROLLER.md): a player controller whose `Player` is a
 ///   `LocalPlayer` gets `bPendingDestroy` and answers false; one with another `Player` (a network connection) is
 ///   `NotYet { NotPorted }`; any other controller takes the generic routine below.
-/// - **Off, the world-drop step** ([`plan_world_drop`], [`world_drop`]; review r1 of #472): preflighted before any
-///   write. A controller answers the note's first refusal, the actor step's unread engine notification (`NotYet {
-///   NotRead }`), until it is read. A pawn in a world whose `WorldInfo` does not declare `PawnList` is `NotYet {
-///   LayerAbsent }`, and a pawn's drop is its `PawnList` unlink, run right after `Destroyed()`. A `NotYet` after the
-///   first write is marked [`PARTIAL_WRITES`] (kind kept); nothing is rolled back. All UNVERIFIED in the running
-///   game.
+/// - **Off, the world-drop step** ([`plan_world_drop`], [`world_drop`]; decisions `2026-11-19-92` and `2026-12-05-07`):
+///   preflighted load-free and write-free before any write across all actors. Checks `WillowGlobals` / `GearboxGlobals`
+///   / `GearboxEngineGlobals`'s four nullable managers (`TheEffectsCoordinator.Processes`, `ThePopulationMaster`,
+///   `TheGFxManager.MoviePools` gated load-free on `IGFxActorMovie`, `TheTargetableList.FullTargetableList` gated
+///   load-free on `ITargetable`): exact no-op when absent/empty or interface-mismatched; under Approved Hub Ruling R1
+///   (`HeadlessDestroyPresentation`), non-empty visual/UI managers log and skip (refusing write-free with `NotPorted`
+///   when disabled); non-empty gameplay managers always refuse write-free with `NotRead`. A `GearboxMind`'s dead
+///   `TheAIFactory` lookup is a no-op, and an idle `MyRuleEngine` clears `RunningRules`/`RuleSetStack` and writes
+///   `MyRuleEngine = None` (else refuses write-free with `NotRead`). A controller or pawn in a world whose `WorldInfo`
+///   does not declare `ControllerList`/`PawnList` is `NotYet { LayerAbsent }`. A `NotYet` after the first write is
+///   marked [`PARTIAL_WRITES`] (kind kept); nothing is rolled back. All UNVERIFIED in the running game.
 /// - `NotYet`, before anything changes, for the parts this world cannot run: an actor with Kismet events in `GeneratedEvents` (the destroyed-event class is not
 ///   confirmed: W5-KISMET), an actor in a state (`EndState` and the state frame: W5-STATES), an actor with a `Base`,
 ///   with attached actors based on it, or touching others (the unbase and untouch routines are physics natives, not
@@ -1443,6 +1492,16 @@ pub(crate) enum Preflight {
 /// `Dying.BeginState` wrapper, [`register`]).
 pub(crate) fn destroy_preflight(vm: &Vm, actors: &Rc<RefCell<Actors>>, actor: ObjRef) -> Result<Preflight, VmError> {
     let space = &vm.space;
+    let off = vm.parity == ParityMode::Off;
+    // Heap-only freed / pending-kill short-circuit MUST precede residency checks so retrying Destroy on an already-
+    // freed handle returns Ok(true) instead of HeapError::Stale, while live unloaded handles still refuse NotRead
+    // before reading bDeleteMe.
+    if !space.heap.contains(actor) || space.heap.get(actor)?.destroyed {
+        return Ok(Preflight::Answer(true));
+    }
+    if off {
+        ensure_resident_for_destroy(vm, actor, "Actor.Destroy")?;
+    }
     if is_destroyed(space, actor)? {
         return Ok(Preflight::Answer(true));
     }
@@ -1459,7 +1518,6 @@ pub(crate) fn destroy_preflight(vm: &Vm, actors: &Rc<RefCell<Actors>>, actor: Ob
         return Err(NotYet::not_read("Destroy of an actor whose destroy routine is running", RECORD).into());
     }
     let x = space.heap.get(actor)?;
-    let off = vm.parity == ParityMode::Off;
     if class_named_in_chain(space, x.class, "Controller") {
         if !off {
             return Ok(Preflight::ReferenceStandIn);
@@ -1544,9 +1602,30 @@ fn dying_begin_state(vm: &mut Vm, this: Option<ObjRef>, body: &mut ow_vm::api::S
     body(vm)
 }
 
+/// Headless presentation log actions staged by [`plan_engine_notification`] (commit-only so preflight stays pure).
+#[derive(Debug, Default, Clone, Copy)]
+struct NotifyPlan {
+    log_effects_coordinator: bool,
+    log_gfx_manager: bool,
+}
+
+/// Staged `GearboxMind.MyRuleEngine` teardown for an idle `RuleEngine` (`NATIVE_ACTOR_DESTROY_ENGINE_NOTIFICATION.md`
+/// §2.2; UNVERIFIED).
+#[derive(Debug)]
+struct RuleEngineTeardown {
+    engine: ObjRef,
+    running_prop: PropId,
+    clear_running: bool,
+    stack_prop: PropId,
+    clear_stack: bool,
+    mind_prop: PropId,
+}
+
 /// The world-drop step of one destroy, checked before the destroy's first write.
 #[derive(Debug)]
 pub(crate) struct WorldDrop {
+    /// `PlayerController` pre-§1 clears (`CheatManager`, `PlayerInput`, `NavigationHandle`, when declared).
+    pc_clears: Vec<PropId>,
     /// The list the actor leaves, and its holder.
     list: Option<(WorldList, ObjRef)>,
     /// A controller: whether it is the authority (its pool manager is destroyed then).
@@ -1555,63 +1634,848 @@ pub(crate) struct WorldDrop {
     proxy: bool,
 }
 
-/// The text of the controller destroy's refusals (NATIVE_ACTOR_DESTROY_CONTROLLER.md section 5.2, in table order).
-pub const NOTIFICATION_NOT_READ: &str = "the actor step's engine notification at destroy";
-pub const LOOKUPS_NOT_READ: &str = "the mind's two engine lookups at destroy";
-pub const RULE_ENGINE_NOT_READ: &str = "the rule engine's call at its mind's destroy";
+/// Refusal texts for `Actor.Destroy`'s engine notification and `RuleEngine` teardown
+/// (`NATIVE_ACTOR_DESTROY_ENGINE_NOTIFICATION.md` §§1.2, 2.2, 5; UNVERIFIED).
+pub const EFFECTS_COORDINATOR_NOT_PORTED: &str =
+    "Actor.Destroy: WillowEffectCoordinator.PopAllEffects on non-empty Processes";
+pub const POPULATION_MASTER_NOT_READ: &str =
+    "Actor.Destroy: PopulationMaster actor-destroyed tracking on non-empty OpportunityList / VehicleSpawnStationSlots";
+pub const GFX_MANAGER_NOT_PORTED: &str =
+    "Actor.Destroy: GFxMovieManager.UnregisterTarget on non-empty MoviePools";
+pub const TARGETABLE_LIST_NOT_READ: &str =
+    "Actor.Destroy: TargetableList.UnRegisterTargetable on non-empty TargetableList";
+pub const TARGETABLE_ALLEGIANCE_MAP_NOT_READ: &str =
+    "Actor.Destroy: TargetableList.UnRegisterTargetable on non-empty or opaque TargetableAllegianceMap";
+pub const RULE_ENGINE_ACTIVE_NOT_READ: &str =
+    "the rule engine's active rules or AI-factory rule-set release at its mind's destroy";
 
-/// The world-drop step's preflight (NATIVE_ACTOR_DESTROY_CONTROLLER.md sections 5.2 and 5.5, review r1 of #472),
-/// before any write. For a controller, the table's refusals in its order, the first found being the answer:
-/// 1. the actor step's engine notification: `NotYet { NotRead }` (not read, not proven irrelevant). It runs on every
-///    controller's destroy, so every Off controller destroy answers it until it is read;
-/// 2. a `GearboxMind`'s two engine lookups: `NotYet { NotRead }`;
-/// 3. a world that does not hold `ControllerList`: `NotYet { LayerAbsent }`;
-/// 4. a `GearboxMind` with `MyRuleEngine` set: `NotYet { NotRead }`.
-///
-/// For a pawn: a world that does not hold `PawnList` is `NotYet { LayerAbsent }`. A modelled list without the pawn is
-/// not a refusal. The actor step's notification also belongs to every other actor's destroy. The generic path omits
-/// it for non-controllers, a documented UNVERIFIED gap (the note's open question 6, a hub decision).
-///
-/// Every field the step reads or writes must be declared (a typed error otherwise), and a list that does not walk is
-/// bad data.
-pub(crate) fn plan_world_drop(vm: &Vm, actors: &Rc<RefCell<Actors>>, actor: ObjRef) -> Result<WorldDrop, VmError> {
-    let space = &vm.space;
-    let class = space.heap.get(actor)?.class;
-    let Some(list) = WorldList::of(space, actor)? else {
-        return Ok(WorldDrop { list: None, authority: false, proxy: false });
-    };
-    if list == WorldList::Controllers {
-        // Row 1 holds for every controller; the declarations are still checked first (bad data is not a NotYet).
-        object(space, actor, "ResourcePoolManager")?;
-        if class_named_in_chain(space, class, "GearboxMind") {
-            object(space, actor, "MyRuleEngine")?;
-        }
-        if class_named_in_chain(space, class, "WillowMind") {
-            object(space, actor, "InteractionProxy")?;
-        }
-        return Err(NotYet::not_read(NOTIFICATION_NOT_READ, RECORD_UNLINK).into());
+const IGFX_ACTOR_MOVIE_IFACE: &str = "GearboxFramework.IGFxActorMovie";
+const ITARGETABLE_IFACE: &str = "Engine.ITargetable";
+
+/// Strictly load-free residency check for destroy preflight: unloaded, failed, or short-slot handles refuse `NotRead`
+/// before any load or write.
+fn ensure_resident_for_destroy(vm: &Vm, o: ObjRef, what: &str) -> Result<(), VmError> {
+    let entry = vm.space.heap.get(o)?;
+    let short = vm
+        .space
+        .classes
+        .get_layout(entry.class)
+        .is_some_and(|l| entry.slots.len() < l.slot_count() as usize);
+    if vm.defs.is_unloaded(&vm.space, o) || vm.defs.is_failed(&vm.space, o) || short {
+        let name = vm
+            .defs
+            .handle_path(o)
+            .unwrap_or_else(|| ow_attr::eval::object_path(&vm.space, o));
+        return Err(NotYet::not_read(
+            format!("{what}: {name} is an unloaded handle (a load is a write)"),
+            RECORD_ENGINE_NOTIFICATION,
+        )
+        .into());
     }
-    Ok(WorldDrop { list: Some((list, list_ready(space, actors, actor, list)?)), authority: false, proxy: false })
+    Ok(())
 }
 
-/// The rows of section 5.2 after the notification, in order, for a controller whose notification and lookups are read
-/// (none are today): the controller list, then the rule engine. Kept so the order holds when the first rows are read;
-/// tested directly.
-#[cfg_attr(not(test), allow(dead_code))] // reached in tests only until rows 1 and 2 are read
-pub(crate) fn plan_controller_rows(vm: &Vm, actors: &Rc<RefCell<Actors>>, actor: ObjRef) -> Result<WorldDrop, VmError> {
+/// Strictly scalar (`array_dim == 1`) property lookup on `o`.
+fn strict_scalar_prop<'a>(
+    space: &'a ObjectSpace,
+    o: ObjRef,
+    name: &str,
+) -> Result<(PropId, &'a ow_object::layout::PropertyDecl), VmError> {
+    let p = prop_of(space, o, name)?;
+    let decl = space
+        .classes
+        .decl(p)
+        .ok_or_else(|| rule_error(name, format!("{}.{name} has no declaration", ow_attr::eval::class_path(space, o))))?;
+    if decl.array_dim != 1 {
+        return Err(rule_error(
+            name,
+            format!(
+                "{}.{name} must be scalar (array_dim == 1), found {}",
+                ow_attr::eval::class_path(space, o),
+                decl.array_dim
+            ),
+        ));
+    }
+    Ok((p, decl))
+}
+
+/// Optional strictly scalar (`array_dim == 1`) object property on `o`: `Ok(None)` when undeclared, typed error when
+/// declared with wrong `array_dim` / `PropKind` / stored kind.
+fn opt_strict_object(space: &ObjectSpace, o: ObjRef, name: &str) -> Result<Option<(PropId, Option<ObjRef>)>, VmError> {
+    let class = space.heap.get(o)?.class;
+    let Some(p) = space.prop(class, name) else {
+        return Ok(None);
+    };
+    let decl = space
+        .classes
+        .decl(p)
+        .ok_or_else(|| rule_error(name, format!("{}.{name} has no declaration", ow_attr::eval::class_path(space, o))))?;
+    if decl.array_dim != 1 {
+        return Err(rule_error(
+            name,
+            format!(
+                "{}.{name} must be scalar (array_dim == 1), found {}",
+                ow_attr::eval::class_path(space, o),
+                decl.array_dim
+            ),
+        ));
+    }
+    if !matches!(decl.kind, PropKind::Object { .. } | PropKind::Interface { .. }) {
+        return Err(rule_error(
+            name,
+            format!(
+                "{}.{name} is declared as {:?}, expected an object reference",
+                ow_attr::eval::class_path(space, o),
+                decl.kind
+            ),
+        ));
+    }
+    match space.read(o, PropAddr::scalar(p))? {
+        Value::Object(r) | Value::Interface(r) => Ok(Some((p, *r))),
+        other => Err(wrong_kind(space, o, name, "an object", other)),
+    }
+}
+
+/// Required strictly scalar (`array_dim == 1`) object property on `o`.
+fn strict_object(space: &ObjectSpace, o: ObjRef, name: &str) -> Result<(PropId, Option<ObjRef>), VmError> {
+    let (p, decl) = strict_scalar_prop(space, o, name)?;
+    if !matches!(decl.kind, PropKind::Object { .. } | PropKind::Interface { .. }) {
+        return Err(rule_error(
+            name,
+            format!(
+                "{}.{name} is declared as {:?}, expected an object reference",
+                ow_attr::eval::class_path(space, o),
+                decl.kind
+            ),
+        ));
+    }
+    match space.read(o, PropAddr::scalar(p))? {
+        Value::Object(r) | Value::Interface(r) => Ok((p, *r)),
+        other => Err(wrong_kind(space, o, name, "an object", other)),
+    }
+}
+
+/// Required strictly scalar (`array_dim == 1`) dynamic array property on `o`, returning `(PropId, elements)`.
+fn strict_array<'a>(space: &'a ObjectSpace, o: ObjRef, name: &str) -> Result<(PropId, &'a [Value]), VmError> {
+    let (p, decl) = strict_scalar_prop(space, o, name)?;
+    if !matches!(decl.kind, PropKind::Array(_)) {
+        return Err(rule_error(
+            name,
+            format!(
+                "{}.{name} is declared as {:?}, expected a dynamic array",
+                ow_attr::eval::class_path(space, o),
+                decl.kind
+            ),
+        ));
+    }
+    match space.read(o, PropAddr::scalar(p))? {
+        Value::Array(items) => Ok((p, items.as_slice())),
+        other => Err(wrong_kind(space, o, name, "an array", other)),
+    }
+}
+
+/// Dry-run write check for scalar property `p` on `o`.
+fn dry_run_write(space: &ObjectSpace, o: ObjRef, p: PropId, v: &Value) -> Result<(), VmError> {
+    space
+        .heap
+        .check_write_in(&space.classes, o, PropAddr::scalar(p), &[], v)?;
+    Ok(())
+}
+
+/// Strictly load-free interface check for `actor` implementing `iface_path` (`GearboxFramework.IGFxActorMovie` or
+/// `Engine.ITargetable`), zero class-code loads and zero interface-entry resolution.
+///
+/// Follows the read-only rules of `world::anim_node_init::owner_implements`:
+/// - in a hand-built world with no package code layer (`code.classes().next().is_none()`), checks
+///   `ClassTable::is_child_of` directly (an undeclared interface answers `Ok(false)`);
+/// - in a package-backed world, refuses `NotRead` if the interface class is not loaded, a class body on the chain is
+///   not decoded, an interface entry is unresolved (`implements_resolved_chain` returns `Err`), or an entry resolved
+///   to nothing (`interface_target_missing`), never silently guessing `false`.
+fn actor_implements_interface_load_free(vm: &Vm, actor: ObjRef, iface_path: &str) -> Result<bool, VmError> {
+    let class = vm.space.heap.get(actor)?.class;
+    let code = vm.defs.code();
+    let has_code_layer = code.classes().next().is_some();
+    let Some(iface) = vm.space.classes.by_path(iface_path) else {
+        if !has_code_layer {
+            return Ok(false);
+        }
+        return Err(NotYet::not_read(
+            format!("Actor.Destroy: {iface_path} is not loaded (a load is a write)"),
+            RECORD_ENGINE_NOTIFICATION,
+        )
+        .into());
+    };
+    if !has_code_layer {
+        return Ok(vm.space.classes.is_child_of(class, iface));
+    }
+    let Some(c) = code.key_of(class) else {
+        if vm.space.classes.is_child_of(class, iface) {
+            return Ok(true);
+        }
+        vm.is_child_checked(class, iface)?;
+        return Ok(false);
+    };
+    let Some(i) = code.key_of(iface) else {
+        return Err(NotYet::not_read(
+            format!("Actor.Destroy: {iface_path} has no package code key"),
+            RECORD_ENGINE_NOTIFICATION,
+        )
+        .into());
+    };
+    let decoded = code.class(i).body_decoded() && code.super_chain(c).all(|k| code.class(k).body_decoded());
+    if !decoded {
+        return Err(NotYet::not_read(
+            format!(
+                "Actor.Destroy: class body on {} or {iface_path} is not decoded",
+                ow_attr::eval::class_path(&vm.space, actor)
+            ),
+            RECORD_ENGINE_NOTIFICATION,
+        )
+        .into());
+    }
+    match code.implements_resolved_chain(c, i) {
+        Ok(true) => Ok(true),
+        Ok(false) => {
+            if let Some(at) = code.interface_target_missing(c) {
+                return Err(NotYet::not_read(
+                    format!(
+                        "Actor.Destroy: {} has an interface entry resolved to nothing",
+                        code.class(at).path.as_str()
+                    ),
+                    RECORD_ENGINE_NOTIFICATION,
+                )
+                .into());
+            }
+            vm.is_child_checked(class, iface)?;
+            Ok(false)
+        }
+        Err(at) => Err(NotYet::not_read(
+            format!(
+                "Actor.Destroy: interface table of {} has an unresolved entry (a load is a write)",
+                code.class(at).path.as_str()
+            ),
+            RECORD_ENGINE_NOTIFICATION,
+        )
+        .into()),
+    }
+}
+
+/// Checks `WillowPopulationMaster.VehicleSpawnStationSlots` (static array of 2 `VehicleSpawnStationSlot` structs,
+/// each with `PooledVehicles` dynamic array): returns `Ok(true)` if any slot has a non-empty `PooledVehicles` array.
+fn population_vehicle_slots_non_empty(space: &ObjectSpace, pm: ObjRef) -> Result<bool, VmError> {
+    let pm_class = space.heap.get(pm)?.class;
+    let is_willow_pm = class_named_in_chain(space, pm_class, "WillowPopulationMaster");
+    let Some(p) = space.prop(pm_class, "VehicleSpawnStationSlots") else {
+        if is_willow_pm {
+            return Err(rule_error(
+                "VehicleSpawnStationSlots",
+                format!("{} declares no VehicleSpawnStationSlots ({RECORD_ENGINE_NOTIFICATION})", ow_attr::eval::class_path(space, pm)),
+            ));
+        }
+        return Ok(false);
+    };
+    let decl = space.classes.decl(p).ok_or_else(|| {
+        rule_error(
+            "VehicleSpawnStationSlots",
+            format!("{}.VehicleSpawnStationSlots has no declaration", ow_attr::eval::class_path(space, pm)),
+        )
+    })?;
+    if !matches!(decl.kind, PropKind::Struct(_)) || decl.array_dim != 2 {
+        return Err(rule_error(
+            "VehicleSpawnStationSlots",
+            format!(
+                "{}.VehicleSpawnStationSlots must be a 2-element static array of structs, found {:?}[{}]",
+                ow_attr::eval::class_path(space, pm),
+                decl.kind,
+                decl.array_dim
+            ),
+        ));
+    }
+    for idx in 0u32..2u32 {
+        let slot_val = space.read(pm, PropAddr::element(p, idx))?;
+        let Some(sv) = slot_val.as_struct() else {
+            return Err(wrong_kind(space, pm, "VehicleSpawnStationSlots", "a struct", slot_val));
+        };
+        let slayout = space.classes.struct_layout(sv.ty).ok_or_else(|| {
+            rule_error("VehicleSpawnStationSlots", "VehicleSpawnStationSlot struct has no layout".to_string())
+        })?;
+        let pv_name = space.names.find("PooledVehicles").ok_or_else(|| {
+            rule_error("PooledVehicles", "VehicleSpawnStationSlot declares no PooledVehicles".to_string())
+        })?;
+        let (fidx, fdecl) = slayout.field(pv_name).ok_or_else(|| {
+            rule_error("PooledVehicles", "VehicleSpawnStationSlot declares no PooledVehicles".to_string())
+        })?;
+        if fdecl.array_dim != 1 || !matches!(fdecl.kind, PropKind::Array(_)) {
+            return Err(rule_error(
+                "PooledVehicles",
+                format!(
+                    "VehicleSpawnStationSlot.PooledVehicles must be a scalar dynamic array, found {:?}[{}]",
+                    fdecl.kind, fdecl.array_dim
+                ),
+            ));
+        }
+        let field_val = sv.fields.get(fidx as usize).ok_or_else(|| {
+            rule_error("PooledVehicles", "VehicleSpawnStationSlot.PooledVehicles field missing".to_string())
+        })?;
+        match field_val {
+            Value::Array(items) => {
+                if !items.is_empty() {
+                    return Ok(true);
+                }
+            }
+            other => {
+                return Err(rule_error(
+                    "PooledVehicles",
+                    format!("VehicleSpawnStationSlot.PooledVehicles holds {}, expected an array", other.kind_name()),
+                ));
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Occupancy of `TargetableList.TargetableAllegianceMap` (`Core.Object.MultiMap_Mirror` in cooked packages).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MapOccupancy {
+    /// Confirmed 0 live elements (ignoring retained hash/capacity/free-list bookkeeping metadata).
+    Empty,
+    /// Confirmed >= 1 live element.
+    Occupied,
+    /// Opaque non-zero native mirror struct whose occupancy cannot be established from its declared fields.
+    OpaqueNonZero,
+}
+
+enum StructFieldLookup<'a> {
+    Absent,
+    Scalar(&'a ow_object::layout::PropertyDecl, &'a Value),
+}
+
+/// Strictly scalar (`array_dim == 1`) struct field lookup on `sv`: rejects non-scalar fixed arrays (e.g. `Pairs[2]`)
+/// with `VmError::Script` instead of silently reading element 0.
+fn struct_scalar_field<'a>(
+    space: &'a ObjectSpace,
+    tl: ObjRef,
+    sv: &'a ow_object::value::StructValue,
+    name: &str,
+) -> Result<StructFieldLookup<'a>, VmError> {
+    let Some(nid) = space.names.find(name) else {
+        return Ok(StructFieldLookup::Absent);
+    };
+    let Some(layout) = space.classes.struct_layout(sv.ty) else {
+        return Err(rule_error(
+            "TargetableAllegianceMap",
+            format!(
+                "{}.TargetableAllegianceMap struct has no layout",
+                ow_attr::eval::class_path(space, tl)
+            ),
+        ));
+    };
+    let Some((idx, decl)) = layout.field(nid) else {
+        return Ok(StructFieldLookup::Absent);
+    };
+    if decl.array_dim != 1 {
+        return Err(rule_error(
+            "TargetableAllegianceMap",
+            format!(
+                "{}.TargetableAllegianceMap.{name} is declared as a fixed array [{}], expected a scalar",
+                ow_attr::eval::class_path(space, tl),
+                decl.array_dim
+            ),
+        ));
+    }
+    let val = sv.fields.get(idx as usize).ok_or_else(|| {
+        rule_error(
+            "TargetableAllegianceMap",
+            format!(
+                "{}.TargetableAllegianceMap.{name} field slot {idx} out of bounds",
+                ow_attr::eval::class_path(space, tl)
+            ),
+        )
+    })?;
+    Ok(StructFieldLookup::Scalar(decl, val))
+}
+
+/// Evaluates live element count from a `Core.Object.SparseArray_Mirror` (or simplified struct holding scalar `Elements`
+/// and optional scalar `NumFreeIndices`). Returns `Ok(None)` when the struct has no recognized `Elements` field.
+fn sparse_elements_occupancy(
+    space: &ObjectSpace,
+    tl: ObjRef,
+    sv: &ow_object::value::StructValue,
+) -> Result<Option<MapOccupancy>, VmError> {
+    let StructFieldLookup::Scalar(elems_decl, elems_val) = struct_scalar_field(space, tl, sv, "Elements")? else {
+        return Ok(None);
+    };
+    let total: usize = match &elems_decl.kind {
+        PropKind::Array(_) => match elems_val {
+            Value::Array(items) => items.len(),
+            other => {
+                return Err(wrong_kind(
+                    space,
+                    tl,
+                    "TargetableAllegianceMap.Elements",
+                    "an array",
+                    other,
+                ));
+            }
+        },
+        PropKind::Struct(arr_sid) => {
+            let arr_sv = match elems_val {
+                Value::Struct(s) if s.ty == *arr_sid => s,
+                other => {
+                    return Err(wrong_kind(
+                        space,
+                        tl,
+                        "TargetableAllegianceMap.Elements",
+                        "a matching Array_Mirror struct",
+                        other,
+                    ));
+                }
+            };
+            match struct_scalar_field(space, tl, arr_sv, "ArrayNum")? {
+                StructFieldLookup::Absent => return Ok(None),
+                StructFieldLookup::Scalar(an_decl, an_val) => {
+                    if !matches!(an_decl.kind, PropKind::Int) {
+                        return Err(rule_error(
+                            "TargetableAllegianceMap",
+                            format!(
+                                "{}.TargetableAllegianceMap.ArrayNum is declared as {:?}, expected an int",
+                                ow_attr::eval::class_path(space, tl),
+                                an_decl.kind
+                            ),
+                        ));
+                    }
+                    match an_val {
+                        Value::Int(n) if *n >= 0 => *n as usize,
+                        Value::Int(n) => {
+                            return Err(rule_error(
+                                "TargetableAllegianceMap",
+                                format!("TargetableAllegianceMap ArrayNum is negative ({n})"),
+                            ));
+                        }
+                        other => {
+                            return Err(wrong_kind(space, tl, "TargetableAllegianceMap.ArrayNum", "an int", other));
+                        }
+                    }
+                }
+            }
+        }
+        other => {
+            return Err(rule_error(
+                "TargetableAllegianceMap",
+                format!(
+                    "{}.TargetableAllegianceMap.Elements is declared as {other:?}, expected an array or Array_Mirror struct",
+                    ow_attr::eval::class_path(space, tl)
+                ),
+            ));
+        }
+    };
+    let free: usize = match struct_scalar_field(space, tl, sv, "NumFreeIndices")? {
+        StructFieldLookup::Absent => 0,
+        StructFieldLookup::Scalar(nf_decl, nf_val) => {
+            if !matches!(nf_decl.kind, PropKind::Int) {
+                return Err(rule_error(
+                    "TargetableAllegianceMap",
+                    format!(
+                        "{}.TargetableAllegianceMap.NumFreeIndices is declared as {:?}, expected an int",
+                        ow_attr::eval::class_path(space, tl),
+                        nf_decl.kind
+                    ),
+                ));
+            }
+            match nf_val {
+                Value::Int(n) if *n >= 0 && (*n as usize) <= total => *n as usize,
+                Value::Int(n) => {
+                    return Err(rule_error(
+                        "TargetableAllegianceMap",
+                        format!("TargetableAllegianceMap NumFreeIndices ({n}) out of range 0..={total}"),
+                    ));
+                }
+                other => {
+                    return Err(wrong_kind(
+                        space,
+                        tl,
+                        "TargetableAllegianceMap.NumFreeIndices",
+                        "an int",
+                        other,
+                    ));
+                }
+            }
+        }
+    };
+    Ok(Some(if total > free {
+        MapOccupancy::Occupied
+    } else {
+        MapOccupancy::Empty
+    }))
+}
+
+/// Checks `TargetableList.TargetableAllegianceMap` (cooked `Core.Object.MultiMap_Mirror` struct property, or an
+/// array in minimal synthetic fixtures):
+/// - Cooked `MultiMap_Mirror` (`Pairs: Set_Mirror -> Elements: SparseArray_Mirror -> Elements + NumFreeIndices`)
+///   and simplified `Elements` structs require scalar (`array_dim == 1`) declarations with expected kinds at every
+///   step and compute live occupancy (`total - free`), ignoring retained hash/capacity bookkeeping (`HashSize`,
+///   `Hash`, `InlineHash`, `FirstFreeIndex`, `AllocationFlags`).
+/// - An opaque native mirror struct without recognized `Pairs`/`Elements` count fields is `Empty` when all-zero
+///   and `OpaqueNonZero` otherwise (refused as typed `NotRead` naming `TargetableAllegianceMap`).
+fn targetable_allegiance_map_state(space: &ObjectSpace, tl: ObjRef) -> Result<MapOccupancy, VmError> {
+    let (p, decl) = strict_scalar_prop(space, tl, "TargetableAllegianceMap")?;
+    let val = space.read(tl, PropAddr::scalar(p))?;
+    match &decl.kind {
+        PropKind::Struct(sid) => {
+            let sv = match val {
+                Value::Struct(sv) if sv.ty == *sid => sv,
+                other => {
+                    return Err(wrong_kind(
+                        space,
+                        tl,
+                        "TargetableAllegianceMap",
+                        "a matching MultiMap_Mirror struct",
+                        other,
+                    ));
+                }
+            };
+            // Cooked `Core.Object.MultiMap_Mirror`: scalar `Pairs` (`Set_Mirror`) -> scalar `Elements`
+            // (`SparseArray_Mirror`). Non-scalar or mistyped `Pairs` / `Pairs.Elements` is refused with VmError::Script.
+            if let StructFieldLookup::Scalar(pairs_decl, pairs_val) = struct_scalar_field(space, tl, sv, "Pairs")? {
+                let PropKind::Struct(pairs_sid) = &pairs_decl.kind else {
+                    return Err(rule_error(
+                        "TargetableAllegianceMap",
+                        format!(
+                            "{}.TargetableAllegianceMap.Pairs is declared as {:?}, expected a Set_Mirror struct",
+                            ow_attr::eval::class_path(space, tl),
+                            pairs_decl.kind
+                        ),
+                    ));
+                };
+                let pairs_sv = match pairs_val {
+                    Value::Struct(s) if s.ty == *pairs_sid => s,
+                    other => {
+                        return Err(wrong_kind(
+                            space,
+                            tl,
+                            "TargetableAllegianceMap.Pairs",
+                            "a matching Set_Mirror struct",
+                            other,
+                        ));
+                    }
+                };
+                if let StructFieldLookup::Scalar(sparse_decl, sparse_val) =
+                    struct_scalar_field(space, tl, pairs_sv, "Elements")?
+                {
+                    let PropKind::Struct(sparse_sid) = &sparse_decl.kind else {
+                        return Err(rule_error(
+                            "TargetableAllegianceMap",
+                            format!(
+                                "{}.TargetableAllegianceMap.Pairs.Elements is declared as {:?}, expected a SparseArray_Mirror struct",
+                                ow_attr::eval::class_path(space, tl),
+                                sparse_decl.kind
+                            ),
+                        ));
+                    };
+                    let sparse_sv = match sparse_val {
+                        Value::Struct(s) if s.ty == *sparse_sid => s,
+                        other => {
+                            return Err(wrong_kind(
+                                space,
+                                tl,
+                                "TargetableAllegianceMap.Pairs.Elements",
+                                "a matching SparseArray_Mirror struct",
+                                other,
+                            ));
+                        }
+                    };
+                    if let Some(occ) = sparse_elements_occupancy(space, tl, sparse_sv)? {
+                        return Ok(occ);
+                    }
+                }
+            }
+            // Direct `Elements` (+ optional `NumFreeIndices`) struct layout.
+            if let Some(occ) = sparse_elements_occupancy(space, tl, sv)? {
+                return Ok(occ);
+            }
+            // Opaque native mirror without recognized occupancy fields: only all-zero proves empty.
+            let zero = space
+                .classes
+                .struct_layout(*sid)
+                .ok_or_else(|| {
+                    rule_error(
+                        "TargetableAllegianceMap",
+                        "TargetableAllegianceMap struct has no layout".to_string(),
+                    )
+                })?
+                .zero();
+            Ok(if ow_object::value::same_value(val, zero) {
+                MapOccupancy::Empty
+            } else {
+                MapOccupancy::OpaqueNonZero
+            })
+        }
+        PropKind::Array(_) => match val {
+            Value::Array(items) => Ok(if items.is_empty() {
+                MapOccupancy::Empty
+            } else {
+                MapOccupancy::Occupied
+            }),
+            other => Err(wrong_kind(space, tl, "TargetableAllegianceMap", "an array", other)),
+        },
+        other => Err(rule_error(
+            "TargetableAllegianceMap",
+            format!(
+                "{}.TargetableAllegianceMap is declared as {other:?}, expected a struct or array",
+                ow_attr::eval::class_path(space, tl)
+            ),
+        )),
+    }
+}
+
+/// Uniform load-free, write-free preflight of `AActor::PostScriptDestroyed`'s `NotifyActorDestroyed` across
+/// `WillowGlobals` / `GearboxGlobals` / `GearboxEngineGlobals`'s four nullable managers
+/// (`NATIVE_ACTOR_DESTROY_ENGINE_NOTIFICATION.md` §1.2 & Approved Hub Ruling R1; UNVERIFIED).
+fn plan_engine_notification(vm: &Vm, actor: ObjRef) -> Result<NotifyPlan, VmError> {
+    let globals = match vm.service::<crate::query::WorldQuery>() {
+        Some(q) => q
+            .try_borrow()
+            .map_err(|_| VmError::ServiceBorrowed("WorldQuery"))?
+            .globals(),
+        None => None,
+    };
+    let Some(globals) = globals else {
+        return Ok(NotifyPlan::default());
+    };
+    ensure_resident_for_destroy(vm, globals, "Actor.Destroy: WillowGlobals")?;
+
+    let space = &vm.space;
+    let mut plan = NotifyPlan::default();
+
+    // Layer 1: WillowGlobals.TheEffectsCoordinator -> Processes (visual/audio; Hub Ruling R1).
+    if let Some((_, Some(ec))) = opt_strict_object(space, globals, "TheEffectsCoordinator")? {
+        ensure_resident_for_destroy(vm, ec, "Actor.Destroy: TheEffectsCoordinator")?;
+        let (_, procs) = strict_array(space, ec, "Processes")?;
+        if !procs.is_empty() {
+            if headless_destroy_presentation(vm) {
+                plan.log_effects_coordinator = true;
+            } else {
+                return Err(NotYet::not_ported(EFFECTS_COORDINATOR_NOT_PORTED, RECORD_ENGINE_NOTIFICATION).into());
+            }
+        }
+    }
+
+    // Layer 2: GearboxGlobals.ThePopulationMaster -> OpportunityList (+ VehicleSpawnStationSlots on
+    // WillowPopulationMaster). Gameplay manager: ALWAYS typed NotRead when non-empty.
+    if let Some((_, Some(pm))) = opt_strict_object(space, globals, "ThePopulationMaster")? {
+        ensure_resident_for_destroy(vm, pm, "Actor.Destroy: ThePopulationMaster")?;
+        let (_, opp) = strict_array(space, pm, "OpportunityList")?;
+        if !opp.is_empty() || population_vehicle_slots_non_empty(space, pm)? {
+            return Err(NotYet::not_read(POPULATION_MASTER_NOT_READ, RECORD_ENGINE_NOTIFICATION).into());
+        }
+    }
+
+    // Layer 3: GearboxGlobals.TheGFxManager -> MoviePools (gated load-free on IGFxActorMovie; Hub Ruling R1).
+    // Check manager residency, run the load-free interface check FIRST, skip MoviePools validation on a confirmed
+    // mismatch, and preserve the empty-manager no-op when interface metadata is unresolved.
+    if let Some((_, Some(gfx))) = opt_strict_object(space, globals, "TheGFxManager")? {
+        ensure_resident_for_destroy(vm, gfx, "Actor.Destroy: TheGFxManager")?;
+        match actor_implements_interface_load_free(vm, actor, IGFX_ACTOR_MOVIE_IFACE) {
+            Ok(false) => {}
+            Ok(true) => {
+                let (_, pools) = strict_array(space, gfx, "MoviePools")?;
+                if !pools.is_empty() {
+                    if headless_destroy_presentation(vm) {
+                        plan.log_gfx_manager = true;
+                    } else {
+                        return Err(NotYet::not_ported(GFX_MANAGER_NOT_PORTED, RECORD_ENGINE_NOTIFICATION).into());
+                    }
+                }
+            }
+            Err(iface_err) => {
+                let (_, pools) = strict_array(space, gfx, "MoviePools")?;
+                if !pools.is_empty() {
+                    return Err(iface_err);
+                }
+            }
+        }
+    }
+
+    // Layer 4: GearboxEngineGlobals.TheTargetableList -> BOTH FullTargetableList AND TargetableAllegianceMap
+    // (gated load-free on ITargetable). Check manager residency, run the load-free interface check FIRST, skip
+    // field validation on a confirmed mismatch, and preserve the empty-manager no-op when interface metadata is
+    // unresolved.
+    if let Some((_, Some(tl))) = opt_strict_object(space, globals, "TheTargetableList")? {
+        ensure_resident_for_destroy(vm, tl, "Actor.Destroy: TheTargetableList")?;
+        match actor_implements_interface_load_free(vm, actor, ITARGETABLE_IFACE) {
+            Ok(false) => {}
+            Ok(true) => {
+                let (_, list) = strict_array(space, tl, "FullTargetableList")?;
+                if !list.is_empty() {
+                    return Err(NotYet::not_read(TARGETABLE_LIST_NOT_READ, RECORD_ENGINE_NOTIFICATION).into());
+                }
+                if targetable_allegiance_map_state(space, tl)? != MapOccupancy::Empty {
+                    return Err(
+                        NotYet::not_read(TARGETABLE_ALLEGIANCE_MAP_NOT_READ, RECORD_ENGINE_NOTIFICATION).into(),
+                    );
+                }
+            }
+            Err(iface_err) => {
+                let (_, list) = strict_array(space, tl, "FullTargetableList")?;
+                if !list.is_empty() || targetable_allegiance_map_state(space, tl)? != MapOccupancy::Empty {
+                    return Err(iface_err);
+                }
+            }
+        }
+    }
+
+    Ok(plan)
+}
+
+/// Load-free, write-free preflight of `AGearboxMind::PostScriptDestroyed`'s `MyRuleEngine` teardown
+/// (`NATIVE_ACTOR_DESTROY_ENGINE_NOTIFICATION.md` §2.2; UNVERIFIED).
+fn plan_rule_engine_teardown(vm: &Vm, mind: ObjRef) -> Result<Option<RuleEngineTeardown>, VmError> {
+    let space = &vm.space;
+    let (mind_prop, engine_opt) = strict_object(space, mind, "MyRuleEngine")?;
+    let Some(engine) = engine_opt else {
+        return Ok(None);
+    };
+    ensure_resident_for_destroy(vm, engine, "Actor.Destroy: GearboxMind.MyRuleEngine")?;
+
+    let (running_prop, running_decl) = strict_scalar_prop(space, engine, "RunningRules")?;
+    if !matches!(
+        &running_decl.kind,
+        PropKind::Array(inner) if matches!(**inner, PropKind::Object { .. } | PropKind::Interface { .. })
+    ) {
+        return Err(rule_error(
+            "RunningRules",
+            format!(
+                "{}.RunningRules is declared as {:?}, expected an array of object references",
+                ow_attr::eval::class_path(space, engine),
+                running_decl.kind
+            ),
+        ));
+    }
+    let running_elems = match space.read(engine, PropAddr::scalar(running_prop))? {
+        Value::Array(items) => items.as_slice(),
+        other => return Err(wrong_kind(space, engine, "RunningRules", "an array", other)),
+    };
+    let mut has_running = false;
+    for item in running_elems {
+        match item {
+            Value::Object(Some(_)) | Value::Interface(Some(_)) => has_running = true,
+            Value::Object(None) | Value::Interface(None) | Value::None => {}
+            other => {
+                return Err(wrong_kind(space, engine, "RunningRules", "an array of objects", other));
+            }
+        }
+    }
+
+    let (_, ai_factory) = strict_object(space, engine, "TheAIFactory")?;
+    let (_, cur_rule_set) = strict_object(space, engine, "CurRuleSet")?;
+    let (stack_prop, stack_elems) = strict_array(space, engine, "RuleSetStack")?;
+
+    let has_factory_release = ai_factory.is_some() && (cur_rule_set.is_some() || !stack_elems.is_empty());
+    if has_running || has_factory_release {
+        return Err(NotYet::not_read(RULE_ENGINE_ACTIVE_NOT_READ, RECORD_ENGINE_NOTIFICATION).into());
+    }
+
+    let clear_running = !running_elems.is_empty();
+    let clear_stack = !stack_elems.is_empty();
+    if clear_running {
+        dry_run_write(space, engine, running_prop, &Value::array(Vec::new()))?;
+    }
+    if clear_stack {
+        dry_run_write(space, engine, stack_prop, &Value::array(Vec::new()))?;
+    }
+    dry_run_write(space, mind, mind_prop, &Value::Object(None))?;
+
+    Ok(Some(RuleEngineTeardown {
+        engine,
+        running_prop,
+        clear_running,
+        stack_prop,
+        clear_stack,
+        mind_prop,
+    }))
+}
+
+/// The world-drop step's preflight (`NATIVE_ACTOR_DESTROY_CONTROLLER.md` §5.2 &
+/// `NATIVE_ACTOR_DESTROY_ENGINE_NOTIFICATION.md` §§1–3; UNVERIFIED), strictly load-free and write-free before any
+/// mutation:
+/// 1. Actor residency and uniform `WillowGlobals` / `GearboxGlobals` / `GearboxEngineGlobals` engine notification
+///    across all actors (generic actors, pawns, and controllers);
+/// 2. For a `PlayerController`: validate and dry-run clearing `CheatManager`, `PlayerInput`, `NavigationHandle`
+///    (when declared);
+/// 3. For a `Controller`: validate `ResourcePoolManager`, `ControllerList` (refusing `LayerAbsent` if unmodelled),
+///    `GearboxMind.MyRuleEngine` (exact dead-code no-op for the former `LOOKUPS_NOT_READ`; idle `RuleEngine` teardown
+///    or typed `NotRead` when active/pool-releasing), and `WillowMind.InteractionProxy`;
+/// 4. For a `Pawn`: validate `PawnList` (refusing `LayerAbsent` if unmodelled).
+pub(crate) fn plan_world_drop(vm: &Vm, actors: &Rc<RefCell<Actors>>, actor: ObjRef) -> Result<WorldDrop, VmError> {
+    ensure_resident_for_destroy(vm, actor, "Actor.Destroy")?;
     let space = &vm.space;
     let class = space.heap.get(actor)?.class;
-    let holder = list_ready(space, actors, actor, WorldList::Controllers)?;
-    if class_named_in_chain(space, class, "GearboxMind") && object(space, actor, "MyRuleEngine")?.is_some() {
-        return Err(NotYet::not_read(RULE_ENGINE_NOT_READ, RECORD_UNLINK).into());
+
+    // PlayerController pre-§1 clears (CheatManager, PlayerInput, NavigationHandle — all 3 required scalar objects).
+    let mut pc_clears = Vec::new();
+    if class_named_in_chain(space, class, "PlayerController") {
+        for field_name in ["CheatManager", "PlayerInput", "NavigationHandle"] {
+            let (p, _) = strict_object(space, actor, field_name)?;
+            dry_run_write(space, actor, p, &Value::Object(None))?;
+            pc_clears.push(p);
+        }
     }
-    Ok(WorldDrop {
-        list: Some((WorldList::Controllers, holder)),
-        authority: byte(space, actor, "Role")? >= ROLE_AUTHORITY,
-        proxy: class_named_in_chain(space, class, "WillowMind") && {
-            object(space, actor, "InteractionProxy")?;
+
+    // Uniform §1 engine notification across ALL actors (Actor, Pawn, Controller, L3/L5 subclasses);
+    // re-checked live in `world_drop` after `Destroyed()` so R1 logs emit only at commit time and any mid-destroy
+    // manager activation by a script callback is caught with `PARTIAL_WRITES`.
+    let _ = plan_engine_notification(vm, actor)?;
+
+    let Some(list) = WorldList::of(space, actor)? else {
+        return Ok(WorldDrop {
+            pc_clears,
+            list: None,
+            authority: false,
+            proxy: false,
+        });
+    };
+
+    if list == WorldList::Controllers {
+        let (pool_prop, pool_opt) = strict_object(space, actor, "ResourcePoolManager")?;
+        let authority = byte(space, actor, "Role")? >= ROLE_AUTHORITY;
+        if authority && let Some(pool) = pool_opt {
+            if !is_destroyed(space, pool)? {
+                ensure_resident_for_destroy(vm, pool, "Actor.Destroy: Controller.ResourcePoolManager")?;
+            }
+            dry_run_write(space, actor, pool_prop, &Value::Object(None))?;
+        }
+
+        let holder = list_ready(space, actors, actor, WorldList::Controllers)?;
+        let (next_prop, _) = strict_object(space, actor, WorldList::Controllers.next())?;
+        dry_run_write(space, actor, next_prop, &Value::Object(None))?;
+
+        if class_named_in_chain(space, class, "GearboxMind") {
+            let _ = plan_rule_engine_teardown(vm, actor)?;
+        }
+
+        let proxy = if class_named_in_chain(space, class, "WillowMind") {
+            let (_, proxy_opt) = strict_object(space, actor, "InteractionProxy")?;
+            if let Some(p) = proxy_opt && !is_destroyed(space, p)? {
+                ensure_resident_for_destroy(vm, p, "Actor.Destroy: WillowMind.InteractionProxy")?;
+            }
             true
-        },
+        } else {
+            false
+        };
+
+        return Ok(WorldDrop {
+            pc_clears,
+            list: Some((WorldList::Controllers, holder)),
+            authority,
+            proxy,
+        });
+    }
+
+    Ok(WorldDrop {
+        pc_clears,
+        list: Some((list, list_ready(space, actors, actor, list)?)),
+        authority: false,
+        proxy: false,
     })
 }
 
@@ -1627,16 +2491,29 @@ fn list_ready(space: &ObjectSpace, actors: &Rc<RefCell<Actors>>, actor: ObjRef, 
     Ok(holder)
 }
 
-/// The class's world-drop step, run right after `Destroyed()` (section 2, step 4; section 3, step 2), in order:
-/// - a controller: its `ResourcePoolManager`, when still set on the authority, destroyed and the field None; the
-///   `ControllerList` unlink, and its `NextController` None;
-/// - a `GearboxMind`: its rule engine (preflighted: none here); its two engine lookups change no game state (not run);
-/// - a `WillowMind`: its `InteractionProxy`, when set, destroyed (a nested destroy; the field is not cleared);
-/// - a pawn: the `PawnList` unlink; its `NextPawn` is left.
-///
-/// The actor step's notification and the mind's lookups are refused in the preflight, so a controller reaches this
-/// step only through [`plan_controller_rows`] (tests, until they are read).
+/// The class's world-drop step, run right after `Destroyed()` (`NATIVE_ACTOR_DESTROY_CONTROLLER.md` §2 step 4 &
+/// `NATIVE_ACTOR_DESTROY_ENGINE_NOTIFICATION.md` §§1–3; UNVERIFIED), in order:
+/// - `PlayerController`: clears `CheatManager`, `PlayerInput`, `NavigationHandle` (when declared) to `None`;
+/// - uniform `Actor` engine notification: re-checks live state of the 4 `WillowGlobals` managers after `Destroyed()`
+///   (so any manager activated mid-destroy refuses with `PARTIAL_WRITES`), and emits R1 headless presentation logs
+///   only at commit time;
+/// - `Controller`: destroys and clears `ResourcePoolManager` when set on authority, unlinks `ControllerList`, and
+///   clears `NextController = None`;
+/// - `GearboxMind`: re-checks live `MyRuleEngine` after `Destroyed()`; empties `RunningRules`/`RuleSetStack` (if
+///   non-empty) and clears `MyRuleEngine = None` when idle (dead `TheAIFactory` lookups are an exact no-op);
+/// - `WillowMind`: destroys `InteractionProxy` when set (field kept as is);
+/// - `Pawn`: unlinks `PawnList` (`NextPawn` left as is).
 pub(crate) fn world_drop(vm: &mut Vm, actor: ObjRef, drop: &WorldDrop) -> Result<(), VmError> {
+    for &p in &drop.pc_clears {
+        vm.space.write(actor, PropAddr::scalar(p), Value::Object(None))?;
+    }
+    let live_notify = plan_engine_notification(vm, actor)?;
+    if live_notify.log_effects_coordinator {
+        vm.log.push(EFFECTS_COORDINATOR_HEADLESS_LINE.to_string());
+    }
+    if live_notify.log_gfx_manager {
+        vm.log.push(GFX_MANAGER_HEADLESS_LINE.to_string());
+    }
     let Some((list, holder)) = drop.list else {
         return Ok(());
     };
@@ -1649,6 +2526,17 @@ pub(crate) fn world_drop(vm: &mut Vm, actor: ObjRef, drop: &WorldDrop) -> Result
         }
         unlink(&mut vm.space, holder, list, actor)?;
         set_field(&mut vm.space, actor, list.next(), Value::Object(None))?;
+        if class_named_in_chain(&vm.space, vm.space.heap.get(actor)?.class, "GearboxMind")
+            && let Some(teardown) = plan_rule_engine_teardown(vm, actor)?
+        {
+            if teardown.clear_running {
+                vm.space.write(teardown.engine, PropAddr::scalar(teardown.running_prop), Value::array(Vec::new()))?;
+            }
+            if teardown.clear_stack {
+                vm.space.write(teardown.engine, PropAddr::scalar(teardown.stack_prop), Value::array(Vec::new()))?;
+            }
+            vm.space.write(actor, PropAddr::scalar(teardown.mind_prop), Value::Object(None))?;
+        }
         if drop.proxy
             && let Some(proxy) = object(&vm.space, actor, "InteractionProxy")?
         {
@@ -1752,3 +2640,6 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), VmError> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod destroy_notification_tests;
