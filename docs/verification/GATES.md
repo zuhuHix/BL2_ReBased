@@ -77,6 +77,21 @@ private per-AI runtime clone via `TheAIFactory.GetAIDef` / `GetActionSequence` (
 asset onto `AIComponent.AIDef` (expected to unblock L3, L4, L5, L13, L14 in `ResetAI` and `ClearState` once implemented
 and measured). No code changed, so no measured number moved. UNVERIFIED in game. Decision `2026-12-05-52`.
 
+**ANALYST-L14-BLEED-OUT-RESPAWN (2026-12-05, pc-hummer, docs only, on docs/native-l14-bleed-out-respawn from main
+c4e7c3cd1):** AI-assisted (Antigravity / Gemini 4 Neon). [NATIVE_L14_BLEED_OUT_RESPAWN.md](NATIVE_L14_BLEED_OUT_RESPAWN.md)
+traces the full Link 14 (`bleed_out_respawn`, `bleed:50`) UnrealScript call graph and supplies clean-room evidence for
+future Off implementations of all 19 remaining unread/partial/unported Link 14 native functions (`Skill.GetSkillState`,
+`Skill.IsSkillForInstigator`, `Core.Object.NotEqual_InterfaceInterface`, `WillowPlayerController.GetInjuredDefinition`,
+`WillowHUD.GetHUDMovie`, `WillowHUD.StartFade`, `Pawn.SetAnchor` exact fields,
+`WillowGlobals.GetVehicleLifetimeManager` lazy spawn, `VehicleLifetimeManager.NotifySetCinematicMode`,
+`WorldInfo.GetStreamingPersistentMapName`, `SkeletalMeshComponent.GetBoneLocation`,
+`PrimitiveComponent.SetRBCollidesWithChannel`, `MaterialInterface.GetMaterial`,
+`ParticleSystemComponent.DeactivateSystem`, `Emitter.SetTemplate`, `EmitterPool.SpawnEmitter`,
+`WorldSoundManager.StaticPlayWorldAkEvent`, and `WillowEffectCoordinator.PushEffect` / `PopEffect`), plus
+`Actor.Trace`'s `WillowPlayerPawn` source virtual (`T3` analysis closed; runtime refusal remains on `origin/main`
+awaiting implementation) and approved Hub rulings L14-R1..L14-R3 (Option A) (including `Actor.SetLocation` in
+`ResurrectAtLocation`). No code changed, so no measured number moved. UNVERIFIED in game. Decision `2026-12-05-11`.
+
 **ANALYST-ADD-HIT-LOCATION (2026-12-05, pc-hummer, docs only, on docs/native-add-hit-location from main ef0b55b3):**
 AI-assisted (Antigravity). NATIVE_ADD_HIT_LOCATION.md supplies clean-room evidence for follow-up Off implementations on
 the final tails of Links 3/5 and Link 14: (1) `WillowAIPawn.AddHitLocation(vector)` resolves the root
@@ -221,6 +236,20 @@ reached native groups (`WillowPlayerController.SetupPostProcessOverlay`, `Update
 `SetBehindView` component setters, while R2 `WillowPlayerStats.IncrementIntStat` stays strict `NotRead` on non-None
 `PlayerStats` under either setting). No code changed, so no measured number moved. UNVERIFIED in game. Decision
 `2026-12-05-06`.
+
+**ANALYST-SHIELD-PENETRATION-AND-SETLOCATION (2026-12-04, pc-hummer, docs only, on
+docs/native-shield-penetration-and-setlocation from main fe092ee4, rebased onto ef0b55b3):** AI-assisted (Antigravity /
+Gemini 4 Neon). NATIVE_SHIELD_PENETRATION_AND_SETLOCATION.md supplies the evidence for future Off implementations of
+(1) the shield-penetration roll (`ShouldDamageSourcePenetrateShields`: `<= 0.001` no-RNG false guard, `rand() / 32767.0
+* 100.0 <= chance` roll, stage 10 bypass calling `SetShieldStrength(S_before)`); (2) `Actor.SetLocation` (`FarMoveActor`
+with shared `FindSpot`, `CheckEncroachment` `bTouch = false`, and `FindTouchingActors`, clarifying blocked,
+world-only, touch-only, and no-geometry `None`/`NoLevel` behavior for link 14's `ResurrectAtLocation`); (3) all
+remaining unread `Skill.NotifySkillEvent` switch cases (`11, 14, 17..=22, 27..=29, 32, 33, 35, 36, 40..=42`, constraint
+filter, and `Pipeline` `LastKillExcessDamageDealt` prelude preserving `NotRead` per
+`NATIVE_SKILL_EVENT_DISPATCH_AND_STATUS_CLEAR.md` section 1.4 until confirmed past `MapProperty`); and (4)
+`WillowPlayerController.PlayUIAkEvent` / `WillowPlayerPawn.PlayUIAkEvent` confirmed as pure Wwise audio presentation
+with zero gameplay writes, and records both approved Hub rulings (extending `2026-12-04-05`, Off only). No code
+changed, so no measured number moved. UNVERIFIED in game. Decision 2026-12-04-09.
 
 **ANALYST-MISSION-KILL-CREDIT-AND-SECOND-WIND (2026-12-04, pc-hummer, docs only, on
 docs/native-mission-kill-credit-and-second-wind from main 418bc967, rebased onto 75ea2cdd):** AI-assisted (Antigravity
