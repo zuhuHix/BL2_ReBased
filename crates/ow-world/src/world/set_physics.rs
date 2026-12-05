@@ -777,9 +777,17 @@ fn search_base(vm: &Vm, actor: ObjRef) -> Result<BaseSearchResult, VmError> {
     let primitive = space.classes.by_path("Engine.PrimitiveComponent");
     let cylinder_cls = space.classes.by_path("Engine.CylinderComponent");
     let volume_cls = space.classes.by_path("Engine.Volume");
-    // A handle the store has not loaded, or a slotless stand-in, is an unloaded link (the touch walk's rule; review of
-    // #816, item 2), so a chain never reads a missing slot.
-    let unloaded = |o: ObjRef| crate::touch_trace::is_unloaded(vm, o);
+    // A handle the store has not loaded or failed to load, or a short-slotted stand-in, is an unloaded link
+    // (the touch walk's rule; review of #816, item 2), so a chain never reads a missing slot.
+    let unloaded = |o: ObjRef| {
+        let short = vm.space.heap.get(o).ok().is_some_and(|x| {
+            vm.space
+                .classes
+                .get_layout(x.class)
+                .is_some_and(|l| x.slots.len() < l.slot_count() as usize)
+        });
+        vm.defs.is_unloaded(&vm.space, o) || vm.defs.is_failed(&vm.space, o) || short
+    };
     let actors = crate::actors::actors_of(vm)?;
     let list = actors.try_borrow().map_err(|_| VmError::ServiceBorrowed("Actors"))?.list().to_vec();
     // 2. The swept box, read and checked before the walk (review of #816, item 1): a source without a cylinder, or a

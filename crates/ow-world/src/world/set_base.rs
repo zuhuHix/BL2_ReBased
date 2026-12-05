@@ -125,8 +125,18 @@ fn with_xyz(vm: &Vm, template: &Value, xyz: [f32; 3]) -> Result<Value, VmError> 
         return Err(script("Floor's struct has no layout".to_string()));
     };
     for (val, f) in xyz.into_iter().zip(["X", "Y", "Z"]) {
+        if !val.is_finite() {
+            return Err(script(format!("Floor.{f} is not finite ({val})")));
+        }
         let id = vm.space.names.find(f).ok_or_else(|| script(format!("Floor has no {f}")))?;
-        let (i, _) = layout.field(id).ok_or_else(|| script(format!("Floor has no {f}")))?;
+        let (i, decl) = layout.field(id).ok_or_else(|| script(format!("Floor has no {f}")))?;
+        if decl.array_dim != 1 || !matches!(decl.kind, PropKind::Float) {
+            return Err(script(format!(
+                "Floor.{f} is declared as {} (array_dim {}), expected scalar float",
+                decl.kind.kind_name(),
+                decl.array_dim
+            )));
+        }
         let slot = s.fields.get_mut(i as usize).ok_or_else(|| script(format!("Floor.{f} out of range")))?;
         *slot = Value::Float(val);
     }
