@@ -399,8 +399,12 @@ fn a_lazy_template_is_not_read() {
     assert!(x.vm.defs.is_unloaded(&x.vm.space, lazy));
     x.vm.space.names.intern("Unarmed");
     let e = x.refusal(|x| x.by_name(copy, "Unarmed"));
-    assert_eq!((e.missing, &*e.what), (Missing::NotRead, TEMPLATE_NOT_LOADED));
+    assert_eq!((e.missing, &*e.what), (Missing::NotPorted, TEMPLATE_NOT_LOADED));
     assert!(x.vm.defs.is_unloaded(&x.vm.space, lazy), "nothing loaded");
+    // Unloaded receiver node -> NotPorted(NODE_NOT_LOADED).
+    let e = x.refusal(|x| x.by_name(lazy, "Unarmed"));
+    assert_eq!((e.missing, &*e.what), (Missing::NotPorted, NODE_NOT_LOADED));
+    assert!(x.vm.defs.is_unloaded(&x.vm.space, lazy), "still unloaded");
 }
 
 /// Test 7: malformed declarations (`CurrentProfileIndex` not an int, `Profiles` not an array, `SkelComponent` not an
@@ -440,7 +444,7 @@ fn malformed_declarations_are_script_errors() {
     let lazy = x.vm.space.alloc_stand_in(comp_class, "LazyComp", Origin::Resource { package: 0, index: 1 }).unwrap();
     x.set(n, "SkelComponent", Value::Object(Some(lazy)));
     let e = x.refusal(|x| x.by_index(n, 1));
-    assert_eq!((e.missing, &*e.what), (Missing::NotRead, COMPONENT_NOT_LOADED));
+    assert_eq!((e.missing, &*e.what), (Missing::NotPorted, COMPONENT_NOT_LOADED));
     x.nothing(|x| x.by_index(n, 0));
 }
 
@@ -633,4 +637,147 @@ fn the_profiles_layer_s_bone_names_drive_the_rebuild() {
     assert_eq!(bytes(&x, "RequiredBones"), [0, 1, 2, 3]);
     assert_eq!(bytes(&x, "AimCpntIndexLUT"), [255, 0, 255, 1]);
     assert_eq!(x.vm.space.names.len(), names, "nothing interned");
+}
+
+/// Hardening: a profile struct whose `ProfileName` is declared as a fixed array (`array_dim > 1`) is rejected with
+/// `VmError::Script`, write-free, rather than silently reading element 0.
+#[test]
+fn fixed_array_profile_name_is_rejected_write_free() {
+    let mut x = fx();
+    let aim = x.vm.space.classes.by_path("Engine.AnimNodeAimOffset").unwrap();
+    let pname = x.vm.space.names.intern("ProfileName");
+    let mut fdecl = PropertyDecl::new(pname, PropKind::Name);
+    fdecl.array_dim = 2;
+    let bad_struct = x.vm.space.classes.define_struct("Test.OddProfile", None, vec![fdecl]).unwrap();
+    let pdecl = PropertyDecl::new(
+        x.vm.space.names.intern("Profiles"),
+        PropKind::Array(Box::new(PropKind::Struct(bad_struct))),
+    );
+    let class = x.vm.space.classes.define("Test.OddProfileNode", Some(aim), vec![pdecl]).unwrap();
+    let n = x.vm.space.alloc(class, "OddProfileNode_0", None, Origin::Runtime).unwrap();
+    let a = Value::Name(x.vm.space.names.intern("A"));
+    let b = Value::Name(x.vm.space.names.intern("B"));
+    let entry = Value::structure(bad_struct, vec![a, b]);
+    x.set(n, "Profiles", Value::array(vec![entry]));
+    let before = x.marks();
+    match x.by_index(n, 0) {
+        Err(VmError::Script { message, .. }) => assert!(message.contains("ProfileName"), "{message}"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(x.marks(), before, "nothing written");
+}
+
+/// Pre-Sol hardening (PR #955):
+/// 1. Unloaded wrong-class receiver checks ancestry BEFORE residency (`VmError::Script`, not `NotPorted`, 0 writes).
+/// 2. Direct & inherited skipped-decode tags (`DefStore::is_skipped_or_inherited`) on `CurrentProfileIndex` refuse
+///    write-free with typed `NotRead` (while a clean child override proceeds cleanly).
+#[test]
+fn pre_sol_hardening_ancestry_order_and_skipped_tags() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use ow_package::testkit::Export;
+    use ow_package::testkit::reflect::Declarations;
+
+    // 1. Unloaded wrong-class receiver checks ancestry before residency.
+    let mut x = fx();
+    let other_cls = x.vm.space.classes.by_path("Engine.ToyMeshComponent").unwrap();
+    let lazy_wrong = x.vm.space.alloc_stand_in(other_cls, "LazyWrong", Origin::Resource { package: 0, index: 1 }).unwrap();
+    let before = x.marks();
+    match x.by_index(lazy_wrong, 0) {
+        Err(VmError::Script { message, .. }) => assert!(message.contains("is not an Engine.AnimNodeAimOffset"), "{message}"),
+        other => panic!("expected ancestry VmError::Script before residency, got {other:?}"),
+    }
+    assert_eq!(x.marks(), before, "0 writes/loads");
+
+    // 2. Direct and inherited skipped-decode tags on CurrentProfileIndex -> NotRead write-free.
+    static SKIP_N: AtomicU32 = AtomicU32::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "ow_aim_offset_skip_{}_{}",
+        std::process::id(),
+        SKIP_N.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let core_pkg = {
+        let mut d = Declarations::new(&[]);
+        let obj = d.cls("Object", 0);
+        d.default_object(obj, "Object");
+        d.build()
+    };
+    let eng_pkg = {
+        let mut d = Declarations::new(&["Array", "Byte", "Int", "Name", "Object", "Struct"]);
+        let core_imp = d.p.add_import("Core", "Package", 0, "Core");
+        let obj_imp = d.p.add_import("Core", "Class", core_imp, "Object");
+        let prof_struct = d.struct_("AimOffsetProfile", None);
+        d.prop("Name", prof_struct, "ProfileName", 0);
+        let aim = d.cls("AnimNodeAimOffset", obj_imp);
+        d.prop("Object", aim, "TemplateNode", obj_imp);
+        d.prop("Object", aim, "SkelComponent", obj_imp);
+        d.array_of(aim, "Profiles", "Struct", prof_struct);
+        d.prop("Int", aim, "CurrentProfileIndex", 0);
+        d.array_of(aim, "RequiredBones", "Byte", 0);
+        d.array_of(aim, "AimCpntIndexLUT", "Byte", 0);
+        d.default_object(aim, "AnimNodeAimOffset");
+        let none = d.none;
+
+        let mut arch_body = 0i32.to_le_bytes().to_vec();
+        // Type mismatch (`BoolProperty` tag for declared `IntProperty`) causes DefStore to skip CurrentProfileIndex.
+        arch_body.extend(d.p.bool_tag("CurrentProfileIndex", true));
+        arch_body.extend_from_slice(&none);
+        let arch_idx = d.p.add_export(aim, "ArchSkippedAim", arch_body);
+
+        let mut inh_body = 0i32.to_le_bytes().to_vec();
+        inh_body.extend_from_slice(&none);
+        let mut inh = Export::new(aim, "ChildInheritedAim", inh_body);
+        inh.archetype = arch_idx;
+        d.p.add_export_with(inh);
+
+        let mut clean_body = 0i32.to_le_bytes().to_vec();
+        clean_body.extend(d.p.int_tag("CurrentProfileIndex", 0));
+        clean_body.extend_from_slice(&none);
+        let mut clean = Export::new(aim, "ChildCleanAim", clean_body);
+        clean.archetype = arch_idx;
+        d.p.add_export_with(clean);
+
+        d.build()
+    };
+    std::fs::write(dir.join("Core.upk"), core_pkg).unwrap();
+    std::fs::write(dir.join("Engine.upk"), eng_pkg).unwrap();
+
+    let defs = DefStore::open(dir.clone(), IdentityPolicy::FirstInScanOrder, ParityMode::Off).unwrap();
+    let mut vm = Vm::new(ObjectSpace::new(), defs, Rc::new(AttributeSystem::new_empty()), ParityMode::Off);
+    let direct = vm.defs.find(&mut vm.space, &ObjectPath::parse("Engine.ArchSkippedAim").unwrap()).unwrap().unwrap();
+    let inherited = vm.defs.find(&mut vm.space, &ObjectPath::parse("Engine.ChildInheritedAim").unwrap()).unwrap().unwrap();
+    let clean = vm.defs.find(&mut vm.space, &ObjectPath::parse("Engine.ChildCleanAim").unwrap()).unwrap().unwrap();
+    let aim_cls = vm.space.heap.get(direct).unwrap().class;
+    let params = vec![PropertyDecl::new(vm.space.names.intern("ProfileIndex"), PropKind::Int)];
+    let f_idx = vm
+        .declare_function(
+            ow_vm::api::FunctionDecl::native(ObjectPath::parse("Engine.AnimNodeAimOffset.SetActiveProfileByIndex").unwrap(), BY_INDEX)
+                .with_owner(aim_cls)
+                .with_params(params),
+        )
+        .unwrap();
+    register(&mut vm).unwrap();
+
+    for (label, obj) in [("direct skipped", direct), ("inherited skipped", inherited)] {
+        let writes = vm.space.heap.committed_writes();
+        match vm.call(f_idx, Some(obj), vec![Value::Int(0)]) {
+            Err(VmError::NotYet(n)) => {
+                assert_eq!(n.missing, Missing::NotRead, "{label}: {n:?}");
+                assert!(n.what.contains("CurrentProfileIndex"), "{label}: {n:?}");
+            }
+            other => panic!("{label}: expected NotRead, got {other:?}"),
+        }
+        assert_eq!(vm.space.heap.committed_writes(), writes, "{label}: write-free");
+    }
+    // Clean override passes the CurrentProfileIndex skip guard and reaches the Profiles tag check cleanly.
+    match vm.call(f_idx, Some(clean), vec![Value::Int(0)]) {
+        Err(VmError::NotYet(n)) => {
+            assert!(matches!(n.missing, Missing::LayerAbsent(_)), "clean override should not hit NotRead: {n:?}");
+        }
+        other => panic!("expected Profiles LayerAbsent on clean override, got {other:?}"),
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
