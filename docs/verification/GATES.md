@@ -204,6 +204,22 @@ future Off implementations of all 19 remaining unread/partial/unported Link 14 n
 awaiting implementation) and approved Hub rulings L14-R1..L14-R3 (Option A) (including `Actor.SetLocation` in
 `ResurrectAtLocation`). No code changed, so no measured number moved. UNVERIFIED in game. Decision `2026-12-05-11`.
 
+**ANALYST-TARGETABLE-RESOLVER-GAPS (2026-12-05, pc-hummer, docs only, on docs/native-targetable-resolver-gaps from main
+36afe7232):** AI-assisted (Antigravity). `NATIVE_TARGETABLE_RESOLVER_GAPS.md` supplies complete clean-room censuses and
+rules closing all 10 remaining `NotRead` stops in `crates/ow-attr/src/value_resolvers/targetable.rs`: (1) across all 37
+cooked `Engine.ITargetable` classes (`Pawn`, `WillowInteractiveObject`, `WillowProjectile`), all 13 interactive object
+classes, all 3 projectile classes, and 12 of 21 `Pawn` classes (including `WillowWeaponPawn`) unconditionally return
+`false`, while both `WillowAIPawn` (3 classes) and `WillowVehicle` (6 classes) share one native body reading
+`Pawn.BalanceDefinitionState.BalanceDefinition` and calling `DoesSpawnChampion()` (returning `false` when absent);
+(2) across all 9 cooked `Engine.BaseBalanceDefinition` classes, both `AIPawnBalanceDefinition` and
+`VehicleBalanceDefinition` return their scalar boolean `Champion`, `InteractiveObjectBalanceDefinition` silently
+returns `false`, and the other 6 classes share the base body logging a pure-virtual warning and returning `false`;
+(3) all three `TargetableAttributeValueResolver` write virtual slots (`AddModifier`, `RemoveModifier`, `SetBaseValue`)
+share one unconditional `return false` no-op stub (`Targetable::storage` returns no storage in Off); and (4) unloaded
+handle, incomplete/capped class-table walk, and out-of-scope `ParityMode::Reference` stand-in refusals are reclassified
+from `NotRead` to `NotPorted`. Zero code changed, so no measured number moved. UNVERIFIED in game. Decision
+`2026-12-05-61`.
+
 **ANALYST-ADD-HIT-LOCATION (2026-12-05, pc-hummer, docs only, on docs/native-add-hit-location from main ef0b55b3):**
 AI-assisted (Antigravity). NATIVE_ADD_HIT_LOCATION.md supplies clean-room evidence for follow-up Off implementations on
 the final tails of Links 3/5 and Link 14: (1) `WillowAIPawn.AddHitLocation(vector)` resolves the root
