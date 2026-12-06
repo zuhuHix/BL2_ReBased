@@ -1040,6 +1040,12 @@ fn implements_healable_read_only(vm: &Vm, actor: ObjRef, ihealable: ClassId) -> 
     }
 }
 
+/// Read-only list of non-`None` targetable actors currently in the VM's [`TargetableList`], in list order.
+pub fn targetables(vm: &Vm) -> Result<Vec<ObjRef>, VmError> {
+    let entries = read_targetable_entries(vm, "TargetableList.targetables")?;
+    Ok(entries.into_iter().flatten().collect())
+}
+
 fn read_targetable_entries(vm: &Vm, what: &str) -> Result<Vec<Option<ObjRef>>, VmError> {
     let Some(service) = vm.service::<TargetableList>() else {
         return Ok(Vec::new());
