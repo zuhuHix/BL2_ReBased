@@ -80,7 +80,7 @@ sites): named and byte-verified all 10 `StatusEffectsComponent` status-effect re
 expiry, state transitions, stack-modifier detach/re-attach, target rebuild, grade + `BonusUpgradeList` formula), and
 confirmed zero lazy package loads across all three overrides; (4) `crates/ow-vm/src/path_name.rs` (3 sites): confirmed
 `Object.PathName(None)` returns `"None"`, decoded `GetPathName` outerless fallback and `:` vs `.` delimiter rule, and
-verified `StaticAllocateObject` rejects `InOuter == None` for non-package classes. No code changed in this branch, so
+verified the engine's object allocator rejects `InOuter == None` for non-package classes. No code changed in this branch, so
 no measured number on `main` moved. UNVERIFIED in game. Decision `2026-12-05-103`.
 
 **HEADLESS-OFF-SLICE-GATE-14-OF-14 (2026-12-05, pc-hummer, Runner R JOB 152, on main 1e0281e / PR #996):** AI-assisted
