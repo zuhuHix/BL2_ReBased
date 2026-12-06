@@ -15,7 +15,7 @@ use ow_object::ids::ObjRef;
 use ow_object::value::Value;
 
 use ow_defs::store::DefError;
-use ow_object::reflect::ReflectError;
+use ow_object::reflect::{DeclaredReadOnly, ReflectError};
 use ow_package::store::StoreError;
 
 use super::{RECORD, ensure_loaded, is_a, native_stand_in, not_declared};
@@ -67,16 +67,6 @@ fn equipment_location(cx: &mut EvalCx<'_>, resolver: ObjRef) -> Result<u8, AttrE
 /// store with packages but no `IBodyPawn` class has no implementer. Any other lookup failure (a table entry naming a
 /// non-class export, a package that fails to load) is its typed error, not this `NotYet`.
 fn declares_body_pawn(cx: &mut EvalCx<'_>, source: ObjRef) -> Result<bool, AttrError> {
-    if crate::eval::load_free_unit().is_some() {
-        let parts = cx.world.parts();
-        return super::implements_interface_read_only(
-            parts.space,
-            parts.defs.as_deref(),
-            source,
-            BODY_PAWN_INTERFACE,
-            WHO,
-        );
-    }
     let unknown = |why: String| -> AttrError {
         NotYet::not_read(
             format!("{WHO}: whether the source class implements IBodyPawn ({why})"),
@@ -91,6 +81,37 @@ fn declares_body_pawn(cx: &mut EvalCx<'_>, source: ObjRef) -> Result<bool, AttrE
     let Some(defs) = parts.defs else {
         return Err(unknown("this world has no definition store".into()));
     };
+    if let Some(unit) = crate::eval::load_free_unit() {
+        let code = defs.code();
+        let Some(key) = code.key_of(class) else {
+            return Err(unknown(format!("the class {class_path} has no package export behind it")));
+        };
+        let Some(iface) = space.classes.by_path(BODY_PAWN_INTERFACE).and_then(|c| code.key_of(c)) else {
+            return Err(NotYet::not_read(
+                format!("{unit}: interface class {BODY_PAWN_INTERFACE} is not loaded (a load is a write)"),
+                RECORD,
+            )
+            .into());
+        };
+        return match code.implements_declared_read_only(key, iface).map_err(DefError::from)? {
+            DeclaredReadOnly::Yes => Ok(true),
+            DeclaredReadOnly::No => match native_stand_in(space, class) {
+                Some(path) => Err(unknown(format!("the ancestry runs through the engine-native stand-in {path}"))),
+                None => Ok(false),
+            },
+            DeclaredReadOnly::Unreadable(_) => {
+                Err(unknown(format!("the interface tables on the ancestry of {class_path} cannot be read")))
+            }
+            DeclaredReadOnly::Unresolved(at) => Err(NotYet::not_read(
+                format!(
+                    "{unit}: the interface table of {} has an unresolved entry (resolving it is a load), asked for {BODY_PAWN_INTERFACE}",
+                    code.class(at).path
+                ),
+                RECORD_INVENTORY_CONTEXT,
+            )
+            .into()),
+        };
+    }
     let (code, store) = defs.code_mut();
     let Some(key) = code.key_of(class) else {
         return Err(unknown(format!("the class {class_path} has no package export behind it")));

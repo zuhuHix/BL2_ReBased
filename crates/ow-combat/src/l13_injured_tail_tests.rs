@@ -965,7 +965,10 @@ fn set_instance_data_owner_visibility_and_owner_no_see_rules() {
     let pair_scene = vec![make_idata_entry(&vm, pawn, 5, Some(c_ok)), make_idata_entry(&vm, pawn, 5, Some(c1))];
     set_idata(&mut vm, pawn, pair_scene);
     let w_atom = vm.space.heap.committed_writes();
-    expect_not_yet(vm.call(f_vis, Some(pawn), vec![Value::Bool(false)]).unwrap_err(), Missing::NotRead);
+    expect_not_yet(
+        vm.call(f_vis, Some(pawn), vec![Value::Bool(false)]).unwrap_err(),
+        Missing::LayerAbsent(ow_world::world::component_setters::SCENE_RENDER_LAYER),
+    );
     assert_eq!(vm.space.heap.committed_writes(), w_atom, "late REATTACH_SCENE refusal must write zero");
     assert_eq!(get_prop(&vm, c_ok, "bOwnerNoSee"), Value::Bool(false));
 
@@ -994,13 +997,19 @@ fn set_instance_data_owner_visibility_and_owner_no_see_rules() {
     // Enable HeadlessPresentation:
     enable_headless_presentation(&mut vm).unwrap();
 
-    // Unloaded owner: STILL NotRead even with HeadlessPresentation ON!
+    // Unloaded owner: STILL LayerAbsent(DEFS_LAYER) even with HeadlessPresentation ON!
     let c_cold_owner = vm.instantiate(prim_cls, "CColdOwner").unwrap();
     set_prop(&mut vm, c_cold_owner, "Owner", Value::Object(Some(cold_owner)));
-    expect_not_yet(vm.call(f_no_see, Some(c_cold_owner), vec![Value::Bool(true)]).unwrap_err(), Missing::NotRead);
+    expect_not_yet(
+        vm.call(f_no_see, Some(c_cold_owner), vec![Value::Bool(true)]).unwrap_err(),
+        Missing::LayerAbsent(ow_world::world::component_setters::DEFS_LAYER),
+    );
 
-    // Ownerless non-zero Scene: STILL NotRead even with HeadlessPresentation ON!
-    expect_not_yet(vm.call(f_no_see, Some(c1), vec![Value::Bool(true)]).unwrap_err(), Missing::NotRead);
+    // Ownerless non-zero Scene: STILL LayerAbsent(SCENE_RENDER_LAYER) even with HeadlessPresentation ON!
+    expect_not_yet(
+        vm.call(f_no_see, Some(c1), vec![Value::Bool(true)]).unwrap_err(),
+        Missing::LayerAbsent(ow_world::world::component_setters::SCENE_RENDER_LAYER),
+    );
 
     // Active static owner WITH HeadlessPresentation ON -> commits both c_ok and c_owned + logs harness input!
     let log_before = vm.log.len();
@@ -1774,7 +1783,10 @@ fn cross_crate_wired_natives_and_pack_coordination() {
     let tpl = vm.instantiate(psys_cls, "Tpl").unwrap();
     let f_set_tpl = vm.find_function(SET_TEMPLATE_PATH).unwrap();
     let f_act = vm.find_function(ACTIVATE_SYSTEM_PATH).unwrap();
-    expect_not_yet(vm.call(f_set_tpl, Some(psc), vec![Value::Object(Some(tpl))]).unwrap_err(), Missing::NotRead);
+    expect_not_yet(
+        vm.call(f_set_tpl, Some(psc), vec![Value::Object(Some(tpl))]).unwrap_err(),
+        Missing::LayerAbsent(ow_inventory::attach_mesh::particle_activation::HARNESS_LAYER),
+    );
     add_particle_engine_flags(&mut vm, ParticleEngineFlags::SLICE).unwrap();
     vm.add_service(TestWorldInfo(wi)).unwrap();
     vm.add_service(WorldTimeQuery(test_world_time)).unwrap();
@@ -2014,11 +2026,11 @@ fn hub_ruling_l14_r4_headless_particle_set_template_and_activate_system() {
     // 1. HeadlessPresentation OFF + no ParticleEngineFlags -> delegates to run_set_template / run_activate_system.
     expect_not_yet(
         vm.call(f_set_tpl, Some(psc), vec![Value::Object(Some(resident_tpl))]).unwrap_err(),
-        Missing::NotRead,
+        Missing::LayerAbsent(ow_inventory::attach_mesh::particle_activation::HARNESS_LAYER),
     );
     expect_not_yet(
         vm.call(f_act, Some(psc), vec![Value::Bool(true)]).unwrap_err(),
-        Missing::NotRead,
+        Missing::LayerAbsent(ow_inventory::attach_mesh::particle_activation::HARNESS_LAYER),
     );
 
     // 2. Enable HeadlessPresentation (still no ParticleEngineFlags) -> L14-R4 stand-in active!
@@ -2119,7 +2131,10 @@ fn hub_ruling_l14_r4_headless_particle_set_template_and_activate_system() {
             Some(psc),
             vec![ow_vm::api::Arg::new(Value::Object(Some(cold_tpl)), false, true)],
         );
-        expect_not_yet(psc_set_template_native(&mut call).unwrap_err(), Missing::NotRead);
+        expect_not_yet(
+            psc_set_template_native(&mut call).unwrap_err(),
+            Missing::LayerAbsent(ow_world::world::component_setters::DEFS_LAYER),
+        );
     }
     {
         let mut call = ow_vm::api::NativeCall::new(
@@ -2128,7 +2143,10 @@ fn hub_ruling_l14_r4_headless_particle_set_template_and_activate_system() {
             Some(psc),
             vec![ow_vm::api::Arg::new(Value::Bool(true), false, true)],
         );
-        expect_not_yet(psc_activate_system_native(&mut call).unwrap_err(), Missing::NotRead);
+        expect_not_yet(
+            psc_activate_system_native(&mut call).unwrap_err(),
+            Missing::LayerAbsent(ow_world::world::component_setters::DEFS_LAYER),
+        );
     }
     assert_eq!(vm.log.len(), logs_ref, "Reference mode switch must not log R4 headless lines");
     assert_eq!(vm.space.heap.committed_writes(), writes_ref, "Reference mode switch must not commit R4 writes");

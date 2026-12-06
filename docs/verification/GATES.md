@@ -223,6 +223,17 @@ future Off implementations of all 19 remaining unread/partial/unported Link 14 n
 awaiting implementation) and approved Hub rulings L14-R1..L14-R3 (Option A) (including `Actor.SetLocation` in
 `ResurrectAtLocation`). No code changed, so no measured number moved. UNVERIFIED in game. Decision `2026-12-05-11`.
 
+**ANALYST-L3-DEATH-TAIL-NATIVES (2026-12-04, pc-hummer, docs only, on docs/native-l3-death-tail-natives from main
+8bda5b94, rebased onto ef0b55b3):** AI-assisted (Antigravity / Gemini 4 Neon). NATIVE_L3_DEATH_TAIL.md supplies evidence
+for future implementation of all five remaining unread L3/L5 death-chain natives: (1) `WillowPawn.IsCharmed()`
+(non-virtual, `CharmedParent != None`, exact Runner R stop); (2) `Pawn.IsChampion()` (direct dispatch to
+`ITargetable.IsChampion()`); (3) `WillowPawn.PlayTechDeath` (gates on `MyDeathDef`, `bGibbed`, `ForceTechDeathIndex` /
+`GetTechDeathIndexForDamageType`, and censorship/`bCensorGibs`; normal kills return `false`); (4)
+`WillowMind.ActivateEventRule` (`MyRuleEngine` + `AIComponent` bound `AI`/`AIDef` gates; exact no-op returning `false`
+when absent); and (5) `WillowAIPawn.CheckInjured` (initial `IsDead()` early exit for post-death calls, plus live
+`BodyClass` `bInjuredUseParent`/`bCanBeInjured`/`InjuredHealthPct` path). No code changed, so no measured number moved.
+UNVERIFIED in game. Decision 2026-12-04-21.
+
 **ANALYST-COMPONENT-ATTACH-AND-HIT-REGION-CAP-GAPS (2026-12-05, pc-hummer, docs only, on
 docs/native-component-attach-and-hit-region-cap-gaps from main 36afe723):** AI-assisted (Antigravity).
 `NATIVE_COMPONENT_ATTACH_AND_HIT_REGION_CAP_GAPS.md` closes six explicit `NotRead` sites per module (12 explicit sites
@@ -411,6 +422,22 @@ to `AllSkillsOfType` and `HasTrainedASkillOfType`); and (3) remaining L3/L5 deat
 `GearboxEngineGlobals`/`WillowGlobals.NotifyActorDied`, `SeqAct_Latent.AbortFor`, `Actor.SetNetUpdateTime`, and
 `WillowPlayerController.GetWillowPlayerPawn`), plus a full audit of the L5 `DropLootOnDeath` -> `WillowPickup` chain.
 No code changed, so no measured number moved. UNVERIFIED in game. Decision `2026-12-05-13`.
+
+**ANALYST-INVENTORY-EQUIP-AND-ANIM-TREE (2026-12-04, pc-hummer, docs only, on
+docs/native-inventory-equip-and-anim-tree from main 0c70b77e, rebased onto ef0b55b3):** AI-assisted (Antigravity /
+Gemini 4 Neon). NATIVE_INVENTORY_EQUIP_AND_ANIM_TREE.md supplies clean-room evidence and contracts for the remaining
+unread native rules behind `NotRead` guards in `crates/ow-inventory/`: (1) `InventoryActors` / `ItemActors`
+(`BaseClass == None` resolves `Engine.Inventory` for both; 100-examined vs 100-skipped caps; no `bDeleteMe` check; FIFO
+vs LIFO `AddInventory`); (2) `InitializeAttributeSlots` / `InitializeAttributeSlotsForNameParts` across all 15
+`WillowInventory` classes (`(item, None)` eval context after silent `TempStatModifier` update, unpacked/duplicate slot
+write and last-slot name-part seeding, 3-tier transient runtime `SkillDefinition` factory, unguarded null
+definition and 32-bit wrap/indefinite); (3) `RecomputeNormalizedDamageValues` (unguarded null `WeaponTypeDefinition`,
+zero notifications, single-accum / double-final stack combine); (4) `CacheWeaponCard` (`VISIT` retired, `REMAP_CONTEXT`
+corrected to `WorldInfo.GRI`, single-precision modes 0-3 rounding and `1e-8f` cutoff, NaN left-cursor skip and filter
+pass); and (5) `SkeletalMeshComponent.SetAnimTreeTemplate` (`AnimNodeSequence.StopCameraAnim`, pooled `AnimNodeSlot`
+registry passes 1-2, no-op `GetAnimTree` hook, `bForceNonThreadedSkelUpdate` clear, `AnimTreePool`/duplication,
+`InitAnimTree(true)` + `Owner.PostInitAnimTree` + `Owner.AnimTreeUpdated`). Records approved Hub rulings R1-R3. No code
+changed, so no measured number moved. UNVERIFIED in game. Decision 2026-12-04-42.
 
 **ANALYST-GUN-SHOTS-AND-DIALOG-GROUP (2026-12-04, pc-hummer, docs only, on docs/native-gun-shots-and-dialog-group from
 main 8bda5b94, rebased onto ef0b55b3):** AI-assisted (Antigravity / Gemini 4 Neon). NATIVE_GUN_SHOTS_AND_DIALOG_GROUP.md

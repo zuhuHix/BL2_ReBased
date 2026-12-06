@@ -687,7 +687,7 @@ fn the_two_natives() {
     let slots = x.vm.space.heap.get(c).unwrap().slots.clone();
     assert_eq!(
         refusal(x.call(c, FORCE)),
-        (Missing::NotRead, FORCE_ATTACHED.to_string())
+        (Missing::LayerAbsent(BONE_RENDER_LAYER), FORCE_ATTACHED.to_string())
     );
     let e = script(x.call(c, UPDATE));
     assert!(e.contains("declares no NodeInitTag"), "{e}");
@@ -703,7 +703,7 @@ fn the_two_natives() {
         "{e}"
     );
     let lazy = x.lazy();
-    assert_eq!(refusal(x.call(lazy, FORCE)).0, Missing::NotRead, "{FORCE}");
+    assert_eq!(refusal(x.call(lazy, FORCE)).0, Missing::LayerAbsent(DEFS_LAYER), "{FORCE}");
     assert_eq!(refusal(x.call(lazy, UPDATE)).0, Missing::NotPorted, "{UPDATE}");
     assert!(x.vm.defs.is_unloaded(&x.vm.space, lazy));
 }
