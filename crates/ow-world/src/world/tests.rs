@@ -4751,23 +4751,23 @@ mod link6 {
             set_field(&mut x.w.vm.space, wi, "ControllerList", Value::Object(Some(c1))).unwrap();
             set_field(&mut x.w.vm.space, c1, "NextController", Value::Object(Some(c2))).unwrap();
             set_field(&mut x.w.vm.space, c2, "NextController", Value::Object(None)).unwrap();
-            // The guard: quiet on the same chain, the CHANGED NotRead (prefixed) once a body unlinks an entry.
+            // The guard: quiet on the same chain, the CHANGED NotPorted (prefixed) once a body unlinks an entry.
             let g = guard(&mut x);
             g(&x.w.vm).unwrap();
             set_field(&mut x.w.vm.space, c1, "NextController", Value::Object(None)).unwrap();
             match g(&x.w.vm) {
                 Err(VmError::NotYet(n)) => {
-                    assert_eq!(n.missing, Missing::NotRead);
+                    assert_eq!(n.missing, Missing::NotPorted);
                     assert!(n.what.contains(CHANGED) && n.what.starts_with("stopped after partial writes"), "{n}");
                 }
                 other => panic!("{other:?}"),
             }
-            // An unloaded controller in the list: NotRead.
+            // An unloaded controller in the list: NotPorted.
             let class = x.class("Controller");
             let lazy = x.w.vm.space.alloc_stand_in(class, "Lazy", ow_object::heap::Origin::Default { class }).unwrap();
             set_field(&mut x.w.vm.space, c1, "NextController", Value::Object(Some(lazy))).unwrap();
             match iterate(&mut x, None) {
-                Err(VmError::NotYet(n)) => assert_eq!((n.missing, n.what.as_ref()), (Missing::NotRead, NOT_LOADED)),
+                Err(VmError::NotYet(n)) => assert_eq!((n.missing, n.what.as_ref()), (Missing::NotPorted, NOT_LOADED)),
                 other => panic!("{other:?}"),
             }
             // An entry whose class declares no NextController: a script error.
