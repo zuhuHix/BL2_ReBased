@@ -223,6 +223,26 @@ future Off implementations of all 19 remaining unread/partial/unported Link 14 n
 awaiting implementation) and approved Hub rulings L14-R1..L14-R3 (Option A) (including `Actor.SetLocation` in
 `ResurrectAtLocation`). No code changed, so no measured number moved. UNVERIFIED in game. Decision `2026-12-05-11`.
 
+**ANALYST-NAV-POINTS-AND-WEAPON-MATERIAL-GAPS (2026-12-05, pc-hummer, docs only, on
+docs/native-nav-points-and-weapon-material-gaps from main 36afe7232, merged with main 06c4f866):** AI-assisted (Antigravity).
+`NATIVE_NAV_POINTS_AND_WEAPON_MATERIAL_GAPS.md` closes all 15 remaining `NotRead` stops across
+`crates/ow-world/src/world/nav_points.rs` (7 sites) and `crates/ow-inventory/src/equip/weapon_material.rs` (8 sites;
+zero `NotRead`s remain in either file; `ParityMode::Reference` remains unbound for both): (1)
+`WorldInfo.AllNavigationPoints` yields every entry in `WorldInfo.NavigationPointList` when `BaseClass == None`
+(`NONE_BASE`), walks only `NavigationPointList` -> `nextNavigationPoint` without consulting `Level.Actors` or deletion
+flags (`DELETED`, live `UNPLACED`, and `UNREACHED` checks removed; matching `NATIVE_MAP_LOAD.md` section 5.1 where
+placed points such as `WillowAIMoveNode` legitimately sit outside the saved chain), and turns cyclic, dangling, or
+non-`NavigationPoint` entries into `VmError::Script` (unloaded/short entries -> `NotPorted`); (2)
+`WillowWeapon.BuildWeaponMaterial` reclassifies lazy residency and class/CDO readiness guards (`NOT_LOADED`,
+`class_not_ready`) to `NotPorted`, returns `None` write-free when `Weapon == None` (`NO_WEAPON`, via the non-`Package`
+null-outer allocation refusal) or when `MaterialClass` is abstract (`Engine.MaterialInstance`, via the non-editor
+abstract-class allocation refusal), rejects `MaterialClass == None` (`NO_CLASS`) and non-`MaterialInstance` classes as `VmError::Script`,
+implements `FallbackMeshComp.GetMaterial(0)` across all concrete `SkeletalMeshComponent` subclasses (`MESH_MATERIAL`),
+and folds all 9 non-name parts' `MaterialVectorParameterValues` onto `VectorParameterValues` for both
+`MaterialInstanceConstant` and `MaterialInstanceTimeVarying` (and base `MaterialInstance` no-op, retiring
+`outside_family` and `VECTOR_SETTER`). No code changed, so no measured number moved. UNVERIFIED in game. Decision
+`2026-12-05-70`.
+
 **ANALYST-TREE-TICKS-AND-AIM-OFFSET-GAPS (2026-12-05, pc-hummer, docs only, on
 docs/native-tree-ticks-and-aim-offset-gaps from main 36afe723):** AI-assisted (Antigravity).
 NATIVE_TREE_TICKS_AND_AIM_OFFSET_GAPS.md closes the **15** listed `NotRead` stops across
@@ -370,6 +390,20 @@ to `AllSkillsOfType` and `HasTrainedASkillOfType`); and (3) remaining L3/L5 deat
 `WillowPlayerController.GetWillowPlayerPawn`), plus a full audit of the L5 `DropLootOnDeath` -> `WillowPickup` chain.
 No code changed, so no measured number moved. UNVERIFIED in game. Decision `2026-12-05-13`.
 
+**ANALYST-GUN-SHOTS-AND-DIALOG-GROUP (2026-12-04, pc-hummer, docs only, on docs/native-gun-shots-and-dialog-group from
+main 8bda5b94, rebased onto ef0b55b3):** AI-assisted (Antigravity / Gemini 4 Neon). NATIVE_GUN_SHOTS_AND_DIALOG_GROUP.md
+supplies evidence for future implementation of (1) multi-pellet weapon shots (`SharedFireAmmunition` spends `ShotCost`
+once per pull; `AddProj` uses `Pawn.IsPlayerPawn()` to pick `GetMultiProjectileDamage()`, which splits only
+`MT_PreAdd`/`MT_PostAdd` bonus damage by `ProjectilesPerShot` while leaving scaled base damage unsplit; AI,
+single-pellet, and `HitScan` keep full `InstantHitDamage`); (2) no-firing-mode reconciliation (`InstantFire` returns
+immediately when None), `GetFiringModeDefinition` priority (barrel, elemental, type), and
+`GetDamageTypeDefinitionForFiringMode` pure override; (3) `ImpactResponses` (`WillowGame.IDamageSurface`,
+`bDisableRegularBulletDamage`) and `RunBehaviorsForImpact` (`BehaviorParameters.Parameters` `"ImpactData"` +
+`WillowGame.Behavior_Explode` override note, gameplay-capable); and (4) `WillowDialogManager.TriggerGroupEvent`
+(inherits `GearboxDialogManager` unchanged; records approved Hub ruling extending `2026-12-04-05`, Off only, for void
+`TriggerTemplateEvent` / `StaticTriggerTemplateEvent` chatter while keeping general `TriggerGroupEvent` strict). No code
+changed, so no measured number moved. UNVERIFIED in game. Decision 2026-12-04-23.
+
 **ANALYST-ACTOR-DESTROY-ENGINE-NOTIFICATION (2026-12-05, pc-hummer, docs only, on
 docs/native-actor-destroy-engine-notification from main 0e7f48d1):** AI-assisted (Antigravity / Gemini 4 Neon).
 NATIVE_ACTOR_DESTROY_ENGINE_NOTIFICATION.md (with updates to NATIVE_ACTOR_DESTROY_CONTROLLER.md) resolves the analyst
@@ -401,6 +435,24 @@ reached native groups (`WillowPlayerController.SetupPostProcessOverlay`, `Update
 `SetBehindView` component setters, while R2 `WillowPlayerStats.IncrementIntStat` stays strict `NotRead` on non-None
 `PlayerStats` under either setting). No code changed, so no measured number moved. UNVERIFIED in game. Decision
 `2026-12-05-06`.
+
+**ANALYST-ITEM-POOL-ROLL-GAPS (2026-12-04, pc-hummer, docs only, on docs/native-item-pool-roll-gaps from main
+5ecc6d82, rebased onto ef0b55b3e, merged with main 7292d79c):** AI-assisted (Antigravity).
+NATIVE_ITEM_POOL_ROLL_GAPS.md supplies evidence for future `ParityMode::Off` implementation of all seven remaining
+`NotRead` loot-pool roll gaps in `crates/ow-items/src/pools.rs` (and maps how they relate to `ow-combat/src/loot.rs` and
+`ow-inventory/src/spawn.rs`): (1) `KeyedItemPoolDefinition` runtime build via `WillowGlobals` (`PlayerClassIdentifiers`
++ `LegacyPlayerClassIdentifiers` `CharacterCustomizations` keyed by `Key`, empty fallback on unmatched keys); (2) class
+mod pool runtime fill triggers (`WillowGlobals` init/teardown guarded by `bClassDropsInitialized`, loaded-object scan of
+all installed Vault Hunter classes including DLC `*_SF.upk` Mechromancer/Psycho, and DLC mount/unmount refresh); (3)
+`GetUncommonChestItemPoolWeightMultiplier` rules and cooked `BalanceMod_PT3` values (`1.0` PT1, `0.45` PT2,
+`0.18`/`0.075`/`0.0375` PT3, unpopulated slot `3` on stock data, `1e-8` clamp); (4) `GetAmmoDropsPerPlayerMultiplier`
+bounds (no clamp/wrap, unpopulated slot `3` on stock data, `3.0` from level 50 in PT3, no `1e-8` clamp); (5)
+`WillowPawn.AddPoolItems` readied roll (`FRand()` drawn before `PoolProbability` evaluation, firing iff `chance > 0.0`
+and `r <= chance`, no ammo multiplier); (6) single-precision reciprocal-multiply draw (`total * (float(rand) * (1.0 /
+32767.0))`) and miss handling (returns `false`, skips spawn for that iteration, sets overall return `false`, no retry or
+last-entry fallback); and (7) cooked class and `Core.ScriptStruct` defaults (`ItemPoolInfo.PoolProbability = 0.0`,
+`BalancedInventoryData.Probability = 1.0`, `bDropOnDeath = true`, `Default__ItemPoolDefinition.Quantity = 1.0`). No Hub
+rulings required; no code changed, so no measured number moved. UNVERIFIED in game. Decision 2026-12-04-49.
 
 **ANALYST-SHIELD-PENETRATION-AND-SETLOCATION (2026-12-04, pc-hummer, docs only, on
 docs/native-shield-penetration-and-setlocation from main fe092ee4, rebased onto ef0b55b3):** AI-assisted (Antigravity /
