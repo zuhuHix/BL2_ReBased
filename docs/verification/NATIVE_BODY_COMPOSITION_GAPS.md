@@ -18,9 +18,9 @@ AI-assisted (Antigravity). Lane `ANALYST-BODY-COMPOSITION-GAPS`, analyst only (d
   `GearboxFramework.upk`, and `WillowGame.upk` (`tools/ghidra/class_layout.py` and cooked enum/export inspection), and
   read-only UnrealScript inspection across all nine code packages (`research/script_disasm.py`). All raw analysis files
   stay under ignored `local/analysis/bodycomp_gaps/`.
-- **Clean room.** Docs only; zero production code edits. Own-words behavioral descriptions only: no decompiler output,
-  pseudocode, addresses, offsets, storage widths, alignment, vtable indices, listing structure, or pasted script bodies
-  appear here.
+- **Clean room.** Docs only; zero production code edits. Own-words behavioral descriptions only: no raw listings,
+  pseudocode, addresses, offsets, storage widths, alignment, dispatch-table indices, listing structure, or pasted script
+  bodies appear here.
 - **Verification status.** No real-game session was run. **Every rule in this note is UNVERIFIED in the running game.**
   Any field identified by layout fit rather than named registration is additionally noted as `UNVERIFIED (fitted)`.
 
@@ -96,22 +96,25 @@ Refers to `crates/ow-world/src/world/body_composition.rs` (`socket_plan`, `SOCKE
 
 ### 2.1 `SOCKET_DETACH` — `Engine.ActorComponent.DetachFromAny` before socket attach
 
-- **Read behavior (`Engine.SkeletalMeshComponent.AttachComponent`, calling `Engine.ActorComponent.DetachFromAny`):**
-  - Before checking `ParentAnimComponent` or modifying `Attachments`, `Engine.SkeletalMeshComponent.AttachComponent` calls
-    `Component.DetachFromAny()`:
-    1. If `Component.bAttached` is `false`: exact no-op.
-    2. If `Component.bAttached` is `true` and `Component.Owner == None`: invokes the component's virtual scene
-       `Detach(false)` and clears `Component.Scene = None` and `Component.Owner = None`.
-    3. If `Component.bAttached` is `true` and `Component.Owner != None`:
-       - Calls `Owner.DetachComponent(Component)`: removes every copy of `Component` from `Owner.Components`; when at
-         least one copy was removed, sends a render/streaming detach notice for `PrimitiveComponent`, runs virtual
-         `Detach(false)` if `bAttached`, and clears `Owner = None` and `Scene = None`.
-       - If `Component.bAttached` is still `true` after `Owner.DetachComponent` (meaning `Component` was attached inside
-         a skeletal attachment tree under `Owner` rather than directly in `Owner.Components`), scans `Owner.Components`
-         for `SkeletalMeshComponent` instances and recursively searches their `Attachments` trees via
-         `Engine.SkeletalMeshComponent.DetachComponent`: removes the matching `Attachments` entry, sends the streaming notice,
-         runs virtual `Detach(false)` and clears `Owner`/`Scene`, and clears `Component.AttachedToSkelComponent = None`
-         if `Component` is a `SkeletalMeshComponent`, stopping at the first match that cleared `bAttached`.
+- **Inputs:** target `Component` (`bAttached`, `Owner`, `Scene`, `AttachedToSkelComponent`) and `Owner.Components`
+  (including nested `SkeletalMeshComponent.Attachments` trees).
+- **Observable results:**
+  - When `Component.bAttached` is `false`: exact no-op.
+  - When `Component.bAttached` is `true` and `Component.Owner == None`: invokes virtual scene `Detach(false)` and clears
+    `Component.Scene = None` and `Component.Owner = None`.
+  - When `Component.bAttached` is `true` and `Component.Owner != None`:
+    - First runs `Owner.DetachComponent(Component)`: removes every occurrence of `Component` from `Owner.Components`; if
+      at least one was removed, emits a render/streaming detach notice for `PrimitiveComponent`, invokes virtual scene
+      `Detach(false)` if `bAttached`, and clears `Owner = None` and `Scene = None`.
+    - If `Component.bAttached` remains `true` afterwards (attached inside a skeletal attachment tree rather than directly
+      in `Owner.Components`), scans `Owner.Components` for `SkeletalMeshComponent` instances and searches their
+      `Attachments` trees recursively via `SkeletalMeshComponent.DetachComponent`: removes the matching `Attachments`
+      entry, emits the streaming notice, invokes virtual scene `Detach(false)`, clears `Owner`/`Scene`, and clears
+      `Component.AttachedToSkelComponent = None` if `Component` is a `SkeletalMeshComponent`, stopping at the first match
+      that clears `bAttached`.
+- **Side effects and observable ordering constraints:** `Component.DetachFromAny()` runs at the start of
+  `Engine.SkeletalMeshComponent.AttachComponent`, **before** the `ParentAnimComponent` check (§2.2) and before modifying
+  `Attachments`.
 - **`ParityMode::Off` contract:**
   - Retire `SOCKET_DETACH` as `NotRead`.
   - **Pure reflected state:** when `Component.bAttached` is `false`, exact no-op (already handled).
@@ -162,23 +165,24 @@ Refers to `crates/ow-world/src/world/body_composition.rs` (`socket_plan`, `SOCKE
 
 ### 2.4 `ACTOR_SOCKETS` — `Engine.Actor.WorldBodyAttachComponent` with non-`None` `MeshSocketName`
 
-- **Read behavior (`Engine.Actor.WorldBodyAttachComponent` and `Engine.Actor.FindSocket`):**
-  1. **Cycle guard:** tracks active `(Actor, SocketName)` calls on an internal stack and returns `false` if the same
-     `(Actor, SocketName)` pair is already active.
-  2. If `Component == None`, returns `false`.
-  3. When `SocketName != None`:
-     - Walks `Actor.Components` in order for the first non-`None` component that is an **`Engine.SocketComponent`** (or
-       subclass) whose `SocketName` (`NameProperty` on `Engine.SocketComponent`) equals the requested `SocketName`.
-     - **If found:** reads the `SocketComponent`'s local `Translation` and `Rotation` relative to the actor (adding and
-       subtracting `Actor.Location` / `Actor.Rotation`, leaving the socket component's local `Translation` and
-       `Rotation` as the effective offsets in place of the passed zero offsets), adds those offsets to
-       `Component.Translation` and `Component.Rotation` when `Component` is a `PrimitiveComponent`, attaches `Component`
-       to the actor (`Owner = Actor`, appended to `Actor.Components` if not present), and returns **`true`**.
-     - **If not found:** calls `Actor.GetWorldBodyAttachmentBase()` (`IWorldBody` virtual; on `Pawn` subclasses this
-       returns `Pawn.Mesh` as an `IWorldBody`; on plain `Actor` it returns `None` or the actor itself). If that base is
-       non-`None` and distinct from `Actor`, delegates `Base.WorldBodyAttachComponent(Component, LocationOffset,
-       RotationOffset, SocketName)` and returns its result; otherwise returns **`false`** (triggering
-       `InitializeBodyComposition`'s owner retry with `SocketName = None` and zero offsets).
+- **Inputs:** receiver `Actor` (`Components`, `Location`, `Rotation`, `GetWorldBodyAttachmentBase()`), `Component`,
+  `LocationOffset`, `RotationOffset`, and non-`None` `SocketName`.
+- **Observable results:**
+  - **Guard / cycle exits:** returns `false` with no writes if `Component == None` or if `(Actor, SocketName)` is already
+    active on the re-entrancy stack.
+  - **Matching `Engine.SocketComponent` found in `Actor.Components` (first non-`None` `SocketComponent` or subclass
+    whose `SocketName` matches):** uses the `SocketComponent`'s local `Translation` and `Rotation` relative to `Actor`
+    as the effective offsets (replacing the passed zero offsets), adds those offsets to `Component.Translation` and
+    `Component.Rotation` when `Component` is a `PrimitiveComponent`, attaches `Component` to `Actor` (`Owner = Actor`,
+    appended to `Actor.Components` if absent), and returns **`true`**.
+  - **No matching `SocketComponent`:** queries `Actor.GetWorldBodyAttachmentBase()` (`Pawn.Mesh` on `Pawn` subclasses;
+    `None` or `Actor` itself on plain `Actor`). If that base is non-`None` and distinct from `Actor`, delegates
+    `Base.WorldBodyAttachComponent(Component, LocationOffset, RotationOffset, SocketName)` and returns its result;
+    otherwise returns **`false`** (triggering `InitializeBodyComposition`'s owner retry with `SocketName = None` and zero
+    offsets).
+- **Side effects and observable ordering constraints:** `Actor.Components` is searched in ascending index order for a
+  `SocketComponent` before consulting `GetWorldBodyAttachmentBase()`, and the cycle guard protects against recursive
+  `(Actor, SocketName)` delegation.
 - **`ParityMode::Off` contract (pure reflected state):**
   - Retire `ACTOR_SOCKETS` (`NotRead`).
   - In preflight for `Parent::Owner` with `MeshSocketName != None`:
@@ -228,29 +232,27 @@ Refers to `crates/ow-world/src/world/body_composition.rs` (`socket_plan`, `SOCKE
 
 ### 3.1 `REBUILD` — non-empty `InstanceDataState.Data` on entry
 
-- **Read behavior (`Engine.InstanceDataHelper.InitializeBodyComposition` step 2):**
-  1. Copies `InstanceDataState.Data` into a temporary list.
-  2. Iterates the temporary list **in reverse order** (from last index down to 0) and tears down each entry by
-     `Entry.Type`:
-     - **`IDT_ActorComponent (5)`:** reads `ComponentData.Component`. If non-`None`:
-       - If the component is a `ParticleSystemComponent` with `DeleteByOwner == false` and not yet completed:
-         deactivates the emitter and binds `OnSystemFinished` to `InstanceDataHelper.ForceDetachDelegate` so it detaches
-         asynchronously when particles finish.
-       - Otherwise: stops/deactivates the component and calls `Component.DetachFromAny()` (§2.1).
-       - Clears `ComponentData.Component = None` and removes the entry from the temporary list.
-     - **`IDT_Object (4)`:** casts `Entry.Object` to `Engine.SkelControlBase`; if non-`None` with a non-`None` outer,
-       calls `Engine.SkeletalMeshComponent.RemoveSkelControl(ComponentData.MeshSocketName, obj)` to unlink it from
-       `AnimTree.SkelControlLists` and refresh the control map; clears `Object = None` and removes the entry.
-     - **`IDT_Actor (6)`:** casts `Entry.Object` to `Engine.Actor`; if non-`None` and the world is live:
-       - When `DeleteByOwner == true` and the actor is not pending-kill: destroys the actor via world actor destruction
-         (non-net-force, with modification allowed).
-       - When `DeleteByOwner == false`: unbases the actor (`SetBase(None)`) and sets `SetPhysics(PHYS_Falling)`.
-       - Clears `Object = None` and removes the entry.
-     - **`IDT_Switch (9)`, `IDT_CustomHead (11)`, `IDT_CustomSkin (12)`:** removes the entry with no external teardown.
-  3. Empties `InstanceDataState.Data` and reserves capacity (`MaxExpectedComponents`, or `Attachments.len()` when zero).
-  4. Runs the fresh build walk (per-attachment records start fresh with none marked made, so the walk's "already made
-     and removed" teardown helper is not triggered during `InitializeBodyComposition` itself). Note: this rebuild path
-     does **not** unregister hit-region behavior providers or call `PreDestroyBodyComposition` on the old entries.
+- **Inputs:** non-empty `InstanceDataState.Data` on entry to `Engine.InstanceDataHelper.InitializeBodyComposition`
+  (entries with `Type`, `Object`, `ComponentData`, `DeleteByOwner`), `MaxExpectedComponents`, and
+  `BodyComposition.Attachments`.
+- **Observable results by prior entry `Type` (torn down in reverse index order from a snapshot of `Data`):**
+  - **`IDT_ActorComponent (5)` (non-`None` `ComponentData.Component`):** if the component is a `ParticleSystemComponent`
+    with `DeleteByOwner == false` and not yet completed, deactivates the emitter and binds `OnSystemFinished` to
+    `InstanceDataHelper.ForceDetachDelegate` for asynchronous detach; otherwise stops/deactivates the component and calls
+    `Component.DetachFromAny()` (§2.1). Clears `ComponentData.Component = None`.
+  - **`IDT_Object (4)` (`Engine.SkelControlBase` with non-`None` outer):** calls
+    `Engine.SkeletalMeshComponent.RemoveSkelControl(ComponentData.MeshSocketName, obj)` to unlink it from
+    `AnimTree.SkelControlLists` and refresh the control map; clears `Object = None`.
+  - **`IDT_Actor (6)` (non-`None` `Engine.Actor` in a live world):** destroys the actor (non-net-force, modification
+    allowed) when `DeleteByOwner == true` and not pending-kill; otherwise unbases it (`SetBase(None)`) and sets
+    `SetPhysics(PHYS_Falling)`. Clears `Object = None`.
+  - **`IDT_Switch (9)`, `IDT_CustomHead (11)`, `IDT_CustomSkin (12)`:** removed with no external teardown.
+- **Side effects and observable ordering constraints:**
+  - Prior entries are snapshotted and torn down in **reverse index order** (children before parents), then
+    `InstanceDataState.Data` is emptied and reserved (`MaxExpectedComponents` or `Attachments.len()`), and the fresh
+    build walk runs from clean per-attachment records.
+  - This rebuild path does **not** unregister hit-region behavior providers or call `PreDestroyBodyComposition` on the
+    old entries.
 - **`ParityMode::Off` contract:**
   - Retire `REBUILD` (`NotRead`).
   - **Pure reflected state:** for `IDT_Switch`, `IDT_CustomHead`, `IDT_CustomSkin`, and unattached (`bAttached == false`)
@@ -386,23 +388,21 @@ Refers to `crates/ow-world/src/world/body_composition.rs` (`socket_plan`, `SOCKE
 
 ### 3.5 `HIT_REGION` — `ComponentData.HitRegionDefinition != None`
 
-- **Read behavior (per-entry hook in the walk, right before `PostInitBodyComposition`):**
-  1. **Visual gore replay (when the game loop is active and the gore/effects manager is present):** looks up `Owner` in
-     the gore manager; if `Owner` has **no** active gore/damage record (`-1`), returns immediately with zero writes. If
-     `Owner` does have active gore damage records, reapplies particle visibility, decal/material overlays, and viewport
-     material offsets to the newly made component (pure visual presentation).
-  2. **Behavior-provider registration (always runs):**
-     - Requires `ComponentData.HitRegionDefinition != None`, `Owner` implementing `GearboxFramework.IBehaviorConsumer`,
-       a live `BehaviorKernel` singleton, and `ComponentData.HitRegionDefinition` being a
-       `WillowGame.BodyHitRegionDefinition`.
-     - Reads `BodyHitRegionDefinition.BehaviorProviderDefinition` and registers the provider for `Owner`'s
-       behavior-consumer handle in `BehaviorKernel` (`InitializeBehaviorProviderForConsumer`).
-     - **Exact no-op condition:** `BodyHitRegionDefinition.BehaviorProviderDefinition == None`, OR
-       `BehaviorProviderDefinition.BehaviorSequences` is empty, OR `Owner` does not implement `IBehaviorConsumer`, OR no
-       `BehaviorKernel` is active.
-  3. **Hit-region lookup itself:** `InitializeBodyComposition` creates **no** separate hit-region map; later hit-region
-     queries (`HitRegionHelper`) read `ComponentData.HitRegionDefinition` directly from the `InstanceDataState.Data`
-     entry that was already appended in step 4.1!
+- **Inputs:** `Owner` (and whether it implements `GearboxFramework.IBehaviorConsumer`), active gore/effects manager (if
+  present), active `BehaviorKernel` singleton (if present), and `ComponentData.HitRegionDefinition`.
+- **Observable results:**
+  - **Visual gore replay (when game loop and gore manager are active):** no-op with zero writes when `Owner` has no
+    active gore/damage record (`-1`); when `Owner` has active gore damage records, reapplies particle visibility,
+    decal/material overlays, and viewport material offsets to the newly made component (pure visual presentation).
+  - **Behavior-provider registration:** exact no-op when `ComponentData.HitRegionDefinition` is not a
+    `WillowGame.BodyHitRegionDefinition`, when `BodyHitRegionDefinition.BehaviorProviderDefinition == None`, when
+    `BehaviorProviderDefinition.BehaviorSequences` is empty, when `Owner` does not implement `IBehaviorConsumer`, or
+    when no `BehaviorKernel` is active. Otherwise registers `BehaviorProviderDefinition` for `Owner`'s behavior-consumer
+    handle in `BehaviorKernel` (`InitializeBehaviorProviderForConsumer`).
+  - **Hit-region lookup:** `InitializeBodyComposition` creates **no** separate hit-region map; later `HitRegionHelper`
+    queries read `ComponentData.HitRegionDefinition` directly from the `InstanceDataState.Data` entry already appended.
+- **Side effects and observable ordering constraints:** runs per-entry in the build walk immediately before
+  `PostInitBodyComposition`, after the entry has been appended to `InstanceDataState.Data`.
 - **`ParityMode::Off` contract:**
   - Retire `HIT_REGION` (`NotRead`).
   - **Pure reflected state / exact no-op:**
