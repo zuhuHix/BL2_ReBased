@@ -44,6 +44,10 @@ Implement all six behavioural paths in `ParityMode::Off` only (`ParityMode::Refe
    `bAttached`, `Scene`, and `Owner` intact and `SpaceBases` empty). When `Scene` is non-zero and (`bAttached` is true
    or old `SkeletalMesh` is `None`), refuse with `NotYet { LayerAbsent("the render scene") }`. All seven VM loader and
    `SkelMeshComponentLODInfo` schema guards remain unchanged.
+5. **Skipped-decode & ancestry-order guards (`blend_setters.rs`, `skeletal_mesh.rs`):**
+   - Guard all property reads in `blend_setters::read_as` and `skeletal_mesh` (`SkeletalMesh`, `bAttached`, `Scene`)
+     with `DefStore::is_skipped_or_inherited` -> write-free `NotYet { NotRead }`, and check `AnimNodeSequence` class
+     layout/ancestry before child residency in `SetActiveChild`'s `ReplayAnim` path.
 
 ### Verification status
 

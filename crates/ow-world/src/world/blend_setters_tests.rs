@@ -1008,3 +1008,101 @@ fn set_active_child_replay_validates_skel_component_before_camera_anim_layer_ref
     }
     assert_eq!(x.vm.space.heap.committed_writes(), before, "preflight refusal must be write-free");
 }
+
+/// Direct and inherited skipped properties (`DefStore::is_skipped_or_inherited`) refuse write-free with
+/// `NotYet { NotRead }` in `blend_setters::read_as` and `skeletal_mesh` row 9, and `SetActiveChild` checks
+/// `AnimNodeSequence` ancestry before child residency (non-sequence unloaded child succeeds without loading).
+#[test]
+fn skipped_direct_and_inherited_props_and_sequence_ancestry_before_residency() {
+    use ow_defs::identity::IdentityPolicy;
+    use ow_package::testkit::reflect::Declarations;
+    use ow_package::testkit::{Export, PackageBuilder};
+
+    let mut d = Declarations::new(&["Bool", "Object"]);
+    let object = d.cls("Object", 0);
+    d.default_object(object, "Object");
+    let anim_node = d.cls("AnimNode", object);
+    d.prop("Bool", anim_node, "bSkipBlendWhenNotRendered", 0);
+    d.default_object(anim_node, "AnimNode");
+    let skel = d.cls("SkeletalMeshComponent", object);
+    d.prop("Bool", skel, "bAttached", 0);
+    d.prop("Object", skel, "SkeletalMesh", object);
+    d.default_object(skel, "SkeletalMeshComponent");
+    let engine = d.build();
+
+    let mut p = PackageBuilder::new_empty();
+    let pkg_engine = p.add_import("Core", "Package", 0, "Engine");
+    let cls_node = p.add_import("Core", "Class", pkg_engine, "AnimNode");
+    let cls_skel = p.add_import("Core", "Class", pkg_engine, "SkeletalMeshComponent");
+    let none = p.none();
+
+    let mut n_arch_body = 0i32.to_le_bytes().to_vec();
+    n_arch_body.extend(p.tag("bSkipBlendWhenNotRendered", "IntProperty", &[0u8; 8]));
+    n_arch_body.extend_from_slice(&none);
+    let n_arch = p.add_export(cls_node, "Node_DirectSkip", n_arch_body);
+    let mut n_child_body = 0i32.to_le_bytes().to_vec();
+    n_child_body.extend_from_slice(&none);
+    let mut n_child = Export::new(cls_node, "Node_InheritedSkip", n_child_body);
+    n_child.archetype = n_arch;
+    p.add_export_with(n_child);
+
+    let mut s_arch_body = 0i32.to_le_bytes().to_vec();
+    s_arch_body.extend(p.tag("bAttached", "IntProperty", &[0u8; 8]));
+    s_arch_body.extend_from_slice(&none);
+    let s_arch = p.add_export(cls_skel, "Skel_DirectSkip", s_arch_body);
+    let mut s_child_body = 0i32.to_le_bytes().to_vec();
+    s_child_body.extend_from_slice(&none);
+    let mut s_child = Export::new(cls_skel, "Skel_InheritedSkip", s_child_body);
+    s_child.archetype = s_arch;
+    p.add_export_with(s_child);
+    let gd = p.build();
+
+    let dir = std::env::temp_dir().join(format!("ow-world-blend-skip-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut defs = DefStore::from_synthetic(
+        &dir,
+        &[("Engine.upk", engine.as_slice()), ("GD_SkipBlend.upk", gd.as_slice())],
+        IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+    )
+    .unwrap();
+    let mut space = ObjectSpace::new();
+    let load = |defs: &mut DefStore, space: &mut ObjectSpace, path: &str| {
+        let h = defs.find(space, &ow_core::ObjectPath::parse(path).unwrap()).unwrap().unwrap();
+        defs.load(space, h).unwrap()
+    };
+    let node_direct = load(&mut defs, &mut space, "GD_SkipBlend.Node_DirectSkip");
+    let node_inherited = load(&mut defs, &mut space, "GD_SkipBlend.Node_InheritedSkip");
+    let skel_direct = load(&mut defs, &mut space, "GD_SkipBlend.Skel_DirectSkip");
+    let skel_inherited = load(&mut defs, &mut space, "GD_SkipBlend.Skel_InheritedSkip");
+    let vm = Vm::new(space, defs, Rc::new(AttributeSystem::new_empty()), ParityMode::Off);
+
+    for (label, obj) in [("direct", node_direct), ("inherited", node_inherited)] {
+        let err = read_as(&vm, obj, "bSkipBlendWhenNotRendered", BLEND).unwrap_err();
+        assert!(
+            matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead),
+            "blend_setters {label}: {err:?}"
+        );
+    }
+    for (label, comp) in [("direct", skel_direct), ("inherited", skel_inherited)] {
+        let err = crate::world::skeletal_mesh::check_skip_for_test(&vm, comp, "bAttached").unwrap_err();
+        assert!(
+            matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead),
+            "skeletal_mesh {label}: {err:?}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Ancestry before residency in SetActiveChild -> ReplayAnim: an unloaded non-AnimNodeSequence child
+    // (Engine.AnimNodeBlendList) is skipped cleanly without triggering FIND_NOT_LOADED.
+    let mut x = list_fx();
+    let non_seq_unloaded = x
+        .vm
+        .space
+        .alloc_stand_in(x.willow_list, "UnloadedNonSeq", Origin::Resource { package: 0, index: 999 })
+        .unwrap();
+    assert!(!resident(&x.vm, non_seq_unloaded).unwrap());
+    let n = x.list_node(&[(Some(non_seq_unloaded), 1.0)]);
+    x.set(n, "bPlayActiveChild", Value::Bool(true));
+    x.call(n, 0, 0.0).unwrap();
+}

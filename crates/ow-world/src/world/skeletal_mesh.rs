@@ -243,8 +243,10 @@ fn answer(vm: &Vm, component: ObjRef, new_mesh: Option<ObjRef>, keep_space_bases
     // Row 9: scoped component reattach guard (NATIVE_BLEND_SETTERS_AND_SKELMESH_GAPS.md section 4).
     // Active only when ActorComponent.Scene is non-zero AND (bAttached || old SkeletalMesh is None).
     // When Scene is zero/null, the reattach context is a native no-op even if bAttached is true.
+    checked_skip(vm, component, "bAttached")?;
     let attached = flag(space, component, "bAttached")?;
     super::component_setters::schemas(vm, component, &[("Scene", super::component_setters::Want::Struct)], UNIT)?;
+    checked_skip(vm, component, "Scene")?;
     let scene_zero = super::component_setters::is_zero(&crate::actors::field(space, component, "Scene")?, UNIT)?;
     if !scene_zero && (attached || current.is_none()) {
         return Err(NotYet::layer_absent(ATTACHED, RENDER_SCENE_LAYER, GAPS_RECORD).into());
@@ -476,6 +478,25 @@ fn destination(
 }
 
 /// The component's `SkeletalMesh`, read from its slot without a load.
+#[cfg(test)]
+pub(crate) fn check_skip_for_test(vm: &Vm, o: ObjRef, name: &str) -> Result<(), VmError> {
+    checked_skip(vm, o, name)
+}
+
+fn checked_skip(vm: &Vm, o: ObjRef, name: &str) -> Result<(), VmError> {
+    let class = vm.space.heap.get(o)?.class;
+    if let Some(p) = vm.space.prop(class, name)
+        && vm.defs.is_skipped_or_inherited(&vm.space, o, p)
+    {
+        return Err(NotYet::not_read(
+            format!("{UNIT}: {}.{name} was skipped during decode", ow_attr::eval::class_path(&vm.space, o)),
+            GAPS_RECORD,
+        )
+        .into());
+    }
+    Ok(())
+}
+
 fn current_mesh(vm: &Vm, component: ObjRef) -> Result<Option<ObjRef>, VmError> {
     let class = vm.space.heap.get(component)?.class;
     let path = || vm.space.classes.layout(class).path().to_string();
@@ -483,6 +504,7 @@ fn current_mesh(vm: &Vm, component: ObjRef) -> Result<Option<ObjRef>, VmError> {
     if !matches!(vm.space.classes.decl(p).map(|d| (&d.kind, d.array_dim)), Some((PropKind::Object { .. }, 1))) {
         return Err(script(format!("{}.SkeletalMesh is not an object field", path())));
     }
+    checked_skip(vm, component, "SkeletalMesh")?;
     match vm.space.read(component, PropAddr::scalar(p))? {
         Value::Object(o) => Ok(*o),
         other => Err(script(format!("{}.SkeletalMesh holds {}, not an object reference", path(), other.kind_name()))),

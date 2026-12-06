@@ -168,6 +168,13 @@ fn read_as(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<Value, VmError>
             format!("{name} has array_dim {}, expected scalar (1)", decl.array_dim),
         ));
     }
+    if vm.defs.is_skipped_or_inherited(&vm.space, o, p) {
+        return Err(NotYet::not_read(
+            format!("{what}: {}.{name} was skipped during decode", ow_attr::eval::class_path(&vm.space, o)),
+            GAPS_RECORD,
+        )
+        .into());
+    }
     Ok(vm.space.read(o, PropAddr::scalar(p))?.clone())
 }
 
@@ -678,11 +685,18 @@ fn active_child_plan(vm: &Vm, node: ObjRef, raw_index: i32, time: f32) -> Result
             _ => None,
         };
         if let Some(seq) = child_anim {
-            if !resident(vm, seq)? {
-                return Err(NotYet::not_read(FIND_NOT_LOADED, GAPS_RECORD).into());
-            }
             let seq_class = vm.space.heap.get(seq)?.class;
+            if !vm.space.classes.get_layout(seq_class).is_some_and(|l| l.is_defined()) {
+                return Err(NotYet::not_read(
+                    format!("{ACTIVE}: child {} has an undefined class layout", ow_attr::eval::class_path(&vm.space, seq)),
+                    GAPS_RECORD,
+                )
+                .into());
+            }
             if is_subclass(vm, seq_class, SEQUENCE_CLASS) {
+                if !resident(vm, seq)? {
+                    return Err(NotYet::not_read(FIND_NOT_LOADED, GAPS_RECORD).into());
+                }
                 schemas(
                     vm,
                     seq,
