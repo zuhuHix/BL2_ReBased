@@ -15,29 +15,31 @@
 //! point half of `ServerUpgradeSkill`. The game runs that script, which calls the natives below; the oracles are for a
 //! differential test against it (Open: it needs the behavior kernel's script natives) and not for gameplay callers.
 //!
-//! **Choices where the record is silent, each UNVERIFIED.** The branch's points (unlock rule, `GetBranchState`) count
-//! every skill of its tiers; the tier's points (`GetTierState`) count only as many of its skills as the tier's layout
-//! row has occupied cells (3 when the branch has no layout). For Maya's three trees every tier has exactly as many
-//! skills as occupied cells, so the two readings agree there. After the walk that opens at most one tier, the child
-//! branches are checked in the same call. A skill outside every tier (a proficiency) has no tier to be locked, and
-//! upgrading or testing it is `NotYet { NotRead }`.
+//! **Choices where the record is silent, each UNVERIFIED.** Per `NATIVE_MAYA_SKILL_TREE_GAPS.md` (all UNVERIFIED in
+//! the running game), both `PointsSpentInTier` and `MaxPointsForTier` apply the same per-tier layout cell cap
+//! (`max(1, occupied_cells)` on a non-empty tier, default `3` when `Layout` is absent or shorter than the tier index),
+//! and `PointsSpentInBranch` / `MaxPointsForBranch` sum those tier totals across every tier of the branch. After the
+//! walk that opens at most one tier, the child branches are checked in the same call. A skill outside every tier (a
+//! proficiency from `GlobalsDefinition.WeaponProficiencySkills`) has no parent branch or tier, is always unlocked,
+//! and skips branch unlock checks.
 
 use std::cell::RefCell;
 use std::rc::Rc;
 
 use ow_attr::api::EvalCx;
-use ow_attr::eval::{elements, ensure_loaded, field, flag, object, required};
+use ow_attr::eval::{elements, ensure_loaded, field, flag, load_free, object, required};
 use ow_combat::hit::bind;
 use ow_core::{NotYet, ParityMode};
-use ow_object::ids::{ObjRef, PropAddr};
+use ow_object::ids::{ObjRef, PropAddr, StructId};
 use ow_object::layout::PropKind;
 use ow_object::value::Value;
 use ow_vm::api::{IteratorResult, NativeCall, NativePack, Vm};
 use ow_vm::error::VmError;
 
-use crate::skills::{DEPTH_BUDGET, SkillError, SkillType, int, read_skill};
+use crate::skills::{DEPTH_BUDGET, SkillError, SkillType, int, is_a, prop_enum};
 
-/// `WillowPlayerController.InitPlayerSkillTree` in Off (lane IMPL-INIT-PLAYER-SKILL-TREE, decision 2026-11-19-88).
+/// `WillowPlayerController.InitPlayerSkillTree` and `ResetSkillTree` in Off (lane IMPL-INIT-PLAYER-SKILL-TREE,
+/// decision 2026-11-19-88; extended by IMPL-MAYA-SKILL-TREE-GAPS).
 pub mod init;
 
 /// The record of the tree rules.
@@ -56,6 +58,9 @@ pub const ALL_SKILLS_KEY: &str = "PlayerSkillTree.AllSkills(object)";
 pub const HAS_TRAINED_OF_TYPE: &str = "WillowGame.PlayerSkillTree.HasTrainedASkillOfType";
 /// Function path for `PlayerSkillTree.GetActionSkill`.
 pub const GET_ACTION_SKILL: &str = "WillowGame.PlayerSkillTree.GetActionSkill";
+
+/// The Maya skill-tree gaps verification note.
+pub const RECORD_GAPS: &str = "docs/verification/NATIVE_MAYA_SKILL_TREE_GAPS.md";
 
 /// The level below which the skill tree UI refuses a spend (`CanUpgradeSkill`, a constant in the script).
 pub const TRAINING_LEVEL: i32 = 5;
@@ -90,10 +95,21 @@ pub struct BranchDef {
 }
 
 /// A `SkillTreeDefinition`: the root branch first, then its children depth first, in data order.
+/// `object` is `None` when initialized via `PlayerSkillTree.Initialize(None)` (proficiency-only tree).
 #[derive(Debug, Clone, PartialEq)]
 pub struct TreeDef {
-    pub object: ObjRef,
+    pub object: Option<ObjRef>,
     pub branches: Vec<BranchDef>,
+}
+
+impl TreeDef {
+    /// An empty tree definition (used by `PlayerSkillTree.Initialize(None)`).
+    pub fn empty() -> Self {
+        Self {
+            object: None,
+            branches: Vec::new(),
+        }
+    }
 }
 
 fn checked_add(a: i32, b: i32) -> Result<i32, SkillError> {
@@ -109,7 +125,7 @@ pub fn read_tree(cx: &mut EvalCx<'_>, tree: ObjRef) -> Result<TreeDef, SkillErro
     let mut branches = Vec::new();
     read_branch(cx, root, None, &mut branches, 0)?;
     Ok(TreeDef {
-        object: tree,
+        object: Some(tree),
         branches,
     })
 }
@@ -177,9 +193,7 @@ fn read_branch(
                 field(space, t, "PointsToUnlockNextTier")?,
             )?;
             let cells = match &layout_rows {
-                Some(rows) => *rows.get(i).ok_or_else(|| {
-                    SkillError::bad(format!("the branch layout has no row for tier {i}"))
-                })?,
+                Some(rows) => *rows.get(i).unwrap_or(&DEFAULT_CELLS),
                 None => DEFAULT_CELLS,
             };
             tiers.push(TierDef {
@@ -226,8 +240,8 @@ pub struct TreeSkill {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SkillStateData {
     pub definition: ObjRef,
-    /// `ParentBranchDefinition`'s branch index.
-    pub branch: usize,
+    /// `ParentBranchDefinition`'s branch index (`None` for a tierless proficiency skill).
+    pub branch: Option<usize>,
     pub tier: usize,
     pub grade: i32,
     pub unlocked: bool,
@@ -342,8 +356,10 @@ impl SkillTree {
             .ok_or_else(|| SkillError::bad("a tier the tree does not have"))
     }
 
+    /// Looks up `skill` in the definition-to-index map: last-inserted entry wins on duplicate definitions
+    /// (NATIVE_MAYA_SKILL_TREE_GAPS.md §1.1 item 5).
     fn index(&self, skill: ObjRef) -> Option<usize> {
-        self.skills.iter().position(|s| s.definition == skill)
+        self.skills.iter().rposition(|s| s.definition == skill)
     }
 
     /// For a skill the tree does not hold: `NotYet` when the tree lacks its proficiencies and the skill is one (it
@@ -352,7 +368,7 @@ impl SkillTree {
         if !self.proficiencies_read {
             ensure_loaded(cx, skill)?;
             guard_skill_props(cx, skill, &["SkillType"], what)?;
-            if read_skill(cx, skill)?.skill_type == SkillType::Proficiency {
+            if read_skill_type(cx, skill)? == SkillType::Proficiency {
                 return Err(no_proficiencies(what));
             }
         }
@@ -393,18 +409,23 @@ impl SkillTree {
             .ok_or_else(|| SkillError::bad("a refund overflows"))
     }
 
-    /// The points in branch `b`: the grades of every skill of its tiers.
+    /// The points in branch `b`: sum of [`Self::tier_points`] over every tier of branch `b`
+    /// (NATIVE_MAYA_SKILL_TREE_GAPS.md §3.2–§3.3).
     pub fn branch_points(&self, b: usize) -> Result<i32, SkillError> {
+        let branch = self
+            .def
+            .branches
+            .get(b)
+            .ok_or_else(|| SkillError::bad("a branch the tree does not have"))?;
         let mut sum = 0i32;
-        for s in &self.skills {
-            if matches!(s.place, Some((sb, _)) if sb == b) {
-                sum = checked_add(sum, s.grade)?;
-            }
+        for t in 0..branch.tiers.len() {
+            sum = checked_add(sum, self.tier_points(b, t)?)?;
         }
         Ok(sum)
     }
 
-    /// The points in tier `t` of branch `b`: the grades of its first `cells` skills (module documentation).
+    /// The points in tier `t` of branch `b`: the grades of its first `max(1, cells)` skills (0 when empty;
+    /// NATIVE_MAYA_SKILL_TREE_GAPS.md §3.3).
     pub fn tier_points(&self, b: usize, t: usize) -> Result<i32, SkillError> {
         let tier = self
             .def
@@ -412,11 +433,37 @@ impl SkillTree {
             .get(b)
             .and_then(|x| x.tiers.get(t))
             .ok_or_else(|| SkillError::bad("no such tier"))?;
+        let cap = tier.cells.max(1);
         let mut sum = 0i32;
-        for d in tier.skills.iter().take(tier.cells) {
-            if let Some(s) = self.index(*d).and_then(|i| self.skills.get(i)) {
-                sum = checked_add(sum, s.grade)?;
-            }
+        for s in self
+            .skills
+            .iter()
+            .filter(|s| s.place == Some((b, t)))
+            .take(cap)
+        {
+            sum = checked_add(sum, s.grade)?;
+        }
+        Ok(sum)
+    }
+
+    /// The maximum points in tier `t` of branch `b`: the `MaxGrade` sum of its first `max(1, cells)` skills
+    /// (0 when empty; NATIVE_MAYA_SKILL_TREE_GAPS.md §3.3).
+    pub fn tier_max_points(&self, b: usize, t: usize) -> Result<i32, SkillError> {
+        let tier = self
+            .def
+            .branches
+            .get(b)
+            .and_then(|x| x.tiers.get(t))
+            .ok_or_else(|| SkillError::bad("no such tier"))?;
+        let cap = tier.cells.max(1);
+        let mut sum = 0i32;
+        for s in self
+            .skills
+            .iter()
+            .filter(|s| s.place == Some((b, t)))
+            .take(cap)
+        {
+            sum = checked_add(sum, s.max_grade)?;
         }
         Ok(sum)
     }
@@ -508,22 +555,20 @@ impl SkillTree {
     }
 
     /// `UpgradeSkill(Skill)`: false (no change) for a skill not in the tree, a locked tier or a maxed skill;
-    /// otherwise grade + 1 through [`SkillTree::set_grade`]. A proficiency (no tier) is `NotYet { NotRead }`, and so
-    /// is an unknown proficiency on a tree built without them.
+    /// otherwise grade + 1 through [`SkillTree::set_grade`]. A proficiency (no parent tier) is always unlocked and
+    /// skips branch unlock checks (NATIVE_MAYA_SKILL_TREE_GAPS.md §1.2). An unknown proficiency on a tree built
+    /// without globals' proficiencies (`proficiencies_read == false`) stays `NotYet { NotRead }`.
     pub fn upgrade(&mut self, cx: &mut EvalCx<'_>, skill: ObjRef) -> Result<bool, SkillError> {
         let Some(i) = self.index(skill) else {
             self.unknown(cx, skill, "UpgradeSkill")?;
             return Ok(false);
         };
         let s = &self.skills[i];
-        let Some((b, t)) = s.place else {
-            return Err(NotYet::not_read(
-                "UpgradeSkill on a skill outside every tier (a proficiency)",
-                RECORD,
-            )
-            .into());
+        let unlocked = match s.place {
+            Some((b, t)) => self.flag(b, t)?,
+            None => true,
         };
-        if !self.flag(b, t)? || s.grade >= s.max_grade {
+        if !unlocked || s.grade >= s.max_grade {
             return Ok(false);
         }
         let next = s
@@ -533,8 +578,27 @@ impl SkillTree {
         self.set_grade(cx, skill, next)
     }
 
+    /// Write-free check of whether `UpgradeSkill(skill)` would transition `skill`'s grade from `0` to `1`, returning
+    /// its [`SkillType`] if so (used by the Off `PlayerStats` grade-1 stat hook preflight).
+    pub(crate) fn would_upgrade_zero_to_one(&self, skill: ObjRef) -> Result<Option<SkillType>, SkillError> {
+        let Some(i) = self.index(skill) else {
+            return Ok(None);
+        };
+        let s = &self.skills[i];
+        let unlocked = match s.place {
+            Some((b, t)) => self.flag(b, t)?,
+            None => true,
+        };
+        if unlocked && s.grade == 0 && s.max_grade >= 1 {
+            Ok(Some(s.skill_type))
+        } else {
+            Ok(None)
+        }
+    }
+
     /// `GetSkillState(Skill, out State)`; `None` for a skill the tree does not know (`NotYet` for an unknown
-    /// proficiency on a tree built without them). A proficiency is `NotYet { NotRead }` (no branch or tier to report).
+    /// proficiency on a tree built without them). A tierless proficiency reports `branch: None`, `tier: 0`,
+    /// `unlocked: true` (NATIVE_MAYA_SKILL_TREE_GAPS.md §1.2, §3.2).
     pub fn skill_state(
         &self,
         cx: &mut EvalCx<'_>,
@@ -545,32 +609,28 @@ impl SkillTree {
             return Ok(None);
         };
         let s = &self.skills[i];
-        let Some((b, t)) = s.place else {
-            return Err(NotYet::not_read(
-                "GetSkillState of a skill outside every tier (a proficiency)",
-                RECORD,
-            )
-            .into());
+        let (branch, tier, unlocked) = match s.place {
+            Some((b, t)) => (Some(b), t, self.flag(b, t)?),
+            None => (None, 0, true),
         };
         Ok(Some(SkillStateData {
             definition: s.definition,
-            branch: b,
-            tier: t,
+            branch,
+            tier,
             grade: s.grade,
-            unlocked: self.flag(b, t)?,
+            unlocked,
         }))
     }
 
     /// `GetBranchState(Branch, out State)`; `None` for a branch the tree does not know.
+    /// Both `points` and `max_points` sum the layout-capped per-tier totals (NATIVE_MAYA_SKILL_TREE_GAPS.md §3.3).
     pub fn branch_state(&self, branch: ObjRef) -> Result<Option<BranchStateData>, SkillError> {
         let Some(b) = self.def.branches.iter().position(|x| x.object == branch) else {
             return Ok(None);
         };
         let mut max_points = 0i32;
-        for s in &self.skills {
-            if matches!(s.place, Some((sb, _)) if sb == b) {
-                max_points = checked_add(max_points, s.max_grade)?;
-            }
+        for t in 0..self.def.branches[b].tiers.len() {
+            max_points = checked_add(max_points, self.tier_max_points(b, t)?)?;
         }
         Ok(Some(BranchStateData {
             points: self.branch_points(b)?,
@@ -612,8 +672,9 @@ impl SkillTree {
             .collect())
     }
 
-    /// `HasTrainedASkillOfType(Type)`: a skill of that type with grade above 0 whose tier is unlocked. A skill outside
-    /// every tier of that type is `NotYet { NotRead }`, and so is the Proficiency type on a tree built without them.
+    /// `HasTrainedASkillOfType(Type)`: a skill of that type with grade above 0 whose tier is unlocked (a tierless
+    /// proficiency is always unlocked; NATIVE_MAYA_SKILL_TREE_GAPS.md §1.2). The Proficiency type on a tree built
+    /// without globals' proficiencies (`proficiencies_read == false`) stays `NotYet { NotRead }`.
     pub fn has_trained_of_type(&self, t: SkillType) -> Result<bool, SkillError> {
         if t == SkillType::Proficiency && !self.proficiencies_read {
             return Err(no_proficiencies("HasTrainedASkillOfType(Proficiency)"));
@@ -626,13 +687,7 @@ impl SkillTree {
             match s.place {
                 Some((b, tier)) if self.flag(b, tier)? => return Ok(true),
                 Some(_) => {}
-                None => {
-                    return Err(NotYet::not_read(
-                        "HasTrainedASkillOfType for a skill outside every tier",
-                        RECORD,
-                    )
-                    .into());
-                }
+                None => return Ok(true),
             }
         }
         Ok(false)
@@ -698,25 +753,10 @@ fn guard_skill_props(
     Ok(())
 }
 
-/// Read-only, load-free preflight check for already-resident skill definitions in `ParityMode::Off`: refuses before
-/// any store load if a resident skill already has a skipped cached-record field.
-fn guard_resident_skill_props(vm: &Vm, skill: ObjRef, what: &str) -> Result<(), VmError> {
-    if vm.defs.is_unloaded(&vm.space, skill) || vm.defs.is_failed(&vm.space, skill) {
-        return Ok(());
-    }
-    let class = vm.space.heap.get(skill)?.class;
-    for &name in TREE_SKILL_PROPS {
-        if let Some(p) = vm.space.prop(class, name)
-            && vm.defs.is_skipped_or_inherited(&vm.space, skill, p)
-        {
-            return Err(NotYet::not_read(
-                format!("{what}: SkillDefinition.{name} was skipped during decode"),
-                RECORD,
-            )
-            .into());
-        }
-    }
-    Ok(())
+fn read_skill_type(cx: &mut EvalCx<'_>, s: ObjRef) -> Result<SkillType, SkillError> {
+    let name = prop_enum(cx, s, "SkillType")?;
+    SkillType::from_name(&name)
+        .ok_or_else(|| SkillError::bad(format!("SkillType: unknown value {name}")))
 }
 
 fn tree_skill(
@@ -726,12 +766,17 @@ fn tree_skill(
 ) -> Result<TreeSkill, SkillError> {
     ensure_loaded(cx, s)?;
     guard_skill_props(cx, s, TREE_SKILL_PROPS, "PlayerSkillTree.Initialize")?;
-    let def = read_skill(cx, s)?;
+    let skill_type = read_skill_type(cx, s)?;
+    let max_grade = int("MaxGrade", &required(cx, s, "MaxGrade")?)?;
+    let default_grade = int(
+        "DefaultStartingGrade",
+        &required(cx, s, "DefaultStartingGrade")?,
+    )?;
     Ok(TreeSkill {
         definition: s,
-        skill_type: def.skill_type,
-        max_grade: def.max_grade,
-        default_grade: def.default_starting_grade,
+        skill_type,
+        max_grade,
+        default_grade,
         place,
         grade: 0,
     })
@@ -775,10 +820,8 @@ pub mod oracle {
             return Ok(UpgradeFailure::SkillLocked);
         }
         let max = tree
-            .skills
-            .iter()
-            .find(|s| s.definition == skill)
-            .map(|s| s.max_grade)
+            .index(skill)
+            .map(|i| tree.skills[i].max_grade)
             .unwrap_or(0);
         if state.grade >= max {
             return Ok(UpgradeFailure::SkillMaxed);
@@ -855,6 +898,50 @@ pub fn install(vm: &mut Vm) -> Result<Rc<RefCell<Trees>>, VmError> {
     }
 }
 
+/// Registered `ISkillTreeListener` objects per `PlayerSkillTree` `ObjRef`, preserving registration order
+/// (independent of whether `Initialize` has run yet; NATIVE_MAYA_SKILL_TREE_GAPS.md §2.3 & §2.5).
+#[derive(Debug, Default)]
+pub struct TreeListeners {
+    entries: Vec<(ObjRef, Vec<ObjRef>)>,
+}
+
+impl TreeListeners {
+    /// Registers `listener` on `tree`, deduplicated and preserving registration order.
+    pub fn register(&mut self, tree: ObjRef, listener: ObjRef) {
+        if let Some((_, list)) = self.entries.iter_mut().find(|(t, _)| *t == tree) {
+            if !list.contains(&listener) {
+                list.push(listener);
+            }
+        } else {
+            self.entries.push((tree, vec![listener]));
+        }
+    }
+
+    /// Removes all occurrences of `listener` on `tree`, preserving remaining registration order.
+    pub fn unregister(&mut self, tree: ObjRef, listener: ObjRef) {
+        if let Some((_, list)) = self.entries.iter_mut().find(|(t, _)| *t == tree) {
+            list.retain(|&o| o != listener);
+        }
+    }
+
+    /// Snapshot of listeners registered on `tree`, in registration order.
+    pub fn snapshot(&self, tree: ObjRef) -> Vec<ObjRef> {
+        self.entries
+            .iter()
+            .find(|(t, _)| *t == tree)
+            .map(|(_, list)| list.clone())
+            .unwrap_or_default()
+    }
+}
+
+/// The VM's [`TreeListeners`] service, added empty on first use.
+pub fn install_listeners(vm: &mut Vm) -> Result<Rc<RefCell<TreeListeners>>, VmError> {
+    match vm.service::<TreeListeners>() {
+        Some(l) => Ok(l),
+        None => vm.add_service(TreeListeners::default()),
+    }
+}
+
 /// The function paths this module binds, by path (`ow_combat::hit::bind`: the key is the loaded declaration's, a
 /// function the VM does not declare is skipped, and the first binding of a key wins).
 pub const NATIVE_PATHS: [&str; 6] = [
@@ -866,11 +953,499 @@ pub const NATIVE_PATHS: [&str; 6] = [
     "WillowGame.PlayerSkillTree.HasTrainedASkillOfType",
 ];
 
+/// Additional `PlayerSkillTree` natives bound in `ParityMode::Off` only (NATIVE_MAYA_SKILL_TREE_GAPS.md).
+pub const OFF_NATIVE_PATHS: [&str; 5] = [
+    "WillowGame.PlayerSkillTree.GetSkillState",
+    "WillowGame.PlayerSkillTree.GetBranchState",
+    "WillowGame.PlayerSkillTree.GetTierState",
+    "WillowGame.PlayerSkillTree.RegisterListener",
+    "WillowGame.PlayerSkillTree.UnRegisterListener",
+];
+
+fn script_err(function: &str, message: impl Into<String>) -> VmError {
+    VmError::Script {
+        function: function.to_string(),
+        message: message.into(),
+    }
+}
+
 fn this_tree(c: &NativeCall<'_>, key: &str) -> Result<ObjRef, VmError> {
-    c.this.ok_or_else(|| VmError::Script {
-        function: key.to_string(),
-        message: "called without a skill tree".to_string(),
-    })
+    c.this.ok_or_else(|| script_err(key, "called without a skill tree"))
+}
+
+/// Checks that `obj` has a defined class layout and is resident (neither unloaded, failed, nor short-slotted),
+/// refusing write-free with `NotYet { NotRead }` without triggering a lazy load.
+pub(crate) fn require_resident(vm: &Vm, obj: ObjRef, what: &str) -> Result<(), VmError> {
+    let entry = vm.space.heap.get(obj)?;
+    let not_ready = match vm.space.classes.get_layout(entry.class) {
+        Some(l) => !l.is_defined() || entry.slots.len() < l.slot_count() as usize,
+        None => true,
+    };
+    if vm.defs.is_unloaded(&vm.space, obj) || vm.defs.is_failed(&vm.space, obj) || not_ready {
+        return Err(NotYet::not_read(format!("{what} is not loaded"), RECORD_GAPS).into());
+    }
+    Ok(())
+}
+
+/// Checks that `obj`'s class layout is defined (before ancestry checks so an undefined stub cannot silently answer
+/// `is_a == false`), refusing write-free with `NotYet { NotRead }`.
+pub(crate) fn require_class_defined(vm: &Vm, obj: ObjRef, what: &str) -> Result<(), VmError> {
+    let class = vm.space.heap.get(obj)?.class;
+    if vm.space.classes.get_layout(class).is_none_or(|l| !l.is_defined()) {
+        return Err(NotYet::not_read(format!("{what} has an undefined class layout"), RECORD_GAPS).into());
+    }
+    Ok(())
+}
+
+/// Refuses write-free in `ParityMode::Off` when `prop` on `obj` (or its archetype chain) was skipped at load time.
+pub(crate) fn require_not_skipped(
+    vm: &Vm,
+    obj: ObjRef,
+    prop: ow_object::ids::PropId,
+    name: &str,
+    what: &str,
+) -> Result<(), VmError> {
+    if vm.parity != ParityMode::Off {
+        return Ok(());
+    }
+    if vm.defs.is_skipped_or_inherited(&vm.space, obj, prop) {
+        return Err(NotYet::not_read(
+            format!("{what}: {name} was skipped when loading this object or its archetype"),
+            RECORD_GAPS,
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn require_skill_def_not_skipped(vm: &Vm, skill_ref: ObjRef, what: &str) -> Result<(), VmError> {
+    if vm.parity != ParityMode::Off {
+        return Ok(());
+    }
+    let class = vm.space.heap.get(skill_ref)?.class;
+    for &name in TREE_SKILL_PROPS {
+        if let Some(p) = vm.space.prop(class, name) {
+            require_not_skipped(vm, skill_ref, p, name, what)?;
+        }
+    }
+    Ok(())
+}
+
+/// Validates that `this` is a resident `WillowGame.PlayerSkillTree` instance (ancestry before residency; load-free,
+/// write-free).
+fn resident_skill_tree(c: &NativeCall<'_>, key: &str) -> Result<ObjRef, VmError> {
+    let this = this_tree(c, key)?;
+    require_class_defined(c.vm, this, key)?;
+    if !is_a(&c.vm.space, this, "WillowGame.PlayerSkillTree").map_err(SkillError::from)? {
+        return Err(script_err(key, "receiver is not a WillowGame.PlayerSkillTree"));
+    }
+    require_resident(c.vm, this, key)?;
+    Ok(this)
+}
+
+/// Load-free preflight walk of a `SkillTreeDefinition` and every reachable branch, layout, and tier skill.
+/// Missing or malformed properties are left for [`read_tree`] to report as `BadData`; any unloaded handle or skipped
+/// semantic property refuses immediately with `NotYet { NotRead }` and zero lazy loads.
+fn preflight_tree_resident(vm: &Vm, tree_def: ObjRef) -> Result<(), VmError> {
+    require_resident(vm, tree_def, "PlayerSkillTree.Initialize: SkillTreeDefinition")?;
+    let class = vm.space.heap.get(tree_def)?.class;
+    let Some(root_prop) = vm.space.prop(class, "Root") else {
+        return Ok(());
+    };
+    require_not_skipped(vm, tree_def, root_prop, "Root", "PlayerSkillTree.Initialize: SkillTreeDefinition")?;
+    if !vm.space.classes.decl(root_prop).is_some_and(|d| d.array_dim == 1) {
+        return Err(SkillError::bad("SkillTreeDefinition.Root is not a scalar property (array_dim != 1)").into());
+    }
+    if let Value::Object(Some(root)) = vm.space.read(tree_def, PropAddr::scalar(root_prop))? {
+        let mut visited = Vec::new();
+        preflight_branch_resident(vm, *root, &mut visited, 0)?;
+    }
+    Ok(())
+}
+
+fn preflight_branch_resident(
+    vm: &Vm,
+    branch: ObjRef,
+    visited: &mut Vec<ObjRef>,
+    depth: usize,
+) -> Result<(), VmError> {
+    if depth >= DEPTH_BUDGET || visited.len() >= DEPTH_BUDGET * DEPTH_BUDGET || visited.contains(&branch) {
+        return Ok(());
+    }
+    visited.push(branch);
+    require_resident(vm, branch, "PlayerSkillTree.Initialize: SkillTreeBranchDefinition")?;
+    let class = vm.space.heap.get(branch)?.class;
+    if let Some(layout_prop) = vm.space.prop(class, "Layout") {
+        require_not_skipped(
+            vm,
+            branch,
+            layout_prop,
+            "Layout",
+            "PlayerSkillTree.Initialize: SkillTreeBranchDefinition",
+        )?;
+        if !vm.space.classes.decl(layout_prop).is_some_and(|d| d.array_dim == 1) {
+            return Err(SkillError::bad("SkillTreeBranchDefinition.Layout is not a scalar property (array_dim != 1)").into());
+        }
+        if let Value::Object(Some(layout)) = vm.space.read(branch, PropAddr::scalar(layout_prop))? {
+            require_resident(
+                vm,
+                *layout,
+                "PlayerSkillTree.Initialize: SkillTreeBranchLayoutDefinition",
+            )?;
+            let l_class = vm.space.heap.get(*layout)?.class;
+            if let Some(lt_prop) = vm.space.prop(l_class, "Tiers") {
+                require_not_skipped(
+                    vm,
+                    *layout,
+                    lt_prop,
+                    "Tiers",
+                    "PlayerSkillTree.Initialize: SkillTreeBranchLayoutDefinition",
+                )?;
+            }
+        }
+    }
+    if let Some(tiers_prop) = vm.space.prop(class, "Tiers") {
+        require_not_skipped(
+            vm,
+            branch,
+            tiers_prop,
+            "Tiers",
+            "PlayerSkillTree.Initialize: SkillTreeBranchDefinition",
+        )?;
+        if !vm.space.classes.decl(tiers_prop).is_some_and(|d| d.array_dim == 1) {
+            return Err(SkillError::bad("SkillTreeBranchDefinition.Tiers is not a scalar property (array_dim != 1)").into());
+        }
+        if let Value::Array(tiers) = vm.space.read(branch, PropAddr::scalar(tiers_prop))? {
+            for tier in tiers.iter() {
+                let skills = elements("Skills", field(&vm.space, tier, "Skills").map_err(SkillError::from)?)
+                    .map_err(SkillError::from)?;
+                for s in skills.iter() {
+                    if let Value::Object(Some(skill_ref)) = s {
+                        require_resident(vm, *skill_ref, "PlayerSkillTree.Initialize: tier SkillDefinition")?;
+                        require_skill_def_not_skipped(
+                            vm,
+                            *skill_ref,
+                            "PlayerSkillTree.Initialize: tier SkillDefinition",
+                        )?;
+                    }
+                }
+            }
+        }
+    }
+    let children: Vec<ObjRef> = if let Some(children_prop) = vm.space.prop(class, "Children") {
+        require_not_skipped(
+            vm,
+            branch,
+            children_prop,
+            "Children",
+            "PlayerSkillTree.Initialize: SkillTreeBranchDefinition",
+        )?;
+        if !vm.space.classes.decl(children_prop).is_some_and(|d| d.array_dim == 1) {
+            return Err(SkillError::bad("SkillTreeBranchDefinition.Children is not a scalar property (array_dim != 1)").into());
+        }
+        if let Value::Array(arr) = vm.space.read(branch, PropAddr::scalar(children_prop))? {
+            arr.iter()
+                .filter_map(|v| match v {
+                    Value::Object(Some(o)) => Some(*o),
+                    _ => None,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
+    for child in children {
+        preflight_branch_resident(vm, child, visited, depth + 1)?;
+    }
+    Ok(())
+}
+
+/// Load-free preflight reading `GlobalsDefinition.WeaponProficiencySkills` through the world's engine globals
+/// (NATIVE_MAYA_SKILL_TREE_GAPS.md §1.3). Propagates the world's `NotYet { LayerAbsent }` if globals are absent.
+fn read_proficiencies_preflight(vm: &mut Vm, key: &str) -> Result<Vec<ObjRef>, VmError> {
+    let globals = {
+        let cx = EvalCx::new(vm);
+        cx.world.globals()?
+    };
+    require_resident(vm, globals, "PlayerSkillTree.Initialize: engine globals")?;
+    let g_class = vm.space.heap.get(globals)?.class;
+    if let Some(wg_class) = vm.space.classes.by_path("WillowGame.WillowGlobals")
+        && !vm.space.classes.is_child_of(g_class, wg_class)
+    {
+        return Err(script_err(
+            key,
+            "the world's globals object is not a WillowGame.WillowGlobals",
+        ));
+    }
+    let gd_prop = vm
+        .space
+        .prop(g_class, "TheGlobalsDefinition")
+        .ok_or_else(|| script_err(key, "engine globals class declares no TheGlobalsDefinition"))?;
+    require_not_skipped(vm, globals, gd_prop, "TheGlobalsDefinition", key)?;
+    match vm.space.classes.decl(gd_prop) {
+        Some(d) if d.array_dim == 1 && matches!(d.kind, PropKind::Object { .. }) => {}
+        _ => {
+            return Err(script_err(
+                key,
+                "TheGlobalsDefinition is not declared as a scalar object property",
+            ));
+        }
+    }
+    let first_load = || -> VmError {
+        NotYet::not_read(
+            "the globals definition's first load, which numbers the challenge list",
+            GLOBALS_RECORD,
+        )
+        .into()
+    };
+    let gdef = match vm.space.read(globals, PropAddr::scalar(gd_prop))? {
+        Value::Object(Some(o)) => *o,
+        Value::Object(None) | Value::None => return Err(first_load()),
+        other => {
+            return Err(script_err(
+                key,
+                format!("TheGlobalsDefinition holds {}, not an object", other.kind_name()),
+            ));
+        }
+    };
+    if vm.defs.is_unloaded(&vm.space, gdef) {
+        return Err(NotYet::not_read(
+            "the globals definition's lazy load (the handle is not loaded, and a load is a write)",
+            GLOBALS_RECORD,
+        )
+        .into());
+    }
+    if vm.defs.is_failed(&vm.space, gdef) {
+        return Err(script_err(key, "TheGlobalsDefinition failed to load"));
+    }
+    require_resident(vm, gdef, "PlayerSkillTree.Initialize: GlobalsDefinition")?;
+    let gd_class = vm.space.heap.get(gdef)?.class;
+    match vm.space.classes.by_path("WillowGame.GlobalsDefinition") {
+        Some(gd_base) if vm.space.classes.is_child_of(gd_class, gd_base) => {}
+        Some(_) => return Err(first_load()),
+        None if !vm.defs.packages().paths_named("WillowGame").is_empty() => {
+            return Err(NotYet::not_read(
+                "the class WillowGame.GlobalsDefinition, not loaded (a class load is a write)",
+                GLOBALS_RECORD,
+            )
+            .into());
+        }
+        None => return Err(first_load()),
+    }
+    let prof_prop = vm
+        .space
+        .prop(gd_class, "WeaponProficiencySkills")
+        .ok_or_else(|| script_err(key, "GlobalsDefinition declares no WeaponProficiencySkills"))?;
+    require_not_skipped(vm, gdef, prof_prop, "WeaponProficiencySkills", key)?;
+    match vm.space.classes.decl(prof_prop) {
+        Some(d) if d.array_dim == 1 && matches!(&d.kind, PropKind::Array(inner) if matches!(inner.as_ref(), PropKind::Object { .. })) => {}
+        _ => {
+            return Err(script_err(
+                key,
+                "WeaponProficiencySkills is not declared as a scalar object array property",
+            ));
+        }
+    }
+    let items = match vm.space.read(gdef, PropAddr::scalar(prof_prop))? {
+        Value::Array(items) => items.clone(),
+        other => {
+            return Err(script_err(
+                key,
+                format!("WeaponProficiencySkills holds {}, not an array", other.kind_name()),
+            ));
+        }
+    };
+    let mut profs = Vec::new();
+    for item in items.iter() {
+        match item {
+            Value::Object(Some(skill_ref)) => {
+                require_resident(
+                    vm,
+                    *skill_ref,
+                    "PlayerSkillTree.Initialize: WeaponProficiencySkills entry",
+                )?;
+                require_skill_def_not_skipped(
+                    vm,
+                    *skill_ref,
+                    "PlayerSkillTree.Initialize: WeaponProficiencySkills entry",
+                )?;
+                profs.push(*skill_ref);
+            }
+            Value::Object(None) | Value::None => {}
+            other => {
+                return Err(script_err(
+                    key,
+                    format!(
+                        "WeaponProficiencySkills element holds {}, not an object",
+                        other.kind_name()
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(profs)
+}
+
+/// Write-free preflight for `UpgradeSkill` grade-1 `Action`/`Kill` stat hook on outer `WillowPlayerController`
+/// (NATIVE_MAYA_SKILL_TREE_GAPS.md §1.3, consistent with decision 2026-12-05-06 R2).
+fn preflight_upgrade_player_stats(vm: &Vm, tree_obj: ObjRef, key: &str) -> Result<(), VmError> {
+    let Some(outer) = vm.space.heap.get(tree_obj)?.outer else {
+        return Ok(());
+    };
+    require_class_defined(vm, outer, "PlayerSkillTree.UpgradeSkill: outer")?;
+    if !is_a(&vm.space, outer, "WillowGame.WillowPlayerController").map_err(SkillError::from)? {
+        return Ok(());
+    }
+    require_resident(
+        vm,
+        outer,
+        "PlayerSkillTree.UpgradeSkill: outer WillowPlayerController",
+    )?;
+    let class = vm.space.heap.get(outer)?.class;
+    let stats_prop = vm
+        .space
+        .prop(class, "PlayerStats")
+        .ok_or_else(|| script_err(key, "WillowPlayerController declares no PlayerStats"))?;
+    require_not_skipped(vm, outer, stats_prop, "PlayerStats", key)?;
+    match vm.space.classes.decl(stats_prop) {
+        Some(d) if d.array_dim == 1 && matches!(d.kind, PropKind::Object { .. }) => {}
+        _ => {
+            return Err(script_err(
+                key,
+                "PlayerStats is not declared as a scalar object property",
+            ));
+        }
+    }
+    match vm.space.read(outer, PropAddr::scalar(stats_prop))? {
+        Value::Object(None) | Value::None => Ok(()),
+        Value::Object(Some(_)) => Err(NotYet::not_read(
+            "PlayerSkillTree.UpgradeSkill: grade-1 Action/Kill stat increment on non-None PlayerStats (WillowBaseStats.IncrementIntStat)",
+            RECORD_GAPS,
+        )
+        .into()),
+        other => Err(script_err(
+            key,
+            format!("PlayerStats holds {}, not an object", other.kind_name()),
+        )),
+    }
+}
+
+#[derive(Clone, Copy)]
+enum FieldWant {
+    Object,
+    Int,
+    Bool,
+}
+
+impl FieldWant {
+    fn matches(self, kind: &PropKind) -> bool {
+        match self {
+            FieldWant::Object => matches!(kind, PropKind::Object { .. }),
+            FieldWant::Int => matches!(kind, PropKind::Int),
+            FieldWant::Bool => matches!(kind, PropKind::Bool),
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            FieldWant::Object => "an object",
+            FieldWant::Int => "an int",
+            FieldWant::Bool => "a bool",
+        }
+    }
+}
+
+/// Validates that `c.arg(out_idx)` is a writable `out` struct declaring every `(name, kind)` as a scalar field
+/// (`array_dim == 1`), returning `(struct_ty, field_slots)` without writing anything.
+fn preflight_out_struct(
+    c: &NativeCall<'_>,
+    out_idx: usize,
+    spec: &[(&str, FieldWant)],
+    key: &str,
+) -> Result<(StructId, Vec<usize>), VmError> {
+    let out_ty = match c.arg(out_idx)? {
+        Value::Struct(s) => s.ty,
+        other => {
+            return Err(script_err(
+                key,
+                format!("out argument {out_idx}: expected a struct, found {}", other.kind_name()),
+            ));
+        }
+    };
+    let layout = c
+        .vm
+        .space
+        .classes
+        .struct_layout(out_ty)
+        .ok_or_else(|| script_err(key, "out struct has no layout"))?;
+    let mut slots = Vec::with_capacity(spec.len());
+    for &(name, want) in spec {
+        let (entry, decl) = c
+            .vm
+            .space
+            .names
+            .find(name)
+            .and_then(|n| layout.field(n))
+            .ok_or_else(|| {
+                script_err(
+                    key,
+                    format!("struct {} declares no field {name}", layout.path().as_str()),
+                )
+            })?;
+        if decl.array_dim != 1 || !want.matches(&decl.kind) {
+            return Err(script_err(
+                key,
+                format!(
+                    "struct {} field {name} is not {} scalar property",
+                    layout.path().as_str(),
+                    want.label()
+                ),
+            ));
+        }
+        let slot = usize::try_from(entry)
+            .map_err(|_| script_err(key, format!("struct field {name} slot out of range")))?;
+        slots.push(slot);
+    }
+    let zero = c
+        .vm
+        .space
+        .classes
+        .default_value(&PropKind::Struct(out_ty))
+        .map_err(|e| script_err(key, format!("cannot default-construct out struct: {e}")))?;
+    c.check_out(out_idx, &zero)?;
+    Ok((out_ty, slots))
+}
+
+/// Builds a zero-initialized `StructId` value with `updates` written into their validated slots, checks writability,
+/// and writes it to `out_idx`.
+fn write_out_struct(
+    c: &mut NativeCall<'_>,
+    out_idx: usize,
+    out_ty: StructId,
+    updates: &[(usize, Value)],
+    key: &str,
+) -> Result<(), VmError> {
+    let mut val = c
+        .vm
+        .space
+        .classes
+        .default_value(&PropKind::Struct(out_ty))
+        .map_err(|e| script_err(key, format!("cannot default-construct out struct: {e}")))?;
+    let Value::Struct(ref mut s) = val else {
+        return Err(script_err(key, "default value for struct was not a struct"));
+    };
+    let s = Rc::make_mut(s);
+    for (slot, v) in updates {
+        let target = s
+            .fields
+            .get_mut(*slot)
+            .ok_or_else(|| script_err(key, "out struct field slot out of bounds"))?;
+        *target = v.clone();
+    }
+    c.check_out(out_idx, &val)?;
+    c.set_out(out_idx, val)
 }
 
 /// Runs `f` on the tree of `this`; a tree object that was never initialized is `NotYet { NotRead }` (what an
@@ -912,6 +1487,30 @@ fn obj_arg(c: &NativeCall<'_>, i: usize) -> Result<Option<ObjRef>, VmError> {
     }
 }
 
+fn interface_or_obj_arg(c: &NativeCall<'_>, i: usize, key: &str) -> Result<Option<ObjRef>, VmError> {
+    match c.arg(i)? {
+        Value::Interface(o) | Value::Object(o) => Ok(*o),
+        Value::None => Ok(None),
+        other => Err(script_err(
+            key,
+            format!(
+                "argument {i}: expected an interface or object, found {}",
+                other.kind_name()
+            ),
+        )),
+    }
+}
+
+fn int_arg(c: &NativeCall<'_>, i: usize, name: &str, key: &str) -> Result<i32, VmError> {
+    match c.arg(i)? {
+        Value::Int(v) => Ok(*v),
+        other => Err(script_err(
+            key,
+            format!("{name}: expected an int, found {}", other.kind_name()),
+        )),
+    }
+}
+
 /// The skill type of enum byte `b` (`ESkillType` Passive 0 .. Proficiency 4, NATIVE_SKILLS.md "Enums").
 fn skill_type_of_byte(b: u8) -> Option<SkillType> {
     Some(match b {
@@ -926,12 +1525,11 @@ fn skill_type_of_byte(b: u8) -> Option<SkillType> {
 
 fn require_resident_tree(vm: &Vm, this: ObjRef, what: &str) -> Result<(), VmError> {
     let entry = vm.space.heap.get(this)?;
-    let short_slots = vm
-        .space
-        .classes
-        .get_layout(entry.class)
-        .is_some_and(|l| entry.slots.len() < l.slot_count() as usize);
-    if short_slots || vm.defs.is_unloaded(&vm.space, this) || vm.defs.is_failed(&vm.space, this) {
+    let not_ready = match vm.space.classes.get_layout(entry.class) {
+        Some(l) => !l.is_defined() || entry.slots.len() < l.slot_count() as usize,
+        None => true,
+    };
+    if not_ready || vm.defs.is_unloaded(&vm.space, this) || vm.defs.is_failed(&vm.space, this) {
         return Err(NotYet::not_read(
             format!("{what}: PlayerSkillTree is not resident (a load is a write)"),
             RECORD_UNINIT,
@@ -952,6 +1550,7 @@ fn validate_tree_query_layout(
     let class = vm.space.heap.get(this)?.class;
     let mut reflected_non_empty = false;
     if let Some(p_skills) = vm.space.prop(class, "Skills") {
+        require_not_skipped(vm, this, p_skills, "Skills", what)?;
         let Some(decl) = vm.space.classes.decl(p_skills) else {
             return Err(VmError::Script {
                 function: what.to_string(),
@@ -977,6 +1576,7 @@ fn validate_tree_query_layout(
     if let Some(b) = skill_type_byte
         && let Some(p_idx) = vm.space.prop(class, "FirstSkillTypeIndex")
     {
+        require_not_skipped(vm, this, p_idx, "FirstSkillTypeIndex", what)?;
         let Some(decl) = vm.space.classes.decl(p_idx) else {
             return Err(VmError::Script {
                 function: what.to_string(),
@@ -1009,175 +1609,6 @@ struct InitializeBound;
 /// Record for the cached, class-checked `WillowGlobals.TheGlobalsDefinition` lookup rule in `ParityMode::Off`.
 const GLOBALS_RECORD: &str = "NATIVE_WILLOW_GLOBALS.md section 4";
 
-/// Reads the authoritative proficiency skill list from the world's cached, class-checked
-/// `WillowGlobals.TheGlobalsDefinition.WeaponProficiencySkills` for `PlayerSkillTree.Initialize` in `ParityMode::Off`
-/// (`NATIVE_SKILLS.md` section 3, `NATIVE_KILL_XP_AND_MAYA_RESOLVERS.md` section 3.4,
-/// `NATIVE_WILLOW_GLOBALS.md` sections 4 and 6.2–6.3, **UNVERIFIED**).
-///
-/// Strictly read-only and load-free (`&Vm`): never triggers cold `DefaultGlobalsDefinitionName` loading or lazy
-/// `DefStore` loads. When the world records a globals object with `TheGlobalsDefinition` unset, pointing to an
-/// unloaded handle, or pointing to a non-`GlobalsDefinition` object, refuses write-free and load-free with
-/// `NotYet { NotRead }` matching `NATIVE_WILLOW_GLOBALS.md` section 6.2 step 3. Returns `Ok(None)` when the world
-/// has no globals object or the definition schema omits `TheGlobalsDefinition` / `WeaponProficiencySkills`
-/// (preserving `proficiencies_read == false` so proficiency queries refuse with `NotRead` rather than guessing).
-fn read_globals_proficiencies(vm: &Vm, what: &str) -> Result<Option<Vec<ObjRef>>, VmError> {
-    use ow_world::query::WorldQuery;
-
-    let Some(query_svc) = vm.service::<WorldQuery>() else {
-        return Ok(None);
-    };
-    let globals = query_svc
-        .try_borrow()
-        .map_err(|_| VmError::ServiceBorrowed("ow_world::query::WorldQuery"))?
-        .globals();
-    let Some(globals) = globals else {
-        return Ok(None);
-    };
-    if vm.defs.is_unloaded(&vm.space, globals) {
-        return Err(NotYet::not_read(
-            format!("{what}: the world's globals object is not loaded (a load is a write)"),
-            GLOBALS_RECORD,
-        )
-        .into());
-    }
-    if vm.defs.is_failed(&vm.space, globals) {
-        return Err(VmError::Script {
-            function: what.to_string(),
-            message: "the world's globals object failed to load".to_string(),
-        });
-    }
-
-    let globals_class = vm.space.heap.get(globals)?.class;
-    if let Some(wg_class) = vm.space.classes.by_path("WillowGame.WillowGlobals")
-        && !vm.space.classes.is_child_of(globals_class, wg_class)
-    {
-        return Err(VmError::Script {
-            function: what.to_string(),
-            message: "the world's globals object is not a WillowGame.WillowGlobals".to_string(),
-        });
-    }
-
-    let Some(p_gd) = vm.space.prop(globals_class, "TheGlobalsDefinition") else {
-        return Ok(None);
-    };
-    let Some(decl) = vm.space.classes.decl(p_gd) else {
-        return Err(VmError::Script {
-            function: what.to_string(),
-            message: "TheGlobalsDefinition has no declaration".to_string(),
-        });
-    };
-    if decl.array_dim != 1 || !matches!(decl.kind, PropKind::Object { .. }) {
-        return Err(VmError::Script {
-            function: what.to_string(),
-            message: "TheGlobalsDefinition is not declared as a scalar object reference".to_string(),
-        });
-    }
-    if vm.defs.is_skipped_or_inherited(&vm.space, globals, p_gd) {
-        return Err(NotYet::not_read(
-            format!("{what}: WillowGlobals.TheGlobalsDefinition was skipped during decode"),
-            RECORD,
-        )
-        .into());
-    }
-    let first_load = || -> VmError {
-        NotYet::not_read(
-            "the globals definition's first load, which numbers the challenge list",
-            GLOBALS_RECORD,
-        )
-        .into()
-    };
-    let gdef = match vm.space.read(globals, PropAddr::scalar(p_gd))? {
-        Value::Object(Some(o)) => *o,
-        Value::Object(None) | Value::None => return Err(first_load()),
-        other => {
-            return Err(VmError::Script {
-                function: what.to_string(),
-                message: format!("TheGlobalsDefinition holds {}, expected object", other.kind_name()),
-            });
-        }
-    };
-
-    if vm.defs.is_unloaded(&vm.space, gdef) {
-        return Err(NotYet::not_read(
-            "the globals definition's lazy load (the handle is not loaded, and a load is a write)",
-            GLOBALS_RECORD,
-        )
-        .into());
-    }
-    if vm.defs.is_failed(&vm.space, gdef) {
-        return Err(VmError::Script {
-            function: what.to_string(),
-            message: "TheGlobalsDefinition failed to load".to_string(),
-        });
-    }
-
-    let gdef_class = vm.space.heap.get(gdef)?.class;
-    match vm.space.classes.by_path("WillowGame.GlobalsDefinition") {
-        Some(gd_base) if vm.space.classes.is_child_of(gdef_class, gd_base) => {}
-        Some(_) => return Err(first_load()),
-        None if !vm.defs.packages().paths_named("WillowGame").is_empty() => {
-            return Err(NotYet::not_read(
-                "the class WillowGame.GlobalsDefinition, not loaded (a class load is a write)",
-                GLOBALS_RECORD,
-            )
-            .into());
-        }
-        None => return Err(first_load()),
-    }
-
-    let Some(p_prof) = vm.space.prop(gdef_class, "WeaponProficiencySkills") else {
-        return Ok(None);
-    };
-    let Some(decl) = vm.space.classes.decl(p_prof) else {
-        return Err(VmError::Script {
-            function: what.to_string(),
-            message: "WeaponProficiencySkills has no declaration".to_string(),
-        });
-    };
-    if decl.array_dim != 1
-        || !matches!(&decl.kind, PropKind::Array(inner) if matches!(**inner, PropKind::Object { .. }))
-    {
-        return Err(VmError::Script {
-            function: what.to_string(),
-            message: format!(
-                "WeaponProficiencySkills is declared as {:?}[{}], expected array of object references",
-                decl.kind, decl.array_dim
-            ),
-        });
-    }
-    if vm.defs.is_skipped_or_inherited(&vm.space, gdef, p_prof) {
-        return Err(NotYet::not_read(
-            format!("{what}: GlobalsDefinition.WeaponProficiencySkills was skipped during decode"),
-            RECORD,
-        )
-        .into());
-    }
-    let val = vm.space.read(gdef, PropAddr::scalar(p_prof))?;
-    let Some(items) = val.elements() else {
-        return Err(VmError::Script {
-            function: what.to_string(),
-            message: format!("WeaponProficiencySkills holds {}, expected array", val.kind_name()),
-        });
-    };
-    let mut profs = Vec::with_capacity(items.len());
-    for entry in items {
-        match entry {
-            Value::Object(Some(o)) => profs.push(*o),
-            Value::Object(None) | Value::None => {}
-            other => {
-                return Err(VmError::Script {
-                    function: what.to_string(),
-                    message: format!(
-                        "WeaponProficiencySkills entry holds {}, expected object reference",
-                        other.kind_name()
-                    ),
-                });
-            }
-        }
-    }
-    Ok(Some(profs))
-}
-
 /// Binds `WillowGame.PlayerSkillTree.Initialize` idempotently (zero duplicate keys and zero `native_shadows()`
 /// when both [`Pack`] and [`init::Pack`] register on one VM).
 pub fn register_initialize(vm: &mut Vm) -> Result<(), VmError> {
@@ -1190,6 +1621,60 @@ pub fn register_initialize(vm: &mut Vm) -> Result<(), VmError> {
         vm,
         init,
         Rc::new(move |c: &mut NativeCall<'_>| {
+            if c.vm.parity == ParityMode::Off {
+                let this = resident_skill_tree(c, init)?;
+                let trees = install(c.vm)?;
+                if trees
+                    .try_borrow()
+                    .map_err(|_| VmError::ServiceBorrowed("ow_skills::tree::Trees"))?
+                    .get(this)
+                    .is_some()
+                {
+                    return Ok(Value::None);
+                }
+                let writes_before = c.vm.space.heap.committed_writes();
+                let loads_before = c.vm.defs.load_transitions();
+                let class_loads_before = c.vm.class_code_loads();
+                let def = obj_arg(c, 0)?;
+                if let Some(def_ref) = def {
+                    require_class_defined(c.vm, def_ref, "PlayerSkillTree.Initialize: SkillTreeDefinition")?;
+                    if !is_a(&c.vm.space, def_ref, "WillowGame.SkillTreeDefinition")
+                        .map_err(SkillError::from)?
+                    {
+                        return Err(script_err(
+                            init,
+                            "SkillTreeDef is not a WillowGame.SkillTreeDefinition",
+                        ));
+                    }
+                    preflight_tree_resident(c.vm, def_ref)?;
+                }
+                let profs = read_proficiencies_preflight(c.vm, init)?;
+                let built: Result<SkillTree, VmError> =
+                    load_free("PlayerSkillTree.Initialize", || {
+                        let mut cx = EvalCx::new(&mut *c.vm);
+                        let d = match def {
+                            Some(def_ref) => read_tree(&mut cx, def_ref)?,
+                            None => TreeDef::empty(),
+                        };
+                        Ok(SkillTree::initialize(&mut cx, d, Some(&profs))?)
+                    });
+                let tree = match built {
+                    Ok(t) => t,
+                    Err(VmError::NotYet(n))
+                        if c.vm.space.heap.committed_writes() != writes_before
+                            || c.vm.defs.load_transitions() != loads_before
+                            || c.vm.class_code_loads() != class_loads_before =>
+                    {
+                        return Err(n.after_partial_writes().into());
+                    }
+                    Err(e) => return Err(e),
+                };
+                trees
+                    .try_borrow_mut()
+                    .map_err(|_| VmError::ServiceBorrowed("ow_skills::tree::Trees"))?
+                    .put(this, tree);
+                return Ok(Value::None);
+            }
             let this = this_tree(c, init)?;
             let trees = install(c.vm)?;
             if trees
@@ -1207,34 +1692,10 @@ pub fn register_initialize(vm: &mut Vm) -> Result<(), VmError> {
                 )
                 .into());
             };
-            let writes_before = c.vm.space.heap.committed_writes();
-            let loads_before = c.vm.defs.load_transitions();
-            let profs = if c.vm.parity == ParityMode::Off {
-                let profs = read_globals_proficiencies(c.vm, init)?;
-                if let Some(list) = profs.as_deref() {
-                    for &p in list {
-                        guard_resident_skill_props(c.vm, p, init)?;
-                    }
-                }
-                profs
-            } else {
-                None
-            };
-            let built: Result<SkillTree, VmError> = (|| {
+            let tree = {
                 let mut cx = EvalCx::new(&mut *c.vm);
                 let d = read_tree(&mut cx, def)?;
-                Ok(SkillTree::initialize(&mut cx, d, profs.as_deref())?)
-            })();
-            let tree = match built {
-                Ok(t) => t,
-                Err(VmError::NotYet(n))
-                    if c.vm.parity == ParityMode::Off
-                        && (c.vm.space.heap.committed_writes() != writes_before
-                            || c.vm.defs.load_transitions() != loads_before) =>
-                {
-                    return Err(n.after_partial_writes().into());
-                }
-                Err(e) => return Err(e),
+                SkillTree::initialize(&mut cx, d, None)?
             };
             trees
                 .try_borrow_mut()
@@ -1670,17 +2131,22 @@ pub fn register_all_skills_of_type(vm: &mut Vm) -> Result<(), VmError> {
     register_query_natives(vm)
 }
 
-/// The tree natives as a [`NativePack`]: `Initialize` builds the [`SkillTree`] of the object (a second call is a
-/// no-op, as the record says) marked as built without the globals' proficiencies (the field is not named in the
-/// record), so every answer about a proficiency is `NotYet`; the others read or change it. Not bound:
-/// `GetSkillState`, `GetBranchState` and `GetTierState`, whose out structs this crate does not write yet (Open; the
-/// installed `ServerUpgradeSkill` calls `GetSkillState`, so a spend through the script stops there).
+/// The tree natives as a [`NativePack`]:
+/// - `ParityMode::Reference`: keeps the six legacy `NATIVE_PATHS` bindings unchanged (`Initialize` without globals'
+///   proficiencies, `GetSkillState`/`GetBranchState`/`GetTierState`/`RegisterListener`/`UnRegisterListener` unbound).
+/// - `ParityMode::Off`: `Initialize` supports `None` and loads `GlobalsDefinition.WeaponProficiencySkills` with
+///   load-free preflight; `UpgradeSkill` enforces the grade-1 `Action`/`Kill` `PlayerStats` hook; binds
+///   `GetSkillState`, `GetBranchState`, `GetTierState` (with untouched-on-miss and layout-capped accounting),
+///   `RegisterListener` / `UnRegisterListener`, and uninitialized-safe query natives (`AllSkillsOfType`, `AllSkills`,
+///   `HasTrainedASkillOfType`, `GetActionSkill`) via [`register_query_natives`] (all UNVERIFIED in the running game;
+///   NATIVE_MAYA_SKILL_TREE_GAPS.md & NATIVE_L3_L5_TAIL.md).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Pack;
 
 impl NativePack for Pack {
     fn register(&self, vm: &mut Vm) -> Result<(), VmError> {
         install(vm)?;
+        install_listeners(vm)?;
         register_player_skill_query(vm)?;
         register_current_proficiency_skill_query(vm)?;
         let [_init, upgrade, set, spent, action, _trained] = NATIVE_PATHS;
@@ -1691,6 +2157,33 @@ impl NativePack for Pack {
             upgrade,
             Rc::new(move |c: &mut NativeCall<'_>| {
                 let skill = obj_arg(c, 0)?;
+                if c.vm.parity == ParityMode::Off {
+                    let this = resident_skill_tree(c, upgrade)?;
+                    let Some(s) = skill else {
+                        return Ok(Value::Bool(false));
+                    };
+                    let state = {
+                        let trees = install(c.vm)?;
+                        let guard = trees
+                            .try_borrow()
+                            .map_err(|_| VmError::ServiceBorrowed("ow_skills::tree::Trees"))?;
+                        match guard.get(this) {
+                            None => None,
+                            Some(t) => Some(matches!(
+                                t.would_upgrade_zero_to_one(s)?,
+                                Some(SkillType::Action | SkillType::Kill)
+                            )),
+                        }
+                    };
+                    let Some(needs_stats_check) = state else {
+                        // Uninitialized tree in Off: returns false with zero writes (§1.2 item 2, §1.3).
+                        return Ok(Value::Bool(false));
+                    };
+                    if needs_stats_check {
+                        preflight_upgrade_player_stats(c.vm, this, upgrade)?;
+                    }
+                    return with_tree(c, upgrade, |cx, t| Ok(Value::Bool(t.upgrade(cx, s)?)));
+                }
                 with_tree(c, upgrade, |cx, t| {
                     Ok(Value::Bool(match skill {
                         Some(s) => t.upgrade(cx, s)?,
@@ -1704,18 +2197,23 @@ impl NativePack for Pack {
             set,
             Rc::new(move |c: &mut NativeCall<'_>| {
                 let skill = obj_arg(c, 0)?;
-                let grade = match c.arg(1)? {
-                    Value::Int(i) => *i,
-                    other => {
-                        return Err(VmError::Script {
-                            function: set.to_string(),
-                            message: format!(
-                                "SkillGrade: expected an int, found {}",
-                                other.kind_name()
-                            ),
-                        });
-                    }
-                };
+                let grade = int_arg(c, 1, "SkillGrade", set)?;
+                if c.vm.parity == ParityMode::Off {
+                    let this = resident_skill_tree(c, set)?;
+                    let trees = install(c.vm)?;
+                    let mut guard = trees
+                        .try_borrow_mut()
+                        .map_err(|_| VmError::ServiceBorrowed("ow_skills::tree::Trees"))?;
+                    let Some(t) = guard.get_mut(this) else {
+                        // Uninitialized tree in Off: returns false with zero writes (§1.2 item 3, §1.3).
+                        return Ok(Value::Bool(false));
+                    };
+                    let mut cx = EvalCx::new(&mut *c.vm);
+                    return Ok(Value::Bool(match skill {
+                        Some(s) => t.set_grade(&mut cx, s, grade)?,
+                        None => false,
+                    }));
+                }
                 with_tree(c, set, |cx, t| {
                     Ok(Value::Bool(match skill {
                         Some(s) => t.set_grade(cx, s, grade)?,
@@ -1728,10 +2226,216 @@ impl NativePack for Pack {
             vm,
             spent,
             Rc::new(move |c: &mut NativeCall<'_>| {
+                if c.vm.parity == ParityMode::Off {
+                    let this = resident_skill_tree(c, spent)?;
+                    let trees = install(c.vm)?;
+                    let guard = trees
+                        .try_borrow()
+                        .map_err(|_| VmError::ServiceBorrowed("ow_skills::tree::Trees"))?;
+                    let Some(t) = guard.get(this) else {
+                        // Uninitialized tree in Off: returns 0 (§1.2 item 7, §1.3).
+                        return Ok(Value::Int(0));
+                    };
+                    return Ok(Value::Int(t.points_spent()?));
+                }
                 with_tree(c, spent, |_, t| Ok(Value::Int(t.points_spent()?)))
             }),
         )?;
-        if vm.parity != ParityMode::Off {
+        if vm.parity == ParityMode::Off {
+            let [get_skill, get_branch, get_tier, reg_listener, unreg_listener] = OFF_NATIVE_PATHS;
+            bind(
+                vm,
+                get_skill,
+                Rc::new(move |c: &mut NativeCall<'_>| {
+                    let this = resident_skill_tree(c, get_skill)?;
+                    let skill = obj_arg(c, 0)?;
+                    let (out_ty, slots) = preflight_out_struct(
+                        c,
+                        1,
+                        &[
+                            ("SkillDefinition", FieldWant::Object),
+                            ("ParentBranchDefinition", FieldWant::Object),
+                            ("TierNumber", FieldWant::Int),
+                            ("SkillGrade", FieldWant::Int),
+                            ("bIsUnlocked", FieldWant::Bool),
+                        ],
+                        get_skill,
+                    )?;
+                    let Some(skill) = skill else {
+                        return Ok(Value::Bool(false));
+                    };
+                    let trees = install(c.vm)?;
+                    let found = {
+                        let guard = trees
+                            .try_borrow()
+                            .map_err(|_| VmError::ServiceBorrowed("ow_skills::tree::Trees"))?;
+                        match guard.get(this) {
+                            Some(t) => {
+                                let mut cx = EvalCx::new(&mut *c.vm);
+                                t.skill_state(&mut cx, skill)?
+                                    .map(|st| (st, st.branch.map(|b| t.def().branches[b].object)))
+                            }
+                            None => None,
+                        }
+                    };
+                    let Some((st, branch_obj)) = found else {
+                        return Ok(Value::Bool(false));
+                    };
+                    let tier_i32 = i32::try_from(st.tier)
+                        .map_err(|_| script_err(get_skill, "TierNumber overflows i32"))?;
+                    write_out_struct(
+                        c,
+                        1,
+                        out_ty,
+                        &[
+                            (slots[0], Value::Object(Some(st.definition))),
+                            (slots[1], Value::Object(branch_obj)),
+                            (slots[2], Value::Int(tier_i32)),
+                            (slots[3], Value::Int(st.grade)),
+                            (slots[4], Value::Bool(st.unlocked)),
+                        ],
+                        get_skill,
+                    )?;
+                    Ok(Value::Bool(true))
+                }),
+            )?;
+            bind(
+                vm,
+                get_branch,
+                Rc::new(move |c: &mut NativeCall<'_>| {
+                    let this = resident_skill_tree(c, get_branch)?;
+                    let branch = obj_arg(c, 0)?;
+                    let (out_ty, slots) = preflight_out_struct(
+                        c,
+                        1,
+                        &[
+                            ("BranchDefinition", FieldWant::Object),
+                            ("PointsSpentInBranch", FieldWant::Int),
+                            ("MaxPointsForBranch", FieldWant::Int),
+                            ("bIsUnlocked", FieldWant::Bool),
+                        ],
+                        get_branch,
+                    )?;
+                    let Some(branch) = branch else {
+                        return Ok(Value::Bool(false));
+                    };
+                    let trees = install(c.vm)?;
+                    let found = {
+                        let guard = trees
+                            .try_borrow()
+                            .map_err(|_| VmError::ServiceBorrowed("ow_skills::tree::Trees"))?;
+                        match guard.get(this) {
+                            Some(t) => t.branch_state(branch)?,
+                            None => None,
+                        }
+                    };
+                    let Some(st) = found else {
+                        return Ok(Value::Bool(false));
+                    };
+                    write_out_struct(
+                        c,
+                        1,
+                        out_ty,
+                        &[
+                            (slots[0], Value::Object(Some(branch))),
+                            (slots[1], Value::Int(st.points)),
+                            (slots[2], Value::Int(st.max_points)),
+                            (slots[3], Value::Bool(st.unlocked)),
+                        ],
+                        get_branch,
+                    )?;
+                    Ok(Value::Bool(true))
+                }),
+            )?;
+            bind(
+                vm,
+                get_tier,
+                Rc::new(move |c: &mut NativeCall<'_>| {
+                    let this = resident_skill_tree(c, get_tier)?;
+                    let branch = obj_arg(c, 0)?;
+                    let tier_num = int_arg(c, 1, "TierNumber", get_tier)?;
+                    let (out_ty, slots) = preflight_out_struct(
+                        c,
+                        2,
+                        &[
+                            ("ParentBranchDefinition", FieldWant::Object),
+                            ("TierNumber", FieldWant::Int),
+                            ("PointsSpentInTier", FieldWant::Int),
+                            ("bIsUnlocked", FieldWant::Bool),
+                        ],
+                        get_tier,
+                    )?;
+                    let Some(branch) = branch else {
+                        return Ok(Value::Bool(false));
+                    };
+                    let Ok(tier_idx) = usize::try_from(tier_num) else {
+                        return Ok(Value::Bool(false));
+                    };
+                    let trees = install(c.vm)?;
+                    let found = {
+                        let guard = trees
+                            .try_borrow()
+                            .map_err(|_| VmError::ServiceBorrowed("ow_skills::tree::Trees"))?;
+                        match guard.get(this) {
+                            Some(t) => t.tier_state(branch, tier_idx)?,
+                            None => None,
+                        }
+                    };
+                    let Some(st) = found else {
+                        return Ok(Value::Bool(false));
+                    };
+                    write_out_struct(
+                        c,
+                        2,
+                        out_ty,
+                        &[
+                            (slots[0], Value::Object(Some(branch))),
+                            (slots[1], Value::Int(tier_num)),
+                            (slots[2], Value::Int(st.points)),
+                            (slots[3], Value::Bool(st.unlocked)),
+                        ],
+                        get_tier,
+                    )?;
+                    Ok(Value::Bool(true))
+                }),
+            )?;
+            bind(
+                vm,
+                reg_listener,
+                Rc::new(move |c: &mut NativeCall<'_>| {
+                    let this = resident_skill_tree(c, reg_listener)?;
+                    let listener = interface_or_obj_arg(c, 0, reg_listener)?;
+                    if let Some(l) = listener {
+                        let listeners = install_listeners(c.vm)?;
+                        listeners
+                            .try_borrow_mut()
+                            .map_err(|_| {
+                                VmError::ServiceBorrowed("ow_skills::tree::TreeListeners")
+                            })?
+                            .register(this, l);
+                    }
+                    Ok(Value::None)
+                }),
+            )?;
+            bind(
+                vm,
+                unreg_listener,
+                Rc::new(move |c: &mut NativeCall<'_>| {
+                    let this = resident_skill_tree(c, unreg_listener)?;
+                    let listener = interface_or_obj_arg(c, 0, unreg_listener)?;
+                    if let Some(l) = listener {
+                        let listeners = install_listeners(c.vm)?;
+                        listeners
+                            .try_borrow_mut()
+                            .map_err(|_| {
+                                VmError::ServiceBorrowed("ow_skills::tree::TreeListeners")
+                            })?
+                            .unregister(this, l);
+                    }
+                    Ok(Value::None)
+                }),
+            )?;
+        } else {
             bind(
                 vm,
                 action,
