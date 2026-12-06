@@ -4783,7 +4783,7 @@ mod resource_pool_gaps {
             );
             assert_eq!(Counters::read(&w.vm), before, "0 heap writes / 0 loads on resident PlayerController query");
 
-            // 2. Unresolved interface table entry refuses NotRead load-free without mutating DefStore.
+            // 2. Unresolved interface table entry refuses LayerAbsent("ow-defs") load-free without mutating DefStore.
             let unresolved_ctrl = ow_vm::interp::instantiate_from_defaults(&mut w.vm, unresolved_cls).unwrap();
             let before_unres = Counters::read(&w.vm);
             let err = w
@@ -4791,8 +4791,8 @@ mod resource_pool_gaps {
                 .engine_query(EngineQuery::ResourcePool { resource: res }, unresolved_ctrl)
                 .unwrap_err();
             assert!(
-                matches!(err, AttrError::NotYet(ref n) if n.missing == Missing::NotRead && n.what.contains("unresolved entry")),
-                "unresolved interface entry must refuse NotRead load-free, got {err:?}"
+                matches!(err, AttrError::NotYet(ref n) if n.missing == Missing::LayerAbsent("ow-defs") && n.what.contains("unresolved entry")),
+                "unresolved interface entry must refuse LayerAbsent(\"ow-defs\") load-free, got {err:?}"
             );
             assert_eq!(Counters::read(&w.vm), before_unres, "0 heap writes / 0 loads on unresolved interface refusal");
 
