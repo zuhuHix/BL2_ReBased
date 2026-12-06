@@ -55,26 +55,27 @@ This note closes all **12** remaining `NotRead` stops across two native modules:
 
 Status: **UNVERIFIED** in the running game (high confidence from binary inspection).
 
-During actor spawn, world actor spawning calls `Engine.Actor.ForceUpdateComponents(bCollisionUpdate = false, bTransformOnly = false)`
-after setting `Location` and `Rotation`:
+Behavioral contract for `Engine.Actor.ForceUpdateComponents(bCollisionUpdate = false, bTransformOnly = false)` during
+actor spawn (after `Location` and `Rotation` are set):
 
-1. **Gameplay gate:** When the engine's active gameplay-mode flag is set (always true during gameplay, false in editor
-   commandlets), `ForceUpdateComponents` first invokes `MarkComponentsAsDirty(bTransformOnly = false)`:
-   - Copies `this.AllComponents` into a temporary local snapshot array.
-   - Iterates each non-null component `c` in the snapshot in order:
-     - **When `this.bStatic` is false (all spawned dynamic actors):** calls `c.BeginDeferredReattach()` (because
-       `bTransformOnly` is false; if `bTransformOnly` were true it would call `BeginDeferredUpdateTransform()`):
-       - Sets `c.bNeedsReattach = true`.
-       - If `c.Owner` is null: adds `c` to the world's global deferred-reattach list.
-       - If `c.Owner` is non-null and (`c.Owner.bStatic` is true OR `c.Owner.bTickIsDisabled` is true), and `c.Owner`
-         passes the actor guards (`!bDeleteMe`, not pending kill, not class default object, not archetype): calls
-         `c.Owner.UpdateComponentsInternal(false)` immediately.
-     - **When `this.bStatic` is true:** if `c.bAttached` is true, calls `c.Detach(false)` (for `ActorComponent` /
-       `AIComponent`: clears `c.bAttached = false` and removes `c` from `c.Owner.AllComponents`), then clears
-       `c.Scene = None` and `c.Owner = None`. After finishing the snapshot loop, if `!this.IsTemplate()` and the actor
-       guards pass, calls `this.UpdateComponentsInternal(false)`.
-2. **Actor guards and main pass:** `ForceUpdateComponents` then checks `!this.bDeleteMe`, not pending kill, and neither
-   class-default nor archetype flags, and calls `this.UpdateComponentsInternal(bCollisionUpdate = false)`.
+- **Inputs:** the actor's `AllComponents`, `bStatic`, `bDeleteMe`, pending-kill/template/CDO/archetype flags, each
+  component's `bAttached` and `Owner` (plus `Owner.bStatic` and `Owner.bTickIsDisabled`), and the engine's active
+  gameplay-mode flag (true during gameplay, false in editor commandlets).
+- **Observable results:**
+  - **Dynamic actors (`bStatic == false`, active gameplay):** every non-null component in `AllComponents` receives
+    `bNeedsReattach = true`. Unowned components (`Owner == None`) enqueue onto the world's global deferred-reattach
+    list; owned components whose live non-template `Owner` has `bStatic` or `bTickIsDisabled` trigger an immediate
+    `Owner.UpdateComponentsInternal(false)`.
+  - **Static actors (`bStatic == true`, active gameplay):** attached entries in `AllComponents` are detached (clearing
+    `bAttached = false` and removing them from `Owner.AllComponents`), have `Scene` and `Owner` cleared to `None`, and
+    the actor runs `UpdateComponentsInternal(false)` if live and non-template.
+  - **Main attach pass:** when the actor is live (not `bDeleteMe`, not pending kill, and neither CDO nor archetype),
+    `UpdateComponentsInternal(bCollisionUpdate = false)` runs over `Components`.
+- **Side effects and observable ordering constraints:**
+  - The dirty-marking pre-pass snapshots `AllComponents` and completes before the main `UpdateComponentsInternal(false)`
+    pass runs, so components present in both `AllComponents` and `Components` enter the main pass with
+    `bNeedsReattach == true` (which causes attach or detach-then-reattach to clear `bNeedsReattach` back to `false`).
+  - `bTransformOnly = true` (outside spawn) marks `BeginDeferredUpdateTransform` instead of `BeginDeferredReattach`.
 
 **Host implementation guidance:**
 
@@ -107,18 +108,17 @@ flags on that shared object.
 
 Status: **UNVERIFIED** in the running game (high confidence from binary inspection).
 
-`Engine.Actor.UpdateComponentsInternal(false)` does **not** deduplicate `this.Components`; it calls `ConditionalAttach` once
-per non-null slot in array order. On the second visit to a component `c` that was already attached on its first visit:
+Behavioral contract when the same component `c` appears more than once in `Actor.Components` during
+`UpdateComponentsInternal(false)`:
 
-1. The first visit's `Attach` cleared `c.bNeedsReattach = false` and `c.bNeedsUpdateTransform = false`, set
-   `c.Owner = actor`, and (for any valid `ActorComponent` whose own `Attach()` runs, including all `AIComponent`
-   classes and primitive components in the engine) set `c.bAttached = true` and appended `c` once to
-   `actor.AllComponents`.
-2. On the second visit, `ConditionalAttach` sees `c.bAttached == true`, `c.bNeedsReattach == false`, and
-   `c.bNeedsUpdateTransform == false`. It skips both detach/reattach and transform refresh completely, clears
-   `c.bSkipChildComponentUpdate = false`, and runs the child-component update virtual.
-3. Crucially, `c` is **not** appended to `actor.AllComponents` a second time, and `Owner`, `bAttached`,
-   `bNeedsReattach`, and `bNeedsUpdateTransform` are unchanged.
+- **Inputs:** `Actor.Components` containing repeated references to component `c`.
+- **Observable results:** the first occurrence attaches `c` (setting `Owner = actor`, `bAttached = true`, clearing
+  `bNeedsReattach` and `bNeedsUpdateTransform`, and appending `c` once to `actor.AllComponents`). Every subsequent
+  occurrence in the same pass observes `bAttached == true` with both dirty flags clear, leaving `Owner`, `bAttached`,
+  `bNeedsReattach`, `bNeedsUpdateTransform`, and `actor.AllComponents` unchanged (never appending `c` a second time).
+- **Side effects and observable ordering constraints:** `UpdateComponentsInternal` does not deduplicate up front; array
+  order determines which occurrence performs the attach, and later visits only clear `bSkipChildComponentUpdate = false`
+  and run the child-component update hook.
 
 **Host implementation guidance:**
 
@@ -130,32 +130,29 @@ per non-null slot in array order. On the second visit to a component `c` that wa
 
 Status: **UNVERIFIED** in the running game (high confidence from binary inspection).
 
-`Engine.ActorComponent.ConditionalAttach(InScene, InOwner, LocalToWorld, InDrawScale3D, bCollisionUpdate)` executes the
-following exact sequence when `bCollisionUpdate` is false:
+Behavioral contract for `Engine.ActorComponent.ConditionalAttach(InScene, InOwner, LocalToWorld, InDrawScale3D,
+bCollisionUpdate = false)`:
 
-1. Sets `this.bSkipChildComponentUpdate = true`.
-2. Checks `this.bAttached`:
-   - **If `this.bAttached` is true:**
-     - **If `this.bNeedsReattach` is true:**
-       1. Calls `this.Detach(bWillReattach = true)`. For `ActorComponent` and all 5 `AIComponent` classes, `Detach`
-          clears `this.bAttached = false` and, when `this.Owner != None`, removes `this` from `this.Owner.AllComponents`.
-       2. Clears `this.Scene = None` and `this.Owner = None`.
-       3. Falls through to full `Attach(InScene, InOwner, LocalToWorld, InDrawScale3D)` (step 3 below).
-     - **Else if `this.bNeedsUpdateTransform` is true:**
-       1. Calls `ConditionalUpdateTransform(LocalToWorld, InDrawScale3D)`: clears `this.bNeedsUpdateTransform = false`,
-          sets parent-to-world transform and owner scale, and (since `this.bAttached` is true) calls virtual
-          `UpdateTransform()`. For all 5 `AIComponent` classes, `UpdateTransform()` is an exact no-op; for primitives,
-          it updates non-reflected render/bounds state. `Owner`, `Scene`, `bAttached`, and `AllComponents` are
-          untouched.
-     - **Else (neither `bNeedsReattach` nor `bNeedsUpdateTransform` is set):**
-       - Does nothing inside step 2 (`Owner`, `Scene`, `bAttached`, `bNeedsReattach`, `bNeedsUpdateTransform`, and
-         `AllComponents` are all untouched).
-   - **If `this.bAttached` is false:**
-     - Runs full `Attach(InScene, InOwner, LocalToWorld, InDrawScale3D)`: clears `bNeedsReattach = false` and
-       `bNeedsUpdateTransform = false`, writes `Scene = InScene` and `Owner = InOwner`, sets transform/scale, and when
-       `IsValidComponent()` returns true runs the component's own `Attach()` virtual (`bAttached = true` and append
-       to `Owner.AllComponents`).
-3. Clears `this.bSkipChildComponentUpdate = false`, and runs the child-component update virtual.
+- **Inputs:** the target scene, `InOwner`, local-to-world transform, optional `InDrawScale3D`, and the component's
+  current `bAttached`, `bNeedsReattach`, `bNeedsUpdateTransform`, `Owner`, and validity (`IsValidComponent()`).
+- **Observable results (by current state):**
+  - **`bAttached == false`:** performs a full attach — clears `bNeedsReattach` and `bNeedsUpdateTransform` to `false`,
+    sets `Scene = InScene` and `Owner = InOwner`, applies transform/scale, and when `IsValidComponent()` holds sets
+    `bAttached = true` and appends the component to `InOwner.AllComponents`.
+  - **`bAttached == true`, `bNeedsReattach == true`:** detaches first (for `ActorComponent` and all 5 `AIComponent`
+    classes: clears `bAttached = false`, removes the component from its prior `Owner.AllComponents` when owned, and
+    clears `Scene` and `Owner` to `None`), then performs the full attach above.
+  - **`bAttached == true`, `bNeedsReattach == false`, `bNeedsUpdateTransform == true`:** clears
+    `bNeedsUpdateTransform = false`, applies transform/scale, and runs `UpdateTransform()` (exact no-op for all 5
+    `AIComponent` classes; non-reflected render/bounds refresh for primitives); `Owner`, `Scene`, `bAttached`, and
+    `AllComponents` remain unchanged.
+  - **`bAttached == true`, `bNeedsReattach == false`, `bNeedsUpdateTransform == false`:** leaves `Owner`, `Scene`,
+    `bAttached`, `bNeedsReattach`, `bNeedsUpdateTransform`, and `AllComponents` completely unchanged.
+- **Side effects and observable ordering constraints:**
+  - `bSkipChildComponentUpdate` is held `true` across the attach/reattach/transform work and cleared to `false` before
+    the child-component update hook runs at exit.
+  - Detach precedes reattach when both `bAttached` and `bNeedsReattach` are true, so reattaching to the same owner
+    removes the prior `AllComponents` entry before appending the new one.
 
 **Host implementation guidance:**
 
@@ -250,42 +247,33 @@ This also resolves the previously "by fit" health pair in `NATIVE_LINKS_3_4_TAIL
 
 Status: **UNVERIFIED** in the running game (high confidence from binary inspection).
 
-In step 8 of `HitRegionHelper.AddDamageToHitRegion`, the helper iterates `Owner.GeneratedEvents` in array order. For
-each non-null entry whose class is `WillowGame.SeqEvent_TakeHitRegionDamage` (or any subclass; none exist in the cooked
-packages), it calls `HandleDamage(Owner, InstigatedBy, DamageType, DamageTypeDefinition, (int)FinalDamage, HitRegion)`
-(truncating `FinalDamage` toward zero to a 32-bit signed integer before widening back to `float` inside `HandleDamage`):
+Behavioral contract for `Owner.GeneratedEvents` entries of class `WillowGame.SeqEvent_TakeHitRegionDamage` (no cooked
+subclasses exist) notified by `HitRegionHelper.AddDamageToHitRegion`:
 
-1. **Six write-free early-exit gates (in exact order; if any fails, returns with zero writes):**
-   1. `Owner` is null.
-   2. `this.bEnabled` (on `SequenceEvent`) is false.
-   3. `Damage < this.MinDamageAmount` (float comparison).
-   4. `IsValidDamageType(DamageType, HitRegion)` is false:
-      - If `this.DamageTypes` is non-empty and does not contain `DamageType` (exact class pointer match): false.
-      - Else if `this.IgnoreDamageTypes` is non-empty and contains `DamageType`: false.
-      - Else if `this.DamageHitRegion` is non-null and `this.DamageHitRegion != HitRegion`: false.
-      - Otherwise true.
-   5. `IsValidDamageTypeDefinition(DamageTypeDefinition, HitRegion)` is false:
-      - If `this.DamageTypeDefinitions` is non-empty and does not contain `DamageTypeDefinition` (exact object match):
-        false.
-      - Else if `this.IgnoreDamageTypeDefinitions` is non-empty and contains `DamageTypeDefinition`: false.
-      - Else if `this.DamageHitRegion` is non-null and `this.DamageHitRegion != HitRegion`: false.
-      - Otherwise true.
-   6. `this.bPlayerOnly` (on `SequenceEvent`) is true AND (`InstigatedBy` is null OR `!InstigatedBy.IsPlayer()`).
-2. **Accumulation and threshold check:**
-   - Adds `Damage` to `this.CurrentDamage` (`this.CurrentDamage += Damage`).
-   - Computes `target`:
-     - If `this.UsePercentOfMaxHealthLimit` is true AND `Owner` is a `Pawn`:
-       `target = Owner.GetMaxHealth() * HitRegion.PercentOfMaxHealthLimit`.
-     - Otherwise: `target = this.DamageThreshold`.
-   - If `this.CurrentDamage < target - 0.001`: returns immediately (only `this.CurrentDamage` was updated; Kismet is
-     **not** activated).
-3. **Kismet activation (only when `this.CurrentDamage >= target - 0.001`):**
-   - If the world or `WorldInfo` is null, returns without activating (keeping the updated `CurrentDamage`).
-   - Checks whether the event was already activated on the current frame (`this.bActive` set AND
-     `this.ActivationTime == WorldInfo.TimeSeconds`).
-   - Calls `this.CheckActivate(Owner, InstigatedBy, bTest = false, ...)`.
-   - If activation succeeds: iterates linked `"Damage Taken"` float variables (adding `this.CurrentDamage` if
-     already activated this frame, else overwriting with `this.CurrentDamage`) and resets `this.CurrentDamage = 0.0`.
+- **Inputs:** `Owner`, `InstigatedBy`, `DamageType` (class), `DamageTypeDefinition` (object), `Damage` (`FinalDamage`
+  truncated toward zero to a 32-bit signed integer and widened back to `float`), `HitRegion`, and the event's filter and
+  accumulator properties (`bEnabled`, `MinDamageAmount`, `DamageTypes`, `IgnoreDamageTypes`, `DamageTypeDefinitions`,
+  `IgnoreDamageTypeDefinitions`, `DamageHitRegion`, `bPlayerOnly`, `UsePercentOfMaxHealthLimit`, `DamageThreshold`,
+  `CurrentDamage`, `bActive`, `ActivationTime`).
+- **Observable results:**
+  - **Filtered out (zero writes):** no state changes and no activation occur if any of the six filter conditions fails:
+    `Owner` is null; `bEnabled` is false; `Damage < MinDamageAmount`; `DamageType` fails `IsValidDamageType` (excluded
+    by non-empty `DamageTypes` allowlist, present in `IgnoreDamageTypes`, or `DamageHitRegion` set and not equal to
+    `HitRegion`); `DamageTypeDefinition` fails `IsValidDamageTypeDefinition` (excluded by non-empty
+    `DamageTypeDefinitions`, present in `IgnoreDamageTypeDefinitions`, or `DamageHitRegion` set and not equal to
+    `HitRegion`); or `bPlayerOnly` is true while `InstigatedBy` is null or not a player (`!InstigatedBy.IsPlayer()`).
+  - **Sub-threshold accumulation:** when all six gates pass, `CurrentDamage` increases by `Damage`. With
+    `target = Owner.GetMaxHealth() * HitRegion.PercentOfMaxHealthLimit` when `UsePercentOfMaxHealthLimit` is true and
+    `Owner` is a `Pawn` (else `DamageThreshold`), if `CurrentDamage < target - 0.001`, the event stops with only
+    `CurrentDamage` updated (no Kismet activation).
+  - **Threshold met (`CurrentDamage >= target - 0.001`):** when `WorldInfo` is present, invokes
+    `CheckActivate(Owner, InstigatedBy, bTest = false, ...)`. On successful activation, linked `"Damage Taken"` float
+    variables are updated (adding `CurrentDamage` if the event was already active on the same `WorldInfo.TimeSeconds`,
+    otherwise overwriting with `CurrentDamage`) and `CurrentDamage` resets to `0.0`. Without `WorldInfo` (or if
+    `CheckActivate` fails), `CurrentDamage` keeps the accumulated value.
+- **Side effects and observable ordering constraints:**
+  - Entries in `Owner.GeneratedEvents` are processed in array order; all six filter gates are pure reads preceding any
+    write to `CurrentDamage`, and `CurrentDamage` updates before `CheckActivate` runs.
 
 **Host implementation guidance:**
 
@@ -300,56 +288,46 @@ packages), it calls `HandleDamage(Owner, InstigatedBy, DamageType, DamageTypeDef
 
 Status: **UNVERIFIED** in the running game (high confidence from binary inspection).
 
-#### 3.4.1 Exact `DamageTriggers` filter (`GoreTriggerData`)
+Behavioral contract for each `DamageReactionData` entry `i` in `HitRegion.DamageTriggeredReactions`:
 
-For each `DamageReactionData` entry `i` in `HitRegion.DamageTriggeredReactions`:
-
-1. Skip if `bOnlyTriggeredOnOwnerDeath` is true and `dies` (`health - D < 0.01`) is false.
-2. Check threshold and repeatability:
-   - `threshold_mode = bDamageThreshold && !bOnlyTriggeredOnOwnerDeath` (note: when `bOnlyTriggeredOnOwnerDeath` is
-     true, `bDamageThreshold` is ignored so the crossing check `before < trigger` is not required).
-   - Must satisfy `PercentOfHealthTrigger <= after`, AND (`before < PercentOfHealthTrigger` OR `!threshold_mode`), AND
-     (`LastPctHealthForRunDamageTriggeredBehaviors[i] == 0.0` OR `bRepeatableEvent`).
-3. **If `reaction.DamageTriggers` (array of `BodyHitRegionDefinition.GoreTriggerData`) is non-empty:**
-   - Compute `recent_fraction = (M > 0.0) ? (recent1 / M) : 1.0`.
-   - Scan `reaction.DamageTriggers` in order; the reaction fires **only if** at least one `GoreTriggerData` entry
-     satisfies **all three**:
-     1. `entry.HealthPctDamageThreshold <= recent_fraction`,
-     2. `entry.DamageTypeTrigger == None` OR `entry.DamageTypeTrigger == DamageTypeDefinition`,
-     3. `entry.DamageSourceTrigger == None` OR `DamageType` is equal to or a subclass of `entry.DamageSourceTrigger`.
-   - If no entry matches, skip this reaction completely (zero writes, zero behaviors, zero replication).
-
-#### 3.4.2 Firing reaction execution (`PlayDamage`)
-
-When a reaction passes all checks above:
-
-1. **Gore censorship check (`ShouldCensorContent`):** Queries the per-frame cached engine censorship flag (false in
-   uncensored builds / headless Off).
-   - If `!ShouldCensorContent()` OR `!reaction.bCensored`:
-     - **Behavior event:** Raises the specialized behavior event named by `reaction.EventName` (inherited from
-       `IBehaviorProvider.SpecializedBehaviorEvent`) on `HitRegion.BehaviorProviderDefinition` through the consumer
-       handle with 5 arguments: `(InstigatedBy, local_hit_location, HitMomentum, DamageType, DamageTypeDefinition)`,
-       where `local_hit_location` is `HitLocation` transformed into `Owner`'s local space (`WorldToLocal`).
-     - **Consumer reaction hook (`WillowGame.IHitRegionConsumer.PlayDamageReaction`):**
-       - **`WillowPawn`:** If `reaction.DamageSpecialMove` is null, exact no-op. Otherwise, when `!dies` (or the pawn
-         has no death-special-move override), plays `reaction.DamageSpecialMove` via `SpecialMoveComponent` (play rate
-         1.0); when dying without override, sets `this.CurrentDeathAnimation = reaction.DamageSpecialMove` and updates
-         `this.bShouldRagdollAfterDeathAnim` from `this.MyDeathDef`.
-       - **`WillowInteractiveObject`:** If `reaction.DamageSpecialMove` is non-null, notifies its special-move/effect
-         hook and plays `reaction.DamageSpecialMove` on its `SpecialMoveComponent` (if non-null).
-       - **`WillowVehicle`:** Exact no-op.
-2. **Replication hook (`WillowGame.IHitRegionConsumer.ReplicateDamageEffect`):**
-   - **`WillowPawn`:** Only when `this.Role == ROLE_Authority` (enum value 3):
-     - If `ReplicatedGoreEffect.HitRegion != HitRegion`, OR `ReplicatedGoreEffect.InstigatedBy != InstigatedBy`, OR
-       `ReplicatedGoreEffect.Momentum != HitMomentum`, OR bit 0 of `ReplicatedGoreEffect.GoreDataIndex` differs from
-       the heal flag (`0` for damage): resets `ReplicatedGoreEffect.HitRegion = HitRegion` and
-       `ReplicatedGoreEffect.GoreDataIndex = 0`.
-     - Sets bit `1 << (reaction_index + 1)` in `ReplicatedGoreEffect.GoreDataIndex` (since `reaction_index != -1`).
-     - Writes `ReplicatedGoreEffect.HitLocation = HitLocation`, `ReplicatedGoreEffect.InstigatedBy = InstigatedBy`,
-       `ReplicatedGoreEffect.Momentum = HitMomentum`, and sets `this.bNetDirty = true`.
-   - **`WillowInteractiveObject` and `WillowVehicle`:** Exact no-op.
-3. **Record update:** Re-fetches the hit-region record in `HitRegionDamageList` (by `BodyHitRegion == HitRegion`) and
-   writes `LastPctHealthForRunDamageTriggeredBehaviors[i] = after`.
+- **Inputs:** the reaction definition (`bOnlyTriggeredOnOwnerDeath`, `bDamageThreshold`, `PercentOfHealthTrigger`,
+  `bRepeatableEvent`, `DamageTriggers`, `bCensored`, `EventName`, `DamageSpecialMove`), owner health/death state
+  (`dies = health - D < 0.01`, `before`, `after`, `M`, `recent1`), prior trigger record
+  (`LastPctHealthForRunDamageTriggeredBehaviors[i]`), `HitRegion`, `InstigatedBy`, `DamageType`, `DamageTypeDefinition`,
+  `HitLocation`, `HitMomentum`, and `ShouldCensorContent()`.
+- **Observable eligibility (filter contract):**
+  - A reaction is eligible only when all of the following hold:
+    - if `bOnlyTriggeredOnOwnerDeath` is true, `dies` must be true (and `bDamageThreshold` is ignored so no crossing
+      check `before < PercentOfHealthTrigger` is required);
+    - `PercentOfHealthTrigger <= after`, and either `before < PercentOfHealthTrigger` or
+      `!(bDamageThreshold && !bOnlyTriggeredOnOwnerDeath)`;
+    - either `LastPctHealthForRunDamageTriggeredBehaviors[i] == 0.0` or `bRepeatableEvent` is true;
+    - when `reaction.DamageTriggers` (`GoreTriggerData`) is non-empty, with `recent_fraction = (M > 0.0) ? (recent1 / M) : 1.0`,
+      at least one trigger entry satisfies `HealthPctDamageThreshold <= recent_fraction`,
+      `DamageTypeTrigger` is absent or equals `DamageTypeDefinition`, and `DamageSourceTrigger` is absent or
+      `DamageType` is equal to or a subclass of `DamageSourceTrigger`.
+  - Ineligible reactions are skipped with zero writes, zero behaviors, and zero replication.
+- **Observable results when a reaction fires (`PlayDamage`):**
+  - **Uncensored effects (`!ShouldCensorContent() || !reaction.bCensored`):**
+    - Raises the specialized behavior event `reaction.EventName` on `HitRegion.BehaviorProviderDefinition` through the
+      consumer handle with 5 arguments `(InstigatedBy, local_hit_location, HitMomentum, DamageType,
+      DamageTypeDefinition)` where `local_hit_location` is `HitLocation` transformed into `Owner`'s local space.
+    - Invokes `IHitRegionConsumer.PlayDamageReaction`: on `WillowPawn`, a null `DamageSpecialMove` is a no-op, while a
+      non-null `DamageSpecialMove` plays at rate `1.0` via `SpecialMoveComponent` (or sets `CurrentDeathAnimation` and
+      updates `bShouldRagdollAfterDeathAnim` from `MyDeathDef` when dying without an override); on
+      `WillowInteractiveObject`, notifies its effect hook and plays `DamageSpecialMove` when non-null; on
+      `WillowVehicle`, exact no-op.
+  - **Replication (`IHitRegionConsumer.ReplicateDamageEffect`):** exact no-op on `WillowInteractiveObject` and
+    `WillowVehicle` (and non-authority `WillowPawn`). On authority `WillowPawn` (`Role == ROLE_Authority`, enum value 3),
+    resets `ReplicatedGoreEffect.HitRegion = HitRegion` and `GoreDataIndex = 0` whenever `HitRegion`, `InstigatedBy`,
+    `Momentum`, or bit 0 (heal flag `0` for damage) differs from the stored record; sets bit `1 << (reaction_index + 1)`
+    in `GoreDataIndex`; updates `HitLocation`, `InstigatedBy`, `Momentum`; and marks `bNetDirty = true`.
+  - **Record update:** updates `LastPctHealthForRunDamageTriggeredBehaviors[i] = after` on the hit-region record in
+    `HitRegionDamageList`.
+- **Side effects and observable ordering constraints:**
+  - Reactions evaluate in array order; for a firing reaction, behavior event and `PlayDamageReaction` run before
+    `ReplicateDamageEffect`, and `LastPctHealthForRunDamageTriggeredBehaviors[i]` is written afterward by re-locating the
+    hit-region record (tolerating list mutations during callbacks).
 
 **Host implementation guidance:**
 
@@ -364,19 +342,21 @@ When a reaction passes all checks above:
 
 Status: **UNVERIFIED** in the running game (high confidence from binary inspection).
 
-When `left <= 0.001` and `!record.bHasGored`:
+Behavioral contract when a hit region dies (`left <= 0.001` and `!record.bHasGored`):
 
-1. Sets `record.Damage = M`.
-2. **Runs `HitRegion.RegionDeathBehaviors` (`GearboxFramework.BehaviorBase.RunBehaviors`):**
-   - Iterates `HitRegion.RegionDeathBehaviors` in index order, skipping any null (`None`) element.
-   - For each non-null `BehaviorBase`, runs it with context `Owner` and instigator `Owner.Instigator`.
-   - Note: if `RegionDeathBehaviors` is empty or contains only null (`None`) entries, this step is an exact no-op.
-3. Sets `record.bHasGored = true`.
-4. **Raises `OnRegionDeath` (`WillowGame.BodyHitRegionDefinition.OnRegionDeath`):**
-   - Evaluates `ShouldCensorContent()`.
-   - Raises the `"OnRegionDeath"` behavior event on `HitRegion.BehaviorProviderDefinition` through the consumer handle
-     with the censorship flag and 3 arguments: `(InstigatedBy, local_hit_location, HitMomentum)`.
-   - If `BehaviorProviderDefinition` is null or its `BehaviorSequences` array is empty, this is an exact no-op.
+- **Inputs:** the dying hit-region record, `HitRegion.RegionDeathBehaviors`, `HitRegion.BehaviorProviderDefinition`,
+  `Owner`, `Owner.Instigator`, `InstigatedBy`, `HitLocation`, `HitMomentum`, and `ShouldCensorContent()`.
+- **Observable results:**
+  - `record.Damage` is clamped to `M` and `record.bHasGored` becomes `true`.
+  - Every non-null `BehaviorBase` in `HitRegion.RegionDeathBehaviors` runs in index order with context `Owner` and
+    instigator `Owner.Instigator` (null entries are skipped; an empty or all-null list is an exact no-op).
+  - The `"OnRegionDeath"` behavior event is raised on `HitRegion.BehaviorProviderDefinition` through the consumer handle
+    with the `ShouldCensorContent()` flag and 3 arguments `(InstigatedBy, local_hit_location, HitMomentum)` (exact no-op
+    when `BehaviorProviderDefinition` is null or `BehaviorSequences` is empty).
+- **Side effects and observable ordering constraints:**
+  - `record.Damage = M` and `RegionDeathBehaviors` execute *before* `record.bHasGored = true` is stored, and
+    `OnRegionDeath` runs *after* `record.bHasGored = true` (so re-entrant handlers during `OnRegionDeath` observe
+    `bHasGored == true`).
 
 **Host implementation guidance:**
 
@@ -388,41 +368,35 @@ When `left <= 0.001` and `!record.bHasGored`:
 
 Status: **UNVERIFIED** in the running game (high confidence from binary inspection).
 
-When `HitRegion.bUseIndependentHealth` is true, if `InstigatedBy` is non-null and `HitRegion.bShowDamageNumbers` is
-true, `AddDamageToHitRegion` invokes the controller's damage-number virtual with
-`(FinalDamage, Owner, DamageTypeDefinition, HitLocation, Flags = 0)` before setting `FinalDamage = 0.0`.
+Behavioral contract when `HitRegion.bUseIndependentHealth` is true, `InstigatedBy` is non-null, and
+`HitRegion.bShowDamageNumbers` is true (dispatched with `(FinalDamage, Owner, DamageTypeDefinition, HitLocation,
+Flags = 0)` before `FinalDamage` is zeroed):
 
-Across all **12** `Controller` subclasses in the cooked script packages, there are **only 3** behaviors:
-
-1. **Exact no-op (9 classes):** `Engine.Controller`, `Engine.AIController`, `Engine.PlayerController`, `Engine.Admin`,
-   `Engine.DebugCameraController`, `GameFramework.GamePlayerController`, `GearboxFramework.GearboxAIController`,
-   `GearboxFramework.GearboxMind`, `GearboxFramework.GearboxPlayerController` — all share an empty virtual function
-   that returns immediately with zero reads and zero writes.
-2. **`WillowGame.WillowMind` (1 class — `PlayerMaster` forward):**
-   - Casts `this.MyWillowPawn` to `WillowGame.WillowAIPawn`.
-   - If non-null and `MyWillowPawn.PlayerMaster` (`WillowPlayerController`) is non-null, forwards the identical call to
-     `PlayerMaster`.
-   - Otherwise exact no-op (zero writes).
-3. **`WillowGame.WillowPlayerController` and `WillowGame.WillowPendingLevelPlayerController` (2 classes —
-   `RecentDamageEvents` ring buffer):**
-   - Reads `WorldInfo.TimeSeconds` and casts `DamageTypeDefinition` to `WillowDamageTypeDefinition`.
-   - If `HitLocation == (0, 0, 0)` and `Owner` is non-null, substitutes `Owner.Location`.
-   - Queries `ITargetable` on `this`; if the interface is present, checks whether `Owner` is hostile/targetable (or
-     whether `DamageTypeDefinition` overrides display). If not eligible, returns with zero writes.
-   - (Bit 2 of `Flags`, which records resist-feedback cooldown entries, is not set here because `Flags == 0`.)
-   - **Coalescing pass:** Scans all 6 slots of the fixed array `this.RecentDamageEvents[0..6]`
-     (`WillowDamageTypeDefinition.PlayerRecentDamageEventData`):
-     - If a slot has `bDirty == true`, `DamageTypeDefinition == DamageTypeDefinition`, `DamagedActor == Owner`, and
-       `WorldInfo.TimeSeconds - DamageTime <= 0.2`: adds `FinalDamage` to `slot.TotalDamageForDamageType`, updates
-       `slot.DamageEventFlags`, and sets `this.bNetDirty = true`.
-   - **Insert pass (when no slot coalesced):**
-     - Reads `idx = this.CurrentPlayerRecentDamageEventIndex`.
-     - If `this.RecentDamageEvents[idx].bDirty` is false: writes `DamageTypeDefinition` (the cast
-       `WillowDamageTypeDefinition`), `DamageLocation`, `TotalDamageForDamageType = FinalDamage`,
-       `DamageTime = WorldInfo.TimeSeconds`, `DamagedActor = Owner`, `DamageEventFlags = 0`, `bDirty = true`; sets
-       `this.bNetDirty = true`; and advances `CurrentPlayerRecentDamageEventIndex = (idx + 1) % 6`.
-     - If `this.RecentDamageEvents[idx].bDirty` is already true: logs a dropped-damage-number message and writes
-       nothing.
+- **Inputs:** `InstigatedBy` (one of the 12 cooked `Controller` subclasses), `FinalDamage`, `Owner`,
+  `DamageTypeDefinition`, `HitLocation`, `Flags = 0`, `WorldInfo.TimeSeconds`, and `WillowPlayerController`'s 6-slot
+  `RecentDamageEvents` ring buffer (`CurrentPlayerRecentDamageEventIndex`).
+- **Observable results across all 12 `Controller` classes:**
+  - **Exact no-op (9 classes):** `Engine.Controller`, `Engine.AIController`, `Engine.PlayerController`, `Engine.Admin`,
+    `Engine.DebugCameraController`, `GameFramework.GamePlayerController`, `GearboxFramework.GearboxAIController`,
+    `GearboxFramework.GearboxMind`, and `GearboxFramework.GearboxPlayerController` perform zero reads and zero writes.
+  - **`WillowGame.WillowMind` (1 class):** forwards identically to `MyWillowPawn.PlayerMaster` when `MyWillowPawn` is a
+    `WillowAIPawn` with a non-null `PlayerMaster`; otherwise an exact write-free no-op.
+  - **`WillowGame.WillowPlayerController` and `WillowGame.WillowPendingLevelPlayerController` (2 classes):**
+    - Substitutes `Owner.Location` when `HitLocation == (0, 0, 0)` and `Owner` is non-null; performs zero writes if
+      targetability/display eligibility on `Owner` fails. (Because `Flags == 0`, bit 2 resist-feedback cooldown entries
+      do not run.)
+    - **Coalesce:** if any of the 6 `RecentDamageEvents` slots has `bDirty == true`, matching `DamageTypeDefinition` and
+      `DamagedActor == Owner`, and `WorldInfo.TimeSeconds - DamageTime <= 0.2`, adds `FinalDamage` to
+      `TotalDamageForDamageType`, updates `DamageEventFlags`, and marks `bNetDirty = true`.
+    - **Insert (when no slot coalesces):** at `idx = CurrentPlayerRecentDamageEventIndex`, if
+      `RecentDamageEvents[idx].bDirty` is false, populates that slot (`DamageTypeDefinition` cast to
+      `WillowDamageTypeDefinition`, `DamageLocation`, `TotalDamageForDamageType = FinalDamage`,
+      `DamageTime = WorldInfo.TimeSeconds`, `DamagedActor = Owner`, `DamageEventFlags = 0`, `bDirty = true`), marks
+      `bNetDirty = true`, and advances `CurrentPlayerRecentDamageEventIndex = (idx + 1) % 6`; if `bDirty` is already
+      true, drops the event with a diagnostic log and writes nothing.
+- **Side effects and observable ordering constraints:**
+  - Notification runs while `FinalDamage` still holds its positive independent-region value, before `AddDamageToHitRegion`
+    zeroes `FinalDamage`. Coalescing takes precedence over ring-buffer insertion.
 
 **Host implementation guidance:**
 
