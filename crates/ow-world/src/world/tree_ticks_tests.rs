@@ -716,3 +716,92 @@ fn write_rejects_static_array_property_write_free() {
     }
     assert_eq!(x.vm.space.heap.committed_writes(), before, "static-array refusal must be write-free");
 }
+
+/// Pre-Sol hardening (PR #955): direct and inherited skipped-decode tags (`DefStore::is_skipped_or_inherited`) on
+/// `NodeInitTag` refuse write-free with typed `NotRead` in `tree_ticks::plan` (while a clean child override succeeds).
+#[test]
+fn pre_sol_hardening_skipped_node_init_tag_refuses_not_read() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use ow_package::testkit::Export;
+    use ow_package::testkit::reflect::Declarations;
+
+    static SKIP_N: AtomicU32 = AtomicU32::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "ow_tree_ticks_skip_{}_{}",
+        std::process::id(),
+        SKIP_N.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let core_pkg = {
+        let mut d = Declarations::new(&[]);
+        let obj = d.cls("Object", 0);
+        d.default_object(obj, "Object");
+        d.build()
+    };
+    let eng_pkg = {
+        let mut d = Declarations::new(&["Array", "Int", "Object"]);
+        let core_imp = d.p.add_import("Core", "Package", 0, "Core");
+        let obj_imp = d.p.add_import("Core", "Class", core_imp, "Object");
+        let comp_cls = d.cls("SkeletalMeshComponent", obj_imp);
+        d.prop("Object", comp_cls, "Animations", obj_imp);
+        d.prop("Int", comp_cls, "InitTag", 0);
+        d.array_of(comp_cls, "AnimTickArray", "Object", obj_imp);
+        d.default_object(comp_cls, "SkeletalMeshComponent");
+        let tree_cls = d.cls("AnimTree", obj_imp);
+        d.prop("Int", tree_cls, "NodeInitTag", 0);
+        d.default_object(tree_cls, "AnimTree");
+        let none = d.none;
+
+        let mut arch_body = 0i32.to_le_bytes().to_vec();
+        // Type mismatch (`BoolProperty` tag for declared `IntProperty`) causes DefStore to skip NodeInitTag.
+        arch_body.extend(d.p.bool_tag("NodeInitTag", true));
+        arch_body.extend_from_slice(&none);
+        let arch_idx = d.p.add_export(tree_cls, "ArchSkippedTree", arch_body);
+
+        let mut inh_body = 0i32.to_le_bytes().to_vec();
+        inh_body.extend_from_slice(&none);
+        let mut inh = Export::new(tree_cls, "ChildInheritedTree", inh_body);
+        inh.archetype = arch_idx;
+        d.p.add_export_with(inh);
+
+        let mut clean_body = 0i32.to_le_bytes().to_vec();
+        clean_body.extend(d.p.int_tag("NodeInitTag", 11));
+        clean_body.extend_from_slice(&none);
+        let mut clean = Export::new(tree_cls, "ChildCleanTree", clean_body);
+        clean.archetype = arch_idx;
+        d.p.add_export_with(clean);
+
+        d.build()
+    };
+    std::fs::write(dir.join("Core.upk"), core_pkg).unwrap();
+    std::fs::write(dir.join("Engine.upk"), eng_pkg).unwrap();
+
+    let defs = DefStore::open(dir.clone(), IdentityPolicy::FirstInScanOrder, ParityMode::Off).unwrap();
+    let mut vm = Vm::new(ObjectSpace::new(), defs, Rc::new(AttributeSystem::new_empty()), ParityMode::Off);
+    let direct = vm.defs.find(&mut vm.space, &ObjectPath::parse("Engine.ArchSkippedTree").unwrap()).unwrap().unwrap();
+    let inherited = vm.defs.find(&mut vm.space, &ObjectPath::parse("Engine.ChildInheritedTree").unwrap()).unwrap().unwrap();
+    let clean = vm.defs.find(&mut vm.space, &ObjectPath::parse("Engine.ChildCleanTree").unwrap()).unwrap().unwrap();
+    let comp_cls = vm.find_class("Engine.SkeletalMeshComponent").unwrap();
+    let comp = vm.space.alloc(comp_cls, "Comp", None, ow_object::heap::Origin::Runtime).unwrap();
+    let p_anim = vm.space.prop(comp_cls, "Animations").unwrap();
+
+    for (label, tree) in [("direct skipped", direct), ("inherited skipped", inherited)] {
+        vm.space.write(comp, PropAddr::scalar(p_anim), Value::Object(Some(tree))).unwrap();
+        let writes = vm.space.heap.committed_writes();
+        match plan(&vm, comp) {
+            Err(VmError::NotYet(n)) => {
+                assert_eq!(n.missing, Missing::NotRead, "{label}: {n:?}");
+                assert!(n.what.contains("NodeInitTag"), "{label}: {n:?}");
+            }
+            other => panic!("{label}: expected NotRead, got {other:?}"),
+        }
+        assert_eq!(vm.space.heap.committed_writes(), writes, "{label}: write-free");
+    }
+    vm.space.write(comp, PropAddr::scalar(p_anim), Value::Object(Some(clean))).unwrap();
+    let p = plan(&vm, comp).unwrap().unwrap();
+    assert_eq!(p.tag, 11);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -56,7 +56,7 @@
 
 use std::rc::Rc;
 
-use ow_core::NotYet;
+use ow_core::{NotYet, ParityMode};
 use ow_object::ids::{NameId, ObjRef, PropAddr};
 use ow_object::layout::PropKind;
 use ow_object::value::Value;
@@ -101,7 +101,7 @@ fn script(message: String) -> VmError {
 use super::additive_override::resident;
 
 /// `o`'s field `name`, whose declaration must satisfy `ok` (else `VmError::Script` naming it), with its property.
-fn field<'a>(
+fn field_raw<'a>(
     vm: &'a Vm,
     o: ObjRef,
     name: &str,
@@ -115,6 +115,23 @@ fn field<'a>(
         return Err(script(format!("{}'s class declares {name} as something other than {kind}", path())));
     }
     Ok((p, vm.space.read(o, PropAddr::scalar(p))?))
+}
+
+/// Like [`field_raw`], also refusing in `ParityMode::Off` when the slot was skipped (directly, nested, or inherited)
+/// when decoded (`DefStore::is_skipped_or_inherited`).
+fn field<'a>(
+    vm: &'a Vm,
+    o: ObjRef,
+    name: &str,
+    kind: &str,
+    ok: fn(&PropKind) -> bool,
+) -> Result<(ow_object::ids::PropId, &'a Value), VmError> {
+    let (p, v) = field_raw(vm, o, name, kind, ok)?;
+    if vm.parity == ParityMode::Off && vm.defs.is_skipped_or_inherited(&vm.space, o, p) {
+        let path = crate::world::pawn_meshes::handle_path(vm, o);
+        return Err(NotYet::not_read(format!("{WHAT}: {path}'s {name} was skipped when decoded"), RECORD_GAPS).into());
+    }
+    Ok((p, v))
 }
 
 fn is_object(k: &PropKind) -> bool {
@@ -272,7 +289,7 @@ pub fn with_parents(list: &[usize], parents: &[Option<usize>]) -> Vec<usize> {
 /// The profile names of `owner`'s `Profiles` (module documentation, step 3), each as its name-table id (`None` for a
 /// name the table does not hold, which matches no asked name).
 fn profile_names(vm: &Vm, owner: ObjRef) -> Result<Profiles, VmError> {
-    let (prop, list) = field(vm, owner, "Profiles", "an array of a struct", is_struct_array)?;
+    let (prop, list) = field_raw(vm, owner, "Profiles", "an array of a struct", is_struct_array)?;
     let items = list.elements().ok_or_else(|| script(format!("Profiles holds {}, not an array", list.kind_name())))?;
     if items.is_empty() {
         if vm.defs.is_skipped(&vm.space, owner, prop) {
@@ -285,6 +302,10 @@ fn profile_names(vm: &Vm, owner: ObjRef) -> Result<Profiles, VmError> {
             return Err(crate::world::aim_profiles::no_profiles_tag());
         }
         return Err(NotYet::layer_absent(PROFILES, PROFILES_LAYER, RECORD).into());
+    }
+    if vm.parity == ParityMode::Off && vm.defs.is_skipped_or_inherited(&vm.space, owner, prop) {
+        let path = crate::world::pawn_meshes::handle_path(vm, owner);
+        return Err(NotYet::not_read(format!("{WHAT}: {path}'s Profiles had a skipped nested field"), RECORD_GAPS).into());
     }
     let key = vm.space.names.find("ProfileName");
     let names: Result<Vec<Option<NameId>>, VmError> = items
@@ -318,20 +339,20 @@ type Writes = (i32, Vec<u8>, Vec<u8>);
 
 /// The preflight (module documentation, steps 1 to 5): the writes to make, `None` for nothing.
 fn plan(vm: &Vm, node: ObjRef, ask: Ask) -> Result<Option<Writes>, VmError> {
-    if !resident(vm, node)? {
-        return Err(NotYet::not_ported(NODE_NOT_LOADED, RECORD_GAPS).into());
-    }
     let class = vm.space.heap.get(node)?.class;
     let is_node = vm.space.classes.by_path(AIM_OFFSET).is_some_and(|a| vm.space.classes.is_child_of(class, a));
     if !is_node {
         let path = crate::world::pawn_meshes::handle_path(vm, node);
         return Err(script(format!("{path} is not an {AIM_OFFSET}")));
     }
+    if !resident(vm, node)? {
+        return Err(NotYet::not_ported(NODE_NOT_LOADED, RECORD_GAPS).into());
+    }
     let template = object(vm, node, "TemplateNode")?;
     let component = object(vm, node, "SkelComponent")?;
-    field(vm, node, "Profiles", "an array of a struct", is_struct_array)?;
+    field_raw(vm, node, "Profiles", "an array of a struct", is_struct_array)?;
     for name in ["RequiredBones", "AimCpntIndexLUT"] {
-        field(vm, node, name, "an array of bytes", is_byte_array)?;
+        field_raw(vm, node, name, "an array of bytes", is_byte_array)?;
     }
     let current = match field(vm, node, "CurrentProfileIndex", "an int", |k| matches!(k, PropKind::Int))?.1 {
         Value::Int(i) => *i,

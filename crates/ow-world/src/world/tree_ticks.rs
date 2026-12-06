@@ -24,7 +24,7 @@
 //! - **Additive mesh link-up (`LINKUP`, §2.4) and residency guards (`NOT_LOADED`, `TICK_NODE_NOT_LOADED`, §2.5):**
 //!   reclassified to `NotPorted`.
 
-use ow_core::NotYet;
+use ow_core::{NotYet, ParityMode};
 use ow_object::ids::{ClassId, NameId, ObjRef, PropAddr, StructId};
 use ow_object::layout::PropKind;
 use ow_object::value::Value;
@@ -134,8 +134,8 @@ enum Want {
     Array,
 }
 
-/// Scalar field `name` of `o` (enforcing `array_dim == 1` and `want`), else `VmError::Script`; read without a load.
-fn declared(vm: &Vm, o: ObjRef, name: &str, want: Want) -> Result<Value, VmError> {
+/// Scalar field `name` of `o` (enforcing `array_dim == 1` and `want`), else `VmError::Script`; schema check only.
+fn declared_schema(vm: &Vm, o: ObjRef, name: &str, want: Want) -> Result<ow_object::ids::PropId, VmError> {
     let class = vm.space.heap.get(o)?.class;
     let p = vm
         .space
@@ -160,6 +160,20 @@ fn declared(vm: &Vm, o: ObjRef, name: &str, want: Want) -> Result<Value, VmError
     );
     if !fits {
         return Err(script(format!("{}.{name} is not declared as {want:?}", class_path(vm, o)?)));
+    }
+    Ok(p)
+}
+
+/// Scalar field `name` of `o` (enforcing `array_dim == 1`, `want`, and `DefStore::is_skipped_or_inherited` in Off),
+/// else `VmError::Script` / `NotRead`; read without a load.
+fn declared(vm: &Vm, o: ObjRef, name: &str, want: Want) -> Result<Value, VmError> {
+    let p = declared_schema(vm, o, name, want)?;
+    if vm.parity == ParityMode::Off && vm.defs.is_skipped_or_inherited(&vm.space, o, p) {
+        return Err(NotYet::not_read(
+            format!("{UNIT}: {}.{name} was skipped when decoded", class_path(vm, o)?),
+            RECORD_GAPS,
+        )
+        .into());
     }
     Ok(vm.space.read(o, PropAddr::scalar(p))?.clone())
 }
@@ -338,6 +352,13 @@ fn plan_blend_anims(vm: &Vm, node: ObjRef) -> Result<Value, VmError> {
     let Some((linkup_at, PropKind::Int)) = struct_field(vm, info_ty, "AnimLinkupIndex") else {
         return Err(script("AnimInfo has no scalar Int AnimLinkupIndex".to_string()));
     };
+    if vm.parity == ParityMode::Off && vm.defs.is_skipped_or_inherited(&vm.space, node, p) {
+        return Err(NotYet::not_read(
+            format!("{UNIT}: {}.Anims was skipped when decoded", class_path(vm, node)?),
+            RECORD_GAPS,
+        )
+        .into());
+    }
 
     let mut entries = elements(vm.space.read(node, PropAddr::scalar(p))?, "Anims")?;
     for entry in &mut entries {
@@ -373,8 +394,8 @@ fn plan_blend_anims(vm: &Vm, node: ObjRef) -> Result<Value, VmError> {
 fn additive(vm: &Vm, node: ObjRef, kept_name: NameId, guard: bool) -> Result<Option<String>, VmError> {
     let auto = matches!(declared(vm, node, "bAutoGenerateAdditiveSeqName", Want::Bool)?, Value::Bool(true));
     let own = name_of(&declared(vm, node, "AddAnimSeqName", Want::Name)?);
-    declared(vm, node, "AddAnimSeq", Want::Object)?;
-    declared(vm, node, "AddAnimLinkupIndex", Want::Int)?;
+    declared_schema(vm, node, "AddAnimSeq", Want::Object)?;
+    declared_schema(vm, node, "AddAnimLinkupIndex", Want::Int)?;
     let reverse = matches!(declared(vm, node, "bReverseAnimSeqSearchOrder", Want::Bool)?, Value::Bool(true));
     let text = if auto {
         if guard {
@@ -408,12 +429,13 @@ fn additive(vm: &Vm, node: ObjRef, kept_name: NameId, guard: bool) -> Result<Opt
 
 /// The preflight (`NATIVE_TREE_TICKS_AND_AIM_OFFSET_GAPS.md` §2): `Ok(None)` with no tree. Reads only.
 pub fn plan(vm: &Vm, component: ObjRef) -> Result<Option<Plan>, VmError> {
+    require(vm, component, "the skeletal component")?;
     let Some(root) = object(&declared(vm, component, "Animations", Want::Object)?) else {
         return Ok(None);
     };
     require(vm, root, "the tree root")?;
     let tag = int_of(&declared(vm, root, "NodeInitTag", Want::Int)?);
-    declared(vm, component, "InitTag", Want::Int)?;
+    declared_schema(vm, component, "InitTag", Want::Int)?;
     let ticks = elements(&declared(vm, component, "AnimTickArray", Want::Array)?, "AnimTickArray")?;
     let mut steps = Vec::new();
     for node in ticks.iter().filter_map(object) {
@@ -436,9 +458,9 @@ pub fn plan(vm: &Vm, component: ObjRef) -> Result<Option<Plan>, VmError> {
         }
         let kept = declared(vm, node, "AnimSeqName", Want::Name)?;
         let sequence = object(&declared(vm, node, "AnimSeq", Want::Object)?);
-        declared(vm, node, "AnimLinkupIndex", Want::Int)?;
+        declared_schema(vm, node, "AnimLinkupIndex", Want::Int)?;
         let issuing = matches!(declared(vm, node, "bIsIssuingNotifies", Want::Bool)?, Value::Bool(true));
-        declared(vm, node, "CachedNumDesiredBones", Want::Byte)?;
+        declared_schema(vm, node, "CachedNumDesiredBones", Want::Byte)?;
         let kept_name = name_of(&kept);
         let guard = issuing && kept_name != NameId::NONE;
         if !guard

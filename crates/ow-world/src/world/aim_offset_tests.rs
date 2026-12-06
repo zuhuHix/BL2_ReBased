@@ -666,3 +666,118 @@ fn fixed_array_profile_name_is_rejected_write_free() {
     }
     assert_eq!(x.marks(), before, "nothing written");
 }
+
+/// Pre-Sol hardening (PR #955):
+/// 1. Unloaded wrong-class receiver checks ancestry BEFORE residency (`VmError::Script`, not `NotPorted`, 0 writes).
+/// 2. Direct & inherited skipped-decode tags (`DefStore::is_skipped_or_inherited`) on `CurrentProfileIndex` refuse
+///    write-free with typed `NotRead` (while a clean child override proceeds cleanly).
+#[test]
+fn pre_sol_hardening_ancestry_order_and_skipped_tags() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use ow_package::testkit::Export;
+    use ow_package::testkit::reflect::Declarations;
+
+    // 1. Unloaded wrong-class receiver checks ancestry before residency.
+    let mut x = fx();
+    let other_cls = x.vm.space.classes.by_path("Engine.ToyMeshComponent").unwrap();
+    let lazy_wrong = x.vm.space.alloc_stand_in(other_cls, "LazyWrong", Origin::Resource { package: 0, index: 1 }).unwrap();
+    let before = x.marks();
+    match x.by_index(lazy_wrong, 0) {
+        Err(VmError::Script { message, .. }) => assert!(message.contains("is not an Engine.AnimNodeAimOffset"), "{message}"),
+        other => panic!("expected ancestry VmError::Script before residency, got {other:?}"),
+    }
+    assert_eq!(x.marks(), before, "0 writes/loads");
+
+    // 2. Direct and inherited skipped-decode tags on CurrentProfileIndex -> NotRead write-free.
+    static SKIP_N: AtomicU32 = AtomicU32::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "ow_aim_offset_skip_{}_{}",
+        std::process::id(),
+        SKIP_N.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let core_pkg = {
+        let mut d = Declarations::new(&[]);
+        let obj = d.cls("Object", 0);
+        d.default_object(obj, "Object");
+        d.build()
+    };
+    let eng_pkg = {
+        let mut d = Declarations::new(&["Array", "Byte", "Int", "Name", "Object", "Struct"]);
+        let core_imp = d.p.add_import("Core", "Package", 0, "Core");
+        let obj_imp = d.p.add_import("Core", "Class", core_imp, "Object");
+        let prof_struct = d.struct_("AimOffsetProfile", None);
+        d.prop("Name", prof_struct, "ProfileName", 0);
+        let aim = d.cls("AnimNodeAimOffset", obj_imp);
+        d.prop("Object", aim, "TemplateNode", obj_imp);
+        d.prop("Object", aim, "SkelComponent", obj_imp);
+        d.array_of(aim, "Profiles", "Struct", prof_struct);
+        d.prop("Int", aim, "CurrentProfileIndex", 0);
+        d.array_of(aim, "RequiredBones", "Byte", 0);
+        d.array_of(aim, "AimCpntIndexLUT", "Byte", 0);
+        d.default_object(aim, "AnimNodeAimOffset");
+        let none = d.none;
+
+        let mut arch_body = 0i32.to_le_bytes().to_vec();
+        // Type mismatch (`BoolProperty` tag for declared `IntProperty`) causes DefStore to skip CurrentProfileIndex.
+        arch_body.extend(d.p.bool_tag("CurrentProfileIndex", true));
+        arch_body.extend_from_slice(&none);
+        let arch_idx = d.p.add_export(aim, "ArchSkippedAim", arch_body);
+
+        let mut inh_body = 0i32.to_le_bytes().to_vec();
+        inh_body.extend_from_slice(&none);
+        let mut inh = Export::new(aim, "ChildInheritedAim", inh_body);
+        inh.archetype = arch_idx;
+        d.p.add_export_with(inh);
+
+        let mut clean_body = 0i32.to_le_bytes().to_vec();
+        clean_body.extend(d.p.int_tag("CurrentProfileIndex", 0));
+        clean_body.extend_from_slice(&none);
+        let mut clean = Export::new(aim, "ChildCleanAim", clean_body);
+        clean.archetype = arch_idx;
+        d.p.add_export_with(clean);
+
+        d.build()
+    };
+    std::fs::write(dir.join("Core.upk"), core_pkg).unwrap();
+    std::fs::write(dir.join("Engine.upk"), eng_pkg).unwrap();
+
+    let defs = DefStore::open(dir.clone(), IdentityPolicy::FirstInScanOrder, ParityMode::Off).unwrap();
+    let mut vm = Vm::new(ObjectSpace::new(), defs, Rc::new(AttributeSystem::new_empty()), ParityMode::Off);
+    let direct = vm.defs.find(&mut vm.space, &ObjectPath::parse("Engine.ArchSkippedAim").unwrap()).unwrap().unwrap();
+    let inherited = vm.defs.find(&mut vm.space, &ObjectPath::parse("Engine.ChildInheritedAim").unwrap()).unwrap().unwrap();
+    let clean = vm.defs.find(&mut vm.space, &ObjectPath::parse("Engine.ChildCleanAim").unwrap()).unwrap().unwrap();
+    let aim_cls = vm.space.heap.get(direct).unwrap().class;
+    let params = vec![PropertyDecl::new(vm.space.names.intern("ProfileIndex"), PropKind::Int)];
+    let f_idx = vm
+        .declare_function(
+            ow_vm::api::FunctionDecl::native(ObjectPath::parse("Engine.AnimNodeAimOffset.SetActiveProfileByIndex").unwrap(), BY_INDEX)
+                .with_owner(aim_cls)
+                .with_params(params),
+        )
+        .unwrap();
+    register(&mut vm).unwrap();
+
+    for (label, obj) in [("direct skipped", direct), ("inherited skipped", inherited)] {
+        let writes = vm.space.heap.committed_writes();
+        match vm.call(f_idx, Some(obj), vec![Value::Int(0)]) {
+            Err(VmError::NotYet(n)) => {
+                assert_eq!(n.missing, Missing::NotRead, "{label}: {n:?}");
+                assert!(n.what.contains("CurrentProfileIndex"), "{label}: {n:?}");
+            }
+            other => panic!("{label}: expected NotRead, got {other:?}"),
+        }
+        assert_eq!(vm.space.heap.committed_writes(), writes, "{label}: write-free");
+    }
+    // Clean override passes the CurrentProfileIndex skip guard and reaches the Profiles tag check cleanly.
+    match vm.call(f_idx, Some(clean), vec![Value::Int(0)]) {
+        Err(VmError::NotYet(n)) => {
+            assert!(matches!(n.missing, Missing::LayerAbsent(_)), "clean override should not hit NotRead: {n:?}");
+        }
+        other => panic!("expected Profiles LayerAbsent on clean override, got {other:?}"),
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

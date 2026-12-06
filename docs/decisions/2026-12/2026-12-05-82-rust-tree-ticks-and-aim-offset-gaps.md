@@ -7,9 +7,10 @@ behavioral rule implemented here remains **UNVERIFIED** in the running game (no 
 
 ### Decision
 
-Close all 15 remaining `Missing::NotRead` stops across `crates/ow-world/src/world/tree_ticks.rs` (**8/8 closed**) and
-`crates/ow-world/src/world/aim_offset.rs` (**7/7 closed**) in `ParityMode::Off`, leaving **`0` `NotRead` stops** in
-both files, **`ParityMode::Reference` unchanged**, and zero new native shadows:
+Close all 15 previously-tracked `Missing::NotRead` stops across `crates/ow-world/src/world/tree_ticks.rs` (**8/8
+closed**) and `crates/ow-world/src/world/aim_offset.rs` (**7/7 closed**) in `ParityMode::Off`, while adding
+`DefStore::is_skipped_or_inherited` `NotRead` guards on semantic property reads so skipped/tainted package decodes
+cannot silently fall back to defaults (`ParityMode::Reference` unchanged, zero new native shadows):
 
 1. **`crates/ow-world/src/world/tree_ticks.rs` (8/8 closed):**
    - **Additive auto-name while issuing notifies (§2.1):** retire `AUTO_NAME_ISSUING`; when
@@ -29,16 +30,21 @@ both files, **`ParityMode::Reference` unchanged**, and zero new native shadows:
      or no non-`None` entry in `SkelControlNameList`) as no-ops, and refuse active skel-control detach or unknown
      metadata classes with `NotPorted`.
    - **Host boundaries (§§2.4–2.5):** reclassify additive mesh link-up (`LINKUP`) and residency guards (`NOT_LOADED`,
-     `TICK_NODE_NOT_LOADED`) to `NotPorted`.
-   - Enforce scalar `array_dim == 1` on declared fields and `Anims`/`AnimBlendInfo`/`AnimInfo` struct fields.
+     `TICK_NODE_NOT_LOADED`) to `NotPorted`, and check `component` residency before reading `Animations`.
+   - Enforce scalar `array_dim == 1` on declared fields and `Anims`/`AnimBlendInfo`/`AnimInfo` struct fields, and guard
+     semantic reads (`declared` and `plan_blend_anims`) with `DefStore::is_skipped_or_inherited` in Off.
 2. **`crates/ow-world/src/world/aim_offset.rs` (7/7 closed):**
    - **Counts past a byte (§3.1):** remove all four `PAST_A_BYTE` `NotRead` refusals; allocate `AimCpntIndexLUT` to
      full `RefSkeleton.Num()`, truncate bone and component indices to low 8 bits (`mod 256`), store component indices
      at full bone index `lut[b]`, sort `RequiredBones` ascending as bytes, and run `with_parents_bytes` over byte
      indices (with a `NotPorted` safety cap against pathological cycles).
    - **Host residency boundaries (§3.2):** reclassify `NODE_NOT_LOADED`, `TEMPLATE_NOT_LOADED`, and
-     `COMPONENT_NOT_LOADED` from `NotRead` to `NotPorted`.
-   - Enforce scalar `array_dim == 1` on reflected fields and struct fields (`AimComponents`, `BoneName`).
+     `COMPONENT_NOT_LOADED` from `NotRead` to `NotPorted`, checking `Engine.AnimNodeAimOffset` ancestry before receiver
+     residency.
+   - Enforce scalar `array_dim == 1` on reflected fields and struct fields (`AimComponents`, `BoneName`), and guard
+     semantic reads (including nested skipped fields inside decoded non-empty `Profiles`) with
+     `DefStore::is_skipped_or_inherited` in Off while preserving the `aim_profiles` binary-reader fallback for empty
+     `Profiles`.
 
 ### Verification
 
