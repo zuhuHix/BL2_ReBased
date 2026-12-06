@@ -24,8 +24,10 @@ fn willow_package(with_interface: bool) -> Vec<u8> {
     d.real_class("TestEquipChild", item, base, 2, &[], None);
     if with_interface {
         let iface = d.real_class("IBodyPawn", base, base, 2 | CLASS_INTERFACE, &[], None);
+        let other_iface = d.real_class("IOtherToy", base, base, 2 | CLASS_INTERFACE, &[], None);
         let pawn = d.real_class("TestBodyPawn", base, base, 2, &[iface], None);
         d.real_class("TestBodyPawnChild", pawn, base, 2, &[], None);
+        d.real_class("TestBodyPawnTwoIfaces", base, base, 2, &[iface, other_iface], None);
     }
     d.real_class("TestPlain", base, base, 2, &[], None);
     // A class whose body does not decode (a 16-byte stand-in): its interface table cannot be read (review r1 of
@@ -230,5 +232,61 @@ fn load_free_equipped_refuses_uncached_interface_entry_without_resolving() {
             .is_err(),
         "load_free refusal must leave uncached interface-table entry unresolved"
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// PR #995 Sol r4 High: inside `load_free`, with a resident `IBodyPawn` class:
+/// (1) `TestOpaque` (undecoded class body) preserves the exact `NotYet { NotRead }` refusal (never returning
+///     `Ok(None)` via structural fallback), with zero `load_transitions`;
+/// (2) `TestBodyPawnTwoIfaces` (`[IBodyPawn, IOtherToy]`) whose entry 0 was cached by lenient `implements` while
+///     entry 1 remains unresolved STILL refuses `NotRead` inside `load_free` without accepting the cached match and
+///     without resolving entry 1!
+#[test]
+fn load_free_equipped_preserves_not_read_for_test_opaque_and_partial_interface_cache() {
+    let (mut s, dir) = scene_with_store(ParityMode::Off, true, "load-free-opaque-and-partial");
+    let _iface_obj = package_object(&mut s, "IBodyPawn");
+    let opaque = package_object(&mut s, "TestOpaque");
+    let two_ifaces = package_object(&mut s, "TestBodyPawnTwoIfaces");
+    let r = equipped(&mut s, 0);
+
+    // 1. TestOpaque inside load_free: must return NotRead ("whether the source class implements IBodyPawn" +
+    //    "cannot be read"), matching the ordinary path, with zero loads.
+    let loads_before = s.w.defs.as_ref().unwrap().load_transitions();
+    let res_opaque = crate::eval::load_free("test", || walk(&s.sys, &[Some(r)], Some(opaque), &mut s.w));
+    let text = not_read_text(res_opaque);
+    assert!(
+        text.contains("whether the source class implements IBodyPawn") && text.contains("cannot be read"),
+        "expected unreadable-table NotRead for TestOpaque under load_free, got: {text}"
+    );
+    assert_eq!(s.w.defs.as_ref().unwrap().load_transitions(), loads_before);
+
+    // 2. Partial interface cache: lenient `implements` caches entry 0 (`IBodyPawn`) and leaves entry 1 (`IOtherToy`)
+    //    unresolved. Under `load_free`, `EquippedInventory` must refuse `NotRead` ("unresolved entry") rather than
+    //    accepting the cached match or resolving entry 1.
+    let two_cls = s.w.space.heap.get(two_ifaces).unwrap().class;
+    let iface_cls = s.w.space.classes.by_path(BODY_PAWN_INTERFACE).unwrap();
+    let (two_k, iface_k) = {
+        let code = s.w.defs.as_ref().unwrap().code();
+        (code.key_of(two_cls).unwrap(), code.key_of(iface_cls).unwrap())
+    };
+    {
+        let (code, store) = s.w.defs.as_mut().unwrap().code_mut();
+        assert!(code.implements(store, two_k, iface_k));
+        assert_eq!(code.unresolved_interfaces(two_k), 1);
+    }
+    let loads_before2 = s.w.defs.as_ref().unwrap().load_transitions();
+    let res_two = crate::eval::load_free("test", || walk(&s.sys, &[Some(r)], Some(two_ifaces), &mut s.w));
+    let text2 = not_read_text(res_two);
+    assert!(
+        text2.contains("unresolved entry"),
+        "expected unresolved-entry NotRead when another interface entry is unresolved, got: {text2}"
+    );
+    assert_eq!(s.w.defs.as_ref().unwrap().load_transitions(), loads_before2);
+    assert_eq!(
+        s.w.defs.as_ref().unwrap().code().unresolved_interfaces(two_k),
+        1,
+        "load_free refusal must leave entry 1 unresolved"
+    );
+
     let _ = std::fs::remove_dir_all(&dir);
 }

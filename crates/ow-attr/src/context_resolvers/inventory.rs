@@ -15,7 +15,7 @@ use ow_object::ids::ObjRef;
 use ow_object::value::Value;
 
 use ow_defs::store::DefError;
-use ow_object::reflect::ReflectError;
+use ow_object::reflect::{DeclaredReadOnly, ReflectError};
 use ow_package::store::StoreError;
 
 use super::{RECORD, ensure_loaded, is_a, native_stand_in, not_declared};
@@ -93,21 +93,16 @@ fn declares_body_pawn(cx: &mut EvalCx<'_>, source: ObjRef) -> Result<bool, AttrE
             )
             .into());
         };
-        return match code.implements_resolved_chain(key, iface) {
-            Ok(true) => Ok(true),
-            Ok(false) => {
-                if let Some(at) = code.interface_target_missing(key) {
-                    return Err(unknown(format!(
-                        "the interface table of {} has a missing target entry",
-                        code.class(at).path
-                    )));
-                }
-                match native_stand_in(space, class) {
-                    Some(path) => Err(unknown(format!("the ancestry runs through the engine-native stand-in {path}"))),
-                    None => Ok(false),
-                }
+        return match code.implements_declared_read_only(key, iface).map_err(DefError::from)? {
+            DeclaredReadOnly::Yes => Ok(true),
+            DeclaredReadOnly::No => match native_stand_in(space, class) {
+                Some(path) => Err(unknown(format!("the ancestry runs through the engine-native stand-in {path}"))),
+                None => Ok(false),
+            },
+            DeclaredReadOnly::Unreadable(_) => {
+                Err(unknown(format!("the interface tables on the ancestry of {class_path} cannot be read")))
             }
-            Err(at) => Err(NotYet::not_read(
+            DeclaredReadOnly::Unresolved(at) => Err(NotYet::not_read(
                 format!(
                     "{unit}: the interface table of {} has an unresolved entry (resolving it is a load), asked for {BODY_PAWN_INTERFACE}",
                     code.class(at).path
