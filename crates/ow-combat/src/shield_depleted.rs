@@ -55,6 +55,7 @@ pub const ON_SHIELD_DEPLETED_KEYS: [&str; 3] = [
 
 pub const PENETRATION_ROLL: &str = "ShouldDamageSourcePenetrateShields: random roll for 0.001 < chance < 100";
 pub const UNLOADED_DAMAGE_SOURCE: &str = "ShouldDamageSourcePenetrateShields: DamageSource class is not loaded";
+pub const SHIELD_ABSORBED_AMMO: &str = "AdjustDamage stage 10: DamageableInt.ShieldAbsorbedAmmo (strict bullet subclass or rocket)";
 pub const NON_WILLOW_PAWN_DEPLETED: &str = "OnShieldDepleted: non-WillowPawn IDamageable";
 pub const LAZY_SKILL_MANAGER: &str = "WillowPawn.OnShieldDepleted: lazy GlobalSkillManager creation";
 pub const ACTIVE_SKILL_EVENT: &str = "Skill.NotifySkillEvent: active skill handler for shield-depleted event";
@@ -65,6 +66,7 @@ pub const SHIELD_DOWN_THREAT_LINE: &str = "harness input: CombatMusicManager.Add
      not modelled (no-op; hub ruling 2026-12-04-07 extending #801; UNVERIFIED)";
 pub const UNCLOAK_ACTIVE: &str = "WillowPawn.Uncloak: active cloak or vehicle-blocking body";
 pub const LOST_SHIELD_ANIM: &str = "WillowAIPawn.OnShieldDepleted: LostShieldAnim special move";
+pub const LOST_SHIELD_ANIM_CYCLE: &str = "WillowAIPawn.OnShieldDepleted: cyclic or overly deep AnimationParentBody chain";
 pub const SHIELD_VAR_NON_POSITIVE_MAX: &str = "AdjustDamage stage 10: ShieldVar hit with non-positive ShieldMaxVar";
 
 const WHAT_PENETRATE: &str = "WillowDamageSource.ShouldDamageSourcePenetrateShields";
@@ -73,16 +75,22 @@ const WHAT_DEPLETED: &str = "WillowPawn.OnShieldDepleted";
 
 const WILLOW_PLAYER_CONTROLLER: &str = "WillowGame.WillowPlayerController";
 const WILLOW_BULLET_SOURCE: &str = "WillowGame.WillowDmgSource_Bullet";
+const WILLOW_ROCKET_SOURCE: &str = "WillowGame.WillowDmgSource_Rocket";
 const SHIELD_POOL_CLASS: &str = "WillowGame.ShieldResourcePool";
-const CONTROLLER_CLASS: &str = "Engine.Controller";
 const WILLOW_PAWN: &str = "WillowGame.WillowPawn";
 const WILLOW_AI_PAWN: &str = "WillowGame.WillowAIPawn";
-const WILLOW_SHIELD: &str = "WillowGame.WillowShield";
 const WILLOW_GAME_INFO: &str = "WillowGame.WillowGameInfo";
 
 fn scalar_prop(vm: &Vm, o: ObjRef, name: &str, want: &str, fits: fn(&PropKind) -> bool, what: &str) -> Result<PropId, VmError> {
     let class = vm.space.heap.get(o)?.class;
     let p = vm.space.prop(class, name).ok_or_else(|| bad(what, format!("declares no {name}")))?;
+    if vm.defs.is_skipped_or_inherited(&vm.space, o, p) {
+        return Err(NotYet::not_read(
+            format!("{what}: {name} was skipped on decode (tainted default)"),
+            DEPLETED_RECORD,
+        )
+        .into());
+    }
     match vm.space.classes.decl(p) {
         Some(d) if d.array_dim == 1 && fits(&d.kind) => Ok(p),
         other => Err(bad(what, format!("{name} is declared as {other:?}, not a scalar {want}"))),
@@ -227,9 +235,45 @@ pub fn should_penetrate_shields(vm: &Vm, source: Option<ClassId>, instigator: Op
     Err(NotYet::not_ported(PENETRATION_ROLL, PENETRATION_RECORD).into())
 }
 
+/// `CanDamageSourceBeAbsorbedByShields(DamageSource)` (#831, section 2.1, UNVERIFIED in game):
+/// returns `true` for strict subclasses of `WillowGame.WillowDmgSource_Bullet` (not exact `WillowDmgSource_Bullet`)
+/// and for exact `WillowGame.WillowDmgSource_Rocket`. Write-free and load-free.
+pub fn can_source_be_absorbed_by_shields(vm: &Vm, source: Option<ClassId>) -> Result<bool, VmError> {
+    let Some(cls) = source else { return Ok(false) };
+    let Some(first) = vm.space.classes.get_layout(cls) else {
+        return Err(NotYet::not_read(UNLOADED_DAMAGE_SOURCE, PENETRATION_RECORD).into());
+    };
+    if !first.is_defined() {
+        return Err(NotYet::not_read(UNLOADED_DAMAGE_SOURCE, PENETRATION_RECORD).into());
+    }
+    if first.path().as_str().eq_ignore_ascii_case(WILLOW_ROCKET_SOURCE) {
+        return Ok(true);
+    }
+    if first.path().as_str().eq_ignore_ascii_case(WILLOW_BULLET_SOURCE) {
+        return Ok(false);
+    }
+    let mut cursor = first.super_class();
+    let mut steps = 0usize;
+    while let Some(c) = cursor.filter(|_| steps < 256) {
+        steps += 1;
+        let Some(l) = vm.space.classes.get_layout(c) else {
+            return Err(NotYet::not_read(UNLOADED_DAMAGE_SOURCE, PENETRATION_RECORD).into());
+        };
+        if !l.is_defined() {
+            return Err(NotYet::not_read(UNLOADED_DAMAGE_SOURCE, PENETRATION_RECORD).into());
+        }
+        if l.path().as_str().eq_ignore_ascii_case(WILLOW_BULLET_SOURCE) {
+            return Ok(true);
+        }
+        cursor = l.super_class();
+    }
+    Ok(false)
+}
+
 // --- ShieldResourcePool OnValueChanged primed-state hook (#829, section 3.1) ----------------------------------------
 
-/// Pre-validated `WillowShield.bPrimed` update and `ShieldPrimedStateChanged` dispatch.
+/// Pre-validated `WillowShield.bPrimed` update and `ShieldPrimedStateChanged` dispatch, delegated directly to the
+/// shared pool hook in [`crate::hit::pools`].
 #[derive(Debug, Clone, Copy)]
 pub struct PrimedWrite {
     pub shield: ObjRef,
@@ -237,36 +281,9 @@ pub struct PrimedWrite {
     pub primed: bool,
 }
 
-fn equipped_shield_slot(vm: &Vm, pawn: ObjRef) -> Result<Option<ObjRef>, VmError> {
-    let class = vm.space.heap.get(pawn)?.class;
-    let p = vm.space.prop(class, "EquippedItems").ok_or_else(|| bad(WHAT_PRIMED, "declares no EquippedItems"))?;
-    let decl = vm
-        .space
-        .classes
-        .decl(p)
-        .ok_or_else(|| bad(WHAT_PRIMED, "EquippedItems undeclared"))?;
-    if decl.array_dim > 1 && matches!(decl.kind, PropKind::Object { .. }) {
-        return match vm.space.read(pawn, PropAddr::element(p, 0))? {
-            Value::Object(r) => Ok(*r),
-            other => Err(bad(WHAT_PRIMED, format!("EquippedItems[0] holds {}, not an object", other.kind_name()))),
-        };
-    }
-    if decl.array_dim == 1 && matches!(&decl.kind, PropKind::Array(inner) if matches!(**inner, PropKind::Object { .. })) {
-        return match vm.space.read(pawn, PropAddr::scalar(p))? {
-            Value::Array(items) => match items.first() {
-                None => Ok(None),
-                Some(Value::Object(r)) => Ok(*r),
-                Some(other) => Err(bad(WHAT_PRIMED, format!("EquippedItems[0] holds {}, not an object", other.kind_name()))),
-            },
-            other => Err(bad(WHAT_PRIMED, format!("EquippedItems holds {}, not an array", other.kind_name()))),
-        };
-    }
-    Err(bad(WHAT_PRIMED, format!("EquippedItems is declared as {decl:?}, not an object array")))
-}
-
 /// Write-free, load-free, dispatch-free preflight for `ShieldResourcePool::OnValueChanged` after writing `new_value`
-/// into `pool`. Returns `Ok(None)` for non-`ShieldResourcePool` pools, non-authoritative pools, missing links, or when
-/// `bPrimed` would not change.
+/// into `pool`. Delegates to the single shared pool hook (`crate::hit::pools::shield_plan`) so clamping matches
+/// `ow_world::pools::stored_value` while `primed(...)` compares against the untruncated `MaxValue`.
 pub fn plan_shield_primed(vm: &Vm, pool: ObjRef, new_value: f32) -> Result<Option<PrimedWrite>, VmError> {
     let new_value = finite(WHAT_PRIMED, "the new shield value", new_value)?;
     resident(vm, pool)?;
@@ -278,7 +295,6 @@ pub fn plan_shield_primed(vm: &Vm, pool: ObjRef, new_value: f32) -> Result<Optio
     }
     let min = scalar_float(vm, pool, "MinValue", WHAT_PRIMED)?;
     let max = scalar_float(vm, pool, "MaxValue", WHAT_PRIMED)?;
-    let full = scalar_bool(vm, pool, "bHasPoolBeenFullSinceLastBeingDepleted", WHAT_PRIMED)?;
     let Some(definition) = scalar_object(vm, pool, "Definition", WHAT_PRIMED)? else {
         return Ok(None);
     };
@@ -289,101 +305,22 @@ pub fn plan_shield_primed(vm: &Vm, pool: ObjRef, new_value: f32) -> Result<Optio
     } else {
         false
     };
-    let Some(provider) = scalar_object(vm, pool, "AssociatedProvider", WHAT_PRIMED)? else {
-        return Ok(None);
-    };
-    if !is_a(vm, provider, CONTROLLER_CLASS)? {
-        return Ok(None);
-    }
-    resident(vm, provider)?;
-    let Some(pawn) = scalar_object(vm, provider, "Pawn", WHAT_PRIMED)? else {
-        return Ok(None);
-    };
-    if !is_a(vm, pawn, WILLOW_PAWN)? {
-        return Ok(None);
-    }
-    resident(vm, pawn)?;
-    let Some(shield) = equipped_shield_slot(vm, pawn)? else {
-        return Ok(None);
-    };
-    if !is_a(vm, shield, WILLOW_SHIELD)? {
-        return Ok(None);
-    }
-    resident(vm, shield)?;
-    let Some(sdef) = scalar_object(vm, shield, "ShieldDef", WHAT_PRIMED)? else {
-        return Ok(None);
-    };
-    resident(vm, sdef)?;
-    let mechanism = scalar_byte(vm, sdef, "ShieldPrimeMechanism", WHAT_PRIMED)?;
-    let primed_prop = scalar_prop(vm, shield, "bPrimed", "bool", |k| matches!(k, PropKind::Bool), WHAT_PRIMED)?;
-    let was = match vm.space.read(shield, PropAddr::scalar(primed_prop))? {
-        Value::Bool(b) => *b,
-        other => return Err(bad(WHAT_PRIMED, format!("bPrimed holds {}, not a bool", other.kind_name()))),
-    };
-    let (v, max_eff) = if integer_only { (new_value.trunc(), max.trunc()) } else { (new_value, max) };
-    // Same C++ clamp order as `ow_world::pools::stored_value` and `shield_stage::preflight_commit`: min wins when min > max.
-    let low = if max_eff < v { max_eff } else { v };
+    // Match `ow_world::pools::stored_value`: truncate `val` and clamp ceiling when integer-only, leaving pool's
+    // `MaxValue` untouched for `crate::hit::pools::shield_plan`.
+    let (v, clamp_max) = if integer_only { (new_value.trunc(), max.trunc()) } else { (new_value, max) };
+    let low = if clamp_max < v { clamp_max } else { v };
     let stored_current = finite(WHAT_PRIMED, "the stored shield value", if min < low { low } else { min })?;
-    let now = crate::hit::pools::primed(mechanism, stored_current, min, max_eff, full);
-    if now == was {
+    let Some((shield, primed)) = crate::hit::pools::shield_plan(vm, pool, Some(stored_current))? else {
         return Ok(None);
-    }
-    vm.space
-        .heap
-        .check_write_in(&vm.space.classes, shield, PropAddr::scalar(primed_prop), &[], &Value::Bool(now))
-        .map_err(|e| bad(WHAT_PRIMED, e.to_string()))?;
-    check_primed_event(vm, shield)?;
-    Ok(Some(PrimedWrite { shield, prop: primed_prop, primed: now }))
+    };
+    let prop = scalar_prop(vm, shield, "bPrimed", "bool", |k| matches!(k, PropKind::Bool), WHAT_PRIMED)?;
+    Ok(Some(PrimedWrite { shield, prop, primed }))
 }
 
-fn check_primed_event(vm: &Vm, shield: ObjRef) -> Result<(), VmError> {
-    let shield_entry = vm.space.heap.get(shield)?;
-    let method = vm
-        .find_loaded_method(shield_entry.class, crate::hit::pools::SHIELD_EVENT, shield_entry.state)
-        .ok_or_else(|| {
-            NotYet::not_read(
-                format!(
-                    "{WHAT_PRIMED}: class code for {} is unloaded (a load is a write)",
-                    crate::hit::pools::SHIELD_EVENT
-                ),
-                DEPLETED_RECORD,
-            )
-        })?;
-    if let Some(f) = method {
-        if let Some(d) = vm.function(f)
-            && let Some(key) = &d.native_key
-            && !vm.is_bound_unaudited(f)
-        {
-            return Err(NotYet::not_ported(
-                format!("{WHAT_PRIMED}: unbound native {} ({key})", crate::hit::pools::SHIELD_EVENT),
-                DEPLETED_RECORD,
-            )
-            .into());
-        }
-        vm.check_call(f, Vec::new())?;
-    }
-    Ok(())
-}
-
-/// Re-checks [`PrimedWrite`] via `Heap::check_write_in` and `Vm::check_call` before commit.
-pub fn check_shield_primed_commit(vm: &Vm, p: &PrimedWrite) -> Result<(), VmError> {
-    vm.space
-        .heap
-        .check_write_in(&vm.space.classes, p.shield, PropAddr::scalar(p.prop), &[], &Value::Bool(p.primed))
-        .map_err(|e| bad(WHAT_PRIMED, e.to_string()))?;
-    check_primed_event(vm, p.shield)
-}
-
-/// Commits `WillowShield.bPrimed` and calls script event `WillowShield.ShieldPrimedStateChanged()`, preserving
-/// partial-writes marking on any escaping `NotYet`.
+/// Commits `WillowShield.bPrimed` and calls script event `WillowShield.ShieldPrimedStateChanged()`, delegating
+/// directly to [`crate::hit::pools::apply_shield_plan`].
 pub fn commit_shield_primed(vm: &mut Vm, p: &PrimedWrite) -> Result<(), VmError> {
-    vm.space.write(p.shield, PropAddr::scalar(p.prop), Value::Bool(p.primed))?;
-    crate::hit::call_method(vm, p.shield, crate::hit::pools::SHIELD_EVENT, Vec::new())
-        .map(|_| ())
-        .map_err(|e| match e {
-            VmError::NotYet(n) => VmError::NotYet(n.after_partial_writes()),
-            other => other,
-        })
+    crate::hit::pools::apply_shield_plan(vm, Some((p.shield, p.primed)))
 }
 
 // --- WillowPawn / WillowAIPawn OnShieldDepleted (#829, section 3.2 & 3.3) -------------------------------------------
@@ -625,7 +562,7 @@ pub fn plan_on_shield_depleted(
             let mut cur = Some(bc);
             while let Some(body) = cur {
                 if visited.contains(&body) || visited.len() >= 256 {
-                    break;
+                    return Err(NotYet::not_read(LOST_SHIELD_ANIM_CYCLE, DEPLETED_RECORD).into());
                 }
                 visited.push(body);
                 resident(vm, body)?;

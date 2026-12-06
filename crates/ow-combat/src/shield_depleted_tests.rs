@@ -507,9 +507,9 @@ fn shield_primed_hook_covers_all_seven_mechanisms_and_fires_only_on_change() {
         assert_eq!(*x.primed_calls.borrow(), vec![(shield_item, want)]);
     }
 
-    // ShieldDef == None -> clean no-op (#829 section 3.1).
+    // ShieldDef == None -> unchecked dereference -> VmError::Script (matches shared `hit/pools.rs` per #920).
     x.set(shield_item, "ShieldDef", Value::Object(None));
-    assert!(plan_shield_primed(&x.vm, pool, 0.0).unwrap().is_none());
+    assert!(matches!(plan_shield_primed(&x.vm, pool, 0.0), Err(VmError::Script { .. })));
 }
 
 // --- 3. Stage 10 depletion + OnShieldDepleted (#829, section 3 + hub ruling 2026-12-04-07) --------------------------
@@ -1063,4 +1063,512 @@ fn plan_shield_primed_preflights_shield_event_via_check_call_write_free() {
     not_ported(plan_shield_primed(&vm2, pool, 0.0));
     assert_eq!(vm2.space.heap.committed_writes(), before, "preflight refusal must be write-free");
     assert_eq!(*vm2.space.read(shield, PropAddr::scalar(p_primed)).unwrap(), Value::Bool(false));
+}
+
+// --- 8. Sol r1 (#840) regression tests (findings 1-8) ---------------------------------------------------------------
+
+#[test]
+fn commit_shield_revalidates_depletion_after_shield_primed_state_changed() {
+    // Finding 1: ShieldPrimedStateChanged can activate a matching skill, set bCloaked, or swap GlobalSkillManager;
+    // commit_shield must re-resolve & revalidate depletion AFTER the callback (marking post-callback refusals
+    // after_partial_writes).
+    for mode in ["activate_skill", "set_cloak", "swap_manager"] {
+        let mut x = fx_in(ParityMode::Off);
+        let actor_cls = x.vm.space.classes.by_path("Engine.Actor").unwrap();
+        let actors = x.vm.add_service(Actors::new(actor_cls)).unwrap();
+        let wi = x.make("Engine.WorldInfo");
+        let game = x.make("WillowGame.WillowGameInfo");
+        let sm1 = x.make("WillowGame.SkillEffectManager");
+        let sm2 = x.make("WillowGame.SkillEffectManager");
+        actors.borrow_mut().place_world_info(wi).unwrap();
+        x.set(wi, "Game", Value::Object(Some(game)));
+        x.set(wi, "TimeSeconds", Value::Float(10.0));
+        x.set(game, "GlobalSkillManager", Value::Object(Some(sm1)));
+
+        let victim = x.make("WillowGame.WillowPlayerPawn");
+        let ctrl = x.make("Engine.Controller");
+        x.set(ctrl, "bIsPlayer", Value::Bool(false));
+        x.set(ctrl, "Pawn", Value::Object(Some(victim)));
+        x.set(victim, "Controller", Value::Object(Some(ctrl)));
+        let bc = x.make("WillowGame.BodyClassDefinition");
+        x.set(victim, "BodyClass", Value::Object(Some(bc)));
+        x.set(victim, "bCloaked", Value::Byte(0));
+
+        let (_, pool) = x.wire_pool(victim, "WillowGame.ShieldResourcePool", 50.0, 100.0);
+        let pdef = x.make("Engine.ResourcePoolDefinition");
+        let sh_cls = x.vm.space.classes.by_path("WillowGame.WillowShield").unwrap();
+        let shield_item = x.make("WillowGame.WillowShield");
+        let sdef = x.make("WillowGame.ShieldDefinition");
+        x.set(sdef, "ShieldPrimeMechanism", Value::Byte(3)); // SPM_PrimeOnEmpty
+        x.set(shield_item, "ShieldDef", Value::Object(Some(sdef)));
+        x.set(shield_item, "bPrimed", Value::Bool(false));
+        x.set_elem(victim, "EquippedItems", 0, Value::Object(Some(shield_item)));
+        x.set(pool, "Definition", Value::Object(Some(pdef)));
+        x.set(pool, "AssociatedProvider", Value::Object(Some(ctrl)));
+
+        let active_skill = x.make("WillowGame.Skill");
+        let skill_def = x.make("WillowGame.SkillDefinition");
+        x.set(active_skill, "SkillInstigator", Value::Object(Some(ctrl)));
+        x.set(active_skill, "Definition", Value::Object(Some(skill_def)));
+        let dt = x.make_dt(1.0, 2);
+
+        // Fresh VM over the same space so we can install our mutating ShieldPrimedStateChanged callback cleanly.
+        let mut vm2 = Vm::new(
+            x.vm.space.clone(),
+            DefStore::new_empty(),
+            Rc::new(AttributeSystem::new_empty()),
+            ParityMode::Off,
+        );
+        let actors2 = vm2.add_service(Actors::new(actor_cls)).unwrap();
+        actors2.borrow_mut().place_world_info(wi).unwrap();
+        vm2.add_service(ow_world::pools::ShieldPostStampHookOff(crate::hit::pools::shield_post_stamp_hook))
+            .unwrap();
+        vm2.add_service(ow_world::pools::ShieldHookPreflightOff(crate::hit::pools::shield_hook_preflight))
+            .unwrap();
+        let cb_fn = vm2
+            .declare_function(
+                ow_vm::api::FunctionDecl::native(
+                    ow_core::ObjectPath::parse("WillowGame.WillowShield.ShieldPrimedStateChanged").unwrap(),
+                    "WillowGame.WillowShield.ShieldPrimedStateChanged",
+                )
+                .with_owner(sh_cls),
+            )
+            .unwrap();
+        vm2.declare_method(sh_cls, crate::hit::pools::SHIELD_EVENT, None, cb_fn).unwrap();
+        let mode_s = mode;
+        vm2.register_native_for(
+            cb_fn,
+            Rc::new(move |c| {
+                match mode_s {
+                    "activate_skill" => {
+                        let cls = c.vm.space.heap.get(sm1)?.class;
+                        let p = c.vm.space.prop(cls, "ActiveSkills").unwrap();
+                        c.vm.space
+                            .write(sm1, PropAddr::scalar(p), Value::array(vec![Value::Object(Some(active_skill))]))?;
+                    }
+                    "set_cloak" => {
+                        let cls = c.vm.space.heap.get(victim)?.class;
+                        let p = c.vm.space.prop(cls, "bCloaked").unwrap();
+                        c.vm.space.write(victim, PropAddr::scalar(p), Value::Byte(1))?;
+                    }
+                    "swap_manager" => {
+                        let cls = c.vm.space.heap.get(game)?.class;
+                        let p = c.vm.space.prop(cls, "GlobalSkillManager").unwrap();
+                        c.vm.space.write(game, PropAddr::scalar(p), Value::Object(Some(sm2)))?;
+                    }
+                    _ => unreachable!(),
+                }
+                Ok(Value::None)
+            }),
+        )
+        .unwrap();
+
+        let plan = plan_shield(&mut vm2, Some(x.pipe), victim, None, false, None, Some(dt), 60.0)
+            .unwrap()
+            .unwrap();
+        assert!(plan.depletion_input.is_some());
+        match mode {
+            "activate_skill" => match commit_shield(&mut vm2, &plan) {
+                Err(VmError::NotYet(n)) => {
+                    assert!(ow_core::notyet::is_partial_writes(&n.what), "got: {}", n.what);
+                    assert!(n.what.contains(ACTIVE_SKILL_EVENT), "got: {}", n.what);
+                }
+                other => panic!("expected after_partial_writes ACTIVE_SKILL_EVENT, got {other:?}"),
+            },
+            "set_cloak" => match commit_shield(&mut vm2, &plan) {
+                Err(VmError::NotYet(n)) => {
+                    assert!(ow_core::notyet::is_partial_writes(&n.what), "got: {}", n.what);
+                    assert!(n.what.contains(UNCLOAK_ACTIVE), "got: {}", n.what);
+                }
+                other => panic!("expected after_partial_writes UNCLOAK_ACTIVE, got {other:?}"),
+            },
+            "swap_manager" => {
+                commit_shield(&mut vm2, &plan).unwrap();
+                let sm_cls = vm2.space.heap.get(sm1).unwrap().class;
+                let p_allow = vm2.space.prop(sm_cls, "bAllowSkillActivation").unwrap();
+                assert_eq!(vm2.space.read(sm1, PropAddr::scalar(p_allow)).unwrap(), &Value::Bool(false), "old manager untouched");
+                assert_eq!(vm2.space.read(sm2, PropAddr::scalar(p_allow)).unwrap(), &Value::Bool(true), "new manager updated");
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
+#[test]
+fn skipped_properties_refuse_write_free_in_shield_stage_and_shield_depleted() {
+    // Finding 2: DefStore::is_skipped_or_inherited prevents skipped ActiveSkills from looking empty and prevents
+    // skipped ShieldArmor from silently routing into ShieldVar.
+    use ow_core::ObjectPath;
+    use ow_defs::identity::IdentityPolicy;
+    use ow_package::testkit::reflect::toy_array_of;
+    use ow_package::testkit::script::ScriptToy;
+    use ow_package::testkit::{Export, ints};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static DIR_ID: AtomicU64 = AtomicU64::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "ow-shield-skip-{}-{}",
+        std::process::id(),
+        DIR_ID.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let engine = {
+        let mut t = ScriptToy::with_imports(&[
+            "Class",
+            "ScriptStruct",
+            "ObjectProperty",
+            "ByteProperty",
+            "BoolProperty",
+            "StructProperty",
+            "IntProperty",
+            "ArrayProperty",
+        ]);
+        let object = t.class("Object", 0);
+        let actor = t.class("Actor", object);
+        let wi = t.class("WorldInfo", actor);
+        t.prop("Object", wi, "Game", 0, object);
+        let pool_ref = t.p.add_export_with(Export::new(t.import("ScriptStruct"), "ResourcePoolReference", vec![0u8; 16]));
+        t.prop("Object", pool_ref, "PoolManager", 0, object);
+        t.prop("Byte", pool_ref, "PoolIndexInManager", 0, 0);
+        t.prop("Byte", pool_ref, "PoolGUID", 0, 0);
+        t.prop("Object", pool_ref, "Pool", 0, object);
+        let pool = t.class("ResourcePool", object);
+        t.prop("Bool", pool, "bHasPoolBeenFullSinceLastBeingDepleted", 0, 0);
+        let pawn = t.class("Pawn", actor);
+        t.prop("Object", pawn, "Controller", 0, object);
+        t.prop("Object", pawn, "DrivenVehicle", 0, object);
+        t.build()
+    };
+    let willow = {
+        let mut t = ScriptToy::with_imports(&[
+            "Class",
+            "ScriptStruct",
+            "ObjectProperty",
+            "ByteProperty",
+            "BoolProperty",
+            "StructProperty",
+            "IntProperty",
+            "ArrayProperty",
+        ]);
+        let eng = t.p.add_import("Core", "Package", 0, "Engine");
+        let object = t.p.add_import("Core", "Class", eng, "Object");
+        let actor = t.p.add_import("Core", "Class", eng, "Actor");
+        let pawn = t.p.add_import("Core", "Class", eng, "Pawn");
+        let pool_ref = t.p.add_import("Core", "ScriptStruct", eng, "ResourcePoolReference");
+        let game = t.class("WillowGameInfo", actor);
+        t.prop("Object", game, "GlobalSkillManager", 0, object);
+        let wp = t.class("WillowPawn", pawn);
+        t.prop("Struct", wp, "ShieldArmor", 0, pool_ref);
+        t.prop("Int", wp, "ShieldVar", 0, 0);
+        t.prop("Int", wp, "ShieldMaxVar", 0, 0);
+        t.prop("Object", wp, "BodyClass", 0, object);
+        t.prop("Byte", wp, "bCloaked", 0, 0);
+        let sm = t.class("SkillEffectManager", object);
+        toy_array_of(&mut t, sm, "ActiveSkills", "Object", object);
+        let def_act = t.p.add_export_with(Export::new(t.import("ScriptStruct"), "DeferredSkillActivationData", vec![0u8; 16]));
+        toy_array_of(&mut t, sm, "DeferredSkillActivationList", "Struct", def_act);
+        t.prop("Bool", sm, "bAllowSkillActivation", 0, 0);
+        t.build()
+    };
+    let data = {
+        let mut t = ScriptToy::with_imports(&["Class"]);
+        let wg = t.p.add_import("Core", "Package", 0, "WillowGame");
+        let wp_imp = t.p.add_import("Core", "Class", wg, "WillowPawn");
+        let sm_imp = t.p.add_import("Core", "Class", wg, "SkillEffectManager");
+
+        // Export 1: WillowPawn with malformed ShieldArmor tag -> skipped/tainted, plus ShieldVar = 50.
+        let mut body_p = ints(&[0]);
+        body_p.extend(t.p.tag("ShieldArmor", "ObjectProperty", &[0x01]));
+        body_p.extend(t.p.tag("ShieldVar", "IntProperty", &50i32.to_le_bytes()));
+        body_p.extend(t.p.tag("ShieldMaxVar", "IntProperty", &100i32.to_le_bytes()));
+        body_p.extend_from_slice(&t.none);
+        t.p.add_export(wp_imp, "Pawn_SkippedShieldArmor", body_p);
+
+        // Export 2: SkillEffectManager with malformed ActiveSkills tag -> skipped/tainted.
+        let mut body_sm = ints(&[0]);
+        body_sm.extend(t.p.tag("ActiveSkills", "ArrayProperty", &[0x01]));
+        body_sm.extend_from_slice(&t.none);
+        t.p.add_export(sm_imp, "SM_SkippedActiveSkills", body_sm);
+        t.build()
+    };
+
+    let defs = DefStore::from_synthetic(
+        &dir,
+        &[
+            ("Engine.upk", engine.as_slice()),
+            ("WillowGame.upk", willow.as_slice()),
+            ("GD_ShieldSkip.upk", data.as_slice()),
+        ],
+        IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+    )
+    .unwrap();
+    let mut vm = Vm::new(ObjectSpace::new(), defs, Rc::new(AttributeSystem::new_empty()), ParityMode::Off);
+    let actor_cls = vm.find_class("Engine.Actor").unwrap();
+    let wi_cls = vm.find_class("Engine.WorldInfo").unwrap();
+    let pool_cls = vm.find_class("Engine.ResourcePool").unwrap();
+    let game_cls = vm.find_class("WillowGame.WillowGameInfo").unwrap();
+    let wp_cls = vm.find_class("WillowGame.WillowPawn").unwrap();
+    let sm_cls = vm.find_class("WillowGame.SkillEffectManager").unwrap();
+
+    let pawn = vm
+        .defs
+        .find(&mut vm.space, &ObjectPath::parse("GD_ShieldSkip.Pawn_SkippedShieldArmor").unwrap())
+        .unwrap()
+        .unwrap();
+    let sm = vm
+        .defs
+        .find(&mut vm.space, &ObjectPath::parse("GD_ShieldSkip.SM_SkippedActiveSkills").unwrap())
+        .unwrap()
+        .unwrap();
+    let p_sa = vm.space.prop(wp_cls, "ShieldArmor").unwrap();
+    let p_as = vm.space.prop(sm_cls, "ActiveSkills").unwrap();
+    assert!(vm.defs.is_skipped_or_inherited(&vm.space, pawn, p_sa), "ShieldArmor must be tainted");
+    assert!(vm.defs.is_skipped_or_inherited(&vm.space, sm, p_as), "ActiveSkills must be tainted");
+
+    // 1. Skipped ShieldArmor must refuse write-free with NotRead (never fall through to ShieldVar).
+    let before1 = vm.space.heap.committed_writes();
+    assert!(not_read(plan_shield(&mut vm, None, pawn, None, false, None, None, 10.0)).contains("ShieldArmor"));
+    assert_eq!(vm.space.heap.committed_writes(), before1);
+
+    // 2. Skipped ActiveSkills on GlobalSkillManager must refuse write-free with NotRead in plan_on_shield_depleted.
+    let actors = vm.add_service(Actors::new(actor_cls)).unwrap();
+    let wi = vm.instantiate(wi_cls, "WI").unwrap();
+    let game = vm.instantiate(game_cls, "Game").unwrap();
+    let pool = vm.instantiate(pool_cls, "Pool").unwrap();
+    let clean_pawn = vm.instantiate(wp_cls, "CleanPawn").unwrap();
+    actors.borrow_mut().place_world_info(wi).unwrap();
+    let p_game = vm.space.prop(wi_cls, "Game").unwrap();
+    let p_sm = vm.space.prop(game_cls, "GlobalSkillManager").unwrap();
+    vm.space.write(wi, PropAddr::scalar(p_game), Value::Object(Some(game))).unwrap();
+    vm.space.write(game, PropAddr::scalar(p_sm), Value::Object(Some(sm))).unwrap();
+    let before2 = vm.space.heap.committed_writes();
+    assert!(not_read(plan_on_shield_depleted(&vm, clean_pawn, None, 0, Some(pool))).contains("ActiveSkills"));
+    assert_eq!(vm.space.heap.committed_writes(), before2);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn depletion_gated_on_requested_new_value_for_min_clamp_and_int_truncation() {
+    // Finding 3: requested new_value <= 0.0 fires OnShieldDepleted even if MinValue > 0 clamps stored CurrentValue > 0;
+    // conversely, integer truncation storing 0 for a positive request does NOT fire OnShieldDepleted.
+    let mut x = fx_in(ParityMode::Off);
+    let actor_cls = x.vm.space.classes.by_path("Engine.Actor").unwrap();
+    let actors = x.vm.add_service(Actors::new(actor_cls)).unwrap();
+    let wi = x.make("Engine.WorldInfo");
+    let game = x.make("WillowGame.WillowGameInfo");
+    let sm = x.make("WillowGame.SkillEffectManager");
+    actors.borrow_mut().place_world_info(wi).unwrap();
+    x.set(wi, "Game", Value::Object(Some(game)));
+    x.set(wi, "TimeSeconds", Value::Float(10.0));
+    x.set(game, "GlobalSkillManager", Value::Object(Some(sm)));
+
+    // Case A: MinValue = 10.0 clamps stored value to 10.0, but requested new_value == 0.0 <= 0.0 -> depletion fires!
+    let v_clamp = x.make("WillowGame.WillowPlayerPawn");
+    let (_, p_clamp) = x.wire_pool(v_clamp, "Engine.ResourcePool", 50.0, 100.0);
+    x.set(p_clamp, "MinValue", Value::Float(10.0));
+    let dt = x.make_dt(1.0, 2);
+    let plan_a = plan_shield(&mut x.vm, Some(x.pipe), v_clamp, None, false, None, Some(dt), 60.0)
+        .unwrap()
+        .unwrap();
+    assert_eq!(plan_a.new_value, 0.0);
+    assert!(plan_a.depleted.is_some(), "requested new_value <= 0 must fire depletion even when MinValue > 0");
+    commit_shield(&mut x.vm, &plan_a).unwrap();
+    assert_eq!(x.get(p_clamp, "CurrentValue"), Value::Float(10.0));
+    assert_eq!(x.get(sm, "bAllowSkillActivation"), Value::Bool(true));
+
+    // Case B: bIntegerOnlyUpdates = true truncates requested 0.6 to 0.0, but new_value > 0.0 -> NO depletion!
+    x.set(sm, "bAllowSkillActivation", Value::Bool(false));
+    let v_trunc = x.make("WillowGame.WillowPlayerPawn");
+    let (_, p_trunc) = x.wire_pool(v_trunc, "Engine.ResourcePool", 1.0, 10.0);
+    let pdef = x.make("Engine.ResourcePoolDefinition");
+    let res = x.make("Engine.ResourceDefinition");
+    x.set(res, "bIntegerOnlyUpdates", Value::Bool(true));
+    x.set(pdef, "Resource", Value::Object(Some(res)));
+    x.set(p_trunc, "Definition", Value::Object(Some(pdef)));
+    let plan_b = plan_shield(&mut x.vm, Some(x.pipe), v_trunc, None, false, None, Some(dt), 0.4)
+        .unwrap()
+        .unwrap();
+    assert!(plan_b.new_value > 0.0);
+    assert!(plan_b.depleted.is_none(), "positive requested new_value must NOT fire depletion when truncated to 0");
+    commit_shield(&mut x.vm, &plan_b).unwrap();
+    assert_eq!(x.get(p_trunc, "CurrentValue"), Value::Float(0.0));
+    assert_eq!(x.get(sm, "bAllowSkillActivation"), Value::Bool(false));
+}
+
+#[test]
+fn shield_var_feedback_uses_nominal_absorbed_for_small_hits_on_large_shield_var() {
+    // Finding 4: ShieldVar = 100_000_000, absorbed = 1.0 -> f32 subtraction rounds back to 100_000_000, so
+    // ShieldVar must use nominal `absorbed` (1.0) for severity, RecentDamage, NotifyRecentDamage, and ShieldMaxVar guard.
+    let mut x = fx_in(ParityMode::Off);
+    enable_headless_recent_damage_hud_no_op(&mut x.vm).unwrap();
+    let victim = x.make("WillowGame.WillowPlayerPawn");
+    let wpc = x.make("WillowGame.WillowPlayerController");
+    let dt = x.make_dt(1.0, 2);
+    x.set(victim, "ShieldVar", Value::Int(100_000_000));
+    x.set(victim, "ShieldMaxVar", Value::Int(0));
+    // Non-positive ShieldMaxVar guard must trigger even though 100_000_000.0_f32 - 1.0_f32 == 100_000_000.0_f32.
+    assert_eq!(
+        not_read(plan_shield(&mut x.vm, Some(x.pipe), victim, Some(wpc), true, Some(x.melee_cls), Some(dt), 1.0)),
+        SHIELD_VAR_NON_POSITIVE_MAX
+    );
+    x.set(victim, "ShieldMaxVar", Value::Int(100_000_000));
+    x.set(victim, "RecentDamage", x.tracker(0.0, 0.0, 0.0));
+    let plan = plan_shield(&mut x.vm, Some(x.pipe), victim, Some(wpc), true, Some(x.melee_cls), Some(dt), 1.0)
+        .unwrap()
+        .unwrap();
+    assert_eq!((plan.absorbed, plan.dealt), (1.0, 1.0));
+    assert_eq!(plan.severity_percent, Some(1.0f32 / 100_000_000.0f32));
+    assert!(plan.recent_damage.is_some());
+    assert_eq!(plan.absorb_notify, crate::recent_damage::NotifyAction::HeadlessHudNoOp);
+}
+
+#[test]
+fn empty_valid_pool_still_runs_setter_and_primed_hook_without_depletion() {
+    // Finding 5: CurrentValue <= 0 on a valid pool still runs SetShieldStrength (stamping idle time and running
+    // the shared primed-state hook) with zero absorption and no OnShieldDepleted.
+    let mut x = fx_in(ParityMode::Off);
+    let actor_cls = x.vm.space.classes.by_path("Engine.Actor").unwrap();
+    let actors = x.vm.add_service(Actors::new(actor_cls)).unwrap();
+    let wi = x.make("Engine.WorldInfo");
+    let game = x.make("WillowGame.WillowGameInfo");
+    let sm = x.make("WillowGame.SkillEffectManager");
+    actors.borrow_mut().place_world_info(wi).unwrap();
+    x.set(wi, "Game", Value::Object(Some(game)));
+    x.set(wi, "TimeSeconds", Value::Float(12.5));
+    x.set(game, "GlobalSkillManager", Value::Object(Some(sm)));
+
+    let victim = x.make("WillowGame.WillowPlayerPawn");
+    let ctrl = x.make("Engine.Controller");
+    x.set(ctrl, "Pawn", Value::Object(Some(victim)));
+    let (_, pool) = x.wire_pool(victim, "WillowGame.ShieldResourcePool", 0.0, 100.0);
+    x.set(pool, "PoolIdleDelayStartTime", Value::Float(1.0));
+    let pdef = x.make("Engine.ResourcePoolDefinition");
+    let shield_item = x.make("WillowGame.WillowShield");
+    let sdef = x.make("WillowGame.ShieldDefinition");
+    x.set(sdef, "ShieldPrimeMechanism", Value::Byte(4)); // SPM_AlwaysPrimed
+    x.set(shield_item, "ShieldDef", Value::Object(Some(sdef)));
+    x.set(shield_item, "bPrimed", Value::Bool(false));
+    x.set_elem(victim, "EquippedItems", 0, Value::Object(Some(shield_item)));
+    x.set(pool, "Definition", Value::Object(Some(pdef)));
+    x.set(pool, "AssociatedProvider", Value::Object(Some(ctrl)));
+
+    let dt = x.make_dt(1.0, 2);
+    let plan = plan_shield(&mut x.vm, Some(x.pipe), victim, None, false, None, Some(dt), 25.0)
+        .unwrap()
+        .unwrap();
+    assert_eq!((plan.write_pool, plan.absorbed, plan.dealt, plan.carry), (true, 0.0, 0.0, 25.0));
+    assert!(plan.depleted.is_none());
+    assert!(plan.depletion_input.is_none());
+    commit_shield(&mut x.vm, &plan).unwrap();
+    assert_eq!(x.get(pool, "CurrentValue"), Value::Float(0.0));
+    assert_eq!(x.get(pool, "PoolIdleDelayStartTime"), Value::Float(12.5));
+    assert_eq!(x.get(shield_item, "bPrimed"), Value::Bool(true));
+    assert_eq!(*x.primed_calls.borrow(), vec![(shield_item, true)]);
+    assert_eq!(x.get(sm, "bAllowSkillActivation"), Value::Bool(false), "empty pool hit must not fire OnShieldDepleted");
+}
+
+#[test]
+fn integer_only_pool_with_fractional_max_uses_shared_pool_hook() {
+    // Finding 6: integer-only pool with MaxValue = 10.5 and prospective CurrentValue = 10.0 compares 10.0 == 10.5
+    // (false) in the shared hit/pools.rs hook, leaving bPrimed false.
+    let mut x = fx_in(ParityMode::Off);
+    let victim = x.make("WillowGame.WillowPlayerPawn");
+    let ctrl = x.make("Engine.Controller");
+    x.set(ctrl, "Pawn", Value::Object(Some(victim)));
+    let (_, pool) = x.wire_pool(victim, "WillowGame.ShieldResourcePool", 10.0, 10.5);
+    let pdef = x.make("Engine.ResourcePoolDefinition");
+    let res = x.make("Engine.ResourceDefinition");
+    x.set(res, "bIntegerOnlyUpdates", Value::Bool(true));
+    x.set(pdef, "Resource", Value::Object(Some(res)));
+    let shield_item = x.make("WillowGame.WillowShield");
+    let sdef = x.make("WillowGame.ShieldDefinition");
+    x.set(sdef, "ShieldPrimeMechanism", Value::Byte(1)); // SPM_PrimeOnFull
+    x.set(shield_item, "ShieldDef", Value::Object(Some(sdef)));
+    x.set(shield_item, "bPrimed", Value::Bool(false));
+    x.set_elem(victim, "EquippedItems", 0, Value::Object(Some(shield_item)));
+    x.set(pool, "Definition", Value::Object(Some(pdef)));
+    x.set(pool, "AssociatedProvider", Value::Object(Some(ctrl)));
+
+    assert!(plan_shield_primed(&x.vm, pool, 10.0).unwrap().is_none());
+    let dt = x.make_dt(1.0, 2);
+    let plan = plan_shield(&mut x.vm, Some(x.pipe), victim, None, false, None, Some(dt), 0.2)
+        .unwrap()
+        .unwrap();
+    commit_shield(&mut x.vm, &plan).unwrap();
+    assert_eq!(x.get(shield_item, "bPrimed"), Value::Bool(false));
+    assert!(x.primed_calls.borrow().is_empty());
+}
+
+#[test]
+fn non_penetrating_strict_bullet_subclass_and_rocket_refuse_shield_absorbed_ammo() {
+    // Finding 7: strict WillowDmgSource_Bullet subclass and exact WillowDmgSource_Rocket invoke ShieldAbsorbedAmmo
+    // on the non-penetrating path and must refuse write-free with NotRead(SHIELD_ABSORBED_AMMO), while exact
+    // WillowDmgSource_Bullet passes cleanly.
+    let mut x = fx_in(ParityMode::Off);
+    let dmg_src_cls = x.vm.space.classes.by_path("WillowGame.WillowDamageSource").unwrap();
+    let rocket_cls = x
+        .vm
+        .space
+        .classes
+        .define("WillowGame.WillowDmgSource_Rocket", Some(dmg_src_cls), vec![])
+        .unwrap();
+    let victim = x.make("WillowGame.WillowPlayerPawn");
+    let wpc = x.make("WillowGame.WillowPlayerController");
+    x.set(wpc, "PercentChanceInstigatedBulletDmgIgnoresShields", Value::Float(0.0));
+    let (_, _pool) = x.wire_pool(victim, "Engine.ResourcePool", 50.0, 100.0);
+    let dt = x.make_dt(1.0, 2);
+    enable_headless_recent_damage_hud_no_op(&mut x.vm).unwrap();
+
+    // Strict subclass of WillowDmgSource_Bullet (chance = 0) -> NotRead(SHIELD_ABSORBED_AMMO), write-free.
+    let before1 = x.marks();
+    assert_eq!(
+        not_read(plan_shield(&mut x.vm, Some(x.pipe), victim, Some(wpc), true, Some(x.sub_bullet_cls), Some(dt), 10.0)),
+        SHIELD_ABSORBED_AMMO
+    );
+    assert_eq!(x.marks(), before1);
+
+    // Exact WillowDmgSource_Rocket -> NotRead(SHIELD_ABSORBED_AMMO), write-free.
+    let before2 = x.marks();
+    assert_eq!(
+        not_read(plan_shield(&mut x.vm, Some(x.pipe), victim, Some(wpc), true, Some(rocket_cls), Some(dt), 10.0)),
+        SHIELD_ABSORBED_AMMO
+    );
+    assert_eq!(x.marks(), before2);
+
+    // Exact WillowDmgSource_Bullet (chance = 0) -> passes cleanly (not absorbed ammo).
+    let plan = plan_shield(&mut x.vm, Some(x.pipe), victim, Some(wpc), true, Some(x.bullet_cls), Some(dt), 10.0)
+        .unwrap()
+        .unwrap();
+    assert_eq!(plan.absorbed, 10.0);
+}
+
+#[test]
+fn lost_shield_anim_walk_refuses_cyclic_or_overdeep_body_chain() {
+    // Finding 8: AnimationParentBody cycle or depth exhaustion returns write-free NotRead instead of silent no-op.
+    let mut x = fx_in(ParityMode::Off);
+    let ai = x.make("WillowGame.WillowAIPawn");
+    let smc = x.make("Core.Object");
+    x.set(ai, "SMComponent", Value::Object(Some(smc)));
+
+    // 1. Self-cyclic BodyClass.
+    let bc_cycle = x.make("WillowGame.BodyClassDefinition");
+    x.set(bc_cycle, "AnimationParentBody", Value::Object(Some(bc_cycle)));
+    x.set(ai, "BodyClass", Value::Object(Some(bc_cycle)));
+    let before1 = x.marks();
+    assert_eq!(not_read(plan_on_shield_depleted(&x.vm, ai, None, 0, None)), LOST_SHIELD_ANIM_CYCLE);
+    assert_eq!(x.marks(), before1);
+
+    // 2. Acyclic chain deeper than 256 nodes.
+    let mut head = x.make("WillowGame.BodyClassDefinition");
+    for _ in 0..260 {
+        let next = x.make("WillowGame.BodyClassDefinition");
+        x.set(next, "AnimationParentBody", Value::Object(Some(head)));
+        head = next;
+    }
+    x.set(ai, "BodyClass", Value::Object(Some(head)));
+    let before2 = x.marks();
+    assert_eq!(not_read(plan_on_shield_depleted(&x.vm, ai, None, 0, None)), LOST_SHIELD_ANIM_CYCLE);
+    assert_eq!(x.marks(), before2);
 }

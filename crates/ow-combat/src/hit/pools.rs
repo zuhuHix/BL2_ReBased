@@ -47,7 +47,7 @@ fn float(vm: &mut Vm, pool: ObjRef, name: &str) -> Result<f32, VmError> {
 /// Read-only preflight for `ShieldResourcePool`'s post-stamp hook, registered into `ow-world` alongside
 /// `ResetIdleTimerOff` so `SetCurrentValue` and combat stages refuse unloaded/malformed shield data before writing.
 /// Evaluates `primed(...)` against `prospective_current` (`Some(v)` for `SetCurrentValue`, `None` for stored value).
-fn shield_hook_preflight(vm: &Vm, pool: ObjRef, prospective_current: Option<f32>) -> Result<(), VmError> {
+pub(crate) fn shield_hook_preflight(vm: &Vm, pool: ObjRef, prospective_current: Option<f32>) -> Result<(), VmError> {
     if !shield_is_a(vm, pool, "WillowGame.ShieldResourcePool")? {
         return Ok(());
     }
@@ -55,7 +55,7 @@ fn shield_hook_preflight(vm: &Vm, pool: ObjRef, prospective_current: Option<f32>
 }
 
 /// Applies a planned shield-primed state transition (`bPrimed` write + `ShieldPrimedStateChanged` dispatch).
-fn apply_shield_plan(vm: &mut Vm, plan: Option<(ObjRef, bool)>) -> Result<(), VmError> {
+pub(crate) fn apply_shield_plan(vm: &mut Vm, plan: Option<(ObjRef, bool)>) -> Result<(), VmError> {
     match plan {
         Some((shield, primed)) => {
             let p = vm.space.prop(vm.space.heap.get(shield)?.class, "bPrimed").ok_or_else(|| shield_bad("no bPrimed"))?;
@@ -77,7 +77,7 @@ fn apply_shield_plan(vm: &mut Vm, plan: Option<(ObjRef, bool)>) -> Result<(), Vm
 
 /// Post-stamp shield-primed hook invoked by `ResourcePool.SetCurrentValue` in Off mode after `CurrentValue` and
 /// `PoolIdleDelayStartTime` have been written (does not re-query `WorldTimeQuery` or re-stamp).
-fn shield_post_stamp_hook(vm: &mut Vm, pool: ObjRef) -> Result<(), VmError> {
+pub(crate) fn shield_post_stamp_hook(vm: &mut Vm, pool: ObjRef) -> Result<(), VmError> {
     if !shield_is_a(vm, pool, "WillowGame.ShieldResourcePool")? {
         return Ok(());
     }
@@ -122,6 +122,13 @@ fn shield_bad(message: impl Into<String>) -> VmError {
 fn shield_read(vm: &Vm, o: ObjRef, name: &str) -> Result<(Value, PropKind), VmError> {
     let class = vm.space.heap.get(o)?.class;
     let p = vm.space.prop(class, name).ok_or_else(|| shield_bad(format!("declares no {name}")))?;
+    if vm.defs.is_skipped_or_inherited(&vm.space, o, p) {
+        return Err(NotYet::not_read(
+            format!("ShieldResourcePool idle-reset hook: {name} was skipped on decode (tainted default)"),
+            RECORD_SHIELD,
+        )
+        .into());
+    }
     let decl = vm.space.classes.decl(p).ok_or_else(|| shield_bad(format!("{name} undeclared")))?;
     if decl.array_dim != 1 {
         return Err(shield_bad(format!("{name} has array_dim {}, expected scalar (1)", decl.array_dim)));
@@ -135,6 +142,13 @@ fn shield_read(vm: &Vm, o: ObjRef, name: &str) -> Result<(Value, PropKind), VmEr
 fn shield_read_slot0(vm: &Vm, o: ObjRef, name: &str) -> Result<(Value, PropKind), VmError> {
     let class = vm.space.heap.get(o)?.class;
     let p = vm.space.prop(class, name).ok_or_else(|| shield_bad(format!("declares no {name}")))?;
+    if vm.defs.is_skipped_or_inherited(&vm.space, o, p) {
+        return Err(NotYet::not_read(
+            format!("ShieldResourcePool idle-reset hook: {name} was skipped on decode (tainted default)"),
+            RECORD_SHIELD,
+        )
+        .into());
+    }
     let decl = vm.space.classes.decl(p).ok_or_else(|| shield_bad(format!("{name} undeclared")))?;
     if decl.array_dim < 1 {
         return Err(shield_bad(format!("{name} has array_dim {}, expected >= 1", decl.array_dim)));
@@ -207,7 +221,12 @@ pub fn primed(mechanism: u8, c: f32, min: f32, max: f32, full: bool) -> bool {
 /// stored `CurrentValue` (`None` for `ResetIdleTimer`), preserves clean no-op early exits when `Definition` or the
 /// provider/pawn/shield chain is absent or wrong-class without requiring further residency, and preflights `bPrimed`
 /// writeability plus read-only `ShieldPrimedStateChanged` method lookup when `bPrimed` will change.
-fn shield_plan(vm: &Vm, pool: ObjRef, prospective_current: Option<f32>) -> Result<Option<(ObjRef, bool)>, VmError> {
+pub(crate) fn shield_plan(vm: &Vm, pool: ObjRef, prospective_current: Option<f32>) -> Result<Option<(ObjRef, bool)>, VmError> {
+    if let Some(v) = prospective_current
+        && !v.is_finite()
+    {
+        return Err(shield_bad(format!("prospective CurrentValue ({v}) is not finite")));
+    }
     let stored_c = shield_float(vm, pool, "CurrentValue")?;
     let c = prospective_current.unwrap_or(stored_c);
     let (min, max) = (
