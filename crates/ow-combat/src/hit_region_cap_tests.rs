@@ -1179,9 +1179,11 @@ fn adjust_damage_replans_stage13_after_shield_callback_nested_hit() {
         .map(|o| o.ret)
     };
 
-    // Case A: Shield (CurrentValue=10, MinValue=5) absorbs 10 and clamps to 5 > 0 (no depletion), leaving carry = 4.0
-    // for stage 13. Callback lands a nested 3.0 hit -> CurrentDamage becomes 3.0; outer replan accumulates
-    // 3 + 4 = 7.0 (NOT stale 4.0!) and HitRegionDamageList accumulates 3 + 4 = 7.0!
+    // Case A (no WorldInfo, so Kismet CheckActivate cannot run): Shield (CurrentValue=10, MinValue=5) absorbs 10 and
+    // clamps to 5 > 0 (no depletion), leaving carry = 4.0 for stage 13. Callback lands a nested 3.0 hit ->
+    // CurrentDamage becomes 3.0; outer replan accumulates 3 + 4 = 7.0 (NOT stale 4.0!) and HitRegionDamageList
+    // accumulates 3 + 4 = 7.0!
+    x.set(victim, "WorldInfo", Value::Object(None));
     x.set(pool, "CurrentValue", Value::Float(10.0));
     NESTED_TARGET.with(|c| c.set(Some((victim, x.region, 3.0))));
     let res_a = call_adj(&mut x, 14.0);
@@ -1189,25 +1191,304 @@ fn adjust_damage_replans_stage13_after_shield_callback_nested_hit() {
     assert_eq!(x.get(ev, "CurrentDamage"), Value::Float(7.0), "outer hit must not overwrite nested hit's 3.0");
     assert_eq!(x.record_of(helper), Some((7.0, 7.0, false)), "HitRegionDamageList must accumulate both hits");
 
-    // Case B: Reset CurrentDamage = 0.0, shield CurrentValue = 10.0, incoming = 14.0 (carry = 4.0, sub-threshold alone).
-    // Callback lands nested 6.0 hit (CurrentDamage: 0 -> 6, still sub-threshold).
-    // Outer replan sees 6 + 4 = 10 >= 10 - 0.001 with WorldInfo present -> refuses NotPorted(KISMET) after partial
-    // writes without overwriting CurrentDamage = 6.0!
+    // Case B (Sol r2 High #2, spec §3.3): with WorldInfo present and a live SeqEvent_TakeHitRegionDamage listener while
+    // commit_shield will run a synchronous ShieldPrimedStateChanged callback, refuse NotPorted(KISMET) BEFORE
+    // commit_shield (and before commit_protection) so neither the shield pool nor Kismet CurrentDamage nor
+    // HitRegionDamageList is mutated and no RNG is drawn!
+    x.set(victim, "WorldInfo", Value::Object(Some(x.world_info)));
     x.set(ev, "CurrentDamage", Value::Float(0.0));
     x.set(pool, "CurrentValue", Value::Float(10.0));
+    let draws_before = x.vm.rng.draws();
     NESTED_TARGET.with(|c| c.set(Some((victim, x.region, 6.0))));
     let err_b = call_adj(&mut x, 14.0).unwrap_err();
     match err_b {
         VmError::NotYet(n) => {
             assert_eq!(n.missing, Missing::NotPorted, "{n}");
-            assert!(n.what.contains(KISMET), "must refuse on Kismet threshold crossing: {n}");
-            assert!(n.what.starts_with("stopped after partial writes: "), "must carry partial-write prefix: {n}");
+            assert!(n.what.contains(KISMET), "must refuse on live Kismet + shield callback: {n}");
         }
-        other => panic!("expected NotPorted(KISMET) after partial writes, got {other:?}"),
+        other => panic!("expected NotPorted(KISMET), got {other:?}"),
     }
-    assert_eq!(
-        x.get(ev, "CurrentDamage"),
-        Value::Float(6.0),
-        "refused outer hit must preserve nested hit's CurrentDamage = 6.0"
-    );
+    assert_eq!(x.get(pool, "CurrentValue"), Value::Float(10.0), "shield pool must NOT be written before KISMET refusal");
+    assert!(NESTED_TARGET.with(|c| c.take()).is_some(), "shield callback must NOT have run");
+    assert_eq!(x.get(ev, "CurrentDamage"), Value::Float(0.0), "CurrentDamage must remain 0.0");
+    assert_eq!(x.record_of(helper), Some((7.0, 7.0, false)), "HitRegionDamageList must remain untouched");
+    assert_eq!(x.vm.rng.draws(), draws_before, "zero RNG draws");
+}
+
+/// Sol r2 High #1 (`crates/ow-combat/src/damage.rs:906`, `:940`): `AdjustDamage` commits stages in native order
+/// `10 (shield) -> 13 (hit_region_cap) -> 15 (protection timer)`. When BOTH `shield_plan` and `prot_plan` are present
+/// and `ShieldPrimedStateChanged` lands a nested hit reducing the remaining region cap from 15 to 5:
+/// 1. Stage 15 does NOT commit prematurely before stage 13 (inactive timer that would arm at 15 stays inactive at 5
+///    with 0 RNG draws, `HitRegionCapReduction == 10.0`, `ProtectionTimerReduction == 0.0`, `FinalDamage == 5.0`).
+/// 2. With an active protection timer, stage 15 replans against post-cap `5.0` (NOT stale `15.0`), keeping
+///    `HitRegionCapReduction`, `ProtectionTimerReduction`, and `FinalDamage` consistent.
+#[test]
+fn adjust_damage_post_shield_cap_replan_updates_final_damage_with_protection_timer() {
+    use ow_core::ObjectPath;
+    use ow_vm::api::FunctionDecl;
+    use std::cell::Cell;
+
+    let mut x = fx();
+    let object = x.class("Core.Object");
+    let o = PropKind::Object { class: object };
+    let byte = PropKind::Byte { enum_: None };
+
+    let mut sum_props = Vec::new();
+    for f in [
+        "InitialDamage",
+        "PreviousHealth",
+        "AIDamageScaleReduction",
+        "ExpLevelDifferenceReduction",
+        "DamageSourceReduction",
+        "InstigatorDamageTypeReduction",
+        "HitRegionReduction",
+        "ShieldReduction",
+        "DamageDealtToShields",
+        "DamageSeverityPercent",
+        "IntrinsicArmorReduction",
+        "DamageSurfaceReduction",
+        "HitRegionCapReduction",
+        "ProtectionTimerReduction",
+        "FinalDamage",
+    ] {
+        sum_props.push(decl(&mut x.vm, f, PropKind::Float));
+    }
+    for b in ["bWasMaxHealth", "bWasInjured", "bWasCrit"] {
+        sum_props.push(decl(&mut x.vm, b, PropKind::Bool));
+    }
+    sum_props.push(decl(&mut x.vm, "HitRegion", o.clone()));
+    sum_props.push(decl_arr(&mut x.vm, "DamageTakenSkillEventsTriggered", byte.clone(), 8));
+    sum_props.push(decl_arr(&mut x.vm, "DamageDealtSkillEventsTriggered", byte.clone(), 8));
+    let summary_ty = x
+        .vm
+        .space
+        .classes
+        .define_struct("WillowGame.WillowDamagePipeline.DamageEventSummary", None, sum_props)
+        .unwrap();
+
+    let pool_ref_props = vec![
+        decl(&mut x.vm, "PoolIndexInManager", byte.clone()),
+        decl(&mut x.vm, "PoolGUID", byte.clone()),
+        decl(&mut x.vm, "PoolManager", o.clone()),
+        decl(&mut x.vm, "Data", o.clone()),
+    ];
+    let pool_ref_ty = x
+        .vm
+        .space
+        .classes
+        .define_struct("Engine.ResourcePoolManager.ResourcePoolReference", None, pool_ref_props)
+        .unwrap();
+
+    let init_props = vec![
+        decl(&mut x.vm, "BaseValueConstant", PropKind::Float),
+        decl(&mut x.vm, "BaseValueScaleConstant", PropKind::Float),
+        decl(&mut x.vm, "BaseValueAttribute", o.clone()),
+        decl(&mut x.vm, "InitializationDefinition", o.clone()),
+    ];
+    let init_ty = x
+        .vm
+        .space
+        .classes
+        .define_struct("Engine.AttributeInitializationData", None, init_props)
+        .unwrap();
+
+    let pool_props = vec![
+        decl(&mut x.vm, "CurrentValue", PropKind::Float),
+        decl(&mut x.vm, "MinValue", PropKind::Float),
+        decl(&mut x.vm, "MaxValue", PropKind::Float),
+        decl(&mut x.vm, "PoolGUID", byte.clone()),
+        decl(&mut x.vm, "bIsAuthoritative", PropKind::Bool),
+        decl(&mut x.vm, "PoolIdleDelayStartTime", PropKind::Float),
+        decl(&mut x.vm, "RateRemainder", PropKind::Float),
+        decl(&mut x.vm, "Definition", o.clone()),
+    ];
+    let base_pool_cls = x.vm.space.classes.define("Engine.ResourcePool", Some(object), pool_props).unwrap();
+    let pool_cls = x.vm.space.classes.define("WillowGame.ShieldResourcePool", Some(base_pool_cls), vec![]).unwrap();
+    let mgr_props = vec![decl_arr(&mut x.vm, "ResourcePools", o.clone(), 16)];
+    x.vm.space.classes.define("Engine.ResourcePoolManager", Some(object), mgr_props).unwrap();
+
+    let body_props = vec![decl(&mut x.vm, "DefaultHitRegion", o.clone())];
+    x.vm.space.classes.define("WillowGame.BodyClassDefinition", Some(object), body_props).unwrap();
+
+    let gdef_props = vec![
+        decl(&mut x.vm, "GlobalAIDamageScale", PropKind::Struct(init_ty)),
+        decl(&mut x.vm, "AIDamageScaleByLevelDifference", PropKind::Array(Box::new(PropKind::Float))),
+        decl(&mut x.vm, "ProtectionTimerThreshold", PropKind::Float),
+        decl(&mut x.vm, "ProtectionTimerMaintainedMaxHealthPct", PropKind::Float),
+        decl(&mut x.vm, "ProtectionTimerDurationInSeconds", PropKind::Float),
+    ];
+    x.vm.space.classes.define("WillowGame.GlobalsDefinition", Some(object), gdef_props).unwrap();
+    let wg_props = vec![decl(&mut x.vm, "TheGlobalsDefinition", o.clone())];
+    x.vm.space.classes.define("WillowGame.WillowGlobals", Some(object), wg_props).unwrap();
+
+    let pipe_props = vec![
+        decl(&mut x.vm, "DamageSummary", PropKind::Struct(summary_ty)),
+        decl(&mut x.vm, "DamageTypeDef", o.clone()),
+        decl(&mut x.vm, "ImpactDefinition", o.clone()),
+    ];
+    let pipe_cls = x.vm.space.classes.define("WillowGame.WillowDamagePipeline", Some(object), pipe_props).unwrap();
+
+    let wpawn = x.class("WillowGame.WillowPawn");
+    let iprot = x.vm.space.classes.define("WillowGame.IProtectionTimer", Some(wpawn), vec![]).unwrap();
+    let player_props = vec![
+        decl(&mut x.vm, "HealthVar", PropKind::Float),
+        decl(&mut x.vm, "HealthMaxVar", PropKind::Float),
+        decl(&mut x.vm, "ShieldArmor", PropKind::Struct(pool_ref_ty)),
+        decl(&mut x.vm, "ShieldVar", PropKind::Int),
+        decl(&mut x.vm, "IntrinsicArmor", PropKind::Float),
+        decl(&mut x.vm, "PlayerAvertDeathChance", PropKind::Float),
+        decl(&mut x.vm, "BodyClass", o.clone()),
+        decl(&mut x.vm, "bStatic", PropKind::Bool),
+        decl(&mut x.vm, "bIsProtectionTimerActive", PropKind::Bool),
+        decl(&mut x.vm, "MinimumHealthMaintainedByProtectionTimer", PropKind::Float),
+    ];
+    let player_cls = x.vm.space.classes.define("WillowGame.WillowPlayerPawn", Some(iprot), player_props).unwrap();
+
+    let fn_decl = FunctionDecl::native(
+        ObjectPath::parse("WillowGame.WillowDamagePipeline.AdjustDamage").unwrap(),
+        "WillowGame.WillowDamagePipeline.AdjustDamage",
+    )
+    .with_params(vec![
+        decl(&mut x.vm, "IncomingDamage", PropKind::Float),
+        decl(&mut x.vm, "DamageSeverityPercent", PropKind::Float),
+        decl(&mut x.vm, "DamagedActor", o.clone()),
+        decl(&mut x.vm, "DamageInstigator", o.clone()),
+        decl(&mut x.vm, "HitLocation", PropKind::Struct(x.vector)),
+        decl(&mut x.vm, "DamageSource", PropKind::Class { meta: object }),
+        decl(&mut x.vm, "HitMomentum", PropKind::Struct(x.vector)),
+        decl(&mut x.vm, "HitInfo", PropKind::Int),
+    ]);
+    let fn_adj = x.vm.declare_function(fn_decl).unwrap();
+    x.vm.declare_method(pipe_cls, "AdjustDamage", None, fn_adj).unwrap();
+    x.vm.register_native("WillowGame.WillowDamagePipeline.AdjustDamage", Rc::new(crate::damage::adjust_damage)).unwrap();
+
+    let gdef = x.make("WillowGame.GlobalsDefinition");
+    let mut scale_one = x.vm.space.classes.default_value(&PropKind::Struct(init_ty)).unwrap();
+    with_field(&x.vm, &mut scale_one, "BaseValueConstant", Value::Float(1.0)).unwrap();
+    with_field(&x.vm, &mut scale_one, "BaseValueScaleConstant", Value::Float(1.0)).unwrap();
+    x.set(gdef, "GlobalAIDamageScale", scale_one);
+    x.set(gdef, "ProtectionTimerThreshold", Value::Float(0.5));
+    x.set(gdef, "ProtectionTimerMaintainedMaxHealthPct", Value::Float(0.1));
+    x.set(gdef, "ProtectionTimerDurationInSeconds", Value::Float(2.0));
+    let globals = x.make("WillowGame.WillowGlobals");
+    x.set(globals, "TheGlobalsDefinition", Value::Object(Some(gdef)));
+    let q = ow_world::query::install(&mut x.vm).unwrap();
+    q.borrow_mut().set_globals(globals);
+    x.vm.add_service(ow_world::timers::Timers::new()).unwrap();
+    let mut combat = crate::hit::CombatState::default();
+    combat.globals = Some(gdef);
+    x.vm.add_service(combat).unwrap();
+
+    let ctrl_base = x.class("Engine.Controller");
+    let ai_ctrl_props = vec![decl(&mut x.vm, "Pawn", o.clone())];
+    let ai_ctrl_cls = x
+        .vm
+        .space
+        .classes
+        .define("Test.AIInstigatorController", Some(ctrl_base), ai_ctrl_props)
+        .unwrap();
+    let victim = x.vm.space.alloc(player_cls, "ProtectedPlayer", None, Origin::Runtime).unwrap();
+    let ai_instigator = x.vm.space.alloc(ai_ctrl_cls, "AIInstigator", None, Origin::Runtime).unwrap();
+    x.set(ai_instigator, "bIsPlayer", Value::Bool(false));
+    let helper = x.make("WillowGame.HitRegionHelper");
+    let body = x.make("WillowGame.BodyClassDefinition");
+    let pipe = x.make("WillowGame.WillowDamagePipeline");
+    let mgr = x.make("Engine.ResourcePoolManager");
+    let pool = x.vm.space.alloc(pool_cls, "ShieldPool", None, Origin::Runtime).unwrap();
+
+    // Region share M = 100 * 0.25 = 25.0.
+    x.set(x.region, "PercentOfMaxHealthLimit", Value::Float(0.25));
+    x.set(body, "DefaultHitRegion", Value::Object(Some(x.region)));
+    x.set(victim, "BodyClass", Value::Object(Some(body)));
+    x.set(victim, "MyHitRegionHelper", Value::Object(Some(helper)));
+    x.set(victim, "HealthMaxVar", Value::Float(100.0));
+    x.set(pool, "MinValue", Value::Float(5.0));
+    x.set(pool, "MaxValue", Value::Float(20.0));
+    x.set(pool, "PoolGUID", Value::Byte(7));
+    x.set(pool, "bIsAuthoritative", Value::Bool(true));
+    let mgr_cls = x.vm.space.heap.get(mgr).unwrap().class;
+    let p_pools = x.vm.space.prop(mgr_cls, "ResourcePools").unwrap();
+    x.vm.space.write(mgr, PropAddr::element(p_pools, 0), Value::Object(Some(pool))).unwrap();
+    let mut pool_ref = x.vm.space.classes.default_value(&PropKind::Struct(pool_ref_ty)).unwrap();
+    with_field(&x.vm, &mut pool_ref, "PoolIndexInManager", Value::Byte(0)).unwrap();
+    with_field(&x.vm, &mut pool_ref, "PoolGUID", Value::Byte(7)).unwrap();
+    with_field(&x.vm, &mut pool_ref, "PoolManager", Value::Object(Some(mgr))).unwrap();
+    x.set(victim, "ShieldArmor", pool_ref);
+
+    thread_local! {
+        static PROT_NESTED_TARGET: Cell<Option<(ObjRef, ObjRef, f32)>> = const { Cell::new(None) };
+    }
+    fn prot_shield_callback(vm: &mut Vm, _pool: ObjRef) -> Result<(), VmError> {
+        if let Some((v, r, dmg)) = PROT_NESTED_TARGET.with(|c| c.take()) {
+            cap(vm, v, r, None, None, dmg, 100.0, 100.0)?;
+        }
+        Ok(())
+    }
+    x.vm.add_service(ow_world::pools::ShieldPostStampHookOff(prot_shield_callback)).unwrap();
+
+    let reset_region_to_10 = |x: &mut Fx| {
+        x.set(helper, "HitRegionDamageList", Value::array(vec![]));
+        assert_eq!(cap(&mut x.vm, victim, x.region, None, None, 10.0, 100.0, 100.0).unwrap(), 10.0);
+    };
+    let call_adj = |x: &mut Fx, incoming: f32| -> Value {
+        let zero = x.vec3([0.0, 0.0, 0.0]);
+        x.vm.call(
+            fn_adj,
+            Some(pipe),
+            vec![
+                Value::Float(incoming),
+                Value::Float(0.0),
+                Value::Object(Some(victim)),
+                Value::Object(Some(ai_instigator)),
+                zero.clone(),
+                Value::Class(None),
+                zero,
+                Value::Int(0),
+            ],
+        )
+        .unwrap()
+        .ret
+    };
+
+    // Sub-case 1: Inactive protection timer that WOULD arm on 15.0 (Health=55, cutoff=50 -> 55 - 15 = 40 < 50),
+    // but nested 10.0 hit reduces remaining region cap from 15.0 to 5.0 (55 - 5 = 50 >= 50 -> does NOT arm!).
+    reset_region_to_10(&mut x);
+    x.set(victim, "HealthVar", Value::Float(55.0));
+    x.set(victim, "bIsProtectionTimerActive", Value::Bool(false));
+    x.set(pool, "CurrentValue", Value::Float(10.0));
+    let draws_before = x.vm.rng.draws();
+    PROT_NESTED_TARGET.with(|c| c.set(Some((victim, x.region, 10.0))));
+    let summary1 = call_adj(&mut x, 25.0);
+    assert_eq!(m_float(&x.vm, &summary1, "HitRegionCapReduction").unwrap(), 10.0);
+    assert_eq!(m_float(&x.vm, &summary1, "ProtectionTimerReduction").unwrap(), 0.0);
+    assert_eq!(m_float(&x.vm, &summary1, "FinalDamage").unwrap(), 5.0, "FinalDamage must reflect post-callback cap 5.0");
+    assert_eq!(x.get(victim, "bIsProtectionTimerActive"), Value::Bool(false), "timer must NOT arm prematurely at 15.0");
+    assert_eq!(x.vm.rng.draws(), draws_before, "zero RNG draws when post-cap damage stays above threshold");
+    assert_eq!(x.record_of(helper), Some((25.0, 25.0, true)));
+
+    // Sub-case 2: Active protection timer (floor=50, Health=60 -> no clamp at 5.0) with nested hit reducing 15 -> 5:
+    // prot_plan is Some, yet FinalDamage must be 5.0 (not stale 15.0!).
+    reset_region_to_10(&mut x);
+    x.set(victim, "HealthVar", Value::Float(60.0));
+    x.set(victim, "bIsProtectionTimerActive", Value::Bool(true));
+    x.set(victim, "MinimumHealthMaintainedByProtectionTimer", Value::Float(50.0));
+    x.set(pool, "CurrentValue", Value::Float(10.0));
+    PROT_NESTED_TARGET.with(|c| c.set(Some((victim, x.region, 10.0))));
+    let summary2 = call_adj(&mut x, 25.0);
+    assert_eq!(m_float(&x.vm, &summary2, "HitRegionCapReduction").unwrap(), 10.0);
+    assert_eq!(m_float(&x.vm, &summary2, "ProtectionTimerReduction").unwrap(), 0.0);
+    assert_eq!(m_float(&x.vm, &summary2, "FinalDamage").unwrap(), 5.0, "active prot_plan must not keep stale 15.0");
+
+    // Sub-case 3: Active protection timer (floor=50, Health=53 -> clamps post-cap 5.0 down to 3.0):
+    // HitRegionCapReduction == 10.0, ProtectionTimerReduction == 2.0, FinalDamage == 3.0.
+    reset_region_to_10(&mut x);
+    x.set(victim, "HealthVar", Value::Float(53.0));
+    x.set(victim, "bIsProtectionTimerActive", Value::Bool(true));
+    x.set(victim, "MinimumHealthMaintainedByProtectionTimer", Value::Float(50.0));
+    x.set(pool, "CurrentValue", Value::Float(10.0));
+    PROT_NESTED_TARGET.with(|c| c.set(Some((victim, x.region, 10.0))));
+    let summary3 = call_adj(&mut x, 25.0);
+    assert_eq!(m_float(&x.vm, &summary3, "HitRegionCapReduction").unwrap(), 10.0);
+    assert_eq!(m_float(&x.vm, &summary3, "ProtectionTimerReduction").unwrap(), 2.0);
+    assert_eq!(m_float(&x.vm, &summary3, "FinalDamage").unwrap(), 3.0);
 }

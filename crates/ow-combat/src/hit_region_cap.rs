@@ -339,8 +339,10 @@ fn sequence_world_info(vm: &Vm, victim: ObjRef, event: ObjRef) -> Result<Option<
 }
 
 /// Step 8: `SeqEvent_TakeHitRegionDamage.HandleDamage` over `victim.GeneratedEvents` (section 3.3).
-/// Returns `CurrentDamage` updates to commit, or `NotPorted(KISMET)` if any event meets its threshold while a
-/// `WorldInfo` is present (without `WorldInfo`, `CheckActivate` does not run and `CurrentDamage` is accumulated).
+/// Returns `(updates, has_live_kismet_with_world)`, where `updates` are the `CurrentDamage` writes to commit and
+/// `has_live_kismet_with_world` is true when at least one matching event has a `WorldInfo` (and could cross its
+/// threshold if a synchronous `ShieldPrimedStateChanged` callback lands a nested hit). Stops with `NotPorted(KISMET)`
+/// immediately if any event meets its threshold while a `WorldInfo` is present.
 #[allow(clippy::too_many_arguments)]
 fn plan_kismet_events(
     vm: &Vm,
@@ -352,10 +354,11 @@ fn plan_kismet_events(
     d: f32,
     owner_max_health: f32,
     limit: f32,
-) -> Result<Vec<(ObjRef, PropId, f32)>, VmError> {
+) -> Result<(Vec<(ObjRef, PropId, f32)>, bool), VmError> {
     let events = objects(vm, victim, "GeneratedEvents")?;
     let victim_is_pawn = is_a(vm, victim, "Engine.Pawn")?;
     let mut updates: Vec<(ObjRef, PropId, f32)> = Vec::new();
+    let mut has_live_kismet_with_world = false;
     for e in events.into_iter().flatten() {
         if !is_a(vm, e, KISMET_CLASS)? {
             continue;
@@ -421,8 +424,12 @@ fn plan_kismet_events(
         } else {
             finite(WHAT, "DamageThreshold", float_scalar(vm, e, "DamageThreshold")?.1)?
         };
-        if new_current >= target - 0.001 && sequence_world_info(vm, victim, e)?.is_some() {
+        let has_world = sequence_world_info(vm, victim, e)?.is_some();
+        if new_current >= target - 0.001 && has_world {
             return Err(NotYet::not_ported(KISMET, GAPS_RECORD).into());
+        }
+        if has_world {
+            has_live_kismet_with_world = true;
         }
         if let Some(existing) = updates.iter_mut().find(|(ev, _, _)| *ev == e) {
             existing.2 = new_current;
@@ -430,7 +437,7 @@ fn plan_kismet_events(
             updates.push((e, cur_prop, new_current));
         }
     }
-    Ok(updates)
+    Ok((updates, has_live_kismet_with_world))
 }
 
 /// Evaluates `DamageTriggers` (`GoreTriggerData`) on a reaction (section 3.4.1 step 3).
@@ -651,6 +658,7 @@ pub struct CapPlan {
     list: Vec<Value>,
     kismet_updates: Vec<(ObjRef, PropId, f32)>,
     gore_effect: Option<GoreEffectWrite>,
+    pub has_live_kismet_with_world: bool,
     pub d: f32,
 }
 
@@ -758,7 +766,8 @@ pub fn plan_cap_with(
         d = 0.0;
     }
     // 8. SeqEvent_TakeHitRegionDamage over victim.GeneratedEvents (section 3.3).
-    let kismet_updates = plan_kismet_events(vm, victim, r, instigator, damage_type, type_definition, d, max_health, reg.limit)?;
+    let (kismet_updates, has_live_kismet_with_world) =
+        plan_kismet_events(vm, victim, r, instigator, damage_type, type_definition, d, max_health, reg.limit)?;
     // 9. The bookkeeping, the reactions and the region's death (sections 3.4 & 3.5).
     let mut gore_effect: Option<GoreEffectWrite> = None;
     if m > 0.0 {
@@ -871,7 +880,7 @@ pub fn plan_cap_with(
         }
         d = 0.0;
     }
-    Ok(Some(CapPlan { helper, list, kismet_updates, gore_effect, d }))
+    Ok(Some(CapPlan { helper, list, kismet_updates, gore_effect, has_live_kismet_with_world, d }))
 }
 
 /// The plan (module documentation). Reads only; `Ok(None)` is "nothing" (`D` unchanged, nothing written).

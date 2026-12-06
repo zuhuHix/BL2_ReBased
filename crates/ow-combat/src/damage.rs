@@ -869,22 +869,36 @@ fn adjust_damage_stages(c: &mut NativeCall<'_>, pre_health: Option<(f32, f32)>) 
     // (shield pool, hit-region tracker, protection timer, and `pipeline.DamageSummary` with `FinalDamage` populated)
     // before committing any stage or drawing RNG (review r2 of #822, item 2).
     if vm.parity == ParityMode::Off {
-        let prot_before = damage;
+        let shield_runs_hook = shield_plan.as_ref().is_some_and(|p| p.runs_post_stamp_hook);
+        // Spec §3.3 (HR2): when `commit_shield` will run a synchronous `ShieldPrimedStateChanged` callback while a
+        // matching `SeqEvent_TakeHitRegionDamage` listener with a `WorldInfo` is live, a nested hit during the
+        // callback can push `CurrentDamage` across `DamageThreshold` (requiring unported `CheckActivate`). Refuse
+        // BEFORE `commit_shield` and BEFORE `commit_protection` so no shield/protection writes or RNG draws occur.
+        if shield_runs_hook && cap_plan.as_ref().is_some_and(|p| p.has_live_kismet_with_world) {
+            return Err(NotYet::not_ported(
+                crate::hit_region_cap::KISMET,
+                crate::hit_region_cap::GAPS_RECORD,
+            )
+            .into());
+        }
+        let preflight_prot_before = damage;
         let prot_plan = if let Some(v) = victim
             && protection_applies(vm, v, instigator)?
         {
             let plan = crate::shield_stage::plan_protection(vm, v, damage, health, max_health)?;
-            if plan.start.is_none() {
-                damage = plan.damage;
-                store(vm, &mut summary, "ProtectionTimerReduction", Value::Float(prot_before - damage));
-            } else {
-                store(vm, &mut summary, "ProtectionTimerReduction", Value::Float(0.0));
-            }
+            let preview_damage = if plan.start.is_none() { plan.damage } else { damage };
+            store(
+                vm,
+                &mut summary,
+                "ProtectionTimerReduction",
+                Value::Float(if plan.start.is_none() { preflight_prot_before - preview_damage } else { 0.0 }),
+            );
+            store(vm, &mut summary, "FinalDamage", Value::Float(preview_damage));
             Some(plan)
         } else {
+            store(vm, &mut summary, "FinalDamage", Value::Float(damage));
             None
         };
-        store(vm, &mut summary, "FinalDamage", Value::Float(damage));
         if let Some(p) = &shield_plan {
             crate::shield_stage::check_commit(vm, p)?;
         }
@@ -902,19 +916,16 @@ fn adjust_damage_stages(c: &mut NativeCall<'_>, pre_health: Option<(f32, f32)>) 
         vm.space
             .heap
             .check_write_in(&vm.space.classes, pipeline, ow_object::ids::PropAddr::scalar(sum_prop), &[], &summary)?;
-        if let Some(p) = &prot_plan {
-            damage = crate::shield_stage::commit_protection(vm, p)?;
-            store(vm, &mut summary, "ProtectionTimerReduction", Value::Float(prot_before - damage));
-            store(vm, &mut summary, "FinalDamage", Value::Float(damage));
-        }
+
+        // Commit in native stage order: 10 (shield) -> 13 (hit-region cap) -> 15 (protection timer).
         if let Some(p) = &shield_plan {
             crate::shield_stage::commit_shield(vm, p)?;
         }
         if let Some((v, r, hit_location, hit_momentum, cap_in)) = cap_input {
-            let cap_plan = if shield_plan.is_some() {
-                // `commit_shield` can synchronously dispatch `ShieldPrimedStateChanged`, which may land a nested hit
-                // mutating Kismet `CurrentDamage`, `HitRegionDamageList`, `ReplicatedGoreEffect`, or health.
-                // Revalidate and replan stage 13 against the post-callback state before committing.
+            let cap_plan = if shield_runs_hook {
+                // `commit_shield` synchronously dispatched `ShieldPrimedStateChanged`, which may have landed a nested
+                // hit mutating `HitRegionDamageList`, Kismet `CurrentDamage`, `ReplicatedGoreEffect`, or health.
+                // Revalidate and replan stage 13 against post-callback state before committing.
                 let (post_health, post_max_health) = crate::links5_13_14::victim_health_off(vm, v)?;
                 let fresh = crate::hit_region_cap::plan_cap_with(
                     vm,
@@ -937,18 +948,41 @@ fn adjust_damage_stages(c: &mut NativeCall<'_>, pre_health: Option<(f32, f32)>) 
                 cap_plan
             };
             if let Some(p) = cap_plan {
-                if shield_plan.is_some() && prot_plan.is_none() {
+                if shield_runs_hook {
                     damage = p.d;
                     store(vm, &mut summary, "HitRegionCapReduction", Value::Float(cap_in - damage));
-                    store(vm, &mut summary, "FinalDamage", Value::Float(damage));
                 }
                 crate::hit_region_cap::commit_cap(vm, p)?;
-            } else if shield_plan.is_some() && prot_plan.is_none() {
+            } else if shield_runs_hook {
                 damage = cap_in;
                 store(vm, &mut summary, "HitRegionCapReduction", Value::Float(0.0));
-                store(vm, &mut summary, "FinalDamage", Value::Float(damage));
             }
         }
+        // Stage 15 commits AFTER stage 13 settles final post-cap damage; when a shield callback ran, replan
+        // protection against the post-cap damage and post-callback health so `FinalDamage`, `HitRegionCapReduction`,
+        // and `ProtectionTimerReduction` stay consistent even when both `shield_plan` and `prot_plan` are present.
+        let prot_before = damage;
+        let prot_plan = if shield_runs_hook {
+            if let Some(v) = victim
+                && protection_applies(vm, v, instigator)?
+            {
+                let (post_health, post_max_health) = crate::links5_13_14::victim_health_off(vm, v)?;
+                let fresh = crate::shield_stage::plan_protection(vm, v, prot_before, post_health, post_max_health)?;
+                crate::shield_stage::check_protection_commit(vm, &fresh)?;
+                Some(fresh)
+            } else {
+                None
+            }
+        } else {
+            prot_plan
+        };
+        if let Some(p) = &prot_plan {
+            damage = crate::shield_stage::commit_protection(vm, p)?;
+            store(vm, &mut summary, "ProtectionTimerReduction", Value::Float(prot_before - damage));
+        } else if shield_runs_hook {
+            store(vm, &mut summary, "ProtectionTimerReduction", Value::Float(0.0));
+        }
+        store(vm, &mut summary, "FinalDamage", Value::Float(damage));
     }
     if vm.parity == ParityMode::Reference && is_player_controller(vm, victim_mind)? && instigator.is_some() && !player_instigator {
         left_out(

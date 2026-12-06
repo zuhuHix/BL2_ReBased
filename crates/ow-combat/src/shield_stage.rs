@@ -82,6 +82,8 @@ pub struct ShieldPlan {
     pub absorbed: f32,
     pub dealt: f32,
     pub carry: f32,
+    /// Whether `commit_shield` will synchronously invoke `ShieldPostStampHookOff` (`ShieldPrimedStateChanged`).
+    pub runs_post_stamp_hook: bool,
     pub severity_percent: Option<f32>,
     pub recent_damage: Option<(ObjRef, PropId, Value)>,
     pub resist_notify: NotifyAction,
@@ -158,6 +160,20 @@ fn is_bullet_source(vm: &Vm, source: Option<ClassId>) -> bool {
         .classes
         .by_path("WillowGame.WillowDmgSource_Bullet")
         .is_some_and(|bullet| vm.space.classes.is_child_of(cls, bullet))
+}
+
+fn is_shield_pool(vm: &Vm, pool: ObjRef) -> Result<bool, VmError> {
+    let mut cursor = Some(vm.space.heap.get(pool)?.class);
+    while let Some(c) = cursor {
+        let Some(layout) = vm.space.classes.get_layout(c) else {
+            break;
+        };
+        if layout.path().name().eq_ignore_ascii_case("ShieldResourcePool") {
+            return Ok(true);
+        }
+        cursor = layout.super_class();
+    }
+    Ok(false)
 }
 
 /// Validates [`commit_shield`]'s pool preconditions without writing or loading, and computes the exact `CurrentValue`
@@ -333,12 +349,15 @@ pub fn plan_shield(
     } else {
         (None, None, NotifyAction::None)
     };
+    let runs_post_stamp_hook =
+        absorbed != 0.0 && boolean(vm, pool, "bIsAuthoritative", WHAT)? && is_shield_pool(vm, pool)?;
     Ok(Some(ShieldPlan {
         pool,
         new_value,
         absorbed,
         dealt,
         carry,
+        runs_post_stamp_hook,
         severity_percent,
         recent_damage,
         resist_notify,
