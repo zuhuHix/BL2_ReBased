@@ -127,6 +127,7 @@ use ow_vm::error::VmError;
 use ow_world::world::{BalanceState, World, WorldError};
 
 use crate::dialog::DialogSystem;
+use crate::tracker::kill_credit::{self, KillEvent};
 use crate::tracker::{
     self, EffectKind, MissionError, MissionSystem, Notification, field, field_value, integer, integer32, lend, load_ref, prop,
     text,
@@ -137,6 +138,99 @@ pub const RECORD: &str = "NATIVE_MISSION_SCRIPT_BRIDGE.md";
 
 /// The record of the tracker's record queries (decision 2026-11-19-10).
 pub const RECORD_OBJECTIVES: &str = "NATIVE_MISSION_OBJECTIVES.md";
+
+/// The record of the mission kill-credit, `ow-mission` `NotRead` closures, and reward telemetry stand-in.
+pub const RECORD_KILL_CREDIT: &str = kill_credit::RECORD;
+
+/// Explicit opt-in headless Off telemetry stand-in for `WillowLeviathanService` item-spawned telemetry
+/// (`RecordItemSpawnedEventForPlayer`, source 3 = mission reward; Hub ruling 2 in decision `2026-12-04-29`,
+/// `ParityMode::Off` only, `UNVERIFIED` in game).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ItemSpawnedTelemetryNoOp;
+
+/// Harness log line emitted when [`enable_item_spawned_telemetry_no_op`] enables the stand-in.
+pub const ITEM_SPAWNED_TELEMETRY_INPUT: &str = "harness input: the world turns on the mission item-reward Leviathan \
+     telemetry call's no-op stand-in (Hub ruling 2 of 2026-12-04-29; UNVERIFIED)";
+
+/// Harness log line emitted per skipped `WillowLeviathanService.RecordItemSpawnedEventForPlayer` mission-reward call.
+pub const ITEM_SPAWNED_TELEMETRY_LINE: &str = "harness input: WillowLeviathanService.RecordItemSpawnedEventForPlayer \
+     (source=3, mission reward): no telemetry service in the port (no-op; Hub ruling 2 of 2026-12-04-29; UNVERIFIED)";
+
+/// `NotYet { NotPorted }` text when mission item-spawned telemetry is reached without [`ItemSpawnedTelemetryNoOp`].
+pub const ITEM_SPAWNED_TELEMETRY_REFUSAL: &str =
+    "WillowLeviathanService.RecordItemSpawnedEventForPlayer (source 3, mission reward): the telemetry record";
+
+/// Mission-reward source byte passed to `WillowLeviathanService.RecordItemSpawnedEventForPlayer` (section 2.5,
+/// UNVERIFIED).
+pub const MISSION_REWARD_TELEMETRY_SOURCE: u8 = 3;
+
+/// Enables [`ItemSpawnedTelemetryNoOp`] in `ParityMode::Off`, logging [`ITEM_SPAWNED_TELEMETRY_INPUT`].
+/// Refused in `ParityMode::Reference` (and on duplicate enablement) with `VmError::Registration`.
+pub fn enable_item_spawned_telemetry_no_op(vm: &mut Vm) -> Result<(), VmError> {
+    if vm.parity != ParityMode::Off {
+        return Err(VmError::Registration {
+            key: "ItemSpawnedTelemetryNoOp".to_string(),
+            reason: "the mission item-reward Leviathan telemetry no-op is an Off harness setting; Reference binds nothing",
+        });
+    }
+    vm.add_service(ItemSpawnedTelemetryNoOp)?;
+    vm.log.push(ITEM_SPAWNED_TELEMETRY_INPUT.to_string());
+    Ok(())
+}
+
+/// Handles the post-generation `WillowLeviathanService.RecordItemSpawnedEventForPlayer` telemetry call (source 3 for
+/// mission rewards; Hub ruling 2 in `2026-12-04-29`, `UNVERIFIED` in game):
+/// - In `ParityMode::Off`, logs [`ITEM_SPAWNED_TELEMETRY_LINE`] (or includes `source` when non-3) and no-ops when
+///   [`ItemSpawnedTelemetryNoOp`] is enabled, else refuses with typed `NotYet { NotPorted }`.
+/// - In `ParityMode::Reference`, returns `VmError::Registration` (Reference never invokes the Off stand-in).
+pub fn record_item_spawned_telemetry(vm: &mut Vm, source: u8) -> Result<(), VmError> {
+    if vm.parity != ParityMode::Off {
+        return Err(VmError::Registration {
+            key: "ItemSpawnedTelemetryNoOp".to_string(),
+            reason: "record_item_spawned_telemetry is Off-only; Reference keeps its C++ stub unchanged",
+        });
+    }
+    if vm.service::<ItemSpawnedTelemetryNoOp>().is_some() {
+        if source == MISSION_REWARD_TELEMETRY_SOURCE {
+            vm.log.push(ITEM_SPAWNED_TELEMETRY_LINE.to_string());
+        } else {
+            vm.log.push(format!(
+                "harness input: WillowLeviathanService.RecordItemSpawnedEventForPlayer (source={source}): \
+                 no telemetry service in the port (no-op; Hub ruling 2 of 2026-12-04-29; UNVERIFIED)"
+            ));
+        }
+        return Ok(());
+    }
+    if source == MISSION_REWARD_TELEMETRY_SOURCE {
+        Err(NotYet::not_ported(ITEM_SPAWNED_TELEMETRY_REFUSAL, RECORD_KILL_CREDIT).into())
+    } else {
+        Err(NotYet::not_ported(
+            format!(
+                "WillowLeviathanService.RecordItemSpawnedEventForPlayer (source {source}): the telemetry record"
+            ),
+            RECORD_KILL_CREDIT,
+        )
+        .into())
+    }
+}
+
+/// Playthrough-adjusted max-level cap for `MissionDefinition.GetItemRewardsForPlayer`
+/// (`NATIVE_MISSION_KILL_CREDIT_AND_SECOND_WIND.md` section 2.5, UNVERIFIED):
+/// returns 50 (`BASE_LEVEL_CAP`) on playthroughs 0 and 1 (or any non-UVHM playthrough); on playthrough 2 (UVHM),
+/// returns `max_exp_level(upgrades)` plus `op` (clamped to `[0, OpLevel::MAX]`) when `max_exp_level` equals the full
+/// base-plus-DLC cap.
+pub fn item_reward_max_level_cap_for(playthrough: i32, upgrades: LevelCapUpgrades, op: OpLevel) -> i32 {
+    if playthrough != i32::from(Playthrough::UVHM.index()) {
+        return ow_balance::cap::BASE_LEVEL_CAP;
+    }
+    let max_level = ow_balance::cap::max_exp_level(upgrades).get();
+    let full_cap = ow_balance::cap::max_exp_level(LevelCapUpgrades::ALL).get();
+    if max_level == full_cap {
+        max_level.saturating_add(i32::from(op.get().min(OpLevel::MAX)))
+    } else {
+        max_level
+    }
+}
 
 /// The director's stock pawn archetype and his AI-definition provider.
 pub const MARCUS_PAWN: &str = "GD_Marcus.Character.Pawn_Marcus";
@@ -714,6 +808,19 @@ fn bind_optional(vm: &mut Vm, path: &str, f: NativeFn) -> Result<(), MissionErro
     }
 }
 
+/// Strictly binds an optional native (`find_function_if_any` skips only confirmed absence; real lookup errors and
+/// duplicate registrations fail instead of silently shadowing an existing binding).
+fn bind_declared_strict(vm: &mut Vm, path: &str, f: NativeFn) -> Result<(), MissionError> {
+    let Some(id) = vm.find_function_if_any(path)? else {
+        return Ok(());
+    };
+    if !vm.function(id).is_some_and(|d| d.is_native()) {
+        return Ok(());
+    }
+    vm.register_native_for(id, f)?;
+    Ok(())
+}
+
 fn key_of(vm: &Vm, f: FuncId) -> String {
     vm.function(f).map(|d| d.display_key().to_string()).unwrap_or_default()
 }
@@ -939,6 +1046,9 @@ impl MissionScript {
         set(&mut vm.space, controller, "Role", Value::Byte(authority))?;
         // The world runs as the authority too (behavior scripts test the world's role).
         set(&mut vm.space, world_info, "Role", Value::Byte(authority))?;
+        if vm.space.prop(vm.space.heap.get(tracker)?.class, "Role").is_some() {
+            set(&mut vm.space, tracker, "Role", Value::Byte(authority))?;
+        }
         // One playthrough with an empty mission list (the script indexes MissionPlaythroughs[GetCurrentPlaythrough()]).
         let playthrough = playthrough_record(vm, controller)?;
         set(&mut vm.space, controller, "MissionPlaythroughs", Value::array(vec![playthrough]))?;
@@ -1234,6 +1344,12 @@ impl MissionScript {
             if !self.inner.adopted {
                 let path = "Engine.GearboxEngineGlobals.GetGearboxEngineGlobals";
                 bind_optional(vm, path, self.native(path, MissionScript::n_globals))?;
+            }
+            // Off-only normal death path wiring (`NATIVE_MISSION_KILL_CREDIT_AND_SECOND_WIND.md` sections 2.2/2.3,
+            // UNVERIFIED): routes `MissionTracker.NotifyPawnDied` through `ow_combat::death::route_notify_pawn_died`
+            // (single shared owner, zero shadows in either pack order; Reference stays on the combat placeholder).
+            if vm.parity == ParityMode::Off {
+                self.bind_notify_pawn_died(vm)?;
             }
         }
         bind(
@@ -1957,15 +2073,48 @@ impl MissionScript {
     }
 
     // ActivateMission / CompleteMission (bridge note): thin front ends of the status routine. The native refuses
-    // silently (no record, wrong status, dependencies not met) and ignores the role. Not modelled: CompleteMission's
-    // chain to NextMissionInChain, the untracking, the unlock queue and the fast-forward prompt.
+    // silently (no record, wrong status, dependencies not met) and ignores the role in Reference; in Off, propagates
+    // optional `ActivatingPlayer` (arg 1) and tracker authority into `SetActiveMission`'s pending kickoff record.
     fn n_activate(&self, c: &mut NativeCall<'_>) -> Result<Value, MissionError> {
         if !self.on(c, self.inner.o.tracker) {
             return outside_binding(c);
         }
         if self.is_mission(c.vm, &c.arg(0)?.clone())? {
             let completed = self.completed();
-            self.inner.mission.accept(c.vm, &completed)?;
+            if c.vm.parity == ParityMode::Off {
+                const WHAT: &str = "MissionTracker.ActivateMission";
+                let activating_player = if c.has(1) {
+                    match c.arg(1)? {
+                        Value::Object(o) | Value::Interface(o) => *o,
+                        Value::None => None,
+                        other => {
+                            return Err(kill_credit::script_err(
+                                WHAT,
+                                format!("ActivatingPlayer holds {}, expected Object or None", other.kind_name()),
+                            )
+                            .into());
+                        }
+                    }
+                } else {
+                    None
+                };
+                kill_credit::resident(c.vm, self.inner.o.tracker, WHAT, RECORD_KILL_CREDIT)?;
+                let is_authority =
+                    kill_credit::scalar_byte(c.vm, self.inner.o.tracker, "Role", WHAT)? == self.inner.o.authority;
+                let vm_tracked =
+                    kill_credit::optional_scalar_object(c.vm, self.inner.o.tracker, "ActiveMission", WHAT)?.is_some();
+                let has_tracked_mission = vm_tracked || self.inner.mission.has_tracked_mission();
+                let guards = tracker::ActiveMissionGuards {
+                    is_authority,
+                    has_tracked_mission,
+                    player_level_early_exit: None,
+                };
+                self.inner
+                    .mission
+                    .accept_with_player(c.vm, &completed, activating_player, guards)?;
+            } else {
+                self.inner.mission.accept(c.vm, &completed)?;
+            }
         }
         Ok(Value::None)
     }
@@ -2000,11 +2149,132 @@ impl MissionScript {
         Ok(Value::Byte(if mine { self.inner.mission.status_number() } else { 0 }))
     }
 
-    // The availability queries (bridge note, "Availability queries"): a mission without a record (any other mission of
-    // the director's table) is NotStarted and is not offered here (the tracker holds one mission), UNVERIFIED.
+    /// Playthrough-adjusted max-level cap for `MissionDefinition.GetItemRewardsForPlayer`
+    /// (`NATIVE_MISSION_KILL_CREDIT_AND_SECOND_WIND.md` section 2.5, UNVERIFIED): returns 50 on playthroughs 0 and 1;
+    /// on playthrough 2 (UVHM), reads `BalanceState` if present (else 50).
+    pub fn item_reward_max_level_cap(&self, vm: &Vm) -> Result<i32, MissionError> {
+        let playthrough = if vm.parity == ParityMode::Off {
+            const WHAT: &str = "MissionDefinition.GetItemRewardsForPlayer";
+            kill_credit::resident(vm, self.inner.o.replication, WHAT, RECORD_KILL_CREDIT)?;
+            match kill_credit::optional_scalar_prop(vm, self.inner.o.replication, "CurrentPlaythrough", WHAT)? {
+                Some((Value::Int(i), ow_object::layout::PropKind::Int)) => i,
+                Some((Value::Byte(b), ow_object::layout::PropKind::Byte { .. })) => i32::from(b),
+                Some(_) => {
+                    return Err(kill_credit::script_err(
+                        WHAT,
+                        "CurrentPlaythrough is not a scalar Int or Byte",
+                    )
+                    .into());
+                }
+                None => 0,
+            }
+        } else {
+            self.current_playthrough(vm)?
+        };
+        if playthrough != i32::from(Playthrough::UVHM.index()) {
+            return Ok(ow_balance::cap::BASE_LEVEL_CAP);
+        }
+        let (upgrades, op) = match vm.service::<BalanceState>() {
+            Some(state) => {
+                let guard = state
+                    .try_borrow()
+                    .map_err(|_| BehaviorError::Vm(VmError::ServiceBorrowed("BalanceState")))?;
+                (guard.snapshot.level_cap_packs, guard.snapshot.op)
+            }
+            None => (LevelCapUpgrades::NONE, OpLevel::NONE),
+        };
+        Ok(item_reward_max_level_cap_for(playthrough, upgrades, op))
+    }
+
+    /// Runs `MissionTracker.NotifyPawnDied` on the bridge's tracker in `ParityMode::Off`
+    /// (`NATIVE_MISSION_KILL_CREDIT_AND_SECOND_WIND.md` sections 2.2 and 2.3, UNVERIFIED).
+    pub fn notify_pawn_died(&self, vm: &mut Vm, event: &KillEvent) -> Result<usize, MissionError> {
+        self.inner.mission.notify_pawn_died(vm, self.inner.o.tracker, event)
+    }
+
+    /// Binds `WillowGame.MissionTracker.NotifyPawnDied` in `ParityMode::Off` via `ow_combat::death::route_notify_pawn_died`
+    /// (single shared binding owner across `ow-combat` and `ow-mission`, zero shadows in either registration order;
+    /// `Reference` binds nothing). Skips only confirmed absence and refuses duplicate mission-handler registrations
+    /// strictly with `VmError::Registration`. Called automatically by `MissionScript::bind_natives` in `ParityMode::Off`.
+    pub fn bind_notify_pawn_died(&self, vm: &mut Vm) -> Result<(), MissionError> {
+        if vm.parity != ParityMode::Off {
+            return Ok(());
+        }
+        const PATH: &str = "WillowGame.MissionTracker.NotifyPawnDied";
+        ow_combat::death::route_notify_pawn_died(vm, self.native(PATH, MissionScript::n_notify_pawn_died))?;
+        Ok(())
+    }
+
+    /// Explicitly binds `WillowGame.WillowLeviathanService.RecordItemSpawnedEventForPlayer` in `ParityMode::Off` only
+    /// (`Reference` binds nothing; Hub ruling 2 of `2026-12-04-29`, UNVERIFIED). Skips only confirmed absence and
+    /// refuses duplicate registrations strictly (zero silent shadows).
+    pub fn bind_record_item_spawned_telemetry(&self, vm: &mut Vm) -> Result<(), MissionError> {
+        if vm.parity != ParityMode::Off {
+            return Ok(());
+        }
+        const PATH: &str = "WillowGame.WillowLeviathanService.RecordItemSpawnedEventForPlayer";
+        bind_declared_strict(vm, PATH, self.native(PATH, MissionScript::n_record_item_spawned_telemetry))
+    }
+
+    // The availability queries (bridge note, "Availability queries"; `NATIVE_MISSION_KILL_CREDIT_AND_SECOND_WIND.md`
+    // section 2.4.1, UNVERIFIED): a mission without a record (any other mission of the director's table) is NotStarted
+    // and is not offered here (the tracker holds one mission). In Off, a Complete mission with `bRepeatable` is
+    // accepted after a strict read-only, load-free preflight; Reference keeps the C++ false.
     fn n_can_start(&self, c: &mut NativeCall<'_>) -> Result<Value, MissionError> {
         if !self.on(c, self.inner.o.tracker) {
             return outside_binding(c);
+        }
+        if c.vm.parity == ParityMode::Off {
+            const WHAT: &str = "MissionTracker.CanStartMission";
+            kill_credit::resident(c.vm, self.inner.o.tracker, WHAT, RECORD_KILL_CREDIT)?;
+            let arg0 = c.arg(0)?.clone();
+            if matches!(arg0, Value::Object(None) | Value::None) {
+                return Ok(Value::Bool(false));
+            }
+            if !matches!(arg0, Value::Object(Some(_))) {
+                return Err(kill_credit::script_err(
+                    WHAT,
+                    format!("Mission holds {}, expected Object or None", arg0.kind_name()),
+                )
+                .into());
+            }
+            let mine = self.is_mission(c.vm, &arg0)?;
+            if !mine {
+                return Ok(Value::Bool(false));
+            }
+            let def = self.inner.mission.definition();
+            // Check tracker-side blocking properties if declared on `MissionTracker` (`IsMissionBlocked`,
+            // NATIVE_MISSION_SCRIPT_BRIDGE.md / NATIVE_MISSION_KILL_CREDIT_AND_SECOND_WIND.md §2.4.1, UNVERIFIED).
+            if let Some(blocker) = kill_credit::optional_scalar_object(c.vm, self.inner.o.tracker, "GlobalBlockerMission", WHAT)?
+                && blocker != def
+            {
+                return Ok(Value::Bool(false));
+            }
+            if let Some(blocked_list) = kill_credit::optional_scalar_array(c.vm, self.inner.o.tracker, "BlockedMissions", WHAT)? {
+                for entry in &blocked_list {
+                    let is_this = match entry {
+                        Value::Object(Some(o)) => *o == def,
+                        Value::Object(None) | Value::None => false,
+                        v @ Value::Struct(_) => {
+                            let target = field(&c.vm.space, v, "Mission")
+                                .or_else(|| field(&c.vm.space, v, "MissionDef"))
+                                .or_else(|| field(&c.vm.space, v, "BlockedMission"));
+                            matches!(target, Some(Value::Object(Some(o))) if *o == def)
+                        }
+                        other => {
+                            return Err(kill_credit::script_err(
+                                WHAT,
+                                format!("BlockedMissions element holds {}, expected Object or Struct", other.kind_name()),
+                            )
+                            .into());
+                        }
+                    };
+                    if is_this {
+                        return Ok(Value::Bool(false));
+                    }
+                }
+            }
+            return Ok(Value::Bool(self.inner.mission.can_start(&self.completed(), c.vm)?));
         }
         let mine = self.is_mission(c.vm, &c.arg(0)?.clone())?;
         let start = mine && self.inner.mission.can_start(&self.completed(), c.vm)?;
@@ -2181,7 +2451,16 @@ impl MissionScript {
         if !self.this_is_mission(c)? {
             return outside_binding(c);
         }
-        let reward = self.reward_data(c.vm, arg_truth(c, 1)?)?;
+        let alt = arg_truth(c, 1)?;
+        let reward = if c.vm.parity == ParityMode::Off {
+            const WHAT: &str = "MissionDefinition.GetCurrencyReward";
+            let def = self.inner.mission.definition();
+            kill_credit::resident(c.vm, def, WHAT, RECORD_KILL_CREDIT)?;
+            let name = if alt { "AlternativeReward" } else { "Reward" };
+            kill_credit::scalar_struct(c.vm, def, name, WHAT)?
+        } else {
+            self.reward_data(c.vm, alt)?
+        };
         let currency = field(&c.vm.space, &reward, "CurrencyRewardType").map_or(0, integer);
         if self.inner.mission.has_optional_objective() {
             Self::not_implemented(
@@ -2195,14 +2474,50 @@ impl MissionScript {
                 .cloned()
                 .ok_or_else(|| data(format!("mission script bridge: the reward has no {name}")))
         };
+        let before = ow_world::pools::Counters::read(c.vm);
+        let before_code_loads = c.vm.class_code_loads();
+        let mark_partial = |vm: &Vm, e: MissionError| -> MissionError {
+            if vm.parity != ParityMode::Off {
+                return e;
+            }
+            let moved = before.moved(vm) || vm.class_code_loads() != before_code_loads;
+            if !moved {
+                return e;
+            }
+            match e {
+                BehaviorError::Vm(v) => BehaviorError::Vm(ow_world::pools::after_partial_writes(v)),
+                other => other,
+            }
+        };
         if currency != 0 {
             let other = need("OtherCurrencyReward")?;
-            let x = self.evaluate(c.vm, &other)?;
+            let x = self.evaluate(c.vm, &other).map_err(|e| mark_partial(c.vm, e))?;
+            if c.vm.parity == ParityMode::Off {
+                kill_credit::check_finite_f32(x, "MissionDefinition.GetCurrencyReward")
+                    .map_err(|e| mark_partial(c.vm, e.into()))?;
+                let trunc = f64::from(x).trunc();
+                if !(f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&trunc) {
+                    return Err(mark_partial(
+                        c.vm,
+                        kill_credit::script_err(
+                            "MissionDefinition.GetCurrencyReward",
+                            format!("currency reward {x} is outside i32 range"),
+                        )
+                        .into(),
+                    ));
+                }
+                return Ok(Value::Int(trunc as i32));
+            }
             // The C++ int64_t(std::trunc(x)) made an int.
             return Ok(Value::Int(ow_core::num::trunc_i64_wrap_i32(f64::from(x))));
         }
         let multiplier = need("CreditRewardMultiplier")?;
-        if self.evaluate(c.vm, &multiplier)? != 0.0 {
+        let mult = self.evaluate(c.vm, &multiplier).map_err(|e| mark_partial(c.vm, e))?;
+        if c.vm.parity == ParityMode::Off {
+            kill_credit::check_finite_f32(mult, "MissionDefinition.GetCurrencyReward")
+                .map_err(|e| mark_partial(c.vm, e.into()))?;
+        }
+        if mult != 0.0 {
             Self::not_implemented(
                 c.vm,
                 "MissionDefinition.GetCurrencyReward: credits need MissionCreditRewardFormula attribute values",
@@ -2211,19 +2526,97 @@ impl MissionScript {
                      (the formula's attribute values are not decoded in the record)",
                     RECORD,
                 ),
-            )?;
+            )
+            .map_err(|e| mark_partial(c.vm, e))?;
         }
         Ok(Value::Int(0))
     }
 
-    // The alternate reward when the last objective set of the NextSet chain was not fully progressed (note: low-medium
-    // confidence). Required progress is the count, or for an item-remembering objective its full bit mask
-    // (UNVERIFIED).
+    // `MissionDefinition.ShouldGrantAlternateReward(ObjectivesProgress)`:
+    // - Off (`NATIVE_MISSION_KILL_CREDIT_AND_SECOND_WIND.md` sections 2.5 and 4.1(4), UNVERIFIED): strictly read-only
+    //   and load-free; walks `InitialObjectiveSet` through `NextSet` to the final set (refusing unloaded sets with
+    //   `NotRead` and cyclic `NextSet` chains with `VmError::Script`), validates `ObjectivesProgress` is an array of
+    //   ints, and compares `ObjectivesProgress[index]` against `TranslateObjectiveCount(ObjectiveCount)` (returning
+    //   `false` on missing `ObjectiveDefs` entry or index past the progress array end).
+    // - Reference: unchanged C++ behavior.
     fn n_alternate(&self, c: &mut NativeCall<'_>) -> Result<Value, MissionError> {
         if !self.this_is_mission(c)? {
             return outside_binding(c);
         }
         let def = self.inner.mission.definition();
+        if c.vm.parity != ParityMode::Reference {
+            const WHAT: &str = "MissionDefinition.ShouldGrantAlternateReward";
+            kill_credit::resident(c.vm, def, WHAT, RECORD_KILL_CREDIT)?;
+            let progress_vals = match c.arg(0)? {
+                Value::Array(items) => {
+                    let mut out = Vec::with_capacity(items.len());
+                    for item in items.iter() {
+                        match item {
+                            Value::Int(n) => out.push(*n),
+                            other => {
+                                return Err(kill_credit::script_err(
+                                    WHAT,
+                                    format!("ObjectivesProgress element holds {}, expected Int", other.kind_name()),
+                                )
+                                .into());
+                            }
+                        }
+                    }
+                    out
+                }
+                other => {
+                    return Err(kill_credit::script_err(
+                        WHAT,
+                        format!("ObjectivesProgress holds {}, expected Array of Int", other.kind_name()),
+                    )
+                    .into());
+                }
+            };
+            let Some(final_set) = kill_credit::final_objective_set_readonly(c.vm, def, WHAT)? else {
+                return Ok(Value::Bool(false));
+            };
+            let defs = kill_credit::scalar_array(c.vm, def, "ObjectiveDefs", WHAT)?;
+            for d in &defs {
+                if !matches!(d, Value::Object(_)) {
+                    return Err(kill_credit::script_err(
+                        WHAT,
+                        format!("ObjectiveDefs element holds {}, expected Object", d.kind_name()),
+                    )
+                    .into());
+                }
+            }
+            let members = kill_credit::scalar_array(c.vm, final_set, "ObjectiveDefinitions", WHAT)?;
+            // Walk final-set members in order (read-only, load-free): check ObjectiveDefs membership and
+            // ObjectivesProgress bounds before dereferencing each member, short-circuiting true per section 2.5 so an
+            // unloaded later member never masks an earlier true and an absent member returns false rather than NotRead.
+            for member in &members {
+                let obj = match member {
+                    Value::Object(Some(obj)) => *obj,
+                    Value::Object(None) => return Ok(Value::Bool(false)),
+                    other => {
+                        return Err(kill_credit::script_err(
+                            WHAT,
+                            format!("ObjectiveDefinitions element holds {}, expected Object", other.kind_name()),
+                        )
+                        .into());
+                    }
+                };
+                let Some(index) = defs.iter().position(|d| matches!(d, Value::Object(Some(o)) if *o == obj)) else {
+                    return Ok(Value::Bool(false));
+                };
+                let Some(&done) = progress_vals.get(index) else {
+                    return Ok(Value::Bool(false));
+                };
+                kill_credit::resident(c.vm, obj, WHAT, RECORD_KILL_CREDIT)?;
+                let count = kill_credit::scalar_int_or_signed_byte(c.vm, obj, "ObjectiveCount", WHAT)?;
+                let remember = kill_credit::scalar_bool(c.vm, obj, "bRememberItemsWithinObjective", WHAT)?;
+                let required = tracker::translate_objective_count(count, remember);
+                if done < required {
+                    return Ok(Value::Bool(true));
+                }
+            }
+            return Ok(Value::Bool(false));
+        }
         let initial = prop(&c.vm.space, def, "InitialObjectiveSet")?;
         let defs = prop(&c.vm.space, def, "ObjectiveDefs")?;
         let (Some(initial @ Value::Object(Some(_))), Some(defs)) = (initial, defs) else {
@@ -2276,11 +2669,61 @@ impl MissionScript {
         Ok(Value::Bool(false))
     }
 
-    // Reward items: only the empty case (the Fire mission). Item generation and pool rolls are not done here
-    // (NATIVE_LOOT.md, lane W6-LOOT).
+    // Reward items (`NATIVE_MISSION_KILL_CREDIT_AND_SECOND_WIND.md` section 2.5, Hub ruling 2 in `2026-12-04-29`,
+    // UNVERIFIED): empty case (the Fire mission) validates the playthrough max-level cap (50 on playthroughs 0/1) in
+    // Off and returns cleanly; non-empty `RewardItems` / `RewardItemPools` still need balance generation and pool rolls
+    // (`LOOT_LAYER`). Reference keeps the C++ stub unchanged.
     fn n_item_rewards(&self, c: &mut NativeCall<'_>) -> Result<Value, MissionError> {
         if !self.this_is_mission(c)? {
             return outside_binding(c);
+        }
+        if c.vm.parity != ParityMode::Reference {
+            const WHAT: &str = "MissionDefinition.GetItemRewardsForPlayer";
+            let def = self.inner.mission.definition();
+            kill_credit::resident(c.vm, def, WHAT, RECORD_KILL_CREDIT)?;
+            match c.arg(0)? {
+                Value::Object(_) | Value::None => {}
+                other => {
+                    return Err(kill_credit::script_err(
+                        WHAT,
+                        format!("WillowPC holds {}, expected Object or None", other.kind_name()),
+                    )
+                    .into());
+                }
+            }
+            let alternate = match c.arg(1)? {
+                v @ Value::Struct(_) => kill_credit::struct_bool(c.vm, v, "bGrantAltReward", WHAT)?,
+                Value::Object(None) | Value::None => false,
+                other => {
+                    return Err(kill_credit::script_err(
+                        WHAT,
+                        format!("MissionReward holds {}, expected Struct or None", other.kind_name()),
+                    )
+                    .into());
+                }
+            };
+            let reward_prop = if alternate { "AlternativeReward" } else { "Reward" };
+            let reward = kill_credit::scalar_struct(c.vm, def, reward_prop, WHAT)?;
+            let (items, items_kind) = kill_credit::struct_scalar_field(c.vm, &reward, "RewardItems", WHAT)?;
+            if !matches!(items_kind, ow_object::layout::PropKind::Array(_)) {
+                return Err(kill_credit::script_err(WHAT, "RewardItems is not an Array").into());
+            }
+            let (pools, pools_kind) = kill_credit::struct_scalar_field(c.vm, &reward, "RewardItemPools", WHAT)?;
+            if !matches!(pools_kind, ow_object::layout::PropKind::Array(_)) {
+                return Err(kill_credit::script_err(WHAT, "RewardItemPools is not an Array").into());
+            }
+            let _max_level_cap = self.item_reward_max_level_cap(c.vm)?;
+            let has_items = items.elements().is_some_and(|e| !e.is_empty());
+            let has_pools = pools.elements().is_some_and(|e| !e.is_empty());
+            if has_items || has_pools {
+                return Err(NotYet::layer_absent(
+                    "GetItemRewardsForPlayer's reward items (balance generation and pool rolls)",
+                    LOOT_LAYER,
+                    RECORD,
+                )
+                .into());
+            }
+            return Ok(Value::None);
         }
         let alternate = field(&c.vm.space, c.arg(1)?, "bGrantAltReward").is_some_and(|v| v.truth(&c.vm.space.names));
         let reward = self.reward_data(c.vm, alternate)?;
@@ -2300,6 +2743,161 @@ impl MissionScript {
                 ),
             )?;
         }
+        Ok(Value::None)
+    }
+
+    // Off-only `WillowLeviathanService.RecordItemSpawnedEventForPlayer(ForPlayer, Location, Inv, optional
+    // SourceResponsible, optional SourceDefinition)` telemetry stand-in (Hub ruling 2 in `2026-12-04-29`, UNVERIFIED):
+    // validates argument types and object residency, then logs and no-ops when `ItemSpawnedTelemetryNoOp` is enabled,
+    // else refuses `NotPorted`.
+    fn n_record_item_spawned_telemetry(&self, c: &mut NativeCall<'_>) -> Result<Value, MissionError> {
+        const WHAT: &str = "WillowLeviathanService.RecordItemSpawnedEventForPlayer";
+        match c.arg(0)? {
+            Value::Object(_) | Value::None => {}
+            other => {
+                return Err(
+                    kill_credit::script_err(WHAT, format!("ForPlayer holds {}, expected Object or None", other.kind_name()))
+                        .into(),
+                );
+            }
+        }
+        let source = match c.arg(1)? {
+            Value::Byte(b) => *b,
+            Value::Int(i) => u8::try_from(*i).map_err(|_| {
+                kill_credit::script_err(WHAT, format!("Location ({i}) out of byte range"))
+            })?,
+            other => {
+                return Err(
+                    kill_credit::script_err(WHAT, format!("Location holds {}, expected Byte", other.kind_name())).into(),
+                );
+            }
+        };
+        if c.has(2) {
+            match c.arg(2)? {
+                Value::Object(_) | Value::None => {}
+                other => {
+                    return Err(
+                        kill_credit::script_err(WHAT, format!("Inv holds {}, expected Object or None", other.kind_name()))
+                            .into(),
+                    );
+                }
+            }
+        }
+        for (idx, param) in [(3usize, "SourceResponsible"), (4usize, "SourceDefinition")] {
+            if c.has(idx) {
+                match c.arg(idx)? {
+                    Value::Name(_) | Value::None => {}
+                    other => {
+                        return Err(kill_credit::script_err(
+                            WHAT,
+                            format!("{param} holds {}, expected Name or None", other.kind_name()),
+                        )
+                        .into());
+                    }
+                }
+            }
+        }
+        record_item_spawned_telemetry(c.vm, source)?;
+        Ok(Value::None)
+    }
+
+    // Off-only `MissionTracker.NotifyPawnDied(KilledPawn, InstigatedBy, DamageTypeClass, DamageTypeDefinition,
+    // DamageCauser, bKilledByCritical, optional HitInfo)` (`NATIVE_MISSION_KILL_CREDIT_AND_SECOND_WIND.md` sections
+    // 2.2, 2.3 and 4.1(5), UNVERIFIED).
+    fn n_notify_pawn_died(&self, c: &mut NativeCall<'_>) -> Result<Value, MissionError> {
+        const WHAT: &str = "MissionTracker.NotifyPawnDied";
+        if !self.on(c, self.inner.o.tracker) {
+            return outside_binding(c);
+        }
+        kill_credit::resident(c.vm, self.inner.o.tracker, WHAT, RECORD_KILL_CREDIT)?;
+        let killed_pawn = match c.arg(0)? {
+            Value::Object(Some(p)) => *p,
+            Value::Object(None) | Value::None => return Ok(Value::None),
+            other => {
+                return Err(kill_credit::script_err(
+                    WHAT,
+                    format!("KilledPawn holds {}, expected Object or None", other.kind_name()),
+                )
+                .into());
+            }
+        };
+        let instigated_by = match c.arg(1)? {
+            Value::Object(o) | Value::Interface(o) => *o,
+            Value::None => None,
+            other => {
+                return Err(kill_credit::script_err(
+                    WHAT,
+                    format!("InstigatedBy holds {}, expected Object or None", other.kind_name()),
+                )
+                .into());
+            }
+        };
+        let damage_type_class = match c.arg(2)? {
+            v @ (Value::Class(_) | Value::Object(None) | Value::None) => v.clone(),
+            other => {
+                return Err(kill_credit::script_err(
+                    WHAT,
+                    format!("DamageTypeClass holds {}, expected Class or None", other.kind_name()),
+                )
+                .into());
+            }
+        };
+        let damage_type_def = match c.arg(3)? {
+            Value::Object(o) => *o,
+            Value::None => None,
+            other => {
+                return Err(kill_credit::script_err(
+                    WHAT,
+                    format!("DamageTypeDefinition holds {}, expected Object or None", other.kind_name()),
+                )
+                .into());
+            }
+        };
+        let damage_causer = match c.arg(4)? {
+            Value::Object(o) | Value::Interface(o) => *o,
+            Value::None => None,
+            other => {
+                return Err(kill_credit::script_err(
+                    WHAT,
+                    format!("DamageCauser holds {}, expected Object/Interface or None", other.kind_name()),
+                )
+                .into());
+            }
+        };
+        let killed_by_critical = match c.arg(5)? {
+            Value::Bool(b) => *b,
+            other => {
+                return Err(kill_credit::script_err(
+                    WHAT,
+                    format!("bKilledByCritical holds {}, expected Bool", other.kind_name()),
+                )
+                .into());
+            }
+        };
+        let hit_info = if c.has(6) {
+            match c.arg(6)? {
+                v @ (Value::Struct(_) | Value::None) => Some(v.clone()),
+                other => {
+                    return Err(kill_credit::script_err(
+                        WHAT,
+                        format!("HitInfo holds {}, expected Struct or None", other.kind_name()),
+                    )
+                    .into());
+                }
+            }
+        } else {
+            None
+        };
+        let event = KillEvent {
+            killed_pawn,
+            instigated_by,
+            damage_type_class,
+            damage_type_def,
+            damage_causer,
+            killed_by_critical,
+            hit_info,
+        };
+        self.notify_pawn_died(c.vm, &event)?;
         Ok(Value::None)
     }
 
@@ -2341,39 +2939,100 @@ impl MissionScript {
         Ok(Value::None)
     }
 
-    // GetObjectivesProgress(Mission, out Progress, Flag), Off mode only (NATIVE_SLICE_OFF_STOPS.md, UNVERIFIED; the C++
-    // stubs it, so Reference keeps the stub). No record (another mission): the array is left as passed. Otherwise it
-    // becomes the record's progress, one value per entry of the mission's `ObjectiveDefs`. With the flag set, an
-    // all-or-nothing objective that fails the objective's "is complete" test reads 0; that test is not read, so a
-    // `bAllOrNothing` entry that is not already 0 is `NotYet { NotRead }` (an entry that is 0 stays 0 either way).
+    // GetObjectivesProgress(Mission, out Progress, bResetIncompleteAllOrNothingObjectives), Off mode only
+    // (`NATIVE_MISSION_KILL_CREDIT_AND_SECOND_WIND.md` sections 2.4.3, 2.5 and 4.1(3), UNVERIFIED; Reference keeps
+    // the C++ stub unbound). Strictly read-only and load-free before writing the out array (checked via `check_out`):
+    // with the reset flag true, walks active objectives, checks `bAllOrNothing`, calls `IsMissionObjectiveComplete`
+    // (using `TranslateObjectiveCount` popcount when `bRememberItemsWithinObjective` is set), and zeroes each
+    // incomplete active `bAllOrNothing` slot in the output array.
     fn n_objectives_progress(&self, c: &mut NativeCall<'_>) -> Result<Value, MissionError> {
+        const WHAT: &str = "MissionTracker.GetObjectivesProgress";
         if !self.on(c, self.inner.o.tracker) {
             return outside_binding(c);
         }
-        if !self.is_mission(c.vm, &c.arg(0)?.clone())? {
+        kill_credit::resident(c.vm, self.inner.o.tracker, WHAT, RECORD_KILL_CREDIT)?;
+        let arg0 = c.arg(0)?.clone();
+        if matches!(arg0, Value::Object(None) | Value::None) {
             return Ok(Value::None);
         }
-        let flag = c.arg(2)?.truth(&c.vm.space.names);
-        let def = self.inner.mission.definition();
-        let defs = prop(&c.vm.space, def, "ObjectiveDefs")?;
-        let defs: Vec<Value> = defs.as_ref().and_then(|d| d.elements()).map(<[Value]>::to_vec).unwrap_or_default();
-        let mut progress = Vec::with_capacity(defs.len());
-        for d in &defs {
-            let value = self.inner.mission.stored_progress(&path_of(c.vm, d)?);
-            if flag && value != 0 && matches!(d, Value::Object(Some(_))) {
-                let objective = self.load_ref(c.vm, d)?;
-                if prop(&c.vm.space, objective, "bAllOrNothing")?.is_some_and(|v| v.truth(&c.vm.space.names)) {
-                    return Err(NotYet::not_read(
-                        "MissionTracker.GetObjectivesProgress with its flag set, on an all-or-nothing objective with \
-                         progress (the objective's \"is complete\" test)",
-                        "NATIVE_SLICE_OFF_STOPS.md",
+        if !matches!(arg0, Value::Object(Some(_))) {
+            return Err(kill_credit::script_err(
+                WHAT,
+                format!("Mission holds {}, expected Object or None", arg0.kind_name()),
+            )
+            .into());
+        }
+        if !self.is_mission(c.vm, &arg0)? || !self.inner.mission.has_record() {
+            return Ok(Value::None);
+        }
+        let reset_flag = if c.has(2) {
+            match c.arg(2)? {
+                Value::Bool(b) => *b,
+                other => {
+                    return Err(kill_credit::script_err(
+                        WHAT,
+                        format!("bResetIncompleteAllOrNothingObjectives holds {}, expected Bool", other.kind_name()),
                     )
                     .into());
                 }
             }
+        } else {
+            false
+        };
+        let def = self.inner.mission.definition();
+        kill_credit::resident(c.vm, def, WHAT, RECORD_KILL_CREDIT)?;
+        let defs = kill_credit::scalar_array(c.vm, def, "ObjectiveDefs", WHAT)?;
+        let mut progress = Vec::with_capacity(defs.len());
+        let mut def_paths = Vec::with_capacity(defs.len());
+        for d in &defs {
+            if !matches!(d, Value::Object(_)) {
+                return Err(kill_credit::script_err(
+                    WHAT,
+                    format!("ObjectiveDefs element holds {}, expected Object", d.kind_name()),
+                )
+                .into());
+            }
+            let p = path_of(c.vm, d)?;
+            let value = self.inner.mission.stored_progress(&p);
             progress.push(Value::Int(value));
+            def_paths.push(p);
         }
-        c.set_out(1, Value::Array(Rc::new(progress)))?;
+        if reset_flag {
+            let status = self.inner.mission.status();
+            let active_refs = self.inner.mission.active_incomplete_objective_refs();
+            // Strict write-free, load-free preflight over every active objective before any output write.
+            let mut to_zero: Vec<usize> = Vec::new();
+            for (obj_path, obj_ref) in active_refs {
+                kill_credit::resident(c.vm, obj_ref, WHAT, RECORD_KILL_CREDIT)?;
+                let all_or_nothing = kill_credit::scalar_bool(c.vm, obj_ref, "bAllOrNothing", WHAT)?;
+                let remember = kill_credit::scalar_bool(c.vm, obj_ref, "bRememberItemsWithinObjective", WHAT)?;
+                let count = kill_credit::scalar_int_or_signed_byte(c.vm, obj_ref, "ObjectiveCount", WHAT)?;
+                if all_or_nothing {
+                    let raw = self.inner.mission.stored_progress(&obj_path);
+                    let translated = tracker::translate_objective_count(raw, remember);
+                    let complete = matches!(
+                        status,
+                        tracker::Status::Active | tracker::Status::ReadyToTurnIn | tracker::Status::Complete
+                    ) && translated == count;
+                    if !complete
+                        && let Some(index) = defs.iter().enumerate().position(|(i, d)| {
+                            matches!(d, Value::Object(Some(o)) if *o == obj_ref)
+                                || (!obj_path.is_empty() && def_paths[i] == obj_path)
+                        })
+                    {
+                        to_zero.push(index);
+                    }
+                }
+            }
+            for index in to_zero {
+                if let Some(slot) = progress.get_mut(index) {
+                    *slot = Value::Int(0);
+                }
+            }
+        }
+        let out = Value::Array(Rc::new(progress));
+        c.check_out(1, &out)?;
+        c.set_out(1, out)?;
         Ok(Value::None)
     }
 

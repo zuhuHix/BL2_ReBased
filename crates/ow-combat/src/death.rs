@@ -10,9 +10,11 @@
 //! (W5-WORLD: the world's destroy rule, which removes the actor where the C++ only sets `bDeleteMe` and logs
 //! `Destroy <name>`).
 
+use std::cell::RefCell;
 use std::rc::Rc;
 
 use ow_behavior::kernel::natives;
+use ow_core::ParityMode;
 use ow_object::ids::ObjRef;
 use ow_object::value::Value;
 use ow_vm::api::{NativeCall, NativeFn, Vm};
@@ -391,6 +393,114 @@ fn evaluate_child(vm: &mut Vm, child: ObjRef, context: Value) -> Result<bool, Vm
     Ok(call_method(vm, child, "Evaluate", vec![context])?.is_some_and(|v| truth(vm, &v)))
 }
 
+/// Shared native path for `WillowGame.MissionTracker.NotifyPawnDied`.
+pub const NOTIFY_PAWN_DIED_PATH: &str = "WillowGame.MissionTracker.NotifyPawnDied";
+
+#[derive(Default)]
+struct NotifyPawnDiedRoute {
+    owned: bool,
+    mission_handler: Option<NativeFn>,
+}
+
+fn ensure_notify_pawn_died_route(vm: &mut Vm) -> Result<Rc<RefCell<NotifyPawnDiedRoute>>, VmError> {
+    if let Some(svc) = vm.service::<NotifyPawnDiedRoute>() {
+        return Ok(svc);
+    }
+    vm.add_service(NotifyPawnDiedRoute::default())
+}
+
+fn combat_notify_pawn_died_placeholder(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    let me = this(c, "NotifyPawnDied")?;
+    let dead = arg_object(c, 0)?;
+    let mut stat = String::new();
+    if let Some(dead) = dead {
+        if object(c.vm, dead, "MissionObjectiveToUpdateOnDeath")?.is_some() {
+            not_implemented(
+                c.vm,
+                "MissionTracker.NotifyPawnDied: the pawn's MissionObjectiveToUpdateOnDeath",
+                RECORD,
+            )?;
+        }
+        if let Some(controller) = object(c.vm, dead, "Controller")?
+            && let Some(class) = object(c.vm, controller, "CharacterClass")?
+        {
+            let class = loaded(c.vm, class)?;
+            if let Some(Value::Name(n)) = get(c.vm, class, "KilledStatID")? {
+                stat = c.vm.space.names.text(n).into_owned();
+            }
+        }
+    }
+    if !crate::hit::access::array(c.vm, me, "DefendMissions")?.is_empty() {
+        not_implemented(
+            c.vm,
+            "MissionTracker.NotifyPawnDied: defend entries",
+            RECORD,
+        )?;
+    }
+    note(
+        c.vm,
+        format!(
+            "NotifyPawnDied killed_stat={stat} (no objective is registered with the VM tracker for it)"
+        ),
+    )?;
+    Ok(Value::None)
+}
+
+fn notify_pawn_died_dispatch(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    let mission_handler = match c.vm.service::<NotifyPawnDiedRoute>() {
+        Some(svc) => svc
+            .try_borrow()
+            .map_err(|_| VmError::ServiceBorrowed("NotifyPawnDiedRoute"))?
+            .mission_handler
+            .clone(),
+        None => None,
+    };
+    if c.vm.parity == ParityMode::Off
+        && let Some(handler) = mission_handler
+    {
+        return handler(c);
+    }
+    combat_notify_pawn_died_placeholder(c)
+}
+
+/// Registers `ow-mission`'s `WillowGame.MissionTracker.NotifyPawnDied` handler through this module's single shared
+/// binding owner (`ParityMode::Off` only; `Reference` binds nothing). Composes cleanly with `ow-combat`'s
+/// `death::register` in either registration order with zero shadows, skips only confirmed absence, and refuses a
+/// duplicate mission handler strictly with `VmError::Registration`.
+pub fn route_notify_pawn_died(vm: &mut Vm, mission_handler: NativeFn) -> Result<(), VmError> {
+    if vm.parity != ParityMode::Off {
+        return Ok(());
+    }
+    let Some(id) = vm.find_function_if_any(NOTIFY_PAWN_DIED_PATH)? else {
+        return Ok(());
+    };
+    if !vm.function(id).is_some_and(|d| d.is_native()) {
+        return Ok(());
+    }
+    let svc = ensure_notify_pawn_died_route(vm)?;
+    let owned = {
+        let g = svc
+            .try_borrow()
+            .map_err(|_| VmError::ServiceBorrowed("NotifyPawnDiedRoute"))?;
+        if g.mission_handler.is_some() {
+            return Err(VmError::Registration {
+                key: NOTIFY_PAWN_DIED_PATH.to_string(),
+                reason: "duplicate mission NotifyPawnDied handler registration",
+            });
+        }
+        g.owned
+    };
+    if !owned {
+        vm.register_native_for(id, Rc::new(notify_pawn_died_dispatch))?;
+    }
+    let mut g = svc
+        .try_borrow_mut()
+        .map_err(|_| VmError::ServiceBorrowed("NotifyPawnDiedRoute"))?;
+    g.owned = true;
+    g.mission_handler = Some(mission_handler);
+    Ok(())
+}
+
 pub(crate) fn register(vm: &mut Vm) -> Result<(), VmError> {
     // Pawn.IsHumanControlled: the pawn's controller is a player controller.
     bind_fn(vm, "Engine.Pawn.IsHumanControlled", |c| {
@@ -400,46 +510,21 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), VmError> {
     })?;
 
     // MissionTracker.NotifyPawnDied(KilledPawn, InstigatedBy, DamageTypeClass, DamageTypeDefinition, DamageCauser,
-    // bKilledByCritical, HitInfo) (NATIVE_COMBAT_GROUNDWORK.md section 4.2, UNVERIFIED): the defend entries of the
-    // tracker, the pawn's own objective and the objectives registered under the class's KilledStatID and the
-    // allegiance's stat name. The VM's tracker registers none of the latter, so with no defend entry and no objective
-    // on the pawn nothing observable happens; a pawn that has one of them is not implemented, never silently skipped.
-    bind_fn(vm, "WillowGame.MissionTracker.NotifyPawnDied", |c| {
-        let me = this(c, "NotifyPawnDied")?;
-        let dead = arg_object(c, 0)?;
-        let mut stat = String::new();
-        if let Some(dead) = dead {
-            if object(c.vm, dead, "MissionObjectiveToUpdateOnDeath")?.is_some() {
-                not_implemented(
-                    c.vm,
-                    "MissionTracker.NotifyPawnDied: the pawn's MissionObjectiveToUpdateOnDeath",
-                    RECORD,
-                )?;
-            }
-            if let Some(controller) = object(c.vm, dead, "Controller")?
-                && let Some(class) = object(c.vm, controller, "CharacterClass")?
-            {
-                let class = loaded(c.vm, class)?;
-                if let Some(Value::Name(n)) = get(c.vm, class, "KilledStatID")? {
-                    stat = c.vm.space.names.text(n).into_owned();
-                }
-            }
-        }
-        if !crate::hit::access::array(c.vm, me, "DefendMissions")?.is_empty() {
-            not_implemented(
-                c.vm,
-                "MissionTracker.NotifyPawnDied: defend entries",
-                RECORD,
-            )?;
-        }
-        note(
-            c.vm,
-            format!(
-                "NotifyPawnDied killed_stat={stat} (no objective is registered with the VM tracker for it)"
-            ),
-        )?;
-        Ok(Value::None)
-    })?;
+    // bKilledByCritical, HitInfo) (NATIVE_COMBAT_GROUNDWORK.md section 4.2, UNVERIFIED): owned once through
+    // `NotifyPawnDiedRoute` so `ow-mission`'s Off kill-credit handler and `ow-combat`'s standalone/Reference
+    // placeholder compose in either pack order with zero shadows.
+    let route = ensure_notify_pawn_died_route(vm)?;
+    let already_owned = route
+        .try_borrow()
+        .map_err(|_| VmError::ServiceBorrowed("NotifyPawnDiedRoute"))?
+        .owned;
+    if !already_owned {
+        bind_fn(vm, NOTIFY_PAWN_DIED_PATH, notify_pawn_died_dispatch)?;
+        route
+            .try_borrow_mut()
+            .map_err(|_| VmError::ServiceBorrowed("NotifyPawnDiedRoute"))?
+            .owned = true;
+    }
 
     // The death definition's behavior events (WillowPawn.Died: OnKilledBy; PlayDying: OnPlayDeathPizazz,
     // OnDeathNonGib / OnDeathGib): the native raises the event on the definition's provider for the consumer the

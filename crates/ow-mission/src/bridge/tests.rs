@@ -302,8 +302,9 @@ fn willowgame() -> Vec<u8> {
     t.prop("Bool", objective, "bAllOrNothing", 0, 0);
 
     // The tracker and the replication info.
-    let tracker = t.class("MissionTracker", object);
+    let tracker = t.class("MissionTracker", actor);
     t.prop("Bool", tracker, "bDataValidated", 0, 0);
+    t.prop("Object", tracker, "ActiveMission", 0, object);
     // The tracker's list (an invented record struct with the two fields the bridge reads).
     let mission_data = toy_struct(&mut t, tracker, "MissionData", None);
     t.prop("Object", mission_data, "MissionDef", 0, object);
@@ -678,6 +679,8 @@ fn mission_package_with(optional: bool, multiplier: f32, items: bool, progress: 
     if progress {
         let defs: Vec<u8> = [extra[0], only, extra[1]].iter().flat_map(|o| o.to_le_bytes()).collect();
         tags.extend(p.array_tag("ObjectiveDefs", 3, &defs));
+    } else {
+        tags.extend(p.array_tag("ObjectiveDefs", 1, &only.to_le_bytes()));
     }
     let c = class(&mut p, "MissionDefinition");
     let mut other = 0i32.to_le_bytes().to_vec();
@@ -1075,10 +1078,11 @@ fn ints_of(values: &[i32]) -> Vec<Value> {
     values.iter().map(|&v| Value::Int(v)).collect()
 }
 
-/// `GetObjectivesProgress` in Off mode (NATIVE_SLICE_OFF_STOPS.md, UNVERIFIED; decision 2026-11-19-05): another
-/// mission has no record and the array stays as passed; this mission's record gives one value per `ObjectiveDefs`
-/// entry ([`Pair`, `Only`, `Spare`]), `Spare` (in no set) 0. With the flag, an all-or-nothing objective at 0 stays 0;
-/// one with progress needs the unread "is complete" test: `NotYet { NotRead }`.
+/// Oracle 3 (`NATIVE_MISSION_KILL_CREDIT_AND_SECOND_WIND.md` section 2.4.3 / 4.3(3), UNVERIFIED):
+/// `GetObjectivesProgress` in Off mode: another mission leaves the out array untouched; this mission reports one
+/// value per `ObjectiveDefs` entry ([`Pair`, `Only`, `Spare`]). With the reset flag true, an incomplete active
+/// `bAllOrNothing` objective (`Pair`, progress 1 of 2) is zeroed in the output, while a complete `bAllOrNothing`
+/// objective (`Pair`, progress 2 of 2) keeps its count.
 #[test]
 fn objectives_progress_in_off_mode() {
     let mut env = Env::with_progress(ParityMode::Off);
@@ -1086,15 +1090,26 @@ fn objectives_progress_in_off_mode() {
     let (m, s) = (env.mission.clone(), env.script.clone());
     let (def, other) = (m.definition(), env.object("Other"));
     assert_eq!(objectives_progress(&mut env, other, &[7], false).unwrap(), ints_of(&[7]), "no record: left as passed");
-    assert_eq!(objectives_progress(&mut env, def, &[7], false).unwrap(), ints_of(&[0, 0, 0]), "a record, before accept");
+    assert_eq!(objectives_progress(&mut env, def, &[7], false).unwrap(), ints_of(&[7]), "no record before accept: left untouched");
     assert!(s.accept(env.vm(), &DetSet::new()).unwrap());
+    assert_eq!(objectives_progress(&mut env, def, &[7], false).unwrap(), ints_of(&[0, 0, 0]), "record exists after accept");
     m.update_objective(env.vm(), "Only", 0).unwrap();
     assert_eq!(objectives_progress(&mut env, def, &[], false).unwrap(), ints_of(&[0, 1, 0]));
     assert_eq!(objectives_progress(&mut env, def, &[], true).unwrap(), ints_of(&[0, 1, 0]), "Pair is 0 either way");
     m.update_objective(env.vm(), "Pair", 0).unwrap();
     assert_eq!(objectives_progress(&mut env, def, &[], false).unwrap(), ints_of(&[1, 1, 0]));
-    let refused = objectives_progress(&mut env, def, &[], true).unwrap_err();
-    assert!(matches!(&refused, VmError::NotYet(n) if n.missing == ow_core::Missing::NotRead), "{refused}");
+    assert_eq!(
+        objectives_progress(&mut env, def, &[], true).unwrap(),
+        ints_of(&[0, 1, 0]),
+        "incomplete active bAllOrNothing objective is zeroed when flag is true"
+    );
+    // Complete Pair (2 of 2): flag true keeps 2.
+    m.update_objective(env.vm(), "Pair", 0).unwrap();
+    assert_eq!(
+        objectives_progress(&mut env, def, &[], true).unwrap(),
+        ints_of(&[2, 1, 0]),
+        "complete active bAllOrNothing objective keeps its count when flag is true"
+    );
 }
 
 /// Reference keeps the C++ stub (R3): the bridge does not bind `GetObjectivesProgress` there.
