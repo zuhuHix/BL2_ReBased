@@ -29,7 +29,7 @@ Record the own-words native behaviour and `ParityMode::Off` implementation contr
    Across all nine cooked code packages, `Engine.DroppedPickup` and `WillowGame.WillowPickup` are the only `IPickupable`
    implementers and the only `DroppedPickup` classes: both share `TouchPickupTrace` and
    `GetPickupableInventoryDefinition` (which returns `None` when `Inventory == None` and otherwise calls
-   `WillowInventory`'s C++ virtual `GetInventoryDefinition`, with `Engine.Weapon` sharing `Engine.WillowInventory`'s
+   `WillowInventory`'s native `GetInventoryDefinition`, with `Engine.Weapon` sharing `Engine.WillowInventory`'s
    `None`-returning base stub across all 15 `WillowInventory` classes). `DroppedPickup.Pickupable_IsEnabled` returns
    `true` unconditionally; `WillowPickup` returns `bPickupable`.
 2. **`pickup_targeting.rs`:** `WillowGlobals.GetGlobalsDefinition` loads `DefaultGlobalsDefinitionName`, caches it in
@@ -51,6 +51,5 @@ Record the own-words native behaviour and `ParityMode::Off` implementation contr
 
 - **UNVERIFIED in the running game:** all rules come from read-only Ghidra analysis of `Borderlands2.exe` under
   `tools/ue_lock.ps1` plus full class/interface/enum/script inspection across all nine cooked code packages.
-- Checked against `origin/docs/native-inventory-equip-and-anim-tree` (PR `#864`): zero overlap.
 - Docs-only lane: no runtime code edited and no Rust or C++ test suites run; verified with
   `python tools/decisions_index.py --check`, `python -I -S tools/leak_gate.py`, and `git diff --check`.
