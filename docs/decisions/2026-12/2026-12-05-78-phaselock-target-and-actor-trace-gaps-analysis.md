@@ -49,10 +49,10 @@ across `crates/ow-combat/src/phaselock_target.rs` (**10 of 10**) and
      no-op, supported flag bits, and `HitInfo` miss fill (or `NotPorted` for unported `DefaultPhysMaterial`, active
      bullet listeners, or unported trace-flag collision layers).
    - **T6 level hit (`actor_trace.rs:334`):** BSP hit sets the hit actor to `WorldInfo` and shortens the actor trace by
-     `scale = min(1.0, ((dist + 5.0) * t_bsp) / (dist + 0.0001))` (shared with PR `#946`). Return `WorldInfo` when all
+     `scale = min(1.0, ((dist + 5.0) * t_bsp) / (dist + 0.0001))`. Return `WorldInfo` when all
      actors on the shortened segment are clear; missing `WorldInfo` or competing actor geometry -> `NotPorted`.
    - **T7 terrain & source filters (`actor_trace.rs:424`):** implement `Engine.Terrain.ShouldTrace` bit `8192` and
-     `Volume.bPawnsOnly` source-is-`Pawn` (cross-linked with PR `#946`) plus bidirectional `Owner`-chain exclusion
+     `Volume.bPawnsOnly` source-is-`Pawn` plus bidirectional `Owner`-chain exclusion
      (`NATIVE_FLOOR_TRACE_FLAGS.md`); primitive geometry sweep / octree admission / unported subclass overrides ->
      `NotPorted`.
    - **Host boundaries (`actor_trace.rs:138, 294, 333, 383, 416` — 5 sites):** `resident`, `BAD_QUERY`, `LEVEL_SWEEP`,

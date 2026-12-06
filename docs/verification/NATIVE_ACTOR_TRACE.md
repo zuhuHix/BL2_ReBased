@@ -301,7 +301,7 @@ never pushed): ok 4, notyet 9, error 1 of 14. Link 9 still passes 1 of 2 steps.
      read since for level-hit `WorldInfo`, shortening scale, `ExtraTraceFlags`, `HitInfo`, and bullet listeners in
      [NATIVE_PHASELOCK_TARGET_AND_ACTOR_TRACE_GAPS.md](NATIVE_PHASELOCK_TARGET_AND_ACTOR_TRACE_GAPS.md) sections 3.1
      and 3.3 (decision `2026-12-05-78`);
-   - the source virtual for classes other than `WillowAIPawn` *(read since across all 322 `Actor` vtables in
+   - the source virtual for classes other than `WillowAIPawn` *(read since across all 322 `Actor` classes in
      [NATIVE_PHASELOCK_TARGET_AND_ACTOR_TRACE_GAPS.md](NATIVE_PHASELOCK_TARGET_AND_ACTOR_TRACE_GAPS.md) section 3.2,
      decision `2026-12-05-78`)*;
    - the `HitInfo` fill *(read since in
