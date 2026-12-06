@@ -139,13 +139,25 @@ fn tree_of(vm: &Vm, component: ObjRef) -> Result<Option<ObjRef>, VmError> {
     }
 }
 
+/// Checks `Engine.AnimTree` ancestry on `o` without loading. Preserves the write-free refusal when `o`'s class or any
+/// ancestor along its super chain is an undefined stub or a marked engine-native stand-in class
+/// (`ClassTable::is_native`, whose intermediate super classes are unknown), rather than treating unknown ancestry as a
+/// miss.
 fn is_tree(vm: &Vm, o: ObjRef) -> Result<bool, VmError> {
-    let class = vm.space.heap.get(o)?.class;
-    Ok(vm
-        .space
-        .classes
-        .by_path(crate::world::anim_tree_copy::TREE)
-        .is_some_and(|t| vm.space.classes.is_child_of(class, t)))
+    let mut cursor = Some(vm.space.heap.get(o)?.class);
+    while let Some(c) = cursor {
+        let Some(layout) = vm.space.classes.get_layout(c) else {
+            return Err(crate::world::anim_node_lookup::refusal());
+        };
+        if layout.path().as_str().eq_ignore_ascii_case(crate::world::anim_tree_copy::TREE) {
+            return Ok(true);
+        }
+        if !layout.is_defined() || vm.space.classes.is_native(c) {
+            return Err(crate::world::anim_node_lookup::refusal());
+        }
+        cursor = layout.super_class();
+    }
+    Ok(false)
 }
 
 /// Maximum animation nodes visited by `FindAnimNode`'s `GetNodes` walk (cycle-guarded safety cap).
@@ -196,7 +208,7 @@ pub fn find_anim_node(vm: &Vm, component: ObjRef, name: NameId) -> Result<Option
     let fast_owner = if vm.space.prop(root_cls, "SkelComponent").is_some() {
         object_of(&read_checked(vm, root, "SkelComponent")?)
     } else {
-        Some(component)
+        None
     };
     if let Some(skel) = fast_owner {
         let skel = if skel == component { skel } else { readable(vm, skel)? };

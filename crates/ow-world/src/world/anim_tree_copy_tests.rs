@@ -3508,3 +3508,67 @@ fn tree_lookups_refuse_direct_and_inherited_decode_skips_and_check_tree_ancestry
     drop(vm);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Sol r1 Finding 6:
+/// 1. `FindSkelControl` on a component whose `Animations` points at an object of an undefined stub class (unknown
+///    ancestry) preserves the write-free `NotYet` refusal instead of treating unknown ancestry as a miss (`Ok(None)`).
+/// 2. `FindAnimNode` on a component whose `Animations` root does NOT declare `SkelComponent` must NOT substitute the
+///    receiver component or scan an unrelated `component.AnimTickArray`; it falls back to `GetNodes` over `root`.
+#[test]
+fn sol_r1_tree_lookup_unknown_ancestry_refuses_and_missing_skel_component_uses_gather() {
+    // 1. Unknown stub class (marked engine-native stand-in whose intermediate super classes are unknown) on
+    //    `Animations` -> `FindSkelControl` refuses write-free instead of returning `Ok(None)`.
+    let mut x = Fx::new();
+    let comp = x.component();
+    let stub_cls = x
+        .vm
+        .space
+        .classes
+        .define("WillowGame.UnloadedAnimTreeStub", Some(x.object), Vec::new())
+        .unwrap();
+    x.vm.space.classes.mark_native(stub_cls).unwrap();
+    let stub_obj = x
+        .vm
+        .space
+        .alloc_stand_in(stub_cls, "StubRoot", Origin::Resource { package: 0, index: 1 })
+        .unwrap();
+    x.set(comp, "Animations", Value::Object(Some(stub_obj)));
+    let want = x.vm.space.names.intern("Grip");
+    let w0 = x.vm.space.heap.committed_writes();
+    let err = find_skel_control(&x.vm, comp, want).unwrap_err();
+    assert!(matches!(err, VmError::NotYet(_)), "unknown ancestry must refuse write-free, got {err:?}");
+    assert_eq!(x.vm.space.heap.committed_writes(), w0);
+
+    // 2. Root class that declares `NodeName` (and `Children`) but NO `SkelComponent`:
+    //    `component.AnimTickArray` holds an unrelated decoy node named `TargetName`, while `root` itself is named
+    //    `RootOnly`. `FindAnimNode("TargetName")` must NOT scan `component.AnimTickArray` (returns `None`), and
+    //    `FindAnimNode("RootOnly")` finds `root` via the `GetNodes` fallback!
+    let mut x = Fx::new();
+    let comp = x.component();
+    let node_name_decl = decl(&mut x.vm, "NodeName", PropKind::Name);
+    let bare_root_cls = x
+        .vm
+        .space
+        .classes
+        .define("Test.BareAnimNodeNoSkel", Some(x.object), vec![node_name_decl])
+        .unwrap();
+    let bare_root = x.vm.space.alloc(bare_root_cls, "BareRoot", None, Origin::Runtime).unwrap();
+    let root_name = x.vm.space.names.intern("RootOnly");
+    let decoy_name = x.vm.space.names.intern("DecoyInTickArray");
+    x.set(bare_root, "NodeName", Value::Name(root_name));
+    let decoy = x.obj(NODE);
+    x.set(decoy, "NodeName", Value::Name(decoy_name));
+    x.set(comp, "Animations", Value::Object(Some(bare_root)));
+    x.set(comp, "AnimTickArray", Fx::objects(&[decoy]));
+
+    assert_eq!(
+        find_anim_node(&x.vm, comp, decoy_name).unwrap(),
+        None,
+        "undeclared SkelComponent must not substitute receiver or read unrelated AnimTickArray"
+    );
+    assert_eq!(
+        find_anim_node(&x.vm, comp, root_name).unwrap(),
+        Some(bare_root),
+        "undeclared SkelComponent must fall back to GetNodes over root"
+    );
+}

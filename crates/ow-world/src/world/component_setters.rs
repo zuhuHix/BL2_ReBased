@@ -52,22 +52,16 @@ pub struct Slots<'a> {
     pub overrides: &'a [(&'a str, Value)],
 }
 
-/// Returns typed `NotYet::not_read` when declared property `name` on `o` (or any cooked/runtime archetype ancestor)
-/// was skipped or had a nested field skipped during decode (`DefStore::is_skipped_or_inherited`). Read-only.
+/// Returns typed `NotYet::not_read` when declared property `name` on `o` carries an active skipped-decode taint
+/// (`DefStore::is_skipped_or_inherited`, covering direct skips, nested struct/array skips, and inherited un-overridden
+/// archetype/CDO skips while respecting clean overrides). Read-only.
 pub fn check_not_skipped(vm: &Vm, o: ObjRef, name: &str, what: &str, record: &'static str) -> Result<(), VmError> {
     let class = vm.space.heap.get(o)?.class;
     let Some(prop) = vm.space.prop(class, name) else {
         return Ok(());
     };
-    let mut cur = Some(o);
-    for _ in 0..64 {
-        let Some(handle) = cur else {
-            break;
-        };
-        if vm.defs.is_skipped_or_inherited(&vm.space, handle, prop) {
-            return Err(NotYet::not_read(format!("{what}: {name} was skipped during decode"), record).into());
-        }
-        cur = vm.space.heap.get(handle).ok().and_then(|e| e.archetype);
+    if vm.defs.is_skipped_or_inherited(&vm.space, o, prop) {
+        return Err(NotYet::not_read(format!("{what}: {name} was skipped during decode"), record).into());
     }
     Ok(())
 }

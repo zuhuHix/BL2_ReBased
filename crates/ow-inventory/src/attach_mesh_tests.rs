@@ -1158,3 +1158,98 @@ fn attach_component_detaches_nested_skeletal_attachments_and_refuses_decode_skip
     drop(vm);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Sol r1 Finding 4: when `old_owner.Components` directly contains `component`, `Actor.AttachComponent` finishes
+/// detaching there without scanning `AllComponents` or unrelated `SkeletalMeshComponent.Attachments` (so an unrelated
+/// unloaded `SkeletalMeshComponent` on `old_owner` does not block direct reattachment).
+#[test]
+fn sol_r1_direct_reattach_skips_unrelated_unloaded_skeletal_components() {
+    use ow_object::layout::{PropKind, PropertyDecl};
+    use ow_package::testkit::ints;
+    use ow_package::testkit::reflect::toy_array_of;
+
+    let dir = std::env::temp_dir().join(format!(
+        "ow-inventory-direct-reattach-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let pkg = {
+        let mut t = ScriptToy::with_imports(&IMPORTS);
+        let obj = t.class("Object", 0);
+        let ptr = toy_struct(&mut t, obj, "Pointer", None);
+        t.prop("Int", ptr, "Dummy", 0, 0);
+        let actor_c = t.class("Actor", obj);
+        t.prop("Bool", actor_c, "bDeleteMe", 0, 0);
+        toy_array_of(&mut t, actor_c, "Components", "Object", obj);
+        toy_array_of(&mut t, actor_c, "AllComponents", "Object", obj);
+        let comp_c = t.class("SkeletalMeshComponent", obj);
+        t.prop("Object", comp_c, "Owner", 0, actor_c);
+        t.prop("Object", comp_c, "OtherComp", 0, comp_c);
+        t.prop("Struct", comp_c, "Scene", 0, ptr);
+        t.prop("Bool", comp_c, "bAttached", 0, 0);
+        t.prop("Bool", comp_c, "bNeedsReattach", 0, 0);
+        t.prop("Bool", comp_c, "bNeedsUpdateTransform", 0, 0);
+        // Holder export with a reference to an unloaded SkeletalMeshComponent.
+        let mut cold_body = ints(&[0]);
+        cold_body.extend_from_slice(&t.none);
+        let cold_idx = t.p.add_export(comp_c, "ColdUnrelatedSkel", cold_body);
+        let mut holder_body = ints(&[0]);
+        holder_body.extend(t.p.object_tag("OtherComp", cold_idx));
+        holder_body.extend_from_slice(&t.none);
+        t.p.add_export(comp_c, "RefHolder", holder_body);
+        t.build()
+    };
+    let defs = DefStore::from_synthetic(&dir, &[("Engine.upk", pkg.as_slice())], IdentityPolicy::FirstInScanOrder, ParityMode::Off).unwrap();
+    let mut vm = Vm::new(ObjectSpace::new(), defs, Rc::new(AttributeSystem::new_empty()), ParityMode::Off);
+    add_empty_scene(&mut vm).unwrap();
+
+    let actor_cls = vm.find_class("Engine.Actor").unwrap();
+    let skel_cls = vm.find_class("Engine.SkeletalMeshComponent").unwrap();
+    // Create an unloaded handle for `Engine.ColdUnrelatedSkel` by loading `RefHolder` (which references it lazily).
+    let holder = vm.defs.find(&mut vm.space, &ow_core::ObjectPath::parse("Engine.RefHolder").unwrap()).unwrap().unwrap();
+    let owner_p = vm.space.prop(skel_cls, "Owner").unwrap();
+    let other_p = vm.space.prop(skel_cls, "OtherComp").unwrap();
+    let Value::Object(Some(unloaded_skel)) = *vm.space.read(holder, ow_object::ids::PropAddr::scalar(other_p)).unwrap() else {
+        panic!("expected lazy ref to ColdUnrelatedSkel");
+    };
+    assert!(vm.defs.is_unloaded(&vm.space, unloaded_skel));
+
+    // Attach `comp` directly on `old_owner.Components` alongside `unloaded_skel`, and also list `unloaded_skel` in
+    // `AllComponents`. Reattaching `comp` to `new_owner` must succeed without touching `unloaded_skel`!
+    let old_owner = vm.space.alloc(actor_cls, "OldOwner", None, ow_object::heap::Origin::Runtime).unwrap();
+    let new_owner = vm.space.alloc(actor_cls, "NewOwner", None, ow_object::heap::Origin::Runtime).unwrap();
+    let comp = vm.space.alloc(skel_cls, "MovedComp", None, ow_object::heap::Origin::Runtime).unwrap();
+    let p_comps = vm.space.prop(actor_cls, "Components").unwrap();
+    let p_all = vm.space.prop(actor_cls, "AllComponents").unwrap();
+    let p_att = vm.space.prop(skel_cls, "bAttached").unwrap();
+    vm.space.write(old_owner, ow_object::ids::PropAddr::scalar(p_comps), Value::array(vec![Value::Object(Some(comp)), Value::Object(Some(unloaded_skel))])).unwrap();
+    vm.space.write(old_owner, ow_object::ids::PropAddr::scalar(p_all), Value::array(vec![Value::Object(Some(unloaded_skel))])).unwrap();
+    vm.space.write(comp, ow_object::ids::PropAddr::scalar(p_att), Value::Bool(true)).unwrap();
+    vm.space.write(comp, ow_object::ids::PropAddr::scalar(owner_p), Value::Object(Some(old_owner))).unwrap();
+
+    // Ensure the class table has an Attachments property on a subclass so we know the scan path wasn't skipped merely
+    // due to missing properties.
+    let _extra = vm.space.classes.define(
+        "Test.Unused",
+        Some(skel_cls),
+        vec![PropertyDecl::new(vm.space.names.intern("Extra"), PropKind::Int)],
+    ).unwrap();
+
+    let loads_before = vm.defs.load_transitions();
+    attach_component(&mut vm, new_owner, Some(comp)).unwrap();
+    assert_eq!(vm.defs.load_transitions(), loads_before, "direct reattach must not load unrelated skeletal mesh");
+    assert!(vm.defs.is_unloaded(&vm.space, unloaded_skel), "unrelated skeletal mesh stays unloaded");
+    assert_eq!(
+        *vm.space.read(old_owner, ow_object::ids::PropAddr::scalar(p_comps)).unwrap(),
+        Value::array(vec![Value::Object(Some(unloaded_skel))])
+    );
+    assert_eq!(
+        *vm.space.read(new_owner, ow_object::ids::PropAddr::scalar(p_comps)).unwrap(),
+        Value::array(vec![Value::Object(Some(comp))])
+    );
+    assert_eq!(*vm.space.read(comp, ow_object::ids::PropAddr::scalar(owner_p)).unwrap(), Value::Object(Some(new_owner)));
+
+    drop(vm);
+    let _ = std::fs::remove_dir_all(&dir);
+}

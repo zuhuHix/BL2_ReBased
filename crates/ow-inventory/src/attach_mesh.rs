@@ -62,7 +62,8 @@
 use std::rc::Rc;
 
 use ow_core::{NotYet, ParityMode};
-use ow_object::ids::{NameId, ObjRef};
+use ow_object::ids::{NameId, ObjRef, PropAddr, PropId};
+use ow_object::layout::PropKind;
 use ow_object::value::Value;
 use ow_vm::api::{NativeCall, Vm};
 use ow_vm::error::VmError;
@@ -386,23 +387,12 @@ pub fn attach_plan(vm: &Vm, actor: ObjRef, component: Option<ObjRef>) -> Result<
                 )
                 .into());
             }
-            let mut candidate_skels: Vec<ObjRef> = Vec::new();
-            let mut seen_skels = ow_core::DetSet::new();
-            let mut collect_skels = |items: &[Value]| -> Result<(), VmError> {
-                for item in items {
-                    if let Value::Object(Some(cand)) = *item
-                        && cand != component
-                        && is_skel_mesh(cand)?
-                        && seen_skels.insert(cand)
-                    {
-                        candidate_skels.push(cand);
-                    }
-                }
-                Ok(())
-            };
+            let detached_directly;
+            let mut old_list_for_scan: Option<Vec<Value>> = None;
             if old_owner == actor {
-                collect_skels(&list)?;
+                let before = list.len();
                 list.retain(|v| *v != Value::Object(Some(component)));
+                detached_directly = list.len() != before;
             } else {
                 schemas(vm, old_owner, &[("Components", Want::Array)], WHAT)?;
                 check_not_skipped(vm, old_owner, "Components", WHAT, RECORD)?;
@@ -410,77 +400,104 @@ pub fn attach_plan(vm: &Vm, actor: ObjRef, component: Option<ObjRef>) -> Result<
                     Value::Array(a) => a.as_ref().clone(),
                     other => return Err(bad(WHAT, format!("prior Owner.Components holds {}, not an array", other.kind_name()))),
                 };
-                collect_skels(&old_list)?;
+                let before = old_list.len();
                 old_list.retain(|v| *v != Value::Object(Some(component)));
-                plan.push((old_owner, "Components", Value::array(old_list)));
-            }
-            let old_owner_cls = vm.space.heap.get(old_owner)?.class;
-            if vm.space.prop(old_owner_cls, "AllComponents").is_some() {
-                schemas(vm, old_owner, &[("AllComponents", Want::Array)], WHAT)?;
-                check_not_skipped(vm, old_owner, "AllComponents", WHAT, RECORD)?;
-                let all_list = match required(vm, old_owner, "AllComponents", WHAT)? {
-                    Value::Array(a) => a.as_ref().clone(),
-                    other => {
-                        return Err(bad(
-                            WHAT,
-                            format!("prior Owner.AllComponents holds {}, not an array", other.kind_name()),
-                        ));
-                    }
-                };
-                collect_skels(&all_list)?;
+                detached_directly = old_list.len() != before;
+                if detached_directly {
+                    plan.push((old_owner, "Components", Value::array(old_list)));
+                } else {
+                    old_list_for_scan = Some(old_list);
+                }
             }
             // Nested skeletal attachment cleanup (`NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md` §1.2):
-            // remove `component` from any prior owner's `SkeletalMeshComponent.Attachments` and clear
-            // `ParentAnimComponent = None` when `component` is itself a `SkeletalMeshComponent`.
+            // run ONLY when direct detach from `old_owner.Components` did not detach `component` (so `bAttached`
+            // remains set and unrelated unloaded skeletal components never block a direct reattach).
             let mut detached_from_skel = false;
-            for skel in candidate_skels {
-                if is_unloaded_or_short(skel)? {
-                    return Err(NotYet::layer_absent(
-                        "Actor.AttachComponent: prior owner skeletal mesh component is not loaded (a load is a write)",
-                        DEFS_LAYER,
-                        RECORD,
-                    )
-                    .into());
+            if !detached_directly {
+                let mut candidate_skels: Vec<ObjRef> = Vec::new();
+                let mut seen_skels = ow_core::DetSet::new();
+                let mut collect_skels = |items: &[Value]| -> Result<(), VmError> {
+                    for item in items {
+                        if let Value::Object(Some(cand)) = *item
+                            && cand != component
+                            && is_skel_mesh(cand)?
+                            && seen_skels.insert(cand)
+                        {
+                            candidate_skels.push(cand);
+                        }
+                    }
+                    Ok(())
+                };
+                if old_owner == actor {
+                    collect_skels(&list)?;
+                } else if let Some(ref old_list) = old_list_for_scan {
+                    collect_skels(old_list)?;
                 }
-                let skel_cls = vm.space.heap.get(skel)?.class;
-                if vm.space.prop(skel_cls, "Attachments").is_none() {
-                    continue;
-                }
-                schemas(vm, skel, &[("Attachments", Want::Array)], WHAT)?;
-                check_not_skipped(vm, skel, "Attachments", WHAT, RECORD)?;
-                let att_val = required(vm, skel, "Attachments", WHAT)?;
-                let att_elems = att_val
-                    .elements()
-                    .ok_or_else(|| bad(WHAT, format!("Attachments holds {}, not an array", att_val.kind_name())))?;
-                let mut kept = Vec::with_capacity(att_elems.len());
-                let mut found = false;
-                for entry in att_elems {
-                    let s = entry
-                        .as_struct()
-                        .ok_or_else(|| bad(WHAT, format!("Attachments entry holds {}, not a struct", entry.kind_name())))?;
-                    let layout = vm
-                        .space
-                        .classes
-                        .struct_layout(s.ty)
-                        .ok_or_else(|| bad(WHAT, "Attachments entry struct has no layout"))?;
-                    let Some((ci, d)) = vm.space.names.find("Component").and_then(|id| layout.field(id)) else {
-                        return Err(bad(WHAT, "Attachments entry struct declares no Component field"));
+                let old_owner_cls = vm.space.heap.get(old_owner)?.class;
+                if vm.space.prop(old_owner_cls, "AllComponents").is_some() {
+                    schemas(vm, old_owner, &[("AllComponents", Want::Array)], WHAT)?;
+                    check_not_skipped(vm, old_owner, "AllComponents", WHAT, RECORD)?;
+                    let all_list = match required(vm, old_owner, "AllComponents", WHAT)? {
+                        Value::Array(a) => a.as_ref().clone(),
+                        other => {
+                            return Err(bad(
+                                WHAT,
+                                format!("prior Owner.AllComponents holds {}, not an array", other.kind_name()),
+                            ));
+                        }
                     };
-                    if d.array_dim != 1 || !matches!(d.kind, ow_object::layout::PropKind::Object { .. }) {
-                        return Err(bad(
-                            WHAT,
-                            format!("Attachment.Component is declared as {:?}[{}], not an object", d.kind, d.array_dim),
-                        ));
-                    }
-                    match s.fields.get(ci as usize) {
-                        Some(Value::Object(Some(o))) if *o == component => found = true,
-                        Some(Value::Object(_)) | Some(Value::None) => kept.push(entry.clone()),
-                        other => return Err(bad(WHAT, format!("Attachment.Component holds {other:?}, not an object"))),
-                    }
+                    collect_skels(&all_list)?;
                 }
-                if found {
-                    detached_from_skel = true;
-                    plan.push((skel, "Attachments", Value::array(kept)));
+                for skel in candidate_skels {
+                    if is_unloaded_or_short(skel)? {
+                        return Err(NotYet::layer_absent(
+                            "Actor.AttachComponent: prior owner skeletal mesh component is not loaded (a load is a write)",
+                            DEFS_LAYER,
+                            RECORD,
+                        )
+                        .into());
+                    }
+                    let skel_cls = vm.space.heap.get(skel)?.class;
+                    if vm.space.prop(skel_cls, "Attachments").is_none() {
+                        continue;
+                    }
+                    schemas(vm, skel, &[("Attachments", Want::Array)], WHAT)?;
+                    check_not_skipped(vm, skel, "Attachments", WHAT, RECORD)?;
+                    let att_val = required(vm, skel, "Attachments", WHAT)?;
+                    let att_elems = att_val
+                        .elements()
+                        .ok_or_else(|| bad(WHAT, format!("Attachments holds {}, not an array", att_val.kind_name())))?;
+                    let mut kept = Vec::with_capacity(att_elems.len());
+                    let mut found = false;
+                    for entry in att_elems {
+                        let s = entry
+                            .as_struct()
+                            .ok_or_else(|| bad(WHAT, format!("Attachments entry holds {}, not a struct", entry.kind_name())))?;
+                        let layout = vm
+                            .space
+                            .classes
+                            .struct_layout(s.ty)
+                            .ok_or_else(|| bad(WHAT, "Attachments entry struct has no layout"))?;
+                        let Some((ci, d)) = vm.space.names.find("Component").and_then(|id| layout.field(id)) else {
+                            return Err(bad(WHAT, "Attachments entry struct declares no Component field"));
+                        };
+                        if d.array_dim != 1 || !matches!(d.kind, ow_object::layout::PropKind::Object { .. }) {
+                            return Err(bad(
+                                WHAT,
+                                format!("Attachment.Component is declared as {:?}[{}], not an object", d.kind, d.array_dim),
+                            ));
+                        }
+                        match s.fields.get(ci as usize) {
+                            Some(Value::Object(Some(o))) if *o == component => found = true,
+                            Some(Value::Object(_)) | Some(Value::None) => kept.push(entry.clone()),
+                            other => return Err(bad(WHAT, format!("Attachment.Component holds {other:?}, not an object"))),
+                        }
+                    }
+                    if found {
+                        detached_from_skel = true;
+                        plan.push((skel, "Attachments", Value::array(kept)));
+                        break;
+                    }
                 }
             }
             if detached_from_skel && is_skel_mesh(component)? {
@@ -529,6 +546,154 @@ pub fn attach_plan(vm: &Vm, actor: ObjRef, component: Option<ObjRef>) -> Result<
             .map_err(|e| bad(WHAT, format!("{name} cannot take the attach's value: {e}")))?;
     }
     Ok(Some(plan))
+}
+
+/// Layer name for scene-attached `Actor.DetachComponent` refusal.
+pub const SCENE_DETACH_LAYER: &str = "a render/scene manager layer (attached component detach)";
+/// Refusal text when `Actor.DetachComponent` encounters an attached or non-zero-`Scene` component.
+pub const ACTOR_DETACH_ATTACHED: &str = "Actor.DetachComponent: attached or scene-bound component detach";
+
+/// Preflighted write plan for `Actor.DetachComponent` (shared by `WillowPickup.SpawnPickupParticles` null-template
+/// removal and `ow-combat`'s `Actor.DetachComponent` / `WillowPickup.DestroyPickupParticles`).
+#[derive(Debug, Clone)]
+pub struct PreparedActorDetach {
+    pub p_components: PropId,
+    pub filtered: Value,
+    pub comp: ObjRef,
+    pub p_owner: PropId,
+    pub p_scene: PropId,
+    pub zero_scene: Value,
+}
+
+/// Preflights `Actor.DetachComponent(ex)` write-free and load-free:
+/// - `ex == None` or `ex` absent from `actor.Components` -> `Ok(None)` (exact no-op; unrelated owners untouched);
+/// - `ex` present in `actor.Components` -> verifies residency, `Engine.ActorComponent` ancestry (when defined),
+///   non-skipped `bAttached`/`Owner`/`Scene`, refuses `LayerAbsent(SCENE_DETACH_LAYER)` when `bAttached || !is_zero(Scene)`,
+///   and validates all three writes (`actor.Components`, `ex.Owner`, `ex.Scene`).
+pub fn preflight_actor_detach(
+    vm: &Vm,
+    actor: ObjRef,
+    ex: Option<ObjRef>,
+    what: &str,
+    record: &'static str,
+) -> Result<Option<PreparedActorDetach>, VmError> {
+    if vm.defs.is_unloaded(&vm.space, actor) || vm.defs.is_failed(&vm.space, actor) {
+        return Err(NotYet::layer_absent(format!("{what}: unloaded handle"), DEFS_LAYER, record).into());
+    }
+    let actor_cls = vm.space.heap.get(actor)?.class;
+    if let Some(actor_base) = vm.space.classes.by_path("Engine.Actor")
+        && !vm.space.classes.is_child_of(actor_cls, actor_base)
+    {
+        return Err(bad(what, "receiver is not an Engine.Actor"));
+    }
+    let Some(ex) = ex else {
+        return Ok(None);
+    };
+    let p_components = vm
+        .space
+        .prop(actor_cls, "Components")
+        .ok_or_else(|| bad(what, format!("{} declares no Components", ow_attr::eval::class_path(&vm.space, actor))))?;
+    let decl = vm
+        .space
+        .classes
+        .decl(p_components)
+        .ok_or_else(|| bad(what, "Components has no declaration"))?;
+    if decl.array_dim != 1 {
+        return Err(bad(what, format!("Components is a static array of {}, not a scalar", decl.array_dim)));
+    }
+    let PropKind::Array(elem_kind) = &decl.kind else {
+        return Err(bad(what, format!("Components is declared as {:?}, not an array", decl.kind)));
+    };
+    if !matches!(**elem_kind, PropKind::Object { .. }) {
+        return Err(bad(what, format!("Components element is {:?}, not an object", elem_kind)));
+    }
+    check_not_skipped(vm, actor, "Components", what, record)?;
+    let val = vm.space.read(actor, PropAddr::scalar(p_components))?;
+    let elems = val
+        .elements()
+        .ok_or_else(|| bad(what, format!("Components holds {}, not an array", val.kind_name())))?;
+    let mut found = false;
+    let mut kept = Vec::with_capacity(elems.len());
+    for e in elems {
+        match e {
+            Value::Object(Some(o)) if *o == ex => found = true,
+            Value::Object(_) | Value::None => kept.push(e.clone()),
+            other => return Err(bad(what, format!("Components entry holds {}, not an object", other.kind_name()))),
+        }
+    }
+    if !found {
+        return Ok(None);
+    }
+    if vm.defs.is_unloaded(&vm.space, ex) || vm.defs.is_failed(&vm.space, ex) {
+        return Err(NotYet::layer_absent(format!("{what}: unloaded handle"), DEFS_LAYER, record).into());
+    }
+    let ex_cls = vm.space.heap.get(ex)?.class;
+    if let Some(comp_base) = vm.space.classes.by_path("Engine.ActorComponent")
+        && !vm.space.classes.is_child_of(ex_cls, comp_base)
+    {
+        return Err(bad(what, "ExComponent is not an Engine.ActorComponent"));
+    }
+    let scalar = |name: &str| -> Result<(PropId, PropKind), VmError> {
+        let p = vm
+            .space
+            .prop(ex_cls, name)
+            .ok_or_else(|| bad(what, format!("{} declares no {name}", ow_attr::eval::class_path(&vm.space, ex))))?;
+        let d = vm
+            .space
+            .classes
+            .decl(p)
+            .ok_or_else(|| bad(what, format!("{name} has no declaration")))?;
+        if d.array_dim != 1 {
+            return Err(bad(what, format!("{name} is a static array of {}, not a scalar", d.array_dim)));
+        }
+        Ok((p, d.kind.clone()))
+    };
+    let (p_attached, attached_kind) = scalar("bAttached")?;
+    if !matches!(attached_kind, PropKind::Bool) {
+        return Err(bad(what, format!("bAttached is declared as {attached_kind:?}, not a bool")));
+    }
+    check_not_skipped(vm, ex, "bAttached", what, record)?;
+    let attached = match vm.space.read(ex, PropAddr::scalar(p_attached))? {
+        Value::Bool(b) => *b,
+        other => return Err(bad(what, format!("bAttached holds {}, not a bool", other.kind_name()))),
+    };
+    let (p_owner, owner_kind) = scalar("Owner")?;
+    if !matches!(owner_kind, PropKind::Object { .. }) {
+        return Err(bad(what, format!("Owner is declared as {owner_kind:?}, not an object")));
+    }
+    check_not_skipped(vm, ex, "Owner", what, record)?;
+    let (p_scene, scene_kind) = scalar("Scene")?;
+    if !matches!(scene_kind, PropKind::Struct(_)) {
+        return Err(bad(what, format!("Scene is declared as {scene_kind:?}, not a struct")));
+    }
+    check_not_skipped(vm, ex, "Scene", what, record)?;
+    let scene_val = vm.space.read(ex, PropAddr::scalar(p_scene))?;
+    if attached || !is_zero(scene_val, what)? {
+        return Err(NotYet::layer_absent(ACTOR_DETACH_ATTACHED, SCENE_DETACH_LAYER, record).into());
+    }
+    let filtered = Value::array(kept);
+    let zero_scene = vm.space.classes.zero_value(&scene_kind);
+    vm.space
+        .heap
+        .check_write_in(&vm.space.classes, actor, PropAddr::scalar(p_components), &[], &filtered)
+        .map_err(|e| bad(what, format!("write check failed: {e}")))?;
+    vm.space
+        .heap
+        .check_write_in(&vm.space.classes, ex, PropAddr::scalar(p_owner), &[], &Value::Object(None))
+        .map_err(|e| bad(what, format!("write check failed: {e}")))?;
+    vm.space
+        .heap
+        .check_write_in(&vm.space.classes, ex, PropAddr::scalar(p_scene), &[], &zero_scene)
+        .map_err(|e| bad(what, format!("write check failed: {e}")))?;
+    Ok(Some(PreparedActorDetach { p_components, filtered, comp: ex, p_owner, p_scene, zero_scene }))
+}
+
+/// Commits a [`PreparedActorDetach`] plan in order (`actor.Components`, `comp.Owner`, `comp.Scene`).
+pub fn commit_actor_detach(vm: &mut Vm, actor: ObjRef, plan: PreparedActorDetach) -> Result<(), VmError> {
+    vm.space.write(actor, PropAddr::scalar(plan.p_components), plan.filtered)?;
+    vm.space.write(plan.comp, PropAddr::scalar(plan.p_owner), Value::Object(None))?;
+    vm.space.write(plan.comp, PropAddr::scalar(plan.p_scene), plan.zero_scene)?;
+    Ok(())
 }
 
 /// `AttachComponent(NewComponent)` on `actor` in Off: [`attach_plan`], then its writes in order. An error after the

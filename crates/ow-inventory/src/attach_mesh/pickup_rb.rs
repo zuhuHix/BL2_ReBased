@@ -231,6 +231,24 @@ struct WithComponent {
     asset: Option<ObjRef>,
 }
 
+/// Explicit Off-only opt-in service scoping decision `2026-12-04-32` R3's at-rest `InitializeRBPhysics` no-op
+/// strictly to L5 pickup spawn (separate from Link 6's [`crate::pickup_take::AtRestBodyPose`] used by
+/// `GetSaveRotation` in `equip_run::pickup_world`).
+#[derive(Debug, Default)]
+pub struct L5PickupAtRestRbNoOp;
+
+/// Enables decision `2026-12-04-32` R3's L5-only `InitializeRBPhysics` at-rest no-op in `ParityMode::Off`.
+/// Refuses in `ParityMode::Reference` or if already enabled.
+pub fn enable_l5_pickup_at_rest_rb_no_op(vm: &mut Vm) -> Result<(), VmError> {
+    if vm.parity != ow_core::ParityMode::Off {
+        return Err(VmError::Registration {
+            key: "L5PickupAtRestRbNoOp".to_string(),
+            reason: "the L5 pickup at-rest RB no-op is an Off harness setting; Reference binds nothing",
+        });
+    }
+    vm.add_service(L5PickupAtRestRbNoOp).map(|_| ())
+}
+
 /// The refusal checks with C, in the note's order (section 3, step 4), each field checked only on the branch that
 /// uses it (review r1 of #587, item 3).
 fn component_checks(vm: &mut Vm, pickup: ObjRef, c: ObjRef) -> Result<WithComponent, VmError> {
@@ -265,12 +283,13 @@ fn component_checks(vm: &mut Vm, pickup: ObjRef, c: ObjRef) -> Result<WithCompon
     // R3): when `CollisionComponent` is a `SkeletalMeshComponent` and `Inventory` -> `InventoryDefinition` ->
     // `PhysicsAsset` is set, take the skeletal asset branch. Otherwise refuse `LayerAbsent(PHYSICS_LAYER)` by default,
     // and allow the logged `InitializeRBPhysics` at-rest no-op (`AT_REST_NO_ASSET`) strictly within decision
-    // `2026-12-04-32` R3's approved scope: `WillowItem` pickups when `#574`'s explicit `AtRestBodyPose` Off setting is
-    // enabled.
+    // `2026-12-04-32` R3's approved L5 scope (`WillowItem` pickups when [`L5PickupAtRestRbNoOp`] is enabled — never
+    // activated merely by Link 6's `AtRestBodyPose`).
     check_not_skipped(vm, pickup, "Inventory", WHAT, RECORD_RB)?;
     let inventory = object_of(&required(vm, pickup, "Inventory", WHAT)?, WHAT)?;
     let asset = if is_a(vm, c, "Engine.SkeletalMeshComponent")? {
         if let Some(inventory) = inventory {
+            check_not_skipped(vm, inventory, "DefinitionData", WHAT, RECORD_RB)?;
             if let Some(definition) = crate::definition::inventory_definition_of(vm, inventory)? {
                 if unloaded(vm, definition)? {
                     return Err(NotYet::layer_absent(UNLOADED_DEFINITION, DEFS_LAYER, RECORD_RB).into());
@@ -288,7 +307,7 @@ fn component_checks(vm: &mut Vm, pickup: ObjRef, c: ObjRef) -> Result<WithCompon
         None
     };
     if asset.is_none() {
-        let r3_allowed = vm.service::<crate::pickup_take::AtRestBodyPose>().is_some()
+        let r3_allowed = vm.service::<L5PickupAtRestRbNoOp>().is_some()
             && inventory.is_some_and(|inv| is_a(vm, inv, "WillowGame.WillowItem").unwrap_or(false));
         if !r3_allowed {
             return Err(NotYet::layer_absent(NO_ASSET, PHYSICS_LAYER, RECORD_RB).into());

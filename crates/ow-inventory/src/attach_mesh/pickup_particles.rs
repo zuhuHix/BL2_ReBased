@@ -238,10 +238,11 @@ const ANEMONE_PACKAGE: &str = "GD_AnemonePackageDef";
 const ANEMONE_ITEM_SET: &str = "GD_AnemonePackageDef.ItemSetDef_Anemone";
 
 enum Plan {
-    /// `PickupParticles == None` (`DestroyPickupParticles`): detach `PickupParticleComponent` (if set) and clear it.
+    /// `PickupParticles == None` (`DestroyPickupParticles`): detach `PickupParticleComponent` through the shared
+    /// `Actor.DetachComponent` planner (`preflight_actor_detach`) and clear it.
     Remove {
-        writes: Vec<(ObjRef, &'static str, Value)>,
-        forget: Option<ObjRef>,
+        detach: Option<super::PreparedActorDetach>,
+        clear_comp: bool,
     },
     Spawn {
         /// The component the plan reads: a held one, or the default object a new one stands for.
@@ -270,59 +271,15 @@ fn preflight(vm: &mut Vm, pickup: ObjRef) -> Result<Plan, VmError> {
     check_not_skipped(vm, pickup, "PickupParticleComponent", WHAT, RECORD_PARTICLES)?;
     let Some(mut template) = object_of(&required(vm, pickup, "PickupParticles", WHAT)?, WHAT)? else {
         let Some(comp) = object_of(&required(vm, pickup, "PickupParticleComponent", WHAT)?, WHAT)? else {
-            return Ok(Plan::Remove { writes: Vec::new(), forget: None });
+            return Ok(Plan::Remove { detach: None, clear_comp: false });
         };
-        if unloaded(vm, comp)? || vm.defs.is_failed(&vm.space, comp) {
-            return Err(NotYet::layer_absent(
-                "WillowPickup.DestroyPickupParticles: PickupParticleComponent is not loaded (a load is a write)",
-                DEFS_LAYER,
-                RECORD_PARTICLES,
-            )
-            .into());
+        let detach = super::preflight_actor_detach(vm, pickup, Some(comp), WHAT, RECORD_PARTICLES)?;
+        super::fits(vm, pickup, "PickupParticleComponent", &Value::Object(None), WHAT)?;
+        if detach.is_some() {
+            // `apply` forgets `comp` from `SceneLayer` after detaching; verify the service is not borrowed first.
+            ow_world::actors::record_ready(vm)?;
         }
-        // `apply` forgets `comp` from `SceneLayer` after writing; check the service is not borrowed first.
-        ow_world::actors::record_ready(vm)?;
-        schemas(vm, comp, &[("bAttached", Want::Bool), ("Owner", Want::Object)], WHAT)?;
-        check_not_skipped(vm, pickup, "Components", WHAT, RECORD_PARTICLES)?;
-        let mut comps = match required(vm, pickup, "Components", WHAT)? {
-            Value::Array(a) => a.as_ref().clone(),
-            other => return Err(bad(WHAT, format!("Components holds {}, not an array", other.kind_name()))),
-        };
-        comps.retain(|v| *v != Value::Object(Some(comp)));
-        let mut writes = vec![(pickup, "Components", Value::array(comps))];
-        // If `comp.Owner` points at another actor (`other != pickup`), remove `comp` from `other.Components` as well
-        // so `comp` is never left dangling after `comp.Owner` is cleared.
-        check_not_skipped(vm, comp, "Owner", WHAT, RECORD_PARTICLES)?;
-        if let Some(other) = object_of(&required(vm, comp, "Owner", WHAT)?, WHAT)?
-            && other != pickup
-        {
-            if unloaded(vm, other)? || vm.defs.is_failed(&vm.space, other) {
-                return Err(NotYet::layer_absent(
-                    "WillowPickup.DestroyPickupParticles: PickupParticleComponent.Owner is not loaded (a load is a write)",
-                    DEFS_LAYER,
-                    RECORD_PARTICLES,
-                )
-                .into());
-            }
-            schemas(vm, other, &[("Components", Want::Array)], WHAT)?;
-            check_not_skipped(vm, other, "Components", WHAT, RECORD_PARTICLES)?;
-            let mut other_comps = match required(vm, other, "Components", WHAT)? {
-                Value::Array(a) => a.as_ref().clone(),
-                other_val => return Err(bad(WHAT, format!("Owner.Components holds {}, not an array", other_val.kind_name()))),
-            };
-            other_comps.retain(|v| *v != Value::Object(Some(comp)));
-            writes.push((other, "Components", Value::array(other_comps)));
-        }
-        writes.extend([
-            (comp, "bAttached", Value::Bool(false)),
-            (comp, "Owner", Value::Object(None)),
-            (pickup, "PickupParticleComponent", Value::Object(None)),
-        ]);
-        for (o, name, v) in &writes {
-            super::fits(vm, *o, name, v, WHAT)?;
-            required(vm, *o, name, WHAT)?;
-        }
-        return Ok(Plan::Remove { writes, forget: Some(comp) });
+        return Ok(Plan::Remove { detach, clear_comp: true });
     };
     // 3. Step 2, the component C and its inputs.
     let mut early: Vec<(ObjRef, &'static str, Value)> = Vec::new();
@@ -515,17 +472,19 @@ fn preflight(vm: &mut Vm, pickup: ObjRef) -> Result<Plan, VmError> {
 /// The write phase: the plan applied in order (module documentation).
 fn apply(vm: &mut Vm, pickup: ObjRef, plan: Plan) -> Result<(), VmError> {
     let (component, new, before, parameter, after, attached) = match plan {
-        Plan::Remove { writes, forget } => {
-            for (o, name, v) in writes {
-                write(vm, o, name, v, WHAT)?;
+        Plan::Remove { detach, clear_comp } => {
+            if let Some(plan) = detach {
+                let comp = plan.comp;
+                super::commit_actor_detach(vm, pickup, plan)?;
+                if let Some(layer) = vm.service::<ow_world::actors::SceneLayer>() {
+                    layer
+                        .try_borrow_mut()
+                        .map_err(|_| VmError::ServiceBorrowed("SceneLayer"))?
+                        .forget(comp);
+                }
             }
-            if let Some(comp) = forget
-                && let Some(layer) = vm.service::<ow_world::actors::SceneLayer>()
-            {
-                layer
-                    .try_borrow_mut()
-                    .map_err(|_| VmError::ServiceBorrowed("SceneLayer"))?
-                    .forget(comp);
+            if clear_comp {
+                write(vm, pickup, "PickupParticleComponent", Value::Object(None), WHAT)?;
             }
             return Ok(());
         }

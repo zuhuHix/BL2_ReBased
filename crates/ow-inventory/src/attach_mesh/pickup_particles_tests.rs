@@ -1193,44 +1193,28 @@ fn activate_system_with_none_template_runs_without_template_reads() {
     assert_eq!(x.get(c, "AccumTickTime"), Value::Float(0.0));
     assert_eq!(x.get(c, "LastRenderTime"), Value::Float(0.0));
 
-    // 2. force_lowest = true with Template == None refuses LOD_CHANGE write-free when LODLevel != 0,
-    //    and succeeds cleanly (writing bOverrideLODMethod + LODMethod = 1) when LODLevel == 0.
+    // 2. force_lowest = true with Template == None applies LOD level 0 cleanly (even when LODLevel starts non-zero),
+    //    writing bOverrideLODMethod = true, LODMethod = 1, and LODLevel = 0 (`NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md` §3.4).
     let lowest = ParticleEngineFlags { force_lowest: true, ..ParticleEngineFlags::SLICE };
     let mut x = slice_with(Opts { flags: Some(lowest), ..OPTS });
     let c = x.held();
     x.set(c, "Template", Value::Object(None));
     x.set(c, "LODLevel", Value::Int(3));
-    let w0 = x.vm.space.heap.committed_writes();
-    match run_activate_system(&mut x.vm, c, false) {
-        Err(VmError::NotYet(n)) => assert_eq!((n.missing, &*n.what), (Missing::NotPorted, LOD_CHANGE)),
-        other => panic!("expected LOD_CHANGE, got {other:?}"),
-    }
-    assert_eq!(x.vm.space.heap.committed_writes(), w0, "force_lowest LOD change refusal is write-free");
-    assert_eq!(x.get(c, "LODLevel"), Value::Int(3));
-    x.set(c, "LODLevel", Value::Int(0));
     run_activate_system(&mut x.vm, c, false).unwrap();
     assert_eq!(x.get(c, "bOverrideLODMethod"), Value::Bool(true));
     assert_eq!(x.get(c, "LODMethod"), Value::Byte(1));
-    assert_eq!(x.get(c, "LODLevel"), Value::Int(0));
+    assert_eq!(x.get(c, "LODLevel"), Value::Int(0), "force_lowest with Template == None applies LOD 0");
 
     // 3. Automatic LOD (`bOverrideLODMethod = true`, `LODMethod = 0`, `game_thread_lod = true`) with Template == None
-    //    refuses LOD_CHANGE write-free when LODLevel != 0, and no-ops on LOD when LODLevel == 0.
+    //    applies LOD level 0 cleanly (without reading a player view or refusing LOD_CHANGE).
     let mut x = slice();
     let c = x.held();
     x.set(c, "Template", Value::Object(None));
     x.set(c, "bOverrideLODMethod", Value::Bool(true));
     x.set(c, "LODMethod", Value::Byte(0));
     x.set(c, "LODLevel", Value::Int(2));
-    let w0 = x.vm.space.heap.committed_writes();
-    match run_activate_system(&mut x.vm, c, false) {
-        Err(VmError::NotYet(n)) => assert_eq!((n.missing, &*n.what), (Missing::NotPorted, LOD_CHANGE)),
-        other => panic!("expected LOD_CHANGE, got {other:?}"),
-    }
-    assert_eq!(x.vm.space.heap.committed_writes(), w0, "automatic LOD change refusal is write-free");
-    assert_eq!(x.get(c, "LODLevel"), Value::Int(2));
-    x.set(c, "LODLevel", Value::Int(0));
     run_activate_system(&mut x.vm, c, false).unwrap();
-    assert_eq!(x.get(c, "LODLevel"), Value::Int(0));
+    assert_eq!(x.get(c, "LODLevel"), Value::Int(0), "automatic LOD with Template == None applies LOD 0");
 
     // 4. WarmupTime != 0.0 refuses write-free with LayerAbsent(PARTICLE_LAYER).
     let mut x = slice();
@@ -1342,26 +1326,80 @@ fn rainbow_rarity_uses_anemone_override_or_refuses_unloaded_dlc() {
     assert_eq!(x.get(c, "Template"), Value::Object(Some(x.template)), "falls back when override is None");
 }
 
-/// Pre-Sol fixes on `DestroyPickupParticles` (`Plan::Remove`):
-/// 1. Borrowed `SceneLayer` refuses write-free (`ServiceBorrowed("SceneLayer")`, 0 heap writes);
-/// 2. When `PickupParticleComponent.Owner` is another actor (`other != pickup`), removes `comp` from BOTH
-///    `pickup.Components` and `other.Components` so `comp` is never left dangling.
+/// Sol r1 Finding 3: `SpawnPickupParticles` with `PickupParticles == None` uses the shared `Actor.DetachComponent`
+/// contract (`preflight_actor_detach`):
+/// 1. When `comp` is NOT in `pickup.Components` (even if owned by another actor `other`), `other.Components`,
+///    `comp.Owner`, and `comp.bAttached` stay untouched and only `pickup.PickupParticleComponent` clears to `None`.
+/// 2. When `comp` IS in `pickup.Components` and `bAttached == true` OR `Scene != 0`, refuses write-free with
+///    `LayerAbsent(ACTOR_DETACH_ATTACHED, SCENE_DETACH_LAYER)`.
+/// 3. When `comp` IS in `pickup.Components` and `!bAttached && is_zero(Scene)`, checks borrowed `SceneLayer`
+///    write-free before detaching `comp` from `pickup.Components`, clearing `Owner`/`Scene`/`PickupParticleComponent`,
+///    and forgetting `comp` from `SceneLayer`.
 #[test]
 fn destroy_pickup_particles_checks_scene_borrow_and_detaches_other_owner() {
+    // 1. Absent from `pickup.Components`: unrelated `other` owner is left completely untouched.
     let mut x = slice();
     let comp = x.held();
     let other = make(&mut x.vm, "WillowGame.WillowPickup");
     let sibling = make(&mut x.vm, COMPONENT_CLASS);
     x.set(x.pickup, "PickupParticles", Value::Object(None));
     x.set(x.pickup, "PickupParticleComponent", Value::Object(Some(comp)));
-    x.set(x.pickup, "Components", Value::array(vec![Value::Object(Some(comp))]));
+    x.set(x.pickup, "Components", Value::array(Vec::new()));
     x.set(other, "Components", Value::array(vec![Value::Object(Some(comp)), Value::Object(Some(sibling))]));
     x.set(comp, "bAttached", Value::Bool(true));
     x.set(comp, "Owner", Value::Object(Some(other)));
-    ow_world::actors::publish_attach(&mut x.vm, comp, other).unwrap();
+    x.call().unwrap();
+    assert_eq!(x.get(x.pickup, "PickupParticleComponent"), Value::Object(None));
+    assert_eq!(
+        x.get(other, "Components"),
+        Value::array(vec![Value::Object(Some(comp)), Value::Object(Some(sibling))]),
+        "absent component must leave unrelated owner untouched"
+    );
+    assert_eq!(x.get(comp, "Owner"), Value::Object(Some(other)));
+    assert_eq!(x.get(comp, "bAttached"), Value::Bool(true));
 
-    // 1. Borrowed SceneLayer fails in preflight with zero heap writes (call `spawn_pickup_particles` directly so
-    //    `preflight`'s `record_ready` runs rather than `Vm::call`'s entry check).
+    // 2. Present in `pickup.Components` with `bAttached == true` OR non-zero `Scene` -> refuses write-free!
+    for case in ["attached", "nonzero_scene"] {
+        let mut x = slice();
+        let comp = x.held();
+        x.set(x.pickup, "PickupParticles", Value::Object(None));
+        x.set(x.pickup, "PickupParticleComponent", Value::Object(Some(comp)));
+        x.set(x.pickup, "Components", Value::array(vec![Value::Object(Some(comp))]));
+        x.set(comp, "Owner", Value::Object(Some(x.pickup)));
+        if case == "attached" {
+            x.set(comp, "bAttached", Value::Bool(true));
+        } else {
+            let mut scene = x.get(comp, "Scene");
+            if let Some(sv) = scene.struct_mut() {
+                sv.fields[0] = Value::Int(7);
+            }
+            x.set(comp, "Scene", scene);
+        }
+        let w0 = x.vm.space.heap.committed_writes();
+        match x.call() {
+            Err(VmError::NotYet(n)) => assert_eq!(
+                (n.missing, &*n.what),
+                (Missing::LayerAbsent(super::super::SCENE_DETACH_LAYER), super::super::ACTOR_DETACH_ATTACHED),
+                "{case}: {n:?}"
+            ),
+            other => panic!("{case}: expected SCENE_DETACH_LAYER refusal, got {other:?}"),
+        }
+        assert_eq!(x.vm.space.heap.committed_writes(), w0, "{case}: refusal must be write-free");
+        assert_eq!(x.get(x.pickup, "PickupParticleComponent"), Value::Object(Some(comp)));
+        assert_eq!(x.get(x.pickup, "Components"), Value::array(vec![Value::Object(Some(comp))]));
+    }
+
+    // 3. Present in `pickup.Components` with `!bAttached && is_zero(Scene)`: borrowed SceneLayer fails write-free,
+    //    then once unborrowed detaches from `pickup.Components`, clears `Owner`/`PickupParticleComponent`, and forgets.
+    let mut x = slice();
+    let comp = x.held();
+    x.set(x.pickup, "PickupParticles", Value::Object(None));
+    x.set(x.pickup, "PickupParticleComponent", Value::Object(Some(comp)));
+    x.set(x.pickup, "Components", Value::array(vec![Value::Object(Some(comp))]));
+    x.set(comp, "bAttached", Value::Bool(false));
+    x.set(comp, "Owner", Value::Object(Some(x.pickup)));
+    ow_world::actors::publish_attach(&mut x.vm, comp, x.pickup).unwrap();
+
     let w0 = x.vm.space.heap.committed_writes();
     {
         let layer = x.vm.service::<ow_world::actors::SceneLayer>().unwrap();
@@ -1371,14 +1409,10 @@ fn destroy_pickup_particles_checks_scene_borrow_and_detaches_other_owner() {
     }
     assert_eq!(x.vm.space.heap.committed_writes(), w0, "borrowed SceneLayer must write nothing");
     assert_eq!(x.get(x.pickup, "PickupParticleComponent"), Value::Object(Some(comp)));
-    assert_eq!(x.get(comp, "bAttached"), Value::Bool(true));
 
-    // 2. Once unborrowed, removes `comp` from both `pickup.Components` and `other.Components` and forgets it.
     x.call().unwrap();
     assert_eq!(x.get(x.pickup, "PickupParticleComponent"), Value::Object(None));
     assert_eq!(x.get(x.pickup, "Components"), Value::array(Vec::new()));
-    assert_eq!(x.get(other, "Components"), Value::array(vec![Value::Object(Some(sibling))]));
-    assert_eq!(x.get(comp, "bAttached"), Value::Bool(false));
     assert_eq!(x.get(comp, "Owner"), Value::Object(None));
     assert_eq!(x.vm.service::<ow_world::actors::SceneLayer>().unwrap().borrow().recorded_owner(comp), None);
 }

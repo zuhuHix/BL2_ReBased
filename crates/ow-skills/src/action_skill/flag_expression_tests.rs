@@ -1143,3 +1143,68 @@ fn cold_receivers_and_definitions_are_not_preflighted() {
     }
     assert!(!x.vm.defs.is_unloaded(&x.vm.space, held), "the definition was reached and loaded, not preflighted");
 }
+
+/// Sol r1 Findings 1 & 2:
+/// 1. Direct `FlagExpressionEvaluator.Evaluate` rejects both self-cycles (`FlagA -> DefA -> FlagA`) and two-node
+///    cycles (`FlagA -> DefA -> FlagB -> DefB -> FlagA`) with typed `VmError::Script` instead of overflowing the Rust
+///    stack.
+/// 2. Under `RequireResidentEvaluators` (active during `GetParticleEffect`), a mid-chain cold `FlagDefinition` refuses
+///    load-free with `LayerAbsent(DEFS_LAYER)` instead of lazily loading it.
+#[test]
+fn sol_r1_direct_flag_cycles_and_resident_dispatch_guard() {
+    // 1a. Self-cycle (`FlagA -> DefA -> FlagA`).
+    {
+        let mut x = fx();
+        let pawn = x.obj("Engine.Pawn", "Pawn");
+        let def_a = x.obj("GearboxFramework.FlagDefinition", "DefA");
+        let flag_a = x.evaluator(&[(0, Some(def_a))], 0);
+        x.set(def_a, "EvaluationExpression", Value::Object(Some(flag_a)));
+        match x.eval(flag_a, Some(pawn)) {
+            Err(VmError::Script { message, .. }) => assert!(message.contains("loops back"), "{message}"),
+            other => panic!("expected cycle script error, got {other:?}"),
+        }
+    }
+
+    // 1b. Two-node cycle (`FlagA -> DefA -> FlagB -> DefB -> FlagA`).
+    {
+        let mut x = fx();
+        let pawn = x.obj("Engine.Pawn", "Pawn");
+        let def_a = x.obj("GearboxFramework.FlagDefinition", "DefA");
+        let def_b = x.obj("GearboxFramework.FlagDefinition", "DefB");
+        let flag_a = x.evaluator(&[(0, Some(def_a))], 0);
+        let flag_b = x.evaluator(&[(0, Some(def_b))], 0);
+        x.set(def_a, "EvaluationExpression", Value::Object(Some(flag_b)));
+        x.set(def_b, "EvaluationExpression", Value::Object(Some(flag_a)));
+        match x.eval(flag_a, Some(pawn)) {
+            Err(VmError::Script { message, .. }) => assert!(message.contains("loops back"), "{message}"),
+            other => panic!("expected two-node cycle script error, got {other:?}"),
+        }
+    }
+
+    // 2. Under `RequireResidentEvaluators`, a cold `FlagDefinition` reached during evaluation refuses load-free
+    //    instead of lazily loading.
+    {
+        let mut x = fx();
+        let pawn = x.obj("Engine.Pawn", "Pawn");
+        let held = x.held("Held");
+        assert!(x.vm.defs.is_unloaded(&x.vm.space, held));
+        let e = x.evaluator(&[(0, Some(held))], 0);
+        let guard = x.vm.add_service(ow_inventory::equip::particle_effect::RequireResidentEvaluators::default()).unwrap();
+        guard.borrow().0.set(1);
+        let loads_before = x.vm.defs.load_transitions();
+        let err = x.eval(e, Some(pawn)).unwrap_err();
+        guard.borrow().0.set(0);
+        match err {
+            VmError::NotYet(n) => assert_eq!(
+                (n.what.as_ref(), n.missing),
+                (
+                    ow_inventory::equip::particle_effect::EVALUATOR_NOT_LOADED,
+                    Missing::LayerAbsent(ow_inventory::equip::particle_effect::DEFS_LAYER),
+                )
+            ),
+            other => panic!("expected LayerAbsent(DEFS_LAYER) under RequireResidentEvaluators, got {other:?}"),
+        }
+        assert_eq!(x.vm.defs.load_transitions(), loads_before, "zero loads");
+        assert!(x.vm.defs.is_unloaded(&x.vm.space, held), "cold definition stayed unloaded");
+    }
+}

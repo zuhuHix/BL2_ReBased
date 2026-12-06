@@ -684,8 +684,9 @@ impl<'a> Setup<'a> {
                     self.apply_lod_level(t, count.saturating_sub(1))?;
                 }
                 None => {
+                    // `EmitterInstances` is already confirmed empty above; null-template LOD resolves directly to 0.
                     if self.int(c, "LODLevel")? != 0 {
-                        return Err(NotYet::not_ported(LOD_CHANGE, RECORD_ACTIVATION).into());
+                        self.set(c, "LODLevel", Value::Int(0))?;
                     }
                 }
             }
@@ -702,7 +703,7 @@ impl<'a> Setup<'a> {
                     Some(t) => self.lod_for_location(t)?,
                     None => {
                         if self.int(c, "LODLevel")? != 0 {
-                            return Err(NotYet::not_ported(LOD_CHANGE, RECORD_ACTIVATION).into());
+                            self.set(c, "LODLevel", Value::Int(0))?;
                         }
                     }
                 }

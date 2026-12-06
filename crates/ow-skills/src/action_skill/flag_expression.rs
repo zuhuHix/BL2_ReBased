@@ -219,7 +219,37 @@ fn loaded(vm: &Vm, o: ObjRef, what: &str) -> Result<(), VmError> {
 /// `NotRead`. The store's load-transition counter records the load for the mark (a retry of a failed handle changes
 /// nothing, so it is not counted).
 fn load(vm: &mut Vm, o: ObjRef) -> Result<(), VmError> {
+    if ow_inventory::equip::particle_effect::RequireResidentEvaluators::is_active(vm) {
+        if vm.defs.is_failed(&vm.space, o) {
+            return Err(script("an evaluator dependency failed to load".to_string()));
+        }
+        if vm.defs.is_unloaded(&vm.space, o) {
+            return Err(NotYet::layer_absent(
+                ow_inventory::equip::particle_effect::EVALUATOR_NOT_LOADED,
+                ow_inventory::equip::particle_effect::DEFS_LAYER,
+                ow_inventory::equip::particle_effect::RECORD,
+            )
+            .into());
+        }
+        return Ok(());
+    }
     ow_attr::eval::ensure_loaded(&mut EvalCx::new(vm), o).map_err(VmError::from)
+}
+
+fn resolve_method(vm: &mut Vm, target: ObjRef, name: &str) -> Result<Option<ow_object::ids::FuncId>, VmError> {
+    if ow_inventory::equip::particle_effect::RequireResidentEvaluators::is_active(vm) {
+        let o = vm.space.heap.get(target)?;
+        return match vm.find_loaded_method(o.class, name, o.state) {
+            None => Err(NotYet::layer_absent(
+                ow_inventory::equip::particle_effect::EVALUATOR_CODE_NOT_LOADED,
+                ow_inventory::equip::particle_effect::DEFS_LAYER,
+                ow_inventory::equip::particle_effect::RECORD,
+            )
+            .into()),
+            Some(found) => Ok(found),
+        };
+    }
+    crate::action_skill::method_of(vm, target, name)
 }
 
 fn field(vm: &Vm, o: ObjRef, name: &str) -> Result<Value, VmError> {
@@ -380,6 +410,35 @@ fn rule_engine(vm: &Vm, context: Option<ObjRef>) -> Result<Option<ObjRef>, VmErr
 /// receiver and the chain's shape are checked up front; each conditional is checked when it is reached (note section
 /// 6, "Per conditional").
 pub fn evaluate(vm: &mut Vm, me: Option<ObjRef>, context: Option<ObjRef>) -> Result<bool, VmError> {
+    let mut active = Vec::new();
+    evaluate_with_active(vm, me, context, &mut active)
+}
+
+fn evaluate_with_active(
+    vm: &mut Vm,
+    me: Option<ObjRef>,
+    context: Option<ObjRef>,
+    active: &mut Vec<ObjRef>,
+) -> Result<bool, VmError> {
+    if let Some(node) = me {
+        if active.contains(&node) {
+            return Err(script("a FlagExpressionEvaluator whose EvaluationExpression loops back on itself".to_string()));
+        }
+        active.push(node);
+    }
+    let outcome = evaluate_body(vm, me, context, active);
+    if me.is_some() {
+        active.pop();
+    }
+    outcome
+}
+
+fn evaluate_body(
+    vm: &mut Vm,
+    me: Option<ObjRef>,
+    context: Option<ObjRef>,
+    active: &mut Vec<ObjRef>,
+) -> Result<bool, VmError> {
     let (_, chain, operator) = chain_of(vm, me, context)?;
     let mut engine: Option<Option<ObjRef>> = None;
     provider_first(vm, &chain, context, &mut engine, operator)?;
@@ -419,7 +478,7 @@ pub fn evaluate(vm: &mut Vm, me: Option<ObjRef>, context: Option<ObjRef>) -> Res
                 if takes_store_path(vm, definition, engine.flatten())? {
                     return Err(not_read("a rule engine's own flag store".to_string()));
                 }
-                definition_answer(vm, definition, context, c.kind == 0)?
+                definition_answer(vm, definition, context, c.kind == 0, active)?
             }
         };
         result = if i == 0 {
@@ -618,6 +677,7 @@ fn definition_answer(
     definition: ObjRef,
     context: Option<ObjRef>,
     is_true: bool,
+    active: &mut Vec<ObjRef>,
 ) -> Result<bool, VmError> {
     // Step 1: a None context answers false, and nothing else runs.
     let Some(context) = context else {
@@ -637,7 +697,7 @@ fn definition_answer(
     }
     if let Some(expression) = object_field(vm, definition, "EvaluationExpression")? {
         load(vm, expression)?;
-        let answer = call_evaluate(vm, expression, Some(resolved))?;
+        let answer = call_evaluate(vm, expression, Some(resolved), active)?;
         if resolver.is_some() {
             return Err(NotYet::not_read("FlagDefinition: handing a computed answer to its value resolver", RECORD).into());
         }
@@ -874,7 +934,7 @@ fn function_update(
     if now(vm)? - changed < rate {
         return Ok(());
     }
-    let Some(f) = crate::action_skill::method_of(vm, context, &name)? else {
+    let Some(f) = resolve_method(vm, context, &name)? else {
         return Err(not_read(format!("the function {name} on {} (its class declares no such function)", path_of(vm, context))));
     };
     let number = match vm.call(f, Some(context), Vec::new())?.ret {
@@ -896,14 +956,19 @@ fn function_update(
     set_flag(vm, store, index, number != 0, true)
 }
 
-/// An expression's `Evaluate(context)` through the VM; a nested flag evaluator goes through this rule directly. The
-/// counters see the writes of either.
-fn call_evaluate(vm: &mut Vm, expression: ObjRef, context: Option<ObjRef>) -> Result<bool, VmError> {
+/// An expression's `Evaluate(context)` through the VM; a nested flag evaluator goes through this rule directly (with
+/// active-path cycle rejection). The counters see the writes of either.
+fn call_evaluate(
+    vm: &mut Vm,
+    expression: ObjRef,
+    context: Option<ObjRef>,
+    active: &mut Vec<ObjRef>,
+) -> Result<bool, VmError> {
     if is_a(vm, expression, EVALUATOR)? {
-        return evaluate(vm, Some(expression), context);
+        return evaluate_with_active(vm, Some(expression), context, active);
     }
     load(vm, expression)?;
-    let Some(f) = crate::action_skill::method_of(vm, expression, "Evaluate")? else {
+    let Some(f) = resolve_method(vm, expression, "Evaluate")? else {
         return Err(not_read(format!("Evaluate on {} (its class declares no such function)", path_of(vm, expression))));
     };
     match vm.call(f, Some(expression), vec![Value::Object(context)])?.ret {

@@ -36,6 +36,8 @@ const ANSWER: i32 = 0;
 const WRITE_THEN_REFUSE: i32 = 1;
 const REFUSE: i32 = 2;
 const NOT_A_BOOL: i32 = 3;
+const LOAD_COLD_CODE: i32 = 4;
+const MUTATE_FLAG_TO_COLD: i32 = 5;
 
 const REFUSAL: &str = "the test evaluator's rule";
 const TEST_RECORD: &str = "a test record";
@@ -187,6 +189,7 @@ fn fx_mode(mode: ParityMode) -> Fx {
     assert!(h.iter().all(|&o| vm.defs.is_unloaded(&vm.space, o)), "every handle starts unloaded");
     let calls: Calls = Rc::default();
     let seen = calls.clone();
+    let cold_def_handle = h[HANDLES.iter().position(|n| *n == "FlagDef").unwrap()];
     let evaluate: NativeFn = Rc::new(move |c: &mut NativeCall<'_>| {
         let me = c.this.unwrap();
         let context = match c.arg(0)? {
@@ -208,6 +211,30 @@ fn fx_mode(mode: ParityMode) -> Fx {
             }
             REFUSE => Err(NotYet::not_read(REFUSAL, TEST_RECORD).into()),
             NOT_A_BOOL => Ok(Value::Int(1)),
+            LOAD_COLD_CODE => {
+                let _ = c.vm.find_class("GearboxFramework.ToyColdEvaluator")?;
+                Ok(Value::Bool(false))
+            }
+            MUTATE_FLAG_TO_COLD => {
+                let flag = context.expect("MUTATE_FLAG_TO_COLD passes target flag as context");
+                let cls = c.vm.space.heap.get(flag)?.class;
+                let p = c.vm.space.prop(cls, "FlagChain").unwrap();
+                let PropKind::Array(inner) = c.vm.space.classes.decl(p).unwrap().kind.clone() else { panic!() };
+                let PropKind::Struct(ty) = *inner else { panic!() };
+                let mut entry = c.vm.space.classes.struct_defaults(ty).unwrap();
+                let at = c
+                    .vm
+                    .space
+                    .classes
+                    .struct_layout(ty)
+                    .unwrap()
+                    .field(c.vm.space.names.find("FlagDefinition").unwrap())
+                    .unwrap()
+                    .0;
+                entry.struct_mut().unwrap().fields[at as usize] = Value::Object(Some(cold_def_handle));
+                c.vm.space.write(flag, PropAddr::scalar(p), Value::array(vec![entry]))?;
+                Ok(Value::Bool(false))
+            }
             other => panic!("mode {other}"),
         }
     });
@@ -915,4 +942,151 @@ fn flag_evaluator_transitive_preflight_and_decode_skip_guards() {
 
     drop(vm);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Sol r1 Findings 1 & 2:
+/// 1. Cyclic `FlagExpressionEvaluator` graphs (both self-cycle `FlagA -> DefA -> FlagA` and two-node cycle
+///    `FlagA -> DefA -> FlagB -> DefB -> FlagA`) are rejected write-free in `check_dispatch` via 3-color DFS
+///    instead of looping/overflowing the Rust stack.
+/// 2. A warm nested `AttributeExpressionEvaluator` inside a `FlagExpressionEvaluator` with a cold operand is refused
+///    load-free in preflight (zero loads, zero writes).
+/// 3. An earlier evaluator callback that mutates a later entry's flag definition to a cold handle is caught before
+///    dispatching the later entry (zero loads, `.after_partial_writes()` reported).
+/// 4. An earlier evaluator callback that loads class code (`vm.class_code_loads()`) causes a subsequent `NotYet`
+///    refusal to carry the partial-writes prefix.
+#[test]
+fn sol_r1_flag_cycles_nested_attr_operands_callback_mutation_and_code_load_counter() {
+    // Helper to set FlagChain[0].FlagDefinition on a FlagExpressionEvaluator.
+    let set_flag_def = |f: &mut Fx, flag: ObjRef, def: ObjRef| {
+        let class = f.vm.space.heap.get(flag).unwrap().class;
+        let p = f.vm.space.prop(class, "FlagChain").unwrap();
+        let PropKind::Array(inner) = f.vm.space.classes.decl(p).unwrap().kind.clone() else { panic!() };
+        let PropKind::Struct(ty) = *inner else { panic!() };
+        let mut entry = f.vm.space.classes.struct_defaults(ty).unwrap();
+        let at = f.vm.space.classes.struct_layout(ty).unwrap().field(f.vm.space.names.find("FlagDefinition").unwrap()).unwrap().0;
+        entry.struct_mut().unwrap().fields[at as usize] = Value::Object(Some(def));
+        f.set(flag, "FlagChain", Value::array(vec![entry]));
+    };
+
+    // 1a. Self-cycle (`Flag -> FlagDef -> Flag`): rejected write-free as VmError::Script.
+    {
+        let mut f = fx();
+        f.vm.find_class("GearboxFramework.FlagExpressionEvaluator").unwrap();
+        let a = f.handle("FxA");
+        let flag = f.load("Flag");
+        let def = f.load("FlagDef");
+        f.set(def, "EvaluationExpression", Value::Object(Some(flag)));
+        set_flag_def(&mut f, flag, def);
+        let c = f.collection(&[(Some(flag), Some(a))]);
+        let before = f.counters();
+        let m = script_message(f.run(c, None).unwrap_err());
+        assert!(m.contains("loops back"), "expected cycle refusal, got {m}");
+        assert_eq!(f.counters(), before);
+        assert!(f.calls.borrow().is_empty());
+    }
+
+    // 1b. Two-node cycle (`FlagA -> DefA -> FlagB -> DefB -> FlagA`): rejected write-free as VmError::Script.
+    {
+        let mut f = fx();
+        let flag_cls = f.vm.find_class("GearboxFramework.FlagExpressionEvaluator").unwrap();
+        let def_cls = f.vm.find_class("GearboxFramework.FlagDefinition").unwrap();
+        let a = f.handle("FxA");
+        let flag_a = f.vm.space.alloc(flag_cls, "FlagA", None, ow_object::heap::Origin::Runtime).unwrap();
+        let flag_b = f.vm.space.alloc(flag_cls, "FlagB", None, ow_object::heap::Origin::Runtime).unwrap();
+        let def_a = f.vm.space.alloc(def_cls, "DefA", None, ow_object::heap::Origin::Runtime).unwrap();
+        let def_b = f.vm.space.alloc(def_cls, "DefB", None, ow_object::heap::Origin::Runtime).unwrap();
+        f.set(def_a, "EvaluationExpression", Value::Object(Some(flag_b)));
+        f.set(def_b, "EvaluationExpression", Value::Object(Some(flag_a)));
+        set_flag_def(&mut f, flag_a, def_a);
+        set_flag_def(&mut f, flag_b, def_b);
+        let c = f.collection(&[(Some(flag_a), Some(a))]);
+        let before = f.counters();
+        let m = script_message(f.run(c, None).unwrap_err());
+        assert!(m.contains("loops back"), "expected two-node cycle refusal, got {m}");
+        assert_eq!(f.counters(), before);
+        assert!(f.calls.borrow().is_empty());
+    }
+
+    // 2. Warm nested `AttributeExpressionEvaluator` inside `FlagExpressionEvaluator` with a cold operand ->
+    //    refused in preflight with zero loads, zero writes, zero calls!
+    {
+        let mut f = fx();
+        f.vm.find_class("GearboxFramework.FlagExpressionEvaluator").unwrap();
+        f.vm.find_class(ATTRIBUTE_EVALUATOR).unwrap();
+        let a = f.handle("FxA");
+        let flag = f.load("Flag");
+        let def = f.load("FlagDef");
+        let attr_eval = f.load("Aee");
+        let cold_op = f.handle("Attr");
+        assert!(f.vm.defs.is_unloaded(&f.vm.space, cold_op));
+        let attr_cls = f.vm.space.heap.get(attr_eval).unwrap().class;
+        let ep = f.vm.space.prop(attr_cls, "Expression").unwrap();
+        let PropKind::Struct(expr_ty) = f.vm.space.classes.decl(ep).unwrap().kind else { panic!() };
+        let mut expr_val = f.vm.space.classes.struct_defaults(expr_ty).unwrap();
+        let op1_idx = f
+            .vm
+            .space
+            .classes
+            .struct_layout(expr_ty)
+            .unwrap()
+            .field(f.vm.space.names.find("AttributeOperand1").unwrap())
+            .unwrap()
+            .0 as usize;
+        expr_val.struct_mut().unwrap().fields[op1_idx] = Value::Object(Some(cold_op));
+        f.set(attr_eval, "Expression", expr_val);
+        f.set(def, "EvaluationExpression", Value::Object(Some(attr_eval)));
+        set_flag_def(&mut f, flag, def);
+        let c = f.collection(&[(Some(flag), Some(a))]);
+        let before = f.counters();
+        let err = f.run(c, None).unwrap_err();
+        assert!(matches!(err, VmError::NotYet(_)), "expected NotYet for cold nested operand, got {err:?}");
+        assert_eq!(f.counters(), before, "zero writes, draws, loads, or code loads");
+        assert!(f.vm.defs.is_unloaded(&f.vm.space, cold_op), "nested operand stayed unloaded");
+        assert!(f.calls.borrow().is_empty());
+    }
+
+    // 3. Earlier evaluator callback mutating a later entry's `FlagDefinition` to a cold handle -> re-checked before
+    //    dispatching the later entry, refuses load-free and marks `.after_partial_writes()`!
+    {
+        let mut f = fx();
+        let flag_cls = f.vm.find_class("GearboxFramework.FlagExpressionEvaluator").unwrap();
+        let def_cls = f.vm.find_class("GearboxFramework.FlagDefinition").unwrap();
+        let a = f.handle("FxA");
+        let flag = f.vm.space.alloc(flag_cls, "FlagRuntime", None, ow_object::heap::Origin::Runtime).unwrap();
+        let warm_def = f.vm.space.alloc(def_cls, "WarmDef", None, ow_object::heap::Origin::Runtime).unwrap();
+        let cold_def = f.handle("FlagDef");
+        assert!(f.vm.defs.is_unloaded(&f.vm.space, cold_def));
+        set_flag_def(&mut f, flag, warm_def);
+
+        let mutator = f.evaluator("E1", MUTATE_FLAG_TO_COLD, false);
+        let c = f.collection(&[(Some(mutator), Some(a)), (Some(flag), Some(a))]);
+        let loads_before = f.vm.defs.load_transitions();
+        let n = not_yet(f.run(c, Some(flag)).unwrap_err());
+        assert!(n.what.starts_with("stopped after partial writes: "), "got {}", n.what);
+        assert!(n.what.contains(EVALUATOR_NOT_LOADED), "got {}", n.what);
+        assert_eq!(f.vm.defs.load_transitions(), loads_before, "cold handle must not be loaded");
+        assert!(f.vm.defs.is_unloaded(&f.vm.space, cold_def));
+    }
+
+    // 4. `counters(vm)` includes `vm.class_code_loads()`: an earlier evaluator that loads class code (with zero heap
+    //    writes / RNG draws / def loads) causes a subsequent `NotYet` refusal to carry the partial-writes prefix!
+    {
+        let mut f = fx();
+        let a = f.handle("FxA");
+        let code_loader = f.evaluator("E1", LOAD_COLD_CODE, false);
+        let failer = f.evaluator("E2", REFUSE, false);
+        let c = f.collection(&[(Some(code_loader), Some(a)), (Some(failer), Some(a))]);
+        let w0 = f.vm.space.heap.committed_writes();
+        let l0 = f.vm.defs.load_transitions();
+        let code0 = f.vm.class_code_loads();
+        let n = not_yet(f.run(c, None).unwrap_err());
+        assert_eq!(f.vm.space.heap.committed_writes(), w0, "zero heap writes");
+        assert_eq!(f.vm.defs.load_transitions(), l0, "zero def loads");
+        assert!(f.vm.class_code_loads() > code0, "class code was loaded");
+        assert!(
+            n.what.starts_with("stopped after partial writes: "),
+            "class_code_loads() must mark subsequent NotYet as partial writes, got {}",
+            n.what
+        );
+    }
 }
