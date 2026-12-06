@@ -215,6 +215,20 @@ fn borrow_mut(t: &RefCell<Timers>) -> Result<std::cell::RefMut<'_, Timers>, VmEr
         .map_err(|_| VmError::ServiceBorrowed("Timers"))
 }
 
+/// Off firing count (`CallCount`) for an entry whose `Count` has already been advanced to `count` (`Rate != 0.0`):
+/// returns `0` when not due (`!(count > rate)`), `1` for a due non-loop entry, and signed `trunc_i32(count / rate)`
+/// for a due looping entry (which may be `<= 0` for negative rates or `>= 2^31` overflows).
+pub fn off_firings(count: f32, rate: f32, looping: bool) -> i32 {
+    if !(count > rate) {
+        return 0;
+    }
+    if looping {
+        trunc_i32(count / rate)
+    } else {
+        1
+    }
+}
+
 /// The engine's timer update pass for `actor` with this tick's `delta` (module documentation).
 pub fn update_pass(vm: &mut Vm, actor: ObjRef, delta: f32) -> Result<(), VmError> {
     let timers = timers_of(vm)?;
@@ -327,13 +341,11 @@ pub fn update_pass(vm: &mut Vm, actor: ObjRef, delta: f32) -> Result<(), VmError
             } else {
                 1
             }
-        } else if e.looping {
-            // Section 3.1-3.2 (UNVERIFIED in game): looping timers compute signed CVTTSS2SI `trunc_i32(Count / Rate)`
+        } else {
+            // Section 3.1-3.2 (UNVERIFIED in game): looping timers compute signed `trunc_i32(Count / Rate)`
             // (returning `i32::MIN` on overflow or NaN, or `<= 0` for `Rate < 0.0`); `Count` is still adjusted before
             // the callback loop, and `for _ in 0..firings` runs 0 times whenever `firings <= 0`.
-            trunc_i32(e.count / e.rate)
-        } else {
-            1
+            off_firings(e.count, e.rate, e.looping)
         };
         let (class, state) = {
             let x = vm.space.heap.get(e.object)?;

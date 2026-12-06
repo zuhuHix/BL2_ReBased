@@ -3042,7 +3042,7 @@ impl Run {
         let mut active = false;
         let mut due = false;
         for e in entries {
-            if e.func != respawn_name || e.rate <= 0.0 || ow_world::actors::is_destroyed(&vm.space, e.object)? {
+            if e.func != respawn_name || e.rate == 0.0 || ow_world::actors::is_destroyed(&vm.space, e.object)? {
                 continue;
             }
             let (class, state) = {
@@ -3052,9 +3052,11 @@ impl Run {
             if vm.find_method(class, "ShowRespawnDialog", state)?.is_none() {
                 continue;
             }
-            active = true;
+            if e.rate > 0.0 || (!e.looping && e.rate < 0.0) {
+                active = true;
+            }
             let count = if e.paused { e.count } else { e.count + e.dilation * delta };
-            if count > e.rate {
+            if ow_world::timers::off_firings(count, e.rate, e.looping) > 0 {
                 due = true;
             }
         }

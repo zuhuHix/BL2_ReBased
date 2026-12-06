@@ -35,10 +35,15 @@ and adding zero `native_shadows()`.
      on cycle): `WillowMind` reads `MyWillowPawn` directly (no fallback to `Controller.Pawn`), casts to `WillowAIPawn`,
      and forwards to `PlayerMaster`; all other `Engine.Controller` subclasses (including non-Willow `PlayerController`)
      return `Ok(NotifyAction::None)`; any non-`Engine.Controller` object returns `VmError::Script`.
-3. **Actor timer update pass (`crates/ow-world/src/timers.rs`) — UNVERIFIED in the running game:**
-   - Remove all four `NotRead` stops (`L212`, `L224`, `L258`, `L265`) for negative timer rates and `>= 2^31` loop
-     overflows.
-   - `Actor.UpdateTimers` now mirrors native x86 `DIVSS` + `CVTTSS2SI` (`ow_core::num::trunc_i32`) + signed
+3. **Actor timer update pass (`crates/ow-world/src/timers.rs`, `crates/ow-combat/src/run.rs`) — UNVERIFIED in the running game:**
+   - In **`ParityMode::Off` only**, remove the four `NotRead` stops (`L212`, `L224`, `L258`, `L265`) for negative timer
+     rates and `>= 2^31` loop overflows, while **`ParityMode::Reference` preserves the base preflight and per-entry
+     `NotRead` refusals unchanged**.
+   - In `ParityMode::Off`, `update_pass` keeps a write-free read-only target validation pass (`is_destroyed` on `actor`
+     and non-zero-rate initial entries) before advancing counts or firing callbacks, tracks committed timer-table
+     mutations via `Timers::writes()` so any callback `NotYet` after a timer mutation is marked `after_partial_writes`,
+     and shares `ow_world::timers::off_firings` with `ow-combat`'s `respawn_dialog_timer`.
+   - Off timer arithmetic mirrors signed 32-bit float-to-int truncation (`ow_core::num::trunc_i32`) and signed
      `CallCount > 0`: non-loop negative rates fire once when `Count > Rate` (and stay in `Timers` if `Count == 0.0`
      afterwards); looping negative rates and `>= 2^31` loop overflows adjust `Count -= (CallCount as f32) * Rate` when
      the callback exists and run `0` callbacks (`for _ in 0..firings`), leaving the looping entry in `Timers`.
