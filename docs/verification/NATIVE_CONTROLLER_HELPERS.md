@@ -184,7 +184,13 @@ members), so the AI pawn cost fields below are named, not numbered. Fields used 
 - **Calls other natives:** `GetCurrencyOnHand`, `AddCurrencyOnHand` (next section).
 - **Implementer checklist:** (1) free or absent object: Can = true, Pay = no-op; (2) cost compared with `<=`; (3) Pay
   subtracts through `AddCurrencyOnHand`, never directly; (4) Pay does not refuse.
-- **Open:** the IUsable method for implementers other than the two classes above; the golden-key record layout.
+- **Open:** the IUsable method for implementers other than the two classes above; the golden-key record layout. **Read
+  since (2026-12-05, decision `2026-12-05-113`):**
+  [NATIVE_MISSION_VENDORS_AND_ATTR_RESOLVER_GAPS.md](NATIVE_MISSION_VENDORS_AND_ATTR_RESOLVER_GAPS.md) section 2 closes
+  both open items (3-byte `(source, acquired, spent)` profile records for `GetNumGoldenKeysAvailable`, exhaustive
+  28-class `IUsable` cost-query census across all 5 root trees, silent no-op in `PayForUsedObject` without
+  `WillowPlayerReplicationInfo`, and `WillowInteractiveObject.IsComponentUsable` shared across all 13 interactive-object
+  classes; all `UNVERIFIED` in game).
 
 ## WillowPlayerReplicationInfo.GetCurrencyOnHand / AddCurrencyOnHand
 
@@ -377,7 +383,13 @@ members), so the AI pawn cost fields below are named, not numbered. Fields used 
 - **Implementer checklist:** (1) parse the three `.int` roots lazily and cache; (2) order Engine, Gearbox, WillowGame, with
   later roots winning; (3) quotes stripped; (4) placeholder format exact; (5) language INT only for the slice.
 - **Open:** escape handling inside values (backslash sequences) was not read; whether `Key[0]=` array syntax matters (not
-  used by the Fire script).
+  used by the Fire script). *(Read since, 2026-12-05, decision `2026-12-05-115`:
+  [NATIVE_LOOT_MAYA9_EQUIP_LOCALIZE_AND_BMU_GAPS.md](NATIVE_LOOT_MAYA9_EQUIP_LOCALIZE_AND_BMU_GAPS.md) section 5 documents
+  the full INI localization parser: zero `[N]` array-key parsing (keys are stored literally as case-insensitive
+  names, duplicate keys last-wins), `.int` whole-file `%`->`` ` `` and `\\` line continuation, quoted values
+  (starting with `"`) preserving embedded `"` and decoding `\\`/`\"`/`\n`/`\XY` hex escapes, unquoted `.int` values
+  replacing only `\n`/`\r`/`\t`, and case-sensitive `###` truncation confirmed at high confidence and skipped when
+  localization is not ready — closing `crates/ow-world/src/world/localize.rs:222,237`.)*
 
 ## Object.QueryInterface
 

@@ -151,8 +151,16 @@ routine), with the resolver's own range.
 - **Open** (not read):
   - ~~the controller virtual that gives the pool provider~~ (read since: NATIVE_LINKS_5_13_14_TAIL.md section 3);
   - ~~which provider method is asked~~ (read since: the controller's own pool for the resource, the same section);
-  - add, remove and set-base of the four classes;
-  - the cast class of Currency, beyond the medium reading above.
+  - ~~add, remove and set-base of the four classes~~ (read since 2026-12-05, decision `2026-12-05-113`:
+    [NATIVE_MISSION_VENDORS_AND_ATTR_RESOLVER_GAPS.md](NATIVE_MISSION_VENDORS_AND_ATTR_RESOLVER_GAPS.md) sections 4 and
+    5 — **corrects section 1**: `CurrencyAttributeValueResolver` overrides `AddAttributeModifier` and
+    `SetAttributeBaseValue` to call `SetCurrencyOnHand` immediately, while `RemoveAttributeModifier` and all three write
+    operations on `Random`, `AmmoDropWeight`, and `Constraint` return false; also confirms `Random` integer `span > 512`
+    uses single-precision `f32`, all `UNVERIFIED` in game);
+  - ~~the cast class of Currency, beyond the medium reading above~~ (read since 2026-12-05, decision `2026-12-05-113`:
+    confirmed `WillowPlayerReplicationInfo` at high confidence in
+    [NATIVE_MISSION_VENDORS_AND_ATTR_RESOLVER_GAPS.md](NATIVE_MISSION_VENDORS_AND_ATTR_RESOLVER_GAPS.md) section 4.1,
+    `UNVERIFIED` in game).
 - **bl-sdk reads that would confirm the rules** (none run):
   - `TeleportCost` evaluated with the controller and with its replication info as the source;
   - the adult bullymong's `ItemGameStageOffset` over many spawns, both ends;

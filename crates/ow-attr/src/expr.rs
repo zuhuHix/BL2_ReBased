@@ -23,11 +23,37 @@ pub(crate) fn expressions_hold(
     override_source: Option<ObjRef>,
     cx: &mut EvalCx<'_>,
 ) -> Result<bool, AttrError> {
+    expressions_hold_with(sys, exprs, mode, source, override_source, false, cx)
+}
+
+/// Like [`expressions_hold`], but runs [`eval::preflight_read_resident`] on each operand right before it is
+/// evaluated, preserving operand-1 short-circuiting so an absent or unresolved `AttributeOperand1` returns `false`
+/// without preflighting `AttributeOperand2`.
+pub(crate) fn expressions_hold_resident(
+    sys: &AttributeSystem,
+    exprs: &[ExprData],
+    mode: ExprMode,
+    source: Option<ObjRef>,
+    override_source: Option<ObjRef>,
+    cx: &mut EvalCx<'_>,
+) -> Result<bool, AttrError> {
+    expressions_hold_with(sys, exprs, mode, source, override_source, true, cx)
+}
+
+fn expressions_hold_with(
+    sys: &AttributeSystem,
+    exprs: &[ExprData],
+    mode: ExprMode,
+    source: Option<ObjRef>,
+    override_source: Option<ObjRef>,
+    preflight_resident: bool,
+    cx: &mut EvalCx<'_>,
+) -> Result<bool, AttrError> {
     if exprs.is_empty() {
         return Ok(true);
     }
     for e in exprs {
-        let holds = expression_holds(sys, e, source, override_source, cx)?;
+        let holds = expression_holds_with(sys, e, source, override_source, preflight_resident, cx)?;
         match mode {
             ExprMode::And if !holds => return Ok(false),
             ExprMode::Or if holds => return Ok(true),
@@ -43,28 +69,37 @@ pub(crate) fn expressions_hold(
 /// `Operand2Usage` is `Multiply`, and false when it does not resolve. The comparison is in single precision, exact
 /// equality for `EqualTo` and `NotEqualTo`. The right operand is not evaluated when the left one already made the
 /// expression false. Status: UNVERIFIED (NATIVE_ATTRIBUTES.md section 11).
-pub(crate) fn expression_holds(
+fn expression_holds_with(
     sys: &AttributeSystem,
     e: &ExprData,
     source: Option<ObjRef>,
     override_source: Option<ObjRef>,
+    preflight_resident: bool,
     cx: &mut EvalCx<'_>,
 ) -> Result<bool, AttrError> {
     let Some(first) = e.attribute_operand1 else {
         return Ok(false);
     };
+    if preflight_resident {
+        eval::preflight_read_resident(sys, first, cx)?;
+    }
     let Some(left) = eval::value_of(sys, first, source, override_source, cx)? else {
         return Ok(false);
     };
     let right = match e.attribute_operand2 {
         None => e.constant_operand2,
-        Some(second) => match eval::value_of(sys, second, source, override_source, cx)? {
-            None => return Ok(false),
-            Some(v) => match e.operand2_usage {
-                Operand2Usage::PreferAttribute => v.value,
-                Operand2Usage::Multiply => e.constant_operand2 * v.value,
-            },
-        },
+        Some(second) => {
+            if preflight_resident {
+                eval::preflight_read_resident(sys, second, cx)?;
+            }
+            match eval::value_of(sys, second, source, override_source, cx)? {
+                None => return Ok(false),
+                Some(v) => match e.operand2_usage {
+                    Operand2Usage::PreferAttribute => v.value,
+                    Operand2Usage::Multiply => e.constant_operand2 * v.value,
+                },
+            }
+        }
     };
     let l = left.value;
     Ok(match e.comparison_operator {

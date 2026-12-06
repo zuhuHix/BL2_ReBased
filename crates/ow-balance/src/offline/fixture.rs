@@ -63,6 +63,7 @@ struct Structs {
     weights: StructId,
     level_scale: StructId,
     damage_type: StructId,
+    balance_mod: StructId,
 }
 
 /// The fixture: a space with the classes, and builders.
@@ -72,6 +73,7 @@ pub(crate) struct Fx {
     attribute: ClassId,
     definition: ClassId,
     globals_definition: ClassId,
+    balance_modifier_definition: ClassId,
     region_balance_definition: ClassId,
     region: ClassId,
     mission: ClassId,
@@ -261,7 +263,35 @@ impl Fx {
         let gri = class(&mut space, "Engine.GameReplicationInfo", info, vec![]);
         let decls = vec![d(&mut space, "CurrentPlaythrough", PropKind::Int)];
         class(&mut space, super::GAME_REPLICATION_INFO_CLASS, gri, decls);
-        class(&mut space, super::GLOBALS_CLASS, object, vec![]);
+        let balance_mod = st(
+            &mut space,
+            "Test.BalanceModifierDefinition.BalanceModification",
+            vec![
+                ("MinEffectiveLevel", byte()),
+                ("XPGainedFromCombatMultiplier", PropKind::Float),
+                ("XPGainedFromQuestsMultiplier", PropKind::Float),
+            ],
+        );
+        let earlier_name = space
+            .names
+            .intern("ModifierToXPGainedTowardsNewLevelsInEarlierPlaythroughs");
+        let decls = vec![
+            d(&mut space, "PlaythroughToBalance", PropKind::Int),
+            d(
+                &mut space,
+                "BalanceModifiers",
+                PropKind::Array(Box::new(PropKind::Struct(balance_mod))),
+            ),
+            PropertyDecl::new(earlier_name, PropKind::Float).with_array_dim(2),
+        ];
+        let balance_modifier_definition =
+            class(&mut space, "WillowGame.BalanceModifierDefinition", object, decls);
+        let decls = vec![d(
+            &mut space,
+            "PlayThroughBasedBalanceModifiers",
+            PropKind::Array(Box::new(obj(balance_modifier_definition))),
+        )];
+        class(&mut space, super::GLOBALS_CLASS, object, decls);
 
         // The globals definition and the region tables (invented package Test; field names from the records and
         // tools/slice_values.py).
@@ -387,10 +417,12 @@ impl Fx {
                 weights,
                 level_scale,
                 damage_type,
+                balance_mod,
             },
             attribute,
             definition,
             globals_definition,
+            balance_modifier_definition,
             region_balance_definition,
             region,
             mission,
@@ -565,12 +597,47 @@ impl Fx {
         self.definition(vec![("ValueFormula", f)])
     }
 
+    /// A simple linear XP curve `multiplier * (level^1 + offset / multiplier) = multiplier * level + offset`.
+    pub fn linear_xp_curve(&mut self, slope: f32, offset: f32) -> ObjRef {
+        let slot = self.resolver(GLOBAL, vec![("GlobalAttribute", Value::Byte(0))]);
+        let level_attr = self.attr(NO_CONTEXT, slot);
+        let (m, l, p, o) = (
+            self.k(slope),
+            self.of_attr(0.0, level_attr),
+            self.k(1.0),
+            self.k(offset / slope),
+        );
+        let f = self.formula(m, l, p, o);
+        self.definition(vec![("ValueFormula", f)])
+    }
+
     /// A globals definition whose `ExpPointsRequiredForLevel` is `data` (the installed game holds the curve as
     /// `AttributeInitializationData { 0, None, the definition, 1 }`).
     pub fn curve_globals(&mut self, data: InitData) -> ObjRef {
         let v = self.data(data);
         let c = self.globals_definition;
         self.obj(c, "Globals", vec![("ExpPointsRequiredForLevel", v)])
+    }
+
+    /// An `AttributeInitializationDefinition` with enabled `RandomVariance` in `[lo, hi]` so each evaluation
+    /// consumes one RNG draw.
+    pub fn random_xp_def(&mut self, lo: f32, hi: f32) -> ObjRef {
+        let p_var = self.space.prop(self.definition, "RandomVariance").unwrap();
+        let PropKind::Struct(v_ty) = self.space.classes.decl(p_var).unwrap().kind else {
+            panic!("RandomVariance is not a struct");
+        };
+        let lo_v = self.k(lo);
+        let hi_v = self.k(hi);
+        let var = self.st(
+            v_ty,
+            vec![
+                ("bEnabled", Value::Bool(true)),
+                ("LowerBound", lo_v),
+                ("UpperBound", hi_v),
+                ("bUseIntegerRandomization", Value::Bool(false)),
+            ],
+        );
+        self.definition(vec![("RandomVariance", var)])
     }
 
     /// `Init_PlayerHealth`'s recorded shape (NATIVE_PROGRESSION.md section 4): Multiplier {94, attribute 80}, Level
@@ -727,16 +794,21 @@ impl Fx {
         self.obj(c, "Unlisted", vec![])
     }
 
-    /// A region with a DLC expansion.
-    pub fn dlc_region(&mut self) -> ObjRef {
-        let m = self.mission;
-        let expansion = self.obj(m, "Expansion", vec![]);
+    /// A region with a DLC expansion whose `RegionBalanceData` has one row per `(min, max)`.
+    pub fn dlc_region_with_rows(&mut self, rows: &[(i32, i32)]) -> ObjRef {
         let c = self.region;
-        self.obj(
-            c,
-            "DlcRegion",
-            vec![("DlcExpansion", Value::Object(Some(expansion)))],
-        )
+        let region = self.obj(c, "DlcRegion", vec![]);
+        let mut table = Vec::new();
+        for &(lo, hi) in rows {
+            let row = self.region_row(region, lo, hi, vec![], None);
+            table.push(vec![self.balance_definition(vec![row])]);
+        }
+        let expansion = self.table(table, 0.0);
+        let p = self.space.prop(c, "DlcExpansion").unwrap();
+        self.space
+            .write(region, ow_object::ids::PropAddr::scalar(p), Value::Object(Some(expansion)))
+            .unwrap();
+        region
     }
 
     // ---- kills ----
@@ -881,6 +953,50 @@ impl Fx {
         });
         let c = self.globals_definition;
         self.obj(c, "Globals", vec![("GeneralSkillPointsPerLevelUp", data)])
+    }
+    /// A `BalanceModifierDefinition` with the given `PlaythroughToBalance`, UVHM `BalanceModifiers` rows
+    /// `(MinEffectiveLevel, XPGainedFromCombatMultiplier, XPGainedFromQuestsMultiplier)`, and 2-element
+    /// `ModifierToXPGainedTowardsNewLevelsInEarlierPlaythroughs`.
+    pub fn balance_modifier(
+        &mut self,
+        name: &str,
+        playthrough_to_balance: i32,
+        rows: Vec<(u8, f32, f32)>,
+        earlier: [f32; 2],
+    ) -> ObjRef {
+        let ty = self.s.balance_mod;
+        let entries: Vec<Value> = rows
+            .into_iter()
+            .map(|(lvl, combat, quests)| {
+                self.st(
+                    ty,
+                    vec![
+                        ("MinEffectiveLevel", Value::Byte(lvl)),
+                        ("XPGainedFromCombatMultiplier", Value::Float(combat)),
+                        ("XPGainedFromQuestsMultiplier", Value::Float(quests)),
+                    ],
+                )
+            })
+            .collect();
+        let c = self.balance_modifier_definition;
+        let bm = self.obj(
+            c,
+            name,
+            vec![
+                ("PlaythroughToBalance", Value::Int(playthrough_to_balance)),
+                ("BalanceModifiers", Value::array(entries)),
+            ],
+        );
+        let p = self
+            .space
+            .prop(c, "ModifierToXPGainedTowardsNewLevelsInEarlierPlaythroughs")
+            .unwrap();
+        for (i, f) in earlier.into_iter().enumerate() {
+            self.space
+                .write(bm, PropAddr::element(p, i as u32), Value::Float(f))
+                .unwrap();
+        }
+        bm
     }
 }
 

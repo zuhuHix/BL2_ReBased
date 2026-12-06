@@ -1073,9 +1073,10 @@ pub fn plan(vm: &Vm, i: &Inputs) -> Result<Option<Plan>, VmError> {
                         Some(owner)
                     };
                     let copy = crate::world::anim_tree_copy::attach_plan(vm, template, tree_owner)?;
-                    // NATIVE_ANIM_NODE_LOOKUP.md sections 1 and 2, over the planned copy (lane
-                    // FIX-BODY-COMPOSITION-LOOKUP-STALE), with nothing loaded.
-                    let settled = crate::world::anim_node_lookup::check(vm, template, body_class, copy.as_ref())?;
+                    // NATIVE_ANIM_NODE_LOOKUP.md sections 1 and 2 + NATIVE_WORLD_LEVEL_CONTROL_AND_SPAWN_GAPS.md
+                    // section 4, over the planned copy (with CurrentStance.AimOffsetName fallback), loading nothing.
+                    let settled =
+                        crate::world::anim_node_lookup::check_for_pawn(vm, Some(owner), template, body_class, copy.as_ref())?;
                     let rest = Rest { owner, owner_class, class, authority, mesh_for_collision };
                     post.mesh = Some(mesh_rest(vm, &rest, idx, settled, template)?);
                     assigned_mesh = true;
@@ -1347,6 +1348,7 @@ fn make_component(vm: &mut Vm, owner: ObjRef, template: ObjRef) -> Result<ObjRef
     let made = vm.space.alloc(class, &name, Some(owner), Origin::Runtime)?;
     vm.space.heap.get_mut(made)?.slots = slots;
     vm.space.heap.note_write();
+    vm.defs.inherit_skipped_taints(&vm.space, made, template);
     Ok(made)
 }
 

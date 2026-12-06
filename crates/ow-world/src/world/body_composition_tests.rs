@@ -218,6 +218,10 @@ fn env_opts(opts: Opts) -> Env {
         t.prop("Bool", controller, "bIsPlayer", 0, 0);
         let player_controller = t.class("PlayerController", controller);
         t.prop("Object", player_controller, "Player", 0, object);
+        t.prop("Object", player_controller, "PlayerCamera", 0, object);
+        let camera = t.class("Camera", object);
+        t.prop("Name", camera, "CameraStyle", 0, 0);
+        t.class("LocalPlayer", object);
         let cylinder = t.class("CylinderComponent", primitive);
         t.prop("Float", cylinder, "CollisionRadius", 0, 0);
         let mesh = t.class("MeshComponent", primitive);
@@ -1701,21 +1705,24 @@ fn check_refused(e: &Env, skel: ObjRef, body: Option<ObjRef>) -> (Missing, Strin
     (n.missing, n.what.to_string())
 }
 
-/// Review r1 of #557, item 2: the AimOffset lookup with no body class is `NotRead`. The pawn wrapper's gate needs a
-/// loaded body class, so this is reached only through `check` itself.
+/// Gaps section 4.3 (UNVERIFIED in game): `BodyClass == None` succeeds write-free, setting `HeadLookAt = None` and
+/// searching `NameId::NONE` for `AimOffset` (unnamed root fails cast -> `None`).
 #[test]
 fn no_body_class_is_not_read() {
     let mut e = env();
     let t = Anim::new(&mut e);
     put(&mut e.vm, t.root, "bParentNodeArrayBuilt", Value::Bool(true));
     let skel = skel_with(&mut e, Some(t.root));
-    let (missing, what) = check_refused(&e, skel, None);
-    assert_eq!(missing, Missing::NotRead);
-    assert_eq!(what, crate::world::anim_node_lookup::NO_BODY_CLASS);
+    let copy = planned(&e, skel);
+    let before = Counters::read(&e.vm);
+    let settled = check(&e.vm, skel, None, copy.as_ref()).unwrap();
+    assert_eq!(Counters::read(&e.vm), before, "write-free");
+    assert_eq!(settled, Settled::default());
 }
 
-/// Review r1 of #557, items 2 and 3: an unloaded body class is #529's refusal with nothing loaded; one whose load
-/// failed is `NotRead`, naming it. Store handles stand in for the body class (only their state is read first).
+/// Review r1 of #557, items 2 and 3 + gaps section 4.2: an unloaded body class is #529's refusal with nothing loaded;
+/// one whose load failed is `NotPorted`, naming it. Store handles stand in for the body class (only their state is
+/// read first).
 #[test]
 fn an_unloaded_or_failed_body_class_is_refused_with_nothing_loaded() {
     let mut e = env();
@@ -1728,7 +1735,7 @@ fn an_unloaded_or_failed_body_class_is_refused_with_nothing_loaded() {
     assert!(e.vm.defs.is_unloaded(&e.vm.space, cyl), "nothing loaded");
     assert!(e.vm.defs.ensure_loaded(&mut e.vm.space, cycle).is_err(), "the cycle export's load fails");
     let (missing, what) = check_refused(&e, skel, Some(cycle));
-    assert_eq!(missing, Missing::NotRead);
+    assert_eq!(missing, Missing::NotPorted);
     assert_eq!(what, crate::world::anim_node_lookup::failed_body_class("GD_ToyBody.CycleTemplate"));
 }
 
@@ -1844,11 +1851,17 @@ fn the_lookups_write_the_copies_of_aim_offset_and_the_slot_nodes() {
     assert_eq!(e.vm.space.heap.get(slot_copy).unwrap().outer, Some(mesh));
     assert_eq!(prop(&e.vm, p, "ArmBoneBlend"), Value::Object(None), "no ArmBoneBlend node");
 
+    // Gaps section 4.1: when bAnimTreeInitialised is already set (!plan.initialise), pre-order DFS find_node still
+    // resolves AimOffset to the copy while SlotNodes is empty (AnimNodes was not built).
     let mut e = env();
-    let (p, skel, _, _) = build(&mut e);
+    let (p, skel, _, aim2) = build(&mut e);
     put(&mut e.vm, skel, "bAnimTreeInitialised", Value::Bool(true));
-    let (missing, what) = with_copy(|| refused(&mut e, p));
-    assert_eq!((missing, what.as_str()), (Missing::NotRead, crate::world::anim_node_lookup::NO_TICK_LIST));
+    with_copy(|| run(&mut e, p)).unwrap();
+    let mesh2 = made_of(&e, &entries(&e, p)[1]);
+    let Value::Object(Some(copy2)) = prop(&e.vm, p, "AimOffset") else { panic!("AimOffset set via DFS fallback") };
+    assert_ne!(copy2, aim2, "the copy, not the template node");
+    assert_eq!(e.vm.space.heap.get(copy2).unwrap().outer, Some(mesh2));
+    assert!(prop(&e.vm, p, "SlotNodes").elements().unwrap().is_empty(), "SlotNodes empty when !plan.initialise");
 }
 
 /// Off authority (the plan's authority, #529 section 7 step 3), `RepMeshScale` is neither required nor written.
@@ -1996,7 +2009,7 @@ mod parent_tests;
 // ---------------------------------------------------------------------------------------------------------------
 
 use crate::world::render_hooks::{
-    CAMERA_TEST, STATIC_LIGHTMAP, GEAR_INTERFACE, GEAR_LIKENESS, GEAR_REFRESH, GEAR_UNRESOLVED, NOT_LOADED, NOT_SETTLED, PAWN_TEST,
+    STATIC_LIGHTMAP, GEAR_INTERFACE, GEAR_LIKENESS, GEAR_REFRESH, GEAR_UNRESOLVED, NOT_LOADED, NOT_SETTLED, PAWN_TEST,
     RECORD as HOOKS_RECORD, RENDER_LAYER as HOOKS_LAYER,
 };
 use crate::world::component_setters::REATTACH_OWNER;
@@ -2014,7 +2027,7 @@ fn stop_at_light(e: &mut Env, p: ObjRef, template: ObjRef) {
 }
 
 fn is_light_stop(missing: &Missing, what: &str) -> bool {
-    *missing == Missing::NotRead && what == REATTACH_OWNER
+    *missing == Missing::LayerAbsent(crate::world::component_setters::SCENE_RENDER_LAYER) && what == REATTACH_OWNER
 }
 
 /// A `WillowPlayerController` for `p`, `bIsPlayer` set and both camera bits clear: hook 2's pawn test (the pawn
@@ -2068,7 +2081,8 @@ fn hook_2_s_plan_is_not_applied_before_a_later_refusal() {
 /// The same pawn shape with its `bTickIsDisabled` set: the owner rule refuses, write-free.
 fn hook_2_refuses_a_tick_disabled_pawn(e: &mut Env, p: ObjRef) {
     put(&mut e.vm, p, "bTickIsDisabled", Value::Bool(true));
-    hooks_not_read(e, p, REATTACH_OWNER);
+    let (missing, what) = refused(e, p);
+    assert_eq!((missing, what.as_str()), (Missing::LayerAbsent(crate::world::component_setters::SCENE_RENDER_LAYER), REATTACH_OWNER));
 }
 
 /// Test 1 (and hook 1's no on the walk): Engine components do not implement the interface; nothing is written by the
@@ -2357,15 +2371,41 @@ fn hook_2_the_controller_test_reads_the_two_camera_bits() {
     }
 }
 
-/// 6.2 test 4: a plain `Engine.PlayerController` is the camera test's `NotRead`, once everything else passes.
+/// 6.2 test 4 + gaps section 2.2: a plain `Engine.PlayerController` now evaluates `UsingFirstPersonCamera`:
+/// without a `LocalPlayer` it returns `Fail` (nothing); with `Player` an `Engine.LocalPlayer` and `PlayerCamera ==
+/// None` it passes and hook 2 applies `bOwnerNoSee`.
 #[test]
-fn hook_2_an_engine_player_controller_is_the_camera_test_s_not_read() {
+fn hook_2_an_engine_player_controller_uses_the_base_camera_rule() {
     let mut e = env();
     let t = owner_no_see_template(&mut e, false);
     let p = one_made(&mut e, t);
-    let pc = e.player_controller;
-    controller_of(&mut e, p, pc, true);
-    hooks_not_read(&mut e, p, &format!("{CAMERA_TEST}PlayerController)"));
+    let pc_cls = e.player_controller;
+    controller_of(&mut e, p, pc_cls, true);
+    // Player == None -> UsingFirstPersonCamera fails -> nothing applied.
+    run(&mut e, p).unwrap();
+    let made = made_of(&e, &entries(&e, p)[0]);
+    assert_eq!(prop(&e.vm, made, "bOwnerNoSee"), Value::Bool(false));
+    // With Player = LocalPlayer and PlayerCamera == None -> passes -> hook 2 applies.
+    let mut e = env();
+    let t = owner_no_see_template(&mut e, false);
+    let p = one_made(&mut e, t);
+    let pc = controller_of(&mut e, p, pc_cls, true);
+    let lp_cls = e.vm.find_class("Engine.LocalPlayer").unwrap();
+    let lp = make(&mut e.vm, lp_cls, "LocalPlayer_0");
+    put(&mut e.vm, pc, "Player", Value::Object(Some(lp)));
+    hook_2_applies(&mut e, p);
+    // Unloaded PlayerCamera on Engine.PlayerController -> Undecided(NOT_LOADED), nothing loaded.
+    let mut e = env();
+    let t = owner_no_see_template(&mut e, false);
+    let p = one_made(&mut e, t);
+    let pc = controller_of(&mut e, p, pc_cls, true);
+    let lp_cls = e.vm.find_class("Engine.LocalPlayer").unwrap();
+    let lp = make(&mut e.vm, lp_cls, "LocalPlayer_2");
+    let (lazy_cam, _, _) = store_templates(&mut e);
+    put(&mut e.vm, pc, "Player", Value::Object(Some(lp)));
+    put(&mut e.vm, pc, "PlayerCamera", Value::Object(Some(lazy_cam)));
+    hooks_not_read(&mut e, p, NOT_LOADED);
+    assert!(e.vm.defs.is_unloaded(&e.vm.space, lazy_cam), "nothing loaded");
 }
 
 /// 6.2 test 5: a controller that is not a `PlayerController` (here on a player pawn, whose pawn test passes by class):
@@ -2406,17 +2446,24 @@ fn hook_2_both_tests_pass_and_the_setter_decides() {
     hook_2_refuses_a_tick_disabled_pawn(&mut e, p);
 }
 
-/// 6.2 test 7: a pawn of an unlisted first native class is the pawn test's `NotRead` naming it, raised only when every
-/// other part passes and the setter would write: a flag already true, or a failing controller test, is nothing; an
-/// unsettled template is the not-settled refusal first.
+/// 6.2 test 7 + gaps section 2.1: a non-`Pawn` `Engine.Actor` (such as `Test.ToyNativePawn`) is now decided `false`
+/// (`Actor::IsPlayerPawn()`), so hook 2 does nothing; a non-`Actor` object still hits `PAWN_TEST` only when it
+/// decides (a failing controller test or already-set flag is nothing; an unsettled template is `NOT_SETTLED` first).
 #[test]
 fn hook_2_an_unlisted_pawn_class_is_the_pawn_test_s_not_read_only_when_it_decides() {
     let mut e = env();
-    let p = unlisted_pawn(&mut e);
+    let p_actor = unlisted_pawn(&mut e);
     let wpc = e.willow_pc;
-    let pc = controller_of(&mut e, p, wpc, true);
+    controller_of(&mut e, p_actor, wpc, true);
     let clear = owner_no_see_template(&mut e, false);
-    assert_eq!(not_read_text(hook_2_direct(&e, p, clear)), format!("{PAWN_TEST} on Test.ToyNativePawn"));
+    assert!(!hook_2_plan(&e, p_actor, clear).unwrap(), "non-Pawn Actor fails pawn test cleanly");
+    // A class directly under Core.Object (not an Actor) still tests the undecided-order invariant.
+    let object = e.object;
+    let non_actor_cls = class(&mut e.vm, "Test.ToyNonActor", object, &[("Controller", PropKind::Object { class: object })]);
+    e.vm.space.classes.mark_native(non_actor_cls).unwrap();
+    let p = make(&mut e.vm, non_actor_cls, "NonActor_Unlisted");
+    let pc = controller_of(&mut e, p, wpc, true);
+    assert_eq!(not_read_text(hook_2_direct(&e, p, clear)), format!("{PAWN_TEST} on Test.ToyNonActor"));
     let set = owner_no_see_template(&mut e, true);
     hook_2_direct(&e, p, set).unwrap();
     put(&mut e.vm, pc, "bBehindView", Value::Bool(true));
@@ -2424,16 +2471,6 @@ fn hook_2_an_unlisted_pawn_class_is_the_pawn_test_s_not_read_only_when_it_decide
     put(&mut e.vm, pc, "bBehindView", Value::Bool(false));
     let (_, cyl, _) = store_templates(&mut e);
     assert_eq!(not_read_text(hook_2_direct(&e, p, cyl)), NOT_SETTLED);
-    // An undecided pawn test and an undecided camera test: the pawn test's, the first in gate order.
-    let engine_pc = e.player_controller;
-    controller_of(&mut e, p, engine_pc, true);
-    assert_eq!(not_read_text(hook_2_direct(&e, p, clear)), format!("{PAWN_TEST} on Test.ToyNativePawn"));
-    // A plain Engine.PlayerController alone, with a flag already true: nothing.
-    let mut e = env();
-    let t = owner_no_see_template(&mut e, true);
-    let p = one_made(&mut e, t);
-    controller_of(&mut e, p, engine_pc, true);
-    run(&mut e, p).unwrap();
 }
 
 /// 6.2 test 8: a lazy `Controller` that a test must read is the not-loaded `NotRead`, nothing loaded: a `WillowPawn`
@@ -2486,12 +2523,15 @@ fn hook_2_an_undecided_part_waits_for_every_decided_one() {
     controller_of(&mut e, p, c, true);
     let clear = owner_no_see_template(&mut e, false);
     hook_2_direct(&e, p, clear).unwrap();
-    // Test 11: an unsettled template with a camera-test class and bOwnerNoSee clear: NOT_SETTLED first.
+    // Test 11: an unsettled template with a passing Engine.PlayerController (LocalPlayer) and bOwnerNoSee clear: NOT_SETTLED first.
     let mut e = env();
     let (_, cyl, _) = store_templates(&mut e);
     let p = one_made(&mut e, cyl);
     let engine_pc = e.player_controller;
-    controller_of(&mut e, p, engine_pc, true);
+    let pc = controller_of(&mut e, p, engine_pc, true);
+    let lp_cls = e.vm.find_class("Engine.LocalPlayer").unwrap();
+    let lp = make(&mut e.vm, lp_cls, "LocalPlayer_1");
+    put(&mut e.vm, pc, "Player", Value::Object(Some(lp)));
     hooks_not_read(&mut e, p, NOT_SETTLED);
     assert!(e.vm.defs.is_unloaded(&e.vm.space, cyl), "nothing loaded");
 }
@@ -2613,14 +2653,26 @@ fn hook_3_the_same_light_environment_is_nothing() {
     assert_eq!(prop(&e.vm, made, "bNeedsReattach"), Value::Bool(false), "no setter ran");
 }
 
-/// 7.2 tests 4 and 5: a made `StaticMeshComponent` with `bAcceptsLights` set is the static-mesh `NotRead`, before any
-/// write; with `bAcceptsLights` clear it is nothing, and so is a `CylinderComponent` (not a mesh component).
+/// 7.2 tests 4 and 5 + gaps section 2.3: a made `StaticMeshComponent` with `bAcceptsLights` set is now reclassified
+/// to `LayerAbsent(STATIC_LIGHTMAP_LAYER)`, before any write; with `bAcceptsLights` clear it is nothing, and so is a
+/// `CylinderComponent` (not a mesh component).
 #[test]
-fn hook_3_a_static_mesh_component_is_not_read() {
+fn hook_3_a_static_mesh_component_is_layer_absent() {
+    use crate::world::render_hooks::{GAPS_RECORD, STATIC_LIGHTMAP_LAYER};
     let mut e = env();
     let class = e.vm.find_class("Test.ToyReattachStaticMesh").unwrap();
     let (p, _, _) = lit(&mut e, class);
-    hooks_not_read(&mut e, p, STATIC_LIGHTMAP);
+    let before = Counters::read(&e.vm);
+    match run(&mut e, p).unwrap_err() {
+        VmError::NotYet(n) => {
+            assert_eq!(
+                (n.missing, n.what.as_ref(), n.record),
+                (Missing::LayerAbsent(STATIC_LIGHTMAP_LAYER), STATIC_LIGHTMAP, GAPS_RECORD)
+            );
+        }
+        other => panic!("expected LayerAbsent, got {other:?}"),
+    }
+    assert_eq!(Counters::read(&e.vm), before, "write-free");
     let mut e = env();
     let (p, t, _) = lit(&mut e, class);
     put(&mut e.vm, t, "bAcceptsLights", Value::Bool(false));
@@ -2671,7 +2723,8 @@ fn hook_3_an_attached_template_takes_the_setter_s_attached_path() {
     let (p, t, _) = lit(&mut e, skeletal);
     put(&mut e.vm, t, "bAttached", Value::Bool(true));
     put(&mut e.vm, p, "bTickIsDisabled", Value::Bool(true));
-    hooks_not_read(&mut e, p, REATTACH_OWNER);
+    let (missing, what) = refused(&mut e, p);
+    assert_eq!((missing, what.as_str()), (Missing::LayerAbsent(crate::world::component_setters::SCENE_RENDER_LAYER), REATTACH_OWNER));
 }
 
 /// 7.2 test 7: a component `LightEnvironment` declared as an int, and a component class without the deferred
@@ -2844,7 +2897,12 @@ fn is_player_pawn_answers_by_the_pawn_test() {
     controller_of(&mut e, w, wpc, true);
     assert!(is_player_pawn(&e.vm, w).unwrap(), "a player's controller");
     let u = unlisted_pawn(&mut e);
-    assert_eq!(native_not_read(is_player_pawn(&e.vm, u)), format!("{PAWN_UNLISTED} on Test.ToyNativePawn"));
+    assert!(!is_player_pawn(&e.vm, u).unwrap(), "non-Pawn Actor answers false");
+    let object = e.object;
+    let non_actor = class(&mut e.vm, "Test.ToyNonActorPawn", object, &[("Controller", PropKind::Object { class: object })]);
+    e.vm.space.classes.mark_native(non_actor).unwrap();
+    let na = make(&mut e.vm, non_actor, "NonActor_Direct");
+    assert_eq!(native_not_read(is_player_pawn(&e.vm, na)), format!("{PAWN_UNLISTED} on Test.ToyNonActorPawn"));
     let (pc, _) = store_controllers(&mut e);
     put(&mut e.vm, w, "Controller", Value::Object(Some(pc)));
     assert_eq!(native_not_read(is_player_pawn(&e.vm, w)), PAWN_CONTROLLER_NOT_LOADED);
