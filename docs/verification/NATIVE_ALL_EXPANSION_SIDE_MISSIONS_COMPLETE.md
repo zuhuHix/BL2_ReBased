@@ -155,7 +155,7 @@ entry's status) marks them.
 ## Open questions
 
 1. **UNVERIFIED:** overrides of the current-playthrough virtual in subclasses of `WillowPlayerController` (not read;
-   the slice's controller is exactly one).
+   the slice's controller is exactly one). **Read since (2026-12-05, decision `2026-12-05-118`):** [NATIVE_GAMEPLAY_BALANCE_SKILLS_AND_VM_GAPS.md](NATIVE_GAMEPLAY_BALANCE_SKILLS_AND_VM_GAPS.md) section 4 completes the 9-UPK subclass census: `WillowPendingLevelPlayerController` is the sole subclass of `WillowPlayerController`, is pure UnrealScript (no native C++ class), and defines zero overrides of `GetCurrentPlaythrough` (`UNVERIFIED` in game).
 2. **UNVERIFIED:** whether the game's `MissionList` ever holds a record with a None mission (the native skips one;
    nothing here shows one exists).
 3. **UNVERIFIED:** whether a controller's playthrough list can hold the same mission twice (the native takes the

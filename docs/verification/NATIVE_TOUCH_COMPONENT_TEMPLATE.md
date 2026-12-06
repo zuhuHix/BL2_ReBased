@@ -260,8 +260,10 @@ and the touch ends.
 
 1. **UNVERIFIED:** every rule above.
 2. **Not read:**
-   - the component-instancing step behind class flag bit 23, and the configuration read behind bit 10;
-   - the template class check, if the construction makes one;
+   - the component-instancing step behind class flag bit 23, and the configuration read behind bit 10 *(read since in
+     [NATIVE_VM_INTERP_EVAL_GAPS.md](NATIVE_VM_INTERP_EVAL_GAPS.md) sections 4 and 5, decision `2026-12-05-76`)*;
+   - the template class check, if the construction makes one *(read since in
+     [NATIVE_VM_INTERP_EVAL_GAPS.md](NATIVE_VM_INTERP_EVAL_GAPS.md) section 3, decision `2026-12-05-76`)*;
    - `DroppedPickup`'s own `Pickupable_IsEnabled` answer;
    - the composite mesh's bounds.
 3. **Fitted:** the 16-byte alignment of `Quat` (section 2), which the layout tool aligns to 4.

@@ -1701,21 +1701,24 @@ fn check_refused(e: &Env, skel: ObjRef, body: Option<ObjRef>) -> (Missing, Strin
     (n.missing, n.what.to_string())
 }
 
-/// Review r1 of #557, item 2: the AimOffset lookup with no body class is `NotRead`. The pawn wrapper's gate needs a
-/// loaded body class, so this is reached only through `check` itself.
+/// Gaps section 4.3 (UNVERIFIED in game): `BodyClass == None` succeeds write-free, setting `HeadLookAt = None` and
+/// searching `NameId::NONE` for `AimOffset` (unnamed root fails cast -> `None`).
 #[test]
 fn no_body_class_is_not_read() {
     let mut e = env();
     let t = Anim::new(&mut e);
     put(&mut e.vm, t.root, "bParentNodeArrayBuilt", Value::Bool(true));
     let skel = skel_with(&mut e, Some(t.root));
-    let (missing, what) = check_refused(&e, skel, None);
-    assert_eq!(missing, Missing::NotRead);
-    assert_eq!(what, crate::world::anim_node_lookup::NO_BODY_CLASS);
+    let copy = planned(&e, skel);
+    let before = Counters::read(&e.vm);
+    let settled = check(&e.vm, skel, None, copy.as_ref()).unwrap();
+    assert_eq!(Counters::read(&e.vm), before, "write-free");
+    assert_eq!(settled, Settled::default());
 }
 
-/// Review r1 of #557, items 2 and 3: an unloaded body class is #529's refusal with nothing loaded; one whose load
-/// failed is `NotRead`, naming it. Store handles stand in for the body class (only their state is read first).
+/// Review r1 of #557, items 2 and 3 + gaps section 4.2: an unloaded body class is #529's refusal with nothing loaded;
+/// one whose load failed is `NotPorted`, naming it. Store handles stand in for the body class (only their state is
+/// read first).
 #[test]
 fn an_unloaded_or_failed_body_class_is_refused_with_nothing_loaded() {
     let mut e = env();
@@ -1728,7 +1731,7 @@ fn an_unloaded_or_failed_body_class_is_refused_with_nothing_loaded() {
     assert!(e.vm.defs.is_unloaded(&e.vm.space, cyl), "nothing loaded");
     assert!(e.vm.defs.ensure_loaded(&mut e.vm.space, cycle).is_err(), "the cycle export's load fails");
     let (missing, what) = check_refused(&e, skel, Some(cycle));
-    assert_eq!(missing, Missing::NotRead);
+    assert_eq!(missing, Missing::NotPorted);
     assert_eq!(what, crate::world::anim_node_lookup::failed_body_class("GD_ToyBody.CycleTemplate"));
 }
 
@@ -1844,11 +1847,17 @@ fn the_lookups_write_the_copies_of_aim_offset_and_the_slot_nodes() {
     assert_eq!(e.vm.space.heap.get(slot_copy).unwrap().outer, Some(mesh));
     assert_eq!(prop(&e.vm, p, "ArmBoneBlend"), Value::Object(None), "no ArmBoneBlend node");
 
+    // Gaps section 4.1: when bAnimTreeInitialised is already set (!plan.initialise), pre-order DFS find_node still
+    // resolves AimOffset to the copy while SlotNodes is empty (AnimNodes was not built).
     let mut e = env();
-    let (p, skel, _, _) = build(&mut e);
+    let (p, skel, _, aim2) = build(&mut e);
     put(&mut e.vm, skel, "bAnimTreeInitialised", Value::Bool(true));
-    let (missing, what) = with_copy(|| refused(&mut e, p));
-    assert_eq!((missing, what.as_str()), (Missing::NotRead, crate::world::anim_node_lookup::NO_TICK_LIST));
+    with_copy(|| run(&mut e, p)).unwrap();
+    let mesh2 = made_of(&e, &entries(&e, p)[1]);
+    let Value::Object(Some(copy2)) = prop(&e.vm, p, "AimOffset") else { panic!("AimOffset set via DFS fallback") };
+    assert_ne!(copy2, aim2, "the copy, not the template node");
+    assert_eq!(e.vm.space.heap.get(copy2).unwrap().outer, Some(mesh2));
+    assert!(prop(&e.vm, p, "SlotNodes").elements().unwrap().is_empty(), "SlotNodes empty when !plan.initialise");
 }
 
 /// Off authority (the plan's authority, #529 section 7 step 3), `RepMeshScale` is neither required nor written.
@@ -2014,7 +2023,7 @@ fn stop_at_light(e: &mut Env, p: ObjRef, template: ObjRef) {
 }
 
 fn is_light_stop(missing: &Missing, what: &str) -> bool {
-    *missing == Missing::NotRead && what == REATTACH_OWNER
+    *missing == Missing::LayerAbsent(crate::world::component_setters::SCENE_RENDER_LAYER) && what == REATTACH_OWNER
 }
 
 /// A `WillowPlayerController` for `p`, `bIsPlayer` set and both camera bits clear: hook 2's pawn test (the pawn
@@ -2068,7 +2077,8 @@ fn hook_2_s_plan_is_not_applied_before_a_later_refusal() {
 /// The same pawn shape with its `bTickIsDisabled` set: the owner rule refuses, write-free.
 fn hook_2_refuses_a_tick_disabled_pawn(e: &mut Env, p: ObjRef) {
     put(&mut e.vm, p, "bTickIsDisabled", Value::Bool(true));
-    hooks_not_read(e, p, REATTACH_OWNER);
+    let (missing, what) = refused(e, p);
+    assert_eq!((missing, what.as_str()), (Missing::LayerAbsent(crate::world::component_setters::SCENE_RENDER_LAYER), REATTACH_OWNER));
 }
 
 /// Test 1 (and hook 1's no on the walk): Engine components do not implement the interface; nothing is written by the
@@ -2671,7 +2681,8 @@ fn hook_3_an_attached_template_takes_the_setter_s_attached_path() {
     let (p, t, _) = lit(&mut e, skeletal);
     put(&mut e.vm, t, "bAttached", Value::Bool(true));
     put(&mut e.vm, p, "bTickIsDisabled", Value::Bool(true));
-    hooks_not_read(&mut e, p, REATTACH_OWNER);
+    let (missing, what) = refused(&mut e, p);
+    assert_eq!((missing, what.as_str()), (Missing::LayerAbsent(crate::world::component_setters::SCENE_RENDER_LAYER), REATTACH_OWNER));
 }
 
 /// 7.2 test 7: a component `LightEnvironment` declared as an int, and a component class without the deferred

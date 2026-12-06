@@ -224,10 +224,23 @@ fn write(vm: &mut Vm, o: ObjRef, name: &str, v: Value) -> Result<(), VmError> {
     Ok(())
 }
 
-/// Whether `o` is an unloaded/failed definition handle or a slotless stand-in whose class has slots.
-/// Non-empty truncated runtime objects are not marked unloaded so `HeapError::SlotMissing` propagates.
+/// Whether `o` is an unloaded/failed definition handle, a slotless stand-in whose class has slots, or a short
+/// `Origin::Resource` stand-in. Non-empty truncated `Origin::Runtime` objects are not marked unloaded so
+/// `HeapError::SlotMissing` propagates.
 fn is_unloaded(vm: &Vm, o: ObjRef) -> bool {
-    ow_world::touch_trace::is_unloaded(vm, o) || vm.defs.is_failed(&vm.space, o)
+    if vm.defs.is_unloaded(&vm.space, o) || vm.defs.is_failed(&vm.space, o) {
+        return true;
+    }
+    let Ok(x) = vm.space.heap.get(o) else {
+        return false;
+    };
+    let Some(layout) = vm.space.classes.get_layout(x.class) else {
+        return false;
+    };
+    let slotless = x.slots.is_empty() && layout.slot_count() > 0;
+    let short_resource =
+        matches!(x.origin, ow_object::heap::Origin::Resource { .. }) && x.slots.len() < layout.slot_count() as usize;
+    slotless || short_resource
 }
 
 // --- 1. The harness HUD ---------------------------------------------------------------------------------------------
