@@ -494,18 +494,134 @@ fn bind_overrides_refuses_a_vm_that_lacks_the_script_functions() {
 }
 
 #[test]
-fn calculate_weapon_base_values_without_a_type_is_not_read() {
+fn calculate_weapon_base_values_without_a_type_writes_zero_bases_and_scales_momentum() {
+    // On a minimal weapon missing the 22 base attributes, refusal is a write-free VmError::Script.
     let mut w = World::new();
     let (_, bases) = declare_and_bind(&mut w);
     let weapon = w.weapon(None, &[]);
+    let before = w.vm.space.heap.committed_writes();
     let e = w.vm.call(bases, Some(weapon), vec![]).unwrap_err();
-    assert!(e.to_string().contains("without a WeaponTypeDefinition"), "{e}");
-    assert_eq!(missing(e), Missing::NotRead);
+    assert!(matches!(e, VmError::Script { ref message, .. } if message.contains("declares no")), "{e:?}");
+    assert_eq!(w.vm.space.heap.committed_writes(), before, "missing attribute refusal must be write-free");
     // With a type the override reaches ow-items' rule, which reads the type's fields: this invented type has none.
     let t = w.definition("Test.Type", vec![]);
     let weapon = w.weapon(Some(t), &[]);
     let e = w.vm.call(bases, Some(weapon), vec![]).unwrap_err();
     assert!(e.to_string().contains("declares no"), "{e}");
+
+    // Full weapon with all 22 non-overheat attributes + 3 overheat attributes (section 4.2):
+    let mut w = World::new();
+    let engine_weapon = w.class("Engine.Weapon");
+    let modifier = w.class("Core.AttributeModifier");
+    let wdata = w.vm.space.classes.struct_by_path("Test.WeaponDefinitionData").unwrap();
+    let applied = w.vm.space.classes.struct_by_path(APPLIED_STRUCT).unwrap();
+    let all_22: [(&str, bool); 22] = [
+        ("ShotCost", true),
+        ("ClipSize", true),
+        ("InstantHitDamage", false),
+        ("InstantHitMomentum", false),
+        ("ProjectilesPerShot", true),
+        ("MeleeDamage", false),
+        ("BaseStatusEffectChanceModifier", false),
+        ("StatusEffectDamage", false),
+        ("ExtraShotDelay", false),
+        ("AimError", false),
+        ("Spread", false),
+        ("PerShotAccuracyImpulse", false),
+        ("WeaponRange", false),
+        ("FireInterval", false),
+        ("BurstInterval", false),
+        ("AutomaticBurstCount", true),
+        ("BurstShotAccuracyImpulseScale", false),
+        ("ReloadTime", false),
+        ("EquipTime", false),
+        ("PutDownTime", false),
+        ("ZoomedEndFOV", false),
+        ("ZoomedRate", false),
+    ];
+    let overheat = ["OverheatRegenDelay", "FireRegenDelay", "RegenRate"];
+    let mut decls = vec![
+        decl(&mut w.vm.space, "DefinitionData", PropKind::Struct(wdata), 0),
+        decl(
+            &mut w.vm.space,
+            "ExternalAttributeModifiers",
+            PropKind::Array(Box::new(PropKind::Struct(applied))),
+            0,
+        ),
+    ];
+    for &(name, is_int) in &all_22 {
+        decls.extend(stack(&mut w.vm.space, name, is_int, modifier));
+    }
+    for &name in &overheat {
+        decls.extend(stack(&mut w.vm.space, name, false, modifier));
+    }
+    let full_cls = w
+        .vm
+        .space
+        .classes
+        .define("Test.FullWillowWeapon", Some(engine_weapon), decls)
+        .unwrap();
+    for &(name, _) in &all_22 {
+        link(&mut w.vm.space, full_cls, name);
+    }
+    for &name in &overheat {
+        link(&mut w.vm.space, full_cls, name);
+    }
+    let full = w.vm.space.alloc(full_cls, "FullWeapon", None, Origin::Runtime).unwrap();
+    let data = w.st("Test.WeaponDefinitionData", vec![("WeaponTypeDefinition", Value::Object(None))]);
+    w.set(full, "DefinitionData", data);
+    // Seed non-zero bases on all 25 attributes.
+    for &(name, is_int) in &all_22 {
+        let v = if is_int { Value::Int(9) } else { Value::Float(9.0) };
+        w.set(full, &format!("{name}BaseValue"), v.clone());
+        w.set(full, name, v);
+    }
+    for &name in &overheat {
+        w.set(full, &format!("{name}BaseValue"), Value::Float(7.5));
+        w.set(full, name, Value::Float(7.5));
+    }
+    // Add a +5.0 PostAdd modifier on InstantHitMomentum so step 2 yields effective 5.0 and step 5 writes base 500.0!
+    let mod_obj = w.obj("Core.AttributeModifier", "MomentumAdd");
+    w.set(mod_obj, "Type", Value::Byte(2)); // PostAdd
+    w.set(mod_obj, "Value", Value::Float(5.0));
+    w.set(full, "InstantHitMomentumModifierStack", Value::array(vec![Value::Object(Some(mod_obj))]));
+
+    calculate_weapon_base_values(&mut w.vm, full).unwrap();
+    for &(name, is_int) in &all_22 {
+        if name == "InstantHitMomentum" {
+            assert_eq!(w.get(full, "InstantHitMomentumBaseValue"), Value::Float(500.0));
+            assert_eq!(w.get(full, "InstantHitMomentum"), Value::Float(505.0));
+        } else if is_int {
+            assert_eq!(w.get(full, &format!("{name}BaseValue")), Value::Int(0), "{name}");
+            assert_eq!(w.get(full, name), Value::Int(0), "{name}");
+        } else {
+            assert_eq!(w.get(full, &format!("{name}BaseValue")), Value::Float(0.0), "{name}");
+            assert_eq!(w.get(full, name), Value::Float(0.0), "{name}");
+        }
+    }
+    for &name in &overheat {
+        assert_eq!(w.get(full, &format!("{name}BaseValue")), Value::Float(7.5), "{name} untouched");
+        assert_eq!(w.get(full, name), Value::Float(7.5), "{name} untouched");
+    }
+
+    // Write-free preflight: overflowing InstantHitMomentum * 100.0 or a malformed modifier stack in an after-momentum
+    // attribute must fail with zero committed_writes and leave all 22 bases untouched.
+    w.set(full, "ShotCostBaseValue", Value::Int(9));
+    w.set(full, "ShotCost", Value::Int(9));
+    w.set(mod_obj, "Value", Value::Float(f32::MAX));
+    let before_overflow = w.vm.space.heap.committed_writes();
+    assert!(matches!(calculate_weapon_base_values(&mut w.vm, full), Err(VmError::Script { .. })));
+    assert_eq!(w.vm.space.heap.committed_writes(), before_overflow, "overflowing momentum must be write-free");
+    assert_eq!(w.get(full, "ShotCostBaseValue"), Value::Int(9));
+
+    // Malformed modifier element in an after_plan attribute stack (`ZoomedRateModifierStack`) must also be write-free.
+    w.set(mod_obj, "Value", Value::Float(5.0));
+    let zoom_stack = w.vm.space.prop(full_cls, "ZoomedRateModifierStack").unwrap();
+    *w.vm.space.slot_mut(full, PropAddr::scalar(zoom_stack)).unwrap() = Value::array(vec![Value::Int(42)]);
+    let before_bad_stack = w.vm.space.heap.committed_writes();
+    assert!(matches!(calculate_weapon_base_values(&mut w.vm, full), Err(VmError::Script { .. })));
+    assert_eq!(w.vm.space.heap.committed_writes(), before_bad_stack, "bad after_plan stack must be write-free");
+    assert_eq!(w.get(full, "ShotCostBaseValue"), Value::Int(9));
 }
 
 #[test]
@@ -587,27 +703,108 @@ fn an_item_whose_part_records_exist_applies_only_its_definition() {
     assert_eq!(w.float(c, "Bonus"), 2.0);
 }
 
+/// Section 4.1: `ApplyExternalSlotEffectModifiers` applies qualifying `AttributeSlots`
+/// (`bActivated && bExternalSlot && !bRunEffectsAsSkill && AttributeToModify != None`), resolves via
+/// `OptionalOverrideContextSource` falling back to `ContextSource`, appends to `ExternalAttributeModifiers`, and
+/// never touches `AppliedAttributeSlotEffects`.
 #[test]
-fn an_external_slot_is_not_yet_and_a_skill_or_internal_slot_is_nothing_to_apply() {
+fn external_slots_apply_qualifying_slots_and_skip_internal_inactive_and_skill_slots() {
     let mut w = World::new();
-    let def = w.definition("Test.ClassMod", vec![]);
-    let slot = |w: &mut World, external, skill| {
+    let obj_cls = w.class("Core.Object");
+    let obj_k = PropKind::Object { class: obj_cls };
+    let byte_k = PropKind::Byte { enum_: None };
+    let applied_ty = w.vm.space.classes.struct_by_path(APPLIED_STRUCT).unwrap();
+    let idata_ty = w.vm.space.classes.struct_by_path("Test.ItemDefinitionData").unwrap();
+    let slot_struct_decls = vec![
+        decl(&mut w.vm.space, "bActivated", PropKind::Bool, 0),
+        decl(&mut w.vm.space, "bExternalSlot", PropKind::Bool, 0),
+        decl(&mut w.vm.space, "bRunEffectsAsSkill", PropKind::Bool, 0),
+        decl(&mut w.vm.space, "AttributeToModify", obj_k.clone(), 0),
+        decl(&mut w.vm.space, "ModifierType", byte_k, 0),
+        decl(&mut w.vm.space, "ComputedModifierValue", PropKind::Float, 0),
+    ];
+    let slot_ty = w
+        .vm
+        .space
+        .classes
+        .define_struct("Test.InitializedSlot", None, slot_struct_decls)
+        .unwrap();
+    let item_base = w.class("Engine.WillowInventory");
+    let rec_arr = PropKind::Array(Box::new(PropKind::Struct(applied_ty)));
+    let slotted_decls = vec![
+        decl(&mut w.vm.space, "DefinitionData", PropKind::Struct(idata_ty), 0),
+        decl(&mut w.vm.space, "ExternalAttributeModifiers", rec_arr.clone(), 0),
+        decl(&mut w.vm.space, "PartExternalAttributeModifiers", rec_arr.clone(), 0),
+        decl(&mut w.vm.space, "AppliedAttributeSlotEffects", rec_arr, 0),
+        decl(&mut w.vm.space, "AttributeSlots", PropKind::Struct(slot_ty), 0).with_array_dim(6),
+    ];
+    let slotted_cls = w
+        .vm
+        .space
+        .classes
+        .define("Test.SlottedItem", Some(item_base), slotted_decls)
+        .unwrap();
+    let def_base = w.class("Test.Definition");
+    let def_decls = vec![decl(&mut w.vm.space, "AttributeSlotMaxActivated", PropKind::Int, 0)];
+    let def_cls = w
+        .vm
+        .space
+        .classes
+        .define("Test.SlottedDef", Some(def_base), def_decls)
+        .unwrap();
+    let def = w.vm.space.alloc(def_cls, "ClassModDef", None, Origin::Runtime).unwrap();
+    w.set(def, "AttributeSlotMaxActivated", Value::Int(5));
+
+    let item = w.vm.space.alloc(slotted_cls, "SlottedClassMod", None, Origin::Runtime).unwrap();
+    let data = w.st("Test.ItemDefinitionData", vec![("ItemDefinition", Value::Object(Some(def)))]);
+    w.set(item, "DefinitionData", data);
+    let pawn = w.pawn;
+    w.set(item, "Instigator", Value::Object(Some(pawn)));
+
+    // Seed AppliedAttributeSlotEffects with one sentinel record to confirm external slots never touch it.
+    let sentinel = AppliedEffect {
+        context: w.pawn,
+        attribute: w.controller_bonus,
+        modifier: w.obj("Core.AttributeModifier", "InternalSentinel"),
+    };
+    let sentinel_val = Value::array(applied_values(&w.vm, applied_ty, &Applied(vec![sentinel])).unwrap());
+    w.set(item, "AppliedAttributeSlotEffects", sentinel_val.clone());
+
+    let attr = w.controller_bonus;
+    let slots_prop = w.vm.space.prop(slotted_cls, "AttributeSlots").unwrap();
+    let make_slot = |w: &mut World, act: bool, ext: bool, skill: bool, a: Option<ObjRef>, val: f32| {
         w.st(
-            "Test.AttributeSlotEffectData",
-            vec![("bExternalSlot", Value::Bool(external)), ("bRunEffectsAsSkill", Value::Bool(skill))],
+            "Test.InitializedSlot",
+            vec![
+                ("bActivated", Value::Bool(act)),
+                ("bExternalSlot", Value::Bool(ext)),
+                ("bRunEffectsAsSkill", Value::Bool(skill)),
+                ("AttributeToModify", Value::Object(a)),
+                ("ModifierType", Value::Byte(2)), // PostAdd
+                ("ComputedModifierValue", Value::Float(val)),
+            ],
         )
     };
-    let quiet = vec![slot(&mut w, false, false), slot(&mut w, true, true)];
-    w.set(def, "AttributeSlotEffects", Value::array(quiet));
-    let item = w.item(Some(def), &[]);
-    assert!(apply_item_external_effects(&mut w.vm, item).is_ok());
-    let def2 = w.definition("Test.ClassMod2", vec![]);
-    let loud = vec![slot(&mut w, true, false)];
-    w.set(def2, "AttributeSlotEffects", Value::array(loud));
-    let item2 = w.item(Some(def2), &[]);
+    let cases = [
+        make_slot(&mut w, true, true, false, Some(attr), 3.0),   // slot 0: qualifies!
+        make_slot(&mut w, false, true, false, Some(attr), 10.0), // slot 1: inactive -> skip
+        make_slot(&mut w, true, false, false, Some(attr), 20.0), // slot 2: internal -> skip
+        make_slot(&mut w, true, true, true, Some(attr), 30.0),   // slot 3: skill -> skip
+        make_slot(&mut w, true, true, false, None, 40.0),        // slot 4: None attr -> skip
+        make_slot(&mut w, true, true, false, Some(attr), 50.0),  // slot 5: past MaxSlotsActivated (5) -> skip
+    ];
+    for (i, s) in cases.into_iter().enumerate() {
+        w.vm.space.write(item, PropAddr::element(slots_prop, i as u32), s).unwrap();
+    }
+
+    let out = apply_item_external_effects(&mut w.vm, item).unwrap();
+    assert_eq!(out, ExternalOutcome::Applied { records: 1, part_records: 0 });
+    assert_eq!(w.float(w.controller, "Bonus"), 3.0);
+    assert_eq!(w.records(item, "ExternalAttributeModifiers").0.len(), 1);
     assert_eq!(
-        missing(apply_item_external_effects(&mut w.vm, item2).unwrap_err()),
-        Missing::NotRead
+        w.get(item, "AppliedAttributeSlotEffects"),
+        sentinel_val,
+        "ApplyExternalSlotEffectModifiers must never touch AppliedAttributeSlotEffects"
     );
 }
 
@@ -687,26 +884,78 @@ fn a_failed_item_apply_takes_back_what_it_added_and_a_retry_fails_again() {
 }
 
 #[test]
-fn an_external_slot_refuses_before_any_effect_is_applied() {
+fn a_failing_external_slot_rolls_back_earlier_effects_all_or_nothing() {
     let mut w = World::new();
+    let obj_cls = w.class("Core.Object");
+    let obj_k = PropKind::Object { class: obj_cls };
+    let byte_k = PropKind::Byte { enum_: None };
+    let applied_ty = w.vm.space.classes.struct_by_path(APPLIED_STRUCT).unwrap();
+    let idata_ty = w.vm.space.classes.struct_by_path("Test.ItemDefinitionData").unwrap();
+    let slot_struct_decls = vec![
+        decl(&mut w.vm.space, "bActivated", PropKind::Bool, 0),
+        decl(&mut w.vm.space, "bExternalSlot", PropKind::Bool, 0),
+        decl(&mut w.vm.space, "bRunEffectsAsSkill", PropKind::Bool, 0),
+        decl(&mut w.vm.space, "AttributeToModify", obj_k, 0),
+        decl(&mut w.vm.space, "ModifierType", byte_k, 0),
+        decl(&mut w.vm.space, "ComputedModifierValue", PropKind::Float, 0),
+    ];
+    let slot_ty = w
+        .vm
+        .space
+        .classes
+        .define_struct("Test.RollbackSlot", None, slot_struct_decls)
+        .unwrap();
+    let item_base = w.class("Engine.WillowInventory");
+    let rec_arr = PropKind::Array(Box::new(PropKind::Struct(applied_ty)));
+    let slotted_decls = vec![
+        decl(&mut w.vm.space, "DefinitionData", PropKind::Struct(idata_ty), 0),
+        decl(&mut w.vm.space, "ExternalAttributeModifiers", rec_arr.clone(), 0),
+        decl(&mut w.vm.space, "PartExternalAttributeModifiers", rec_arr, 0),
+        decl(&mut w.vm.space, "AttributeSlots", PropKind::Struct(slot_ty), 0).with_array_dim(1),
+    ];
+    let slotted_cls = w
+        .vm
+        .space
+        .classes
+        .define("Test.RollbackSlottedItem", Some(item_base), slotted_decls)
+        .unwrap();
     let good = w.controller_bonus;
+    let unread = w.unread_attribute();
     let e1 = w.effect(Some(good), 2, 2.0);
     let def = w.definition("Test.ClassMod", vec![e1]);
-    let slot = w.st(
-        "Test.AttributeSlotEffectData",
-        vec![("bExternalSlot", Value::Bool(true)), ("bRunEffectsAsSkill", Value::Bool(false))],
-    );
-    w.set(def, "AttributeSlotEffects", Value::array(vec![slot]));
     let e2 = w.effect(Some(good), 2, 0.5);
     let part = w.definition("Test.Part", vec![e2]);
-    let item = w.item(Some(def), &[part]);
+    let item = w.vm.space.alloc(slotted_cls, "RollbackItem", None, Origin::Runtime).unwrap();
+    let data = w.st(
+        "Test.ItemDefinitionData",
+        vec![
+            ("ItemDefinition", Value::Object(Some(def))),
+            (ITEM_PART_FIELDS[0], Value::Object(Some(part))),
+        ],
+    );
+    w.set(item, "DefinitionData", data);
+    let pawn = w.pawn;
+    w.set(item, "Instigator", Value::Object(Some(pawn)));
+    let bad_slot = w.st(
+        "Test.RollbackSlot",
+        vec![
+            ("bActivated", Value::Bool(true)),
+            ("bExternalSlot", Value::Bool(true)),
+            ("bRunEffectsAsSkill", Value::Bool(false)),
+            ("AttributeToModify", Value::Object(Some(unread))),
+            ("ModifierType", Value::Byte(2)),
+            ("ComputedModifierValue", Value::Float(1.0)),
+        ],
+    );
+    let slots_prop = w.vm.space.prop(slotted_cls, "AttributeSlots").unwrap();
+    w.vm.space.write(item, PropAddr::element(slots_prop, 0), bad_slot).unwrap();
     let c = w.controller;
     let before = w.get(c, "BonusModifierStack");
     assert_eq!(missing(apply_item_external_effects(&mut w.vm, item).unwrap_err()), Missing::NotRead);
     assert_eq!(w.float(c, "Bonus"), 0.0);
     assert_eq!(w.get(c, "BonusModifierStack"), before, "the stack is unchanged after the Err");
     assert!(w.records(item, "ExternalAttributeModifiers").0.is_empty());
-    assert_eq!(missing(apply_item_external_effects(&mut w.vm, item).unwrap_err()), Missing::NotRead);
+    assert!(w.records(item, "PartExternalAttributeModifiers").0.is_empty());
 }
 
 #[test]
@@ -752,7 +1001,7 @@ fn unequip_tries_every_record_and_empties_both_arrays_before_it_reports_the_firs
     own.0.insert(0, stray);
     let v = Value::array(applied_values(&w.vm, ty, &own).unwrap());
     w.set(item, "ExternalAttributeModifiers", v);
-    assert_eq!(missing(remove_item_external_effects(&mut w.vm, item).unwrap_err()), Missing::NotRead);
+    assert_eq!(missing(remove_item_external_effects(&mut w.vm, item).unwrap_err()), Missing::NotPorted);
     assert_eq!(w.float(c, "Bonus"), 0.0, "the records after the failing one were removed");
     assert!(w.records(item, "ExternalAttributeModifiers").0.is_empty());
     assert!(w.records(item, "PartExternalAttributeModifiers").0.is_empty());

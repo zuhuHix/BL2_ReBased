@@ -1565,7 +1565,7 @@ fn o3_a_hand_defined_owner_class() {
     class(&mut vm, "Test.ToyHandOwner", stand_in, &[]);
     let (mut x, comp, root, _, _) = owner_case(vm, "Test.ToyHandOwner");
     let e = not_yet(refused_clean(&mut x, comp, root));
-    assert_eq!(e.missing, Missing::NotRead);
+    assert_eq!(e.missing, Missing::NotPorted);
     assert!(e.what.contains("engine-native class Test.ToyNativeBase"), "{}", e.what);
 }
 
@@ -1697,7 +1697,7 @@ fn o7_a_resolved_no() {
     vm.space.classes.mark_native(plain).unwrap();
     let (mut x, comp, root, _, _) = owner_case(vm, "GearboxFramework.ToyPlain");
     let e = not_yet(refused_clean(&mut x, comp, root));
-    assert_eq!(e.missing, Missing::NotRead);
+    assert_eq!(e.missing, Missing::NotPorted);
     assert!(e.what.contains("engine-native class GearboxFramework.ToyPlain"), "{}", e.what);
 }
 
@@ -2117,7 +2117,7 @@ fn a_static_array_target_member_is_refused() {
 
 // ---- Lane IMPL-COPY-COMPONENT-PASS: step 5, the component pass and the per-bone control arrays -------------------
 
-use crate::world::control_arrays::{MORPH_SETS, TAG_COLLISION as CONTROL_TAG_COLLISION, TOO_MANY_LISTS};
+use crate::world::control_arrays::MORPH_SETS;
 
 /// The diamond with the owner's event answered, a component holding a mesh whose skeleton is `parents`, and the
 /// tree's lists set to `lists` (a bone name or None, and the head control).
@@ -2276,17 +2276,32 @@ fn a_shared_post_physics_control_still_stops_the_later_chain() {
     assert_eq!(listed(&x, comp, &[p, head, tail]), vec![p, head], "the shared one once; the tail after it never");
 }
 
-/// Tests 8 and 9: 256 lists (this lane's `NotRead`), and a chain that loops (the copy's own gather's `VmError::Script`,
-/// #557's rule; the note at 5196fcec adds no refusal of its own): each before any write, counters unchanged.
+/// Tests 8 and 9: >255 control lists follow native `(u8)i` truncation (`NATIVE_WORLD_LEVEL_CONTROL_AND_SPAWN_GAPS.md`
+/// section 5.1, UNVERIFIED in game: index 255 stores `255 == NO_LIST`, allowing index 256 to overwrite that bone with
+/// `0` while index 255's chain still appends its control, and index 257 writes `1`), while a looping chain is still
+/// refused (`VmError::Script`) before any write.
 #[test]
 fn too_many_lists_and_a_looping_chain_are_refused_before_any_write() {
     let mut x = Fx::new();
-    let k = chain(&mut x, 1);
-    let lists: Vec<(Option<&str>, Option<ObjRef>)> = (0..256).map(|_| (Some("B1"), Some(k[0]))).collect();
+    let k = chain(&mut x, 3);
+    // 255 padding lists targeting an unknown bone, then index 255 (B1, k[0]), index 256 (B1, k[1]), index 257 (B2, k[2]).
+    let mut lists: Vec<(Option<&str>, Option<ObjRef>)> = (0..255).map(|_| (Some("NoSuchBone"), None)).collect();
+    lists.push((Some("B1"), Some(k[0]))); // i = 255 -> (u8)255 == NO_LIST
+    lists.push((Some("B1"), Some(k[1]))); // i = 256 -> (u8)0, overwrites B1 because B1 still held NO_LIST (255)
+    lists.push((Some("B2"), Some(k[2]))); // i = 257 -> (u8)1
     let (t, comp) = arrays_fx(&mut x, &five_bones(), &lists);
-    let n = not_yet(refused_clean(&mut x, comp, t.root));
+    let (_, map) = instance_with_map(&mut x.vm, comp, t.root).unwrap();
     skeleton_for_tests(None);
-    assert_eq!((&*n.what, n.missing), (TOO_MANY_LISTS, Missing::NotRead));
+    assert_eq!(bytes(&x.get(comp, "SkelControlIndex")), vec![255, 0, 1, 255, 255]);
+    assert_eq!(
+        x.get(comp, "SkelControlTickArray"),
+        Value::array(vec![
+            Value::Object(Some(map[&k[0]])),
+            Value::Object(Some(map[&k[1]])),
+            Value::Object(Some(map[&k[2]])),
+        ]),
+        "index 255's chain still ran and appended its control before index 256 overwrote B1"
+    );
     let mut x = Fx::new();
     let k = chain(&mut x, 2);
     let (t, comp) = arrays_fx(&mut x, &five_bones(), &[(Some("B1"), Some(k[0]))]);
@@ -2298,17 +2313,28 @@ fn too_many_lists_and_a_looping_chain_are_refused_before_any_write() {
     skeleton_for_tests(None);
 }
 
-/// Test 14: a template control whose saved `ControlTickTag` equals the component's `TickTag` + 2 is the collision
-/// `NotRead`, before any write.
+/// Test 14: a template control whose saved `ControlTickTag` already equals the component's `TickTag` + 2 is skipped
+/// without error or duplicate append, while `bPostPhysicsController` and `NextControl` still run
+/// (`NATIVE_WORLD_LEVEL_CONTROL_AND_SPAWN_GAPS.md` section 5.2, UNVERIFIED in game).
 #[test]
 fn a_template_control_with_the_next_control_tag_is_refused() {
     let mut x = Fx::new();
     let k = chain(&mut x, 2);
     let (t, comp) = arrays_fx(&mut x, &five_bones(), &[(Some("B1"), Some(k[0]))]);
     x.set(k[1], "ControlTickTag", Value::Int(2));
-    let n = not_yet(refused_clean(&mut x, comp, t.root));
+    x.set(k[1], "bPostPhysicsController", Value::Bool(true));
+    let (_, map) = instance_with_map(&mut x.vm, comp, t.root).unwrap();
     skeleton_for_tests(None);
-    assert_eq!((&*n.what, n.missing, n.record), (CONTROL_TAG_COLLISION, Missing::NotRead, crate::world::control_arrays::RECORD));
+    assert_eq!(
+        x.get(comp, "SkelControlTickArray"),
+        Value::array(vec![Value::Object(Some(map[&k[0]]))]),
+        "k[1] already carrying tag 2 is skipped without error or duplicate append"
+    );
+    assert_eq!(
+        bytes(&x.get(comp, "PostPhysSkelControlIndex")),
+        vec![255, 0, 255, 255, 255],
+        "bPostPhysicsController still populates PostPhysSkelControlIndex even when ControlTickTag == tag"
+    );
 }
 
 /// Test 15: `InitTag` is the root's `NodeInitTag` + 1, and the two per-node arrays hold the tick list's length of zeros
@@ -2410,7 +2436,7 @@ fn a_maya_shaped_tree_gives_the_note_s_arrays() {
 
 // ---- Lane FIX-BODY-COMPOSITION-LOOKUP-STALE: the body composition's lookups over the copy ---------------------------
 
-use crate::world::anim_node_lookup::{NO_BODY_CLASS, NO_TICK_LIST, Settled, apply, lookups};
+use crate::world::anim_node_lookup::{Settled, apply, lookups, lookups_with_stance};
 
 /// An invented body class with `AimOffsetNodeName` and `HeadLookAtName` (None by default).
 fn body_class(x: &mut Fx, aim: &str, head: &str) -> ObjRef {
@@ -2510,23 +2536,60 @@ fn slot_nodes_are_the_tick_list_s_slots_in_tick_order() {
     assert_eq!(s.aim_offset, None);
 }
 
-/// The refusals kept: a planned copy with no tick list (the component already initialised) and no body class, each
-/// `NotRead`, with the counters unchanged.
+/// Gaps section 4.1 & 4.3 (UNVERIFIED in game):
+/// - `BodyClass == None` resolves `ArmBoneBlend`, `LeftHandIK`, `bUsingFootIK`, `SlotNodes` normally, sets
+///   `HeadLookAt = None`, and resolves `AimOffset` via `CurrentStance.AimOffsetName -> BodyClass.AimOffsetNodeName -> None`.
+/// - `!plan.initialise` (`bAnimTreeInitialised == true`) traverses pre-order DFS `[template] + nodes` for `find_node`,
+///   keeps `find_control`, and leaves `SlotNodes` empty.
 #[test]
 fn no_tick_list_and_no_body_class_are_not_read() {
     let mut x = Fx::new();
+    let object = x.object;
+    class(&mut x.vm, "Test.ToyStance", object, &[("AimOffsetName", PropKind::Name)]);
+    let body_aim = x.obj(AIM_OFFSET_CLASS);
+    let stance_aim = x.obj(AIM_OFFSET_CLASS);
+    let slot = x.obj("Engine.AnimNodeSlot");
+    slots_of(&mut x, slot, &[(None, 1.0, false, 1.0)]);
+    named(&mut x, body_aim, "BodyAim");
+    named(&mut x, stance_aim, "StanceAim");
     let t = diamond(&mut x);
+    x.children(t.b, &[Some(body_aim), Some(stance_aim), Some(slot)]);
+    let head = control_of(&mut x, "WillowGame.WillowSkelControl_LookAtActor", "LookHead");
+    let foot = control_of(&mut x, "Engine.SkelControlBase", "WillowFootIK");
+    set_lists(&mut x, t.root, &[(None, Some(head)), (None, Some(foot))]);
     let comp = x.component();
-    match looked_up(&x, comp, t.root, None) {
-        Err(VmError::NotYet(n)) => assert_eq!((&*n.what, n.missing), (NO_BODY_CLASS, Missing::NotRead)),
-        other => panic!("{other:?}"),
-    }
+
+    // 1. BodyClass == None and CurrentStance == None: HeadLookAt is None, AimOffset searches NameId::NONE (root fails cast -> None),
+    //    foot_ik and SlotNodes still populate.
+    let s_none = looked_up(&x, comp, t.root, None).unwrap();
+    assert_eq!(s_none.head_look_at, None);
+    assert_eq!(s_none.aim_offset, None);
+    assert!(s_none.foot_ik);
+    assert_eq!(s_none.slots, vec![slot]);
+
+    // 2. BodyClass == None with CurrentStance.AimOffsetName == "StanceAim": AimOffset finds stance_aim, HeadLookAt stays None.
+    let stance = x.obj("Test.ToyStance");
+    let stance_name = x.vm.space.names.intern("StanceAim");
+    x.set(stance, "AimOffsetName", Value::Name(stance_name));
+    let p_init = plan(&x.vm, comp, t.root).unwrap();
+    let s_stance_only = lookups_with_stance(&x.vm, &p_init, None, Some(stance)).unwrap();
+    assert_eq!(s_stance_only.aim_offset, Some(stance_aim));
+    assert_eq!(s_stance_only.head_look_at, None);
+
+    // 3. CurrentStance.AimOffsetName takes precedence over BodyClass.AimOffsetNodeName while HeadLookAt still uses BodyClass.
+    let body = body_class(&mut x, "BodyAim", "LookHead");
+    let s_both = lookups_with_stance(&x.vm, &p_init, Some(body), Some(stance)).unwrap();
+    assert_eq!(s_both.aim_offset, Some(stance_aim));
+    assert_eq!(s_both.head_look_at, Some(head));
+
+    // 4. !plan.initialise (bAnimTreeInitialised == true): pre-order DFS find_node finds BodyAim, find_control finds LookHead,
+    //    and SlotNodes is empty (section 4.1).
     x.set(comp, "bAnimTreeInitialised", Value::Bool(true));
-    let body = body_class(&mut x, "AimOffset", "None");
-    match looked_up(&x, comp, t.root, Some(body)) {
-        Err(VmError::NotYet(n)) => assert_eq!((&*n.what, n.missing), (NO_TICK_LIST, Missing::NotRead)),
-        other => panic!("{other:?}"),
-    }
+    let s_uninit = looked_up(&x, comp, t.root, Some(body)).unwrap();
+    assert_eq!(s_uninit.aim_offset, Some(body_aim));
+    assert_eq!(s_uninit.head_look_at, Some(head));
+    assert!(s_uninit.foot_ik);
+    assert!(s_uninit.slots.is_empty(), "SlotNodes must be empty when AnimNodes is uninitialised");
 }
 
 /// The writes: after the attach's copy (`instance_with_map`), `apply` writes the copies, outered to the component,

@@ -1,11 +1,10 @@
-//! Tests of `GetInventoryDefinition` (NATIVE_INVENTORY_DEFINITION.md section 3) on invented classes and objects
-//! (AGENTS.md rule 9), in both parity modes. The class paths are the note's; which classes extend which, and which
-//! declare a broken `DefinitionData`, is invented so that each step of section 3 has a case.
+//! Tests of `GetInventoryDefinition` and `GetManufacturer` class-hierarchy dispatch
+//! (`NATIVE_INVENTORY_DEFINITION_GAPS.md` sections 2 & 6(1)) on invented classes and objects (AGENTS.md rule 9), in
+//! both parity modes.
 
 use std::rc::Rc;
 
 use ow_attr::AttributeSystem;
-use ow_core::notyet::Missing;
 use ow_core::{ObjectPath, ParityMode};
 use ow_defs::DefStore;
 use ow_object::heap::{ObjectSpace, Origin};
@@ -19,7 +18,7 @@ use super::*;
 
 struct W {
     vm: Vm,
-    /// `WeaponTypeDefinition` alone, `ItemDefinition` alone, and both (item field first).
+    /// `WeaponTypeDefinition`, `ItemDefinition`, and both (item field first).
     wdata: StructId,
     idata: StructId,
     both: StructId,
@@ -32,10 +31,9 @@ fn decl(space: &mut ObjectSpace, name: &str, kind: PropKind) -> PropertyDecl {
 }
 
 fn world(mode: ParityMode) -> W {
-    world_spelled(mode, INVENTORY_BASE, "WillowGame.WillowWeapon")
+    world_spelled(mode, INVENTORY_BASE, WILLOW_WEAPON)
 }
 
-/// The world with the base and `WillowWeapon` defined under the spellings `base_path` and `weapon_path`.
 fn world_spelled(mode: ParityMode, base_path: &str, weapon_path: &str) -> W {
     let mut space = ObjectSpace::new();
     let object = space.classes.define("Core.Object", None, vec![]).unwrap();
@@ -44,12 +42,24 @@ fn world_spelled(mode: ParityMode, base_path: &str, weapon_path: &str) -> W {
         let d = fields.iter().map(|n| decl(space, n, obj.clone())).collect();
         space.classes.define_struct(path, None, d).unwrap()
     };
-    let wdata = st(&mut space, "WillowGame.WillowWeaponTypes.WeaponDefinitionData", &["WeaponTypeDefinition"]);
-    let idata = st(&mut space, "WillowGame.WillowItemTypes.ItemDefinitionData", &["ItemDefinition"]);
-    let both = st(&mut space, "Test.BothDefinitionData", &["ItemDefinition", "WeaponTypeDefinition"]);
+    let wdata = st(
+        &mut space,
+        "WillowGame.WillowWeaponTypes.WeaponDefinitionData",
+        &["WeaponTypeDefinition", "ManufacturerDefinition"],
+    );
+    let idata = st(
+        &mut space,
+        "WillowGame.WillowItemTypes.ItemDefinitionData",
+        &["ItemDefinition", "ManufacturerDefinition"],
+    );
+    let both = st(
+        &mut space,
+        "Test.BothDefinitionData",
+        &["ItemDefinition", "WeaponTypeDefinition", "ManufacturerDefinition"],
+    );
     let definition = space
         .classes
-        .define("WillowGame.WillowInventoryDefinition", Some(object), vec![])
+        .define(INVENTORY_DEFINITION_BASE, Some(object), vec![])
         .unwrap();
     let class = |space: &mut ObjectSpace, path: &str, parent: ClassId, data: Option<StructId>| {
         let d = data
@@ -59,43 +69,51 @@ fn world_spelled(mode: ParityMode, base_path: &str, weapon_path: &str) -> W {
     };
     let base = class(&mut space, base_path, object, None);
     let weapon_base = class(&mut space, "Engine.Weapon", base, None);
+    class(&mut space, "Test.CustomWeapon", weapon_base, None);
     let weapon = class(&mut space, weapon_path, weapon_base, Some(wdata));
-    // A class with a read name in another package.
+    // A class with the same leaf name in another package, extending Engine.Weapon (not WillowGame.WillowWeapon).
     class(&mut space, "Test.WillowWeapon", weapon_base, Some(wdata));
     class(&mut space, "WillowGame.WillowTurretWeapon", weapon, None);
     class(&mut space, "Test.DlcWeapon", weapon, None);
-    // A read weapon class whose struct declares both fields, and one with no DefinitionData at all.
-    class(&mut space, "WillowGame.WillowBuzzaxeWeapon", weapon_base, Some(both));
-    class(&mut space, "WillowGame.WillowVehicleWeapon", weapon_base, None);
-    let item = class(&mut space, "WillowGame.WillowItem", base, Some(idata));
+    // A weapon subclass whose struct declares both fields (overrides DefinitionData).
+    class(&mut space, "WillowGame.WillowBuzzaxeWeapon", weapon, Some(both));
+    // A synthetic broken WillowWeapon subclass (on an alternate world without DefinitionData) is tested separately.
+    let item = class(&mut space, WILLOW_ITEM, base, Some(idata));
     let equip = class(&mut space, "WillowGame.WillowEquipAbleItem", item, None);
     class(&mut space, "WillowGame.WillowShield", equip, None);
     class(&mut space, "Test.DlcItem", equip, None);
-    // A read item class whose DefinitionData declares no ItemDefinition.
-    class(&mut space, "WillowGame.WillowMissionItem", base, Some(wdata));
     class(&mut space, "Test.OtherInventory", base, None);
-    // Declared but malformed layouts (step 5's last paragraph), on read classes: a DefinitionData that is no struct,
-    // and a selected field that is no object reference.
+    // Non-inventory class.
+    class(&mut space, "Test.NotAnInventory", object, None);
+
+    // Malformed layouts on WillowItem subclasses: DefinitionData not a struct, fixed-array DefinitionData,
+    // selected field not an object, fixed-array selected field, interface-typed selected field, missing field.
     let d = vec![decl(&mut space, "DefinitionData", PropKind::Int)];
-    space.classes.define("WillowGame.WillowArtifact", Some(base), d).unwrap();
+    space.classes.define("WillowGame.WillowArtifact", Some(item), d).unwrap();
     let ints = vec![decl(&mut space, "ItemDefinition", PropKind::Int)];
     let ints = space.classes.define_struct("Test.IntDefinitionData", None, ints).unwrap();
-    class(&mut space, "WillowGame.WillowClassMod", base, Some(ints));
-    // A fixed-array DefinitionData, a fixed-array selected field, and an interface-typed selected field.
+    class(&mut space, "WillowGame.WillowClassMod", item, Some(ints));
     let d = vec![decl(&mut space, "DefinitionData", PropKind::Struct(idata)).with_array_dim(2)];
-    space.classes.define("WillowGame.WillowGrenadeMod", Some(base), d).unwrap();
+    space.classes.define("WillowGame.WillowGrenadeMod", Some(item), d).unwrap();
     let f = vec![decl(&mut space, "ItemDefinition", obj.clone()).with_array_dim(2)];
     let arrays = space.classes.define_struct("Test.ArrayDefinitionData", None, f).unwrap();
-    class(&mut space, "WillowGame.WillowUsableItem", base, Some(arrays));
+    class(&mut space, "WillowGame.WillowUsableItem", item, Some(arrays));
     let f = vec![decl(&mut space, "ItemDefinition", PropKind::Interface { class: object })];
     let iface = space.classes.define_struct("Test.InterfaceDefinitionData", None, f).unwrap();
-    class(&mut space, "WillowGame.WillowUsableCustomizationItem", base, Some(iface));
+    class(&mut space, "WillowGame.WillowUsableCustomizationItem", item, Some(iface));
+    // WillowItem subclass whose DefinitionData lacks ItemDefinition -> data error (not NotRead).
+    class(&mut space, "WillowGame.WillowMissionItem", item, Some(wdata));
+
     let mut vm = Vm::new(space, DefStore::new_empty(), Rc::new(AttributeSystem::new_empty()), mode);
     vm.stub_policy = StubPolicy::refuse_all();
-    let key = "WillowInventory.GetInventoryDefinition()".to_string();
-    let mut f = FunctionDecl::native(ObjectPath::parse(GET_INVENTORY_DEFINITION).unwrap(), key).with_owner(base);
-    f.result = Some(decl(&mut vm.space, "ReturnValue", obj).with_flags(PropertyDecl::RETURN));
-    vm.declare_function(f).unwrap();
+    for (path, key) in [
+        (GET_INVENTORY_DEFINITION, "WillowInventory.GetInventoryDefinition()"),
+        (GET_MANUFACTURER, "WillowInventory.GetManufacturer()"),
+    ] {
+        let mut f = FunctionDecl::native(ObjectPath::parse(path).unwrap(), key).with_owner(base);
+        f.result = Some(decl(&mut vm.space, "ReturnValue", obj.clone()).with_flags(PropertyDecl::RETURN));
+        vm.declare_function(f).unwrap();
+    }
     register(&mut vm).unwrap();
     W { vm, wdata, idata, both, definition, next: 0 }
 }
@@ -113,7 +131,6 @@ impl W {
         self.vm.space.alloc(class, &format!("D{}", self.next), None, Origin::Runtime).unwrap()
     }
 
-    /// An inventory of class `path` whose `DefinitionData` (of struct `ty`) holds `fields`, in the struct's order.
     fn inventory(&mut self, path: &str, ty: StructId, fields: &[Option<ObjRef>]) -> ObjRef {
         let o = self.obj(path);
         let class = self.vm.space.heap.get(o).unwrap().class;
@@ -123,104 +140,96 @@ impl W {
         o
     }
 
-    fn call(&mut self, this: ObjRef) -> Result<Value, VmError> {
-        let f = self.vm.find_function(GET_INVENTORY_DEFINITION)?;
+    fn call_path(&mut self, path: &str, this: ObjRef) -> Result<Value, VmError> {
+        let f = self.vm.find_function(path)?;
         Ok(self.vm.call(f, Some(this), vec![])?.ret)
     }
-}
 
-fn not_read(r: Result<Value, VmError>) -> String {
-    match r {
-        Err(VmError::NotYet(n)) => {
-            assert_eq!(n.missing, Missing::NotRead);
-            assert_eq!(n.record, DEFINITION_RECORD);
-            n.to_string()
-        }
-        other => panic!("expected NotYet, got {other:?}"),
+    fn call(&mut self, this: ObjRef) -> Result<Value, VmError> {
+        self.call_path(GET_INVENTORY_DEFINITION, this)
     }
 }
 
 #[test]
 fn it_binds_under_engine_willow_inventory() {
     assert_eq!(GET_INVENTORY_DEFINITION, "Engine.WillowInventory.GetInventoryDefinition");
-    assert_eq!(READ_WEAPON_CLASSES.len() + READ_ITEM_CLASSES.len(), 13, "the note's thirteen read classes");
+    assert_eq!(INVENTORY_DEFINITION_BASE, "Engine.WillowInventoryDefinition");
+    assert_eq!(READ_WEAPON_CLASSES.len() + READ_ITEM_CLASSES.len(), 13);
 }
 
 #[test]
-fn a_read_weapon_class_answers_its_weapon_type_definition_as_stored() {
+fn weapon_and_item_hierarchies_including_dlc_descendants_answer_definition_and_manufacturer() {
     let mut w = world(ParityMode::Off);
-    let (d, wdata) = (w.def(), w.wdata);
-    for path in ["WillowGame.WillowWeapon", "WillowGame.WillowTurretWeapon"] {
-        let g = w.inventory(path, wdata, &[Some(d)]);
+    let (d, m, wdata, idata) = (w.def(), w.def(), w.wdata, w.idata);
+    for path in ["WillowGame.WillowWeapon", "WillowGame.WillowTurretWeapon", "Test.DlcWeapon"] {
+        let g = w.inventory(path, wdata, &[Some(d), Some(m)]);
         assert_eq!(w.call(g).unwrap(), Value::Object(Some(d)), "{path}");
-        // A declared field that holds None answers None (step 6).
-        let g = w.inventory(path, wdata, &[None]);
-        assert_eq!(w.call(g).unwrap(), Value::Object(None), "{path}");
+        assert_eq!(w.call_path(GET_MANUFACTURER, g).unwrap(), Value::Object(Some(m)), "{path}");
+        let g_none = w.inventory(path, wdata, &[None, None]);
+        assert_eq!(w.call(g_none).unwrap(), Value::Object(None), "{path}");
+        assert_eq!(w.call_path(GET_MANUFACTURER, g_none).unwrap(), Value::Object(None), "{path}");
     }
-}
-
-#[test]
-fn a_read_item_class_answers_its_item_definition_as_stored() {
-    let mut w = world(ParityMode::Off);
-    let (d, idata) = (w.def(), w.idata);
-    for path in ["WillowGame.WillowItem", "WillowGame.WillowEquipAbleItem", "WillowGame.WillowShield"] {
-        let i = w.inventory(path, idata, &[Some(d)]);
+    for path in [
+        "WillowGame.WillowItem",
+        "WillowGame.WillowEquipAbleItem",
+        "WillowGame.WillowShield",
+        "Test.DlcItem",
+    ] {
+        let i = w.inventory(path, idata, &[Some(d), Some(m)]);
         assert_eq!(w.call(i).unwrap(), Value::Object(Some(d)), "{path}");
-        let i = w.inventory(path, idata, &[None]);
-        assert_eq!(w.call(i).unwrap(), Value::Object(None), "{path}");
+        assert_eq!(w.call_path(GET_MANUFACTURER, i).unwrap(), Value::Object(Some(m)), "{path}");
+        let i_none = w.inventory(path, idata, &[None, None]);
+        assert_eq!(w.call(i_none).unwrap(), Value::Object(None), "{path}");
+        assert_eq!(w.call_path(GET_MANUFACTURER, i_none).unwrap(), Value::Object(None), "{path}");
     }
 }
 
 #[test]
 fn the_field_is_chosen_by_class_not_by_which_is_set() {
-    // A weapon class whose struct declares ItemDefinition first: it still answers WeaponTypeDefinition, None included.
     let mut w = world(ParityMode::Off);
     let (d, both) = (w.def(), w.both);
-    let g = w.inventory("WillowGame.WillowBuzzaxeWeapon", both, &[Some(d), None]);
+    let g = w.inventory("WillowGame.WillowBuzzaxeWeapon", both, &[Some(d), None, None]);
     assert_eq!(w.call(g).unwrap(), Value::Object(None));
-    let g = w.inventory("WillowGame.WillowBuzzaxeWeapon", both, &[None, Some(d)]);
+    let g = w.inventory("WillowGame.WillowBuzzaxeWeapon", both, &[None, Some(d), None]);
     assert_eq!(w.call(g).unwrap(), Value::Object(Some(d)));
 }
 
 #[test]
-fn the_exact_base_answers_none() {
+fn base_engine_weapon_and_non_weapon_non_item_descendants_answer_none_quietly() {
     let mut w = world(ParityMode::Off);
-    let o = w.obj(INVENTORY_BASE);
-    assert_eq!(w.call(o).unwrap(), Value::Object(None));
-    assert!(w.vm.log.is_empty(), "no diagnostic: {:?}", w.vm.log);
+    for path in [INVENTORY_BASE, WEAPON_BASE, "Test.CustomWeapon", "Test.OtherInventory"] {
+        let o = w.obj(path);
+        let before = (w.vm.space.heap.committed_writes(), w.vm.rng.draws());
+        assert_eq!(w.call(o).unwrap(), Value::Object(None), "{path}");
+        assert_eq!(w.call_path(GET_MANUFACTURER, o).unwrap(), Value::Object(None), "{path}");
+        assert_eq!((w.vm.space.heap.committed_writes(), w.vm.rng.draws()), before, "{path}");
+        assert!(w.vm.log.is_empty(), "{path}: no diagnostic: {:?}", w.vm.log);
+    }
+    // Slotless stand-in on base / Engine.Weapon is never dereferenced and returns None cleanly.
+    let ew_cls = w.vm.space.classes.by_path(WEAPON_BASE).unwrap();
+    let lazy_ew = w
+        .vm
+        .space
+        .alloc_stand_in(ew_cls, "LazyEngineWeapon", Origin::Default { class: ew_cls })
+        .unwrap();
+    assert_eq!(w.call(lazy_ew).unwrap(), Value::Object(None));
+    assert_eq!(w.call_path(GET_MANUFACTURER, lazy_ew).unwrap(), Value::Object(None));
 }
 
 #[test]
-fn an_unread_class_is_a_named_not_yet() {
+fn non_inventory_and_missing_or_malformed_layouts_are_data_errors() {
     let mut w = world(ParityMode::Off);
-    let (wdata, idata) = (w.wdata, w.idata);
-    // A plain Engine.Weapon, another WillowInventory subclass, and descendants beyond the thirteen read classes.
-    let o = w.obj("Engine.Weapon");
-    assert!(not_read(w.call(o)).contains("GetInventoryDefinition on a Engine.Weapon"));
-    let o = w.obj("Test.OtherInventory");
-    assert!(not_read(w.call(o)).contains("Test.OtherInventory"));
-    let o = w.inventory("Test.DlcWeapon", wdata, &[None]);
-    assert!(not_read(w.call(o)).contains("Test.DlcWeapon"));
-    let o = w.inventory("Test.DlcItem", idata, &[None]);
-    assert!(not_read(w.call(o)).contains("Test.DlcItem"));
-}
+    // Receiver outside Engine.WillowInventory -> data error (not NotRead).
+    let bad_recv = w.obj("Test.NotAnInventory");
+    assert!(matches!(w.call(bad_recv), Err(VmError::Script { .. })));
+    assert!(matches!(w.call_path(GET_MANUFACTURER, bad_recv), Err(VmError::Script { .. })));
 
-#[test]
-fn a_missing_layout_is_a_named_not_yet() {
-    let mut w = world(ParityMode::Off);
-    let o = w.obj("WillowGame.WillowVehicleWeapon");
-    let text = not_read(w.call(o));
-    assert!(text.contains("GetInventoryDefinition on a class without DefinitionData"), "{text}");
+    // Missing DefinitionData field on a WillowItem subclass -> data error (not NotRead).
     let wdata = w.wdata;
-    let o = w.inventory("WillowGame.WillowMissionItem", wdata, &[None]);
-    let text = not_read(w.call(o));
-    assert!(text.contains("GetInventoryDefinition on a DefinitionData without ItemDefinition"), "{text}");
-}
+    let o = w.inventory("WillowGame.WillowMissionItem", wdata, &[None, None]);
+    assert!(matches!(w.call(o), Err(VmError::Script { message, .. }) if message.contains("ItemDefinition")));
 
-#[test]
-fn a_declared_but_malformed_layout_is_a_data_error() {
-    let mut w = world(ParityMode::Off);
-    // Each case: the class, the start of the diagnostic, and its end (the dimension and what was expected).
+    // Declared but malformed layouts on WillowItem subclasses -> data error.
     for (path, said, ends) in [
         ("WillowGame.WillowArtifact", "DefinitionData is declared as Int", " x 1, not one struct"),
         ("WillowGame.WillowGrenadeMod", "DefinitionData is declared as Struct(", " x 2, not one struct"),
@@ -241,15 +250,27 @@ fn a_declared_but_malformed_layout_is_a_data_error() {
             other => panic!("{path}: expected a data error, got {other:?}"),
         }
     }
+
+    // A WillowWeapon declared with no DefinitionData at all -> data error (not NotRead).
+    let mut space = ObjectSpace::new();
+    let object = space.classes.define("Core.Object", None, vec![]).unwrap();
+    let base = space.classes.define(INVENTORY_BASE, Some(object), vec![]).unwrap();
+    let weap = space.classes.define(WILLOW_WEAPON, Some(base), vec![]).unwrap();
+    let o = space.alloc(weap, "BrokenWeapon", None, Origin::Runtime).unwrap();
+    let vm = Vm::new(space, DefStore::new_empty(), Rc::new(AttributeSystem::new_empty()), ParityMode::Off);
+    assert!(matches!(inventory_definition_of(&vm, o), Err(VmError::Script { .. })));
+    assert!(matches!(manufacturer_of(&vm, o), Err(VmError::Script { .. })));
 }
 
 #[test]
 fn registration_skips_only_a_confirmed_absence() {
-    // No code layer: the undeclared paths are absent, so registration succeeds and binds nothing.
-    let mut vm = Vm::new(ObjectSpace::new(), DefStore::new_empty(), Rc::new(AttributeSystem::new_empty()), ParityMode::Off);
+    let mut vm = Vm::new(
+        ObjectSpace::new(),
+        DefStore::new_empty(),
+        Rc::new(AttributeSystem::new_empty()),
+        ParityMode::Off,
+    );
     register(&mut vm).unwrap();
-    // A code layer whose package fails to load: the lookup's error comes back unchanged (review r2 of #462). The
-    // package is four invented bytes, not a package.
     let dir = std::env::temp_dir().join(format!("ow-inventory-definition-{}", std::process::id()));
     let defs = DefStore::from_synthetic(
         &dir,
@@ -259,7 +280,6 @@ fn registration_skips_only_a_confirmed_absence() {
     )
     .unwrap();
     let mut vm = Vm::new(ObjectSpace::new(), defs, Rc::new(AttributeSystem::new_empty()), ParityMode::Off);
-    // The first path register looks up.
     let path = GENERATE_UNIQUE_ID;
     let direct = format!("{:?}", vm.find_function(path).unwrap_err());
     let got = register(&mut vm);
@@ -271,26 +291,58 @@ fn registration_skips_only_a_confirmed_absence() {
 }
 
 #[test]
-fn an_equivalent_spelling_matches_and_another_package_does_not() {
-    // `willowgame.WILLOWWEAPON` and `engine:WillowInventory` name the read classes under the VM's path rules.
+fn an_equivalent_spelling_matches_and_another_package_falls_back_to_base() {
     let mut w = world_spelled(ParityMode::Off, "engine:WillowInventory", "willowgame.WILLOWWEAPON");
     let (d, wdata) = (w.def(), w.wdata);
-    let g = w.inventory("WillowGame.WillowWeapon", wdata, &[Some(d)]);
+    let g = w.inventory("WillowGame.WillowWeapon", wdata, &[Some(d), None]);
     assert_eq!(w.call(g).unwrap(), Value::Object(Some(d)));
     let o = w.obj(INVENTORY_BASE);
     assert_eq!(w.call(o).unwrap(), Value::Object(None));
-    // The same name in another package is not a read class.
-    let g = w.inventory("Test.WillowWeapon", wdata, &[Some(d)]);
-    assert!(not_read(w.call(g)).contains("Test.WillowWeapon"));
+    // Test.WillowWeapon extends Engine.Weapon (not WillowGame.WillowWeapon), so it takes the base null rule.
+    let g = w.inventory("Test.WillowWeapon", wdata, &[Some(d), None]);
+    assert_eq!(w.call(g).unwrap(), Value::Object(None));
 }
 
 #[test]
 fn reference_leaves_it_unbound() {
     let mut w = world(ParityMode::Reference);
     let wdata = w.wdata;
-    let g = w.inventory("WillowGame.WillowWeapon", wdata, &[None]);
+    let g = w.inventory("WillowGame.WillowWeapon", wdata, &[None, None]);
     match w.call(g) {
         Err(VmError::UnboundNative(key)) => assert_eq!(key, "WillowInventory.GetInventoryDefinition()"),
         other => panic!("expected UnboundNative, got {other:?}"),
     }
+}
+
+#[test]
+fn mistyped_definition_data_struct_is_rejected_write_free() {
+    let mut w = world(ParityMode::Off);
+    let obj_cls = w.vm.space.classes.by_path("Core.Object").unwrap();
+    let mut bad_field = PropertyDecl::new(
+        w.vm.space.names.intern("WeaponTypeDefinition"),
+        PropKind::Object { class: obj_cls },
+    );
+    bad_field.array_dim = 2;
+    let wrong_struct = w
+        .vm
+        .space
+        .classes
+        .define_struct("Test.WrongDefData", None, vec![bad_field])
+        .unwrap();
+    let d = w.def();
+    let wdata = w.wdata;
+    let g = w.inventory("WillowGame.WillowWeapon", wdata, &[Some(d), None]);
+    let cls = w.vm.space.heap.get(g).unwrap().class;
+    let p = w.vm.space.prop(cls, "DefinitionData").unwrap();
+    // Inject a mistyped struct value whose StructId differs from the declared DefinitionData struct.
+    *w.vm.space.slot_mut(g, PropAddr::scalar(p)).unwrap() = Value::Struct(Rc::new(ow_object::value::StructValue {
+        ty: wrong_struct,
+        fields: vec![Value::Object(Some(d))],
+    }));
+    let before = w.vm.space.heap.committed_writes();
+    match inventory_definition_of(&w.vm, g) {
+        Err(VmError::Script { message, .. }) => assert!(message.contains("DefinitionData"), "{message}"),
+        other => panic!("expected VmError::Script for mistyped DefinitionData struct, got {other:?}"),
+    }
+    assert_eq!(w.vm.space.heap.committed_writes(), before, "mistyped struct refusal must be write-free");
 }

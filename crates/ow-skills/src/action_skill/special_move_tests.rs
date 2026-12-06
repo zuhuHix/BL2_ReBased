@@ -296,7 +296,7 @@ fn gearbox(variant: Variant) -> Vec<u8> {
         native(&mut t, definition, "ServerStarted", &[smi()], None);
     }
     native(&mut t, definition, "ServerFinished", &[smi(), D("Bool", "bInterrupted", 0, vec![0])], None);
-    native(&mut t, definition, "ClientStarted", &[smi(), D("Struct", "SMData", 0, vec![data])], Some(("Float", vec![0])));
+    native(&mut t, definition, "ClientStarted", &[smi(), D("Struct", "SMData", CPF_OUT, vec![data])], Some(("Float", vec![0])));
     native(&mut t, definition, "ClientFinished", &[smi(), D("Bool", "bInterrupted", 0, vec![0])], None);
     let toy_move = t.class("ToyMove", definition);
     // COLD-CLASS-AUDIT: a blend class no fixture call warms (`find_class` loads code; it gets a layout only).
@@ -376,11 +376,21 @@ fn gearbox(variant: Variant) -> Vec<u8> {
 /// with a decodable, non-native class body (the note's test 1).
 fn willow() -> Vec<u8> {
     let mut t = ScriptToy::with_imports(&IMPORTS);
+    let eng = t.p.add_import("Core", "Package", 0, "Engine");
+    let actor = t.p.add_import("Core", "Class", eng, "Actor");
+    let pawn = t.p.add_import("Core", "Class", eng, "Pawn");
     let gbx = t.p.add_import("Core", "Package", 0, "GearboxFramework");
     let gearbox_pawn = t.p.add_import("Core", "Class", gbx, "GearboxPawn");
+    let smi = t.p.add_import("Core", "Class", gbx, "SpecialMoveInterface");
+    let rep = t.p.add_import("Core", "ScriptStruct", smi, "ReplicatedSpecialMoveData");
     let willow_pawn = t.class("WillowPawn", gearbox_pawn);
     let player = t.class("WillowPlayerPawn", willow_pawn);
     t.class("WillowAIPawn", willow_pawn);
+    let interactive = t.class("WillowInteractiveObject", actor);
+    t.prop("Struct", interactive, "ReplicatedSMData", 0, rep);
+    let vehicle = t.class("WillowVehicle", pawn);
+    t.prop("Struct", vehicle, "ReplicatedSMData", 0, rep);
+    t.class("WillowPopulationPoint", actor);
     let at = t.p.next_export();
     let body = class_body(&mut t.p, &ClassBodySpec { flags: 2, ..ClassBodySpec::new(player, 0, at + 1) });
     let mut export = Export::new(0, "ToyMayaPawn", body);
@@ -389,6 +399,17 @@ fn willow() -> Vec<u8> {
     let mut default = ints(&[0]);
     default.extend_from_slice(&t.none);
     t.p.add_export_with(Export::new(at, "Default__ToyMayaPawn", default));
+    // Direct + inherited skipped-property exports for `DefStore::is_skipped_or_inherited` tests.
+    let mut skipped_pawn = ints(&[0]);
+    skipped_pawn.extend(t.p.int_tag("ReplicatedSMData", 1));
+    skipped_pawn.extend(t.p.int_tag("bNetDirty", 1));
+    skipped_pawn.extend_from_slice(&t.none);
+    let skip_idx = t.p.add_export_with(Export::new(at, "SkippedMayaPawn", skipped_pawn));
+    let mut child_pawn_body = ints(&[0]);
+    child_pawn_body.extend_from_slice(&t.none);
+    let mut child_pawn = Export::new(at, "ChildSkippedMayaPawn", child_pawn_body);
+    child_pawn.archetype = skip_idx;
+    t.p.add_export_with(child_pawn);
     t.build()
 }
 
@@ -413,6 +434,8 @@ struct Script {
     spy_component: Option<ObjRef>,
     /// `ServerStarted` fails (an unbound native it reaches, say).
     fail_server_start: bool,
+    /// `ClientStarted` mutates its `out SMData.PlayRateScale` to this value (`§2.4 item 2`).
+    out_rate: Option<f32>,
 }
 
 /// The recorded events and callbacks: function path and what each answers.
@@ -499,9 +522,9 @@ fn fx_variant(mode: ParityMode, packs: &[&dyn NativePack], variant: Variant) -> 
                             _ => "_".into(),
                         })
                         .collect();
-                    let (probe, demote, end, spy, spy_component) = {
+                    let (probe, demote, end, spy, spy_component, out_rate) = {
                         let s = s.borrow();
-                        (s.probe, s.demote, s.end_on_start, s.spy, s.spy_component)
+                        (s.probe, s.demote, s.end_on_start, s.spy, s.spy_component, s.out_rate)
                     };
                     if let Some(pawn) = spy {
                         let seen = record_text(c.vm, pawn);
@@ -532,6 +555,13 @@ fn fx_variant(mode: ParityMode, packs: &[&dyn NativePack], variant: Variant) -> 
                         let current = c.vm.space.read(component, PropAddr::scalar(p))?.clone();
                         let ended = with_field(c.vm, current, "SMD", Value::Object(None), "test")?;
                         c.vm.space.write(component, PropAddr::scalar(p), ended)?;
+                    }
+                    if name == "ClientStarted"
+                        && let Some(rate) = out_rate
+                    {
+                        let smd_arg = c.arg(1)?.clone();
+                        let mutated = with_field(c.vm, smd_arg, "PlayRateScale", Value::Float(rate), "test")?;
+                        c.set_out(1, mutated)?;
                     }
                     let mut s = s.borrow_mut();
                     s.calls.push(format!("{name} on {me}({})", args.join(",")));
@@ -880,17 +910,17 @@ fn play_refusals_change_nothing() {
     let (missing, _) = run(&mut x, AUTONOMOUS, None, vec![Value::Object(Some(d))]);
     assert_eq!(missing, Missing::NotPorted);
     x.set(wi, "NetMode", Value::Byte(0));
-    let (_, text) = run(&mut x, AUTONOMOUS, Some("NoSuchCallback"), vec![Value::Object(Some(d))]);
-    assert!(text.contains("does not declare"), "{text}");
-    let (_, text) = run(&mut x, AUTONOMOUS, Some("ToyDoneWithCount"), vec![Value::Object(Some(d))]);
-    assert!(text.contains("bInterrupted"), "{text}");
-    let counted = x.name("ToyDoneWithCount");
-    let (_, text) = run(&mut x, AUTONOMOUS, None, vec![Value::Object(Some(d)), Value::Float(1.0), Value::Float(0.0), counted]);
-    assert!(text.contains("ToyDoneWithCount"), "the new move's own callback: {text}");
+    // Cyclic NextSpecialMove refuses write-free with VmError::Script (§2.3, §2.6).
     let next = x.definition("GearboxFramework.ToyOtherMove", true);
     x.set(d, "NextSpecialMove", Value::Object(Some(next)));
-    let (_, text) = run(&mut x, AUTONOMOUS, None, vec![Value::Object(Some(d))]);
-    assert!(text.contains("NextSpecialMove"), "{text}");
+    x.set(next, "NextSpecialMove", Value::Object(Some(d)));
+    let (_, component) = x.owner(AUTONOMOUS);
+    x.seed(component, old, None);
+    let before = x.state(component);
+    x.clear_calls();
+    assert!(matches!(x.play(component, vec![Value::Object(Some(d))]), Err(VmError::Script { .. })));
+    assert_eq!(before, x.state(component), "cyclic NextSpecialMove changes nothing");
+    assert!(x.calls().is_empty(), "no event ran on cyclic NextSpecialMove");
 }
 
 /// `PlayLocal`: no gate and no current move; `ServerStarted` then `ClientStarted`, whose answer is the answer.
@@ -1230,7 +1260,7 @@ fn queue_with_nothing_to_queue_does_nothing() {
     assert!(x.calls().is_empty());
 }
 
-/// Test 2: an owner interface and no component `Owner`: the `Owner` refusal, nothing written.
+/// Test 2 (§2.5 item 3): an owner interface and no component `Owner`: `VmError::Script` write-free.
 #[test]
 fn queue_without_an_owner_refuses() {
     let mut x = fx(ParityMode::Off);
@@ -1238,13 +1268,14 @@ fn queue_without_an_owner_refuses() {
     x.set(component, "Owner", Value::Object(None));
     let d = x.definition("GearboxFramework.ToyMove", false);
     let args = x.six(d, pawn, pawn);
-    let (missing, what) = queue_refused(&mut x, component, args);
-    assert_eq!(missing, Missing::NotRead);
-    assert!(what.contains(QUEUE_NO_OWNER), "{what}");
+    let before = x.counters();
+    let err = x.queue(component, args).unwrap_err();
+    assert!(matches!(err, VmError::Script { ref message, .. } if message.contains(QUEUE_NO_OWNER)), "{err:?}");
+    assert_eq!(x.counters(), before, "write-free");
 }
 
-/// Tests 3 and 4: an owner below authority is the forward's refusal, with or without a current move; an autonomous
-/// proxy with a definition that sets `bClientHasAuthority` gets it too (preflight step 3 before step 4), nothing queued.
+/// Tests 3 and 4 (§2.5 item 3): an owner below authority is `NotYet { NotPorted }` (network forward), with or without
+/// a current move; an autonomous proxy with a definition that sets `bClientHasAuthority` gets it too, nothing queued.
 #[test]
 fn queue_on_an_owner_below_authority_refuses_the_forward_first() {
     for (role, client_authority, current) in [(SIMULATED, false, false), (SIMULATED, false, true), (AUTONOMOUS, true, true)] {
@@ -1257,7 +1288,7 @@ fn queue_on_an_owner_below_authority_refuses_the_forward_first() {
         }
         let args = x.six(d, pawn, pawn);
         let (missing, what) = queue_refused(&mut x, component, args);
-        assert_eq!(missing, Missing::NotRead, "{role} {client_authority} {current}");
+        assert_eq!(missing, Missing::NotPorted, "{role} {client_authority} {current}");
         assert!(what.contains(QUEUE_FORWARD), "{what}");
     }
 }
@@ -1439,20 +1470,25 @@ fn queue_refuses_a_stand_in_definition() {
     assert!(what.contains(QUEUE_NOT_LOADED), "{what}");
 }
 
-/// Test 2b: the component's `Owner` and the `SMI` actor are two resident actors, both at authority: the mismatch
-/// `NotRead`, nothing written.
+/// Test 2b (§2.5 item 3): `Owner != SMI` actor is explicitly separated in `Queue` — `Owner.Role` gates the server
+/// forward while `SMI` supplies `IsLocalAuthority` and `Play`'s replication target.
 #[test]
-fn queue_refuses_an_owner_that_is_not_the_interface_s_actor() {
+fn queue_separates_owner_role_and_smi_actor() {
     let mut x = fx(ParityMode::Off);
-    let (pawn, component) = x.owner(AUTHORITY);
-    let other = x.obj("Engine.Pawn");
-    x.set(other, "Role", Value::Byte(AUTHORITY));
-    x.set(component, "Owner", Value::Object(Some(other)));
+    let (smi_pawn, component) = x.owner_of("WillowGame.ToyMayaPawn", AUTHORITY);
+    let other_owner = x.obj("Engine.Pawn");
+    x.set(other_owner, "Role", Value::Byte(AUTHORITY));
+    x.set(component, "Owner", Value::Object(Some(other_owner)));
     let d = x.definition("GearboxFramework.ToyMove", true);
-    let args = x.six(d, pawn, pawn);
-    let (missing, what) = queue_refused(&mut x, component, args);
-    assert_eq!(missing, Missing::NotRead);
-    assert!(what.contains(QUEUE_OWNER_MISMATCH), "{what}");
+    let args = x.six(d, smi_pawn, smi_pawn);
+    x.queue(component, args).unwrap();
+    assert_eq!(x.current(component, "SMD"), Value::Object(Some(d)), "delegated Play started using SMI");
+    // Owner below authority still refuses NotPorted even when SMI is at authority.
+    x.set(other_owner, "Role", Value::Byte(AUTONOMOUS));
+    let args2 = x.six(d, smi_pawn, smi_pawn);
+    let (missing, what) = queue_refused(&mut x, component, args2);
+    assert_eq!(missing, Missing::NotPorted);
+    assert!(what.contains(QUEUE_FORWARD), "{what}");
 }
 
 /// Review r2 of #682: nothing current, on the authority, with a resident definition whose class code is cold (its
@@ -1696,14 +1732,6 @@ fn the_first_reads_are_loaded_only() {
     let mut x = fx(ParityMode::Off);
     let d = x.definition("GearboxFramework.ToyMove", false);
     let (pawn, component) = x.owner_of("WillowGame.ToyMayaPawn", AUTHORITY);
-    x.set(component, "Owner", Value::Object(None));
-    let (_, text) = not_yet(refused(&mut x, pawn, component, vec![Value::Object(Some(d))]));
-    assert!(text.contains(NO_OWNER), "{text}");
-    let (other, _) = x.owner_of("WillowGame.ToyMayaPawn", AUTHORITY);
-    x.set(component, "Owner", Value::Object(Some(other)));
-    let (_, text) = not_yet(refused(&mut x, pawn, component, vec![Value::Object(Some(d))]));
-    assert!(text.contains(OTHER_OWNER), "{text}");
-    x.set(component, "Owner", Value::Object(Some(pawn)));
     // A lazy definition handle.
     let path = ow_core::ObjectPath::parse("GearboxFramework.ToyMoveHolderObject").unwrap();
     let vm = x.vm();
@@ -2011,6 +2039,178 @@ fn a_lazy_anim_node_is_not_read() {
     assert_eq!(x.get(component, "SMBlendNode"), Value::Object(None), "no cache");
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// IMPL-MAYA-ACTION-SKILL-TAIL (Part 2, NATIVE_MAYA_ACTION_SKILL_TAIL.md §§2.1-2.6)
+// ---------------------------------------------------------------------------------------------------------------
+
+/// §2.1: `SpecialMoveDefinition.IsLocalAuthority(None)` returns `false` with zero writes.
+#[test]
+fn tail_is_local_authority_none_returns_false() {
+    ow_vm::api::audit_new_vms(true);
+    let mut x = fx(ParityMode::Off);
+    ow_vm::api::audit_new_vms(false);
+    assert!(x.world.vm.native_shadows().is_empty(), "{:?}", x.world.vm.native_shadows());
+    let d = x.definition("GearboxFramework.ToyMove", true);
+    let before = x.counters();
+    assert_eq!(x.call(PATHS[2], d, vec![Value::Interface(None)]).unwrap(), Value::Bool(false));
+    assert_eq!(x.counters(), before, "write-free");
+}
+
+/// §2.2: `SetReplicatedSMData` on `WillowInteractiveObject` and `WillowVehicle` writes `ReplicatedSMData` + wraps
+/// `DirtyCounter` (`255 -> 0`) + sets `bNetDirty = true`; on `WillowPopulationPoint` performs an exact no-op.
+#[test]
+fn tail_set_replicated_smdata_interactive_vehicle_and_population_point() {
+    let mut x = fx(ParityMode::Off);
+    let d = x.definition("GearboxFramework.ToyMove", false);
+    for cls in ["WillowGame.WillowInteractiveObject", "WillowGame.WillowVehicle"] {
+        let (actor, component) = x.owner_of(cls, AUTHORITY);
+        let rep = x.get(actor, "ReplicatedSMData");
+        let rep = with_field(&x.world.vm, rep, "DirtyCounter", Value::Byte(255), "test").unwrap();
+        x.set(actor, "ReplicatedSMData", rep);
+        x.set(actor, "bNetDirty", Value::Bool(false));
+        assert_eq!(x.play(component, vec![Value::Object(Some(d)), Value::Float(1.5)]).unwrap(), Value::Float(2.5));
+        let after = x.get(actor, "ReplicatedSMData");
+        assert_eq!(field(&x.world.vm, &after, "SMD", "test").unwrap(), Value::Object(Some(d)), "{cls}");
+        assert_eq!(field(&x.world.vm, &after, "PlayRateScale", "test").unwrap(), Value::Float(1.5), "{cls}");
+        assert_eq!(field(&x.world.vm, &after, "DirtyCounter", "test").unwrap(), Value::Byte(0), "{cls} 255 -> 0");
+        assert_eq!(x.get(actor, "bNetDirty"), Value::Bool(true), "{cls}");
+    }
+    // WillowPopulationPoint: exact no-op (no ReplicatedSMData, bNetDirty untouched).
+    let (pop, component) = x.owner_of("WillowGame.WillowPopulationPoint", AUTHORITY);
+    x.set(pop, "bNetDirty", Value::Bool(false));
+    assert_eq!(x.play(component, vec![Value::Object(Some(d))]).unwrap(), Value::Float(2.5));
+    assert_eq!(x.get(pop, "bNetDirty"), Value::Bool(false), "WillowPopulationPoint SetReplicatedSMData is a no-op");
+}
+
+/// §2.3: `NextSpecialMove` chain `A -> B -> C` prepends `[C, B]` onto `SMDQueue` (reverse order, carrying `A`'s `Data`,
+/// `PlayRateScale = 1.0`, `Duration = 0.0`, no callback); `ClientStarted <= 0.0` wipes `SMDQueue`; `stop(..., clear_queue = false)`
+/// pops `SMDQueue[0]` once and starts it.
+#[test]
+fn tail_next_special_move_reverse_prepend_zero_duration_and_stop_drain() {
+    let mut x = fx(ParityMode::Off);
+    let a = x.definition("GearboxFramework.ToyMove", true);
+    let b = x.definition("GearboxFramework.ToyOtherMove", true);
+    let c = x.definition("GearboxFramework.ToyMove", true);
+    x.set(a, "NextSpecialMove", Value::Object(Some(b)));
+    x.set(b, "NextSpecialMove", Value::Object(Some(c)));
+    let payload = x.obj("Engine.Pawn");
+    let (pawn, component) = x.owner_of("WillowGame.ToyMayaPawn", AUTHORITY);
+    let cb = x.name("ToyDone");
+    assert_eq!(
+        x.play(
+            component,
+            vec![
+                Value::Object(Some(a)),
+                Value::Float(1.25),
+                Value::Float(3.0),
+                cb,
+                Value::Object(Some(pawn)),
+                Value::Object(Some(payload)),
+            ],
+        )
+        .unwrap(),
+        Value::Float(2.5)
+    );
+    let q = x.queue_entries(component);
+    assert_eq!(q.len(), 2);
+    assert_eq!(field(&x.world.vm, &q[0], "SMD", "test").unwrap(), Value::Object(Some(c)), "reverse order: C first");
+    assert_eq!(field(&x.world.vm, &q[1], "SMD", "test").unwrap(), Value::Object(Some(b)), "reverse order: B second");
+    for entry in &q {
+        assert_eq!(field(&x.world.vm, entry, "Data", "test").unwrap(), Value::Object(Some(payload)));
+        assert_eq!(field(&x.world.vm, entry, "PlayRateScale", "test").unwrap(), Value::Float(1.0));
+        assert_eq!(field(&x.world.vm, entry, "Duration", "test").unwrap(), Value::Float(0.0));
+        assert_eq!(field(&x.world.vm, entry, "CallbackObject", "test").unwrap(), Value::Object(None));
+    }
+
+    // Stop with clear_queue = false pops SMDQueue[0] (C) and starts it, leaving [B] in SMDQueue.
+    let rec = record_preflight(&x.world.vm, pawn).unwrap();
+    stop(&mut x.world.vm, component, pawn, a, &Callback::None, false, false, Some(&rec), "Stop", 0).unwrap();
+    assert_eq!(x.current(component, "SMD"), Value::Object(Some(c)), "drained C became current");
+    let q2 = x.queue_entries(component);
+    assert_eq!(q2.len(), 1);
+    assert_eq!(field(&x.world.vm, &q2[0], "SMD", "test").unwrap(), Value::Object(Some(b)));
+
+    // ClientStarted returning 0.0 wipes NextSpecialMove entries just prepended.
+    x.script.borrow_mut().duration = 0.0;
+    assert_eq!(x.play(component, vec![Value::Object(Some(a))]).unwrap(), Value::Float(0.0));
+    assert_eq!(x.current(component, "SMD"), Value::Object(None));
+    assert!(x.queue_entries(component).is_empty(), "zero duration Stop(clear_queue=true) wipes SMDQueue");
+}
+
+/// §2.4: Missing callback is a silent no-op; multi-parameter callback (`ToyDoneWithCount(int Count, bool bInterrupted)`)
+/// receives `(0, bInterrupted)`; `ClientStarted` `out SMData` write-back updates `CurrentSMData`; missing definition
+/// script events return `VmError::Script`.
+#[test]
+fn tail_callbacks_out_smdata_and_missing_script_events() {
+    let mut x = fx(ParityMode::Off);
+    let old = x.definition("GearboxFramework.ToyOtherMove", true);
+    let d = x.definition("GearboxFramework.ToyMove", true);
+    let (_, component) = x.owner(AUTONOMOUS);
+
+    // 1. Missing callback name: silent no-op, Play succeeds.
+    x.seed(component, old, Some("NoSuchCallback"));
+    x.clear_calls();
+    assert_eq!(x.play(component, vec![Value::Object(Some(d))]).unwrap(), Value::Float(2.5));
+    assert!(x.calls().iter().all(|c| !c.contains("NoSuchCallback")));
+
+    // 2. Multi-param callback ToyDoneWithCount(int Count, bool bInterrupted) receives (0, true) when interrupted.
+    x.seed(component, old, Some("ToyDoneWithCount"));
+    x.clear_calls();
+    x.script.borrow_mut().out_rate = Some(2.25);
+    assert_eq!(x.play(component, vec![Value::Object(Some(d))]).unwrap(), Value::Float(2.5));
+    assert!(
+        x.calls().iter().any(|c| c == "ToyDoneWithCount on Pawn(0,true)"),
+        "expected zero-filled int + bInterrupted=true, got {:?}",
+        x.calls()
+    );
+    // 3. ClientStarted out SMData write-back propagated PlayRateScale = 2.25 into CurrentSMData.
+    assert_eq!(x.current(component, "PlayRateScale"), Value::Float(2.25));
+
+    // 4. Missing definition script event (ServerStarted) on loaded class -> VmError::Script.
+    let mut x2 = fx_variant(ParityMode::Off, &[&crate::action_skill::Pack], Variant::NoServerStarted);
+    let d2 = x2.definition("GearboxFramework.ToyMove", false);
+    let (_, comp2) = x2.owner_of("WillowGame.ToyMayaPawn", AUTHORITY);
+    assert!(matches!(
+        x2.play(comp2, vec![Value::Object(Some(d2))]),
+        Err(VmError::Script { ref message, .. }) if message.contains("declares no ServerStarted")
+    ));
+}
+
+/// §2.5: `Play` with `Owner == None` (gates pass) empties `SMDQueue` and returns `0.0` without writing `CurrentSMData`
+/// or calling start/stop events; `Play` with `Owner != SMI` reads `Owner.Role` and writes `SMI.ReplicatedSMData`.
+#[test]
+fn tail_owner_none_and_owner_ne_smi_in_play() {
+    let mut x = fx(ParityMode::Off);
+    let old = x.definition("GearboxFramework.ToyOtherMove", true);
+    let d = x.definition("GearboxFramework.ToyMove", true);
+    let (smi_pawn, component) = x.owner_of("WillowGame.ToyMayaPawn", AUTHORITY);
+
+    // 1. Owner == None: gates pass -> empties SMDQueue, leaves CurrentSMData untouched, returns 0.0, no start/stop events.
+    x.seed(component, old, None);
+    x.set(component, "Owner", Value::Object(None));
+    x.clear_calls();
+    assert_eq!(x.play(component, vec![Value::Object(Some(d))]).unwrap(), Value::Float(0.0));
+    assert!(x.queue_entries(component).is_empty(), "SMDQueue cleared");
+    assert_eq!(x.current(component, "SMD"), Value::Object(Some(old)), "CurrentSMData untouched");
+    assert_eq!(x.calls(), vec!["AuthorityCanPlay on ToyMove(_)"], "only gate event ran");
+
+    // 2. Owner != SMI: Owner (at AUTHORITY) drives exact_authority; SMI (ToyMayaPawn at AUTONOMOUS) gets ReplicatedSMData.
+    let other_owner = x.obj("Engine.Pawn");
+    x.set(other_owner, "Role", Value::Byte(AUTHORITY));
+    x.set(smi_pawn, "Role", Value::Byte(AUTONOMOUS));
+    x.set(component, "Owner", Value::Object(Some(other_owner)));
+    x.set(smi_pawn, "bNetDirty", Value::Bool(false));
+    x.clear_calls();
+    assert_eq!(x.play(component, vec![Value::Object(Some(d))]).unwrap(), Value::Float(2.5));
+    assert_eq!(x.current(component, "SMD"), Value::Object(Some(d)));
+    assert_eq!(x.get(smi_pawn, "bNetDirty"), Value::Bool(true), "SetReplicatedSMData wrote SMI actor");
+    assert!(
+        x.calls().iter().any(|c| c == "ServerStarted on ToyMove(_)"),
+        "Owner.Role == AUTHORITY triggered ServerStarted: {:?}",
+        x.calls()
+    );
+}
+
 /// Lane IMPL-COMBAT-SPECIAL-MOVE-WIRING: `special_move::register` and `ow_skills::action_skill::Pack` are idempotent
 /// in either order with zero shadows, `Reference` binds nothing, and an external pre-binding still surfaces in the
 /// shadow audit.
@@ -2125,4 +2325,228 @@ fn special_move_register_retries_paths_declared_after_first_call() {
 
     drop(vm);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Fleet hardening: `stop()` preflights `ServerFinished` (`vm.check_call`) and callback parameter struct definitions
+/// BEFORE writing `SMDQueue` or `CurrentSMData`.
+#[test]
+fn stop_preflights_server_finished_and_callback_struct_param_before_writes() {
+    use ow_object::heap::Origin;
+    use ow_object::layout::{PropKind, PropertyDecl};
+
+    // 1. Callback with a forward-declared (undefined) struct parameter -> VmError::Script BEFORE writing SMDQueue/CurrentSMData.
+    {
+        let mut x = fx(ParityMode::Off);
+        let (pawn, component) = x.owner_of("WillowGame.ToyMayaPawn", AUTHORITY);
+        let smd = x.definition("GearboxFramework.ToyMove", false);
+        let cb_cls = x
+            .vm()
+            .space
+            .classes
+            .define("WillowGame.ToyForwardCbTarget", None, vec![])
+            .unwrap();
+        let cb_target = x.vm().space.alloc(cb_cls, "CbTarget", None, Origin::Runtime).unwrap();
+        let forward_sid = x.vm().space.classes.declare_struct("Toy.ForwardCallbackParam").unwrap();
+        let p_fwd = PropertyDecl::new(x.vm().space.names.intern("Arg0"), PropKind::Struct(forward_sid));
+        let cb_fn = x
+            .vm()
+            .declare_function(
+                ow_vm::api::FunctionDecl::native(
+                    ow_core::ObjectPath::parse("WillowGame.ToyForwardCbTarget.ForwardCb").unwrap(),
+                    "ToyForwardCbTarget.ForwardCb(struct)",
+                )
+                .with_owner(cb_cls)
+                .with_params(vec![p_fwd]),
+            )
+            .unwrap();
+        x.vm().declare_method(cb_cls, "ForwardCb", None, cb_fn).unwrap();
+        x.vm().register_native_for(cb_fn, Rc::new(|_| Ok(Value::None))).unwrap();
+
+        // Seed CurrentSMData with smd and SMDQueue with one dummy entry.
+        let ty = data_type(x.vm(), component, "test").unwrap();
+        let mut cur = x.vm().space.classes.struct_defaults(ty).unwrap();
+        cur = with_field(x.vm(), cur, "SMD", Value::Object(Some(smd)), "test").unwrap();
+        write(x.vm(), component, "CurrentSMData", cur, "test").unwrap();
+        let q_entry = x.vm().space.classes.struct_defaults(ty).unwrap();
+        write(x.vm(), component, "SMDQueue", Value::array(vec![q_entry]), "test").unwrap();
+
+        let before_writes = x.vm().space.heap.committed_writes();
+        let cb = Callback::Call { target: cb_target, f: cb_fn };
+        let err = stop(x.vm(), component, pawn, smd, &cb, true, true, None, "test", 0).unwrap_err();
+        assert!(matches!(err, VmError::Script { ref message, .. } if message.contains("not defined")), "{err:?}");
+        assert_eq!(x.vm().space.heap.committed_writes(), before_writes);
+        assert_eq!(x.current(component, "SMD"), Value::Object(Some(smd)));
+        assert_eq!(need(x.vm(), component, "SMDQueue").unwrap().elements().map(<[Value]>::len), Some(1));
+    }
+
+    // 2. Malformed ServerFinished (0 params instead of 2) -> vm.check_call rejects BEFORE writing SMDQueue/CurrentSMData.
+    {
+        let mut x = fx(ParityMode::Off);
+        let (pawn, component) = x.owner_of("WillowGame.ToyMayaPawn", AUTHORITY);
+        let obj_cls = x.vm().find_class("Engine.Object").unwrap();
+        let bad_smd_cls = x
+            .vm()
+            .space
+            .classes
+            .define("WillowGame.ToyBadServerFinishedMove", Some(obj_cls), vec![])
+            .unwrap();
+        let sf_fn = x
+            .vm()
+            .declare_function(
+                ow_vm::api::FunctionDecl::native(
+                    ow_core::ObjectPath::parse("WillowGame.ToyBadServerFinishedMove.ServerFinished").unwrap(),
+                    "ToyBadServerFinishedMove.ServerFinished()",
+                )
+                .with_owner(bad_smd_cls),
+            )
+            .unwrap();
+        x.vm().declare_method(bad_smd_cls, "ServerFinished", None, sf_fn).unwrap();
+        x.vm().register_native_for(sf_fn, Rc::new(|_| Ok(Value::None))).unwrap();
+        let bad_smd = x.vm().space.alloc(bad_smd_cls, "BadMove", None, Origin::Runtime).unwrap();
+
+        let ty = data_type(x.vm(), component, "test").unwrap();
+        let mut cur = x.vm().space.classes.struct_defaults(ty).unwrap();
+        cur = with_field(x.vm(), cur, "SMD", Value::Object(Some(bad_smd)), "test").unwrap();
+        write(x.vm(), component, "CurrentSMData", cur, "test").unwrap();
+        let q_entry = x.vm().space.classes.struct_defaults(ty).unwrap();
+        write(x.vm(), component, "SMDQueue", Value::array(vec![q_entry]), "test").unwrap();
+
+        let record = record_preflight(x.vm(), pawn).unwrap();
+        let before_writes = x.vm().space.heap.committed_writes();
+        let err = stop(
+            x.vm(),
+            component,
+            pawn,
+            bad_smd,
+            &Callback::None,
+            true,
+            true,
+            Some(&record),
+            "test",
+            0,
+        )
+        .unwrap_err();
+        assert!(matches!(err, VmError::Script { .. }), "0-param ServerFinished must fail check_call: {err:?}");
+        assert_eq!(x.vm().space.heap.committed_writes(), before_writes);
+        assert_eq!(x.current(component, "SMD"), Value::Object(Some(bad_smd)));
+        assert_eq!(need(x.vm(), component, "SMDQueue").unwrap().elements().map(<[Value]>::len), Some(1));
+    }
+}
+
+/// Fleet hardening: fixed-array (`array_dim > 1`) properties passed to `loaded_field`, `write`, or `record_preflight`
+/// (`bNetDirty`) return `VmError::Script` write-free instead of reading/writing slot 0 via `PropAddr::scalar`.
+#[test]
+fn fixed_array_special_move_properties_are_rejected_write_free() {
+    use ow_object::heap::Origin;
+    use ow_object::layout::{PropKind, PropertyDecl};
+
+    let mut x = fx(ParityMode::Off);
+    let pawn_cls = x.vm().find_class("WillowGame.WillowPlayerPawn").unwrap();
+    let p_dirty = PropertyDecl::new(x.vm().space.names.intern("bNetDirty"), PropKind::Bool).with_array_dim(2);
+    let bad_pawn_cls = x
+        .vm()
+        .space
+        .classes
+        .define("WillowGame.ToyFixedArrayDirtyPawn", Some(pawn_cls), vec![p_dirty])
+        .unwrap();
+    let bad_pawn = x.vm().space.alloc(bad_pawn_cls, "BadDirtyPawn", None, Origin::Runtime).unwrap();
+
+    let before = x.vm().space.heap.committed_writes();
+    let err = loaded_field(x.vm(), bad_pawn, "bNetDirty", "test").unwrap_err();
+    assert!(matches!(err, VmError::Script { ref message, .. } if message.contains("array_dim 2")), "{err:?}");
+
+    let err = write(x.vm(), bad_pawn, "bNetDirty", Value::Bool(true), "test").unwrap_err();
+    assert!(matches!(err, VmError::Script { ref message, .. } if message.contains("array_dim 2")), "{err:?}");
+
+    let err = record_preflight(x.vm(), bad_pawn).unwrap_err();
+    assert!(matches!(err, VmError::Script { ref message, .. } if message.contains("bNetDirty")), "{err:?}");
+    assert_eq!(x.vm().space.heap.committed_writes(), before);
+}
+
+#[test]
+fn cooked_vehicle_subclass_replicated_record_and_stop_drain_depth_limit() {
+    use ow_object::heap::Origin;
+    use ow_object::layout::{PropKind, PropertyDecl};
+
+    let mut x = fx(ParityMode::Off);
+    let veh_cls = x.vm().find_class("WillowGame.WillowVehicle").unwrap();
+    let wheeled_cls = x
+        .vm()
+        .space
+        .classes
+        .define("WillowGame.WillowVehicle_WheeledVehicle", Some(veh_cls), vec![])
+        .unwrap();
+    x.vm().space.classes.mark_native(wheeled_cls).unwrap();
+    let wheeled = x.vm().space.alloc(wheeled_cls, "Wheeled_0", None, Origin::Runtime).unwrap();
+    assert!(matches!(record_preflight(x.vm(), wheeled).unwrap(), Record::Write { receiver, .. } if receiver == wheeled));
+
+    // Fixed-array `bool bInterrupted[2]` must NOT receive scalar `Value::Bool(true)` in `callback_args`.
+    let p_arr = PropertyDecl::new(x.vm().space.names.intern("bInterrupted"), PropKind::Bool).with_array_dim(2);
+    let cb_fn = x
+        .vm()
+        .declare_function(
+            ow_vm::api::FunctionDecl::native(
+                ow_core::ObjectPath::parse("WillowGame.WillowPlayerPawn.ArrInterruptedCb").unwrap(),
+                "WillowPlayerPawn.ArrInterruptedCb",
+            )
+            .with_params(vec![p_arr]),
+        )
+        .unwrap();
+    let args = callback_args(x.vm(), cb_fn, true, "test").unwrap();
+    assert_eq!(args, vec![Value::Bool(false)], "array_dim=2 bInterrupted stays zero-filled");
+
+    // `stop` at `MAX_STOP_DRAIN_DEPTH` with non-empty `SMDQueue` fails loudly instead of silently dropping queue.
+    let d = x.definition("GearboxFramework.ToyMove", false);
+    let (pawn, component) = x.owner_of("WillowGame.ToyMayaPawn", AUTHORITY);
+    let ty = data_type(x.vm(), component, "test").unwrap();
+    let mut cur = x.vm().space.classes.struct_defaults(ty).unwrap();
+    cur = with_field(x.vm(), cur, "SMD", Value::Object(Some(d)), "test").unwrap();
+    write(x.vm(), component, "CurrentSMData", cur, "test").unwrap();
+    let q_entry = x.vm().space.classes.struct_defaults(ty).unwrap();
+    write(x.vm(), component, "SMDQueue", Value::array(vec![q_entry]), "test").unwrap();
+    let err = stop(
+        x.vm(),
+        component,
+        pawn,
+        d,
+        &Callback::None,
+        false,
+        false,
+        None,
+        "test",
+        MAX_STOP_DRAIN_DEPTH,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, VmError::Script { ref message, .. } if message.contains("SMDQueue drain depth exceeded")),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn tail_skipped_replicated_properties_refuse_write_free_direct_and_inherited() {
+    let mut x = fx(ParityMode::Off);
+    let direct = {
+        let vm = x.vm();
+        vm.defs
+            .find(&mut vm.space, &ow_core::ObjectPath::parse("WillowGame.SkippedMayaPawn").unwrap())
+            .unwrap()
+            .unwrap()
+    };
+    let child = {
+        let vm = x.vm();
+        vm.defs
+            .find(&mut vm.space, &ow_core::ObjectPath::parse("WillowGame.ChildSkippedMayaPawn").unwrap())
+            .unwrap()
+            .unwrap()
+    };
+    for pawn in [direct, child] {
+        let before = x.counters();
+        let err = record_preflight(x.vm(), pawn).unwrap_err();
+        assert!(
+            matches!(&err, VmError::NotYet(n) if n.missing == Missing::NotRead && n.what.contains("skipped property")),
+            "expected NotRead for skipped ReplicatedSMData, got {err:?}"
+        );
+        assert_eq!(x.counters(), before, "skipped property preflight must be write-free");
+    }
 }

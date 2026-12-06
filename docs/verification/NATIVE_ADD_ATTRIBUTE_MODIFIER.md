@@ -74,6 +74,8 @@ bSuppressNotify)`:
 **Every rule below is UNVERIFIED.** The hub's rulings on review r1 of #607 are folded in. The binding follows #604's
 final rulings (NATIVE_RESOLVE_CONTEXT.md section 5 at 871f3ccc).
 
+- **Read since (2026-12-05, decision `2026-12-05-95`):** [NATIVE_ATTR_EFFECTS_AND_ADD_NATIVE_GAPS.md](NATIVE_ATTR_EFFECTS_AND_ADD_NATIVE_GAPS.md) sections 2 and 3 confirm zero lazy object loads across `AddAttributeModifier`, `ObjectProperty`, and `Noun` (reclassifying A1, A0, A2, and the load-free probe refusal from `NotRead` to `NotPorted`) and exhaustively sweep all 35 `AttributeValueResolver` subclasses (only 5 classes in the game accept `AddAttributeModifier`, all other 29 concrete subclasses return `false`, UNVERIFIED in game).
+
 **Prerequisite: #523** (noun replication; accepted, not yet on main). On main, `NounAttributeValueResolver` refuses
 replication strategies 1 and 2 on a provider with `NotYet { NotPorted }` (`ow-attr` `value_resolvers/noun.rs`, the
 `replication_not_read` refusal of its strategy match). `IsPhaselocked` is replicated, so link 9's add needs #523's

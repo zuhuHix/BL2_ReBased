@@ -54,6 +54,7 @@ interactive objects, perches, vehicles and population points.
    The two mesh fields are named by fit: the written values match those two enums, and the gating flags are named for
    them. The layout tool does not place these two fields where the native writes, so the names rest on that fit.
    **UNVERIFIED.**
+   - **Read since (2026-12-05, decision `2026-12-05-97`):** [NATIVE_WORLD_PAWN_MESHES_ONLINE_MISSION_NUMBERS_GAPS.md](NATIVE_WORLD_PAWN_MESHES_ONLINE_MISSION_NUMBERS_GAPS.md) section 2 confirms `RootMotionMode` and `RootMotionRotationMode` from `Engine.SkeletalMeshComponent`'s cooked property chain (matching the native writes) and reclassifies `NO_HELPER` and unloaded/failed `BodyClass` from `NotRead` to `NotPorted` (UNVERIFIED in game).
 
 It writes nothing else on the pawn directly and calls no script function.
 
