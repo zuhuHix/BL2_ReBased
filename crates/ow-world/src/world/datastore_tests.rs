@@ -1051,25 +1051,25 @@ fn dlc_queries_compatibility_data_and_current_map_content_id() {
     let zero_id = Value::structure(content_id_s, vec![Value::Int(0), Value::Int(0)]);
     assert_eq!(vm.call(f_map, Some(mgr), vec![]).unwrap().ret, zero_id);
 
-    // Place a WorldInfo outered to `Orchid_OasisTown_P`, add expansion matching it.
-    let map_pkg = vm.space.alloc(pkg_c, "Orchid_OasisTown_P", None, Origin::Runtime).unwrap();
+    // Place a WorldInfo outered to `ToyDlcMap_P`, add expansion matching it.
+    let map_pkg = vm.space.alloc(pkg_c, "ToyDlcMap_P", None, Origin::Runtime).unwrap();
     let wi = vm.space.alloc(wi_c, "WorldInfo_0", Some(map_pkg), Origin::Runtime).unwrap();
     let actors = vm.add_service(crate::actors::Actors::new(obj_c)).unwrap();
     actors.borrow_mut().place_world_info(wi).unwrap();
 
-    let pkg_def = vm.space.alloc(pkg_def_c, "OrchidPkg", None, Origin::Runtime).unwrap();
+    let pkg_def = vm.space.alloc(pkg_def_c, "ToyPkgDef", None, Origin::Runtime).unwrap();
     write_field(&mut vm.space, pkg_def, "PackageId", Value::Int(42), "test").unwrap();
-    let dep = vm.space.alloc(dep_list_c, "OrchidDeps", None, Origin::Runtime).unwrap();
-    let n_oasis = vm.space.names.intern("Orchid_OasisTown_P");
+    let dep = vm.space.alloc(dep_list_c, "ToyDeps", None, Origin::Runtime).unwrap();
+    let n_toy_map = vm.space.names.intern("ToyDlcMap_P");
     write_field(
         &mut vm.space,
         dep,
         "LevelList",
-        Value::array(vec![Value::structure(map_dep_s, vec![Value::Name(n_oasis)])]),
+        Value::array(vec![Value::structure(map_dep_s, vec![Value::Name(n_toy_map)])]),
         "test",
     )
     .unwrap();
-    let exp = vm.space.alloc(exp_c, "OrchidExp", None, Origin::Runtime).unwrap();
+    let exp = vm.space.alloc(exp_c, "ToyExp", None, Origin::Runtime).unwrap();
     write_field(&mut vm.space, exp, "LevelDependencyList", Value::Object(Some(dep)), "test").unwrap();
     write_field(&mut vm.space, exp, "PackageDef", Value::Object(Some(pkg_def)), "test").unwrap();
     write_field(&mut vm.space, exp, "ContentId", Value::Int(99), "test").unwrap();

@@ -523,10 +523,20 @@ fn opt_struct_field<'v>(vm: &Vm, v: &'v Value, name: &str, what: &str) -> Result
     Ok(Some((val, decl.kind.clone())))
 }
 
+enum PlannedEffectValue {
+    Zero,
+    Formula {
+        base: ow_attr::api::InitData,
+        per_grade: Option<ow_attr::api::InitData>,
+        steps: i32,
+        bonus: f32,
+    },
+}
+
 struct PlannedSkillEffect {
     modifier: ObjRef,
     val_prop: PropId,
-    new_value: f32,
+    value: PlannedEffectValue,
     attribute: Option<ObjRef>,
     contexts: Vec<ObjRef>,
 }
@@ -907,9 +917,38 @@ fn skill_refresh(vm: &mut Vm, mind: ObjRef) -> Result<(), VmError> {
                 }
                 None => None,
             };
-            if let Some(attr) = attribute {
-                mind_resident(vm, attr)?;
-            }
+            let is_simple = match attribute {
+                Some(attr) => {
+                    mind_resident(vm, attr)?;
+                    let attr_cls = vm.space.heap.get(attr)?.class;
+                    match vm.space.prop(attr_cls, "bIsSimpleAttribute") {
+                        Some(p) => {
+                            let d = vm
+                                .space
+                                .classes
+                                .decl(p)
+                                .ok_or_else(|| mind_bad("bIsSimpleAttribute has no declaration"))?;
+                            if !matches!(d.kind, PropKind::Bool) {
+                                return Err(mind_bad(
+                                    "AttributeDefinitionBase.bIsSimpleAttribute is not declared as a bool",
+                                ));
+                            }
+                            match read_checked(vm, attr, p, "bIsSimpleAttribute", WHAT)? {
+                                Value::Bool(b) => b,
+                                other => {
+                                    return Err(mind_bad(format!(
+                                        "bIsSimpleAttribute holds {}, not a bool",
+                                        other.kind_name()
+                                    )));
+                                }
+                            }
+                        }
+                        None => false,
+                    }
+                }
+                None => false,
+            };
+            let modifier_attribute = if is_simple { None } else { attribute };
 
             let contexts: Vec<ObjRef> = match opt_struct_field(vm, entry, "Contexts", WHAT)? {
                 Some((v, k)) => {
@@ -948,8 +987,8 @@ fn skill_refresh(vm: &mut Vm, mind: ObjRef) -> Result<(), VmError> {
                 None => 0,
             };
 
-            let new_value = if grade < grade_to_start {
-                0.0
+            let planned_value = if grade < grade_to_start {
+                PlannedEffectValue::Zero
             } else {
                 let (base_v, base_k) = read_struct_field(vm, &effect_data, "BaseModifierValue", WHAT)?;
                 if !matches!(base_k, PropKind::Struct(_)) {
@@ -957,6 +996,9 @@ fn skill_refresh(vm: &mut Vm, mind: ObjRef) -> Result<(), VmError> {
                 }
                 let base_v = base_v.clone();
                 let base_init = init_data_resident(vm, &base_v, mind_resident)?;
+                if !base_init.base_value_constant.is_finite() || !base_init.base_value_scale_constant.is_finite() {
+                    return Err(mind_bad("BaseModifierValue has a non-finite init constant"));
+                }
 
                 let per_grade_interval = match opt_struct_field(vm, &effect_data, "PerGradeUpgradeInterval", WHAT)? {
                     Some((v, k)) => {
@@ -979,13 +1021,29 @@ fn skill_refresh(vm: &mut Vm, mind: ObjRef) -> Result<(), VmError> {
                             return Err(mind_bad("PerGradeUpgrade is not declared as a struct"));
                         }
                         let v = v.clone();
-                        Some(init_data_resident(vm, &v, mind_resident)?)
+                        let init = init_data_resident(vm, &v, mind_resident)?;
+                        if !init.base_value_constant.is_finite() || !init.base_value_scale_constant.is_finite() {
+                            return Err(mind_bad("PerGradeUpgrade has a non-finite init constant"));
+                        }
+                        Some(init)
                     }
                     None => None,
                 };
 
-                // BonusUpgradeList: entry with smallest non-negative `grade - entry.Grade` (initial best_diff = 9999).
-                let best_bonus_init = match opt_struct_field(vm, &effect_data, "BonusUpgradeList", WHAT)? {
+                // Preflight InitData residency & resolver targets load-free and RNG-free; defer evaluate_init to commit.
+                let attrs = vm.attrs.clone();
+                ow_attr::eval::read_only_load_free(WHAT, || -> Result<(), ow_attr::api::AttrError> {
+                    let mut cx = ow_attr::api::EvalCx::new(vm);
+                    attrs.preflight_init_resident_on(&base_init, Some(mind), &mut cx)?;
+                    if let Some(ref init) = per_grade_init {
+                        attrs.preflight_init_resident_on(init, Some(mind), &mut cx)?;
+                    }
+                    Ok(())
+                })?;
+
+                // BonusUpgradeList: `SkillBonusUpgradeData { GradeToApplyAt: int/byte, Modifier: float }`.
+                // Pick the entry with smallest non-negative `grade - GradeToApplyAt` (initial best_diff = 9999).
+                let bonus = match opt_struct_field(vm, &effect_data, "BonusUpgradeList", WHAT)? {
                     Some((v, k)) => {
                         if !matches!(k, PropKind::Array(_)) {
                             return Err(mind_bad("BonusUpgradeList is not declared as an array"));
@@ -995,52 +1053,55 @@ fn skill_refresh(vm: &mut Vm, mind: ObjRef) -> Result<(), VmError> {
                             .ok_or_else(|| mind_bad(format!("BonusUpgradeList holds {}, not an array", v.kind_name())))?
                             .to_vec();
                         let mut best_diff: i32 = 9999;
-                        let mut best_val: Option<Value> = None;
+                        let mut best_val: f32 = 0.0;
                         for b_entry in &elems {
-                            let (bg_v, bg_k) = read_struct_field(vm, b_entry, "Grade", WHAT)?;
-                            if !matches!(bg_k, PropKind::Int) {
-                                return Err(mind_bad("BonusUpgradeList.Grade is not declared as an int"));
+                            let (bg_v, bg_k) = read_struct_field(vm, b_entry, "GradeToApplyAt", WHAT)?;
+                            if !matches!(bg_k, PropKind::Int | PropKind::Byte { .. }) {
+                                return Err(mind_bad("BonusUpgradeList.GradeToApplyAt is not declared as an int/byte"));
                             }
                             let bg = match *bg_v {
                                 Value::Int(i) => i,
-                                ref other => return Err(mind_bad(format!("BonusUpgradeList.Grade holds {}", other.kind_name()))),
+                                Value::Byte(b) => i32::from(b),
+                                ref other => {
+                                    return Err(mind_bad(format!(
+                                        "BonusUpgradeList.GradeToApplyAt holds {}",
+                                        other.kind_name()
+                                    )));
+                                }
+                            };
+                            let (mv, mk) = read_struct_field(vm, b_entry, "Modifier", WHAT)?;
+                            if !matches!(mk, PropKind::Float) {
+                                return Err(mind_bad("BonusUpgradeList.Modifier is not declared as a float"));
+                            }
+                            let m = match *mv {
+                                Value::Float(x) if x.is_finite() => x,
+                                Value::Float(x) => {
+                                    return Err(mind_bad(format!("BonusUpgradeList.Modifier is not finite ({x})")));
+                                }
+                                ref other => {
+                                    return Err(mind_bad(format!(
+                                        "BonusUpgradeList.Modifier holds {}",
+                                        other.kind_name()
+                                    )));
+                                }
                             };
                             let diff = grade.saturating_sub(bg);
                             if (0..best_diff).contains(&diff) {
-                                let bonus_field = opt_struct_field(vm, b_entry, "Bonus", WHAT)?
-                                    .or(opt_struct_field(vm, b_entry, "ModifierValue", WHAT)?);
-                                if let Some((bv, bk)) = bonus_field {
-                                    if !matches!(bk, PropKind::Struct(_)) {
-                                        return Err(mind_bad("BonusUpgradeList bonus field is not declared as a struct"));
-                                    }
-                                    best_diff = diff;
-                                    best_val = Some(bv.clone());
-                                }
+                                best_diff = diff;
+                                best_val = m;
                             }
                         }
-                        match best_val {
-                            Some(bv) => Some(init_data_resident(vm, &bv, mind_resident)?),
-                            None => None,
-                        }
+                        best_val
                     }
-                    None => None,
+                    None => 0.0,
                 };
 
-                let attrs = vm.attrs.clone();
-                let base = attrs.evaluate_init(&base_init, Some(mind), None, &mut ow_attr::api::EvalCx::new(vm))?;
-                let per_grade = match per_grade_init {
-                    Some(ref init) => attrs.evaluate_init(init, Some(mind), None, &mut ow_attr::api::EvalCx::new(vm))?,
-                    None => 0.0,
-                };
-                let bonus = match best_bonus_init {
-                    Some(ref init) => attrs.evaluate_init(init, Some(mind), None, &mut ow_attr::api::EvalCx::new(vm))?,
-                    None => 0.0,
-                };
-                let computed = base + per_grade * (steps as f32) + bonus;
-                if !computed.is_finite() {
-                    return Err(mind_bad(format!("computed Skill Modifier.Value is non-finite ({computed})")));
+                PlannedEffectValue::Formula {
+                    base: base_init,
+                    per_grade: per_grade_init,
+                    steps,
+                    bonus,
                 }
-                computed
             };
 
             vm.space.heap.check_write_in(
@@ -1048,22 +1109,34 @@ fn skill_refresh(vm: &mut Vm, mind: ObjRef) -> Result<(), VmError> {
                 modifier,
                 PropAddr::scalar(val_prop),
                 &[],
-                &Value::Float(new_value),
+                &Value::Float(0.0),
             )?;
             if state == 1
-                && let Some(attr) = attribute
+                && let Some(attr) = modifier_attribute
             {
                 let attrs = vm.attrs.clone();
                 for &ctx in &contexts {
-                    attrs.check_modifier_chain(attr, ctx, ow_attr::api::ProbeOp::Remove(modifier), &mut ow_attr::api::EvalCx::new(vm))?;
-                    attrs.check_modifier_chain(attr, ctx, ow_attr::api::ProbeOp::Add, &mut ow_attr::api::EvalCx::new(vm))?;
+                    ow_attr::eval::load_free(WHAT, || {
+                        attrs.check_modifier_chain(
+                            attr,
+                            ctx,
+                            ow_attr::api::ProbeOp::Remove(modifier),
+                            &mut ow_attr::api::EvalCx::new(vm),
+                        )?;
+                        attrs.check_modifier_chain(
+                            attr,
+                            ctx,
+                            ow_attr::api::ProbeOp::Add,
+                            &mut ow_attr::api::EvalCx::new(vm),
+                        )
+                    })?;
                 }
             }
             planned_effects.push(PlannedSkillEffect {
                 modifier,
                 val_prop,
-                new_value,
-                attribute,
+                value: planned_value,
+                attribute: modifier_attribute,
                 contexts,
             });
         }
@@ -1101,8 +1174,35 @@ fn skill_refresh(vm: &mut Vm, mind: ObjRef) -> Result<(), VmError> {
                 }
             }
             for eff in &plan.effects {
+                let new_value = match &eff.value {
+                    PlannedEffectValue::Zero => 0.0,
+                    PlannedEffectValue::Formula {
+                        base,
+                        per_grade,
+                        steps,
+                        bonus,
+                    } => {
+                        let (b, p) = ow_attr::eval::read_only_load_free(
+                            WHAT,
+                            || -> Result<(f32, f32), ow_attr::api::AttrError> {
+                                let mut cx = ow_attr::api::EvalCx::new(vm);
+                                let b = attrs.evaluate_init(base, Some(mind), None, &mut cx)?;
+                                let p = match per_grade {
+                                    Some(init) => attrs.evaluate_init(init, Some(mind), None, &mut cx)?,
+                                    None => 0.0,
+                                };
+                                Ok((b, p))
+                            },
+                        )?;
+                        let computed = b + p * (*steps as f32) + *bonus;
+                        if !computed.is_finite() {
+                            return Err(mind_bad(format!("computed Skill Modifier.Value is non-finite ({computed})")));
+                        }
+                        computed
+                    }
+                };
                 vm.space
-                    .write(eff.modifier, PropAddr::scalar(eff.val_prop), Value::Float(eff.new_value))?;
+                    .write(eff.modifier, PropAddr::scalar(eff.val_prop), Value::Float(new_value))?;
             }
             if plan.active {
                 for eff in &plan.effects {

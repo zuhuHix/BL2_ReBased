@@ -194,13 +194,13 @@ fn willow_mind_skill_refresh_recomputes_grade_formula_and_guards_reentrancy_and_
         .define_struct("Engine.Toy.AttributeInitializationData", None, init_fields)
         .unwrap();
     let bonus_fields = vec![
-        decl(&mut vm, "Grade", PropKind::Int),
-        decl(&mut vm, "Bonus", PropKind::Struct(init_s)),
+        decl(&mut vm, "GradeToApplyAt", PropKind::Int),
+        decl(&mut vm, "Modifier", PropKind::Float),
     ];
     let bonus_s = vm
         .space
         .classes
-        .define_struct("WillowGame.Toy.BonusUpgrade", None, bonus_fields)
+        .define_struct("WillowGame.Toy.SkillBonusUpgradeData", None, bonus_fields)
         .unwrap();
     let effect_data_fields = vec![
         decl(&mut vm, "AttributeToModify", o.clone()),
@@ -316,9 +316,9 @@ fn willow_mind_skill_refresh_recomputes_grade_formula_and_guards_reentrancy_and_
             Value::Int(2),
             init_val(3.0),
             Value::array(vec![
-                Value::structure(bonus_s, vec![Value::Int(3), init_val(1.5)]),
-                Value::structure(bonus_s, vec![Value::Int(5), init_val(4.0)]),
-                Value::structure(bonus_s, vec![Value::Int(7), init_val(9.0)]),
+                Value::structure(bonus_s, vec![Value::Int(3), Value::Float(1.5)]),
+                Value::structure(bonus_s, vec![Value::Int(5), Value::Float(4.0)]),
+                Value::structure(bonus_s, vec![Value::Int(7), Value::Float(9.0)]),
             ]),
         ],
     );
@@ -354,6 +354,311 @@ fn willow_mind_skill_refresh_recomputes_grade_formula_and_guards_reentrancy_and_
     let err = recalculate_attribute_initialized_state(&mut vm, mind).unwrap_err();
     assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotPorted), "{err:?}");
     assert_eq!(vm.space.heap.committed_writes(), before);
+}
+
+/// Hydrogen High #2 regression: in `WillowMind.RecalculateAttributeInitializedState`'s skill refresh,
+/// - `bIsSimpleAttribute == true` skips `check_modifier_chain`, `remove_modifier`, and `add_modifier` cleanly
+///   (even with a context/resolver that would fail stack-modifier operations), while still updating `Modifier.Value`.
+/// - `evaluate_init` is deferred past preflight into commit, so a preflight refusal on a later skill effect
+///   draws 0 RNG and triggers 0 loads even when an earlier effect has `RandomVariance` enabled.
+#[test]
+fn willow_mind_skill_refresh_skips_simple_attribute_and_defers_rng_past_preflight() {
+    use ow_core::Missing;
+    use ow_vm::api::{FunctionDecl, NativeCall};
+
+    let mut space = ObjectSpace::new();
+    let object = space.classes.define("Core.Object", None, vec![]).unwrap();
+    let mut vm = Vm::new(space, DefStore::new_empty(), Rc::new(AttributeSystem::standard().unwrap()), ParityMode::Off);
+    let o = PropKind::Object { class: object };
+    let def_s = |vm: &mut Vm, name: &str, props: Vec<(&str, PropKind)>| {
+        let ds: Vec<_> = props.into_iter().map(|(n, k)| decl(vm, n, k)).collect();
+        vm.space.classes.define_struct(name, None, ds).unwrap()
+    };
+    let def_c = |vm: &mut Vm, name: &str, super_c: ow_object::ids::ClassId, props: Vec<(&str, PropKind)>| {
+        let ds: Vec<_> = props.into_iter().map(|(n, k)| decl(vm, n, k)).collect();
+        vm.space.classes.define(name, Some(super_c), ds).unwrap()
+    };
+
+    let init_s = def_s(
+        &mut vm,
+        "Engine.Toy.AttributeInitializationData",
+        vec![
+            ("BaseValueConstant", PropKind::Float),
+            ("BaseValueAttribute", o.clone()),
+            ("InitializationDefinition", o.clone()),
+            ("BaseValueScaleConstant", PropKind::Float),
+        ],
+    );
+    let formula_s = def_s(
+        &mut vm,
+        "Engine.AttributeValueFormula",
+        vec![
+            ("bEnabled", PropKind::Bool),
+            ("Multiplier", PropKind::Struct(init_s)),
+            ("Level", PropKind::Struct(init_s)),
+            ("Power", PropKind::Struct(init_s)),
+            ("Offset", PropKind::Struct(init_s)),
+        ],
+    );
+    let cond_s = def_s(
+        &mut vm,
+        "Engine.AttributeConditionalInitialization",
+        vec![
+            ("bEnabled", PropKind::Bool),
+            ("ConditionalExpressionList", PropKind::Array(Box::new(o.clone()))),
+            ("ConditionalValue", PropKind::Struct(init_s)),
+        ],
+    );
+    let var_s = def_s(
+        &mut vm,
+        "Engine.AttributeRandomVariance",
+        vec![
+            ("bEnabled", PropKind::Bool),
+            ("LowerBound", PropKind::Struct(init_s)),
+            ("UpperBound", PropKind::Struct(init_s)),
+            ("bUseIntegerRandomization", PropKind::Bool),
+        ],
+    );
+    let range_s = def_s(
+        &mut vm,
+        "Engine.AttributeRangeRestriction",
+        vec![
+            ("bEnableMinValueRestriction", PropKind::Bool),
+            ("bEnableMaxValueRestriction", PropKind::Bool),
+            ("MinValue", PropKind::Struct(init_s)),
+            ("MaxValue", PropKind::Struct(init_s)),
+        ],
+    );
+    let init_def_c = def_c(
+        &mut vm,
+        "Engine.AttributeInitializationDefinition",
+        object,
+        vec![
+            ("ValueFormula", PropKind::Struct(formula_s)),
+            ("ConditionalInitialization", PropKind::Struct(cond_s)),
+            ("RandomVariance", PropKind::Struct(var_s)),
+            ("RangeRestriction", PropKind::Struct(range_s)),
+            ("BaseValueMode", PropKind::Byte { enum_: None }),
+            ("RoundingMode", PropKind::Byte { enum_: None }),
+        ],
+    );
+
+    let bonus_s = def_s(
+        &mut vm,
+        "WillowGame.Toy.SkillBonusUpgradeData",
+        vec![
+            ("GradeToApplyAt", PropKind::Byte { enum_: None }),
+            ("Modifier", PropKind::Float),
+        ],
+    );
+    let effect_data_s = def_s(
+        &mut vm,
+        "WillowGame.Toy.SkillEffectData",
+        vec![
+            ("AttributeToModify", o.clone()),
+            ("GradeToStartApplyingEffect", PropKind::Int),
+            ("BaseModifierValue", PropKind::Struct(init_s)),
+            ("PerGradeUpgradeInterval", PropKind::Int),
+            ("PerGradeUpgrade", PropKind::Struct(init_s)),
+            ("BonusUpgradeList", PropKind::Array(Box::new(PropKind::Struct(bonus_s)))),
+        ],
+    );
+    let applied_effect_s = def_s(
+        &mut vm,
+        "WillowGame.Toy.AppliedSkillEffect",
+        vec![
+            ("EffectData", PropKind::Struct(effect_data_s)),
+            ("Modifier", o.clone()),
+            ("Contexts", PropKind::Array(Box::new(o.clone()))),
+        ],
+    );
+
+    let attr_base_c = def_c(
+        &mut vm,
+        "Engine.AttributeDefinitionBase",
+        object,
+        vec![
+            ("ContextResolverChain", PropKind::Array(Box::new(o.clone()))),
+            ("ValueResolverChain", PropKind::Array(Box::new(o.clone()))),
+            ("bIsSimpleAttribute", PropKind::Bool),
+        ],
+    );
+    let bad_val_res_c = def_c(&mut vm, "Test.UnsupportedValRes", object, vec![]);
+    let wi_c = def_c(
+        &mut vm,
+        "Engine.WorldInfo",
+        object,
+        vec![("Game", o.clone()), ("TimeSeconds", PropKind::Float)],
+    );
+    let gi_c = def_c(&mut vm, "WillowGame.WillowGameInfo", object, vec![]);
+    let sm_c = def_c(
+        &mut vm,
+        "WillowGame.SkillManager",
+        object,
+        vec![
+            ("bUpdatingSkills", PropKind::Bool),
+            ("ActiveSkills", PropKind::Array(Box::new(o.clone()))),
+        ],
+    );
+    let sdef_c = def_c(
+        &mut vm,
+        "WillowGame.SkillDefinition",
+        object,
+        vec![
+            ("DurationType", PropKind::Byte { enum_: None }),
+            ("SkillEffectUpdateIterval", PropKind::Float),
+            ("SkillConstraints", PropKind::Array(Box::new(o.clone()))),
+        ],
+    );
+    let mod_c = def_c(&mut vm, "Core.AttributeModifier", object, vec![("Value", PropKind::Float)]);
+    let skill_c = def_c(
+        &mut vm,
+        "WillowGame.Skill",
+        object,
+        vec![
+            ("SkillInstigator", o.clone()),
+            ("SkillState", PropKind::Byte { enum_: None }),
+            ("Definition", o.clone()),
+            ("Grade", PropKind::Int),
+            ("bForceRefreshModifiersNextTick", PropKind::Bool),
+            ("NextContextUpdateTime", PropKind::Float),
+            ("SkillEffects", PropKind::Array(Box::new(PropKind::Struct(applied_effect_s)))),
+        ],
+    );
+    let mind_c = def_c(
+        &mut vm,
+        "WillowGame.WillowMind",
+        object,
+        vec![
+            ("WorldInfo", o.clone()),
+            ("Pawn", o.clone()),
+            ("CharacterClass", o.clone()),
+            ("AIClass", o.clone()),
+            ("MyWillowPawn", o.clone()),
+            ("ResourcePoolManager", o.clone()),
+        ],
+    );
+
+    let wi = vm.space.alloc(wi_c, "WI", None, Origin::Runtime).unwrap();
+    let gi = vm.space.alloc(gi_c, "GI", None, Origin::Runtime).unwrap();
+    let sm = vm.space.alloc(sm_c, "SM", None, Origin::Runtime).unwrap();
+    let sdef = vm.space.alloc(sdef_c, "SDef", None, Origin::Runtime).unwrap();
+    let mod_simple = vm.space.alloc(mod_c, "ModSimple", None, Origin::Runtime).unwrap();
+    let mod_bad = vm.space.alloc(mod_c, "ModBad", None, Origin::Runtime).unwrap();
+    let skill = vm.space.alloc(skill_c, "Skill0", None, Origin::Runtime).unwrap();
+    let mind = vm.space.alloc(mind_c, "Mind0", None, Origin::Runtime).unwrap();
+    let bad_vr = vm.space.alloc(bad_val_res_c, "BadVR", None, Origin::Runtime).unwrap();
+
+    let f_sm = vm
+        .declare_function(
+            FunctionDecl::native(
+                ow_core::ObjectPath::parse("WillowGame.WillowGameInfo.GetSkillManager").unwrap(),
+                "WillowGameInfo.GetSkillManager()",
+            )
+            .with_owner(gi_c),
+        )
+        .unwrap();
+    vm.declare_method(gi_c, "GetSkillManager", None, f_sm).unwrap();
+    vm.register_native_for(f_sm, Rc::new(move |_: &mut NativeCall<'_>| Ok(Value::Object(Some(sm)))))
+        .unwrap();
+
+    let set = |vm: &mut Vm, obj: ObjRef, name: &str, v: Value| {
+        let p = vm.space.prop(vm.space.heap.get(obj).unwrap().class, name).unwrap();
+        vm.space.write(obj, PropAddr::scalar(p), v).unwrap();
+    };
+    let get = |vm: &Vm, obj: ObjRef, name: &str| -> Value {
+        let p = vm.space.prop(vm.space.heap.get(obj).unwrap().class, name).unwrap();
+        vm.space.read(obj, PropAddr::scalar(p)).unwrap().clone()
+    };
+    let init_val = |c: f32, def_opt: Option<ObjRef>| {
+        Value::structure(init_s, vec![Value::Float(c), Value::Object(None), Value::Object(def_opt), Value::Float(1.0)])
+    };
+
+    // RandomVariance InitDef that draws RNG when evaluated.
+    let init_def = vm.space.alloc(init_def_c, "InitDef_Var", None, Origin::Runtime).unwrap();
+    let mut var_val = vm.space.classes.struct_layout(var_s).unwrap().zero().as_struct().unwrap().clone();
+    var_val.fields[0] = Value::Bool(true);
+    var_val.fields[1] = init_val(1.0, None);
+    var_val.fields[2] = init_val(10.0, None);
+    var_val.fields[3] = Value::Bool(false);
+    set(&mut vm, init_def, "RandomVariance", Value::Struct(Rc::new(var_val)));
+
+    // Simple attribute (bIsSimpleAttribute = true) with an unsupported ValueResolverChain:
+    // skipped cleanly because simple attributes do not use check_modifier_chain / remove_modifier / add_modifier.
+    let simple_attr = vm.space.alloc(attr_base_c, "Attr_Simple", None, Origin::Runtime).unwrap();
+    set(&mut vm, simple_attr, "bIsSimpleAttribute", Value::Bool(true));
+    set(&mut vm, simple_attr, "ValueResolverChain", Value::array(vec![Value::Object(Some(bad_vr))]));
+
+    // Non-simple attribute (bIsSimpleAttribute = false) with an unsupported ValueResolverChain -> fails preflight!
+    let stack_bad_attr = vm.space.alloc(attr_base_c, "Attr_StackBad", None, Origin::Runtime).unwrap();
+    set(&mut vm, stack_bad_attr, "bIsSimpleAttribute", Value::Bool(false));
+    set(&mut vm, stack_bad_attr, "ValueResolverChain", Value::array(vec![Value::Object(Some(bad_vr))]));
+
+    set(&mut vm, wi, "Game", Value::Object(Some(gi)));
+    set(&mut vm, wi, "TimeSeconds", Value::Float(10.0));
+    set(&mut vm, mind, "WorldInfo", Value::Object(Some(wi)));
+    set(&mut vm, sdef, "SkillEffectUpdateIterval", Value::Float(2.0));
+    set(&mut vm, sm, "ActiveSkills", Value::array(vec![Value::Object(Some(skill))]));
+    set(&mut vm, skill, "SkillInstigator", Value::Object(Some(mind)));
+    set(&mut vm, skill, "SkillState", Value::Byte(1));
+    set(&mut vm, skill, "Definition", Value::Object(Some(sdef)));
+    set(&mut vm, skill, "Grade", Value::Int(3));
+
+    // Effect 0: simple attribute + RandomVariance + byte GradeToApplyAt bonus (+2.5).
+    let ed_simple = Value::structure(
+        effect_data_s,
+        vec![
+            Value::Object(Some(simple_attr)),
+            Value::Int(1),
+            init_val(5.0, Some(init_def)),
+            Value::Int(1),
+            init_val(1.0, None),
+            Value::array(vec![Value::structure(bonus_s, vec![Value::Byte(3), Value::Float(2.5)])]),
+        ],
+    );
+    let ae_simple = Value::structure(
+        applied_effect_s,
+        vec![ed_simple, Value::Object(Some(mod_simple)), Value::array(vec![Value::Object(Some(mind))])],
+    );
+
+    // Effect 1: non-simple unsupported attribute -> preflight refusal!
+    let ed_bad = Value::structure(
+        effect_data_s,
+        vec![
+            Value::Object(Some(stack_bad_attr)),
+            Value::Int(1),
+            init_val(1.0, None),
+            Value::Int(1),
+            init_val(0.0, None),
+            Value::array(vec![]),
+        ],
+    );
+    let ae_bad = Value::structure(
+        applied_effect_s,
+        vec![ed_bad, Value::Object(Some(mod_bad)), Value::array(vec![Value::Object(Some(mind))])],
+    );
+
+    // 1. With [ae_simple, ae_bad]: preflight refuses ae_bad with 0 RNG draws, 0 loads, 0 heap writes!
+    set(&mut vm, skill, "SkillEffects", Value::array(vec![ae_simple.clone(), ae_bad]));
+    let (w0, d0, l0) = (vm.space.heap.committed_writes(), vm.rng.draws(), vm.defs.load_transitions());
+    let err = recalculate_attribute_initialized_state(&mut vm, mind).unwrap_err();
+    assert!(
+        matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotPorted && !n.what.starts_with(ow_core::notyet::PARTIAL_WRITES_PREFIX)),
+        "expected clean write-free preflight refusal, got {err:?}"
+    );
+    assert_eq!(vm.space.heap.committed_writes(), w0, "0 heap writes on preflight refusal");
+    assert_eq!(vm.rng.draws(), d0, "0 RNG draws on preflight refusal");
+    assert_eq!(vm.defs.load_transitions(), l0, "0 loads on preflight refusal");
+
+    // 2. With only [ae_simple]: bIsSimpleAttribute == true skips modifier chain probes/remove/add,
+    //    commits once (1 RNG draw), and writes Modifier.Value in [5 + 1*2 + 2.5 + 1.0 ..= 5 + 1*2 + 2.5 + 10.0].
+    set(&mut vm, skill, "SkillEffects", Value::array(vec![ae_simple]));
+    let d1 = vm.rng.draws();
+    recalculate_attribute_initialized_state(&mut vm, mind).unwrap();
+    assert_eq!(vm.rng.draws(), d1 + 1, "commit draws RNG exactly once");
+    let Value::Float(v) = get(&vm, mod_simple, "Value") else { panic!("expected float") };
+    assert!((10.5..=19.5).contains(&v), "expected computed value in [10.5, 19.5], got {v}");
+    assert_eq!(get(&vm, sm, "bUpdatingSkills"), Value::Bool(false));
 }
 
 /// Direct, cooked-archetype-inherited, and runtime-archetype-inherited decode-skipped properties on a controller
