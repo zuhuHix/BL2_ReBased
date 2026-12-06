@@ -2014,7 +2014,7 @@ fn stop_at_light(e: &mut Env, p: ObjRef, template: ObjRef) {
 }
 
 fn is_light_stop(missing: &Missing, what: &str) -> bool {
-    *missing == Missing::NotRead && what == REATTACH_OWNER
+    *missing == Missing::LayerAbsent(crate::world::component_setters::SCENE_RENDER_LAYER) && what == REATTACH_OWNER
 }
 
 /// A `WillowPlayerController` for `p`, `bIsPlayer` set and both camera bits clear: hook 2's pawn test (the pawn
@@ -2068,7 +2068,8 @@ fn hook_2_s_plan_is_not_applied_before_a_later_refusal() {
 /// The same pawn shape with its `bTickIsDisabled` set: the owner rule refuses, write-free.
 fn hook_2_refuses_a_tick_disabled_pawn(e: &mut Env, p: ObjRef) {
     put(&mut e.vm, p, "bTickIsDisabled", Value::Bool(true));
-    hooks_not_read(e, p, REATTACH_OWNER);
+    let (missing, what) = refused(e, p);
+    assert_eq!((missing, what.as_str()), (Missing::LayerAbsent(crate::world::component_setters::SCENE_RENDER_LAYER), REATTACH_OWNER));
 }
 
 /// Test 1 (and hook 1's no on the walk): Engine components do not implement the interface; nothing is written by the
@@ -2671,7 +2672,8 @@ fn hook_3_an_attached_template_takes_the_setter_s_attached_path() {
     let (p, t, _) = lit(&mut e, skeletal);
     put(&mut e.vm, t, "bAttached", Value::Bool(true));
     put(&mut e.vm, p, "bTickIsDisabled", Value::Bool(true));
-    hooks_not_read(&mut e, p, REATTACH_OWNER);
+    let (missing, what) = refused(&mut e, p);
+    assert_eq!((missing, what.as_str()), (Missing::LayerAbsent(crate::world::component_setters::SCENE_RENDER_LAYER), REATTACH_OWNER));
 }
 
 /// 7.2 test 7: a component `LightEnvironment` declared as an int, and a component class without the deferred

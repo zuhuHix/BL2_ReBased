@@ -317,7 +317,10 @@ fn set_force_ref_pose_on_a_spawned_copy_meets_the_owner_refusal() {
     let before = x.get(copy2, "bForceRefpose");
     match ow_inventory::attach_mesh::set_force_ref_pose(&mut x.vm, copy2, true) {
         Err(VmError::NotYet(n)) => {
-            assert_eq!((n.missing, n.what.as_ref()), (Missing::NotRead, ow_inventory::attach_mesh::REATTACH_OWNER))
+            assert_eq!(
+                (n.missing, n.what.as_ref()),
+                (Missing::LayerAbsent(ow_inventory::attach_mesh::SCENE_RENDER_LAYER), ow_inventory::attach_mesh::REATTACH_OWNER)
+            )
         }
         other => panic!("expected REATTACH_OWNER, got {other:?}"),
     }
