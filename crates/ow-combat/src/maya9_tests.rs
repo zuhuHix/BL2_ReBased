@@ -987,3 +987,210 @@ fn from_context_delegates_directly_to_inner_value_resolver_and_preflights_inner_
         );
     }
 }
+
+/// `NATIVE_RESOLVE_CONTEXT.md` §3 (`FlagDefinition.ResolveContext`): a `None` answer from a resolver in
+/// `FlagToSet.ContextResolverChain` stops the chain while keeping the context so far (`current`), so
+/// `ApplyFlagInitialization` applies the flag rather than skipping the entry.
+#[test]
+fn flag_context_resolver_none_keeps_context_so_far_and_applies_flag() {
+    use std::cell::Cell;
+
+    let mut sys = AttributeSystem::standard().unwrap();
+    struct NullCtx;
+    impl ow_attr::api::ContextResolver for NullCtx {
+        fn resolve(
+            &self,
+            _sys: &AttributeSystem,
+            _resolver: ObjRef,
+            _attr: ObjRef,
+            _source: Option<ObjRef>,
+            _cx: &mut EvalCx<'_>,
+        ) -> Result<Option<ObjRef>, ow_attr::api::AttrError> {
+            Ok(None)
+        }
+    }
+    struct RedirectCtx(Rc<Cell<Option<ObjRef>>>);
+    impl ow_attr::api::ContextResolver for RedirectCtx {
+        fn resolve(
+            &self,
+            _sys: &AttributeSystem,
+            _resolver: ObjRef,
+            _attr: ObjRef,
+            _source: Option<ObjRef>,
+            _cx: &mut EvalCx<'_>,
+        ) -> Result<Option<ObjRef>, ow_attr::api::AttrError> {
+            Ok(self.0.get())
+        }
+    }
+    struct ShouldNotRunCtx;
+    impl ow_attr::api::ContextResolver for ShouldNotRunCtx {
+        fn resolve(
+            &self,
+            _sys: &AttributeSystem,
+            _resolver: ObjRef,
+            _attr: ObjRef,
+            _source: Option<ObjRef>,
+            _cx: &mut EvalCx<'_>,
+        ) -> Result<Option<ObjRef>, ow_attr::api::AttrError> {
+            panic!("resolver after None in FlagDefinition.ContextResolverChain must not run");
+        }
+    }
+    let target = Rc::new(Cell::new(None));
+    sys = sys
+        .with_context_resolver("Test.NullContextResolver", NullCtx)
+        .unwrap()
+        .with_context_resolver("Test.RedirectContextResolver", RedirectCtx(target.clone()))
+        .unwrap()
+        .with_context_resolver("Test.ShouldNotRunContextResolver", ShouldNotRunCtx)
+        .unwrap();
+    let mut vm = Vm::new(ObjectSpace::new(), DefStore::new_empty(), Rc::new(sys), ParityMode::Off);
+
+    let obj = vm.space.classes.define("Core.Object", None, vec![]).unwrap();
+    let o_kind = PropKind::Object { class: obj };
+    let d = |names: &mut ow_object::names::NameTable, n: &str, k: PropKind| PropertyDecl::new(names.intern(n), k);
+
+    let init_st = vm
+        .space
+        .classes
+        .define_struct(
+            "Engine.AttributeInitializationDefinition.AttributeInitializationData",
+            None,
+            vec![
+                d(&mut vm.space.names, "BaseValueConstant", PropKind::Float),
+                d(&mut vm.space.names, "BaseValueAttribute", o_kind.clone()),
+                d(&mut vm.space.names, "InitializationDefinition", o_kind.clone()),
+                d(&mut vm.space.names, "BaseValueScaleConstant", PropKind::Float),
+            ],
+        )
+        .unwrap();
+    let fflag_st = vm
+        .space
+        .classes
+        .define_struct(
+            "Core.Object.Flag",
+            None,
+            vec![
+                d(&mut vm.space.names, "Value", PropKind::Byte { enum_: None }),
+                d(&mut vm.space.names, "Raised", PropKind::Byte { enum_: None }),
+                d(&mut vm.space.names, "Lowered", PropKind::Byte { enum_: None }),
+                d(&mut vm.space.names, "RaisedTime", PropKind::Float),
+                d(&mut vm.space.names, "LoweredTime", PropKind::Float),
+                d(&mut vm.space.names, "Duration", PropKind::Float),
+            ],
+        )
+        .unwrap();
+    let flag_init_st = vm
+        .space
+        .classes
+        .define_struct(
+            "GearboxFramework.FlagDefinition.FlagDefinitionInitialization",
+            None,
+            vec![
+                d(&mut vm.space.names, "FlagToSet", o_kind.clone()),
+                d(&mut vm.space.names, "ChanceTrue", PropKind::Struct(init_st)),
+                d(&mut vm.space.names, "ProbabilityTrue", PropKind::Float),
+                d(&mut vm.space.names, "Duration", PropKind::Struct(init_st)),
+            ],
+        )
+        .unwrap();
+
+    let null_ctx_cls = vm.space.classes.define("Test.NullContextResolver", Some(obj), vec![]).unwrap();
+    let redir_ctx_cls = vm.space.classes.define("Test.RedirectContextResolver", Some(obj), vec![]).unwrap();
+    let stop_ctx_cls = vm.space.classes.define("Test.ShouldNotRunContextResolver", Some(obj), vec![]).unwrap();
+    let base_res_cls = vm.space.classes.define(FLAG_RESOLVER_BASE, Some(obj), vec![]).unwrap();
+    let re_res_cls = vm.space.classes.define(FLAG_RESOLVER_RULE_ENGINE, Some(base_res_cls), vec![]).unwrap();
+    let flag_def_cls = vm
+        .space
+        .classes
+        .define(
+            "GearboxFramework.FlagDefinition",
+            Some(obj),
+            vec![
+                d(&mut vm.space.names, "ContextResolverChain", PropKind::Array(Box::new(o_kind.clone()))),
+                d(&mut vm.space.names, "ValueResolver", o_kind.clone()),
+            ],
+        )
+        .unwrap();
+    let re_cls = vm
+        .space
+        .classes
+        .define(
+            RULE_ENGINE,
+            Some(obj),
+            vec![
+                d(&mut vm.space.names, "DynamicFlagDefinitions", PropKind::Array(Box::new(o_kind.clone()))),
+                d(&mut vm.space.names, "DynamicFlags", PropKind::Array(Box::new(PropKind::Struct(fflag_st)))),
+            ],
+        )
+        .unwrap();
+
+    let params = vec![
+        d(&mut vm.space.names, "FlagsToSet", PropKind::Array(Box::new(PropKind::Struct(flag_init_st))))
+            .with_flags(PropertyDecl::PARAM | PropertyDecl::OUT),
+        d(&mut vm.space.names, "ContextSource", o_kind.clone()).with_flags(PropertyDecl::PARAM),
+    ];
+    let f = vm
+        .declare_function(
+            FunctionDecl::native(
+                ObjectPath::parse(APPLY_FLAG_INITIALIZATION).unwrap(),
+                APPLY_FLAG_INITIALIZATION,
+            )
+            .with_static(true)
+            .with_params(params),
+        )
+        .unwrap();
+    register(&mut vm).unwrap();
+
+    let mk_init = |val: f32| {
+        Value::structure(
+            init_st,
+            vec![Value::Float(val), Value::Object(None), Value::Object(None), Value::Float(1.0)],
+        )
+    };
+    let mk_entry = |flag: ObjRef, dur: f32| {
+        Value::structure(
+            flag_init_st,
+            vec![Value::Object(Some(flag)), mk_init(1.0), Value::Float(0.0), mk_init(dur)],
+        )
+    };
+    let mk_flag = |vm: &mut Vm, name: &str, resolver: ObjRef, chain: Vec<ObjRef>| {
+        let fd = vm.space.alloc(flag_def_cls, name, None, Origin::Runtime).unwrap();
+        let pc = vm.space.prop(flag_def_cls, "ContextResolverChain").unwrap();
+        let pv = vm.space.prop(flag_def_cls, "ValueResolver").unwrap();
+        vm.space
+            .write(fd, PropAddr::scalar(pc), Value::array(chain.into_iter().map(|o| Value::Object(Some(o))).collect()))
+            .unwrap();
+        vm.space.write(fd, PropAddr::scalar(pv), Value::Object(Some(resolver))).unwrap();
+        fd
+    };
+
+    let null_ctx = vm.space.alloc(null_ctx_cls, "NullCtx", None, Origin::Runtime).unwrap();
+    let redir_ctx = vm.space.alloc(redir_ctx_cls, "RedirCtx", None, Origin::Runtime).unwrap();
+    let stop_ctx = vm.space.alloc(stop_ctx_cls, "StopCtx", None, Origin::Runtime).unwrap();
+    let re_res = vm.space.alloc(re_res_cls, "ReRes", None, Origin::Runtime).unwrap();
+    let re = vm.space.alloc(re_cls, "RE", None, Origin::Runtime).unwrap();
+    let other_source = vm.space.alloc(obj, "OtherSource", None, Origin::Runtime).unwrap();
+    target.set(Some(re));
+
+    // 1. Single NullContextResolver keeps ContextSource (`re`) and applies the flag + draws RNG.
+    let flag_direct = mk_flag(&mut vm, "FlagNullKeepsSource", re_res, vec![null_ctx]);
+    let draws_before = vm.rng.draws();
+    vm.call(f, None, vec![Value::array(vec![mk_entry(flag_direct, 5.0)]), Value::Object(Some(re))])
+        .unwrap();
+    assert_eq!(vm.rng.draws(), draws_before + 1, "RNG draw must run when NullCtx keeps ContextSource");
+
+    // 2. [RedirectCtx -> re, NullCtx -> None, ShouldNotRunCtx] keeps `re` (context so far) and stops the chain.
+    let flag_chained = mk_flag(&mut vm, "FlagNullStopsAfterRedirect", re_res, vec![redir_ctx, null_ctx, stop_ctx]);
+    vm.call(f, None, vec![Value::array(vec![mk_entry(flag_chained, 9.0)]), Value::Object(Some(other_source))])
+        .unwrap();
+
+    let p_defs = vm.space.prop(re_cls, "DynamicFlagDefinitions").unwrap();
+    let p_flags = vm.space.prop(re_cls, "DynamicFlags").unwrap();
+    let defs = vm.space.read(re, PropAddr::scalar(p_defs)).unwrap().elements().unwrap().to_vec();
+    let flags = vm.space.read(re, PropAddr::scalar(p_flags)).unwrap().elements().unwrap().to_vec();
+    assert_eq!(defs, vec![Value::Object(Some(flag_direct)), Value::Object(Some(flag_chained))]);
+    assert_eq!(flags[0].as_struct().unwrap().fields[0], Value::Byte(1));
+    assert_eq!(flags[0].as_struct().unwrap().fields[5], Value::Float(5.0));
+    assert_eq!(flags[1].as_struct().unwrap().fields[0], Value::Byte(1));
+    assert_eq!(flags[1].as_struct().unwrap().fields[5], Value::Float(9.0));
+}

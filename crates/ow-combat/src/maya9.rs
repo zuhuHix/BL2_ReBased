@@ -418,6 +418,7 @@ fn resolve_chain(
     definition: ObjRef,
     chain: &[Option<ObjRef>],
     source: ObjRef,
+    keep_on_none: bool,
 ) -> Result<Option<ObjRef>, VmError> {
     let mut current = source;
     let attrs = vm.attrs.clone();
@@ -435,18 +436,21 @@ fn resolve_chain(
                 resident(vm, next)?;
                 current = next;
             }
+            None if keep_on_none => break,
             None => return Ok(None),
         }
     }
     Ok(Some(current))
 }
 
+/// Walks `FlagDefinition.ContextResolverChain` (`NATIVE_RESOLVE_CONTEXT.md` §3, UNVERIFIED): an empty chain
+/// yields `None`, while a `None` answer from a resolver stops the chain and keeps the context so far.
 fn resolve_flag_context(vm: &mut Vm, flag_def: ObjRef, source: ObjRef) -> Result<Option<ObjRef>, VmError> {
     let (_, chain) = object_array(vm, flag_def, "ContextResolverChain", WHAT_FLAG)?;
     if chain.is_empty() {
         return Ok(None);
     }
-    resolve_chain(vm, flag_def, &chain, source)
+    resolve_chain(vm, flag_def, &chain, source, true)
 }
 
 fn implements_flag_provider(vm: &Vm, obj: ObjRef) -> Result<bool, VmError> {
@@ -765,7 +769,7 @@ fn set_flag_on_value_resolver(
             };
             resident(vm, inner_flag)?;
             let inner_ctx = match optional_object_array(vm, resolver, "ContextResolverChain", WHAT_FLAG)? {
-                Some(chain) if !chain.is_empty() => match resolve_chain(vm, inner_flag, &chain, resolved_ctx)? {
+                Some(chain) if !chain.is_empty() => match resolve_chain(vm, inner_flag, &chain, resolved_ctx, false)? {
                     Some(c) => c,
                     None => return Ok(()),
                 },
