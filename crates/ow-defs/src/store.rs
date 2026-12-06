@@ -2232,6 +2232,33 @@ impl DefStore {
             .is_some_and(|props| props.contains(&prop))
     }
 
+    /// Copies [`ParityMode::Off`] skipped-decode slot taints from `source` to `dest` when a runtime object is
+    /// constructed by cloning `source`'s property slots (for example `instantiate_from_defaults` cloning a class
+    /// default object, or runtime actor/archetype copies). Leaves [`ParityMode::Reference`] and [`DefStore::is_skipped`]
+    /// untouched.
+    pub fn inherit_skipped_taints(&self, w: &ObjectSpace, dest: ObjRef, source: ObjRef) {
+        if self.mode == ParityMode::Reference
+            || dest == source
+            || !w.heap.contains(dest)
+            || !w.heap.contains(source)
+        {
+            return;
+        }
+        let mut handles = self.handles.borrow_mut();
+        let Some(taints) = handles.tainted_skipped.get(&source).cloned() else {
+            return;
+        };
+        if taints.is_empty() {
+            return;
+        }
+        let entry = handles.tainted_skipped.entry(dest).or_default();
+        for prop in taints {
+            if !entry.contains(&prop) {
+                entry.push(prop);
+            }
+        }
+    }
+
     /// Whether `obj` is a handle whose load already failed: [`DefStore::ensure_loaded`] returns that error again and
     /// changes nothing (one of the [`DefStore::is_unloaded`] handles; review r2 of #480, L2).
     pub fn is_failed(&self, w: &ObjectSpace, obj: ObjRef) -> bool {

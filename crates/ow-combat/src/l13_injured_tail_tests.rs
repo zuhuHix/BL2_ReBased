@@ -3123,3 +3123,133 @@ fn force_remove_target_sol_r2_cooked_arch_nested_skip_static_array_blackboard_an
     drop(vm);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Sol r3 regression test: runtime AI components constructed via `instantiate_from_defaults` (as combat does in
+/// `hit.rs`) must preserve skipped-tag provenance copied from their class default object (`Default__WillowAIComponent`),
+/// so a skipped `CurrentTarget` on the CDO causes `ForceRemoveTarget(Maya)` to refuse with `NotRead` and zero writes
+/// instead of trusting the zeroed `None` default and committing removal. `ParityMode::Reference` remains untouched.
+#[test]
+fn force_remove_target_preserves_skipped_cdo_taint_through_instantiate_from_defaults() {
+    let dir = temp_dir("force-remove-cdo-taint-r3");
+    let eng = {
+        let mut t = ScriptToy::with_imports(&["Class", "ObjectProperty"]);
+        let obj = t.class("Object", 0);
+        let actor = t.class("Actor", obj);
+        t.prop("Object", actor, "Owner", 0, actor);
+        t.prop("Object", actor, "Base", 0, actor);
+        let pawn = t.class("Pawn", actor);
+        t.prop("Object", pawn, "DrivenVehicle", 0, pawn);
+        let _actor_comp = t.class("ActorComponent", obj);
+        t.build()
+    };
+    let gbx = {
+        let mut t = ScriptToy::with_imports(&["Class", "Function", "ObjectProperty", "ArrayProperty"]);
+        let eng_pkg = t.p.add_import("Core", "Package", 0, "Engine");
+        let obj = t.p.add_import("Core", "Class", eng_pkg, "Object");
+        let actor = t.p.add_import("Core", "Class", eng_pkg, "Actor");
+        let actor_comp = t.p.add_import("Core", "Class", eng_pkg, "ActorComponent");
+
+        let mti = t.class("MindTargetInfo", obj);
+        t.prop("Object", mti, "Target", 0, actor);
+
+        let ai_comp = t.class("AIComponent", actor_comp);
+        t.prop("Object", ai_comp, "AI", 0, obj);
+        t.prop("Object", ai_comp, "CurrentTarget", 0, actor);
+        ow_package::testkit::reflect::toy_array_of(&mut t, ai_comp, "Targets", "Object", mti);
+        native_fn(&mut t, ai_comp, "ForceRemoveTarget", &[("Object", "Target", 0, actor)], None);
+        t.build()
+    };
+    let willow = {
+        let mut t = ScriptToy::with_imports(&["Class", "ObjectProperty"]);
+        let eng_pkg = t.p.add_import("Core", "Package", 0, "Engine");
+        let gbx_pkg = t.p.add_import("Core", "Package", 0, "GearboxFramework");
+        let pawn = t.p.add_import("Core", "Class", eng_pkg, "Pawn");
+        let ai_comp = t.p.add_import("Core", "Class", gbx_pkg, "AIComponent");
+        let _wpp = t.class("WillowPlayerPawn", pawn);
+        let willow_ai = t.class("WillowAIComponent", ai_comp);
+        // Synthetic CDO with a malformed/skipped `CurrentTarget` tag (ordinary 4-byte CDO prefix).
+        let mut cdo_body = ow_package::testkit::ints(&[0]);
+        cdo_body.extend(t.p.tag("CurrentTarget", "ObjectProperty", &[0x01]));
+        cdo_body.extend_from_slice(&t.none);
+        t.p.add_export(willow_ai, "Default__WillowAIComponent", cdo_body);
+        t.build()
+    };
+
+    // Off mode: `instantiate_from_defaults` preserves CDO skipped taint -> `ForceRemoveTarget(Maya)` refuses NotRead
+    // with zero writes and leaves `Targets` untouched.
+    let defs_off = DefStore::from_synthetic(
+        &dir,
+        &[
+            ("Engine.upk", eng.as_slice()),
+            ("GearboxFramework.upk", gbx.as_slice()),
+            ("WillowGame.upk", willow.as_slice()),
+        ],
+        IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+    )
+    .unwrap();
+    let mut vm = Vm::new(
+        ObjectSpace::new(),
+        defs_off,
+        Rc::new(AttributeSystem::standard().unwrap()),
+        ParityMode::Off,
+    )
+    .with_stub_policy(StubPolicy::refuse_all());
+    ow_vm::natives_core::register(&mut vm).unwrap();
+    register(&mut vm).unwrap();
+
+    let willow_ai_cls = vm.find_class("WillowGame.WillowAIComponent").unwrap();
+    let wpp_cls = vm.find_class("WillowGame.WillowPlayerPawn").unwrap();
+    let mti_cls = vm.find_class("GearboxFramework.MindTargetInfo").unwrap();
+    let f_rm = vm.find_function(FORCE_REMOVE_TARGET).unwrap();
+
+    let comp = ow_vm::interp::instantiate_from_defaults(&mut vm, willow_ai_cls).unwrap();
+    assert_eq!(vm.space.heap.get(comp).unwrap().archetype, None, "heap.archetype stays None");
+    let current_target_prop = vm.space.prop(willow_ai_cls, "CurrentTarget").unwrap();
+    assert!(
+        vm.defs.is_skipped_or_inherited(&vm.space, comp, current_target_prop),
+        "runtime component must inherit skipped CurrentTarget taint from its CDO"
+    );
+    assert_eq!(get_prop(&vm, comp, "CurrentTarget"), Value::Object(None));
+
+    let maya = vm.instantiate(wpp_cls, "Maya").unwrap();
+    let rec = vm.instantiate(mti_cls, "RecMaya").unwrap();
+    set_prop(&mut vm, rec, "Target", Value::Object(Some(maya)));
+    set_prop(&mut vm, comp, "Targets", Value::array(vec![Value::Object(Some(rec))]));
+
+    let w0 = vm.space.heap.committed_writes();
+    let n = expect_not_yet(
+        vm.call(f_rm, Some(comp), vec![Value::Object(Some(maya))]).unwrap_err(),
+        Missing::NotRead,
+    );
+    assert!(n.what.contains("CurrentTarget") && n.what.contains("skipped"), "got {}", n.what);
+    assert_eq!(vm.space.heap.committed_writes(), w0, "refusal must be write-free");
+    assert_eq!(get_prop(&vm, comp, "Targets"), Value::array(vec![Value::Object(Some(rec))]));
+
+    // Reference mode: untouched (`inherit_skipped_taints` is a no-op in Reference).
+    let defs_ref = DefStore::from_synthetic(
+        &dir,
+        &[
+            ("Engine.upk", eng.as_slice()),
+            ("GearboxFramework.upk", gbx.as_slice()),
+            ("WillowGame.upk", willow.as_slice()),
+        ],
+        IdentityPolicy::FirstInScanOrder,
+        ParityMode::Reference,
+    )
+    .unwrap();
+    let mut vm_ref = Vm::new(
+        ObjectSpace::new(),
+        defs_ref,
+        Rc::new(AttributeSystem::standard().unwrap()),
+        ParityMode::Reference,
+    );
+    let ref_cls = vm_ref.find_class("WillowGame.WillowAIComponent").unwrap();
+    let ref_comp = ow_vm::interp::instantiate_from_defaults(&mut vm_ref, ref_cls).unwrap();
+    let ref_prop = vm_ref.space.prop(ref_cls, "CurrentTarget").unwrap();
+    assert!(!vm_ref.defs.is_skipped_or_inherited(&vm_ref.space, ref_comp, ref_prop));
+
+    drop(vm);
+    drop(vm_ref);
+    let _ = std::fs::remove_dir_all(&dir);
+}

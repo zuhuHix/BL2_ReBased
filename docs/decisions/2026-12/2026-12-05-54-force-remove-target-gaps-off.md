@@ -55,8 +55,17 @@ Updated `ai_force_remove_target` in `crates/ow-combat/src/l13_injured_tail.rs` (
      `GearboxGlobals.TheAIFactory` (checked via `WorldQuery`).
    - Otherwise dry-runs (`Heap::check_write_in`) and commits removal of the first matching `MindTargetInfo` from
      `Targets`, preserving neighbor order and leaving `CurrentTarget` untouched.
-4. **Synthetic tests (`AGENTS.md` rule 9):** added `force_remove_target_reconciled_off_contract_and_parent_precedence`
-   in `crates/ow-combat/src/l13_injured_tail_tests.rs` covering every §3.2 and §4 item 4 branch plus `0 native_shadows()`.
+4. **Runtime CDO/archetype skipped-taint preservation (`DefStore::inherit_skipped_taints`):** in `ParityMode::Off`
+   only (`ParityMode::Reference` and `DefStore::is_skipped` unchanged), runtime slot-copying constructors
+   (`ow_vm::interp::instantiate_from_defaults`, `ow_vm::census::instantiate_named`, `ow_combat::hit::copy_of`, and
+   `ow_world::actors` spawn/component instancing) propagate `DefStore`'s skipped-decode slot taints from the CDO or
+   source archetype to the new runtime instance without mutating `Object::archetype`, so a runtime `WillowAIComponent`
+   constructed from a CDO with a skipped `CurrentTarget` refuses `ForceRemoveTarget` write-free with `NotRead` instead
+   of reading the zeroed `None` default (**UNVERIFIED**).
+5. **Synthetic tests (`AGENTS.md` rule 9):** added `force_remove_target_reconciled_off_contract_and_parent_precedence`,
+   `force_remove_target_sol_r2_skipped_archetype_padded_tracker_blackboard_and_none`, and
+   `force_remove_target_preserves_skipped_cdo_taint_through_instantiate_from_defaults` in
+   `crates/ow-combat/src/l13_injured_tail_tests.rs` covering every §3.2 and §4 item 4 branch plus `0 native_shadows()`.
 
 ## Verification
 

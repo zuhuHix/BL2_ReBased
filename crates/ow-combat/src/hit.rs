@@ -1345,6 +1345,9 @@ pub fn copy_of(vm: &mut Vm, archetype: ObjRef) -> Result<ObjRef, VmError> {
     let made = vm.instantiate(class, &name)?;
     let slots = vm.space.heap.get(archetype)?.slots.clone();
     vm.space.heap.get_mut(made)?.slots = slots;
+    if vm.parity != ParityMode::Reference {
+        vm.defs.inherit_skipped_taints(&vm.space, made, archetype);
+    }
     Ok(made)
 }
 
