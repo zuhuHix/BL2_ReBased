@@ -6221,10 +6221,10 @@ fn sol_r5_high1_selector_preflight_checks_weapon_type_residency_and_allows_unmat
             matches!(
                 err,
                 VmError::NotYet(ref n)
-                    if n.missing == Missing::NotRead
+                    if n.missing == Missing::NotPorted
                         && !n.what.starts_with(ow_core::notyet::PARTIAL_WRITES_PREFIX)
             ),
-            "unloaded WeaponTypeDefinition must refuse write-free NotRead before detachment, got {err:?}"
+            "unloaded WeaponTypeDefinition must refuse write-free NotPorted before detachment, got {err:?}"
         );
         assert_eq!(h.vm.space.heap.committed_writes(), before_writes, "0 writes before refusal");
         assert_eq!(h.vm.defs.load_transitions(), before_loads, "0 loads before refusal");

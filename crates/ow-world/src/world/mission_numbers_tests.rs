@@ -155,6 +155,8 @@ struct Tracker {
     status: Vec<(ObjRef, u8)>,
     /// What `GetAllMissions` answers instead of the list.
     list_error: Option<NotYet>,
+    /// What `GetMissionStatus` answers instead of the status.
+    status_error: Option<NotYet>,
     /// How often `GetMissionStatus` was asked.
     asked: u32,
 }
@@ -217,6 +219,9 @@ fn toy_with(world: bool, extra: &[(&str, &[u8])]) -> Toy {
         let Value::Object(Some(def)) = c.arg(0)?.clone() else { return Ok(Value::Byte(0)) };
         let mut s = s.borrow_mut();
         s.asked += 1;
+        if let Some(e) = s.status_error.clone() {
+            return Err(e.into());
+        }
         Ok(Value::Byte(s.status.iter().find(|(d, _)| *d == def).map_or(0, |(_, st)| *st)))
     });
     crate::world::datastore::register(&mut vm).unwrap();
@@ -468,21 +473,20 @@ fn the_plot_critical_number_reads_the_controllers_records() {
     assert_eq!(t.plot(None).unwrap(), Value::Int(0), "a current playthrough out of range");
 }
 
-/// Section 2, step 1: a controller that is not exactly a `WillowPlayerController` asks a current-playthrough virtual
-/// that was not read (NATIVE_PLAYTHROUGH_QUERY.md section 4, step 1), whether it is another class or a subclass.
+/// Section 2, step 1 & gaps §4.1: a strict subclass of `WillowPlayerController` inherits the native
+/// `GetCurrentPlaythrough` virtual cleanly (`WillowPendingLevelPlayerController` is pure script); a non-`WillowPlayerController`
+/// is a `VmError::Script` error.
 #[test]
-fn a_controller_of_another_class_asks_an_unread_virtual() {
-    for class in ["WillowGame.ToyBareController", "WillowGame.ToySubController"] {
-        let mut t = toy(true);
-        let c = t.vm.find_class(class).unwrap();
-        let other = t.vm.space.alloc(c, "ToyOther", None, Origin::Runtime).unwrap();
-        not_yet_in(
-            plot_critical_mission_number(&mut t.vm, other, -1).map(Value::Int),
-            false,
-            CONTROLLER_OVERRIDE,
-            RECORD_PLAYTHROUGH,
-        );
-    }
+fn controller_subclasses_inherit_current_playthrough_and_non_wpc_is_script_error() {
+    let mut t = toy(true);
+    t.set_playthrough(2);
+    let sub_cls = t.vm.find_class("WillowGame.ToySubController").unwrap();
+    let sub = t.vm.space.alloc(sub_cls, "ToySub", None, Origin::Runtime).unwrap();
+    assert_eq!(current_playthrough(&t.vm, sub).unwrap(), 2, "WillowPlayerController subclass inherits virtual");
+
+    let bare_cls = t.vm.find_class("WillowGame.ToyBareController").unwrap();
+    let bare = t.vm.space.alloc(bare_cls, "ToyBare", None, Origin::Runtime).unwrap();
+    script_error(plot_critical_mission_number(&mut t.vm, bare, -1).map(Value::Int), CONTROLLER_CLASS);
 }
 
 /// A tracker native's own `NotYet` is propagated unchanged (kind and text): the port's bridge answers `GetAllMissions`
@@ -501,8 +505,8 @@ fn a_tracker_not_yet_is_propagated_unchanged() {
     }
 }
 
-/// Bad data is a script error naming what is wrong (an entry of the tracker's list of a class without the fields); a
-/// `None` entry is the note's `NotRead`.
+/// Bad data is a script error naming what is wrong (an entry of the tracker's list of a class without the fields,
+/// or a `None` entry per gaps §4.2 since native dereferences unchecked).
 #[test]
 fn bad_data_is_a_script_error() {
     let mut t = toy(true);
@@ -513,7 +517,7 @@ fn bad_data_is_a_script_error() {
     let mut t = toy(true);
     t.track(true, &[]);
     t.tracker_state.borrow_mut().missions = vec![Value::Object(None)];
-    not_yet(t.active(), false, NONE_ENTRY);
+    script_error(t.active(), NONE_ENTRY);
 }
 
 fn not_yet(r: Result<Value, VmError>, layer: bool, what: &str) {
@@ -592,8 +596,9 @@ fn the_current_playthrough_rule_follows_the_note_s_steps() {
     assert_eq!(current_playthrough(&t.vm, pc).unwrap(), 0, "a GRI of another class");
     let sub = t.vm.find_class("WillowGame.ToySubReplicationInfo").unwrap();
     let sub = t.vm.space.alloc(sub, "ToySubGRI", None, Origin::Runtime).unwrap();
+    set(&mut t.vm, sub, "CurrentPlaythrough", Value::Int(3));
     set(&mut t.vm, wi, "GRI", Value::Object(Some(sub)));
-    not_yet_in(current_playthrough(&t.vm, pc).map(Value::Int), false, GRI_OVERRIDE, RECORD_PLAYTHROUGH);
+    assert_eq!(current_playthrough(&t.vm, pc).unwrap(), 3, "WillowGameReplicationInfo subclass reads CurrentPlaythrough");
     let gri = t.gri;
     set(&mut t.vm, wi, "GRI", Value::Object(Some(gri)));
     let class = t.vm.space.heap.get(gri).unwrap().class;
@@ -626,19 +631,29 @@ fn an_unloaded_definition_is_loaded_and_a_later_not_yet_is_marked() {
     let pc = t.pc;
     assert_eq!(t.call(PLOT_CRITICAL_NUMBER, pc, vec![Value::Int(0)]).unwrap(), Value::Int(27));
     assert!(t.vm.defs.is_loaded(&t.vm.space, target));
-    // The tracker's list holds the unloaded definition, then a None entry: the scan loads the definition, then the
-    // None entry's NotYet comes after the load and is marked once.
+    // The tracker's list holds the unloaded definition, then a GetMissionStatus NotYet: the scan loads the definition,
+    // then the later NotYet comes after the load and is marked once; with nothing loaded it is not marked.
+    let mut t = toy(true);
+    let target = t.unloaded_target();
+    t.track(true, &[]);
+    t.tracker_state.borrow_mut().missions = vec![Value::Object(Some(target))];
+    t.tracker_state.borrow_mut().status_error =
+        Some(NotYet::layer_absent("an invented status", "an invented layer", RECORD));
+    let pc = t.pc;
+    let marked = format!("{}: an invented status", crate::world::datastore::PARTIAL_WRITES);
+    not_yet(t.call(ACTIVE_MISSION_NUMBER, pc, vec![]), true, &marked);
+    // The same NotYet with nothing loaded is not marked.
+    let loaded = t.mission(true, false, 27);
+    t.tracker_state.borrow_mut().missions = vec![Value::Object(Some(loaded))];
+    not_yet(t.call(ACTIVE_MISSION_NUMBER, pc, vec![]), true, "an invented status");
+    // A None entry after an unloaded definition loads the definition and returns a Script bad-data error.
     let mut t = toy(true);
     let target = t.unloaded_target();
     t.track(true, &[]);
     t.tracker_state.borrow_mut().missions = vec![Value::Object(Some(target)), Value::Object(None)];
     let pc = t.pc;
-    let marked = format!("{}: {NONE_ENTRY}", crate::world::datastore::PARTIAL_WRITES);
-    not_yet(t.call(ACTIVE_MISSION_NUMBER, pc, vec![]), false, &marked);
-    // The same NotYet with nothing loaded is not marked.
-    let loaded = t.mission(true, false, 27);
-    t.tracker_state.borrow_mut().missions = vec![Value::Object(Some(loaded)), Value::Object(None)];
-    not_yet(t.call(ACTIVE_MISSION_NUMBER, pc, vec![]), false, NONE_ENTRY);
+    script_error(t.call(ACTIVE_MISSION_NUMBER, pc, vec![]), NONE_ENTRY);
+    assert!(t.vm.defs.is_loaded(&t.vm.space, target));
 }
 
 /// Section 1, step 1 (NATIVE_PLAYTHROUGH_QUERY.md section 1): the engine-wide condition holds when the world exists, so
@@ -744,28 +759,42 @@ fn focus_on_none_writes_the_object_then_the_zero_vector() {
     assert_eq!(struct_field(&t.vm, &interp, "Z", "test").unwrap(), Value::Float(3.0), "InterpFocusOffset not written");
 }
 
-/// The refusals write nothing (review r1 of #509): a set `Thing` is the named `LayerAbsent`; a negative bound (a scale
-/// above 1) and a NaN bound (a NaN stage height) are `NotYet { NotRead }` with the ruling's text and the note's record.
+/// FocusOn refusals and exact IEEE 754 Y-clamp (gaps §4.3): a set `Thing` refuses write-free (`LayerAbsent`);
+/// negative bounds write `FocusOffset.Y = -bound > 0.0`, NaN bounds write `FocusOffset.Y = NaN`, and non-negative
+/// bounds keep `FocusOffset.Y = 0.0`.
 #[test]
-fn focus_on_refusals_write_nothing() {
+fn focus_on_refusals_and_exact_ieee_clamp() {
     let mut t = toy(true);
     let movie = seeded_movie(&mut t);
+    let class = t.vm.space.heap.get(movie).unwrap().class;
+    let offset_at = PropAddr::scalar(t.vm.space.prop(class, "FocusOffset").unwrap());
     let wi = t.world_info;
     t.vm.add_service(TestFocusWrites(Vec::new())).unwrap();
     let before = heap_text(&t);
     not_yet_in(t.call(FOCUS_PATH, movie, vec![Value::Object(Some(wi))]), true, FOCUS, RECORD_GFX);
     assert_eq!(heap_text(&t), before, "set Thing: no write");
+    assert!(t.vm.service::<TestFocusWrites>().unwrap().borrow().0.is_empty(), "no write on refusal");
+
+    // Negative bound (height=720, scale=2.0 -> bound=-360.0): `0.0 < -bound` is true -> writes `-bound = 360.0`.
     t.vm.add_service(TestFocusStage(FocusStage { height: 720.0, scale: 2.0 })).unwrap();
-    not_yet_in(t.call(FOCUS_PATH, movie, vec![Value::Object(None)]), false, FOCUS_BOUND, RECORD_TEXT_LIST);
-    assert_eq!(heap_text(&t), before, "negative bound: no write");
+    assert_eq!(t.call(FOCUS_PATH, movie, vec![Value::Object(None)]).unwrap(), Value::None);
+    let off_neg = t.vm.space.read(movie, offset_at).unwrap().clone();
+    assert_eq!(struct_field(&t.vm, &off_neg, "X", "test").unwrap(), Value::Float(0.0));
+    assert_eq!(struct_field(&t.vm, &off_neg, "Y", "test").unwrap(), Value::Float(360.0));
+    assert_eq!(struct_field(&t.vm, &off_neg, "Z", "test").unwrap(), Value::Float(0.0));
+
+    // NaN bound (height=NaN, scale=0.5 -> bound=NaN): both `<` false -> writes `NaN`.
     t.vm.service::<TestFocusStage>().unwrap().borrow_mut().0 = FocusStage { height: f32::NAN, scale: 0.5 };
-    not_yet_in(t.call(FOCUS_PATH, movie, vec![Value::Object(None)]), false, FOCUS_BOUND, RECORD_TEXT_LIST);
-    assert_eq!(heap_text(&t), before, "NaN bound: no write");
-    assert!(t.vm.service::<TestFocusWrites>().unwrap().borrow().0.is_empty(), "no write on any refusal");
-    // A valid nonzero bound writes as the stand-in does.
+    assert_eq!(t.call(FOCUS_PATH, movie, vec![Value::Object(None)]).unwrap(), Value::None);
+    let off_nan = t.vm.space.read(movie, offset_at).unwrap().clone();
+    let Value::Float(y_nan) = struct_field(&t.vm, &off_nan, "Y", "test").unwrap() else { panic!() };
+    assert!(y_nan.is_nan(), "expected NaN Y for NaN bound, got {y_nan}");
+
+    // Valid nonzero positive bound (height=720, scale=0.5 -> bound=180.0): writes `0.0`.
     t.vm.service::<TestFocusStage>().unwrap().borrow_mut().0 = FocusStage { height: 720.0, scale: 0.5 };
     assert_eq!(t.call(FOCUS_PATH, movie, vec![Value::Object(None)]).unwrap(), Value::None);
-    assert_ne!(heap_text(&t), before);
+    let off_pos = t.vm.space.read(movie, offset_at).unwrap().clone();
+    assert_eq!(struct_field(&t.vm, &off_pos, "Y", "test").unwrap(), Value::Float(0.0));
 }
 
 /// A set `Thing` refuses before any field is read (review r1 of #509, item 5): the native called directly on an object
@@ -809,16 +838,63 @@ fn focus_on_a_missing_offset_slot_refuses_before_any_write() {
     assert!(t.vm.service::<TestFocusWrites>().unwrap().borrow().0.is_empty(), "no write");
 }
 
-/// The focus clamp's bound (ruling R2): half the margin between the stage height and the stage height times the
-/// scale; 0 for the no-player stand-in; a negative or NaN bound is `NotYet { NotRead }`.
+/// The focus clamp's bound and IEEE 754 clamp order (gaps §4.3): `(height - scale * height) * 0.5` and
+/// `if y < -bound { -bound } else if y < bound { y } else { bound }`.
 #[test]
-fn the_focus_bound_is_checked_as_computed() {
-    assert_eq!(y_bound(FocusStage::NO_PLAYER).unwrap(), 0.0);
-    assert_eq!(y_bound(FocusStage { height: 720.0, scale: 0.5 }).unwrap(), 180.0);
-    assert_eq!(y_bound(FocusStage { height: 720.0, scale: 1.0 }).unwrap(), 0.0);
-    for bad in [FocusStage { height: 720.0, scale: 2.0 }, FocusStage { height: f32::NAN, scale: 0.5 }] {
-        not_yet_in(y_bound(bad).map(Value::Float), false, FOCUS_BOUND, RECORD_TEXT_LIST);
-    }
+fn the_focus_bound_and_clamp_follow_ieee_order() {
+    assert_eq!(y_bound(FocusStage::NO_PLAYER), 0.0);
+    assert_eq!(y_bound(FocusStage { height: 720.0, scale: 0.5 }), 180.0);
+    assert_eq!(y_bound(FocusStage { height: 720.0, scale: 1.0 }), 0.0);
+    assert_eq!(y_bound(FocusStage { height: 720.0, scale: 2.0 }), -360.0);
+    assert!(y_bound(FocusStage { height: f32::NAN, scale: 0.5 }).is_nan());
+
+    assert_eq!(clamp_focus_y(0.0, FocusStage::NO_PLAYER), 0.0);
+    assert_eq!(clamp_focus_y(0.0, FocusStage { height: 720.0, scale: 0.5 }), 0.0);
+    assert_eq!(clamp_focus_y(250.0, FocusStage { height: 720.0, scale: 0.5 }), 180.0);
+    assert_eq!(clamp_focus_y(-250.0, FocusStage { height: 720.0, scale: 0.5 }), -180.0);
+    assert_eq!(clamp_focus_y(0.0, FocusStage { height: 720.0, scale: 2.0 }), 360.0);
+    assert!(clamp_focus_y(0.0, FocusStage { height: f32::NAN, scale: 0.5 }).is_nan());
+}
+
+/// Hardening: declared-only nested struct inside `FocusOffset` refuses with `VmError::Script` (never panicking inside
+/// `struct_defaults`), and fixed-array `FocusObject[2]` / `CurrentPlaythrough[2]` refuse with `VmError::Script`.
+#[test]
+fn malformed_scalar_and_nested_struct_layouts_refuse_write_free() {
+    use ow_object::layout::PropertyDecl;
+
+    let mut t = toy(true);
+    let obj_cls = t.vm.find_class("Engine.Object").unwrap();
+    // Declared-only struct (no layout defined) refuses with VmError::Script, never panicking inside struct_defaults.
+    let declared_only = t.vm.space.classes.declare_struct("Test.DeclaredOnlyFocusVec").unwrap();
+    let w0 = t.vm.space.heap.committed_writes();
+    script_error(focus_vector(&t.vm, declared_only, 0.0), "no layout");
+    assert_eq!(t.vm.space.heap.committed_writes(), w0);
+
+    // Fixed-array `FocusObject[2]` refuses write-free.
+    let vec_sid = {
+        let mcls = t.vm.find_class("WillowGame.QuestAcceptGFxMovie").unwrap();
+        let p = t.vm.space.prop(mcls, "FocusOffset").unwrap();
+        let PropKind::Struct(sid) = t.vm.space.classes.decl(p).unwrap().kind else { panic!() };
+        sid
+    };
+    let arr_movie_cls = t
+        .vm
+        .space
+        .classes
+        .define(
+            "Test.ArrayFocusMovie",
+            Some(obj_cls),
+            vec![
+                PropertyDecl::new(t.vm.space.names.intern("FocusObject"), PropKind::Object { class: obj_cls })
+                    .with_array_dim(2),
+                PropertyDecl::new(t.vm.space.names.intern("FocusOffset"), PropKind::Struct(vec_sid)),
+            ],
+        )
+        .unwrap();
+    let arr_movie = t.vm.space.alloc(arr_movie_cls, "ArrMovie", None, Origin::Runtime).unwrap();
+    let w1 = t.vm.space.heap.committed_writes();
+    script_error(focus_writes(&t.vm, arr_movie).map(|_| Value::None), "array_dim");
+    assert_eq!(t.vm.space.heap.committed_writes(), w1);
 }
 
 /// The status telemetry (ruling R3): nothing, with no write, for a None player and for a player.
@@ -942,4 +1018,141 @@ fn a_load_inside_the_dispatched_fallback_runs_only_without_the_world() {
         assert_eq!(got, if world { 5 } else { 27 }, "world {world}");
         assert_eq!(t.vm.defs.is_unloaded(&t.vm.space, target), world, "world {world}: the fallback's load");
     }
+}
+
+/// Hardening:
+/// - `current_playthrough` checks `WillowPlayerController` and `WillowGameReplicationInfo` ancestry BEFORE
+///   residency, so a slotless non-WPC receiver reports `VmError::Script` and a slotless plain `GameReplicationInfo`
+///   returns `0` without refusing `NotPorted`;
+/// - a slotless `WillowGameReplicationInfo` refuses with `NotYet { NotPorted }`;
+/// - `check_struct_layouts` rejects cyclic `FocusOffset` struct layouts instead of recursing into `struct_defaults`.
+#[test]
+fn playthrough_ancestry_precedes_residency_and_cyclic_focus_struct_is_rejected() {
+    use ow_object::layout::{PropKind, PropertyDecl};
+
+    let mut t = toy(true);
+    let obj_cls = t.vm.find_class("Engine.Object").unwrap();
+    let non_wpc_cls = t
+        .vm
+        .space
+        .classes
+        .define(
+            "Test.NonWpcWithSlot",
+            Some(obj_cls),
+            vec![PropertyDecl::new(t.vm.space.names.intern("Dummy"), PropKind::Int)],
+        )
+        .unwrap();
+    let non_wpc = t.vm.space.alloc(non_wpc_cls, "NonWpc", None, Origin::Runtime).unwrap();
+    t.vm.space.heap.get_mut(non_wpc).unwrap().slots.clear();
+    let err = current_playthrough(&t.vm, non_wpc).unwrap_err();
+    assert!(matches!(err, VmError::Script { .. }), "slotless non-WPC must fail as Script, got {err:?}");
+
+    // Slotless plain GameReplicationInfo returns 0 without requiring GRI residency.
+    let plain_gri_cls = t
+        .vm
+        .space
+        .classes
+        .define(
+            "Test.PlainGriWithSlot",
+            Some(obj_cls),
+            vec![PropertyDecl::new(t.vm.space.names.intern("Dummy"), PropKind::Int)],
+        )
+        .unwrap();
+    let plain_gri = t.vm.space.alloc(plain_gri_cls, "PlainGri", None, Origin::Runtime).unwrap();
+    t.vm.space.heap.get_mut(plain_gri).unwrap().slots.clear();
+    let wi = t.world_info;
+    set(&mut t.vm, wi, "GRI", Value::Object(Some(plain_gri)));
+    assert_eq!(current_playthrough(&t.vm, t.pc).unwrap(), 0);
+
+    // Slotless WillowGameReplicationInfo refuses with NotPorted.
+    let w_gri_cls = t.vm.find_class(GRI_CLASS).unwrap();
+    let slotless_wgri = t.vm.space.alloc(w_gri_cls, "SlotlessWGri", None, Origin::Runtime).unwrap();
+    t.vm.space.heap.get_mut(slotless_wgri).unwrap().slots.clear();
+    set(&mut t.vm, wi, "GRI", Value::Object(Some(slotless_wgri)));
+    let err = current_playthrough(&t.vm, t.pc).unwrap_err();
+    assert!(
+        matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotPorted),
+        "slotless WillowGRI must refuse NotPorted, got {err:?}"
+    );
+
+    // Cyclic FocusOffset struct layout (via Array<Self>) is rejected by check_struct_layouts.
+    let cyc_id = t.vm.space.classes.declare_struct("Test.CyclicFocus").unwrap();
+    let f_self = PropertyDecl::new(
+        t.vm.space.names.intern("Children"),
+        PropKind::Array(Box::new(PropKind::Struct(cyc_id))),
+    );
+    t.vm.space
+        .classes
+        .define_struct("Test.CyclicFocus", None, vec![f_self])
+        .unwrap();
+    let mut seen = Vec::new();
+    let err = check_struct_layouts(&t.vm, cyc_id, &mut seen, "WillowGFxMovie3D.FocusOn").unwrap_err();
+    assert!(
+        matches!(err, VmError::Script { ref message, .. } if message.contains("cyclic")),
+        "cyclic struct must fail as Script, got {err:?}"
+    );
+}
+
+/// Skipped-on-decode properties (`WillowGameReplicationInfo.CurrentPlaythrough` direct skip,
+/// `MissionDefinition.bPlotCritical` inherited archetype skip, and `QuestAcceptGFxMovie.MissionTextList` direct skip)
+/// refuse with `NotYet { NotRead }`.
+#[test]
+fn skipped_properties_refuse_with_not_read() {
+    use ow_core::ObjectPath;
+    use ow_package::testkit::{Export, ints};
+
+    let mut s = ScriptToy::with_imports(&["Class", "IntProperty", "FloatProperty", "BoolProperty", "ObjectProperty"]);
+    let wg_pkg = s.p.add_import("Core", "Package", 0, "WillowGame");
+    let gri_cls = s.p.add_import("Core", "Class", wg_pkg, "WillowGameReplicationInfo");
+    let mis_cls = s.p.add_import("Core", "Class", wg_pkg, "MissionDefinition");
+    let mov_cls = s.p.add_import("Core", "Class", wg_pkg, "QuestAcceptGFxMovie");
+
+    // 1. Direct skip on WillowGameReplicationInfo.CurrentPlaythrough (FloatProperty for IntProperty).
+    let mut gri_body = ints(&[0]);
+    gri_body.extend(s.p.tag("CurrentPlaythrough", "FloatProperty", &1.0f32.to_le_bytes()));
+    gri_body.extend_from_slice(&s.none);
+    s.p.add_export(gri_cls, "GriSkippedPlaythrough", gri_body);
+
+    // 2. Inherited archetype skip on MissionDefinition.bPlotCritical (IntProperty for BoolProperty).
+    let mut m_arch = ints(&[0]);
+    m_arch.extend(s.p.tag("bPlotCritical", "IntProperty", &1i32.to_le_bytes()));
+    m_arch.extend_from_slice(&s.none);
+    let arch = s.p.add_export(mis_cls, "MissionArchSkippedPlot", m_arch);
+    let mut m_child = ints(&[0]);
+    m_child.extend_from_slice(&s.none);
+    let mut m_child_exp = Export::new(mis_cls, "MissionChildInheritPlot", m_child);
+    m_child_exp.archetype = arch;
+    s.p.add_export_with(m_child_exp);
+
+    // 3. Direct skip on QuestAcceptGFxMovie.MissionTextList (IntProperty for ObjectProperty).
+    let mut mov_body = ints(&[0]);
+    mov_body.extend(s.p.tag("MissionTextList", "IntProperty", &2i32.to_le_bytes()));
+    mov_body.extend_from_slice(&s.none);
+    s.p.add_export(mov_cls, "MovieSkippedList", mov_body);
+
+    let skip_bytes = s.build();
+    let mut t = toy_with(true, &[("SkipMission.upk", &skip_bytes)]);
+
+    // Case 1: skipped GRI.CurrentPlaythrough -> current_playthrough refuses write-free with NotRead.
+    let bad_gri = t.vm.defs.find(&mut t.vm.space, &ObjectPath::parse("SkipMission.GriSkippedPlaythrough").unwrap()).unwrap().unwrap();
+    let wi = t.world_info;
+    set(&mut t.vm, wi, "GRI", Value::Object(Some(bad_gri)));
+    let c0 = crate::pools::Counters::read(&t.vm);
+    let err = current_playthrough(&t.vm, t.pc).unwrap_err();
+    assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead), "CurrentPlaythrough skip: {err:?}");
+    assert!(!c0.moved(&t.vm));
+
+    // Case 2: inherited skip on MissionDefinition.bPlotCritical -> plot_critical_mission_number refuses NotRead.
+    let bad_mis = t.vm.defs.find(&mut t.vm.space, &ObjectPath::parse("SkipMission.MissionChildInheritPlot").unwrap()).unwrap().unwrap();
+    t.records(&[&[(Some(bad_mis), 1)]]);
+    let pc = t.pc;
+    let err = plot_critical_mission_number(&mut t.vm, pc, 0).unwrap_err();
+    assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead), "bPlotCritical skip: {err:?}");
+
+    // Case 3: skipped QuestAcceptGFxMovie.MissionTextList -> UpdateMissionTextList refuses write-free with NotRead.
+    let bad_mov = t.vm.defs.find(&mut t.vm.space, &ObjectPath::parse("SkipMission.MovieSkippedList").unwrap()).unwrap().unwrap();
+    let c0 = crate::pools::Counters::read(&t.vm);
+    let err = t.call(UPDATE_MISSION_TEXT_LIST, bad_mov, vec![]).unwrap_err();
+    assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead), "MissionTextList skip: {err:?}");
+    assert!(!c0.moved(&t.vm));
 }
