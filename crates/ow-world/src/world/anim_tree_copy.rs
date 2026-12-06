@@ -670,6 +670,10 @@ pub fn plan_with(vm: &Vm, component: ObjRef, template: ObjRef, owner: EventOwner
         let node_class = class_of(vm, n)?;
         let path = class_path(vm, node_class);
         if AIM_OFFSET_CLASSES.contains(&path.as_str()) {
+            let needs_fixup = vm.space.heap.get(n)?.outer != Some(component);
+            if needs_fixup && !is_a(vm, node_class, "Engine.AnimNodeAimOffset") {
+                return Err(script(format!("{path} is not an Engine.AnimNodeAimOffset (the fix-up's checked cast)")));
+            }
             // `TemplateNode` and `Profiles` are overwritten on the copy (never read from `n`), and cooked
             // `AnimNodeAimOffset.Profiles` is decode-skipped (binary struct array read via `aim_profiles` on the
             // template). Validate schema & write compatibility without triggering `is_skipped_or_inherited`.
@@ -682,7 +686,7 @@ pub fn plan_with(vm: &Vm, component: ObjRef, template: ObjRef, owner: EventOwner
                 n,
                 PropAddr::scalar(p_tpl),
                 &[],
-                &Value::Object(Some(n)),
+                &Value::Object(needs_fixup.then_some(n)),
             )?;
             let p_prof = vm
                 .space
@@ -703,9 +707,6 @@ pub fn plan_with(vm: &Vm, component: ObjRef, template: ObjRef, owner: EventOwner
                 &[],
                 &Value::array(Vec::new()),
             )?;
-            if vm.space.heap.get(n)?.outer != Some(component) && !is_a(vm, node_class, "Engine.AnimNodeAimOffset") {
-                return Err(script(format!("{path} is not an Engine.AnimNodeAimOffset (the fix-up's checked cast)")));
-            }
         }
     }
     for &c in &controls {
