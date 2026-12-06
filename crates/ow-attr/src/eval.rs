@@ -174,7 +174,7 @@ thread_local! {
 }
 
 /// Runs `f` with definition loads refused (lane IMPL-ADD-ATTRIBUTE-MODIFIER, NATIVE_ADD_ATTRIBUTE_MODIFIER.md section
-/// 3, step 8). Inside, an unloaded definition handle answers `NotYet { NotRead }` naming `unit` and loads nothing, on
+/// 3, step 8). Inside, an unloaded definition handle answers `NotYet { NotPorted }` naming `unit` and loads nothing, on
 /// the two load paths that check the scope ([`load_free_refusal`]): this module's [`ensure_loaded`] and the context
 /// resolvers' own `ensure_loaded` (review r1 of #616). The scope ends when `f` returns, also on an error; scopes nest,
 /// and the outer scope is back when an inner one ends.

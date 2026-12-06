@@ -118,6 +118,13 @@ impl AttributeSystem {
             // 5. The chain: the entries before the first None.
             let malformed = || AddError::Malformed(format!("{UNIT}: {CHAIN} is not declared as an array of object references"));
             let class = space.heap.get(attr).map_err(AttrError::from)?.class;
+            if !reference && !space.classes.get_layout(class).is_some_and(|l| l.is_defined()) {
+                return Err(AttrError::from(NotYet::not_read(
+                    format!("{UNIT}: {} has an undefined class layout", crate::eval::class_path(space, attr)),
+                    RECORD,
+                ))
+                .into());
+            }
             let Some(prop) = space.prop(class, CHAIN) else {
                 return Err(malformed());
             };
@@ -128,6 +135,21 @@ impl AttributeSystem {
             });
             if !valid_chain {
                 return Err(malformed());
+            }
+            if !reference
+                && parts
+                    .defs
+                    .as_deref()
+                    .is_some_and(|d| d.is_skipped_or_inherited(space, attr, prop))
+            {
+                return Err(AttrError::from(NotYet::not_read(
+                    format!(
+                        "{UNIT}: {}.{CHAIN} was skipped during decode",
+                        crate::eval::class_path(space, attr)
+                    ),
+                    RECORD,
+                ))
+                .into());
             }
             let chain = space.read(attr, PropAddr::scalar(prop)).map_err(AttrError::from)?;
             let Some(items) = chain.elements() else {

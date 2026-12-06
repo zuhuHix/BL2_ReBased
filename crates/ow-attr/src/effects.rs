@@ -222,9 +222,17 @@ fn bad(reason: String) -> AttrError {
 /// `BadData`.
 fn value_chain(cx: &mut EvalCx<'_>, attr: ObjRef) -> Result<Vec<Option<ObjRef>>, AttrError> {
     eval::ensure_loaded(cx, attr)?;
+    let off = eval::parity(cx) != ParityMode::Reference;
     let chain = {
-        let space = cx.world.parts().space;
+        let WorldParts { space, defs, .. } = cx.world.parts();
         let class = space.heap.get(attr)?.class;
+        if off && !space.classes.get_layout(class).is_some_and(|l| l.is_defined()) {
+            return Err(NotYet::not_read(
+                format!("{} has an undefined class layout", eval::class_path(space, attr)),
+                RECORD_GAPS,
+            )
+            .into());
+        }
         let Some(prop) = space.prop(class, "ValueResolverChain") else {
             return Err(bad(format!("{} has no property ValueResolverChain", eval::class_path(space, attr))));
         };
@@ -236,6 +244,13 @@ fn value_chain(cx: &mut EvalCx<'_>, attr: ObjRef) -> Result<Vec<Option<ObjRef>>,
                 "{}.ValueResolverChain is not declared as a scalar array of object references",
                 eval::class_path(space, attr)
             )));
+        }
+        if off && defs.is_some_and(|d| d.is_skipped_or_inherited(space, attr, prop)) {
+            return Err(NotYet::not_read(
+                format!("{}.ValueResolverChain was skipped during decode", eval::class_path(space, attr)),
+                RECORD_GAPS,
+            )
+            .into());
         }
         space.read(attr, PropAddr::scalar(prop))?.clone()
     };
@@ -2195,5 +2210,215 @@ mod tests {
         let err = new_modifier(&mut EvalCx::new(&mut w), None, ModifierType::PreAdd, 1.0).unwrap_err();
         assert!(matches!(err, AttrError::BadData { .. }), "{err:?}");
         assert_eq!(w.space.heap.len(), heap_before, "no leaked modifier allocation");
+    }
+
+    /// Direct and inherited skipped `ValueResolverChain` properties (`DefStore::is_skipped_or_inherited`) refuse
+    /// write-free with `NotYet { NotRead }` in `ParityMode::Off` across `effects` and `add_modifier_native`, while
+    /// `ParityMode::Reference` remains untouched.
+    #[test]
+    fn skipped_direct_and_inherited_value_resolver_chain_refuses_not_read_in_off() {
+        use crate::add_native::AddError;
+        use crate::api::{AttrWorld, GlobalSlots, NumForms, WorldParts};
+        use ow_core::rand::{CrtStream, Rand15};
+        use ow_defs::DefStore;
+        use ow_defs::identity::IdentityPolicy;
+        use ow_object::heap::Origin;
+        use ow_object::ids::PropId;
+        use ow_package::testkit::reflect::Declarations;
+        use ow_package::testkit::{Export, PackageBuilder};
+
+        let mut d = Declarations::new(&["Array", "Object", "Byte", "Float"]);
+        let object = d.cls("Object", 0);
+        d.default_object(object, "Object");
+        let modifier = d.cls("AttributeModifier", object);
+        d.prop("Byte", modifier, "Type", 0);
+        d.prop("Float", modifier, "Value", 0);
+        d.default_object(modifier, "AttributeModifier");
+        let attr_cls = d.cls("ToyAttrDef", object);
+        d.array_of(attr_cls, "ValueResolverChain", "Object", object);
+        d.default_object(attr_cls, "ToyAttrDef");
+        let core = d.build();
+
+        let mut p = PackageBuilder::new_empty();
+        let pkg_core = p.add_import("Core", "Package", 0, "Core");
+        let cls_attr = p.add_import("Core", "Class", pkg_core, "ToyAttrDef");
+        let none = p.none();
+
+        // Direct skipped ValueResolverChain: mismatched IntProperty tag of 8 bytes.
+        let mut arch_body = 0i32.to_le_bytes().to_vec();
+        arch_body.extend(p.tag("ValueResolverChain", "IntProperty", &[0u8; 8]));
+        arch_body.extend_from_slice(&none);
+        let arch_idx = p.add_export(cls_attr, "Attr_DirectSkip", arch_body);
+
+        // Inherited skipped ValueResolverChain: empty body inheriting archetype `Attr_DirectSkip`.
+        let mut child_body = 0i32.to_le_bytes().to_vec();
+        child_body.extend_from_slice(&none);
+        let mut child_exp = Export::new(cls_attr, "Attr_InheritedSkip", child_body);
+        child_exp.archetype = arch_idx;
+        p.add_export_with(child_exp);
+        let gd = p.build();
+
+        struct StoreWorld<'a> {
+            space: &'a mut ObjectSpace,
+            defs: &'a mut DefStore,
+            slots: GlobalSlots,
+        }
+        impl AttrWorld for StoreWorld<'_> {
+            fn parts(&mut self) -> WorldParts<'_> {
+                WorldParts::new(self.space, Some(self.defs))
+            }
+            fn globals(&mut self) -> Result<ObjRef, AttrError> {
+                Err(ow_core::NotYet::layer_absent("globals", "ow-world", "test").into())
+            }
+            fn game_info(&mut self) -> Result<Option<ObjRef>, AttrError> {
+                Ok(None)
+            }
+            fn global_slots(&mut self) -> &mut GlobalSlots {
+                &mut self.slots
+            }
+            fn attribute_changed(&mut self, _: ObjRef, _: PropId, _: NumForms) -> Result<(), AttrError> {
+                Ok(())
+            }
+            fn rng(&mut self, _: CrtStream) -> Result<&mut dyn Rand15, AttrError> {
+                Err(ow_core::NotYet::layer_absent("rng", "ow-world", "test").into())
+            }
+        }
+
+        let sys = system();
+        for mode in [ParityMode::Off, ParityMode::Reference] {
+            let dir = std::env::temp_dir().join(format!(
+                "ow-attr-skip-chain-{mode:?}-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let mut defs = DefStore::from_synthetic(
+                &dir,
+                &[("Core.upk", core.as_slice()), ("GD_SkipAttr.upk", gd.as_slice())],
+                IdentityPolicy::FirstInScanOrder,
+                mode,
+            )
+            .unwrap();
+            let mut space = ObjectSpace::new();
+            let direct_h = defs
+                .find(&mut space, &ow_core::ObjectPath::parse("GD_SkipAttr.Attr_DirectSkip").unwrap())
+                .unwrap()
+                .unwrap();
+            let direct = defs.load(&mut space, direct_h).unwrap();
+            let inherited_h = defs
+                .find(&mut space, &ow_core::ObjectPath::parse("GD_SkipAttr.Attr_InheritedSkip").unwrap())
+                .unwrap()
+                .unwrap();
+            let inherited = defs.load(&mut space, inherited_h).unwrap();
+            let obj_cls = defs.class_id(&mut space, "Core.Object").unwrap();
+            let ctx = space.alloc(obj_cls, "Ctx", None, Origin::Runtime).unwrap();
+            let mod_cls = defs.class_id(&mut space, ATTRIBUTE_MODIFIER_CLASS).unwrap();
+            let modifier = space.alloc(mod_cls, "Mod", None, Origin::Runtime).unwrap();
+
+            let mut w = StoreWorld {
+                space: &mut space,
+                defs: &mut defs,
+                slots: GlobalSlots::default(),
+            };
+
+            for (label, attr) in [("direct", direct), ("inherited", inherited)] {
+                let w0 = w.space.heap.committed_writes();
+                if mode == ParityMode::Off {
+                    let err = sys
+                        .add_modifier_native(attr, ctx, modifier, false, &mut EvalCx::new(&mut w))
+                        .unwrap_err();
+                    assert!(
+                        matches!(
+                            err,
+                            AddError::Attr(AttrError::NotYet(ref n))
+                                if n.missing == Missing::NotRead && !ow_core::notyet::is_partial_writes(&n.what)
+                        ),
+                        "{label} add_modifier_native: {err:?}"
+                    );
+
+                    let err = sys
+                        .add_modifier(attr, Some(ctx), modifier, false, &mut EvalCx::new(&mut w))
+                        .unwrap_err();
+                    assert!(
+                        matches!(
+                            err,
+                            AttrError::NotYet(ref n)
+                                if n.missing == Missing::NotRead && !ow_core::notyet::is_partial_writes(&n.what)
+                        ),
+                        "{label} add_modifier: {err:?}"
+                    );
+
+                    let err = sys
+                        .remove_modifier(attr, Some(ctx), modifier, false, &mut EvalCx::new(&mut w))
+                        .unwrap_err();
+                    assert!(
+                        matches!(
+                            err,
+                            AttrError::NotYet(ref n)
+                                if n.missing == Missing::NotRead && !ow_core::notyet::is_partial_writes(&n.what)
+                        ),
+                        "{label} remove_modifier: {err:?}"
+                    );
+
+                    let err = set_base_in(&sys, attr, &[ctx], 5.0, false, &mut EvalCx::new(&mut w)).unwrap_err();
+                    assert!(
+                        matches!(
+                            err,
+                            AttrError::NotYet(ref n)
+                                if n.missing == Missing::NotRead && !ow_core::notyet::is_partial_writes(&n.what)
+                        ),
+                        "{label} set_base_in: {err:?}"
+                    );
+
+                    let err = check_modifier_chain(&sys, attr, ctx, ProbeOp::Add, &mut EvalCx::new(&mut w)).unwrap_err();
+                    assert!(
+                        matches!(
+                            err,
+                            AttrError::NotYet(ref n)
+                                if n.missing == Missing::NotRead && !ow_core::notyet::is_partial_writes(&n.what)
+                        ),
+                        "{label} check_modifier_chain: {err:?}"
+                    );
+                } else {
+                    // ParityMode::Reference remains untouched (reads empty chain without NotRead refusal).
+                    assert_eq!(
+                        sys.add_modifier(attr, Some(ctx), modifier, false, &mut EvalCx::new(&mut w))
+                            .unwrap(),
+                        AddModifierOutcome::Refused(Refusal::NoValueResolvers),
+                        "{label} Reference add_modifier untouched"
+                    );
+                    assert!(
+                        !sys.add_modifier_native(attr, ctx, modifier, false, &mut EvalCx::new(&mut w))
+                            .unwrap(),
+                        "{label} Reference add_modifier_native untouched"
+                    );
+                }
+                assert_eq!(w.space.heap.committed_writes(), w0, "{mode:?} {label}: 0 writes");
+            }
+
+            if mode == ParityMode::Off {
+                // Undefined class stub on attr refuses write-free with NotYet { NotRead } in Off.
+                let stub_cls = w.space.classes.declare("Test.UndefinedAttrStub").unwrap();
+                let stub_attr = w.space.alloc(obj_cls, "StubAttr", None, Origin::Runtime).unwrap();
+                w.space.heap.get_mut(stub_attr).unwrap().class = stub_cls;
+                let w0 = w.space.heap.committed_writes();
+                let err = sys
+                    .add_modifier_native(stub_attr, ctx, modifier, false, &mut EvalCx::new(&mut w))
+                    .unwrap_err();
+                assert!(
+                    matches!(err, AddError::Attr(AttrError::NotYet(ref n)) if n.missing == Missing::NotRead),
+                    "undefined stub add_modifier_native: {err:?}"
+                );
+                let err = sys
+                    .add_modifier(stub_attr, Some(ctx), modifier, false, &mut EvalCx::new(&mut w))
+                    .unwrap_err();
+                assert!(
+                    matches!(err, AttrError::NotYet(ref n) if n.missing == Missing::NotRead),
+                    "undefined stub add_modifier: {err:?}"
+                );
+                assert_eq!(w.space.heap.committed_writes(), w0);
+            }
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }
