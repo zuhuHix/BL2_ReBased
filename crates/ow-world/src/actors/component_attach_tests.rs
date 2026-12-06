@@ -25,18 +25,19 @@ struct Fx {
     flag_actor: ClassId,
     ai: ClassId,
     willow_ai: ClassId,
-    blackboard_ai: ClassId,
-    den_ai: ClassId,
-    encounter_ai: ClassId,
+    child_ai_a: ClassId,
+    child_ai_b: ClassId,
+    grandchild_ai: ClassId,
     other_ai: ClassId,
     primitive: ClassId,
     bare: ClassId,
 }
 
 /// `Actor` with `Components` and `AllComponents` (and `FlagActor` subclass with `bStatic` and `bTickIsDisabled`);
-/// `ActorComponent` with the six fields; all 5 cooked `AIComponent` classes plus an invented script subclass and a
-/// primitive component under `ActorComponent`; and a component class that declares none of the fields. The scene layer
-/// is added unless `layer` is false.
+/// `ActorComponent` with the six fields; the recognized AI base classes (`GearboxFramework.AIComponent`,
+/// `WillowGame.WillowAIComponent`) plus invented `Test.*` descendants under them and a primitive component under
+/// `ActorComponent`; and a component class that declares none of the fields. The scene layer is added unless `layer`
+/// is false.
 fn fx(layer: bool) -> Fx {
     let mut s = ObjectSpace::new();
     let object = s.classes.define("Core.Object", None, vec![]).unwrap();
@@ -60,9 +61,9 @@ fn fx(layer: bool) -> Fx {
     let component = s.classes.define("Engine.ActorComponent", Some(object), fields).unwrap();
     let ai = s.classes.define("GearboxFramework.AIComponent", Some(component), vec![]).unwrap();
     let willow_ai = s.classes.define("WillowGame.WillowAIComponent", Some(ai), vec![]).unwrap();
-    let blackboard_ai = s.classes.define("WillowGame.WillowAIBlackboardComponent", Some(willow_ai), vec![]).unwrap();
-    let den_ai = s.classes.define("WillowGame.WillowAIDenComponent", Some(willow_ai), vec![]).unwrap();
-    let encounter_ai = s.classes.define("WillowGame.WillowAIEncounterComponent", Some(den_ai), vec![]).unwrap();
+    let child_ai_a = s.classes.define("Test.ToyAIChildAComponent", Some(willow_ai), vec![]).unwrap();
+    let child_ai_b = s.classes.define("Test.ToyAIChildBComponent", Some(willow_ai), vec![]).unwrap();
+    let grandchild_ai = s.classes.define("Test.ToyAIGrandchildComponent", Some(child_ai_b), vec![]).unwrap();
     let other_ai = s.classes.define("Test.ToyAIComponent", Some(ai), vec![]).unwrap();
     let primitive = s.classes.define("Engine.PrimitiveComponent", Some(component), vec![]).unwrap();
     let bare = s.classes.define("Test.BareComponent", Some(object), vec![]).unwrap();
@@ -71,7 +72,7 @@ fn fx(layer: bool) -> Fx {
         assert!(add_empty_scene(&mut vm).unwrap());
         assert!(!add_empty_scene(&mut vm).unwrap(), "a second add keeps the one layer");
     }
-    Fx { vm, actor, flag_actor, ai, willow_ai, blackboard_ai, den_ai, encounter_ai, other_ai, primitive, bare }
+    Fx { vm, actor, flag_actor, ai, willow_ai, child_ai_a, child_ai_b, grandchild_ai, other_ai, primitive, bare }
 }
 
 impl Fx {
@@ -217,8 +218,8 @@ fn every_copy_gets_its_owner_and_the_ai_copies_attach() {
     assert_eq!((after.1, after.2), (before.1, before.2), "nothing is loaded or drawn");
 }
 
-/// CA6: all 5 cooked `AIComponent` classes and any script subclass share the identical native attach entry, so every
-/// one gets `bAttached = true` and is appended to `AllComponents` in order.
+/// CA6: every `AIComponent` descendant (direct and multi-hop subclasses) shares the identical native attach entry, so
+/// every one gets `bAttached = true` and is appended to `AllComponents` in order.
 #[test]
 fn all_ai_component_subclasses_attach_cleanly() {
     let mut x = fx(true);
@@ -226,9 +227,9 @@ fn all_ai_component_subclasses_attach_cleanly() {
     let comps = [
         x.component(x.ai),
         x.component(x.willow_ai),
-        x.component(x.blackboard_ai),
-        x.component(x.den_ai),
-        x.component(x.encounter_ai),
+        x.component(x.child_ai_a),
+        x.component(x.child_ai_b),
+        x.component(x.grandchild_ai),
         x.component(x.other_ai),
     ];
     x.components(source, comps.iter().copied().map(Some).collect());
@@ -346,7 +347,7 @@ fn the_refusals_write_nothing() {
     let mut x = fx(true);
     let source = x.make(x.actor);
     let other_actor = x.make(x.actor);
-    let ai = x.component(x.den_ai);
+    let ai = x.component(x.child_ai_b);
     x.set(ai, "bAttached", Value::Bool(true));
     x.set(ai, "Owner", Value::Object(Some(other_actor)));
     x.components(source, vec![Some(ai)]);
@@ -360,44 +361,81 @@ fn the_refusals_write_nothing() {
     x.refuses(source, &x.instancing(source, vec![stand_in]), Missing::NotPorted, "is not loaded", GAPS_RECORD);
 }
 
-/// CA3: a component listed twice in `Components`, directly or as an inherited reference next to the own sub-object it
-/// maps to, succeeds: the second visit is a reflected no-op with zero duplicate `AllComponents` entries.
+/// CA3 (spec §2.4): a duplicate `AIComponent` in `Components` (direct or inherited + own) attaches once and executes
+/// the second visit's `bSkipChildComponentUpdate = false` write with zero duplicate `Owner`, `bAttached`,
+/// `AllComponents` append, or `publish_attach`; a duplicate non-`AIComponent` refuses `NotPorted` before actor
+/// creation.
 #[test]
 fn a_component_listed_twice_is_a_reflected_noop() {
+    // 1. Direct duplicate AIComponent: second visit writes only bSkipChildComponentUpdate = false.
     let mut x = fx(true);
     let source = x.make(x.actor);
     let ai = x.component(x.ai);
     x.components(source, vec![Some(ai), None, Some(ai)]);
     let inst = x.instancing(source, vec![ai]);
     let p = plan(&x.vm, source, &inst).unwrap();
-    assert_eq!(p.components.len(), 1, "second occurrence collapses to a no-op");
+    assert_eq!(p.components.len(), 2, "second occurrence plans an AlreadyAttachedNoOp visit");
     let (actor, pairs) = x.make_copies(source, &[ai]);
-    apply(&mut x.vm, actor, &p, &pairs).unwrap();
     let copy = pairs[0].1;
+    let p_skip = x.vm.space.prop(x.ai, "bSkipChildComponentUpdate").unwrap();
+    let p_owner = x.vm.space.prop(x.ai, "Owner").unwrap();
+    let p_attached = x.vm.space.prop(x.ai, "bAttached").unwrap();
+    x.vm.space.heap.watch(p_skip);
+    x.vm.space.heap.watch(p_owner);
+    x.vm.space.heap.watch(p_attached);
+    apply(&mut x.vm, actor, &p, &pairs).unwrap();
     assert_eq!(x.get(copy, "Owner"), Value::Object(Some(actor)));
     assert_eq!(x.get(copy, "bAttached"), Value::Bool(true));
+    assert_eq!(x.get(copy, "bSkipChildComponentUpdate"), Value::Bool(false));
+    assert_eq!(x.vm.space.heap.watched_writes(copy, p_skip), 2, "second visit clears bSkipChildComponentUpdate again");
+    assert_eq!(x.vm.space.heap.watched_writes(copy, p_owner), 1, "Owner written once");
+    assert_eq!(x.vm.space.heap.watched_writes(copy, p_attached), 1, "bAttached written once");
     assert_eq!(x.get(actor, "AllComponents"), Value::array(vec![Value::Object(Some(copy))]));
+    assert!(crate::actors::attached_to(&x.vm, copy, actor).unwrap());
 
+    // 2. Inherited + own duplicate AIComponent: same second-visit skip-bit write, single attach.
     let mut x = fx(true);
     let source = x.make(x.actor);
     let (parents, own) = (x.component(x.willow_ai), x.component(x.willow_ai));
     x.components(source, vec![Some(parents), Some(own)]);
     let inst = Instancing { template: source, originals: vec![own], inherited: vec![(parents, own)] };
     let p = plan(&x.vm, source, &inst).unwrap();
-    assert_eq!(p.components.len(), 1, "inherited + own duplicate collapses to a no-op");
+    assert_eq!(p.components.len(), 2, "inherited + own duplicate plans an AlreadyAttachedNoOp visit");
     let (actor, pairs) = x.make_copies(source, &[own]);
-    apply(&mut x.vm, actor, &p, &pairs).unwrap();
     let copy = pairs[0].1;
+    let p_skip = x.vm.space.prop(x.willow_ai, "bSkipChildComponentUpdate").unwrap();
+    let p_owner = x.vm.space.prop(x.willow_ai, "Owner").unwrap();
+    x.vm.space.heap.watch(p_skip);
+    x.vm.space.heap.watch(p_owner);
+    apply(&mut x.vm, actor, &p, &pairs).unwrap();
     assert_eq!(x.get(copy, "Owner"), Value::Object(Some(actor)));
     assert_eq!(x.get(copy, "bAttached"), Value::Bool(true));
+    assert_eq!(x.vm.space.heap.watched_writes(copy, p_skip), 2, "second visit clears bSkipChildComponentUpdate again");
+    assert_eq!(x.vm.space.heap.watched_writes(copy, p_owner), 1, "Owner written once");
     assert_eq!(x.get(actor, "AllComponents"), Value::array(vec![Value::Object(Some(copy))]));
+
+    // 3. Duplicate non-AIComponent (direct and inherited + own) refuses NotPorted in plan before actor creation.
+    let mut x = fx(true);
+    let source = x.make(x.actor);
+    let prim = x.component(x.primitive);
+    x.components(source, vec![Some(prim), Some(prim)]);
+    x.refuses(source, &x.instancing(source, vec![prim]), Missing::NotPorted, DUPLICATE, GAPS_RECORD);
+
+    let mut x = fx(true);
+    let source = x.make(x.actor);
+    let (parents_p, own_p) = (x.component(x.primitive), x.component(x.primitive));
+    x.components(source, vec![Some(parents_p), Some(own_p)]);
+    let inst = Instancing { template: source, originals: vec![own_p], inherited: vec![(parents_p, own_p)] };
+    x.refuses(source, &inst, Missing::NotPorted, DUPLICATE, GAPS_RECORD);
 }
 
-/// CA1: `AllComponents` pre-pass (`ForceUpdateComponents(false, false)` -> `MarkComponentsAsDirty(false)`) sets
-/// `bNeedsReattach = true` on dynamic actors' own copies before `Components` runs, and feeds into `ConditionalAttach`.
+/// CA1 (spec §2.2): `AllComponents` pre-pass (`ForceUpdateComponents(false, false)` -> `MarkComponentsAsDirty(false)`)
+/// supports unattached ownerless `AIComponent` copies and self-owned (`Owner == source`, remapped to `actor`) copies,
+/// and refuses unsupported entries (resident tick-enabled external owner, ownerless attached or non-`AIComponent`
+/// deferred scene reattach, static/tick-disabled source) with `NotPorted` before actor creation.
 #[test]
 fn all_components_pre_pass_dirties_copies_and_feeds_conditional_attach() {
-    // 1. Copy only in AllComponents (not in Components): bNeedsReattach set to true, kept in actor.AllComponents.
+    // 1. Unattached ownerless AIComponent only in AllComponents: bNeedsReattach set to true, kept in AllComponents.
     let mut x = fx(false);
     let source = x.make(x.actor);
     let only_all = x.make(x.ai);
@@ -413,10 +451,10 @@ fn all_components_pre_pass_dirties_copies_and_feeds_conditional_attach() {
     assert_eq!(x.get(actor, "AllComponents"), Value::array(vec![Value::Object(Some(copy))]));
 
     // 2. Attached AIComponent in both AllComponents and Components with bNeedsReattach == false and Owner == source:
-    //    pre-pass dirties bNeedsReattach -> triggers Reattach (detach from actor.AllComponents + reattach once).
+    //    pre-pass remaps Owner -> actor and dirties bNeedsReattach -> triggers Reattach cleanly.
     let mut x = fx(true);
     let source = x.make(x.flag_actor);
-    let ai = x.make(x.encounter_ai);
+    let ai = x.make(x.grandchild_ai);
     x.set(ai, "bAttached", Value::Bool(true));
     x.set(ai, "bNeedsReattach", Value::Bool(false));
     x.set(ai, "bSkipChildComponentUpdate", Value::Bool(true));
@@ -440,15 +478,61 @@ fn all_components_pre_pass_dirties_copies_and_feeds_conditional_attach() {
     assert_eq!(x.get(source, "AllComponents"), Value::array(vec![Value::Object(Some(ai))]), "source untouched");
     assert!(crate::actors::attached_to(&x.vm, copy, actor).unwrap());
 
-    // 3. Attached non-AIComponent in both AllComponents and Components with bNeedsReattach == false:
-    //    pre-pass makes effective bNeedsReattach == true -> NotPorted before any writes.
+    // 3. Self-owned AIComponent only in AllComponents (not in Components): Owner remaps from source to actor and
+    //    bNeedsReattach becomes true.
+    let mut x = fx(false);
+    let source = x.make(x.flag_actor);
+    let self_all = x.make(x.child_ai_a);
+    x.set(self_all, "Owner", Value::Object(Some(source)));
+    x.all_components(source, vec![Some(self_all)]);
+    let inst = x.instancing(source, vec![self_all]);
+    let p = plan(&x.vm, source, &inst).unwrap();
+    let (actor, pairs) = x.make_copies(source, &[self_all]);
+    apply(&mut x.vm, actor, &p, &pairs).unwrap();
+    let copy = pairs[0].1;
+    assert_eq!(x.get(copy, "Owner"), Value::Object(Some(actor)), "Owner remapped to spawned actor");
+    assert_eq!(x.get(copy, "bNeedsReattach"), Value::Bool(true));
+
+    // 4. Sol r1 High #1a (spec §2.2): resident, non-static, tick-enabled external owner in AllComponents -> NotPorted
+    //    before actor creation.
+    let mut x = fx(true);
+    let source = x.make(x.flag_actor);
+    let ext_owner = x.make(x.flag_actor);
+    x.set(ext_owner, "bStatic", Value::Bool(false));
+    x.set(ext_owner, "bTickIsDisabled", Value::Bool(false));
+    let ai_ext = x.make(x.ai);
+    x.set(ai_ext, "Owner", Value::Object(Some(ext_owner)));
+    x.all_components(source, vec![Some(ai_ext)]);
+    x.refuses(source, &x.instancing(source, vec![ai_ext]), Missing::NotPorted, PRE_PASS, GAPS_RECORD);
+
+    // 5. Sol r1 High #1b (spec §2.2): ownerless attached AIComponent listed ONLY in AllComponents -> NotPorted before
+    //    actor creation (deferred scene reattach).
+    let mut x = fx(true);
+    let source = x.make(x.actor);
+    let attached_ownerless = x.make(x.ai);
+    x.set(attached_ownerless, "bAttached", Value::Bool(true));
+    x.all_components(source, vec![Some(attached_ownerless)]);
+    x.refuses(source, &x.instancing(source, vec![attached_ownerless]), Missing::NotPorted, PRE_PASS, GAPS_RECORD);
+
+    // 6. Ownerless non-AIComponent (attached or unattached) in AllComponents -> NotPorted before actor creation.
+    for is_attached in [false, true] {
+        let mut x = fx(true);
+        let source = x.make(x.actor);
+        let prim = x.make(x.primitive);
+        x.set(prim, "bAttached", Value::Bool(is_attached));
+        x.all_components(source, vec![Some(prim)]);
+        x.refuses(source, &x.instancing(source, vec![prim]), Missing::NotPorted, PRE_PASS, GAPS_RECORD);
+    }
+
+    // 7. Attached non-AIComponent with Owner == source in AllComponents -> NotPorted before actor creation.
     let mut x = fx(true);
     let source = x.make(x.actor);
     let prim = x.make(x.primitive);
     x.set(prim, "bAttached", Value::Bool(true));
+    x.set(prim, "Owner", Value::Object(Some(source)));
     x.all_components(source, vec![Some(prim)]);
     x.components(source, vec![Some(prim)]);
-    x.refuses(source, &x.instancing(source, vec![prim]), Missing::NotPorted, ATTACHED, GAPS_RECORD);
+    x.refuses(source, &x.instancing(source, vec![prim]), Missing::NotPorted, PRE_PASS, GAPS_RECORD);
 }
 
 /// CA5: all `ConditionalAttach` already-attached branches (`bAttached == true`):
@@ -473,14 +557,14 @@ fn already_attached_conditional_attach_branches() {
     x.set(xform_prim, "bSkipChildComponentUpdate", Value::Bool(true));
 
     // Branch 2: reattach on an AIComponent subclass with null Owner.
-    let reattach_den = x.component(x.den_ai);
-    x.set(reattach_den, "bAttached", Value::Bool(true));
-    x.set(reattach_den, "bSkipChildComponentUpdate", Value::Bool(true));
+    let reattach_child = x.component(x.child_ai_b);
+    x.set(reattach_child, "bAttached", Value::Bool(true));
+    x.set(reattach_child, "bSkipChildComponentUpdate", Value::Bool(true));
 
-    x.components(source, vec![Some(clean_ai), Some(xform_prim), Some(reattach_den)]);
-    let inst = x.instancing(source, vec![clean_ai, xform_prim, reattach_den]);
+    x.components(source, vec![Some(clean_ai), Some(xform_prim), Some(reattach_child)]);
+    let inst = x.instancing(source, vec![clean_ai, xform_prim, reattach_child]);
     let p = plan(&x.vm, source, &inst).unwrap();
-    let (actor, pairs) = x.make_copies(source, &[clean_ai, xform_prim, reattach_den]);
+    let (actor, pairs) = x.make_copies(source, &[clean_ai, xform_prim, reattach_child]);
     apply(&mut x.vm, actor, &p, &pairs).unwrap();
     let copy = |o: ObjRef| pairs.iter().find(|(a, _)| *a == o).unwrap().1;
 
@@ -500,7 +584,7 @@ fn already_attached_conditional_attach_branches() {
     assert!(!crate::actors::attached_to(&x.vm, c_xform, actor).unwrap());
 
     // Reattach: full attach writes + AllComponents append + SceneLayer publish.
-    let c_re = copy(reattach_den);
+    let c_re = copy(reattach_child);
     assert_eq!(x.get(c_re, "bNeedsReattach"), Value::Bool(false));
     assert_eq!(x.get(c_re, "bNeedsUpdateTransform"), Value::Bool(false));
     assert_eq!(x.get(c_re, "bSkipChildComponentUpdate"), Value::Bool(false));

@@ -21,17 +21,21 @@
 //!   actor. It writes, loads and draws nothing, and reads with `vm.space.prop` and `vm.space.read` only. In order:
 //!   1. the source's class declares `Components` and `AllComponents` as scalar dynamic arrays: else a `VmError::Script`;
 //!   2. the `AllComponents` pre-pass (`ForceUpdateComponents(false, false)` -> `MarkComponentsAsDirty(false)`):
-//!      - when `AllComponents` has non-null entries and `source.bStatic` is true: `NotYet { NotPorted }` ([`PRE_PASS`]);
-//!      - when `source.bStatic` is false, every non-null entry must be one of this spawn's copies (else `NotPorted`),
-//!        resident (not unloaded, failed or short-slot; else `NotPorted`), declare `bNeedsReattach` and `Owner`, and
-//!        not have a live owner with `bStatic` or `bTickIsDisabled` set (recursive `UpdateComponentsInternal`:
-//!        `NotPorted`). Each such copy is planned for `bNeedsReattach = true` before the `Components` loop;
+//!      - when `AllComponents` has non-null entries and `source.bStatic` or `source.bTickIsDisabled` is true:
+//!        `NotYet { NotPorted }` ([`PRE_PASS`]);
+//!      - otherwise every non-null entry must be one of this spawn's copies (else `NotPorted`), resident (not unloaded,
+//!        failed or short-slot; else `NotPorted`), declare `bNeedsReattach`, `bAttached`, and `Owner`, and be either
+//!        an unattached `AIComponent` copy with `Owner == None` or a copy with `Owner == source` (refusing external
+//!        owners, ownerless attached or non-`AIComponent` entries, and attached non-`AIComponent` entries with
+//!        `NotPorted`). Each supported copy is planned for `Owner` remap (when `Owner == source`) and
+//!        `bNeedsReattach = true` before the `Components` loop;
 //!   3. for each non-null entry of `Components`, in order:
 //!      - it is one of this spawn's component copies: a template component of the instancing plan, or an inherited
 //!        reference the plan stands the template's own sub-object for. Else `NotYet { NotPorted }` ([`NOT_A_COPY`]);
-//!      - a duplicate reference to a template component already processed earlier in `Components` is a reflected no-op
-//!        (second visit sees `bAttached == true` with both dirty bits clear; no duplicate writes or `AllComponents`
-//!        append);
+//!      - a duplicate reference to a template component already processed earlier in `Components` refuses with
+//!        `NotYet { NotPorted }` ([`DUPLICATE`]) for non-`AIComponent` classes, and for `AIComponent` subclasses plans
+//!        an `AlreadyAttachedNoOp` visit writing only `bSkipChildComponentUpdate = false` (zero duplicate `Owner`,
+//!        `bAttached`, `AllComponents` append, or `publish_attach`);
 //!      - that template component is resident: an unloaded or failed definition handle, or a stand-in with no slots, is
 //!        `NotYet { NotPorted }` naming it;
 //!      - its class declares `Owner`, `Scene`, `bAttached`, `bNeedsReattach`, `bNeedsUpdateTransform` and
@@ -82,6 +86,8 @@ pub const PRE_PASS: &str = "the spawn's component update: the pre-pass over AllC
 /// The refusal for an unported already-attached reattach path (non-`AIComponent` scene detach or external owner).
 pub const ATTACHED: &str =
     "the spawn's component update on an attached component: the reattach and transform refresh";
+/// The refusal for a duplicate non-`AIComponent` entry in `Components` (spec §2.4).
+pub const DUPLICATE: &str = "the spawn's component update: a non-AIComponent listed twice in Components";
 /// The start of the refusal for an entry that is not this spawn's own copy (the note's text, with the path).
 pub const NOT_A_COPY: &str = "the spawn's component update: the component";
 /// The end of that refusal.
@@ -225,6 +231,8 @@ pub struct PrePassWrite {
     /// The template component of the instancing plan whose copy gets `bNeedsReattach = true`.
     pub original: ObjRef,
     reattach: PropId,
+    /// When the template's `Owner` pointed to `source`, remap `copy.Owner` to `actor` before marking dirty (spec §2.2).
+    remap_owner: Option<PropId>,
 }
 
 /// Which `ActorComponent.ConditionalAttach` branch applies to a component copy.
@@ -250,6 +258,7 @@ pub struct ComponentWrites {
     /// `bNeedsReattach`, `bNeedsUpdateTransform`, `Owner`, `bSkipChildComponentUpdate`.
     props: [PropId; 4],
     action: AttachAction,
+    is_ai: bool,
 }
 
 /// The step's writes, decided before the actor is made.
@@ -421,13 +430,15 @@ pub fn plan(vm: &Vm, source: ObjRef, instancing: &super::instancing::Plan) -> Re
     let components = objects_of(vm, source, "Components", read(vm, source, components_prop)?)?;
     let all_entries = objects_of(vm, source, "AllComponents", read(vm, source, all_components)?)?;
 
+    let ai_base = vm.space.classes.by_path(AI_COMPONENT_BASE);
+
     // Step 2: `ForceUpdateComponents(false, false)` -> `MarkComponentsAsDirty(false)` over non-null `AllComponents`.
     let mut pre_pass: Vec<PrePassWrite> = Vec::new();
     let non_null_all: Vec<ObjRef> = all_entries.into_iter().flatten().collect();
     if !non_null_all.is_empty() {
-        if optional_bool(vm, source, "bStatic")? {
+        if optional_bool(vm, source, "bStatic")? || optional_bool(vm, source, "bTickIsDisabled")? {
             return Err(NotYet::not_ported(
-                format!("{PRE_PASS}: static actor detach in MarkComponentsAsDirty is not ported"),
+                format!("{PRE_PASS}: static or tick-disabled actor in MarkComponentsAsDirty is not ported"),
                 GAPS_RECORD,
             )
             .into());
@@ -442,41 +453,59 @@ pub fn plan(vm: &Vm, source: ObjRef, instancing: &super::instancing::Plan) -> Re
                 .into());
             };
             check_resident(vm, original)?;
+            let class = vm.space.heap.get(original)?.class;
+            let is_ai = is_ai_component_checked(vm, class, ai_base)?;
             let reattach = declared(vm, original, "bNeedsReattach", "a bool", is_bool)?;
+            let attached = declared(vm, original, "bAttached", "a bool", is_bool)?;
             let owner_prop = declared(vm, original, "Owner", "an object", is_object)?;
-            if let Some(owner_obj) = read_object(vm, original, owner_prop, "Owner")? {
-                let owner_heap = vm.space.heap.get(owner_obj)?;
-                if !owner_heap.destroyed {
-                    let owner_full = u32::try_from(owner_heap.slots.len()).ok()
-                        == vm.space.classes.get_layout(owner_heap.class).map(|l| l.slot_count());
-                    if vm.defs.is_unloaded(&vm.space, owner_obj) || vm.defs.is_failed(&vm.space, owner_obj) || !owner_full {
+            let is_attached = read_bool(vm, original, attached, "bAttached")?;
+            let cur_owner = read_object(vm, original, owner_prop, "Owner")?;
+            let remap_owner = match cur_owner {
+                None => {
+                    // Spec §2.2: ownerless entries in AllComponents trigger deferred scene reattach whenever attached
+                    // or non-AIComponent; only unattached AIComponent copies are supported.
+                    if is_attached || !is_ai {
                         return Err(NotYet::not_ported(
-                            format!("{PRE_PASS}: component owner {} is not loaded", class_path(vm, owner_obj)),
+                            format!("{PRE_PASS}: ownerless deferred scene reattach on {}", class_path(vm, original)),
                             GAPS_RECORD,
                         )
                         .into());
                     }
-                    if optional_bool(vm, owner_obj, "bStatic")? || optional_bool(vm, owner_obj, "bTickIsDisabled")? {
-                        return Err(NotYet::not_ported(
-                            format!(
-                                "{PRE_PASS}: recursive UpdateComponentsInternal on static/tick-disabled owner {}",
-                                class_path(vm, owner_obj)
-                            ),
-                            GAPS_RECORD,
-                        )
-                        .into());
-                    }
+                    None
                 }
-            }
+                Some(owner_obj) if owner_obj == source => {
+                    // Spec §2.2: attached non-AIComponent requires unmodeled scene detach/reattach; self-owned copies
+                    // explicitly remap copy.Owner from `source` to `actor` before marking dirty.
+                    if !is_ai && is_attached {
+                        return Err(NotYet::not_ported(
+                            format!("{PRE_PASS}: attached non-AIComponent reattach on {}", class_path(vm, original)),
+                            GAPS_RECORD,
+                        )
+                        .into());
+                    }
+                    Some(owner_prop)
+                }
+                Some(other_owner) => {
+                    // Spec §2.2: any external owner (not `source`) is unsupported in pre-pass before actor creation.
+                    return Err(NotYet::not_ported(
+                        format!(
+                            "{PRE_PASS}: external owner {} on {}",
+                            class_path(vm, other_owner),
+                            class_path(vm, original)
+                        ),
+                        GAPS_RECORD,
+                    )
+                    .into());
+                }
+            };
             if !pre_pass.iter().any(|p| p.original == original) {
-                pre_pass.push(PrePassWrite { original, reattach });
+                pre_pass.push(PrePassWrite { original, reattach, remap_owner });
             }
         }
     }
 
     // Step 3: `UpdateComponentsInternal(false)` -> `ConditionalAttach` over non-null `Components` in array order.
-    let ai_base = vm.space.classes.by_path(AI_COMPONENT_BASE);
-    let mut planned = Vec::new();
+    let mut planned: Vec<ComponentWrites> = Vec::new();
     for entry in components.into_iter().flatten() {
         let Some(original) = resolve_copy(entry, instancing) else {
             let name = vm.space.heap.get(entry).map(|o| vm.space.names.text(o.name).to_string()).unwrap_or_default();
@@ -486,10 +515,20 @@ pub fn plan(vm: &Vm, source: ObjRef, instancing: &super::instancing::Plan) -> Re
             )
             .into());
         };
-        // Duplicate entry (same object, or an inherited reference mapping to the same template component): the first
-        // visit leaves `bAttached == true` with both dirty bits clear, so every subsequent visit in this pass is a
-        // reflected no-op (no duplicate writes, no duplicate `AllComponents` append).
-        if planned.iter().any(|w: &ComponentWrites| w.original == original) {
+        // Spec §2.4 (CA3): duplicate non-AIComponent entries refuse NotPorted before actor creation; duplicate
+        // AIComponent entries observe bAttached == true with clean dirty bits and write only
+        // bSkipChildComponentUpdate = false (zero duplicate Owner/bAttached/AllComponents/publish_attach).
+        if let Some(prev) = planned.iter().find(|w| w.original == original) {
+            if !prev.is_ai {
+                return Err(NotYet::not_ported(DUPLICATE, GAPS_RECORD).into());
+            }
+            let props = prev.props;
+            planned.push(ComponentWrites {
+                original,
+                props,
+                action: AttachAction::AlreadyAttachedNoOp,
+                is_ai: true,
+            });
             continue;
         }
         check_resident(vm, original)?;
@@ -535,6 +574,7 @@ pub fn plan(vm: &Vm, source: ObjRef, instancing: &super::instancing::Plan) -> Re
             original,
             props: [reattach, transform, owner, skip],
             action,
+            is_ai,
         });
     }
     // The layer is asked for only when a component is to be attached; then it must not be borrowed, so publishing
@@ -560,9 +600,13 @@ pub fn apply(vm: &mut Vm, actor: ObjRef, plan: &Plan, pairs: &[(ObjRef, ObjRef)]
             .ok_or_else(|| script(format!("no copy of the component {} was made", class_path(vm, original))))
     };
 
-    // Pre-pass: `MarkComponentsAsDirty(false)` -> `BeginDeferredReattach` sets `bNeedsReattach = true`.
+    // Pre-pass: `MarkComponentsAsDirty(false)` -> `BeginDeferredReattach` remaps self-owner and sets
+    // `bNeedsReattach = true`.
     for p in &plan.pre_pass {
         let copy = find_copy(vm, p.original)?;
+        if let Some(owner_prop) = p.remap_owner {
+            vm.space.write(copy, PropAddr::scalar(owner_prop), Value::Object(Some(actor)))?;
+        }
         vm.space.write(copy, PropAddr::scalar(p.reattach), Value::Bool(true))?;
     }
 
