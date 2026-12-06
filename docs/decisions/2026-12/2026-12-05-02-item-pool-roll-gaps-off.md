@@ -14,9 +14,14 @@ session was run. **Every rule is UNVERIFIED in the running game.** `ParityMode::
   `AttributeInitializationData` / `BalancedInventoryData` / `ItemPoolInfo`).
 - **What changed (`ParityMode::Off` only; `ParityMode::Reference` unchanged):**
   - **`crates/ow-balance/src/offline.rs`:** `OfflineWorld::new` populates cold `WillowGlobals.PlayThroughBasedBalanceModifiers`
-    (4 slots `0..=3`, indexed by `PlaythroughToBalance - 1`) from active DLC `DownloadableBalanceModifierDefinition`
-    exports in `DefStore` (falling back to `BalanceModifierDefinition` exports) when `mode != ParityMode::Reference`
-    and modifier exports are present, leaving empty stores untouched.
+    (4 slots `0..=3`, indexed by `PlaythroughToBalance - 1`) from active DLC
+    `WillowGame.DownloadableBalanceModifierDefinition` exports in `DefStore` (falling back to
+    `WillowGame.BalanceModifierDefinition` exports) when `mode != ParityMode::Reference` and modifier exports are
+    present, leaving empty stores and `ParityMode::Reference` untouched. Validates `WillowGlobals` and
+    `PlayThroughBasedBalanceModifiers` element-class ancestry (`WillowGame.BalanceModifierDefinition`), plus modifier
+    class ancestry and `BalanceModifier` / `PlaythroughToBalance` / `BalanceModifiers` declarations strictly before
+    loading any candidate export, and propagates load failures and decode-skipped properties (`LayerAbsent("ow-defs")`)
+    instead of silently dropping candidates to `None`.
   - **`crates/ow-cli/src/cmd/items_pools.rs` & `crates/ow-mission/src/vendors.rs`:** wired
     `PoolData::from_files_and_startups` (scanning `Startup.upk` plus installed DLC `*_Startup_SF.upk` packages for
     cross-package class-identifier and Aster/Lobelia associations), `PoolData::initialize_class_drops`, and
@@ -81,7 +86,9 @@ session was run. **Every rule is UNVERIFIED in the running game.** `ParityMode::
     `single_draw_at` (`None`, no fallback), `CrossDLCItemPoolDefinition` inheritance, and unknown-class / malformed-data
     refusals.
   - Added production-caller tests in `crates/ow-balance/src/offline.rs` (cold `PlayThroughBasedBalanceModifiers`
-    population), `crates/ow-cli/src/cmd/items_pools.rs`, and `crates/ow-mission/src/vendors/tests.rs` (Off class-drop
+    population, 0-load rejection on malformed globals/modifier layouts with `ParityMode::Reference` unchanged,
+    `LayerAbsent("ow-defs")` propagation on decode-skipped candidates, and non-`WillowGame` short-name decoy
+    rejection), `crates/ow-cli/src/cmd/items_pools.rs`, and `crates/ow-mission/src/vendors/tests.rs` (Off class-drop
     wiring, cross-package Aster association across `Startup.upk` and `Aster_Startup_SF.upk`, and `ParityMode::Reference`
     open safety against malformed class-drop exports).
 - **Verification:** automated synthetic Rust unit tests only (`cargo test --workspace`, `crate_edges_test.py`,
