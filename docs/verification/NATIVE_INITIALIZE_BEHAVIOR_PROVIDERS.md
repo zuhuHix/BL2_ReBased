@@ -358,14 +358,24 @@ Neither is changed by this note. Whether to align the kernel rule is the hub's c
 
 1. **UNVERIFIED:** every rule above.
 2. **Not read:**
-   - the provider step's second branch (the deferred registrations), and the definition property that picks it;
-   - the replicated-state apply step;
-   - the stance's interface method;
-   - the game's handling of a definition handed over twice;
+   - the provider step's second branch (the deferred registrations), and the definition property that picks it (read
+     since 2026-12-04:
+     [NATIVE_BEHAVIOR_KERNEL_PASS2_AND_INSTANCEDATA.md](NATIVE_BEHAVIOR_KERNEL_PASS2_AND_INSTANCEDATA.md), section 4.2
+     — branches on whether the provider is already registered on this consumer);
+   - the replicated-state apply step (read since 2026-12-04:
+     [NATIVE_BEHAVIOR_KERNEL_PASS2_AND_INSTANCEDATA.md](NATIVE_BEHAVIOR_KERNEL_PASS2_AND_INSTANCEDATA.md),
+     section 4.3);
+   - the stance's interface method (confirmed since 2026-12-04:
+     [NATIVE_BEHAVIOR_KERNEL_PASS2_AND_INSTANCEDATA.md](NATIVE_BEHAVIOR_KERNEL_PASS2_AND_INSTANCEDATA.md),
+     section 4.4);
+   - the game's handling of a definition handed over twice (read since 2026-12-04:
+     [NATIVE_BEHAVIOR_KERNEL_PASS2_AND_INSTANCEDATA.md](NATIVE_BEHAVIOR_KERNEL_PASS2_AND_INSTANCEDATA.md),
+     section 4.2);
    - the material update after `SetParent` and `SetVectorParameterValue`;
    - the flags of the made instance;
    - `GetMaterial` for non-skeletal mesh components.
-3. **The membership test** of 2.1 (a) was read by fit (medium).
+3. **The membership test** of 2.1 (a) was read by fit (medium; confirmed since 2026-12-04:
+   [NATIVE_BEHAVIOR_KERNEL_PASS2_AND_INSTANCEDATA.md](NATIVE_BEHAVIOR_KERNEL_PASS2_AND_INSTANCEDATA.md), section 4.4).
 4. **Maya's mesh materials:** whether `Hands_Siren` and `Skel_SirenBody` have an empty `Materials` list or the
    decoder misses it.
 

@@ -1492,6 +1492,14 @@ fn borrow(k: &Rc<RefCell<Kernel>>) -> Result<std::cell::RefMut<'_, Kernel>, VmEr
         .map_err(|_| VmError::ServiceBorrowed("ow_behavior::kernel::natives::Kernel"))
 }
 
+/// Read-only preflight check that the behavior [`Kernel`] service is installed and not currently borrowed
+/// (matching [`collect`]'s entry checks so callers fail with `LayerAbsent` / `ServiceBorrowed` before writing).
+pub(super) fn check_kernel(vm: &Vm) -> Result<(), VmError> {
+    let k = kernel(vm)?;
+    let _ = borrow(&k)?;
+    Ok(())
+}
+
 /// `GearboxGlobals.GetBehaviorKernel` on the map route (lane IMPL-SLICE-MAP-WORLD, SLICE_MAPLOAD.md section 3, step 2).
 pub const GET_BEHAVIOR_KERNEL: &str = "GearboxFramework.GearboxGlobals.GetBehaviorKernel";
 /// The design that gives this native its owner.
