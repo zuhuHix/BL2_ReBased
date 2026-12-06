@@ -112,7 +112,7 @@ resolved entry is the interface or derives from it, no when every entry on the c
 unresolved entry on the chain is `NotYet { NotRead }`**, worded "the interface table of `<class>` has an entry not
 resolved at set-up (resolving it is a load)". This must not fall back to the caching `implements`. (**Read since
 (2026-12-05, decision `2026-12-05-102`):** `NATIVE_VM_INTERFACE_INSTANCING_AND_PICKUP_SPAWN_GAPS.md` section 1 confirms
-zero lazy loads in native `Object.QueryInterface` and `GetInterfaceAddress`, reclassifying unresolved `CodeIndex`
+zero lazy loads in native `Object.QueryInterface` and its interface-table lookup, reclassifying unresolved `CodeIndex`
 interface-table entries and unloaded receiver stand-ins in `crates/ow-vm/src/interface_read_only.rs` to `NotPorted`;
 UNVERIFIED in game.)
 

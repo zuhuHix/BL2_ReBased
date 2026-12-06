@@ -13,12 +13,11 @@ headless analysis under the machine lock) and all 9 installed cooked script pack
 so a separate clean-room implementer lane can close every remaining `NotRead` in all three files:
 
 1. **`crates/ow-vm/src/interface_read_only.rs` (lines 111 and 192):**
-   - Verified `Object.QueryInterface` and `GetInterfaceAddress` walk resident class interface tables in memory with zero
-     lazy package loads. Reclassify both unresolved `CodeIndex` interface-table entries (line 111) and unloaded receiver
-     stand-ins (line 192) to `NotPorted` (VM set-up / host residency boundaries).
+   - Verified `Object.QueryInterface` and its interface-table lookup walk resident class interface tables in memory with
+     zero lazy package loads. Reclassify both unresolved `CodeIndex` interface-table entries (line 111) and unloaded
+     receiver stand-ins (line 192) to `NotPorted` (VM set-up / host residency boundaries).
 2. **`crates/ow-world/src/actors/instancing.rs` (lines 169, 229, 237, 244, 294, 311, 319, 326, 340, 347; helpers at 444 and 448):**
-   - Decoded both native instancing passes (`InitProperties` property copy and `InstanceSubobjectTemplates` component
-     instancing) and the object-instancing graph:
+   - Decoded both native instancing passes (property copy and component instancing) and the object-instancing map:
      - Lines 169, 229, 237 -> host residency / `DefStore` identity boundaries (`NotPorted`); line 244 (non-component in
        a component slot) -> script data error.
      - Line 294 (self-reference to `template`): non-delegate references remain pointing to `template` (never replaced by

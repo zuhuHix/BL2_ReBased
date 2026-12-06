@@ -54,23 +54,25 @@ This note audits and closes **every remaining runtime `NotRead` stop** across al
 
 ### 1.1 Unresolved interface-table entry (`plain_interface_read_only`, line 111)
 
-Static inspection of `Object.QueryInterface` and its interface-lookup helper (`GetInterfaceAddress`) in `Borderlands2.exe`
-confirms (`UNVERIFIED` in game):
+Static inspection of `Object.QueryInterface` and its internal interface-table lookup in `Borderlands2.exe` confirms
+(`UNVERIFIED` in game):
 
-- `Object.QueryInterface(InterfaceClass)` guards re-entrancy via a process-wide active-object list keyed by the receiver
-  object pointer (returning None immediately if the receiver is already on that list), then calls the interface-address
-  lookup helper on the receiver.
-- The interface-address lookup verifies `InterfaceClass` is non-None, is an interface class, and is not the base
-  `Core.Interface` class itself:
-  - for a non-native interface, checks whether the receiver's class derives from `InterfaceClass` and returns the
-    receiver;
-  - for a native interface, walks the receiver's class chain up through superclasses and scans each class's resident
-    `Interfaces` table in memory, checking whether any listed interface class equals or derives from `InterfaceClass`.
-- **No package load, lazy class load, or table resolution occurs during `QueryInterface`:** in the running game, every
-  class's `Interfaces` array holds resident class pointers populated when the package was loaded.
-- Therefore, refusing an unresolved `CodeIndex` entry at line 111 is purely a **VM/host setup & residency boundary**
-  (the harness did not pre-resolve the interface table with `resolve_interface_tables`), not unread native behaviour.
-  Reclassify line 111 from `NotRead` to `NotPorted` (and update doc comments at lines 6, 80).
+- **Inputs:** receiver `Object` and target `InterfaceClass`.
+- **Observable results:**
+  - If the receiver is already on the active re-entrancy guard list, returns `None` immediately.
+  - Requires `InterfaceClass` to be non-`None`, an interface class, and not the base `Core.Interface` class itself;
+    otherwise returns `None`.
+  - For a non-native interface, checks whether the receiver's class derives from `InterfaceClass` and returns the receiver
+    on match (else `None`).
+  - For a native interface, walks the receiver's class chain up through superclasses and scans each class's resident
+    `Interfaces` table in memory, returning the receiver's interface view if any listed interface class equals or
+    derives from `InterfaceClass` (else `None`).
+- **Side effects and observable ordering constraints:** performs **zero** package loads, lazy class loads, or table
+  resolutions during `QueryInterface`; in the running game, every class's `Interfaces` array holds resident class
+  references populated when the package was loaded.
+- **Implementer action:** refusing an unresolved `CodeIndex` entry at line 111 is purely a **VM/host setup & residency
+  boundary** (the harness did not pre-resolve the interface table with `resolve_interface_tables`), not unread native
+  behaviour. Reclassify line 111 from `NotRead` to `NotPorted` (and update doc comments at lines 6, 80).
 
 ### 1.2 Unloaded receiver stand-in (`refuse_unloaded`, line 192; called at lines 50 and 141)
 
@@ -82,55 +84,51 @@ line 192 from `NotRead` to `NotPorted` (and update doc comments at lines 9, 123,
 
 ## 2. `crates/ow-world/src/actors/instancing.rs`
 
-Static inspection of `Actor.Spawn` -> world actor spawning -> `StaticConstructObject` -> `StaticAllocateObject` ->
-`InitProperties` -> `InstanceSubobjectTemplates` and the object-instancing graph in `Borderlands2.exe`, cross-checked
-against cooked property flags in `Engine.upk` and `WillowGame.upk`, settles **all 10 `NotRead` call sites** in
-`instancing.rs` (`UNVERIFIED` in game).
+Static inspection of `Actor.Spawn` and runtime object construction, property copying, component instancing, and the
+object-instancing graph in `Borderlands2.exe`, cross-checked against cooked property flags in `Engine.upk` and
+`WillowGame.upk`, settles **all 10 `NotRead` call sites** in `instancing.rs` (`UNVERIFIED` in game).
 
 ### 2.1 Host residency and package-store identity boundaries (lines 169, 229, 237)
 
-- **Line 169 (short/unloaded component stand-in after `ensure_loaded`):** native `StaticConstructObject` reads resident
+- **Line 169 (short/unloaded component stand-in after `ensure_loaded`):** native object construction reads resident
   properties directly and has no concept of a slotless stand-in; this is a pure **host residency/loader boundary
   (`NotPorted`)**.
 - **Lines 229 and 237 (inherited stand-in resolves to another file under `IdentityPolicy` or has another outer):** pure
   Rust **`DefStore` / package-store identity boundaries (`NotPorted`)**, not unread native behaviour.
 
-### 2.2 Two-pass native instancing architecture and property flags (line 244)
+### 2.2 Two-pass native instancing behavioral contract and property flags (line 244)
 
-When `StaticConstructObject` creates a new runtime actor `NewActor` from a template `Template` (an archetype or class
-default object):
-
-1. It allocates an object-instancing graph (`SourceRoot = Template`, `DestinationRoot = NewActor`), inserts
-   `Template -> NewActor` into the graph's source-to-destination map, and enables sub-object instancing when the class
-   carries the `HasInstancedProps` class flag.
-2. **Pass 1 — property copy (`InitProperties` inside `StaticAllocateObject`):**
-   - Copies template property bytes into `NewActor`.
-   - Walks the class's constructor-linked properties (properties with property flag **`4194304`**, bit 22,
-     `CPF_NeedCtorLink` — skipping transient/duplicate-transient flags when copying from an archetype) and calls each
-     property's deep copy routine with the instancing graph:
-     - **Object properties (`ObjectProperty`):** only creates a new sub-object instance when property flag **`4194304`**
-       is set on the property (see section 2.4); otherwise copies the raw pointer unchanged.
-     - **Delegate properties (`DelegateProperty`):** re-points class-default delegate targets to `NewActor` (see section
-       2.3).
-     - **Array and struct properties (`ArrayProperty`, `StructProperty`):** recurse into elements/fields only when the
-       inner/struct property carries flag `4194304`.
-3. **Pass 2 — component instancing (`InstanceSubobjectTemplates`, immediately after `StaticAllocateObject` when
-   `NewActor` is not a class default object):**
-   - Walks the class's instanced-component property link list and calls each property's component-instancing virtual:
-     - **Plain `Property`, `ObjectProperty`, `InterfaceProperty`, and `DelegateProperty`:** **empty no-op!** None of
-       them instance components in Pass 2.
-     - **`ComponentProperty`:** skipped if property flag **`4096`** (bit 12, native-only property) is set. For each
-       non-None component value, resolves the instanced copy through the instancing graph (sections 2.5 and 2.6).
-     - **`ArrayProperty`:** skipped if flag `4096` is set; recurses over elements **only when its inner element property
-       carries property flag `524288`** (bit 19, component property flag — confirmed in cooked `Engine.upk` and
-       `WillowGame.upk` on `Actor.Components`, `Actor.AllComponents`, `Pawn.Mesh`, `Actor.CollisionComponent`,
-       `WillowWeapon.ThirdPersonMesh`, and `WeaponPartDefinition.FirstPersonParticle`, and absent on plain object/struct
-       arrays such as `WillowWeapon.WeaponPartBoneControllers`).
-     - **`StructProperty`:** skipped if flag `4096` is set; recurses into the struct's own component-instancing list.
-
-**Consequence for line 244 (non-component export in a component slot):** Pass 2 operates strictly on `ComponentProperty`
-fields (whose declared class is `Core.Component` or a subclass). An inherited stand-in that is not a `Core.Component`
-subclass cannot legally occupy a component slot — treat as invalid schema/export data (script data error), not `NotRead`.
+- **Inputs:** template object `Template` (an archetype or class default object), newly allocated runtime actor
+  `NewActor`, the actor class's property declarations and cooked property flags (`PropertyDecl.flags`), and an
+  object-instancing map seeded with `Template -> NewActor`.
+- **Observable results:**
+  - **Property-copy pass (Pass 1):** copies template property values into `NewActor` (skipping transient and
+    duplicate-transient fields when copying from an archetype), then deep-copies properties carrying cooked property
+    flag **`4194304`** (bit 22, constructor-link / instanced sub-object bit):
+    - **`ObjectProperty`:** constructs a fresh sub-object copy only when property flag **`4194304`** is set on the
+      property (section 2.4); otherwise copies the reference unchanged.
+    - **`DelegateProperty`:** re-points class-default delegate targets to `NewActor` (section 2.3).
+    - **`ArrayProperty` and `StructProperty`:** recurse into elements/fields only when the inner/struct property carries
+      flag `4194304`.
+  - **Component-instancing pass (Pass 2, skipped when constructing a class default object):** resolves component
+    references across the class's instanced-component properties:
+    - **Plain `Property`, `ObjectProperty`, `InterfaceProperty`, and `DelegateProperty`:** no-op in Pass 2.
+    - **`ComponentProperty`:** skipped when native-only property flag **`4096`** (bit 12) is set; for each non-`None`
+      component value, resolves or creates the instanced copy through the instancing map (sections 2.5 and 2.6).
+    - **`ArrayProperty`:** skipped when flag `4096` is set; recurses over elements **only when its inner element
+      property carries property flag `524288`** (bit 19, component property bit — confirmed in cooked `Engine.upk` and
+      `WillowGame.upk` on `Actor.Components`, `Actor.AllComponents`, `Pawn.Mesh`, `Actor.CollisionComponent`,
+      `WillowWeapon.ThirdPersonMesh`, and `WeaponPartDefinition.FirstPersonParticle`, and absent on plain object/struct
+      arrays such as `WillowWeapon.WeaponPartBoneControllers`).
+    - **`StructProperty`:** skipped when flag `4096` is set; recurses into the struct's own component-instancing fields.
+- **Side effects and observable ordering constraints:**
+  - Sub-object instancing is active when the class declares instanced properties; the instancing map maps `Template ->
+    NewActor` before either pass runs.
+  - Pass 1 (property copy, flag-`4194304` sub-objects, and CDO delegate re-pointing) completes before Pass 2 (component
+    instancing).
+- **Consequence for line 244 (non-component export in a component slot):** Pass 2 operates strictly on `ComponentProperty`
+  fields (whose declared class is `Core.Component` or a subclass). An inherited stand-in that is not a `Core.Component`
+  subclass cannot legally occupy a component slot — treat as invalid schema/export data (script data error), not `NotRead`.
 
 ### 2.3 References back to `template` itself (line 294)
 
@@ -161,15 +159,15 @@ chain to `NewActor` (matching Pass 1).
 Both binary inspection and cooked `Engine.upk`/`WillowGame.upk` verification now identify the exact property flag
 (`UNVERIFIED` in game):
 
-- **Property flag `4194304` (bit 22 of `PropertyDecl.flags`, `CPF_NeedCtorLink`):**
+- **Property flag `4194304` (bit 22 of `PropertyDecl.flags`, constructor-link / instanced sub-object bit):**
   - On a plain `ObjectProperty`, **`PropertyDecl.flags` having bit `4194304` set** is the exact gate that causes Pass 1
-    (`ObjectProperty` copy) to construct a fresh sub-object copy outered to `NewActor` (calling `StaticConstructObject`
-    recursively with the same instancing graph and source template).
-  - On a plain `ObjectProperty` **without** bit `4194304` set, Pass 1 copies the pointer verbatim and Pass 2 is a no-op,
-    so the reference stays **shared** (no copy made, no refusal!).
-  - *(Note on cooked flags: `ComponentProperty` fields carry bit `524288` (`CPF_Component`) and bit `8` (`CPF_ExportObject`)
-    rather than bit `4194304`, and are handled by Pass 2; `ArrayProperty` of components carries both `4194304` for the
-    array itself and `524288` on its inner `ComponentProperty`.)*
+    (`ObjectProperty` copy) to construct a fresh sub-object copy outered to `NewActor` (recursively constructing the
+    sub-object with the same instancing map and source template).
+  - On a plain `ObjectProperty` **without** bit `4194304` set, Pass 1 copies the reference verbatim and Pass 2 is a
+    no-op, so the reference stays **shared** (no copy made, no refusal!).
+  - *(Note on cooked flags: `ComponentProperty` fields carry bit `524288` (component property bit) and bit `8`
+    (export-object bit) rather than bit `4194304`, and are handled by Pass 2; `ArrayProperty` of components carries both
+    `4194304` for the array itself and `524288` on its inner `ComponentProperty`.)*
 
 **Proposed Off answer (closing line 311):** inspect the declaring property's `PropertyDecl.flags` (already decoded by
 `ow-package` / `ow-object`) during slot traversal:
@@ -181,24 +179,25 @@ Both binary inspection and cooked `Engine.upk`/`WillowGame.upk` verification now
 
 ### 2.5 Nested sub-objects inside `template`'s components (lines 319 and 326)
 
-Decompilation of `GetInstancedSubobject` confirms nested instancing is handled directly by the instancing graph
+Static inspection of sub-object instancing lookup confirms nested instancing is handled directly by the instancing map
 (`UNVERIFIED` in game):
 
-1. **Eligibility:** an object referenced from a `ComponentProperty` (or `ArrayProperty` / `StructProperty` containing a
-   component property) is instanced whenever its `Outer` chain reaches `Template` at **any depth** (not only depth 1!),
-   or when its immediate `Outer` equals `NewActor`'s archetype.
-2. **Deduplication:** the instancing graph maps each source template object (`SubobjectTemplate`) to its single created
-   copy (`NewCopy`), so multiple references to the same nested sub-object share the same copy.
-3. **Outer placement:** before constructing `NewCopy`, the graph looks up `SubobjectTemplate.Outer` in its
-   source-to-destination map:
-   - for a direct component (`Outer == Template`), the map returns `NewActor`, so `NewCopy.Outer = NewActor`;
-   - for a nested sub-object (`Outer == ParentComp`), the map returns `CopyOfParentComp`, so `NewCopy.Outer =
-     CopyOfParentComp`.
-4. **Recursion:** constructing `NewCopy` runs Pass 1 and Pass 2 recursively on `NewCopy` with the same instancing graph
-   (after recording `ParentComp -> CopyOfParentComp` in the graph so children find their copied outer).
-5. **Cleanup on a missing template slot:** if a `ComponentProperty` has no template value (`TemplateData` is null or
-   holds None at that field) and `CurrentValue.Outer` is in `NewActor`'s archetype chain while `CurrentValue.Outer !=
-   NewActor`, the slot is cleared to `None`.
+- **Inputs:** referenced sub-object template (`SubobjectTemplate`), actor template `Template`, destination actor
+  `NewActor`, and the shared source-to-destination instancing map.
+- **Observable results:**
+  - **Eligibility:** an object referenced from a `ComponentProperty` (or `ArrayProperty` / `StructProperty` containing a
+    component property) is instanced whenever its `Outer` chain reaches `Template` at **any depth** (not only depth 1!),
+    or when its immediate `Outer` equals `NewActor`'s archetype.
+  - **Deduplication:** each source template object (`SubobjectTemplate`) maps to a single created copy (`NewCopy`), so
+    multiple references to the same nested sub-object resolve to the same copy.
+  - **Outer placement:** `NewCopy.Outer` is the instancing map's destination for `SubobjectTemplate.Outer` (`NewActor` for
+    a direct component with `Outer == Template`; `CopyOfParentComp` for a nested sub-object with `Outer == ParentComp`).
+  - **Missing template slot cleanup:** when a `ComponentProperty` has no template value (null or `None` at that field)
+    and `CurrentValue.Outer` lies in `NewActor`'s archetype chain while `CurrentValue.Outer != NewActor`, the slot is
+    cleared to `None`.
+- **Side effects and observable ordering constraints:** each parent copy is registered (`ParentComp -> CopyOfParentComp`)
+  in the instancing map before recursively running Pass 1 and Pass 2 on `NewCopy` so nested children find their copied
+  outer.
 
 **Proposed Off answer (closing lines 319 and 326):**
 
@@ -214,23 +213,23 @@ Decompilation of `GetInstancedSubobject` confirms nested instancing is handled d
 
 ### 2.6 Inherited parent-CDO components (lines 340 and 347)
 
-Decompilation of `GetInstancedSubobject` and package-load sub-object instancing (`ConditionalPostLoad`) settles both
-remaining inherited-component stops (`UNVERIFIED` in game):
+Static inspection of sub-object instancing lookup and package-load post-load instancing settles both remaining
+inherited-component stops (`UNVERIFIED` in game):
 
 1. **No template sub-object exists for a parent-CDO component (line 347):**
-   - At spawn time, `GetInstancedSubobject` tests `CurrentValue.IsIn(Template) || CurrentValue.Outer ==
-     NewActor.Archetype`.
+   - At spawn time, sub-object instancing checks whether `CurrentValue` lies inside `Template`'s outer chain or has
+     `CurrentValue.Outer == NewActor.Archetype`.
    - When `Template` is a child CDO or archetype and a slot still points directly to `ParentCDO.Comp0` (whose `Outer` is
-     `ParentCDO`, NOT `Template`, and NOT inside `Template`'s outer chain), that test evaluates **false** and
-     `GetInstancedSubobject` returns "do not replace" — **leaving the reference unchanged (shared)**!
+     `ParentCDO`, NOT `Template`, and NOT inside `Template`'s outer chain), that test evaluates **false** and instancing
+     **leaves the reference unchanged (shared)**!
    - *(When spawning directly from `ParentCDO` itself, `Template == ParentCDO`, so `Comp0.Outer == Template` and it is
      instanced normally as a direct component of `Template`.)*
    - **Proposed Off answer (closing line 347):** when a slot references a component of another CDO and `template` has no
      sub-object for it, **leave the reference unchanged (shared)** instead of refusing with `NotRead`.
 2. **Multiple template sub-objects share one parent-CDO archetype (line 340):**
-   - In the engine, the object-instancing graph keys copies by exact template object pointer, and when a cooked child
-     export omits an inherited component slot, UE3 identifies the child's matching sub-object by **object name** within
-     `Template`'s outer scope (`TemplateName` / sub-object `Name`), not by archetype alone.
+   - In the engine, the instancing map keys copies by exact template object identity, and when a cooked child export
+     omits an inherited component slot, UE3 identifies the child's matching sub-object by **object name** within
+     `Template`'s outer scope, not by archetype alone.
    - **Proposed Off answer (closing line 340):** when `own_archetypes` yields more than one sub-object of `template`
      sharing `reference`'s archetype export, filter those candidates by exact object name (`candidate.name ==
      reference.name`). If that produces a unique match, use it; if a synthetic fixture still has duplicate same-named
@@ -283,23 +282,23 @@ A complete scan of all 9 installed script packages finds **exactly three classes
 2. `WillowGame.WillowSkelControl_RotateFlapFromFiring`
 3. `WillowGame.WillowSkelControl_RotateWeaponBoneFromFiring`
 
-Decompiling `WillowWeapon.NotifyWeaponBoneControl(name BoneControlName, byte Action, optional byte Filter = 255)` and
-every interface method on all three classes in `Borderlands2.exe` settles the full behaviour with zero unread paths
-(`UNVERIFIED` in game):
+Static inspection of `WillowWeapon.NotifyWeaponBoneControl(name BoneControlName, byte Action, optional byte Filter =
+255)` and every interface method on all three classes in `Borderlands2.exe` settles the full behaviour with zero unread
+paths (`UNVERIFIED` in game):
 
-#### A. Loop and filtering (`WillowWeapon.NotifyWeaponBoneControl`)
+#### A. Behavioral contract (`WillowWeapon.NotifyWeaponBoneControl`)
 
-1. `Filter` defaults to `255` (signed `-1`) when omitted.
-2. Walks `WillowWeapon.WeaponPartBoneControllers` (array of `WillowWeapon.WeaponBoneControllerInstance`, each holding
-   `BoneController` as an interface property, `BoneControlType` as a byte, and `SourcePartType` as a byte) in ascending
-   index order.
-3. For each entry:
-   - if `BoneController` is None: skip;
-   - if `Filter != 255` and `entry.SourcePartType != Filter`: skip; *(note: the filter compares against the first byte
-     of the struct, `SourcePartType`, confirmed by struct layout)*
-   - if `BoneControlName` is not `None`: call the controller's interface name getter, which on **all three classes**
-     reads **`SkelControlBase.ControlName`** (exact `Name` comparison); if `ControlName != BoneControlName`, skip.
-4. For each matching entry, dispatches on `Action`:
+- **Inputs:** receiver `WillowWeapon` (holding `WeaponPartBoneControllers`, an array of
+  `WillowWeapon.WeaponBoneControllerInstance { BoneController, BoneControlType, SourcePartType }`, plus `FireInterval`
+  for `Action == 0` on `WillowSkelControlLerpSingleBone`), `BoneControlName` (`name`), `Action` (`byte`), and optional
+  `Filter` (`byte`, defaulting to `255` / signed `-1` when omitted).
+- **Observable results (filtering and per-class dispatch):**
+  - Entries with `BoneController == None` are skipped.
+  - When `Filter != 255`, entries with `entry.SourcePartType != Filter` are skipped *(filter compares against
+    `SourcePartType`, confirmed by struct layout)*.
+  - When `BoneControlName != None`, entries whose controller's `SkelControlBase.ControlName` (returned by the interface
+    name getter on all three classes) does not equal `BoneControlName` (exact `Name` comparison) are skipped.
+  - Every remaining matching entry executes the class-specific action below:
 
 | `Action` | `WillowSkelControlLerpSingleBone` | `WillowSkelControl_RotateFlapFromFiring` | `WillowSkelControl_RotateWeaponBoneFromFiring` |
 |---:|---|---|---|
@@ -308,6 +307,9 @@ every interface method on all three classes in `Borderlands2.exe` settles the fu
 | `2` | Empty no-op (writes nothing). | Sets `bPaused = true`. | Sets `bPaused = true`. |
 | `3` | Empty no-op (writes nothing). | Sets `bPaused = false`. | Sets `bPaused = false`. |
 | `>= 4` | Empty no-op (writes nothing). | Empty no-op (writes nothing). | Empty no-op (writes nothing). |
+
+- **Side effects and observable ordering constraints:** walks `WeaponPartBoneControllers` in ascending index order,
+  applying mutations only to entries passing all filters. Performs zero lazy loads and zero RNG draws.
 
 **Proposed Off answer (closing line 1094):**
 
