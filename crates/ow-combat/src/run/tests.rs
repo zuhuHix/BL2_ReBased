@@ -3637,7 +3637,7 @@ fn the_class_starting_values_delete_then_create_in_class_order() {
     apply_class_starting_values(vm, enemy.mind, Some(two)).unwrap();
     assert_eq!(pool_definitions(vm, enemy.mind), [(0, "Pool_Health".to_string()), (1, "Pool_Ammo".to_string())]);
     // Duplicate resource in Class_Twice: CreatePool(bReinitializeExistingPool = false) keeps the first slot without
-    // reinitializing or creating a second pool (NATIVE_RESOURCE_POOL_GAPS.md section 2.3).
+    // reinitializing or creating a second pool (NATIVE_RESOURCE_POOL_GAPS.md §2.3 / NATIVE_AI_HOLDS_AND_SCRIPTED_MOVEMENT.md §3.1).
     apply_class_starting_values(vm, enemy.mind, Some(twice)).unwrap();
     assert_eq!(pool_definitions(vm, enemy.mind), [(0, "Pool_Health".to_string())], "duplicate skipped");
     // An accuracy pool on a controller lacking AccuracyPool: structural VmError::Script before any delete.
@@ -3657,7 +3657,7 @@ fn the_class_starting_values_delete_then_create_in_class_order() {
     assert!(pool_definitions(vm, enemy.mind).is_empty(), "no class: only the delete");
     let player = make(vm, "WillowGame.WillowPlayerController");
     // Not the authority and with no manager: CreatePool returns PoolRef::INVALID without spawning a manager
-    // (NATIVE_RESOURCE_POOL_GAPS.md section 2.4).
+    // (NATIVE_RESOURCE_POOL_GAPS.md section 2.4 / NATIVE_AI_HOLDS_AND_SCRIPTED_MOVEMENT.md §3.1).
     apply_class_starting_values(vm, player, Some(two)).unwrap();
     assert!(pool_definitions(vm, player).is_empty());
     assert_eq!(crate::hit::access::object(vm, player, "ResourcePoolManager").unwrap(), None);
@@ -3831,10 +3831,17 @@ fn the_player_override_handles_duplicate_resource_and_refuses_missing_player_cla
     set_player_class(vm, player, Some("ToyPlayerStarting.Class_Player"));
     apply(vm, player, Some(class)).unwrap();
     set_player_class(vm, player, Some("ToyPlayerStarting.Class_DupExp"));
+    // Duplicate resource across base ResourcePools and override ExperiencePoolDefinition (`bReinitializeExistingPool = false`,
+    // NATIVE_RESOURCE_POOL_GAPS.md §2.3 / NATIVE_AI_HOLDS_AND_SCRIPTED_MOVEMENT.md §3.1): keeps first pool intact,
+    // writes invalid ResourcePoolReference into ExpPool, and runs OnPlayerClassChange.
     apply(vm, player, Some(dup)).unwrap();
     assert_eq!(pool_definitions(vm, player), names(&[(0, "Pool_Health")]));
-    assert_eq!(reference(vm, player, "ExpPool").0, ow_world::pools::PoolRef::INVALID.index);
-    assert_eq!(*calls.borrow(), [6, 1], "event fires after duplicate no-op");
+    let exp_ref = reference(vm, player, "ExpPool").1;
+    assert_eq!(
+        ow_world::pools::read_ref(&vm.space, &exp_ref).unwrap(),
+        ow_world::pools::PoolRef::INVALID
+    );
+    assert_eq!(*calls.borrow(), [6, 1], "event ran after duplicate skip");
     set_role(vm, player, false);
     apply(vm, player, Some(dup)).unwrap();
     assert_eq!(pool_definitions(vm, player), names(&[(0, "Pool_Health")]));
@@ -3988,9 +3995,10 @@ fn a_refusal_after_the_first_delete_is_terminal() {
     assert_eq!(pool_definitions(vm, player).len(), 3, "the pools stay made");
 }
 
-/// Settled open question 3 (`NATIVE_RESOURCE_POOL_GAPS.md` section 2.4): making pools on a non-authoritative manager
-/// while the player controller IS authoritative deletes nothing, creates nothing, writes `PoolRef::INVALID` into set
-/// named fields (`AccuracyPool`), and still runs `OnPlayerClassChange`.
+/// Settled open question 3 (`NATIVE_RESOURCE_POOL_GAPS.md` §2.4 / `NATIVE_AI_HOLDS_AND_SCRIPTED_MOVEMENT.md` §3.1):
+/// making pools on a non-authoritative manager while the player controller IS authoritative deletes nothing, creates
+/// nothing, writes `PoolRef::INVALID` into set named fields (`AccuracyPool`), leaves unset fields untouched, and still
+/// runs `OnPlayerClassChange`.
 #[test]
 fn pools_to_make_on_a_non_authoritative_manager_store_invalid_refs_and_run_event_on_authoritative_controller() {
     let (mut run, _dir, player, calls, _s) = player_starting_hooked(ParityMode::Off);
@@ -3999,17 +4007,19 @@ fn pools_to_make_on_a_non_authoritative_manager_store_invalid_refs_and_run_event
     set_player_class(vm, player, None);
     let class = crate::hit::stock_object(vm, "ToyPlayerStarting.Class_Player").unwrap();
     crate::hit::pools::apply_class_starting_values(vm, player, Some(class)).unwrap();
-    let pools = pool_definitions(vm, player);
+    let (pools, off_hand_before) = (pool_definitions(vm, player), reference(vm, player, "OffHandAccuracyPool").1);
     let manager = crate::hit::access::object(vm, player, "ResourcePoolManager").unwrap().unwrap();
     set_role(vm, manager, false);
     crate::hit::pools::apply_class_starting_values(vm, player, Some(class)).unwrap();
-    assert_eq!(pool_definitions(vm, player), pools, "non-authoritative manager untouched");
+    assert_eq!(pool_definitions(vm, player), pools, "existing pools untouched");
+    let acc_ref = reference(vm, player, "AccuracyPool").1;
     assert_eq!(
-        reference(vm, player, "AccuracyPool").0,
-        ow_world::pools::PoolRef::INVALID.index,
-        "set definition stores invalid ref from CreatePool"
+        ow_world::pools::read_ref(&vm.space, &acc_ref).unwrap(),
+        ow_world::pools::PoolRef::INVALID,
+        "set definition receives invalid reference"
     );
-    assert_eq!(*calls.borrow(), [3, 3], "authoritative controller still runs OnPlayerClassChange");
+    assert_eq!(reference(vm, player, "OffHandAccuracyPool").1, off_hand_before, "unset definition untouched");
+    assert_eq!(*calls.borrow(), [3, 3], "event ran on authoritative controller");
 }
 
 /// Item 4: the override is decided from the controller after the base. A callback in the base's second pool sets
@@ -4179,9 +4189,9 @@ fn the_login_path_refusal_is_terminal_after_the_writes() {
     assert_eq!(pool_definitions(vm, skill), names(&[(0, "Pool_Health"), (1, "Pool_Exp")]), "the writes stay");
 }
 
-/// Settled open question 3 (`NATIVE_RESOURCE_POOL_GAPS.md` section 2.4): a callback in the base takes the manager's
-/// authority away; the override's `CreatePool` returns `PoolRef::INVALID`, stores it in `ExpPool` without creating a
-/// pool, and the authoritative controller still invokes `OnPlayerClassChange`.
+/// Settled open question 3 (`NATIVE_RESOURCE_POOL_GAPS.md` §2.4 / `NATIVE_AI_HOLDS_AND_SCRIPTED_MOVEMENT.md` §3.1):
+/// a callback in the base takes the manager's authority away; the override's `CreatePool` returns `PoolRef::INVALID`,
+/// stores it in `ExpPool` without creating a pool, keeps the base's pools, and runs `OnPlayerClassChange`.
 #[test]
 fn a_manager_that_loses_authority_during_the_base_stores_invalid_override_ref_and_fires_event() {
     let (mut run, _dir, player, calls, s) = player_starting_hooked(ParityMode::Off);
@@ -4192,8 +4202,12 @@ fn a_manager_that_loses_authority_during_the_base_stores_invalid_override_ref_an
     let hooked = crate::hit::stock_object(vm, "ToyPlayerStarting.Class_Hook").unwrap();
     crate::hit::pools::apply_class_starting_values(vm, player, Some(hooked)).unwrap();
     assert_eq!(pool_definitions(vm, player), names(&[(0, "Pool_Health"), (1, "Pool_Hook")]), "no experience pool");
-    assert_eq!(reference(vm, player, "ExpPool").0, ow_world::pools::PoolRef::INVALID.index);
-    assert_eq!(*calls.borrow(), [2], "event still runs on authoritative controller");
+    let exp_ref = reference(vm, player, "ExpPool").1;
+    assert_eq!(
+        ow_world::pools::read_ref(&vm.space, &exp_ref).unwrap(),
+        ow_world::pools::PoolRef::INVALID
+    );
+    assert_eq!(*calls.borrow(), [2], "event ran on authoritative controller");
 }
 
 /// Item 5: before anything is deleted, a `ResourcePools` declared with another element kind is refused even when the
