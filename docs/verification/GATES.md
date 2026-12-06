@@ -226,6 +226,7 @@ reclassification remain pending in follow-up implementer lanes):
 `NATIVE_DOWN_TIMERS.md`, `NATIVE_RECENT_DAMAGE_AND_LINK14_BLEED.md`, and `NATIVE_ENGINE_CORE.md`. Every binary-derived
 rule is `UNVERIFIED` in the running game (no bl-sdk session). No Rust code edited; docs gates (`decisions_index`,
 `leak_gate`, `git diff --check`, LF/BOM/7-pipe/hygiene, `merge-tree`) checked on `HEAD`.
+
 **ANALYST-WORLD-LEVEL-CONTROL-AND-SPAWN-GAPS (2026-12-05, pc-hummer, docs only, on
 docs/native-world-level-control-and-spawn-gaps from main 67c36a1af):** AI-assisted (Antigravity). Decision
 `2026-12-05-109` and verification record `docs/verification/NATIVE_WORLD_LEVEL_CONTROL_AND_SPAWN_GAPS.md` audit and
