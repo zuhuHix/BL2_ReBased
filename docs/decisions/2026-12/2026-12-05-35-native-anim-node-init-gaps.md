@@ -28,13 +28,13 @@ unread behavioural edges and all 59 `Engine.AnimNode` subclasses across the nine
    `SourceAnimNode`, clears `ActiveCameraAnimInstance` to `None`, and sets `bAutoReleaseWhenFinished` to `true` on all
    `AnimNodeSequence` classes except `WillowAnimNodeSequence`). Exact when `InterpGroupInst` or its `Group` is `None`;
    refuses write-free with `LayerAbsent` ("Matinee camera-track teardown") when `InterpGroupInst.Group` is non-`None`.
-4. **`ADDITIVE_AUTO_NAME_ISSUING` and `ADDITIVE_LINKUP`:** `WillowAnimNodeSequenceAdditiveBlend::SetAnim` runs the
+4. **`ADDITIVE_AUTO_NAME_ISSUING` and `ADDITIVE_LINKUP`:** `WillowAnimNodeSequenceAdditiveBlend.SetAnim` runs the
    `"Add_None"` auto-name and `SetAddAnim` path unconditionally (even when `bIsIssuingNotifies` and
    `AnimSeqName != None`); matched additive sequences index `AnimSet.LinkupCache` via `GetMeshLinkupIndex`
    (`BoneToTrackTable`, `BoneUseAnimTranslation`, `ForceUseMeshTranslation`) using the existing `ow-assets` reference
    skeleton reader.
-5. **`set_active_child`:** `AnimNodeBlendList::SetActiveChild` (shared by all 20 `AnimNodeBlendList` subclasses,
-   including `bPlayActiveChild` -> `ReplayAnim`) and `AnimNodeSlot::SetTargetAnim` (shared by all 4 `AnimNodeSlot` /
+5. **`set_active_child`:** `AnimNodeBlendList.SetActiveChild` (shared by all 20 `AnimNodeBlendList` subclasses,
+   including `bPlayActiveChild` -> `ReplayAnim`) and `AnimNodeSlot.SetTargetAnim` (shared by all 4 `AnimNodeSlot` /
    `AnimNodeSpecialMoveBlend` subclasses, including `bCauseActorAnimEnd` -> `OnAnimEnd` on `SkelComponent.Owner`).
 6. **`ENTRY_WEIGHTS`:** `AnimNodeSpecialMoveBlend` / `WillowAnimNode_WeaponRecoil` per-entry per-bone weight builder
    over `CustomAnimDef.BlendPerBone`, `BoneBlendDef` (`FeatherBoneBlendDefinition`) or `BoneNames`, `PerBoneWeights`,

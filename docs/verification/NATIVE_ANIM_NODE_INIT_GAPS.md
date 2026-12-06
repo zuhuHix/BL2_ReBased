@@ -13,7 +13,7 @@ Analyst only: a different lane implements this contract (clean room).
   subclasses.
 
 There is no `bl-sdk` session and no recorded live evidence on these paths. Raw analysis output stays under ignored
-`local/analysis/anim_init_gaps/`. This record is written strictly in our own words: no decompiler listings, pseudo-code,
+`local/analysis/anim_init_gaps/`. This record is written strictly in our own words: no raw listings, pseudo-code,
 addresses, offsets, bit positions, storage widths, or listing structure appear here. **Every rule in this document is
 `UNVERIFIED` in the running game.**
 
@@ -52,19 +52,16 @@ addresses, offsets, bit positions, storage widths, or listing structure appear h
 
 ## 1. `ON_INIT`: `bCallScriptEventOnInit` script event (`UNVERIFIED`)
 
-In `Engine.AnimNode`'s base initialisation (implementation A, executed first by every subclass), after clearing
-`bRelevant` and `bJustBecameRelevant`, copying `NodeTickTag`, and zeroing `NodeTotalWeight`, the engine tests
-`bCallScriptEventOnInit`.
-
-- **Confirmed event name:** the engine event-name registration table confirms the event name is **`OnInit`** (zero
-  parameters), dispatched through standard script event invocation on the `AnimNode` instance itself.
-- **Cooked script census:** across all nine cooked code packages, only two classes define `OnInit`:
-  - `Engine.AnimNode.OnInit` — empty event body (returns immediately);
-  - `WillowGame.WillowAnimNodeSequence.OnInit` — invokes `Super.OnInit()`, and if `bAutoStart` is true, invokes
-    `PlayAnim(bLooping, Rate)`.
-- **Order relative to subclass steps:** `AnimNode`'s base initialisation dispatches `OnInit` before the subclass runs
-  its own post-base steps (for example, on `WillowAnimNodeSequence`, `OnInit` runs during base initialisation before
-  `AnimNodeSequence` calls `SetAnim(None)` and resets `CachedNumDesiredBones`).
+- **Inputs:** receiver `AnimNode` (`bCallScriptEventOnInit`) and its class/state `OnInit` script event definition.
+- **Observable results:**
+  - When `bCallScriptEventOnInit` is true, base `Engine.AnimNode` initialisation (implementation A) dispatches the
+    zero-argument script event **`OnInit`** on the node itself.
+  - Across all nine cooked code packages, only two classes define `OnInit`: `Engine.AnimNode.OnInit` (empty body) and
+    `WillowGame.WillowAnimNodeSequence.OnInit` (calls `Super.OnInit()`, and if `bAutoStart` is true invokes
+    `PlayAnim(bLooping, Rate)`).
+- **Side effects and observable ordering constraints:** `OnInit` executes **after** base `AnimNode` writes (`bRelevant`,
+  `bJustBecameRelevant`, `NodeTickTag`, `NodeTotalWeight`) and **before** the subclass's own post-base initialisation
+  steps (e.g., before `AnimNodeSequence` calls `SetAnim(None)` and resets `CachedNumDesiredBones`).
 - **ParityMode Off contract:** remove the `ON_INIT` refusal. During preflight (before any write), verify read-only
   `OnInit` method lookup on the node's class/state (refusing load-free if the class code is unloaded or `OnInit` is an
   unbound native). When `bCallScriptEventOnInit` is true on a node, after applying the base writes (`bRelevant`,
@@ -76,29 +73,26 @@ In `Engine.AnimNode`'s base initialisation (implementation A, executed first by 
 
 ## 2. `SEQUENCE_CHANGE`: `AnimNodeSequence` post-change cleanup (`UNVERIFIED`)
 
-During `AnimNodeSequence` initialisation (implementation D), the node saves `AnimSeqName`, invokes `SetAnim(None)`,
-clears `CachedNumDesiredBones` to zero, and restores `AnimSeqName`. When `bIsIssuingNotifies` is true and
-`AnimSeqName` is not `None`, base `SetAnim` returns immediately without modifying `AnimSeqName`, `AnimSeq`, or
-`AnimLinkupIndex`. Otherwise, base `SetAnim(None)` records the previous `AnimSeq`, sets `AnimSeqName` to `None`,
-`AnimSeq` to `None`, and `AnimLinkupIndex` to `-1`, and skips the sequence lookup because the requested name is `None`.
-
-When the previous `AnimSeq` differs from the new `AnimSeq` (which during `SetAnim(None)` occurs precisely when the
-previous `AnimSeq` was non-`None`), `SetAnim` performs two post-change steps in order:
-
-1. **Clear cached animation pose data:** empties the node's cached bone-atom arrays (`CachedBoneAtoms` and the native
-   pose-cache buffer, neither of which drives gameplay logic) and sets `CachedNumDesiredBones` to `0` (already written
-   unconditionally by `InitAnim` step 3).
-2. **Notify the old sequence's `MetaData` objects:** iterates `oldAnimSeq.MetaData` (array of `Engine.AnimMetaData`)
-   in index order. For each non-`None` entry, it calls the metadata object's sequence-end cleanup virtual, passing this
-   `AnimNodeSequence`:
-   - On `Engine.AnimMetaData`: exact no-op.
-   - On `Engine.AnimMetaData_SkelControl` and `Engine.AnimMetaData_SkelControlKeyFrame` (the only two non-base
-     `AnimMetaData` subclasses in the nine cooked packages): if the node's `SkelComponent` is non-`None`, iterates
-     `SkelControlNameList`; for each non-`None` name, looks up the skeletal control on `SkelComponent` by name
-     (matching `FindSkelControl` semantics) and removes any matching reference from the node's
-     `MetaDataSkelControlList`.
-3. **No sequence-start metadata pass:** because the new `AnimSeq` is `None`, the follow-up pass that would register
-   metadata for a newly bound sequence does not run.
+- **Inputs:** receiver `AnimNodeSequence` (`AnimSeqName`, `AnimSeq`, `AnimLinkupIndex`, `bIsIssuingNotifies`,
+  `CachedBoneAtoms`, `CachedNumDesiredBones`, `SkelComponent`, `MetaDataSkelControlList`) and `oldAnimSeq.MetaData`
+  (`Array<AnimMetaData>`).
+- **Observable results:**
+  - During `AnimNodeSequence` initialisation (implementation D), `AnimSeqName` is saved, `SetAnim(None)` runs,
+    `CachedNumDesiredBones` is cleared to `0`, and `AnimSeqName` is restored.
+  - When `bIsIssuingNotifies` is true and `AnimSeqName` is non-`None`, base `SetAnim` returns immediately leaving
+    `AnimSeqName`, `AnimSeq`, and `AnimLinkupIndex` untouched.
+  - Otherwise, `SetAnim(None)` sets `AnimSeqName = None`, `AnimSeq = None`, and `AnimLinkupIndex = -1`. When the
+    previous `AnimSeq` was non-`None`, it additionally clears cached pose arrays (`CachedBoneAtoms`,
+    `CachedNumDesiredBones = 0`) and invokes sequence-end cleanup on each non-`None` entry of `oldAnimSeq.MetaData` in
+    index order:
+    - `Engine.AnimMetaData`: exact no-op.
+    - `Engine.AnimMetaData_SkelControl` and `Engine.AnimMetaData_SkelControlKeyFrame` (the only two non-base
+      `AnimMetaData` subclasses across all nine cooked packages): when `SkelComponent` is non-`None`, looks up each
+      non-`None` name in `SkelControlNameList` on `SkelComponent` (matching `FindSkelControl` semantics) and removes any
+      matching reference from `node.MetaDataSkelControlList`.
+  - No sequence-start metadata pass runs because the new `AnimSeq` is `None`.
+- **Side effects and observable ordering constraints:** `AnimSeq` and `AnimLinkupIndex` are cleared and cached pose data
+  emptied before `oldAnimSeq.MetaData` cleanup runs in ascending array order.
 
 **ParityMode Off contract:** remove the `SEQUENCE_CHANGE` refusal. When `old_anim_seq` is non-`None` and the reset
 runs:
@@ -116,18 +110,20 @@ runs:
 
 ## 3. `CAMERA`: stopping `ActiveCameraAnimInstance` (`UNVERIFIED`)
 
-At the end of `AnimNodeSequence` initialisation (implementation D), if `ActiveCameraAnimInstance` is non-`None`, the
-node invokes its virtual camera-stop helper (`StopCameraAnim`). Two implementations exist across the `AnimNodeSequence`
-hierarchy:
-
-- **Base implementation** (used by `Engine.AnimNodeSequence`, `WillowGame.WillowAnimNodeSequenceAdditiveBlend`,
-  `Engine.AnimNodeSequenceBlendBase`, and `Engine.AnimNodeSequenceBlendByAim`): invokes immediate stop on
-  `ActiveCameraAnimInstance` (`CameraAnimInst.Stop(true)`, skipping blend-out, terminating `InterpGroupInst` when both
-  `InterpGroupInst` and `InterpGroupInst.Group` are non-`None`, setting `bFinished` to `true`, and clearing
-  `MoveTrack`, `MoveInst`, and `SourceAnimNode` to `None`), sets `ActiveCameraAnimInstance.bAutoReleaseWhenFinished` to
-  `true`, and clears `node.ActiveCameraAnimInstance` to `None`.
-- **`WillowGame.WillowAnimNodeSequence` override:** runs the exact same immediate stop on `ActiveCameraAnimInstance`
-  and clears `node.ActiveCameraAnimInstance` to `None`, but does **not** set `bAutoReleaseWhenFinished`.
+- **Inputs:** receiver `AnimNodeSequence` (or subclass) with non-`None` `ActiveCameraAnimInstance` (and its
+  `InterpGroupInst`, `InterpGroupInst.Group`, `bFinished`, `MoveTrack`, `MoveInst`, `SourceAnimNode`,
+  `bAutoReleaseWhenFinished`).
+- **Observable results by class:**
+  - **Base implementation** (`Engine.AnimNodeSequence`, `WillowGame.WillowAnimNodeSequenceAdditiveBlend`,
+    `Engine.AnimNodeSequenceBlendBase`, `Engine.AnimNodeSequenceBlendByAim`): immediately stops
+    `ActiveCameraAnimInstance` (skipping blend-out, terminating `InterpGroupInst` when both `InterpGroupInst` and
+    `InterpGroupInst.Group` are non-`None`, setting `bFinished = true`, clearing `MoveTrack`, `MoveInst`, and
+    `SourceAnimNode` to `None`), sets `ActiveCameraAnimInstance.bAutoReleaseWhenFinished = true`, and clears
+    `node.ActiveCameraAnimInstance = None`.
+  - **`WillowGame.WillowAnimNodeSequence` override:** performs the identical immediate stop and clears
+    `node.ActiveCameraAnimInstance = None`, but does **not** set `bAutoReleaseWhenFinished`.
+- **Side effects and observable ordering constraints:** runs at the end of `AnimNodeSequence` initialisation (implementation
+  D) only when `ActiveCameraAnimInstance` is non-`None`.
 
 **ParityMode Off contract:** remove the `CAMERA` refusal. When `ActiveCameraAnimInstance` is non-`None`:
 - preflight residency of `ActiveCameraAnimInstance` (and `InterpGroupInst` when non-`None`) and writeability of all
@@ -146,36 +142,42 @@ hierarchy:
 
 ### 4.1 `ADDITIVE_AUTO_NAME_ISSUING` is not a special case
 
-`WillowAnimNodeSequenceAdditiveBlend` overrides `SetAnim(InName)` by delegating to base `AnimNodeSequence::SetAnim`
-(which leaves `AnimSeqName`, `AnimSeq`, and `AnimLinkupIndex` untouched when `bIsIssuingNotifies` is true and
-`AnimSeqName` is non-`None`) and then **unconditionally** — regardless of `bIsIssuingNotifies` or `AnimSeqName` —
-building and interning `"Add_" + InName` into `AddAnimSeqName` when `bAutoGenerateAdditiveSeqName` is true (yielding
-`"Add_None"` during `InitAnim` where `InName` is `None`) and invoking `SetAddAnim(AddAnimSeqName)`.
-
-Therefore, `bAutoGenerateAdditiveSeqName` being true while `bIsIssuingNotifies` is true and `AnimSeqName` is non-`None`
-does **not** take any separate or unread branch; it simply leaves `AnimSeqName`/`AnimSeq`/`AnimLinkupIndex` untouched
-(from base `SetAnim`) and runs the normal `"Add_None"` plus `SetAddAnim` path.
+- **Inputs:** receiver `WillowAnimNodeSequenceAdditiveBlend` (`bAutoGenerateAdditiveSeqName`, `bIsIssuingNotifies`,
+  `AnimSeqName`) and requested `InName` (`None` during `InitAnim`).
+- **Observable results:** `WillowAnimNodeSequenceAdditiveBlend.SetAnim(InName)` delegates to base
+  `AnimNodeSequence.SetAnim` (leaving `AnimSeqName`, `AnimSeq`, and `AnimLinkupIndex` untouched when `bIsIssuingNotifies`
+  is true and `AnimSeqName` is non-`None`) and then **unconditionally** — regardless of `bIsIssuingNotifies` or
+  `AnimSeqName` — sets `AddAnimSeqName = "Add_" + InName` (`"Add_None"` during `InitAnim`) and invokes
+  `SetAddAnim(AddAnimSeqName)` whenever `bAutoGenerateAdditiveSeqName` is true.
+- **Side effects and observable ordering constraints:** base `SetAnim` runs before the unconditional additive auto-name
+  and `SetAddAnim` step.
 
 ### 4.2 `ADDITIVE_LINKUP`: `SetAddAnim` and `AnimSet.GetMeshLinkupIndex`
 
-`WillowAnimNodeSequenceAdditiveBlend::SetAddAnim(NewAddName)` sets `AddAnimSeqName` to `NewAddName`, clears
-`AddAnimSeq` to `None`, and resets `AddAnimLinkupIndex` to `-1`. Whenever `NewAddName`, `SkelComponent`, and
-`SkelComponent.SkeletalMesh` are all non-`None` and `SkelComponent.AnimSets` is non-empty, it searches
-`SkelComponent.AnimSets` for a sequence named `NewAddName` (respecting `bReverseAnimSeqSearchOrder`, matching
-`FindAnimSequence`) and stores any match in `AddAnimSeq`.
-
-When a matching `AnimSequence` is found, `SetAddAnim` obtains its owning `AnimSet` (its outer) and resolves a mesh
-link-up index via `AnimSet.GetMeshLinkupIndex(SkelComponent.SkeletalMesh)`:
-- The mesh key is the `SkeletalMesh`'s full path name (cached on the mesh if not yet cached).
-- A hit in `AnimSet.SkelMesh2LinkupCache` returns the cached integer index into `AnimSet.LinkupCache`.
-- A miss appends a new `AnimSetMeshLinkup` entry to `AnimSet.LinkupCache`, records `meshKey -> newIndex` in
-  `AnimSet.SkelMesh2LinkupCache`, sizes `BoneToTrackTable` to the reference skeleton's bone count (mapping each
-  reference bone `b` to its index in `AnimSet.TrackBoneNames`, or `-1` if absent), and — whenever
-  `BoneUseAnimTranslation.len()` differs from `TrackBoneNames.len()` — resizes both `BoneUseAnimTranslation` and
-  `ForceUseMeshTranslation` to `TrackBoneNames.len()`, marking each track `t` true iff `TrackBoneNames[t]` appears in
-  `UseTranslationBoneNames` or `ForceMeshTranslationBoneNames`, respectively.
-- `SetAddAnim` writes the returned index into `AddAnimLinkupIndex` (and in profiling builds where the global
-  animation-usage tracking flag is enabled, also sets `AddAnimSeq.bHasBeenUsed` to `true`).
+- **Inputs:** receiver `WillowAnimNodeSequenceAdditiveBlend`, `NewAddName`, `SkelComponent` (`SkeletalMesh`, `AnimSets`,
+  `bReverseAnimSeqSearchOrder`), and the owning `AnimSet` (`LinkupCache`, `SkelMesh2LinkupCache`, `TrackBoneNames`,
+  `UseTranslationBoneNames`, `ForceMeshTranslationBoneNames`).
+- **Observable results:**
+  - `WillowAnimNodeSequenceAdditiveBlend.SetAddAnim(NewAddName)` sets `AddAnimSeqName = NewAddName`, `AddAnimSeq = None`,
+    and `AddAnimLinkupIndex = -1`.
+  - When `NewAddName`, `SkelComponent`, and `SkelComponent.SkeletalMesh` are all non-`None` and `SkelComponent.AnimSets`
+    is non-empty, searches `AnimSets` for `NewAddName` (respecting `bReverseAnimSeqSearchOrder`, matching
+    `FindAnimSequence`) and stores any matched `AnimSequence` in `AddAnimSeq`.
+  - On a match, resolves `AddAnimLinkupIndex` via `AnimSet.GetMeshLinkupIndex(SkelComponent.SkeletalMesh)` on the
+    sequence's owning `AnimSet`:
+    - Keys `AnimSet.SkelMesh2LinkupCache` by `SkeletalMesh`'s full path name (cached on the mesh), returning the cached
+      index into `AnimSet.LinkupCache` on hit.
+    - On miss, appends a new `AnimSetMeshLinkup` entry to `AnimSet.LinkupCache`, records `meshKey -> newIndex` in
+      `AnimSet.SkelMesh2LinkupCache`, sizes `BoneToTrackTable` to the reference skeleton's bone count (mapping each
+      reference bone `b` to its index in `AnimSet.TrackBoneNames`, or `-1` if absent), and — whenever
+      `BoneUseAnimTranslation.len() != TrackBoneNames.len()` — resizes both `BoneUseAnimTranslation` and
+      `ForceUseMeshTranslation` to `TrackBoneNames.len()`, marking each track `t` true iff `TrackBoneNames[t]` appears
+      in `UseTranslationBoneNames` or `ForceMeshTranslationBoneNames`, respectively.
+  - Stores the returned index into `AddAnimLinkupIndex` (in profiling builds with global animation-usage tracking
+    enabled, also sets `AddAnimSeq.bHasBeenUsed = true`; unchanged in normal gameplay).
+- **Side effects and observable ordering constraints:** `AddAnimSeqName`/`AddAnimSeq`/`AddAnimLinkupIndex` reset before
+  sequence lookup, and `AnimSet.LinkupCache` / `SkelMesh2LinkupCache` are updated on cache miss before
+  `AddAnimLinkupIndex` is written.
 
 **ParityMode Off contract:**
 - Remove `ADDITIVE_AUTO_NAME_ISSUING`: run the `"Add_None"` auto-name and `SetAddAnim` path unconditionally after base
@@ -193,59 +195,68 @@ link-up index via `AnimSet.GetMeshLinkupIndex(SkelComponent.SkeletalMesh)`:
 ## 5. `set_active_child`: `AnimNodeBlendList` and `AnimNodeSlot` / `AnimNodeSpecialMoveBlend` (`UNVERIFIED`)
 
 Interface-table inspection across all 59 `AnimNode` subclasses confirmed:
-- All 20 `Engine.AnimNodeBlendList` subclasses inherit the exact same `AnimNodeBlendList::SetActiveChild`
+- All 20 `Engine.AnimNodeBlendList` subclasses inherit the exact same `AnimNodeBlendList.SetActiveChild`
   implementation.
 - All 4 `Engine.AnimNodeSlot` / `GearboxFramework.AnimNodeSpecialMoveBlend` subclasses inherit the exact same
-  `AnimNodeSlot::SetTargetAnim` implementation.
+  `AnimNodeSlot.SetTargetAnim` implementation.
 
-### 5.1 `AnimNodeBlendList::SetActiveChild(ChildIndex, BlendTime)`
+### 5.1 `AnimNodeBlendList.SetActiveChild(ChildIndex, BlendTime)`
 
 Called during `AnimNodeBlendList` initialisation (implementation C) with `(ActiveChildIndex, 0.0)` when the sum of
 non-additive child weights is at most `1e-5`, and also called by `WillowAnimNodeBlendByAimState`,
 `WillowAnimNodeBlendSwitch`, and `AnimNodeRandom` (potentially with non-zero `BlendTime`):
 
-- **Index clamping:** an out-of-range `ChildIndex` (negative or at least `Children.len()`) resets to `0`.
-- **Effective blend time (`eff`):** when `BlendTime <= 0.0`, `eff` equals `BlendTime` (`0.0` during `InitAnim`). When
-  `BlendTime > 0.0`, `ActiveChildIndex` is clamped into `[0, Children.len() - 1]` (or `0` when empty); `eff` collapses
-  to `0.0` whenever either `bForceChildFullWeightWhenBecomingRelevant` and `bJustBecameRelevant` are both true, or
-  `bSkipBlendWhenNotRendered` is true with a non-`None` `SkelComponent` whose `bRecentlyRendered` is false
-  (`UNVERIFIED (fitted)`) while `GIsEditor` is false. Otherwise, `eff = (1.0 - w) * BlendTime`, where `w` is
-  `Children[clamped_ActiveChildIndex].Weight` when `Children[clamped_ActiveChildIndex].Anim` equals
-  `Children[ChildIndex].Anim` and `Children[ChildIndex].Weight` otherwise.
-- **Weight and state updates:** for every child index `i` in `0..Children.len()`, `TargetWeight[i]` becomes `1.0` for
-  `i == ChildIndex` and `0.0` otherwise, and when `eff == 0.0` each `Children[i].Weight` snaps to the same `1.0` /
-  `0.0` pattern. `BlendTimeToGo` is set to `eff` and `ActiveChildIndex` to `ChildIndex`.
-- **Optional replay:** when `bPlayActiveChild` is true and `Children[ChildIndex].Anim` is a non-`None`
-  `Engine.AnimNodeSequence` (or subclass), `ReplayAnim()` runs on that child (delegating to `PlayAnim(bLooping, Rate,
-  0.0)` with the sequence's current `bLooping` and `Rate`).
+- **Inputs:** receiver `AnimNodeBlendList` (`Children`, `TargetWeight`, `ActiveChildIndex`, `BlendTimeToGo`,
+  `bForceChildFullWeightWhenBecomingRelevant`, `bJustBecameRelevant`, `bSkipBlendWhenNotRendered`, `bPlayActiveChild`,
+  `SkelComponent`), `ChildIndex`, and `BlendTime`.
+- **Observable results:**
+  - **Index clamping:** an out-of-range `ChildIndex` (negative or `>= Children.len()`) resets to `0`.
+  - **Effective blend time (`eff`):** equals `BlendTime` when `BlendTime <= 0.0` (`0.0` during `InitAnim`). When
+    `BlendTime > 0.0`, clamps `ActiveChildIndex` into `[0, Children.len() - 1]` (or `0` when empty); collapses `eff` to
+    `0.0` whenever either (`bForceChildFullWeightWhenBecomingRelevant` and `bJustBecameRelevant` are both true) or
+    (`bSkipBlendWhenNotRendered` is true with non-`None` `SkelComponent` whose `bRecentlyRendered` is false
+    (`UNVERIFIED (fitted)`) in non-editor game mode). Otherwise `eff = (1.0 - w) * BlendTime`, where `w` is
+    `Children[clamped_ActiveChildIndex].Weight` if `Children[clamped_ActiveChildIndex].Anim == Children[ChildIndex].Anim`
+    else `Children[ChildIndex].Weight`.
+  - **Weight and state updates:** sets `TargetWeight[i] = 1.0` for `i == ChildIndex` and `0.0` otherwise (snapping
+    `Children[i].Weight` to the same pattern when `eff == 0.0`), sets `BlendTimeToGo = eff`, and sets
+    `ActiveChildIndex = ChildIndex`.
+  - **Optional replay:** when `bPlayActiveChild` is true and `Children[ChildIndex].Anim` is a non-`None`
+    `Engine.AnimNodeSequence` (or subclass), invokes `ReplayAnim()` on that child (`PlayAnim(bLooping, Rate, 0.0)` with
+    its current `bLooping` and `Rate`).
+- **Side effects and observable ordering constraints:** `TargetWeight`, `Children[*].Weight`, `BlendTimeToGo`, and
+  `ActiveChildIndex` are updated before optional `ReplayAnim()` executes.
 
-### 5.2 `AnimNodeSlot::SetTargetAnim(ChildIndex, BlendTime)`
+### 5.2 `AnimNodeSlot.SetTargetAnim(ChildIndex, BlendTime)`
 
 Called during `AnimNodeSlot` / `AnimNodeSpecialMoveBlend` initialisation when the sum of non-additive child weights is
 at most `1e-5`, passing `(TargetChildIndex, 0.0)`:
 
-- **Index clamping:** an out-of-range `ChildIndex` (negative or at least `Children.len()`) resets to `0`.
-- **Effective blend time (`eff`):** collapses to `0.0` when `bSkipBlendWhenNotRendered` is true with
-  `SkelComponent.bRecentlyRendered` false (`UNVERIFIED (fitted)`) while `GIsEditor` is false; otherwise
-  `eff = scale * BlendTime` (clamped to `0.0` whenever `eff < 1e-5`), where `scale` is
-  `1.0 - Children[ChildIndex].Weight` if `TargetChildIndex` is `-1` or at least `Children.len()`, else
-  `max(1.0 - Children[ChildIndex].Weight, Children[TargetChildIndex].Weight)`. During `InitAnim` (`BlendTime == 0.0`),
-  `eff` is always `0.0`.
-- **Weight updates and ended-sequence cleanup:** for each child index `i`:
-  - The target slot (`i == ChildIndex`) receives `TargetWeight[i] = 1.0`, and when `eff == 0.0` or its weight already
-    matches `TargetWeight[i]`, sets `Children[i].Weight` to `1.0` (and when `ChildIndex == 0`, clears
-    `bIsPlayingCustomAnim` to `false` and removes the slot from the component's native active-slot tracking array).
-  - Each non-target slot (`i != ChildIndex`) receives `TargetWeight[i] = 0.0`; when `eff == 0.0` or its weight already
-    matches `TargetWeight[i]`, and either `Children[i].Weight > 1e-5` or `i == TargetChildIndex`, its weight is cleared
-    to `0.0`. If that child is an `Engine.AnimNodeSequence` (or subclass), it is removed from the component's native
-    active-custom-sequence tracking array; when `child.bCauseActorAnimEnd` is true, `child.bCauseActorAnimEnd` is
-    cleared to `false` and the script event **`OnAnimEnd(child, 0.0, 0.0)`** (confirmed from the engine event-name
-    registration table) is dispatched on `SkelComponent.Owner`; and for non-zero indices referencing a pooled dynamic
-    node (absent on statically constructed trees), the node is detached (`Anim = None`, `bIsAdditive = false`,
-    `bMirrorSkeleton = false`) and returned to the dynamic pool.
-- **Source rebalance and state commit:** `Children[0].Weight` is recomputed as
-  `1.0 - clamp(sum_{j >= 1, non-additive} Children[j].Weight, 0.0, 1.0)`, `TargetChildIndex` is set to `ChildIndex`,
-  and `BlendTimeToGo` is set to `eff`.
+- **Inputs:** receiver `AnimNodeSlot` (`Children`, `TargetWeight`, `TargetChildIndex`, `BlendTimeToGo`,
+  `bIsPlayingCustomAnim`, `bSkipBlendWhenNotRendered`, `SkelComponent`), `ChildIndex`, and `BlendTime`.
+- **Observable results:**
+  - **Index clamping:** an out-of-range `ChildIndex` (negative or `>= Children.len()`) resets to `0`.
+  - **Effective blend time (`eff`):** collapses to `0.0` when `bSkipBlendWhenNotRendered` is true with
+    `SkelComponent.bRecentlyRendered` false (`UNVERIFIED (fitted)`) in non-editor game mode; otherwise
+    `eff = scale * BlendTime` (clamped to `0.0` whenever `eff < 1e-5`), where `scale` is
+    `1.0 - Children[ChildIndex].Weight` if `TargetChildIndex` is `-1` or `>= Children.len()`, else
+    `max(1.0 - Children[ChildIndex].Weight, Children[TargetChildIndex].Weight)`. During `InitAnim` (`BlendTime == 0.0`),
+    `eff` is always `0.0`.
+  - **Target slot (`i == ChildIndex`):** sets `TargetWeight[i] = 1.0`; when `eff == 0.0` or `Children[i].Weight` already
+    equals `1.0`, sets `Children[i].Weight = 1.0` (and when `ChildIndex == 0`, clears `bIsPlayingCustomAnim = false` and
+    removes the slot from the component's active-slot tracking array).
+  - **Non-target slots (`i != ChildIndex`):** sets `TargetWeight[i] = 0.0`; when (`eff == 0.0` or weight already equals
+    `0.0`) and (`Children[i].Weight > 1e-5` or `i == TargetChildIndex`), clears `Children[i].Weight = 0.0`; if that child
+    is an `Engine.AnimNodeSequence` (or subclass), removes it from the component's active-custom-sequence tracking array,
+    clears `child.bCauseActorAnimEnd = false` and dispatches script event **`OnAnimEnd(child, 0.0, 0.0)`** on
+    `SkelComponent.Owner` when `child.bCauseActorAnimEnd` was true, and for non-zero indices referencing a pooled dynamic
+    node (absent on statically constructed trees) detaches it (`Anim = None`, `bIsAdditive = false`,
+    `bMirrorSkeleton = false`) back to the pool.
+  - **Source rebalance and commit:** recomputes
+    `Children[0].Weight = 1.0 - clamp(sum_{j >= 1, non-additive} Children[j].Weight, 0.0, 1.0)`, sets
+    `TargetChildIndex = ChildIndex`, and sets `BlendTimeToGo = eff`.
+- **Side effects and observable ordering constraints:** `bCauseActorAnimEnd` is cleared before `OnAnimEnd(child, 0.0, 0.0)`
+  fires; source weight rebalance and `TargetChildIndex`/`BlendTimeToGo` commit run after iterating all child slots.
 
 **ParityMode Off contract:** remove both `set_active_child` refusals in `anim_node_init.rs` and apply sections 5.1 and
 5.2 directly. Preflight child/owner residency and method lookup for `bPlayActiveChild` (`ReplayAnim`) and
@@ -257,24 +268,27 @@ inside those nested callbacks `after_partial_writes`.
 
 ## 6. `ENTRY_WEIGHTS`: `AnimNodeSpecialMoveBlend` per-bone entry weight build (`UNVERIFIED`)
 
-Shared by both `GearboxFramework.AnimNodeSpecialMoveBlend` and `WillowGame.WillowAnimNode_WeaponRecoil`. During
-initialisation (implementation H step 8), for every child index `i >= 1` whose `AnimParameters[i].CustomAnimDef` is
-non-`None`, the per-entry per-bone weight builder runs whenever `SkelComponent`, `SkelComponent.SkeletalMesh`, and
-index `i` within `AnimParameters` are all valid (otherwise it returns without writing):
+Shared by both `GearboxFramework.AnimNodeSpecialMoveBlend` and `WillowGame.WillowAnimNode_WeaponRecoil`:
 
-- **Per-bone disabled:** when `CustomAnimDef` is `None` or `CustomAnimDef.BlendPerBone` is false, the builder empties
-  `AnimParameters[i].PerBoneWeights` and `AnimParameters[i].TransformReqBone` and returns.
-- **Per-bone enabled (mesh reference skeleton bone count `n`):** empties `PerBoneWeights` and `TransformReqBone`,
-  resizes `PerBoneWeights` to `n` zeroes, and builds a target-weight map over reference-skeleton bone indices — using
-  `CustomAnimDef.BoneBlendDef.BoneBlends` (`StartBoneName` with `clamp(BlendWeight, 0.0, 1.0)`) when
-  `CustomAnimDef.BoneBlendDef` (`GearboxFramework.FeatherBoneBlendDefinition`) is non-`None`, or
-  `CustomAnimDef.BoneNames` with weight `1.0` when `BoneBlendDef` is `None`. Walking reference bones `b` in ascending
-  order `0..n`, each bone matching a target entry receives that entry's target weight (first match wins), while any
-  unmatched non-root bone (`b > 0`) inherits `PerBoneWeights[parent(b)]` (root bone `0` stays `0.0` when unmatched).
-  When `bForceLocalSpaceBlend` is false, each bone `b` whose weight differs from `PerBoneWeights[parent(b)]` or whose
-  weight is strictly positive while `PerBoneWeights[parent(b)] <= 0.99999` is appended (as a byte) to
-  `TransformReqBone`, followed by the standard `EnsureParentsPresent` pass (`NATIVE_PER_BONE_WEIGHTS.md` section 4)
-  inserting any missing ancestor bones before their children.
+- **Inputs:** receiver `AnimNodeSpecialMoveBlend`, child index `i >= 1` within `AnimParameters` with non-`None`
+  `AnimParameters[i].CustomAnimDef` (`BlendPerBone`, `BoneBlendDef`, `BoneNames`), `bForceLocalSpaceBlend`, and
+  `SkelComponent.SkeletalMesh` reference skeleton (bone count `n`).
+- **Observable results:**
+  - **Invalid guard:** if `SkelComponent`, `SkelComponent.SkeletalMesh`, or index `i` within `AnimParameters` is
+    missing/out of range, returns with zero writes.
+  - **Per-bone disabled (`CustomAnimDef == None` or `CustomAnimDef.BlendPerBone == false`):** empties
+    `AnimParameters[i].PerBoneWeights` and `AnimParameters[i].TransformReqBone`.
+  - **Per-bone enabled:** empties `PerBoneWeights` and `TransformReqBone`, sizes `PerBoneWeights` to `n` zeroes, builds
+    a target-weight map over reference-skeleton bone indices from `CustomAnimDef.BoneBlendDef.BoneBlends` (`StartBoneName`
+    with `clamp(BlendWeight, 0.0, 1.0)`) when `BoneBlendDef` (`GearboxFramework.FeatherBoneBlendDefinition`) is
+    non-`None`, or from `CustomAnimDef.BoneNames` with weight `1.0` otherwise. Across reference bones `b` in ascending
+    order `0..n`, matched bones take their target weight (first match wins) and unmatched non-root bones (`b > 0`)
+    inherit `PerBoneWeights[parent(b)]` (root `0` stays `0.0`). When `bForceLocalSpaceBlend` is false, appends each bone
+    `b` (as a byte) whose weight differs from `PerBoneWeights[parent(b)]` or whose weight is strictly positive while
+    `PerBoneWeights[parent(b)] <= 0.99999` to `TransformReqBone`, then runs `EnsureParentsPresent`
+    (`NATIVE_PER_BONE_WEIGHTS.md` section 4) to insert missing ancestors before their children.
+- **Side effects and observable ordering constraints:** runs during implementation H for every `i >= 1` with non-`None`
+  `CustomAnimDef`; ascending bone order guarantees each child reads its parent's already-propagated weight.
 
 **ParityMode Off contract:** remove the `ENTRY_WEIGHTS` refusal and implement this rule using the existing `ow-assets`
 reference skeleton reader and `EnsureParentsPresent` helper already used by `AnimNodeBlendPerBone` and
