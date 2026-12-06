@@ -110,6 +110,39 @@ pub(crate) fn write_alias(vm: &mut Vm, alias: &Alias, value: Value) -> Result<()
     store(vm, &alias.0, value)
 }
 
+/// Base storage and step path of `p`, or `None` for a temporary (`Place::Temp`, whose writes are dropped).
+fn alias_parts(p: &Place) -> Option<(&Place, &[Step])> {
+    match p {
+        Place::Temp(_) => None,
+        Place::In(base, path) => {
+            if matches!(base.as_ref(), Place::Temp(_)) {
+                None
+            } else {
+                Some((base.as_ref(), path.as_slice()))
+            }
+        }
+        other => Some((other, &[])),
+    }
+}
+
+/// Whether `a` and `b` alias strictly nested locations within the same storage (one is a strict ancestor of the
+/// other, such as a local array/struct and one of its elements/fields). Equal locations (such as both aliasing the
+/// same scalar float) and disjoint locations return `false`.
+pub(crate) fn aliases_strictly_overlap(a: &Alias, b: &Alias) -> bool {
+    let (Some((base_a, path_a)), Some((base_b, path_b))) = (alias_parts(&a.0), alias_parts(&b.0))
+    else {
+        return false;
+    };
+    if base_a != base_b || path_a.len() == path_b.len() {
+        return false;
+    }
+    if path_a.len() < path_b.len() {
+        path_b.starts_with(path_a)
+    } else {
+        path_a.starts_with(path_b)
+    }
+}
+
 /// Whether [`write_alias`] of `value` would be accepted, writing nothing (`NativeCall::check_out`, lane
 /// IMPL-ACTOR-TRACE): the frame a slot names is still live and the slot exists; a property write passes the heap's
 /// own checks ([`ow_object::heap::Heap::check_write_in`]) on the value as [`store`] would fit it.
@@ -149,26 +182,42 @@ pub(crate) fn alias_value<'a>(vm: &'a Vm, alias: &'a Alias) -> Result<&'a Value,
     place_ref(vm, &alias.0)
 }
 
-/// The declared `array_dim` of the property or struct field an `out` argument aliases (review r1 of #834):
+/// The declared `PropertyDecl` of frame slot `(at, slot)`, if the frame is still live and `slot` belongs to a
+/// declared local or parameter. Read only.
+fn slot_decl(vm: &Vm, at: FrameRef, slot: usize) -> Option<&ow_object::layout::PropertyDecl> {
+    let code = frame_store(vm, at).ok()?.code.as_ref()?;
+    let idx = code.locals.partition_point(|l| l.slot <= slot).checked_sub(1)?;
+    let local = &code.locals[idx];
+    let width = usize::try_from(local.decl.array_dim.max(1)).unwrap_or(1);
+    (slot < local.slot.saturating_add(width)).then_some(&local.decl)
+}
+
+/// The declared `array_dim` of the property, local variable, or struct field an `out` argument aliases (review r1 of
+/// #834; Sol r3 of #921):
 /// - `Place::Prop(_, at)`: `classes.decl(at.prop).array_dim`.
-/// - `Place::In(base, path)`: for a `Place::Prop(_, at)` base, walks declared `PropKind`s along `path` (`Step::Field(e)`
-///   reads `entry_field(e).1.array_dim`, `Step::Element(_)` resets `array_dim` to `1`); for any other base (e.g. a
-///   local struct `LocalHolder.Trackers[0]`), when `path` ends in `Step::Field(e)` inside a `Value::Struct(st)`, reads
+/// - `Place::Slot(at, slot)`: the owning frame local's `decl.array_dim` (so an element of a fixed-array local
+///   `LocalArr[0]` reports `array_dim > 1`, just like an instance fixed-array property).
+/// - `Place::In(base, path)`: for a `Place::Prop` or `Place::Slot` base, walks declared `PropKind`s along `path`
+///   (`Step::Field(e)` reads `entry_field(e).1.array_dim`, `Step::Element(_)` resets `array_dim` to `1`); for any
+///   other base, when `path` ends in `Step::Field(e)` inside a `Value::Struct(st)`, reads
 ///   `struct_layout(st.ty).entry_field(e).1.array_dim`.
 /// Returns `None` for temporaries or undeclared storage. Read only.
 pub(crate) fn alias_array_dim(vm: &Vm, alias: &Alias) -> Option<i32> {
     let classes = &vm.space.classes;
+    let base_decl = |place: &Place| -> Option<&ow_object::layout::PropertyDecl> {
+        match place {
+            Place::Prop(_, at) => classes.decl(at.prop),
+            Place::Slot(at, slot) => slot_decl(vm, *at, *slot),
+            _ => None,
+        }
+    };
     match &alias.0 {
-        Place::Prop(_, at) => classes.decl(at.prop).map(|d| d.array_dim),
+        Place::Prop(_, _) | Place::Slot(_, _) => base_decl(&alias.0).map(|d| d.array_dim),
         Place::In(base, path) => {
             if path.is_empty() {
-                return match base.as_ref() {
-                    Place::Prop(_, at) => classes.decl(at.prop).map(|d| d.array_dim),
-                    _ => None,
-                };
+                return base_decl(base).map(|d| d.array_dim);
             }
-            if let Place::Prop(_, at) = base.as_ref() {
-                let d = classes.decl(at.prop)?;
+            if let Some(d) = base_decl(base) {
                 let mut kind = d.kind.clone();
                 let mut dim = d.array_dim;
                 for &s in path {
@@ -262,8 +311,28 @@ pub(crate) fn run_frame(
         index: vm.code.frames.len(),
         serial: store.serial,
     };
+    struct FrameGuard<'a> {
+        vm: &'a mut Vm,
+        slot_count: usize,
+        stack_pushed: bool,
+    }
+    impl Drop for FrameGuard<'_> {
+        fn drop(&mut self) {
+            if self.stack_pushed {
+                self.vm.code.stack.pop();
+            }
+            self.vm.code.frames.pop();
+            self.vm.code.live_slots -= self.slot_count;
+        }
+    }
+
     vm.code.live_slots += code.slot_count;
     vm.code.frames.push(store);
+    let mut guard = FrameGuard {
+        vm,
+        slot_count: code.slot_count,
+        stack_pushed: false,
+    };
     let mut frame = Frame {
         code: code.clone(),
         this,
@@ -274,20 +343,21 @@ pub(crate) fn run_frame(
         result: Value::None,
         returned: false,
     };
-    vm.code.stack.push(f);
-    let ran = run(vm, &mut frame, &script);
-    vm.code.stack.pop();
+    guard.vm.code.stack.push(f);
+    guard.stack_pushed = true;
+    let ran = run(guard.vm, &mut frame, &script);
+    guard.vm.code.stack.pop();
+    guard.stack_pushed = false;
     let outs = ran.and_then(|()| {
         args.iter()
             .enumerate()
             .map(|(position, a)| match code.params.get(position) {
-                Some(&entry) if a.out && a.supplied => read_parameter(vm, &frame, entry),
+                Some(&entry) if a.out && a.supplied => read_parameter(guard.vm, &frame, entry),
                 _ => Ok(a.value.clone()),
             })
             .collect::<Result<Vec<_>, _>>()
     });
-    vm.code.frames.pop();
-    vm.code.live_slots -= code.slot_count;
+    drop(guard);
     Ok(CallResult {
         ret: frame.result,
         outs: outs?,
@@ -407,7 +477,7 @@ fn read_parameter(vm: &Vm, frame: &Frame, entry: usize) -> Result<Value, VmError
 
 /// A frame's storage, its size checked against the bounds before anything is allocated and reserved fallibly; each
 /// slot starts at its declaration's zero value (C++ `zeroValue`).
-fn new_frame_store(vm: &Vm, code: &FuncCode) -> Result<FrameStore, VmError> {
+fn new_frame_store(vm: &Vm, code: &Rc<FuncCode>) -> Result<FrameStore, VmError> {
     let path = &code.path;
     let needed = code.slot_count;
     frame_bounds(vm, code)?;
@@ -429,6 +499,7 @@ fn new_frame_store(vm: &Vm, code: &FuncCode) -> Result<FrameStore, VmError> {
         }
     }
     Ok(FrameStore {
+        code: Some(Rc::clone(code)),
         slots,
         ..FrameStore::default()
     })
@@ -641,8 +712,16 @@ pub(crate) fn target(f: &Frame, script: &Code, offset: u16) -> Result<usize, VmE
 
 // ------------------------------------------------------------------------------------------------ places
 
+/// RAII drop guard for one level of expression nesting (`vm.code.nesting`), unwinding on panic as well as return.
+pub(crate) struct NestingGuard<'a>(pub(crate) &'a mut Vm);
+impl Drop for NestingGuard<'_> {
+    fn drop(&mut self) {
+        self.0.code.nesting -= 1;
+    }
+}
+
 /// One more level of expression nesting (across all frames), refused past [`MAX_NESTING`].
-pub(crate) fn enter(vm: &mut Vm, f: &Frame) -> Result<(), VmError> {
+pub(crate) fn enter<'a>(vm: &'a mut Vm, f: &Frame) -> Result<NestingGuard<'a>, VmError> {
     if vm.code.nesting >= MAX_NESTING {
         return Err(script_error(
             f.path(),
@@ -654,15 +733,13 @@ pub(crate) fn enter(vm: &mut Vm, f: &Frame) -> Result<(), VmError> {
         ));
     }
     vm.code.nesting += 1;
-    Ok(())
+    Ok(NestingGuard(vm))
 }
 
 /// `lval`: the place `e` names, running against `ctx`.
 pub(crate) fn lval(vm: &mut Vm, f: &mut Frame, e: &Expr, ctx: Ctx) -> Result<Place, VmError> {
-    enter(vm, f)?;
-    let place = lval_inner(vm, f, e, ctx);
-    vm.code.nesting -= 1;
-    place
+    let guard = enter(vm, f)?;
+    lval_inner(guard.0, f, e, ctx)
 }
 
 fn lval_inner(vm: &mut Vm, f: &mut Frame, e: &Expr, ctx: Ctx) -> Result<Place, VmError> {
@@ -946,10 +1023,8 @@ pub(crate) fn fit_for_heap(vm: &Vm, kind: &PropKind, value: Value) -> Value {
 
 /// `eval`: the value of `e`, running against `ctx`.
 pub(crate) fn eval(vm: &mut Vm, f: &mut Frame, e: &Expr, ctx: Ctx) -> Result<Value, VmError> {
-    enter(vm, f)?;
-    let value = eval_inner(vm, f, e, ctx);
-    vm.code.nesting -= 1;
-    value
+    let guard = enter(vm, f)?;
+    eval_inner(guard.0, f, e, ctx)
 }
 
 /// The dispatch of `eval`. Each arm only calls the function that does the work, so this frame, which every level of

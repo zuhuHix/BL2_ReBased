@@ -1316,6 +1316,91 @@ fn pop_state_native(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
 // IsInState, Enable, Disable, probes
 // ---------------------------------------------------------------------------------------------------------------
 
+/// Strictly load-free, write-free `IsInState(test_name)` query over the object's active state and its parent chain:
+/// - `Ok(Some(true))`: `o` is in `test_name` or a state derived from `test_name` (any case).
+/// - `Ok(Some(false))`: `o` has no active state, or its active state chain is completely resolved and does not
+///   include `test_name` (or the world has no package state metadata and the direct state name does not match).
+/// - `Ok(None)`: `o` has a non-matching state name in a package-backed world whose state export or parent chain is
+///   not yet loaded into the VM's state machine (caller should refuse write-free with `NotRead` rather than guess).
+pub fn is_in_state_load_free(vm: &Vm, o: ObjRef, test_name: &str) -> Result<Option<bool>, VmError> {
+    let entry = vm.space.heap.get(o)?;
+    let class = entry.class;
+    let Some(state_name) = entry.state else {
+        return Ok(Some(false));
+    };
+    if state_name == NameId::NONE {
+        return Ok(Some(false));
+    }
+    let Some(state_text) = vm.space.names.get(state_name) else {
+        return Err(internal(format!("unknown state NameId {state_name:?}")));
+    };
+    if state_text.eq_ignore_ascii_case(test_name) {
+        return Ok(Some(true));
+    }
+
+    let walk_cached = |m: &StateMachine, start: StateKey| -> Option<bool> {
+        let mut seen = Vec::new();
+        let mut cursor = Some(start);
+        while let Some(k) = cursor {
+            if seen.contains(&k) || seen.len() >= MAX_STATE_DEPTH as usize {
+                return Some(false);
+            }
+            seen.push(k);
+            let s = m.states.get(&k)?;
+            if vm
+                .space
+                .names
+                .get(s.name)
+                .is_some_and(|n| n.eq_ignore_ascii_case(test_name))
+            {
+                return Some(true);
+            }
+            cursor = s.parent;
+        }
+        Some(false)
+    };
+
+    let m_service = vm.service::<StateMachine>();
+    if let Some(ref svc) = m_service {
+        let m = svc
+            .try_borrow()
+            .map_err(|_| VmError::ServiceBorrowed("ow_vm::states::StateMachine"))?;
+        if let Some(fr) = m.frames.get(&o)
+            && let Some(node) = fr.node
+            && m.states.get(&node).is_some_and(|s| s.name == state_name)
+        {
+            return Ok(walk_cached(&m, node));
+        }
+    }
+
+    if vm.defs.code().classes().next().is_none() {
+        return Ok(Some(false));
+    }
+
+    let lower = state_text.to_ascii_lowercase();
+    for c in chain(vm, class) {
+        let Some(ckey) = vm.defs.code().key_of(c) else {
+            continue;
+        };
+        let info = vm.defs.code().class(ckey);
+        if let Some(s) = info.states().get(&lower) {
+            let key = StateKey {
+                package: info.package,
+                export: s.export,
+            };
+            if let Some(ref svc) = m_service {
+                let m = svc
+                    .try_borrow()
+                    .map_err(|_| VmError::ServiceBorrowed("ow_vm::states::StateMachine"))?;
+                return Ok(walk_cached(&m, key));
+            }
+            return Ok(None);
+        }
+    }
+
+    Ok(Some(false))
+}
+
 /// `Object.IsInState(TestState, bTestStateStack)` outside Reference: the active state or one of its parents, or
 /// with `bTestStateStack` a pushed state. The frame is made first, as the other state natives do.
 pub(crate) fn is_in_state_native(c: &mut NativeCall<'_>) -> Result<Value, VmError> {

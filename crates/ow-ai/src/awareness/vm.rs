@@ -34,8 +34,9 @@ use std::rc::Rc;
 
 use ow_combat::hit::access::{field, get, is_a, number, object, set, set_field, truth};
 use ow_core::units::Rotator;
-use ow_core::{DetMap, NotYet};
-use ow_object::ids::ObjRef;
+use ow_core::{DetMap, NotYet, ParityMode};
+use ow_object::ids::{ObjRef, PropAddr};
+use ow_object::layout::PropKind;
 use ow_object::value::Value;
 use ow_vm::api::{NativeCall, NativeFn, NativePack, Vm};
 use ow_vm::error::VmError;
@@ -200,7 +201,29 @@ pub fn settings(vm: &mut Vm, mind: ObjRef, globals: ObjRef) -> Result<Settings, 
         )
         .into()
     };
-    let aidef = object(vm, component, "AIDef")?.ok_or_else(unbound)?;
+    let aidef = match object(vm, component, "AIDef")? {
+        Some(d) => d,
+        None if vm.parity == ParityMode::Off => {
+            // Pre-InitAI Off fallback (NATIVE_AI_CLEAR_STATE.md §1.6; UNVERIFIED): spawn leaves
+            // `AIComponent.AIDef == None` so shared cooked `NodeList[*].Action` templates are never bound onto
+            // `AIComponent.AIDef`; read immutable search/engagement fields from the resident `AIClass.AIDef` template
+            // without mutating `AIComponent.AIDef` or triggering lazy loads.
+            let ai_class = match opt_object_no_load(vm, mind, "AIClass")? {
+                Some(c) => Some(c),
+                None => opt_object_no_load(vm, pawn, "AIClass")?,
+            };
+            let Some(ai_class) = ai_class.filter(|&c| is_resident_no_load(vm, c)) else {
+                return Err(unbound());
+            };
+            let Some(template) =
+                opt_object_no_load(vm, ai_class, "AIDef")?.filter(|&d| is_resident_no_load(vm, d))
+            else {
+                return Err(unbound());
+            };
+            template
+        }
+        None => return Err(unbound()),
+    };
     let targeting = object(vm, component, "TargetingDef")?.ok_or_else(unbound)?;
     let search_radius = if flag(vm, targeting, "bOverrideSearchRadius")? {
         float(vm, targeting, "SearchRadius")?
@@ -342,10 +365,10 @@ pub fn state(vm: &Vm, mind: ObjRef) -> Option<Component> {
     vm.service::<Minds>()?.try_borrow().ok()?.minds.get(&mind).cloned()
 }
 
-/// Takes `mind`'s state out of the service (made from its settings on first use), with the fields script can change
-/// read back from the VM (module documentation, "Writes after a tick"). Everything that can fail is read first: a
-/// failed read (a `NotYet` settings read, say) leaves the held state where it is.
-fn take(vm: &mut Vm, mind: ObjRef, globals: ObjRef) -> Result<Component, VmError> {
+/// Builds a working copy of `mind`'s state (made from its settings on first use, or cloned from the service when
+/// already held), with script-mutable fields read back from the VM. Never removes or mutates the cached entry in
+/// `Minds`, so a refused `ParityMode::Off` call leaves cached awareness completely untouched.
+fn take_working_copy(vm: &mut Vm, mind: ObjRef, globals: ObjRef) -> Result<Component, VmError> {
     let settings = settings(vm, mind, globals)?;
     let pawn = object(vm, mind, "Pawn")?.ok_or_else(|| missing(vm, mind, "Pawn"))?;
     let component = object(vm, mind, "AIComponent")?.ok_or_else(|| missing(vm, mind, "AIComponent"))?;
@@ -357,7 +380,7 @@ fn take(vm: &mut Vm, mind: ObjRef, globals: ObjRef) -> Result<Component, VmError
     let provoked_location = get(vm, mind, "ProvokedLocation")?;
     let provoked_location = vector(vm, provoked_location);
     let m = minds(vm)?;
-    let held = borrow(&m)?.minds.remove(&mind);
+    let held = borrow(&m)?.minds.get(&mind).cloned();
     let mut c = match held {
         Some(mut c) => {
             c.settings = settings;
@@ -375,6 +398,16 @@ fn take(vm: &mut Vm, mind: ObjRef, globals: ObjRef) -> Result<Component, VmError
     c.scripted_target = scripted_target;
     c.provoked = provoked;
     c.provoked_location = provoked_location;
+    Ok(c)
+}
+
+/// Takes `mind`'s state out of the service (made from its settings on first use), with the fields script can change
+/// read back from the VM (module documentation, "Writes after a tick"). Everything that can fail is read first: a
+/// failed read (a `NotYet` settings read, say) leaves the held state where it is.
+fn take(vm: &mut Vm, mind: ObjRef, globals: ObjRef) -> Result<Component, VmError> {
+    let c = take_working_copy(vm, mind, globals)?;
+    let m = minds(vm)?;
+    borrow(&m)?.minds.remove(&mind);
     Ok(c)
 }
 
@@ -414,6 +447,143 @@ pub fn tick_mind(vm: &mut Vm, host: &mut dyn Host, mind: ObjRef, globals: ObjRef
     result
 }
 
+/// Load-free residency predicate for Off preflight guards (neither unloaded, failed, nor short-slotted).
+fn is_resident_no_load(vm: &Vm, o: ObjRef) -> bool {
+    let Ok(entry) = vm.space.heap.get(o) else {
+        return false;
+    };
+    let slotless = vm
+        .space
+        .classes
+        .get_layout(entry.class)
+        .is_some_and(|l| entry.slots.len() < l.slot_count() as usize);
+    !vm.defs.is_unloaded(&vm.space, o) && !vm.defs.is_failed(&vm.space, o) && !slotless
+}
+
+/// Load-free, write-free optional scalar object property read (`array_dim == 1`, object kind): returns `Ok(None)` when
+/// the object is not resident or does not declare `name` (never triggering a `DefStore` load), and `VmError::Script`
+/// when `name` is declared with a non-scalar `array_dim` or non-object `PropKind`.
+fn opt_object_no_load(vm: &Vm, o: ObjRef, name: &str) -> Result<Option<ObjRef>, VmError> {
+    if !is_resident_no_load(vm, o) {
+        return Ok(None);
+    }
+    let entry = vm.space.heap.get(o)?;
+    let Some(prop) = vm.space.prop(entry.class, name) else {
+        return Ok(None);
+    };
+    let Some(decl) = vm.space.classes.decl(prop) else {
+        return Err(missing(vm, o, name));
+    };
+    if decl.array_dim != 1 || !matches!(decl.kind, PropKind::Object { .. }) {
+        return Err(VmError::Script {
+            function: "ow_ai::awareness::settings".to_string(),
+            message: format!("{name} is not declared as a scalar object"),
+        });
+    }
+    match vm.space.read(o, PropAddr::scalar(prop))? {
+        Value::Object(x) => Ok(*x),
+        Value::None => Ok(None),
+        other => Err(VmError::Script {
+            function: "ow_ai::awareness::settings".to_string(),
+            message: format!("{name} holds {}, not an object", other.kind_name()),
+        }),
+    }
+}
+
+/// Load-free residency check for Off preflight guards (neither unloaded, failed, nor short-slotted).
+fn require_resident_no_load(vm: &Vm, o: ObjRef, label: &str) -> Result<(), VmError> {
+    let _ = vm.space.heap.get(o)?;
+    if !is_resident_no_load(vm, o) {
+        return Err(NotYet::not_read(
+            format!("WillowMind.NotifyAttackedBy: unloaded object ({label})"),
+            RECORD_AWARENESS,
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// Load-free, write-free scalar object property read (`array_dim == 1`) with residency check, for Off preflight guards.
+fn scalar_object_no_load(vm: &Vm, o: ObjRef, name: &str) -> Result<Option<ObjRef>, VmError> {
+    require_resident_no_load(vm, o, name)?;
+    let entry = vm.space.heap.get(o)?;
+    let Some(prop) = vm.space.prop(entry.class, name) else {
+        return Err(missing(vm, o, name));
+    };
+    let Some(decl) = vm.space.classes.decl(prop) else {
+        return Err(missing(vm, o, name));
+    };
+    if decl.array_dim != 1 || !matches!(decl.kind, PropKind::Object { .. }) {
+        return Err(VmError::Script {
+            function: "WillowMind.NotifyAttackedBy".to_string(),
+            message: format!("{name} is not declared as a scalar object"),
+        });
+    }
+    match vm.space.read(o, PropAddr::scalar(prop))? {
+        Value::Object(x) => Ok(*x),
+        Value::None => Ok(None),
+        other => Err(VmError::Script {
+            function: "WillowMind.NotifyAttackedBy".to_string(),
+            message: format!("{name} holds {}, not an object", other.kind_name()),
+        }),
+    }
+}
+
+/// Load-free check of whether a world exists for `mind` (`NATIVE_AI_AWARENESS.md` "WillowMind.NotifyAttackedBy").
+/// Requires positive evidence of a world: returns `Ok(false)` when `WorldInfo` or a world service explicitly reports
+/// no world (no-op), and refuses write-free with `LayerAbsent` when neither `WorldInfo` nor a world service exists.
+fn world_exists_no_load(vm: &Vm, mind: ObjRef) -> Result<bool, VmError> {
+    let class = vm.space.heap.get(mind)?.class;
+    if vm.space.prop(class, "WorldInfo").is_some() {
+        return Ok(scalar_object_no_load(vm, mind, "WorldInfo")?.is_some());
+    }
+    if let Some(actors) = vm.service::<ow_world::actors::Actors>() {
+        let a = actors
+            .try_borrow()
+            .map_err(|_| VmError::ServiceBorrowed("Actors"))?;
+        return Ok(a.world_info().is_some());
+    }
+    if let Some(combat) = vm.service::<ow_combat::hit::CombatState>() {
+        let s = combat
+            .try_borrow()
+            .map_err(|_| VmError::ServiceBorrowed("CombatState"))?;
+        return Ok(s.world.is_some());
+    }
+    Err(NotYet::layer_absent(
+        "a world for WillowMind.NotifyAttackedBy",
+        "WorldInfo or world service",
+        RECORD_AWARENESS,
+    )
+    .into())
+}
+
+/// Load-free check of whether `o`'s class chain contains `wanted` (never loads a missing class).
+fn is_class_no_load(vm: &Vm, o: ObjRef, wanted: &str) -> Result<bool, VmError> {
+    let mut cur = Some(vm.space.heap.get(o)?.class);
+    while let Some(c) = cur {
+        let Some(layout) = vm.space.classes.get_layout(c) else {
+            break;
+        };
+        if layout.path().as_str().eq_ignore_ascii_case(wanted) {
+            return Ok(true);
+        }
+        cur = layout.super_class();
+    }
+    Ok(false)
+}
+
+/// Dry-runs an optional reflected write (`set` skips undeclared fields, so only a declared property is checked).
+fn check_opt_write(vm: &Vm, o: ObjRef, name: &str, v: &Value) -> Result<(), VmError> {
+    let class = vm.space.heap.get(o)?.class;
+    let Some(prop) = vm.space.prop(class, name) else {
+        return Ok(());
+    };
+    vm.space
+        .heap
+        .check_write_in(&vm.space.classes, o, PropAddr::scalar(prop), &[], v)?;
+    Ok(())
+}
+
 /// `WillowMind.NotifyAttackedBy(Attacker, bDamaged)` on `mind` at the VM's world time ([`threat::mind_attacked_by`]);
 /// the three `Last*` fields are written on the component when it declares them.
 pub fn mind_attacked_by(
@@ -424,16 +594,64 @@ pub fn mind_attacked_by(
     attacker: Option<ObjRef>,
     damaged: bool,
 ) -> Result<(), VmError> {
-    let mut c = take(vm, mind, globals)?;
+    // Reference keeps its exact pre-#909 behavior unchanged.
+    if vm.parity != ParityMode::Off {
+        let mut c = take(vm, mind, globals)?;
+        let now = vm.clock.time_seconds();
+        let result = threat::mind_attacked_by(&mut c, &mut VmSenses { vm: &mut *vm, host }, now, attacker, damaged);
+        let (attacked, hurt, last) = (c.last_attacked_time, c.last_hurt_time, c.last_attacker);
+        put(vm, mind, c, &[])?;
+        let component = object(vm, mind, "AIComponent")?.ok_or_else(|| missing(vm, mind, "AIComponent"))?;
+        set(vm, component, "LastAttackedTime", Value::Float(attacked))?;
+        set(vm, component, "LastHurtTime", Value::Float(hurt))?;
+        set(vm, component, "LastAttacker", Value::Object(last))?;
+        return result;
+    }
+    // NATIVE_AI_AWARENESS.md ("WillowMind.NotifyAttackedBy", UNVERIFIED): requires the mind to have a pawn, a
+    // Willow AI component (`WillowGame.WillowAIComponent`), and a world; when any is absent (e.g.
+    // `WillowAIPawn.TakeDamage` calling `MyWillowMind.NotifyAttackedBy` after `PawnDied -> UnPossess` clears
+    // `mind.Pawn = None`), it is a no-op. Strictly load-free and write-free; Off only.
+    let Some(pawn) = scalar_object_no_load(vm, mind, "Pawn")? else {
+        return Ok(());
+    };
+    require_resident_no_load(vm, pawn, "Pawn")?;
+    let Some(component) = scalar_object_no_load(vm, mind, "AIComponent")? else {
+        return Ok(());
+    };
+    require_resident_no_load(vm, component, "AIComponent")?;
+    if !is_class_no_load(vm, component, "WillowGame.WillowAIComponent")? {
+        return Ok(());
+    }
+    if !world_exists_no_load(vm, mind)? {
+        return Ok(());
+    }
+    // Run the Off notification on a working clone so a refusal (e.g., LayerAbsent exposure) never mutates or publishes
+    // cached awareness state or reflected `Last*` fields.
+    let mut c = take_working_copy(vm, mind, globals)?;
     let now = vm.clock.time_seconds();
-    let result = threat::mind_attacked_by(&mut c, &mut VmSenses { vm: &mut *vm, host }, now, attacker, damaged);
+    threat::mind_attacked_by(&mut c, &mut VmSenses { vm: &mut *vm, host }, now, attacker, damaged)?;
     let (attacked, hurt, last) = (c.last_attacked_time, c.last_hurt_time, c.last_attacker);
-    put(vm, mind, c, &[])?;
+    // Preflight all reflected writes (`put` + `Last*`) via `Heap::check_write_in` BEFORE publishing the working copy
+    // into `Minds` or committing any heap write, so a rejected destination slot leaves cache and heap untouched.
     let component = object(vm, mind, "AIComponent")?.ok_or_else(|| missing(vm, mind, "AIComponent"))?;
+    check_opt_write(vm, component, "CurrentTarget", &Value::Object(c.current))?;
+    check_opt_write(vm, component, "LastStateUpdateTime", &Value::Float(c.last_state_update))?;
+    check_opt_write(vm, component, "LastTargetUpdateTime", &Value::Float(c.last_target_update))?;
+    check_opt_write(vm, mind, "bProvoked", &Value::Bool(c.provoked))?;
+    if let Some(mut v) = get(vm, mind, "ProvokedLocation")? {
+        for (axis, x) in ["X", "Y", "Z"].iter().zip(c.provoked_location) {
+            set_field(vm, &mut v, axis, Value::Float(x));
+        }
+        check_opt_write(vm, mind, "ProvokedLocation", &v)?;
+    }
+    check_opt_write(vm, component, "LastAttackedTime", &Value::Float(attacked))?;
+    check_opt_write(vm, component, "LastHurtTime", &Value::Float(hurt))?;
+    check_opt_write(vm, component, "LastAttacker", &Value::Object(last))?;
+    put(vm, mind, c, &[])?;
     set(vm, component, "LastAttackedTime", Value::Float(attacked))?;
     set(vm, component, "LastHurtTime", Value::Float(hurt))?;
     set(vm, component, "LastAttacker", Value::Object(last))?;
-    result
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -514,6 +732,9 @@ fn n_notify_attacked_by(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
 fn n_is_aware(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     let mind = this(c)?;
     let target = arg_object(c, 0)?;
+    if c.vm.parity == ParityMode::Off && target.is_some() {
+        let _ = host_and_globals(c.vm)?;
+    }
     let now = c.vm.clock.time_seconds();
     let aware = match (state(c.vm, mind), target) {
         (Some(s), Some(t)) => threat::is_aware(&s, now, t)?,
