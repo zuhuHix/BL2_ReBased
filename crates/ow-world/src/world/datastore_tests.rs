@@ -1515,3 +1515,242 @@ fn skipped_playthrough_property_refuses_write_free() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Synthetic `Engine.upk` where `UIDynamicDataProvider` declares both `DataSource` and a real UnrealScript
+/// `ProviderInstanceBound(Object DataSourceInstance)` that forwards to a test hook `ToyOnProviderBound`.
+fn fill_engine_with_bound_script() -> Vec<u8> {
+    let mut t = ScriptToy::with_imports(&[
+        "Class",
+        "Function",
+        "NameProperty",
+        "ObjectProperty",
+        "IntProperty",
+        "ByteProperty",
+        "ClassProperty",
+        "StructProperty",
+        "ArrayProperty",
+        "ScriptStruct",
+        "Enum",
+    ]);
+    let object = t.class("Object", 0);
+    let class_tail = |o: i32| ow_package::testkit::ints(&[object, o]);
+    let ui = t.class("UIInteraction", object);
+    let spec = FunctionSpec::new(NATIVE | STATIC, "GetDataStoreClient");
+    t.function(ui, "GetDataStoreClient", &[], Some(("Object", object)), &[], &spec, |_| None);
+    let client = t.class("DataStoreClient", object);
+    let params = [
+        Param { type_ref: 0, ..Param::new("Name", "Tag") },
+        Param { flags: CPF_OPT, type_ref: object, ..Param::new("Object", "Player") },
+    ];
+    let spec = FunctionSpec::new(NATIVE, "FindDataStore");
+    t.function(client, "FindDataStore", &params, Some(("Object", object)), &[], &spec, |_| None);
+    let strukt = |t: &mut ScriptToy, outer: i32, name: &str| {
+        let mut e = ow_package::testkit::Export::new(t.import("ScriptStruct"), name, vec![0u8; 16]);
+        e.outer = outer;
+        t.p.add_export_with(e)
+    };
+    let array_of = |t: &mut ScriptToy, owner: i32, name: &str, kind: &str, type_ref: i32| {
+        let array = t.p.next_export();
+        t.prop("Array", owner, name, 0, array + 1);
+        t.prop(kind, array, name, 0, type_ref);
+    };
+    let store = t.class("UIDataStore", object);
+    t.prop("Name", store, "Tag", 0, 0);
+    let settings_store = t.class("UIDataStore_OnlineGameSettings", store);
+    let cfg = strukt(&mut t, settings_store, "GameSettingsCfg");
+    t.prop_tail("Class", cfg, "GameSettingsClass", 0, &class_tail(object));
+    t.prop("Object", cfg, "GameSettings", 0, object);
+    t.prop("Object", cfg, "Provider", 0, object);
+    array_of(&mut t, settings_store, "GameSettingsCfgList", "Struct", cfg);
+    t.prop_tail("Class", settings_store, "SettingsProviderClass", 0, &class_tail(object));
+
+    let provider = t.class("UIDataProvider", object);
+    let dynamic = t.class("UIDynamicDataProvider", provider);
+    t.prop_tail("Class", dynamic, "DataClass", 0, &class_tail(object));
+    t.prop("Object", dynamic, "DataSource", 0, object);
+    let dsi_param = [Param { type_ref: object, ..Param::new("Object", "DataSourceInstance") }];
+    let hook_spec = FunctionSpec::new(NATIVE, "ToyOnProviderBound");
+    let hook = t.function(dynamic, "ToyOnProviderBound", &dsi_param, None, &[], &hook_spec, |_| None).function;
+    let bound_spec = FunctionSpec::new(SCRIPT, "ProviderInstanceBound");
+    t.function(dynamic, "ProviderInstanceBound", &dsi_param, None, &[], &bound_spec, |ids| {
+        let p = ids.get("DataSourceInstance");
+        let mut a = Asm::new();
+        a.stmt().final_function(hook, |a| {
+            a.local(p);
+        });
+        a.stmt().return_nothing();
+        a.end();
+        Some(a)
+    });
+
+    let settings_provider = t.class("UIDataProvider_Settings", dynamic);
+    t.prop("Object", settings_provider, "Settings", 0, object);
+    array_of(&mut t, settings_provider, "SettingsArrayProviders", "Int", 0);
+
+    let settings = t.class("Settings", object);
+    let mut payload = ow_package::testkit::ints(&[0]);
+    payload.extend_from_slice(&t.none);
+    let entries = ["SDT_Empty", "SDT_Int32", "SDT_Float"];
+    payload.extend(ow_package::testkit::ints(&[0, i32::try_from(entries.len()).unwrap()]));
+    for e in entries {
+        let n = t.p.fname(e, 0);
+        payload.extend_from_slice(&n);
+    }
+    let mut x = ow_package::testkit::Export::new(t.import("Enum"), "ESettingsDataType", payload);
+    x.outer = settings;
+    let data_type = t.p.add_export_with(x);
+    let data = strukt(&mut t, settings, "SettingsData");
+    t.prop("Byte", data, "Type", 0, data_type);
+    t.prop("Int", data, "Value1", 0, 0);
+    let property = strukt(&mut t, settings, "SettingsProperty");
+    t.prop("Int", property, "PropertyId", 0, 0);
+    t.prop("Struct", property, "Data", 0, data);
+    array_of(&mut t, settings, "Properties", "Struct", property);
+    let spec = FunctionSpec::new(NATIVE, "SetIntProperty");
+    let params = [Param::new("Int", "SettingId"), Param::new("Int", "Value")];
+    t.function(settings, "SetIntProperty", &params, None, &[], &spec, |_| None);
+    let engine_class = t.class("GameEngine", object);
+    let spec = FunctionSpec::new(NATIVE | STATIC, "GetDLCManager");
+    t.function(engine_class, "GetDLCManager", &[], Some(("Object", object)), &[], &spec, |_| None);
+    t.p.build()
+}
+
+fn fill_toy_with_bound_script(on_bound: NativeFn) -> Toy {
+    let dir = std::env::temp_dir().join(format!(
+        "ow-world-fill-bound-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (e, w, c) = (fill_engine_with_bound_script(), fill_willow(), fill_core());
+    let files: [(&str, &[u8]); 3] = [("Core.upk", &c), ("Engine.upk", &e), ("WillowGame.upk", &w)];
+    let defs = DefStore::from_synthetic(&dir, &files, IdentityPolicy::FirstInScanOrder, ParityMode::Off).unwrap();
+    let mut vm = Vm::new(ObjectSpace::new(), defs, Rc::new(AttributeSystem::new_empty()), ParityMode::Off);
+    vm.find_class("Core.Object").unwrap();
+    let step: Rc<RefCell<Option<NativeFn>>> = Rc::new(RefCell::new(None));
+    let slot = step.clone();
+    let f = vm.find_function("WillowGame.WillowPlayerController.ToyRefreshStep").unwrap();
+    let key = vm.function(f).unwrap().native_key.clone().unwrap();
+    vm.register_native(
+        &key,
+        Rc::new(move |c: &mut NativeCall<'_>| -> Result<Value, VmError> {
+            let f = slot.borrow().clone();
+            match f {
+                Some(f) => f(c),
+                None => Ok(Value::None),
+            }
+        }),
+    )
+    .unwrap();
+    let f_hook = vm.find_function("Engine.UIDynamicDataProvider.ToyOnProviderBound").unwrap();
+    vm.register_native_for(f_hook, on_bound).unwrap();
+    // Ensure `UIDynamicDataProvider` class code is loaded (as in the real game, where `register` binds
+    // `BindProviderInstance` on `UIDynamicDataProvider`).
+    vm.find_function("Engine.UIDynamicDataProvider.ProviderInstanceBound").unwrap();
+    register(&mut vm).unwrap();
+
+    let cdo = vm.defs.class_default(&mut vm.space, GLOBAL_DATA_STORES[0]).unwrap();
+    let cfg = vm.space.classes.struct_by_path("Engine.UIDataStore_OnlineGameSettings.GameSettingsCfg").unwrap();
+    let mut entry = vm.space.classes.struct_defaults(cfg).unwrap();
+    let settings_cls = vm.find_class("WillowGame.WillowOnlineGameSettings").unwrap();
+    struct_set(&vm.space, &mut entry, "GameSettingsClass", Value::Class(Some(settings_cls)), "test").unwrap();
+    write_field(&mut vm.space, cdo, "GameSettingsCfgList", Value::array(vec![entry]), "test").unwrap();
+    let prov_cls = vm.find_class(PROVIDER_CLASS).unwrap();
+    write_field(&mut vm.space, cdo, "SettingsProviderClass", Value::Class(Some(prov_cls)), "test").unwrap();
+    Toy { vm, dir, route: Rc::new(Cell::new(true)), step }
+}
+
+/// Regression for Runner R JOB 182 (Link 10 `mission_accept` -> `UpdateOnlineGameSettings` -> `GetDataStoreClient`):
+/// `data_store_client` must NOT hold a `RefCell` borrow on `DataStores` across `apply_fill` -> `bind_settings_provider`
+/// -> `ProviderInstanceBound` script execution, and must guard against re-entrant `GetDataStoreClient` calls while
+/// preserving `PARTIAL_WRITES` error marking and leaving `DataStores` unborrowed afterwards.
+#[test]
+fn data_store_client_releases_service_borrow_across_provider_instance_bound_script() {
+    // 1. Happy path: `ProviderInstanceBound` runs real UnrealScript, reads & mutates `DataStores` without
+    //    `ServiceBorrowed`, observes `Provider.DataSource` already set, and client initialization succeeds.
+    let bound_calls: Rc<RefCell<Vec<(ObjRef, ObjRef)>>> = Rc::new(RefCell::new(Vec::new()));
+    let log = bound_calls.clone();
+    let mut t = fill_toy_with_bound_script(Rc::new(move |c: &mut NativeCall<'_>| -> Result<Value, VmError> {
+        let prov = c.this.expect("provider receiver");
+        let Value::Object(Some(inst)) = *c.arg(0)? else {
+            panic!("expected bound settings instance");
+        };
+        assert_eq!(
+            read_field(&c.vm.space, prov, "DataSource", "test").unwrap(),
+            Value::Object(Some(inst)),
+            "DataSource must be written before ProviderInstanceBound runs"
+        );
+        // `DataStores` must not be borrowed during the script callback.
+        let ds = c.vm.service::<DataStores>().unwrap();
+        {
+            let guard = ds.try_borrow_mut().expect("DataStores must not be borrowed across script call");
+            assert!(guard.initializing, "initializing guard must be active during fill");
+            assert_eq!(guard.globals().len(), 1, "store already published in globals");
+            assert!(guard.client().is_none(), "client not published until fill completes");
+        }
+        // `mark_written` borrows `DataStores` mutably; must succeed.
+        mark_written(c.vm)?;
+        log.borrow_mut().push((prov, inst));
+        Ok(Value::None)
+    }));
+    t.on_step(|c| {
+        let get = c.vm.find_function(GET_DATA_STORE_CLIENT)?;
+        let ret = c.vm.call(get, None, vec![])?.ret;
+        assert!(matches!(ret, Value::Object(Some(_))), "expected client object, got {ret:?}");
+        Ok(Value::None)
+    });
+    t.refresh().unwrap();
+    let ds = t.vm.service::<DataStores>().unwrap();
+    {
+        let s = ds.borrow();
+        assert!(s.client().is_some(), "client published after refresh");
+        assert_eq!(s.globals().len(), 1);
+        assert!(!s.initializing, "initializing cleared after completion");
+        assert!(s.refresh.is_empty(), "refresh stack balanced");
+    }
+    assert_eq!(bound_calls.borrow().len(), 1, "ProviderInstanceBound script ran once");
+    let (settings, provider) = t.entry();
+    assert_eq!(bound_calls.borrow()[0], (provider.unwrap(), settings.unwrap()));
+
+    // 2. Re-entrant `GetDataStoreClient()` from inside `ProviderInstanceBound` refuses cleanly with
+    //    `PARTIAL_WRITES`-marked `NotPorted`, does not duplicate global stores, and clears `initializing`.
+    let mut t_re = fill_toy_with_bound_script(Rc::new(|c: &mut NativeCall<'_>| -> Result<Value, VmError> {
+        let get = c.vm.find_function(GET_DATA_STORE_CLIENT)?;
+        c.vm.call(get, None, vec![])?;
+        Ok(Value::None)
+    }));
+    t_re.on_step(|c| {
+        let get = c.vm.find_function(GET_DATA_STORE_CLIENT)?;
+        c.vm.call(get, None, vec![])?;
+        Ok(Value::None)
+    });
+    expect_marked(t_re.refresh(), Missing::NotPorted, "re-entrant GetDataStoreClient");
+    {
+        let ds = t_re.vm.service::<DataStores>().unwrap();
+        let s = ds.try_borrow_mut().expect("DataStores unborrowed after re-entrant failure");
+        assert!(!s.initializing, "InitGuard cleared initializing on error");
+        assert!(s.client().is_none(), "client stays None after failed fill");
+        assert_eq!(s.globals().len(), 1, "no duplicate global store allocated on re-entry");
+        assert!(s.refresh.is_empty());
+    }
+
+    // 3. A `NotYet` raised inside `ProviderInstanceBound` propagates marked with `PARTIAL_WRITES` and leaves
+    //    `DataStores` unborrowed with `initializing == false`.
+    let mut t_err = fill_toy_with_bound_script(Rc::new(|_c: &mut NativeCall<'_>| -> Result<Value, VmError> {
+        Err(NotYet::not_ported("invented bound-script stop", "invented record").into())
+    }));
+    t_err.on_step(|c| {
+        let get = c.vm.find_function(GET_DATA_STORE_CLIENT)?;
+        c.vm.call(get, None, vec![])?;
+        Ok(Value::None)
+    });
+    expect_marked(t_err.refresh(), Missing::NotPorted, "invented bound-script stop");
+    {
+        let ds = t_err.vm.service::<DataStores>().unwrap();
+        let s = ds.try_borrow_mut().expect("DataStores unborrowed after script NotYet");
+        assert!(!s.initializing, "InitGuard cleared initializing on script error");
+        assert!(s.client().is_none(), "client stays None after script error");
+        assert_eq!(s.globals().len(), 1);
+        assert!(s.refresh.is_empty());
+    }
+}

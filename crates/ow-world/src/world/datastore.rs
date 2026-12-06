@@ -14,8 +14,10 @@
 //! world, and it has one client per world ([`DataStores`], a VM service), made on the first call from the
 //! `Engine.DataStoreClient` class defaults together with its global data stores. The note's fallbacks (the
 //! `UIInteraction` class default's client, then None) are out of scope for Off (section 5).
-//! - **Before anything is made** (review r2 of #448, item 3): the service's borrow is taken, and every class the
-//!   getter makes is found. A refusal there leaves nothing behind.
+//! - **Before anything is made** (review r2 of #448, item 3): the service's availability is checked, and every class
+//!   the getter makes is found. A refusal there leaves nothing behind. The `RefCell` borrow is released before store
+//!   fill so script callbacks (such as `ProviderInstanceBound`) never see `DataStores` borrowed across a script call;
+//!   an `initializing` flag guards against re-entrant `GetDataStoreClient` calls during the write phase.
 //! - **After that** (item 4, hub ruling): a failure while making the objects is terminal. A `NotYet` gets the
 //!   [`PARTIAL_WRITES`] mark (its kind kept), any other error propagates unchanged, and nothing is rolled back.
 //!
@@ -158,6 +160,9 @@ pub struct DataStores {
     globals: Vec<ObjRef>,
     /// One mark per running refresh, innermost last: whether it wrote state (module documentation).
     refresh: Vec<bool>,
+    /// True while `data_store_client` is in its write phase (`apply_fill` may enter script, so the `RefCell` borrow
+    /// cannot be held across it, and re-entrant `GetDataStoreClient` calls are refused cleanly).
+    initializing: bool,
 }
 
 impl DataStores {
@@ -277,13 +282,35 @@ pub(super) fn after_writes(e: VmError) -> VmError {
     }
 }
 
-/// The world's client, made with its global stores on the first call (module documentation): the service's borrow
-/// and every class are taken before anything is made; a failure after that is terminal, with nothing rolled back.
+/// Releases [`DataStores::initializing`] when `data_store_client`'s write phase exits (normally or on error).
+struct InitGuard(Rc<std::cell::RefCell<DataStores>>);
+
+impl Drop for InitGuard {
+    fn drop(&mut self) {
+        if let Ok(mut s) = self.0.try_borrow_mut() {
+            s.initializing = false;
+        }
+    }
+}
+
+/// The world's client, made with its global stores on the first call (module documentation): the service's
+/// availability and every class are checked before anything is made; a failure after that is terminal, with nothing
+/// rolled back. No `RefCell` borrow on `DataStores` is held across `apply_fill`, which may invoke script
+/// (`ProviderInstanceBound`).
 pub fn data_store_client(vm: &mut Vm) -> Result<ObjRef, VmError> {
     let stores = service(vm)?;
-    let mut s = stores.try_borrow_mut().map_err(|_| VmError::ServiceBorrowed("DataStores"))?;
-    if let Some(client) = s.client {
-        return Ok(client);
+    {
+        let s = stores.try_borrow_mut().map_err(|_| VmError::ServiceBorrowed("DataStores"))?;
+        if let Some(client) = s.client {
+            return Ok(client);
+        }
+        if s.initializing {
+            return Err(NotYet::not_ported(
+                "re-entrant GetDataStoreClient while initialising global data stores",
+                RECORD_GAPS,
+            )
+            .into());
+        }
     }
     classes_present(vm)?;
     let mut classes: Vec<ClassId> = Vec::with_capacity(GLOBAL_DATA_STORES.len());
@@ -296,22 +323,43 @@ pub fn data_store_client(vm: &mut Vm) -> Result<ObjRef, VmError> {
     for &class in &classes {
         plans.push(plan_fill(vm, class)?);
     }
+    {
+        let mut s = stores.try_borrow_mut().map_err(|_| VmError::ServiceBorrowed("DataStores"))?;
+        if let Some(client) = s.client {
+            return Ok(client);
+        }
+        if s.initializing {
+            return Err(NotYet::not_ported(
+                "re-entrant GetDataStoreClient while initialising global data stores",
+                RECORD_GAPS,
+            )
+            .into());
+        }
+        s.initializing = true;
+    }
+    let _init_guard = InitGuard(Rc::clone(&stores));
     let mut globals = Vec::with_capacity(classes.len());
     for (class, plan) in classes.into_iter().zip(&plans) {
         let store = ow_vm::interp::instantiate_from_defaults(vm, class).map_err(after_writes)?;
-        if let Some(mark) = s.refresh.last_mut() {
-            *mark = true;
-        }
         globals.push(store);
-        s.globals = globals.clone();
+        {
+            let mut s = stores.try_borrow_mut().map_err(|_| VmError::ServiceBorrowed("DataStores"))?;
+            if let Some(mark) = s.refresh.last_mut() {
+                *mark = true;
+            }
+            s.globals = globals.clone();
+        }
         if let Some(plan) = plan {
             apply_fill(vm, store, plan, &mut ow_vm::interp::instantiate_from_defaults).map_err(after_writes)?;
         }
     }
     let client = ow_vm::interp::instantiate_from_defaults(vm, client_class).map_err(after_writes)?;
-    s.client = Some(client);
-    if let Some(mark) = s.refresh.last_mut() {
-        *mark = true;
+    {
+        let mut s = stores.try_borrow_mut().map_err(|_| VmError::ServiceBorrowed("DataStores"))?;
+        s.client = Some(client);
+        if let Some(mark) = s.refresh.last_mut() {
+            *mark = true;
+        }
     }
     Ok(client)
 }
