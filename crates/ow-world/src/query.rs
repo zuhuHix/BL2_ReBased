@@ -98,7 +98,7 @@ impl QueryKind {
     }
 
     /// The layer that answers this kind, for the `NotYet` of a kind with no handler.
-    fn layer(self) -> &'static str {
+    pub(crate) fn layer(self) -> &'static str {
         match self {
             QueryKind::ResourcePool => "ow-world pools (lane W5-POOLS)",
             QueryKind::EquippedInventory | QueryKind::Inventory => "ow-inventory (lane W5-EQUIP)",

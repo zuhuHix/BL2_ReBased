@@ -21,8 +21,8 @@ use ow_vm::api::{NativeCall, Vm};
 use ow_vm::error::VmError;
 
 use super::flag_expression::WriteCounters;
-use super::{arg_obj, call_bool, method_of, script_error, this};
-use crate::skills::SkillState;
+use super::{arg_obj, script_error, this};
+use crate::skills::{DEPTH_BUDGET, SkillState};
 
 /// The record these Off evaluator rules follow.
 pub const RECORD_MAYA: &str = "NATIVE_KILL_XP_AND_MAYA_RESOLVERS.md section 4";
@@ -41,7 +41,6 @@ const WILLOW_VEHICLE: &str = "WillowGame.WillowVehicle";
 const WILLOW_VEHICLE_BASE: &str = "WillowGame.WillowVehicleBase";
 const ENGINE_CONTROLLER: &str = "Engine.Controller";
 const ENGINE_PAWN: &str = "Engine.Pawn";
-const ENGINE_VEHICLE: &str = "Engine.Vehicle";
 
 /// Binds the two new Maya evaluators (`PostureStateExpressionEvaluator` and `SkillExpressionEvaluator`) in
 /// `ParityMode::Off` only, first-wins. `ParityMode::Reference` binds nothing.
@@ -151,6 +150,17 @@ fn scalar_decl(vm: &Vm, o: ObjRef, name: &str, who: &str) -> Result<(PropId, Pro
             format!("property {name} has array_dim {}, expected scalar (1)", decl.array_dim),
         ));
     }
+    if vm.defs.is_skipped_or_inherited(&vm.space, o, prop) {
+        return Err(NotYet::not_read(
+            format!(
+                "{who}: {}.{} was skipped during decode",
+                ow_attr::eval::class_path(&vm.space, o),
+                name
+            ),
+            RECORD_MAYA,
+        )
+        .into());
+    }
     Ok((prop, decl.kind.clone()))
 }
 
@@ -222,10 +232,51 @@ fn scalar_object(vm: &Vm, o: ObjRef, name: &str, who: &str) -> Result<Option<Obj
     }
 }
 
-/// Returns a callable `FuncId` for `name` on `o` if it is a script function or a bound native; `None` if undeclared
-/// or an unbound native.
-fn callable_method(vm: &mut Vm, o: ObjRef, name: &str) -> Result<Option<ow_object::ids::FuncId>, VmError> {
-    let Some(f) = method_of(vm, o, name)? else {
+/// Strictly load-free method preflight (`Vm::find_loaded_method` + synthetic path lookup when no package code layer
+/// is present, never calling `Vm::find_method` / loading cold class code):
+/// - `Err(NotYet { NotRead })` when any class in `o`'s chain has unloaded package code;
+/// - `Ok(Some(f))` when `name` is a loaded script function or a bound native (checked via `Vm::is_bound_unaudited`);
+/// - `Ok(None)` when `name` is undeclared on the loaded class chain or is an unbound native.
+fn callable_method(
+    vm: &mut Vm,
+    o: ObjRef,
+    name: &str,
+    who: &str,
+) -> Result<Option<ow_object::ids::FuncId>, VmError> {
+    let class = vm.space.heap.get(o)?.class;
+    let found = match vm.find_loaded_method(class, name, None) {
+        None => {
+            let cls = ow_attr::eval::class_path(&vm.space, o);
+            return Err(NotYet::not_read(
+                format!("{who}: {name} on {cls} (class code is not loaded; a load is a write)"),
+                RECORD_MAYA,
+            )
+            .into());
+        }
+        Some(Some(f)) => Some(f),
+        Some(None) => {
+            let mut by_path = None;
+            if vm.defs.packages().root().as_os_str().is_empty() {
+                let mut cursor = Some(class);
+                let mut steps = 0usize;
+                while let Some(c) = cursor {
+                    steps += 1;
+                    if steps > DEPTH_BUDGET {
+                        break;
+                    }
+                    let layout = vm.space.classes.layout(c);
+                    let path = format!("{}.{name}", layout.path().as_str());
+                    cursor = layout.super_class();
+                    if let Ok(Some(f)) = vm.find_function_if_any(&path) {
+                        by_path = Some(f);
+                        break;
+                    }
+                }
+            }
+            by_path
+        }
+    };
+    let Some(f) = found else {
         return Ok(None);
     };
     let Some(decl) = vm.function(f) else {
@@ -235,6 +286,32 @@ fn callable_method(vm: &mut Vm, o: ObjRef, name: &str) -> Result<Option<ow_objec
         return Ok(None);
     }
     Ok(Some(f))
+}
+
+/// Load-free preflight + boolean invocation for Off evaluators: never loads cold class code before refusing an
+/// unavailable or unbound method.
+fn call_bool_loaded(
+    vm: &mut Vm,
+    o: ObjRef,
+    name: &str,
+    args: Vec<Value>,
+    who: &str,
+) -> Result<bool, VmError> {
+    let Some(f) = callable_method(vm, o, name, who)? else {
+        let cls = ow_attr::eval::class_path(&vm.space, o);
+        return Err(NotYet::not_read(
+            format!("{who}: {name} on {cls} (no bound implementation)"),
+            RECORD_MAYA,
+        )
+        .into());
+    };
+    match vm.call(f, Some(o), args)?.ret {
+        Value::Bool(b) => Ok(b),
+        other => Err(script_error(
+            name,
+            format!("expected a bool result, found {}", other.kind_name()),
+        )),
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -256,11 +333,12 @@ pub(crate) fn weapon_action_available_off(c: &mut NativeCall<'_>) -> Result<Valu
         if !is_a_checked(c.vm, ctx, WILLOW_PC, WHO)? {
             return Ok(Value::Bool(false));
         }
-        Ok(Value::Bool(call_bool(
+        Ok(Value::Bool(call_bool_loaded(
             c.vm,
             ctx,
             "CanPerformWeaponAction",
             vec![Value::Byte(0)],
+            WHO,
         )?))
     })();
     result.map_err(|e| start.mark(c.vm, e))
@@ -301,7 +379,7 @@ pub(crate) fn health_state_off(c: &mut NativeCall<'_>) -> Result<Value, VmError>
             (b_injured, "IsInjured"),
             (b_dead, "IsDead"),
         ] {
-            if enabled && call_bool(c.vm, pawn, method, vec![])? {
+            if enabled && call_bool_loaded(c.vm, pawn, method, vec![], WHO)? {
                 return Ok(Value::Bool(true));
             }
         }
@@ -314,43 +392,33 @@ pub(crate) fn health_state_off(c: &mut NativeCall<'_>) -> Result<Value, VmError>
 // Section 4.3: VehiclePassengerExpressionEvaluator.Evaluate (Off)
 // ---------------------------------------------------------------------------------------------------------------
 
-/// `Pawn.GetVehicle()` C++ virtual helper (section 4.3, UNVERIFIED):
-/// - If a class declares a `UFunction` named `GetVehicle` (synthetic test override), invokes it when script/bound
-///   and refuses `NotYet { NotRead }` if that declared native is unbound.
-/// - In cooked UPKs (`Engine.upk` / `WillowGame.upk`), `APawn::GetVehicle()` is a C++ virtual (not a `UFunction`),
-///   returning `Some(pawn)` on `Engine.Vehicle` subclasses and `None` on non-vehicle pawns.
+/// `Pawn.GetVehicle()` helper (section 4.3, UNVERIFIED): calls `GetVehicle` when declared as a loaded script function
+/// or bound native; returns `NotYet { NotRead }` when undeclared, cold (unloaded class code), or an unbound native.
 fn pawn_get_vehicle(vm: &mut Vm, pawn: ObjRef, who: &str) -> Result<Option<ObjRef>, VmError> {
-    if method_of(vm, pawn, "GetVehicle")?.is_some() {
-        let Some(f) = callable_method(vm, pawn, "GetVehicle")? else {
-            let cls = ow_attr::eval::class_path(&vm.space, pawn);
-            return Err(NotYet::not_read(
-                format!("{who}: GetVehicle on {cls} (no bound implementation)"),
-                RECORD_MAYA,
-            )
-            .into());
-        };
-        return match vm.call(f, Some(pawn), vec![])?.ret {
-            Value::Object(o) | Value::Interface(o) => Ok(o),
-            Value::None => Ok(None),
-            other => Err(script_error(
-                who,
-                format!("GetVehicle returned {}, expected an object reference", other.kind_name()),
-            )),
-        };
-    }
-    if is_a_checked(vm, pawn, ENGINE_VEHICLE, who)? {
-        Ok(Some(pawn))
-    } else {
-        Ok(None)
+    let Some(f) = callable_method(vm, pawn, "GetVehicle", who)? else {
+        let cls = ow_attr::eval::class_path(&vm.space, pawn);
+        return Err(NotYet::not_read(
+            format!("{who}: GetVehicle on {cls} (no bound implementation)"),
+            RECORD_MAYA,
+        )
+        .into());
+    };
+    match vm.call(f, Some(pawn), vec![])?.ret {
+        Value::Object(o) | Value::Interface(o) => Ok(o),
+        Value::None => Ok(None),
+        other => Err(script_error(
+            who,
+            format!("GetVehicle returned {}, expected an object reference", other.kind_name()),
+        )),
     }
 }
 
-/// `Vehicle.IsAttachedRiderSeat()` virtual helper (section 4.3 step 4): invokes a bound/script override when present;
-/// otherwise returns `false` for `WillowGame.WillowVehicle` (and its subclasses) or exact
-/// `WillowGame.WillowVehicleBase`, and refuses `NotYet { NotRead }` for any other vehicle/seat class with no bound
-/// implementation.
+/// `Vehicle.IsAttachedRiderSeat()` helper (section 4.3 step 4): invokes a loaded script or bound native override when
+/// present; refuses `NotYet { NotRead }` when class code is cold; otherwise returns `false` for
+/// `WillowGame.WillowVehicle` (and its subclasses) or exact `WillowGame.WillowVehicleBase`, and refuses
+/// `NotYet { NotRead }` for any other vehicle/seat class with no bound implementation.
 fn vehicle_is_attached_rider_seat(vm: &mut Vm, vehicle: ObjRef, who: &str) -> Result<bool, VmError> {
-    if let Some(f) = callable_method(vm, vehicle, "IsAttachedRiderSeat")? {
+    if let Some(f) = callable_method(vm, vehicle, "IsAttachedRiderSeat", who)? {
         return match vm.call(f, Some(vehicle), vec![])?.ret {
             Value::Bool(b) => Ok(b),
             other => Err(script_error(
@@ -599,8 +667,16 @@ fn skill_expression_off(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
         return Ok(Value::Bool(false));
     }
     require_resident(c.vm, game, WHO, "WillowGameInfo")?;
-    let Some(manager) = super::manager::get_skill_manager(c.vm, game)? else {
-        return Ok(Value::Bool(false));
+    let manager = match scalar_object(c.vm, game, "GlobalSkillManager", WHO)? {
+        Some(m) => m,
+        None => {
+            // Check `Role` for skipped decode before delegating to `get_skill_manager`.
+            let _ = scalar_byte(c.vm, game, "Role", WHO)?;
+            let Some(m) = super::manager::get_skill_manager(c.vm, game)? else {
+                return Ok(Value::Bool(false));
+            };
+            m
+        }
     };
     let is_running = is_skill_active_strict(c.vm, manager, ctrl, skill_def, WHO)?;
     let holds = if skill_state == 0 {

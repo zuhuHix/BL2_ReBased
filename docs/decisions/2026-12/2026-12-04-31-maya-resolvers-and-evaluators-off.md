@@ -4,8 +4,8 @@ AI-assisted (Antigravity). Lane IMPL-MAYA-RESOLVERS-AND-EVALUATORS, branched fro
 room: implemented from `docs/verification/NATIVE_KILL_XP_AND_MAYA_RESOLVERS.md` (PR #848, sections 3, 4, 5.2, and 5.3)
 alone; this lane did not read the executable, `local/analysis/`, Ghidra, or REA output. No real-game session was run.
 **Every rule is UNVERIFIED in the running game.** `ParityMode::Off` only; `ParityMode::Reference` is unchanged. Only
-`crates/ow-attr/`, `crates/ow-skills/`, and `crates/ow-world/src/query.rs` (plus this decision file) were modified;
-`crates/ow-combat/` and `crates/ow-cli/` are untouched.
+`crates/ow-attr/`, `crates/ow-skills/`, `crates/ow-world/src/query.rs`, and `crates/ow-world/src/pools.rs` (plus this
+decision file) were modified; `crates/ow-combat/` and `crates/ow-cli/` are untouched.
 
 - **What was decided**, in `crates/ow-attr/` (`api.rs`, `context_resolvers/maya.rs`, `actors.rs`, `pending.rs`,
   `mod.rs`):
@@ -16,7 +16,7 @@ alone; this lane did not read the executable, `local/analysis/`, Ghidra, or REA 
     `GlobalSkillManager` (refusing `NotPorted` when `GlobalSkillManager == None` on `ROLE_Authority`, returning `None`
     when non-authority), then scans `SkillEffectManager.ActiveSkills` from index 0 for the first matching
     `SkillInstigator == Controller` and case-insensitive `Definition.ObjectName` from `AssociatedSkill` (or
-    `AssociatedSkillPathName.PathComponentNames[5]`, the leaf `FName` slot of `Core.Object.NameBasedObjectPath`, when
+    `AssociatedSkillPathName.PathComponentNames[5]`, the leaf name slot of `Core.Object.NameBasedObjectPath`, when
     `AssociatedSkill == None`; reconciled PR #848 @ `081f626` section 3.1) regardless of `SkillState`. `Reference`
     stays `NotRead`.
   - **`WillowGame.WillowMindAttributeContextResolver` (section 3.2, Off):** `WillowGame.WillowMind` returns itself; any
@@ -90,7 +90,24 @@ alone; this lane did not read the executable, `local/analysis/`, Ghidra, or REA 
 - **Sync with reconciled #848 (`081f626`, 2026-12-04):**
   - Replaced string splitting / `Class'...'` unwrapping in `crates/ow-attr/src/context_resolvers/maya.rs` with reading
     `AssociatedSkillPathName` as a scalar `Core.Object.NameBasedObjectPath` struct and indexing
-    `PathComponentNames[5]` (the leaf `FName` slot, strict `array_dim == 1` on the struct property and `array_dim > 5`
+    `PathComponentNames[5]` (the leaf name slot, strict `array_dim == 1` on the struct property and `array_dim > 5`
     bounds check on `PathComponentNames`). Updated `crates/ow-attr/src/context_resolvers/maya_tests.rs` to declare
     `Core.Object.NameBasedObjectPath` (`PathComponentNames[6]` + `IsSubobjectMask`) and test slot-5 lookup, empty/None
     slot-5 handling, and short-array `BadData` rejection.
+- **Review r2 (Sol high r1 fixes, 2026-12-06):**
+  - **Skipped-decode guards (`maya.rs`, `evaluators.rs`):** every scalar/array/struct property read now checks
+    `DefStore::is_skipped_or_inherited` (covering direct, inherited, and nested struct decode skips such as
+    `AssociatedSkillPathName`) and refuses with `NotYet { NotRead }` instead of reading default slot values.
+  - **Read-only pool adapter & proficiency query (`pools.rs`, `query.rs`, `tree.rs`):** `pools.rs`'s
+    `ReadOnlyAttrWorld::engine_query` now dispatches `CurrentProficiencySkillDefinition` and `StatusEffectsComponent`
+    through `WorldQuery`'s read-only handler table (returning `LayerAbsent` when unregistered), and
+    `register_current_proficiency_skill_query` registers both ordinary and strictly read-only handlers via
+    `register_with_read_only`.
+  - **`PlayerSkillTree.Initialize` proficiencies (`tree.rs`, Off only):** in `ParityMode::Off`, `Initialize` reads
+    `GlobalsDefinition.WeaponProficiencySkills` (when the world has globals resolving to a `GlobalsDefinition` that
+    declares it) and passes it to `SkillTree::initialize` so normally initialized trees answer
+    `CurrentProficiencySkillDefinition` without hand-inserting into `Trees`; `ParityMode::Reference` stays untouched.
+  - **Clean-room `GetVehicle` & load-free method preflight (`evaluators.rs`):** removed the unsupported undeclared
+    `GetVehicle` fallback and C++ symbol comments so undeclared or unbound `GetVehicle` returns `NotYet { NotRead }`;
+    switched `callable_method` (and Off `call_bool_loaded`) to `Vm::find_loaded_method` + `Vm::is_bound_unaudited` so
+    preflight refusals never load cold class code (`vm.class_code_loads()` unchanged).

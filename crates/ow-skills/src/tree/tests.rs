@@ -672,6 +672,138 @@ fn current_proficiency_skill_query_routes_through_world_query_engine_query() {
             .unwrap(),
         Some(p1)
     );
+    // Read-only handler counterpart is also registered and returns the same result without mutating VM state.
+    let ro = q
+        .borrow()
+        .read_only_handler(QueryKind::CurrentProficiencySkillDefinition)
+        .expect("register_current_proficiency_skill_query must register a read-only handler");
+    assert_eq!(
+        ro(EngineQuery::CurrentProficiencySkillDefinition, tree_obj, &vm.space, Some(&vm.defs)).unwrap(),
+        Some(p1)
+    );
+}
+
+#[test]
+fn player_skill_tree_initialize_wires_globals_proficiencies_in_off_and_preserves_reference() {
+    use ow_attr::api::{AttrError, AttrWorld, EngineQuery};
+    use ow_attr::registry::AttributeSystem;
+    use ow_core::ParityMode;
+    use ow_core::notyet::Missing;
+    use ow_defs::DefStore;
+    use ow_object::ids::PropAddr;
+    use ow_vm::api::{NativePack, Vm};
+    use ow_world::query::{QueryKind, install as install_query};
+
+    let build_vm = |mode: ParityMode| {
+        let mut t = build();
+        let def = t.tree;
+        let p1 = t.fx.skill("Pkg.Prof1", "P1", "SKILL_TYPE_Proficiency", 50);
+        let p2 = t.fx.skill("Pkg.Prof2", "P2", "SKILL_TYPE_Proficiency", 50);
+
+        let object = t.fx.object;
+        let obj_kind = PropKind::Object { class: object };
+        let gdef_c = t.fx.define(
+            "WillowGame.GlobalsDefinition",
+            None,
+            vec![("WeaponProficiencySkills", PropKind::Array(Box::new(obj_kind.clone())))],
+        );
+        let globals_c = t.fx.define(
+            "WillowGame.WillowGlobals",
+            None,
+            vec![("TheGlobalsDefinition", PropKind::Object { class: gdef_c })],
+        );
+        let gdef = t.fx.obj("WillowGame.GlobalsDefinition", "GD_Globals");
+        let globals = t.fx.obj("WillowGame.WillowGlobals", "WillowGlobals_0");
+        let tree_obj = t.fx.obj("WillowGame.PlayerSkillTree", "PlayerSkillTree_0");
+
+        let p_profs = t.fx.w.space.prop(gdef_c, "WeaponProficiencySkills").unwrap();
+        t.fx.w
+            .space
+            .write(
+                gdef,
+                PropAddr::scalar(p_profs),
+                Value::array(vec![Value::Object(Some(p1)), Value::Object(Some(p2))]),
+            )
+            .unwrap();
+        let p_the_gd = t.fx.w.space.prop(globals_c, "TheGlobalsDefinition").unwrap();
+        t.fx.w
+            .space
+            .write(globals, PropAddr::scalar(p_the_gd), Value::Object(Some(gdef)))
+            .unwrap();
+
+        let space = std::mem::take(&mut t.fx.w.space);
+        let mut vm = Vm::new(
+            space,
+            DefStore::new_empty(),
+            Rc::new(AttributeSystem::new_empty()),
+            mode,
+        );
+        let q = install_query(&mut vm).unwrap();
+        q.borrow_mut().set_globals(globals);
+        let f_init = declare(&mut vm, NATIVE_PATHS[0], vec![obj_kind.clone()], None);
+        let f_set_grade = declare(
+            &mut vm,
+            NATIVE_PATHS[2],
+            vec![obj_kind, PropKind::Int],
+            Some(PropKind::Bool),
+        );
+        Pack.register(&mut vm).unwrap();
+        (vm, q, tree_obj, def, p1, p2, f_init, f_set_grade)
+    };
+
+    // Off: normal PlayerSkillTree.Initialize reads GlobalsDefinition.WeaponProficiencySkills -> CurrentProficiencySkillDefinition works!
+    {
+        let (mut vm, q, tree_obj, def, p1, p2, f_init, f_set_grade) = build_vm(ParityMode::Off);
+        vm.call(f_init, Some(tree_obj), vec![Value::Object(Some(def))]).unwrap();
+        assert_eq!(
+            vm.engine_query(EngineQuery::CurrentProficiencySkillDefinition, tree_obj)
+                .unwrap(),
+            None,
+            "initialized with proficiencies from GlobalsDefinition, none trained yet -> Ok(None)"
+        );
+
+        assert_eq!(
+            vm.call(f_set_grade, Some(tree_obj), vec![Value::Object(Some(p2)), Value::Int(2)])
+                .unwrap()
+                .ret,
+            Value::Bool(true)
+        );
+        assert_eq!(
+            vm.engine_query(EngineQuery::CurrentProficiencySkillDefinition, tree_obj)
+                .unwrap(),
+            Some(p2)
+        );
+
+        assert_eq!(
+            vm.call(f_set_grade, Some(tree_obj), vec![Value::Object(Some(p1)), Value::Int(1)])
+                .unwrap()
+                .ret,
+            Value::Bool(true)
+        );
+        assert_eq!(
+            vm.engine_query(EngineQuery::CurrentProficiencySkillDefinition, tree_obj)
+                .unwrap(),
+            Some(p1)
+        );
+        let ro = q
+            .borrow()
+            .read_only_handler(QueryKind::CurrentProficiencySkillDefinition)
+            .unwrap();
+        assert_eq!(
+            ro(EngineQuery::CurrentProficiencySkillDefinition, tree_obj, &vm.space, Some(&vm.defs)).unwrap(),
+            Some(p1)
+        );
+    }
+
+    // Reference: PlayerSkillTree.Initialize stays untouched (passes None for proficiencies -> NotRead).
+    {
+        let (mut vm, _q, tree_obj, def, _p1, _p2, f_init, _f_set_grade) = build_vm(ParityMode::Reference);
+        vm.call(f_init, Some(tree_obj), vec![Value::Object(Some(def))]).unwrap();
+        assert!(matches!(
+            vm.engine_query(EngineQuery::CurrentProficiencySkillDefinition, tree_obj),
+            Err(AttrError::NotYet(ref n)) if n.missing == Missing::NotRead
+        ));
+    }
 }
 
 /// Helper: declares `AllSkillsOfType`, `AllSkills`, and `HasTrainedASkillOfType` on `WillowGame.PlayerSkillTree`.

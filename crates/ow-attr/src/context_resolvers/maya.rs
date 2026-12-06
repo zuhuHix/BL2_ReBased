@@ -75,10 +75,12 @@ fn require_resident(
     Ok(())
 }
 
-/// Resolves property `name` on `o`'s class, requiring `array_dim == 1`. Undeclared -> `NotYet { NotRead }`;
+/// Resolves property `name` on `o`'s class, requiring `array_dim == 1` and refusing any property whose decode was
+/// skipped (directly or inherited through its archetype/class default). Undeclared or skipped -> `NotYet { NotRead }`;
 /// `array_dim != 1` -> `AttrError::BadData`.
 fn scalar_decl(
     space: &ObjectSpace,
+    defs: Option<&DefStore>,
     o: ObjRef,
     name: &str,
     who: &'static str,
@@ -96,17 +98,29 @@ fn scalar_decl(
             decl.array_dim
         )));
     }
+    if defs.is_some_and(|d| d.is_skipped_or_inherited(space, o, prop)) {
+        return Err(NotYet::not_read(
+            format!(
+                "{who}: {}.{} was skipped during decode",
+                crate::eval::class_path(space, o),
+                name
+            ),
+            RECORD_MAYA,
+        )
+        .into());
+    }
     Ok((prop, decl.kind.clone()))
 }
 
-/// Reads scalar object/interface property `name` on `o` with `array_dim == 1` validation.
+/// Reads scalar object/interface property `name` on `o` with `array_dim == 1` and skipped-decode validation.
 fn scalar_object(
     space: &ObjectSpace,
+    defs: Option<&DefStore>,
     o: ObjRef,
     name: &str,
     who: &'static str,
 ) -> Result<Option<ObjRef>, AttrError> {
-    let (prop, kind) = scalar_decl(space, o, name, who)?;
+    let (prop, kind) = scalar_decl(space, defs, o, name, who)?;
     if !matches!(kind, PropKind::Object { .. } | PropKind::Interface { .. }) {
         return Err(bad(format!(
             "{who}: property {name} is declared as {kind:?}, expected an object reference"
@@ -121,14 +135,15 @@ fn scalar_object(
     }
 }
 
-/// Reads scalar byte property `name` on `o` with `array_dim == 1` validation.
+/// Reads scalar byte property `name` on `o` with `array_dim == 1` and skipped-decode validation.
 fn scalar_byte(
     space: &ObjectSpace,
+    defs: Option<&DefStore>,
     o: ObjRef,
     name: &str,
     who: &'static str,
 ) -> Result<u8, AttrError> {
-    let (prop, kind) = scalar_decl(space, o, name, who)?;
+    let (prop, kind) = scalar_decl(space, defs, o, name, who)?;
     if !matches!(kind, PropKind::Byte { .. } | PropKind::ByteAttribute { .. }) {
         return Err(bad(format!(
             "{who}: property {name} is declared as {kind:?}, expected a byte"
@@ -143,7 +158,7 @@ fn scalar_byte(
     }
 }
 
-/// Index of the leaf `FName` slot in `Core.Object.NameBasedObjectPath.PathComponentNames[6]`
+/// Index of the leaf name slot in `Core.Object.NameBasedObjectPath.PathComponentNames[6]`
 /// (reconciled `NATIVE_KILL_XP_AND_MAYA_RESOLVERS.md` section 3.1, PR #848 @ `081f626`).
 const NAME_BASED_PATH_LEAF_SLOT: usize = 5;
 
@@ -153,16 +168,17 @@ fn object_leaf_name(space: &ObjectSpace, o: ObjRef) -> Result<String, AttrError>
     Ok(space.names.text(name).into_owned())
 }
 
-/// Reads the leaf `FName` from `AssociatedSkillPathName.PathComponentNames[5]` (`Core.Object.NameBasedObjectPath`,
+/// Reads the leaf name from `AssociatedSkillPathName.PathComponentNames[5]` (`Core.Object.NameBasedObjectPath`,
 /// reconciled PR #848 @ `081f626` section 3.1). Requires `AssociatedSkillPathName` to be a scalar (`array_dim == 1`)
-/// `Struct` whose `PathComponentNames` field is a `Name` array containing slot 5. Returns `Ok(None)` when slot 5 is
-/// empty or `"None"`.
+/// `Struct` (not skipped during decode, including nested struct taint) whose `PathComponentNames` field is a `Name`
+/// array containing slot 5. Returns `Ok(None)` when slot 5 is empty or `"None"`.
 fn associated_skill_path_leaf(
     space: &ObjectSpace,
+    defs: Option<&DefStore>,
     resolver: ObjRef,
     who: &'static str,
 ) -> Result<Option<String>, AttrError> {
-    let (prop, kind) = scalar_decl(space, resolver, "AssociatedSkillPathName", who)?;
+    let (prop, kind) = scalar_decl(space, defs, resolver, "AssociatedSkillPathName", who)?;
     if !matches!(kind, PropKind::Struct(_)) {
         return Err(bad(format!(
             "{who}: property AssociatedSkillPathName is declared as {kind:?}, expected a NameBasedObjectPath struct"
@@ -245,20 +261,20 @@ fn skill_manager_from_world_info(
     who: &'static str,
 ) -> Result<Option<ObjRef>, AttrError> {
     require_resident(space, defs, world_info, who, "WorldInfo")?;
-    let Some(game) = scalar_object(space, world_info, "Game", who)? else {
+    let Some(game) = scalar_object(space, defs, world_info, "Game", who)? else {
         return Ok(None);
     };
     if !is_a(space, game, WILLOW_GAME_INFO)? {
         return Ok(None);
     }
     require_resident(space, defs, game, who, "WillowGameInfo")?;
-    if let Some(manager) = scalar_object(space, game, "GlobalSkillManager", who)? {
+    if let Some(manager) = scalar_object(space, defs, game, "GlobalSkillManager", who)? {
         require_resident(space, defs, manager, who, "SkillEffectManager")?;
         return Ok(Some(manager));
     }
     // `WillowGameInfo.GetSkillManager()` spawns a manager on authority (`ROLE_Authority == 3`) and returns `None`
     // otherwise (NATIVE_SKILL_MANAGER.md). Spawning is a write, refused from read-only `ow-attr`.
-    let role = scalar_byte(space, game, "Role", who)?;
+    let role = scalar_byte(space, defs, game, "Role", who)?;
     if role == ROLE_AUTHORITY {
         return Err(NotYet::not_ported(
             format!("{who}: lazy spawning SkillEffectManager on authority when GlobalSkillManager is None"),
@@ -271,7 +287,7 @@ fn skill_manager_from_world_info(
 
 /// `SkillEffectManager.GetActiveSkillForInstigatorByName(Controller, Name)` (section 3.1 step 5): scans `ActiveSkills`
 /// from index 0 to `Length - 1` and returns the first non-None `Skill` whose `Definition != None`,
-/// `SkillInstigator == controller`, and `Definition.ObjectName == name` (case-insensitive `FName`), regardless of
+/// `SkillInstigator == controller`, and `Definition.ObjectName == name` (case-insensitive name), regardless of
 /// `SkillState`.
 fn active_skill_for_instigator_by_name(
     space: &ObjectSpace,
@@ -281,7 +297,7 @@ fn active_skill_for_instigator_by_name(
     target_name: &str,
     who: &'static str,
 ) -> Result<Option<ObjRef>, AttrError> {
-    let (prop, kind) = scalar_decl(space, manager, "ActiveSkills", who)?;
+    let (prop, kind) = scalar_decl(space, defs, manager, "ActiveSkills", who)?;
     if !matches!(&kind, PropKind::Array(inner) if matches!(**inner, PropKind::Object { .. })) {
         return Err(bad(format!(
             "{who}: ActiveSkills is declared as {kind:?}, expected an array of object references"
@@ -306,10 +322,10 @@ fn active_skill_for_instigator_by_name(
             }
         };
         require_resident(space, defs, skill, who, "Skill")?;
-        let Some(def) = scalar_object(space, skill, "Definition", who)? else {
+        let Some(def) = scalar_object(space, defs, skill, "Definition", who)? else {
             continue;
         };
-        let instigator = scalar_object(space, skill, "SkillInstigator", who)?;
+        let instigator = scalar_object(space, defs, skill, "SkillInstigator", who)?;
         if instigator != Some(controller) {
             continue;
         }
@@ -438,17 +454,17 @@ pub(crate) fn skill_off_read_only(
         return Ok(Some(s));
     }
     require_resident(space, defs, s, WHO, "Controller")?;
-    let Some(world_info) = scalar_object(space, s, "WorldInfo", WHO)? else {
+    let Some(world_info) = scalar_object(space, defs, s, "WorldInfo", WHO)? else {
         return Ok(Some(s));
     };
     let Some(manager) = skill_manager_from_world_info(space, defs, world_info, WHO)? else {
         return Ok(None);
     };
     require_resident(space, defs, resolver, WHO, "SkillAttributeContextResolver")?;
-    let target_name = if let Some(assoc) = scalar_object(space, resolver, "AssociatedSkill", WHO)? {
+    let target_name = if let Some(assoc) = scalar_object(space, defs, resolver, "AssociatedSkill", WHO)? {
         object_leaf_name(space, assoc)?
     } else {
-        let Some(leaf) = associated_skill_path_leaf(space, resolver, WHO)? else {
+        let Some(leaf) = associated_skill_path_leaf(space, defs, resolver, WHO)? else {
             return Ok(None);
         };
         leaf
@@ -499,7 +515,7 @@ pub(crate) fn willow_mind_off_read_only(
         }
         if is_a(space, cur, PAWN)? {
             require_resident(space, defs, cur, WHO, "Pawn")?;
-            let Some(ctrl) = scalar_object(space, cur, "Controller", WHO)? else {
+            let Some(ctrl) = scalar_object(space, defs, cur, "Controller", WHO)? else {
                 return Ok(None);
             };
             return if is_a(space, ctrl, WILLOW_MIND)? {
@@ -510,7 +526,7 @@ pub(crate) fn willow_mind_off_read_only(
         }
         if is_a(space, cur, ACTOR)? {
             require_resident(space, defs, cur, WHO, "Actor")?;
-            let Some(owner) = scalar_object(space, cur, "Owner", WHO)? else {
+            let Some(owner) = scalar_object(space, defs, cur, "Owner", WHO)? else {
                 return Ok(None);
             };
             cur = owner;
@@ -628,10 +644,10 @@ impl ContextResolver for CurrentProficiencySkill {
                 return Ok(Some(s));
             }
             require_resident(space, defs, s, WHO, "WillowPlayerController")?;
-            let Some(world_info) = scalar_object(space, s, "WorldInfo", WHO)? else {
+            let Some(world_info) = scalar_object(space, defs, s, "WorldInfo", WHO)? else {
                 return Ok(Some(s));
             };
-            let Some(tree) = scalar_object(space, s, "PlayerSkillTree", WHO)? else {
+            let Some(tree) = scalar_object(space, defs, s, "PlayerSkillTree", WHO)? else {
                 return Ok(Some(s));
             };
             let Some(manager) = skill_manager_from_world_info(space, defs, world_info, WHO)? else {
@@ -677,10 +693,10 @@ impl ContextResolver for CurrentProficiencySkill {
             return Ok(Some(s));
         }
         require_resident(space, defs, s, WHO, "WillowPlayerController")?;
-        let Some(world_info) = scalar_object(space, s, "WorldInfo", WHO)? else {
+        let Some(world_info) = scalar_object(space, defs, s, "WorldInfo", WHO)? else {
             return Ok(Some(s));
         };
-        let Some(tree) = scalar_object(space, s, "PlayerSkillTree", WHO)? else {
+        let Some(tree) = scalar_object(space, defs, s, "PlayerSkillTree", WHO)? else {
             return Ok(Some(s));
         };
         let Some(manager) = skill_manager_from_world_info(space, defs, world_info, WHO)? else {

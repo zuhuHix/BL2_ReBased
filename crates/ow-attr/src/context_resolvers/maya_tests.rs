@@ -744,3 +744,137 @@ fn resolve_read_only_matches_off_and_reference_for_all_four_maya_resolvers() {
         Err(AttrError::NotYet(n)) if n.missing == Missing::NotRead && n.record == SECTION_5_UNREAD
     ));
 }
+
+#[test]
+fn skill_resolver_off_refuses_direct_inherited_and_nested_skipped_properties() {
+    use ow_core::ObjectPath;
+    use ow_package::testkit::{Export, ints, script::ScriptToy};
+
+    let dir = std::env::temp_dir().join(format!(
+        "ow-attr-maya-skipped-{}-{}",
+        std::process::id(),
+        TAG.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let willow_pkg = {
+        use ow_package::testkit::reflect::PropSpec;
+        let mut d = Declarations::new(&["Object", "Struct", "Name"]);
+        let obj = d.cls("Object", 0);
+        let path_struct = d.struct_("NameBasedObjectPath", None);
+        let mut p_spec = PropSpec::new("Name", path_struct, "PathComponentNames");
+        p_spec.dim = 6;
+        d.prop_with(&p_spec);
+        let resolver_c = d.cls("SkillAttributeContextResolver", obj);
+        d.prop("Object", resolver_c, "AssociatedSkill", obj);
+        d.prop("Struct", resolver_c, "AssociatedSkillPathName", path_struct);
+        d.build()
+    };
+
+    let data_pkg = {
+        let mut t = ScriptToy::with_imports(&["Class"]);
+        let pkg = t.p.add_import("Core", "Package", 0, "WillowGame");
+        let res_imp = t.p.add_import("Core", "Class", pkg, "SkillAttributeContextResolver");
+
+        // 1. Direct skip on AssociatedSkill (malformed 1-byte ObjectProperty tag).
+        let mut arch_body = ints(&[0]);
+        arch_body.extend(t.p.tag("AssociatedSkill", "ObjectProperty", &[0x01]));
+        arch_body.extend_from_slice(&t.none);
+        let arch = t.p.add_export(res_imp, "Arch_SkippedAssoc", arch_body);
+
+        // 2. Child inherits skipped AssociatedSkill from archetype (own export skips nothing).
+        let mut child_body = ints(&[0]);
+        child_body.extend_from_slice(&t.none);
+        let mut child_exp = Export::new(res_imp, "Child_InheritsSkippedAssoc", child_body);
+        child_exp.archetype = arch;
+        t.p.add_export_with(child_exp);
+
+        // 3. Nested struct decode skip inside AssociatedSkillPathName (malformed NameProperty inside struct taints
+        //    the enclosing AssociatedSkillPathName property; AssociatedSkill is None).
+        let mut nested_body = t.p.tag("PathComponentNames", "NameProperty", &[0x01]);
+        nested_body.extend_from_slice(&t.none);
+        let mut path_body = ints(&[0]);
+        path_body.extend(t.p.struct_tag("AssociatedSkillPathName", "NameBasedObjectPath", &nested_body));
+        path_body.extend_from_slice(&t.none);
+        t.p.add_export(res_imp, "Res_SkippedPath", path_body);
+
+        t.build()
+    };
+
+    let defs = DefStore::from_synthetic(
+        &dir,
+        &[("WillowGame.upk", willow_pkg.as_slice()), ("GD_MayaSkip.upk", data_pkg.as_slice())],
+        IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+    )
+    .unwrap();
+
+    let mut m = maya_world();
+    m.w.defs = Some(defs);
+
+    let res_direct = m
+        .w
+        .defs
+        .as_mut()
+        .unwrap()
+        .find(&mut m.w.space, &ObjectPath::parse("GD_MayaSkip.Arch_SkippedAssoc").unwrap())
+        .unwrap()
+        .unwrap();
+    let res_inherited = m
+        .w
+        .defs
+        .as_mut()
+        .unwrap()
+        .find(
+            &mut m.w.space,
+            &ObjectPath::parse("GD_MayaSkip.Child_InheritsSkippedAssoc").unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+    let res_path = m
+        .w
+        .defs
+        .as_mut()
+        .unwrap()
+        .find(&mut m.w.space, &ObjectPath::parse("GD_MayaSkip.Res_SkippedPath").unwrap())
+        .unwrap()
+        .unwrap();
+
+    let res_cls = m.w.space.heap.get(res_direct).unwrap().class;
+    let p_assoc = m.w.space.prop(res_cls, "AssociatedSkill").unwrap();
+    let p_path = m.w.space.prop(res_cls, "AssociatedSkillPathName").unwrap();
+    assert!(m.w.defs.as_ref().unwrap().is_skipped_or_inherited(&m.w.space, res_direct, p_assoc));
+    assert!(m.w.defs.as_ref().unwrap().is_skipped_or_inherited(&m.w.space, res_inherited, p_assoc));
+    assert!(m.w.defs.as_ref().unwrap().is_skipped_or_inherited(&m.w.space, res_path, p_path));
+
+    let wi = m.w.obj(m.world_info_c, "WI");
+    let game = m.w.obj(m.willow_game_c, "WG");
+    let mgr = m.w.obj(m.manager_c, "Mgr");
+    let ctrl = m.w.obj(m.controller, "Ctrl");
+    m.w.link(ctrl, "WorldInfo", wi);
+    m.w.link(wi, "Game", game);
+    m.w.link(game, "GlobalSkillManager", mgr);
+
+    let attr = m.w.obj(m.object, "Attr");
+    for (label, resolver) in [
+        ("direct AssociatedSkill skip", res_direct),
+        ("inherited AssociatedSkill skip", res_inherited),
+        ("nested skipped AssociatedSkillPathName", res_path),
+    ] {
+        let r_impl = m.sys.context_resolver(&m.w.space, resolver).unwrap();
+        let before_writes = m.w.space.heap.committed_writes();
+        let before_loads = m.w.defs.as_ref().unwrap().load_transitions();
+        let err = {
+            let mut cx = EvalCx::new(&mut m.w);
+            r_impl.resolve(&m.sys, resolver, attr, Some(ctrl), &mut cx).unwrap_err()
+        };
+        assert!(
+            matches!(err, AttrError::NotYet(ref n) if n.missing == Missing::NotRead && n.what.contains("skipped")),
+            "{label}: expected NotRead for skipped property, got {err:?}"
+        );
+        assert_eq!(m.w.space.heap.committed_writes(), before_writes, "{label}: 0 writes");
+        assert_eq!(m.w.defs.as_ref().unwrap().load_transitions(), before_loads, "{label}: 0 loads");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

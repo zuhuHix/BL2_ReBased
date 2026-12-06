@@ -946,6 +946,141 @@ fn validate_tree_query_layout(
 /// on one VM.
 struct InitializeBound;
 
+/// Reads the authoritative proficiency skill list from `GlobalsDefinition.WeaponProficiencySkills` for
+/// `PlayerSkillTree.Initialize` in `ParityMode::Off` (`NATIVE_SKILLS.md` section 3,
+/// `NATIVE_KILL_XP_AND_MAYA_RESOLVERS.md` section 3.4, **UNVERIFIED**).
+///
+/// Returns `Ok(Some(list))` when the world's globals resolve to a `GlobalsDefinition` that declares
+/// `WeaponProficiencySkills`; returns `Ok(None)` when no globals/definition or no `WeaponProficiencySkills`
+/// declaration is present (preserving `proficiencies_read == false` so proficiency queries refuse with `NotRead`
+/// rather than guessing). Refuses with `NotYet { NotRead }` if `TheGlobalsDefinition`, `DefaultGlobalsDefinitionName`,
+/// or `WeaponProficiencySkills` was skipped during decode.
+fn read_globals_proficiencies(vm: &mut Vm, what: &str) -> Result<Option<Vec<ObjRef>>, VmError> {
+    use ow_world::query::WorldQuery;
+
+    let Some(query_svc) = vm.service::<WorldQuery>() else {
+        return Ok(None);
+    };
+    let globals = query_svc
+        .try_borrow()
+        .map_err(|_| VmError::ServiceBorrowed("ow_world::query::WorldQuery"))?
+        .globals();
+    let Some(globals) = globals else {
+        return Ok(None);
+    };
+    {
+        let mut cx = EvalCx::new(&mut *vm);
+        ensure_loaded(&mut cx, globals)?;
+    }
+
+    let globals_class = vm.space.heap.get(globals)?.class;
+    let mut gdef: Option<ObjRef> = None;
+    if let Some(p_gd) = vm.space.prop(globals_class, "TheGlobalsDefinition") {
+        let Some(decl) = vm.space.classes.decl(p_gd) else {
+            return Err(VmError::Script {
+                function: what.to_string(),
+                message: "TheGlobalsDefinition has no declaration".to_string(),
+            });
+        };
+        if decl.array_dim != 1 || !matches!(decl.kind, PropKind::Object { .. }) {
+            return Err(VmError::Script {
+                function: what.to_string(),
+                message: "TheGlobalsDefinition is not declared as a scalar object reference".to_string(),
+            });
+        }
+        if vm.defs.is_skipped_or_inherited(&vm.space, globals, p_gd) {
+            return Err(NotYet::not_read(
+                format!("{what}: WillowGlobals.TheGlobalsDefinition was skipped during decode"),
+                RECORD,
+            )
+            .into());
+        }
+        match vm.space.read(globals, PropAddr::scalar(p_gd))? {
+            Value::Object(o) => gdef = *o,
+            Value::None => gdef = None,
+            other => {
+                return Err(VmError::Script {
+                    function: what.to_string(),
+                    message: format!("TheGlobalsDefinition holds {}, expected object", other.kind_name()),
+                });
+            }
+        }
+    }
+    if gdef.is_none()
+        && let Some(p_name) = vm.space.prop(globals_class, "DefaultGlobalsDefinitionName")
+    {
+        if vm.defs.is_skipped_or_inherited(&vm.space, globals, p_name) {
+            return Err(NotYet::not_read(
+                format!("{what}: WillowGlobals.DefaultGlobalsDefinitionName was skipped during decode"),
+                RECORD,
+            )
+            .into());
+        }
+        let cx = EvalCx::new(&mut *vm);
+        gdef = cx.world.globals_definition()?;
+    }
+
+    let Some(gdef) = gdef else {
+        return Ok(None);
+    };
+    {
+        let mut cx = EvalCx::new(&mut *vm);
+        ensure_loaded(&mut cx, gdef)?;
+    }
+    let gdef_class = vm.space.heap.get(gdef)?.class;
+    let Some(p_prof) = vm.space.prop(gdef_class, "WeaponProficiencySkills") else {
+        return Ok(None);
+    };
+    let Some(decl) = vm.space.classes.decl(p_prof) else {
+        return Err(VmError::Script {
+            function: what.to_string(),
+            message: "WeaponProficiencySkills has no declaration".to_string(),
+        });
+    };
+    if decl.array_dim != 1
+        || !matches!(&decl.kind, PropKind::Array(inner) if matches!(**inner, PropKind::Object { .. }))
+    {
+        return Err(VmError::Script {
+            function: what.to_string(),
+            message: format!(
+                "WeaponProficiencySkills is declared as {:?}[{}], expected array of object references",
+                decl.kind, decl.array_dim
+            ),
+        });
+    }
+    if vm.defs.is_skipped_or_inherited(&vm.space, gdef, p_prof) {
+        return Err(NotYet::not_read(
+            format!("{what}: GlobalsDefinition.WeaponProficiencySkills was skipped during decode"),
+            RECORD,
+        )
+        .into());
+    }
+    let val = vm.space.read(gdef, PropAddr::scalar(p_prof))?;
+    let Some(items) = val.elements() else {
+        return Err(VmError::Script {
+            function: what.to_string(),
+            message: format!("WeaponProficiencySkills holds {}, expected array", val.kind_name()),
+        });
+    };
+    let mut profs = Vec::with_capacity(items.len());
+    for entry in items {
+        match entry {
+            Value::Object(Some(o)) => profs.push(*o),
+            Value::Object(None) | Value::None => {}
+            other => {
+                return Err(VmError::Script {
+                    function: what.to_string(),
+                    message: format!(
+                        "WeaponProficiencySkills entry holds {}, expected object reference",
+                        other.kind_name()
+                    ),
+                });
+            }
+        }
+    }
+    Ok(Some(profs))
+}
+
 /// Binds `WillowGame.PlayerSkillTree.Initialize` idempotently (zero duplicate keys and zero `native_shadows()`
 /// when both [`Pack`] and [`init::Pack`] register on one VM).
 pub fn register_initialize(vm: &mut Vm) -> Result<(), VmError> {
@@ -975,10 +1110,18 @@ pub fn register_initialize(vm: &mut Vm) -> Result<(), VmError> {
                 )
                 .into());
             };
+            let d = {
+                let mut cx = EvalCx::new(&mut *c.vm);
+                read_tree(&mut cx, def)?
+            };
+            let profs = if c.vm.parity == ParityMode::Off {
+                read_globals_proficiencies(c.vm, init)?
+            } else {
+                None
+            };
             let tree = {
                 let mut cx = EvalCx::new(&mut *c.vm);
-                let d = read_tree(&mut cx, def)?;
-                SkillTree::initialize(&mut cx, d, None)?
+                SkillTree::initialize(&mut cx, d, profs.as_deref())?
             };
             trees
                 .try_borrow_mut()
@@ -1526,7 +1669,7 @@ pub fn register_player_skill_query(vm: &mut Vm) -> Result<(), VmError> {
 ///   proficiency definitions (`proficiencies_read == false`).
 pub fn register_current_proficiency_skill_query(vm: &mut Vm) -> Result<(), VmError> {
     use ow_attr::api::{AttrError, EngineQuery};
-    use ow_world::query::{QueryFn, QueryKind, WorldQuery};
+    use ow_world::query::{QueryFn, QueryKind, ReadOnlyQueryFn, WorldQuery};
     let Some(q) = vm.service::<WorldQuery>() else {
         return Ok(());
     };
@@ -1537,7 +1680,7 @@ pub fn register_current_proficiency_skill_query(vm: &mut Vm) -> Result<(), VmErr
     if q.has_handler(QueryKind::CurrentProficiencySkillDefinition) {
         return Ok(());
     }
-    let handler: QueryFn = Rc::new(move |query, source, _w| {
+    let query_trees = |trees: &RefCell<Trees>, query: EngineQuery, source: ObjRef| -> Result<Option<ObjRef>, AttrError> {
         if !matches!(query, EngineQuery::CurrentProficiencySkillDefinition) {
             return Err(AttrError::World(format!(
                 "CurrentProficiencySkillDefinition handler received unexpected query {query:?}"
@@ -1558,8 +1701,12 @@ pub fn register_current_proficiency_skill_query(vm: &mut Vm) -> Result<(), VmErr
             Err(SkillError::NotYet(n)) => Err(AttrError::NotYet(n)),
             Err(other) => Err(AttrError::World(other.to_string())),
         }
-    });
-    q.register(QueryKind::CurrentProficiencySkillDefinition, handler)
+    };
+    let trees_ro = trees.clone();
+    let handler: QueryFn = Rc::new(move |query, source, _w| query_trees(&trees, query, source));
+    let ro_handler: ReadOnlyQueryFn =
+        Rc::new(move |query, source, _space, _defs| query_trees(&trees_ro, query, source));
+    q.register_with_read_only(QueryKind::CurrentProficiencySkillDefinition, handler, ro_handler)
 }
 
 /// Every entry of the static-array field `name` of the struct value `v` (a static-array field takes `array_dim`

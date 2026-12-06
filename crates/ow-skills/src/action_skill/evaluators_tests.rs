@@ -720,11 +720,11 @@ fn skill_expression_off_covers_active_paused_deactivated_under_both_run_states_a
     assert!(!r.vm.has_native(key), "SkillExpression stays unbound in Reference");
 }
 
-/// Cooked UPK layout regression: `Engine.upk`/`WillowGame.upk` declare no `GetVehicle` `UFunction` (it is a C++
-/// virtual on `APawn`); `VehiclePassengerExpressionEvaluator.Evaluate` resolves on-foot vs `WillowVehicle` driver
-/// vs `DrivenVehicle` without requiring a `GetVehicle` `UFunction`.
+/// Clean-room regression (MED-1 / Sol r1): when `GetVehicle` is undeclared on a pawn or vehicle class,
+/// `VehiclePassengerExpressionEvaluator.Evaluate` refuses with `NotYet { NotRead }` (no unsupported class fallback)
+/// with zero heap writes and zero loads.
 #[test]
-fn vehicle_passenger_off_cooked_upk_without_get_vehicle_ufunction() {
+fn vehicle_passenger_off_refuses_undeclared_get_vehicle_with_not_read() {
     let mut fx = Fx::new();
     let obj = PropKind::Object { class: fx.object };
     let actor_c = fx.define("Engine.Actor", None, vec![]);
@@ -749,21 +749,290 @@ fn vehicle_passenger_off_cooked_upk_without_get_vehicle_ufunction() {
     declare_fn(&mut vm, NATIVE_PATHS[6], vec![obj], Some(PropKind::Bool));
     Pack.register(&mut vm).unwrap();
 
-    // On foot: Pawn is WillowPawn (not Engine.Vehicle), DrivenVehicle is None -> bNotInVehicle.
-    set(&mut vm, wpc, "Pawn", Value::Object(Some(pawn)));
     set(&mut vm, eval, "bNotInVehicle", Value::Bool(true));
-    assert!(call_eval(&mut vm, NATIVE_PATHS[6], eval, Some(wpc)).unwrap());
-    set(&mut vm, eval, "bNotInVehicle", Value::Bool(false));
-    assert!(!call_eval(&mut vm, NATIVE_PATHS[6], eval, Some(wpc)).unwrap());
-
-    // Driving a WillowVehicle via DrivenVehicle fallback: bDriver -> true.
-    set(&mut vm, pawn, "DrivenVehicle", Value::Object(Some(veh)));
     set(&mut vm, eval, "bDriver", Value::Bool(true));
-    assert!(call_eval(&mut vm, NATIVE_PATHS[6], eval, Some(wpc)).unwrap());
+    for (label, target_pawn) in [("on-foot WillowPawn", pawn), ("WillowVehicle", veh)] {
+        set(&mut vm, wpc, "Pawn", Value::Object(Some(target_pawn)));
+        let before_writes = vm.space.heap.committed_writes();
+        let before_loads = vm.defs.load_transitions();
+        let before_code = vm.class_code_loads();
+        let err = call_eval(&mut vm, NATIVE_PATHS[6], eval, Some(wpc)).unwrap_err();
+        assert!(
+            matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead && n.what.contains("GetVehicle")),
+            "{label}: expected NotRead for undeclared GetVehicle, got {err:?}"
+        );
+        assert_eq!(vm.space.heap.committed_writes(), before_writes, "{label}: 0 writes");
+        assert_eq!(vm.defs.load_transitions(), before_loads, "{label}: 0 loads");
+        assert_eq!(vm.class_code_loads(), before_code, "{label}: 0 class code loads");
+    }
+}
 
-    // Directly possessing a WillowVehicle: bDriver -> true.
-    set(&mut vm, wpc, "Pawn", Value::Object(Some(veh)));
-    assert!(call_eval(&mut vm, NATIVE_PATHS[6], eval, Some(wpc)).unwrap());
+/// Sol r1 finding 5: `callable_method` uses `Vm::find_loaded_method` so a cold class (package code not yet loaded)
+/// refuses with `NotYet { NotRead }` without incrementing `vm.class_code_loads()`.
+#[test]
+fn callable_method_cold_refusal_loads_zero_class_code() {
+    use ow_defs::identity::IdentityPolicy;
+    use ow_object::heap::ObjectSpace;
+    use ow_package::testkit::script::ScriptToy;
+
+    let dir = std::env::temp_dir().join(format!(
+        "ow-skills-eval-cold-code-{}",
+        std::process::id(),
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let engine_pkg = {
+        let mut t = ScriptToy::new(&["Object"]);
+        let obj = t.class("Object", 0);
+        let actor = t.class("Actor", obj);
+        let pawn = t.class("Pawn", actor);
+        t.prop("Object", pawn, "DrivenVehicle", 0, obj);
+        let ctrl = t.class("Controller", actor);
+        t.prop("Object", ctrl, "Pawn", 0, pawn);
+        t.build()
+    };
+    let willow_pkg = {
+        let mut t = ScriptToy::new(&["Bool"]);
+        let eng = t.p.add_import("Core", "Package", 0, "Engine");
+        let obj = t.p.add_import("Core", "Class", eng, "Object");
+        let ctrl = t.p.add_import("Core", "Class", eng, "Controller");
+        let pawn = t.p.add_import("Core", "Class", eng, "Pawn");
+        let _wpc = t.class("WillowPlayerController", ctrl);
+        let _wpawn = t.class("WillowPawn", pawn);
+        let eval = t.class("VehiclePassengerExpressionEvaluator", obj);
+        t.prop("Bool", eval, "bNotInVehicle", 0, 0);
+        t.prop("Bool", eval, "bDriver", 0, 0);
+        t.prop("Bool", eval, "bPassenger", 0, 0);
+        t.prop("Bool", eval, "bAttachedRider", 0, 0);
+        t.build()
+    };
+
+    let defs = DefStore::from_synthetic(
+        &dir,
+        &[("Engine.upk", engine_pkg.as_slice()), ("WillowGame.upk", willow_pkg.as_slice())],
+        IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+    )
+    .unwrap();
+    let mut vm = Vm::new(
+        ObjectSpace::new(),
+        defs,
+        Rc::new(AttributeSystem::standard().unwrap()),
+        ParityMode::Off,
+    );
+    let obj_c = vm.defs.class_id(&mut vm.space, "Engine.Object").unwrap();
+    let wpc_c = vm.defs.class_id(&mut vm.space, "WillowGame.WillowPlayerController").unwrap();
+    let wpawn_c = vm.defs.class_id(&mut vm.space, "WillowGame.WillowPawn").unwrap();
+    let eval_c = vm
+        .defs
+        .class_id(&mut vm.space, "WillowGame.VehiclePassengerExpressionEvaluator")
+        .unwrap();
+    assert_eq!(
+        vm.find_loaded_method(wpawn_c, "GetVehicle", None),
+        None,
+        "WillowPawn class code must still be cold before Evaluate"
+    );
+
+    declare_fn(&mut vm, NATIVE_PATHS[6], vec![PropKind::Object { class: obj_c }], Some(PropKind::Bool));
+    Pack.register(&mut vm).unwrap();
+
+    let wpc = vm.instantiate(wpc_c, "Wpc").unwrap();
+    let pawn = vm.instantiate(wpawn_c, "MayaPawn").unwrap();
+    let eval = vm.instantiate(eval_c, "VehEval").unwrap();
+    set(&mut vm, wpc, "Pawn", Value::Object(Some(pawn)));
+
+    let before_code = vm.class_code_loads();
+    let before_writes = vm.space.heap.committed_writes();
+    let before_loads = vm.defs.load_transitions();
+    let err = call_eval(&mut vm, NATIVE_PATHS[6], eval, Some(wpc)).unwrap_err();
+    assert!(
+        matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead && n.what.contains("class code")),
+        "cold WillowPawn must refuse with NotRead, got {err:?}"
+    );
+    assert_eq!(vm.class_code_loads(), before_code, "cold preflight must load 0 class code");
+    assert_eq!(vm.space.heap.committed_writes(), before_writes, "0 heap writes");
+    assert_eq!(vm.defs.load_transitions(), before_loads, "0 def loads");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Sol r1 finding 1: direct and inherited skipped properties in `evaluators.rs` refuse with `NotYet { NotRead }`
+/// rather than reading default slot values (e.g. a skipped `Skill.SkillState` must not look `Deactivated`, and an
+/// inherited skipped `PostureStateExpressionEvaluator.bStanding` must not look `false`).
+#[test]
+fn evaluators_off_refuse_direct_and_inherited_skipped_properties() {
+    use ow_defs::identity::IdentityPolicy;
+    use ow_object::heap::ObjectSpace;
+    use ow_package::testkit::{Export, ints, script::ScriptToy};
+
+    let dir = std::env::temp_dir().join(format!(
+        "ow-skills-eval-skipped-{}",
+        std::process::id(),
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let engine_pkg = {
+        let mut t = ScriptToy::new(&["Object", "Byte", "Bool", "Int"]);
+        let obj = t.class("Object", 0);
+        let actor = t.class("Actor", obj);
+        t.prop("Object", actor, "WorldInfo", 0, obj);
+        t.prop("Byte", actor, "Role", 0, 0);
+        let wi = t.class("WorldInfo", actor);
+        t.prop("Object", wi, "Game", 0, actor);
+        let pawn = t.class("Pawn", actor);
+        t.prop("Object", pawn, "Controller", 0, actor);
+        t.prop("Bool", pawn, "bIsCrouched", 0, 0);
+        t.prop("Bool", pawn, "bIsInjured", 0, 0);
+        t.prop("Int", pawn, "bIsSprinting", 0, 0);
+        let ctrl = t.class("Controller", actor);
+        t.prop("Object", ctrl, "Pawn", 0, pawn);
+        t.build()
+    };
+    let willow_pkg = {
+        use ow_package::testkit::reflect::toy_array_of;
+        let mut t = ScriptToy::new(&["Object", "Byte", "Bool", "Array"]);
+        let eng = t.p.add_import("Core", "Package", 0, "Engine");
+        let obj = t.p.add_import("Core", "Class", eng, "Object");
+        let actor = t.p.add_import("Core", "Class", eng, "Actor");
+        let pawn = t.p.add_import("Core", "Class", eng, "Pawn");
+        let _wpawn = t.class("WillowPawn", pawn);
+        let wgame = t.class("WillowGameInfo", actor);
+        t.prop("Object", wgame, "GlobalSkillManager", 0, obj);
+        let smgr = t.class("SkillEffectManager", obj);
+        toy_array_of(&mut t, smgr, "ActiveSkills", "Object", obj);
+        let _sdef = t.class("SkillDefinition", obj);
+        let skill = t.class("Skill", obj);
+        t.prop("Object", skill, "Definition", 0, obj);
+        t.prop("Object", skill, "SkillInstigator", 0, obj);
+        t.prop("Byte", skill, "SkillState", 0, 0);
+        let posture = t.class("PostureStateExpressionEvaluator", obj);
+        t.prop("Bool", posture, "bStanding", 0, 0);
+        t.prop("Bool", posture, "bCrouched", 0, 0);
+        t.prop("Bool", posture, "bInjured", 0, 0);
+        t.prop("Bool", posture, "bSprinting", 0, 0);
+        let skill_eval = t.class("SkillExpressionEvaluator", obj);
+        t.prop("Object", skill_eval, "Skill", 0, obj);
+        t.prop("Byte", skill_eval, "SkillState", 0, 0);
+        t.build()
+    };
+    let data_pkg = {
+        let mut t = ScriptToy::with_imports(&["Class"]);
+        let wp = t.p.add_import("Core", "Package", 0, "WillowGame");
+        let skill_imp = t.p.add_import("Core", "Class", wp, "Skill");
+        let posture_imp = t.p.add_import("Core", "Class", wp, "PostureStateExpressionEvaluator");
+
+        // 1. Direct skip on Skill.SkillState (mismatched/malformed IntProperty payload on ByteProperty slot).
+        let mut skill_body = ints(&[0]);
+        skill_body.extend(t.p.tag("SkillState", "IntProperty", &[0x01]));
+        skill_body.extend_from_slice(&t.none);
+        t.p.add_export(skill_imp, "Skill_SkippedState", skill_body);
+
+        // 2. Archetype skips PostureStateExpressionEvaluator.bStanding (malformed BoolProperty tag: non-zero payload),
+        //    and child inherits the skip.
+        let mut arch_body = ints(&[0]);
+        arch_body.extend(t.p.tag("bStanding", "IntProperty", &[0x01]));
+        arch_body.extend_from_slice(&t.none);
+        let arch = t.p.add_export(posture_imp, "Posture_ArchSkipped", arch_body);
+
+        let mut child_body = ints(&[0]);
+        child_body.extend_from_slice(&t.none);
+        let mut child = Export::new(posture_imp, "Posture_ChildInheritsSkip", child_body);
+        child.archetype = arch;
+        t.p.add_export_with(child);
+
+        t.build()
+    };
+
+    let defs = DefStore::from_synthetic(
+        &dir,
+        &[
+            ("Engine.upk", engine_pkg.as_slice()),
+            ("WillowGame.upk", willow_pkg.as_slice()),
+            ("GD_EvalSkip.upk", data_pkg.as_slice()),
+        ],
+        IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+    )
+    .unwrap();
+    let mut vm = Vm::new(
+        ObjectSpace::new(),
+        defs,
+        Rc::new(AttributeSystem::standard().unwrap()),
+        ParityMode::Off,
+    );
+    let obj_c = vm.find_class("Engine.Object").unwrap();
+    let wi_c = vm.find_class("Engine.WorldInfo").unwrap();
+    let ctrl_c = vm.find_class("Engine.Controller").unwrap();
+    let wpawn_c = vm.find_class("WillowGame.WillowPawn").unwrap();
+    let wgame_c = vm.find_class("WillowGame.WillowGameInfo").unwrap();
+    let smgr_c = vm.find_class("WillowGame.SkillEffectManager").unwrap();
+    let sdef_c = vm.find_class("WillowGame.SkillDefinition").unwrap();
+    let skill_c = vm.find_class("WillowGame.Skill").unwrap();
+    let posture_c = vm.find_class("WillowGame.PostureStateExpressionEvaluator").unwrap();
+    let skill_eval_c = vm.find_class("WillowGame.SkillExpressionEvaluator").unwrap();
+
+    declare_fn(&mut vm, POSTURE_STATE_PATH, vec![PropKind::Object { class: obj_c }], Some(PropKind::Bool));
+    declare_fn(&mut vm, SKILL_EXPRESSION_PATH, vec![PropKind::Object { class: obj_c }], Some(PropKind::Bool));
+    Pack.register(&mut vm).unwrap();
+
+    // Direct skip: Skill.SkillState -> SkillExpressionEvaluator refuses with NotRead.
+    let skill = vm
+        .defs
+        .find(&mut vm.space, &ObjectPath::parse("GD_EvalSkip.Skill_SkippedState").unwrap())
+        .unwrap()
+        .unwrap();
+    let p_state = vm.space.prop(skill_c, "SkillState").unwrap();
+    assert!(vm.defs.is_skipped_or_inherited(&vm.space, skill, p_state));
+
+    let wi = vm.instantiate(wi_c, "WI").unwrap();
+    let game = vm.instantiate(wgame_c, "WG").unwrap();
+    let smgr = vm.instantiate(smgr_c, "SMgr").unwrap();
+    let ctrl = vm.instantiate(ctrl_c, "Ctrl").unwrap();
+    let sdef = vm.instantiate(sdef_c, "SDef").unwrap();
+    let skill_eval = vm.instantiate(skill_eval_c, "SkillEval").unwrap();
+    set(&mut vm, ctrl, "WorldInfo", Value::Object(Some(wi)));
+    set(&mut vm, wi, "Game", Value::Object(Some(game)));
+    set(&mut vm, game, "GlobalSkillManager", Value::Object(Some(smgr)));
+    set(&mut vm, skill, "Definition", Value::Object(Some(sdef)));
+    set(&mut vm, skill, "SkillInstigator", Value::Object(Some(ctrl)));
+    set(&mut vm, smgr, "ActiveSkills", Value::array(vec![Value::Object(Some(skill))]));
+    set(&mut vm, skill_eval, "Skill", Value::Object(Some(sdef)));
+    set(&mut vm, skill_eval, "SkillState", Value::Byte(0));
+
+    let before_writes = vm.space.heap.committed_writes();
+    let before_loads = vm.defs.load_transitions();
+    let err = call_eval(&mut vm, SKILL_EXPRESSION_PATH, skill_eval, Some(ctrl)).unwrap_err();
+    assert!(
+        matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead && n.what.contains("skipped")),
+        "direct skipped SkillState must refuse with NotRead, got {err:?}"
+    );
+    assert_eq!(vm.space.heap.committed_writes(), before_writes);
+    assert_eq!(vm.defs.load_transitions(), before_loads);
+
+    // Inherited skip: PostureStateExpressionEvaluator.bStanding -> refuses with NotRead.
+    let posture_child = vm
+        .defs
+        .find(
+            &mut vm.space,
+            &ObjectPath::parse("GD_EvalSkip.Posture_ChildInheritsSkip").unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+    let p_standing = vm.space.prop(posture_c, "bStanding").unwrap();
+    assert!(vm.defs.is_skipped_or_inherited(&vm.space, posture_child, p_standing));
+    let wpawn = vm.instantiate(wpawn_c, "WPawn").unwrap();
+
+    let before_writes = vm.space.heap.committed_writes();
+    let before_loads = vm.defs.load_transitions();
+    let err = call_eval(&mut vm, POSTURE_STATE_PATH, posture_child, Some(wpawn)).unwrap_err();
+    assert!(
+        matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead && n.what.contains("skipped")),
+        "inherited skipped bStanding must refuse with NotRead, got {err:?}"
+    );
+    assert_eq!(vm.space.heap.committed_writes(), before_writes);
+    assert_eq!(vm.defs.load_transitions(), before_loads);
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Pre-Sol audit (#853): `callable_method` uses `Vm::is_bound_unaudited(f)` so package-scoped natives registered via
