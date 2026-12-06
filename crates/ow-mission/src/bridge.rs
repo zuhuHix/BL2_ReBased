@@ -1338,6 +1338,7 @@ impl MissionScript {
             for (path, body) in OFF_ONLY {
                 bind_optional(vm, path, self.native(path, body))?;
             }
+            crate::dialog::register_trigger_group_event(vm)?;
             // Engine.GearboxEngineGlobals.GetGearboxEngineGlobals (NATIVE_ACTOR_DESTROY_ENGINE_NOTIFICATION.md,
             // NATIVE_WILLOW_GLOBALS.md; UNVERIFIED): same world globals singleton in Off only; Reference unchanged,
             // and adopted map-route worlds leave it to `ow_inventory::globals::register` (zero shadows).

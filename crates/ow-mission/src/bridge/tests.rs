@@ -1839,15 +1839,7 @@ fn combat_and_mission_dialog_trigger_event_compose_in_either_order() {
                             vec![PropertyDecl::new(vm.space.names.intern("TheDialogManager"), o)],
                         )
                         .unwrap();
-                    let mgr_cls = vm
-                        .space
-                        .classes
-                        .define(
-                            "GearboxFramework.GearboxDialogManager",
-                            Some(object),
-                            vec![PropertyDecl::new(vm.space.names.intern("bEnabled"), PropKind::Bool)],
-                        )
-                        .unwrap();
+                    let mgr_cls = vm.find_class("GearboxFramework.GearboxDialogManager").unwrap();
                     let globals_obj = vm.space.alloc(globals_cls, "Globals", None, Origin::Runtime).unwrap();
                     let mgr_obj = vm.space.alloc(mgr_cls, "Mgr", None, Origin::Runtime).unwrap();
                     let q = vm.service::<ow_world::query::WorldQuery>().unwrap();
@@ -2222,6 +2214,19 @@ fn dialog_vocabulary(t: &mut ScriptToy, object: i32) {
     t.prop("Object", behavior, "EventTag", 0, object);
     t.prop("Object", behavior, "Group", 0, object);
     t.prop("Bool", behavior, "bForcePlayImmediate", 0, 0);
+    let mgr = t.class("GearboxDialogManager", object);
+    t.prop("Bool", mgr, "bEnabled", 0, 0);
+    native(
+        t,
+        mgr,
+        "TriggerGroupEvent",
+        &[
+            Param { type_ref: object, ..Param::new("Object", "Arg0") },
+            Param { type_ref: object, ..Param::new("Object", "Arg1") },
+        ],
+        Some(("Object", object)),
+        NATIVE,
+    );
 }
 
 /// The dialog objects of the mission package: a name tag, an audio event, two tags (`Tag_Use` for the director's
@@ -3063,6 +3068,17 @@ fn off_combat_pack_and_mission_script_share_single_xp_owner() {
         drop(world);
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+#[test]
+fn mission_bridge_wires_trigger_group_event_in_off_only() {
+    let mut off = Env::with_mode(false, ParityMode::Off);
+    let f_off = off.vm().find_function(crate::dialog::TRIGGER_GROUP_EVENT_GEARBOX).unwrap();
+    assert!(off.vm().is_bound(f_off), "MissionScript::bind_natives binds TriggerGroupEvent in Off");
+
+    let mut rf = Env::with_mode(false, ParityMode::Reference);
+    let f_ref = rf.vm().find_function(crate::dialog::TRIGGER_GROUP_EVENT_GEARBOX).unwrap();
+    assert!(!rf.vm().is_bound(f_ref), "MissionScript::bind_natives leaves TriggerGroupEvent unbound in Reference");
 }
 
 /// PR #887 Sol r3 finding 2: when a host prebinds a foreign `Engine.BehaviorBase.GetBehaviorContext` (even if optional
