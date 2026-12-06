@@ -16,8 +16,11 @@
 //! - **`SetHealth` events.** The C++ pool half logs `SetHealth <value>` into the event list; the Rust `SetHealth` is
 //!   W5-POOLS' native, which logs nothing, so those lines are missing from a hit's `events` (the handoff's contract
 //!   item: an observer hook in `ow_world::pools::set_health`). The `order` list still shows each call.
-//! - **A behavior event raised on a provider that is running** (a script behavior broadcasting to its own provider) is
-//!   raised after the running event returns, not inside it (`Provider` takes `&mut self`; the C++ re-enters).
+//! - **A behavior event raised on a provider that is running** (a script behavior broadcasting to its own provider)
+//!   runs inside the raise, as the C++ re-enters: a script behavior lends its running provider back to the run's
+//!   service for the time its script runs ([`lent`], NATIVE_LINKS_5_13_14_TAIL.md section 5). A raise that reaches a
+//!   running provider no behavior lent (one being made outside a script behavior, a handler that lends nothing) is
+//!   still raised after the running event returns, under the order tripwire (decision 2026-11-16-54).
 //! - **Timing fields** (`milliseconds`, `elapsed_ms`) are the Rust run's own.
 //! - **The AI holds** (decision 2026-11-16-83). In `Off` mode a pawn's `Behavior_AIHold` runs on the context itself
 //!   and stops `NotYet` on the pawn question, and the `hold` / `release` steps pass the pawn as the hold's tag,
@@ -38,7 +41,7 @@ use std::fmt::Write as _;
 use std::rc::Rc;
 use std::time::Instant;
 
-use ow_behavior::kernel::{BehaviorId, Provider};
+use ow_behavior::kernel::{BehaviorId, PayloadElement, Provider};
 use ow_behavior::provider::BehaviorError;
 use ow_behavior::registry::Handler;
 use ow_core::fmt::{fmt_g, json_quote};
@@ -50,7 +53,7 @@ use ow_vm::api::Vm;
 use ow_vm::error::VmError;
 use ow_world::world::World;
 
-use crate::death::BehaviorEvent;
+use crate::death::{BehaviorEvent, BehaviorTarget};
 use crate::hit::access::{
     class_name, error, error_text, field, get, integer, loaded, number, object, object_of, path_of,
     set, truth,
@@ -287,19 +290,82 @@ enum Which {
     Class,
     /// Its death definition's.
     Death,
+    /// An AI definition's behavior provider, keyed by the resolved provider definition handle (`BehaviorProviderDefinition`,
+    /// `AIBehaviorProviderDefinition`, or the AI definition itself) so multiple providers on one AI definition never
+    /// collide with each other or with a cached death provider.
+    Ai(ObjRef),
 }
 
 /// One provider and how many of its trace lines the events already list. `provider` is `None` while it runs (and
-/// while it is being made), so a raise that reaches it then is deferred, not run on a second copy.
+/// while it is being made), so a raise that reaches it then is deferred, not run on a second copy; a script behavior
+/// of that run puts it back here while its script runs ([`lent`]), so a raise then runs on it. `schema` retains the
+/// cached provider's immutable decoded payload schema even while `provider` is lent out, so re-entrant preflight
+/// checks the cached provider's own schema rather than a potentially edited heap definition. `active` counts the
+/// enclosing [`with_provider`] calls independently of whether `provider` is lent back, so [`held_mark`] still
+/// recognizes an active lent provider when a broadcast queues a share behind a deferred provider (review r1 of #826).
+/// `reported` stays here while the provider runs, shared by the run and any raise that re-enters it (the C++
+/// `reported_` map).
 struct Held {
-    provider: Option<Provider>,
+    provider: Option<Box<Provider>>,
+    schema: Option<Rc<ow_behavior::kernel::PayloadSchema>>,
     reported: usize,
+    active: u32,
+}
+
+/// Event payload carried on a deferred raise or `fire_or_defer` call, preserving the distinction between `#893`'s
+/// object-payload route (`Provider::fire_event`, e.g. `OnDeathGib`) and `#889`'s typed script `Parameters` route
+/// (`Provider::fire_event_with`, e.g. `OnKilledPawn`).
+#[derive(Debug, Clone)]
+enum DeferredPayload {
+    None,
+    Objects(Vec<Option<ObjRef>>),
+    Typed(Vec<PayloadElement>),
+}
+
+#[derive(Clone, Copy)]
+enum FirePayload<'a> {
+    None,
+    Objects(&'a [Option<ObjRef>]),
+    Typed(&'a [PayloadElement]),
+}
+
+impl DeferredPayload {
+    fn as_fire(&self) -> FirePayload<'_> {
+        match self {
+            DeferredPayload::None => FirePayload::None,
+            DeferredPayload::Objects(v) => FirePayload::Objects(v),
+            DeferredPayload::Typed(v) => FirePayload::Typed(v),
+        }
+    }
+}
+
+impl FirePayload<'_> {
+    fn to_deferred(self) -> DeferredPayload {
+        match self {
+            FirePayload::None => DeferredPayload::None,
+            FirePayload::Objects(v) => DeferredPayload::Objects(v.to_vec()),
+            FirePayload::Typed(v) => DeferredPayload::Typed(v.to_vec()),
+        }
+    }
 }
 
 /// One deferred raise: the pawn, which provider, the event, its output values, whether a pawn whose class has no
-/// provider is skipped (a broadcast's class target, as the C++ catches that error), and where the target provider
-/// stood when the event was deferred ([`Mark`]).
-type Deferred = (ObjRef, Which, String, DetMap<String, String>, bool, Mark);
+/// provider is skipped (a broadcast's class target, as the C++ catches that error), where the target provider
+/// stood when the event was deferred ([`Mark`]), the event link filter (`0` for AI provider events, `-1` for legacy
+/// death/class events), the event's payload (none, object payload, or typed script payload), and whether the event
+/// belongs to a committed `TryFullBodyGib` (so any failure delivering or dropping it in `ParityMode::Off` latches
+/// `CombatState::partial_commit_stop`).
+type Deferred = (
+    ObjRef,
+    Which,
+    String,
+    DetMap<String, String>,
+    bool,
+    Mark,
+    i32,
+    DeferredPayload,
+    bool,
+);
 
 /// Where a provider that was running stood when an event was deferred onto it (the order tripwire, [`with_provider`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -322,6 +388,11 @@ pub const ORDER_NOTE: &str = "note: combat-run (Rust): an event raised on a runn
 /// running providers are a runaway, reported as an error rather than run forever).
 pub const DEFERRED_BUDGET: usize = 10_000;
 
+/// The most behaviors [`lent`] nests (a Rust-only bound: events that keep re-entering providers are a runaway,
+/// reported as an error rather than run until the stack or the VM's call depth gives out). Kept small enough to trip
+/// cleanly on a default unoptimized debug thread stack.
+pub const REENTRY_LIMIT: u32 = 32;
+
 /// The run's providers, one class provider and one death provider per pawn, made on first use.
 #[derive(Default)]
 struct Providers {
@@ -330,12 +401,127 @@ struct Providers {
     deferred: Vec<Deferred>,
     /// Raises in progress: only the outermost (depth 1) drains `deferred`.
     depth: u32,
-    /// The script behaviors running, innermost last: the pawn, which provider, its trace length then ([`Mark`]). Its
-    /// own cell, borrowed only for a push, a truncation or a lookup, so [`marked`] always clears its entry.
-    marks: Rc<RefCell<Vec<(ObjRef, Which, usize)>>>,
+    /// The script behaviors running, innermost last: the pawn, which provider, its active depth, and its trace length
+    /// then ([`Mark`]). Its own cell, borrowed only for a push, a truncation or a lookup, so [`marked`] and [`lent`]
+    /// always clear their entry (including on panic unwind).
+    marks: Rc<RefCell<Vec<(ObjRef, Which, u32, usize)>>>,
     /// Where the running provider's own final report of lines began in the events list ([`report_lines`]), for the
     /// innermost [`with_provider`].
     report_at: Option<usize>,
+    /// Monotonic counter bumped whenever any provider's internal state (trigger counts, live variables, enabled
+    /// sequences, etc.) mutates during a [`with_provider`] call (including on panic unwind via `CheckoutGuard::drop`),
+    /// so every [`as_raise`] frame (outer or nested) can detect provider mutations since its own entry and mark any
+    /// escaping `VmError::NotYet` as `after_partial_writes` in `ParityMode::Off`.
+    mutation_seq: u64,
+    /// Behaviors whose provider is lent back right now ([`lent`]), outermost first.
+    lent: u32,
+}
+
+/// Runs `f`, a behavior of `p`, the running provider of `which` of `pawn`, with `p` back in the service for that
+/// time, so a raise that reaches the provider meanwhile runs on it at once, inside the raise, as the C++ re-enters
+/// (NATIVE_LINKS_5_13_14_TAIL.md section 5): its lines and the provider's lines before it are listed at the raise,
+/// and the run goes on after it with the provider as the raise left it. `p` holds [`Provider::vacant`] meanwhile;
+/// the kernel's frames that hold `p` are suspended in `f`'s caller and touch it only once `f` has returned, and the
+/// provider is back in `p` by then, on success, on error, and on panic unwind (RAII drop guard; review r1 of #826).
+///
+/// It lends only a provider the service marks checked out (`with_provider` took it out); otherwise `f` runs as
+/// [`marked`] alone. While the provider is lent, raises onto it directly re-enter it, while a broadcast share queued
+/// behind another deferred provider still sees `active > 0` in [`held_mark`] and reads the mark pushed here for this
+/// active depth. More than [`REENTRY_LIMIT`] nested lends is an error (a runaway).
+fn lent<T>(
+    vm: &mut Vm,
+    pawn: ObjRef,
+    which: Which,
+    p: &mut Provider,
+    f: impl FnOnce(&mut Vm) -> Result<T, VmError>,
+) -> Result<T, VmError> {
+    struct LentGuard<'a> {
+        service: Rc<RefCell<Providers>>,
+        marks: Rc<RefCell<Vec<(ObjRef, Which, u32, usize)>>>,
+        marks_depth: usize,
+        pawn: ObjRef,
+        which: Which,
+        p: &'a mut Provider,
+        disarmed: bool,
+    }
+    impl Drop for LentGuard<'_> {
+        fn drop(&mut self) {
+            if self.disarmed {
+                return;
+            }
+            if let Ok(mut m) = self.marks.try_borrow_mut() {
+                m.truncate(self.marks_depth);
+            }
+            if let Ok(mut s) = self.service.try_borrow_mut() {
+                s.lent = s.lent.saturating_sub(1);
+                if let Some(real) = s
+                    .held
+                    .get_mut(&(self.pawn, self.which))
+                    .and_then(|h| h.provider.take())
+                {
+                    *self.p = *real;
+                }
+            }
+        }
+    }
+
+    let len = p.trace.len();
+    let service = providers(vm)?;
+    let (marks, marks_depth) = {
+        let mut s = borrow(&service)?;
+        let active = match s.held.get(&(pawn, which)) {
+            Some(h) if h.provider.is_none() => h.active,
+            _ => {
+                drop(s);
+                return marked(vm, pawn, which, len, f);
+            }
+        };
+        if s.lent >= REENTRY_LIMIT {
+            return Err(error(format!(
+                "combat-run: behavior events re-entered running providers more than {REENTRY_LIMIT} deep (a runaway)"
+            )));
+        }
+        let marks = Rc::clone(&s.marks);
+        let marks_depth = {
+            let mut m = marks
+                .try_borrow_mut()
+                .map_err(|_| VmError::ServiceBorrowed("Providers.marks"))?;
+            let depth = m.len();
+            m.push((pawn, which, active, len));
+            depth
+        };
+        let real = std::mem::replace(p, Provider::vacant(p.definition()));
+        if let Some(h) = s.held.get_mut(&(pawn, which)) {
+            h.provider = Some(Box::new(real));
+        }
+        s.lent += 1;
+        (marks, marks_depth)
+    };
+    let mut guard = LentGuard {
+        service: Rc::clone(&service),
+        marks: Rc::clone(&marks),
+        marks_depth,
+        pawn,
+        which,
+        p,
+        disarmed: false,
+    };
+    let result = f(vm);
+    guard.disarmed = true;
+    // Back into `p` whatever `f` did: every raise that took the provider meanwhile put it back before returning
+    // (`with_provider`), and nothing holds the service now, so neither step can fail.
+    if let Ok(mut m) = marks.try_borrow_mut() {
+        m.truncate(marks_depth);
+    }
+    let mut s = service.borrow_mut();
+    s.lent = s.lent.saturating_sub(1);
+    *guard.p = *s
+        .held
+        .get_mut(&(pawn, which))
+        .and_then(|h| h.provider.take())
+        .expect("a lent provider is back in the service when its behavior returns");
+    drop(s);
+    result
 }
 
 /// Runs `f` as a behavior of the provider of `which` of `pawn` whose trace length is `len`, so a raise that `f` defers
@@ -347,15 +533,41 @@ fn marked<T>(
     len: usize,
     f: impl FnOnce(&mut Vm) -> Result<T, VmError>,
 ) -> Result<T, VmError> {
-    let marks = Rc::clone(&borrow(&providers(vm)?)?.marks);
+    struct MarksGuard {
+        marks: Rc<RefCell<Vec<(ObjRef, Which, u32, usize)>>>,
+        depth: usize,
+        disarmed: bool,
+    }
+    impl Drop for MarksGuard {
+        fn drop(&mut self) {
+            if !self.disarmed
+                && let Ok(mut m) = self.marks.try_borrow_mut()
+            {
+                m.truncate(self.depth);
+            }
+        }
+    }
+
+    let (marks, active) = {
+        let service = providers(vm)?;
+        let s = borrow(&service)?;
+        let active = s.held.get(&(pawn, which)).map_or(0, |h| h.active);
+        (Rc::clone(&s.marks), active)
+    };
     let depth = {
         let mut m = marks
             .try_borrow_mut()
             .map_err(|_| VmError::ServiceBorrowed("Providers.marks"))?;
-        m.push((pawn, which, len));
+        m.push((pawn, which, active, len));
         m.len() - 1
     };
+    let mut guard = MarksGuard {
+        marks: Rc::clone(&marks),
+        depth,
+        disarmed: false,
+    };
     let result = f(vm);
+    guard.disarmed = true;
     // Back to the depth before the push whatever `f` did (review r2 of PR #356): a stale entry never survives.
     let cleared = marks
         .try_borrow_mut()
@@ -370,8 +582,8 @@ fn marked<T>(
 fn held_mark(vm: &Vm, pawn: ObjRef, which: Which) -> Result<Mark, VmError> {
     let service = providers(vm)?;
     let s = borrow(&service)?;
-    let running = matches!(s.held.get(&(pawn, which)), Some(h) if h.provider.is_none());
-    if !running {
+    let active = s.held.get(&(pawn, which)).map_or(0, |h| h.active);
+    if active == 0 {
         return Ok(Mark::NotHeld);
     }
     let trace = s
@@ -380,8 +592,8 @@ fn held_mark(vm: &Vm, pawn: ObjRef, which: Which) -> Result<Mark, VmError> {
         .map_err(|_| VmError::ServiceBorrowed("Providers.marks"))?
         .iter()
         .rev()
-        .find(|m| m.0 == pawn && m.1 == which)
-        .map(|m| m.2);
+        .find(|m| m.0 == pawn && m.1 == which && m.2 == active)
+        .map(|m| m.3);
     drop(s);
     let notes = with_state(vm, |st| st.events.len())?;
     Ok(Mark::Held { trace, notes })
@@ -421,10 +633,9 @@ fn run_script_behavior(
         .map(|d| d.params.clone())
         .unwrap_or_default();
     let contexts = p.contexts_for(vm, id, pawn)?;
-    let len = p.trace.len();
     // The output links go to the behavior kernel pack's shared collector (ow_behavior::kernel::natives::collect).
-    // A raise the script defers onto this provider records where it stood (the order tripwire).
-    let (result, ids) = marked(vm, pawn, which, len, |vm| ow_behavior::kernel::natives::collect(vm, |vm| {
+    // The provider is lent back while the script runs, so a raise the script makes on it re-enters it ([`lent`]).
+    let (result, ids) = lent(vm, pawn, which, p, |vm| ow_behavior::kernel::natives::collect(vm, |vm| {
         for context in contexts {
             let args = params
                 .iter()
@@ -442,13 +653,40 @@ fn run_script_behavior(
 }
 
 /// A provider over `definition`, with the handlers of `which` (module documentation) and registered on its consumer.
+/// When `preflight` is `Some((event, payload))` in `ParityMode::Off`, validates the payload binding load-free BEFORE
+/// `Provider::new` or registering a consumer PID so a preflight `NotYet` leaves VM residency, `Kernel`, and
+/// `Providers::held` unchanged. Returns the provider alongside its pre-registration [`ProviderStateSnapshot`] so
+/// `with_provider` tracks any state committed by `register_consumer` (`OnBehaviorSequenceEnabled`).
 fn make_provider(
     vm: &mut Vm,
     definition: ObjRef,
     pawn: ObjRef,
     which: Which,
-) -> Result<Provider, VmError> {
+    preflight: Option<(&str, &[PayloadElement])>,
+) -> Result<
+    (
+        Provider,
+        ow_behavior::kernel::ProviderStateSnapshot,
+        Rc<ow_behavior::kernel::PayloadSchema>,
+    ),
+    VmError,
+> {
+    if vm.parity == ParityMode::Off
+        && let Some((event_name, elems)) = preflight
+    {
+        ow_behavior::kernel::check_payload_definition(vm, definition, event_name, elems)
+            .map_err(provider_error)?;
+    }
     let mut p = Provider::new(vm, definition).map_err(provider_error)?;
+    if vm.parity == ParityMode::Off
+        && let Some((event_name, elems)) = preflight
+    {
+        p.check_payload(event_name, elems).map_err(provider_error)?;
+    }
+    let schema = Rc::new(p.payload_schema());
+    if let Some(held) = borrow(&providers(vm)?)?.held.get_mut(&(pawn, which)) {
+        held.schema = Some(Rc::clone(&schema));
+    }
     let script = move |vm: &mut Vm, p: &mut Provider, id: BehaviorId, _: &str| {
         run_script_behavior(vm, p, id, pawn, which).map_err(BehaviorError::Vm)
     };
@@ -533,9 +771,95 @@ fn make_provider(
                 p.report_at_boundary(class, None, Vec::new());
             }
         }
+        Which::Ai(_) => {
+            for class in [
+                "GearboxFramework.Behavior_CustomEvent",
+                "GearboxFramework.Behavior_CompareBool",
+                "WillowGame.Behavior_Conditional",
+            ] {
+                p.handle(class, Handler::run(script));
+            }
+        }
     }
+    let pre_reg = p.state_snapshot();
     p.register_consumer(vm).map_err(provider_error)?;
-    Ok(p)
+    Ok((p, pre_reg, schema))
+}
+
+/// Resolves all applicable behavior provider definitions on an `AIDefinition` / `WillowAIDefinition` (both
+/// `BehaviorProviderDefinition` and `AIBehaviorProviderDefinition` when distinct, plus `ai_def` itself if it is a
+/// `*BehaviorProviderDefinition`), matching the kernel-owned dispatch route in `l3_l5_tail.rs`.
+fn ai_provider_definitions(vm: &mut Vm, ai_def: ObjRef) -> Result<Vec<ObjRef>, VmError> {
+    let mut defs = Vec::new();
+    let class = vm.space.heap.get(ai_def)?.class;
+    for field_name in ["BehaviorProviderDefinition", "AIBehaviorProviderDefinition"] {
+        if vm.space.prop(class, field_name).is_some()
+            && let Some(prov) = object(vm, ai_def, field_name)?
+            && !defs.contains(&prov)
+        {
+            defs.push(prov);
+        }
+    }
+    if vm
+        .space
+        .classes
+        .get_layout(class)
+        .is_some_and(|l| l.path().as_str().ends_with("BehaviorProviderDefinition"))
+        && !defs.contains(&ai_def)
+    {
+        defs.push(ai_def);
+    }
+    Ok(defs)
+}
+
+/// Preflights `check_payload` across every applicable AI provider definition before firing or registering any new
+/// consumer PID: warm idle providers are checked directly, lent-out providers (`provider: None, schema: Some(_)`) are
+/// checked against their own cached immutable [`ow_behavior::kernel::PayloadSchema`], and cold (`None`) providers are
+/// checked load-free via [`ow_behavior::kernel::check_payload_definition`] without mutating VM residency or calling
+/// `register_consumer`.
+fn preflight_ai_providers(
+    vm: &Vm,
+    pawn: ObjRef,
+    prov_defs: &[ObjRef],
+    event_name: &str,
+    elems: &[PayloadElement],
+) -> Result<(), VmError> {
+    if vm.parity != ParityMode::Off {
+        return Ok(());
+    }
+    let service = providers(vm)?;
+    for &prov_def in prov_defs {
+        let needs_def_check = {
+            let s = borrow(&service)?;
+            match s.held.get(&(pawn, Which::Ai(prov_def))) {
+                Some(Held { provider: Some(p), .. }) => {
+                    p.check_payload(event_name, elems).map_err(provider_error)?;
+                    false
+                }
+                Some(Held {
+                    provider: None,
+                    schema: Some(schema),
+                    ..
+                }) => {
+                    schema.check_payload(event_name, elems).map_err(provider_error)?;
+                    false
+                }
+                // Cold provider (or pre-Provider::new placeholder): preview effective definition load-free before
+                // firing any sibling provider or loading any export.
+                Some(Held {
+                    provider: None,
+                    schema: None,
+                    ..
+                })
+                | None => true,
+            }
+        };
+        if needs_def_check {
+            ow_behavior::kernel::check_payload_definition(vm, prov_def, event_name, elems)
+                .map_err(provider_error)?;
+        }
+    }
+    Ok(())
 }
 
 /// The definition the provider of `which` of `pawn` is made over.
@@ -554,11 +878,13 @@ fn definition_of(
             Some(d) => object(vm, d, "BehaviorProviderDefinition")?,
             None => None,
         },
+        Which::Ai(prov_def) => Some(prov_def),
     };
     found.ok_or_else(|| {
         error(match which {
             Which::Class => "combat-run: the pawn's AI class has no behavior provider",
             Which::Death => "combat-run: the death definition has no behavior provider",
+            Which::Ai(_) => "combat-run: the AI definition has no behavior provider",
         })
     })
 }
@@ -576,84 +902,209 @@ fn has_class_provider(vm: &mut Vm, pawn: ObjRef) -> Result<bool, VmError> {
 /// Takes the provider of `which` of `pawn` out of the service (made on first use; `death` is the death definition),
 /// runs `f` on it and puts it back. A placeholder marks it running from before it is made until it is back, so a raise
 /// that reaches it meanwhile is `Ok(None)` (deferred by the caller) and never makes a second provider over the same
-/// definition. A provider that fails to be made leaves no entry.
+/// definition, unless a script behavior of the run has lent it back ([`lent`]): the raise then takes it and runs on it
+/// (one `with_provider` inside another, for the same provider). A provider that fails to be made leaves no entry. The
+/// entry's `reported` count stays in the service throughout ([`report_lines`]); a newly made provider starts it at its
+/// trace length once it is made, as the C++ sets `reported_` after `registerConsumer`.
 fn with_provider<T>(
     vm: &mut Vm,
     pawn: ObjRef,
     which: Which,
     death: Option<ObjRef>,
-    f: impl FnOnce(&mut Vm, &mut Provider, &mut usize) -> Result<T, VmError>,
+    preflight: Option<(&str, &[PayloadElement])>,
+    f: impl FnOnce(&mut Vm, &mut Provider) -> Result<T, VmError>,
 ) -> Result<Option<T>, VmError> {
+    struct CheckoutGuard {
+        service: Rc<RefCell<Providers>>,
+        pawn: ObjRef,
+        which: Which,
+        p: Option<Box<Provider>>,
+        p_before: Option<ow_behavior::kernel::ProviderStateSnapshot>,
+        schema: Option<Rc<ow_behavior::kernel::PayloadSchema>>,
+        restore_report: Option<Option<usize>>,
+        remove_if_empty: bool,
+        disarmed: bool,
+    }
+    impl Drop for CheckoutGuard {
+        fn drop(&mut self) {
+            if self.disarmed {
+                return;
+            }
+            if let Ok(mut s) = self.service.try_borrow_mut() {
+                if let Some(p) = self.p.take() {
+                    if self
+                        .p_before
+                        .as_ref()
+                        .is_none_or(|before| p.state_snapshot() != *before)
+                    {
+                        s.mutation_seq = s.mutation_seq.wrapping_add(1);
+                    }
+                    match s.held.get_mut(&(self.pawn, self.which)) {
+                        Some(held) => {
+                            held.provider = Some(p);
+                            held.active = held.active.saturating_sub(1);
+                        }
+                        None => {
+                            let reported = p.trace.len();
+                            let schema = self
+                                .schema
+                                .take()
+                                .or_else(|| Some(Rc::new(p.payload_schema())));
+                            s.held.insert(
+                                (self.pawn, self.which),
+                                Held {
+                                    provider: Some(p),
+                                    schema,
+                                    reported,
+                                    active: 0,
+                                },
+                            );
+                        }
+                    }
+                } else if self.remove_if_empty {
+                    s.held.remove(&(self.pawn, self.which));
+                }
+                if let Some(outer) = self.restore_report.take() {
+                    s.report_at = outer;
+                }
+            }
+        }
+    }
+
     let service = providers(vm)?;
     let taken = {
         let mut s = borrow(&service)?;
         match s.held.get_mut(&(pawn, which)) {
             Some(held) => match held.provider.take() {
-                Some(p) => Some((p, held.reported)),
+                Some(p) => {
+                    held.active = held.active.saturating_add(1);
+                    Some((p, held.schema.clone()))
+                }
                 None => return Ok(None),
             },
             None => {
                 let placeholder = Held {
                     provider: None,
+                    schema: None,
                     reported: 0,
+                    active: 1,
                 };
                 s.held.insert((pawn, which), placeholder);
                 None
             }
         }
     };
-    let (mut p, mut reported) = match taken {
-        Some(pair) => pair,
-        None => {
-            let made = definition_of(vm, pawn, which, death)
-                .and_then(|d| make_provider(vm, d, pawn, which));
-            match made {
-                Ok(p) => {
-                    let reported = p.trace.len();
-                    (p, reported)
+    let (taken_p, taken_schema) = match taken {
+        Some((p, schema)) => (Some(p), schema),
+        None => (None, None),
+    };
+    let p_before = taken_p.as_ref().map(|p| p.state_snapshot());
+    let mut guard = CheckoutGuard {
+        service: Rc::clone(&service),
+        pawn,
+        which,
+        p: taken_p,
+        p_before,
+        schema: taken_schema,
+        restore_report: None,
+        remove_if_empty: false,
+        disarmed: false,
+    };
+    if guard.p.is_none() {
+        guard.remove_if_empty = true;
+        let made = definition_of(vm, pawn, which, death)
+            .and_then(|d| make_provider(vm, d, pawn, which, preflight));
+        match made {
+            Ok((p, pre_reg, schema)) => {
+                {
+                    let mut s = borrow(&service)?;
+                    // Cold registration committed a new provider to retention in `s.held` (and registered it with
+                    // `Kernel`), so count it as a provider mutation even if its `ProviderStateSnapshot` is otherwise
+                    // unchanged.
+                    s.mutation_seq = s.mutation_seq.wrapping_add(1);
+                    if let Some(held) = s.held.get_mut(&(pawn, which)) {
+                        held.reported = p.trace.len();
+                        held.schema = Some(Rc::clone(&schema));
+                    }
                 }
-                Err(e) => {
-                    borrow(&service)?.held.remove(&(pawn, which));
-                    return Err(e);
-                }
+                guard.p = Some(Box::new(p));
+                guard.p_before = Some(pre_reg);
+                guard.schema = Some(schema);
+                guard.remove_if_empty = false;
+            }
+            Err(e) => {
+                guard.disarmed = true;
+                borrow(&service)?.held.remove(&(pawn, which));
+                return Err(e);
             }
         }
-    };
+    }
     // The order tripwire looks at what is deferred from here on: a raise made while the provider was being made
     // (`make_provider` above, its consumer registration) falls before `before` and is not checked.
     let (start, before, outer_report) = {
         let mut s = borrow(&service)?;
-        (p.trace.len(), s.deferred.len(), s.report_at.take())
+        let start = guard.p.as_ref().expect("provider checked out").trace.len();
+        (start, s.deferred.len(), s.report_at.take())
     };
-    let result = f(vm, &mut p, &mut reported);
+    guard.restore_report = Some(outer_report);
+    let result = f(vm, guard.p.as_deref_mut().expect("provider checked out"));
+    guard.disarmed = true;
+    let p = guard.p.take().expect("provider checked out");
+    let p_mutated = guard
+        .p_before
+        .as_ref()
+        .is_none_or(|before| p.state_snapshot() != *before);
     let end = p.trace.len();
-    let back = Held {
-        provider: Some(p),
-        reported,
-    };
     let own_report = {
         let mut s = borrow(&service)?;
-        s.held.insert((pawn, which), back);
+        if p_mutated {
+            s.mutation_seq = s.mutation_seq.wrapping_add(1);
+        }
+        match s.held.get_mut(&(pawn, which)) {
+            Some(held) => {
+                held.provider = Some(p);
+                held.active = held.active.saturating_sub(1);
+            }
+            None => {
+                let reported = p.trace.len();
+                let schema = guard
+                    .schema
+                    .take()
+                    .or_else(|| Some(Rc::new(p.payload_schema())));
+                s.held.insert(
+                    (pawn, which),
+                    Held {
+                        provider: Some(p),
+                        schema,
+                        reported,
+                        active: 0,
+                    },
+                );
+            }
+        }
         std::mem::replace(&mut s.report_at, outer_report)
     };
+    let value = result?;
     let notes_end = match own_report {
         Some(at) => at,
         None => with_state(vm, |st| st.events.len())?,
     };
     let late: Vec<String> = {
-        let s = borrow(&service)?;
-        let held: Vec<&Deferred> = s
-            .deferred
-            .get(before..)
-            .unwrap_or(&[])
-            .iter()
-            .filter(|d| d.0 == pawn && d.1 == which && d.5 != Mark::NotHeld)
-            .collect();
+        let mut s = borrow(&service)?;
+        let slice = s.deferred.get_mut(before..).unwrap_or(&mut []);
         // Two events deferred onto the one held provider: the C++ runs the first inside, before the raiser goes on to
         // the second (review r2 of PR #356).
-        let second = held.len() > 1;
-        held.iter()
-            .filter(|d| match d.5 {
+        let second = slice
+            .iter()
+            .filter(|d| d.0 == pawn && d.1 == which && d.5 != Mark::NotHeld)
+            .count()
+            > 1;
+        let mut out = Vec::new();
+        for d in slice {
+            if d.0 != pawn || d.1 != which {
+                continue;
+            }
+            let tripped = match d.5 {
                 Mark::NotHeld => false,
                 Mark::Held { trace, notes } => {
                     second
@@ -663,11 +1114,16 @@ fn with_provider<T>(
                         // lists the provider's lines at the raise, before it (review r2 of PR #356).
                         || notes_end > notes
                 }
-            })
-            .map(|d| d.2.clone())
-            .collect()
+            };
+            if tripped {
+                // Once checked and tripped here, do not double-report it in an enclosing `with_provider` of the same
+                // provider (Reference mode).
+                d.5 = Mark::NotHeld;
+                out.push(d.2.clone());
+            }
+        }
+        out
     };
-    let value = result?;
     order_tripwire(vm, &late)?;
     Ok(Some(value))
 }
@@ -698,34 +1154,148 @@ fn order_tripwire(vm: &mut Vm, late: &[String]) -> Result<(), VmError> {
     .into())
 }
 
+/// Marks a `NotYet` as `after_partial_writes` and records `err` in `CombatState::partial_commit_stop` (first error
+/// wins) when a committed `TryFullBodyGib`'s deferred `OnDeathGib` fails or is dropped in `ParityMode::Off`.
+fn latch_partial_commit_error(vm: &Vm, err: VmError) -> VmError {
+    if vm.parity != ParityMode::Off {
+        return err;
+    }
+    let out = match err {
+        VmError::NotYet(n) if !ow_core::notyet::is_partial_writes(&n.what) => n.after_partial_writes().into(),
+        other => other,
+    };
+    if vm.service::<crate::hit::CombatState>().is_some() {
+        let _ = with_state(vm, |s| {
+            if s.partial_commit_stop.is_none() {
+                s.partial_commit_stop = Some(out.clone());
+            }
+        });
+    }
+    out
+}
+
+/// Latches `CombatState::partial_commit_stop` (first error wins, never panics) when a panic unwinds while a committed
+/// deferred behavior event (`d.8 == true`) is queued or in flight in `ParityMode::Off`.
+fn latch_partial_commit_on_unwind(
+    combat_state: &Option<Rc<RefCell<crate::hit::CombatState>>>,
+    parity: ParityMode,
+    what: &str,
+) {
+    if parity != ParityMode::Off {
+        return;
+    }
+    if let Some(cell) = combat_state
+        && let Ok(mut st) = cell.try_borrow_mut()
+        && st.partial_commit_stop.is_none()
+    {
+        st.partial_commit_stop = Some(VmError::Script {
+            function: "combat-run".to_string(),
+            message: format!("stopped after partial writes: {what}"),
+        });
+    }
+}
+
 /// Runs `f` as one raise. The outermost raise then drains the raises deferred meanwhile, in order (each of which may
 /// defer more), at most [`DEFERRED_BUDGET`] of them; an inner raise leaves them to it. A failed outermost raise drops
 /// what it deferred: nothing runs after its error.
 fn as_raise(vm: &mut Vm, f: impl FnOnce(&mut Vm) -> Result<(), VmError>) -> Result<(), VmError> {
+    struct RaiseGuard {
+        service: Rc<RefCell<Providers>>,
+        combat_state: Option<Rc<RefCell<crate::hit::CombatState>>>,
+        parity: ParityMode,
+        depth: u32,
+        deferred_len: usize,
+        disarmed: bool,
+    }
+    impl Drop for RaiseGuard {
+        fn drop(&mut self) {
+            if !self.disarmed {
+                let mut dropped_committed = false;
+                if let Ok(mut s) = self.service.try_borrow_mut() {
+                    if self.depth == 1 {
+                        dropped_committed = s.deferred.iter().any(|d| d.8);
+                        s.deferred.clear();
+                    } else {
+                        dropped_committed = s
+                            .deferred
+                            .get(self.deferred_len..)
+                            .is_some_and(|slice| slice.iter().any(|d| d.8));
+                        s.deferred.truncate(self.deferred_len);
+                    }
+                    s.depth = s.depth.saturating_sub(1);
+                }
+                if dropped_committed {
+                    latch_partial_commit_on_unwind(
+                        &self.combat_state,
+                        self.parity,
+                        "panic unwound while a committed deferred behavior event was queued",
+                    );
+                }
+            }
+        }
+    }
+
     let service = providers(vm)?;
-    let step = |service: &Rc<RefCell<Providers>>, enter: bool| -> Result<u32, VmError> {
+    let (depth, deferred_len, entry_mutation_seq) = {
         let mut s = service
             .try_borrow_mut()
             .map_err(|_| VmError::ServiceBorrowed("Providers"))?;
-        s.depth = if enter {
-            s.depth.saturating_add(1)
-        } else {
-            s.depth.saturating_sub(1)
-        };
-        Ok(s.depth)
+        s.depth = s.depth.saturating_add(1);
+        (s.depth, s.deferred.len(), s.mutation_seq)
     };
-    let depth = step(&service, true)?;
+    let mut guard = RaiseGuard {
+        service: Rc::clone(&service),
+        combat_state: vm.service::<crate::hit::CombatState>(),
+        parity: vm.parity,
+        depth,
+        deferred_len,
+        disarmed: false,
+    };
     let mut result = f(vm);
     if result.is_ok() && depth == 1 {
         result = drain(vm, &service);
     }
-    if result.is_err()
-        && depth == 1
-        && let Ok(mut s) = service.try_borrow_mut()
-    {
-        s.deferred.clear();
+    let mutated_in_raise = service
+        .try_borrow()
+        .map(|s| s.mutation_seq != entry_mutation_seq)
+        .unwrap_or(false);
+    if let Err(e) = result {
+        let mut dropped_committed = false;
+        if let Ok(mut s) = service.try_borrow_mut() {
+            if depth == 1 {
+                dropped_committed = s.deferred.iter().any(|d| d.8);
+                s.deferred.clear();
+            } else {
+                dropped_committed = s
+                    .deferred
+                    .get(deferred_len..)
+                    .is_some_and(|slice| slice.iter().any(|d| d.8));
+                s.deferred.truncate(deferred_len);
+            }
+        }
+        let e = if mutated_in_raise && vm.parity == ParityMode::Off {
+            match e {
+                VmError::NotYet(n) if !ow_core::notyet::is_partial_writes(&n.what) => {
+                    n.after_partial_writes().into()
+                }
+                other => other,
+            }
+        } else {
+            e
+        };
+        result = Err(if dropped_committed {
+            latch_partial_commit_error(vm, e)
+        } else {
+            e
+        });
     }
-    step(&service, false)?;
+    guard.disarmed = true;
+    {
+        let mut s = service
+            .try_borrow_mut()
+            .map_err(|_| VmError::ServiceBorrowed("Providers"))?;
+        s.depth = s.depth.saturating_sub(1);
+    }
     result
 }
 
@@ -733,6 +1303,23 @@ fn as_raise(vm: &mut Vm, f: impl FnOnce(&mut Vm) -> Result<(), VmError>) -> Resu
 /// events deferred ahead of it. No provider runs at the outermost drain, so a drained event that would be deferred
 /// again names a provider held outside every raise: an error at once.
 fn drain(vm: &mut Vm, service: &Rc<RefCell<Providers>>) -> Result<(), VmError> {
+    struct InFlightCommitGuard {
+        combat_state: Option<Rc<RefCell<crate::hit::CombatState>>>,
+        parity: ParityMode,
+        disarmed: bool,
+    }
+    impl Drop for InFlightCommitGuard {
+        fn drop(&mut self) {
+            if !self.disarmed {
+                latch_partial_commit_on_unwind(
+                    &self.combat_state,
+                    self.parity,
+                    "panic unwound during committed deferred behavior event delivery",
+                );
+            }
+        }
+    }
+
     for _ in 0..DEFERRED_BUDGET {
         let next = {
             let mut s = borrow(service)?;
@@ -743,29 +1330,92 @@ fn drain(vm: &mut Vm, service: &Rc<RefCell<Providers>>) -> Result<(), VmError> {
                 Some((item, s.deferred.len()))
             }
         };
-        let Some(((pawn, which, name, outputs, skip_missing, _), rest)) = next else {
+        let Some(((pawn, which, name, outputs, skip_missing, _, link_id, payload, latch_partial_commit), rest)) = next else {
             return Ok(());
         };
-        let death = if which == Which::Death {
-            object(vm, pawn, "MyDeathDef")?
-        } else {
-            None
+        let mut in_flight = InFlightCommitGuard {
+            combat_state: if latch_partial_commit {
+                vm.service::<crate::hit::CombatState>()
+            } else {
+                None
+            },
+            parity: vm.parity,
+            disarmed: !latch_partial_commit,
         };
-        let deferred_again = if skip_missing && !has_class_provider(vm, pawn)? {
-            false
-        } else {
-            fire_or_defer(vm, pawn, which, death, &name, &outputs)?
+        let wrap_err = |vm: &Vm, e: VmError| {
+            if latch_partial_commit {
+                latch_partial_commit_error(vm, e)
+            } else {
+                e
+            }
         };
-        let mut s = borrow(service)?;
+        let death = match which {
+            Which::Death => match object(vm, pawn, "MyDeathDef") {
+                Ok(d) => d,
+                Err(e) => {
+                    in_flight.disarmed = true;
+                    return Err(wrap_err(vm, e));
+                }
+            },
+            Which::Ai(prov_def) => Some(prov_def),
+            Which::Class => None,
+        };
+        let run_one = if skip_missing {
+            match has_class_provider(vm, pawn) {
+                Ok(false) => Ok(false),
+                Ok(true) => fire_or_defer(
+                    vm,
+                    pawn,
+                    which,
+                    death,
+                    &name,
+                    &outputs,
+                    link_id,
+                    payload.as_fire(),
+                    latch_partial_commit,
+                ),
+                Err(e) => Err(e),
+            }
+        } else {
+            fire_or_defer(
+                vm,
+                pawn,
+                which,
+                death,
+                &name,
+                &outputs,
+                link_id,
+                payload.as_fire(),
+                latch_partial_commit,
+            )
+        };
+        let deferred_again = match run_one {
+            Ok(v) => v,
+            Err(e) => {
+                in_flight.disarmed = true;
+                return Err(wrap_err(vm, e));
+            }
+        };
+        let mut s = match borrow(service) {
+            Ok(s) => s,
+            Err(e) => {
+                in_flight.disarmed = true;
+                return Err(wrap_err(vm, e));
+            }
+        };
         if deferred_again {
+            in_flight.disarmed = true;
             let which = match which {
                 Which::Class => "class",
                 Which::Death => "death",
+                Which::Ai(_) => "AI definition",
             };
-            return Err(error(format!(
+            let err = error(format!(
                 "combat-run: {name} was raised on the {which} provider of a pawn while that provider is held outside the raise"
-            )));
+            ));
+            return Err(wrap_err(vm, err));
         }
+        in_flight.disarmed = true;
         // What this event deferred (pushed after the `rest` already waiting) runs next.
         let own = s.deferred.split_off(rest);
         s.deferred.splice(0..0, own);
@@ -775,8 +1425,10 @@ fn drain(vm: &mut Vm, service: &Rc<RefCell<Providers>>) -> Result<(), VmError> {
     )))
 }
 
-/// Fires `name` with `outputs` on the provider of `which` of `pawn` and lists what ran, or defers it when that
-/// provider is running. True when it was deferred.
+/// Fires `name` with `outputs`, explicit `link_id` filter (`0` for AI provider events matching the kernel-owned route,
+/// `-1` for legacy death/class events), and optional object or typed `payload` on the provider of `which` of `pawn`
+/// and lists what ran, or defers it when that provider is running. True when it was deferred.
+#[allow(clippy::too_many_arguments)]
 fn fire_or_defer(
     vm: &mut Vm,
     pawn: ObjRef,
@@ -784,15 +1436,51 @@ fn fire_or_defer(
     death: Option<ObjRef>,
     name: &str,
     outputs: &DetMap<String, String>,
+    link_id: i32,
+    payload: FirePayload<'_>,
+    latch_partial_commit: bool,
 ) -> Result<bool, VmError> {
-    let done = with_provider(vm, pawn, which, death, |vm, p, reported| {
-        p.fire_event(vm, name, outputs, -1, &[])
-            .map_err(provider_error)?;
-        report_lines(vm, p, reported)
+    let preflight = match payload {
+        FirePayload::Typed(elems) => Some((name, elems)),
+        FirePayload::None | FirePayload::Objects(_) => None,
+    };
+    let done = with_provider(vm, pawn, which, death, preflight, |vm, p| {
+        if let FirePayload::Typed(elems) = payload {
+            p.check_payload(name, elems).map_err(provider_error)?;
+        }
+        let p_before = p.state_snapshot();
+        let fire_res = match payload {
+            FirePayload::None => p.fire_event_with(vm, name, outputs, link_id, None),
+            FirePayload::Objects(objs) => p.fire_event(vm, name, outputs, link_id, objs),
+            FirePayload::Typed(elems) => p.fire_event_with(vm, name, outputs, link_id, Some(elems)),
+        };
+        if let Err(e) = fire_res {
+            let err = provider_error(e);
+            return Err(match err {
+                VmError::NotYet(n) if vm.parity == ParityMode::Off && p.state_snapshot() != p_before => {
+                    n.after_partial_writes().into()
+                }
+                other => other,
+            });
+        }
+        report_lines(vm, p, pawn, which)
     })?;
     if done.is_none() {
         let mark = held_mark(vm, pawn, which)?;
-        defer(vm, (pawn, which, name.to_string(), outputs.clone(), false, mark))?;
+        defer(
+            vm,
+            (
+                pawn,
+                which,
+                name.to_string(),
+                outputs.clone(),
+                false,
+                mark,
+                link_id,
+                payload.to_deferred(),
+                latch_partial_commit,
+            ),
+        )?;
         return Ok(true);
     }
     Ok(false)
@@ -804,13 +1492,22 @@ fn defer(vm: &Vm, item: Deferred) -> Result<(), VmError> {
     Ok(())
 }
 
-/// Lists the provider's trace lines since `reported` and its errors as events (`behavior ...`, `provider error: ...`).
-fn report_lines(vm: &Vm, p: &mut Provider, reported: &mut usize) -> Result<(), VmError> {
+/// Lists the provider's trace lines since its entry's `reported` count and its errors as events (`behavior ...`,
+/// `provider error: ...`), and moves the count to the end. A raise that re-entered the provider ([`lent`]) has already
+/// listed the lines up to its end, as the C++ `reported_`.
+fn report_lines(vm: &Vm, p: &mut Provider, pawn: ObjRef, which: Which) -> Result<(), VmError> {
     // Where this provider's own report begins (the order tripwire's end of what counts as "listed after").
     let at = with_state(vm, |st| st.events.len())?;
-    borrow(&providers(vm)?)?.report_at = Some(at);
-    let lines: Vec<String> = p.trace.get(*reported..).unwrap_or(&[]).to_vec();
-    *reported = p.trace.len();
+    let reported = {
+        let service = providers(vm)?;
+        let mut s = borrow(&service)?;
+        s.report_at = Some(at);
+        match s.held.get_mut(&(pawn, which)) {
+            Some(held) => std::mem::replace(&mut held.reported, p.trace.len()),
+            None => p.trace.len(),
+        }
+    };
+    let lines: Vec<String> = p.trace.get(reported..).unwrap_or(&[]).to_vec();
     for line in lines {
         note(vm, format!("behavior {line}"))?;
     }
@@ -823,17 +1520,66 @@ fn report_lines(vm: &Vm, p: &mut Provider, reported: &mut usize) -> Result<(), V
 /// A behavior event of the death chain: raised on the death definition's provider, a broadcast on the pawn's class
 /// provider too (C++ `raiseBehaviorEvent`). An event that reaches a running provider runs after the outermost raise's
 /// own event ([`as_raise`]).
-fn raise_behavior_event(vm: &mut Vm, event: &BehaviorEvent) -> Result<(), VmError> {
+pub(crate) fn raise_behavior_event(vm: &mut Vm, event: &BehaviorEvent) -> Result<(), VmError> {
     as_raise(vm, |vm| {
+        if event.target == BehaviorTarget::AiDefinition {
+            let Some(ai_def) = event.definition else {
+                return Ok(());
+            };
+            let prov_defs = ai_provider_definitions(vm, ai_def)?;
+            if prov_defs.is_empty() {
+                return Ok(());
+            }
+            if let Some(elems) = event.payload.as_deref() {
+                preflight_ai_providers(vm, event.pawn, &prov_defs, &event.name, elems)?;
+            }
+            let empty = DetMap::new();
+            let ai_payload = event.payload.as_deref().map_or(FirePayload::None, FirePayload::Typed);
+            for prov_def in prov_defs {
+                fire_or_defer(
+                    vm,
+                    event.pawn,
+                    Which::Ai(prov_def),
+                    Some(prov_def),
+                    &event.name,
+                    &empty,
+                    0,
+                    ai_payload,
+                    false,
+                )?;
+            }
+            return Ok(());
+        }
         let definition = match event.definition {
             Some(d) => Some(d),
             None => object(vm, event.pawn, "MyDeathDef")?,
         };
         let none = DetMap::new();
+        let on_death_gib_payload = [event.killer];
+        let is_off_gib = vm.parity == ParityMode::Off && event.name.eq_ignore_ascii_case("OnDeathGib");
+        let death_payload = if is_off_gib {
+            FirePayload::Objects(&on_death_gib_payload)
+        } else {
+            event.payload.as_deref().map_or(FirePayload::None, FirePayload::Typed)
+        };
+        let class_payload = if is_off_gib {
+            FirePayload::None
+        } else {
+            event.payload.as_deref().map_or(FirePayload::None, FirePayload::Typed)
+        };
         let mut death_deferred = false;
         if definition.is_some() {
-            death_deferred =
-                fire_or_defer(vm, event.pawn, Which::Death, definition, &event.name, &none)?;
+            death_deferred = fire_or_defer(
+                vm,
+                event.pawn,
+                Which::Death,
+                definition,
+                &event.name,
+                &none,
+                -1,
+                death_payload,
+                is_off_gib,
+            )?;
         }
         if event.broadcast {
             // The C++ order is [death provider, class provider]: once the death share waits, the class share waits
@@ -844,12 +1590,32 @@ fn raise_behavior_event(vm: &mut Vm, event: &BehaviorEvent) -> Result<(), VmErro
                 let mark = held_mark(vm, event.pawn, Which::Class)?;
                 defer(
                     vm,
-                    (event.pawn, Which::Class, event.name.clone(), none, true, mark),
+                    (
+                        event.pawn,
+                        Which::Class,
+                        event.name.clone(),
+                        none,
+                        true,
+                        mark,
+                        -1,
+                        class_payload.to_deferred(),
+                        is_off_gib,
+                    ),
                 )?;
                 return Ok(());
             }
             if has_class_provider(vm, event.pawn)? {
-                fire_or_defer(vm, event.pawn, Which::Class, None, &event.name, &none)?;
+                fire_or_defer(
+                    vm,
+                    event.pawn,
+                    Which::Class,
+                    None,
+                    &event.name,
+                    &none,
+                    -1,
+                    class_payload,
+                    is_off_gib,
+                )?;
             }
         }
         Ok(())
@@ -866,11 +1632,30 @@ fn raise_behavior_event(vm: &mut Vm, event: &BehaviorEvent) -> Result<(), VmErro
 /// That run is not the C++ one, so when the step leaves such an event deferred: `Off` answers `NotYet { NotPorted }`
 /// (the sequence change itself has happened; the deferred event is dropped, not run), and `Reference` logs the
 /// labelled note [`SEQUENCE_DEFERRAL_NOTE`] and runs it as before.
+/// Snapshot of held providers and their committed kernel state, so [`set_sequence`] can detect any committed
+/// provider creation, sequence-bit change, event trigger consumption, variable write, parked thread, or trace/error
+/// mutation before an escaping `NotYet` (review r1 and r2 of #826).
+fn provider_marks(vm: &Vm) -> Vec<((ObjRef, Which), Option<ow_behavior::kernel::ProviderMark>)> {
+    let Ok(service) = providers(vm) else {
+        return Vec::new();
+    };
+    let Ok(s) = service.try_borrow() else {
+        return Vec::new();
+    };
+    s.held
+        .iter()
+        .map(|(&k, h)| (k, h.provider.as_ref().map(|p| p.state_mark())))
+        .collect()
+}
+
 fn set_sequence(vm: &mut Vm, pawn: ObjRef, name: &str, on: bool) -> Result<bool, VmError> {
+    let mark = ow_world::world::mapload::game_info::WriteMark::now(vm);
+    let before_providers = provider_marks(vm);
+    let before_events = with_state(vm, |st| st.events.len()).unwrap_or(0);
     let mut changed = false;
-    as_raise(vm, |vm| {
+    let outcome = as_raise(vm, |vm| {
         // As the C++ step, the lines its events add are not listed here (a later raise of the provider lists them).
-        changed = with_provider(vm, pawn, Which::Class, None, |vm, p, _| {
+        changed = with_provider(vm, pawn, Which::Class, None, None, |vm, p| {
             p.set_sequence_enabled(vm, name, on).map_err(provider_error)
         })?
         .unwrap_or(false);
@@ -896,8 +1681,19 @@ fn set_sequence(vm: &mut Vm, pawn: ObjRef, name: &str, on: bool) -> Result<bool,
             }
         }
         Ok(())
-    })?;
-    Ok(changed)
+    });
+    match outcome {
+        Ok(()) => Ok(changed),
+        Err(VmError::NotYet(n)) if vm.parity == ParityMode::Off => {
+            let after_events = with_state(vm, |st| st.events.len()).unwrap_or(before_events);
+            if mark.moved(vm) || provider_marks(vm) != before_providers || after_events != before_events {
+                Err(VmError::NotYet(n.after_partial_writes()))
+            } else {
+                Err(VmError::NotYet(n))
+            }
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// The note a `Reference` run logs when the sequence step's own events raise on its class provider ([`set_sequence`]).
@@ -933,7 +1729,18 @@ fn raise_take_damage(vm: &mut Vm, event: &TakeDamageEvent) -> Result<(), VmError
     outputs.insert("DamageSource".to_string(), source);
     let pawn = event.pawn;
     as_raise(vm, |vm| {
-        fire_or_defer(vm, pawn, Which::Class, None, "OnTakeDamage", &outputs).map(|_| ())
+        fire_or_defer(
+            vm,
+            pawn,
+            Which::Class,
+            None,
+            "OnTakeDamage",
+            &outputs,
+            -1,
+            FirePayload::None,
+            false,
+        )
+        .map(|_| ())
     })
 }
 
@@ -1202,24 +2009,52 @@ impl Run {
         found.map_err(VmError::Def)
     }
 
+    /// Returns the latched Off-mode post-commit failure recorded on `CombatState`, if any.
+    fn partial_commit_stop(&self) -> Option<VmError> {
+        crate::hit::partial_commit_stop(&self.world.vm)
+    }
+
+    /// Returns `Err(stop)` immediately if an Off-mode post-commit failure is latched on `CombatState`.
+    fn check_partial_commit_stop(&self) -> Result<(), VmError> {
+        match self.partial_commit_stop() {
+            Some(stop) => Err(stop),
+            None => Ok(()),
+        }
+    }
+
     /// Applies one step (C++ `Run::apply`): its result, or `{"error":...}` with the error recorded; then the state of
     /// the pawn the step names.
     pub fn apply(&mut self, step: &str) {
         let parts: Vec<&str> = step.split(':').collect();
-        let mut result = match self.step(&parts, step) {
+        let step_result = match self.step(&parts, step) {
+            Ok(r) => match self.partial_commit_stop() {
+                Some(stop) => Err(stop),
+                None => Ok(r),
+            },
+            Err(e) => Err(e),
+        };
+        let mut result = match step_result {
             Ok(r) => r,
             Err(e) => {
-                let text = error_text(&e);
-                self.errors.push(format!("{step}: {text}"));
                 // A NotYet after partial writes (a kill that stopped past its first write; review r1 of #481, item 2)
-                // is sticky and typed, as the class switch's stop: no snapshot runs script getters after it, and no
-                // later step runs.
+                // or a sticky post-commit native failure (such as StepLimit in trailing CheckGoToDyingState or a
+                // deferred OnDeathGib after TryFullBodyGib already committed bGibbed/bHidden) is sticky and typed, as
+                // the class switch's stop: no snapshot runs script getters after it, and no later step runs.
+                let latched_stop = self.partial_commit_stop();
+                let effective = if self.class_switch_stop.is_none() {
+                    latched_stop.clone().unwrap_or_else(|| e.clone())
+                } else {
+                    e.clone()
+                };
+                let text = error_text(&effective);
+                self.errors.push(format!("{step}: {text}"));
+                let partial_not_yet =
+                    matches!(&effective, VmError::NotYet(n) if ow_core::notyet::is_partial_writes(&n.what));
                 if self.class_switch_stop.is_none()
                     && self.world.vm.parity == ParityMode::Off
-                    && let VmError::NotYet(n) = &e
-                    && ow_core::notyet::is_partial_writes(&n.what)
+                    && (partial_not_yet || latched_stop.is_some())
                 {
-                    self.class_switch_stop = Some(e.clone());
+                    self.class_switch_stop = Some(effective);
                 }
                 format!("{{\"error\":{}}}", json_quote(&text))
             }
@@ -1674,9 +2509,11 @@ impl Run {
             Some(b) => {
                 let victim = self.bridge_pawn(&*b)?;
                 let controller = b.player_controller();
-                match player::with_player_pawn(&mut self.world.vm, controller, victim, |vm, victim| {
+                let res = player::with_player_pawn(&mut self.world.vm, controller, victim, |vm, victim| {
                     hit::swing(vm, mind, victim, &delivery)
-                }) {
+                });
+                self.check_partial_commit_stop()?;
+                match res {
                     Ok(s) => s,
                     // A NotYet is not a script error: it stops the step (review r2 of PR #356).
                     Err(VmError::NotYet(n)) => return Err(VmError::NotYet(n)),
@@ -1688,7 +2525,9 @@ impl Run {
             }
             None => {
                 let victim = self.players[0].pawn;
-                hit::swing(&mut self.world.vm, mind, victim, &delivery)?
+                let res = hit::swing(&mut self.world.vm, mind, victim, &delivery);
+                self.check_partial_commit_stop()?;
+                res?
             }
         };
         let id = format!("{row_class}.L{level}");
@@ -1788,10 +2627,12 @@ impl Run {
             Some(b) => {
                 let controller = b.player_controller();
                 let player_pawn = self.bridge_pawn(&**b)?;
-                match player::with_player_pawn(&mut self.world.vm, controller, player_pawn, |vm, _| {
+                let res = player::with_player_pawn(&mut self.world.vm, controller, player_pawn, |vm, _| {
                     let damage_type = damage_type.resolve(vm)?;
                     hit::hit_with(vm, pawn, Some(controller), damage, damage_type, Some(source_class), shot)
-                }) {
+                });
+                self.check_partial_commit_stop()?;
+                match res {
                     Ok(r) => r,
                     // A NotYet is not a script error: it stops the step (review r2 of PR #356).
                     Err(VmError::NotYet(n)) => return Err(VmError::NotYet(n)),
@@ -1803,8 +2644,12 @@ impl Run {
             }
             None => {
                 let instigator = self.players[0].controller;
-                let damage_type = damage_type.resolve(vm)?;
-                hit::hit_with(vm, pawn, Some(instigator), damage, damage_type, Some(source_class), shot)?
+                let res = (|| {
+                    let damage_type = damage_type.resolve(vm)?;
+                    hit::hit_with(vm, pawn, Some(instigator), damage, damage_type, Some(source_class), shot)
+                })();
+                self.check_partial_commit_stop()?;
+                res?
             }
         };
         let vm = &mut self.world.vm;
@@ -2082,9 +2927,12 @@ impl Run {
         if advanced && self.world.vm.parity == ParityMode::Off && seconds > 0.0 && seconds.is_finite() {
             let pawn = self.bridge_pawn(&*b)?;
             self.update_bridge_timers(&*b, pawn, seconds)?;
+            self.check_partial_commit_stop()?;
             ow_world::world::run_tick_hooks(&mut self.world.vm, seconds as f32)?;
+            self.check_partial_commit_stop()?;
         }
         b.update_experience_pool(&mut self.world.vm)?;
+        self.check_partial_commit_stop()?;
         let gains: Vec<String> = b
             .take_gains()
             .iter()
@@ -2194,7 +3042,7 @@ impl Run {
         let mut active = false;
         let mut due = false;
         for e in entries {
-            if e.func != respawn_name || e.rate <= 0.0 || ow_world::actors::is_destroyed(&vm.space, e.object)? {
+            if e.func != respawn_name || e.rate == 0.0 || ow_world::actors::is_destroyed(&vm.space, e.object)? {
                 continue;
             }
             let (class, state) = {
@@ -2204,9 +3052,11 @@ impl Run {
             if vm.find_method(class, "ShowRespawnDialog", state)?.is_none() {
                 continue;
             }
-            active = true;
+            if e.rate > 0.0 || (!e.looping && e.rate < 0.0) {
+                active = true;
+            }
             let count = if e.paused { e.count } else { e.count + e.dilation * delta };
-            if count > e.rate {
+            if ow_world::timers::off_firings(count, e.rate, e.looping) > 0 {
                 due = true;
             }
         }
@@ -2232,9 +3082,18 @@ impl Run {
             None
         };
         let before = ow_world::pools::Counters::read(&self.world.vm);
+        let timers_before = ow_world::timers::timers_of(&self.world.vm)
+            .ok()
+            .and_then(|t| t.try_borrow().ok().map(|g| g.writes()));
         let pass = ow_world::timers::update_pass(&mut self.world.vm, pawn, delta);
         if let Err(e) = pass {
-            return Err(if ow_world::pools::Counters::read(&self.world.vm) != before {
+            let timers_changed = timers_before.is_some_and(|tb| {
+                ow_world::timers::timers_of(&self.world.vm)
+                    .ok()
+                    .and_then(|t| t.try_borrow().ok().map(|g| g.writes() != tb))
+                    .unwrap_or(false)
+            });
+            return Err(if timers_changed || ow_world::pools::Counters::read(&self.world.vm) != before {
                 match e {
                     VmError::NotYet(n) => VmError::NotYet(n.after_partial_writes()),
                     other => other,
@@ -2243,6 +3102,7 @@ impl Run {
                 e
             });
         }
+        self.check_partial_commit_stop()?;
         if let Some((info, cash)) = respawn_before {
             self.respawn_at = -1.0;
             let after = crate::down::currency_on_hand(&mut self.world.vm, info, 0)?;
@@ -2329,11 +3189,14 @@ impl Run {
             if let Some(v) = saved {
                 set(&mut self.world.vm, controller, "Pawn", v)?;
             }
+            self.check_partial_commit_stop()?;
             match frame {
                 Ok(()) => {}
                 // As in the hit and the swing, a NotYet stops the step; only a script error is the guard's.
                 Err(VmError::NotYet(n)) => return Err(VmError::NotYet(n)),
-                Err(e) => self.script_errors.push(format!("mission script: {}", error_text(&e))),
+                Err(e) => {
+                    self.script_errors.push(format!("mission script: {}", error_text(&e)));
+                }
             }
         }
         Ok(())
@@ -2353,12 +3216,14 @@ impl Run {
         if self.episode.active && injured(self)? {
             if !self.episode.targeted && now - self.episode.down_at >= player::SPECIAL_MOVE_END - player::EPSILON {
                 player::call_state(&mut self.world.vm, pawn, "SwitchToSidearm", Vec::new())?;
+                self.check_partial_commit_stop()?;
                 self.episode.targeted = true;
                 self.episode.targeted_at = now;
             }
             // N5: the frame time as the script's float.
             let tick = crate::hit::access::to_f32(dt);
             player::call_state(&mut self.world.vm, pawn, "Tick", vec![Value::Float(tick)])?;
+            self.check_partial_commit_stop()?;
             let vm = &mut self.world.vm;
             if self.episode.dead_at < 0.0 && player::number_of(vm, pawn, "InjuredDeadState")? >= 1.0 {
                 self.episode.dead_at = now;
@@ -2376,6 +3241,7 @@ impl Run {
                 && now - self.episode.dead_at >= player::RAGDOLL_DELAY - player::EPSILON
             {
                 player::call_state(&mut self.world.vm, pawn, "InjuredDeathAnimDone", Vec::new())?;
+                self.check_partial_commit_stop()?;
                 self.episode.ragdolled = true;
             }
             if self.episode.dead_at >= 0.0
@@ -2387,6 +3253,7 @@ impl Run {
                 // camera (EndInjuredDeadCamera -> InjuredRespawn) when its time is up.
                 let tick = crate::hit::access::to_f32(dt);
                 player::call_state(&mut self.world.vm, pawn, "CalcInjuredDeadCamera", vec![Value::Float(tick)])?;
+                self.check_partial_commit_stop()?;
                 if player::number_of(&mut self.world.vm, pawn, "bInjuredDeadCameraActive")? == 0.0 {
                     self.episode.camera_ended = true;
                     let since = now - self.episode.dead_at;
@@ -2396,7 +3263,9 @@ impl Run {
         }
         // Run the bridge pawn's timer pass after the injured-state tick work (matching world tick order).
         let respawn_fired = if advanced {
-            self.update_bridge_timers(b, pawn, dt)?
+            let fired = self.update_bridge_timers(b, pawn, dt)?;
+            self.check_partial_commit_stop()?;
+            fired
         } else {
             false
         };
@@ -2430,6 +3299,7 @@ impl Run {
             let info = player::replication_info(vm, b.player_controller())?;
             let cash = crate::down::currency_on_hand(vm, info, 0)?;
             player::call_state(vm, pawn, "ShowRespawnDialog", Vec::new())?;
+            self.check_partial_commit_stop()?;
             let after = crate::down::currency_on_hand(&mut self.world.vm, info, 0)?;
             self.fee_rows.push(Fee {
                 injury: n.to_string(),
@@ -2602,6 +3472,16 @@ impl Run {
     }
 
     fn pawn_json(&mut self, index: usize) -> Result<String, VmError> {
+        if self.class_switch_stop.is_some() || self.partial_commit_stop().is_some() {
+            let s = &self.pawns[index];
+            return Ok(format!(
+                "{{\"index\":{index},\"archetype\":{},\"level\":{},\"stage\":{},\"milliseconds\":{},\"stopped\":true}}",
+                json_quote(&format!("{}/{}", s.package, s.path)),
+                s.level,
+                s.stage,
+                num(s.milliseconds)
+            ));
+        }
         let state = self.state_json(index)?;
         let s = &self.pawns[index];
         Ok(format!(

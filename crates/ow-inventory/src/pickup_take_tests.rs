@@ -339,7 +339,8 @@ fn a_none_definition_is_skipped() {
 }
 
 /// 3.1's preflight: an ammo definition the store has not loaded is the `NotRead`, before any lookup, with nothing
-/// written, loaded or interned; so is a controller whose pawn is a vehicle (the lookups' own refusal).
+/// written, loaded or interned; a controller whose pawn is a vehicle is no longer refused (`NATIVE_RESOURCE_POOL_GAPS.md`
+/// section 3.3).
 #[test]
 fn the_preflight_refuses_before_any_write() {
     let mut x = fx();
@@ -352,15 +353,13 @@ fn the_preflight_refuses_before_any_write() {
     assert_eq!(not_read(r.unwrap_err()), AMMO_NOT_LOADED);
     assert!(asked.is_empty(), "no lookup ran");
     assert_eq!(x.marks(), before);
-    // The vehicle.
+    // Settled vehicle lookup: a vehicle pawn passes preflight and runs all ammo lookups.
     let (d, _) = x.definition();
     let vehicle = x.make("Engine.Vehicle");
     x.set(pc, "Pawn", Value::Object(Some(vehicle)));
-    let before = x.marks();
     let (r, asked) = x.update(pc, d, false, &[]);
-    assert_eq!(not_read(r.unwrap_err()), VEHICLE_POOL);
-    assert!(asked.is_empty());
-    assert_eq!(x.marks(), before);
+    r.unwrap();
+    assert_eq!(asked.len(), AMMO.len());
     // A pawn on foot is not refused.
     let pawn = x.make("Engine.Pawn");
     x.set(pc, "Pawn", Value::Object(Some(pawn)));
