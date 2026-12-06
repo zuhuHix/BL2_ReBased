@@ -7,10 +7,11 @@ Every native rule below remains **UNVERIFIED** in the running game (no live `bl-
 
 ### Decision
 
-Close all **6 / 6** remaining `NotRead` stops (`M1`–`M6`) in
-`crates/ow-inventory/src/equip/material_instances.rs` in `ParityMode::Off` while leaving
-`ParityMode::Reference` unchanged (`0` `NotRead` stops remaining in `material_instances.rs`, `0`
-`native_shadows()`, and `crates/ow-inventory/src/globals.rs` untouched):
+Close all **6 / 6** previously-tracked `NotRead` stops (`M1`–`M6`) in
+`crates/ow-inventory/src/equip/material_instances.rs` in `ParityMode::Off` while adding
+`DefStore::is_skipped_or_inherited` `NotRead` guards on every semantic property read and checking class-family dispatch
+before receiver residency (`ParityMode::Reference` unchanged, `0` `native_shadows()`, and
+`crates/ow-inventory/src/globals.rs` untouched):
 
 1. **`MeshComponent.GetMaterial(int ElementIndex)` (`M2`, exhaustive 4-family dispatch across all 20 cooked classes):**
    - **`SkeletalMeshComponent` family (8 classes, inheriting `Engine.SkeletalMeshComponent`):** checks scalar

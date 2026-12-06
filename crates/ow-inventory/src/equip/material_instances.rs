@@ -48,7 +48,7 @@
 //! - `Engine.MaterialInstance`: exact no-op (zero property reads, zero writes).
 //! - `Engine.MaterialInstanceConstant`: `VectorParameterValues` must be a scalar array of structs with scalar
 //!   `ParameterName` (name), `ParameterValue` (struct with scalar float `R`, `G`, `B`, `A`), and `ExpressionGUID`
-//!   (struct). First entry whose `ParameterName` equals the argument (exact FName comparison) gets the four floats when
+//!   (struct). First entry whose `ParameterName` equals the argument (exact Name comparison) gets the four floats when
 //!   any differs by IEEE float inequality (`!=`, so NaN always writes); otherwise appends a new zero-initialized entry
 //!   (zero `ExpressionGUID`) with `ParameterName` and `ParameterValue`.
 //! - `Engine.MaterialInstanceTimeVarying`: `VectorParameterValues` must be a scalar array of
@@ -254,6 +254,19 @@ fn declared_scalar(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<(PropId
     Ok((p, d.kind.clone()))
 }
 
+/// Refuses in `ParityMode::Off` when `o`'s slot `p` was skipped (directly, nested, or inherited) when decoded.
+fn check_not_skipped(vm: &Vm, o: ObjRef, p: PropId, name: &str, what: &str) -> Result<(), VmError> {
+    if vm.parity == ParityMode::Off && vm.defs.is_skipped_or_inherited(&vm.space, o, p) {
+        let class = vm.space.heap.get(o)?.class;
+        return Err(NotYet::not_read(
+            format!("{what}: {}.{name} was skipped when decoded", class_path(vm, class)),
+            GAPS_RECORD,
+        )
+        .into());
+    }
+    Ok(())
+}
+
 /// The resident `o`'s scalar array of objects `name` (declared so, else a data error).
 fn objects(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<Vec<Option<ObjRef>>, VmError> {
     let (p, kind) = declared_scalar(vm, o, name, what)?;
@@ -261,6 +274,7 @@ fn objects(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<Vec<Option<ObjR
         PropKind::Array(inner) if matches!(*inner, PropKind::Object { .. }) => {}
         other => return Err(bad(what, format!("{name} is declared as {}, not an array of objects", other.kind_name()))),
     }
+    check_not_skipped(vm, o, p, name, what)?;
     let v = vm.space.read(o, PropAddr::scalar(p))?;
     let items = v.elements().ok_or_else(|| bad(what, format!("{name} holds {}, not an array", v.kind_name())))?;
     items
@@ -279,6 +293,7 @@ fn object(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<Option<ObjRef>, 
         PropKind::Object { .. } => {}
         other => return Err(bad(what, format!("{name} is declared as {}, not an object", other.kind_name()))),
     }
+    check_not_skipped(vm, o, p, name, what)?;
     match vm.space.read(o, PropAddr::scalar(p))? {
         Value::Object(x) => Ok(*x),
         other => Err(bad(what, format!("{name} holds {}, not an object", other.kind_name()))),
@@ -316,8 +331,9 @@ fn mesh_family(vm: &Vm, component: ObjRef) -> Result<MeshFamily, VmError> {
 
 /// `GetMaterial`'s rule (module documentation), read only.
 pub fn get_material(vm: &Vm, component: ObjRef, index: i32) -> Result<Option<ObjRef>, VmError> {
+    let family = mesh_family(vm, component)?;
     resident(vm, component, GET_WHAT)?;
-    match mesh_family(vm, component)? {
+    match family {
         MeshFamily::Skeletal => {
             let own = objects(vm, component, "Materials", GET_WHAT)?;
             let mesh = object(vm, component, "SkeletalMesh", GET_WHAT)?;
@@ -439,13 +455,14 @@ fn parent_prop(vm: &Vm, class: ClassId, parent: Option<ObjRef>) -> Result<PropId
 /// `SetParent`'s preflight: the prop to write, or `None` when `Parent` already holds `parent` (on `Constant` and
 /// `TimeVarying`; base `MaterialInstance` always writes unconditionally).
 fn plan_set_parent(vm: &Vm, instance: ObjRef, parent: Option<ObjRef>) -> Result<Option<PropId>, VmError> {
-    resident(vm, instance, PARENT_WHAT)?;
     let kind = material_instance_kind(vm, instance, set_parent_for)?;
+    resident(vm, instance, PARENT_WHAT)?;
     let class = vm.space.heap.get(instance)?.class;
     let p = parent_prop(vm, class, parent)?;
     match kind {
         MaterialInstanceKind::Base => Ok(Some(p)),
         MaterialInstanceKind::Constant | MaterialInstanceKind::TimeVarying => {
+            check_not_skipped(vm, instance, p, "Parent", PARENT_WHAT)?;
             Ok((*vm.space.read(instance, PropAddr::scalar(p))? != Value::Object(parent)).then_some(p))
         }
     }
@@ -629,14 +646,15 @@ fn plan_set_vector(
     name: &Value,
     color: [f32; 4],
 ) -> Result<Option<(PropId, Vec<Value>)>, VmError> {
-    resident(vm, instance, VECTOR_WHAT)?;
     let kind = material_instance_kind(vm, instance, set_vector_for)?;
+    resident(vm, instance, VECTOR_WHAT)?;
     let time_varying = match kind {
         MaterialInstanceKind::Base => return Ok(None),
         MaterialInstanceKind::Constant => false,
         MaterialInstanceKind::TimeVarying => true,
     };
     let l = vector_layout(vm, instance, time_varying)?;
+    check_not_skipped(vm, instance, l.prop, "VectorParameterValues", VECTOR_WHAT)?;
     let list = vm.space.read(instance, PropAddr::scalar(l.prop))?;
     let mut entries =
         list.elements().map(<[Value]>::to_vec).ok_or_else(|| bad(VECTOR_WHAT, "VectorParameterValues holds no array"))?;

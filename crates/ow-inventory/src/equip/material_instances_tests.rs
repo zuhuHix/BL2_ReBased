@@ -934,3 +934,110 @@ fn script_subclasses_inherit_nearest_native_ancestor_dispatch() {
     assert_eq!(x.get_material(sub_mesh, 1).unwrap(), Value::Object(None));
     refused_ported(&mut x, |x| x.get_material(sub_mesh, -1), NEGATIVE_INDEX_ASSERT);
 }
+
+/// Pre-Sol hardening (PR #959):
+/// 1. Unloaded unlisted native receiver checks class family BEFORE residency (`set_parent_for` / `get_material_for`).
+/// 2. Direct and inherited skipped-decode tags (`DefStore::is_skipped_or_inherited`) on `Parent` refuse write-free
+///    with typed `NotRead` in `MaterialInstanceConstant.SetParent` (while a clean child override succeeds).
+#[test]
+fn pre_sol_hardening_ancestry_order_and_skipped_tags() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use ow_package::testkit::Export;
+    use ow_package::testkit::reflect::Declarations;
+
+    // 1. Unloaded unlisted native receiver checks class family before residency.
+    let mut x = fx();
+    let other_cls = x.vm.space.classes.by_path("Engine.ToyOtherMaterialInstance").unwrap();
+    let lazy_other = x
+        .vm
+        .space
+        .alloc_stand_in(other_cls, "LazyOtherMI", ow_object::heap::Origin::Default { class: other_cls })
+        .unwrap();
+    let before = x.marks();
+    refused_ported(
+        &mut x,
+        |x| x.set_parent(lazy_other, None),
+        &set_parent_for("Engine.ToyOtherMaterialInstance"),
+    );
+    assert_eq!(x.marks(), before, "0 writes/loads");
+
+    // 2. Direct and inherited skipped-decode tags on Parent -> NotRead write-free.
+    static SKIP_N: AtomicU32 = AtomicU32::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "ow_matinst_skip_{}_{}",
+        std::process::id(),
+        SKIP_N.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let core_pkg = {
+        let mut d = Declarations::new(&[]);
+        let obj = d.cls("Object", 0);
+        d.default_object(obj, "Object");
+        d.build()
+    };
+    let eng_pkg = {
+        let mut d = Declarations::new(&["Object"]);
+        let core_imp = d.p.add_import("Core", "Package", 0, "Core");
+        let obj_imp = d.p.add_import("Core", "Class", core_imp, "Object");
+        let mi = d.cls("MaterialInstance", obj_imp);
+        d.prop("Object", mi, "Parent", obj_imp);
+        d.default_object(mi, "MaterialInstance");
+        let mic = d.cls("MaterialInstanceConstant", mi);
+        d.default_object(mic, "MaterialInstanceConstant");
+        let none = d.none;
+
+        let mut arch_body = 0i32.to_le_bytes().to_vec();
+        // Type mismatch (`IntProperty` for declared `ObjectProperty`) causes DefStore to skip Parent.
+        arch_body.extend(d.p.tag("Parent", "IntProperty", &1i32.to_le_bytes()));
+        arch_body.extend_from_slice(&none);
+        let arch_idx = d.p.add_export(mic, "ArchSkippedMIC", arch_body);
+
+        let mut inh_body = 0i32.to_le_bytes().to_vec();
+        inh_body.extend_from_slice(&none);
+        let mut inh = Export::new(mic, "ChildInheritedMIC", inh_body);
+        inh.archetype = arch_idx;
+        d.p.add_export_with(inh);
+
+        let mut clean_body = 0i32.to_le_bytes().to_vec();
+        clean_body.extend(d.p.object_tag("Parent", 0));
+        clean_body.extend_from_slice(&none);
+        let mut clean = Export::new(mic, "ChildCleanMIC", clean_body);
+        clean.archetype = arch_idx;
+        d.p.add_export_with(clean);
+
+        d.build()
+    };
+    std::fs::write(dir.join("Core.upk"), core_pkg).unwrap();
+    std::fs::write(dir.join("Engine.upk"), eng_pkg).unwrap();
+
+    let defs = DefStore::open(dir.clone(), IdentityPolicy::FirstInScanOrder, ParityMode::Off).unwrap();
+    let mut vm = Vm::new(
+        ObjectSpace::new(),
+        defs,
+        Rc::new(AttributeSystem::new_empty()),
+        ParityMode::Off,
+    );
+    let direct = vm.defs.find(&mut vm.space, &ObjectPath::parse("Engine.ArchSkippedMIC").unwrap()).unwrap().unwrap();
+    let inherited = vm.defs.find(&mut vm.space, &ObjectPath::parse("Engine.ChildInheritedMIC").unwrap()).unwrap().unwrap();
+    let clean = vm.defs.find(&mut vm.space, &ObjectPath::parse("Engine.ChildCleanMIC").unwrap()).unwrap().unwrap();
+
+    for (label, obj) in [("direct skipped", direct), ("inherited skipped", inherited)] {
+        let writes = vm.space.heap.committed_writes();
+        match set_parent(&mut vm, obj, None) {
+            Err(VmError::NotYet(n)) => {
+                assert_eq!(n.missing, Missing::NotRead, "{label}: {n:?}");
+                assert!(n.what.contains("Parent"), "{label}: {n:?}");
+            }
+            other => panic!("{label}: expected NotRead, got {other:?}"),
+        }
+        assert_eq!(vm.space.heap.committed_writes(), writes, "{label}: write-free");
+    }
+    // Clean child override succeeds (Parent is already None -> no-op).
+    let writes = vm.space.heap.committed_writes();
+    set_parent(&mut vm, clean, None).unwrap();
+    assert_eq!(vm.space.heap.committed_writes(), writes);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
