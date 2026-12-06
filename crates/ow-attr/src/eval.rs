@@ -366,15 +366,39 @@ pub fn object_path(space: &ObjectSpace, obj: ObjRef) -> String {
     out
 }
 
+/// In `ParityMode::Off`, refuses reading a declared property whose decode was skipped (or inherited an un-overridden
+/// archetype/CDO skip in `DefStore::is_skipped_or_inherited`) rather than silently falling back to class defaults.
+/// `ParityMode::Reference` is unchanged.
+pub(crate) fn check_not_skipped(
+    space: &ObjectSpace,
+    defs: Option<&ow_defs::DefStore>,
+    obj: ObjRef,
+    prop: PropId,
+    name: &str,
+) -> Result<(), AttrError> {
+    if let Some(d) = defs
+        && d.mode() == ow_core::ParityMode::Off
+        && d.is_skipped_or_inherited(space, obj, prop)
+    {
+        return Err(NotYet::not_read(
+            format!("reading {}.{} (skipped during decode)", class_path(space, obj), name),
+            CHAINS,
+        )
+        .into());
+    }
+    Ok(())
+}
+
 /// Property `name` of `obj` (element 0), loaded first; `Ok(None)` when the object's class (its whole super chain)
 /// has no property of that name.
 pub fn property(cx: &mut EvalCx<'_>, obj: ObjRef, name: &str) -> Result<Option<Value>, AttrError> {
     ensure_loaded(cx, obj)?;
-    let space = cx.world.parts().space;
+    let WorldParts { space, defs, .. } = cx.world.parts();
     let class = space.heap.get(obj)?.class;
     let Some(p) = space.prop(class, name) else {
         return Ok(None);
     };
+    check_not_skipped(space, defs.as_deref(), obj, p, name)?;
     Ok(Some(space.read(obj, PropAddr::scalar(p))?.clone()))
 }
 

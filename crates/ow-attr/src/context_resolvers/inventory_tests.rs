@@ -26,8 +26,10 @@ fn willow_package(with_interface: bool) -> Vec<u8> {
     d.real_class("TestEquipChild", item, base, 2, &[], None);
     if with_interface {
         let iface = d.real_class("IBodyPawn", base, base, 2 | CLASS_INTERFACE, &[], None);
+        let other_iface = d.real_class("IOtherToy", base, base, 2 | CLASS_INTERFACE, &[], None);
         let pawn = d.real_class("TestBodyPawn", base, base, 2, &[iface], None);
         d.real_class("TestBodyPawnChild", pawn, base, 2, &[], None);
+        d.real_class("TestBodyPawnTwoIfaces", base, base, 2, &[iface, other_iface], None);
     }
     d.real_class("TestPlain", base, base, 2, &[], None);
     d.build()
@@ -436,4 +438,68 @@ fn the_inventory_resolver_runs_its_script_in_off_only() {
 fn the_interface_and_item_paths_are_the_ones_read_from_the_packages() {
     assert_eq!(BODY_PAWN_INTERFACE, "WillowGame.IBodyPawn");
     assert_eq!(EQUIP_ABLE_ITEM, "WillowGame.WillowEquipAbleItem");
+}
+
+/// Regression: inside a `load_free` scope, `EquippedInventory`'s §2.4 ancestry check (`WillowPawn` /
+/// `WillowVehicleBase`) must NOT touch or lazily resolve uncached interface-table entries on non-`IBodyPawn` classes
+/// (`TestBodyPawn`, `TestBodyPawnTwoIfaces`): both answer `Ok(None)` with 0 `load_transitions` and leave uncached
+/// interface-table entries unresolved.
+#[test]
+fn load_free_equipped_does_not_resolve_uncached_interface_entries() {
+    let (mut s, dir) = scene_with_store(ParityMode::Off, true, "load-free-uncached");
+    let _iface_obj = package_object(&mut s, "IBodyPawn");
+    let pawn = package_object(&mut s, "TestBodyPawn");
+    let two_ifaces = package_object(&mut s, "TestBodyPawnTwoIfaces");
+    let r = equipped(&mut s, 0);
+    let pawn_cls = s.w.space.heap.get(pawn).unwrap().class;
+    let two_cls = s.w.space.heap.get(two_ifaces).unwrap().class;
+    let iface_cls = s.w.space.classes.by_path(BODY_PAWN_INTERFACE).unwrap();
+    let (pawn_k, two_k, iface_k) = {
+        let code = s.w.defs.as_ref().unwrap().code();
+        (
+            code.key_of(pawn_cls).unwrap(),
+            code.key_of(two_cls).unwrap(),
+            code.key_of(iface_cls).unwrap(),
+        )
+    };
+    assert!(
+        s.w.defs
+            .as_ref()
+            .unwrap()
+            .code()
+            .implements_resolved_chain(pawn_k, iface_k)
+            .is_err(),
+        "TestBodyPawn interface table must start unresolved"
+    );
+
+    let loads_before = s.w.defs.as_ref().unwrap().load_transitions();
+    let res = crate::eval::load_free("test", || walk(&s.sys, &[Some(r)], Some(pawn), &mut s.w));
+    assert_eq!(res, Ok(None));
+    assert_eq!(s.w.defs.as_ref().unwrap().load_transitions(), loads_before);
+    assert!(
+        s.w.defs
+            .as_ref()
+            .unwrap()
+            .code()
+            .implements_resolved_chain(pawn_k, iface_k)
+            .is_err(),
+        "load_free walk must leave uncached interface-table entry unresolved"
+    );
+
+    // Partial interface cache on a non-WillowPawn class also leaves entry 1 unresolved with 0 loads.
+    {
+        let (code, store) = s.w.defs.as_mut().unwrap().code_mut();
+        assert!(code.implements(store, two_k, iface_k));
+        assert_eq!(code.unresolved_interfaces(two_k), 1);
+    }
+    let loads_before2 = s.w.defs.as_ref().unwrap().load_transitions();
+    let res_two = crate::eval::load_free("test", || walk(&s.sys, &[Some(r)], Some(two_ifaces), &mut s.w));
+    assert_eq!(res_two, Ok(None));
+    assert_eq!(s.w.defs.as_ref().unwrap().load_transitions(), loads_before2);
+    assert_eq!(
+        s.w.defs.as_ref().unwrap().code().unresolved_interfaces(two_k),
+        1,
+        "load_free walk must leave entry 1 unresolved"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }

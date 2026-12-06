@@ -965,7 +965,10 @@ fn set_instance_data_owner_visibility_and_owner_no_see_rules() {
     let pair_scene = vec![make_idata_entry(&vm, pawn, 5, Some(c_ok)), make_idata_entry(&vm, pawn, 5, Some(c1))];
     set_idata(&mut vm, pawn, pair_scene);
     let w_atom = vm.space.heap.committed_writes();
-    expect_not_yet(vm.call(f_vis, Some(pawn), vec![Value::Bool(false)]).unwrap_err(), Missing::NotRead);
+    expect_not_yet(
+        vm.call(f_vis, Some(pawn), vec![Value::Bool(false)]).unwrap_err(),
+        Missing::LayerAbsent(ow_world::world::component_setters::SCENE_RENDER_LAYER),
+    );
     assert_eq!(vm.space.heap.committed_writes(), w_atom, "late REATTACH_SCENE refusal must write zero");
     assert_eq!(get_prop(&vm, c_ok, "bOwnerNoSee"), Value::Bool(false));
 
@@ -994,13 +997,19 @@ fn set_instance_data_owner_visibility_and_owner_no_see_rules() {
     // Enable HeadlessPresentation:
     enable_headless_presentation(&mut vm).unwrap();
 
-    // Unloaded owner: STILL NotRead even with HeadlessPresentation ON!
+    // Unloaded owner: STILL LayerAbsent(DEFS_LAYER) even with HeadlessPresentation ON!
     let c_cold_owner = vm.instantiate(prim_cls, "CColdOwner").unwrap();
     set_prop(&mut vm, c_cold_owner, "Owner", Value::Object(Some(cold_owner)));
-    expect_not_yet(vm.call(f_no_see, Some(c_cold_owner), vec![Value::Bool(true)]).unwrap_err(), Missing::NotRead);
+    expect_not_yet(
+        vm.call(f_no_see, Some(c_cold_owner), vec![Value::Bool(true)]).unwrap_err(),
+        Missing::LayerAbsent(ow_world::world::component_setters::DEFS_LAYER),
+    );
 
-    // Ownerless non-zero Scene: STILL NotRead even with HeadlessPresentation ON!
-    expect_not_yet(vm.call(f_no_see, Some(c1), vec![Value::Bool(true)]).unwrap_err(), Missing::NotRead);
+    // Ownerless non-zero Scene: STILL LayerAbsent(SCENE_RENDER_LAYER) even with HeadlessPresentation ON!
+    expect_not_yet(
+        vm.call(f_no_see, Some(c1), vec![Value::Bool(true)]).unwrap_err(),
+        Missing::LayerAbsent(ow_world::world::component_setters::SCENE_RENDER_LAYER),
+    );
 
     // Active static owner WITH HeadlessPresentation ON -> commits both c_ok and c_owned + logs harness input!
     let log_before = vm.log.len();
@@ -1774,7 +1783,10 @@ fn cross_crate_wired_natives_and_pack_coordination() {
     let tpl = vm.instantiate(psys_cls, "Tpl").unwrap();
     let f_set_tpl = vm.find_function(SET_TEMPLATE_PATH).unwrap();
     let f_act = vm.find_function(ACTIVATE_SYSTEM_PATH).unwrap();
-    expect_not_yet(vm.call(f_set_tpl, Some(psc), vec![Value::Object(Some(tpl))]).unwrap_err(), Missing::NotRead);
+    expect_not_yet(
+        vm.call(f_set_tpl, Some(psc), vec![Value::Object(Some(tpl))]).unwrap_err(),
+        Missing::LayerAbsent(ow_inventory::attach_mesh::particle_activation::HARNESS_LAYER),
+    );
     add_particle_engine_flags(&mut vm, ParticleEngineFlags::SLICE).unwrap();
     vm.add_service(TestWorldInfo(wi)).unwrap();
     vm.add_service(WorldTimeQuery(test_world_time)).unwrap();
@@ -2014,11 +2026,11 @@ fn hub_ruling_l14_r4_headless_particle_set_template_and_activate_system() {
     // 1. HeadlessPresentation OFF + no ParticleEngineFlags -> delegates to run_set_template / run_activate_system.
     expect_not_yet(
         vm.call(f_set_tpl, Some(psc), vec![Value::Object(Some(resident_tpl))]).unwrap_err(),
-        Missing::NotRead,
+        Missing::LayerAbsent(ow_inventory::attach_mesh::particle_activation::HARNESS_LAYER),
     );
     expect_not_yet(
         vm.call(f_act, Some(psc), vec![Value::Bool(true)]).unwrap_err(),
-        Missing::NotRead,
+        Missing::LayerAbsent(ow_inventory::attach_mesh::particle_activation::HARNESS_LAYER),
     );
 
     // 2. Enable HeadlessPresentation (still no ParticleEngineFlags) -> L14-R4 stand-in active!
@@ -2119,7 +2131,10 @@ fn hub_ruling_l14_r4_headless_particle_set_template_and_activate_system() {
             Some(psc),
             vec![ow_vm::api::Arg::new(Value::Object(Some(cold_tpl)), false, true)],
         );
-        expect_not_yet(psc_set_template_native(&mut call).unwrap_err(), Missing::NotRead);
+        expect_not_yet(
+            psc_set_template_native(&mut call).unwrap_err(),
+            Missing::LayerAbsent(ow_world::world::component_setters::DEFS_LAYER),
+        );
     }
     {
         let mut call = ow_vm::api::NativeCall::new(
@@ -2128,7 +2143,10 @@ fn hub_ruling_l14_r4_headless_particle_set_template_and_activate_system() {
             Some(psc),
             vec![ow_vm::api::Arg::new(Value::Bool(true), false, true)],
         );
-        expect_not_yet(psc_activate_system_native(&mut call).unwrap_err(), Missing::NotRead);
+        expect_not_yet(
+            psc_activate_system_native(&mut call).unwrap_err(),
+            Missing::LayerAbsent(ow_world::world::component_setters::DEFS_LAYER),
+        );
     }
     assert_eq!(vm.log.len(), logs_ref, "Reference mode switch must not log R4 headless lines");
     assert_eq!(vm.space.heap.committed_writes(), writes_ref, "Reference mode switch must not commit R4 writes");
@@ -2220,4 +2238,1678 @@ fn on_player_event_marks_not_yet_after_provider_state_mutation() {
     .unwrap()
     .unwrap();
     assert_eq!(count, 1, "provider trigger count mutated before behavior returned NotYet");
+}
+
+/// `NATIVE_ADD_HIT_LOCATION.md` §3.2 & §4 item 4 (`IMPL-FORCE-REMOVE-TARGET-GAPS`, decision `2026-12-05-54`):
+/// covers parent-delegation `NotRead` precedence over local no-match (`ParentDenAI`, `MyDen`, `PopulationMaster` via
+/// `PopulationOpportunityIndex`, and `ParentEncounter`), active `CurrentTarget` `NotRead` (both with empty `Targets`
+/// and with matching `Targets`), unmounted `WillowPlayerPawn` entry removal preserving neighbor order and avoiding
+/// eager residency on trailing entries, vehicle/Targetable/`TheAIFactory`/non-player `NotRead` refusals with zero
+/// writes, and residency-only-on-dereference on unloaded targets and globals.
+#[test]
+fn force_remove_target_reconciled_off_contract_and_parent_precedence() {
+    use ow_world::query::WorldQuery;
+
+    // Build minimal synthetic Engine / GearboxFramework / WillowGame packages carrying every cooked field used by §3.2.
+    let engine_bytes = {
+        let mut t = ScriptToy::new(&["Object", "Bool", "Int", "Float", "Byte", "Name", "Struct", "Array", "Interface"]);
+        let object = t.class("Object", 0);
+        let actor = t.class("Actor", object);
+        t.prop("Object", actor, "Base", 0, actor);
+        t.prop("Object", actor, "Owner", 0, actor);
+        let actor_comp = t.class("ActorComponent", object);
+        t.prop("Object", actor_comp, "Owner", 0, object);
+        let pawn = t.class("Pawn", actor);
+        let vehicle = t.class("Vehicle", pawn);
+        t.prop("Object", pawn, "DrivenVehicle", 0, vehicle);
+        t.build()
+    };
+    let gearbox_bytes = {
+        let mut t = ScriptToy::new(&["Object", "Bool", "Int", "Float", "Byte", "Name", "Struct", "Array", "Interface"]);
+        let eng_pkg = t.p.add_import("Core", "Package", 0, "Engine");
+        let object = t.p.add_import("Core", "Class", eng_pkg, "Object");
+        let actor = t.p.add_import("Core", "Class", eng_pkg, "Actor");
+        let actor_comp = t.p.add_import("Core", "Class", eng_pkg, "ActorComponent");
+
+        let ai_factory_cls = t.class("GearboxAIFactory", object);
+        let globals_cls = t.class("GearboxGlobals", object);
+        t.prop("Object", globals_cls, "TheAIFactory", 0, ai_factory_cls);
+
+        let gbx_mind = t.class("GearboxMind", actor);
+        t.prop("Int", gbx_mind, "PopulationOpportunityIndex", 0, 0);
+
+        let mti = t.class("MindTargetInfo", object);
+        t.prop("Object", mti, "Target", 0, actor);
+
+        let ai_comp = t.class("AIComponent", actor_comp);
+        t.prop("Object", ai_comp, "AI", 0, object);
+        t.prop("Object", ai_comp, "CurrentTarget", 0, actor);
+        toy_array_of(&mut t, ai_comp, "Targets", "Object", mti);
+        native_fn(&mut t, ai_comp, "ForceRemoveTarget", &[("Object", "Target", 0, actor)], None);
+
+        // Cold unloaded GearboxGlobals and MindTargetInfo exports reachable lazily via ColdHolder.
+        let holder = t.class("GbxColdHolder", object);
+        t.prop("Object", holder, "Target", 0, object);
+        let cold_globals = cold_export(&mut t, globals_cls, "ColdGlobals");
+        let cold_mti = cold_export(&mut t, mti, "ColdMti");
+        let p_g = obj_prop_payload(&mut t, "Target", cold_globals);
+        t.p.add_export_with(Export::new(holder, "HoldColdGlobals", p_g));
+        let p_m = obj_prop_payload(&mut t, "Target", cold_mti);
+        t.p.add_export_with(Export::new(holder, "HoldColdMti", p_m));
+        t.build()
+    };
+    let willow_bytes = {
+        let mut t = ScriptToy::new(&["Object", "Bool", "Int", "Float", "Byte", "Name", "Struct", "Array", "Interface"]);
+        let eng_pkg = t.p.add_import("Core", "Package", 0, "Engine");
+        let object = t.p.add_import("Core", "Class", eng_pkg, "Object");
+        let actor = t.p.add_import("Core", "Class", eng_pkg, "Actor");
+        let pawn = t.p.add_import("Core", "Class", eng_pkg, "Pawn");
+        let vehicle = t.p.add_import("Core", "Class", eng_pkg, "Vehicle");
+
+        let gbx_pkg = t.p.add_import("Core", "Package", 0, "GearboxFramework");
+        let gbx_mind = t.p.add_import("Core", "Class", gbx_pkg, "GearboxMind");
+        let mti = t.p.add_import("Core", "Class", gbx_pkg, "MindTargetInfo");
+        let ai_comp = t.p.add_import("Core", "Class", gbx_pkg, "AIComponent");
+
+        let wpawn = t.class("WillowPawn", pawn);
+        let wppawn = t.class("WillowPlayerPawn", wpawn);
+        let waipawn = t.class("WillowAIPawn", wpawn);
+        let _wveh_base = t.class("WillowVehicleBase", vehicle);
+
+        let wmind = t.class("WillowMind", gbx_mind);
+        let wmti = t.class("WillowMindTargetInfo", mti);
+        t.prop("Object", wmti, "Targetable", 0, object);
+
+        let enc = t.class("PopulationEncounter", actor);
+        let den = t.class("PopulationOpportunityDen", actor);
+        let wai_comp = t.class("WillowAIComponent", ai_comp);
+        t.prop("Object", wai_comp, "MyWillowMind", 0, wmind);
+        t.prop("Object", wai_comp, "MyDen", 0, den);
+        let den_ai_comp = t.class("WillowAIDenComponent", wai_comp);
+        t.prop("Object", den_ai_comp, "ParentDenAI", 0, den_ai_comp);
+        t.prop("Object", den, "AIComponent", 0, den_ai_comp);
+        t.prop("Object", den, "ParentEncounter", 0, enc);
+        t.prop("Object", enc, "AIComponent", 0, den_ai_comp);
+
+        let holder = t.class("WillowColdHolder", object);
+        t.prop("Object", holder, "Target", 0, object);
+        let cold_player = cold_export(&mut t, wppawn, "ColdMaya");
+        let p_p = obj_prop_payload(&mut t, "Target", cold_player);
+        t.p.add_export_with(Export::new(holder, "HoldColdMaya", p_p));
+        let _ = waipawn;
+        t.build()
+    };
+
+    let dir = temp_dir("force-remove-target-gaps");
+    std::fs::write(dir.join("Engine.upk"), engine_bytes).unwrap();
+    std::fs::write(dir.join("GearboxFramework.upk"), gearbox_bytes).unwrap();
+    std::fs::write(dir.join("WillowGame.upk"), willow_bytes).unwrap();
+    let defs = DefStore::open(dir, IdentityPolicy::FirstInScanOrder, ParityMode::Off).unwrap();
+    let mut vm = Vm::new(
+        ObjectSpace::new(),
+        defs,
+        Rc::new(AttributeSystem::standard().unwrap()),
+        ParityMode::Off,
+    )
+    .with_stub_policy(StubPolicy::refuse_all());
+    ow_vm::natives_core::register(&mut vm).unwrap();
+    vm.audit_native_shadows();
+    crate::hit::Pack.register(&mut vm).unwrap();
+    assert!(vm.native_shadows().is_empty(), "zero native shadows: {:?}", vm.native_shadows());
+
+    let f_rm = vm.find_function(FORCE_REMOVE_TARGET).unwrap();
+    let actor_cls = vm.find_class("Engine.Actor").unwrap();
+    let wppawn_cls = vm.find_class("WillowGame.WillowPlayerPawn").unwrap();
+    let waipawn_cls = vm.find_class("WillowGame.WillowAIPawn").unwrap();
+    let veh_cls = vm.find_class("WillowGame.WillowVehicleBase").unwrap();
+    let wmind_cls = vm.find_class("WillowGame.WillowMind").unwrap();
+    let wai_cls = vm.find_class("WillowGame.WillowAIComponent").unwrap();
+    let den_ai_cls = vm.find_class("WillowGame.WillowAIDenComponent").unwrap();
+    let den_cls = vm.find_class("WillowGame.PopulationOpportunityDen").unwrap();
+    let enc_cls = vm.find_class("WillowGame.PopulationEncounter").unwrap();
+    let wmti_cls = vm.find_class("WillowGame.WillowMindTargetInfo").unwrap();
+    let globals_cls = vm.find_class("GearboxFramework.GearboxGlobals").unwrap();
+    let factory_cls = vm.find_class("GearboxFramework.GearboxAIFactory").unwrap();
+
+    let maya = vm.instantiate(wppawn_cls, "Maya").unwrap();
+    let other_actor = vm.instantiate(actor_cls, "OtherActor").unwrap();
+    let floor_actor = vm.instantiate(actor_cls, "FloorActor").unwrap();
+    let ai_minion = vm.instantiate(waipawn_cls, "Minion").unwrap();
+    let runner = vm.instantiate(veh_cls, "Runner").unwrap();
+    let cold_maya = lazy_ref(&mut vm, "WillowGame.HoldColdMaya");
+    let cold_globals = lazy_ref(&mut vm, "GearboxFramework.HoldColdGlobals");
+    let cold_mti = lazy_ref(&mut vm, "GearboxFramework.HoldColdMti");
+
+    let rec_other = vm.instantiate(wmti_cls, "RecOther").unwrap();
+    set_prop(&mut vm, rec_other, "Target", Value::Object(Some(other_actor)));
+    let rec_maya = vm.instantiate(wmti_cls, "RecMaya").unwrap();
+    set_prop(&mut vm, rec_maya, "Target", Value::Object(Some(maya)));
+    set_prop(&mut vm, rec_maya, "Targetable", Value::Object(None));
+    let rec_minion = vm.instantiate(wmti_cls, "RecMinion").unwrap();
+    set_prop(&mut vm, rec_minion, "Target", Value::Object(Some(ai_minion)));
+
+    // Install WorldQuery with cold globals initially to prove no-op paths never dereference GearboxGlobals.
+    let wq = vm.add_service(WorldQuery::new()).unwrap();
+    wq.borrow_mut().set_globals(cold_globals);
+
+    // 1. Standalone no-op cases (Target == None, empty Targets, non-matching Targets, unloaded non-matching Target):
+    //    zero writes and zero loads.
+    let comp = vm.instantiate(wai_cls, "StandaloneAI").unwrap();
+    set_prop(&mut vm, comp, "CurrentTarget", Value::Object(Some(other_actor)));
+    let (w0, l0) = (vm.space.heap.committed_writes(), vm.defs.load_transitions());
+    vm.call(f_rm, Some(comp), vec![Value::Object(None)]).unwrap();
+    vm.call(f_rm, Some(comp), vec![Value::Object(Some(maya))]).unwrap();
+    vm.call(f_rm, Some(comp), vec![Value::Object(Some(cold_maya))]).unwrap();
+    assert_eq!((vm.space.heap.committed_writes(), vm.defs.load_transitions()), (w0, l0));
+
+    set_prop(&mut vm, comp, "Targets", Value::array(vec![Value::Object(None), Value::Object(Some(rec_other))]));
+    let (w0, l0) = (vm.space.heap.committed_writes(), vm.defs.load_transitions());
+    vm.call(f_rm, Some(comp), vec![Value::Object(Some(maya))]).unwrap();
+    vm.call(f_rm, Some(comp), vec![Value::Object(Some(cold_maya))]).unwrap();
+    assert_eq!((vm.space.heap.committed_writes(), vm.defs.load_transitions()), (w0, l0));
+
+    // 2. Parent delegation takes precedence over local no-match (and Target == None) with ZERO writes:
+    // 2a. WillowAIDenComponent.ParentDenAI != None.
+    let parent_den_comp = vm.instantiate(den_ai_cls, "ParentDenComp").unwrap();
+    let child_den_comp = vm.instantiate(den_ai_cls, "ChildDenComp").unwrap();
+    set_prop(&mut vm, child_den_comp, "ParentDenAI", Value::Object(Some(parent_den_comp)));
+    let w0 = vm.space.heap.committed_writes();
+    let n = expect_not_yet(vm.call(f_rm, Some(child_den_comp), vec![Value::Object(None)]).unwrap_err(), Missing::NotRead);
+    assert!(n.what.contains("parent AI component delegation"), "{}", n.what);
+    expect_not_yet(vm.call(f_rm, Some(child_den_comp), vec![Value::Object(Some(maya))]).unwrap_err(), Missing::NotRead);
+    assert_eq!(vm.space.heap.committed_writes(), w0);
+
+    // Self-cycle in ParentDenAI -> VmError::Script.
+    set_prop(&mut vm, child_den_comp, "ParentDenAI", Value::Object(Some(child_den_comp)));
+    assert!(matches!(
+        vm.call(f_rm, Some(child_den_comp), vec![Value::Object(Some(maya))]).unwrap_err(),
+        VmError::Script { .. }
+    ));
+
+    // 2b. WillowAIComponent.MyDen -> Den.AIComponent != me refuses even on empty local Targets;
+    //     on the den's OWN component (`den.AIComponent == me`), MyDen is self (not a parent) -> no-op.
+    let den = vm.instantiate(den_cls, "Den0").unwrap();
+    set_prop(&mut vm, den, "AIComponent", Value::Object(Some(parent_den_comp)));
+    let child_by_den = vm.instantiate(wai_cls, "ChildByDen").unwrap();
+    set_prop(&mut vm, child_by_den, "MyDen", Value::Object(Some(den)));
+    let w0 = vm.space.heap.committed_writes();
+    expect_not_yet(vm.call(f_rm, Some(child_by_den), vec![Value::Object(Some(maya))]).unwrap_err(), Missing::NotRead);
+    assert_eq!(vm.space.heap.committed_writes(), w0);
+    set_prop(&mut vm, parent_den_comp, "MyDen", Value::Object(Some(den)));
+    vm.call(f_rm, Some(parent_den_comp), vec![Value::Object(Some(maya))]).unwrap();
+
+    // 2c. WillowMind.PopulationOpportunityIndex -> PopulationMaster -> Den.AIComponent != me.
+    let pop_master = vm.add_service(PopulationMaster::default()).unwrap();
+    pop_master.borrow_mut().set_opportunity(0, den);
+    let mind_in_den = vm.instantiate(wmind_cls, "MindInDen").unwrap();
+    set_prop(&mut vm, mind_in_den, "PopulationOpportunityIndex", Value::Int(0));
+    let child_by_mind = vm.instantiate(wai_cls, "ChildByMind").unwrap();
+    set_prop(&mut vm, child_by_mind, "MyWillowMind", Value::Object(Some(mind_in_den)));
+    let w0 = vm.space.heap.committed_writes();
+    expect_not_yet(vm.call(f_rm, Some(child_by_mind), vec![Value::Object(Some(maya))]).unwrap_err(), Missing::NotRead);
+    assert_eq!(vm.space.heap.committed_writes(), w0);
+
+    // 2d. Den.ParentEncounter -> Encounter.AIComponent != me (both via MyDen alone AND via AI = den).
+    let enc = vm.instantiate(enc_cls, "Enc0").unwrap();
+    let enc_comp = vm.instantiate(den_ai_cls, "EncComp").unwrap();
+    set_prop(&mut vm, enc, "AIComponent", Value::Object(Some(enc_comp)));
+    set_prop(&mut vm, den, "ParentEncounter", Value::Object(Some(enc)));
+    // parent_den_comp currently only has MyDen = den (AI = None, Owner = None): must still refuse via Den.ParentEncounter.
+    let w0 = vm.space.heap.committed_writes();
+    expect_not_yet(vm.call(f_rm, Some(parent_den_comp), vec![Value::Object(Some(maya))]).unwrap_err(), Missing::NotRead);
+    assert_eq!(vm.space.heap.committed_writes(), w0);
+    set_prop(&mut vm, parent_den_comp, "AI", Value::Object(Some(den)));
+    expect_not_yet(vm.call(f_rm, Some(parent_den_comp), vec![Value::Object(Some(maya))]).unwrap_err(), Missing::NotRead);
+
+    // 2e. Child with MyDen == None whose Owner is Den (Den.AIComponent != me), or whose Mind.Owner is Den (with no
+    //     PopulationMaster entry for that mind), or whose Owner/Outer is a distinct AIComponent -> NotRead, zero writes.
+    let child_by_owner_den = vm.instantiate(wai_cls, "ChildByOwnerDen").unwrap();
+    set_prop(&mut vm, child_by_owner_den, "Owner", Value::Object(Some(den)));
+    let w0 = vm.space.heap.committed_writes();
+    expect_not_yet(
+        vm.call(f_rm, Some(child_by_owner_den), vec![Value::Object(Some(maya))]).unwrap_err(),
+        Missing::NotRead,
+    );
+    assert_eq!(vm.space.heap.committed_writes(), w0);
+
+    let mind_owner_den = vm.instantiate(wmind_cls, "MindOwnerDen").unwrap();
+    set_prop(&mut vm, mind_owner_den, "PopulationOpportunityIndex", Value::Int(99));
+    set_prop(&mut vm, mind_owner_den, "Owner", Value::Object(Some(den)));
+    let child_by_mind_owner = vm.instantiate(wai_cls, "ChildByMindOwner").unwrap();
+    set_prop(&mut vm, child_by_mind_owner, "MyWillowMind", Value::Object(Some(mind_owner_den)));
+    let w0 = vm.space.heap.committed_writes();
+    expect_not_yet(
+        vm.call(f_rm, Some(child_by_mind_owner), vec![Value::Object(Some(maya))]).unwrap_err(),
+        Missing::NotRead,
+    );
+    assert_eq!(vm.space.heap.committed_writes(), w0);
+
+    let child_by_owner_ai = vm.instantiate(wai_cls, "ChildByOwnerAI").unwrap();
+    set_prop(&mut vm, child_by_owner_ai, "Owner", Value::Object(Some(parent_den_comp)));
+    let w0 = vm.space.heap.committed_writes();
+    expect_not_yet(
+        vm.call(f_rm, Some(child_by_owner_ai), vec![Value::Object(Some(maya))]).unwrap_err(),
+        Missing::NotRead,
+    );
+    assert_eq!(vm.space.heap.committed_writes(), w0);
+
+    let child_by_outer_ai = vm.instantiate(wai_cls, "ChildByOuterAI").unwrap();
+    vm.space.heap.get_mut(child_by_outer_ai).unwrap().outer = Some(parent_den_comp);
+    let w0 = vm.space.heap.committed_writes();
+    expect_not_yet(
+        vm.call(f_rm, Some(child_by_outer_ai), vec![Value::Object(Some(maya))]).unwrap_err(),
+        Missing::NotRead,
+    );
+    assert_eq!(vm.space.heap.committed_writes(), w0);
+
+    // 3. Active CurrentTarget teardown -> NotRead with zero writes (both empty Targets and matching Targets).
+    set_prop(&mut vm, comp, "CurrentTarget", Value::Object(Some(maya)));
+    set_prop(&mut vm, comp, "Targets", Value::array(vec![]));
+    let w0 = vm.space.heap.committed_writes();
+    let n = expect_not_yet(vm.call(f_rm, Some(comp), vec![Value::Object(Some(maya))]).unwrap_err(), Missing::NotRead);
+    assert!(n.what.contains("active CurrentTarget"), "{}", n.what);
+    assert_eq!(vm.space.heap.committed_writes(), w0);
+
+    set_prop(&mut vm, comp, "Targets", Value::array(vec![Value::Object(Some(rec_maya))]));
+    let w0 = vm.space.heap.committed_writes();
+    expect_not_yet(vm.call(f_rm, Some(comp), vec![Value::Object(Some(maya))]).unwrap_err(), Missing::NotRead);
+    assert_eq!(vm.space.heap.committed_writes(), w0);
+    assert_eq!(get_prop(&vm, comp, "Targets").elements().unwrap().len(), 1);
+
+    // Clear CurrentTarget to non-matching actor for matched-Targets tests below.
+    set_prop(&mut vm, comp, "CurrentTarget", Value::Object(Some(other_actor)));
+
+    // 4. Matched entry with cold GearboxGlobals refuses with NotRead and zero writes / zero loads.
+    let (w0, l0) = (vm.space.heap.committed_writes(), vm.defs.load_transitions());
+    expect_not_yet(vm.call(f_rm, Some(comp), vec![Value::Object(Some(maya))]).unwrap_err(), Missing::NotRead);
+    assert_eq!((vm.space.heap.committed_writes(), vm.defs.load_transitions()), (w0, l0));
+
+    // Resident GearboxGlobals with TheAIFactory != None -> NotRead with zero writes.
+    let globals = vm.instantiate(globals_cls, "GbxGlobals").unwrap();
+    let factory = vm.instantiate(factory_cls, "AIFactory").unwrap();
+    set_prop(&mut vm, globals, "TheAIFactory", Value::Object(Some(factory)));
+    wq.borrow_mut().set_globals(globals);
+    let w0 = vm.space.heap.committed_writes();
+    let n = expect_not_yet(vm.call(f_rm, Some(comp), vec![Value::Object(Some(maya))]).unwrap_err(), Missing::NotRead);
+    assert!(n.what.contains("TheAIFactory"), "{}", n.what);
+    assert_eq!(vm.space.heap.committed_writes(), w0);
+
+    // Clear TheAIFactory = None (absent) for transfer-gate & clean removal tests.
+    set_prop(&mut vm, globals, "TheAIFactory", Value::Object(None));
+
+    // 5. Matched-entry transfer gates -> NotRead with zero writes:
+    // 5a. Non-WillowPlayerPawn target (WillowAIPawn minion).
+    set_prop(&mut vm, comp, "Targets", Value::array(vec![Value::Object(Some(rec_minion))]));
+    let w0 = vm.space.heap.committed_writes();
+    expect_not_yet(vm.call(f_rm, Some(comp), vec![Value::Object(Some(ai_minion))]).unwrap_err(), Missing::NotRead);
+    assert_eq!(vm.space.heap.committed_writes(), w0);
+
+    // 5b. Unloaded WillowPlayerPawn target in Targets -> NotRead, zero loads.
+    let rec_cold_maya = vm.instantiate(wmti_cls, "RecColdMaya").unwrap();
+    set_prop(&mut vm, rec_cold_maya, "Target", Value::Object(Some(cold_maya)));
+    set_prop(&mut vm, comp, "Targets", Value::array(vec![Value::Object(Some(rec_cold_maya))]));
+    let (w0, l0) = (vm.space.heap.committed_writes(), vm.defs.load_transitions());
+    expect_not_yet(vm.call(f_rm, Some(comp), vec![Value::Object(Some(cold_maya))]).unwrap_err(), Missing::NotRead);
+    assert_eq!((vm.space.heap.committed_writes(), vm.defs.load_transitions()), (w0, l0));
+
+    // 5c. Mounted WillowPlayerPawn via DrivenVehicle != None, then via Base == Vehicle.
+    set_prop(&mut vm, comp, "Targets", Value::array(vec![Value::Object(Some(rec_maya))]));
+    set_prop(&mut vm, maya, "DrivenVehicle", Value::Object(Some(runner)));
+    let w0 = vm.space.heap.committed_writes();
+    expect_not_yet(vm.call(f_rm, Some(comp), vec![Value::Object(Some(maya))]).unwrap_err(), Missing::NotRead);
+    assert_eq!(vm.space.heap.committed_writes(), w0);
+    set_prop(&mut vm, maya, "DrivenVehicle", Value::Object(None));
+    set_prop(&mut vm, maya, "Base", Value::Object(Some(runner)));
+    let w0 = vm.space.heap.committed_writes();
+    expect_not_yet(vm.call(f_rm, Some(comp), vec![Value::Object(Some(maya))]).unwrap_err(), Missing::NotRead);
+    assert_eq!(vm.space.heap.committed_writes(), w0);
+
+    // 5d. Any non-None Targetable interface on WillowMindTargetInfo (both distinct AND handle-equal to maya,
+    //     because ITargetable's replacement-actor virtual is unread) -> NotRead, zero writes.
+    set_prop(&mut vm, maya, "Base", Value::Object(Some(floor_actor)));
+    set_prop(&mut vm, rec_maya, "Targetable", Value::Object(Some(other_actor)));
+    let w0 = vm.space.heap.committed_writes();
+    expect_not_yet(vm.call(f_rm, Some(comp), vec![Value::Object(Some(maya))]).unwrap_err(), Missing::NotRead);
+    assert_eq!(vm.space.heap.committed_writes(), w0);
+
+    set_prop(&mut vm, rec_maya, "Targetable", Value::Object(Some(maya)));
+    let w0 = vm.space.heap.committed_writes();
+    expect_not_yet(vm.call(f_rm, Some(comp), vec![Value::Object(Some(maya))]).unwrap_err(), Missing::NotRead);
+    assert_eq!(vm.space.heap.committed_writes(), w0);
+
+    // 6. Clean removal: unmounted WillowPlayerPawn (non-vehicle Base, Targetable == None, TheAIFactory == None,
+    //    CurrentTarget != maya) removes ONLY the matching entry, preserves neighbors, and does NOT load a trailing
+    //    unloaded MindTargetInfo entry after the first match!
+    set_prop(&mut vm, rec_maya, "Targetable", Value::Object(None));
+    set_prop(
+        &mut vm,
+        comp,
+        "Targets",
+        Value::array(vec![
+            Value::Object(Some(rec_other)),
+            Value::Object(Some(rec_maya)),
+            Value::Object(Some(cold_mti)),
+        ]),
+    );
+    let l0 = vm.defs.load_transitions();
+    assert_eq!(vm.call(f_rm, Some(comp), vec![Value::Object(Some(maya))]).unwrap().ret, Value::None);
+    assert_eq!(vm.defs.load_transitions(), l0, "trailing unloaded MindTargetInfo must not be loaded");
+    assert_eq!(
+        get_prop(&vm, comp, "Targets"),
+        Value::array(vec![Value::Object(Some(rec_other)), Value::Object(Some(cold_mti))])
+    );
+    assert_eq!(get_prop(&vm, comp, "CurrentTarget"), Value::Object(Some(other_actor)));
+}
+
+/// Sol r1 regression suite for `AIComponent.ForceRemoveTarget` (`PR #927`):
+/// 1. Reflected `GearboxGlobals.ThePopulationMaster.OpportunityList` (struct `LoadedOpportunity`) resolves a parent
+///    den component WITHOUT the Rust `PopulationMaster` test service.
+/// 2. Skipped `Owner` tag on an owning mind AND skipped `TheAIFactory` tag on `GearboxGlobals` refuse write-free with
+///    typed `NotRead` instead of falling back to `None`.
+/// 3. Non-den ancestor `GearboxMind` holding a distinct `AIComponent` (when the first mind's `AIComponent` points back
+///    to `me` and its `Owner` points to a parent mind with a distinct `AIComponent`) refuses write-free with `NotRead`.
+/// 4. A two-node `Owner` cycle (`mind_a <-> mind_b`) refuses write-free with `NotRead` instead of falling through to
+///    local removal.
+#[test]
+fn force_remove_target_sol_r1_reflected_pop_skipped_tags_non_den_ancestor_and_cycle() {
+    use ow_package::testkit::ints;
+
+    let dir = temp_dir("force-remove-target-sol-r1");
+
+    let eng = {
+        let mut t = ScriptToy::with_imports(&["Class", "ObjectProperty"]);
+        let obj = t.class("Object", 0);
+        let actor = t.class("Actor", obj);
+        t.prop("Object", actor, "Owner", 0, actor);
+        t.prop("Object", actor, "Base", 0, actor);
+        let comp = t.class("ActorComponent", obj);
+        t.prop("Object", comp, "Owner", 0, actor);
+        let pawn = t.class("Pawn", actor);
+        t.prop("Object", pawn, "DrivenVehicle", 0, actor);
+        t.build()
+    };
+    let gbx = {
+        let mut t = ScriptToy::with_imports(&[
+            "Class",
+            "Function",
+            "ScriptStruct",
+            "ObjectProperty",
+            "ArrayProperty",
+            "StructProperty",
+            "IntProperty",
+        ]);
+        let eng_pkg = t.p.add_import("Core", "Package", 0, "Engine");
+        let obj = t.p.add_import("Core", "Class", eng_pkg, "Object");
+        let actor = t.p.add_import("Core", "Class", eng_pkg, "Actor");
+        let actor_comp = t.p.add_import("Core", "Class", eng_pkg, "ActorComponent");
+
+        let mti = t.class("MindTargetInfo", obj);
+        t.prop("Object", mti, "Target", 0, actor);
+
+        let ai_comp = t.class("AIComponent", actor_comp);
+        t.prop("Object", ai_comp, "AI", 0, obj);
+        t.prop("Object", ai_comp, "CurrentTarget", 0, actor);
+        ow_package::testkit::reflect::toy_array_of(&mut t, ai_comp, "Targets", "Object", mti);
+        native_fn(&mut t, ai_comp, "ForceRemoveTarget", &[("Object", "Target", 0, actor)], None);
+
+        let mind = t.class("GearboxMind", actor);
+        t.prop("Object", mind, "AIComponent", 0, ai_comp);
+        t.prop("Int", mind, "PopulationOpportunityIndex", 0, 0);
+
+        let tracker_st = {
+            let mut e = Export::new(t.import("ScriptStruct"), "PopulationOpportunityTracker", vec![0u8; 16]);
+            e.outer = obj;
+            t.p.add_export_with(e)
+        };
+        t.prop("Object", tracker_st, "LoadedOpportunity", 0, actor);
+
+        let pop_master = t.class("PopulationMaster", obj);
+        ow_package::testkit::reflect::toy_array_of(&mut t, pop_master, "OpportunityList", "Struct", tracker_st);
+
+        let ai_factory = t.class("AIFactoryBase", obj);
+        let globals = t.class("GearboxGlobals", obj);
+        t.prop("Object", globals, "TheAIFactory", 0, ai_factory);
+        t.prop("Object", globals, "ThePopulationMaster", 0, pop_master);
+        t.build()
+    };
+    let willow = {
+        let mut t = ScriptToy::with_imports(&["Class", "ObjectProperty"]);
+        let eng_pkg = t.p.add_import("Core", "Package", 0, "Engine");
+        let gbx_pkg = t.p.add_import("Core", "Package", 0, "GearboxFramework");
+        let pawn = t.p.add_import("Core", "Class", eng_pkg, "Pawn");
+        let actor = t.p.add_import("Core", "Class", eng_pkg, "Actor");
+        let ai_comp = t.p.add_import("Core", "Class", gbx_pkg, "AIComponent");
+        let wpp = t.class("WillowPlayerPawn", pawn);
+        let _ = wpp;
+        let den = t.class("PopulationOpportunityDen", actor);
+        t.prop("Object", den, "AIComponent", 0, ai_comp);
+        t.build()
+    };
+    let data = {
+        let mut t = ScriptToy::with_imports(&["Class"]);
+        let gbx_pkg = t.p.add_import("Core", "Package", 0, "GearboxFramework");
+        let mind_imp = t.p.add_import("Core", "Class", gbx_pkg, "GearboxMind");
+        let globals_imp = t.p.add_import("Core", "Class", gbx_pkg, "GearboxGlobals");
+
+        // Malformed 1-byte ObjectProperty tags so DefStore records them as skipped and leaves None in the slot.
+        let mut mind_body = ints(&[0]);
+        mind_body.extend(t.p.tag("Owner", "ObjectProperty", &[0x01]));
+        mind_body.extend_from_slice(&t.none);
+        t.p.add_export(mind_imp, "Mind_SkippedOwner", mind_body);
+
+        let mut globals_body = ints(&[0]);
+        globals_body.extend(t.p.tag("TheAIFactory", "ObjectProperty", &[0x01]));
+        globals_body.extend_from_slice(&t.none);
+        t.p.add_export(globals_imp, "Globals_SkippedFactory", globals_body);
+        t.build()
+    };
+
+    let defs = DefStore::from_synthetic(
+        &dir,
+        &[
+            ("Engine.upk", eng.as_slice()),
+            ("GearboxFramework.upk", gbx.as_slice()),
+            ("WillowGame.upk", willow.as_slice()),
+            ("GD_FrtSolR1.upk", data.as_slice()),
+        ],
+        IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+    )
+    .unwrap();
+
+    let mut vm = Vm::new(
+        ObjectSpace::new(),
+        defs,
+        Rc::new(AttributeSystem::new_empty()),
+        ParityMode::Off,
+    );
+    // Intentionally do NOT register the Rust `PopulationMaster` service!
+    let wq = vm.add_service(WorldQuery::default()).unwrap();
+    register(&mut vm).unwrap();
+
+    let ai_cls = vm.find_class("GearboxFramework.AIComponent").unwrap();
+    let mind_cls = vm.find_class("GearboxFramework.GearboxMind").unwrap();
+    let mti_cls = vm.find_class("GearboxFramework.MindTargetInfo").unwrap();
+    let pop_cls = vm.find_class("GearboxFramework.PopulationMaster").unwrap();
+    let globals_cls = vm.find_class("GearboxFramework.GearboxGlobals").unwrap();
+    let wpp_cls = vm.find_class("WillowGame.WillowPlayerPawn").unwrap();
+    let den_cls = vm.find_class("WillowGame.PopulationOpportunityDen").unwrap();
+    let f_rm = vm.find_method(ai_cls, "ForceRemoveTarget", None).unwrap().unwrap();
+
+    let maya = vm.instantiate(wpp_cls, "Maya").unwrap();
+    let make_comp_with_maya = |vm: &mut Vm, name: &str| {
+        let c = vm.instantiate(ai_cls, name).unwrap();
+        let rec = vm.instantiate(mti_cls, &format!("{name}_Rec")).unwrap();
+        set_prop(vm, rec, "Target", Value::Object(Some(maya)));
+        set_prop(vm, c, "Targets", Value::array(vec![Value::Object(Some(rec))]));
+        c
+    };
+
+    // 1. Reflected GearboxGlobals.ThePopulationMaster.OpportunityList (without Rust PopulationMaster service).
+    let globals = vm.instantiate(globals_cls, "GbxGlobals").unwrap();
+    let pm = vm.instantiate(pop_cls, "PopMaster").unwrap();
+    let den = vm.instantiate(den_cls, "Den0").unwrap();
+    let den_comp = vm.instantiate(ai_cls, "DenComp").unwrap();
+    set_prop(&mut vm, den, "AIComponent", Value::Object(Some(den_comp)));
+    let p_opps = vm.space.prop(pop_cls, "OpportunityList").unwrap();
+    let PropKind::Array(inner) = &vm.space.classes.decl(p_opps).unwrap().kind else {
+        panic!("OpportunityList must be an array");
+    };
+    let PropKind::Struct(tracker_sid) = **inner else {
+        panic!("OpportunityList inner must be a struct");
+    };
+    let mut tracker_val = vm.space.classes.struct_layout(tracker_sid).unwrap().zero().clone();
+    if let Some(sv) = tracker_val.struct_mut() {
+        sv.fields[0] = Value::Object(Some(den));
+    }
+    set_prop(&mut vm, pm, "OpportunityList", Value::array(vec![tracker_val]));
+    set_prop(&mut vm, globals, "ThePopulationMaster", Value::Object(Some(pm)));
+    wq.borrow_mut().set_globals(globals);
+
+    let child_reflected_pop = make_comp_with_maya(&mut vm, "ChildReflectedPop");
+    let mind_reflected_pop = vm.instantiate(mind_cls, "MindReflectedPop").unwrap();
+    set_prop(&mut vm, mind_reflected_pop, "AIComponent", Value::Object(Some(child_reflected_pop)));
+    set_prop(&mut vm, mind_reflected_pop, "PopulationOpportunityIndex", Value::Int(0));
+    set_prop(&mut vm, child_reflected_pop, "AI", Value::Object(Some(mind_reflected_pop)));
+    let w0 = vm.space.heap.committed_writes();
+    expect_not_yet(
+        vm.call(f_rm, Some(child_reflected_pop), vec![Value::Object(Some(maya))]).unwrap_err(),
+        Missing::NotRead,
+    );
+    assert_eq!(vm.space.heap.committed_writes(), w0);
+
+    // Clear ThePopulationMaster for remaining subcases.
+    set_prop(&mut vm, globals, "ThePopulationMaster", Value::Object(None));
+
+    // 2a. Skipped `Owner` tag on owning mind -> NotRead, zero writes.
+    let mind_skipped_owner = vm
+        .defs
+        .find(&mut vm.space, &ow_core::ObjectPath::parse("GD_FrtSolR1.Mind_SkippedOwner").unwrap())
+        .unwrap()
+        .unwrap();
+    let child_skipped_owner = make_comp_with_maya(&mut vm, "ChildSkippedOwner");
+    set_prop(&mut vm, child_skipped_owner, "AI", Value::Object(Some(mind_skipped_owner)));
+    let w0 = vm.space.heap.committed_writes();
+    let n = expect_not_yet(
+        vm.call(f_rm, Some(child_skipped_owner), vec![Value::Object(Some(maya))]).unwrap_err(),
+        Missing::NotRead,
+    );
+    assert!(n.what.contains("skipped"), "expected skipped-property refusal, got {}", n.what);
+    assert_eq!(vm.space.heap.committed_writes(), w0);
+
+    // 2b. Skipped `TheAIFactory` tag on GearboxGlobals -> NotRead, zero writes.
+    let globals_skipped_factory = vm
+        .defs
+        .find(
+            &mut vm.space,
+            &ow_core::ObjectPath::parse("GD_FrtSolR1.Globals_SkippedFactory").unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+    wq.borrow_mut().set_globals(globals_skipped_factory);
+    let comp_skipped_factory = make_comp_with_maya(&mut vm, "CompSkippedFactory");
+    let w0 = vm.space.heap.committed_writes();
+    let n = expect_not_yet(
+        vm.call(f_rm, Some(comp_skipped_factory), vec![Value::Object(Some(maya))]).unwrap_err(),
+        Missing::NotRead,
+    );
+    assert!(n.what.contains("skipped"), "expected skipped TheAIFactory refusal, got {}", n.what);
+    assert_eq!(vm.space.heap.committed_writes(), w0);
+
+    // Restore clean globals (TheAIFactory == None).
+    wq.borrow_mut().set_globals(globals);
+
+    // 3. Non-den ancestor GearboxMind holding a distinct AIComponent (child mind.AIComponent == me,
+    //    child mind.Owner == parent_mind, parent_mind.AIComponent == parent_comp != me) -> NotRead, zero writes.
+    let child_non_den = make_comp_with_maya(&mut vm, "ChildNonDen");
+    let parent_comp = vm.instantiate(ai_cls, "ParentMindComp").unwrap();
+    let parent_mind = vm.instantiate(mind_cls, "ParentMind").unwrap();
+    let child_mind = vm.instantiate(mind_cls, "ChildMind").unwrap();
+    set_prop(&mut vm, parent_mind, "AIComponent", Value::Object(Some(parent_comp)));
+    set_prop(&mut vm, parent_mind, "PopulationOpportunityIndex", Value::Int(-1));
+    set_prop(&mut vm, child_mind, "AIComponent", Value::Object(Some(child_non_den)));
+    set_prop(&mut vm, child_mind, "PopulationOpportunityIndex", Value::Int(-1));
+    set_prop(&mut vm, child_mind, "Owner", Value::Object(Some(parent_mind)));
+    set_prop(&mut vm, child_non_den, "AI", Value::Object(Some(child_mind)));
+    let w0 = vm.space.heap.committed_writes();
+    expect_not_yet(
+        vm.call(f_rm, Some(child_non_den), vec![Value::Object(Some(maya))]).unwrap_err(),
+        Missing::NotRead,
+    );
+    assert_eq!(vm.space.heap.committed_writes(), w0);
+
+    // 4. Two-node Owner cycle (mind_a <-> mind_b) -> NotRead, zero writes (never falls through to local removal).
+    let child_cycle = make_comp_with_maya(&mut vm, "ChildCycle");
+    let mind_a = vm.instantiate(mind_cls, "MindCycleA").unwrap();
+    let mind_b = vm.instantiate(mind_cls, "MindCycleB").unwrap();
+    set_prop(&mut vm, mind_a, "AIComponent", Value::Object(Some(child_cycle)));
+    set_prop(&mut vm, mind_a, "PopulationOpportunityIndex", Value::Int(-1));
+    set_prop(&mut vm, mind_b, "PopulationOpportunityIndex", Value::Int(-1));
+    set_prop(&mut vm, mind_a, "Owner", Value::Object(Some(mind_b)));
+    set_prop(&mut vm, mind_b, "Owner", Value::Object(Some(mind_a)));
+    set_prop(&mut vm, child_cycle, "AI", Value::Object(Some(mind_a)));
+    let w0 = vm.space.heap.committed_writes();
+    let n = expect_not_yet(
+        vm.call(f_rm, Some(child_cycle), vec![Value::Object(Some(maya))]).unwrap_err(),
+        Missing::NotRead,
+    );
+    assert!(n.what.contains("cyclic Owner chain"), "expected cyclic Owner chain refusal, got {}", n.what);
+    assert_eq!(vm.space.heap.committed_writes(), w0);
+    drop(vm);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Sol r2 regression suite for `AIComponent.ForceRemoveTarget` (`PR #927`):
+/// 1. Cooked export inheriting a skipped `Owner` tag from its cooked archetype (whose temporary archetype is freed
+///    during load, so `is_skipped` is false while `is_skipped_or_inherited` is true) -> refuses write-free `NotRead`.
+/// 2. Cooked `PopulationMaster` export whose `OpportunityList` struct element has a skipped nested `LoadedOpportunity`
+///    tag -> `is_skipped_or_inherited` on `OpportunityList` refuses write-free `NotRead`.
+/// 3. `PopulationOpportunityTracker` with a preceding multi-slot static array (`Pad[3]`) before `LoadedOpportunity`
+///    -> `StructLayout::field` resolves slot `3` (not field ordinal `1`) and detects the den parent.
+/// 4. Standalone initialized `AIComponent` with a bound `MyBlackboard` -> NOT treated as parent delegation; succeeds
+///    on both `Target = None` and clean removal.
+/// 5. `Target = None` on a standalone component with skipped `CurrentTarget` and `Targets` tags -> succeeds cleanly as
+///    a write-free no-op (while non-null `Target` still refuses write-free `NotRead`).
+#[test]
+fn force_remove_target_sol_r2_cooked_arch_nested_skip_static_array_blackboard_and_null_target() {
+    use ow_package::testkit::ints;
+
+    let dir = temp_dir("force-remove-target-sol-r2");
+
+    let eng = {
+        let mut t = ScriptToy::with_imports(&["Class", "ObjectProperty"]);
+        let obj = t.class("Object", 0);
+        let actor = t.class("Actor", obj);
+        t.prop("Object", actor, "Owner", 0, actor);
+        t.prop("Object", actor, "Base", 0, actor);
+        let comp = t.class("ActorComponent", obj);
+        t.prop("Object", comp, "Owner", 0, actor);
+        let pawn = t.class("Pawn", actor);
+        t.prop("Object", pawn, "DrivenVehicle", 0, actor);
+        t.build()
+    };
+    let gbx = {
+        let mut t = ScriptToy::with_imports(&[
+            "Class",
+            "Function",
+            "ScriptStruct",
+            "ObjectProperty",
+            "ArrayProperty",
+            "StructProperty",
+            "IntProperty",
+        ]);
+        let eng_pkg = t.p.add_import("Core", "Package", 0, "Engine");
+        let obj = t.p.add_import("Core", "Class", eng_pkg, "Object");
+        let actor = t.p.add_import("Core", "Class", eng_pkg, "Actor");
+        let actor_comp = t.p.add_import("Core", "Class", eng_pkg, "ActorComponent");
+
+        let mti = t.class("MindTargetInfo", obj);
+        t.prop("Object", mti, "Target", 0, actor);
+
+        let bb = t.class("Blackboard", obj);
+        let ai_comp = t.class("AIComponent", actor_comp);
+        t.prop("Object", ai_comp, "AI", 0, obj);
+        t.prop("Object", ai_comp, "MyBlackboard", 0, bb);
+        t.prop("Object", ai_comp, "CurrentTarget", 0, actor);
+        ow_package::testkit::reflect::toy_array_of(&mut t, ai_comp, "Targets", "Object", mti);
+        native_fn(&mut t, ai_comp, "ForceRemoveTarget", &[("Object", "Target", 0, actor)], None);
+
+        let mind = t.class("GearboxMind", actor);
+        t.prop("Object", mind, "AIComponent", 0, ai_comp);
+        t.prop("Int", mind, "PopulationOpportunityIndex", 0, 0);
+
+        let tracker_st = {
+            let mut e = Export::new(t.import("ScriptStruct"), "PopulationOpportunityTracker", vec![0u8; 16]);
+            e.outer = obj;
+            t.p.add_export_with(e)
+        };
+        t.prop("Object", tracker_st, "LoadedOpportunity", 0, actor);
+
+        let pop_master = t.class("PopulationMaster", obj);
+        ow_package::testkit::reflect::toy_array_of(&mut t, pop_master, "OpportunityList", "Struct", tracker_st);
+
+        let ai_factory = t.class("AIFactoryBase", obj);
+        let globals = t.class("GearboxGlobals", obj);
+        t.prop("Object", globals, "TheAIFactory", 0, ai_factory);
+        t.prop("Object", globals, "ThePopulationMaster", 0, pop_master);
+        t.build()
+    };
+    let willow = {
+        let mut t = ScriptToy::with_imports(&["Class", "ObjectProperty"]);
+        let eng_pkg = t.p.add_import("Core", "Package", 0, "Engine");
+        let gbx_pkg = t.p.add_import("Core", "Package", 0, "GearboxFramework");
+        let pawn = t.p.add_import("Core", "Class", eng_pkg, "Pawn");
+        let actor = t.p.add_import("Core", "Class", eng_pkg, "Actor");
+        let ai_comp = t.p.add_import("Core", "Class", gbx_pkg, "AIComponent");
+        let _wpp = t.class("WillowPlayerPawn", pawn);
+        let den = t.class("PopulationOpportunityDen", actor);
+        t.prop("Object", den, "AIComponent", 0, ai_comp);
+        t.build()
+    };
+    let data = {
+        let mut t = ScriptToy::with_imports(&["Class"]);
+        let gbx_pkg = t.p.add_import("Core", "Package", 0, "GearboxFramework");
+        let mind_imp = t.p.add_import("Core", "Class", gbx_pkg, "GearboxMind");
+        let pop_imp = t.p.add_import("Core", "Class", gbx_pkg, "PopulationMaster");
+        let ai_imp = t.p.add_import("Core", "Class", gbx_pkg, "AIComponent");
+
+        // 1. Cooked archetype with skipped Owner + child export inheriting it without re-tagging Owner.
+        let mut arch_body = ints(&[0]);
+        arch_body.extend(t.p.tag("Owner", "ObjectProperty", &[0x01]));
+        arch_body.extend_from_slice(&t.none);
+        let arch_idx = t.p.add_export(mind_imp, "Mind_ArchSkippedOwner", arch_body);
+
+        let mut child_body = ints(&[0]);
+        child_body.extend_from_slice(&t.none);
+        let mut child_exp = Export::new(mind_imp, "Mind_InheritsSkippedOwner", child_body);
+        child_exp.archetype = arch_idx;
+        t.p.add_export_with(child_exp);
+
+        // 2. Cooked PopulationMaster with OpportunityList[0] having a skipped nested LoadedOpportunity tag.
+        let mut elem_stream = Vec::new();
+        elem_stream.extend(t.p.tag("LoadedOpportunity", "ObjectProperty", &[0x01]));
+        elem_stream.extend_from_slice(&t.none);
+        let mut arr_payload = ints(&[1]);
+        arr_payload.extend_from_slice(&elem_stream);
+        let mut pm_body = ints(&[0]);
+        pm_body.extend(t.p.tag("OpportunityList", "ArrayProperty", &arr_payload));
+        pm_body.extend_from_slice(&t.none);
+        t.p.add_export(pop_imp, "PopMaster_NestedSkipped", pm_body);
+
+        // 5. Cooked AIComponent (`Engine.ActorComponent` prefix = 8 bytes) with skipped CurrentTarget and Targets tags.
+        let mut ai_body = ints(&[0, 0]);
+        ai_body.extend(t.p.tag("CurrentTarget", "ObjectProperty", &[0x01]));
+        ai_body.extend(t.p.tag("Targets", "ArrayProperty", &[0x01]));
+        ai_body.extend_from_slice(&t.none);
+        t.p.add_export(ai_imp, "Comp_SkippedLocal", ai_body);
+        t.build()
+    };
+
+    let defs = DefStore::from_synthetic(
+        &dir,
+        &[
+            ("Engine.upk", eng.as_slice()),
+            ("GearboxFramework.upk", gbx.as_slice()),
+            ("WillowGame.upk", willow.as_slice()),
+            ("GD_FrtSolR2.upk", data.as_slice()),
+        ],
+        IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+    )
+    .unwrap();
+
+    let mut vm = Vm::new(
+        ObjectSpace::new(),
+        defs,
+        Rc::new(AttributeSystem::new_empty()),
+        ParityMode::Off,
+    );
+    let wq = vm.add_service(WorldQuery::default()).unwrap();
+    register(&mut vm).unwrap();
+
+    let ai_cls = vm.find_class("GearboxFramework.AIComponent").unwrap();
+    let bb_cls = vm.find_class("GearboxFramework.Blackboard").unwrap();
+    let mind_cls = vm.find_class("GearboxFramework.GearboxMind").unwrap();
+    let mti_cls = vm.find_class("GearboxFramework.MindTargetInfo").unwrap();
+    let pop_cls = vm.find_class("GearboxFramework.PopulationMaster").unwrap();
+    let globals_cls = vm.find_class("GearboxFramework.GearboxGlobals").unwrap();
+    let wpp_cls = vm.find_class("WillowGame.WillowPlayerPawn").unwrap();
+    let den_cls = vm.find_class("WillowGame.PopulationOpportunityDen").unwrap();
+    let f_rm = vm.find_method(ai_cls, "ForceRemoveTarget", None).unwrap().unwrap();
+
+    let maya = vm.instantiate(wpp_cls, "Maya").unwrap();
+    let globals = vm.instantiate(globals_cls, "GbxGlobals").unwrap();
+    wq.borrow_mut().set_globals(globals);
+
+    let make_comp_with_maya = |vm: &mut Vm, name: &str| {
+        let c = vm.instantiate(ai_cls, name).unwrap();
+        let rec = vm.instantiate(mti_cls, &format!("{name}_Rec")).unwrap();
+        set_prop(vm, rec, "Target", Value::Object(Some(maya)));
+        set_prop(vm, c, "Targets", Value::array(vec![Value::Object(Some(rec))]));
+        c
+    };
+
+    // 1. Cooked archetype-inherited skipped Owner tag (`is_skipped` is false, `is_skipped_or_inherited` is true!).
+    let mind_inherited = vm
+        .defs
+        .find(
+            &mut vm.space,
+            &ow_core::ObjectPath::parse("GD_FrtSolR2.Mind_InheritsSkippedOwner").unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+    let owner_prop = vm.space.prop(mind_cls, "Owner").unwrap();
+    assert!(!vm.defs.is_skipped(&vm.space, mind_inherited, owner_prop));
+    assert!(vm.defs.is_skipped_or_inherited(&vm.space, mind_inherited, owner_prop));
+    let child_arch_skip = make_comp_with_maya(&mut vm, "ChildArchSkip");
+    set_prop(&mut vm, child_arch_skip, "AI", Value::Object(Some(mind_inherited)));
+    let w0 = vm.space.heap.committed_writes();
+    let n = expect_not_yet(
+        vm.call(f_rm, Some(child_arch_skip), vec![Value::Object(Some(maya))]).unwrap_err(),
+        Missing::NotRead,
+    );
+    assert!(n.what.contains("skipped"), "expected inherited skipped Owner refusal, got {}", n.what);
+    assert_eq!(vm.space.heap.committed_writes(), w0);
+
+    // 2. Cooked PopulationMaster with skipped nested LoadedOpportunity inside OpportunityList struct element.
+    let pm_nested_skip = vm
+        .defs
+        .find(
+            &mut vm.space,
+            &ow_core::ObjectPath::parse("GD_FrtSolR2.PopMaster_NestedSkipped").unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+    set_prop(&mut vm, globals, "ThePopulationMaster", Value::Object(Some(pm_nested_skip)));
+    let child_nested = make_comp_with_maya(&mut vm, "ChildNestedSkip");
+    let mind_nested = vm.instantiate(mind_cls, "MindNestedSkip").unwrap();
+    set_prop(&mut vm, mind_nested, "AIComponent", Value::Object(Some(child_nested)));
+    set_prop(&mut vm, mind_nested, "PopulationOpportunityIndex", Value::Int(0));
+    set_prop(&mut vm, child_nested, "AI", Value::Object(Some(mind_nested)));
+    let w0 = vm.space.heap.committed_writes();
+    let n = expect_not_yet(
+        vm.call(f_rm, Some(child_nested), vec![Value::Object(Some(maya))]).unwrap_err(),
+        Missing::NotRead,
+    );
+    assert!(n.what.contains("skipped"), "expected nested OpportunityList skip refusal, got {}", n.what);
+    assert_eq!(vm.space.heap.committed_writes(), w0);
+
+    // 3. Static array `Pad[3]` preceding `LoadedOpportunity` (slot 3, not field ordinal 1) in `OpportunityList`.
+    let actor_cls = vm.find_class("Engine.Actor").unwrap();
+    let pad_name = vm.space.names.intern("Pad");
+    let loaded_name = vm.space.names.intern("LoadedOpportunity");
+    let padded_sid = vm
+        .space
+        .classes
+        .define_struct(
+            "Toy.PaddedOpportunityTracker",
+            None,
+            vec![
+                ow_object::layout::PropertyDecl::new(pad_name, PropKind::Int).with_array_dim(3),
+                ow_object::layout::PropertyDecl::new(loaded_name, PropKind::Object { class: actor_cls }),
+            ],
+        )
+        .unwrap();
+    let (loaded_slot, _) = vm
+        .space
+        .classes
+        .struct_layout(padded_sid)
+        .unwrap()
+        .field(loaded_name)
+        .unwrap();
+    assert_eq!(loaded_slot, 3, "Pad[3] must place LoadedOpportunity at slot 3");
+    let padded_pm_cls = vm
+        .space
+        .classes
+        .define(
+            "Toy.PaddedPopulationMaster",
+            Some(pop_cls),
+            vec![ow_object::layout::PropertyDecl::new(
+                vm.space.names.intern("OpportunityList"),
+                PropKind::Array(Box::new(PropKind::Struct(padded_sid))),
+            )],
+        )
+        .unwrap();
+    let pm_padded = vm.instantiate(padded_pm_cls, "PopMasterPadded").unwrap();
+    let den = vm.instantiate(den_cls, "DenPadded").unwrap();
+    let den_comp = vm.instantiate(ai_cls, "DenPaddedComp").unwrap();
+    set_prop(&mut vm, den, "AIComponent", Value::Object(Some(den_comp)));
+    let mut tracker_val = vm.space.classes.struct_layout(padded_sid).unwrap().zero().clone();
+    if let Some(sv) = tracker_val.struct_mut() {
+        sv.fields[loaded_slot as usize] = Value::Object(Some(den));
+    }
+    set_prop(&mut vm, pm_padded, "OpportunityList", Value::array(vec![tracker_val]));
+    set_prop(&mut vm, globals, "ThePopulationMaster", Value::Object(Some(pm_padded)));
+    let w0 = vm.space.heap.committed_writes();
+    expect_not_yet(
+        vm.call(f_rm, Some(child_nested), vec![Value::Object(Some(maya))]).unwrap_err(),
+        Missing::NotRead,
+    );
+    assert_eq!(vm.space.heap.committed_writes(), w0);
+    set_prop(&mut vm, globals, "ThePopulationMaster", Value::Object(None));
+
+    // 4. Standalone initialized AIComponent with bound MyBlackboard -> NOT parent delegation; removes Maya cleanly!
+    let bb = vm.instantiate(bb_cls, "StandaloneBB").unwrap();
+    let standalone_bb = make_comp_with_maya(&mut vm, "StandaloneWithBB");
+    set_prop(&mut vm, standalone_bb, "MyBlackboard", Value::Object(Some(bb)));
+    assert_eq!(vm.call(f_rm, Some(standalone_bb), vec![Value::Object(None)]).unwrap().ret, Value::None);
+    assert_eq!(
+        vm.call(f_rm, Some(standalone_bb), vec![Value::Object(Some(maya))]).unwrap().ret,
+        Value::None
+    );
+    assert_eq!(get_prop(&vm, standalone_bb, "Targets"), Value::array(vec![]));
+
+    // 5. Target == None on standalone component with skipped CurrentTarget/Targets -> write-free no-op;
+    //    non-null Target on the same component still refuses write-free NotRead!
+    let comp_skipped_local = vm
+        .defs
+        .find(
+            &mut vm.space,
+            &ow_core::ObjectPath::parse("GD_FrtSolR2.Comp_SkippedLocal").unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+    let w0 = vm.space.heap.committed_writes();
+    assert_eq!(
+        vm.call(f_rm, Some(comp_skipped_local), vec![Value::Object(None)]).unwrap().ret,
+        Value::None
+    );
+    assert_eq!(vm.space.heap.committed_writes(), w0);
+    let n = expect_not_yet(
+        vm.call(f_rm, Some(comp_skipped_local), vec![Value::Object(Some(maya))]).unwrap_err(),
+        Missing::NotRead,
+    );
+    assert!(n.what.contains("skipped"), "expected skipped local CurrentTarget/Targets refusal, got {}", n.what);
+    assert_eq!(vm.space.heap.committed_writes(), w0);
+
+    drop(vm);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Sol r3 regression test: runtime AI components constructed via `instantiate_from_defaults` (as combat does in
+/// `hit.rs`) must preserve skipped-tag provenance copied from their class default object (`Default__WillowAIComponent`),
+/// so a skipped `CurrentTarget` on the CDO causes `ForceRemoveTarget(Maya)` to refuse with `NotRead` and zero writes
+/// instead of trusting the zeroed `None` default and committing removal. `ParityMode::Reference` remains untouched.
+#[test]
+fn force_remove_target_preserves_skipped_cdo_taint_through_instantiate_from_defaults() {
+    let dir = temp_dir("force-remove-cdo-taint-r3");
+    let eng = {
+        let mut t = ScriptToy::with_imports(&["Class", "ObjectProperty"]);
+        let obj = t.class("Object", 0);
+        let actor = t.class("Actor", obj);
+        t.prop("Object", actor, "Owner", 0, actor);
+        t.prop("Object", actor, "Base", 0, actor);
+        let pawn = t.class("Pawn", actor);
+        t.prop("Object", pawn, "DrivenVehicle", 0, pawn);
+        let _actor_comp = t.class("ActorComponent", obj);
+        t.build()
+    };
+    let gbx = {
+        let mut t = ScriptToy::with_imports(&["Class", "Function", "ObjectProperty", "ArrayProperty"]);
+        let eng_pkg = t.p.add_import("Core", "Package", 0, "Engine");
+        let obj = t.p.add_import("Core", "Class", eng_pkg, "Object");
+        let actor = t.p.add_import("Core", "Class", eng_pkg, "Actor");
+        let actor_comp = t.p.add_import("Core", "Class", eng_pkg, "ActorComponent");
+
+        let mti = t.class("MindTargetInfo", obj);
+        t.prop("Object", mti, "Target", 0, actor);
+
+        let ai_comp = t.class("AIComponent", actor_comp);
+        t.prop("Object", ai_comp, "AI", 0, obj);
+        t.prop("Object", ai_comp, "CurrentTarget", 0, actor);
+        ow_package::testkit::reflect::toy_array_of(&mut t, ai_comp, "Targets", "Object", mti);
+        native_fn(&mut t, ai_comp, "ForceRemoveTarget", &[("Object", "Target", 0, actor)], None);
+        t.build()
+    };
+    let willow = {
+        let mut t = ScriptToy::with_imports(&["Class", "ObjectProperty"]);
+        let eng_pkg = t.p.add_import("Core", "Package", 0, "Engine");
+        let gbx_pkg = t.p.add_import("Core", "Package", 0, "GearboxFramework");
+        let pawn = t.p.add_import("Core", "Class", eng_pkg, "Pawn");
+        let ai_comp = t.p.add_import("Core", "Class", gbx_pkg, "AIComponent");
+        let _wpp = t.class("WillowPlayerPawn", pawn);
+        let willow_ai = t.class("WillowAIComponent", ai_comp);
+        // Synthetic CDO with a malformed/skipped `CurrentTarget` tag (ordinary 4-byte CDO prefix).
+        let mut cdo_body = ow_package::testkit::ints(&[0]);
+        cdo_body.extend(t.p.tag("CurrentTarget", "ObjectProperty", &[0x01]));
+        cdo_body.extend_from_slice(&t.none);
+        t.p.add_export(willow_ai, "Default__WillowAIComponent", cdo_body);
+        t.build()
+    };
+
+    // Off mode: `instantiate_from_defaults` preserves CDO skipped taint -> `ForceRemoveTarget(Maya)` refuses NotRead
+    // with zero writes and leaves `Targets` untouched.
+    let defs_off = DefStore::from_synthetic(
+        &dir,
+        &[
+            ("Engine.upk", eng.as_slice()),
+            ("GearboxFramework.upk", gbx.as_slice()),
+            ("WillowGame.upk", willow.as_slice()),
+        ],
+        IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+    )
+    .unwrap();
+    let mut vm = Vm::new(
+        ObjectSpace::new(),
+        defs_off,
+        Rc::new(AttributeSystem::standard().unwrap()),
+        ParityMode::Off,
+    )
+    .with_stub_policy(StubPolicy::refuse_all());
+    ow_vm::natives_core::register(&mut vm).unwrap();
+    register(&mut vm).unwrap();
+
+    let willow_ai_cls = vm.find_class("WillowGame.WillowAIComponent").unwrap();
+    let wpp_cls = vm.find_class("WillowGame.WillowPlayerPawn").unwrap();
+    let mti_cls = vm.find_class("GearboxFramework.MindTargetInfo").unwrap();
+    let f_rm = vm.find_function(FORCE_REMOVE_TARGET).unwrap();
+
+    let comp = ow_vm::interp::instantiate_from_defaults(&mut vm, willow_ai_cls).unwrap();
+    assert_eq!(vm.space.heap.get(comp).unwrap().archetype, None, "heap.archetype stays None");
+    let current_target_prop = vm.space.prop(willow_ai_cls, "CurrentTarget").unwrap();
+    assert!(
+        vm.defs.is_skipped_or_inherited(&vm.space, comp, current_target_prop),
+        "runtime component must inherit skipped CurrentTarget taint from its CDO"
+    );
+    assert_eq!(get_prop(&vm, comp, "CurrentTarget"), Value::Object(None));
+
+    let maya = vm.instantiate(wpp_cls, "Maya").unwrap();
+    let rec = vm.instantiate(mti_cls, "RecMaya").unwrap();
+    set_prop(&mut vm, rec, "Target", Value::Object(Some(maya)));
+    set_prop(&mut vm, comp, "Targets", Value::array(vec![Value::Object(Some(rec))]));
+
+    let w0 = vm.space.heap.committed_writes();
+    let n = expect_not_yet(
+        vm.call(f_rm, Some(comp), vec![Value::Object(Some(maya))]).unwrap_err(),
+        Missing::NotRead,
+    );
+    assert!(n.what.contains("CurrentTarget") && n.what.contains("skipped"), "got {}", n.what);
+    assert_eq!(vm.space.heap.committed_writes(), w0, "refusal must be write-free");
+    assert_eq!(get_prop(&vm, comp, "Targets"), Value::array(vec![Value::Object(Some(rec))]));
+
+    // Reference mode: untouched (`inherit_skipped_taints` is a no-op in Reference).
+    let defs_ref = DefStore::from_synthetic(
+        &dir,
+        &[
+            ("Engine.upk", eng.as_slice()),
+            ("GearboxFramework.upk", gbx.as_slice()),
+            ("WillowGame.upk", willow.as_slice()),
+        ],
+        IdentityPolicy::FirstInScanOrder,
+        ParityMode::Reference,
+    )
+    .unwrap();
+    let mut vm_ref = Vm::new(
+        ObjectSpace::new(),
+        defs_ref,
+        Rc::new(AttributeSystem::standard().unwrap()),
+        ParityMode::Reference,
+    );
+    let ref_cls = vm_ref.find_class("WillowGame.WillowAIComponent").unwrap();
+    let ref_comp = ow_vm::interp::instantiate_from_defaults(&mut vm_ref, ref_cls).unwrap();
+    let ref_prop = vm_ref.space.prop(ref_cls, "CurrentTarget").unwrap();
+    assert!(!vm_ref.defs.is_skipped_or_inherited(&vm_ref.space, ref_comp, ref_prop));
+
+    drop(vm);
+    drop(vm_ref);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Sol r4 Finding 1: script `New` with a template copies non-transient slots from the template, transient slots from
+/// the CDO, and overwrites `ObjectArchetype` with the template. Per-slot taint must match the actual source of each
+/// slot — never inheriting a template's skipped transient taint or missing a CDO's skipped transient taint, and
+/// keeping `ObjectArchetype` clean.
+#[test]
+fn script_new_with_template_tracks_per_slot_taint_from_template_vs_cdo() {
+    use ow_object::layout::PropertyDecl;
+    use ow_package::testkit::reflect::{ClassBodySpec, class_body};
+    use ow_package::testkit::script::{Asm, Param};
+
+    let dir = temp_dir("script-new-template-taint-r4");
+    let eng = {
+        let mut t = ScriptToy::with_imports(&["Class", "ObjectProperty"]);
+        let obj = t.class("Object", 0);
+        t.prop("Object", obj, "ObjectArchetype", 0, obj);
+        let actor = t.class("Actor", obj);
+        t.prop("Object", actor, "Owner", 0, actor);
+        t.prop("Object", actor, "Base", 0, actor);
+        let pawn = t.class("Pawn", actor);
+        t.prop("Object", pawn, "DrivenVehicle", 0, pawn);
+        let _actor_comp = t.class("ActorComponent", obj);
+        t.build()
+    };
+    let gbx = {
+        let mut t = ScriptToy::with_imports(&["Class", "Function", "ObjectProperty", "ArrayProperty"]);
+        let eng_pkg = t.p.add_import("Core", "Package", 0, "Engine");
+        let obj = t.p.add_import("Core", "Class", eng_pkg, "Object");
+        let actor = t.p.add_import("Core", "Class", eng_pkg, "Actor");
+        let actor_comp = t.p.add_import("Core", "Class", eng_pkg, "ActorComponent");
+
+        let mti = t.class("MindTargetInfo", obj);
+        t.prop("Object", mti, "Target", 0, actor);
+
+        let ai_comp = t.class("AIComponent", actor_comp);
+        t.prop("Object", ai_comp, "AI", 0, obj);
+        t.prop("Object", ai_comp, "CurrentTarget", 0, actor);
+        t.prop("Object", ai_comp, "TransientFromCdo", PropertyDecl::TRANSIENT, actor);
+        t.prop("Object", ai_comp, "TransientCleanCdo", PropertyDecl::TRANSIENT, actor);
+        toy_array_of(&mut t, ai_comp, "Targets", "Object", mti);
+        native_fn(&mut t, ai_comp, "ForceRemoveTarget", &[("Object", "Target", 0, actor)], None);
+        t.build()
+    };
+    let willow = {
+        let mut t = ScriptToy::with_imports(&["Class", "Function", "ObjectProperty"]);
+        let eng_pkg = t.p.add_import("Core", "Package", 0, "Engine");
+        let gbx_pkg = t.p.add_import("Core", "Package", 0, "GearboxFramework");
+        let obj = t.p.add_import("Core", "Class", eng_pkg, "Object");
+        let pawn = t.p.add_import("Core", "Class", eng_pkg, "Pawn");
+        let ai_comp = t.p.add_import("Core", "Class", gbx_pkg, "AIComponent");
+        let _wpp = t.class("WillowPlayerPawn", pawn);
+        let willow_ai_at = t.p.next_export();
+        let spec = ClassBodySpec::new(ai_comp, obj, willow_ai_at + 1);
+        let willow_ai_body = class_body(&mut t.p, &spec);
+        let mut willow_ai_exp = Export::new(0, "WillowAIComponent", willow_ai_body);
+        willow_ai_exp.super_ = ai_comp;
+        let willow_ai = t.p.add_export_with(willow_ai_exp);
+        // CDO (export `willow_ai_at + 1`) skips `TransientFromCdo`, keeps `CurrentTarget` and `TransientCleanCdo` clean.
+        let mut cdo_body = ow_package::testkit::ints(&[0]);
+        cdo_body.extend(t.p.tag("TransientFromCdo", "ObjectProperty", &[0x01]));
+        cdo_body.extend_from_slice(&t.none);
+        assert_eq!(t.p.add_export(willow_ai, "Default__WillowAIComponent", cdo_body), willow_ai_at + 1);
+        let factory = t.class("TplFactory", obj);
+        // Script function: return new(None) class'WillowAIComponent'(Tpl);
+        t.function(
+            factory,
+            "MakeFromTpl",
+            &[Param {
+                kind: "Object".to_string(),
+                name: "Tpl".to_string(),
+                flags: 0,
+                type_ref: obj,
+            }],
+            Some(("Object", willow_ai)),
+            &[],
+            &FunctionSpec::new(0x0002_0000, "MakeFromTpl"),
+            |ids| {
+                let mut a = Asm::new();
+                a.stmt()
+                    .raw(&[0x04, 0x11, 0x2A, 0x25, 0x25, 0x20])
+                    .reference(willow_ai)
+                    .local(ids.get("Tpl"));
+                a.end();
+                Some(a)
+            },
+        );
+        t.build()
+    };
+    let data = {
+        let mut t = ScriptToy::with_imports(&["Class"]);
+        let willow_pkg = t.p.add_import("Core", "Package", 0, "WillowGame");
+        let willow_ai = t.p.add_import("Core", "Class", willow_pkg, "WillowAIComponent");
+
+        // Template A: skips `ObjectArchetype`, `CurrentTarget`, and `TransientCleanCdo` (8-byte ActorComponent prefix).
+        let mut tpl_a = ow_package::testkit::ints(&[0, 0]);
+        tpl_a.extend(t.p.tag("ObjectArchetype", "ObjectProperty", &[0x01]));
+        tpl_a.extend(t.p.tag("CurrentTarget", "ObjectProperty", &[0x01]));
+        tpl_a.extend(t.p.tag("TransientCleanCdo", "ObjectProperty", &[0x01]));
+        tpl_a.extend_from_slice(&t.none);
+        t.p.add_export(willow_ai, "Tpl_Mixed", tpl_a);
+
+        // Template B: cleanly overrides `TransientFromCdo` (so template is clean on it, CDO is tainted on it),
+        // and skips `TransientCleanCdo` (so template is tainted on it, CDO is clean on it); `CurrentTarget` is clean.
+        let mut tpl_b = ow_package::testkit::ints(&[0, 0]);
+        tpl_b.extend(t.p.tag("TransientFromCdo", "ObjectProperty", &0i32.to_le_bytes()));
+        tpl_b.extend(t.p.tag("TransientCleanCdo", "ObjectProperty", &[0x01]));
+        tpl_b.extend_from_slice(&t.none);
+        t.p.add_export(willow_ai, "Tpl_CleanCurrent", tpl_b);
+        t.build()
+    };
+
+    let defs = DefStore::from_synthetic(
+        &dir,
+        &[
+            ("Engine.upk", eng.as_slice()),
+            ("GearboxFramework.upk", gbx.as_slice()),
+            ("WillowGame.upk", willow.as_slice()),
+            ("GD_TplR4.upk", data.as_slice()),
+        ],
+        IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+    )
+    .unwrap();
+    let mut vm = Vm::new(
+        ObjectSpace::new(),
+        defs,
+        Rc::new(AttributeSystem::standard().unwrap()),
+        ParityMode::Off,
+    )
+    .with_stub_policy(StubPolicy::refuse_all());
+    ow_vm::natives_core::register(&mut vm).unwrap();
+    register(&mut vm).unwrap();
+
+    let willow_ai_cls = vm.find_class("WillowGame.WillowAIComponent").unwrap();
+    let factory_cls = vm.find_class("WillowGame.TplFactory").unwrap();
+    let wpp_cls = vm.find_class("WillowGame.WillowPlayerPawn").unwrap();
+    let mti_cls = vm.find_class("GearboxFramework.MindTargetInfo").unwrap();
+    let f_make = vm.find_function("WillowGame.TplFactory.MakeFromTpl").unwrap();
+    let f_rm = vm.find_function(FORCE_REMOVE_TARGET).unwrap();
+    let factory = vm.instantiate(factory_cls, "Factory").unwrap();
+
+    let p_arch = vm.space.prop(willow_ai_cls, "ObjectArchetype").unwrap();
+    let p_ct = vm.space.prop(willow_ai_cls, "CurrentTarget").unwrap();
+    let p_tr_cdo = vm.space.prop(willow_ai_cls, "TransientFromCdo").unwrap();
+    let p_tr_clean = vm.space.prop(willow_ai_cls, "TransientCleanCdo").unwrap();
+
+    // Load both templates (also builds `Default__WillowAIComponent` so `template_preflight` sees it).
+    let tpl_a = vm
+        .defs
+        .find(&mut vm.space, &ObjectPath::parse("GD_TplR4.Tpl_Mixed").unwrap())
+        .unwrap()
+        .unwrap();
+    let tpl_b = vm
+        .defs
+        .find(&mut vm.space, &ObjectPath::parse("GD_TplR4.Tpl_CleanCurrent").unwrap())
+        .unwrap()
+        .unwrap();
+
+    // Verify template taint states before `New`:
+    assert!(vm.defs.is_skipped_or_inherited(&vm.space, tpl_a, p_arch));
+    assert!(vm.defs.is_skipped_or_inherited(&vm.space, tpl_a, p_ct));
+    assert!(vm.defs.is_skipped_or_inherited(&vm.space, tpl_a, p_tr_clean));
+    assert!(!vm.defs.is_skipped_or_inherited(&vm.space, tpl_b, p_tr_cdo));
+    assert!(vm.defs.is_skipped_or_inherited(&vm.space, tpl_b, p_tr_clean));
+
+    // Case 1: `New` from `tpl_a`:
+    // - `CurrentTarget` (non-transient) comes from `tpl_a` -> TAINTED (refuses `ForceRemoveTarget`).
+    // - `TransientFromCdo` (transient) comes from CDO -> TAINTED.
+    // - `TransientCleanCdo` (transient) comes from CDO (clean!) -> CLEAN (NOT tainted by `tpl_a`).
+    // - `ObjectArchetype` explicitly overwritten with `tpl_a` -> CLEAN!
+    let Value::Object(Some(copy_a)) = vm
+        .call(f_make, Some(factory), vec![Value::Object(Some(tpl_a))])
+        .unwrap()
+        .ret
+    else {
+        panic!("expected object from MakeFromTpl");
+    };
+    assert_eq!(vm.space.heap.get(copy_a).unwrap().archetype, Some(tpl_a));
+    assert!(vm.defs.is_skipped_or_inherited(&vm.space, copy_a, p_ct));
+    assert!(vm.defs.is_skipped_or_inherited(&vm.space, copy_a, p_tr_cdo));
+    assert!(
+        !vm.defs.is_skipped_or_inherited(&vm.space, copy_a, p_tr_clean),
+        "transient slot copied from clean CDO must NOT inherit taint from template"
+    );
+    assert!(
+        !vm.defs.is_skipped_or_inherited(&vm.space, copy_a, p_arch),
+        "explicitly overwritten ObjectArchetype must stay clean"
+    );
+
+    let maya = vm.instantiate(wpp_cls, "Maya").unwrap();
+    let rec_a = vm.instantiate(mti_cls, "RecA").unwrap();
+    set_prop(&mut vm, rec_a, "Target", Value::Object(Some(maya)));
+    set_prop(&mut vm, copy_a, "Targets", Value::array(vec![Value::Object(Some(rec_a))]));
+    let w0 = vm.space.heap.committed_writes();
+    let n = expect_not_yet(
+        vm.call(f_rm, Some(copy_a), vec![Value::Object(Some(maya))]).unwrap_err(),
+        Missing::NotRead,
+    );
+    assert!(n.what.contains("CurrentTarget") && n.what.contains("skipped"));
+    assert_eq!(vm.space.heap.committed_writes(), w0);
+
+    // Case 2: `New` from `tpl_b`:
+    // - `TransientFromCdo` (transient) comes from CDO (tainted!), even though `tpl_b` cleanly overrode it -> TAINTED!
+    // - `TransientCleanCdo` (transient) comes from CDO (clean!) -> CLEAN!
+    // - `CurrentTarget` (non-transient) comes from `tpl_b` (clean!) -> CLEAN (`ForceRemoveTarget` succeeds!).
+    let Value::Object(Some(copy_b)) = vm
+        .call(f_make, Some(factory), vec![Value::Object(Some(tpl_b))])
+        .unwrap()
+        .ret
+    else {
+        panic!("expected object from MakeFromTpl");
+    };
+    assert!(
+        vm.defs.is_skipped_or_inherited(&vm.space, copy_b, p_tr_cdo),
+        "transient slot copied from tainted CDO must be tainted even when template overrode it cleanly"
+    );
+    assert!(!vm.defs.is_skipped_or_inherited(&vm.space, copy_b, p_tr_clean));
+    assert!(!vm.defs.is_skipped_or_inherited(&vm.space, copy_b, p_ct));
+
+    let rec_b = vm.instantiate(mti_cls, "RecB").unwrap();
+    set_prop(&mut vm, rec_b, "Target", Value::Object(Some(maya)));
+    set_prop(&mut vm, copy_b, "Targets", Value::array(vec![Value::Object(Some(rec_b))]));
+    vm.call(f_rm, Some(copy_b), vec![Value::Object(Some(maya))]).unwrap();
+    assert_eq!(get_prop(&vm, copy_b, "Targets"), Value::array(vec![]));
+
+    drop(vm);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Sol r4 Finding 2: a successful whole-property write (`Heap::write` / empty-path `Heap::write_in`) clears inherited
+/// skipped taint on that property so subsequent checks (including `ForceRemoveTarget` and `Owner`-overwriting
+/// attachment) proceed cleanly, whereas failed writes, partial sub-field writes, and single-element writes into a
+/// static array retain the taint.
+#[test]
+fn force_remove_target_whole_write_clears_inherited_taint_while_partial_or_failed_keeps_it() {
+    use ow_object::heap::Step;
+
+    let dir = temp_dir("whole-write-clears-taint-r4");
+    let eng = {
+        let mut t = ScriptToy::with_imports(&["Class", "ObjectProperty"]);
+        let obj = t.class("Object", 0);
+        let actor = t.class("Actor", obj);
+        t.prop("Object", actor, "Owner", 0, actor);
+        t.prop("Object", actor, "Base", 0, actor);
+        let pawn = t.class("Pawn", actor);
+        t.prop("Object", pawn, "DrivenVehicle", 0, pawn);
+        let actor_comp = t.class("ActorComponent", obj);
+        t.prop("Object", actor_comp, "Owner", 0, actor);
+        t.build()
+    };
+    let gbx = {
+        let mut t = ScriptToy::with_imports(&[
+            "Class",
+            "Function",
+            "ScriptStruct",
+            "IntProperty",
+            "ObjectProperty",
+            "StructProperty",
+            "ArrayProperty",
+        ]);
+        let eng_pkg = t.p.add_import("Core", "Package", 0, "Engine");
+        let obj = t.p.add_import("Core", "Class", eng_pkg, "Object");
+        let actor = t.p.add_import("Core", "Class", eng_pkg, "Actor");
+        let actor_comp = t.p.add_import("Core", "Class", eng_pkg, "ActorComponent");
+
+        let mti = t.class("MindTargetInfo", obj);
+        t.prop("Object", mti, "Target", 0, actor);
+
+        let pair_s = toy_struct(&mut t, 0, "ToyPair", None);
+        t.prop("Int", pair_s, "A", 0, 0);
+        t.prop("Int", pair_s, "B", 0, 0);
+
+        let ai_comp = t.class("AIComponent", actor_comp);
+        t.prop("Object", ai_comp, "AI", 0, obj);
+        t.prop("Object", ai_comp, "CurrentTarget", 0, actor);
+        t.prop("Struct", ai_comp, "SubBox", 0, pair_s);
+        // Static array `StaticArr[2]` (dim = 2) and static array of dynamic arrays `StaticDynArr[2]` (dim = 2, Array<Int>):
+        let int_prop_cls = t.p.add_import("Core", "Class", 0, "IntProperty");
+        let mut arr_exp = Export::new(
+            int_prop_cls,
+            "StaticArr",
+            ow_package::testkit::reflect::property_payload(&t.none, 2, 0, &[]),
+        );
+        arr_exp.outer = ai_comp;
+        t.p.add_export_with(arr_exp);
+        let dyn_arr_idx = t.p.next_export();
+        let arr_prop_cls = t.p.add_import("Core", "Class", 0, "ArrayProperty");
+        let mut dyn_arr_exp = Export::new(
+            arr_prop_cls,
+            "StaticDynArr",
+            ow_package::testkit::reflect::property_payload(&t.none, 2, 0, &(dyn_arr_idx + 1).to_le_bytes()),
+        );
+        dyn_arr_exp.outer = ai_comp;
+        assert_eq!(t.p.add_export_with(dyn_arr_exp), dyn_arr_idx);
+        t.prop("Int", dyn_arr_idx, "StaticDynArr", 0, 0);
+        toy_array_of(&mut t, ai_comp, "Targets", "Object", mti);
+        native_fn(&mut t, ai_comp, "ForceRemoveTarget", &[("Object", "Target", 0, actor)], None);
+        t.build()
+    };
+    let willow = {
+        let mut t = ScriptToy::with_imports(&["Class", "ObjectProperty"]);
+        let eng_pkg = t.p.add_import("Core", "Package", 0, "Engine");
+        let gbx_pkg = t.p.add_import("Core", "Package", 0, "GearboxFramework");
+        let pawn = t.p.add_import("Core", "Class", eng_pkg, "Pawn");
+        let ai_comp = t.p.add_import("Core", "Class", gbx_pkg, "AIComponent");
+        let _wpp = t.class("WillowPlayerPawn", pawn);
+        let willow_ai = t.class("WillowAIComponent", ai_comp);
+        let mut cdo_body = ow_package::testkit::ints(&[0]);
+        cdo_body.extend(t.p.tag("CurrentTarget", "ObjectProperty", &[0x01]));
+        cdo_body.extend(t.p.tag("Owner", "ObjectProperty", &[0x01]));
+        cdo_body.extend(t.p.struct_tag("SubBox", "ToyPair", &[0x01]));
+        cdo_body.extend(t.p.tag("StaticArr", "IntProperty", &[0x01]));
+        cdo_body.extend(t.p.tag("StaticDynArr", "ArrayProperty", &[0x01]));
+        cdo_body.extend_from_slice(&t.none);
+        t.p.add_export(willow_ai, "Default__WillowAIComponent", cdo_body);
+        t.build()
+    };
+
+    let defs = DefStore::from_synthetic(
+        &dir,
+        &[
+            ("Engine.upk", eng.as_slice()),
+            ("GearboxFramework.upk", gbx.as_slice()),
+            ("WillowGame.upk", willow.as_slice()),
+        ],
+        IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+    )
+    .unwrap();
+    let mut vm = Vm::new(
+        ObjectSpace::new(),
+        defs,
+        Rc::new(AttributeSystem::standard().unwrap()),
+        ParityMode::Off,
+    )
+    .with_stub_policy(StubPolicy::refuse_all());
+    ow_vm::natives_core::register(&mut vm).unwrap();
+    register(&mut vm).unwrap();
+
+    let willow_ai_cls = vm.find_class("WillowGame.WillowAIComponent").unwrap();
+    let wpp_cls = vm.find_class("WillowGame.WillowPlayerPawn").unwrap();
+    let mti_cls = vm.find_class("GearboxFramework.MindTargetInfo").unwrap();
+    let f_rm = vm.find_function(FORCE_REMOVE_TARGET).unwrap();
+
+    let comp = ow_vm::interp::instantiate_from_defaults(&mut vm, willow_ai_cls).unwrap();
+    let p_ct = vm.space.prop(willow_ai_cls, "CurrentTarget").unwrap();
+    let p_owner = vm.space.prop(willow_ai_cls, "Owner").unwrap();
+    let p_box = vm.space.prop(willow_ai_cls, "SubBox").unwrap();
+    let p_arr = vm.space.prop(willow_ai_cls, "StaticArr").unwrap();
+    let p_dyn_arr = vm.space.prop(willow_ai_cls, "StaticDynArr").unwrap();
+
+    assert!(vm.defs.is_skipped_or_inherited(&vm.space, comp, p_ct));
+    assert!(vm.defs.is_skipped_or_inherited(&vm.space, comp, p_owner));
+    assert!(vm.defs.is_skipped_or_inherited(&vm.space, comp, p_box));
+    assert!(vm.defs.is_skipped_or_inherited(&vm.space, comp, p_arr));
+    assert!(vm.defs.is_skipped_or_inherited(&vm.space, comp, p_dyn_arr));
+
+    // 1. Failed whole-property write (wrong type) -> taint MUST be retained!
+    assert!(vm.space.write(comp, PropAddr::scalar(p_ct), Value::Int(42)).is_err());
+    assert!(
+        vm.defs.is_skipped_or_inherited(&vm.space, comp, p_ct),
+        "failed write must not clear taint"
+    );
+
+    // 2. Partial sub-field write (`write_in` with non-empty path) -> taint MUST be retained!
+    let PropKind::Struct(pair_sid) = vm.space.classes.decl(p_box).unwrap().kind else {
+        panic!("expected struct kind for SubBox");
+    };
+    let a_name = vm.space.names.intern("A");
+    let (a_slot, _) = vm
+        .space
+        .classes
+        .struct_layout(pair_sid)
+        .unwrap()
+        .field(a_name)
+        .unwrap();
+    vm.space
+        .write_in(comp, PropAddr::scalar(p_box), &[Step::Field(a_slot)], Value::Int(7))
+        .unwrap();
+    assert!(
+        vm.defs.is_skipped_or_inherited(&vm.space, comp, p_box),
+        "partial struct field write must retain taint"
+    );
+
+    // 3. Single-element write into a static array (`dim == 2`) — including a static array of dynamic arrays —
+    //    MUST retain taint (slots `1..array_dim` remain untouched)!
+    vm.space
+        .write(comp, PropAddr { prop: p_arr, index: 0 }, Value::Int(5))
+        .unwrap();
+    assert!(
+        vm.defs.is_skipped_or_inherited(&vm.space, comp, p_arr),
+        "single-element static array write must retain taint"
+    );
+    vm.space
+        .write(comp, PropAddr { prop: p_dyn_arr, index: 0 }, Value::array(vec![Value::Int(1)]))
+        .unwrap();
+    assert!(
+        vm.defs.is_skipped_or_inherited(&vm.space, comp, p_dyn_arr),
+        "element-0 write to a static array of dynamic arrays must retain taint"
+    );
+
+    // 4. Successful whole-property writes to `CurrentTarget` and `Owner` clear inherited taints ->
+    //    `ForceRemoveTarget(Maya)` refuses while either is still tainted, then succeeds once both are cleared!
+    let maya = vm.instantiate(wpp_cls, "Maya").unwrap();
+    let rec = vm.instantiate(mti_cls, "RecMaya").unwrap();
+    set_prop(&mut vm, rec, "Target", Value::Object(Some(maya)));
+    set_prop(&mut vm, comp, "Targets", Value::array(vec![Value::Object(Some(rec))]));
+    expect_not_yet(
+        vm.call(f_rm, Some(comp), vec![Value::Object(Some(maya))]).unwrap_err(),
+        Missing::NotRead,
+    );
+
+    vm.space
+        .write(comp, PropAddr::scalar(p_ct), Value::Object(None))
+        .unwrap();
+    assert!(
+        !vm.defs.is_skipped_or_inherited(&vm.space, comp, p_ct),
+        "successful whole-property write must clear inherited CurrentTarget taint"
+    );
+    // `Owner` is still tainted, so `ForceRemoveTarget` still refuses write-free on `Owner` until `Owner` is written.
+    let n = expect_not_yet(
+        vm.call(f_rm, Some(comp), vec![Value::Object(Some(maya))]).unwrap_err(),
+        Missing::NotRead,
+    );
+    assert!(n.what.contains("Owner") && n.what.contains("skipped"), "got {}", n.what);
+
+    // Whole-property write to `Owner` (as `component_attach::apply` performs) clears `Owner` taint too -> succeeds!
+    vm.space
+        .write(comp, PropAddr::scalar(p_owner), Value::Object(None))
+        .unwrap();
+    assert!(!vm.defs.is_skipped_or_inherited(&vm.space, comp, p_owner));
+    vm.call(f_rm, Some(comp), vec![Value::Object(Some(maya))]).unwrap();
+    assert_eq!(get_prop(&vm, comp, "Targets"), Value::array(vec![]));
+
+    // 5. Empty-path `write_in` to `SubBox` clears its inherited taint.
+    let box_val = vm.space.read(comp, PropAddr::scalar(p_box)).unwrap().clone();
+    vm.space
+        .write_in(comp, PropAddr::scalar(p_box), &[], box_val)
+        .unwrap();
+    assert!(!vm.defs.is_skipped_or_inherited(&vm.space, comp, p_box));
+
+    drop(vm);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Sol r4 Finding 3: `hit::instantiate_copy` decodes through a fresh `DecodeState` and must publish combined CDO +
+/// export decode taints in stream order onto the returned object in `ParityMode::Off` while leaving
+/// `ParityMode::Reference` untouched.
+#[test]
+fn hit_instantiate_copy_preserves_cdo_and_export_decode_taints() {
+    let dir = temp_dir("hit-instantiate-copy-taint-r4");
+    let eng = {
+        let mut t = ScriptToy::with_imports(&["Class", "ObjectProperty"]);
+        let obj = t.class("Object", 0);
+        let actor = t.class("Actor", obj);
+        t.prop("Object", actor, "Owner", 0, actor);
+        t.prop("Object", actor, "PropCdoSkip", 0, obj);
+        t.prop("Object", actor, "PropExportSkip", 0, obj);
+        t.prop("Object", actor, "PropCdoOverridden", 0, obj);
+        // CDO skips `PropCdoSkip` and `PropCdoOverridden`.
+        let mut cdo = ow_package::testkit::ints(&[0]);
+        cdo.extend(t.p.tag("PropCdoSkip", "ObjectProperty", &[0x01]));
+        cdo.extend(t.p.tag("PropCdoOverridden", "ObjectProperty", &[0x01]));
+        cdo.extend_from_slice(&t.none);
+        t.p.add_export(actor, "Default__Actor", cdo);
+        t.build()
+    };
+    let data = {
+        let mut t = ScriptToy::with_imports(&["Class"]);
+        let eng_pkg = t.p.add_import("Core", "Package", 0, "Engine");
+        let actor = t.p.add_import("Core", "Class", eng_pkg, "Actor");
+        // Export skips `PropExportSkip` and cleanly overrides `PropCdoOverridden` with None (0i32).
+        let mut body = ow_package::testkit::ints(&[0]);
+        body.extend(t.p.tag("PropExportSkip", "ObjectProperty", &[0x01]));
+        body.extend(t.p.tag("PropCdoOverridden", "ObjectProperty", &0i32.to_le_bytes()));
+        body.extend_from_slice(&t.none);
+        t.p.add_export(actor, "Pawn_ArchCopy", body);
+        t.build()
+    };
+
+    for mode in [ParityMode::Off, ParityMode::Reference] {
+        let defs = DefStore::from_synthetic(
+            &dir,
+            &[("Engine.upk", eng.as_slice()), ("GD_CopyR4.upk", data.as_slice())],
+            IdentityPolicy::FirstInScanOrder,
+            mode,
+        )
+        .unwrap();
+        let mut vm = Vm::new(
+            ObjectSpace::new(),
+            defs,
+            Rc::new(AttributeSystem::standard().unwrap()),
+            mode,
+        );
+        let made = crate::hit::instantiate_copy(&mut vm, "GD_CopyR4", "GD_CopyR4.Pawn_ArchCopy")
+            .unwrap()
+            .expect("export must instantiate");
+        let cls = vm.space.heap.get(made).unwrap().class;
+        let p_cdo = vm.space.prop(cls, "PropCdoSkip").unwrap();
+        let p_exp = vm.space.prop(cls, "PropExportSkip").unwrap();
+        let p_ovr = vm.space.prop(cls, "PropCdoOverridden").unwrap();
+
+        if mode == ParityMode::Off {
+            assert!(
+                vm.defs.is_skipped_or_inherited(&vm.space, made, p_cdo),
+                "CDO skipped taint must propagate onto instantiate_copy result"
+            );
+            assert!(
+                vm.defs.is_skipped_or_inherited(&vm.space, made, p_exp),
+                "export skipped taint must be recorded on instantiate_copy result"
+            );
+            assert!(
+                !vm.defs.is_skipped_or_inherited(&vm.space, made, p_ovr),
+                "export clean whole-slot override must clear CDO skipped taint"
+            );
+        } else {
+            assert!(!vm.defs.is_skipped_or_inherited(&vm.space, made, p_cdo));
+            assert!(!vm.defs.is_skipped_or_inherited(&vm.space, made, p_exp));
+            assert!(!vm.defs.is_skipped_or_inherited(&vm.space, made, p_ovr));
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Sol r4 Finding 4: `combat_music_manager`'s resident-CDO slot-copy branch propagates CDO skipped taints onto the new
+/// manager while whole-property writes (`CombatMusicParams`) clear taint on the overwritten slot.
+#[test]
+fn combat_music_manager_resident_cdo_propagates_skipped_taint() {
+    let dir = temp_dir("combat-music-cdo-taint-r4");
+    let eng = {
+        let mut t = ScriptToy::with_imports(&["Class", "ObjectProperty"]);
+        let obj = t.class("Object", 0);
+        let _actor = t.class("Actor", obj);
+        t.build()
+    };
+    let gbx = {
+        let mut t = ScriptToy::with_imports(&["Class", "ObjectProperty"]);
+        let eng_pkg = t.p.add_import("Core", "Package", 0, "Engine");
+        let obj = t.p.add_import("Core", "Class", eng_pkg, "Object");
+        let gdef_cls = t.class("GearboxGlobalsDefinition", obj);
+        let globals_cls = t.class("GearboxGlobals", obj);
+        t.prop("Object", globals_cls, "TheGlobalsDefinition", 0, gdef_cls);
+        t.build()
+    };
+    let willow = {
+        let mut t = ScriptToy::with_imports(&["Class", "ObjectProperty"]);
+        let eng_pkg = t.p.add_import("Core", "Package", 0, "Engine");
+        let gbx_pkg = t.p.add_import("Core", "Package", 0, "GearboxFramework");
+        let obj = t.p.add_import("Core", "Class", eng_pkg, "Object");
+        let gdef_cls = t.p.add_import("Core", "Class", gbx_pkg, "GearboxGlobalsDefinition");
+        let params_cls = t.class("CombatMusicParameters", obj);
+        let wgdef_cls = t.class("GlobalsDefinition", gdef_cls);
+        t.prop("Object", wgdef_cls, "CombatMusicProperties", 0, params_cls);
+        let mgr_cls = t.class("CombatMusicManager", obj);
+        t.prop("Object", mgr_cls, "CombatMusicParams", 0, params_cls);
+        t.prop("Object", mgr_cls, "ExtraRef", 0, obj);
+        let game_cls = t.class("WillowGameInfo", obj);
+        t.prop("Object", game_cls, "GlobalCombatMusicManager", 0, mgr_cls);
+        // CDO skips both `ExtraRef` and `CombatMusicParams`.
+        let mut cdo = ow_package::testkit::ints(&[0]);
+        cdo.extend(t.p.tag("ExtraRef", "ObjectProperty", &[0x01]));
+        cdo.extend(t.p.tag("CombatMusicParams", "ObjectProperty", &[0x01]));
+        cdo.extend_from_slice(&t.none);
+        t.p.add_export(mgr_cls, "Default__CombatMusicManager", cdo);
+        t.build()
+    };
+
+    let defs = DefStore::from_synthetic(
+        &dir,
+        &[
+            ("Engine.upk", eng.as_slice()),
+            ("GearboxFramework.upk", gbx.as_slice()),
+            ("WillowGame.upk", willow.as_slice()),
+        ],
+        IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+    )
+    .unwrap();
+    let mut vm = Vm::new(
+        ObjectSpace::new(),
+        defs,
+        Rc::new(AttributeSystem::standard().unwrap()),
+        ParityMode::Off,
+    );
+    let wq = ow_world::query::install(&mut vm).unwrap();
+    let globals_cls = vm.find_class("GearboxFramework.GearboxGlobals").unwrap();
+    let _gdef_cls = vm.find_class("GearboxFramework.GearboxGlobalsDefinition").unwrap();
+    let wgdef_cls = vm.find_class("WillowGame.GlobalsDefinition").unwrap();
+    let game_cls = vm.find_class("WillowGame.WillowGameInfo").unwrap();
+    let mgr_cls = vm.find_class("WillowGame.CombatMusicManager").unwrap();
+    let globals = vm.instantiate(globals_cls, "Globals").unwrap();
+    let wgdef = vm.instantiate(wgdef_cls, "WGlobalsDef").unwrap();
+    set_prop(&mut vm, globals, "TheGlobalsDefinition", Value::Object(Some(wgdef)));
+    wq.borrow_mut().set_globals(globals);
+    // Ensure `Default__CombatMusicManager` is already resident so `combat_music_manager` hits the `Some(default)` branch.
+    let _cdo = vm
+        .defs
+        .find(&mut vm.space, &ObjectPath::parse("WillowGame.Default__CombatMusicManager").unwrap())
+        .unwrap()
+        .unwrap();
+    let game = vm.instantiate(game_cls, "Game").unwrap();
+    let mgr = crate::combat_music::combat_music_manager(&mut vm, game).unwrap();
+
+    let p_extra = vm.space.prop(mgr_cls, "ExtraRef").unwrap();
+    let p_params = vm.space.prop(mgr_cls, "CombatMusicParams").unwrap();
+    assert!(
+        vm.defs.is_skipped_or_inherited(&vm.space, mgr, p_extra),
+        "resident-CDO slot copy in combat_music_manager must propagate CDO skipped taint"
+    );
+    assert!(
+        !vm.defs.is_skipped_or_inherited(&vm.space, mgr, p_params),
+        "whole-property write to CombatMusicParams must clear inherited taint"
+    );
+
+    drop(vm);
+    let _ = std::fs::remove_dir_all(&dir);
 }

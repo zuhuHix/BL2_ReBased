@@ -87,7 +87,7 @@ struct SlotFx {
 
 impl SlotFx {
     fn new() -> Self {
-        let mut fx = Fx::new();
+        let mut fx = Fx::new_with_item_classes("Toy.UnusedItem", "Toy.UnusedWeapon");
         set_mode(&mut fx, ParityMode::Off);
         let object = fx.c.object;
         let space = &mut fx.w.space;

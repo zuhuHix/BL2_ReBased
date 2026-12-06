@@ -73,6 +73,7 @@ fn equipment_location(cx: &mut EvalCx<'_>, resolver: ObjRef) -> Result<u8, AttrE
     let Some(prop) = space.prop(class, "EquipmentLocation") else {
         return Err(not_declared(space, resolver, "EquipmentLocation", WHO));
     };
+    crate::eval::check_not_skipped(space, parts.defs.as_deref(), resolver, prop, "EquipmentLocation")?;
     match space.read(resolver, prop.into())? {
         Value::Byte(b) => Ok(*b),
         other => Err(bad(format!(

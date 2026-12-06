@@ -1175,54 +1175,24 @@ fn set_collision(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     let me = this(c, WHAT)?;
     resident(c.vm, me)?;
     let (_, cur_col) = read_bool(c.vm, me, "bCollideActors", WHAT)?;
-    let (p_block, cur_block) = read_bool(c.vm, me, "bBlockActors", WHAT)?;
-    let (p_ignore, cur_ignore) = read_bool(c.vm, me, "bIgnoreEncroachers", WHAT)?;
-    let (p_dirty, _) = read_bool(c.vm, me, "bNetDirty", WHAT)?;
+    let (_, cur_block) = read_bool(c.vm, me, "bBlockActors", WHAT)?;
+    let (_, cur_ignore) = read_bool(c.vm, me, "bIgnoreEncroachers", WHAT)?;
 
     let new_col = opt_bool_arg(c, 0, cur_col, WHAT)?;
     let new_block = opt_bool_arg(c, 1, cur_block, WHAT)?;
     let new_ignore = opt_bool_arg(c, 2, cur_ignore, WHAT)?;
 
-    if new_col == cur_col && new_block == cur_block && new_ignore == cur_ignore {
+    let Some(plan) = crate::default_physics::plan_set_collision(c.vm, me, new_col, new_block, new_ignore)? else {
         return Ok(Value::None);
-    }
-    if new_col != cur_col {
-        return Err(NotYet::not_read(
-            "Actor.SetCollision: the collision hash and touch updates",
-            RECORD,
-        )
-        .into());
-    }
-    let event_fn = match ow_vm::states::find_loaded_event(c.vm, me, "CollisionChanged")? {
-        Some(f) => f,
-        None => {
-            return Err(NotYet::not_read(
-                "Actor.SetCollision: the code of CollisionChanged is not loaded",
-                RECORD,
-            )
-            .into());
-        }
     };
-    if let Some(f) = event_fn {
-        c.vm.check_call(f, Vec::new())?;
-    }
-    check_write(c.vm, me, p_block, &Value::Bool(new_block), WHAT)?;
-    check_write(c.vm, me, p_ignore, &Value::Bool(new_ignore), WHAT)?;
-    check_write(c.vm, me, p_dirty, &Value::Bool(true), WHAT)?;
 
     let entry = marks(c.vm);
-    let outcome = (|| -> Result<(), VmError> {
-        c.vm.space.write(me, PropAddr::scalar(p_block), Value::Bool(new_block))?;
-        c.vm.space.write(me, PropAddr::scalar(p_ignore), Value::Bool(new_ignore))?;
-        if let Some(f) = event_fn {
-            c.vm.call(f, Some(me), Vec::new())?;
-        }
-        c.vm.space.write(me, PropAddr::scalar(p_dirty), Value::Bool(true))?;
-        Ok(())
-    })();
-    match outcome {
+    let code_loads = c.vm.class_code_loads();
+    match crate::default_physics::commit_set_collision(c.vm, me, &plan) {
         Ok(()) => Ok(Value::None),
-        Err(e) if marks(c.vm) != entry => Err(ow_world::pools::after_partial_writes(e)),
+        Err(e) if marks(c.vm) != entry || c.vm.class_code_loads() != code_loads => {
+            Err(ow_world::pools::after_partial_writes(e))
+        }
         Err(e) => Err(e),
     }
 }
@@ -1796,36 +1766,66 @@ fn physics_is_rigid_or_interpolating(vm: &Vm, decl: &PropertyDecl, mode: u8, wha
     Ok(text.eq_ignore_ascii_case("PHYS_RigidBody") || text.eq_ignore_ascii_case("PHYS_Interpolating"))
 }
 
-fn set_rotation(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+/// Write-free preflight result for `Actor.SetRotation(NewRotation)` (shared with `crate::stance` ST2).
+pub(crate) enum SetRotationPlan {
+    /// Rejected by `bDeleteMe` or `(bStatic || !bMovable)` after `world_begun_play`: returns `false`, zero writes.
+    Rejected,
+    /// Equal rotation with `!bAlwaysEncroachCheck`: returns `true`, zero writes (short-circuits attachment/collision).
+    Unchanged,
+    /// Applies `new_rot` to `actor.Rotation` (logging `SET_ROTATION_HEADLESS_LINE` when `log_teleport` is set).
+    Write {
+        actor: ObjRef,
+        prop: PropId,
+        new_rot: Value,
+        log_teleport: bool,
+    },
+}
+
+/// Write-free preflight of `Actor.SetRotation(NewRotation)` shared by `Actor.SetRotation` and `crate::stance` (ST2).
+/// Caller checks `actor` residency first so caller-specific residency boundaries stay intact.
+pub(crate) fn plan_set_rotation(vm: &Vm, actor: ObjRef, new_rot: Value) -> Result<SetRotationPlan, VmError> {
     const WHAT: &str = "Actor.SetRotation";
-    let me = this(c, WHAT)?;
-    resident(c.vm, me)?;
-    if !c.has(0) {
-        return Err(bad(WHAT, "missing NewRotation argument"));
-    }
-    let new_rot = c.arg(0)?.clone();
+    let check_unskipped = |field: &str| -> Result<(), VmError> {
+        let (p, _) = prop_decl(vm, actor, field, WHAT)?;
+        if vm.defs.is_skipped_or_inherited(&vm.space, actor, p) {
+            return Err(NotYet::not_read(
+                format!("{WHAT}: {}.{field} was skipped on decode (tainted default)", path_of(vm, actor)),
+                RECORD,
+            )
+            .into());
+        }
+        Ok(())
+    };
+    check_unskipped("bDeleteMe")?;
+    let (_, b_delete_me) = read_bool(vm, actor, "bDeleteMe", WHAT)?;
+    check_unskipped("bStatic")?;
+    let (_, b_static) = read_bool(vm, actor, "bStatic", WHAT)?;
+    check_unskipped("bMovable")?;
+    let (_, b_movable) = read_bool(vm, actor, "bMovable", WHAT)?;
+    check_unskipped("bAlwaysEncroachCheck")?;
+    let (_, b_always_encroach) = read_bool(vm, actor, "bAlwaysEncroachCheck", WHAT)?;
+    check_unskipped("bCollideActors")?;
+    let (_, b_collide_actors) = read_bool(vm, actor, "bCollideActors", WHAT)?;
+    check_unskipped("bCollideAsEncroacher")?;
+    let (_, b_collide_encroacher) = read_bool(vm, actor, "bCollideAsEncroacher", WHAT)?;
+    check_unskipped("Physics")?;
+    let (_, phys_decl, phys_byte) = read_byte(vm, actor, "Physics", WHAT)?;
+    check_unskipped("Rotation")?;
+    let (p_rot, rot_sid, cur_rot) = read_struct(vm, actor, "Rotation", WHAT)?;
+    check_unskipped("Attached")?;
+    let (_, attached) = read_obj_array(vm, actor, "Attached", WHAT)?;
 
-    let (_, b_delete_me) = read_bool(c.vm, me, "bDeleteMe", WHAT)?;
-    let (_, b_static) = read_bool(c.vm, me, "bStatic", WHAT)?;
-    let (_, b_movable) = read_bool(c.vm, me, "bMovable", WHAT)?;
-    let (_, b_always_encroach) = read_bool(c.vm, me, "bAlwaysEncroachCheck", WHAT)?;
-    let (_, b_collide_actors) = read_bool(c.vm, me, "bCollideActors", WHAT)?;
-    let (_, b_collide_encroacher) = read_bool(c.vm, me, "bCollideAsEncroacher", WHAT)?;
-    let (_, phys_decl, phys_byte) = read_byte(c.vm, me, "Physics", WHAT)?;
-    let (p_rot, rot_sid, cur_rot) = read_struct(c.vm, me, "Rotation", WHAT)?;
-    let (_, attached) = read_obj_array(c.vm, me, "Attached", WHAT)?;
+    let new_parts = rotator_components(vm, &new_rot, rot_sid, WHAT)?;
+    let cur_parts = rotator_components(vm, &cur_rot, rot_sid, WHAT)?;
 
-    let new_parts = rotator_components(c.vm, &new_rot, rot_sid, WHAT)?;
-    let cur_parts = rotator_components(c.vm, &cur_rot, rot_sid, WHAT)?;
-
-    if b_delete_me || ((b_static || !b_movable) && world_begun_play(c.vm)?) {
-        return Ok(Value::Bool(false));
+    if b_delete_me || ((b_static || !b_movable) && world_begun_play(vm)?) {
+        return Ok(SetRotationPlan::Rejected);
     }
     if new_parts == cur_parts && !b_always_encroach {
-        return Ok(Value::Bool(true));
+        return Ok(SetRotationPlan::Unchanged);
     }
     if !attached.is_empty()
-        || is_encroacher(c.vm, b_collide_actors, b_collide_encroacher, &phys_decl, phys_byte, WHAT)?
+        || is_encroacher(vm, b_collide_actors, b_collide_encroacher, &phys_decl, phys_byte, WHAT)?
     {
         return Err(NotYet::not_read(
             "Actor.SetRotation: attached actors or encroacher collision",
@@ -1836,19 +1836,52 @@ fn set_rotation(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
 
     let mut log_teleport = false;
     if b_collide_actors {
-        if headless_no_geometry_teleport(c.vm)? {
+        if headless_no_geometry_teleport(vm)? {
             log_teleport = true;
         } else {
             return Err(NotYet::not_read("Actor.SetRotation: collision touch update", RECORD).into());
         }
     }
 
-    check_write(c.vm, me, p_rot, &new_rot, WHAT)?;
-    if log_teleport {
-        c.vm.log.push(SET_ROTATION_HEADLESS_LINE.to_string());
+    check_write(vm, actor, p_rot, &new_rot, WHAT)?;
+    Ok(SetRotationPlan::Write {
+        actor,
+        prop: p_rot,
+        new_rot,
+        log_teleport,
+    })
+}
+
+/// Commits a preflighted [`SetRotationPlan`], returning `Actor.SetRotation`'s boolean result.
+pub(crate) fn apply_set_rotation(vm: &mut Vm, plan: SetRotationPlan) -> Result<bool, VmError> {
+    match plan {
+        SetRotationPlan::Rejected => Ok(false),
+        SetRotationPlan::Unchanged => Ok(true),
+        SetRotationPlan::Write {
+            actor,
+            prop,
+            new_rot,
+            log_teleport,
+        } => {
+            if log_teleport {
+                vm.log.push(SET_ROTATION_HEADLESS_LINE.to_string());
+            }
+            vm.space.write(actor, PropAddr::scalar(prop), new_rot)?;
+            Ok(true)
+        }
     }
-    c.vm.space.write(me, PropAddr::scalar(p_rot), new_rot)?;
-    Ok(Value::Bool(true))
+}
+
+fn set_rotation(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    const WHAT: &str = "Actor.SetRotation";
+    let me = this(c, WHAT)?;
+    resident(c.vm, me)?;
+    if !c.has(0) {
+        return Err(bad(WHAT, "missing NewRotation argument"));
+    }
+    let new_rot = c.arg(0)?.clone();
+    let plan = plan_set_rotation(c.vm, me, new_rot)?;
+    Ok(Value::Bool(apply_set_rotation(c.vm, plan)?))
 }
 
 // ---------------------------------------------------------------------------------------------------------------
