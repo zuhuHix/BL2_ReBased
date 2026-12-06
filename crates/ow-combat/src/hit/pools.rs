@@ -189,6 +189,26 @@ fn shield_bad(message: impl Into<String>) -> VmError {
     VmError::Script { function: "ShieldResourcePool idle-reset hook".to_string(), message: message.into() }
 }
 
+/// In `ParityMode::Off`, refuses write-free with typed `NotYet::NotRead` when property `p` on `o` (or inherited from
+/// its CDO/archetype chain) was skipped during decode.
+fn check_not_skipped(
+    vm: &Vm,
+    o: ObjRef,
+    p: PropId,
+    field: &str,
+    what: &str,
+    record: &'static str,
+) -> Result<(), VmError> {
+    if vm.parity == ParityMode::Off && vm.defs.is_skipped_or_inherited(&vm.space, o, p) {
+        return Err(NotYet::not_read(
+            format!("{what}: {}.{field} was skipped when decoded", super::access::class_name(vm, o)),
+            record,
+        )
+        .into());
+    }
+    Ok(())
+}
+
 /// `o`'s `name` with its declared kind, read without a load, else a script error naming it.
 fn shield_read(vm: &Vm, o: ObjRef, name: &str) -> Result<(Value, PropKind), VmError> {
     let class = vm.space.heap.get(o)?.class;
@@ -197,6 +217,7 @@ fn shield_read(vm: &Vm, o: ObjRef, name: &str) -> Result<(Value, PropKind), VmEr
     if decl.array_dim != 1 {
         return Err(shield_bad(format!("{name} has array_dim {}, expected scalar (1)", decl.array_dim)));
     }
+    check_not_skipped(vm, o, p, name, "ShieldResourcePool idle-reset hook", RECORD_SHIELD)?;
     let kind = decl.kind.clone();
     Ok((vm.space.read(o, ow_object::ids::PropAddr::scalar(p))?.clone(), kind))
 }
@@ -210,6 +231,7 @@ fn shield_read_slot0(vm: &Vm, o: ObjRef, name: &str) -> Result<(Value, PropKind)
     if decl.array_dim < 1 {
         return Err(shield_bad(format!("{name} has array_dim {}, expected >= 1", decl.array_dim)));
     }
+    check_not_skipped(vm, o, p, name, "ShieldResourcePool idle-reset hook", RECORD_SHIELD)?;
     let kind = decl.kind.clone();
     Ok((vm.space.read(o, ow_object::ids::PropAddr::scalar(p))?.clone(), kind))
 }
@@ -237,7 +259,11 @@ fn shield_bool(vm: &Vm, o: ObjRef, name: &str) -> Result<bool, VmError> {
 
 fn shield_resident(vm: &Vm, o: ObjRef) -> Result<(), VmError> {
     let x = vm.space.heap.get(o)?;
-    let short = vm.space.classes.get_layout(x.class).is_some_and(|l| x.slots.len() < l.slot_count() as usize);
+    let short = vm
+        .space
+        .classes
+        .get_layout(x.class)
+        .is_none_or(|l| !l.is_defined() || x.slots.len() < l.slot_count() as usize);
     if vm.defs.is_unloaded(&vm.space, o) || vm.defs.is_failed(&vm.space, o) || short {
         return Err(NotYet::not_read(SHIELD_NOT_LOADED, RECORD_SHIELD).into());
     }
@@ -249,9 +275,14 @@ fn shield_is_a(vm: &Vm, o: ObjRef, path: &str) -> Result<bool, VmError> {
     let mut steps = 0;
     while let Some(c) = cursor.filter(|_| steps < 256) {
         steps += 1;
-        let Some(l) = vm.space.classes.get_layout(c) else { return Ok(false) };
+        let Some(l) = vm.space.classes.get_layout(c) else {
+            return Err(NotYet::not_read(SHIELD_NOT_LOADED, RECORD_SHIELD).into());
+        };
         if l.path().as_str().eq_ignore_ascii_case(path) {
             return Ok(true);
+        }
+        if !l.is_defined() {
+            return Err(NotYet::not_read(SHIELD_NOT_LOADED, RECORD_SHIELD).into());
         }
         cursor = l.super_class();
     }
@@ -537,6 +568,7 @@ pub fn apply_class_starting_values(vm: &mut Vm, controller: ObjRef, class: Optio
     let mgr_prop = scalar_prop(&vm.space, vm.space.heap.get(controller)?.class, "ResourcePoolManager", unit, "an object", |k| {
         matches!(k, PropKind::Object { .. })
     })?;
+    check_not_skipped(vm, controller, mgr_prop, "ResourcePoolManager", unit, RECORD_POOL_PERCH_CLOSURES)?;
     let initial_manager = match vm.space.read(controller, PropAddr::scalar(mgr_prop))? {
         Value::Object(m) => *m,
         other => {
@@ -687,6 +719,7 @@ fn override_plan(vm: &mut Vm, controller: ObjRef, unit: &str) -> Result<(bool, V
     let authority = super::with_state(vm, |s| s.authority)?;
     let own = vm.space.heap.get(controller)?.class;
     let role_p = scalar_prop(&vm.space, own, "Role", unit, "a byte", |k| matches!(k, PropKind::Byte { .. }))?;
+    check_not_skipped(vm, controller, role_p, "Role", unit, RECORD_POOL_PERCH_CLOSURES)?;
     let authority = match vm.space.read(controller, PropAddr::scalar(role_p))? {
         Value::Byte(r) => i64::from(*r) == i64::from(authority),
         other => return Err(super::access::error(format!("{unit}: Role holds {}, not a byte", other.kind_name()))),
@@ -734,6 +767,7 @@ fn object_field(vm: &mut Vm, o: ObjRef, name: &str, unit: &str) -> Result<Option
             )));
         }
     }
+    check_not_skipped(vm, o, p, name, unit, RECORD_POOL_PERCH_CLOSURES)?;
     match vm.space.read(o, PropAddr::scalar(p))? {
         Value::Object(v) => Ok(*v),
         other => Err(super::access::error(format!(
@@ -1161,8 +1195,11 @@ pub fn is_staggered_with(vm: &Vm, pawn: ObjRef, _native: &[&str]) -> Result<bool
         // A stand-in with no properties: only the AI branch reads `StaggerState.bIsStaggered`, so the slotless guard
         // applies strictly here (`NATIVE_RESOURCE_POOL_GAPS.md` section 4.2); `WillowPawn`/`WillowPlayerPawn` read zero
         // fields and return `false` cleanly even on a slotless stand-in.
-        let fields = space.classes.get_layout(class).map_or(0, |l| l.slot_count());
-        if obj.slots.is_empty() && fields > 0 {
+        let short = space
+            .classes
+            .get_layout(class)
+            .is_none_or(|l| !l.is_defined() || (obj.slots.is_empty() && l.slot_count() > 0));
+        if short {
             return Err(NotYet::not_read(
                 format!(
                     "WillowPawn.IsStaggered: the pawn {object} is a stand-in with no properties (an object the store \
@@ -1196,6 +1233,7 @@ pub fn is_staggered_with(vm: &Vm, pawn: ObjRef, _native: &[&str]) -> Result<bool
         if !matches!(flag_decl.kind, PropKind::Bool) {
             return Err(bad(&format!("has a bIsStaggered of kind {}, not a bool", flag_decl.kind.kind_name())));
         }
+        check_not_skipped(vm, pawn, p, "StaggerState", "WillowAIPawn.IsStaggered", RECORD_STAGGER)?;
         let state = space.read(pawn, PropAddr::scalar(p))?;
         let Some(s) = state.as_struct() else {
             return Err(bad("is not a struct"));
@@ -1269,8 +1307,11 @@ pub fn drop_combat_perch_with(vm: &mut Vm, pawn: ObjRef, _native: &[&str]) -> Re
         if vm.defs.is_failed(space, pawn) {
             return Err(NotYet::not_read(format!("{WHAT}: the pawn {object} failed to load"), RECORD_PERCH).into());
         }
-        let fields = space.classes.get_layout(class).map_or(0, |l| l.slot_count());
-        if obj.slots.is_empty() && fields > 0 {
+        let short = space
+            .classes
+            .get_layout(class)
+            .is_none_or(|l| !l.is_defined() || (obj.slots.is_empty() && l.slot_count() > 0));
+        if short {
             return Err(NotYet::not_read(
                 format!("{WHAT}: the pawn {object} is a stand-in with no properties (an object the store cannot load)"),
                 RECORD_PERCH,
@@ -1282,15 +1323,18 @@ pub fn drop_combat_perch_with(vm: &mut Vm, pawn: ObjRef, _native: &[&str]) -> Re
         let role_p = scalar_prop(space, class, "Role", WHAT, "a byte", |k| matches!(k, PropKind::Byte { .. }))?;
         let proj_p = scalar_prop(space, class, "PerchProjectile", WHAT, "an object", |k| matches!(k, PropKind::Object { .. }))?;
         let attached_p = scalar_prop(space, class, "bPerchAttached", WHAT, "a bool", |k| matches!(k, PropKind::Bool))?;
-        let read = |p| space.read(pawn, PropAddr::scalar(p));
-        if !matches!(read(role_p)?, Value::Byte(ROLE_AUTHORITY)) {
+        let read = |p, field: &str| -> Result<&Value, VmError> {
+            check_not_skipped(vm, pawn, p, field, WHAT, RECORD_PERCH)?;
+            Ok(space.read(pawn, PropAddr::scalar(p))?)
+        };
+        if !matches!(read(role_p, "Role")?, Value::Byte(ROLE_AUTHORITY)) {
             return Ok(());
         }
-        let proj_def = match read(proj_p)? {
+        let proj_def = match read(proj_p, "PerchProjectile")? {
             Value::Object(Some(def)) => *def,
             _ => return Ok(()),
         };
-        if !matches!(read(attached_p)?, Value::Bool(true)) {
+        if !matches!(read(attached_p, "bPerchAttached")?, Value::Bool(true)) {
             return Ok(());
         }
         (class, proj_def, role_p, proj_p, attached_p)
@@ -1369,8 +1413,11 @@ fn plan_perch_drop(
         )
         .into());
     }
-    let def_fields = space.classes.get_layout(def_obj.class).map_or(0, |l| l.slot_count());
-    if def_obj.slots.is_empty() && def_fields > 0 {
+    let def_short = space
+        .classes
+        .get_layout(def_obj.class)
+        .is_none_or(|l| !l.is_defined() || def_obj.slots.len() < l.slot_count() as usize);
+    if def_short {
         return Err(NotYet::not_read(
             format!("{WHAT}: PerchProjectile {def_label} is a stand-in with no properties"),
             RECORD_POOL_PERCH_CLOSURES,
@@ -1379,6 +1426,7 @@ fn plan_perch_drop(
     }
     // 2. Read PerchProjectile.ProjectileClass (scalar class property).
     let pc_p = scalar_prop(space, def_obj.class, "ProjectileClass", WHAT, "a class", |k| matches!(k, PropKind::Class { .. }))?;
+    check_not_skipped(vm, proj_def, pc_p, "ProjectileClass", WHAT, RECORD_POOL_PERCH_CLOSURES)?;
     let proj_class = match space.read(proj_def, PropAddr::scalar(pc_p))? {
         Value::Class(Some(c)) => *c,
         Value::Class(None) | Value::None => return Ok(None),
@@ -1412,7 +1460,10 @@ fn plan_perch_drop(
             )
         })?;
     let wi = space.heap.get(world_info)?;
-    let wi_slotless = wi.slots.is_empty() && space.classes.get_layout(wi.class).is_some_and(|l| l.slot_count() > 0);
+    let wi_slotless = space
+        .classes
+        .get_layout(wi.class)
+        .is_none_or(|l| !l.is_defined() || wi.slots.len() < l.slot_count() as usize);
     if vm.defs.is_unloaded(space, world_info) || vm.defs.is_failed(space, world_info) || wi_slotless {
         return Err(NotYet::not_read(
             format!("{WHAT}: WorldInfo is not resident (a load is a write)"),
@@ -1422,14 +1473,17 @@ fn plan_perch_drop(
     }
     // 4. Validate pawn fields: Location, Rotation, PerchState.AttachmentName, Mesh, ExpLevel.
     let loc_p = scalar_prop(space, pawn_class, "Location", WHAT, "a struct", |k| matches!(k, PropKind::Struct(_)))?;
+    check_not_skipped(vm, pawn, loc_p, "Location", WHAT, RECORD_POOL_PERCH_CLOSURES)?;
     let pawn_loc = space.read(pawn, PropAddr::scalar(loc_p))?.clone();
     let _ = read_vector_finite(space, &pawn_loc, WHAT, "Location")?;
 
     let rot_p = scalar_prop(space, pawn_class, "Rotation", WHAT, "a struct", |k| matches!(k, PropKind::Struct(_)))?;
+    check_not_skipped(vm, pawn, rot_p, "Rotation", WHAT, RECORD_POOL_PERCH_CLOSURES)?;
     let pawn_rot = space.read(pawn, PropAddr::scalar(rot_p))?.clone();
     let [pitch, yaw, _roll] = read_rotator(space, &pawn_rot, WHAT, "Rotation")?;
 
     let perch_state_p = scalar_prop(space, pawn_class, "PerchState", WHAT, "a struct", |k| matches!(k, PropKind::Struct(_)))?;
+    check_not_skipped(vm, pawn, perch_state_p, "PerchState", WHAT, RECORD_POOL_PERCH_CLOSURES)?;
     let perch_state_val = space.read(pawn, PropAddr::scalar(perch_state_p))?.clone();
     let Some(ps_struct) = perch_state_val.as_struct() else {
         return Err(super::access::error(format!("{WHAT}: PerchState holds {}, not a struct", perch_state_val.kind_name())));
@@ -1447,12 +1501,14 @@ fn plan_perch_drop(
     let cleared_perch_state = Value::Struct(std::rc::Rc::new(cleared));
 
     let mesh_p = scalar_prop(space, pawn_class, "Mesh", WHAT, "an object", |k| matches!(k, PropKind::Object { .. }))?;
+    check_not_skipped(vm, pawn, mesh_p, "Mesh", WHAT, RECORD_POOL_PERCH_CLOSURES)?;
     let has_mesh = match space.read(pawn, PropAddr::scalar(mesh_p))? {
         Value::Object(m) => m.is_some(),
         other => return Err(super::access::error(format!("{WHAT}: Mesh holds {}, not an object", other.kind_name()))),
     };
 
     let exp_p = scalar_prop(space, pawn_class, "ExpLevel", WHAT, "an int", |k| matches!(k, PropKind::Int))?;
+    check_not_skipped(vm, pawn, exp_p, "ExpLevel", WHAT, RECORD_POOL_PERCH_CLOSURES)?;
     let exp_level = match space.read(pawn, PropAddr::scalar(exp_p))? {
         Value::Int(n) => *n,
         other => return Err(super::access::error(format!("{WHAT}: ExpLevel holds {}, not an int", other.kind_name()))),
@@ -1558,6 +1614,7 @@ fn execute_perch_drop(vm: &mut Vm, pawn: ObjRef, proj_def: ObjRef, plan: &PerchD
     vm.space.write(proj, PropAddr::scalar(plan.proj_def_p), Value::Object(Some(proj_def)))?;
     vm.space.write(proj, PropAddr::scalar(plan.proj_exp_level_p), Value::Int(clamped_level))?;
     // Step 5: WillowProjectile.Init(100 * forward(pawn.Rotation)).
+    check_not_skipped(vm, proj, plan.proj_physics_p, "Physics", WHAT, RECORD_POOL_PERCH_CLOSURES)?;
     let physics = match vm.space.read(proj, PropAddr::scalar(plan.proj_physics_p))? {
         Value::Byte(b) => *b,
         other => {
@@ -1568,7 +1625,10 @@ fn execute_perch_drop(vm: &mut Vm, pawn: ObjRef, proj_def: ObjRef, plan: &PerchD
         }
     };
     let has_collision = match plan.proj_collision_p {
-        Some(col_p) => matches!(vm.space.read(proj, PropAddr::scalar(col_p))?, Value::Object(Some(_))),
+        Some(col_p) => {
+            check_not_skipped(vm, proj, col_p, "CollisionComponent", WHAT, RECORD_POOL_PERCH_CLOSURES)?;
+            matches!(vm.space.read(proj, PropAddr::scalar(col_p))?, Value::Object(Some(_)))
+        }
         None => false,
     };
     if physics == PHYS_RIGID_BODY && has_collision {
@@ -1580,16 +1640,19 @@ fn execute_perch_drop(vm: &mut Vm, pawn: ObjRef, proj_def: ObjRef, plan: &PerchD
         .into());
     }
     let accel_mag = match plan.proj_accel_rate_p {
-        Some(acc_p) => match vm.space.read(proj, PropAddr::scalar(acc_p))? {
-            Value::Float(f) if f.is_finite() => f64::from(*f),
-            Value::Float(_) => return Err(super::access::error(format!("{WHAT}: Projectile.AccelRate is not finite"))),
-            other => {
-                return Err(super::access::error(format!(
-                    "{WHAT}: Projectile.AccelRate holds {}, not a float",
-                    other.kind_name()
-                )));
+        Some(acc_p) => {
+            check_not_skipped(vm, proj, acc_p, "AccelRate", WHAT, RECORD_POOL_PERCH_CLOSURES)?;
+            match vm.space.read(proj, PropAddr::scalar(acc_p))? {
+                Value::Float(f) if f.is_finite() => f64::from(*f),
+                Value::Float(_) => return Err(super::access::error(format!("{WHAT}: Projectile.AccelRate is not finite"))),
+                other => {
+                    return Err(super::access::error(format!(
+                        "{WHAT}: Projectile.AccelRate holds {}, not a float",
+                        other.kind_name()
+                    )));
+                }
             }
-        },
+        }
         None => 0.0,
     };
     let [vx, vy, vz] = plan.launch_vel;

@@ -37,9 +37,11 @@ real-game session was run. **Every rule is UNVERIFIED in the running game.** `Pa
        (`Parameters` array of `BehaviorParameterUnion { ParameterName, ImpactInfoData }`), and dispatches `OnAnyImpact`
        then `ImpactResponses[idx].Behaviors` via `Engine.BehaviorBase.RunBehaviors` (refusing write-free with `NotRead`
        when a non-None `FiringModeDef.ExplosionOverrideDefinition` targets `WillowGame.Behavior_Explode`, whose cooked
-       UProperties do not include an override slot).
-    6. All new Off helpers enforce strict read-only/load-free preflight, `array_dim == 1` scalar checks, and finite
-       float checks before mutating state; post-write errors use `after_counted_writes`.
+       properties do not include an override slot).
+    6. All new Off helpers enforce strict read-only/load-free preflight, `array_dim == 1` scalar checks,
+       `DefStore::is_skipped_or_inherited` -> write-free typed `NotYet::NotRead` guards, undefined class-stub
+       refusals (`!layout.is_defined()`), and finite float checks before mutating state; post-write errors use
+       `after_counted_writes`.
   - **Pools, stagger, and combat perch (`crates/ow-combat/src/hit/pools.rs`):**
     1. `apply_class_starting_values`: removes the duplicate-resource and non-authoritative/unspawned manager `NotRead`
        refusals (`bReinitializeExistingPool = false` keeps existing pools and `NextPoolGUID` untouched and writes

@@ -483,10 +483,26 @@ fn check_resident(vm: &Vm, o: ObjRef, what: &str) -> Result<(), VmError> {
     if vm.defs.is_failed(space, o) {
         return Err(NotYet::not_read(format!("{what}: {label} failed to load"), RECORD_GUN_SHOTS).into());
     }
-    let slots = space.classes.get_layout(obj.class).map_or(0, |l| l.slot_count());
-    if obj.slots.is_empty() && slots > 0 {
+    let short = space
+        .classes
+        .get_layout(obj.class)
+        .is_none_or(|l| !l.is_defined() || obj.slots.len() < l.slot_count() as usize);
+    if short {
         return Err(NotYet::not_read(
             format!("{what}: {label} is a stand-in with no properties"),
+            RECORD_GUN_SHOTS,
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// In `ParityMode::Off`, refuses write-free with typed `NotYet::NotRead` when property `p` on `o` (or inherited from
+/// its CDO/archetype chain) was skipped during decode.
+fn check_not_skipped(vm: &Vm, o: ObjRef, p: PropId, field: &str, what: &str) -> Result<(), VmError> {
+    if vm.parity == ParityMode::Off && vm.defs.is_skipped_or_inherited(&vm.space, o, p) {
+        return Err(NotYet::not_read(
+            format!("{what}: {}.{field} was skipped when decoded", ow_attr::eval::class_path(&vm.space, o)),
             RECORD_GUN_SHOTS,
         )
         .into());
@@ -547,11 +563,13 @@ fn struct_scalar_field(
     usize::try_from(index).map_err(|_| error(format!("{what}: struct.{name} index out of range")))
 }
 
-fn read_scalar_float_finite(space: &ObjectSpace, o: ObjRef, name: &str, what: &str) -> Result<f64, VmError> {
+fn read_scalar_float_finite(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<f64, VmError> {
+    let space = &vm.space;
     let class = space.heap.get(o)?.class;
     let p = scalar_prop(space, class, name, what, "a float", |k| {
         matches!(k, PropKind::Float | PropKind::FloatAttribute)
     })?;
+    check_not_skipped(vm, o, p, name, what)?;
     match space.read(o, PropAddr::scalar(p))? {
         Value::Float(f) if f.is_finite() => Ok(f64::from(*f)),
         Value::Float(_) => Err(error(format!("{what}: {name} is not finite"))),
@@ -559,49 +577,59 @@ fn read_scalar_float_finite(space: &ObjectSpace, o: ObjRef, name: &str, what: &s
     }
 }
 
-fn read_scalar_int(space: &ObjectSpace, o: ObjRef, name: &str, what: &str) -> Result<i32, VmError> {
+fn read_scalar_int(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<i32, VmError> {
+    let space = &vm.space;
     let class = space.heap.get(o)?.class;
     let p = scalar_prop(space, class, name, what, "an int", |k| {
         matches!(k, PropKind::Int | PropKind::IntAttribute)
     })?;
+    check_not_skipped(vm, o, p, name, what)?;
     match space.read(o, PropAddr::scalar(p))? {
         Value::Int(i) => Ok(*i),
         other => Err(error(format!("{what}: {name} holds {}, not an int", other.kind_name()))),
     }
 }
 
-fn read_scalar_byte(space: &ObjectSpace, o: ObjRef, name: &str, what: &str) -> Result<u8, VmError> {
+fn read_scalar_byte(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<u8, VmError> {
+    let space = &vm.space;
     let class = space.heap.get(o)?.class;
     let p = scalar_prop(space, class, name, what, "a byte", |k| matches!(k, PropKind::Byte { .. }))?;
+    check_not_skipped(vm, o, p, name, what)?;
     match space.read(o, PropAddr::scalar(p))? {
         Value::Byte(b) => Ok(*b),
         other => Err(error(format!("{what}: {name} holds {}, not a byte", other.kind_name()))),
     }
 }
 
-fn read_scalar_bool(space: &ObjectSpace, o: ObjRef, name: &str, what: &str) -> Result<bool, VmError> {
+fn read_scalar_bool(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<bool, VmError> {
+    let space = &vm.space;
     let class = space.heap.get(o)?.class;
     let p = scalar_prop(space, class, name, what, "a bool", |k| matches!(k, PropKind::Bool))?;
+    check_not_skipped(vm, o, p, name, what)?;
     match space.read(o, PropAddr::scalar(p))? {
         Value::Bool(b) => Ok(*b),
         other => Err(error(format!("{what}: {name} holds {}, not a bool", other.kind_name()))),
     }
 }
 
-fn read_scalar_object(space: &ObjectSpace, o: ObjRef, name: &str, what: &str) -> Result<Option<ObjRef>, VmError> {
+fn read_scalar_object(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<Option<ObjRef>, VmError> {
+    let space = &vm.space;
     let class = space.heap.get(o)?.class;
     let p = scalar_prop(space, class, name, what, "an object", |k| matches!(k, PropKind::Object { .. }))?;
+    check_not_skipped(vm, o, p, name, what)?;
     match space.read(o, PropAddr::scalar(p))? {
         Value::Object(v) => Ok(*v),
         other => Err(error(format!("{what}: {name} holds {}, not an object", other.kind_name()))),
     }
 }
 
-fn read_object_array(space: &ObjectSpace, o: ObjRef, name: &str, what: &str) -> Result<Vec<Value>, VmError> {
+fn read_object_array(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<Vec<Value>, VmError> {
+    let space = &vm.space;
     let class = space.heap.get(o)?.class;
     let p = scalar_prop(space, class, name, what, "an array of objects", |k| {
         matches!(k, PropKind::Array(inner) if matches!(**inner, PropKind::Object { .. }))
     })?;
+    check_not_skipped(vm, o, p, name, what)?;
     match space.read(o, PropAddr::scalar(p))? {
         Value::Array(items) => Ok((**items).clone()),
         other => Err(error(format!("{what}: {name} holds {}, not an array", other.kind_name()))),
@@ -642,11 +670,11 @@ pub fn is_player_pawn(vm: &Vm, shooter: Option<ObjRef>) -> Result<bool, VmError>
         )));
     }
     check_resident(vm, shooter, WHAT)?;
-    let Some(ctrl) = read_scalar_object(space, shooter, "Controller", WHAT)? else {
+    let Some(ctrl) = read_scalar_object(vm, shooter, "Controller", WHAT)? else {
         return Ok(false);
     };
     check_resident(vm, ctrl, WHAT)?;
-    read_scalar_bool(space, ctrl, "bIsPlayer", WHAT)
+    read_scalar_bool(vm, ctrl, "bIsPlayer", WHAT)
 }
 
 /// `WillowWeapon.GetMultiProjectileDamage()` (NATIVE_GUN_SHOTS_AND_DIALOG_GROUP.md §2.2, UNVERIFIED).
@@ -659,13 +687,12 @@ pub fn is_player_pawn(vm: &Vm, shooter: Option<ObjRef>) -> Result<bool, VmError>
 pub fn get_multi_projectile_damage(vm: &Vm, weapon: ObjRef) -> Result<f64, VmError> {
     const WHAT: &str = "WillowWeapon.GetMultiProjectileDamage";
     check_resident(vm, weapon, WHAT)?;
-    let space = &vm.space;
-    let projectiles = read_scalar_int(space, weapon, "ProjectilesPerShot", WHAT)?;
+    let projectiles = read_scalar_int(vm, weapon, "ProjectilesPerShot", WHAT)?;
     if projectiles <= 0 {
         return Err(error(format!("{WHAT}: ProjectilesPerShot must be > 0, got {projectiles}")));
     }
-    let base = read_scalar_float_finite(space, weapon, "InstantHitDamageBaseValue", WHAT)?;
-    let stack = read_object_array(space, weapon, "InstantHitDamageModifierStack", WHAT)?;
+    let base = read_scalar_float_finite(vm, weapon, "InstantHitDamageBaseValue", WHAT)?;
+    let stack = read_object_array(vm, weapon, "InstantHitDamageModifierStack", WHAT)?;
     let (mut scale_pos, mut scale_neg, mut pre_add, mut post_add) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
     for entry in &stack {
         let m = match entry {
@@ -679,8 +706,8 @@ pub fn get_multi_projectile_damage(vm: &Vm, weapon: ObjRef) -> Result<f64, VmErr
             }
         };
         check_resident(vm, m, WHAT)?;
-        let kind = read_scalar_byte(space, m, "Type", WHAT)?;
-        let val = read_scalar_float_finite(space, m, "Value", WHAT)?;
+        let kind = read_scalar_byte(vm, m, "Type", WHAT)?;
+        let val = read_scalar_float_finite(vm, m, "Value", WHAT)?;
         match kind {
             0 => {
                 if val > 0.0 {
@@ -719,7 +746,7 @@ pub fn pellet_damage(
 ) -> Result<f64, VmError> {
     const WHAT: &str = "combat shot";
     check_resident(vm, weapon, WHAT)?;
-    let full = read_scalar_float_finite(&vm.space, weapon, "InstantHitDamage", WHAT)?;
+    let full = read_scalar_float_finite(vm, weapon, "InstantHitDamage", WHAT)?;
     if fire_type == 3 || projectiles <= 1 || shooter.is_none() {
         return Ok(full);
     }
@@ -738,11 +765,10 @@ pub fn pellet_damage(
 pub fn damage_type_for_firing_mode(vm: &Vm, weapon: ObjRef, mode: Option<ObjRef>) -> Result<Option<ObjRef>, VmError> {
     const WHAT: &str = "WillowWeapon.GetDamageTypeDefinitionForFiringMode";
     check_resident(vm, weapon, WHAT)?;
-    let space = &vm.space;
-    let defs = read_object_array(space, weapon, "InstantHitDamageTypeDefinitions", WHAT)?;
+    let defs = read_object_array(vm, weapon, "InstantHitDamageTypeDefinitions", WHAT)?;
     if let Some(mode) = mode {
         check_resident(vm, mode, WHAT)?;
-        if let Some(dt) = read_scalar_object(space, mode, "DamageTypeDefinition", WHAT)? {
+        if let Some(dt) = read_scalar_object(vm, mode, "DamageTypeDefinition", WHAT)? {
             return Ok(Some(dt));
         }
     }
@@ -767,13 +793,14 @@ fn preflight_consume_ammo(vm: &Vm, weapon: ObjRef) -> Result<Option<(FuncId, i32
     let cost_p = scalar_prop(space, class, "ShotCost", WHAT, "an int", |k| {
         matches!(k, PropKind::Int | PropKind::IntAttribute)
     })?;
+    check_not_skipped(vm, weapon, cost_p, "ShotCost", WHAT)?;
     let shot_cost = match space.read(weapon, PropAddr::scalar(cost_p))? {
         Value::Int(i) => *i,
         other => return Err(error(format!("{WHAT}: ShotCost holds {}, not an int", other.kind_name()))),
     };
-    if let Some(mgr) = read_scalar_object(space, weapon, "InvManager", WHAT)? {
+    if let Some(mgr) = read_scalar_object(vm, weapon, "InvManager", WHAT)? {
         check_resident(vm, mgr, WHAT)?;
-        if read_scalar_bool(space, mgr, "bInfiniteAmmo", WHAT)? {
+        if read_scalar_bool(vm, mgr, "bInfiniteAmmo", WHAT)? {
             return Ok(None);
         }
     }
@@ -829,7 +856,7 @@ pub fn plan_shot(
     }
     const WHAT: &str = "combat shot";
     check_resident(vm, weapon, WHAT)?;
-    let fire_mode = read_scalar_byte(&vm.space, weapon, "CurrentFireMode", WHAT)?;
+    let fire_mode = read_scalar_byte(vm, weapon, "CurrentFireMode", WHAT)?;
     if fire_mode != 0 {
         return Err(not_read(format!(
             "a shot in fire mode {fire_mode} (the weapon's setup script fills fire mode 0 only)"
@@ -840,7 +867,7 @@ pub fn plan_shot(
         return Ok(None);
     };
     check_resident(vm, mode, WHAT)?;
-    let fire_type_byte = read_scalar_byte(&vm.space, mode, "FireType", WHAT)?;
+    let fire_type_byte = read_scalar_byte(vm, mode, "FireType", WHAT)?;
     let fire_type = usize::from(fire_type_byte);
     if fire_type >= FIRE_TYPES.len() {
         return Err(error(format!(
@@ -854,16 +881,16 @@ pub fn plan_shot(
         )
         .into());
     }
-    let projectiles = read_scalar_int(&vm.space, weapon, "ProjectilesPerShot", WHAT)?;
-    let suppress = read_scalar_bool(&vm.space, mode, "bSuppressImpactEffects", WHAT)?;
+    let projectiles = read_scalar_int(vm, weapon, "ProjectilesPerShot", WHAT)?;
+    let suppress = read_scalar_bool(vm, mode, "bSuppressImpactEffects", WHAT)?;
     let damage_type = damage_type_for_firing_mode(vm, weapon, Some(mode))?;
     // Validate ImpactResponses and OnAnyImpact schemas (non-empty arrays are handled by process_instant_hit_bullet).
-    let _ = read_impact_responses(&vm.space, mode, WHAT)?;
-    let _ = read_object_array(&vm.space, mode, "OnAnyImpact", WHAT)?;
+    let _ = read_impact_responses(vm, mode, WHAT)?;
+    let _ = read_object_array(vm, mode, "OnAnyImpact", WHAT)?;
     let impact = if suppress {
         None
     } else {
-        read_object_array(&vm.space, weapon, "InstantHitImpactDefinitions", WHAT)?
+        read_object_array(vm, weapon, "InstantHitImpactDefinitions", WHAT)?
             .first()
             .and_then(object_of)
     };
@@ -872,6 +899,7 @@ pub fn plan_shot(
         let p = scalar_prop(&vm.space, class, "InstantHitDamageTypes", WHAT, "an array of classes", |k| {
             matches!(k, PropKind::Array(inner) if matches!(**inner, PropKind::Class { .. }))
         })?;
+        check_not_skipped(vm, weapon, p, "InstantHitDamageTypes", WHAT)?;
         match vm.space.read(weapon, PropAddr::scalar(p))? {
             Value::Array(items) => match items.first() {
                 Some(Value::Class(Some(c))) => *c,
@@ -941,11 +969,13 @@ struct ParsedImpactResponse {
     behaviors: Vec<Value>,
 }
 
-fn read_impact_responses(space: &ObjectSpace, mode: ObjRef, what: &str) -> Result<Vec<ParsedImpactResponse>, VmError> {
+fn read_impact_responses(vm: &Vm, mode: ObjRef, what: &str) -> Result<Vec<ParsedImpactResponse>, VmError> {
+    let space = &vm.space;
     let class = space.heap.get(mode)?.class;
     let p = scalar_prop(space, class, "ImpactResponses", what, "an array of structs", |k| {
         matches!(k, PropKind::Array(inner) if matches!(**inner, PropKind::Struct(_)))
     })?;
+    check_not_skipped(vm, mode, p, "ImpactResponses", what)?;
     let items = match space.read(mode, PropAddr::scalar(p))? {
         Value::Array(items) => items.clone(),
         other => return Err(error(format!("{what}: ImpactResponses holds {}, not an array", other.kind_name()))),
@@ -1077,7 +1107,7 @@ pub fn damage_surface_type_from_impact(
 pub fn impact_response_index(vm: &Vm, mode: ObjRef, surface_type: u8) -> Result<Option<usize>, VmError> {
     const WHAT: &str = "FiringModeDefinition.GetImpactResponseIndex";
     check_resident(vm, mode, WHAT)?;
-    let responses = read_impact_responses(&vm.space, mode, WHAT)?;
+    let responses = read_impact_responses(vm, mode, WHAT)?;
     Ok(responses.iter().position(|r| r.damage_surface_type == surface_type))
 }
 
@@ -1255,8 +1285,8 @@ fn preflight_impact_behaviors(
     const WHAT: &str = "FiringModeDefinition.RunBehaviorsForImpact";
     check_resident(vm, mode, WHAT)?;
     let space = &vm.space;
-    let on_any = read_object_array(space, mode, "OnAnyImpact", WHAT)?;
-    let responses = read_impact_responses(space, mode, WHAT)?;
+    let on_any = read_object_array(vm, mode, "OnAnyImpact", WHAT)?;
+    let responses = read_impact_responses(vm, mode, WHAT)?;
     let resp_behaviors = match response_index {
         Some(idx) => {
             let entry = responses
@@ -1336,7 +1366,7 @@ fn preflight_impact_behaviors(
     // Read mode.ExplosionOverrideDefinition if declared (cooked WillowGame.FiringModeDefinition.ExplosionOverrideDefinition).
     let mode_cls = space.heap.get(mode)?.class;
     let override_def = if space.prop(mode_cls, "ExplosionOverrideDefinition").is_some() {
-        read_scalar_object(space, mode, "ExplosionOverrideDefinition", WHAT)?
+        read_scalar_object(vm, mode, "ExplosionOverrideDefinition", WHAT)?
     } else {
         None
     };
@@ -1353,12 +1383,12 @@ fn preflight_impact_behaviors(
             };
             check_resident(vm, b, WHAT)?;
             if is_behavior_explode(space, b)? && override_def.is_some() {
-                // Cooked WillowGame.Behavior_Explode declares no ExplosionOverrideDefinition UProperty (only
+                // Cooked WillowGame.Behavior_Explode declares no ExplosionOverrideDefinition property (only
                 // Definition / OverrideActor / OverrideName / OverrideContext); do not invent a field or clobber
                 // Behavior_Explode.Definition when an override is present.
                 return Err(NotYet::not_read(
                     format!(
-                        "{WHAT}: Behavior_Explode explosion override target field is not a cooked UProperty in WillowGame.upk"
+                        "{WHAT}: Behavior_Explode explosion override target field is not a cooked property in WillowGame.upk"
                     ),
                     RECORD_GUN_SHOTS,
                 )
@@ -1561,7 +1591,7 @@ pub fn process_instant_hit_bullet(
     };
     const WHAT: &str = "ProcessInstantHitBullet";
     check_resident(vm, mode, WHAT)?;
-    let responses = read_impact_responses(&vm.space, mode, WHAT)?;
+    let responses = read_impact_responses(vm, mode, WHAT)?;
     let before = Counters::read(vm);
     let surface = damage_surface_type_from_impact(vm, impact.hit_actor, impact.hit_info.as_ref())
         .map_err(|e| after_counted_writes(vm, before, e))?;

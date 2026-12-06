@@ -739,7 +739,7 @@ fn impact_responses_surface_lookup_disable_regular_damage_and_run_behaviors_with
     );
 
     // (c2) Non-None FiringModeDefinition.ExplosionOverrideDefinition on a batch containing WillowGame.Behavior_Explode
-    // refuses write-free in preflight with NotRead (cooked Behavior_Explode has no ExplosionOverrideDefinition UProperty).
+    // refuses write-free in preflight with NotRead (cooked Behavior_Explode has no ExplosionOverrideDefinition property).
     x.set(mode, "ExplosionOverrideDefinition", Value::Object(Some(explosion_override)));
     let before = x.counters();
     let mut td_ran_ov = false;
@@ -1054,4 +1054,108 @@ fn is_player_pawn_checks_ancestry_before_residency_and_preflights_run_behaviors_
     assert!(matches!(err, VmError::Heap(_) | VmError::Script { .. }), "expected RunBehaviors check_call refusal, got {err:?}");
     assert!(!td_ran, "RunBehaviors check_call must refuse BEFORE TakeDamage runs");
     assert_eq!(x.counters(), before, "zero writes before RunBehaviors check_call refusal");
+}
+
+#[test]
+fn off_skipped_shot_and_pool_properties_refuse_write_free_with_not_read() {
+    use ow_defs::identity::IdentityPolicy;
+    use ow_package::testkit::Export;
+    use ow_package::testkit::reflect::Declarations;
+
+    let dir = std::env::temp_dir().join(format!("ow-combat-shot-pool-skipped-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let pkg = {
+        let mut d = Declarations::new(&["Object", "Int", "Float", "Bool", "Byte", "Array"]);
+        let object = d.cls("Object", 0);
+        let weapon = d.cls("WillowWeapon", object);
+        d.prop("Int", weapon, "ProjectilesPerShot", 0);
+        d.prop("Float", weapon, "InstantHitDamage", 0);
+        d.prop("Float", weapon, "InstantHitDamageBaseValue", 0);
+        d.array_of(weapon, "InstantHitDamageModifierStack", "Object", object);
+        d.array_of(weapon, "InstantHitDamageTypeDefinitions", "Object", object);
+        let mode = d.cls("FiringModeDefinition", object);
+        d.prop("Object", mode, "DamageTypeDefinition", object);
+        let pawn = d.cls("WillowAIPawn", object);
+        d.prop("Byte", pawn, "Role", 0);
+        d.prop("Object", pawn, "PerchProjectile", object);
+        d.prop("Bool", pawn, "bPerchAttached", 0);
+
+        // Weapon CDO with skipped-decode InstantHitDamage (BoolProperty vs FloatProperty) + inherited child + clean override.
+        let mut bad_w = 0i32.to_le_bytes().to_vec();
+        bad_w.extend_from_slice(&d.p.bool_tag("InstantHitDamage", true));
+        bad_w.extend_from_slice(&d.none);
+        let bad_w_id = d.p.add_export(weapon, "Default__WillowWeapon", bad_w);
+
+        let mut inh_w = 0i32.to_le_bytes().to_vec();
+        inh_w.extend_from_slice(&d.none);
+        let mut inh_w_exp = Export::new(weapon, "Weapon_Inherited", inh_w);
+        inh_w_exp.archetype = bad_w_id;
+        d.p.add_export_with(inh_w_exp);
+
+        let mut clean_w = 0i32.to_le_bytes().to_vec();
+        clean_w.extend_from_slice(&d.p.tag("InstantHitDamage", "FloatProperty", &25.0f32.to_le_bytes()));
+        clean_w.extend_from_slice(&d.none);
+        let mut clean_w_exp = Export::new(weapon, "Weapon_Clean", clean_w);
+        clean_w_exp.archetype = bad_w_id;
+        d.p.add_export_with(clean_w_exp);
+
+        // WillowAIPawn CDO with skipped-decode Role (IntProperty vs ByteProperty) + inherited child.
+        let mut bad_p = 0i32.to_le_bytes().to_vec();
+        bad_p.extend_from_slice(&d.p.tag("Role", "IntProperty", &3i32.to_le_bytes()));
+        bad_p.extend_from_slice(&d.none);
+        let bad_p_id = d.p.add_export(pawn, "Default__WillowAIPawn", bad_p);
+
+        let mut inh_p = 0i32.to_le_bytes().to_vec();
+        inh_p.extend_from_slice(&d.none);
+        let mut inh_p_exp = Export::new(pawn, "Pawn_Inherited", inh_p);
+        inh_p_exp.archetype = bad_p_id;
+        d.p.add_export_with(inh_p_exp);
+
+        d.p.build()
+    };
+    let defs = DefStore::from_synthetic(
+        &dir,
+        &[("WillowGame.upk", pkg.as_slice())],
+        IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+    )
+    .unwrap();
+    let mut vm = Vm::new(
+        ObjectSpace::new(),
+        defs,
+        Rc::new(AttributeSystem::new_empty()),
+        ParityMode::Off,
+    );
+    let w_cdo = vm
+        .defs
+        .find(&mut vm.space, &ow_core::ObjectPath::parse("WillowGame.Default__WillowWeapon").unwrap())
+        .unwrap()
+        .unwrap();
+    let w_inh = vm
+        .defs
+        .find(&mut vm.space, &ow_core::ObjectPath::parse("WillowGame.Weapon_Inherited").unwrap())
+        .unwrap()
+        .unwrap();
+    let w_clean = vm
+        .defs
+        .find(&mut vm.space, &ow_core::ObjectPath::parse("WillowGame.Weapon_Clean").unwrap())
+        .unwrap()
+        .unwrap();
+    let p_inh = vm
+        .defs
+        .find(&mut vm.space, &ow_core::ObjectPath::parse("WillowGame.Pawn_Inherited").unwrap())
+        .unwrap()
+        .unwrap();
+
+    let err_cdo = pellet_damage(&vm, w_cdo, 0, 1, None).unwrap_err();
+    assert!(matches!(&err_cdo, VmError::NotYet(n) if n.missing == Missing::NotRead), "{err_cdo:?}");
+    let err_inh = pellet_damage(&vm, w_inh, 0, 1, None).unwrap_err();
+    assert!(matches!(&err_inh, VmError::NotYet(n) if n.missing == Missing::NotRead), "{err_inh:?}");
+    assert_eq!(pellet_damage(&vm, w_clean, 0, 1, None).unwrap(), 25.0);
+
+    let err_perch = crate::hit::pools::drop_combat_perch(&mut vm, p_inh).unwrap_err();
+    assert!(matches!(&err_perch, VmError::NotYet(n) if n.missing == Missing::NotRead), "{err_perch:?}");
+
+    drop(vm);
+    let _ = std::fs::remove_dir_all(&dir);
 }
