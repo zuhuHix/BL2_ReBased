@@ -21,7 +21,7 @@ use ow_object::ids::ObjRef;
 use ow_object::value::Value;
 
 use crate::api::{AttrError, EvalCx, Storage, ValueResolver};
-use crate::eval::{evaluate_init, field, flag, init_data, parity, required};
+use crate::eval::{evaluate_init, field, flag, init_data, parity, preflight_value_on, required, resident_field_strict};
 use crate::registry::AttributeSystem;
 
 pub(crate) const RECORD: &str = "NATIVE_ATTR_RESOLVERS.md (ConstraintAttributeValueResolver)";
@@ -74,6 +74,30 @@ fn read(
 }
 
 impl ValueResolver for Constraint {
+    fn preflight_read_on(
+        &self,
+        sys: &AttributeSystem,
+        resolver: ObjRef,
+        context: ObjRef,
+        cx: &mut EvalCx<'_>,
+    ) -> Result<(), AttrError> {
+        let range = resident_field_strict(cx, resolver, "Constraints")?;
+        for (on, name) in [
+            ("bEnableMinValueRestriction", "MinValue"),
+            ("bEnableMaxValueRestriction", "MaxValue"),
+        ] {
+            let enabled = {
+                let space = cx.world.parts().space;
+                flag(on, field(space, &range, on)?)?
+            };
+            if enabled {
+                let term = field(cx.world.parts().space, &range, name)?.clone();
+                preflight_value_on(sys, &term, context, cx)?;
+            }
+        }
+        Ok(())
+    }
+
     fn value(
         &self,
         sys: &AttributeSystem,

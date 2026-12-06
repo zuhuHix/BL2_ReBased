@@ -6,6 +6,11 @@ the clean room. This lane read the native in `Borderlands2.exe` locally. Ghidra 
 stays under ignored `local/analysis/touch_pickup_trace/`. No bl-sdk session was granted, so **every rule here is
 UNVERIFIED in the running game.** Section 7 gives the live check that would confirm it.
 
+> **Read since (2026-12-05, decision `2026-12-05-109`):** [NATIVE_WORLD_LEVEL_CONTROL_AND_SPAWN_GAPS.md](NATIVE_WORLD_LEVEL_CONTROL_AND_SPAWN_GAPS.md)
+> section 2 reads zero-length segment handling (`touch_trace.rs:60`) and the level `Model` solid-space BSP line check
+> (`touch_trace.rs:65` -> `LayerAbsent` / `NotPorted`; settles section 2's one-sidedness open item; `UNVERIFIED` in the
+> running game).
+
 **Why now.** Slice links 6 and 7 pass `make`. They then stop in `touch` at `Actor.GetBoundingCylinder`, which #595
 ports and refuses on the live pickup ("the colliding components' bounds"). A throwaway probe used a local stand-in for
 that refusal: main b0d9ca08 plus #595, #609 and #617, never pushed. With it, both links stop next at this native, still

@@ -1901,6 +1901,52 @@ pub(crate) fn running_code_of(vm: &mut Vm, o: ObjRef) -> Result<bool, VmError> {
     with(vm, |m| m.running.last().is_some_and(|r| r.object == o))
 }
 
+/// `GotoLabel` executed from inside a regular (non-state) function on receiver `o`
+/// (`NATIVE_VM_INTERP_EVAL_GAPS.md` §2.2, UNVERIFIED): acts exclusively on `o`'s active `StateFrame`
+/// (repositioning on match, clearing code cursor on miss, clearing any pending latent action) without
+/// altering the calling function's cursor. A receiver without an active `StateFrame` is a no-op (logs
+/// `"GotoLabel (<label>): Label not found"`).
+pub(crate) fn goto_label_in_function(vm: &mut Vm, o: ObjRef, label: &Value) -> Result<(), VmError> {
+    let label = match label {
+        Value::Name(n) => *n,
+        Value::Str(s) => {
+            let s = s.clone();
+            vm.space.names.intern(&s)
+        }
+        Value::None => NameId::NONE,
+        _ => return Err(internal("a GotoLabel whose label is not a name")),
+    };
+    let text = vm.space.names.text(label).into_owned();
+    let Some(machine) = vm.service::<StateMachine>() else {
+        vm.log.push(format!("GotoLabel ({text}): Label not found"));
+        return Ok(());
+    };
+    let node = {
+        let m = machine
+            .try_borrow()
+            .map_err(|_| VmError::ServiceBorrowed("ow_vm::states::StateMachine"))?;
+        m.frames.get(&o).map(|fr| fr.node)
+    };
+    let Some(node) = node else {
+        vm.log.push(format!("GotoLabel ({text}): Label not found"));
+        return Ok(());
+    };
+    let found = if label == NameId::NONE || text.is_empty() || text.eq_ignore_ascii_case("none") {
+        None
+    } else {
+        find_label(vm, node, label)?
+    };
+    if found.is_none() {
+        vm.log.push(format!("GotoLabel ({text}): Label not found"));
+    }
+    frame(vm, o, |fr| {
+        fr.latent = None;
+        fr.code = found;
+        fr.moved = true;
+    })?;
+    Ok(())
+}
+
 /// `o`'s pending latent action (none without a state frame).
 pub fn latent_of(vm: &mut Vm, o: ObjRef) -> Result<Option<LatentAction>, VmError> {
     with(vm, |m| m.frames.get(&o).and_then(|fr| fr.latent))
@@ -4016,5 +4062,32 @@ mod tests {
         assert_eq!(vm.space.heap.committed_writes(), w0);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn goto_label_in_function_moves_or_clears_active_state_frame() {
+        let mut r = start(ParityMode::Off);
+        let m = r.mach();
+        r.goto(m, &["A"]);
+        r.step(m);
+        // State A ran "1" and entered Sleep (latent action active).
+        assert_eq!(r.trace(m), "bA;1");
+        assert!(latent_of(&mut r.vm, m).unwrap().is_some());
+        // Match: clears pending latent and repositions StateFrame cursor to label "Next".
+        let next = r.name("Next");
+        goto_label_in_function(&mut r.vm, m, &next).unwrap();
+        assert!(latent_of(&mut r.vm, m).unwrap().is_none(), "pending latent cleared");
+        r.step(m);
+        assert_eq!(r.trace(m), "bA;13", "state stepped from label Next");
+        // Miss: clears StateFrame cursor and logs warning; next step executes nothing.
+        let missing = r.name("Missing");
+        goto_label_in_function(&mut r.vm, m, &missing).unwrap();
+        assert!(
+            r.vm.log.iter().any(|l| l == "GotoLabel (Missing): Label not found"),
+            "{:?}",
+            r.vm.log
+        );
+        r.step(m);
+        assert_eq!(r.trace(m), "bA;13", "state cursor cleared on miss");
     }
 }

@@ -1776,10 +1776,29 @@ fn casts() {
         Value::string("1,2,3")
     );
     assert_eq!(r.vm.log, ["UNIMPLEMENTED primitive cast 0x4d"]);
-    // A hexadecimal float is not parsed here.
+    // Off (MSVCR100.DLL::_wtof, NATIVE_GAMEPLAY_BALANCE_SKILLS_AND_VM_GAPS.md §6.1): hex floats and inf/nan -> 0.0.
     let o = r.object("Core.Foo");
-    let n = not_yet(r.call("Core.Foo.StrToFloat", Some(o), vec![Value::string("0x1p3")]));
-    assert_eq!(n.missing, Missing::NotRead);
+    for s in ["0x1p3", "-0x1.8p3", "  0X10p0", "inf", "infinity", "nan"] {
+        assert_eq!(
+            r.call("Core.Foo.StrToFloat", Some(o), vec![Value::string(s)])
+                .unwrap()
+                .ret,
+            Value::Float(0.0),
+            "Off _wtof must return 0.0 for {s:?}"
+        );
+    }
+    // Reference keeps the C++ UCRT strtod path (hex float -> NotPorted per #991 §6.1, inf -> INFINITY).
+    let mut r_ref = start(ParityMode::Reference);
+    let o_ref = r_ref.object("Core.Foo");
+    let n = not_yet(r_ref.call("Core.Foo.StrToFloat", Some(o_ref), vec![Value::string("0x1p3")]));
+    assert_eq!(n.missing, Missing::NotPorted);
+    assert_eq!(
+        r_ref
+            .call("Core.Foo.StrToFloat", Some(o_ref), vec![Value::string("inf")])
+            .unwrap()
+            .ret,
+        Value::Float(f32::INFINITY)
+    );
 }
 
 #[test]
@@ -2384,8 +2403,9 @@ fn the_worst_case_nesting_fits_the_vm_stack() {
 
 #[test]
 fn goto_label_steps_over_and_a_state_variable_reads_as_an_instance_variable() {
-    // A GotoLabel in a function: stepped over under Reference (the C++); NotYet otherwise (W5-STATES, decision
-    // 2026-11-15-27: where the game resumes is not read, and no installed function has one).
+    // A GotoLabel in a non-state function: Reference steps over (C++); Off evaluates the label, updates the
+    // receiver's StateFrame if active (no-op + log when no StateFrame), and continues at pc + 1
+    // (NATIVE_VM_INTERP_EVAL_GAPS.md §2, UNVERIFIED).
     let mut reference = start(ParityMode::Reference);
     assert_eq!(
         reference.on("Core.Foo", "Core.Foo.StepsOverGotoLabel", vec![]),
@@ -2394,8 +2414,15 @@ fn goto_label_steps_over_and_a_state_variable_reads_as_an_instance_variable() {
     let mut r = start(ParityMode::Off);
     let o = r.object("Core.Foo");
     assert_eq!(
-        not_yet(r.call("Core.Foo.StepsOverGotoLabel", Some(o), vec![])).missing,
-        Missing::NotRead
+        r.call("Core.Foo.StepsOverGotoLabel", Some(o), vec![])
+            .unwrap()
+            .ret,
+        Value::Int(1)
+    );
+    assert!(
+        r.vm.log.iter().any(|l| l.contains("GotoLabel") && l.contains("Label not found")),
+        "{:?}",
+        r.vm.log
     );
     let o = r.object("Core.Foo");
     let foo = r.vm.find_class("Core.Foo").unwrap();
@@ -2442,7 +2469,7 @@ fn heap_typing_of_classes_and_stand_in_objects() {
         Some(o),
         vec![Value::Object(Some(stand_in))],
     ));
-    assert_eq!(n.missing, Missing::NotRead);
+    assert_eq!(n.missing, Missing::NotPorted);
 }
 
 #[test]

@@ -57,8 +57,16 @@ fn iterate(w: &mut World, f: FuncId, this: ObjRef, base: Value, readied: Option<
     let mut call = NativeCall::new(&mut w.vm, f, Some(this), args);
     let out = it(&mut call)?;
     assert_eq!(out.out_param, 1, "the out argument is Inv");
-    Ok(out
-        .items
+    let raw = if let Some(step) = out.step {
+        let mut collected = Vec::new();
+        while let Some(v) = step(&w.vm)? {
+            collected.push(v);
+        }
+        collected
+    } else {
+        out.items
+    };
+    Ok(raw
         .into_iter()
         .map(|v| match v {
             Value::Object(Some(o)) => o,
@@ -455,9 +463,10 @@ fn a_body_that_unlinks_the_current_entry_still_visits_the_rest() {
     assert!(abc.iter().all(|&o| x.get(o, "Inventory") == Value::Object(None)), "every link cut by the body");
 }
 
-/// Test 9a, **the port's model** (the snapshot, UNVERIFIED): with chain A, B, C, the body on A sets A's `Inventory`
-/// to C. B is still visited, because the list was taken when the loop started (in the game B would not be). It is
-/// skipped only when B has been destroyed, since `IteratorNext` skips destroyed objects.
+/// Test 9a (updated per `NATIVE_INVENTORY_EQUIP_AND_ANIM_TREE.md` §2.2): with chain A, B, C, `InventoryActors`
+/// captures the next cursor (`B`) before running the body on `A` (which sets `A.Inventory = C`), so `B` is still
+/// visited. Per spec §2.2, `InventoryActors` ignores pending-kill status (`Heap::destroy`), so `B` is yielded even
+/// when marked destroyed.
 #[test]
 fn a_body_that_unlinks_a_later_entry_still_visits_it_in_the_port() {
     for destroyed in [false, true] {
@@ -471,7 +480,7 @@ fn a_body_that_unlinks_a_later_entry_still_visits_it_in_the_port() {
         }
         x.call("Walk").unwrap();
         assert_eq!(x.get(a, "Inventory"), Value::Object(Some(c)), "A now links to C");
-        assert_eq!(x.visited(&[a, b, c]), [true, !destroyed, true], "destroyed {destroyed}");
+        assert_eq!(x.visited(&[a, b, c]), [true, true, true], "destroyed {destroyed}");
     }
 }
 
@@ -489,6 +498,64 @@ fn a_weapon_chain_that_does_not_deny_lets_the_query_go_on() {
     let denier = x.obj("ToyDenier", "Denier");
     x.chain(&[gun, denier]);
     assert_eq!(x.call("Query").unwrap(), Value::Bool(false));
+}
+
+/// Regression (Sol r1, spec section 2.3): `InventoryActors` steps lazily one entry at a time.
+/// - A resident match followed by an unloaded entry succeeds when the loop body returns early (`Query` with
+///   `ToyDenier` first), without dereferencing the unloaded entry.
+/// - Continuing past that first match (`Walk`) hits the unloaded entry on `IteratorNext` and marks the `NotYet` with
+///   `after_partial_writes`.
+/// - An unloaded first entry fails before any yield, without `after_partial_writes`.
+#[test]
+fn inventory_actors_steps_lazily_past_early_break_and_marks_post_yield_refusals() {
+    let mut x = fixture();
+    let denier = x.obj("ToyDenier", "Denier");
+    let unloaded = x.obj("ToyWeapon", "Unloaded");
+    x.vm.space.heap.get_mut(unloaded).unwrap().slots.clear();
+    x.chain(&[denier, unloaded]);
+
+    // Early return on `denier` never touches `unloaded`.
+    assert_eq!(x.call("Query").unwrap(), Value::Bool(false));
+
+    // Continuing past `denier` in `Walk` runs body on `denier`, then hits `unloaded` post-yield.
+    match x.call("Walk") {
+        Err(VmError::NotYet(n)) => {
+            assert_eq!(n.missing, Missing::NotRead);
+            assert!(ow_core::notyet::is_partial_writes(&n.what), "post-yield refusal must carry partial-writes mark: {}", n.what);
+            assert!(n.what.contains(NOT_LOADED), "{}", n.what);
+        }
+        other => panic!("expected post-yield NotYet, got {other:?}"),
+    }
+    assert_eq!(x.get(denier, "bReadied"), Value::Bool(true), "body ran on first match before post-yield refusal");
+
+    // Unloaded head fails before any yield -> write-free (no partial-writes mark).
+    let mut x = fixture();
+    let unloaded = x.obj("ToyWeapon", "Unloaded");
+    x.vm.space.heap.get_mut(unloaded).unwrap().slots.clear();
+    x.chain(&[unloaded]);
+    match x.call("Query") {
+        Err(VmError::NotYet(n)) => {
+            assert_eq!(n.missing, Missing::NotRead);
+            assert!(!ow_core::notyet::is_partial_writes(&n.what), "pre-yield refusal must not carry partial-writes mark: {}", n.what);
+            assert_eq!(n.what, NOT_LOADED);
+        }
+        other => panic!("expected pre-yield NotYet, got {other:?}"),
+    }
+}
+
+/// Regression (Sol r2, spec §2.2): `InventoryActors` ignores pending-kill status (`Heap::destroy`) and yields
+/// both first and subsequent pending-kill entries.
+#[test]
+fn sol_r2_inventory_actors_yields_pending_kill_items() {
+    let mut x = fixture();
+    let first = x.obj("ToyWeapon", "PendingFirst");
+    let second = x.obj("ToyWeapon", "PendingSecond");
+    x.chain(&[first, second]);
+    x.vm.space.heap.destroy(first).unwrap();
+    x.vm.space.heap.destroy(second).unwrap();
+
+    assert_eq!(x.call("Walk").unwrap(), Value::Object(None));
+    assert_eq!(x.visited(&[first, second]), [true, true]);
 }
 
 /// Lane IMPL-COMBAT-INVENTORY-ITERATORS: repeat `register_iterators` reuses our own binding without error, while an

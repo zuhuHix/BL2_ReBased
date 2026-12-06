@@ -156,7 +156,12 @@ layout fit, UNVERIFIED (fitted) (extends [NATIVE_LOOT_SPAWN.md](NATIVE_LOOT_SPAW
       read `Controller` on the pawn (declared scalar object, `array_dim == 1`, else `VmError::Script`); if non-None,
       require it to be resident (else `NotRead`); if `is_a(Controller, WillowPlayerController)`, return `NotRead`
       ("WillowPlayerPawn.GetGameStage: UVHM Overpower level-cap check"), because the DLC level-cap globals and
-      `WillowPlayerPawn.GetExpLevel` native body were not read in this pass.
+      `WillowPlayerPawn.GetExpLevel` native body were not read in this pass. *(Read since, 2026-12-05, decision
+      `2026-12-05-115`: [NATIVE_LOOT_MAYA9_EQUIP_LOCALIZE_AND_BMU_GAPS.md](NATIVE_LOOT_MAYA9_EQUIP_LOCALIZE_AND_BMU_GAPS.md)
+      section 2 confirms `GetMaximumPossiblePlayerLevelCap()` is the static constant sum `80` (`50 + 11 + 11 + 8`, zero
+      writers, no DLC ownership check), `WillowPlayerPawn.GetExpLevel()` reads `WillowPlayerReplicationInfo.ExpLevel`
+      with `DrivenVehicle` fallback or `0`, matching `== 80` returns `exp_level + GRI.OverpowerLevelModifier` unclamped,
+      and the residency check at `loot_gamestage.rs:62` is a load-free `ow-defs` residency guard -> `LayerAbsent`.)*
     - Otherwise (all playthrough 0 and 1 runs, missing world/GRI, or non-player controller): read `GameStage`
       (declared scalar `IntProperty`, `array_dim == 1`, else `VmError::Script`) and return it.
   - Else (plain `WillowPawn` or other non-AI, non-player subclass): read `GameStage` (declared scalar `IntProperty`,
