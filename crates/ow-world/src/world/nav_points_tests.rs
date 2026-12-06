@@ -612,3 +612,83 @@ fn skipped_list_fields_and_ancestry_before_residency_with_class_stub() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Edge-case hardening: partially-slotted (short, non-empty) `NavigationPoint` nodes, undefined `Engine.NavigationPoint`
+/// / `Engine.WorldInfo` class stubs, and non-resident objects with a foreign `NameId` each refuse cleanly with
+/// `NotPorted` (zero writes, no panic, cursor unchanged).
+#[test]
+fn short_slots_undefined_base_stubs_and_foreign_name_id_refuse_not_ported_without_panic() {
+    // 1. Partially-slotted (0 < slots.len() < slot_count) PlayerStart node -> NotPorted, cursor unchanged.
+    {
+        let mut x = fixture();
+        let a = x.point("PlayerStart", "StartA");
+        let short_ps = x.point("PlayerStart", "ShortPS");
+        let sentinel = x.unplaced("Teleporter", "Sentinel");
+        let wi = x.wi;
+        let full_len = x.vm.space.heap.get(short_ps).unwrap().slots.len();
+        assert!(full_len > 1, "PlayerStart has > 1 slot (bDeleteMe, bPendingDelete, nextNavigationPoint)");
+        x.link(&[a, short_ps]);
+        x.vm.space.heap.get_mut(short_ps).unwrap().slots.truncate(full_len - 1);
+        x.set(wi, "Cursor", Value::Object(Some(sentinel)));
+        x.set(wi, "WalkClass", Value::Class(None));
+        let f = x.vm.find_function("Engine.WorldInfo.Walk").unwrap();
+        let writes_before = x.vm.space.heap.committed_writes();
+        let err = x.vm.call(f, Some(wi), vec![]).unwrap_err();
+        assert!(
+            matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotPorted && n.what.contains("is not resident")),
+            "expected NotPorted for short PlayerStart, got {err:?}"
+        );
+        assert!(x.seen.borrow().is_empty(), "body never ran");
+        assert_eq!(x.get(wi, "Cursor"), Value::Object(Some(sentinel)), "cursor unchanged");
+        assert_eq!(x.vm.space.heap.committed_writes(), writes_before, "zero writes during Walk()");
+
+        // Foreign/out-of-range NameId on the non-resident node must NOT panic in require_resident.
+        let mut other_names = ow_object::names::NameTable::new();
+        let mut foreign = ow_object::ids::NameId::NONE;
+        for i in 0..=x.vm.space.names.len() + 16 {
+            foreign = other_names.intern(&format!("ForeignNav{i}Name"));
+        }
+        assert!(x.vm.space.names.get(foreign).is_none());
+        x.vm.space.heap.get_mut(short_ps).unwrap().name = foreign;
+        expect_not_ported(x.walk(None), "is not resident");
+    }
+
+    // 2. Undefined `Engine.NavigationPoint` class stub (not defined) -> NotPorted (not Script "declares no ...").
+    {
+        let mut space = ObjectSpace::new();
+        let obj = space.classes.define("Core.Object", None, vec![]).unwrap();
+        let nav_stub = space.classes.declare("Engine.NavigationPoint").unwrap();
+        let wi_cls = space
+            .classes
+            .define(
+                "Engine.WorldInfo",
+                Some(obj),
+                vec![PropertyDecl::new(space.names.intern("NavigationPointList"), PropKind::Object { class: obj })],
+            )
+            .unwrap();
+        let wi = space.alloc(wi_cls, "WI", None, Origin::Runtime).unwrap();
+        let stub_node = space.alloc(obj, "StubNav", None, Origin::Runtime).unwrap();
+        let p_list = space.prop(wi_cls, "NavigationPointList").unwrap();
+        space.write(wi, PropAddr::scalar(p_list), Value::Object(Some(stub_node))).unwrap();
+        space.heap.get_mut(stub_node).unwrap().class = nav_stub;
+        let err = super::navigation_points(&space, wi, &[]).unwrap_err();
+        assert!(
+            matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotPorted && n.what.contains("not loaded")),
+            "expected NotPorted for undefined Engine.NavigationPoint stub, got {err:?}"
+        );
+    }
+
+    // 3. Undefined `Engine.WorldInfo` class stub receiver -> NotPorted (not Script "declares no NavigationPointList").
+    {
+        let mut space = ObjectSpace::new();
+        let obj = space.classes.define("Core.Object", None, vec![]).unwrap();
+        let wi_stub = space.classes.declare("Engine.WorldInfo").unwrap();
+        let wi = space.alloc(obj, "StubWI", None, Origin::Runtime).unwrap();
+        space.heap.get_mut(wi).unwrap().class = wi_stub;
+        let err = super::navigation_points(&space, wi, &[]).unwrap_err();
+        assert!(
+            matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotPorted && n.what.contains("WorldInfo")),
+            "expected NotPorted for undefined Engine.WorldInfo stub, got {err:?}"
+        );
+    }
+}

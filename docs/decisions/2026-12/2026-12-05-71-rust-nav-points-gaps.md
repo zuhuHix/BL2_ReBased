@@ -33,10 +33,12 @@ keeping `ParityMode::Reference` unbound and `0 native_shadows()`:
 
 ### Verification
 
-- Synthetic fixtures only (`AGENTS.md` rule 9): updated `crates/ow-world/src/world/nav_points_tests.rs` (10 tests)
+- Synthetic fixtures only (`AGENTS.md` rule 9): updated `crates/ow-world/src/world/nav_points_tests.rs` (12 tests)
   covering `BaseClass == None`, `Actors` independence, `bDeleteMe`/`bPendingDelete`/destroyed entries, cycles,
-  dangling handles, non-`NavigationPoint` entries, non-scalar property declarations, unloaded `DefStore` handles and
-  slotless stand-ins (`NotPorted`, zero loads/writes), `0 native_shadows()`, and `ParityMode::Reference` unbound.
+  dangling handles, non-`NavigationPoint` entries, non-scalar property declarations, unloaded `DefStore` handles,
+  short/slotless stand-ins, undefined `Engine.NavigationPoint`/`Engine.WorldInfo` class stubs, foreign `NameId`
+  formatting safety (`NotPorted`, zero loads/writes), direct and inherited skipped-decode `NotRead` guards, `0
+  native_shadows()`, and `ParityMode::Reference` unbound.
 - Verified with `cargo build --workspace -j 8` (0 warnings in touched crates), `cargo test --workspace -j 8
   --no-fail-fast`, `python tests/crate_edges_test.py`, `python tools/decisions_index.py --check --baseline
   origin/main`, `python -I -S tools/leak_gate.py --range origin/main..HEAD`, and `git diff --check

@@ -134,14 +134,14 @@ fn is_navigation_point_class(space: &ObjectSpace, class: ClassId) -> Result<bool
                 "{UNIT}: a NavigationPointList entry's class ({c:?}) is not loaded (a load is a write)"
             )));
         };
-        if layout.path().as_str().eq_ignore_ascii_case(NAVIGATION_POINT) {
-            return Ok(true);
-        }
         if !layout.is_defined() {
             return Err(not_ported(format!(
                 "{UNIT}: a NavigationPointList entry's class ({}) is not loaded (a load is a write)",
                 layout.path().as_str()
             )));
+        }
+        if layout.path().as_str().eq_ignore_ascii_case(NAVIGATION_POINT) {
+            return Ok(true);
         }
         cur = layout.super_class();
     }
@@ -157,15 +157,19 @@ fn require_resident(
     role: &str,
 ) -> Result<(), VmError> {
     let obj = space.heap.get(o)?;
-    let short = space
+    let missing_or_short = space
         .classes
         .get_layout(obj.class)
-        .is_some_and(|l| obj.slots.len() < l.slot_count() as usize);
+        .map_or(true, |l| !l.is_defined() || obj.slots.len() < l.slot_count() as usize);
     let unloaded_or_failed = defs.is_some_and(|d| d.is_unloaded(space, o) || d.is_failed(space, o));
-    let slotless_resource = matches!(obj.origin, Origin::Resource { .. }) && obj.slots.is_empty();
-    if unloaded_or_failed || short || slotless_resource {
+    let resource_stand_in =
+        matches!(obj.origin, Origin::Resource { .. }) && !defs.is_some_and(|d| d.is_loaded(space, o));
+    if unloaded_or_failed || missing_or_short || resource_stand_in {
         let path = ow_attr::eval::class_path(space, o);
-        let name = space.names.text(obj.name);
+        let name = space
+            .names
+            .get(obj.name)
+            .map_or_else(|| format!("{:?}", obj.name), |s| s.into_owned());
         return Err(not_ported(format!(
             "{UNIT}: {role} ({path} {name}) is not resident (a load is a write)"
         )));
@@ -186,13 +190,6 @@ fn object_field(
     let p = space
         .prop(class, name)
         .ok_or_else(|| bad(format!("{} declares no {name}", ow_attr::eval::class_path(space, o))))?;
-    if defs.is_some_and(|d| d.is_skipped_or_inherited(space, o, p)) {
-        return Err(NotYet::not_read(
-            format!("{UNIT}: {}.{name} was skipped on decode (tainted default)", ow_attr::eval::class_path(space, o)),
-            GAPS_RECORD,
-        )
-        .into());
-    }
     let decl = space
         .classes
         .decl(p)
@@ -204,6 +201,13 @@ fn object_field(
             decl.kind,
             decl.array_dim
         )));
+    }
+    if defs.is_some_and(|d| d.is_skipped_or_inherited(space, o, p)) {
+        return Err(NotYet::not_read(
+            format!("{UNIT}: {}.{name} was skipped on decode (tainted default)", ow_attr::eval::class_path(space, o)),
+            GAPS_RECORD,
+        )
+        .into());
     }
     match space.read(o, PropAddr::scalar(p))? {
         Value::Object(v) => Ok(*v),
