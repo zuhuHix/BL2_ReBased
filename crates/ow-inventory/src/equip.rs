@@ -116,7 +116,16 @@ pub(crate) fn bad(what: &str, message: impl Into<String>) -> VmError {
 pub(crate) fn read(vm: &Vm, object: ObjRef, name: &str) -> Result<Option<Value>, VmError> {
     let class = vm.space.heap.get(object)?.class;
     match vm.space.prop(class, name) {
-        Some(p) => Ok(Some(vm.space.read(object, PropAddr::scalar(p))?.clone())),
+        Some(p) => {
+            if vm.parity == ow_core::ParityMode::Off && vm.defs.is_skipped_or_inherited(&vm.space, object, p) {
+                return Err(NotYet::not_read(
+                    format!("{}.{name} was skipped when decoded", ow_attr::eval::class_path(&vm.space, object)),
+                    RECORD,
+                )
+                .into());
+            }
+            Ok(Some(vm.space.read(object, PropAddr::scalar(p))?.clone()))
+        }
         None => Ok(None),
     }
 }
