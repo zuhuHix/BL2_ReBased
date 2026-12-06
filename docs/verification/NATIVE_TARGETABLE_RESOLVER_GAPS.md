@@ -19,7 +19,7 @@ AI-assisted (Antigravity), analyst lane `ANALYST-TARGETABLE-RESOLVER-GAPS`, deci
 
 ### 1.1 All native `Engine.ITargetable` classes (37 classes, 100 percent resolved)
 
-Across all nine installed cooked script packages, only three classes declare a native `ITargetable` table (`VfTable_IITargetable`): `Engine.Pawn` (21 classes in its subtree), `WillowGame.WillowInteractiveObject` (13 classes), and `WillowGame.WillowProjectile` (3 classes). Every native `ITargetable` virtual table across all 37 classes was inspected for its `IsChampion()` slot, revealing **exactly two** implementations in the entire executable:
+Across all nine installed cooked script packages, only three classes declare a native `ITargetable` interface table: `Engine.Pawn` (21 classes in its subtree), `WillowGame.WillowInteractiveObject` (13 classes), and `WillowGame.WillowProjectile` (3 classes). Every native `ITargetable` virtual table across all 37 classes was inspected for its `IsChampion()` slot, revealing **exactly two** implementations in the entire executable:
 
 - **Unconditional `false` (28 classes):**
   - **All 13 `WillowGame.WillowInteractiveObject` classes:** `WillowInteractiveObject`, `TravelStation`, `FastTravelStation`, `LevelTravelStation`, `ResurrectTravelStation`, `VehicleSpawnStationPlatform`, `VehicleSpawnStationTerminal`, `WillowElevatorButton`, `WillowInteractiveSwitch`, `WillowPropObject`, `WillowVendingMachineBase`, `WillowVendingMachine`, and `WillowVendingMachineBlackMarket`.
@@ -34,45 +34,46 @@ Across all nine installed cooked script packages, only three classes declare a n
 Across all nine installed cooked script packages, `Engine.BaseBalanceDefinition` has **exactly nine** classes in its entire subtree (note that `WillowGame.GameBalanceDefinition` extends `Engine.GBXDefinition` directly and is not a `BaseBalanceDefinition`). Every class's `DoesSpawnChampion()` virtual slot was inspected:
 
 1. **`WillowGame.AIPawnBalanceDefinition`:** reads and returns its scalar boolean `Champion` property.
-2. **`WillowGame.VehicleBalanceDefinition`:** reads and returns its scalar boolean `Champion` property (confirmed declared as a boolean on `VehicleBalanceDefinition`, matching the native bit read).
+2. **`WillowGame.VehicleBalanceDefinition`:** reads and returns its scalar boolean `Champion` property (confirmed declared as a scalar boolean property on `VehicleBalanceDefinition` in the cooked packages).
 3. **`WillowGame.InteractiveObjectBalanceDefinition`:** unconditionally returns `false` without logging any warning.
 4. **All other 6 classes** (`Engine.BaseBalanceDefinition`, `WillowGame.InventoryBalanceDefinition`, `WillowGame.ItemBalanceDefinition`, `WillowGame.ClassModBalanceDefinition`, `WillowGame.WeaponBalanceDefinition`, `WillowGame.MissionWeaponBalanceDefinition`): share `BaseBalanceDefinition`'s base body, which logs a "Pure virtual not implemented" diagnostic warning and returns `false`, writing nothing, loading nothing, and drawing no random numbers.
 
 ## 2. Complete `IsChampion` and `DoesSpawnChampion` rules (UNVERIFIED)
 
-### 2.1 `is_champion_off` rule
+### 2.1 `is_champion_off` behavioral contract
 
-Pure read: writes nothing, loads nothing, interns nothing, and draws no random numbers. Given `context`:
+- **Inputs:** a `context` object reference, the class table, and the definition store's residency/skip state.
+- **Observable results:**
+  - **Non-`ITargetable` classes:** when `context`'s class chain reaches `Core.Object` without encountering `Engine.Pawn`, `WillowGame.WillowInteractiveObject`, or `WillowGame.WillowProjectile`, returns `false`.
+  - **Unconditional-`false` `ITargetable` classes:** when `context` derives from one of the three `ITargetable` roots (`Engine.Pawn`, `WillowGame.WillowInteractiveObject`, or `WillowGame.WillowProjectile`) but from neither `WillowGame.WillowAIPawn` nor `WillowGame.WillowVehicle`, returns `false` (covering all 28 unconditional-`false` classes and any script-only descendant).
+  - **Balance-delegating `ITargetable` classes (`WillowGame.WillowAIPawn` or `WillowGame.WillowVehicle` and subclasses):** reads `Pawn.BalanceDefinitionState` (declared scalar struct; malformed -> `BadData`) and its scalar object field `BalanceDefinition` (malformed -> `BadData`).
+    - When `BalanceDefinition` is absent, returns `false`.
+    - When `BalanceDefinition` derives from `WillowGame.AIPawnBalanceDefinition` or `WillowGame.VehicleBalanceDefinition`, returns its scalar boolean `Champion` property (malformed -> `BadData`).
+    - When `BalanceDefinition` derives from `Engine.BaseBalanceDefinition` outside those two classes (including `InteractiveObjectBalanceDefinition` and all 6 base/inventory/item/class-mod/weapon balance classes), returns `false`.
+    - When `BalanceDefinition`'s class chain reaches `Core.Object` without encountering `Engine.BaseBalanceDefinition`, returns `BadData`.
+  - **Port-architecture refusals (`NotPorted` / `NotRead`):**
+    - Any unloaded, failed, or slotless `context` (`CONTEXT_NOT_LOADED`) or `BalanceDefinition` (`BALANCE_NOT_LOADED`) refuses with `NotPorted`.
+    - Any class-chain check that encounters a missing layout, an import-only class stopping short of `Core.Object`, or a chain exceeding 256 classes before matching refuses with `NotPorted`.
+    - Skipped decode tags (`DefStore::is_skipped_or_inherited`) on read properties (`BalanceDefinitionState`, `Champion`) refuse write-free with `NotRead`.
+- **Side effects and observable ordering constraints:**
+  - Pure read: zero heap writes, zero object allocations, zero package loads, zero name-table interns, and zero random draws.
+  - Non-`WillowAIPawn` / non-`WillowVehicle` contexts never read `BalanceDefinitionState`; absent `BalanceDefinition` never inspects a balance class.
 
-1. **Context residency:** if `context` is not resident (unloaded, failed, or a stand-in missing its slots), refuse with **`NotPorted`** (`CONTEXT_NOT_LOADED`).
-2. **Native `ITargetable` cast:** walk `context`'s class chain upward through the class table (capped at 256 steps).
-   - If the chain hits `Engine.Pawn`, `WillowGame.WillowInteractiveObject`, or `WillowGame.WillowProjectile`, the cast succeeds.
-   - If the chain reaches `Core.Object` without hitting any of those three roots, the cast fails and `is_champion_off` returns `false`.
-   - If any class along the walk has no layout, stops short of `Core.Object` with no superclass (an import-only stand-in), or exceeds 256 steps before matching one of the three roots, refuse with **`NotPorted`** (never silently returning `false`).
-3. **`IsChampion` class dispatch:** test whether `context`'s class derives from **`WillowGame.WillowAIPawn`** or **`WillowGame.WillowVehicle`** (using the same complete-chain walk; since step 2 already confirmed the chain is valid up to one of the three roots, a subclass of `WillowAIPawn` or `WillowVehicle` matches before reaching `Engine.Pawn`).
-   - If `context`'s class derives from neither `WillowGame.WillowAIPawn` nor `WillowGame.WillowVehicle`, return **`false`** (covering all 28 unconditional-`false` classes and any script-only descendant).
-   - If `context`'s class derives from `WillowGame.WillowAIPawn` or `WillowGame.WillowVehicle`:
-     - Read scalar struct property `BalanceDefinitionState` (declared on `Engine.Pawn`, inherited by both `WillowAIPawn` and `WillowVehicle`; undeclared or non-struct is `BadData`) and its scalar object field `BalanceDefinition` (missing or non-object is `BadData`).
-     - If `BalanceDefinition` is absent, return **`false`**.
-     - If `BalanceDefinition` is set, check residency first: if unloaded, failed, or slotless, refuse with **`NotPorted`** (`BALANCE_NOT_LOADED`).
-4. **`DoesSpawnChampion` dispatch on `BalanceDefinition`:** walk `BalanceDefinition`'s class chain upward through the class table (capped at 256 steps) to classify it safely:
-   - If the chain hits **`WillowGame.AIPawnBalanceDefinition`** or **`WillowGame.VehicleBalanceDefinition`**: read its scalar boolean property `Champion` (undeclared or non-boolean is `BadData`) and return that boolean.
-   - Else if the chain hits **`Engine.BaseBalanceDefinition`**: return **`false`** (covering `InteractiveObjectBalanceDefinition` and all 6 base/inventory/item/class-mod/weapon balance classes, plus any script-only subclass).
-   - Else if the chain reaches `Core.Object` without hitting `Engine.BaseBalanceDefinition`: return **`BadData`** (malformed data: `BalanceDefinitionState.BalanceDefinition` holds an object that is not a `BaseBalanceDefinition`).
-   - Else if the walk hits a class with no layout, stops short of `Core.Object` with no superclass, or exceeds 256 steps before matching: refuse with **`NotPorted`** (incomplete or capped class-table hierarchy).
+### 2.2 `TargetableAttributeValueResolver` read and write behavioral contract
 
-### 2.2 `TargetableAttributeValueResolver` read and write rules
-
-- **Value and base value (`read_off`):**
-  - Step 0: if `resolver` is not resident (unloaded, failed, or slotless), refuse with **`NotPorted`** (`RESOLVER_NOT_LOADED`).
-  - Step 1: read `ValueToResolve` (must be declared as a scalar byte, else `BadData`). For any value other than `0` (`TARGETABLE_IsChampion`), return `0.0` without inspecting `context`.
-  - Step 2: if `context` is absent, return `0.0`.
-  - Step 3: call `is_champion_off`; return `1.0` when true and `0.0` when false.
-  - Get-base calls the exact same rule as get.
-- **Writes (`AddModifier`, `RemoveModifier`, `SetBaseValue` via `ValueResolver::storage`):**
-  - Native `UTargetableAttributeValueResolver` binds all three write virtual slots to one shared no-op stub returning `false` unconditionally (zero writes, zero loads, zero random draws).
-  - In `ParityMode::Off`, `Targetable::storage` returns no storage (the `ow-attr` read-only resolver contract under which add, remove, and set-base return `false` and leave all state untouched).
+- **Inputs:** a `TargetableAttributeValueResolver` object (`resolver`), an optional `context` object, and the active parity mode (`Off` vs `Reference`).
+- **Observable results (value and base value in `ParityMode::Off`):**
+  - When `resolver` is not resident (unloaded, failed, or slotless), refuses with `NotPorted` (`RESOLVER_NOT_LOADED`).
+  - `ValueToResolve` must be a scalar byte (`BadData` if malformed, `NotRead` if skipped during decode). Any value other than `0` (`TARGETABLE_IsChampion`) returns `0.0` without inspecting `context`.
+  - For `ValueToResolve == 0`: returns `0.0` when `context` is absent; otherwise delegates to `is_champion_off` and maps `true -> 1.0`, `false -> 0.0`.
+  - Base-value queries follow the exact same rule as value queries.
+- **Observable results (writes via `ValueResolver::storage`):**
+  - Native `TargetableAttributeValueResolver` binds `AddModifier`, `RemoveModifier`, and `SetBaseValue` to one shared read-only no-op returning `false` unconditionally.
+  - In `ParityMode::Off`, `Targetable::storage` returns no storage (every write answers `false` and mutates nothing).
   - In `ParityMode::Reference`, `Targetable::storage` keeps its existing `NotPorted` refusal ("the C++ has no write for this class") unchanged.
+- **Side effects and observable ordering constraints:**
+  - Pure read across value, base-value, and Off write operations: zero writes, zero loads, zero name interns, and zero random draws.
+  - `ValueToResolve != 0` short-circuits before inspecting `context` (so an unloaded or non-`ITargetable` context does not fail when resolving another enum value).
 
 ## 3. Complete accounting of all 10 closed `NotRead` sites and `ParityMode::Reference`
 
