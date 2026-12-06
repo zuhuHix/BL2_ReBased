@@ -125,12 +125,34 @@ fn off_only(vm: &Vm, what: &'static str) -> Result<(), VmError> {
     Ok(())
 }
 
+fn require_not_skipped(vm: &Vm, o: ObjRef, name: &str) -> Result<(), VmError> {
+    let class = vm.space.heap.get(o)?.class;
+    let Some(p) = vm.space.prop(class, name) else {
+        return Ok(());
+    };
+    if vm.defs.is_skipped_or_inherited(&vm.space, o, p) {
+        return Err(NotYet::not_read(
+            format!("{WHAT}: {}.{name} was skipped on decode (tainted default)", ow_attr::eval::class_path(&vm.space, o)),
+            RECORD_GAPS,
+        )
+        .into());
+    }
+    Ok(())
+}
+
 fn read(vm: &Vm, o: ObjRef, name: &str) -> Result<(Value, PropKind), VmError> {
     let class = vm.space.heap.get(o)?.class;
     let p = vm.space.prop(class, name).ok_or_else(|| bad(format!("{} declares no {name}", ow_attr::eval::class_path(&vm.space, o))))?;
     let decl = vm.space.classes.decl(p).ok_or_else(|| bad(format!("{name} undeclared")))?;
     if decl.array_dim != 1 {
         return Err(bad(format!("{name} is declared as a fixed array [{}], not a scalar", decl.array_dim)));
+    }
+    if vm.defs.is_skipped_or_inherited(&vm.space, o, p) {
+        return Err(NotYet::not_read(
+            format!("{WHAT}: {}.{name} was skipped on decode (tainted default)", ow_attr::eval::class_path(&vm.space, o)),
+            RECORD_GAPS,
+        )
+        .into());
     }
     Ok((vm.space.read(o, PropAddr::scalar(p))?.clone(), decl.kind.clone()))
 }
@@ -151,7 +173,8 @@ fn flag_scalar(vm: &Vm, o: ObjRef, name: &str) -> Result<bool, VmError> {
 
 /// `name` declared on `class` as a scalar object, returning its declared target class, else a data error.
 fn declared_object_class(vm: &Vm, class: ClassId, name: &str) -> Result<ClassId, VmError> {
-    let p = vm.space.prop(class, name).ok_or_else(|| bad(format!("{} declares no {name}", vm.space.classes.layout(class).path().as_str())))?;
+    let class_name = vm.space.classes.get_layout(class).map_or("<undefined>", |l| l.path().as_str());
+    let p = vm.space.prop(class, name).ok_or_else(|| bad(format!("{class_name} declares no {name}")))?;
     let decl = vm.space.classes.decl(p).ok_or_else(|| bad(format!("{name} undeclared")))?;
     if decl.array_dim != 1 {
         return Err(bad(format!("{name} is declared as a fixed array [{}], not a scalar object", decl.array_dim)));
@@ -295,16 +318,19 @@ pub fn harness_hud(vm: &mut Vm, controller: ObjRef) -> Result<ObjRef, VmError> {
     if begun {
         return Err(NotYet::layer_absent(BEGUN_PLAY, PRESENTATION_LAYER, RECORD_GAPS).into());
     }
+    let before = ow_world::pools::Counters::read(vm);
     let (class, definition) = hud_plan(vm, controller)?;
     let request = ow_world::actors::SpawnRequest::new(Some(class)).with_owner(Some(controller)).with_no_collision_fail(true);
-    let hud = ow_world::actors::spawn(vm, controller, &request)?.ok_or_else(|| bad("the HUD class did not spawn"))?;
+    let hud = ow_world::actors::spawn(vm, controller, &request)
+        .map_err(|e| ow_world::pools::after_counted_writes(vm, before, e))?
+        .ok_or_else(|| bad("the HUD class did not spawn"))?;
     let rest = (|| -> Result<(), VmError> {
         write(vm, controller, "myHUD", Value::Object(Some(hud)))?;
         write(vm, hud, "PlayerOwner", Value::Object(Some(controller)))?;
         write(vm, hud, "WPlayerOwner", Value::Object(Some(controller)))?;
         write(vm, hud, "HUDDef", Value::Object(definition))
     })();
-    rest.map_err(ow_world::pools::after_partial_writes)?;
+    rest.map_err(|e| ow_world::pools::after_counted_writes(vm, before, e))?;
     vm.log.push(HUD_INPUT.to_string());
     Ok(hud)
 }
@@ -317,11 +343,16 @@ pub fn register_pickup(vm: &mut Vm, pickup: ObjRef) -> Result<(), VmError> {
     if !harness_on(vm) {
         return Ok(());
     }
+    let before = ow_world::pools::Counters::read(vm);
     let globals = crate::globals::world_globals(vm)?;
-    let f = vm.find_function(crate::globals::ADD_PICKUP)?;
+    let f = vm
+        .find_function(crate::globals::ADD_PICKUP)
+        .map_err(|e| ow_world::pools::after_counted_writes(vm, before, e))?;
     let args = vec![Value::Object(Some(pickup))];
-    vm.check_call(f, args.clone())?;
-    vm.call(f, Some(globals), args)?;
+    vm.check_call(f, args.clone())
+        .map_err(|e| ow_world::pools::after_counted_writes(vm, before, e))?;
+    vm.call(f, Some(globals), args)
+        .map_err(|e| ow_world::pools::after_counted_writes(vm, before, e))?;
     if !vm.log.iter().any(|l| l == REGISTER_INPUT) {
         vm.log.push(REGISTER_INPUT.to_string());
     }
@@ -560,6 +591,7 @@ fn line_walk(vm: &Vm, from: [f32; 3], to: [f32; 3], source: ObjRef, target: ObjR
         if is_unloaded(vm, walked) {
             return Err(unloaded_named(format!("a live actor {}", ow_attr::eval::class_path(space, walked))));
         }
+        require_not_skipped(vm, walked, "bDeleteMe")?;
         if ow_world::actors::is_destroyed(space, walked)? {
             continue;
         }
@@ -664,7 +696,28 @@ fn line_walk(vm: &Vm, from: [f32; 3], to: [f32; 3], source: ObjRef, target: ObjR
                 .into());
             }
 
-            // Non-terrain owner: run `trace_filter` against resolved `owner` (not `walked`).
+            // Non-terrain owner: guard decoded properties that `trace_filter::tested_from` reads directly from `space`
+            // (without `DefStore`), then run `trace_filter` against resolved `owner` (not `walked`).
+            for f in [tf::SKIP_FLAG_FIELD, Query::PointLine.blocking_flag(), "CollideActors", "BlockActors", "Owner"] {
+                require_not_skipped(vm, part, f)?;
+            }
+            if !is_unloaded(vm, source) {
+                require_not_skipped(vm, source, "Owner")?;
+            }
+            if !is_unloaded(vm, owner) {
+                for f in [
+                    "bCollideActors",
+                    "bWorldGeometry",
+                    "bPawnsOnly",
+                    "bIgnoreAllTraces",
+                    "bStationary",
+                    "bProjTarget",
+                    "bBlockActors",
+                    "Owner",
+                ] {
+                    require_not_skipped(vm, owner, f)?;
+                }
+            }
             let rule = match tf::tested_from(space, part, owner, Query::PointLine, Some(&s))? {
                 Candidate::NotTested => continue,
                 Candidate::Unsupported(rule) => rule,

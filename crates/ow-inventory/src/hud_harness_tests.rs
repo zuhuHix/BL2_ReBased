@@ -843,3 +843,134 @@ fn a_location_without_z_is_a_data_error() {
         other => panic!("{other:?}"),
     }
 }
+
+/// Skipped-on-decode properties (direct `GameInfo.HUDType`, inherited archetype `Pawn.BaseEyeHeight`, and
+/// `line_walk` `Actor.bDeleteMe` / `PrimitiveComponent.CollideActors`) refuse write-free with `NotYet { NotRead }`.
+#[test]
+fn skipped_properties_refuse_write_free_with_not_read() {
+    use ow_core::ObjectPath;
+    use ow_package::testkit::{Export, ints};
+
+    let mut s = ScriptToy::with_imports(&IMPORTS);
+    let eng_pkg = s.p.add_import("Core", "Package", 0, "Engine");
+    let game_cls = s.p.add_import("Core", "Class", eng_pkg, "GameInfo");
+    let pawn_cls = s.p.add_import("Core", "Class", eng_pkg, "Pawn");
+    let actor_cls = s.p.add_import("Core", "Class", eng_pkg, "Actor");
+    let prim_cls = s.p.add_import("Core", "Class", eng_pkg, "PrimitiveComponent");
+
+    // 1. Direct skip on GameInfo.HUDType (IntProperty for ClassProperty).
+    let mut g_body = ints(&[0]);
+    g_body.extend(s.p.tag("HUDType", "IntProperty", &1i32.to_le_bytes()));
+    g_body.extend_from_slice(&s.none);
+    s.p.add_export(game_cls, "SkippedGame", g_body);
+
+    // 2. Inherited archetype skip on Pawn.BaseEyeHeight (IntProperty for FloatProperty).
+    let mut p_arch = ints(&[0]);
+    p_arch.extend(s.p.tag("BaseEyeHeight", "IntProperty", &64i32.to_le_bytes()));
+    p_arch.extend_from_slice(&s.none);
+    let arch = s.p.add_export(pawn_cls, "PawnArchSkippedEye", p_arch);
+    let mut p_child = ints(&[0]);
+    p_child.extend_from_slice(&s.none);
+    let mut p_child_exp = Export::new(pawn_cls, "PawnChildInherit", p_child);
+    p_child_exp.archetype = arch;
+    s.p.add_export_with(p_child_exp);
+
+    // 3. Direct skip on Actor.bDeleteMe (IntProperty for BoolProperty).
+    let mut a_body = ints(&[0]);
+    a_body.extend(s.p.tag("bDeleteMe", "IntProperty", &1i32.to_le_bytes()));
+    a_body.extend_from_slice(&s.none);
+    s.p.add_export(actor_cls, "ActorSkippedDeleteMe", a_body);
+
+    // 4. Direct skip on PrimitiveComponent.CollideActors (IntProperty for BoolProperty).
+    let mut pr_body = ints(&[0]);
+    pr_body.extend(s.p.bool_tag("BlockZeroExtent", true));
+    pr_body.extend(s.p.tag("CollideActors", "IntProperty", &1i32.to_le_bytes()));
+    pr_body.extend_from_slice(&s.none);
+    s.p.add_export(prim_cls, "PrimSkippedCollide", pr_body);
+
+    let skip_bytes = s.build();
+    let dir = std::env::temp_dir().join(format!("ow-inventory-hud-skip-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (e, g, w) = (engine(), gearbox(), willow());
+    let defs = DefStore::from_synthetic(
+        &dir,
+        &[
+            ("Engine.upk", e.as_slice()),
+            ("GearboxFramework.upk", g.as_slice()),
+            ("WillowGame.upk", w.as_slice()),
+            ("SkipHud.upk", skip_bytes.as_slice()),
+        ],
+        IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+    )
+    .unwrap();
+    let vm = Vm::new(ObjectSpace::new(), defs, Rc::new(AttributeSystem::new_empty()), ParityMode::Off)
+        .with_stub_policy(StubPolicy::refuse_all());
+    let snapshot = BalanceSnapshot::new(
+        Playthrough::NORMAL,
+        OpLevel::NONE,
+        PlayerCount::SINGLE,
+        ExpLevel::new(1),
+        GameStage(1),
+        AwesomeLevel::new(0),
+        LevelCapUpgrades::ALL,
+    )
+    .unwrap();
+    let mut world = World::new(vm, BalanceState::new(snapshot), &[]).unwrap();
+    for c in ["Engine.CylinderComponent", "WillowGame.WillowHUD", "WillowGame.GlobalsDefinition", "GearboxFramework.GearboxGlobalsDefinition"] {
+        world.vm.find_class(c).unwrap();
+    }
+    crate::globals::register(&mut world.vm).unwrap();
+    let make = |vm: &mut Vm, path: &str| {
+        let c = vm.find_class(path).unwrap();
+        ow_vm::interp::instantiate_from_defaults(vm, c).unwrap()
+    };
+    let set = |vm: &mut Vm, o: ObjRef, name: &str, v: Value| {
+        let class = vm.space.heap.get(o).unwrap().class;
+        let p = vm.space.prop(class, name).unwrap();
+        vm.space.write(o, PropAddr::scalar(p), v).unwrap();
+    };
+    let info = make(&mut world.vm, "Engine.WorldInfo");
+    world.actors().borrow_mut().place_world_info(info).unwrap();
+    let controller = make(&mut world.vm, "Engine.PlayerController");
+    let hud = make(&mut world.vm, "WillowGame.WillowHUD");
+    let target = make(&mut world.vm, "WillowGame.WillowPickup");
+    set(&mut world.vm, controller, "WorldInfo", Value::Object(Some(info)));
+    enable_hud_targeting_harness(&mut world.vm).unwrap();
+    crate::pickup_targeting::enable_no_level_line_check(&mut world.vm).unwrap();
+    ow_world::placement::install_collision(&mut world.vm, Rc::new(ow_world::placement::NoLevel)).unwrap();
+
+    // Case 1: direct skip on GameInfo.HUDType -> harness_hud refuses write-free with NotRead.
+    let bad_game = world.vm.defs.find(&mut world.vm.space, &ObjectPath::parse("SkipHud.SkippedGame").unwrap()).unwrap().unwrap();
+    set(&mut world.vm, info, "Game", Value::Object(Some(bad_game)));
+    let c0 = ow_world::pools::Counters::read(&world.vm);
+    let err = harness_hud(&mut world.vm, controller).unwrap_err();
+    assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead), "HUDType skip: {err:?}");
+    assert!(!c0.moved(&world.vm), "HUDType skip must be write-free");
+
+    // Case 2: inherited archetype skip on Pawn.BaseEyeHeight -> HarnessHost::view refuses with NotRead.
+    let bad_pawn = world.vm.defs.find(&mut world.vm.space, &ObjectPath::parse("SkipHud.PawnChildInherit").unwrap()).unwrap().unwrap();
+    set(&mut world.vm, controller, "Pawn", Value::Object(Some(bad_pawn)));
+    let mut host = HarnessHost::for_world(&world.vm);
+    let err = host.view(&world.vm, controller).unwrap_err();
+    assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead), "BaseEyeHeight skip: {err:?}");
+
+    // Case 3: direct skip on PrimitiveComponent.CollideActors -> line_blocker_for refuses with NotRead.
+    let bad_prim = world.vm.defs.find(&mut world.vm.space, &ObjectPath::parse("SkipHud.PrimSkippedCollide").unwrap()).unwrap().unwrap();
+    let clean_actor = make(&mut world.vm, "Engine.Actor");
+    set(&mut world.vm, clean_actor, "bCollideActors", Value::Bool(true));
+    set(&mut world.vm, clean_actor, "CollisionComponent", Value::Object(Some(bad_prim)));
+    world.actors().borrow_mut().place(clean_actor).unwrap();
+    let err = host.line_blocker_for(&world.vm, [0.0, 0.0, 0.0], [100.0, 0.0, 0.0], hud, target).unwrap_err();
+    assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead), "CollideActors skip: {err:?}");
+
+    // Case 4: direct skip on Actor.bDeleteMe -> line_blocker_for refuses with NotRead.
+    let bad_actor = world.vm.defs.find(&mut world.vm.space, &ObjectPath::parse("SkipHud.ActorSkippedDeleteMe").unwrap()).unwrap().unwrap();
+    world.actors().borrow_mut().place(bad_actor).unwrap();
+    // Place clean_actor as destroyed so bad_actor is the one refusing on bDeleteMe.
+    world.vm.space.heap.get_mut(clean_actor).unwrap().destroyed = true;
+    let err = host.line_blocker_for(&world.vm, [0.0, 0.0, 0.0], [100.0, 0.0, 0.0], hud, target).unwrap_err();
+    assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead), "bDeleteMe skip: {err:?}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

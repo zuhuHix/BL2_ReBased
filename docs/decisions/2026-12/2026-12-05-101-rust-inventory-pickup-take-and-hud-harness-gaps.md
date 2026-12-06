@@ -9,9 +9,10 @@ UNVERIFIED in the running game** until confirmed with a live `bl-sdk` session. `
 
 ### Decision
 
-Close all 18 literal `NotRead` stops across `crates/ow-inventory/src/pickup_take.rs` (4 sites; delegated `VEHICLE_POOL`
-remains delegated to `ow_world::pools::controller_pool_preflight`) and `crates/ow-inventory/src/hud_harness.rs` (14
-sites), leaving **0 / 0** runtime `NotRead` stops in those two modules:
+Close all 18 rule-gap `NotRead` stops across `crates/ow-inventory/src/pickup_take.rs` (4 sites; delegated
+`VEHICLE_POOL` remains delegated to `ow_world::pools::controller_pool_preflight`) and
+`crates/ow-inventory/src/hud_harness.rs` (14 sites), keeping only write-free `NotRead` guards via
+`DefStore::is_skipped_or_inherited` when a decoded or inherited archetype/CDO tag was skipped on decode:
 
 1. **`crates/ow-inventory/src/pickup_take.rs` (4 -> 0 literal `NotRead`):**
    - `UpdateAmmoCounts` (`AMMO_NOT_LOADED`): reclassified from `NotRead` to `NotPorted` (host residency boundary; native
@@ -25,8 +26,11 @@ sites), leaving **0 / 0** runtime `NotRead` stops in those two modules:
      `DlcItemSet` is non-None and resident, scalar `PackageDef` (object) and `LicenseMask` (int) are declare-checked;
      `PackageDef == None` or `LicenseMask == 0` returns `false` immediately, and otherwise returns typed
      `LayerAbsent` (`downloadable content entitlement manager`).
-   - Preserves `HeapError::SlotMissing` on non-empty truncated runtime objects and enforces scalar `array_dim == 1`
-     declarations across `UpdateAmmoCounts`, `GetSaveRotation`, `IsDLCRequirementMet`, and `GetResourcePoolContext`.
+   - Preserves `HeapError::SlotMissing` on non-empty truncated runtime objects, enforces scalar `array_dim == 1`
+     declarations across `UpdateAmmoCounts`, `GetSaveRotation`, `IsDLCRequirementMet`, and `GetResourcePoolContext`,
+     guards semantic property reads with `DefStore::is_skipped_or_inherited` (write-free `NotYet { NotRead }` on
+     skipped direct, nested-struct, or inherited archetype/CDO tags), and tracks `vm.class_code_loads()` via
+     `ow_world::pools::Counters` + `after_counted_writes` in `UpdateAmmoCounts`.
 2. **`crates/ow-inventory/src/hud_harness.rs` (14 -> 0 literal `NotRead`):**
    - Headless HUD harness setup (`hud_plan` / `harness_hud`): `SECOND_SET_UP` -> `NotPorted` (explicit single-shot
      harness contract); `NO_GAME`, `HUDType == None`, and defined non-`WillowHUD` `HUDType` -> typed `LayerAbsent`
@@ -47,6 +51,10 @@ sites), leaving **0 / 0** runtime `NotRead` stops in those two modules:
      `Terrain` runs on the resolved primitive `Owner` only (never `walked` when `Owner` differs) and maps to typed
      `LayerAbsent` (`terrain heightfield collision`); surviving blocking candidates (including unavailable component
      bounds such as `StaticMeshComponent`) map to typed `LayerAbsent` (`collision octree and primitive line test`).
+   - Guards semantic property reads in `hud_harness::read` and `line_walk` (including `bDeleteMe` and `trace_filter`
+     flags) with `DefStore::is_skipped_or_inherited` (write-free `NotYet { NotRead }`), uses `get_layout` in
+     `declared_object_class` so undefined classes never panic, and tracks `vm.class_code_loads()` via
+     `ow_world::pools::Counters` + `after_counted_writes` in `harness_hud` and `register_pickup`.
 
 ### Verification
 

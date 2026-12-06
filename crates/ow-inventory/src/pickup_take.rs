@@ -65,7 +65,6 @@ use ow_object::value::Value;
 use ow_vm::api::{NativeCall, NativeFn, Vm};
 use ow_vm::error::VmError;
 
-use crate::attach_mesh::pickup_rb::WriteCounters;
 use crate::equip::{bad, field, object_of, read};
 
 /// The record of the rules.
@@ -155,8 +154,24 @@ fn declared(
     Ok((p, decl.kind.clone()))
 }
 
+fn require_not_skipped(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<(), VmError> {
+    let class = vm.space.heap.get(o)?.class;
+    let Some(p) = vm.space.prop(class, name) else {
+        return Ok(());
+    };
+    if vm.defs.is_skipped_or_inherited(&vm.space, o, p) {
+        return Err(NotYet::not_read(
+            format!("{what}: {}.{name} was skipped on decode (tainted default)", ow_attr::eval::class_path(&vm.space, o)),
+            RECORD_GAPS,
+        )
+        .into());
+    }
+    Ok(())
+}
+
 fn object_field(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<Option<ObjRef>, VmError> {
     declared(vm, o, name, |k| matches!(k, PropKind::Object { .. }), "an object", what)?;
+    require_not_skipped(vm, o, name, what)?;
     match read(vm, o, name)? {
         Some(v) => object_of(&v, what),
         None => Ok(None),
@@ -165,6 +180,7 @@ fn object_field(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<Option<Obj
 
 fn int_field(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<i32, VmError> {
     declared(vm, o, name, |k| matches!(k, PropKind::Int), "an int", what)?;
+    require_not_skipped(vm, o, name, what)?;
     match read(vm, o, name)? {
         Some(Value::Int(i)) => Ok(i),
         other => Err(bad(what, format!("{name} holds {other:?}, not an int"))),
@@ -172,6 +188,7 @@ fn int_field(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<i32, VmError>
 }
 
 fn float_field(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<f32, VmError> {
+    require_not_skipped(vm, o, name, what)?;
     match read(vm, o, name)? {
         Some(Value::Float(x)) => Ok(x),
         other => Err(bad(what, format!("{name} holds {other:?}, not a float"))),
@@ -217,7 +234,7 @@ pub(crate) fn update_ammo(
     silent: bool,
     lookup: &mut PoolValue<'_>,
 ) -> Result<(), VmError> {
-    let counters = WriteCounters::of(vm);
+    let counters = ow_world::pools::Counters::read(vm);
     let planned = ammo_plan(vm, controller, definition)?;
     ammo_commit(vm, controller, planned, silent, lookup, counters)
 }
@@ -258,10 +275,10 @@ fn ammo_commit(
     planned: Vec<(ObjRef, &'static str, i32)>,
     silent: bool,
     lookup: &mut PoolValue<'_>,
-    counters: WriteCounters,
+    counters: ow_world::pools::Counters,
 ) -> Result<(), VmError> {
     const WHAT: &str = AMMO_WHAT;
-    let mark = |vm: &Vm, e: VmError| counters.mark(vm, e);
+    let mark = |vm: &Vm, e: VmError| ow_world::pools::after_counted_writes(vm, counters, e);
     for (ammo, cache, kind) in planned {
         let value = lookup(vm, controller, ammo).map_err(|e| mark(vm, e))?;
         let old = float_field(vm, controller, cache, WHAT).map_err(|e| mark(vm, e))?;
@@ -289,8 +306,10 @@ fn get_save_rotation(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
         return Err(NotYet::not_ported("WillowPickup.GetSaveRotation: pickup not loaded (a load is a write)", RECORD_GAPS).into());
     }
     declared(vm, pickup, "Rotation", |k| matches!(k, PropKind::Struct(_)), "a struct", WHAT)?;
+    require_not_skipped(vm, pickup, "Rotation", WHAT)?;
     let rotation = read(vm, pickup, "Rotation")?.ok_or_else(|| bad(WHAT, "the pickup holds no Rotation"))?;
     let rigid = enum_value(vm, pickup, "Physics", "PHYS_RigidBody", WHAT)?;
+    require_not_skipped(vm, pickup, "Physics", WHAT)?;
     let physics = match read(vm, pickup, "Physics")? {
         Some(Value::Byte(b)) => b,
         other => return Err(bad(WHAT, format!("Physics holds {other:?}, not a byte"))),
@@ -379,6 +398,7 @@ fn is_dlc_requirement_met(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     if !matches!(member, Some((_, d)) if d.array_dim == 1 && matches!(d.kind, PropKind::Object { .. })) {
         return Err(bad(WHAT, "DefinitionData declares no scalar BalanceDefinition object"));
     }
+    require_not_skipped(vm, item, "DefinitionData", WHAT)?;
     let data = read(vm, item, "DefinitionData")?.ok_or_else(|| bad(WHAT, "the inventory item holds no DefinitionData"))?;
     let Some(balance) = object_of(&field(vm, &data, "BalanceDefinition")?, WHAT)? else {
         return Ok(Value::Bool(true));

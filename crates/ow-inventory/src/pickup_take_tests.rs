@@ -815,3 +815,180 @@ fn select_ak_event_answers_the_first_entry_that_holds() {
     let none_hold = [entry(fallback, vec![]), entry(fails, vec![no])];
     assert_eq!(crate::link6::select_ak_event(&mut vm, Some(weapon), &none_hold).unwrap(), Some(fallback), "else the fallback");
 }
+
+/// Skipped-on-decode properties (direct `DlcItemSet.LicenseMask`, nested `DefinitionData.BalanceDefinition`, and
+/// inherited archetype `WillowPickup.Physics`) refuse write-free with `NotYet { NotRead }`.
+#[test]
+fn skipped_properties_refuse_write_free_with_not_read() {
+    use ow_defs::identity::IdentityPolicy;
+    use ow_package::testkit::reflect::toy_struct;
+    use ow_package::testkit::script::{FunctionSpec, Param, ScriptToy};
+    use ow_package::testkit::{Export, ints};
+
+    const IMPORTS: [&str; 10] = [
+        "Class",
+        "Function",
+        "ScriptStruct",
+        "Enum",
+        "ObjectProperty",
+        "IntProperty",
+        "FloatProperty",
+        "StructProperty",
+        "ByteProperty",
+        "BoolProperty",
+    ];
+    const NATIVE_FLAG: u32 = 0x400 | 0x20000;
+
+    let mut eng = ScriptToy::with_imports(&IMPORTS);
+    let obj = eng.class("Object", 0);
+    let rot = toy_struct(&mut eng, obj, "Rotator", None);
+    for f in ["Pitch", "Yaw", "Roll"] {
+        eng.prop("Int", rot, f, 0, 0);
+    }
+    let actor = eng.class("Actor", obj);
+    let mut ep_payload = ints(&[0]);
+    ep_payload.extend_from_slice(&eng.none);
+    ep_payload.extend(ints(&[0, PHYSICS.len() as i32]));
+    for v in PHYSICS {
+        let bytes = eng.p.fname(v, 0);
+        ep_payload.extend_from_slice(&bytes);
+    }
+    let mut ep_exp = Export::new(eng.import("Enum"), "EPhysics", ep_payload);
+    ep_exp.outer = actor;
+    let ephys = eng.p.add_export_with(ep_exp);
+    eng.prop("Struct", actor, "Rotation", 0, rot);
+    eng.prop("Byte", actor, "Physics", 0, ephys);
+    eng.prop("Object", actor, "CollisionComponent", 0, obj);
+    let dropped = eng.class("DroppedPickup", actor);
+    let eng_inv = eng.class("WillowInventory", actor);
+    eng.function(
+        eng_inv,
+        "IsDLCRequirementMet",
+        &[Param { type_ref: obj, ..Param::new("Object", "Other") }],
+        Some(("Bool", 0)),
+        &[],
+        &FunctionSpec::new(NATIVE_FLAG, "IsDLCRequirementMet"),
+        |_| None,
+    );
+    let _ = dropped;
+    let eng_bytes = eng.build();
+
+    let mut wg = ScriptToy::with_imports(&IMPORTS);
+    let eng_pkg = wg.p.add_import("Core", "Package", 0, "Engine");
+    let obj_imp = wg.p.add_import("Core", "Class", eng_pkg, "Object");
+    let dropped_imp = wg.p.add_import("Core", "Class", eng_pkg, "DroppedPickup");
+    let inv_imp = wg.p.add_import("Core", "Class", eng_pkg, "WillowInventory");
+    let rot_imp = wg.p.add_import("Core", "ScriptStruct", obj_imp, "Rotator");
+
+    let pickup = wg.class("WillowPickup", dropped_imp);
+    wg.function(
+        pickup,
+        "GetSaveRotation",
+        &[],
+        Some(("Struct", rot_imp)),
+        &[],
+        &FunctionSpec::new(NATIVE_FLAG, "GetSaveRotation"),
+        |_| None,
+    );
+
+    let dlc_set = wg.class("ItemSetDefinition", obj_imp);
+    wg.prop("Object", dlc_set, "PackageDef", 0, obj_imp);
+    wg.prop("Int", dlc_set, "LicenseMask", 0, 0);
+    let bal = wg.class("InventoryBalanceDefinition", obj_imp);
+    wg.prop("Object", bal, "DlcItemSet", 0, dlc_set);
+
+    let weapon = wg.class("WillowWeapon", inv_imp);
+    let wdata = toy_struct(&mut wg, weapon, "WeaponDefinitionData", None);
+    wg.prop("Object", wdata, "BalanceDefinition", 0, bal);
+    wg.prop("Struct", weapon, "DefinitionData", 0, wdata);
+
+    // 1. Direct skip on DlcItemSet.LicenseMask (FloatProperty for IntProperty).
+    let pkg_def = wg.p.add_export(obj_imp, "PkgDef", {
+        let mut p = ints(&[0]);
+        p.extend_from_slice(&wg.none);
+        p
+    });
+    let mut set_body = ints(&[0]);
+    set_body.extend(wg.p.object_tag("PackageDef", pkg_def));
+    set_body.extend(wg.p.tag("LicenseMask", "FloatProperty", &1.0f32.to_le_bytes()));
+    set_body.extend_from_slice(&wg.none);
+    let bad_set = wg.p.add_export(dlc_set, "SkippedSet", set_body);
+
+    let mut bal_body = ints(&[0]);
+    bal_body.extend(wg.p.object_tag("DlcItemSet", bad_set));
+    bal_body.extend_from_slice(&wg.none);
+    let bal_obj = wg.p.add_export(bal, "BalWithSkippedSet", bal_body);
+
+    let mut w1_inner = Vec::new();
+    w1_inner.extend(wg.p.object_tag("BalanceDefinition", bal_obj));
+    w1_inner.extend_from_slice(&wg.none);
+    let mut w1_body = ints(&[0]);
+    w1_body.extend(wg.p.struct_tag("DefinitionData", "WeaponDefinitionData", &w1_inner));
+    w1_body.extend_from_slice(&wg.none);
+    wg.p.add_export(weapon, "WeaponDirectSkip", w1_body);
+
+    // 2. Nested struct skip inside DefinitionData (BalanceDefinition tagged as IntProperty).
+    let mut w2_inner = Vec::new();
+    w2_inner.extend(wg.p.tag("BalanceDefinition", "IntProperty", &7i32.to_le_bytes()));
+    w2_inner.extend_from_slice(&wg.none);
+    let mut w2_body = ints(&[0]);
+    w2_body.extend(wg.p.struct_tag("DefinitionData", "WeaponDefinitionData", &w2_inner));
+    w2_body.extend_from_slice(&wg.none);
+    wg.p.add_export(weapon, "WeaponNestedSkip", w2_body);
+
+    // 3. Inherited archetype skip on WillowPickup.Physics (FloatProperty for ByteProperty).
+    let mut arch_body = ints(&[0]);
+    arch_body.extend(wg.p.tag("Physics", "FloatProperty", &3.0f32.to_le_bytes()));
+    arch_body.extend_from_slice(&wg.none);
+    let arch = wg.p.add_export(pickup, "PickupArchSkippedPhysics", arch_body);
+    let mut child_body = ints(&[0]);
+    child_body.extend_from_slice(&wg.none);
+    let mut child_exp = Export::new(pickup, "PickupChildInherit", child_body);
+    child_exp.archetype = arch;
+    wg.p.add_export_with(child_exp);
+
+    let wg_bytes = wg.build();
+    let dir = std::env::temp_dir().join(format!("ow-inventory-pickup-take-skip-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let defs = DefStore::from_synthetic(
+        &dir,
+        &[("Engine.upk", eng_bytes.as_slice()), ("WillowGame.upk", wg_bytes.as_slice())],
+        IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+    )
+    .unwrap();
+    let mut vm = Vm::new(ObjectSpace::new(), defs, Rc::new(AttributeSystem::new_empty()), ParityMode::Off);
+    for c in ["WillowGame.WillowPickup", "WillowGame.WillowWeapon", "WillowGame.InventoryBalanceDefinition", "WillowGame.ItemSetDefinition"] {
+        vm.find_class(c).unwrap();
+    }
+    register(&mut vm).unwrap();
+    let dlc_fn = vm.find_function("Engine.WillowInventory.IsDLCRequirementMet").unwrap();
+    let rot_fn = vm.find_function("WillowGame.WillowPickup.GetSaveRotation").unwrap();
+
+    // Case 1: direct skip on DlcItemSet.LicenseMask.
+    let w1 = vm.defs.find(&mut vm.space, &ObjectPath::parse("WillowGame.WeaponDirectSkip").unwrap()).unwrap().unwrap();
+    // Ensure referenced balance + dlc_set are resident so we reach LicenseMask.
+    let b1 = vm.defs.find(&mut vm.space, &ObjectPath::parse("WillowGame.BalWithSkippedSet").unwrap()).unwrap().unwrap();
+    let s1 = vm.defs.find(&mut vm.space, &ObjectPath::parse("WillowGame.SkippedSet").unwrap()).unwrap().unwrap();
+    let _ = (b1, s1);
+    let c0 = ow_world::pools::Counters::read(&vm);
+    let err = vm.call(dlc_fn, Some(w1), vec![Value::Object(None)]).unwrap_err();
+    assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead), "direct skip: {err:?}");
+    assert!(!c0.moved(&vm), "direct skip must be write-free");
+
+    // Case 2: nested struct skip inside DefinitionData.
+    let w2 = vm.defs.find(&mut vm.space, &ObjectPath::parse("WillowGame.WeaponNestedSkip").unwrap()).unwrap().unwrap();
+    let c0 = ow_world::pools::Counters::read(&vm);
+    let err = vm.call(dlc_fn, Some(w2), vec![Value::Object(None)]).unwrap_err();
+    assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead), "nested skip: {err:?}");
+    assert!(!c0.moved(&vm), "nested skip must be write-free");
+
+    // Case 3: inherited archetype skip on Pickup.Physics.
+    let p_inh = vm.defs.find(&mut vm.space, &ObjectPath::parse("WillowGame.PickupChildInherit").unwrap()).unwrap().unwrap();
+    let c0 = ow_world::pools::Counters::read(&vm);
+    let err = vm.call(rot_fn, Some(p_inh), vec![]).unwrap_err();
+    assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead), "inherited skip: {err:?}");
+    assert!(!c0.moved(&vm), "inherited skip must be write-free");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
