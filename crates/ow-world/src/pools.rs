@@ -1525,6 +1525,7 @@ struct ReadOnlyQueryWorld<'a> {
     defs: Option<&'a DefStore>,
     query: &'a Weak<RefCell<WorldQuery>>,
     actors: Option<&'a Rc<RefCell<Actors>>>,
+    parity: ParityMode,
 }
 
 fn world_gri(
@@ -1557,6 +1558,10 @@ impl ReadOnlyAttrWorld for ReadOnlyQueryWorld<'_> {
 
     fn defs(&self) -> Option<&DefStore> {
         self.defs
+    }
+
+    fn parity(&self) -> ParityMode {
+        self.parity
     }
 
     fn globals(&self) -> Result<ObjRef, AttrError> {
@@ -1623,7 +1628,15 @@ impl ReadOnlyAttrWorld for ReadOnlyQueryWorld<'_> {
     fn engine_query(&self, q: EngineQuery, source: ObjRef) -> Result<Option<ObjRef>, AttrError> {
         match q {
             EngineQuery::GameReplicationInfo => world_gri(self.space, self.defs, self.actors),
-            EngineQuery::PlayerController => {
+            EngineQuery::PlayerController
+            | EngineQuery::CurrentProficiencySkillDefinition
+            | EngineQuery::StatusEffectsComponent => {
+                let kind = QueryKind::of(&q).ok_or_else(|| {
+                    AttrError::from(NotYet::not_ported(
+                        format!("read-only engine query {q:?} inside EngineQuery::ResourcePool"),
+                        GAPS_RECORD,
+                    ))
+                })?;
                 let query = self
                     .query
                     .upgrade()
@@ -1632,22 +1645,21 @@ impl ReadOnlyAttrWorld for ReadOnlyQueryWorld<'_> {
                     let q_ref = query
                         .try_borrow()
                         .map_err(|_| AttrError::World("the world query service is borrowed".into()))?;
-                    (
-                        q_ref.has_handler(QueryKind::PlayerController),
-                        q_ref.read_only_handler(QueryKind::PlayerController),
-                    )
+                    (q_ref.has_handler(kind), q_ref.read_only_handler(kind))
                 };
                 if !has_handler {
                     return Err(NotYet::layer_absent(
                         format!("engine query {q:?} from {source:?}"),
-                        "a handler for this query (the engine rule is not read: NATIVE_ATTRIBUTES.md sections 5, 10)",
+                        kind.layer(),
                         crate::query::RECORD,
                     )
                     .into());
                 }
                 let Some(ro) = ro_handler else {
                     return Err(NotYet::not_ported(
-                        "read-only engine query PlayerController (registered handler has no read-only implementation)",
+                        format!(
+                            "read-only engine query {kind:?} (registered handler has no read-only implementation)"
+                        ),
                         GAPS_RECORD,
                     )
                     .into());
@@ -1777,6 +1789,7 @@ fn query_provider_miss_boundary(
 /// execution; subclasses and any other resolver dispatch through `AttributeSystem::context_resolver` via the
 /// strictly read-only [`ReadOnlyAttrWorld`] interface.
 fn resolve_resource_owner(
+    parity: ParityMode,
     attrs: &AttributeSystem,
     query: &Weak<RefCell<WorldQuery>>,
     actors: Option<&Rc<RefCell<Actors>>>,
@@ -1844,6 +1857,7 @@ fn resolve_resource_owner(
         defs: defs_ro,
         query,
         actors,
+        parity,
     };
     let r = attrs.context_resolver(space, resolver)?;
     r.resolve_read_only(attrs, resolver, resource, Some(source), &adapter)
@@ -1925,6 +1939,7 @@ fn query_pool(
         "EngineQuery::ResourcePool(ResourceContextResolver)",
     )?;
     let Some(owner) = resolve_resource_owner(
+        parity,
         attrs,
         query,
         actors,

@@ -141,7 +141,7 @@ fn env_with(handle_declared: bool) -> Env {
         ("Animations", o.clone()),
         ("AnimTickArray", PropKind::Array(Box::new(o.clone()))),
     ]);
-    let tree = class(&mut vm, "Engine.AnimTree", Some(bare), &[("NodeName", PropKind::Name)]);
+    let tree = class(&mut vm, "Engine.AnimTree", Some(bare), &[("NodeName", PropKind::Name), ("SkelComponent", o.clone())]);
     vm.add_service(ow_world::world::tree_lookup::TreeLookups::default()).unwrap();
     let pawn_default = vm
         .declare_function(
@@ -350,6 +350,7 @@ fn a_differing_aim_offset_name_is_looked_up_on_the_mesh() {
         let node = e.vm.space.alloc(class, "Node", Some(mesh), Origin::Runtime).unwrap();
         let (none, named) = (Value::Name(ow_object::ids::NameId::NONE), e.name("Wanted"));
         e.set(tree, "NodeName", none);
+        e.set(tree, "SkelComponent", Value::Object(Some(mesh)));
         e.set(node, "NodeName", named);
         e.set(mesh, "Animations", Value::Object(Some(tree)));
         let ticks = vec![tree, node];

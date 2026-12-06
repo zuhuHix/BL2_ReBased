@@ -302,8 +302,9 @@ fn willowgame() -> Vec<u8> {
     t.prop("Bool", objective, "bAllOrNothing", 0, 0);
 
     // The tracker and the replication info.
-    let tracker = t.class("MissionTracker", object);
+    let tracker = t.class("MissionTracker", actor);
     t.prop("Bool", tracker, "bDataValidated", 0, 0);
+    t.prop("Object", tracker, "ActiveMission", 0, object);
     // The tracker's list (an invented record struct with the two fields the bridge reads).
     let mission_data = toy_struct(&mut t, tracker, "MissionData", None);
     t.prop("Object", mission_data, "MissionDef", 0, object);
@@ -678,6 +679,8 @@ fn mission_package_with(optional: bool, multiplier: f32, items: bool, progress: 
     if progress {
         let defs: Vec<u8> = [extra[0], only, extra[1]].iter().flat_map(|o| o.to_le_bytes()).collect();
         tags.extend(p.array_tag("ObjectiveDefs", 3, &defs));
+    } else {
+        tags.extend(p.array_tag("ObjectiveDefs", 1, &only.to_le_bytes()));
     }
     let c = class(&mut p, "MissionDefinition");
     let mut other = 0i32.to_le_bytes().to_vec();
@@ -1075,10 +1078,11 @@ fn ints_of(values: &[i32]) -> Vec<Value> {
     values.iter().map(|&v| Value::Int(v)).collect()
 }
 
-/// `GetObjectivesProgress` in Off mode (NATIVE_SLICE_OFF_STOPS.md, UNVERIFIED; decision 2026-11-19-05): another
-/// mission has no record and the array stays as passed; this mission's record gives one value per `ObjectiveDefs`
-/// entry ([`Pair`, `Only`, `Spare`]), `Spare` (in no set) 0. With the flag, an all-or-nothing objective at 0 stays 0;
-/// one with progress needs the unread "is complete" test: `NotYet { NotRead }`.
+/// Oracle 3 (`NATIVE_MISSION_KILL_CREDIT_AND_SECOND_WIND.md` section 2.4.3 / 4.3(3), UNVERIFIED):
+/// `GetObjectivesProgress` in Off mode: another mission leaves the out array untouched; this mission reports one
+/// value per `ObjectiveDefs` entry ([`Pair`, `Only`, `Spare`]). With the reset flag true, an incomplete active
+/// `bAllOrNothing` objective (`Pair`, progress 1 of 2) is zeroed in the output, while a complete `bAllOrNothing`
+/// objective (`Pair`, progress 2 of 2) keeps its count.
 #[test]
 fn objectives_progress_in_off_mode() {
     let mut env = Env::with_progress(ParityMode::Off);
@@ -1086,15 +1090,26 @@ fn objectives_progress_in_off_mode() {
     let (m, s) = (env.mission.clone(), env.script.clone());
     let (def, other) = (m.definition(), env.object("Other"));
     assert_eq!(objectives_progress(&mut env, other, &[7], false).unwrap(), ints_of(&[7]), "no record: left as passed");
-    assert_eq!(objectives_progress(&mut env, def, &[7], false).unwrap(), ints_of(&[0, 0, 0]), "a record, before accept");
+    assert_eq!(objectives_progress(&mut env, def, &[7], false).unwrap(), ints_of(&[7]), "no record before accept: left untouched");
     assert!(s.accept(env.vm(), &DetSet::new()).unwrap());
+    assert_eq!(objectives_progress(&mut env, def, &[7], false).unwrap(), ints_of(&[0, 0, 0]), "record exists after accept");
     m.update_objective(env.vm(), "Only", 0).unwrap();
     assert_eq!(objectives_progress(&mut env, def, &[], false).unwrap(), ints_of(&[0, 1, 0]));
     assert_eq!(objectives_progress(&mut env, def, &[], true).unwrap(), ints_of(&[0, 1, 0]), "Pair is 0 either way");
     m.update_objective(env.vm(), "Pair", 0).unwrap();
     assert_eq!(objectives_progress(&mut env, def, &[], false).unwrap(), ints_of(&[1, 1, 0]));
-    let refused = objectives_progress(&mut env, def, &[], true).unwrap_err();
-    assert!(matches!(&refused, VmError::NotYet(n) if n.missing == ow_core::Missing::NotRead), "{refused}");
+    assert_eq!(
+        objectives_progress(&mut env, def, &[], true).unwrap(),
+        ints_of(&[0, 1, 0]),
+        "incomplete active bAllOrNothing objective is zeroed when flag is true"
+    );
+    // Complete Pair (2 of 2): flag true keeps 2.
+    m.update_objective(env.vm(), "Pair", 0).unwrap();
+    assert_eq!(
+        objectives_progress(&mut env, def, &[], true).unwrap(),
+        ints_of(&[2, 1, 0]),
+        "complete active bAllOrNothing objective keeps its count when flag is true"
+    );
 }
 
 /// Reference keeps the C++ stub (R3): the bridge does not bind `GetObjectivesProgress` there.
@@ -1286,6 +1301,179 @@ fn exp_earn_records_the_call() {
     let _ = env.call_with("WillowGame.WillowPlayerController.ExpEarn", c, args, MissionScript::n_exp_earn);
     let e = env.script.exp_earned();
     assert_eq!((e[0].amount, e[0].source, e[0].exp_type), (5, 7, -1));
+}
+
+/// `WillowPlayerController.GetExpPointsRequiredForLevel` in `ParityMode::Off` reads
+/// `GlobalsDefinition.ExpPointsRequiredForLevel` against `WorldInfo` and reuses the warm level-1 baseline cache
+/// without extra RNG draws on warm calls (`NATIVE_GAMEPLAY_BALANCE_SKILLS_AND_VM_GAPS.md` §2.2).
+#[test]
+fn off_get_exp_points_required_for_level_uses_globals_world_info_and_warm_cache() {
+    use ow_object::heap::Origin;
+    use ow_object::layout::{PropKind, PropertyDecl};
+
+    let mut env = Env::new(false);
+    let c = Some(env.script.player_controller());
+    let object_cls = env.vm().find_class("Core.Object").unwrap();
+    let aid_ty = env
+        .vm()
+        .space
+        .classes
+        .struct_by_path("WillowGame.AttributeInitializationData")
+        .unwrap();
+    let d = |vm: &mut Vm, n: &str, k: PropKind| PropertyDecl::new(vm.space.names.intern(n), k);
+
+    // Define minimal runtime AttributeInitializationDefinition structs so RandomVariance runs through ow-attr.
+    let formula_ty = {
+        let vm = env.vm();
+        let fields = vec![d(vm, "bEnabled", PropKind::Bool)];
+        vm.space.classes.define_struct("Toy.Formula", None, fields).unwrap()
+    };
+    let cond_ty = {
+        let vm = env.vm();
+        let fields = vec![d(vm, "bEnabled", PropKind::Bool)];
+        vm.space.classes.define_struct("Toy.Cond", None, fields).unwrap()
+    };
+    let var_ty = {
+        let vm = env.vm();
+        let fields = vec![
+            d(vm, "bEnabled", PropKind::Bool),
+            d(vm, "LowerBound", PropKind::Struct(aid_ty)),
+            d(vm, "UpperBound", PropKind::Struct(aid_ty)),
+            d(vm, "bUseIntegerRandomization", PropKind::Bool),
+        ];
+        vm.space.classes.define_struct("Toy.Variance", None, fields).unwrap()
+    };
+    let range_ty = {
+        let vm = env.vm();
+        let fields = vec![
+            d(vm, "bEnableMinValueRestriction", PropKind::Bool),
+            d(vm, "bEnableMaxValueRestriction", PropKind::Bool),
+        ];
+        vm.space.classes.define_struct("Toy.Range", None, fields).unwrap()
+    };
+    let def_cls = {
+        let vm = env.vm();
+        let props = vec![
+            d(vm, "ValueFormula", PropKind::Struct(formula_ty)),
+            d(vm, "ConditionalInitialization", PropKind::Struct(cond_ty)),
+            d(vm, "BaseValueMode", PropKind::Byte { enum_: None }),
+            d(vm, "RandomVariance", PropKind::Struct(var_ty)),
+            d(vm, "RangeRestriction", PropKind::Struct(range_ty)),
+            d(vm, "RoundingMode", PropKind::Byte { enum_: None }),
+        ];
+        vm.space
+            .classes
+            .define("Toy.AttributeInitializationDefinition", Some(object_cls), props)
+            .unwrap()
+    };
+    let base_globals_cls = env.vm().find_class("WillowGame.GlobalsDefinition").unwrap();
+    let prop_name = env.vm().space.names.intern("ExpPointsRequiredForLevel");
+    let custom_globals_cls = env
+        .vm()
+        .space
+        .classes
+        .define(
+            "WillowGame.ToyXpGlobalsDefinition",
+            Some(base_globals_cls),
+            vec![PropertyDecl::new(prop_name, PropKind::Struct(aid_ty))],
+        )
+        .unwrap();
+    let custom_globals = env
+        .vm()
+        .space
+        .alloc(custom_globals_cls, "ToyXpGlobals", None, Origin::Runtime)
+        .unwrap();
+
+    // Build an AttributeInitializationDefinition with enabled RandomVariance so every evaluation draws 1 RNG value.
+    let rand_def = env
+        .vm()
+        .space
+        .alloc(def_cls, "ToyRandXpDef", None, Origin::Runtime)
+        .unwrap();
+    let var_layout = env.vm().space.classes.struct_layout(var_ty).unwrap().clone();
+    let mut lo_sv = env.vm().space.classes.struct_defaults(aid_ty).unwrap();
+    let mut hi_sv = env.vm().space.classes.struct_defaults(aid_ty).unwrap();
+    let aid_layout = env.vm().space.classes.struct_layout(aid_ty).unwrap().clone();
+    let (const_idx, _) = aid_layout
+        .field(env.vm().space.names.find("BaseValueConstant").unwrap())
+        .unwrap();
+    let (scale_idx, _) = aid_layout
+        .field(env.vm().space.names.find("BaseValueScaleConstant").unwrap())
+        .unwrap();
+    let (def_idx, _) = aid_layout
+        .field(env.vm().space.names.find("InitializationDefinition").unwrap())
+        .unwrap();
+    lo_sv.struct_mut().unwrap().fields[const_idx as usize] = Value::Float(10.0);
+    lo_sv.struct_mut().unwrap().fields[scale_idx as usize] = Value::Float(1.0);
+    hi_sv.struct_mut().unwrap().fields[const_idx as usize] = Value::Float(20.0);
+    hi_sv.struct_mut().unwrap().fields[scale_idx as usize] = Value::Float(1.0);
+    let mut var_sv = env.vm().space.classes.struct_defaults(var_ty).unwrap();
+    for (name, val) in [
+        ("bEnabled", Value::Bool(true)),
+        ("LowerBound", lo_sv),
+        ("UpperBound", hi_sv),
+        ("bUseIntegerRandomization", Value::Bool(false)),
+    ] {
+        let (idx, _) = var_layout
+            .field(env.vm().space.names.find(name).unwrap())
+            .unwrap();
+        var_sv.struct_mut().unwrap().fields[idx as usize] = val;
+    }
+    set(&mut env.vm().space, rand_def, "RandomVariance", var_sv).unwrap();
+
+    // Populate custom_globals.ExpPointsRequiredForLevel = { constant: 100.0, def: rand_def, scale: 2.0 }.
+    let mut xp_sv = env.vm().space.classes.struct_defaults(aid_ty).unwrap();
+    xp_sv.struct_mut().unwrap().fields[const_idx as usize] = Value::Float(100.0);
+    xp_sv.struct_mut().unwrap().fields[def_idx as usize] = Value::Object(Some(rand_def));
+    xp_sv.struct_mut().unwrap().fields[scale_idx as usize] = Value::Float(2.0);
+    set(&mut env.vm().space, custom_globals, "ExpPointsRequiredForLevel", xp_sv).unwrap();
+
+    // Point the mission bridge's cached globals definition to custom_globals.
+    env.script.inner.state.borrow_mut().globals_definition = Some(Some(custom_globals));
+
+    // Cold call: evaluates level 1 + level 2 = 2 RNG draws.
+    let draws0 = env.vm().rng.draws();
+    let v1 = env
+        .call(
+            "WillowGame.WillowPlayerController.GetExpPointsRequiredForLevel",
+            c,
+            vec![Value::Int(2)],
+            MissionScript::n_required,
+        )
+        .unwrap();
+    assert!(matches!(v1, Value::Int(_)));
+    assert_eq!(env.vm().rng.draws() - draws0, 2, "cold native call draws level 1 + level 2");
+
+    // Warm call: reuses cached level-1 baseline -> ONLY +1 RNG draw (total 3).
+    let v2 = env
+        .call(
+            "WillowGame.WillowPlayerController.GetExpPointsRequiredForLevel",
+            c,
+            vec![Value::Int(3)],
+            MissionScript::n_required,
+        )
+        .unwrap();
+    assert!(matches!(v2, Value::Int(_)));
+    assert_eq!(
+        env.vm().rng.draws() - draws0,
+        3,
+        "warm native call must reuse cached level-1 baseline with 0 extra RNG draws"
+    );
+
+    // Negative/zero level-1 baseline (constant -50.0, no def): returns -50 unchanged (proving full InitData path).
+    let mut neg_sv = env.vm().space.classes.struct_defaults(aid_ty).unwrap();
+    neg_sv.struct_mut().unwrap().fields[const_idx as usize] = Value::Float(-50.0);
+    neg_sv.struct_mut().unwrap().fields[scale_idx as usize] = Value::Float(1.0);
+    set(&mut env.vm().space, custom_globals, "ExpPointsRequiredForLevel", neg_sv).unwrap();
+    let neg_res = env
+        .call(
+            "WillowGame.WillowPlayerController.GetExpPointsRequiredForLevel",
+            c,
+            vec![Value::Int(5)],
+            MissionScript::n_required,
+        )
+        .unwrap();
+    assert_eq!(neg_res, Value::Int(-50), "non-positive level-1 baseline returns point unshifted");
 }
 
 /// The mission's reward natives: the game stage (0 without a region stage), the currency type of the reward, no
@@ -2821,6 +3009,63 @@ fn the_bridge_re_evaluates_kernel_registered_conditions_after_its_observers() {
         other => panic!("{other:?}"),
     }
     assert_eq!(*counts.borrow(), ["load", "status", "status"]);
+}
+
+/// Review r1 of #852 (MED-2): when `ow_combat::hit::Pack` registers before `MissionScript::new` (the combat-world /
+/// slice-gate order), `ow_combat::xp` is the single owner of `ExpEarn`, `GetMaxExpLevel`, and
+/// `GetExpPointsRequiredForLevel` in `ParityMode::Off` (zero duplicate registration, zero shadows), while
+/// `ParityMode::Reference` remains unchanged.
+#[test]
+fn off_combat_pack_and_mission_script_share_single_xp_owner() {
+    for mode in [ParityMode::Off, ParityMode::Reference] {
+        let dir = std::env::temp_dir().join(format!(
+            "ow-mission-xp-owner-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let files: Vec<(String, Vec<u8>)> = vec![
+            ("Core.upk".into(), core()),
+            ("Engine.upk".into(), engine()),
+            ("GearboxFramework.upk".into(), gearbox()),
+            ("WillowGame.upk".into(), willowgame()),
+            ("TestMission.upk".into(), mission_package(false, 0.0, false, false)),
+            ("TestDirector.upk".into(), director_package()),
+        ];
+        let borrowed: Vec<(&str, &[u8])> = files.iter().map(|(n, b)| (n.as_str(), b.as_slice())).collect();
+        let defs =
+            DefStore::from_synthetic(&dir, &borrowed, IdentityPolicy::FirstInScanOrder, mode).expect("synthetic store");
+        ow_vm::api::audit_new_vms(true);
+        let vm = Vm::new(ObjectSpace::new(), defs, Rc::new(AttributeSystem::standard().unwrap()), mode);
+        ow_vm::api::audit_new_vms(false);
+        let mut world = world(vm).expect("world");
+        ow_vm::natives_core::register(&mut world.vm).expect("core natives");
+        ow_combat::hit::Pack.register(&mut world.vm).expect("combat pack");
+        let name = PackageName::parse("TestMission").unwrap();
+        let mission = MissionSystem::new(&mut world.vm, &name, "ToyMission").expect("mission");
+        let script = MissionScript::new(&mut world, &mission).expect("bridge registers without duplicate XP keys");
+        assert_eq!(
+            ow_combat::xp::is_progression_registered(&world.vm),
+            mode == ParityMode::Off,
+            "Off XP ownership in {mode:?}"
+        );
+        let xp_shadows: Vec<_> = world
+            .vm
+            .native_shadows()
+            .into_iter()
+            .filter(|s| {
+                s.key.contains("ExpEarn")
+                    || s.key.contains("GetMaxExpLevel")
+                    || s.key.contains("GetExpPointsRequiredForLevel")
+            })
+            .collect();
+        assert!(xp_shadows.is_empty(), "zero XP native shadows in {mode:?}: {xp_shadows:#?}");
+        let f_max = world.vm.find_function("WillowGame.WillowPlayerController.GetMaxExpLevel").unwrap();
+        let max_level = world.vm.call(f_max, Some(script.player_controller()), vec![]).unwrap().ret;
+        assert_eq!(max_level, Value::Int(50));
+        drop(world);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[test]
