@@ -183,6 +183,12 @@ fn has_prop(vm: &Vm, o: ObjRef, name: &str) -> Result<bool, VmError> {
 pub(crate) fn read(vm: &Vm, o: ObjRef, name: &str) -> Result<Value, VmError> {
     let class = class_of(vm, o)?;
     let p = vm.space.prop(class, name).ok_or_else(|| script(format!("{} has no {name}", class_path(vm, class))))?;
+    if vm.defs.is_skipped_or_inherited(&vm.space, o, p) {
+        return Err(
+            NotYet::not_read(format!("{UNIT}: {}.{name} was skipped during decode", class_path(vm, class)), RECORD_GAPS)
+                .into(),
+        );
+    }
     Ok(vm.space.read(o, PropAddr::scalar(p))?.clone())
 }
 
@@ -238,7 +244,7 @@ fn cache_anim_nodes_native(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     for entry in ticks {
         if let Some(node) = object_of(&entry) {
             unloaded(c.vm, node)?;
-            if c.vm.space.classes.is_child_of(class_of(c.vm, node)?, slot_class) {
+            if c.vm.is_child_checked(class_of(c.vm, node)?, slot_class)? {
                 slot_nodes.push(Value::Object(Some(node)));
             }
         }
@@ -350,7 +356,7 @@ fn gather(vm: &Vm, root: ObjRef) -> Result<Vec<ObjRef>, VmError> {
     Ok(out)
 }
 
-/// Gathers morph nodes uniquely from `tree.RootMorphNodes` (`AnimTree::GetMorphNodes` -> `MorphNodeBase::GetNodes`,
+/// Gathers morph nodes uniquely from `tree.RootMorphNodes` (`AnimTree.GetMorphNodes` -> `MorphNodeBase.GetNodes`,
 /// `NATIVE_ANIM_TREE_COPY_GAPS.md` §2). Checks `unloaded` on every reached morph node.
 fn gather_morph_nodes(vm: &Vm, tree: ObjRef) -> Result<Vec<ObjRef>, VmError> {
     let mut seen = DetSet::new();
@@ -1135,7 +1141,7 @@ fn copy(vm: &mut Vm, component: ObjRef, plan: &Plan) -> Result<(ObjRef, DetMap<O
     Ok((root, map))
 }
 
-/// `SkeletalMeshComponent::FindMorphTarget(MorphTargetName)` (`NATIVE_ANIM_TREE_COPY_GAPS.md` §2): returns `None` when
+/// `SkeletalMeshComponent.FindMorphTarget(MorphTargetName)` (`NATIVE_ANIM_TREE_COPY_GAPS.md` §2): returns `None` when
 /// `name == NameId::NONE` or `MorphSets` is empty/unmatched; otherwise matches by `MorphTarget` object name.
 fn find_morph_target(vm: &Vm, component: ObjRef, name: NameId) -> Result<Option<ObjRef>, VmError> {
     if name == NameId::NONE || !has_prop(vm, component, "MorphSets")? {
@@ -1160,7 +1166,7 @@ fn find_morph_target(vm: &Vm, component: ObjRef, name: NameId) -> Result<Option<
     Ok(None)
 }
 
-/// `AnimTree::InitMorphNodes(SkelComp)` (`NATIVE_ANIM_TREE_COPY_GAPS.md` §2 item 3).
+/// `AnimTree.InitMorphNodes(SkelComp)` (`NATIVE_ANIM_TREE_COPY_GAPS.md` §2 item 3).
 fn init_morph_nodes(
     vm: &mut Vm,
     component: ObjRef,
@@ -1199,7 +1205,7 @@ fn init_morph_nodes(
     Ok(())
 }
 
-/// `AnimNode::BuildParentNodesArray()` on runtime tree `root` (`NATIVE_ANIM_TREE_COPY_GAPS.md` §5), iterative.
+/// `AnimNode.BuildParentNodesArray()` on runtime tree `root` (`NATIVE_ANIM_TREE_COPY_GAPS.md` §5), iterative.
 fn build_parent_nodes_array(vm: &mut Vm, root: ObjRef) -> Result<(), VmError> {
     enum Frame {
         Enter(ObjRef),

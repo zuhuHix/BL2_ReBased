@@ -54,7 +54,9 @@ existing bindings and adding zero `native_shadows()`):
    when `instance && mesh == Some(component)`.
 
 VM loader and binding preconditions (`EVENT_NOT_LOADED`, `cast_undefined`, `event_override`, and `NotPorted`
-checks) remain in place. `ParityMode::Reference` is unchanged.
+checks) remain in place, `anim_tree_copy::read` refuses direct or inherited skipped decode properties
+(`DefStore::is_skipped_or_inherited`) write-free with `NotYet { NotRead }`, and `CacheAnimNodes` uses
+`Vm::is_child_checked`. `ParityMode::Reference` is unchanged.
 
 ### Verification status
 

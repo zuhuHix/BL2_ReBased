@@ -3911,3 +3911,65 @@ fn copy_gaps_mistyped_morph_target_refuses_write_free_in_preflight() {
     let err = refused_clean(&mut x, comp, t.root);
     assert!(matches!(err, VmError::Script { .. }), "expected Script error write-free, got {err:?}");
 }
+
+/// Direct and inherited skipped decode properties (`DefStore::is_skipped_or_inherited`) refuse write-free with
+/// `NotYet { NotRead }` in `anim_tree_copy::read`.
+#[test]
+fn skipped_direct_and_inherited_properties_refuse_not_read_in_anim_tree_copy() {
+    use ow_defs::identity::IdentityPolicy;
+    use ow_package::testkit::reflect::Declarations;
+    use ow_package::testkit::{Export, PackageBuilder};
+
+    let mut d = Declarations::new(&["Bool"]);
+    let object = d.cls("Object", 0);
+    d.default_object(object, "Object");
+    let anim_tree = d.cls("AnimTree", object);
+    d.prop("Bool", anim_tree, "bRebuildAnimTickArray", 0);
+    d.default_object(anim_tree, "AnimTree");
+    let engine = d.build();
+
+    let mut p = PackageBuilder::new_empty();
+    let pkg_engine = p.add_import("Core", "Package", 0, "Engine");
+    let cls_tree = p.add_import("Core", "Class", pkg_engine, "AnimTree");
+    let none = p.none();
+
+    let mut arch_body = 0i32.to_le_bytes().to_vec();
+    arch_body.extend(p.tag("bRebuildAnimTickArray", "IntProperty", &[0u8; 8]));
+    arch_body.extend_from_slice(&none);
+    let arch = p.add_export(cls_tree, "Tree_DirectSkip", arch_body);
+
+    let mut child_body = 0i32.to_le_bytes().to_vec();
+    child_body.extend_from_slice(&none);
+    let mut child = Export::new(cls_tree, "Tree_InheritedSkip", child_body);
+    child.archetype = arch;
+    p.add_export_with(child);
+    let gd = p.build();
+
+    let dir = std::env::temp_dir().join(format!("ow-world-anim-tree-skip-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut defs = DefStore::from_synthetic(
+        &dir,
+        &[("Engine.upk", engine.as_slice()), ("GD_SkipTree.upk", gd.as_slice())],
+        IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+    )
+    .unwrap();
+    let mut space = ObjectSpace::new();
+    let load = |defs: &mut DefStore, space: &mut ObjectSpace, path: &str| {
+        let h = defs.find(space, &ow_core::ObjectPath::parse(path).unwrap()).unwrap().unwrap();
+        defs.load(space, h).unwrap()
+    };
+    let direct = load(&mut defs, &mut space, "GD_SkipTree.Tree_DirectSkip");
+    let inherited = load(&mut defs, &mut space, "GD_SkipTree.Tree_InheritedSkip");
+    let vm = Vm::new(space, defs, Rc::new(AttributeSystem::new_empty()), ParityMode::Off);
+
+    for (label, obj) in [("direct", direct), ("inherited", inherited)] {
+        let err = read(&vm, obj, "bRebuildAnimTickArray").unwrap_err();
+        assert!(
+            matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead),
+            "{label} skipped bRebuildAnimTickArray: {err:?}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
