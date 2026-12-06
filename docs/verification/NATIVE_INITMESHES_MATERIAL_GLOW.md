@@ -175,7 +175,7 @@ unchanged, and causes no class-code load (where #685 has landed):
 **Read since (2026-12-05, decision `2026-12-05-105`):** [NATIVE_MISSION_AND_EQUIP_GAPS.md](NATIVE_MISSION_AND_EQUIP_GAPS.md)
 section 3 settles open question 1 across the full 6-class `MaterialInterface` hierarchy (`DecalMaterial` shares
 `Material`'s implementation; `MaterialInstanceTimeVarying` curve and constant lookup plus `Parent` fallback decoded in
-full; `SetMaterial` explicitly zeroes newly grown `Materials` slots via `memset`; zero lazy loads and static
+full; `SetMaterial` explicitly zero-initializes newly grown `Materials` slots to `None`; zero lazy loads and static
 `MaterialExpressionScalarParameter` class check; all `UNVERIFIED` in the running game).
 
 ## Live checks that would confirm the rules (bl-sdk, the RTSE way; none run, no session granted)

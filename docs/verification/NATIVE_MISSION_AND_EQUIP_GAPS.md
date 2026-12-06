@@ -24,9 +24,9 @@ All binary rules were read locally from `Borderlands2.exe` with Ghidra 12.1.4 (h
 | `crates/ow-mission/src/balance_refresh.rs:138` (`SUBCLASS`) | `NotRead` | Complete 9-package census: `WillowPlayerController` has only one subclass (`WillowPendingLevelPlayerController`), which is pure UnrealScript (zero native class, zero vtable) and inherits the exact same current-playthrough virtual | Remove the strict-subclass `NotRead` guard; allow all `WillowPlayerController` subclasses (section 2.1) | high | UNVERIFIED |
 | `crates/ow-mission/src/balance_refresh.rs:141` (`NEGATIVE`) | `NotRead` | Native uses a signed `<` check (`playthrough < RegionBalanceData.Length`) and indexes directly into the dynamic array, tripping the fatal bounds assertion for any negative index | Reclassify negative playthrough index as `VmError.Script` (native fatal bounds check, not `NotRead`) (section 2.2) | high | UNVERIFIED |
 | `crates/ow-inventory/src/equip/material_natives.rs:301` (`scalar_lookup_of`) | `NotRead` | Complete 6-class `MaterialInterface` census: `DecalMaterial` shares `Material`'s exact implementation; `MaterialInstanceTimeVarying` decoded in full (constant or time-evaluated `InterpCurveFloat` with `bLoop`/`bNormalizeTime`, else `Parent` recursion under `ReentrantFlag`); no other subclasses exist | Add `DecalMaterial` (same as `Material`) and `MaterialInstanceTimeVarying` (section 3.1); classify any synthetic unknown native material subclass as `NotPorted` / `VmError.Script` | high | UNVERIFIED |
-| `crates/ow-inventory/src/equip/material_natives.rs:88, 283` (`SET_MATERIAL_NOT_LOADED`, `SCALAR_NOT_LOADED`, `expression_class_not_ready`) | `NotRead` | Verified zero lazy package loads in `MeshComponent.SetMaterial` and all 6 `MaterialInterface.GetScalarParameterValue` bodies (`MaterialExpressionScalarParameter` is a static C++ class pointer); also confirmed grown `Materials` entries are explicitly zeroed to `None` | Reclassify unloaded objects (`L88`) and unloaded `MaterialExpressionScalarParameter` (`L283`) as `NotPorted` / `LayerAbsent` (host residency boundary, not `NotRead`); upgrade `L160` grown-`None` from fitted to binary-confirmed (section 3.2) | high | UNVERIFIED |
+| `crates/ow-inventory/src/equip/material_natives.rs:88, 283` (`SET_MATERIAL_NOT_LOADED`, `SCALAR_NOT_LOADED`, `expression_class_not_ready`) | `NotRead` | Verified zero lazy package loads in `MeshComponent.SetMaterial` and all 6 `MaterialInterface.GetScalarParameterValue` bodies (`MaterialExpressionScalarParameter` is resolved statically); also confirmed grown `Materials` entries are explicitly zero-initialized to `None` | Reclassify unloaded objects (`L88`) and unloaded `MaterialExpressionScalarParameter` (`L283`) as `NotPorted` / `LayerAbsent` (host residency boundary, not `NotRead`); upgrade `L160` grown-`None` from fitted to binary-confirmed (section 3.2) | high | UNVERIFIED |
 | `crates/ow-inventory/src/equip.rs:505` (`external_slots`) | `NotRead` | Decoded `WillowInventory.ApplyExternalSlotEffectModifiers`: walks first `MaxSlotsActivated` `AttributeSlots` with `bActivated && bExternalSlot && !bRunEffectsAsSkill && AttributeToModify != None`, creates `Core.AttributeModifier`, resolves context (`OptionalOverrideContextSource` then `ContextSource`), adds with notifications on, appends to `out AttributeModifiers` | Implement `ApplyExternalSlotEffectModifiers` over the item's initialized `AttributeSlots` (matching `slots.rs` / `internal_slots.rs`), removing the `L505` `NotRead` (section 4.1) | high | UNVERIFIED |
-| `crates/ow-inventory/src/equip.rs:635` (`weapon_type_of`) | `NotRead` | Disassembled `WillowWeapon.CalculateWeaponBaseValues` script + verified `EvaluateInitializationData` on zeroed `AttributeInitializationData` returns `0.0`: writes base `0` / `0.0` (via `CombineForm.Vm5F`) to all 22 non-overheat attributes in exact script order (including second `InstantHitMomentum = effective * 100.0`) and skips the 3 overheat attributes | Implement the `WeaponTypeDefinition == None` zero-base path directly (or let the installed script run), removing `L635` `NotRead` (section 4.2) | high | UNVERIFIED |
+| `crates/ow-inventory/src/equip.rs:635` (`weapon_type_of`) | `NotRead` | Inspected `WillowWeapon.CalculateWeaponBaseValues` script + verified `EvaluateInitializationData` on zeroed `AttributeInitializationData` returns `0.0`: writes base `0` / `0.0` (via `CombineForm.Vm5F`) to all 22 non-overheat attributes in exact script order (including second `InstantHitMomentum = effective * 100.0`) and skips the 3 overheat attributes | Implement the `WeaponTypeDefinition == None` zero-base path directly (or let the installed script run), removing `L635` `NotRead` (section 4.2) | high | UNVERIFIED |
 | `crates/ow-inventory/src/equip.rs:38` (`AllParts` note) | documented unread iterator | `WillowItem.AllParts` and `WillowWeapon.AllParts` share one native iterator over part indices 0..10 in exact declared struct field order (indices 0..8 = 9 parts including material; indices 9..10 = Prefix, Title; `bool` false stops at 9) | Confirms `WEAPON_PART_FIELDS` and `ITEM_PART_FIELDS` declared order and name-part exclusion (section 4.3) | high | UNVERIFIED |
 
 ---
@@ -37,13 +37,12 @@ This closes `NATIVE_MISSION_LIST_BUILD.md` open questions 1 and 4 and all four `
 
 ### 1.1 When the build runs and what a second build does (`mission_list.rs:420`, `SECOND_BUILD`) — UNVERIFIED
 
-- **Exact hook:** `MissionTracker`'s build virtual overrides `Actor.Spawned` (the base `Actor` method that updates `CollisionType` from `bCollideActors`, `bBlockActors`, and `CollisionComponent`).
-- **Exact caller:** `World.SpawnActor` invokes `Actor.InitExecution()` and then immediately `Actor.Spawned()` (when not running in editor mode), right before `PreBeginPlay()`. It runs **exactly once per spawned `MissionTracker` actor**; it is not called during `PostLoad` or `BeginPlay` of a placed actor.
-- **Exact order inside `MissionTracker.Spawned`:**
-  1. Calls `BuildMissionList(MissionList)` (section 1.2–1.3).
-  2. Calls `NumberMissions(MissionList)` (section 1.4).
-  3. Chains to base `Actor.Spawned` (`CollisionType` update).
-- **What a second call does in native:** `BuildMissionList` does **not** empty `MissionList` before iterating `MissionDefinition` objects. Calling it a second time on a tracker whose `MissionList` is already populated resets `bGameStageLocked = false`, `MissionNumber = -1`, and `GameStage = 0` on every loaded `MissionDefinition`, binary-search-inserts a **second, duplicate zeroed record** immediately before each existing record, trims capacity, and then re-runs `NumberMissions`.
+- **Inputs:** A newly spawned `MissionTracker` actor (`this`) and the set of resident `MissionDefinition` objects.
+- **Observable results:** No return value. Populates `this.MissionList`, assigns `MissionNumber` across missions, and updates `CollisionType`.
+- **Side effects and observable ordering constraints:**
+  - `MissionTracker` overrides `Actor.Spawned` (the base `Actor` hook that updates `CollisionType` from `bCollideActors`, `bBlockActors`, and `CollisionComponent`), invoked by `World.SpawnActor` once per non-editor spawned actor strictly after `Actor.InitExecution()` and before `PreBeginPlay()` (not during `PostLoad` or `BeginPlay` of a placed actor).
+  - `MissionTracker.Spawned` runs `BuildMissionList(MissionList)`, then `NumberMissions(MissionList)`, and finally chains to base `Actor.Spawned`.
+  - `BuildMissionList` does **not** clear `MissionList` on entry: a second call on an already-populated tracker resets `bGameStageLocked = false`, `MissionNumber = -1`, and `GameStage = 0` on every resident `MissionDefinition`, inserts a duplicate zeroed record before each existing record via binary search, trims capacity, and re-runs `NumberMissions`.
 - **Off replacement:** Because `SpawnActor` invokes `Spawned` once per spawned tracker, preventing a second build in one world is a host lifecycle invariant (`VmError.Script` or `NotPorted`), not unread native behaviour (`NotRead`).
 
 ### 1.2 Zero lazy package loads (`mission_list.rs:167`, `NEEDS_LOAD`) — UNVERIFIED
@@ -63,28 +62,17 @@ This closes `NATIVE_MISSION_LIST_BUILD.md` open questions 1 and 4 and all four `
 
 ### 1.4 Step-6 bucket reorder pass edge (`mission_list.rs:341`, `EDGE`) — UNVERIFIED
 
-This resolves `NATIVE_MISSION_LIST_BUILD.md` section 3 step 6 and open question 4 with exact instruction-level precision.
+This resolves `NATIVE_MISSION_LIST_BUILD.md` section 3 step 6 and open question 4:
 
-In `NumberMissions`, after all side missions of a group are placed into buckets, the second pass runs over each bucket in index order:
-
-1. Snapshots `multi` = all missions currently in `bucket` with `Dependencies.len >= 2`, in current bucket order.
-2. For each mission `m` in `multi`:
-   - Builds `cand_indices` (an array of bucket indices) by scanning `m.Dependencies` in index order: for each dependency `dep` that currently appears in `bucket` at index `idx`, counts how many missions in `bucket` contain `dep` in their `Dependencies` array; if that count is strictly less than 2 (`< 2`, i.e., only `m` depends on `dep` within this bucket), appends `idx` to `cand_indices`.
-   - Finds `target` = the current bucket index of `m`.
-   - Loops while `cand_indices` is non-empty:
-     1. Picks `cand` = the maximum index in `cand_indices`.
-     2. Computes `prev_target = target - 1`.
-     3. If `cand != prev_target`:
-        - Reads `elem = bucket[cand]`.
-        - Inserts `elem` into `bucket` at index `target` (shifting `bucket[target..]` right by 1).
-        - Removes index `cand` from `bucket` **without adjusting `cand` for the insertion** (shifting `bucket[cand + 1..]` left by 1).
-     4. Removes `cand` from `cand_indices`.
-     5. Sets `target = prev_target`.
-3. Numbers every mission in `bucket` from index 0 upwards, incrementing the group's counter.
-
-**Confirmed behaviour of the `cand > target` edge (`mission_list.rs:341`):**
-- When `cand < target`, inserting at `target` leaves index `cand` untouched, so `remove(cand)` removes the original and lands `elem` cleanly at `target - 1`.
-- When **`cand > target`** (a candidate dependency sits *after* `m` in the bucket), `Borderlands2.exe` really executes the unadjusted-index defect: inserting at `target` shifts `m` to `target + 1` and shifts the original `elem` from `cand` to `cand + 1`, so `remove(cand)` deletes whatever mission previously sat at `cand - 1` (deleting `m` itself when `cand == target + 1`) and leaves two copies of `elem` in `bucket`!
+- **Inputs:** Each group's populated side-mission `bucket` array in index order, and each mission's `Dependencies` list.
+- **Observable results:** Reorders each bucket in place and then assigns sequential mission numbers from index `0` upwards while incrementing the group's counter.
+- **Side effects and observable ordering constraints:**
+  - Processes the snapshot of missions in `bucket` with `Dependencies.len >= 2` in their initial bucket order.
+  - For each such mission `m`, collects the bucket indices `cand_indices` of every dependency `dep` of `m` that currently sits in `bucket` and is depended on by strictly fewer than 2 missions in `bucket` (i.e., only `m` within this bucket), then moves candidates in descending index order (`cand = max(cand_indices)`), starting from `target = index_of(m)` and decrementing `target` by `1` per candidate.
+  - Whenever `cand != target - 1`, copies `elem = bucket[cand]`, inserts `elem` at `target` (shifting `bucket[target..]` right by 1), and removes index `cand` **without adjusting `cand` for the insertion**.
+  - **Confirmed behaviour of the `cand > target` edge (`mission_list.rs:341`):**
+    - When `cand < target`, inserting at `target` leaves index `cand` untouched, so removing `cand` removes the original and places `elem` cleanly at `target - 1`.
+    - When **`cand > target`** (a candidate dependency sits *after* `m` in the bucket), `Borderlands2.exe` exhibits the unadjusted-index defect: inserting at `target` shifts `m` to `target + 1` and shifts the original `elem` from `cand` to `cand + 1`, so removing unadjusted `cand` deletes whatever mission previously sat at `cand - 1` (deleting `m` itself when `cand == target + 1`) and leaves two copies of `elem` in `bucket`.
 - **Off replacement:** The native behaviour is now completely read and confirmed. An implementer lane can either reproduce the exact native `insert(target) + remove(cand)` loop verbatim or keep a defensive guard against this game defect as `VmError.Script` — in neither case is it `NotRead`.
 
 ---
@@ -125,33 +113,29 @@ Across all cooked packages and `Borderlands2.exe`, `Engine.MaterialInterface` ha
 | `Engine.MaterialInstanceConstant` | Checks `ReentrantFlag` -> walks `ScalarParameterValues` for exact `ParameterName` -> recurses on `Parent` with `ReentrantFlag` set/cleared -> else `false` |
 | `Engine.MaterialInstanceTimeVarying` | Time-varying scalar parameter lookup with `Parent` fallback (full rule below) |
 
-**Exact rule for `Engine.MaterialInstanceTimeVarying.GetScalarParameterValue(name ParameterName, out float OutValue)`:**
-1. **Re-entrancy guard:** If `ReentrantFlag` is set, return `false` immediately (`OutValue` untouched).
-2. **Own parameter lookup:** Scan `ScalarParameterValues` (`Array` of `MaterialInstanceTimeVarying.ScalarParameterValueOverTime`) in index order for the first entry `e` whose `ParameterName` equals the requested name (full Unreal `Name` comparison including instance number).
-3. **If a matching entry `e` is found:**
-   - If `e.ParameterValueCurve.Points` is empty (`len < 1`): write `OutValue = e.ParameterValue` and return `true`.
-   - Otherwise (`e.ParameterValueCurve.Points` is non-empty): check whether the entry is active: **`e.bAutoActivate` OR `this.bAutoActivateAll` OR `e.StartTime >= 0.0`**.
-     - If active:
-       1. Read current world `TimeSeconds` and compute `t = TimeSeconds - e.StartTime`.
-       2. If `e.CycleTime > 0.0`:
-          - If `e.bLoop`: `t = fmod(t, e.CycleTime)`; if `t < 0.0`, `t = t + e.CycleTime`.
-          - If `e.bNormalizeTime`: `t = t / e.CycleTime`.
-       3. Evaluate `e.ParameterValueCurve` (`Object.InterpCurveFloat`) at input `t` (default `0.0` if empty; clamped to `Points[0].OutVal` when `t <= Points[0].InVal` and `Points[last].OutVal` when `t >= Points[last].InVal`; between bracketing points `Points[i - 1]` and `Points[i]`, steps/interpolates according to `Points[i - 1].InterpMode` — constant, linear, or cubic Hermite using `LeaveTangent`/`ArriveTangent`).
-       4. Write `OutValue` and return `true`.
-     - If not active (curve has points, `StartTime < 0.0`, and neither `e.bAutoActivate` nor `this.bAutoActivateAll` is set): fall through to step 4 (`Parent`).
-4. **Parent fallback:** If `this.Parent != None`, set `ReentrantFlag`, call `Parent.GetScalarParameterValue(ParameterName, out OutValue)`, clear `ReentrantFlag`, and return the parent's result (in read-only Off mode, track visited instances in `asking` without mutating `ReentrantFlag`, matching `MaterialInstanceConstant`).
-5. Otherwise return `false` (`OutValue` untouched).
+**Behavioral contract for `Engine.MaterialInstanceTimeVarying.GetScalarParameterValue(name ParameterName, out float OutValue)`:**
 
-**Off replacement:** Add `Engine.DecalMaterial` (handled identically to `Engine.Material`) and `Engine.MaterialInstanceTimeVarying` (steps 1–5 above; if a curve entry with `InterpMode` cubic/auto requires world `TimeSeconds` when no world clock is present, that sub-case is `NotPorted`, not `NotRead`). Because no other `MaterialInterface` subclass exists in the game, classify any synthetic unknown native material subclass at `L301` as `NotPorted` or `VmError.Script`, not `NotRead`.
+- **Inputs:** Receiver `MaterialInstanceTimeVarying` (`this`, with `ReentrantFlag`, `bAutoActivateAll`, `ScalarParameterValues`, and `Parent`), `ParameterName` (full Unreal `Name` including instance number), current world `TimeSeconds` (when evaluating an active curve), and output float `OutValue`.
+- **Observable results:**
+  - Returns `false` immediately (leaving `OutValue` untouched) if `ReentrantFlag` is already set.
+  - Searches `ScalarParameterValues` (`Array` of `MaterialInstanceTimeVarying.ScalarParameterValueOverTime`) in ascending index order for the first entry `e` matching `ParameterName`:
+    - If `e.ParameterValueCurve.Points` is empty, writes `OutValue = e.ParameterValue` and returns `true`.
+    - If `e.ParameterValueCurve.Points` is non-empty and active (`e.bAutoActivate || this.bAutoActivateAll || e.StartTime >= 0.0`), evaluates `e.ParameterValueCurve` (`Object.InterpCurveFloat`) at `t = TimeSeconds - e.StartTime` (with `CycleTime > 0.0` applying positive modulo `fmod(t, CycleTime)` when `e.bLoop` is set, adding `CycleTime` if negative, and dividing by `CycleTime` when `e.bNormalizeTime` is set; curve evaluation clamps to `Points[0].OutVal` for `t <= Points[0].InVal` and `Points[last].OutVal` for `t >= Points[last].InVal`, interpolating between bracketing points according to `Points[i - 1].InterpMode`: constant, linear, or cubic Hermite using `LeaveTangent`/`ArriveTangent`), writes `OutValue`, and returns `true`.
+  - If no entry matches, or a matching curve entry is inactive (`StartTime < 0.0` and neither `e.bAutoActivate` nor `this.bAutoActivateAll` is set), falls back to `this.Parent.GetScalarParameterValue(ParameterName, out OutValue)` when `this.Parent != None`, returning the parent's result; otherwise returns `false` with `OutValue` untouched.
+- **Side effects and observable ordering constraints:**
+  - Guards `Parent` recursion by setting `ReentrantFlag` before delegating and clearing it on return (leaving `ReentrantFlag` unchanged after the call; in read-only Off mode, track visited instances in `asking` without mutating `ReentrantFlag`, matching `MaterialInstanceConstant`).
+  - Own `ScalarParameterValues` lookup strictly precedes `Parent` fallback, and `bLoop` wrapping precedes `bNormalizeTime` division when `CycleTime > 0.0`.
+
+**Off replacement:** Add `Engine.DecalMaterial` (handled identically to `Engine.Material`) and `Engine.MaterialInstanceTimeVarying` (per the behavioral contract above; if an active curve entry requires world `TimeSeconds` when no world clock is present, that sub-case is `NotPorted`, not `NotRead`). Because no other `MaterialInterface` subclass exists in the game, classify any synthetic unknown native material subclass at `L301` as `NotPorted` or `VmError.Script`, not `NotRead`.
 
 ### 3.2 Zero lazy loads and binary-confirmed grown `Materials` zeroing (`material_natives.rs:88, 160, 283`) — UNVERIFIED
 
 - **Zero lazy loads (`L88` `SET_MATERIAL_NOT_LOADED` / `SCALAR_NOT_LOADED`, `L283` `expression_class_not_ready`):**
   - Neither `MeshComponent.SetMaterial` nor any of the 6 `MaterialInterface.GetScalarParameterValue` implementations triggers any package or class load.
-  - `Material.GetScalarParameterValue` tests each non-null `Expressions` entry using a standard `IsA` superclass-chain walk against the static C++ class pointer `MaterialExpressionScalarParameter` (confirming `material_natives.rs:288` is exact, not merely fitted).
+  - `Material.GetScalarParameterValue` tests each non-null `Expressions` entry using a standard `IsA` superclass-chain check against `Engine.MaterialExpressionScalarParameter` (confirming `material_natives.rs:288` is exact, not merely fitted).
   - Therefore, encountering an unloaded object handle (`L88`, called from `L133`, `L242`, `L278`) or an unready `Engine.MaterialExpressionScalarParameter` class (`L283`) is a **host residency / preload boundary (`NotPorted` or `LayerAbsent`)**, not `NotRead`.
 - **Grown `Materials` entries confirmed zeroed to `None` (`material_natives.rs:160`):**
-  - Confirmed in `MeshComponent.SetMaterial`'s array growth callee: when `ElementIndex >= Materials.len`, the array grows by `(ElementIndex - Materials.len) + 1` elements and explicitly zeroes the entire newly added pointer range to zero (`None`) before writing `Materials[ElementIndex] = Material`. This upgrades `NATIVE_INITMESHES_MATERIAL_GLOW.md` open question 1 from "fitted" to binary-confirmed (still UNVERIFIED in the running game).
+  - Confirmed in `MeshComponent.SetMaterial`'s array growth path: when `ElementIndex >= Materials.len`, the array grows by `(ElementIndex - Materials.len) + 1` elements and explicitly zero-initializes the entire newly added slot range to `None` before writing `Materials[ElementIndex] = Material`. This upgrades `NATIVE_INITMESHES_MATERIAL_GLOW.md` open question 1 from "fitted" to binary-confirmed (still UNVERIFIED in the running game).
 
 ---
 
@@ -161,23 +145,12 @@ Across all cooked packages and `Borderlands2.exe`, `Engine.MaterialInterface` ha
 
 This closes `NATIVE_INVENTORY_EQUIP.md` ("Not read yet": `ApplyExternalSlotEffectModifiers`) and `equip.rs:505`. Note that `InitializeAttributeSlots` (`crates/ow-inventory/src/equip/slots.rs`) and `ApplyInternalSlotEffectModifiers` (`crates/ow-inventory/src/equip/internal_slots.rs`) are already implemented in the tree.
 
-- **Signature:** `native function ApplyExternalSlotEffectModifiers(Object ContextSource, int MaxSlotsActivated, out array<AppliedAttributeEffect> AttributeModifiers, optional Object OptionalOverrideContextSource)`.
-- **Rule (in exact order):**
-  1. If `MaxSlotsActivated <= 0`: return immediately (no-op).
-  2. Walk the first `MaxSlotsActivated` entries of the item's fixed `AttributeSlots` array (populated by `InitializeAttributeSlots`), in index order `0 .. MaxSlotsActivated` (clamped at the declared slot dimension in Off, matching `internal_slots.rs` B1).
-  3. A slot qualifies iff **all four** conditions hold:
-     - `bActivated == true`,
-     - `bExternalSlot == true`,
-     - `bRunEffectsAsSkill == false`, and
-     - `AttributeToModify != None`.
-  4. For each qualifying slot:
-     - Construct a new `Core.AttributeModifier` (outer = transient package) with `Type = slot.ModifierType` and `Value = slot.ComputedModifierValue`.
-     - Resolve the target context:
-       - If `OptionalOverrideContextSource != None`, call `AttributeToModify.ResolveContext(OptionalOverrideContextSource)`.
-       - If that returns `None` (or `OptionalOverrideContextSource == None`), fall back to `AttributeToModify.ResolveContext(ContextSource)`.
-     - If a non-null target context was resolved:
-       - Call `AttributeToModify.AddModifier(target_context, modifier, bSuppressNotification = false)` (change notifications **on**).
-       - If `AddModifier` returns `true`, **append** `Engine.AttributeEffect.AppliedAttributeEffect { Context: target_context, Attribute: AttributeToModify, Modifier: modifier }` to `out AttributeModifiers`.
+- **Inputs:** Receiver `WillowInventory` (`this`, with `AttributeSlots` populated by `InitializeAttributeSlots`), `ContextSource`, `MaxSlotsActivated`, mutable output array `AttributeModifiers` (`array<AppliedAttributeEffect>`), and optional `OptionalOverrideContextSource`.
+- **Observable results:** No return value. If `MaxSlotsActivated <= 0`, performs no work and leaves all state and `AttributeModifiers` untouched.
+- **Side effects and observable ordering constraints:**
+  - Walks the first `MaxSlotsActivated` entries of `this.AttributeSlots` in ascending index order `0 .. MaxSlotsActivated` (clamped at the declared slot dimension in Off, matching `internal_slots.rs` B1).
+  - A slot qualifies iff **all four** conditions hold: `bActivated == true`, `bExternalSlot == true`, `bRunEffectsAsSkill == false`, and `AttributeToModify != None`.
+  - For each qualifying slot in index order: constructs a `Core.AttributeModifier` (outer = transient package) with `Type = slot.ModifierType` and `Value = slot.ComputedModifierValue`; resolves target context by trying `AttributeToModify.ResolveContext(OptionalOverrideContextSource)` first when `OptionalOverrideContextSource != None` and falling back to `AttributeToModify.ResolveContext(ContextSource)` when null; if a non-null target context is resolved, invokes `AttributeToModify.AddModifier(target_context, modifier, bSuppressNotification = false)` (change notifications **on**) and, when `AddModifier` returns `true`, **appends** `Engine.AttributeEffect.AppliedAttributeEffect { Context: target_context, Attribute: AttributeToModify, Modifier: modifier }` to `out AttributeModifiers`.
 - **Differences from `ApplyInternalSlotEffectModifiers`:**
   - Checks `bExternalSlot == true` AND `bRunEffectsAsSkill == false` (whereas `ApplyInternalSlotEffectModifiers` checks `bExternalSlot == false` and ignores `bRunEffectsAsSkill`).
   - Does **not** read, remove from, clear, or append to `AppliedAttributeSlotEffects`.
