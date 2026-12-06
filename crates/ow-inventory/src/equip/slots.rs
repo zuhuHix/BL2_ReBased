@@ -295,7 +295,11 @@ fn evaluate_slot_pair(
 /// write, and the store is left as it was.
 fn require_loaded(vm: &Vm, o: ObjRef, what: &str) -> Result<(), VmError> {
     let entry = vm.space.heap.get(o)?;
-    let slotless = vm.space.classes.get_layout(entry.class).is_some_and(|l| l.slot_count() > 0 && entry.slots.is_empty());
+    let slotless = vm
+        .space
+        .classes
+        .get_layout(entry.class)
+        .is_none_or(|l| !l.is_defined() || (l.slot_count() > 0 && entry.slots.is_empty()));
     if vm.defs.is_unloaded(&vm.space, o) || vm.defs.is_failed(&vm.space, o) || slotless {
         return Err(NotYet::not_ported(
             format!(
@@ -364,6 +368,13 @@ fn static_array(vm: &Vm, item: ObjRef, name: &str, what: &str) -> Result<(PropId
     let p = vm.space.prop(class, name).ok_or_else(|| declared(&format!("declares no {name}")))?;
     let decl = vm.space.classes.decl(p).ok_or_else(|| declared(&format!("has no declaration for {name}")))?;
     let dim = u32::try_from(decl.array_dim).map_err(|_| declared(&format!("declares {name} with a negative dimension")))?;
+    if vm.parity == ParityMode::Off && vm.defs.is_skipped_or_inherited(&vm.space, item, p) {
+        return Err(NotYet::not_read(
+            format!("{what}: {}.{name} was skipped when decoded", ow_attr::eval::class_path(&vm.space, item)),
+            RECORD_GAPS,
+        )
+        .into());
+    }
     let kind = decl.kind.clone();
     let values = (0..dim)
         .map(|i| Ok(vm.space.read(item, PropAddr::element(p, i))?.clone()))
@@ -398,6 +409,13 @@ pub(crate) fn is_authority(vm: &Vm, item: ObjRef, what: &str) -> Result<bool, Vm
         _ => return Err(bad(what, "Role is not declared as an enum byte")),
     }
     .ok_or_else(|| bad(what, "Role's enum has no ROLE_Authority"))?;
+    if vm.parity == ParityMode::Off && vm.defs.is_skipped_or_inherited(&vm.space, item, p) {
+        return Err(NotYet::not_read(
+            format!("{what}: {}.Role was skipped when decoded", ow_attr::eval::class_path(&vm.space, item)),
+            RECORD_GAPS,
+        )
+        .into());
+    }
     match vm.space.read(item, PropAddr::scalar(p))? {
         Value::Byte(b) => Ok(usize::from(*b) == authority),
         other => Err(bad(what, format!("Role holds {}, not a byte", other.kind_name()))),

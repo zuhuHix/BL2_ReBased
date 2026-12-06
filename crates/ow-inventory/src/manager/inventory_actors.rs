@@ -67,6 +67,13 @@ fn object_link(vm: &Vm, o: ObjRef, name: &str) -> Result<Option<ObjRef>, VmError
             format!("{} declares {name} as something other than a scalar object reference (array_dim {})", path(), decl.array_dim),
         ));
     }
+    if vm.parity == ow_core::ParityMode::Off && vm.defs.is_skipped_or_inherited(space, o, p) {
+        return Err(NotYet::not_read(
+            format!("{WHAT}: {}.{name} was skipped when decoded", path()),
+            RECORD,
+        )
+        .into());
+    }
     match space.read(o, PropAddr::scalar(p))? {
         Value::Object(x) => Ok(*x),
         other => Err(bad(WHAT, format!("{name} holds {}, not an object", other.kind_name()))),
@@ -86,6 +93,13 @@ fn readied(vm: &Vm, entry: ObjRef) -> Result<bool, VmError> {
             format!("{} declares bReadied as something other than a scalar bool (array_dim {})", path(), decl.array_dim),
         ));
     }
+    if vm.parity == ow_core::ParityMode::Off && vm.defs.is_skipped_or_inherited(space, entry, p) {
+        return Err(NotYet::not_read(
+            format!("{WHAT}: {}.bReadied was skipped when decoded", path()),
+            RECORD,
+        )
+        .into());
+    }
     match space.read(entry, PropAddr::scalar(p))? {
         Value::Bool(b) => Ok(*b),
         other => Err(bad(WHAT, format!("bReadied holds {}, not a bool", other.kind_name()))),
@@ -96,7 +110,11 @@ fn readied(vm: &Vm, entry: ObjRef) -> Result<bool, VmError> {
 /// stand-in test is `ow-attr`'s `slotless_refusal` one (review of #736): an `Origin::Resource` object with no slots.
 fn loaded(vm: &Vm, entry: ObjRef) -> Result<(), VmError> {
     let o = vm.space.heap.get(entry)?;
-    let slotless = vm.space.classes.get_layout(o.class).is_some_and(|l| l.slot_count() > 0 && o.slots.is_empty());
+    let slotless = vm
+        .space
+        .classes
+        .get_layout(o.class)
+        .is_none_or(|l| !l.is_defined() || (l.slot_count() > 0 && o.slots.is_empty()));
     if vm.defs.is_unloaded(&vm.space, entry) || vm.defs.is_failed(&vm.space, entry) || slotless {
         return Err(NotYet::not_read(NOT_LOADED, RECORD).into());
     }
@@ -113,7 +131,12 @@ pub fn inventory_actors(
 ) -> Result<Vec<ObjRef>, VmError> {
     let base = match base {
         Some(b) => b,
-        None => vm.space.classes.by_path(FALLBACK).ok_or_else(|| VmError::from(NotYet::not_read(NO_FALLBACK, RECORD)))?,
+        None => vm
+            .space
+            .classes
+            .by_path(FALLBACK)
+            .filter(|&c| vm.space.classes.get_layout(c).is_some_and(|l| l.is_defined()))
+            .ok_or_else(|| VmError::from(NotYet::not_read(NO_FALLBACK, RECORD)))?,
     };
     let class = vm.space.heap.get(manager)?.class;
     let is_manager = vm.space.classes.by_path(MANAGER).is_some_and(|m| vm.space.classes.is_child_of(class, m));

@@ -700,7 +700,11 @@ pub fn compute(vm: &mut Vm, weapon: ObjRef) -> Result<Option<Card>, VmError> {
         loaded(vm, weapon_type)?;
     }
     let wt_entry = vm.space.heap.get(weapon_type)?;
-    let wt_slotless = vm.space.classes.get_layout(wt_entry.class).is_some_and(|l| l.slot_count() > 0 && wt_entry.slots.is_empty());
+    let wt_slotless = vm
+        .space
+        .classes
+        .get_layout(wt_entry.class)
+        .is_none_or(|l| !l.is_defined() || (l.slot_count() > 0 && wt_entry.slots.is_empty()));
     if vm.defs.is_unloaded(&vm.space, weapon_type) || wt_slotless {
         return Err(unloaded_type(vm, weapon_type));
     }
@@ -721,6 +725,13 @@ pub fn compute(vm: &mut Vm, weapon: ObjRef) -> Result<Option<Card>, VmError> {
     let count = slot_count(vm, weapon_type)?;
     let class = vm.space.heap.get(weapon)?.class;
     let p = vm.space.prop(class, "AttributeSlots").ok_or_else(|| bad(NATIVE, "the weapon declares no AttributeSlots"))?;
+    if vm.parity == ParityMode::Off && vm.defs.is_skipped_or_inherited(&vm.space, weapon, p) {
+        return Err(NotYet::not_read(
+            format!("{NATIVE}: {}.AttributeSlots was skipped when decoded", ow_attr::eval::class_path(&vm.space, weapon)),
+            GAPS_RECORD,
+        )
+        .into());
+    }
     let dim = vm.space.classes.decl(p).map(|d| d.array_dim).unwrap_or(0);
     let count = count.min(u32::try_from(dim).unwrap_or(0));
     let mut stats = Vec::new();
@@ -958,7 +969,7 @@ fn remap_default_context(vm: &Vm) -> Result<Option<ObjRef>, VmError> {
         .space
         .classes
         .get_layout(wi_obj.class)
-        .is_some_and(|l| wi_obj.slots.len() < l.slot_count() as usize);
+        .is_none_or(|l| !l.is_defined() || wi_obj.slots.len() < l.slot_count() as usize);
     if wi_short || vm.defs.is_unloaded(&vm.space, wi) || vm.defs.is_failed(&vm.space, wi) {
         return Err(NotYet::not_read(
             "WillowWeapon.CacheWeaponCard: WorldInfo is not loaded (a load is a write)",
@@ -981,6 +992,13 @@ fn remap_default_context(vm: &Vm) -> Result<Option<ObjRef>, VmError> {
             NATIVE,
             format!("WorldInfo.GRI is {:?} (array_dim {}), not a scalar object reference", decl.kind, decl.array_dim),
         ));
+    }
+    if vm.parity == ParityMode::Off && vm.defs.is_skipped_or_inherited(&vm.space, wi, p) {
+        return Err(NotYet::not_read(
+            format!("{NATIVE}: {}.GRI was skipped when decoded", ow_attr::eval::class_path(&vm.space, wi)),
+            GAPS_RECORD,
+        )
+        .into());
     }
     object_of(vm.space.read(wi, PropAddr::scalar(p))?, NATIVE)
 }

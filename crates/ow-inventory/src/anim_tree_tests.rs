@@ -884,3 +884,104 @@ fn non_anim_tree_template_checks_class_first_and_unmatched_anim_group_keeps_pct(
     assert_eq!(struct_fields(&elems[1])[0], Value::Object(Some(other_seq)));
     assert_eq!(struct_fields(&elems[1])[2], Value::Float(0.25), "unmatched group pct preserved");
 }
+
+#[test]
+fn off_skipped_inventory_anim_tree_and_slot_properties_refuse_write_free() {
+    use ow_defs::identity::IdentityPolicy;
+    use ow_package::testkit::Export;
+    use ow_package::testkit::reflect::Declarations;
+
+    let dir = std::env::temp_dir().join(format!("ow-inventory-anim-skipped-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let pkg = {
+        let mut d = Declarations::new(&["Object", "Int", "Bool", "Byte"]);
+        let object = d.cls("Object", 0);
+        let role_enum = d.enum_(object, "ENetRole", &["ROLE_None", "ROLE_SimulatedProxy", "ROLE_AutonomousProxy", "ROLE_Authority"]);
+        let inv = d.cls("Inventory", object);
+        d.prop("Object", inv, "Inventory", inv);
+        d.prop("Bool", inv, "bReadied", 0);
+        d.prop("Byte", inv, "Role", role_enum);
+        let mgr = d.cls("InventoryManager", object);
+        d.prop("Object", mgr, "InventoryChain", inv);
+
+        // Manager CDO with skipped InventoryChain (IntProperty vs ObjectProperty) + inherited child + clean override.
+        let mut bad_mgr = 0i32.to_le_bytes().to_vec();
+        bad_mgr.extend_from_slice(&d.p.tag("InventoryChain", "IntProperty", &1i32.to_le_bytes()));
+        bad_mgr.extend_from_slice(&d.none);
+        let bad_mgr_id = d.p.add_export(mgr, "Default__InventoryManager", bad_mgr);
+
+        let mut inh_mgr = 0i32.to_le_bytes().to_vec();
+        inh_mgr.extend_from_slice(&d.none);
+        let mut inh_mgr_exp = Export::new(mgr, "Mgr_Inherited", inh_mgr);
+        inh_mgr_exp.archetype = bad_mgr_id;
+        d.p.add_export_with(inh_mgr_exp);
+
+        let mut clean_mgr = 0i32.to_le_bytes().to_vec();
+        clean_mgr.extend_from_slice(&d.p.tag("InventoryChain", "ObjectProperty", &0i32.to_le_bytes()));
+        clean_mgr.extend_from_slice(&d.none);
+        let mut clean_mgr_exp = Export::new(mgr, "Mgr_CleanOverride", clean_mgr);
+        clean_mgr_exp.archetype = bad_mgr_id;
+        d.p.add_export_with(clean_mgr_exp);
+
+        // Inventory CDO with skipped Role (IntProperty vs ByteProperty) + inherited child.
+        let mut bad_inv = 0i32.to_le_bytes().to_vec();
+        bad_inv.extend_from_slice(&d.p.tag("Role", "IntProperty", &3i32.to_le_bytes()));
+        bad_inv.extend_from_slice(&d.none);
+        let bad_inv_id = d.p.add_export(inv, "Default__Inventory", bad_inv);
+
+        let mut inh_inv = 0i32.to_le_bytes().to_vec();
+        inh_inv.extend_from_slice(&d.none);
+        let mut inh_inv_exp = Export::new(inv, "Inv_Inherited", inh_inv);
+        inh_inv_exp.archetype = bad_inv_id;
+        d.p.add_export_with(inh_inv_exp);
+
+        d.p.build()
+    };
+    let defs = DefStore::from_synthetic(
+        &dir,
+        &[("Engine.upk", pkg.as_slice())],
+        IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+    )
+    .unwrap();
+    let mut vm = Vm::new(
+        ObjectSpace::new(),
+        defs,
+        Rc::new(AttributeSystem::new_empty()),
+        ParityMode::Off,
+    );
+    let mgr_cdo = vm
+        .defs
+        .find(&mut vm.space, &ow_core::ObjectPath::parse("Engine.Default__InventoryManager").unwrap())
+        .unwrap()
+        .unwrap();
+    let mgr_inh = vm
+        .defs
+        .find(&mut vm.space, &ow_core::ObjectPath::parse("Engine.Mgr_Inherited").unwrap())
+        .unwrap()
+        .unwrap();
+    let mgr_clean = vm
+        .defs
+        .find(&mut vm.space, &ow_core::ObjectPath::parse("Engine.Mgr_CleanOverride").unwrap())
+        .unwrap()
+        .unwrap();
+    let inv_inh = vm
+        .defs
+        .find(&mut vm.space, &ow_core::ObjectPath::parse("Engine.Inv_Inherited").unwrap())
+        .unwrap()
+        .unwrap();
+
+    let err_cdo = crate::manager::inventory_actors::inventory_actors(&vm, mgr_cdo, None, false).unwrap_err();
+    assert!(matches!(&err_cdo, VmError::NotYet(n) if n.missing == Missing::NotRead), "{err_cdo:?}");
+    let err_inh = crate::manager::inventory_actors::inventory_actors(&vm, mgr_inh, None, false).unwrap_err();
+    assert!(matches!(&err_inh, VmError::NotYet(n) if n.missing == Missing::NotRead), "{err_inh:?}");
+    assert!(crate::manager::inventory_actors::inventory_actors(&vm, mgr_clean, None, false).unwrap().is_empty());
+
+    let err_role = crate::equip::slots::is_authority(&vm, inv_inh, "test").unwrap_err();
+    assert!(matches!(&err_role, VmError::NotYet(n) if n.missing == Missing::NotRead), "{err_role:?}");
+    let err_read = crate::equip::read(&vm, inv_inh, "Role").unwrap_err();
+    assert!(matches!(&err_read, VmError::NotYet(n) if n.missing == Missing::NotRead), "{err_read:?}");
+
+    drop(vm);
+    let _ = std::fs::remove_dir_all(&dir);
+}

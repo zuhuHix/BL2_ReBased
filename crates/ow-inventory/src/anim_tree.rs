@@ -129,7 +129,7 @@ fn is_not_resident(vm: &Vm, o: ObjRef) -> Result<bool, VmError> {
         .space
         .classes
         .get_layout(x.class)
-        .is_some_and(|l| x.slots.len() < l.slot_count() as usize);
+        .is_none_or(|l| !l.is_defined() || x.slots.len() < l.slot_count() as usize);
     Ok(stand_in || vm.defs.is_unloaded(&vm.space, o) || vm.defs.is_failed(&vm.space, o))
 }
 
@@ -146,6 +146,13 @@ fn require_resident(vm: &Vm, o: ObjRef, label: &str) -> Result<(), VmError> {
 
 fn is_a_path(space: &ObjectSpace, o: ObjRef, target: &str) -> Result<bool, VmError> {
     let class = space.heap.get(o)?.class;
+    if !space.classes.get_layout(class).is_some_and(|l| l.is_defined()) {
+        return Err(NotYet::not_read(
+            format!("{WHAT}: class of {} is an undefined stub", ow_attr::eval::class_path(space, o)),
+            RECORD_GAPS,
+        )
+        .into());
+    }
     Ok(match space.classes.by_path(target) {
         Some(base) => space.classes.is_child_of(class, base),
         None => false,
@@ -549,12 +556,20 @@ fn preflight_owner_events(vm: &mut Vm, component: ObjRef, has_template: bool) ->
         None => false,
     };
     if has_template && !has_parent_anim {
-        let Some(f) = vm.find_method(class, POST_INIT_EVENT, state)? else {
+        let found = match vm.find_loaded_method(class, POST_INIT_EVENT, state) {
+            Some(f) => f,
+            None => vm.find_method(class, POST_INIT_EVENT, state)?,
+        };
+        let Some(f) = found else {
             return Err(bad(WHAT, NO_POST_INIT_EVENT));
         };
         vm.check_call(f, vec![Value::Object(Some(component))])?;
     }
-    let Some(f) = vm.find_method(class, EVENT, state)? else {
+    let found = match vm.find_loaded_method(class, EVENT, state) {
+        Some(f) => f,
+        None => vm.find_method(class, EVENT, state)?,
+    };
+    let Some(f) = found else {
         return Err(bad(WHAT, NO_EVENT));
     };
     vm.check_call(f, vec![Value::Object(Some(component))])?;
@@ -965,7 +980,11 @@ fn install_template(vm: &mut Vm, component: ObjRef, tp: TemplatePlan) -> Result<
             let x = vm.space.heap.get(owner)?;
             (x.class, x.state)
         };
-        let Some(f) = vm.find_method(class, POST_INIT_EVENT, state)? else {
+        let found = match vm.find_loaded_method(class, POST_INIT_EVENT, state) {
+            Some(f) => f,
+            None => vm.find_method(class, POST_INIT_EVENT, state)?,
+        };
+        let Some(f) = found else {
             return Err(bad(WHAT, NO_POST_INIT_EVENT));
         };
         vm.call(f, Some(owner), vec![Value::Object(Some(component))])?;
@@ -984,14 +1003,28 @@ fn notify_owner(vm: &mut Vm, component: ObjRef) -> Result<(), VmError> {
         let x = vm.space.heap.get(owner)?;
         (x.class, x.state)
     };
-    let Some(f) = vm.find_method(class, EVENT, state)? else {
+    let found = match vm.find_loaded_method(class, EVENT, state) {
+        Some(f) => f,
+        None => vm.find_method(class, EVENT, state)?,
+    };
+    let Some(f) = found else {
         return Err(bad(WHAT, NO_EVENT));
     };
     vm.call(f, Some(owner), vec![Value::Object(Some(component))])?;
     Ok(())
 }
 
-/// `e` after the first write: a `NotYet` marked once, its kind and record kept; any other error unchanged.
+fn anim_marks(vm: &Vm) -> (u64, u64, u64, u64) {
+    (
+        vm.space.heap.committed_writes(),
+        vm.rng.draws(),
+        vm.defs.load_transitions(),
+        vm.class_code_loads(),
+    )
+}
+
+/// `e` after the first write or class-code load: a `NotYet` marked once, its kind and record kept; any other error
+/// unchanged.
 fn after_writes(e: VmError) -> VmError {
     match e {
         VmError::NotYet(n) => n.after_partial_writes().into(),
@@ -1002,8 +1035,9 @@ fn after_writes(e: VmError) -> VmError {
 /// `SetAnimTreeTemplate(NewTemplate)` on `component` in Off (module documentation).
 pub fn set_anim_tree_template(vm: &mut Vm, component: ObjRef, template: Option<ObjRef>) -> Result<(), VmError> {
     let plan = preflight(vm, component, template)?;
-    preflight_owner_events(vm, component, plan.template.is_some())?;
+    let before = anim_marks(vm);
     let run = |vm: &mut Vm| -> Result<(), VmError> {
+        preflight_owner_events(vm, component, plan.template.is_some())?;
         clear_anim_tree(vm, component, &plan)?;
         // Section 6.4 step 1: unconditionally clear bForceNonThreadedSkelUpdate right after ClearAnimTree.
         write(vm, component, "bForceNonThreadedSkelUpdate", Value::Bool(false), WHAT)?;
@@ -1013,7 +1047,7 @@ pub fn set_anim_tree_template(vm: &mut Vm, component: ObjRef, template: Option<O
         }
         notify_owner(vm, component)
     };
-    run(vm).map_err(after_writes)
+    run(vm).map_err(|e| if anim_marks(vm) != before { after_writes(e) } else { e })
 }
 
 fn native(c: &mut NativeCall<'_>) -> Result<Value, VmError> {

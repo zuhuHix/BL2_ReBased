@@ -67,6 +67,14 @@ checks:
      remapping, `InitAnimTree(true)` including `bRebuildAnimTickArray` slot-child truncation, `ParentNodes` rebuild,
      `AnimTickArray` / `SkelControlTickArray`, `Owner.PostInitAnimTree` before `bAnimTreeInitialised = true`, and
      `Owner.AnimTreeUpdated` last).
+6. **Pre-Sol skipped-decode, stub, and method-lookup hardening (`Off` only):**
+   - Guarded Off semantic property reads via `DefStore::is_skipped_or_inherited` -> write-free typed `NotYet::NotRead`
+     in `equip.rs::read` (covering `anim_tree.rs`, `equip/{card,slots,value}.rs`), `equip/card.rs` (`AttributeSlots`,
+     `WorldInfo.GRI`), `equip/slots.rs` (`static_array`, `is_authority`), `manager/inventory_actors.rs`, and
+     `manager.rs` (`item_actors_in`).
+   - Strengthened residency and fallback-class checks against undefined class stubs (`!layout.is_defined()`), switched
+     `anim_tree.rs` owner event lookups (`PostInitAnimTree`, `AnimTreeUpdated`) to `Vm::find_loaded_method` fast path
+     before `Vm::find_method`, and tracked `vm.class_code_loads()` across `set_anim_tree_template`'s partial-write mark.
 
 ## Verification
 
