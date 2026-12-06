@@ -164,6 +164,22 @@ future Off implementations of all 19 remaining unread/partial/unported Link 14 n
 awaiting implementation) and approved Hub rulings L14-R1..L14-R3 (Option A) (including `Actor.SetLocation` in
 `ResurrectAtLocation`). No code changed, so no measured number moved. UNVERIFIED in game. Decision `2026-12-05-11`.
 
+**ANALYST-ATTR-EVAL-GAPS (2026-12-05, pc-hummer, docs only, on docs/native-attr-eval-gaps from main 36afe7232):**
+AI-assisted (Antigravity). `NATIVE_ATTR_EVAL_GAPS.md` supplies clean-room behavioral contracts analyzing all 13 listed
+`NotRead` stops in `crates/ow-attr/src/eval.rs` (docs-only; runtime refusals remain on `main` awaiting an implementer
+PR): (1) every native read walk over `ValueResolverChain` (`GetValue`, `GetBaseValue`, `GetValueFromContext`,
+`GetBaseValueFromContext`, `GetValues`, `GetBaseValues`) skips null entries and continues with the running value
+unchanged (retiring all 4 read-path `None` `NotRead`s and keeping `walk_set_base_value` in lockstep with
+`preflight_set_base_value`); (2) across all nine cooked script packages, `Engine.AttributeDefinitionMultiContext` extends
+`AttributeDefinitionBase` (not `AttributeDefinition`, zero subclasses) and `Engine.AttributeMultiContextResolver` has
+only two classes (`AttributeMultiContextResolver` no-op and `WeaponAttributeMultiContextResolver`, which resolves a
+`Controller` via base `Controller.Pawn` or uses a `Pawn` directly and appends `Weapon` and, only when `Weapon` is set,
+`OffHandWeapon`); `ResolveContexts` returns empty without running `ContextResolverChain` when `MultiContextResolver` is
+absent and otherwise runs `ContextResolverChain` first, while passing an `AttributeDefinitionMultiContext` to
+single-value `GetValue` / `GetBaseValue` returns `BadData`; and (3) `load_free_refusal`, `slotless_refusal`, `resident`,
+and `refuse_unloaded` (`PREFLIGHT_UNLOADED`) are reclassified from `NotRead` to `NotPorted`. Zero code changed, so no
+measured number moved. UNVERIFIED in game. Decision `2026-12-05-63`.
+
 **ANALYST-ADD-HIT-LOCATION (2026-12-05, pc-hummer, docs only, on docs/native-add-hit-location from main ef0b55b3):**
 AI-assisted (Antigravity). NATIVE_ADD_HIT_LOCATION.md supplies clean-room evidence for follow-up Off implementations on
 the final tails of Links 3/5 and Link 14: (1) `WillowAIPawn.AddHitLocation(vector)` resolves the root
