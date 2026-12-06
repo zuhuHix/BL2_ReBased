@@ -176,7 +176,7 @@ and running-provider state), `run.rs` (`BehaviorBase.RunBehaviors` discards `Nex
 `Engine.IInstanceData` / `Engine.InstanceDataHelper` entry kinds and script dispatch, `StaticGetAllBehaviorContexts`
 append semantics plus parameter-order correction putting `Contexts` at index 1, `GearboxFramework.GearboxAnimDefinition`
 `OnStart`/`OnServerStart` notifying `Actor.GeneratedEvents` rather than advancing due threads, and
-`SpecialMoveComponent.CanPlayBehaviorData` `PlayLocal` using `Actor.GetAPawn()` + direct C++
+`SpecialMoveComponent.CanPlayBehaviorData` `PlayLocal` using `Engine.Pawn` ownership + direct native
 `Controller.IsLocalPlayerController()`), and `pawn_providers.rs` (`WillowAIPawn.InitializeBehaviorProviders`,
 idempotent duplicate provider registration, `ProcessReplicatedBehaviorConsumerState` deterministic bit-index apply
 step, and direct confirmation of `DefaultHitRegion` list membership and

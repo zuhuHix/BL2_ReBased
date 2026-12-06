@@ -128,19 +128,18 @@ the wrapper intercepts transitions through the sequence's `BeforeEnable` and `Be
   `BehaviorSequenceEnableByMultipleConditions` inside another would always evaluate that child as false: an outer
   `EMCL_AND` would veto enable and an outer `EMCL_OR` would not veto disable.)
 - **BeforeEnable(handle, record) (true vetoes):**
-  1. When `Operator == EMCL_AND`: walks `EnableConditions` in order; for each non-None child whose
-     `LinkedBehaviorSequences` contains `(handle, record)`, calls that child's `Evaluate(handle, record)`. If **any**
-     linked child returns false, immediately returns **true (veto)** without calling any child's `BeforeEnable`.
-  2. When `Operator == EMCL_OR`, or after all linked children evaluated true under `EMCL_AND`: walks `EnableConditions`
-     in order; for each non-None child linked to `(handle, record)`, calls that child's `BeforeEnable(handle, record)`
-     (ignoring its return value). Always returns **false (allow)**.
+  - Under `Operator == EMCL_AND`, checks `Evaluate(handle, record)` on each non-None linked child in `EnableConditions`
+    order; if any linked child evaluates false, immediately returns **true (veto)** without notifying any child's
+    `BeforeEnable`.
+  - Under `Operator == EMCL_OR`, or once every linked child evaluates true under `EMCL_AND`, notifies `BeforeEnable` on
+    each non-None linked child in `EnableConditions` order (ignoring child return values) and returns **false (allow)**.
 - **BeforeDisable(handle, record) (true vetoes):**
-  1. When `Operator == EMCL_OR`: walks `EnableConditions` in order; for each non-None child whose
-     `LinkedBehaviorSequences` contains `(handle, record)`, calls that child's `Evaluate(handle, record)`. If **any**
-     linked child returns true, immediately returns **true (veto)** without calling any child's `BeforeDisable`.
-  2. When `Operator == EMCL_AND`, or after all linked children evaluated false under `EMCL_OR`: walks
-     `EnableConditions` in order; for each non-None child linked to `(handle, record)`, calls that child's
-     `BeforeDisable(handle, record)` (ignoring its return value). Always returns **false (allow)**.
+  - Under `Operator == EMCL_OR`, checks `Evaluate(handle, record)` on each non-None linked child in `EnableConditions`
+    order; if any linked child evaluates true, immediately returns **true (veto)** without notifying any child's
+    `BeforeDisable`.
+  - Under `Operator == EMCL_AND`, or once every linked child evaluates false under `EMCL_OR`, notifies `BeforeDisable`
+    on each non-None linked child in `EnableConditions` order (ignoring child return values) and returns **false
+    (allow)**.
 - **AlreadyEnabled:** no-op.
 
 **Interaction with child reactions:** during `AfterLink` (and on later mission notifications), each linked child
@@ -194,11 +193,11 @@ All three hooks on `BehaviorSequenceEnableByMission` run only on non-client net 
 `bCreateWaypoint` is true, and **never veto** sequence activation or deactivation:
 
 - **Shared waypoint creation (`CreateWaypoint(Actor)`):**
-  1. If the actor is an `Engine.Pawn` (`GetAPawn() != None`) and either `Actor.bDeleteMe` or `Pawn.bIsDead` is set,
-     returns immediately without creating a waypoint.
-  2. Constructs a `WillowGame.MissionObjectiveWaypointComponent`, sets its `WaypointInfo.ObjectiveDef` to
-     `LinkedObjective`, copies `ObjectiveSetRestrictions` onto it, attaches it to the actor (`AttachComponent`), and
-     registers it with the world's `MissionTracker` under `LinkedMission`.
+  - If the actor is an `Engine.Pawn` subclass and either `Actor.bDeleteMe` or `Pawn.bIsDead` is set, returns
+    immediately without creating a waypoint.
+  - Otherwise constructs a `WillowGame.MissionObjectiveWaypointComponent`, sets its `WaypointInfo.ObjectiveDef` to
+    `LinkedObjective`, copies `ObjectiveSetRestrictions` onto it, attaches it to the actor (`AttachComponent`), and
+    registers it with the world's `MissionTracker` under `LinkedMission`.
 - **BeforeEnable(handle, record):** walks `LinkedBehaviorSequences` for every entry matching `handle`; for each entry
   whose sequence record is currently disabled, if `LinkedObjective != None` and the consumer resolves to an
   `Engine.Actor`, calls `CreateWaypoint(actor)`. Returns false (never vetoes).
@@ -222,12 +221,12 @@ dummy's `FireDamage`, `AmpDamage`, and `Slagged` sequences) without constructing
 ### 2.6 `WorldInfo == None`, running providers, and complete `pass2.rs` disposition
 
 - **`WorldInfo == None` (`pass2.rs:276`):** in the native binary, `BehaviorSequenceEnableByMission`'s `Link` reads the
-  net mode from the global world's persistent level (`GWorld`'s level `WorldInfo.NetMode`), and `AfterLink` fetches
-  `WorldInfo` from `GWorld`'s `GetWorldInfo()` (not from `consumer.WorldInfo`). When `GWorld` or its `WorldInfo` is
-  null, `AfterLink` does nothing (no tracker -> condition is linked, never registered, sequence remains as pass 1 left
-  it). In the port, if `consumer.WorldInfo` is `None`, the implementer should check a VM/world-level `WorldInfo` if
-  available; if no `WorldInfo` exists at all, treat as "no tracker" (after confirming non-client or keeping `NotRead`
-  only if net mode is genuinely unknowable without a `WorldInfo`).
+  net mode from the global world's persistent level (`WorldInfo.NetMode`), and `AfterLink` fetches the global world's
+  `WorldInfo` (not `consumer.WorldInfo`). When the global world or its `WorldInfo` is null, `AfterLink` does nothing
+  (no tracker -> condition is linked, never registered, sequence remains as pass 1 left it). In the port, if
+  `consumer.WorldInfo` is `None`, the implementer should check a VM/world-level `WorldInfo` if available; if no
+  `WorldInfo` exists at all, treat as "no tracker" (after confirming non-client or keeping `NotRead` only if net mode
+  is genuinely unknowable without a `WorldInfo`).
 - **Running / lent-out provider (`pass2.rs:360`):** in the native engine, sequence state records live directly on the
   consumer's process list and are never lent out while a behavior runs. Re-entrant pass-2 registration or condition
   re-evaluation reads and updates each sequence record's enabled bit in place (a running thread whose sequence becomes
@@ -284,9 +283,9 @@ This closes `NATIVE_RUN_BEHAVIORS.md` open question 2, `NATIVE_BEHAVIOR_CONTEXT.
 - **How native code queries `Engine.IInstanceData`:**
   - The native first queries the object for `Engine.IInstanceData`. If the object does not implement
     `Engine.IInstanceData`, the query yields no entries.
-  - Otherwise, the C++ interface thunk invokes the UnrealScript method
+  - Otherwise, the interface thunk invokes the UnrealScript method
     **`bool GetInstanceData(name DataName, out array<InstanceDataUnion> InstanceData)`** on the object via normal
-    script event dispatch (`ProcessEvent`), passing an empty local `InstanceData` array.
+    script event dispatch, passing an empty local `InstanceData` array.
   - In cooked packages, `GetInstanceData` is implemented in UnrealScript across `Engine.Controller`, `WillowPawn`,
     `WillowPlayerPawn`, `WillowAIPawn`, `WillowWeapon`, `ActionSkill`, `DeathtrapActionSkill`, `ScorpioActionSkill`,
     `WillowInteractiveObject`, `WillowVendingMachine`, `WillowMind`, `WillowPlayerController`, `WillowItem`,
@@ -342,8 +341,8 @@ This settles `run.rs:565` and corrects a bug in `NATIVE_BEHAVIOR_CONTEXT.md` and
   **append** every produced object onto whatever `Contexts` already contains.
 - **Parameter-order correction (critical):** `NATIVE_BEHAVIOR_CONTEXT.md` (summary table) mistakenly listed
   `out array<Object> Contexts` last, and `run.rs:560` copied that (`Contexts` at index 6, `ContextData` at index 1).
-  In `Engine.upk`, in `BehaviorBase.ApplyBehavior` bytecode, and in `execStaticGetAllBehaviorContexts`, the actual
-  declaration order is:
+  In `Engine.upk`, in `BehaviorBase.ApplyBehavior` bytecode, and in native argument decoding for
+  `StaticGetAllBehaviorContexts`, the actual declaration order is:
 
   `StaticGetAllBehaviorContexts(Object DebugCaller, out array<Object> Contexts, BehaviorContextData ContextData,`
   `Object SelfObject, Object MyInstigatorObject, Object OtherEventParticipantObject,`
@@ -367,29 +366,28 @@ This closes and corrects `NATIVE_RUN_BEHAVIORS.md` open question 3 and removes `
   `BehaviorKernel.ActivateBehaviorEventFromScript`). It then resolves the consumer as an `Engine.Actor` and, when
   `Actor.GeneratedEvents` (`array<SequenceEvent>`) is non-empty, walks each non-`None` `SequenceEvent` in index order
   and invokes its C++ behavior-event virtual with `(actor, eventName, linkId = -1)` (an empty no-op on base
-  `Engine.SequenceEvent` and non-overriding subclasses such as `SeqEvent_PopulatedActor`, and activating Kismet via
-  `CheckActivate(actor, None, false, ...)` on `WillowGame.WillowSeqEvent_CustomEvent` when `EventName == eventName`).
+  `Engine.SequenceEvent` and non-overriding subclasses such as `SeqEvent_PopulatedActor`, and activating the Kismet
+  custom event on `WillowGame.WillowSeqEvent_CustomEvent` when `EventName == eventName`).
   This step does **not** advance due behavior-kernel threads (correcting `NATIVE_RUN_BEHAVIORS.md`).
 
 ### 3.5 `SpecialMoveComponent.CanPlayBehaviorData` `PlayLocal` (UNVERIFIED)
 
 This closes `run.rs:690`, `:704`, `:721` and corrects `NATIVE_RUN_BEHAVIORS.md` section 4:
 
-- **Owner actor (`SMI`):** `CanPlayBehaviorData` checks that `SMI` is non-None and calls `SMI`'s C++ `GetActor()`
-  method to obtain the owning `Engine.Actor` (on `WillowInteractiveObject` and the other `SpecialMoveInterface`
-  implementers — `GearboxPawn`, `WillowPopulationPoint`, `WillowVehicle` — `GetActor()` returns the implementing actor
-  itself).
+- **Owner actor (`SMI`):** `CanPlayBehaviorData` checks that `SMI` is non-None and obtains the owning `Engine.Actor`
+  through `SMI`'s actor getter (on `WillowInteractiveObject` and the other `SpecialMoveInterface` implementers —
+  `GearboxPawn`, `WillowPopulationPoint`, `WillowVehicle` — this returns the implementing actor itself).
 - **`PlayServer` / `PlayClient`:** reads `owner.WorldInfo.NetMode`; `PlayServer` matches `NetMode != NM_Client`, and
   `PlayClient` matches `NetMode == NM_Client`.
-- **`PlayLocal` — owner-to-pawn step (closes `:690`):** calls the C++ virtual `Actor.GetAPawn()` on the owner actor:
+- **`PlayLocal` — owner-to-pawn step (closes `:690`):** resolves the owning actor as a pawn:
   - On every `Engine.Pawn` subclass (including `GearboxPawn`, `WillowPawn`, `WillowAIPawn`, `WillowPlayerPawn`, and
-    `WillowVehicle`, since `Vehicle` extends `Pawn`), `GetAPawn()` returns `this`.
-  - On every non-`Engine.Pawn` actor (including `WillowInteractiveObject` and `WillowPopulationPoint`), `GetAPawn()`
-    returns `None`, so `PlayLocal` evaluates to **false**.
+    `WillowVehicle`, since `Vehicle` extends `Pawn`), returns `this`.
+  - On every non-`Engine.Pawn` actor (including `WillowInteractiveObject` and `WillowPopulationPoint`), returns `None`,
+    so `PlayLocal` evaluates to **false**.
 - **`PlayLocal` — controller check (closes `:704`, `:721`; corrects `NATIVE_RUN_BEHAVIORS.md` and `run.rs`):**
-  - If the pawn is non-None and `Pawn.Controller` is non-None, native `CanPlayBehaviorData` calls the direct C++
-    virtual **`Controller.IsLocalPlayerController()`** — **not** `IsLocalController()`, and **not** through
-    UnrealScript `ProcessEvent`!
+  - If the pawn is non-None and `Pawn.Controller` is non-None, native `CanPlayBehaviorData` calls the direct native
+    virtual **`Controller.IsLocalPlayerController()`** — **not** `IsLocalController()`, and **not** through UnrealScript
+    event dispatch!
   - On `Engine.Controller` and non-`PlayerController` subclasses (including `WillowMind`), `IsLocalPlayerController()`
     unconditionally returns **false**. (In contrast, `IsLocalController()` returns true for AI controllers on authority
     or standalone worlds!)
@@ -471,22 +469,22 @@ This settles `NATIVE_INITIALIZE_BEHAVIOR_PROVIDERS.md` open question 2 ("the rep
   - Otherwise runs the inner apply step below and returns **false** (clears `bNeedToApplyThisState` when called from
     `WillowPawn.InitializeBehaviorProviders` step 3).
 - **Inner apply step (reads `ReplicatedBehaviorConsumerState`: `bIsProcessSuspended`, `BehaviorSequenceEnabledFlags`):**
-  1. **Sequence enable bitmask:** walks every sequence record of the consumer process in registration order. For each
-     record with replication bit index `< 32`, computes `desired` as whether bit `bit_index` of
-     `BehaviorSequenceEnabledFlags` is set (`((BehaviorSequenceEnabledFlags >> bit_index) & 1) != 0`).
-     If `desired` differs from the record's current enabled bit:
-     - when currently disabled (`desired == true`), calls the kernel's shared **enable** routine (same as pass 1 /
-       `ChangeBehaviorSequenceActivationStatus` Enable: runs `BeforeEnable` veto hook, mutex disable, sets enabled bit,
-       updates replicated snapshot, fires `OnBehaviorSequenceEnabled`);
-     - when currently enabled (`desired == false`), calls the kernel's shared **disable** routine (same as
-       `ChangeBehaviorSequenceActivationStatus` Disable: runs `BeforeDisable` veto hook, fires
-       `OnBehaviorSequenceDisabled`, clears enabled bit, updates replicated snapshot).
-     Records with bit index `>= 32` are untouched.
-  2. **Process suspension:**
-     - If `bIsProcessSuspended` is false and the process is currently suspended: transitions process state to running
-       and calls the replicated-state snapshot helper.
-     - If `bIsProcessSuspended` is true and the process is currently running: transitions process state to suspended
-       and calls the replicated-state snapshot helper.
+  - **Sequence enable bitmask:** walks every sequence record of the consumer process in registration order. For each
+    record with replication bit index `< 32`, computes `desired` as whether bit `bit_index` of
+    `BehaviorSequenceEnabledFlags` is set (`((BehaviorSequenceEnabledFlags >> bit_index) & 1) != 0`). If `desired`
+    differs from the record's current enabled bit:
+    - when currently disabled (`desired == true`), runs the kernel's shared **enable** routine (same as pass 1 /
+      `ChangeBehaviorSequenceActivationStatus` Enable: runs `BeforeEnable` veto hook, mutex disable, sets enabled bit,
+      updates replicated snapshot, fires `OnBehaviorSequenceEnabled`);
+    - when currently enabled (`desired == false`), runs the kernel's shared **disable** routine (same as
+      `ChangeBehaviorSequenceActivationStatus` Disable: runs `BeforeDisable` veto hook, fires
+      `OnBehaviorSequenceDisabled`, clears enabled bit, updates replicated snapshot).
+    Records with bit index `>= 32` are untouched.
+  - **Process suspension (after sequence bitmask updates):**
+    - If `bIsProcessSuspended` is false and the process is currently suspended: transitions process state to running and
+      updates the replicated-state snapshot.
+    - If `bIsProcessSuspended` is true and the process is currently running: transitions process state to suspended and
+      updates the replicated-state snapshot.
 - **Replicated-state snapshot helper:** on non-client net modes (`NetMode != NM_Client`), fetches the consumer's
   `ReplicatedBehaviorConsumerState` through `IBehaviorConsumer`, writes the process's current 32-bit enabled-sequence
   mask into `BehaviorSequenceEnabledFlags` and `(state == suspended)` into `bIsProcessSuspended`, and marks the
@@ -657,7 +655,7 @@ provider registration, sequence toggle, or script callback (`GetObjectiveBit`, `
      - `GetAllInstanceDataObjects` appends `[A, CompB]` (skipping `None`) and returns true.
    - `GetInstanceData` returning `[IDT_Object(None)]`: `GetFirstInstanceDataObject(..., Default)` returns `None`
      (overwriting `Default`), while `GetAllInstanceDataObjects` appends nothing and returns false.
-   - `InstanceDataHelper.GetInstanceDataState` appends matching entries by exact `FName` without clearing the out array.
+   - `InstanceDataHelper.GetInstanceDataState` appends matching entries by exact name (and numeric suffix) without clearing the out array.
 8. **`GearboxAnimDefinition.OnStart` / `OnServerStart`:**
    - Consumer with empty `GeneratedEvents`: fires `OnStart` / `OnServerStart` on the anim definition's provider only.
    - Consumer with a `WillowSeqEvent_CustomEvent` whose `EventName` matches `OnStart`: refuses with `LayerAbsent`
