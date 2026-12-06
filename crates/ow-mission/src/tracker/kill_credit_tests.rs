@@ -4281,3 +4281,129 @@ fn sol_r2_f8_reference_load_state_rejects_failed_status_and_subset_lines() {
     );
     assert_eq!(off_env.mission.active_sub_sets(), vec!["ClosureMission.SetB"]);
 }
+
+/// Regression for minimal `MissionDefinition` schemas (like `tests/behavior_test.py`) that omit undeclared optional
+/// properties (`bRepeatable`, `bPlotCritical`, `Dependencies`, `ObjectiveDefs`): Off activation, live mutations to
+/// `bActivateInitialObjectiveSet`/`InitialObjectiveSet`, and objective updates still succeed cleanly while declared
+/// classes retain strict `scalar_*` checks.
+#[test]
+fn minimal_mission_definition_schema_activates_and_updates_while_declared_schema_stays_strict() {
+    use ow_defs::identity::IdentityPolicy;
+    use ow_package::testkit::reflect::toy_array_of;
+    use ow_package::testkit::script::ScriptToy;
+
+    let wg_bytes = {
+        let mut t = ScriptToy::with_imports(&[
+            "Class",
+            "BoolProperty",
+            "IntProperty",
+            "ObjectProperty",
+            "ArrayProperty",
+        ]);
+        let obj = t.class("Object", 0);
+        let mission = t.class("MissionDefinition", obj);
+        toy_array_of(&mut t, mission, "ObjectiveSetDefs", "Object", obj);
+        t.prop("Object", mission, "InitialObjectiveSet", 0, obj);
+        t.prop("Object", mission, "BehaviorProvider", 0, obj);
+        t.prop("Bool", mission, "bActivateInitialObjectiveSet", 0, 0);
+        let set_c = t.class("MissionObjectiveSetDefinition", obj);
+        toy_array_of(&mut t, set_c, "ObjectiveDefinitions", "Object", obj);
+        t.prop("Bool", set_c, "bCanCompleteMission", 0, 0);
+        let obj_c = t.class("MissionObjectiveDefinition", obj);
+        t.prop("Int", obj_c, "ObjectiveCount", 0, 0);
+        t.build()
+    };
+
+    let mission_bytes = {
+        let mut p = PackageBuilder::new_empty();
+        let wg_pkg = p.add_import("Core", "Package", 0, "WillowGame");
+        let m_cls = p.add_import("Core", "Class", wg_pkg, "MissionDefinition");
+        let set_cls = p.add_import("Core", "Class", wg_pkg, "MissionObjectiveSetDefinition");
+        let obj_cls = p.add_import("Core", "Class", wg_pkg, "MissionObjectiveDefinition");
+        let m_ref = p.add_export(m_cls, "ToyMission", Vec::new());
+        let mut o_tags = 0i32.to_le_bytes().to_vec();
+        o_tags.extend(p.int_tag("ObjectiveCount", 2));
+        o_tags.extend(p.none());
+        let mut o_exp = ow_package::testkit::Export::new(obj_cls, "Count2", o_tags);
+        o_exp.outer = m_ref;
+        let o_ref = p.add_export_with(o_exp);
+        let mut s_tags = 0i32.to_le_bytes().to_vec();
+        s_tags.extend(p.array_tag("ObjectiveDefinitions", 1, &o_ref.to_le_bytes()));
+        s_tags.extend(p.bool_tag("bCanCompleteMission", true));
+        s_tags.extend(p.none());
+        let mut s_exp = ow_package::testkit::Export::new(set_cls, "SetA", s_tags);
+        s_exp.outer = m_ref;
+        let s_ref = p.add_export_with(s_exp);
+        let mut m_tags = 0i32.to_le_bytes().to_vec();
+        m_tags.extend(p.array_tag("ObjectiveSetDefs", 1, &s_ref.to_le_bytes()));
+        m_tags.extend(p.object_tag("InitialObjectiveSet", s_ref));
+        m_tags.extend(p.bool_tag("bActivateInitialObjectiveSet", true));
+        m_tags.extend(p.none());
+        p.set_payload(m_ref, m_tags);
+        p.build()
+    };
+
+    let dir = std::env::temp_dir().join(format!("ow_mission_minimal_schema_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("WillowGame.upk"), &wg_bytes).unwrap();
+    std::fs::write(dir.join("TestMission.upk"), &mission_bytes).unwrap();
+
+    let pkg = ow_core::PackageName::parse("TestMission").unwrap();
+
+    // 1. Live bActivateInitialObjectiveSet == true activates SetA and updates Count2.
+    {
+        let defs = DefStore::open(dir.clone(), IdentityPolicy::FirstInScanOrder, ParityMode::Off).unwrap();
+        let mut vm = Vm::new(
+            ObjectSpace::new(),
+            defs,
+            std::rc::Rc::new(AttributeSystem::new_empty()),
+            ParityMode::Off,
+        );
+        let sys = MissionSystem::new(&mut vm, &pkg, "ToyMission").unwrap();
+        assert!(sys.can_start(&DetSet::new(), &vm).unwrap());
+        assert!(sys.accept(&mut vm, &DetSet::new()).unwrap());
+        assert_eq!(sys.active_set(), "ToyMission.SetA");
+        assert!(sys.update_objective(&mut vm, "Count2", 0).unwrap());
+        assert!(sys.update_objective(&mut vm, "Count2", 0).unwrap());
+        assert_eq!(sys.status(), crate::tracker::Status::ReadyToTurnIn);
+    }
+
+    // 2. Live mutation to bActivateInitialObjectiveSet = false is respected before accept.
+    {
+        let defs = DefStore::open(dir.clone(), IdentityPolicy::FirstInScanOrder, ParityMode::Off).unwrap();
+        let mut vm = Vm::new(
+            ObjectSpace::new(),
+            defs,
+            std::rc::Rc::new(AttributeSystem::new_empty()),
+            ParityMode::Off,
+        );
+        let sys = MissionSystem::new(&mut vm, &pkg, "ToyMission").unwrap();
+        let def = sys.definition();
+        let m_cls = vm.space.heap.get(def).unwrap().class;
+        let p_act = vm.space.prop(m_cls, "bActivateInitialObjectiveSet").unwrap();
+        vm.space.write(def, PropAddr::scalar(p_act), Value::Bool(false)).unwrap();
+        assert!(sys.accept(&mut vm, &DetSet::new()).unwrap());
+        assert_eq!(sys.active_set(), "", "live bActivateInitialObjectiveSet=false must skip SetA");
+    }
+
+    // 3. Declared schema keeps strict ObjectiveDefs membership enforcement.
+    {
+        let mut env = build_closure_env(ParityMode::Off, false);
+        assert!(env.mission.accept(&mut env.world.vm, &DetSet::new()).unwrap());
+        let def = env.mission.definition();
+        let m_cls = env.world.vm.space.heap.get(def).unwrap().class;
+        let p_defs = env.world.vm.space.prop(m_cls, "ObjectiveDefs").unwrap();
+        env.world
+            .vm
+            .space
+            .write(def, PropAddr::scalar(p_defs), Value::array(Vec::new()))
+            .unwrap();
+        assert!(
+            !env.mission.update_objective(&mut env.world.vm, "KillStatObj", 0).unwrap(),
+            "declared ObjectiveDefs must still strictly gate UpdateObjective"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

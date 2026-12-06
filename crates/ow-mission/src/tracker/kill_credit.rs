@@ -208,6 +208,20 @@ pub(crate) fn scalar_bool(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<
     }
 }
 
+pub(crate) fn optional_scalar_bool(
+    vm: &Vm,
+    o: ObjRef,
+    name: &str,
+    default: bool,
+    what: &str,
+) -> Result<bool, VmError> {
+    match optional_scalar_prop(vm, o, name, what)? {
+        None => Ok(default),
+        Some((Value::Bool(b), PropKind::Bool)) => Ok(b),
+        Some(_) => Err(script_err(what, format!("{}.{name} is not a scalar Bool", class_path(vm, o)))),
+    }
+}
+
 pub(crate) fn scalar_byte(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<u8, VmError> {
     match scalar_prop(vm, o, name, what)? {
         (Value::Byte(b), PropKind::Byte { .. }) => Ok(b),

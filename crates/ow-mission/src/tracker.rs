@@ -1239,7 +1239,9 @@ impl MissionSystem {
         }
         let def = self.inner.definition;
         kill_credit::resident(vm, def, what, kill_credit::RECORD)?;
-        let defs = kill_credit::scalar_array(vm, def, "ObjectiveDefs", what)?;
+        let Some(defs) = kill_credit::optional_scalar_array(vm, def, "ObjectiveDefs", what)? else {
+            return Ok(true);
+        };
         for d in &defs {
             if !matches!(d, Value::Object(_)) {
                 return Err(kill_credit::script_err(
@@ -1322,19 +1324,20 @@ impl MissionSystem {
             const WHAT: &str = "MissionTracker.CanStartMission";
             let def = self.inner.definition;
             kill_credit::resident(vm, def, WHAT, kill_credit::RECORD)?;
-            let repeatable = kill_credit::scalar_bool(vm, def, "bRepeatable", WHAT)?;
-            let deps_vals = kill_credit::scalar_array(vm, def, "Dependencies", WHAT)?;
-            let obj_defs = kill_credit::scalar_array(vm, def, "ObjectiveDefs", WHAT)?;
-            for entry in &obj_defs {
-                if !matches!(entry, Value::Object(_)) {
-                    return Err(kill_credit::script_err(
-                        WHAT,
-                        format!("ObjectiveDefs element holds {}, expected Object", entry.kind_name()),
-                    )
-                    .into());
+            let repeatable = kill_credit::optional_scalar_bool(vm, def, "bRepeatable", false, WHAT)?;
+            let deps_vals = kill_credit::optional_scalar_array(vm, def, "Dependencies", WHAT)?.unwrap_or_default();
+            if let Some(obj_defs) = kill_credit::optional_scalar_array(vm, def, "ObjectiveDefs", WHAT)? {
+                for entry in &obj_defs {
+                    if !matches!(entry, Value::Object(_)) {
+                        return Err(kill_credit::script_err(
+                            WHAT,
+                            format!("ObjectiveDefs element holds {}, expected Object", entry.kind_name()),
+                        )
+                        .into());
+                    }
                 }
             }
-            let _ = kill_credit::scalar_object(vm, def, "InitialObjectiveSet", WHAT)?;
+            let _ = kill_credit::optional_scalar_object(vm, def, "InitialObjectiveSet", WHAT)?;
             let mut live_deps_met = true;
             for dep in &deps_vals {
                 match dep {
@@ -1807,18 +1810,9 @@ impl MissionSystem {
             kill_credit::resident(vm, weapon_def, WHAT, kill_credit::RECORD)?;
             kill_credit::check_not_skipped(vm, weapon_def, "MissionObjective", WHAT)?;
         }
-        let live_activate_initial = match kill_credit::optional_scalar_prop(vm, def, "bActivateInitialObjectiveSet", WHAT)? {
-            None => true,
-            Some((Value::Bool(b), ow_object::layout::PropKind::Bool)) => b,
-            Some(_) => {
-                return Err(kill_credit::script_err(
-                    WHAT,
-                    "MissionDefinition.bActivateInitialObjectiveSet is not a scalar Bool",
-                )
-                .into());
-            }
-        };
-        let live_initial_obj = kill_credit::scalar_object(vm, def, "InitialObjectiveSet", WHAT)?;
+        let live_activate_initial =
+            kill_credit::optional_scalar_bool(vm, def, "bActivateInitialObjectiveSet", true, WHAT)?;
+        let live_initial_obj = kill_credit::optional_scalar_object(vm, def, "InitialObjectiveSet", WHAT)?;
         let live_initial_path = match live_initial_obj {
             None => String::new(),
             Some(init_obj) => {
@@ -1906,8 +1900,8 @@ impl MissionSystem {
             const WHAT: &str = "MissionTracker.SetMissionStatus";
             let _ = self.validate_sets_for_activation(vm)?;
             let def = self.inner.definition;
-            let rep = kill_credit::scalar_bool(vm, def, "bRepeatable", WHAT)?;
-            let plot = kill_credit::scalar_bool(vm, def, "bPlotCritical", WHAT)?;
+            let rep = kill_credit::optional_scalar_bool(vm, def, "bRepeatable", false, WHAT)?;
+            let plot = kill_credit::optional_scalar_bool(vm, def, "bPlotCritical", false, WHAT)?;
             if kickoff_guards.is_authority
                 && kickoff_guards.has_tracked_mission
                 && !plot
@@ -2035,7 +2029,7 @@ impl MissionSystem {
         };
         const WHAT: &str = "MissionTracker.SetActiveMission";
         kill_credit::resident(vm, mission_obj, WHAT, kill_credit::RECORD)?;
-        let plot_critical = kill_credit::scalar_bool(vm, mission_obj, "bPlotCritical", WHAT)?;
+        let plot_critical = kill_credit::optional_scalar_bool(vm, mission_obj, "bPlotCritical", false, WHAT)?;
         if !guards.is_authority {
             return Ok(false);
         }
