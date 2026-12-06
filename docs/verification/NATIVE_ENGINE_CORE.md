@@ -4,6 +4,11 @@ AI-assisted (Claude), analyst lane G3. Read from the game executable with Ghidra
 words; no decompiler output, pseudo-code or listing structure is reproduced here. **Every rule is UNVERIFIED in the
 running game** unless a line says how it was confirmed. Nothing in this note was confirmed in the running game.
 
+> **Read since (2026-12-05, decision `2026-12-05-111`):** [NATIVE_COMBAT_TIMERS_AND_RECENT_DAMAGE_GAPS.md](NATIVE_COMBAT_TIMERS_AND_RECENT_DAMAGE_GAPS.md)
+> section 3 analyzes the four listed `timers.rs` `NotRead` stops (`L212`, `L224`, `L258`, `L265`): `Engine.Actor` timer
+> update semantics for negative rates and looping timers due > `i32::MAX` times (implementation pending; `UNVERIFIED`
+> in the running game).
+
 Scope: the stock Core/Engine natives the script VM needs first to run gameplay script. Lane C1 owns MissionTracker, lane
 G1 loot and G2 behavior/population; where a native belongs to them it is only named. The existing VM (`src/natives_core.cpp`)
 implements `GotoState`/`GetStateName`/`IsInState` as a name-only approximation and `Enable`/`Disable` as no-ops; the mover
@@ -156,18 +161,23 @@ Runs once per actor tick with that tick's delta seconds (see the tick order sect
      - Each callback is a normal script call on the target object with every parameter zero-initialised (so timer
        functions with parameters get zeros).
      - After each callback: if the actor was destroyed, stop; if `Rate` became 0 (script cleared it) the entry is
-       removed; if `Count` became exactly 0 (script re-set the same timer, which resets `Count`) the entry is kept even
-       though it was a non-loop timer.
-     - After the callbacks, a due non-loop entry (or one whose function was missing) is removed, unless the re-set case
-       above kept it.
+       removed; otherwise if post-callback `Count == 0.0` (either because the callback re-set the same timer or because a
+       paused negative-rate one-shot was already at `Count == 0.0`), the entry is kept even though it was a non-loop
+       timer.
+     - After the callbacks, a due non-loop entry (or one whose function was missing) is removed unless the post-callback
+       `Count == 0.0` check above kept it (while actor destruction stops the pass and `Rate == 0.0` removes the entry).
    - Entries that are not due are left alone.
-- **Implementer checklist:** strict greater-than; loop catch-up fires several times per pass; non-loop entries disappear
-  after their single firing unless the callback re-armed the same timer; clearing inside a callback removes at the next
-  check without index shifts; callbacks run with zeroed arguments; the pass is stopped by actor destruction.
-- **Open:** negative rates (a negative rate makes the "due" test true on every pass, and the loop count is then the
-  integer part of a negative or infinite quotient; the code does not guard it, so a faithful port should not either, but
-  this was not traced); whether the delta handed to the actor tick has already been multiplied by `CustomTimeDilation`
-  and the world's `TimeDilation` was not located (see Open at the end).
+- **Implementer checklist:** strict greater-than; loop catch-up fires several times per pass; a due non-loop entry is
+  removed after its single firing unless post-callback `Count == 0.0` (with actor destruction stopping the pass and
+  `Rate == 0.0` removing the entry, so a paused negative-rate one-shot at `Count == 0.0` can fire and stay registered
+  without re-arming); clearing inside a callback removes at the next check without index shifts; callbacks run with
+  zeroed arguments; the pass is stopped by actor destruction.
+- **Open:** negative rates and loop-count truncation overflow were read in
+  [NATIVE_COMBAT_TIMERS_AND_RECENT_DAMAGE_GAPS.md](NATIVE_COMBAT_TIMERS_AND_RECENT_DAMAGE_GAPS.md) section 3 (decision
+  `2026-12-05-111`, `UNVERIFIED` in game): the due test is strictly `Count > Rate` (so `Count <= Rate` is not due),
+  and due looping timers with negative rates or `Count / Rate >= 2^31` compute a signed 32-bit truncated count `<= 0`
+  (firing `0` callbacks while updating `Count`); whether the delta handed to the actor tick has already been multiplied
+  by `CustomTimeDilation` and the world's `TimeDilation` remains open (see Open at the end).
 
 ### Actor tick order (authoritative actors) and where timers fit
 Read from the actor's tick routine and its authoritative branch. For an actor whose `RemoteRole` is not simulated proxy and
@@ -264,7 +274,9 @@ is marked dirty for replication.
 ### Actor.Destroy
 - **Signature:** no parameters, returns bool.
 - **Does:** asks the world to destroy this actor with no forced network destroy and level modification allowed, and returns
-  the routine's result: true when the actor was destroyed or already being destroyed, false when it was refused.
+  the routine's result: true when the actor was destroyed or is already marked `bDeleteMe` at entry (see
+  [NATIVE_ACTOR_DESTROY_REENTRANT.md](NATIVE_ACTOR_DESTROY_REENTRANT.md) §2 for actors whose destruction is still
+  active with `bPendingDelete` set and `bDeleteMe` clear), false when it was refused.
 - **Refusals (return false):** actor is `bStatic` or `bNoDelete`; actor is already destroyed (this one returns true);
   the actor is not authority and is not a "net temporary" actor.
 - **Destroy routine, in order (inferred as the world's destroy):**
@@ -284,12 +296,18 @@ is marked dirty for replication.
      unbased (the list is copied first, then cleared); each actor in `Touching` whose own touching list includes this actor
      gets an untouch (script `UnTouch` is sent through the normal touch-removal routine); then `SetOwner(None)`
      (which sends `LostChild` to the old owner); then the world and, if present, the net driver are told so they drop the
-     actor. After each step the routine stops if the actor was already finalised.
+     actor. *(The earlier summary "After each step the routine stops if the actor was already finalised" is superseded
+     by [NATIVE_ACTOR_DESTROY_REENTRANT.md](NATIVE_ACTOR_DESTROY_REENTRANT.md) §2: the five exact `bDeleteMe` completion
+     checkpoints are after `EndState`, after receiver `Base` unbasing, immediately after emptying `Attached`, after each
+     reciprocal `EndTouch`, and after `SetOwner(None)` — not immediately after `Destroyed()` or
+     `PostScriptDestroyed()`.)*
   7. The actor is removed from the level list, `bDeleteMe` is set, the component list is cleared and finalised.
 - **Calls into script, in order:** Kismet destroyed events, `EndState`, `Destroyed`, `UnTouch` on touched actors,
   `LostChild` on the old owner.
-- **Edge cases:** destroying inside `BeginState`, `EndState` or `Destroyed` is tolerated: every later step re-checks the
-  destroyed flag. In a world that has not begun play the destroy is the simplified editor path (not read).
+- **Edge cases:** destroying inside `BeginState`, `EndState` or `Destroyed` is tolerated (see
+  [NATIVE_ACTOR_DESTROY_REENTRANT.md](NATIVE_ACTOR_DESTROY_REENTRANT.md) §2 for the exact five `bDeleteMe` completion
+  checkpoints, superseding the earlier "every later step re-checks" summary). In a world that has not begun play the
+  destroy is the simplified editor path (not read).
 - **Implementer checklist:** `Destroy` on a destroyed actor returns true; static and no-delete actors refuse; the event
   order above; clear `Attached` bases and untouch neighbours; `LifeSpan` expiry calls the same routine with no extra
   script event (there is no `LifeSpanExpired` event in this tick path).
