@@ -272,8 +272,12 @@ fn willowgame() -> Vec<u8> {
     // The mission data.
     let mission = t.class("MissionDefinition", object);
     toy_array_of(&mut t, mission, "ObjectiveSetDefs", "Object", object);
+    toy_array_of(&mut t, mission, "ObjectiveDefs", "Object", object);
+    toy_array_of(&mut t, mission, "Dependencies", "Object", object);
     t.prop("Object", mission, "InitialObjectiveSet", 0, object);
     t.prop("Bool", mission, "bActivateInitialObjectiveSet", 0, 0);
+    t.prop("Bool", mission, "bRepeatable", 0, 0);
+    t.prop("Bool", mission, "bPlotCritical", 0, 0);
     let aid = toy_struct(&mut t, 0, "AttributeInitializationData", None);
     t.prop("Float", aid, "BaseValueConstant", 0, 0);
     t.prop("Object", aid, "BaseValueAttribute", 0, object);
@@ -301,8 +305,9 @@ fn willowgame() -> Vec<u8> {
     t.prop("Bool", objective, "bObjectiveIsOptional", 0, 0);
 
     // The tracker and the replication info.
-    let tracker = t.class("MissionTracker", object);
+    let tracker = t.class("MissionTracker", actor);
     t.prop("Bool", tracker, "bDataValidated", 0, 0);
+    t.prop("Object", tracker, "ActiveMission", 0, object);
     let pair = [param("Object", "InMission", 0, object), param("Object", "WillowPC", CPF_OPT, object)];
     let activate = native(&mut t, tracker, "ActivateMission", &pair, None, NATIVE);
     let complete = native(&mut t, tracker, "CompleteMission", &pair, None, NATIVE);
@@ -626,6 +631,7 @@ fn startup(health: bool) -> Vec<u8> {
     p.set_payload(provider, payload);
     let mut tags = 0i32.to_le_bytes().to_vec();
     tags.extend(p.array_tag("ObjectiveSetDefs", 1, &set.to_le_bytes()));
+    tags.extend(p.array_tag("ObjectiveDefs", 1, &objective.to_le_bytes()));
     tags.extend(p.object_tag("InitialObjectiveSet", set));
     tags.extend(p.bool_tag("bActivateInitialObjectiveSet", true));
     tags.extend(p.object_tag("BehaviorProvider", provider));

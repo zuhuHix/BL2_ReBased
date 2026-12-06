@@ -65,8 +65,14 @@ pub(crate) fn find_sequence(
                 return Err((reads.not_loaded)(vm, sequence, "the anim sequence"));
             }
             let name = (reads.name)(vm, sequence, "SequenceName")?;
-            if name != NameId::NONE && vm.space.names.text(name).eq_ignore_ascii_case(target) {
-                return Ok(Some(sequence));
+            if name != NameId::NONE {
+                let text = vm.space.names.get(name).ok_or_else(|| VmError::Script {
+                    function: "FindAnimSequence".to_string(),
+                    message: format!("SequenceName holds unknown NameId {name:?}"),
+                })?;
+                if text.eq_ignore_ascii_case(target) {
+                    return Ok(Some(sequence));
+                }
             }
         }
     }

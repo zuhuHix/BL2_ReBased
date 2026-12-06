@@ -41,7 +41,7 @@
 
 use std::rc::Rc;
 
-use ow_core::{DetMap, NotYet};
+use ow_core::{DetMap, DetSet, NotYet};
 use ow_object::ids::ObjRef;
 use ow_object::layout::PropKind;
 use ow_object::value::Value;
@@ -194,9 +194,13 @@ fn build(vm: &Vm, skeleton: &Rc<ReferenceSkeleton>, lists: &[Value], mut out: Ar
             continue;
         }
         out.index[bone] = byte;
-        // The copy's gather refused a loop before this runs (#557's rule), so the chain ends.
+        // Reject a repeat within this chain defensively (separate lists may still share an acyclic tail).
+        let mut chain_seen = DetSet::new();
         let mut next = head;
         while let Some(c) = next {
+            if !chain_seen.insert(c) {
+                return Err(script("a skeletal control list that loops back on itself".into()));
+            }
             control_fields(vm, c)?;
             let now = match tags.get(&c) {
                 Some(&t) => t,
