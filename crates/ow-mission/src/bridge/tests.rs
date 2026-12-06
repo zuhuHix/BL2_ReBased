@@ -1540,18 +1540,67 @@ fn combat_and_mission_dialog_trigger_event_compose_in_either_order() {
                 let vm = env.vm();
                 if combat_first {
                     ow_combat::hit::Pack.register(vm).unwrap();
+                    ow_behavior::kernel::register_get_behavior_context(vm).unwrap();
                     s.bind_use(vm).unwrap();
                 } else {
                     s.bind_use(vm).unwrap();
                     ow_combat::hit::Pack.register(vm).unwrap();
+                    ow_behavior::kernel::register_get_behavior_context(vm).unwrap();
                 }
                 let dialog_shadows: Vec<_> = vm
                     .native_shadows()
                     .iter()
-                    .filter(|sh| sh.key.contains("TriggerEvent") || sh.key.contains("WillowDialogGlobalsDefinition.Get"))
+                    .filter(|sh| {
+                        sh.key.contains("TriggerEvent")
+                            || sh.key.contains("WillowDialogGlobalsDefinition.Get")
+                            || sh.key.contains("GetBehaviorContext")
+                    })
                     .cloned()
                     .collect();
-                assert!(dialog_shadows.is_empty(), "{mode:?} {label}: unexpected dialog shadows: {dialog_shadows:#?}");
+                assert!(dialog_shadows.is_empty(), "{mode:?} {label}: unexpected shadows: {dialog_shadows:#?}");
+
+                // PR #887 Sol r2 finding 2: placing the mission director on an Off combat VM (in either order) keeps
+                // ow-behavior's kernel GetBehaviorContext resolver, so a named lookup on an object lacking
+                // `Engine.IInstanceData` returns `None` (NOT `NotPorted`), while Reference keeps its legacy stub.
+                let get_ctx_fn = vm.find_function("Engine.BehaviorBase.GetBehaviorContext").unwrap();
+                let zero_ctx = struct_zero(vm, "Engine.BehaviorBase", "ToyContextData");
+                let named = Value::Name(vm.space.names.intern("ToyInstance"));
+                let ctx_data = with_field(&vm.space, &zero_ctx, "BehaviorContext", Value::Byte(0)).unwrap();
+                let ctx_data = with_field(&vm.space, &ctx_data, "InstancedDataContextName", named).unwrap();
+                let plain_cls = vm.find_class("Core.Object").unwrap();
+                let plain_obj = vm.space.alloc(plain_cls, "NoInstanceDataObj", None, Origin::Runtime).unwrap();
+                let log_before = vm.log.len();
+                let ctx_res = vm
+                    .call(
+                        get_ctx_fn,
+                        None,
+                        vec![
+                            ctx_data,
+                            Value::Object(Some(plain_obj)),
+                            Value::Object(None),
+                            Value::Object(None),
+                        ],
+                    )
+                    .unwrap()
+                    .ret;
+                assert_eq!(
+                    ctx_res,
+                    Value::Object(None),
+                    "{mode:?} {label}: named GetBehaviorContext on object lacking IInstanceData must return None"
+                );
+                if mode == ParityMode::Off {
+                    assert!(
+                        vm.log[log_before..].iter().all(|l| !l.contains("UNIMPLEMENTED")),
+                        "{label}: Off GetBehaviorContext must not hit legacy MissionScript stub"
+                    );
+                } else {
+                    assert!(
+                        vm.log[log_before..]
+                            .iter()
+                            .any(|l| l == "UNIMPLEMENTED BehaviorBase.GetBehaviorContext instance-data path (not implemented)"),
+                        "{label}: Reference GetBehaviorContext must preserve legacy stub"
+                    );
+                }
             }
 
             // PR #862 r2 finding 1: in Off, a malformed director call (bad Other, bad ObjectParameter, or bad
@@ -2769,4 +2818,26 @@ fn the_bridge_re_evaluates_kernel_registered_conditions_after_its_observers() {
         other => panic!("{other:?}"),
     }
     assert_eq!(*counts.borrow(), ["load", "status", "status"]);
+}
+
+/// PR #887 Sol r3 finding 2: when a host prebinds a foreign `Engine.BehaviorBase.GetBehaviorContext` (even if optional
+/// `register_get_behavior_context` also ran afterwards), Off `MissionScript::bind_use` refuses with a duplicate
+/// registration error instead of silently accepting the foreign binding.
+#[test]
+fn bind_use_refuses_foreign_prebound_get_behavior_context_in_off() {
+    for run_optional_first in [false, true] {
+        let mut env = Env::with_mode(false, ParityMode::Off);
+        let s = env.script.clone();
+        let vm = env.vm();
+        let fid = vm.find_function("Engine.BehaviorBase.GetBehaviorContext").unwrap();
+        vm.register_native_for(fid, Rc::new(|_c| Ok(Value::Object(None)))).unwrap();
+        if run_optional_first {
+            ow_behavior::kernel::register_get_behavior_context(vm).unwrap();
+        }
+        let err = s.bind_use(vm).unwrap_err();
+        assert!(
+            matches!(err, MissionError::Vm(VmError::Registration { .. })),
+            "run_optional_first={run_optional_first}: expected Registration error on foreign GetBehaviorContext, got {err:?}"
+        );
+    }
 }
