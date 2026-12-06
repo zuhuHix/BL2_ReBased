@@ -27,7 +27,7 @@ add summary rows to [docs/verification/NATIVE_INDEX.md](../../verification/NATIV
    6 subclasses in core UPKs shows the pre-roll setup virtual is an empty no-op on 5 subclasses and registers
    `FlagToSet` on `RuleEngine` (`IFlagProvider.AddFlag`) only on `RuleEngineFlagValueResolver`. `Duration` is always
    evaluated even when `chance < roll` (with `roll = rand() / 32767.0f`), and `SetValue` / `SetValueWithDuration`
-   update `FFlag` value, edge flags, timestamps, and duration.
+   update the flag record's value, edge flags, timestamps, and duration.
 3. **`BalanceModifierDefinition.ApplyPlayThroughBasedPlayerAttributeEffects` (`maya9.rs:120`):** when
    `CurrentPlaythrough > 1` and `TargetObject` is non-None, computes effective level from max
    `WillowPlayerReplicationInfo.ExpLevel` across `GRI.PRIArray` (capped at `80`, else `1`) when
@@ -42,7 +42,7 @@ add summary rows to [docs/verification/NATIVE_INDEX.md](../../verification/NATIV
    `GetFiringModeDefinition` perform zero object loading and zero lazy loads. Unloaded or load-failed handles in Rust
    Off mode are `ow-defs` residency conditions (`NotYet::layer_absent("ow-defs", ...)`), not unread native behavior.
 5. **`Object.Localize` INI parsing (`localize.rs:222, 237`):** `[N]` array keys are never parsed specially — keys are
-   interned literally as `FName`s (`Key[0]=...` does not match `"Key"` and does match `"Key[0]"`), and duplicate keys
+   stored literally as case-insensitive names (`Key[0]=...` does not match `"Key"` and does match `"Key[0]"`), and duplicate keys
    use last-occurrence-wins. `.int`/active-language files replace `%` with `` ` `` and support trailing `\\` line
    continuation. Quoted values (starting with `"`) strip one leading and optional single trailing `"`, preserve
    unescaped embedded `"` as literal `"`, and decode `\\`, `\"`, `\n`, and 2-hex-digit `\XY` escapes; unquoted `.int`

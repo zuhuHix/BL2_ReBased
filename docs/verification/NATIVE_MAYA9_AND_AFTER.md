@@ -221,7 +221,7 @@ in the probe (`len 0`). So nothing happens.
   section 3.1 confirms exact `FlagDefinitionInitialization` fields (`FlagToSet`, `ChanceTrue`, unused `ProbabilityTrue`,
   `Duration`), audits all 7 `FlagValueResolver` classes (5 empty setup no-ops; only `RuleEngineFlagValueResolver`
   registers `FlagToSet` on `RuleEngine`), confirms `Duration` is always evaluated even on failed rolls, and records exact
-  `FFlag.SetValue`/`SetValueForDuration` rules; only the CRT `rand()` host stream policy remains a hub ruling.)*
+  flag-record `SetValue`/`SetValueForDuration` rules; only the CRT `rand()` host stream policy remains a hub ruling.)*
 
 ### 3.4 `BalanceModifierDefinition.ApplyPlayThroughBasedPlayerAttributeEffects(object)` (static)
 
