@@ -4518,3 +4518,188 @@ fn skipped_direct_and_inherited_properties_refuse_not_read_in_anim_tree_copy() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Regression for Runner R JOB 179 (`maya:8`): in cooked packages `WillowGame.WillowAnimNodeAimOffset.Profiles` is
+/// decode-skipped (binary struct array). `CopyAnimTree` overwrites `c.TemplateNode = Some(n)` and `c.Profiles = []`
+/// without reading either property from `n`, so preflight must not refuse skipped `Profiles`, and the copy's
+/// `Profiles` whole-property write clears the inherited skipped taint.
+#[test]
+fn job179_aim_offset_with_skipped_profiles_copies_and_clears_taint() {
+    use ow_defs::identity::IdentityPolicy;
+    use ow_package::testkit::ints;
+    use ow_package::testkit::reflect::{toy_array_of, toy_struct};
+    use ow_package::testkit::script::ScriptToy;
+
+    let eng = {
+        let mut t = ScriptToy::with_imports(&[
+            "Class",
+            "ScriptStruct",
+            "ObjectProperty",
+            "NameProperty",
+            "IntProperty",
+            "FloatProperty",
+            "BoolProperty",
+            "ByteProperty",
+            "StructProperty",
+            "ArrayProperty",
+        ]);
+        let obj = t.class("Object", 0);
+        let anim_obj = t.class("AnimObject", obj);
+        t.prop("Object", anim_obj, "SkelComponent", 0, obj);
+
+        let node = t.class("AnimNode", anim_obj);
+        t.prop("Int", node, "NodeTickTag", 0, 0);
+        t.prop("Int", node, "NodeInitTag", 0, 0);
+        t.prop("Int", node, "TickArrayIndex", 0, 0);
+        toy_array_of(&mut t, node, "ParentNodes", "Object", obj);
+        t.prop("Name", node, "NodeName", 0, 0);
+        t.prop("Bool", node, "bRelevant", 0, 0);
+        t.prop("Bool", node, "bJustBecameRelevant", 0, 0);
+        t.prop("Float", node, "NodeTotalWeight", 0, 0);
+        t.prop("Bool", node, "bCallScriptEventOnInit", 0, 0);
+
+        let child_s = toy_struct(&mut t, 0, "AnimBlendChild", None);
+        t.prop("Name", child_s, "Name", 0, 0);
+        t.prop("Object", child_s, "Anim", 0, obj);
+        t.prop("Float", child_s, "Weight", 0, 0);
+        t.prop("Bool", child_s, "bIsAdditive", 0, 0);
+        t.prop("Float", child_s, "AdditiveWeightScale", 0, 0);
+
+        let blend = t.class("AnimNodeBlendBase", node);
+        toy_array_of(&mut t, blend, "Children", "Struct", child_s);
+
+        let aim_base = t.class("AnimNodeAimOffset", blend);
+        t.prop("Object", aim_base, "TemplateNode", 0, obj);
+        toy_array_of(&mut t, aim_base, "Profiles", "Object", obj);
+
+        let group_s = toy_struct(&mut t, 0, "AnimGroup", None);
+        toy_array_of(&mut t, group_s, "SeqNodes", "Object", obj);
+        t.prop("Object", group_s, "SynchMaster", 0, obj);
+        t.prop("Object", group_s, "NotifyMaster", 0, obj);
+        t.prop("Name", group_s, "GroupName", 0, 0);
+
+        let list_head_s = toy_struct(&mut t, 0, "SkelControlListHead", None);
+        t.prop("Name", list_head_s, "BoneName", 0, 0);
+        t.prop("Object", list_head_s, "ControlHead", 0, obj);
+
+        let tree = t.class("AnimTree", blend);
+        t.prop("Object", tree, "AnimTreeTemplate", 0, obj);
+        t.prop("Bool", tree, "bParentNodeArrayBuilt", 0, 0);
+        t.prop("Bool", tree, "bRebuildAnimTickArray", 0, 0);
+        toy_array_of(&mut t, tree, "AnimGroups", "Struct", group_s);
+        toy_array_of(&mut t, tree, "RootMorphNodes", "Object", obj);
+        toy_array_of(&mut t, tree, "SkelControlLists", "Struct", list_head_s);
+        toy_array_of(&mut t, tree, "AnimTickArray", "Object", obj);
+
+        let skel = t.class("SkeletalMeshComponent", obj);
+        t.prop("Object", skel, "AnimTreeTemplate", 0, obj);
+        t.prop("Object", skel, "Animations", 0, obj);
+        toy_array_of(&mut t, skel, "AnimTickArray", "Object", obj);
+        t.prop("Int", skel, "TickTag", 0, 0);
+        t.prop("Bool", skel, "bAnimTreeInitialised", 0, 0);
+        t.prop("Object", skel, "ParentAnimComponent", 0, obj);
+        t.prop("Object", skel, "SkeletalMesh", 0, obj);
+        toy_array_of(&mut t, skel, "AnimSets", "Object", obj);
+        toy_array_of(&mut t, skel, "MorphSets", "Object", obj);
+        t.prop("Object", skel, "Owner", 0, obj);
+        t.prop("Int", skel, "InitTag", 0, 0);
+        toy_array_of(&mut t, skel, "AnimTickRelevancyArray", "Int", 0);
+        toy_array_of(&mut t, skel, "AnimTickWeightsArray", "Float", 0);
+        toy_array_of(&mut t, skel, "SkelControlIndex", "Byte", 0);
+        toy_array_of(&mut t, skel, "SkelControlTickArray", "Object", obj);
+        toy_array_of(&mut t, skel, "PostPhysSkelControlIndex", "Byte", 0);
+        t.prop("Bool", skel, "bUpdateComposeSkeletonPasses", 0, 0);
+        t.build()
+    };
+
+    let wg = {
+        let mut t = ScriptToy::with_imports(&["Class"]);
+        let eng_pkg = t.p.add_import("Core", "Package", 0, "Engine");
+        let aim_base = t.p.add_import("Core", "Class", eng_pkg, "AnimNodeAimOffset");
+        let _ = t.class("WillowAnimNodeAimOffset", aim_base);
+        t.build()
+    };
+
+    let gd = {
+        let mut t = ScriptToy::with_imports(&["Class"]);
+        let eng_pkg = t.p.add_import("Core", "Package", 0, "Engine");
+        let wg_pkg = t.p.add_import("Core", "Package", 0, "WillowGame");
+        let tree_cls = t.p.add_import("Core", "Class", eng_pkg, "AnimTree");
+        let aim_cls = t.p.add_import("Core", "Class", wg_pkg, "WillowAnimNodeAimOffset");
+
+        // Malformed tag for Profiles -> DefStore marks Profiles decode-skipped (as in cooked BL2 packages).
+        let mut aim_body = ints(&[0]);
+        aim_body.extend(t.p.tag("Profiles", "ArrayProperty", &[0x01]));
+        aim_body.extend_from_slice(&t.none);
+        let aim_idx = t.p.add_export(aim_cls, "Aim_SkippedProfiles", aim_body);
+
+        let mut root_child_elem = Vec::new();
+        root_child_elem.extend(t.p.object_tag("Anim", aim_idx));
+        root_child_elem.extend_from_slice(&t.none);
+        let mut root_children = ints(&[1]);
+        root_children.extend_from_slice(&root_child_elem);
+
+        let mut root_body = ints(&[0]);
+        root_body.extend(t.p.bool_tag("bParentNodeArrayBuilt", false));
+        root_body.extend(t.p.tag("Children", "ArrayProperty", &root_children));
+        root_body.extend_from_slice(&t.none);
+        t.p.add_export(tree_cls, "Tree_WithSkippedAim", root_body);
+        t.build()
+    };
+
+    let dir = std::env::temp_dir().join(format!("ow-world-job179-aim-skip-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let defs = DefStore::from_synthetic(
+        &dir,
+        &[
+            ("Engine.upk", eng.as_slice()),
+            ("WillowGame.upk", wg.as_slice()),
+            ("GD_Job179Aim.upk", gd.as_slice()),
+        ],
+        IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+    )
+    .unwrap();
+    let mut vm = Vm::new(
+        ObjectSpace::new(),
+        defs,
+        Rc::new(AttributeSystem::new_empty()),
+        ParityMode::Off,
+    );
+
+    let tpl_root = vm
+        .defs
+        .find(&mut vm.space, &ObjectPath::parse("GD_Job179Aim.Tree_WithSkippedAim").unwrap())
+        .unwrap()
+        .unwrap();
+    let aim = vm
+        .defs
+        .find(&mut vm.space, &ObjectPath::parse("GD_Job179Aim.Aim_SkippedProfiles").unwrap())
+        .unwrap()
+        .unwrap();
+    let aim_cls = vm.space.heap.get(aim).unwrap().class;
+    let p_tpl = vm.space.prop(aim_cls, "TemplateNode").unwrap();
+    let p_prof = vm.space.prop(aim_cls, "Profiles").unwrap();
+    assert!(
+        vm.defs.is_skipped_or_inherited(&vm.space, aim, p_prof),
+        "template WillowAnimNodeAimOffset.Profiles must start decode-skipped"
+    );
+
+    let skel_cls = vm.find_class("Engine.SkeletalMeshComponent").unwrap();
+    let comp = vm.instantiate(skel_cls, "SkelComp").unwrap();
+
+    let (_new_root, map) = instance_with_map(&mut vm, comp, tpl_root).unwrap();
+    let copy_aim = map[&aim];
+    assert_eq!(vm.space.read(copy_aim, PropAddr::scalar(p_tpl)).unwrap(), &Value::Object(Some(aim)));
+    assert_eq!(vm.space.read(copy_aim, PropAddr::scalar(p_prof)).unwrap(), &Value::array(Vec::new()));
+    assert!(
+        !vm.defs.is_skipped_or_inherited(&vm.space, copy_aim, p_prof),
+        "overwriting Profiles = [] on the copy must clear inherited skipped taint"
+    );
+    assert!(
+        vm.defs.is_skipped_or_inherited(&vm.space, aim, p_prof),
+        "template node Profiles keeps its own skipped mark for aim_profiles"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

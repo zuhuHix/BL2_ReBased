@@ -667,11 +667,43 @@ pub fn plan_with(vm: &Vm, component: ObjRef, template: ObjRef, owner: EventOwner
     let controls = controls(vm, template)?;
     for &n in &nodes {
         node_fields(vm, n)?;
-        let path = class_path(vm, class_of(vm, n)?);
+        let node_class = class_of(vm, n)?;
+        let path = class_path(vm, node_class);
         if AIM_OFFSET_CLASSES.contains(&path.as_str()) {
-            read(vm, n, "TemplateNode")?;
-            elements(&read(vm, n, "Profiles")?, "Profiles")?;
-            if vm.space.heap.get(n)?.outer != Some(component) && !is_a(vm, class_of(vm, n)?, "Engine.AnimNodeAimOffset") {
+            // `TemplateNode` and `Profiles` are overwritten on the copy (never read from `n`), and cooked
+            // `AnimNodeAimOffset.Profiles` is decode-skipped (binary struct array read via `aim_profiles` on the
+            // template). Validate schema & write compatibility without triggering `is_skipped_or_inherited`.
+            let p_tpl = vm
+                .space
+                .prop(node_class, "TemplateNode")
+                .ok_or_else(|| script(format!("{path} has no TemplateNode")))?;
+            vm.space.heap.check_write_in(
+                &vm.space.classes,
+                n,
+                PropAddr::scalar(p_tpl),
+                &[],
+                &Value::Object(Some(n)),
+            )?;
+            let p_prof = vm
+                .space
+                .prop(node_class, "Profiles")
+                .ok_or_else(|| script(format!("{path} has no Profiles")))?;
+            if !vm
+                .space
+                .classes
+                .decl(p_prof)
+                .is_some_and(|d| d.array_dim == 1 && matches!(d.kind, ow_object::layout::PropKind::Array(_)))
+            {
+                return Err(script("Profiles is not an array".into()));
+            }
+            vm.space.heap.check_write_in(
+                &vm.space.classes,
+                n,
+                PropAddr::scalar(p_prof),
+                &[],
+                &Value::array(Vec::new()),
+            )?;
+            if vm.space.heap.get(n)?.outer != Some(component) && !is_a(vm, node_class, "Engine.AnimNodeAimOffset") {
                 return Err(script(format!("{path} is not an Engine.AnimNodeAimOffset (the fix-up's checked cast)")));
             }
         }
