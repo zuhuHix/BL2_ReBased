@@ -485,6 +485,7 @@ fn streaming_levels(vm: &mut ow_vm::api::Vm, world_info: ObjRef) -> Result<Vec<S
     let Some(prop) = vm.space.prop(class, "StreamingLevels") else {
         return Ok(Vec::new());
     };
+    game_info::require_not_skipped(vm, world_info, "StreamingLevels", "mapload::streaming_levels (WorldInfo)")?;
     let list = match vm
         .space
         .read(world_info, prop.into())
@@ -509,6 +510,7 @@ fn streaming_levels(vm: &mut ow_vm::api::Vm, world_info: ObjRef) -> Result<Vec<S
         let Some(name) = vm.space.prop(class, "PackageName") else {
             continue;
         };
+        game_info::require_not_skipped(vm, o, "PackageName", "mapload::streaming_levels (LevelStreaming)")?;
         if let Value::Name(n) = vm.space.read(o, name.into()).map_err(VmError::from)? {
             let text = vm.space.names.text(*n).to_string();
             if text != "None" {

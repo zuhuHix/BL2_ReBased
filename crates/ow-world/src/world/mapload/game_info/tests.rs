@@ -60,7 +60,7 @@ fn the_ini_reader_takes_default_game_from_its_section_only() {
     assert_eq!(read("\u{feff}[Engine.GameInfo]\nDefaultGame=Toy.Bom\n").as_deref(), Some("Toy.Bom"), "a BOM skipped");
 }
 
-/// UE3 FConfigFile INI parsing (`NATIVE_MAPLOAD_GAPS.md` section 1.4, §5 vector 1): quotes + escapes, duplicate
+/// UE3 config INI parsing (`NATIVE_MAPLOAD_GAPS.md` section 1.4, §5 vector 1): quotes + escapes, duplicate
 /// last-wins, overlay operators (`+`, `-`, `.`, `!`), `Read` literal keys, and `WillowGame.ini` overriding
 /// `DefaultGame.ini`.
 #[test]
@@ -175,7 +175,7 @@ fn the_configured_default_is_spawned_into_world_info_game() {
     });
 }
 
-/// Settled `UWorld::SetGameInfo` branches (`NATIVE_MAPLOAD_GAPS.md` section 1.1–1.2):
+/// Settled game info setup branches (`NATIVE_MAPLOAD_GAPS.md` section 1.1–1.2):
 /// - `NM_Client` returns `ClientSkipped` with `game: None` and writes nothing;
 /// - `begun_play() == true`, `DefaultGameType`, and `GAME=` all succeed instead of refusing `NotRead`.
 #[test]
@@ -495,7 +495,7 @@ fn the_map_route_spawns_the_game_info_then_brings_the_map_up() {
         let expected = vec![(g, 17), (placed, 11), (g, 11), (placed, 12), (placed, 13), (g, 12), (g, 13)];
         assert_eq!(f.all_notes(), expected);
         assert_eq!(up.pending.len(), 1);
-        assert_eq!(up.pending[0].missing, Missing::LayerAbsent("ULevel binary tail / nav-list loader"));
+        assert_eq!(up.pending[0].missing, Missing::LayerAbsent("level binary tail / nav-list loader"));
         assert!(up.pending[0].what.contains("NavigationPointList"));
     });
 }
@@ -641,6 +641,131 @@ fn utf8_class_syntax_and_mapload_preflight_boundaries() {
         let mark = WriteMark::now(&f.w.vm);
         assert!(matches!(spawn_play_actor(&mut f.w, bad_lp, &input), Err(VmError::Script { .. })));
         assert!(mark.still(&f.w.vm), "NM_Client mistyped bSentSplitJoin fails write-free");
+    });
+}
+
+/// Pre-Sol audit (#924): direct and archetype-inherited skipped semantic properties on `WorldInfo` refuse write-free
+/// with `NotRead` across `spawn_game_info`, `bring_up_for_play`, and `spawn_play_actor` in `ParityMode::Off`, while
+/// `ParityMode::Reference` remains untouched (`NotPorted` / no skip refusal).
+#[test]
+fn skipped_direct_and_inherited_world_info_props_refuse_write_free_in_off() {
+    use ow_package::testkit::{Export, PackageBuilder, ints};
+    use ow_package::testkit::reflect::Declarations;
+    use crate::world::mapload::bringup::{begin_play_reach, bring_up_for_play, game_info};
+    use crate::world::mapload::player::{NetIdAnswer, PlayActorInput, spawn_play_actor};
+    use crate::world::mapload::tests::{core, with_world};
+
+    // Synthetic Engine.upk with WorldInfo + LocalPlayer + GameInfo declarations, plus a base WorldInfo export whose
+    // `NetMode` tag has a mismatched type (`IntProperty` on a `Byte` field -> skipped by DefStore) and a child export
+    // inheriting that skip via archetype.
+    let engine_pkg = {
+        let mut d = Declarations::new(&["Int", "Byte", "Bool", "Float", "Object", "Class"]);
+        let core_imp = d.p.add_import("Core", "Package", 0, "Core");
+        let object = d.p.add_import("Core", "Class", core_imp, "Object");
+        let actor = d.cls("Actor", object);
+        for f in ["bStatic", "bScriptInitialized", "bRouteBeginPlayEvenIfStatic", "bDeleteMe", "bNoDelete"] {
+            d.prop("Bool", actor, f, 0);
+        }
+        d.default_object(actor, "Actor");
+        let gi = d.cls("GameInfo", actor);
+        d.default_object(gi, "GameInfo");
+        let wi = d.cls("WorldInfo", actor);
+        d.prop("Object", wi, "Game", gi);
+        d.prop("Byte", wi, "NetMode", 0);
+        let mut dgt = ow_package::testkit::reflect::PropSpec::new("Class", wi, "DefaultGameType");
+        dgt.tail = Some(ints(&[object, gi]));
+        d.prop_with(&dgt);
+        d.prop("Bool", wi, "bBegunPlay", 0);
+        d.prop("Bool", wi, "bStartup", 0);
+        for t in ["TimeSeconds", "RealTimeSeconds", "AudioTimeSeconds"] {
+            d.prop("Float", wi, t, 0);
+        }
+        d.default_object(wi, "WorldInfo");
+        let lp = d.cls("LocalPlayer", object);
+        d.prop("Object", lp, "Actor", actor);
+        d.default_object(lp, "LocalPlayer");
+        d.build()
+    };
+    let defs_pkg = {
+        let mut p = PackageBuilder::new_empty();
+        p.names(["None", "NetMode", "IntProperty"]);
+        let eng = p.add_import("Core", "Package", 0, "Engine");
+        let wi_cls = p.add_import("Core", "Class", eng, "WorldInfo");
+        // Direct skip: NetMode declared as Byte, tagged as IntProperty (4-byte ordinary prefix at package root).
+        let mut direct_body = vec![0u8; 4];
+        direct_body.extend(p.tag("NetMode", "IntProperty", &ints(&[0])));
+        direct_body.extend(p.none());
+        let direct_idx = p.add_export_with(Export::new(wi_cls, "DirectSkipWI", direct_body));
+        // Inherited skip: clean child whose archetype is DirectSkipWI.
+        let mut child_body = vec![0u8; 4];
+        child_body.extend(p.none());
+        let mut child = Export::new(wi_cls, "InheritedSkipWI", child_body);
+        child.archetype = direct_idx;
+        p.add_export_with(child);
+        p.build()
+    };
+
+    for (label, path) in [("direct", "SkipDefs.DirectSkipWI"), ("inherited", "SkipDefs.InheritedSkipWI")] {
+        let files = vec![("Core.upk", core()), ("Engine.upk", engine_pkg.clone()), ("SkipDefs.upk", defs_pkg.clone())];
+        with_world(label, files, ParityMode::Off, |w| {
+            let wi_h = w
+                .vm
+                .defs
+                .find(&mut w.vm.space, &ow_core::ObjectPath::parse(path).unwrap())
+                .unwrap()
+                .unwrap();
+            let wi = w.vm.defs.load(&mut w.vm.space, wi_h).unwrap();
+            let wi_cls = w.vm.space.heap.get(wi).unwrap().class;
+            let nm_prop = w.vm.space.prop(wi_cls, "NetMode").unwrap();
+            assert!(
+                w.vm.defs.is_skipped_or_inherited(&w.vm.space, wi, nm_prop),
+                "{label}: fixture must mark NetMode skipped (direct or inherited)"
+            );
+            if label == "inherited" {
+                assert!(!w.vm.defs.is_skipped(&w.vm.space, wi, nm_prop), "inherited child has no direct skip");
+            }
+            w.actors().borrow_mut().place_world_info(wi).unwrap();
+            let lp_cls = w.vm.find_class("Engine.LocalPlayer").unwrap();
+            let lp = ow_vm::interp::instantiate_from_defaults(&mut w.vm, lp_cls).unwrap();
+            let players = [lp];
+            let play_in = PlayActorInput {
+                url: "Map_P",
+                game_players: &players,
+                net_id: NetIdAnswer::Empty,
+                remote_role: Some(1),
+            };
+
+            let mark = WriteMark::now(&w.vm);
+            unmarked(spawn_game_info(w, &PROBE).unwrap_err(), Missing::NotRead);
+            assert!(mark.still(&w.vm), "{label}: spawn_game_info write-free on skipped NetMode");
+
+            let mark = WriteMark::now(&w.vm);
+            unmarked(bring_up_for_play(w, EVERY).unwrap_err(), Missing::NotRead);
+            assert!(mark.still(&w.vm), "{label}: bring_up_for_play write-free on skipped NetMode");
+
+            let mark = WriteMark::now(&w.vm);
+            unmarked(spawn_play_actor(w, lp, &play_in).unwrap_err(), Missing::NotRead);
+            assert!(mark.still(&w.vm), "{label}: spawn_play_actor write-free on skipped NetMode");
+
+            // Unrelated clean fields (Game, bBegunPlay) still read cleanly.
+            assert_eq!(game_info(w).unwrap(), None, "{label}: clean Game field reads");
+            assert_eq!(begin_play_reach(w).unwrap().world_info_begun_play, Some(false));
+            assert!(w.vm.native_shadows().is_empty());
+        });
+    }
+
+    // Reference mode stays untouched: spawn_game_info still returns NotPorted, bring_up_for_play does not apply Off skip refusal.
+    let files = vec![("Core.upk", core()), ("Engine.upk", engine_pkg), ("SkipDefs.upk", defs_pkg)];
+    with_world("ref-skip", files, ParityMode::Reference, |w| {
+        let wi_h = w
+            .vm
+            .defs
+            .find(&mut w.vm.space, &ow_core::ObjectPath::parse("SkipDefs.DirectSkipWI").unwrap())
+            .unwrap()
+            .unwrap();
+        let wi = w.vm.defs.load(&mut w.vm.space, wi_h).unwrap();
+        w.actors().borrow_mut().place_world_info(wi).unwrap();
+        unmarked(spawn_game_info(w, &PROBE).unwrap_err(), Missing::NotPorted);
     });
 }
 

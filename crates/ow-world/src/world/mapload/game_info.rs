@@ -3,7 +3,7 @@
 //! notes alone (clean room, `docs/LANE_BRIEF.md`). AI-assisted (Antigravity). Every rule here is **UNVERIFIED** in the
 //! running game.
 //!
-//! [`spawn_game_info`] and [`spawn_game_info_with`] implement `UWorld::SetGameInfo` (`NATIVE_MAPLOAD_GAPS.md` §1.1–§1.4):
+//! [`spawn_game_info`] and [`spawn_game_info_with`] implement game info setup (`NATIVE_MAPLOAD_GAPS.md` §1.1–§1.4):
 //!
 //! 1. **Early no-op gate:** returns [`GameInfoBranch::AlreadySet`] when `WorldInfo.Game` is already non-None, and
 //!    [`GameInfoBranch::ClientSkipped`] (with `game: None`) when `WorldInfo.NetMode == NM_Client` (`3`). Standalone (`0`),
@@ -110,7 +110,7 @@ pub struct GameInfoSpawned {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// UE3 FConfigFile INI parsing (NATIVE_MAPLOAD_GAPS.md sections 1.3 and 1.4, UNVERIFIED in game)
+// UE3 config INI parsing (NATIVE_MAPLOAD_GAPS.md sections 1.3 and 1.4, UNVERIFIED in game)
 // ---------------------------------------------------------------------------------------------------------------
 
 /// Joins UE3 INI continuation lines ending with `\\` (`NATIVE_MAPLOAD_GAPS.md` section 1.4).
@@ -248,7 +248,7 @@ fn apply_ini_layer(entries: &mut Vec<(String, String)>, text: &str, section_name
 }
 
 /// Reads a single-value key from section `[Engine.GameInfo]` across ordered `(text, combine)` INI layers using
-/// UE3 `FConfigFile` last-wins semantics (`NATIVE_MAPLOAD_GAPS.md` sections 1.3–1.4, UNVERIFIED in game).
+/// UE3 config INI last-wins semantics (`NATIVE_MAPLOAD_GAPS.md` sections 1.3–1.4, UNVERIFIED in game).
 pub fn merged_game_ini_key(layers: &[(&str, bool)], key: &str) -> Option<String> {
     let mut entries = Vec::new();
     for &(text, combine) in layers {
@@ -347,12 +347,34 @@ fn has_listen_option(options: &str) -> bool {
     })
 }
 
-/// Returns `NotRead` when `o` is unloaded, failed to load, or lacks its class's slot buffer (a load is a write).
+/// Returns `NotRead` when `o` is unloaded, failed to load, has an undefined class layout, or lacks its class's slot
+/// buffer (a load is a write).
 pub(crate) fn require_resident(vm: &Vm, o: ObjRef, what: &str) -> Result<(), VmError> {
     let entry = vm.space.heap.get(o)?;
-    let slotless = vm.space.classes.get_layout(entry.class).is_some_and(|l| entry.slots.len() < l.slot_count() as usize);
-    if vm.defs.is_unloaded(&vm.space, o) || vm.defs.is_failed(&vm.space, o) || slotless {
+    let not_ready = match vm.space.classes.get_layout(entry.class) {
+        Some(l) => !l.is_defined() || entry.slots.len() < l.slot_count() as usize,
+        None => true,
+    };
+    if vm.defs.is_unloaded(&vm.space, o) || vm.defs.is_failed(&vm.space, o) || not_ready {
         return Err(NotYet::not_read(format!("{what}: object is not loaded (a load is a write)"), GAPS_RECORD).into());
+    }
+    Ok(())
+}
+
+/// Returns `NotRead` in `ParityMode::Off` when `o` (or its archetype chain) skipped property `name` at load time.
+pub(crate) fn require_not_skipped(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<(), VmError> {
+    if vm.parity != ParityMode::Off {
+        return Ok(());
+    }
+    let class = vm.space.heap.get(o)?.class;
+    if let Some(prop) = vm.space.prop(class, name)
+        && vm.defs.is_skipped_or_inherited(&vm.space, o, prop)
+    {
+        return Err(NotYet::not_read(
+            format!("{what}: {name} was skipped when loading this object or its archetype"),
+            GAPS_RECORD,
+        )
+        .into());
     }
     Ok(())
 }
@@ -363,11 +385,12 @@ fn engine_client_is_none(vm: &Vm) -> Result<bool, VmError> {
         return Ok(false);
     };
     let engine = svc.try_borrow().map_err(|_| VmError::ServiceBorrowed("EngineObject"))?.0;
-    require_resident(vm, engine, "UWorld.SetGameInfo (EngineObject)")?;
+    require_resident(vm, engine, "game info setup (EngineObject)")?;
     let class = vm.space.heap.get(engine)?.class;
     if vm.space.prop(class, "Client").is_none() {
         return Ok(false);
     }
+    require_not_skipped(vm, engine, "Client", "game info setup (EngineObject)")?;
     Ok(actors::object(&vm.space, engine, "Client")?.is_none())
 }
 
@@ -456,22 +479,25 @@ fn preflight(world: &World, opts: &GameInfoOptions<'_>) -> Result<Preflight, VmE
         .into());
     }
     let info = world_info(world)?;
-    require_resident(vm, info, "UWorld.SetGameInfo (WorldInfo)")?;
+    require_resident(vm, info, "game info setup (WorldInfo)")?;
     let space = &vm.space;
     let game_prop = actors::prop_of(space, info, "Game")?;
     let game_slot_class = match space.classes.decl(game_prop).map(|d| (&d.kind, d.array_dim)) {
         Some((PropKind::Object { class }, 1)) => *class,
         _ => return Err(data_error("WorldInfo.Game is not declared as an object reference".into())),
     };
+    require_not_skipped(vm, info, "Game", "game info setup (WorldInfo)")?;
     match actors::field(space, info, "Game")? {
         Value::Object(Some(game)) => return Ok(Preflight::Already(game)),
         Value::Object(None) => {}
         other => return Err(data_error(format!("WorldInfo.Game holds {}, expected an object", other.kind_name()))),
     }
+    require_not_skipped(vm, info, "NetMode", "game info setup (WorldInfo)")?;
     let net_mode = actors::byte(space, info, "NetMode")?;
     if net_mode == NET_MODE_CLIENT {
         return Ok(Preflight::ClientSkipped);
     }
+    require_not_skipped(vm, info, "DefaultGameType", "game info setup (WorldInfo)")?;
     let default_game_type = match actors::field(space, info, "DefaultGameType")? {
         Value::Class(c) => c,
         other => {
@@ -491,7 +517,7 @@ pub fn spawn_game_info(world: &mut World, input: &GameInfoInput<'_>) -> Result<G
     spawn_game_info_with(world, &opts)
 }
 
-/// Full `UWorld::SetGameInfo` entry point accepting map name, options, portal, `DefaultGame`, and `DefaultServerGame`.
+/// Full game info setup entry point accepting map name, options, portal, `DefaultGame`, and `DefaultServerGame`.
 pub fn spawn_game_info_with(world: &mut World, opts: &GameInfoOptions<'_>) -> Result<GameInfoSpawned, VmError> {
     let (info, game_slot_class, default_game_type, is_server) = match preflight(world, opts)? {
         Preflight::Already(game) => {
@@ -543,6 +569,8 @@ fn resolve_alias(vm: &mut Vm, raw: &str) -> Result<String, VmError> {
         ) => return Ok(candidate.to_string()),
         Err(e) => return Err(VmError::from(e)),
     };
+    require_resident(vm, cdo, "game info setup (GameInfo CDO)")?;
+    require_not_skipped(vm, cdo, "GameInfoClassAliases", "game info setup (GameInfo CDO)")?;
     let val = actors::field(&vm.space, cdo, "GameInfoClassAliases")?;
     let Some(entries) = val.elements() else {
         return Ok(candidate.to_string());
@@ -580,20 +608,22 @@ fn resolve_alias(vm: &mut Vm, raw: &str) -> Result<String, VmError> {
 /// Looks up `path` without erroring on missing packages or unqualified names (so `GAME=Missing.Class` and
 /// unknown aliases log and fall through cleanly, `NATIVE_MAPLOAD_GAPS.md` section 1.1).
 fn try_load_class(vm: &mut Vm, path: &str) -> Result<Option<ClassId>, VmError> {
-    if let Some(id) = vm.space.classes.by_path(path) {
+    if let Some(id) = vm.space.classes.by_path(path)
+        && vm.space.classes.get_layout(id).is_some_and(|l| l.is_defined())
+    {
         return Ok(Some(id));
     }
     if !path.contains('.') {
         return Ok(None);
     }
     match vm.find_class_if_present(path) {
-        Ok(found) => Ok(found),
+        Ok(found) => Ok(found.filter(|&id| vm.space.classes.get_layout(id).is_some_and(|l| l.is_defined()))),
         Err(VmError::Def(ow_defs::store::DefError::Store(ow_package::store::StoreError::PackageNotFound(_)))) => Ok(None),
         Err(e) => Err(e),
     }
 }
 
-/// Steps A through E of `UWorld::SetGameInfo` (`NATIVE_MAPLOAD_GAPS.md` sections 1.1–1.2, UNVERIFIED in game).
+/// Steps A through E of game info setup (`NATIVE_MAPLOAD_GAPS.md` sections 1.1–1.2, UNVERIFIED in game).
 fn resolve_and_spawn(
     vm: &mut Vm,
     mark: &WriteMark,
@@ -668,32 +698,36 @@ fn resolve_and_spawn(
     let (mut cls, branch) = chosen.expect("Steps A-C always choose or return Err");
 
     // Step D: SetGameType(MapName, Options, Portal) on GameClass's CDO (skipped on Step C Engine.GameInfo fallback).
-    if branch != GameInfoBranch::FallbackEngineGameInfo
-        && let Some(func) = vm.find_method(cls, "SetGameType", None)?
-    {
-        let cls_path = class_path_of_id(vm, cls);
-        let cdo = vm.defs.class_default(&mut vm.space, &cls_path)?;
-        let res = call_with_zeros(
-            vm,
-            func,
-            Some(cdo),
-            vec![
-                Value::Str(opts.map_name.into()),
-                Value::Str(opts.options.into()),
-                Value::Str(opts.portal.into()),
-            ],
-        )?;
-        match res.ret {
-            Value::Class(Some(returned)) => {
-                if !vm.space.classes.is_child_of(returned, game_slot_class) {
-                    let p = class_path_of_id(vm, returned);
-                    return Err(data_error(format!("SetGameType returned {p}, which WorldInfo.Game cannot hold")));
+    if branch != GameInfoBranch::FallbackEngineGameInfo {
+        let set_game_type = match vm.find_loaded_method(cls, "SetGameType", None) {
+            Some(found) => found,
+            None => vm.find_method(cls, "SetGameType", None)?,
+        };
+        if let Some(func) = set_game_type {
+            let cls_path = class_path_of_id(vm, cls);
+            let cdo = vm.defs.class_default(&mut vm.space, &cls_path)?;
+            let res = call_with_zeros(
+                vm,
+                func,
+                Some(cdo),
+                vec![
+                    Value::Str(opts.map_name.into()),
+                    Value::Str(opts.options.into()),
+                    Value::Str(opts.portal.into()),
+                ],
+            )?;
+            match res.ret {
+                Value::Class(Some(returned)) => {
+                    if !vm.space.classes.is_child_of(returned, game_slot_class) {
+                        let p = class_path_of_id(vm, returned);
+                        return Err(data_error(format!("SetGameType returned {p}, which WorldInfo.Game cannot hold")));
+                    }
+                    cls = returned;
                 }
-                cls = returned;
-            }
-            Value::Class(None) => return Err(not_found(vm, mark, &cls_path)),
-            other => {
-                return Err(data_error(format!("SetGameType returned {}, expected a class", other.kind_name())));
+                Value::Class(None) => return Err(not_found(vm, mark, &cls_path)),
+                other => {
+                    return Err(data_error(format!("SetGameType returned {}, expected a class", other.kind_name())));
+                }
             }
         }
     }

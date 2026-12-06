@@ -11,7 +11,7 @@
 //!   1. Requires `WorldInfo.Game` (else `NotYet { LayerAbsent }`) and `player` in `GamePlayers` (else data error).
 //!   2. Offline `GetUniqueNetId` returns `NetIdAnswer::Empty` (exact UnrealScript answer when `OnlineSubsystem` is
 //!      absent); [`NetIdAnswer::Unknown`] refuses write-free with `NotYet { LayerAbsent("online subsystem") }`.
-//!   3. Unconditionally passes `RemoteRole = ROLE_SimulatedProxy` (`1`) to `UWorld::SpawnPlayActor`.
+//!   3. Unconditionally passes `RemoteRole = ROLE_SimulatedProxy` (`1`) to the world play-actor spawn step.
 //!   4. Calls `GameInfo.Login(Portal, Options, UniqueId, out ErrorMessage)`. When `Login` returns `None` (whether
 //!      `ErrorMessage` is empty or non-empty), sets `LocalPlayer.Actor = None` and returns
 //!      [`PlayActorOutcome::LoginFailed`] without running `PostLogin` or adding a local player.
@@ -35,7 +35,7 @@ use ow_vm::error::VmError;
 
 use super::{GAPS_RECORD, RECORD};
 use super::bringup::game_info;
-use super::game_info::{WriteMark, require_resident, strip_class_syntax};
+use super::game_info::{WriteMark, require_not_skipped, require_resident, strip_class_syntax};
 use crate::actors::{
     self, NET_MODE_CLIENT, ROLE_AUTHORITY, ROLE_SIMULATED_PROXY, SpawnRequest, call_with_zeros, send_event,
 };
@@ -59,7 +59,7 @@ pub struct PlayActorInput<'a> {
     /// The engine's local-player list (`GamePlayers`), in order.
     pub game_players: &'a [ObjRef],
     pub net_id: NetIdAnswer,
-    /// Ignored by native `ULocalPlayer::SpawnPlayActor`, which unconditionally passes [`ROLE_SIMULATED_PROXY`] (`1`)
+    /// Ignored by the native local-player spawn routine, which unconditionally passes [`ROLE_SIMULATED_PROXY`] (`1`)
     /// (`NATIVE_MAPLOAD_GAPS.md` section 2.1). Kept on the struct for caller compatibility.
     pub remote_role: Option<u8>,
 }
@@ -135,15 +135,18 @@ fn preflight(world: &World, player: ObjRef, input: &PlayActorInput<'_>) -> Resul
             RECORD,
         )
     })?;
-    require_resident(&world.vm, info, "ULocalPlayer.SpawnPlayActor (WorldInfo)")?;
-    require_resident(&world.vm, player, "ULocalPlayer.SpawnPlayActor (LocalPlayer)")?;
+    require_resident(&world.vm, info, "local-player play-actor spawn (WorldInfo)")?;
+    require_resident(&world.vm, player, "local-player play-actor spawn (LocalPlayer)")?;
+    require_not_skipped(&world.vm, player, "Actor", "local-player play-actor spawn (LocalPlayer)")?;
     let space = &world.vm.space;
     // Validate `LocalPlayer.Actor` is readable before any mutation.
     actors::object(space, player, "Actor")?;
+    require_not_skipped(&world.vm, info, "NetMode", "local-player play-actor spawn (WorldInfo)")?;
     let net_mode = actors::byte(space, info, "NetMode")?;
     if net_mode == NET_MODE_CLIENT {
         let player_class = space.heap.get(player)?.class;
         if space.prop(player_class, "bSentSplitJoin").is_some() {
+            require_not_skipped(&world.vm, player, "bSentSplitJoin", "local-player play-actor spawn (LocalPlayer)")?;
             actors::flag(space, player, "bSentSplitJoin")?;
         }
         let index = match input.game_players.iter().position(|&p| p == player) {
@@ -161,7 +164,7 @@ fn preflight(world: &World, player: ObjRef, input: &PlayActorInput<'_>) -> Resul
         )
         .into());
     };
-    require_resident(&world.vm, game, "ULocalPlayer.SpawnPlayActor (GameInfo)")?;
+    require_resident(&world.vm, game, "local-player play-actor spawn (GameInfo)")?;
     if input.net_id == NetIdAnswer::Unknown {
         return Err(NotYet::layer_absent(
             "LocalPlayer.GetUniqueNetId: active online subsystem player interface",
@@ -218,7 +221,11 @@ fn run_server(
         let g = vm.space.heap.get(game)?;
         (g.class, g.state)
     };
-    let login = vm.find_method(class, "Login", state)?.ok_or_else(|| {
+    let login = match vm.find_loaded_method(class, "Login", state) {
+        Some(found) => found,
+        None => vm.find_method(class, "Login", state)?,
+    }
+    .ok_or_else(|| {
         data_error(format!("{} defines no Login", ow_attr::eval::class_path(&vm.space, game)))
     })?;
     let args = vec![Value::Str(portal.into()), Value::Str(options.into())];
@@ -238,10 +245,12 @@ fn run_server(
         other => return Err(data_error(format!("Login returned {}, expected an object", other.kind_name()))),
     };
     // The controller's residency and four fields read before the first write to it.
-    require_resident(vm, controller, "UWorld.SpawnPlayActor (PlayerController)")?;
+    require_resident(vm, controller, "world play-actor spawn (PlayerController)")?;
     for name in ["NetPlayerIndex", "Role", "RemoteRole"] {
+        require_not_skipped(vm, controller, name, "world play-actor spawn (PlayerController)")?;
         actors::byte(&vm.space, controller, name)?;
     }
+    require_not_skipped(vm, controller, "Player", "world play-actor spawn (PlayerController)")?;
     actors::object(&vm.space, controller, "Player")?;
     actors::set_field(&mut vm.space, controller, "NetPlayerIndex", Value::Byte(index))?;
     actors::set_field(&mut vm.space, controller, "Player", Value::Object(Some(player)))?;
@@ -259,11 +268,17 @@ fn pending_client_pc_class_name(vm: &Vm) -> Result<Option<String>, VmError> {
         return Ok(None);
     };
     let engine = svc.try_borrow().map_err(|_| VmError::ServiceBorrowed("EngineObject"))?.0;
-    require_resident(vm, engine, "UWorld.SpawnPlayActor (EngineObject)")?;
+    require_resident(vm, engine, "world play-actor spawn (EngineObject)")?;
     let class = vm.space.heap.get(engine)?.class;
     let Some(prop) = vm.space.prop(class, "PendingLevelPlayerControllerClassName") else {
         return Ok(None);
     };
+    require_not_skipped(
+        vm,
+        engine,
+        "PendingLevelPlayerControllerClassName",
+        "world play-actor spawn (EngineObject)",
+    )?;
     if !matches!(vm.space.classes.decl(prop).map(|d| (&d.kind, d.array_dim)), Some((PropKind::Str, 1))) {
         return Err(data_error(
             "GameEngine.PendingLevelPlayerControllerClassName is not declared as a scalar string".into(),
@@ -312,11 +327,13 @@ fn run_client(
             let name = strip_class_syntax(&raw);
             let loaded = if name.is_empty() {
                 None
-            } else if let Some(c) = vm.space.classes.by_path(name) {
+            } else if let Some(c) = vm.space.classes.by_path(name)
+                && vm.space.classes.get_layout(c).is_some_and(|l| l.is_defined())
+            {
                 Some(c)
             } else if name.contains('.') {
                 match vm.find_class_if_present(name) {
-                    Ok(c) => c,
+                    Ok(c) => c.filter(|&id| vm.space.classes.get_layout(id).is_some_and(|l| l.is_defined())),
                     Err(VmError::Def(ow_defs::store::DefError::Store(
                         ow_package::store::StoreError::PackageNotFound(_),
                     ))) => None,
@@ -341,6 +358,9 @@ fn run_client(
         actors::set_field(&mut vm.space, player, "Actor", Value::Object(None))?;
         return Ok(PlayActorOutcome::LoginFailed { error: String::new() });
     };
+    require_resident(vm, controller, "world play-actor spawn (PlayerController)")?;
+    require_not_skipped(vm, controller, "NetPlayerIndex", "world play-actor spawn (PlayerController)")?;
+    require_not_skipped(vm, controller, "Player", "world play-actor spawn (PlayerController)")?;
     actors::byte(&vm.space, controller, "NetPlayerIndex")?;
     actors::object(&vm.space, controller, "Player")?;
     actors::set_field(&mut vm.space, controller, "NetPlayerIndex", Value::Byte(index))?;
