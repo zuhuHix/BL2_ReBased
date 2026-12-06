@@ -184,7 +184,13 @@ members), so the AI pawn cost fields below are named, not numbered. Fields used 
 - **Calls other natives:** `GetCurrencyOnHand`, `AddCurrencyOnHand` (next section).
 - **Implementer checklist:** (1) free or absent object: Can = true, Pay = no-op; (2) cost compared with `<=`; (3) Pay
   subtracts through `AddCurrencyOnHand`, never directly; (4) Pay does not refuse.
-- **Open:** the IUsable method for implementers other than the two classes above; the golden-key record layout.
+- **Open:** the IUsable method for implementers other than the two classes above; the golden-key record layout. **Read
+  since (2026-12-05, decision `2026-12-05-113`):**
+  [NATIVE_MISSION_VENDORS_AND_ATTR_RESOLVER_GAPS.md](NATIVE_MISSION_VENDORS_AND_ATTR_RESOLVER_GAPS.md) section 2 closes
+  both open items (3-byte `(source, acquired, spent)` profile records for `GetNumGoldenKeysAvailable`, exhaustive
+  28-class `IUsable` cost-query census across all 5 root trees, silent no-op in `PayForUsedObject` without
+  `WillowPlayerReplicationInfo`, and `WillowInteractiveObject.IsComponentUsable` shared across all 13 interactive-object
+  classes; all `UNVERIFIED` in game).
 
 ## WillowPlayerReplicationInfo.GetCurrencyOnHand / AddCurrencyOnHand
 
