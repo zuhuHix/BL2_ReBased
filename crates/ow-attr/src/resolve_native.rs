@@ -112,6 +112,13 @@ impl AttributeSystem {
             if !ok_chain {
                 return Err(malformed());
             }
+            if parts.defs.as_deref().is_some_and(|d| d.is_skipped_or_inherited(space, attr, prop)) {
+                return Err(AttrError::from(NotYet::not_read(
+                    format!("{UNIT}: {CHAIN} on {} was skipped when decoded", name_of(&parts, attr)),
+                    RECORD_GAPS,
+                ))
+                .into());
+            }
             let chain = space.read(attr, PropAddr::scalar(prop)).map_err(AttrError::from)?;
             let Some(items) = chain.elements() else {
                 return Err(malformed());
@@ -226,5 +233,75 @@ mod tests {
         }
         assert_eq!(world.space.heap.committed_writes(), before, "write-free on stale handle");
         let _ = Missing::LayerAbsent(RESIDENCY_LAYER);
+    }
+
+    #[test]
+    fn resolve_context_native_refuses_direct_and_inherited_skipped_chain_tags() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use ow_core::{ObjectPath, ParityMode};
+        use ow_defs::identity::IdentityPolicy;
+        use ow_package::testkit::Export;
+        use ow_package::testkit::reflect::Declarations;
+
+        static SKIP_N: AtomicU32 = AtomicU32::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "ow_attr_resolve_skip_{}_{}",
+            std::process::id(),
+            SKIP_N.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let core_pkg = {
+            let mut d = Declarations::new(&[]);
+            let obj = d.cls("Object", 0);
+            d.default_object(obj, "Object");
+            d.build()
+        };
+        let eng_pkg = {
+            let mut d = Declarations::new(&["Array", "Object"]);
+            let core_imp = d.p.add_import("Core", "Package", 0, "Core");
+            let obj_imp = d.p.add_import("Core", "Class", core_imp, "Object");
+            let attr_cls = d.cls("AttributeDefinitionBase", obj_imp);
+            d.array_of(attr_cls, CHAIN, "Object", obj_imp);
+            d.default_object(attr_cls, "AttributeDefinitionBase");
+            let none = d.none;
+
+            let mut arch_body = 0i32.to_le_bytes().to_vec();
+            arch_body.extend(d.p.tag(CHAIN, "IntProperty", &1i32.to_le_bytes()));
+            arch_body.extend_from_slice(&none);
+            let arch_idx = d.p.add_export(attr_cls, "ArchSkippedAttr", arch_body);
+
+            let mut inh_body = 0i32.to_le_bytes().to_vec();
+            inh_body.extend_from_slice(&none);
+            let mut inh = Export::new(attr_cls, "ChildInheritedAttr", inh_body);
+            inh.archetype = arch_idx;
+            d.p.add_export_with(inh);
+
+            d.build()
+        };
+        std::fs::write(dir.join("Core.upk"), core_pkg).unwrap();
+        std::fs::write(dir.join("Engine.upk"), eng_pkg).unwrap();
+
+        let mut defs = DefStore::open(dir.clone(), IdentityPolicy::FirstInScanOrder, ParityMode::Off).unwrap();
+        let mut space = ObjectSpace::new();
+        let direct = defs.find(&mut space, &ObjectPath::parse("Engine.ArchSkippedAttr").unwrap()).unwrap().unwrap();
+        let inherited = defs.find(&mut space, &ObjectPath::parse("Engine.ChildInheritedAttr").unwrap()).unwrap().unwrap();
+        let mut world = DummyWorld { space, defs: Some(defs), slots: GlobalSlots::default() };
+        let sys = AttributeSystem::standard().unwrap();
+
+        for (label, obj) in [("direct skipped", direct), ("inherited skipped", inherited)] {
+            let before = world.space.heap.committed_writes();
+            match sys.resolve_context_native(obj, None, &mut EvalCx::new(&mut world)) {
+                Err(ResolveError::Attr(AttrError::NotYet(n))) => {
+                    assert_eq!(n.missing, Missing::NotRead, "{label}: {n:?}");
+                    assert!(n.what.contains(CHAIN), "{label}: {n:?}");
+                }
+                other => panic!("{label}: expected NotRead, got {other:?}"),
+            }
+            assert_eq!(world.space.heap.committed_writes(), before, "{label}: write-free");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

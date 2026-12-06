@@ -90,14 +90,26 @@ fn bad(what: &str, message: impl Into<String>) -> VmError {
     VmError::Script { function: what.to_string(), message: message.into() }
 }
 
-fn read(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<(Value, PropKind), VmError> {
+fn read_schema(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<(ow_object::ids::PropId, PropKind), VmError> {
     let class = vm.space.heap.get(o)?.class;
     let p = vm.space.prop(class, name).ok_or_else(|| bad(what, format!("{} declares no {name}", ow_attr::eval::class_path(&vm.space, o))))?;
     let decl = vm.space.classes.decl(p).ok_or_else(|| bad(what, format!("{name} undeclared")))?;
     if decl.array_dim != 1 {
         return Err(bad(what, format!("{name} is declared as a static array (array_dim != 1)")));
     }
-    Ok((vm.space.read(o, ow_object::ids::PropAddr::scalar(p))?.clone(), decl.kind.clone()))
+    Ok((p, decl.kind.clone()))
+}
+
+fn read(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<(Value, PropKind), VmError> {
+    let (p, kind) = read_schema(vm, o, name, what)?;
+    if vm.parity == ParityMode::Off && vm.defs.is_skipped_or_inherited(&vm.space, o, p) {
+        return Err(NotYet::not_read(
+            format!("{what}: {}.{name} was skipped when decoded", ow_attr::eval::class_path(&vm.space, o)),
+            RECORD_GAPS,
+        )
+        .into());
+    }
+    Ok((vm.space.read(o, ow_object::ids::PropAddr::scalar(p))?.clone(), kind))
 }
 
 fn object(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<Option<ObjRef>, VmError> {
@@ -143,8 +155,13 @@ fn is_a(vm: &Vm, o: ObjRef, wanted: &str) -> Result<bool, VmError> {
     Ok(false)
 }
 
-fn marks(vm: &Vm) -> (u64, u64, u64) {
-    (vm.space.heap.committed_writes(), vm.rng.draws(), vm.defs.load_transitions())
+fn marks(vm: &Vm) -> (u64, u64, u64, u64) {
+    (
+        vm.space.heap.committed_writes(),
+        vm.rng.draws(),
+        vm.defs.load_transitions(),
+        vm.class_code_loads(),
+    )
 }
 
 fn float_arg(c: &NativeCall<'_>, i: usize, what: &str) -> Result<f32, VmError> {
@@ -171,7 +188,9 @@ pub struct SizePlan {
 pub fn plan_collision_size(vm: &Vm, actor: ObjRef) -> Result<SizePlan, VmError> {
     resident(vm, actor)?;
     let component = object(vm, actor, "CollisionComponent", SIZE)?;
-    boolean(vm, actor, "bNetDirty", SIZE)?;
+    if !matches!(read_schema(vm, actor, "bNetDirty", SIZE)?.1, PropKind::Bool) {
+        return Err(bad(SIZE, "bNetDirty is not declared as a bool"));
+    }
     let mut cylinder = None;
     if let Some(c) = component {
         resident(vm, c)?;

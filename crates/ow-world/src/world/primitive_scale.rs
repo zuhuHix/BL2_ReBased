@@ -26,7 +26,7 @@
 
 use std::rc::Rc;
 
-use ow_core::NotYet;
+use ow_core::{NotYet, ParityMode};
 use ow_object::heap::Origin;
 use ow_object::ids::{ObjRef, PropAddr};
 use ow_object::layout::PropKind;
@@ -122,6 +122,13 @@ fn owner_has_empty_components(vm: &Vm, owner: ObjRef) -> Result<bool, VmError> {
     if !ok {
         return Ok(false);
     }
+    if vm.parity == ParityMode::Off && vm.defs.is_skipped_or_inherited(&vm.space, owner, p) {
+        return Err(NotYet::not_read(
+            format!("{UNIT}: {}.Components was skipped when decoded", vm.space.classes.layout(class).path()),
+            RECORD_GAPS,
+        )
+        .into());
+    }
     match vm.space.read(owner, PropAddr::scalar(p))? {
         Value::Array(items) => Ok(items.iter().all(|v| matches!(v, Value::Object(None) | Value::None))),
         _ => Ok(false),
@@ -152,7 +159,20 @@ fn is_object(k: &PropKind) -> bool {
     matches!(k, PropKind::Object { .. })
 }
 
+fn check_not_skipped(vm: &Vm, o: ObjRef, a: PropAddr, name: &str) -> Result<(), VmError> {
+    if vm.parity == ParityMode::Off && vm.defs.is_skipped_or_inherited(&vm.space, o, a.prop) {
+        let class = vm.space.heap.get(o)?.class;
+        return Err(NotYet::not_read(
+            format!("{UNIT}: {}.{name} was skipped when decoded", vm.space.classes.layout(class).path()),
+            RECORD_GAPS,
+        )
+        .into());
+    }
+    Ok(())
+}
+
 fn read_bool(vm: &Vm, o: ObjRef, a: PropAddr, name: &str) -> Result<bool, VmError> {
+    check_not_skipped(vm, o, a, name)?;
     match vm.space.read(o, a)? {
         Value::Bool(b) => Ok(*b),
         other => Err(script(format!("{name} holds {}, not a bool", other.kind_name()))),
@@ -173,10 +193,12 @@ pub fn plan(vm: &Vm, component: ObjRef, new_scale: f32) -> Result<Option<[(PropA
     let needs = declared(vm, component, "bNeedsUpdateTransform", is_bool)?;
     let attached = declared(vm, component, "bAttached", is_bool)?;
     let owner_at = declared(vm, component, "Owner", is_object)?;
+    check_not_skipped(vm, component, scale, "Scale")?;
     let current = match vm.space.read(component, scale)? {
         Value::Float(f) => *f,
         other => return Err(script(format!("Scale holds {}, not a float", other.kind_name()))),
     };
+    check_not_skipped(vm, component, owner_at, "Owner")?;
     let owner = match vm.space.read(component, owner_at)? {
         Value::Object(o) => *o,
         other => return Err(script(format!("Owner holds {}, not an object reference", other.kind_name()))),

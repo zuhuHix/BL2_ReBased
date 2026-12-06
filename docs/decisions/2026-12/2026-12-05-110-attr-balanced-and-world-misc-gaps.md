@@ -8,8 +8,10 @@ running game** (no live `bl-sdk` session was run).
 
 ### Decision
 
-Close all 14 literal runtime `NotRead` sites (18 call sites) and 3 documented items across 5 modules while keeping
-`ParityMode::Reference` byte-for-byte unchanged (`0` new `native_shadows()`):
+Close all 14 previously-tracked runtime `NotRead` sites (18 call sites) and 3 documented items across 5 modules while
+adding `DefStore::is_skipped_or_inherited` `NotRead` guards on semantic property reads across all 5 modules (and
+including `vm.class_code_loads()` in `proxy_natives::marks`) and keeping `ParityMode::Reference` byte-for-byte
+unchanged (`0` new `native_shadows()`):
 
 1. **`crates/ow-attr/src/resolve_native.rs` (`AttributeDefinitionBase.ResolveContext`, R1 & R2):**
    - Zero lazy package loads occur in the native; reclassify both unloaded/failed handle refusals (R1 definition, R2

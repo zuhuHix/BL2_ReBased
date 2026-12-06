@@ -113,6 +113,13 @@ fn scalar_object_prop(
             reason: format!("{WHO}: {name} is not declared as a scalar object reference").into(),
         });
     }
+    if defs.is_some_and(|d| d.is_skipped_or_inherited(space, o, prop)) {
+        return Err(NotYet::not_read(
+            format!("{WHO}: {name} on {} was skipped when decoded", crate::eval::object_path(space, o)),
+            RECORD_GAPS,
+        )
+        .into());
+    }
     match space.read(o, PropAddr::scalar(prop))? {
         Value::Object(r) | Value::Interface(r) => Ok(*r),
         other => Err(AttrError::BadData {

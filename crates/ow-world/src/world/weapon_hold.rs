@@ -39,7 +39,7 @@
 
 use std::rc::Rc;
 
-use ow_core::NotYet;
+use ow_core::{NotYet, ParityMode};
 use ow_object::heap::Origin;
 use ow_object::ids::{NameId, ObjRef, PropAddr};
 use ow_object::layout::PropKind;
@@ -89,6 +89,9 @@ fn field<'a>(vm: &'a Vm, o: ObjRef, name: &str, kind: &str, kind_ok: fn(&PropKin
     let p = vm.space.prop(class, name).ok_or_else(|| script(format!("{}'s class declares no {name}", path())))?;
     if !vm.space.classes.decl(p).is_some_and(|d| d.array_dim == 1 && kind_ok(&d.kind)) {
         return Err(script(format!("{}'s class declares {name} as something other than {kind}", path())));
+    }
+    if vm.parity == ParityMode::Off && vm.defs.is_skipped_or_inherited(&vm.space, o, p) {
+        return Err(NotYet::not_read(format!("{WHAT}: {}'s {name} was skipped when decoded", path()), RECORD_GAPS).into());
     }
     Ok(vm.space.read(o, PropAddr::scalar(p))?)
 }

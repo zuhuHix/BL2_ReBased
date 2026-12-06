@@ -334,3 +334,87 @@ fn the_receiver_and_the_shapes() {
         assert_eq!(x.get(c, "Scale"), Value::Float(1.0), "unchanged");
     }
 }
+
+/// Pre-Sol hardening (PR #983): direct and inherited skipped-decode tags (`DefStore::is_skipped_or_inherited`) on
+/// `Scale` refuse write-free with typed `NotRead` in `primitive_scale::plan` (while a clean child override succeeds).
+#[test]
+fn pre_sol_hardening_skipped_scale_tag_refuses_not_read() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use ow_package::testkit::Export;
+    use ow_package::testkit::reflect::Declarations;
+
+    static SKIP_N: AtomicU32 = AtomicU32::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "ow_prim_scale_skip_{}_{}",
+        std::process::id(),
+        SKIP_N.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let core_pkg = {
+        let mut d = Declarations::new(&[]);
+        let obj = d.cls("Object", 0);
+        d.default_object(obj, "Object");
+        d.build()
+    };
+    let eng_pkg = {
+        let mut d = Declarations::new(&["Bool", "Float", "Object"]);
+        let core_imp = d.p.add_import("Core", "Package", 0, "Core");
+        let obj_imp = d.p.add_import("Core", "Class", core_imp, "Object");
+        let prim = d.cls("PrimitiveComponent", obj_imp);
+        d.prop("Float", prim, "Scale", 0);
+        d.prop("Bool", prim, "bNeedsUpdateTransform", 0);
+        d.prop("Bool", prim, "bAttached", 0);
+        d.prop("Object", prim, "Owner", obj_imp);
+        d.default_object(prim, "PrimitiveComponent");
+        let none = d.none;
+
+        let mut arch_body = 0i32.to_le_bytes().to_vec();
+        // Type mismatch (`IntProperty` for declared `FloatProperty`) causes DefStore to skip Scale.
+        arch_body.extend(d.p.tag("Scale", "IntProperty", &1i32.to_le_bytes()));
+        arch_body.extend_from_slice(&none);
+        let arch_idx = d.p.add_export(prim, "ArchSkippedPrim", arch_body);
+
+        let mut inh_body = 0i32.to_le_bytes().to_vec();
+        inh_body.extend_from_slice(&none);
+        let mut inh = Export::new(prim, "ChildInheritedPrim", inh_body);
+        inh.archetype = arch_idx;
+        d.p.add_export_with(inh);
+
+        let mut clean_body = 0i32.to_le_bytes().to_vec();
+        clean_body.extend(d.p.float_tag("Scale", 1.0));
+        clean_body.extend_from_slice(&none);
+        let mut clean = Export::new(prim, "ChildCleanPrim", clean_body);
+        clean.archetype = arch_idx;
+        d.p.add_export_with(clean);
+
+        d.build()
+    };
+    std::fs::write(dir.join("Core.upk"), core_pkg).unwrap();
+    std::fs::write(dir.join("Engine.upk"), eng_pkg).unwrap();
+
+    let defs = DefStore::open(dir.clone(), IdentityPolicy::FirstInScanOrder, ParityMode::Off).unwrap();
+    let mut vm = Vm::new(
+        ObjectSpace::new(),
+        defs,
+        Rc::new(AttributeSystem::new_empty()),
+        ParityMode::Off,
+    );
+    let direct = vm.defs.find(&mut vm.space, &ObjectPath::parse("Engine.ArchSkippedPrim").unwrap()).unwrap().unwrap();
+    let inherited = vm.defs.find(&mut vm.space, &ObjectPath::parse("Engine.ChildInheritedPrim").unwrap()).unwrap().unwrap();
+    let clean = vm.defs.find(&mut vm.space, &ObjectPath::parse("Engine.ChildCleanPrim").unwrap()).unwrap().unwrap();
+
+    for (label, obj) in [("direct skipped", direct), ("inherited skipped", inherited)] {
+        match plan(&vm, obj, 2.0) {
+            Err(VmError::NotYet(n)) => {
+                assert_eq!(n.missing, Missing::NotRead, "{label}: {n:?}");
+                assert!(n.what.contains("Scale"), "{label}: {n:?}");
+            }
+            other => panic!("{label}: expected NotRead, got {other:?}"),
+        }
+    }
+    assert!(plan(&vm, clean, 1.0).unwrap().is_none(), "clean child override equal scale is a no-op");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
