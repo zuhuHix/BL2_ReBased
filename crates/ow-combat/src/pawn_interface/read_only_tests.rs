@@ -464,7 +464,7 @@ fn nested_refusals_keep_their_kind_and_change_nothing() {
     let before = e.state();
     not_yet(
         e.ask(c, "WillowGame.IPlayerMaster"),
-        Missing::NotRead,
+        Missing::NotPorted,
         &["goes to its pawn", "goes to its PlayerMaster", "unloaded Engine.Vehicle"],
     );
     assert_eq!(e.state(), before);
