@@ -1151,3 +1151,112 @@ fn install_template_refuses_morphs_and_clears_stale_control_and_relevancy_arrays
     assert_eq!(x.get(inst_seq, "AnimLinkupIndex"), Value::Int(-1));
     assert_eq!(x.get(inst_seq, "bRelevant"), Value::Bool(false));
 }
+
+/// Sol r2 blocking fix (`anim_tree.rs` + `control_arrays.rs`):
+/// 1. A cyclic `NextControl` chain (`ctrl_a -> ctrl_b -> ctrl_a`) whose `BoneName` exists on the mesh and has
+///    `bPostPhysicsController = false` refuses cleanly during preflight (both through `SetAnimTreeTemplate` and
+///    directly through `control_arrays::plan`) with 0 writes and without hanging in an infinite loop.
+/// 2. Two separate `SkelControlLists` entries (`RootBone` and `ChildBone`) sharing an acyclic tail `shared_tail`
+///    succeed cleanly and list each unique control once.
+#[test]
+fn sol_r2_cyclic_skel_control_chain_refuses_without_hanging_and_shared_acyclic_tail_succeeds() {
+    use ow_world::world::skeletal::{ReferenceSkeleton, SkeletalMeshes, SkeletonBone, SkeletonSource};
+
+    struct TwoBoneSkeleton;
+    impl SkeletonSource for TwoBoneSkeleton {
+        fn skeleton(&self, _package: &str, _path: &str, _leaf: &str) -> Result<Option<ReferenceSkeleton>, String> {
+            Ok(Some(ReferenceSkeleton {
+                bones: vec![
+                    SkeletonBone { name: "RootBone".to_string(), parent: None, bind: None },
+                    SkeletonBone { name: "ChildBone".to_string(), parent: Some(0), bind: None },
+                ],
+            }))
+        }
+    }
+
+    // 1. Cyclic NextControl chain on an existing mesh bone with no post-physics controller refuses cleanly.
+    {
+        let mut x = fx(ParityMode::Off, true);
+        x.vm.add_service(SkeletalMeshes::new(Box::new(TwoBoneSkeleton))).unwrap();
+        let mesh = x.dirty_mesh();
+        let skel_mesh_cls = x.vm.space.classes.by_path("Engine.SkeletalMesh").unwrap();
+        let skel_mesh = x
+            .vm
+            .space
+            .alloc(skel_mesh_cls, "CyclicMesh", None, Origin::Export { package: 0, index: 1 })
+            .unwrap();
+        x.set(mesh, "SkeletalMesh", Value::Object(Some(skel_mesh)));
+
+        let tmpl = x.obj("Engine.AnimTree");
+        let ctrl_a = x.obj("Engine.SkelControlBase");
+        let ctrl_b = x.obj("Engine.SkelControlBase");
+        x.set(ctrl_a, "bPostPhysicsController", Value::Bool(false));
+        x.set(ctrl_b, "bPostPhysicsController", Value::Bool(false));
+        x.set(ctrl_a, "NextControl", Value::Object(Some(ctrl_b)));
+        x.set(ctrl_b, "NextControl", Value::Object(Some(ctrl_a)));
+
+        let root_bone = x.vm.space.names.intern("RootBone");
+        let head = x.make_struct(
+            x.anim.skel_control_list_head,
+            vec![("ControlHead", Value::Object(Some(ctrl_a))), ("BoneName", Value::Name(root_bone))],
+        );
+        x.set(tmpl, "SkelControlLists", Value::array(vec![head]));
+
+        let writes_before = x.vm.space.heap.committed_writes();
+        let err = x.call(mesh, Some(tmpl)).unwrap_err();
+        assert!(
+            matches!(&err, VmError::Script { message, .. } if message.contains("loops back on itself")),
+            "SetAnimTreeTemplate must reject cyclic NextControl chain cleanly, got {err:?}"
+        );
+        assert_eq!(x.vm.space.heap.committed_writes(), writes_before, "cyclic rejection must be write-free");
+
+        // Direct `control_arrays::plan` call also rejects the cycle defensively without hanging.
+        let plan_err = ow_world::world::control_arrays::plan(&x.vm, mesh, tmpl, 0, 1).unwrap_err();
+        assert!(
+            matches!(&plan_err, VmError::Script { message, .. } if message.contains("loops back on itself")),
+            "control_arrays::plan must reject cyclic NextControl chain defensively, got {plan_err:?}"
+        );
+    }
+
+    // 2. Two separate SkelControlLists entries sharing an acyclic tail succeed cleanly.
+    {
+        let mut x = fx(ParityMode::Off, true);
+        x.vm.add_service(SkeletalMeshes::new(Box::new(TwoBoneSkeleton))).unwrap();
+        let mesh = x.dirty_mesh();
+        let skel_mesh_cls = x.vm.space.classes.by_path("Engine.SkeletalMesh").unwrap();
+        let skel_mesh = x
+            .vm
+            .space
+            .alloc(skel_mesh_cls, "SharedTailMesh", None, Origin::Export { package: 0, index: 1 })
+            .unwrap();
+        x.set(mesh, "SkeletalMesh", Value::Object(Some(skel_mesh)));
+
+        let tmpl = x.obj("Engine.AnimTree");
+        let head_a = x.obj("Engine.SkelControlBase");
+        let head_b = x.obj("Engine.SkelControlBase");
+        let shared_tail = x.obj("Engine.SkelControlBase");
+        x.set(head_a, "NextControl", Value::Object(Some(shared_tail)));
+        x.set(head_b, "NextControl", Value::Object(Some(shared_tail)));
+
+        let root_bone = x.vm.space.names.intern("RootBone");
+        let child_bone = x.vm.space.names.intern("ChildBone");
+        let list0 = x.make_struct(
+            x.anim.skel_control_list_head,
+            vec![("ControlHead", Value::Object(Some(head_a))), ("BoneName", Value::Name(root_bone))],
+        );
+        let list1 = x.make_struct(
+            x.anim.skel_control_list_head,
+            vec![("ControlHead", Value::Object(Some(head_b))), ("BoneName", Value::Name(child_bone))],
+        );
+        x.set(tmpl, "SkelControlLists", Value::array(vec![list0, list1]));
+
+        assert_eq!(x.call(mesh, Some(tmpl)).unwrap(), Value::None);
+        assert_eq!(x.get(mesh, "bAnimTreeInitialised"), Value::Bool(true));
+        assert_eq!(x.get(mesh, "SkelControlIndex"), Value::array(vec![Value::Byte(0), Value::Byte(1)]));
+        assert_eq!(
+            len(&x.get(mesh, "SkelControlTickArray")),
+            3,
+            "shared acyclic tail must be deduplicated into 3 unique tick entries"
+        );
+    }
+}

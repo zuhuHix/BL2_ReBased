@@ -463,9 +463,10 @@ fn a_body_that_unlinks_the_current_entry_still_visits_the_rest() {
     assert!(abc.iter().all(|&o| x.get(o, "Inventory") == Value::Object(None)), "every link cut by the body");
 }
 
-/// Test 9a, **the port's model** (the snapshot, UNVERIFIED): with chain A, B, C, the body on A sets A's `Inventory`
-/// to C. B is still visited, because the list was taken when the loop started (in the game B would not be). It is
-/// skipped only when B has been destroyed, since `IteratorNext` skips destroyed objects.
+/// Test 9a (updated per `NATIVE_INVENTORY_EQUIP_AND_ANIM_TREE.md` §2.2): with chain A, B, C, `InventoryActors`
+/// captures the next cursor (`B`) before running the body on `A` (which sets `A.Inventory = C`), so `B` is still
+/// visited. Per spec §2.2, `InventoryActors` ignores pending-kill status (`Heap::destroy`), so `B` is yielded even
+/// when marked destroyed.
 #[test]
 fn a_body_that_unlinks_a_later_entry_still_visits_it_in_the_port() {
     for destroyed in [false, true] {
@@ -479,7 +480,7 @@ fn a_body_that_unlinks_a_later_entry_still_visits_it_in_the_port() {
         }
         x.call("Walk").unwrap();
         assert_eq!(x.get(a, "Inventory"), Value::Object(Some(c)), "A now links to C");
-        assert_eq!(x.visited(&[a, b, c]), [true, !destroyed, true], "destroyed {destroyed}");
+        assert_eq!(x.visited(&[a, b, c]), [true, true, true], "destroyed {destroyed}");
     }
 }
 
@@ -540,6 +541,21 @@ fn inventory_actors_steps_lazily_past_early_break_and_marks_post_yield_refusals(
         }
         other => panic!("expected pre-yield NotYet, got {other:?}"),
     }
+}
+
+/// Regression (Sol r2, spec §2.2): `InventoryActors` ignores pending-kill status (`Heap::destroy`) and yields
+/// both first and subsequent pending-kill entries.
+#[test]
+fn sol_r2_inventory_actors_yields_pending_kill_items() {
+    let mut x = fixture();
+    let first = x.obj("ToyWeapon", "PendingFirst");
+    let second = x.obj("ToyWeapon", "PendingSecond");
+    x.chain(&[first, second]);
+    x.vm.space.heap.destroy(first).unwrap();
+    x.vm.space.heap.destroy(second).unwrap();
+
+    assert_eq!(x.call("Walk").unwrap(), Value::Object(None));
+    assert_eq!(x.visited(&[first, second]), [true, true]);
 }
 
 /// Lane IMPL-COMBAT-INVENTORY-ITERATORS: repeat `register_iterators` reuses our own binding without error, while an

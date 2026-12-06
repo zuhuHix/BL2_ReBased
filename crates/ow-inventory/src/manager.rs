@@ -461,7 +461,7 @@ fn item_actors_iterator() -> IteratorFn {
             let mut s = stepper.try_borrow_mut().map_err(|_| VmError::ServiceBorrowed("ItemActors"))?;
             Ok(s.step(&vm.space, Some(&vm.defs), vm.parity == ParityMode::Off)?.map(|o| Value::Object(Some(o))))
         });
-        Ok(IteratorResult::lazy(1, step))
+        Ok(IteratorResult::lazy_including_pending_kill(1, step))
     })
 }
 

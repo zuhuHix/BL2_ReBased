@@ -267,3 +267,30 @@ fn item_actors_steps_lazily_past_early_break_and_marks_post_yield_refusals() {
         other => panic!("expected pre-yield NotYet, got {other:?}"),
     }
 }
+
+/// Regression (Sol r2, spec §2.2): `ItemActors` ignores pending-kill status (`bPendingDelete` / `bDeleteMe` /
+/// `Heap::destroy`) and yields pending-kill items whether first or subsequent in the chain.
+#[test]
+fn sol_r2_item_actors_yields_pending_kill_first_and_subsequent_items() {
+    let mut x = fixture();
+    let first = x.obj("ToyItem", "PendingFirst");
+    let second = x.obj("ToyItem", "PendingSecond");
+    x.set(first, "bReadied", Value::Bool(false));
+    x.set(second, "bReadied", Value::Bool(true));
+    x.set(first, "Inventory", Value::Object(Some(second)));
+    x.vm.space.heap.destroy(first).unwrap();
+    x.vm.space.heap.destroy(second).unwrap();
+
+    let m = x.manager;
+    x.set(m, "ItemChain", Value::Object(Some(first)));
+    let item = x.vm.find_class("WillowGame.ToyItem").unwrap();
+    x.set(m, "ItemClass", Value::Class(Some(item)));
+
+    // Pending-kill first match is yielded.
+    x.set(m, "bOnly", Value::Bool(false));
+    assert_eq!(x.call("FirstMatch").unwrap(), Value::Object(Some(first)));
+
+    // Pending-kill subsequent match is yielded when the loop continues past `first`.
+    x.set(m, "bOnly", Value::Bool(true));
+    assert_eq!(x.call("FirstMatch").unwrap(), Value::Object(Some(second)));
+}

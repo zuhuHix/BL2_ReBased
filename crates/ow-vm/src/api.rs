@@ -323,12 +323,28 @@ pub type ScriptWrapFn = Rc<dyn Fn(&mut Vm, Option<ObjRef>, &mut ScriptBody<'_>) 
 /// at each `IteratorNext`, after the body and before the next element (lane IMPL-UPDATEAMMOCOUNTS: an iterator whose
 /// game counterpart re-reads its source can refuse when the body changed it).
 #[non_exhaustive]
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct IteratorResult {
     pub out_param: usize,
     pub items: Vec<Value>,
     pub step: Option<IteratorStep>,
     pub guard: Option<IteratorGuard>,
+    /// When `true` (default), engine iterators skip objects marked pending-kill / destroyed (`Heap::destroy`).
+    /// Set to `false` via [`IteratorResult::lazy_including_pending_kill`] for iterators whose native ignores
+    /// pending-kill status (`ItemActors`, `InventoryActors`).
+    pub skip_pending_kill: bool,
+}
+
+impl Default for IteratorResult {
+    fn default() -> Self {
+        IteratorResult {
+            out_param: 0,
+            items: Vec::new(),
+            step: None,
+            guard: None,
+            skip_pending_kill: true,
+        }
+    }
 }
 
 /// One incremental pull of a lazy engine iterator: returns `Ok(Some(value))` for the next yielded item, `Ok(None)`
@@ -342,12 +358,31 @@ pub type IteratorGuard = Rc<dyn Fn(&Vm) -> Result<(), VmError>>;
 
 impl IteratorResult {
     pub fn new(out_param: usize, items: Vec<Value>) -> Self {
-        IteratorResult { out_param, items, step: None, guard: None }
+        IteratorResult { out_param, items, step: None, guard: None, skip_pending_kill: true }
     }
 
-    /// An incremental engine iterator that pulls one entry per loop step through `step`.
+    /// An incremental engine iterator that pulls one entry per loop step through `step` and skips destroyed/pending-kill
+    /// objects.
     pub fn lazy(out_param: usize, step: IteratorStep) -> Self {
-        IteratorResult { out_param, items: Vec::new(), step: Some(step), guard: None }
+        IteratorResult {
+            out_param,
+            items: Vec::new(),
+            step: Some(step),
+            guard: None,
+            skip_pending_kill: true,
+        }
+    }
+
+    /// An incremental engine iterator that pulls one entry per loop step through `step` and yields pending-kill objects
+    /// still present in the heap (for `ItemActors` / `InventoryActors`, which ignore pending-kill status).
+    pub fn lazy_including_pending_kill(out_param: usize, step: IteratorStep) -> Self {
+        IteratorResult {
+            out_param,
+            items: Vec::new(),
+            step: Some(step),
+            guard: None,
+            skip_pending_kill: false,
+        }
     }
 
     /// The result with `guard` run after each body.
@@ -364,6 +399,7 @@ impl std::fmt::Debug for IteratorResult {
             .field("items", &self.items)
             .field("step", &self.step.is_some())
             .field("guard", &self.guard.is_some())
+            .field("skip_pending_kill", &self.skip_pending_kill)
             .finish()
     }
 }
@@ -376,6 +412,7 @@ impl PartialEq for IteratorResult {
             && self.items == other.items
             && self.step.is_none() == other.step.is_none()
             && self.guard.is_none() == other.guard.is_none()
+            && self.skip_pending_kill == other.skip_pending_kill
     }
 }
 

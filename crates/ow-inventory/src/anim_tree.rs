@@ -314,13 +314,16 @@ fn gather_tree(vm: &Vm, root: ObjRef) -> Result<GatheredTree, VmError> {
     let mut seen_controls = DetSet::new();
     if let Some(v) = read(vm, root, "SkelControlLists")? {
         for head_entry in ow_attr::eval::elements("SkelControlLists", &v)? {
+            let mut chain_seen = DetSet::new();
             let mut cur = object_of(&field(vm, head_entry, "ControlHead")?, WHAT)?;
             while let Some(ctrl) = cur {
-                if !seen_controls.insert(ctrl) {
-                    break;
+                if !chain_seen.insert(ctrl) {
+                    return Err(bad(WHAT, "a skeletal control list that loops back on itself"));
                 }
                 require_resident(vm, ctrl, "SkelControlBase")?;
-                controls.push(ctrl);
+                if seen_controls.insert(ctrl) {
+                    controls.push(ctrl);
+                }
                 cur = match read(vm, ctrl, "NextControl")? {
                     Some(nv) => object_of(&nv, WHAT)?,
                     None => None,

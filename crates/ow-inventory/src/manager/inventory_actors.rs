@@ -214,7 +214,7 @@ fn iterator() -> IteratorFn {
             let mut s = stepper.try_borrow_mut().map_err(|_| VmError::ServiceBorrowed("InventoryActors"))?;
             Ok(s.step(vm)?.map(|o| Value::Object(Some(o))))
         });
-        Ok(IteratorResult::lazy(1, step))
+        Ok(IteratorResult::lazy_including_pending_kill(1, step))
     })
 }
 

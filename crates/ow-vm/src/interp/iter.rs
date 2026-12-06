@@ -70,8 +70,9 @@ enum Source {
     Array(Place),
     /// The list an engine iterator returned, and its guard (run after each body).
     Engine(Vec<Value>, Option<crate::api::IteratorGuard>),
-    /// An incremental engine iterator pulled one element per loop step, and its optional guard.
-    Lazy(crate::api::IteratorStep, Option<crate::api::IteratorGuard>),
+    /// An incremental engine iterator pulled one element per loop step, its optional guard, and whether to skip
+    /// pending-kill/destroyed objects.
+    Lazy(crate::api::IteratorStep, Option<crate::api::IteratorGuard>, bool),
 }
 
 impl std::fmt::Debug for Source {
@@ -79,7 +80,11 @@ impl std::fmt::Debug for Source {
         match self {
             Source::Array(p) => f.debug_tuple("Array").field(p).finish(),
             Source::Engine(items, guard) => f.debug_tuple("Engine").field(items).field(&guard.is_some()).finish(),
-            Source::Lazy(_, guard) => f.debug_tuple("Lazy").field(&guard.is_some()).finish(),
+            Source::Lazy(_, guard, skip_pending_kill) => f
+                .debug_tuple("Lazy")
+                .field(&guard.is_some())
+                .field(skip_pending_kill)
+                .finish(),
         }
     }
 }
@@ -257,6 +262,7 @@ fn engine(
     let mut items = Vec::new();
     let mut step = None;
     let mut guard = None;
+    let mut skip_pending_kill = true;
     match receiver {
         Some(receiver) => {
             vm.tick()?;
@@ -282,6 +288,7 @@ fn engine(
                     items = result.items;
                     step = result.step;
                     guard = result.guard;
+                    skip_pending_kill = result.skip_pending_kill;
                 }
             }
         }
@@ -289,11 +296,11 @@ fn engine(
     }
     let (source, first, empty) = match (item.is_some(), step) {
         (true, Some(step)) => {
-            // Pull only the first non-destroyed element now so an error before any yield stays write-free and later
+            // Pull only the first eligible element now so an error before any yield stays write-free and later
             // entries are not dereferenced if the loop body breaks early.
-            let first = next_lazy(vm, &step)?;
+            let first = next_lazy(vm, &step, skip_pending_kill)?;
             let empty = first.is_none();
-            (Source::Lazy(step, guard), first, empty)
+            (Source::Lazy(step, guard, skip_pending_kill), first, empty)
         }
         _ => {
             let empty = items.is_empty();
@@ -354,7 +361,7 @@ fn next(vm: &mut Vm, iterators: &mut Iterators, pc: usize) -> Result<usize, VmEr
         return Ok(pc + 1);
     };
     match &state.source {
-        Source::Engine(_, Some(guard)) | Source::Lazy(_, Some(guard)) => guard(vm)?,
+        Source::Engine(_, Some(guard)) | Source::Lazy(_, Some(guard), _) => guard(vm)?,
         _ => {}
     }
     state.position += 1;
@@ -368,7 +375,7 @@ fn next(vm: &mut Vm, iterators: &mut Iterators, pc: usize) -> Result<usize, VmEr
             }
             items.get(state.position).cloned()
         }
-        Source::Lazy(step, _) => next_lazy(vm, step).map_err(|e| match e {
+        Source::Lazy(step, _, skip_pending_kill) => next_lazy(vm, step, *skip_pending_kill).map_err(|e| match e {
             // At least one element was already yielded and the loop body ran, so a NotYet here is post-yield.
             VmError::NotYet(n) => n.after_partial_writes().into(),
             other => other,
@@ -392,13 +399,26 @@ fn next(vm: &mut Vm, iterators: &mut Iterators, pc: usize) -> Result<usize, VmEr
     }
 }
 
-/// Pulls the next non-destroyed element from a lazy engine iterator.
-fn next_lazy(vm: &Vm, step: &crate::api::IteratorStep) -> Result<Option<Value>, VmError> {
+/// Pulls the next eligible element from a lazy engine iterator.
+fn next_lazy(
+    vm: &Vm,
+    step: &crate::api::IteratorStep,
+    skip_pending_kill: bool,
+) -> Result<Option<Value>, VmError> {
     loop {
         match step(vm)? {
-            Some(v) if destroyed(vm, &v) => continue,
+            Some(v) if skip_pending_kill && destroyed(vm, &v) => continue,
+            Some(v) if !skip_pending_kill && missing_from_heap(vm, &v) => continue,
             other => return Ok(other),
         }
+    }
+}
+
+/// An object no longer in the heap at all.
+fn missing_from_heap(vm: &Vm, v: &Value) -> bool {
+    match v {
+        Value::Object(Some(o)) => !vm.space.heap.contains(*o),
+        _ => false,
     }
 }
 
