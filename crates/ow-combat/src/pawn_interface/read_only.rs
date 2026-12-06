@@ -1,119 +1,62 @@
-//! Owner: lane IMPL-GEARBOXMIND-QUERYINTERFACE. `Controller`'s `QueryInterface` rule in Off, and the read-only forms
-//! of the pawn rules it can reach. AI-assisted (Claude Code). Decision 2026-11-19-238.
+//! Owner: lane IMPL-GEARBOXMIND-QUERYINTERFACE (decision 2026-11-19-238), completed by lane IMPL-PAWN-INTERFACE-GAPS
+//! (decision 2026-12-05-59). Read-only `QueryInterface` rules for `Engine.Controller`, `WillowGame.WillowMind`,
+//! `WillowGame.WillowPlayerController`, `Engine.Pawn`, `WillowGame.WillowAIPawn`, `WillowGame.WillowVehicle`,
+//! `WillowGame.WillowWeaponPawn`, `Engine.ActorComponent`, and `WillowGame.ActionSkill` in `ParityMode::Off`.
+//! AI-assisted (Antigravity).
 //!
-//! **Clean room.** Implemented from `docs/verification/NATIVE_GEARBOXMIND_QUERYINTERFACE.md` alone (#589, the analyst
-//! lane ANALYST-GEARBOXMIND-QUERYINTERFACE), by a lane that did not read the natives. Every rule is **UNVERIFIED** in
-//! the running game.
+//! **Clean room.** Implemented from `docs/verification/NATIVE_PAWN_INTERFACE_GAPS.md` (decision `2026-12-05-57`),
+//! `docs/verification/NATIVE_GEARBOXMIND_QUERYINTERFACE.md`, and `docs/verification/NATIVE_PAWN_AI_INTERFACE.md`
+//! alone; this lane did not read the executable. **Every behavioral rule here is UNVERIFIED in the running game.**
 //!
-//! **`Controller`'s rule** ([`controller_rule`], the note's section 2), registered for `Engine.Controller` (so
-//! `AIController`, `GearboxAIController`, `GearboxMind` and `WillowMind` use it) with `Pawn` as "its pawn", and again
-//! for `WillowGame.WillowMind` with `MyWillowPawn` (section 3). Asked for `I`, a controller `C`:
-//! 1. answers none when it is already answering a question by this rule further up the chain, **whatever interface**
-//!    (a guard keyed by the controller alone, as the game's; it sits on top of the dispatch's (object, interface)
-//!    guard);
-//! 2. for `I` named `IWorldBody` or `ISoundBehavior`, with its pawn set: whatever the pawn answers, none included;
-//! 3. itself, when its class chain lists `I` ([`Vm::plain_interface_read_only`]: entries resolved at set-up only);
-//! 4. with no pawn, none; else the pawn's answer when it gives one;
-//! 5. else its `PlayerReplicationInfo`'s answer when that is set, none included; else none.
-//!
-//! **Which classes it covers** (lane FOLLOWUP-602-CLASS-POLICY, [`ClassPolicy`]): the note read the answer and the
-//! pawn accessor for `Controller`, `AIController`, `GearboxAIController`, `GearboxMind` and `WillowMind` only. From the
-//! asked object's class upward, the first native class outside that list (the fitted native-class bit, UNVERIFIED)
-//! stops the rule with `NotYet { NotRead }`: "the interface answer of <class>" before any step, and "the pawn
-//! accessor of <class>" only when a step reads the pawn. Script-only classes inherit. Order: the guard, the class
-//! policy, a defined interface layout, then each step's fields only when reached.
-//!
-//! **Read-only along the chain.** Each rule here takes `&Vm`: it writes, loads and draws nothing. Fields are read only
-//! when a step reaches them; an object to ask, or whose field is read, that is an unloaded stand-in is
-//! `NotYet { NotRead }`; an object whose class answers by a rule with no read-only form is `NotYet { NotPorted }`
-//! ([`Vm::query_interface_read_only`]). A refusal from further down keeps its kind and record, with the step that
-//! asked named ahead of it.
-//!
-//! **Read-only forms** of `pawn_interface`'s rules, so a controller can ask its pawn: `Pawn`'s ([`pawn_read_only`]),
-//! `WillowAIPawn`'s ([`willow_ai_pawn_read_only`]: its `IPlayerMaster` step is compared by class path, with no lookup),
-//! `WillowVehicle`'s and the open answers (the same `NotYet`s). `Engine.PlayerController`'s answer is `NotYet
-//! { NotRead }` (that line was not read, so the `Controller` rule must not answer for it by inheritance);
-//! `WillowPlayerController` keeps its own registered answer.
+//! Behavioral and residency stops in this module (direct or inherited skipped decode properties via
+//! `DefStore::is_skipped_or_inherited` and undefined receiver/target class stubs refuse write-free with
+//! `NotYet { NotRead }`):
+//! - Every rule takes `&Vm` and writes, loads, and draws nothing.
+//! - Each rule (`ActorComponent`, `Controller`, `WillowPlayerController`, `Pawn`, `WillowAIPawn`, `WillowVehicle`,
+//!   `WillowWeaponPawn`, `ActionSkill`) carries its own distinct per-object repeat guard tag on `InterfaceAsking.marks`,
+//!   so a re-entrant callback back to the same object for any interface returns none immediately, while subclass
+//!   fallbacks into superclass rules run normally.
+//! - Unloaded definition handles and undefined/unresolved interface layouts are port-boundary refusals of kind
+//!   `NotYet { NotPorted }`.
 
 use std::rc::Rc;
 
 use ow_core::NotYet;
 use ow_object::ids::{ClassId, ObjRef, PropAddr};
+use ow_object::layout::PropKind;
 use ow_object::value::Value;
 use ow_vm::api::{InterfaceAsking, ReadOnlyInterfaceRuleFn, Vm};
 use ow_vm::error::VmError;
 
 use super::{
-    ACTION_SKILL, ACTION_SKILL_RECORD, AI_INTERFACE, PLAYER_MASTER_INTERFACE, WORLD_BODY_INTERFACE,
-    action_skill_pawn_field, class_derives_from, is_unloaded_obj,
+    ACTION_SKILL, ACTION_SKILL_RECORD, ACTOR_COMPONENT, AI_COMPONENT, AI_INTERFACE, AI_INTERFACE_LEAF,
+    ANIM_BEHAVIOR_LEAF, BALANCED_ACTOR_INTERFACE, COMPONENT_UNIT, GAPS_RECORD, PLAYER_MASTER_INTERFACE, VEHICLE,
+    WEATHER_BEHAVIOR_INTERFACE, WILLOW_PLAYER_CONTROLLER, WILLOW_VEHICLE, WILLOW_WEAPON_PAWN, WORLD_BODY_INTERFACE,
+    action_skill_pawn_field, check_skipped, class_derives_from, is_unloaded_obj, object_path,
+    owner_declaration_read_only, read_component_owner, require_defined_class, unowned_ai_component,
 };
 
-/// The analyst note this module implements.
+/// The original controller-query analyst note.
 pub const RECORD: &str = "docs/verification/NATIVE_GEARBOXMIND_QUERYINTERFACE.md";
 
-/// The classes the rule is registered for, with the field each reads as "its pawn".
+/// The classes registered with `Controller`'s rule, paired with the field each reads as "its pawn".
 pub const CONTROLLER: &str = "Engine.Controller";
 pub const WILLOW_MIND: &str = "WillowGame.WillowMind";
 pub const CONTROLLER_RULES: [(&str, &str); 2] = [(CONTROLLER, "Pawn"), (WILLOW_MIND, "MyWillowPawn")];
-/// The class line the note did not read, answered `NotYet` so `Controller`'s rule never answers for it by inheritance.
-pub const PLAYER_CONTROLLER: &str = "Engine.PlayerController";
-/// The two interface names step 2 hands to the pawn first (compared by name, case-insensitively).
+/// The two interface leaf names step 2 of `Controller`'s rule hands to the pawn first (case-insensitive).
 pub const PAWN_FIRST: [&str; 2] = ["IWorldBody", "ISoundBehavior"];
 
-/// The guard's mark (step 1): keyed by the controller alone.
-const GUARD: &str = "Controller.QueryInterface";
+/// Per-rule repeat-guard tags keyed by `(tag, receiver)` (independent of interface).
+const GUARD_COMPONENT: &str = "ActorComponent.QueryInterface";
+const GUARD_CONTROLLER: &str = "Controller.QueryInterface";
+const GUARD_WILLOW_PC: &str = "WillowPlayerController.QueryInterface";
+const GUARD_PAWN: &str = "Pawn.QueryInterface";
 /// Per-class reentrancy guard for `WillowAIPawn.QueryInterface` (keyed by `this` across any interface, UNVERIFIED).
 const WILLOW_AI_PAWN_GUARD: &str = "WillowAIPawn.QueryInterface";
+const GUARD_WILLOW_VEHICLE: &str = "WillowVehicle.QueryInterface";
+const GUARD_WILLOW_WEAPON_PAWN: &str = "WillowWeaponPawn.QueryInterface";
 /// The repeat-guard tag of `ActionSkill`'s rule, keyed by the action skill alone (independent of interface).
 const GUARD_ACTION_SKILL: &str = "ActionSkill.QueryInterface";
-
-/// The classes whose interface answer the note read (section 1): each uses `Controller`'s.
-pub const READ_INTERFACE_ANSWER: [&str; 5] = [
-    CONTROLLER,
-    "Engine.AIController",
-    "GearboxFramework.GearboxAIController",
-    "GearboxFramework.GearboxMind",
-    WILLOW_MIND,
-];
-/// The classes whose pawn accessor ("its pawn") the note read (section 3). The same five today, kept apart so an
-/// unread accessor is named as such.
-pub const READ_PAWN_ACCESSOR: [&str; 5] = READ_INTERFACE_ANSWER;
-
-/// Which classes a registered `Controller` rule may answer for (lane FOLLOWUP-602-CLASS-POLICY, review point 2): from
-/// the asked object's class upward, the first native class (the fitted [`ow_object::class_body::CLASS_NATIVE`] bit;
-/// an engine stand-in; a class whose body did not decode) not in the read list stops the rule with `NotRead`. A read
-/// class ends the walk, and so does the top of the chain. Script-only classes inherit.
-#[derive(Clone, Copy)]
-pub struct ClassPolicy {
-    pub interface_answer: &'static [&'static str],
-    pub pawn_accessor: &'static [&'static str],
-}
-
-/// The note's policy.
-pub const POLICY: ClassPolicy = ClassPolicy { interface_answer: &READ_INTERFACE_ANSWER, pawn_accessor: &READ_PAWN_ACCESSOR };
-
-/// The first class from `class` upward that may override a virtual whose readings are `read`: native and not read.
-/// `None` when a read class or the top of the chain comes first. Reads only.
-fn first_unread_native(vm: &Vm, class: ClassId, read: &[&str]) -> Option<ClassId> {
-    let code = vm.defs.code();
-    let mut cursor = Some(class);
-    while let Some(c) = cursor {
-        let layout = vm.space.classes.get_layout(c)?;
-        let path = layout.path().to_string();
-        if read.iter().any(|p| p.eq_ignore_ascii_case(&path)) {
-            return None;
-        }
-        let native = match code.key_of(c) {
-            Some(k) => code.class(k).body.as_ref().map_or(true, |b| b.is_native()),
-            None => vm.space.classes.is_native(c),
-        };
-        if native {
-            return Some(c);
-        }
-        cursor = layout.super_class();
-    }
-    None
-}
 
 /// `this`'s read-only answer to `QueryInterface(iface)`, the entry a caller in Rust uses: `None` is a caller error
 /// (`VmError::Script`; the script native returns None before any rule runs).
@@ -127,71 +70,118 @@ pub fn query_read_only(vm: &Vm, this: ObjRef, iface: Option<ClassId>) -> Result<
     vm.query_interface_read_only(&mut InterfaceAsking::default(), this, iface)
 }
 
-/// `Controller`'s rule with `pawn_field` as "its pawn" (module notes), under the note's [`POLICY`].
-pub fn controller_rule(pawn_field: &'static str) -> ReadOnlyInterfaceRuleFn {
-    controller_rule_with(pawn_field, POLICY)
+/// Runs `body` under the per-rule repeat guard `(tag, receiver)`, returning `Ok(None)` immediately on re-entry for
+/// any interface and always popping the mark before returning.
+fn with_guard<F>(
+    asking: &mut InterfaceAsking,
+    tag: &'static str,
+    receiver: ObjRef,
+    body: F,
+) -> Result<Option<ObjRef>, VmError>
+where
+    F: FnOnce(&mut InterfaceAsking) -> Result<Option<ObjRef>, VmError>,
+{
+    if asking.marks.contains(&(tag, receiver)) {
+        return Ok(None);
+    }
+    asking.marks.push((tag, receiver));
+    let answer = body(asking);
+    asking.marks.pop();
+    answer
 }
 
-/// `Controller`'s rule under `policy`. In order (review point 3 of lane FOLLOWUP-602-CLASS-POLICY): the guard; the
-/// class policy (the receiver itself was checked resident by the dispatch); a defined interface layout; then each
-/// step, which reads a field, and checks its shape and the residency of what it names, only when it reaches it. The
-/// pawn accessor's policy is checked only when a step reads the pawn.
-pub fn controller_rule_with(pawn_field: &'static str, policy: ClassPolicy) -> ReadOnlyInterfaceRuleFn {
+/// `Controller`'s rule with `pawn_field` as "its pawn" (`NATIVE_GEARBOXMIND_QUERYINTERFACE.md` §2 and
+/// `NATIVE_PAWN_INTERFACE_GAPS.md` §3.1; UNVERIFIED in game).
+pub fn controller_rule(pawn_field: &'static str) -> ReadOnlyInterfaceRuleFn {
     Rc::new(move |vm: &Vm, asking: &mut InterfaceAsking, c: ObjRef, iface: ClassId| {
-        if asking.marks.contains(&(GUARD, c)) {
-            return Ok(None);
-        }
-        let class = vm.space.heap.get(c)?.class;
-        if let Some(unread) = first_unread_native(vm, class, policy.interface_answer) {
-            return Err(NotYet::not_read(
-                format!(
-                    "Controller.QueryInterface: the interface answer of {} (a native class whose own answer was not \
-                     read), asked of a {}",
-                    class_path(vm, unread),
-                    class_path(vm, class)
-                ),
-                RECORD,
-            )
-            .into());
-        }
-        defined_interface(vm, iface)?;
-        asking.marks.push((GUARD, c));
-        let answer = controller_steps(vm, asking, c, iface, pawn_field, policy);
-        asking.marks.pop();
-        answer
+        controller_body(vm, asking, c, iface, pawn_field)
     })
 }
 
-/// `iface` must have a defined layout: the class table also holds reserved ids with none (a declared class not
-/// loaded yet), `NotYet { NotRead }`.
+fn controller_body(
+    vm: &Vm,
+    asking: &mut InterfaceAsking,
+    c: ObjRef,
+    iface: ClassId,
+    pawn_field: &str,
+) -> Result<Option<ObjRef>, VmError> {
+    if asking.marks.contains(&(GUARD_CONTROLLER, c)) {
+        return Ok(None);
+    }
+    defined_interface(vm, iface)?;
+    with_guard(asking, GUARD_CONTROLLER, c, |asking| {
+        controller_steps(vm, asking, c, iface, pawn_field)
+    })
+}
+
+/// `WillowGame.WillowPlayerController`'s rule (`NATIVE_PAWN_INTERFACE_GAPS.md` §3.2, UNVERIFIED in game; inherited by
+/// `WillowPendingLevelPlayerController`):
+/// 1. per-controller repeat guard (`GUARD_WILLOW_PC`, distinct from `GUARD_CONTROLLER`);
+/// 2. `Controller`'s rule with `MyWillowPawn`;
+/// 3. only when step 2 returns none AND `iface` is exact `WillowGame.IWeatherBehavior`: reads base `Controller.Pawn`;
+///    if absent returns none; if non-vehicle delegates to `Controller.Pawn`; if `Engine.Vehicle` subclass reads
+///    `Driver` and delegates to `Driver` when set (else none).
+pub fn willow_player_controller_rule() -> ReadOnlyInterfaceRuleFn {
+    Rc::new(willow_player_controller_read_only)
+}
+
+pub fn willow_player_controller_read_only(
+    vm: &Vm,
+    asking: &mut InterfaceAsking,
+    c: ObjRef,
+    iface: ClassId,
+) -> Result<Option<ObjRef>, VmError> {
+    if asking.marks.contains(&(GUARD_WILLOW_PC, c)) {
+        return Ok(None);
+    }
+    defined_interface(vm, iface)?;
+    with_guard(asking, GUARD_WILLOW_PC, c, |asking| {
+        if let Some(answer) = controller_body(vm, asking, c, iface, "MyWillowPawn")? {
+            return Ok(Some(answer));
+        }
+        if !class_path(vm, iface).eq_ignore_ascii_case(WEATHER_BEHAVIOR_INTERFACE) {
+            return Ok(None);
+        }
+        let who = "a player controller";
+        let Some(pawn) = field(vm, c, "Pawn", who)? else {
+            return Ok(None);
+        };
+        if is_unloaded_obj(vm, pawn)? {
+            let p_class = vm.space.heap.get(pawn)?.class;
+            return Err(NotYet::not_ported(
+                format!(
+                    "{who}'s QueryInterface({}) goes to its Pawn, an unloaded {}",
+                    class_path(vm, iface),
+                    class_path(vm, p_class)
+                ),
+                ow_vm::api::DISPATCH_RECORD,
+            )
+            .into());
+        }
+        let pawn_class = vm.space.heap.get(pawn)?.class;
+        require_defined_class(vm, pawn_class, GUARD_WILLOW_PC)?;
+        if class_derives_from(vm, pawn_class, VEHICLE) {
+            let Some(driver) = field(vm, pawn, "Driver", who)? else {
+                return Ok(None);
+            };
+            ask(vm, asking, driver, iface, who, "its vehicle's Driver")
+        } else {
+            ask(vm, asking, pawn, iface, who, "its Pawn")
+        }
+    })
+}
+
+/// `iface` must have a defined layout: reserved or unresolved ids are a read-only set-up boundary (`NotPorted`).
 fn defined_interface(vm: &Vm, iface: ClassId) -> Result<(), VmError> {
     match vm.space.classes.get_layout(iface) {
         Some(layout) if layout.is_defined() => Ok(()),
-        Some(layout) => Err(NotYet::not_read(
+        Some(layout) => Err(NotYet::not_ported(
             format!("the interface class {} is reserved but not defined (not loaded at set-up)", layout.path()),
             RECORD,
         )
         .into()),
-        None => Err(NotYet::not_read(format!("the interface class {iface:?} is not resolved at set-up"), RECORD).into()),
+        None => Err(NotYet::not_ported(format!("the interface class {iface:?} is not resolved at set-up"), RECORD).into()),
     }
-}
-
-/// "Its pawn": the accessor's policy, then the field.
-fn pawn_of(vm: &Vm, c: ObjRef, pawn_field: &str, policy: ClassPolicy, who: &str) -> Result<Option<ObjRef>, VmError> {
-    let class = vm.space.heap.get(c)?.class;
-    if let Some(unread) = first_unread_native(vm, class, policy.pawn_accessor) {
-        return Err(NotYet::not_read(
-            format!(
-                "Controller.QueryInterface: the pawn accessor of {} (a native class whose own accessor was not read), \
-                 asked of a {}",
-                class_path(vm, unread),
-                class_path(vm, class)
-            ),
-            RECORD,
-        )
-        .into());
-    }
-    field(vm, c, pawn_field, who)
 }
 
 fn controller_steps(
@@ -200,39 +190,41 @@ fn controller_steps(
     c: ObjRef,
     iface: ClassId,
     pawn_field: &str,
-    policy: ClassPolicy,
 ) -> Result<Option<ObjRef>, VmError> {
     let who = "a controller";
-    // Step 2.
+    // Step 2: IWorldBody / ISoundBehavior go straight to the pawn when set (none included).
     let name = interface_name(vm, iface)?;
     if PAWN_FIRST.iter().any(|n| n.eq_ignore_ascii_case(&name))
-        && let Some(p) = pawn_of(vm, c, pawn_field, policy, who)?
+        && let Some(p) = field(vm, c, pawn_field, who)?
     {
         return ask(vm, asking, p, iface, who, "its pawn");
     }
-    // Step 3.
+    // Step 3: own class chain.
     if let Some(me) = vm.plain_interface_read_only(c, iface)? {
         return Ok(Some(me));
     }
-    // Step 4.
-    let Some(p) = pawn_of(vm, c, pawn_field, policy, who)? else {
+    // Step 4: pawn when set; if no pawn, none (PlayerReplicationInfo is only asked after a set pawn declines).
+    let Some(p) = field(vm, c, pawn_field, who)? else {
         return Ok(None);
     };
     if let Some(answer) = ask(vm, asking, p, iface, who, "its pawn")? {
         return Ok(Some(answer));
     }
-    // Step 5.
+    // Step 5: PlayerReplicationInfo when set.
     match field(vm, c, "PlayerReplicationInfo", who)? {
         Some(pri) => ask(vm, asking, pri, iface, who, "its PlayerReplicationInfo"),
         None => Ok(None),
     }
 }
 
-/// The leaf name of interface class `iface` (a plain read; a class with no layout is `NotRead`).
+/// The leaf name of interface class `iface` (a plain read; an unresolved class id is `NotPorted`).
 fn interface_name(vm: &Vm, iface: ClassId) -> Result<String, VmError> {
     let Some(layout) = vm.space.classes.get_layout(iface) else {
-        // A read-only-only refusal: the dispatch's record (review r2 of #648).
-        return Err(NotYet::not_read(format!("the interface class {iface:?} is not resolved at set-up"), ow_vm::api::DISPATCH_RECORD).into());
+        return Err(NotYet::not_ported(
+            format!("the interface class {iface:?} is not resolved at set-up"),
+            ow_vm::api::DISPATCH_RECORD,
+        )
+        .into());
     };
     let path = layout.path().to_string();
     Ok(path.rsplit_once('.').map_or(path.clone(), |(_, leaf)| leaf.to_string()))
@@ -243,50 +235,73 @@ fn class_path(vm: &Vm, class: ClassId) -> String {
     vm.space.classes.get_layout(class).map_or_else(|| format!("{class:?}"), |l| l.path().to_string())
 }
 
-/// Object field `name` of `o`, read-only: an unloaded `o` is `NotYet { NotRead }`; a field its class does not
+/// Object field `name` of `o`, read-only: an unloaded `o` is `NotYet { NotPorted }`; a field its class does not
 /// declare, or that holds something else than an object, is `VmError::Script` (a malformed class).
 pub fn field(vm: &Vm, o: ObjRef, name: &str, who: &str) -> Result<Option<ObjRef>, VmError> {
-    let entry = vm.space.heap.get(o)?;
-    let class = entry.class;
-    let slotless = vm
-        .space
-        .classes
-        .get_layout(class)
-        .is_none_or(|l| !l.is_defined() || entry.slots.len() < l.slot_count() as usize);
-    if vm.defs.is_unloaded(&vm.space, o) || vm.defs.is_failed(&vm.space, o) || slotless {
-        return Err(NotYet::not_read(
+    let class = vm.space.heap.get(o)?.class;
+    if is_unloaded_obj(vm, o)? {
+        return Err(NotYet::not_ported(
             format!("{who}'s QueryInterface reads {name} of an unloaded {}: reading it is a load", class_path(vm, class)),
-            // A read-only-only refusal: the dispatch's record (review r2 of #648).
             ow_vm::api::DISPATCH_RECORD,
         )
         .into());
     }
     let script = |message: String| VmError::Script { function: "Object.QueryInterface".into(), message };
+    require_defined_class(vm, class, who)?;
     let Some(p) = vm.space.prop(class, name) else {
         return Err(script(format!("{who}'s QueryInterface: {} does not declare {name}", class_path(vm, class))));
     };
     let Some(decl) = vm.space.classes.decl(p) else {
         return Err(script(format!("{who}'s QueryInterface: {}.{name} has no declaration", class_path(vm, class))));
     };
-    if decl.array_dim != 1
-        || !matches!(decl.kind, ow_object::layout::PropKind::Object { .. } | ow_object::layout::PropKind::Interface { .. })
-    {
+    if decl.array_dim != 1 || !matches!(decl.kind, PropKind::Object { .. } | PropKind::Interface { .. }) {
         return Err(script(format!(
-            "{who}'s QueryInterface: {}.{name} is not a scalar object property",
+            "{who}'s QueryInterface: {}.{name} is not declared as a scalar object reference",
             class_path(vm, class)
         )));
     }
-    if vm.parity == ow_core::ParityMode::Off && vm.defs.is_skipped_or_inherited(&vm.space, o, p) {
-        return Err(NotYet::not_read(
-            format!("{who}'s QueryInterface: {}.{name} was skipped when decoded", class_path(vm, class)),
-            RECORD,
+    check_skipped(vm, o, p, name, who)?;
+    match vm.space.read(o, PropAddr::scalar(p))? {
+        Value::Object(x) | Value::Interface(x) => Ok(*x),
+        Value::None => Ok(None),
+        other => Err(script(format!(
+            "{who}'s QueryInterface: {}.{name} holds {}, not an object",
+            class_path(vm, class),
+            other.kind_name()
+        ))),
+    }
+}
+
+/// Scalar boolean field `name` of `o`, read-only: an unloaded `o` is `NotYet { NotPorted }`; undeclared or non-bool
+/// is `VmError::Script`.
+fn bool_field(vm: &Vm, o: ObjRef, name: &str, who: &str) -> Result<bool, VmError> {
+    let class = vm.space.heap.get(o)?.class;
+    if is_unloaded_obj(vm, o)? {
+        return Err(NotYet::not_ported(
+            format!("{who}'s QueryInterface reads {name} of an unloaded {}: reading it is a load", class_path(vm, class)),
+            ow_vm::api::DISPATCH_RECORD,
         )
         .into());
     }
+    let script = |message: String| VmError::Script { function: "Object.QueryInterface".into(), message };
+    require_defined_class(vm, class, who)?;
+    let Some(p) = vm.space.prop(class, name) else {
+        return Err(script(format!("{who}'s QueryInterface: {} does not declare {name}", class_path(vm, class))));
+    };
+    let Some(decl) = vm.space.classes.decl(p) else {
+        return Err(script(format!("{who}'s QueryInterface: {}.{name} has no declaration", class_path(vm, class))));
+    };
+    if decl.array_dim != 1 || !matches!(decl.kind, PropKind::Bool) {
+        return Err(script(format!(
+            "{who}'s QueryInterface: {}.{name} is not declared as a scalar bool",
+            class_path(vm, class)
+        )));
+    }
+    check_skipped(vm, o, p, name, who)?;
     match vm.space.read(o, PropAddr::scalar(p))? {
-        Value::Object(x) | Value::Interface(x) => Ok(*x),
+        Value::Bool(b) => Ok(*b),
         other => Err(script(format!(
-            "{who}'s QueryInterface: {}.{name} holds {}, not an object",
+            "{who}'s QueryInterface: {}.{name} holds {}, not a bool",
             class_path(vm, class),
             other.kind_name()
         ))),
@@ -303,6 +318,14 @@ fn ask(
     who: &str,
     step: &str,
 ) -> Result<Option<ObjRef>, VmError> {
+    if is_unloaded_obj(vm, o)? {
+        let class = vm.space.heap.get(o).map(|x| class_path(vm, x.class)).unwrap_or_default();
+        return Err(NotYet::not_ported(
+            format!("{who}'s QueryInterface({}) goes to {step}, an unloaded {class}", class_path(vm, iface)),
+            ow_vm::api::DISPATCH_RECORD,
+        )
+        .into());
+    }
     match vm.query_interface_read_only(asking, o, iface) {
         Err(VmError::NotYet(n)) => {
             let class = vm.space.heap.get(o).map(|x| class_path(vm, x.class)).unwrap_or_default();
@@ -324,32 +347,92 @@ fn stepped<T>(r: Result<T, VmError>, vm: &Vm, iface: ClassId, step: &str) -> Res
     }
 }
 
-/// `Pawn`'s rule read-only (`pawn_interface` module notes, steps 1 to 4).
-pub fn pawn_read_only(vm: &Vm, asking: &mut InterfaceAsking, pawn: ObjRef, iface: ClassId) -> Result<Option<ObjRef>, VmError> {
-    let who = "a pawn";
-    if let Some(me) = vm.plain_interface_read_only(pawn, iface)? {
-        return Ok(Some(me));
+/// `Engine.ActorComponent`'s rule read-only (`NATIVE_PAWN_INTERFACE_GAPS.md` §2; UNVERIFIED in game).
+pub fn component_read_only(
+    vm: &Vm,
+    asking: &mut InterfaceAsking,
+    component: ObjRef,
+    iface: ClassId,
+) -> Result<Option<ObjRef>, VmError> {
+    if asking.marks.contains(&(GUARD_COMPONENT, component)) {
+        return Ok(None);
     }
-    if let Some(controller) = field(vm, pawn, "Controller", who)? {
-        if let Some(answer) = ask(vm, asking, controller, iface, who, "its Controller")? {
-            return Ok(Some(answer));
+    defined_interface(vm, iface)?;
+    with_guard(asking, GUARD_COMPONENT, component, |asking| {
+        if let Some(me) = vm.plain_interface_read_only(component, iface)? {
+            return Ok(Some(me));
         }
-    } else if let Some(vehicle) = field(vm, pawn, "DrivenVehicle", who)?
-        && let Some(controller) = stepped(field(vm, vehicle, "Controller", who), vm, iface, "its driven vehicle's Controller")?
-        && let Some(answer) = ask(vm, asking, controller, iface, who, "its driven vehicle's Controller")?
-    {
-        return Ok(Some(answer));
-    }
-    if let Some(mesh) = field(vm, pawn, "Mesh", who)?
-        && let Some(answer) = ask(vm, asking, mesh, iface, who, "its Mesh")?
-    {
-        return Ok(Some(answer));
-    }
-    Ok(None)
+        if is_unloaded_obj(vm, component)? {
+            return Err(NotYet::not_ported(
+                format!("{COMPONENT_UNIT}: the component {} is an unloaded definition handle", object_path(vm, component)),
+                GAPS_RECORD,
+            )
+            .into());
+        }
+        let class = vm.space.heap.get(component)?.class;
+        require_defined_class(vm, class, COMPONENT_UNIT)?;
+        let declaration = owner_declaration_read_only(vm, class);
+        let owner = read_component_owner(vm, component, class, declaration)?;
+        let Some(owner) = owner else {
+            return if class_derives_from(vm, class, AI_COMPONENT) {
+                unowned_ai_component(vm, component, class, iface)
+            } else {
+                Ok(None)
+            };
+        };
+        if is_unloaded_obj(vm, owner)? {
+            return Err(NotYet::not_ported(
+                format!(
+                    "{COMPONENT_UNIT}: the Owner {} of {} is an unloaded definition handle",
+                    object_path(vm, owner),
+                    object_path(vm, component)
+                ),
+                GAPS_RECORD,
+            )
+            .into());
+        }
+        vm.query_interface_read_only(asking, owner, iface)
+    })
 }
 
-/// `WillowAIPawn`'s rule read-only (UNVERIFIED (fitted)): per-class reentrancy guard on `pawn`, `Pawn`'s rule first,
-/// then for exact `IPlayerMaster` (compared by class path, with no lookup), forwards `PlayerMaster.QueryInterface` when
+/// `Pawn`'s rule read-only (steps 1 to 4, UNVERIFIED in game).
+pub fn pawn_read_only(
+    vm: &Vm,
+    asking: &mut InterfaceAsking,
+    pawn: ObjRef,
+    iface: ClassId,
+) -> Result<Option<ObjRef>, VmError> {
+    if asking.marks.contains(&(GUARD_PAWN, pawn)) {
+        return Ok(None);
+    }
+    defined_interface(vm, iface)?;
+    with_guard(asking, GUARD_PAWN, pawn, |asking| {
+        let who = "a pawn";
+        if let Some(me) = vm.plain_interface_read_only(pawn, iface)? {
+            return Ok(Some(me));
+        }
+        if let Some(controller) = field(vm, pawn, "Controller", who)? {
+            if let Some(answer) = ask(vm, asking, controller, iface, who, "its Controller")? {
+                return Ok(Some(answer));
+            }
+        } else if let Some(vehicle) = field(vm, pawn, "DrivenVehicle", who)?
+            && let Some(controller) = stepped(field(vm, vehicle, "Controller", who), vm, iface, "its driven vehicle's Controller")?
+            && let Some(answer) = ask(vm, asking, controller, iface, who, "its driven vehicle's Controller")?
+        {
+            return Ok(Some(answer));
+        }
+        if let Some(mesh) = field(vm, pawn, "Mesh", who)?
+            && let Some(answer) = ask(vm, asking, mesh, iface, who, "its Mesh")?
+        {
+            return Ok(Some(answer));
+        }
+        Ok(None)
+    })
+}
+
+/// `WillowAIPawn`'s rule read-only (`NATIVE_PAWN_INTERFACE_GAPS.md` §4.1 &
+/// `NATIVE_COMBAT_MUSIC_KILL_BOOKKEEPING_AND_OPINION.md` §5.1, UNVERIFIED in game): per-class reentrancy guard on
+/// `pawn`, `Pawn`'s rule first, then for exact `WillowGame.IPlayerMaster`, forwards `PlayerMaster.QueryInterface` when
 /// `PlayerMaster` is non-`None`.
 pub fn willow_ai_pawn_read_only(
     vm: &Vm,
@@ -360,11 +443,11 @@ pub fn willow_ai_pawn_read_only(
     if asking.marks.contains(&(WILLOW_AI_PAWN_GUARD, pawn)) || super::willow_ai_pawn_is_asking(pawn) {
         return Ok(None);
     }
+    defined_interface(vm, iface)?;
     let Some(_guard) = super::WillowAiPawnGuard::enter(pawn) else {
         return Ok(None);
     };
-    asking.marks.push((WILLOW_AI_PAWN_GUARD, pawn));
-    let answer = (|| {
+    with_guard(asking, WILLOW_AI_PAWN_GUARD, pawn, |asking| {
         if let Some(answer) = pawn_read_only(vm, asking, pawn, iface)? {
             return Ok(Some(answer));
         }
@@ -374,9 +457,7 @@ pub fn willow_ai_pawn_read_only(
             return ask(vm, asking, master, iface, "a pawn", "its PlayerMaster");
         }
         Ok(None)
-    })();
-    asking.marks.pop();
-    answer
+    })
 }
 
 /// `WillowGame.ActionSkill`'s rule read-only (`NATIVE_HOLDS_AND_FUNC_NAME_GAPS.md` §3.2, UNVERIFIED in game):
@@ -392,10 +473,8 @@ pub fn action_skill_read_only(
     if asking.marks.contains(&(GUARD_ACTION_SKILL, skill)) {
         return Ok(None);
     }
-    asking.marks.push((GUARD_ACTION_SKILL, skill));
-    let answer = action_skill_read_only_body(vm, asking, skill, iface);
-    asking.marks.pop();
-    answer
+    defined_interface(vm, iface)?;
+    with_guard(asking, GUARD_ACTION_SKILL, skill, |asking| action_skill_read_only_body(vm, asking, skill, iface))
 }
 
 fn action_skill_read_only_body(
@@ -426,54 +505,94 @@ fn action_skill_read_only_body(
     ask(vm, asking, pawn, iface, "an action skill", "its MyWillowPawn")
 }
 
-/// A read-only form that is the given `NotYet { NotRead }` for every question (`words` names the open answer); with
-/// `ai_only`, only for `IAIInterface` (compared by class path), the read-only plain answer otherwise.
-pub fn open_read_only(words: &'static str, ai_only: bool, record: &'static str) -> ReadOnlyInterfaceRuleFn {
-    Rc::new(move |vm: &Vm, _asking: &mut InterfaceAsking, this: ObjRef, iface: ClassId| {
-        if ai_only && !class_path(vm, iface).eq_ignore_ascii_case(AI_INTERFACE) {
-            return vm.plain_interface_read_only(this, iface);
+/// `WillowVehicle`'s rule read-only (`NATIVE_PAWN_INTERFACE_GAPS.md` §4.2, UNVERIFIED in game).
+pub fn willow_vehicle_read_only(
+    vm: &Vm,
+    asking: &mut InterfaceAsking,
+    vehicle: ObjRef,
+    iface: ClassId,
+) -> Result<Option<ObjRef>, VmError> {
+    if asking.marks.contains(&(GUARD_WILLOW_VEHICLE, vehicle)) {
+        return Ok(None);
+    }
+    defined_interface(vm, iface)?;
+    with_guard(asking, GUARD_WILLOW_VEHICLE, vehicle, |asking| {
+        let who = "a vehicle";
+        let leaf = interface_name(vm, iface)?;
+        if leaf.eq_ignore_ascii_case(ANIM_BEHAVIOR_LEAF) {
+            if let Some(mesh) = field(vm, vehicle, "Mesh", who)?
+                && let Some(answer) = ask(vm, asking, mesh, iface, who, "its Mesh")?
+            {
+                return Ok(Some(answer));
+            }
+        } else if leaf.eq_ignore_ascii_case(AI_INTERFACE_LEAF) {
+            let own_controller = field(vm, vehicle, "Controller", who)?;
+            let effective = match own_controller {
+                Some(c) => Some(c),
+                None => match field(vm, vehicle, "DrivenVehicle", who)? {
+                    Some(dv) => field(vm, dv, "Controller", who)?,
+                    None => None,
+                },
+            };
+            let is_ai_controlled = match effective {
+                Some(c) => !bool_field(vm, c, "bIsHumanPlayer", who)?,
+                None => false,
+            };
+            if is_ai_controlled
+                && let Some(ctrl) = own_controller
+                && let Some(answer) = ask(vm, asking, ctrl, iface, who, "its Controller")?
+            {
+                return Ok(Some(answer));
+            }
         }
-        Err(NotYet::not_read(
-            format!(
-                "{words} is not read (asked of {} for {})",
-                class_path(vm, vm.space.heap.get(this)?.class),
-                class_path(vm, iface)
-            ),
-            record,
-        )
-        .into())
+        pawn_read_only(vm, asking, vehicle, iface)
     })
 }
 
-/// `Engine.PlayerController`'s answer: not read (module notes).
-pub fn player_controller_rule() -> ReadOnlyInterfaceRuleFn {
-    open_read_only(
-        "PlayerController's own QueryInterface answer (PlayerController and GamePlayerController were not read; \
-         WillowPlayerController has its own)",
-        false,
-        RECORD,
-    )
+/// `WillowWeaponPawn`'s rule read-only (`NATIVE_PAWN_INTERFACE_GAPS.md` §4.3, UNVERIFIED in game).
+pub fn willow_weapon_pawn_read_only(
+    vm: &Vm,
+    asking: &mut InterfaceAsking,
+    weapon_pawn: ObjRef,
+    iface: ClassId,
+) -> Result<Option<ObjRef>, VmError> {
+    if asking.marks.contains(&(GUARD_WILLOW_WEAPON_PAWN, weapon_pawn)) {
+        return Ok(None);
+    }
+    defined_interface(vm, iface)?;
+    with_guard(asking, GUARD_WILLOW_WEAPON_PAWN, weapon_pawn, |asking| {
+        if class_path(vm, iface).eq_ignore_ascii_case(BALANCED_ACTOR_INTERFACE)
+            && let Some(vehicle) = field(vm, weapon_pawn, "MyVehicle", "a weapon pawn")?
+        {
+            return ask(vm, asking, vehicle, iface, "a weapon pawn", "its MyVehicle");
+        }
+        pawn_read_only(vm, asking, weapon_pawn, iface)
+    })
 }
 
-/// The classes a harness set-up resolves for the rule (lane IMPL-GEARBOXMIND-QUERYINTERFACE): the interfaces the
-/// rules compare by path, `IRuleEngineOwner`, and the controller classes the rule is registered for.
-/// `IRuleEngineOwner` is the flag evaluator's need (#586's recommendation), not this rule's: it moves to the
-/// evaluator's own set-up list when #579 adds one (review r1 of #602, item 6). `IWorldBody` and `ISoundBehavior` are compared by the asked class's name, so
-/// they need no lookup (their packages are not identified).
-pub const SETUP_CLASSES: [&str; 9] = [
+/// The classes a harness set-up resolves for the rules (`NATIVE_PAWN_INTERFACE_GAPS.md` §5.2 &
+/// `NATIVE_HOLDS_AND_FUNC_NAME_GAPS.md` §3.2).
+pub const SETUP_CLASSES: [&str; 16] = [
     AI_INTERFACE,
     PLAYER_MASTER_INTERFACE,
     "GearboxFramework.IRuleEngineOwner",
     CONTROLLER,
-    PLAYER_CONTROLLER,
     "GearboxFramework.GearboxMind",
     WILLOW_MIND,
+    ACTOR_COMPONENT,
+    VEHICLE,
+    BALANCED_ACTOR_INTERFACE,
+    AI_COMPONENT,
+    WEATHER_BEHAVIOR_INTERFACE,
+    WILLOW_PLAYER_CONTROLLER,
+    WILLOW_VEHICLE,
+    WILLOW_WEAPON_PAWN,
     ACTION_SKILL,
     WORLD_BODY_INTERFACE,
 ];
 
 /// The object fields the set-up follows from its roots to find the objects the rules can ask.
-pub const SETUP_FIELDS: [&str; 8] = [
+pub const SETUP_FIELDS: [&str; 11] = [
     "Controller",
     "Pawn",
     "MyWillowPawn",
@@ -481,41 +600,21 @@ pub const SETUP_FIELDS: [&str; 8] = [
     "DrivenVehicle",
     "Mesh",
     "PlayerReplicationInfo",
+    "Owner",
     "PlayerMaster",
+    "MyVehicle",
+    "Driver",
 ];
 
 /// A harness set-up step, before any question (a write the caller logs, UNVERIFIED stand-in for the game having
-/// these loaded): resolves [`SETUP_CLASSES`], then the interface-table entries of the class chain of every object
-/// reachable from `roots` through [`SETUP_FIELDS`] (loaded objects only: an unloaded one is noted and not loaded, so
-/// the rule meets it as `NotRead`). Returns one `harness input:` line per class, in order.
+/// these loaded): resolves [`SETUP_CLASSES`] (and their super-class interface tables), then the interface-table
+/// entries of the class chain of every object reachable from `roots` through [`SETUP_FIELDS`] (loaded objects only: an
+/// unloaded one is noted and not loaded, so the rule meets it as `NotPorted`). Returns one `harness input:` line per
+/// class, in order.
 pub fn prepare(vm: &mut Vm, roots: &[ObjRef]) -> Result<Vec<String>, VmError> {
     let mut lines = Vec::new();
-    for path in SETUP_CLASSES {
-        let before = vm.space.classes.by_path(path).is_some();
-        let line = match vm.find_class_if_present(path)? {
-            Some(_) if before => "in the class table already, nothing loaded",
-            Some(_) => "loaded at set-up (a write; UNVERIFIED stand-in for the game having it loaded)",
-            None => "not in the packages, nothing loaded",
-        };
-        lines.push(format!("harness input: interface set-up class {path}: {line}"));
-    }
-    let mut seen: Vec<ObjRef> = Vec::new();
-    let mut queue: Vec<ObjRef> = roots.to_vec();
     let mut classes: Vec<ClassId> = Vec::new();
-    while let Some(o) = queue.pop() {
-        if seen.contains(&o) {
-            continue;
-        }
-        seen.push(o);
-        if vm.defs.is_unloaded(&vm.space, o) {
-            let class = vm.space.heap.get(o)?.class;
-            lines.push(format!(
-                "harness input: interface set-up: an unloaded {} is left unloaded (the rule refuses it NotRead)",
-                class_path(vm, class)
-            ));
-            continue;
-        }
-        let class = vm.space.heap.get(o)?.class;
+    let push_chain = |vm: &Vm, class: ClassId, classes: &mut Vec<ClassId>| {
         let mut cursor = Some(class);
         while let Some(c) = cursor {
             if !classes.contains(&c) {
@@ -523,6 +622,39 @@ pub fn prepare(vm: &mut Vm, roots: &[ObjRef]) -> Result<Vec<String>, VmError> {
             }
             cursor = vm.space.classes.layout(c).super_class();
         }
+    };
+    for path in SETUP_CLASSES {
+        let before = vm.space.classes.by_path(path).is_some();
+        let line = match vm.find_class_if_present(path)? {
+            Some(c) => {
+                push_chain(vm, c, &mut classes);
+                if before {
+                    "in the class table already, nothing loaded"
+                } else {
+                    "loaded at set-up (a write; UNVERIFIED stand-in for the game having it loaded)"
+                }
+            }
+            None => "not in the packages, nothing loaded",
+        };
+        lines.push(format!("harness input: interface set-up class {path}: {line}"));
+    }
+    let mut seen: Vec<ObjRef> = Vec::new();
+    let mut queue: Vec<ObjRef> = roots.to_vec();
+    while let Some(o) = queue.pop() {
+        if seen.contains(&o) {
+            continue;
+        }
+        seen.push(o);
+        if is_unloaded_obj(vm, o)? {
+            let class = vm.space.heap.get(o)?.class;
+            lines.push(format!(
+                "harness input: interface set-up: an unloaded {} is left unloaded (the rule refuses it NotPorted)",
+                class_path(vm, class)
+            ));
+            continue;
+        }
+        let class = vm.space.heap.get(o)?.class;
+        push_chain(vm, class, &mut classes);
         for name in SETUP_FIELDS {
             if let Some(p) = vm.space.prop(class, name)
                 && let Value::Object(Some(x)) | Value::Interface(Some(x)) = vm.space.read(o, PropAddr::scalar(p))?

@@ -1586,6 +1586,25 @@ fn run_pickup(cooked: &Path, driver: Driver, grading: Grading, ran: &mut [Option
             return;
         }
     };
+    // Resolve interface tables for `SETUP_CLASSES` (including `WillowGame.WillowPlayerController`) and the pickup
+    // run's actors at set-up (matching Link 9), so read-only `QueryInterface` during `key` (`PickupSomething`) never
+    // needs to load interface tables at runtime (UNVERIFIED stand-in for the game having them resolved).
+    let mut roots = vec![p.pawn, p.controller, p.pickup, p.weapon];
+    if let Some((decoy_weapon, decoy_pickup)) = p.decoy {
+        roots.push(decoy_weapon);
+        roots.push(decoy_pickup);
+    }
+    match ow_combat::pawn_interface::read_only::prepare(vm, &roots) {
+        Ok(lines) => {
+            r.harness.extend(lines.iter().filter(|l| l.starts_with("harness input:")).cloned());
+            vm.log.extend(lines);
+        }
+        Err(e) => {
+            r.stop = Some(classify_error("make", &ow_world::pools::after_partial_writes(e)));
+            ran[i] = Some(r);
+            return;
+        }
+    }
     for step in LINKS[i].steps.iter().skip(1) {
         r.steps.push((*step).to_string());
         // A step's own harness inputs (GetSaveRotation's at-rest line, lane IMPL-UPDATEAMMOCOUNTS), kept on a stop too.
@@ -1884,8 +1903,12 @@ pub fn phaselock_setup_classes() -> Vec<&'static str> {
         pi::PLAYER_MASTER_INTERFACE,
     ];
     classes.push(pi::PAWN);
-    classes.extend([pi::WILLOW_AI_PAWN, pi::WILLOW_VEHICLE]);
-    classes.extend(pi::OPEN_ANSWERS.iter().map(|(path, _, _)| *path));
+    classes.extend([
+        pi::WILLOW_AI_PAWN,
+        pi::WILLOW_VEHICLE,
+        pi::WILLOW_WEAPON_PAWN,
+        pi::WILLOW_PLAYER_CONTROLLER,
+    ]);
     classes
 }
 
