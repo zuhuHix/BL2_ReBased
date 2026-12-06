@@ -148,12 +148,11 @@ Inspection of `Engine.Actor.ProcessState`, `GearboxFramework.ActionSequence.Proc
 
 ### Why the loop never needs to "survive" across a yield
 
-In `Borderlands2.exe`, `ProcessState` copies the object's live state frame into a local frame on the C++ call
-stack before executing each top-level state-code statement, and runs each top-level statement against that local
-copy. Both native engine iterators and `DynArrayIterator` execute the **entire `foreach` loop synchronously**
-inside that single top-level statement call, advancing the local copy through every iteration until exhaustion or
-an explicit `break` (`IteratorPop`). Neither iterator checks `LatentAction`, `StateNode`, `StateStack`,
-`bDeleteMe`, or `bInitialized` / `bDoWorkFinished` between iterations.
+In `Borderlands2.exe`, `ProcessState` executes each top-level state-code statement against a snapshot of the object's
+state frame. Both native engine iterators and `DynArrayIterator` execute the **entire `foreach` loop synchronously**
+inside that single top-level statement, advancing through every iteration until exhaustion or an explicit `break`
+(`IteratorPop`). Neither iterator checks `LatentAction`, `StateNode`, `StateStack`, `bDeleteMe`, or `bInitialized` /
+`bDoWorkFinished` between iterations.
 
 Consequently, a `foreach` loop in state code **always finishes synchronously** before `ProcessState` inspects any
 latent wait, state change, push-stack growth, destruction flag, or action gate. No iterator state is ever suspended
