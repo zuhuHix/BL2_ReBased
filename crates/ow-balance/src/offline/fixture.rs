@@ -597,12 +597,47 @@ impl Fx {
         self.definition(vec![("ValueFormula", f)])
     }
 
+    /// A simple linear XP curve `multiplier * (level^1 + offset / multiplier) = multiplier * level + offset`.
+    pub fn linear_xp_curve(&mut self, slope: f32, offset: f32) -> ObjRef {
+        let slot = self.resolver(GLOBAL, vec![("GlobalAttribute", Value::Byte(0))]);
+        let level_attr = self.attr(NO_CONTEXT, slot);
+        let (m, l, p, o) = (
+            self.k(slope),
+            self.of_attr(0.0, level_attr),
+            self.k(1.0),
+            self.k(offset / slope),
+        );
+        let f = self.formula(m, l, p, o);
+        self.definition(vec![("ValueFormula", f)])
+    }
+
     /// A globals definition whose `ExpPointsRequiredForLevel` is `data` (the installed game holds the curve as
     /// `AttributeInitializationData { 0, None, the definition, 1 }`).
     pub fn curve_globals(&mut self, data: InitData) -> ObjRef {
         let v = self.data(data);
         let c = self.globals_definition;
         self.obj(c, "Globals", vec![("ExpPointsRequiredForLevel", v)])
+    }
+
+    /// An `AttributeInitializationDefinition` with enabled `RandomVariance` in `[lo, hi]` so each evaluation
+    /// consumes one RNG draw.
+    pub fn random_xp_def(&mut self, lo: f32, hi: f32) -> ObjRef {
+        let p_var = self.space.prop(self.definition, "RandomVariance").unwrap();
+        let PropKind::Struct(v_ty) = self.space.classes.decl(p_var).unwrap().kind else {
+            panic!("RandomVariance is not a struct");
+        };
+        let lo_v = self.k(lo);
+        let hi_v = self.k(hi);
+        let var = self.st(
+            v_ty,
+            vec![
+                ("bEnabled", Value::Bool(true)),
+                ("LowerBound", lo_v),
+                ("UpperBound", hi_v),
+                ("bUseIntegerRandomization", Value::Bool(false)),
+            ],
+        );
+        self.definition(vec![("RandomVariance", var)])
     }
 
     /// `Init_PlayerHealth`'s recorded shape (NATIVE_PROGRESSION.md section 4): Multiplier {94, attribute 80}, Level
@@ -759,16 +794,21 @@ impl Fx {
         self.obj(c, "Unlisted", vec![])
     }
 
-    /// A region with a DLC expansion.
-    pub fn dlc_region(&mut self) -> ObjRef {
-        let m = self.mission;
-        let expansion = self.obj(m, "Expansion", vec![]);
+    /// A region with a DLC expansion whose `RegionBalanceData` has one row per `(min, max)`.
+    pub fn dlc_region_with_rows(&mut self, rows: &[(i32, i32)]) -> ObjRef {
         let c = self.region;
-        self.obj(
-            c,
-            "DlcRegion",
-            vec![("DlcExpansion", Value::Object(Some(expansion)))],
-        )
+        let region = self.obj(c, "DlcRegion", vec![]);
+        let mut table = Vec::new();
+        for &(lo, hi) in rows {
+            let row = self.region_row(region, lo, hi, vec![], None);
+            table.push(vec![self.balance_definition(vec![row])]);
+        }
+        let expansion = self.table(table, 0.0);
+        let p = self.space.prop(c, "DlcExpansion").unwrap();
+        self.space
+            .write(region, ow_object::ids::PropAddr::scalar(p), Value::Object(Some(expansion)))
+            .unwrap();
+        region
     }
 
     // ---- kills ----

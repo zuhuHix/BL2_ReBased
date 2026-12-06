@@ -1,13 +1,15 @@
 //! Owner: lane IMPL-STAGE15-AND-DIALOG-TEMPLATES (decision 2026-12-04-15), extended by lane
-//! IMPL-COMBAT-DIALOG-TRIGGER-EVENT (`GearboxFramework.GearboxDialogComponent.TriggerEvent`).
+//! IMPL-COMBAT-DIALOG-TRIGGER-EVENT (`GearboxFramework.GearboxDialogComponent.TriggerEvent`) and lane
+//! IMPL-DIALOG-GROUP-TRIGGER-OFF (hub ruling `2026-12-04-23`, extending `2026-12-04-05`).
 //! `WillowDialogGlobalsDefinition.TriggerTemplateEvent`, `StaticTriggerTemplateEvent`, and
 //! `GearboxDialogComponent.TriggerEvent` in `ParityMode::Off`.
 //! AI-assisted (Antigravity / Gemini 4 Neon).
 //!
 //! **Clean room.** Implemented from `docs/verification/NATIVE_DIALOG_TEMPLATE_AND_LOOT_GAMESTAGE.md` (#833, section 1),
-//! hub ruling `2026-12-04-11`, and `docs/verification/NATIVE_DIALOG.md` (lines 265 and 280) alone; this lane did not
-//! read the executable, `local/analysis/`, Ghidra or REA output. **Every rule is UNVERIFIED in the running game.**
-//! Reference binds nothing.
+//! `docs/verification/NATIVE_GUN_SHOTS_AND_DIALOG_GROUP.md` (#845, sections 5-6 and 8),
+//! `docs/verification/NATIVE_DIALOG.md` (lines 265 and 280), hub ruling `2026-12-04-11`, and hub ruling
+//! `2026-12-04-23` alone; this lane did not read the executable, `local/analysis/`, Ghidra or REA output.
+//! **Every rule is UNVERIFIED in the running game.** Reference binds nothing.
 //!
 //! Strictly read-only, load-free, and dispatch-free on every accepted branch:
 //! - `EventTag` is None -> immediate no-op (zero reads, zero writes) on template events;
@@ -16,10 +18,15 @@
 //!   (non-resident link is `NotRead`, wrong declaration or `array_dim != 1` is `VmError::Script`), then runs
 //!   `TriggerTemplateEvent`;
 //! - `TriggerTemplateEvent`: receiver resident (`NotRead`) and a `WillowDialogGlobalsDefinition` (`VmError::Script`);
-//!   reads scalar `DefaultTemplateGroup` (None -> exact no-op); looks up `WorldQuery::globals()` -> scalar
-//!   `TheDialogManager` (absent, None, or not a `WillowDialogManager` -> exact no-op; non-resident -> `NotRead`);
-//! - when both `DefaultTemplateGroup` and a resident `WillowDialogManager` are non-None -> typed `NotRead`
-//!   ([`LIVE_DIALOG_MANAGER`], per hub ruling `2026-12-04-11`: no headless stand-in over a live dialog manager);
+//!   reads scalar `DefaultTemplateGroup` (None -> exact no-op; does not dereference or require residency of
+//!   `EventTag` or `DefaultTemplateGroup`); looks up `WorldQuery::globals()` -> scalar `TheDialogManager` (absent,
+//!   None, or not a `WillowDialogManager` -> exact no-op; non-resident -> `NotRead`);
+//! - when both `DefaultTemplateGroup` and a resident `WillowDialogManager` are non-None:
+//!   - default (opt-in off): typed `NotRead` ([`LIVE_DIALOG_MANAGER`], hub ruling `2026-12-04-11`);
+//!   - explicit Off opt-in ([`HeadlessTemplateDialogChatter`] via [`enable_headless_template_dialog_chatter`], or
+//!     [`crate::bleed_natives::HeadlessPresentation`], hub ruling `2026-12-04-23` extending `2026-12-04-05`): logs
+//!     [`TRIGGER_TEMPLATE_HEADLESS_LINE`] as a fire-and-forget headless chatter stand-in and returns `Ok(())` with zero
+//!     heap writes, loads, or RNG draws. General `TriggerGroupEvent` remains strict.
 //! - `GearboxDialogComponent.TriggerEvent(EventTag, optional Other, optional ObjectParameter, optional TemplateEventData)`
 //!   (single shared binding owned by `ow-combat`, with `ow-mission`'s director route registered via
 //!   [`route_component_trigger_event`] so both packs compose in either registration order with zero shadows):
@@ -68,6 +75,43 @@ pub const LIVE_DIALOG_MANAGER: &str =
 pub const LIVE_COMPONENT_TRIGGER_EVENT: &str =
     "GearboxDialogComponent.TriggerEvent: live GearboxDialogManager dispatch with bEnabled = true";
 
+/// Setup harness-input log line for [`enable_headless_template_dialog_chatter`] (hub ruling `2026-12-04-23`).
+pub const HEADLESS_TEMPLATE_CHATTER_INPUT: &str =
+    "harness input: the world turns on headless template dialog chatter stand-in for void TriggerTemplateEvent / \
+     StaticTriggerTemplateEvent over a live WillowDialogManager (hub ruling 2026-12-04-23, extending 2026-12-04-05; UNVERIFIED)";
+
+/// Per-call harness-input log line when void template chatter skips a live `WillowDialogManager` under opt-in.
+pub const TRIGGER_TEMPLATE_HEADLESS_LINE: &str =
+    "harness input: WillowDialogGlobalsDefinition.TriggerTemplateEvent skipped fire-and-forget template chatter over \
+     live WillowDialogManager (headless presentation stand-in, hub ruling 2026-12-04-23; UNVERIFIED)";
+
+/// Explicit Off-only VM service enabling the fire-and-forget headless template dialog chatter stand-in for
+/// `TriggerTemplateEvent` / `StaticTriggerTemplateEvent` (hub ruling `2026-12-04-23`, extending `2026-12-04-05`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct HeadlessTemplateDialogChatter;
+
+/// Enables [`HeadlessTemplateDialogChatter`] in `ParityMode::Off`, logging [`HEADLESS_TEMPLATE_CHATTER_INPUT`].
+/// Refuses in `Reference` or if already enabled.
+pub fn enable_headless_template_dialog_chatter(vm: &mut Vm) -> Result<(), VmError> {
+    if vm.parity != ParityMode::Off {
+        return Err(VmError::Registration {
+            key: "HeadlessTemplateDialogChatter".to_string(),
+            reason: "headless template dialog chatter stand-in is an Off harness setting; Reference binds nothing",
+        });
+    }
+    vm.add_service(HeadlessTemplateDialogChatter)?;
+    vm.log.push(HEADLESS_TEMPLATE_CHATTER_INPUT.to_string());
+    Ok(())
+}
+
+/// Whether the explicit Off headless template dialog chatter stand-in is active (satisfied by either
+/// [`HeadlessTemplateDialogChatter`] or [`crate::bleed_natives::HeadlessPresentation`]).
+pub fn headless_template_chatter_enabled(vm: &Vm) -> bool {
+    vm.parity == ParityMode::Off
+        && (vm.service::<HeadlessTemplateDialogChatter>().is_some()
+            || vm.service::<crate::bleed_natives::HeadlessPresentation>().is_some())
+}
+
 const WHAT_STATIC: &str = "WillowDialogGlobalsDefinition.StaticTriggerTemplateEvent";
 const WHAT_INSTANCE: &str = "WillowDialogGlobalsDefinition.TriggerTemplateEvent";
 const WHAT_COMPONENT_TRIGGER: &str = "GearboxDialogComponent.TriggerEvent";
@@ -78,20 +122,28 @@ const DIALOG_COMPONENT_CLASS: &str = "GearboxFramework.GearboxDialogComponent";
 
 fn resident(vm: &Vm, o: ObjRef, record: &'static str) -> Result<(), VmError> {
     let x = vm.space.heap.get(o)?;
+    let undefined = vm.space.classes.get_layout(x.class).is_none_or(|l| !l.is_defined());
     let short = vm.space.classes.get_layout(x.class).is_some_and(|l| x.slots.len() < l.slot_count() as usize);
-    if vm.defs.is_unloaded(&vm.space, o) || vm.defs.is_failed(&vm.space, o) || short {
+    if vm.defs.is_unloaded(&vm.space, o) || vm.defs.is_failed(&vm.space, o) || undefined || short {
         let name = vm.defs.handle_path(o).unwrap_or_else(|| crate::combat_music::path(vm, o));
         return Err(NotYet::not_read(format!("{name}: an object the store has not loaded (a load is a write)"), record).into());
     }
     Ok(())
 }
 
-fn scalar_object(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<Option<ObjRef>, VmError> {
+fn scalar_object(vm: &Vm, o: ObjRef, name: &str, what: &str, record: &'static str) -> Result<Option<ObjRef>, VmError> {
     let class = vm.space.heap.get(o)?.class;
     let p = vm.space.prop(class, name).ok_or_else(|| bad(what, format!("declares no {name}")))?;
     match vm.space.classes.decl(p) {
         Some(d) if d.array_dim == 1 && matches!(d.kind, PropKind::Object { .. }) => {}
         other => return Err(bad(what, format!("{name} is declared as {other:?}, not a scalar object"))),
+    }
+    if vm.defs.is_skipped_or_inherited(&vm.space, o, p) {
+        return Err(NotYet::not_read(
+            format!("{what}: {}.{name} was skipped on decode (tainted default)", crate::combat_music::path(vm, o)),
+            record,
+        )
+        .into());
     }
     match vm.space.read(o, PropAddr::scalar(p))? {
         Value::Object(r) => Ok(*r),
@@ -99,12 +151,19 @@ fn scalar_object(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<Option<Ob
     }
 }
 
-fn scalar_bool(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<bool, VmError> {
+fn scalar_bool(vm: &Vm, o: ObjRef, name: &str, what: &str, record: &'static str) -> Result<bool, VmError> {
     let class = vm.space.heap.get(o)?.class;
     let p = vm.space.prop(class, name).ok_or_else(|| bad(what, format!("declares no {name}")))?;
     match vm.space.classes.decl(p) {
         Some(d) if d.array_dim == 1 && matches!(d.kind, PropKind::Bool) => {}
         other => return Err(bad(what, format!("{name} is declared as {other:?}, not a scalar bool"))),
+    }
+    if vm.defs.is_skipped_or_inherited(&vm.space, o, p) {
+        return Err(NotYet::not_read(
+            format!("{what}: {}.{name} was skipped on decode (tainted default)", crate::combat_music::path(vm, o)),
+            record,
+        )
+        .into());
     }
     match vm.space.read(o, PropAddr::scalar(p))? {
         Value::Bool(b) => Ok(*b),
@@ -120,8 +179,21 @@ fn world_globals(vm: &Vm) -> Result<Option<ObjRef>, VmError> {
 }
 
 fn arg_event_tag(c: &NativeCall<'_>, what: &str) -> Result<Option<ObjRef>, VmError> {
-    if !c.has(0) {
+    if c.arg_count() < 1 || !c.has(0) {
         return Err(bad(what, "expected EventTag argument"));
+    }
+    for i in 1..4 {
+        if i < c.arg_count() && c.has(i) {
+            match c.arg(i)? {
+                Value::None | Value::Object(_) | Value::Interface(_) => {}
+                other => {
+                    return Err(bad(
+                        what,
+                        format!("argument {i} holds {}, not an object or None", other.kind_name()),
+                    ));
+                }
+            }
+        }
     }
     match c.arg(0)? {
         Value::None | Value::Object(None) => Ok(None),
@@ -142,7 +214,7 @@ fn arg_optional_object(c: &NativeCall<'_>, i: usize, what: &str) -> Result<Optio
 }
 
 /// Core Off rule for `WillowDialogGlobalsDefinition.TriggerTemplateEvent` (module documentation). Read-only, load-free.
-pub fn trigger_template_event(vm: &Vm, dialog_globals: ObjRef, event_tag: Option<ObjRef>) -> Result<(), VmError> {
+pub fn trigger_template_event(vm: &mut Vm, dialog_globals: ObjRef, event_tag: Option<ObjRef>) -> Result<(), VmError> {
     if event_tag.is_none() {
         return Ok(());
     }
@@ -150,25 +222,29 @@ pub fn trigger_template_event(vm: &Vm, dialog_globals: ObjRef, event_tag: Option
     if !is_a(vm, dialog_globals, DIALOG_GLOBALS_CLASS)? {
         return Err(bad(WHAT_INSTANCE, "receiver is not a WillowDialogGlobalsDefinition"));
     }
-    let Some(_group) = scalar_object(vm, dialog_globals, "DefaultTemplateGroup", WHAT_INSTANCE)? else {
+    let Some(_group) = scalar_object(vm, dialog_globals, "DefaultTemplateGroup", WHAT_INSTANCE, RECORD)? else {
         return Ok(());
     };
     let Some(globals) = world_globals(vm)? else {
         return Ok(());
     };
     resident(vm, globals, RECORD)?;
-    let Some(manager) = scalar_object(vm, globals, "TheDialogManager", WHAT_INSTANCE)? else {
+    let Some(manager) = scalar_object(vm, globals, "TheDialogManager", WHAT_INSTANCE, RECORD)? else {
         return Ok(());
     };
     resident(vm, manager, RECORD)?;
     if !is_a(vm, manager, DIALOG_MANAGER_CLASS)? {
         return Ok(());
     }
+    if headless_template_chatter_enabled(vm) {
+        vm.log.push(TRIGGER_TEMPLATE_HEADLESS_LINE.to_string());
+        return Ok(());
+    }
     Err(NotYet::not_read(LIVE_DIALOG_MANAGER, RECORD).into())
 }
 
 /// Core Off rule for `WillowDialogGlobalsDefinition.StaticTriggerTemplateEvent` (module documentation). Read-only, load-free.
-pub fn static_trigger_template_event(vm: &Vm, event_tag: Option<ObjRef>) -> Result<(), VmError> {
+pub fn static_trigger_template_event(vm: &mut Vm, event_tag: Option<ObjRef>) -> Result<(), VmError> {
     if event_tag.is_none() {
         return Ok(());
     }
@@ -176,11 +252,11 @@ pub fn static_trigger_template_event(vm: &Vm, event_tag: Option<ObjRef>) -> Resu
         return Ok(());
     };
     resident(vm, globals, RECORD)?;
-    let Some(definition) = scalar_object(vm, globals, "TheGlobalsDefinition", WHAT_STATIC)? else {
+    let Some(definition) = scalar_object(vm, globals, "TheGlobalsDefinition", WHAT_STATIC, RECORD)? else {
         return Ok(());
     };
     resident(vm, definition, RECORD)?;
-    let Some(dialog) = scalar_object(vm, definition, "Dialog", WHAT_STATIC)? else {
+    let Some(dialog) = scalar_object(vm, definition, "Dialog", WHAT_STATIC, RECORD)? else {
         return Ok(());
     };
     resident(vm, dialog, RECORD)?;
@@ -208,14 +284,14 @@ pub fn component_trigger_event(
         return Ok(None);
     };
     resident(vm, globals, RECORD_DIALOG)?;
-    let Some(manager) = scalar_object(vm, globals, "TheDialogManager", WHAT_COMPONENT_TRIGGER)? else {
+    let Some(manager) = scalar_object(vm, globals, "TheDialogManager", WHAT_COMPONENT_TRIGGER, RECORD_DIALOG)? else {
         return Ok(None);
     };
     resident(vm, manager, RECORD_DIALOG)?;
     if !is_a(vm, manager, BASE_DIALOG_MANAGER_CLASS)? {
         return Err(bad(WHAT_COMPONENT_TRIGGER, "TheDialogManager is not a GearboxDialogManager"));
     }
-    if !scalar_bool(vm, manager, "bEnabled", WHAT_COMPONENT_TRIGGER)? {
+    if !scalar_bool(vm, manager, "bEnabled", WHAT_COMPONENT_TRIGGER, RECORD_DIALOG)? {
         return Ok(None);
     }
     Err(NotYet::not_read(LIVE_COMPONENT_TRIGGER_EVENT, RECORD_DIALOG).into())
