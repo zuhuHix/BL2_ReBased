@@ -1088,7 +1088,7 @@ fn update_injured_override_anim_node_rules() {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Test 6: NotifyInstinctSkillAction in Off vs Reference (§7 item 6)
+// Test 6: NotifyInstinctSkillAction in Off (owned by second_wind) vs Reference (§7 item 6)
 // ---------------------------------------------------------------------------------------------------------------
 
 #[test]
@@ -1096,7 +1096,7 @@ fn notify_instinct_skill_action_off_and_reference() {
     let (mut vm, _dir) = setup_vm("instinct-off", ParityMode::Off);
     let wpc_cls = vm.find_class("WillowGame.WillowPlayerController").unwrap();
     let ctrl = vm.instantiate(wpc_cls, "PC").unwrap();
-    let f = vm.find_function(NOTIFY_INSTINCT_SKILL_ACTION).unwrap();
+    let f = vm.find_function(crate::second_wind::NOTIFY_INSTINCT_SKILL_ACTION).unwrap();
 
     let w0 = vm.space.heap.committed_writes();
     for action in [0u8, 1, 3, 4, 5, 10] {
@@ -1104,14 +1104,19 @@ fn notify_instinct_skill_action_off_and_reference() {
     }
     assert_eq!(vm.space.heap.committed_writes(), w0);
 
-    expect_not_yet(vm.call(f, Some(ctrl), vec![Value::Byte(2)]).unwrap_err(), Missing::NotRead);
+    // Unified ownership: `crate::second_wind` owns `NotifyInstinctSkillAction` in Off mode (full `ISA_KilledEnemy`
+    // rule). Non-kill actions (including `ISA_FriendWentDown` == 10) return immediately without requiring kill-skill
+    // fields; action 2 (`ISA_KilledEnemy`) enters kill-skill preflight and refuses write-free on this minimal fixture
+    // (proving it is not a no-op).
+    let err = vm.call(f, Some(ctrl), vec![Value::Byte(2)]).unwrap_err();
+    assert!(matches!(err, VmError::Script { .. }), "expected second_wind strict preflight error, got {err:?}");
     assert_eq!(vm.space.heap.committed_writes(), w0);
 
     // ParityMode::Reference keeps the unconditional no-op unchanged!
     let (mut vm_ref, _dir_ref) = setup_vm("instinct-ref", ParityMode::Reference);
     let wpc_ref = vm_ref.find_class("WillowGame.WillowPlayerController").unwrap();
     let ctrl_ref = vm_ref.instantiate(wpc_ref, "PC").unwrap();
-    let f_ref = vm_ref.find_function(NOTIFY_INSTINCT_SKILL_ACTION).unwrap();
+    let f_ref = vm_ref.find_function(crate::second_wind::NOTIFY_INSTINCT_SKILL_ACTION).unwrap();
     assert_eq!(vm_ref.call(f_ref, Some(ctrl_ref), vec![Value::Byte(2)]).unwrap().ret, Value::None);
 }
 
@@ -1845,6 +1850,25 @@ fn shared_owners_compose_in_reverse_order_with_zero_shadows_and_reference_unchan
         vm.native_shadows().is_empty(),
         "inventory/mission-first -> combat must produce zero shadows: {:?}",
         vm.native_shadows()
+    );
+
+    // Also verify `second_wind` -> `l13_injured_tail` reverse order produces zero shadows.
+    let defs_sw = DefStore::open(dir.clone(), IdentityPolicy::FirstInScanOrder, ParityMode::Off).unwrap();
+    let mut vm_sw = Vm::new(
+        ObjectSpace::new(),
+        defs_sw,
+        Rc::new(AttributeSystem::standard().unwrap()),
+        ParityMode::Off,
+    )
+    .with_stub_policy(StubPolicy::refuse_all());
+    ow_vm::natives_core::register(&mut vm_sw).unwrap();
+    vm_sw.audit_native_shadows();
+    crate::second_wind::register(&mut vm_sw).unwrap();
+    register(&mut vm_sw).unwrap();
+    assert!(
+        vm_sw.native_shadows().is_empty(),
+        "second_wind -> l13_injured_tail must produce zero shadows: {:?}",
+        vm_sw.native_shadows()
     );
 
     // Verify GetHUDMovie returns HUDMovie (NOT mission's None stub!) on a resident WillowHUD!

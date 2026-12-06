@@ -593,7 +593,7 @@ fn fx_with(mode: ParityMode, reg: fn(&mut Vm) -> Result<(), VmError>) -> Fx {
     let resource_pool = def_class(&mut vm, "Engine.ResourcePool", pkg_object, rp_props);
     let health_pool = def_class(&mut vm, "WillowGame.HealthResourcePool", resource_pool, vec![]);
     let shield_pool = def_class(&mut vm, "WillowGame.ShieldResourcePool", resource_pool, vec![]);
-    let unknown_pool = def_class(&mut vm, "WillowGame.ExperienceResourcePool", resource_pool, vec![]);
+    let unknown_pool = def_class(&mut vm, "Test.UnknownResourcePool", resource_pool, vec![]);
 
     let sdef_props = vec![decl(&mut vm, "ShieldPrimeMechanism", PropKind::Byte { enum_: None })];
     let shield_def = def_class(&mut vm, "WillowGame.ShieldDefinition", pkg_object, sdef_props);
@@ -1254,7 +1254,7 @@ fn reset_ai_preflight_refusals_leave_prior_entries_untouched() {
     ));
     assert_eq!(counters(&x.vm), before);
 
-    // 8. Unknown pool class hook (ExperienceResourcePool) -> NotRead, 0 writes.
+    // 8. Unknown pool class hook (Test.UnknownResourcePool) -> NotRead, 0 writes.
     let unk_ai = make_damaged_ai(&mut x, "UnkPool", false, true, false);
     let pm = make(&mut x.vm, x.pool_manager, "UnkPM");
     let unk_cls = x.unknown_pool;
