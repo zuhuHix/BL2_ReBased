@@ -935,3 +935,55 @@ fn skipped_direct_inherited_and_nested_properties_refuse_write_free_with_not_rea
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn seats_diamond_dag_memoizes_false_without_false_cycle_and_real_cycle_refuses() {
+    let mut x = fx_in(ParityMode::Off);
+    let seat_ty = x.vm.space.classes.struct_by_path("WillowGame.WillowVehicle.SeatEntry").unwrap();
+
+    // 32-layer shared/diamond DAG: V_i -> {V_{i+1}, V_{i+1}} (2^32 paths without memoization).
+    // Must finish immediately with Ok(false) and must NOT trigger SEAT_CYCLE.
+    let layers: Vec<ObjRef> = (0..=32).map(|_| x.make("WillowGame.WillowVehicle_WheeledVehicle")).collect();
+    for i in 0..32 {
+        let next = layers[i + 1];
+        x.set(
+            layers[i],
+            "Seats",
+            Value::array(vec![
+                Value::structure(seat_ty, vec![Value::Object(Some(next))]),
+                Value::structure(seat_ty, vec![Value::Object(Some(next))]),
+            ]),
+        );
+    }
+    assert!(!is_targetable(&x.vm, layers[0], false).unwrap());
+
+    // A non-trivial diamond V0 -> {V1, V2}, V1 -> V3, V2 -> V3 with a later real cycle V2 -> V4 -> V0
+    // still detects the real cycle and refuses with NotPorted(SEAT_CYCLE).
+    let v0 = x.make("WillowGame.WillowVehicle_WheeledVehicle");
+    let v1 = x.make("WillowGame.WillowVehicle_WheeledVehicle");
+    let v2 = x.make("WillowGame.WillowVehicle_WheeledVehicle");
+    let v3 = x.make("WillowGame.WillowVehicle_WheeledVehicle");
+    let v4 = x.make("WillowGame.WillowVehicle_WheeledVehicle");
+    x.set(
+        v0,
+        "Seats",
+        Value::array(vec![
+            Value::structure(seat_ty, vec![Value::Object(Some(v1))]),
+            Value::structure(seat_ty, vec![Value::Object(Some(v2))]),
+        ]),
+    );
+    x.set(v1, "Seats", Value::array(vec![Value::structure(seat_ty, vec![Value::Object(Some(v3))])]));
+    x.set(v2, "Seats", Value::array(vec![Value::structure(seat_ty, vec![Value::Object(Some(v3))])]));
+    assert!(!is_targetable(&x.vm, v0, false).unwrap(), "acyclic diamond returns Ok(false)");
+
+    x.set(
+        v2,
+        "Seats",
+        Value::array(vec![
+            Value::structure(seat_ty, vec![Value::Object(Some(v3))]),
+            Value::structure(seat_ty, vec![Value::Object(Some(v4))]),
+        ]),
+    );
+    x.set(v4, "Seats", Value::array(vec![Value::structure(seat_ty, vec![Value::Object(Some(v0))])]));
+    assert_eq!(not_ported(is_targetable(&x.vm, v0, false)), SEAT_CYCLE);
+}

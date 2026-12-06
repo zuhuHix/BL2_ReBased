@@ -47,6 +47,7 @@
 //! - **Headless harness input (hub ruling 2 of `2026-12-04-17`, Off only):** [`HeadlessTargetBoundsHarness`] gates
 //!   logged harness helpers [`set_headless_mesh_bounds`] and [`set_headless_auto_aim_range_override`].
 
+use ow_core::detmap::FixedHashSet;
 use ow_core::num::{cos_f64, sin_f64};
 use ow_core::{NotYet, ParityMode};
 use ow_object::ids::{ObjRef, PropAddr, PropId};
@@ -563,7 +564,13 @@ pub fn is_auto_aim_target(vm: &Vm, target: ObjRef) -> Result<bool, VmError> {
     Ok(true)
 }
 
-fn is_targetable_inner(vm: &Vm, target: ObjRef, ignore_cloak: bool, visited: &mut Vec<ObjRef>) -> Result<bool, VmError> {
+fn is_targetable_inner(
+    vm: &Vm,
+    target: ObjRef,
+    ignore_cloak: bool,
+    active: &mut Vec<ObjRef>,
+    evaluated_false: &mut FixedHashSet<ObjRef>,
+) -> Result<bool, VmError> {
     resident(vm, target)?;
     if is_a(vm, target, WILLOW_PROJECTILE)? || is_a(vm, target, WILLOW_INTERACTIVE_OBJECT)? {
         return Ok(true);
@@ -582,15 +589,19 @@ fn is_targetable_inner(vm: &Vm, target: ObjRef, ignore_cloak: bool, visited: &mu
                     return Ok(true);
                 }
             } else {
-                if visited.contains(&seat_pawn) || visited.len() >= 256 {
+                if evaluated_false.contains(&seat_pawn) {
+                    continue;
+                }
+                if active.contains(&seat_pawn) || active.len() >= 256 {
                     return Err(NotYet::not_ported(SEAT_CYCLE, RECORD_GAPS).into());
                 }
-                visited.push(seat_pawn);
-                let hit = is_targetable_inner(vm, seat_pawn, ignore_cloak, visited)?;
-                visited.pop();
+                active.push(seat_pawn);
+                let hit = is_targetable_inner(vm, seat_pawn, ignore_cloak, active, evaluated_false)?;
+                active.pop();
                 if hit {
                     return Ok(true);
                 }
+                evaluated_false.insert(seat_pawn);
             }
         }
         return Ok(false);
@@ -655,8 +666,9 @@ fn is_targetable_inner(vm: &Vm, target: ObjRef, ignore_cloak: bool, visited: &mu
 /// `ITargetable.IsTargetable(bIgnoreCloak)` (`#839` section 3.2 & section 5.2,
 /// `NATIVE_PHASELOCK_TARGET_AND_ACTOR_TRACE_GAPS.md` sections 2.2 & 2.4, **UNVERIFIED**). Zero writes, loads, or draws.
 pub fn is_targetable(vm: &Vm, target: ObjRef, ignore_cloak: bool) -> Result<bool, VmError> {
-    let mut visited = vec![target];
-    is_targetable_inner(vm, target, ignore_cloak, &mut visited)
+    let mut active = vec![target];
+    let mut evaluated_false = FixedHashSet::default();
+    is_targetable_inner(vm, target, ignore_cloak, &mut active, &mut evaluated_false)
 }
 
 /// Checks whether a mesh component's `SkeletalMesh` is definitely `None` (so `GetSocketWorldLocationAndRotation`
