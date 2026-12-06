@@ -277,6 +277,18 @@ impl ValueResolver for DamageType {
         }
     }
 
+    fn preflight_read_on(
+        &self,
+        _sys: &AttributeSystem,
+        resolver: ObjRef,
+        context: ObjRef,
+        cx: &mut EvalCx<'_>,
+    ) -> Result<(), AttrError> {
+        crate::eval::read_only_load_free("preflight_init_resident_on", || {
+            read(cx, resolver, context).map(|_| ())
+        })
+    }
+
     fn value(
         &self,
         _sys: &AttributeSystem,

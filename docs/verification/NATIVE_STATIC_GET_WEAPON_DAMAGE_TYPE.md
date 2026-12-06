@@ -41,6 +41,8 @@ No other part is consulted. The native reads two fields of two definitions and w
 loads anything of its own: a definition it reads must already be readable, and the damage type is returned as a
 reference, loaded or not.
 
+- **Read since (2026-12-05, decision `2026-12-05-93`):** [NATIVE_ATTR_DAMAGE_TYPE_AND_STORAGE_GAPS.md](NATIVE_ATTR_DAMAGE_TYPE_AND_STORAGE_GAPS.md) section 2 reads `WillowGame.DamageTypeAttributeValueResolver` in full (confirming `IsA(WillowWeapon)` fallback to `ValueIfNotMatched` and zero lazy loads, reclassifying residency/stand-in/Reference stops in `crates/ow-attr/src/value_resolvers/damage_type.rs` from `NotRead` to `NotPorted`, UNVERIFIED in game).
+
 ## 3. The slice gun (names only)
 
 Link 8's weapon (`EQUIP_WEAPON`, the Bandit assault rifle) has no elemental part, so the answer is the type's
@@ -86,7 +88,11 @@ When both definitions' properties are malformed, check 4 (the type) answers.
 stored, even when it is unloaded, and is never loaded.
 
 **Writes and the counters:** none. The native neither writes nor loads, so its refusals never carry the "stopped
-after partial writes: " prefix (#518's counters cannot move inside it).
+after partial writes: " prefix (#518's counters cannot move inside it). *(Read since, 2026-12-05, decision
+`2026-12-05-115`: [NATIVE_LOOT_MAYA9_EQUIP_LOCALIZE_AND_BMU_GAPS.md](NATIVE_LOOT_MAYA9_EQUIP_LOCALIZE_AND_BMU_GAPS.md)
+section 4 re-confirms `StaticGetWeaponDamageType` performs pure load-free field reads, so the unloaded-handle stops in
+`crates/ow-inventory/src/equip/damage_type.rs:112,121` should be reclassified from `NotRead` to
+`LayerAbsent("ow-defs")`.)*
 
 ## 5. What link 8 meets after it (local probe, uncommitted)
 

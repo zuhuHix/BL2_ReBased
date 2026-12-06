@@ -697,3 +697,140 @@ fn decode_skipped_properties_and_undefined_context_refuse_write_free() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `DamageType::preflight_read_on` enforces residency, decode-skip, and constant-only checks through
+/// `AttributeSystem::preflight_init_resident_on`, write-free and load-free.
+#[test]
+fn preflight_init_resident_on_refuses_unloaded_skipped_and_non_constant_write_and_load_free() {
+    use ow_package::testkit::script::ScriptToy;
+    use ow_package::testkit::{Export, ints};
+
+    let mut t = ScriptToy::with_imports(&["Class", "ObjectProperty"]);
+    let object = t.class("Object", 0);
+    let wt = t.class("WeaponTypeDefinition", object);
+    t.prop("Object", wt, "DefaultDamageTypeDefinition", 0, object);
+    let holder = t.class("Holder", object);
+    t.prop("Object", holder, "Ref", 0, wt);
+
+    // Unloaded WeaponTypeDefinition referenced by a loaded Holder.
+    let mut unloaded_wt_pl = ints(&[0]);
+    unloaded_wt_pl.extend_from_slice(&t.none);
+    let unloaded_wt_exp = t.p.add_export(wt, "UnloadedWT", unloaded_wt_pl);
+    let mut holder_pl = ints(&[0]);
+    holder_pl.extend_from_slice(&t.p.object_tag("Ref", unloaded_wt_exp));
+    holder_pl.extend_from_slice(&t.none);
+    t.p.add_export(holder, "WTHolder", holder_pl);
+
+    // Loaded WeaponTypeDefinition with decode-skipped DefaultDamageTypeDefinition.
+    let mut skipped_wt_pl = ints(&[0]);
+    skipped_wt_pl.extend_from_slice(&t.p.str_tag("DefaultDamageTypeDefinition", "bad-type"));
+    skipped_wt_pl.extend_from_slice(&t.none);
+    let skipped_wt_exp = t.p.add_export(wt, "SkippedWT", skipped_wt_pl);
+    let mut clean_wt_pl = ints(&[0]);
+    clean_wt_pl.extend_from_slice(&t.p.tag("DefaultDamageTypeDefinition", "ObjectProperty", &0i32.to_le_bytes()));
+    clean_wt_pl.extend_from_slice(&t.none);
+    let mut clean_wt = Export::new(wt, "CleanWT", clean_wt_pl);
+    clean_wt.archetype = skipped_wt_exp;
+    t.p.add_export_with(clean_wt);
+
+    let bytes = t.build();
+    let dir = std::env::temp_dir().join(format!("ow-attr-dt-preflight-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut fx = Fx::new();
+    fx.w.defs = Some(
+        DefStore::from_synthetic(&dir, &[("GD_Pre.upk", &bytes)], IdentityPolicy::FirstInScanOrder, ParityMode::Off)
+            .unwrap(),
+    );
+    let h = fx
+        .w
+        .defs
+        .as_mut()
+        .unwrap()
+        .find(&mut fx.w.space, &ow_core::ObjectPath::parse("GD_Pre.WTHolder").unwrap())
+        .unwrap()
+        .unwrap();
+    let p_ref = fx.w.space.prop(fx.w.space.heap.get(h).unwrap().class, "Ref").unwrap();
+    let wt_unloaded = match fx.w.space.read(h, PropAddr::scalar(p_ref)).unwrap() {
+        Value::Object(Some(o)) => *o,
+        other => panic!("expected Ref handle, got {other:?}"),
+    };
+    assert!(fx.w.defs.as_ref().unwrap().is_unloaded(&fx.w.space, wt_unloaded));
+    let wt_skipped = fx
+        .w
+        .defs
+        .as_mut()
+        .unwrap()
+        .find(&mut fx.w.space, &ow_core::ObjectPath::parse("GD_Pre.SkippedWT").unwrap())
+        .unwrap()
+        .unwrap();
+    let wt_clean = fx
+        .w
+        .defs
+        .as_mut()
+        .unwrap()
+        .find(&mut fx.w.space, &ow_core::ObjectPath::parse("GD_Pre.CleanWT").unwrap())
+        .unwrap()
+        .unwrap();
+
+    let sys = system();
+    let make_init = |attr: ObjRef| InitData {
+        base_value_constant: 0.0,
+        base_value_attribute: Some(attr),
+        initialization_definition: None,
+        base_value_scale_constant: 1.0,
+    };
+
+    // 1. Unloaded WeaponTypeDefinition refuses NotPorted with 0 writes and 0 loads.
+    let r = resolver(&mut fx, &[("TestDmg_Acid", 1.0)]);
+    let gun_unloaded = weapon(&mut fx, Some(wt_unloaded), None);
+    let a_unloaded = attr_for(&mut fx, r, gun_unloaded);
+    let init_unloaded = make_init(a_unloaded);
+    let before = (fx.w.space.heap.committed_writes(), fx.w.defs.as_ref().unwrap().load_transitions());
+    let err = sys.preflight_init_resident_on(&init_unloaded, Some(gun_unloaded), &mut EvalCx::new(&mut fx.w)).unwrap_err();
+    assert!(not_ported(err).contains("is not loaded"));
+    assert_eq!((fx.w.space.heap.committed_writes(), fx.w.defs.as_ref().unwrap().load_transitions()), before);
+    assert!(fx.w.defs.as_ref().unwrap().is_unloaded(&fx.w.space, wt_unloaded));
+
+    // 2. Decode-skipped DefaultDamageTypeDefinition refuses NotRead with 0 writes and 0 loads.
+    let gun_skipped = weapon(&mut fx, Some(wt_skipped), None);
+    let a_skipped = attr_for(&mut fx, r, gun_skipped);
+    let init_skipped = make_init(a_skipped);
+    let before = (fx.w.space.heap.committed_writes(), fx.w.defs.as_ref().unwrap().load_transitions());
+    match sys.preflight_init_resident_on(&init_skipped, Some(gun_skipped), &mut EvalCx::new(&mut fx.w)).unwrap_err() {
+        AttrError::NotYet(ny) => {
+            assert_eq!(ny.missing, Missing::NotRead);
+            assert!(ny.what.contains("DefaultDamageTypeDefinition"), "{ny:?}");
+        }
+        other => panic!("expected NotRead on skipped property, got {other:?}"),
+    }
+    assert_eq!((fx.w.space.heap.committed_writes(), fx.w.defs.as_ref().unwrap().load_transitions()), before);
+
+    // 3. Non-constant ValueIfNotMatched (BaseValueAttribute set) refuses NotPorted with 0 writes and 0 loads.
+    let r_nonconst = resolver(&mut fx, &[("TestDmg_Acid", 1.0)]);
+    let nested_attr = fx.attr("NestedAttr", vec![], vec![]);
+    let nonconst_val = fx.st(
+        fx.c.aid,
+        vec![
+            ("BaseValueConstant", Value::Float(1.0)),
+            ("BaseValueAttribute", Value::Object(Some(nested_attr))),
+            ("BaseValueScaleConstant", Value::Float(1.0)),
+        ],
+    );
+    set(&mut fx, r_nonconst, "ValueIfNotMatched", nonconst_val);
+    let gun_clean = weapon(&mut fx, Some(wt_clean), None);
+    let a_nonconst = attr_for(&mut fx, r_nonconst, gun_clean);
+    let init_nonconst = make_init(a_nonconst);
+    let before = (fx.w.space.heap.committed_writes(), fx.w.defs.as_ref().unwrap().load_transitions());
+    let err = sys.preflight_init_resident_on(&init_nonconst, Some(gun_clean), &mut EvalCx::new(&mut fx.w)).unwrap_err();
+    assert!(not_ported(err).contains("BaseValueAttribute"));
+    assert_eq!((fx.w.space.heap.committed_writes(), fx.w.defs.as_ref().unwrap().load_transitions()), before);
+
+    // 4. Clean resident constant DamageType input passes preflight with 0 writes and 0 loads.
+    let a_clean = attr_for(&mut fx, r, gun_clean);
+    let init_clean = make_init(a_clean);
+    let before = (fx.w.space.heap.committed_writes(), fx.w.defs.as_ref().unwrap().load_transitions());
+    sys.preflight_init_resident_on(&init_clean, Some(gun_clean), &mut EvalCx::new(&mut fx.w)).unwrap();
+    assert_eq!((fx.w.space.heap.committed_writes(), fx.w.defs.as_ref().unwrap().load_transitions()), before);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

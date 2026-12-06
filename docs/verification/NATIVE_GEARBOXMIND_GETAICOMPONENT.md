@@ -8,7 +8,9 @@ output stays under ignored `local/analysis/`. **Every rule is UNVERIFIED in the 
 the bl-sdk check that would confirm it.
 
 **Clean room.** The lane that wrote this note implements none of it. A fresh implementer codes the rule from this
-note alone.
+note alone. **Read since (2026-12-05):** the unloaded-mind and class-default template-component port guards in
+`holds.rs` are reclassified from `NotRead` to `NotPorted` in
+[NATIVE_HOLDS_AND_FUNC_NAME_GAPS.md](NATIVE_HOLDS_AND_FUNC_NAME_GAPS.md) (decision `2026-12-05-60`).
 
 **What it answers.** NATIVE_AI_HOLDS.md's open row, "`GearboxMind.GetAIComponent`": that note found that the script
 native returns what a virtual of an object held inside the mind returns, but not which field it reads, because the
