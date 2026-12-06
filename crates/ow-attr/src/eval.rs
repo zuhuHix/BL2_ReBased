@@ -171,6 +171,8 @@ impl Drop for Guard {
 thread_local! {
     /// The unit of the innermost [`load_free`] scope, or None outside one.
     static LOAD_FREE: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+    /// The unit of the innermost [`read_only_load_free`] scope (no loads and no script execution), or None outside one.
+    static NO_SCRIPT: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
 }
 
 /// Runs `f` with definition loads refused (lane IMPL-ADD-ATTRIBUTE-MODIFIER, NATIVE_ADD_ATTRIBUTE_MODIFIER.md section
@@ -220,6 +222,44 @@ pub(crate) fn load_free_refusal(
 /// Whether a [`load_free`] scope is open, and its unit (for tests of the scope).
 pub fn load_free_unit() -> Option<&'static str> {
     LOAD_FREE.with(|l| l.get())
+}
+
+/// Runs `f` with both definition loads and scripted context execution refused (Sol r2 findings 1–2 on #859).
+/// Any scripted context resolver (`SCRIPTED`, `Designer`, `Inventory` in Off, or any `AttrWorld::script_context`
+/// call) answers `NotYet::not_ported` without calling `find_method`, loading class code, or running UnrealScript.
+pub fn read_only_load_free<T>(unit: &'static str, f: impl FnOnce() -> T) -> T {
+    load_free(unit, || {
+        let before = NO_SCRIPT.with(|s| s.replace(Some(unit)));
+        struct Restore(Option<&'static str>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                NO_SCRIPT.with(|s| s.set(self.0));
+            }
+        }
+        let _restore = Restore(before);
+        f()
+    })
+}
+
+/// Whether a [`read_only_load_free`] no-script scope is open, and its unit.
+pub fn no_script_unit() -> Option<&'static str> {
+    NO_SCRIPT.with(|s| s.get())
+}
+
+/// Refuses scripted context resolution inside a [`read_only_load_free`] scope with `NotYet::not_ported` without
+/// loading class code or executing script.
+pub(crate) fn no_script_refusal(space: &ObjectSpace, resolver: ObjRef) -> Result<(), AttrError> {
+    if let Some(unit) = no_script_unit() {
+        return Err(NotYet::not_ported(
+            format!(
+                "{unit}: scripted context resolver {} cannot run during load-free, script-free preflight",
+                class_path(space, resolver)
+            ),
+            "docs/verification/NATIVE_ATTRIBUTES.md",
+        )
+        .into());
+    }
+    Ok(())
 }
 
 /// Makes sure `obj` can be read (module documentation). Only an object with `Origin::Resource` can be an unloaded
@@ -1166,9 +1206,10 @@ pub(crate) fn preflight_init_resident(
 }
 
 /// Like [`preflight_init_resident`], and additionally resolves every reachable `BaseValueAttribute` and conditional
-/// operand against `source` load-free (when its context chain uses non-scripted resolvers) and runs
+/// operand against `source` strictly load-free and script-free ([`read_only_load_free`]) and runs
 /// [`crate::api::ValueResolver::preflight_read_on`] on the resolved context so missing target properties (e.g.
-/// `ObjectPropertyAttributeValueResolver` with an absent `PropertyName`) refuse BEFORE detaching modifiers.
+/// `ObjectPropertyAttributeValueResolver` with an absent `PropertyName`) and scripted context chains refuse
+/// write-free BEFORE detaching modifiers.
 pub(crate) fn preflight_init_resident_on(
     sys: &AttributeSystem,
     data: &InitData,
@@ -1189,24 +1230,7 @@ fn preflight_read_resident_on(
     let Some(source) = probe_source else {
         return Ok(());
     };
-    let ctx_chain = resident_field_strict(cx, attr, "ContextResolverChain")?;
-    let mut scripted = false;
-    for entry in elements("ContextResolverChain", &ctx_chain)? {
-        if let Some(r) = object("ContextResolverChain entry", entry)? {
-            let path = class_path(cx.world.parts().space, r);
-            if crate::context_resolvers::SCRIPTED
-                .iter()
-                .any(|s| s.eq_ignore_ascii_case(&path))
-            {
-                scripted = true;
-                break;
-            }
-        }
-    }
-    if scripted {
-        return Ok(());
-    }
-    let resolved = load_free("preflight_init_resident_on", || {
+    let resolved = read_only_load_free("preflight_init_resident_on", || {
         resolve_context(sys, attr, source, cx)
     })?;
     let Some(context) = resolved else {

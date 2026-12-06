@@ -100,12 +100,13 @@ unchanged):
 
 - **Verified in the running game:** nothing yet; every rule remains `UNVERIFIED` until confirmed via the bl-sdk checks
   in section 7 of `NATIVE_SKILL_EFFECTS_AND_CONSTRAINTS.md`.
-- **Automated tests (synthetic fixtures only):** 39 synthetic unit tests in
+- **Automated tests (synthetic fixtures only):** 43 synthetic unit tests in
   `crates/ow-skills/src/action_skill/effects_lifecycle_tests.rs` (plus compound short-circuit tests in
   `crates/ow-combat/src/death/tests.rs`) covering every section 6 oracle, structural
   zero-RNG-draw `Refresh` preflight (including `ObjectPropertyAttributeValueResolver` target-property validation before
-  detaching old modifiers and load-free interface context checks) + single RNG draw on commit against post-removal
-  attribute state, branch-selective
+  detaching old modifiers, load-free interface context checks, and load-free/script-free `NotPorted` refusal on
+  scripted context resolvers including `Designer`, `Inventory`, and `SCRIPTED`) + single RNG draw on commit against
+  post-removal attribute state, branch-selective
   expiry staging (blocked `ActionSkill` expiry never rejecting on `Deactivate` teardown) and write-free
   production-only `NotifySkillEvent` deferred-queue preflight on `Pause`/`Resume`/`Refresh`, real synthetic multi-UPK
   UnrealScript `Skill.Activate`/`Skill.Deactivate` entry-point parity via `Vm::wrap_script` with the real `ow-behavior`
@@ -123,8 +124,8 @@ unchanged):
   `PropKind::Class` + `Value::Class` `SkillClass` rejecting object-shaped declarations/values, foreign-owned modifier
   rejection), timed expiry and `ActionSkillArchetype` blocking, `SkillEffectManager` re-entry guards and synthetic
   manager activation/deactivation helpers, post-write `PARTIAL_WRITES_PREFIX` propagation, and `ParityMode::Reference`
-  invariance (`cargo test -p ow-attr -p ow-skills -p ow-combat -p ow-world -p ow-behavior -p ow-cli`: 2,586 passed,
-  0 failed, 22 ignored; `tests/crate_edges_test.py`: 19/19 OK).
+  invariance (`cargo test -p ow-attr -p ow-vm -p ow-combat -p ow-skills -p ow-cli`: 1,751 passed, 0 failed, 16 ignored;
+  `tests/crate_edges_test.py`: 19/19 OK).
 - **Left out of scope (typed `NotRead` / `LayerAbsent`):** opinion-scanned targets (`TARGET_Allies`, `TARGET_Enemies`,
   `TARGET_All`), `TARGET_Pets`, `TargetCriteria != 0` ranked selection, `EffectSourceInstanceDataName` /
   `TargetInstanceDataName` instance-data resolution, and unsupported `BehaviorProviderDefinition` branches (absent
@@ -154,3 +155,15 @@ unchanged):
     set reflected `bForceRefreshModifiersNextTick` before callbacks in `ForceRefresh` (retaining it on early
     exit/expiry), and deferred reading `Expression2` in `CompoundExpressionEvaluator.Evaluate` until after
     short-circuiting.
+- **Sol medium r2 fixes (2026-12-06):**
+  - Added `ow_attr::eval::read_only_load_free` / `no_script_unit` and guarded `Designer`, `Inventory` (Off), `Script`,
+    and `Vm::script_context` so ALL scripted context resolvers refuse write-free, load-free, and script-free with
+    `NotYet::not_ported` across `preflight_init_resident_on` and both chain walks in `gather_and_resolve_contexts`
+    (removing the `SCRIPTED` bypass in `preflight_read_resident_on` so `Refresh` never detaches modifiers before an
+    unreadable scripted target).
+  - Shared the full `AddSkillEffect` layout and `SkillEffectUpdateIterval` / `WorldInfo.TimeSeconds` /
+    `NextContextUpdateTime` / `SkillEffects` dry-run checks with `preflight_skill_effect_definitions` so activation
+    refuses write-free before `RegisterBehaviorConsumer` can strand a behavior consumer.
+  - Deferred reading `bForceRefreshModifiersNextTick` in plain `Skill.Refresh` (`set_force_flag == false`) until after
+    Step 1's `Definition == None` and `SkillState == Deactivated` early exits while keeping `ForceRefresh` enforcing
+    and writing `bForceRefreshModifiersNextTick = true` on early return.

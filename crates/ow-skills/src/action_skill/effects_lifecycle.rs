@@ -845,9 +845,11 @@ fn validate_provider_before_residency(vm: &Vm, bpd_obj: ObjRef, what: &str) -> R
     Ok(())
 }
 
-/// Write-free, load-free preflight of every `Definition.SkillEffectDefinitions` row (init terms, resolved contexts,
-/// and mode-0 modifier add probes when `new_state == Active`). Shared by `preflight_skill_activate_script` (Sol r1
-/// finding 3) and `skill_activate_inner`.
+/// Write-free, load-free, script-free preflight of every `Definition.SkillEffectDefinitions` row (matching the full
+/// `AddSkillEffect` dry-run: `Core.AttributeModifier` / `AppliedSkillEffect` layouts, init terms, resolved contexts,
+/// `SkillEffectUpdateIterval` + `NextContextUpdateTime`, mode-0 modifier add probes when `new_state == Active`, and
+/// `SkillEffects` write dry-run). Shared by `preflight_skill_activate_script` (Sol r1 #3, Sol r2 #3) and
+/// `skill_activate_inner`.
 fn preflight_skill_effect_definitions(
     vm: &mut Vm,
     skill: ObjRef,
@@ -865,10 +867,21 @@ fn preflight_skill_effect_definitions(
     }
     let _ = read_int_attr(vm, skill, "Grade", what)?;
     let effect_instigator = get_effect_instigator(vm, skill)?;
+    if let Some(inst) = effect_instigator {
+        ensure_resident(vm, inst, what)?;
+    }
+    if effect_defs.is_empty() {
+        return Ok((effect_instigator, effect_defs));
+    }
+    let (effects_prop, applied_sid, mut probe_rows) = read_struct_array(vm, skill, "SkillEffects", what)?;
+    let (template, template_indices) = preflight_add_skill_effect_layouts(vm, applied_sid, what)?;
     for ed in &effect_defs {
         let p = parse_effect_data(vm, ed, what)?;
         preflight_effect_value_load_free(vm, &p.effect, effect_instigator, what)?;
         let ctxs = gather_and_resolve_contexts(vm, skill, effect_instigator, &p, what)?;
+        if ctxs.is_some() {
+            let _ = preflight_next_context_update_time(vm, skill, def, what)?;
+        }
         if new_state == SkillState::Active
             && let (Some(attr), Some(resolved)) = (p.effect.attribute, &ctxs)
         {
@@ -876,13 +889,21 @@ fn preflight_skill_effect_definitions(
                 preflight_modifier_attr_op(vm, attr, ctx, ProbeOp::Add, what)?;
             }
         }
-    }
-    if !effect_defs.is_empty() {
-        if let Some((effects_prop, _)) = opt_prop_scalar(vm, skill, "SkillEffects", what)? {
-            let (_, _, rows) = read_struct_array(vm, skill, "SkillEffects", what)?;
-            check_write(vm, skill, effects_prop, &Value::array(rows), what)?;
+        let mut probe_entry = template.clone();
+        if let Some(sv) = probe_entry.struct_mut() {
+            sv.fields[template_indices.effect_data_idx] = ed.clone();
+            sv.fields[template_indices.modifier_idx] = Value::Object(None);
+            sv.fields[template_indices.contexts_idx] = Value::array(
+                ctxs.as_deref()
+                    .unwrap_or(&[])
+                    .iter()
+                    .map(|&o| Value::Object(Some(o)))
+                    .collect(),
+            );
         }
+        probe_rows.push(probe_entry);
     }
+    check_write(vm, skill, effects_prop, &Value::array(probe_rows), what)?;
     Ok((effect_instigator, effect_defs))
 }
 
@@ -1837,7 +1858,7 @@ fn gather_and_resolve_contexts(
                 break;
             };
             let resolver = attrs.context_resolver(&vm.space, r)?;
-            cursor = load_free("UpdateSkillEffectContexts", || {
+            cursor = ow_attr::eval::read_only_load_free("UpdateSkillEffectContexts", || {
                 resolver.resolve(&attrs, r, attr, cursor, &mut EvalCx::new(vm))
             })?;
             if cursor.is_none() {
@@ -1896,10 +1917,10 @@ fn gather_and_resolve_contexts(
 
     let mut contexts = Vec::with_capacity(sources.len());
     for src in sources {
-        // Run directly under `load_free` (with balanced/inventory interface checks honoring `load_free` via
-        // `implements_interface_read_only`) instead of `resolve_context_native`, so write-free preflight refusals
-        // never load cold packages and never receive a spurious `"stopped after partial writes: "` prefix (Sol r1 #5).
-        let resolved = load_free("UpdateSkillEffectContexts", || {
+        // Run directly under `read_only_load_free` (strictly load-free AND script-free; balanced/inventory interface
+        // checks honor `load_free` via `implements_interface_read_only` and scripted resolvers refuse `NotPorted`
+        // without calling `find_method` or running script; Sol r1 #5, Sol r2 #1).
+        let resolved = ow_attr::eval::read_only_load_free("UpdateSkillEffectContexts", || {
             attrs.resolve_context(attr, Some(src), &mut EvalCx::new(vm))
         })?;
         if let Some(ctx) = resolved {
@@ -1909,10 +1930,10 @@ fn gather_and_resolve_contexts(
     Ok(Some(contexts))
 }
 
-/// Pure structural, load-free, zero-RNG-draw preflight of `SkillEffect` initialization terms (`base` and
+/// Pure structural, load-free, script-free, zero-RNG-draw preflight of `SkillEffect` initialization terms (`base` and
 /// `per_grade`): checks finite constants, resident attributes and initialization definitions, resolver target
-/// properties on contexts resolved load-free against `source` (Sol r1 finding 4), and reachable formula /
-/// conditional / variance / range sub-terms without evaluating or drawing RNG.
+/// properties on contexts resolved load-free and script-free against `source` (Sol r1 #4, Sol r2 #1–#2), and
+/// reachable formula / conditional / variance / range sub-terms without evaluating or drawing RNG.
 fn preflight_effect_value_load_free(
     vm: &mut Vm,
     effect: &SkillEffect,
@@ -1927,7 +1948,7 @@ fn preflight_effect_value_load_free(
         return Err(script_error(what, "CalculateModifierValue has a non-finite init constant"));
     }
     let attrs = vm.attrs.clone();
-    load_free("CalculateModifierValue", || -> Result<(), AttrError> {
+    ow_attr::eval::read_only_load_free("CalculateModifierValue", || -> Result<(), AttrError> {
         let mut cx = EvalCx::new(vm);
         attrs.preflight_init_resident_on(&effect.base, source, &mut cx)?;
         attrs.preflight_init_resident_on(&effect.per_grade, source, &mut cx)?;
@@ -1944,7 +1965,7 @@ fn evaluate_effect_value_load_free(
     what: &str,
 ) -> Result<f32, VmError> {
     let attrs = vm.attrs.clone();
-    let (base, per) = load_free("CalculateModifierValue", || -> Result<(f32, f32), AttrError> {
+    let (base, per) = ow_attr::eval::read_only_load_free("CalculateModifierValue", || -> Result<(f32, f32), AttrError> {
         let mut cx = EvalCx::new(vm);
         let b = attrs.evaluate_init(&effect.base, source, None, &mut cx)?;
         let p = attrs.evaluate_init(&effect.per_grade, source, None, &mut cx)?;
@@ -2125,6 +2146,57 @@ pub fn add_skill_effect(
     with_partial_writes(vm, |vm| add_skill_effect_inner(vm, skill, effect_instigator, effect_data))
 }
 
+/// Validates `Core.AttributeModifier` class layout (`Type` and `Value`) and `AppliedSkillEffect` struct layout
+/// before any evaluation, allocation, or behavior consumer registration (shared by `AddSkillEffect` and activation
+/// preflight; Sol r2 finding 3).
+fn preflight_add_skill_effect_layouts(
+    vm: &Vm,
+    applied_sid: StructId,
+    what: &str,
+) -> Result<(Value, ParsedAppliedEffect), VmError> {
+    let mod_class = vm
+        .space
+        .classes
+        .by_path(ow_attr::storage::ATTRIBUTE_MODIFIER_CLASS)
+        .ok_or_else(|| script_error(what, "Core.AttributeModifier class is not declared"))?;
+    if !vm.space.classes.get_layout(mod_class).is_some_and(|l| l.is_defined()) {
+        return Err(script_error(what, "Core.AttributeModifier class has no defined layout"));
+    }
+    if vm.space.prop(mod_class, "Type").is_none() || vm.space.prop(mod_class, "Value").is_none() {
+        return Err(script_error(what, "Core.AttributeModifier is missing Type or Value property"));
+    }
+    let template = vm
+        .space
+        .classes
+        .struct_layout(applied_sid)
+        .ok_or_else(|| script_error(what, "AppliedSkillEffect struct has no layout"))?
+        .zero()
+        .clone();
+    let template_indices = parse_applied_effect(vm, &template, what)?;
+    Ok((template, template_indices))
+}
+
+/// Write-free preflight of `SkillEffectUpdateIterval`, `WorldInfo.TimeSeconds`, and `NextContextUpdateTime`
+/// performed whenever `AddSkillEffect` resolves contexts against a non-None `Definition` (shared with activation
+/// preflight so decode-skipped or invalid update intervals refuse before behavior consumer registration; Sol r2 #3).
+fn preflight_next_context_update_time(
+    vm: &Vm,
+    skill: ObjRef,
+    def: ObjRef,
+    what: &str,
+) -> Result<(PropId, f32), VmError> {
+    ensure_resident(vm, def, what)?;
+    let (_, interval) = read_plain_float_finite(vm, def, "SkillEffectUpdateIterval", what)?;
+    let now = world_time_finite(vm, what)?;
+    let next_time = now + interval;
+    if !next_time.is_finite() {
+        return Err(script_error(what, "NextContextUpdateTime overflowed to non-finite float"));
+    }
+    let (next_prop, _) = read_plain_float_finite(vm, skill, "NextContextUpdateTime", what)?;
+    check_write(vm, skill, next_prop, &Value::Float(next_time), what)?;
+    Ok((next_prop, next_time))
+}
+
 fn add_skill_effect_inner(
     vm: &mut Vm,
     skill: ObjRef,
@@ -2141,49 +2213,17 @@ fn add_skill_effect_inner(
     let (effects_prop, applied_sid, mut rows) = read_struct_array(vm, skill, "SkillEffects", WHAT)?;
     let parsed = parse_effect_data(vm, &effect_data, WHAT)?;
 
-    // Ensure `Core.AttributeModifier` class has a defined layout with scalar `Type` and `Value` properties before
-    // running any evaluation or allocating anything.
-    let mod_class = vm
-        .space
-        .classes
-        .by_path(ow_attr::storage::ATTRIBUTE_MODIFIER_CLASS)
-        .ok_or_else(|| script_error(WHAT, "Core.AttributeModifier class is not declared"))?;
-    if !vm.space.classes.get_layout(mod_class).is_some_and(|l| l.is_defined()) {
-        return Err(script_error(WHAT, "Core.AttributeModifier class has no defined layout"));
-    }
-    if vm.space.prop(mod_class, "Type").is_none() || vm.space.prop(mod_class, "Value").is_none() {
-        return Err(script_error(WHAT, "Core.AttributeModifier is missing Type or Value property"));
-    }
+    // Ensure `Core.AttributeModifier` and `AppliedSkillEffect` layouts are valid before allocating.
+    let (template, template_indices) = preflight_add_skill_effect_layouts(vm, applied_sid, WHAT)?;
 
-    // Validate AppliedSkillEffect layout before allocating.
-    let template = vm
-        .space
-        .classes
-        .struct_layout(applied_sid)
-        .ok_or_else(|| script_error(WHAT, "AppliedSkillEffect struct has no layout"))?
-        .zero()
-        .clone();
-    let template_indices = parse_applied_effect(vm, &template, WHAT)?;
-
-    // Strictly write-free, load-free, zero-RNG-draw preflight of modifier value terms, context gathering,
-    // NextContextUpdateTime, and SkillEffects writability BEFORE drawing RNG or allocating `AttributeModifier`.
+    // Strictly write-free, load-free, script-free, zero-RNG-draw preflight of modifier value terms, context
+    // gathering, NextContextUpdateTime, and SkillEffects writability BEFORE drawing RNG or allocating.
     preflight_effect_value_load_free(vm, &parsed.effect, effect_instigator, WHAT)?;
     let maybe_contexts = gather_and_resolve_contexts(vm, skill, effect_instigator, &parsed, WHAT)?;
 
     let next_update = if maybe_contexts.is_some() {
         match def_opt {
-            Some(def) => {
-                ensure_resident(vm, def, WHAT)?;
-                let (_, interval) = read_plain_float_finite(vm, def, "SkillEffectUpdateIterval", WHAT)?;
-                let now = world_time_finite(vm, WHAT)?;
-                let next_time = now + interval;
-                if !next_time.is_finite() {
-                    return Err(script_error(WHAT, "NextContextUpdateTime overflowed to non-finite float"));
-                }
-                let (next_prop, _) = read_plain_float_finite(vm, skill, "NextContextUpdateTime", WHAT)?;
-                check_write(vm, skill, next_prop, &Value::Float(next_time), WHAT)?;
-                Some((next_prop, next_time))
-            }
+            Some(def) => Some(preflight_next_context_update_time(vm, skill, def, WHAT)?),
             None => None,
         }
     } else {
@@ -2583,10 +2623,16 @@ fn skill_refresh_inner(vm: &mut Vm, skill: ObjRef, set_force_flag: bool) -> Resu
     const WHAT: &str = SKILL_REFRESH;
     ensure_resident(vm, skill, WHAT)?;
 
-    let (force_prop, force_initial) = read_bool(vm, skill, "bForceRefreshModifiersNextTick", WHAT)?;
-    if set_force_flag {
-        check_write(vm, skill, force_prop, &Value::Bool(true), WHAT)?;
-    }
+    // Only `ForceRefresh` (`set_force_flag == true`) reads/writes `bForceRefreshModifiersNextTick` before Step 1's
+    // early exits; plain `Refresh` defers reading it until after `Definition == None` and `Deactivated` early exits
+    // (Sol r1 #7, Sol r2 #4).
+    let force_early_prop = if set_force_flag {
+        let (fp, _) = read_bool(vm, skill, "bForceRefreshModifiersNextTick", WHAT)?;
+        check_write(vm, skill, fp, &Value::Bool(true), WHAT)?;
+        Some(fp)
+    } else {
+        None
+    };
     let mut force_written = false;
 
     // Step 1: Early exits when SkillState == Deactivated or Definition == None.
@@ -2594,14 +2640,14 @@ fn skill_refresh_inner(vm: &mut Vm, skill: ObjRef, set_force_flag: bool) -> Resu
     let current_state = read_skill_state(vm, skill, WHAT)?;
     let (_, def_opt) = read_obj(vm, skill, "Definition", WHAT)?;
     let Some(def) = def_opt else {
-        if set_force_flag {
-            vm.space.write(skill, PropAddr::scalar(force_prop), Value::Bool(true))?;
+        if let Some(fp) = force_early_prop {
+            vm.space.write(skill, PropAddr::scalar(fp), Value::Bool(true))?;
         }
         return Ok(());
     };
     if current_state == SkillState::Deactivated {
-        if set_force_flag {
-            vm.space.write(skill, PropAddr::scalar(force_prop), Value::Bool(true))?;
+        if let Some(fp) = force_early_prop {
+            vm.space.write(skill, PropAddr::scalar(fp), Value::Bool(true))?;
         }
         return Ok(());
     }
@@ -2611,8 +2657,10 @@ fn skill_refresh_inner(vm: &mut Vm, skill: ObjRef, set_force_flag: bool) -> Resu
     // When `ForceRefresh` is about to run a constraint callback, set reflected `bForceRefreshModifiersNextTick = true`
     // first so constraint evaluators observe it as `true` (§2.1; Sol r1 finding 7).
     let now = world_time_finite(vm, WHAT)?;
-    if set_force_flag && has_applicable_constraint(vm, def, current_state, false, WHAT)? {
-        vm.space.write(skill, PropAddr::scalar(force_prop), Value::Bool(true))?;
+    if let Some(fp) = force_early_prop
+        && has_applicable_constraint(vm, def, current_state, false, WHAT)?
+    {
+        vm.space.write(skill, PropAddr::scalar(fp), Value::Bool(true))?;
         force_written = true;
     }
     let mut target_state = calculate_state_based_on_constraints(vm, skill, false)?;
@@ -2702,7 +2750,7 @@ fn skill_refresh_inner(vm: &mut Vm, skill: ObjRef, set_force_flag: bool) -> Resu
         }
     }
 
-    let (_, force_stored) = read_bool(vm, skill, "bForceRefreshModifiersNextTick", WHAT)?;
+    let (force_prop, force_stored) = read_bool(vm, skill, "bForceRefreshModifiersNextTick", WHAT)?;
     let auto_update = read_opt_bool(vm, def, "bAutoUpdateContexts", WHAT)?.is_some_and(|(_, b)| b);
     let (next_prop, next_update_time) = read_plain_float_finite(vm, skill, "NextContextUpdateTime", WHAT)?;
 
@@ -2818,7 +2866,7 @@ fn skill_refresh_inner(vm: &mut Vm, skill: ObjRef, set_force_flag: bool) -> Resu
         }
         next_t
     };
-    let _ = (force_initial, force_written);
+    let _ = force_written;
 
     // Commit Step 4: State transition dispatch when target_state != current_state.
     let before_dispatch = read_skill_state(vm, skill, WHAT)?;
