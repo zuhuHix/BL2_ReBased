@@ -829,7 +829,7 @@ fn sol_r3_high2_load_free_refuses_cold_cache_loads_and_writes_and_array_growth_b
         })
         .unwrap_err();
         let n = not_yet(&err).expect("load-free refusal on unloaded upgrade");
-        assert_eq!(n.missing, Missing::NotRead, "expected NotRead, got {n:?}");
+        assert_eq!(n.missing, Missing::NotPorted, "expected NotPorted, got {n:?}");
         assert_eq!(
             fx.w.defs.as_ref().unwrap().load_transitions(),
             loads_before,
