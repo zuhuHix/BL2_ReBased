@@ -212,17 +212,13 @@ impl Counters {
             code_loads: vm.class_code_loads(),
         }
     }
-
-    /// #518's three, without the code loads.
-    fn three(self) -> (u64, u64, u64) {
-        (self.writes, self.draws, self.loads)
-    }
 }
 
-/// A `NotYet` returned after one of #518's three counters moved since `before` is marked "stopped after partial
-/// writes", its kind and record kept; any other error, and a `NotYet` with no write since, is returned as it is.
+/// A `NotYet` returned after any of #518's counters (writes, draws, loads, or class-code loads) moved since `before`
+/// is marked "stopped after partial writes", its kind and record kept; any other error, and a `NotYet` with no write
+/// since, is returned as it is.
 pub fn after_writes(vm: &Vm, before: Counters, e: VmError) -> VmError {
-    if Counters::read(vm).three() != before.three() { crate::pools::after_partial_writes(e) } else { e }
+    if Counters::read(vm) != before { crate::pools::after_partial_writes(e) } else { e }
 }
 
 fn script(message: String) -> VmError {
@@ -368,11 +364,29 @@ fn is_a(vm: &Vm, class: ClassId, path: &str) -> bool {
     vm.space.classes.by_path(path).is_some_and(|p| vm.space.classes.is_child_of(class, p))
 }
 
+/// Refuses write-free with `NotRead` if `prop` was skipped during package decode on `o` or any archetype/CDO ancestor.
+fn check_not_skipped(vm: &Vm, o: ObjRef, prop: ow_object::ids::PropId, name: &str) -> Result<(), VmError> {
+    let mut cur = Some(o);
+    for _ in 0..64 {
+        let Some(h) = cur else {
+            break;
+        };
+        if vm.defs.is_skipped_or_inherited(&vm.space, h, prop) {
+            return Err(NotYet::not_read(format!("{UNIT}: {name} was skipped during decode"), RECORD_GAPS).into());
+        }
+        cur = vm.space.heap.get(h).ok().and_then(|obj| obj.archetype);
+    }
+    Ok(())
+}
+
 /// Property `name` of `o` as it stands, without loading anything.
 fn read_prop(vm: &Vm, o: ObjRef, name: &str) -> Result<Option<Value>, VmError> {
     let class = vm.space.heap.get(o)?.class;
     match vm.space.prop(class, name) {
-        Some(p) => Ok(Some(vm.space.read(o, PropAddr::scalar(p))?.clone())),
+        Some(p) => {
+            check_not_skipped(vm, o, p, name)?;
+            Ok(Some(vm.space.read(o, PropAddr::scalar(p))?.clone()))
+        }
         None => Ok(None),
     }
 }
@@ -744,7 +758,10 @@ fn require_resident(vm: &Vm, o: ObjRef) -> Result<(), VmError> {
 fn plan_reattach(vm: &Vm, owner: ObjRef, owner_class: ClassId) -> Result<ReattachPlan, VmError> {
     match ow_vm::states::find_loaded_event(vm, owner, "ReattachWeapons")? {
         Some(None) => Ok(ReattachPlan::NoOp),
-        Some(Some(f)) if vm.function(f).is_some_and(|d| d.path.as_str().eq_ignore_ascii_case(REATTACH_WEAPONS)) => {
+        Some(Some(f))
+            if !vm.is_bound_unaudited(f)
+                && vm.function(f).is_some_and(|d| d.path.as_str().eq_ignore_ascii_case(REATTACH_WEAPONS)) =>
+        {
             let mut instigators = Vec::new();
             for hand in ["Weapon", "OffHandWeapon"] {
                 let Some(val) = read_prop(vm, owner, hand)? else {
@@ -753,11 +770,11 @@ fn plan_reattach(vm: &Vm, owner: ObjRef, owner_class: ClassId) -> Result<Reattac
                 let Some(w) = object_of(&val) else {
                     continue;
                 };
-                require_resident(vm, w)?;
                 let w_class = vm.space.heap.get(w)?.class;
                 if !is_a(vm, w_class, WILLOW_WEAPON) {
                     continue;
                 }
+                require_resident(vm, w)?;
                 if object_prop(vm, w, "ThirdPersonMesh")?.is_some() {
                     return Err(NotYet::not_ported(HELD_WEAPON, RECORD_GAPS).into());
                 }
@@ -1196,11 +1213,11 @@ fn plan_rebuild(
 /// exact no-op when not `WillowGame.BodyHitRegionDefinition`, `BehaviorProviderDefinition == None`, or
 /// `BehaviorSequences` is empty; `NotPorted` when active provider registration is required.
 fn plan_hit_region(vm: &Vm, hr: ObjRef) -> Result<(), VmError> {
-    require_resident(vm, hr)?;
     let hr_class = vm.space.heap.get(hr)?.class;
     if !is_a(vm, hr_class, BODY_HIT_REGION) {
         return Ok(());
     }
+    require_resident(vm, hr)?;
     let Some(bpd) = read_prop(vm, hr, "BehaviorProviderDefinition")?.and_then(|v| object_of(&v)) else {
         return Ok(());
     };

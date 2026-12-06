@@ -4,6 +4,8 @@ AI-assisted (Antigravity). Clean-room implementation of every remaining unread n
 
 ### What changed
 
+- **Decode-skip, ancestry-order, and partial-write hardening:**
+  - Wired `DefStore::is_skipped_or_inherited` (+ 64-hop runtime `archetype`) into `read_prop` so decoded property skips refuse write-free with typed `NotRead`; checked ancestry before residency in `plan_reattach` and `plan_hit_region`, checked `!vm.is_bound_unaudited(f)` before inlining `ReattachWeapons`, and included `class_code_loads` in `after_writes`.
 - **`ReattachWeapons` and `MESH_NOT_SKELETAL`:**
   - `ParentAttachmentIdentifier == 'Mesh'` on a non-skeletal component writes `Pawn.Mesh = None`, skips skeletal writes, clears `CollisionComponent = None` when `BodyClass.bUseMeshForCollision` is true, and still runs `ReattachWeapons`.
   - Missing `ReattachWeapons` (`Some(None)`) is an exact no-op; canonical `WillowPawn.ReattachWeapons` skips non-`WillowWeapon` objects, sets `Instigator = owner` when `ThirdPersonMesh == None` and `Instigator == None`, and refuses `ThirdPersonMesh != None` with `NotYet::NotPorted` (`HELD_WEAPON`) write-free; script overrides and cold-state receivers dispatch `ReattachWeapons` through `actors::send_event` in the write phase.

@@ -3676,3 +3676,65 @@ fn body_composition_audit_bit_off_release_preflight_and_actor_sockets() {
         assert_eq!(Counters::read(&e.vm), before, "NaN socket delta must fail write-free");
     }
 }
+
+/// Skip-guard & ancestry-order hardening (#907):
+/// 1. Direct, cooked-archetype-inherited, and runtime-archetype-inherited decode skips on
+///    `BodyHitRegionDefinition.BehaviorProviderDefinition` refuse write-free with `Missing::NotRead`.
+/// 2. Unloaded non-`BodyHitRegionDefinition` hit region skips cleanly without refusing residency (ancestry first).
+#[test]
+fn decode_skipped_properties_and_hit_region_ancestry_order_hardened() {
+    use ow_defs::identity::IdentityPolicy;
+    use ow_package::testkit::script::ScriptToy;
+    use ow_package::testkit::{Export, ints};
+
+    // 1. Ancestry before residency in `plan_hit_region`: unloaded non-BodyHitRegionDefinition is an exact no-op.
+    {
+        let mut e = env();
+        let non_hr = make(&mut e.vm, e.cylinder, "UnloadedNonHitRegion");
+        e.vm.space.heap.get_mut(non_hr).unwrap().slots.clear();
+        let cyl = make(&mut e.vm, e.cylinder, "Cyl");
+        let a = attachment(&mut e, A { template: Some(cyl), hit_region: Some(non_hr), ..A::default() });
+        let p = pawn_with(&mut e, vec![a]);
+        run(&mut e, p).expect("non-BodyHitRegionDefinition skips before residency check");
+    }
+
+    // 2. Direct, cooked-archetype-inherited, and runtime-archetype-inherited decode skips on `BehaviorProviderDefinition`.
+    let mut t = ScriptToy::with_imports(&["Class", "ObjectProperty"]);
+    let object = t.class("Object", 0);
+    let hr = t.class("BodyHitRegionDefinition", object);
+    t.prop("Object", hr, "BehaviorProviderDefinition", 0, object);
+
+    let mut bad_hr = ints(&[0]);
+    bad_hr.extend_from_slice(&t.p.str_tag("BehaviorProviderDefinition", "bad-type"));
+    bad_hr.extend_from_slice(&t.none);
+    let skipped_hr = t.p.add_export(hr, "SkippedHR", bad_hr);
+    let mut inh_pl = ints(&[0]);
+    inh_pl.extend_from_slice(&t.none);
+    let mut inh_exp = Export::new(hr, "InheritedSkippedHR", inh_pl);
+    inh_exp.archetype = skipped_hr;
+    t.p.add_export_with(inh_exp);
+
+    let bytes = t.build();
+    let dir = std::env::temp_dir().join(format!("ow-world-bc-skip-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let defs = DefStore::from_synthetic(&dir, &[("WillowGame.upk", &bytes)], IdentityPolicy::FirstInScanOrder, ParityMode::Off).unwrap();
+    let mut vm = Vm::new(ObjectSpace::new(), defs, Rc::new(AttributeSystem::new_empty()), ParityMode::Off);
+    let hr_cls = vm.find_class("WillowGame.BodyHitRegionDefinition").unwrap();
+    let hr_d = vm.defs.find(&mut vm.space, &ObjectPath::parse("WillowGame.SkippedHR").unwrap()).unwrap().unwrap();
+    let hr_i = vm.defs.find(&mut vm.space, &ObjectPath::parse("WillowGame.InheritedSkippedHR").unwrap()).unwrap().unwrap();
+    let hr_rt = vm.instantiate(hr_cls, "RuntimeSkippedHR").unwrap();
+    vm.space.heap.get_mut(hr_rt).unwrap().archetype = Some(hr_d);
+
+    for h in [hr_d, hr_i, hr_rt] {
+        let before = Counters::read(&vm);
+        match plan_hit_region(&vm, h).unwrap_err() {
+            VmError::NotYet(ny) => {
+                assert_eq!(ny.missing, Missing::NotRead);
+                assert!(ny.what.contains("BehaviorProviderDefinition"), "{ny:?}");
+            }
+            other => panic!("expected NotRead on skipped BehaviorProviderDefinition, got {other:?}"),
+        }
+        assert_eq!(Counters::read(&vm), before);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
