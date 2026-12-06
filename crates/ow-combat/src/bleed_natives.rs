@@ -1530,7 +1530,7 @@ fn plan_far_move(
                         };
                         let world_placement = b_collide_world || (b_collide_placing && !is_client);
                         let candidate_loc = if world_placement {
-                            match ow_world::placement::spot_search(vm, actor, &dest_val)? {
+                            match ow_world::placement::spot_search_live(vm, actor, &dest_val)? {
                                 None => return Ok(false),
                                 Some(adjusted) => adjusted,
                             }

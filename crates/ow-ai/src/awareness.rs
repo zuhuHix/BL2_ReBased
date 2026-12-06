@@ -80,6 +80,13 @@ pub trait Senses {
     /// How many AIs have `actor` as their current target (`WillowPawn.NumAICurrentlyTargeting`); 1 when the actor has
     /// no readable counter (NATIVE_AI_MELEE.md, `WillowTI_PrioritizeIdle`).
     fn targeted_by(&mut self, actor: ObjRef) -> Result<i32, VmError>;
+    /// `Some(NumAICurrentlyTargeting)` when `actor` is a `WillowPawn` or `WillowInteractiveObject`, or `None` when it
+    /// is neither (which makes `WillowTI_PrioritizeIdle` yield `1.0` directly without dividing by
+    /// `MaxAICurrentlyTargeting`; `NATIVE_MISSION_VENDORS_AND_ATTR_RESOLVER_GAPS.md` section 6.2, UNVERIFIED in game).
+    /// The default delegates to [`Senses::targeted_by`] for backward compatibility with synthetic [`Senses`] fixtures.
+    fn targeted_by_if_countable(&mut self, actor: ObjRef) -> Result<Option<i32>, VmError> {
+        self.targeted_by(actor).map(Some)
+    }
     /// `ValidTarget` step 2 (G26): the actor the test is about. A controller whose pawn is set is replaced by that
     /// pawn, and so is an actor whose controller has a pawn; anything else, a controller without a pawn included, is
     /// tested as itself (NATIVE_AI_AWARENESS.md, "ValidTarget", step 2).

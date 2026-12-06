@@ -21,7 +21,7 @@ use ow_package::testkit::script::{FunctionSpec, Param, ScriptToy};
 use ow_vm::api::{StubPolicy, Vm};
 use ow_vm::error::VmError;
 use ow_world::placement::{Mode, SpawnCollision, Sweep, Test, install_collision};
-use ow_world::trace_filter::{HASH_ADMISSION, OWNER_CHAIN_LINK, PRIMITIVE_LINE_TEST, SOURCE_VOLUME_TEST};
+use ow_world::trace_filter::{HASH_ADMISSION, OWNER_CHAIN_LINK, PRIMITIVE_LINE_TEST};
 use ow_world::touch_trace::{AdmissionStandIn, LEVEL_PART, RECORD_GAPS, TOUCH_TRACE};
 
 use super::*;
@@ -301,6 +301,12 @@ fn not_read(r: Result<Value, VmError>) -> String {
     n.what.into_owned()
 }
 
+fn not_ported(r: Result<Value, VmError>) -> String {
+    let n = not_yet(r);
+    assert_eq!(n.missing, Missing::NotPorted, "{n}");
+    n.what.into_owned()
+}
+
 fn script(r: Result<Value, VmError>) -> String {
     match r {
         Err(VmError::Script { message, .. }) => message,
@@ -423,7 +429,7 @@ fn the_pickup_s_base_alone_is_tested() {
     let (base, _) = x.blocker("WillowGame.ToyGameActor");
     let p = x.pickup;
     x.set(p, "Base", Value::Object(Some(base)));
-    assert!(not_read(x.call()).contains("the trace filter of WillowGame.ToyGameActor"));
+    assert!(not_ported(x.call()).contains("the trace filter of WillowGame.ToyGameActor"));
 }
 
 /// Test 9: a non-world-geometry `Actor`'s primitive and a `Volume` without `bWorldGeometry` are not tested (bits 16
@@ -437,21 +443,21 @@ fn other_actors_and_plain_volumes_are_not_tested() {
 }
 
 /// Test 10: a world-geometry `Actor`'s primitive and a mover's reach the hash admission first; a `bPawnsOnly` volume
-/// is the source actor's volume test.
+/// with a non-pawn pickup source is rejected (`Volume.ShouldTrace`, NATIVE_PLACEMENT_AND_ENCROACHMENT_GAPS.md §3.2).
 #[test]
 fn world_geometry_and_movers_reach_the_hash_admission() {
     let mut x = fx(Some(Sweep::Clear));
     let (a, _) = x.blocker("Engine.Actor");
     x.set(a, "bWorldGeometry", Value::Bool(true));
-    assert!(not_read(x.call()).contains(HASH_ADMISSION));
+    assert!(not_ported(x.call()).contains(HASH_ADMISSION));
     let mut x = fx(Some(Sweep::Clear));
     x.blocker("Engine.InterpActor");
-    let what = not_read(x.call());
+    let what = not_ported(x.call());
     assert!(what.starts_with(TOUCH_TRACE) && what.contains(HASH_ADMISSION), "{what}");
     let mut x = fx(Some(Sweep::Clear));
     let (v, _) = x.blocker("Engine.Volume");
     x.set(v, "bPawnsOnly", Value::Bool(true));
-    assert!(not_read(x.call()).contains(SOURCE_VOLUME_TEST));
+    assert_eq!(x.call().unwrap(), Value::Bool(true));
 }
 
 /// Test 10a: with the hash stand-in installed (admission established), the same world-geometry primitive names its
@@ -462,11 +468,11 @@ fn with_admission_established_the_primitives_line_test_is_named() {
     x.vm.add_service(AdmissionStandIn).unwrap();
     let (a, _) = x.blocker("Engine.Actor");
     x.set(a, "bWorldGeometry", Value::Bool(true));
-    let what = not_read(x.call());
+    let what = not_ported(x.call());
     assert!(what.contains(PRIMITIVE_LINE_TEST) && !what.contains(HASH_ADMISSION), "{what}");
 }
 
-/// Test 10b: an `Owner` the store has not loaded, needed to decide a candidate, is `NotRead` and stays unloaded; an
+/// Test 10b: an `Owner` the store has not loaded, needed to decide a candidate, is `NotPorted` and stays unloaded; an
 /// `Owner` cycle ends the walk, with no candidate (true) and with one outside the chain (its own refusal).
 #[test]
 fn the_owner_chain_is_read_load_free_and_bounded() {
@@ -475,7 +481,7 @@ fn the_owner_chain_is_read_load_free_and_bounded() {
     let p = x.pickup;
     x.set(p, "Owner", Value::Object(Some(lazy)));
     x.blocker("WillowGame.ToyGameActor");
-    assert!(not_read(x.call()).contains(OWNER_CHAIN_LINK));
+    assert!(not_ported(x.call()).contains(OWNER_CHAIN_LINK));
     assert!(x.vm.defs.is_unloaded(&x.vm.space, lazy), "the link is still unloaded");
     // With no candidate the chain is never needed.
     let mut x = fx(Some(Sweep::Clear));
@@ -491,16 +497,16 @@ fn the_owner_chain_is_read_load_free_and_bounded() {
     x.set(a, "Owner", Value::Object(Some(p)));
     assert_eq!(x.call().unwrap(), Value::Bool(true));
     x.blocker("WillowGame.ToyGameActor");
-    assert!(not_read(x.call()).contains("the trace filter of WillowGame.ToyGameActor"), "the walk ended, then the row");
+    assert!(not_ported(x.call()).contains("the trace filter of WillowGame.ToyGameActor"), "the walk ended, then the row");
 }
 
-/// Test 11: a primitive of an invented game class with no row is `NotRead`, "the trace filter of <class>".
+/// Test 11: a primitive of an invented game class with no row is `NotPorted`, "the trace filter of <class>".
 #[test]
 fn a_game_class_with_no_row_is_not_read() {
     let mut x = fx(Some(Sweep::Clear));
     x.blocker("WillowGame.ToyGameActor");
     let n = not_yet(x.call());
-    assert_eq!(n.missing, Missing::NotRead);
+    assert_eq!(n.missing, Missing::NotPorted);
     assert!(n.what.contains("the trace filter of WillowGame.ToyGameActor"), "{n}");
     assert_eq!(n.record, "NATIVE_SPAWN_PLACEMENT.md");
 }
@@ -606,7 +612,7 @@ fn a_pickup_subclass_still_refuses_as_unread() {
     let mut x = fx(Some(Sweep::Clear));
     x.blocker("WillowGame.ToyPickupSubclass");
     let n = not_yet(x.call());
-    assert_eq!(n.missing, Missing::NotRead);
+    assert_eq!(n.missing, Missing::NotPorted);
     assert!(n.what.contains("the trace filter of WillowGame.ToyPickupSubclass"), "{n}");
 }
 
@@ -628,12 +634,12 @@ fn a_second_pickup_with_world_geometry_is_tested() {
     let mut x = fx(Some(Sweep::Clear));
     let (a, _) = x.blocker("WillowGame.WillowPickup");
     x.set(a, "bWorldGeometry", Value::Bool(true));
-    assert!(not_read(x.call()).contains(HASH_ADMISSION));
+    assert!(not_ported(x.call()).contains(HASH_ADMISSION));
     let mut x = fx(Some(Sweep::Clear));
     x.vm.add_service(AdmissionStandIn).unwrap();
     let (a, _) = x.blocker("WillowGame.WillowPickup");
     x.set(a, "bWorldGeometry", Value::Bool(true));
-    let what = not_read(x.call());
+    let what = not_ported(x.call());
     assert!(what.contains(PRIMITIVE_LINE_TEST) && !what.contains(HASH_ADMISSION), "{what}");
 }
 

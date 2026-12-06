@@ -43,7 +43,6 @@ use crate::eval::{
 };
 use crate::registry::AttributeSystem;
 
-pub(crate) const RECORD: &str = "NATIVE_ATTR_RESOLVERS.md (AmmoDropWeightAttributeValueResolver)";
 const CPP: &str = "src/progression.cpp (ammoDropWeight)";
 
 pub(crate) struct AmmoDropWeight;
@@ -203,13 +202,15 @@ impl ValueResolver for AmmoDropWeight {
         _context: ObjRef,
         cx: &mut EvalCx<'_>,
     ) -> Result<Option<Storage>, AttrError> {
-        Err(match parity(cx) {
-            ParityMode::Reference => NotYet::not_ported(
+        if parity(cx) == ParityMode::Reference {
+            return Err(NotYet::not_ported(
                 "AmmoDropWeightAttributeValueResolver add, remove or set-base: the C++ has no write for this class",
                 CPP,
-            ),
-            _ => NotYet::not_read("AmmoDropWeightAttributeValueResolver add, remove or set-base", RECORD),
+            )
+            .into());
         }
-        .into())
+        // All three write operations point to the shared constant-false stub
+        // (NATIVE_MISSION_VENDORS_AND_ATTR_RESOLVER_GAPS.md §5.2, UNVERIFIED in game).
+        Ok(None)
     }
 }

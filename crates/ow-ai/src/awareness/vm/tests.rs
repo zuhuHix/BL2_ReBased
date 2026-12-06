@@ -1068,3 +1068,125 @@ fn off_mind_attacked_by_preflights_last_writes_before_publishing_cache() {
     assert_eq!(cached_after.last_attacker, cached_before.last_attacker);
     assert_eq!(cached_after.records.len(), cached_before.records.len());
 }
+
+/// Pre-Sol audit (#989): `targeted_by_if_countable` refuses direct and archetype-inherited skipped
+/// `NumAICurrentlyTargeting` write-free with `NotYet { NotRead }` in `ParityMode::Off`, while leaving
+/// `ParityMode::Reference` untouched.
+#[test]
+fn targeted_by_if_countable_refuses_direct_and_inherited_skipped_count_in_off() {
+    use ow_package::testkit::reflect::Declarations;
+    use ow_package::testkit::{Export, PackageBuilder, ints};
+
+    let core_bytes = {
+        let mut d = Declarations::new(&["Int"]);
+        let obj = d.cls("Object", 0);
+        d.default_object(obj, "Object");
+        d.build()
+    };
+    let wg_bytes = {
+        let mut d = Declarations::new(&["Int", "Byte"]);
+        let core_imp = d.p.add_import("Core", "Package", 0, "Core");
+        let obj = d.p.add_import("Core", "Class", core_imp, "Object");
+        let pawn = d.cls("WillowPawn", obj);
+        d.prop("Int", pawn, "NumAICurrentlyTargeting", 0);
+        d.default_object(pawn, "WillowPawn");
+        d.build()
+    };
+    let defs_bytes = {
+        let mut p = PackageBuilder::new_empty();
+        p.names(["None", "NumAICurrentlyTargeting", "FloatProperty"]);
+        let wg = p.add_import("Core", "Package", 0, "WillowGame");
+        let pawn_cls = p.add_import("Core", "Class", wg, "WillowPawn");
+        let mut direct_body = vec![0u8; 4];
+        direct_body.extend(p.tag("NumAICurrentlyTargeting", "FloatProperty", &ints(&[0])));
+        direct_body.extend(p.none());
+        let direct_idx = p.add_export_with(Export::new(pawn_cls, "DirectSkipPawn", direct_body));
+        let mut child_body = vec![0u8; 4];
+        child_body.extend(p.none());
+        let mut child = Export::new(pawn_cls, "InheritedSkipPawn", child_body);
+        child.archetype = direct_idx;
+        p.add_export_with(child);
+        p.build()
+    };
+    let _ = ints(&[]);
+
+    for (label, path) in [
+        ("direct", "SkipPawn.DirectSkipPawn"),
+        ("inherited", "SkipPawn.InheritedSkipPawn"),
+    ] {
+        let dir = std::env::temp_dir().join(format!(
+            "ow-ai-skip-{}-{label}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let files: [(&str, &[u8]); 3] = [
+            ("Core.upk", &core_bytes),
+            ("WillowGame.upk", &wg_bytes),
+            ("SkipPawn.upk", &defs_bytes),
+        ];
+        let store = DefStore::from_synthetic(&dir, &files, IdentityPolicy::FirstInScanOrder, ParityMode::Off).unwrap();
+        let mut vm = Vm::new(
+            ObjectSpace::new(),
+            store,
+            Rc::new(AttributeSystem::new_empty()),
+            ParityMode::Off,
+        );
+        let h = vm.defs.find(&mut vm.space, &ObjectPath::parse(path).unwrap()).unwrap().unwrap();
+        let pawn = vm.defs.load(&mut vm.space, h).unwrap();
+        let pawn_cls = vm.space.heap.get(pawn).unwrap().class;
+        let prop = vm.space.prop(pawn_cls, "NumAICurrentlyTargeting").unwrap();
+        assert!(vm.defs.is_skipped_or_inherited(&vm.space, pawn, prop), "{label}");
+        if label == "inherited" {
+            assert!(!vm.defs.is_skipped(&vm.space, pawn, prop));
+        }
+        let mut host = ToyHost {
+            exposure: DetMap::default(),
+            registry: Vec::new(),
+        };
+        let writes = vm.space.heap.committed_writes();
+        let loads = vm.defs.load_transitions();
+        let err = {
+            let mut senses = VmSenses { vm: &mut vm, host: &mut host };
+            senses.targeted_by_if_countable(pawn).unwrap_err()
+        };
+        assert!(
+            matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead),
+            "{label}: expected NotRead, got {err:?}"
+        );
+        assert_eq!((vm.space.heap.committed_writes(), vm.defs.load_transitions()), (writes, loads));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Reference mode stays untouched (no Off skip refusal).
+    let dir = std::env::temp_dir().join(format!(
+        "ow-ai-skip-ref-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let files: [(&str, &[u8]); 3] = [
+        ("Core.upk", &core_bytes),
+        ("WillowGame.upk", &wg_bytes),
+        ("SkipPawn.upk", &defs_bytes),
+    ];
+    let store = DefStore::from_synthetic(&dir, &files, IdentityPolicy::FirstInScanOrder, ParityMode::Reference).unwrap();
+    let mut vm = Vm::new(
+        ObjectSpace::new(),
+        store,
+        Rc::new(AttributeSystem::new_empty()),
+        ParityMode::Reference,
+    );
+    let h = vm.defs.find(&mut vm.space, &ObjectPath::parse("SkipPawn.DirectSkipPawn").unwrap()).unwrap().unwrap();
+    let pawn = vm.defs.load(&mut vm.space, h).unwrap();
+    let mut host = ToyHost {
+        exposure: DetMap::default(),
+        registry: Vec::new(),
+    };
+    let count = {
+        let mut senses = VmSenses { vm: &mut vm, host: &mut host };
+        senses.targeted_by_if_countable(pawn).unwrap()
+    };
+    assert_eq!(count, Some(0));
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -60,6 +60,8 @@
 //! BSP hit). A BSP hit together with an actor hit is Unsupported (the comparator between them was not read). Among the
 //! actors every hit at the minimum fraction is kept, and a tie whose locations or normals differ is Unsupported.
 
+use ow_core::NotYet;
+use ow_defs::DefStore;
 use ow_object::heap::ObjectSpace;
 use ow_object::ids::{ClassId, ObjRef};
 use ow_vm::error::VmError;
@@ -86,8 +88,10 @@ pub const WORLD_GEOMETRY: u32 = 128;
 pub const STOP_AT_FIRST: u32 = 512;
 /// Bit 1024: one result, added by the sweep routine.
 pub const ONE_RESULT: u32 = 1024;
-/// Bit 8192: terrain (the sweep routine's entry mask only).
+/// Bit 8192: terrain (`Terrain.ShouldTrace` tests only this bit; NATIVE_PLACEMENT_AND_ENCROACHMENT_GAPS.md §3).
 pub const TERRAIN: u32 = 8192;
+/// Bit 32768: physics volumes (`PhysicsVolume.ShouldTrace` accepts immediately when set).
+pub const PHYSICS_VOLUMES: u32 = 32768;
 /// Bit 131072: complex (per-polygon) collision.
 pub const COMPLEX: u32 = 131072;
 /// Bit 134217728: read by one game-class filter override only (NATIVE_TOUCH_PICKUP_TRACE.md section 3).
@@ -208,12 +212,20 @@ impl Query {
     }
 }
 
-/// The owner actor's filter, by class (note section 7, step 3).
+/// The owner actor's filter, by class (note section 7, step 3; extended by NATIVE_PLACEMENT_AND_ENCROACHMENT_GAPS.md
+/// section 3, UNVERIFIED in the running game).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Row {
-    /// `Actor`, `StaticMeshActor`, `Brush` and `Terrain`.
+    /// `Actor`, `StaticMeshActor`, `Brush`, controllers, pickups.
     Actor,
+    /// `Engine.Volume` (checks `bPawnsOnly`, world-geometry shortcut, and `bBlockProjectiles`).
     Volume,
+    /// `Engine.BlockingVolume` (checks `bPawnsOnly` and volume/world-geometry rules).
+    BlockingVolume,
+    /// `Engine.PhysicsVolume` (checks `bPawnsOnly`, accepts when `PHYSICS_VOLUMES` bit is set, else `BlockingVolume`).
+    PhysicsVolume,
+    /// `Engine.Terrain` and `Engine.LandscapeProxy` (`Terrain.ShouldTrace`: returns `flags & TERRAIN != 0`).
+    Terrain,
     /// `InterpActor` and `KActor`.
     Mover,
     Pawn,
@@ -221,12 +233,15 @@ pub enum Row {
 
 /// The classes whose filter was read. Only these have a row. The four controller classes run `Actor`'s body
 /// (NATIVE_SPAWN_TRACE_FILTER.md section 1).
-const ROWS: [(&str, Row); 14] = [
+const ROWS: [(&str, Row); 17] = [
     ("Engine.Actor", Row::Actor),
     ("Engine.StaticMeshActor", Row::Actor),
     ("Engine.Brush", Row::Actor),
-    ("Engine.Terrain", Row::Actor),
+    ("Engine.Terrain", Row::Terrain),
+    ("Engine.LandscapeProxy", Row::Terrain),
     ("Engine.Volume", Row::Volume),
+    ("Engine.BlockingVolume", Row::BlockingVolume),
+    ("Engine.PhysicsVolume", Row::PhysicsVolume),
     ("Engine.InterpActor", Row::Mover),
     ("Engine.KActor", Row::Mover),
     ("Engine.Pawn", Row::Pawn),
@@ -242,9 +257,29 @@ const ROWS: [(&str, Row); 14] = [
 ];
 
 /// The row of `class` when its filter was read; `None` for any other class (a subclass of a read class included,
-/// since it may override the filter).
+/// since it may override the filter, except `Terrain` / `LandscapeProxy` which share `Terrain.ShouldTrace`).
 pub fn row_of(space: &ObjectSpace, class: ClassId) -> Option<Row> {
-    ROWS.into_iter().find(|(path, _)| space.classes.by_path(path) == Some(class)).map(|(_, row)| row)
+    if let Some((_, row)) = ROWS.into_iter().find(|(path, _)| space.classes.by_path(path) == Some(class)) {
+        return Some(row);
+    }
+    for terrain_path in ["Engine.Terrain", "Engine.LandscapeProxy"] {
+        if space.classes.by_path(terrain_path).is_some_and(|t| space.classes.is_child_of(class, t)) {
+            return Some(Row::Terrain);
+        }
+    }
+    None
+}
+
+/// Whether `o` is a `Pawn` (`Engine.Pawn` or a subclass) for volume `bPawnsOnly` checks.
+fn is_pawn(space: &ObjectSpace, o: ObjRef) -> Result<bool, VmError> {
+    let class = space.heap.get(o)?.class;
+    Ok(space.classes.by_path("Engine.Pawn").is_some_and(|p| space.classes.is_child_of(class, p)))
+}
+
+/// Whether `o` is a `Projectile` (`Engine.Projectile` or a subclass) for `Volume.ShouldTrace`'s `bBlockProjectiles`.
+fn is_projectile(space: &ObjectSpace, o: ObjRef) -> Result<bool, VmError> {
+    let class = space.heap.get(o)?.class;
+    Ok(space.classes.by_path("Engine.Projectile").is_some_and(|p| space.classes.is_child_of(class, p)))
 }
 
 /// The owner's flags a row reads. A flag a row does not read is not read from the object.
@@ -270,17 +305,55 @@ fn narrowed(o: &Owner, primitive_blocks_actors: bool, flags: u32) -> bool {
 
 /// Whether an owner of `row` with flags `o` is tested by a query passing `flags` with no source actor.
 pub fn owner_tested(row: Row, o: &Owner, primitive_blocks_actors: bool, flags: u32) -> bool {
+    owner_tested_with_source(row, o, primitive_blocks_actors, flags, false, false, true)
+}
+
+/// [`owner_tested`] with source-actor classification for `Volume` / `BlockingVolume` / `PhysicsVolume`
+/// (`NATIVE_PLACEMENT_AND_ENCROACHMENT_GAPS.md` section 3, **UNVERIFIED**).
+pub fn owner_tested_with_source(
+    row: Row,
+    o: &Owner,
+    primitive_blocks_actors: bool,
+    flags: u32,
+    source_is_pawn: bool,
+    source_is_projectile: bool,
+    block_projectiles: bool,
+) -> bool {
     match row {
         Row::Actor => {
             (o.world_geometry && flags & WORLD_GEOMETRY != 0)
                 || (flags & OTHER_ACTORS != 0 && narrowed(o, primitive_blocks_actors, flags))
         }
         Row::Volume => {
-            // A `bPawnsOnly` volume needs a test on the source actor; with none it is rejected.
-            !o.pawns_only
-                && ((o.world_geometry && flags & WORLD_GEOMETRY != 0)
-                    || (flags & VOLUMES != 0 && narrowed(o, primitive_blocks_actors, flags)))
+            if o.pawns_only && !source_is_pawn {
+                return false;
+            }
+            if o.world_geometry && flags & WORLD_GEOMETRY != 0 {
+                return true;
+            }
+            if source_is_projectile && !block_projectiles {
+                return false;
+            }
+            flags & VOLUMES != 0 && narrowed(o, primitive_blocks_actors, flags)
         }
+        Row::BlockingVolume => {
+            if o.pawns_only && !source_is_pawn {
+                return false;
+            }
+            (o.world_geometry && flags & WORLD_GEOMETRY != 0)
+                || (flags & VOLUMES != 0 && narrowed(o, primitive_blocks_actors, flags))
+        }
+        Row::PhysicsVolume => {
+            if o.pawns_only && !source_is_pawn {
+                return false;
+            }
+            if flags & PHYSICS_VOLUMES != 0 {
+                return true;
+            }
+            (o.world_geometry && flags & WORLD_GEOMETRY != 0)
+                || (flags & VOLUMES != 0 && narrowed(o, primitive_blocks_actors, flags))
+        }
+        Row::Terrain => flags & TERRAIN != 0,
         Row::Mover => flags & MOVERS != 0 && narrowed(o, primitive_blocks_actors, flags),
         Row::Pawn => {
             !o.ignore_all_traces
@@ -440,6 +513,27 @@ pub fn tested(space: &ObjectSpace, primitive: ObjRef, walked: ObjRef, query: Que
     tested_from(space, primitive, walked, query, None)
 }
 
+fn check_not_skipped(space: &ObjectSpace, defs: Option<&DefStore>, o: ObjRef, name: &str) -> Result<(), VmError> {
+    if let Some(d) = defs {
+        let class = space.heap.get(o)?.class;
+        if let Some(p) = space.prop(class, name)
+            && d.is_skipped_or_inherited(space, o, p)
+        {
+            return Err(NotYet::not_read(
+                format!("trace_filter: {}.{name} was skipped when decoded", ow_attr::eval::class_path(space, o)),
+                crate::placement::RECORD_GAPS,
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
+
+fn flag_checked(space: &ObjectSpace, defs: Option<&DefStore>, o: ObjRef, name: &str) -> Result<bool, VmError> {
+    check_not_skipped(space, defs, o, name)?;
+    flag(space, o, name)
+}
+
 /// [`tested`] for a query that may pass a source actor (module documentation, the touch's line check).
 pub fn tested_from(
     space: &ObjectSpace,
@@ -448,38 +542,38 @@ pub fn tested_from(
     query: Query,
     source: Option<&Source<'_>>,
 ) -> Result<Candidate, VmError> {
+    tested_from_with_defs(space, None, primitive, walked, query, source)
+}
+
+/// Like [`tested_from`], also guarding every semantic flag/Owner read against `DefStore::is_skipped_or_inherited`.
+pub(crate) fn tested_from_with_defs(
+    space: &ObjectSpace,
+    defs: Option<&DefStore>,
+    primitive: ObjRef,
+    walked: ObjRef,
+    query: Query,
+    source: Option<&Source<'_>>,
+) -> Result<Candidate, VmError> {
     if !query.walks_actors() {
         return Ok(Candidate::NotTested);
     }
-    // The terrain bit's handling is unread and comes ahead of every other test (NATIVE_SPAWN_PLACEMENT.md, kept by
-    // the hub for IMPL-LINK9-TRACE-FILTER): a `Terrain` actor's primitive is Unsupported, blocking or not. The walked
-    // actor is checked first, before any owner is resolved, then the resolved owner (review r1 of #514, item 2): a
-    // terrain on either side refuses, so a component owner can never discard a walked terrain's primitive.
-    let is_terrain = |o: ObjRef| -> Result<bool, VmError> {
-        let class = space.heap.get(o)?.class;
-        Ok(space.classes.by_path("Engine.Terrain").is_some_and(|t| space.classes.is_child_of(class, t)))
-    };
-    if is_terrain(walked)? {
-        return Ok(Candidate::Unsupported(Unread::TerrainHandling));
-    }
+    check_not_skipped(space, defs, primitive, "Owner")?;
     let owner = owner_of(space, primitive, walked)?;
-    if is_terrain(owner)? {
-        return Ok(Candidate::Unsupported(Unread::TerrainHandling));
-    }
     let class = space.heap.get(owner)?.class;
-    // The skip flag (note section 4); a sweep with bit 30 ignores it.
+    // Component-level gates run before `ShouldTrace` for every class including `Terrain` / `LandscapeProxy`
+    // (NATIVE_PLACEMENT_AND_ENCROACHMENT_GAPS.md section 3.1).
     let ignores_skip =
         matches!(query, Query::BoxSweep | Query::PointSweep | Query::PointLine) && query.flags() & SKIP_IGNORED != 0;
-    if !ignores_skip && flag(space, primitive, SKIP_FLAG_FIELD)? {
+    if !ignores_skip && flag_checked(space, defs, primitive, SKIP_FLAG_FIELD)? {
         return Ok(Candidate::NotTested);
     }
-    if !flag(space, primitive, query.blocking_flag())? {
+    if !flag_checked(space, defs, primitive, query.blocking_flag())? {
         return Ok(Candidate::NotTested);
     }
     // The primitive's own half of the per-component test (note section 2) comes before the Owner walks: a primitive
     // that collides with no actor is never a candidate, so no link of the chain can refuse it (review r2 of #638,
     // item 1).
-    if !flag(space, primitive, "CollideActors")? {
+    if !flag_checked(space, defs, primitive, "CollideActors")? {
         return Ok(Candidate::NotTested);
     }
     // The source actor's exclusion (module documentation), before any flag of the owner is read. An undecided chain
@@ -495,24 +589,57 @@ pub fn tested_from(
     };
     let unsupported = |rule: Unread| Candidate::Unsupported(if undecided { Unread::OwnerChainLink } else { rule });
     // The owner's half of the per-component test (note section 2), after the source and Owner-chain checks.
-    if !flag(space, owner, "bCollideActors")? {
+    if !flag_checked(space, defs, owner, "bCollideActors")? {
         return Ok(Candidate::NotTested);
     }
     let Some(row) = row_of(space, class) else {
         return Ok(unsupported(Unread::OwnerClass(ow_attr::eval::class_path(space, owner))));
     };
-    let read = |name: &str| flag(space, owner, name);
+    let read = |name: &str| flag_checked(space, defs, owner, name);
     let mut o = Owner::default();
+    let mut block_projectiles = true;
+    let source_is_pawn = match source {
+        Some(s) => is_pawn(space, s.actor)?,
+        None => false,
+    };
+    let source_is_projectile = match source {
+        Some(s) => is_projectile(space, s.actor)?,
+        None => false,
+    };
     match row {
-        Row::Actor | Row::Volume => {
+        Row::Actor => {
             o.world_geometry = read("bWorldGeometry")?;
-            if row == Row::Volume {
-                o.pawns_only = read("bPawnsOnly")?;
-                if o.pawns_only && source.is_some() {
-                    return Ok(unsupported(Unread::SourceVolumeTest));
+        }
+        Row::Volume | Row::BlockingVolume | Row::PhysicsVolume => {
+            if let Some(p) = space.prop(class, "bPawnsOnly") {
+                let decl = space.classes.decl(p);
+                if decl.is_none_or(|d| !matches!(d.kind, ow_object::layout::PropKind::Bool) || d.array_dim != 1) {
+                    return Err(VmError::Script {
+                        function: "Volume.ShouldTrace".to_string(),
+                        message: "bPawnsOnly must be a scalar bool property".to_string(),
+                    });
                 }
             }
+            o.pawns_only = read("bPawnsOnly")?;
+            if o.pawns_only && !source_is_pawn {
+                return Ok(Candidate::NotTested);
+            }
+            o.world_geometry = read("bWorldGeometry")?;
+            if row == Row::Volume
+                && source_is_projectile
+                && let Some(p) = space.prop(class, "bBlockProjectiles")
+            {
+                let decl = space.classes.decl(p);
+                if decl.is_none_or(|d| !matches!(d.kind, ow_object::layout::PropKind::Bool) || d.array_dim != 1) {
+                    return Err(VmError::Script {
+                        function: "Volume.ShouldTrace".to_string(),
+                        message: "bBlockProjectiles must be a scalar bool property".to_string(),
+                    });
+                }
+                block_projectiles = read("bBlockProjectiles")?;
+            }
         }
+        Row::Terrain => {}
         Row::Pawn => {
             o.ignore_all_traces = read("bIgnoreAllTraces")?;
             o.stationary = read("bStationary")?;
@@ -520,14 +647,22 @@ pub fn tested_from(
         Row::Mover => {}
     }
     let flags = query.flags();
-    let primitive_blocks = if row != Row::Pawn && flags & PROJ_TARGETS != 0 {
+    let primitive_blocks = if !matches!(row, Row::Pawn | Row::Terrain) && flags & PROJ_TARGETS != 0 {
         o.proj_target = read("bProjTarget")?;
         o.block_actors = read("bBlockActors")?;
-        flag(space, primitive, "BlockActors")?
+        flag_checked(space, defs, primitive, "BlockActors")?
     } else {
         false
     };
-    if !owner_tested(row, &o, primitive_blocks, flags) {
+    if !owner_tested_with_source(
+        row,
+        &o,
+        primitive_blocks,
+        flags,
+        source_is_pawn,
+        source_is_projectile,
+        block_projectiles,
+    ) {
         return Ok(Candidate::NotTested);
     }
     if source.is_some_and(|s| s.admission_established) {
@@ -536,20 +671,21 @@ pub fn tested_from(
     Ok(unsupported(Unread::HashAdmission))
 }
 
-/// One sweep hit: where, the surface normal, and the fraction of the whole sweep.
+/// One sweep hit: where, the surface normal, the fraction of the whole sweep, and `bStartPenetrating`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Hit {
     pub location: [f32; 3],
     pub normal: [f32; 3],
     pub fraction: f32,
+    pub start_penetrating: bool,
 }
 
 /// Why [`choose_sweep_hit`] cannot answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnreadChoice {
-    /// A BSP hit and an actor hit: their comparator was not read ([`BSP_ACTOR_COMPARATOR`]).
+    /// Legacy variant retained for source compatibility; `choose_sweep_hit` now compares BSP and actor hits directly.
     Comparator,
-    /// Actor hits tied at the minimum with different locations or normals ([`TIE_ORDER`]).
+    /// Distinct hits tied on both `(fraction, bStartPenetrating)` (octree traversal order + `qsort` not ported).
     TieOrder,
 }
 
@@ -563,25 +699,36 @@ impl UnreadChoice {
     }
 }
 
-/// The hit a sweep of `length` units returns (module documentation), from the BSP's hit and the actor hits, each
-/// fraction of the whole sweep. Actor hits beyond the BSP hit plus [`PAST_BSP`] units (capped at the end point) are
-/// not walked.
+/// The hit a sweep of `length` units returns (`NATIVE_PLACEMENT_AND_ENCROACHMENT_GAPS.md` section 2, **UNVERIFIED**),
+/// from the optional BSP hit (`start_penetrating = false`) and the actor hits within the shortened reach (`t_bsp +
+/// PAST_BSP / length`, capped at `1.0`). Selects by ascending `(fraction, !start_penetrating)`; distinct hits tied on
+/// both keys return `Err(UnreadChoice::TieOrder)` (octree traversal order not ported).
 pub fn choose_sweep_hit(bsp: Option<Hit>, actors: &[Hit], length: f32) -> Result<Option<Hit>, UnreadChoice> {
+    if bsp.is_some_and(|b| !b.fraction.is_finite()) || actors.iter().any(|h| !h.fraction.is_finite()) {
+        return Err(UnreadChoice::TieOrder);
+    }
     let reach = match bsp {
         Some(b) if length > 0.0 => (b.fraction + PAST_BSP / length).min(1.0),
         Some(b) => b.fraction,
         None => 1.0,
     };
-    let walked: Vec<Hit> = actors.iter().copied().filter(|h| h.fraction <= reach).collect();
+    let mut candidates: Vec<Hit> = Vec::with_capacity(actors.len() + usize::from(bsp.is_some()));
     if let Some(b) = bsp {
-        return if walked.is_empty() { Ok(Some(b)) } else { Err(UnreadChoice::Comparator) };
+        candidates.push(b);
     }
-    let Some(min) = walked.iter().map(|h| h.fraction).reduce(f32::min) else {
+    candidates.extend(actors.iter().copied().filter(|h| h.fraction <= reach));
+    if candidates.is_empty() {
         return Ok(None);
+    }
+    let min_fraction = candidates.iter().map(|h| h.fraction).fold(f32::INFINITY, f32::min);
+    let at_min: Vec<Hit> = candidates.into_iter().filter(|h| h.fraction == min_fraction).collect();
+    // Secondary key: bStartPenetrating == true sorts strictly before false.
+    let any_penetrating = at_min.iter().any(|h| h.start_penetrating);
+    let mut winners = at_min.into_iter().filter(|h| h.start_penetrating == any_penetrating);
+    let Some(first) = winners.next() else {
+        return Err(UnreadChoice::TieOrder);
     };
-    let mut tied = walked.into_iter().filter(|h| h.fraction == min);
-    let first = tied.next().expect("the minimum is one of the hits");
-    if tied.any(|h| h.location != first.location || h.normal != first.normal) {
+    if winners.any(|h| h.location != first.location || h.normal != first.normal) {
         Err(UnreadChoice::TieOrder)
     } else {
         Ok(Some(first))
