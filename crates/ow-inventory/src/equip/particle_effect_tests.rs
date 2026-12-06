@@ -36,6 +36,8 @@ const ANSWER: i32 = 0;
 const WRITE_THEN_REFUSE: i32 = 1;
 const REFUSE: i32 = 2;
 const NOT_A_BOOL: i32 = 3;
+const LOAD_COLD_CODE: i32 = 4;
+const MUTATE_FLAG_TO_COLD: i32 = 5;
 
 const REFUSAL: &str = "the test evaluator's rule";
 const TEST_RECORD: &str = "a test record";
@@ -187,6 +189,7 @@ fn fx_mode(mode: ParityMode) -> Fx {
     assert!(h.iter().all(|&o| vm.defs.is_unloaded(&vm.space, o)), "every handle starts unloaded");
     let calls: Calls = Rc::default();
     let seen = calls.clone();
+    let cold_def_handle = h[HANDLES.iter().position(|n| *n == "FlagDef").unwrap()];
     let evaluate: NativeFn = Rc::new(move |c: &mut NativeCall<'_>| {
         let me = c.this.unwrap();
         let context = match c.arg(0)? {
@@ -208,6 +211,30 @@ fn fx_mode(mode: ParityMode) -> Fx {
             }
             REFUSE => Err(NotYet::not_read(REFUSAL, TEST_RECORD).into()),
             NOT_A_BOOL => Ok(Value::Int(1)),
+            LOAD_COLD_CODE => {
+                let _ = c.vm.find_class("GearboxFramework.ToyColdEvaluator")?;
+                Ok(Value::Bool(false))
+            }
+            MUTATE_FLAG_TO_COLD => {
+                let flag = context.expect("MUTATE_FLAG_TO_COLD passes target flag as context");
+                let cls = c.vm.space.heap.get(flag)?.class;
+                let p = c.vm.space.prop(cls, "FlagChain").unwrap();
+                let PropKind::Array(inner) = c.vm.space.classes.decl(p).unwrap().kind.clone() else { panic!() };
+                let PropKind::Struct(ty) = *inner else { panic!() };
+                let mut entry = c.vm.space.classes.struct_defaults(ty).unwrap();
+                let at = c
+                    .vm
+                    .space
+                    .classes
+                    .struct_layout(ty)
+                    .unwrap()
+                    .field(c.vm.space.names.find("FlagDefinition").unwrap())
+                    .unwrap()
+                    .0;
+                entry.struct_mut().unwrap().fields[at as usize] = Value::Object(Some(cold_def_handle));
+                c.vm.space.write(flag, PropAddr::scalar(p), Value::array(vec![entry]))?;
+                Ok(Value::Bool(false))
+            }
             other => panic!("mode {other}"),
         }
     });
@@ -404,7 +431,7 @@ fn the_effect_lookup_loads_no_class_code() {
     assert!(!f.vm.class_code_loaded(class), "the evaluator's class code is cold");
     let (before, calls) = (f.counters(), f.calls.borrow().len());
     let n = not_yet(f.run(c, None).unwrap_err());
-    assert_eq!((n.what.as_ref(), n.missing, n.record), (EVALUATOR_CODE_NOT_LOADED, Missing::NotRead, RECORD));
+    assert_eq!((n.what.as_ref(), n.missing, n.record), (EVALUATOR_CODE_NOT_LOADED, Missing::LayerAbsent(DEFS_LAYER), RECORD));
     assert_eq!(f.counters(), before, "no write, draw, load or code load");
     assert!(!f.vm.class_code_loaded(class), "still cold");
     assert_eq!(f.calls.borrow().len(), calls, "no evaluator ran");
@@ -429,7 +456,7 @@ fn an_unloaded_collection_refuses_without_a_load() {
     let c = f.handle("Coll");
     let before = f.counters();
     let n = not_yet(f.run(c, None).unwrap_err());
-    assert_eq!((n.what.as_ref(), n.missing, n.record), (COLLECTION_NOT_LOADED, Missing::NotRead, RECORD));
+    assert_eq!((n.what.as_ref(), n.missing, n.record), (COLLECTION_NOT_LOADED, Missing::LayerAbsent(DEFS_LAYER), RECORD));
     assert!(f.vm.defs.is_unloaded(&f.vm.space, c));
     assert_eq!(f.counters(), before);
 }
@@ -444,7 +471,7 @@ fn an_unloaded_reachable_evaluator_refuses_before_any_evaluation() {
     let c = f.collection(&[(Some(e1), Some(a)), (Some(e2), Some(a)), (None, Some(d))]);
     let before = f.counters();
     let n = not_yet(f.run(c, None).unwrap_err());
-    assert_eq!((n.what.as_ref(), n.missing, n.record), (EVALUATOR_NOT_LOADED, Missing::NotRead, RECORD));
+    assert_eq!((n.what.as_ref(), n.missing, n.record), (EVALUATOR_NOT_LOADED, Missing::LayerAbsent(DEFS_LAYER), RECORD));
     assert!(f.called().is_empty(), "E1 would pass, but the preflight comes first");
     assert!(f.vm.defs.is_unloaded(&f.vm.space, e2));
     assert_eq!(f.counters(), before);
@@ -623,7 +650,7 @@ fn a_warm_compound_with_a_cold_child_refuses_before_any_evaluation() {
     let c = f.collection(&[(Some(comp), Some(a))]);
     let before = f.counters();
     let n = not_yet(f.run(c, None).unwrap_err());
-    assert_eq!((n.what.as_ref(), n.missing, n.record), (EVALUATOR_CODE_NOT_LOADED, Missing::NotRead, RECORD));
+    assert_eq!((n.what.as_ref(), n.missing, n.record), (EVALUATOR_CODE_NOT_LOADED, Missing::LayerAbsent(DEFS_LAYER), RECORD));
     assert_eq!(f.counters(), before, "no write, draw, load or code load");
     assert!(f.calls.borrow().is_empty(), "no evaluator ran");
     assert!(!f.vm.class_code_loaded(cold_class), "still cold");
@@ -699,8 +726,367 @@ fn a_warm_flag_evaluator_with_a_cold_child_refuses_before_any_evaluation() {
     let c = f.collection(&[(Some(flag), Some(a))]);
     let before = f.counters();
     let n = not_yet(f.run(c, None).unwrap_err());
-    assert_eq!((n.what.as_ref(), n.missing, n.record), (EVALUATOR_CHILDREN_NOT_PROVEN, Missing::NotRead, RECORD));
+    assert_eq!((n.what.as_ref(), n.missing, n.record), (EVALUATOR_CODE_NOT_LOADED, Missing::LayerAbsent(DEFS_LAYER), RECORD));
     assert_eq!(f.counters(), before, "no write, draw, load or code load");
     assert!(f.calls.borrow().is_empty(), "zero evaluator calls");
     assert!(!f.vm.class_code_loaded(cold_class), "the child is still cold");
+}
+
+/// `NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md` §6 transitive preflight for `FlagExpressionEvaluator`:
+/// - Unloaded `FlagDefinition` refuses `EVALUATOR_NOT_LOADED` write-free before any evaluation.
+/// - Non-empty `ContextResolverChain` retains write-free `EVALUATOR_CHILDREN_NOT_PROVEN` refusal because the resolver's
+///   runtime output object cannot be proven resident statically.
+/// - `ObjectFunctionFlagValueResolver` with cold `FunctionCall` class code on `context` refuses
+///   `EVALUATOR_CODE_NOT_LOADED` write-free.
+/// - Direct and archetype-inherited decode skips on `ParticleEffects` / `FlagChain` refuse typed `NotRead`.
+#[test]
+fn flag_evaluator_transitive_preflight_and_decode_skip_guards() {
+    use ow_package::testkit::{Export, ints};
+
+    // 1. Unloaded FlagDefinition -> EVALUATOR_NOT_LOADED (LayerAbsent(DEFS_LAYER)), zero loads.
+    let mut f = fx();
+    f.vm.find_class("GearboxFramework.FlagExpressionEvaluator").unwrap();
+    let a = f.handle("FxA");
+    let flag = f.load("Flag");
+    let cold_def = f.handle("FlagDef");
+    assert!(f.vm.defs.is_unloaded(&f.vm.space, cold_def));
+    let class = f.vm.space.heap.get(flag).unwrap().class;
+    let p = f.vm.space.prop(class, "FlagChain").unwrap();
+    let PropKind::Array(inner) = f.vm.space.classes.decl(p).unwrap().kind.clone() else { panic!() };
+    let PropKind::Struct(ty) = *inner else { panic!() };
+    let mut entry = f.vm.space.classes.struct_defaults(ty).unwrap();
+    let at = f.vm.space.classes.struct_layout(ty).unwrap().field(f.vm.space.names.find("FlagDefinition").unwrap()).unwrap().0;
+    entry.struct_mut().unwrap().fields[at as usize] = Value::Object(Some(cold_def));
+    f.set(flag, "FlagChain", Value::array(vec![entry]));
+    let c = f.collection(&[(Some(flag), Some(a))]);
+    let before = f.counters();
+    let n = not_yet(f.run(c, None).unwrap_err());
+    assert_eq!((n.what.as_ref(), n.missing), (EVALUATOR_NOT_LOADED, Missing::LayerAbsent(DEFS_LAYER)));
+    assert_eq!(f.counters(), before);
+    assert!(f.vm.defs.is_unloaded(&f.vm.space, cold_def));
+
+    // 2. Standalone package testing ContextResolverChain refusal, ObjectFunctionFlagValueResolver cold FunctionCall
+    //    class code, TimeSeconds cold operand, and direct + inherited decode skips on ParticleEffects & FlagChain.
+    let dir = std::env::temp_dir().join(format!(
+        "ow-inventory-flag-preflight-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let pkg = {
+        let mut t = ScriptToy::with_imports(&[
+            "Class",
+            "Function",
+            "ScriptStruct",
+            "BoolProperty",
+            "IntProperty",
+            "FloatProperty",
+            "StrProperty",
+            "ObjectProperty",
+            "StructProperty",
+            "ArrayProperty",
+        ]);
+        let obj = t.class("Object", 0);
+        let sys = t.class("ParticleSystem", obj);
+        let eval = t.class("ExpressionEvaluator", obj);
+        native(&mut t, eval, "Evaluate", &[Param { type_ref: obj, ..Param::new("Object", "ContextObject") }], Some(("Bool", 0)));
+        let init_s = toy_struct(&mut t, obj, "AttributeInitializationData", None);
+        t.prop("Float", init_s, "BaseValueConstant", 0, 0);
+        t.prop("Object", init_s, "BaseValueAttribute", 0, obj);
+        t.prop("Object", init_s, "InitializationDefinition", 0, obj);
+        t.prop("Float", init_s, "BaseValueScaleConstant", 0, 0);
+        let obj_fn_vr = t.class("ObjectFunctionFlagValueResolver", obj);
+        t.prop("Str", obj_fn_vr, "FunctionCall", 0, 0);
+        let fdef = t.class("FlagDefinition", obj);
+        t.prop("Object", fdef, "EvaluationExpression", 0, eval);
+        toy_array_of(&mut t, fdef, "ContextResolverChain", "Object", obj);
+        t.prop("Object", fdef, "ValueResolver", 0, obj);
+        let flag_cls = t.class("FlagExpressionEvaluator", eval);
+        let cond_s = toy_struct(&mut t, flag_cls, "FlagEvalConditional", None);
+        t.prop("Object", cond_s, "FlagDefinition", 0, fdef);
+        t.prop("Struct", cond_s, "TimeSeconds", 0, init_s);
+        toy_array_of(&mut t, flag_cls, "FlagChain", "Struct", cond_s);
+        let coll = t.class("EffectCollectionDefinition", obj);
+        let entry_s = toy_struct(&mut t, coll, "ConditionalParticleEffectData", None);
+        t.prop("Object", entry_s, "Expression", 0, obj);
+        t.prop("Object", entry_s, "ParticleEffect", 0, sys);
+        toy_array_of(&mut t, coll, "ParticleEffects", "Struct", entry_s);
+        let cold_ctx = t.class("ColdCtx", obj);
+        native(&mut t, cold_ctx, "IsToyReady", &[], Some(("Bool", 0)));
+
+        let mut empty = ints(&[0]);
+        empty.extend_from_slice(&t.none);
+        let cold_attr_e = t.p.add_export(obj, "ColdAttr", empty.clone());
+        t.p.add_export(cold_ctx, "ToyColdCtx", empty.clone());
+        let holder_cls = t.class("Holder", obj);
+        t.prop("Object", holder_cls, "Target", 0, obj);
+        let mut h_body = ints(&[0]);
+        h_body.extend(t.p.object_tag("Target", cold_attr_e));
+        h_body.extend_from_slice(&t.none);
+        t.p.add_export(holder_cls, "ToyHolder", h_body);
+
+        let mut skip_coll = ints(&[0]);
+        skip_coll.extend(t.p.tag("ParticleEffects", "IntProperty", &ints(&[1, 2])));
+        skip_coll.extend_from_slice(&t.none);
+        let arch_coll = t.p.add_export(coll, "Coll_SkipDirect", skip_coll);
+        let mut inh_coll = Export::new(coll, "Coll_SkipInherited", empty.clone());
+        inh_coll.archetype = arch_coll;
+        t.p.add_export_with(inh_coll);
+
+        let mut skip_flag = ints(&[0]);
+        skip_flag.extend(t.p.tag("FlagChain", "IntProperty", &ints(&[1, 2])));
+        skip_flag.extend_from_slice(&t.none);
+        let arch_flag = t.p.add_export(flag_cls, "Flag_SkipDirect", skip_flag);
+        let mut inh_flag = Export::new(flag_cls, "Flag_SkipInherited", empty.clone());
+        inh_flag.archetype = arch_flag;
+        t.p.add_export_with(inh_flag);
+
+        t.build()
+    };
+    let defs = DefStore::from_synthetic(&dir, &[("GearboxFramework.upk", pkg.as_slice())], IdentityPolicy::FirstInScanOrder, ParityMode::Off).unwrap();
+    let mut vm = Vm::new(ObjectSpace::new(), defs, Rc::new(AttributeSystem::new_empty()), ParityMode::Off);
+    let flag_cls = vm.find_class("GearboxFramework.FlagExpressionEvaluator").unwrap();
+    let fdef_cls = vm.find_class("GearboxFramework.FlagDefinition").unwrap();
+    let vr_cls = vm.find_class("GearboxFramework.ObjectFunctionFlagValueResolver").unwrap();
+    let coll_cls = vm.find_class("GearboxFramework.EffectCollectionDefinition").unwrap();
+    let obj_cls = vm.find_class("GearboxFramework.Object").unwrap();
+    let set_f = |vm: &mut Vm, o: ObjRef, name: &str, v: Value| {
+        let cls = vm.space.heap.get(o).unwrap().class;
+        let p = vm.space.prop(cls, name).unwrap();
+        vm.space.write(o, PropAddr::scalar(p), v).unwrap();
+    };
+    let make_coll_for = |vm: &mut Vm, expr: ObjRef| -> ObjRef {
+        let c = vm.space.alloc(coll_cls, "C", None, ow_object::heap::Origin::Runtime).unwrap();
+        let p = vm.space.prop(coll_cls, "ParticleEffects").unwrap();
+        let PropKind::Array(inner) = vm.space.classes.decl(p).unwrap().kind.clone() else { panic!() };
+        let PropKind::Struct(ty) = *inner else { panic!() };
+        let mut entry = vm.space.classes.struct_defaults(ty).unwrap();
+        let ei = vm.space.classes.struct_layout(ty).unwrap().field(vm.space.names.find("Expression").unwrap()).unwrap().0 as usize;
+        entry.struct_mut().unwrap().fields[ei] = Value::Object(Some(expr));
+        set_f(vm, c, "ParticleEffects", Value::array(vec![entry]));
+        c
+    };
+    let make_flag_with = |vm: &mut Vm, def: Option<ObjRef>, ts_attr: Option<ObjRef>| -> ObjRef {
+        let fl = vm.space.alloc(flag_cls, "Fl", None, ow_object::heap::Origin::Runtime).unwrap();
+        let p = vm.space.prop(flag_cls, "FlagChain").unwrap();
+        let PropKind::Array(inner) = vm.space.classes.decl(p).unwrap().kind.clone() else { panic!() };
+        let PropKind::Struct(ty) = *inner else { panic!() };
+        let mut cond = vm.space.classes.struct_defaults(ty).unwrap();
+        let layout = vm.space.classes.struct_layout(ty).unwrap();
+        let di = layout.field(vm.space.names.find("FlagDefinition").unwrap()).unwrap().0 as usize;
+        let ti = layout.field(vm.space.names.find("TimeSeconds").unwrap()).unwrap().0 as usize;
+        cond.struct_mut().unwrap().fields[di] = Value::Object(def);
+        if let Some(attr) = ts_attr {
+            let ts_ty = cond.struct_mut().unwrap().fields[ti].as_struct().unwrap().ty;
+            let ai = vm
+                .space
+                .classes
+                .struct_layout(ts_ty)
+                .unwrap()
+                .field(vm.space.names.find("BaseValueAttribute").unwrap())
+                .unwrap()
+                .0 as usize;
+            cond.struct_mut().unwrap().fields[ti].struct_mut().unwrap().fields[ai] = Value::Object(Some(attr));
+        }
+        set_f(vm, fl, "FlagChain", Value::array(vec![cond]));
+        fl
+    };
+
+    // 2a. Non-empty ContextResolverChain -> EVALUATOR_CHILDREN_NOT_PROVEN (LayerAbsent(DEFS_LAYER)).
+    let res = vm.space.alloc(obj_cls, "Res", None, ow_object::heap::Origin::Runtime).unwrap();
+    let fdef_ctx = vm.space.alloc(fdef_cls, "DefCtx", None, ow_object::heap::Origin::Runtime).unwrap();
+    set_f(&mut vm, fdef_ctx, "ContextResolverChain", Value::array(vec![Value::Object(Some(res))]));
+    let fl_ctx = make_flag_with(&mut vm, Some(fdef_ctx), None);
+    let c_ctx = make_coll_for(&mut vm, fl_ctx);
+    let n = not_yet(get_particle_effect(&mut vm, c_ctx, None).unwrap_err());
+    assert_eq!((n.what.as_ref(), n.missing), (EVALUATOR_CHILDREN_NOT_PROVEN, Missing::LayerAbsent(DEFS_LAYER)));
+
+    // 2b. ObjectFunctionFlagValueResolver with cold FunctionCall class code on context -> EVALUATOR_CODE_NOT_LOADED!
+    let cold_ctx_obj = vm.defs.find(&mut vm.space, &ObjectPath::parse("GearboxFramework.ToyColdCtx").unwrap()).unwrap().unwrap();
+    vm.defs.ensure_loaded(&mut vm.space, cold_ctx_obj).unwrap();
+    let vr = vm.space.alloc(vr_cls, "VR", None, ow_object::heap::Origin::Runtime).unwrap();
+    set_f(&mut vm, vr, "FunctionCall", Value::Str("IsToyReady".into()));
+    let fdef_vr = vm.space.alloc(fdef_cls, "DefVR", None, ow_object::heap::Origin::Runtime).unwrap();
+    set_f(&mut vm, fdef_vr, "ValueResolver", Value::Object(Some(vr)));
+    let fl_vr = make_flag_with(&mut vm, Some(fdef_vr), None);
+    let c_vr = make_coll_for(&mut vm, fl_vr);
+    let code_before = vm.class_code_loads();
+    let n = not_yet(get_particle_effect(&mut vm, c_vr, Some(cold_ctx_obj)).unwrap_err());
+    assert_eq!((n.what.as_ref(), n.missing), (EVALUATOR_CODE_NOT_LOADED, Missing::LayerAbsent(DEFS_LAYER)));
+    assert_eq!(vm.class_code_loads(), code_before, "cold FunctionCall class code was not loaded");
+
+    // 2c. TimeSeconds holding an unloaded BaseValueAttribute -> EVALUATOR_NOT_LOADED (LayerAbsent(DEFS_LAYER))!
+    let holder = vm.defs.find(&mut vm.space, &ObjectPath::parse("GearboxFramework.ToyHolder").unwrap()).unwrap().unwrap();
+    let Value::Object(Some(cold_attr)) = read(&vm, holder, "Target") else { panic!() };
+    assert!(vm.defs.is_unloaded(&vm.space, cold_attr));
+    let fl_ts = make_flag_with(&mut vm, None, Some(cold_attr));
+    let c_ts = make_coll_for(&mut vm, fl_ts);
+    let n = not_yet(get_particle_effect(&mut vm, c_ts, None).unwrap_err());
+    assert_eq!((n.what.as_ref(), n.missing), (EVALUATOR_NOT_LOADED, Missing::LayerAbsent(DEFS_LAYER)));
+    assert!(vm.defs.is_unloaded(&vm.space, cold_attr), "TimeSeconds operand stayed unloaded");
+
+    // 2d. Direct & archetype-inherited decode skips on ParticleEffects and FlagChain -> NotRead!
+    for path in ["GearboxFramework.Coll_SkipDirect", "GearboxFramework.Coll_SkipInherited"] {
+        let skipped = vm.defs.find(&mut vm.space, &ObjectPath::parse(path).unwrap()).unwrap().unwrap();
+        let n = not_yet(get_particle_effect(&mut vm, skipped, None).unwrap_err());
+        assert_eq!(n.missing, Missing::NotRead, "{path}: {n}");
+        assert!(n.what.contains("ParticleEffects"), "{path}: {n}");
+    }
+    for path in ["GearboxFramework.Flag_SkipDirect", "GearboxFramework.Flag_SkipInherited"] {
+        let skipped_fl = vm.defs.find(&mut vm.space, &ObjectPath::parse(path).unwrap()).unwrap().unwrap();
+        let c_skip = make_coll_for(&mut vm, skipped_fl);
+        let n = not_yet(get_particle_effect(&mut vm, c_skip, None).unwrap_err());
+        assert_eq!(n.missing, Missing::NotRead, "{path}: {n}");
+        assert!(n.what.contains("FlagChain"), "{path}: {n}");
+    }
+
+    drop(vm);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Sol r1 Findings 1 & 2:
+/// 1. Cyclic `FlagExpressionEvaluator` graphs (both self-cycle `FlagA -> DefA -> FlagA` and two-node cycle
+///    `FlagA -> DefA -> FlagB -> DefB -> FlagA`) are rejected write-free in `check_dispatch` via 3-color DFS
+///    instead of looping/overflowing the Rust stack.
+/// 2. A warm nested `AttributeExpressionEvaluator` inside a `FlagExpressionEvaluator` with a cold operand is refused
+///    load-free in preflight (zero loads, zero writes).
+/// 3. An earlier evaluator callback that mutates a later entry's flag definition to a cold handle is caught before
+///    dispatching the later entry (zero loads, `.after_partial_writes()` reported).
+/// 4. An earlier evaluator callback that loads class code (`vm.class_code_loads()`) causes a subsequent `NotYet`
+///    refusal to carry the partial-writes prefix.
+#[test]
+fn sol_r1_flag_cycles_nested_attr_operands_callback_mutation_and_code_load_counter() {
+    // Helper to set FlagChain[0].FlagDefinition on a FlagExpressionEvaluator.
+    let set_flag_def = |f: &mut Fx, flag: ObjRef, def: ObjRef| {
+        let class = f.vm.space.heap.get(flag).unwrap().class;
+        let p = f.vm.space.prop(class, "FlagChain").unwrap();
+        let PropKind::Array(inner) = f.vm.space.classes.decl(p).unwrap().kind.clone() else { panic!() };
+        let PropKind::Struct(ty) = *inner else { panic!() };
+        let mut entry = f.vm.space.classes.struct_defaults(ty).unwrap();
+        let at = f.vm.space.classes.struct_layout(ty).unwrap().field(f.vm.space.names.find("FlagDefinition").unwrap()).unwrap().0;
+        entry.struct_mut().unwrap().fields[at as usize] = Value::Object(Some(def));
+        f.set(flag, "FlagChain", Value::array(vec![entry]));
+    };
+
+    // 1a. Self-cycle (`Flag -> FlagDef -> Flag`): rejected write-free as VmError::Script.
+    {
+        let mut f = fx();
+        f.vm.find_class("GearboxFramework.FlagExpressionEvaluator").unwrap();
+        let a = f.handle("FxA");
+        let flag = f.load("Flag");
+        let def = f.load("FlagDef");
+        f.set(def, "EvaluationExpression", Value::Object(Some(flag)));
+        set_flag_def(&mut f, flag, def);
+        let c = f.collection(&[(Some(flag), Some(a))]);
+        let before = f.counters();
+        let m = script_message(f.run(c, None).unwrap_err());
+        assert!(m.contains("loops back"), "expected cycle refusal, got {m}");
+        assert_eq!(f.counters(), before);
+        assert!(f.calls.borrow().is_empty());
+    }
+
+    // 1b. Two-node cycle (`FlagA -> DefA -> FlagB -> DefB -> FlagA`): rejected write-free as VmError::Script.
+    {
+        let mut f = fx();
+        let flag_cls = f.vm.find_class("GearboxFramework.FlagExpressionEvaluator").unwrap();
+        let def_cls = f.vm.find_class("GearboxFramework.FlagDefinition").unwrap();
+        let a = f.handle("FxA");
+        let flag_a = f.vm.space.alloc(flag_cls, "FlagA", None, ow_object::heap::Origin::Runtime).unwrap();
+        let flag_b = f.vm.space.alloc(flag_cls, "FlagB", None, ow_object::heap::Origin::Runtime).unwrap();
+        let def_a = f.vm.space.alloc(def_cls, "DefA", None, ow_object::heap::Origin::Runtime).unwrap();
+        let def_b = f.vm.space.alloc(def_cls, "DefB", None, ow_object::heap::Origin::Runtime).unwrap();
+        f.set(def_a, "EvaluationExpression", Value::Object(Some(flag_b)));
+        f.set(def_b, "EvaluationExpression", Value::Object(Some(flag_a)));
+        set_flag_def(&mut f, flag_a, def_a);
+        set_flag_def(&mut f, flag_b, def_b);
+        let c = f.collection(&[(Some(flag_a), Some(a))]);
+        let before = f.counters();
+        let m = script_message(f.run(c, None).unwrap_err());
+        assert!(m.contains("loops back"), "expected two-node cycle refusal, got {m}");
+        assert_eq!(f.counters(), before);
+        assert!(f.calls.borrow().is_empty());
+    }
+
+    // 2. Warm nested `AttributeExpressionEvaluator` inside `FlagExpressionEvaluator` with a cold operand ->
+    //    refused in preflight with zero loads, zero writes, zero calls!
+    {
+        let mut f = fx();
+        f.vm.find_class("GearboxFramework.FlagExpressionEvaluator").unwrap();
+        f.vm.find_class(ATTRIBUTE_EVALUATOR).unwrap();
+        let a = f.handle("FxA");
+        let flag = f.load("Flag");
+        let def = f.load("FlagDef");
+        let attr_eval = f.load("Aee");
+        let cold_op = f.handle("Attr");
+        assert!(f.vm.defs.is_unloaded(&f.vm.space, cold_op));
+        let attr_cls = f.vm.space.heap.get(attr_eval).unwrap().class;
+        let ep = f.vm.space.prop(attr_cls, "Expression").unwrap();
+        let PropKind::Struct(expr_ty) = f.vm.space.classes.decl(ep).unwrap().kind else { panic!() };
+        let mut expr_val = f.vm.space.classes.struct_defaults(expr_ty).unwrap();
+        let op1_idx = f
+            .vm
+            .space
+            .classes
+            .struct_layout(expr_ty)
+            .unwrap()
+            .field(f.vm.space.names.find("AttributeOperand1").unwrap())
+            .unwrap()
+            .0 as usize;
+        expr_val.struct_mut().unwrap().fields[op1_idx] = Value::Object(Some(cold_op));
+        f.set(attr_eval, "Expression", expr_val);
+        f.set(def, "EvaluationExpression", Value::Object(Some(attr_eval)));
+        set_flag_def(&mut f, flag, def);
+        let c = f.collection(&[(Some(flag), Some(a))]);
+        let before = f.counters();
+        let err = f.run(c, None).unwrap_err();
+        assert!(matches!(err, VmError::NotYet(_)), "expected NotYet for cold nested operand, got {err:?}");
+        assert_eq!(f.counters(), before, "zero writes, draws, loads, or code loads");
+        assert!(f.vm.defs.is_unloaded(&f.vm.space, cold_op), "nested operand stayed unloaded");
+        assert!(f.calls.borrow().is_empty());
+    }
+
+    // 3. Earlier evaluator callback mutating a later entry's `FlagDefinition` to a cold handle -> re-checked before
+    //    dispatching the later entry, refuses load-free and marks `.after_partial_writes()`!
+    {
+        let mut f = fx();
+        let flag_cls = f.vm.find_class("GearboxFramework.FlagExpressionEvaluator").unwrap();
+        let def_cls = f.vm.find_class("GearboxFramework.FlagDefinition").unwrap();
+        let a = f.handle("FxA");
+        let flag = f.vm.space.alloc(flag_cls, "FlagRuntime", None, ow_object::heap::Origin::Runtime).unwrap();
+        let warm_def = f.vm.space.alloc(def_cls, "WarmDef", None, ow_object::heap::Origin::Runtime).unwrap();
+        let cold_def = f.handle("FlagDef");
+        assert!(f.vm.defs.is_unloaded(&f.vm.space, cold_def));
+        set_flag_def(&mut f, flag, warm_def);
+
+        let mutator = f.evaluator("E1", MUTATE_FLAG_TO_COLD, false);
+        let c = f.collection(&[(Some(mutator), Some(a)), (Some(flag), Some(a))]);
+        let loads_before = f.vm.defs.load_transitions();
+        let n = not_yet(f.run(c, Some(flag)).unwrap_err());
+        assert!(n.what.starts_with("stopped after partial writes: "), "got {}", n.what);
+        assert!(n.what.contains(EVALUATOR_NOT_LOADED), "got {}", n.what);
+        assert_eq!(f.vm.defs.load_transitions(), loads_before, "cold handle must not be loaded");
+        assert!(f.vm.defs.is_unloaded(&f.vm.space, cold_def));
+    }
+
+    // 4. `counters(vm)` includes `vm.class_code_loads()`: an earlier evaluator that loads class code (with zero heap
+    //    writes / RNG draws / def loads) causes a subsequent `NotYet` refusal to carry the partial-writes prefix!
+    {
+        let mut f = fx();
+        let a = f.handle("FxA");
+        let code_loader = f.evaluator("E1", LOAD_COLD_CODE, false);
+        let failer = f.evaluator("E2", REFUSE, false);
+        let c = f.collection(&[(Some(code_loader), Some(a)), (Some(failer), Some(a))]);
+        let w0 = f.vm.space.heap.committed_writes();
+        let l0 = f.vm.defs.load_transitions();
+        let code0 = f.vm.class_code_loads();
+        let n = not_yet(f.run(c, None).unwrap_err());
+        assert_eq!(f.vm.space.heap.committed_writes(), w0, "zero heap writes");
+        assert_eq!(f.vm.defs.load_transitions(), l0, "zero def loads");
+        assert!(f.vm.class_code_loads() > code0, "class code was loaded");
+        assert!(
+            n.what.starts_with("stopped after partial writes: "),
+            "class_code_loads() must mark subsequent NotYet as partial writes, got {}",
+            n.what
+        );
+    }
 }
