@@ -43,7 +43,7 @@ Record the complete behavior specifications and host-boundary reclassifications 
      `NotPorted`.
    - **`Actor.SetOwner` (`REFRESH_CHANGED` and `reattach_check`):** `Engine.Actor.SetOwner` never pre-plans the
      owner-visibility refresh before `LostChild`/`GainedChild`; it iterates `this.AllComponents` live **after** both
-     script events return, executing `BeginDeferredReattach()` inline (`bNeedsReattach = true` confirmed directly, no
+     script events return, applying `BeginDeferredReattach()` (`bNeedsReattach = true` confirmed directly, no
      longer by fit; `Owner == None` enqueues onto the global deferred-reattach list without reading `Scene`;
      `bStatic`/`bTickIsDisabled` owner runs `UpdateComponentsInternal(false)`), then sets `bNetDirty = true`. Apply the
      post-event refresh plan directly (closing `REFRESH_CHANGED`) and reclassify unported `BeginDeferredReattach`

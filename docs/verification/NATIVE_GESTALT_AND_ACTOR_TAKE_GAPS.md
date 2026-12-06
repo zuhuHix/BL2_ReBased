@@ -60,33 +60,40 @@ This note closes all remaining `NotRead` stops across two native modules (14 sto
 | GM7 | `plan_init` (line 324 via `operand` line 337 and `resident` line 184) | `ARGUMENT_NOT_LOADED`: `InitGestaltMeshDataFromOther` `ComponentToCopyFrom` argument is an unloaded handle | Reclassify to `NotPorted` (host component residency boundary) |
 | GM8 | `NOT_DECODED` constant (line 95, exercised via `plan_init` line 328 / `held_whole` line 353 and `gestalt_data::held_whole`) | Undecoded `GestaltData` definition slots (alongside `gestalt_data.rs`'s `BUILD_NOT_DECODED`, `STAND_IN`, `INIT_STAND_IN`, `ARRAYS_NOT_DECODED`) | Reclassify to `NotPorted` (host on-demand decode / stand-in boundary; native expects decoded in-memory objects) |
 
-### 2.2 Binary confirmation of `BuildCompositeMesh` and `InitGestaltMeshDataFromOther`
+### 2.2 Behavioral contracts for `BuildCompositeMesh` and `InitGestaltMeshDataFromOther`
 
 Status: **UNVERIFIED** in the running game (high confidence from binary inspection).
 
-1. **`WillowWeapon.BuildCompositeMesh(SkeletalMeshComponent, WeaponDefinitionData)`:**
-   - Reads `D.WeaponTypeDefinition`, its `GestaltMesh`, that definition's `GestaltSkeletalMesh`, and each non-null part
-     slot directly from in-memory object pointers. It performs **zero** `LoadObject` calls and zero lazy package loads.
-   - On the gestalt path, it collects the part names, applies the gestalt definition to the component's `GestaltData`,
-     and returns `GestaltMesh.GestaltSkeletalMesh`.
-   - On the non-gestalt path, it collects each non-null `NongestaltSkeletalMesh` (when `bIsGestaltMode` is false),
-     returning null for zero meshes, that mesh for one, or invoking the skeletal-mesh merge routine for two or more
-     (already classified as `LayerAbsent` in `gestalt.rs:306`).
-   - Therefore, none of GM1–GM5 represents an unread native code path: in the real engine, every referenced definition
-     and component is already loaded in memory when `BuildCompositeMesh` runs. Refusing an unloaded handle or slotless
-     stand-in in a write-free host preflight is strictly a host residency / stand-in boundary (`NotPorted`).
+#### `WillowWeapon.BuildCompositeMesh(SkeletalMeshComponent, WeaponDefinitionData)`
 
-2. **`SkeletalMeshComponent.InitGestaltMeshDataFromOther(SkeletalMeshComponent ComponentToCopyFrom)`:**
-   - Reads `ComponentToCopyFrom` and performs a member-wise assignment of `ComponentToCopyFrom.GestaltData` into
-     `this.GestaltData` (4 dynamic arrays, 2 object pointers, and the reference-pose bounds). It performs zero
-     `LoadObject` calls and zero lazy decoding.
-   - **Self-copy confirmation (resolves `gestalt.rs:43-44`):** Each dynamic-array copy helper guards against
-     self-assignment (same source and destination) on entry and returns immediately when copying an array onto itself,
-     while the object references and bounds overwrite themselves with identical values. Thus
-     `this == ComponentToCopyFrom` is a **confirmed exact no-op** (zero observable state change), matching
-     `gestalt.rs:325-327`.
-   - Therefore, GM6–GM8 (`RECEIVER_NOT_LOADED`, `ARGUMENT_NOT_LOADED`, and `NOT_DECODED` / stand-in checks delegated
-     to `gestalt_data`) are strictly host residency / decode boundaries (`NotPorted`).
+- **Inputs:** A target `SkeletalMeshComponent` and a `WeaponDefinitionData` struct containing `WeaponTypeDefinition`
+  (with `GestaltMesh` and `GestaltSkeletalMesh`) and the weapon part slots.
+- **Observable results:**
+  - On the gestalt path, returns `GestaltMesh.GestaltSkeletalMesh`.
+  - On the non-gestalt path (`bIsGestaltMode` false), gathers each non-null `NongestaltSkeletalMesh`: returns null when
+    none are present, returns the sole mesh when one is present, or delegates to skeletal-mesh merging when two or more
+    are present (already classified as `LayerAbsent` in `gestalt.rs:306`).
+- **Side effects and observable ordering constraints:**
+  - Performs **zero** lazy package loads (`LoadObject` is never invoked); every referenced definition and component is
+    read directly from in-memory object references.
+  - On the gestalt path, collects the part names and applies the gestalt definition onto the target component's
+    `GestaltData`.
+  - Consequently, none of GM1–GM5 represents an unread native code path: refusing an unloaded handle or slotless
+    stand-in in a write-free host preflight is strictly a host residency / stand-in boundary (`NotPorted`).
+
+#### `SkeletalMeshComponent.InitGestaltMeshDataFromOther(SkeletalMeshComponent ComponentToCopyFrom)`
+
+- **Inputs:** Receiver `SkeletalMeshComponent` (`this`) and source `ComponentToCopyFrom`.
+- **Observable results:** No return value.
+- **Side effects and observable ordering constraints:**
+  - Performs zero lazy package loads and zero lazy decoding.
+  - Copies `ComponentToCopyFrom.GestaltData` member-wise into `this.GestaltData` (4 dynamic arrays, 2 object
+    references, and the reference-pose bounds).
+  - **Self-copy (`this == ComponentToCopyFrom`, resolving `gestalt.rs:43-44`):** Confirmed exact no-op with zero
+    observable state change (each array copy is self-assignment safe and the remaining references and bounds retain
+    their existing values), matching `gestalt.rs:325-327`.
+  - Consequently, GM6–GM8 (`RECEIVER_NOT_LOADED`, `ARGUMENT_NOT_LOADED`, and `NOT_DECODED` / stand-in checks delegated
+    to `gestalt_data`) are strictly host residency / decode boundaries (`NotPorted`).
 
 ---
 
@@ -101,56 +108,56 @@ Status: **UNVERIFIED** in the running game (high confidence from binary inspecti
 | AT3 | `is_using_vehicle` (line 130, `PAWN_ANSWER`) | `Controller.Pawn`'s first native class is not in `ON_FOOT` (`WillowPlayerPawn`, `WillowPawn`, `GearboxPawn`) | Implement directly (section 3.3): across all 21 `Pawn` subclasses, `GetAVehicle()` returns non-null if and only if `Pawn` is an `Engine.Vehicle` subclass |
 | AT4 | `is_using_vehicle` (line 134, `VEHICLE_ANSWER`) | `bCheckDrivenVehicle` is true and `Pawn.DrivenVehicle` is non-null | Implement directly (section 3.3): calls the exact same `GetAVehicle()` virtual on `Pawn.DrivenVehicle`, returning true if and only if `DrivenVehicle` is an `Engine.Vehicle` subclass |
 | AT5 | `set_owner_native` (line 179, `REFRESH_CHANGED`) | `LostChild` or `GainedChild` changed the set of components in `refresh_plan` | Implement directly (section 3.4): `Engine.Actor.SetOwner` never pre-plans the refresh before `LostChild`/`GainedChild`; it iterates `AllComponents` live **after** both script events return |
-| AT6 | `refresh_plan` (line 157 via `component_setters::reattach_check`) | Deferred reattach check inside `Actor.SetOwner`'s owner-visibility refresh (`REATTACH_OWNER_NOT_LOADED`, `REATTACH_OWNER`, `REATTACH_SCENE`) | Exact inline `BeginDeferredReattach` behavior confirmed (section 3.4): `bNeedsReattach = true` is proven (no longer by fit); `Owner == None` enqueues onto the global deferred-reattach list without reading `Scene`; `Owner` with `bStatic`/`bTickIsDisabled` runs `Owner.UpdateComponentsInternal(false)` (`NotPorted` where unported) |
+| AT6 | `refresh_plan` (line 157 via `component_setters::reattach_check`) | Deferred reattach check inside `Actor.SetOwner`'s owner-visibility refresh (`REATTACH_OWNER_NOT_LOADED`, `REATTACH_OWNER`, `REATTACH_SCENE`) | Exact `BeginDeferredReattach` behavior confirmed (section 3.4): `bNeedsReattach = true` is proven (no longer by fit); `Owner == None` enqueues onto the global deferred-reattach list without reading `Scene`; `Owner` with `bStatic`/`bTickIsDisabled` runs `Owner.UpdateComponentsInternal(false)` (`NotPorted` where unported) |
 
 ### 3.2 `Actor.ComponentList(class BaseClass, out ActorComponent)` live-index iteration (closes AT1)
 
 Status: **UNVERIFIED** in the running game (high confidence from binary inspection).
 
-`Engine.Actor.ComponentList` is an UnrealScript native iterator that executes directly against `this.Components` with a
-live 0-based integer cursor `i = 0`:
-
-1. If `BaseClass` is null (`None`), no iterations run.
-2. Before each loop body execution:
-   - Clears the output variable (`Component = None`).
-   - While `i < this.Components.len()` (re-reading the live array length and live element buffer on every step):
-     - Reads `entry = this.Components[i]` and increments `i += 1`.
-     - If `entry` is non-null and `entry` is an instance of `BaseClass` (`IsA(BaseClass)` via the class super chain):
-       assigns `Component = entry` and breaks out of the search to execute the loop body once.
-   - If the search reaches the end of `this.Components` without finding a match (`Component == None`), the iterator
-     exits the loop.
-3. After the loop body finishes one iteration, execution returns to step 2 with the **already-incremented** cursor `i`
-   and re-checks `i < this.Components.len()` live:
-   - Appending an element to `Components` during the body makes it reachable when `i` reaches its index.
-   - Removing an element at or before `i - 1` shifts subsequent entries left, causing the element that shifted into
-     `i - 1` to be skipped on the next step (standard UnrealScript live-index semantics).
-   - Shrinking `Components` so `this.Components.len() <= i` terminates the loop cleanly on the next check.
+- **Inputs:** Receiver `Actor` (`this`), filter class `BaseClass`, and output variable `Component`.
+- **Observable results:**
+  - When `BaseClass` is `None`, yields zero iterations.
+  - Otherwise yields each non-null entry in `this.Components` whose class satisfies `IsA(BaseClass)`, in ascending
+    0-based index order, terminating once the cursor reaches or exceeds the live array length (leaving `Component = None`
+    on exit).
+- **Side effects and observable ordering constraints:**
+  - The iterator holds only a live 0-based cursor index (starting at `0`) rather than a pre-copied snapshot of
+    `this.Components`.
+  - Before each body invocation, the output variable is cleared to `None` and the cursor advances across the live
+    `this.Components` array until a non-null `IsA(BaseClass)` match is found (storing the match in `Component` and
+    leaving the cursor positioned at the next index) or the live length is exhausted.
+  - Because the cursor is not adjusted when the loop body mutates `this.Components`, elements appended during iteration
+    are visited once the cursor reaches them, removing an element at or before the current position shifts later entries
+    left (skipping the entry that moves into the already-consumed slot), and shrinking `this.Components` to or below the
+    cursor ends iteration on the next check.
 
 **Host implementation guidance:**
 
 - Because `ow-vm`'s current `IteratorResult` API accepts a pre-collected list of values rather than a stateful per-step
   callback, detecting a `Components` mutation after a loop body and refusing is a **host VM iterator-API limitation
   (`NotPorted`)**, not unread native behavior (`NotRead`). Once `ow-vm` supports stateful step-iterators, `ComponentList`
-  can implement the exact live cursor rule above with zero refusal.
+  can implement the live cursor contract above with zero refusal.
 
 ### 3.3 `Controller.IsUsingVehicle(bool bCheckDrivenVehicle)` across all 21 `Pawn` subclasses (closes AT2, AT3, AT4)
 
 Status: **UNVERIFIED** in the running game (high confidence from binary inspection).
 
-`Engine.Controller.IsUsingVehicle(bool bCheckDrivenVehicle)` executes the following exact logic:
-
-1. If `this.Pawn` is null (`None`): return `false`.
-2. Queries the vehicle-cast virtual (`Engine.Pawn.GetAVehicle`) on `this.Pawn`:
-   - If the returned vehicle reference is non-null: return `true`.
-3. Otherwise, if `bCheckDrivenVehicle` is true **and** `this.Pawn.DrivenVehicle` is non-null:
-   - Queries the exact same `Engine.Pawn.GetAVehicle` virtual on `this.Pawn.DrivenVehicle`:
-   - If the returned vehicle reference is non-null: return `true`.
-4. Otherwise: return `false`.
+- **Inputs:** Receiver `Controller` (`this`) and boolean flag `bCheckDrivenVehicle`.
+- **Observable results:**
+  - Returns `false` when `this.Pawn` is `None`.
+  - Returns `true` when `Engine.Pawn.GetAVehicle()` on `this.Pawn` is non-null.
+  - Otherwise, when `bCheckDrivenVehicle` is true and `this.Pawn.DrivenVehicle` is non-null, returns `true` if
+    `Engine.Pawn.GetAVehicle()` on `this.Pawn.DrivenVehicle` is non-null, and `false` otherwise.
+  - Returns `false` in all other cases.
+- **Side effects and observable ordering constraints:**
+  - Pure read-only query; no fields are modified and no lazy package loads occur.
+  - `this.Pawn` is tested before inspecting `bCheckDrivenVehicle` or `this.Pawn.DrivenVehicle` (so when `this.Pawn`
+    itself satisfies `GetAVehicle()`, `DrivenVehicle` is not queried).
 
 **Exhaustive census of all 21 `Pawn` subclasses across all 9 cooked script packages:**
 
-Every single native `Pawn` class in `Borderlands2.exe` (19 native dispatch tables covering all 20 native `Pawn` classes,
-plus 1 script-only subclass `WillowVehicle_Turret` inheriting `WillowVehicle`) uses one of **only two** behaviors for
+Every native `Pawn` class in `Borderlands2.exe` (19 native dispatch tables covering all 20 native `Pawn` classes, plus 1
+script-only subclass `WillowVehicle_Turret` inheriting `WillowVehicle`) uses one of **only two** behaviors for
 `GetAVehicle()`:
 
 - **Returns null (`false`) — all 11 non-`Vehicle` `Pawn` subclasses:**
@@ -167,60 +174,58 @@ There are **zero** exceptions and **zero** custom `GetAVehicle()` overrides anyw
 **Host implementation guidance:**
 
 - Replace the 3-class `ON_FOOT` allowlist with a direct `Engine.Vehicle` inheritance check (`is_a(class, Engine.Vehicle)`):
-  1. If `this.Pawn` is null: return `false`.
-  2. Check `this.Pawn` is resident (an unloaded/failed `Pawn` handle reclassifies from `NotRead` to `NotPorted` —
-     AT2; note that if `Pawn` is an `Engine.Vehicle`, `DrivenVehicle` does not even need to be read!).
-  3. If `is_a(pawn_class, Engine.Vehicle)`: return `true` (closes AT3 for all 21 `Pawn` classes and any script
-     subclass!).
-  4. Validate `DrivenVehicle` is declared as an object on `Pawn` (else script error). If `bCheckDrivenVehicle` is
-     true and `Pawn.DrivenVehicle` is non-null: return `is_a(driven_vehicle_class, Engine.Vehicle)` (closes AT4;
-     checking the object's class chain in the heap requires no property-slot load on `DrivenVehicle`).
-  5. Otherwise return `false`.
+  - When `this.Pawn` is null, return `false`.
+  - Require `this.Pawn` to be resident (an unloaded or failed `Pawn` handle reclassifies from `NotRead` to `NotPorted` —
+    AT2; when `Pawn` is an `Engine.Vehicle`, `DrivenVehicle` does not need to be read).
+  - Return `true` immediately when `is_a(pawn_class, Engine.Vehicle)` (closes AT3 for all 21 `Pawn` classes and any
+    script subclass).
+  - Otherwise validate `DrivenVehicle` is declared as an object on `Pawn` (else script error); when `bCheckDrivenVehicle`
+    is true and `Pawn.DrivenVehicle` is non-null, return `is_a(driven_vehicle_class, Engine.Vehicle)` (closes AT4;
+    checking the object's class chain in the heap requires no property-slot load on `DrivenVehicle`). Otherwise return
+    `false`.
 
 ### 3.4 `Actor.SetOwner(Actor NewOwner)` post-event owner-visibility refresh (closes AT5, AT6)
 
 Status: **UNVERIFIED** in the running game (high confidence from binary inspection).
 
-`Engine.Actor.SetOwner(Actor NewOwner)` executes in this exact order:
-
-1. **Guards:** If `this.Owner == NewOwner`, or `this.bDeleteMe` is true, or `this` is pending kill: return immediately
-   (no-op).
-2. **Cycle guard:** If `NewOwner` is non-null and `NewOwner.IsOwnedBy(this)` is true: return immediately (no-op).
-3. **`LostChild`:** If `OldOwner` is non-null, dispatches `OldOwner.LostChild(this)`. If `this.Owner != OldOwner`
-   after the script event returns, stop and return immediately.
-4. **Assignment and `GainedChild`:** Writes `this.Owner = NewOwner`. If `NewOwner` is non-null, dispatches
-   `NewOwner.GainedChild(this)`. If `this.Owner != NewOwner` after the script event returns, stop and return
-   immediately.
-5. **Post-event owner-visibility refresh (runs live on post-event state):**
-   - Iterates `this.AllComponents` live from index 0 to `this.AllComponents.len() - 1` (there is **no** pre-event
-     snapshot and **no** comparison against pre-event state!).
-   - For each non-null entry `comp` whose class is `Engine.PrimitiveComponent` (or a subclass):
-     - If `this.bOnlyOwnerSee` is true **or** `comp.bOnlyOwnerSee` is true **or** `comp.bOwnerNoSee` is true:
-       - Executes `BeginDeferredReattach()` inline on `comp`:
-         1. Sets **`comp.bNeedsReattach = true`** (confirmed directly from the `ActorComponent` bool word — no longer
-            "by fit").
-         2. If `comp.Owner` is null: enqueues `comp` onto the world's global deferred-reattach list (does **not** read
-            `comp.Scene`).
-         3. Else if `comp.Owner` has `bStatic` or `bTickIsDisabled` set, and `!comp.Owner.bDeleteMe`, and `comp.Owner`
-            is not pending kill, and `comp.Owner` is neither a class default object nor an archetype: immediately
-            invokes `comp.Owner.UpdateComponentsInternal(false)`.
-6. **Dirty flag:** Sets `this.bNetDirty = true` on `this`.
+- **Inputs:** Receiver `Actor` (`this`) and target owner `NewOwner` (may be `None`).
+- **Observable results:** No return value. The call is an immediate no-op with no script events and no field writes when
+  any of the following holds: `this.Owner == NewOwner`, `this.bDeleteMe` is true, `this` is pending kill, or `NewOwner`
+  is non-null and `NewOwner.IsOwnedBy(this)` is true (ownership cycle).
+- **Side effects and observable ordering constraints:**
+  - **Event and assignment ordering:** When the guards pass and `OldOwner` is non-null, `OldOwner.LostChild(this)` runs
+    first; if `LostChild` changes `this.Owner` away from `OldOwner`, `SetOwner` stops immediately without writing
+    `NewOwner`, calling `GainedChild`, refreshing components, or setting `bNetDirty`. Otherwise `this.Owner` is assigned
+    `NewOwner`, and when `NewOwner` is non-null, `NewOwner.GainedChild(this)` runs next; if `GainedChild` changes
+    `this.Owner` away from `NewOwner`, `SetOwner` stops immediately without refreshing components or setting `bNetDirty`.
+  - **Live post-event owner-visibility refresh:** Strictly **after** both `LostChild` and `GainedChild` return with
+    `this.Owner == NewOwner`, `SetOwner` walks `this.AllComponents` live from index `0` to the post-event length (there
+    is no pre-event snapshot and no comparison against pre-event state). Every non-null `Engine.PrimitiveComponent`
+    subclass entry for which `this.bOnlyOwnerSee || comp.bOnlyOwnerSee || comp.bOwnerNoSee` holds receives deferred
+    reattach (`BeginDeferredReattach`):
+    - Marks `comp.bNeedsReattach = true` (confirmed directly from binary inspection, no longer by fit).
+    - When `comp.Owner` is `None`, enqueues `comp` onto the world's global deferred-reattach list without inspecting
+      `comp.Scene`.
+    - When `comp.Owner` is non-null, live (`!bDeleteMe`, not pending kill), non-template (neither class default object
+      nor archetype), and has `bStatic` or `bTickIsDisabled` set, invokes `comp.Owner.UpdateComponentsInternal(false)`
+      immediately.
+  - **Net-dirty mark:** After the post-event component refresh completes, sets `this.bNetDirty = true`.
 
 **Host implementation guidance:**
 
 - **Closing AT5 (`REFRESH_CHANGED`):** Remove the equality comparison (`refresh_plan(c.vm, actor)? != refresh`) after
   `LostChild`/`GainedChild`. Instead, build the post-event `post_refresh = refresh_plan(c.vm, actor)?` directly on the
   state left by `LostChild`/`GainedChild`, write `bNeedsReattach = true` on every component in `post_refresh`, and
-  write `bNetDirty = true` on `actor`! (Keeping the pre-write schema/preflight check before `set_owner_completed` is
+  write `bNetDirty = true` on `actor`. (Keeping the pre-write schema/preflight check before `set_owner_completed` is
   still fine for clean pre-write error reporting, as long as a post-event change to `AllComponents` or visibility flags
   is applied rather than refused.)
 - **Closing AT6 (`reattach_check` delegation):**
-  - Inside `Actor.SetOwner`'s inline `BeginDeferredReattach`, `comp.Scene` is never inspected when `comp.Owner == None`
+  - Inside `Actor.SetOwner`'s deferred reattach handling, `comp.Scene` is never inspected when `comp.Owner == None`
     (the game only enqueues `comp` onto the global deferred-reattach list; refusing an unported global deferred-reattach
     queue for `comp.Owner == None` is `NotPorted`, not `NotRead`).
   - When `comp.Owner` is non-null: an unloaded/short-slot owner is a host residency boundary (`NotPorted`), and a live
     `bStatic`/`bTickIsDisabled` owner triggering immediate `UpdateComponentsInternal(false)` is `NotPorted` until
-    wired (matching `NATIVE_COMPONENT_ATTACH_AND_HIT_REGION_CAP_GAPS.md` section 2.2).
+    wired (consistent with `NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md` section 2).
 
 ---
 
