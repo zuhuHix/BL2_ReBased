@@ -372,12 +372,6 @@ fn read_ai_range(vm: &Vm, o: ObjRef, field: &str) -> Result<(f32, f32), VmError>
     Ok((out[0], out[1]))
 }
 
-/// Planned ST2 rotation writes (`Pawn.DesiredRotation = Pawn.Rotation`, then `Controller.SetRotation(Pawn.Rotation)`).
-struct RotationWrite {
-    desired_rot: Value,
-    controller_plan: crate::bleed_natives::SetRotationPlan,
-}
-
 /// The plan of a set-stance that changes something.
 struct Plan {
     stance: ObjRef,
@@ -386,7 +380,9 @@ struct Plan {
     exit: Option<Route>,
     enter: Option<Route>,
     can_crouch: bool,
-    rotation: Option<RotationWrite>,
+    /// Whether aim eligibility transitioned from `true` to `false` (ST2 rotation sync runs against live state after
+    /// `OnExitStance` / `OnEnterStance`).
+    sync_rotation: bool,
     aim_offset: Option<Option<ObjRef>>,
     controls: Vec<ControlWrite>,
 }
@@ -530,26 +526,18 @@ fn plan_set(vm: &Vm, pawn: ObjRef, source: ObjRef, stance: Option<ObjRef>) -> Re
         boolean(vm, archetype, "bCanCrouch")?
     };
     // 9. The rotation branch (ST2, NATIVE_STANCE_AND_DEATH_TOSS_GAPS.md §2.2):
-    //    `Pawn.DesiredRotation = Pawn.Rotation` and `Controller.SetRotation(Pawn.Rotation)` sharing the landed
-    //    `Actor.SetRotation` preflight and commit logic (`crate::bleed_natives::plan_set_rotation` /
-    //    `apply_set_rotation`).
+    //    Write-free preflight of `Pawn.DesiredRotation = Pawn.Rotation` and `Controller.SetRotation(Pawn.Rotation)`
+    //    via the landed `Actor.SetRotation` preflight; `apply()` re-reads live `Controller` / `Rotation` after
+    //    `OnExitStance` / `OnEnterStance` fire.
     let after = aim_test(vm, pawn, Some(stance), aim_offset)?;
-    let rotation = if let Some(ctrl) = object(vm, pawn, "Controller")?
-        && before
-        && !after
-    {
+    let sync_rotation = before && !after;
+    if sync_rotation && let Some(ctrl) = object(vm, pawn, "Controller")? {
         resident(vm, ctrl)?;
         let (pawn_rot, _) = read_rotator(vm, pawn, "Rotation")?;
-        let (_, desired_rot) = build_rotator_for(vm, pawn, "DesiredRotation", pawn_rot)?;
+        let _ = build_rotator_for(vm, pawn, "DesiredRotation", pawn_rot)?;
         let (_, controller_rot) = build_rotator_for(vm, ctrl, "Rotation", pawn_rot)?;
-        let controller_plan = crate::bleed_natives::plan_set_rotation(vm, ctrl, controller_rot)?;
-        Some(RotationWrite {
-            desired_rot,
-            controller_plan,
-        })
-    } else {
-        None
-    };
+        let _ = crate::bleed_natives::plan_set_rotation(vm, ctrl, controller_rot)?;
+    }
     // 10. The aim-offset refresh.
     let wanted = match name(vm, stance, "AimOffsetName")? {
         n if n == ow_object::ids::NameId::NONE => name(vm, source, "AimOffsetNodeName")?,
@@ -595,7 +583,7 @@ fn plan_set(vm: &Vm, pawn: ObjRef, source: ObjRef, stance: Option<ObjRef>) -> Re
         exit,
         enter,
         can_crouch,
-        rotation,
+        sync_rotation,
         aim_offset: aim,
         controls,
     }))
@@ -690,9 +678,16 @@ fn apply(vm: &mut Vm, pawn: ObjRef, plan: Plan) -> Result<(), VmError> {
         write(vm, pawn, "CurrentStance", Value::Object(Some(plan.stance)))?;
         fire(vm, &plan.enter, ENTER)?;
         write(vm, pawn, "bCanCrouch", Value::Bool(plan.can_crouch))?;
-        if let Some(rot) = plan.rotation {
-            write(vm, pawn, "DesiredRotation", rot.desired_rot)?;
-            crate::bleed_natives::apply_set_rotation(vm, rot.controller_plan)?;
+        if plan.sync_rotation
+            && let Some(live_ctrl) = object(vm, pawn, "Controller")?
+        {
+            let (live_pawn_rot, _) = read_rotator(vm, pawn, "Rotation")?;
+            let (_, live_desired_rot) = build_rotator_for(vm, pawn, "DesiredRotation", live_pawn_rot)?;
+            write(vm, pawn, "DesiredRotation", live_desired_rot)?;
+            resident(vm, live_ctrl)?;
+            let (_, live_controller_rot) = build_rotator_for(vm, live_ctrl, "Rotation", live_pawn_rot)?;
+            let live_plan = crate::bleed_natives::plan_set_rotation(vm, live_ctrl, live_controller_rot)?;
+            crate::bleed_natives::apply_set_rotation(vm, live_plan)?;
         }
         if let Some(aim) = plan.aim_offset {
             write(vm, pawn, "AimOffset", Value::Object(aim))?;

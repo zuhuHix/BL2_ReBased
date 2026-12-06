@@ -1435,3 +1435,108 @@ fn sol_r1_post_event_ai_hooks_re_read_live_state_and_mark_partial_writes() {
         assert_eq!(e.get(mind, "FacingPolicy"), Value::Byte(2), "Hook 1 failure must stop before Hook 2");
     }
 }
+
+/// Sol r2 High (`crates/ow-combat/src/stance.rs`): ST2 rotation sync re-reads live `Pawn.Controller`, `Pawn.Rotation`,
+/// and controller guards AFTER `OnExitStance`/`OnEnterStance` fire instead of applying a pre-event cached plan.
+#[test]
+fn sol_r2_post_event_controller_rotation_re_reads_live_state() {
+    let setup_player_with_enter = || {
+        let mut e = env();
+        let (b, five) = e.body("Body");
+        let p = e.pawn(b);
+        e.set(p, "CurrentStance", Value::Object(Some(five[1])));
+        e.set(five[0], "bCanUseAimOffsets", Value::Bool(false));
+        let provider = e.make(e.bare, "EnterProvider");
+        e.set(five[0], "BehaviorProviderDefinition", Value::Object(Some(provider)));
+        let reg = e.vm.find_function(ow_behavior::kernel::natives::REGISTER_CONSUMER).unwrap();
+        let handle = e.vm.call(reg, None, vec![Value::Object(Some(p))]).unwrap().ret;
+        e.set(p, "ConsumerHandle", handle);
+        (e, five, p)
+    };
+
+    // 1. OnEnterStance marks the controller deleted (`bDeleteMe = true`): Pawn.DesiredRotation still updates,
+    //    and the deleted controller's Rotation is NOT overwritten.
+    {
+        let (mut e, five, p) = setup_player_with_enter();
+        let ctrl = e.make(e.controller, "CtrlDeletedInEvent");
+        let pawn_rot = e.rot(1024, 16384, -512);
+        let orig_ctrl_rot = e.rot(7, 8, 9);
+        e.set(p, "Rotation", pawn_rot.clone());
+        e.set(p, "DesiredRotation", e.rot(0, 0, 0));
+        e.set(ctrl, "bMovable", Value::Bool(true));
+        e.set(ctrl, "Rotation", orig_ctrl_rot.clone());
+        e.set(p, "Controller", Value::Object(Some(ctrl)));
+        set_on_fire(Some(Box::new(move |vm, event, _| {
+            if event == ENTER {
+                write(vm, ctrl, "bDeleteMe", Value::Bool(true))?;
+            }
+            Ok(())
+        })));
+        e.run(p).unwrap();
+        set_on_fire(None);
+        assert_eq!(e.get(p, "CurrentStance"), Value::Object(Some(five[0])));
+        assert_eq!(e.get(p, "DesiredRotation"), pawn_rot, "Pawn.DesiredRotation written cleanly");
+        assert_eq!(e.get(ctrl, "Rotation"), orig_ctrl_rot, "deleted controller Rotation must NOT be overwritten");
+    }
+
+    // 2. OnEnterStance swaps Pawn.Controller (ctrl_old -> ctrl_new) and updates Pawn.Rotation:
+    //    Pawn.DesiredRotation and ctrl_new.Rotation receive the live Pawn.Rotation; ctrl_old stays untouched.
+    {
+        let (mut e, five, p) = setup_player_with_enter();
+        let ctrl_old = e.make(e.controller, "CtrlOld");
+        let ctrl_new = e.make(e.controller, "CtrlNew");
+        let old_ctrl_rot = e.rot(11, 22, 33);
+        let live_pawn_rot = e.rot(2048, 32768, 64);
+        e.set(p, "Rotation", e.rot(100, 200, 300));
+        e.set(p, "DesiredRotation", e.rot(0, 0, 0));
+        e.set(ctrl_old, "bMovable", Value::Bool(true));
+        e.set(ctrl_old, "Rotation", old_ctrl_rot.clone());
+        e.set(ctrl_new, "bMovable", Value::Bool(true));
+        e.set(ctrl_new, "Rotation", e.rot(0, 0, 0));
+        e.set(p, "Controller", Value::Object(Some(ctrl_old)));
+        let rot_in_event = live_pawn_rot.clone();
+        set_on_fire(Some(Box::new(move |vm, event, _| {
+            if event == ENTER {
+                write(vm, p, "Controller", Value::Object(Some(ctrl_new)))?;
+                write(vm, p, "Rotation", rot_in_event.clone())?;
+            }
+            Ok(())
+        })));
+        e.run(p).unwrap();
+        set_on_fire(None);
+        assert_eq!(e.get(p, "CurrentStance"), Value::Object(Some(five[0])));
+        assert_eq!(e.get(p, "DesiredRotation"), live_pawn_rot);
+        assert_eq!(e.get(ctrl_new, "Rotation"), live_pawn_rot, "swapped live controller receives live rotation");
+        assert_eq!(e.get(ctrl_old, "Rotation"), old_ctrl_rot, "old controller must NOT be overwritten");
+    }
+
+    // 3. OnEnterStance sets bCollideActors = true on controller (no headless no-geometry service):
+    //    Pawn.DesiredRotation is written first, then Actor.SetRotation refuses with after_partial_writes().
+    {
+        let (mut e, _five, p) = setup_player_with_enter();
+        let ctrl = e.make(e.controller, "CtrlBecomesColliding");
+        let pawn_rot = e.rot(400, 500, 600);
+        e.set(p, "Rotation", pawn_rot.clone());
+        e.set(p, "DesiredRotation", e.rot(0, 0, 0));
+        e.set(ctrl, "bMovable", Value::Bool(true));
+        e.set(ctrl, "Rotation", e.rot(0, 0, 0));
+        e.set(p, "Controller", Value::Object(Some(ctrl)));
+        set_on_fire(Some(Box::new(move |vm, event, _| {
+            if event == ENTER {
+                write(vm, ctrl, "bCollideActors", Value::Bool(true))?;
+            }
+            Ok(())
+        })));
+        match e.run(p) {
+            Err(VmError::NotYet(n)) => {
+                assert_eq!(n.missing, Missing::NotRead);
+                assert!(n.what.contains("Actor.SetRotation"), "{n}");
+                assert!(ow_core::notyet::is_partial_writes(&n.to_string()), "must mark after_partial_writes: {n}");
+            }
+            other => panic!("expected post-event Actor.SetRotation NotRead(after_partial_writes), got {other:?}"),
+        }
+        set_on_fire(None);
+        assert_eq!(e.get(p, "DesiredRotation"), pawn_rot, "DesiredRotation written before Controller.SetRotation");
+        assert_eq!(e.get(ctrl, "Rotation"), e.rot(0, 0, 0), "refused controller Rotation unchanged");
+    }
+}
