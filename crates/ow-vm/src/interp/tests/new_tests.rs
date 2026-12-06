@@ -211,6 +211,12 @@ fn core() -> Vec<u8> {
     let mut inh_exp = Export::new(plain, "InheritedSkippedPlain", inh_payload);
     inh_exp.archetype = skipped_plain;
     t.p.add_export_with(inh_exp);
+    let mut clean_payload = ints(&[0]);
+    clean_payload.extend_from_slice(&t.p.int_tag("Count", 42));
+    clean_payload.extend_from_slice(&t.none);
+    let mut clean_exp = Export::new(plain, "CleanOverridePlain", clean_payload);
+    clean_exp.archetype = skipped_plain;
+    t.p.add_export_with(clean_exp);
     let _ = sub;
     t.build()
 }
@@ -928,26 +934,24 @@ fn skipped_template_properties_and_undefined_subobject_class_refuse_write_free()
         assert_eq!(r.marks(), before, "cooked inherited decode-skip refusal must be write-free");
     }
 
-    // 3. Runtime archetype-inherited decode skip on `Count`.
+    // 3. Derived export with clean whole-slot override on `Count` clears ancestor taint and constructs cleanly.
     {
         let mut r = run(ParityMode::Off);
         r.built("Core.Plain");
-        let skipped = r
+        let clean = r
             .vm
             .defs
-            .find(&mut r.vm.space, &ObjectPath::parse("Core.SkippedPlain").unwrap())
+            .find(&mut r.vm.space, &ObjectPath::parse("Core.CleanOverridePlain").unwrap())
             .unwrap()
             .unwrap();
-        let plain = r.class("Core.Plain");
-        let clone_tpl = r.vm.instantiate(plain, "RuntimeCloneOfSkipped").unwrap();
-        r.vm.space.heap.get_mut(clone_tpl).unwrap().archetype = Some(skipped);
         let foo = r.object("Core.Foo");
         let f = r.vm.find_function("Core.Foo.MakePlain").unwrap();
-        let before = r.marks();
-        let n = not_yet(r.vm.call(f, Some(foo), vec![Value::Object(Some(clone_tpl))]));
-        assert_eq!(n.missing, Missing::NotRead);
-        assert!(n.what.contains("Count"), "{n:?}");
-        assert_eq!(r.marks(), before, "runtime archetype decode-skip refusal must be write-free");
+        let made = match r.vm.call(f, Some(foo), vec![Value::Object(Some(clean))]).unwrap().ret {
+            Value::Object(Some(o)) => o,
+            other => panic!("expected constructed Plain object, got {other:?}"),
+        };
+        let count_slot = r.slot(made, "Count");
+        assert_eq!(r.vm.space.heap.get(made).unwrap().slots[count_slot], Value::Int(42));
     }
 
     // 4. Owned component whose runtime class is an undefined stub refuses write-free (`NEW_CLASSIFY_NOT_LOADED`).
