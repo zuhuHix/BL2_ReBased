@@ -234,9 +234,9 @@ pub fn summary_schema(vm: &Vm, pipeline: ObjRef, what: &str) -> Result<(ow_objec
     Ok((ty, first))
 }
 
-/// `AdjustDamage`'s reset at entry (NATIVE_LINKS_13_14.md section 5; Off only, UNVERIFIED): the whole summary zeroed,
-/// then all eight bytes of both tag lists set to 255. One write; checked first.
-pub(crate) fn reset_summary(vm: &mut Vm, pipeline: ObjRef) -> Result<(), VmError> {
+/// Builds `AdjustDamage`'s freshly reset `DamageEventSummary` in memory (NATIVE_LINKS_13_14.md section 5; Off only,
+/// UNVERIFIED): zeroed, then all eight bytes of both tag lists set to 255. Reads only.
+fn fresh_summary(vm: &Vm, pipeline: ObjRef) -> Result<Value, VmError> {
     let (ty, first) = summary_schema(vm, pipeline, "WillowDamagePipeline.AdjustDamage")?;
     let mut v = vm.space.classes.zero_value(&ow_object::layout::PropKind::Struct(ty));
     let s = v.struct_mut().ok_or_else(|| error("combat hit: the summary's zero value is not a struct"))?;
@@ -245,6 +245,14 @@ pub(crate) fn reset_summary(vm: &mut Vm, pipeline: ObjRef) -> Result<(), VmError
             s.fields[i + k] = Value::Byte(TAG_END);
         }
     }
+    Ok(v)
+}
+
+/// `AdjustDamage`'s reset at entry (NATIVE_LINKS_13_14.md section 5; Off only, UNVERIFIED): the whole summary zeroed,
+/// then all eight bytes of both tag lists set to 255. One write; checked first.
+#[cfg(test)]
+pub(crate) fn reset_summary(vm: &mut Vm, pipeline: ObjRef) -> Result<(), VmError> {
+    let v = fresh_summary(vm, pipeline)?;
     crate::hit::access::set(vm, pipeline, "DamageSummary", v)?;
     Ok(())
 }
@@ -376,16 +384,25 @@ fn protection_applies(vm: &Vm, victim: ObjRef, instigator: Option<ObjRef>) -> Re
 
 /// `WillowDamagePipeline.AdjustDamage(out IncomingDamage, out DamageSeverityPercent, DamagedActor, DamageInstigator,
 /// HitLocation, DamageSource, out HitMomentum, out HitInfo)` returning the summary (module documentation). In Off the
-/// summary's declarations are checked ([`check_stage_fields`]) and the summary reset first ([`reset_summary`], lane
-/// IMPL-LINKS-13-14), so a later refusal carries the partial-writes prefix.
+/// summary's declarations are checked ([`check_stage_fields`]) and the freshly reset summary is built in memory
+/// ([`fresh_summary`]) so stage preflights (including stage 10 `SHIELD_ABSORBED_AMMO`, penetration, and depletion, plus
+/// stage 15) run before `pipeline.DamageSummary` is mutated; any refusal after an actual write/load/draw carries the
+/// partial-writes prefix via `after_counted_writes`.
 pub fn adjust_damage(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     if c.vm.parity != ParityMode::Off {
-        return adjust_damage_stages(c, None);
+        return adjust_damage_stages(c, None, None);
     }
     let pipeline = this(c, "AdjustDamage")?;
-    // Review of #824 (Sol, r1 + r2): enforce Off residency and read Off victim health BEFORE `reset_summary` so a
-    // cold victim, instigator, or health-pool manager/slot returns `NotRead` without erasing `DamageSummary`.
+    // Review of #824 (Sol, r1 + r2) and #840 (Sol, r2 + r3): enforce Off residency (including `pipeline.DamageTypeDef`
+    // before stage 4 can trigger a lazy load), read Off victim health, and build the reset `DamageSummary` in memory
+    // BEFORE stages run so preflight refusals (including stage 10 `SHIELD_ABSORBED_AMMO`) leave
+    // `pipeline.DamageSummary` untouched and unmarked.
     crate::links5_13_14::check_resident(c.vm, pipeline)?;
+    if let Some(p) = c.vm.space.prop(c.vm.space.heap.get(pipeline)?.class, "DamageTypeDef")
+        && let Value::Object(Some(dt)) = c.vm.space.read(pipeline, ow_object::ids::PropAddr::scalar(p))?
+    {
+        crate::links5_13_14::check_resident(c.vm, *dt)?;
+    }
     if let Some(v) = arg_object(c, 2)? {
         crate::links5_13_14::check_resident(c.vm, v)?;
     }
@@ -398,12 +415,18 @@ pub fn adjust_damage(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
         Some(v) => Some(crate::links5_13_14::victim_health_off(c.vm, v)?),
         None => Some((0.0, 0.0)),
     };
-    reset_summary(c.vm, pipeline)?;
-    adjust_damage_stages(c, pre_health).map_err(ow_world::pools::after_partial_writes)
+    let initial_summary = fresh_summary(c.vm, pipeline)?;
+    let before = ow_world::pools::Counters::read(c.vm);
+    adjust_damage_stages(c, pre_health, Some(initial_summary))
+        .map_err(|e| ow_world::pools::after_counted_writes(c.vm, before, e))
 }
 
 /// [`adjust_damage`]'s stages.
-fn adjust_damage_stages(c: &mut NativeCall<'_>, pre_health: Option<(f32, f32)>) -> Result<Value, VmError> {
+fn adjust_damage_stages(
+    c: &mut NativeCall<'_>,
+    pre_health: Option<(f32, f32)>,
+    initial_summary: Option<Value>,
+) -> Result<Value, VmError> {
     let pipeline = this(c, "AdjustDamage")?;
     let victim = arg_object(c, 2)?;
     let instigator = arg_object(c, 3)?;
@@ -418,11 +441,15 @@ fn adjust_damage_stages(c: &mut NativeCall<'_>, pre_health: Option<(f32, f32)>) 
     };
     let mut damage = to_f32(number(c.arg(0)?));
     let vm = &mut *c.vm;
-    let Some(mut summary) = get(vm, pipeline, "DamageSummary")? else {
-        return Err(error(format!(
-            "combat hit: {} has no property DamageSummary",
-            crate::hit::access::class_name(vm, pipeline)
-        )));
+    let reset_summary_val = initial_summary.clone();
+    let mut summary = match initial_summary {
+        Some(s) => s,
+        None => get(vm, pipeline, "DamageSummary")?.ok_or_else(|| {
+            error(format!(
+                "combat hit: {} has no property DamageSummary",
+                crate::hit::access::class_name(vm, pipeline)
+            ))
+        })?,
     };
     // A summary field the struct does not declare is left out, as the C++ `store` leaves it.
     let store = |vm: &Vm, summary: &mut Value, name: &str, v: Value| {
@@ -866,6 +893,12 @@ fn adjust_damage_stages(c: &mut NativeCall<'_>, pre_health: Option<(f32, f32)>) 
         vm.space
             .heap
             .check_write_in(&vm.space.classes, pipeline, ow_object::ids::PropAddr::scalar(sum_prop), &[], &summary)?;
+        // Review of #840 (Sol, r3): publish the freshly reset `DamageSummary` after all preflights pass and before
+        // commit dispatches callbacks (e.g. `ShieldPrimedStateChanged`), while preflight refusals above leave
+        // `pipeline.DamageSummary` untouched.
+        if let Some(reset_val) = reset_summary_val {
+            crate::hit::access::set(vm, pipeline, "DamageSummary", reset_val)?;
+        }
         if let Some(p) = &prot_plan {
             damage = crate::shield_stage::commit_protection(vm, p)?;
             store(vm, &mut summary, "ProtectionTimerReduction", Value::Float(prot_before - damage));

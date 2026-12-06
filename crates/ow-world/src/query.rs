@@ -71,6 +71,10 @@ pub enum QueryKind {
     WorldController,
     /// FIX-ATTR-RESOLVERS-OFF (decision 2026-11-16-80).
     ControllerPool,
+    /// IMPL-MAYA-RESOLVERS-AND-EVALUATORS (decision 2026-12-04-31, #848 section 3.3).
+    StatusEffectsComponent,
+    /// IMPL-MAYA-RESOLVERS-AND-EVALUATORS (decision 2026-12-04-31, #848 section 3.4).
+    CurrentProficiencySkillDefinition,
 }
 
 impl QueryKind {
@@ -87,12 +91,14 @@ impl QueryKind {
             EngineQuery::LocalPlayerPool { .. } => QueryKind::LocalPlayerPool,
             EngineQuery::WorldController { .. } => QueryKind::WorldController,
             EngineQuery::ControllerPool { .. } => QueryKind::ControllerPool,
+            EngineQuery::StatusEffectsComponent => QueryKind::StatusEffectsComponent,
+            EngineQuery::CurrentProficiencySkillDefinition => QueryKind::CurrentProficiencySkillDefinition,
             _ => return None,
         })
     }
 
     /// The layer that answers this kind, for the `NotYet` of a kind with no handler.
-    fn layer(self) -> &'static str {
+    pub(crate) fn layer(self) -> &'static str {
         match self {
             QueryKind::ResourcePool => "ow-world pools (lane W5-POOLS)",
             QueryKind::EquippedInventory | QueryKind::Inventory => "ow-inventory (lane W5-EQUIP)",
@@ -109,6 +115,14 @@ impl QueryKind {
             QueryKind::ControllerPool => {
                 "a controller's pool for a resource (the controller virtual and the provider method are not read: \
                  NATIVE_ATTR_RESOLVERS.md section 4, decision 2026-11-16-80)"
+            }
+            QueryKind::StatusEffectsComponent => {
+                "a status-effects component handler (IStatusEffectTarget.GetStatusEffectsComponent: \
+                 NATIVE_KILL_XP_AND_MAYA_RESOLVERS.md section 3.3, decision 2026-12-04-31)"
+            }
+            QueryKind::CurrentProficiencySkillDefinition => {
+                "ow-skills (ow_skills::tree::register_current_proficiency_skill_query: \
+                 NATIVE_KILL_XP_AND_MAYA_RESOLVERS.md section 3.4, decision 2026-12-04-31)"
             }
             QueryKind::PlayerController | QueryKind::AttributeContextSource => {
                 "a handler for this query (the engine rule is not read: NATIVE_ATTRIBUTES.md sections 5, 10)"
@@ -719,5 +733,31 @@ mod tests {
         drop(held);
         assert_eq!(vm.globals().unwrap(), o);
         assert!(install(&mut vm).is_err(), "a second install is refused");
+    }
+
+    #[test]
+    fn maya_query_kinds_are_recognized_and_report_layer_absent_when_unregistered() {
+        let (mut vm, o) = vm_with_object();
+        let _q = install(&mut vm).unwrap();
+        assert_eq!(
+            QueryKind::of(&EngineQuery::StatusEffectsComponent),
+            Some(QueryKind::StatusEffectsComponent)
+        );
+        assert_eq!(
+            QueryKind::of(&EngineQuery::CurrentProficiencySkillDefinition),
+            Some(QueryKind::CurrentProficiencySkillDefinition)
+        );
+        for query in [
+            EngineQuery::StatusEffectsComponent,
+            EngineQuery::CurrentProficiencySkillDefinition,
+        ] {
+            match vm.engine_query(query.clone(), o).unwrap_err() {
+                AttrError::NotYet(n) => assert!(
+                    matches!(n.missing, Missing::LayerAbsent(_)),
+                    "expected LayerAbsent for unregistered {query:?}, got {n:?}"
+                ),
+                other => panic!("expected NotYet(LayerAbsent) for {query:?}, got {other:?}"),
+            }
+        }
     }
 }

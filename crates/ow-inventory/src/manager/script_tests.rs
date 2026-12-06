@@ -223,3 +223,74 @@ fn a_literal_none_base_class_through_the_vm_is_not_yet() {
         other => panic!("expected NotYet, got {other:?}"),
     }
 }
+
+/// Regression (Sol r1, spec section 2.3): `ItemActors` steps lazily one entry at a time.
+/// - A resident match followed by an unloaded entry succeeds when the loop body returns early (`FirstMatch` with
+///   `bOnly = false`), without dereferencing the unloaded entry.
+/// - Continuing past that first match (`bOnly = true` with `first.bReadied = false`) hits the unloaded entry on
+///   `IteratorNext` and marks the `NotYet` with `after_partial_writes`.
+/// - An unloaded first entry fails before any yield, without `after_partial_writes`.
+#[test]
+fn item_actors_steps_lazily_past_early_break_and_marks_post_yield_refusals() {
+    let mut x = fixture();
+    let first = x.obj("ToyItem", "First");
+    let unloaded = x.obj("ToyItem", "Unloaded");
+    x.vm.space.heap.get_mut(unloaded).unwrap().slots.clear();
+    x.set(first, "Inventory", Value::Object(Some(unloaded)));
+    let m = x.manager;
+    x.set(m, "ItemChain", Value::Object(Some(first)));
+    let item = x.vm.find_class("WillowGame.ToyItem").unwrap();
+    x.set(m, "ItemClass", Value::Class(Some(item)));
+
+    // Early return on `first` never touches `unloaded`.
+    assert_eq!(x.call("FirstMatch").unwrap(), Value::Object(Some(first)));
+
+    // Continuing past `first` hits `unloaded` post-yield -> marked after_partial_writes.
+    x.set(m, "bOnly", Value::Bool(true));
+    match x.call("FirstMatch") {
+        Err(VmError::NotYet(n)) => {
+            assert_eq!(n.missing, Missing::NotRead);
+            assert!(ow_core::notyet::is_partial_writes(&n.what), "post-yield refusal must carry partial-writes mark: {}", n.what);
+            assert!(n.what.contains(super::ITEM_ACTORS_NOT_LOADED), "{}", n.what);
+        }
+        other => panic!("expected post-yield NotYet, got {other:?}"),
+    }
+
+    // Unloaded head fails before any yield -> write-free (no partial-writes mark).
+    x.set(m, "ItemChain", Value::Object(Some(unloaded)));
+    match x.call("FirstMatch") {
+        Err(VmError::NotYet(n)) => {
+            assert_eq!(n.missing, Missing::NotRead);
+            assert!(!ow_core::notyet::is_partial_writes(&n.what), "pre-yield refusal must not carry partial-writes mark: {}", n.what);
+            assert_eq!(n.what, super::ITEM_ACTORS_NOT_LOADED);
+        }
+        other => panic!("expected pre-yield NotYet, got {other:?}"),
+    }
+}
+
+/// Regression (Sol r2, spec §2.2): `ItemActors` ignores pending-kill status (`bPendingDelete` / `bDeleteMe` /
+/// `Heap::destroy`) and yields pending-kill items whether first or subsequent in the chain.
+#[test]
+fn sol_r2_item_actors_yields_pending_kill_first_and_subsequent_items() {
+    let mut x = fixture();
+    let first = x.obj("ToyItem", "PendingFirst");
+    let second = x.obj("ToyItem", "PendingSecond");
+    x.set(first, "bReadied", Value::Bool(false));
+    x.set(second, "bReadied", Value::Bool(true));
+    x.set(first, "Inventory", Value::Object(Some(second)));
+    x.vm.space.heap.destroy(first).unwrap();
+    x.vm.space.heap.destroy(second).unwrap();
+
+    let m = x.manager;
+    x.set(m, "ItemChain", Value::Object(Some(first)));
+    let item = x.vm.find_class("WillowGame.ToyItem").unwrap();
+    x.set(m, "ItemClass", Value::Class(Some(item)));
+
+    // Pending-kill first match is yielded.
+    x.set(m, "bOnly", Value::Bool(false));
+    assert_eq!(x.call("FirstMatch").unwrap(), Value::Object(Some(first)));
+
+    // Pending-kill subsequent match is yielded when the loop continues past `first`.
+    x.set(m, "bOnly", Value::Bool(true));
+    assert_eq!(x.call("FirstMatch").unwrap(), Value::Object(Some(second)));
+}
