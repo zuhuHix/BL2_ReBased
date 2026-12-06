@@ -125,6 +125,8 @@ fn synth_engine() -> Vec<u8> {
     toy_array_of(&mut t, actor, "Components", "Object", comp);
     t.class("WorldInfo", actor);
     t.class("Brush", actor);
+    let pawn = t.class("Pawn", actor);
+    t.prop("Object", pawn, "CylinderComponent", 0, cyl);
 
     // Lazy handles holder: an unloaded AudioComponent and an unloaded Actor.
     let holder = t.class("ToyHolder", object);
@@ -206,6 +208,7 @@ impl Fx {
             "Engine.Actor",
             "Engine.WorldInfo",
             "Engine.Brush",
+            "Engine.Pawn",
         ] {
             vm.find_class(c).unwrap();
         }
@@ -612,4 +615,33 @@ fn pre_sol_hardening_skipped_tags_refuse_not_read() {
     assert!(is_encroacher(&vm, clean).unwrap(), "clean child override succeeds");
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn check_uses_live_pawn_extent_not_template_cylinder_fallback() {
+    // Live `Engine.Pawn` instances must use live `GetBoundingCylinder` (`extent_live`, `is_template = false`) in
+    // `CheckEncroachment` (`NATIVE_PLACEMENT_AND_ENCROACHMENT_GAPS.md` §1): `Pawn.CylinderComponent` is template-only
+    // and must not expand a live pawn's overlap query region when `CollisionComponent` is not a `CylinderComponent`.
+    // Distant colliding actor at [50..60]: inside `huge_cyl` (1000), outside the live pawn's zero-extent [0..0].
+    let mut fx = Fx::new(Some(Bounds { min: [50.0, 50.0, 50.0], max: [60.0, 60.0, 60.0] }));
+    let pawn = fx.add_actor("Engine.Pawn", "LivePawn");
+    let huge_cyl = fx.make("Engine.CylinderComponent", "HugeTemplateCyl");
+    fx.set(huge_cyl, "CollisionRadius", Value::Float(1000.0));
+    fx.set(huge_cyl, "CollisionHeight", Value::Float(1000.0));
+    let mesh = fx.make("Engine.StaticMeshComponent", "PawnMesh");
+    fx.set(mesh, "bAttached", Value::Bool(true));
+    fx.set(mesh, "CollideActors", Value::Bool(true));
+    fx.set(pawn, "bCollideActors", Value::Bool(true));
+    fx.set(pawn, "CollisionComponent", Value::Object(Some(mesh)));
+    fx.set(pawn, "CylinderComponent", Value::Object(Some(huge_cyl)));
+
+    let (_other, other_cyl) = fx.add_cand("Engine.Actor", "Distant");
+    fx.set(other_cyl, "BlockZeroExtent", Value::Bool(true));
+
+    // Template extent sees `Pawn.CylinderComponent` ([1000, 1000, 1000]), whereas `check` uses live extent ([0, 0, 0]).
+    assert_eq!(crate::placement::extent(&fx.vm, pawn).unwrap(), [1000.0, 1000.0, 1000.0]);
+    assert_eq!(crate::placement::extent_live(&fx.vm, pawn).unwrap(), [0.0, 0.0, 0.0]);
+    let loc = fx.vec3(0.0, 0.0, 0.0);
+    let rot = fx.rot(0, 0, 0);
+    check(&fx.vm, pawn, &loc, &rot).expect("live Pawn must skip template CylinderComponent fallback");
 }

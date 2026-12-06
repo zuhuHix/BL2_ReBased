@@ -18,7 +18,7 @@
 //! follow-up lane wires into the run (`run.rs` refuses those steps until then); the natives and
 //! [`prepare_player_pawn`] are here for it.
 
-use ow_core::ParityMode;
+use ow_core::{NotYet, ParityMode};
 use ow_object::ids::{ObjRef, PropAddr};
 use ow_object::value::Value;
 use ow_vm::api::Vm;
@@ -56,6 +56,13 @@ fn currency_slot(vm: &mut Vm, info: ObjRef, ty: i64) -> Result<Option<(PropAddr,
     let Some(p) = vm.space.prop(class, "Currency") else {
         return Ok(None);
     };
+    if vm.parity == ParityMode::Off && vm.defs.is_skipped_or_inherited(&vm.space, info, p) {
+        return Err(NotYet::not_read(
+            "WillowPlayerReplicationInfo: Currency was skipped when loading this object or its archetype",
+            RECORD_CURRENCY,
+        )
+        .into());
+    }
     let dim = vm.space.classes.decl(p).map_or(1, |d| d.array_dim);
     // 0 <= ty < 13 checked above.
     let index = ty as u32;
@@ -283,6 +290,48 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), VmError> {
             Ok(Value::None)
         },
     )?;
+    // WillowPlayerReplicationInfo.SetCurrencyOnHand (NATIVE_MISSION_VENDORS_AND_ATTR_RESOLVER_GAPS.md §4.2,
+    // Off only so Reference is unchanged, UNVERIFIED in game): ignores currency > 12 or golden keys (3); caps above
+    // without clamping negative inputs up to 0; fires NotifyCurrencyDelegates().
+    if vm.parity == ParityMode::Off {
+        bind_fn(
+            vm,
+            "WillowGame.WillowPlayerReplicationInfo.SetCurrencyOnHand",
+            |c| {
+                let me = this(c, "SetCurrencyOnHand")?;
+                let ty = integer(c.arg(0)?);
+                let new_amount = integer(c.arg(1)?);
+                if !(0..CURRENCY_TYPES).contains(&ty) || ty == GOLDEN_KEYS {
+                    return Ok(Value::None);
+                }
+                let entry = c.vm.space.heap.get(me)?;
+                let not_ready = match c.vm.space.classes.get_layout(entry.class) {
+                    Some(l) => !l.is_defined() || entry.slots.len() < l.slot_count() as usize,
+                    None => true,
+                };
+                if c.vm.defs.is_unloaded(&c.vm.space, me) || c.vm.defs.is_failed(&c.vm.space, me) || not_ready {
+                    return Err(NotYet::not_read(
+                        "SetCurrencyOnHand: replication info is not loaded (a load is a write)",
+                        RECORD_CURRENCY,
+                    )
+                    .into());
+                }
+                let cap = match ty {
+                    0 => CREDITS_CAP,
+                    1 => ERIDIUM_CAP,
+                    _ => OTHER_CAP,
+                };
+                let capped = i64::from(crate::hit::access::low_i32(new_amount)).min(cap);
+                set_currency_on_hand(c.vm, me, ty, capped)?;
+                note(
+                    c.vm,
+                    format!("SetCurrencyOnHand type {ty} -> {capped}"),
+                )?;
+                call_method(c.vm, me, "NotifyCurrencyDelegates", Vec::new())?;
+                Ok(Value::None)
+            },
+        )?;
+    }
 
     // WillowPlayerController.NoFailSetPawnLocation(Pawn, Location): in Reference, the C++ stand-in puts the pawn at
     // the location whatever is there; Off binds the read far-move rule in `crate::bleed_natives` (lane
