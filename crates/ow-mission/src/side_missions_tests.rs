@@ -146,22 +146,24 @@ fn the_arguments_are_checked_and_a_none_controller_is_false() {
     assert!(matches!(&err, VmError::Script { .. }), "{err:?}");
 }
 
-/// Step 3: a controller of another class is a script error; a strict subclass is the named `NotRead`.
+/// Step 3: a controller of another class is a script error; a `WillowPlayerController` subclass (such as
+/// `WillowPendingLevelPlayerController`) shares the playthrough query and evaluates side missions normally.
 #[test]
 fn the_controller_class_is_checked() {
     let mut e = env();
     let m = e.mission;
     let other = make(&mut e, m, "NotAController");
     assert!(matches!(answer(&e, Some(other), None, 0, &[]).unwrap_err(), VmError::Script { .. }));
+    let side = mission(&mut e, "Side", false, false, None, None);
     let sub = e.sub;
     let c = make(&mut e, sub, "SubPC");
-    match answer(&e, Some(c), None, 0, &[]).unwrap_err() {
-        VmError::NotYet(n) => {
-            assert_eq!(n.missing, Missing::NotRead);
-            assert_eq!(n.what, SUBCLASS);
-        }
-        other => panic!("{other:?}"),
-    }
+    let complete = strukt(&e, e.entry, vec![("MissionDef", Value::Object(Some(side))), ("Status", Value::Byte(COMPLETE_HERE))]);
+    let active = strukt(&e, e.entry, vec![("MissionDef", Value::Object(Some(side))), ("Status", Value::Byte(ACTIVE_HERE))]);
+    let pt_done = strukt(&e, e.playthrough, vec![("MissionList", Value::array(vec![complete]))]);
+    let pt_todo = strukt(&e, e.playthrough, vec![("MissionList", Value::array(vec![active]))]);
+    put(&mut e, c, "MissionPlaythroughs", Value::array(vec![pt_done, pt_todo]));
+    assert!(answer(&e, Some(c), None, 0, &[side]).unwrap(), "subclass with completed side mission");
+    assert!(!answer(&e, Some(c), None, 1, &[side]).unwrap(), "subclass with active side mission");
 }
 
 /// Step 4: an index outside `MissionPlaythroughs` is false, without the walk.
