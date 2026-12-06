@@ -416,6 +416,11 @@ fn adjust_damage_stages(c: &mut NativeCall<'_>, pre_health: Option<(f32, f32)>) 
         Value::Class(k) => *k,
         _ => None,
     };
+    let hit_momentum_val = if c.arg_count() > 6 {
+        Some(c.arg(6)?.clone())
+    } else {
+        None
+    };
     let hit_info = if c.arg_count() > 7 {
         c.arg(7)?.clone()
     } else {
@@ -798,18 +803,26 @@ fn adjust_damage_stages(c: &mut NativeCall<'_>, pre_health: Option<(f32, f32)>) 
 
     // 13, Off: the hit-region cap's plan (lane IMPL-LINKS-3-4-TAIL, NATIVE_LINKS_3_4_TAIL.md section 4). Its
     // `HitRegionDamageList` write waits until after stage 15 succeeds, so a stage-15 refusal leaves the tracker
-    // unchanged too (review r1 of #822, items 2 and 9).
+    // unchanged too (review r1 of #822, items 2 and 9). Retain the stage-13 input so if `commit_shield` triggers a
+    // synchronous `ShieldPrimedStateChanged` callback that lands a nested hit, stage 13 replans against post-callback
+    // state before committing.
     let mut cap_plan = None;
+    let mut cap_input = None;
     if vm.parity == ParityMode::Off
         && let (Some(r), Some(v)) = (region, victim)
     {
         let before = damage;
-        let hit_location = hit_location_val.as_ref().and_then(|v| {
-            let x = field(vm, v, "X").map(|f| to_f32(number(&f)))?;
-            let y = field(vm, v, "Y").map(|f| to_f32(number(&f)))?;
-            let z = field(vm, v, "Z").map(|f| to_f32(number(&f)))?;
-            Some([x, y, z])
-        });
+        let opt_vec3 = |val: &Option<Value>| {
+            val.as_ref().and_then(|v| {
+                let x = field(vm, v, "X").map(|f| to_f32(number(&f)))?;
+                let y = field(vm, v, "Y").map(|f| to_f32(number(&f)))?;
+                let z = field(vm, v, "Z").map(|f| to_f32(number(&f)))?;
+                Some([x, y, z])
+            })
+        };
+        let hit_location = opt_vec3(&hit_location_val);
+        let hit_momentum = opt_vec3(&hit_momentum_val);
+        cap_input = Some((v, r, hit_location, hit_momentum, before));
         cap_plan = crate::hit_region_cap::plan_cap_with(
             vm,
             v,
@@ -818,6 +831,7 @@ fn adjust_damage_stages(c: &mut NativeCall<'_>, pre_health: Option<(f32, f32)>) 
             type_definition,
             source,
             hit_location,
+            hit_momentum,
             damage,
             health,
             max_health,
@@ -896,8 +910,44 @@ fn adjust_damage_stages(c: &mut NativeCall<'_>, pre_health: Option<(f32, f32)>) 
         if let Some(p) = &shield_plan {
             crate::shield_stage::commit_shield(vm, p)?;
         }
-        if let Some(p) = cap_plan {
-            crate::hit_region_cap::commit_cap(vm, p)?;
+        if let Some((v, r, hit_location, hit_momentum, cap_in)) = cap_input {
+            let cap_plan = if shield_plan.is_some() {
+                // `commit_shield` can synchronously dispatch `ShieldPrimedStateChanged`, which may land a nested hit
+                // mutating Kismet `CurrentDamage`, `HitRegionDamageList`, `ReplicatedGoreEffect`, or health.
+                // Revalidate and replan stage 13 against the post-callback state before committing.
+                let (post_health, post_max_health) = crate::links5_13_14::victim_health_off(vm, v)?;
+                let fresh = crate::hit_region_cap::plan_cap_with(
+                    vm,
+                    v,
+                    r,
+                    instigator,
+                    type_definition,
+                    source,
+                    hit_location,
+                    hit_momentum,
+                    cap_in,
+                    post_health,
+                    post_max_health,
+                )?;
+                if let Some(ref fp) = fresh {
+                    crate::hit_region_cap::check_commit(vm, fp)?;
+                }
+                fresh
+            } else {
+                cap_plan
+            };
+            if let Some(p) = cap_plan {
+                if shield_plan.is_some() && prot_plan.is_none() {
+                    damage = p.d;
+                    store(vm, &mut summary, "HitRegionCapReduction", Value::Float(cap_in - damage));
+                    store(vm, &mut summary, "FinalDamage", Value::Float(damage));
+                }
+                crate::hit_region_cap::commit_cap(vm, p)?;
+            } else if shield_plan.is_some() && prot_plan.is_none() {
+                damage = cap_in;
+                store(vm, &mut summary, "HitRegionCapReduction", Value::Float(0.0));
+                store(vm, &mut summary, "FinalDamage", Value::Float(damage));
+            }
         }
     }
     if vm.parity == ParityMode::Reference && is_player_controller(vm, victim_mind)? && instigator.is_some() && !player_instigator {

@@ -8,7 +8,7 @@
 //! in the running game.**
 //!
 //! [`cap`] / [`cap_with`] is a plan and a commit. **The plan** reads only, validates scalar (`array_dim == 1`)
-//! declarations (or fixed-size `[6]` for `RecentDamageEvents`), and raises every refusal before anything is written:
+//! declarations, and raises every refusal before anything is written:
 //! - the region resident, `bTrackDamage` clear: nothing;
 //! - **3-family `IHitRegionConsumer` dispatch** (`HR1`): `WillowGame.WillowPawn`, `WillowGame.WillowVehicle`, and
 //!   `WillowGame.WillowInteractiveObject` (and all subclasses) are accepted consumers; any other actor class is an
@@ -21,26 +21,31 @@
 //! - **step 8 `SeqEvent_TakeHitRegionDamage.HandleDamage`** (`HR2`): scans `Owner.GeneratedEvents` in array order for
 //!   `WillowGame.SeqEvent_TakeHitRegionDamage`, evaluates all 6 write-free early-exit gates (`bEnabled`,
 //!   `(int)D < MinDamageAmount`, `IsValidDamageType`, `IsValidDamageTypeDefinition`, `bPlayerOnly && !IsPlayer`),
-//!   accumulates sub-threshold `CurrentDamage` in the commit plan (`UsePercentOfMaxHealthLimit` on `Pawn` vs
-//!   `DamageThreshold`), and stops with `NotPorted` ([`KISMET`]) only when `CurrentDamage >= target - 0.001`;
+//!   accumulates `CurrentDamage` cumulatively per event (`UsePercentOfMaxHealthLimit` on `Pawn` vs `DamageThreshold`),
+//!   and stops with `NotPorted` ([`KISMET`]) only when `CurrentDamage >= target - 0.001` **and** a `WorldInfo` is
+//!   present (without `WorldInfo`, `CheckActivate` does not run and the accumulated `CurrentDamage` is stored);
 //! - **step 9 reactions and region death** (`HR3`–`HR5`, with `M > 0`): evaluates `bOnlyTriggeredOnOwnerDeath`
 //!   (ignoring `bDamageThreshold` when set), threshold/repeatability, and `DamageTriggers` (`GoreTriggerData`
-//!   `HealthPctDamageThreshold`, `DamageTypeTrigger`, `DamageSourceTrigger`) before stopping with `NotPorted`
-//!   ([`BEHAVIORS`]) on a firing reaction; on region death (`left <= 0.001 && !bHasGored`), skips null entries in
-//!   `RegionDeathBehaviors` (non-null stops with `NotPorted`), stops with `NotPorted` when
-//!   `BehaviorProviderDefinition.BehaviorSequences` is non-empty, and otherwise sets `Damage := M` and `bHasGored := true`;
+//!   `HealthPctDamageThreshold`, `DamageTypeTrigger`, `DamageSourceTrigger`). When a reaction fires, classifies by
+//!   consumer and reachable effects: refuses with `NotPorted` ([`BEHAVIORS`]) on `bCensored == true`, non-empty
+//!   `BehaviorProviderDefinition.BehaviorSequences`, any uncensored `WillowInteractiveObject` reaction, or a
+//!   `WillowPawn` reaction that is dying or has non-null `DamageSpecialMove`; commits directly for uncensored
+//!   `WillowVehicle` (regardless of `DamageSpecialMove`) and non-dying `WillowPawn` with `DamageSpecialMove == None`
+//!   (empty/null `BehaviorProviderDefinition`), planning `LastPctHealthForRunDamageTriggeredBehaviors[i] = after` and
+//!   (for authority `WillowPawn`, `Role == ROLE_Authority (3)`) `ReplicatedGoreEffect` + `bNetDirty = true`. On region
+//!   death (`left <= 0.001 && !bHasGored`), skips null entries in `RegionDeathBehaviors` (non-null stops with
+//!   `NotPorted`), stops with `NotPorted` when `BehaviorProviderDefinition.BehaviorSequences` is non-empty, and
+//!   otherwise sets `Damage := M` and `bHasGored := true`;
 //! - **step 10 independent region & 12-class `Controller` damage-number dispatch** (`HR6`): when `bUseIndependentHealth`,
 //!   `bShowDamageNumbers`, and `InstigatedBy != None`: non-Willow controllers (9 classes) and `WillowMind` without a
-//!   `WillowAIPawn` with non-null `PlayerMaster` are exact write-free no-ops; `WillowPlayerController` (including
-//!   `WillowPendingLevelPlayerController`, or forwarded via `WillowMind.MyWillowPawn.PlayerMaster`) updates the
-//!   `RecentDamageEvents[6]` ring buffer (coalescing within `0.2s` or inserting and advancing
-//!   `CurrentPlayerRecentDamageEventIndex = (idx + 1) % 6`, setting `bNetDirty = true`, dropping when full) when
-//!   `WorldInfo` and `RecentDamageEvents` are wired, else stops with `NotPorted` ([`DAMAGE_NUMBERS`]). Sets `D := 0`.
+//!   `WillowAIPawn` holding a non-null `PlayerMaster` are exact write-free no-ops; `WillowPlayerController` (including
+//!   `WillowPendingLevelPlayerController`) and mastered `WillowMind` (forwarding to a `WillowPlayerController`
+//!   `PlayerMaster`) refuse write-free with `NotPorted` ([`DAMAGE_NUMBERS`]) until target display eligibility and
+//!   multi-match coalesce slot selection are established. Sets `D := 0`.
 //!
-//! **The commit** dry-runs every pending write in [`check_commit`] and writes `HitRegionDamageList`, any sub-threshold
-//! `SeqEvent_TakeHitRegionDamage.CurrentDamage` updates, and any `WillowPlayerController` `RecentDamageEvents` /
-//! `CurrentPlayerRecentDamageEventIndex` / `bNetDirty` updates in [`commit_cap`] (with `after_partial_writes` on any
-//! error after the first write).
+//! **The commit** dry-runs every pending write in [`check_commit`] and writes any Kismet `CurrentDamage` updates,
+//! authority `WillowPawn` `ReplicatedGoreEffect` / `bNetDirty` updates, and `HitRegionDamageList` in [`commit_cap`]
+//! (with `after_partial_writes` on any error after the first write).
 
 use ow_core::{NotYet, ParityMode};
 use ow_object::ids::{ClassId, ObjRef, PropAddr, PropId, StructId};
@@ -69,9 +74,7 @@ const WILLOW_INTERACTIVE_OBJECT: &str = "WillowGame.WillowInteractiveObject";
 const WILLOW_MIND: &str = "WillowGame.WillowMind";
 const WILLOW_AI_PAWN: &str = "WillowGame.WillowAIPawn";
 const WILLOW_PLAYER_CONTROLLER: &str = "WillowGame.WillowPlayerController";
-const WILLOW_DAMAGE_TYPE_DEF: &str = "WillowGame.WillowDamageTypeDefinition";
-const RECENT_DAMAGE_SLOTS: usize = 6;
-const COALESCE_WINDOW_SECONDS: f32 = 0.2;
+const ROLE_AUTHORITY: u8 = 3;
 
 /// `o` resident without loading: unloaded, failed, or slotless/no-layout stops with `NotPorted`.
 fn resident(vm: &Vm, o: ObjRef) -> Result<(), VmError> {
@@ -132,10 +135,10 @@ fn float_scalar(vm: &Vm, o: ObjRef, name: &str) -> Result<(PropId, f32), VmError
     }
 }
 
-fn int_scalar(vm: &Vm, o: ObjRef, name: &str) -> Result<(PropId, i32), VmError> {
+fn byte_scalar(vm: &Vm, o: ObjRef, name: &str) -> Result<u8, VmError> {
     match read_scalar(vm, o, name)? {
-        (p, Value::Int(i), PropKind::Int) => Ok((p, i)),
-        (_, _, kind) => Err(bad(WHAT, format!("{name} is declared as {kind:?}, not an int"))),
+        (_, Value::Byte(b), PropKind::Byte { .. }) => Ok(b),
+        (_, _, kind) => Err(bad(WHAT, format!("{name} is declared as {kind:?}, not a byte"))),
     }
 }
 
@@ -213,10 +216,17 @@ fn m_bool(vm: &Vm, v: &Value, name: &str) -> Result<bool, VmError> {
     }
 }
 
-fn m_byte(vm: &Vm, v: &Value, name: &str) -> Result<u8, VmError> {
+fn m_int(vm: &Vm, v: &Value, name: &str) -> Result<i32, VmError> {
     match member_scalar(vm, v, name)? {
-        (Value::Byte(b), PropKind::Byte { .. }) => Ok(b),
-        (_, kind) => Err(bad(WHAT, format!("{name} is declared as {kind:?}, not a byte"))),
+        (Value::Int(i), PropKind::Int) => Ok(i),
+        (_, kind) => Err(bad(WHAT, format!("{name} is declared as {kind:?}, not an int"))),
+    }
+}
+
+fn m_struct(vm: &Vm, v: &Value, name: &str) -> Result<Value, VmError> {
+    match member_scalar(vm, v, name)? {
+        (val, PropKind::Struct(_)) => Ok(val),
+        (_, kind) => Err(bad(WHAT, format!("{name} is declared as {kind:?}, not a struct"))),
     }
 }
 
@@ -309,8 +319,28 @@ fn is_player_actor(vm: &Vm, actor: ObjRef) -> Result<bool, VmError> {
     Ok(false)
 }
 
+/// Resolves the sequence world (`WorldInfo`) without loading: checks `Actors::world_info()`, then
+/// `victim.WorldInfo` (if declared), then `event.WorldInfo` (if declared).
+fn sequence_world_info(vm: &Vm, victim: ObjRef, event: ObjRef) -> Result<Option<ObjRef>, VmError> {
+    if let Some(a) = vm.service::<ow_world::actors::Actors>()
+        && let Some(wi) = a.try_borrow().map_err(|_| VmError::ServiceBorrowed("Actors"))?.world_info()
+    {
+        return Ok(Some(wi));
+    }
+    for obj in [victim, event] {
+        let class = vm.space.heap.get(obj)?.class;
+        if vm.space.prop(class, "WorldInfo").is_some()
+            && let Some(wi) = object_scalar(vm, obj, "WorldInfo")?
+        {
+            return Ok(Some(wi));
+        }
+    }
+    Ok(None)
+}
+
 /// Step 8: `SeqEvent_TakeHitRegionDamage.HandleDamage` over `victim.GeneratedEvents` (section 3.3).
-/// Returns sub-threshold `CurrentDamage` updates to commit, or `NotPorted(KISMET)` if any event meets its threshold.
+/// Returns `CurrentDamage` updates to commit, or `NotPorted(KISMET)` if any event meets its threshold while a
+/// `WorldInfo` is present (without `WorldInfo`, `CheckActivate` does not run and `CurrentDamage` is accumulated).
 #[allow(clippy::too_many_arguments)]
 fn plan_kismet_events(
     vm: &Vm,
@@ -391,7 +421,7 @@ fn plan_kismet_events(
         } else {
             finite(WHAT, "DamageThreshold", float_scalar(vm, e, "DamageThreshold")?.1)?
         };
-        if new_current >= target - 0.001 {
+        if new_current >= target - 0.001 && sequence_world_info(vm, victim, e)?.is_some() {
             return Err(NotYet::not_ported(KISMET, GAPS_RECORD).into());
         }
         if let Some(existing) = updates.iter_mut().find(|(ev, _, _)| *ev == e) {
@@ -435,14 +465,12 @@ fn damage_triggers_match(
     Ok(matched)
 }
 
-/// Pending write to `WillowPlayerController.RecentDamageEvents[slot]`, optional `CurrentPlayerRecentDamageEventIndex`,
-/// and `bNetDirty = true`.
-struct DamageEventWrite {
-    controller: ObjRef,
-    recent_prop: PropId,
-    slot_index: u32,
-    slot_value: Value,
-    next_index: Option<(PropId, i32)>,
+/// Pending write to `WillowPawn.ReplicatedGoreEffect` and `bNetDirty = true` (authority `WillowPawn` only,
+/// section 3.4 `ReplicateDamageEffect`).
+struct GoreEffectWrite {
+    victim: ObjRef,
+    gore_prop: PropId,
+    gore_value: Value,
     net_dirty_prop: PropId,
 }
 
@@ -460,181 +488,129 @@ fn write_vector_xyz(vm: &Vm, v: &mut Value, xyz: [f32; 3]) -> Result<(), VmError
     Ok(())
 }
 
-/// Resolves `WorldInfo` for `WillowPlayerController.RecentDamageEvents`: checks `Actors::world_info()`, else
-/// `ctrl.WorldInfo` if declared.
-fn world_info_for(vm: &Vm, ctrl: ObjRef) -> Result<Option<ObjRef>, VmError> {
-    let from_service = match vm.service::<ow_world::actors::Actors>() {
-        Some(a) => a.try_borrow().map_err(|_| VmError::ServiceBorrowed("Actors"))?.world_info(),
-        None => None,
-    };
-    if let Some(wi) = from_service {
-        return Ok(Some(wi));
+fn finite_vec3(label: &str, v: Option<[f32; 3]>) -> Result<[f32; 3], VmError> {
+    match v {
+        Some([x, y, z]) => Ok([
+            finite(WHAT, &format!("{label}.X"), x)?,
+            finite(WHAT, &format!("{label}.Y"), y)?,
+            finite(WHAT, &format!("{label}.Z"), z)?,
+        ]),
+        None => Ok([0.0, 0.0, 0.0]),
     }
-    let class = vm.space.heap.get(ctrl)?.class;
-    if vm.space.prop(class, "WorldInfo").is_some() {
-        return object_scalar(vm, ctrl, "WorldInfo");
-    }
-    Ok(None)
 }
 
-/// Plans the `WillowPlayerController` `RecentDamageEvents[6]` ring-buffer write (section 3.6 item 3).
-fn plan_wpc_damage_number(
+/// Checks that `provider` (if present) is resident and has empty `BehaviorSequences`.
+fn check_provider_empty(vm: &Vm, provider: Option<ObjRef>, reason: &str) -> Result<(), VmError> {
+    let Some(p) = provider else {
+        return Ok(());
+    };
+    resident(vm, p)?;
+    let (_, sequences, kind) = read_scalar(vm, p, "BehaviorSequences")?;
+    match (sequences, kind) {
+        (Value::Array(items), PropKind::Array(_)) if !items.is_empty() => {
+            Err(NotYet::not_ported(format!("{BEHAVIORS} ({reason})"), GAPS_RECORD).into())
+        }
+        (Value::Array(_), PropKind::Array(_)) => Ok(()),
+        (_, kind) => Err(bad(WHAT, format!("BehaviorSequences is declared as {kind:?}, not an array"))),
+    }
+}
+
+/// Plans one `WillowPawn.ReplicateDamageEffect` update for firing reaction `reaction_index` on an authority
+/// `WillowPawn` (`Role == ROLE_Authority (3)`, section 3.4). Accumulates into `pending` across multiple firing
+/// reactions in the same hit.
+#[allow(clippy::too_many_arguments)]
+fn plan_pawn_replicate_damage_effect(
     vm: &Vm,
-    ctrl: ObjRef,
     victim: ObjRef,
-    type_definition: Option<ObjRef>,
-    hit_location: Option<[f32; 3]>,
-    d: f32,
-) -> Result<Option<DamageEventWrite>, VmError> {
-    resident(vm, ctrl)?;
-    let Some(wi) = world_info_for(vm, ctrl)? else {
-        return Err(NotYet::not_ported(DAMAGE_NUMBERS, GAPS_RECORD).into());
-    };
-    resident(vm, wi)?;
-    let now = finite(WHAT, "TimeSeconds", float_scalar(vm, wi, "TimeSeconds")?.1)?;
-    let class = vm.space.heap.get(ctrl)?.class;
-    let Some(recent_prop) = vm.space.prop(class, "RecentDamageEvents") else {
-        return Err(NotYet::not_ported(DAMAGE_NUMBERS, GAPS_RECORD).into());
-    };
-    let recent_decl = vm.space.classes.decl(recent_prop).ok_or_else(|| bad(WHAT, "RecentDamageEvents undeclared"))?;
-    if recent_decl.array_dim != RECENT_DAMAGE_SLOTS as i32 || !matches!(recent_decl.kind, PropKind::Struct(_)) {
-        return Err(bad(
-            WHAT,
-            format!(
-                "RecentDamageEvents is declared as {:?}[{}], not a {RECENT_DAMAGE_SLOTS}-element struct array",
-                recent_decl.kind, recent_decl.array_dim
-            ),
-        ));
+    r: ObjRef,
+    reaction_index: usize,
+    instigator: Option<ObjRef>,
+    hit_location: [f32; 3],
+    hit_momentum: [f32; 3],
+    pending: &mut Option<GoreEffectWrite>,
+) -> Result<(), VmError> {
+    if byte_scalar(vm, victim, "Role")? != ROLE_AUTHORITY {
+        return Ok(());
     }
-    let (idx_prop, idx_raw) = int_scalar(vm, ctrl, "CurrentPlayerRecentDamageEventIndex")?;
-    let idx = usize::try_from(idx_raw)
-        .ok()
-        .filter(|&i| i < RECENT_DAMAGE_SLOTS)
-        .ok_or_else(|| bad(WHAT, format!("CurrentPlayerRecentDamageEventIndex {idx_raw} out of range 0..{RECENT_DAMAGE_SLOTS}")))?;
-    let (net_dirty_prop, net_dirty_kind) = read_scalar_schema(vm, ctrl, "bNetDirty")?;
-    if !matches!(net_dirty_kind, PropKind::Bool) {
-        return Err(bad(WHAT, format!("bNetDirty is declared as {net_dirty_kind:?}, not a bool")));
-    }
+    let bit = 1u32
+        .checked_shl(
+            u32::try_from(reaction_index)
+                .ok()
+                .and_then(|idx| idx.checked_add(1))
+                .ok_or_else(|| bad(WHAT, format!("reaction index {reaction_index} overflows GoreDataIndex")))?,
+        )
+        .ok_or_else(|| bad(WHAT, format!("reaction index {reaction_index} overflows 32-bit GoreDataIndex")))?;
 
-    let cast_dtd = match type_definition {
-        Some(td) if is_a(vm, td, WILLOW_DAMAGE_TYPE_DEF)? => Some(td),
-        _ => None,
-    };
-
-    let mut loc = match hit_location {
-        Some([x, y, z]) => [
-            finite(WHAT, "HitLocation.X", x)?,
-            finite(WHAT, "HitLocation.Y", y)?,
-            finite(WHAT, "HitLocation.Z", z)?,
-        ],
-        None => [0.0, 0.0, 0.0],
-    };
-    if loc == [0.0, 0.0, 0.0] {
-        let v_class = vm.space.heap.get(victim)?.class;
-        if vm.space.prop(v_class, "Location").is_some() {
-            let (_, loc_val, loc_kind) = read_scalar(vm, victim, "Location")?;
-            if !matches!(loc_kind, PropKind::Struct(_)) {
-                return Err(bad(WHAT, format!("Owner.Location is declared as {loc_kind:?}, not a struct")));
+    let (gore_prop, mut gore_val, net_dirty_prop) = match pending.take() {
+        Some(existing) => (existing.gore_prop, existing.gore_value, existing.net_dirty_prop),
+        None => {
+            let (gp, gv, gkind) = read_scalar(vm, victim, "ReplicatedGoreEffect")?;
+            if !matches!(gkind, PropKind::Struct(_)) {
+                return Err(bad(WHAT, format!("ReplicatedGoreEffect is declared as {gkind:?}, not a struct")));
             }
-            loc = read_vector_xyz(vm, &loc_val)?;
+            let (nd_prop, nd_kind) = read_scalar_schema(vm, victim, "bNetDirty")?;
+            if !matches!(nd_kind, PropKind::Bool) {
+                return Err(bad(WHAT, format!("bNetDirty is declared as {nd_kind:?}, not a bool")));
+            }
+            (gp, gv, nd_prop)
         }
-    }
+    };
 
-    check_not_skipped(vm, ctrl, recent_prop, "RecentDamageEvents")?;
-    let mut slots: Vec<Value> = Vec::with_capacity(RECENT_DAMAGE_SLOTS);
-    for i in 0..RECENT_DAMAGE_SLOTS {
-        slots.push(vm.space.read(ctrl, PropAddr::element(recent_prop, i as u32))?.clone());
-    }
+    let stored_region = m_object(vm, &gore_val, "HitRegion")?;
+    let stored_inst = m_object(vm, &gore_val, "InstigatedBy")?;
+    let mut mom_val = m_struct(vm, &gore_val, "Momentum")?;
+    let stored_mom = read_vector_xyz(vm, &mom_val)?;
+    let mut loc_val = m_struct(vm, &gore_val, "HitLocation")?;
+    let _ = read_vector_xyz(vm, &loc_val)?;
+    let mut gore_idx = m_int(vm, &gore_val, "GoreDataIndex")?;
 
-    // Coalescing pass: scan all 6 slots for a matching dirty slot within 0.2s.
-    for (i, slot) in slots.iter().enumerate() {
-        let b_dirty = m_bool(vm, slot, "bDirty")?;
-        let slot_dtd = m_object(vm, slot, "DamageTypeDefinition")?;
-        let slot_actor = m_object(vm, slot, "DamagedActor")?;
-        let slot_time = finite(WHAT, "DamageTime", m_float(vm, slot, "DamageTime")?)?;
-        let slot_total = finite(WHAT, "TotalDamageForDamageType", m_float(vm, slot, "TotalDamageForDamageType")?)?;
-        let slot_flags = m_byte(vm, slot, "DamageEventFlags")?;
-        if b_dirty
-            && slot_dtd == cast_dtd
-            && slot_actor == Some(victim)
-            && finite(WHAT, "TimeSeconds - DamageTime", now - slot_time)? <= COALESCE_WINDOW_SECONDS
-        {
-            let new_total = finite(WHAT, "TotalDamageForDamageType + FinalDamage", slot_total + d)?;
-            let mut updated = slot.clone();
-            with_field(vm, &mut updated, "TotalDamageForDamageType", Value::Float(new_total))?;
-            with_field(vm, &mut updated, "DamageEventFlags", Value::Byte(slot_flags))?;
-            return Ok(Some(DamageEventWrite {
-                controller: ctrl,
-                recent_prop,
-                slot_index: i as u32,
-                slot_value: updated,
-                next_index: None,
-                net_dirty_prop,
-            }));
-        }
+    // Reset HitRegion & GoreDataIndex whenever HitRegion, InstigatedBy, Momentum, or bit 0 (heal flag 0 for damage)
+    // differs from the stored record (section 3.4).
+    if stored_region != Some(r) || stored_inst != instigator || stored_mom != hit_momentum || (gore_idx & 1) != 0 {
+        gore_idx = 0;
     }
+    gore_idx = ((gore_idx as u32) | bit) as i32;
 
-    // Insert pass at CurrentPlayerRecentDamageEventIndex.
-    let slot = &slots[idx];
-    if m_bool(vm, slot, "bDirty")? {
-        // Ring buffer full: native logs dropped-damage-number message and writes nothing.
-        return Ok(None);
-    }
-    let mut updated = slot.clone();
-    let (mut dmg_loc, dmg_loc_kind) = member_scalar(vm, &updated, "DamageLocation")?;
-    if !matches!(dmg_loc_kind, PropKind::Struct(_)) {
-        return Err(bad(WHAT, format!("DamageLocation is declared as {dmg_loc_kind:?}, not a struct")));
-    }
-    write_vector_xyz(vm, &mut dmg_loc, loc)?;
-    with_field(vm, &mut updated, "DamageTypeDefinition", Value::Object(cast_dtd))?;
-    with_field(vm, &mut updated, "DamageLocation", dmg_loc)?;
-    with_field(vm, &mut updated, "TotalDamageForDamageType", Value::Float(d))?;
-    with_field(vm, &mut updated, "DamageTime", Value::Float(now))?;
-    with_field(vm, &mut updated, "DamagedActor", Value::Object(Some(victim)))?;
-    with_field(vm, &mut updated, "DamageEventFlags", Value::Byte(0))?;
-    with_field(vm, &mut updated, "bDirty", Value::Bool(true))?;
-    let next = ((idx + 1) % RECENT_DAMAGE_SLOTS) as i32;
-    Ok(Some(DamageEventWrite {
-        controller: ctrl,
-        recent_prop,
-        slot_index: idx as u32,
-        slot_value: updated,
-        next_index: Some((idx_prop, next)),
-        net_dirty_prop,
-    }))
+    write_vector_xyz(vm, &mut loc_val, hit_location)?;
+    write_vector_xyz(vm, &mut mom_val, hit_momentum)?;
+    with_field(vm, &mut gore_val, "HitRegion", Value::Object(Some(r)))?;
+    with_field(vm, &mut gore_val, "GoreDataIndex", Value::Int(gore_idx))?;
+    with_field(vm, &mut gore_val, "HitLocation", loc_val)?;
+    with_field(vm, &mut gore_val, "InstigatedBy", Value::Object(instigator))?;
+    with_field(vm, &mut gore_val, "Momentum", mom_val)?;
+
+    *pending = Some(GoreEffectWrite { victim, gore_prop, gore_value: gore_val, net_dirty_prop });
+    Ok(())
 }
 
 /// Step 10: exhaustive 12-class `Controller` damage-number dispatch (section 3.6).
-fn plan_damage_numbers(
-    vm: &Vm,
-    instigator: ObjRef,
-    victim: ObjRef,
-    type_definition: Option<ObjRef>,
-    hit_location: Option<[f32; 3]>,
-    d: f32,
-) -> Result<Option<DamageEventWrite>, VmError> {
+/// Non-Willow controllers (9 classes) and `WillowMind` without a `WillowAIPawn` holding a non-null `PlayerMaster` are
+/// exact write-free no-ops. `WillowPlayerController` (including `WillowPendingLevelPlayerController`) and mastered
+/// `WillowMind` refuse write-free with `NotPorted` until target display eligibility and multi-match coalesce slot
+/// selection are established.
+fn plan_damage_numbers(vm: &Vm, instigator: ObjRef) -> Result<(), VmError> {
     if is_a(vm, instigator, WILLOW_MIND)? {
         resident(vm, instigator)?;
         let Some(pawn) = object_scalar(vm, instigator, "MyWillowPawn")? else {
-            return Ok(None);
+            return Ok(());
         };
         if !is_a(vm, pawn, WILLOW_AI_PAWN)? {
-            return Ok(None);
+            return Ok(());
         }
         resident(vm, pawn)?;
         let Some(master) = object_scalar(vm, pawn, "PlayerMaster")? else {
-            return Ok(None);
+            return Ok(());
         };
         if is_a(vm, master, WILLOW_PLAYER_CONTROLLER)? {
-            return plan_wpc_damage_number(vm, master, victim, type_definition, hit_location, d);
+            return Err(NotYet::not_ported(DAMAGE_NUMBERS, GAPS_RECORD).into());
         }
-        return Ok(None);
+        return Ok(());
     }
     if is_a(vm, instigator, WILLOW_PLAYER_CONTROLLER)? {
-        return plan_wpc_damage_number(vm, instigator, victim, type_definition, hit_location, d);
+        return Err(NotYet::not_ported(DAMAGE_NUMBERS, GAPS_RECORD).into());
     }
     // All 9 non-Willow Controller classes (and any other actor) share an empty virtual: exact write-free no-op.
-    Ok(None)
+    Ok(())
 }
 
 /// The region's numbers the plan reads.
@@ -674,12 +650,12 @@ pub struct CapPlan {
     helper: ObjRef,
     list: Vec<Value>,
     kismet_updates: Vec<(ObjRef, PropId, f32)>,
-    damage_event: Option<DamageEventWrite>,
+    gore_effect: Option<GoreEffectWrite>,
     pub d: f32,
 }
 
-/// The plan (module documentation) with explicit `damage_type` and `hit_location`. Reads only; `Ok(None)` is
-/// "nothing" (`D` unchanged, nothing written).
+/// The plan (module documentation) with explicit `damage_type`, `hit_location`, and `hit_momentum`. Reads only;
+/// `Ok(None)` is "nothing" (`D` unchanged, nothing written).
 #[allow(clippy::too_many_arguments)]
 pub fn plan_cap_with(
     vm: &Vm,
@@ -689,6 +665,7 @@ pub fn plan_cap_with(
     type_definition: Option<ObjRef>,
     damage_type: Option<ClassId>,
     hit_location: Option<[f32; 3]>,
+    hit_momentum: Option<[f32; 3]>,
     d: f32,
     health: f32,
     max_health: f32,
@@ -783,6 +760,7 @@ pub fn plan_cap_with(
     // 8. SeqEvent_TakeHitRegionDamage over victim.GeneratedEvents (section 3.3).
     let kismet_updates = plan_kismet_events(vm, victim, r, instigator, damage_type, type_definition, d, max_health, reg.limit)?;
     // 9. The bookkeeping, the reactions and the region's death (sections 3.4 & 3.5).
+    let mut gore_effect: Option<GoreEffectWrite> = None;
     if m > 0.0 {
         let before = finite(WHAT, "the region's fraction before the hit", 1.0 - left / m)?;
         let damage1 = finite(WHAT, "the record's new Damage", damage0 + d)?;
@@ -791,6 +769,9 @@ pub fn plan_cap_with(
         let after = finite(WHAT, "the region's fraction after the hit", 1.0 - left / m)?;
         let dies = finite(WHAT, "the owner's remaining health", health - d)? < 0.01;
         let recent_fraction = finite(WHAT, "the region's recent fraction", recent1 / m)?;
+        let mut updated_last = last;
+        let mut last_changed = false;
+        let mut provider_empty_checked = false;
         for (i, reaction) in reg.reactions.iter().enumerate() {
             let only_death = m_bool(vm, reaction, "bOnlyTriggeredOnOwnerDeath")?;
             let trigger = finite(WHAT, "PercentOfHealthTrigger", m_float(vm, reaction, "PercentOfHealthTrigger")?)?;
@@ -804,32 +785,77 @@ pub fn plan_cap_with(
             let previous = finite(
                 WHAT,
                 "LastPctHealthForRunDamageTriggeredBehaviors",
-                last.get(i).copied().unwrap_or(0.0),
+                updated_last.get(i).copied().unwrap_or(0.0),
             )?;
             if trigger <= after && (before < trigger || !threshold_mode) && (previous == 0.0 || repeatable) {
                 if !damage_triggers_match(vm, &triggers, recent_fraction, damage_type, type_definition)? {
                     continue;
                 }
-                return Err(NotYet::not_ported(format!("{BEHAVIORS} (a damage reaction that would fire)"), GAPS_RECORD).into());
+                // Classify the firing reaction by censorship, behavior provider, and consumer (section 3.4).
+                if m_bool(vm, reaction, "bCensored")? {
+                    return Err(NotYet::not_ported(
+                        format!("{BEHAVIORS} (censored damage reaction; ShouldCensorContent unmodeled)"),
+                        GAPS_RECORD,
+                    )
+                    .into());
+                }
+                if !provider_empty_checked {
+                    check_provider_empty(vm, reg.provider, "damage reaction behavior sequences")?;
+                    provider_empty_checked = true;
+                }
+                if is_a(vm, victim, WILLOW_VEHICLE)? {
+                    // WillowVehicle.PlayDamageReaction and ReplicateDamageEffect are exact no-ops regardless of
+                    // DamageSpecialMove; only LastPctHealthForRunDamageTriggeredBehaviors[i] updates.
+                } else if is_a(vm, victim, WILLOW_INTERACTIVE_OBJECT)? {
+                    // WillowInteractiveObject.PlayDamageReaction runs its effect hook even when DamageSpecialMove == None.
+                    return Err(NotYet::not_ported(
+                        format!("{BEHAVIORS} (WillowInteractiveObject damage reaction)"),
+                        GAPS_RECORD,
+                    )
+                    .into());
+                } else if is_a(vm, victim, WILLOW_PAWN)? {
+                    if dies {
+                        return Err(NotYet::not_ported(
+                            format!("{BEHAVIORS} (dying WillowPawn damage reaction death-animation fallback)"),
+                            GAPS_RECORD,
+                        )
+                        .into());
+                    }
+                    if m_object(vm, reaction, "DamageSpecialMove")?.is_some() {
+                        return Err(NotYet::not_ported(
+                            format!("{BEHAVIORS} (WillowPawn DamageSpecialMove)"),
+                            GAPS_RECORD,
+                        )
+                        .into());
+                    }
+                    let loc = finite_vec3("HitLocation", hit_location)?;
+                    let mom = finite_vec3("HitMomentum", hit_momentum)?;
+                    plan_pawn_replicate_damage_effect(vm, victim, r, i, instigator, loc, mom, &mut gore_effect)?;
+                }
+                if updated_last.len() <= i {
+                    updated_last.resize(i + 1, 0.0);
+                }
+                updated_last[i] = after;
+                last_changed = true;
             }
         }
         let mut entry = record;
         with_field(vm, &mut entry, "Damage", Value::Float(damage1))?;
         with_field(vm, &mut entry, "RecentDamage", Value::Float(recent1))?;
+        if last_changed {
+            with_field(
+                vm,
+                &mut entry,
+                "LastPctHealthForRunDamageTriggeredBehaviors",
+                Value::array(updated_last.into_iter().map(Value::Float).collect()),
+            )?;
+        }
         if left <= 0.001 && !gored {
             if reg.death_behaviors.iter().any(Option::is_some) {
                 return Err(NotYet::not_ported(format!("{BEHAVIORS} (RegionDeathBehaviors)"), GAPS_RECORD).into());
             }
-            if let Some(p) = reg.provider {
-                resident(vm, p)?;
-                let (_, sequences, kind) = read_scalar(vm, p, "BehaviorSequences")?;
-                match (sequences, kind) {
-                    (Value::Array(items), PropKind::Array(_)) if !items.is_empty() => {
-                        return Err(NotYet::not_ported(format!("{BEHAVIORS} (OnRegionDeath's sequences)"), GAPS_RECORD).into());
-                    }
-                    (Value::Array(_), PropKind::Array(_)) => {}
-                    (_, kind) => return Err(bad(WHAT, format!("BehaviorSequences is declared as {kind:?}, not an array"))),
-                }
+            if !provider_empty_checked {
+                check_provider_empty(vm, reg.provider, "OnRegionDeath's sequences")?;
             }
             with_field(vm, &mut entry, "Damage", Value::Float(m))?;
             with_field(vm, &mut entry, "bHasGored", Value::Bool(true))?;
@@ -837,16 +863,15 @@ pub fn plan_cap_with(
         list[at] = entry;
     }
     // 10. An independent region (section 3.6).
-    let mut damage_event = None;
     if reg.independent {
         if let Some(inst) = instigator
             && reg.show_numbers
         {
-            damage_event = plan_damage_numbers(vm, inst, victim, type_definition, hit_location, d)?;
+            plan_damage_numbers(vm, inst)?;
         }
         d = 0.0;
     }
-    Ok(Some(CapPlan { helper, list, kismet_updates, damage_event, d }))
+    Ok(Some(CapPlan { helper, list, kismet_updates, gore_effect, d }))
 }
 
 /// The plan (module documentation). Reads only; `Ok(None)` is "nothing" (`D` unchanged, nothing written).
@@ -861,12 +886,12 @@ pub fn plan_cap(
     health: f32,
     max_health: f32,
 ) -> Result<Option<CapPlan>, VmError> {
-    plan_cap_with(vm, victim, r, instigator, type_definition, None, None, d, health, max_health)
+    plan_cap_with(vm, victim, r, instigator, type_definition, None, None, None, d, health, max_health)
 }
 
-/// Dry-runs every pending write (`HitRegionDamageList`, sub-threshold Kismet `CurrentDamage`, and
-/// `WillowPlayerController` `RecentDamageEvents` / index / `bNetDirty`) via `Heap::check_write_in` before any stage
-/// commits (review r2 of #822, item 2). Reads only.
+/// Dry-runs every pending write (`HitRegionDamageList`, Kismet `CurrentDamage`, and authority `WillowPawn`
+/// `ReplicatedGoreEffect` / `bNetDirty`) via `Heap::check_write_in` before any stage commits (review r2 of #822,
+/// item 2). Reads only.
 pub fn check_commit(vm: &Vm, p: &CapPlan) -> Result<(), VmError> {
     let class = vm.space.heap.get(p.helper)?.class;
     let prop = vm.space.prop(class, "HitRegionDamageList").ok_or_else(|| bad(WHAT, "no HitRegionDamageList"))?;
@@ -875,27 +900,18 @@ pub fn check_commit(vm: &Vm, p: &CapPlan) -> Result<(), VmError> {
     for &(ev, prop, val) in &p.kismet_updates {
         vm.space.heap.check_write_in(&vm.space.classes, ev, PropAddr::scalar(prop), &[], &Value::Float(val))?;
     }
-    if let Some(w) = &p.damage_event {
+    if let Some(g) = &p.gore_effect {
         vm.space.heap.check_write_in(
             &vm.space.classes,
-            w.controller,
-            PropAddr::element(w.recent_prop, w.slot_index),
+            g.victim,
+            PropAddr::scalar(g.gore_prop),
             &[],
-            &w.slot_value,
+            &g.gore_value,
         )?;
-        if let Some((idx_prop, next_idx)) = w.next_index {
-            vm.space.heap.check_write_in(
-                &vm.space.classes,
-                w.controller,
-                PropAddr::scalar(idx_prop),
-                &[],
-                &Value::Int(next_idx),
-            )?;
-        }
         vm.space.heap.check_write_in(
             &vm.space.classes,
-            w.controller,
-            PropAddr::scalar(w.net_dirty_prop),
+            g.victim,
+            PropAddr::scalar(g.net_dirty_prop),
             &[],
             &Value::Bool(true),
         )?;
@@ -903,8 +919,8 @@ pub fn check_commit(vm: &Vm, p: &CapPlan) -> Result<(), VmError> {
     Ok(())
 }
 
-/// Writes [`plan_cap`]'s record list, any sub-threshold Kismet `CurrentDamage` updates, and any
-/// `WillowPlayerController` `RecentDamageEvents` ring-buffer update.
+/// Writes [`plan_cap`]'s Kismet `CurrentDamage` updates, authority `WillowPawn` `ReplicatedGoreEffect` / `bNetDirty`
+/// updates, and `HitRegionDamageList` record list in spec order.
 pub fn commit_cap(vm: &mut Vm, p: CapPlan) -> Result<(), VmError> {
     let before = vm.space.heap.committed_writes();
     let wrap = |vm: &Vm, e: VmError| {
@@ -914,36 +930,33 @@ pub fn commit_cap(vm: &mut Vm, p: CapPlan) -> Result<(), VmError> {
             e
         }
     };
-    let class = vm.space.heap.get(p.helper)?.class;
-    let prop = vm.space.prop(class, "HitRegionDamageList").ok_or_else(|| bad(WHAT, "no HitRegionDamageList"))?;
-    vm.space.write(p.helper, PropAddr::scalar(prop), Value::array(p.list))?;
     for (ev, kprop, val) in p.kismet_updates {
         if let Err(e) = vm.space.write(ev, PropAddr::scalar(kprop), Value::Float(val)).map_err(VmError::from) {
             return Err(wrap(vm, e));
         }
     }
-    if let Some(w) = p.damage_event {
+    if let Some(g) = p.gore_effect {
+        if let Err(e) = vm.space.write(g.victim, PropAddr::scalar(g.gore_prop), g.gore_value).map_err(VmError::from) {
+            return Err(wrap(vm, e));
+        }
         if let Err(e) = vm
             .space
-            .write(w.controller, PropAddr::element(w.recent_prop, w.slot_index), w.slot_value)
+            .write(g.victim, PropAddr::scalar(g.net_dirty_prop), Value::Bool(true))
             .map_err(VmError::from)
         {
             return Err(wrap(vm, e));
         }
-        if let Some((idx_prop, next_idx)) = w.next_index {
-            if let Err(e) = vm.space.write(w.controller, PropAddr::scalar(idx_prop), Value::Int(next_idx)).map_err(VmError::from) {
-                return Err(wrap(vm, e));
-            }
-        }
-        if let Err(e) = vm.space.write(w.controller, PropAddr::scalar(w.net_dirty_prop), Value::Bool(true)).map_err(VmError::from) {
-            return Err(wrap(vm, e));
-        }
+    }
+    let class = vm.space.heap.get(p.helper)?.class;
+    let prop = vm.space.prop(class, "HitRegionDamageList").ok_or_else(|| bad(WHAT, "no HitRegionDamageList"))?;
+    if let Err(e) = vm.space.write(p.helper, PropAddr::scalar(prop), Value::array(p.list)).map_err(VmError::from) {
+        return Err(wrap(vm, e));
     }
     Ok(())
 }
 
-/// Stage 13 for a hit on `victim` in region `r` with explicit `damage_type` and `hit_location` (module documentation):
-/// the capped damage. Off only (the caller's).
+/// Stage 13 for a hit on `victim` in region `r` with explicit `damage_type`, `hit_location`, and `hit_momentum`
+/// (module documentation): the capped damage. Off only (the caller's).
 #[allow(clippy::too_many_arguments)]
 pub fn cap_with(
     vm: &mut Vm,
@@ -953,11 +966,24 @@ pub fn cap_with(
     type_definition: Option<ObjRef>,
     damage_type: Option<ClassId>,
     hit_location: Option<[f32; 3]>,
+    hit_momentum: Option<[f32; 3]>,
     d: f32,
     health: f32,
     max_health: f32,
 ) -> Result<f32, VmError> {
-    let Some(p) = plan_cap_with(vm, victim, r, instigator, type_definition, damage_type, hit_location, d, health, max_health)?
+    let Some(p) = plan_cap_with(
+        vm,
+        victim,
+        r,
+        instigator,
+        type_definition,
+        damage_type,
+        hit_location,
+        hit_momentum,
+        d,
+        health,
+        max_health,
+    )?
     else {
         return Ok(d);
     };
@@ -979,7 +1005,7 @@ pub fn cap(
     health: f32,
     max_health: f32,
 ) -> Result<f32, VmError> {
-    cap_with(vm, victim, r, instigator, type_definition, None, None, d, health, max_health)
+    cap_with(vm, victim, r, instigator, type_definition, None, None, None, d, health, max_health)
 }
 
 #[cfg(test)]

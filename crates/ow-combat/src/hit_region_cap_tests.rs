@@ -63,6 +63,7 @@ fn fx() -> Fx {
         decl(&mut vm, "GeneratedEvents", objects.clone()),
         decl(&mut vm, "bIsWillowInteractiveObject", PropKind::Bool),
         decl(&mut vm, "bNetDirty", PropKind::Bool),
+        decl(&mut vm, "Role", PropKind::Byte { enum_: None }),
         decl(&mut vm, "WorldInfo", o.clone()),
         decl(&mut vm, "Location", PropKind::Struct(vector)),
     ];
@@ -114,7 +115,20 @@ fn fx() -> Fx {
             decl(vm, "HitRegionHealthScaleAttribute", PropKind::Float),
         ]
     };
-    let props = consumer_props(&mut vm);
+    let gore_effect_props = vec![
+        decl(&mut vm, "HitRegion", o.clone()),
+        decl(&mut vm, "GoreDataIndex", PropKind::Int),
+        decl(&mut vm, "HitLocation", PropKind::Struct(vector)),
+        decl(&mut vm, "InstigatedBy", o.clone()),
+        decl(&mut vm, "Momentum", PropKind::Struct(vector)),
+    ];
+    let gore_effect_ty = vm
+        .space
+        .classes
+        .define_struct("WillowGame.WillowPawn.ReplicatedGoreEffectData", None, gore_effect_props)
+        .unwrap();
+    let mut props = consumer_props(&mut vm);
+    props.push(decl(&mut vm, "ReplicatedGoreEffect", PropKind::Struct(gore_effect_ty)));
     let willow_pawn = vm.space.classes.define("WillowGame.WillowPawn", Some(pawn), props).unwrap();
     let ai_pawn_props = vec![decl(&mut vm, "PlayerMaster", o.clone())];
     vm.space.classes.define("WillowGame.WillowAIPawn", Some(willow_pawn), ai_pawn_props).unwrap();
@@ -123,13 +137,13 @@ fn fx() -> Fx {
     let props = consumer_props(&mut vm);
     vm.space.classes.define("WillowGame.WillowInteractiveObject", Some(actor), props).unwrap();
 
-    // Damage types & definitions.
+    // Damage types & definitions (invented Test.* damage-source classes for arbitrary inheritance checks, Rule 9).
     let dtd = vm.space.classes.define("WillowGame.DamageTypeDefinition", Some(object), vec![]).unwrap();
     vm.space.classes.define("WillowGame.WillowDamageTypeDefinition", Some(dtd), vec![]).unwrap();
     let dt_base = vm.space.classes.define("Engine.DamageType", Some(object), vec![]).unwrap();
-    let dt_bullet = vm.space.classes.define("WillowGame.WillowDmgSource_Bullet", Some(dt_base), vec![]).unwrap();
-    vm.space.classes.define("WillowGame.WillowDmgSource_Pistol", Some(dt_bullet), vec![]).unwrap();
-    vm.space.classes.define("WillowGame.WillowDmgSource_Melee", Some(dt_base), vec![]).unwrap();
+    let dt_parent = vm.space.classes.define("Test.DmgSource_Parent", Some(dt_base), vec![]).unwrap();
+    vm.space.classes.define("Test.DmgSource_Child", Some(dt_parent), vec![]).unwrap();
+    vm.space.classes.define("Test.DmgSource_Other", Some(dt_base), vec![]).unwrap();
 
     // SequenceEvent + SeqEvent_TakeHitRegionDamage.
     let seq_props = vec![
@@ -177,6 +191,8 @@ fn fx() -> Fx {
         decl(&mut vm, "PercentOfHealthTrigger", PropKind::Float),
         decl(&mut vm, "bDamageThreshold", PropKind::Bool),
         decl(&mut vm, "bRepeatableEvent", PropKind::Bool),
+        decl(&mut vm, "bCensored", PropKind::Bool),
+        decl(&mut vm, "DamageSpecialMove", o.clone()),
         decl(&mut vm, "DamageTriggers", PropKind::Array(Box::new(PropKind::Struct(gore_trigger)))),
     ];
     let reaction = vm.space.classes.define_struct("WillowGame.BodyHitRegionDefinition.DamageReactionData", None, props).unwrap();
@@ -229,11 +245,6 @@ impl Fx {
         let p = self.vm.space.prop(class, name).unwrap();
         self.vm.space.read(o, PropAddr::scalar(p)).unwrap().clone()
     }
-    fn get_elem(&self, o: ObjRef, name: &str, idx: u32) -> Value {
-        let class = self.vm.space.heap.get(o).unwrap().class;
-        let p = self.vm.space.prop(class, name).unwrap();
-        self.vm.space.read(o, PropAddr::element(p, idx)).unwrap().clone()
-    }
     fn vec3(&self, xyz: [f32; 3]) -> Value {
         let mut v = self.vm.space.classes.default_value(&PropKind::Struct(self.vector)).unwrap();
         with_field(&self.vm, &mut v, "X", Value::Float(xyz[0])).unwrap();
@@ -262,7 +273,23 @@ impl Fx {
         loc: Option<[f32; 3]>,
     ) -> Result<f32, VmError> {
         let region = self.region;
-        cap_with(&mut self.vm, victim, region, instigator, t, dt, loc, d, health, max)
+        cap_with(&mut self.vm, victim, region, instigator, t, dt, loc, None, d, health, max)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn hit_full_mom(
+        &mut self,
+        victim: ObjRef,
+        d: f32,
+        health: f32,
+        max: f32,
+        instigator: Option<ObjRef>,
+        t: Option<ObjRef>,
+        dt: Option<ClassId>,
+        loc: Option<[f32; 3]>,
+        mom: Option<[f32; 3]>,
+    ) -> Result<f32, VmError> {
+        let region = self.region;
+        cap_with(&mut self.vm, victim, region, instigator, t, dt, loc, mom, d, health, max)
     }
     fn reaction_entry(&self, trigger: f32, threshold: bool, only_death: bool, triggers: Vec<Value>) -> Value {
         let mut v = self.vm.space.classes.default_value(&PropKind::Struct(self.reaction)).unwrap();
@@ -271,6 +298,20 @@ impl Fx {
         with_field(&self.vm, &mut v, "bOnlyTriggeredOnOwnerDeath", Value::Bool(only_death)).unwrap();
         with_field(&self.vm, &mut v, "DamageTriggers", Value::array(triggers)).unwrap();
         v
+    }
+    fn last_reaction_pcts(&self, helper: ObjRef) -> Vec<f32> {
+        let Value::Array(list) = self.get(helper, "HitRegionDamageList") else { panic!() };
+        let e = list.first().expect("expected hit region record");
+        let Value::Array(arr) = member(&self.vm, e, "LastPctHealthForRunDamageTriggeredBehaviors", "t").unwrap().0
+        else {
+            panic!()
+        };
+        arr.iter()
+            .map(|v| match v {
+                Value::Float(f) => *f,
+                other => panic!("expected float, got {other:?}"),
+            })
+            .collect()
     }
     fn gore_trigger_entry(&self, pct: f32, dtd: Option<ObjRef>, src: Option<ClassId>) -> Value {
         let mut v = self.vm.space.classes.default_value(&PropKind::Struct(self.gore_trigger)).unwrap();
@@ -386,8 +427,8 @@ fn kismet_event_six_gates_subthreshold_accumulation_and_threshold_not_ported() {
     x.set(x.pawn, "GeneratedEvents", Value::array(vec![Value::Object(Some(ev))]));
     let dtd_a = x.make("WillowGame.WillowDamageTypeDefinition");
     let dtd_b = x.make("WillowGame.WillowDamageTypeDefinition");
-    let dt_bullet = x.class("WillowGame.WillowDmgSource_Bullet");
-    let dt_melee = x.class("WillowGame.WillowDmgSource_Melee");
+    let dt_parent = x.class("Test.DmgSource_Parent");
+    let dt_other = x.class("Test.DmgSource_Other");
     let other_region = x.make("WillowGame.BodyHitRegionDefinition");
     let ai_ctrl = x.make("Engine.AIController");
     let player_ctrl = x.make("Engine.PlayerController");
@@ -407,12 +448,12 @@ fn kismet_event_six_gates_subthreshold_accumulation_and_threshold_not_ported() {
 
     // Gate 4: DamageTypes / IgnoreDamageTypes / DamageHitRegion.
     x.set(ev, "MinDamageAmount", Value::Float(0.0));
-    x.set(ev, "DamageTypes", Value::array(vec![Value::Class(Some(dt_bullet))]));
-    assert_eq!(x.hit_full(x.pawn, 10.0, 100.0, 100.0, None, None, Some(dt_melee), None).unwrap(), 10.0);
+    x.set(ev, "DamageTypes", Value::array(vec![Value::Class(Some(dt_parent))]));
+    assert_eq!(x.hit_full(x.pawn, 10.0, 100.0, 100.0, None, None, Some(dt_other), None).unwrap(), 10.0);
     assert_eq!(x.get(ev, "CurrentDamage"), Value::Float(0.0));
     x.set(ev, "DamageTypes", Value::array(vec![]));
-    x.set(ev, "IgnoreDamageTypes", Value::array(vec![Value::Class(Some(dt_melee))]));
-    assert_eq!(x.hit_full(x.pawn, 10.0, 100.0, 100.0, None, None, Some(dt_melee), None).unwrap(), 10.0);
+    x.set(ev, "IgnoreDamageTypes", Value::array(vec![Value::Class(Some(dt_other))]));
+    assert_eq!(x.hit_full(x.pawn, 10.0, 100.0, 100.0, None, None, Some(dt_other), None).unwrap(), 10.0);
     assert_eq!(x.get(ev, "CurrentDamage"), Value::Float(0.0));
     x.set(ev, "IgnoreDamageTypes", Value::array(vec![]));
     x.set(ev, "DamageHitRegion", Value::Object(Some(other_region)));
@@ -440,17 +481,31 @@ fn kismet_event_six_gates_subthreshold_accumulation_and_threshold_not_ported() {
     assert_eq!(x.hit_by(6.9, 100.0, Some(player_ctrl), None).unwrap(), 6.9);
     assert_eq!(x.get(ev, "CurrentDamage"), Value::Float(6.0));
 
-    // Next hit pushes CurrentDamage to 6 + 4 = 10 >= 10 - 0.001: NotPorted(KISMET) with zero writes!
+    // Spec §3.3 (Sol r1 finding 3): WITHOUT WorldInfo, crossing threshold (6 + 4 = 10 >= 10 - 0.001) stores 10.0 and
+    // completes the hit (CheckActivate does not run without a world).
+    assert_eq!(x.hit_by(4.0, 100.0, Some(player_ctrl), None).unwrap(), 4.0);
+    assert_eq!(x.get(ev, "CurrentDamage"), Value::Float(10.0));
+
+    // WITH WorldInfo present on victim, crossing threshold refuses write-free with NotPorted(KISMET)!
+    x.set(x.pawn, "WorldInfo", Value::Object(Some(x.world_info)));
+    x.set(ev, "CurrentDamage", Value::Float(6.0));
     let before = x.writes();
     assert_eq!(not_ported(x.hit_by(4.0, 100.0, Some(player_ctrl), None)), KISMET);
     assert_eq!(x.writes(), before);
     assert_eq!(x.get(ev, "CurrentDamage"), Value::Float(6.0), "CurrentDamage unchanged on refusal");
 
-    // UsePercentOfMaxHealthLimit on Pawn: target = max_health * PercentOfMaxHealthLimit (100 * 0.25 = 25).
+    // Repeated reference to the same event in GeneratedEvents accumulates cumulatively (0 + 5 + 5 = 10 >= 10).
+    x.set(ev, "CurrentDamage", Value::Float(0.0));
+    x.set(x.pawn, "GeneratedEvents", Value::array(vec![Value::Object(Some(ev)), Value::Object(Some(ev))]));
+    let before = x.writes();
+    assert_eq!(not_ported(x.hit_by(5.0, 100.0, Some(player_ctrl), None)), KISMET);
+    assert_eq!(x.writes(), before);
+    x.set(x.pawn, "GeneratedEvents", Value::array(vec![Value::Object(Some(ev))]));
+
+    // UsePercentOfMaxHealthLimit on Pawn with WorldInfo present: target = 100 * 0.25 = 25.
     x.set(x.region, "PercentOfMaxHealthLimit", Value::Float(0.25));
     x.set(ev, "UsePercentOfMaxHealthLimit", Value::Bool(true));
     x.set(ev, "CurrentDamage", Value::Float(0.0));
-    // Reset helper record so limit cap doesn't block this fresh sub-threshold test.
     x.set(x.helper, "HitRegionDamageList", Value::array(vec![]));
     assert_eq!(x.hit_by(10.0, 100.0, Some(player_ctrl), None).unwrap(), 10.0);
     assert_eq!(x.get(ev, "CurrentDamage"), Value::Float(10.0));
@@ -459,39 +514,172 @@ fn kismet_event_six_gates_subthreshold_accumulation_and_threshold_not_ported() {
     assert_eq!(x.writes(), before);
 }
 
-// ---- HR3: DamageTriggers filtering before NotPorted ----------------------------------------------------------------
+// ---- HR3: DamageTriggers filtering + PlayDamage consumer classification & ReplicateDamageEffect --------------------
 
 #[test]
-fn damage_triggers_filter_and_owner_death_threshold_override_before_not_ported() {
+fn damage_triggers_filter_and_consumer_reaction_classification() {
     let mut x = fx();
     let dtd_a = x.make("WillowGame.WillowDamageTypeDefinition");
     let dtd_b = x.make("WillowGame.WillowDamageTypeDefinition");
-    let dt_bullet = x.class("WillowGame.WillowDmgSource_Bullet");
-    let dt_pistol = x.class("WillowGame.WillowDmgSource_Pistol");
-    let dt_melee = x.class("WillowGame.WillowDmgSource_Melee");
+    let dt_parent = x.class("Test.DmgSource_Parent");
+    let dt_child = x.class("Test.DmgSource_Child");
+    let dt_other = x.class("Test.DmgSource_Other");
+    let special_move = x.make("Core.Object");
 
     // 90% trigger does not fire at 10%.
     x.set(x.region, "DamageTriggeredReactions", Value::array(vec![x.reaction_entry(0.9, false, false, vec![])]));
     assert_eq!(x.hit(10.0, 100.0).unwrap(), 10.0);
+    assert_eq!(x.last_reaction_pcts(x.helper), vec![0.0]);
 
     // 10% trigger with non-matching DamageTriggers (wrong DamageTypeTrigger, wrong DamageSourceTrigger, or too-high pct) passes!
     let t_wrong_type = x.gore_trigger_entry(0.05, Some(dtd_a), None);
-    let t_wrong_src = x.gore_trigger_entry(0.05, None, Some(dt_melee));
+    let t_wrong_src = x.gore_trigger_entry(0.05, None, Some(dt_other));
     let t_high_pct = x.gore_trigger_entry(0.95, None, None);
     let react = x.reaction_entry(0.1, false, false, vec![t_wrong_type, t_wrong_src, t_high_pct]);
     x.set(x.region, "DamageTriggeredReactions", Value::array(vec![react]));
-    assert_eq!(x.hit_full(x.pawn, 10.0, 100.0, 100.0, None, Some(dtd_b), Some(dt_pistol), None).unwrap(), 10.0);
+    assert_eq!(x.hit_full(x.pawn, 10.0, 100.0, 100.0, None, Some(dtd_b), Some(dt_child), None).unwrap(), 10.0);
+    assert_eq!(x.last_reaction_pcts(x.helper), vec![0.0]);
 
-    // Matching DamageTriggers (dt_pistol is child of dt_bullet, dtd_a matches, pct <= recent_fraction) stops with NotPorted!
-    let t_match = x.gore_trigger_entry(0.1, Some(dtd_a), Some(dt_bullet));
-    let react = x.reaction_entry(0.1, false, false, vec![t_match]);
-    x.set(x.region, "DamageTriggeredReactions", Value::array(vec![react]));
+    // Matching DamageTriggers (dt_child is subclass of dt_parent, dtd_a matches, pct <= recent_fraction):
+    // 1. Uncensored non-dying WillowPawn with DamageSpecialMove == None & no provider (non-authority Role=0) SUCCEEDS,
+    //    updating LastPctHealthForRunDamageTriggeredBehaviors[0] = after without writing ReplicatedGoreEffect!
+    let t_match = x.gore_trigger_entry(0.1, Some(dtd_a), Some(dt_parent));
+    let react_safe = x.reaction_entry(0.1, false, false, vec![t_match.clone()]);
+    x.set(x.region, "DamageTriggeredReactions", Value::array(vec![react_safe]));
+    assert_eq!(x.hit_full(x.pawn, 10.0, 100.0, 100.0, None, Some(dtd_a), Some(dt_child), None).unwrap(), 10.0);
+    assert!((x.last_reaction_pcts(x.helper)[0] - 0.3).abs() < 1e-5, "after = 30/100 = 0.3");
+    assert_eq!(x.get(x.pawn, "bNetDirty"), Value::Bool(false), "non-authority pawn does not replicate gore");
+
+    // 2. Authority WillowPawn (Role == 3): fires two reactions (indices 0 and 1) on one hit -> sets GoreDataIndex
+    //    bits (1 << 1) | (1 << 2) = 6, HitRegion, HitLocation, InstigatedBy, Momentum, bNetDirty = true!
+    let auth_pawn = x.make("WillowGame.WillowPawn");
+    let auth_helper = x.make("WillowGame.HitRegionHelper");
+    let inst = x.make("Engine.PlayerController");
+    x.set(auth_pawn, "MyHitRegionHelper", Value::Object(Some(auth_helper)));
+    x.set(auth_pawn, "Role", Value::Byte(3));
+    let mut r0 = x.reaction_entry(0.1, false, false, vec![t_match.clone()]);
+    with_field(&x.vm, &mut r0, "bRepeatableEvent", Value::Bool(true)).unwrap();
+    let r1 = x.reaction_entry(0.1, false, false, vec![]);
+    let r2 = x.reaction_entry(0.25, false, false, vec![]);
+    x.set(x.region, "DamageTriggeredReactions", Value::array(vec![r0, r1, r2]));
+    assert_eq!(
+        x.hit_full_mom(
+            auth_pawn,
+            15.0,
+            100.0,
+            100.0,
+            Some(inst),
+            Some(dtd_a),
+            Some(dt_child),
+            Some([1.0, 2.0, 3.0]),
+            Some([4.0, 5.0, 6.0]),
+        )
+        .unwrap(),
+        15.0
+    );
+    assert_eq!(x.get(auth_pawn, "bNetDirty"), Value::Bool(true));
+    let gore = x.get(auth_pawn, "ReplicatedGoreEffect");
+    assert_eq!(member(&x.vm, &gore, "HitRegion", "t").unwrap().0, Value::Object(Some(x.region)));
+    assert_eq!(member(&x.vm, &gore, "GoreDataIndex", "t").unwrap().0, Value::Int((1 << 1) | (1 << 2)));
+    assert_eq!(member(&x.vm, &gore, "InstigatedBy", "t").unwrap().0, Value::Object(Some(inst)));
+    let gloc = member(&x.vm, &gore, "HitLocation", "t").unwrap().0;
+    assert_eq!(member(&x.vm, &gloc, "X", "t").unwrap().0, Value::Float(1.0));
+    let gmom = member(&x.vm, &gore, "Momentum", "t").unwrap().0;
+    assert_eq!(member(&x.vm, &gmom, "Z", "t").unwrap().0, Value::Float(6.0));
+    let pcts = x.last_reaction_pcts(auth_helper);
+    assert!((pcts[0] - 0.15).abs() < 1e-5 && (pcts[1] - 0.15).abs() < 1e-5 && pcts[2] == 0.0);
+
+    // Same (HitRegion, InstigatedBy, Momentum) and heal bit 0 clear -> next hit adds reaction 2 bit without resetting!
+    assert_eq!(
+        x.hit_full_mom(
+            auth_pawn,
+            15.0,
+            85.0,
+            100.0,
+            Some(inst),
+            Some(dtd_a),
+            Some(dt_child),
+            Some([7.0, 8.0, 9.0]),
+            Some([4.0, 5.0, 6.0]),
+        )
+        .unwrap(),
+        15.0
+    );
+    let gore = x.get(auth_pawn, "ReplicatedGoreEffect");
+    assert_eq!(member(&x.vm, &gore, "GoreDataIndex", "t").unwrap().0, Value::Int((1 << 1) | (1 << 2) | (1 << 3)));
+
+    // Different Momentum resets GoreDataIndex before setting bit 1 << 1 (only repeatable r0 fires again).
+    assert_eq!(
+        x.hit_full_mom(
+            auth_pawn,
+            5.0,
+            70.0,
+            100.0,
+            Some(inst),
+            Some(dtd_a),
+            Some(dt_child),
+            Some([0.0, 0.0, 0.0]),
+            Some([9.0, 0.0, 0.0]),
+        )
+        .unwrap(),
+        5.0
+    );
+    let gore = x.get(auth_pawn, "ReplicatedGoreEffect");
+    assert_eq!(member(&x.vm, &gore, "GoreDataIndex", "t").unwrap().0, Value::Int(1 << 1));
+
+    // 3. WillowVehicle uncensored reaction with empty provider SUCCEEDS EVEN WHEN DamageSpecialMove is set (spec §3.4)!
+    let veh = x.make("WillowGame.WillowVehicle");
+    let veh_helper = x.make("WillowGame.HitRegionHelper");
+    x.set(veh, "MyHitRegionHelper", Value::Object(Some(veh_helper)));
+    let empty_prov = x.make("GearboxFramework.BehaviorProviderDefinition");
+    x.set(x.region, "BehaviorProviderDefinition", Value::Object(Some(empty_prov)));
+    let mut react_sm = x.reaction_entry(0.1, false, false, vec![t_match.clone()]);
+    with_field(&x.vm, &mut react_sm, "DamageSpecialMove", Value::Object(Some(special_move))).unwrap();
+    x.set(x.region, "DamageTriggeredReactions", Value::array(vec![react_sm.clone()]));
+    assert_eq!(x.hit_full(veh, 20.0, 100.0, 100.0, None, Some(dtd_a), Some(dt_child), None).unwrap(), 20.0);
+    assert!((x.last_reaction_pcts(veh_helper)[0] - 0.2).abs() < 1e-5, "vehicle records reaction health fraction");
+
+    // 4. WillowPawn with non-null DamageSpecialMove refuses NotPorted write-free.
+    let sm_pawn = x.make("WillowGame.WillowPawn");
+    let sm_helper = x.make("WillowGame.HitRegionHelper");
+    x.set(sm_pawn, "MyHitRegionHelper", Value::Object(Some(sm_helper)));
     let before = x.writes();
-    assert!(not_ported(x.hit_full(x.pawn, 10.0, 100.0, 100.0, None, Some(dtd_a), Some(dt_pistol), None)).starts_with(BEHAVIORS));
+    assert!(not_ported(x.hit_full(sm_pawn, 10.0, 100.0, 100.0, None, Some(dtd_a), Some(dt_child), None)).starts_with(BEHAVIORS));
     assert_eq!(x.writes(), before);
 
-    // bOnlyTriggeredOnOwnerDeath ignores bDamageThreshold (fires even though before == 0.2 >= trigger 0.1) only on death!
-    let react_death = x.reaction_entry(0.1, true, true, vec![]);
+    // 5. bCensored == true refuses NotPorted write-free (even on WillowVehicle!).
+    let mut react_censored = x.reaction_entry(0.1, false, false, vec![]);
+    with_field(&x.vm, &mut react_censored, "bCensored", Value::Bool(true)).unwrap();
+    with_field(&x.vm, &mut react_censored, "bRepeatableEvent", Value::Bool(true)).unwrap();
+    x.set(x.region, "DamageTriggeredReactions", Value::array(vec![react_censored]));
+    let before = x.writes();
+    assert!(not_ported(x.hit_full(veh, 10.0, 100.0, 100.0, None, None, None, None)).starts_with(BEHAVIORS));
+    assert_eq!(x.writes(), before);
+
+    // 6. WillowInteractiveObject with uncensored reaction and DamageSpecialMove == None STILL refuses NotPorted!
+    let io = x.make("WillowGame.WillowInteractiveObject");
+    let io_helper = x.make("WillowGame.HitRegionHelper");
+    x.set(io, "MyHitRegionHelper", Value::Object(Some(io_helper)));
+    x.set(io, "bIsWillowInteractiveObject", Value::Bool(true));
+    let mut react_plain = x.reaction_entry(0.1, false, false, vec![]);
+    with_field(&x.vm, &mut react_plain, "bRepeatableEvent", Value::Bool(true)).unwrap();
+    x.set(x.region, "DamageTriggeredReactions", Value::array(vec![react_plain]));
+    let before = x.writes();
+    assert!(not_ported(x.hit_full(io, 20.0, 100.0, 100.0, None, None, None, None)).starts_with(BEHAVIORS));
+    assert_eq!(x.writes(), before);
+
+    // 7. Non-empty BehaviorSequences refuses NotPorted write-free (even on WillowVehicle!).
+    let seq = x.make("Core.Object");
+    x.set(empty_prov, "BehaviorSequences", Value::array(vec![Value::Object(Some(seq))]));
+    let before = x.writes();
+    assert!(not_ported(x.hit_full(veh, 10.0, 100.0, 100.0, None, None, None, None)).starts_with(BEHAVIORS));
+    assert_eq!(x.writes(), before);
+    x.set(empty_prov, "BehaviorSequences", Value::array(vec![]));
+
+    // 8. bOnlyTriggeredOnOwnerDeath ignores bDamageThreshold (fires even though before == 0.3 >= trigger 0.1) only on
+    //    death; dying WillowPawn refuses NotPorted (death-animation fallback) write-free!
+    let mut react_death = x.reaction_entry(0.1, true, true, vec![]);
+    with_field(&x.vm, &mut react_death, "bRepeatableEvent", Value::Bool(true)).unwrap();
     x.set(x.region, "DamageTriggeredReactions", Value::array(vec![react_death]));
     assert_eq!(x.hit_full(x.pawn, 10.0, 50.0, 100.0, None, None, None, None).unwrap(), 10.0, "not dying -> skipped");
     let before = x.writes();
@@ -538,10 +726,10 @@ fn a_lethal_hit_skips_null_death_behaviors_and_non_null_or_sequences_are_not_por
     assert_eq!(x.record(), Some((50.0, 50.0, true)));
 }
 
-// ---- HR6: Exhaustive 12-class Controller damage-number dispatch + RecentDamageEvents[6] ----------------------------
+// ---- HR6: Exhaustive 12-class Controller damage-number dispatch (write-free NotPorted for WPC / mastered mind) -----
 
 #[test]
-fn independent_region_twelve_class_controller_dispatch_and_recent_damage_ring_buffer() {
+fn independent_region_twelve_class_controller_dispatch_and_wpc_not_ported_boundary() {
     let mut x = fx();
     x.set(x.region, "bUseIndependentHealth", Value::Bool(true));
     x.set(x.region, "OwnerHealthPercent", Value::Float(0.5));
@@ -573,72 +761,43 @@ fn independent_region_twelve_class_controller_dispatch_and_recent_damage_ring_bu
     x.set(mind, "MyWillowPawn", Value::Object(Some(ai_pawn)));
     assert_eq!(x.hit_by(1.0, 100.0, Some(mind), None).unwrap(), 0.0);
 
-    // WillowPlayerController without WorldInfo stops with NotPorted(DAMAGE_NUMBERS) and zero writes.
+    // Spec §3.6 (Sol r1 finding 4): EVEN WITH WorldInfo and RecentDamageEvents[6] wired, WillowPlayerController,
+    // WillowPendingLevelPlayerController, and mastered WillowMind MUST stop write-free with NotPorted(DAMAGE_NUMBERS)
+    // until target display eligibility and multi-match slot selection are established.
     let wpc = x.make("WillowGame.WillowPlayerController");
-    let before = x.writes();
-    assert_eq!(not_ported(x.hit_by(5.0, 100.0, Some(wpc), None)), DAMAGE_NUMBERS);
-    assert_eq!(x.writes(), before);
-
-    // Wire WorldInfo and Location on victim; test insert, Location fallback, coalescing, forwarding, wrap-around, full drop.
     x.set(wpc, "WorldInfo", Value::Object(Some(x.world_info)));
     x.set(x.world_info, "TimeSeconds", Value::Float(10.0));
     let owner_loc = x.vec3([11.0, 22.0, 33.0]);
     x.set(x.pawn, "Location", owner_loc);
     let wdtd = x.make("WillowGame.WillowDamageTypeDefinition");
-    let plain_dtd = x.make("WillowGame.DamageTypeDefinition");
 
-    // 1. Insert into slot 0 with HitLocation == (0,0,0) -> substitutes Owner.Location (11, 22, 33).
-    assert_eq!(x.hit_full(x.pawn, 7.0, 100.0, 100.0, Some(wpc), Some(wdtd), None, Some([0.0, 0.0, 0.0])).unwrap(), 0.0);
-    assert_eq!(x.get(wpc, "CurrentPlayerRecentDamageEventIndex"), Value::Int(1));
-    assert_eq!(x.get(wpc, "bNetDirty"), Value::Bool(true));
-    let s0 = x.get_elem(wpc, "RecentDamageEvents", 0);
-    assert_eq!(member(&x.vm, &s0, "bDirty", "t").unwrap().0, Value::Bool(true));
-    assert_eq!(member(&x.vm, &s0, "TotalDamageForDamageType", "t").unwrap().0, Value::Float(7.0));
-    assert_eq!(member(&x.vm, &s0, "DamageTime", "t").unwrap().0, Value::Float(10.0));
-    assert_eq!(member(&x.vm, &s0, "DamageTypeDefinition", "t").unwrap().0, Value::Object(Some(wdtd)));
-    assert_eq!(member(&x.vm, &s0, "DamagedActor", "t").unwrap().0, Value::Object(Some(x.pawn)));
-    let loc0 = member(&x.vm, &s0, "DamageLocation", "t").unwrap().0;
-    assert_eq!(member(&x.vm, &loc0, "X", "t").unwrap().0, Value::Float(11.0));
-    assert_eq!(member(&x.vm, &loc0, "Y", "t").unwrap().0, Value::Float(22.0));
-    assert_eq!(member(&x.vm, &loc0, "Z", "t").unwrap().0, Value::Float(33.0));
+    let before = x.writes();
+    assert_eq!(
+        not_ported(x.hit_full(x.pawn, 7.0, 100.0, 100.0, Some(wpc), Some(wdtd), None, Some([1.0, 2.0, 3.0]))),
+        DAMAGE_NUMBERS
+    );
+    assert_eq!(x.writes(), before, "WPC refusal must be write-free");
+    assert_eq!(x.get(wpc, "CurrentPlayerRecentDamageEventIndex"), Value::Int(0));
+    assert_eq!(x.get(wpc, "bNetDirty"), Value::Bool(false));
 
-    // 2. WillowMind forwarding via PlayerMaster within 0.2s coalesces into slot 0 without advancing index!
+    // Mastered WillowMind forwarding to WPC refuses write-free with NotPorted(DAMAGE_NUMBERS).
     x.set(ai_pawn, "PlayerMaster", Value::Object(Some(wpc)));
-    x.set(x.world_info, "TimeSeconds", Value::Float(10.15));
-    assert_eq!(x.hit_full(x.pawn, 3.0, 100.0, 100.0, Some(mind), Some(wdtd), None, Some([1.0, 2.0, 3.0])).unwrap(), 0.0);
-    assert_eq!(x.get(wpc, "CurrentPlayerRecentDamageEventIndex"), Value::Int(1), "coalesced, index unchanged");
-    let s0 = x.get_elem(wpc, "RecentDamageEvents", 0);
-    assert_eq!(member(&x.vm, &s0, "TotalDamageForDamageType", "t").unwrap().0, Value::Float(10.0));
+    let before = x.writes();
+    assert_eq!(
+        not_ported(x.hit_full(x.pawn, 3.0, 100.0, 100.0, Some(mind), Some(wdtd), None, Some([1.0, 2.0, 3.0]))),
+        DAMAGE_NUMBERS
+    );
+    assert_eq!(x.writes(), before, "mastered WillowMind refusal must be write-free");
 
-    // 3. Past 0.2s window with non-WillowDamageTypeDefinition (casts to None) inserts into slot 1 with explicit HitLocation.
-    x.set(x.world_info, "TimeSeconds", Value::Float(10.5));
-    assert_eq!(x.hit_full(x.pawn, 4.0, 100.0, 100.0, Some(wpc), Some(plain_dtd), None, Some([4.0, 5.0, 6.0])).unwrap(), 0.0);
-    assert_eq!(x.get(wpc, "CurrentPlayerRecentDamageEventIndex"), Value::Int(2));
-    let s1 = x.get_elem(wpc, "RecentDamageEvents", 1);
-    assert_eq!(member(&x.vm, &s1, "DamageTypeDefinition", "t").unwrap().0, Value::Object(None));
-    assert_eq!(member(&x.vm, &s1, "TotalDamageForDamageType", "t").unwrap().0, Value::Float(4.0));
-    let loc1 = member(&x.vm, &s1, "DamageLocation", "t").unwrap().0;
-    assert_eq!(member(&x.vm, &loc1, "X", "t").unwrap().0, Value::Float(4.0));
-
-    // 4. Fill slots 2..5 (wrapping index 5 -> 0), then slot 0 is dirty -> full buffer drops without overwriting slot 0.
-    for step in 0..4 {
-        let t = 11.0 + (step as f32);
-        x.set(x.world_info, "TimeSeconds", Value::Float(t));
-        assert_eq!(x.hit_full(x.pawn, 1.0, 100.0, 100.0, Some(wpc), Some(wdtd), None, Some([1.0, 0.0, 0.0])).unwrap(), 0.0);
-    }
-    assert_eq!(x.get(wpc, "CurrentPlayerRecentDamageEventIndex"), Value::Int(0), "wrapped 5 -> 0");
-    x.set(x.world_info, "TimeSeconds", Value::Float(20.0));
-    x.set(wpc, "bNetDirty", Value::Bool(false));
-    assert_eq!(x.hit_full(x.pawn, 9.0, 100.0, 100.0, Some(wpc), Some(wdtd), None, Some([9.0, 0.0, 0.0])).unwrap(), 0.0);
-    assert_eq!(x.get(wpc, "bNetDirty"), Value::Bool(false), "full buffer dropped with zero controller writes");
-    let s0 = x.get_elem(wpc, "RecentDamageEvents", 0);
-    assert_eq!(member(&x.vm, &s0, "TotalDamageForDamageType", "t").unwrap().0, Value::Float(10.0), "slot 0 untouched");
-
-    // 5. WillowPendingLevelPlayerController uses the exact same WPC ring-buffer rule.
+    // WillowPendingLevelPlayerController (subclass of WPC) refuses write-free with NotPorted(DAMAGE_NUMBERS).
     let pending = x.make("WillowGame.WillowPendingLevelPlayerController");
     x.set(pending, "WorldInfo", Value::Object(Some(x.world_info)));
-    assert_eq!(x.hit_full(x.pawn, 2.0, 100.0, 100.0, Some(pending), Some(wdtd), None, Some([1.0, 2.0, 3.0])).unwrap(), 0.0);
-    assert_eq!(x.get(pending, "CurrentPlayerRecentDamageEventIndex"), Value::Int(1));
+    let before = x.writes();
+    assert_eq!(
+        not_ported(x.hit_full(x.pawn, 2.0, 100.0, 100.0, Some(pending), Some(wdtd), None, Some([1.0, 2.0, 3.0]))),
+        DAMAGE_NUMBERS
+    );
+    assert_eq!(x.writes(), before, "pending WPC refusal must be write-free");
 }
 
 #[test]
@@ -834,4 +993,221 @@ fn pre_sol_hardening_ancestry_order_and_skipped_tags() {
     assert!(plan_cap(&vm, victim, clean, None, None, 10.0, 100.0, 100.0).unwrap().is_none());
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Sol `high` r1 finding 2: `AdjustDamage` replans stage 13 against post-callback state after `commit_shield` runs
+/// synchronous shield callbacks (`ShieldPrimedStateChanged`). A nested hit landed inside the shield callback must NOT
+/// be overwritten by stale pre-callback `CurrentDamage` / `HitRegionDamageList`, and if the nested hit pushes the
+/// cumulative Kismet total across `DamageThreshold` with `WorldInfo` present, the outer commit refuses with
+/// `NotPorted(KISMET)` (prefixed `"stopped after partial writes: "`) rather than missing the threshold.
+#[test]
+fn adjust_damage_replans_stage13_after_shield_callback_nested_hit() {
+    use std::cell::Cell;
+    use ow_core::ObjectPath;
+    use ow_vm::api::FunctionDecl;
+
+    let mut x = fx();
+    let object = x.class("Core.Object");
+    let o = PropKind::Object { class: object };
+    let byte = PropKind::Byte { enum_: None };
+
+    // Extend VM with minimal pipeline, shield pool, body class, and trace structs needed by AdjustDamage.
+    let mut sum_props = Vec::new();
+    for f in [
+        "InitialDamage",
+        "PreviousHealth",
+        "AIDamageScaleReduction",
+        "ExpLevelDifferenceReduction",
+        "DamageSourceReduction",
+        "InstigatorDamageTypeReduction",
+        "HitRegionReduction",
+        "ShieldReduction",
+        "DamageDealtToShields",
+        "DamageSeverityPercent",
+        "IntrinsicArmorReduction",
+        "DamageSurfaceReduction",
+        "HitRegionCapReduction",
+        "ProtectionTimerReduction",
+        "FinalDamage",
+    ] {
+        sum_props.push(decl(&mut x.vm, f, PropKind::Float));
+    }
+    for b in ["bWasMaxHealth", "bWasInjured", "bWasCrit"] {
+        sum_props.push(decl(&mut x.vm, b, PropKind::Bool));
+    }
+    sum_props.push(decl(&mut x.vm, "HitRegion", o.clone()));
+    sum_props.push(decl_arr(&mut x.vm, "DamageTakenSkillEventsTriggered", byte.clone(), 8));
+    sum_props.push(decl_arr(&mut x.vm, "DamageDealtSkillEventsTriggered", byte.clone(), 8));
+    let summary_ty = x
+        .vm
+        .space
+        .classes
+        .define_struct("WillowGame.WillowDamagePipeline.DamageEventSummary", None, sum_props)
+        .unwrap();
+
+    let pool_ref_props = vec![
+        decl(&mut x.vm, "PoolIndexInManager", byte.clone()),
+        decl(&mut x.vm, "PoolGUID", byte.clone()),
+        decl(&mut x.vm, "PoolManager", o.clone()),
+        decl(&mut x.vm, "Data", o.clone()),
+    ];
+    let pool_ref_ty = x
+        .vm
+        .space
+        .classes
+        .define_struct("Engine.ResourcePoolManager.ResourcePoolReference", None, pool_ref_props)
+        .unwrap();
+
+    let pool_props = vec![
+        decl(&mut x.vm, "CurrentValue", PropKind::Float),
+        decl(&mut x.vm, "MinValue", PropKind::Float),
+        decl(&mut x.vm, "MaxValue", PropKind::Float),
+        decl(&mut x.vm, "PoolGUID", byte.clone()),
+        decl(&mut x.vm, "bIsAuthoritative", PropKind::Bool),
+        decl(&mut x.vm, "PoolIdleDelayStartTime", PropKind::Float),
+        decl(&mut x.vm, "RateRemainder", PropKind::Float),
+        decl(&mut x.vm, "Definition", o.clone()),
+    ];
+    let base_pool_cls = x.vm.space.classes.define("Engine.ResourcePool", Some(object), pool_props).unwrap();
+    let pool_cls = x.vm.space.classes.define("WillowGame.ShieldResourcePool", Some(base_pool_cls), vec![]).unwrap();
+    let mgr_props = vec![decl_arr(&mut x.vm, "ResourcePools", o.clone(), 16)];
+    x.vm.space.classes.define("Engine.ResourcePoolManager", Some(object), mgr_props).unwrap();
+
+    let body_props = vec![decl(&mut x.vm, "DefaultHitRegion", o.clone())];
+    x.vm.space.classes.define("WillowGame.BodyClassDefinition", Some(object), body_props).unwrap();
+
+    let pipe_props = vec![
+        decl(&mut x.vm, "DamageSummary", PropKind::Struct(summary_ty)),
+        decl(&mut x.vm, "DamageTypeDef", o.clone()),
+        decl(&mut x.vm, "ImpactDefinition", o.clone()),
+    ];
+    let pipe_cls = x.vm.space.classes.define("WillowGame.WillowDamagePipeline", Some(object), pipe_props).unwrap();
+
+    let wpawn = x.class("WillowGame.WillowPawn");
+    let shielded_props = vec![
+        decl(&mut x.vm, "HealthVar", PropKind::Float),
+        decl(&mut x.vm, "HealthMaxVar", PropKind::Float),
+        decl(&mut x.vm, "ShieldArmor", PropKind::Struct(pool_ref_ty)),
+        decl(&mut x.vm, "ShieldVar", PropKind::Int),
+        decl(&mut x.vm, "IntrinsicArmor", PropKind::Float),
+        decl(&mut x.vm, "PlayerAvertDeathChance", PropKind::Float),
+        decl(&mut x.vm, "BodyClass", o.clone()),
+    ];
+    x.vm.space.classes.define("Test.ShieldedHitPawn", Some(wpawn), shielded_props).unwrap();
+
+    // Register AdjustDamage native on WillowDamagePipeline.
+    let fn_decl = FunctionDecl::native(
+        ObjectPath::parse("WillowGame.WillowDamagePipeline.AdjustDamage").unwrap(),
+        "WillowGame.WillowDamagePipeline.AdjustDamage",
+    )
+    .with_params(vec![
+        decl(&mut x.vm, "IncomingDamage", PropKind::Float),
+        decl(&mut x.vm, "DamageSeverityPercent", PropKind::Float),
+        decl(&mut x.vm, "DamagedActor", o.clone()),
+        decl(&mut x.vm, "DamageInstigator", o.clone()),
+        decl(&mut x.vm, "HitLocation", PropKind::Struct(x.vector)),
+        decl(&mut x.vm, "DamageSource", PropKind::Class { meta: object }),
+        decl(&mut x.vm, "HitMomentum", PropKind::Struct(x.vector)),
+        decl(&mut x.vm, "HitInfo", PropKind::Int),
+    ]);
+    let fn_adj = x.vm.declare_function(fn_decl).unwrap();
+    x.vm.declare_method(pipe_cls, "AdjustDamage", None, fn_adj).unwrap();
+    x.vm.register_native("WillowGame.WillowDamagePipeline.AdjustDamage", Rc::new(crate::damage::adjust_damage)).unwrap();
+
+    // Minimal combat state service required by AdjustDamage (`note`).
+    x.vm.add_service(crate::hit::CombatState::default()).unwrap();
+
+    let victim = x.make("Test.ShieldedHitPawn");
+    let helper = x.make("WillowGame.HitRegionHelper");
+    let body = x.make("WillowGame.BodyClassDefinition");
+    let pipe = x.make("WillowGame.WillowDamagePipeline");
+    let mgr = x.make("Engine.ResourcePoolManager");
+    let pool = x.vm.space.alloc(pool_cls, "ShieldPool", None, Origin::Runtime).unwrap();
+    let ev = x.make("WillowGame.SeqEvent_TakeHitRegionDamage");
+    x.set(body, "DefaultHitRegion", Value::Object(Some(x.region)));
+    x.set(victim, "BodyClass", Value::Object(Some(body)));
+    x.set(victim, "MyHitRegionHelper", Value::Object(Some(helper)));
+    x.set(victim, "HealthVar", Value::Float(100.0));
+    x.set(victim, "HealthMaxVar", Value::Float(100.0));
+    x.set(victim, "WorldInfo", Value::Object(Some(x.world_info)));
+    x.set(victim, "GeneratedEvents", Value::array(vec![Value::Object(Some(ev))]));
+    x.set(ev, "bEnabled", Value::Bool(true));
+    x.set(ev, "DamageThreshold", Value::Float(10.0));
+
+    x.set(pool, "MinValue", Value::Float(5.0));
+    x.set(pool, "MaxValue", Value::Float(20.0));
+    x.set(pool, "CurrentValue", Value::Float(10.0));
+    x.set(pool, "PoolGUID", Value::Byte(7));
+    x.set(pool, "bIsAuthoritative", Value::Bool(true));
+    let mgr_cls = x.vm.space.heap.get(mgr).unwrap().class;
+    let p_pools = x.vm.space.prop(mgr_cls, "ResourcePools").unwrap();
+    x.vm.space.write(mgr, PropAddr::element(p_pools, 0), Value::Object(Some(pool))).unwrap();
+    let mut pool_ref = x.vm.space.classes.default_value(&PropKind::Struct(pool_ref_ty)).unwrap();
+    with_field(&x.vm, &mut pool_ref, "PoolIndexInManager", Value::Byte(0)).unwrap();
+    with_field(&x.vm, &mut pool_ref, "PoolGUID", Value::Byte(7)).unwrap();
+    with_field(&x.vm, &mut pool_ref, "PoolManager", Value::Object(Some(mgr))).unwrap();
+    x.set(victim, "ShieldArmor", pool_ref);
+
+    // Install synchronous ShieldPostStampHookOff simulating a ShieldPrimedStateChanged callback landing a nested hit.
+    thread_local! {
+        static NESTED_TARGET: Cell<Option<(ObjRef, ObjRef, f32)>> = const { Cell::new(None) };
+    }
+    fn shield_callback(vm: &mut Vm, _pool: ObjRef) -> Result<(), VmError> {
+        if let Some((v, r, dmg)) = NESTED_TARGET.with(|c| c.take()) {
+            cap(vm, v, r, None, None, dmg, 100.0, 100.0)?;
+        }
+        Ok(())
+    }
+    x.vm.add_service(ow_world::pools::ShieldPostStampHookOff(shield_callback)).unwrap();
+
+    let call_adj = |x: &mut Fx, incoming: f32| -> Result<Value, VmError> {
+        let zero = x.vec3([0.0, 0.0, 0.0]);
+        x.vm.call(
+            fn_adj,
+            Some(pipe),
+            vec![
+                Value::Float(incoming),
+                Value::Float(0.0),
+                Value::Object(Some(victim)),
+                Value::Object(None),
+                zero.clone(),
+                Value::Class(None),
+                zero,
+                Value::Int(0),
+            ],
+        )
+        .map(|o| o.ret)
+    };
+
+    // Case A: Shield (CurrentValue=10, MinValue=5) absorbs 10 and clamps to 5 > 0 (no depletion), leaving carry = 4.0
+    // for stage 13. Callback lands a nested 3.0 hit -> CurrentDamage becomes 3.0; outer replan accumulates
+    // 3 + 4 = 7.0 (NOT stale 4.0!) and HitRegionDamageList accumulates 3 + 4 = 7.0!
+    x.set(pool, "CurrentValue", Value::Float(10.0));
+    NESTED_TARGET.with(|c| c.set(Some((victim, x.region, 3.0))));
+    let res_a = call_adj(&mut x, 14.0);
+    assert!(res_a.is_ok(), "Case A AdjustDamage must succeed: {res_a:?}");
+    assert_eq!(x.get(ev, "CurrentDamage"), Value::Float(7.0), "outer hit must not overwrite nested hit's 3.0");
+    assert_eq!(x.record_of(helper), Some((7.0, 7.0, false)), "HitRegionDamageList must accumulate both hits");
+
+    // Case B: Reset CurrentDamage = 0.0, shield CurrentValue = 10.0, incoming = 14.0 (carry = 4.0, sub-threshold alone).
+    // Callback lands nested 6.0 hit (CurrentDamage: 0 -> 6, still sub-threshold).
+    // Outer replan sees 6 + 4 = 10 >= 10 - 0.001 with WorldInfo present -> refuses NotPorted(KISMET) after partial
+    // writes without overwriting CurrentDamage = 6.0!
+    x.set(ev, "CurrentDamage", Value::Float(0.0));
+    x.set(pool, "CurrentValue", Value::Float(10.0));
+    NESTED_TARGET.with(|c| c.set(Some((victim, x.region, 6.0))));
+    let err_b = call_adj(&mut x, 14.0).unwrap_err();
+    match err_b {
+        VmError::NotYet(n) => {
+            assert_eq!(n.missing, Missing::NotPorted, "{n}");
+            assert!(n.what.contains(KISMET), "must refuse on Kismet threshold crossing: {n}");
+            assert!(n.what.starts_with("stopped after partial writes: "), "must carry partial-write prefix: {n}");
+        }
+        other => panic!("expected NotPorted(KISMET) after partial writes, got {other:?}"),
+    }
+    assert_eq!(
+        x.get(ev, "CurrentDamage"),
+        Value::Float(6.0),
+        "refused outer hit must preserve nested hit's CurrentDamage = 6.0"
+    );
 }
