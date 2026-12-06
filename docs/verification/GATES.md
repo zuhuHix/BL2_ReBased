@@ -163,6 +163,19 @@ future Off implementations of all 19 remaining unread/partial/unported Link 14 n
 `Actor.Trace`'s `WillowPlayerPawn` source virtual (`T3` analysis closed; runtime refusal remains on `origin/main`
 awaiting implementation) and approved Hub rulings L14-R1..L14-R3 (Option A) (including `Actor.SetLocation` in
 `ResurrectAtLocation`). No code changed, so no measured number moved. UNVERIFIED in game. Decision `2026-12-05-11`.
+**ANALYST-ANIM-TREE-COPY-GAPS (2026-12-05, pc-hummer, docs only, on docs/native-anim-tree-copy-gaps from main
+ef0b55b3):** AI-assisted (Antigravity). NATIVE_ANIM_TREE_COPY_GAPS.md documents clean-room contracts for the nine
+recorded behavioural `NotRead` stops in `crates/ow-world/src/world/anim_tree_copy.rs` (runtime stops await the
+follow-up implementation lane): complete 59-class `AnimNode` link fix-up census (54 no-ops, 3 AimOffset adding
+`WillowAnimNodeAimOffset_BoundaryTurret`, 2 AnimTree), complete 7-class `MorphNodeBase` gather/copy/init
+(`RootMorphNodes`, `NodeConns[i].ChildNodes[j]`, `InitMorphNodes`), `ROOT_CHILDREN` (`AnimTree`/`WillowAnimTree` root
+copy + `Children[0].Anim`-only remap), `REBUILD` (`bRebuildAnimTickArray` clearing `Children[1..].Anim` on
+`Engine.AnimNodeSlot` subclasses), `PARENTS` (2-implementation `BuildParentNodesArray`), `TAG_COLLISION` (`Transient`
+`NodeTickTag`, archetype reset to the class default object with zero field writes, direct `BuildAnimTickArray` tag
+check), `IN_STATE` (zero state-scoped `PostInitAnimTree` overrides in cooked packages), complete 5-override
+`PostInitAnimTree` census (adding `Engine.SkeletalMeshActorMAT` and `Engine.SVehicle`), and `OWN_MESH`
+(`Engine.Pawn.CacheAnimNodes` scanning `Mesh.AnimTickArray` for `Engine.AnimNodeSlot` subclasses into `Pawn.SlotNodes`).
+No code changed, so no measured number moved. UNVERIFIED in game. Decision `2026-12-05-37`.
 
 **ANALYST-ADD-HIT-LOCATION (2026-12-05, pc-hummer, docs only, on docs/native-add-hit-location from main ef0b55b3):**
 AI-assisted (Antigravity). NATIVE_ADD_HIT_LOCATION.md supplies clean-room evidence for follow-up Off implementations on
