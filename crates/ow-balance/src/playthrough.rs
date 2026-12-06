@@ -32,7 +32,7 @@ use ow_core::NotYet;
 use ow_core::parity::ParityMode;
 use ow_defs::DefStore;
 use ow_object::heap::ObjectSpace;
-use ow_object::ids::{ObjRef, PropAddr, PropId, StructId};
+use ow_object::ids::{ClassId, ObjRef, PropAddr, PropId, StructId};
 use ow_object::layout::PropKind;
 use ow_object::value::Value;
 
@@ -92,8 +92,28 @@ fn finite(field: &str, value: f32) -> Result<f32, BalanceError> {
     }
 }
 
+const WILLOW_GLOBALS_CLASS: &str = "WillowGame.WillowGlobals";
+const BALANCE_MODIFIER_CLASS: &str = "WillowGame.BalanceModifierDefinition";
+
+fn is_class_child_of(space: &ObjectSpace, class: ClassId, path: &str) -> bool {
+    let mut cur = Some(class);
+    for _ in 0..256 {
+        let Some(c) = cur else {
+            return false;
+        };
+        let Some(layout) = space.classes.get_layout(c) else {
+            return false;
+        };
+        if layout.path().as_str().eq_ignore_ascii_case(path) {
+            return true;
+        }
+        cur = layout.super_class();
+    }
+    false
+}
+
 fn is_skipped(defs: Option<&DefStore>, space: &ObjectSpace, obj: ObjRef, prop: PropId) -> bool {
-    defs.is_some_and(|d| d.is_skipped(space, obj, prop))
+    defs.is_some_and(|d| d.is_skipped_or_inherited(space, obj, prop))
 }
 
 fn counters(cx: &mut EvalCx<'_>) -> (u64, u64) {
@@ -107,10 +127,14 @@ fn counters(cx: &mut EvalCx<'_>) -> (u64, u64) {
 /// Runs an Off-mode operation while tracking committed heap writes and `DefStore` load transitions (lazy loads count as
 /// writes). If either counter moves, marks the evaluation context via [`EvalCx::note_writes`] and prefixes any
 /// returned [`BalanceError::NotYet`] once with `"stopped after partial writes: "`, keeping its kind and record.
-fn tracked<T>(
+/// Under `ParityMode::Reference`, executes `op` directly without modifying Reference behavior.
+pub(crate) fn tracked<T>(
     cx: &mut EvalCx<'_>,
     op: impl FnOnce(&mut EvalCx<'_>) -> Result<T, BalanceError>,
 ) -> Result<T, BalanceError> {
+    if parity(cx) == ParityMode::Reference {
+        return op(cx);
+    }
     let start = counters(cx);
     let result = op(cx);
     let wrote = counters(cx) != start;
@@ -288,7 +312,7 @@ pub fn playthrough_modifier(
     if parity(cx) == ParityMode::Reference {
         return Err(NotYet::not_read(
             format!(
-                "which PlayThroughBasedBalanceModifiers entry serves playthrough index {} (Reference mode)",
+                "which PlayThroughBasedBalanceModifiers entry serves playthrough index {} (by position or by its PlaythroughToBalance, whose numbering is not read)",
                 pt.index()
             ),
             RECORD,
@@ -306,11 +330,20 @@ pub fn playthrough_modifier(
             )
             .into());
         };
-        ensure_loaded(cx, wg)?;
-
-        let bm = {
-            let WorldParts { space, defs, .. } = cx.world.parts();
+        // Validate WillowGlobals class ancestry and PlayThroughBasedBalanceModifiers declaration metadata
+        // strictly BEFORE calling `ensure_loaded` so malformed/lookalike handles never trigger a lazy load.
+        let prop = {
+            let WorldParts { space, .. } = cx.world.parts();
             let class = space.heap.get(wg).map_err(AttrError::from)?.class;
+            if !is_class_child_of(space, class, WILLOW_GLOBALS_CLASS) {
+                let path = space
+                    .classes
+                    .get_layout(class)
+                    .map_or("<unknown>", |l| l.path().as_str());
+                return Err(bad(format!(
+                    "playthrough_modifier: globals object is {path}, not a {WILLOW_GLOBALS_CLASS}"
+                )));
+            }
             let Some(prop) = space.prop(class, "PlayThroughBasedBalanceModifiers") else {
                 return Err(NotYet::not_read(
                     "playthrough_modifier: WillowGlobals declares no PlayThroughBasedBalanceModifiers",
@@ -318,6 +351,26 @@ pub fn playthrough_modifier(
                 )
                 .into());
             };
+            match space.classes.decl(prop) {
+                Some(d)
+                    if d.array_dim == 1
+                        && matches!(
+                            &d.kind,
+                            PropKind::Array(inner)
+                                if matches!(**inner, PropKind::Object { class: elem_cls } if is_class_child_of(space, elem_cls, BALANCE_MODIFIER_CLASS))
+                        ) => {}
+                other => {
+                    return Err(bad(format!(
+                        "WillowGlobals.PlayThroughBasedBalanceModifiers has invalid layout {other:?}"
+                    )));
+                }
+            }
+            prop
+        };
+        ensure_loaded(cx, wg)?;
+
+        let bm = {
+            let WorldParts { space, defs, .. } = cx.world.parts();
             if is_skipped(defs.as_deref(), space, wg, prop) {
                 return Err(NotYet::layer_absent(
                     "playthrough_modifier: WillowGlobals.PlayThroughBasedBalanceModifiers was skipped during decode",
@@ -325,19 +378,6 @@ pub fn playthrough_modifier(
                     RECORD_OFF,
                 )
                 .into());
-            }
-            match space.classes.decl(prop) {
-                Some(d)
-                    if d.array_dim == 1
-                        && matches!(
-                            &d.kind,
-                            PropKind::Array(inner) if matches!(**inner, PropKind::Object { .. })
-                        ) => {}
-                other => {
-                    return Err(bad(format!(
-                        "WillowGlobals.PlayThroughBasedBalanceModifiers has invalid layout {other:?}"
-                    )));
-                }
             }
             let val = space
                 .read(wg, PropAddr::scalar(prop))
@@ -356,7 +396,7 @@ pub fn playthrough_modifier(
                 .into());
             }
             let slot = usize::from(pt.index());
-            match elems.get(slot) {
+            let selected = match elems.get(slot) {
                 None | Some(Value::Object(None)) => None,
                 Some(Value::Object(Some(obj))) => Some(*obj),
                 Some(other) => {
@@ -365,7 +405,21 @@ pub fn playthrough_modifier(
                         other.kind_name()
                     )));
                 }
+            };
+            // Validate BalanceModifierDefinition class ancestry BEFORE calling `ensure_loaded` on the selected handle.
+            if let Some(bm) = selected {
+                let bm_class = space.heap.get(bm).map_err(AttrError::from)?.class;
+                if !is_class_child_of(space, bm_class, BALANCE_MODIFIER_CLASS) {
+                    let path = space
+                        .classes
+                        .get_layout(bm_class)
+                        .map_or("<unknown>", |l| l.path().as_str());
+                    return Err(bad(format!(
+                        "WillowGlobals.PlayThroughBasedBalanceModifiers[{slot}] is {path}, not a {BALANCE_MODIFIER_CLASS}"
+                    )));
+                }
             }
+            selected
         };
 
         if let Some(bm) = bm {
@@ -686,7 +740,6 @@ mod tests {
 
     struct ModifierSpace {
         space: ObjectSpace,
-        object: ClassId,
         globals_cls: ClassId,
         bm_cls: ClassId,
         entry_st: StructId,
@@ -764,7 +817,6 @@ mod tests {
                 .unwrap();
             ModifierSpace {
                 space,
-                object,
                 globals_cls,
                 bm_cls,
                 entry_st,
@@ -1243,58 +1295,56 @@ mod tests {
         ));
 
         // BalanceModifierDefinition lacking BalanceModifiers and ModifierToXPGainedTowardsNewLevelsInEarlierPlaythroughs -> NotRead.
-        let mut ms = ModifierSpace::new(true, true);
-        let bare_cls = ms
-            .space
-            .classes
-            .define("Test.BareBalanceModifier", Some(ms.object), vec![])
-            .unwrap();
-        let bare_arr = ms.space.names.intern("PlayThroughBasedBalanceModifiers");
-        let bare_wg_cls = ms
-            .space
-            .classes
-            .define(
-                "Test.BareGlobals",
-                Some(ms.object),
-                vec![PropertyDecl::new(
-                    bare_arr,
-                    PropKind::Array(Box::new(PropKind::Object { class: bare_cls })),
-                )],
-            )
-            .unwrap();
-        let bare_bm = ms
-            .space
-            .alloc(bare_cls, "BareBM", None, Origin::Runtime)
-            .unwrap();
-        let bare_wg = ms
-            .space
-            .alloc(bare_wg_cls, "BareWG", None, Origin::Runtime)
-            .unwrap();
-        let p = ms
-            .space
-            .prop(bare_wg_cls, "PlayThroughBasedBalanceModifiers")
-            .unwrap();
-        ms.space
-            .write(
-                bare_wg,
-                PropAddr::scalar(p),
-                Value::array(vec![
-                    Value::Object(None),
-                    Value::Object(None),
-                    Value::Object(Some(bare_bm)),
-                ]),
-            )
-            .unwrap();
-        let mut world = MiniWorld::new(ms.space, Some(bare_wg));
-        let mut cx = EvalCx::new(&mut world);
-        assert!(not_read_with(
-            &xp_multiplier(&sys, &mut cx, XpKind::Combat, Playthrough::UVHM, ExpLevel::new(50)),
-            RECORD_OFF
-        ));
-        assert!(not_read_with(
-            &xp_multiplier(&sys, &mut cx, XpKind::Quests, Playthrough::NORMAL, ExpLevel::new(50)),
-            RECORD_OFF
-        ));
+        {
+            let mut space = ObjectSpace::new();
+            let object = space.classes.define("Core.Object", None, vec![]).unwrap();
+            let bare_cls = space
+                .classes
+                .define("WillowGame.BalanceModifierDefinition", Some(object), vec![])
+                .unwrap();
+            let bare_arr = space.names.intern("PlayThroughBasedBalanceModifiers");
+            let bare_wg_cls = space
+                .classes
+                .define(
+                    "WillowGame.WillowGlobals",
+                    Some(object),
+                    vec![PropertyDecl::new(
+                        bare_arr,
+                        PropKind::Array(Box::new(PropKind::Object { class: bare_cls })),
+                    )],
+                )
+                .unwrap();
+            let bare_bm = space
+                .alloc(bare_cls, "BareBM", None, Origin::Runtime)
+                .unwrap();
+            let bare_wg = space
+                .alloc(bare_wg_cls, "BareWG", None, Origin::Runtime)
+                .unwrap();
+            let p = space
+                .prop(bare_wg_cls, "PlayThroughBasedBalanceModifiers")
+                .unwrap();
+            space
+                .write(
+                    bare_wg,
+                    PropAddr::scalar(p),
+                    Value::array(vec![
+                        Value::Object(None),
+                        Value::Object(None),
+                        Value::Object(Some(bare_bm)),
+                    ]),
+                )
+                .unwrap();
+            let mut world = MiniWorld::new(space, Some(bare_wg));
+            let mut cx = EvalCx::new(&mut world);
+            assert!(not_read_with(
+                &xp_multiplier(&sys, &mut cx, XpKind::Combat, Playthrough::UVHM, ExpLevel::new(50)),
+                RECORD_OFF
+            ));
+            assert!(not_read_with(
+                &xp_multiplier(&sys, &mut cx, XpKind::Quests, Playthrough::NORMAL, ExpLevel::new(50)),
+                RECORD_OFF
+            ));
+        }
 
         // Scalar (array_dim = 1) FloatProperty for ModifierToXPGainedTowardsNewLevelsInEarlierPlaythroughs -> BadData.
         let mut space = ObjectSpace::new();
@@ -1308,7 +1358,7 @@ mod tests {
         let bad_bm_cls = space
             .classes
             .define(
-                "Test.ScalarEarlierBM",
+                "WillowGame.BalanceModifierDefinition",
                 Some(object),
                 vec![PropertyDecl::new(earlier_name, PropKind::Float)],
             )
@@ -1317,7 +1367,7 @@ mod tests {
         let wg_cls = space
             .classes
             .define(
-                "Test.ScalarEarlierWG",
+                "WillowGame.WillowGlobals",
                 Some(object),
                 vec![PropertyDecl::new(
                     arr_name,
@@ -1365,7 +1415,7 @@ mod tests {
             let bm_cls = space
                 .classes
                 .define(
-                    "Test.BadModsBM",
+                    "WillowGame.BalanceModifierDefinition",
                     Some(object),
                     vec![PropertyDecl::new(
                         mods_name,
@@ -1377,7 +1427,7 @@ mod tests {
             let wg_cls = space
                 .classes
                 .define(
-                    "Test.BadModsWG",
+                    "WillowGame.WillowGlobals",
                     Some(object),
                     vec![PropertyDecl::new(
                         arr_name,
@@ -1430,7 +1480,7 @@ mod tests {
             let bm_cls = space
                 .classes
                 .define(
-                    "Test.BadLevelBM",
+                    "WillowGame.BalanceModifierDefinition",
                     Some(object),
                     vec![PropertyDecl::new(
                         mods_name,
@@ -1442,7 +1492,7 @@ mod tests {
             let wg_cls = space
                 .classes
                 .define(
-                    "Test.BadLevelWG",
+                    "WillowGame.WillowGlobals",
                     Some(object),
                     vec![PropertyDecl::new(
                         arr_name,
@@ -1496,7 +1546,7 @@ mod tests {
             let bm_cls = space
                 .classes
                 .define(
-                    "Test.MissingMinBM",
+                    "WillowGame.BalanceModifierDefinition",
                     Some(object),
                     vec![PropertyDecl::new(
                         mods_name,
@@ -1508,7 +1558,7 @@ mod tests {
             let wg_cls = space
                 .classes
                 .define(
-                    "Test.MissingMinWG",
+                    "WillowGame.WillowGlobals",
                     Some(object),
                     vec![PropertyDecl::new(
                         arr_name,
@@ -1565,7 +1615,7 @@ mod tests {
             let bm_cls = space
                 .classes
                 .define(
-                    "Test.EnumLevelBM",
+                    "WillowGame.BalanceModifierDefinition",
                     Some(object),
                     vec![PropertyDecl::new(
                         mods_name,
@@ -1577,7 +1627,7 @@ mod tests {
             let wg_cls = space
                 .classes
                 .define(
-                    "Test.EnumLevelWG",
+                    "WillowGame.WillowGlobals",
                     Some(object),
                     vec![PropertyDecl::new(
                         arr_name,
@@ -1630,7 +1680,7 @@ mod tests {
             let bm_cls = space
                 .classes
                 .define(
-                    "Test.BadMultBM",
+                    "WillowGame.BalanceModifierDefinition",
                     Some(object),
                     vec![PropertyDecl::new(
                         mods_name,
@@ -1642,7 +1692,7 @@ mod tests {
             let wg_cls = space
                 .classes
                 .define(
-                    "Test.BadMultWG",
+                    "WillowGame.WillowGlobals",
                     Some(object),
                     vec![PropertyDecl::new(
                         arr_name,
@@ -1693,14 +1743,20 @@ mod tests {
         let mut wg_d = Declarations::new(&["Object", "Array"]);
         let core_pkg = wg_d.p.add_import("Core", "Package", 0, "Core");
         let core_obj = wg_d.p.add_import("Core", "Class", core_pkg, "Object");
+        let bm_cls = wg_d.cls("BalanceModifierDefinition", core_obj);
+        wg_d.default_object(bm_cls, "BalanceModifierDefinition");
         let wg_cls = wg_d.cls("WillowGlobals", core_obj);
-        wg_d.array_of(wg_cls, "PlayThroughBasedBalanceModifiers", "Object", core_obj);
+        wg_d.array_of(wg_cls, "PlayThroughBasedBalanceModifiers", "Object", bm_cls);
         wg_d.default_object(wg_cls, "WillowGlobals");
+        let holder_cls = wg_d.cls("TestRefHolder", core_obj);
+        wg_d.array_of(holder_cls, "Refs", "Object", core_obj);
+        wg_d.default_object(holder_cls, "TestRefHolder");
         let wg_bytes = wg_d.build();
 
         let mut p = PackageBuilder::new_empty();
         let pkg_willow = p.add_import("Core", "Package", 0, "WillowGame");
         let cls_wg = p.add_import("Core", "Class", pkg_willow, "WillowGlobals");
+        let cls_holder = p.add_import("Core", "Class", pkg_willow, "TestRefHolder");
         let none = p.none();
 
         // Export 1: WillowGlobals_Empty with an empty PlayThroughBasedBalanceModifiers array.
@@ -1717,13 +1773,9 @@ mod tests {
 
         // Export 3: Holder referencing both unloaded exports so we get unloaded Origin::Resource handles.
         let mut holder_body = ints(&[0]);
-        holder_body.extend(p.array_tag(
-            "PlayThroughBasedBalanceModifiers",
-            2,
-            &ints(&[1, 2]),
-        ));
+        holder_body.extend(p.array_tag("Refs", 2, &ints(&[1, 2])));
         holder_body.extend_from_slice(&none);
-        p.add_export(cls_wg, "Holder", holder_body);
+        p.add_export(cls_holder, "Holder", holder_body);
 
         let data_bytes = p.build();
         let dir = temp_dir("lazy_skip");
@@ -1745,9 +1797,7 @@ mod tests {
             .unwrap()
             .unwrap();
         let holder_cls = space.heap.get(holder).unwrap().class;
-        let arr_prop = space
-            .prop(holder_cls, "PlayThroughBasedBalanceModifiers")
-            .unwrap();
+        let arr_prop = space.prop(holder_cls, "Refs").unwrap();
         let elems = space
             .read(holder, PropAddr::scalar(arr_prop))
             .unwrap()
@@ -1880,10 +1930,17 @@ mod tests {
             let mut cx = EvalCx::new(&mut world);
 
             for pt in [Playthrough::NORMAL, Playthrough::TVHM, Playthrough::UVHM] {
-                assert!(matches!(
+                assert_eq!(
                     playthrough_modifier(&mut cx, pt),
-                    Err(BalanceError::NotYet(n)) if n.missing == Missing::NotRead && n.record == RECORD
-                ));
+                    Err(NotYet::not_read(
+                        format!(
+                            "which PlayThroughBasedBalanceModifiers entry serves playthrough index {} (by position or by its PlaythroughToBalance, whose numbering is not read)",
+                            pt.index()
+                        ),
+                        RECORD,
+                    )
+                    .into())
+                );
             }
             assert_eq!(
                 xp_multiplier(&sys, &mut cx, XpKind::Combat, Playthrough::NORMAL, ExpLevel::new(8)).unwrap(),
@@ -1893,17 +1950,360 @@ mod tests {
                 xp_multiplier(&sys, &mut cx, XpKind::Quests, Playthrough::TVHM, ExpLevel::new(49)).unwrap(),
                 1.0
             );
-            assert!(not_read_with(
-                &xp_multiplier(&sys, &mut cx, XpKind::Combat, Playthrough::UVHM, ExpLevel::new(60)),
-                RECORD
-            ));
-            assert!(not_read_with(
-                &xp_multiplier(&sys, &mut cx, XpKind::Quests, Playthrough::NORMAL, ExpLevel::new(50)),
-                RECORD
-            ));
+            assert_eq!(
+                xp_multiplier(&sys, &mut cx, XpKind::Combat, Playthrough::UVHM, ExpLevel::new(60)),
+                Err(NotYet::not_read(
+                    "the kind-1 XP multiplier in playthrough index 2: the BalanceModifiers entry by MinEffectiveLevel",
+                    RECORD,
+                )
+                .into())
+            );
+            assert_eq!(
+                xp_multiplier(&sys, &mut cx, XpKind::Quests, Playthrough::NORMAL, ExpLevel::new(50)),
+                Err(NotYet::not_read(
+                    "the kind-2 XP multiplier at level 50 in playthrough index 0: ModifierToXPGainedTowardsNewLevelsInEarlierPlaythroughs",
+                    RECORD,
+                )
+                .into())
+            );
         }
         assert_eq!(world.space.heap.committed_writes(), writes_before);
         assert_eq!(world.defs.as_ref().unwrap().load_transitions(), loads_before);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nested_and_inherited_skipped_fields_refuse_and_never_silent_default() {
+        use ow_defs::identity::IdentityPolicy;
+        use ow_package::testkit::reflect::{Declarations, PropSpec};
+        use ow_package::testkit::{Export, PackageBuilder, ints};
+
+        let mut core_d = Declarations::new(&["Object", "Array", "Struct", "Float", "Byte"]);
+        let object = core_d.cls("Object", 0);
+        core_d.default_object(object, "Object");
+        let core_bytes = core_d.build();
+
+        let mut wg_d = Declarations::new(&["Object", "Array", "Struct", "Float", "Byte"]);
+        let core_pkg = wg_d.p.add_import("Core", "Package", 0, "Core");
+        let core_obj = wg_d.p.add_import("Core", "Class", core_pkg, "Object");
+        let bm_cls = wg_d.cls("BalanceModifierDefinition", core_obj);
+        let row_st = wg_d.struct_in(bm_cls, "BalanceModification", 0, None);
+        wg_d.prop("Byte", row_st, "MinEffectiveLevel", 0);
+        wg_d.prop("Float", row_st, "XPGainedFromCombatMultiplier", 0);
+        wg_d.prop("Float", row_st, "XPGainedFromQuestsMultiplier", 0);
+        wg_d.array_of(bm_cls, "BalanceModifiers", "Struct", row_st);
+        let mut earlier_spec = PropSpec::new(
+            "Float",
+            bm_cls,
+            "ModifierToXPGainedTowardsNewLevelsInEarlierPlaythroughs",
+        );
+        earlier_spec.dim = 2;
+        wg_d.prop_with(&earlier_spec);
+        wg_d.default_object(bm_cls, "BalanceModifierDefinition");
+        let wg_cls = wg_d.cls("WillowGlobals", core_obj);
+        wg_d.array_of(wg_cls, "PlayThroughBasedBalanceModifiers", "Object", bm_cls);
+        wg_d.default_object(wg_cls, "WillowGlobals");
+        let wg_bytes = wg_d.build();
+
+        let mut p = PackageBuilder::new_empty();
+        let pkg_willow = p.add_import("Core", "Package", 0, "WillowGame");
+        let cls_wg = p.add_import("Core", "Class", pkg_willow, "WillowGlobals");
+        let cls_bm = p.add_import("Core", "Class", pkg_willow, "BalanceModifierDefinition");
+        let none = p.none();
+
+        // Export 1: BM_NestedSkip — BalanceModifiers[0] has a malformed MinEffectiveLevel tag (IntProperty instead of
+        // ByteProperty), so ow-defs skips the nested field and leaves the default 0 while tainting BalanceModifiers.
+        let mut row_bytes = Vec::new();
+        row_bytes.extend(p.tag("MinEffectiveLevel", "IntProperty", &ints(&[60])));
+        row_bytes.extend(p.float_tag("XPGainedFromCombatMultiplier", 2.0));
+        row_bytes.extend(p.float_tag("XPGainedFromQuestsMultiplier", 2.5));
+        row_bytes.extend_from_slice(&none);
+        let mut nested_body = ints(&[0]);
+        nested_body.extend(p.array_tag("BalanceModifiers", 1, &row_bytes));
+        nested_body.extend_from_slice(&none);
+        let nested_idx = p.add_export(cls_bm, "BM_NestedSkip", nested_body);
+
+        // Export 2: BM_ArchSkip — archetype whose ModifierToXPGainedTowardsNewLevelsInEarlierPlaythroughs is skipped.
+        let mut arch_body = ints(&[0]);
+        arch_body.extend(p.tag(
+            "ModifierToXPGainedTowardsNewLevelsInEarlierPlaythroughs",
+            "IntProperty",
+            &ints(&[99]),
+        ));
+        arch_body.extend_from_slice(&none);
+        let arch_idx = p.add_export(cls_bm, "BM_ArchSkip", arch_body);
+
+        // Export 3: BM_InheritedSkip — child over BM_ArchSkip with no own override for earlier-playthrough attenuation.
+        let mut inh_body = ints(&[0]);
+        inh_body.extend_from_slice(&none);
+        let mut inh_exp = Export::new(cls_bm, "BM_InheritedSkip", inh_body);
+        inh_exp.archetype = arch_idx;
+        let inh_idx = p.add_export_with(inh_exp);
+
+        // Export 4: WillowGlobals pointing slot 2 at BM_NestedSkip and slot 3 at BM_InheritedSkip.
+        let mut wg_nested_body = ints(&[0]);
+        wg_nested_body.extend(p.array_tag(
+            "PlayThroughBasedBalanceModifiers",
+            3,
+            &ints(&[0, 0, nested_idx]),
+        ));
+        wg_nested_body.extend_from_slice(&none);
+        p.add_export(cls_wg, "WG_Nested", wg_nested_body);
+
+        let mut wg_inh_body = ints(&[0]);
+        wg_inh_body.extend(p.array_tag(
+            "PlayThroughBasedBalanceModifiers",
+            3,
+            &ints(&[0, 0, inh_idx]),
+        ));
+        wg_inh_body.extend_from_slice(&none);
+        p.add_export(cls_wg, "WG_Inherited", wg_inh_body);
+
+        let data_bytes = p.build();
+        let dir = temp_dir("nested_inherited_skip");
+        let mut defs = DefStore::from_synthetic(
+            &dir,
+            &[
+                ("Core.upk", &core_bytes),
+                ("WillowGame.upk", &wg_bytes),
+                ("GD_SkipTaint.upk", &data_bytes),
+            ],
+            IdentityPolicy::default(),
+            ParityMode::Off,
+        )
+        .unwrap();
+        let mut space = ObjectSpace::new();
+        let wg_nested = defs
+            .find(&mut space, &ow_core::ObjectPath::parse("GD_SkipTaint.WG_Nested").unwrap())
+            .unwrap()
+            .unwrap();
+        let wg_inh = defs
+            .find(&mut space, &ow_core::ObjectPath::parse("GD_SkipTaint.WG_Inherited").unwrap())
+            .unwrap()
+            .unwrap();
+
+        let sys = AttributeSystem::standard().unwrap();
+        let mut world = MiniWorld::new(space, Some(wg_nested)).with_defs(defs);
+
+        // 1. Nested struct field skip in BalanceModifiers: lazy load + LayerAbsent("ow-defs") prefixed once, then
+        //    unprefixed on repeat (never silently matches default MinEffectiveLevel = 0).
+        {
+            let mut cx = EvalCx::new(&mut world);
+            let err = xp_multiplier(&sys, &mut cx, XpKind::Combat, Playthrough::UVHM, ExpLevel::new(60))
+                .unwrap_err();
+            match err {
+                BalanceError::NotYet(n) => {
+                    assert_eq!(n.missing, Missing::LayerAbsent("ow-defs"));
+                    assert_eq!(n.record, RECORD_OFF);
+                    assert!(n.what.starts_with("stopped after partial writes: "), "{}", n.what);
+                    assert_eq!(n.what.matches(PARTIAL_WRITES).count(), 1);
+                }
+                other => panic!("expected LayerAbsent after nested skip, got {other:?}"),
+            }
+        }
+        {
+            let mut cx = EvalCx::new(&mut world);
+            let err = xp_multiplier(&sys, &mut cx, XpKind::Combat, Playthrough::UVHM, ExpLevel::new(60))
+                .unwrap_err();
+            match err {
+                BalanceError::NotYet(n) => {
+                    assert_eq!(n.missing, Missing::LayerAbsent("ow-defs"));
+                    assert_eq!(n.record, RECORD_OFF);
+                    assert!(!n.what.starts_with(PARTIAL_WRITES), "{}", n.what);
+                }
+                other => panic!("expected clean LayerAbsent on repeat, got {other:?}"),
+            }
+        }
+
+        // 2. Inherited archetype skip on ModifierToXPGainedTowardsNewLevelsInEarlierPlaythroughs:
+        //    lazy load + LayerAbsent("ow-defs") prefixed once, then unprefixed on repeat.
+        world.globals = Some(wg_inh);
+        {
+            let mut cx = EvalCx::new(&mut world);
+            let err = xp_multiplier(&sys, &mut cx, XpKind::Quests, Playthrough::NORMAL, ExpLevel::new(50))
+                .unwrap_err();
+            match err {
+                BalanceError::NotYet(n) => {
+                    assert_eq!(n.missing, Missing::LayerAbsent("ow-defs"));
+                    assert_eq!(n.record, RECORD_OFF);
+                    assert!(n.what.starts_with("stopped after partial writes: "), "{}", n.what);
+                    assert_eq!(n.what.matches(PARTIAL_WRITES).count(), 1);
+                }
+                other => panic!("expected LayerAbsent after inherited skip, got {other:?}"),
+            }
+        }
+        {
+            let mut cx = EvalCx::new(&mut world);
+            let err = xp_multiplier(&sys, &mut cx, XpKind::Quests, Playthrough::NORMAL, ExpLevel::new(50))
+                .unwrap_err();
+            match err {
+                BalanceError::NotYet(n) => {
+                    assert_eq!(n.missing, Missing::LayerAbsent("ow-defs"));
+                    assert_eq!(n.record, RECORD_OFF);
+                    assert!(!n.what.starts_with(PARTIAL_WRITES), "{}", n.what);
+                }
+                other => panic!("expected clean LayerAbsent on repeat, got {other:?}"),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn playthrough_modifier_validates_ancestry_and_array_element_class_before_loading() {
+        use ow_defs::identity::IdentityPolicy;
+        use ow_package::testkit::reflect::Declarations;
+        use ow_package::testkit::{PackageBuilder, ints};
+
+        let mut core_d = Declarations::new(&["Object", "Array"]);
+        let object = core_d.cls("Object", 0);
+        core_d.default_object(object, "Object");
+        let core_bytes = core_d.build();
+
+        let mut wg_d = Declarations::new(&["Object", "Array"]);
+        let core_pkg = wg_d.p.add_import("Core", "Package", 0, "Core");
+        let core_obj = wg_d.p.add_import("Core", "Class", core_pkg, "Object");
+        let bm_cls = wg_d.cls("BalanceModifierDefinition", core_obj);
+        wg_d.default_object(bm_cls, "BalanceModifierDefinition");
+        let lookalike_cls = wg_d.cls("NotWillowGlobals", core_obj);
+        wg_d.array_of(lookalike_cls, "PlayThroughBasedBalanceModifiers", "Object", bm_cls);
+        wg_d.default_object(lookalike_cls, "NotWillowGlobals");
+        let wg_cls = wg_d.cls("WillowGlobals", core_obj);
+        wg_d.array_of(wg_cls, "PlayThroughBasedBalanceModifiers", "Object", bm_cls);
+        wg_d.default_object(wg_cls, "WillowGlobals");
+        let holder_cls = wg_d.cls("TestRefHolder", core_obj);
+        wg_d.array_of(holder_cls, "Refs", "Object", core_obj);
+        wg_d.default_object(holder_cls, "TestRefHolder");
+        let wg_bytes = wg_d.build();
+
+        let mut p = PackageBuilder::new_empty();
+        let pkg_willow = p.add_import("Core", "Package", 0, "WillowGame");
+        let cls_wg = p.add_import("Core", "Class", pkg_willow, "WillowGlobals");
+        let cls_look = p.add_import("Core", "Class", pkg_willow, "NotWillowGlobals");
+        let cls_holder = p.add_import("Core", "Class", pkg_willow, "TestRefHolder");
+        let none = p.none();
+
+        // Export 1: Cold lookalike globals (NotWillowGlobals) — must fail BadData WITHOUT loading.
+        let mut look_body = ints(&[0]);
+        look_body.extend_from_slice(&none);
+        let look_idx = p.add_export(cls_look, "ColdLookalike", look_body);
+
+        // Export 2: Holder giving an unloaded Origin::Resource handle to ColdLookalike.
+        let mut holder_body = ints(&[0]);
+        holder_body.extend(p.array_tag("Refs", 1, &ints(&[look_idx])));
+        holder_body.extend_from_slice(&none);
+        p.add_export(cls_holder, "Holder", holder_body);
+
+        // Export 3: Resident WillowGlobals we will populate with the cold non-BalanceModifierDefinition handle.
+        let mut wg_body = ints(&[0]);
+        wg_body.extend_from_slice(&none);
+        p.add_export(cls_wg, "WG_BadElem", wg_body);
+
+        let data_bytes = p.build();
+        let dir = temp_dir("ancestry_before_load");
+        let mut defs = DefStore::from_synthetic(
+            &dir,
+            &[
+                ("Core.upk", &core_bytes),
+                ("WillowGame.upk", &wg_bytes),
+                ("GD_Lookalike.upk", &data_bytes),
+            ],
+            IdentityPolicy::default(),
+            ParityMode::Off,
+        )
+        .unwrap();
+        let mut space = ObjectSpace::new();
+        let holder = defs
+            .find(&mut space, &ow_core::ObjectPath::parse("GD_Lookalike.Holder").unwrap())
+            .unwrap()
+            .unwrap();
+        let wg_bad_elem = defs
+            .find(&mut space, &ow_core::ObjectPath::parse("GD_Lookalike.WG_BadElem").unwrap())
+            .unwrap()
+            .unwrap();
+        let holder_class = space.heap.get(holder).unwrap().class;
+        let refs_prop = space.prop(holder_class, "Refs").unwrap();
+        let cold_lookalike = match space
+            .read(holder, PropAddr::scalar(refs_prop))
+            .unwrap()
+            .elements()
+            .unwrap()[0]
+        {
+            Value::Object(Some(o)) => o,
+            _ => panic!("expected cold handle to ColdLookalike"),
+        };
+        let wg_class = space.heap.get(wg_bad_elem).unwrap().class;
+        let arr_prop = space
+            .prop(wg_class, "PlayThroughBasedBalanceModifiers")
+            .unwrap();
+        space.heap.get_mut(wg_bad_elem).unwrap().slots[0] = Value::array(vec![
+            Value::Object(None),
+            Value::Object(None),
+            Value::Object(Some(cold_lookalike)),
+        ]);
+        assert_eq!(
+            space
+                .read(wg_bad_elem, PropAddr::scalar(arr_prop))
+                .unwrap()
+                .elements()
+                .unwrap()
+                .len(),
+            3
+        );
+        assert!(defs.is_unloaded(&space, cold_lookalike));
+
+        let mut world = MiniWorld::new(space, Some(cold_lookalike)).with_defs(defs);
+
+        // 1. Cold lookalike globals object fails BadData BEFORE ensure_loaded (0 load transitions).
+        let loads_before = world.defs.as_ref().unwrap().load_transitions();
+        {
+            let mut cx = EvalCx::new(&mut world);
+            assert!(matches!(
+                playthrough_modifier(&mut cx, Playthrough::UVHM),
+                Err(BalanceError::Attr(AttrError::BadData { .. }))
+            ));
+        }
+        assert_eq!(world.defs.as_ref().unwrap().load_transitions(), loads_before);
+        assert!(world.defs.as_ref().unwrap().is_unloaded(&world.space, cold_lookalike));
+
+        // 2. Resident WillowGlobals holding a cold non-BalanceModifierDefinition element in slot 2 fails BadData
+        //    BEFORE calling ensure_loaded on that element (0 load transitions).
+        world.globals = Some(wg_bad_elem);
+        let loads_before = world.defs.as_ref().unwrap().load_transitions();
+        {
+            let mut cx = EvalCx::new(&mut world);
+            assert!(matches!(
+                playthrough_modifier(&mut cx, Playthrough::UVHM),
+                Err(BalanceError::Attr(AttrError::BadData { .. }))
+            ));
+        }
+        assert_eq!(world.defs.as_ref().unwrap().load_transitions(), loads_before);
+        assert!(world.defs.as_ref().unwrap().is_unloaded(&world.space, cold_lookalike));
+
+        // 3. Cold WillowGlobals whose PlayThroughBasedBalanceModifiers declares Array<Core.Object> (not
+        //    Array<BalanceModifierDefinition>) fails BadData BEFORE ensure_loaded (no LayerAbsent).
+        let mut space2 = ObjectSpace::new();
+        let obj2 = space2.classes.define("Core.Object", None, vec![]).unwrap();
+        let arr2 = space2.names.intern("PlayThroughBasedBalanceModifiers");
+        let wg2_cls = space2
+            .classes
+            .define(
+                "WillowGame.WillowGlobals",
+                Some(obj2),
+                vec![PropertyDecl::new(
+                    arr2,
+                    PropKind::Array(Box::new(PropKind::Object { class: obj2 })),
+                )],
+            )
+            .unwrap();
+        let cold_wg2 = space2
+            .alloc_stand_in(wg2_cls, "ColdBadArrayWG", Origin::Resource { package: 0, index: 9 })
+            .unwrap();
+        let mut world2 = MiniWorld::new(space2, Some(cold_wg2));
+        let mut cx2 = EvalCx::new(&mut world2);
+        assert!(matches!(
+            playthrough_modifier(&mut cx2, Playthrough::UVHM),
+            Err(BalanceError::Attr(AttrError::BadData { .. }))
+        ));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

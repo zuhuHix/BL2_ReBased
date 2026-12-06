@@ -285,7 +285,7 @@ impl Fx {
             PropertyDecl::new(earlier_name, PropKind::Float).with_array_dim(2),
         ];
         let balance_modifier_definition =
-            class(&mut space, "Test.BalanceModifierDefinition", object, decls);
+            class(&mut space, "WillowGame.BalanceModifierDefinition", object, decls);
         let decls = vec![d(
             &mut space,
             "PlayThroughBasedBalanceModifiers",
