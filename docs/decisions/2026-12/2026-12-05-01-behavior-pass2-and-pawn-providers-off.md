@@ -63,8 +63,13 @@ game.**
     - Confirmed `DefaultHitRegion` list-membership and `ScrapedStances` `BehaviorProviderDefinition` notes from
       `#870` §4.4 (still `UNVERIFIED` in the running game) and enforced `array_dim == 1` across scalar property and
       struct-field readers.
+    - Hardened `ParityMode::Off` property reads across `pass2.rs` (including `WorldInfo.NetMode` before
+      `run::is_client` without modifying `run.rs`) and `pawn_providers.rs` with `DefStore::is_skipped_or_inherited`,
+      refused undefined class stubs (`!layout.is_defined()`) instead of silently falling through `resident` /
+      `is_named` / `resolve_world_info` / `plan` / `update_replicated_snapshot`, and added a `find_loaded_method` fast
+      path in `eval_objective_bit` before falling back to `vm.find_method`.
 - **Tests (synthetic fixtures):**
-  - `crates/ow-behavior/src/kernel/natives/tests.rs`, `tests/pass2.rs`, and `tests/pawn_providers.rs` (188 total
+  - `crates/ow-behavior/src/kernel/natives/tests.rs`, `tests/pass2.rs`, and `tests/pawn_providers.rs` (200 total
     `ow-behavior` unit tests passing): base condition, `MultipleConditions` `EMCL_AND` / `EMCL_OR` / nested
     combinator, per-instance `bRememberItemsWithinObjective` with two `WillowInteractiveObject` consumers +
     non-`IMissionObjective` consumer + `Failed`/`NotStarted` mission statuses, `bCreateWaypoint` with stand-in off
@@ -72,7 +77,8 @@ game.**
     no-op, `WorldInfo == None` fallback, re-entrant running provider update, `WillowAIPawn` authority-no-controller
     gate and `BodyClass` -> `AIClass` -> `AIClass.AIDef` order + repeat registration + deferred consumption,
     `ProcessReplicatedBehaviorConsumerState` deterministic bits `0..31` vs post-`BeginNondeterministic` bit `32` +
-    suspension + snapshot mirror + invalid/dead handle `true`, and `ParityMode::Reference` invariance.
+    suspension + snapshot mirror + invalid/dead handle `true`, direct and archetype-inherited loader-skipped property
+    write-free refusals (`bCreateWaypoint`, `WorldInfo.NetMode`, `BodyClass`), and `ParityMode::Reference` invariance.
 - **Verified:** automated `cargo build --workspace`, `cargo test --workspace`, `python tests/crate_edges_test.py`,
   `python -I -S tools/leak_gate.py`, `git diff --check`, and `tools/decisions_index.py` (CTest and
   `tools/verify_packages.py` not run for Rust-only `crates/ow-behavior/` change; visual N/A; `--slice-gate` not run).

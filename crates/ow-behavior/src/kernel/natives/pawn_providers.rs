@@ -52,7 +52,7 @@
 //!
 //! A refusal after writes is marked "stopped after partial writes" by #518's counters, its kind and record kept.
 
-use ow_core::NotYet;
+use ow_core::{NotYet, ParityMode};
 use ow_object::ids::{ClassId, ObjRef, PropAddr, PropId, StructId};
 use ow_object::layout::PropKind;
 use ow_object::value::Value;
@@ -99,29 +99,51 @@ fn class_path(vm: &Vm, c: ClassId) -> String {
     vm.space.classes.get_layout(c).map_or_else(|| format!("{c:?}"), |l| l.path().as_str().to_string())
 }
 
-/// Whether `class` or one of its loaded super classes has the path `path` (case-insensitive). Loads nothing.
-fn is_named(vm: &Vm, class: ClassId, path: &str) -> bool {
+/// Whether `class` or one of its loaded super classes has the path `path` (case-insensitive). Loads nothing; refuses
+/// undefined class stubs instead of silently returning `false`.
+fn is_named(vm: &Vm, class: ClassId, path: &str, refusal: &'static str) -> Result<bool, VmError> {
     let mut cursor = Some(class);
     let mut steps = 0;
     while let Some(c) = cursor.filter(|_| steps < 256) {
         steps += 1;
         let Some(layout) = vm.space.classes.get_layout(c) else {
-            return false;
+            return Err(NotYet::not_read(refusal, RECORD_PAWN_PROVIDERS).into());
         };
         if layout.path().as_str().eq_ignore_ascii_case(path) {
-            return true;
+            return Ok(true);
+        }
+        if !layout.is_defined() {
+            return Err(NotYet::not_read(refusal, RECORD_PAWN_PROVIDERS).into());
         }
         cursor = layout.super_class();
     }
-    false
+    Ok(false)
 }
 
-/// `o` resident: not a store handle still unloaded or failed, and its slots built.
+/// `o` resident: not a store handle still unloaded or failed, and its class defined with slots built.
 fn resident(vm: &Vm, o: ObjRef, refusal: &'static str) -> Result<(), VmError> {
     let x = vm.space.heap.get(o)?;
-    let short = vm.space.classes.get_layout(x.class).is_some_and(|l| x.slots.len() < l.slot_count() as usize);
-    if vm.defs.is_unloaded(&vm.space, o) || vm.defs.is_failed(&vm.space, o) || short {
+    let bad_layout = match vm.space.classes.get_layout(x.class) {
+        Some(l) => !l.is_defined() || x.slots.len() < l.slot_count() as usize,
+        None => true,
+    };
+    if vm.defs.is_unloaded(&vm.space, o) || vm.defs.is_failed(&vm.space, o) || bad_layout {
         return Err(NotYet::not_read(refusal, RECORD_PAWN_PROVIDERS).into());
+    }
+    Ok(())
+}
+
+/// Refuses reading a property that the loader skipped on `o` or any archetype in its chain (`ParityMode::Off` only).
+fn require_not_skipped(vm: &Vm, o: ObjRef, p: PropId, name: &str) -> Result<(), VmError> {
+    if vm.parity == ParityMode::Off && vm.defs.is_skipped_or_inherited(&vm.space, o, p) {
+        let class = vm.space.heap.get(o).map(|x| class_path(vm, x.class)).unwrap_or_default();
+        return Err(NotYet::not_read(
+            format!(
+                "InitializeBehaviorProviders: {class}.{name} was skipped when loading this object or its archetype"
+            ),
+            RECORD_PAWN_PROVIDERS_870,
+        )
+        .into());
     }
     Ok(())
 }
@@ -174,6 +196,7 @@ fn object_field(vm: &Vm, o: ObjRef, name: &str) -> Result<Option<ObjRef>, VmErro
     if !matches!(kind, PropKind::Object { .. }) {
         return Err(bad(format!("{name} is declared as {}, not an object", kind.kind_name())));
     }
+    require_not_skipped(vm, o, p, name)?;
     match vm.space.read(o, PropAddr::scalar(p))? {
         Value::Object(x) => Ok(*x),
         other => Err(bad(format!("{name} holds {}, not an object", other.kind_name()))),
@@ -187,6 +210,7 @@ fn array_field(vm: &Vm, o: ObjRef, name: &str) -> Result<Vec<Value>, VmError> {
     if !matches!(kind, PropKind::Array(_)) {
         return Err(bad(format!("{name} is declared as {}, not an array", kind.kind_name())));
     }
+    require_not_skipped(vm, o, p, name)?;
     let v = vm.space.read(o, PropAddr::scalar(p))?;
     v.elements().map(<[Value]>::to_vec).ok_or_else(|| bad(format!("{name} holds {}, not an array", v.kind_name())))
 }
@@ -308,7 +332,7 @@ fn listed_body(vm: &Vm, body: ObjRef, instance: &Value) -> Result<Vec<Option<Obj
             other => return Err(bad(format!("HitRegionDefinition holds {}, not an object", other.kind_name()))),
         };
         let Some(region) = region else { continue };
-        if is_named(vm, vm.space.heap.get(region)?.class, BODY_HIT_REGION) {
+        if is_named(vm, vm.space.heap.get(region)?.class, BODY_HIT_REGION, NOT_LOADED)? {
             list.push(definition_of(vm, region)?);
         }
     }
@@ -451,7 +475,7 @@ fn read_replicated_fields(
 /// The preflight (module documentation): `Ok(None)` for nothing to do. Reads only.
 fn preflight(vm: &Vm, pawn: ObjRef) -> Result<Option<Plan>, VmError> {
     let class = vm.space.heap.get(pawn)?.class;
-    let is_ai = is_named(vm, class, AI_PAWN_CLASS);
+    let is_ai = is_named(vm, class, AI_PAWN_CLASS, RECEIVER_NOT_LOADED)?;
     // 1. WillowAIPawn authority-without-controller gate (#870 §4.1).
     if is_ai {
         resident(vm, pawn, RECEIVER_NOT_LOADED)?;
@@ -467,6 +491,7 @@ fn preflight(vm: &Vm, pawn: ObjRef) -> Result<Option<Plan>, VmError> {
     // For non-AI pawns, keep preflight order matching existing tests (validate all four declarations before residency).
     let pawn_props = if !is_ai { Some(pawn_declarations(vm, class)?) } else { None };
     resident(vm, pawn, RECEIVER_NOT_LOADED)?;
+    require_not_skipped(vm, pawn, handle_prop, "ConsumerHandle")?;
     let handle = vm.space.read(pawn, PropAddr::scalar(handle_prop))?.clone();
     let existing_pid = handle_pid(vm, &handle).ok_or_else(|| bad("ConsumerHandle has no Int PID".to_string()))?;
 
@@ -485,18 +510,21 @@ fn preflight(vm: &Vm, pawn: ObjRef) -> Result<Option<Plan>, VmError> {
         if borrow(&k)?.processes.values().any(|p| p.consumer == pawn) {
             return Err(registered_twice());
         }
+        require_not_skipped(vm, pawn, body_prop, "BodyClass")?;
         let body = match vm.space.read(pawn, PropAddr::scalar(body_prop))? {
             Value::Object(o) => *o,
             other => return Err(bad(format!("BodyClass holds {}, not an object", other.kind_name()))),
         };
         let raw_body = match body {
             Some(body) => {
+                require_not_skipped(vm, pawn, instance_prop, "InstanceDataState")?;
                 let instance = vm.space.read(pawn, PropAddr::scalar(instance_prop))?.clone();
                 listed_body(vm, body, &instance)?
             }
             None => Vec::new(),
         };
         let body_kept = preflight_definitions(vm, pawn, raw_body, &mut seen_paths)?;
+        require_not_skipped(vm, pawn, replicated_prop, "ReplicatedBehaviorConsumerState")?;
         let replicated_val = vm.space.read(pawn, PropAddr::scalar(replicated_prop))?;
         let replicated = match struct_value(vm, replicated_val, "ReplicatedBehaviorConsumerState", "bNeedToApplyThisState")? {
             Value::Bool(false) => None,
@@ -719,6 +747,9 @@ pub(super) fn update_replicated_snapshot(vm: &mut Vm, pid: i32) -> Result<(), Vm
         return Ok(());
     }
     let class = vm.space.heap.get(consumer)?.class;
+    if !vm.space.classes.get_layout(class).is_some_and(|l| l.is_defined()) {
+        return Err(NotYet::not_read(RECEIVER_NOT_LOADED, RECORD_PAWN_PROVIDERS).into());
+    }
     let Some(rep_prop) = vm.space.prop(class, "ReplicatedBehaviorConsumerState") else {
         return Ok(());
     };
@@ -737,6 +768,7 @@ pub(super) fn update_replicated_snapshot(vm: &mut Vm, pid: i32) -> Result<(), Vm
         return Ok(());
     }
     resident(vm, consumer, RECEIVER_NOT_LOADED)?;
+    require_not_skipped(vm, consumer, rep_prop, "ReplicatedBehaviorConsumerState")?;
     let current = vm.space.read(consumer, PropAddr::scalar(rep_prop))?.clone();
     let updated = set_struct_field(
         vm,

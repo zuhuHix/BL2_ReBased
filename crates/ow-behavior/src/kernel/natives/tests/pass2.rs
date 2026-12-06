@@ -1576,3 +1576,178 @@ fn class_precedes_residency_cyclic_waypoint_rejected_and_first_record_waypoint_i
     assert!(!ny.what.contains("stopped after partial writes"), "write-free refusal must not be stamped partial: {ny:?}");
     assert_eq!(y.t.marks(), before);
 }
+
+/// Hardening: Off pass 2 refuses both direct and archetype-inherited loader-skipped properties (`bCreateWaypoint` on
+/// `BehaviorSequenceEnableByMission` and `NetMode` on `Engine.WorldInfo`) write-free with `NotYet { NotRead }`.
+#[test]
+fn off_pass2_refuses_direct_and_inherited_skipped_props_write_free() {
+    use ow_attr::registry::AttributeSystem;
+    use ow_core::ObjectPath;
+    use ow_defs::DefStore;
+    use ow_defs::identity::IdentityPolicy;
+    use ow_object::heap::ObjectSpace;
+    use ow_package::testkit::reflect::Declarations;
+    use ow_package::testkit::{Export, PackageBuilder, ints};
+    use ow_vm::api::{NativePack, Vm};
+
+    let mut eng = Declarations::new(&["Byte", "Object"]);
+    let core_pkg_e = eng.p.add_import("Core", "Package", 0, "Core");
+    let obj_e = eng.p.add_import("Core", "Class", core_pkg_e, "Object");
+    let world_exp = eng.cls("WorldInfo", obj_e);
+    let net_mode_enum = eng.enum_(world_exp, "ENetMode", &["NM_Standalone", "NM_Client"]);
+    eng.prop("Byte", world_exp, "NetMode", net_mode_enum);
+    eng.prop("Object", world_exp, "GRI", obj_e);
+    eng.default_object(world_exp, "WorldInfo");
+    let consumer_exp = eng.cls("ToyConsumer", obj_e);
+    eng.prop("Object", consumer_exp, "WorldInfo", world_exp);
+    eng.default_object(consumer_exp, "ToyConsumer");
+    let eng_upk = eng.build();
+
+    let mut wg = Declarations::new(&["Bool", "Object", "Array", "Struct"]);
+    let core_pkg_w = wg.p.add_import("Core", "Package", 0, "Core");
+    let obj_w = wg.p.add_import("Core", "Class", core_pkg_w, "Object");
+    let ms_struct = wg.struct_("MissionStates", None);
+    wg.prop("Bool", ms_struct, "bReady", 0);
+    let cond_exp = wg.cls("BehaviorSequenceEnableByMission", obj_w);
+    wg.prop("Object", cond_exp, "LinkedMission", obj_w);
+    wg.prop("Object", cond_exp, "LinkedObjective", obj_w);
+    wg.prop("Bool", cond_exp, "bInstanced", 0);
+    wg.prop("Bool", cond_exp, "bIsObjectiveSpecific", 0);
+    wg.prop("Bool", cond_exp, "bCreateWaypoint", 0);
+    wg.prop("Struct", cond_exp, "MissionStatesToLinkTo", ms_struct);
+    wg.prop("Struct", cond_exp, "ObjectiveStatesToLinkTo", ms_struct);
+    wg.array_of(cond_exp, "ObjectiveSetRestrictions", "Object", obj_w);
+    wg.default_object(cond_exp, "BehaviorSequenceEnableByMission");
+    let wg_upk = wg.build();
+
+    let mut pb = PackageBuilder::new_empty();
+    let wg_pkg = pb.add_import("Core", "Package", 0, "WillowGame");
+    let eng_pkg = pb.add_import("Core", "Package", 0, "Engine");
+    let cond_cls = pb.add_import("Core", "Class", wg_pkg, "BehaviorSequenceEnableByMission");
+    let world_cls = pb.add_import("Core", "Class", eng_pkg, "WorldInfo");
+    let consumer_cls = pb.add_import("Core", "Class", eng_pkg, "ToyConsumer");
+    let none = pb.none();
+
+    let mut direct_cond_body = ints(&[0]);
+    direct_cond_body.extend(pb.tag("bCreateWaypoint", "IntProperty", &ints(&[1]))); // type mismatch -> skipped
+    direct_cond_body.extend_from_slice(&none);
+    let direct_cond_idx = pb.add_export(cond_cls, "DirectSkippedCond", direct_cond_body);
+
+    let mut inh_cond_body = ints(&[0]);
+    inh_cond_body.extend_from_slice(&none);
+    let mut inh_cond_exp = Export::new(cond_cls, "InheritedSkippedCond", inh_cond_body);
+    inh_cond_exp.archetype = direct_cond_idx;
+    pb.add_export_with(inh_cond_exp);
+
+    let mut good_cond_body = ints(&[0]);
+    good_cond_body.extend_from_slice(&none);
+    pb.add_export(cond_cls, "GoodCond", good_cond_body);
+
+    let mut direct_world_body = ints(&[0]);
+    direct_world_body.extend(pb.tag("NetMode", "IntProperty", &ints(&[0]))); // type mismatch -> skipped
+    direct_world_body.extend_from_slice(&none);
+    let direct_world_idx = pb.add_export(world_cls, "DirectSkippedWorld", direct_world_body);
+
+    let mut inh_world_body = ints(&[0]);
+    inh_world_body.extend_from_slice(&none);
+    let mut inh_world_exp = Export::new(world_cls, "InheritedSkippedWorld", inh_world_body);
+    inh_world_exp.archetype = direct_world_idx;
+    pb.add_export_with(inh_world_exp);
+
+    let mut good_world_body = ints(&[0]);
+    good_world_body.extend_from_slice(&none);
+    pb.add_export(world_cls, "GoodWorld", good_world_body);
+
+    let mut cons_body = ints(&[0]);
+    cons_body.extend_from_slice(&none);
+    pb.add_export(consumer_cls, "Consumer", cons_body);
+    let skip_upk = pb.build();
+
+    let mut files = install(&[("TestPass2", provider_package(&pass2_spec("ToyPass2", false)))]);
+    files.retain(|(name, _)| !name.eq_ignore_ascii_case("WillowGame.upk"));
+    files.push(("Engine.upk".to_string(), eng_upk));
+    files.push(("WillowGame.upk".to_string(), wg_upk));
+    files.push(("SkipPass2.upk".to_string(), skip_upk));
+    let borrowed: Vec<(&str, &[u8])> = files.iter().map(|(n, b)| (n.as_str(), b.as_slice())).collect();
+
+    let dir = std::env::temp_dir().join(format!("ow-behavior-pass2-skip-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let defs = DefStore::from_synthetic(&dir, &borrowed, IdentityPolicy::FirstInScanOrder, ParityMode::Off)
+        .expect("synthetic skip store");
+    let mut vm = Vm::new(ObjectSpace::new(), defs, Rc::new(AttributeSystem::new_empty()), ParityMode::Off);
+    Pack.register(&mut vm).unwrap();
+
+    let find = |vm: &mut Vm, p: &str| vm.defs.find(&mut vm.space, &ObjectPath::parse(p).unwrap()).unwrap().unwrap();
+    let direct_cond = find(&mut vm, "SkipPass2.DirectSkippedCond");
+    let inh_cond = find(&mut vm, "SkipPass2.InheritedSkippedCond");
+    let good_cond = find(&mut vm, "SkipPass2.GoodCond");
+    let direct_world = find(&mut vm, "SkipPass2.DirectSkippedWorld");
+    let inh_world = find(&mut vm, "SkipPass2.InheritedSkippedWorld");
+    let good_world = find(&mut vm, "SkipPass2.GoodWorld");
+    let consumer = find(&mut vm, "SkipPass2.Consumer");
+    let def = find(&mut vm, "TestPass2.ToyPass2");
+
+    let cond_class = vm.space.heap.get(direct_cond).unwrap().class;
+    let wp_prop = vm.space.prop(cond_class, "bCreateWaypoint").unwrap();
+    assert!(vm.defs.is_skipped(&vm.space, direct_cond, wp_prop));
+    assert!(!vm.defs.is_skipped(&vm.space, inh_cond, wp_prop));
+    assert!(vm.defs.is_skipped_or_inherited(&vm.space, inh_cond, wp_prop));
+
+    let world_class = vm.space.heap.get(direct_world).unwrap().class;
+    let nm_prop = vm.space.prop(world_class, "NetMode").unwrap();
+    assert!(vm.defs.is_skipped(&vm.space, direct_world, nm_prop));
+    assert!(!vm.defs.is_skipped(&vm.space, inh_world, nm_prop));
+    assert!(vm.defs.is_skipped_or_inherited(&vm.space, inh_world, nm_prop));
+
+    let set_cond = |vm: &mut Vm, def: ObjRef, cond: ObjRef| {
+        let cls = vm.space.heap.get(def).unwrap().class;
+        let prop = vm.space.prop(cls, "BehaviorSequences").unwrap();
+        let mut seqs = match vm.space.read(def, PropAddr::scalar(prop)).unwrap().clone() {
+            Value::Array(items) => items.as_ref().clone(),
+            other => panic!("expected array, got {other:?}"),
+        };
+        let slot = {
+            let s = seqs[0].as_struct().unwrap();
+            let id = vm.space.names.find("CustomEnableCondition").unwrap();
+            vm.space.classes.struct_layout(s.ty).unwrap().field(id).unwrap().0 as usize
+        };
+        seqs[0].struct_mut().unwrap().fields[slot] = Value::Object(Some(cond));
+        vm.space.write(def, PropAddr::scalar(prop), Value::array(seqs)).unwrap();
+    };
+    let set_world = |vm: &mut Vm, cons: ObjRef, w: ObjRef| {
+        let cls = vm.space.heap.get(cons).unwrap().class;
+        let prop = vm.space.prop(cls, "WorldInfo").unwrap();
+        vm.space.write(cons, PropAddr::scalar(prop), Value::Object(Some(w))).unwrap();
+    };
+    let marks = |vm: &Vm| (vm.space.heap.committed_writes(), vm.rng.draws(), vm.defs.load_transitions(), vm.class_code_loads());
+
+    // Direct & inherited skipped condition properties refuse write-free.
+    set_world(&mut vm, consumer, good_world);
+    for (label, cond) in [("direct-cond", direct_cond), ("inherited-cond", inh_cond)] {
+        set_cond(&mut vm, def, cond);
+        let before = marks(&vm);
+        let err = super::super::pass2::plan(&vm, consumer, def).unwrap_err();
+        let VmError::NotYet(ny) = err else {
+            panic!("{label}: expected NotYet, got {err:?}");
+        };
+        assert!(matches!(ny.missing, Missing::NotRead), "{label}: expected NotRead, got {ny:?}");
+        assert!(ny.what.contains("bCreateWaypoint"), "{label}: expected bCreateWaypoint in {ny:?}");
+        assert_eq!(marks(&vm), before, "{label}: must be write-free");
+    }
+
+    // Direct & inherited skipped WorldInfo.NetMode refuse write-free.
+    set_cond(&mut vm, def, good_cond);
+    for (label, w) in [("direct-world", direct_world), ("inherited-world", inh_world)] {
+        set_world(&mut vm, consumer, w);
+        let before = marks(&vm);
+        let err = super::super::pass2::plan(&vm, consumer, def).unwrap_err();
+        let VmError::NotYet(ny) = err else {
+            panic!("{label}: expected NotYet, got {err:?}");
+        };
+        assert!(matches!(ny.missing, Missing::NotRead), "{label}: expected NotRead, got {ny:?}");
+        assert!(ny.what.contains("NetMode"), "{label}: expected NetMode in {ny:?}");
+        assert_eq!(marks(&vm), before, "{label}: must be write-free");
+    }
+    assert!(vm.native_shadows().is_empty(), "zero native shadows");
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -858,3 +858,126 @@ fn slotless_non_body_hit_region_in_instance_data_is_skipped() {
     x.run(p).unwrap();
     assert!(x.providers(p).is_empty());
 }
+
+/// Hardening: Off `WillowPawn.InitializeBehaviorProviders` refuses both direct and archetype-inherited loader-skipped
+/// `BodyClass` write-free with `NotYet { NotRead }`.
+#[test]
+fn off_pawn_providers_refuses_direct_and_inherited_skipped_body_class_write_free() {
+    use ow_attr::registry::AttributeSystem;
+    use ow_core::ObjectPath;
+    use ow_defs::DefStore;
+    use ow_defs::identity::IdentityPolicy;
+    use ow_object::heap::ObjectSpace;
+    use ow_package::testkit::reflect::Declarations;
+    use ow_package::testkit::{Export, PackageBuilder, ints};
+    use ow_vm::api::{NativePack, Vm};
+
+    let mut core = Declarations::new(&[]);
+    let obj_c = core.cls("Object", 0);
+    core.default_object(obj_c, "Object");
+    let core_upk = core.build();
+
+    let mut wg = Declarations::new(&["Int", "Bool", "Object", "Array", "Struct"]);
+    let core_pkg = wg.p.add_import("Core", "Package", 0, "Core");
+    let obj_w = wg.p.add_import("Core", "Class", core_pkg, "Object");
+    let handle_st = wg.struct_("BehaviorConsumerHandle", None);
+    wg.prop("Int", handle_st, "PID", 0);
+    let comp_st = wg.struct_("ComponentData", None);
+    wg.prop("Object", comp_st, "HitRegionDefinition", obj_w);
+    let entry_st = wg.struct_("InstanceEntry", None);
+    wg.prop("Struct", entry_st, "ComponentData", comp_st);
+    let inst_st = wg.struct_("InstanceDataState", None);
+    wg.array_of(inst_st, "Data", "Struct", entry_st);
+    let rep_st = wg.struct_("ReplicatedBehaviorConsumerState", None);
+    wg.prop("Bool", rep_st, "bNeedToApplyThisState", 0);
+    wg.prop("Int", rep_st, "BehaviorSequenceEnabledFlags", 0);
+    wg.prop("Bool", rep_st, "bIsProcessSuspended", 0);
+    let pawn_exp = wg.cls("WillowPawn", obj_w);
+    wg.prop("Struct", pawn_exp, "ConsumerHandle", handle_st);
+    wg.prop("Object", pawn_exp, "BodyClass", obj_w);
+    wg.prop("Struct", pawn_exp, "InstanceDataState", inst_st);
+    wg.prop("Struct", pawn_exp, "ReplicatedBehaviorConsumerState", rep_st);
+    wg.default_object(pawn_exp, "WillowPawn");
+    let wg_upk = wg.build();
+
+    let mut pb = PackageBuilder::new_empty();
+    let wg_pkg = pb.add_import("Core", "Package", 0, "WillowGame");
+    let pawn_cls = pb.add_import("Core", "Class", wg_pkg, "WillowPawn");
+    let none = pb.none();
+
+    let mut direct_body = ints(&[0]);
+    direct_body.extend(pb.tag("BodyClass", "IntProperty", &ints(&[1]))); // type mismatch -> skipped
+    direct_body.extend_from_slice(&none);
+    let direct_idx = pb.add_export(pawn_cls, "DirectSkippedPawn", direct_body);
+
+    let mut inh_body = ints(&[0]);
+    inh_body.extend_from_slice(&none);
+    let mut inh_exp = Export::new(pawn_cls, "InheritedSkippedPawn", inh_body);
+    inh_exp.archetype = direct_idx;
+    pb.add_export_with(inh_exp);
+    let skip_upk = pb.build();
+
+    let dir = std::env::temp_dir().join(format!("ow-behavior-pawn-skip-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let defs = DefStore::from_synthetic(
+        &dir,
+        &[
+            ("Core.upk", core_upk.as_slice()),
+            ("WillowGame.upk", wg_upk.as_slice()),
+            ("SkipPawn.upk", skip_upk.as_slice()),
+        ],
+        IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+    )
+    .expect("synthetic pawn skip store");
+    let mut vm = Vm::new(ObjectSpace::new(), defs, Rc::new(AttributeSystem::new_empty()), ParityMode::Off);
+    vm.declare_function(ow_vm::api::FunctionDecl::native(
+        ObjectPath::parse(INITIALIZE_BEHAVIOR_PROVIDERS).unwrap(),
+        INITIALIZE_BEHAVIOR_PROVIDERS,
+    ))
+    .unwrap();
+    Pack.register(&mut vm).unwrap();
+    let init_fn = vm.find_function(INITIALIZE_BEHAVIOR_PROVIDERS).unwrap();
+
+    let direct_pawn = vm
+        .defs
+        .find(&mut vm.space, &ObjectPath::parse("SkipPawn.DirectSkippedPawn").unwrap())
+        .unwrap()
+        .unwrap();
+    let inh_pawn = vm
+        .defs
+        .find(&mut vm.space, &ObjectPath::parse("SkipPawn.InheritedSkippedPawn").unwrap())
+        .unwrap()
+        .unwrap();
+
+    let pawn_class = vm.space.heap.get(direct_pawn).unwrap().class;
+    let body_prop = vm.space.prop(pawn_class, "BodyClass").unwrap();
+    let handle_prop = vm.space.prop(pawn_class, "ConsumerHandle").unwrap();
+    assert!(vm.defs.is_skipped(&vm.space, direct_pawn, body_prop));
+    assert!(!vm.defs.is_skipped(&vm.space, inh_pawn, body_prop));
+    assert!(vm.defs.is_skipped_or_inherited(&vm.space, inh_pawn, body_prop));
+
+    let handle_ty = match vm.space.classes.decl(handle_prop).unwrap().kind {
+        ow_object::layout::PropKind::Struct(ty) => ty,
+        ref other => panic!("expected struct handle, got {other:?}"),
+    };
+    let marks = |vm: &Vm| (vm.space.heap.committed_writes(), vm.rng.draws(), vm.defs.load_transitions(), vm.class_code_loads());
+
+    for (label, p) in [("direct-pawn", direct_pawn), ("inherited-pawn", inh_pawn)] {
+        vm.space
+            .write(p, PropAddr::scalar(handle_prop), Value::structure(handle_ty, vec![Value::Int(INVALID_PID)]))
+            .unwrap();
+        let before = marks(&vm);
+        let err = vm.call(init_fn, Some(p), vec![]).unwrap_err();
+        let VmError::NotYet(ny) = err else {
+            panic!("{label}: expected NotYet, got {err:?}");
+        };
+        assert!(matches!(ny.missing, Missing::NotRead), "{label}: expected NotRead, got {ny:?}");
+        assert!(ny.what.contains("BodyClass"), "{label}: expected BodyClass in {ny:?}");
+        assert_eq!(marks(&vm), before, "{label}: must be write-free");
+        let after_h = vm.space.read(p, PropAddr::scalar(handle_prop)).unwrap();
+        assert_eq!(handle_pid(&vm, after_h), Some(INVALID_PID), "{label}: ConsumerHandle.PID must stay -1");
+    }
+    assert!(vm.native_shadows().is_empty(), "zero native shadows");
+    let _ = std::fs::remove_dir_all(&dir);
+}

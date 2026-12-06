@@ -194,10 +194,21 @@ fn is_named(vm: &Vm, o: ObjRef, path: &str) -> Result<bool, VmError> {
     while let Some(c) = cursor.filter(|_| steps < 256) {
         steps += 1;
         let Some(layout) = vm.space.classes.get_layout(c) else {
-            return Ok(false);
+            return Err(not_read_870(naming(
+                vm,
+                "pass 2 of IntializeBehaviorProviderForConsumer: an object whose class layout is not defined (a load is a write)",
+                o,
+            )));
         };
         if layout.path().as_str().eq_ignore_ascii_case(path) {
             return Ok(true);
+        }
+        if !layout.is_defined() {
+            return Err(not_read_870(naming(
+                vm,
+                "pass 2 of IntializeBehaviorProviderForConsumer: an object whose class layout is not defined (a load is a write)",
+                o,
+            )));
         }
         cursor = layout.super_class();
     }
@@ -227,12 +238,41 @@ fn classify_condition(vm: &Vm, condition: ObjRef) -> Result<ConditionKind, VmErr
 
 fn resident(vm: &Vm, o: ObjRef) -> Result<bool, VmError> {
     let x = vm.space.heap.get(o)?;
-    let short = vm
-        .space
-        .classes
-        .get_layout(x.class)
-        .is_some_and(|l| x.slots.len() < l.slot_count() as usize);
-    Ok(!(vm.defs.is_unloaded(&vm.space, o) || vm.defs.is_failed(&vm.space, o) || short))
+    let bad_layout = match vm.space.classes.get_layout(x.class) {
+        Some(l) => !l.is_defined() || x.slots.len() < l.slot_count() as usize,
+        None => true,
+    };
+    Ok(!(vm.defs.is_unloaded(&vm.space, o) || vm.defs.is_failed(&vm.space, o) || bad_layout))
+}
+
+fn require_prop_not_skipped(
+    vm: &Vm,
+    o: ObjRef,
+    p: ow_object::ids::PropId,
+    name: &str,
+) -> Result<(), VmError> {
+    if vm.parity == ParityMode::Off && vm.defs.is_skipped_or_inherited(&vm.space, o, p) {
+        return Err(not_read_870(naming(
+            vm,
+            &format!(
+                "pass 2 of IntializeBehaviorProviderForConsumer: {}.{name} was skipped when loading this object or its archetype",
+                provider::class_path_of(vm, o).unwrap_or_default()
+            ),
+            o,
+        )));
+    }
+    Ok(())
+}
+
+fn require_net_mode_not_skipped(vm: &Vm, world: ObjRef) -> Result<(), VmError> {
+    if vm.parity != ParityMode::Off {
+        return Ok(());
+    }
+    let class = vm.space.heap.get(world)?.class;
+    if let Some(p) = vm.space.prop(class, "NetMode") {
+        require_prop_not_skipped(vm, world, p, "NetMode")?;
+    }
+    Ok(())
 }
 
 /// `o`'s scalar (`array_dim == 1`) property `name`, declared with a kind `ok` accepts, else `VmError::Script`.
@@ -254,6 +294,7 @@ fn declared(
         Some(d) if d.array_dim == 1 && ok(&d.kind) => {}
         _ => return Err(script(format!("{name} is not declared as a scalar {want}"))),
     }
+    require_prop_not_skipped(vm, o, p, name)?;
     Ok(vm.space.read(o, PropAddr::scalar(p))?.clone())
 }
 
@@ -360,6 +401,7 @@ fn multi_operator(vm: &Vm, condition: ObjRef) -> Result<MultiOp, VmError> {
             "EMultiConditionOperator enum lacks EMCL_OR or EMCL_AND".to_string(),
         ));
     };
+    require_prop_not_skipped(vm, condition, p, "Operator")?;
     match vm.space.read(condition, PropAddr::scalar(p))? {
         Value::Byte(b) if *b == or_val => Ok(MultiOp::Or),
         Value::Byte(b) if *b == and_val => Ok(MultiOp::And),
@@ -432,6 +474,7 @@ pub(super) fn is_authority(vm: &Vm, actor: ObjRef) -> Result<bool, VmError> {
             "pass 2 of IntializeBehaviorProviderForConsumer: a Role enum with no ROLE_Authority",
         ));
     };
+    require_prop_not_skipped(vm, actor, p, "Role")?;
     match vm.space.read(actor, PropAddr::scalar(p))? {
         Value::Byte(r) => Ok(*r == authority),
         other => Err(script(format!(
@@ -445,6 +488,9 @@ pub(super) fn is_authority(vm: &Vm, actor: ObjRef) -> Result<bool, VmError> {
 /// `WorldInfo` from `ow_world::actors::Actors` (#870 §2.6). Returns `Ok(None)` when no `WorldInfo` exists anywhere.
 pub(super) fn resolve_world_info(vm: &Vm, consumer: ObjRef) -> Result<Option<ObjRef>, VmError> {
     let class = vm.space.heap.get(consumer)?.class;
+    if !vm.space.classes.get_layout(class).is_some_and(|l| l.is_defined()) {
+        return Err(not_read_870(naming(vm, CONSUMER_NOT_LOADED, consumer)));
+    }
     if vm.space.prop(class, "WorldInfo").is_some() {
         if !resident(vm, consumer)? {
             return Err(not_read_870(naming(vm, CONSUMER_NOT_LOADED, consumer)));
@@ -471,6 +517,7 @@ pub(super) fn world_is_client(vm: &Vm, consumer: ObjRef, who: &str) -> Result<bo
     if !resident(vm, world)? {
         return Err(not_read_870(naming(vm, WORLD_NOT_LOADED, world)));
     }
+    require_net_mode_not_skipped(vm, world)?;
     super::super::run::is_client(vm, world, who)
 }
 
@@ -484,6 +531,7 @@ fn tracker(vm: &Vm, consumer: ObjRef) -> Result<(bool, Option<ObjRef>), VmError>
     if !resident(vm, world)? {
         return Err(not_read_870(naming(vm, WORLD_NOT_LOADED, world)));
     }
+    require_net_mode_not_skipped(vm, world)?;
     if super::super::run::is_client(vm, world, "IntializeBehaviorProviderForConsumer")? {
         return Ok((true, None));
     }
@@ -590,7 +638,11 @@ fn eval_objective_bit(vm: &mut Vm, consumer: ObjRef) -> Result<Option<i32>, VmEr
         let x = vm.space.heap.get(consumer)?;
         (x.class, x.state)
     };
-    if let Some(fn_id) = vm.find_method(class, "GetObjectiveBit", state)? {
+    let fn_id = match vm.find_loaded_method(class, "GetObjectiveBit", state) {
+        Some(found) => found,
+        None => vm.find_method(class, "GetObjectiveBit", state)?,
+    };
+    if let Some(fn_id) = fn_id {
         let out = vm.call(fn_id, Some(consumer), Vec::new())?;
         return match out.ret {
             Value::Int(bit) => Ok(Some(bit)),
@@ -1028,6 +1080,7 @@ fn run_waypoint_hook(
         if !resident(vm, world)? {
             return Err(not_read_870(naming(vm, WORLD_NOT_LOADED, world)));
         }
+        require_net_mode_not_skipped(vm, world)?;
         if super::super::run::is_client(vm, world, "IntializeBehaviorProviderForConsumer")? {
             return Ok(());
         }
@@ -1424,6 +1477,13 @@ fn plan_condition(
 /// (its raw `BehaviorSequences` are read).
 pub(super) fn plan(vm: &Vm, consumer: ObjRef, definition: ObjRef) -> Result<Vec<Planned>, VmError> {
     let class = vm.space.heap.get(definition)?.class;
+    if !vm.space.classes.get_layout(class).is_some_and(|l| l.is_defined()) {
+        return Err(not_read_870(naming(
+            vm,
+            "pass 2 of IntializeBehaviorProviderForConsumer: provider definition class layout is not defined (a load is a write)",
+            definition,
+        )));
+    }
     let sequences = match vm.space.prop(class, "BehaviorSequences") {
         Some(p) => {
             if !vm.space.classes.decl(p).is_some_and(|d| d.array_dim == 1) {
@@ -1432,6 +1492,7 @@ pub(super) fn plan(vm: &Vm, consumer: ObjRef, definition: ObjRef) -> Result<Vec<
                     provider::class_path_of(vm, definition).unwrap_or_default()
                 )));
             }
+            require_prop_not_skipped(vm, definition, p, "BehaviorSequences")?;
             match vm.space.read(definition, PropAddr::scalar(p))? {
                 Value::Array(items) => items.as_ref().clone(),
                 _ => Vec::new(),
