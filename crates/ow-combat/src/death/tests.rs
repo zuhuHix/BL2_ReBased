@@ -123,6 +123,121 @@ fn the_expression_trees_combine_by_their_operator() {
     }
 }
 
+/// Regression: if `Expression1` rewires `Expression2` back to the enclosing `CompoundExpressionEvaluator` (or an
+/// enclosing `ExpressionTree`), all-native evaluation refuses with a typed cycle error instead of overflowing the
+/// stack, and restores its active-evaluator guard cleanly on unwind.
+#[test]
+fn compound_expression_cycle_rewired_by_first_child_is_refused_without_overflow() {
+    use ow_core::ObjectPath;
+    use ow_object::heap::Origin;
+    use ow_vm::api::FunctionDecl;
+
+    let (mut run, _dir) = fresh(ParityMode::Off);
+    let vm = &mut run.world().vm;
+    let pawn = make(vm, "WillowGame.WillowAIPawn");
+
+    // 1. Direct self-cycle: `cmp.Expression1` rewires `cmp.Expression2 = cmp`.
+    let cmp = make(vm, "GearboxFramework.CompoundExpressionEvaluator");
+    let eval_base = vm
+        .space
+        .classes
+        .get_layout(vm.space.heap.get(cmp).unwrap().class)
+        .unwrap()
+        .super_class();
+    set(vm, cmp, "Operator", Value::Byte(0)).unwrap(); // CEOP_And
+    let rew_cls = vm
+        .space
+        .classes
+        .define("Toy.RewireSelfEvaluator", eval_base, vec![])
+        .unwrap();
+    let cmp_eval_fn = vm
+        .find_function("GearboxFramework.CompoundExpressionEvaluator.Evaluate")
+        .unwrap();
+    let eval_params = vm.function(cmp_eval_fn).unwrap().params.clone();
+    let mut rew_decl = FunctionDecl::native(
+        ObjectPath::parse("Toy.RewireSelfEvaluator.Evaluate").unwrap(),
+        "Toy.RewireSelfEvaluator.Evaluate(object)",
+    );
+    rew_decl.params = eval_params.clone();
+    let rew_fn = vm.declare_function(rew_decl).unwrap();
+    vm.declare_method(rew_cls, "Evaluate", None, rew_fn).unwrap();
+    vm.register_native_for(
+        rew_fn,
+        Rc::new(move |c| {
+            set(c.vm, cmp, "Expression2", Value::Object(Some(cmp)))?;
+            Ok(Value::Bool(true))
+        }),
+    )
+    .unwrap();
+    let rewirer = vm.space.alloc(rew_cls, "RewireSelf", None, Origin::Runtime).unwrap();
+    set(vm, cmp, "Expression1", Value::Object(Some(rewirer))).unwrap();
+
+    let err = native(
+        vm,
+        "GearboxFramework.CompoundExpressionEvaluator.Evaluate",
+        Some(cmp),
+        vec![Value::Object(Some(pawn))],
+    )
+    .unwrap_err();
+    assert!(
+        matches!(&err, VmError::Script { message, .. } if message.contains("expression cycle")),
+        "expected cycle error on direct self-rewire, got {err:?}"
+    );
+
+    // 2. Cross-node cycle: `tree.RootChild = cmp2`, `cmp2.Expression1` rewires `cmp2.Expression2 = tree`.
+    let tree = make(vm, "Engine.ExpressionTree");
+    let cmp2 = make(vm, "GearboxFramework.CompoundExpressionEvaluator");
+    set(vm, cmp2, "Operator", Value::Byte(0)).unwrap();
+    set(vm, tree, "RootChild", Value::Object(Some(cmp2))).unwrap();
+    let rew2_cls = vm
+        .space
+        .classes
+        .define("Toy.RewireTreeEvaluator", eval_base, vec![])
+        .unwrap();
+    let mut rew2_decl = FunctionDecl::native(
+        ObjectPath::parse("Toy.RewireTreeEvaluator.Evaluate").unwrap(),
+        "Toy.RewireTreeEvaluator.Evaluate(object)",
+    );
+    rew2_decl.params = eval_params;
+    let rew2_fn = vm.declare_function(rew2_decl).unwrap();
+    vm.declare_method(rew2_cls, "Evaluate", None, rew2_fn).unwrap();
+    vm.register_native_for(
+        rew2_fn,
+        Rc::new(move |c| {
+            set(c.vm, cmp2, "Expression2", Value::Object(Some(tree)))?;
+            Ok(Value::Bool(true))
+        }),
+    )
+    .unwrap();
+    let rewirer2 = vm.space.alloc(rew2_cls, "RewireTree", None, Origin::Runtime).unwrap();
+    set(vm, cmp2, "Expression1", Value::Object(Some(rewirer2))).unwrap();
+
+    let err = native(
+        vm,
+        "Engine.ExpressionTree.Evaluate",
+        Some(tree),
+        vec![Value::Object(Some(pawn))],
+    )
+    .unwrap_err();
+    assert!(
+        matches!(&err, VmError::Script { message, .. } if message.contains("expression cycle")),
+        "expected cycle error on enclosing-tree rewire, got {err:?}"
+    );
+
+    // Active-evaluator guard was cleanly unwound: an empty tree still evaluates cleanly afterwards.
+    let empty = make(vm, "Engine.ExpressionTree");
+    assert_eq!(
+        native(
+            vm,
+            "Engine.ExpressionTree.Evaluate",
+            Some(empty),
+            vec![Value::Object(Some(pawn))],
+        )
+        .unwrap(),
+        Value::Bool(true)
+    );
+}
+
 #[test]
 fn an_output_link_is_appended_to_the_running_behaviors_list() {
     let (mut run, _dir) = fresh(ParityMode::Off);
@@ -481,5 +596,106 @@ fn adopt_reference_mode_preserves_pre_aiclass_writes_on_missing_aiclass() {
             assert_eq!(stage, Value::Int(0), "Off: GameStage untouched when AIClass is missing");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Shared `NotifyPawnDiedRoute` composes `ow-combat::death::register` and `route_notify_pawn_died` with zero native
+/// shadows, routes Off calls to the mission handler, rejects duplicate mission handlers strictly, and leaves
+/// `ParityMode::Reference` on the combat placeholder.
+#[test]
+fn route_notify_pawn_died_composes_without_shadows_and_preserves_reference() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    // 1. Combat registered first (via `fresh`), then mission routes in Off mode -> zero shadows, calls mission handler.
+    let (mut run, _dir) = fresh(ParityMode::Off);
+    let vm = &mut run.world().vm;
+    vm.audit_native_shadows();
+    let hits = Rc::new(Cell::new(0u32));
+    let h = hits.clone();
+    route_notify_pawn_died(
+        vm,
+        Rc::new(move |_| {
+            h.set(h.get() + 1);
+            Ok(Value::None)
+        }),
+    )
+    .unwrap();
+    assert!(vm.native_shadows().is_empty(), "zero shadows when routing after death::register");
+    // Duplicate mission registration refuses strictly with Registration.
+    assert!(matches!(
+        route_notify_pawn_died(vm, Rc::new(|_| Ok(Value::None))),
+        Err(VmError::Registration { .. })
+    ));
+    let f = vm.find_function(NOTIFY_PAWN_DIED_PATH).unwrap();
+    let tracker_cls = vm.find_class("WillowGame.MissionTracker").unwrap();
+    let tracker = vm
+        .space
+        .alloc(tracker_cls, "T", None, ow_object::heap::Origin::Runtime)
+        .unwrap();
+    vm.call(f, Some(tracker), vec![Value::Object(None)]).unwrap();
+    assert_eq!(hits.get(), 1, "Off dispatches to routed mission handler");
+
+    // 2. Reference mode ignores `route_notify_pawn_died` and stays on the combat placeholder.
+    let (mut ref_run, _ref_dir) = fresh(ParityMode::Reference);
+    let ref_vm = &mut ref_run.world().vm;
+    let ref_hits = Rc::new(Cell::new(0u32));
+    let rh = ref_hits.clone();
+    route_notify_pawn_died(
+        ref_vm,
+        Rc::new(move |_| {
+            rh.set(rh.get() + 1);
+            Ok(Value::None)
+        }),
+    )
+    .unwrap();
+    let rf = ref_vm.find_function(NOTIFY_PAWN_DIED_PATH).unwrap();
+    let rcls = ref_vm.find_class("WillowGame.MissionTracker").unwrap();
+    let rtrk = ref_vm
+        .space
+        .alloc(rcls, "RT", None, ow_object::heap::Origin::Runtime)
+        .unwrap();
+    ref_vm.call(rf, Some(rtrk), vec![Value::Object(None)]).unwrap();
+    assert_eq!(ref_hits.get(), 0, "Reference stays on the combat placeholder");
+}
+
+/// Sol r2 Finding 6: if `vm.register_native_for` fails because another native already owns
+/// `WillowGame.MissionTracker.NotifyPawnDied`, `route_notify_pawn_died` must NOT retain `mission_handler` so a retry
+/// does not falsely report a duplicate mission handler.
+#[test]
+fn route_notify_pawn_died_does_not_retain_handler_on_registration_failure() {
+    use std::rc::Rc;
+
+    let space = ow_object::heap::ObjectSpace::new();
+    let store = ow_defs::store::DefStore::new_empty();
+    let mut vm = ow_vm::api::Vm::new(
+        space,
+        store,
+        Rc::new(ow_attr::AttributeSystem::new_empty()),
+        ParityMode::Off,
+    );
+    let obj_cls = vm.space.classes.define("Core.Object", None, vec![]).unwrap();
+    let trk_cls = vm
+        .space
+        .classes
+        .define("WillowGame.MissionTracker", Some(obj_cls), vec![])
+        .unwrap();
+    let path = ow_core::ObjectPath::parse(NOTIFY_PAWN_DIED_PATH).unwrap();
+    let decl = ow_vm::api::FunctionDecl::native(path, "MissionTracker.NotifyPawnDied()")
+        .with_owner(trk_cls);
+    let fid = vm.declare_function(decl).unwrap();
+    // Pre-bind an unrelated native directly on the VM so `route_notify_pawn_died`'s `register_native_for` fails.
+    vm.register_native_for(fid, Rc::new(|_| Ok(Value::None))).unwrap();
+
+    for attempt in 1..=2 {
+        match route_notify_pawn_died(&mut vm, Rc::new(|_| Ok(Value::None))) {
+            Err(VmError::Registration { reason, .. }) => {
+                assert!(
+                    !reason.contains("duplicate mission"),
+                    "attempt {attempt}: handler must not be retained after failed registration (got: {reason})"
+                );
+            }
+            other => panic!("attempt {attempt}: expected existing-owner Registration error, got {other:?}"),
+        }
     }
 }

@@ -613,6 +613,9 @@ pub fn instantiate_from_defaults(vm: &mut Vm, class: ClassId) -> Result<ObjRef, 
     let object = vm.instantiate(class, "")?;
     let slots = vm.space.heap.get(defaults)?.slots.clone();
     vm.space.heap.get_mut(object)?.slots = slots;
+    if vm.parity != ow_core::ParityMode::Reference {
+        vm.defs.inherit_skipped_taints(&vm.space, object, defaults);
+    }
     Ok(object)
 }
 

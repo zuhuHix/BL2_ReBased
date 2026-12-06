@@ -1776,10 +1776,29 @@ fn casts() {
         Value::string("1,2,3")
     );
     assert_eq!(r.vm.log, ["UNIMPLEMENTED primitive cast 0x4d"]);
-    // A hexadecimal float is not parsed here.
+    // Off (MSVCR100.DLL::_wtof, NATIVE_GAMEPLAY_BALANCE_SKILLS_AND_VM_GAPS.md §6.1): hex floats and inf/nan -> 0.0.
     let o = r.object("Core.Foo");
-    let n = not_yet(r.call("Core.Foo.StrToFloat", Some(o), vec![Value::string("0x1p3")]));
-    assert_eq!(n.missing, Missing::NotRead);
+    for s in ["0x1p3", "-0x1.8p3", "  0X10p0", "inf", "infinity", "nan"] {
+        assert_eq!(
+            r.call("Core.Foo.StrToFloat", Some(o), vec![Value::string(s)])
+                .unwrap()
+                .ret,
+            Value::Float(0.0),
+            "Off _wtof must return 0.0 for {s:?}"
+        );
+    }
+    // Reference keeps the C++ UCRT strtod path (hex float -> NotPorted per #991 §6.1, inf -> INFINITY).
+    let mut r_ref = start(ParityMode::Reference);
+    let o_ref = r_ref.object("Core.Foo");
+    let n = not_yet(r_ref.call("Core.Foo.StrToFloat", Some(o_ref), vec![Value::string("0x1p3")]));
+    assert_eq!(n.missing, Missing::NotPorted);
+    assert_eq!(
+        r_ref
+            .call("Core.Foo.StrToFloat", Some(o_ref), vec![Value::string("inf")])
+            .unwrap()
+            .ret,
+        Value::Float(f32::INFINITY)
+    );
 }
 
 #[test]
