@@ -9,9 +9,9 @@
 //! Zero `NotRead` stops remain in this module:
 //! - Empty script call stack (`vm.code.stack` empty): returns `'None'` (`NameId::NONE`) with zero heap or name-table
 //!   mutations.
-//! - Active script function frame (`UFunction`, including state-scoped functions and ordinary functions whose name
+//! - Active script function frame (including state-scoped functions and ordinary functions whose name
 //!   happens to be `<state code>`): returns the function path's leaf name (`ObjectPath::name`).
-//! - Active state-code frame (`UState`, flagged by `declare_state_code` with path `<state_path>.<state code>`):
+//! - Active state-code frame (flagged by `declare_state_code` with path `<state_path>.<state code>`):
 //!   strips `.<state code>` and returns `<state_path>`'s leaf name (after the last `.` or `:`); a malformed
 //!   state-code path lacking a non-empty parent state segment returns `VmError::Script` with zero mutations.
 //! - Undeclared frame `FuncId` on `vm.code.stack`: returns `VmError::Script` with zero mutations.

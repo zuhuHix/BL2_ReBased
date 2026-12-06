@@ -165,6 +165,13 @@ pub fn mind_ai_component(vm: &Vm, mind: ObjRef) -> Result<Option<ObjRef>, VmErro
             )));
         }
     }
+    if vm.parity == ParityMode::Off && vm.defs.is_skipped_or_inherited(&vm.space, mind, p) {
+        return Err(NotYet::not_read(
+            format!("GetAIComponent: {}.AIComponent was skipped when decoded", ow_attr::eval::class_path(&vm.space, mind)),
+            RECORD_GAPS,
+        )
+        .into());
+    }
     let component = match vm.space.read(mind, PropAddr::scalar(p))? {
         Value::Object(r) | Value::Interface(r) => *r,
         Value::None => None,
@@ -348,6 +355,13 @@ fn object_field_read_only(vm: &Vm, o: ObjRef, field: &str, unit: &str) -> Result
             )));
         }
     }
+    if vm.parity == ParityMode::Off && vm.defs.is_skipped_or_inherited(&vm.space, o, p) {
+        return Err(NotYet::not_read(
+            format!("{unit}: {}.{field} was skipped when decoded", vm.space.classes.layout(class).path()),
+            RECORD_GAPS,
+        )
+        .into());
+    }
     match vm.space.read(o, PropAddr::scalar(p))? {
         Value::Object(x) | Value::Interface(x) => Ok(*x),
         Value::None => Ok(None),
@@ -422,16 +436,16 @@ fn plan_movement_zero(vm: &Vm, me: ObjRef, unit: &str) -> Result<Option<(ObjRef,
     let Some(owner) = object_field_read_only(vm, me, "Owner", unit)? else {
         return Ok(None);
     };
+    let owner_class = vm.space.heap.get(owner)?.class;
+    if !class_derives_from(vm, owner_class, CONTROLLER) {
+        return Ok(None);
+    }
     if is_unloaded_obj(vm, owner)? {
         return Err(NotYet::not_ported(
             format!("{unit}: Owner is an unloaded definition handle (a load is a write)"),
             RECORD_GAPS,
         )
         .into());
-    }
-    let owner_class = vm.space.heap.get(owner)?.class;
-    if !class_derives_from(vm, owner_class, CONTROLLER) {
-        return Ok(None);
     }
     let Some(pawn) = object_field_read_only(vm, owner, "Pawn", unit)? else {
         return Ok(None);
@@ -538,6 +552,13 @@ fn hold_list_prop(
         return Err(NotYet::not_ported(
             format!("{unit}: the component is an unloaded definition handle (a load is a write)"),
             record,
+        )
+        .into());
+    }
+    if vm.parity == ParityMode::Off && vm.defs.is_skipped_or_inherited(&vm.space, me, p) {
+        return Err(NotYet::not_read(
+            format!("{unit}: {}.{field} was skipped when decoded", vm.space.classes.layout(class).path()),
+            RECORD_GAPS,
         )
         .into());
     }

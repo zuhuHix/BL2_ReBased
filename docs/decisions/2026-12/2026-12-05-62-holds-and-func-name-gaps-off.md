@@ -10,9 +10,12 @@ output. **Every behavioral rule remains UNVERIFIED in the running game.**
 
 ### Decision
 
-Close all 15 remaining `Missing::NotRead` stops across `crates/ow-vm/src/func_name.rs` (3) and
-`crates/ow-combat/src/holds.rs` (12) in `ParityMode::Off` while leaving `ParityMode::Reference` unchanged (zero
-bindings registered under `Reference`) and introducing zero native shadows:
+Close all 15 previously-tracked `Missing::NotRead` stops across `crates/ow-vm/src/func_name.rs` (3) and
+`crates/ow-combat/src/holds.rs` (12) in `ParityMode::Off`, while adding Off `DefStore::is_skipped_or_inherited`
+`NotRead` guards on semantic property reads (`AIComponent`, `Owner`, `Controller.Pawn`, hold list arrays, and
+`ActionSkill.MyWillowPawn`) and checking `Engine.Controller` ancestry before `Owner` residency in `HoldMovement`,
+leaving `ParityMode::Reference` unchanged (zero bindings registered under `Reference`) and introducing zero native
+shadows:
 
 1. **`Core.Object.GetFuncName()` (`crates/ow-vm/src/func_name.rs`, 3 of 3 closed):**
    - Empty script call stack (`vm.code.stack` empty): returns `'None'` (`NameId::NONE`) with zero heap or name-table

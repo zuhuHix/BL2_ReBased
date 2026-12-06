@@ -346,6 +346,13 @@ pub(crate) fn action_skill_pawn_field(vm: &Vm, skill: ObjRef) -> Result<Option<O
             crate::hit::access::class_name(vm, skill)
         )));
     }
+    if vm.parity == ParityMode::Off && vm.defs.is_skipped_or_inherited(&vm.space, skill, p) {
+        return Err(NotYet::not_read(
+            format!("{UNIT}: {}.MyWillowPawn was skipped when decoded", crate::hit::access::class_name(vm, skill)),
+            ACTION_SKILL_RECORD,
+        )
+        .into());
+    }
     match vm.space.read(skill, ow_object::ids::PropAddr::scalar(p))? {
         Value::Object(x) | Value::Interface(x) => Ok(*x),
         Value::None => Ok(None),

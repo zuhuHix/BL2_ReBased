@@ -1241,3 +1241,104 @@ fn action_skill_query_interface_and_non_pawn_hold_contexts() {
     drop(vm_ref);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn off_skipped_hold_properties_and_non_controller_owner_residency() {
+    use ow_package::testkit::Export;
+    use ow_package::testkit::reflect::Declarations;
+
+    // 1. HoldMovement with an unloaded non-Controller Owner checks Engine.Controller ancestry
+    // before residency and succeeds without NotPorted.
+    let mut e = Env::new(ParityMode::Off);
+    register(&mut e.vm).unwrap();
+    let comp = e.make(e.component, "Comp_UnloadedNonCtrl");
+    let unloaded_thing = e
+        .vm
+        .space
+        .alloc_stand_in(e.thing, "ColdThing", Origin::Default { class: e.thing })
+        .unwrap();
+    set(&mut e.vm, comp, "Owner", Value::Object(Some(unloaded_thing))).unwrap();
+    let tag = e.make(e.thing, "HoldTag");
+    e.hold("HoldMovement", comp, "Cutscene", Some(tag)).unwrap();
+    assert_eq!(e.pairs(comp, "MovementHolds"), vec![("Cutscene".into(), Some(tag))]);
+
+    // 2. Direct and inherited skipped-decode tags on MovementHolds refuse with typed NotRead in Off.
+    let dir = std::env::temp_dir().join(format!(
+        "ow-combat-holds-skipped-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let pkg = {
+        let mut d = Declarations::new(&["Object", "Name", "Struct", "Array", "Int"]);
+        let object = d.cls("Object", 0);
+        let hold_s = d.struct_("AIHoldData", None);
+        d.prop("Name", hold_s, "HoldName", 0);
+        d.prop("Object", hold_s, "Tag", object);
+        let ai_comp = d.cls("AIComponent", object);
+        d.prop("Object", ai_comp, "Owner", object);
+        d.array_of(ai_comp, "MovementHolds", "Struct", hold_s);
+
+        // CDO with a skipped-decode tag on MovementHolds (type mismatch IntProperty vs ArrayProperty).
+        let mut bad_cdo = 0i32.to_le_bytes().to_vec();
+        bad_cdo.extend_from_slice(&d.p.tag("MovementHolds", "IntProperty", &1i32.to_le_bytes()));
+        bad_cdo.extend_from_slice(&d.none);
+        let bad_cdo_id = d.p.add_export(ai_comp, "Default__AIComponent", bad_cdo);
+
+        // Child instance inheriting from bad_cdo without overriding MovementHolds.
+        let mut child_body = 0i32.to_le_bytes().to_vec();
+        child_body.extend_from_slice(&d.none);
+        let mut child_exp = Export::new(ai_comp, "Comp_Inherited", child_body);
+        child_exp.archetype = bad_cdo_id;
+        d.p.add_export_with(child_exp);
+
+        // Child instance inheriting from bad_cdo with a clean whole-slot override on MovementHolds.
+        let mut clean_body = 0i32.to_le_bytes().to_vec();
+        clean_body.extend_from_slice(&d.p.tag("MovementHolds", "ArrayProperty", &0u32.to_le_bytes()));
+        clean_body.extend_from_slice(&d.none);
+        let mut clean_exp = Export::new(ai_comp, "Comp_CleanOverride", clean_body);
+        clean_exp.archetype = bad_cdo_id;
+        d.p.add_export_with(clean_exp);
+
+        d.p.build()
+    };
+    let defs = DefStore::from_synthetic(
+        &dir,
+        &[("GearboxFramework.upk", pkg.as_slice())],
+        IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+    )
+    .unwrap();
+    let mut vm = Vm::new(
+        ObjectSpace::new(),
+        defs,
+        Rc::new(AttributeSystem::new_empty()),
+        ParityMode::Off,
+    );
+    register(&mut vm).unwrap();
+
+    let comp_cdo = vm
+        .defs
+        .find(&mut vm.space, &ObjectPath::parse("GearboxFramework.Default__AIComponent").unwrap())
+        .unwrap()
+        .unwrap();
+    let comp_inh = vm
+        .defs
+        .find(&mut vm.space, &ObjectPath::parse("GearboxFramework.Comp_Inherited").unwrap())
+        .unwrap()
+        .unwrap();
+    let comp_clean = vm
+        .defs
+        .find(&mut vm.space, &ObjectPath::parse("GearboxFramework.Comp_CleanOverride").unwrap())
+        .unwrap()
+        .unwrap();
+    let err_cdo = typed_hold_query_off(&vm, Some(comp_cdo), "MovementHolds").unwrap_err();
+    assert!(matches!(&err_cdo, VmError::NotYet(n) if n.missing == Missing::NotRead), "{err_cdo:?}");
+    let err_inh = typed_hold_query_off(&vm, Some(comp_inh), "MovementHolds").unwrap_err();
+    assert!(matches!(&err_inh, VmError::NotYet(n) if n.missing == Missing::NotRead), "{err_inh:?}");
+    // A clean whole-slot override on the child export clears the inherited skip and returns Ok(false).
+    assert!(!typed_hold_query_off(&vm, Some(comp_clean), "MovementHolds").unwrap());
+
+    drop(vm);
+    let _ = std::fs::remove_dir_all(&dir);
+}
