@@ -223,6 +223,24 @@ future Off implementations of all 19 remaining unread/partial/unported Link 14 n
 awaiting implementation) and approved Hub rulings L14-R1..L14-R3 (Option A) (including `Actor.SetLocation` in
 `ResurrectAtLocation`). No code changed, so no measured number moved. UNVERIFIED in game. Decision `2026-12-05-11`.
 
+**ANALYST-AI-HOLDS-AND-SCRIPTED-MOVEMENT (2026-12-04, pc-hummer, docs only, on
+docs/native-ai-holds-and-scripted-movement from main 0c70b77e, merged with main 36afe723):** AI-assisted (Antigravity /
+Gemini 4 Neon). NATIVE_AI_HOLDS_AND_SCRIPTED_MOVEMENT.md supplies clean-room evidence and contracts for the remaining
+`NotRead` gaps in `ow-ai` (`actions.rs`, `movement.rs`) and `ow-combat` (`pools.rs`): (1)
+`WillowAIComponent.Hold`/`Release`/`OnHold` (hard-attach `GetParent()` recursive check, pure-script `SetLookAtTarget`),
+`AIComponent`/`WillowAIComponent` `InitAI` per-AI `AIDef` and action cloning, `GearboxMind`/`WillowMind` `InitSequence`,
+`StopState` atomic clear and `GotoState('Auto')`, periodic-update lock (both `bInitialized` and `bInAtomicSection`),
+`ActionSequence.IsActionReadyToFinish` across all 13 native subclasses (`StateFrame.Code == None`), and
+`AIComponent.ActivateEvent`; (2) `WaitForPawnToTurn` (`WillowPawn.GetAimDirection`), tree-action vs rule-engine state
+step (`Update()` then raw-delta step, no `ParentSequence` notice) and rule-engine `ParentSequence` cleanup
+(`Rule.MyActionSequence`), `WillowMind.IsInScriptedMovement` (`FollowActor` `Pawn` `bDeleteMe` or `bIsDead` clear),
+`GetPopOpDen`, `ShouldLookAtPlayer`, and `CheckForPerch` (`PerchAnimData.Key` == `BodyClass.BodyTag`); and (3)
+`ApplyCharacterClassStartingValues` (`bReinitializeExistingPool = false` on all six `CreatePool` calls,
+duplicate/non-authority invalid reference), `DropCombatPerch` D2 (`WillowAICranePawn`, `DeployableTurretActor` inherit
+unchanged) and D3 body (`WillowProjectile.ExpLevel`), plus `IsStaggered` S2 (`WillowPlayerPawn` false; crane/turret
+inherit `WillowAIPawn`), and records approved Hub rulings R1-R2 (extending `2026-12-04-05`, Off only). No code changed,
+so no measured number moved. UNVERIFIED in game. Decision 2026-12-04-35.
+
 **ANALYST-L3-DEATH-TAIL-NATIVES (2026-12-04, pc-hummer, docs only, on docs/native-l3-death-tail-natives from main
 8bda5b94, rebased onto ef0b55b3):** AI-assisted (Antigravity / Gemini 4 Neon). NATIVE_L3_DEATH_TAIL.md supplies evidence
 for future implementation of all five remaining unread L3/L5 death-chain natives: (1) `WillowPawn.IsCharmed()`

@@ -117,7 +117,13 @@ fn need(
 }
 
 fn read(cx: &mut EvalCx<'_>, context: ObjRef, prop: PropId) -> Result<f32, AttrError> {
-    let space = cx.world.parts().space;
+    let crate::api::WorldParts { space, defs, .. } = cx.world.parts();
+    let name = space
+        .classes
+        .decl(prop)
+        .map(|d| space.names.text(d.name).into_owned())
+        .unwrap_or_else(|| format!("{prop:?}"));
+    crate::eval::check_not_skipped(space, defs.as_deref(), context, prop, &name)?;
     number(
         "an attribute property",
         space.read(context, PropAddr::scalar(prop))?,

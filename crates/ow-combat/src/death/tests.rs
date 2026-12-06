@@ -730,3 +730,104 @@ fn sol_r1_finding8_compound_short_circuit_skips_expr2_and_sees_expr1_mutation() 
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Shared `NotifyPawnDiedRoute` composes `ow-combat::death::register` and `route_notify_pawn_died` with zero native
+/// shadows, routes Off calls to the mission handler, rejects duplicate mission handlers strictly, and leaves
+/// `ParityMode::Reference` on the combat placeholder.
+#[test]
+fn route_notify_pawn_died_composes_without_shadows_and_preserves_reference() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    // 1. Combat registered first (via `fresh`), then mission routes in Off mode -> zero shadows, calls mission handler.
+    let (mut run, _dir) = fresh(ParityMode::Off);
+    let vm = &mut run.world().vm;
+    vm.audit_native_shadows();
+    let hits = Rc::new(Cell::new(0u32));
+    let h = hits.clone();
+    route_notify_pawn_died(
+        vm,
+        Rc::new(move |_| {
+            h.set(h.get() + 1);
+            Ok(Value::None)
+        }),
+    )
+    .unwrap();
+    assert!(vm.native_shadows().is_empty(), "zero shadows when routing after death::register");
+    // Duplicate mission registration refuses strictly with Registration.
+    assert!(matches!(
+        route_notify_pawn_died(vm, Rc::new(|_| Ok(Value::None))),
+        Err(VmError::Registration { .. })
+    ));
+    let f = vm.find_function(NOTIFY_PAWN_DIED_PATH).unwrap();
+    let tracker_cls = vm.find_class("WillowGame.MissionTracker").unwrap();
+    let tracker = vm
+        .space
+        .alloc(tracker_cls, "T", None, ow_object::heap::Origin::Runtime)
+        .unwrap();
+    vm.call(f, Some(tracker), vec![Value::Object(None)]).unwrap();
+    assert_eq!(hits.get(), 1, "Off dispatches to routed mission handler");
+
+    // 2. Reference mode ignores `route_notify_pawn_died` and stays on the combat placeholder.
+    let (mut ref_run, _ref_dir) = fresh(ParityMode::Reference);
+    let ref_vm = &mut ref_run.world().vm;
+    let ref_hits = Rc::new(Cell::new(0u32));
+    let rh = ref_hits.clone();
+    route_notify_pawn_died(
+        ref_vm,
+        Rc::new(move |_| {
+            rh.set(rh.get() + 1);
+            Ok(Value::None)
+        }),
+    )
+    .unwrap();
+    let rf = ref_vm.find_function(NOTIFY_PAWN_DIED_PATH).unwrap();
+    let rcls = ref_vm.find_class("WillowGame.MissionTracker").unwrap();
+    let rtrk = ref_vm
+        .space
+        .alloc(rcls, "RT", None, ow_object::heap::Origin::Runtime)
+        .unwrap();
+    ref_vm.call(rf, Some(rtrk), vec![Value::Object(None)]).unwrap();
+    assert_eq!(ref_hits.get(), 0, "Reference stays on the combat placeholder");
+}
+
+/// Sol r2 Finding 6: if `vm.register_native_for` fails because another native already owns
+/// `WillowGame.MissionTracker.NotifyPawnDied`, `route_notify_pawn_died` must NOT retain `mission_handler` so a retry
+/// does not falsely report a duplicate mission handler.
+#[test]
+fn route_notify_pawn_died_does_not_retain_handler_on_registration_failure() {
+    use std::rc::Rc;
+
+    let space = ow_object::heap::ObjectSpace::new();
+    let store = ow_defs::store::DefStore::new_empty();
+    let mut vm = ow_vm::api::Vm::new(
+        space,
+        store,
+        Rc::new(ow_attr::AttributeSystem::new_empty()),
+        ParityMode::Off,
+    );
+    let obj_cls = vm.space.classes.define("Core.Object", None, vec![]).unwrap();
+    let trk_cls = vm
+        .space
+        .classes
+        .define("WillowGame.MissionTracker", Some(obj_cls), vec![])
+        .unwrap();
+    let path = ow_core::ObjectPath::parse(NOTIFY_PAWN_DIED_PATH).unwrap();
+    let decl = ow_vm::api::FunctionDecl::native(path, "MissionTracker.NotifyPawnDied()")
+        .with_owner(trk_cls);
+    let fid = vm.declare_function(decl).unwrap();
+    // Pre-bind an unrelated native directly on the VM so `route_notify_pawn_died`'s `register_native_for` fails.
+    vm.register_native_for(fid, Rc::new(|_| Ok(Value::None))).unwrap();
+
+    for attempt in 1..=2 {
+        match route_notify_pawn_died(&mut vm, Rc::new(|_| Ok(Value::None))) {
+            Err(VmError::Registration { reason, .. }) => {
+                assert!(
+                    !reason.contains("duplicate mission"),
+                    "attempt {attempt}: handler must not be retained after failed registration (got: {reason})"
+                );
+            }
+            other => panic!("attempt {attempt}: expected existing-owner Registration error, got {other:?}"),
+        }
+    }
+}
