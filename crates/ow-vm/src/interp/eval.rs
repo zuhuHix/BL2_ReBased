@@ -30,7 +30,7 @@ use std::rc::Rc;
 
 use ow_core::{NotYet, ParityMode};
 use ow_object::heap::{HeapError, Step};
-use ow_object::ids::{ClassId, FuncId, ObjRef, PropAddr};
+use ow_object::ids::{ClassId, FuncId, ObjRef, PropAddr, PropId};
 use ow_object::layout::PropKind;
 use ow_object::value::{Value, same_value};
 use ow_script::decode::{Code, Expr};
@@ -1273,9 +1273,10 @@ fn new_object(vm: &mut Vm, f: &mut Frame, e: &Expr, ctx: Ctx) -> Result<Value, V
     if let Value::Object(Some(template)) | Value::Interface(Some(template)) = template {
         let default = template_preflight(vm, class, template)?;
         let flags = flags.ok_or_else(|| NotYet::not_read(NEW_INSTANCING, RECORD_NEW))?;
-        let slots = would_be_slots(vm, class, template, default)?;
+        let (slots, overwritten) = would_be_slots(vm, class, template, default)?;
         flags_preflight(vm, class, flags, &slots)?;
-        return copy_template(vm, class, template, slots, outer).map(|o| Value::Object(Some(o)));
+        return copy_template(vm, class, template, default, slots, overwritten, outer)
+            .map(|o| Value::Object(Some(o)));
     }
     if let Some(flags) = flags.filter(|f| f & (CLASS_HAS_COMPONENTS | CLASS_PER_OBJECT_CONFIG) != 0) {
         let default = built_default(vm, class).ok_or_else(|| NotYet::not_read(NEW_DEFAULT_NOT_BUILT, RECORD_NEW))?;
@@ -1438,8 +1439,12 @@ fn classify_component_field(vm: &Vm, declared: ClassId) -> Result<(), NotYet> {
 ///    slot := the template.
 ///
 /// [`PropertyDecl::TRANSIENT`]: ow_object::layout::PropertyDecl::TRANSIENT
-fn would_be_slots(vm: &Vm, class: ClassId, template: ObjRef, default: ObjRef) -> Result<Vec<Value>, VmError> {
-
+fn would_be_slots(
+    vm: &Vm,
+    class: ClassId,
+    template: ObjRef,
+    default: ObjRef,
+) -> Result<(Vec<Value>, Option<PropId>), VmError> {
     let mut slots = vm.space.heap.get(template)?.slots.clone();
     let defaults = &vm.space.heap.get(default)?.slots;
     for (p, d) in vm.space.classes.props(class).map_err(HeapError::Layout)? {
@@ -1455,10 +1460,14 @@ fn would_be_slots(vm: &Vm, class: ClassId, template: ObjRef, default: ObjRef) ->
     let archetype_slot = vm.space.prop(class, "ObjectArchetype").filter(|&p| {
         vm.space.classes.decl(p).is_some_and(|d| matches!(d.kind, PropKind::Object { .. }))
     });
-    if let Some(slot) = archetype_slot.and_then(|p| slots.get_mut(p.slot as usize)) {
+    let mut overwritten = None;
+    if let Some(p) = archetype_slot
+        && let Some(slot) = slots.get_mut(p.slot as usize)
+    {
         *slot = Value::Object(Some(template));
+        overwritten = Some(p);
     }
-    Ok(slots)
+    Ok((slots, overwritten))
 }
 
 /// Option B's copy (NATIVE_TOUCH_COMPONENT_TEMPLATE.md section 3.2, decision 2026-11-26-14), after
@@ -1471,7 +1480,9 @@ fn copy_template(
     vm: &mut Vm,
     class: ClassId,
     template: ObjRef,
+    default: ObjRef,
     slots: Vec<Value>,
+    overwritten: Option<PropId>,
     outer: Value,
 ) -> Result<ObjRef, VmError> {
     let object = vm.instantiate(class, "")?;
@@ -1483,6 +1494,14 @@ fn copy_template(
             o.outer = Some(outer);
         }
         vm.space.heap.note_write();
+        vm.defs.inherit_skipped_taints_from_template(
+            &vm.space,
+            object,
+            class,
+            template,
+            default,
+            overwritten,
+        );
         Ok(())
     })();
     match finish {

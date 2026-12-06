@@ -2814,14 +2814,14 @@ fn off_spawn_from_pool_refuses_quantity_above_10000_before_loop() {
 }
 
 #[test]
-fn off_spawn_from_pool_uvhm_incomplete_packs_not_read_and_level_above_63() {
+fn off_spawn_from_pool_uvhm_partial_packs_cap_without_op_and_level_above_63() {
     use ow_balance::types::{
         AwesomeLevel, BalanceSnapshot, ExpLevel, GameStage, LevelCapUpgrades, OpLevel, PlayerCount,
     };
     use ow_vm::api::NativeCall;
 
-    // MED 8: UVHM with incomplete level-cap packs preserves `BalanceError::NotYet` as typed `VmError::NotYet(NotRead)`
-    // (never flattened into `VmError::Script`).
+    // NATIVE_GAMEPLAY_BALANCE_SKILLS_AND_VM_GAPS.md §2.1: UVHM with partial level-cap packs (`LevelCapUpgrades::NONE`)
+    // caps at `max_exp_level(NONE) == 50` with ZERO Overpower bonus (even at OP5), succeeding without `NotRead`.
     let mut fx = OffPoolFixture::new(ParityMode::Off);
     let (bal_uvhm, _) = fx.make_balance("Bal_Uvhm", fx.weapon_cls, false, 1, 90);
     let pool = fx.make_pool(
@@ -2837,7 +2837,7 @@ fn off_spawn_from_pool_uvhm_incomplete_packs_not_read_and_level_above_63() {
         let bs = fx.vm.service::<BalanceState>().unwrap();
         bs.borrow_mut().snapshot = BalanceSnapshot::new(
             Playthrough::UVHM,
-            OpLevel::new(0).unwrap(),
+            OpLevel::new(5).unwrap(),
             PlayerCount::SINGLE,
             ExpLevel::new(72),
             GameStage(72),
@@ -2846,7 +2846,17 @@ fn off_spawn_from_pool_uvhm_incomplete_packs_not_read_and_level_above_63() {
         )
         .unwrap();
     }
-    let err = fx
+    let spawned_stages: Rc<RefCell<Vec<i32>>> = Rc::new(RefCell::new(Vec::new()));
+    let stages_ref = Rc::clone(&spawned_stages);
+    *fx.init_inv_hook.borrow_mut() = Some(Rc::new(move |c: &mut NativeCall<'_>| {
+        let stage = match crate::hit::access::get(c.vm, c.this.unwrap(), "GameStage")? {
+            Some(Value::Int(n)) => n,
+            other => panic!("expected Int GameStage, got {other:?}"),
+        };
+        stages_ref.borrow_mut().push(stage);
+        Ok(Value::None)
+    }));
+    let res = fx
         .vm
         .call(
             fx.from_pool_fn,
@@ -2859,10 +2869,13 @@ fn off_spawn_from_pool_uvhm_incomplete_packs_not_read_and_level_above_63() {
                 Value::array(vec![]),
             ],
         )
-        .unwrap_err();
-    assert!(
-        matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead),
-        "UVHM incomplete packs must stay typed NotRead, got {err:?}"
+        .unwrap();
+    *fx.init_inv_hook.borrow_mut() = None;
+    assert_eq!(res.ret, Value::Bool(true));
+    assert_eq!(
+        *spawned_stages.borrow(),
+        vec![50],
+        "UVHM with LevelCapUpgrades::NONE and OP5 must cap spawned stage at 50 with zero OP bonus"
     );
 
     // LOW 9: UVHM with all packs at stage 72 -> actual item level is NOT clamped to 63, and if `InitializeInventory`

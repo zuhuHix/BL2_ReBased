@@ -292,8 +292,8 @@ fn an_unloaded_definition_is_refused_and_not_loaded() {
     assert_eq!(x.slots(w), before_slots, "the item unchanged");
 }
 
-/// The base pass visits its holders in order: the definition's base-grade refusal comes first, and a later regular
-/// part that is not loaded is neither reached nor loaded.
+/// The base pass visits its holders in order: the definition's base-grade attribute error comes first, and a later
+/// regular part that is not loaded is neither reached nor loaded.
 #[test]
 fn a_base_pass_refusal_comes_before_a_later_unloaded_part() {
     let mut x = fx();
@@ -302,7 +302,7 @@ fn a_base_pass_refusal_comes_before_a_later_unloaded_part() {
     let (def, part) = (x.def, x.part);
     let w = x.weapon(def, &[("BodyPartDefinition", part)]);
     let e = initialize(&mut x.vm, w, false, false).unwrap_err();
-    assert!(not_yet(&e).what.starts_with("IAS-BASE-GRADE-CONTEXT: "), "{e:?}");
+    assert!(e.to_string().contains("ContextResolverChain"), "{e:?}");
     assert!(x.handle_state(part).0, "the part was not loaded");
 }
 

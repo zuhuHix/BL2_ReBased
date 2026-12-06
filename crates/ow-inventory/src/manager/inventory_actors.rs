@@ -54,14 +54,25 @@ const WHAT: &str = "InventoryActors";
 const FALLBACK: &str = "Engine.Inventory";
 const MANAGER: &str = "Engine.InventoryManager";
 
-/// The object `o` holds in `name`, which its class must declare as an object reference.
+/// The object `o` holds in `name`, which its class must declare as a scalar object reference.
 fn object_link(vm: &Vm, o: ObjRef, name: &str) -> Result<Option<ObjRef>, VmError> {
     let space = &vm.space;
     let class = space.heap.get(o)?.class;
     let path = || ow_attr::eval::class_path(space, o);
     let p = space.prop(class, name).ok_or_else(|| bad(WHAT, format!("{} declares no {name}", path())))?;
-    if !matches!(space.classes.decl(p).map(|d| &d.kind), Some(PropKind::Object { .. })) {
-        return Err(bad(WHAT, format!("{} declares {name} as something other than an object reference", path())));
+    let decl = space.classes.decl(p).ok_or_else(|| bad(WHAT, format!("{name} has no declaration")))?;
+    if !matches!(decl.kind, PropKind::Object { .. }) || decl.array_dim != 1 {
+        return Err(bad(
+            WHAT,
+            format!("{} declares {name} as something other than a scalar object reference (array_dim {})", path(), decl.array_dim),
+        ));
+    }
+    if vm.parity == ow_core::ParityMode::Off && vm.defs.is_skipped_or_inherited(space, o, p) {
+        return Err(NotYet::not_read(
+            format!("{WHAT}: {}.{name} was skipped when decoded", path()),
+            RECORD,
+        )
+        .into());
     }
     match space.read(o, PropAddr::scalar(p))? {
         Value::Object(x) => Ok(*x),
@@ -69,14 +80,25 @@ fn object_link(vm: &Vm, o: ObjRef, name: &str) -> Result<Option<ObjRef>, VmError
     }
 }
 
-/// `entry`'s `bReadied`, which its class must declare as a bool.
+/// `entry`'s `bReadied`, which its class must declare as a scalar bool.
 fn readied(vm: &Vm, entry: ObjRef) -> Result<bool, VmError> {
     let space = &vm.space;
     let class = space.heap.get(entry)?.class;
     let path = || ow_attr::eval::class_path(space, entry);
     let p = space.prop(class, "bReadied").ok_or_else(|| bad(WHAT, format!("{} declares no bReadied", path())))?;
-    if !matches!(space.classes.decl(p).map(|d| &d.kind), Some(PropKind::Bool)) {
-        return Err(bad(WHAT, format!("{} declares bReadied as something other than a bool", path())));
+    let decl = space.classes.decl(p).ok_or_else(|| bad(WHAT, format!("bReadied has no declaration")))?;
+    if !matches!(decl.kind, PropKind::Bool) || decl.array_dim != 1 {
+        return Err(bad(
+            WHAT,
+            format!("{} declares bReadied as something other than a scalar bool (array_dim {})", path(), decl.array_dim),
+        ));
+    }
+    if vm.parity == ow_core::ParityMode::Off && vm.defs.is_skipped_or_inherited(space, entry, p) {
+        return Err(NotYet::not_read(
+            format!("{WHAT}: {}.bReadied was skipped when decoded", path()),
+            RECORD,
+        )
+        .into());
     }
     match space.read(entry, PropAddr::scalar(p))? {
         Value::Bool(b) => Ok(*b),
@@ -88,11 +110,70 @@ fn readied(vm: &Vm, entry: ObjRef) -> Result<bool, VmError> {
 /// stand-in test is `ow-attr`'s `slotless_refusal` one (review of #736): an `Origin::Resource` object with no slots.
 fn loaded(vm: &Vm, entry: ObjRef) -> Result<(), VmError> {
     let o = vm.space.heap.get(entry)?;
-    let slotless = matches!(o.origin, ow_object::heap::Origin::Resource { .. }) && o.slots.is_empty();
-    if vm.defs.is_unloaded(&vm.space, entry) || slotless {
+    let slotless = vm
+        .space
+        .classes
+        .get_layout(o.class)
+        .is_none_or(|l| !l.is_defined() || (l.slot_count() > 0 && o.slots.is_empty()));
+    if vm.defs.is_unloaded(&vm.space, entry) || vm.defs.is_failed(&vm.space, entry) || slotless {
         return Err(NotYet::not_read(NOT_LOADED, RECORD).into());
     }
     Ok(())
+}
+
+/// Incremental state for `Engine.InventoryManager.InventoryActors` (`NATIVE_INVENTORY_EQUIP_AND_ANIM_TREE.md`
+/// section 2.3): dereferences one entry per step, advancing `cursor` to `entry.Inventory` before yielding `entry` so
+/// a body that breaks early never dereferences later unloaded entries, while a body that continues hits
+/// `after_partial_writes` on any later refusal.
+struct InventoryActorsStepper {
+    cursor: Option<ObjRef>,
+    base: ClassId,
+    only_readied: bool,
+    examined: usize,
+}
+
+impl InventoryActorsStepper {
+    fn new(
+        vm: &Vm,
+        manager: ObjRef,
+        base: Option<ClassId>,
+        only_readied: bool,
+    ) -> Result<Self, VmError> {
+        let base = match base {
+            Some(b) => b,
+            None => vm
+                .space
+                .classes
+                .by_path(FALLBACK)
+                .filter(|&c| vm.space.classes.get_layout(c).is_some_and(|l| l.is_defined()))
+                .ok_or_else(|| VmError::from(NotYet::not_read(NO_FALLBACK, RECORD)))?,
+        };
+        let class = vm.space.heap.get(manager)?.class;
+        let is_manager = vm.space.classes.by_path(MANAGER).is_some_and(|m| vm.space.classes.is_child_of(class, m));
+        if !is_manager {
+            return Err(bad(WHAT, format!("{} is not an {MANAGER}", ow_attr::eval::class_path(&vm.space, manager))));
+        }
+        let cursor = object_link(vm, manager, "InventoryChain")?;
+        Ok(Self { cursor, base, only_readied, examined: 0 })
+    }
+
+    fn step(&mut self, vm: &Vm) -> Result<Option<ObjRef>, VmError> {
+        while let Some(entry) = self.cursor {
+            if self.examined == EXAMINE_CAP {
+                self.cursor = None;
+                return Ok(None);
+            }
+            self.examined += 1;
+            loaded(vm, entry)?;
+            let class = vm.space.heap.get(entry)?.class;
+            let given = vm.space.classes.is_child_of(class, self.base) && (!self.only_readied || readied(vm, entry)?);
+            self.cursor = object_link(vm, entry, "Inventory")?;
+            if given {
+                return Ok(Some(entry));
+            }
+        }
+        Ok(None)
+    }
 }
 
 /// The entries `InventoryActors` gives on `manager` for `base` (None: `Engine.Inventory`) and `only_readied`
@@ -103,35 +184,15 @@ pub fn inventory_actors(
     base: Option<ClassId>,
     only_readied: bool,
 ) -> Result<Vec<ObjRef>, VmError> {
-    let base = match base {
-        Some(b) => b,
-        None => vm.space.classes.by_path(FALLBACK).ok_or_else(|| VmError::from(NotYet::not_read(NO_FALLBACK, RECORD)))?,
-    };
-    let class = vm.space.heap.get(manager)?.class;
-    let is_manager = vm.space.classes.by_path(MANAGER).is_some_and(|m| vm.space.classes.is_child_of(class, m));
-    if !is_manager {
-        return Err(bad(WHAT, format!("{} is not an {MANAGER}", ow_attr::eval::class_path(&vm.space, manager))));
-    }
-    let mut cursor = object_link(vm, manager, "InventoryChain")?;
+    let mut stepper = InventoryActorsStepper::new(vm, manager, base, only_readied)?;
     let mut out = Vec::new();
-    let mut examined = 0usize;
-    while let Some(entry) = cursor {
-        if examined == EXAMINE_CAP {
-            break;
-        }
-        examined += 1;
-        loaded(vm, entry)?;
-        let class = vm.space.heap.get(entry)?.class;
-        let given = vm.space.classes.is_child_of(class, base) && (!only_readied || readied(vm, entry)?);
-        if given {
-            out.push(entry);
-        }
-        cursor = object_link(vm, entry, "Inventory")?;
+    while let Some(entry) = stepper.step(vm)? {
+        out.push(entry);
     }
     Ok(out)
 }
 
-/// The iterator body (the out argument is parameter 1).
+/// The iterator body (the out argument is parameter 1), stepped lazily one entry at a time.
 fn iterator() -> IteratorFn {
     Rc::new(|call: &mut NativeCall<'_>| {
         let m = call.this.ok_or_else(|| bad(WHAT, "called without an inventory manager"))?;
@@ -148,8 +209,12 @@ fn iterator() -> IteratorFn {
         } else {
             false
         };
-        let items = inventory_actors(call.vm, m, base, only_readied)?;
-        Ok(IteratorResult::new(1, items.into_iter().map(|o| Value::Object(Some(o))).collect()))
+        let stepper = std::cell::RefCell::new(InventoryActorsStepper::new(call.vm, m, base, only_readied)?);
+        let step: ow_vm::api::IteratorStep = Rc::new(move |vm: &Vm| {
+            let mut s = stepper.try_borrow_mut().map_err(|_| VmError::ServiceBorrowed("InventoryActors"))?;
+            Ok(s.step(vm)?.map(|o| Value::Object(Some(o))))
+        });
+        Ok(IteratorResult::lazy_including_pending_kill(1, step))
     })
 }
 

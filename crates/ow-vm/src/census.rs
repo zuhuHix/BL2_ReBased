@@ -465,6 +465,9 @@ fn instantiate_named(vm: &mut Vm, class: ClassId, name: &str) -> Result<ObjRef, 
     let object = vm.instantiate(class, name)?;
     let slots = vm.space.heap.get(defaults)?.slots.clone();
     vm.space.heap.get_mut(object)?.slots = slots;
+    if vm.parity != ow_core::ParityMode::Reference {
+        vm.defs.inherit_skipped_taints(&vm.space, object, defaults);
+    }
     Ok(object)
 }
 
