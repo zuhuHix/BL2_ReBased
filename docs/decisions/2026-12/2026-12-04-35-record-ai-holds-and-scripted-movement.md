@@ -72,4 +72,4 @@ code, no dependency, and no bounds check changed.
 - **Pre-review hygiene (#857):** rebased onto `origin/main` (`ef0b55b3e3`) and aligned cooked UPK property names
   against `GearboxFramework.upk` and `WillowGame.upk` (`Rule.MyActionSequence`, `WillowAIDenComponent.ParentDenAI`,
   `PerchDefinition.PerchAnimData.Key`, and `WillowProjectile.ExpLevel` — `WillowProjectile` has no `GameStage`
-  UProperty). Every rule remains explicitly `UNVERIFIED` in game.
+  property). Every rule remains explicitly `UNVERIFIED` in game.

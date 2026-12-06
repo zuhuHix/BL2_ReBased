@@ -14,7 +14,7 @@ implements these rules in Rust from this note alone (clean room).
   fit for `WillowMind`, as in `NATIVE_AI_MOVEMENT.md`).
 
 No bl-sdk session was granted and no live game run was performed. Raw analysis output stays under ignored
-`local/analysis/ai_holds/`. Every rule below is written in our own words with no decompiler output, reconstructed
+`local/analysis/ai_holds/`. Every rule below is written in our own words with no raw listings, reconstructed
 code, addresses, layout details, or listing structure. **Every rule here is UNVERIFIED in the running game.** Any field
 identified through a shifted class layout or map-property size fit is marked **UNVERIFIED (fitted)**.
 
@@ -232,37 +232,37 @@ returns **false**.
 
 ### 2.3 Action-sequence state step: tree actions vs rule-engine sequences and `ParentSequence`
 
-The executable has **two distinct state-step entry points** on `ActionSequence`:
+The executable exposes **two distinct state-step contracts** on `ActionSequence`:
 
-1. **Tree-action state step** (called directly by `AIComponent.Tick` through `UpdateState(DeltaTime)`):
-   - **Order against `Update` (closes `NATIVE_AI_MOVEMENT.md` open question 1):**
-     1. Raises script event `Update()` on `CurrentState.Action` (no arguments).
-     2. Re-checks `CurrentState` and `CurrentState.Action` (in case `Update()` called `Finish` or stopped the action).
-     3. Calls the tree-action state step on `CurrentState.Action` with the tick's raw **`DeltaTime`** (no
-        load-balancing and no `StoredDeltaTime`).
-   - **Body:** runs only when `bInitialized` is set, `bDoWorkFinished` is clear, `StateFrame` is non-None, and
-     `StateFrame.Code` is non-None. Polls any pending latent action with `DeltaTime`; if no latent action remains,
-     executes state bytecode while `bInitialized` is true, `bDoWorkFinished` is false, `Code` is non-`None`, and
-     `LatentAction == 0`, stopping after the 5th state change in one step (4 changes allowed).
-   - **No `ParentSequence` notification:** this entry point **never** notifies `ParentSequence` when `Code` reaches
-     null, and `InitAI` never sets `ParentSequence` on tree actions.
-
-2. **Rule-engine state step** (called by `RuleEngine` with load-balanced `StoredDeltaTime`, where `ExecuteSequence` /
-   `RunSubSequence` live):
-   - Polls any pending latent action with `DeltaTime`, executes bytecode while `bInitialized` stays set (with a
-     1,000,000-statement guard and 5th-state-change break).
-   - **When `StateFrame.Code` reaches null and `ParentSequence` is set:** calls `ParentSequence`'s child-finished
-     routine (`bAbortParent = false`), which:
-     1. if `parent.ChildSequence` is set: clears `child.ParentSequence = None`, runs the child's stop cleanup
-        (clears `child.ChildSequence = None`, applies `FlagValuesToSetOnEnd` through `MyRuleEngine`, raises script
-        event `StopSequence()`, calls `EndLatentAction()`, and repeats up any remaining `ParentSequence` link),
-        returns the child to `TheAIFactory`, and clears `parent.ChildSequence = None`;
-     2. restores `parent.AttachedRule`'s current sequence pointer (`GearboxFramework.Rule.MyActionSequence`) to
-        `parent`;
-     3. calls `parent.EndLatentAction()` (clearing `LatentAction = 0` and `LatentFloat = 0`, which ends the parent's
-        `ExecuteSequence` poll 1001 wait).
-   - Note on `WillowActionSequencePawn.EndLatentAction`: its table entry is a direct jump thunk to `ActionSequence`'s
-     exact `EndLatentAction` body (clears `LatentAction = 0` and `LatentFloat = 0`; confirms `NATIVE_AI_MOVEMENT.md`).
+- **Inputs:** active `ActionSequence` (`bInitialized`, `bDoWorkFinished`, `StateFrame`, `LatentAction`, `LatentFloat`,
+  `ParentSequence`, `ChildSequence`, `AttachedRule`, `FlagValuesToSetOnEnd`, `MyRuleEngine`, `TheAIFactory`) and
+  `DeltaTime` (raw tick `DeltaTime` for tree actions; load-balanced `StoredDeltaTime` for rule-engine sequences).
+- **Observable results:**
+  - **Tree-action state step (`AIComponent.Tick` -> `UpdateState(DeltaTime)`):**
+    - Raises no-argument script event `Update()` on `CurrentState.Action`, then re-checks `CurrentState` and
+      `CurrentState.Action` (in case `Update()` stopped or finished the action).
+    - When `CurrentState` and `CurrentState.Action` remain set and `bInitialized` is true, `bDoWorkFinished` is false,
+      `StateFrame` is non-`None`, and `StateFrame.Code` is non-`None`, polls any pending latent action with raw
+      `DeltaTime`, then steps state bytecode while `bInitialized` stays true, `bDoWorkFinished` stays false, `Code` is
+      non-`None`, and `LatentAction == 0` (stopping after the 5th state change in one step; 4 changes allowed).
+    - Never notifies `ParentSequence` when `Code` reaches null (and `InitAI` never sets `ParentSequence` on tree
+      actions).
+  - **Rule-engine state step (`RuleEngine`, where `ExecuteSequence` / `RunSubSequence` live):**
+    - Polls any pending latent action with `StoredDeltaTime`, then steps bytecode while `bInitialized` stays true
+      (1,000,000-statement runaway guard and 5th-state-change stop).
+    - When `StateFrame.Code` reaches null and `ParentSequence` is set, runs `ParentSequence`'s child-finished cleanup
+      (`bAbortParent = false`): detaches `parent.ChildSequence` (clearing `child.ParentSequence = None` and
+      `child.ChildSequence = None`, applying `FlagValuesToSetOnEnd` through `MyRuleEngine`, raising script event
+      `StopSequence()`, calling `EndLatentAction()`, repeating up any remaining `ParentSequence` link, returning the
+      child to `TheAIFactory`, and clearing `parent.ChildSequence = None`), restores
+      `parent.AttachedRule.MyActionSequence = parent`, and calls `parent.EndLatentAction()` (clearing `LatentAction = 0`
+      and `LatentFloat = 0`, which ends the parent's `ExecuteSequence` poll 1001 wait).
+  - **`WillowActionSequencePawn.EndLatentAction`:** shares `ActionSequence`'s exact `EndLatentAction` behavior
+    (clears `LatentAction = 0` and `LatentFloat = 0`, confirming `NATIVE_AI_MOVEMENT.md`).
+- **Side effects and observable ordering constraints:** on tree actions, `Update()` always executes before the state
+  step (closes `NATIVE_AI_MOVEMENT.md` open question 1) and can cancel the state step by clearing `CurrentState` or
+  setting `bDoWorkFinished`; on rule-engine child sequences, `StopSequence()` and flag cleanup run before
+  `AttachedRule.MyActionSequence` is restored and before the parent's poll 1001 wait ends.
 
 ### 2.4 `WillowMind.IsInScriptedMovement()` and `FollowActor` clearing
 
@@ -282,7 +282,7 @@ or the remaining `FollowActor` is set; otherwise it returns **false**.
   it cast to `PopulationOpportunityDen` (or `None` if out of bounds or not a `PopulationOpportunityDen`).
 
 - **`WillowMind.ShouldLookAtPlayer()`:** Returns **false** immediately if `MyWillowPawn` (**UNVERIFIED (fitted)**) is
-  `None`, `AIClass` (**UNVERIFIED (fitted)**) is `None`, or no world exists (`GWorld == None`). Next it checks the
+  `None`, `AIClass` (**UNVERIFIED (fitted)**) is `None`, or no active world exists. Next it checks the
   mind's `LookAtPlayer` (`Object.Flag`, **UNVERIFIED (fitted)**): when `Value != 0` and `Duration > 0.0001` with either
   `now < RaisedTime` or `now - RaisedTime > Duration`, it lowers the flag (`Value = 0`, `Raised = 0`, `Lowered = 1`,
   `LoweredTime = now`, `RaisedTime = 0.0`, `Duration = 0.0`); if `Value != 0` remains set, it returns **true**. Next it
@@ -369,7 +369,7 @@ and otherwise detaching the `"CombatPerch"` visual attachment via `IInstanceData
 false`); calls `WillowProjectile.InitializeProjectile(PerchProjectile, ExpLevel)` using `IBalancedActor.GetExpLevel()`
 (`WillowAIPawn.ExpLevel`, **UNVERIFIED (fitted)**; stores `Definition = PerchProjectile`, clamps `ExpLevel =
 max(ExpLevel, 1)` on cooked `WillowGame.WillowProjectile.ExpLevel` `IntProperty` since `WillowProjectile` has no
-`GameStage` UProperty, copies scale/motion fields, computes speed/damage/fuse/radius attributes, sets
+`GameStage` property, copies scale/motion fields, computes speed/damage/fuse/radius attributes, sets
 collision/physics/lifespan/behavior consumer/allegiance, and invokes visual/FX hooks `SpawnFlightEffects` and
 `ApplyOverchargedEffect`); calls `WillowProjectile.Init(velocity)` with `velocity = 100.0 * forward(pawn.Rotation)`
 (for `PHYS_RigidBody` with `CollisionComponent`, applies scaled rigid-body impulse and records `InitialRBImpulse =
