@@ -16,15 +16,16 @@
 //! stem (a map's `<Map>.TheWorld:PersistentLevel.<Actor>`); an import's chain already ends at its package. A class
 //! default object is `<class package>.Default__<class>`. An object made
 //! at run time uses the VM's outer links; a package with no outer is its name, any other object with no outer is
-//! `NotYet { NotRead }`, since in the game its path starts at the transient package or a level, which the VM does not
-//! model. A None object is `NotYet { NotRead }` too (the
-//! answer for None is not read). The callers this lane needs (`WillowPawn.GetInstancedDesignerAttribute`,
+//! `NotYet { NotPorted }`, since in the game its path starts at the transient package or a level, which the VM does not
+//! model (`NATIVE_WORLD_NAV_DATASTORE_LEVELUP_AND_PATH_NAME_GAPS.md` section 4.2, UNVERIFIED in game). A None object
+//! returns `"None"` in `ParityMode::Off` (section 4.1, UNVERIFIED in game) and `NotYet { NotPorted }` in
+//! `ParityMode::Reference`. The callers this lane needs (`WillowPawn.GetInstancedDesignerAttribute`,
 //! `InstancedDesignerAttribute.Initialize`) pass a definition, store the string and compare it with the same call on
 //! the same definition.
 
 use std::rc::Rc;
 
-use ow_core::NotYet;
+use ow_core::{NotYet, ParityMode};
 use ow_object::heap::Origin;
 use ow_object::ids::ObjRef;
 use ow_object::value::Value;
@@ -35,6 +36,8 @@ use crate::error::VmError;
 
 /// The record of the rule.
 pub const RECORD: &str = "public UE3 Object.PathName; BLCMM_DUMP_CROSSCHECK.md (the ':' of a level actor's path)";
+/// The gaps record closing all remaining `NotRead` stops in this module.
+pub const RECORD_GAPS: &str = "docs/verification/NATIVE_WORLD_NAV_DATASTORE_LEVELUP_AND_PATH_NAME_GAPS.md";
 
 /// The class of a package object.
 const PACKAGE_CLASS: &str = "Package";
@@ -114,9 +117,9 @@ fn chain(vm: &Vm, o: ObjRef, depth: usize) -> Result<Vec<Link>, VmError> {
                     (package.to_string(), true),
                     (format!("Default__{name}"), false),
                 ]),
-                None => Err(NotYet::not_read(
+                None => Err(NotYet::not_ported(
                     format!("Object.PathName of the class default object of {path}: its class has no package"),
-                    RECORD,
+                    RECORD_GAPS,
                 )
                 .into()),
             }
@@ -133,12 +136,12 @@ fn chain(vm: &Vm, o: ObjRef, depth: usize) -> Result<Vec<Link>, VmError> {
                 if is_package {
                     return Ok(vec![(name, true)]);
                 }
-                return Err(NotYet::not_read(
+                return Err(NotYet::not_ported(
                     format!(
                         "Object.PathName of {name}, made at run time with no outer (the game's transient package or \
                          level is not modelled)"
                     ),
-                    RECORD,
+                    RECORD_GAPS,
                 )
                 .into());
             };
@@ -173,7 +176,17 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), VmError> {
                 let o = *o;
                 Ok(Value::Str(path_name(c.vm, o)?.into()))
             }
-            _ => Err(NotYet::not_read("Object.PathName of None", RECORD).into()),
+            Value::Object(None) | Value::Interface(None) | Value::None => {
+                if c.vm.parity == ParityMode::Off {
+                    Ok(Value::Str("None".into()))
+                } else {
+                    Err(NotYet::not_ported("Object.PathName of None", RECORD_GAPS).into())
+                }
+            }
+            other => Err(VmError::Script {
+                function: "Object.PathName".into(),
+                message: format!("CheckObject holds {}, not an object", other.kind_name()),
+            }),
         }),
     )
 }
@@ -220,10 +233,17 @@ mod tests {
             // Piece's outer (Part) is no package and neither is Part's outer: a dot again.
             assert_eq!(path_name(&vm, piece).unwrap(), "Pkg.Grp.Thing:Part.Piece");
             match path_name(&vm, loose) {
-                Err(VmError::NotYet(n)) => assert_eq!(n.missing, Missing::NotRead),
+                Err(VmError::NotYet(n)) => assert_eq!(n.missing, Missing::NotPorted),
                 other => panic!("{other:?}"),
             }
-            // The native: a string for an object, NotYet for None.
+            // An unpackaged Origin::Default refuses NotPorted (not NotRead).
+            let bare_c = vm.space.classes.define("UnpackagedClass", None, vec![]).unwrap();
+            let bare_def = vm.space.alloc(bare_c, "Default__UnpackagedClass", None, Origin::Default { class: bare_c }).unwrap();
+            match path_name(&vm, bare_def) {
+                Err(VmError::NotYet(n)) => assert_eq!(n.missing, Missing::NotPorted),
+                other => panic!("{other:?}"),
+            }
+            // The native: a string for an object, "None" for None in Off (NotPorted in Reference).
             register(&mut vm).unwrap();
             let arg = vm.space.names.intern("CheckObject");
             let ret = vm.space.names.intern("ReturnValue");
@@ -238,10 +258,20 @@ mod tests {
             let f = vm.declare_function(decl).unwrap();
             let r = vm.call(f, None, vec![Value::Object(Some(part))]).unwrap();
             assert_eq!(r.ret, Value::Str("Pkg.Grp.Thing:Part".into()), "{mode:?}");
-            assert!(matches!(
-                vm.call(f, None, vec![Value::Object(None)]),
-                Err(VmError::NotYet(_))
-            ));
+            let before_writes = vm.space.heap.committed_writes();
+            match mode {
+                ParityMode::Off => {
+                    let r_none = vm.call(f, None, vec![Value::Object(None)]).unwrap();
+                    assert_eq!(r_none.ret, Value::Str("None".into()));
+                }
+                ParityMode::Reference => {
+                    assert!(matches!(
+                        vm.call(f, None, vec![Value::Object(None)]),
+                        Err(VmError::NotYet(ref n)) if n.missing == Missing::NotPorted
+                    ));
+                }
+            }
+            assert_eq!(vm.space.heap.committed_writes(), before_writes);
         }
     }
 
