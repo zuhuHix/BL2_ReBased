@@ -244,6 +244,35 @@ future Off implementations of all 19 remaining unread/partial/unported Link 14 n
 `Actor.Trace`'s `WillowPlayerPawn` source virtual (`T3` analysis closed; runtime refusal remains on `origin/main`
 awaiting implementation) and approved Hub rulings L14-R1..L14-R3 (Option A) (including `Actor.SetLocation` in
 `ResurrectAtLocation`). No code changed, so no measured number moved. UNVERIFIED in game. Decision `2026-12-05-11`.
+**ANALYST-ANIM-TREE-COPY-GAPS (2026-12-05, pc-hummer, docs only, on docs/native-anim-tree-copy-gaps from main
+ef0b55b3):** AI-assisted (Antigravity). NATIVE_ANIM_TREE_COPY_GAPS.md documents clean-room contracts for the nine
+recorded behavioural `NotRead` stops in `crates/ow-world/src/world/anim_tree_copy.rs` (runtime stops await the
+follow-up implementation lane): complete 59-class `AnimNode` link fix-up census (54 no-ops, 3 AimOffset adding
+`WillowAnimNodeAimOffset_BoundaryTurret`, 2 AnimTree), complete 7-class `MorphNodeBase` gather/copy/init
+(`RootMorphNodes`, `NodeConns[i].ChildNodes[j]`, `InitMorphNodes`), `ROOT_CHILDREN` (`AnimTree`/`WillowAnimTree` root
+copy + `Children[0].Anim`-only remap), `REBUILD` (`bRebuildAnimTickArray` clearing `Children[1..].Anim` on
+`Engine.AnimNodeSlot` subclasses), `PARENTS` (2-implementation `BuildParentNodesArray`), `TAG_COLLISION` (`Transient`
+`NodeTickTag`, archetype reset to the class default object with zero field writes, direct `BuildAnimTickArray` tag
+check), `IN_STATE` (zero state-scoped `PostInitAnimTree` overrides in cooked packages), complete 5-override
+`PostInitAnimTree` census (adding `Engine.SkeletalMeshActorMAT` and `Engine.SVehicle`), and `OWN_MESH`
+(`Engine.Pawn.CacheAnimNodes` scanning `Mesh.AnimTickArray` for `Engine.AnimNodeSlot` subclasses into `Pawn.SlotNodes`).
+No code changed, so no measured number moved. UNVERIFIED in game. Decision `2026-12-05-37`.
+
+**ANALYST-ANIM-NODE-INIT-GAPS (2026-12-05, pc-hummer, docs only, on docs/native-anim-node-init-gaps from main
+ef0b55b3):** AI-assisted (Antigravity). NATIVE_ANIM_NODE_INIT_GAPS.md documents clean-room contracts for all remaining
+behavioural `NotRead` stops in `crates/ow-world/src/world/anim_node_init.rs` (runtime stops await the follow-up
+implementation lane): `ON_INIT` (confirmed `OnInit` event), `SEQUENCE_CHANGE` (`CachedBoneAtoms` clear +
+`AnimMetaData_SkelControl` / `AnimMetaData_SkelControlKeyFrame` cleanup on `MetaDataSkelControlList`), `CAMERA`
+(`StopCameraAnim` base vs `WillowAnimNodeSequence` override), `ADDITIVE_AUTO_NAME_ISSUING` (unconditional `"Add_None"` +
+`SetAddAnim`) and `ADDITIVE_LINKUP` (`AnimSet.GetMeshLinkupIndex` building `LinkupCache` / `BoneToTrackTable` /
+translation flags), `set_active_child` (`AnimNodeBlendList.SetActiveChild` shared by all 20 subclasses +
+`AnimNodeSlot.SetTargetAnim` shared by all 4 subclasses including `OnAnimEnd`), `ENTRY_WEIGHTS`
+(`AnimNodeSpecialMoveBlend` / `WillowAnimNode_WeaponRecoil` per-bone entry weight builder), and a complete 59-class
+`Engine.AnimNode` census across all nine cooked code packages (46 classes mapped to existing A-H/Slot with
+`WillowAnimNode_AddCameraBone` builder override, plus 13 classes across 12 dedicated Engine/WillowGame `InitAnim`
+overrides including `AnimNodeCrossfader` -> B). No code changed, so no measured number moved. UNVERIFIED in game.
+Decision `2026-12-05-35`.
+
 **ANALYST-BODY-COMPOSITION-GAPS (2026-12-05, pc-hummer, docs only, on docs/native-body-composition-gaps from main
 ef0b55b3):** AI-assisted (Antigravity). NATIVE_BODY_COMPOSITION_GAPS.md resolves all remaining analyst evidence gaps in
 `crates/ow-world/src/world/body_composition.rs` (runtime refusals remain on `main` awaiting implementation): (1)
