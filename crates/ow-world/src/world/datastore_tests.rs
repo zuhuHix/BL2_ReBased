@@ -762,32 +762,19 @@ fn expect_unmarked(r: Result<Value, VmError>, what: &str) {
     }
 }
 
-const MISSION: &str = "WillowGame.WillowPlayerController.GetActiveMissionNumber";
-/// What `GetActiveMissionNumber` answers in Off on a strict subclass of `WillowPlayerController`: the toy world has no
-/// level, so the fallback (`GetActivePlotCriticalMissionNumber(-1)`, through the VM) answers, and its current
-/// playthrough is a subclass override that was not read (`NotYet { NotRead }`; lane IMPL-PLAYTHROUGH-VIRTUAL).
-const MISSION_STOP: &str = super::super::mission_numbers::CONTROLLER_OVERRIDE;
+const MISSION_STOP: &str = "an invented post-lookup NotYet";
 
-/// A controller of the strict subclass, for [`MISSION_STOP`].
-fn sub_controller(vm: &mut Vm) -> Result<Option<ObjRef>, VmError> {
-    let c = vm.find_class("WillowGame.ToySubPlayerController")?;
-    Ok(Some(ow_vm::interp::instantiate_from_defaults(vm, c)?))
-}
-
-/// Through the wrapped refresh (review r1 of #464, item 1): the client lookup's fill, then a second lookup, then
-/// `GetActiveMissionNumber`, whose `NotYet` (the unread playthrough virtual) leaves the refresh marked, kind kept.
-/// A second lookup does not clear the mark.
+/// Through the wrapped refresh (review r1 of #464, item 1): the client lookup's fill, then a second lookup, then a
+/// `NotYet` leaves the refresh marked, kind kept. A second lookup does not clear the mark.
 #[test]
 fn a_not_yet_after_the_refreshs_fill_is_marked_past_a_second_lookup() {
     let mut t = fill_toy(Some("WillowGame.WillowOnlineGameSettings"), None);
     t.on_step(|c| {
         data_store_client(c.vm)?;
         data_store_client(c.vm)?;
-        let pc = sub_controller(c.vm)?;
-        let f = c.vm.find_function(MISSION)?;
-        Ok(c.vm.call(f, pc, vec![])?.ret)
+        Err(ow_core::NotYet::not_ported(MISSION_STOP, "an invented record").into())
     });
-    expect_marked(t.refresh(), Missing::NotRead, MISSION_STOP);
+    expect_marked(t.refresh(), Missing::NotPorted, MISSION_STOP);
 }
 
 /// A `NotYet` from outside the listed bindings, after a setting was written in the refresh, is marked as it leaves the
@@ -825,13 +812,9 @@ fn writes_outside_a_refresh_leave_no_mark() {
     let settings = settings.unwrap();
     t.set_properties(settings, &[(1, 1, 0)]);
     t.call(SET_INT_PROPERTY, Some(settings), vec![Value::Int(1), Value::Int(31)]).unwrap();
-    let pc = t.make("WillowGame.ToySubPlayerController", "ToySubPC");
-    expect_unmarked(t.call(MISSION, Some(pc), vec![]), MISSION_STOP);
     t.on_step(|c| {
         data_store_client(c.vm)?;
-        let pc = sub_controller(c.vm)?;
-        let f = c.vm.find_function(MISSION)?;
-        Ok(c.vm.call(f, pc, vec![])?.ret)
+        Err(ow_core::NotYet::not_ported(MISSION_STOP, "an invented record").into())
     });
     expect_unmarked(t.refresh(), MISSION_STOP);
     assert!(t.vm.service::<DataStores>().unwrap().borrow().refresh.is_empty(), "no refresh left open");

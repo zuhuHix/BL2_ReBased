@@ -77,6 +77,12 @@ already reads its behaviour. This amendment re-reads it for the edge cases an Of
   stays unread;
 - **the answer:** the instance.
 
+*(Read since on 2026-12-05: the null-weapon outer check, `FallbackMeshComp.GetMaterial(0)`, null and non-constant
+`MaterialClass` handling across the entire `MaterialInstance` subtree, and `ApplyMaterialParameters` /
+`SetVectorParameterValue` for `MaterialInstanceConstant` and `MaterialInstanceTimeVarying` are documented in
+[NATIVE_NAV_POINTS_AND_WEAPON_MATERIAL_GAPS.md](NATIVE_NAV_POINTS_AND_WEAPON_MATERIAL_GAPS.md) sections 2-4, decision
+`2026-12-05-70`.)*
+
 **Loads.** The native itself loads nothing. It reads the definition data's objects, which the weapon's set-up has made
 resident.
 

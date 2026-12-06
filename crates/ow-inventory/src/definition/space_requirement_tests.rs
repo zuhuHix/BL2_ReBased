@@ -411,6 +411,7 @@ fn unloaded_usable_item_hydrates_after_preflight_while_other_classes_skip_hydrat
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Reference binds nothing.
 #[test]
 fn reference_binds_nothing() {
     let mut w = world(ParityMode::Reference);

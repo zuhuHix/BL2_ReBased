@@ -8,7 +8,10 @@ output stays under ignored `local/analysis/`. **Every rule is UNVERIFIED in the 
 the bl-sdk check that would confirm it.
 
 **Clean room.** The lane that wrote this note implements none of it. A fresh implementer codes the rule from this
-note alone.
+note alone. **Read since (2026-12-05):** the remaining `Controller` classes (`PlayerController`,
+`DebugCameraController`, `Admin`, `GamePlayerController`, `GearboxPlayerController`), `WillowPlayerController`'s
+override and `MyWillowPawn` accessor, and full `ActorComponent` read-only coverage are recorded in
+[NATIVE_PAWN_INTERFACE_GAPS.md](NATIVE_PAWN_INTERFACE_GAPS.md) (decision `2026-12-05-57`).
 
 **What it answers.** The open item of NATIVE_PAWN_AI_INTERFACE.md, "`GearboxMind`'s own answer: whether it adds steps
 before or after its class's declared interfaces". It is link 9's stop since lane IMPL-LINK9-TARGET-MIND (#579): the
@@ -110,7 +113,11 @@ Today `Vm::plain_interface` reaches `CodeIndex::implements`, which resolves a co
 **A read-only plain answer (step 3).** It needs a lookup that reads only entries already resolved: yes when one
 resolved entry is the interface or derives from it, no when every entry on the chain is resolved and none is. **An
 unresolved entry on the chain is `NotYet { NotRead }`**, worded "the interface table of `<class>` has an entry not
-resolved at set-up (resolving it is a load)". This must not fall back to the caching `implements`.
+resolved at set-up (resolving it is a load)". This must not fall back to the caching `implements`. (**Read since
+(2026-12-05, decision `2026-12-05-102`):** `NATIVE_VM_INTERFACE_INSTANCING_AND_PICKUP_SPAWN_GAPS.md` section 1 confirms
+zero lazy loads in native `Object.QueryInterface` and its interface-table lookup, reclassifying unresolved `CodeIndex`
+interface-table entries and unloaded receiver stand-ins in `crates/ow-vm/src/interface_read_only.rs` to `NotPorted`;
+UNVERIFIED in game.)
 
 **Read-only dispatch down the chain (steps 2, 4 and 5).** Asking another object must not run a rule that can load.
 Two of today's rules can:

@@ -19,6 +19,11 @@ mesh, and the gestalt path. It names the merge algorithm and the gestalt data as
 on main or on any open head. This note re-reads the selection, says what the gestalt path writes, places the native
 on link 8, and gives the Off binding.
 
+**Read since (2026-12-05, decision `2026-12-05-89`):** `docs/verification/NATIVE_GESTALT_AND_ACTOR_TAKE_GAPS.md`
+section 2 confirms `BuildCompositeMesh` performs zero lazy `LoadObject` calls and reclassifies all 5 build residency /
+stand-in `NotRead` stops in `crates/ow-inventory/src/gestalt.rs` (`NOT_LOADED`, `STAND_IN`, `COMPONENT_NOT_LOADED`) to
+`NotPorted` (UNVERIFIED in game).
+
 ## 1. Callers (script)
 
 `BuildCompositeMesh(SkeletalMeshComponent, WeaponDefinitionData)` is a native returning a `SkeletalMesh`. Its

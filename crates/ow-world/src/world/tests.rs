@@ -1936,10 +1936,11 @@ fn the_spawn_s_component_update_refusals_leave_no_actor() {
             let toolbox = x.class("Toolbox");
             let archetype = toy_archetype(&mut x, toolbox, "Toolbox_ToyArchetype");
             let class = x.class(if case == "no Owner" { "ToyBareComponent" } else { "ToyComponent" });
-            let outer = if case == "not a copy" { None } else { Some(archetype) };
+            let outer = if case == "not a copy" || case == "AllComponents" { None } else { Some(archetype) };
             let component = x.w.vm.space.alloc(class, "ToyComponent0", outer, ow_object::heap::Origin::Runtime).unwrap();
             if case == "attached" {
                 set_field(&mut x.w.vm.space, component, "bAttached", Value::Bool(true)).unwrap();
+                set_field(&mut x.w.vm.space, component, "bNeedsReattach", Value::Bool(true)).unwrap();
             }
             let list = Value::array(vec![Value::Object(Some(component))]);
             let components = x.w.vm.space.prop(toolbox, "Components").unwrap();
@@ -1954,14 +1955,15 @@ fn the_spawn_s_component_update_refusals_leave_no_actor() {
             match (case, e) {
                 ("no Owner", VmError::Script { message, .. }) => assert!(message.contains("declares no Owner"), "{message}"),
                 ("not a copy", VmError::NotYet(n)) => {
-                    assert_eq!(n.missing, Missing::NotRead);
+                    assert_eq!(n.missing, Missing::NotPorted);
                     assert!(n.what.contains(crate::actors::component_attach::NOT_A_COPY_WHY), "{n}");
                 }
                 ("attached", VmError::NotYet(n)) => {
-                    assert_eq!((n.missing, n.what.as_ref()), (Missing::NotRead, crate::actors::component_attach::ATTACHED));
+                    assert_eq!((n.missing, n.what.as_ref()), (Missing::NotPorted, crate::actors::component_attach::ATTACHED));
                 }
                 ("AllComponents", VmError::NotYet(n)) => {
-                    assert_eq!((n.missing, n.what.as_ref()), (Missing::NotRead, crate::actors::component_attach::PRE_PASS));
+                    assert_eq!(n.missing, Missing::NotPorted);
+                    assert!(n.what.starts_with(crate::actors::component_attach::PRE_PASS), "{n}");
                 }
                 (case, other) => panic!("{case}: unexpected {other:?}"),
             }
@@ -2746,9 +2748,10 @@ fn get_data_store_client_is_the_worlds_outside_reference() {
     });
 }
 
-/// The player pawn data manager (NATIVE_PAWN_DATA.md; decision 2026-11-19-24), Off: the getter reads the field and is
-/// `NotYet` before the set-up; the set-up makes one manager and keeps it; an existing manager the set-up would have to
-/// pick is `NotYet`.
+/// The player pawn data manager (NATIVE_PAWN_DATA.md; NATIVE_PLAYER_PAWN_TAIL_AND_PAWN_DATA_GAPS.md §2), Off: the
+/// getter is a plain field read returning `None` when unset (no `NotRead`, no lazy creation); `set_up` creates one
+/// manager when none is live, keeps a set field, reuses an existing live non-pending-kill manager, and skips a
+/// destroyed (pending-kill) manager.
 #[test]
 fn the_pawn_data_manager_is_read_from_the_globals_after_the_set_up() {
     run(|| {
@@ -2756,22 +2759,30 @@ fn the_pawn_data_manager_is_read_from_the_globals_after_the_set_up() {
         pawn_data::Pack.register(x.vm()).unwrap();
         let class = x.class("WillowGlobals");
         let globals = ow_vm::interp::instantiate_from_defaults(x.vm(), class).unwrap();
-        let get = |x: &mut Fx| x.call("WillowGlobals.GetPlayerPawnDataManager", Some(globals), Vec::new());
-        let before = get(&mut x);
-        assert!(matches!(&before, Err(VmError::NotYet(n)) if n.missing == Missing::NotRead), "{before:?}");
+        let get = |x: &mut Fx, g: ObjRef| x.call("WillowGlobals.GetPlayerPawnDataManager", Some(g), Vec::new());
+        let heap_before = x.w.vm.space.heap.len();
+        assert_eq!(get(&mut x, globals).unwrap(), Value::Object(None), "unset field returns None");
+        assert_eq!(x.w.vm.space.heap.len(), heap_before, "no lazy creation");
         let made = pawn_data::set_up(x.vm(), globals).unwrap();
-        assert_eq!(get(&mut x).unwrap(), Value::Object(Some(made)));
-        assert_eq!(get(&mut x).unwrap(), Value::Object(Some(made)), "the same object on every call");
+        assert_eq!(get(&mut x, globals).unwrap(), Value::Object(Some(made)));
+        assert_eq!(get(&mut x, globals).unwrap(), Value::Object(Some(made)), "the same object on every call");
         assert_eq!(pawn_data::set_up(x.vm(), globals).unwrap(), made, "a set field is kept");
-        // A second globals object with an empty field while a manager is alive: the engine check is not read.
+        // A second globals object with an empty field while a live manager exists reuses that exact instance (§2.2).
         let other = ow_vm::interp::instantiate_from_defaults(x.vm(), class).unwrap();
-        let refused = pawn_data::set_up(x.vm(), other).unwrap_err();
-        assert!(matches!(&refused, VmError::NotYet(n) if n.missing == Missing::NotRead), "{refused}");
+        assert_eq!(pawn_data::set_up(x.vm(), other).unwrap(), made, "reuses existing live manager");
+        assert_eq!(get(&mut x, other).unwrap(), Value::Object(Some(made)));
+        // A destroyed (pending-kill) manager is skipped and a fresh one is constructed (§2.2).
+        x.vm().space.heap.destroy(made).unwrap();
+        let third = ow_vm::interp::instantiate_from_defaults(x.vm(), class).unwrap();
+        let fresh = pawn_data::set_up(x.vm(), third).unwrap();
+        assert_ne!(fresh, made, "pending-kill manager is skipped");
+        assert_eq!(get(&mut x, third).unwrap(), Value::Object(Some(fresh)));
     });
 }
 
-/// `FindAlreadyLoadedObject`, Off: an object in memory at the full path (any case), None for nothing there, and
-/// `NotYet { NotRead }` for a partial path and for an empty one.
+/// `FindAlreadyLoadedObject`, Off (NATIVE_PLAYER_PAWN_TAIL_AND_PAWN_DATA_GAPS.md §3.1-§3.2): resolves full paths
+/// (case-insensitively, with optional `Class'...'` quotes and `:` separators), returns `None` for `""` and for
+/// partial names of nested objects, and matches top-level objects (`Outer == None`) on single-segment paths.
 #[test]
 fn find_already_loaded_object_looks_up_full_paths_in_memory() {
     run(|| {
@@ -2781,26 +2792,38 @@ fn find_already_loaded_object_looks_up_full_paths_in_memory() {
         let globals = ow_vm::interp::instantiate_from_defaults(x.vm(), globals_class).unwrap();
         let manager = pawn_data::set_up(x.vm(), globals).unwrap();
         let thing = x.class("Thing");
-        // A top-level package names its own path (Object.PathName); the toy package set has no Core, so declare it.
-        let package = x.vm().space.classes.define("Core.Package", None, vec![]).unwrap();
+        // A top-level package names its own path (Object.PathName); the toy package set has no Core, so declare it
+        // under Object as Core.Package inherits from Core.Object in UE3.
+        let object = x.class("Object");
+        let package = x.vm().space.classes.define("Core.Package", Some(object), vec![]).unwrap();
         let outer = x.vm().space.alloc(package, "ToyPackage", None, ow_object::heap::Origin::Runtime).unwrap();
         let inner = x.vm().space.alloc(thing, "ToyArchetype", Some(outer), ow_object::heap::Origin::Runtime).unwrap();
+        let sub = x.vm().space.alloc(thing, "SubThing", Some(inner), ow_object::heap::Origin::Runtime).unwrap();
         let find = |x: &mut Fx, p: &str| {
             x.call("WillowPlayerPawnDataManager.FindAlreadyLoadedObject", Some(manager), vec![Value::Str(p.into())])
         };
         assert_eq!(find(&mut x, "ToyPackage.ToyArchetype").unwrap(), Value::Object(Some(inner)));
         assert_eq!(find(&mut x, "toypackage.TOYARCHETYPE").unwrap(), Value::Object(Some(inner)), "names compare in any case");
+        assert_eq!(find(&mut x, "WillowPlayerPawn'ToyPackage.ToyArchetype'").unwrap(), Value::Object(Some(inner)));
+        assert_eq!(find(&mut x, "ToyPackage:ToyArchetype").unwrap(), Value::Object(Some(inner)));
+        assert_eq!(find(&mut x, "WillowPlayerPawn'ToyPackage:ToyArchetype'").unwrap(), Value::Object(Some(inner)));
+        assert_eq!(find(&mut x, "ToyPackage.ToyArchetype:SubThing").unwrap(), Value::Object(Some(sub)));
+        assert_eq!(find(&mut x, "ToyPackage.ToyArchetype.SubThing").unwrap(), Value::Object(Some(sub)));
         assert_eq!(find(&mut x, "ToyPackage.Nothing").unwrap(), Value::Object(None));
-        for partial in ["ToyArchetype", ""] {
-            let r = find(&mut x, partial);
-            assert!(matches!(&r, Err(VmError::NotYet(n)) if n.missing == Missing::NotRead), "{partial:?}: {r:?}");
-        }
+        // Empty path and partial path of a nested object return None (no NotRead).
+        assert_eq!(find(&mut x, "").unwrap(), Value::Object(None));
+        assert_eq!(find(&mut x, "WillowPlayerPawn''").unwrap(), Value::Object(None));
+        assert_eq!(find(&mut x, "ToyArchetype").unwrap(), Value::Object(None), "nested object never matches single segment");
+        // Single-segment path matches a live top-level object with Outer == None (e.g. a Package).
+        assert_eq!(find(&mut x, "ToyPackage").unwrap(), Value::Object(Some(outer)));
+        assert_eq!(find(&mut x, "toypackage").unwrap(), Value::Object(Some(outer)));
     });
 }
 
-/// `FindAlreadyLoadedObject` and the store (review r1 of #411): a loaded definition is in memory; a store handle that
-/// is not loaded, and a path an installed package holds that nothing has named yet, are `NotYet { NotRead }`; a path no
-/// package holds is None. A run-time object with no outer that shares the name is skipped, not an error.
+/// `FindAlreadyLoadedObject` and the store (NATIVE_PLAYER_PAWN_TAIL_AND_PAWN_DATA_GAPS.md §3.3-§3.4): a loaded
+/// definition is in memory; an unloaded path held by an installed package is `LayerAbsent(ON_DEMAND_LOADING_LAYER)`
+/// (never `NotRead`); outerless runtime objects are skipped on non-`Transient` dotted paths and refuse with
+/// `LayerAbsent(TRANSIENT_NAMING_LAYER)` only on `Transient.*` queries.
 #[test]
 fn find_already_loaded_object_asks_the_store_for_paths_not_in_memory() {
     run(|| {
@@ -2812,9 +2835,23 @@ fn find_already_loaded_object_asks_the_store_for_paths_not_in_memory() {
         let find = |x: &mut Fx, p: &str| {
             x.call("WillowPlayerPawnDataManager.FindAlreadyLoadedObject", Some(manager), vec![Value::Str(p.into())])
         };
-        let not_read = |r: &Result<Value, VmError>| matches!(r, Err(VmError::NotYet(n)) if n.missing == Missing::NotRead);
-        // Named by nothing yet: the store's export tables hold it.
-        assert!(not_read(&find(&mut x, "Engine.ToyArchetype")), "a held path nothing has named");
+        let layer_is = |r: &Result<Value, VmError>, expected_layer: &str| {
+            matches!(
+                r,
+                Err(VmError::NotYet(n))
+                    if n.record == pawn_data::RECORD_GAPS
+                        && matches!(n.missing, Missing::LayerAbsent(l) if l == expected_layer)
+            )
+        };
+        // Named by nothing yet: the store's export tables hold it -> LayerAbsent(on-demand package loading).
+        assert!(
+            layer_is(&find(&mut x, "Engine.ToyArchetype"), pawn_data::ON_DEMAND_LOADING_LAYER),
+            "a held path nothing has named"
+        );
+        assert!(
+            layer_is(&find(&mut x, "WillowPlayerPawn'Engine.ToyArchetype'"), pawn_data::ON_DEMAND_LOADING_LAYER),
+            "quoted held path"
+        );
         // Loaded: in memory. Its reference ToyTarget is now a handle the store has not loaded.
         let path = ow_core::ObjectPath::parse("Engine.ToyArchetype").unwrap();
         let vm = &mut x.w.vm;
@@ -2823,12 +2860,36 @@ fn find_already_loaded_object_asks_the_store_for_paths_not_in_memory() {
         let handle = crate::actors::object(&x.w.vm.space, loaded, "Target").unwrap();
         assert!(handle.is_some_and(|h| x.w.vm.defs.is_unloaded(&x.w.vm.space, h)), "ToyTarget is an unloaded handle");
         assert_eq!(find(&mut x, "Engine.ToyArchetype").unwrap(), Value::Object(Some(loaded)));
-        assert!(not_read(&find(&mut x, "engine.toytarget")), "an unloaded handle: {target:?}");
-        // A run-time object with no outer of the same name is skipped but remembered: no package holds Engine.Nothing,
-        // yet the game may hold that object at a path the port cannot name, so the answer is NotYet, not None.
+        assert_eq!(find(&mut x, "WillowPlayerPawn'Engine.ToyArchetype'").unwrap(), Value::Object(Some(loaded)));
+        assert_eq!(
+            find(&mut x, "WillowPlayerPawn'Engine.ToyArchetype'trailing").unwrap(),
+            Value::Object(None),
+            "trailing text after closing quote is not stripped"
+        );
+        assert_eq!(
+            find(&mut x, "ToyArchetype").unwrap(),
+            Value::Object(None),
+            "single-segment path never matches a loaded package export (Origin::Export has outer == None on heap)"
+        );
+        assert!(
+            layer_is(&find(&mut x, "engine.toytarget"), pawn_data::ON_DEMAND_LOADING_LAYER),
+            "an unloaded handle: {target:?}"
+        );
+        // A run-time object with no outer is skipped cleanly for non-Transient dotted paths (§3.4) and single-segment
+        // paths (§3.2, since its UE3 outer is Transient, not None), and refuses with LayerAbsent(transient package
+        // naming) only for explicit Transient.* queries.
         let thing = x.class("Thing");
         x.vm().space.alloc(thing, "Nothing", None, ow_object::heap::Origin::Runtime).unwrap();
-        assert!(not_read(&find(&mut x, "Engine.Nothing")), "a skipped unnamed match is NotYet");
+        assert_eq!(find(&mut x, "Nothing").unwrap(), Value::Object(None), "outerless runtime object is in Transient, not Outer == None");
+        assert_eq!(find(&mut x, "Engine.Nothing").unwrap(), Value::Object(None), "non-Transient skips outerless object");
+        assert!(
+            layer_is(&find(&mut x, "Transient.Nothing"), pawn_data::TRANSIENT_NAMING_LAYER),
+            "Transient.* hits transient naming layer"
+        );
+        assert!(
+            layer_is(&find(&mut x, "transient:nothing"), pawn_data::TRANSIENT_NAMING_LAYER),
+            "case-insensitive colon Transient query"
+        );
     });
 }
 
@@ -4749,23 +4810,23 @@ mod link6 {
             set_field(&mut x.w.vm.space, wi, "ControllerList", Value::Object(Some(c1))).unwrap();
             set_field(&mut x.w.vm.space, c1, "NextController", Value::Object(Some(c2))).unwrap();
             set_field(&mut x.w.vm.space, c2, "NextController", Value::Object(None)).unwrap();
-            // The guard: quiet on the same chain, the CHANGED NotRead (prefixed) once a body unlinks an entry.
+            // The guard: quiet on the same chain, the CHANGED NotPorted (prefixed) once a body unlinks an entry.
             let g = guard(&mut x);
             g(&x.w.vm).unwrap();
             set_field(&mut x.w.vm.space, c1, "NextController", Value::Object(None)).unwrap();
             match g(&x.w.vm) {
                 Err(VmError::NotYet(n)) => {
-                    assert_eq!(n.missing, Missing::NotRead);
+                    assert_eq!(n.missing, Missing::NotPorted);
                     assert!(n.what.contains(CHANGED) && n.what.starts_with("stopped after partial writes"), "{n}");
                 }
                 other => panic!("{other:?}"),
             }
-            // An unloaded controller in the list: NotRead.
+            // An unloaded controller in the list: NotPorted.
             let class = x.class("Controller");
             let lazy = x.w.vm.space.alloc_stand_in(class, "Lazy", ow_object::heap::Origin::Default { class }).unwrap();
             set_field(&mut x.w.vm.space, c1, "NextController", Value::Object(Some(lazy))).unwrap();
             match iterate(&mut x, None) {
-                Err(VmError::NotYet(n)) => assert_eq!((n.missing, n.what.as_ref()), (Missing::NotRead, NOT_LOADED)),
+                Err(VmError::NotYet(n)) => assert_eq!((n.missing, n.what.as_ref()), (Missing::NotPorted, NOT_LOADED)),
                 other => panic!("{other:?}"),
             }
             // An entry whose class declares no NextController: a script error.

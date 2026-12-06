@@ -502,8 +502,9 @@ fn normalized_damage_uses_the_weapon_and_its_copied_stacks() {
     assert_eq!(t.get(w, "NormalizedMeleeDamage"), Value::Float(13.0));
 }
 
-/// A weapon without a type definition is `NotYet { NotRead }` (the note does not say what the native does then), and
-/// nothing is written; an evaluation the evaluator cannot do refuses before any write too.
+/// Hub ruling R1 (`NATIVE_INVENTORY_EQUIP_AND_ANIM_TREE.md` section 4.1): a weapon without a type definition is a
+/// typed `VmError::Script` before any write; an evaluation the evaluator cannot do refuses with `NotYet` before any
+/// write too.
 #[test]
 fn normalized_damage_without_a_type_or_with_an_unread_attribute_writes_nothing() {
     let mut t = Toy::new(ParityMode::Off);
@@ -511,7 +512,7 @@ fn normalized_damage_without_a_type_or_with_an_unread_attribute_writes_nothing()
     t.set(w, "NormalizedInstantHitDamage", Value::Float(7.0));
     let e = t.call("WillowGame.WillowWeapon.RecomputeNormalizedDamageValues", w).unwrap_err();
     let text = e.to_string();
-    assert_eq!(not_yet_kind(&e), Some(Missing::NotRead), "{text}");
+    assert!(matches!(e, VmError::Script { .. }), "{text}");
     assert!(text.contains("without a WeaponTypeDefinition"), "{text}");
     assert_eq!(t.get(w, "NormalizedInstantHitDamage"), Value::Float(7.0));
     // The melee base reads an attribute whose context resolver class is registered nowhere: the evaluator's NotYet,
@@ -565,12 +566,12 @@ fn the_monetary_value_reads_the_modifier_total_just_written() {
     assert_eq!(t.get(w, "MonetaryValue"), Value::Int(900), "read the new total, not the old 1.0 (which gives 100)");
 }
 
-/// Review of #428, item (b), and of #446: a negative scale goes to the divisor, and the combine takes the reciprocal
-/// of the divisor and multiplies, in single precision step by step: (0.1 + 0.1) x (1 / (1 - -0.1)) gives bits
-/// 0x3e3a2e8b. A direct single-precision division gives 0x3e3a2e8c, and so does computing in double and rounding once,
-/// so the test pins both the precision and the order of the operations.
+/// `NATIVE_INVENTORY_EQUIP_AND_ANIM_TREE.md` section 4.2: the modifier stack accumulates `pos_scale`, `neg_scale`,
+/// `pre_add`, and `post_add` in single precision, then evaluates the final combine
+/// `((1.0 + pos_scale) / (1.0 - neg_scale)) * (base + pre_add) + post_add` in double precision and rounds once to
+/// single precision: `(0.1 + 0.1) / (1.0 - -0.1)` yields `0x3e3a2e8c` (not the single-precision reciprocal `0x3e3a2e8b`).
 #[test]
-fn a_negative_scale_combines_in_single_precision() {
+fn a_negative_scale_combines_in_double_precision_from_single_accumulators() {
     let mut t = Toy::new(ParityMode::Off);
     let definition = t.definition("Test.Definition", 0.0, 1.0, 0.0, 0);
     let instant = t.init(0.1);
@@ -583,9 +584,7 @@ fn a_negative_scale_combines_in_single_precision() {
     t.set(w, "MeleeDamageModifierStack", Value::array(vec![]));
     t.call("WillowGame.WillowWeapon.RecomputeNormalizedDamageValues", w).unwrap();
     let Value::Float(v) = t.get(w, "NormalizedInstantHitDamage") else { panic!("not a float") };
-    assert_eq!(v.to_bits(), 0x3e3a_2e8b, "{v}");
-    let direct = (0.1f32 + 0.1f32) / (1.0f32 - -0.1f32);
-    assert_eq!(direct.to_bits(), 0x3e3a_2e8c, "{direct}");
+    assert_eq!(v.to_bits(), 0x3e3a_2e8c, "{v}");
     let double_once = ((f64::from(0.1f32) + f64::from(0.1f32)) / (1.0 - f64::from(-0.1f32))) as f32;
     assert_eq!(double_once.to_bits(), 0x3e3a_2e8c, "{double_once}");
 }
@@ -728,10 +727,10 @@ fn a_missing_output_is_refused_before_any_resolver_runs() {
     assert_eq!(t.get(m, "Value"), Value::Float(1.0), "the base resolver did not run");
 }
 
-/// Review r2 of #446, item 2: a bare None in `WeaponTypeDefinition` is an absent definition, so it is the caller's
-/// missing-definition `NotYet`, as an empty object reference is.
+/// Hub ruling R1: a bare None in `WeaponTypeDefinition` is an absent definition, so it is a typed `VmError::Script`
+/// before any write, as an empty object reference is.
 #[test]
-fn a_bare_none_type_definition_is_the_missing_definition_not_yet() {
+fn a_bare_none_type_definition_is_a_script_error() {
     let mut t = Toy::new(ParityMode::Off);
     let w = t.weapon(None, &[]);
     let class = t.vm.space.heap.get(w).unwrap().class;
@@ -742,6 +741,39 @@ fn a_bare_none_type_definition_is_the_missing_definition_not_yet() {
     let slot = t.vm.space.slot_mut(w, PropAddr::scalar(p)).unwrap();
     slot.struct_mut().unwrap().fields[at as usize] = Value::None;
     let e = t.call("WillowGame.WillowWeapon.RecomputeNormalizedDamageValues", w).unwrap_err();
-    assert_eq!(not_yet_kind(&e), Some(Missing::NotRead), "{e}");
+    assert!(matches!(e, VmError::Script { .. }), "{e}");
     assert!(e.to_string().contains("without a WeaponTypeDefinition"), "{e}");
+}
+
+/// Wave 3 Class E hardening (#869): non-finite modifier values, non-finite base values, and overflowing combined
+/// normalized damage values refuse write-free with `VmError::Script`.
+#[test]
+fn non_finite_normalized_damage_inputs_and_overflow_refuse_write_free() {
+    // 1. Non-finite modifier value refuses write-free.
+    let mut t = Toy::new(ParityMode::Off);
+    let definition = t.definition("Test.Definition", 0.0, 1.0, 0.0, 0);
+    let instant = t.init(10.0);
+    t.set(definition, "NormalizedInstantHitDamage", instant);
+    let melee = t.init(5.0);
+    t.set(definition, "NormalizedMeleeDamage", melee);
+    let w = t.weapon(Some(definition), &[]);
+    let bad_mod = t.modifier("BadMod", 0, f32::NAN);
+    t.set(w, "InstantHitDamageModifierStack", Value::array(vec![bad_mod]));
+    t.set(w, "MeleeDamageModifierStack", Value::array(vec![]));
+    let before = t.vm.space.heap.committed_writes();
+    let e = t.call("WillowGame.WillowWeapon.RecomputeNormalizedDamageValues", w).unwrap_err();
+    assert!(matches!(e, VmError::Script { .. }), "{e}");
+    assert_eq!(t.vm.space.heap.committed_writes(), before, "zero writes on NaN modifier");
+
+    // 2. Finite inputs whose combined `(pre * scale + post_add) as f32` overflows to Inf refuse write-free.
+    let big_mod = t.modifier("BigScale", 0, 10.0);
+    t.set(w, "InstantHitDamageModifierStack", Value::array(vec![big_mod]));
+    let huge = t.init(f32::MAX);
+    t.set(definition, "NormalizedInstantHitDamage", huge);
+    let before = t.vm.space.heap.committed_writes();
+    let e = t.call("WillowGame.WillowWeapon.RecomputeNormalizedDamageValues", w).unwrap_err();
+    assert!(matches!(e, VmError::Script { .. }), "{e}");
+    assert!(e.to_string().contains("not finite"), "{e}");
+    assert_eq!(t.vm.space.heap.committed_writes(), before, "zero writes on combined overflow");
+    assert_eq!(t.get(w, "NormalizedInstantHitDamage"), Value::Float(0.0));
 }

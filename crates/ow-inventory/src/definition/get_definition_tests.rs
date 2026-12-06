@@ -197,7 +197,7 @@ fn the_field_is_chosen_by_class_not_by_which_is_set() {
 #[test]
 fn base_engine_weapon_and_non_weapon_non_item_descendants_answer_none_quietly() {
     let mut w = world(ParityMode::Off);
-    for path in [INVENTORY_BASE, "Engine.Weapon", "Test.CustomWeapon", "Test.OtherInventory"] {
+    for path in [INVENTORY_BASE, WEAPON_BASE, "Test.CustomWeapon", "Test.OtherInventory"] {
         let o = w.obj(path);
         let before = (w.vm.space.heap.committed_writes(), w.vm.rng.draws());
         assert_eq!(w.call(o).unwrap(), Value::Object(None), "{path}");
@@ -206,7 +206,7 @@ fn base_engine_weapon_and_non_weapon_non_item_descendants_answer_none_quietly() 
         assert!(w.vm.log.is_empty(), "{path}: no diagnostic: {:?}", w.vm.log);
     }
     // Slotless stand-in on base / Engine.Weapon is never dereferenced and returns None cleanly.
-    let ew_cls = w.vm.space.classes.by_path("Engine.Weapon").unwrap();
+    let ew_cls = w.vm.space.classes.by_path(WEAPON_BASE).unwrap();
     let lazy_ew = w
         .vm
         .space

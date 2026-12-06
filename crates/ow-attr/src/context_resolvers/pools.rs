@@ -155,6 +155,7 @@ impl ContextResolver for WeaponResourcePool {
             let Some(prop) = space.prop(class, "bOffHand") else {
                 return Err(not_declared(space, s, "bOffHand", WHO));
             };
+            crate::eval::check_not_skipped(space, parts.defs.as_deref(), s, prop, "bOffHand")?;
             // The installed `Engine.Weapon` declares `bOffHand` as a byte, and its script only compares it with 0
             // (lane FIX-EQUIP-NATIVES): nonzero is the off hand. A bool is taken too (an invented class may declare
             // one).

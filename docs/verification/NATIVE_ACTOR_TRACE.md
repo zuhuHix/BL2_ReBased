@@ -298,9 +298,18 @@ never pushed): ok 4, notyet 9, error 1 of 14. Link 9 still passes 1 of 2 steps.
    - the world check's own body (how level and actor hits are merged, what actor a level hit returns, whether the
      source actor's primitives are skipped, and what each added extra bit means). Read since for the source actor:
      its primitives, its `Owner` chain and the actors it owns are skipped (NATIVE_FLOOR_TRACE_FLAGS.md section 4);
-   - the source virtual for classes other than `WillowAIPawn`;
-   - the `HitInfo` fill;
-   - the bullet listeners.
+     read since for level-hit `WorldInfo`, shortening scale, `ExtraTraceFlags`, `HitInfo`, and bullet listeners in
+     [NATIVE_PHASELOCK_TARGET_AND_ACTOR_TRACE_GAPS.md](NATIVE_PHASELOCK_TARGET_AND_ACTOR_TRACE_GAPS.md) sections 3.1
+     and 3.3 (decision `2026-12-05-78`);
+   - the source virtual for classes other than `WillowAIPawn` *(read since across all 322 `Actor` classes in
+     [NATIVE_PHASELOCK_TARGET_AND_ACTOR_TRACE_GAPS.md](NATIVE_PHASELOCK_TARGET_AND_ACTOR_TRACE_GAPS.md) section 3.2,
+     decision `2026-12-05-78`)*;
+   - the `HitInfo` fill *(read since in
+     [NATIVE_PHASELOCK_TARGET_AND_ACTOR_TRACE_GAPS.md](NATIVE_PHASELOCK_TARGET_AND_ACTOR_TRACE_GAPS.md) section 3.1,
+     decision `2026-12-05-78`)*;
+   - the bullet listeners *(read since in
+     [NATIVE_PHASELOCK_TARGET_AND_ACTOR_TRACE_GAPS.md](NATIVE_PHASELOCK_TARGET_AND_ACTOR_TRACE_GAPS.md) section 3.1,
+     decision `2026-12-05-78`)*.
 2. **The headless world:** `NoLevel` holds no bounds, so T5 stops link 9 at a primitive that passes section 5's
    test. Link 9 has none so far: the controller's cylinder fails it.
 3. **UNVERIFIED:** that the blocking bit's effect is the swap in section 1. The bit names are `trace_filter.rs`'s,

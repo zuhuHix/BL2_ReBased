@@ -2928,7 +2928,13 @@ mod mind_part {
             let before = x.vm().space.heap.committed_writes();
             let e = recalc(&mut x, mind).unwrap_err();
             let VmError::NotYet(n) = &e else { panic!("{e:?}") };
-            assert_eq!((n.missing.clone(), n.what.as_ref()), (Missing::NotRead, "the spawn's pawn balance: none (an invented refusal)"));
+            assert_eq!(
+                (n.missing.clone(), n.what.as_ref()),
+                (
+                    Missing::LayerAbsent(crate::spawn_balance::FACTORY_LAYER),
+                    "the spawn's pawn balance: none (an invented refusal)"
+                )
+            );
             assert_eq!(x.vm().space.heap.committed_writes(), before);
             assert_eq!(x.noted(pool), rebased);
             let balance = x.new_obj("Thing");
@@ -3000,7 +3006,7 @@ mod mind_order {
             let before = x.vm().space.heap.committed_writes();
             let e = x.call("WillowMind.RecalculateAttributeInitializedState", Some(mind), vec![]).unwrap_err();
             let VmError::NotYet(n) = &e else { panic!("{e:?}") };
-            assert_eq!((n.missing.clone(), n.what.as_ref()), (Missing::NotRead, crate::spawn_balance::NOT_LOADED));
+            assert_eq!((n.missing.clone(), n.what.as_ref()), (Missing::NotPorted, crate::spawn_balance::NOT_LOADED));
             assert_eq!(x.vm().space.heap.committed_writes(), before, "nothing written");
         });
     }
@@ -4040,7 +4046,7 @@ mod resource_pool_gaps {
                 matches!(
                     err,
                     ow_attr::api::AttrError::NotYet(ref n)
-                        if n.missing == ow_core::Missing::NotRead && !ow_core::notyet::is_partial_writes(&n.what)
+                        if n.missing == ow_core::Missing::NotPorted && !ow_core::notyet::is_partial_writes(&n.what)
                 ),
                 "load_free refuses unloaded resolver write-free: {err:?}"
             );
@@ -4062,7 +4068,7 @@ mod resource_pool_gaps {
                 matches!(
                     err,
                     ow_attr::api::AttrError::NotYet(ref n)
-                        if n.missing == ow_core::Missing::NotRead && !ow_core::notyet::is_partial_writes(&n.what)
+                        if n.missing == ow_core::Missing::NotPorted && !ow_core::notyet::is_partial_writes(&n.what)
                 ),
                 "load_free refuses unloaded Resource.ResourceContextResolver write-free: {err:?}"
             );
@@ -4777,7 +4783,7 @@ mod resource_pool_gaps {
             );
             assert_eq!(Counters::read(&w.vm), before, "0 heap writes / 0 loads on resident PlayerController query");
 
-            // 2. Unresolved interface table entry refuses NotRead load-free without mutating DefStore.
+            // 2. Unresolved interface table entry refuses LayerAbsent("ow-defs") load-free without mutating DefStore.
             let unresolved_ctrl = ow_vm::interp::instantiate_from_defaults(&mut w.vm, unresolved_cls).unwrap();
             let before_unres = Counters::read(&w.vm);
             let err = w
@@ -4785,8 +4791,8 @@ mod resource_pool_gaps {
                 .engine_query(EngineQuery::ResourcePool { resource: res }, unresolved_ctrl)
                 .unwrap_err();
             assert!(
-                matches!(err, AttrError::NotYet(ref n) if n.missing == Missing::NotRead && n.what.contains("unresolved entry")),
-                "unresolved interface entry must refuse NotRead load-free, got {err:?}"
+                matches!(err, AttrError::NotYet(ref n) if n.missing == Missing::LayerAbsent("ow-defs") && n.what.contains("unresolved entry")),
+                "unresolved interface entry must refuse LayerAbsent(\"ow-defs\") load-free, got {err:?}"
             );
             assert_eq!(Counters::read(&w.vm), before_unres, "0 heap writes / 0 loads on unresolved interface refusal");
 
@@ -5141,6 +5147,305 @@ mod resource_pool_gaps {
                     matches!(err, AttrError::NotYet(ref n) if n.missing == Missing::NotPorted && n.what.contains("no read-only implementation")),
                     "unpaired PlayerController handler must refuse NotPorted, got {err:?}"
                 );
+                assert_eq!(Counters::read(&vm), before, "0 writes / 0 loads");
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        });
+    }
+
+    #[test]
+    fn sol_r2_read_only_proficiency_and_status_effects_dispatch_through_resource_pool() {
+        use ow_object::heap::Origin;
+        use ow_object::layout::PropertyDecl;
+        use ow_package::testkit::reflect::{CLASS_INTERFACE, ClassBodySpec, Declarations, class_body};
+
+        run(|| {
+            let status_willow_pkg = || {
+                let mut d = Declarations::with_imports(&["Class", "Function", "StructProperty"]);
+                let base_body = class_body(&mut d.p, &ClassBodySpec::new(0, 1, 2));
+                let base = d.p.add_export(0, "TestBase", base_body);
+                d.default_object(base, "TestBase");
+                let iface = d.real_class("IStatusEffectTarget", base, base, 2 | CLASS_INTERFACE, &[], None);
+                d.real_class("StatusEffectsComponent", base, base, 2, &[], None);
+                d.real_class("StatusTargetActor", base, base, 2, &[iface], None);
+                d.build()
+            };
+
+            // 1. CurrentProficiencySkillDefinition through EngineQuery::ResourcePool:
+            //    (a) unregistered -> LayerAbsent (NOT NotPorted);
+            //    (b) ordinary-only handler -> NotPorted ("no read-only implementation");
+            //    (c) registered with read-only handler -> resolves pool cleanly with 0 writes / 0 loads.
+            #[derive(Clone, Copy)]
+            enum RegMode {
+                None,
+                OrdinaryOnly,
+                WithReadOnly,
+            }
+            for mode in [RegMode::None, RegMode::OrdinaryOnly, RegMode::WithReadOnly] {
+                let dir = std::env::temp_dir().join(format!(
+                    "ow-pools-sol-r2-prof-{}-{}",
+                    std::process::id(),
+                    NEXT.fetch_add(1, Ordering::Relaxed)
+                ));
+                let _ = std::fs::remove_dir_all(&dir);
+                let bytes = package();
+                let willow = willow_package();
+                let defs = DefStore::from_synthetic(
+                    &dir,
+                    &[("Engine.upk", &bytes), ("WillowGame.upk", &willow)],
+                    IdentityPolicy::FirstInScanOrder,
+                    ParityMode::Off,
+                )
+                .unwrap();
+                let attrs = Rc::new(AttributeSystem::standard().unwrap());
+                let mut vm = Vm::new(ObjectSpace::new(), defs, attrs, ParityMode::Off);
+                let obj_cls = vm.find_class("Engine.Object").unwrap();
+                let actor_cls = vm.find_class("Engine.Actor").unwrap();
+                let ctrl_cls = vm.find_class("Engine.Controller").unwrap();
+                let mgr_cls = vm.find_class("Engine.ResourcePoolManager").unwrap();
+                let pool_cls = vm.find_class("Engine.ResourcePool").unwrap();
+                let res_cls = vm.find_class("Engine.ResourceDefinition").unwrap();
+
+                let prop = |s: &mut ObjectSpace, name: &str, kind: PropKind| {
+                    PropertyDecl::new(s.names.intern(name), kind)
+                };
+                let obj_kind = PropKind::Object { class: obj_cls };
+                let wi_props = vec![prop(&mut vm.space, "Game", obj_kind.clone())];
+                let wi_cls = vm
+                    .space
+                    .classes
+                    .define("Test.ProfWorldInfo", Some(actor_cls), wi_props)
+                    .unwrap();
+                let wg_props = vec![
+                    prop(&mut vm.space, "GlobalSkillManager", obj_kind.clone()),
+                    prop(&mut vm.space, "Role", PropKind::Byte { enum_: None }),
+                ];
+                let wg_cls = vm
+                    .space
+                    .classes
+                    .define("WillowGame.WillowGameInfo", Some(actor_cls), wg_props)
+                    .unwrap();
+                let smgr_props = vec![prop(
+                    &mut vm.space,
+                    "ActiveSkills",
+                    PropKind::Array(Box::new(obj_kind.clone())),
+                )];
+                let skill_mgr_cls = vm
+                    .space
+                    .classes
+                    .define("WillowGame.SkillEffectManager", Some(obj_cls), smgr_props)
+                    .unwrap();
+                let skill_props = vec![
+                    prop(&mut vm.space, "Definition", obj_kind.clone()),
+                    prop(&mut vm.space, "SkillInstigator", obj_kind.clone()),
+                ];
+                // Inherit Engine.Controller (an IResourcePoolProvider) so EngineQuery::ResourcePool resolves through
+                // CurrentProficiencySkillAttributeContextResolver -> Skill -> ResourcePoolManager -> Some(pool).
+                let skill_cls = vm
+                    .space
+                    .classes
+                    .define("WillowGame.Skill", Some(ctrl_cls), skill_props)
+                    .unwrap();
+                let skill_def_cls = vm
+                    .space
+                    .classes
+                    .define("WillowGame.SkillDefinition", Some(obj_cls), Vec::new())
+                    .unwrap();
+                let tree_cls = vm
+                    .space
+                    .classes
+                    .define("WillowGame.PlayerSkillTree", Some(obj_cls), Vec::new())
+                    .unwrap();
+                let wpc_props = vec![
+                    prop(&mut vm.space, "WorldInfo", PropKind::Object { class: wi_cls }),
+                    prop(&mut vm.space, "PlayerSkillTree", PropKind::Object { class: tree_cls }),
+                ];
+                let wpc_cls = vm
+                    .space
+                    .classes
+                    .define("WillowGame.WillowPlayerController", Some(ctrl_cls), wpc_props)
+                    .unwrap();
+                let prof_res_cls = vm
+                    .space
+                    .classes
+                    .define(
+                        "WillowGame.CurrentProficiencySkillAttributeContextResolver",
+                        Some(obj_cls),
+                        Vec::new(),
+                    )
+                    .unwrap();
+
+                let query = crate::query::install(&mut vm).unwrap();
+                let _actors = vm.add_service(Actors::new(actor_cls)).unwrap();
+                super::Pack.register(&mut vm).unwrap();
+
+                let wi = vm.space.alloc(wi_cls, "WI", None, Origin::Runtime).unwrap();
+                let wg = vm.space.alloc(wg_cls, "WG", None, Origin::Runtime).unwrap();
+                let smgr = vm.space.alloc(skill_mgr_cls, "SMgr", None, Origin::Runtime).unwrap();
+                let tree = vm.space.alloc(tree_cls, "Tree", None, Origin::Runtime).unwrap();
+                let wpc = vm.space.alloc(wpc_cls, "Wpc", None, Origin::Runtime).unwrap();
+                let pdef = vm.space.alloc(skill_def_cls, "Prof_SMG", None, Origin::Runtime).unwrap();
+                let skill = vm.space.alloc(skill_cls, "ActiveProfSkill", None, Origin::Runtime).unwrap();
+                let mgr = vm.space.alloc(mgr_cls, "PoolMgr", None, Origin::Runtime).unwrap();
+                let pool = vm.space.alloc(pool_cls, "ProfPool", None, Origin::Runtime).unwrap();
+                let res = vm.space.alloc(res_cls, "ProfResDef", None, Origin::Runtime).unwrap();
+                let prof_res = vm.space.alloc(prof_res_cls, "ProfRes", None, Origin::Runtime).unwrap();
+
+                set_field(&mut vm.space, wi, "Game", Value::Object(Some(wg))).unwrap();
+                set_field(&mut vm.space, wg, "GlobalSkillManager", Value::Object(Some(smgr))).unwrap();
+                set_field(&mut vm.space, wpc, "WorldInfo", Value::Object(Some(wi))).unwrap();
+                set_field(&mut vm.space, wpc, "PlayerSkillTree", Value::Object(Some(tree))).unwrap();
+                set_field(&mut vm.space, skill, "Definition", Value::Object(Some(pdef))).unwrap();
+                set_field(&mut vm.space, skill, "SkillInstigator", Value::Object(Some(wpc))).unwrap();
+                set_field(&mut vm.space, skill, "ResourcePoolManager", Value::Object(Some(mgr))).unwrap();
+                set_field(&mut vm.space, smgr, "ActiveSkills", Value::array(vec![Value::Object(Some(skill))])).unwrap();
+                set_field(&mut vm.space, res, "ResourceContextResolver", Value::Object(Some(prof_res))).unwrap();
+                set_slot(&mut vm.space, mgr, 0, Some(pool)).unwrap();
+                vm.service::<PoolMaps>().unwrap().borrow_mut().set(mgr, res, 0);
+
+                match mode {
+                    RegMode::None => {}
+                    RegMode::OrdinaryOnly => {
+                        let ord: crate::query::QueryFn =
+                            Rc::new(move |_, s, _| Ok((s == tree).then_some(pdef)));
+                        query
+                            .borrow_mut()
+                            .register(QueryKind::CurrentProficiencySkillDefinition, ord)
+                            .unwrap();
+                    }
+                    RegMode::WithReadOnly => {
+                        let ord: crate::query::QueryFn =
+                            Rc::new(move |_, s, _| Ok((s == tree).then_some(pdef)));
+                        let ro: crate::query::ReadOnlyQueryFn =
+                            Rc::new(move |_, s, _, _| Ok((s == tree).then_some(pdef)));
+                        query
+                            .borrow_mut()
+                            .register_with_read_only(QueryKind::CurrentProficiencySkillDefinition, ord, ro)
+                            .unwrap();
+                    }
+                }
+
+                let before = Counters::read(&vm);
+                let out = vm.engine_query(EngineQuery::ResourcePool { resource: res }, wpc);
+                match mode {
+                    RegMode::None => assert!(
+                        matches!(out, Err(AttrError::NotYet(ref n)) if matches!(n.missing, Missing::LayerAbsent(_))),
+                        "unregistered CurrentProficiencySkillDefinition must return LayerAbsent, got {out:?}"
+                    ),
+                    RegMode::OrdinaryOnly => assert!(
+                        matches!(out, Err(AttrError::NotYet(ref n)) if n.missing == Missing::NotPorted && n.what.contains("no read-only implementation")),
+                        "unpaired CurrentProficiencySkillDefinition must return NotPorted, got {out:?}"
+                    ),
+                    RegMode::WithReadOnly => assert_eq!(
+                        out.unwrap(),
+                        Some(pool),
+                        "read-only CurrentProficiencySkillDefinition must resolve pool"
+                    ),
+                }
+                assert_eq!(Counters::read(&vm), before, "0 writes / 0 loads");
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+
+            // 2. StatusEffectsComponent through EngineQuery::ResourcePool:
+            for mode in [RegMode::None, RegMode::OrdinaryOnly, RegMode::WithReadOnly] {
+                let dir = std::env::temp_dir().join(format!(
+                    "ow-pools-sol-r2-status-{}-{}",
+                    std::process::id(),
+                    NEXT.fetch_add(1, Ordering::Relaxed)
+                ));
+                let _ = std::fs::remove_dir_all(&dir);
+                let bytes = package();
+                let willow = status_willow_pkg();
+                let defs = DefStore::from_synthetic(
+                    &dir,
+                    &[("Engine.upk", &bytes), ("WillowGame.upk", &willow)],
+                    IdentityPolicy::FirstInScanOrder,
+                    ParityMode::Off,
+                )
+                .unwrap();
+                let attrs = Rc::new(AttributeSystem::standard().unwrap());
+                let mut vm = Vm::new(ObjectSpace::new(), defs, attrs, ParityMode::Off);
+                let obj_cls = vm.find_class("Engine.Object").unwrap();
+                let actor_cls = vm.find_class("Engine.Actor").unwrap();
+                let ctrl_cls = vm.find_class("Engine.Controller").unwrap();
+                let mgr_cls = vm.find_class("Engine.ResourcePoolManager").unwrap();
+                let pool_cls = vm.find_class("Engine.ResourcePool").unwrap();
+                let res_cls = vm.find_class("Engine.ResourceDefinition").unwrap();
+
+                let iface_cls = vm.find_class("WillowGame.IStatusEffectTarget").unwrap();
+                let _comp_cls = vm.find_class("WillowGame.StatusEffectsComponent").unwrap();
+                let target_cls = vm.find_class("WillowGame.StatusTargetActor").unwrap();
+                {
+                    let (code, store) = vm.defs.code_mut();
+                    for cid in [target_cls, iface_cls] {
+                        if let Some(k) = code.key_of(cid) {
+                            code.resolve_interfaces(store, k);
+                        }
+                    }
+                }
+                let status_res_cls = vm
+                    .space
+                    .classes
+                    .define("WillowGame.StatusEffectChanceModifierResolver", Some(obj_cls), Vec::new())
+                    .unwrap();
+
+                let query = crate::query::install(&mut vm).unwrap();
+                let _actors = vm.add_service(Actors::new(actor_cls)).unwrap();
+                super::Pack.register(&mut vm).unwrap();
+
+                let target = vm.space.alloc(target_cls, "Target", None, Origin::Runtime).unwrap();
+                // Return a Controller (an IResourcePoolProvider) from the synthetic StatusEffectsComponent handler
+                // so EngineQuery::ResourcePool resolves all the way to Some(pool).
+                let comp = vm.space.alloc(ctrl_cls, "CompProvider", None, Origin::Runtime).unwrap();
+                let mgr = vm.space.alloc(mgr_cls, "PoolMgr", None, Origin::Runtime).unwrap();
+                let pool = vm.space.alloc(pool_cls, "StatusPool", None, Origin::Runtime).unwrap();
+                let res = vm.space.alloc(res_cls, "StatusResDef", None, Origin::Runtime).unwrap();
+                let status_res = vm.space.alloc(status_res_cls, "StatusRes", None, Origin::Runtime).unwrap();
+
+                set_field(&mut vm.space, comp, "ResourcePoolManager", Value::Object(Some(mgr))).unwrap();
+                set_field(&mut vm.space, res, "ResourceContextResolver", Value::Object(Some(status_res))).unwrap();
+                set_slot(&mut vm.space, mgr, 0, Some(pool)).unwrap();
+                vm.service::<PoolMaps>().unwrap().borrow_mut().set(mgr, res, 0);
+
+                match mode {
+                    RegMode::None => {}
+                    RegMode::OrdinaryOnly => {
+                        let ord: crate::query::QueryFn =
+                            Rc::new(move |_, s, _| Ok((s == target).then_some(comp)));
+                        query
+                            .borrow_mut()
+                            .register(QueryKind::StatusEffectsComponent, ord)
+                            .unwrap();
+                    }
+                    RegMode::WithReadOnly => {
+                        let ord: crate::query::QueryFn =
+                            Rc::new(move |_, s, _| Ok((s == target).then_some(comp)));
+                        let ro: crate::query::ReadOnlyQueryFn =
+                            Rc::new(move |_, s, _, _| Ok((s == target).then_some(comp)));
+                        query
+                            .borrow_mut()
+                            .register_with_read_only(QueryKind::StatusEffectsComponent, ord, ro)
+                            .unwrap();
+                    }
+                }
+
+                let before = Counters::read(&vm);
+                let out = vm.engine_query(EngineQuery::ResourcePool { resource: res }, target);
+                match mode {
+                    RegMode::None => assert!(
+                        matches!(out, Err(AttrError::NotYet(ref n)) if matches!(n.missing, Missing::LayerAbsent(_))),
+                        "unregistered StatusEffectsComponent must return LayerAbsent, got {out:?}"
+                    ),
+                    RegMode::OrdinaryOnly => assert!(
+                        matches!(out, Err(AttrError::NotYet(ref n)) if n.missing == Missing::NotPorted && n.what.contains("no read-only implementation")),
+                        "unpaired StatusEffectsComponent must return NotPorted, got {out:?}"
+                    ),
+                    RegMode::WithReadOnly => assert_eq!(
+                        out.unwrap(),
+                        Some(pool),
+                        "read-only StatusEffectsComponent must resolve pool"
+                    ),
+                }
                 assert_eq!(Counters::read(&vm), before, "0 writes / 0 loads");
                 let _ = std::fs::remove_dir_all(&dir);
             }

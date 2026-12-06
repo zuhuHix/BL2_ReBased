@@ -175,11 +175,14 @@ pub fn enable_headless_weapon_presentation_no_op(vm: &mut Vm) -> Result<(), VmEr
     Ok(())
 }
 
-/// Turns on `#574`'s pickup-at-rest service (`ow_inventory::pickup_take::AtRestBodyPose`) in `ParityMode::Off`,
-/// logging [`PICKUP_AT_REST_RB_INPUT`] (Hub ruling R3 of decision `2026-12-04-32`). Refuses in `Reference` or
-/// if already enabled.
+/// Turns on L5 pickup-at-rest RB no-op (`ow_inventory::attach_mesh::pickup_rb::L5PickupAtRestRbNoOp` and `#574`'s
+/// `ow_inventory::pickup_take::AtRestBodyPose`) in `ParityMode::Off`, logging [`PICKUP_AT_REST_RB_INPUT`] (Hub ruling
+/// R3 of decision `2026-12-04-32`). Refuses in `Reference` or if already enabled.
 pub fn enable_pickup_at_rest_rb_no_op(vm: &mut Vm) -> Result<(), VmError> {
-    ow_inventory::pickup_take::enable_at_rest_body_pose(vm)?;
+    ow_inventory::attach_mesh::pickup_rb::enable_l5_pickup_at_rest_rb_no_op(vm)?;
+    if vm.service::<AtRestBodyPose>().is_none() {
+        ow_inventory::pickup_take::enable_at_rest_body_pose(vm)?;
+    }
     vm.log.push(PICKUP_AT_REST_RB_INPUT.to_string());
     Ok(())
 }
@@ -862,88 +865,21 @@ fn detach_from_any_native(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     Ok(Value::None)
 }
 
-struct PreparedActorDetach {
-    p_components: PropId,
-    filtered: Value,
-    comp: ObjRef,
-    p_owner: PropId,
-    p_scene: PropId,
-    zero_scene: Value,
-}
-
 fn preflight_actor_detach(
     vm: &Vm,
     actor: ObjRef,
     ex: Option<ObjRef>,
     what: &str,
-) -> Result<Option<PreparedActorDetach>, VmError> {
-    resident(vm, actor, what)?;
-    if !is_a(vm, actor, ACTOR_CLASS)? {
-        return Err(bad(what, "receiver is not an Engine.Actor"));
-    }
-    let Some(ex) = ex else {
-        return Ok(None);
-    };
-    let (p_components, kind) = scalar_prop(vm, actor, "Components", what)?;
-    let PropKind::Array(elem_kind) = kind else {
-        return Err(bad(what, format!("Components is declared as {kind:?}, not an array")));
-    };
-    if !matches!(*elem_kind, PropKind::Object { .. }) {
-        return Err(bad(what, format!("Components element is {elem_kind:?}, not an object")));
-    }
-    let val = vm.space.read(actor, PropAddr::scalar(p_components))?;
-    let elems = val
-        .elements()
-        .ok_or_else(|| bad(what, format!("Components holds {}, not an array", val.kind_name())))?;
-    let mut found = false;
-    let mut kept = Vec::with_capacity(elems.len());
-    for e in elems {
-        match e {
-            Value::Object(Some(o)) if *o == ex => found = true,
-            Value::Object(_) | Value::None => kept.push(e.clone()),
-            other => return Err(bad(what, format!("Components entry holds {}, not an object", other.kind_name()))),
-        }
-    }
-    if !found {
-        return Ok(None);
-    }
-    resident(vm, ex, what)?;
-    if !is_a(vm, ex, ACTOR_COMPONENT_CLASS)? {
-        return Err(bad(what, "ExComponent is not an Engine.ActorComponent"));
-    }
-    let (_, attached) = read_bool(vm, ex, "bAttached", what)?;
-    let (p_owner, _) = read_object(vm, ex, "Owner", what)?;
-    let (p_scene, scene_kind) = scalar_prop(vm, ex, "Scene", what)?;
-    if !matches!(scene_kind, PropKind::Struct(_)) {
-        return Err(bad(what, format!("Scene is declared as {scene_kind:?}, not a struct")));
-    }
-    let scene_val = vm.space.read(ex, PropAddr::scalar(p_scene))?;
-    if attached || !is_zero(scene_val, what)? {
-        return Err(NotYet::layer_absent(ACTOR_DETACH_ATTACHED, SCENE_DETACH_LAYER, RECORD).into());
-    }
-    let filtered = Value::Array(Rc::new(kept));
-    let zero_scene = vm.space.classes.zero_value(&scene_kind);
-    check_write_at(vm, actor, PropAddr::scalar(p_components), &filtered, what)?;
-    check_write_at(vm, ex, PropAddr::scalar(p_owner), &Value::Object(None), what)?;
-    check_write_at(vm, ex, PropAddr::scalar(p_scene), &zero_scene, what)?;
-    Ok(Some(PreparedActorDetach {
-        p_components,
-        filtered,
-        comp: ex,
-        p_owner,
-        p_scene,
-        zero_scene,
-    }))
+) -> Result<Option<ow_inventory::attach_mesh::PreparedActorDetach>, VmError> {
+    ow_inventory::attach_mesh::preflight_actor_detach(vm, actor, ex, what, RECORD)
 }
 
-fn commit_actor_detach(vm: &mut Vm, actor: ObjRef, plan: PreparedActorDetach) -> Result<(), VmError> {
-    vm.space
-        .write(actor, PropAddr::scalar(plan.p_components), plan.filtered)?;
-    vm.space
-        .write(plan.comp, PropAddr::scalar(plan.p_owner), Value::Object(None))?;
-    vm.space
-        .write(plan.comp, PropAddr::scalar(plan.p_scene), plan.zero_scene)?;
-    Ok(())
+fn commit_actor_detach(
+    vm: &mut Vm,
+    actor: ObjRef,
+    plan: ow_inventory::attach_mesh::PreparedActorDetach,
+) -> Result<(), VmError> {
+    ow_inventory::attach_mesh::commit_actor_detach(vm, actor, plan)
 }
 
 /// `Actor.DetachComponent(ActorComponent ExComponent)` (UNVERIFIED in game): removes all occurrences of
