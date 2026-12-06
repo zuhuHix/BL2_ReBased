@@ -220,6 +220,7 @@ struct Set {
     name: &'static str,
     class: &'static str,
     members: Vec<&'static str>,
+    sub_sets: Vec<&'static str>,
     next: Option<&'static str>,
     can_complete: bool,
     auto: bool,
@@ -230,6 +231,7 @@ fn set(name: &'static str, members: Vec<&'static str>, next: Option<&'static str
         name,
         class: "MissionObjectiveSetDefinition",
         members,
+        sub_sets: Vec::new(),
         next,
         can_complete,
         auto,
@@ -363,6 +365,13 @@ fn mission_package(m: &Mission) -> Vec<u8> {
             members.extend(lookup(member).to_le_bytes());
         }
         payload.extend(p.array_tag("ObjectiveDefinitions", s.members.len() as i32, &members));
+        if !s.sub_sets.is_empty() {
+            let mut subs = Vec::new();
+            for sub in &s.sub_sets {
+                subs.extend(lookup(sub).to_le_bytes());
+            }
+            payload.extend(p.array_tag("ObjectiveSetDefinitions", s.sub_sets.len() as i32, &subs));
+        }
         if let Some(next) = s.next {
             payload.extend(p.object_tag("NextSet", lookup(next)));
         }
@@ -384,7 +393,9 @@ fn mission_package(m: &Mission) -> Vec<u8> {
         obj_refs.extend(r.to_le_bytes());
     }
     mission_tags.extend(p.array_tag("ObjectiveDefs", objectives.len() as i32, &obj_refs));
-    mission_tags.extend(p.object_tag("InitialObjectiveSet", lookup(m.initial)));
+    if !m.initial.is_empty() {
+        mission_tags.extend(p.object_tag("InitialObjectiveSet", lookup(m.initial)));
+    }
     mission_tags.extend(p.bool_tag("bActivateInitialObjectiveSet", m.activate_initial));
     mission_tags.extend(p.str_tag("MissionName", "Toy mission"));
     if m.repeatable {
@@ -1400,4 +1411,237 @@ fn a_failing_status_hook_unwinds_the_status_routine() {
     assert!(m.drain().iter().all(|x| x.kind != EffectKind::StatusChanged), "no status-changed effect");
     assert!(noted.borrow().is_empty(), "no observer ran");
     assert!(!m.kickoff_pending(), "no kickoff record");
+}
+
+/// Sol r3 High #1 (`crates/ow-mission/src/tracker.rs`): after an objective sub-set (id 5) or collection (id 6)
+/// callback mutates mission state (`active_set` or `active_sub_sets`), `evaluate_set` refreshes live tracker state
+/// instead of continuing to operate on the stale active-set / sub-set reference.
+#[test]
+fn sol_r3_subset_id5_and_collection_id6_callbacks_refresh_active_set() {
+    // 1. Sub-set id 5 callback advances primary active_set from SetCol -> SetAfter:
+    //    must NOT fire SetCol id 6 or overwrite SetAfter with ReadyToTurnIn.
+    {
+        let mut col = set("SetCol", vec![], Some("SetAfter"), true, false);
+        col.class = "MissionObjectiveSetCollectionDefinition";
+        col.sub_sets = vec!["SubA"];
+        let mission = Mission {
+            objectives: vec![obj("ObjA", 1), obj("ObjAfter", 1)],
+            sets: vec![
+                col,
+                set("SubA", vec!["ObjA"], None, true, false),
+                set("SetAfter", vec!["ObjAfter"], None, true, false),
+            ],
+            initial: "SetCol",
+            activate_initial: true,
+            behaviors: vec![
+                beh("AdvAfter", "Behavior_AdvanceObjectiveSet", vec![Tag::Obj("ObjectiveSetToAdvanceTo", "SetAfter")]),
+                remote("ColDone"),
+            ],
+            events: vec![
+                ("SubA", vec![(link::SET_COMPLETED, "AdvAfter")]),
+                ("SetCol", vec![(link::COLLECTION_COMPLETED, "RColDone")]),
+            ],
+            weapon_objective: None,
+            stage_region: false,
+            dependency: None,
+            dependencies: vec![],
+            provider: true,
+            repeatable: false,
+            plot_critical: false,
+        };
+        let mut env = Env::new(&mission);
+        let m = env.mission();
+        assert!(m.accept(&mut env.vm, &DetSet::new()).unwrap());
+        assert_eq!(m.active_set(), "ToyMission.SetCol");
+        m.drain();
+
+        assert!(m.update_objective(&mut env.vm, "ObjA", 0).unwrap());
+        let fx = short(&m.drain());
+        assert_eq!(m.status(), Status::Active, "id 5 switch to SetAfter must not be overwritten by stale SetCol");
+        assert_eq!(m.active_set(), "ToyMission.SetAfter");
+        assert!(!fx.contains(&"R:ColDone".to_string()), "stale SetCol id 6 must not fire after id 5 switched sets: {fx:?}");
+    }
+
+    // 2. Sub-set id 5 callback advances SubA -> SubA2 inside SetCol (mutating active_sub_sets while keeping SetCol):
+    //    evaluate_set refreshes active_sub_sets, sees incomplete SubA2, and does NOT fire SetCol id 6 / ReadyToTurnIn.
+    {
+        let mut col = set("SetCol", vec![], None, true, false);
+        col.class = "MissionObjectiveSetCollectionDefinition";
+        col.sub_sets = vec!["SubA"];
+        let mission = Mission {
+            objectives: vec![obj("ObjA", 1), obj("ObjA2", 1)],
+            sets: vec![
+                col,
+                set("SubA", vec!["ObjA"], Some("SubA2"), true, false),
+                set("SubA2", vec!["ObjA2"], None, true, false),
+            ],
+            initial: "SetCol",
+            activate_initial: true,
+            behaviors: vec![
+                beh("AdvSubA2", "Behavior_AdvanceObjectiveSet", vec![Tag::Obj("ObjectiveSetToAdvanceTo", "SubA2")]),
+                remote("ColDone"),
+            ],
+            events: vec![
+                ("SubA", vec![(link::SET_COMPLETED, "AdvSubA2")]),
+                ("SetCol", vec![(link::COLLECTION_COMPLETED, "RColDone")]),
+            ],
+            weapon_objective: None,
+            stage_region: false,
+            dependency: None,
+            dependencies: vec![],
+            provider: true,
+            repeatable: false,
+            plot_critical: false,
+        };
+        let mut env = Env::new(&mission);
+        let m = env.mission();
+        assert!(m.accept(&mut env.vm, &DetSet::new()).unwrap());
+        m.drain();
+
+        assert!(m.update_objective(&mut env.vm, "ObjA", 0).unwrap());
+        let fx = short(&m.drain());
+        assert_eq!(m.status(), Status::Active, "SubA2 is still incomplete; SetCol must stay Active");
+        assert_eq!(m.active_set(), "ToyMission.SetCol");
+        assert_eq!(m.inner.state.borrow().active_sub_sets, vec!["ToyMission.SubA2"]);
+        assert!(!fx.contains(&"R:ColDone".to_string()), "id 6 must not fire while refreshed SubA2 is incomplete: {fx:?}");
+
+        // Completing SubA2 now completes SetCol cleanly (id 6 + ReadyToTurnIn).
+        assert!(m.update_objective(&mut env.vm, "ObjA2", 0).unwrap());
+        let fx2 = short(&m.drain());
+        assert!(fx2.contains(&"R:ColDone".to_string()), "SetCol id 6 fires once SubA2 completes: {fx2:?}");
+        assert_eq!(m.status(), Status::ReadyToTurnIn);
+    }
+
+    // 3. Collection id 6 callback advances primary active_set from SetCol -> SetAfter:
+    //    must NOT overwrite SetAfter with ReadyToTurnIn using stale SetCol.can_complete.
+    {
+        let mut col = set("SetCol", vec![], Some("SetAfter"), true, false);
+        col.class = "MissionObjectiveSetCollectionDefinition";
+        col.sub_sets = vec!["SubA"];
+        let mission = Mission {
+            objectives: vec![obj("ObjA", 1), obj("ObjAfter", 1)],
+            sets: vec![
+                col,
+                set("SubA", vec!["ObjA"], None, true, false),
+                set("SetAfter", vec!["ObjAfter"], None, true, false),
+            ],
+            initial: "SetCol",
+            activate_initial: true,
+            behaviors: vec![
+                beh("AdvAfter", "Behavior_AdvanceObjectiveSet", vec![Tag::Obj("ObjectiveSetToAdvanceTo", "SetAfter")]),
+                remote("AfterActive"),
+            ],
+            events: vec![
+                ("SetCol", vec![(link::COLLECTION_COMPLETED, "AdvAfter")]),
+                ("SetAfter", vec![(link::SET_ACTIVATED, "RAfterActive")]),
+            ],
+            weapon_objective: None,
+            stage_region: false,
+            dependency: None,
+            dependencies: vec![],
+            provider: true,
+            repeatable: false,
+            plot_critical: false,
+        };
+        let mut env = Env::new(&mission);
+        let m = env.mission();
+        assert!(m.accept(&mut env.vm, &DetSet::new()).unwrap());
+        m.drain();
+
+        assert!(m.update_objective(&mut env.vm, "ObjA", 0).unwrap());
+        let fx = short(&m.drain());
+        assert!(fx.contains(&"R:AfterActive".to_string()), "id 6 callback activated SetAfter: {fx:?}");
+        assert_eq!(m.status(), Status::Active, "id 6 switch to SetAfter must not be overwritten by stale SetCol");
+        assert_eq!(m.active_set(), "ToyMission.SetAfter");
+    }
+}
+
+/// Sol r3 High #2 (`crates/ow-mission/src/tracker.rs`, B4): when `ObjectiveDefs` is non-empty and
+/// `InitialObjectiveSet = None`, activation refuses write-free before mutating mission tracker state (preserving
+/// status, active sets, progress, kickoff record, effects, heap writes, and load transitions). Zero-objective
+/// missions with `InitialObjectiveSet = None` remain allowed.
+#[test]
+fn sol_r3_nonempty_objective_defs_with_none_initial_set_refuses_write_free() {
+    // 1. NotStarted mission with non-empty ObjectiveDefs and InitialObjectiveSet = None refuses write-free.
+    {
+        let mission = Mission {
+            objectives: vec![obj("ObjA", 1)],
+            sets: vec![set("SetA", vec!["ObjA"], None, true, false)],
+            initial: "",
+            activate_initial: true,
+            behaviors: vec![],
+            events: vec![],
+            weapon_objective: None,
+            stage_region: false,
+            dependency: None,
+            dependencies: vec![],
+            provider: false,
+            repeatable: false,
+            plot_critical: false,
+        };
+        let mut env = Env::new(&mission);
+        let m = env.mission();
+        let writes_before = env.vm.space.heap.committed_writes();
+        let loads_before = env.vm.defs.load_transitions();
+
+        assert!(!m.accept(&mut env.vm, &DetSet::new()).unwrap(), "non-empty ObjectiveDefs + None InitialObjectiveSet must refuse");
+        assert_eq!(m.status(), Status::NotStarted, "status untouched");
+        assert_eq!(m.active_set(), "", "active_set untouched");
+        assert!(!m.kickoff_pending(), "kickoff_pending untouched");
+        assert!(m.drain().is_empty(), "no effects emitted");
+        assert_eq!(env.vm.space.heap.committed_writes(), writes_before, "zero heap writes");
+        assert_eq!(env.vm.defs.load_transitions(), loads_before, "zero store loads");
+    }
+
+    // 2. Repeatable Complete mission whose InitialObjectiveSet is cleared to None refuses write-free BEFORE
+    //    resetting old progress/completed objectives or status.
+    {
+        let mut toy = toy_mission();
+        toy.repeatable = true;
+        let mut env = Env::new(&toy);
+        let m = env.mission();
+        assert!(m.load_state("status=3\nactive=\nobjective=Count3\nset=ToyMission.SetA\nprogress=Mask:3\n"));
+        let def = m.definition();
+        let m_cls = env.vm.space.heap.get(def).unwrap().class;
+        let p_init = env.vm.space.prop(m_cls, "InitialObjectiveSet").unwrap();
+        env.vm
+            .space
+            .write(def, PropAddr::scalar(p_init), Value::Object(None))
+            .unwrap();
+        let writes_before = env.vm.space.heap.committed_writes();
+        let loads_before = env.vm.defs.load_transitions();
+
+        assert!(!m.accept(&mut env.vm, &DetSet::new()).unwrap(), "repeatable restart without InitialObjectiveSet must refuse");
+        assert_eq!(m.status(), Status::Complete, "status stays Complete");
+        assert!(m.objective_complete("Count3"), "completed objective preserved");
+        assert_eq!(m.objective_progress("Mask"), 2, "existing translated bitmask progress (popcount 0b11 = 2) preserved");
+        assert_eq!(m.stored_progress("ToyMission.Mask"), 3, "existing stored bitmask preserved");
+        assert!(!m.kickoff_pending(), "kickoff_pending untouched");
+        assert!(m.drain().is_empty(), "no effects emitted");
+        assert_eq!(env.vm.space.heap.committed_writes(), writes_before, "zero heap writes");
+        assert_eq!(env.vm.defs.load_transitions(), loads_before, "zero store loads");
+    }
+
+    // 3. Zero-objective mission with InitialObjectiveSet = None is still accepted cleanly.
+    {
+        let mission = Mission {
+            objectives: vec![],
+            sets: vec![],
+            initial: "",
+            activate_initial: true,
+            behaviors: vec![],
+            events: vec![],
+            weapon_objective: None,
+            stage_region: false,
+            dependency: None,
+            dependencies: vec![],
+            provider: false,
+            repeatable: false,
+            plot_critical: false,
+        };
+        let mut env = Env::new(&mission);
+        let m = env.mission();
+        assert!(m.accept(&mut env.vm, &DetSet::new()).unwrap(), "0-objective mission with None InitialObjectiveSet still activates");
+        assert_eq!(m.status(), Status::Active);
+    }
 }

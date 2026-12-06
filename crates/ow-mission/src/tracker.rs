@@ -1781,12 +1781,15 @@ impl MissionSystem {
     }
 
     /// Off-only write-free, load-free preflight of consumed mission, set, and objective properties before accepting or
-    /// restarting a mission (`is_skipped_or_inherited`, allowing clean instance overrides; UNVERIFIED). Returns the
-    /// live `(bActivateInitialObjectiveSet, initial_set_path)` to activate in Off mode.
-    fn validate_sets_for_activation(&self, vm: &Vm) -> Result<(bool, String), MissionError> {
+    /// Validates live mission activation state (`is_skipped_or_inherited`, residency, objective-set layout, and B4
+    /// `ObjectiveDefs` / `InitialObjectiveSet` refusal rules; UNVERIFIED) strictly write-free before any tracker
+    /// mutation. Returns `Ok(None)` when Off-mode B4 refuses activation (non-empty `ObjectiveDefs` with
+    /// `InitialObjectiveSet = None`, or more than 20 objectives), else `Ok(Some((bActivateInitialObjectiveSet,
+    /// initial_set_path)))`. `ParityMode::Reference` is unchanged.
+    fn validate_sets_for_activation(&self, vm: &Vm) -> Result<Option<(bool, String)>, MissionError> {
         let d = self.data();
         if vm.parity != ParityMode::Off {
-            return Ok((d.activate_initial_set, d.initial_set.clone()));
+            return Ok(Some((d.activate_initial_set, d.initial_set.clone())));
         }
         const WHAT: &str = "MissionTracker.SetMissionStatus";
         let def = self.inner.definition;
@@ -1810,9 +1813,28 @@ impl MissionSystem {
             kill_credit::resident(vm, weapon_def, WHAT, kill_credit::RECORD)?;
             kill_credit::check_not_skipped(vm, weapon_def, "MissionObjective", WHAT)?;
         }
+        let live_obj_defs = kill_credit::optional_scalar_array(vm, def, "ObjectiveDefs", WHAT)?;
+        if let Some(ref obj_defs) = live_obj_defs {
+            for entry in obj_defs {
+                if !matches!(entry, Value::Object(_)) {
+                    return Err(kill_credit::script_err(
+                        WHAT,
+                        format!("ObjectiveDefs element holds {}, expected Object", entry.kind_name()),
+                    )
+                    .into());
+                }
+            }
+        }
         let live_activate_initial =
             kill_credit::optional_scalar_bool(vm, def, "bActivateInitialObjectiveSet", true, WHAT)?;
         let live_initial_obj = kill_credit::optional_scalar_object(vm, def, "InitialObjectiveSet", WHAT)?;
+        // B4 (NATIVE_MISSION_DISPATCH.md:189-190, UNVERIFIED): refuse write-free before mutating tracker state when
+        // ObjectiveDefs has > 20 entries, or when ObjectiveDefs is non-empty and InitialObjectiveSet is None.
+        if let Some(ref obj_defs) = live_obj_defs
+            && (obj_defs.len() > 20 || (!obj_defs.is_empty() && live_initial_obj.is_none()))
+        {
+            return Ok(None);
+        }
         let live_initial_path = match live_initial_obj {
             None => String::new(),
             Some(init_obj) => {
@@ -1877,7 +1899,7 @@ impl MissionSystem {
                 }
             }
         }
-        Ok((live_activate_initial, live_initial_path))
+        Ok(Some((live_activate_initial, live_initial_path)))
     }
 
     /// B4 (UNVERIFIED): ReadyToTurnIn only from Active, Complete only from ReadyToTurnIn; in `ParityMode::Off`, Active
@@ -1898,7 +1920,9 @@ impl MissionSystem {
         // Off-only write-free, load-free preflight before any mutation (section 4.1(1)/(2)).
         let off_repeatable = if vm.parity == ParityMode::Off && status == Status::Active {
             const WHAT: &str = "MissionTracker.SetMissionStatus";
-            let _ = self.validate_sets_for_activation(vm)?;
+            let Some(_) = self.validate_sets_for_activation(vm)? else {
+                return Ok(false);
+            };
             let def = self.inner.definition;
             let rep = kill_credit::optional_scalar_bool(vm, def, "bRepeatable", false, WHAT)?;
             let plot = kill_credit::optional_scalar_bool(vm, def, "bPlotCritical", false, WHAT)?;
@@ -2172,8 +2196,8 @@ impl MissionSystem {
         Ok(count)
     }
 
-    /// B3 (UNVERIFIED): only the active set's `NextSet`, or the initial set while no set is active; anything else is
-    /// ignored silently.
+    /// B3 (UNVERIFIED): only the active set's `NextSet`, an active collection sub-set's `NextSet` (in Off), or the
+    /// initial set while no set is active; anything else is ignored silently.
     fn request_advance(&self, vm: &mut Vm, target: &str) -> Result<(), MissionError> {
         if target.is_empty() {
             return Ok(());
@@ -2183,6 +2207,17 @@ impl MissionSystem {
         let next_of_active = d.find_set(&active).is_some_and(|s| s.next == target);
         if next_of_active || (active.is_empty() && target == d.initial_set) {
             self.activate_set(vm, target)?;
+        } else if vm.parity == ParityMode::Off {
+            let matching_sub = {
+                let s = self.inner.state.borrow();
+                s.active_sub_sets
+                    .iter()
+                    .find(|sub_path| d.find_set(sub_path).is_some_and(|sub| sub.next == target))
+                    .cloned()
+            };
+            if let Some(sub_path) = matching_sub {
+                let _ = self.advance_sub_set(vm, &sub_path)?;
+            }
         }
         Ok(())
     }
@@ -2243,7 +2278,19 @@ impl MissionSystem {
             subs_out
         };
         for sub_name in activated_subs {
+            if vm.parity == ParityMode::Off
+                && (matches!(self.status(), Status::ReadyToTurnIn | Status::Complete | Status::Failed)
+                    || self.active_set() != path)
+            {
+                return Ok(true);
+            }
             self.fire(vm, &sub_name, link::SET_ACTIVATED)?;
+        }
+        if vm.parity == ParityMode::Off
+            && (matches!(self.status(), Status::ReadyToTurnIn | Status::Complete | Status::Failed)
+                || self.active_set() != path)
+        {
+            return Ok(true);
         }
         self.emit(EffectKind::ObjectiveSetActive, set.name.clone(), String::new(), String::new());
         self.notify(vm, Notification::ObjectiveSetChanged)?;
@@ -2311,10 +2358,19 @@ impl MissionSystem {
         if vm.parity == ParityMode::Off && set.cls == COLLECTION_SET_CLASS {
             let mut finished_obj = just_completed;
             for _ in 0..64 {
+                if self.status() != Status::Active || self.active_set() != active {
+                    return Ok(());
+                }
                 let subs = self.inner.state.borrow().active_sub_sets.clone();
                 let mut restarted = false;
-                for sub_path in subs {
-                    let Some(sub) = d.find_set(&sub_path) else {
+                for sub_path in &subs {
+                    if self.status() != Status::Active || self.active_set() != active {
+                        return Ok(());
+                    }
+                    if !self.inner.state.borrow().active_sub_sets.contains(sub_path) {
+                        continue;
+                    }
+                    let Some(sub) = d.find_set(sub_path) else {
                         continue;
                     };
                     let sub_complete = {
@@ -2328,10 +2384,23 @@ impl MissionSystem {
                         .is_none_or(|n| sub.all_objective_entries().any(|(on, _, _)| on == n));
                     if contains_finished && self.inner.state.borrow_mut().completed_sets.insert(sub.path.clone()) {
                         self.fire(vm, &sub.name, link::SET_COMPLETED)?;
+                        // Refresh status, active set, and active sub-sets after id 5 callback so we never act on stale
+                        // state if the callback transitioned the mission or mutated the active set/sub-set list.
+                        if self.status() != Status::Active || self.active_set() != active {
+                            return Ok(());
+                        }
+                        if self.inner.state.borrow().active_sub_sets != subs {
+                            finished_obj = None;
+                            restarted = true;
+                            break;
+                        }
                     }
                     if sub.auto_next && !sub.next.is_empty() {
                         let next_can_complete = d.find_set(&sub.next).is_some_and(|n| n.can_complete);
-                        let _ = self.advance_sub_set(vm, &sub_path)?;
+                        let _ = self.advance_sub_set(vm, sub_path)?;
+                        if self.status() != Status::Active || self.active_set() != active {
+                            return Ok(());
+                        }
                         if next_can_complete {
                             finished_obj = None;
                             restarted = true;
@@ -2343,6 +2412,17 @@ impl MissionSystem {
                     break;
                 }
             }
+            // Refresh active set after sub-set callbacks before evaluating collection completion.
+            if self.status() != Status::Active {
+                return Ok(());
+            }
+            let current_active = self.active_set();
+            if current_active != active {
+                return Ok(());
+            }
+            let Some(current_set) = d.find_set(&current_active) else {
+                return Ok(());
+            };
             let collection_complete = {
                 let s = self.inner.state.borrow();
                 !s.active_sub_sets.is_empty()
@@ -2352,14 +2432,25 @@ impl MissionSystem {
                     })
             };
             if collection_complete {
-                if !self.inner.state.borrow_mut().completed_sets.insert(set.path.clone()) {
+                if !self.inner.state.borrow_mut().completed_sets.insert(current_set.path.clone()) {
                     return Ok(());
                 }
-                self.fire(vm, &set.name, link::COLLECTION_COMPLETED)?;
-                if set.can_complete {
+                self.fire(vm, &current_set.name, link::COLLECTION_COMPLETED)?;
+                // Refresh status and active set after id 6 callback so we never act on a stale collection reference.
+                if self.status() != Status::Active {
+                    return Ok(());
+                }
+                let post_active = self.active_set();
+                if post_active != current_active {
+                    return Ok(());
+                }
+                let Some(post_set) = d.find_set(&post_active) else {
+                    return Ok(());
+                };
+                if post_set.can_complete {
                     self.set_status(vm, Status::ReadyToTurnIn, None, ActiveMissionGuards::default())?;
-                } else if set.auto_next && !set.next.is_empty() {
-                    self.activate_set(vm, &set.next)?;
+                } else if post_set.auto_next && !post_set.next.is_empty() {
+                    self.activate_set(vm, &post_set.next)?;
                 }
             }
             return Ok(());
@@ -2387,6 +2478,11 @@ impl MissionSystem {
                 return Ok(());
             }
             self.fire(vm, &set.name, link::SET_COMPLETED)?;
+            if vm.parity == ParityMode::Off {
+                if self.status() != Status::Active || self.active_set() != active {
+                    return Ok(());
+                }
+            }
             if set.can_complete {
                 self.set_status(vm, Status::ReadyToTurnIn, None, ActiveMissionGuards::default())?;
             } else if set.auto_next && !set.next.is_empty() {
@@ -2419,8 +2515,12 @@ impl MissionSystem {
         if !self.can_start(completed, vm)? {
             return Ok(false);
         }
-        let (activate_initial, initial_set) = self.validate_sets_for_activation(vm)?;
-        self.set_status(vm, Status::Active, activating_player, kickoff_guards)?;
+        let Some((activate_initial, initial_set)) = self.validate_sets_for_activation(vm)? else {
+            return Ok(false);
+        };
+        if !self.set_status(vm, Status::Active, activating_player, kickoff_guards)? {
+            return Ok(false);
+        }
         if activate_initial && self.active_set().is_empty() && !initial_set.is_empty() {
             self.activate_set(vm, &initial_set)?;
         }
