@@ -455,7 +455,7 @@ fn the_definition_refusals_are_the_helper_s_and_unmarked() {
     x.set(globals, "TheGlobalsDefinition", Value::Object(None));
     let counters = x.counters();
     let n = not_yet(x.unlock(1, "", 1, NONE));
-    assert!(matches!(n.missing, Missing::NotRead), "{n:?}");
+    assert!(matches!(n.missing, Missing::NotPorted), "{n:?}");
     assert!(n.what.contains("first load") && !n.what.starts_with("stopped after partial writes"), "{}", n.what);
     assert_eq!(x.counters(), counters);
     let path = ObjectPath::parse("WillowGame.ToyHolderObject").unwrap();

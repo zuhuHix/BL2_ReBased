@@ -185,8 +185,10 @@ fn the_field_is_chosen_by_class_not_by_which_is_set() {
 #[test]
 fn the_exact_base_answers_none() {
     let mut w = world(ParityMode::Off);
-    let o = w.obj(INVENTORY_BASE);
-    assert_eq!(w.call(o).unwrap(), Value::Object(None));
+    for path in [INVENTORY_BASE, WEAPON_BASE] {
+        let o = w.obj(path);
+        assert_eq!(w.call(o).unwrap(), Value::Object(None), "{path}");
+    }
     assert!(w.vm.log.is_empty(), "no diagnostic: {:?}", w.vm.log);
 }
 
@@ -194,9 +196,7 @@ fn the_exact_base_answers_none() {
 fn an_unread_class_is_a_named_not_yet() {
     let mut w = world(ParityMode::Off);
     let (wdata, idata) = (w.wdata, w.idata);
-    // A plain Engine.Weapon, another WillowInventory subclass, and descendants beyond the thirteen read classes.
-    let o = w.obj("Engine.Weapon");
-    assert!(not_read(w.call(o)).contains("GetInventoryDefinition on a Engine.Weapon"));
+    // Another WillowInventory subclass, and descendants beyond the 15 read classes.
     let o = w.obj("Test.OtherInventory");
     assert!(not_read(w.call(o)).contains("Test.OtherInventory"));
     let o = w.inventory("Test.DlcWeapon", wdata, &[None]);

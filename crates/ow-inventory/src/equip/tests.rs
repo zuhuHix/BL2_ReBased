@@ -752,7 +752,7 @@ fn unequip_tries_every_record_and_empties_both_arrays_before_it_reports_the_firs
     own.0.insert(0, stray);
     let v = Value::array(applied_values(&w.vm, ty, &own).unwrap());
     w.set(item, "ExternalAttributeModifiers", v);
-    assert_eq!(missing(remove_item_external_effects(&mut w.vm, item).unwrap_err()), Missing::NotRead);
+    assert_eq!(missing(remove_item_external_effects(&mut w.vm, item).unwrap_err()), Missing::NotPorted);
     assert_eq!(w.float(c, "Bonus"), 0.0, "the records after the failing one were removed");
     assert!(w.records(item, "ExternalAttributeModifiers").0.is_empty());
     assert!(w.records(item, "PartExternalAttributeModifiers").0.is_empty());

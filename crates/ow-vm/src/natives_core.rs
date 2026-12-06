@@ -3096,14 +3096,14 @@ mod tests {
         let actor = h.name("Actor");
         let id = h.declare("Object.IsA(name)", 1, &[]);
         let e = h.vm.call(id, Some(o), vec![actor]).unwrap_err();
-        assert_eq!(not_yet(e), Missing::NotRead);
+        assert_eq!(not_yet(e), Missing::NotPorted);
         let key = "Object.ClassIsChildOf(class,class)";
         let (leaf_c, native_c) = (Value::Class(Some(leaf)), Value::Class(Some(native)));
         assert_eq!(h.call(key, vec![leaf_c.clone(), native_c]), b(true));
         let e = h
             .try_call(key, None, vec![leaf_c, Value::Class(Some(h.actor))], &[])
             .unwrap_err();
-        assert_eq!(not_yet(e), Missing::NotRead);
+        assert_eq!(not_yet(e), Missing::NotPorted);
     }
 
     #[test]
@@ -3122,7 +3122,7 @@ mod tests {
         let e = h
             .try_call(key, Some(o), vec![Value::Class(Some(h.actor))], &[])
             .unwrap_err();
-        assert_eq!(not_yet(e), Missing::NotRead);
+        assert_eq!(not_yet(e), Missing::NotPorted);
         for key in [
             "Actor.AllActors(class,object,class)",
             "Actor.DynamicActors(class,object,class)",
@@ -3136,7 +3136,7 @@ mod tests {
             ];
             let mut call = NativeCall::new(&mut h.vm, id, None, args);
             let e = it(&mut call).unwrap_err();
-            assert_eq!(not_yet(e), Missing::NotRead, "{key}");
+            assert_eq!(not_yet(e), Missing::NotPorted, "{key}");
         }
     }
 

@@ -1145,7 +1145,9 @@ fn the_shared_add_on_an_empty_chain_or_a_none_first_entry_is_false() {
     }
 }
 
-/// A3: a value resolver class the registry does not register refuses before anything is written.
+/// A3: an unregistered non-cooked value resolver class refuses `NotPorted` before anything is written; a read-only
+/// cooked concrete subclass answers `false` write-free; an unwired writable cooked subclass refuses `NotPorted`
+/// write-free; and a static-array `ValueResolverChain` (`array_dim > 1`) refuses `AddError::Malformed` write-free.
 #[test]
 fn the_shared_add_refuses_an_unregistered_resolver_class_before_writing() {
     let mut n = off();
@@ -1158,10 +1160,60 @@ fn the_shared_add_refuses_an_unregistered_resolver_class_before_writing() {
     n.set_chain(attr, vec![Some(noun), Some(unknown)]);
     let before = n.writes();
     let (missing, text) = refused(n.add_native(attr, mind, m));
-    assert_eq!(missing, Missing::NotRead);
+    assert_eq!(missing, Missing::NotPorted);
     assert!(text.contains("value resolver class") && !text.contains("partial writes"), "{text}");
     assert_eq!(n.writes(), before);
     assert!(n.entries(mind).is_empty(), "the first entry did not write");
+
+    // Cooked read-only resolver (`ReadOnlyObjectPropertyAttributeValueResolver`): answers false write-free.
+    let ro_cls = n
+        .fx
+        .w
+        .space
+        .classes
+        .by_path("Engine.ReadOnlyObjectPropertyAttributeValueResolver")
+        .unwrap();
+    let ro = n.fx.obj(ro_cls, "RO", vec![]);
+    n.set_chain(attr, vec![Some(ro)]);
+    let before = n.writes();
+    assert!(!n.add_native(attr, mind, m).unwrap());
+    assert_eq!(n.writes(), before);
+
+    // Unwired writable cooked subclass (`ShopTimerRateValueResolver`): refuses NotPorted before noun writes.
+    let shop_cls = n
+        .fx
+        .w
+        .space
+        .classes
+        .define("WillowGame.ShopTimerRateValueResolver", Some(n.fx.c.object), vec![])
+        .unwrap();
+    let shop = n.fx.obj(shop_cls, "ShopTimer", vec![]);
+    n.set_chain(attr, vec![Some(noun), Some(shop)]);
+    let before = n.writes();
+    let (missing, text) = refused(n.add_native(attr, mind, m));
+    assert_eq!(missing, Missing::NotPorted);
+    assert!(!text.contains("partial writes"), "{text}");
+    assert_eq!(n.writes(), before);
+    assert!(n.entries(mind).is_empty(), "the first entry did not write");
+
+    // Static-array `ValueResolverChain` (`array_dim == 2`): AddError::Malformed write-free.
+    let mut bad_chain = PropertyDecl::new(
+        n.fx.w.space.names.intern("ValueResolverChain"),
+        PropKind::Array(Box::new(PropKind::Object { class: n.fx.c.object })),
+    );
+    bad_chain.array_dim = 2;
+    let bad_attr_cls = n
+        .fx
+        .w
+        .space
+        .classes
+        .define("Test.StaticChainAttrDef", Some(n.fx.c.object), vec![bad_chain])
+        .unwrap();
+    let bad_attr = n.fx.obj(bad_attr_cls, "BadAttrDef", vec![]);
+    let before = n.writes();
+    let err = n.add_native(bad_attr, mind, m).unwrap_err();
+    assert!(matches!(err, crate::add_native::AddError::Malformed(_)), "{err:?}");
+    assert_eq!(n.writes(), before);
 }
 
 /// Test 9: a two-entry chain whose second entry refuses in its storage probe (a replicated strategy, which main's noun

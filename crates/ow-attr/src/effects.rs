@@ -1,28 +1,214 @@
-//! Owner: lane W3-ATTREFFECTS. Modifiers through a definition's value chain, set-base, and
-//! `AttributeEffect.ApplyAttributeEffects` / `RemoveAttributeEffects` (NATIVE_ATTRIBUTES.md sections 1 and 7). What
-//! each step does to the stored numbers is `storage.rs`'s.
+//! Owner: lane W3-ATTREFFECTS, extended by lane IMPL-ATTR-EFFECTS-AND-ADD-NATIVE-GAPS (decision `2026-12-05-98`,
+//! `docs/verification/NATIVE_ATTR_EFFECTS_AND_ADD_NATIVE_GAPS.md` §2). Modifiers through a definition's value chain,
+//! set-base, and `AttributeEffect.ApplyAttributeEffects` / `RemoveAttributeEffects` (NATIVE_ATTRIBUTES.md sections 1
+//! and 7). What each step does to the stored numbers is `storage.rs`'s. AI-assisted (Claude Code; Antigravity).
 //!
 //! Every rule here is read from native code or script and is **UNVERIFIED in the running game**.
 //!
 //! # The chain rule (architecture section 3.5)
 //!
 //! The value resolvers of the definition's `ValueResolverChain` are asked in order, each only while the previous one
-//! succeeded; a null entry is a failure; the outcome is the last resolver asked. Only a resolver whose
-//! [`crate::api::ValueResolver::storage`] names a number can take an add, a remove or a set-base (in the record only
-//! `ObjectPropertyAttributeValueResolver`); every other one answers false. Nothing is rolled back: a later failure
-//! leaves an earlier resolver's change in place.
+//! succeeded; a null entry is a failure; the outcome is the last resolver asked. In `ParityMode::Off`, the exhaustive
+//! 35-class write audit (`NATIVE_ATTR_EFFECTS_AND_ADD_NATIVE_GAPS.md` §2; UNVERIFIED) classifies every cooked
+//! `AttributeValueResolver`: the abstract base and 28 concrete subclasses always answer false (`NotWritable`) for add,
+//! remove and set-base; only 6 concrete subclasses ever override any write virtual (`ObjectProperty`, `Noun`,
+//! `AmmoResourceUpgrade`, `Badass`, `Currency`, `ShopTimerRate`). `ParityMode::Reference` keeps the prior registered
+//! `ValueResolver::storage` dispatch unchanged. Nothing is rolled back: a later failure leaves an earlier resolver's
+//! change in place.
 
+use ow_core::{NotYet, ParityMode};
+use ow_object::heap::ObjectSpace;
 use ow_object::ids::{ObjRef, PropAddr};
+use ow_object::layout::PropKind;
 use ow_object::value::Value;
 
 use crate::api::{
-    AddModifierOutcome, Applied, AppliedEffect, AttrError, EffectData, EvalCx, InitData, Refusal,
-    RemoveModifierOutcome, Storage, WorldParts,
+    AddModifierOutcome, Applied, AppliedEffect, AttrError, EffectData, EvalCx, InitData, ProbeOp, Refusal,
+    RemoveModifierOutcome, Storage, ValueResolver, WorldParts,
 };
 use crate::eval;
 use crate::registry::AttributeSystem;
 use crate::stack::ModifierType;
 use crate::storage::{self, ATTRIBUTE_MODIFIER_CLASS};
+
+/// Verification note for the exhaustive 35-class write table and residency rules.
+pub(crate) const RECORD_GAPS: &str = "NATIVE_ATTR_EFFECTS_AND_ADD_NATIVE_GAPS.md section 2";
+
+/// The write operation being checked or dispatched through a `ValueResolverChain` entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WriteOp {
+    Add,
+    Remove,
+    SetBase,
+}
+
+impl From<ProbeOp> for WriteOp {
+    fn from(op: ProbeOp) -> Self {
+        match op {
+            ProbeOp::Add => WriteOp::Add,
+            ProbeOp::Remove(_) => WriteOp::Remove,
+        }
+    }
+}
+
+/// Abstract base (`Engine.AttributeValueResolver`) + all 28 cooked concrete `AttributeValueResolver` subclasses whose
+/// `AddAttributeModifier`, `RemoveAttributeModifier`, and `SetAttributeBaseValue` virtuals all share the refuse stub
+/// returning `false` (`NATIVE_ATTR_EFFECTS_AND_ADD_NATIVE_GAPS.md` §2.1, UNVERIFIED in game).
+pub(crate) const COOKED_READ_ONLY_WRITE_CLASSES: [&str; 29] = [
+    // Abstract base (1)
+    "Engine.AttributeValueResolver",
+    // 16 registered concrete read-only subclasses
+    "GearboxFramework.ConditionalAttributeValueResolver",
+    "GearboxFramework.ConstantAttributeValueResolver",
+    "GearboxFramework.ConstraintAttributeValueResolver",
+    "GearboxFramework.RandomAttributeValueResolver",
+    "GearboxFramework.SimpleMathValueResolver",
+    "WillowGame.AmmoDropWeightAttributeValueResolver",
+    "WillowGame.AttributeSlotEffectAttributeValueResolver",
+    "WillowGame.BlackMarketUpgradeAttributeValueResolver",
+    "WillowGame.DamageTypeAttributeValueResolver",
+    "WillowGame.GlobalAttributeValueResolver",
+    "WillowGame.ManufacturerAttributeValueResolver",
+    "WillowGame.PlayThroughCountAttributeValueResolver",
+    "WillowGame.PlayerSkillAttributeValueResolver",
+    "WillowGame.ResourcePoolStateAttributeValueResolver",
+    "WillowGame.TargetableAttributeValueResolver",
+    "WillowGame.WeaponTypeAttributeValueResolver",
+    // 12 unregistered concrete read-only subclasses
+    "Engine.ReadOnlyObjectPropertyAttributeValueResolver",
+    "GearboxFramework.ObjectFunctionAttributeValueResolver",
+    "GearboxFramework.StateAttributeResolver",
+    "GearboxFramework.TimeValueResolver",
+    "WillowGame.AIResourceAttributeValueResolver",
+    "WillowGame.ClassDropWeightValueResolver",
+    "WillowGame.LevelNameAttributeValueResolver",
+    "WillowGame.PlayerClassAttributeValueResolver",
+    "WillowGame.PlayerClassCountAttributeValueResolver",
+    "WillowGame.PlayerStatAttributeValueResolver",
+    "WillowGame.TargetMetaInfoValueResolver",
+    "WillowGame.WeaponAmmoResourceAttributeValueResolver",
+];
+
+const AMMO_RESOURCE_UPGRADE_CLASS: &str = "WillowGame.AmmoResourceUpgradeAttributeValueResolver";
+const BADASS_CLASS: &str = "WillowGame.BadassAttributeValueResolver";
+const CURRENCY_CLASS: &str = "WillowGame.CurrencyAttributeValueResolver";
+const SHOP_TIMER_RATE_CLASS: &str = "WillowGame.ShopTimerRateValueResolver";
+
+/// Result of classifying one `ValueResolverChain` entry for a write operation in `ParityMode::Off`.
+pub(crate) enum WriteResolver<'a> {
+    /// Class returns `false` (`NotWritable`) for this write operation.
+    NotWritable,
+    /// Class is a permanent-upgrade no-op returning `true` for this write operation
+    /// (`AmmoResourceUpgradeAttributeValueResolver.RemoveAttributeModifier`).
+    PlainNoOp,
+    /// Class delegates to its registered `ValueResolver` (`ObjectProperty`, `Noun`, or synthetic test resolver).
+    Registered(&'a dyn ValueResolver),
+}
+
+/// Target resolved for one `ValueResolverChain` entry on a write operation.
+enum WriteTarget {
+    NotWritable,
+    PlainNoOp,
+    Storage(Storage),
+}
+
+fn resolver_class_path<'a>(space: &'a ObjectSpace, r: ObjRef) -> Result<&'a str, AttrError> {
+    let class = space.heap.get(r)?.class;
+    space
+        .classes
+        .get_layout(class)
+        .map(|l| l.path().as_str())
+        .ok_or_else(|| bad(format!("resolver object {r:?} has a class the table did not make")))
+}
+
+/// Classifies `r` for `op` under `ParityMode::Off` using the exhaustive 35-class write table
+/// (`NATIVE_ATTR_EFFECTS_AND_ADD_NATIVE_GAPS.md` §2; UNVERIFIED in game).
+///
+/// - 29 read-only cooked classes (abstract base + 28 concrete) -> `WriteResolver::NotWritable` for all ops;
+/// - `BadassAttributeValueResolver`: `Add`/`Remove` -> `NotWritable`, `SetBase` -> `NotPorted`;
+/// - `CurrencyAttributeValueResolver`: `Remove` -> `NotWritable`, `Add`/`SetBase` -> `WriteResolver::Registered`
+///   (or `NotPorted` when unregistered);
+/// - `AmmoResourceUpgradeAttributeValueResolver`: `Remove` -> `PlainNoOp` (`true`), `Add`/`SetBase` -> `NotPorted`;
+/// - `ShopTimerRateValueResolver`: `SetBase` -> `NotWritable`, `Add`/`Remove` -> `NotPorted`;
+/// - `ObjectProperty`, `Noun`, or any custom registered test resolver -> `WriteResolver::Registered`;
+/// - any other unregistered non-cooked class -> `NotYet { NotPorted }` (never `NotRead`).
+pub(crate) fn check_write_resolver<'a>(
+    sys: &'a AttributeSystem,
+    space: &ObjectSpace,
+    r: ObjRef,
+    op: WriteOp,
+) -> Result<WriteResolver<'a>, AttrError> {
+    let path = resolver_class_path(space, r)?;
+    if COOKED_READ_ONLY_WRITE_CLASSES
+        .iter()
+        .any(|c| c.eq_ignore_ascii_case(path))
+    {
+        return Ok(WriteResolver::NotWritable);
+    }
+    if path.eq_ignore_ascii_case(AMMO_RESOURCE_UPGRADE_CLASS) {
+        return match op {
+            WriteOp::Remove => Ok(WriteResolver::PlainNoOp),
+            WriteOp::Add => Err(NotYet::not_ported(
+                "AmmoResourceUpgradeAttributeValueResolver.AddAttributeModifier: WillowPlayerController ammo-upgrade storage and ResourcePool.CalculateBaseValues dispatch are not ported",
+                RECORD_GAPS,
+            )
+            .into()),
+            WriteOp::SetBase => Err(NotYet::not_ported(
+                "AmmoResourceUpgradeAttributeValueResolver.SetAttributeBaseValue: WillowPlayerController ammo-upgrade storage and ResourcePool.CalculateBaseValues dispatch are not ported",
+                RECORD_GAPS,
+            )
+            .into()),
+        };
+    }
+    if path.eq_ignore_ascii_case(BADASS_CLASS) {
+        return match op {
+            WriteOp::Add | WriteOp::Remove => Ok(WriteResolver::NotWritable),
+            WriteOp::SetBase => Err(NotYet::not_ported(
+                "BadassAttributeValueResolver.SetAttributeBaseValue: player profile badass reward rank setter is not ported",
+                RECORD_GAPS,
+            )
+            .into()),
+        };
+    }
+    if path.eq_ignore_ascii_case(CURRENCY_CLASS) {
+        return match op {
+            WriteOp::Remove => Ok(WriteResolver::NotWritable),
+            WriteOp::Add | WriteOp::SetBase => match sys.value_resolver(space, r) {
+                Ok(res) => Ok(WriteResolver::Registered(res)),
+                Err(AttrError::NotYet(_)) => Err(NotYet::not_ported(
+                    "CurrencyAttributeValueResolver: WillowPlayerReplicationInfo currency setter is not registered",
+                    RECORD_GAPS,
+                )
+                .into()),
+                Err(e) => Err(e),
+            },
+        };
+    }
+    if path.eq_ignore_ascii_case(SHOP_TIMER_RATE_CLASS) {
+        return match op {
+            WriteOp::SetBase => Ok(WriteResolver::NotWritable),
+            WriteOp::Add => Err(NotYet::not_ported(
+                "ShopTimerRateValueResolver.AddAttributeModifier: WillowGameInfo.AddModifier('ShopTimerRate') dispatch is not ported",
+                RECORD_GAPS,
+            )
+            .into()),
+            WriteOp::Remove => Err(NotYet::not_ported(
+                "ShopTimerRateValueResolver.RemoveAttributeModifier: WillowGameInfo.RemoveModifier('ShopTimerRate') dispatch is not ported",
+                RECORD_GAPS,
+            )
+            .into()),
+        };
+    }
+    match sys.value_resolver(space, r) {
+        Ok(res) => Ok(WriteResolver::Registered(res)),
+        Err(AttrError::NotYet(_)) => Err(NotYet::not_ported(
+            format!("value resolver class {path} (unregistered for writes)"),
+            RECORD_GAPS,
+        )
+        .into()),
+        Err(e) => Err(e),
+    }
+}
 
 fn bad(reason: String) -> AttrError {
     AttrError::BadData {
@@ -31,30 +217,76 @@ fn bad(reason: String) -> AttrError {
 }
 
 /// The attribute definition `attr`'s `ValueResolverChain`, in order (a null entry kept as `None`), read with the
-/// evaluator's helpers (W3-ATTREVAL's `eval.rs`), which load a definition handle first. A class without the property
-/// is not an attribute definition: `BadData`.
+/// evaluator's helpers (W3-ATTREVAL's `eval.rs`), which load a definition handle first. Enforces scalar
+/// (`array_dim == 1`) `Array<Object>` declaration. A class without the property or with a wrong declaration is
+/// `BadData`.
 fn value_chain(cx: &mut EvalCx<'_>, attr: ObjRef) -> Result<Vec<Option<ObjRef>>, AttrError> {
-    let chain = eval::required(cx, attr, "ValueResolverChain")?;
+    eval::ensure_loaded(cx, attr)?;
+    let off = eval::parity(cx) != ParityMode::Reference;
+    let chain = {
+        let WorldParts { space, defs, .. } = cx.world.parts();
+        let class = space.heap.get(attr)?.class;
+        if off && !space.classes.get_layout(class).is_some_and(|l| l.is_defined()) {
+            return Err(NotYet::not_read(
+                format!("{} has an undefined class layout", eval::class_path(space, attr)),
+                RECORD_GAPS,
+            )
+            .into());
+        }
+        let Some(prop) = space.prop(class, "ValueResolverChain") else {
+            return Err(bad(format!("{} has no property ValueResolverChain", eval::class_path(space, attr))));
+        };
+        let valid = space.classes.decl(prop).is_some_and(|d| {
+            d.array_dim == 1 && matches!(&d.kind, PropKind::Array(inner) if matches!(**inner, PropKind::Object { .. }))
+        });
+        if !valid {
+            return Err(bad(format!(
+                "{}.ValueResolverChain is not declared as a scalar array of object references",
+                eval::class_path(space, attr)
+            )));
+        }
+        if off && defs.is_some_and(|d| d.is_skipped_or_inherited(space, attr, prop)) {
+            return Err(NotYet::not_read(
+                format!("{}.ValueResolverChain was skipped during decode", eval::class_path(space, attr)),
+                RECORD_GAPS,
+            )
+            .into());
+        }
+        space.read(attr, PropAddr::scalar(prop))?.clone()
+    };
     eval::elements("ValueResolverChain", &chain)?
         .iter()
         .map(|entry| eval::object("ValueResolverChain entry", entry))
         .collect()
 }
 
-/// The storage resolver `r` names on `context`, or `None` when its class takes no writes.
+/// The write target resolver `r` names on `context` for `op`.
 ///
-/// `None` also comes back when a writable resolver names a property that is not an attribute (`storage::storage_of`):
-/// the contract's `Option<Storage>` does not tell the two apart, so both are reported as `Refusal::NotWritable`. The
-/// native's bool is the same (false) either way; only the refusal reason is coarser (open item).
-fn storage_at(
+/// In `ParityMode::Reference`, preserves the prior registered `ValueResolver::storage` dispatch unchanged.
+/// In `ParityMode::Off`, uses the exhaustive 35-class write table ([`check_write_resolver`]).
+fn write_target_at(
     sys: &AttributeSystem,
     r: ObjRef,
     context: ObjRef,
+    op: WriteOp,
     cx: &mut EvalCx<'_>,
-) -> Result<Option<Storage>, AttrError> {
+) -> Result<WriteTarget, AttrError> {
     eval::ensure_loaded(cx, r)?;
-    let resolver = sys.value_resolver(cx.world.parts().space, r)?;
-    resolver.storage(sys, r, context, cx)
+    if eval::parity(cx) == ParityMode::Reference {
+        let resolver = sys.value_resolver(cx.world.parts().space, r)?;
+        return Ok(match resolver.storage(sys, r, context, cx)? {
+            Some(s) => WriteTarget::Storage(s),
+            None => WriteTarget::NotWritable,
+        });
+    }
+    match check_write_resolver(sys, cx.world.parts().space, r, op)? {
+        WriteResolver::NotWritable => Ok(WriteTarget::NotWritable),
+        WriteResolver::PlainNoOp => Ok(WriteTarget::PlainNoOp),
+        WriteResolver::Registered(resolver) => Ok(match resolver.storage(sys, r, context, cx)? {
+            Some(s) => WriteTarget::Storage(s),
+            None => WriteTarget::NotWritable,
+        }),
+    }
 }
 
 /// The chain check of the operation `op` (an add, or a remove of its modifier) through `attr`'s value chain on
@@ -70,16 +302,27 @@ pub(crate) fn check_modifier_chain(
     sys: &AttributeSystem,
     attr: ObjRef,
     context: ObjRef,
-    op: crate::api::ProbeOp,
+    op: ProbeOp,
     cx: &mut EvalCx<'_>,
 ) -> Result<(), AttrError> {
     // #518's rule (kept when #523 was rebased onto it): the probe may load a resolver handle, and the caller that
     // counts loads as writes tracks them with #518's counters (`DefStore::load_transitions`).
+    let reference = eval::parity(cx) == ParityMode::Reference;
+    let write_op = WriteOp::from(op);
     for entry in value_chain(cx, attr)? {
         let Some(r) = entry else { break };
         eval::ensure_loaded(cx, r)?;
-        let resolver = sys.value_resolver(cx.world.parts().space, r)?;
-        resolver.probe_storage(sys, r, context, op, cx)?;
+        if reference {
+            let resolver = sys.value_resolver(cx.world.parts().space, r)?;
+            resolver.probe_storage(sys, r, context, op, cx)?;
+        } else {
+            match check_write_resolver(sys, cx.world.parts().space, r, write_op)? {
+                WriteResolver::NotWritable | WriteResolver::PlainNoOp => {}
+                WriteResolver::Registered(resolver) => {
+                    resolver.probe_storage(sys, r, context, op, cx)?;
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -122,9 +365,10 @@ fn add_chain(
     for entry in chain {
         outcome = match entry {
             None => AddModifierOutcome::Refused(Refusal::NullResolver),
-            Some(r) => match storage_at(sys, r, context, cx)? {
-                None => AddModifierOutcome::Refused(Refusal::NotWritable),
-                Some(s) => {
+            Some(r) => match write_target_at(sys, r, context, WriteOp::Add, cx)? {
+                WriteTarget::NotWritable => AddModifierOutcome::Refused(Refusal::NotWritable),
+                WriteTarget::PlainNoOp => AddModifierOutcome::AppliedInPlace,
+                WriteTarget::Storage(s) => {
                     // A noun entry's modifier stack holds the object too.
                     if matches!(s, Storage::Stack { .. } | Storage::Noun { .. }) {
                         *on_stack = true;
@@ -181,9 +425,10 @@ fn remove_chain(
     for entry in chain {
         outcome = match entry {
             None => RemoveModifierOutcome::Refused(Refusal::NullResolver),
-            Some(r) => match storage_at(sys, r, context, cx)? {
-                None => RemoveModifierOutcome::Refused(Refusal::NotWritable),
-                Some(s) => storage::remove_from(s, modifier, suppress_notify, cx)?,
+            Some(r) => match write_target_at(sys, r, context, WriteOp::Remove, cx)? {
+                WriteTarget::NotWritable => RemoveModifierOutcome::Refused(Refusal::NotWritable),
+                WriteTarget::PlainNoOp => RemoveModifierOutcome::PlainNoOp,
+                WriteTarget::Storage(s) => storage::remove_from(s, modifier, suppress_notify, cx)?,
             },
         };
         if !outcome.succeeded() {
@@ -228,9 +473,10 @@ fn set_base_in(
             return Ok(false);
         };
         for &context in contexts {
-            match storage_at(sys, r, context, cx)? {
-                None => return Ok(false),
-                Some(s) => storage::set_base_of(s, value, suppress_notify, cx)?,
+            match write_target_at(sys, r, context, WriteOp::SetBase, cx)? {
+                WriteTarget::NotWritable => return Ok(false),
+                WriteTarget::PlainNoOp => {}
+                WriteTarget::Storage(s) => storage::set_base_of(s, value, suppress_notify, cx)?,
             }
         }
     }
@@ -312,20 +558,33 @@ fn new_modifier(
             )));
         }
     };
+    // Validate scalar Type & Value declarations before allocating so malformed modifier classes fail write-free.
+    let missing = || bad(format!("{ATTRIBUTE_MODIFIER_CLASS} has no Type or Value"));
+    let type_prop = space.prop(class, "Type").ok_or_else(missing)?;
+    let value_prop = space.prop(class, "Value").ok_or_else(missing)?;
+    let type_decl = space.classes.decl(type_prop).ok_or_else(missing)?;
+    let value_decl = space.classes.decl(value_prop).ok_or_else(missing)?;
+    let raw = kind as u8;
+    let type_value = match (&type_decl.kind, type_decl.array_dim) {
+        (PropKind::Int | PropKind::IntAttribute, 1) => Value::Int(i32::from(raw)),
+        (PropKind::Byte { .. } | PropKind::ByteAttribute { .. }, 1) => Value::Byte(raw),
+        _ => {
+            return Err(bad(format!(
+                "{ATTRIBUTE_MODIFIER_CLASS}.Type is not declared as a scalar byte or int"
+            )));
+        }
+    };
+    if value_decl.array_dim != 1 || !matches!(value_decl.kind, PropKind::Float | PropKind::FloatAttribute) {
+        return Err(bad(format!(
+            "{ATTRIBUTE_MODIFIER_CLASS}.Value is not declared as a scalar float"
+        )));
+    }
     let m = space.alloc(
         class,
         "AttributeModifier",
         outer,
         ow_object::heap::Origin::Runtime,
     )?;
-    let missing = || bad(format!("{ATTRIBUTE_MODIFIER_CLASS} has no Type or Value"));
-    let type_prop = space.prop(class, "Type").ok_or_else(missing)?;
-    let value_prop = space.prop(class, "Value").ok_or_else(missing)?;
-    let raw = kind as u8;
-    let type_value = match space.read(m, PropAddr::scalar(type_prop))? {
-        Value::Int(_) => Value::Int(i32::from(raw)),
-        _ => Value::Byte(raw),
-    };
     space.write(m, PropAddr::scalar(type_prop), type_value)?;
     space.write(m, PropAddr::scalar(value_prop), Value::Float(value))?;
     Ok(m)
@@ -871,7 +1130,7 @@ mod tests {
         ) -> Result<f32, AttrError> {
             self.evaluated.set(self.evaluated.get() + 1);
             if data.base_value_attribute.is_some() || data.initialization_definition.is_some() {
-                return Err(ow_core::NotYet::not_read(
+                return Err(ow_core::NotYet::not_ported(
                     "a test value that is not a constant",
                     "test",
                 )
@@ -1294,7 +1553,7 @@ mod tests {
     }
 
     #[test]
-    fn a_skill_grade_change_flags_the_refresh_and_other_owners_are_not_read() {
+    fn a_skill_grade_change_flags_the_refresh_and_notifies_other_flagged_owners() {
         let (mut w, c) = world();
         let skill = w.obj(c.skill, "Skill");
         w.base(skill, "Grade", Value::Int(1));
@@ -1308,19 +1567,20 @@ mod tests {
         );
         let removed = remove(&mut w, grade, Some(skill), bonus);
         assert_eq!(removed, RemoveModifierOutcome::Removed { count: 1 });
-        // The weapon's ClipSize has the flag, but whether its class overrides the virtual is not read: counted, no
-        // effect. InstantHitDamage has no flag: no notification at all.
+        // The weapon's ClipSize has the NOTIFY flag, so `attribute_changed` is dispatched once for it;
+        // InstantHitDamage has no NOTIFY flag, so it triggers no notification at all.
         let gun = weapon(&mut w, &c);
         let clip = w.property_attribute(&c, "ClipSize");
         let damage = w.property_attribute(&c, "InstantHitDamage");
         let m = w.modifier(&c, PRE, 1.0);
         add(&mut w, clip, Some(gun), m);
         add(&mut w, damage, Some(gun), m);
-        let seen: Vec<(String, Notified)> =
-            w.notified.iter().map(|(_, n, d)| (n.clone(), *d)).collect();
-        let flagged = ("Grade".to_string(), Notified::SkillRefreshFlagged);
-        let unread = ("ClipSize".to_string(), Notified::NotRead);
-        assert_eq!(seen, vec![flagged.clone(), flagged, unread]);
+        assert_eq!(w.notified.len(), 3);
+        assert_eq!(w.notified[0].1, "Grade");
+        assert_eq!(w.notified[0].2, Notified::SkillRefreshFlagged);
+        assert_eq!(w.notified[1].1, "Grade");
+        assert_eq!(w.notified[1].2, Notified::SkillRefreshFlagged);
+        assert_eq!(w.notified[2].1, "ClipSize");
     }
 
     #[test]
@@ -1356,13 +1616,13 @@ mod tests {
             add(&mut w, spread, Some(gun), m),
             refused(Refusal::NotWritable)
         );
-        // An unread resolver class is NotYet, not a false.
+        // An unregistered non-cooked resolver class is NotPorted, not a false.
         let odd = w.attribute(&c, &[Some(unread)]);
         let sys = system();
         let e = sys
             .add_modifier(odd, Some(gun), m, false, &mut EvalCx::new(&mut w))
             .unwrap_err();
-        assert_eq!(not_yet(e), Missing::NotRead);
+        assert_eq!(not_yet(e), Missing::NotPorted);
         assert_eq!(w.get(gun, "InstantHitDamage"), Value::Float(10.0));
 
         // Writable, then read-only: the chain fails, and the first resolver's add stays.
@@ -1567,7 +1827,7 @@ mod tests {
             &mut EvalCx::new(&mut w),
         )
         .unwrap_err();
-        assert_eq!(not_yet(e), Missing::NotRead);
+        assert_eq!(not_yet(e), Missing::NotPorted);
         assert_eq!(steps.evaluated.get(), 3, "entry 3 never ran");
         assert!(w.stack(gun, "InstantHitDamage").is_empty());
         assert_eq!(w.get(gun, "InstantHitDamage"), Value::Float(10.0));
@@ -1595,7 +1855,7 @@ mod tests {
             &mut EvalCx::new(&mut w),
         )
         .unwrap_err();
-        assert_eq!(not_yet(e), Missing::NotRead);
+        assert_eq!(not_yet(e), Missing::NotPorted);
         assert!(w.stack(gun, "InstantHitDamage").is_empty());
         assert_eq!(w.get(gun, "InstantHitDamage"), Value::Float(10.0));
         assert_eq!(w.space.heap.len(), before + 1);
@@ -1658,7 +1918,7 @@ mod tests {
         let e = sys
             .remove_effects(applied, &mut EvalCx::new(&mut w))
             .unwrap_err();
-        assert_eq!(not_yet(e), Missing::NotRead);
+        assert_eq!(not_yet(e), Missing::NotPorted);
         assert!(w.stack(gun, "InstantHitDamage").is_empty());
         assert_eq!(w.get(gun, "InstantHitDamage"), Value::Float(10.0));
     }
@@ -1759,5 +2019,419 @@ mod tests {
             &Value::Float(2.5)
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Exhaustive 35-class write table (`NATIVE_ATTR_EFFECTS_AND_ADD_NATIVE_GAPS.md` §2, decision `2026-12-05-98`):
+    /// - All 29 cooked read-only classes (abstract base + 28 concrete, registered and unregistered) return
+    ///   `NotWritable` / `false` for `add_modifier`, `remove_modifier`, and `set_base` with zero writes;
+    /// - The 4 newly decoded writable classes (`AmmoResourceUpgrade`, `Badass`, `Currency`, `ShopTimerRate`) match
+    ///   their exact per-operation write matrix (`NotWritable`, `PlainNoOp`, or `NotPorted` — zero `NotRead`).
+    #[test]
+    fn exhaustive_35_class_write_table_in_off() {
+        let (mut w, c) = world();
+        let gun = weapon(&mut w, &c);
+        let m = w.modifier(&c, PRE, 1.0);
+        let sys = system();
+
+        // 1. All 29 cooked read-only classes: NotWritable on Add, Remove, and SetBase; probe_storage Ok(()).
+        for (idx, class_path) in COOKED_READ_ONLY_WRITE_CLASSES.iter().enumerate() {
+            let cid = match w.space.classes.by_path(class_path) {
+                Some(existing) => existing,
+                None => w
+                    .space
+                    .classes
+                    .define(class_path, Some(c.object), vec![])
+                    .unwrap(),
+            };
+            let res = w.obj(cid, &format!("ReadOnly_{idx}"));
+            let attr = w.attribute(&c, &[Some(res)]);
+            let writes_before = w.space.heap.committed_writes();
+
+            assert_eq!(
+                sys.add_modifier(attr, Some(gun), m, false, &mut EvalCx::new(&mut w))
+                    .unwrap(),
+                AddModifierOutcome::Refused(Refusal::NotWritable),
+                "{class_path} add_modifier"
+            );
+            assert_eq!(
+                sys.remove_modifier(attr, Some(gun), m, false, &mut EvalCx::new(&mut w))
+                    .unwrap(),
+                RemoveModifierOutcome::Refused(Refusal::NotWritable),
+                "{class_path} remove_modifier"
+            );
+            assert!(
+                !set_base_in(&sys, attr, &[gun], 5.0, false, &mut EvalCx::new(&mut w)).unwrap(),
+                "{class_path} set_base"
+            );
+            check_modifier_chain(&sys, attr, gun, ProbeOp::Add, &mut EvalCx::new(&mut w)).unwrap();
+            check_modifier_chain(&sys, attr, gun, ProbeOp::Remove(m), &mut EvalCx::new(&mut w)).unwrap();
+            assert_eq!(w.space.heap.committed_writes(), writes_before, "{class_path} wrote nothing");
+        }
+
+        // Helper to define/instantiate one of the 4 newly decoded writable classes.
+        let make_attr = |w: &mut World, class_path: &str, name: &str| {
+            let cid = match w.space.classes.by_path(class_path) {
+                Some(existing) => existing,
+                None => w.space.classes.define(class_path, Some(c.object), vec![]).unwrap(),
+            };
+            let r = w.obj(cid, name);
+            w.attribute(&c, &[Some(r)])
+        };
+
+        // 2. AmmoResourceUpgrade: Add -> NotPorted, Remove -> PlainNoOp (true), SetBase -> NotPorted.
+        let ammo = make_attr(&mut w, AMMO_RESOURCE_UPGRADE_CLASS, "AmmoUpg");
+        let w0 = w.space.heap.committed_writes();
+        assert_eq!(
+            not_yet(sys.add_modifier(ammo, Some(gun), m, false, &mut EvalCx::new(&mut w)).unwrap_err()),
+            Missing::NotPorted
+        );
+        assert_eq!(
+            sys.remove_modifier(ammo, Some(gun), m, false, &mut EvalCx::new(&mut w)).unwrap(),
+            RemoveModifierOutcome::PlainNoOp
+        );
+        assert_eq!(
+            not_yet(set_base_in(&sys, ammo, &[gun], 2.0, false, &mut EvalCx::new(&mut w)).unwrap_err()),
+            Missing::NotPorted
+        );
+        assert_eq!(
+            not_yet(check_modifier_chain(&sys, ammo, gun, ProbeOp::Add, &mut EvalCx::new(&mut w)).unwrap_err()),
+            Missing::NotPorted
+        );
+        check_modifier_chain(&sys, ammo, gun, ProbeOp::Remove(m), &mut EvalCx::new(&mut w)).unwrap();
+        assert_eq!(w.space.heap.committed_writes(), w0);
+
+        // 3. Badass: Add -> NotWritable, Remove -> NotWritable, SetBase -> NotPorted.
+        let badass = make_attr(&mut w, BADASS_CLASS, "Badass");
+        let w0 = w.space.heap.committed_writes();
+        assert_eq!(
+            sys.add_modifier(badass, Some(gun), m, false, &mut EvalCx::new(&mut w)).unwrap(),
+            AddModifierOutcome::Refused(Refusal::NotWritable)
+        );
+        assert_eq!(
+            sys.remove_modifier(badass, Some(gun), m, false, &mut EvalCx::new(&mut w)).unwrap(),
+            RemoveModifierOutcome::Refused(Refusal::NotWritable)
+        );
+        assert_eq!(
+            not_yet(set_base_in(&sys, badass, &[gun], 3.0, false, &mut EvalCx::new(&mut w)).unwrap_err()),
+            Missing::NotPorted
+        );
+        check_modifier_chain(&sys, badass, gun, ProbeOp::Add, &mut EvalCx::new(&mut w)).unwrap();
+        check_modifier_chain(&sys, badass, gun, ProbeOp::Remove(m), &mut EvalCx::new(&mut w)).unwrap();
+        assert_eq!(w.space.heap.committed_writes(), w0);
+
+        // 4. Currency: Remove -> NotWritable; Add/SetBase delegate to registered Currency resolver (on non-PRI gun ->
+        // NotWritable/false; when unregistered -> NotPorted).
+        let currency = make_attr(&mut w, CURRENCY_CLASS, "Currency");
+        let w0 = w.space.heap.committed_writes();
+        assert_eq!(
+            sys.add_modifier(currency, Some(gun), m, false, &mut EvalCx::new(&mut w)).unwrap(),
+            AddModifierOutcome::Refused(Refusal::NotWritable)
+        );
+        assert_eq!(
+            sys.remove_modifier(currency, Some(gun), m, false, &mut EvalCx::new(&mut w)).unwrap(),
+            RemoveModifierOutcome::Refused(Refusal::NotWritable)
+        );
+        assert!(!set_base_in(&sys, currency, &[gun], 50.0, false, &mut EvalCx::new(&mut w)).unwrap());
+        check_modifier_chain(&sys, currency, gun, ProbeOp::Add, &mut EvalCx::new(&mut w)).unwrap();
+        check_modifier_chain(&sys, currency, gun, ProbeOp::Remove(m), &mut EvalCx::new(&mut w)).unwrap();
+        let empty_sys = AttributeSystem::new_empty();
+        assert_eq!(
+            not_yet(empty_sys.add_modifier(currency, Some(gun), m, false, &mut EvalCx::new(&mut w)).unwrap_err()),
+            Missing::NotPorted
+        );
+        assert_eq!(
+            empty_sys.remove_modifier(currency, Some(gun), m, false, &mut EvalCx::new(&mut w)).unwrap(),
+            RemoveModifierOutcome::Refused(Refusal::NotWritable)
+        );
+        assert_eq!(
+            not_yet(set_base_in(&empty_sys, currency, &[gun], 50.0, false, &mut EvalCx::new(&mut w)).unwrap_err()),
+            Missing::NotPorted
+        );
+        assert_eq!(
+            not_yet(check_modifier_chain(&empty_sys, currency, gun, ProbeOp::Add, &mut EvalCx::new(&mut w)).unwrap_err()),
+            Missing::NotPorted
+        );
+        check_modifier_chain(&empty_sys, currency, gun, ProbeOp::Remove(m), &mut EvalCx::new(&mut w)).unwrap();
+        assert_eq!(w.space.heap.committed_writes(), w0);
+
+        // 5. ShopTimerRate: Add -> NotPorted, Remove -> NotPorted, SetBase -> false.
+        let shop = make_attr(&mut w, SHOP_TIMER_RATE_CLASS, "ShopTimer");
+        let w0 = w.space.heap.committed_writes();
+        assert_eq!(
+            not_yet(sys.add_modifier(shop, Some(gun), m, false, &mut EvalCx::new(&mut w)).unwrap_err()),
+            Missing::NotPorted
+        );
+        assert_eq!(
+            not_yet(sys.remove_modifier(shop, Some(gun), m, false, &mut EvalCx::new(&mut w)).unwrap_err()),
+            Missing::NotPorted
+        );
+        assert!(!set_base_in(&sys, shop, &[gun], 1.5, false, &mut EvalCx::new(&mut w)).unwrap());
+        assert_eq!(
+            not_yet(check_modifier_chain(&sys, shop, gun, ProbeOp::Add, &mut EvalCx::new(&mut w)).unwrap_err()),
+            Missing::NotPorted
+        );
+        assert_eq!(
+            not_yet(check_modifier_chain(&sys, shop, gun, ProbeOp::Remove(m), &mut EvalCx::new(&mut w)).unwrap_err()),
+            Missing::NotPorted
+        );
+        assert_eq!(w.space.heap.committed_writes(), w0);
+    }
+
+    /// Scalar (`array_dim == 1`) and `PropKind` preflight: a static-array `ValueResolverChain` or malformed
+    /// `Core.AttributeModifier` (`array_dim > 1` on `Type` / `Value`) fails with `BadData` write-free (zero leaked
+    /// allocations).
+    #[test]
+    fn scalar_and_prop_kind_checks_reject_malformed_chain_and_modifier_write_free() {
+        use ow_object::layout::PropertyDecl;
+
+        let (mut w, c) = world();
+        let gun = weapon(&mut w, &c);
+        let m = w.modifier(&c, PRE, 1.0);
+        let sys = system();
+
+        // 1. Static-array `ValueResolverChain` (array_dim == 2) -> BadData write-free.
+        let mut chain_decl = PropertyDecl::new(
+            w.space.names.intern("ValueResolverChain"),
+            PropKind::Array(Box::new(PropKind::Object { class: c.object })),
+        );
+        chain_decl.array_dim = 2;
+        let bad_attr_cls = w
+            .space
+            .classes
+            .define("Test.StaticChainAttr", Some(c.object), vec![chain_decl])
+            .unwrap();
+        let bad_attr = w.obj(bad_attr_cls, "BadAttr");
+        let w0 = w.space.heap.committed_writes();
+        let err = sys
+            .add_modifier(bad_attr, Some(gun), m, false, &mut EvalCx::new(&mut w))
+            .unwrap_err();
+        assert!(matches!(err, AttrError::BadData { .. }), "{err:?}");
+        assert_eq!(w.space.heap.committed_writes(), w0);
+
+        // 2. Malformed `Core.AttributeModifier` with `array_dim == 2` on `Value` -> BadData with 0 heap allocations.
+        let mut bad_space = ObjectSpace::new();
+        let obj = bad_space.classes.define("Core.Object", None, vec![]).unwrap();
+        let p_type = PropertyDecl::new(bad_space.names.intern("Type"), PropKind::Byte { enum_: None });
+        let mut p_val = PropertyDecl::new(bad_space.names.intern("Value"), PropKind::Float);
+        p_val.array_dim = 2;
+        bad_space
+            .classes
+            .define(ATTRIBUTE_MODIFIER_CLASS, Some(obj), vec![p_type, p_val])
+            .unwrap();
+        w.space = bad_space;
+        let heap_before = w.space.heap.len();
+        let err = new_modifier(&mut EvalCx::new(&mut w), None, ModifierType::PreAdd, 1.0).unwrap_err();
+        assert!(matches!(err, AttrError::BadData { .. }), "{err:?}");
+        assert_eq!(w.space.heap.len(), heap_before, "no leaked modifier allocation");
+    }
+
+    /// Direct and inherited skipped `ValueResolverChain` properties (`DefStore::is_skipped_or_inherited`) refuse
+    /// write-free with `NotYet { NotRead }` in `ParityMode::Off` across `effects` and `add_modifier_native`, while
+    /// `ParityMode::Reference` remains untouched.
+    #[test]
+    fn skipped_direct_and_inherited_value_resolver_chain_refuses_not_read_in_off() {
+        use crate::add_native::AddError;
+        use crate::api::{AttrWorld, GlobalSlots, NumForms, WorldParts};
+        use ow_core::rand::{CrtStream, Rand15};
+        use ow_defs::DefStore;
+        use ow_defs::identity::IdentityPolicy;
+        use ow_object::heap::Origin;
+        use ow_object::ids::PropId;
+        use ow_package::testkit::reflect::Declarations;
+        use ow_package::testkit::{Export, PackageBuilder};
+
+        let mut d = Declarations::new(&["Array", "Object", "Byte", "Float"]);
+        let object = d.cls("Object", 0);
+        d.default_object(object, "Object");
+        let modifier = d.cls("AttributeModifier", object);
+        d.prop("Byte", modifier, "Type", 0);
+        d.prop("Float", modifier, "Value", 0);
+        d.default_object(modifier, "AttributeModifier");
+        let attr_cls = d.cls("ToyAttrDef", object);
+        d.array_of(attr_cls, "ValueResolverChain", "Object", object);
+        d.default_object(attr_cls, "ToyAttrDef");
+        let core = d.build();
+
+        let mut p = PackageBuilder::new_empty();
+        let pkg_core = p.add_import("Core", "Package", 0, "Core");
+        let cls_attr = p.add_import("Core", "Class", pkg_core, "ToyAttrDef");
+        let none = p.none();
+
+        // Direct skipped ValueResolverChain: mismatched IntProperty tag of 8 bytes.
+        let mut arch_body = 0i32.to_le_bytes().to_vec();
+        arch_body.extend(p.tag("ValueResolverChain", "IntProperty", &[0u8; 8]));
+        arch_body.extend_from_slice(&none);
+        let arch_idx = p.add_export(cls_attr, "Attr_DirectSkip", arch_body);
+
+        // Inherited skipped ValueResolverChain: empty body inheriting archetype `Attr_DirectSkip`.
+        let mut child_body = 0i32.to_le_bytes().to_vec();
+        child_body.extend_from_slice(&none);
+        let mut child_exp = Export::new(cls_attr, "Attr_InheritedSkip", child_body);
+        child_exp.archetype = arch_idx;
+        p.add_export_with(child_exp);
+        let gd = p.build();
+
+        struct StoreWorld<'a> {
+            space: &'a mut ObjectSpace,
+            defs: &'a mut DefStore,
+            slots: GlobalSlots,
+        }
+        impl AttrWorld for StoreWorld<'_> {
+            fn parts(&mut self) -> WorldParts<'_> {
+                WorldParts::new(self.space, Some(self.defs))
+            }
+            fn globals(&mut self) -> Result<ObjRef, AttrError> {
+                Err(ow_core::NotYet::layer_absent("globals", "ow-world", "test").into())
+            }
+            fn game_info(&mut self) -> Result<Option<ObjRef>, AttrError> {
+                Ok(None)
+            }
+            fn global_slots(&mut self) -> &mut GlobalSlots {
+                &mut self.slots
+            }
+            fn attribute_changed(&mut self, _: ObjRef, _: PropId, _: NumForms) -> Result<(), AttrError> {
+                Ok(())
+            }
+            fn rng(&mut self, _: CrtStream) -> Result<&mut dyn Rand15, AttrError> {
+                Err(ow_core::NotYet::layer_absent("rng", "ow-world", "test").into())
+            }
+        }
+
+        let sys = system();
+        for mode in [ParityMode::Off, ParityMode::Reference] {
+            let dir = std::env::temp_dir().join(format!(
+                "ow-attr-skip-chain-{mode:?}-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let mut defs = DefStore::from_synthetic(
+                &dir,
+                &[("Core.upk", core.as_slice()), ("GD_SkipAttr.upk", gd.as_slice())],
+                IdentityPolicy::FirstInScanOrder,
+                mode,
+            )
+            .unwrap();
+            let mut space = ObjectSpace::new();
+            let direct_h = defs
+                .find(&mut space, &ow_core::ObjectPath::parse("GD_SkipAttr.Attr_DirectSkip").unwrap())
+                .unwrap()
+                .unwrap();
+            let direct = defs.load(&mut space, direct_h).unwrap();
+            let inherited_h = defs
+                .find(&mut space, &ow_core::ObjectPath::parse("GD_SkipAttr.Attr_InheritedSkip").unwrap())
+                .unwrap()
+                .unwrap();
+            let inherited = defs.load(&mut space, inherited_h).unwrap();
+            let obj_cls = defs.class_id(&mut space, "Core.Object").unwrap();
+            let ctx = space.alloc(obj_cls, "Ctx", None, Origin::Runtime).unwrap();
+            let mod_cls = defs.class_id(&mut space, ATTRIBUTE_MODIFIER_CLASS).unwrap();
+            let modifier = space.alloc(mod_cls, "Mod", None, Origin::Runtime).unwrap();
+
+            let mut w = StoreWorld {
+                space: &mut space,
+                defs: &mut defs,
+                slots: GlobalSlots::default(),
+            };
+
+            for (label, attr) in [("direct", direct), ("inherited", inherited)] {
+                let w0 = w.space.heap.committed_writes();
+                if mode == ParityMode::Off {
+                    let err = sys
+                        .add_modifier_native(attr, ctx, modifier, false, &mut EvalCx::new(&mut w))
+                        .unwrap_err();
+                    assert!(
+                        matches!(
+                            err,
+                            AddError::Attr(AttrError::NotYet(ref n))
+                                if n.missing == Missing::NotRead && !ow_core::notyet::is_partial_writes(&n.what)
+                        ),
+                        "{label} add_modifier_native: {err:?}"
+                    );
+
+                    let err = sys
+                        .add_modifier(attr, Some(ctx), modifier, false, &mut EvalCx::new(&mut w))
+                        .unwrap_err();
+                    assert!(
+                        matches!(
+                            err,
+                            AttrError::NotYet(ref n)
+                                if n.missing == Missing::NotRead && !ow_core::notyet::is_partial_writes(&n.what)
+                        ),
+                        "{label} add_modifier: {err:?}"
+                    );
+
+                    let err = sys
+                        .remove_modifier(attr, Some(ctx), modifier, false, &mut EvalCx::new(&mut w))
+                        .unwrap_err();
+                    assert!(
+                        matches!(
+                            err,
+                            AttrError::NotYet(ref n)
+                                if n.missing == Missing::NotRead && !ow_core::notyet::is_partial_writes(&n.what)
+                        ),
+                        "{label} remove_modifier: {err:?}"
+                    );
+
+                    let err = set_base_in(&sys, attr, &[ctx], 5.0, false, &mut EvalCx::new(&mut w)).unwrap_err();
+                    assert!(
+                        matches!(
+                            err,
+                            AttrError::NotYet(ref n)
+                                if n.missing == Missing::NotRead && !ow_core::notyet::is_partial_writes(&n.what)
+                        ),
+                        "{label} set_base_in: {err:?}"
+                    );
+
+                    let err = check_modifier_chain(&sys, attr, ctx, ProbeOp::Add, &mut EvalCx::new(&mut w)).unwrap_err();
+                    assert!(
+                        matches!(
+                            err,
+                            AttrError::NotYet(ref n)
+                                if n.missing == Missing::NotRead && !ow_core::notyet::is_partial_writes(&n.what)
+                        ),
+                        "{label} check_modifier_chain: {err:?}"
+                    );
+                } else {
+                    // ParityMode::Reference remains untouched (reads empty chain without NotRead refusal).
+                    assert_eq!(
+                        sys.add_modifier(attr, Some(ctx), modifier, false, &mut EvalCx::new(&mut w))
+                            .unwrap(),
+                        AddModifierOutcome::Refused(Refusal::NoValueResolvers),
+                        "{label} Reference add_modifier untouched"
+                    );
+                    assert!(
+                        !sys.add_modifier_native(attr, ctx, modifier, false, &mut EvalCx::new(&mut w))
+                            .unwrap(),
+                        "{label} Reference add_modifier_native untouched"
+                    );
+                }
+                assert_eq!(w.space.heap.committed_writes(), w0, "{mode:?} {label}: 0 writes");
+            }
+
+            if mode == ParityMode::Off {
+                // Undefined class stub on attr refuses write-free with NotYet { NotRead } in Off.
+                let stub_cls = w.space.classes.declare("Test.UndefinedAttrStub").unwrap();
+                let stub_attr = w.space.alloc(obj_cls, "StubAttr", None, Origin::Runtime).unwrap();
+                w.space.heap.get_mut(stub_attr).unwrap().class = stub_cls;
+                let w0 = w.space.heap.committed_writes();
+                let err = sys
+                    .add_modifier_native(stub_attr, ctx, modifier, false, &mut EvalCx::new(&mut w))
+                    .unwrap_err();
+                assert!(
+                    matches!(err, AddError::Attr(AttrError::NotYet(ref n)) if n.missing == Missing::NotRead),
+                    "undefined stub add_modifier_native: {err:?}"
+                );
+                let err = sys
+                    .add_modifier(stub_attr, Some(ctx), modifier, false, &mut EvalCx::new(&mut w))
+                    .unwrap_err();
+                assert!(
+                    matches!(err, AttrError::NotYet(ref n) if n.missing == Missing::NotRead),
+                    "undefined stub add_modifier: {err:?}"
+                );
+                assert_eq!(w.space.heap.committed_writes(), w0);
+            }
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }
