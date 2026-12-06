@@ -123,6 +123,121 @@ fn the_expression_trees_combine_by_their_operator() {
     }
 }
 
+/// Regression: if `Expression1` rewires `Expression2` back to the enclosing `CompoundExpressionEvaluator` (or an
+/// enclosing `ExpressionTree`), all-native evaluation refuses with a typed cycle error instead of overflowing the
+/// stack, and restores its active-evaluator guard cleanly on unwind.
+#[test]
+fn compound_expression_cycle_rewired_by_first_child_is_refused_without_overflow() {
+    use ow_core::ObjectPath;
+    use ow_object::heap::Origin;
+    use ow_vm::api::FunctionDecl;
+
+    let (mut run, _dir) = fresh(ParityMode::Off);
+    let vm = &mut run.world().vm;
+    let pawn = make(vm, "WillowGame.WillowAIPawn");
+
+    // 1. Direct self-cycle: `cmp.Expression1` rewires `cmp.Expression2 = cmp`.
+    let cmp = make(vm, "GearboxFramework.CompoundExpressionEvaluator");
+    let eval_base = vm
+        .space
+        .classes
+        .get_layout(vm.space.heap.get(cmp).unwrap().class)
+        .unwrap()
+        .super_class();
+    set(vm, cmp, "Operator", Value::Byte(0)).unwrap(); // CEOP_And
+    let rew_cls = vm
+        .space
+        .classes
+        .define("Toy.RewireSelfEvaluator", eval_base, vec![])
+        .unwrap();
+    let cmp_eval_fn = vm
+        .find_function("GearboxFramework.CompoundExpressionEvaluator.Evaluate")
+        .unwrap();
+    let eval_params = vm.function(cmp_eval_fn).unwrap().params.clone();
+    let mut rew_decl = FunctionDecl::native(
+        ObjectPath::parse("Toy.RewireSelfEvaluator.Evaluate").unwrap(),
+        "Toy.RewireSelfEvaluator.Evaluate(object)",
+    );
+    rew_decl.params = eval_params.clone();
+    let rew_fn = vm.declare_function(rew_decl).unwrap();
+    vm.declare_method(rew_cls, "Evaluate", None, rew_fn).unwrap();
+    vm.register_native_for(
+        rew_fn,
+        Rc::new(move |c| {
+            set(c.vm, cmp, "Expression2", Value::Object(Some(cmp)))?;
+            Ok(Value::Bool(true))
+        }),
+    )
+    .unwrap();
+    let rewirer = vm.space.alloc(rew_cls, "RewireSelf", None, Origin::Runtime).unwrap();
+    set(vm, cmp, "Expression1", Value::Object(Some(rewirer))).unwrap();
+
+    let err = native(
+        vm,
+        "GearboxFramework.CompoundExpressionEvaluator.Evaluate",
+        Some(cmp),
+        vec![Value::Object(Some(pawn))],
+    )
+    .unwrap_err();
+    assert!(
+        matches!(&err, VmError::Script { message, .. } if message.contains("expression cycle")),
+        "expected cycle error on direct self-rewire, got {err:?}"
+    );
+
+    // 2. Cross-node cycle: `tree.RootChild = cmp2`, `cmp2.Expression1` rewires `cmp2.Expression2 = tree`.
+    let tree = make(vm, "Engine.ExpressionTree");
+    let cmp2 = make(vm, "GearboxFramework.CompoundExpressionEvaluator");
+    set(vm, cmp2, "Operator", Value::Byte(0)).unwrap();
+    set(vm, tree, "RootChild", Value::Object(Some(cmp2))).unwrap();
+    let rew2_cls = vm
+        .space
+        .classes
+        .define("Toy.RewireTreeEvaluator", eval_base, vec![])
+        .unwrap();
+    let mut rew2_decl = FunctionDecl::native(
+        ObjectPath::parse("Toy.RewireTreeEvaluator.Evaluate").unwrap(),
+        "Toy.RewireTreeEvaluator.Evaluate(object)",
+    );
+    rew2_decl.params = eval_params;
+    let rew2_fn = vm.declare_function(rew2_decl).unwrap();
+    vm.declare_method(rew2_cls, "Evaluate", None, rew2_fn).unwrap();
+    vm.register_native_for(
+        rew2_fn,
+        Rc::new(move |c| {
+            set(c.vm, cmp2, "Expression2", Value::Object(Some(tree)))?;
+            Ok(Value::Bool(true))
+        }),
+    )
+    .unwrap();
+    let rewirer2 = vm.space.alloc(rew2_cls, "RewireTree", None, Origin::Runtime).unwrap();
+    set(vm, cmp2, "Expression1", Value::Object(Some(rewirer2))).unwrap();
+
+    let err = native(
+        vm,
+        "Engine.ExpressionTree.Evaluate",
+        Some(tree),
+        vec![Value::Object(Some(pawn))],
+    )
+    .unwrap_err();
+    assert!(
+        matches!(&err, VmError::Script { message, .. } if message.contains("expression cycle")),
+        "expected cycle error on enclosing-tree rewire, got {err:?}"
+    );
+
+    // Active-evaluator guard was cleanly unwound: an empty tree still evaluates cleanly afterwards.
+    let empty = make(vm, "Engine.ExpressionTree");
+    assert_eq!(
+        native(
+            vm,
+            "Engine.ExpressionTree.Evaluate",
+            Some(empty),
+            vec![Value::Object(Some(pawn))],
+        )
+        .unwrap(),
+        Value::Bool(true)
+    );
+}
+
 #[test]
 fn an_output_link_is_appended_to_the_running_behaviors_list() {
     let (mut run, _dir) = fresh(ParityMode::Off);

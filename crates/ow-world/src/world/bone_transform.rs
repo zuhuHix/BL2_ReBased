@@ -8,10 +8,11 @@
 //! Both are bound keep-existing per key in Off ([`register`]). Each checks, in order, and reads only (no write, no
 //! load, no draw, no name interned):
 //! 1. its receiver set (else `VmError::Script`) and resident: an unloaded or failed handle, or a stand-in with no slots,
-//!    is `NotYet { NotRead }` (the port's check, as `SetSkeletalMesh`'s);
+//!    is `NotYet { LayerAbsent }` (`DEFS_LAYER`);
 //! 2. the field it reads declared with its kind, else `VmError::Script` naming it: `bAttached` a bool, `Animations` an
 //!    object;
-//! 3. `ForceSkelUpdate()`: `bAttached` clear is nothing; set is `NotYet { NotRead }`, [`FORCE_ATTACHED`];
+//! 3. `ForceSkelUpdate()`: `bAttached` clear is nothing; set is `NotYet { LayerAbsent }` (`BONE_RENDER_LAYER`),
+//!    [`FORCE_ATTACHED`];
 //!    `UpdateAnimations()`: routes receiver residency, `Animations` decode-skip / `None` checks, and the per-node step
 //!    through [`super::tree_ticks::plan`] and [`super::tree_ticks::commit`] (NATIVE_TREE_TICKS_AND_AIM_OFFSET_GAPS.md
 //!    section 2): its preflight first, then the tag and the sequence nodes' writes. It replaces the
@@ -30,6 +31,10 @@ use crate::world::skeletal::{self, Kind};
 
 /// The record of every refusal here.
 pub const RECORD: &str = "docs/verification/NATIVE_BONE_TRANSFORM_LAYER.md";
+/// The absent layer named for an unloaded component handle (load-free in native, NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md).
+pub const DEFS_LAYER: &str = "ow-defs (the component must be preloaded; a load is a write)";
+/// The absent layer named for `ForceSkelUpdate` on an attached component (NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md §5.1).
+pub const BONE_RENDER_LAYER: &str = "bone-transform / render layer";
 /// `ForceSkelUpdate`'s refusal on an attached component.
 pub const FORCE_ATTACHED: &str = "ForceSkelUpdate on an attached component (the tree tick, the LOD choice, the pose update and the transform update)";
 /// `UpdateAnimations`' former refusal with a tree (replaced by `super::tree_ticks`).
@@ -51,8 +56,9 @@ fn receiver(c: &NativeCall<'_>, function: &str) -> Result<ObjRef, VmError> {
         .this
         .ok_or_else(|| script(function, "called with no component".to_string()))?;
     if !skeletal::resident(c.vm, o)? {
-        return Err(NotYet::not_read(
+        return Err(NotYet::layer_absent(
             format!("{function}: the component is an unloaded handle (a load is a write)"),
+            DEFS_LAYER,
             RECORD,
         )
         .into());
@@ -62,10 +68,11 @@ fn receiver(c: &NativeCall<'_>, function: &str) -> Result<ObjRef, VmError> {
 
 fn force_skel_update(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     let o = receiver(c, "ForceSkelUpdate")?;
+    super::component_setters::check_not_skipped(c.vm, o, "bAttached", "ForceSkelUpdate", RECORD)?;
     if skeletal::read_kind(c.vm, o, "bAttached", Kind::Bool, "ForceSkelUpdate")?
         == Value::Bool(true)
     {
-        return Err(NotYet::not_read(FORCE_ATTACHED, RECORD).into());
+        return Err(NotYet::layer_absent(FORCE_ATTACHED, BONE_RENDER_LAYER, RECORD).into());
     }
     Ok(Value::None)
 }

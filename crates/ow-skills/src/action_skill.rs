@@ -584,17 +584,35 @@ impl NativePack for Pack {
             Rc::new(move |c: &mut NativeCall<'_>| {
                 let me = this(c, attr_eval)?;
                 let source = arg_obj(c, 0)?;
+                let require_resident =
+                    ow_inventory::equip::particle_effect::RequireResidentEvaluators::is_active(c.vm);
+                if require_resident {
+                    ow_world::world::component_setters::check_not_skipped(
+                        c.vm,
+                        me,
+                        "Expression",
+                        attr_eval,
+                        ow_inventory::equip::particle_effect::RECORD,
+                    )?;
+                }
                 let e = need(c.vm, me, "Expression")?;
                 let data = expr_data(c.vm, &e)?;
                 let sys = c.vm.attrs.clone();
+                if require_resident {
+                    for op in [data.attribute_operand1, data.attribute_operand2].into_iter().flatten() {
+                        sys.preflight_read_resident(op, &mut EvalCx::new(&mut *c.vm))?;
+                    }
+                }
                 let mut cx = EvalCx::new(&mut *c.vm);
-                Ok(Value::Bool(sys.expressions_hold(
-                    &[data],
-                    ExprMode::And,
-                    source,
-                    None,
-                    &mut cx,
-                )?))
+                let holds = if require_resident {
+                    ow_attr::eval::load_free(
+                        ow_inventory::equip::particle_effect::GET_PARTICLE_EFFECT,
+                        || sys.expressions_hold(&[data], ExprMode::And, source, None, &mut cx),
+                    )?
+                } else {
+                    sys.expressions_hold(&[data], ExprMode::And, source, None, &mut cx)?
+                };
+                Ok(Value::Bool(holds))
             }),
         )?;
         // VehiclePassengerExpressionEvaluator.Evaluate:
