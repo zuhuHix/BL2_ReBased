@@ -167,6 +167,21 @@ reclassification remain pending in follow-up implementer lanes):
 rule is `UNVERIFIED` in the running game (no bl-sdk session). No Rust code edited; docs gates (`decisions_index`,
 `leak_gate`, `git diff --check`, LF/BOM/7-pipe/hygiene, `merge-tree`) checked on `HEAD`.
 
+**ANALYST-WORLD-PAWN-MESHES-ONLINE-MISSION-NUMBERS-GAPS (2026-12-05, pc-hummer, docs only, on docs/native-world-pawn-meshes-online-mission-numbers-gaps from main 67c36a1af):**
+AI-assisted (Antigravity). Decision `2026-12-05-97` and `NATIVE_WORLD_PAWN_MESHES_ONLINE_MISSION_NUMBERS_GAPS.md` close
+all 15 remaining `NotRead` paths across `crates/ow-world/src/world/pawn_meshes.rs` (5), `online.rs` (5), and
+`mission_numbers.rs` (5) for follow-up implementer lanes (all binary-derived rules UNVERIFIED in the running game):
+(1) `pawn_meshes.rs`: cooked `SkeletalMeshComponent` property order confirms `Mesh.RootMotionMode = 3` (`RMM_Accel`)
+and `Mesh.RootMotionRotationMode = 1` (`RMRM_RotateActor`) with zero lazy loads (`NO_HELPER` and unloaded/failed
+`BodyClass` -> `NotPorted`); (2) `online.rs`: 9-package census confirms `Engine.GameInfo.ChangeName` has 0 subclass
+overrides and `OnlineSubsystemSteamworks` is the sole concrete `OnlineSubsystem` in PC BL2, `WillowPlayerInput.SetupInputDevices`
+is pure native input-device/keybind table rebuilding (`NotPorted`), and `OnlineSubsystemSteamworks.Init` sets
+`PlayerInterface = this` and Steamworks login state (`OnlineSetUp` gates -> `NotPorted`); (3) `mission_numbers.rs`: 0
+strict `WillowGameReplicationInfo` subclasses and sole `WillowPlayerController` subclass (`WillowPendingLevelPlayerController`)
+is pure script (no C++ `GetCurrentPlaythrough` override), `GetActiveMissionNumber` dereferences `GetAllMissions` entries
+unchecked (`None` -> `Script` bad data), and `WillowGFxMovie3D.FocusOn` Y-clamp uses exact IEEE 754 `if y < -bound {
+-bound } else if y < bound { y } else { bound }`. Docs only; no Rust build or code edits run.
+
 **ANALYST-ATTR-DAMAGE-TYPE-AND-STORAGE-GAPS (2026-12-05, pc-hummer, docs only, on docs/native-attr-damage-type-and-storage-gaps from main 21cb3aee9):**
 AI-assisted (Antigravity). Decision `2026-12-05-93` and `NATIVE_ATTR_DAMAGE_TYPE_AND_STORAGE_GAPS.md` close all 12
 remaining `NotRead` paths across `crates/ow-attr/src/value_resolvers/damage_type.rs` (6) and
