@@ -201,6 +201,16 @@ fn core() -> Vec<u8> {
             });
         });
     }
+    // Synthetic cooked templates with direct and archetype-inherited decode skips on `Count`.
+    let mut bad_plain = ints(&[0]);
+    bad_plain.extend_from_slice(&t.p.str_tag("Count", "bad-type"));
+    bad_plain.extend_from_slice(&t.none);
+    let skipped_plain = t.p.add_export(plain, "SkippedPlain", bad_plain);
+    let mut inh_payload = ints(&[0]);
+    inh_payload.extend_from_slice(&t.none);
+    let mut inh_exp = Export::new(plain, "InheritedSkippedPlain", inh_payload);
+    inh_exp.archetype = skipped_plain;
+    t.p.add_export_with(inh_exp);
     let _ = sub;
     t.build()
 }
@@ -688,7 +698,7 @@ fn strict_superclass_template_copies_inherited_zeroes_derived_and_resets_transie
     assert_eq!(r.get(made, "ObjectArchetype"), Value::Object(Some(plain_tpl)));
 }
 
-/// `NATIVE_VM_INTERP_EVAL_GAPS.md` §5.2: `FObjectInstancingGraph` instances owned components recursively with
+/// `NATIVE_VM_INTERP_EVAL_GAPS.md` §5.2: component instancing graph instances owned components recursively with
 /// deduplication across fields/arrays/structs, strips owned `DistributionFloat` to `None`, skips `CPF_Native` fields,
 /// and preserves external non-owned components unchanged.
 #[test]
@@ -872,5 +882,89 @@ fn parent_outer_backreference_dedups_and_distribution_outer_preflights_write_fre
         assert_eq!(n.missing, Missing::NotPorted);
         assert_eq!(n.what, NEW_DEFAULT_NOT_BUILT, "distribution-outer CDO check must be write-free");
         assert_eq!(r.marks(), before, "must not allocate or write before refusing");
+    }
+}
+
+/// Regression (#951 skip-guard hardening): direct, cooked-archetype-inherited, and runtime-archetype-inherited
+/// decode-skipped properties on a `new` template refuse write-free with `Missing::NotRead`, and an owned component
+/// whose class layout is undefined refuses write-free with `NotPorted(NEW_CLASSIFY_NOT_LOADED)`.
+#[test]
+fn skipped_template_properties_and_undefined_subobject_class_refuse_write_free() {
+    // 1. Direct cooked decode skip on `Count`.
+    {
+        let mut r = run(ParityMode::Off);
+        r.built("Core.Plain");
+        let skipped = r
+            .vm
+            .defs
+            .find(&mut r.vm.space, &ObjectPath::parse("Core.SkippedPlain").unwrap())
+            .unwrap()
+            .unwrap();
+        let foo = r.object("Core.Foo");
+        let f = r.vm.find_function("Core.Foo.MakePlain").unwrap();
+        let before = r.marks();
+        let n = not_yet(r.vm.call(f, Some(foo), vec![Value::Object(Some(skipped))]));
+        assert_eq!(n.missing, Missing::NotRead);
+        assert!(n.what.contains("Count"), "{n:?}");
+        assert_eq!(r.marks(), before, "direct decode-skip refusal must be write-free");
+    }
+
+    // 2. Cooked archetype-inherited decode skip on `Count`.
+    {
+        let mut r = run(ParityMode::Off);
+        r.built("Core.Plain");
+        let inh = r
+            .vm
+            .defs
+            .find(&mut r.vm.space, &ObjectPath::parse("Core.InheritedSkippedPlain").unwrap())
+            .unwrap()
+            .unwrap();
+        let foo = r.object("Core.Foo");
+        let f = r.vm.find_function("Core.Foo.MakePlain").unwrap();
+        let before = r.marks();
+        let n = not_yet(r.vm.call(f, Some(foo), vec![Value::Object(Some(inh))]));
+        assert_eq!(n.missing, Missing::NotRead);
+        assert!(n.what.contains("Count"), "{n:?}");
+        assert_eq!(r.marks(), before, "cooked inherited decode-skip refusal must be write-free");
+    }
+
+    // 3. Runtime archetype-inherited decode skip on `Count`.
+    {
+        let mut r = run(ParityMode::Off);
+        r.built("Core.Plain");
+        let skipped = r
+            .vm
+            .defs
+            .find(&mut r.vm.space, &ObjectPath::parse("Core.SkippedPlain").unwrap())
+            .unwrap()
+            .unwrap();
+        let plain = r.class("Core.Plain");
+        let clone_tpl = r.vm.instantiate(plain, "RuntimeCloneOfSkipped").unwrap();
+        r.vm.space.heap.get_mut(clone_tpl).unwrap().archetype = Some(skipped);
+        let foo = r.object("Core.Foo");
+        let f = r.vm.find_function("Core.Foo.MakePlain").unwrap();
+        let before = r.marks();
+        let n = not_yet(r.vm.call(f, Some(foo), vec![Value::Object(Some(clone_tpl))]));
+        assert_eq!(n.missing, Missing::NotRead);
+        assert!(n.what.contains("Count"), "{n:?}");
+        assert_eq!(r.marks(), before, "runtime archetype decode-skip refusal must be write-free");
+    }
+
+    // 4. Owned component whose runtime class is an undefined stub refuses write-free (`NEW_CLASSIFY_NOT_LOADED`).
+    {
+        let mut r = run(ParityMode::Off);
+        let (template, owned_g) = r.holds_template();
+        let undef_cls = r.vm.space.classes.declare("Core.UndefinedSubComp").unwrap();
+        r.vm.space.heap.get_mut(owned_g).unwrap().class = undef_cls;
+        r.vm.space.heap.get_mut(owned_g).unwrap().outer = Some(template);
+        let part_slot = r.slot(template, "Part");
+        r.vm.space.heap.get_mut(template).unwrap().slots[part_slot] = Value::Object(Some(owned_g));
+        let foo = r.object("Core.Foo");
+        let f = r.vm.find_function("Core.Foo.MakeHolds").unwrap();
+        let before = r.marks();
+        let n = not_yet(r.vm.call(f, Some(foo), vec![Value::Object(Some(template))]));
+        assert_eq!(n.missing, Missing::NotPorted);
+        assert_eq!(n.what, NEW_CLASSIFY_NOT_LOADED);
+        assert_eq!(r.marks(), before, "undefined subobject class refusal must be write-free");
     }
 }

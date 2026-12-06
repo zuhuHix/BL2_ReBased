@@ -7,8 +7,9 @@ implemented here remains **UNVERIFIED** in the running game (no live `bl-sdk` se
 
 ### Decision
 
-Close all 14 remaining runtime `Missing::NotRead` stops in `crates/ow-vm/src/interp/eval.rs` in `ParityMode::Off`,
-leaving **`0` `NotRead` stops** in `eval.rs`, **`ParityMode::Reference` unchanged**, and zero new native shadows:
+Close all 14 prior runtime `Missing::NotRead` stops in `crates/ow-vm/src/interp/eval.rs` in `ParityMode::Off`,
+leaving **`ParityMode::Reference` unchanged** and zero new native shadows (while adding a typed `NotRead`
+decode-skip guard via `DefStore::is_skipped_or_inherited` when a template or CDO property was skipped on decode):
 
 1. **`GotoLabel` outside state code (`eval.rs:596`, §2):**
    - Evaluate the label argument expression, delegate receiver `StateFrame` updates to
@@ -27,11 +28,13 @@ leaving **`0` `NotRead` stops** in `eval.rs`, **`ParityMode::Reference` unchange
      declares at least one `CPF_Config` property) or `CLASS_Localized` (bit 5) is set; refuse those external
      configuration/localization store paths with `NotPorted`.
 4. **`new` component instancing (`eval.rs:1350`, `NEW_COMPONENT_INSTANCING`, §5):**
-   - Implement the `FObjectInstancingGraph` pass over `CLASS_HasComponents` (bit 23) with write-free preflight and
+   - Implement the component instancing graph pass over `CLASS_HasComponents` (bit 23) with write-free preflight and
      partial-write-marked commit: skip `CPF_Native` (bit 12) properties and plain non-component `ObjectProperty`
      fields, preserve external non-owned component references unchanged, strip owned `DistributionFloat` /
-     `DistributionVector` components to `None`, and recursively instance owned subobjects with per-`new` deduplication
-     and `Outer` / `ObjectArchetype` mapping (bounded by depth guard -> `NotPorted`).
+     `DistributionVector` components to `None` (refusing undefined class stubs with `NotPorted`), and recursively
+     instance owned subobjects with per-`new` deduplication and `Outer` / `ObjectArchetype` mapping (bounded by depth
+     guard -> `NotPorted`). Refuse write-free with typed `NotRead` via `DefStore::is_skipped_or_inherited` when any
+     copied template or CDO property was skipped during package decode.
 5. **Stand-in classes (4 sites, §6) and residency / decode-failure boundaries (6 sites, §7):**
    - Reclassify `check_alias_write`, `store_property`, `is_child`, and `is_a_named` (`through_native` stand-in class
      boundaries) and all 6 `eval_new` residency / decode-failure guards (`NEW_INSTANCING`, `NEW_DEFAULT_NOT_BUILT` x2,
@@ -42,8 +45,9 @@ leaving **`0` `NotRead` stops** in `eval.rs`, **`ParityMode::Reference` unchange
 - **Automated tests (synthetic fixtures):**
   - `cargo build --workspace -j 8`: exit `0`, 0 warnings.
   - `cargo test --workspace -j 8 --no-fail-fast`: `4,333 passed / 0 failed / 59 ignored` (`ow-vm` 247/0/1, including
-    new tests for strict superclass templates, `FObjectInstancingGraph` owned instancing/dedup/distribution-stripping/
-    `CPF_Native`/external preservation, `CLASS_PerObjectConfig` no-op vs `NotPorted`, and `goto_label_in_function`;
+    new tests for strict superclass templates, component instancing graph owned instancing/dedup/distribution-stripping/
+    `CPF_Native`/external preservation, `CLASS_PerObjectConfig` no-op vs `NotPorted`, `goto_label_in_function`, and
+    direct/inherited decode-skip and undefined-subobject-class write-free refusals;
     updated stand-in `NotPorted` assertions in `ow-vm`, `ow-world`, and `ow-combat`).
   - `python tests/crate_edges_test.py`: 19/19 OK.
   - `python tools/decisions_index.py --check --baseline origin/main`: OK (1 added, 0 edited).
