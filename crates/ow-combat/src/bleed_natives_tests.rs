@@ -3533,3 +3533,220 @@ fn clear_all_status_effects_write_free_behavior_and_skill_event_preflight_and_li
         other => panic!("expected NotYet after partial writes, got {other:?}"),
     }
 }
+
+/// Sol r2 findings 1–3 regressions for `StatusEffectsComponent.ClearAllStatusEffects`:
+/// 1. Missing behavior kernel (`ow_behavior::kernel::natives::Pack` not registered) with a bound `OnDurationEnd`
+///    behavior and non-empty `ActiveEffectSounds` refuses write-free in preflight with `Missing::LayerAbsent`,
+///    emitting 0 writes and 0 sound-skip logs and leaving `ActiveEffectSounds` intact.
+/// 2. Callback (`OnDurationEnd`) populating initially empty `ActiveEmitters` and `ActiveEffectSounds`: final
+///    teardown re-checks live arrays and clears both to `[]` while setting `bStatusEffectsCleared = true`.
+/// 3. Callback (`OnDurationEnd`) removing the last active effect of a tracked `StatusEffectType` before
+///    `ClearDenStats` runs: live post-callback den cleanup skips decrementing the den and does not fire
+///    `DenStatRemoved`; conversely, a post-callback den refusal preserves the `"stopped after partial writes"` prefix.
+#[test]
+fn clear_all_status_effects_missing_kernel_preflight_callback_arrays_and_live_den_cleanup() {
+    use ow_vm::api::NativePack;
+
+    // 1. Missing behavior kernel with bound `ApplyBehavior` and active sounds -> LayerAbsent, 0 writes, 0 logs!
+    let mut x = fx(ParityMode::Off);
+    enable_headless_presentation(&mut x.vm).unwrap();
+    let f_ab = x
+        .vm
+        .find_method(x.behavior_cls, "ApplyBehavior", None)
+        .unwrap()
+        .expect("Behavior_StatusEnd.ApplyBehavior");
+    x.vm.register_native_for(f_ab, Rc::new(|_| Ok(Value::None))).unwrap();
+
+    let comp = make(&mut x.vm, x.status_comp, "CompNoKernel");
+    let sound = make(&mut x.vm, x.object, "SoundNoKernel");
+    let fire = make(&mut x.vm, x.status_effect_def, "FireNoKernel");
+    let beh = make(&mut x.vm, x.behavior_cls, "BehNoKernel");
+    set(&mut x.vm, fire, "StatusEffectType", Value::Byte(1)).unwrap();
+    set(&mut x.vm, fire, "OnDurationEnd", Value::array(vec![Value::Object(Some(beh))])).unwrap();
+    let fire_row = Value::structure(x.active_effect_sid, vec![Value::Object(Some(fire))]);
+    set(&mut x.vm, comp, "ActiveStatusEffects", Value::array(vec![fire_row])).unwrap();
+    set(&mut x.vm, comp, "ActiveEffectSounds", Value::array(vec![Value::Object(Some(sound))])).unwrap();
+
+    let before = counters(&x.vm);
+    let log_before = x.vm.log.len();
+    assert!(matches!(
+        x.vm.call(x.f_clear_status, Some(comp), vec![]),
+        Err(VmError::NotYet(n)) if matches!(n.missing, Missing::LayerAbsent(_))
+    ));
+    assert_eq!(counters(&x.vm), before, "missing behavior kernel must refuse write-free");
+    assert_eq!(x.vm.log.len(), log_before, "sound-skip must not log when behavior kernel is absent");
+    assert_eq!(
+        get(&mut x.vm, comp, "ActiveEffectSounds").unwrap(),
+        Some(Value::array(vec![Value::Object(Some(sound))]))
+    );
+
+    // 2 & 3. Install behavior kernel and test callback-added arrays + callback-removed status effect den cleanup!
+    let mut x2 = fx(ParityMode::Off);
+    ow_behavior::kernel::natives::Pack.register(&mut x2.vm).unwrap();
+
+    // Aspect class with a recording native `DenStatRemoved(Pawn)` to confirm whether it fired.
+    let aspect_cls = def_class(&mut x2.vm, "Test.LiveDenAspect", x2.object, vec![]);
+    let p_pawn = PropertyDecl::new(x2.vm.space.names.intern("Pawn"), PropKind::Object { class: x2.object });
+    let den_removed_decl = FunctionDecl::native(
+        ObjectPath::parse("Test.LiveDenAspect.DenStatRemoved").unwrap(),
+        "LiveDenAspect.DenStatRemoved(Object)",
+    )
+    .with_owner(aspect_cls)
+    .with_params(vec![p_pawn]);
+    let f_den_rm = x2.vm.declare_function(den_removed_decl).unwrap();
+    x2.vm.declare_method(aspect_cls, "DenStatRemoved", None, f_den_rm).unwrap();
+    let den_calls: Rc<RefCell<Vec<ObjRef>>> = Rc::new(RefCell::new(Vec::new()));
+    {
+        let log = Rc::clone(&den_calls);
+        x2.vm
+            .register_native_for(
+                f_den_rm,
+                Rc::new(move |c| {
+                    log.borrow_mut().push(c.this.unwrap());
+                    Ok(Value::None)
+                }),
+            )
+            .unwrap();
+    }
+
+    let ai = make(&mut x2.vm, x2.willow_ai_pawn, "LiveAI");
+    let mind = make(&mut x2.vm, x2.willow_mind, "LiveMind");
+    let ai_comp = make(&mut x2.vm, x2.status_comp, "LiveComp");
+    let den_burn = make(&mut x2.vm, x2.pop_den, "BurnDen");
+    let den_shock = make(&mut x2.vm, x2.pop_den, "ShockDen");
+    let aspect = make(&mut x2.vm, aspect_cls, "LiveAspect");
+    let burn_def = make(&mut x2.vm, x2.status_effect_def, "LiveBurn");
+    let shock_def = make(&mut x2.vm, x2.status_effect_def, "LiveShock");
+    let beh_cb = make(&mut x2.vm, x2.behavior_cls, "BehCb");
+    let added_emitter = make(&mut x2.vm, x2.object, "CbEmitter");
+    let added_sound = make(&mut x2.vm, x2.object, "CbSound");
+
+    set(&mut x2.vm, burn_def, "StatusEffectType", Value::Byte(1)).unwrap(); // Burn -> EDenStat 2
+    set(&mut x2.vm, shock_def, "StatusEffectType", Value::Byte(3)).unwrap(); // Shock -> EDenStat 4
+    set(&mut x2.vm, burn_def, "OnDurationEnd", Value::array(vec![Value::Object(Some(beh_cb))])).unwrap();
+
+    set(&mut x2.vm, mind, "PopulationOpportunityIndex", Value::Int(7)).unwrap();
+    set(&mut x2.vm, ai, "MyWillowMind", Value::Object(Some(mind))).unwrap();
+    set(&mut x2.vm, ai_comp, "Owner", Value::Object(Some(ai))).unwrap();
+    set(&mut x2.vm, den_burn, "TrackedStat", Value::Byte(2)).unwrap();
+    set(&mut x2.vm, den_burn, "StatValue", Value::Int(5)).unwrap();
+    set(&mut x2.vm, den_burn, "Aspect", Value::Object(Some(aspect))).unwrap();
+    set(&mut x2.vm, den_shock, "TrackedStat", Value::Byte(4)).unwrap();
+    set(&mut x2.vm, den_shock, "StatValue", Value::Int(i32::MIN)).unwrap();
+    set(
+        &mut x2.vm,
+        den_burn,
+        "SharedThreatDens",
+        Value::array(vec![Value::Object(Some(den_shock))]),
+    )
+    .unwrap();
+    crate::reset_ai::population_master(&mut x2.vm)
+        .unwrap()
+        .borrow_mut()
+        .set_opportunity(7, den_burn);
+
+    let burn_row = Value::structure(x2.active_effect_sid, vec![Value::Object(Some(burn_def))]);
+    let shock_row = Value::structure(x2.active_effect_sid, vec![Value::Object(Some(shock_def))]);
+    let cb_next_active: Rc<RefCell<Value>> = Rc::new(RefCell::new(Value::array(vec![])));
+    {
+        let next_active = Rc::clone(&cb_next_active);
+        let f_ab2 = x2
+            .vm
+            .find_method(x2.behavior_cls, "ApplyBehavior", None)
+            .unwrap()
+            .expect("Behavior_StatusEnd.ApplyBehavior");
+        x2.vm
+            .register_native_for(
+                f_ab2,
+                Rc::new(move |c| {
+                    let cls = c.vm.space.heap.get(ai_comp)?.class;
+                    let p_act = c.vm.space.prop(cls, "ActiveStatusEffects").unwrap();
+                    let p_em = c.vm.space.prop(cls, "ActiveEmitters").unwrap();
+                    let p_snd = c.vm.space.prop(cls, "ActiveEffectSounds").unwrap();
+                    // Finding 2: populate initially empty ActiveEmitters and ActiveEffectSounds during callback.
+                    c.vm.space
+                        .write(ai_comp, PropAddr::scalar(p_em), Value::array(vec![Value::Object(Some(added_emitter))]))?;
+                    c.vm.space
+                        .write(ai_comp, PropAddr::scalar(p_snd), Value::array(vec![Value::Object(Some(added_sound))]))?;
+                    // Finding 3: mutate ActiveStatusEffects during callback.
+                    let replacement = next_active.borrow().clone();
+                    c.vm.space.write(ai_comp, PropAddr::scalar(p_act), replacement)?;
+                    Ok(Value::None)
+                }),
+            )
+            .unwrap();
+    }
+
+    // 2 + 3a: Callback adds to initially empty ActiveEmitters/ActiveEffectSounds AND removes the last Burn effect.
+    set(&mut x2.vm, ai_comp, "ActiveStatusEffects", Value::array(vec![burn_row.clone()])).unwrap();
+    set(&mut x2.vm, ai_comp, "ActiveEmitters", Value::array(vec![])).unwrap();
+    set(&mut x2.vm, ai_comp, "ActiveEffectSounds", Value::array(vec![])).unwrap();
+    x2.vm.call(x2.f_clear_status, Some(ai_comp), vec![]).unwrap();
+    assert_eq!(get(&mut x2.vm, ai_comp, "ActiveStatusEffects").unwrap(), Some(Value::array(vec![])));
+    assert_eq!(
+        get(&mut x2.vm, ai_comp, "ActiveEmitters").unwrap(),
+        Some(Value::array(vec![])),
+        "callback-added ActiveEmitters entries must be cleared by final teardown"
+    );
+    assert_eq!(
+        get(&mut x2.vm, ai_comp, "ActiveEffectSounds").unwrap(),
+        Some(Value::array(vec![])),
+        "callback-added ActiveEffectSounds entries must be cleared by final teardown"
+    );
+    assert_eq!(get(&mut x2.vm, ai_comp, "bStatusEffectsCleared").unwrap(), Some(Value::Bool(true)));
+    assert_eq!(
+        get(&mut x2.vm, den_burn, "StatValue").unwrap(),
+        Some(Value::Int(5)),
+        "removing the last Burn effect in OnDurationEnd must skip decrementing BurnDen"
+    );
+    assert!(
+        den_calls.borrow().is_empty(),
+        "DenStatRemoved must not fire after OnDurationEnd removed the last effect of that type"
+    );
+
+    // Aspect class with an UNBOUND native `DenStatRemoved(Pawn)` to verify post-callback `NotYet` partial-writes marking.
+    let unbound_aspect_cls = def_class(&mut x2.vm, "Test.UnboundLiveDenAspect", x2.object, vec![]);
+    let p_pawn2 = PropertyDecl::new(x2.vm.space.names.intern("Pawn"), PropKind::Object { class: x2.object });
+    let unbound_den_decl = FunctionDecl::native(
+        ObjectPath::parse("Test.UnboundLiveDenAspect.DenStatRemoved").unwrap(),
+        "UnboundLiveDenAspect.DenStatRemoved(Object)",
+    )
+    .with_owner(unbound_aspect_cls)
+    .with_params(vec![p_pawn2]);
+    let f_unbound_den_rm = x2.vm.declare_function(unbound_den_decl).unwrap();
+    x2.vm
+        .declare_method(unbound_aspect_cls, "DenStatRemoved", None, f_unbound_den_rm)
+        .unwrap();
+    let unbound_aspect = make(&mut x2.vm, unbound_aspect_cls, "UnboundAspect");
+
+    // 3b: Callback replaces Burn with Shock whose shared den has an unbound DenStatRemoved aspect ->
+    //     post-callback `NotYet(NotPorted)` carries `"stopped after partial writes"` prefix!
+    set(&mut x2.vm, den_shock, "StatValue", Value::Int(5)).unwrap();
+    set(&mut x2.vm, den_shock, "Aspect", Value::Object(Some(unbound_aspect))).unwrap();
+    *cb_next_active.borrow_mut() = Value::array(vec![shock_row.clone()]);
+    set(&mut x2.vm, ai_comp, "ActiveStatusEffects", Value::array(vec![burn_row.clone()])).unwrap();
+    let err = x2.vm.call(x2.f_clear_status, Some(ai_comp), vec![]).unwrap_err();
+    match err {
+        VmError::NotYet(n) => {
+            assert_eq!(n.missing, Missing::NotPorted);
+            assert!(
+                n.what.starts_with("stopped after partial writes"),
+                "post-callback den refusal must carry partial-writes prefix, got: {}",
+                n.what
+            );
+        }
+        other => panic!("expected NotYet after partial writes, got {other:?}"),
+    }
+
+    // 3c: Callback replaces Burn with Shock whose shared den is at i32::MIN -> refuses with underflow!
+    set(&mut x2.vm, den_shock, "Aspect", Value::Object(None)).unwrap();
+    set(&mut x2.vm, den_shock, "StatValue", Value::Int(i32::MIN)).unwrap();
+    set(&mut x2.vm, ai_comp, "ActiveEmitters", Value::array(vec![])).unwrap();
+    set(&mut x2.vm, ai_comp, "ActiveEffectSounds", Value::array(vec![])).unwrap();
+    *cb_next_active.borrow_mut() = Value::array(vec![shock_row]);
+    set(&mut x2.vm, ai_comp, "ActiveStatusEffects", Value::array(vec![burn_row])).unwrap();
+    assert!(matches!(
+        x2.vm.call(x2.f_clear_status, Some(ai_comp), vec![]),
+        Err(VmError::Script { message, .. }) if message.contains("underflow")
+    ));
+}

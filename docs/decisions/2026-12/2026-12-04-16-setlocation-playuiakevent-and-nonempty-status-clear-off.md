@@ -48,14 +48,16 @@ executable or `local/analysis/`. No real-game session was run. **Every rule here
       `ActiveEffectSounds` first at commit (matching `#835` §2.3 step 1) when `HeadlessPresentation` is enabled, else
       refuses with typed `NotRead` before any write (§2.3 step 5).
     - Non-empty `ActiveStatusEffects` preflights every cooked `StatusEffectDefinition` (`StatusEffectType`,
-      `OnDurationEnd` behavior residency AND `ApplyBehavior` eligibility via `preflight_run_behaviors_counted`),
-      `SkillEffectManager.NotifySkillEvent` (`Vm::check_call` AND production `preflight_notify_skill_event` eligibility
-      for active skills and deferred queue), and `WillowAIPawn` den stats (`ClearDenStats` via shared unaudited
-      `reset_ai::preflight_remove_den_stats_for_ai_pawn`, preserving `StepLimit` / `ServiceBorrowed` with zero
-      `native_shadows()`, plus batch-wide cumulative underflow preflight across pawns sharing a den in `ResetAI`), then
-      commits `ActiveEffectSounds` teardown, `OnDurationEnd` via `run_behaviors_counted`, deduplicated
-      `NotifySkillEvent(41, None, WPC, ...)` per unique `StatusEffectType`, `ClearDenStats` (live-order commit), 7
-      zeroed `OngoingEffects`, empty arrays, and `bStatusEffectsCleared := true`.
+      `OnDurationEnd` behavior residency, behavior kernel presence, and `ApplyBehavior` eligibility via
+      `preflight_run_behaviors_counted`), `SkillEffectManager.NotifySkillEvent` (`Vm::check_call` AND production
+      `preflight_notify_skill_event` eligibility for active skills and deferred queue), and `WillowAIPawn` den stats
+      (`ClearDenStats` via shared unaudited `reset_ai::preflight_remove_den_stats_for_ai_pawn`, preserving `StepLimit`
+      / `ServiceBorrowed` with zero `native_shadows()`, plus batch-wide cumulative underflow preflight across pawns
+      sharing a den in `ResetAI`), then commits `ActiveEffectSounds` teardown, `OnDurationEnd` via
+      `run_behaviors_counted`, deduplicated `NotifySkillEvent(41, None, WPC, ...)` per unique `StatusEffectType`,
+      live post-callback `ClearDenStats` derived from current `ActiveStatusEffects` and `Owner`, 7 zeroed
+      `OngoingEffects`, live-checked clearing of `ActiveStatusEffects` / `ActiveEmitters` / `ActiveEffectSounds`
+      (including entries added by callbacks), and `bStatusEffectsCleared := true`.
     - Preflights `LastPrimaryStatusEffect` writability unconditionally and preflights any initial non-None
       `LastPrimaryStatusEffect` / `OwnerTarget.ReactToPrimaryStatusEffect(None)` up front; at commit step 5 re-reads
       live `LastPrimaryStatusEffect` and resolves the live `OwnerTarget` after callbacks run (clearing to `None` and

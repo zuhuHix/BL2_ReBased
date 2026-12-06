@@ -928,6 +928,60 @@ pub(crate) fn preflight_clear_all_status_effects(
     })
 }
 
+fn live_den_stats_from_active_status_effects(vm: &Vm, comp: ObjRef, what: &str) -> Result<Vec<u8>, VmError> {
+    let (_, active_sid, active) = read_struct_array(vm, comp, "ActiveStatusEffects", what)?;
+    let active_layout = vm
+        .space
+        .classes
+        .struct_layout(active_sid)
+        .ok_or_else(|| bad(what, "ActiveStatusEffects element struct has no layout"))?;
+    let def_name = vm
+        .space
+        .names
+        .find("StatusEffectDefinition")
+        .ok_or_else(|| bad(what, "ActiveStatusEffects element declares no StatusEffectDefinition"))?;
+    let (def_idx, def_decl) = active_layout
+        .field(def_name)
+        .ok_or_else(|| bad(what, "ActiveStatusEffects element declares no StatusEffectDefinition"))?;
+    if !matches!(def_decl.kind, PropKind::Object { .. }) || def_decl.array_dim != 1 {
+        return Err(bad(
+            what,
+            "ActiveStatusEffects.StatusEffectDefinition is not declared as a scalar object",
+        ));
+    }
+    let mut present = [false; 7];
+    for elem in &active {
+        let Value::Struct(st) = elem else {
+            return Err(bad(what, "ActiveStatusEffects element is not a struct"));
+        };
+        let def_opt = match st.fields.get(def_idx as usize) {
+            Some(Value::Object(o)) => *o,
+            Some(other) => {
+                return Err(bad(
+                    what,
+                    format!("StatusEffectDefinition holds {}, not an object", other.kind_name()),
+                ));
+            }
+            None => return Err(bad(what, "StatusEffectDefinition missing from ActiveStatusEffects element")),
+        };
+        let Some(def) = def_opt else {
+            continue;
+        };
+        resident(vm, def)?;
+        let (_, _, eff_type) = read_byte(vm, def, "StatusEffectType", what)?;
+        if (1..=6).contains(&eff_type) {
+            present[eff_type as usize] = true;
+        }
+    }
+    let mut den_stats = Vec::new();
+    for t in 1u8..=6u8 {
+        if present[t as usize] {
+            den_stats.push(translate_status_to_den_stat(t));
+        }
+    }
+    Ok(den_stats)
+}
+
 /// Commits a preflighted [`ClearAllStatusEffectsPlan`] in `#835` §2.1 / §2.3 order.
 pub(crate) fn commit_clear_all_status_effects(
     vm: &mut Vm,
@@ -943,6 +997,7 @@ pub(crate) fn commit_clear_all_status_effects(
             .write(plan.comp, PropAddr::scalar(plan.p_sounds), Value::array(Vec::new()))?;
     }
     // Commit step 2: OnDurationEnd behaviors and deduplicated NotifySkillEvent(41).
+    let had_active_steps = !plan.active_steps.is_empty();
     for step in plan.active_steps {
         if let Some(behaviors) = step.on_duration_end {
             ow_behavior::kernel::run::run_behaviors_counted(vm, &behaviors, plan.owner, None)?;
@@ -951,22 +1006,34 @@ pub(crate) fn commit_clear_all_status_effects(
             vm.call(func_id, Some(mgr), args)?;
         }
     }
-    // Commit step 3: ClearDenStats on WillowAIPawn.
-    if let Some(den_plan) = plan.den_plan {
-        commit_remove_den_stats(vm, den_plan, WHAT)?;
+    // Commit step 3 (§2.1 step 5): derive live ClearDenStats from post-callback ActiveStatusEffects and Owner
+    // so status effects removed or added by callbacks take effect accurately (any refusal wraps via partial writes).
+    if had_active_steps || plan.den_plan.is_some() {
+        let live_owner = read_opt_obj(vm, plan.comp, "Owner", WHAT)?;
+        if let Some(o) = live_owner {
+            resident(vm, o)?;
+            if is_a(vm, o, "WillowGame.WillowAIPawn")? {
+                let live_den_stats = live_den_stats_from_active_status_effects(vm, plan.comp, WHAT)?;
+                if let Some(live_den_plan) = preflight_remove_den_stats_for_ai_pawn(vm, o, &live_den_stats, WHAT)? {
+                    commit_remove_den_stats(vm, live_den_plan, WHAT)?;
+                }
+            }
+        }
     }
-    // Commit step 4: reset OngoingEffects (7 zeroed structs), clear arrays, set bStatusEffectsCleared.
+    // Commit step 4 (§2.1 steps 6–7): reset OngoingEffects (7 zeroed structs), clear any live non-empty
+    // ActiveStatusEffects / ActiveEmitters / ActiveEffectSounds arrays (including entries added by callbacks),
+    // and set bStatusEffectsCleared := true.
     vm.space
         .write(plan.comp, PropAddr::scalar(plan.p_ongoing), plan.refilled)?;
-    if plan.clear_active {
+    if plan.clear_active || !read_any_array(vm, plan.comp, "ActiveStatusEffects", WHAT)?.1.is_empty() {
         vm.space
             .write(plan.comp, PropAddr::scalar(plan.p_active), Value::array(Vec::new()))?;
     }
-    if plan.clear_emitters {
+    if plan.clear_emitters || !read_any_array(vm, plan.comp, "ActiveEmitters", WHAT)?.1.is_empty() {
         vm.space
             .write(plan.comp, PropAddr::scalar(plan.p_emitters), Value::array(Vec::new()))?;
     }
-    if plan.clear_sounds {
+    if plan.clear_sounds || !read_any_array(vm, plan.comp, "ActiveEffectSounds", WHAT)?.1.is_empty() {
         vm.space
             .write(plan.comp, PropAddr::scalar(plan.p_sounds), Value::array(Vec::new()))?;
     }

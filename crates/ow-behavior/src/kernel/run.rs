@@ -420,9 +420,13 @@ impl Walk {
     }
 
     /// Read-only, write-free, load-free preflight over `behaviors` before any dispatch (review r1 of #439, item 2a;
-    /// review r2 of #808, item 2): resolves each behavior's `ApplyBehavior` from loaded code only, builds the
-    /// kernel-info record, and runs `Vm::check_call` with the exact arguments the walk will pass.
+    /// review r2 of #808, item 2): verifies the behavior kernel service is installed/unborrowed when `behaviors` is
+    /// non-empty, resolves each behavior's `ApplyBehavior` from loaded code only, builds the kernel-info record, and
+    /// runs `Vm::check_call` with the exact arguments the walk will pass.
     fn preflight_read_only(&mut self, vm: &Vm, behaviors: &[ObjRef]) -> Result<(), VmError> {
+        if !behaviors.is_empty() {
+            super::natives::check_kernel(vm)?;
+        }
         for (i, &b) in behaviors.iter().enumerate() {
             let p = prepare_read_only(vm, b)?;
             if i == 0 && self.record.is_none() {
@@ -439,6 +443,9 @@ impl Walk {
     fn preflight(&mut self, vm: &mut Vm, behaviors: &[ObjRef]) -> Result<(), VmError> {
         if self.counted.is_some() {
             return self.preflight_read_only(vm, behaviors);
+        }
+        if !behaviors.is_empty() {
+            super::natives::check_kernel(vm)?;
         }
         for (i, &b) in behaviors.iter().enumerate() {
             let p = prepare(vm, b)?;
