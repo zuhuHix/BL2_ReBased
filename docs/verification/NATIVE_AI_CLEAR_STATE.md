@@ -211,6 +211,112 @@ refuses, return `NotYet` with zero writes.
      - If `clear_target_on_formation_match` is true, write `root.TargetLeader = None` (matching the executable
        inspection result — **UNVERIFIED in the running game** — rather than clearing `root.FormationLeader`).
 
+### 1.6 Addendum (2026-12-05, decision `2026-12-05-52`): `TheAIFactory` return/reset semantics, `Ice_Dynamic.upk` `AIDef_PrimalBeast*` census, and spawn-time `AIComponent.AIDef` ownership
+
+**Status:** UNVERIFIED in game (static Ghidra 12.1.4 read-only inspection of `Borderlands2.exe`, UnrealScript
+disassembly of `WillowGame.upk` / `GearboxFramework.upk`, and cooked package dumps of `Ice_Dynamic.upk`).
+
+#### 1.6.1 Cooked `Ice_Dynamic.upk` `AIDef_PrimalBeastAdult` and `AIDef_PrimalBeastBaby`
+
+Inspecting the cooked `WillowGame.WillowAIDefinition` exports in `Ice_Dynamic.upk` with `ow-package --object-dump`
+establishes why binding a shared cooked `AIDefinition` asset onto `AIComponent.AIDef` trips section 1.5's non-null
+`Action` guard:
+
+| Cooked asset (`Ice_Dynamic.upk`) | `NodeList` entries | Non-null `Action` templates | Non-null `Resource` entries | Non-default `AI` / `NextTimedRun` / `NextTimedFail` |
+|---|---|---|---|---|
+| `GD_PrimalBeastAdult.Character.AIDef_PrimalBeastAdult` | 14 | 10 (cooked `ActionSequence` sub-exports) | 3 (2 `AIResource_Leap`, 1 `AIResource_Throw`) | 0 / 0 / 0 |
+| `GD_PrimalBeastBaby.Character.AIDef_PrimalBeastBaby` | 7 | 5 (cooked `ActionSequence` sub-exports) | 0 | 0 / 0 / 0 |
+
+Those `NodeList[*].Action` references are **shared cooked package archetype templates**, never per-AI runtime instances.
+
+#### 1.6.2 Native `AIFactoryBase` pooling, `AIDefinition.Reset`, `ActionSequence.Reset`, and `InitAI`
+
+Executable inspection of `GearboxFramework.AIFactoryBase` (`AIDefinitionRecords`, `ActionSequences`,
+`TimeStampedRecordLifetime`), `AIDefinition.Reset`, `ActionSequence.Reset`, and `AIComponent.InitAI` establishes four
+behavioural rules (**UNVERIFIED** in game):
+
+- **Pool lookup and cloning (`AIFactoryBase.GetAIDef` and `AIFactoryBase.GetActionSequence`):** Given a cooked
+  `Template`, both getters scan their pool array (`AIDefinitionRecords` or `ActionSequences`) backwards from the last
+  entry. If a pooled entry's object archetype equals `Template`, it pops that entry from the pool and returns it; while
+  scanning, any non-matching entry whose `TimeStamp` is strictly less than current world time is removed. On a pool
+  miss, the factory constructs a fresh runtime clone of `Template`'s class outered to the factory's outer with
+  `Template` as its archetype. `GetActionSequence` additionally writes `TheAIFactory` on the returned action.
+- **Per-AI cloning in `AIComponent.InitAI`:** `InitAI` never stores the shared cooked template on `AIComponent.AIDef`.
+  It fetches the template from `AI.GetAIDefinition()`, acquires a **private per-AI `AIDefinition` clone** through
+  `TheAIFactory.GetAIDef(templateDef)` into `AIComponent.AIDef`, and for every node in `templateDef.NodeList` carrying
+  a non-null `Action`, acquires a **private per-AI `ActionSequence` clone** through
+  `TheAIFactory.GetActionSequence(templateAction)` and writes that clone in place into
+  `AIComponent.AIDef.NodeList[i].Action`, leaving the cooked package archetype completely untouched.
+- **Unconditional `AIFactoryBase.ReturnAIDef` and `AIDefinition.Reset`:** `ReturnAIDef` does **not** skip resetting
+  an `AIDefinition` that is absent from `AIDefinitionRecords`. It scans `AIDefinitionRecords` and clears `InUse` to `0`
+  on any matching record; whether or not a record matched, whenever a world exists it unconditionally appends a new
+  inactive timestamped record (`TimeStamp = CurrentTime + TimeStampedRecordLifetime`, `TheObj = AIDef`, `InUse = 0`),
+  then **unconditionally invokes `AIDefinition.Reset()`**, and zeroes the caller's reference (`AIComponent.AIDef =
+  None`). `AIDefinition.Reset()` unconditionally walks every entry of `NodeList`: it clears `node.AI` to `None`, hands
+  every non-null `node.Action` to `AIFactoryBase.ReturnActionSequence` (which zeroes `node.Action` to `None`), and
+  zeroes `NextTimedRun` and `NextTimedFail`. *(Unresolved edge case — **UNVERIFIED** in game: because `ReturnAIDef`
+  and `ReturnActionSequence` leave any pre-existing matching pool record in place while appending another inactive
+  record, returning an object that already has a record in `AIDefinitionRecords` or `ActionSequences` could leave
+  duplicate entries so a second `GetAIDef`/`GetActionSequence` pop could hand out the same object while it is still
+  owned; the Off contract below treats duplicate-return of an already-pooled object as an explicit write-free
+  `NotPorted` boundary until resolved before implementing pooled cloning.)*
+- **Unconditional `AIFactoryBase.ReturnActionSequence` and `ActionSequence.Reset`:** `ReturnActionSequence` mirrors
+  `ReturnAIDef` over `ActionSequences`: it clears `InUse` to `0` on any matching record, unconditionally appends a
+  timestamped inactive record whenever a world exists, **unconditionally invokes `ActionSequence.Reset()`**, and zeroes
+  the caller's reference (`node.Action = None`). `ActionSequence.Reset()` dispatches script event
+  `ActionSequence.ScriptCleanUp()` (empty body on `GearboxFramework.ActionSequence`; the sole override across
+  `GearboxFramework.upk` and `WillowGame.upk`, `WillowGame.Action_Patrol.ScriptCleanUp`, only invokes
+  `Super.ScriptCleanUp()`, also an empty no-op), recursively returns any non-null `ParentSequence` and `ChildSequence`
+  to `TheAIFactory.ActionSequences` (zeroing both pointers), invokes `ActionSequence.EndLatentAction()` (zeroing
+  `StateFrame.LatentAction` and `LatentFloat`), clears `bInitialized`, `bDoWorkFinished`, and `bInAtomicSection`, and
+  clears `AttachedRule`, `MyRuleEngine`, and `TheAIFactory` to `None`.
+
+#### 1.6.3 Spawn-time `AIComponent.AIDef` state in the real engine
+
+Both `Default__AIComponent` (`GearboxFramework.upk`) and `Default__WillowAIComponent` (`WillowGame.upk`) leave
+`AIDef == None` and `bInitialized == false`. Disassembling `WillowMind.Possess`, `GearboxMind.Possess`,
+`WillowMind.InitializeCharacterClass`, `WillowMind.ApplyCharacterClassDefaults`, and `WillowAIPawn.PostSpawn` confirms
+that **none of them writes `AIComponent.AIDef`**. On a newly spawned `WillowAIPawn`, the shared cooked `AIDefinition`
+asset resides solely on `AIClassDefinition.AIDef` (consulted by `WillowAIPawn.InitializeBehaviorProviders` and
+`WillowAIPawn.PostSpawn` for `AIClass.AIDef.OnSpawned`), while **`AIComponent.AIDef` remains `None` until
+`AIComponent.InitAI()` runs** on the first unthrottled AI tick and binds a private runtime clone from `TheAIFactory`.
+
+Because `ReturnAIDef` and `AIDefinition.Reset` unconditionally clear every `NodeList[i].Action` to `None` and push the
+object into `TheAIFactory`'s reuse pool, placing a shared cooked package `AIDefinition` onto `AIComponent.AIDef` would
+corrupt the shared cooked asset on the first `ClearState()` call.
+
+#### 1.6.4 `ParityMode::Off` contract (`adopt`, `ResetAI`, and `ClearState`)
+
+- **Spawn / `adopt` invariant (`crates/ow-combat/src/hit.rs`):** `adopt` must **not** bind the shared cooked
+  `AIClass.AIDef` package asset onto `AIComponent.AIDef`. Preloading `AIClass.AIDef` for residency (needed by
+  `InitializeBehaviorProviders`, `PostSpawn`, and `hit.rs`'s `AIClass.AIDef` check) is safe only while
+  `AIComponent.AIDef` remains `None` (matching `Default__WillowAIComponent` and `WillowMind.Possess` prior to
+  `InitAI`). Under `AIComponent.AIDef == None`, `WillowGameInfo.ResetAI` (`crates/ow-combat/src/reset_ai.rs`) already
+  heals health/shields/status and skips `AIDef.OnReset` cleanly, and `AIComponent.ClearState` takes its exact no-op
+  Step 2 path with zero `NotPorted` refusals. Any harness or future `InitAI` implementation that populates
+  `AIComponent.AIDef` must bind a **private per-AI runtime clone** (with per-AI cloned actions), never the shared
+  cooked package asset.
+- **`AIComponent.ClearState` guard on shared vs private `AIDef` (`crates/ow-combat/src/l3_death_tail.rs`, follow-up
+  work in PR `#906` — `origin/main` still returns `NotRead` for every non-null `AIDef` without inspecting
+  `NodeList`):**
+  - In follow-up work (PR `#906` and future pooled-cloning lanes), keep the strict write-free `NotPorted` refusal for
+    any shared cooked package `AIDefinition` (or unverified-ownership definition) carrying non-null `NodeList[*].Action`
+    or non-default node fields, protecting shared cooked archetypes from destructive reset.
+  - On a **proven-private per-component runtime `AIDef` clone** whose `NodeList` carries non-null `Action` entries, keep
+    `NotPorted` until `TheAIFactory` pooling is wired in Off. Before implementing pooled cloning, resolve or preserve
+    the **duplicate-return ownership boundary** (`UNVERIFIED` in game): if a returned `AIDef` or `ActionSequence`
+    already has a record in `AIDefinitionRecords` / `ActionSequences`, refuse write-free with typed `NotPorted` rather
+    than appending a duplicate pool record that a later `GetAIDef`/`GetActionSequence` pop could hand out while still
+    owned. Once `TheAIFactory` pooling is wired, preflight write-free and load-free (checking residency only on
+    dereferenced objects) across `AIDef.NodeList`, every non-null `node.Action` and recursively its `ParentSequence` /
+    `ChildSequence` (with a cycle guard), `TheAIFactory` (`AIDefinitionRecords`, `ActionSequences`,
+    `TimeStampedRecordLifetime`), and any `ScriptCleanUp` override before the first write; then commit resource release,
+    `ReturnAIDef`, `AIDefinition.Reset`, `ReturnActionSequence`, `ActionSequence.Reset` (dispatching `ScriptCleanUp()`,
+    returning `ParentSequence` and `ChildSequence`, calling `EndLatentAction()`, clearing
+    `bInitialized`/`bDoWorkFinished`/`bInAtomicSection`, `AttachedRule`, `MyRuleEngine`, and `TheAIFactory`, and zeroing
+    `node.Action`), and `AIComponent.AIDef = None`. If a non-stock `ScriptCleanUp` override refuses after an earlier
+    write has committed, surface the refusal with `after_partial_writes`.
+
 ---
 
 ## 2. `WillowGame.WillowPawn.IsSplitScreen()`
@@ -275,6 +381,18 @@ All tests use synthetic packages and objects only (no game-derived data).
    - `WillowAIComponent` with `FormationLeader == this.AI` and `TargetLeader == other`: clears `TargetLeader = None`
      and leaves `FormationLeader` unchanged (from executable inspection, UNVERIFIED in the running game); when
      `FormationLeader`'s actor has `bDeleteMe = true`, `FormationLeader` is cleared to `None`.
+   - **Spawn-time `AIDef` ownership and `TheAIFactory` return/reset (`2026-12-05-52`):**
+     - Newly adopted `WillowAIPawn` whose `AIClass.AIDef` is resident and carries cooked `NodeList[*].Action` templates
+       keeps `AIComponent.AIDef == None`, allowing both `WillowGameInfo.ResetAI` (heals, skips `AIDef.OnReset`) and
+       `WillowAIComponent.ClearState` (no-op Step 2) to succeed cleanly without mutating the cooked `AIClass.AIDef`.
+     - Shared cooked archetype `AIDef` bound onto `AIComponent.AIDef` with non-null `NodeList[*].Action` refuses
+       write-free `NotPorted` leaving all cooked `Action` entries intact.
+     - Once `TheAIFactory` pooling is wired in Off: returning a proven-private runtime `AIDef` clone with cloned
+       `Action` entries (and optional `ParentSequence`/`ChildSequence`) runs `ScriptCleanUp()`, returns actions to
+       `ActionSequences` (zeroing `node.Action`, `ParentSequence`, `ChildSequence`, `AttachedRule`, `MyRuleEngine`,
+       `TheAIFactory`, latent state, and low three flags), zeroes `node.AI`/`NextTimedRun`/`NextTimedFail`, appends
+       the inactive timestamped `AIDefinitionRecords` entry, and clears `AIComponent.AIDef = None`; a non-stock
+       `ScriptCleanUp` refusal after earlier writes carries `after_partial_writes`.
 2. **`WillowPawn.IsSplitScreen()`:**
    - Calling `IsSplitScreen()` on a `WillowPawn`, `WillowPlayerPawn`, or `WillowAIPawn` in `ParityMode::Off` returns
      `Value::Bool(false)` with zero writes and zero loads; Reference keeps the stub policy.
@@ -285,8 +403,10 @@ All tests use synthetic packages and objects only (no game-derived data).
 
 No real-game session was granted or run. The rules above stay **UNVERIFIED** until confirmed live:
 
-1. Hook `WillowAIComponent.ClearState` (pre and post) when a baby skag dies: confirm `AIDef` transitions from non-null
-   to `None`, `CurrentState` becomes `None`, and `CurrentTarget` / `Targets` are unchanged by `ClearState` itself.
+1. Hook `WillowAIComponent.ClearState` (pre and post) when a baby skag or bullymong dies: confirm `AIComponent.AIDef`
+   is `None` immediately after `WillowMind.Possess` before the first AI tick, becomes a non-archetype runtime clone
+   (distinct from `AIClass.AIDef`) after `InitAI`, transitions to `None` on `ClearState` while `AIClass.AIDef.NodeList`
+   keeps its cooked `Action` entries intact, and leaves `CurrentTarget` / `Targets` unchanged by `ClearState` itself.
 2. On a `WillowAIComponent` whose `TargetLeader` equals its own `AI` (`WillowMind`), call `ClearState()` and confirm
    `TargetLeader` clears to `None`; repeat with `FormationLeader == AI` and a distinct `TargetLeader` to confirm the
    `SetTargetLeader` copy-paste quirk in-game.
