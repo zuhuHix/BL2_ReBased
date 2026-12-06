@@ -548,7 +548,7 @@ fn the_preflight_refusals_are_write_free_and_in_order() {
     assert!(matches!(x.call(Some(t), args), Err(VmError::Script { .. })), "TraceEnd is not a vector");
     assert_eq!(x.counters(), before);
     // T2 on a class T3 would refuse, so each option is seen to come first.
-    let player = x.live("WillowGame.WillowPlayerPawn", "ToyPlayer");
+    let refused_actor = x.live("Engine.Actor", "ToyRefused");
     let info = x.hit_info();
     let cases: [(usize, Value, &str); 4] = [
         (6, info, "a HitInfo argument"),
@@ -561,7 +561,7 @@ fn the_preflight_refusals_are_write_free_and_in_order() {
         args.resize(10, None);
         args[at] = Some(v);
         let before = x.counters();
-        match x.direct(player, args) {
+        match x.direct(refused_actor, args) {
             Err(VmError::NotYet(n)) => {
                 let what = format!("Actor.Trace: {option} (its effect on the query was not read)");
                 assert_eq!((n.missing, n.what.as_ref()), (Missing::NotRead, what.as_str()));
@@ -574,8 +574,8 @@ fn the_preflight_refusals_are_write_free_and_in_order() {
     let mut args: Vec<Option<Value>> = x.link9([0.0; 3]).into_iter().map(Some).collect();
     args.extend([None, Some(Value::Byte(8)), Some(Value::Bool(false)), Some(Value::Object(None))]);
     assert_eq!(x.direct(t, args).unwrap(), Value::Object(None));
-    // T3: every class but WillowAIPawn and its script-only children.
-    for class in ["WillowGame.WillowPlayerPawn", "WillowGame.WillowAICranePawn", "WillowGame.DeployableTurretActor", "Engine.Actor"] {
+    // T3: every class except WillowAIPawn (less native descendants) and WillowPlayerPawn.
+    for class in ["WillowGame.WillowAICranePawn", "WillowGame.DeployableTurretActor", "Engine.Actor"] {
         let o = x.live(class, "ToySource");
         let args = x.link9([0.0; 3]);
         x.refuses(o, args, not_read(), &format!("Actor.Trace: the trace source of {class} (its virtual was not read)"));
@@ -585,6 +585,23 @@ fn the_preflight_refusals_are_write_free_and_in_order() {
     let child = x.live("WillowGame.ToyScriptAIPawn", "ToyChild");
     let args = x.link9([0.0; 3]);
     assert_eq!(x.call(Some(child), args).unwrap().0, Value::Object(None), "a script-only child takes the rule");
+    // WillowPlayerPawn (NATIVE_L14_BLEED_OUT_RESPAWN.md §3.1) passes T3 and returns a clean miss on clear collision,
+    // while an unloaded WillowPlayerPawn still refuses at T1 (NotRead).
+    let player = x.live("WillowGame.WillowPlayerPawn", "ToyPlayer");
+    let args = x.link9([0.0; 3]);
+    let (hit, loc, norm) = x.call(Some(player), args).unwrap();
+    assert_eq!(hit, Value::Object(None), "WillowPlayerPawn passes T3");
+    assert_eq!(loc, x.vector([0.0; 3]));
+    assert_eq!(norm, x.vector([0.0; 3]));
+    let player_cls = x.vm.find_class(PLAYER_SOURCE_CLASS).unwrap();
+    let unloaded_player = x.vm.space.alloc_stand_in(player_cls, "ToyUnloadedPlayer", Origin::Resource { package: 0, index: -1 }).unwrap();
+    let args = x.link9([0.0; 3]);
+    x.refuses(
+        unloaded_player,
+        args,
+        not_read(),
+        "Actor.Trace: the actor ToyUnloadedPlayer is not loaded (a load is a write)",
+    );
     // T4: no collision service.
     let (mut y, _) = fx(None);
     let t2 = y.target();
@@ -913,14 +930,151 @@ fn with_no_primitive_class_the_trace_walk_still_refuses_a_stand_in_part() {
         let toy = Rc::new(Toy::default());
         toy.bounds.borrow_mut().insert(part, bounds);
         install_collision(&mut vm, toy).unwrap();
-        let q = Query { start: [0.0, 0.0, -100.0], end: [0.0, 0.0, -100.0], extent: [1.0; 3], flags: trace_flags(true, 0) };
+        let q = Query {
+            start: [0.0, 0.0, -100.0],
+            end: [0.0, 0.0, -100.0],
+            extent: [1.0; 3],
+            trace_actors: true,
+            flags: trace_flags(true, 0),
+        };
         let got = answer(&vm, source, &q);
         if refused {
             let Err(VmError::NotYet(n)) = got else { panic!("{got:?}") };
             assert_eq!((n.missing, n.record), (Missing::NotRead, RECORD));
             assert!(n.what.contains(crate::trace_filter::STAND_IN_PART), "{}", n.what);
         } else {
-            got.unwrap();
+            assert_eq!(got.unwrap(), TraceOutcome::Clear);
         }
     }
+}
+
+/// Hub ruling L14-R5: without `NoLevelWorldGeometryTraceMiss`, a `NoLevel` world with a live colliding actor still
+/// refuses `Actor.Trace(..., bTraceActors=false)` with `NO_BOUNDS`.
+#[test]
+fn l14_r5_disabled_no_level_still_refuses_no_bounds() {
+    let (mut x, _) = fx(None);
+    install_collision(&mut x.vm, Rc::new(crate::placement::NoLevel)).unwrap();
+    let player = x.live("WillowGame.WillowPlayerPawn", "ToyPlayer");
+    x.place(player);
+    x.obstacle("Engine.Actor", "ToyProp");
+    let args = vec![
+        x.vector([9.0; 3]),
+        x.vector([9.0; 3]),
+        x.vector([0.0, 0.0, -200.0]),
+        x.vector([0.0; 3]),
+        Value::Bool(false),
+        x.vector([12.0; 3]),
+    ];
+    x.refuses(player, args, layer(BOUNDS_LAYER), NO_BOUNDS);
+    assert!(x.vm.log.is_empty());
+}
+
+/// Hub ruling L14-R5: with `NoLevelWorldGeometryTraceMiss` enabled on a `NoLevel` world, `bTraceActors=false` returns
+/// a logged miss with zeroed `HitLocation` and `HitNormal`, while preflight refusals remain intact.
+#[test]
+fn l14_r5_enabled_no_level_world_geom_trace_returns_logged_miss() {
+    let (mut x, _) = fx(None);
+    install_collision(&mut x.vm, Rc::new(crate::placement::NoLevel)).unwrap();
+    enable_no_level_world_geometry_trace_miss(&mut x.vm).unwrap();
+    assert_eq!(x.vm.log, vec![NO_LEVEL_WORLD_GEOM_TRACE_MISS_SETUP.to_string()]);
+    let player = x.live("WillowGame.WillowPlayerPawn", "ToyPlayer");
+    x.place(player);
+    x.obstacle("Engine.Actor", "ToyProp");
+    // Preflight checks (e.g. negative extent) still run and refuse before the stand-in.
+    let bad_args = vec![
+        x.vector([9.0; 3]),
+        x.vector([9.0; 3]),
+        x.vector([0.0, 0.0, -200.0]),
+        x.vector([0.0; 3]),
+        Value::Bool(false),
+        x.vector([-1.0, 0.0, 0.0]),
+    ];
+    x.refuses(player, bad_args, not_read(), BAD_QUERY);
+    assert_eq!(x.vm.log.len(), 1);
+    // Valid world-geometry trace (`bTraceActors=false`) returns None, zeroes both outs, and logs the stand-in line.
+    let args = vec![
+        x.vector([9.0; 3]),
+        x.vector([9.0; 3]),
+        x.vector([0.0, 0.0, -200.0]),
+        x.vector([0.0; 3]),
+        Value::Bool(false),
+        x.vector([12.0; 3]),
+    ];
+    let (ret, loc, norm) = x.call(Some(player), args).unwrap();
+    assert_eq!(ret, Value::Object(None));
+    assert_eq!(loc, x.vector([0.0; 3]));
+    assert_eq!(norm, x.vector([0.0; 3]));
+    assert_eq!(
+        x.vm.log,
+        vec![NO_LEVEL_WORLD_GEOM_TRACE_MISS_SETUP.to_string(), NO_LEVEL_WORLD_GEOM_TRACE_MISS_LINE.to_string()]
+    );
+}
+
+/// Hub ruling L14-R5: even with `NoLevelWorldGeometryTraceMiss` enabled on `NoLevel`, `bTraceActors=true` still
+/// refuses with `NO_BOUNDS`.
+#[test]
+fn l14_r5_enabled_no_level_with_trace_actors_true_still_refuses_no_bounds() {
+    let (mut x, _) = fx(None);
+    install_collision(&mut x.vm, Rc::new(crate::placement::NoLevel)).unwrap();
+    enable_no_level_world_geometry_trace_miss(&mut x.vm).unwrap();
+    let player = x.live("WillowGame.WillowPlayerPawn", "ToyPlayer");
+    x.place(player);
+    x.obstacle("Engine.Actor", "ToyProp");
+    let args = vec![
+        x.vector([9.0; 3]),
+        x.vector([9.0; 3]),
+        x.vector([0.0, 0.0, -200.0]),
+        x.vector([0.0; 3]),
+        Value::Bool(true),
+        x.vector([12.0; 3]),
+    ];
+    x.refuses(player, args, layer(BOUNDS_LAYER), NO_BOUNDS);
+    assert_eq!(x.vm.log, vec![NO_LEVEL_WORLD_GEOM_TRACE_MISS_SETUP.to_string()]);
+}
+
+/// Hub ruling L14-R5: on any collision service where `holds_no_geometry() == false` (such as `--map`),
+/// `bTraceActors=false` still refuses with `NO_BOUNDS` even if `NoLevelWorldGeometryTraceMiss` is enabled.
+#[test]
+fn l14_r5_enabled_with_geometry_bearing_service_still_refuses_no_bounds() {
+    let (mut x, _) = fx(Some(Toy::default()));
+    enable_no_level_world_geometry_trace_miss(&mut x.vm).unwrap();
+    let player = x.live("WillowGame.WillowPlayerPawn", "ToyPlayer");
+    x.place(player);
+    x.obstacle("Engine.Actor", "ToyProp");
+    let args = vec![
+        x.vector([9.0; 3]),
+        x.vector([9.0; 3]),
+        x.vector([0.0, 0.0, -200.0]),
+        x.vector([0.0; 3]),
+        Value::Bool(false),
+        x.vector([12.0; 3]),
+    ];
+    x.refuses(player, args, layer(BOUNDS_LAYER), NO_BOUNDS);
+    assert_eq!(x.vm.log, vec![NO_LEVEL_WORLD_GEOM_TRACE_MISS_SETUP.to_string()]);
+}
+
+/// Hub ruling L14-R5: `enable_no_level_world_geometry_trace_miss` refuses `ParityMode::Reference` and duplicate
+/// registration in `ParityMode::Off`.
+#[test]
+fn l14_r5_enable_refuses_reference_and_duplicate() {
+    let mut ref_vm = Vm::new(
+        ObjectSpace::new(),
+        DefStore::new_empty(),
+        Rc::new(AttributeSystem::new_empty()),
+        ParityMode::Reference,
+    );
+    match enable_no_level_world_geometry_trace_miss(&mut ref_vm) {
+        Err(VmError::Registration { key, .. }) => assert_eq!(key, NO_LEVEL_WORLD_GEOM_TRACE_MISS_KEY),
+        other => panic!("expected Registration error in Reference, got {other:?}"),
+    }
+    assert!(ref_vm.log.is_empty());
+
+    let mut off_vm = Vm::new(
+        ObjectSpace::new(),
+        DefStore::new_empty(),
+        Rc::new(AttributeSystem::new_empty()),
+        ParityMode::Off,
+    );
+    enable_no_level_world_geometry_trace_miss(&mut off_vm).unwrap();
+    assert!(matches!(enable_no_level_world_geometry_trace_miss(&mut off_vm), Err(VmError::Registration { .. })));
 }
