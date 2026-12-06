@@ -92,6 +92,8 @@ pub const RECORD_CONTEXT: &str = "NATIVE_BEHAVIOR_CONTEXT.md";
 
 /// `BehaviorBase.RunBehaviors`.
 pub const RUN_BEHAVIORS: &str = "Engine.BehaviorBase.RunBehaviors";
+/// `BehaviorBase.GetBehaviorContext`.
+pub const GET_CONTEXT: &str = "Engine.BehaviorBase.GetBehaviorContext";
 /// `BehaviorBase.StaticGetBehaviorContext`.
 pub const STATIC_CONTEXT: &str = "Engine.BehaviorBase.StaticGetBehaviorContext";
 /// `BehaviorBase.StaticGetAllBehaviorContexts`.
@@ -551,6 +553,96 @@ fn implements_instance_data(vm: &mut Vm, o: ObjRef) -> Result<bool, VmError> {
     };
     let class = vm.space.heap.get(o)?.class;
     vm.implements_checked(class, iface)
+}
+
+fn get_context(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    let data = c.arg(0)?.clone();
+    let objects = [arg_object(c, 1)?, arg_object(c, 2)?, arg_object(c, 3)?];
+    let found = resolve(c.vm, GET_CONTEXT, &data, objects)?;
+    Ok(Value::Object(found.first().copied()))
+}
+
+/// Marker service noting [`register_get_behavior_context`] already bound `Engine.BehaviorBase.GetBehaviorContext` on
+/// this Off VM, keeping repeated calls from combat setup and `ow-mission`'s `bind_use` idempotent with zero native
+/// shadows while leaving `ParityMode::Reference` untouched.
+#[derive(Debug, Clone, Copy, Default)]
+struct GetContextBound;
+
+/// Resolves `path` without masking real package load/corruption errors (matching `ow-combat/src/dialog_templates.rs`):
+/// - empty package root: `find_function_if_any(path)?`;
+/// - non-empty root: check `store.load(<pkg>)` first — if `PackageNotFound`, still find manually declared in-memory
+///   functions and cleanly return `Ok(None)` when absent; if present, `find_function_if_any(path)?`; any other
+///   `StoreError` (e.g. corrupt package) propagates verbatim.
+fn find_optional_function_if_any(vm: &mut Vm, path: &str) -> Result<Option<ow_object::ids::FuncId>, VmError> {
+    if vm.defs.packages().root().as_os_str().is_empty() {
+        return vm.find_function_if_any(path);
+    }
+    let pkg_name = path.split('.').next().unwrap_or("");
+    let pkg = ow_core::PackageName::parse(pkg_name).map_err(|e| VmError::Script {
+        function: path.to_string(),
+        message: format!("invalid package name: {e}"),
+    })?;
+    let pkg_present = {
+        let (_, store) = vm.defs.code_mut();
+        match store.load(&pkg) {
+            Ok(_) => true,
+            Err(ow_package::store::StoreError::PackageNotFound(_)) => false,
+            Err(e) => {
+                return Err(VmError::Script {
+                    function: path.to_string(),
+                    message: format!("{e}"),
+                });
+            }
+        }
+    };
+    if pkg_present {
+        vm.find_function_if_any(path)
+    } else {
+        match vm.find_function_if_any(path) {
+            Ok(found) => Ok(found),
+            Err(_) => Ok(None),
+        }
+    }
+}
+
+/// Binds `Engine.BehaviorBase.GetBehaviorContext` in `ParityMode::Off` to the kernel resolver [`get_context`]
+/// (keep-existing for optional combat callers, idempotent via [`GetContextBound`] installed ONLY when this function
+/// actually binds [`get_context`], zero native shadows; no-op in `ParityMode::Reference`).
+pub fn register_get_behavior_context(vm: &mut Vm) -> Result<(), VmError> {
+    if vm.parity != ow_core::ParityMode::Off || vm.service::<GetContextBound>().is_some() {
+        return Ok(());
+    }
+    let Some(id) = find_optional_function_if_any(vm, GET_CONTEXT)? else {
+        return Ok(());
+    };
+    if !vm.function(id).is_some_and(|d| d.is_native()) {
+        return Ok(());
+    }
+    if !vm.is_bound(id) {
+        vm.register_native_for(id, Rc::new(get_context))?;
+        vm.add_service(GetContextBound)?;
+    }
+    Ok(())
+}
+
+/// Requires `Engine.BehaviorBase.GetBehaviorContext` to be bound to the kernel resolver [`get_context`] in
+/// `ParityMode::Off` (used by `ow-mission`'s `bind_use`): succeeds idempotently when [`GetContextBound`] is already
+/// installed by the kernel; otherwise binds via `Vm::register_native_for` so a foreign prebinding or missing function
+/// returns a registration/lookup error instead of silently accepting a foreign implementation.
+pub fn require_get_behavior_context(vm: &mut Vm) -> Result<(), VmError> {
+    if vm.parity != ow_core::ParityMode::Off {
+        return Err(VmError::Registration {
+            key: GET_CONTEXT.to_string(),
+            reason: "require_get_behavior_context is Off-only",
+        });
+    }
+    if vm.service::<GetContextBound>().is_some() {
+        return Ok(());
+    }
+    let id = vm.find_function(GET_CONTEXT)?;
+    vm.register_native_for(id, Rc::new(get_context))?;
+    vm.add_service(GetContextBound)?;
+    Ok(())
 }
 
 fn static_context(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
