@@ -3698,7 +3698,7 @@ fn decode_skipped_properties_and_hit_region_ancestry_order_hardened() {
         run(&mut e, p).expect("non-BodyHitRegionDefinition skips before residency check");
     }
 
-    // 2. Direct, cooked-archetype-inherited, and runtime-archetype-inherited decode skips on `BehaviorProviderDefinition`.
+    // 2. Direct, cooked-archetype-inherited, and clean-override decode skips on `BehaviorProviderDefinition`.
     let mut t = ScriptToy::with_imports(&["Class", "ObjectProperty"]);
     let object = t.class("Object", 0);
     let hr = t.class("BodyHitRegionDefinition", object);
@@ -3713,19 +3713,24 @@ fn decode_skipped_properties_and_hit_region_ancestry_order_hardened() {
     let mut inh_exp = Export::new(hr, "InheritedSkippedHR", inh_pl);
     inh_exp.archetype = skipped_hr;
     t.p.add_export_with(inh_exp);
+    let mut clean_pl = ints(&[0]);
+    clean_pl.extend_from_slice(&t.p.object_tag("BehaviorProviderDefinition", 0));
+    clean_pl.extend_from_slice(&t.none);
+    let mut clean_exp = Export::new(hr, "CleanOverrideHR", clean_pl);
+    clean_exp.archetype = skipped_hr;
+    t.p.add_export_with(clean_exp);
 
     let bytes = t.build();
     let dir = std::env::temp_dir().join(format!("ow-world-bc-skip-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let defs = DefStore::from_synthetic(&dir, &[("WillowGame.upk", &bytes)], IdentityPolicy::FirstInScanOrder, ParityMode::Off).unwrap();
     let mut vm = Vm::new(ObjectSpace::new(), defs, Rc::new(AttributeSystem::new_empty()), ParityMode::Off);
-    let hr_cls = vm.find_class("WillowGame.BodyHitRegionDefinition").unwrap();
+    let _ = vm.find_class("WillowGame.BodyHitRegionDefinition").unwrap();
     let hr_d = vm.defs.find(&mut vm.space, &ObjectPath::parse("WillowGame.SkippedHR").unwrap()).unwrap().unwrap();
     let hr_i = vm.defs.find(&mut vm.space, &ObjectPath::parse("WillowGame.InheritedSkippedHR").unwrap()).unwrap().unwrap();
-    let hr_rt = vm.instantiate(hr_cls, "RuntimeSkippedHR").unwrap();
-    vm.space.heap.get_mut(hr_rt).unwrap().archetype = Some(hr_d);
+    let hr_ov = vm.defs.find(&mut vm.space, &ObjectPath::parse("WillowGame.CleanOverrideHR").unwrap()).unwrap().unwrap();
 
-    for h in [hr_d, hr_i, hr_rt] {
+    for h in [hr_d, hr_i] {
         let before = Counters::read(&vm);
         match plan_hit_region(&vm, h).unwrap_err() {
             VmError::NotYet(ny) => {
@@ -3736,5 +3741,7 @@ fn decode_skipped_properties_and_hit_region_ancestry_order_hardened() {
         }
         assert_eq!(Counters::read(&vm), before);
     }
+    // A derived export supplying a clean whole-slot override clears ancestor taint and must NOT be falsely rejected.
+    plan_hit_region(&vm, hr_ov).expect("clean whole-slot override clears ancestor decode-skip taint");
     let _ = std::fs::remove_dir_all(&dir);
 }

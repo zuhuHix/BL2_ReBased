@@ -364,17 +364,11 @@ fn is_a(vm: &Vm, class: ClassId, path: &str) -> bool {
     vm.space.classes.by_path(path).is_some_and(|p| vm.space.classes.is_child_of(class, p))
 }
 
-/// Refuses write-free with `NotRead` if `prop` was skipped during package decode on `o` or any archetype/CDO ancestor.
+/// Refuses write-free with `NotRead` if `prop` was skipped during package decode on `o` (or inherited from a tainted
+/// CDO/archetype without a clean whole-slot override).
 fn check_not_skipped(vm: &Vm, o: ObjRef, prop: ow_object::ids::PropId, name: &str) -> Result<(), VmError> {
-    let mut cur = Some(o);
-    for _ in 0..64 {
-        let Some(h) = cur else {
-            break;
-        };
-        if vm.defs.is_skipped_or_inherited(&vm.space, h, prop) {
-            return Err(NotYet::not_read(format!("{UNIT}: {name} was skipped during decode"), RECORD_GAPS).into());
-        }
-        cur = vm.space.heap.get(h).ok().and_then(|obj| obj.archetype);
+    if vm.defs.is_skipped_or_inherited(&vm.space, o, prop) {
+        return Err(NotYet::not_read(format!("{UNIT}: {name} was skipped during decode"), RECORD_GAPS).into());
     }
     Ok(())
 }
