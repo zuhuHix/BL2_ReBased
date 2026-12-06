@@ -5,6 +5,10 @@ half of the clean room: **another lane implements this note.** Raw output stays 
 `local/analysis/link6after/`. This note is in our own words: no decompiler output, pseudo-code, addresses, offsets or
 listing structure. **Every rule here is UNVERIFIED in the running game.**
 
+> **Read since (2026-12-05, decision `2026-12-05-109`):** [NATIVE_WORLD_LEVEL_CONTROL_AND_SPAWN_GAPS.md](NATIVE_WORLD_LEVEL_CONTROL_AND_SPAWN_GAPS.md)
+> section 3 closes `all_controllers.rs` (`L49` residency -> `LayerAbsent` / `NotPorted`, and `L90` live-cursor
+> pre-body `NextController` advance -> `NotPorted` VM iterator stepping; `UNVERIFIED` in the running game).
+
 **Why.** NATIVE_ACTOR_SETBASE.md (#795) found link 6 (`pick_up_gun`) stops at `WillowGlobals.RemovePickup`'s `NotRead`
 ("the pickup events of RemovePickup") inside `WillowPickup.Destroyed`. That was with its own stops answered:
 `SetBase`, `GetAmmoCount`, `SelectAkEvent`, `PlayAkEvent` and the empty-`EndState` destroy. This note reads
