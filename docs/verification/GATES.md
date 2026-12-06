@@ -206,22 +206,25 @@ awaiting implementation) and approved Hub rulings L14-R1..L14-R3 (Option A) (inc
 
 **ANALYST-COMPONENT-ATTACH-AND-HIT-REGION-CAP-GAPS (2026-12-05, pc-hummer, docs only, on
 docs/native-component-attach-and-hit-region-cap-gaps from main 36afe723):** AI-assisted (Antigravity).
-`NATIVE_COMPONENT_ATTACH_AND_HIT_REGION_CAP_GAPS.md` closes all 12 remaining `NotRead` stops across
-`crates/ow-world/src/actors/component_attach.rs` (6 sites) and `crates/ow-combat/src/hit_region_cap.rs` (6 sites):
+`NATIVE_COMPONENT_ATTACH_AND_HIT_REGION_CAP_GAPS.md` closes six explicit `NotRead` sites per module (12 explicit sites
+across `crates/ow-world/src/actors/component_attach.rs` and `crates/ow-combat/src/hit_region_cap.rs`, retaining shared
+residency and decode-skip refusals):
 (1) `Actor.ForceUpdateComponents` / `ActorComponent.ConditionalAttach` records the `MarkComponentsAsDirty` pre-pass
-over `AllComponents` (gated on the engine's active gameplay-mode flag and `bStatic`), confirms `UpdateComponentsInternal` has no copy guard (host
-shared-object protection reclassifies to `NotPorted`), confirms duplicate `Components` entries are a reflected no-op on
-their second visit, documents the three `bAttached == true` branches (`bNeedsReattach`, `bNeedsUpdateTransform`, or
+over `AllComponents` (reconciled with `NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md:157` and `instancing.rs:420`),
+confirms `UpdateComponentsInternal` has no copy guard (host shared-object protection reclassifies to `NotPorted`),
+tracks duplicate `Components` entries explicitly in `plan` (`AIComponent` no-op on second visit; non-`AIComponent`
+duplicates `NotPorted`), documents the three `bAttached == true` branches (`bNeedsReattach`, `bNeedsUpdateTransform`, or
 neither), and confirms all 5 `AIComponent` classes (`AIComponent`, `WillowAIComponent`, `WillowAIBlackboardComponent`,
 `WillowAIDenComponent`, `WillowAIEncounterComponent`) share identical native attach/detach/transform/validity entries;
 (2) `IHitRegionConsumer` / `HitRegionHelper.AddDamageToHitRegion` records the complete 3-family consumer dispatch
 (`WillowPawn`, `WillowVehicle`, `WillowInteractiveObject` + exact no-op for non-consumers + `GetHealthValuesForOwner`),
-`SeqEvent_TakeHitRegionDamage.HandleDamage` 6-gate filter and `CurrentDamage` accumulation, `GoreTriggerData`
-(`DamageTriggers`) filtering and `PlayDamage`/`ReplicateDamageEffect` rules, `RegionDeathBehaviors` null-skipping and
-`OnRegionDeath`, and exhaustive 12-class `Controller` damage-number dispatch (no-op on all 9 non-Willow controllers,
-`WillowMind` `PlayerMaster` forward, and `WillowPlayerController` `RecentDamageEvents` ring buffer); and (3)
-reclassifies remaining host residency/instancing and unported Kismet/behavior/HUD hooks to `NotPorted`. No code
-changed, so no measured number moved. UNVERIFIED in game. Decision `2026-12-05-86`.
+`SeqEvent_TakeHitRegionDamage.HandleDamage` 6-gate filter and cumulative `CurrentDamage` accumulation after
+allowed-damage/cap rules (passing `DamageType` from `damage.rs:829`), `GoreTriggerData` (`DamageTriggers`) filtering and
+per-consumer `PlayDamage`/`ReplicateDamageEffect` rules, `RegionDeathBehaviors` null-skipping and `OnRegionDeath`, and
+exhaustive 12-class `Controller` damage-number dispatch (no-op on all 9 non-Willow controllers and unmastered
+`WillowMind`, with `WillowPlayerController` / mastered `WillowMind` `NotPorted`); and (3) reclassifies remaining host
+residency/instancing and unported Kismet/behavior/HUD hooks to `NotPorted`. No code changed, so no measured number
+moved. UNVERIFIED in game. Decision `2026-12-05-86`.
 
 **ANALYST-TREE-TICKS-AND-AIM-OFFSET-GAPS (2026-12-05, pc-hummer, docs only, on
 docs/native-tree-ticks-and-aim-offset-gaps from main 36afe723):** AI-assisted (Antigravity).

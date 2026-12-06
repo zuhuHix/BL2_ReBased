@@ -73,8 +73,8 @@ actor spawn (after `Location` and `Rotation` are set):
     ([NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md](NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md) section
     2.2, line 155):
     - **Ownerless (`Owner == None`):** performs a scoped deferred scene reattach (`REATTACH_SCENE`) whenever the
-      component is attached (or recreates proxies) and holds a non-zero `Scene` — this is a deferred scene effect, not
-      merely a reflected flag write.
+      component is attached (or does not recreate its proxy on transform updates) and holds a non-zero `Scene` — this
+      is a deferred scene effect, not merely a reflected flag write.
     - **Owned (`Owner != None`):** whenever a live, non-template `Owner` has `bStatic` or `bTickIsDisabled`, triggers
       an immediate `Owner.ForceUpdateComponents(false)`.
   - **Static actors (`bStatic == true`, active gameplay):** attached entries in `AllComponents` are detached (clearing
@@ -92,21 +92,29 @@ actor spawn (after `Location` and `Rotation` are set):
 
 - **All unsupported pre-pass cases MUST refuse in `component_attach::plan` before `actors.rs:1194` instantiates the
   actor**, so no partial actor or component copies are left behind:
-  - **Supported:** `source.bStatic == false`, `source.bTickIsDisabled == false`, and every non-null entry in
-    `source.AllComponents` is one of this spawn's own template-instanced copies whose `Owner` is `source` (mapped to
-    the spawned actor on copy, with no recursive external-owner update and no `REATTACH_SCENE` effect) — OR an
-    unattached `AIComponent` copy with `Owner == None` (which carries no render scene proxy and therefore has no
-    deferred `REATTACH_SCENE` effect). In these supported cases, the pre-pass marks `bNeedsReattach = true` on each
-    such copy before the `Components` loop runs; any copy also listed in `Components` then clears `bNeedsReattach`
-    back to `false` on attach (or detaches and reattaches if `bAttached` was true; section 2.5).
+  - **Supported (noting `instancing::apply_plan` does NOT remap `source -> actor`):** `instancing::apply_plan`
+    (`crates/ow-world/src/actors/instancing.rs:420`) remaps component references and inherited aliases, but its swap
+    table has no `source -> actor` entry — so a template component with `Owner == source` keeps `Owner == source` on
+    its copy unless explicitly remapped. Therefore:
+    - An unattached `AIComponent` copy with `Owner == None` in `source.AllComponents` (which carries no render scene
+      proxy and has no deferred `REATTACH_SCENE` effect) is supported directly when `source.bStatic == false` and
+      `source.bTickIsDisabled == false`.
+    - A template-instanced copy in `source.AllComponents` whose template has `Owner == source` (with
+      `source.bStatic == false` and `source.bTickIsDisabled == false`) is supported **only if** the implementer
+      explicitly remaps `copy.Owner` from `source` to `actor` before running the pre-pass (or, if `Owner` is not
+      remapped, refuses `Owner == source` in `plan` with `NotPorted` so the pre-pass never operates on an un-remapped
+      `source` owner).
+    - In these supported cases, the pre-pass marks `bNeedsReattach = true` on each such copy before the `Components`
+      loop runs; any copy also listed in `Components` then clears `bNeedsReattach` back to `false` on attach (or
+      detaches and reattaches if `bAttached` was true; section 2.5).
   - **Unsupported (refuse in `plan` with `NotPorted`, never `NotRead`):**
     - `source.bStatic == true` with non-empty `AllComponents`;
     - any entry in `AllComponents` that is not one of this spawn's own template-instanced copies;
     - any entry with `Owner == None` that has a deferred scene effect (`REATTACH_SCENE`: any attached ownerless entry,
       or any ownerless non-`AIComponent` component when scene-proxy recreation is unmodeled — reconciling with
-      `NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md:155`);
-    - any owned entry whose `Owner` is an external actor (not `source`) or whose `Owner` has `bStatic` or
-      `bTickIsDisabled`;
+      `NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md:157`);
+    - any owned entry whose `Owner` is an external actor (not `source`), any `Owner == source` entry if `Owner` is not
+      remapped to `actor`, or any entry whose `Owner` has `bStatic` or `bTickIsDisabled`;
     - any non-`AIComponent` entry requiring scene detach/reattach.
 - **Preserving `AllComponents` membership and scene bookkeeping in `apply` (`crates/ow-world/src/actors/component_attach.rs:346`):**
   - `component_attach::apply` currently initializes an empty `Vec` and overwrites `actor.AllComponents` from scratch.
@@ -311,6 +319,10 @@ subclasses exist) notified by `HitRegionHelper.AddDamageToHitRegion`:
 
 **Host implementation guidance (write-free, load-free preflight in `plan_cap` + dry-run in `hit_region_cap::check_commit` before `damage.rs:859` commits any stage):**
 
+- **Pass `DamageType` class into stage-13 preflight (`crates/ow-combat/src/damage.rs:829`):** extend
+  `hit_region_cap::plan_cap` to accept `DamageType` (the damage-type class already available in `AdjustDamage`'s
+  `source`, distinct from `DamageTypeDefinition`), which is required by both `SeqEvent_TakeHitRegionDamage`
+  `IsValidDamageType` filtering here and `DamageTriggers` `DamageSourceTrigger` (`IsA`) filtering in section 3.4.
 - **Evaluation order (MUST run AFTER `AllowedDamageTypes` and health-cap reduction):** move the `GeneratedEvents` /
   `SeqEvent_TakeHitRegionDamage` planning in `hit_region_cap::plan_cap` (`crates/ow-combat/src/hit_region_cap.rs:176`)
   **after** the region's `AllowedDamageTypes` check and health-cap calculation (matching `NATIVE_LINKS_3_4_TAIL.md:118`).
@@ -324,13 +336,19 @@ subclasses exist) notified by `HitRegionHelper.AddDamageToHitRegion`:
   (`GeneratedEvents`, `bEnabled`, `MinDamageAmount`, `DamageTypes`, `IgnoreDamageTypes`, `DamageTypeDefinitions`,
   `IgnoreDamageTypeDefinitions`, `DamageHitRegion`, `bPlayerOnly`, `UsePercentOfMaxHealthLimit`, `DamageThreshold`,
   `CurrentDamage`), refusing write-free with `NotRead` if any slot was skipped during decode.
-- **Outcome planning and missing-`WorldInfo` branch:**
+- **Cumulative event tracking, outcome planning, and missing-`WorldInfo` branch:**
+  - Maintain a per-event planned accumulator map (`ObjRef -> f32`, initialized from `event.CurrentDamage`) across the
+    `GeneratedEvents` walk so repeated references to the **same** `SeqEvent_TakeHitRegionDamage` object accumulate
+    cumulatively in preflight (two visits that individually stay sub-threshold but cumulatively satisfy
+    `cumulative >= target - 0.001` with `WorldInfo` present MUST refuse with `NotPorted` rather than each appearing
+    sub-threshold).
   - If any of the 6 filter gates rejects the event, skip it with zero writes and no refusal.
-  - If all 6 gates pass and `CurrentDamage + (int)D < target - 0.001`: plan the `event.CurrentDamage` update in
-    `CapPlan` (or stop with `NotPorted` if `hit_region_cap` declines to mutate Kismet event objects).
-  - If all 6 gates pass and `CurrentDamage + (int)D >= target - 0.001`:
-    - **When `WorldInfo` is absent:** native updates `event.CurrentDamage` without calling `CheckActivate`; plan that
-      `CurrentDamage` write in `CapPlan` (or stop with `NotPorted` if Kismet event writes are not enabled).
+  - If all 6 gates pass and `cumulative < target - 0.001`: record the updated cumulative `CurrentDamage` for that event
+    in `CapPlan` (or stop with `NotPorted` if `hit_region_cap` declines to mutate Kismet event objects).
+  - If all 6 gates pass and `cumulative >= target - 0.001`:
+    - **When `WorldInfo` is absent:** native updates `event.CurrentDamage` without calling `CheckActivate`; record that
+      updated cumulative `CurrentDamage` write in `CapPlan` (or stop with `NotPorted` if Kismet event writes are not
+      enabled).
     - **When `WorldInfo` is present:** stop in `plan_cap` with **`NotPorted`** (Kismet `SequenceEvent.CheckActivate`
       graph execution not ported), never `NotRead`.
 - **Dry-run every planned write before commit:** validate every planned write (including any planned Kismet
@@ -399,7 +417,8 @@ Behavioral contract for each `DamageReactionData` entry `i` in `HitRegion.Damage
        `bCensored == true` and censorship state is unmodeled, refuse in `plan_cap` with `NotPorted`);
     2. `HitRegion.BehaviorProviderDefinition` is null or has empty `BehaviorSequences` (no behavior event runs); AND
     3. `PlayDamageReaction` is proven no-op for this consumer:
-       - `WillowVehicle`: always a no-op; OR
+       - `WillowVehicle`: always an exact no-op **regardless of `reaction.DamageSpecialMove`** (consumer precedence
+         applies first); OR
        - `WillowPawn`: `reaction.DamageSpecialMove == None` AND `!dies` (no death-animation fallback from `MyDeathDef`).
     - Under those conditions, the only remaining observable effects are `ReplicateDamageEffect` (`ReplicatedGoreEffect`
       + `bNetDirty` on authority `WillowPawn`; no-op on `WillowVehicle` and non-authority `WillowPawn`) and
@@ -407,7 +426,8 @@ Behavioral contract for each `DamageReactionData` entry `i` in `HitRegion.Damage
   - **MUST refuse in `plan_cap` with `NotPorted` (never `NotRead`):**
     - `reaction.bCensored == true` (when `ShouldCensorContent()` is not modeled);
     - non-empty `HitRegion.BehaviorProviderDefinition.BehaviorSequences` (behavior event dispatch not ported);
-    - non-null `reaction.DamageSpecialMove` on any consumer;
+    - non-null `reaction.DamageSpecialMove` on `WillowPawn` or `WillowInteractiveObject` (`WillowVehicle` is exempt
+      because `WillowVehicle.PlayDamageReaction` is an exact no-op regardless of `DamageSpecialMove`);
     - any uncensored firing reaction on `WillowInteractiveObject` (interactive-object effect hook runs even when
       `DamageSpecialMove` is null);
     - any uncensored firing reaction on a dying `WillowPawn` (`dies == true`, where the `CurrentDeathAnimation` /

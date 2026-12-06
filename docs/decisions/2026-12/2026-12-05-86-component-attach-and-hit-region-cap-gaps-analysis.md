@@ -24,12 +24,14 @@ Record the complete behavior specifications and host-boundary reclassifications 
 1. **`crates/ow-world/src/actors/component_attach.rs` (six explicit `NotRead` sites closed):**
    - **`AllComponents` pre-pass (`PRE_PASS`):** `ForceUpdateComponents(false, false)` runs `MarkComponentsAsDirty(false)`
      when the engine's active gameplay-mode flag is set: snapshots `AllComponents` and, for non-`bStatic` actors, calls
-     `BeginDeferredReattach()` (setting `bNeedsReattach = true`; ownerless entries with a scene perform scoped
-     `REATTACH_SCENE` per `NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md:155`, and owned entries whose live
-     non-template `Owner` has `bStatic` or `bTickIsDisabled` run immediate `ForceUpdateComponents(false)`); for
-     `bStatic` actors, detaches attached entries and clears `Scene`/`Owner`. Unsupported pre-pass cases refuse in
-     `plan` with `NotPorted` before actor creation (`actors.rs:1193`), and `apply` preserves pre-existing
-     `AllComponents` membership and scene attach records.
+     `BeginDeferredReattach()` (setting `bNeedsReattach = true`; ownerless entries that are attached or do not recreate
+     their proxy on transform updates perform scoped `REATTACH_SCENE` per
+     `NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md:157`, and owned entries whose live non-template `Owner` has
+     `bStatic` or `bTickIsDisabled` run immediate `ForceUpdateComponents(false)`); for `bStatic` actors, detaches
+     attached entries and clears `Scene`/`Owner`. Because `instancing::apply_plan` (`instancing.rs:420`) does not remap
+     `source -> actor`, `Owner == source` copies require explicit `Owner` remapping (or refusal in `plan` with
+     `NotPorted`); all unsupported pre-pass cases refuse in `plan` with `NotPorted` before actor creation
+     (`actors.rs:1193`), and `apply` preserves pre-existing `AllComponents` membership and scene attach records.
    - **Non-copy `Components` entry (`NOT_A_COPY`):** `UpdateComponentsInternal(false)` checks no copy guard and attaches
      every non-null entry; protecting shared uncloned components is a host instancing boundary (`NotPorted`).
    - **Duplicate `Components` entry (`LISTED_TWICE`):** Tracked explicitly in `plan` (since base Off leaves generic
@@ -49,21 +51,26 @@ Record the complete behavior specifications and host-boundary reclassifications 
      identically to `HitRegionHelper.AddDamageToHitRegion`; `GetHealthValuesForOwner` reads `Pawn` health for pawns and
      vehicles and `WillowInteractiveObject` health when `bIsWillowInteractiveObject` is set; all other classes are
      non-consumers (exact no-op).
-   - **Kismet (`KISMET`):** `SeqEvent_TakeHitRegionDamage.HandleDamage` evaluates **after** `AllowedDamageTypes` and
-     health-cap rules, checks 6 write-free early-exit gates (`Owner`, `bEnabled`, `MinDamageAmount`,
-     `IsValidDamageType`, `IsValidDamageTypeDefinition`, `bPlayerOnly`), accumulates `CurrentDamage` (including when
-     `WorldInfo` is absent without activation), and triggers `CheckActivate` (`NotPorted`) when `WorldInfo` is present
-     and `CurrentDamage >= target - 0.001`; all planned writes dry-run in `hit_region_cap::check_commit` before
-     `damage.rs:859` commits, and decode-skipped slots refuse with `NotRead` via `DefStore::is_skipped_or_inherited`.
+   - **Kismet (`KISMET`):** `hit_region_cap::plan_cap` accepts `DamageType` (from `AdjustDamage`'s `source` at
+     `damage.rs:829`, distinct from `DamageTypeDefinition`), evaluates `SeqEvent_TakeHitRegionDamage.HandleDamage`
+     **after** `AllowedDamageTypes` and health-cap rules, checks 6 write-free early-exit gates (`Owner`, `bEnabled`,
+     `MinDamageAmount`, `IsValidDamageType`, `IsValidDamageTypeDefinition`, `bPlayerOnly`), tracks cumulative planned
+     `CurrentDamage` per event `ObjRef` across repeated `GeneratedEvents` references (including accumulation without
+     activation when `WorldInfo` is absent), and triggers `CheckActivate` (`NotPorted`) when `WorldInfo` is present
+     and cumulative `CurrentDamage >= target - 0.001`; all planned writes dry-run in `hit_region_cap::check_commit`
+     before `damage.rs:859` commits, and decode-skipped slots refuse with `NotRead` via
+     `DefStore::is_skipped_or_inherited`.
    - **Damage reactions (`BEHAVIORS`):** `DamageTriggers` (`GoreTriggerData`) filters by `HealthPctDamageThreshold`,
      `DamageTypeTrigger`, and `DamageSourceTrigger` (`IsA`); firing reactions check `ShouldCensorContent()` and
-     `bCensored`, raise the reaction's behavior event, invoke `PlayDamageReaction` (no-op on `WillowVehicle` and on
-     non-dying `WillowPawn` with null `DamageSpecialMove`; `WillowInteractiveObject` still runs its effect hook when
-     `DamageSpecialMove` is null, and dying `WillowPawn` runs the `MyDeathDef` death-animation fallback), invoke
-     `ReplicateDamageEffect` (authority `WillowPawn.ReplicatedGoreEffect` + `bNetDirty`, no-op on `WillowVehicle` and
-     `WillowInteractiveObject`), and update `LastPctHealthForRunDamageTriggeredBehaviors[i]`. Unported behavior,
-     `DamageSpecialMove`, `WillowInteractiveObject` effect hook, dying `WillowPawn` death-animation fallback, and
-     unmodeled `bCensored` censorship suppression all refuse in `plan_cap` with `NotPorted`.
+     `bCensored`, raise the reaction's behavior event, invoke `PlayDamageReaction` (exact no-op on `WillowVehicle`
+     regardless of `DamageSpecialMove`, and no-op on non-dying `WillowPawn` with null `DamageSpecialMove`;
+     `WillowInteractiveObject` still runs its effect hook when `DamageSpecialMove` is null, and dying `WillowPawn` runs
+     the `MyDeathDef` death-animation fallback), invoke `ReplicateDamageEffect` (authority
+     `WillowPawn.ReplicatedGoreEffect` + `bNetDirty`, no-op on `WillowVehicle` and `WillowInteractiveObject`), and
+     update `LastPctHealthForRunDamageTriggeredBehaviors[i]`. Unported behavior sequences, non-null `DamageSpecialMove`
+     on `WillowPawn` or `WillowInteractiveObject` (`WillowVehicle` is exempt), `WillowInteractiveObject` effect hook,
+     dying `WillowPawn` death-animation fallback, and unmodeled `bCensored` censorship suppression all refuse in
+     `plan_cap` with `NotPorted`.
    - **Region death (`RegionDeathBehaviors`, `OnRegionDeath`):** `RunBehaviors` skips null entries before setting
      `bHasGored = true`, then `OnRegionDeath` raises `"OnRegionDeath"` with the censorship flag and 3 arguments.
      Unported behavior dispatch reclassifies to `NotPorted`.
