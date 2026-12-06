@@ -138,28 +138,37 @@ pub(super) fn definition_data_object(
     object(field_name, field(space, &data, field_name)?)
 }
 
+pub(super) fn evaluate_fallback_off(
+    sys: &AttributeSystem,
+    resolver: ObjRef,
+    context: ObjRef,
+    what: &str,
+    cx: &mut EvalCx<'_>,
+) -> Result<Option<f32>, AttrError> {
+    if parity(cx) != ParityMode::Off {
+        return Ok(None);
+    }
+    let data = required(cx, resolver, "ValueIfNotMatched")?;
+    check_skipped_off(cx, resolver, "ValueIfNotMatched", what, RECORD)?;
+    Ok(Some(evaluate_value(sys, &data, Some(context), None, cx)?))
+}
+
 /// Evaluates the `ValueIfMatched` of the first entry of `entries` that `matches`, else the resolver's
 /// `ValueIfNotMatched`, with the context as the source.
 ///
-/// In `ParityMode::Off` (`NATIVE_GAMEPLAY_BALANCE_SKILLS_AND_VM_GAPS.md` §1.1, UNVERIFIED in game), native
-/// `ManufacturerAttributeValueResolver` and `WeaponTypeAttributeValueResolver` evaluate `ValueIfNotMatched` once
-/// unconditionally before matching (preserving RNG draw count when `ValueIfNotMatched` carries variance).
+/// In `ParityMode::Off` (`NATIVE_GAMEPLAY_BALANCE_SKILLS_AND_VM_GAPS.md` §1.1, UNVERIFIED in game), callers evaluate
+/// `ValueIfNotMatched` once unconditionally before checking the context class or matching entries (via
+/// [`evaluate_fallback_off`]) and pass the saved result in `pre_evaluated_fallback`.
 /// `ParityMode::Reference` keeps lazy fallback evaluation unchanged.
 pub(super) fn select(
     sys: &AttributeSystem,
     resolver: ObjRef,
     context: ObjRef,
     entries: &Value,
+    pre_evaluated_fallback: Option<f32>,
     matches: impl Fn(&ObjectSpace, &Value) -> Result<bool, AttrError>,
     cx: &mut EvalCx<'_>,
 ) -> Result<f32, AttrError> {
-    let pre_evaluated_fallback = if parity(cx) == ParityMode::Off {
-        let data = required(cx, resolver, "ValueIfNotMatched")?;
-        check_skipped_off(cx, resolver, "ValueIfNotMatched", "AttributeValueResolver", RECORD)?;
-        Some(evaluate_value(sys, &data, Some(context), None, cx)?)
-    } else {
-        None
-    };
     for entry in elements("selector entries", entries)? {
         let chosen = {
             let space = cx.world.parts().space;
@@ -197,6 +206,13 @@ impl ValueResolver for Manufacturer {
             "ManufacturerAttributeValueResolver",
             RECORD,
         )?;
+        let pre_evaluated_fallback = evaluate_fallback_off(
+            sys,
+            resolver,
+            context,
+            "ManufacturerAttributeValueResolver",
+            cx,
+        )?;
         let maker = definition_data_object(
             cx,
             "ManufacturerAttributeValueResolver",
@@ -210,12 +226,17 @@ impl ValueResolver for Manufacturer {
         )?;
         let maker_name = match maker {
             Some(m) => Some(cx.world.parts().space.heap.get(m)?.name),
-            None => None,
+            None => {
+                if let Some(fallback) = pre_evaluated_fallback {
+                    return Ok(fallback);
+                }
+                None
+            }
         };
         let matches = |space: &ObjectSpace, entry: &Value| -> Result<bool, AttrError> {
             let field = field(space, entry, "AssociatedManufacturerName")?;
             Ok(Some(name("AssociatedManufacturerName", field)?) == maker_name)
         };
-        select(sys, resolver, context, &entries, matches, cx)
+        select(sys, resolver, context, &entries, pre_evaluated_fallback, matches, cx)
     }
 }

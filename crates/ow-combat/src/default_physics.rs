@@ -25,10 +25,13 @@
 //!    pool handle rule), else `ShieldVar` / `ShieldMaxVar`;
 //! 5. the copy itself (`Actor.SetCollision`): the three flags (`bCollideActors`, `bBlockActors`, `bIgnoreEncroachers`)
 //!    equal to the archetype's, nothing; `bCollideActors` `false -> true` refuses write-free with
-//!    `LayerAbsent("spatial collision")` ([`SPATIAL_COLLISION_ENABLE`]); `true -> false` drains `Touching` reciprocally
-//!    with `UnTouch`, writes the three flags, calls `CollisionChanged()` if declared, and sets `bNetDirty = true` if
-//!    declared; flag-only changes (`bBlockActors` / `bIgnoreEncroachers`) write the flags, call `CollisionChanged()`,
-//!    and set `bNetDirty = true`.
+//!    `LayerAbsent("spatial collision")` ([`SPATIAL_COLLISION_ENABLE`]); `true -> false` first preflights that no
+//!    attached components (`CollisionComponent`, `Components`, `AllComponents`) require component collision-state
+//!    teardown / live attached-component refresh (refusing write-free with `NotPorted`
+//!    [`COLLISION_COMPONENT_REFRESH`] if any are present), then drains `Touching` reciprocally with `UnTouch`, writes
+//!    the three flags, calls `CollisionChanged()` if declared, and sets `bNetDirty = true` if declared; flag-only
+//!    changes (`bBlockActors` / `bIgnoreEncroachers`) write the flags, call `CollisionChanged()`, and set `bNetDirty =
+//!    true`.
 //!
 //! **The commit:** the physics set through the bound `Actor.SetPhysics`, then `bCollideWorld` from the archetype, then
 //! the collision copy when planned. `SetDefaultPhysics` writes nothing before the commit, so a refusal decided in the
@@ -55,6 +58,8 @@ pub const NOT_LOADED: &str = "SetDefaultPhysics: an object the store has not loa
 pub const NOT_AI: &str = "SetDefaultPhysics: the default physics of a pawn that is not a WillowAIPawn";
 pub const SET_COLLISION: &str = "SetDefaultPhysics: the collision copy (Actor.SetCollision with a change)";
 pub const SPATIAL_COLLISION_ENABLE: &str = "Actor.SetCollision: FindTouchingActors spatial overlap query";
+pub const COLLISION_COMPONENT_REFRESH: &str =
+    "Actor.SetCollision: component collision-state teardown and live attached-component refresh";
 pub const CAN_CLOAK: &str = "WillowGame.WillowPawn.StaticCanCloak";
 pub const SET_CAN_CLOAK: &str = "WillowGame.WillowPawn.StaticSetCanCloak";
 const WHAT: &str = "WillowPawn.SetDefaultPhysics";
@@ -346,6 +351,90 @@ fn preflight_event(vm: &Vm, o: ObjRef, fn_name: &str, args: Vec<Value>) -> Resul
     }
 }
 
+/// Write-free preflight for `Actor.SetCollision` `bCollideActors: true -> false`
+/// (`NATIVE_GAMEPLAY_BALANCE_SKILLS_AND_VM_GAPS.md` §3.1): until world/actor-layer component collision-state teardown
+/// and live attached-component refresh are ported, refuse write-free with `NotYet::not_ported` whenever the actor
+/// carries any attached component (`CollisionComponent`, `Components`, or `AllComponents`).
+fn preflight_no_attached_components(vm: &Vm, pawn: ObjRef) -> Result<(), VmError> {
+    let class = vm.space.heap.get(pawn)?.class;
+    if vm.space.classes.get_layout(class).is_some_and(|l| !l.is_defined()) {
+        return Err(NotYet::not_read(
+            format!("{WHAT}: class {} is not defined (checking attached components)", path(vm, pawn)),
+            GAPS_RECORD,
+        )
+        .into());
+    }
+    if let Some(p_col_comp) = vm.space.prop(class, "CollisionComponent") {
+        if vm.defs.is_skipped_or_inherited(&vm.space, pawn, p_col_comp) {
+            return Err(NotYet::not_read(
+                format!("{WHAT}: skipped property CollisionComponent on {}", path(vm, pawn)),
+                GAPS_RECORD,
+            )
+            .into());
+        }
+        let decl = vm
+            .space
+            .classes
+            .decl(p_col_comp)
+            .ok_or_else(|| bad("CollisionComponent undeclared"))?;
+        if decl.array_dim != 1 || !matches!(decl.kind, PropKind::Object { .. }) {
+            return Err(bad("CollisionComponent is not declared as a scalar object"));
+        }
+        match vm.space.read(pawn, PropAddr::scalar(p_col_comp))? {
+            Value::Object(None) => {}
+            Value::Object(Some(_)) => {
+                return Err(NotYet::not_ported(COLLISION_COMPONENT_REFRESH, GAPS_RECORD).into());
+            }
+            other => {
+                return Err(bad(format!(
+                    "CollisionComponent holds {}, not an object",
+                    other.kind_name()
+                )));
+            }
+        }
+    }
+    for prop_name in ["Components", "AllComponents"] {
+        let Some(p_arr) = vm.space.prop(class, prop_name) else {
+            continue;
+        };
+        if vm.defs.is_skipped_or_inherited(&vm.space, pawn, p_arr) {
+            return Err(NotYet::not_read(
+                format!("{WHAT}: skipped property {prop_name} on {}", path(vm, pawn)),
+                GAPS_RECORD,
+            )
+            .into());
+        }
+        let decl = vm
+            .space
+            .classes
+            .decl(p_arr)
+            .ok_or_else(|| bad(format!("{prop_name} undeclared")))?;
+        if decl.array_dim != 1
+            || !matches!(&decl.kind, PropKind::Array(inner) if matches!(**inner, PropKind::Object { .. }))
+        {
+            return Err(bad(format!("{prop_name} is not declared as an object array")));
+        }
+        let Value::Array(items) = vm.space.read(pawn, PropAddr::scalar(p_arr))? else {
+            return Err(bad(format!("{prop_name} does not hold an array")));
+        };
+        for item in items.iter() {
+            match item {
+                Value::Object(None) => {}
+                Value::Object(Some(_)) => {
+                    return Err(NotYet::not_ported(COLLISION_COMPONENT_REFRESH, GAPS_RECORD).into());
+                }
+                other => {
+                    return Err(bad(format!(
+                        "{prop_name} holds {}, not an object",
+                        other.kind_name()
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The preflight past the gates (`NATIVE_GAMEPLAY_BALANCE_SKILLS_AND_VM_GAPS.md` §3.1). Reads only.
 /// Returns `Ok(None)` when `ObjectArchetype` is missing or not an `Engine.Pawn` (exact native no-op).
 fn plan(vm: &Vm, pawn: ObjRef) -> Result<Option<Plan>, VmError> {
@@ -382,6 +471,7 @@ fn plan(vm: &Vm, pawn: ObjRef) -> Result<Option<Plan>, VmError> {
             }
             let drain_touching = cur_col && !new_col;
             if drain_touching {
+                preflight_no_attached_components(vm, pawn)?;
                 let class = vm.space.heap.get(pawn)?.class;
                 if let Some(p_touch) = vm.space.prop(class, "Touching") {
                     if vm.defs.is_skipped_or_inherited(&vm.space, pawn, p_touch) {
@@ -398,6 +488,15 @@ fn plan(vm: &Vm, pawn: ObjRef) -> Result<Option<Plan>, VmError> {
                     let Value::Array(items) = vm.space.read(pawn, PropAddr::scalar(p_touch))? else {
                         return Err(bad("Touching does not hold an array"));
                     };
+                    if !items.is_empty() {
+                        vm.space.heap.check_write_in(
+                            &vm.space.classes,
+                            pawn,
+                            PropAddr::scalar(p_touch),
+                            &[],
+                            &Value::array(Vec::new()),
+                        )?;
+                    }
                     let mut checked_me_untouch = false;
                     let mut me_untouch: Option<FuncId> = None;
                     for item in items.iter() {
@@ -418,8 +517,17 @@ fn plan(vm: &Vm, pawn: ObjRef) -> Result<Option<Plan>, VmError> {
                                     if o_decl.array_dim != 1 || !matches!(&o_decl.kind, PropKind::Array(inner) if matches!(**inner, PropKind::Object { .. })) {
                                         return Err(bad("Touching is not declared as an object array"));
                                     }
-                                    if !matches!(vm.space.read(*other, PropAddr::scalar(op_touch))?, Value::Array(_)) {
+                                    let Value::Array(o_items) = vm.space.read(*other, PropAddr::scalar(op_touch))? else {
                                         return Err(bad("Touching does not hold an array"));
+                                    };
+                                    if o_items.iter().any(|v| matches!(v, Value::Object(Some(x)) if *x == pawn)) {
+                                        vm.space.heap.check_write_in(
+                                            &vm.space.classes,
+                                            *other,
+                                            PropAddr::scalar(op_touch),
+                                            &[],
+                                            &Value::array(Vec::new()),
+                                        )?;
                                     }
                                 }
                                 if !checked_me_untouch {

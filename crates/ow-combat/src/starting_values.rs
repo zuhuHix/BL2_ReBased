@@ -13,11 +13,12 @@
 //!    (logged), after its class's declarations are checked: `AttributeStartingValues` an array of structs,
 //!    `AttributeParentClass` an object (else `VmError::Script`, nothing loaded). The chain ends at a None parent or at
 //!    a class already seen, so a loop cannot run forever;
-//! 2. a class whose `AttributeStartingValuesNew` is declared and non-empty is [`CATEGORIES`] (`NotRead`: the category
-//!    entries' layout is not read), decided before any definition loads;
-//! 3. the starting values, parents first, then the archetype's own list: each entry's `Attribute` (an object), and its
-//!    `BaseValue` read with the evaluator's own data reader (`ow_attr::eval::init_data`): its `BaseValueAttribute` and
-//!    `InitializationDefinition`;
+//! 2. a class declaring `AttributeStartingValuesNew` has its category-array layout and skipped tags validated before
+//!    any definition loads (`NATIVE_GAMEPLAY_BALANCE_SKILLS_AND_VM_GAPS.md` §3.2, UNVERIFIED in game);
+//! 3. the starting values, parents first (`AttributeStartingValues`, then each `AttributeCategory.Attributes` entry of
+//!    `AttributeStartingValuesNew` per class), then the archetype's own list: each entry's `Attribute` (an object),
+//!    and its `BaseValue` read with the evaluator's own data reader (`ow_attr::eval::init_data`): its
+//!    `BaseValueAttribute` and `InitializationDefinition`;
 //! 4. the closure `SetBaseValue`'s preflight walks, by that preflight's own walk (`AttributeSystem::walk_set_base_value`
 //!    in `ow-attr`, the note's step 5, so the two cannot drift): the destination with its context resolvers and its
 //!    value resolvers up to the first None; the base value's attribute and definition, followed into the nested data

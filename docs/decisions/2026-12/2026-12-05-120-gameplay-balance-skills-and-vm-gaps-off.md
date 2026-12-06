@@ -1,9 +1,9 @@
 ## 2026-12-05: Close 13 gameplay, balance, skills, and VM NotRead stops in ParityMode::Off
 
 AI-assisted (Antigravity). Lane `IMPL-GAMEPLAY-BALANCE-SKILLS-AND-VM-GAPS`, clean-room implementation from analyst
-spec `docs/verification/NATIVE_GAMEPLAY_BALANCE_SKILLS_AND_VM_GAPS.md` (PR `#991`, commit `cd4a5cf86`). No executable
-or raw Ghidra output was read. No dependency and no bounds check changed. **`ParityMode::Reference` is unchanged.**
-All 13 rules remain **UNVERIFIED** in the running game until confirmed via `bl-sdk`.
+spec `docs/verification/NATIVE_GAMEPLAY_BALANCE_SKILLS_AND_VM_GAPS.md` (PR `#991`, landed on `main` at `6b49451f6`). No
+executable or raw Ghidra output was read. No dependency and no bounds check changed. **`ParityMode::Reference` is
+unchanged.** All 13 rules remain **UNVERIFIED** in the running game until confirmed via `bl-sdk`.
 
 - **Why:** Across six runtime crates (`ow-attr`, `ow-balance`, `ow-combat`, `ow-mission`, `ow-skills`, `ow-vm`), 13
   remaining `NotYet { Missing::NotRead }` boundaries had been documented by PR `#991`. Closing them in
@@ -12,11 +12,12 @@ All 13 rules remain **UNVERIFIED** in the running game until confirmed via `bl-s
   and VM string-to-float casts and local delegate calls.
 - **What (all `ParityMode::Off` only; `ParityMode::Reference` unchanged; `0 native_shadows()`):**
   1. **`ow-attr` (`crates/ow-attr/src/value_resolvers/manufacturer.rs`, `weapon_type.rs`, `player_skill.rs`):**
-     - `ManufacturerAttributeValueResolver` and `WeaponTypeAttributeValueResolver`: in `ParityMode::Off`, type-check the
-       context against the expected base classes (`WillowInventory`/`WillowWeapon`/`WillowItem` for manufacturer,
-       `WillowWeapon` for weapon type), return `Ok(None)` when the context does not match or lacks `DefinitionData`,
-       and evaluate `ValueIfNotMatched` once unconditionally before matching in `select()` so randomized fallback data
-       preserves RNG draw count on match (`ParityMode::Reference` keeps `NotRead` and lazy fallback evaluation).
+     - `ManufacturerAttributeValueResolver` and `WeaponTypeAttributeValueResolver`: in `ParityMode::Off`, evaluate
+       `ValueIfNotMatched` once unconditionally before checking the context class or matching entries (so randomized
+       fallback data preserves RNG draw order on hits and misses), type-check the context against the expected base
+       classes (`WillowInventory`/`WillowWeapon`/`WillowItem` for manufacturer, `WillowWeapon` for weapon type), and
+       return the pre-evaluated `ValueIfNotMatched` when the context does not match or lacks `DefinitionData`
+       (`ParityMode::Reference` keeps `NotRead` and lazy fallback evaluation).
      - `PlayerSkillAttributeValueResolver`: in `ParityMode::Off`, `AssociatedSkill == None` returns `Ok(0.0)` without
        querying `EngineQuery::PlayerSkill` (`ParityMode::Reference` keeps `NotRead`).
   2. **`ow-balance` (`crates/ow-balance/src/cap.rs`, `curve.rs`, `stage.rs`):**
@@ -24,7 +25,8 @@ All 13 rules remain **UNVERIFIED** in the running game until confirmed via `bl-s
        `min(op, 10)` only when `cap == 80`, otherwise returns `GameStage(cap)` with zero OP bonus.
      - `ExpPointsRequiredForLevel` (`curve.rs`): replaces the narrow shape gate with full `AttributeInitializationData`
        evaluation via `AttributeSystem::evaluate_init(..., world_info, None, cx)`, subtracting and clamping at `0` only
-       when the level-1 baseline evaluates above `0`.
+       when the level-1 baseline evaluates above `0` (cold `level == 1` reuse, `level <= 0` handling, and cache-dirty
+       triggers remain open / `UNVERIFIED` per `#991` §2.2).
      - `region_game_stage` (`stage.rs`): in `ParityMode::Off`, clamps the playthrough index against
        `GlobalsDefinition.RegionBalanceData.len() - 1`, reads `DownloadableExpansionDefinition.RegionBalanceData` when
        `DlcExpansion` is set, bounds-checks `idx < dlc_rows.len()` (else `RegionStage::DEFAULT`), and runs the shared
@@ -36,10 +38,12 @@ All 13 rules remain **UNVERIFIED** in the running game until confirmed via `bl-s
        `archetype.Physics` when `!= PHYS_None`, else `PHYS_Falling`.
      - `default_physics::plan`: missing or non-`Engine.Pawn` `ObjectArchetype` returns an exact no-op (`Ok(None)`).
      - `default_physics::plan` / `past_the_gates`: implements `Actor.SetCollision` for flag-only updates (`bBlockActors`,
-       `bIgnoreEncroachers`) and `bCollideActors` `true -> false` (reciprocal `Touching` drain + `UnTouch`, flag writes,
-       `CollisionChanged()` if declared, `bNetDirty = true` if declared), while `bCollideActors` `false -> true` refuses
-       write-free as `Missing::LayerAbsent("spatial collision")`. Post-write/code-load errors carry
-       `after_partial_writes`.
+       `bIgnoreEncroachers`) and `bCollideActors` `true -> false` when no attached components (`CollisionComponent`,
+       `Components`, `AllComponents`) require component collision-state teardown / live attached-component refresh
+       (refusing write-free with `Missing::NotPorted` when attached components are present, otherwise draining `Touching`
+       reciprocally + `UnTouch`, writing flags, calling `CollisionChanged()` if declared, and setting `bNetDirty = true`
+       if declared), while `bCollideActors` `false -> true` refuses write-free as `Missing::LayerAbsent("spatial
+       collision")`. Post-write/code-load errors carry `after_partial_writes`.
      - `starting_values`: validates and walks `WillowCharacterClassDefinition.AttributeStartingValuesNew`
        (`array<AttributeCategory { Category: string, Attributes: array<AttributeBaseValueData> }>`) right after
        `AttributeStartingValues` per class in parent-first order.
@@ -55,9 +59,11 @@ All 13 rules remain **UNVERIFIED** in the running game until confirmed via `bl-s
      - `CST_StringToFloat` (`convert.rs`): in `ParityMode::Off`, `c_strtod_for` matches `MSVCR100.DLL::_wtof` (hex-float
        prefixes, `inf`/`infinity`, and `nan` parse to `0.0`); `ParityMode::Reference` keeps `c_strtod` unchanged.
      - `DelegateFunction` opcode 42 (`delegate.rs`): in `ParityMode::Off`, removes the `NotRead` guard on bound local
-       delegates so local and instance delegates share one unified dispatch path, clears pending-kill/destroyed delegate
-       slots in place with a script warning and fallback, and dispatches `FunctionName` on `ctx` when `Object == None`
-       and `FunctionName != None`; `ParityMode::Reference` is unchanged.
+       delegates so local and instance delegates share one unified dispatch path (live bound objects dispatch on the
+       bound object; `Object == None` with non-empty `FunctionName` dispatches on `ctx`); unbound (`FunctionName == ""`)
+       calls — including bound pending-kill objects whose slot clear would fall through to `FunctionName == ""` — refuse
+       write-free, load-free, and before evaluating arguments with `NotYet::not_ported` until `ow-object`/`ow-vm` carry
+       `DelegateProperty` source-delegate linkage metadata; `ParityMode::Reference` is unchanged.
   7. **Pre-Sol hardening (`ParityMode::Off` only; `ParityMode::Reference` unchanged):**
      - Wired `DefStore::is_skipped_or_inherited` -> write-free `NotYet { NotRead }` across Off semantic property reads
        in `manufacturer.rs`, `weapon_type.rs`, `player_skill.rs`, `curve.rs`, `stage.rs`, `default_physics.rs`,

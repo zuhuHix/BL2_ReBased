@@ -79,6 +79,8 @@ fn engine() -> Vec<u8> {
         t.prop("Bool", actor, f, 0, 0);
     }
     toy_array_of(&mut t, actor, "Touching", "Object", actor);
+    toy_array_of(&mut t, actor, "Components", "Object", object);
+    toy_array_of(&mut t, actor, "AllComponents", "Object", object);
     t.prop("Byte", actor, "Role", 0, 0);
     let spec = FunctionSpec::new(NATIVE, "SetPhysics");
     t.function(actor, "SetPhysics", &[Param::new("Byte", "NewPhysics")], None, &[], &spec, |_| None);
@@ -678,6 +680,58 @@ fn state_scoped_collision_changed_is_preflighted_before_writes() {
         .unwrap();
     x.run(pawn).unwrap();
     assert!(called.get(), "state-scoped CollisionChanged must run");
+    assert_eq!(x.get(pawn, "bBlockActors"), Value::Bool(false));
+    assert_eq!(x.get(pawn, "bNetDirty"), Value::Bool(true));
+}
+
+/// `Actor.SetCollision` (`bCollideActors` true -> false) refuses write-free with `Missing::NotPorted`
+/// (`COLLISION_COMPONENT_REFRESH`) whenever any attached component is present in `CollisionComponent`, `Components`,
+/// or `AllComponents`, while flag-only changes (`bCollideActors` unchanged) still succeed with attached components.
+#[test]
+fn bcollide_actors_clear_with_attached_components_refuses_write_free() {
+    for prop in ["CollisionComponent", "Components", "AllComponents"] {
+        let mut x = fx();
+        let pawn = x.ai(NONE, false, FLYING);
+        let other = x.make("Engine.Actor");
+        let comp = x.make("Engine.Object");
+        x.set(pawn, "bCollideActors", Value::Bool(true));
+        x.set(pawn, "Touching", Value::array(vec![Value::Object(Some(other))]));
+        x.set(other, "Touching", Value::array(vec![Value::Object(Some(pawn))]));
+        let val = if prop == "CollisionComponent" {
+            Value::Object(Some(comp))
+        } else {
+            Value::array(vec![Value::Object(Some(comp))])
+        };
+        x.set(pawn, prop, val);
+        let writes_before = x.writes();
+        let got = x.run(pawn);
+        assert!(
+            matches!(
+                &got,
+                Err(VmError::NotYet(n))
+                    if n.missing == Missing::NotPorted
+                        && n.what == COLLISION_COMPONENT_REFRESH
+                        && !ow_core::notyet::is_partial_writes(&n.to_string())
+            ),
+            "{prop}: expected write-free NotPorted ({COLLISION_COMPONENT_REFRESH}), got {got:?}"
+        );
+        assert_eq!(x.writes(), writes_before, "{prop}: nothing written on preflight refusal");
+        assert_eq!(x.get(pawn, "Physics"), Value::Byte(NONE));
+        assert_eq!(x.get(pawn, "bCollideWorld"), Value::Bool(false));
+        assert_eq!(x.get(pawn, "bCollideActors"), Value::Bool(true));
+        assert_eq!(x.get(pawn, "Touching"), Value::array(vec![Value::Object(Some(other))]));
+        assert_eq!(x.get(other, "Touching"), Value::array(vec![Value::Object(Some(pawn))]));
+        assert_eq!(x.get(pawn, "bNetDirty"), Value::Bool(false));
+    }
+
+    // Flag-only change (`bCollideActors` unchanged) with an attached component does NOT need component teardown/refresh.
+    let mut x = fx();
+    let pawn = x.ai(NONE, false, FLYING);
+    let comp = x.make("Engine.Object");
+    x.set(pawn, "CollisionComponent", Value::Object(Some(comp)));
+    x.set(pawn, "Components", Value::array(vec![Value::Object(Some(comp))]));
+    x.set(pawn, "bBlockActors", Value::Bool(true));
+    x.run(pawn).unwrap();
     assert_eq!(x.get(pawn, "bBlockActors"), Value::Bool(false));
     assert_eq!(x.get(pawn, "bNetDirty"), Value::Bool(true));
 }

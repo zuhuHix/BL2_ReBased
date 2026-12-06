@@ -78,6 +78,10 @@ pub fn experience_point_from_init(
 /// UNVERIFIED in game): evaluates `first = trunc(eval(1))` then `point = trunc(eval(level))` against `world_info`
 /// (leaving slot 0 at `level`); subtracts `first` and clamps negatives to `0` **only when `first > 0`** (when
 /// `first <= 0`, returns `point` unchanged).
+///
+/// Open / `UNVERIFIED` static details (noted in §2.2): whether a cold call requesting `level == 1` runs a second
+/// evaluation or reuses the freshly cached baseline, exact native handling of non-positive requests (`level <= 0`,
+/// cold or warm), and the full set of cache-dirty triggers beyond globals reloads.
 pub fn experience_required_from_init(
     sys: &AttributeSystem,
     cx: &mut EvalCx<'_>,
