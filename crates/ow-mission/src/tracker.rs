@@ -424,6 +424,8 @@ struct State {
     progress: DetMap<String, i32>,
     completed_objectives: DetSet<String>,
     completed_sets: DetSet<String>,
+    /// Collection sets whose id 6 (`COLLECTION_COMPLETED`) dispatch is currently on the call stack (RAII guard).
+    in_flight_collection_completed: DetSet<String>,
     updates: VecDeque<(String, i32)>,
     draining: bool,
     kickoff_pending: bool,
@@ -463,6 +465,20 @@ struct TransitionDepthGuard<'a> {
 impl Drop for TransitionDepthGuard<'_> {
     fn drop(&mut self) {
         self.cell.set(self.cell.get().saturating_sub(1));
+    }
+}
+
+struct InFlightCollectionGuard<'a> {
+    state: &'a RefCell<State>,
+    set_path: String,
+}
+
+impl Drop for InFlightCollectionGuard<'_> {
+    fn drop(&mut self) {
+        self.state
+            .borrow_mut()
+            .in_flight_collection_completed
+            .remove(&self.set_path);
     }
 }
 
@@ -2473,8 +2489,30 @@ impl MissionSystem {
                 if !collection_is_complete(&self.inner.state.borrow()) {
                     return Ok(());
                 }
+                if self
+                    .inner
+                    .state
+                    .borrow()
+                    .in_flight_collection_completed
+                    .contains(&current_set.path)
+                {
+                    // An outer `evaluate_set` is still dispatching id 6 (`COLLECTION_COMPLETED`) for this collection;
+                    // defer the collection transition until that dispatch returns and rechecks live state.
+                    return Ok(());
+                }
                 if self.inner.state.borrow_mut().completed_sets.insert(current_set.path.clone()) {
-                    self.fire(vm, &current_set.name, link::COLLECTION_COMPLETED)?;
+                    {
+                        self.inner
+                            .state
+                            .borrow_mut()
+                            .in_flight_collection_completed
+                            .insert(current_set.path.clone());
+                        let _in_flight = InFlightCollectionGuard {
+                            state: &self.inner.state,
+                            set_path: current_set.path.clone(),
+                        };
+                        self.fire(vm, &current_set.name, link::COLLECTION_COMPLETED)?;
+                    }
                     // Refresh status, active set, and live active_sub_sets after id 6 callback so advancing a
                     // completed sub-set to an unfinished successor does not wrongly transition the collection.
                     if self.status() != Status::Active || self.active_set() != current_active {

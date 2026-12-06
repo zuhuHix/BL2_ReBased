@@ -1871,3 +1871,88 @@ fn sol_r4_cyclic_set_advance_is_bounded_without_stack_overflow() {
         assert!(m.custom_event(&mut env.vm, "Probe").unwrap(), "tracker remains usable after unwind");
     }
 }
+
+/// Sol r5 High #1 (`crates/ow-mission/src/tracker.rs`): when a collection starts with an already-complete sub-set,
+/// `activate_set` fires id 6 (`COLLECTION_COMPLETED`) outside the objective update queue. If id 6 handler #1 completes
+/// an objective on the collection (synchronously re-entering `evaluate_set`) and id 6 handler #2 advances the sub-set to
+/// an unfinished successor, the nested `evaluate_set` must defer the collection transition while id 6 is still
+/// in-flight so handler #2 can advance to the unfinished successor and keep the mission `Active`.
+#[test]
+fn sol_r5_nested_evaluate_set_during_collection_id6_defers_transition_until_dispatch_finishes() {
+    let mut col = set("SetCol", vec!["ObjCol"], None, true, false);
+    col.class = "MissionObjectiveSetCollectionDefinition";
+    col.sub_sets = vec!["SubA"];
+    let mission = Mission {
+        objectives: vec![obj("ObjCol", 1), obj("ObjA2", 1)],
+        sets: vec![
+            col,
+            // SubA starts complete (no objectives) with bCanCompleteMission = true and unfinished successor SubA2.
+            set("SubA", vec![], Some("SubA2"), true, false),
+            set("SubA2", vec!["ObjA2"], None, true, false),
+        ],
+        initial: "SetCol",
+        activate_initial: true,
+        behaviors: vec![
+            beh("UObjCol", "Behavior_UpdateMissionObjective", vec![Tag::Obj("MissionObjective", "ObjCol")]),
+            beh("AdvSubA2", "Behavior_AdvanceObjectiveSet", vec![Tag::Obj("ObjectiveSetToAdvanceTo", "SubA2")]),
+            remote("ColId6"),
+        ],
+        events: vec![(
+            "SetCol",
+            vec![
+                (link::COLLECTION_COMPLETED, "UObjCol"),
+                (link::COLLECTION_COMPLETED, "AdvSubA2"),
+                (link::COLLECTION_COMPLETED, "RColId6"),
+            ],
+        )],
+        weapon_objective: None,
+        stage_region: false,
+        dependency: None,
+        dependencies: vec![],
+        provider: true,
+        repeatable: false,
+        plot_critical: false,
+    };
+    let mut env = Env::new(&mission);
+    let m = env.mission();
+    assert!(m.accept(&mut env.vm, &DetSet::new()).unwrap());
+    let fx1 = short(&m.drain());
+
+    assert!(
+        m.objective_complete("ObjCol"),
+        "id 6 handler #1 must have completed ObjCol (re-entering evaluate_set): {fx1:?}"
+    );
+    assert_eq!(
+        m.status(),
+        Status::Active,
+        "nested evaluate_set during id 6 must not transition early to ReadyToTurnIn: {fx1:?}"
+    );
+    assert_eq!(m.active_set(), "ToyMission.SetCol");
+    assert_eq!(
+        m.active_sub_sets(),
+        vec!["ToyMission.SubA2"],
+        "id 6 handler #2 must advance SubA -> unfinished SubA2 while mission is still Active: {fx1:?}"
+    );
+    assert!(
+        m.inner.state.borrow().in_flight_collection_completed.is_empty(),
+        "in-flight collection guard must unwind cleanly after id 6 dispatch"
+    );
+    assert_eq!(
+        fx1.iter().filter(|e| e.as_str() == "R:ColId6").count(),
+        1,
+        "id 6 must fire once: {fx1:?}"
+    );
+
+    // Completing ObjA2 on the unfinished successor now transitions the collection cleanly without re-firing id 6.
+    assert!(m.update_objective(&mut env.vm, "ObjA2", 0).unwrap());
+    let fx2 = short(&m.drain());
+    assert_eq!(
+        m.status(),
+        Status::ReadyToTurnIn,
+        "completing successor SubA2 must transition the collection to ReadyToTurnIn: {fx2:?}"
+    );
+    assert!(
+        !fx2.iter().any(|e| e.as_str() == "R:ColId6"),
+        "id 6 must stay deduplicated after successor completes: {fx2:?}"
+    );
+}
