@@ -35,7 +35,7 @@ confirmation checks in [NATIVE_ATTR_RESOLVER_GAPS.md](../../verification/NATIVE_
    No other cooked class carries a native `IBodyPawn` table.
 2. **`AttributeSlotEffectAttributeValueResolver` / `IAttributeSlotEffectProvider`:** casts context to native
    `IAttributeSlotEffectProvider` (only `WillowInventory` and its 14 subclasses); returns `0.0` on cast failure,
-   `SlotName == NAME_None`, or `SlotProperty >= 2`. `GetAttributeSlotIndex` calls virtual `GetInventoryDefinition()`
+   `SlotName == None`, or `SlotProperty >= 2`. `GetAttributeSlotIndex` calls virtual `GetInventoryDefinition()`
    (`DefinitionData.WeaponTypeDefinition` on `WillowWeapon` subclasses, `DefinitionData.ItemDefinition` on `WillowItem`
    subclasses, pure-virtual `None` on base `WillowInventory`/`Weapon`), computes limit from `AttributeSlotMaxActivated`
    (`1..=19` else `19`; `0` if definition is `None`), and selects the first activated slot in `0..limit` matching
@@ -60,7 +60,7 @@ confirmation checks in [NATIVE_ATTR_RESOLVER_GAPS.md](../../verification/NATIVE_
    `DeployableTurretActor` share `WillowPawn`'s; `WillowVehicleWeapon` and `WillowTurretWeapon` share `WillowWeapon`'s.
    No other cooked class implements `INounAttributeProvider` or declares `NounState`.
 6. **`ObjectPropertyAttributeValueResolver` & `ReadOnlyObjectPropertyAttributeValueResolver`:** property lookup walks
-   superclasses (`bIncludeSuper = true`). Missing properties return `0.0` (value/base) and `false` (writes) on both
+   the superclass chain. Missing properties return `0.0` (value/base) and `false` (writes) on both
    resolvers. Plain (non-attribute) properties return `0.0` / `false` on `ObjectPropertyAttributeValueResolver`, whereas
    `ReadOnlyObjectPropertyAttributeValueResolver` skips the attribute-flag check and reads plain `FloatProperty`,
    `IntProperty`, and `ByteProperty` values as float (with `GetBaseValue` forwarding to `GetValue` and writes returning

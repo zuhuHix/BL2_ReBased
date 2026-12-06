@@ -45,7 +45,7 @@ shields, class mods, grenade mods, skills, and Sanctuary combat:
   - `INounAttributeProvider` interface methods across `WillowMind` and every remaining native subclass of `WillowPawn`,
     `GearboxMind`, `WillowWeapon`, and `WillowPlayerReplicationInfo`;
   - `ObjectPropertyAttributeValueResolver` and `ReadOnlyObjectPropertyAttributeValueResolver` virtuals,
-    `UObject.GetAttributeValueByName` / `AddModifier` / `RemoveModifier`, and the shared property-lookup iterator.
+    `Object.GetAttributeValueByName` / `AddModifier` / `RemoveModifier`, and the shared property-lookup walk.
 
 ## 2. Gap 1: `EquippedInventoryAttributeContextResolver` and `IBodyPawn` (`inventory.rs`)
 
@@ -128,7 +128,7 @@ dereferenced objects):
 
 - **`GetValue(context, previous)`** (ignores `previous`): casts `context` to native `Engine.IAttributeSlotEffectProvider`,
   returning `0.0` if `context` is `None`, lacks a native `IAttributeSlotEffectProvider` table, or `SlotName` is
-  `NAME_None` (zero index and zero number). When `SlotProperty` is `0` (`ATTRSLOTEFFECTPROP_Grade`), it calls
+  `None` (empty name: zero index and zero number). When `SlotProperty` is `0` (`ATTRSLOTEFFECTPROP_Grade`), it calls
   `IAttributeSlotEffectProvider.GetAttributeSlotGrade(SlotName)` and converts the signed integer to single-precision
   float; when `SlotProperty` is `1` (`ATTRSLOTEFFECTPROP_ComputedModifierValue`), it returns
   `IAttributeSlotEffectProvider.GetAttributeSlotModifierValue(SlotName)`; any other `SlotProperty` value (`>= 2`,
@@ -156,7 +156,7 @@ virtual `GetInventoryDefinition()` (`DefinitionData.WeaponTypeDefinition` on `Wi
 pure-virtual log returning `None` on base `Engine.WillowInventory` and `Engine.Weapon`). When the definition is `None`,
 the search limit `max_slots` is `0` (immediately returning `-1`); otherwise `max_slots` is
 `definition.AttributeSlotMaxActivated` when in `1..=19`, or `19` for any value `<= 0` or `> 19` (confirming
-`NATIVE_INIT_ATTRIBUTE_SLOTS.md`). If `SlotName` is `NAME_None` or `max_slots <= 0`, it returns `-1`; otherwise it
+`NATIVE_INIT_ATTRIBUTE_SLOTS.md`). If `SlotName` is `None` (empty name) or `max_slots <= 0`, it returns `-1`; otherwise it
 scans `AttributeSlots[0 .. max_slots]` in ascending index order and returns the **first** index whose `SlotName` equals
 the target (exact name equality including number suffix) **and** whose `bActivated` flag is true, or `-1` if none
 matches.
@@ -173,7 +173,7 @@ forwards to `value`; `storage` returns `None`; residency is checked only as each
 - Read `SlotName` (name) and `SlotProperty` (byte), else `BadData`. Under approved Hub ruling R1 (decision
   `2026-12-04-38`, Off only), return `0.0` for `SlotProperty >= 2` (mirroring `targetable.rs`'s `ValueToResolve != 0 ->
   0.0`) while keeping strict property-type and `array_dim == 1` checks (`BadData`) for corrupt declarations; also
-  return `0.0` when `SlotName` is `NAME_None`.
+  return `0.0` when `SlotName` is `None` (empty name).
 - Check whether `context` is an `Engine.WillowInventory` subclass (refusing with `NotYet` (`NotRead`) if the class
   chain cannot be walked to `Core.Object` or hits an unknown native stand-in), returning `0.0` if not a
   `WillowInventory`. Verify `context` is resident (otherwise refuse with `NotYet` (`NotRead`)).
@@ -369,14 +369,14 @@ Both `Engine.ObjectPropertyAttributeValueResolver` and its subclass
 `context` is `None`, reads return `0.0` and writes return `false`; otherwise, if `CachedProperty` is already populated
 and `context`'s class derives from `CachedProperty`'s owning class along the superclass chain, `CachedProperty` is
 reused, else `FindProperty` runs over `context`'s class and stores the result (even if null) into `CachedProperty`.
-**Superclass walk proven:** `FindProperty` walks `context`'s own class property list first and then ascends through
-each superclass in inheritance order (`bIncludeSuper = true`), returning the first property matching `PropertyName`
+**Superclass walk proven:** property lookup walks `context`'s own class property list first and then ascends through
+each superclass in inheritance order, returning the first property matching `PropertyName`
 (index and number). This settles `NATIVE_ATTRIBUTES.md` Open item 1 and `object_property.rs`'s real-game question 12
 (`UNVERIFIED` in game).
 
 ### 7.2 Missing property (`CachedProperty == None`)
 
-When `PropertyName` is not declared anywhere on `context`'s class chain (including when `PropertyName` is `NAME_None`):
+When `PropertyName` is not declared anywhere on `context`'s class chain (including when `PropertyName` is `None`):
 - `GetValue`: returns **`0.0`**.
 - `GetBaseValue`: returns **`0.0`**.
 - `AddModifier`, `RemoveModifier`, `SetBaseValue`: each returns **`false`** (writes nothing).
@@ -452,7 +452,7 @@ All fixtures use invented values built with `package()` / `tag()` (AGENTS.md rul
    - `WillowWeapon` (`DefinitionData.WeaponTypeDefinition`) and `WillowItem` / `WillowClassMod`
      (`DefinitionData.ItemDefinition`) with `AttributeSlotMaxActivated` in `1..=19`, `0`, and `25` (fallback `19`).
    - First activated slot matching `SlotName` wins; inactive matching slot skipped; slot at index `>= max_slots`
-     ignored; `SlotName == NAME_None` -> `0.0`; `Definition == None` -> `0.0`.
+     ignored; `SlotName == None` -> `0.0`; `Definition == None` -> `0.0`.
    - `SlotProperty == 0` returns `EffectGrade` converted to single-precision float (including negative grade);
      `SlotProperty == 1` returns `ComputedModifierValue`; `SlotProperty >= 2` matches Hub ruling R1;
      non-`WillowInventory` context -> `0.0`; `base_value == value`; writes return `false` (`storage()` returns `None`).
