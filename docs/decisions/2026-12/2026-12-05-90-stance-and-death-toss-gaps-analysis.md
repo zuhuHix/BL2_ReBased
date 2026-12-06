@@ -21,10 +21,11 @@ refusals remain present on `main` until an implementer PR lands):
 1. **`WillowPawn.SetStance` aim-disable rotation branch (`stance.rs:402`, ST2):** when `Controller != None` and
    the aim test (`NATIVE_MAYA9_AND_AFTER.md` section 3.1) transitions from `true` to `false`, copies
    `Pawn.DesiredRotation = Pawn.Rotation` and invokes `Controller.SetRotation(Pawn.Rotation)` (`Actor.SetRotation`,
-   preserving all landed outcomes in `crates/ow-combat/src/bleed_natives.rs:1799-1852`: `bDeleteMe` / static /
-   immovable-after-`bBegunPlay` rejection, equal-rotation early success before attachment/encroacher/collision checks,
-   direct rotation write on live non-colliding unattached controllers, and write-free refusal when collision or
-   attachment sweep handling is absent).
+   preserving all landed outcomes in `crates/ow-combat/src/bleed_natives.rs:1799-1852`, `:474-492`: `bDeleteMe` /
+   static / immovable-after-`Actors::begun_play()` rejection, equal-rotation early success before
+   attachment/encroacher/collision checks, direct rotation write on live non-colliding unattached controllers as well
+   as unattached non-encroaching colliding controllers under the headless no-geometry service, and write-free refusal
+   for attached, encroacher, or unsupported colliding controllers).
 2. **`WillowAIPawn.SetStance` post-base AI hooks (`stance.rs:629`, ST4a–ST4b):** shared by `WillowAIPawn`,
    `WillowAICranePawn`, and `DeployableTurretActor`. After base `WillowPawn.SetStance` returns `true`, runs four hooks
    in order (preflighting pre-commit hook inputs before the first write and wrapping any post-`OnExitStance`/

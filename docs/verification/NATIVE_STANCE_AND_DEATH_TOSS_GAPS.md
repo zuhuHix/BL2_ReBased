@@ -62,9 +62,9 @@ All rules in this subsection are **UNVERIFIED in the running game.**
      package loading and is covered in section 2.3.)
    - Refusing an unloaded, failed, or short-slot handle—or a missing class default object when the pawn has no
      archetype—is strictly a lower-layer residency boundary (`Missing::LayerAbsent("ow-defs")` per
-     `crates/ow-core/src/notyet.rs:12-18`, matching `default_physics.rs:126`), not unread native logic and not an
-     unported C++/Python rule. Reclassify `not_loaded` (`stance.rs:102`) from `NotRead` to `LayerAbsent("ow-defs")`
-     while keeping the exact preflight order and write-free guarantee.
+     `crates/ow-core/src/notyet.rs:12-18`), not unread native logic and not an unported C++/Python rule. Reclassify
+     `not_loaded` (`stance.rs:102`) from `NotRead` to `LayerAbsent("ow-defs")` while keeping the exact preflight order
+     and write-free guarantee.
 2. **ST3 (`CRATE_OWNED` at `stance.rs:462`):**
    - The real game has one `BehaviorKernel` instance and fires `OnExitStance` / `OnEnterStance` through it directly.
      The distinction between an inline consumer and a consumer owned by another Rust crate exists only in the host's
@@ -77,29 +77,36 @@ All rules in this subsection are **UNVERIFIED in the running game.**
 **UNVERIFIED in the running game (high confidence from executable inspection).**
 
 - **Inputs:** the receiver pawn's `Rotation`, `DesiredRotation`, and `Controller` (`bDeleteMe`, `bStatic`, `bMovable`,
-  `bAlwaysEncroachCheck`, `bCollideActors`, `bCollideAsEncroacher`, `Physics`, `Attached`, and `Rotation`),
-  `WorldInfo.bBegunPlay`, together with the aim-eligibility predicate from
-  [NATIVE_MAYA9_AND_AFTER.md](NATIVE_MAYA9_AND_AFTER.md) section 3.1 (`Physics != PHYS_Ladder`, `AimOffset != None`,
-  and either `Stance == None` or `Stance.bCanUseAimOffsets == true`) evaluated before and after the stance switch.
+  `bAlwaysEncroachCheck`, `bCollideActors`, `bCollideAsEncroacher`, `Physics`, `Attached`, and `Rotation`), the world's
+  begun-play state read via the `Actors` service (`ow_world::actors::Actors::begun_play()`, matching
+  `crates/ow-combat/src/bleed_natives.rs:484-492`, defaulting to `false` when no `Actors` service is installed),
+  the `HeadlessNoGeometryTeleport` / collision-model state (`bleed_natives.rs:474-482`), and the aim-eligibility
+  predicate from [NATIVE_MAYA9_AND_AFTER.md](NATIVE_MAYA9_AND_AFTER.md) section 3.1 (`Physics != PHYS_Ladder`,
+  `AimOffset != None`, and either `Stance == None` or `Stance.bCanUseAimOffsets == true`) evaluated before and after the
+  stance switch.
 - **Observable results:** when `Pawn.Controller` is non-None and aim eligibility transitions from `true` before the
   stance change to `false` after it, the pawn's `DesiredRotation` matches all three components (`Pitch`, `Yaw`, `Roll`)
   of `Pawn.Rotation`, and the controller is rotated to `Pawn.Rotation` via `Actor.SetRotation` (preserving every landed
   `Actor.SetRotation` outcome in `crates/ow-combat/src/bleed_natives.rs:1799-1852`):
   - **Deletion / static / immovable rejection:** if `Controller.bDeleteMe` is `true`, or
-    `(Controller.bStatic || !Controller.bMovable)` after `WorldInfo.bBegunPlay`, `Controller.SetRotation` returns
-    `false` and leaves `Controller.Rotation` unchanged (even when `bCollideActors == false` and `Attached` is empty),
-    while `Pawn.DesiredRotation` still matches `Pawn.Rotation`.
+    `Controller.bStatic || !Controller.bMovable` after `Actors::begun_play()` is `true`, `Controller.SetRotation`
+    returns `false` and leaves `Controller.Rotation` unchanged (even when `bCollideActors == false` and `Attached` is
+    empty), while `Pawn.DesiredRotation` still matches `Pawn.Rotation`.
   - **Equal-rotation early success:** if all three components of `Controller.Rotation` already equal `Pawn.Rotation`
     and `!Controller.bAlwaysEncroachCheck`, `Controller.SetRotation` returns `true` **before** attachment, encroacher,
     or collision checks (zero controller writes and no refusal, even if `Attached` is non-empty or `bCollideActors` is
     `true`).
   - **Non-colliding, unattached rotation update:** otherwise, when `Controller` is unattached (`Attached` empty), not
-    an encroacher (`!(bCollideActors && (bCollideAsEncroacher || Physics in {PHYS_RigidBody, PHYS_Interpolating}))`),
-    and non-colliding (`bCollideActors == false`), `Controller.Rotation` updates to `Pawn.Rotation` (all three
-    components).
-  - **Colliding / attached / encroacher controller:** follows `Actor.SetRotation`'s collision/attachment path (including
-    its existing write-free refusal when the spatial sweep/touch layer is absent, or its headless no-geometry teleport
-    path where configured).
+    an encroacher (does not combine `bCollideActors == true` with `bCollideAsEncroacher == true` or `Physics` set to
+    `PHYS_RigidBody` or `PHYS_Interpolating`), and non-colliding (`bCollideActors == false`), `Controller.Rotation`
+    updates to `Pawn.Rotation` (all three components).
+  - **Colliding, unattached, non-encroaching controller under headless no-geometry service:** when `Attached` is empty,
+    the controller is not an encroacher, `bCollideActors == true`, and the `HeadlessNoGeometryTeleport` service is
+    active with no collision geometry (`bleed_natives.rs:474-482`, `:1838-1840`), `Controller.SetRotation` succeeds,
+    logs `SET_ROTATION_HEADLESS_LINE`, and updates `Controller.Rotation` to `Pawn.Rotation` (all three components).
+  - **Attached, encroacher, or unsupported colliding controller:** when `Attached` is non-empty, the controller is an
+    encroacher, or `bCollideActors == true` without an active headless no-geometry teleport service (or when collision
+    geometry is present), preserves `Actor.SetRotation`'s existing write-free refusal (`bleed_natives.rs:1827-1844`).
   - If the stance transition does not disable aim eligibility or `Controller` is `None`, neither `Pawn.DesiredRotation`
     nor `Controller.Rotation` changes.
 - **Side effects and observable ordering constraints:** the rotation synchronization happens after `bCanCrouch` is
@@ -111,18 +118,24 @@ All rules in this subsection are **UNVERIFIED in the running game.**
   - `Pawn.Rotation`, `Pawn.DesiredRotation`, and `Controller.Rotation` must be declared rotator properties, and
     `Controller`'s `Actor.SetRotation` guard fields (`bDeleteMe`, `bStatic`, `bMovable`, `bAlwaysEncroachCheck`,
     `bCollideActors`, `bCollideAsEncroacher`, `Physics`, `Attached`) must match their declared types (else script error;
-    decode-skipped properties still refuse with `NotRead`);
+    decode-skipped properties still refuse with `NotRead`); begun-play status is read from the `Actors` service
+    (`ow_world::actors::Actors::begun_play()`, `bleed_natives.rs:484-492`);
   - evaluate the `Actor.SetRotation` guard order faithfully in preflight (or share `bleed_natives.rs`'s preflight
     helper):
-    1. deletion/static/immovable rejection -> plan `Pawn.DesiredRotation = Pawn.Rotation` only (no controller write, no
-       refusal);
+    1. deletion/static/immovable rejection (`bDeleteMe`, or `(bStatic || !bMovable)` when `Actors::begun_play()` is
+       true) -> plan `Pawn.DesiredRotation = Pawn.Rotation` only (no controller write, no refusal);
     2. equal rotation with `!bAlwaysEncroachCheck` -> plan `Pawn.DesiredRotation = Pawn.Rotation` only (early success
        before attachment/encroacher/collision checks, no controller write, no refusal);
-    3. non-empty `Attached`, encroacher, or `bCollideActors` without an active collision/headless-teleport service ->
-       preserve `Actor.SetRotation`'s write-free refusal before any stance write (reclassified to
-       `LayerAbsent("spatial collision")` once `Actor.SetRotation`'s spatial-collision stops are reclassified);
-    4. otherwise -> plan both `Pawn.DesiredRotation = Pawn.Rotation` and `Controller.Rotation = Pawn.Rotation` (or
-       commit via the shared `Actor.SetRotation` path).
+    3. non-empty `Attached` or encroacher -> preserve `Actor.SetRotation`'s write-free refusal before any stance write
+       (reclassified to `LayerAbsent("spatial collision")` once `Actor.SetRotation`'s spatial-collision stops are
+       reclassified);
+    4. `bCollideActors == true`: if the headless no-geometry service is active (`bleed_natives.rs:474-482`), plan
+       `Pawn.DesiredRotation = Pawn.Rotation`, `Controller.Rotation = Pawn.Rotation`, and the
+       `SET_ROTATION_HEADLESS_LINE` log; otherwise preserve `Actor.SetRotation`'s write-free collision refusal before
+       any stance write;
+    5. otherwise (`bCollideActors == false`, unattached, non-encroacher) -> plan both
+       `Pawn.DesiredRotation = Pawn.Rotation` and `Controller.Rotation = Pawn.Rotation` (or commit via the shared
+       `Actor.SetRotation` path).
 
 ### 2.3 `WillowAIPawn.SetStance` and its four post-base AI hooks (ST4a & ST4b, `stance.rs:629`)
 
@@ -207,10 +220,11 @@ All three AI pawn classes (`WillowAIPawn`, `WillowAICranePawn`, and `DeployableT
 
 #### Implementer summary for `WillowAIPawn.SetDefaultStance` (preflight vs `OnExitStance`/`OnEnterStance` events)
 With ST1–ST4 resolved, `WillowAIPawn.SetDefaultStance` no longer stops at `AI_STANCE_POST_BASE_HOOKS` when a
-`WillowAIPawn` has a non-None `Mesh` and changes stance. Because base `apply()` (`crates/ow-combat/src/stance.rs:519-547`)
-dispatches `OnExitStance` and `OnEnterStance` behavior events **after** committing `OverrideStance`/`bNetDirty`/
-`CurrentStance`—and those events can mutate pawn/component fields or return an error—the implementer must separate
-pre-commit planning from post-event execution cleanly:
+`WillowAIPawn` has a non-None `Mesh` and changes stance. In landed `apply()` (`crates/ow-combat/src/stance.rs:519-547`),
+`OverrideStance` (only when `plan.is_override`) is written first, then `OnExitStance` fires **before** the `bNetDirty`
+and `CurrentStance` writes, and `OnEnterStance` fires **after** `bNetDirty` and `CurrentStance` are written. Because
+either event can mutate pawn/component fields or return an error, the implementer must separate pre-commit planning
+from post-event execution cleanly:
 
 - **Phase 1 — Write-free preflight before the first write (pre-commit snapshot):**
   - Run the full base `WillowPawn.SetStance` plan (including ST2 `Actor.SetRotation` preflight if aim eligibility drops
@@ -220,16 +234,20 @@ pre-commit planning from post-event execution cleanly:
     `Controller`, `Controller.NavigationHandle`, and `WorldInfo.NetMode`, and refuse **write-free** (`LayerAbsent`) if
     the pre-commit state already triggers an absent subsystem (Hook 1 timer arming, Hook 3 active `SpecialMove_Turn`
     teardown, or Hook 4 `NM_Client`/non-None navmesh handle refresh).
-- **Phase 2 — Commit and post-event handling:**
+- **Phase 2 — Commit and post-event handling (`stance.rs:519-547`):**
   - When both `plan.exit` and `plan.enter` are `None` (no `OnExitStance`/`OnEnterStance` behavior runs), the pre-commit
     hook inputs cannot change during base `apply()`, so base writes and Hook 2's `MyWillowMind.FacingPolicy = 1` commit
     deterministically with zero post-write refusals.
-  - When `OnExitStance` or `OnEnterStance` **does** fire during base `apply()`, any error returned by the event itself
-    already carries `NotYet::after_partial_writes()` (`stance.rs:544`). After base `apply()` returns, re-read the
-    potentially event-mutated hook inputs (`CurrentStance`, `BodyClass`, `MyWillowMind`, `SMComponent`, `Controller`,
-    `NavigationHandle`) before executing Hooks 1–4; if event-driven state changes newly trigger a residency, schema, or
-    absent-layer refusal in Hooks 1–4, wrap any resulting `NotYet` with `after_partial_writes()` (since base stance
-    writes and events have already committed), never presenting a post-event refusal as write-free.
+  - When `OnExitStance` or `OnEnterStance` **does** fire during base `apply()`, `apply()` attaches
+    `after_partial_writes()` **only** to `VmError::NotYet` and **only** when its write/RNG/load counters (`marks(vm)`)
+    changed (`stance.rs:544`): an `OnExitStance` `NotYet` refusal on a non-override stance change before any write, RNG
+    draw, or load does **not** carry `after_partial_writes()`, whereas an `OnEnterStance` `NotYet` refusal (or an
+    `OnExitStance` refusal after `OverrideStance` or an event side effect) **does**.
+  - After base `apply()` succeeds (so `bNetDirty` and `CurrentStance` have committed), re-read the potentially
+    event-mutated hook inputs (`CurrentStance`, `BodyClass`, `MyWillowMind`, `SMComponent`, `Controller`,
+    `NavigationHandle`) before executing Hooks 1–4; if event-driven state changes newly trigger a `VmError::NotYet`
+    refusal (residency or absent layer) in Hooks 1–4, wrap it with `after_partial_writes()` (since `marks(vm)` has
+    already moved), never presenting a post-event `NotYet` refusal as write-free.
   - This leaves **zero `NotRead` stops** in `crates/ow-combat/src/stance.rs` (outside decode-skip property checks, if
     added).
 
@@ -271,15 +289,20 @@ on `Actor` and `WillowPlayerPawn` confirms:
      `LayerAbsent("ow-defs")`, and `CRATE_OWNED` (`L289`) updates to assert `LayerAbsent("ow-behavior")` (zero writes
      preserved).
    - Existing test asserting `NotRead` on `ROTATION` (`L469`) updates to verify the new ST2 behavior and all landed
-     `Actor.SetRotation` outcomes (`crates/ow-combat/src/bleed_natives.rs:1799-1852`):
-     - non-colliding, unattached, movable (or pre-`bBegunPlay`) live controller: `Pawn.DesiredRotation == Pawn.Rotation`
-       and `Controller.Rotation == Pawn.Rotation`;
+     `Actor.SetRotation` outcomes (`crates/ow-combat/src/bleed_natives.rs:1799-1852`, `:474-492`):
+     - non-colliding, unattached, movable (or pre-`Actors::begun_play()`) live controller:
+       `Pawn.DesiredRotation == Pawn.Rotation` and `Controller.Rotation == Pawn.Rotation`;
+     - colliding, unattached, non-encroaching controller with the headless no-geometry teleport service active and no
+       collision geometry: succeeds, logs `SET_ROTATION_HEADLESS_LINE`, and updates both `Pawn.DesiredRotation` and
+       `Controller.Rotation`;
      - equal-rotation early success (`Controller.Rotation == Pawn.Rotation && !bAlwaysEncroachCheck`): succeeds with
        zero controller writes even if `Attached` is non-empty or `bCollideActors == true`;
-     - deletion / static / immovable rejection (`bDeleteMe`, or `(bStatic || !bMovable) && bBegunPlay`): updates
-       `Pawn.DesiredRotation = Pawn.Rotation` and leaves `Controller.Rotation` unchanged without refusal;
-     - colliding, attached, or encroacher controller whose rotation differs (or `bAlwaysEncroachCheck`): preserves
-       write-free refusal with zero writes (and unloaded controller refuses `LayerAbsent("ow-defs")` with zero writes).
+     - deletion / static / immovable rejection (`bDeleteMe`, or `(bStatic || !bMovable)` when `Actors::begun_play()`
+       is true): updates `Pawn.DesiredRotation = Pawn.Rotation` and leaves `Controller.Rotation` unchanged without
+       refusal;
+     - attached, encroacher, or colliding controller without an active headless no-geometry service (or with collision
+       geometry present) whose rotation differs (or `bAlwaysEncroachCheck`): preserves write-free refusal with zero
+       writes (and unloaded controller refuses `LayerAbsent("ow-defs")` with zero writes).
    - Existing tests asserting `NotRead` on `AI_STANCE_POST_BASE_HOOKS` (`L391`, `L662`) update to verify full AI stance
      transition on a non-None `Mesh`:
      - base `WillowPawn.SetStance` writes commit (`CurrentStance`, `bNetDirty`, `bCanCrouch`, `AimOffset`, `LeftHandIK`);
