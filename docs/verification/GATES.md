@@ -60,6 +60,29 @@ A lane adds its row directly under the next line, above the newest row, in the f
 
 Update this file in the commit that changes a number. Paste real output in reports; do not copy these numbers.
 
+**ANALYST-WORLD-NAV-DATASTORE-LEVELUP-AND-PATH-NAME-GAPS (2026-12-05, pc-hummer, docs only, on
+docs/native-world-nav-datastore-levelup-and-path-name-gaps from main 67c36a1af):** AI-assisted (Antigravity). Recorded
+[NATIVE_WORLD_NAV_DATASTORE_LEVELUP_AND_PATH_NAME_GAPS.md](NATIVE_WORLD_NAV_DATASTORE_LEVELUP_AND_PATH_NAME_GAPS.md)
+closing all remaining `NotRead` stops across four files: (1) `crates/ow-world/src/world/nav_join.rs` (11 sites):
+decoded the exact `Engine.Level` untagged tail layout through the six nav/cover/pylon list references (verified as a
+structural oracle on 18/18 Sanctuary level files and 37/37 base-game `*_P.upk` maps with 0 failures), identified the
+per-point engine call as `AddToNavigationOctree` (zero script-visible writes on `NavigationPoint`, `CoverLink`, and
+`Pylon`), and established native nested nav-pair gating and unchecked pointer splices reclassifying the 10
+list-validation refusals; (2) `crates/ow-world/src/world/datastore.rs` (4 sites): decoded
+`WillowDownloadableContentManager.HasCompatibilityData` (`CachedCompatibilityInfo.{A,B,C,D}` non-zero),
+`StaticGetDlcContentIdForCurrentMap` (`WorldInfo` outermost package + optional `FakeEntry` substitution against
+`Expansions[*].LevelDependencyList.LevelList[*].PersistentMap`), `UIDataProvider_Settings` two-pass
+`SettingsArrayProviders` construction (`LocalizedSettingsMappings` + `PVMT_IdMapped` `PropertyMappings`, 1 entry on
+`Default__WillowOnlineGameSettings`), and all 4 native `PROVIDER_FUNCTIONS` (`ParseArrayDelimiter`,
+`BindProviderInstance`, `UnbindProviderInstance`, `GetProviderFieldType`); (3) `crates/ow-world/src/levelup.rs` (5
+sites): named and byte-verified all 10 `StatusEffectsComponent` status-effect resistance stack attributes for
+`WillowPlayerController` and `WillowMind`, decoded `WillowMind`'s direct `Skill` update pass (constraints, timed
+expiry, state transitions, stack-modifier detach/re-attach, target rebuild, grade + `BonusUpgradeList` formula), and
+confirmed zero lazy package loads across all three overrides; (4) `crates/ow-vm/src/path_name.rs` (3 sites): confirmed
+`Object.PathName(None)` returns `"None"`, decoded `GetPathName` outerless fallback and `:` vs `.` delimiter rule, and
+verified the engine's object allocator rejects `InOuter == None` for non-package classes. No code changed in this branch, so
+no measured number on `main` moved. UNVERIFIED in game. Decision `2026-12-05-103`.
+
 **HEADLESS-OFF-SLICE-GATE-14-OF-14 (2026-12-05, pc-hummer, Runner R JOB 152, on main 1e0281e / PR #996):** AI-assisted
 (Antigravity). Baseline recorded on `main` (`1e0281e97a38858e1783f10b6a77bc98ed9d948c`, after 60 PRs landed through
 `#996`). Automated build and tests: `cargo build --workspace` and `cargo build --release -p ow-cli` exited 0 (0
