@@ -270,6 +270,10 @@ fn obj_kind(c: ClassId) -> PropKind {
 
 impl Fx {
     pub fn new() -> Fx {
+        Self::new_with_item_classes("WillowGame.WillowItem", "WillowGame.WillowWeapon")
+    }
+
+    pub fn new_with_item_classes(item_path: &str, weapon_path: &str) -> Fx {
         let mut space = ObjectSpace::new();
         let object = space.classes.define("Core.Object", None, vec![]).unwrap();
         let d = |space: &mut ObjectSpace, n: &str, k: PropKind| {
@@ -617,7 +621,7 @@ impl Fx {
         let decls = vec![plain(&mut space, "ExpLevel", PropKind::IntAttribute)];
         let item = space
             .classes
-            .define("Test.WillowItem", Some(object), decls)
+            .define(item_path, Some(object), decls)
             .unwrap();
         let decls = vec![
             PropertyDecl::new(
@@ -645,7 +649,7 @@ impl Fx {
         ];
         let weapon = space
             .classes
-            .define("Test.WillowWeapon", Some(item), decls)
+            .define(weapon_path, Some(item), decls)
             .unwrap();
         let (v, b, s) = (
             space.names.intern("InstantHitDamage"),

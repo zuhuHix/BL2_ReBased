@@ -658,7 +658,13 @@ pub fn roll_attachment(
     }
     let path = ow_core::ObjectPath::parse(&attachment.pool)
         .map_err(|e| VendorError::Data(format!("{}: {e}", attachment.pool)))?;
-    Ok(roll_pool(pools, Some(reg), &path, &PoolRequest::for_mode(cx.mode), cx)?)
+    let mut request = PoolRequest::for_mode(cx.mode);
+    if let Some(class_drops) =
+        pools.default_class_drop_context(usize::from(cx.balance.players.get()))
+    {
+        request = request.with_class_drops(class_drops);
+    }
+    Ok(roll_pool(pools, Some(reg), &path, &request, cx)?)
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1035,7 +1041,21 @@ fn schema() -> Vec<&'static str> {
 
 impl MapView {
     /// The view of the map `persistent` (a file stem under [`COOKED`]) over a store's census; `root` is the install.
+    /// Does not run Off-mode runtime class-drop initialization (safe for `ParityMode::Reference`).
     pub fn open(census: &Census, root: &Path, persistent: &str) -> Result<MapView, VendorError> {
+        Self::open_for_mode(census, root, persistent, ParityMode::Reference)
+    }
+
+    /// Opens `persistent` and its streamed sub-levels for `mode`: under `ParityMode::Off`, includes installed
+    /// `Startup.upk` and DLC `*_Startup_SF.upk` packages in each level's [`PoolData`] and runs
+    /// [`PoolData::initialize_class_drops`] so cross-package keyed and class mod pools populate cleanly; under
+    /// `ParityMode::Reference`, never runs class-drop initialization and reads only `[own, map, Startup.upk]`.
+    pub fn open_for_mode(
+        census: &Census,
+        root: &Path,
+        persistent: &str,
+        mode: ParityMode,
+    ) -> Result<MapView, VendorError> {
         let has = |name: &str| {
             let rel = level_file(name);
             census.files.iter().any(|f| ow_core::install::ends_with(f, &rel))
@@ -1044,7 +1064,7 @@ impl MapView {
             return Err(VendorError::Data(format!("{persistent}: no such map package in the census")));
         }
         let mut names = vec![persistent.to_string()];
-        let first = Self::level(census, root, persistent, persistent)?;
+        let first = Self::level(census, root, persistent, persistent, mode)?;
         for (path, class) in &first.exports {
             if !short(class).starts_with("LevelStreaming") {
                 continue;
@@ -1062,7 +1082,7 @@ impl MapView {
         }
         let mut levels = vec![first];
         for name in names.iter().skip(1) {
-            levels.push(Self::level(census, root, name, persistent)?);
+            levels.push(Self::level(census, root, name, persistent, mode)?);
         }
         Ok(MapView {
             levels,
@@ -1070,7 +1090,13 @@ impl MapView {
         })
     }
 
-    fn level(census: &Census, root: &Path, name: &str, persistent: &str) -> Result<LevelView, VendorError> {
+    fn level(
+        census: &Census,
+        root: &Path,
+        name: &str,
+        persistent: &str,
+        mode: ParityMode,
+    ) -> Result<LevelView, VendorError> {
         let own = level_file(name);
         let map = level_file(persistent);
         let mut files = vec![own.as_str()];
@@ -1100,7 +1126,14 @@ impl MapView {
             .add_text(&schema().join("\n"))
             .map_err(|e| VendorError::Data(format!("the map schema lines: {e}")))?;
         let lookup = TagLookup::new(input.clone(), &schema()).map_err(VendorError::Data)?;
-        let pools = PoolData::new(input)?;
+        let pools = if mode == ParityMode::Reference {
+            PoolData::new(input)?
+        } else {
+            let pool_input = PoolData::from_files_and_startups(census, root, &files);
+            let mut p = PoolData::new(pool_input)?;
+            p.initialize_class_drops(None)?;
+            p
+        };
         Ok(LevelView {
             name: name.to_string(),
             exports,

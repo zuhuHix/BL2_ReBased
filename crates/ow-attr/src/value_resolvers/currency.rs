@@ -59,11 +59,12 @@ fn element(
     index: u32,
 ) -> Result<Option<Value>, AttrError> {
     ensure_loaded(cx, obj)?;
-    let space = cx.world.parts().space;
+    let crate::api::WorldParts { space, defs, .. } = cx.world.parts();
     let class = space.heap.get(obj)?.class;
     let Some(p) = space.prop(class, name) else {
         return Ok(None);
     };
+    crate::eval::check_not_skipped(space, defs.as_deref(), obj, p, name)?;
     let dim = space.classes.decl(p).map_or(1, |d| d.array_dim);
     if index >= u32::try_from(dim).unwrap_or(1) {
         return Ok(None);
