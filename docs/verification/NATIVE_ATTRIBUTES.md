@@ -5,7 +5,9 @@ words; no decompiler output, pseudo-code or listing structure is reproduced here
 running game** unless a line says how it was confirmed. Script signatures come from the packages
 (`tools/ghidra/class_layout.py` machinery), enum names from the package enums, and script behaviour from the local
 `research/script_disasm.py` listings. Field offsets were named with `tools/ghidra/class_layout.py` and are given as
-field names.
+field names. **Read since (2026-12-05):** null entries in `ValueResolverChain` on reads,
+`AttributeDefinitionMultiContext.ResolveContexts` / `WeaponAttributeMultiContextResolver`, and `eval.rs` residency
+reclassifications are recorded in [NATIVE_ATTR_EVAL_GAPS.md](NATIVE_ATTR_EVAL_GAPS.md) (decision `2026-12-05-63`).
 
 Already covered elsewhere and not repeated: the stack formula `(base + PreAdd) * (1 + up) / (1 - down) + PostAdd`
 and the weapon effect order ([NATIVE_WEAPON_RULES.md](NATIVE_WEAPON_RULES.md) section 1), the
