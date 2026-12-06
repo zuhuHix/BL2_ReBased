@@ -93,20 +93,47 @@ pub fn implements_interface(
         )
         .into());
     };
-    let (code, store) = defs.code_mut();
-    let key = if let Some(unit) = crate::eval::load_free_unit() {
-        match space.classes.by_path(interface).and_then(|c| code.key_of(c)) {
-            Some(key) => Some(key),
-            None => {
-                return Err(NotYet::not_read(
-                    format!("{unit}: interface class {interface} is not loaded (a load is a write)"),
-                    RECORD,
-                )
-                .into());
-            }
+    let implements = if let Some(unit) = crate::eval::load_free_unit() {
+        let code = defs.code();
+        let Some(iface_k) = space.classes.by_path(interface).and_then(|c| code.key_of(c)) else {
+            return Err(NotYet::not_read(
+                format!("{unit}: interface class {interface} is not loaded (a load is a write)"),
+                RECORD,
+            )
+            .into());
+        };
+        match code.key_of(class) {
+            Some(class_k) => match code.implements_resolved_chain(class_k, iface_k) {
+                Ok(true) => true,
+                Ok(false) => {
+                    if let Some(at) = code.interface_target_missing(class_k) {
+                        return Err(NotYet::not_read(
+                            format!(
+                                "{unit}: the interface table of {} has a missing target entry (cannot settle {interface} load-free)",
+                                code.class(at).path
+                            ),
+                            RECORD,
+                        )
+                        .into());
+                    }
+                    false
+                }
+                Err(at) => {
+                    return Err(NotYet::not_read(
+                        format!(
+                            "{unit}: the interface table of {} has an unresolved entry (resolving it is a load), asked for {interface}",
+                            code.class(at).path
+                        ),
+                        RECORD,
+                    )
+                    .into());
+                }
+            },
+            None => false,
         }
     } else {
-        match code.find_class(store, interface) {
+        let (code, store) = defs.code_mut();
+        let key = match code.find_class(store, interface) {
             Ok(key) => Some(key),
             // No such interface class: nothing implements it. A missing package is that only in a store that holds no
             // package at all; with packages indexed, the interface's package is missing and the answer is not known
@@ -125,11 +152,11 @@ pub fn implements_interface(
                 .into());
             }
             Err(e) => return Err(DefError::from(e).into()),
+        };
+        match (key, code.key_of(class)) {
+            (Some(key), Some(class)) => code.implements(store, class, key),
+            _ => false,
         }
-    };
-    let implements = match (key, code.key_of(class)) {
-        (Some(key), Some(class)) => code.implements(store, class, key),
-        _ => false,
     };
     if implements {
         return Ok(true);

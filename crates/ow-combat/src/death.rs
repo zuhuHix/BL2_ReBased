@@ -309,6 +309,50 @@ fn raise(vm: &mut Vm, event: BehaviorEvent) -> Result<(), VmError> {
     }
 }
 
+thread_local! {
+    static ACTIVE_EVALUATORS: std::cell::RefCell<Vec<ObjRef>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+const MAX_EXPRESSION_EVAL_DEPTH: usize = 64;
+
+/// RAII cycle and depth guard for all-native expression evaluation (`ExpressionTree.Evaluate` and
+/// `CompoundExpressionEvaluator.Evaluate`): prevents infinite recursion / stack overflow if `Expression1` mutates
+/// `Expression2` (or `RootChild`) to point back to an active enclosing evaluator.
+struct ActiveEvalGuard {
+    target: ObjRef,
+}
+
+impl ActiveEvalGuard {
+    fn enter(target: ObjRef, what: &str) -> Result<Self, VmError> {
+        ACTIVE_EVALUATORS.with(|stack| {
+            let mut stack = stack.borrow_mut();
+            if stack.contains(&target) {
+                return Err(crate::hit::access::error(format!(
+                    "{what}: expression cycle detected (evaluator re-entered while active)"
+                )));
+            }
+            if stack.len() >= MAX_EXPRESSION_EVAL_DEPTH {
+                return Err(crate::hit::access::error(format!(
+                    "{what}: expression nesting exceeded {MAX_EXPRESSION_EVAL_DEPTH}"
+                )));
+            }
+            stack.push(target);
+            Ok(Self { target })
+        })
+    }
+}
+
+impl Drop for ActiveEvalGuard {
+    fn drop(&mut self) {
+        ACTIVE_EVALUATORS.with(|stack| {
+            let mut stack = stack.borrow_mut();
+            if let Some(pos) = stack.iter().rposition(|&o| o == self.target) {
+                stack.remove(pos);
+            }
+        });
+    }
+}
+
 /// An expression object's `Evaluate(context)` (false for a class without it). When `GetParticleEffect`'s
 /// `RequireResidentEvaluators` guard is active, enforces residency and loaded `Evaluate` class code without loading
 /// (so a compound's first child mutating `Expression2` to a cold evaluator cannot trigger a lazy load).
@@ -476,6 +520,7 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), VmError> {
     // expression's state, inverted when bIsInState is false.
     bind_fn(vm, "Engine.ExpressionTree.Evaluate", |c| {
         let me = this(c, "ExpressionTree.Evaluate")?;
+        let _guard = ActiveEvalGuard::enter(me, "ExpressionTree.Evaluate")?;
         let context = c.arg(0)?.clone();
         if ow_inventory::equip::particle_effect::RequireResidentEvaluators::is_active(c.vm) {
             ow_world::world::component_setters::check_not_skipped(
@@ -496,6 +541,7 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), VmError> {
         "GearboxFramework.CompoundExpressionEvaluator.Evaluate",
         |c| {
             let me = this(c, "CompoundExpressionEvaluator.Evaluate")?;
+            let _guard = ActiveEvalGuard::enter(me, "CompoundExpressionEvaluator.Evaluate")?;
             let context = c.arg(0)?.clone();
             let operators = ow_behavior::provider::enum_names(
                 c.vm,

@@ -191,3 +191,44 @@ fn the_interface_and_item_paths_are_the_ones_read_from_the_packages() {
     assert_eq!(BODY_PAWN_INTERFACE, "WillowGame.IBodyPawn");
     assert_eq!(EQUIP_ABLE_ITEM, "WillowGame.WillowEquipAbleItem");
 }
+
+/// Regression: inside a `load_free` scope, `EquippedInventory`'s `IBodyPawn` check must NOT call
+/// `CodeIndex::implements_declared` (which lazily resolves uncached interface-table entries); an unresolved entry
+/// refuses `NotRead` and stays unresolved afterwards.
+#[test]
+fn load_free_equipped_refuses_uncached_interface_entry_without_resolving() {
+    let (mut s, dir) = scene_with_store(ParityMode::Off, true, "load-free-uncached");
+    let _iface_obj = package_object(&mut s, "IBodyPawn");
+    let pawn = package_object(&mut s, "TestBodyPawn");
+    let r = equipped(&mut s, 0);
+    let pawn_cls = s.w.space.heap.get(pawn).unwrap().class;
+    let iface_cls = s.w.space.classes.by_path(BODY_PAWN_INTERFACE).unwrap();
+    let (pawn_k, iface_k) = {
+        let code = s.w.defs.as_ref().unwrap().code();
+        (code.key_of(pawn_cls).unwrap(), code.key_of(iface_cls).unwrap())
+    };
+    assert!(
+        s.w.defs
+            .as_ref()
+            .unwrap()
+            .code()
+            .implements_resolved_chain(pawn_k, iface_k)
+            .is_err(),
+        "TestBodyPawn interface table must start unresolved"
+    );
+
+    let loads_before = s.w.defs.as_ref().unwrap().load_transitions();
+    let res = crate::eval::load_free("test", || walk(&s.sys, &[Some(r)], Some(pawn), &mut s.w));
+    assert_eq!(missing(res), Missing::NotRead);
+    assert_eq!(s.w.defs.as_ref().unwrap().load_transitions(), loads_before);
+    assert!(
+        s.w.defs
+            .as_ref()
+            .unwrap()
+            .code()
+            .implements_resolved_chain(pawn_k, iface_k)
+            .is_err(),
+        "load_free refusal must leave uncached interface-table entry unresolved"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

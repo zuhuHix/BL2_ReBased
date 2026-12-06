@@ -81,33 +81,56 @@ fn declares_body_pawn(cx: &mut EvalCx<'_>, source: ObjRef) -> Result<bool, AttrE
     let Some(defs) = parts.defs else {
         return Err(unknown("this world has no definition store".into()));
     };
+    if let Some(unit) = crate::eval::load_free_unit() {
+        let code = defs.code();
+        let Some(key) = code.key_of(class) else {
+            return Err(unknown(format!("the class {class_path} has no package export behind it")));
+        };
+        let Some(iface) = space.classes.by_path(BODY_PAWN_INTERFACE).and_then(|c| code.key_of(c)) else {
+            return Err(NotYet::not_read(
+                format!("{unit}: interface class {BODY_PAWN_INTERFACE} is not loaded (a load is a write)"),
+                RECORD,
+            )
+            .into());
+        };
+        return match code.implements_resolved_chain(key, iface) {
+            Ok(true) => Ok(true),
+            Ok(false) => {
+                if let Some(at) = code.interface_target_missing(key) {
+                    return Err(unknown(format!(
+                        "the interface table of {} has a missing target entry",
+                        code.class(at).path
+                    )));
+                }
+                match native_stand_in(space, class) {
+                    Some(path) => Err(unknown(format!("the ancestry runs through the engine-native stand-in {path}"))),
+                    None => Ok(false),
+                }
+            }
+            Err(at) => Err(NotYet::not_read(
+                format!(
+                    "{unit}: the interface table of {} has an unresolved entry (resolving it is a load), asked for {BODY_PAWN_INTERFACE}",
+                    code.class(at).path
+                ),
+                RECORD_INVENTORY_CONTEXT,
+            )
+            .into()),
+        };
+    }
     let (code, store) = defs.code_mut();
     let Some(key) = code.key_of(class) else {
         return Err(unknown(format!("the class {class_path} has no package export behind it")));
     };
-    let iface = if let Some(unit) = crate::eval::load_free_unit() {
-        match space.classes.by_path(BODY_PAWN_INTERFACE).and_then(|c| code.key_of(c)) {
-            Some(iface) => iface,
-            None => {
-                return Err(NotYet::not_read(
-                    format!("{unit}: interface class {BODY_PAWN_INTERFACE} is not loaded (a load is a write)"),
-                    RECORD,
-                )
-                .into());
-            }
+    let iface = match code.find_class(store, BODY_PAWN_INTERFACE) {
+        Ok(iface) => iface,
+        Err(ReflectError::ClassNotFound(_)) => return Ok(false),
+        Err(ReflectError::Store(StoreError::PackageNotFound(_))) if store.indexed_package_count() == 0 => {
+            return Ok(false);
         }
-    } else {
-        match code.find_class(store, BODY_PAWN_INTERFACE) {
-            Ok(iface) => iface,
-            Err(ReflectError::ClassNotFound(_)) => return Ok(false),
-            Err(ReflectError::Store(StoreError::PackageNotFound(_))) if store.indexed_package_count() == 0 => {
-                return Ok(false);
-            }
-            Err(ReflectError::Store(StoreError::PackageNotFound(name))) => {
-                return Err(unknown(format!("the package {name} is not in the store")));
-            }
-            Err(e) => return Err(DefError::from(e).into()),
+        Err(ReflectError::Store(StoreError::PackageNotFound(name))) => {
+            return Err(unknown(format!("the package {name} is not in the store")));
         }
+        Err(e) => return Err(DefError::from(e).into()),
     };
     match code.implements_declared(store, key, iface).map_err(DefError::from)? {
         Some(true) => Ok(true),
