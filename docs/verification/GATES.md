@@ -164,6 +164,22 @@ future Off implementations of all 19 remaining unread/partial/unported Link 14 n
 awaiting implementation) and approved Hub rulings L14-R1..L14-R3 (Option A) (including `Actor.SetLocation` in
 `ResurrectAtLocation`). No code changed, so no measured number moved. UNVERIFIED in game. Decision `2026-12-05-11`.
 
+**ANALYST-SET-PHYSICS-GAPS (2026-12-05, pc-hummer, docs only, on docs/native-set-physics-gaps from main ef0b55b3):**
+AI-assisted (Antigravity). NATIVE_SET_PHYSICS_GAPS.md (decision `2026-12-05-27`) documents clean-room behavioral
+contracts for the recorded unread native gaps in `crates/ow-world/src/world/set_physics.rs` across all 410
+`Engine.Actor` subclasses (339 native + 71 script-only; runtime refusals remain on `main` awaiting implementation):
+(1) all 7 `SetPhysics` overrides (`Actor`, `Pawn`, `SVehicle` mode filter with `bAllowPhysFlying`, `WillowPawn`,
+`WillowAIPawn`, `DeployableTurretActor` forcing `PHYS_Custom (14)`, and `ApexDestructibleActor` / `WillowAICranePawn`
+no-ops); (2) `WillowAIPawn` `NAV_MESH` (`MyWillowMind.WillowNav`, `FixMode == PathFix_Failed`,
+`CachedPathParams.SearchExtent`, `ActiveSpecialNavMeshMove == GBXNAVSPECIALMOVE_ForceMoveToDestination`, `Anchor`
+validity) and `RIGID_EVENT` (`WillowAIPawn.Stagger(None)`); (3) all 4 `SetBase` overrides across all 410 `Actor` classes
+(`Actor` + 5 forwarding overrides, `Pawn` writing `Floor`, `WillowAIPawn` restoring non-zero `Floor` when
+`AIClass.bIsCrawler`), resolving `BASE_CLEAR` and `BASE_SETTER`; (4) all 4 `FindBase` / 2 `FindFloor` overrides
+(`NavigationPoint`/`TargetPoint`/`DynamicPylon` no-op when `WorldInfo.bBegunPlay`, `DeployableTurretActor`,
+`WillowVehicle` fallback) and `BASE_EXTENT` (cylinder-extent fallback to `Engine.Actor.GetBoundingCylinder`); (5)
+`Engine.CylinderComponent` swept-box line test equations and remaining geometry/residency boundaries. Zero Hub rulings
+needed. No code changed, so no measured number moved. UNVERIFIED in game. Decision `2026-12-05-27`.
+
 **ANALYST-ADD-HIT-LOCATION (2026-12-05, pc-hummer, docs only, on docs/native-add-hit-location from main ef0b55b3):**
 AI-assisted (Antigravity). NATIVE_ADD_HIT_LOCATION.md supplies clean-room evidence for follow-up Off implementations on
 the final tails of Links 3/5 and Link 14: (1) `WillowAIPawn.AddHitLocation(vector)` resolves the root
