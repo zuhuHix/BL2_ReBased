@@ -505,8 +505,14 @@ fn the_mind_s_interface_tables_are_resolved_at_set_up() {
     let mind_class = c.vm.find_class(MIND_CLASS).unwrap();
     let iface = c.vm.find_class("WillowGame.IBalancedActor").unwrap();
     let mind = c.vm.space.alloc(mind_class, "Mind_0", None, Origin::Runtime).unwrap();
-    // Cold: the read-only answer refuses (resolving is a load).
-    assert!(not_read(c.vm.plain_interface_read_only(mind, iface)).contains("not resolved at set-up"));
+    // Cold: the read-only answer refuses NotPorted (VM setup/residency; resolving is a load).
+    match c.vm.plain_interface_read_only(mind, iface).unwrap_err() {
+        VmError::NotYet(n) => {
+            assert_eq!(n.missing, Missing::NotPorted, "{n}");
+            assert!(n.what.contains("not resolved at set-up"), "{n}");
+        }
+        other => panic!("expected NotYet(NotPorted), got {other:?}"),
+    }
     let n = resolve_mind_tables(&mut c.vm).unwrap();
     assert_eq!(n, 1);
     assert!(c.vm.log.iter().any(|l| l.starts_with(MIND_TABLES_INPUT)), "logged");

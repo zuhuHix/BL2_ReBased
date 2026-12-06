@@ -6,19 +6,19 @@
 //! the executable, `local/analysis/`, Ghidra, or REA output.
 //!
 //! **Every rule here is UNVERIFIED in the running game.** `ParityMode::Reference` binds nothing and stays
-//! unchanged. Every native runs a strict write-free, load-free preflight before any mutation: unloaded/failed/short
-//! objects refuse with typed `NotYet { NotRead }`; mistyped receivers, wrong argument or property kinds,
-//! `array_dim != 1` scalar fields, out-of-range ring-buffer indices, and non-finite floats refuse with
-//! `VmError::Script`; every heap/out write is dry-run via `Heap::check_write_in` / `NativeCall::check_out`
-//! before any write commits.
+//! unchanged. Every native runs a strict write-free, load-free preflight before any mutation: unloaded/failed/slotless
+//! objects refuse with typed `NotYet { NotPorted }` (preserving `HeapError::SlotMissing` on truncated runtime objects);
+//! mistyped receivers, wrong argument or property kinds, `array_dim != 1` scalar fields, out-of-range ring-buffer
+//! indices, declared-only structs, and non-finite floats refuse with `VmError::Script`; every heap/out write is dry-run
+//! via `Heap::check_write_in` / `NativeCall::check_out` before any write commits.
 //!
 //! **Natives bound by [`register`] (Off only; keep-existing; zero duplicate keys):**
 //! - **Hub ruling R1 (pure telemetry no-op):**
 //!   - `WillowLeviathanService.RecordItemSpawnedEventForAllPlayers`
 //!   - `WillowLeviathanService.RecordItemSpawnedEventForPlayer`
 //! - **Gameplay-state / data natives (strict):**
-//!   - `WillowInventory.GetUniqueID` (`DefinitionData.UniqueId` on `WillowWeapon` / `WillowItem`; `0` on base
-//!     `WillowInventory`)
+//!   - `WillowInventory.GetUniqueID` (`DefinitionData.UniqueId` on `WillowWeapon` / `WillowItem` families; `0` on base
+//!     `Engine.WillowInventory` and `Engine.Weapon`)
 //!   - `RecentDropList.Add` / `Contains` (200-entry circular ring buffer `RecentDrops[200]` + `NextIndex`)
 //!   - `SkeletalMeshComponent.GetSocketWorldLocationAndRotation` (fast-path `false` + zero outputs on missing
 //!     `SkeletalMesh`, `None` socket name, or unknown socket/bone; typed `LayerAbsent` on matching socket + bone
@@ -28,8 +28,8 @@
 //!   - `CylinderComponent.SetCylinderSize(NewRadius, NewHeight)` (writes `CollisionRadius`, `CollisionHeight`, and
 //!     `bNeedsReattach = true` after deferred-reattach preflight)
 //!   - `Actor.DetachComponent`, `ActorComponent.DetachFromAny`, `SkeletalMeshComponent.DetachComponent`
-//!   - `WillowWeapon.NotifyWeaponBoneControl` (exact no-op on empty `WeaponPartBoneControllers`, typed `NotRead` on
-//!     non-empty)
+//!   - `WillowWeapon.NotifyWeaponBoneControl` (complete 3-class `IWeaponBoneController` census across actions `0..=3`,
+//!     `SourcePartType` filter and `ControlName` matcher; write-free preflight)
 //!   - `WillowPickup.DestroyPickupParticles`
 //! - **Hub rulings R2 & R3 (explicit opt-in headless Off stand-ins; refused in `Reference`; typed `LayerAbsent`
 //!   when off; logged as `UNVERIFIED` harness inputs when on):**
@@ -43,9 +43,9 @@ use std::rc::Rc;
 
 use ow_core::{NotYet, ParityMode};
 use ow_inventory::pickup_take::AtRestBodyPose;
-use ow_object::ids::{ClassId, NameId, ObjRef, PropAddr, PropId};
+use ow_object::ids::{ClassId, NameId, ObjRef, PropAddr, PropId, StructId};
 use ow_object::layout::PropKind;
-use ow_object::value::Value;
+use ow_object::value::{StructValue, Value};
 use ow_vm::api::{NativeCall, Vm};
 use ow_vm::error::VmError;
 use ow_world::actors::{SpawnRequest, spawn as world_spawn};
@@ -56,6 +56,8 @@ use crate::hit::bind_fn;
 
 /// Where these rules are recorded.
 pub const RECORD: &str = "docs/verification/NATIVE_L5_LOOT_TOSS_AND_PICKUP_SPAWN.md";
+/// The gaps record closing the remaining stops in this module.
+pub const RECORD_GAPS: &str = "docs/verification/NATIVE_VM_INTERFACE_INSTANCING_AND_PICKUP_SPAWN_GAPS.md";
 
 /// Ring buffer capacity of `WillowGame.RecentDropList.RecentDrops`.
 pub const RECENT_DROPS_LEN: i32 = 200;
@@ -147,10 +149,14 @@ const ACTOR_COMPONENT_CLASS: &str = "Engine.ActorComponent";
 const CYLINDER_COMPONENT_CLASS: &str = "Engine.CylinderComponent";
 const SKELETAL_MESH_COMPONENT_CLASS: &str = "Engine.SkeletalMeshComponent";
 const WILLOW_INVENTORY_CLASS: &str = "Engine.WillowInventory";
+const ENGINE_WEAPON_CLASS: &str = "Engine.Weapon";
 const WILLOW_WEAPON_CLASS: &str = "WillowGame.WillowWeapon";
 const WILLOW_ITEM_CLASS: &str = "WillowGame.WillowItem";
 const RECENT_DROP_LIST_CLASS: &str = "WillowGame.RecentDropList";
 const WILLOW_PICKUP_CLASS: &str = "WillowGame.WillowPickup";
+const LERP_SINGLE_BONE_CLASS: &str = "WillowGame.WillowSkelControlLerpSingleBone";
+const ROTATE_FLAP_CLASS: &str = "WillowGame.WillowSkelControl_RotateFlapFromFiring";
+const ROTATE_WEAPON_BONE_CLASS: &str = "WillowGame.WillowSkelControl_RotateWeaponBoneFromFiring";
 
 // ---------------------------------------------------------------------------------------------------------------
 // Explicit Off-only opt-in services (Hub rulings R2 and R3 of decision 2026-12-04-32)
@@ -250,39 +256,82 @@ fn path_of(vm: &Vm, o: ObjRef) -> String {
 
 fn resident(vm: &Vm, o: ObjRef, what: &str) -> Result<(), VmError> {
     let x = vm.space.heap.get(o)?;
-    let short = vm
-        .space
-        .classes
-        .get_layout(x.class)
-        .is_some_and(|l| x.slots.len() < l.slot_count() as usize);
-    if vm.defs.is_unloaded(&vm.space, o) || vm.defs.is_failed(&vm.space, o) || short {
+    let slotless_stand_in = x.slots.is_empty()
+        && vm
+            .space
+            .classes
+            .get_layout(x.class)
+            .is_some_and(|l| l.slot_count() > 0);
+    if vm.defs.is_unloaded(&vm.space, o) || vm.defs.is_failed(&vm.space, o) || slotless_stand_in {
         let name = vm.defs.handle_path(o).unwrap_or_else(|| path_of(vm, o));
-        return Err(NotYet::not_read(
+        return Err(NotYet::not_ported(
             format!("{what}: {name} is not resident (a load is a write)"),
-            RECORD,
+            RECORD_GAPS,
         )
         .into());
     }
     Ok(())
 }
 
+fn check_kind_structs_defined(vm: &Vm, kind: &PropKind, stack: &mut Vec<StructId>, what: &str) -> Result<(), VmError> {
+    match kind {
+        PropKind::Struct(ty) => check_struct_defined(vm, *ty, stack, what),
+        PropKind::Array(inner) => check_kind_structs_defined(vm, inner, stack, what),
+        _ => Ok(()),
+    }
+}
+
+fn check_struct_defined(vm: &Vm, ty: StructId, stack: &mut Vec<StructId>, what: &str) -> Result<(), VmError> {
+    if stack.contains(&ty) {
+        return Err(bad(what, "cyclic struct layout"));
+    }
+    let Some(layout) = vm.space.classes.struct_layout(ty) else {
+        return Err(bad(what, "struct layout is declared but not defined"));
+    };
+    stack.push(ty);
+    for (_, decl) in layout.fields() {
+        check_kind_structs_defined(vm, &decl.kind, stack, what)?;
+    }
+    stack.pop();
+    Ok(())
+}
+
+fn zero_struct_checked(vm: &Vm, ty: StructId, what: &str) -> Result<Value, VmError> {
+    let mut stack = Vec::new();
+    check_struct_defined(vm, ty, &mut stack, what)?;
+    Ok(vm.space.classes.zero_value(&PropKind::Struct(ty)))
+}
+
 fn is_a(vm: &Vm, o: ObjRef, wanted: &str) -> Result<bool, VmError> {
     let mut cursor = Some(vm.space.heap.get(o)?.class);
-    let mut steps = 0usize;
-    while let Some(c) = cursor {
-        if steps >= 256 {
-            break;
-        }
-        steps += 1;
-        let Some(layout) = vm.space.classes.get_layout(c) else {
-            break;
+    for _ in 0..256 {
+        let Some(c) = cursor else {
+            return Ok(false);
+        };
+        let Some(layout) = vm.space.classes.get_layout(c).filter(|l| l.is_defined()) else {
+            return Err(NotYet::not_ported(
+                format!("{} has undefined class layout (a load is a write)", path_of(vm, o)),
+                RECORD_GAPS,
+            )
+            .into());
         };
         if layout.path().as_str().eq_ignore_ascii_case(wanted) {
             return Ok(true);
         }
         cursor = layout.super_class();
     }
-    Ok(false)
+    Err(NotYet::not_ported(
+        format!("{} class chain exceeded 256 links", path_of(vm, o)),
+        RECORD_GAPS,
+    )
+    .into())
+}
+
+fn check_not_skipped(vm: &Vm, o: ObjRef, prop: PropId, name: &str, what: &str) -> Result<(), VmError> {
+    if vm.defs.is_skipped_or_inherited(&vm.space, o, prop) {
+        return Err(NotYet::not_read(format!("{what}: {name} was skipped during decode"), RECORD_GAPS).into());
+    }
+    Ok(())
 }
 
 fn is_none_name(vm: &Vm, id: NameId) -> bool {
@@ -306,6 +355,7 @@ fn scalar_prop(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<(PropId, Pr
     if dim != 1 {
         return Err(bad(what, format!("{name} must be scalar (array_dim == 1), found {dim}")));
     }
+    check_not_skipped(vm, o, prop, name, what)?;
     Ok((prop, kind))
 }
 
@@ -500,18 +550,25 @@ fn record_item_spawned_player_native(c: &mut NativeCall<'_>) -> Result<Value, Vm
 // 2. WillowInventory.GetUniqueID (§4.2)
 // ---------------------------------------------------------------------------------------------------------------
 
-/// `WillowInventory.GetUniqueID()` (UNVERIFIED in game): returns `DefinitionData.UniqueId` on `WillowWeapon`
-/// and `WillowItem`, `0` on base `WillowInventory`, `NotRead` on unknown `WillowInventory` subclasses, and
-/// `VmError::Script` on mistyped receivers or missing/mistyped fields. Load-free, write-free.
+/// `WillowInventory.GetUniqueID()` (UNVERIFIED in game; gaps section 3.2): returns `DefinitionData.UniqueId` on
+/// `WillowWeapon` (4 classes) and `WillowItem` (9 classes), `0` on base `Engine.WillowInventory` and `Engine.Weapon`,
+/// `NotPorted` on synthetic subclasses outside the 15-class census, and `VmError::Script` on mistyped receivers or
+/// missing/mistyped fields. Load-free, write-free.
 pub fn get_unique_id(vm: &Vm, inv: ObjRef) -> Result<i32, VmError> {
     const WHAT: &str = "WillowInventory.GetUniqueID";
-    resident(vm, inv, WHAT)?;
     if is_a(vm, inv, WILLOW_WEAPON_CLASS)? || is_a(vm, inv, WILLOW_ITEM_CLASS)? {
+        resident(vm, inv, WHAT)?;
         let (p_def, kind) = scalar_prop(vm, inv, "DefinitionData", WHAT)?;
-        if !matches!(kind, PropKind::Struct(_)) {
+        let PropKind::Struct(expected_ty) = kind else {
             return Err(bad(WHAT, format!("DefinitionData is declared as {kind:?}, not a struct")));
-        }
+        };
         let data = vm.space.read(inv, PropAddr::scalar(p_def))?;
+        let s = data
+            .as_struct()
+            .ok_or_else(|| bad(WHAT, format!("DefinitionData holds {}, not a struct", data.kind_name())))?;
+        if s.ty != expected_ty {
+            return Err(bad(WHAT, "DefinitionData struct type mismatch"));
+        }
         let (uid_val, uid_kind) = struct_field(vm, data, "UniqueId", WHAT)?;
         if !matches!(uid_kind, PropKind::Int) {
             return Err(bad(WHAT, format!("DefinitionData.UniqueId is declared as {uid_kind:?}, not an int")));
@@ -525,10 +582,11 @@ pub fn get_unique_id(vm: &Vm, inv: ObjRef) -> Result<i32, VmError> {
         };
     }
     if is_a(vm, inv, WILLOW_INVENTORY_CLASS)? {
-        if path_of(vm, inv).eq_ignore_ascii_case(WILLOW_INVENTORY_CLASS) {
+        let exact = path_of(vm, inv);
+        if exact.eq_ignore_ascii_case(WILLOW_INVENTORY_CLASS) || exact.eq_ignore_ascii_case(ENGINE_WEAPON_CLASS) {
             return Ok(0);
         }
-        return Err(NotYet::not_read(UNKNOWN_INVENTORY_SUBCLASS, RECORD).into());
+        return Err(NotYet::not_ported(UNKNOWN_INVENTORY_SUBCLASS, RECORD_GAPS).into());
     }
     Err(bad(WHAT, "receiver is not an Engine.WillowInventory"))
 }
@@ -671,7 +729,7 @@ fn get_socket_world_loc_rot_native(c: &mut NativeCall<'_>) -> Result<Value, VmEr
         .as_struct()
         .ok_or_else(|| bad(WHAT, "argument 1 (OutLocation) must be a Vector struct"))?
         .ty;
-    let zero_loc = c.vm.space.classes.zero_value(&PropKind::Struct(loc_ty));
+    let zero_loc = zero_struct_checked(c.vm, loc_ty, WHAT)?;
     c.check_out(1, &zero_loc)?;
 
     let zero_rot = if c.has(2) {
@@ -680,7 +738,7 @@ fn get_socket_world_loc_rot_native(c: &mut NativeCall<'_>) -> Result<Value, VmEr
             .as_struct()
             .ok_or_else(|| bad(WHAT, "argument 2 (OutRotation) must be a Rotator struct"))?
             .ty;
-        let zr = c.vm.space.classes.zero_value(&PropKind::Struct(rot_ty));
+        let zr = zero_struct_checked(c.vm, rot_ty, WHAT)?;
         c.check_out(2, &zr)?;
         Some(zr)
     } else {
@@ -914,15 +972,15 @@ fn preflight_actor_detach(
     let (_, attached) = read_bool(vm, ex, "bAttached", what)?;
     let (p_owner, _) = read_object(vm, ex, "Owner", what)?;
     let (p_scene, scene_kind) = scalar_prop(vm, ex, "Scene", what)?;
-    if !matches!(scene_kind, PropKind::Struct(_)) {
+    let PropKind::Struct(scene_ty) = scene_kind else {
         return Err(bad(what, format!("Scene is declared as {scene_kind:?}, not a struct")));
-    }
+    };
     let scene_val = vm.space.read(ex, PropAddr::scalar(p_scene))?;
     if attached || !is_zero(scene_val, what)? {
         return Err(NotYet::layer_absent(ACTOR_DETACH_ATTACHED, SCENE_DETACH_LAYER, RECORD).into());
     }
     let filtered = Value::Array(Rc::new(kept));
-    let zero_scene = vm.space.classes.zero_value(&scene_kind);
+    let zero_scene = zero_struct_checked(vm, scene_ty, what)?;
     check_write_at(vm, actor, PropAddr::scalar(p_components), &filtered, what)?;
     check_write_at(vm, ex, PropAddr::scalar(p_owner), &Value::Object(None), what)?;
     check_write_at(vm, ex, PropAddr::scalar(p_scene), &zero_scene, what)?;
@@ -1020,9 +1078,9 @@ pub fn skel_detach_component(vm: &mut Vm, skel: ObjRef, comp: Option<ObjRef>) ->
     let (_, attached) = read_bool(vm, comp, "bAttached", WHAT)?;
     let (p_owner, _) = read_object(vm, comp, "Owner", WHAT)?;
     let (p_scene, scene_kind) = scalar_prop(vm, comp, "Scene", WHAT)?;
-    if !matches!(scene_kind, PropKind::Struct(_)) {
+    let PropKind::Struct(scene_ty) = scene_kind else {
         return Err(bad(WHAT, format!("Scene is declared as {scene_kind:?}, not a struct")));
-    }
+    };
     let scene_val = vm.space.read(comp, PropAddr::scalar(p_scene))?;
     let p_parent_anim = if is_a(vm, comp, SKELETAL_MESH_COMPONENT_CLASS)? {
         Some(read_object(vm, comp, "ParentAnimComponent", WHAT)?.0)
@@ -1038,7 +1096,7 @@ pub fn skel_detach_component(vm: &mut Vm, skel: ObjRef, comp: Option<ObjRef>) ->
     updated.extend_from_slice(&elems[..idx]);
     updated.extend_from_slice(&elems[idx + 1..]);
     let updated_val = Value::Array(Rc::new(updated));
-    let zero_scene = vm.space.classes.zero_value(&scene_kind);
+    let zero_scene = zero_struct_checked(vm, scene_ty, WHAT)?;
 
     check_write_at(vm, skel, PropAddr::scalar(p_attachments), &updated_val, WHAT)?;
     check_write_at(vm, comp, PropAddr::scalar(p_owner), &Value::Object(None), WHAT)?;
@@ -1069,40 +1127,329 @@ fn skel_detach_component_native(c: &mut NativeCall<'_>) -> Result<Value, VmError
 // 6. WillowWeapon.NotifyWeaponBoneControl, PreRemoveNotify, SetViewDistanceScaleWeaponZoomFactor (§4.6, §4.7, R2)
 // ---------------------------------------------------------------------------------------------------------------
 
-/// `WillowWeapon.NotifyWeaponBoneControl(BoneControlName, Action, optional Filter)` (UNVERIFIED in game):
-/// exact no-op when `WeaponPartBoneControllers` is empty; typed `NotRead` when non-empty. Load-free, write-free.
-pub fn notify_weapon_bone_control(vm: &Vm, weapon: ObjRef) -> Result<(), VmError> {
+fn read_float_or_attr(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<(PropId, f32), VmError> {
+    let (prop, kind) = scalar_prop(vm, o, name, what)?;
+    if !matches!(kind, PropKind::Float | PropKind::FloatAttribute) {
+        return Err(bad(what, format!("{name} is declared as {kind:?}, not a float")));
+    }
+    match vm.space.read(o, PropAddr::scalar(prop))? {
+        Value::Float(f) => Ok((prop, *f)),
+        other => Err(bad(what, format!("{name} holds {}, not a float", other.kind_name()))),
+    }
+}
+
+fn read_name(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<(PropId, NameId), VmError> {
+    let (prop, kind) = scalar_prop(vm, o, name, what)?;
+    if !matches!(kind, PropKind::Name) {
+        return Err(bad(what, format!("{name} is declared as {kind:?}, not a name")));
+    }
+    match vm.space.read(o, PropAddr::scalar(prop))? {
+        Value::Name(n) => Ok((prop, *n)),
+        other => Err(bad(what, format!("{name} holds {}, not a name", other.kind_name()))),
+    }
+}
+
+fn read_rotator_components(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<(PropId, StructId, [i32; 3]), VmError> {
+    let (prop, kind) = scalar_prop(vm, o, name, what)?;
+    let PropKind::Struct(expected_ty) = kind else {
+        return Err(bad(what, format!("{name} is declared as {kind:?}, not a struct")));
+    };
+    let val = vm.space.read(o, PropAddr::scalar(prop))?;
+    let s = val
+        .as_struct()
+        .ok_or_else(|| bad(what, format!("{name} holds {}, not a struct", val.kind_name())))?;
+    if s.ty != expected_ty {
+        return Err(bad(what, format!("{name} struct type mismatch")));
+    }
+    let mut comps = [0i32; 3];
+    for (slot, axis) in comps.iter_mut().zip(["Pitch", "Yaw", "Roll"]) {
+        let (fv, fk) = struct_field(vm, val, axis, what)?;
+        if !matches!(fk, PropKind::Int) {
+            return Err(bad(what, format!("{name}.{axis} is declared as {fk:?}, not an int")));
+        }
+        *slot = match *fv {
+            Value::Int(i) => i,
+            ref other => return Err(bad(what, format!("{name}.{axis} holds {}, not an int", other.kind_name()))),
+        };
+    }
+    Ok((prop, expected_ty, comps))
+}
+
+fn build_rotator_value(vm: &Vm, base: &Value, expected_ty: StructId, comps: [i32; 3], what: &str) -> Result<Value, VmError> {
+    let s = base
+        .as_struct()
+        .ok_or_else(|| bad(what, format!("expected rotator struct, found {}", base.kind_name())))?;
+    if s.ty != expected_ty {
+        return Err(bad(what, "rotator struct type mismatch"));
+    }
+    let layout = vm
+        .space
+        .classes
+        .struct_layout(expected_ty)
+        .ok_or_else(|| bad(what, "rotator struct layout is undefined"))?;
+    let mut updated = StructValue::clone(s);
+    for (val, axis) in comps.into_iter().zip(["Pitch", "Yaw", "Roll"]) {
+        let id = vm
+            .space
+            .names
+            .find(axis)
+            .ok_or_else(|| bad(what, format!("rotator declares no {axis}")))?;
+        let (idx, decl) = layout
+            .field(id)
+            .ok_or_else(|| bad(what, format!("rotator declares no {axis}")))?;
+        if decl.array_dim != 1 || !matches!(decl.kind, PropKind::Int) {
+            return Err(bad(what, format!("rotator.{axis} must be a scalar int")));
+        }
+        let i = usize::try_from(idx).map_err(|_| bad(what, format!("bad field index for {axis}")))?;
+        let slot = updated
+            .fields
+            .get_mut(i)
+            .ok_or_else(|| bad(what, format!("rotator missing slot for {axis}")))?;
+        *slot = Value::Int(val);
+    }
+    Ok(Value::Struct(Rc::new(updated)))
+}
+
+fn rot_delta_i16(extent_comp: i32, inc: f32, what: &str) -> Result<i32, VmError> {
+    let prod = (extent_comp as f32) * inc;
+    if !prod.is_finite() {
+        return Err(bad(what, format!("RotationExtent * IncrementSize is non-finite ({prod})")));
+    }
+    let as_i32 = prod as i32;
+    Ok(i32::from(as_i32 as i16))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BoneControllerKind {
+    LerpSingleBone,
+    RotateFromFiring,
+}
+
+fn classify_bone_controller(vm: &Vm, ctrl: ObjRef) -> Result<Option<BoneControllerKind>, VmError> {
+    if is_a(vm, ctrl, LERP_SINGLE_BONE_CLASS)? {
+        return Ok(Some(BoneControllerKind::LerpSingleBone));
+    }
+    if is_a(vm, ctrl, ROTATE_FLAP_CLASS)? || is_a(vm, ctrl, ROTATE_WEAPON_BONE_CLASS)? {
+        return Ok(Some(BoneControllerKind::RotateFromFiring));
+    }
+    Ok(None)
+}
+
+/// `WillowWeapon.NotifyWeaponBoneControl(BoneControlName, Action, optional Filter = 255)` (UNVERIFIED in game; gaps
+/// section 3.3): complete 3-class `IWeaponBoneController` dispatch across actions `0..=3`, with `SourcePartType`
+/// filter and `SkelControlBase.ControlName` matching. Load-free, write-free preflight before committing any write.
+pub fn notify_weapon_bone_control(
+    vm: &mut Vm,
+    weapon: ObjRef,
+    bone_control_name: NameId,
+    action: u8,
+    filter: u8,
+) -> Result<(), VmError> {
     const WHAT: &str = "WillowWeapon.NotifyWeaponBoneControl";
-    resident(vm, weapon, WHAT)?;
     if !is_a(vm, weapon, WILLOW_WEAPON_CLASS)? {
         return Err(bad(WHAT, "receiver is not a WillowGame.WillowWeapon"));
     }
+    resident(vm, weapon, WHAT)?;
     let (p_ctrls, kind) = scalar_prop(vm, weapon, "WeaponPartBoneControllers", WHAT)?;
-    if !matches!(kind, PropKind::Array(_)) {
+    let PropKind::Array(elem_kind) = kind else {
         return Err(bad(
             WHAT,
             format!("WeaponPartBoneControllers is declared as {kind:?}, not an array"),
         ));
-    }
+    };
+    let PropKind::Struct(entry_ty) = *elem_kind else {
+        return Err(bad(
+            WHAT,
+            format!("WeaponPartBoneControllers element is {elem_kind:?}, not a struct"),
+        ));
+    };
     let val = vm.space.read(weapon, PropAddr::scalar(p_ctrls))?;
     let elems = val
         .elements()
         .ok_or_else(|| bad(WHAT, format!("WeaponPartBoneControllers holds {}, not an array", val.kind_name())))?;
-    if elems.is_empty() {
-        return Ok(());
+
+    let check_name = !is_none_name(vm, bone_control_name);
+    let wanted_name_text = vm.space.names.text(bone_control_name);
+    let mut cached_fire_interval: Option<f32> = None;
+    let mut writes: Vec<(ObjRef, PropAddr, Value)> = Vec::new();
+
+    for entry in elems {
+        let s = entry
+            .as_struct()
+            .ok_or_else(|| bad(WHAT, format!("WeaponPartBoneControllers entry holds {}, not a struct", entry.kind_name())))?;
+        if s.ty != entry_ty {
+            return Err(bad(WHAT, "WeaponPartBoneControllers entry struct type mismatch"));
+        }
+        let (bc_val, bc_kind) = struct_field(vm, entry, "BoneController", WHAT)?;
+        if !matches!(bc_kind, PropKind::Interface { .. } | PropKind::Object { .. }) {
+            return Err(bad(
+                WHAT,
+                format!("BoneController is declared as {bc_kind:?}, not an interface or object"),
+            ));
+        }
+        let ctrl = match *bc_val {
+            Value::Interface(r) | Value::Object(r) => r,
+            Value::None => None,
+            ref other => {
+                return Err(bad(
+                    WHAT,
+                    format!("BoneController holds {}, not an interface or object", other.kind_name()),
+                ));
+            }
+        };
+        let (src_val, src_kind) = struct_field(vm, entry, "SourcePartType", WHAT)?;
+        if !matches!(src_kind, PropKind::Byte { .. }) {
+            return Err(bad(
+                WHAT,
+                format!("SourcePartType is declared as {src_kind:?}, not a byte"),
+            ));
+        }
+        let src_part = match *src_val {
+            Value::Byte(b) => b,
+            ref other => {
+                return Err(bad(
+                    WHAT,
+                    format!("SourcePartType holds {}, not a byte", other.kind_name()),
+                ));
+            }
+        };
+        let Some(ctrl) = ctrl else {
+            continue;
+        };
+        if filter != 255 && src_part != filter {
+            continue;
+        }
+        let Some(ctrl_kind) = classify_bone_controller(vm, ctrl)? else {
+            return Err(NotYet::not_ported(
+                format!("{WEAPON_BONE_CONTROL_NON_EMPTY}: {}", path_of(vm, ctrl)),
+                RECORD_GAPS,
+            )
+            .into());
+        };
+        resident(vm, ctrl, WHAT)?;
+        if check_name {
+            let (_, ctrl_name) = read_name(vm, ctrl, "ControlName", WHAT)?;
+            if !vm.space.names.text(ctrl_name).eq_ignore_ascii_case(&wanted_name_text) {
+                continue;
+            }
+        }
+        match (ctrl_kind, action) {
+            (BoneControllerKind::LerpSingleBone, 0) => {
+                let fire_interval = match cached_fire_interval {
+                    Some(fi) => fi,
+                    None => {
+                        let (_, fi) = read_float_or_attr(vm, weapon, "FireInterval", WHAT)?;
+                        if !fi.is_finite() {
+                            return Err(bad(WHAT, format!("FireInterval is non-finite ({fi})")));
+                        }
+                        cached_fire_interval = Some(fi);
+                        fi
+                    }
+                };
+                let (_, inc) = read_float_or_attr(vm, ctrl, "IncrementSize", WHAT)?;
+                if !inc.is_finite() {
+                    return Err(bad(WHAT, format!("IncrementSize is non-finite ({inc})")));
+                }
+                let (_, rotation_rate) = read_float_or_attr(vm, ctrl, "RotationRate", WHAT)?;
+                if !rotation_rate.is_finite() {
+                    return Err(bad(WHAT, format!("RotationRate is non-finite ({rotation_rate})")));
+                }
+                let (_, adjust_by_fi) = read_bool(vm, ctrl, "bAdjustRotationRateByFireInterval", WHAT)?;
+                let (_, _, start_rot) = read_rotator_components(vm, ctrl, "StartRotation", WHAT)?;
+                let (_, _, extent_rot) = read_rotator_components(vm, ctrl, "RotationExtent", WHAT)?;
+                let (p_dest_rot, dest_ty, _) = read_rotator_components(vm, ctrl, "DestinationRotation", WHAT)?;
+                let (p_remaining, _) = read_float_or_attr(vm, ctrl, "RemainingRotations", WHAT)?;
+                let (p_cur_rate, _) = read_float_or_attr(vm, ctrl, "CurrentRotationRate", WHAT)?;
+
+                let new_comps = [
+                    start_rot[0].wrapping_add(rot_delta_i16(extent_rot[0], inc, WHAT)?),
+                    start_rot[1].wrapping_add(rot_delta_i16(extent_rot[1], inc, WHAT)?),
+                    start_rot[2].wrapping_add(rot_delta_i16(extent_rot[2], inc, WHAT)?),
+                ];
+                let dest_base = vm.space.read(ctrl, PropAddr::scalar(p_dest_rot))?;
+                let new_dest_rot = build_rotator_value(vm, dest_base, dest_ty, new_comps, WHAT)?;
+                let new_remaining = Value::Float(inc.abs());
+                let rate = if adjust_by_fi && fire_interval > 0.0 {
+                    rotation_rate / fire_interval
+                } else {
+                    rotation_rate
+                };
+                if !rate.is_finite() {
+                    return Err(bad(
+                        WHAT,
+                        format!("computed CurrentRotationRate is non-finite ({rotation_rate} / {fire_interval})"),
+                    ));
+                }
+                let new_rate = Value::Float(rate);
+
+                let a_dest = PropAddr::scalar(p_dest_rot);
+                let a_rem = PropAddr::scalar(p_remaining);
+                let a_rate = PropAddr::scalar(p_cur_rate);
+                check_write_at(vm, ctrl, a_dest, &new_dest_rot, WHAT)?;
+                check_write_at(vm, ctrl, a_rem, &new_remaining, WHAT)?;
+                check_write_at(vm, ctrl, a_rate, &new_rate, WHAT)?;
+                writes.push((ctrl, a_dest, new_dest_rot));
+                writes.push((ctrl, a_rem, new_remaining));
+                writes.push((ctrl, a_rate, new_rate));
+            }
+            (BoneControllerKind::RotateFromFiring, 1) => {
+                let (p_blend, _) = read_float_or_attr(vm, ctrl, "BlendPercent", WHAT)?;
+                let (p_blend_rate, _) = read_float_or_attr(vm, ctrl, "BlendPercentRate", WHAT)?;
+                let (p_blend_delay, _) = read_float_or_attr(vm, ctrl, "BlendPercentRateDelay", WHAT)?;
+                let (p_bone_rot, rot_ty, _) = read_rotator_components(vm, ctrl, "BoneRotation", WHAT)?;
+                let bone_base = vm.space.read(ctrl, PropAddr::scalar(p_bone_rot))?;
+                let zero_rot = build_rotator_value(vm, bone_base, rot_ty, [0, 0, 0], WHAT)?;
+
+                let a_blend = PropAddr::scalar(p_blend);
+                let a_rate = PropAddr::scalar(p_blend_rate);
+                let a_delay = PropAddr::scalar(p_blend_delay);
+                let a_rot = PropAddr::scalar(p_bone_rot);
+                check_write_at(vm, ctrl, a_blend, &Value::Float(0.0), WHAT)?;
+                check_write_at(vm, ctrl, a_rate, &Value::Float(0.0), WHAT)?;
+                check_write_at(vm, ctrl, a_delay, &Value::Float(0.0), WHAT)?;
+                check_write_at(vm, ctrl, a_rot, &zero_rot, WHAT)?;
+                writes.push((ctrl, a_blend, Value::Float(0.0)));
+                writes.push((ctrl, a_rate, Value::Float(0.0)));
+                writes.push((ctrl, a_delay, Value::Float(0.0)));
+                writes.push((ctrl, a_rot, zero_rot));
+            }
+            (BoneControllerKind::RotateFromFiring, 2) => {
+                let (p_paused, _) = read_bool(vm, ctrl, "bPaused", WHAT)?;
+                let a_paused = PropAddr::scalar(p_paused);
+                check_write_at(vm, ctrl, a_paused, &Value::Bool(true), WHAT)?;
+                writes.push((ctrl, a_paused, Value::Bool(true)));
+            }
+            (BoneControllerKind::RotateFromFiring, 3) => {
+                let (p_paused, _) = read_bool(vm, ctrl, "bPaused", WHAT)?;
+                let a_paused = PropAddr::scalar(p_paused);
+                check_write_at(vm, ctrl, a_paused, &Value::Bool(false), WHAT)?;
+                writes.push((ctrl, a_paused, Value::Bool(false)));
+            }
+            _ => {}
+        }
     }
-    Err(NotYet::not_read(WEAPON_BONE_CONTROL_NON_EMPTY, RECORD).into())
+
+    for (target, addr, v) in writes {
+        vm.space.write(target, addr, v)?;
+    }
+    Ok(())
 }
 
 fn notify_weapon_bone_control_native(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     const WHAT: &str = "WillowWeapon.NotifyWeaponBoneControl";
     let me = receiver(c, WHAT)?;
-    let _bone_control_name = req_name_arg(c, 0, WHAT)?;
-    let _action = req_byte_arg(c, 1, WHAT)?;
-    if c.has(2) {
-        let _filter = req_byte_arg(c, 2, WHAT)?;
-    }
-    notify_weapon_bone_control(c.vm, me)?;
+    let bone_control_name = req_name_arg(c, 0, WHAT)?;
+    let action = req_byte_arg(c, 1, WHAT)?;
+    let filter = if c.has(2) {
+        match c.arg(2)? {
+            Value::Byte(b) => *b,
+            Value::None => 255,
+            other => return Err(bad(WHAT, format!("argument 2: expected byte, found {}", other.kind_name()))),
+        }
+    } else {
+        255
+    };
+    notify_weapon_bone_control(c.vm, me, bone_control_name, action, filter)?;
     Ok(Value::None)
 }
 
