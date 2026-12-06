@@ -670,6 +670,7 @@ fn duplicate(vm: &mut Vm, t: ObjRef, outer: ObjRef) -> Result<ObjRef, VmError> {
     let made = vm.space.alloc(class, &name, Some(outer), Origin::Runtime)?;
     vm.space.heap.get_mut(made)?.slots = slots;
     vm.space.heap.note_write();
+    vm.defs.inherit_skipped_taints(&vm.space, made, t);
     Ok(made)
 }
 

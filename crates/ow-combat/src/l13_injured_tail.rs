@@ -1747,32 +1747,20 @@ fn psc_activate_system_native(c: &mut NativeCall<'_>) -> Result<Value, VmError> 
 }
 
 /// Refuses write-free with `NotRead` whenever a declared property on `obj` (including cooked archetype/CDO skips,
-/// skipped nested struct fields inside `obj`'s property, or runtime `New` template chains) was skipped during decode
-/// so a skipped tag can never silently fall back to its default `None`/`0` and authorize a local removal.
+/// skipped nested struct fields inside `obj`'s property, or effective per-slot taints inherited through runtime
+/// copies/templates, unless subsequently cleared by a whole-property write) was skipped during decode so a skipped tag
+/// can never silently fall back to its default `None`/`0` and authorize a local removal.
 fn ensure_not_skipped(vm: &Vm, obj: ObjRef, name: &str, what: &str) -> Result<(), VmError> {
     let cls = vm.space.heap.get(obj)?.class;
     let Some(prop) = vm.space.prop(cls, name) else {
         return Ok(());
     };
-    let mut visited = DetSet::new();
-    let mut cursor = Some(obj);
-    let mut steps = 0usize;
-    while let Some(cur) = cursor {
-        if !visited.insert(cur) || steps >= 32 {
-            break;
-        }
-        steps += 1;
-        if vm.defs.is_skipped_or_inherited(&vm.space, cur, prop) {
-            return Err(NotYet::not_read(
-                format!("{what}: {name} was skipped when decoded"),
-                RECORD_FORCE_REMOVE_TARGET,
-            )
-            .into());
-        }
-        let Ok(entry) = vm.space.heap.get(cur) else {
-            break;
-        };
-        cursor = entry.archetype.filter(|&a| a != cur);
+    if vm.defs.is_skipped_or_inherited(&vm.space, obj, prop) {
+        return Err(NotYet::not_read(
+            format!("{what}: {name} was skipped when decoded"),
+            RECORD_FORCE_REMOVE_TARGET,
+        )
+        .into());
     }
     Ok(())
 }

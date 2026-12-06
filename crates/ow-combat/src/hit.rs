@@ -1439,7 +1439,8 @@ pub fn instantiate_copy(
         return Ok(None);
     };
     let mode = vm.parity;
-    let made = {
+    let mut state = ow_object::decode::DecodeState::new();
+    let (made, defaults) = {
         let (code, store) = vm.defs.code_mut();
         let id = store
             .load(&name)
@@ -1453,17 +1454,25 @@ pub fn instantiate_copy(
         else {
             return Ok(None);
         };
-        let mut state = ow_object::decode::DecodeState::new();
         let mut cx = ow_object::decode::ValueCx::new(store, code, &mut vm.space, &mut state, mode);
-        ow_object::cdo::instantiate_export(
+        let made = ow_object::cdo::instantiate_export(
             &mut cx,
             id,
             index,
             ow_object::prefix::PropertyPrefix::Ordinary,
         )
         .map_err(|e| VmError::Decode(e.to_string()))?
-        .object
+        .object;
+        let made_class = vm.space.heap.get(made)?.class;
+        let defaults = code
+            .key_of(made_class)
+            .and_then(|k| state.class_default(k));
+        (made, defaults)
     };
+    if mode != ParityMode::Reference {
+        vm.defs
+            .record_export_decode_taints(&vm.space, made, defaults, &mut state);
+    }
     let slots = vm.space.heap.get(made)?.slots.clone();
     let mut linked = Vec::with_capacity(slots.len());
     for v in &slots {
