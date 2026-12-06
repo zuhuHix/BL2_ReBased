@@ -696,8 +696,9 @@ on the deferred reattach's owner branch. Until then the answer stays `NotYet { L
 [NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md](NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md) sections 1-2 and 6
 document `HIDE_BONE`, `ATTACH_DETACH`, `REATTACH_OWNER`, `REATTACH_OWNER_NOT_LOADED`, and `REATTACH_SCENE` (analysis
 complete; runtime refusals remain on `main` awaiting implementation): `HideBoneByName` updates reflected
-`BoneVisibilityStates` and zeroes `SpaceBases[idx]` scale (touching PhysX only when `PhysBodyOption` is non-zero and
-`PhysicsAssetInstance` is non-null); `AttachComponent` on `bAttached` calls `ConditionalDetach` first;
-`BeginDeferredReattach` calls `Owner.ForceUpdateComponents(false)` on static or tick-disabled owners and performs a
-scoped render-proxy reattach when ownerless with non-zero `Scene`; residency checks are observed load-free (`UNVERIFIED`
-in game).
+`BoneVisibilityStates` and zeroes matching `SpaceBases` scale (touching PhysX only when `PhysBodyOption` is non-zero and
+`PhysicsAssetInstance` is present); `AttachComponent` on `bAttached` detaches first (including nested
+`SkeletalMeshComponent.Attachments` and `ParentAnimComponent` cleanup, or refusing nested skeletal detach as
+`LayerAbsent("scene detach")`); `BeginDeferredReattach` calls `Owner.ForceUpdateComponents(false)` on static or
+tick-disabled live non-template owners and performs a scoped render-proxy reattach when ownerless with non-zero `Scene`;
+residency checks are observed load-free (`UNVERIFIED` in game).

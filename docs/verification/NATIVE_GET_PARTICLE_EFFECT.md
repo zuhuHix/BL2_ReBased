@@ -157,8 +157,10 @@ So after this native, link 8's next stops are, in order:
 ## Read since (2026-12-05, decision `2026-12-05-119`)
 
 [NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md](NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md) section 6 records
-that both `EffectCollectionDefinition.GetParticleEffect` and `FlagExpressionEvaluator.Evaluate` perform zero `LoadObject`
-calls in native (`FlagExpressionEvaluator.Evaluate` walks `Expressions` with OR/AND short-circuiting and queries
-`IFlagManager` / `EvaluateInitializationData`); the 6 listed `NotRead` residency and code-load guards in
-`equip/particle_effect.rs` reclassify to `LayerAbsent` (analysis complete; runtime refusals remain on `main` awaiting
-implementation, `UNVERIFIED` in game).
+that both `EffectCollectionDefinition.GetParticleEffect` and `FlagExpressionEvaluator.Evaluate` perform zero direct
+`LoadObject` calls in native (`FlagExpressionEvaluator.Evaluate` walks `FlagChain` / `FlagDefinition` / `TimeSeconds`
+with `FlagChainOperator` short-circuiting per `NATIVE_FLAG_EXPRESSION_EVALUATE.md`); the 5 pure residency/code-load
+guards in `equip/particle_effect.rs` reclassify to `LayerAbsent`, while `particle_effect.rs:222`
+(`EVALUATOR_CHILDREN_NOT_PROVEN`) requires transitive residency and loaded-code preflight over reachable flag-chain
+definitions, nested evaluators, resolvers, and context flag providers before reclassification (analysis complete; runtime
+refusals remain on `main` awaiting implementation, `UNVERIFIED` in game).

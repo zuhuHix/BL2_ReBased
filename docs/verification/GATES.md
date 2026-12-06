@@ -77,28 +77,31 @@ of 2: NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md documents the 44 listed 
 `pickup_rb.rs`, `psc_color.rs`, `equip/particle_effect.rs`; `ow-world` `bone_transform.rs`, `collision_setters.rs`,
 `component_setters.rs`, `tree_lookup.rs`) on `origin/main` `46d458852` (analysis complete; runtime refusals remain on
 `main` awaiting Off implementer lanes): (1) `SkeletalMeshComponent.HideBoneByName` updates reflected
-`BoneVisibilityStates` (`2` explicit / `0` hidden-by-parent / `1` visible) and zeroes `SpaceBases[idx]` scale, touching
-PhysX only when `PhysBodyOption` is non-zero and `PhysicsAssetInstance` is non-null; `Actor.AttachComponent` on
-`bAttached` runs `ConditionalDetach` (detaching from prior `Owner.Components` or nested skeletal attachments, or from an
-ownerless `Scene`) before attaching; (2) `BeginDeferredReattach` (`REATTACH_OWNER`) and `BeginDeferredUpdateTransform`
-(`C2`) call `Owner.ForceUpdateComponents(false)` on static or tick-disabled live non-template owners, while ownerless
+`BoneVisibilityStates` (`2` explicit / `0` hidden-by-parent / `1` visible) and zeroes matching `SpaceBases` scale,
+touching PhysX only when `PhysBodyOption` is non-zero and `PhysicsAssetInstance` is present; `Actor.AttachComponent` on
+`bAttached` detaches first (removing from prior `Owner.Components` and handling nested `SkeletalMeshComponent.Attachments`
+plus `ParentAnimComponent` cleanup, or refusing nested skeletal detach as `LayerAbsent("scene detach")`); (2) immediate
+`conditional_update` reattach stops (`particle_activation.rs:362, 365`) run regardless of owner tick flags, while
+deferred `BeginDeferredReattach` (`REATTACH_OWNER`) and `BeginDeferredUpdateTransform` (`C2`) invoke
+`Owner.ForceUpdateComponents(false)` strictly on static or tick-disabled live non-template owners, and ownerless
 `REATTACH_SCENE` and `D` are pure scene/render proxy refreshes (`LayerAbsent` / `HeadlessPresentation`); (3)
-`ParticleSystemComponent` `StopAudio` checks non-null `SourceComponent`, non-zero `AkPlayingId`, and `IsPlaying`
-(`LOOPING_UNREAD` `AkPlayingId` equal to `0` is not playing), `PHYSX` is a rendering-tier config boundary,
-`SetTemplate(None)` resets and clears `bAcceptsLights` and `WarmupTime` without activate/reattach, and `ActivateSystem`
-with `Template` set to `None` skips delay/audio steps while setting `bIsActive`/`bHasBeenActivated`/`LastRenderTime`;
-(4) `SpawnPickupParticles` calls `DestroyPickupParticles` when `PickupParticles` is `None`, loads
+`ParticleSystemComponent` `StopAudio` requires non-null `SourceComponent`, non-zero `AkPlayingId`, and `IsPlaying`
+(`LOOPING_UNREAD` zero `AkPlayingId` is not playing), `PHYSX` is a rendering-tier config boundary, `SetTemplate(None)`
+resets and clears `bAcceptsLights` and `WarmupTime` without activate/reattach, and `ActivateSystem` with null `Template`
+skips delay/audio steps while updating `bIsActive`, `bHasBeenActivated`, and `LastRenderTime`; (4)
+`SpawnPickupParticles` calls `DestroyPickupParticles` when `PickupParticles` is null, loads
 `GD_AnemonePackageDef.ItemSetDef_Anemone` and reads `RainbowRarityLocatorStickOverride` on `RARITY_Rainbow`, and
-`InitializePickupForRBPhysics` `NO_ASSET` calls `InitializeRBPhysics` (`Actor.InitRBPhys`, at-rest physics no-op under
-`#574`/`2026-12-04-32` R3); (5) `ForceSkelUpdate` runs zero-dt `TickAnimNodes`, `TickMorphTargets`, `UpdateLOD`,
-`UpdateSkelPose`, and `ConditionalUpdateTransform` with temporary `LastRenderTime`, `SetActorCollision` `OWNER_STEP`
-calls `Owner.FindTouchingActors` (`LayerAbsent("spatial collision")`), and `FindAnimNode` (`GATHER`: depth-first
-pre-order `GetNodes`) and `FindSkelControl` (`FOREIGN`) perform zero `Outer` or copy-membership checks; (6) the 17
-listed residency/harness guards (including load-free `FlagExpressionEvaluator.Evaluate`) reclassify from `NotRead` to
-`LayerAbsent`. Workspace sanity census on `origin/main` `46d458852`: 1,114 non-comment `NotRead` calls across 204
-production files (pending Off implementer lanes for the recent docs wave plus asset/host/error modules). No code changed
-in this branch, so no measured number on `main` moved. Visual and real-game parity: not run (UNVERIFIED in the running
-game). Decision `2026-12-05-119`.
+`InitializePickupForRBPhysics` `NO_ASSET` calls `InitializeRBPhysics` (`Actor.InitRBPhys`, default `LayerAbsent`, with
+the logged at-rest no-op strictly within decision `2026-12-04-32` R3's L5 `WillowItem` scope); (5) `ForceSkelUpdate`
+runs zero-dt `TickAnimNodes`, `TickMorphTargets`, `UpdateLOD`, `UpdateSkelPose`, and `ConditionalUpdateTransform` with
+temporary `LastRenderTime`, `SetActorCollision` `OWNER_STEP` calls `Owner.FindTouchingActors`
+(`LayerAbsent("spatial collision")`), and `FindAnimNode` (`GATHER`: depth-first pre-order `GetNodes`) and
+`FindSkelControl` (`FOREIGN`) perform zero `Outer` or copy-membership checks; (6) 16 pure residency/harness guards
+reclassify to `LayerAbsent`, and `FlagExpressionEvaluator` (`particle_effect.rs:222`, walking `FlagChain` /
+`FlagDefinition` / `TimeSeconds`) requires transitive residency and loaded-code preflight before reclassification.
+Workspace sanity census on `origin/main` `46d458852`: 1,114 non-comment `NotRead` calls across 204 production files. No
+code changed in this branch, so no measured number on `main` moved. Visual and real-game parity: not run (UNVERIFIED in
+the running game). Decision `2026-12-05-119`.
 
 **ANALYST-COMBAT-TIMERS-AND-RECENT-DAMAGE-GAPS (2026-12-05, pc-hummer, docs only, on
 docs/native-combat-timers-and-recent-damage-gaps from main 67c36a1af):** AI-assisted (Antigravity). Decision

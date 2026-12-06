@@ -416,7 +416,8 @@ compared as the raw byte 1):
 
 [NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md](NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md) sections 2-3 and 6
 document `LOOPING_UNREAD` (`StopAudio` requires non-null `SourceComponent`, non-zero `AkPlayingId`, and `IsPlaying`, so
-`AkPlayingId` equal to `0` is not playing), `PHYSX` (rendering-tier config boundary), `SetTemplate(None)` (resets, clears
-`bAcceptsLights` and `WarmupTime`, skips activate/reattach), `ActivateSystem` with `Template` set to `None`, deferred
-reattach/transform (`REATTACH_OWNER`/`REATTACH_SCENE`/`C2`/`D`), and load-free residency/engine-flag guards (analysis
-complete; runtime refusals remain on `main` awaiting implementation, `UNVERIFIED` in game).
+zero `AkPlayingId` is not playing), `PHYSX` (rendering-tier config boundary), `SetTemplate(None)` (resets, clears
+`bAcceptsLights` and `WarmupTime`, skips activate/reattach), `ActivateSystem` with null `Template`, immediate
+`conditional_update` reattach stops (`L362, L365`) separately from deferred reattach/transform (`REATTACH_OWNER`,
+`REATTACH_SCENE`, `C2`, `D`), and load-free residency/engine-flag guards (analysis complete; runtime refusals remain on
+`main` awaiting implementation, `UNVERIFIED` in game).

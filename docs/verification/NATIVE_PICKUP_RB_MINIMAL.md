@@ -288,7 +288,8 @@ branch at rest, and the seeded stream), the native passes on the slice. The run 
 ## Read since (2026-12-05, decision `2026-12-05-119`)
 
 [NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md](NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md) sections 2, 4.2,
-and 6 document `NO_ASSET` (calls `InitializeRBPhysics` -> `Actor.InitRBPhys`, pure PhysX at-rest no-op under `#574` /
-decision `2026-12-04-32` R3, then continues the remaining non-physics pickup writes), `REATTACH_OWNER`/`REATTACH_SCENE`,
-and the load-free `UNLOADED_DEFINITION` residency check (analysis complete; runtime refusals remain on `main` awaiting
+and 6 document `NO_ASSET` (calls `InitializeRBPhysics` / `Actor.InitRBPhys`, default `LayerAbsent`, with the logged
+at-rest no-op exception strictly scoped to decision `2026-12-04-32` R3's L5 `WillowItem` pickups when `#574`'s at-rest
+setting is enabled, then continues the remaining non-physics pickup writes), `REATTACH_OWNER`/`REATTACH_SCENE`, and the
+load-free `UNLOADED_DEFINITION` residency check (analysis complete; runtime refusals remain on `main` awaiting
 implementation, `UNVERIFIED` in game).

@@ -29,22 +29,23 @@ All recommendations below apply to `ParityMode::Off` only; `ParityMode::Referenc
 
 | File & lines | Stop constant / site | Category | Native finding (own words) | Recommended `ParityMode::Off` change | Confidence | Status |
 |---|---|---|---|---|---|---|
-| `attach_mesh.rs:140` | `HIDE_BONE` (`SkeletalMeshComponent.HideBoneByName`) | State + optional PhysX | Calls `MatchRefBone(BoneName)` (no-op on `None` name, `None` `SkeletalMesh`, or miss). On hit: resizes reflected `BoneVisibilityStates` to `RefSkeleton.len()` filled with `1` (`BVS_Visible`) if lengths differ, zeroes scale of `SpaceBases[idx]` if in range, sets `BoneVisibilityStates[idx] = 2` (`BVS_ExplicitlyHidden`), rebuilds child visibility (`0` `BVS_HiddenByParent` when `parentIndex != 0 && BoneVisibilityStates[parentIndex] != 1`, else `1` — literally testing `parentIndex != 0`, not bone index `i != 0`), clears native update frame stamp, and only when `PhysBodyOption != 0` (`PBO_None`) and `PhysicsAssetInstance != None` calls `TermBodiesBelow` (`1`) or disables bodies (`2`). | Implement `MatchRefBone` + reflected `BoneVisibilityStates` update/rebuild (and `SpaceBases` scale zeroing if present); refuse only `PhysBodyOption != 0 && PhysicsAssetInstance != None` as `LayerAbsent("physics layer (rigid bodies)")`. | high | UNVERIFIED |
-| `attach_mesh.rs:176` | `ATTACH_DETACH` (`Actor.AttachComponent` when `bAttached` is set) | State + scene detach | Inside `ConditionalAttach`, if `bAttached` is already set, calls `ConditionalDetach()` first: without `Owner`, calls `Detach(false)` and clears `Scene`/`Owner`; with `Owner`, calls `Owner.DetachComponent(this)` (removes all copies from `Owner.Components`, notifies scene manager, detaches, clears `Scene`/`Owner`) and if still attached walks `Owner.Components` / nested `SkeletalMeshComponent.Attachments` to detach; then proceeds with attach (`bNeedsReattach`/`bNeedsUpdateTransform` cleared, `Scene` & `Owner` set, component appended to `Actor.Components`). | Replace `NotRead` by running the detach cleanup (removing from prior `Owner.Components` if `Owner` is set, clearing `bAttached` / prior `Owner`) before attaching to the new actor under the empty-scene rule. | high | UNVERIFIED |
-| `component_setters.rs:163`, `particle_activation.rs:362, 509, 523`, `pickup_rb.rs:245` | `REATTACH_OWNER` & `C2` (deferred reattach / deferred transform update on a static or tick-disabled live non-template owner) | Scene/render refresh | Both `BeginDeferredReattach` and `BeginDeferredUpdateTransform` check whether `Owner` is static or has ticking disabled while remaining live and non-template (`bStatic` or `bTickIsDisabled` set, with `bDeleteMe`, pending-kill, and template flags clear), and when true call `Owner.ForceUpdateComponents(false)`. `ForceUpdateComponents(false)` walks `Owner.Components` and updates each non-null component (clearing `bNeedsReattach` and `bNeedsUpdateTransform`, setting `Owner` and `Scene`, and re-registering render/physics proxies). | Under the headless empty-scene layer (`HeadlessPresentation`, matching hub ruling R3 `2026-12-05-06`), walk `Owner.Components` to clear `bNeedsReattach` and `bNeedsUpdateTransform` on each non-null component without render/physics proxy calls; or classify the immediate proxy refresh as `LayerAbsent("scene/render layer")`. | high | UNVERIFIED |
-| `component_setters.rs:176, 271`, `particle_activation.rs:365, 513, 525, 621`, `pickup_rb.rs:252` | `REATTACH_SCENE` & `D` (ownerless deferred reattach with non-zero `Scene`, or ownerless deferred transform update with `bAttached`) | Pure scene/render proxy | `BeginDeferredReattach` with `Owner == None` builds a scoped reattach context: if `Scene != 0`, detaches with `bWillReattach = true`, clears and immediately restores `Scene` & `Owner`, reattaches to `Scene`, and notifies the scene manager — zero reflected gameplay state change (`bNeedsReattach` stays set). `BeginDeferredUpdateTransform` with `Owner == None && bAttached` calls `ConditionalUpdateTransform()` (pure bounds/render-proxy transform update, clears `bNeedsUpdateTransform`). | Reclassify from `NotRead` to `LayerAbsent("scene/render layer")` (or `HeadlessPresentation` no-op clearing `bNeedsUpdateTransform` for `D` and keeping `bNeedsReattach = true` for `REATTACH_SCENE`). | high | UNVERIFIED |
-| `particle_activation.rs:423` | `LOOPING_UNREAD` (`LoopingAkPlayingInfo` with `AkPlayingId == 0 && SourceComponent != None`) | Exact native gate | `StopAudio`'s looping-sound predicate tests `SourceComponent != None && AkPlayingId != 0 && SourceComponent.IsPlaying(AkPlayingId)`. When `AkPlayingId == 0` (even if `SourceComponent != None`), the predicate returns `false` immediately — it is **not** an active looping sound. | Remove `NotRead` at `particle_activation.rs:423`: treat `AkPlayingId == 0` as not playing (`holds = id != 0 && source.is_some()`), zeroing `LoopingAkPlayingInfo` and clearing `bStartEventPlayed` cleanly. | high | UNVERIFIED |
-| `particle_activation.rs:450` | `PHYSX` (`PhysxParticleSystemRef` template swap) | PhysX / render config | Already read in `NATIVE_PARTICLE_ACTIVATION.md` section 2 step 1: `SetTemplate` calls `Template.GetPhysxParticleSystem()`, swapping to `PhysxParticleSystemRef` when `bLoadIfPhysXLevelN` matches the machine's PhysX level (0, 1, or 2). Pure rendering/PhysX hardware tier selection. | Reclassify from `NotRead` to `LayerAbsent("PhysX / rendering config")` or supply `physx_level: u8` on `ParticleEngineFlags` (with `0` / disabled leaving `Template` unchanged). | high | UNVERIFIED |
-| `particle_activation.rs:703` | `SetTemplate(None)` (clearing particle template) | Reflected state | In `SetTemplate(None)`: skips PhysX swap and `ConditionalPostLoad`; if `!particles_allowed && !is_editor`, writes `Template = None` and returns; otherwise sets `bIsViewRelevanceDirty = true`, skips owner conditional update, clears `bWasCompleted`, calls `ResetParticles(changed)` when not a template object (clears `SMComponents`/`SMMaterialInterfaces` on change, clears `bIsActive`, runs `StopAudio` on old template), writes `Template = None`, clears `bAcceptsLights = false`, sets `WarmupTime = 0.0`, and returns (no activate/initialize/reattach). | Replace `NotRead` at `particle_activation.rs:703` with the exact `SetTemplate(None)` path above. | high | UNVERIFIED |
-| `particle_activation.rs:756` | `ActivateSystem` with `Template == None` | Reflected state | In `ActivateSystem` when `Template == None`: step 0 (template object no-op) and step 1 (`!particles_allowed \|\| DetailMode > system_detail_mode` -> `LastRenderTime`) run as before; sets `bJustAttached` if requested; **skips** `EmitterDelay`, `AudioEventDelay`, and `StopAudio`; clears `bWasCompleted`, `bSuppressSpawning`, `bWasDeactivated` and sets `bIsActive = true`; runs deferred transform update if no render proxy; calls `InitializeSystem` (no-op on `Template == None`); sets `bHasBeenActivated = true`; sets `automatic = false` when `!bOverrideLODMethod`; runs owner conditional update / transform update; if `force_lowest`, sets `bOverrideLODMethod = true`, `LODMethod = 1`, `LODLevel = 0`; checks `WarmupTime != 0.0`; clears `AccumTickTime = 0.0`; updates `LastRenderTime`. | Replace `NotRead` at `particle_activation.rs:756` with the exact `Template == None` branch above. | high | UNVERIFIED |
-| `pickup_particles.rs:252` | `PARTICLES_REMOVAL` (`SpawnPickupParticles` with `PickupParticles == None`) | Reflected state | When `PickupParticles == None`, calls `this.DestroyPickupParticles()` directly and returns: if `PickupParticleComponent != None`, calls `this.DetachComponent(PickupParticleComponent)` and sets `PickupParticleComponent = None`. | Replace `NotRead` at `pickup_particles.rs:252` by invoking the existing `DestroyPickupParticles` / `DetachComponent` logic and clearing `PickupParticleComponent = None`. | high | UNVERIFIED |
-| `pickup_particles.rs:315` | `A` (`SpawnPickupParticles` when rarity is `RARITY_Rainbow`) | DLC asset load | When `GlobalsDefinition.GetRarityRating(InventoryRarityLevel) == RARITY_Rainbow` (`7`), lazy-loads (and caches statically) `GD_AnemonePackageDef.ItemSetDef_Anemone` (`DownloadableItemSetDefinition`) via `StaticLoadObject`. If loaded and its `RainbowRarityLocatorStickOverride` (`ParticleSystem`) is non-null, passes that template to `SetTemplate`; otherwise falls back to `this.PickupParticles`. | Replace `NotRead` at `pickup_particles.rs:315`: if `GD_AnemonePackageDef.ItemSetDef_Anemone` is preloaded/resident, use `RainbowRarityLocatorStickOverride` when non-null else `PickupParticles`; if the DLC package is absent/unloaded, refuse as `LayerAbsent("ow-defs / Fight for Sanctuary DLC")` (or fall back to `PickupParticles` when DLC is not installed). | high | UNVERIFIED |
-| `pickup_rb.rs:258` | `NO_ASSET` (`InitializePickupForRBPhysics` without `SkeletalMeshComponent` or without `PhysicsAsset`) | PhysX / rigid body | On the else branch (when `CollisionComponent` is not a `SkeletalMeshComponent`, or `Inventory`, `InventoryDefinition`, or `InventoryDefinition.PhysicsAsset` is `None`), calls `this.InitializeRBPhysics()` — which dispatches directly to `Actor.InitRBPhys()` (already confirmed in `NATIVE_L5_LOOT_TOSS_AND_PICKUP_SPAWN.md` section 4.8, decision `2026-12-04-32`, pure PhysX rigid-body creation with zero reflected script writes), and then continues the remaining pickup writes (impact settings, channels, `PHYS_RigidBody`, spin/torque, timer). | Replace `NotRead` at `pickup_rb.rs:258`: under the hub's at-rest physics ruling (decisions `#574` and `2026-12-04-32` R3), treat `InitializeRBPhysics` as a logged physics-layer no-op (or `LayerAbsent("a physics layer (rigid bodies)")` when strict physics is requested) and run the remaining non-physics writes. | high | UNVERIFIED |
-| `bone_transform.rs:67` | `FORCE_ATTACHED` (`SkeletalMeshComponent.ForceSkelUpdate` when `bAttached` is set) | Anim tick + pose + render | When `bAttached` is true: saves `LastRenderTime` and temporarily sets it to `WorldInfo.TimeSeconds`; when the owner's level is visible, `Animations` is non-null, and `ParentAnimComponent` is `None`, runs zero-dt `TickAnimNodes(0.0)` and `TickMorphTargets(0.0)`; runs `UpdateLOD`, `UpdateSkelPose(0.0, true)`, and `ConditionalUpdateTransform`; clears any deferred skeletal-update queue entry; and restores `LastRenderTime`. | Replace `NotRead` at `bone_transform.rs:67`: preserve `LastRenderTime` (stamping `WorldInfo.TimeSeconds` during the update and restoring afterward), route anim-tree ticking through `tree_ticks` (zero-dt) when `Animations` is present, route pose refresh through `world::skeletal` when installed, and classify render LOD, skinning, and deferred render-queue cleanup as `LayerAbsent("bone-transform / render layer")` or `HeadlessPresentation`. | high | UNVERIFIED |
-| `collision_setters.rs:152` | `OWNER_STEP` (`PrimitiveComponent.SetActorCollision` when `CollideActors` changes to `true`, `AlwaysCheckCollision` is `true`, and `Owner != None`) | Spatial collision | Calls `Owner.FindTouchingActors()` — the exact same spatial collision-hash overlap query called by `Actor.SetCollision` when enabling `bCollideActors` (decision `2026-12-05-118`), adding overlapping actors to `Touching` and firing `Touch`/`EndTouch`. | Reclassify `collision_setters.rs:152` from `NotRead` to `NotYet::layer_absent("spatial collision", ...)` (or invoke the spatial overlap query when the collision hash service is installed). | high | UNVERIFIED |
-| `tree_lookup.rs:153, 158` | `GATHER` (`SkeletalMeshComponent.FindAnimNode` when `AnimTickArray` is empty, `AnimTickArray[0] != Animations`, or a node has another outer) | Reflected graph walk | `SkeletalMeshComponent.FindAnimNode(name)` forwards to `Animations.FindAnimNode(name)` (`None` if `Animations == None`). Fast path scans `SkelComponent.AnimTickArray` when `SkelComponent != None && SkelComponent.Animations == this && AnimTickArray.Num() > 0`. Otherwise (the `GATHER` path), calls `this.GetNodes(Nodes)` (incrementing a cycle-guard tag; `AnimNode` appends `this`; `AnimNodeBlendBase` / `AnimTree` appends `this` then recurses `Children[i].Anim` in array order) and returns the first node in `Nodes` whose `NodeName == name` (whole `FName`), else `None`. **Zero `Outer` or copy-membership checks in native.** | Replace `GATHER` `NotRead` at `tree_lookup.rs:153, 158` with the depth-first pre-order cycle-guarded `GetNodes` walk over `Animations` (`Children[*].Anim`), removing the artificial outer/copy restriction. | high | UNVERIFIED |
-| `tree_lookup.rs:180, 190` | `FOREIGN` (`SkeletalMeshComponent.FindSkelControl` on a tree/control outside the component's own copy) | Reflected list walk | `SkeletalMeshComponent.FindSkelControl(name)` casts `Animations` to `AnimTree` and calls `AnimTree.FindSkelControl(name)`: returns `None` on `NAME_None`; otherwise walks `SkelControlLists` in array order and each `ControlHead` -> `NextControl` chain, returning the first control with `ControlName == name` (whole `FName`), else `None`. **Zero `Outer` or copy-membership checks in native.** | Remove the `FOREIGN` `NotRead` at `tree_lookup.rs:180, 190` so any resident `AnimTree` (shared template or component-owned copy) walks `SkelControlLists` identically. | high | UNVERIFIED |
-| `attach_mesh.rs:296`, `component_setters.rs:158`, `particle_activation.rs:404, 677, 689`, `pickup_particles.rs:140, 271, 322`, `pickup_rb.rs:269`, `psc_color.rs:85`, `equip/particle_effect.rs:106, 144, 218, 222, 225, 245`, `bone_transform.rs:53` | 17 residency / harness-input / loader-discipline guards (including `FlagExpressionEvaluator` `EVALUATOR_CHILDREN_NOT_PROVEN` at `particle_effect.rs:222`) | Residency / harness | Observed **load-free** in native: `SetOwnerNoSee`, `BeginDeferredReattach`, `SetTemplate`, `ActivateSystem`, `SetColorParameter`, `SpawnPickupParticles` (outside `RARITY_Rainbow`), `InitializePickupForRBPhysics`, `ForceSkelUpdate`, `UpdateAnimations`, `EffectCollectionDefinition.GetParticleEffect`, and `FlagExpressionEvaluator.Evaluate` perform zero `LoadObject` calls — every referenced object and class is assumed resident. `FlagExpressionEvaluator.Evaluate` walks `Expressions` (`FlagExpressionData` entries holding `EvaluationType`, `Flag`, and `TimeThreshold`) with OR/AND short-circuiting, resolves `IFlagManager`, and evaluates `TimeThreshold`, with zero dynamic loads. | Reclassify these 17 listed guards from `NotYet::not_read` to `NotYet::layer_absent("ow-defs", ...)` / `NotYet::layer_absent("harness / world setup", ...)` (and for `particle_effect.rs:222`, preflight-check `FlagExpressionEvaluator.Expressions[*].Flag` and `TimeThreshold` operands resident or classify as `LayerAbsent("ow-defs")`). | high | UNVERIFIED |
+| `attach_mesh.rs:140` | `HIDE_BONE` (`SkeletalMeshComponent.HideBoneByName`) | State + optional PhysX | Resolves `BoneName` against `SkeletalMesh.RefSkeleton` via `MatchRefBone` (no-op when the name is `None`, the mesh is absent, or no bone matches). On a match, resizes reflected `BoneVisibilityStates` to the reference skeleton's bone count filled with `1` (`BVS_Visible`) if lengths differ, zeroes the scale vector of the matching `SpaceBases` entry if in range, sets the matching `BoneVisibilityStates` entry to `2` (`BVS_ExplicitlyHidden`), rebuilds descendant states (`0` `BVS_HiddenByParent` whenever a bone's parent index is non-zero and that parent's visibility state is not `1`, otherwise `1`, so children of bone `0` do not inherit hidden-by-parent), clears a native update frame stamp, and touches PhysX only when `PhysBodyOption` is non-zero and `PhysicsAssetInstance` is present (`1` terminates bodies below; `2` disables rigid-body collision below). | Implement `MatchRefBone` plus the reflected `BoneVisibilityStates` resize/rebuild (and `SpaceBases` scale zeroing when populated); refuse only when `PhysBodyOption` is non-zero and `PhysicsAssetInstance` is present as `LayerAbsent("physics layer (rigid bodies)")`. | high | UNVERIFIED |
+| `attach_mesh.rs:176` | `ATTACH_DETACH` (`Actor.AttachComponent` when `bAttached` is set) | State + scene detach | During attachment, if `bAttached` is already set, detaches the component first: without an `Owner`, detaches from its scene and clears `Scene` and `Owner`; with an `Owner`, calls `DetachComponent` on the prior owner (removing all occurrences from the prior owner's `Components`, notifying the scene manager, detaching, and clearing `Scene` and `Owner`), and if the component is still attached afterwards (nested inside a skeletal attachment), scans the prior owner's skeletal mesh components to detach from `Attachments` and clear `ParentAnimComponent` on detached skeletal meshes before attaching to the new actor. | Replace `NotRead` by detaching first: remove every occurrence from the prior owner's `Components` and handle nested `SkeletalMeshComponent.Attachments` detach plus `ParentAnimComponent` cleanup per `NATIVE_L5_LOOT_TOSS_AND_PICKUP_SPAWN.md` section 4.5 (or refuse write-free with `LayerAbsent("scene detach")` when a nested skeletal attachment is present), clear `bAttached`, prior `Owner`, and `Scene`, then perform the empty-scene attach writes. | high | UNVERIFIED |
+| `particle_activation.rs:362, 365` | Immediate `conditional_update` reattach stops (`REATTACH_OWNER` / `REATTACH_SCENE` on an already-attached component with `bNeedsReattach` set) | Immediate component update | Reached directly during an immediate component update whenever the component is already attached and `bNeedsReattach` is set, regardless of whether the owner is static or has ticking disabled. With an `Owner` (`L362`) or ownerless with a non-zero `Scene` (`L365`), detaches with reattach pending, clears and restores `Scene` and `Owner`, reattaches to `Scene`, clears `bNeedsReattach` and `bNeedsUpdateTransform`, and refreshes scene/render proxies. | Give `conditional_update` its own contract separate from deferred owner checks: under the empty headless scene layer (`HeadlessPresentation`), clear `bNeedsReattach` and `bNeedsUpdateTransform` while keeping `Owner`; without it, reclassify from `NotRead` to `LayerAbsent("scene/render layer")`. | high | UNVERIFIED |
+| `component_setters.rs:163`, `particle_activation.rs:509, 523`, `pickup_rb.rs:245` | `REATTACH_OWNER` & `C2` (deferred reattach / deferred transform update on a static or tick-disabled live non-template owner) | Deferred scene/render refresh | Strictly on the deferred paths (`BeginDeferredReattach` and `BeginDeferredUpdateTransform`), checks whether `Owner` is static or has ticking disabled while remaining live and non-template (`bStatic` or `bTickIsDisabled` set, with deletion, pending-kill, and template flags clear), and when that holds invokes `Owner.ForceUpdateComponents(false)` across `Owner.Components` (clearing `bNeedsReattach` and `bNeedsUpdateTransform`, setting `Owner` and `Scene`, and re-registering render/physics proxies). | Under the headless empty-scene layer (`HeadlessPresentation`, matching hub ruling R3 `2026-12-05-06`), walk `Owner.Components` to clear `bNeedsReattach` and `bNeedsUpdateTransform` on each non-null component without render/physics proxy calls; otherwise reclassify from `NotRead` to `LayerAbsent("scene/render layer")`. | high | UNVERIFIED |
+| `component_setters.rs:176, 271`, `particle_activation.rs:513, 525, 621`, `pickup_rb.rs:252` | `REATTACH_SCENE` & `D` (ownerless deferred reattach with non-zero `Scene`, or ownerless attached transform update) | Pure scene/render proxy | On `BeginDeferredReattach` without an `Owner` and with a non-zero `Scene`, performs a scoped proxy detach and immediate reattach on `Scene` that leaves `Scene`, `Owner`, and `bNeedsReattach` unchanged (zero gameplay writes). On an ownerless attached transform update (`BeginDeferredUpdateTransform` or activation transform refresh), refreshes bounds and render/scene transforms and clears `bNeedsUpdateTransform`. | Reclassify from `NotRead` to `LayerAbsent("scene/render layer")` (or under `HeadlessPresentation`, leave `bNeedsReattach` set for `REATTACH_SCENE` and clear `bNeedsUpdateTransform` for `D`). | high | UNVERIFIED |
+| `particle_activation.rs:423` | `LOOPING_UNREAD` (`LoopingAkPlayingInfo` with zero `AkPlayingId` and non-null `SourceComponent`) | Exact native gate | `StopAudio`'s active-looping check requires a non-null `SourceComponent`, a non-zero `AkPlayingId`, and an active playback confirmation from `SourceComponent.IsPlaying`. Whenever `AkPlayingId` is `0` (even if `SourceComponent` is non-null), the check immediately treats the sound as not playing and skips posting an audio stop event. | Remove `NotRead` at `particle_activation.rs:423`: treat zero `AkPlayingId` as not playing (requiring both non-zero `AkPlayingId` and non-null `SourceComponent` before refusing with `LayerAbsent("an audio layer")`), zeroing `LoopingAkPlayingInfo` and clearing `bStartEventPlayed` cleanly. | high | UNVERIFIED |
+| `particle_activation.rs:450` | `PHYSX` (`PhysxParticleSystemRef` template swap) | PhysX / render config | Already read in `NATIVE_PARTICLE_ACTIVATION.md` section 2 step 1: `SetTemplate` queries `GetPhysxParticleSystem` on the template, substituting `PhysxParticleSystemRef` when `bLoadIfPhysXLevelN` matches the machine's PhysX tier (0, 1, or 2). Pure rendering/PhysX hardware tier selection. | Reclassify from `NotRead` to `LayerAbsent("PhysX / rendering config")` or supply an optional PhysX tier setting on `ParticleEngineFlags` (disabled leaves the template unchanged). | high | UNVERIFIED |
+| `particle_activation.rs:703` | `SetTemplate(None)` (clearing particle template) | Reflected state | Skips PhysX swap and post-load. When particles are disallowed outside the editor, clears `Template` to `None` and returns immediately. Otherwise marks `bIsViewRelevanceDirty`, skips the owner conditional update, clears `bWasCompleted`, resets active particle state when the receiver is not a template object (freeing emitter instances, clearing `SMComponents` and `SMMaterialInterfaces` if the template changed, clearing `bIsActive`, and running `StopAudio` on the previous template), clears `Template` to `None`, clears `bAcceptsLights`, zeroes `WarmupTime` to `0.0`, and returns without activating, initializing, or reattaching. | Replace `NotRead` at `particle_activation.rs:703` with the `SetTemplate(None)` path above. | high | UNVERIFIED |
+| `particle_activation.rs:756` | `ActivateSystem` with null `Template` | Reflected state | Returns as a no-op on template objects; when particles are disallowed or component `DetailMode` exceeds the system detail mode, skips straight to stamping `LastRenderTime`. Otherwise marks `bJustAttached` when requested, skips template-dependent delay and stop-audio work (`EmitterDelay`, `AudioEventDelay`, `StopAudio`), clears deactivation/completion/suppression flags and sets `bIsActive`, requests a deferred transform update if no render proxy exists, runs the empty-template initialization path (requiring empty `EmitterInstances`), sets `bHasBeenActivated`, performs owner/transform and LOD updates (resolving LOD level `0` when the template is null, or forcing fixed LOD method `1` and level `0` when forced lowest), checks non-zero `WarmupTime`, zeroes `AccumTickTime` to `0.0`, and stamps `LastRenderTime` with `WorldInfo.TimeSeconds`. | Replace `NotRead` at `particle_activation.rs:756` by allowing `activate_with` to accept an optional template and skipping template-only reads when `Template` is `None`. | high | UNVERIFIED |
+| `pickup_particles.rs:252` | `PARTICLES_REMOVAL` (`SpawnPickupParticles` with null `PickupParticles`) | Reflected state | Calls `DestroyPickupParticles` directly and returns: when `PickupParticleComponent` is non-null, detaches it from the pickup and clears `PickupParticleComponent` to `None`. | Replace `NotRead` at `pickup_particles.rs:252` by invoking the existing `DestroyPickupParticles` / `DetachComponent` cleanup and clearing `PickupParticleComponent` to `None`. | high | UNVERIFIED |
+| `pickup_particles.rs:315` | `A` (`SpawnPickupParticles` when rarity is `RARITY_Rainbow`) | DLC asset load | When `GlobalsDefinition.GetRarityRating` on `InventoryRarityLevel` returns `RARITY_Rainbow` (`7`), lazily loads and caches `GD_AnemonePackageDef.ItemSetDef_Anemone` (`DownloadableItemSetDefinition`). When loaded and its `RainbowRarityLocatorStickOverride` (`ParticleSystem`) is non-null, passes that template to `SetTemplate`; otherwise falls back to `PickupParticles`. | Replace `NotRead` at `pickup_particles.rs:315`: if `GD_AnemonePackageDef.ItemSetDef_Anemone` is preloaded/resident, use `RainbowRarityLocatorStickOverride` when non-null else `PickupParticles`; if the DLC package is absent, fall back to `PickupParticles`; if installed but unloaded, refuse as `LayerAbsent("ow-defs / Fight for Sanctuary DLC")`. | high | UNVERIFIED |
+| `pickup_rb.rs:258` | `NO_ASSET` (`InitializePickupForRBPhysics` without `SkeletalMeshComponent` or without `PhysicsAsset`) | PhysX / rigid body | When `CollisionComponent` is not a `SkeletalMeshComponent`, or `Inventory`, `InventoryDefinition`, or `InventoryDefinition.PhysicsAsset` is absent, calls `InitializeRBPhysics` (which dispatches directly to `Actor.InitRBPhys` — native analysis in `NATIVE_L5_LOOT_TOSS_AND_PICKUP_SPAWN.md` section 4.8 and decision `2026-12-04-32`, UNVERIFIED in game, pure PhysX rigid-body setup with zero script-visible writes when no physics scene exists) and then continues the remaining pickup writes (impact fields, collision channels, `PHYS_RigidBody`, spin/torque, and ragdoll collision timer). | Replace `NotRead` at `pickup_rb.rs:258` with `LayerAbsent("a physics layer (rigid bodies)")` by default; apply the logged at-rest physics no-op exception strictly within decision `2026-12-04-32` R3's approved scope (non-skeletal or no-`PhysicsAsset` `WillowItem` pickups on L5 when `#574`'s pickup-at-rest Off setting is enabled), then run the remaining non-physics writes. | high | UNVERIFIED |
+| `bone_transform.rs:67` | `FORCE_ATTACHED` (`SkeletalMeshComponent.ForceSkelUpdate` when `bAttached` is set) | Anim tick + pose + render | When `bAttached` is set: saves `LastRenderTime` and temporarily stamps it with `WorldInfo.TimeSeconds`; when the owner's level is visible, `Animations` is present, and `ParentAnimComponent` is absent, runs zero-dt `TickAnimNodes` and `TickMorphTargets`; runs `UpdateLOD`, zero-dt `UpdateSkelPose` (ignoring child bones), and `ConditionalUpdateTransform`; clears any deferred skeletal-update queue entry; and restores the saved `LastRenderTime`. | Replace `NotRead` at `bone_transform.rs:67`: preserve `LastRenderTime` across the update, route zero-dt animation ticking through `world::tree_ticks` when `Animations` is present and `ParentAnimComponent` is absent, route pose refresh through `world::skeletal` when installed, and classify render LOD, skinning, and deferred render-queue cleanup as `LayerAbsent("bone-transform / render layer")` or `HeadlessPresentation`. | high | UNVERIFIED |
+| `collision_setters.rs:152` | `OWNER_STEP` (`PrimitiveComponent.SetActorCollision` when `CollideActors` becomes `true` with `AlwaysCheckCollision` set and non-null `Owner`) | Spatial collision | Calls `Owner.FindTouchingActors`, querying the world's spatial actor collision hash for overlaps at the owner's location and rotation, updating `Touching`, and dispatching `Touch`/`EndTouch` events (consistent with `NATIVE_SHIELD_PENETRATION_AND_SETLOCATION.md` section 3 and `NATIVE_LINK1_TAIL_SETTERS.md`). | Reclassify `collision_setters.rs:152` from `NotRead` to `NotYet::layer_absent("spatial collision", ...)` (or invoke the spatial overlap query when the collision hash service is installed). | high | UNVERIFIED |
+| `tree_lookup.rs:153, 158` | `GATHER` (`SkeletalMeshComponent.FindAnimNode` when `AnimTickArray` fast path does not apply or a node has another outer) | Reflected graph walk | `SkeletalMeshComponent.FindAnimNode` delegates to `Animations.FindAnimNode` (returning `None` if `Animations` is absent). The fast path scans `SkelComponent.AnimTickArray` when `SkelComponent` is present, points to the same `Animations` root, and has a non-empty `AnimTickArray`. Otherwise it gathers reachable nodes via a cycle-guarded depth-first pre-order traversal (`GetNodes`) over each blend/tree node's `Children` array (`Anim` references) and returns the first node whose `NodeName` matches the full name, or `None`. Native performs no `Outer` or copy-membership check. | Replace `GATHER` `NotRead` at `tree_lookup.rs:153, 158` with the depth-first pre-order, cycle-guarded walk over `Animations` (`Children` `Anim` references), removing the artificial outer/copy restriction. | high | UNVERIFIED |
+| `tree_lookup.rs:180, 190` | `FOREIGN` (`SkeletalMeshComponent.FindSkelControl` on a tree or control outside the component's own copy) | Reflected list walk | `SkeletalMeshComponent.FindSkelControl` casts `Animations` to `AnimTree` and calls `AnimTree.FindSkelControl`: returns `None` for a `None` control name; otherwise walks `SkelControlLists` in array order and each entry's `ControlHead` / `NextControl` linked list, returning the first control whose `ControlName` matches the full name, or `None`. Native performs no `Outer` or copy-membership check. | Remove the `FOREIGN` `NotRead` at `tree_lookup.rs:180, 190` so any resident `AnimTree` (shared template or component-owned copy) walks `SkelControlLists` identically. | high | UNVERIFIED |
+| `attach_mesh.rs:296`, `component_setters.rs:158`, `particle_activation.rs:404, 677, 689`, `pickup_particles.rs:140, 271, 322`, `pickup_rb.rs:269`, `psc_color.rs:85`, `equip/particle_effect.rs:106, 144, 218, 222, 225, 245`, `bone_transform.rs:53` | 17 residency / harness-input / loader-discipline guards (including `FlagExpressionEvaluator` `EVALUATOR_CHILDREN_NOT_PROVEN` at `particle_effect.rs:222`) | Residency / harness | Observed load-free in native: `SetOwnerNoSee`, `BeginDeferredReattach`, `SetTemplate`, `ActivateSystem`, `SetColorParameter`, `SpawnPickupParticles` (outside `RARITY_Rainbow`), `InitializePickupForRBPhysics`, `ForceSkelUpdate`, `UpdateAnimations`, `EffectCollectionDefinition.GetParticleEffect`, and `FlagExpressionEvaluator.Evaluate` perform zero direct `LoadObject` calls — every referenced object and class is assumed resident. `FlagExpressionEvaluator.Evaluate` walks `FlagChain` (`Rule.FlagEvalConditional` entries holding `FlagEvalType`, `FlagDefinition`, and `TimeSeconds` initialization data) using `FlagChainOperator` short-circuiting and resolves `IRuleEngineOwner` / `RuleEngine` / `IFlagProvider` (`NATIVE_FLAG_EXPRESSION_EVALUATE.md` sections 2–4). **Caveat for `particle_effect.rs:222`:** the current Off `FlagExpressionEvaluator` implementation can still lazily load reached handles, so native load-freedom alone does not make `particle_effect.rs:222` load-free without transitive preflight. | Reclassify the 16 pure residency/harness guards from `NotYet::not_read` to `NotYet::layer_absent("ow-defs", ...)` / `NotYet::layer_absent("harness / world setup", ...)`; for `particle_effect.rs:222`, add transitive residency and loaded-code preflight over `FlagChain` (`FlagDefinition`, nested `EvaluationExpression`, `ContextResolverChain`, `ValueResolver`, `TimeSeconds` operands, and the context's rule-engine/flag-provider path) before reclassifying it to `LayerAbsent("ow-defs")`. | high | UNVERIFIED |
 
 ---
 
@@ -52,79 +53,106 @@ All recommendations below apply to `ParityMode::Off` only; `ParityMode::Referenc
 
 ### 1.1 `SkeletalMeshComponent.HideBoneByName(BoneName, PhysBodyOption)` (`attach_mesh.rs:140`)
 
-- **Native flow** (UNVERIFIED in game):
-  1. Calls `MatchRefBone(BoneName)`: returns `-1` if `BoneName` is `NAME_None`, `SkeletalMesh` is `None`, or `BoneName` does
-     not match any bone in `SkeletalMesh.RefSkeleton`. On `-1`, returns immediately as an exact no-op.
-  2. Calls `HideBone(BoneIndex, PhysBodyOption)`:
-     - Checks `BoneVisibilityStates` (reflected `ArrayProperty` of `EBoneVisibilityStatus` bytes on
-       `Engine.SkeletalMeshComponent`): if `SkeletalMesh != None` and
-       `BoneVisibilityStates.Num() != SkeletalMesh.RefSkeleton.Num()`, resizes `BoneVisibilityStates` to
-       `RefSkeleton.Num()` and initializes every entry to `1` (`BVS_Visible`).
-     - If `BoneIndex < SpaceBases.Num()`, zeroes the scale vector of `SpaceBases[BoneIndex]`.
-     - Sets **`BoneVisibilityStates[BoneIndex] = 2`** (`BVS_ExplicitlyHidden`).
-     - Rebuilds child visibility across `BoneVisibilityStates` in index order:
-       - Entries already set to `2` (`BVS_ExplicitlyHidden`) remain `2`.
-       - For every other bone, reads its parent index from `RefSkeleton`. When that parent index is non-zero and the
-         parent's visibility state is not `1`, sets the bone's state to `0` (`BVS_HiddenByParent`); otherwise sets it to
-         `1` (`BVS_Visible`). (Because the check tests `parent != 0` rather than the child's own index, neither bone `0`
-         nor its direct children whose parent index is `0` inherit `BVS_HiddenByParent` from bone `0`.)
+- **Native behavior** (UNVERIFIED in game):
+  1. Looks up `BoneName` in `SkeletalMesh.RefSkeleton` via `MatchRefBone`. When `BoneName` is `None`, `SkeletalMesh` is
+     absent, or no bone matches, returns immediately as a no-op.
+  2. On a match, updates reflected visibility and optional physics state:
+     - Checks the reflected `BoneVisibilityStates` byte array (`EBoneVisibilityStatus`) on `Engine.SkeletalMeshComponent`:
+       when `SkeletalMesh` is present and the array length differs from `RefSkeleton`'s bone count, resizes
+       `BoneVisibilityStates` to match the bone count and fills every slot with `1` (`BVS_Visible`).
+     - When the matched bone index lies within `SpaceBases`, zeroes that bone transform's scale vector.
+     - Marks the matched bone's `BoneVisibilityStates` entry as `2` (`BVS_ExplicitlyHidden`).
+     - Rebuilds descendant visibility across `BoneVisibilityStates` in bone-index order: entries already set to `2`
+       (`BVS_ExplicitlyHidden`) remain `2`; for every other bone, inspects its parent index in `RefSkeleton`. When that
+       parent index is non-zero and the parent's visibility state is not `1`, marks the bone `0` (`BVS_HiddenByParent`);
+       otherwise marks it `1` (`BVS_Visible`). Because this test checks whether the parent index is non-zero rather than
+       whether the child's own index is non-zero, neither bone `0` nor direct children whose parent index is `0` inherit
+       `BVS_HiddenByParent` from bone `0`.
      - Clears a native-only cached update frame stamp (no reflected property write).
-     - **Physics bodies (`PhysBodyOption != 0` and `PhysicsAssetInstance != None`):**
-       - `PhysBodyOption == 1` (`PBO_Term`): terminates rigid bodies at and below `BoneName` (`TermBodiesBelow`).
-       - `PhysBodyOption == 2` (`PBO_Disable`): disables rigid-body collision at and below `BoneName`
-         (`SetBlockRigidBody(false)`).
-       - When `PhysBodyOption == 0` (`PBO_None`) or `PhysicsAssetInstance == None`, performs no physics work.
+     - **Physics bodies:** only when `PhysBodyOption` is non-zero and `PhysicsAssetInstance` is present, option `1`
+       (`PBO_Term`) terminates rigid bodies at and below `BoneName` (`TermBodiesBelow`) and option `2` (`PBO_Disable`)
+       disables rigid-body collision at and below `BoneName` (`SetBlockRigidBody(false)`). When `PhysBodyOption` is `0`
+       (`PBO_None`) or `PhysicsAssetInstance` is absent, no physics work occurs.
 
 - **Recommended `ParityMode::Off` implementation:**
-  - Look up `BoneName` in the skeletal mesh's reference skeleton (`MatchRefBone`); return `Ok(())` on miss.
-  - Resize and update the reflected `BoneVisibilityStates` array per step 2 (and zero scale on `SpaceBases[BoneIndex]`
-    if `SpaceBases` is populated).
-  - Only when `PhysBodyOption != 0` and `PhysicsAssetInstance != None`, refuse with
+  - Look up `BoneName` in the skeletal mesh's reference skeleton (`MatchRefBone`); return cleanly on a miss.
+  - Resize and update the reflected `BoneVisibilityStates` array per step 2 (and zero the matching `SpaceBases` scale
+    vector when `SpaceBases` is populated).
+  - Refuse only when `PhysBodyOption` is non-zero and `PhysicsAssetInstance` is present, using
     `NotYet::layer_absent("HideBoneByName rigid-body teardown", "a physics layer (rigid bodies)", ...)`.
 
 ### 1.2 `Actor.AttachComponent` on an already-attached component (`attach_mesh.rs:176`)
 
-- **Native flow** (UNVERIFIED in game):
-  1. `Actor.AttachComponent(NewComponent)` guards `!bDeleteMe && !IsPendingKill() && NewComponent != None`.
-  2. Builds the actor's local-to-world matrix and optional orthonormalized lighting vector, then calls
-     `NewComponent.ConditionalAttach(World.Scene, this, LocalToWorld, LightingVector)`.
-  3. Inside `ConditionalAttach`, **if `NewComponent.bAttached` is set**, calls `NewComponent.ConditionalDetach()` first:
-     - **If `NewComponent.Owner == None`:** calls `NewComponent.Detach(false)`, clears `NewComponent.Scene = 0`, and
-       clears `NewComponent.Owner = None`.
-     - **If `NewComponent.Owner != None`:** calls `OldOwner.DetachComponent(NewComponent)` (which removes all copies of
-       `NewComponent` from `OldOwner.Components`, notifies the scene manager if it is a `PrimitiveComponent`, calls
-       `Detach(false)`, and clears `Scene` and `Owner`). If `bAttached` is somehow still set afterward, scans
-       `OldOwner.Components` for `SkeletalMeshComponent`s and recursively detaches `NewComponent` from nested
-       `SkeletalMeshComponent.Attachments`.
-  4. Continues with the attach: clears `bNeedsReattach` and `bNeedsUpdateTransform`, sets `Scene` and `Owner = this`,
-     sets parent transform and lighting, attaches to scene, appends `NewComponent` to `this.Components` (with no
-     duplicate check), and notifies the scene manager for `PrimitiveComponent`s.
+- **Native behavior** (UNVERIFIED in game):
+  1. `Actor.AttachComponent` returns early if the actor is marked for deletion (`bDeleteMe`), pending kill, or the
+     component argument is `None`.
+  2. Computes the actor's local-to-world transform and optional orthonormalized lighting vector, then enters component
+     attachment (`ConditionalAttach`).
+  3. Inside `ConditionalAttach`, when the component already has `bAttached` set, detaches it first (`ConditionalDetach`):
+     - **Without a prior `Owner`:** detaches the component from its scene and clears `Scene` and `Owner`.
+     - **With a prior `Owner`:** calls `DetachComponent` on the prior owner (which removes all occurrences of the
+       component from the prior owner's `Components`, notifies the scene manager for primitive components, detaches, and
+       clears `Scene` and `Owner`). If `bAttached` is still set afterwards (because the component was attached inside a
+       `SkeletalMeshComponent.Attachments` array rather than directly on `Components`), scans the prior owner's
+       `AllComponents` / `Components` for `SkeletalMeshComponent`s and invokes `SkeletalMeshComponent.DetachComponent`
+       across their `Attachments` until `bAttached` clears — removing the matching `Attachments` entry and clearing
+       `ParentAnimComponent` to `None` when the detached component is itself a `SkeletalMeshComponent` (matching
+       `NATIVE_L5_LOOT_TOSS_AND_PICKUP_SPAWN.md` section 4.5).
+  4. Proceeds with attaching to the target actor: clears `bNeedsReattach` and `bNeedsUpdateTransform`, sets `Scene` and
+     `Owner` to the target actor, sets parent transform and lighting, attaches to the scene, appends the component to
+     the target actor's `Components` (with no duplicate check), and notifies the scene manager for primitive components.
 
 - **Recommended `ParityMode::Off` implementation:**
-  - Replace `ATTACH_DETACH` (`NotRead`) by performing the detach cleanup before attaching: when `component.bAttached` is
-    set, if `component.Owner` is `Some(old_owner)`, remove every occurrence of `component` from `old_owner.Components`
-    (matching `NATIVE_L5_LOOT_TOSS_AND_PICKUP_SPAWN.md` section 4.5); clear `bAttached`, prior `Owner`, and `Scene` (for
-    both owned and ownerless components), then proceed with the existing empty-scene attach writes
-    (`bNeedsReattach = false`, `bNeedsUpdateTransform = false`, `Owner = Some(actor)`, append to `actor.Components`).
+  - Replace `ATTACH_DETACH` (`NotRead`) by performing detach cleanup before attaching when `bAttached` is set:
+    - If `Owner` is present, remove every occurrence of the component from the prior owner's `Components`, AND either
+      perform nested `SkeletalMeshComponent.Attachments` detach plus `ParentAnimComponent` cleanup (when the detached
+      component is a `SkeletalMeshComponent`) per `NATIVE_L5_LOOT_TOSS_AND_PICKUP_SPAWN.md` section 4.5, OR explicitly
+      refuse write-free with `NotYet::layer_absent("nested skeletal component detach", "scene detach", ...)` whenever any
+      skeletal mesh component on the prior owner still holds the component in `Attachments` so no stale `Attachments`
+      entry or `ParentAnimComponent` is left behind.
+    - Clear `bAttached`, prior `Owner`, and `Scene` (for both owned and ownerless components), then run the existing
+      empty-scene attach writes (clearing `bNeedsReattach` and `bNeedsUpdateTransform`, setting `Owner` to the target
+      actor, and appending to the target actor's `Components`).
 
 ---
 
-## 2. Deferred reattach and deferred transform updates (`component_setters.rs`, `particle_activation.rs`, `pickup_rb.rs`)
+## 2. Immediate component updates vs deferred reattach and transform updates (`component_setters.rs`, `particle_activation.rs`, `pickup_rb.rs`)
 
-Covers **12 sites** across three files: `component_setters.rs:163, 176, 271`, `particle_activation.rs:362, 365, 509, 513, 523, 525, 621`, and `pickup_rb.rs:245, 252`.
+Covers **12 sites** across three files, separated into **immediate** component updates (`particle_activation.rs:362, 365`)
+and **deferred** reattach/transform requests (`component_setters.rs:163, 176, 271`, `particle_activation.rs:509, 513,
+523, 525, 621`, `pickup_rb.rs:245, 252`).
+
+### 2.1 Immediate component update (`particle_activation.rs:362, 365`, `conditional_update`)
+
+- **Native behavior** (UNVERIFIED in game):
+  - During `SetTemplate` and `ActivateSystem`, when the particle component is updated directly on its owner
+    (`conditional_update`), the reattach branch is reached whenever the component is already attached and
+    `bNeedsReattach` is set — **regardless of whether `Owner` is static or has ticking disabled**.
+  - **Owned (`particle_activation.rs:362`)** and **ownerless with non-zero `Scene` (`particle_activation.rs:365`):**
+    detaches with reattach pending, clears and restores `Scene` and `Owner`, reattaches to `Scene`, clears both
+    `bNeedsReattach` and `bNeedsUpdateTransform`, and refreshes scene/render proxies.
+- **Recommended `ParityMode::Off` contract (distinct from deferred paths):**
+  - Do not gate `particle_activation.rs:362` on the static/tick-disabled owner predicate.
+  - Under the empty headless scene layer (`HeadlessPresentation`), clear `bNeedsReattach` and `bNeedsUpdateTransform` on
+    the component while preserving `Owner` (without render/physics proxy calls); without `HeadlessPresentation` (or when
+    strict scene-proxy fidelity is requested), reclassify both `L362` and `L365` from `NotRead` to
+    `LayerAbsent("scene/render layer")`.
+
+### 2.2 Deferred reattach and deferred transform updates (`component_setters.rs:163, 176, 271`, `particle_activation.rs:509, 513, 523, 525, 621`, `pickup_rb.rs:245, 252`)
 
 - **`ActorComponent.BeginDeferredReattach()`** (UNVERIFIED in game):
-  1. Sets `bNeedsReattach = true`.
-  2. **When `Owner` is `None`** (`REATTACH_SCENE`): performs a scoped reattach whenever the component is attached (or
-     does not recreate its proxy on transform updates) and holds a non-zero `Scene`: detaches with reattach pending,
-     saves and clears `Scene` and `Owner`, immediately restores `Scene` and `Owner`, reattaches to `Scene`, and notifies
-     the scene manager for `PrimitiveComponent`s. Reflected gameplay state is unchanged (`Scene` and `Owner` end up as
-     they started, and `bNeedsReattach` stays `true`); this is pure render/scene proxy recreation.
-  3. **When `Owner` is non-null** (`REATTACH_OWNER`): checks whether `Owner` is static or has ticking disabled while
-     remaining live and non-template (`bStatic` or `bTickIsDisabled` set, with `bDeleteMe`, pending-kill, and template
-     flags clear). When that holds, invokes **`Owner.ForceUpdateComponents(false)`**, which computes `Owner`'s
-     local-to-world transform and lighting vector and walks `Owner.Components` in index order, updating each non-null
-     component with collision updates disabled:
+  1. Sets `bNeedsReattach` to `true`.
+  2. **Without an `Owner` (`REATTACH_SCENE`, `component_setters.rs:176`, `particle_activation.rs:513`, `pickup_rb.rs:252`):**
+     performs a scoped reattach whenever the component is attached (or does not recreate its proxy on transform updates)
+     and holds a non-zero `Scene`: detaches with reattach pending, saves and clears `Scene` and `Owner`, immediately
+     restores `Scene` and `Owner`, reattaches to `Scene`, and notifies the scene manager for primitive components.
+     Reflected gameplay state is unchanged (`Scene` and `Owner` end as they started and `bNeedsReattach` remains `true`);
+     this is pure render/scene proxy recreation.
+  3. **With an `Owner` (`REATTACH_OWNER`, `component_setters.rs:163`, `particle_activation.rs:509`, `pickup_rb.rs:245`):**
+     checks whether `Owner` is static (`bStatic`) or has ticking disabled (`bTickIsDisabled`) while remaining live and
+     non-template (neither marked `bDeleteMe`, pending kill, nor a template object). When that predicate holds, invokes
+     **`Owner.ForceUpdateComponents(false)`**, which computes `Owner`'s local-to-world transform and lighting vector and
+     walks `Owner.Components` in index order, updating each non-null component with collision updates disabled:
      - Attached components marked `bNeedsReattach` detach with reattach pending, clear `Scene` and `Owner`, and reattach
        (clearing `bNeedsReattach` and `bNeedsUpdateTransform`, restoring `Scene` and `Owner`, and re-registering proxies).
      - Attached components marked only `bNeedsUpdateTransform` refresh their transform and bounds and clear
@@ -134,22 +162,22 @@ Covers **12 sites** across three files: `component_setters.rs:163, 176, 271`, `p
      - Each updated component then runs its non-collision post-update hook.
 
 - **`ActorComponent.BeginDeferredUpdateTransform()`** (UNVERIFIED in game):
-  1. Sets `bNeedsUpdateTransform = true`.
-  2. **When `Owner` is `None`** (`D`): if `bAttached` is set, refreshes bounds and scene/physics transform and clears
-     `bNeedsUpdateTransform` (pure render/scene transform update).
-  3. **When `Owner` is non-null** (`C2`): tests the exact same static/tick-disabled live non-template owner predicate as
-     `BeginDeferredReattach` and invokes **`Owner.ForceUpdateComponents(false)`**.
+  1. Sets `bNeedsUpdateTransform` to `true`.
+  2. **Without an `Owner` (`D`, `component_setters.rs:271`, `particle_activation.rs:525, 621`):** when `bAttached` is
+     set, refreshes bounds and scene/physics transform and clears `bNeedsUpdateTransform` (pure render/scene transform
+     update).
+  3. **With an `Owner` (`C2`, `particle_activation.rs:523`):** tests the exact same static/tick-disabled live non-template
+     owner predicate as `BeginDeferredReattach` and invokes **`Owner.ForceUpdateComponents(false)`**.
 
 - **Recommended `ParityMode::Off` implementation:**
-  - None of `REATTACH_OWNER`, `REATTACH_SCENE`, `C2`, or `D` is an unread native rule anymore.
+  - Reserve the static/tick-disabled live non-template owner predicate strictly for these deferred paths.
   - Under the empty headless scene layer (`HeadlessPresentation`, generalizing hub ruling R3 from decision `2026-12-05-06`):
     - **`REATTACH_OWNER` / `C2`:** walk `Owner.Components` in index order and clear `bNeedsReattach` and
       `bNeedsUpdateTransform` on each non-null component (matching `ForceUpdateComponents(false)`'s reflected flag
-      updates with zero render/physics proxy calls); or if strict scene-proxy fidelity is requested, reclassify from
-      `NotRead` to `LayerAbsent("scene/render layer")`.
+      updates with zero render/physics proxy calls); otherwise reclassify from `NotRead` to
+      `LayerAbsent("scene/render layer")`.
     - **`REATTACH_SCENE` / `D`:** reclassify from `NotRead` to `LayerAbsent("scene/render layer")` (or under
-      `HeadlessPresentation`, leave `bNeedsReattach = true` for `REATTACH_SCENE` and clear `bNeedsUpdateTransform = false`
-      for `D`).
+      `HeadlessPresentation`, keep `bNeedsReattach` set for `REATTACH_SCENE` and clear `bNeedsUpdateTransform` for `D`).
 
 ---
 
@@ -157,65 +185,64 @@ Covers **12 sites** across three files: `component_setters.rs:163, 176, 271`, `p
 
 ### 3.1 `LoopingAkPlayingInfo` predicate (`particle_activation.rs:423`, `LOOPING_UNREAD`)
 
-- **Native predicate** inside `ParticleSystemComponent.StopAudio` (UNVERIFIED in game):
-  - Checks `LoopingAkPlayingInfo` (holding `SourceComponent` and `AkPlayingId`): returns `true` only when
-    `SourceComponent` is non-null, `AkPlayingId` is non-zero, and `SourceComponent.IsPlaying(AkPlayingId)` succeeds.
-  - When `AkPlayingId` is `0` (even with a non-null `SourceComponent`), the check immediately returns `false`: no
-    looping sound is considered active and no audio stop event is posted.
-  - Afterward, `StopAudio` unconditionally clears `bStartEventPlayed = false` and zeroes both fields of
-    `LoopingAkPlayingInfo`.
-- **Recommended `ParityMode::Off` change:** remove `LOOPING_UNREAD` (`NotRead`) at `particle_activation.rs:423`; set
-  `holds = id != 0 && source.is_some()` (so only a non-zero `AkPlayingId` paired with a non-null `SourceComponent`
-  triggers `LayerAbsent("an audio layer")`).
+- **Native behavior** inside `ParticleSystemComponent.StopAudio` (UNVERIFIED in game):
+  - Inspects `LoopingAkPlayingInfo` (holding `SourceComponent` and `AkPlayingId`): considers a looping sound active only
+    when `SourceComponent` is non-null, `AkPlayingId` is non-zero, and `SourceComponent.IsPlaying` confirms playback for
+    that id.
+  - Whenever `AkPlayingId` is `0` (even with a non-null `SourceComponent`), no looping sound is considered active and no
+    audio stop event is posted.
+  - Afterward, `StopAudio` unconditionally clears `bStartEventPlayed` and zeroes both fields of `LoopingAkPlayingInfo`.
+- **Recommended `ParityMode::Off` change:** remove `LOOPING_UNREAD` (`NotRead`) at `particle_activation.rs:423`; require
+  both a non-zero `AkPlayingId` and a non-null `SourceComponent` before refusing with `LayerAbsent("an audio layer")`,
+  allowing zero `AkPlayingId` to zero `LoopingAkPlayingInfo` and clear `bStartEventPlayed` cleanly.
 
 ### 3.2 PhysX template swap (`particle_activation.rs:450`, `PHYSX`)
 
-- Already read in `NATIVE_PARTICLE_ACTIVATION.md` section 2 step 1: `SetTemplate` calls
-  `NewTemplate.GetPhysxParticleSystem()`, which replaces `NewTemplate` with `PhysxParticleSystemRef` when
-  `bLoadIfPhysXLevelN` matches the machine's PhysX tier (0, 1, or 2).
+- Already read in `NATIVE_PARTICLE_ACTIVATION.md` section 2 step 1: `SetTemplate` queries `GetPhysxParticleSystem` on the
+  incoming template, substituting `PhysxParticleSystemRef` when `bLoadIfPhysXLevelN` matches the machine's PhysX tier
+  (`0`, `1`, or `2`).
 - **Recommended `ParityMode::Off` change:** reclassify from `NotRead` to `LayerAbsent("PhysX / rendering config")` or
-  add an optional `physx_level: Option<u8>` setting to `ParticleEngineFlags` (`None` = PhysX disabled -> no swap).
+  add an optional PhysX tier setting to `ParticleEngineFlags` (with PhysX disabled leaving the incoming template
+  unchanged).
 
 ### 3.3 `ParticleSystemComponent.SetTemplate(None)` (`particle_activation.rs:703`)
 
-- **Native flow when `NewTemplate == None`** (UNVERIFIED in game):
-  1. Skips the PhysX swap and `ConditionalPostLoad`.
-  2. If `!particles_allowed && !is_editor`: writes `Template = None` and returns immediately.
-  3. Writes `bIsViewRelevanceDirty = true`.
-  4. Skips the owner conditional update (`NewTemplate == None`).
-  5. Writes `bWasCompleted = false`; computes `changed = (old_template != None)`.
-  6. If `!IsTemplate()`: calls `ResetParticles(changed)` (resets/frees `EmitterInstances` — `LayerAbsent` if non-empty;
-     when `changed`, clears `SMComponents` and `SMMaterialInterfaces`; clears `bIsActive = false`; runs `StopAudio` on
-     `old_template`).
-  7. Writes `Template = None`.
-  8. Clears **`bAcceptsLights = false`**, writes **`WarmupTime = 0.0`**, and **returns** (skips `ActivateSystem`,
-     `InitializeSystem`, `LODSettings`, and `BeginDeferredReattach`).
-- **Recommended `ParityMode::Off` change:** implement steps 1-8 directly at `particle_activation.rs:703`, removing `NotRead`.
+- **Native behavior when clearing the template to `None`** (UNVERIFIED in game):
+  1. Skips the PhysX template swap and post-load.
+  2. When particles are disallowed outside the editor, clears `Template` to `None` and returns immediately.
+  3. Sets `bIsViewRelevanceDirty` to `true`, skips the owner conditional update, and clears `bWasCompleted`.
+  4. When the receiver is not a template object, resets active particle state (`ResetParticles` with whether the template
+     changed from a prior non-null template): frees emitter instances (`LayerAbsent` if non-empty), clears `SMComponents`
+     and `SMMaterialInterfaces` when the template changed, clears `bIsActive`, and runs `StopAudio` against the previous
+     template.
+  5. Clears `Template` to `None`, clears `bAcceptsLights`, resets `WarmupTime` to `0.0`, and returns without activating,
+     initializing, adjusting LOD settings, or requesting deferred reattach.
+- **Recommended `ParityMode::Off` change:** implement the null-template sequence above directly at
+  `particle_activation.rs:703`, removing `NotRead`.
 
-### 3.4 `ParticleSystemComponent.ActivateSystem` with `Template == None` (`particle_activation.rs:756`)
+### 3.4 `ParticleSystemComponent.ActivateSystem` with null `Template` (`particle_activation.rs:756`)
 
-- **Native flow when `this.Template == None`** (UNVERIFIED in game):
-  1. Step 0 (template object): returns immediately (no-op).
-  2. Step 1 (`!particles_allowed || DetailMode > system_detail_mode`): jumps to step 13 (`LastRenderTime`).
-  3. Step 2 (game-thread LOD): `DetermineLODLevelForLocation` returns `0` when `Template == None` (no player view read).
-  4. Step 3: if `bFlagAsJustAttached`, sets `bJustAttached = true`.
-  5. Step 4 (`Template != None` block): **completely skipped** — `EmitterDelay`, `AudioEventDelay`, and `StopAudio` are
-     not touched.
-  6. Step 5: snapshots `w = bWasDeactivated`, clears `bWasCompleted`, `bSuppressSpawning`, `bWasDeactivated`, sets
-     `bIsActive = true`.
-  7. Step 6: if no render proxy, calls `BeginDeferredUpdateTransform()`.
-  8. Step 7: if `EmitterInstances` is empty (or editor), calls `InitializeSystem()` (which returns without allocating
-     instances when `Template == None`, clearing `AccumTickTime = 0.0` if `bAttached`); if `EmitterInstances` is
-     non-empty, `LayerAbsent("a particle simulation layer")`.
-  9. Step 8: sets `bHasBeenActivated = true`.
-  10. Step 9: computes `automatic`: if `bOverrideLODMethod`, `LODMethod != 1`; else `false` (because `Template == None`).
-  11. Step 10: runs the owner conditional update (or ownerless `bAttached` transform update if `w` was set).
-  12. Step 11: if `force_lowest`, sets `bOverrideLODMethod = true`, `LODMethod = 1`, and applies LOD level `0`; else if
-      `automatic && game_thread_lod`, applies LOD level `0`.
-  13. Step 12-13: if `WarmupTime != 0.0`, `LayerAbsent("a particle simulation layer")`; sets `AccumTickTime = 0.0`,
-      updates render/audio bookkeeping, and writes `LastRenderTime = WorldInfo.TimeSeconds`.
+- **Native behavior when `Template` is `None`** (UNVERIFIED in game):
+  - **Template objects:** returns immediately with no state changes.
+  - **Particles disallowed or detail-mode gated:** when particles are disallowed or the component's `DetailMode` exceeds
+    the active system detail mode, skips activation work and only stamps `LastRenderTime` with `WorldInfo.TimeSeconds`.
+  - **Activation flags and skipped template setup:** when requested by `bFlagAsJustAttached`, sets `bJustAttached` to
+    `true`. All template-dependent delay and audio teardown steps (`EmitterDelay`, `AudioEventDelay`, and `StopAudio`)
+    are skipped when `Template` is `None`. Records whether `bWasDeactivated` was set before clearing `bWasCompleted`,
+    `bSuppressSpawning`, and `bWasDeactivated`, and setting `bIsActive` to `true`.
+  - **Deferred transform and initialization:** when no render proxy exists, requests a deferred transform update. When
+    `EmitterInstances` is empty (or in the editor), runs the null-template initialization path (allocating no instances
+    and zeroing `AccumTickTime` to `0.0` when `bAttached` is set); non-empty `EmitterInstances` requires a particle
+    simulation layer (`LayerAbsent("a particle simulation layer")`). Marks `bHasBeenActivated` as `true`.
+  - **Owner update, LOD selection, and warmup:** runs the owner conditional update (or, when ownerless and `bAttached`,
+    performs the transform update if `bWasDeactivated` was previously set). With `Template` absent, automatic LOD
+    selection applies only when `bOverrideLODMethod` is set and `LODMethod` is not `1` (fixed), resolving to LOD level
+    `0` without reading a player view; if forced to the lowest LOD, sets `bOverrideLODMethod` to `true`, sets `LODMethod`
+    to `1`, and applies LOD level `0`. If `WarmupTime` is non-zero, requires a particle simulation layer (`LayerAbsent`).
+    Finally zeroes `AccumTickTime` to `0.0`, performs render/audio bookkeeping, and stamps `LastRenderTime` with
+    `WorldInfo.TimeSeconds`.
 - **Recommended `ParityMode::Off` change:** remove `NotRead` at `particle_activation.rs:756` and allow `activate_with`
-  to take `Option<ObjRef>` for `Template`, skipping the `Template`-only reads when `None`.
+  to accept an optional `Template`, skipping the template-only reads and delay/audio steps when `Template` is `None`.
 
 ---
 
@@ -223,45 +250,47 @@ Covers **12 sites** across three files: `component_setters.rs:163, 176, 271`, `p
 
 ### 4.1 `WillowPickup.SpawnPickupParticles()` (`pickup_particles.rs:252, 315`)
 
-- **`PickupParticles == None` (`PARTICLES_REMOVAL`, `pickup_particles.rs:252`)** (UNVERIFIED in game):
-  - Calls `this.DestroyPickupParticles()` and returns immediately.
-  - `DestroyPickupParticles()` checks `if PickupParticleComponent != None`: calls
-    `this.DetachComponent(PickupParticleComponent)` (removing all copies from `Components`, detaching, clearing `Owner`
-    and `Scene`) and sets `PickupParticleComponent = None` (confirming `NATIVE_L5_LOOT_TOSS_AND_PICKUP_SPAWN.md` section
-    4.8).
-  - **Recommended Off change:** replace `NotRead` with calling the `DestroyPickupParticles` / `DetachComponent` path.
+- **Null `PickupParticles` (`PARTICLES_REMOVAL`, `pickup_particles.rs:252`)** (UNVERIFIED in game):
+  - Calls `DestroyPickupParticles` and returns immediately: when `PickupParticleComponent` is non-null, detaches it via
+    `DetachComponent` (removing all copies from `Components`, detaching, and clearing `Owner` and `Scene`) and clears
+    `PickupParticleComponent` to `None` (consistent with `NATIVE_L5_LOOT_TOSS_AND_PICKUP_SPAWN.md` section 4.8).
+  - **Recommended Off change:** replace `NotRead` with calling the existing `DestroyPickupParticles` / `DetachComponent`
+    path.
 
 - **`RARITY_Rainbow` (`A`, `pickup_particles.rs:315`)** (UNVERIFIED in game):
-  - When `GlobalsDefinition` exists and `GlobalsDefinition.GetRarityRating(InventoryRarityLevel)` equals `RARITY_Rainbow`
-    (enum value `7`):
+  - When `GlobalsDefinition` exists and `GlobalsDefinition.GetRarityRating` on `InventoryRarityLevel` equals
+    `RARITY_Rainbow` (enum value `7`):
     1. Checks a static cache for `GD_AnemonePackageDef.ItemSetDef_Anemone` (`DownloadableItemSetDefinition`, from the
-       *Commander Lilith & the Fight for Sanctuary* DLC); if null, attempts to load it by name via `StaticLoadObject`.
-    2. If the cached `ItemSetDef_Anemone` is non-null AND its **`RainbowRarityLocatorStickOverride`** (`ObjectProperty`
-       of `ParticleSystem`) is non-null, passes **`RainbowRarityLocatorStickOverride`** to `SetTemplate` instead of
-       `this.PickupParticles`.
-    3. Otherwise (DLC not installed / load failed / override field is `None`), falls back to `this.PickupParticles`.
-  - **Recommended Off change:** replace `NotRead` with checking whether `GD_AnemonePackageDef.ItemSetDef_Anemone` is
-    preloaded/resident: if resident and `RainbowRarityLocatorStickOverride != None`, use it; if the DLC package is not
-    installed, fall back to `this.PickupParticles`; if the DLC package is installed but not preloaded, refuse as
+       *Commander Lilith & the Fight for Sanctuary* DLC); if not yet cached, attempts to load it by name via
+       `StaticLoadObject`.
+    2. When the cached `ItemSetDef_Anemone` is present and its `RainbowRarityLocatorStickOverride` (`ParticleSystem`)
+       field is non-null, passes `RainbowRarityLocatorStickOverride` to `SetTemplate` instead of `PickupParticles`.
+    3. Otherwise (DLC not installed, load failed, or override field is `None`), falls back to `PickupParticles`.
+  - **Recommended Off change:** replace `NotRead` by checking whether `GD_AnemonePackageDef.ItemSetDef_Anemone` is
+    preloaded/resident: if resident and `RainbowRarityLocatorStickOverride` is non-null, use it; if the DLC package is
+    not installed, fall back to `PickupParticles`; if the DLC package is installed but not preloaded, refuse as
     `NotYet::layer_absent("ow-defs", ...)`.
 
 ### 4.2 `WillowPickup.InitializePickupForRBPhysics()` without a `PhysicsAsset` (`pickup_rb.rs:258`, `NO_ASSET`)
 
-- **Native flow** (UNVERIFIED in game):
-  - Inside `InitializePickupForRBPhysics`, when `CollisionComponent` is **not** a `SkeletalMeshComponent`, OR
-    `Inventory == None`, OR `Inventory.GetInventoryDefinition() == None`, OR `InventoryDefinition.PhysicsAsset == None`:
-    - Calls `this.InitializeRBPhysics()`, which dispatches to **`Actor.InitRBPhys()`** (already confirmed in
-      `NATIVE_L5_LOOT_TOSS_AND_PICKUP_SPAWN.md` section 4.8, decision `2026-12-04-32` — pure PhysX rigid-body setup with
-      zero reflected script-visible writes).
-    - Execution then continues directly through the remaining steps of `InitializePickupForRBPhysics`: copies
-      `DropImpactEffectMax`/`Delay`/`VelocityAkRtpc`/`Threshold`, enables `bNotifyRigidBodyCollision`, configures
-      `RBChannel` and the nine `RBCollideWithChannels` bits, calls `SetPhysics(PHYS_RigidBody)`, applies spin draws or
-      `Torque` (`bTorqueTemporary`), and sets the `EnableRagdollCollision` timer.
-- **Recommended `ParityMode::Off` change:** replace `NO_ASSET` (`NotRead`) at `pickup_rb.rs:258` with the hub's at-rest
-  physics ruling (`#574` and decision `2026-12-04-32` R3): skip the `SkeletalMeshComponent` asset-branch writes
-  (`PhysicsWeight`, `PhysicsAsset`, `bHasPhysicsAssetInstance`), log the physics-layer at-rest note for
-  `InitializeRBPhysics`, and run the remaining non-physics writes (or refuse as
-  `NotYet::layer_absent("a physics layer (rigid bodies)")` when strict PhysX is requested).
+- **Native behavior** (UNVERIFIED in game):
+  - When `CollisionComponent` is not a `SkeletalMeshComponent`, or `Inventory`, `Inventory.GetInventoryDefinition()`, or
+    `InventoryDefinition.PhysicsAsset` is absent:
+    - Calls `InitializeRBPhysics`, which dispatches to **`Actor.InitRBPhys`** (recorded via native analysis in
+      `NATIVE_L5_LOOT_TOSS_AND_PICKUP_SPAWN.md` section 4.8 and decision `2026-12-04-32`, UNVERIFIED in the running game
+      — pure PhysX rigid-body setup with zero script-visible writes when no physics scene exists).
+    - Execution then continues through the remaining pickup setup steps: copies `DropImpactEffectMax`,
+      `DropImpactEffectDelay`, `DropImpactEffectVelocityAkRtpc`, and `DropImpactEffectThreshold`, enables
+      `bNotifyRigidBodyCollision`, configures `RBChannel` and the nine `RBCollideWithChannels` bits, sets physics to
+      `PHYS_RigidBody`, applies spin draws or `Torque` (clearing `bTorqueTemporary` when used), and starts the
+      `EnableRagdollCollision` timer.
+- **Recommended `ParityMode::Off` change:** replace `NO_ASSET` (`NotRead`) at `pickup_rb.rs:258` with
+  `NotYet::layer_absent("a physics layer (rigid bodies)")` by default. Apply the logged at-rest physics no-op exception
+  **strictly within decision `2026-12-04-32` R3's approved scope** (non-skeletal or no-`PhysicsAsset` `WillowItem`
+  pickups on L5 when `#574`'s explicit pickup-at-rest Off setting is enabled): only in that approved R3 case, skip the
+  skeletal physics-asset writes (`PhysicsWeight`, `PhysicsAsset`, `bHasPhysicsAssetInstance`), log the physics-layer
+  at-rest note for `InitializeRBPhysics`, and run the remaining non-physics writes. Outside that approved R3 scope (or
+  whenever the at-rest setting is disabled), keep the `LayerAbsent("a physics layer (rigid bodies)")` refusal.
 
 ---
 
@@ -269,81 +298,82 @@ Covers **12 sites** across three files: `component_setters.rs:163, 176, 271`, `p
 
 ### 5.1 `SkeletalMeshComponent.ForceSkelUpdate()` when `bAttached` is set (`bone_transform.rs:67`, `FORCE_ATTACHED`)
 
-- **Native flow** (UNVERIFIED in game):
-  1. If `!bAttached`: returns immediately (already implemented).
-  2. Saves `LastRenderTime` and temporarily overwrites `LastRenderTime = WorldInfo.TimeSeconds` so visibility checks
-     treat the mesh as rendered this frame.
-  3. Checks `ShouldTickAnimNodes` (owner's level is visible/active) && `Animations != None` &&
-     `ParentAnimComponent == None`:
-     - Calls **`TickAnimNodes(0.0)`**: builds/updates `AnimTickArray` weights, flips `bRelevant` (firing
-       `OnBecomeRelevant`/`OnCeaseRelevant` notifications), ticks each relevant node with `DeltaTime = 0.0`, ticks
-       `AnimTickArray` non-tree entries, and ticks `SkelControl`s with `DeltaTime = 0.0`.
-     - Calls **`TickMorphTargets(0.0)`** (updates active morph targets if present).
-  4. Calls **`UpdateLOD()`** (selects skeletal mesh LOD level from camera/render settings).
-  5. Calls **`UpdateSkelPose(DeltaTime = 0.0, bIgnoreChildBones = true)`** (evaluates `LocalAtoms` / `SpaceBases`,
-     updates attached sockets/components, blends physics if `PhysicsAssetInstance != None`).
-  6. Calls **`ConditionalUpdateTransform()`** (updates component bounds and scene/render transform).
-  7. If the deferred skeletal-update bit is set and the world holds a deferred-skel-update queue, removes `this` from
-     that queue and clears the bit.
-  8. Restores the saved `LastRenderTime`.
-- **Recommended `ParityMode::Off` change:** replace `FORCE_ATTACHED` (`NotRead`) by preserving `LastRenderTime`
-  (temporarily stamping `WorldInfo.TimeSeconds` during the update and restoring the saved value afterward), routing
-  step 3 through `world::tree_ticks` (zero-dt tick) when `Animations` is non-null and `ParentAnimComponent` is `None`,
-  routing step 5 through the bone-transform layer (`world::skeletal`) when installed, and treating render LOD, skinning,
-  and deferred-queue removal as `LayerAbsent("bone-transform / render layer")` (or `HeadlessPresentation` when no render
-  layer is attached).
+- **Native behavior** (UNVERIFIED in game):
+  1. When `bAttached` is clear, returns immediately (already implemented).
+  2. Saves `LastRenderTime` and temporarily stamps it with `WorldInfo.TimeSeconds` so visibility checks treat the mesh as
+     rendered this frame.
+  3. When the owner's level is visible/active (`ShouldTickAnimNodes`), `Animations` is present, and `ParentAnimComponent`
+     is absent:
+     - Runs zero-dt `TickAnimNodes`: updates `AnimTickArray` weights, flips `bRelevant` (firing `OnBecomeRelevant` /
+       `OnCeaseRelevant` notifications), ticks each relevant node with delta time `0.0`, ticks non-tree `AnimTickArray`
+       entries, and ticks `SkelControl`s with delta time `0.0`.
+     - Runs zero-dt `TickMorphTargets` to update active morph targets if present.
+  4. Runs `UpdateLOD` (selecting skeletal mesh LOD from camera/render settings), zero-dt `UpdateSkelPose` with child-bone
+     ignoring enabled (evaluating `LocalAtoms` / `SpaceBases`, updating attached sockets/components, and blending physics
+     when `PhysicsAssetInstance` is present), and `ConditionalUpdateTransform` (updating bounds and scene/render
+     transforms).
+  5. Removes the component from the world's deferred skeletal-update queue and clears its pending deferred-update flag if
+     set.
+  6. Restores the saved `LastRenderTime`.
+- **Recommended `ParityMode::Off` change:** replace `FORCE_ATTACHED` (`NotRead`) by preserving `LastRenderTime` across
+  the update (stamping `WorldInfo.TimeSeconds` during the update and restoring the saved value afterward), routing step 3
+  through `world::tree_ticks` (zero-dt) when `Animations` is present and `ParentAnimComponent` is absent, routing pose
+  evaluation through `world::skeletal` when installed, and classifying render LOD, skinning, and deferred-queue cleanup
+  as `LayerAbsent("bone-transform / render layer")` (or `HeadlessPresentation` when no render layer is attached).
 
 ### 5.2 `PrimitiveComponent.SetActorCollision` owner step (`collision_setters.rs:152`, `OWNER_STEP`)
 
-- **Native flow** (UNVERIFIED in game):
-  - When `CollideActors` changes AND the new `CollideActors` is `true` AND `AlwaysCheckCollision` is `true` AND
-    `Owner != None`: calls **`Owner.FindTouchingActors()`** — the exact spatial collision-hash overlap query documented
-    for `Actor.SetCollision` in `NATIVE_GAMEPLAY_BALANCE_SKILLS_AND_VM_GAPS.md` section 3.1 (decision `2026-12-05-118`).
+- **Native behavior** (UNVERIFIED in game):
+  - When `CollideActors` changes to `true` while `AlwaysCheckCollision` is `true` and `Owner` is present, invokes
+    **`Owner.FindTouchingActors`** (already noted in `NATIVE_LINK1_TAIL_SETTERS.md` and matching the spatial overlap
+    query documented in `NATIVE_SHIELD_PENETRATION_AND_SETLOCATION.md` section 3): queries the world's spatial actor
+    collision hash at the owner's location and rotation, adds newly overlapping actors to `Touching` and dispatches
+    `Touch`, and removes ended overlaps with `EndTouch`. When both the collision hash and `Touching` are empty, this
+    produces zero writes and zero events.
 - **Recommended `ParityMode::Off` change:** reclassify `collision_setters.rs:152` from `NotYet::not_read` to
   `NotYet::layer_absent("PrimitiveComponent.SetActorCollision: Owner.FindTouchingActors", "spatial collision", ...)` (or
-  invoke the spatial overlap query when the collision service is active).
+  invoke the spatial overlap query when the spatial collision service is active).
 
 ### 5.3 `SkeletalMeshComponent.FindAnimNode` (`GATHER`) and `FindSkelControl` (`FOREIGN`) (`tree_lookup.rs:153, 158, 180, 190`)
 
 - **`FindAnimNode(NodeName)`** (UNVERIFIED in game):
-  - `SkeletalMeshComponent.FindAnimNode` forwards directly to `Animations.FindAnimNode(NodeName)` (returning `None` if
-    `Animations == None`).
-  - Inside `AnimNode.FindAnimNode(NodeName)`:
-    1. **Fast path:** if `SkelComponent != None && SkelComponent.Animations == this && SkelComponent.AnimTickArray.Num() > 0`,
-       linearly scans `SkelComponent.AnimTickArray` and returns the first node whose `NodeName == NodeName` (whole
-       `FName`), else `None`.
-    2. **Gather fallback (`GATHER`):** otherwise allocates a temporary `Nodes` array, increments a global traversal tag
-       (`SearchTag`), and calls virtual **`this.GetNodes(Nodes)`**:
-       - `AnimNode.GetNodes`: if `node.SearchTag != GlobalSearchTag`, stamps `node.SearchTag = GlobalSearchTag` and
-         appends `node` to `Nodes`.
-       - `AnimNodeBlendBase.GetNodes` (inherited by `AnimTree` and blend nodes): stamps `SearchTag`, appends `this` to
-         `Nodes`, and iterates `Children` in array order, visiting each non-null child's `Anim` node recursively.
-       - Linearly scans `Nodes` in order and returns the first node whose `NodeName == NodeName` (whole `FName`), else
-         `None`.
+  - `SkeletalMeshComponent.FindAnimNode` delegates directly to `Animations.FindAnimNode` (returning `None` when
+    `Animations` is absent).
+  - Inside `AnimNode.FindAnimNode`:
+    1. **Fast path:** when `SkelComponent` is present, its `Animations` points to this root node, and `AnimTickArray` is
+       non-empty, scans `AnimTickArray` in order and returns the first node whose `NodeName` matches the full requested
+       name, or `None`.
+    2. **Gather fallback (`GATHER`):** otherwise gathers all reachable nodes in depth-first pre-order using a
+       per-traversal cycle-guard tag (`SearchTag`) via `GetNodes`: plain `AnimNode`s visit themselves once, while
+       `AnimNodeBlendBase` / `AnimTree` nodes visit themselves once and then recurse through each non-null child's `Anim`
+       reference in `Children` array order. Returns the first gathered node whose `NodeName` matches the full requested
+       name, or `None`.
   - **No `Outer` or copy-membership check exists anywhere in native.**
 
 - **`FindSkelControl(ControlName)`** (UNVERIFIED in game):
-  - `SkeletalMeshComponent.FindSkelControl` casts `Animations` to `AnimTree` (returning `None` if `Animations == None`
-    or not an `AnimTree`) and calls `AnimTree.FindSkelControl(ControlName)`.
-  - Inside `AnimTree.FindSkelControl(ControlName)`:
-    1. If `ControlName == NAME_None`, returns `None`.
-    2. Walks `SkelControlLists` in array order, following each entry's `ControlHead` and `NextControl` chain until
-       `None`, returning the first control whose `ControlName` matches the requested whole `FName`, else `None`.
+  - `SkeletalMeshComponent.FindSkelControl` casts `Animations` to `AnimTree` (returning `None` when `Animations` is
+    absent or not an `AnimTree`) and delegates to `AnimTree.FindSkelControl`.
+  - Inside `AnimTree.FindSkelControl`: returns `None` when the requested control name is `None`; otherwise walks
+    `SkelControlLists` in array order and follows each entry's `ControlHead` and `NextControl` chain until `None`,
+    returning the first control whose `ControlName` matches the full requested name, or `None`.
   - **No `Outer` or copy-membership check exists anywhere in native.**
 
 - **Recommended `ParityMode::Off` change (`tree_lookup.rs:153, 158, 180, 190`):**
-  - Remove both `GATHER` and `FOREIGN` `NotRead` stops and drop the artificial `Outer == component` / `TreeLookups`
-    copy-membership restriction.
-  - For `FindAnimNode`: use the `AnimTickArray` fast path when `SkelComponent != None && SkelComponent.Animations == Animations && !AnimTickArray.is_empty()` (matching the native fast-path check above); otherwise run a depth-first pre-order, cycle-guarded walk starting at `Animations` over `Children[*].Anim`, returning the first match on `NodeName`.
-  - For `FindSkelControl`: walk `SkelControlLists[*].ControlHead` -> `NextControl` directly on any resident `AnimTree`.
+  - Remove both `GATHER` and `FOREIGN` `NotRead` stops and drop the artificial `Outer` / `TreeLookups` copy-membership
+    restriction.
+  - For `FindAnimNode`: use the `AnimTickArray` fast path when `SkelComponent` is present, points to `Animations`, and
+    has a non-empty `AnimTickArray`; otherwise run a depth-first pre-order, cycle-guarded walk starting at `Animations`
+    over `Children`'s `Anim` references and return the first match on `NodeName`.
+  - For `FindSkelControl`: walk `SkelControlLists` (`ControlHead` and `NextControl` chains) directly on any resident
+    `AnimTree`.
 
 ---
 
 ## 6. Load-free residency & harness-service guards (17 sites across 7 files)
 
 The 17 listed residency and harness-service `NotRead` sites across 7 of the 10 target files were read in
-`Borderlands2.exe` and observed to have **zero `LoadObject` calls** in native (every referenced definition, component,
-template, and evaluator is assumed already resident in memory; UNVERIFIED in the running game):
+`Borderlands2.exe` and observed to have **zero direct `LoadObject` calls** in native (every referenced definition,
+component, template, and evaluator is assumed already resident in memory; UNVERIFIED in the running game):
 
 - `attach_mesh.rs:296` (`plan_owner_no_see`: component not loaded)
 - `component_setters.rs:158` (`REATTACH_OWNER_NOT_LOADED`)
@@ -351,12 +381,28 @@ template, and evaluator is assumed already resident in memory; UNVERIFIED in the
 - `pickup_particles.rs:140, 271, 322` (`UNLOADED_DEFINITION`, `G` `ParticlePreload` harness service, `B` template not loaded)
 - `pickup_rb.rs:269` (`UNLOADED_DEFINITION`)
 - `psc_color.rs:85` (`NOT_LOADED` — `ParticleSystemComponent.SetColorParameter` confirmed pure `InstanceParameters` scan/append with zero `LoadObject`)
-- `equip/particle_effect.rs:106, 144, 218, 222, 225, 245` (`COLLECTION_NOT_LOADED`, `EVALUATOR_NOT_LOADED`, `EVALUATOR_CHILDREN_NOT_PROVEN`, `EVALUATOR_CODE_NOT_LOADED`) — both `EffectCollectionDefinition.GetParticleEffect` and `FlagExpressionEvaluator.Evaluate` were read in full and perform zero `LoadObject` calls (`FlagExpressionEvaluator.Evaluate` walks `Expressions` with OR/AND short-circuiting, queries `IFlagManager` / dynamic `FlagDefinition` evaluation, and evaluates `TimeThreshold` via `EvaluateInitializationData`)
+- `equip/particle_effect.rs:106, 144, 218, 222, 225, 245` (`COLLECTION_NOT_LOADED`, `EVALUATOR_NOT_LOADED`, `EVALUATOR_CHILDREN_NOT_PROVEN`, `EVALUATOR_CODE_NOT_LOADED`):
+  - Both `EffectCollectionDefinition.GetParticleEffect` and `FlagExpressionEvaluator.Evaluate` perform zero direct
+    `LoadObject` calls in native. Per `NATIVE_FLAG_EXPRESSION_EVALUATE.md` sections 2–4, `FlagExpressionEvaluator.Evaluate`
+    walks `FlagChain` (`Rule.FlagEvalConditional` entries holding `FlagEvalType`, `FlagDefinition`, and `TimeSeconds`
+    initialization data), combines results with `FlagChainOperator` (`CEOP_Or` / `CEOP_And`) short-circuiting, resolves
+    the context's `IRuleEngineOwner` / `RuleEngine` / `IFlagProvider` flag store, and on the definition path evaluates
+    `FlagDefinition`'s `EvaluationExpression`, `ContextResolverChain`, and `ValueResolver`.
+  - **Transitive load-freedom requirement for `particle_effect.rs:222` (`EVALUATOR_CHILDREN_NOT_PROVEN`):** because the
+    current Off `FlagExpressionEvaluator` implementation can lazily load reached handles during evaluation, the absence
+    of a direct native `LoadObject` call does **not** by itself make `particle_effect.rs:222` load-free. Before
+    reclassifying `particle_effect.rs:222` from `NotRead` to `LayerAbsent("ow-defs")`, the implementer must extend
+    `check_dispatch` (or `FlagExpressionEvaluator`'s read-only preflight) to verify transitively, without loading, that
+    every reachable `FlagChain` entry's `FlagDefinition`, nested `EvaluationExpression` evaluators (and their loaded
+    `Evaluate` code), `ContextResolverChain` / `ValueResolver` objects, `TimeSeconds` initialization operands, and
+    reachable context `RuleEngine` / `IFlagProvider` objects are already resident (refusing any unloaded handle as
+    `LayerAbsent("ow-defs")` before any evaluation runs).
 - `bone_transform.rs:53` (`ForceSkelUpdate` / `UpdateAnimations` receiver not loaded)
 
-**Recommended `ParityMode::Off` change:** reclassify these 17 listed sites from `NotYet::not_read` to
-`NotYet::layer_absent("ow-defs", ...)` / `NotYet::layer_absent("harness / world setup", ...)` so no residency or
-harness-service guard is misreported as an unread native rule.
+**Recommended `ParityMode::Off` change:** reclassify the 16 pure residency/harness guards from `NotYet::not_read` to
+`NotYet::layer_absent("ow-defs", ...)` / `NotYet::layer_absent("harness / world setup", ...)`, and reclassify
+`equip/particle_effect.rs:222` to `NotYet::layer_absent("ow-defs", ...)` only alongside the transitive residency and
+loaded-code preflight above.
 
 ---
 
@@ -364,36 +410,51 @@ harness-service guard is misreported as an unread native rule.
 
 A non-comment grep (`NotYet::not_read` / `Missing::NotRead` / `not_read(`) across `crates/` (excluding `*test*` /
 `*_tests.rs`) on `origin/main` (`46d458852`) finds **1,114 literal call sites across 204 production files** — reflecting
-that the analyst PRs from the recent docs wave (`#973` through `#991`, plus this batch `2026-12-05-119`) are still
-awaiting Off implementer lanes to land on `main`, alongside non-simulation asset/host/error-type files (`ow-assets`,
-`ow-host`, `ow-core/src/notyet.rs`, `ow-defs`, `ow-object`). Analysis of the 44 listed `NotRead` sites across these 10
-target files is recorded here (runtime refusals remain on `main` until Off implementer lanes land).
+that the recent analyst wave (including this batch `2026-12-05-119`) is still awaiting Off implementer lanes to land on
+`main`, alongside non-simulation asset/host/error-type files (`ow-assets`, `ow-host`, `ow-core/src/notyet.rs`, `ow-defs`,
+`ow-object`). Analysis of the 44 listed `NotRead` sites across these 10 target files is recorded here (runtime refusals
+remain on `main` until Off implementer lanes land).
 
 ---
 
 ## 8. Live bl-sdk confirmation plan (not yet run; no real-game session granted)
 
-1. **`HideBoneByName`:** drop or spawn a weapon whose `WeaponTypeDefinition` sets `BoneToHideOnMesh`; inspect
-   `SkeletalMeshComponent.BoneVisibilityStates` before and after (expect `2` `BVS_ExplicitlyHidden` on the bone and `0`
-   `BVS_HiddenByParent` on its non-root descendants).
-2. **`AttachComponent` on an already-attached component:** call `ActorB.AttachComponent(Comp)` while `Comp` is attached
-   to `ActorA`; confirm `Comp` is removed from `ActorA.Components`, `Comp.Owner == ActorB`, and `Comp` is in
-   `ActorB.Components`.
-3. **Deferred reattach / transform update:** call `SetHidden` / `SetAbsolute` on a component owned by a `bStatic` or
-   `bTickIsDisabled` actor and confirm `bNeedsReattach` / `bNeedsUpdateTransform` is cleared immediately by
-   `ForceUpdateComponents(false)`.
-4. **`ParticleSystemComponent`:** test `SetTemplate(None)` (expect `Template == None`, `bAcceptsLights == false`,
-   `WarmupTime == 0.0`, `bIsActive == false`) and `ActivateSystem` with `Template == None` (expect `bIsActive == true`,
-   `bHasBeenActivated == true`, `EmitterDelay` untouched, `LastRenderTime` updated).
-5. **`WillowPickup.SpawnPickupParticles`:** call with `PickupParticles == None` (expect `PickupParticleComponent == None`
-   and removed from `Components`), and on a `RARITY_Rainbow` pickup with Fight for Sanctuary installed (expect
-   `GD_AnemonePackageDef.ItemSetDef_Anemone.RainbowRarityLocatorStickOverride`).
-6. **`WillowPickup.InitializePickupForRBPhysics`:** call on a pickup whose `InventoryDefinition.PhysicsAsset == None`
-   (e.g. a non-skeletal item drop); confirm `InitializeRBPhysics` runs and `Physics == PHYS_RigidBody`.
+1. **`HideBoneByName` (non-root bone AND root-index exception):**
+   - Drop or spawn a weapon whose `WeaponTypeDefinition` sets `BoneToHideOnMesh` (a non-root bone) and inspect
+     `SkeletalMeshComponent.BoneVisibilityStates` before and after (expect `2` `BVS_ExplicitlyHidden` on the target bone
+     and `0` `BVS_HiddenByParent` on its descendants).
+   - Also call `HideBoneByName` on the skeleton's root bone (bone index `0`, with `PhysBodyOption` set to `0` `PBO_None`)
+     and inspect direct children whose parent index is `0` (expect bone `0` to be `2` `BVS_ExplicitlyHidden` while direct
+     children with parent index `0` remain `1` `BVS_Visible`, confirming the native non-zero parent-index guard).
+2. **`AttachComponent` on an already-attached component (including nested skeletal attachments):** call
+   `ActorB.AttachComponent(Comp)` while `Comp` is attached to `ActorA` (both directly in `ActorA.Components` and nested
+   inside a `SkeletalMeshComponent.Attachments` entry on `ActorA`); confirm `Comp` is removed from `ActorA.Components`
+   (or the skeletal mesh's `Attachments`, with `ParentAnimComponent` cleared when `Comp` is a `SkeletalMeshComponent`),
+   `Comp.Owner` becomes `ActorB`, and `Comp` is appended to `ActorB.Components`.
+3. **Immediate vs deferred reattach / transform update:** call `SetHidden` / `SetAbsolute` on a component owned by a
+   static (`bStatic`) or tick-disabled (`bTickIsDisabled`) actor and confirm `bNeedsReattach` / `bNeedsUpdateTransform`
+   clears immediately via `ForceUpdateComponents(false)`, and separately call `SetTemplate` on an already-attached
+   component with `bNeedsReattach` set on a normal ticking actor to confirm immediate `conditional_update` reattach runs
+   independent of tick flags.
+4. **`ParticleSystemComponent` (`SetTemplate(None)` and `ActivateSystem` with null `Template`):**
+   - Use a live non-template `ParticleSystemComponent` (not a `Default__*` template object) in a world where particles
+     are enabled and the component's `DetailMode` is less than or equal to the active system detail mode, starting from
+     an active non-null template with `bAcceptsLights` set and non-zero `WarmupTime`.
+   - Call `SetTemplate(None)` and confirm `Template` becomes `None`, `bAcceptsLights` clears to `false`, `WarmupTime`
+     zeroes to `0.0`, and `bIsActive` clears to `false`.
+   - Set a distinctive non-zero `EmitterDelay` and call `ActivateSystem(true)` while `Template` is `None` (same live
+     non-template component, particles enabled, detail mode passing); confirm `bJustAttached`, `bIsActive`, and
+     `bHasBeenActivated` become `true`, `EmitterDelay` remains untouched, `AccumTickTime` zeroes to `0.0`, and
+     `LastRenderTime` updates to `WorldInfo.TimeSeconds`.
+5. **`WillowPickup.SpawnPickupParticles`:** call with `PickupParticles` set to `None` (expect `PickupParticleComponent`
+   cleared to `None` and removed from `Components`), and on a `RARITY_Rainbow` pickup with Fight for Sanctuary installed
+   (expect `GD_AnemonePackageDef.ItemSetDef_Anemone.RainbowRarityLocatorStickOverride`).
+6. **`WillowPickup.InitializePickupForRBPhysics`:** call on a pickup whose `InventoryDefinition.PhysicsAsset` is `None`
+   (e.g. a non-skeletal `WillowItem` drop); confirm `InitializeRBPhysics` runs and `Physics` becomes `PHYS_RigidBody`.
 7. **`SkeletalMeshComponent.ForceSkelUpdate`:** hook on an attached skeletal mesh component and verify `LastRenderTime`
    is preserved across the call while `SpaceBases` and `AnimTree` node weights update.
-8. **`PrimitiveComponent.SetActorCollision`:** toggle `CollideActors` to `true` with `AlwaysCheckCollision == true` on
-   an overlapping actor and verify `Touch` fires via `Owner.FindTouchingActors()`.
+8. **`PrimitiveComponent.SetActorCollision`:** toggle `CollideActors` to `true` with `AlwaysCheckCollision` set on an
+   overlapping actor and verify `Touch` fires via `Owner.FindTouchingActors`.
 9. **`FindAnimNode` / `FindSkelControl`:** call `FindAnimNode` when `AnimTickArray` is empty (expect the pre-order
    `GetNodes` result) and `FindSkelControl` on a component referencing a shared/foreign `AnimTree` (expect the matching
    control to be returned).
