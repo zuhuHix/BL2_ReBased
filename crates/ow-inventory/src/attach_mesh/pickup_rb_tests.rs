@@ -163,7 +163,34 @@ fn willow_game() -> Vec<u8> {
     let data = toy_struct(&mut t, weapon, "WeaponDefinitionData", None);
     t.prop("Object", data, "WeaponTypeDefinition", 0, object);
     t.prop("Struct", weapon, "DefinitionData", 0, data);
-    t.class("WeaponTypeDefinition", definition);
+    let item = t.class("WillowItem", inventory);
+    let item_data = toy_struct(&mut t, item, "ItemDefinitionData", None);
+    t.prop("Object", item_data, "ItemDefinition", 0, object);
+    t.prop("Struct", item, "DefinitionData", 0, item_data);
+    let weapon_type = t.class("WeaponTypeDefinition", definition);
+    // An export whose `PhysicsAsset` tag has the wrong type (`IntProperty` for `ObjectProperty`) so `DefStore`
+    // skips it, plus an archetype child that inherits the skip via `DefStore::is_skipped_or_inherited`.
+    let mut skipped_def = ints(&[0]);
+    skipped_def.extend(t.p.int_tag("PhysicsAsset", 7));
+    skipped_def.extend_from_slice(&t.none);
+    let skipped_arch = t.p.add_export(weapon_type, "SkippedPhysicsDef", skipped_def);
+    let mut inh_body = ints(&[0]);
+    inh_body.extend_from_slice(&t.none);
+    let mut inh = ow_package::testkit::Export::new(weapon_type, "InheritedSkippedPhysicsDef", inh_body);
+    inh.archetype = skipped_arch;
+    t.p.add_export_with(inh);
+    // Clean override child whose archetype skipped `PhysicsAsset`, overriding `PhysicsAsset` cleanly to None (0i32).
+    let mut clean_body = ints(&[0]);
+    clean_body.extend(t.p.object_tag("PhysicsAsset", 0));
+    clean_body.extend_from_slice(&t.none);
+    let mut clean = ow_package::testkit::Export::new(weapon_type, "CleanOverridePhysicsDef", clean_body);
+    clean.archetype = skipped_arch;
+    t.p.add_export_with(clean);
+    // `WillowItem` export whose `DefinitionData` tag has the wrong kind (skipped during decode).
+    let mut skipped_item_body = ints(&[0]);
+    skipped_item_body.extend(t.p.int_tag("DefinitionData", 9));
+    skipped_item_body.extend_from_slice(&t.none);
+    t.p.add_export(item, "SkippedDefDataItem", skipped_item_body);
     let pickup = t.class("WillowPickup", actor);
     for b in ["bUseRBPhysics", "bForceRBToSleep", "bTorque", "bTorqueTemporary"] {
         t.prop("Bool", pickup, b, 0, 0);
@@ -503,41 +530,117 @@ fn the_torque_path_makes_no_draw_and_a_set_collide_flag_no_reattach() {
     assert_eq!(x.get(x.pickup, "bTorque"), Value::Bool(true));
 }
 
-/// Refusal 2 with no inventory, no definition or no physics asset, unmarked, nothing written (no timer, no draw).
+/// `NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md` §4.2 & decision `2026-12-04-32` R3:
+/// - Default (without `AtRestBodyPose`): missing inventory, definition, or `PhysicsAsset` refuses
+///   `LayerAbsent(PHYSICS_LAYER)` (`NO_ASSET`) with zero writes.
+/// - With `AtRestBodyPose` enabled OUTSIDE R3 scope (`WillowWeapon` or `Inventory == None`): still refuses
+///   `LayerAbsent(PHYSICS_LAYER)` (`NO_ASSET`) with zero writes.
+/// - Strictly INSIDE R3 scope (`AtRestBodyPose` enabled + `WillowItem` without `PhysicsAsset`): logs
+///   `AT_REST_NO_ASSET`, skips skeletal asset writes, and runs the remaining rigid-body writes.
 #[test]
-fn the_branch_without_a_physics_asset_is_not_read() {
-    let record = RECORD_RB;
+fn the_branch_without_a_physics_asset_enforces_r3_scope() {
+    // 1. Default (without AtRestBodyPose): all three cases refuse LayerAbsent(PHYSICS_LAYER), zero writes.
+    for case in ["no_inventory", "no_definition", "no_asset"] {
+        let mut x = fx();
+        match case {
+            "no_inventory" => x.set(x.pickup, "Inventory", Value::Object(None)),
+            "no_definition" => x.set_definition(None),
+            "no_asset" => {
+                let d = x.definition;
+                x.set(d, "PhysicsAsset", Value::Object(None));
+            }
+            _ => unreachable!(),
+        }
+        refused(&mut x, Missing::LayerAbsent(PHYSICS_LAYER), NO_ASSET, RECORD_RB);
+    }
+
+    // 2. Link 6's `AtRestBodyPose` alone (WITHOUT `L5PickupAtRestRbNoOp`) STILL refuses LayerAbsent even for a
+    //    `WillowItem`, AND `L5PickupAtRestRbNoOp` outside R3 (`WillowWeapon` or `Inventory == None`) still refuses!
+    {
+        let mut x = fx();
+        crate::pickup_take::enable_at_rest_body_pose(&mut x.vm).unwrap();
+        let item = x.obj("WillowGame.WillowItem");
+        x.set(x.pickup, "Inventory", Value::Object(Some(item)));
+        refused(&mut x, Missing::LayerAbsent(PHYSICS_LAYER), NO_ASSET, RECORD_RB);
+    }
+    for case in ["weapon_no_asset", "no_inventory"] {
+        let mut x = fx();
+        enable_l5_pickup_at_rest_rb_no_op(&mut x.vm).unwrap();
+        match case {
+            "weapon_no_asset" => {
+                let d = x.definition;
+                x.set(d, "PhysicsAsset", Value::Object(None));
+            }
+            "no_inventory" => x.set(x.pickup, "Inventory", Value::Object(None)),
+            _ => unreachable!(),
+        }
+        refused(&mut x, Missing::LayerAbsent(PHYSICS_LAYER), NO_ASSET, RECORD_RB);
+    }
+
+    // 3. Strictly INSIDE R3 L5 scope (`L5PickupAtRestRbNoOp` + `WillowItem` without `PhysicsAsset`): runs at-rest no-op!
     let mut x = fx();
-    x.set(x.pickup, "Inventory", Value::Object(None));
-    refused(&mut x, Missing::NotRead, NO_ASSET, record);
-    let mut x = fx();
-    x.set_definition(None);
-    refused(&mut x, Missing::NotRead, NO_ASSET, record);
-    let mut x = fx();
-    let d = x.definition;
-    x.set(d, "PhysicsAsset", Value::Object(None));
-    refused(&mut x, Missing::NotRead, NO_ASSET, record);
+    enable_l5_pickup_at_rest_rb_no_op(&mut x.vm).unwrap();
+    let item = x.obj("WillowGame.WillowItem");
+    x.set(x.pickup, "Inventory", Value::Object(Some(item)));
+    let draws = x.vm.rng.draws();
+    assert_eq!(x.call().unwrap(), Value::None);
+    assert_eq!(x.get(x.mesh, "PhysicsWeight"), Value::Float(0.0), "no asset write");
+    assert_eq!(x.get(x.mesh, "PhysicsAsset"), Value::Object(None), "no asset write");
+    assert_eq!(x.get(x.mesh, "bHasPhysicsAssetInstance"), Value::Bool(false), "no asset write");
+    assert_eq!(x.get(x.mesh, "BlockRigidBody"), Value::Bool(true));
+    assert_eq!(x.get(x.mesh, "CollideActors"), Value::Bool(true));
+    assert_eq!(x.get(x.mesh, "bNotifyRigidBodyCollision"), Value::Bool(true));
+    assert_eq!(x.get(x.pickup, "MaxImpactEffectPlayCount"), Value::Int(3));
+    assert_eq!(x.get(x.pickup, "Physics"), Value::Byte(1));
+    assert_eq!(x.timer("EnableRagdollCollision"), Some((0.3, false)));
+    assert_eq!(x.vm.rng.draws() - draws, 3, "spin still draws");
+    assert!(x.vm.log.iter().any(|l| l.contains(AT_REST_NO_ASSET)), "{:?}", x.vm.log);
 }
 
-/// Refusal 2 for a `PrimitiveComponent` that is not a `SkeletalMeshComponent`.
+/// `NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md` §4.2 & R3: a non-skeletal `PrimitiveComponent` refuses
+/// `LayerAbsent(PHYSICS_LAYER)` by default and for `WillowWeapon`, and runs `InitializeRBPhysics` at rest strictly for
+/// a `WillowItem` pickup with `AtRestBodyPose` enabled.
 #[test]
-fn a_primitive_that_is_not_a_skeletal_mesh_is_not_read() {
+fn a_primitive_that_is_not_a_skeletal_mesh_enforces_r3_scope() {
+    // Default (no AtRestBodyPose) -> LayerAbsent(PHYSICS_LAYER).
     let mut x = fx();
     let primitive = x.obj("Engine.PrimitiveComponent");
     x.set(primitive, "CollideActors", Value::Bool(true));
     x.set(x.pickup, "CollisionComponent", Value::Object(Some(primitive)));
     x.mesh = primitive;
-    refused(&mut x, Missing::NotRead, NO_ASSET, RECORD_RB);
+    refused(&mut x, Missing::LayerAbsent(PHYSICS_LAYER), NO_ASSET, RECORD_RB);
+
+    // Link 6 AtRestBodyPose alone + WillowItem -> still refuses LayerAbsent(PHYSICS_LAYER) (outside L5 scope).
+    crate::pickup_take::enable_at_rest_body_pose(&mut x.vm).unwrap();
+    let item = x.obj("WillowGame.WillowItem");
+    x.set(x.pickup, "Inventory", Value::Object(Some(item)));
+    refused(&mut x, Missing::LayerAbsent(PHYSICS_LAYER), NO_ASSET, RECORD_RB);
+
+    // L5PickupAtRestRbNoOp + WillowWeapon -> still refuses LayerAbsent(PHYSICS_LAYER).
+    enable_l5_pickup_at_rest_rb_no_op(&mut x.vm).unwrap();
+    let weapon = x.obj("WillowGame.WillowWeapon");
+    x.set(x.pickup, "Inventory", Value::Object(Some(weapon)));
+    refused(&mut x, Missing::LayerAbsent(PHYSICS_LAYER), NO_ASSET, RECORD_RB);
+
+    // L5PickupAtRestRbNoOp + WillowItem (inside L5 R3 scope) -> AT_REST_NO_ASSET!
+    x.set(x.pickup, "Inventory", Value::Object(Some(item)));
+    assert_eq!(x.call().unwrap(), Value::None);
+    assert_eq!(x.get(primitive, "BlockRigidBody"), Value::Bool(true));
+    assert_eq!(x.get(primitive, "bNotifyRigidBodyCollision"), Value::Bool(true));
+    assert_eq!(x.get(x.pickup, "MaxImpactEffectPlayCount"), Value::Int(3));
+    assert_eq!(x.get(x.pickup, "Physics"), Value::Byte(1));
+    assert_eq!(x.timer("EnableRagdollCollision"), Some((0.3, false)));
+    assert!(x.vm.log.iter().any(|l| l.contains(AT_REST_NO_ASSET)), "{:?}", x.vm.log);
 }
 
-/// Refusal 5: a definition handle the store has not loaded, refused without loading it.
+/// Refusal 5: a definition handle the store has not loaded, refused as `LayerAbsent(DEFS_LAYER)` without loading it.
 #[test]
 fn an_unloaded_definition_is_not_read_and_not_loaded() {
     let mut x = fx();
     let u = x.unloaded;
     x.set_definition(Some(u));
     let loads = x.vm.defs.load_transitions() + x.vm.class_code_loads();
-    refused(&mut x, Missing::NotRead, UNLOADED_DEFINITION, RECORD_RB);
+    refused(&mut x, Missing::LayerAbsent(DEFS_LAYER), UNLOADED_DEFINITION, RECORD_RB);
     assert!(x.vm.defs.is_unloaded(&x.vm.space, u) && (x.vm.defs.load_transitions() + x.vm.class_code_loads()) == loads, "not loaded");
 }
 
@@ -549,7 +652,7 @@ fn the_reattach_refuses_a_static_or_tick_disabled_owner_and_an_ownerless_scene()
         let owner = x.obj("Engine.Actor");
         x.set(owner, flag, Value::Bool(true));
         x.set(x.mesh, "Owner", Value::Object(Some(owner)));
-        refused(&mut x, Missing::NotRead, REATTACH_OWNER, RECORD);
+        refused(&mut x, Missing::LayerAbsent(SCENE_RENDER_LAYER), REATTACH_OWNER, RECORD);
         // The same owner being destroyed: the flag only.
         x.set(owner, "bDeleteMe", Value::Bool(true));
         x.call().unwrap();
@@ -559,7 +662,7 @@ fn the_reattach_refuses_a_static_or_tick_disabled_owner_and_an_ownerless_scene()
     x.set(x.mesh, "Owner", Value::Object(None));
     let scene = filled(&x.get(x.mesh, "Scene"), Value::Int(1));
     x.set(x.mesh, "Scene", scene);
-    refused(&mut x, Missing::NotRead, REATTACH_SCENE, RECORD);
+    refused(&mut x, Missing::LayerAbsent(SCENE_RENDER_LAYER), REATTACH_SCENE, RECORD);
     // No owner and an empty scene: the flag only.
     let scene = filled(&x.get(x.mesh, "Scene"), Value::Int(0));
     x.set(x.mesh, "Scene", scene);
@@ -576,7 +679,7 @@ fn the_globals_refusal_comes_before_any_write() {
     let before = x.state();
     match x.call() {
         Err(VmError::NotYet(n)) => {
-            assert_eq!(n.missing, Missing::NotRead);
+            assert_eq!(n.missing, Missing::NotPorted);
             assert!(!ow_core::notyet::is_partial_writes(&n.what), "{n}");
         }
         other => panic!("{other:?}"),
@@ -601,7 +704,7 @@ fn a_cold_globals_definition_class_is_refused_and_stays_cold() {
     let before = x.state();
     match x.call() {
         Err(VmError::NotYet(n)) => {
-            assert_eq!(n.missing, Missing::NotRead);
+            assert_eq!(n.missing, Missing::NotPorted);
             assert!(n.what.contains("not loaded (a class load is a write)"), "{n}");
             assert!(!ow_core::notyet::is_partial_writes(&n.what), "{n}");
         }
@@ -710,13 +813,19 @@ fn a_malformed_declaration_on_the_chosen_path_refuses_before_any_write() {
     x.mesh = primitive;
     let message = refused_script(&mut x);
     assert!(message.contains("BlockActors"), "{message}");
-    // Refusal 2 with G's malformed declaration: that path never reads the impact fields, so the refusal stands.
+    // A non-skeletal primitive outside R3 refuses NO_ASSET before reading G's impact fields; inside R3
+    // (AtRestBodyPose + WillowItem), it copies G's impact fields so G's malformed declaration refuses write-free.
     let mut x = fx_with(ParityMode::Off, GD_BAD_IMPACT, true);
     let primitive = x.obj("Engine.PrimitiveComponent");
     x.set(primitive, "CollideActors", Value::Bool(true));
     x.set(x.pickup, "CollisionComponent", Value::Object(Some(primitive)));
     x.mesh = primitive;
-    refused(&mut x, Missing::NotRead, NO_ASSET, RECORD_RB);
+    refused(&mut x, Missing::LayerAbsent(PHYSICS_LAYER), NO_ASSET, RECORD_RB);
+    enable_l5_pickup_at_rest_rb_no_op(&mut x.vm).unwrap();
+    let item = x.obj("WillowGame.WillowItem");
+    x.set(x.pickup, "Inventory", Value::Object(Some(item)));
+    let message = refused_script(&mut x);
+    assert!(message.contains("DropImpactEffectDelay"), "{message}");
 }
 
 /// #625 r2, item 1: `MaxRBAwakeTime` and the asset path's `PhysicsWeight` must be declared exact floats. A plain
@@ -754,4 +863,85 @@ fn the_owned_reattach_reads_no_scene() {
     x.call().expect("the owned path reads no Scene");
     assert_eq!(x.get(owned, "bNeedsReattach"), Value::Bool(true));
     assert_eq!(x.get(owned, "CollideActors"), Value::Bool(true));
+}
+
+/// Pre-Sol fix: when `InventoryDefinition.PhysicsAsset` was skipped directly OR inherited from a skipped archetype
+/// (`DefStore::is_skipped_or_inherited`), `InitializePickupForRBPhysics` refuses write-free as `NotRead` instead of
+/// silently falling back to `None`.
+#[test]
+fn skipped_physics_asset_refuses_not_read_before_any_write() {
+    for path in ["WillowGame.SkippedPhysicsDef", "WillowGame.InheritedSkippedPhysicsDef"] {
+        let mut x = fx();
+        let skipped = x
+            .vm
+            .defs
+            .find(&mut x.vm.space, &ObjectPath::parse(path).unwrap())
+            .unwrap()
+            .unwrap();
+        let cls = x.vm.space.heap.get(skipped).unwrap().class;
+        let prop = x.vm.space.prop(cls, "PhysicsAsset").unwrap();
+        assert!(
+            x.vm.defs.is_skipped_or_inherited(&x.vm.space, skipped, prop),
+            "{path}: store marked PhysicsAsset skipped or inherited"
+        );
+        x.set_definition(Some(skipped));
+        let before = x.state();
+        match x.call() {
+            Err(VmError::NotYet(n)) => {
+                assert_eq!(n.missing, Missing::NotRead, "{path}: {n}");
+                assert!(n.what.contains("PhysicsAsset"), "{path}: {n}");
+            }
+            other => panic!("{path}: expected NotRead for skipped PhysicsAsset, got {other:?}"),
+        }
+        assert_eq!(x.state(), before, "{path}: nothing written");
+    }
+}
+
+/// Sol r1 Finding 5:
+/// 1. Skipped `Inventory.DefinitionData` refuses write-free as `NotRead` even when `L5PickupAtRestRbNoOp` is enabled,
+///    preventing a skipped definition reference from silently selecting the at-rest no-op path.
+/// 2. A child export that cleanly overrides `PhysicsAsset` from a skipped archetype (`CleanOverridePhysicsDef`) is NOT
+///    falsely rejected by `check_not_skipped` (no manual `e.archetype` walk overriding `is_skipped_or_inherited`).
+#[test]
+fn sol_r1_skipped_definition_data_refuses_and_clean_override_passes() {
+    // 1. Skipped `WillowItem.DefinitionData` refuses `NotRead` write-free even with L5 R3 enabled.
+    let mut x = fx();
+    enable_l5_pickup_at_rest_rb_no_op(&mut x.vm).unwrap();
+    let skipped_item = x
+        .vm
+        .defs
+        .find(&mut x.vm.space, &ObjectPath::parse("WillowGame.SkippedDefDataItem").unwrap())
+        .unwrap()
+        .unwrap();
+    x.set(x.pickup, "Inventory", Value::Object(Some(skipped_item)));
+    let before = x.state();
+    match x.call() {
+        Err(VmError::NotYet(n)) => {
+            assert_eq!(n.missing, Missing::NotRead, "{n}");
+            assert!(n.what.contains("DefinitionData"), "{n}");
+        }
+        other => panic!("expected NotRead for skipped DefinitionData, got {other:?}"),
+    }
+    assert_eq!(x.state(), before, "nothing written");
+
+    // 2. Clean override on `CleanOverridePhysicsDef` (whose archetype `SkippedPhysicsDef` skipped `PhysicsAsset`)
+    //    must NOT be rejected as skipped -> reaches `NO_ASSET` (`LayerAbsent(PHYSICS_LAYER)`) instead of `NotRead`!
+    let mut x = fx();
+    let clean = x
+        .vm
+        .defs
+        .find(&mut x.vm.space, &ObjectPath::parse("WillowGame.CleanOverridePhysicsDef").unwrap())
+        .unwrap()
+        .unwrap();
+    // Also simulate a runtime `archetype` link back to the skipped archetype to ensure `check_not_skipped` relies
+    // solely on `is_skipped_or_inherited` and never walks `e.archetype` over a clean override.
+    let arch = x
+        .vm
+        .defs
+        .find(&mut x.vm.space, &ObjectPath::parse("WillowGame.SkippedPhysicsDef").unwrap())
+        .unwrap()
+        .unwrap();
+    x.vm.space.heap.get_mut(clean).unwrap().archetype = Some(arch);
+    x.set_definition(Some(clean));
+    refused(&mut x, Missing::LayerAbsent(PHYSICS_LAYER), NO_ASSET, RECORD_RB);
 }

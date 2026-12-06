@@ -49,7 +49,10 @@ loot level is NATIVE_PROGRESSION.md section 5 ("Region game stage"; the mission'
    calls `AIPawnBalanceDefinition.SetupPawnItemPoolList`, which writes the pawn's `ItemPoolList` (pool plus probability).
 2. Pools in that list whose `bAutoReadyItems` is **true** (class default true) are rolled once when the pawn's default
    inventory is added (script `AddDefaultInventory` calls `WillowPawn.AddPoolItems` with "readied" true) and the items are
-   given to the pawn: this is the gear the enemy fights with. If the pawn still has no weapon afterwards, script
+   given to the pawn: this is the gear the enemy fights with. *(Read since, 2026-12-04, UNVERIFIED in game:
+   [NATIVE_ITEM_POOL_ROLL_GAPS.md](NATIVE_ITEM_POOL_ROLL_GAPS.md) section 7 reads from bytecode that `AddPoolItems`
+   tests `PoolProbability` via `chance > 0.0` and `FRand() <= chance` without `GetAmmoDropsPerPlayerMultiplier`, drawing
+   `FRand()` before the `chance > 0.0` guard just like `DropLootOnDeath`.)* If the pawn still has no weapon afterwards, script
    `AddDefaultWeapon` rolls the pawn class's `DefaultWeapon` balance once through
    `SpawnBalancedInventoryFromInventoryBalanceDefinition` at the pawn's own `GameStage` (not the item game stage).
 3. On death `WillowPawn.DropLootOnDeath` rolls the pools whose `bAutoReadyItems` is **false** (667 of the 826 pools in
@@ -109,7 +112,9 @@ player at the region's game stage (below).
      - A candidate weighing 1e-8 or less is not added. A candidate identical in all identity fields to one already present
        replaces its weight and keeps its position (cannot arise from ordinary data).
   3b. If a nested pool is empty or ineligible it takes **no** share: remaining candidates are chosen among themselves.
-  4. **Quantity times:** draw `r = total weight x rand() / 32767` with the C runtime `rand()`, walk the candidates in list
+  4. **Quantity times:** draw `r = total weight x (float(rand()) x (1.0 / 32767.0))` with the C runtime `rand()` in
+     single precision (multiplying by the reciprocal `3.0518509e-05`, not dividing by `32767.0`; see
+     [NATIVE_ITEM_POOL_ROLL_GAPS.md](NATIVE_ITEM_POOL_ROLL_GAPS.md) section 8), walk the candidates in list
      order adding weights, and take the first whose interval `[sum, sum + weight]` (both ends inclusive, single precision)
      contains `r`. The same candidate can be picked again (with replacement); the list is never rebuilt. With no candidate
      the iteration fails (counts against the return value) and nothing is spawned for it.
@@ -138,8 +143,9 @@ player at the region's game stage (below).
 - **Calls other natives:** `GetInventoryDefinitionForManufacturerGrade`, the balance candidate expansion, the attribute
   evaluator (`AttributeInitializationDefinition.EvaluateInitializationData` family), the global level cap, the uncommon chest
   multiplier, `rand()`.
-- **Constants / formulas:** flat random `rand()/32767` (1/32767 = 3.0518509e-05); weight floor 1e-8; level cap 50 (below).
-  Default `OuterPoolChance` 1.0.
+- **Constants / formulas:** flat random `float(rand()) x (1.0 / 32767.0)` in single precision (reciprocal constant
+  `1/32767 = 3.0518509e-05`; see [NATIVE_ITEM_POOL_ROLL_GAPS.md](NATIVE_ITEM_POOL_ROLL_GAPS.md)
+  section 8); weight floor 1e-8; level cap 50 (below). Default `OuterPoolChance` 1.0.
 - **Edge cases:** `Quantity` <= 0 spawns nothing. A nested pool with an empty `BalancedItems` is treated as absent
   (46 of the 591 pool-to-pool entries in `Startup.upk` point at one). A pool whose every entry is a balance with no
   candidate at the stage rolls but spawns nothing, and it still consumed its share at its parent. Only `Quantity` repeats
@@ -154,7 +160,11 @@ player at the region's game stage (below).
   - Stage clamping to the pool's min/max happens only when a variance formula is supplied and `bSupportsGameStageVariance`.
   - Enemy drops pass no variance formula, so enemy stage is the unmodified item game stage.
 - **Open:** the engine helper behind `SourceResponsibleName`; the return value when only some picks fail (read: false if any
-  pick failed to spawn, nested results ignored).
+  pick failed to spawn, nested results ignored). *(Read since, 2026-12-04, UNVERIFIED in game:
+  [NATIVE_ITEM_POOL_ROLL_GAPS.md](NATIVE_ITEM_POOL_ROLL_GAPS.md) sections 2, 8, and 9 record keyed-pool runtime
+  population and empty fallback, the past-every-interval single-precision draw miss returning `false` without retry or
+  last-element fallback, and the cooked class and struct defaults for `ItemPoolDefinition`, `ItemPoolInfo`, and
+  `BalancedInventoryData`.)*
 
 ## Balance candidate expansion (internal; used by both spawn natives)
 - **Inputs:** a balance, a stage, a level cap (a cap of 0 or less means the global cap).
@@ -232,13 +242,15 @@ player at the region's game stage (below).
   the result is 80 (50 plus 11, 11 and 8) plus the player's overpower level capped at 10 (8 plus 2); without the upgrades the
   intermediate value is returned. The third-playthrough branch was read at overview level.
 - **Implementer checklist:** pass 50 as the cap for the slice (playthrough 1); a stage of 8 is untouched.
-- **Open:** exactly how the intermediate values are chosen in the third playthrough.
+- **Open:** exactly how the intermediate values are chosen in the third playthrough. **Read since (2026-12-05, decision `2026-12-05-118`):** [NATIVE_GAMEPLAY_BALANCE_SKILLS_AND_VM_GAPS.md](NATIVE_GAMEPLAY_BALANCE_SKILLS_AND_VM_GAPS.md) section 2.1 confirms the helper calls `cap = GetMaxExpLevel(local_pc)` (`clamp(50 + sum(owned DLC LevelCapIncrease), 50, 80)`), adds `min(OverpowerLevelModifier, 10)` only when `cap == 80`, and returns `cap` directly with zero Overpower bonus for every partial pack subset (`UNVERIFIED` in game).
 
 ## ItemPool.SpawnBalancedInventoryFromInventoryBalanceDefinition
 - **Signature:** as in the table.
 - **Does:** expands the balance into candidates (above) at `min(stage, cap)`, each weighted by its grade modifier divided by
-  the candidate count. Then `Quantity` times: pick one candidate by the same weighted draw (`total x rand() / 32767`, first
-  inclusive interval) and spawn one inventory exactly as the pool variant does, with these differences: the inventory's
+  the candidate count. Then `Quantity` times: pick one candidate by the same weighted draw
+  (`total x (float(rand()) x (1.0 / 32767.0))` in single precision, first inclusive interval; see
+  [NATIVE_ITEM_POOL_ROLL_GAPS.md](NATIVE_ITEM_POOL_ROLL_GAPS.md) section 8) and spawn one inventory exactly as the pool
+  variant does, with these differences: the inventory's
   `SourceDefinitionName` is the balance's name, `bDropOnDeath` is **always set to true** (the pool's flags do not apply),
   and `bShopsHaveInfiniteQuantity` is not touched. When a context source is given, the new inventory's
   `SourceResponsibleName` is taken from it. Returns true when every requested spawn succeeded.
@@ -343,7 +355,10 @@ player at the region's game stage (below).
 - **GetCommonGearDropWeightBaseValue:** same shape for `GearDrops_CommonWeightModifier_PT1/PT2/PT3_BaseValueOverride`. The
   call site that uses it was not found in the script read.
 - **Open:** the stored values of the PT1 and PT2 overrides (they live in a package other than `Startup.upk`; the local
-  OpenBLCMM jar needed to read the observed dump is absent on this machine).
+  OpenBLCMM jar needed to read the observed dump is absent on this machine). *(Read since, 2026-12-04, UNVERIFIED in
+  game: [NATIVE_ITEM_POOL_ROLL_GAPS.md](NATIVE_ITEM_POOL_ROLL_GAPS.md) sections 4 to 6 record the exact playthrough
+  indexing, stage fallback, `1e-8` guard differences, and cooked values of `GD_Playthrough3Tuning.Balance.BalanceMod_PT3`
+  from `Gladiolus_Startup_SF.upk`.)*
 
 ## ItemPool.ToggleAllItemTypesDebug / IsAllItemTypesDebugEnabled
 - **Does:** toggle and read the global "all item types" debug flag used by the grade selection (see candidate expansion). Off

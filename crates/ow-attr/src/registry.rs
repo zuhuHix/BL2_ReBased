@@ -234,6 +234,24 @@ impl AttributeSystem {
         eval::preflight_read_resident(self, attr, cx)
     }
 
+    /// Structural, load-free, RNG-free preflight of an `AttributeInitializationData` value: checks resident
+    /// `BaseValueAttribute`, resident `InitializationDefinition` (parts, enum modes, and reachable formula,
+    /// conditional, variance bounds, and range limits) without evaluating or drawing RNG.
+    pub fn preflight_init_resident(&self, data: &InitData, cx: &mut EvalCx<'_>) -> Result<(), AttrError> {
+        eval::preflight_init_resident(self, data, cx)
+    }
+
+    /// Like [`AttributeSystem::preflight_init_resident`], and additionally validates resolver target properties on
+    /// contexts resolved load-free against `source` (without evaluating or drawing RNG).
+    pub fn preflight_init_resident_on(
+        &self,
+        data: &InitData,
+        source: Option<ObjRef>,
+        cx: &mut EvalCx<'_>,
+    ) -> Result<(), AttrError> {
+        eval::preflight_init_resident_on(self, data, source, cx)
+    }
+
     /// `AttributeDefinition.GetBaseValue`: as [`AttributeSystem::value_of`] with each resolver's base-value method.
     pub fn base_value_of(
         &self,
@@ -290,6 +308,19 @@ impl AttributeSystem {
         cx: &mut EvalCx<'_>,
     ) -> Result<bool, AttrError> {
         expr::expressions_hold(self, exprs, mode, source, override_source, cx)
+    }
+
+    /// Like [`AttributeSystem::expressions_hold`], preflighting each operand with
+    /// [`AttributeSystem::preflight_read_resident`] right before evaluating it (preserving operand-1 short-circuit).
+    pub fn expressions_hold_resident(
+        &self,
+        exprs: &[ExprData],
+        mode: ExprMode,
+        source: Option<ObjRef>,
+        override_source: Option<ObjRef>,
+        cx: &mut EvalCx<'_>,
+    ) -> Result<bool, AttrError> {
+        expr::expressions_hold_resident(self, exprs, mode, source, override_source, cx)
     }
 
     /// `AttributeDefinitionBase.AddAttributeModifier(Context, Modifier, bSuppressNotify)`: `context` is the
