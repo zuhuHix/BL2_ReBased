@@ -585,6 +585,25 @@ hydrating unloaded definitions after scalar-bool preflight; `bUseCoopRange` not 
 Notes cooked base class path `Engine.WillowInventoryDefinition` (`Engine.WillowInventoryDefinition.ECurrencyType`).
 No code changed, so no measured number moved. UNVERIFIED in game. Decision `2026-12-05-53`.
 
+**ANALYST-VM-STATES-GAPS (2026-12-05, pc-hummer, docs only, on docs/native-vm-states-gaps from main 36afe7232):**
+AI-assisted (Antigravity). NATIVE_VM_STATES_GAPS.md retires all nine remaining `NotRead` call sites in
+`crates/ow-vm/src/states.rs` (zero `NotRead`s remaining in that module): (1) confirms all 32 hardcoded probe names
+(indices `300` through `331`) in `Borderlands2.exe` match the public UE3 table verbatim, with `Enable`/`Disable`
+treating every id `300` through `331` uniformly as one mask position (`All` at `331` has no wildcard behavior);
+(2) makes `GotoState('Auto')` total by removing the unreachable legacy branch and all four remaining `auto_state_off`
+refusals (testing the class's own auto flag value `2` first to short-circuit to no state, walking each class's
+`State` exports in engine `first_child` through `next_field` order — verified identical to descending export-index
+order across 36 of 36 multi-state classes in `Engine.upk` and `WillowGame.upk` — falling back to no state when none
+is found, returning `VmError::Decode` for unreadable class bodies, and treating synthetic classes without a package
+export as having the own flag clear); (3) settles non-authority actor state code (`Engine.Actor.ProcessState` skips both
+latent polling and state code as a silent no-op at step entry when `Role` is below `3` and the active state node
+lacks `STATE_Simulated` value `4`; all 166 cooked states carry only flag values `0`, `2`, `4`, or `6`); and
+(4) settles `PushState`, `bInitialized` gate clear, and latent calls inside `foreach` of state code (native
+iterators and `DynArrayIterator` finish synchronously inside one top-level `ProcessState` statement without mid-loop
+yields; at outermost `IteratorPop`, `StateStack[orig_stack_len].code` is patched to the post-loop statement if a
+push occurred, `fr.code` commits to the post-loop statement if unmoved, and standard destroyed/gate/moved/latent
+checks run once cleanly). No code changed, so no measured number moved. UNVERIFIED in game. Decision `2026-12-05-56`.
+
 **ANALYST-ADD-HIT-LOCATION (2026-12-05, pc-hummer, docs only, on docs/native-add-hit-location from main ef0b55b3):**
 AI-assisted (Antigravity). NATIVE_ADD_HIT_LOCATION.md supplies clean-room evidence for follow-up Off implementations on
 the final tails of Links 3/5 and Link 14: (1) `WillowAIPawn.AddHitLocation(vector)` resolves the root
