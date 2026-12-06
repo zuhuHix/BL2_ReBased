@@ -7,10 +7,10 @@ alone. Every behavioral rule is **UNVERIFIED** in the running game (no live `bl-
 
 ### Decision
 
-Record clean-room native rules closing all 15 remaining `NotRead` stops across `crates/ow-vm/src/func_name.rs` (3) and
-`crates/ow-combat/src/holds.rs` (12):
+Record clean-room behavioral contracts analyzing all 15 listed `NotRead` stops across `crates/ow-vm/src/func_name.rs` (3) and
+`crates/ow-combat/src/holds.rs` (12) (docs-only; runtime refusals remain on `main` awaiting an implementer PR):
 
-1. **`Core.Object.GetFuncName()` (`crates/ow-vm/src/func_name.rs`, 3 of 3 `NotRead`s closed):**
+1. **`Core.Object.GetFuncName()` (`crates/ow-vm/src/func_name.rs`, 3 of 3 `NotRead`s analyzed):**
    - Reads the active frame's node directly: returns the `'None'` name (`NameId::NONE`, zero writes and zero name-table
      mutations) when no script frame is active (`NO_FRAME`).
    - Inside state code (`STATE_CODE`), reads the running state node's own name — returning the state's leaf name
@@ -20,11 +20,11 @@ Record clean-room native rules closing all 15 remaining `NotRead` stops across `
      (`VmError::Script`).
 2. **Hold release order (`holds.rs:479` and `772`) and `HoldMovement` side effect (`holds.rs:455`):**
    - Every native hold release (`ReleaseMovement`, `ReleaseDemigod`, `ReleaseGod`, `ReleaseDialog`, `ReleasePhaseLock`,
-     plus `ReleaseHeadLook` and `ReleaseTarget`) calls one shared removal helper (`TArray::RemoveItem`) that removes
+     plus `ReleaseHeadLook` and `ReleaseTarget`) uses order-preserving array removal that removes
      every entry matching `(HoldName, Tag)` while preserving the exact relative order of all remaining entries.
    - `AIComponent.HoldMovement`, only when appending a new `(HoldName, Tag)` pair, checks whether `ActorComponent.Owner`
-     is an `Engine.Controller` (or subclass, verified via the `GetAController` virtual across all 329 resolved native
-     `Actor` vtables) and whether its base `Controller.Pawn` (not `MyWillowPawn`) is set; when set, writes the zero
+     is an `Engine.Controller` (or subclass, verified via the `GetAController` hook across all 329 resolved native
+     `Actor` classes) and whether its base `Controller.Pawn` (not `MyWillowPawn`) is set; when set, writes the zero
      vector `(0.0, 0.0, 0.0)` to `Pawn.Velocity` and `Pawn.Acceleration`. In Off, all `Owner`, `Controller.Pawn`,
      `Velocity`, and `Acceleration` checks preflight write-free before mutating `MovementHolds`.
 3. **Complete `AIComponent` subtree census (`holds.rs:360`, `511`, `596`) and `WillowGame.ActionSkill.QueryInterface`
@@ -44,8 +44,8 @@ Record clean-room native rules closing all 15 remaining `NotRead` stops across `
 4. **Residency, template-component, and `Reference` reclassifications (`holds.rs:181`, `201`, `305`, `519`, `624`):**
    - Reclassify unloaded definition-handle refusals (`mind_ai_component`, `typed_hold_query_off`,
      `willow_hold_list_prop`), the class-default template-component port guard (`mind_ai_component`), and direct
-     non-`Off` calls to `apply_hold_behavior` (`judge_context`) from `NotRead` to `NotPorted`. Zero `NotRead` stops
-     remain in either file; `ParityMode::Reference` remains unchanged.
+     non-`Off` calls to `apply_hold_behavior` (`judge_context`) from `NotRead` to `NotPorted`. Once implemented, zero
+     `NotRead` stops remain in either file; `ParityMode::Reference` remains unchanged.
 
 ### Verification
 
