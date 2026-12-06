@@ -1087,8 +1087,9 @@ fn objectives_progress_in_off_mode() {
     let (m, s) = (env.mission.clone(), env.script.clone());
     let (def, other) = (m.definition(), env.object("Other"));
     assert_eq!(objectives_progress(&mut env, other, &[7], false).unwrap(), ints_of(&[7]), "no record: left as passed");
-    assert_eq!(objectives_progress(&mut env, def, &[7], false).unwrap(), ints_of(&[0, 0, 0]), "a record, before accept");
+    assert_eq!(objectives_progress(&mut env, def, &[7], false).unwrap(), ints_of(&[7]), "no record before accept: left untouched");
     assert!(s.accept(env.vm(), &DetSet::new()).unwrap());
+    assert_eq!(objectives_progress(&mut env, def, &[7], false).unwrap(), ints_of(&[0, 0, 0]), "record exists after accept");
     m.update_objective(env.vm(), "Only", 0).unwrap();
     assert_eq!(objectives_progress(&mut env, def, &[], false).unwrap(), ints_of(&[0, 1, 0]));
     assert_eq!(objectives_progress(&mut env, def, &[], true).unwrap(), ints_of(&[0, 1, 0]), "Pair is 0 either way");

@@ -45,11 +45,11 @@ checks):
   `item_reward_max_level_cap_for` / `MissionScript::item_reward_max_level_cap` (50 on playthroughs 0 and 1, UVHM DLC +
   OP cap on playthrough 2) and the explicit opt-in Off-only `ItemSpawnedTelemetryNoOp` /
   `enable_item_spawned_telemetry_no_op` / `record_item_spawned_telemetry` stand-in (Hub ruling 2, refused in
-  `Reference`, logged when enabled); exposes explicit Off-only strict binders `MissionScript::bind_notify_pawn_died`
-  and `MissionScript::bind_record_item_spawned_telemetry` (skipping only confirmed absence and refusing duplicate
-  registrations without `is_bound_unaudited` set-up bypasses, so `ow-combat` worlds keep single ownership with zero
-  shadows until the follow-up integration lane transfers ownership); adds finite float checks in Off
-  `GetCurrencyReward`.
+  `Reference`, logged when enabled); wires `MissionTracker.NotifyPawnDied` during normal `MissionScript::bind_natives`
+  in `ParityMode::Off` via `ow_combat::death::route_notify_pawn_died` (single shared binding owner across `ow-combat`
+  and `ow-mission`, zero shadows in either registration order, `Reference` kept on the combat placeholder); exposes
+  explicit Off-only strict binder `MissionScript::bind_record_item_spawned_telemetry`; adds finite and `i32`-range
+  checks plus `class_code_loads()` partial-write tracking in Off `GetCurrencyReward`.
 - **`crates/ow-mission/src/tracker/kill_credit_tests.rs`, `tracker/tests.rs`, `bridge/tests.rs`:** updates the three
   closed `NotRead` tests and adds synthetic unit tests covering section 4 test oracles 1–5, preflight/residency/scalar
   `array_dim == 1`/finite checks, playthrough cap, Hub ruling 2 telemetry stand-in, and `Reference` invariance.
@@ -68,9 +68,10 @@ checks):
 - Every rule awaits live `bl-sdk` confirmation against the running game (`NATIVE_MISSION_KILL_CREDIT_AND_SECOND_WIND.md`
   section 5), especially `OffHandWeapon` in Case B, Case C's immediate return without a balance check, and bitmask
   `ShouldGrantAlternateReward`.
-- Removing `ow-combat/src/death.rs`'s placeholder `MissionTracker.NotifyPawnDied` binding (or wiring `ow-mission`'s
-  binding ahead of `ow-combat`) and reconciling `WillowLeviathanService.RecordItemSpawnedEventForPlayer` ownership with
-  `ow-combat/src/l5_pickup_spawn.rs` are deferred to a follow-up integration lane outside this `ow-mission`-only scope.
+- Reconciling `WillowLeviathanService.RecordItemSpawnedEventForPlayer` ownership with `ow-combat/src/l5_pickup_spawn.rs`
+  is deferred to a follow-up integration lane. (`MissionTracker.NotifyPawnDied` now uses a single shared route in
+  `ow-combat/src/death.rs` so `MissionScript::bind_natives` wires Off kill credit onto the normal death path while
+  `Reference` and combat-only runs keep the placeholder.)
 - `DefendMissions` handling in `NotifyPawnDied` and item-reward balance generation / pool rolls (`LOOT_LAYER`) remain
   typed `NotYet`.
 
@@ -110,3 +111,38 @@ Rebased onto `origin/main` (`ef0b55b3e`) and audited against landed PR #851
   `vm.class_code_loads()` in `notify_pawn_died` partial-write tracking, scrubbed remaining C++ name-type comments to
   `Name`, and added synthetic tests for direct, nested-struct, and inherited skipped tags plus unloaded
   `DamageTypeClass` stubs.
+
+### Review r1 hardening (2026-12-06)
+
+- **Collection & branching objective sets in `MissionSystem` (Off only; `Reference` unchanged):** `MissionSystem::new`,
+  `read_set`, `activate_set`, `advance_sub_set`, `apply_update`, `evaluate_set`, `can_update_objective_object`,
+  `objective_state`, and `tracker_lines` now handle `MissionObjectiveSetCollectionDefinition` (up to 4 sub-sets via
+  `ObjectiveSetDefinitions`) and `MissionObjectiveSetBranchingDefinition` (`BranchedObjectiveDefinitions`) end-to-end
+  through `MissionSystem` kill credit. Unknown objective-set subclasses remain refused in Off mode.
+- **Kickoff guards & accepting-player propagation (`SetActiveMission` / `ActivateMission`):** `set_active_mission`
+  enforces authority (`Role == ROLE_Authority`), non-plot-critical / non-activation player-level early-exit gate when a
+  tracked mission already exists, mission-record existence (`mission == self.definition()` and `has_record()`), status
+  neither `NotStarted` nor `Failed`, and `bHeardKickoff == false`; `set_status` and `MissionScript::n_activate`
+  propagate `ActivatingPlayer` and authority through `set_active_mission`.
+- **Staged `NotifyPawnDied` pass snapshots:** `MissionSystem::notify_pawn_died` runs Pass 1 (direct
+  `MissionObjectiveToUpdateOnDeath`), then takes a live multimap snapshot when Pass 2 (`KilledStatID`) is reached, then
+  takes a live multimap snapshot when Pass 3 (`AllegianceKilledStat`) is reached, re-validating `KillRestrictions`
+  after intervening callback mutations and reporting `after_partial_writes` accurately.
+- **Decode-skipped objective/set validation:** `read_set` and `validate_sets_for_activation` validate consumed
+  mission/set/objective properties via `DefStore::is_skipped_or_inherited` (allowing clean instance overrides) before
+  constructing, accepting, or restarting in Off mode.
+- **Normal death path wiring (`ow-combat` + `ow-mission`):** `ow_combat::death::route_notify_pawn_died` provides single
+  shared ownership of `WillowGame.MissionTracker.NotifyPawnDied`, called automatically by `MissionScript::bind_natives`
+  in `ParityMode::Off` (zero shadows in either registration order; `Reference` unchanged).
+- **Off availability (`CanStartMission`):** supports `Failed` missions (`Status::Failed`), enforces `!IsMissionBlocked`
+  (both tracker state and `MissionTracker.{GlobalBlockerMission, BlockedMissions}`), requires `bRepeatable`,
+  `Dependencies`, `ObjectiveDefs`, and `InitialObjectiveSet`, and evaluates live validated dependencies.
+- **Classifier, name safety, alternate reward, progress, currency, and `Reference` restore:** `class_id_is` checks
+  `!layout.is_defined()` before path equality; `classify_damage_causer` refuses non-`Engine.Actor` `DamageCauser`
+  implementers cleanly (`NotPorted` for the interface-to-actor getter); checked name lookups (`names.get`) replace
+  panicking `.text(...)` in `kill_credit.rs`; `ShouldGrantAlternateReward` checks `ObjectiveDefs` membership and
+  `ObjectivesProgress` bounds and short-circuits `true` before dereferencing later members; `GetObjectivesProgress`
+  leaves the out array untouched when no mission record exists and skips completed objectives (`bIncludeCompleted =
+  false`) in the reset pass; `GetCurrencyReward` tracks `vm.class_code_loads()` for partial-write marking and
+  bounds-checks Off rewards against `i32::MIN..=i32::MAX` without wrap; `Reference` skips `StatId` reads and never
+  populates Off kill listeners during `load_state`.

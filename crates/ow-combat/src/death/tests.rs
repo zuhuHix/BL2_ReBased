@@ -483,3 +483,63 @@ fn adopt_reference_mode_preserves_pre_aiclass_writes_on_missing_aiclass() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// Shared `NotifyPawnDiedRoute` composes `ow-combat::death::register` and `route_notify_pawn_died` with zero native
+/// shadows, routes Off calls to the mission handler, rejects duplicate mission handlers strictly, and leaves
+/// `ParityMode::Reference` on the combat placeholder.
+#[test]
+fn route_notify_pawn_died_composes_without_shadows_and_preserves_reference() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    // 1. Combat registered first (via `fresh`), then mission routes in Off mode -> zero shadows, calls mission handler.
+    let (mut run, _dir) = fresh(ParityMode::Off);
+    let vm = &mut run.world().vm;
+    vm.audit_native_shadows();
+    let hits = Rc::new(Cell::new(0u32));
+    let h = hits.clone();
+    route_notify_pawn_died(
+        vm,
+        Rc::new(move |_| {
+            h.set(h.get() + 1);
+            Ok(Value::None)
+        }),
+    )
+    .unwrap();
+    assert!(vm.native_shadows().is_empty(), "zero shadows when routing after death::register");
+    // Duplicate mission registration refuses strictly with Registration.
+    assert!(matches!(
+        route_notify_pawn_died(vm, Rc::new(|_| Ok(Value::None))),
+        Err(VmError::Registration { .. })
+    ));
+    let f = vm.find_function(NOTIFY_PAWN_DIED_PATH).unwrap();
+    let tracker_cls = vm.find_class("WillowGame.MissionTracker").unwrap();
+    let tracker = vm
+        .space
+        .alloc(tracker_cls, "T", None, ow_object::heap::Origin::Runtime)
+        .unwrap();
+    vm.call(f, Some(tracker), vec![Value::Object(None)]).unwrap();
+    assert_eq!(hits.get(), 1, "Off dispatches to routed mission handler");
+
+    // 2. Reference mode ignores `route_notify_pawn_died` and stays on the combat placeholder.
+    let (mut ref_run, _ref_dir) = fresh(ParityMode::Reference);
+    let ref_vm = &mut ref_run.world().vm;
+    let ref_hits = Rc::new(Cell::new(0u32));
+    let rh = ref_hits.clone();
+    route_notify_pawn_died(
+        ref_vm,
+        Rc::new(move |_| {
+            rh.set(rh.get() + 1);
+            Ok(Value::None)
+        }),
+    )
+    .unwrap();
+    let rf = ref_vm.find_function(NOTIFY_PAWN_DIED_PATH).unwrap();
+    let rcls = ref_vm.find_class("WillowGame.MissionTracker").unwrap();
+    let rtrk = ref_vm
+        .space
+        .alloc(rcls, "RT", None, ow_object::heap::Origin::Runtime)
+        .unwrap();
+    ref_vm.call(rf, Some(rtrk), vec![Value::Object(None)]).unwrap();
+    assert_eq!(ref_hits.get(), 0, "Reference stays on the combat placeholder");
+}

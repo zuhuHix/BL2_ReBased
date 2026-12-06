@@ -54,6 +54,7 @@ pub mod weapon_type {
     pub const ROCKET_LAUNCHER: u8 = 5;
 }
 
+const ENGINE_ACTOR_CLASS: &str = "Engine.Actor";
 const BRANCHING_SET_CLASS: &str = "WillowGame.MissionObjectiveSetBranchingDefinition";
 const COLLECTION_SET_CLASS: &str = "WillowGame.MissionObjectiveSetCollectionDefinition";
 const CHARACTER_CLASS_DEF: &str = "WillowGame.WillowCharacterClassDefinition";
@@ -134,15 +135,15 @@ pub(crate) fn class_id_is(
             )
             .into());
         };
-        if layout.path().as_str().eq_ignore_ascii_case(path) {
-            return Ok(true);
-        }
         if !layout.is_defined() {
             return Err(NotYet::not_read(
                 format!("{what}: class {} is not loaded (a load is a write)", layout.path().as_str()),
                 RECORD,
             )
             .into());
+        }
+        if layout.path().as_str().eq_ignore_ascii_case(path) {
+            return Ok(true);
         }
         cur = layout.super_class();
     }
@@ -207,14 +208,6 @@ pub(crate) fn scalar_bool(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<
     }
 }
 
-pub(crate) fn optional_scalar_bool(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<Option<bool>, VmError> {
-    match optional_scalar_prop(vm, o, name, what)? {
-        None => Ok(None),
-        Some((Value::Bool(b), PropKind::Bool)) => Ok(Some(b)),
-        Some(_) => Err(script_err(what, format!("{}.{name} is not a scalar Bool", class_path(vm, o)))),
-    }
-}
-
 pub(crate) fn scalar_byte(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<u8, VmError> {
     match scalar_prop(vm, o, name, what)? {
         (Value::Byte(b), PropKind::Byte { .. }) => Ok(b),
@@ -249,9 +242,34 @@ pub(crate) fn optional_scalar_object(vm: &Vm, o: ObjRef, name: &str, what: &str)
     }
 }
 
+/// Refuses with `NotYet { NotRead }` if property `name` is declared on `o`'s class and was skipped during decode
+/// (directly or inherited from its archetype/CDO without a clean override).
+pub(crate) fn check_not_skipped(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<(), VmError> {
+    let cls = vm.space.heap.get(o)?.class;
+    if let Some(p) = vm.space.prop(cls, name)
+        && vm.defs.is_skipped_or_inherited(&vm.space, o, p)
+    {
+        return Err(NotYet::not_read(
+            format!("{what}: {}.{name} was skipped on decode (tainted default)", class_path(vm, o)),
+            RECORD,
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// Checked name-table lookup: returns `VmError::Script` instead of panicking on an out-of-range `NameId`.
+pub(crate) fn checked_name(vm: &Vm, n: ow_object::ids::NameId, what: &str) -> Result<String, VmError> {
+    vm.space
+        .names
+        .get(n)
+        .map(|s| s.into_owned())
+        .ok_or_else(|| script_err(what, format!("out-of-range NameId {n:?}")))
+}
+
 pub(crate) fn scalar_name(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<String, VmError> {
     match scalar_prop(vm, o, name, what)? {
-        (Value::Name(n), PropKind::Name) => Ok(vm.space.names.text(n).into_owned()),
+        (Value::Name(n), PropKind::Name) => checked_name(vm, n, what),
         _ => Err(script_err(what, format!("{}.{name} is not a scalar Name", class_path(vm, o)))),
     }
 }
@@ -259,7 +277,7 @@ pub(crate) fn scalar_name(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<
 pub(crate) fn optional_scalar_name(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<Option<String>, VmError> {
     match optional_scalar_prop(vm, o, name, what)? {
         None => Ok(None),
-        Some((Value::Name(n), PropKind::Name)) => Ok(Some(vm.space.names.text(n).into_owned())),
+        Some((Value::Name(n), PropKind::Name)) => checked_name(vm, n, what).map(Some),
         Some(_) => Err(script_err(what, format!("{}.{name} is not a scalar Name", class_path(vm, o)))),
     }
 }
@@ -333,7 +351,7 @@ pub(crate) fn struct_byte(vm: &Vm, v: &Value, name: &str, what: &str) -> Result<
 
 pub(crate) fn struct_name(vm: &Vm, v: &Value, name: &str, what: &str) -> Result<String, VmError> {
     match struct_scalar_field(vm, v, name, what)? {
-        (Value::Name(n), PropKind::Name) => Ok(vm.space.names.text(n).into_owned()),
+        (Value::Name(n), PropKind::Name) => checked_name(vm, n, what),
         _ => Err(script_err(what, format!("struct field {name} is not a scalar Name"))),
     }
 }
@@ -580,7 +598,7 @@ fn collect_set_stat_entries(vm: &Vm, set_obj: ObjRef) -> Result<Vec<(String, Kil
             if let Some(stat_id) = optional_scalar_name(vm, obj, "StatId", WHAT)?
                 && !is_none_name(&stat_id)
             {
-                let name = vm.space.names.text(vm.space.heap.get(obj)?.name).into_owned();
+                let name = checked_name(vm, vm.space.heap.get(obj)?.name, WHAT)?;
                 let path = ow_behavior::provider::stock_path(vm, obj).unwrap_or_else(|_| name.clone());
                 out.push((
                     stat_id,
@@ -660,6 +678,19 @@ pub fn classify_damage_causer(
             ));
         }
     };
+    // Step 1 (section 2.3): unwrap the DamageCauser handle to an Actor. A non-Actor implementer requires the
+    // interface-to-actor getter (which is not read/invoked in this read-only classifier; refuse cleanly rather than
+    // treating the interface object directly as an Actor). Do not require slot residency before class inspection so
+    // non-dereferenced actors (e.g. a bare Engine.Vehicle) stay load-free.
+    if let Some(obj) = damage_causer
+        && !class_is(vm, obj, ENGINE_ACTOR_CLASS)?
+    {
+        return Err(NotYet::not_ported(
+            format!("{WHAT}: non-Actor DamageCauser ({}) interface-to-actor getter", class_path(vm, obj)),
+            RECORD,
+        )
+        .into());
+    }
     let mut candidate = damage_causer;
     let mut result = damage_causer_type::UNKNOWN;
 
@@ -883,7 +914,7 @@ fn lookup_hit_region_name(
             for b in &bones {
                 match b {
                     Value::Name(n) => {
-                        if vm.space.names.text(*n).eq_ignore_ascii_case(&bone) {
+                        if checked_name(vm, *n, what)?.eq_ignore_ascii_case(&bone) {
                             matches_bone = true;
                         }
                     }
@@ -916,7 +947,7 @@ fn lookup_hit_region_name(
     {
         return Ok(Some(region_name));
     }
-    Ok(Some(vm.space.names.text(vm.space.heap.get(region)?.name).into_owned()))
+    checked_name(vm, vm.space.heap.get(region)?.name, what).map(Some)
 }
 
 /// Read-only, load-free `WillowWeapon.GetFiringModeDefinition()` rule (barrel -> elemental -> weapon type).
@@ -1043,15 +1074,15 @@ fn check_mission_weapon(vm: &Vm, objective: ObjRef, event: &KillEvent, what: &st
 // NotifyPawnDied preflight & planning (section 2.2 / 2.3 / 4.1(5), UNVERIFIED)
 // ---------------------------------------------------------------------------------------------------------------
 
-/// Plans all objective updates to enqueue for `MissionTracker.NotifyPawnDied` without writing any state or loading
-/// any object. Returns the ordered list of `(objective_path)` updates to enqueue with bit 0.
-pub(crate) fn plan_pawn_died(
+/// Entry preflight for `MissionTracker.NotifyPawnDied` (section 2.2 / 4.1(5), UNVERIFIED): checks tracker and dead
+/// pawn residency, refuses non-empty `DefendMissions` (`NotPorted`), and checks the dead pawn's direct
+/// `MissionObjectiveToUpdateOnDeath` (including `CanUpdateObjective` and `KillRestrictions`). Read-only and load-free.
+pub(crate) fn preflight_pawn_died_entry(
     vm: &Vm,
     tracker_obj: ObjRef,
-    multimap: &KillStatMultimap,
     can_update_death_objective: impl Fn(ObjRef) -> Option<String>,
     event: &KillEvent,
-) -> Result<Vec<String>, VmError> {
+) -> Result<Option<String>, VmError> {
     const WHAT: &str = "MissionTracker.NotifyPawnDied";
     resident(vm, tracker_obj, WHAT, RECORD)?;
     resident(vm, event.killed_pawn, WHAT, RECORD)?;
@@ -1063,49 +1094,85 @@ pub(crate) fn plan_pawn_died(
         return Err(NotYet::not_ported("MissionTracker.NotifyPawnDied: defend entries", RECORD).into());
     }
 
-    let mut to_enqueue: Vec<String> = Vec::new();
-
     // Step 2: dead pawn's own MissionObjectiveToUpdateOnDeath (pre-checks CanUpdateObjective).
     if let Some(death_obj) = optional_scalar_object(vm, event.killed_pawn, "MissionObjectiveToUpdateOnDeath", WHAT)?
         && let Some(path) = can_update_death_objective(death_obj)
         && passes_kill_restrictions(vm, death_obj, event)?
     {
+        return Ok(Some(path));
+    }
+
+    Ok(None)
+}
+
+/// Reads `KilledPawn.Controller.CharacterClass.KilledStatID` for `NotifyPawnDied` Pass 3A (section 2.2, UNVERIFIED).
+/// Read-only and load-free; returns `Ok(None)` when absent, non-`WillowCharacterClassDefinition`, or `None` name.
+pub(crate) fn killed_stat_id_for_pawn(vm: &Vm, killed_pawn: ObjRef) -> Result<Option<String>, VmError> {
+    const WHAT: &str = "MissionTracker.NotifyPawnDied";
+    resident(vm, killed_pawn, WHAT, RECORD)?;
+    let Some(ctrl) = optional_scalar_object(vm, killed_pawn, "Controller", WHAT)? else {
+        return Ok(None);
+    };
+    resident(vm, ctrl, WHAT, RECORD)?;
+    let Some(char_cls) = optional_scalar_object(vm, ctrl, "CharacterClass", WHAT)? else {
+        return Ok(None);
+    };
+    if !class_is(vm, char_cls, CHARACTER_CLASS_DEF)? {
+        return Ok(None);
+    }
+    resident(vm, char_cls, WHAT, RECORD)?;
+    let stat_id = scalar_name(vm, char_cls, "KilledStatID", WHAT)?;
+    if is_none_name(&stat_id) {
+        return Ok(None);
+    }
+    Ok(Some(stat_id))
+}
+
+/// Reads `KilledPawn.Allegiance.AllegianceKilledStat` for `NotifyPawnDied` Pass 3B (section 2.2, UNVERIFIED).
+/// Read-only and load-free; returns `Ok(None)` when absent or `None` name.
+pub(crate) fn allegiance_stat_id_for_pawn(vm: &Vm, killed_pawn: ObjRef) -> Result<Option<String>, VmError> {
+    const WHAT: &str = "MissionTracker.NotifyPawnDied";
+    resident(vm, killed_pawn, WHAT, RECORD)?;
+    let Some(allegiance) = optional_scalar_object(vm, killed_pawn, "Allegiance", WHAT)? else {
+        return Ok(None);
+    };
+    resident(vm, allegiance, WHAT, RECORD)?;
+    let stat_id = scalar_name(vm, allegiance, "AllegianceKilledStat", WHAT)?;
+    if is_none_name(&stat_id) {
+        return Ok(None);
+    }
+    Ok(Some(stat_id))
+}
+
+/// Plans all objective updates to enqueue for a static `KillStatMultimap` snapshot (used by unit tests; production
+/// `MissionSystem::notify_pawn_died` invokes the staged pass helpers so later passes see set transitions from earlier
+/// passes).
+#[cfg(test)]
+pub(crate) fn plan_pawn_died(
+    vm: &Vm,
+    tracker_obj: ObjRef,
+    multimap: &KillStatMultimap,
+    can_update_death_objective: impl Fn(ObjRef) -> Option<String>,
+    event: &KillEvent,
+) -> Result<Vec<String>, VmError> {
+    let mut to_enqueue: Vec<String> = Vec::new();
+    if let Some(path) = preflight_pawn_died_entry(vm, tracker_obj, can_update_death_objective, event)? {
         to_enqueue.push(path);
     }
-
-    // Step 3A: CharacterClass.KilledStatID (no CanUpdateObjective pre-check; snapshot order).
-    if let Some(ctrl) = optional_scalar_object(vm, event.killed_pawn, "Controller", WHAT)? {
-        resident(vm, ctrl, WHAT, RECORD)?;
-        if let Some(char_cls) = optional_scalar_object(vm, ctrl, "CharacterClass", WHAT)?
-            && class_is(vm, char_cls, CHARACTER_CLASS_DEF)?
-        {
-            resident(vm, char_cls, WHAT, RECORD)?;
-            let stat_id = scalar_name(vm, char_cls, "KilledStatID", WHAT)?;
-            if !is_none_name(&stat_id) {
-                let snapshot = multimap.snapshot(&stat_id);
-                for entry in snapshot {
-                    if passes_kill_restrictions(vm, entry.object, event)? {
-                        to_enqueue.push(entry.path);
-                    }
-                }
+    if let Some(stat_id) = killed_stat_id_for_pawn(vm, event.killed_pawn)? {
+        for entry in multimap.snapshot(&stat_id) {
+            if passes_kill_restrictions(vm, entry.object, event)? {
+                to_enqueue.push(entry.path);
             }
         }
     }
-
-    // Step 3B: Allegiance.AllegianceKilledStat (no CanUpdateObjective pre-check; snapshot order).
-    if let Some(allegiance) = optional_scalar_object(vm, event.killed_pawn, "Allegiance", WHAT)? {
-        resident(vm, allegiance, WHAT, RECORD)?;
-        let stat_id = scalar_name(vm, allegiance, "AllegianceKilledStat", WHAT)?;
-        if !is_none_name(&stat_id) {
-            let snapshot = multimap.snapshot(&stat_id);
-            for entry in snapshot {
-                if passes_kill_restrictions(vm, entry.object, event)? {
-                    to_enqueue.push(entry.path);
-                }
+    if let Some(stat_id) = allegiance_stat_id_for_pawn(vm, event.killed_pawn)? {
+        for entry in multimap.snapshot(&stat_id) {
+            if passes_kill_restrictions(vm, entry.object, event)? {
+                to_enqueue.push(entry.path);
             }
         }
     }
-
     Ok(to_enqueue)
 }
 

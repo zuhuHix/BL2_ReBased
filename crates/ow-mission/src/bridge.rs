@@ -1042,6 +1042,9 @@ impl MissionScript {
         set(&mut vm.space, controller, "Role", Value::Byte(authority))?;
         // The world runs as the authority too (behavior scripts test the world's role).
         set(&mut vm.space, world_info, "Role", Value::Byte(authority))?;
+        if vm.space.prop(vm.space.heap.get(tracker)?.class, "Role").is_some() {
+            set(&mut vm.space, tracker, "Role", Value::Byte(authority))?;
+        }
         // One playthrough with an empty mission list (the script indexes MissionPlaythroughs[GetCurrentPlaythrough()]).
         let playthrough = playthrough_record(vm, controller)?;
         set(&mut vm.space, controller, "MissionPlaythroughs", Value::array(vec![playthrough]))?;
@@ -1301,6 +1304,12 @@ impl MissionScript {
             if !self.inner.adopted {
                 let path = "Engine.GearboxEngineGlobals.GetGearboxEngineGlobals";
                 bind_optional(vm, path, self.native(path, MissionScript::n_globals))?;
+            }
+            // Off-only normal death path wiring (`NATIVE_MISSION_KILL_CREDIT_AND_SECOND_WIND.md` sections 2.2/2.3,
+            // UNVERIFIED): routes `MissionTracker.NotifyPawnDied` through `ow_combat::death::route_notify_pawn_died`
+            // (single shared owner, zero shadows in either pack order; Reference stays on the combat placeholder).
+            if vm.parity == ParityMode::Off {
+                self.bind_notify_pawn_died(vm)?;
             }
         }
         bind(
@@ -1968,15 +1977,48 @@ impl MissionScript {
     }
 
     // ActivateMission / CompleteMission (bridge note): thin front ends of the status routine. The native refuses
-    // silently (no record, wrong status, dependencies not met) and ignores the role. Not modelled: CompleteMission's
-    // chain to NextMissionInChain, the untracking, the unlock queue and the fast-forward prompt.
+    // silently (no record, wrong status, dependencies not met) and ignores the role in Reference; in Off, propagates
+    // optional `ActivatingPlayer` (arg 1) and tracker authority into `SetActiveMission`'s pending kickoff record.
     fn n_activate(&self, c: &mut NativeCall<'_>) -> Result<Value, MissionError> {
         if !self.on(c, self.inner.o.tracker) {
             return outside_binding(c);
         }
         if self.is_mission(c.vm, &c.arg(0)?.clone())? {
             let completed = self.completed();
-            self.inner.mission.accept(c.vm, &completed)?;
+            if c.vm.parity == ParityMode::Off {
+                const WHAT: &str = "MissionTracker.ActivateMission";
+                let activating_player = if c.has(1) {
+                    match c.arg(1)? {
+                        Value::Object(o) | Value::Interface(o) => *o,
+                        Value::None => None,
+                        other => {
+                            return Err(kill_credit::script_err(
+                                WHAT,
+                                format!("ActivatingPlayer holds {}, expected Object or None", other.kind_name()),
+                            )
+                            .into());
+                        }
+                    }
+                } else {
+                    None
+                };
+                let tracker_cls = c.vm.space.heap.get(self.inner.o.tracker)?.class;
+                let is_authority = if c.vm.space.prop(tracker_cls, "Role").is_some() {
+                    kill_credit::scalar_byte(c.vm, self.inner.o.tracker, "Role", WHAT)? == self.inner.o.authority
+                } else {
+                    true
+                };
+                let guards = tracker::ActiveMissionGuards {
+                    is_authority,
+                    has_tracked_mission: false,
+                    player_level_early_exit: None,
+                };
+                self.inner
+                    .mission
+                    .accept_with_player(c.vm, &completed, activating_player, guards)?;
+            } else {
+                self.inner.mission.accept(c.vm, &completed)?;
+            }
         }
         Ok(Value::None)
     }
@@ -2054,15 +2096,17 @@ impl MissionScript {
         self.inner.mission.notify_pawn_died(vm, self.inner.o.tracker, event)
     }
 
-    /// Explicitly binds `WillowGame.MissionTracker.NotifyPawnDied` in `ParityMode::Off` only (`Reference` binds
-    /// nothing). Skips only confirmed absence and refuses duplicate registrations strictly (zero silent shadows;
-    /// callers composing `ow-combat` keep single ownership without `is_bound_unaudited` set-up bypasses).
+    /// Binds `WillowGame.MissionTracker.NotifyPawnDied` in `ParityMode::Off` via `ow_combat::death::route_notify_pawn_died`
+    /// (single shared binding owner across `ow-combat` and `ow-mission`, zero shadows in either registration order;
+    /// `Reference` binds nothing). Skips only confirmed absence and refuses duplicate mission-handler registrations
+    /// strictly with `VmError::Registration`. Called automatically by `MissionScript::bind_natives` in `ParityMode::Off`.
     pub fn bind_notify_pawn_died(&self, vm: &mut Vm) -> Result<(), MissionError> {
         if vm.parity != ParityMode::Off {
             return Ok(());
         }
         const PATH: &str = "WillowGame.MissionTracker.NotifyPawnDied";
-        bind_declared_strict(vm, PATH, self.native(PATH, MissionScript::n_notify_pawn_died))
+        ow_combat::death::route_notify_pawn_died(vm, self.native(PATH, MissionScript::n_notify_pawn_died))?;
+        Ok(())
     }
 
     /// Explicitly binds `WillowGame.WillowLeviathanService.RecordItemSpawnedEventForPlayer` in `ParityMode::Off` only
@@ -2103,8 +2147,37 @@ impl MissionScript {
                 return Ok(Value::Bool(false));
             }
             let def = self.inner.mission.definition();
-            kill_credit::resident(c.vm, def, WHAT, RECORD_KILL_CREDIT)?;
-            let _ = kill_credit::optional_scalar_array(c.vm, def, "ObjectiveDefs", WHAT)?;
+            // Check tracker-side blocking properties if declared on `MissionTracker` (`IsMissionBlocked`,
+            // NATIVE_MISSION_SCRIPT_BRIDGE.md / NATIVE_MISSION_KILL_CREDIT_AND_SECOND_WIND.md §2.4.1, UNVERIFIED).
+            if let Some(blocker) = kill_credit::optional_scalar_object(c.vm, self.inner.o.tracker, "GlobalBlockerMission", WHAT)?
+                && blocker != def
+            {
+                return Ok(Value::Bool(false));
+            }
+            if let Some(blocked_list) = kill_credit::optional_scalar_array(c.vm, self.inner.o.tracker, "BlockedMissions", WHAT)? {
+                for entry in &blocked_list {
+                    let is_this = match entry {
+                        Value::Object(Some(o)) => *o == def,
+                        Value::Object(None) | Value::None => false,
+                        v @ Value::Struct(_) => {
+                            let target = field(&c.vm.space, v, "Mission")
+                                .or_else(|| field(&c.vm.space, v, "MissionDef"))
+                                .or_else(|| field(&c.vm.space, v, "BlockedMission"));
+                            matches!(target, Some(Value::Object(Some(o))) if *o == def)
+                        }
+                        other => {
+                            return Err(kill_credit::script_err(
+                                WHAT,
+                                format!("BlockedMissions element holds {}, expected Object or Struct", other.kind_name()),
+                            )
+                            .into());
+                        }
+                    };
+                    if is_this {
+                        return Ok(Value::Bool(false));
+                    }
+                }
+            }
             return Ok(Value::Bool(self.inner.mission.can_start(&self.completed(), c.vm)?));
         }
         let mine = self.is_mission(c.vm, &c.arg(0)?.clone())?;
@@ -2306,12 +2379,17 @@ impl MissionScript {
                 .ok_or_else(|| data(format!("mission script bridge: the reward has no {name}")))
         };
         let before = ow_world::pools::Counters::read(c.vm);
+        let before_code_loads = c.vm.class_code_loads();
         let mark_partial = |vm: &Vm, e: MissionError| -> MissionError {
             if vm.parity != ParityMode::Off {
                 return e;
             }
+            let moved = before.moved(vm) || vm.class_code_loads() != before_code_loads;
+            if !moved {
+                return e;
+            }
             match e {
-                BehaviorError::Vm(v) => BehaviorError::Vm(ow_world::pools::after_counted_writes(vm, before, v)),
+                BehaviorError::Vm(v) => BehaviorError::Vm(ow_world::pools::after_partial_writes(v)),
                 other => other,
             }
         };
@@ -2319,7 +2397,20 @@ impl MissionScript {
             let other = need("OtherCurrencyReward")?;
             let x = self.evaluate(c.vm, &other).map_err(|e| mark_partial(c.vm, e))?;
             if c.vm.parity == ParityMode::Off {
-                kill_credit::check_finite_f32(x, "MissionDefinition.GetCurrencyReward")?;
+                kill_credit::check_finite_f32(x, "MissionDefinition.GetCurrencyReward")
+                    .map_err(|e| mark_partial(c.vm, e.into()))?;
+                let trunc = f64::from(x).trunc();
+                if !(f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&trunc) {
+                    return Err(mark_partial(
+                        c.vm,
+                        kill_credit::script_err(
+                            "MissionDefinition.GetCurrencyReward",
+                            format!("currency reward {x} is outside i32 range"),
+                        )
+                        .into(),
+                    ));
+                }
+                return Ok(Value::Int(trunc as i32));
             }
             // The C++ int64_t(std::trunc(x)) made an int.
             return Ok(Value::Int(ow_core::num::trunc_i64_wrap_i32(f64::from(x))));
@@ -2327,7 +2418,8 @@ impl MissionScript {
         let multiplier = need("CreditRewardMultiplier")?;
         let mult = self.evaluate(c.vm, &multiplier).map_err(|e| mark_partial(c.vm, e))?;
         if c.vm.parity == ParityMode::Off {
-            kill_credit::check_finite_f32(mult, "MissionDefinition.GetCurrencyReward")?;
+            kill_credit::check_finite_f32(mult, "MissionDefinition.GetCurrencyReward")
+                .map_err(|e| mark_partial(c.vm, e.into()))?;
         }
         if mult != 0.0 {
             Self::not_implemented(
@@ -2398,17 +2490,13 @@ impl MissionScript {
                 }
             }
             let members = kill_credit::scalar_array(c.vm, final_set, "ObjectiveDefinitions", WHAT)?;
-            // Preflight all final-set objective declarations before deciding.
-            let mut checked: Vec<Option<(ObjRef, i32, bool)>> = Vec::with_capacity(members.len());
+            // Walk final-set members in order (read-only, load-free): check ObjectiveDefs membership and
+            // ObjectivesProgress bounds before dereferencing each member, short-circuiting true per section 2.5 so an
+            // unloaded later member never masks an earlier true and an absent member returns false rather than NotRead.
             for member in &members {
-                match member {
-                    Value::Object(Some(obj)) => {
-                        kill_credit::resident(c.vm, *obj, WHAT, RECORD_KILL_CREDIT)?;
-                        let count = kill_credit::scalar_int_or_signed_byte(c.vm, *obj, "ObjectiveCount", WHAT)?;
-                        let remember = kill_credit::scalar_bool(c.vm, *obj, "bRememberItemsWithinObjective", WHAT)?;
-                        checked.push(Some((*obj, count, remember)));
-                    }
-                    Value::Object(None) => checked.push(None),
+                let obj = match member {
+                    Value::Object(Some(obj)) => *obj,
+                    Value::Object(None) => return Ok(Value::Bool(false)),
                     other => {
                         return Err(kill_credit::script_err(
                             WHAT,
@@ -2416,11 +2504,6 @@ impl MissionScript {
                         )
                         .into());
                     }
-                }
-            }
-            for entry in checked {
-                let Some((obj, count, remember)) = entry else {
-                    return Ok(Value::Bool(false));
                 };
                 let Some(index) = defs.iter().position(|d| matches!(d, Value::Object(Some(o)) if *o == obj)) else {
                     return Ok(Value::Bool(false));
@@ -2428,6 +2511,9 @@ impl MissionScript {
                 let Some(&done) = progress_vals.get(index) else {
                     return Ok(Value::Bool(false));
                 };
+                kill_credit::resident(c.vm, obj, WHAT, RECORD_KILL_CREDIT)?;
+                let count = kill_credit::scalar_int_or_signed_byte(c.vm, obj, "ObjectiveCount", WHAT)?;
+                let remember = kill_credit::scalar_bool(c.vm, obj, "bRememberItemsWithinObjective", WHAT)?;
                 let required = tracker::translate_objective_count(count, remember);
                 if done < required {
                     return Ok(Value::Bool(true));
@@ -2780,7 +2866,7 @@ impl MissionScript {
             )
             .into());
         }
-        if !self.is_mission(c.vm, &arg0)? {
+        if !self.is_mission(c.vm, &arg0)? || !self.inner.mission.has_record() {
             return Ok(Value::None);
         }
         let reset_flag = if c.has(2) {
@@ -2817,7 +2903,7 @@ impl MissionScript {
         }
         if reset_flag {
             let status = self.inner.mission.status();
-            let active_refs = self.inner.mission.active_objective_refs();
+            let active_refs = self.inner.mission.active_incomplete_objective_refs();
             // Strict write-free, load-free preflight over every active objective before any output write.
             let mut to_zero: Vec<usize> = Vec::new();
             for (obj_path, obj_ref) in active_refs {

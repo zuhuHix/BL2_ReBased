@@ -272,8 +272,12 @@ fn willowgame() -> Vec<u8> {
     // The mission data.
     let mission = t.class("MissionDefinition", object);
     toy_array_of(&mut t, mission, "ObjectiveSetDefs", "Object", object);
+    toy_array_of(&mut t, mission, "ObjectiveDefs", "Object", object);
+    toy_array_of(&mut t, mission, "Dependencies", "Object", object);
     t.prop("Object", mission, "InitialObjectiveSet", 0, object);
     t.prop("Bool", mission, "bActivateInitialObjectiveSet", 0, 0);
+    t.prop("Bool", mission, "bRepeatable", 0, 0);
+    t.prop("Bool", mission, "bPlotCritical", 0, 0);
     let aid = toy_struct(&mut t, 0, "AttributeInitializationData", None);
     t.prop("Float", aid, "BaseValueConstant", 0, 0);
     t.prop("Object", aid, "BaseValueAttribute", 0, object);

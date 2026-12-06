@@ -121,6 +121,7 @@ fn willowgame() -> Vec<u8> {
     let object = object_import(&mut d.p);
     let mission = d.cls("MissionDefinition", object);
     d.array_of(mission, "ObjectiveSetDefs", "Object", object);
+    d.array_of(mission, "ObjectiveDefs", "Object", object);
     d.prop("Object", mission, "InitialObjectiveSet", object);
     d.prop("Object", mission, "BehaviorProvider", object);
     d.prop("Bool", mission, "bActivateInitialObjectiveSet", 0);
@@ -139,13 +140,18 @@ fn willowgame() -> Vec<u8> {
     d.prop("Object", set, "NextSet", object);
     d.prop("Bool", set, "bCanCompleteMission", 0);
     d.prop("Bool", set, "bAutoEnableNextSet", 0);
-    // A set class the tracker does not activate (collection sets are not modelled).
-    d.cls("MissionObjectiveSetCollectionDefinition", object);
+    // Collection, branching, and an unknown set class.
+    let coll = d.cls("MissionObjectiveSetCollectionDefinition", set);
+    d.array_of(coll, "ObjectiveSetDefinitions", "Object", object);
+    let branch = d.cls("MissionObjectiveSetBranchingDefinition", set);
+    d.array_of(branch, "BranchedObjectiveDefinitions", "Object", object);
+    d.cls("MissionObjectiveSetCustomDefinition", set);
     let objective = d.cls("MissionObjectiveDefinition", object);
     d.prop("Int", objective, "ObjectiveCount", 0);
     d.prop("Bool", objective, "bRememberItemsWithinObjective", 0);
     d.prop("Bool", objective, "bObjectiveIsOptional", 0);
     d.prop("Str", objective, "ProgressMessage", 0);
+    d.prop("Name", objective, "StatId", 0);
     let advance = d.cls("Behavior_AdvanceObjectiveSet", object);
     d.prop("Object", advance, "ObjectiveSetToAdvanceTo", object);
     let remote = d.cls("Behavior_MissionRemoteEvent", object);
@@ -814,14 +820,17 @@ fn the_completed_branch_reads_the_last_set() {
     assert_eq!(m.completed_branch(), 0);
 }
 
-/// B3: a set of a class the tracker does not activate. In Off mode the mission is refused at construction (`NotYet`,
-/// before any state exists); Reference keeps the C++ error line, and the set stays inactive.
+/// B3: a set of a class the tracker does not activate. In Off mode, collection and branching sets are supported while
+/// an unknown objective-set subclass is refused at construction (`NotYet`, before any state exists); Reference keeps
+/// the C++ error line on any non-`MissionObjectiveSetDefinition` class, and the set stays inactive.
 #[test]
 fn an_unsupported_set_class_is_not_yet_or_the_cxx_error_line() {
+    let mut custom = toy_mission();
+    custom.sets[0].class = "MissionObjectiveSetCustomDefinition";
+    let refused = Env::new(&custom).try_mission().unwrap_err();
+    assert!(matches!(refused.not_yet(), Some(n) if n.missing == Missing::NotPorted), "{refused}");
     let mut toy = toy_mission();
     toy.sets[0].class = "MissionObjectiveSetCollectionDefinition";
-    let refused = Env::new(&toy).try_mission().unwrap_err();
-    assert!(matches!(refused.not_yet(), Some(n) if n.missing == Missing::NotPorted), "{refused}");
     let mut env = Env::with_mode(&toy, ParityMode::Reference);
     let m = env.mission();
     let vm = &mut env.vm;
@@ -1205,7 +1214,8 @@ fn a_plot_critical_overwrite_is_not_yet() {
         s.heard_kickoff = false;
     }
     let side_def = sm.definition();
-    assert!(sm.set_active_mission(&side_env.vm, Some(side_def), false, None).unwrap());
+    let auth_no_tracked = ActiveMissionGuards::default();
+    assert!(sm.set_active_mission(&side_env.vm, Some(side_def), false, None, auth_no_tracked).unwrap());
     assert_eq!(
         sm.pending_kickoff(),
         Some(PendingKickoff {
@@ -1215,7 +1225,7 @@ fn a_plot_critical_overwrite_is_not_yet() {
         })
     );
     // Second non-plot-critical call does NOT overwrite.
-    assert!(!sm.set_active_mission(&side_env.vm, Some(side_def), true, Some(side_def)).unwrap());
+    assert!(!sm.set_active_mission(&side_env.vm, Some(side_def), true, Some(side_def), auth_no_tracked).unwrap());
     assert_eq!(
         sm.pending_kickoff(),
         Some(PendingKickoff {
@@ -1224,33 +1234,121 @@ fn a_plot_critical_overwrite_is_not_yet() {
             from_activation: false,
         })
     );
-    // Plot-critical mission DOES overwrite mission, player, and from_activation.
+    // A newly allocated plot-critical mission with NO record on `sm` MUST NOT overwrite `sm`'s pending kickoff.
     let plot_cls = side_env.vm.space.heap.get(side_def).unwrap().class;
-    let plot_def = side_env
+    let unknown_plot_def = side_env
         .vm
         .space
-        .alloc(plot_cls, "PlotMission", None, Origin::Runtime)
+        .alloc(plot_cls, "UnknownPlotMission", None, Origin::Runtime)
         .unwrap();
     let p_plot = side_env.vm.space.prop(plot_cls, "bPlotCritical").unwrap();
     side_env
         .vm
         .space
-        .write(plot_def, PropAddr::scalar(p_plot), Value::Bool(true))
+        .write(unknown_plot_def, PropAddr::scalar(p_plot), Value::Bool(true))
         .unwrap();
     let fake_player = side_env
         .vm
         .space
         .alloc(plot_cls, "FakePlayer", None, Origin::Runtime)
         .unwrap();
-    assert!(sm.set_active_mission(&side_env.vm, Some(plot_def), true, Some(fake_player)).unwrap());
+    assert!(
+        !sm.set_active_mission(&side_env.vm, Some(unknown_plot_def), true, Some(fake_player), auth_no_tracked)
+            .unwrap(),
+        "mission with no record on this tracker must not overwrite PendingMissionKickoff"
+    );
     assert_eq!(
         sm.pending_kickoff(),
         Some(PendingKickoff {
+            mission: Some(side_def),
+            player: None,
+            from_activation: false,
+        })
+    );
+    // Plot-critical mission WITH its own active record enforces authority, player-level gate, heard_kickoff, and
+    // Failed guards, and overwrites PendingMissionKickoff with ActivatingPlayer when all guards hold.
+    let mut plot_env = Env::new(&toy);
+    let pm = plot_env.mission();
+    let plot_def = pm.definition();
+    let plot_cls_p = plot_env.vm.space.heap.get(plot_def).unwrap().class;
+    let accepting_pc = plot_env
+        .vm
+        .space
+        .alloc(plot_cls_p, "AcceptingPlayer", None, Origin::Runtime)
+        .unwrap();
+    // Before accept (no record): SetActiveMission returns false.
+    assert!(!pm.set_active_mission(&plot_env.vm, Some(plot_def), true, Some(accepting_pc), auth_no_tracked).unwrap());
+    assert_eq!(pm.pending_kickoff(), None);
+    // Accept with accepting_player propagates player into PendingMissionKickoff.
+    assert!(pm.accept_with_player(&mut plot_env.vm, &DetSet::new(), Some(accepting_pc), auth_no_tracked).unwrap());
+    assert_eq!(
+        pm.pending_kickoff(),
+        Some(PendingKickoff {
             mission: Some(plot_def),
-            player: Some(fake_player),
+            player: Some(accepting_pc),
             from_activation: true,
         })
     );
+    // Non-authority guard refuses overwrite and leaves pending kickoff intact.
+    let non_auth = ActiveMissionGuards {
+        is_authority: false,
+        ..auth_no_tracked
+    };
+    assert!(!pm.set_active_mission(&plot_env.vm, Some(plot_def), false, None, non_auth).unwrap());
+    assert_eq!(pm.pending_kickoff().unwrap().player, Some(accepting_pc));
+    // Tracked mission + !from_activation triggers the player-level early-exit gate:
+    // - None => NotRead (refused write-free)
+    // - Some(true) => early exit false (untouched)
+    // - Some(false) => passes and plot-critical overwrites pending kickoff!
+    let gate_unread = ActiveMissionGuards {
+        is_authority: true,
+        has_tracked_mission: true,
+        player_level_early_exit: None,
+    };
+    assert!(matches!(
+        pm.set_active_mission(&plot_env.vm, Some(plot_def), false, None, gate_unread),
+        Err(ref e) if matches!(e.not_yet(), Some(n) if n.missing == Missing::NotRead)
+    ));
+    let gate_blocks = ActiveMissionGuards {
+        is_authority: true,
+        has_tracked_mission: true,
+        player_level_early_exit: Some(true),
+    };
+    assert!(!pm.set_active_mission(&plot_env.vm, Some(plot_def), false, None, gate_blocks).unwrap());
+    assert_eq!(pm.pending_kickoff().unwrap().player, Some(accepting_pc));
+    let gate_passes = ActiveMissionGuards {
+        is_authority: true,
+        has_tracked_mission: true,
+        player_level_early_exit: Some(false),
+    };
+    let other_pc = plot_env
+        .vm
+        .space
+        .alloc(plot_cls_p, "OtherPlayer", None, Origin::Runtime)
+        .unwrap();
+    assert!(pm.set_active_mission(&plot_env.vm, Some(plot_def), false, Some(other_pc), gate_passes).unwrap());
+    assert_eq!(
+        pm.pending_kickoff(),
+        Some(PendingKickoff {
+            mission: Some(plot_def),
+            player: Some(other_pc),
+            from_activation: false,
+        })
+    );
+    // Plot-critical + from_activation bypasses the player-level gate even when a tracked mission already exists.
+    assert!(pm.set_active_mission(&plot_env.vm, Some(plot_def), true, Some(accepting_pc), gate_unread).unwrap());
+    assert_eq!(
+        pm.pending_kickoff(),
+        Some(PendingKickoff {
+            mission: Some(plot_def),
+            player: Some(accepting_pc),
+            from_activation: true,
+        })
+    );
+    // Failed status or heard_kickoff == true leaves PendingMissionKickoff untouched.
+    assert!(pm.fail_mission(&mut plot_env.vm).unwrap());
+    assert!(!pm.set_active_mission(&plot_env.vm, Some(plot_def), true, Some(other_pc), auth_no_tracked).unwrap());
+    assert_eq!(pm.pending_kickoff().unwrap().player, Some(accepting_pc));
     // Reference mode unchanged: does not overwrite a pending kickoff.
     let mut env = Env::with_mode(&toy, ParityMode::Reference);
     let m = env.mission();
