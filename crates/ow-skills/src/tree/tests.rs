@@ -1792,3 +1792,352 @@ fn sol_r1_register_query_natives_defers_markers_for_iterators_and_action_skill_u
         vm.native_shadows()
     );
 }
+
+/// Helper: synthetic `DefStore` + `Vm` (Off) with `SkillDefinition`, `GlobalsDefinition`, `WillowGlobals`,
+/// `PlayerSkillTree`, and synthetic exports covering skipped proficiency fields and cold/unloaded globals.
+fn build_proficiency_guard_vm(tag: &str) -> (std::path::PathBuf, Vm, ow_object::ids::FuncId, ObjRef, ObjRef) {
+    use ow_core::ObjectPath;
+    use ow_defs::identity::IdentityPolicy;
+    use ow_object::heap::ObjectSpace;
+    use ow_package::testkit::reflect::toy_array_of;
+    use ow_package::testkit::script::ScriptToy;
+    use ow_package::testkit::{Export, ints};
+
+    let dir = std::env::temp_dir().join(format!("ow_skills_tree_prof_{tag}_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let engine_pkg = {
+        let mut t = ScriptToy::new(&["Object", "Byte", "Bool", "Int", "Float", "Str", "Array", "Struct"]);
+        let _obj = t.class("Object", 0);
+        t.build()
+    };
+    let willow_pkg = {
+        let mut t = ScriptToy::new(&["Object", "Byte", "Bool", "Int", "Float", "Str", "Array", "Struct"]);
+        let eng = t.p.add_import("Core", "Package", 0, "Engine");
+        let obj = t.p.add_import("Core", "Class", eng, "Object");
+
+        let skill_def = t.class("SkillDefinition", obj);
+        t.prop("Str", skill_def, "SkillName", 0, 0);
+        t.prop("Byte", skill_def, "SkillType", 0, 0);
+        t.prop("Byte", skill_def, "DurationType", 0, 0);
+        t.prop("Int", skill_def, "MaxGrade", 0, 0);
+        t.prop("Bool", skill_def, "bSubjectToGradeRules", 0, 0);
+        t.prop("Float", skill_def, "InitialDuration", 0, 0);
+        t.prop("Int", skill_def, "DefaultStartingGrade", 0, 0);
+        t.prop("Bool", skill_def, "bCanBeToggledOff", 0, 0);
+        t.prop("Object", skill_def, "ActionSkillArchetype", 0, obj);
+        toy_array_of(&mut t, skill_def, "SkillEffectDefinitions", "Object", obj);
+        toy_array_of(&mut t, skill_def, "SkillConstraints", "Object", obj);
+        toy_array_of(&mut t, skill_def, "SkillEffectPresentations", "Object", obj);
+
+        let branch = t.class("SkillTreeBranchDefinition", obj);
+        toy_array_of(&mut t, branch, "Tiers", "Object", obj);
+        toy_array_of(&mut t, branch, "Children", "Object", branch);
+        t.prop("Object", branch, "Layout", 0, obj);
+
+        let tree_def = t.class("SkillTreeDefinition", obj);
+        t.prop("Object", tree_def, "Root", 0, branch);
+
+        let _pst = t.class("PlayerSkillTree", obj);
+
+        let gb_gdef = t.class("GearboxGlobalsDefinition", obj);
+        let gdef = t.class("GlobalsDefinition", gb_gdef);
+        toy_array_of(&mut t, gdef, "WeaponProficiencySkills", "Object", skill_def);
+
+        let wg = t.class("WillowGlobals", obj);
+        t.prop("Object", wg, "TheGlobalsDefinition", 0, gb_gdef);
+        t.prop("Str", wg, "DefaultGlobalsDefinitionName", 0, 0);
+
+        t.build()
+    };
+    let data_pkg = {
+        let mut t = ScriptToy::with_imports(&["Class"]);
+        let wp = t.p.add_import("Core", "Package", 0, "WillowGame");
+        let sdef_imp = t.p.add_import("Core", "Class", wp, "SkillDefinition");
+        let gdef_imp = t.p.add_import("Core", "Class", wp, "GlobalsDefinition");
+        let wg_imp = t.p.add_import("Core", "Class", wp, "WillowGlobals");
+
+        // 1. Direct skip on SkillType (malformed 1-byte IntProperty on ByteProperty slot).
+        let mut b_type = ints(&[0]);
+        b_type.extend(t.p.tag("SkillType", "IntProperty", &[0x01]));
+        b_type.extend_from_slice(&t.none);
+        t.p.add_export(sdef_imp, "Prof_SkippedSkillType", b_type);
+
+        // 2. Direct skip on DefaultStartingGrade (malformed 1-byte IntProperty) + child inheriting that skip.
+        let mut b_start = ints(&[0]);
+        b_start.extend(t.p.tag("DefaultStartingGrade", "IntProperty", &[0x01]));
+        b_start.extend_from_slice(&t.none);
+        let arch_start = t.p.add_export(sdef_imp, "Prof_SkippedStart", b_start);
+
+        let mut b_child = ints(&[0]);
+        b_child.extend_from_slice(&t.none);
+        let mut child = Export::new(sdef_imp, "Prof_InheritedSkippedStart", b_child);
+        child.archetype = arch_start;
+        t.p.add_export_with(child);
+
+        // 3. Direct skip on MaxGrade.
+        let mut b_max = ints(&[0]);
+        b_max.extend(t.p.tag("MaxGrade", "IntProperty", &[0x01]));
+        b_max.extend_from_slice(&t.none);
+        t.p.add_export(sdef_imp, "Prof_SkippedMaxGrade", b_max);
+
+        // 4. Unloaded GlobalsDefinition with a skipped WeaponProficiencySkills array.
+        let mut b_gdef = ints(&[0]);
+        b_gdef.extend(t.p.tag("WeaponProficiencySkills", "IntProperty", &[0x01]));
+        b_gdef.extend_from_slice(&t.none);
+        let gdef_exp = t.p.add_export(gdef_imp, "Globals_SkippedProfs", b_gdef);
+
+        // 5. WillowGlobals export whose TheGlobalsDefinition references the unloaded Globals_SkippedProfs export.
+        let mut b_wg = ints(&[0]);
+        b_wg.extend(t.p.tag("TheGlobalsDefinition", "ObjectProperty", &gdef_exp.to_le_bytes()));
+        b_wg.extend_from_slice(&t.none);
+        t.p.add_export(wg_imp, "WillowGlobals_WithUnloadedGDef", b_wg);
+
+        t.build()
+    };
+
+    let defs = DefStore::from_synthetic(
+        &dir,
+        &[
+            ("Engine.upk", engine_pkg.as_slice()),
+            ("WillowGame.upk", willow_pkg.as_slice()),
+            ("GD_TreeSkip.upk", data_pkg.as_slice()),
+        ],
+        IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+    )
+    .unwrap();
+    let mut vm = Vm::new(
+        ObjectSpace::new(),
+        defs,
+        Rc::new(AttributeSystem::new_empty()),
+        ParityMode::Off,
+    );
+    let obj_c = vm.find_class("Engine.Object").unwrap();
+    let pst_c = vm.find_class("WillowGame.PlayerSkillTree").unwrap();
+    let tree_def_c = vm.find_class("WillowGame.SkillTreeDefinition").unwrap();
+    let branch_c = vm.find_class("WillowGame.SkillTreeBranchDefinition").unwrap();
+    let _gdef_c = vm.find_class("WillowGame.GlobalsDefinition").unwrap();
+    let _wg_c = vm.find_class("WillowGame.WillowGlobals").unwrap();
+    let _sdef_c = vm.find_class("WillowGame.SkillDefinition").unwrap();
+
+    let p_def = PropertyDecl::new(vm.space.names.intern("Definition"), PropKind::Object { class: obj_c })
+        .with_flags(PropertyDecl::PARAM);
+    let f_init = vm
+        .declare_function(
+            FunctionDecl::native(
+                ObjectPath::parse(NATIVE_PATHS[0]).unwrap(),
+                "PlayerSkillTree.Initialize(object)",
+            )
+            .with_owner(pst_c)
+            .with_params(vec![p_def]),
+        )
+        .unwrap();
+    Pack.register(&mut vm).unwrap();
+
+    let root = vm.instantiate(branch_c, "RootBranch").unwrap();
+    let tree_def = vm.instantiate(tree_def_c, "TreeDef").unwrap();
+    let p_root = vm.space.prop(tree_def_c, "Root").unwrap();
+    vm.space
+        .write(tree_def, PropAddr::scalar(p_root), Value::Object(Some(root)))
+        .unwrap();
+    let tree_obj = vm.instantiate(pst_c, "PlayerSkillTree_0").unwrap();
+    (dir, vm, f_init, tree_obj, tree_def)
+}
+
+/// Sol r2 finding 1 (#853): a skipped `SkillType`, `DefaultStartingGrade` (direct or archetype-inherited), or
+/// `MaxGrade` on a proficiency `SkillDefinition` refuses with `NotYet { NotRead }` during `PlayerSkillTree.Initialize`
+/// in `ParityMode::Off` without publishing the tree or caching tainted fallback values.
+#[test]
+fn initialize_off_refuses_skipped_proficiency_fields_without_publishing_tree() {
+    use ow_core::ObjectPath;
+    use ow_world::query::install as install_query;
+
+    let (dir, mut vm, f_init, tree_obj, tree_def) = build_proficiency_guard_vm("skipped_fields");
+    let gdef_c = vm.find_class("WillowGame.GlobalsDefinition").unwrap();
+    let wg_c = vm.find_class("WillowGame.WillowGlobals").unwrap();
+    let gdef = vm.instantiate(gdef_c, "GD_Globals").unwrap();
+    let globals = vm.instantiate(wg_c, "WillowGlobals_0").unwrap();
+    let p_the_gd = vm.space.prop(wg_c, "TheGlobalsDefinition").unwrap();
+    let p_profs = vm.space.prop(gdef_c, "WeaponProficiencySkills").unwrap();
+    vm.space
+        .write(globals, PropAddr::scalar(p_the_gd), Value::Object(Some(gdef)))
+        .unwrap();
+    let q = install_query(&mut vm).unwrap();
+    q.borrow_mut().set_globals(globals);
+
+    for (path, expected_field) in [
+        ("GD_TreeSkip.Prof_SkippedSkillType", "SkillType"),
+        ("GD_TreeSkip.Prof_SkippedStart", "DefaultStartingGrade"),
+        ("GD_TreeSkip.Prof_InheritedSkippedStart", "DefaultStartingGrade"),
+        ("GD_TreeSkip.Prof_SkippedMaxGrade", "MaxGrade"),
+    ] {
+        let prof = vm
+            .defs
+            .find(&mut vm.space, &ObjectPath::parse(path).unwrap())
+            .unwrap()
+            .unwrap();
+        vm.space
+            .write(gdef, PropAddr::scalar(p_profs), Value::array(vec![Value::Object(Some(prof))]))
+            .unwrap();
+
+        let writes_before = vm.space.heap.committed_writes();
+        let loads_before = vm.defs.load_transitions();
+        let err = vm
+            .call(f_init, Some(tree_obj), vec![Value::Object(Some(tree_def))])
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                VmError::NotYet(ref n)
+                    if n.missing == Missing::NotRead
+                        && n.what.contains(expected_field)
+                        && n.what.contains("skipped")
+                        && !n.what.starts_with("stopped after partial writes")
+            ),
+            "{path}: expected write-free NotRead naming skipped {expected_field}, got {err:?}"
+        );
+        assert_eq!(vm.space.heap.committed_writes(), writes_before, "{path}: 0 writes on refusal");
+        assert_eq!(vm.defs.load_transitions(), loads_before, "{path}: 0 loads on refusal");
+        let trees = install(&mut vm).unwrap();
+        assert!(
+            trees.borrow().get(tree_obj).is_none(),
+            "{path}: tree must NOT be published when a proficiency field was skipped"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Sol r2 finding 2 (#853): `PlayerSkillTree.Initialize` in `ParityMode::Off` uses the cached, class-checked
+/// `WillowGlobals.TheGlobalsDefinition` path (`NATIVE_WILLOW_GLOBALS.md` §6.2) and refuses write-free and load-free
+/// when `TheGlobalsDefinition` is unset (even if `DefaultGlobalsDefinitionName` points at an unloaded export), wrong
+/// class, unloaded, or holds a skipped `WeaponProficiencySkills`.
+#[test]
+fn initialize_off_cold_globals_refuses_without_loading_or_writing() {
+    use ow_core::ObjectPath;
+    use ow_world::query::install as install_query;
+
+    let (dir, mut vm, f_init, tree_obj, tree_def) = build_proficiency_guard_vm("cold_globals");
+    let gb_gdef_c = vm.find_class("WillowGame.GearboxGlobalsDefinition").unwrap();
+    let wg_c = vm.find_class("WillowGame.WillowGlobals").unwrap();
+    let globals = vm.instantiate(wg_c, "WillowGlobals_Cold").unwrap();
+    let p_the_gd = vm.space.prop(wg_c, "TheGlobalsDefinition").unwrap();
+    let p_def_name = vm.space.prop(wg_c, "DefaultGlobalsDefinitionName").unwrap();
+    vm.space
+        .write(
+            globals,
+            PropAddr::scalar(p_def_name),
+            Value::Str(Rc::from("GD_TreeSkip.Globals_SkippedProfs")),
+        )
+        .unwrap();
+    let q = install_query(&mut vm).unwrap();
+    q.borrow_mut().set_globals(globals);
+
+    // 1. Cold cache (TheGlobalsDefinition == None) with DefaultGlobalsDefinitionName set: refuses first load with 0 loads & 0 writes!
+    {
+        let writes_before = vm.space.heap.committed_writes();
+        let loads_before = vm.defs.load_transitions();
+        let err = vm
+            .call(f_init, Some(tree_obj), vec![Value::Object(Some(tree_def))])
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                VmError::NotYet(ref n)
+                    if n.missing == Missing::NotRead
+                        && n.what.contains("first load")
+                        && !n.what.starts_with("stopped after partial writes")
+            ),
+            "cold TheGlobalsDefinition must refuse first load without loading, got {err:?}"
+        );
+        assert_eq!(vm.space.heap.committed_writes(), writes_before, "cold cache: 0 writes");
+        assert_eq!(vm.defs.load_transitions(), loads_before, "cold cache: 0 loads");
+        assert!(install(&mut vm).unwrap().borrow().get(tree_obj).is_none());
+    }
+
+    // 2. Non-GlobalsDefinition object stored in TheGlobalsDefinition: refuses first load with 0 loads & 0 writes!
+    {
+        let wrong = vm.instantiate(gb_gdef_c, "NotAGlobalsDef").unwrap();
+        vm.space
+            .write(globals, PropAddr::scalar(p_the_gd), Value::Object(Some(wrong)))
+            .unwrap();
+        let writes_before = vm.space.heap.committed_writes();
+        let loads_before = vm.defs.load_transitions();
+        let err = vm
+            .call(f_init, Some(tree_obj), vec![Value::Object(Some(tree_def))])
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                VmError::NotYet(ref n)
+                    if n.missing == Missing::NotRead
+                        && n.what.contains("first load")
+                        && !n.what.starts_with("stopped after partial writes")
+            ),
+            "wrong-class TheGlobalsDefinition must refuse first load without loading, got {err:?}"
+        );
+        assert_eq!(vm.space.heap.committed_writes(), writes_before, "wrong class: 0 writes");
+        assert_eq!(vm.defs.load_transitions(), loads_before, "wrong class: 0 loads");
+    }
+
+    // 3. Unloaded DefStore handle in TheGlobalsDefinition: refuses lazy load with 0 loads & 0 writes!
+    {
+        let wg_unloaded = vm
+            .defs
+            .find(
+                &mut vm.space,
+                &ObjectPath::parse("GD_TreeSkip.WillowGlobals_WithUnloadedGDef").unwrap(),
+            )
+            .unwrap()
+            .unwrap();
+        let gdef_handle = match vm.space.read(wg_unloaded, PropAddr::scalar(p_the_gd)).unwrap() {
+            Value::Object(Some(o)) => *o,
+            other => panic!("expected unloaded gdef handle, got {other:?}"),
+        };
+        assert!(vm.defs.is_unloaded(&vm.space, gdef_handle), "fixture gdef must start unloaded");
+        q.borrow_mut().set_globals(wg_unloaded);
+
+        let writes_before = vm.space.heap.committed_writes();
+        let loads_before = vm.defs.load_transitions();
+        let err = vm
+            .call(f_init, Some(tree_obj), vec![Value::Object(Some(tree_def))])
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                VmError::NotYet(ref n)
+                    if n.missing == Missing::NotRead
+                        && n.what.contains("lazy load")
+                        && !n.what.starts_with("stopped after partial writes")
+            ),
+            "unloaded TheGlobalsDefinition handle must refuse lazy load without loading, got {err:?}"
+        );
+        assert_eq!(vm.space.heap.committed_writes(), writes_before, "unloaded handle: 0 writes");
+        assert_eq!(vm.defs.load_transitions(), loads_before, "unloaded handle: 0 loads");
+        assert!(vm.defs.is_unloaded(&vm.space, gdef_handle), "refusal must leave handle unloaded");
+
+        // 4. Once loaded, a skipped WeaponProficiencySkills also refuses with 0 loads & 0 writes!
+        vm.defs.load(&mut vm.space, gdef_handle).unwrap();
+        let writes_before = vm.space.heap.committed_writes();
+        let loads_before = vm.defs.load_transitions();
+        let err = vm
+            .call(f_init, Some(tree_obj), vec![Value::Object(Some(tree_def))])
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                VmError::NotYet(ref n)
+                    if n.missing == Missing::NotRead
+                        && n.what.contains("WeaponProficiencySkills")
+                        && n.what.contains("skipped")
+                        && !n.what.starts_with("stopped after partial writes")
+            ),
+            "skipped WeaponProficiencySkills must refuse write-free/load-free, got {err:?}"
+        );
+        assert_eq!(vm.space.heap.committed_writes(), writes_before, "skipped profs: 0 writes");
+        assert_eq!(vm.defs.load_transitions(), loads_before, "skipped profs: 0 loads");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
