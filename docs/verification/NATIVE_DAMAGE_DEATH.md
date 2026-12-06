@@ -329,7 +329,10 @@ shot carries is in [NATIVE_WEAPON_RULES.md](NATIVE_WEAPON_RULES.md) (element par
 
 - `ShouldDamageSourcePenetrateShields(source, instigator)`: true only for an instigating **player controller**, when the
   source class is the bullet source (or derives from it) and a random roll (percent) is at most the controller's
-  `PercentChanceInstigatedBulletDmgIgnoresShields`.
+  `PercentChanceInstigatedBulletDmgIgnoresShields`. **Read since** (2026-12-04,
+  [NATIVE_SHIELD_PENETRATION_AND_SETLOCATION.md](NATIVE_SHIELD_PENETRATION_AND_SETLOCATION.md) section 2): exact guard
+  `chance <= 0.001` returns false with no RNG call; above `0.001` rolls `rand() / 32767.0 * 100.0 <= chance`; on true,
+  stage 10 skips absorption and still calls `SetShieldStrength(S_before)`.
 - `CanDamageSourceBeAbsorbedByShields(source)`: true for bullet-derived sources and one other class (read as the rocket
   source); grenade, melee, status effect and skill damage are not "absorbed" in this sense. In the shield stage this flag
   has no numeric effect in the reading (the multiplier it feeds is 1); **open**.
