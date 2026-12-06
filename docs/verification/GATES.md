@@ -227,6 +227,16 @@ reclassification remain pending in follow-up implementer lanes):
 rule is `UNVERIFIED` in the running game (no bl-sdk session). No Rust code edited; docs gates (`decisions_index`,
 `leak_gate`, `git diff --check`, LF/BOM/7-pipe/hygiene, `merge-tree`) checked on `HEAD`.
 
+**ANALYST-WORLD-LEVEL-CONTROL-AND-SPAWN-GAPS (2026-12-05, pc-hummer, docs only, on
+docs/native-world-level-control-and-spawn-gaps from main 67c36a1af):** AI-assisted (Antigravity). Decision
+`2026-12-05-109` and verification record `docs/verification/NATIVE_WORLD_LEVEL_CONTROL_AND_SPAWN_GAPS.md` audit and
+close all 14 remaining literal `NotYet.not_read(...)` stops across six `crates/ow-world` files on `67c36a1af`:
+`spawn_balance.rs` (`L62`, `L68`), `touch_trace.rs` (`L60`, `L65`), `world/all_controllers.rs` (`L49`, `L90`),
+`world/anim_node_lookup.rs` (`L193`, `L200`, `L211`), `world/control_arrays.rs` (`L167`, `L179`, `L206`), and
+`world/physx_level.rs` (`L129`, `L138`), plus 6 `NATIVE_INDEX.md` rows and cross-links in all 6 cited `NATIVE_*.md`
+notes. Every binary-derived rule is `UNVERIFIED` in the running game (no bl-sdk session). No Rust code edited; docs
+gates (`decisions_index`, `leak_gate`, `git diff --check`, LF/BOM/7-pipe/hygiene, `merge-tree`) checked on `HEAD`.
+
 **ANALYST-VM-INTERFACE-INSTANCING-AND-PICKUP-SPAWN-GAPS (2026-12-05, pc-hummer, docs only, on
 docs/native-vm-interface-instancing-and-pickup-spawn-gaps from main 67c36a1a):** AI-assisted (Antigravity). New native
 verification note `NATIVE_VM_INTERFACE_INSTANCING_AND_PICKUP_SPAWN_GAPS.md` closes every remaining runtime `NotRead`

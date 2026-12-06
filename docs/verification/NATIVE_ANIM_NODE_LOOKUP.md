@@ -13,6 +13,11 @@ There is no bl-sdk session and no recorded live evidence on these steps. Raw out
 `local/analysis/animlookup/`. This note is in our own words: no decompiler output, pseudo-code, addresses, offsets or
 listing structure. **Every rule here is UNVERIFIED** in the running game.
 
+> **Read since (2026-12-05, decision `2026-12-05-109`):** [NATIVE_WORLD_LEVEL_CONTROL_AND_SPAWN_GAPS.md](NATIVE_WORLD_LEVEL_CONTROL_AND_SPAWN_GAPS.md)
+> section 4 closes `anim_node_lookup.rs` (`L193` `GetNodes` pre-order `Children` DFS fallback across all 58 `AnimNode`
+> class tables, `L200` failed `BodyClass` store handle, and `L211` `BodyClass == None` via `GetAimOffsetNodeName` and
+> `HeadLookAt = None`; `UNVERIFIED` in the running game).
+
 **Prerequisites, in landing order** (all open):
 1. #517, then #522 (NATIVE_INIT_PAWN_MESHES.md and its implementation), as NATIVE_INITIALIZE_BODY_COMPOSITION.md
    section 0 lists them;
