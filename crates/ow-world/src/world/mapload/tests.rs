@@ -324,9 +324,9 @@ fn the_map_s_listed_actors_are_placed_in_list_order_with_the_world_info_first() 
         assert_eq!(report.levels[1].placed_total, 1);
         assert_eq!(report.levels[0].placed.get("Engine.Actor"), Some(&2));
         assert!(report.missing_levels.is_empty());
-        // The native steps the load does not run, in both modes (the C++ has no map load to stand in for).
+        // The caller stages load_map delegates (reclassified to LayerAbsent, NATIVE_MAPLOAD_GAPS.md section 3.6).
         assert_eq!(report.pending.len(), 3, "{mode:?}");
-        assert!(report.pending.iter().all(|n| n.record == RECORD));
+        assert!(report.pending.iter().all(|n| matches!(n.missing, ow_core::Missing::LayerAbsent(_)) && n.record == GAPS_RECORD));
     }
 }
 
