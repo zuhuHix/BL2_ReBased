@@ -23,10 +23,10 @@ This record is the clean-room hand-off for a follow-up Off implementer lane to c
 | `crates/ow-mission/src/vendors.rs:553` | `reset_countdown` (shop timer tick and machine reset) | Authority `WillowGameInfo` tick subtracts `ShopTimerRate * DeltaSeconds`, resends truncated seconds to `WillowGameReplicationInfo` every 10 scaled seconds, defers reset at `<= 0` while any `WillowPlayerController.bIsShopping` is true, else notifies controllers, calls `IShop.ResetInventory()` on active shops, and reloads `MinutesBetweenShopResets * 60` (section 3.3) | Decrement by `shop_timer_rate * dt`, clamp to `0.0` while shopping, reload `minutes * 60.0` when reset fires | high | UNVERIFIED |
 | `crates/ow-attr/src/value_resolvers/currency.rs:43` | `refused(...)` helper in `CurrencyAttributeValueResolver` | Only reachable in `ParityMode::Reference` (C++ stand-in validation error); `ParityMode::Off` never calls it and binary confirms the native cast target is `WillowPlayerReplicationInfo` (section 4.1) | Reclassify Reference-only `refused` from `NotRead` to `AttrError::BadData` or `NotPorted`; keep Off `GetValue` unchanged (now high confidence) | high | UNVERIFIED |
 | `crates/ow-attr/src/value_resolvers/currency.rs:146` | `CurrencyAttributeValueResolver` add, remove, and set-base | **Corrects `NATIVE_ATTR_RESOLVERS.md`:** `AddAttributeModifier` and `SetAttributeBaseValue` are **not** no-ops; both cast context to `WillowPlayerReplicationInfo` and call `SetCurrencyOnHand` (scale/add truncating to `i32` for add; truncating `value` for set-base); only `RemoveAttributeModifier` is a constant-false no-op (section 4.2) | Replace `NotRead` with direct `SetCurrencyOnHand` mutation for add and set-base and `false` no-op for remove | high | UNVERIFIED |
-| `crates/ow-attr/src/value_resolvers/random.rs:99` | `RandomAttributeValueResolver` integer `span > 512` precision | Raw x86 SSE instructions prove the integer draw evaluates `((r as f32) * (1.0f32 / 32768.0f32)) * (span as f32)` in **single-precision `f32`** before truncating toward zero to `i32`, adding `first`, and converting to `f32` (section 5.1) | Remove the `span > 512` stop and evaluate the integer pick in single-precision `f32` for all positive spans | high | UNVERIFIED |
+| `crates/ow-attr/src/value_resolvers/random.rs:99` | `RandomAttributeValueResolver` integer `span > 512` precision | Integer draw evaluates `((r as f32) * (1.0f32 / 32768.0f32)) * (span as f32)` in **single-precision `f32`** before truncating toward zero to `i32`, adding `first`, and converting to `f32` (section 5.1) | Remove the `span > 512` stop and evaluate the integer pick in single-precision `f32` for all positive spans | high | UNVERIFIED |
 | `crates/ow-attr/src/value_resolvers/random.rs:217` | `RandomAttributeValueResolver` add, remove, and set-base | All three write operations point to the shared constant-false no-op stub (confirmed identically on `AmmoDropWeightAttributeValueResolver` and `ConstraintAttributeValueResolver`) (section 5.2) | Return read-only / unsupported (`Ok(None)`) in Off mode, answering `false` with no state mutation | high | UNVERIFIED |
-| `crates/ow-ai/src/awareness/iterators.rs:173` | `TargetIteratorPrioritizeNearbyTarget` when `MaxDistance <= 0.0` | No guard for `MaxDistance <= 0.0`; evaluates `v = 1.0 - Distance / MaxDistance` in `f32` and clamps via ordered SSE branches (`if 0.0 > v { 0.0 } else if 1.0 > v { v } else { 1.0 }`), which maps `0.0 / 0.0` (`NaN`) to `1.0`, positive/`0.0` (`-inf`) to `0.0`, and negative `MaxDistance` (non-negative `Distance`) to `1.0` (section 6.1) | Remove the `<= 0.0` stop and apply the exact ordered-branch `f32` clamp (do not use `f32::clamp`, which preserves `NaN`) | high | UNVERIFIED |
-| `crates/ow-ai/src/awareness/iterators.rs:191` | `WillowTI_PrioritizeIdle` when `MaxAICurrentlyTargeting` is absent or `<= 0` | `MaxAICurrentlyTargeting` is a native `i32` (default 0) with no `<= 0` guard; targets that are neither `WillowPawn` nor `WillowInteractiveObject` immediately set `OnePriority = 1.0`; otherwise signed `count - 1` (if current target) feeds the exact same ordered-branch `f32` clamp of `1.0 - (count as f32) / (max as f32)` (section 6.2) | Remove the stop, default absent max to `0`, return `1.0` for non-pawn/non-interactive targets, subtract 1 signed for current target, and apply the ordered-branch `f32` clamp | high | UNVERIFIED |
+| `crates/ow-ai/src/awareness/iterators.rs:173` | `TargetIteratorPrioritizeNearbyTarget` when `MaxDistance <= 0.0` | No guard for `MaxDistance <= 0.0`; evaluates `v = 1.0 - Distance / MaxDistance` in `f32` and clamps via ordered IEEE-754 comparisons (`if 0.0 > v { 0.0 } else if 1.0 > v { v } else { 1.0 }`), which maps `0.0 / 0.0` (`NaN`) to `1.0`, positive/`0.0` (`-inf`) to `0.0`, and negative `MaxDistance` (non-negative `Distance`) to `1.0` (section 6.1) | Remove the `<= 0.0` stop and apply the exact ordered-comparison `f32` clamp (do not use `f32::clamp`, which preserves `NaN`) | high | UNVERIFIED |
+| `crates/ow-ai/src/awareness/iterators.rs:191` | `WillowTI_PrioritizeIdle` when `MaxAICurrentlyTargeting` is absent or `<= 0` | `MaxAICurrentlyTargeting` is a native `i32` (default 0) with no `<= 0` guard; targets that are neither `WillowPawn` nor `WillowInteractiveObject` immediately set `OnePriority = 1.0`; otherwise signed `count - 1` (if current target) feeds the exact same ordered-comparison `f32` clamp of `1.0 - (count as f32) / (max as f32)` (section 6.2) | Remove the stop, default absent max to `0`, return `1.0` for non-pawn/non-interactive targets, subtract 1 signed for current target, and apply the ordered-comparison `f32` clamp | high | UNVERIFIED |
 
 ---
 
@@ -100,16 +100,18 @@ In `WillowPlayerController.PayForUsedObject(UsedObject, UsabilityType)`:
 
 ### 2.4 `WillowInteractiveObject.IsComponentUsable` (`interactive.rs:415`)
 
-`WillowInteractiveObject.IsComponentUsable(ActorComponent UsableComponent, EUsabilityType UsedType)` is a single native
-virtual shared identically across `WillowInteractiveObject` and all 12 of its subclasses listed in section 2.2 (zero
-subclass overrides). Its behavior is identical to `WillowAIPawn.IsComponentUsable`:
+`WillowInteractiveObject.IsComponentUsable(ActorComponent UsableComponent, EUsabilityType UsedType)` is shared
+identically across `WillowInteractiveObject` and all 12 of its subclasses listed in section 2.2 (zero subclass
+overrides), matching `WillowAIPawn.IsComponentUsable`:
 
-1. If `UsableComponent` is `None`, return `false`.
-2. Linearly scan the object's `InstanceState` component-data array from index 0 for the first entry whose `Component`
-   equals `UsableComponent` by object identity. If no entry matches, return `false`.
-3. For `UsedType == UT_Primary` (0), return the matched entry's `bIsUsable` bit.
-4. For `UsedType == UT_Secondary` (1), return the matched entry's `bIsSecondaryUsable` bit.
-5. For any other `UsedType` byte, return `false`.
+- **Inputs:** receiver `WillowInteractiveObject` (and its `InstanceState` component-data array), `UsableComponent`
+  (`ActorComponent`, may be `None`), and `UsedType` (`EUsabilityType`).
+- **Observable results:**
+  - Returns `false` when `UsableComponent` is `None` or does not match any `InstanceState` entry's `Component` by
+    object identity (first match from index `0` wins).
+  - For a matched entry: returns `bIsUsable` when `UsedType == UT_Primary` (`0`), returns `bIsSecondaryUsable` when
+    `UsedType == UT_Secondary` (`1`), and returns `false` for any other `UsedType` byte.
+- **Side effects and observable ordering constraints:** read-only query; produces zero state mutations.
 
 ---
 
@@ -117,55 +119,49 @@ subclass overrides). Its behavior is identical to `WillowAIPawn.IsComponentUsabl
 
 ### 3.1 `WillowVendingMachine.GenerateInventory` (`vendors.rs:457`)
 
-`WillowVendingMachine.ResetInventory` (UnrealScript) runs `ClearInventory()`, calls the native
-`GenerateInventory()`, and records `LastInventoryResetTime = WorldInfo.TimeSeconds`.
+`WillowVendingMachine.ResetInventory` (UnrealScript) runs `ClearInventory()`, calls the native `GenerateInventory()`,
+and records `LastInventoryResetTime = WorldInfo.TimeSeconds`.
 
-Native `WillowVendingMachine.GenerateInventory()` runs in two sequential phases:
-
-1. **Stock configuration lookup:** searches the machine's `Loot` array (`LootConfigurationData` entries) in order for
-   the first entry whose `ConfigurationName` equals `InventoryConfigurationName`. If no configuration matches,
-   `GenerateInventory` **returns immediately** (neither shelf stock nor the featured item is generated).
-2. **Attachment roll helper (shared by both phases):**
-   - Determines the fallback `ItemPoolList` from the machine's interactive object definition (if present).
-   - Iterates the configuration's `ItemAttachments` in array order. For each attachment:
-     - Draws one C runtime `rand()` value and converts it in single precision to
-       `roll = (rand() as f32) * (1.0f32 / 32767.0f32)` (the stored `f32` reciprocal constant `3.051850945e-5`).
-     - Evaluates `prob = EvaluateInitializationData(attachment.Probability, machine, None)`.
-     - Fires the attachment only when `prob > 0.0` **and** `roll <= prob`.
-     - When it fires, invokes the engine item-pool spawner using `attachment.ItemPool`, the machine's current
-       `GameStage` and `AwesomeLevel`, `machine` as context, the configuration's `ItemPoolList` (or the definition's
-       fallback list when absent), scale `1.0`, and quantity/drop flag `1`.
-     - Appends every spawned `(Inventory, attachment.AttachmentPointName)` pair in pool-output order to a temporary
-       list. If a spawned item is a `WillowMissionItem`, copies the machine's mission-balance reference onto it.
-3. **Filling the 30-slot shelf (`ShopInventory`):**
-   - Walks the temporary list in order with **no deduplication** and a counter `slot = 0`.
-   - While `slot < 30` (`MaxItemsInShop`):
-     - Reads the item's inventory definition and checks whether it is a `MissionItemDefinition` carrying a non-null
-       linked mission objective. If the world's `WillowGameReplicationInfo.MissionTracker` reports that objective as
-       already complete (mission status 1..=4 and progress equal to `ObjectiveCount`, using popcount when
-       `bRememberItemsWithinObjective` is set), destroys the spawned item actor and skips it **without** advancing
-       `slot`.
-     - Otherwise sets `item.SetOwner(machine)`, stores `ShopInventory[slot] = item`, advances `slot += 1`, records
-       generation telemetry, and sets `item.ItemLocation = 1` (shop).
-   - Once `slot == 30`, destroys every remaining spawned item actor and logs a wasteful-configuration diagnostic.
-4. **Featured item (Item of the Day):**
-   - Searches `Loot` in order for the first entry matching `FeaturedItemConfigurationName`. If absent, finishes
-     without touching `FeaturedItem`.
-   - Saves the machine's current `GameStage` and `AwesomeLevel` via `IBalancedActor`.
-   - Evaluates `FeaturedItemGameStage` and `FeaturedItemAwesomeLevel` via `EvaluateInitializationData(..., machine, None)`,
-     truncates each toward zero to `i32`, and temporarily writes them onto the machine via `IBalancedActor`.
-   - Clears the temporary list, runs the exact same attachment roll helper on the featured configuration, and
-     immediately restores the saved `GameStage` and `AwesomeLevel`.
-   - If 0 items spawned: logs a missing-featured-item warning and leaves `FeaturedItem` unset.
-   - If 1 or more items spawned:
-     - Runs the same completed-`MissionItemDefinition` filter on entry `0`, destroying it and clearing entry `0` if
-       already complete.
-     - If entry `0` survives: calls `item.SetOwner(machine)`, invokes script event
-       `SetFeaturedItem(item, attachment_point)` (which sets `FeaturedItem`, attaches `FeaturedItemPickup` to
-       `FeaturedItemPickupAttachmentPoint` when non-None, and fires `WillowVendingMachineDefinition.OnFeaturedItemSet`),
-       records telemetry, and sets `item.ItemLocation = 1`.
-     - If more than 1 item spawned, logs a wasteful-featured-item warning and destroys every extra spawned item
-       (`entries[1..]`).
+- **Inputs:** receiver `WillowVendingMachine` (`Loot` array of `LootConfigurationData`, `InventoryConfigurationName`,
+  `FeaturedItemConfigurationName`, `FeaturedItemGameStage`, `FeaturedItemAwesomeLevel`, current `GameStage` and
+  `AwesomeLevel` via `IBalancedActor`, definition fallback `ItemPoolList`, mission-balance reference), C runtime
+  `rand()` stream, and `WillowGameReplicationInfo.MissionTracker` (for completed-objective filtering).
+- **Observable results:**
+  - **Missing stock configuration:** if no entry in `Loot` matches `InventoryConfigurationName` (first match in array
+    order wins), `GenerateInventory` returns immediately and generates neither shelf stock nor a featured item.
+  - **Shared attachment roll contract (used for both shelf and featured phases):** iterates the matched configuration's
+    `ItemAttachments` in array order; for each attachment draws one C runtime `rand()` value, computes
+    `roll = (rand() as f32) * (1.0f32 / 32767.0f32)` (single-precision reciprocal `3.051850945e-5`), evaluates
+    `prob = EvaluateInitializationData(attachment.Probability, machine, None)`, and spawns from `attachment.ItemPool`
+    only when `prob > 0.0` and `roll <= prob` (using the machine's active `GameStage` and `AwesomeLevel`, `machine` as
+    context, the configuration's `ItemPoolList` or definition fallback list, scale `1.0`, quantity/drop flag `1`). Every
+    spawned `(Inventory, attachment.AttachmentPointName)` is collected in pool-output order, copying the machine's
+    mission-balance reference onto any spawned `WillowMissionItem`.
+  - **30-slot shelf (`ShopInventory`):** scans the shelf phase's spawned items in order with **no deduplication** and up
+    to `30` (`MaxItemsInShop`) accepted items:
+    - Any spawned item whose definition is a `MissionItemDefinition` with a non-null linked mission objective that
+      `MissionTracker` reports already complete (mission status `1..=4` and progress equal to `ObjectiveCount`, using
+      popcount when `bRememberItemsWithinObjective` is set) is destroyed and skipped without consuming a slot.
+    - Each surviving item up to `30` receives `item.SetOwner(machine)`, `ShopInventory[slot] = item`, generation
+      telemetry, and `item.ItemLocation = 1` (shop).
+    - Any remaining spawned items past slot `30` are destroyed and a wasteful-configuration diagnostic is logged.
+  - **Featured item (Item of the Day):** runs only when `Loot` contains an entry matching
+    `FeaturedItemConfigurationName` (first match wins):
+    - Temporarily replaces the machine's `GameStage` and `AwesomeLevel` via `IBalancedActor` with the truncated-to-`i32`
+      results of `EvaluateInitializationData(FeaturedItemGameStage / FeaturedItemAwesomeLevel, machine, None)` for the
+      featured attachment roll, then restores the saved values immediately afterward.
+    - If `0` items spawn, logs a missing-featured-item warning and leaves `FeaturedItem` unset.
+    - If `1` or more items spawn, applies the same completed-`MissionItemDefinition` filter to entry `0` (destroying it
+      if already complete); if entry `0` survives, sets `item.SetOwner(machine)`, calls script event
+      `SetFeaturedItem(item, attachment_point)` (setting `FeaturedItem`, attaching `FeaturedItemPickup` to
+      `FeaturedItemPickupAttachmentPoint` when non-`None`, and firing
+      `WillowVendingMachineDefinition.OnFeaturedItemSet`), records telemetry, and sets `item.ItemLocation = 1`.
+    - Any extra spawned items (`entries[1..]`) are destroyed and a wasteful-featured-item warning is logged.
+- **Side effects and observable ordering constraints:**
+  - The shelf phase (including all `rand()` draws and item spawns) completes before the featured phase begins; missing
+    `InventoryConfigurationName` short-circuits the featured phase as well.
+  - Temporary `FeaturedItemGameStage` / `FeaturedItemAwesomeLevel` overrides are always restored before featured-item
+    post-processing and before `GenerateInventory` returns.
 
 This settles the open stock-roll question in `VENDORS.md` sections 2 and 5: shelf counts come directly from how many
 `ItemAttachments` fire in `Inventory`, filled sequentially with no deduplication and capped at 30.
@@ -218,49 +214,42 @@ mystery (why calling `GetSellingPriceForInventory` live on a backpack item retur
 
 `WillowGameInfo.PostBeginPlay` (script) initializes `SecondsUntilShopsReset = MyGlobals.MinutesBetweenShopResets * 60.0`
 and `SecondsUntilShopTimerResend = 10.0`, and copies `SecondsUntilShopsReset` and `ShopTimerRate` to
-`WillowGameReplicationInfo`. Four native routines then drive the countdown and reset:
+`WillowGameReplicationInfo`.
 
-1. **Authority per-frame countdown (`WillowGameInfo` native tick helper):**
-   - Computes `scaled_dt = ShopTimerRate * DeltaSeconds` (single precision) and decrements
-     `SecondsUntilShopsReset -= scaled_dt`.
-   - **While `SecondsUntilShopsReset > 0.0`:**
-     - Decrements `SecondsUntilShopTimerResend -= scaled_dt`.
-     - If `SecondsUntilShopTimerResend <= 0.0`, resets `SecondsUntilShopTimerResend = 10.0`, and if
-       `GameReplicationInfo` is a `WillowGameReplicationInfo`, marks it net-dirty and writes
-       `(SecondsUntilShopsReset as i32) as f32` (truncated whole seconds) into
-       `WillowGameReplicationInfo.SecondsUntilShopsReset`.
-     - Returns without resetting shops.
-   - **When `SecondsUntilShopsReset <= 0.0`:**
-     - Walks every controller in `WorldInfo.ControllerList`. For each `PlayerController` that is a
-       `WillowPlayerController`:
-       - If its `bIsShopping` flag is set (**any player currently has a vending machine open**), the reset is
-         **deferred**: sets `WillowGameInfo.SecondsUntilShopsReset = 0.0`, sets
-         `WillowGameReplicationInfo.SecondsUntilShopsReset = 0.0` (net-dirty) if it was non-zero, and returns
-         immediately without resetting any shop. On subsequent ticks `0.0 - scaled_dt <= 0.0` re-enters this check until
-         no player is shopping.
-       - Otherwise collects the `WillowPlayerController` into a temporary list.
-     - Once all controllers are checked and none is shopping:
-       - Fires `ReceiveLocalizedInventoryRefreshMessage()` on each collected `WillowPlayerController`.
-       - Walks active world level actor arrays, skips null or pending-destroy actors, queries `IShop` on each actor, and
-         calls `IShop.ResetInventory()` on every actor implementing `IShop` (on `WillowVendingMachine`, that runs script
-         `ResetInventory` -> `ClearInventory`, `GenerateInventory`, `LastInventoryResetTime = TimeSeconds`).
-       - Stores `WillowGameInfo.LastShopResetTime = WorldInfo.TimeSeconds`.
-       - If `MyGlobals` is non-null: reloads `SecondsUntilShopsReset = MyGlobals.MinutesBetweenShopResets * 60.0`,
-         resets `SecondsUntilShopTimerResend = 10.0`, and writes `(SecondsUntilShopsReset as i32) as f32` into
-         `WillowGameReplicationInfo.SecondsUntilShopsReset` (marking net-dirty).
-2. **`ShopTimerRate` attribute-change hook (on `WillowGameInfo`):**
-   - When the `ShopTimerRate` attribute changes on `WillowGameInfo`, immediately copies `ShopTimerRate` and
-     `SecondsUntilShopsReset` (untruncated) to `WillowGameReplicationInfo` and resets `SecondsUntilShopTimerResend = 10.0`.
-3. **Non-authority client countdown (`WillowGameReplicationInfo` native tick):**
-   - Runs only when `Role != ROLE_Authority` (3): updates
-     `SecondsUntilShopsReset = max(SecondsUntilShopsReset - ShopTimerRate * DeltaSeconds, 0.0)` locally in single
-     precision between server 10-second replication updates.
-4. **Manual reset (`WillowGameInfo.PlayerResetShop(WPC, Shop)`):**
-   - Returns `false` if `Shop` is null, or if any `WillowPlayerController` in `ControllerList` other than `WPC` has
-     `bIsShopping == true`.
-   - Otherwise calls `Shop.ResetInventory()`, reloads `SecondsUntilShopsReset = MyGlobals.MinutesBetweenShopResets * 60.0`
-     (when `MyGlobals` is non-null), resets `SecondsUntilShopTimerResend = 10.0`, replicates truncated seconds to
-     `WillowGameReplicationInfo`, and returns `true`.
+- **Inputs:** `WillowGameInfo` (`SecondsUntilShopsReset`, `SecondsUntilShopTimerResend`, `ShopTimerRate`, `MyGlobals`,
+  `LastShopResetTime`), `WillowGameReplicationInfo` (`SecondsUntilShopsReset`, `ShopTimerRate`, `Role`), frame
+  `DeltaSeconds` (`f32`), active `WorldInfo.ControllerList` (`WillowPlayerController.bIsShopping`), and active level
+  actors implementing `IShop`.
+- **Observable results:**
+  - **Authority countdown tick (`WillowGameInfo`):** decrements `SecondsUntilShopsReset` by
+    `scaled_dt = ShopTimerRate * DeltaSeconds` (`f32`):
+    - **Timer still positive (`> 0.0`):** decrements `SecondsUntilShopTimerResend` by `scaled_dt`; when that reaches
+      `<= 0.0`, resets `SecondsUntilShopTimerResend = 10.0` and replicates truncated whole seconds
+      `(SecondsUntilShopsReset as i32) as f32` into `WillowGameReplicationInfo.SecondsUntilShopsReset` (marking
+      net-dirty). No shops reset.
+    - **Timer expired (`<= 0.0`) while any `WillowPlayerController` has `bIsShopping == true`:** reset is **deferred**;
+      clamps `WillowGameInfo.SecondsUntilShopsReset = 0.0` (and zeroes `WillowGameReplicationInfo.SecondsUntilShopsReset`
+      net-dirty if it was non-zero) without resetting any shop, re-checking on subsequent ticks until no player is
+      shopping.
+    - **Timer expired (`<= 0.0`) with no player shopping:** notifies every `WillowPlayerController` via
+      `ReceiveLocalizedInventoryRefreshMessage()`, invokes `IShop.ResetInventory()` on every non-null,
+      non-pending-destroy active level actor implementing `IShop`, stamps `LastShopResetTime = WorldInfo.TimeSeconds`,
+      and (when `MyGlobals` is non-null) reloads `SecondsUntilShopsReset = MyGlobals.MinutesBetweenShopResets * 60.0`,
+      resets `SecondsUntilShopTimerResend = 10.0`, and replicates truncated whole seconds to
+      `WillowGameReplicationInfo`.
+  - **`ShopTimerRate` attribute-change hook (`WillowGameInfo`):** immediately copies `ShopTimerRate` and untruncated
+    `SecondsUntilShopsReset` to `WillowGameReplicationInfo` and resets `SecondsUntilShopTimerResend = 10.0`.
+  - **Non-authority client tick (`WillowGameReplicationInfo`, `Role != ROLE_Authority` (`3`)):** locally updates
+    `SecondsUntilShopsReset = max(SecondsUntilShopsReset - ShopTimerRate * DeltaSeconds, 0.0)` in single precision
+    between server 10-second replication updates.
+  - **Manual reset (`WillowGameInfo.PlayerResetShop(WPC, Shop)`):** returns `false` with no reset if `Shop` is null or
+    any `WillowPlayerController` other than `WPC` has `bIsShopping == true`; otherwise calls `Shop.ResetInventory()`,
+    reloads `SecondsUntilShopsReset = MyGlobals.MinutesBetweenShopResets * 60.0` (when `MyGlobals` is non-null), resets
+    `SecondsUntilShopTimerResend = 10.0`, replicates truncated whole seconds to `WillowGameReplicationInfo`, and returns
+    `true`.
+- **Side effects and observable ordering constraints:** on an authority reset, all controllers are checked for
+  `bIsShopping` before any refresh message or `IShop.ResetInventory()` fires; `ReceiveLocalizedInventoryRefreshMessage()`
+  dispatches before `IShop.ResetInventory()`, which runs before `LastShopResetTime` and the timer reload are stamped.
 
 ---
 
@@ -281,28 +270,28 @@ and `SecondsUntilShopTimerResend = 10.0`, and copies `SecondsUntilShopsReset` an
 ### 4.2 Native write operations: `AddAttributeModifier`, `RemoveAttributeModifier`, `SetAttributeBaseValue` (`currency.rs:146`)
 
 **Correction to `NATIVE_ATTR_RESOLVERS.md` section 1:** `CurrencyAttributeValueResolver` does **not** inherit the
-constant-false no-op write stubs for add and set-base. Its native write operations are:
+constant-false no-op write stubs for add and set-base.
 
-- **`AddAttributeModifier(ContextObject, Modifier)`:**
-  1. Casts `ContextObject` to `WillowPlayerReplicationInfo`. If null, returns `false` (no state change).
-  2. Reads `amount = info.GetCurrencyOnHand(FormOfCurrency)`.
-  3. If `Modifier` is non-null:
-     - When `Modifier.Type == 0` (`MT_Scale`): `amount = trunc_i32((amount as f32) * Modifier.Value)`.
-     - When `Modifier.Type == 1` (`MT_PreAdd`) or `2` (`MT_PostAdd`):
-       `amount = trunc_i32((amount as f32) + Modifier.Value)`.
-     - Any other `Modifier.Type` byte leaves `amount` unchanged.
-  4. Calls `info.SetCurrencyOnHand(FormOfCurrency, amount)` and returns `true`.
-  5. Note: mutations are applied **immediately** into currency on hand; no modifier stack entry is retained.
-- **`RemoveAttributeModifier`:** points to the shared constant-false stub — returns `false` and changes nothing.
-- **`SetAttributeBaseValue(ContextObject, NewValue)`:**
-  1. Casts `ContextObject` to `WillowPlayerReplicationInfo`. If null, returns `false`.
-  2. Calls `info.SetCurrencyOnHand(FormOfCurrency, trunc_i32(NewValue))` and returns `true`.
-- **`WillowPlayerReplicationInfo.SetCurrencyOnHand(FormOfCurrency, NewAmount)` (verified in the same inspection):**
-  - If `FormOfCurrency > 12` or `FormOfCurrency == 3` (golden keys), does nothing.
-  - Otherwise writes `Currency[FormOfCurrency].CurrentAmount = GetCappedCurrencyAmount(FormOfCurrency, NewAmount)`
-    (capped above by Credits 99,999,999, Eridium 500, types 2..=12 each 999; unlike `AddCurrencyOnHand`,
-    `SetCurrencyOnHand` does **not** clamp negative inputs up to 0), marks the replication info net-dirty, and fires
-    script event `NotifyCurrencyDelegates()`.
+- **Inputs:** receiver `CurrencyAttributeValueResolver` (`FormOfCurrency`), `ContextObject` (cast to
+  `WillowPlayerReplicationInfo`), optional `Modifier` (`Type`, `Value`), or `NewValue` (`f32`).
+- **Observable results:**
+  - **`AddAttributeModifier(ContextObject, Modifier)`:** returns `false` with no state change when `ContextObject` is
+    not a `WillowPlayerReplicationInfo`. Otherwise reads `amount = info.GetCurrencyOnHand(FormOfCurrency)`, updates
+    `amount` when `Modifier` is non-null (`MT_Scale` (`0`): `trunc_i32((amount as f32) * Modifier.Value)`; `MT_PreAdd`
+    (`1`) or `MT_PostAdd` (`2`): `trunc_i32((amount as f32) + Modifier.Value)`; any other `Modifier.Type` leaves
+    `amount` unchanged), writes the result via `info.SetCurrencyOnHand(FormOfCurrency, amount)`, and returns `true`.
+  - **`RemoveAttributeModifier`:** returns `false` with no state change (shared constant-false stub).
+  - **`SetAttributeBaseValue(ContextObject, NewValue)`:** returns `false` with no state change when `ContextObject` is
+    not a `WillowPlayerReplicationInfo`; otherwise calls `info.SetCurrencyOnHand(FormOfCurrency, trunc_i32(NewValue))`
+    and returns `true`.
+  - **`WillowPlayerReplicationInfo.SetCurrencyOnHand(FormOfCurrency, NewAmount)`:** no-op when `FormOfCurrency > 12` or
+    `FormOfCurrency == 3` (golden keys); otherwise writes
+    `Currency[FormOfCurrency].CurrentAmount = GetCappedCurrencyAmount(FormOfCurrency, NewAmount)` (upper caps: Credits
+    `99,999,999`, Eridium `500`, types `2..=12` each `999`; unlike `AddCurrencyOnHand`, negative inputs are **not**
+    clamped up to `0`), marks net-dirty, and fires script event `NotifyCurrencyDelegates()`.
+- **Side effects and observable ordering constraints:** mutations apply **immediately** to `CurrentAmount` via
+  `SetCurrencyOnHand` (no modifier stack entry is retained, so `RemoveAttributeModifier` cannot undo them), and
+  `NotifyCurrencyDelegates()` observes the updated `CurrentAmount`.
 
 ---
 
@@ -310,30 +299,26 @@ constant-false no-op write stubs for add and set-base. Its native write operatio
 
 ### 5.1 Integer `span > 512` arithmetic precision (`random.rs:99`)
 
-Inspection of the raw x86 SSE instructions of the random-draw helper called by `RandomAttributeValueResolver.GetValue`
-settles the exact precision of every operation:
+- **Inputs:** `LowerBound`, `UpperBound`, `bUseIntegerRandomization`, `ValueLifetime`, C runtime `rand()` (`0..=32767`),
+  and `SavedRandomValues`.
+- **Observable results:**
+  - **Real draw (`bUseIntegerRandomization == false`):** draws `r = rand()` and evaluates in single-precision IEEE-754
+    `f32`: `((r as f32) * RECIP_32767) * (high - low) + low`, where `RECIP_32767` is `1.0f32 / 32767.0f32`
+    (`3.051850945e-5`).
+  - **Integer draw (`bUseIntegerRandomization == true`):** truncates `first = trunc_i32(low)` and
+    `last = trunc_i32(high)` toward zero and computes `span = last + (1 - first)` in 32-bit signed integer arithmetic:
+    - When `span <= 0`: does **not** call `rand()` and returns `first as f32`.
+    - When `span > 0`: calls `r = rand()` and evaluates in **single-precision IEEE-754 `f32`**
+      `frac = (r as f32) * (1.0f32 / 32768.0f32)` (`3.0517578125e-5`), `scaled = frac * (span as f32)` (rounding to
+      nearest-even in `f32` when `span > 512` makes `r * span > 2^24`), `pick = trunc_i32(scaled)`, returning
+      `(first + pick) as f32`.
+  - **Lifetime check (`ValueLifetime`):** compares `ValueLifetime` (promoted from `f32` to `f64`) against `0.0001`
+    (`<= 0.0001` bypasses `SavedRandomValues`).
+- **Side effects and observable ordering constraints:** `LowerBound` is evaluated via `EvaluateInitializationData` before
+  `UpperBound`, and `rand()` is skipped when `bUseIntegerRandomization` is true and `span <= 0`.
 
-1. Evaluates `LowerBound` (`low: f32`), then `UpperBound` (`high: f32`), via `EvaluateInitializationData`.
-2. **Real draw (`bUseIntegerRandomization == false`):**
-   - Calls C runtime `rand()` (`0..=32767`).
-   - Computes in single-precision SSE (`f32`):
-     `((r as f32) * RECIP_32767) * (high - low) + low`,
-     where `RECIP_32767` is the stored single-precision constant `1.0f32 / 32767.0f32` (`3.051850945e-5`).
-3. **Integer draw (`bUseIntegerRandomization == true`):**
-   - Truncates both bounds toward zero to 32-bit signed integers: `first = trunc_i32(low)`, `last = trunc_i32(high)`.
-   - Computes `span = last + (1 - first)` in 32-bit signed integer arithmetic.
-   - When `span <= 0`: does **not** call `rand()` and returns `first as f32`.
-   - When `span > 0`: calls `r = rand()` and computes in **single-precision SSE (`f32`)**:
-     - `frac = (r as f32) * (1.0f32 / 32768.0f32)` (exact power-of-two scale, `3.0517578125e-5`),
-     - `scaled = frac * (span as f32)` (**single-precision `f32` multiply**, rounding to nearest-even in `f32` when
-       `span > 512` causes `r * span > 2^24`),
-     - `pick = trunc_i32(scaled)`,
-     - returns `(first + pick) as f32`.
-4. **Lifetime check (`ValueLifetime`):** compares `ValueLifetime` (promoted from `f32`) against double-precision
-   `0.0001` (`<= 0.0001` skips `SavedRandomValues`).
-
-This directly closes `random.rs:99`: the `span > 512` stop is unnecessary because the native uses pure `f32`
-multiplication (`((r as f32) * (1.0f32 / 32768.0f32)) * (span as f32)`), not `f64`.
+This closes `random.rs:99`: the `span > 512` stop is unnecessary because the native uses pure `f32` multiplication
+(`((r as f32) * (1.0f32 / 32768.0f32)) * (span as f32)`), not `f64`.
 
 ### 5.2 Native write operations (`random.rs:217`)
 
@@ -353,49 +338,44 @@ divisor.
 
 ### 6.1 `TargetIteratorPrioritizeNearbyTarget` when `MaxDistance <= 0.0` (`iterators.rs:173`)
 
-1. If the mind's cached awareness-zone record for the target is null, queries the mind's awareness-zone lookup with
-   `(record.Target, record.Distance, 0)` and caches the result.
-2. If an awareness-zone record is present, reads the zone record's priority `f32` and clamps it to `0.0..=1.0` with the
-   ordered SSE clamp below.
-3. If no awareness-zone record is present:
-   - Computes `v = 1.0f32 - record.Distance / MaxDistance` in single-precision SSE (`f32`) with **no guard** for
-     `MaxDistance <= 0.0`.
-   - Applies ordered-comparison clamping:
-     `OnePriority = if 0.0f32 > v { 0.0 } else if 1.0f32 > v { v } else { 1.0 }`.
-   - Resulting behavior when `MaxDistance <= 0.0`:
-     - `MaxDistance == 0.0`, `Distance > 0.0`: `v = -inf` -> `0.0 > -inf` is true -> **`0.0`**.
-     - `MaxDistance == 0.0`, `Distance == 0.0`: `0.0 / 0.0 = NaN`, `v = NaN` -> both `0.0 > NaN` and `1.0 > NaN` are
-       false -> falls into the `else` arm -> **`1.0`**.
-     - `MaxDistance == 0.0`, `Distance < 0.0`: `v = +inf` -> **`1.0`**.
-     - `MaxDistance < 0.0`, `Distance >= 0.0`: `Distance / MaxDistance <= 0.0`, `v >= 1.0` -> **`1.0`**.
-     - `MaxDistance < 0.0`, `Distance < 0.0`: normal clamp of `1.0 - Distance / MaxDistance` to `0.0..=1.0`.
-4. **Implementer caution:** Rust's `f32::clamp(0.0, 1.0)` returns `NaN` on `NaN`, whereas the native ordered branch
-   returns `1.0`. Use explicit `if v < 0.0 { 0.0 } else if v < 1.0 { v } else { 1.0 }` to match the binary on every
-   IEEE-754 input including `0.0 / 0.0`.
+- **Inputs:** mind, target awareness record (`record.Target`, `record.Distance`, cached awareness-zone record), and
+  `MaxDistance` (`f32`).
+- **Observable results:**
+  - **Awareness-zone override:** if an awareness-zone record is cached (or found by querying `(record.Target,
+    record.Distance, 0)`), `OnePriority` is that zone record's priority `f32` clamped to `0.0..=1.0` using the
+    ordered-comparison clamp below.
+  - **Distance fallback (no awareness-zone record):** computes `v = 1.0f32 - record.Distance / MaxDistance` in
+    single-precision IEEE-754 `f32` with **no guard** for `MaxDistance <= 0.0`, and assigns
+    `OnePriority = if 0.0f32 > v { 0.0 } else if 1.0f32 > v { v } else { 1.0 }`:
+    - `MaxDistance == 0.0`, `Distance > 0.0`: `v = -inf` -> **`0.0`**.
+    - `MaxDistance == 0.0`, `Distance == 0.0`: `v = NaN` -> both ordered comparisons are false -> **`1.0`**.
+    - `MaxDistance == 0.0`, `Distance < 0.0`: `v = +inf` -> **`1.0`**.
+    - `MaxDistance < 0.0`, `Distance >= 0.0`: `v >= 1.0` -> **`1.0`**.
+    - `MaxDistance < 0.0`, `Distance < 0.0`: normal clamp of `1.0 - Distance / MaxDistance` to `0.0..=1.0`.
+- **Side effects and observable ordering constraints:** if the target record's cached awareness-zone pointer is null, the
+  zone lookup result is cached onto the record before scoring. **Implementer caution:** Rust's `f32::clamp(0.0, 1.0)`
+  returns `NaN` on `NaN`, whereas the ordered-comparison clamp returns `1.0`; use
+  `if v < 0.0 { 0.0 } else if v < 1.0 { v } else { 1.0 }`.
 
 ### 6.2 `WillowTI_PrioritizeIdle` when `MaxAICurrentlyTargeting` is absent or `<= 0` (`iterators.rs:191`)
 
-1. Returns immediately (leaving `OnePriority = 0.0`) if the mind, target record, mind's pawn, or mind's `AIComponent` is
-   null.
-2. Casts `record.Target` to `WillowPawn` and to `WillowInteractiveObject`:
-   - If `WillowPawn` succeeds: `count = pawn.NumAICurrentlyTargeting` (`i32`).
-   - Else if `WillowInteractiveObject` succeeds: `count = obj.NumAICurrentlyTargeting` (`i32`).
-   - Else (**neither class**): writes **`OnePriority = 1.0` immediately and returns** without dividing by
-     `MaxAICurrentlyTargeting`. (This clarifies `NATIVE_AI_MELEE.md`'s summary wording: `1.0` is written directly to
-     `OnePriority`, not substituted for `count`.)
-3. Asks `AIComponent` for its `CurrentTarget`; if it equals `record.Target` by identity, decrements `count -= 1`
-   (**signed** `i32` subtraction, not saturating at 0).
-4. Reads `MaxAICurrentlyTargeting` (native `IntProperty`, so an unset value in data defaults to `0`; never `None` in
-   native code) with **no guard** for `<= 0`.
-5. Converts both `i32`s to `f32`, computes `v = 1.0f32 - (count as f32) / (MaxAICurrentlyTargeting as f32)` in single
-   precision, and applies the **exact same ordered SSE clamp** as section 6.1:
-   `OnePriority = if 0.0f32 > v { 0.0 } else if 1.0f32 > v { v } else { 1.0 }`.
-   - Resulting behavior when `MaxAICurrentlyTargeting <= 0`:
-     - `MaxAICurrentlyTargeting == 0`, `count > 0`: `v = -inf` -> **`0.0`**.
-     - `MaxAICurrentlyTargeting == 0`, `count == 0`: `v = NaN` -> ordered comparisons fall to `else` -> **`1.0`**.
-     - `MaxAICurrentlyTargeting == 0`, `count < 0`: `v = +inf` -> **`1.0`**.
-     - `MaxAICurrentlyTargeting < 0`, `count >= 0`: `v >= 1.0` -> **`1.0`**.
-     - `MaxAICurrentlyTargeting < 0`, `count < 0`: normal ordered clamp of `1.0 - (count as f32) / (max as f32)`.
+- **Inputs:** mind, mind's pawn, mind's `AIComponent` (and its `CurrentTarget`), target record (`record.Target`), and
+  `MaxAICurrentlyTargeting` (native `IntProperty`, defaulting to `0` when unset).
+- **Observable results:**
+  - If the mind, target record, mind's pawn, or `AIComponent` is null, returns immediately leaving `OnePriority = 0.0`.
+  - If `record.Target` is neither a `WillowPawn` nor a `WillowInteractiveObject`, writes **`OnePriority = 1.0`**
+    directly without dividing by `MaxAICurrentlyTargeting` (clarifying `NATIVE_AI_MELEE.md`: `1.0` is written to
+    `OnePriority`, not substituted for `count`).
+  - Otherwise reads `count = NumAICurrentlyTargeting` (`i32`) from the `WillowPawn` or `WillowInteractiveObject`,
+    subtracts `1` (signed `i32`, not saturating at `0`) if `AIComponent.CurrentTarget == record.Target` by identity,
+    computes `v = 1.0f32 - (count as f32) / (MaxAICurrentlyTargeting as f32)` in single-precision `f32` with **no guard**
+    for `MaxAICurrentlyTargeting <= 0`, and applies the exact same ordered-comparison clamp as section 6.1:
+    - `MaxAICurrentlyTargeting == 0`, `count > 0`: `v = -inf` -> **`0.0`**.
+    - `MaxAICurrentlyTargeting == 0`, `count == 0`: `v = NaN` -> **`1.0`**.
+    - `MaxAICurrentlyTargeting == 0`, `count < 0`: `v = +inf` -> **`1.0`**.
+    - `MaxAICurrentlyTargeting < 0`, `count >= 0`: `v >= 1.0` -> **`1.0`**.
+    - `MaxAICurrentlyTargeting < 0`, `count < 0`: normal ordered clamp of `1.0 - (count as f32) / (max as f32)`.
+- **Side effects and observable ordering constraints:** updates `OnePriority` only; produces no other state mutations.
 
 ---
 

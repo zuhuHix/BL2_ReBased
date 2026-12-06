@@ -54,7 +54,7 @@ measured baseline numbers changed.
 4. **`iterators.rs` (2 sites):**
    - Neither `TargetIteratorPrioritizeNearbyTarget` (`MaxDistance`) nor `WillowTI_PrioritizeIdle`
      (`MaxAICurrentlyTargeting`, native `i32` defaulting to 0) guards against non-positive divisors; both use single-precision
-     division followed by ordered SSE branch clamping (`if 0.0 > v { 0.0 } else if 1.0 > v { v } else { 1.0 }`, mapping
+     division followed by ordered IEEE-754 comparison clamping (`if 0.0 > v { 0.0 } else if 1.0 > v { v } else { 1.0 }`, mapping
      `0/0` `NaN` to `1.0`). Non-`WillowPawn` / non-`WillowInteractiveObject` targets in `WillowTI_PrioritizeIdle` write
      `OnePriority = 1.0` directly without dividing.
 

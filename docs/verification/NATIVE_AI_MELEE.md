@@ -108,7 +108,7 @@ Prioritization: `TargetIteratorPrioritizeExposedTargets`, `TargetIteratorPriorit
 - **TargetIteratorPrioritizeNearbyTarget:** with no awareness-zone info for the target: `OnePriority = clamp(1 - Distance / MaxDistance, 0, 1)`; with awareness-zone info:
   the zone record's own priority clamped to 0..1. **Read since (2026-12-05, decision `2026-12-05-113`):**
   [NATIVE_MISSION_VENDORS_AND_ATTR_RESOLVER_GAPS.md](NATIVE_MISSION_VENDORS_AND_ATTR_RESOLVER_GAPS.md) section 6.1 records
-  the unguarded `MaxDistance <= 0.0` behavior (`0.0 / 0.0` `NaN` maps to `1.0` via ordered SSE clamping; `UNVERIFIED` in game).
+  the unguarded `MaxDistance <= 0.0` behavior (`0.0 / 0.0` `NaN` maps to `1.0` via ordered IEEE-754 comparison clamping; `UNVERIFIED` in game).
 - **TargetIteratorPrioritizePreviousTarget:** `OnePriority = 1` when the target is the mind's remembered previous/current target, else 0.
 - **TI_PrioritizeBonus:** `OnePriority = record.BonusPriority` plus a bonus asked from the AI interface (`record.BonusPriority` is also added by
   script, `GearboxMind.OnTargetPriority`).
@@ -120,7 +120,7 @@ Prioritization: `TargetIteratorPrioritizeExposedTargets`, `TargetIteratorPriorit
   attacker it is subtracted first. Only runs when the owner has an AI component. **Read since (2026-12-05, decision `2026-12-05-113`):**
   [NATIVE_MISSION_VENDORS_AND_ATTR_RESOLVER_GAPS.md](NATIVE_MISSION_VENDORS_AND_ATTR_RESOLVER_GAPS.md) section 6.2 clarifies
   that non-`WillowPawn` / non-`WillowInteractiveObject` targets write `OnePriority = 1.0` directly without dividing, and
-  records the unguarded `MaxAICurrentlyTargeting <= 0` ordered SSE clamping (`UNVERIFIED` in game).
+  records the unguarded `MaxAICurrentlyTargeting <= 0` ordered IEEE-754 comparison clamping (`UNVERIFIED` in game).
 - **Live confirmation (lane L8):**
   - `WillowTI_CalcDistances`: the distance fields equal the pawns' geometry when both are still, and lag it by up to one update (0.2 s) when they move.
   - `WillowTI_CalcExposure`: `TargetExposureToMe` took 0.0, 0.5, 1.0 and -1.0; 0.5 gave `Exposure_Half`. The 0.4 and 0.9 thresholds were not tested. `bCanSeeOrHearTarget` followed line of sight, not distance. The -1.0 is new; its meaning is UNVERIFIED.
