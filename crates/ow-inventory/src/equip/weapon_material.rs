@@ -8,11 +8,12 @@
 //! **Every rule is UNVERIFIED in the running game.** `ParityMode::Reference` binds nothing.
 //!
 //! Residency/readiness and behavioral stops in this module:
-//! - Lazy/failed/short residency guards and unloaded class/CDO readiness guards are typed `NotPorted`.
-//! - Direct or inherited skipped decode properties (`DefStore::is_skipped_or_inherited`) and undefined mesh-class stubs
-//!   refuse write-free with `NotRead`.
-//! - `Weapon == None` and abstract `MaterialInstance` classes return `None` write-free (matching
-//!   `StaticAllocateObject` returning null on `"NotPackaged"` / `"Abstract"`).
+//! - Lazy/failed/short residency guards and unloaded/undefined class/CDO readiness guards are typed `NotPorted`.
+//! - Direct or inherited skipped decode properties (`DefStore::is_skipped_or_inherited`) refuse write-free with
+//!   `NotYet { LayerAbsent("ow-defs") }`.
+//! - Zero `NotRead` stops remain in this module.
+//! - `Weapon == None` and abstract `MaterialInstance` classes return `None` write-free (object allocation refuses a
+//!   null outer for any non-`Package` class and refuses abstract classes in a non-editor game session).
 //! - `MaterialClass == None` and classes outside `Engine.MaterialInstance` are `VmError::Script`.
 //! - `FallbackMeshComp` resolves slot 0 via `SkeletalMeshComponent.GetMaterial(0)` (`Materials[0]` else
 //!   `SkeletalMesh.Materials[0]` else `None`; non-skeletal `MeshComponent` is `NotPorted`, non-`MeshComponent` is
@@ -72,7 +73,11 @@ pub fn class_not_ready(class: &str) -> String {
 
 fn resident(vm: &Vm, o: ObjRef) -> Result<(), VmError> {
     let x = vm.space.heap.get(o)?;
-    let short = vm.space.classes.get_layout(x.class).is_some_and(|l| x.slots.len() < l.slot_count() as usize);
+    let short = vm
+        .space
+        .classes
+        .get_layout(x.class)
+        .is_none_or(|l| !l.is_defined() || x.slots.len() < l.slot_count() as usize);
     if vm.defs.is_unloaded(&vm.space, o) || vm.defs.is_failed(&vm.space, o) || short {
         return Err(NotYet::not_ported(NOT_LOADED, RECORD_GAPS).into());
     }
@@ -137,15 +142,17 @@ fn scalar_prop(vm: &Vm, class: ClassId, name: &str) -> Result<(PropId, PropKind)
     Ok((p, decl.kind.clone()))
 }
 
-/// Refuses write-free with `NotYet { NotRead }` when property `p` on `o` was skipped during package decode
-/// (directly or via archetype/CDO inheritance).
+/// Refuses write-free with `NotYet { LayerAbsent("ow-defs") }` when property `p` on `o` was skipped during package
+/// decode (directly or via archetype/CDO inheritance).
 fn checked_skip(vm: &Vm, o: ObjRef, p: PropId, name: &str) -> Result<(), VmError> {
     if vm.defs.is_skipped_or_inherited(&vm.space, o, p) {
         let class = vm.space.heap.get(o).map(|x| class_path(vm, x.class)).unwrap_or_default();
-        return Err(
-            NotYet::not_read(format!("BuildWeaponMaterial: {class}.{name} was skipped during decode"), RECORD_GAPS)
-                .into(),
-        );
+        return Err(NotYet::layer_absent(
+            format!("BuildWeaponMaterial: {class}.{name} was skipped during decode"),
+            "ow-defs",
+            RECORD_GAPS,
+        )
+        .into());
     }
     Ok(())
 }
@@ -221,11 +228,7 @@ pub(super) fn default_built(vm: &Vm, c: ClassId) -> bool {
 fn fallback_mesh_material(vm: &Vm, mesh_comp: ObjRef) -> Result<Option<ObjRef>, VmError> {
     let mesh_class = vm.space.heap.get(mesh_comp)?.class;
     if !vm.space.classes.get_layout(mesh_class).is_some_and(|l| l.is_defined()) {
-        return Err(NotYet::not_read(
-            format!("BuildWeaponMaterial: Mesh class {} has an undefined layout", class_path(vm, mesh_class)),
-            RECORD_GAPS,
-        )
-        .into());
+        return Err(NotYet::not_ported(class_not_ready(&class_path(vm, mesh_class)), RECORD_GAPS).into());
     }
     if !derives_from_path(vm, mesh_class, SKELETAL_MESH_COMPONENT) {
         if derives_from_path(vm, mesh_class, MESH_COMPONENT) {

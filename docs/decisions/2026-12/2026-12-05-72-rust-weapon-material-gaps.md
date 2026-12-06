@@ -9,24 +9,27 @@ reading `local/analysis/`, Ghidra, or disassembly output). Every behavioral rule
 ### Decision
 
 Close all 8 remaining behavioral/residency `Missing::NotRead` stops in
-`crates/ow-inventory/src/equip/weapon_material.rs` in `ParityMode::Off`, keeping **`ParityMode::Reference` unchanged**
-and zero new native shadows, while guarding direct/inherited skipped decode properties
-(`DefStore::is_skipped_or_inherited`) and undefined mesh-class stubs write-free with `NotYet { NotRead }`:
+`crates/ow-inventory/src/equip/weapon_material.rs` in `ParityMode::Off` (leaving zero `NotRead` stops in
+`weapon_material.rs`), keeping **`ParityMode::Reference` unchanged** and zero new native shadows, while guarding
+direct/inherited skipped decode properties (`DefStore::is_skipped_or_inherited`) write-free with
+`NotYet { LayerAbsent("ow-defs") }` and undefined class layouts / non-resident stand-ins write-free with
+`NotYet { NotPorted }`:
 
 1. **Residency and class/CDO readiness guards (`NOT_LOADED`, `class_not_ready` x2):**
-   - Reclassify `resident` (checking `is_unloaded || is_failed || short`) and `ready` (class layout, class code,
-     `Engine.MaterialInstance` readiness, and CDO residency) from `NotRead` to `NotPorted`.
+   - Reclassify `resident` (checking `is_unloaded || is_failed || undefined-layout || short`) and `ready` (class
+     layout, class code, `Engine.MaterialInstance` readiness, and CDO residency) from `NotRead` to `NotPorted`.
 2. **`FallbackMeshComp` slot-0 material lookup (`MESH_MATERIAL`):**
    - When `MaterialPartDefinition.Material` is `None` and `Mesh` is present, validate `Mesh`'s class is defined and
-     derives from `Engine.SkeletalMeshComponent` before checking residency (undefined stub -> `NotRead`, non-skeletal
+     derives from `Engine.SkeletalMeshComponent` before checking residency (undefined stub -> `NotPorted`, non-skeletal
      `Engine.MeshComponent` -> `NotPorted`, non-`MeshComponent` -> `VmError::Script`), then resolve `Materials[0]` else
-     resident `SkeletalMesh.Materials[0]` else `None` (matching `SkeletalMeshComponent.GetMaterial(0)` without touching
-     `SkeletalMesh` when `Materials[0]` is set).
+     resident `SkeletalMesh.Materials[0]` else `None` (matching `SkeletalMeshComponent.GetMaterial(0)` across all
+     concrete subclasses without touching `SkeletalMesh` when `Materials[0]` is set).
 3. **`MaterialClass` family, abstract classes, and `Weapon == None` (`NO_CLASS`, `outside_family`, `NO_WEAPON`):**
    - `MaterialClass == None` and classes not deriving from `Engine.MaterialInstance` return `VmError::Script`.
    - `Engine.MaterialInstance` itself or any class carrying `CLASS_Abstract` (bit 0 of `ClassBody.class_flags`; fitted,
-     **UNVERIFIED**) returns `None` write-free (matching `StaticAllocateObject`'s `"Abstract"` null return).
-   - `Weapon == None` returns `None` write-free (matching `StaticAllocateObject`'s `"NotPackaged"` null return).
+     **UNVERIFIED**) returns `None` write-free (object allocation refuses abstract classes in a non-editor game
+     session).
+   - `Weapon == None` returns `None` write-free (object allocation refuses a null outer for any non-`Package` class).
    - Classify concrete `MaterialInstance` subclasses from their loaded super chain (`Constant` / `TimeVarying` / `Base`)
      without loading cold classes; skip redundant `Parent` writes on `Constant`/`TimeVarying` when CDO `Parent` already
      matches, and always write `Parent` on `Base`.
@@ -46,13 +49,15 @@ and zero new native shadows, while guarding direct/inherited skipped decode prop
 ### Verification
 
 - **Automated tests (synthetic fixtures):**
-  - `cargo build --workspace -j 8`: exit `0`, 0 warnings.
-  - `cargo test --workspace -j 8 --no-fail-fast`: `4,331 passed / 0 failed / 59 ignored` (`ow-inventory` 605/0/0,
-    including 13 tests in `weapon_material_tests.rs` covering all closed stops).
+  - `cargo test -p ow-inventory -p ow-cli --no-fail-fast -- --quiet`: `ow-inventory` 608 passed / 0 failed / 0 ignored
+    (14 tests in `weapon_material_tests.rs` covering all closed stops, `SkeletalMeshComponent` subclass fallback,
+    undefined-class/stand-in residency guards, direct/inherited skipped decode properties, and `Constant`/`TimeVarying`
+    vs `Base` `Parent`-write rules), `ow-cli` 237 passed / 0 failed / 8 ignored + `not_ported` 2 passed (0 warnings in
+    touched files).
   - `python tests/crate_edges_test.py`: 19/19 OK.
   - `python tools/decisions_index.py --check --baseline origin/main`: OK (1 added, 0 edited).
-  - `python -I -S tools/leak_gate.py --range origin/main..HEAD`: 0 errors (local run without private names list;
-    desktop gate runs before PR publish).
-  - `git diff --check`: clean; `CR=0, BOM=False` on all touched blobs.
+  - `python -I -S tools/leak_gate.py --range origin/main..HEAD`: 0 errors, 0 warnings (local run without private names
+    list; desktop gate runs before merge).
+  - `git diff --check`: clean.
 - **Visual / runtime / real-game parity:** not run in this lane; every native rule remains **UNVERIFIED** in the
   running game until confirmed with `bl-sdk`.

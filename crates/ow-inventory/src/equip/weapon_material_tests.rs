@@ -102,6 +102,7 @@ fn engine() -> Vec<u8> {
     toy_array_of(&mut t, skel_mesh, "Materials", "Object", interface);
     let skel_comp = t.class("SkeletalMeshComponent", mesh_comp);
     t.prop("Object", skel_comp, "SkeletalMesh", 0, skel_mesh);
+    t.class("ToySubSkeletalMeshComponent", skel_comp);
     t.class("StaticMeshComponent", mesh_comp);
 
     let mut empty = ints(&[0]);
@@ -206,6 +207,7 @@ fn fx_with(mode: ParityMode, mistyped: bool) -> Fx {
         "Engine.ToyNotMI",
         "Engine.SkeletalMesh",
         "Engine.SkeletalMeshComponent",
+        "Engine.ToySubSkeletalMeshComponent",
         "Engine.StaticMeshComponent",
         "WillowGame.WeaponPartDefinition",
         "WillowGame.WeaponNamePartDefinition",
@@ -523,7 +525,16 @@ fn fallback_mesh_material_uses_skeletal_mesh_get_material_0() {
     assert_eq!(not_yet(x.same(Some(weapon), Some(mesh_lazy_mat), data)), (Missing::NotPorted, NOT_LOADED.to_string()));
     assert!(x.vm.defs.is_unloaded(&x.vm.space, lazy_mat));
 
-    // 5. Non-skeletal MeshComponent -> NotPorted; non-MeshComponent -> VmError::Script.
+    // 5. Concrete SkeletalMeshComponent subclass resolves GetMaterial(0) identically.
+    let sub_mesh = x.obj("Engine.ToySubSkeletalMeshComponent");
+    x.set(sub_mesh, "SkeletalMesh", Value::Object(Some(skel)));
+    let data = x.data(&[("WeaponTypeDefinition", Some(weapon_type))]);
+    let Value::Object(Some(sub_inst)) = x.call(Some(weapon), Some(sub_mesh), data).unwrap() else {
+        panic!();
+    };
+    assert_eq!(x.get(sub_inst, "Parent"), Value::Object(Some(skel_mat)));
+
+    // 6. Non-skeletal MeshComponent -> NotPorted; non-MeshComponent -> VmError::Script; undefined mesh class -> NotPorted.
     let static_mesh = x.obj("Engine.StaticMeshComponent");
     let data = x.data(&[("WeaponTypeDefinition", Some(weapon_type))]);
     assert_eq!(
@@ -533,6 +544,19 @@ fn fallback_mesh_material_uses_skeletal_mesh_get_material_0() {
     let data = x.data(&[("WeaponTypeDefinition", Some(weapon_type))]);
     let msg = script_err(x.same(Some(weapon), Some(weapon), data));
     assert!(msg.contains("MeshComponent"), "{msg}");
+    let undef_mesh_cls = x.vm.space.classes.declare("Engine.ToyUndefinedMesh").unwrap();
+    let skel_comp_cls = x.vm.space.classes.by_path("Engine.SkeletalMeshComponent").unwrap();
+    let undef_mesh = x
+        .vm
+        .space
+        .alloc_stand_in(skel_comp_cls, "UndefMesh", Origin::Resource { package: 0, index: 701 })
+        .unwrap();
+    x.vm.space.heap.get_mut(undef_mesh).unwrap().class = undef_mesh_cls;
+    let data = x.data(&[("WeaponTypeDefinition", Some(weapon_type))]);
+    assert_eq!(
+        not_yet(x.same(Some(weapon), Some(undef_mesh), data)),
+        (Missing::NotPorted, class_not_ready("Engine.ToyUndefinedMesh"))
+    );
 }
 
 /// `NATIVE_NAV_POINTS_AND_WEAPON_MATERIAL_GAPS.md` §4.1 step 5:
@@ -785,7 +809,7 @@ fn vector_parameters_applied_for_mic_mitv_and_base() {
     assert_eq!(ow_attr::eval::field(&x.vm.space, &tv_vpvs[1], "OffsetTime").unwrap(), &Value::Float(0.0));
     assert_eq!(ow_attr::eval::field(&x.vm.space, &tv_vpvs[1], "bOffsetFromEnd").unwrap(), &Value::Bool(false));
 
-    // 3. Base MaterialInstance concrete subclass (ToyBaseMI): Parent written, vector params are an exact no-op.
+    // 3. Base MaterialInstance concrete subclass (ToyBaseMI): Parent written unconditionally, vector params are a no-op.
     let wt_base = x.weapon_type(Some("Engine.ToyBaseMI"));
     let mat_part = x.part_with("WillowGame.WeaponPartDefinition", Some(mat), &[("p_BaseIgnored", [1.0, 1.0, 1.0, 1.0])]);
     let data = x.data(&[
@@ -796,6 +820,23 @@ fn vector_parameters_applied_for_mic_mitv_and_base() {
         panic!();
     };
     assert_eq!(x.get(base_inst, "Parent"), Value::Object(Some(mat)));
+
+    // 4. Commit Parent-write rule (§4.2 step 3): when CDO Parent already equals parent (None == None), Constant skips
+    //    the redundant Parent write, whereas Base writes Parent unconditionally (1 extra committed write).
+    let w_const_before = x.vm.space.heap.committed_writes();
+    let data_const_none = x.data(&[("WeaponTypeDefinition", Some(wt_mic))]);
+    let _ = x.call(Some(weapon), None, data_const_none).unwrap();
+    let const_writes = x.vm.space.heap.committed_writes() - w_const_before;
+
+    let w_base_before = x.vm.space.heap.committed_writes();
+    let data_base_none = x.data(&[("WeaponTypeDefinition", Some(wt_base))]);
+    let _ = x.call(Some(weapon), None, data_base_none).unwrap();
+    let base_writes = x.vm.space.heap.committed_writes() - w_base_before;
+    assert_eq!(
+        base_writes,
+        const_writes + 1,
+        "Base always writes Parent even when equal to CDO; Constant skips redundant Parent write"
+    );
 }
 
 /// Name parts carrying an entry and empty part arrays refuse nothing.
@@ -839,6 +880,24 @@ fn lazy_parts_and_materials_are_not_ported() {
         ("MaterialPartDefinition", Some(part)),
     ]);
     assert_eq!(not_yet(x.same(Some(weapon), None, data)), (Missing::NotPorted, NOT_LOADED.to_string()));
+    // Non-resident WeaponTypeDefinition stand-in and undefined-layout stand-in are both NotPorted (NOT_LOADED).
+    let wt_cls = x.vm.space.classes.by_path("WillowGame.WeaponTypeDefinition").unwrap();
+    let lazy_wt = x
+        .vm
+        .space
+        .alloc_stand_in(wt_cls, "LazyWT", Origin::Resource { package: 0, index: 702 })
+        .unwrap();
+    let data = x.data(&[("WeaponTypeDefinition", Some(lazy_wt))]);
+    assert_eq!(not_yet(x.same(Some(weapon), None, data)), (Missing::NotPorted, NOT_LOADED.to_string()));
+    let undef_wt_cls = x.vm.space.classes.declare("WillowGame.ToyUndefinedWT").unwrap();
+    let undef_wt = x
+        .vm
+        .space
+        .alloc_stand_in(wt_cls, "UndefWT", Origin::Resource { package: 0, index: 703 })
+        .unwrap();
+    x.vm.space.heap.get_mut(undef_wt).unwrap().class = undef_wt_cls;
+    let data = x.data(&[("WeaponTypeDefinition", Some(undef_wt))]);
+    assert_eq!(not_yet(x.same(Some(weapon), None, data)), (Missing::NotPorted, NOT_LOADED.to_string()));
     for o in [lazy_part, lazy_mat] {
         assert!(x.vm.defs.is_unloaded(&x.vm.space, o), "still unloaded");
     }
@@ -860,7 +919,7 @@ fn a_mistyped_vector_parameter_array_is_a_script_error() {
 }
 
 /// `NATIVE_NAV_POINTS_AND_WEAPON_MATERIAL_GAPS.md` §4.1 step 5: `Weapon == None` returns `None` write-free
-/// (`StaticAllocateObject` logs `"NotPackaged"` and returns null).
+/// (object allocation refuses a null outer for any non-`Package` class).
 #[test]
 fn no_weapon_returns_none_write_free() {
     let mut x = fx();
@@ -877,8 +936,8 @@ fn reference_binds_nothing() {
 }
 
 /// Direct and inherited skipped properties (`DefStore::is_skipped_or_inherited`) refuse write-free with
-/// `NotYet { NotRead }`, and `fallback_mesh_material` checks ancestry before residency and skips reading
-/// `SkeletalMesh` when `Materials[0]` is present.
+/// `NotYet { LayerAbsent("ow-defs") }`, and `fallback_mesh_material` checks ancestry before residency and skips
+/// reading `SkeletalMesh` when `Materials[0]` is present.
 #[test]
 fn skipped_props_and_fallback_mesh_ancestry_order_refuse_write_free() {
     use ow_defs::identity::IdentityPolicy;
@@ -954,6 +1013,7 @@ fn skipped_props_and_fallback_mesh_ancestry_order_refuse_write_free() {
         "Engine.MeshComponent",
         "Engine.SkeletalMesh",
         "Engine.SkeletalMeshComponent",
+        "Engine.ToySubSkeletalMeshComponent",
         "Engine.StaticMeshComponent",
         "WillowGame.WeaponTypeDefinition",
         "WillowGame.WeaponPartDefinition",
@@ -1016,7 +1076,7 @@ fn skipped_props_and_fallback_mesh_ancestry_order_refuse_write_free() {
     };
     let call_fn = vm.find_method(w_cls, "BuildWeaponMaterial", None).unwrap().unwrap();
 
-    // 1. Direct + inherited skipped MaterialClass refuse write-free with NotYet { NotRead }.
+    // 1. Direct + inherited skipped MaterialClass refuse write-free with NotYet { LayerAbsent("ow-defs") }.
     for (label, wt) in [("direct", wt_direct), ("inherited", wt_inherited)] {
         let m0 = marks(&vm);
         let data = make_data(&vm, &[("WeaponTypeDefinition", Some(wt))]);
@@ -1024,13 +1084,13 @@ fn skipped_props_and_fallback_mesh_ancestry_order_refuse_write_free() {
             .call(call_fn, Some(weapon), vec![Value::Object(Some(weapon)), Value::Object(None), data])
             .unwrap_err();
         assert!(
-            matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead && !ow_core::notyet::is_partial_writes(&n.what)),
+            matches!(err, VmError::NotYet(ref n) if matches!(n.missing, Missing::LayerAbsent("ow-defs")) && !ow_core::notyet::is_partial_writes(&n.what)),
             "{label} skipped MaterialClass: {err:?}"
         );
         assert_eq!(marks(&vm), m0);
     }
 
-    // 2. Direct + inherited skipped MaterialVectorParameterValues refuse write-free with NotYet { NotRead }.
+    // 2. Direct + inherited skipped MaterialVectorParameterValues refuse write-free with NotYet { LayerAbsent("ow-defs") }.
     for (label, part) in [("direct", part_direct), ("inherited", part_inherited)] {
         let m0 = marks(&vm);
         let data = make_data(&vm, &[("WeaponTypeDefinition", Some(good_wt)), ("BodyPartDefinition", Some(part))]);
@@ -1038,7 +1098,7 @@ fn skipped_props_and_fallback_mesh_ancestry_order_refuse_write_free() {
             .call(call_fn, Some(weapon), vec![Value::Object(Some(weapon)), Value::Object(None), data])
             .unwrap_err();
         assert!(
-            matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead && !ow_core::notyet::is_partial_writes(&n.what)),
+            matches!(err, VmError::NotYet(ref n) if matches!(n.missing, Missing::LayerAbsent("ow-defs")) && !ow_core::notyet::is_partial_writes(&n.what)),
             "{label} skipped MaterialVectorParameterValues: {err:?}"
         );
         assert_eq!(marks(&vm), m0);
@@ -1062,7 +1122,7 @@ fn skipped_props_and_fallback_mesh_ancestry_order_refuse_write_free() {
     assert_eq!(marks(&vm), m0);
 
     // 4. SkeletalMeshComponent with Materials[0] set succeeds without touching skipped SkeletalMesh;
-    //    clearing Materials[0] hits the skipped SkeletalMesh guard (NotRead).
+    //    clearing Materials[0] hits the skipped SkeletalMesh guard (LayerAbsent("ow-defs")).
     let skel_cls = vm.find_class("Engine.SkeletalMeshComponent").unwrap();
     let p_mats = vm.space.prop(skel_cls, "Materials").unwrap();
     vm.space
@@ -1086,7 +1146,7 @@ fn skipped_props_and_fallback_mesh_ancestry_order_refuse_write_free() {
         .call(call_fn, Some(weapon), vec![Value::Object(Some(weapon)), Value::Object(Some(skel_skip)), data])
         .unwrap_err();
     assert!(
-        matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead && !ow_core::notyet::is_partial_writes(&n.what)),
+        matches!(err, VmError::NotYet(ref n) if matches!(n.missing, Missing::LayerAbsent("ow-defs")) && !ow_core::notyet::is_partial_writes(&n.what)),
         "empty Materials[0] must refuse skipped SkeletalMesh: {err:?}"
     );
     assert_eq!(marks(&vm), m0);
