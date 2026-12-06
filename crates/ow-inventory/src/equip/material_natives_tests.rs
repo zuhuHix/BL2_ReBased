@@ -706,4 +706,135 @@ fn material_instance_time_varying_constant_curve_fallback_and_cycle_guard() {
     x.set(c1, "Parent", Value::Object(Some(c2)));
     x.set(c2, "Parent", Value::Object(Some(c1)));
     assert_eq!(x.scalar(c1, "p_Missing", 1.25).unwrap(), (Value::Bool(false), Value::Float(1.25)));
+
+    // Non-finite constant `ParameterValue` (when Points is empty) is rejected with `VmError::Script`.
+    let m_nan = x.obj("Engine.MaterialInstanceTimeVarying");
+    let nan_entry = tv_entry(&mut x, "p_NaN", f32::NAN, vec![], -1.0, false, false, 0.0, false);
+    x.set(m_nan, "ScalarParameterValues", Value::array(vec![nan_entry]));
+    assert!(matches!(x.scalar(m_nan, "p_NaN", 0.0), Err(VmError::Script { .. })));
+}
+
+/// Skip-guard hardening (#981): direct, cooked-archetype-inherited, and runtime-archetype-inherited decode skips
+/// refuse write-free with `Missing::NotRead` in `GetScalarParameterValue` (`ScalarParameterValues`) and
+/// `equip::external_slots` (`AttributeSlotMaxActivated`).
+#[test]
+fn decode_skipped_material_and_equip_properties_refuse_write_free() {
+    use ow_core::ObjectPath;
+    use ow_defs::identity::IdentityPolicy;
+    use ow_object::layout::{PropKind, PropertyDecl};
+    use ow_package::testkit::script::ScriptToy;
+    use ow_package::testkit::{Export, ints};
+    use ow_vm::api::FunctionDecl;
+
+    let mut t = ScriptToy::with_imports(&[
+        "Class",
+        "ScriptStruct",
+        "BoolProperty",
+        "IntProperty",
+        "FloatProperty",
+        "NameProperty",
+        "ObjectProperty",
+        "ArrayProperty",
+        "StructProperty",
+    ]);
+    let object = t.class("Object", 0);
+    let mi = t.class("MaterialInterface", object);
+    let min = t.class("MaterialInstance", mi);
+    t.prop("Object", min, "Parent", 0, mi);
+    t.prop("Bool", min, "ReentrantFlag", 0, 0);
+    let mic = t.class("MaterialInstanceConstant", min);
+    let spv_s = ow_package::testkit::reflect::toy_struct(&mut t, mic, "ScalarParameterValue", None);
+    t.prop("Name", spv_s, "ParameterName", 0, 0);
+    t.prop("Float", spv_s, "ParameterValue", 0, 0);
+    let spv_elem = t.prop("Struct", 0, "SpvElem", 0, spv_s);
+    t.prop("Array", mic, "ScalarParameterValues", 0, spv_elem);
+
+    let item_def = t.class("WillowItemDefinition", object);
+    t.prop("Int", item_def, "AttributeSlotMaxActivated", 0, 0);
+    let item_c = t.class("WillowItem", object);
+    let slot_elem = t.prop("Int", 0, "SlotElem", 0, 0);
+    t.prop("Array", item_c, "AttributeSlots", 0, slot_elem);
+
+    let mut bad_mic = ints(&[0]);
+    bad_mic.extend_from_slice(&t.p.str_tag("ScalarParameterValues", "bad-type"));
+    bad_mic.extend_from_slice(&t.none);
+    let skipped_mic = t.p.add_export(mic, "SkippedMIC", bad_mic);
+    let mut inh_mic_pl = ints(&[0]);
+    inh_mic_pl.extend_from_slice(&t.none);
+    let mut inh_mic = Export::new(mic, "InheritedSkippedMIC", inh_mic_pl);
+    inh_mic.archetype = skipped_mic;
+    t.p.add_export_with(inh_mic);
+
+    let mut bad_def = ints(&[0]);
+    bad_def.extend_from_slice(&t.p.str_tag("AttributeSlotMaxActivated", "bad-type"));
+    bad_def.extend_from_slice(&t.none);
+    let skipped_def = t.p.add_export(item_def, "SkippedItemDef", bad_def);
+    let mut inh_def_pl = ints(&[0]);
+    inh_def_pl.extend_from_slice(&t.none);
+    let mut inh_def = Export::new(item_def, "InheritedSkippedItemDef", inh_def_pl);
+    inh_def.archetype = skipped_def;
+    t.p.add_export_with(inh_def);
+
+    let bytes = t.build();
+    let dir = std::env::temp_dir().join(format!("ow-inv-mat-skip-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let defs = DefStore::from_synthetic(&dir, &[("Engine.upk", &bytes)], IdentityPolicy::FirstInScanOrder, ParityMode::Off).unwrap();
+    let mut vm = Vm::new(ObjectSpace::new(), defs, Rc::new(AttributeSystem::new_empty()), ParityMode::Off);
+    register(&mut vm).unwrap();
+    let mi_cls = vm.find_class("Engine.MaterialInterface").unwrap();
+    let mic_cls = vm.find_class("Engine.MaterialInstanceConstant").unwrap();
+    let item_cls = vm.find_class("Engine.WillowItem").unwrap();
+    let _ = vm.find_class("Engine.WillowItemDefinition").unwrap();
+
+    let p_name = vm.space.names.intern("ParameterName");
+    let out_name = vm.space.names.intern("OutValue");
+    let ret_name = vm.space.names.intern("ReturnValue");
+    let f_get = vm
+        .declare_function(
+            FunctionDecl::native(
+                ObjectPath::parse("Engine.MaterialInterface.GetScalarParameterValue").unwrap(),
+                GET_SCALAR_PARAMETER_VALUE,
+            )
+            .with_owner(mi_cls)
+            .with_params(vec![
+                PropertyDecl::new(p_name, PropKind::Name).with_flags(PropertyDecl::PARAM),
+                PropertyDecl::new(out_name, PropKind::Float).with_flags(PropertyDecl::PARAM | PropertyDecl::OUT),
+            ])
+            .with_result(PropertyDecl::new(ret_name, PropKind::Bool)),
+        )
+        .unwrap();
+
+    let m_d = vm.defs.find(&mut vm.space, &ObjectPath::parse("Engine.SkippedMIC").unwrap()).unwrap().unwrap();
+    let m_i = vm.defs.find(&mut vm.space, &ObjectPath::parse("Engine.InheritedSkippedMIC").unwrap()).unwrap().unwrap();
+    vm.space.classes.mark_native(mic_cls).unwrap();
+    let m_rt = vm.instantiate(mic_cls, "RuntimeMIC").unwrap();
+    vm.space.heap.get_mut(m_rt).unwrap().archetype = Some(m_d);
+    let q = Value::Name(vm.space.names.intern("Glow"));
+    for m in [m_d, m_i, m_rt] {
+        let before = vm.space.heap.committed_writes();
+        match vm.call(f_get, Some(m), vec![q.clone(), Value::Float(0.0)]).unwrap_err() {
+            VmError::NotYet(ny) => {
+                assert_eq!(ny.missing, Missing::NotRead);
+                assert!(ny.what.contains("ScalarParameterValues"), "{ny:?}");
+            }
+            other => panic!("expected NotRead on skipped ScalarParameterValues, got {other:?}"),
+        }
+        assert_eq!(vm.space.heap.committed_writes(), before);
+    }
+
+    let item = vm.instantiate(item_cls, "Item").unwrap();
+    let d_d = vm.defs.find(&mut vm.space, &ObjectPath::parse("Engine.SkippedItemDef").unwrap()).unwrap().unwrap();
+    let d_i = vm.defs.find(&mut vm.space, &ObjectPath::parse("Engine.InheritedSkippedItemDef").unwrap()).unwrap().unwrap();
+    for d in [d_d, d_i] {
+        let before = vm.space.heap.committed_writes();
+        match crate::equip::external_slots(&vm, item, Some(d)).unwrap_err() {
+            VmError::NotYet(ny) => {
+                assert_eq!(ny.missing, Missing::NotRead);
+                assert!(ny.what.contains("AttributeSlotMaxActivated"), "{ny:?}");
+            }
+            other => panic!("expected NotRead on skipped AttributeSlotMaxActivated, got {other:?}"),
+        }
+        assert_eq!(vm.space.heap.committed_writes(), before);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }

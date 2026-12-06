@@ -11,7 +11,7 @@
 //! 1. **The receiver:** a `WillowPlayerController` (including subclasses — `WillowPendingLevelPlayerController` is the
 //!    only cooked subclass, pure UnrealScript with no native override of the playthrough getter), else `VmError::Script`.
 //!    The playthrough index is the bridge's current playthrough (the caller passes it). A negative index is
-//!    `VmError::Script` ([`NEGATIVE`]; native uses a signed `<` check and trips `TArray`'s fatal bounds assertion).
+//!    `VmError::Script` ([`NEGATIVE`]; native uses a signed `<` check and trips a fatal dynamic-array bounds check).
 //! 2. **The mission:** an object reference to a `MissionDefinition`; None or another class is `VmError::Script`; an
 //!    unloaded handle is `NotYet { LayerAbsent }` (the store's load).
 //! 3. **The globals definition** (the caller passes the bridge's answer to `GetGlobalsDefinition`): None answers false
@@ -46,7 +46,7 @@ pub const RECORD_GAPS: &str = "docs/verification/NATIVE_MISSION_AND_EQUIP_GAPS.m
 pub const UNIT: &str = "WillowPlayerController.RefreshBalanceDataFromMissionCompletion";
 pub const CONTROLLER_CLASS: &str = "WillowGame.WillowPlayerController";
 pub const MISSION_CLASS: &str = "WillowGame.MissionDefinition";
-/// Negative playthrough index error text (now `VmError::Script`: trips fatal `TArray` bounds check in native).
+/// Negative playthrough index error text (now `VmError::Script`: trips fatal dynamic-array bounds check in native).
 pub const NEGATIVE: &str = "RefreshBalanceDataFromMissionCompletion: a negative playthrough index";
 /// The layer of every unloaded-handle refusal: the native loads nothing.
 pub const BALANCE_LAYER: &str = "the definition store's load of a region balance definition (the native loads nothing)";
@@ -77,6 +77,20 @@ fn object_of(v: &Value, what: &str) -> Result<Option<ObjRef>, VmError> {
     }
 }
 
+fn check_not_skipped(vm: &Vm, o: ObjRef, prop: ow_object::ids::PropId, name: &str) -> Result<(), VmError> {
+    let mut cur = Some(o);
+    for _ in 0..64 {
+        let Some(h) = cur else {
+            break;
+        };
+        if vm.defs.is_skipped_or_inherited(&vm.space, h, prop) {
+            return Err(NotYet::not_read(format!("{UNIT}: {name} was skipped during decode"), RECORD_GAPS).into());
+        }
+        cur = vm.space.heap.get(h).ok().and_then(|obj| obj.archetype);
+    }
+    Ok(())
+}
+
 fn prop(vm: &Vm, o: ObjRef, name: &str) -> Result<Value, VmError> {
     let class = vm.space.heap.get(o)?.class;
     let p = vm.space.prop(class, name).ok_or_else(|| script(format!("{} has no {name}", class_path(vm, class))))?;
@@ -84,6 +98,7 @@ fn prop(vm: &Vm, o: ObjRef, name: &str) -> Result<Value, VmError> {
     if decl.array_dim != 1 {
         return Err(script(format!("{name} has array_dim {}, expected scalar (1)", decl.array_dim)));
     }
+    check_not_skipped(vm, o, p, name)?;
     Ok(vm.space.read(o, PropAddr::scalar(p))?.clone())
 }
 

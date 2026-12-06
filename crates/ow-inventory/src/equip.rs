@@ -48,6 +48,7 @@ use std::rc::Rc;
 
 use ow_attr::api::{AppliedEffect, Applied, EffectData, EvalCx, NumForms, RemoveModifierOutcome};
 use ow_attr::stack::{CombineForm, Combined, ModifierType, NumKind};
+use ow_core::NotYet;
 use ow_items::ItemError;
 use ow_object::ids::{ObjRef, PropAddr, StructId};
 use ow_object::layout::PropKind;
@@ -116,6 +117,28 @@ pub(crate) fn bad(what: &str, message: impl Into<String>) -> VmError {
     }
 }
 
+/// Refuses write-free with `NotRead` if `prop` was skipped during package decode on `object` or any archetype/CDO ancestor.
+pub(crate) fn check_not_skipped(
+    vm: &Vm,
+    object: ObjRef,
+    prop: ow_object::ids::PropId,
+    name: &str,
+    what: &str,
+    record: &'static str,
+) -> Result<(), VmError> {
+    let mut cur = Some(object);
+    for _ in 0..64 {
+        let Some(h) = cur else {
+            break;
+        };
+        if vm.defs.is_skipped_or_inherited(&vm.space, h, prop) {
+            return Err(NotYet::not_read(format!("{what}: {name} was skipped during decode"), record).into());
+        }
+        cur = vm.space.heap.get(h).ok().and_then(|obj| obj.archetype);
+    }
+    Ok(())
+}
+
 /// The scalar (`array_dim == 1`) property `name` of `object`, `None` when its class declares none.
 pub(crate) fn read(vm: &Vm, object: ObjRef, name: &str) -> Result<Option<Value>, VmError> {
     let class = vm.space.heap.get(object)?.class;
@@ -127,6 +150,7 @@ pub(crate) fn read(vm: &Vm, object: ObjRef, name: &str) -> Result<Option<Value>,
                     format!("{} declares {name} with array_dim != 1", ow_attr::eval::class_path(&vm.space, object)),
                 ));
             }
+            check_not_skipped(vm, object, p, name, name, RECORD_GAPS)?;
             Ok(Some(vm.space.read(object, PropAddr::scalar(p))?.clone()))
         }
         None => Ok(None),
@@ -705,10 +729,13 @@ const NONE_TYPE_BASE_AFTER_MOMENTUM_SCALE: [(&str, bool); 13] = [
 /// `calculate_weapon_base_values_none_type` can preflight all 22 attributes and `InstantHitMomentum * 100.0` with zero
 /// heap writes on any error.
 fn preflight_stack_mods(
-    space: &ow_object::heap::ObjectSpace,
+    vm: &Vm,
     owner: ObjRef,
     stack: ow_object::ids::PropId,
+    attr_name: &str,
 ) -> Result<Vec<ow_attr::stack::Modifier>, VmError> {
+    let space = &vm.space;
+    check_not_skipped(vm, owner, stack, attr_name, CALCULATE_WEAPON_BASE_VALUES, RECORD_GAPS)?;
     let items = match space.read(owner, PropAddr::scalar(stack))? {
         Value::Array(items) => items,
         other => {
@@ -723,6 +750,13 @@ fn preflight_stack_mods(
         match item {
             Value::Object(None) => {}
             Value::Object(Some(m)) => {
+                if vm.defs.is_unloaded(space, *m) || vm.defs.is_failed(space, *m) {
+                    return Err(NotYet::not_ported(
+                        format!("{CALCULATE_WEAPON_BASE_VALUES}: unloaded attribute modifier {m:?}"),
+                        RECORD_GAPS,
+                    )
+                    .into());
+                }
                 let m_class = space.heap.get(*m)?.class;
                 let missing = || {
                     bad(
@@ -732,6 +766,16 @@ fn preflight_stack_mods(
                 };
                 let type_prop = space.prop(m_class, "Type").ok_or_else(missing)?;
                 let value_prop = space.prop(m_class, "Value").ok_or_else(missing)?;
+                if !space.classes.decl(type_prop).is_some_and(|d| d.array_dim == 1)
+                    || !space.classes.decl(value_prop).is_some_and(|d| d.array_dim == 1)
+                {
+                    return Err(bad(
+                        CALCULATE_WEAPON_BASE_VALUES,
+                        format!("attribute modifier {m:?} Type/Value has array_dim != 1"),
+                    ));
+                }
+                check_not_skipped(vm, *m, type_prop, "Type", CALCULATE_WEAPON_BASE_VALUES, RECORD_GAPS)?;
+                check_not_skipped(vm, *m, value_prop, "Value", CALCULATE_WEAPON_BASE_VALUES, RECORD_GAPS)?;
                 let raw = match space.read(*m, PropAddr::scalar(type_prop))? {
                     Value::Byte(b) => i64::from(*b),
                     Value::Int(i) => i64::from(*i),
@@ -847,7 +891,7 @@ fn calculate_weapon_base_values_none_type(vm: &mut Vm, weapon: ObjRef) -> Result
         // Verify slots exist, modifier stack is valid, and both base and recomputed value writes fit before mutating.
         let _ = vm.space.read(weapon, PropAddr::scalar(companions.value))?;
         let _ = vm.space.read(weapon, PropAddr::scalar(companions.base))?;
-        let mods = preflight_stack_mods(&vm.space, weapon, companions.stack)?;
+        let mods = preflight_stack_mods(vm, weapon, companions.stack, name)?;
         let recomputed = match ow_attr::stack::combine(0.0, &mods, form, kind) {
             Combined::Float(x) => Value::Float(x),
             Combined::Int(i) => Value::Int(i),

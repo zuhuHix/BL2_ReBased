@@ -309,7 +309,7 @@ fn the_second_pass_moves_a_missions_own_dependencies_before_it() {
 }
 
 /// Two definitions with the same object name and number (here in two loaded packages) are `NotYet { NotPorted }`,
-/// "the visit order of equal mission names" (section 1.3: cross-package `GUObjectArray` order unmodelled), before any
+/// "the visit order of equal mission names" (section 1.3: cross-package global object-array order unmodelled), before any
 /// write.
 #[test]
 fn equal_mission_names_are_not_ported() {

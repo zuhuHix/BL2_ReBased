@@ -13,7 +13,7 @@
 //! host lifecycle invariant: native `BuildMissionList` does not clear `MissionList` and would insert duplicate records).
 //!
 //! **Which definitions** (hub ruling 2; section 1.2, UNVERIFIED): native `BuildMissionList` iterates resident
-//! `MissionDefinition` objects via `TObjectIterator` with zero lazy package loads. The port collects every export
+//! `MissionDefinition` objects in memory with zero lazy package loads. The port collects every export
 //! whose class is exactly `WillowGame.MissionDefinition`, `Default__` objects left out, in every package the store has
 //! loaded when the build starts, each loaded there as its own definition (`DefStore::find`). That load is part of
 //! set-up, before any script runs, and counts as a write: the equal-key check comes before it, and every `NotYet`
@@ -22,10 +22,10 @@
 //! ([`NEEDS_LOAD`], host preload boundary), marked so, before any field write. A loaded `Dependencies` or
 //! `NextMissionInChain` target that is not a `MissionDefinition` is bad data.
 //!
-//! **The order** (hub ruling 3; section 1.3, UNVERIFIED): native binary search compares `FName`
-//! `(ComparisonIndex, Number)` and steps left on `<= 0`, inserting equal keys in reverse `GUObjectArray` visit order.
-//! Because cross-package `GUObjectArray` slot order is unmodelled in the host, two definitions with the same name and
-//! number refuse with `NotYet { NotPorted }` ([`TIE`]).
+//! **The order** (hub ruling 3; section 1.3, UNVERIFIED): native binary search compares object name
+//! `(ComparisonIndex, Number)` and steps left on `<= 0`, inserting equal keys in reverse global object-array visit
+//! order. Because cross-package global object-array slot order is unmodelled in the host, two definitions with the same
+//! name and number refuse with `NotYet { NotPorted }` ([`TIE`]).
 //!
 //! **The build** (section 2), for each definition in list order: `bGameStageLocked` cleared, `MissionNumber` -1,
 //! `GameStage` 0 (on the shared definition objects), then one record (every field zero or None, `Status` 0) with its
@@ -94,8 +94,23 @@ fn scalar_prop(vm: &Vm, o: ObjRef, name: &str) -> Result<ow_object::ids::PropId,
     Ok(p)
 }
 
+fn check_not_skipped(vm: &Vm, o: ObjRef, prop: ow_object::ids::PropId, name: &str) -> Result<(), VmError> {
+    let mut cur = Some(o);
+    for _ in 0..64 {
+        let Some(h) = cur else {
+            break;
+        };
+        if vm.defs.is_skipped_or_inherited(&vm.space, h, prop) {
+            return Err(NotYet::not_read(format!("{UNIT}: {name} was skipped during decode"), RECORD_GAPS).into());
+        }
+        cur = vm.space.heap.get(h).ok().and_then(|obj| obj.archetype);
+    }
+    Ok(())
+}
+
 fn field(vm: &Vm, o: ObjRef, name: &str) -> Result<Value, VmError> {
     let p = scalar_prop(vm, o, name)?;
+    check_not_skipped(vm, o, p, name)?;
     Ok(vm.space.read(o, PropAddr::scalar(p))?.clone())
 }
 

@@ -164,6 +164,7 @@ pub(super) fn plan_set_material(vm: &Vm, component: ObjRef, index: i32, material
         }
         None => return Err(bad(SET_WHAT, "Materials has no declaration")),
     }
+    super::check_not_skipped(vm, component, mat_prop, "Materials", SET_WHAT, RECORD_GAPS)?;
     // 2. A negative index.
     let Ok(index) = usize::try_from(index) else {
         return Ok(MaterialPlan::Nothing);
@@ -235,6 +236,7 @@ fn field_of(vm: &Vm, o: ObjRef, name: &str) -> Result<(PropKind, Value), VmError
     if decl.array_dim != 1 {
         return Err(bad(GET_WHAT, format!("{name} has array_dim {}, expected scalar (1)", decl.array_dim)));
     }
+    super::check_not_skipped(vm, o, p, name, GET_WHAT, RECORD_GAPS)?;
     Ok((decl.kind.clone(), Slots::of(o).required(vm, name, GET_WHAT)?))
 }
 
@@ -477,7 +479,11 @@ fn scalar_of(vm: &Vm, o: ObjRef, name: &Value, asking: &mut Vec<ObjRef>) -> Resu
                 return Err(bad(GET_WHAT, "ParameterValueCurve.Points holds no array"));
             };
             if points.is_empty() {
-                return Ok(Some(struct_float(vm, &entry, "ScalarParameterValues", "ParameterValue")?));
+                let constant = finite_f32(
+                    struct_float(vm, &entry, "ScalarParameterValues", "ParameterValue")?,
+                    "ScalarParameterValues.ParameterValue",
+                )?;
+                return Ok(Some(constant));
             }
             let start_time = finite_f32(
                 struct_float(vm, &entry, "ScalarParameterValues", "StartTime")?,
