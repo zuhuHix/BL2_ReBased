@@ -12,14 +12,56 @@ use ow_object::ids::ObjRef;
 use ow_object::value::Value;
 
 use super::RECORD;
-use super::manufacturer::{check_skipped_off, definition_data_object, evaluate_fallback_off, select};
+use super::manufacturer::{
+    check_skipped_off, definition_data_object, evaluate_fallback_off, preflight_fallback_off,
+    preflight_select_on, select,
+};
 use crate::api::{AttrError, EvalCx, ValueResolver};
-use crate::eval::{byte, field, required};
+use crate::eval::{byte, field, read_only_load_free, required, resident_field_strict};
 use crate::registry::AttributeSystem;
 
 pub(crate) struct WeaponType;
 
 impl ValueResolver for WeaponType {
+    fn preflight_read_on(
+        &self,
+        sys: &AttributeSystem,
+        resolver: ObjRef,
+        context: ObjRef,
+        cx: &mut EvalCx<'_>,
+    ) -> Result<(), AttrError> {
+        let entries = resident_field_strict(cx, resolver, "WeaponTypes")?;
+        let pre_probed_fallback = preflight_fallback_off(sys, resolver, context, cx)?;
+        let definition = read_only_load_free("preflight_init_resident_on", || {
+            definition_data_object(
+                cx,
+                "WeaponTypeAttributeValueResolver",
+                &["WillowGame.WillowWeapon"],
+                context,
+                "WeaponTypeDefinition",
+            )
+        })?;
+        let weapon_type = match definition {
+            Some(d) => {
+                let raw = read_only_load_free("preflight_init_resident_on", || {
+                    required(cx, d, "WeaponType")
+                })?;
+                check_skipped_off(cx, d, "WeaponType", "WeaponTypeAttributeValueResolver", RECORD)?;
+                Some(byte("WeaponType", &raw)?)
+            }
+            None => {
+                if pre_probed_fallback {
+                    return Ok(());
+                }
+                None
+            }
+        };
+        let matches = |space: &ObjectSpace, entry: &Value| -> Result<bool, AttrError> {
+            Ok(Some(byte("WeaponType", field(space, entry, "WeaponType")?)?) == weapon_type)
+        };
+        preflight_select_on(sys, resolver, context, &entries, pre_probed_fallback, matches, cx)
+    }
+
     fn value(
         &self,
         sys: &AttributeSystem,
