@@ -175,59 +175,143 @@ fn the_currency_is_added_within_its_caps_and_never_below_zero() {
 
 #[test]
 fn can_target_and_the_revive_percentage() {
-    let (mut run, _dir) = fresh(ParityMode::Off);
-    let vm = &mut run.world().vm;
-    let pawn = make(vm, "WillowGame.WillowAIPawn");
-    native(
-        vm,
-        "Engine.Actor.SetCanTarget",
-        Some(pawn),
-        vec![Value::Bool(true)],
-    );
-    assert_eq!(
-        native(vm, "Engine.Actor.CanTarget", Some(pawn), Vec::new()),
-        Value::Bool(true)
-    );
-    let player = make(vm, "WillowGame.WillowPlayerPawn");
-    native(
-        vm,
-        "WillowGame.WillowPawn.SetRevivePct",
-        Some(player),
-        vec![Value::Float(0.5)],
-    );
-    assert_eq!(
+    // Reference keeps down.rs's lenient stand-ins unchanged.
+    {
+        let (mut run, _dir) = fresh(ParityMode::Reference);
+        let vm = &mut run.world().vm;
+        let pawn = make(vm, "WillowGame.WillowAIPawn");
         native(
             vm,
-            "WillowGame.WillowPawn.GetRevivePct",
-            Some(player),
-            Vec::new()
-        ),
-        Value::Float(0.0),
-        "no info: dropped"
-    );
-    let info = make(vm, "WillowGame.WillowPlayerReplicationInfo");
-    set(
-        vm,
-        player,
-        "PlayerReplicationInfo",
-        Value::Object(Some(info)),
-    )
-    .unwrap();
-    native(
-        vm,
-        "WillowGame.WillowPawn.SetRevivePct",
-        Some(player),
-        vec![Value::Float(0.5)],
-    );
-    assert_eq!(
+            "Engine.Actor.SetCanTarget",
+            Some(pawn),
+            vec![Value::Bool(true)],
+        );
+        assert_eq!(
+            native(vm, "Engine.Actor.CanTarget", Some(pawn), Vec::new()),
+            Value::Bool(true)
+        );
+        let player = make(vm, "WillowGame.WillowPlayerPawn");
         native(
             vm,
-            "WillowGame.WillowPawn.GetRevivePct",
+            "WillowGame.WillowPawn.SetRevivePct",
             Some(player),
-            Vec::new()
-        ),
-        Value::Float(0.5)
-    );
+            vec![Value::Float(0.5)],
+        );
+        assert_eq!(
+            native(
+                vm,
+                "WillowGame.WillowPawn.GetRevivePct",
+                Some(player),
+                Vec::new()
+            ),
+            Value::Float(0.0),
+            "no info: dropped"
+        );
+        let info = make(vm, "WillowGame.WillowPlayerReplicationInfo");
+        set(
+            vm,
+            player,
+            "PlayerReplicationInfo",
+            Value::Object(Some(info)),
+        )
+        .unwrap();
+        native(
+            vm,
+            "WillowGame.WillowPawn.SetRevivePct",
+            Some(player),
+            vec![Value::Float(0.5)],
+        );
+        assert_eq!(
+            native(
+                vm,
+                "WillowGame.WillowPawn.GetRevivePct",
+                Some(player),
+                Vec::new()
+            ),
+            Value::Float(0.5)
+        );
+    }
+
+    // Off binds crate::second_wind's strict rules via go_down::register: SetCanTarget writes bCanTarget cleanly,
+    // SetRevivePct(-1.0) on Second Wind exit commits without headless opt-in, and non-authority upward write commits.
+    {
+        let (mut run, _dir) = fresh(ParityMode::Off);
+        let vm = &mut run.world().vm;
+        let pawn = make(vm, "WillowGame.WillowAIPawn");
+        native(
+            vm,
+            "Engine.Actor.SetCanTarget",
+            Some(pawn),
+            vec![Value::Bool(true)],
+        );
+        assert_eq!(
+            native(vm, "Engine.Actor.CanTarget", Some(pawn), Vec::new()),
+            Value::Bool(true)
+        );
+        // Strict Off SetCanTarget rejects a non-bool argument (unlike Reference's lenient arg_truth).
+        let f_ct = vm.find_function("Engine.Actor.SetCanTarget").unwrap();
+        assert!(matches!(
+            vm.call(f_ct, Some(pawn), vec![Value::Int(1)]),
+            Err(ow_vm::error::VmError::Script { .. })
+        ));
+
+        let player = make(vm, "WillowGame.WillowPlayerPawn");
+        native(
+            vm,
+            "WillowGame.WillowPawn.SetRevivePct",
+            Some(player),
+            vec![Value::Float(0.5)],
+        );
+        assert_eq!(
+            native(
+                vm,
+                "WillowGame.WillowPawn.GetRevivePct",
+                Some(player),
+                Vec::new()
+            ),
+            Value::Float(0.0),
+            "no info: dropped"
+        );
+        let info = make(vm, "WillowGame.WillowPlayerReplicationInfo");
+        set(
+            vm,
+            player,
+            "PlayerReplicationInfo",
+            Value::Object(Some(info)),
+        )
+        .unwrap();
+        native(
+            vm,
+            "WillowGame.WillowPawn.SetRevivePct",
+            Some(player),
+            vec![Value::Float(-1.0)],
+        );
+        assert_eq!(
+            native(
+                vm,
+                "WillowGame.WillowPawn.GetRevivePct",
+                Some(player),
+                Vec::new()
+            ),
+            Value::Float(-1.0)
+        );
+        // Non-authority (default Role = 0) upward write commits; authority upward write requires headless opt-in.
+        native(
+            vm,
+            "WillowGame.WillowPawn.SetRevivePct",
+            Some(player),
+            vec![Value::Float(0.5)],
+        );
+        assert_eq!(
+            native(
+                vm,
+                "WillowGame.WillowPawn.GetRevivePct",
+                Some(player),
+                Vec::new()
+            ),
+            Value::Float(0.5)
+        );
+    }
 }
 
 #[test]
