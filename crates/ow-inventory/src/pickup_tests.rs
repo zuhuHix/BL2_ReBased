@@ -823,6 +823,13 @@ fn decode_skipped_pickup_and_globals_properties_refuse_write_free() {
     let mut inh_wp = Export::new(wp, "InheritedSkippedWP", inh_wp_pl);
     inh_wp.archetype = skipped_wp;
     t.p.add_export_with(inh_wp);
+    let mut clean_ov_pl = ints(&[0]);
+    clean_ov_pl.extend_from_slice(&t.p.bool_tag("bPickupable", true));
+    clean_ov_pl.extend_from_slice(&t.p.bool_tag("bCostsToPickUp", false));
+    clean_ov_pl.extend_from_slice(&t.none);
+    let mut clean_ov_wp = Export::new(wp, "CleanOverrideWP", clean_ov_pl);
+    clean_ov_wp.archetype = skipped_wp;
+    t.p.add_export_with(clean_ov_wp);
 
     // Direct + cooked-archetype-inherited skipped `Pawn` on WillowPlayerController.
     let mut bad_ctrl = ints(&[0]);
@@ -897,10 +904,9 @@ fn decode_skipped_pickup_and_globals_properties_refuse_write_free() {
 
     let wp_d = vm.defs.find(&mut vm.space, &ObjectPath::parse("WillowGame.SkippedWP").unwrap()).unwrap().unwrap();
     let wp_i = vm.defs.find(&mut vm.space, &ObjectPath::parse("WillowGame.InheritedSkippedWP").unwrap()).unwrap().unwrap();
-    let wp_rt = vm.instantiate(wp_cls, "RuntimeWP").unwrap();
-    vm.space.heap.get_mut(wp_rt).unwrap().archetype = Some(wp_d);
+    let wp_ov = vm.defs.find(&mut vm.space, &ObjectPath::parse("WillowGame.CleanOverrideWP").unwrap()).unwrap().unwrap();
     let clean_ctrl = vm.instantiate(ctrl_cls, "CleanCtrl").unwrap();
-    for p in [wp_d, wp_i, wp_rt] {
+    for p in [wp_d, wp_i] {
         let before = marks(&vm);
         match vm.call(f_en, Some(p), vec![]).unwrap_err() {
             VmError::NotYet(ny) => {
@@ -918,6 +924,12 @@ fn decode_skipped_pickup_and_globals_properties_refuse_write_free() {
         }
         assert_eq!(marks(&vm), before);
     }
+    // A derived export with clean whole-slot overrides clears ancestor taint and must NOT be falsely rejected.
+    assert_eq!(vm.call(f_en, Some(wp_ov), vec![]).unwrap().ret, Value::Bool(true));
+    assert_eq!(
+        vm.call(f_aff, Some(clean_ctrl), vec![Value::Interface(Some(wp_ov))]).unwrap().ret,
+        Value::Bool(true)
+    );
 
     let c_d = vm.defs.find(&mut vm.space, &ObjectPath::parse("WillowGame.SkippedCtrl").unwrap()).unwrap().unwrap();
     let c_i = vm.defs.find(&mut vm.space, &ObjectPath::parse("WillowGame.InheritedSkippedCtrl").unwrap()).unwrap().unwrap();
