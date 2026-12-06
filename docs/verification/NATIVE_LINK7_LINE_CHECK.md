@@ -183,7 +183,10 @@ of NATIVE_LINK7_HUD_TARGETING.md section 6 got from its stand-in, now by the gam
 2. **Ruled by the hub:** section 5's rule replaces ruling 4's three-actor list, under the same setting, only with a
    service that holds no geometry (Off only, logged, UNVERIFIED, Reference unchanged).
 3. **Not read:** the skeletal mesh's and the cylinder's own line tests (section 4, outlined); the source's volume
-   test; bit 134217728's game class (NATIVE_TOUCH_PICKUP_TRACE.md section 3).
+   test (**read since (2026-12-05, decision `2026-12-05-99`):** closed in
+   `NATIVE_INVENTORY_PICKUP_TAKE_AND_HUD_HARNESS_GAPS.md` section 3, along with the complete 5-class `WillowPawn`
+   census, `Terrain.ShouldTrace`, IEEE 754 `LINE_MALFORMED` rules, and `LINE_GEOMETRY`/`LINE_ACTOR`/`LINE_UNLOADED`
+   layer classifications; UNVERIFIED in game); bit 134217728's game class (NATIVE_TOUCH_PICKUP_TRACE.md section 3).
 4. **By fit:** the skeletal mesh's choice between the physics asset and the per-polygon bones.
 
 ## Live checks that would confirm the rules (bl-sdk, the RTSE way; none run, no session granted)
