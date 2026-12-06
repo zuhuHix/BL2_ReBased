@@ -111,9 +111,10 @@ fn declared_array(space: &ObjectSpace, p: PropId, element: Element, what: &str) 
 /// is not a handle, is the note's named cache-write `NotPorted`.
 fn load_for_write(cx: &mut EvalCx<'_>, upgrade: ObjRef) -> Result<(), AttrError> {
     let WorldParts { space, defs } = cx.world.parts();
-    // With a store, the store is asked first, whatever the object (it leaves a non-handle as it is), so its own load
-    // error comes back unchanged (review r3 of #458, item 3).
+    // With a store, honor any active load-free scope before calling ensure_loaded; otherwise ask the store first so
+    // its own load error comes back unchanged (review r3 of #458, item 3; Sol r3 High #2 on #859).
     if let Some(defs) = defs {
+        crate::eval::load_free_refusal(space, defs, upgrade, "a black-market upgrade")?;
         defs.ensure_loaded(space, upgrade)?;
         if stand_in(space, upgrade)? {
             return Err(NotYet::not_ported(CACHE_WRITE, NOTE).into());
@@ -314,6 +315,24 @@ fn native(cx: &mut EvalCx<'_>, resolver: ObjRef, context: ObjRef) -> Result<f32,
     } else {
         None
     };
+    // Honor active load-free / read-only scopes before mutating CachedUpgradeIndex or growing BlackMarketUpgrades
+    // (Sol r3 High #2 on #859).
+    if let Some(unit) = crate::eval::load_free_unit() {
+        if !plan.is_empty() {
+            return Err(NotYet::not_read(
+                format!("{unit}: {CACHE_WRITE} (a cache write is a write)"),
+                NOTE,
+            )
+            .into());
+        }
+        if growth.as_ref().is_some_and(|(_, grown, _)| grown.is_some()) {
+            return Err(NotYet::not_read(
+                format!("{unit}: {ARRAY_WRITE} (growing BlackMarketUpgrades is a write)"),
+                NOTE,
+            )
+            .into());
+        }
+    }
     // The writes: the cache, then the zero-fill. A later refusal of the same evaluation is terminal (the fold).
     let space = cx.world.parts().space;
     for (u, p, position) in &plan {
@@ -354,6 +373,18 @@ impl ValueResolver for BlackMarketUpgrade {
             ParityMode::Reference => Err(reference_refusal(space, resolver)),
             _ => Ok(()),
         }
+    }
+
+    fn preflight_read_on(
+        &self,
+        _sys: &AttributeSystem,
+        resolver: ObjRef,
+        context: ObjRef,
+        cx: &mut EvalCx<'_>,
+    ) -> Result<(), AttrError> {
+        crate::eval::read_only_load_free("preflight_init_resident_on", || {
+            read(cx, resolver, context).map(|_| ())
+        })
     }
 
     fn value(

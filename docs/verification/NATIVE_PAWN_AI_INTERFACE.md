@@ -10,7 +10,9 @@ is UNVERIFIED in the running game.** The prepared bl-sdk session (last section) 
 **Clean room.** The lane that wrote this note does not implement it. A fresh implementer codes the rules from this
 note alone. Section 2 is the rule; the other records point at it rather than restating it. It is implemented in Off
 by lane IMPL-PAWN-AI-INTERFACE (decision 2026-11-19-62, `ow-combat` `pawn_interface`), with every answer listed under
-"Open" a named `NotYet`.
+"Open" a named `NotYet`. **Read since (2026-12-05):** the remaining open items (`WillowAIPawn`'s `PlayerMaster` step,
+`WillowVehicle`, `WillowWeaponPawn`, `WillowPlayerController`, and full 160-class `ActorComponent` inheritance) are
+recorded in [NATIVE_PAWN_INTERFACE_GAPS.md](NATIVE_PAWN_INTERFACE_GAPS.md) (decision `2026-12-05-57`).
 
 **What it answers.** NATIVE_AI_HOLDS.md's open row, "How a pawn context reaches `IAIInterface`". The class tables of
 the packages list `IAIInterface` for `GearboxMind` and `WillowMind`, and not for `WillowAIPawn` or any of its
@@ -64,6 +66,11 @@ It runs section 2's rule first. Only when that gives none, and only when the ask
 the pawn's player master, the `WillowPlayerController` that masters the pawn, when one is set. The field is read as
 `PlayerMaster` by its meaning; the layout tool does not place this class's fields exactly (UNVERIFIED). For
 `IAIInterface` this changes nothing: a `WillowAIPawn` answers exactly as section 2 says.
+
+**Read since (2026-12-04, UNVERIFIED in game):** [NATIVE_COMBAT_MUSIC_KILL_BOOKKEEPING_AND_OPINION.md](NATIVE_COMBAT_MUSIC_KILL_BOOKKEEPING_AND_OPINION.md)
+section 5 identifies the fallback field as `WillowAIPawn.PlayerMaster` by layout fit across five `WillowAIPawn` native
+accessors (UNVERIFIED (fitted)), records the per-class reentrancy guard and `PlayerMaster.QueryInterface(IPlayerMaster)`
+forwarding, and supplies the clean-room contract for `pawn_interface.rs`'s `IPlayerMaster` `NotRead` site.
 
 ## 4. The Fire dummy (slice link 11): expectations, UNVERIFIED
 

@@ -317,7 +317,10 @@ fn set_force_ref_pose_on_a_spawned_copy_meets_the_owner_refusal() {
     let before = x.get(copy2, "bForceRefpose");
     match ow_inventory::attach_mesh::set_force_ref_pose(&mut x.vm, copy2, true) {
         Err(VmError::NotYet(n)) => {
-            assert_eq!((n.missing, n.what.as_ref()), (Missing::NotRead, ow_inventory::attach_mesh::REATTACH_OWNER))
+            assert_eq!(
+                (n.missing, n.what.as_ref()),
+                (Missing::LayerAbsent(ow_inventory::attach_mesh::SCENE_RENDER_LAYER), ow_inventory::attach_mesh::REATTACH_OWNER)
+            )
         }
         other => panic!("expected REATTACH_OWNER, got {other:?}"),
     }
@@ -355,23 +358,19 @@ fn hold_movement_on_a_spawned_ai_component_with_non_controller_owner_appends_cle
     assert_eq!(holds.len(), 1, "the new hold is appended cleanly");
 }
 
-/// Refusals through the world's spawn (review r1 of #610 item 2), each leaving no actor (the level list and the heap as
-/// before): an `AIComponent` subclass other than the two read; and, on a bare VM without the scene layer, a component
-/// to attach (`LayerAbsent`). The unloaded-handle refusal is not reachable through the spawn: the instancing plan loads
-/// each template component before this step, and refuses a stand-in with no slots itself (the unit tests cover it).
+/// Every `AIComponent` subclass (CA6, NATIVE_COMPONENT_ATTACH_AND_HIT_REGION_CAP_GAPS.md section 2.6) attaches
+/// cleanly through the world's spawn (`bAttached == true`, single `AllComponents` entry); and on a bare VM without the
+/// scene layer, a component to attach refuses with `LayerAbsent` leaving no actor (the level list and the heap as
+/// before). The unloaded-handle refusal is not reachable through the spawn: the instancing plan loads each template
+/// component before this step, and refuses a stand-in with no slots itself (the unit tests cover it).
 #[test]
 fn spawn_refusals_leave_no_actor() {
     let mut x = fx(true, true);
     let (archetype, _) = x.archetype(Some("GearboxFramework.ToyAIComponent"));
-    let before = x.counts();
-    match x.spawn(archetype) {
-        Err(VmError::NotYet(n)) => {
-            assert_eq!(n.missing, Missing::NotRead);
-            assert!(n.what.starts_with(component_attach::OTHER_AI_CLASS), "{n}");
-        }
-        other => panic!("expected the other-subclass refusal, got {other:?}"),
-    }
-    assert_eq!(x.counts(), before, "no actor made");
+    let actor = x.spawn(archetype).unwrap().unwrap();
+    let copy = x.copy(actor);
+    assert_eq!(x.get(copy, "bAttached"), Value::Bool(true));
+    assert_eq!(x.get(actor, "AllComponents"), Value::array(vec![Value::Object(Some(copy))]));
 
     let mut x = fx(false, false);
     assert!(x.vm.service::<component_attach::SceneLayer>().is_none());

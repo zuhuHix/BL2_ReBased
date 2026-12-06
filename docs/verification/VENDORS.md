@@ -122,7 +122,13 @@ live sale is observed. Buy-back is also `UNVERIFIED`.
 
 ## 5. Open items
 - The eighth machine's placement (section 1).
-- The sale price, buy-back, and the stock roll rule (sections 2 and 3).
+- The sale price, buy-back, and the stock roll rule (sections 2 and 3). **Read since (2026-12-05, decision
+  `2026-12-05-113`):**
+  [NATIVE_MISSION_VENDORS_AND_ATTR_RESOLVER_GAPS.md](NATIVE_MISSION_VENDORS_AND_ATTR_RESOLVER_GAPS.md) section 3 settles
+  `WillowVendingMachine.GenerateInventory` (two-phase attachment roll, 30-slot cap, featured stage/awesome override,
+  completed-`MissionItemDefinition` filter, no deduplication), player sell and buy-back prices (raw
+  `WillowInventory.MonetaryValue * Quantity`), and the `WillowGameInfo` / `WillowGameReplicationInfo` shop reset
+  countdown (`bIsShopping` deferral, 10 s resends, `IShop.ResetInventory`; all `UNVERIFIED` in game).
 - The Black Market (eridium upgrades): placed in the data, marked unsupported.
 - Currency HUD readout and save/load, ammo pickups and purchases, chests and lootables: later PRs.
 
