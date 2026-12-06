@@ -60,6 +60,14 @@ A lane adds its row directly under the next line, above the newest row, in the f
 
 Update this file in the commit that changes a number. Paste real output in reports; do not copy these numbers.
 
+**ANALYST-MISSION-AND-EQUIP-GAPS (2026-12-05, pc-hummer, docs only, on docs/native-mission-and-equip-gaps from main
+67c36a1af):** AI-assisted (Antigravity). New record `docs/verification/NATIVE_MISSION_AND_EQUIP_GAPS.md` (+4
+`NATIVE_INDEX.md` rows and cross-links in 4 cited `NATIVE_*.md` records) documents clean-room contracts (docs only; runtime refusals remain until implemented) for all 11 literal runtime `NotRead` stops
+(13 call sites) plus 2 bonus fitted/unread checks across `crates/ow-mission/src/mission_list.rs` (4 sites),
+`crates/ow-mission/src/balance_refresh.rs` (2 sites), `crates/ow-inventory/src/equip/material_natives.rs` (3 sites /
+5 call sites + `L160` grown-slot zeroing), and `crates/ow-inventory/src/equip.rs` (2 sites + `L38` `AllParts` iterator).
+All binary-derived rules remain `UNVERIFIED` in the running game. Decision `2026-12-05-105`.
+
 **ANALYST-WORLD-NAV-DATASTORE-LEVELUP-AND-PATH-NAME-GAPS (2026-12-05, pc-hummer, docs only, on
 docs/native-world-nav-datastore-levelup-and-path-name-gaps from main 67c36a1af):** AI-assisted (Antigravity). Recorded
 [NATIVE_WORLD_NAV_DATASTORE_LEVELUP_AND_PATH_NAME_GAPS.md](NATIVE_WORLD_NAV_DATASTORE_LEVELUP_AND_PATH_NAME_GAPS.md)
