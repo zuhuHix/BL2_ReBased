@@ -175,9 +175,9 @@ flags (`DELETED`, live `UNPLACED`, and `UNREACHED` checks removed; matching `NAT
 placed points such as `WillowAIMoveNode` legitimately sit outside the saved chain), and turns cyclic, dangling, or
 non-`NavigationPoint` entries into `VmError::Script` (unloaded/short entries -> `NotPorted`); (2)
 `WillowWeapon.BuildWeaponMaterial` reclassifies lazy residency and class/CDO readiness guards (`NOT_LOADED`,
-`class_not_ready`) to `NotPorted`, returns `None` write-free when `Weapon == None` (`NO_WEAPON`, via
-`StaticAllocateObject`'s `"NotPackaged"` guard) or when `MaterialClass` is abstract (`Engine.MaterialInstance`, via
-`"Abstract"`), rejects `MaterialClass == None` (`NO_CLASS`) and non-`MaterialInstance` classes as `VmError::Script`,
+`class_not_ready`) to `NotPorted`, returns `None` write-free when `Weapon == None` (`NO_WEAPON`, via the non-`Package`
+null-outer allocation refusal) or when `MaterialClass` is abstract (`Engine.MaterialInstance`, via the non-editor
+abstract-class allocation refusal), rejects `MaterialClass == None` (`NO_CLASS`) and non-`MaterialInstance` classes as `VmError::Script`,
 implements `FallbackMeshComp.GetMaterial(0)` across all concrete `SkeletalMeshComponent` subclasses (`MESH_MATERIAL`),
 and folds all 9 non-name parts' `MaterialVectorParameterValues` onto `VectorParameterValues` for both
 `MaterialInstanceConstant` and `MaterialInstanceTimeVarying` (and base `MaterialInstance` no-op, retiring

@@ -28,17 +28,17 @@ Record clean-room native rules and port-boundary reclassifications closing all 1
    `179`, `184`, `217`):**
    - **`NOT_LOADED` (`79`) and `class_not_ready` (`122`, `179`):** native `BuildWeaponMaterial` performs zero lazy
      package or class loads; reclassify residency and class/CDO readiness guards from `NotRead` to **`NotPorted`**.
-   - **`NO_WEAPON` (`151`):** `BuildWeaponMaterial` maps only C++ `INVALID_OBJECT` (`-1`) to the transient package, not
-     script `None` (`0`); `StaticAllocateObject` logs `"NotPackaged"` and returns null for null `Outer` on any
-     non-`Package` class, so `BuildWeaponMaterial` returns `None` with zero writes and zero allocations.
+   - **`NO_WEAPON` (`151`):** script `None` for `MaterialOwner` does not fall back to the transient package (only an
+     internal non-script sentinel does); object allocation refuses a null outer for any non-`Package` class, so
+     `BuildWeaponMaterial` returns `None` with zero writes and zero allocations.
    - **`MESH_MATERIAL` (`167`):** `FallbackMeshComp` is typed as `SkeletalMeshComponent` (`WillowGame.upk`), and all
      concrete `SkeletalMeshComponent` subclasses across all nine cooked packages share `SkeletalMeshComponent.GetMaterial(0)`
      (`Materials[0]`, else `SkeletalMesh.Materials[0]`, else `None`); implement slot-0 fallback cleanly.
-   - **`NO_CLASS` (`176`):** `BuildWeaponMaterial` passes `MaterialClass` unchecked to `StaticConstructObject`, which
+   - **`NO_CLASS` (`176`):** `BuildWeaponMaterial` passes `MaterialClass` unchecked to object construction, which
      immediately dereferences null; return `VmError::Script`.
    - **`outside_family` (`184`):** `WillowInventoryDefinition.MaterialClass` has `MetaClass = Engine.MaterialInstance`,
-     whose entire nine-package subtree has 3 classes: abstract `Engine.MaterialInstance` (returns `None` via
-     `StaticAllocateObject`'s `"Abstract"` guard in a game session), `Engine.MaterialInstanceConstant`, and
+     whose entire nine-package subtree has 3 classes: abstract `Engine.MaterialInstance` (returns `None` via the
+     non-editor abstract-class allocation refusal), `Engine.MaterialInstanceConstant`, and
      `Engine.MaterialInstanceTimeVarying`. Reject non-`MaterialInstance` classes as `VmError::Script`, return `None` for
      abstract classes, and support `Constant`, `TimeVarying`, and hypothetical concrete base subclasses.
    - **`VECTOR_SETTER` (`217`):** every `WillowInventoryPartDefinition` subclass shares `ApplyMaterialParameters`, which

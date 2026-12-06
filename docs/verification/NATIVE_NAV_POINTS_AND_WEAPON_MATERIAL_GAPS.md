@@ -35,42 +35,47 @@ section 1, and [NATIVE_INITIALIZE_BEHAVIOR_PROVIDERS.md](NATIVE_INITIALIZE_BEHAV
 | `nav_points.rs` (`110`, `113`, `117`) | `LOOP`, dangling `UNPLACED`, `NOT_A_POINT` | The iterator walks `WorldInfo.NavigationPointList` -> `nextNavigationPoint` with no cycle guard and relies on UE3's static `NavigationPoint` object-property invariant (dangling handles, cycles, and non-`NavigationPoint` entries are corrupt data). | **`VmError::Script`** (data error, write-free before yielding anything; cursor unchanged). Unloaded/short list entry -> **`NotPorted`**. | high | UNVERIFIED |
 | `nav_points.rs` (`120`, `123`, `133`) | `UNPLACED` (not in `Actors`), `DELETED`, `UNREACHED` | The iterator never inspects `Level.Actors`, never checks `bDeleteMe` / `bPendingDelete` / pending-kill, and never scans for placed points outside `NavigationPointList` (real levels such as `Sanctuary_Dynamic` legitimately place `NavigationPoint` subclasses outside the saved chain; `NATIVE_MAP_LOAD.md` section 5.1). | **Removed checks:** walk only `WorldInfo.NavigationPointList` -> `nextNavigationPoint`, yielding matching entries regardless of `Actors` membership or deletion flags. | high | UNVERIFIED |
 | `weapon_material.rs` — `WillowWeapon.BuildWeaponMaterial` (`79`, `122`, `179`) | `NOT_LOADED`, `class_not_ready` (2 sites) | `BuildWeaponMaterial` performs zero lazy package or class loads from disk; all inputs and classes are already resident in memory. | Reclassify residency and class/CDO readiness guards to **`NotPorted`** (strictly write-free and load-free). | high | UNVERIFIED |
-| `weapon_material.rs` (`151`) | `NO_WEAPON` | `BuildWeaponMaterial` maps only C++ `INVALID_OBJECT` (`-1`) to the transient package, **not** script `None` (`0`). With `Weapon == None`, `StaticAllocateObject` sees null `Outer` for a non-`Package` class, logs `"NotPackaged"`, and returns null, so `BuildWeaponMaterial` returns `None` with no allocation. | **Implemented:** after validating `WeaponTypeDefinition`, `parent` reads, and non-null `MaterialClass`, return `None` with zero writes and zero allocations. | high | UNVERIFIED |
+| `weapon_material.rs` (`151`) | `NO_WEAPON` | Script `None` for `MaterialOwner` is not remapped to the transient package (only an internal non-script sentinel is). For any non-`Package` class, object allocation with a null outer fails without allocating, so `BuildWeaponMaterial` returns `None` with no allocation and no writes. | **Implemented:** after validating `WeaponTypeDefinition`, `parent` reads, and non-null `MaterialClass`, return `None` with zero writes and zero allocations. | high | UNVERIFIED |
 | `weapon_material.rs` (`167`) | `MESH_MATERIAL` | `FallbackMeshComp` is typed as `SkeletalMeshComponent` (`WillowGame.upk`) and calls `GetMaterial(0)`. Every concrete `SkeletalMeshComponent` subclass across all nine packages shares `SkeletalMeshComponent.GetMaterial(0)` (`Mesh.Materials[0]`, else `Mesh.SkeletalMesh.Materials[0]`, else `None`). | **Implemented:** resolve slot 0 via `SkeletalMeshComponent.GetMaterial(0)` (`NotPorted` if mesh/skeletal-mesh unloaded or non-skeletal synthetic mesh). | high | UNVERIFIED |
-| `weapon_material.rs` (`176`) | `NO_CLASS` | `BuildWeaponMaterial` passes `WeaponTypeDefinition.MaterialClass` unchecked to `StaticConstructObject`, which immediately dereferences it (null-pointer crash on `None`). | **`VmError::Script`** (invalid weapon type definition; zero writes, zero allocations). | high | UNVERIFIED |
-| `weapon_material.rs` (`184`) | `outside_family` | `WillowInventoryDefinition.MaterialClass` has `MetaClass = Engine.MaterialInstance`. Across all nine packages, the `MaterialInstance` subtree has only 3 classes: abstract `Engine.MaterialInstance` (`StaticAllocateObject` logs `"Abstract"` and returns null in a game session -> `None`), `Engine.MaterialInstanceConstant`, and `Engine.MaterialInstanceTimeVarying`. | **Implemented for all 3 classes:** non-`MaterialInstance` -> `VmError::Script`; abstract class (`Engine.MaterialInstance`) -> return `None` with zero writes; `MaterialInstanceConstant`, `MaterialInstanceTimeVarying`, and hypothetical concrete base subclasses all supported. | high | UNVERIFIED |
+| `weapon_material.rs` (`176`) | `NO_CLASS` | `BuildWeaponMaterial` passes `WeaponTypeDefinition.MaterialClass` unchecked to object construction, which immediately dereferences it (null-pointer crash on `None`). | **`VmError::Script`** (invalid weapon type definition; zero writes, zero allocations). | high | UNVERIFIED |
+| `weapon_material.rs` (`184`) | `outside_family` | `WillowInventoryDefinition.MaterialClass` has `MetaClass = Engine.MaterialInstance`. Across all nine packages, the `MaterialInstance` subtree has only 3 classes: abstract `Engine.MaterialInstance` (object allocation refuses abstract classes in a non-editor game session and returns null -> `None`), `Engine.MaterialInstanceConstant`, and `Engine.MaterialInstanceTimeVarying`. | **Implemented for all 3 classes:** non-`MaterialInstance` -> `VmError::Script`; abstract class (`Engine.MaterialInstance`) -> return `None` with zero writes; `MaterialInstanceConstant`, `MaterialInstanceTimeVarying`, and hypothetical concrete base subclasses all supported. | high | UNVERIFIED |
 | `weapon_material.rs` (`217`) | `VECTOR_SETTER` | The part loop calls `WillowInventoryPartDefinition.ApplyMaterialParameters` (shared by every part class), which only calls `SetVectorParameterValue` for each entry of `MaterialVectorParameterValues` in slot and array order. `SetVectorParameterValue` is read for all 3 `MaterialInstance` classes. | **Implemented:** fold all 9 non-name part slots' `MaterialVectorParameterValues` onto the constructed instance's `VectorParameterValues` in exact slot and entry order (atomic write-free preflight before creation). | high | UNVERIFIED |
 
 ## 1. `WorldInfo.AllNavigationPoints(BaseClass, out N)` (closes all 7 `NotRead` sites in `nav_points.rs`, UNVERIFIED)
 
-### 1.1 Native behavior
+### 1.1 Native behavioral contract
 
-`WorldInfo.AllNavigationPoints(class<NavigationPoint> BaseClass, out NavigationPoint N)` walks the receiver's
-`WorldInfo.NavigationPointList` linked list directly via `NavigationPoint.nextNavigationPoint`:
+`WorldInfo.AllNavigationPoints(class<NavigationPoint> BaseClass, out NavigationPoint N)` iterates directly over the
+receiver's `WorldInfo.NavigationPointList` singly-linked list via `NavigationPoint.nextNavigationPoint`.
 
-1. Read `cur = this.NavigationPointList`. If `cur` is null, skip the loop immediately (zero iterations; the out cursor
-   receives no non-null yield).
-2. **Unfiltered fast path (`BaseClass == None` OR `BaseClass == Engine.NavigationPoint`):**
-   - While `cur` is non-null: assign `out N := cur`, advance `cur := cur.nextNavigationPoint` **before** executing the
-     loop body, and run the loop body.
-   - When the walk ends cleanly (without `break`), clear `out N := None`.
-3. **Filtered path (`BaseClass != None` AND `BaseClass != Engine.NavigationPoint`):**
-   - Repeatedly clear `out N := None`, then scan forward along `cur := cur.nextNavigationPoint` until finding an entry
-     satisfying `cur.IsA(BaseClass)` (exact class or any subclass).
-   - When found, assign `out N := cur`, advance `cur := cur.nextNavigationPoint` **before** running the loop body, and
-     run the loop body. When `cur` reaches null without finding a match, exit the loop with `out N == None`.
-4. **What the native iterator explicitly does NOT check:**
-   - It **never** checks `bDeleteMe`, `bPendingDelete`, or the pending-kill object flag (`DELETED` is visited if still
-     linked in `NavigationPointList`).
-   - It **never** checks membership in `Level.Actors` (`UNPLACED` live heap entries linked in `NavigationPointList` are
-     visited).
-   - It **never** scans `Level.Actors` for unlinked `NavigationPoint`s (`UNREACHED`): as already established in
-     [NATIVE_MAP_LOAD.md](NATIVE_MAP_LOAD.md) section 5.1, `WorldInfo.NavigationPointList` holds only the levels'
-     spliced saved navigation chains (`NavListStart..NavListEnd`), and real game levels legitimately place
-     `NavigationPoint` subclasses (such as `Sanctuary_Dynamic`'s `WillowAIMoveNode`s) outside the chain.
-   - It has **no cycle guard** (`LOOP`) and performs **no `IsA(NavigationPoint)` check** (`NOT_A_POINT`) because
-     `WorldInfo.NavigationPointList` and `NavigationPoint.nextNavigationPoint` are statically typed as `ObjectProperty`
-     of `Engine.NavigationPoint` (`Engine.upk`) and maintained as an acyclic singly-linked list by the engine.
+- **Inputs:** receiver `WorldInfo` (providing `NavigationPointList`), optional `BaseClass` (`class<NavigationPoint>` or
+  `None`), and loop output variable `out N` (`NavigationPoint`).
+- **Observable results:**
+  - **Empty list:** when `WorldInfo.NavigationPointList` is null, the loop performs zero iterations and yields no
+    non-null `N`.
+  - **Unfiltered walk (`BaseClass == None` or `BaseClass == Engine.NavigationPoint`):** yields every entry reachable
+    from `WorldInfo.NavigationPointList` along `nextNavigationPoint`, in list order.
+  - **Filtered walk (any other `BaseClass`):** yields only entries along `NavigationPointList` -> `nextNavigationPoint`
+    whose runtime class satisfies `IsA(BaseClass)` (exact class or any subclass), in list order.
+  - **What is explicitly NOT checked:**
+    - Never checks `bDeleteMe`, `bPendingDelete`, or the pending-kill object flag (`DELETED` entries still linked in
+      `NavigationPointList` are still yielded).
+    - Never checks membership in `Level.Actors` (`UNPLACED` live heap entries linked in `NavigationPointList` are
+      still yielded).
+    - Never scans `Level.Actors` for unlinked `NavigationPoint`s (`UNREACHED`): as already established in
+      [NATIVE_MAP_LOAD.md](NATIVE_MAP_LOAD.md) section 5.1, `WorldInfo.NavigationPointList` holds only the levels'
+      spliced saved navigation chains (`NavListStart..NavListEnd`), and real game levels legitimately place
+      `NavigationPoint` subclasses (such as `Sanctuary_Dynamic`'s `WillowAIMoveNode`s) outside the chain.
+    - Performs no cycle detection (`LOOP`) and no runtime `IsA(NavigationPoint)` validation (`NOT_A_POINT`) because
+      `WorldInfo.NavigationPointList` and `NavigationPoint.nextNavigationPoint` are statically typed as `ObjectProperty`
+      of `Engine.NavigationPoint` (`Engine.upk`) and maintained as an acyclic singly-linked list by the engine.
+- **Side effects and observable ordering constraints:**
+  - Before executing the loop body for a yielded entry, the iterator advances its internal cursor to that entry's
+    `nextNavigationPoint` and assigns the yielded entry to `out N`.
+  - When the walk reaches the end of the list cleanly (without `break`), `out N` is cleared to `None` (and on the
+    filtered path `out N` is likewise cleared to `None` before scanning for each subsequent match, leaving `out N ==
+    None` if no match remains).
+  - Performs no heap allocations and no package or class loads.
 
 *Snapshot caveat:* `ow-vm`'s `IteratorResult` collects the yielded list up front before the loop body executes,
 whereas the native iterator advances `cur = cur.nextNavigationPoint` one step ahead of the body. The two agree on
@@ -139,75 +144,82 @@ script packages):
   `WillowInventoryPartDefinition`, `WeaponPartDefinition`, `WeaponNamePartDefinition`, `ItemPartDefinition`, and its
   eight equipable/usable/mission subclasses all share the **exact same** `ApplyMaterialParameters` native virtual.
 
-## 3. `WillowWeapon.BuildWeaponMaterial` native behavior (closes all 8 `NotRead` sites in `weapon_material.rs`, UNVERIFIED)
+## 3. `WillowWeapon.BuildWeaponMaterial` native behavioral contract (closes all 8 `NotRead` sites in `weapon_material.rs`, UNVERIFIED)
 
-In exact execution order:
+- **Inputs:**
+  - `MaterialOwner` (`Engine.Actor`, optional `None`) — outer owner for the constructed `MaterialInstance`.
+  - `FallbackMeshComp` (`Engine.SkeletalMeshComponent`, optional `None`) — fallback mesh queried for slot-0 parent
+    material when the material part supplies none.
+  - `InDefinitionData` (`WillowGame.WillowWeapon.WeaponDefinitionData`) — weapon type, material part, and non-name
+    weapon part slots.
 
-1. **Null weapon type:** if `InDefinitionData.WeaponTypeDefinition` is null, return `None` immediately without reading
-   any other field or allocating anything.
-2. **Parent material selection (`MESH_MATERIAL`):**
-   - If `InDefinitionData.MaterialPartDefinition` is non-null and its `Material` property is non-null, `parent` is that
-     material.
-   - Otherwise, if `FallbackMeshComp` is non-null, `parent` is `FallbackMeshComp.GetMaterial(0)`. On every
-     `SkeletalMeshComponent` subclass (section 2), `GetMaterial(0)` returns `FallbackMeshComp.Materials[0]` when
-     present and non-null, else `FallbackMeshComp.SkeletalMesh.Materials[0]` when `SkeletalMesh` is non-null and slot 0
-     is present and non-null, else `None` (identical to [NATIVE_INITIALIZE_BEHAVIOR_PROVIDERS.md](NATIVE_INITIALIZE_BEHAVIOR_PROVIDERS.md)
-     section 3.1).
-   - Otherwise `parent` is `None`.
-3. **Material class (`NO_CLASS`):** read `MatClass = WeaponTypeDefinition.MaterialClass`. The native does **not** check
-   for null before calling `StaticConstructObject`; a null `MatClass` causes an immediate null-pointer dereference crash
-   inside `StaticConstructObject`.
-4. **Outer resolution (`NO_WEAPON`) and `StaticConstructObject` / `StaticAllocateObject`:**
-   - The native checks whether `MaterialOwner` equals the C++ sentinel `INVALID_OBJECT` (`-1`) and, only in that C++
-     case, substitutes the transient package. When UnrealScript passes `None` (`0`), `MaterialOwner` stays null (`0`).
-   - `StaticConstructObject` invokes `StaticAllocateObject(MatClass, MaterialOwner, NAME_None, 0, NULL, GError, ...)`.
-   - Inside `StaticAllocateObject`:
-     - **Abstract class (e.g., `Engine.MaterialInstance` itself) in a non-editor session:** when `MatClass` carries the
-       abstract class flag (`CLASS_Abstract`) and neither `RF_ClassDefaultObject` nor `GIsEditor` is set, it logs the
-       `"Abstract"` error and **returns null** with no allocation.
-     - **Null `Outer` (`Weapon == None`) for any non-`Package` class:** when `InOuter` is null and `MatClass` is not
-       `Core.Package`, it logs the `"NotPackaged"` error and **returns null** with no allocation.
-   - When `StaticConstructObject` returns null, `BuildWeaponMaterial` skips `SetParent` and the part loop and **returns
-     `None`** with zero objects created and zero writes.
-5. **Setting `Parent` (`SetParent`, all 3 `MaterialInstance` classes):**
-   - `Engine.MaterialInstanceConstant`: if `Parent != parent`, writes `Parent := parent` and triggers a render update
-     (no-op when equal; [NATIVE_INITIALIZE_BEHAVIOR_PROVIDERS.md](NATIVE_INITIALIZE_BEHAVIOR_PROVIDERS.md) section 3.2).
-   - `Engine.MaterialInstanceTimeVarying`: identical — if `Parent != parent`, writes `Parent := parent` and triggers a
-     render update (no-op when equal).
-   - Base `Engine.MaterialInstance` (if inherited by a concrete subclass): writes `Parent := parent` unconditionally.
-6. **Applying part parameters (`VECTOR_SETTER`, all 3 `MaterialInstance` classes):**
-   - Walks the 9 non-name part slots of `WeaponDefinitionData` in order (`Body`, `Grip`, `Barrel`, `Sight`, `Stock`,
-     `Elemental`, `Accessory1`, `Accessory2`, `Material`), skipping null slots and skipping `PrefixPartDefinition` and
-     `TitlePartDefinition`.
-   - For each non-null part, invokes `WillowInventoryPartDefinition.ApplyMaterialParameters(instance)`, which iterates
-     `part.MaterialVectorParameterValues` in index order and calls
-     `instance.SetVectorParameterValue(entry.ParameterName, entry.ParameterValue)` with the stored `LinearColor`
-     unchanged. No scalar or texture parameters are touched.
-   - **`SetVectorParameterValue(ParameterName, LinearColor)` across the entire `MaterialInstance` subtree:**
-     - **`Engine.MaterialInstanceConstant`:** finds the first entry in `VectorParameterValues` (`VectorParameterValue`)
-       whose `ParameterName` matches (name and number equal). If found and any of `R`, `G`, `B`, `A` differs (exact
-       single-precision float compare), overwrites those four floats and triggers a render update. If not found, appends
-       a new entry with `ParameterName`, `ParameterValue`, and zeroed `ExpressionGUID`, and triggers a render update
-       ([NATIVE_INITIALIZE_BEHAVIOR_PROVIDERS.md](NATIVE_INITIALIZE_BEHAVIOR_PROVIDERS.md) section 3.4).
-     - **`Engine.MaterialInstanceTimeVarying`:** finds the first entry in `VectorParameterValues`
-       (`VectorParameterValueOverTime`) whose `ParameterName` matches (name and number equal).
-       - If **not found**, appends a new `VectorParameterValueOverTime` entry initialized with:
-         - `ExpressionGUID`: all zeros;
-         - `StartTime`: `-1.0`;
-         - `ParameterName`: the given name;
-         - `bLoop`: `false`;
-         - `bAutoActivate`: `true`;
-         - `CycleTime`: `1.0`;
-         - `bNormalizeTime`: `false`;
-         - `OffsetTime`: `0.0`;
-         - `bOffsetFromEnd`: `false`;
-         - `ParameterValue`: the given `LinearColor` `(R, G, B, A)`;
-         - `ParameterValueCurve`: empty (`Points` empty, `InterpMethod` 0);
-         and triggers a render update.
-       - If **found** and any of `R`, `G`, `B`, `A` differs (exact single-precision float compare), overwrites
-         `ParameterValue` `(R, G, B, A)` and triggers a render update.
-     - **Base `Engine.MaterialInstance` (if inherited by a concrete subclass):** empty no-op (writes nothing).
-7. Returns the constructed `MaterialInstance`.
+- **Observable results:**
+  - **Null `WeaponTypeDefinition`:** returns `None` immediately without reading any other fields or allocating an
+    object.
+  - **Null `MaterialClass` (`NO_CLASS`):** `WeaponTypeDefinition.MaterialClass` is passed unchecked to object
+    construction, which immediately dereferences null (invalid weapon type definition; maps to `VmError::Script`).
+  - **Abstract `MaterialClass` in a game session (`outside_family`):** when `MaterialClass` carries the abstract class
+    flag (such as `Engine.MaterialInstance` itself) during normal gameplay (outside class-default-object creation and
+    outside an editor session), object allocation refuses to instantiate it and returns null, so `BuildWeaponMaterial`
+    returns `None` with zero objects created and zero writes.
+  - **Null `MaterialOwner` (`NO_WEAPON`):** only an internal non-script sentinel maps to the transient package; script
+    `None` remains a null outer. Because object allocation refuses a null outer for any non-`Package` class, passing
+    `MaterialOwner == None` fails allocation and `BuildWeaponMaterial` returns `None` with zero objects created and zero
+    writes.
+  - **Successful construction:** allocates a new `MaterialClass` instance owned by `MaterialOwner`, configures its
+    `Parent` material and `VectorParameterValues` per the rules below, and returns that instance.
+
+- **Parent material selection (`MESH_MATERIAL`):**
+  - If `InDefinitionData.MaterialPartDefinition` is non-null and its `Material` property is non-null, `parent` is that
+    material.
+  - Otherwise, if `FallbackMeshComp` is non-null, `parent` is `FallbackMeshComp.GetMaterial(0)`. Across every concrete
+    `SkeletalMeshComponent` subclass (section 2), `GetMaterial(0)` returns `FallbackMeshComp.Materials[0]` when present
+    and non-null, else `FallbackMeshComp.SkeletalMesh.Materials[0]` when `SkeletalMesh` is non-null and slot 0 is
+    present and non-null, else `None` (identical to [NATIVE_INITIALIZE_BEHAVIOR_PROVIDERS.md](NATIVE_INITIALIZE_BEHAVIOR_PROVIDERS.md)
+    section 3.1).
+  - Otherwise `parent` is `None`.
+
+- **Parent assignment (`SetParent`, all 3 `MaterialInstance` classes):**
+  - `Engine.MaterialInstanceConstant` and `Engine.MaterialInstanceTimeVarying`: when `Parent != parent`, writes
+    `Parent := parent` and triggers a render update; no-op when already equal
+    ([NATIVE_INITIALIZE_BEHAVIOR_PROVIDERS.md](NATIVE_INITIALIZE_BEHAVIOR_PROVIDERS.md) section 3.2).
+  - Base `Engine.MaterialInstance` (if inherited by a concrete subclass): writes `Parent := parent` unconditionally.
+
+- **Part vector parameter folding (`VECTOR_SETTER`, all 3 `MaterialInstance` classes):**
+  - Covers the 9 non-name part slots of `WeaponDefinitionData` in order (`Body`, `Grip`, `Barrel`, `Sight`, `Stock`,
+    `Elemental`, `Accessory1`, `Accessory2`, `Material`), skipping null slots and never reading `PrefixPartDefinition`
+    or `TitlePartDefinition`.
+  - For each non-null part, invokes `WillowInventoryPartDefinition.ApplyMaterialParameters(instance)` (shared by all 12
+    part classes), which applies each entry of `part.MaterialVectorParameterValues` in index order via
+    `instance.SetVectorParameterValue(entry.ParameterName, entry.ParameterValue)` with the stored `LinearColor`
+    unchanged. No scalar or texture parameters are touched.
+  - **`SetVectorParameterValue(ParameterName, LinearColor)` per class:**
+    - **`Engine.MaterialInstanceConstant`:** finds the first entry in `VectorParameterValues` (`VectorParameterValue`)
+      whose `ParameterName` matches (name and number equal). If found and any of `R`, `G`, `B`, `A` differs (exact
+      single-precision float compare), overwrites those four floats and triggers a render update. If not found, appends
+      a new entry with `ParameterName`, `ParameterValue`, and zeroed `ExpressionGUID`, and triggers a render update
+      ([NATIVE_INITIALIZE_BEHAVIOR_PROVIDERS.md](NATIVE_INITIALIZE_BEHAVIOR_PROVIDERS.md) section 3.4).
+    - **`Engine.MaterialInstanceTimeVarying`:** finds the first entry in `VectorParameterValues`
+      (`VectorParameterValueOverTime`) whose `ParameterName` matches (name and number equal).
+      - If **not found**, appends a new `VectorParameterValueOverTime` entry initialized with zeroed `ExpressionGUID`,
+        `StartTime = -1.0`, `ParameterName =` the given name, `bLoop = false`, `bAutoActivate = true`,
+        `CycleTime = 1.0`, `bNormalizeTime = false`, `OffsetTime = 0.0`, `bOffsetFromEnd = false`,
+        `ParameterValue =` the given `LinearColor` `(R, G, B, A)`, and empty `ParameterValueCurve` (`Points` empty,
+        `InterpMethod = 0`), and triggers a render update.
+      - If **found** and any of `R`, `G`, `B`, `A` differs (exact single-precision float compare), overwrites
+        `ParameterValue` `(R, G, B, A)` and triggers a render update.
+    - **Base `Engine.MaterialInstance` (if inherited by a concrete subclass):** empty no-op (writes nothing).
+
+- **Side effects and observable ordering constraints:**
+  - Null `WeaponTypeDefinition` returns `None` before reading `MaterialPartDefinition`, `FallbackMeshComp`,
+    `MaterialClass`, or any part slot.
+  - Parent selection precedes instance allocation. If allocation refuses (abstract `MaterialClass` in a game session, or
+    null `MaterialOwner` for a non-`Package` class), neither `SetParent` nor `ApplyMaterialParameters` runs and no
+    object is allocated.
+  - On successful allocation, `SetParent` runs before the 9-slot part loop. Within the part loop, slots apply in the
+    fixed 9-slot order and entries within each part's `MaterialVectorParameterValues` apply in array order so later
+    entries with the same `ParameterName` overwrite earlier ones.
+  - Performs zero lazy package or class loads from disk; all inputs and classes are expected to be resident in memory.
 
 ## 4. Off contract for `crates/ow-inventory/src/equip/weapon_material.rs`
 
@@ -243,10 +255,10 @@ heap, draw RNG, trigger a `DefStore` load, trigger a class-code load, or intern 
    - Require `Engine.MaterialInstance` ready (`NotPorted` if not ready). Verify `is_child_of(class, material_instance)`;
      if not, return **`VmError::Script`** (violates `MaterialClass`'s `MetaClass = Engine.MaterialInstance`).
    - **Abstract class check:** if `class` is `Engine.MaterialInstance` itself (or carries the abstract class flag in a
-     game session), return **`None`** immediately (zero objects created, zero writes; matches `StaticAllocateObject`
-     returning null on `"Abstract"`).
+     game session), return **`None`** immediately (zero objects created, zero writes; matches the non-editor
+     abstract-class allocation refusal).
    - **Null weapon check (`NO_WEAPON` retired):** if `weapon` is `None`, return **`None`** immediately (zero objects
-     created, zero writes; matches `StaticAllocateObject` returning null on `"NotPackaged"`).
+     created, zero writes; matches the non-`Package` null-outer allocation refusal).
    - Require `class`'s default object already built in the heap (`ready(vm, class, true)` -> **`NotPorted`** if CDO not
      built yet).
    - Determine the material instance kind from `class`'s loaded super chain (without loading any cold class):
@@ -269,7 +281,7 @@ heap, draw RNG, trigger a `DefStore` load, trigger a class-code load, or intern 
        `bAutoActivate`, `CycleTime`, `bNormalizeTime`, `OffsetTime`, `bOffsetFromEnd`, `ParameterValueCurve`;
        `VmError::Script` if missing or wrongly typed);
      - starting from the resident CDO's `VectorParameterValues` array, fold every collected `(ParameterName, LinearColor)`
-       in order using section 3 step 6's exact rule for `Constant` or `TimeVarying` (note: later entries with the same
+       in order using section 3's exact rule for `Constant` or `TimeVarying` (note: later entries with the same
        `ParameterName` overwrite earlier ones via exact float compare);
      - dry-run `heap.check_value` on the resulting planned `VectorParameterValues` array against `class`'s declaration
        (`VmError::Script` on mismatch).
