@@ -80,16 +80,19 @@ fn the_protection_timer_s_start_arms_and_an_active_timer_keeps_the_floor() {
     assert_eq!(protection(&mut vm, pawn, 10.0, 150.0, 200.0).unwrap(), 10.0);
     assert_eq!((vm.space.heap.committed_writes(), vm.rng.draws()), before);
 
-    // Non-positive duration with timer off and hit below threshold: refuses without writing or drawing RNG.
-    set(&mut vm, definition, "ProtectionTimerDurationInSeconds", Value::Float(0.0));
+    // Non-finite duration with timer off and hit below threshold: refuses with VmError::Script without writing or drawing.
+    set(&mut vm, definition, "ProtectionTimerDurationInSeconds", Value::Float(f32::NAN));
     let before = (vm.space.heap.committed_writes(), vm.rng.draws());
-    match protection(&mut vm, pawn, 60.0, 150.0, 200.0) {
-        Err(VmError::NotYet(n)) => {
-            assert_eq!((n.missing, n.what.as_ref()), (Missing::NotRead, crate::protection_timer::NON_POSITIVE_DURATION));
-        }
-        other => panic!("{other:?}"),
-    }
+    assert!(matches!(protection(&mut vm, pawn, 60.0, 150.0, 200.0), Err(VmError::Script { .. })));
     assert_eq!((vm.space.heap.committed_writes(), vm.rng.draws()), before);
+
+    // Zero duration (0.0) arms unmodified (gaps section 1.2, UNVERIFIED in game), then reset for positive-duration test.
+    let pawn_zero = make(&mut vm, "WillowGame.WillowPlayerPawn");
+    set(&mut vm, definition, "ProtectionTimerDurationInSeconds", Value::Float(0.0));
+    let _ = protection(&mut vm, pawn_zero, 60.0, 150.0, 200.0).unwrap();
+    assert_eq!(get(&vm, pawn_zero, "bIsProtectionTimerActive"), Value::Bool(true));
+    let cb0 = vm.space.names.intern(crate::protection_timer::TIMER_CALLBACK);
+    assert_eq!(ow_world::timers::timers_of(&vm).unwrap().borrow().rate(pawn_zero, cb0, pawn_zero), 0.0);
 
     // Positive duration (2.0), pct 0.1, max 200 -> floor in [1, 20]:
     // Hit 148 from 150 (remaining 2 < threshold 100) arms timer, draws CrtStream::StatusEffect, and clamps to floor.
@@ -722,6 +725,9 @@ fn shield_world(constant: f32) -> Shield {
     let props = vec![
         decl(&mut vm, "ShieldArmor", PropKind::Struct(reference)),
         decl(&mut vm, "ShieldVar", PropKind::Int),
+        decl(&mut vm, "ShieldMaxVar", PropKind::Int),
+        decl(&mut vm, "BodyClass", o.clone()),
+        decl(&mut vm, "bCloaked", PropKind::Byte { enum_: None }),
         decl(&mut vm, "RecentDamage", PropKind::Struct(tracker)),
     ];
     vm.space.classes.define("WillowGame.WillowPawn", Some(actor), props).unwrap();
@@ -895,18 +901,25 @@ fn the_pool_write_is_checked_before_anything_is_written() {
     assert_eq!(x.marks(), before);
 }
 
-/// Review r1 of #822, item 4: a reference that names no pool falls back to `ShieldVar`: above 0 is NotRead, 0 is
-/// nothing; declared as anything but an int is a data error.
+/// Review r1 of #822, item 4 + #833 section 3: a reference that names no pool falls back to `ShieldVar`: 0 is nothing,
+/// positive uses `ShieldVar`/`ShieldMaxVar` without writing `ShieldVar`, non-positive `ShieldMaxVar` refuses when
+/// `absorbed > 0`, and wrong declared kind is a data error.
 #[test]
-fn a_shield_held_in_shield_var_refuses() {
+fn a_shield_held_in_shield_var_falls_back() {
     let mut x = shield_world(1.0);
     x.names(None, 255);
     assert!(x.plan(10.0).unwrap().is_none());
     let victim = x.victim;
     set(&mut x.vm, victim, "ShieldVar", Value::Int(5));
+    // ShieldMaxVar defaults to 0 -> non-positive max refuses with SHIELD_VAR_NON_POSITIVE_MAX before any write.
     let before = x.marks();
-    assert_eq!(not_read(x.plan(10.0)), SHIELD_VAR);
+    assert_eq!(not_read(x.plan(10.0)), crate::shield_depleted::SHIELD_VAR_NON_POSITIVE_MAX);
     assert_eq!(x.marks(), before);
+    set(&mut x.vm, victim, "ShieldMaxVar", Value::Int(10));
+    let plan = x.plan(10.0).unwrap().unwrap();
+    assert!(plan.pool.is_none());
+    assert_eq!((plan.absorbed, plan.new_value, plan.carry), (5.0, 0.0, 5.0));
+    assert_eq!(plan.severity_percent, Some(0.5));
     // Review r2 of #822, item 5: out-of-range index on a cold manager reaches the `ShieldVar` fallback instead of
     // failing manager residency.
     let mgr_cls = x.vm.space.classes.by_path("Engine.ResourcePoolManager").unwrap();
@@ -917,7 +930,9 @@ fn a_shield_held_in_shield_var_refuses() {
     set(&mut x.vm, victim, "ShieldVar", Value::Int(0));
     assert!(x.plan(10.0).unwrap().is_none(), "out-of-range index on cold manager with ShieldVar 0 -> None");
     set(&mut x.vm, victim, "ShieldVar", Value::Int(5));
-    assert_eq!(not_read(x.plan(10.0)), SHIELD_VAR, "out-of-range index on cold manager with ShieldVar > 0 -> SHIELD_VAR");
+    let plan_cold = x.plan(3.0).unwrap().unwrap();
+    assert!(plan_cold.pool.is_none());
+    assert_eq!((plan_cold.absorbed, plan_cold.new_value, plan_cold.carry), (3.0, 2.0, 0.0));
     let actor = x.vm.space.classes.by_path("Engine.Actor").unwrap();
     let props = vec![
         decl(&mut x.vm, "ShieldArmor", PropKind::Struct(x.reference)),
@@ -1070,15 +1085,15 @@ fn stage15_requires_resolved_iprotection_timer_and_willow_pawn() {
     assert_eq!(protection(&mut vm, non_pawn, 148.0, 150.0, 200.0).unwrap(), 148.0);
     assert_eq!((vm.space.heap.committed_writes(), vm.rng.draws()), before);
 
-    // Non-WillowPlayerPawn WillowPawn implementing IProtectionTimer: never arms (refuses OTHER_CLASS NotRead,
-    // faithful to protection_timer.rs / NATIVE_DOWN_TIMERS.md).
+    // Non-WillowPlayerPawn WillowPawn implementing IProtectionTimer: refuses with VmError::Script naming OTHER_CLASS
+    // (gaps section 1.1: IProtectionTimer exists only on WillowPlayerPawn).
     vm.resolve_interface_tables(wpawn_prot_cls);
     let before = (vm.space.heap.committed_writes(), vm.rng.draws());
     match protection(&mut vm, wpawn_prot, 148.0, 150.0, 200.0) {
-        Err(VmError::NotYet(n)) => {
-            assert_eq!((n.missing, n.what.as_ref()), (Missing::NotRead, crate::protection_timer::OTHER_CLASS));
+        Err(VmError::Script { message, .. }) => {
+            assert!(message.contains(crate::protection_timer::OTHER_CLASS), "{message}");
         }
-        other => panic!("expected OTHER_CLASS NotRead for non-player WillowPawn, got {other:?}"),
+        other => panic!("expected OTHER_CLASS Script error for non-player WillowPawn, got {other:?}"),
     }
     assert_eq!((vm.space.heap.committed_writes(), vm.rng.draws()), before);
     let _ = std::fs::remove_dir_all(&dir1);

@@ -1744,8 +1744,19 @@ fn cross_crate_wired_natives_and_pack_coordination() {
     let ctrl = vm.instantiate(wpc_cls, "PC").unwrap();
     let f_ak = vm.find_function(PLAY_UI_AK_EVENT).unwrap();
     let f_hud = vm.find_function(GET_HUD_MOVIE).unwrap();
+    let cold_ak = lazy_ref(&mut vm, "Engine.HoldDownState");
+    let log_before = vm.log.len();
+    let loads_before = vm.defs.load_transitions();
     assert_eq!(vm.call(f_ak, Some(ctrl), vec![Value::Object(None)]).unwrap().ret, Value::None);
-    assert_eq!(vm.call(f_ak, Some(ctrl), vec![Value::Object(Some(a1))]).unwrap().ret, Value::None);
+    assert_eq!(vm.log.len(), log_before);
+    // Non-None (including unloaded) AkEvent refuses NotPorted without loading when HeadlessPresentation is OFF.
+    expect_not_yet(vm.call(f_ak, Some(ctrl), vec![Value::Object(Some(a1))]).unwrap_err(), Missing::NotPorted);
+    expect_not_yet(
+        vm.call(f_ak, Some(ctrl), vec![Value::Object(Some(cold_ak))]).unwrap_err(),
+        Missing::NotPorted,
+    );
+    assert_eq!(vm.defs.load_transitions(), loads_before);
+    assert_eq!(vm.log.len(), log_before);
     assert_eq!(vm.call(f_hud, Some(ctrl), vec![]).unwrap().ret, Value::Object(None));
     let non_willow_hud = vm.instantiate(base_hud_cls, "PlainHUD").unwrap();
     set_prop(&mut vm, ctrl, "myHUD", Value::Object(Some(non_willow_hud)));
@@ -1808,6 +1819,19 @@ fn cross_crate_wired_natives_and_pack_coordination() {
         vm.native_shadows()
     );
     assert_eq!(vm.call(f_hud, Some(ctrl), vec![]).unwrap().ret, Value::Object(Some(mov)));
+
+    // 5. With HeadlessPresentation ON, direct controller PlayUIAkEvent logs PLAY_UI_AK_EVENT_HEADLESS_LINE without
+    //    loading an unloaded AkEvent (even after route_controller_helpers composed with mission).
+    enable_headless_presentation(&mut vm).unwrap();
+    let loads_before_ak = vm.defs.load_transitions();
+    let log_after_enable = vm.log.len();
+    assert_eq!(
+        vm.call(f_ak, Some(ctrl), vec![Value::Object(Some(cold_ak))]).unwrap().ret,
+        Value::None
+    );
+    assert_eq!(vm.defs.load_transitions(), loads_before_ak);
+    assert_eq!(vm.log.len(), log_after_enable + 1);
+    assert_eq!(vm.log[log_after_enable], crate::bleed_natives::PLAY_UI_AK_EVENT_HEADLESS_LINE);
 }
 
 /// PR #881 r1 finding 3: Reverse registration order (`inventory -> combat` AND `mission -> combat`) under
