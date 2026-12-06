@@ -46,7 +46,7 @@ impl Tail {
 }
 
 /// Where each loaded definition's tail lies: the object -> (filed package id, absolute byte range).
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 
 pub(crate) struct Tails {
     pub(crate) spans: FixedHashMap<ObjRef, (PackageId, Range<usize>)>,

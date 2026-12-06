@@ -35,17 +35,18 @@
 //!   `KillZ` with a weapon. The drop is a record ([`LootDrop`]); the run reports it.
 //!
 //! **Off mode.**
-//! - The installed `DropLootOnDeath` script runs (no override): its loop is world script (architecture R2), and the
-//!   pickup half has no Rust native yet, so what it reaches unported stops it.
-//! - `ItemPool.SpawnBalancedInventoryFromPool` is `NotYet { NotPorted }` before anything is drawn or spawned. The pool
-//!   rule belongs to `ow_items::pools::roll_pool` (W4-POOLS, R2: one implementation), whose shape lacks three inputs
-//!   the native needs (decision 2026-11-16-41 settles W5-EQUIP's contract 2 item by item): it evaluates every value
-//!   with no context source where the native evaluates with `ContextSource` (a value whose context resolver needs the
-//!   source would read silently wrong, not `NotYet`), it takes the variance as registry data where the native gets
-//!   the caller's `GameStageVarianceFormula` object, and it does not report the native's return value (whether the
-//!   gate passed and every pick found a candidate). The caller's stage (a balance snapshot with the call's stage) and
-//!   the draw order (the pool draws on `CrtStream::LootPool`, an item's own roll on its own stream, so spawning after
-//!   the picks draws the same numbers) would not block it.
+//! - The installed `DropLootOnDeath` script runs (no override): its loop is world script (architecture R2).
+//! - `ItemPool.SpawnBalancedInventoryFromPool` follows NATIVE_LOOT.md steps 1-5 with the VM's `ow-attr` evaluator
+//!   (passing `ContextSource`), the world's `BalanceState` item stage cap (`ow_balance::cap::item_stage_cap`),
+//!   `CrtStream::LootPool` draws, optional `GameStageVarianceFormula` adjustment (clamped to pool min/max only on the
+//!   variance path when `bSupportsGameStageVariance` is true), real `Engine.WillowInventory` actor spawns through
+//!   `ow_inventory::spawn::resolve_objects` + `ow_world::actors::spawn` (`SourceDefinitionName`, `SetGameStage`,
+//!   `SetAwesomeLevel`, `InitializeInventory`, `bDropOnDeath`, `bShopsHaveInfiniteQuantity`), rollback destroy on
+//!   failure, and honest `NotYet` if `bEligibleForUncommonWeightMultiplier` meets `Weight_2_Uncommon` (whose PT1/PT2
+//!   multipliers are unread). Every rule stays UNVERIFIED in the running game.
+//! - Each Off `SpawnBalancedInventoryFromPool` call is recorded in [`LootState`] so `run.rs:loot_after` can observe
+//!   the death roll honestly via [`observe_off_drop`] (0-drop kills and >=1-drop kills alike) without overriding
+//!   `WillowPawn.DropLootOnDeath`.
 //!
 //! **The loot-spawn behaviors** (`Behavior_SpawnItems`, `Behavior_SpawnLoot`, `Behavior_SpawnLootAroundPoint`,
 //! `Behavior_SpawnLootAtPoints`, `Behavior_DropItems`) are script classes (`research/native_by_class.json` lists no
@@ -72,7 +73,7 @@ use ow_vm::error::VmError;
 use ow_world::world::BalanceState;
 
 use crate::hit::access::{
-    array, error, error_text, field, get, integer, loaded, number, object_of, path_of, required,
+    array, error, error_text, field, get, integer, label_of, loaded, name_of, number, object_of, path_of, required,
     set_required, truth,
 };
 use crate::hit::{arg_object, evaluate_for, not_implemented, note, with_state};
@@ -98,6 +99,9 @@ const WEIGHT_FLOOR: f32 = 1e-8;
 const MAX_DEPTH: u32 = 16;
 /// The balance chains (`BaseDefinition`): a Rust-only bound, the C++ guards them by the balances in the walk only.
 const MAX_BALANCE_CHAIN: usize = 64;
+/// The largest truncated `Quantity` Off mode draws for; above it the roll is refused before entering the pick loop
+/// (matching `ow_items::pools::MAX_OFF_QUANTITY`, ours, not the game's).
+const MAX_OFF_QUANTITY: i32 = 10_000;
 /// `GetAmmoDropsPerPlayerMultiplier` below the third playthrough (NATIVE_LOOT.md; the later table is unread).
 const AMMO_DROPS_PER_PLAYER_MULTIPLIER: f64 = 1.0;
 /// An item level's bound in the C++ (`std::min(..., 63)`).
@@ -107,6 +111,7 @@ const MAX_ITEM_LEVEL: i32 = 63;
 pub const SETUP: &str = "WillowGame.AIPawnBalanceDefinition.SetupPawnItemPoolList";
 pub const FROM_POOL: &str = "WillowGame.ItemPool.SpawnBalancedInventoryFromPool";
 pub const DROP_LOOT: &str = "WillowGame.WillowPawn.DropLootOnDeath";
+pub const AMMO_DROPS_MULTIPLIER: &str = "WillowGame.BalanceModifierDefinition.GetAmmoDropsPerPlayerMultiplier";
 
 /// The loot-spawn behavior classes, left unregistered (module documentation).
 pub const SPAWN_BEHAVIORS: [&str; 5] = [
@@ -148,6 +153,9 @@ pub struct LootPool {
     pub error: String,
     pub chance: f64,
     pub roll: f64,
+    /// True in Off-mode observation where `DropLootOnDeath` ran as installed script so `chance`/`roll` were not
+    /// observed by the native (`loot_json` emits `null` for both rather than fabricating `0.0`).
+    pub unobserved_chance: bool,
     pub tried: bool,
     pub returned: bool,
     pub items: Vec<LootItem>,
@@ -164,11 +172,30 @@ pub struct LootDrop {
     pub pools: Vec<LootPool>,
 }
 
+/// One recorded Off-mode `ItemPool.SpawnBalancedInventoryFromPool` call made inside an active
+/// `WillowPawn.DropLootOnDeath` invocation (used by [`observe_off_drop`] to emit honest `loot.*` rows without
+/// overriding `WillowPawn.DropLootOnDeath`).
+#[derive(Debug, Clone)]
+struct OffPoolCall {
+    pool: String,
+    returned: bool,
+    items: Vec<(ObjRef, LootItem)>,
+}
+
+/// An active or completed Off-mode `WillowPawn.DropLootOnDeath` invocation on `pawn`.
+#[derive(Debug, Clone)]
+struct OffDropScope {
+    pawn: ObjRef,
+    calls: Vec<OffPoolCall>,
+}
+
 /// The death rolls so far, in order. A VM service ([`enable`]).
 #[non_exhaustive]
 #[derive(Debug, Default)]
 pub struct LootState {
     pub drops: Vec<LootDrop>,
+    off_drop_stack: Vec<OffDropScope>,
+    off_completed_drops: Vec<OffDropScope>,
 }
 
 fn loot_state(vm: &Vm) -> Result<Rc<RefCell<LootState>>, VmError> {
@@ -204,6 +231,8 @@ pub fn clear_drops(vm: &Vm) -> Result<(), VmError> {
         .try_borrow_mut()
         .map_err(|_| VmError::ServiceBorrowed("LootState"))?;
     s.drops.clear();
+    s.off_drop_stack.clear();
+    s.off_completed_drops.clear();
     Ok(())
 }
 
@@ -236,10 +265,13 @@ pub fn enable(vm: &mut Vm) -> Result<(), VmError> {
     if vm.service::<LootState>().is_some() {
         return Ok(());
     }
-    let natives: [(&str, NativeFn); 2] = [
+    let mut natives: Vec<(&str, NativeFn)> = vec![
         (FROM_POOL, Rc::new(spawn_from_pool_native)),
         (SETUP, Rc::new(setup_native)),
     ];
+    if vm.parity == ParityMode::Off {
+        natives.push((AMMO_DROPS_MULTIPLIER, Rc::new(ammo_drops_multiplier_native)));
+    }
     let mut bound = Vec::new();
     for (path, f) in natives {
         let Some((id, key)) = declared_native(vm, path) else {
@@ -263,6 +295,17 @@ pub fn enable(vm: &mut Vm) -> Result<(), VmError> {
             Err(e) => return Err(e),
         }
         seed(vm, DEFAULT_SEED);
+    } else {
+        // Off: keep the installed DropLootOnDeath script, wrapping it solely to scope Off pool-call observation to
+        // completed DropLootOnDeath invocations (never overriding or altering script execution).
+        let is_script = vm
+            .find_function(DROP_LOOT)
+            .ok()
+            .and_then(|f| vm.function(f))
+            .is_some_and(|d| !d.is_native());
+        if is_script {
+            vm.wrap_script(DROP_LOOT, Rc::new(drop_loot_off_wrap))?;
+        }
     }
     vm.add_service(LootState::default())?;
     Ok(())
@@ -516,6 +559,7 @@ struct Candidate {
     balance: Option<ObjRef>,
     manufacturer: Option<ObjRef>,
     word: i32,
+    stage: i32,
     weight: f32,
     drop: bool,
 }
@@ -971,6 +1015,7 @@ fn expand_balance(
                     balance: Some(original),
                     manufacturer: Some(manufacturer),
                     word,
+                    stage: s,
                     weight,
                     drop: true,
                 });
@@ -1096,6 +1141,7 @@ fn spawn_from_pool(
                     balance: None,
                     manufacturer: None,
                     word: 0,
+                    stage: 0,
                     weight,
                     drop,
                 });
@@ -1180,24 +1226,750 @@ fn spawn_from_pool(
     Ok(ok)
 }
 
-/// The Off-mode answer of the pool native (module documentation).
-fn off_mode_pool() -> VmError {
-    NotYet::not_ported(
-        "ItemPool.SpawnBalancedInventoryFromPool in Off mode: ow_items::pools::roll_pool evaluates with no context \
-         source where the native evaluates with ContextSource, takes the variance as registry data where the native \
-         gets the caller's GameStageVarianceFormula object, and does not report the native's return value (whether \
-         the gate passed and every pick found a candidate); contract items for W4-POOLS (decision 2026-11-16-41)",
+/// The world's item stage cap in Off mode (`ow_balance::cap::item_stage_cap`, NATIVE_LOOT.md "Level cap").
+/// Preserves `BalanceError::NotYet` (such as UVHM with incomplete level-cap packs) as typed `VmError::NotYet`.
+fn off_level_cap(vm: &Vm) -> Result<i32, VmError> {
+    let state = vm.service::<BalanceState>().ok_or_else(|| {
+        VmError::from(NotYet::layer_absent(
+            "the world's balance state (the item stage cap)",
+            "ow-world (World::new)",
+            RECORD,
+        ))
+    })?;
+    let s = state
+        .try_borrow()
+        .map_err(|_| VmError::ServiceBorrowed("BalanceState"))?;
+    let snap = &s.snapshot;
+    let cap = ow_balance::cap::item_stage_cap(snap.playthrough, snap.op, snap.level_cap_packs).map_err(|e| match e {
+        ow_balance::types::BalanceError::NotYet(ny) => VmError::NotYet(ny),
+        other => error(format!("{UNIT}: {other}")),
+    })?;
+    Ok(cap.0)
+}
+
+/// `BalanceModifierDefinition.GetAmmoDropsPerPlayerMultiplier(Context, GameStage)` in `ParityMode::Off`
+/// (`NATIVE_LOOT.md` "BalanceModifierDefinition natives", `NATIVE_L3_L5_TAIL.md` §5, UNVERIFIED in game):
+/// returns `1.0` for playthroughs 1–2 (`playthrough.index() < 2`), typed `NotRead` from playthrough 3
+/// (`playthrough.index() >= 2`, unread `BalanceModifiers` table), and `LayerAbsent` when `BalanceState` is missing.
+/// Load-free and write-free.
+fn ammo_drops_multiplier_native(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    let state = c.vm.service::<BalanceState>().ok_or_else(|| {
+        VmError::from(NotYet::layer_absent(
+            "the world's balance state (playthrough index for GetAmmoDropsPerPlayerMultiplier)",
+            "ow-world (World::new)",
+            RECORD,
+        ))
+    })?;
+    let pt = state
+        .try_borrow()
+        .map_err(|_| VmError::ServiceBorrowed("BalanceState"))?
+        .snapshot
+        .playthrough;
+    if pt.index() < 2 {
+        return Ok(Value::Float(1.0));
+    }
+    Err(NotYet::not_read(
+        "BalanceModifierDefinition.GetAmmoDropsPerPlayerMultiplier: playthrough >= 2 BalanceModifiers table",
         RECORD,
     )
-    .into()
+    .into())
+}
+
+/// Script wrapper for `WillowPawn.DropLootOnDeath` in `ParityMode::Off`: never overrides or modifies script execution,
+/// only brackets each invocation with a [`LootState`] scope so [`observe_off_drop`] observes exclusively pool calls
+/// made by a completed `DropLootOnDeath` invocation on that pawn.
+fn drop_loot_off_wrap(
+    vm: &mut Vm,
+    this: Option<ObjRef>,
+    body: &mut ow_vm::api::ScriptBody<'_>,
+) -> Result<ow_vm::api::CallResult, VmError> {
+    let Some(pawn) = this else {
+        return body(vm);
+    };
+    if vm.parity != ParityMode::Off {
+        return body(vm);
+    }
+    let Some(state) = vm.service::<LootState>() else {
+        return body(vm);
+    };
+    {
+        let mut s = state
+            .try_borrow_mut()
+            .map_err(|_| VmError::ServiceBorrowed("LootState"))?;
+        s.off_drop_stack.push(OffDropScope {
+            pawn,
+            calls: Vec::new(),
+        });
+    }
+    let res = body(vm);
+    let popped = {
+        let mut s = state
+            .try_borrow_mut()
+            .map_err(|_| VmError::ServiceBorrowed("LootState"))?;
+        s.off_drop_stack.pop()
+    };
+    if res.is_ok()
+        && let Some(scope) = popped
+    {
+        let mut s = state
+            .try_borrow_mut()
+            .map_err(|_| VmError::ServiceBorrowed("LootState"))?;
+        s.off_completed_drops.push(scope);
+    }
+    res
+}
+
+/// Inserts a candidate into `candidates` in `BalancedItems` order; an entry identical in all identity fields replaces
+/// its weight in place (NATIVE_LOOT.md step 3, UNVERIFIED).
+fn push_candidate_dedup(candidates: &mut Vec<Candidate>, cand: Candidate) {
+    if let Some(existing) = candidates.iter_mut().find(|c| {
+        c.pool == cand.pool
+            && c.balance == cand.balance
+            && c.manufacturer == cand.manufacturer
+            && c.word == cand.word
+            && c.stage == cand.stage
+            && c.drop == cand.drop
+    }) {
+        existing.weight = cand.weight;
+    } else {
+        candidates.push(cand);
+    }
+}
+
+/// Evaluates `MinGameStageRequirement` / `MaxGameStageRequirement` of `pool` with `source` (unset = 0).
+fn pool_stage_bound(vm: &mut Vm, pool: ObjRef, name: &str, source: Option<ObjRef>) -> Result<i32, VmError> {
+    let value = match get(vm, pool, name)? {
+        Some(attribute) => attribute_value(vm, &attribute, source)?,
+        None => None,
+    };
+    Ok(value.map_or(0, trunc_i32))
+}
+
+/// Whether `stage` and `cap` pass a pool's `(min_stage, max_stage)` window (NATIVE_LOOT.md step 2).
+fn stage_window_passes(min_stage: i32, max_stage: i32, stage: i32, cap: i32) -> bool {
+    (min_stage == 0 || (min_stage <= stage && min_stage <= cap)) && (max_stage == 0 || stage <= max_stage)
+}
+
+/// Reachability half of the Off-mode pool gate (NATIVE_LOOT.md step 2, UNVERIFIED): checks whether `entries` of `pool`
+/// reaches at least one nested eligible pool (cycle-guarded) or balance entry, with no RNG draws and without
+/// re-evaluating `pool`'s own stage bounds.
+#[allow(clippy::too_many_arguments)]
+fn pool_has_reachable_entry_off(
+    vm: &mut Vm,
+    pool: ObjRef,
+    entries: &Value,
+    stage: i32,
+    cap: i32,
+    source: Option<ObjRef>,
+    depth: u32,
+    seen: &mut Vec<ObjRef>,
+) -> Result<bool, VmError> {
+    seen.push(pool);
+    let mut reachable = false;
+    for entry in items(entries) {
+        if let Some(nested) = field(vm, &entry, "ItmPoolDefinition")
+            && let Some(inner) = load(vm, &nested)?
+        {
+            let non_empty = get(vm, inner, "BalancedItems")?.is_some_and(|e| !items(&e).is_empty());
+            if non_empty && pool_passes_off(vm, inner, stage, cap, source, depth + 1, seen)? {
+                reachable = true;
+                break;
+            }
+        }
+        if field(vm, &entry, "InvBalanceDefinition").as_ref().and_then(object_of).is_some() {
+            reachable = true;
+            break;
+        }
+    }
+    seen.pop();
+    Ok(reachable)
+}
+
+/// Off-mode pool gate (NATIVE_LOOT.md step 2, UNVERIFIED): stage window check + reachability of at least one nested
+/// pool (cycle-guarded) or balance entry, with no RNG draws.
+fn pool_passes_off(
+    vm: &mut Vm,
+    pool: ObjRef,
+    stage: i32,
+    cap: i32,
+    source: Option<ObjRef>,
+    depth: u32,
+    seen: &mut Vec<ObjRef>,
+) -> Result<bool, VmError> {
+    if depth > MAX_DEPTH || seen.contains(&pool) {
+        return Ok(false);
+    }
+    let minimum = pool_stage_bound(vm, pool, "MinGameStageRequirement", source)?;
+    let maximum = pool_stage_bound(vm, pool, "MaxGameStageRequirement", source)?;
+    if !stage_window_passes(minimum, maximum, stage, cap) {
+        return Ok(false);
+    }
+    let Some(entries) = get(vm, pool, "BalancedItems")? else {
+        return Ok(false);
+    };
+    pool_has_reachable_entry_off(vm, pool, &entries, stage, cap, source, depth, seen)
+}
+
+/// Calls method `name` on spawned inventory `o` (NATIVE_LOOT.md step 5.4).
+fn call_inventory_method(vm: &mut Vm, o: ObjRef, name: &str, args: Vec<Value>) -> Result<(), VmError> {
+    let (class, state) = {
+        let x = vm.space.heap.get(o)?;
+        (x.class, x.state)
+    };
+    let f = vm
+        .find_method(class, name, state)?
+        .ok_or_else(|| error(format!("{UNIT}: the inventory has no {name}")))?;
+    vm.call(f, Some(o), args)?;
+    Ok(())
+}
+
+/// Destroys a spawned inventory on rollback; returns `Err` naming why `Actor.Destroy` could not finish cleanly.
+/// Even when `Actor.Destroy` refuses or aborts during script execution (for example when `Destroyed()` hits
+/// `VmError::StepLimit`), falls back to [`ow_world::actors::teardown_for_rollback`] so the rolled-back actor is
+/// guaranteed unregistered from `Actors` and world services.
+fn destroy_spawned(vm: &mut Vm, item: ObjRef) -> Result<(), String> {
+    let err = match ow_world::actors::destroy(vm, item) {
+        Ok(true) => match ow_world::actors::needs_rollback_teardown(vm, item) {
+            Ok(false) => {
+                // Even when `Actor.Destroy` completed normally, a succeeding `Destroyed()` or `LostChild()` callback
+                // could have created a `Base`/`Attached` link after `destroy_preflight` checked them; clean both sides
+                // script-free so no surviving actor keeps a dangling link to the destroyed item.
+                return ow_world::actors::unlink_base_and_attached_for_rollback(vm, item).map_err(|e| {
+                    format!(
+                        "unlinking Base/Attached of the destroyed actor: {}",
+                        error_text(&e)
+                    )
+                });
+            }
+            Ok(true) => format!(
+                "the spawned {} had bDeleteMe set without completing Actor.Destroy",
+                ow_attr::eval::class_path(&vm.space, item)
+            ),
+            Err(e) => format!("checking teardown state of the spawned actor: {}", error_text(&e)),
+        },
+        Ok(false) => format!(
+            "the world refused to destroy the spawned {}",
+            ow_attr::eval::class_path(&vm.space, item)
+        ),
+        Err(e) => format!("destroying the spawned actor: {}", error_text(&e)),
+    };
+    match ow_world::actors::teardown_for_rollback(vm, item) {
+        Ok(()) => Err(err),
+        Err(teardown_err) => Err(format!(
+            "{err}; forced rollback teardown also failed: {}",
+            error_text(&teardown_err)
+        )),
+    }
+}
+
+/// Preserves a typed `VmError::NotYet` (keeping `missing` and `record`) when reporting that rollback cleanup also
+/// failed; wraps non-`NotYet` errors as unit script errors.
+fn with_cleanup_failure(e: VmError, why: String) -> VmError {
+    match e {
+        VmError::NotYet(mut ny) => {
+            ny.what = format!("{} (cleanup also failed: {why})", ny.what).into();
+            VmError::NotYet(ny)
+        }
+        other => error(format!("{UNIT}: {} (cleanup also failed: {why})", error_text(&other))),
+    }
+}
+
+/// Reads the initialized item's actual level (`ExpLevel` if set on the initialized actor, otherwise `exp_level_for`
+/// without the C++ Reference 63 cap — `exp_level_rule` already caps high-16-bit packed grades at 63 while preserving
+/// interpolated UVHM stages above 63).
+fn actual_item_level(
+    vm: &mut Vm,
+    item: ObjRef,
+    balance: ObjRef,
+    manufacturer: ObjRef,
+    word: i32,
+) -> Result<i32, VmError> {
+    if let Some(v) = get(vm, item, "ExpLevel")? {
+        let lv = crate::hit::access::low_i32(integer(&v));
+        if lv > 0 {
+            return Ok(lv);
+        }
+    }
+    exp_level_for(vm, balance, manufacturer, word, &mut Vec::new())
+}
+
+/// Spawns one real `Engine.WillowInventory` actor for a picked pool candidate (NATIVE_LOOT.md step 5, UNVERIFIED).
+/// Returns `Ok(None)` when the definition lacks a `WillowInventory` `InventoryClass` or `spawn` returns `None`.
+#[allow(clippy::too_many_arguments)]
+fn spawn_one_pool_off(
+    vm: &mut Vm,
+    pool: ObjRef,
+    balance: ObjRef,
+    manufacturer: ObjRef,
+    word: i32,
+    candidate_stage: i32,
+    awesome: i32,
+    source: Option<ObjRef>,
+    drop_on_death: bool,
+) -> Result<Option<(ObjRef, LootItem)>, VmError> {
+    let Some(definition) = inventory_definition_for(vm, balance, manufacturer, word, &mut Vec::new())? else {
+        return Ok(None);
+    };
+    let Some(resolved) = ow_inventory::spawn::resolve_objects(vm, definition, manufacturer, candidate_stage, word)?
+    else {
+        return Ok(None);
+    };
+    let actors = ow_world::actors::actors_of(vm)?;
+    let spawner = {
+        let a = actors
+            .try_borrow()
+            .map_err(|_| VmError::ServiceBorrowed("Actors"))?;
+        a.world_info().ok_or_else(|| {
+            VmError::from(NotYet::layer_absent(
+                "the level's WorldInfo (the spawner of an item actor)",
+                "the map load",
+                RECORD,
+            ))
+        })?
+    };
+    let pool_name = vm.space.heap.get(pool)?.name;
+    let infinite = flag(vm, definition, "bShopsHaveInfiniteQuantity")? || flag(vm, pool, "bShopsHaveInfiniteQuantity")?;
+    let spawned_res = ow_world::actors::spawn_tracking_inserted(
+        vm,
+        spawner,
+        &ow_world::actors::SpawnRequest::new(Some(resolved.class)),
+    );
+    let item = match spawned_res {
+        Ok(ow_world::actors::SpawnTracked::Live(item)) => item,
+        Ok(ow_world::actors::SpawnTracked::NotInserted) => return Ok(None),
+        Ok(ow_world::actors::SpawnTracked::DestroyedDuringBeginPlay(actor)) => {
+            // A succeeding `PreBeginPlay`, `PostBeginPlay`, or `SetInitialState` that sets `bDeleteMe = true` without
+            // completing `Actor.Destroy` causes `after_insertion` to return `None` while the actor remains registered
+            // in `Actors` and live in the heap: tear it down script-free before returning `Ok(None)`. If `Actor.Destroy`
+            // did complete normally, still sweep any `Base`/`Attached` link a `Destroyed()`/`LostChild()` callback may
+            // have left on surviving actors.
+            if ow_world::actors::needs_rollback_teardown(vm, actor)? {
+                ow_world::actors::teardown_for_rollback(vm, actor)?;
+            } else {
+                ow_world::actors::unlink_base_and_attached_for_rollback(vm, actor)?;
+            }
+            return Ok(None);
+        }
+        Err((Some(actor), e)) => {
+            // `ow_world::actors::spawn_tracking_inserted` returns the exact actor handle inserted before failure;
+            // roll back ONLY that handle (never slice `Actors.list` from a saved offset, since callbacks may destroy
+            // earlier actors or spawn unrelated actors before failing). Check actual registry/heap teardown state
+            // rather than `bDeleteMe` alone so a callback setting `bDeleteMe = true` without destroying cannot bypass
+            // rollback.
+            match ow_world::actors::needs_rollback_teardown(vm, actor) {
+                Ok(false) => {
+                    if let Err(unlink_err) = ow_world::actors::unlink_base_and_attached_for_rollback(vm, actor) {
+                        return Err(with_cleanup_failure(
+                            e,
+                            format!(
+                                "unlinking Base/Attached of the destroyed actor: {}",
+                                error_text(&unlink_err)
+                            ),
+                        ));
+                    }
+                }
+                Ok(true) => {
+                    if let Err(why) = destroy_spawned(vm, actor) {
+                        return Err(with_cleanup_failure(e, why));
+                    }
+                }
+                Err(check_err) => {
+                    return Err(with_cleanup_failure(
+                        e,
+                        format!("checking rollback teardown state: {}", error_text(&check_err)),
+                    ));
+                }
+            }
+            return Err(e);
+        }
+        Err((None, e)) => return Err(e),
+    };
+    let filled = (|| -> Result<i32, VmError> {
+        crate::hit::access::set(vm, item, "SourceDefinitionName", Value::Name(pool_name))?;
+        call_inventory_method(vm, item, "SetGameStage", vec![Value::Int(resolved.stage)])?;
+        call_inventory_method(vm, item, "SetAwesomeLevel", vec![Value::Int(awesome)])?;
+        ow_world::actors::send_event(
+            vm,
+            item,
+            "InitializeInventory",
+            vec![
+                Value::Object(Some(balance)),
+                Value::Object(Some(resolved.manufacturer)),
+                Value::Int(resolved.grade_or_level),
+                Value::Object(source),
+            ],
+        )?;
+        set_required(vm, item, "bDropOnDeath", Value::Bool(drop_on_death), UNIT)?;
+        crate::hit::access::set(vm, item, "bShopsHaveInfiniteQuantity", Value::Bool(infinite))?;
+        actual_item_level(vm, item, balance, manufacturer, word)
+    })();
+    let level = match filled {
+        Ok(level) => level,
+        Err(e) => {
+            return match destroy_spawned(vm, item) {
+                Ok(()) => Err(e),
+                Err(why) => Err(with_cleanup_failure(e, why)),
+            };
+        }
+    };
+    let class_path = vm
+        .space
+        .classes
+        .get_layout(resolved.class)
+        .map(|l| l.path().as_str().to_string())
+        .unwrap_or_default();
+    let record = LootItem {
+        pool: label_of(vm, Some(pool)),
+        balance: label_of(vm, Some(balance)),
+        manufacturer: label_of(vm, Some(manufacturer)),
+        class_name: leaf(&class_path).to_string(),
+        class: Some(resolved.class),
+        level,
+        drop_on_death,
+        dropped: false,
+    };
+    Ok(Some((item, record)))
+}
+
+/// Off-mode `ItemPool.SpawnBalancedInventoryFromPool` (NATIVE_LOOT.md steps 1-5, UNVERIFIED).
+/// Appends spawned `(actor, LootItem)` pairs to `out`; returns whether the gate passed and every pick succeeded.
+#[allow(clippy::too_many_arguments)]
+fn spawn_from_pool_off(
+    vm: &mut Vm,
+    pool: ObjRef,
+    stage: i32,
+    awesome: i32,
+    source: Option<ObjRef>,
+    variance_formula: Option<ObjRef>,
+    outer_chance: f32,
+    may_drop: bool,
+    out: &mut Vec<(ObjRef, LootItem)>,
+    depth: u32,
+    active_pools: &mut Vec<ObjRef>,
+    remaining_picks: &mut u32,
+) -> Result<bool, VmError> {
+    if depth > MAX_DEPTH {
+        return Err(error(format!("{UNIT}: item pools nest too deep")));
+    }
+    if active_pools.contains(&pool) {
+        return Err(error(format!(
+            "{UNIT}: item pool {} includes itself",
+            path_of(vm, Some(pool))
+        )));
+    }
+    let pool = loaded(vm, pool)?;
+    let cap = off_level_cap(vm)?;
+    let quantity_val = required(vm, pool, "Quantity", UNIT)?;
+    let quantity = trunc_i32(evaluate_for(vm, &quantity_val, source)?);
+    if quantity > MAX_OFF_QUANTITY {
+        return Err(error(format!(
+            "{UNIT}: item pool {} Quantity {quantity} exceeds bound {MAX_OFF_QUANTITY}",
+            label_of(vm, Some(pool))
+        )));
+    }
+    let min_stage = pool_stage_bound(vm, pool, "MinGameStageRequirement", source)?;
+    let max_stage = pool_stage_bound(vm, pool, "MaxGameStageRequirement", source)?;
+    if !stage_window_passes(min_stage, max_stage, stage, cap) {
+        return Ok(false);
+    }
+    let Some(entries) = get(vm, pool, "BalancedItems")? else {
+        return Ok(false);
+    };
+    if !pool_has_reachable_entry_off(vm, pool, &entries, stage, cap, source, depth, &mut active_pools.clone())? {
+        return Ok(false);
+    }
+    let eligible_uncommon = flag(vm, pool, "bEligibleForUncommonWeightMultiplier")?;
+    let supports_variance = match get(vm, pool, "bSupportsGameStageVariance")? {
+        Some(v) => truth(vm, &v),
+        None => true,
+    };
+    active_pools.push(pool);
+    let result = (|| -> Result<bool, VmError> {
+        let mut candidates: Vec<Candidate> = Vec::new();
+        for entry in items(&entries) {
+            let nested = field(vm, &entry, "ItmPoolDefinition");
+            let balance = field(vm, &entry, "InvBalanceDefinition");
+            let drop = field(vm, &entry, "bDropOnDeath").is_some_and(|d| truth(vm, &d));
+            let mut inner = match nested {
+                Some(n) => load(vm, &n)?,
+                None => None,
+            };
+            if let Some(i) = inner
+                && !get(vm, i, "BalancedItems")?.is_some_and(|e| !items(&e).is_empty())
+            {
+                inner = None;
+            }
+            if let Some(inner) = inner {
+                if eligible_uncommon
+                    && let Some(prob) = field(vm, &entry, "Probability")
+                    && let Some(init_def) = field(vm, &prob, "InitializationDefinition").as_ref().and_then(object_of)
+                    && name_of(vm, init_def).eq_ignore_ascii_case("Weight_2_Uncommon")
+                {
+                    return Err(NotYet::not_read(
+                        "ItemPool.SpawnBalancedInventoryFromPool: bEligibleForUncommonWeightMultiplier \
+                         (GetUncommonChestItemPoolWeightMultiplier PT1/PT2 values)",
+                        RECORD,
+                    )
+                    .into());
+                }
+                let weight = evaluate_field(vm, &entry, "Probability", source)?;
+                let w = if pool_passes_off(vm, inner, stage, cap, source, depth + 1, &mut active_pools.clone())? {
+                    weight
+                } else {
+                    0.0
+                };
+                if w > WEIGHT_FLOOR {
+                    push_candidate_dedup(
+                        &mut candidates,
+                        Candidate {
+                            pool: Some(inner),
+                            balance: None,
+                            manufacturer: None,
+                            word: 0,
+                            stage: 0,
+                            weight: w,
+                            drop,
+                        },
+                    );
+                }
+            } else if let Some(b) = balance
+                && let Some(loaded_balance) = load(vm, &b)?
+            {
+                let weight = evaluate_field(vm, &entry, "Probability", source)?;
+                let entry_stage = if supports_variance && let Some(vf) = variance_formula {
+                    let vf = loaded(vm, vf)?;
+                    let init = ow_attr::api::InitData {
+                        base_value_constant: 0.0,
+                        base_value_attribute: None,
+                        initialization_definition: Some(vf),
+                        base_value_scale_constant: 1.0,
+                    };
+                    let attrs = vm.attrs.clone();
+                    let raw = attrs.evaluate_init(&init, source, None, &mut EvalCx::new(vm))?;
+                    let delta = trunc_i32(raw);
+                    let mut adj = stage.saturating_add(delta);
+                    adj = if stage > 0 { adj.max(1) } else { adj.max(0) };
+                    if min_stage > 0 {
+                        adj = adj.max(min_stage);
+                    }
+                    if max_stage > 0 {
+                        adj = adj.min(max_stage);
+                    }
+                    adj
+                } else {
+                    stage
+                };
+                let expanded = expand_balance(vm, loaded_balance, entry_stage, cap, source)?;
+                let n = expanded.len() as f32;
+                for mut c in expanded {
+                    c.weight = c.weight * weight / n;
+                    c.drop = drop;
+                    if c.weight > WEIGHT_FLOOR {
+                        push_candidate_dedup(&mut candidates, c);
+                    }
+                }
+            }
+        }
+        let total = candidates.iter().fold(0.0f32, |t, c| t + c.weight);
+        let mut ok = true;
+        let start_len = out.len();
+        for _ in 0..quantity.max(0) {
+            let step: Result<bool, VmError> = (|| {
+                if *remaining_picks == 0 {
+                    return Err(error(format!(
+                        "{UNIT}: item pool {} exceeded total pick budget {MAX_OFF_QUANTITY}",
+                        label_of(vm, Some(pool))
+                    )));
+                }
+                *remaining_picks -= 1;
+                if candidates.is_empty() {
+                    return Ok(false);
+                }
+                let r = total * f32::from(vm.rng.crt(OFF_STREAM).rand15()) / 32_767.0;
+                let mut sum = 0.0f32;
+                let mut picked = None;
+                for c in &candidates {
+                    if r >= sum && r <= sum + c.weight {
+                        picked = Some(c.clone());
+                        break;
+                    }
+                    sum += c.weight;
+                }
+                let Some(picked) = picked else {
+                    return Ok(false);
+                };
+                if let Some(inner) = picked.pool {
+                    let next_outer = if total > 0.0 {
+                        picked.weight * outer_chance / total
+                    } else {
+                        0.0
+                    };
+                    // Nested call's bool return is ignored by caller (NATIVE_LOOT.md step 4).
+                    spawn_from_pool_off(
+                        vm,
+                        inner,
+                        stage,
+                        awesome,
+                        source,
+                        variance_formula,
+                        next_outer,
+                        picked.drop && may_drop,
+                        out,
+                        depth + 1,
+                        active_pools,
+                        remaining_picks,
+                    )
+                    .map(|_| true)
+                } else if let (Some(balance), Some(manufacturer)) = (picked.balance, picked.manufacturer) {
+                    match spawn_one_pool_off(
+                        vm,
+                        pool,
+                        balance,
+                        manufacturer,
+                        picked.word,
+                        picked.stage,
+                        awesome,
+                        source,
+                        picked.drop && may_drop,
+                    ) {
+                        Ok(Some(pair)) => {
+                            out.push(pair);
+                            Ok(true)
+                        }
+                        Ok(None) => Ok(false),
+                        Err(e) => Err(e),
+                    }
+                } else {
+                    Ok(false)
+                }
+            })();
+            match step {
+                Ok(true) => {}
+                Ok(false) => ok = false,
+                Err(e) => {
+                    let mut failures = Vec::new();
+                    for (actor, _) in out.drain(start_len..) {
+                        if let Err(why) = destroy_spawned(vm, actor) {
+                            failures.push(why);
+                        }
+                    }
+                    if failures.is_empty() {
+                        return Err(e);
+                    }
+                    return Err(with_cleanup_failure(e, failures.join("; ")));
+                }
+            }
+        }
+        Ok(ok)
+    })();
+    active_pools.pop();
+    result
+}
+
+fn check_loot_state_borrowable(vm: &Vm) -> Result<(), VmError> {
+    if let Some(state) = vm.service::<LootState>() {
+        state
+            .try_borrow_mut()
+            .map(|_| ())
+            .map_err(|_| VmError::ServiceBorrowed("LootState"))
+    } else {
+        Ok(())
+    }
+}
+
+/// Off-mode entry point of `ItemPool.SpawnBalancedInventoryFromPool`: snapshots [`ow_world::pools::Counters`] so any
+/// `NotYet` after committed writes, RNG draws, or definition loads carries `after_partial_writes`, validates `LootState`
+/// borrowability and scalar out-arg writability before loading or rolling, enforces a single shared pick budget across
+/// nested pools, rechecks `LootState` borrowability before committing `set_out`, rolls back spawned actors on failure,
+/// and records calls strictly when inside an active `DropLootOnDeath` scope.
+fn spawn_from_pool_native_off(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    let before = ow_world::pools::Counters::read(c.vm);
+    let res = (|| -> Result<Value, VmError> {
+        check_loot_state_borrowable(c.vm)?;
+        let Some(pool) = arg_object(c, 0)? else {
+            return Ok(Value::Bool(false));
+        };
+        let may_drop = !c.has(7) || matches!(c.arg(7)?, Value::None) || truth(c.vm, c.arg(7)?);
+        let stage = crate::hit::access::low_i32(integer(c.arg(1)?));
+        let awesome = crate::hit::access::low_i32(integer(c.arg(2)?));
+        let source = arg_object(c, 3)?;
+        let mut spawned = match c.arg(4)? {
+            v @ Value::Array(_) => items(v),
+            _ => Vec::new(),
+        };
+        let variance_formula = if c.has(5) { arg_object(c, 5)? } else { None };
+        let outer_chance = if c.has(6) && !matches!(c.arg(6)?, Value::None) {
+            number(c.arg(6)?) as f32
+        } else {
+            1.0
+        };
+        if let Some(dim) = c.arg_out_array_dim(4)
+            && dim != 1
+        {
+            return Err(error(format!(
+                "{UNIT}: out SpawnedInventory aliases storage declared with array_dim == {dim}, not scalar (array_dim == 1)"
+            )));
+        }
+        c.check_out(4, &Value::array(spawned.clone()))?;
+        let pool = loaded(c.vm, pool)?;
+        let mut made: Vec<(ObjRef, LootItem)> = Vec::new();
+        let mut remaining_picks = MAX_OFF_QUANTITY as u32;
+        let ok = spawn_from_pool_off(
+            c.vm,
+            pool,
+            stage,
+            awesome,
+            source,
+            variance_formula,
+            outer_chance,
+            may_drop,
+            &mut made,
+            0,
+            &mut Vec::new(),
+            &mut remaining_picks,
+        )?;
+        for (actor, _) in &made {
+            spawned.push(Value::Object(Some(*actor)));
+        }
+        // Recheck LootState borrowability BEFORE committing `set_out` to catch any borrow acquired during callbacks,
+        // so recording after `set_out` is infallible (and a borrow failure rolls back `made` cleanly first).
+        let commit_res = check_loot_state_borrowable(c.vm).and_then(|()| c.set_out(4, Value::array(spawned)));
+        if let Err(e) = commit_res {
+            let mut failures = Vec::new();
+            for (actor, _) in made {
+                if let Err(why) = destroy_spawned(c.vm, actor) {
+                    failures.push(why);
+                }
+            }
+            if failures.is_empty() {
+                return Err(e);
+            }
+            return Err(with_cleanup_failure(e, failures.join("; ")));
+        }
+        if let Some(state) = c.vm.service::<LootState>() {
+            let mut guard = state.borrow_mut();
+            if let Some(active) = guard.off_drop_stack.last_mut()
+                && source == Some(active.pawn)
+            {
+                active.calls.push(OffPoolCall {
+                    pool: label_of(c.vm, Some(pool)),
+                    returned: ok,
+                    items: made,
+                });
+            }
+        }
+        Ok(Value::Bool(ok))
+    })();
+    res.map_err(|e| ow_world::pools::after_counted_writes(c.vm, before, e))
 }
 
 /// `ItemPool.SpawnBalancedInventoryFromPool(Definition, GameStage, AwesomeLevel, ContextSource, out
 /// SpawnedInventory, GameStageVarianceFormula, OuterPoolChance, bInventoryMayDropOnDeath)` (static; module
-/// documentation). Reference: the C++ stand-in inventories; Off: `NotYet` before anything is drawn.
+/// documentation). Reference: the C++ stand-in inventories; Off: NATIVE_LOOT.md steps 1-5 with real
+/// `Engine.WillowInventory` actor spawns and `DropLootOnDeath`-scoped `LootState` observation.
 fn spawn_from_pool_native(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     if c.vm.parity == ParityMode::Off {
-        return Err(off_mode_pool());
+        return spawn_from_pool_native_off(c);
     }
     let Some(pool) = arg_object(c, 0)? else {
         return Ok(Value::Bool(false));
@@ -1232,6 +2004,107 @@ fn spawn_from_pool_native(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     }
     c.set_out(4, Value::array(spawned))?;
     Ok(Value::Bool(ok))
+}
+
+/// Observes completed `WillowPawn.DropLootOnDeath` invocations on `pawn` in `ParityMode::Off` without overriding the
+/// installed script: drains completed `DropLootOnDeath` scopes recorded for `pawn`, counts dropped items strictly by
+/// live (`!bDeleteMe`) `WillowGame.WillowPickup` actors whose `Inventory` points to each spawned item, records each
+/// [`LootDrop`] in [`LootState`], and returns the last observed drop (if any). Returns `Ok(None)` in
+/// `ParityMode::Reference` or when no `DropLootOnDeath` invocation completed on `pawn`.
+pub fn observe_off_drop(vm: &mut Vm, pawn: ObjRef) -> Result<Option<LootDrop>, VmError> {
+    if vm.parity != ParityMode::Off {
+        return Ok(None);
+    }
+    let has_completed = {
+        let s = loot_state(vm)?;
+        let s = s
+            .try_borrow()
+            .map_err(|_| VmError::ServiceBorrowed("LootState"))?;
+        s.off_completed_drops.iter().any(|scope| scope.pawn == pawn)
+    };
+    if !has_completed {
+        return Ok(None);
+    }
+    // Perform all fallible reads BEFORE draining `off_completed_drops`, so a transient failure (such as a temporarily
+    // borrowed `CombatState`) preserves the completed scopes for a subsequent retry.
+    let stage = get(vm, pawn, "GameStageForSpawnedInventory")?
+        .as_ref()
+        .map_or(0, |v| crate::hit::access::low_i32(integer(v)));
+    let awesome = get(vm, pawn, "AwesomeLevel")?
+        .as_ref()
+        .map_or(0, |v| crate::hit::access::low_i32(integer(v)));
+    let world = with_state(vm, |s| s.world)?;
+    let z = match get(vm, pawn, "Location")? {
+        Some(location) => field(vm, &location, "Z"),
+        None => None,
+    };
+    let kill_z = match world {
+        Some(w) => get(vm, w, "KillZ")?,
+        None => None,
+    };
+    let below_kill_z = below_kill_z(z.as_ref().map(number), kill_z.as_ref().map(number));
+
+    // Count dropped pickups honestly: a spawned inventory item is dropped iff a live (`!bDeleteMe`)
+    // `WillowGame.WillowPickup` actor currently holds it in `Inventory`.
+    let mut live_pickup_inventories: Vec<ObjRef> = Vec::new();
+    if let Some(pickup_cls) = vm.space.classes.by_path("WillowGame.WillowPickup") {
+        let pickups: Vec<ObjRef> = vm.space.heap.live(&vm.space.classes, pickup_cls).collect();
+        for p in pickups {
+            if !flag(vm, p, "bDeleteMe").unwrap_or(false)
+                && let Some(inv) = get(vm, p, "Inventory")?.as_ref().and_then(object_of)
+            {
+                live_pickup_inventories.push(inv);
+            }
+        }
+    }
+
+    // All fallible reads succeeded; borrow `LootState` mutably once to drain matching scopes and append reports.
+    let s = loot_state(vm)?;
+    let mut s = s
+        .try_borrow_mut()
+        .map_err(|_| VmError::ServiceBorrowed("LootState"))?;
+    let mut completed = Vec::new();
+    let mut rest = Vec::new();
+    for scope in s.off_completed_drops.drain(..) {
+        if scope.pawn == pawn {
+            completed.push(scope);
+        } else {
+            rest.push(scope);
+        }
+    }
+    s.off_completed_drops = rest;
+
+    let mut last_drop = None;
+    for scope in completed {
+        let mut pools = Vec::with_capacity(scope.calls.len());
+        for call in scope.calls {
+            let mut items = Vec::with_capacity(call.items.len());
+            for (actor, mut item) in call.items {
+                item.dropped = live_pickup_inventories.contains(&actor);
+                items.push(item);
+            }
+            pools.push(LootPool {
+                pool: call.pool,
+                error: String::new(),
+                chance: 0.0,
+                roll: 0.0,
+                unobserved_chance: true,
+                tried: true,
+                returned: call.returned,
+                items,
+            });
+        }
+        let drop = LootDrop {
+            pawn,
+            stage,
+            awesome,
+            below_kill_z,
+            pools,
+        };
+        s.drops.push(drop.clone());
+        last_drop = Some(drop);
+    }
+    Ok(last_drop)
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1449,11 +2322,21 @@ pub fn loot_json(drop: &LootDrop) -> String {
         if i > 0 {
             out.push(',');
         }
+        let chance = if pool.unobserved_chance {
+            "null".to_string()
+        } else {
+            num(pool.chance)
+        };
+        let roll = if pool.unobserved_chance {
+            "null".to_string()
+        } else {
+            num(pool.roll)
+        };
         out.push_str(&format!(
             "{{\"pool\":{},\"chance\":{},\"roll\":{},\"tried\":{},\"returned\":{}",
             json_quote(&pool.pool),
-            num(pool.chance),
-            num(pool.roll),
+            chance,
+            roll,
             yes(pool.tried),
             yes(pool.returned)
         ));
