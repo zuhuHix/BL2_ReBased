@@ -6304,3 +6304,233 @@ fn sol_r5_high1_selector_preflight_checks_weapon_type_residency_and_allows_unmat
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Regression for Runner R JOB 166 (`L3/L4/L5/L13/L14`):
+/// - Under `RequireResidentEvaluators` active (e.g. `GetParticleEffect` preflight), `CompoundExpressionEvaluator` and
+///   `AttributeExpressionEvaluator` refuse cold unloaded `Origin::Resource` child evaluators load-free (0 def loads,
+///   0 class code loads).
+/// - Under normal evaluation (`RequireResidentEvaluators` inactive, e.g. `Behavior_Conditional` / `ExpressionTree`),
+///   `CompoundExpressionEvaluator` and `AttributeExpressionEvaluator` lazy-load cold `Origin::Resource` child
+///   evaluators (`PhysicsStateExpressionEvaluator`, `AttributeExpressionEvaluator`) and evaluate them cleanly.
+#[test]
+fn job166_compound_and_attribute_evaluators_lazy_load_normally_and_refuse_under_require_resident() {
+    use ow_defs::identity::IdentityPolicy;
+    use ow_package::testkit::ints;
+    use ow_package::testkit::reflect::{toy_array_of, toy_struct};
+    use ow_package::testkit::script::{FunctionSpec, Param, ScriptToy};
+
+    const NATIVE: u32 = 0x0000_0400;
+    let dir = std::env::temp_dir().join(format!("ow_job166_cold_eval_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let eng_bytes = {
+        let mut e = ScriptToy::with_imports(&["Class", "ByteProperty"]);
+        let obj_c = e.class("Object", 0);
+        let pawn_c = e.class("Pawn", obj_c);
+        e.prop("Byte", pawn_c, "Physics", 0, 0);
+        let ctx_c = e.class("PawnAttributeContextResolver", obj_c);
+        let mut ctx_body = ints(&[0]);
+        ctx_body.extend_from_slice(&e.none);
+        e.p.add_export(ctx_c, "PawnCtx_0", ctx_body);
+        e.build()
+    };
+
+    let gb_bytes = {
+        let mut t = ScriptToy::with_imports(&[
+            "Class",
+            "Function",
+            "ScriptStruct",
+            "ObjectProperty",
+            "ByteProperty",
+            "BoolProperty",
+            "FloatProperty",
+            "ArrayProperty",
+            "StructProperty",
+        ]);
+        let eng_pkg = t.p.add_import("Core", "Package", 0, "Engine");
+        let obj_c = t.p.add_import("Core", "Class", eng_pkg, "Object");
+        let pawn_ctx_imp = t.p.add_import("Engine", "PawnAttributeContextResolver", eng_pkg, "PawnCtx_0");
+
+        let attr_def_c = t.class("AttributeDefinition", obj_c);
+        toy_array_of(&mut t, attr_def_c, "ContextResolverChain", "Object", obj_c);
+        toy_array_of(&mut t, attr_def_c, "ValueResolverChain", "Object", obj_c);
+
+        let expr_s = toy_struct(&mut t, obj_c, "AttributeExpressionData", None);
+        t.prop("Object", expr_s, "AttributeOperand1", 0, attr_def_c);
+        t.prop("Byte", expr_s, "ComparisonOperator", 0, 0);
+        t.prop("Byte", expr_s, "Operand2Usage", 0, 0);
+        t.prop("Object", expr_s, "AttributeOperand2", 0, attr_def_c);
+        t.prop("Float", expr_s, "ConstantOperand2", 0, 0);
+
+        let eval_c = t.class("ExpressionEvaluator", obj_c);
+        let ctx_param = || vec![Param { type_ref: obj_c, ..Param::new("Object", "Context") }];
+        t.function(
+            eval_c,
+            "Evaluate",
+            &ctx_param(),
+            Some(("Bool", 0)),
+            &[],
+            &FunctionSpec::new(NATIVE, "Evaluate"),
+            |_| None,
+        );
+
+        let comp_c = t.class("CompoundExpressionEvaluator", eval_c);
+        t.prop("Object", comp_c, "Expression1", 0, eval_c);
+        t.prop("Object", comp_c, "Expression2", 0, eval_c);
+        t.prop("Byte", comp_c, "Operator", 0, 0);
+        t.function(
+            comp_c,
+            "Evaluate",
+            &ctx_param(),
+            Some(("Bool", 0)),
+            &[],
+            &FunctionSpec::new(NATIVE, "Evaluate"),
+            |_| None,
+        );
+
+        let phys_c = t.class("PhysicsStateExpressionEvaluator", eval_c);
+        t.prop("Byte", phys_c, "PhysicsState", 0, 0);
+        t.prop("Bool", phys_c, "bIsInState", 0, 0);
+        t.function(
+            phys_c,
+            "Evaluate",
+            &ctx_param(),
+            Some(("Bool", 0)),
+            &[],
+            &FunctionSpec::new(NATIVE, "Evaluate"),
+            |_| None,
+        );
+
+        let attr_eval_c = t.class("AttributeExpressionEvaluator", eval_c);
+        t.prop("Struct", attr_eval_c, "Expression", 0, expr_s);
+        t.function(
+            attr_eval_c,
+            "Evaluate",
+            &ctx_param(),
+            Some(("Bool", 0)),
+            &[],
+            &FunctionSpec::new(NATIVE, "Evaluate"),
+            |_| None,
+        );
+
+        // Cold AttributeDefinition with PawnAttributeContextResolver (resolves Pawn -> 0.0).
+        let mut attr_def_body = ints(&[0]);
+        attr_def_body.extend(t.p.array_tag("ContextResolverChain", 1, &pawn_ctx_imp.to_le_bytes()));
+        attr_def_body.extend_from_slice(&t.none);
+        let attr_def_exp = t.p.add_export(attr_def_c, "AttrDef_Zero", attr_def_body);
+
+        // Cold child 1: PhysicsStateExpressionEvaluator (PhysicsState = 1, bIsInState = true).
+        let mut phys_body = ints(&[0]);
+        phys_body.extend(t.p.byte_tag("PhysicsState", 1));
+        phys_body.extend(t.p.bool_tag("bIsInState", true));
+        phys_body.extend_from_slice(&t.none);
+        let phys_exp = t.p.add_export(phys_c, "Phys_Walking", phys_body);
+
+        // Cold child 2: AttributeExpressionEvaluator (AttrDef_Zero == 0.0 -> true).
+        let mut expr_body = t.p.object_tag("AttributeOperand1", attr_def_exp);
+        expr_body.extend(t.p.byte_tag("ComparisonOperator", 0)); // Equal
+        expr_body.extend(t.p.byte_tag("Operand2Usage", 0)); // Constant
+        expr_body.extend(t.p.float_tag("ConstantOperand2", 0.0));
+        expr_body.extend_from_slice(&t.none);
+        let mut attr_body = ints(&[0]);
+        attr_body.extend(t.p.struct_tag("Expression", "AttributeExpressionData", &expr_body));
+        attr_body.extend_from_slice(&t.none);
+        let attr_exp = t.p.add_export(attr_eval_c, "Attr_ZeroEqZero", attr_body);
+
+        // Compound: Operator = 1 (And), Expression1 = Phys_Walking, Expression2 = Attr_ZeroEqZero.
+        let mut comp_body = ints(&[0]);
+        comp_body.extend(t.p.byte_tag("Operator", 1));
+        comp_body.extend(t.p.object_tag("Expression1", phys_exp));
+        comp_body.extend(t.p.object_tag("Expression2", attr_exp));
+        comp_body.extend_from_slice(&t.none);
+        t.p.add_export(comp_c, "Comp_ColdChildren", comp_body);
+
+        t.build()
+    };
+
+    let defs = DefStore::from_synthetic(
+        &dir,
+        &[("Engine.upk", eng_bytes.as_slice()), ("GearboxFramework.upk", gb_bytes.as_slice())],
+        IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+    )
+    .unwrap();
+    let mut vm = Vm::new(
+        ObjectSpace::new(),
+        defs,
+        Rc::new(AttributeSystem::standard().unwrap()),
+        ParityMode::Off,
+    );
+    let _ = vm.find_class("GearboxFramework.CompoundExpressionEvaluator").unwrap();
+    let _ = vm.find_class("GearboxFramework.PhysicsStateExpressionEvaluator").unwrap();
+    let _ = vm.find_class("GearboxFramework.AttributeExpressionEvaluator").unwrap();
+    let pawn_c = vm.find_class("Engine.Pawn").unwrap();
+    ow_combat::hit::Pack.register(&mut vm).unwrap();
+    crate::action_skill::Pack.register(&mut vm).unwrap();
+
+    // Load ONLY Comp_ColdChildren so its Expression1 (Phys_Walking) and Expression2 (Attr_ZeroEqZero) remain cold!
+    let comp = vm
+        .defs
+        .find(&mut vm.space, &ObjectPath::parse("GearboxFramework.Comp_ColdChildren").unwrap())
+        .unwrap()
+        .unwrap();
+    let comp_cls = vm.space.heap.get(comp).unwrap().class;
+    let p_e1 = vm.space.prop(comp_cls, "Expression1").unwrap();
+    let p_e2 = vm.space.prop(comp_cls, "Expression2").unwrap();
+    let cold_phys = match vm.space.read(comp, PropAddr::scalar(p_e1)).unwrap() {
+        Value::Object(Some(o)) => *o,
+        other => panic!("expected cold Phys_Walking handle, got {other:?}"),
+    };
+    let cold_attr = match vm.space.read(comp, PropAddr::scalar(p_e2)).unwrap() {
+        Value::Object(Some(o)) => *o,
+        other => panic!("expected cold Attr_ZeroEqZero handle, got {other:?}"),
+    };
+    assert!(vm.defs.is_unloaded(&vm.space, cold_phys), "Phys_Walking must start unloaded");
+    assert!(vm.defs.is_unloaded(&vm.space, cold_attr), "Attr_ZeroEqZero must start unloaded");
+
+    let pawn = vm.instantiate(pawn_c, "ToyPawn").unwrap();
+    let p_phys = vm.space.prop(pawn_c, "Physics").unwrap();
+    vm.space.write(pawn, PropAddr::scalar(p_phys), Value::Byte(1)).unwrap();
+
+    let f_comp = vm.find_function(COMPOUND_EVALUATE).unwrap();
+    let f_attr = vm
+        .find_function("GearboxFramework.AttributeExpressionEvaluator.Evaluate")
+        .unwrap();
+
+    // 1. Under RequireResidentEvaluators ACTIVE: both CompoundExpressionEvaluator and AttributeExpressionEvaluator
+    //    refuse load-free with 0 def loads and 0 class code loads!
+    let guard = vm
+        .add_service(ow_inventory::equip::particle_effect::RequireResidentEvaluators::default())
+        .unwrap();
+    guard.borrow().0.set(1);
+    let loads0 = vm.defs.load_transitions();
+    let code0 = vm.class_code_loads();
+    let err_comp = vm.call(f_comp, Some(comp), vec![Value::Object(Some(pawn))]).unwrap_err();
+    assert!(
+        matches!(err_comp, VmError::NotYet(ref n) if matches!(n.missing, Missing::LayerAbsent(_) | Missing::NotRead)),
+        "expected load-free refusal under RequireResidentEvaluators on Compound, got {err_comp:?}"
+    );
+    let err_attr = vm.call(f_attr, Some(cold_attr), vec![Value::Object(Some(pawn))]).unwrap_err();
+    assert!(
+        matches!(err_attr, VmError::NotYet(ref n) if n.missing == Missing::NotRead),
+        "expected NotRead refusal under RequireResidentEvaluators on cold AttributeExpressionEvaluator, got {err_attr:?}"
+    );
+    assert_eq!(vm.defs.load_transitions(), loads0, "RequireResidentEvaluators must perform 0 def loads");
+    assert_eq!(vm.class_code_loads(), code0, "RequireResidentEvaluators must perform 0 class code loads");
+    assert!(vm.defs.is_unloaded(&vm.space, cold_phys));
+    assert!(vm.defs.is_unloaded(&vm.space, cold_attr));
+
+    // 2. With RequireResidentEvaluators INACTIVE: normal evaluation lazy-loads BOTH cold Origin::Resource child
+    //    evaluators and succeeds cleanly!
+    guard.borrow().0.set(0);
+    let ok_true = vm.call(f_comp, Some(comp), vec![Value::Object(Some(pawn))]).unwrap().ret;
+    assert_eq!(ok_true, Value::Bool(true), "normal Compound Evaluate must lazy-load cold children and return true");
+    assert!(!vm.defs.is_unloaded(&vm.space, cold_phys), "Phys_Walking should now be loaded");
+    assert!(!vm.defs.is_unloaded(&vm.space, cold_attr), "Attr_ZeroEqZero should now be loaded");
+
+    vm.space.write(pawn, PropAddr::scalar(p_phys), Value::Byte(2)).unwrap();
+    let ok_false = vm.call(f_comp, Some(comp), vec![Value::Object(Some(pawn))]).unwrap().ret;
+    assert_eq!(ok_false, Value::Bool(false), "Physics == 2 must return false");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

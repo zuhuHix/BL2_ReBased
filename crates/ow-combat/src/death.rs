@@ -837,6 +837,11 @@ fn evaluate_compound_expression_off_inner(
 ) -> Result<bool, VmError> {
     const WHAT: &str = COMPOUND_EVALUATE_PATH;
     let _guard = ActiveEvalGuard::enter(evaluator, WHAT)?;
+    let require_resident =
+        ow_inventory::equip::particle_effect::RequireResidentEvaluators::is_active(vm);
+    if !require_resident {
+        loaded(vm, evaluator)?;
+    }
     compound_resident(vm, evaluator, WHAT)?;
     let expr1 = compound_scalar_obj(vm, evaluator, "Expression1", WHAT)?;
     let (op_p, op_d) = compound_scalar_decl(vm, evaluator, "Operator", WHAT)?;
@@ -890,30 +895,18 @@ fn evaluate_compound_expression_off_inner(
         if ow_inventory::equip::particle_effect::RequireResidentEvaluators::is_active(vm) {
             return evaluate_child(vm, c_obj, Value::Object(context));
         }
+        loaded(vm, c_obj)?;
         compound_resident(vm, c_obj, WHAT)?;
         let (c_class, c_state) = {
             let entry = vm.space.heap.get(c_obj)?;
             (entry.class, entry.state)
         };
-        let f = match vm.find_loaded_method(c_class, "Evaluate", c_state) {
-            Some(Some(f)) => f,
-            Some(None) => {
-                return Err(NotYet::not_read(
-                    format!("{WHAT}: {} declares no Evaluate", class_name(vm, c_obj)),
-                    RECORD_COMPOUND_OFF,
-                )
-                .into());
-            }
-            None => {
-                return Err(NotYet::not_read(
-                    format!(
-                        "{WHAT}: {}.Evaluate code is not loaded (a load is a write)",
-                        class_name(vm, c_obj)
-                    ),
-                    RECORD_COMPOUND_OFF,
-                )
-                .into());
-            }
+        let Some(f) = vm.find_method(c_class, "Evaluate", c_state)? else {
+            return Err(NotYet::not_read(
+                format!("{WHAT}: {} declares no Evaluate", class_name(vm, c_obj)),
+                RECORD_COMPOUND_OFF,
+            )
+            .into());
         };
         match vm.call(f, Some(c_obj), vec![Value::Object(context)])?.ret {
             Value::Bool(b) => Ok(b),

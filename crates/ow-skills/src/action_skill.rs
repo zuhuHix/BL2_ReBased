@@ -659,6 +659,20 @@ impl NativePack for Pack {
                 let require_resident =
                     ow_inventory::equip::particle_effect::RequireResidentEvaluators::is_active(c.vm);
                 if c.vm.parity == ow_core::ParityMode::Off {
+                    if !require_resident {
+                        if c.vm.defs.is_unloaded(&c.vm.space, me) {
+                            let r = c.vm.defs.ensure_loaded(&mut c.vm.space, me);
+                            c.vm.log.extend(c.vm.defs.take_log());
+                            r.map_err(VmError::Def)?;
+                        }
+                        if let Some(src) = source
+                            && c.vm.defs.is_unloaded(&c.vm.space, src)
+                        {
+                            let r = c.vm.defs.ensure_loaded(&mut c.vm.space, src);
+                            c.vm.log.extend(c.vm.defs.take_log());
+                            r.map_err(VmError::Def)?;
+                        }
+                    }
                     ensure_resident_off(c.vm, me, attr_eval)?;
                     if let Some(src) = source {
                         ensure_resident_off(c.vm, src, attr_eval)?;
@@ -679,16 +693,17 @@ impl NativePack for Pack {
                         for op in [data.attribute_operand1, data.attribute_operand2].into_iter().flatten() {
                             sys.preflight_read_resident(op, &mut EvalCx::new(&mut *c.vm))?;
                         }
+                        let holds = ow_attr::eval::load_free(
+                            ow_inventory::equip::particle_effect::GET_PARTICLE_EFFECT,
+                            || {
+                                let mut cx = EvalCx::new(&mut *c.vm);
+                                sys.expressions_hold(&[data], ExprMode::And, source, None, &mut cx)
+                            },
+                        )?;
+                        return Ok(Value::Bool(holds));
                     }
-                    let unit = if require_resident {
-                        ow_inventory::equip::particle_effect::GET_PARTICLE_EFFECT
-                    } else {
-                        "AttributeExpressionEvaluator.Evaluate"
-                    };
-                    let holds = ow_attr::eval::load_free(unit, || {
-                        let mut cx = EvalCx::new(&mut *c.vm);
-                        sys.expressions_hold(&[data], ExprMode::And, source, None, &mut cx)
-                    })?;
+                    let mut cx = EvalCx::new(&mut *c.vm);
+                    let holds = sys.expressions_hold(&[data], ExprMode::And, source, None, &mut cx)?;
                     return Ok(Value::Bool(holds));
                 }
                 if require_resident {
