@@ -549,23 +549,39 @@ pub const SETUP_FIELDS: [&str; 11] = [
 ];
 
 /// A harness set-up step, before any question (a write the caller logs, UNVERIFIED stand-in for the game having
-/// these loaded): resolves [`SETUP_CLASSES`], then the interface-table entries of the class chain of every object
-/// reachable from `roots` through [`SETUP_FIELDS`] (loaded objects only: an unloaded one is noted and not loaded, so
-/// the rule meets it as `NotPorted`). Returns one `harness input:` line per class, in order.
+/// these loaded): resolves [`SETUP_CLASSES`] (and their super-class interface tables), then the interface-table
+/// entries of the class chain of every object reachable from `roots` through [`SETUP_FIELDS`] (loaded objects only: an
+/// unloaded one is noted and not loaded, so the rule meets it as `NotPorted`). Returns one `harness input:` line per
+/// class, in order.
 pub fn prepare(vm: &mut Vm, roots: &[ObjRef]) -> Result<Vec<String>, VmError> {
     let mut lines = Vec::new();
+    let mut classes: Vec<ClassId> = Vec::new();
+    let push_chain = |vm: &Vm, class: ClassId, classes: &mut Vec<ClassId>| {
+        let mut cursor = Some(class);
+        while let Some(c) = cursor {
+            if !classes.contains(&c) {
+                classes.push(c);
+            }
+            cursor = vm.space.classes.layout(c).super_class();
+        }
+    };
     for path in SETUP_CLASSES {
         let before = vm.space.classes.by_path(path).is_some();
         let line = match vm.find_class_if_present(path)? {
-            Some(_) if before => "in the class table already, nothing loaded",
-            Some(_) => "loaded at set-up (a write; UNVERIFIED stand-in for the game having it loaded)",
+            Some(c) => {
+                push_chain(vm, c, &mut classes);
+                if before {
+                    "in the class table already, nothing loaded"
+                } else {
+                    "loaded at set-up (a write; UNVERIFIED stand-in for the game having it loaded)"
+                }
+            }
             None => "not in the packages, nothing loaded",
         };
         lines.push(format!("harness input: interface set-up class {path}: {line}"));
     }
     let mut seen: Vec<ObjRef> = Vec::new();
     let mut queue: Vec<ObjRef> = roots.to_vec();
-    let mut classes: Vec<ClassId> = Vec::new();
     while let Some(o) = queue.pop() {
         if seen.contains(&o) {
             continue;
@@ -580,13 +596,7 @@ pub fn prepare(vm: &mut Vm, roots: &[ObjRef]) -> Result<Vec<String>, VmError> {
             continue;
         }
         let class = vm.space.heap.get(o)?.class;
-        let mut cursor = Some(class);
-        while let Some(c) = cursor {
-            if !classes.contains(&c) {
-                classes.push(c);
-            }
-            cursor = vm.space.classes.layout(c).super_class();
-        }
+        push_chain(vm, class, &mut classes);
         for name in SETUP_FIELDS {
             if let Some(p) = vm.space.prop(class, name)
                 && let Value::Object(Some(x)) | Value::Interface(Some(x)) = vm.space.read(o, PropAddr::scalar(p))?

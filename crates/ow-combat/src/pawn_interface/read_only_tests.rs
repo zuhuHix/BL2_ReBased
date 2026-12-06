@@ -1111,3 +1111,79 @@ fn skipped_direct_and_inherited_props_and_undefined_stubs_refuse_not_read() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Regression for L6/L7 (`key`) `--slice-gate` (PR #934): `prepare(vm, &[])` resolves interface tables for
+/// `SETUP_CLASSES` (including `WillowGame.WillowPlayerController` and its super chain) even when no root objects are
+/// passed, while keeping the runtime load-free guard intact prior to `prepare`.
+#[test]
+fn prepare_resolves_willow_player_controller_interface_table_from_setup_classes() {
+    let dir = std::env::temp_dir().join(format!(
+        "ow-combat-pi-wpc-prepare-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let eng = {
+        let mut t = ScriptToy::new(&["Object"]);
+        let object = real_class(&mut t, "Object", 0, 0, NATIVE, &[]);
+        let actor = real_class(&mut t, "Actor", object, object, NATIVE, &[]);
+        let _other = real_class(&mut t, "IOther", object, object, INTERFACE, &[]);
+        let ctrl = real_class(&mut t, "Controller", actor, object, NATIVE, &[]);
+        t.prop("Object", ctrl, "Pawn", 0, object);
+        t.prop("Object", ctrl, "PlayerReplicationInfo", 0, object);
+        real_class(&mut t, "PlayerController", ctrl, object, NATIVE, &[]);
+        t.build()
+    };
+    let wg = {
+        let mut t = ScriptToy::new(&["Object"]);
+        let eng_pkg = t.p.add_import("Core", "Package", 0, "Engine");
+        let object = t.p.add_import("Core", "Class", eng_pkg, "Object");
+        let pc = t.p.add_import("Core", "Class", eng_pkg, "PlayerController");
+        let other = t.p.add_import("Core", "Class", eng_pkg, "IOther");
+        let wpc = real_class(&mut t, "WillowPlayerController", pc, object, NATIVE, &[other]);
+        t.prop("Object", wpc, "MyWillowPawn", 0, object);
+        t.build()
+    };
+
+    let defs = DefStore::from_synthetic(
+        &dir,
+        &[("Engine.upk", eng.as_slice()), ("WillowGame.upk", wg.as_slice())],
+        IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+    )
+    .unwrap();
+    let mut vm = Vm::new(
+        ObjectSpace::new(),
+        defs,
+        Rc::new(AttributeSystem::new_empty()),
+        ParityMode::Off,
+    );
+    crate::pawn_interface::register(&mut vm).unwrap();
+    let io = vm.find_class("Engine.IOther").unwrap();
+    let wpc_cls = vm.find_class("WillowGame.WillowPlayerController").unwrap();
+    let wpc = vm.space.alloc(wpc_cls, "Wpc", None, ow_object::heap::Origin::Runtime).unwrap();
+
+    // Before `prepare`: both read-only and ordinary QueryInterface refuse write-free (`NotRead`).
+    let before = counters(&vm);
+    not_yet(query_read_only(&vm, wpc, Some(io)), Missing::NotRead, &["not resolved at set-up"]);
+    not_yet(vm.query_interface(wpc, io), Missing::NotRead, &["not resolved at set-up"]);
+    assert_eq!(counters(&vm), before, "refusal before prepare must be write-free and load-free");
+
+    // `prepare` with empty roots resolves `SETUP_CLASSES`'s interface tables (including `WillowPlayerController`).
+    let lines = prepare(&mut vm, &[]).unwrap();
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("interface tables of WillowGame.WillowPlayerController: 1 entries resolved")),
+        "{lines:?}"
+    );
+
+    // After `prepare`: both paths answer `Some(wpc)` with zero runtime writes or loads.
+    let before = counters(&vm);
+    assert_eq!(query_read_only(&vm, wpc, Some(io)).unwrap(), Some(wpc));
+    assert_eq!(vm.query_interface(wpc, io).unwrap(), Some(wpc));
+    assert_eq!(counters(&vm), before, "no writes or loads after prepare");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
