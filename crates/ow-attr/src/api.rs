@@ -236,6 +236,15 @@ pub enum EngineQuery {
     /// provider's method are not read, so no world answers it yet. Added by FIX-ATTR-RESOLVERS-OFF (decision
     /// 2026-11-16-80).
     ControllerPool { resource: ObjRef },
+    /// The `StatusEffectsComponent` returned by `IStatusEffectTarget.GetStatusEffectsComponent()` on `source`
+    /// (`StatusEffectChanceModifierResolver` in `ParityMode::Off`, `NATIVE_KILL_XP_AND_MAYA_RESOLVERS.md` section 3.3).
+    /// `Ok(None)` when `GetStatusEffectsComponent()` returns `None`. Added by IMPL-MAYA-RESOLVERS-AND-EVALUATORS.
+    StatusEffectsComponent,
+    /// The `SkillDefinition` of the first `SKILL_TYPE_Proficiency` (4) skill with `grade > 0` in the
+    /// `PlayerSkillTree` `source` (`CurrentProficiencySkillAttributeContextResolver` in `ParityMode::Off`,
+    /// `NATIVE_KILL_XP_AND_MAYA_RESOLVERS.md` section 3.4). `Ok(None)` when the tree has no trained proficiency skill.
+    /// Added by IMPL-MAYA-RESOLVERS-AND-EVALUATORS.
+    CurrentProficiencySkillDefinition,
 }
 
 /// The world the attribute system reads and edits: the running VM (`ow_vm::Vm`), an offline world
@@ -553,6 +562,9 @@ pub trait ReadOnlyAttrWorld {
     fn globals(&self) -> Result<ObjRef, AttrError>;
     fn game_info(&self) -> Result<Option<ObjRef>, AttrError>;
     fn engine_query(&self, q: EngineQuery, source: ObjRef) -> Result<Option<ObjRef>, AttrError>;
+    fn parity(&self) -> ow_core::ParityMode {
+        ow_core::ParityMode::Reference
+    }
 }
 
 /// A context resolver class's `GetAttributeContext(Attribute, AttributeContextSource)` (NATIVE_ATTRIBUTES.md

@@ -699,13 +699,12 @@ fn the_two_natives() {
     let ints = x.component_of("Engine.ToyIntAnimationsComponent", Some(mesh));
     let e = script(x.call(ints, UPDATE));
     assert!(
-        e.contains(".Animations is not declared as an object"),
+        e.contains(".Animations is not declared as Object"),
         "{e}"
     );
     let lazy = x.lazy();
-    for path in [FORCE, UPDATE] {
-        assert_eq!(refusal(x.call(lazy, path)).0, Missing::NotRead, "{path}");
-    }
+    assert_eq!(refusal(x.call(lazy, FORCE)).0, Missing::NotRead, "{FORCE}");
+    assert_eq!(refusal(x.call(lazy, UPDATE)).0, Missing::NotPorted, "{UPDATE}");
     assert!(x.vm.defs.is_unloaded(&x.vm.space, lazy));
 }
 

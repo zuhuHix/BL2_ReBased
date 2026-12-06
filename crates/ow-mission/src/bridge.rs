@@ -102,7 +102,10 @@ use std::rc::{Rc, Weak};
 
 use ow_attr::api::EvalCx;
 use ow_attr::eval::init_data;
-use ow_balance::curve::experience_required;
+use ow_balance::curve::{
+    ExpCurveBaseCache, experience_required, experience_required_for_globals_cached,
+    experience_required_from_init_cached,
+};
 use ow_balance::types::{
     AwesomeLevel, BalanceError, BalanceSnapshot, ExpLevel, GameStage, LevelCapUpgrades, OpLevel, PlayerCount,
     Playthrough,
@@ -259,6 +262,7 @@ struct BState {
     dialog_component: Option<ObjRef>,
     dialog_globals: Option<ObjRef>,
     globals_definition: Option<Option<ObjRef>>,
+    exp_curve_cache: ExpCurveBaseCache,
     player_class: Option<Option<ObjRef>>,
     curve: Option<ObjRef>,
     in_level_up: bool,
@@ -1703,10 +1707,36 @@ impl MissionScript {
     }
 
     /// `R(level)` of the installed curve (`ow_balance::curve`, verified live for levels 1..59).
+    ///
+    /// In `ParityMode::Off` (`NATIVE_GAMEPLAY_BALANCE_SKILLS_AND_VM_GAPS.md` §2.2, UNVERIFIED in game), evaluates
+    /// `GlobalsDefinition.ExpPointsRequiredForLevel` against `WorldInfo` when `GlobalsDefinition` declares that
+    /// property (falling back to the fixed `CURVE_PATH` definition when a minimal synthetic fixture omits it) and
+    /// reuses the warm level-1 baseline cache across calls. `ParityMode::Reference` keeps the pre-gaps fixed-curve
+    /// path unchanged.
     fn required(&self, vm: &mut Vm, level: i32) -> Result<i64, MissionError> {
-        let curve = self.curve(vm)?;
         let sys = vm.attrs.clone();
-        experience_required(&sys, &mut EvalCx::new(vm), curve, ExpLevel::new(level)).map_err(balance)
+        if vm.parity != ParityMode::Off {
+            let curve = self.curve(vm)?;
+            return experience_required(&sys, &mut EvalCx::new(vm), curve, ExpLevel::new(level)).map_err(balance);
+        }
+        let world_info = Some(self.inner.o.world_info);
+        let globals_with_curve = match self.globals_definition(vm)? {
+            Some(g) if prop(&vm.space, g, "ExpPointsRequiredForLevel")?.is_some() => Some(g),
+            _ => None,
+        };
+        let mut cache = std::mem::take(&mut self.inner.state.borrow_mut().exp_curve_cache);
+        let result = if let Some(g) = globals_with_curve {
+            experience_required_for_globals_cached(&sys, &mut EvalCx::new(vm), g, world_info, ExpLevel::new(level), &mut cache)
+        } else {
+            let curve = self.curve(vm)?;
+            let data = ow_attr::api::InitData {
+                initialization_definition: Some(curve),
+                ..ow_attr::api::InitData::constant(0.0)
+            };
+            experience_required_from_init_cached(&sys, &mut EvalCx::new(vm), &data, None, world_info, ExpLevel::new(level), &mut cache)
+        };
+        self.inner.state.borrow_mut().exp_curve_cache = cache;
+        result.map_err(balance)
     }
 
     /// `ExpEarn` (bridge note): `Exp x the type's scale x ExpAllPointsScale` added to the pool, never below 0, never

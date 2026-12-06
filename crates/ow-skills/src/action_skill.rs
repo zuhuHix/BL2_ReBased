@@ -767,20 +767,19 @@ impl NativePack for Pack {
                 )?))
             }),
         )?;
-        // VehiclePassengerExpressionEvaluator.Evaluate: not in a vehicle gives bNotInVehicle. The in-vehicle branch
-        // (driver of a WillowVehicle, or the seat kind) is NotYet: how the native tells the seat is not read. "In a
-        // vehicle" is read as the context's pawn being a Vehicle (UNVERIFIED). Off checks residency without loading.
+        // VehiclePassengerExpressionEvaluator.Evaluate:
+        // - Off: full section 4.3 rule (WPC + Pawn, IsInVehicle via GetVehicle/DrivenVehicle, WillowVehicle driver
+        //   vs IsAttachedRiderSeat/passenger).
+        // - Reference: unchanged (not in a vehicle gives bNotInVehicle; Engine.Vehicle pawn is NotRead).
         bind(
             vm,
             vehicle,
             Rc::new(move |c: &mut NativeCall<'_>| {
-                let me = this(c, vehicle)?;
-                let off = c.vm.parity == ow_core::ParityMode::Off;
-                if off {
-                    ensure_resident_off(c.vm, me, vehicle)?;
+                if c.vm.parity == ow_core::ParityMode::Off {
+                    return evaluators::vehicle_passenger_off(c);
                 }
+                let me = this(c, vehicle)?;
                 let pawn = match arg_obj(c, 0)? {
-                    Some(o) if off => pawn_of_off(c.vm, o, vehicle)?,
                     Some(o) => pawn_of(c.vm, o)?,
                     None => None,
                 };
@@ -793,40 +792,30 @@ impl NativePack for Pack {
                     )
                     .into());
                 }
-                let not_in = if off {
-                    resident_need_off(c.vm, me, "bNotInVehicle", vehicle)?
-                } else {
-                    need(c.vm, me, "bNotInVehicle")?
-                };
+                let not_in = need(c.vm, me, "bNotInVehicle")?;
                 Ok(Value::Bool(matches!(not_in, Value::Bool(true))))
             }),
         )?;
-        // HealthStateExpressionEvaluator.Evaluate: no pawn gives false; bHealthy asks the pawn's IsAliveAndWell
-        // (whose body is not read: the pawn's own binding decides); bInjured / bDead ask IsInjured / IsDead. More than
-        // one flag, or none, is NotYet (how the native combines them is not read). Off checks residency and uses
-        // load-free method dispatch.
+        // HealthStateExpressionEvaluator.Evaluate:
+        // - Off: full section 4.2 rule (WPC + Pawn, short-circuiting OR across bHealthy/bInjured/bDead; zero flags
+        //   returns false).
+        // - Reference: unchanged (single flag calls its method; zero or multiple flags is NotRead).
         bind(
             vm,
             health,
             Rc::new(move |c: &mut NativeCall<'_>| {
-                let me = this(c, health)?;
-                let off = c.vm.parity == ow_core::ParityMode::Off;
-                if off {
-                    ensure_resident_off(c.vm, me, health)?;
+                if c.vm.parity == ow_core::ParityMode::Off {
+                    return evaluators::health_state_off(c);
                 }
+                let me = this(c, health)?;
                 let Some(pawn) = (match arg_obj(c, 0)? {
-                    Some(o) if off => pawn_of_off(c.vm, o, health)?,
                     Some(o) => pawn_of(c.vm, o)?,
                     None => None,
                 }) else {
                     return Ok(Value::Bool(false));
                 };
                 let set = |vm: &mut Vm, n: &str| -> Result<bool, VmError> {
-                    if off {
-                        Ok(matches!(resident_prop_off(vm, me, n, health)?, Some(Value::Bool(true))))
-                    } else {
-                        Ok(matches!(get(vm, me, n)?, Some(Value::Bool(true))))
-                    }
+                    Ok(matches!(get(vm, me, n)?, Some(Value::Bool(true))))
                 };
                 let flags = [
                     ("bHealthy", "IsAliveAndWell"),
@@ -840,11 +829,7 @@ impl NativePack for Pack {
                     }
                 }
                 match on.as_slice() {
-                    [function] => Ok(Value::Bool(if off {
-                        call_bool_loaded_off(c.vm, pawn, function, vec![], health)?
-                    } else {
-                        call_bool(c.vm, pawn, function, vec![])?
-                    })),
+                    [function] => Ok(Value::Bool(call_bool(c.vm, pawn, function, vec![])?)),
                     _ => Err(NotYet::not_read(
                         "HealthStateExpressionEvaluator with no or several state flags",
                         crate::skills::RECORD_CONSTRAINTS,
@@ -853,16 +838,15 @@ impl NativePack for Pack {
                 }
             }),
         )?;
-        // WeaponActionAvailableExpressionEvaluator.Evaluate: the controller's installed CanPerformWeaponAction(0).
-        // Off checks residency and uses load-free method dispatch.
+        // WeaponActionAvailableExpressionEvaluator.Evaluate:
+        // - Off: full section 4.1 rule (None or non-WPC returns false; WPC calls CanPerformWeaponAction(0)).
+        // - Reference: unchanged (None or non-WPC is NotRead).
         bind(
             vm,
             weapon,
             Rc::new(move |c: &mut NativeCall<'_>| {
-                let off = c.vm.parity == ow_core::ParityMode::Off;
-                if off {
-                    let me = this(c, weapon)?;
-                    ensure_resident_off(c.vm, me, weapon)?;
+                if c.vm.parity == ow_core::ParityMode::Off {
+                    return evaluators::weapon_action_available_off(c);
                 }
                 // A None source: what the native answers is not read (it reaches the controller's script).
                 let Some(o) = arg_obj(c, 0)? else {
@@ -875,21 +859,15 @@ impl NativePack for Pack {
                 if !crate::skills::is_a(&c.vm.space, o, "WillowGame.WillowPlayerController")? {
                     return Err(NotYet::not_read("WeaponActionAvailableExpressionEvaluator on a source that is not a player controller", crate::skills::RECORD_CONSTRAINTS).into());
                 }
-                if off {
-                    ensure_resident_off(c.vm, o, weapon)?;
-                }
-                Ok(Value::Bool(if off {
-                    call_bool_loaded_off(c.vm, o, "CanPerformWeaponAction", vec![Value::Byte(0)], weapon)?
-                } else {
-                    call_bool(
-                        c.vm,
-                        o,
-                        "CanPerformWeaponAction",
-                        vec![Value::Byte(0)],
-                    )?
-                }))
+                Ok(Value::Bool(call_bool(
+                    c.vm,
+                    o,
+                    "CanPerformWeaponAction",
+                    vec![Value::Byte(0)],
+                )?))
             }),
         )?;
+        evaluators::register(vm)?;
         register_events(vm)?;
         register_get_sm_component(vm)?;
         special_move::register(vm)?;
@@ -1431,6 +1409,10 @@ pub fn skill_behavior_handlers(consumer: ObjRef) -> Vec<(&'static str, Handler)>
         .collect()
 }
 
+/// Maya `ExpressionEvaluator` rules in Off (`NATIVE_KILL_XP_AND_MAYA_RESOLVERS.md` section 4, lane
+/// IMPL-MAYA-RESOLVERS-AND-EVALUATORS).
+pub mod evaluators;
+
 pub mod manager;
 
 /// `SpecialMoveComponent.Play` and the natives it reaches (lane FIX-SM-PLAY, decision 2026-11-19-52), Off only.
@@ -1452,6 +1434,9 @@ pub mod refresh;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod evaluators_tests;
 
 #[cfg(test)]
 mod events_tests;
