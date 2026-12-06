@@ -2886,8 +2886,9 @@ fn adjust_damage_end_to_end_schema_stage15_and_hit_region_cap() {
     let Value::Array(list2) = get(&vm2, helper2, "HitRegionDamageList") else { panic!() };
     assert!(list2.is_empty(), "hit-region tracker unchanged on stage-15 refusal: {list2:?}");
 
-    // Also verify stage-15 arming refusal (`NON_POSITIVE_DURATION`) with damage reaching stage 13 + 15 leaves the
-    // hit-region tracker unchanged, then restore the non-empty shield pool (80.0) for the remaining checks.
+    // Also verify stage-15 arming refusal (`VmError::Script` when `bStatic` is undeclared on the toy pawn) with
+    // damage reaching stage 13 + 15 leaves the hit-region tracker unchanged, then restore the non-empty shield pool
+    // (80.0) for the remaining checks.
     set(&mut vm2, ghold2, "TheGlobalsDefinition", Value::Object(Some(gdef2)));
     set(&mut vm2, pool2, "CurrentValue", Value::Float(0.0));
     let err2 = vm2
@@ -2906,17 +2907,9 @@ fn adjust_damage_end_to_end_schema_stage15_and_hit_region_cap() {
             ],
         )
         .unwrap_err();
-    assert!(
-        matches!(
-            &err2,
-            VmError::NotYet(n)
-                if n.missing == ow_core::Missing::NotRead
-                    && n.what.contains(crate::protection_timer::NON_POSITIVE_DURATION)
-        ),
-        "{err2:?}"
-    );
+    assert!(matches!(&err2, VmError::Script { .. }), "{err2:?}");
     let Value::Array(list2) = get(&vm2, helper2, "HitRegionDamageList") else { panic!() };
-    assert!(list2.is_empty(), "hit-region tracker unchanged on NON_POSITIVE_DURATION refusal: {list2:?}");
+    assert!(list2.is_empty(), "hit-region tracker unchanged on stage-15 preflight refusal: {list2:?}");
     set(&mut vm2, pool2, "CurrentValue", Value::Float(80.0));
 
     // Review r2 of #822, item 2 + review r1 of #837, item 2: a mistyped `FinalDamage` (`Int` instead of `Float`)
@@ -4806,6 +4799,117 @@ fn bleed_charges_respawn_fee_once_when_script_arms_show_respawn_dialog_timer() {
         assert_eq!(run.fee_rows[0].cash, 500);
         assert_eq!(run.fee_rows[0].charged, 100);
     }
+}
+
+/// Sol r2 (#986): `respawn_dialog_timer` shares `ow_world::timers::off_firings` with `update_pass`:
+/// - a negative-rate one-shot `ShowRespawnDialog` timer fires once, records one `Fee` row, and clears `respawn_at` so
+///   the 11.8 s fallback does not fire again;
+/// - an overflowing positive-rate looping timer (`trunc_i32(Count / Rate) <= 0`, 0 callbacks) records no `Fee` row
+///   and leaves `respawn_at` uncleared.
+#[test]
+fn respawn_dialog_timer_handles_negative_oneshot_and_overflowing_loop_in_off() {
+    let setup = |rate: f32, looping: bool| {
+        let (mut run, fake, dir) = bridged_with(ParityMode::Off, false, "ToyInjured.ToyInjuredPawn");
+        let pawn = fake.pawn;
+        let controller = fake.controller;
+        let respawn_calls = Rc::new(std::cell::Cell::new(0u32));
+        {
+            let vm = &mut run.world().vm;
+            let num = |vm: &mut Vm, o: ObjRef, n: &str| number(&get(vm, o, n).unwrap().unwrap());
+            vm.override_script(
+                "ToyInjured.ToyInjuredPawn.SwitchToSidearm",
+                Rc::new(move |c| {
+                    set(c.vm, pawn, "InjuredState", Value::Byte(2))?;
+                    set(c.vm, pawn, "flInjuredTargetedTime", Value::Float(0.0))?;
+                    Ok(Value::None)
+                }),
+            )
+            .unwrap();
+            vm.override_script(
+                "ToyInjured.ToyInjuredPawn.Tick",
+                Rc::new(move |c| {
+                    let dt = number(c.arg(0)?) as f32;
+                    if num(c.vm, pawn, "InjuredState") == 2.0 {
+                        let fl = num(c.vm, pawn, "flInjuredTargetedTime") as f32 + dt;
+                        set(c.vm, pawn, "flInjuredTargetedTime", Value::Float(fl))?;
+                        if f64::from(fl) >= num(c.vm, pawn, "TotalBleedoutTime")
+                            && num(c.vm, pawn, "InjuredDeadState") == 0.0
+                        {
+                            set(c.vm, pawn, "InjuredDeadState", Value::Byte(1))?;
+                        }
+                    }
+                    Ok(Value::None)
+                }),
+            )
+            .unwrap();
+            vm.override_script(
+                "ToyInjured.ToyInjuredPawn.InjuredDeathAnimDone",
+                Rc::new(move |c| {
+                    set(c.vm, pawn, "InjuredDeadState", Value::Byte(4))?;
+                    set(c.vm, pawn, "bInjuredDeadCameraActive", Value::Bool(true))?;
+                    Ok(Value::None)
+                }),
+            )
+            .unwrap();
+            let views = Rc::new(std::cell::Cell::new(0));
+            vm.override_script(
+                "ToyInjured.ToyInjuredPawn.CalcInjuredDeadCamera",
+                Rc::new(move |c| {
+                    views.set(views.get() + 1);
+                    if views.get() == 3 {
+                        set(c.vm, pawn, "bInjuredDeadCameraActive", Value::Bool(false))?;
+                        c.vm.space.heap.get_mut(pawn)?.state = None;
+                        let cb = c.vm.space.names.intern("ShowRespawnDialog");
+                        ow_world::timers::timers_of(c.vm)?.borrow_mut().set(pawn, rate, looping, cb, pawn);
+                    }
+                    Ok(Value::None)
+                }),
+            )
+            .unwrap();
+            let calls = respawn_calls.clone();
+            vm.override_script(
+                "ToyInjured.ToyInjuredPawn.ShowRespawnDialog",
+                Rc::new(move |c| {
+                    calls.set(calls.get() + 1);
+                    let info = object(c.vm, controller, "PlayerReplicationInfo")?.unwrap();
+                    let cash = crate::down::currency_on_hand(c.vm, info, 0)?;
+                    crate::down::set_currency_on_hand(c.vm, info, 0, cash - 100)?;
+                    Ok(Value::None)
+                }),
+            )
+            .unwrap();
+            set(vm, pawn, "TotalBleedoutTime", Value::Float(1.0)).unwrap();
+            set(vm, pawn, "NumSuccessiveInjuries", Value::Float(1.0)).unwrap();
+        }
+        run.apply("cash:500");
+        let injured_state = run.world().vm.space.names.intern("Injured");
+        run.world().vm.space.heap.get_mut(pawn).unwrap().state = Some(injured_state);
+        (run, controller, respawn_calls, dir)
+    };
+
+    // 1. Negative-rate one-shot: fires once, records 1 Fee row, and clears respawn_at so fallback never fires again.
+    let (mut run_neg, ctrl_neg, calls_neg, _dir_neg) = setup(-1.0, false);
+    run_neg.apply("bleed:25:0.25");
+    assert!(run_neg.errors().is_empty(), "{:?}", run_neg.errors());
+    assert_eq!(calls_neg.get(), 1, "negative-rate one-shot must run ShowRespawnDialog once without fallback rerun");
+    assert!(run_neg.respawn_at < 0.0, "fallback respawn_at must be cleared");
+    assert_eq!(run_neg.fee_rows.len(), 1, "{:?}", run_neg.fee_rows);
+    assert_eq!(run_neg.fee_rows[0].cash, 500);
+    assert_eq!(run_neg.fee_rows[0].charged, 100);
+    let info_neg = object(&mut run_neg.world().vm, ctrl_neg, "PlayerReplicationInfo").unwrap().unwrap();
+    assert_eq!(crate::down::currency_on_hand(&mut run_neg.world().vm, info_neg, 0).unwrap(), 400);
+
+    // 2. Overflowing positive-rate loop (Rate = 2^-31, delta = 1.0 -> trunc_i32 == i32::MIN <= 0): 0 callbacks,
+    //    no Fee row recorded, currency untouched, and fallback respawn_at left set (>= 0.0).
+    let overflow_rate = 1.0_f32 / 2_147_483_648.0_f32;
+    let (mut run_ovf, ctrl_ovf, calls_ovf, _dir_ovf) = setup(overflow_rate, true);
+    run_ovf.apply("bleed:8:1.0");
+    assert!(run_ovf.errors().is_empty(), "{:?}", run_ovf.errors());
+    assert_eq!(calls_ovf.get(), 0, "overflowing loop must fire 0 ShowRespawnDialog callbacks");
+    assert!(run_ovf.fee_rows.is_empty(), "overflowing loop must record no Fee row: {:?}", run_ovf.fee_rows);
+    assert!(run_ovf.respawn_at >= 0.0, "overflowing loop must not clear fallback respawn_at");
+    let info_ovf = object(&mut run_ovf.world().vm, ctrl_ovf, "PlayerReplicationInfo").unwrap().unwrap();
+    assert_eq!(crate::down::currency_on_hand(&mut run_ovf.world().vm, info_ovf, 0).unwrap(), 500);
 }
 
 /// Review r2 (#825), finding 4: if an earlier timer callback writes and a later callback returns an unprefixed
