@@ -24,8 +24,9 @@ Close all 10 remaining runtime `NotRead` stops in `crates/ow-combat/src/phaseloc
    - Unresident objects or engine-native stand-in class chains refuse with `NotYet { NotPorted }`.
 3. **`WillowPawn` LOS aim point `"SnapZoom"` socket fallback:**
    - When both `Mesh` and `BodyClass` are non-null, checks `Mesh.SkeletalMesh`: if `None`, immediately falls back to `Actor.Location + (0, 0, BaseEyeHeight)` with zero refusal; if non-null (or undeclared on the mesh class), refuses with `NotYet { NotPorted }`.
-4. **Host residency and safety boundaries (`is_alive_and_well`, `cloak_prop`, cloak parent cycle, `resident`):**
-   - Non-`Pawn` receivers on `Pawn.IsAliveAndWell`, missing cloak fields on incomplete synthetic/stand-in schemas, cyclic `BodyClass.AnimationParentBody` chains, and unresident/slotless objects refuse with `NotYet { NotPorted }`.
+4. **Host residency, skipped-decode, and safety boundaries (`is_alive_and_well`, `cloak_prop`, cloak parent cycle, `resident`):**
+   - Non-`Pawn` receivers on `Pawn.IsAliveAndWell`, missing cloak fields on incomplete synthetic/stand-in schemas, cyclic `BodyClass.AnimationParentBody` chains, undefined class stubs in `require_non_standin_chain`, and unresident/slotless objects refuse with `NotYet { NotPorted }`.
+   - Skipped-on-decode properties (`DefStore::is_skipped_or_inherited` in `scalar_prop` and `cloak_prop`, covering direct, nested-struct, and inherited CDO/archetype skips) refuse write-free with `NotYet { NotRead }` instead of silently falling back to default values.
 
 ## Verification
 

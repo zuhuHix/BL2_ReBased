@@ -161,14 +161,29 @@ fn require_non_standin_chain(vm: &Vm, o: ObjRef, what: &'static str) -> Result<(
         let Some(layout) = vm.space.classes.get_layout(cid) else {
             return Err(NotYet::not_ported(what, RECORD_GAPS).into());
         };
+        if !layout.is_defined() {
+            return Err(NotYet::not_ported(what, RECORD_GAPS).into());
+        }
         cursor = layout.super_class();
     }
     Err(NotYet::not_ported(what, RECORD_GAPS).into())
 }
 
+fn require_not_skipped(vm: &Vm, o: ObjRef, prop: PropId, name: &str, what: &str) -> Result<(), VmError> {
+    if vm.defs.is_skipped_or_inherited(&vm.space, o, prop) {
+        return Err(NotYet::not_read(
+            format!("{what}: {name} was skipped on decode (tainted default)"),
+            RECORD_GAPS,
+        )
+        .into());
+    }
+    Ok(())
+}
+
 fn scalar_prop(vm: &Vm, o: ObjRef, name: &str, want: &str, fits: fn(&PropKind) -> bool, what: &str) -> Result<PropId, VmError> {
     let class = vm.space.heap.get(o)?.class;
     let p = vm.space.prop(class, name).ok_or_else(|| bad(what, format!("declares no {name}")))?;
+    require_not_skipped(vm, o, p, name, what)?;
     match vm.space.classes.decl(p) {
         Some(d) if d.array_dim == 1 && fits(&d.kind) => Ok(p),
         other => Err(bad(what, format!("{name} is declared as {other:?}, not a scalar {want}"))),
@@ -376,6 +391,7 @@ fn cloak_prop(vm: &Vm, o: ObjRef, name: &str, want: &str, fits: fn(&PropKind) ->
     let Some(p) = vm.space.prop(class, name) else {
         return Err(NotYet::not_ported(CLOAK_MISSING_FIELD, RECORD_GAPS).into());
     };
+    require_not_skipped(vm, o, p, name, WHAT_TARGETABLE)?;
     match vm.space.classes.decl(p) {
         Some(d) if d.array_dim == 1 && fits(&d.kind) => Ok(p),
         other => Err(bad(WHAT_TARGETABLE, format!("{name} is declared as {other:?}, not a scalar {want}"))),

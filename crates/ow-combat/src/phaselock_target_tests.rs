@@ -783,3 +783,155 @@ fn itargetable_families_projectile_interactive_vehicle_and_non_targetable() {
     assert_eq!(not_ported(auto_aim_radius(&x.vm, plain)), UNSUPPORTED_TARGET_CLASS);
     assert_eq!(not_ported(los_aim_point(&x.vm, plain)), UNSUPPORTED_TARGET_CLASS);
 }
+
+#[test]
+fn skipped_direct_inherited_and_nested_properties_refuse_write_free_with_not_read() {
+    use ow_defs::identity::IdentityPolicy;
+    use ow_package::testkit::script::ScriptToy;
+    use ow_package::testkit::{Export, ints};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static DIR_ID: AtomicU64 = AtomicU64::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "ow-phaselock-skip-{}-{}",
+        std::process::id(),
+        DIR_ID.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let engine = {
+        let mut t = ScriptToy::with_imports(&[
+            "Class",
+            "ScriptStruct",
+            "BoolProperty",
+            "ByteProperty",
+            "FloatProperty",
+            "NameProperty",
+            "ObjectProperty",
+            "StructProperty",
+        ]);
+        let object = t.class("Object", 0);
+        let vec_st = t.p.add_export_with(Export::new(t.import("ScriptStruct"), "Vector", vec![0u8; 16]));
+        t.prop("Float", vec_st, "X", 0, 0);
+        t.prop("Float", vec_st, "Y", 0, 0);
+        t.prop("Float", vec_st, "Z", 0, 0);
+        let actor = t.class("Actor", object);
+        t.prop("Bool", actor, "bDeleteMe", 0, 0);
+        t.prop("Bool", actor, "bHidden", 0, 0);
+        t.prop("Struct", actor, "Location", 0, vec_st);
+        let pawn = t.class("Pawn", actor);
+        t.prop("Bool", pawn, "bIsInjured", 0, 0);
+        t.prop("Bool", pawn, "bIsDead", 0, 0);
+        t.prop("Bool", pawn, "bAutoAimTarget", 0, 0);
+        t.prop("Object", pawn, "DrivenVehicle", 0, object);
+        t.build()
+    };
+    let willow = {
+        let mut t = ScriptToy::with_imports(&[
+            "Class",
+            "ScriptStruct",
+            "BoolProperty",
+            "ByteProperty",
+            "NameProperty",
+            "ObjectProperty",
+            "StructProperty",
+        ]);
+        let eng = t.p.add_import("Core", "Package", 0, "Engine");
+        let object = t.p.add_import("Core", "Class", eng, "Object");
+        let actor = t.p.add_import("Core", "Class", eng, "Actor");
+        let pawn = t.p.add_import("Core", "Class", eng, "Pawn");
+        let vec_st = t.p.add_import("Core", "ScriptStruct", eng, "Vector");
+
+        let wp = t.class("WillowPawn", pawn);
+        let ai = t.class("WillowAIPawn", wp);
+        t.prop("Byte", ai, "bCloaked", 0, 0);
+        t.prop("Object", ai, "BodyClass", 0, object);
+
+        let io_def = t.class("InteractiveObjectDefinition", object);
+        t.prop("Name", io_def, "TargetableSocket", 0, 0);
+        t.prop("Struct", io_def, "TargetableOffset", 0, vec_st);
+        let io = t.class("WillowInteractiveObject", actor);
+        t.prop("Object", io, "InteractiveObjectDefinition", 0, io_def);
+        t.prop("Object", io, "ObjectMesh", 0, object);
+        t.build()
+    };
+    let data = {
+        let mut t = ScriptToy::with_imports(&["Class"]);
+        let wg = t.p.add_import("Core", "Package", 0, "WillowGame");
+        let ai_imp = t.p.add_import("Core", "Class", wg, "WillowAIPawn");
+        let iodef_imp = t.p.add_import("Core", "Class", wg, "InteractiveObjectDefinition");
+
+        // 1. Direct skip: bDeleteMe & bAutoAimTarget skipped on AI pawn.
+        let mut body_direct = ints(&[0]);
+        body_direct.extend(t.p.tag("bDeleteMe", "ObjectProperty", &[0x01]));
+        body_direct.extend(t.p.tag("bAutoAimTarget", "ObjectProperty", &[0x01]));
+        body_direct.extend_from_slice(&t.none);
+        t.p.add_export(ai_imp, "AI_DirectSkip", body_direct);
+
+        // 2. Inherited archetype skip on bCloaked (cloak_prop path).
+        let mut body_cloak_base = ints(&[0]);
+        body_cloak_base.extend(t.p.tag("bCloaked", "ObjectProperty", &[0x01]));
+        body_cloak_base.extend_from_slice(&t.none);
+        let base_idx = t.p.add_export(ai_imp, "AI_CloakBase", body_cloak_base);
+        let mut body_cloak_child = ints(&[0]);
+        body_cloak_child.extend_from_slice(&t.none);
+        let mut exp_child = Export::new(ai_imp, "AI_CloakInherited", body_cloak_child);
+        exp_child.archetype = base_idx;
+        t.p.add_export_with(exp_child);
+
+        // 3. Nested struct field skip on InteractiveObjectDefinition.TargetableOffset.
+        let mut inner = Vec::new();
+        inner.extend(t.p.tag("X", "ObjectProperty", &[0x01]));
+        inner.extend_from_slice(&t.none);
+        let mut body_iodef = ints(&[0]);
+        body_iodef.extend(t.p.struct_tag("TargetableOffset", "Vector", &inner));
+        body_iodef.extend_from_slice(&t.none);
+        t.p.add_export(iodef_imp, "IODef_NestedSkip", body_iodef);
+
+        t.build()
+    };
+
+    let defs = DefStore::from_synthetic(
+        &dir,
+        &[
+            ("Engine.upk", engine.as_slice()),
+            ("WillowGame.upk", willow.as_slice()),
+            ("GD_PhaselockSkip.upk", data.as_slice()),
+        ],
+        IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+    )
+    .unwrap();
+    let mut vm = Vm::new(ObjectSpace::new(), defs, Rc::new(AttributeSystem::new_empty()), ParityMode::Off);
+    let _ = vm.find_class("WillowGame.WillowAIPawn").unwrap();
+    let io_cls = vm.find_class("WillowGame.WillowInteractiveObject").unwrap();
+
+    let ai_direct = vm.defs.find(&mut vm.space, &ObjectPath::parse("GD_PhaselockSkip.AI_DirectSkip").unwrap()).unwrap().unwrap();
+    let ai_cloak_inh = vm.defs.find(&mut vm.space, &ObjectPath::parse("GD_PhaselockSkip.AI_CloakInherited").unwrap()).unwrap().unwrap();
+    let iodef_nested = vm.defs.find(&mut vm.space, &ObjectPath::parse("GD_PhaselockSkip.IODef_NestedSkip").unwrap()).unwrap().unwrap();
+
+    fn assert_not_read<T: std::fmt::Debug>(res: Result<T, VmError>, needle: &str) {
+        match res {
+            Err(VmError::NotYet(n)) => {
+                assert_eq!(n.missing, Missing::NotRead, "{n:?}");
+                assert!(n.what.contains(needle), "{n:?}");
+            }
+            other => panic!("expected NotRead({needle}), got {other:?}"),
+        }
+    }
+
+    let before = vm.space.heap.committed_writes();
+    assert_not_read(is_alive_and_well(&vm, ai_direct), "bDeleteMe");
+    assert_not_read(is_auto_aim_target(&vm, ai_direct), "bAutoAimTarget");
+    assert_not_read(is_targetable(&vm, ai_cloak_inh, false), "bCloaked");
+    assert_eq!(vm.space.heap.committed_writes(), before);
+
+    let io = vm.instantiate(io_cls, "IO").unwrap();
+    let p_def = vm.space.prop(io_cls, "InteractiveObjectDefinition").unwrap();
+    vm.space.write(io, PropAddr::scalar(p_def), Value::Object(Some(iodef_nested))).unwrap();
+    let before_io = vm.space.heap.committed_writes();
+    assert_not_read(auto_aim_center(&vm, io), "TargetableOffset");
+    assert_eq!(vm.space.heap.committed_writes(), before_io);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
