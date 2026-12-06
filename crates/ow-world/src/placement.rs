@@ -480,6 +480,14 @@ pub fn extent(vm: &Vm, template: ObjRef) -> Result<[f32; 3], VmError> {
     extent_for(vm, template, true)
 }
 
+/// Live-actor bounding cylinder (`NATIVE_PLACEMENT_AND_ENCROACHMENT_GAPS.md` section 1, **UNVERIFIED**):
+/// unlike [`extent`] (which applies to spawn templates), live `Engine.Pawn` instances do NOT take the template-only
+/// `CylinderComponent` fallback and fall through to `Actor`'s default rule, and unloaded `Components` entries refuse
+/// with `NotYet { NotPorted }` rather than a missing-preload script error.
+pub(crate) fn extent_live(vm: &Vm, actor: ObjRef) -> Result<[f32; 3], VmError> {
+    extent_for(vm, actor, false)
+}
+
 fn extent_for(vm: &Vm, actor: ObjRef, is_template: bool) -> Result<[f32; 3], VmError> {
     let class = class_path(&vm.space, actor)?;
     match rule(vm, actor, is_template)? {

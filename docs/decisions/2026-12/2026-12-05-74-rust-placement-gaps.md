@@ -9,7 +9,7 @@ AI-assisted (Antigravity)
 
 ## Decision
 
-Close all 10 previously-tracked runtime `NotRead` stops in `crates/ow-world/src/placement.rs` (and supporting filter/spawn rules in `crates/ow-world/src/trace_filter.rs` and `crates/ow-world/src/actors.rs`) in `ParityMode::Off`, while adding Off `DefStore::is_skipped_or_inherited` `NotRead` guards on semantic property reads across `placement.rs` and `trace_filter.rs`, leaving `ParityMode::Reference` unchanged and `crates/ow-world/src/placement_encroachment.rs` untouched (owned by a parallel lane):
+Close all 10 previously-tracked runtime `NotRead` stops in `crates/ow-world/src/placement.rs` (and supporting filter/spawn rules in `crates/ow-world/src/trace_filter.rs` and `crates/ow-world/src/actors.rs`) in `ParityMode::Off`, while adding Off `DefStore::is_skipped_or_inherited` `NotRead` guards on semantic property reads across `placement.rs` and `trace_filter.rs`, updating `crates/ow-world/src/placement_encroachment.rs` (`check`) to call live-actor `extent_live` after merging PR `#947` (so live `Pawn` encroachment checks do not use the template-only `Pawn.CylinderComponent` fallback), and leaving `ParityMode::Reference` unchanged:
 
 1. **Full `Actor` class-hierarchy dispatch for `GetBoundingCylinder` (`placement.rs` `extent` / `rule`):**
    - Replaces the 6-class exact allowlist with hierarchy dispatch up to 256 super steps:
