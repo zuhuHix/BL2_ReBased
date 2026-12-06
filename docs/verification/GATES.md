@@ -60,6 +60,18 @@ A lane adds its row directly under the next line, above the newest row, in the f
 
 Update this file in the commit that changes a number. Paste real output in reports; do not copy these numbers.
 
+**ANALYST-ATTR-BALANCED-AND-WORLD-MISC-GAPS (2026-12-05, pc-hummer, docs only, on
+docs/native-attr-balanced-and-world-misc-gaps from main 67c36a1af):** AI-assisted (Antigravity). New record
+`docs/verification/NATIVE_ATTR_BALANCED_AND_WORLD_MISC_GAPS.md` (+5 `NATIVE_INDEX.md` rows and cross-links in 4 cited
+`NATIVE_*.md` records) documents clean-room contracts (docs only; runtime refusals remain until implemented) for all 14 literal runtime `NotRead` stops (18 call sites) plus 3 fitted/open items across
+`crates/ow-attr/src/resolve_native.rs` (2 sites), `crates/ow-attr/src/context_resolvers/balanced.rs` (2 sites +
+`QueryInterface` delegation refinement), `crates/ow-world/src/world/weapon_hold.rs` (1 helper / 3 call sites +
+parent-receiver proof), `crates/ow-world/src/world/proxy_natives.rs` (5 sites / 7 call sites, including full
+`FindTouchingActors`, 322-actor 2-body `SetHardAttach` audit, and `bNotifyActor = false` correction), and
+`crates/ow-world/src/world/primitive_scale.rs` (4 sites + exact `Owner` `ObjectFlags` + 79-primitive `UpdateTransform`
+and 322-actor `ForceUpdateComponents(false)` audits). All binary-derived rules remain `UNVERIFIED` in the running
+game. Decision `2026-12-05-107`.
+
 **ANALYST-MISSION-AND-EQUIP-GAPS (2026-12-05, pc-hummer, docs only, on docs/native-mission-and-equip-gaps from main
 67c36a1af):** AI-assisted (Antigravity). New record `docs/verification/NATIVE_MISSION_AND_EQUIP_GAPS.md` (+4
 `NATIVE_INDEX.md` rows and cross-links in 4 cited `NATIVE_*.md` records) documents clean-room contracts (docs only; runtime refusals remain until implemented) for all 11 literal runtime `NotRead` stops
