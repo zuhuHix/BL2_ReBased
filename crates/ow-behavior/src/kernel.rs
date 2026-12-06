@@ -96,6 +96,8 @@ pub mod natives;
 pub mod run;
 pub mod variables;
 
+pub use run::{register_get_behavior_context, require_get_behavior_context};
+
 /// The records of the kernel rules.
 pub const RECORD_DISPATCH: &str = "docs/verification/NATIVE_MISSION_DISPATCH.md (A1, A2)";
 pub const RECORD_KERNEL: &str = "docs/verification/NATIVE_BEHAVIOR_POPULATION.md (sections C, G)";
@@ -167,6 +169,53 @@ fn payload_binding(element: &str, variable: &str) -> Result<bool, NotYet> {
         )),
         _ => Ok(false),
     }
+}
+
+/// Immutable event output variable-link schema of a behavior provider, used for write-free, load-free payload
+/// preflight both on cold definitions and while a cached [`Provider`] is lent out on the stack.
+#[derive(Debug, Clone)]
+pub struct PayloadSchema {
+    sequences: Vec<provider::PayloadSequence>,
+}
+
+impl PayloadSchema {
+    /// Checks every sequence event entry matching `event` against `payload` through [`payload_binding`].
+    pub fn check_payload(&self, event: &str, payload: &[PayloadElement]) -> Result<(), BehaviorError> {
+        for sequence in &self.sequences {
+            for entry in &sequence.events {
+                if !entry.name.eq_ignore_ascii_case(event) {
+                    continue;
+                }
+                for (connection, vars) in &entry.output_links {
+                    let Some(element) = usize::try_from(*connection).ok().and_then(|c| payload.get(c)) else {
+                        continue;
+                    };
+                    for &v in vars {
+                        payload_binding(&element.var_type, &sequence.variable_types[v])
+                            .map_err(|n| BehaviorError::Vm(n.into()))?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Write-free, load-free payload preflight directly against a `BehaviorProviderDefinition` /
+/// `AIBehaviorProviderDefinition` handle (resident or unloaded): previews the effective `BehaviorSequences`
+/// (including class defaults, struct defaults, archetypes, and pending overlays) and checks every sequence event entry
+/// matching `event` against `payload` through [`payload_binding`] without calling [`Provider::new`] or mutating VM
+/// residency.
+pub fn check_payload_definition(
+    vm: &Vm,
+    definition: ObjRef,
+    event: &str,
+    payload: &[PayloadElement],
+) -> Result<(), BehaviorError> {
+    let schema = PayloadSchema {
+        sequences: provider::decode_payload_schema(vm, definition)?,
+    };
+    schema.check_payload(event, payload)
 }
 
 /// Behaviors one thread runs per call before it waits for the next tick (A2).
@@ -310,6 +359,20 @@ struct ThreadAt {
     ran: usize,
 }
 
+/// Snapshot of committed state on a [`Provider`], for detecting whether a failing operation left provider-side
+/// mutations behind (a consumed event trigger count, flipped sequence bit, written variable, parked thread, or
+/// trace/error/boundary entry).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderMark {
+    mutations: u64,
+    trace: usize,
+    errors: usize,
+    not_yet: usize,
+    boundary: usize,
+    boundary_calls: usize,
+    waiting: usize,
+}
+
 /// The kernel over one provider (module documentation).
 pub struct Provider {
     data: ProviderData,
@@ -322,6 +385,7 @@ pub struct Provider {
     work: Vec<Work>,
     now: f64,
     order: u64,
+    mutations: u64,
     budget: usize,
     depth: u32,
     registered: bool,
@@ -363,6 +427,34 @@ pub struct ProviderStateSnapshot {
 }
 
 impl Provider {
+    /// Extracts this provider's immutable payload schema (sequence variable types and event output variable links)
+    /// so callers can preflight re-entrant events against the cached provider's own decoded schema even while the
+    /// `Provider` is lent out.
+    pub fn payload_schema(&self) -> PayloadSchema {
+        let sequences = self
+            .data
+            .sequences
+            .iter()
+            .map(|seq| provider::PayloadSequence {
+                variable_types: seq.variables.iter().map(|v| v.var_type.clone()).collect(),
+                events: seq
+                    .events
+                    .iter()
+                    .map(|e| provider::PayloadEvent {
+                        name: e.name.clone(),
+                        output_links: e
+                            .variables
+                            .iter()
+                            .filter(|l| l.link_type == "BVARLINK_Output")
+                            .map(|l| (l.connection, l.variables.clone()))
+                            .collect(),
+                    })
+                    .collect(),
+            })
+            .collect();
+        PayloadSchema { sequences }
+    }
+
     /// Captures a snapshot of mutable provider event/variable/queue state for partial-write detection.
     pub fn state_snapshot(&self) -> ProviderStateSnapshot {
         ProviderStateSnapshot {
@@ -425,6 +517,7 @@ impl Provider {
             work: Vec::new(),
             now: 0.0,
             order: 0,
+            mutations: 0,
             budget: 0,
             depth: 0,
             registered: false,
@@ -437,6 +530,38 @@ impl Provider {
             trace: Vec::new(),
             on_time: None,
         }
+    }
+
+    /// A kernel over no sequences for `definition`: nothing to fire, nothing waiting, no handlers. A caller that has to
+    /// move a running provider out of its `&mut` place for a while (ow-combat lends a running provider back to its
+    /// service so a raise can re-enter it) leaves this in that place and puts the provider back before the kernel's
+    /// frames use it again. Not a provider to run.
+    pub fn vacant(definition: ObjRef) -> Self {
+        Self::from_data(ProviderData {
+            path: String::new(),
+            definition,
+            sequences: Vec::new(),
+            values_decoded: false,
+            diagnostics: Vec::new(),
+        })
+    }
+
+    /// Snapshot of committed state on this provider (`ProviderMark`), for callers checking whether a failing call
+    /// left provider-side state mutated behind.
+    pub fn state_mark(&self) -> ProviderMark {
+        ProviderMark {
+            mutations: self.mutations,
+            trace: self.trace.len(),
+            errors: self.errors.len(),
+            not_yet: self.not_yet.len(),
+            boundary: self.boundary.len(),
+            boundary_calls: self.boundary_calls.len(),
+            waiting: self.waiting.len(),
+        }
+    }
+
+    fn note_mutation(&mut self) {
+        self.mutations = self.mutations.wrapping_add(1);
     }
 
     // ---- handlers ------------------------------------------------------------------------------------------------
@@ -643,10 +768,20 @@ impl Provider {
         vm: &mut Vm,
         body: impl FnOnce(&mut Self, &mut Vm) -> Result<T, BehaviorError>,
     ) -> Result<T, BehaviorError> {
-        let guard = self.enter();
-        let result = body(self, vm);
-        self.leave(guard);
-        result
+        // RAII guard: unwinds restore `depth` and `run` on panic as well as normal return (review r1 of #826).
+        struct CallGuard<'a> {
+            provider: &'a mut Provider,
+            nested: bool,
+            saved: RunInfo,
+        }
+        impl Drop for CallGuard<'_> {
+            fn drop(&mut self) {
+                self.provider.leave((self.nested, std::mem::take(&mut self.saved)));
+            }
+        }
+        let (nested, saved) = self.enter();
+        let guard = CallGuard { provider: self, nested, saved };
+        body(guard.provider, vm)
     }
 
     // ---- enabling ---------------------------------------------------------------------------------------------------
@@ -694,12 +829,14 @@ impl Provider {
                     }
                     // The enabled event is delivered after the bit is set ...
                     p.enabled[s] = true;
+                    p.note_mutation();
                     p.fire_in(vm, s, SEQUENCE_ENABLED_EVENT, &DetMap::new(), -1, Payload::Absent)
                 } else {
                     // ... the disabled event before it is cleared.
                     // A failed event leaves the bit set, as the C++ exception skips the clear.
                     p.fire_in(vm, s, SEQUENCE_DISABLED_EVENT, &DetMap::new(), -1, Payload::Absent)?;
                     p.enabled[s] = false;
+                    p.note_mutation();
                     Ok(())
                 }
             })?;
@@ -716,6 +853,7 @@ impl Provider {
         }
         self.registered = true;
         self.enabled.iter_mut().for_each(|e| *e = false);
+        self.note_mutation();
         let on_spawn: Vec<String> = self
             .data
             .sequences
@@ -743,6 +881,7 @@ impl Provider {
                 self.kismet.remove(name);
             }
         }
+        self.note_mutation();
     }
 
     /// The objects variable link `link` of behavior `id` resolves to: a named-variable reference resolves to the
@@ -1375,6 +1514,7 @@ impl Provider {
             // The event publishes its outputs into the variables it links.
             let links: Vec<VariableLink> = entry.variables.clone();
             let (start, length) = (entry.start, entry.length);
+            self.note_mutation();
             for link in links.iter().filter(|l| l.link_type == "BVARLINK_Output") {
                 if let Some((payload, typed)) = payload.elements() {
                     // By connection index, then by type (section 2, item 3); a link past the payload is skipped.
@@ -1463,6 +1603,7 @@ impl Provider {
             state,
         });
         self.order += 1;
+        self.note_mutation();
     }
 
     /// Advances the kernel's time by `seconds`, running the threads that fall due in due-time order (module
@@ -1494,6 +1635,7 @@ impl Provider {
                 if p.now < thread.due {
                     p.now = thread.due;
                 }
+                p.note_mutation();
                 if let Some(hook) = p.on_time.clone() {
                     hook(vm, p.now);
                 }
@@ -1512,7 +1654,10 @@ impl Provider {
                 });
                 p.drain(vm, base)?;
             }
-            p.now = target;
+            if p.now != target {
+                p.now = target;
+                p.note_mutation();
+            }
             if let Some(hook) = p.on_time.clone() {
                 hook(vm, p.now);
             }
@@ -1521,14 +1666,21 @@ impl Provider {
     }
 
     /// Runs the work above `base` until none is left (module documentation, "Depth-first without recursion"). An
-    /// error drops the rest of that work, as the C++ exception unwinds its recursion.
+    /// error or panic unwind drops the rest of that work, as the C++ exception unwinds its recursion.
     fn drain(&mut self, vm: &mut Vm, base: usize) -> Result<(), BehaviorError> {
-        while self.work.len() > base {
-            let item = self.work.pop().expect("work above base");
-            if let Err(e) = self.step(vm, item) {
-                self.work.truncate(base);
-                return Err(e);
+        struct WorkGuard<'a> {
+            provider: &'a mut Provider,
+            base: usize,
+        }
+        impl Drop for WorkGuard<'_> {
+            fn drop(&mut self) {
+                self.provider.work.truncate(self.base);
             }
+        }
+        let guard = WorkGuard { provider: self, base };
+        while guard.provider.work.len() > base {
+            let item = guard.provider.work.pop().expect("work above base");
+            guard.provider.step(vm, item)?;
         }
         Ok(())
     }
@@ -1672,18 +1824,42 @@ impl Provider {
             wait: -1.0,
             state,
         };
-        // The bind writes into the shared behavior definition: whatever fails after the first write (the bind
-        // itself, the handler, the description, the clear), the properties it wrote get their earlier values back
-        // before the error is returned, so a failed run leaves the definition as it found it.
-        let mut saved = Vec::new();
-        let result = match self.bind_context_inputs(vm, id, &mut saved) {
-            Ok(()) => self.call_handler(vm, handler, id, &event, &class, &name),
+        // The bind writes into the shared behavior definition: whatever fails or unwinds after the first write (the
+        // bind itself, the handler, the description, the clear), the properties it wrote get their earlier values back
+        // before returning or unwinding, so a failed or panicking run leaves the definition as it found it.
+        struct ContextInputGuard<'a> {
+            vm: &'a mut Vm,
+            object: ObjRef,
+            saved: Vec<(PropId, Value)>,
+            disarmed: bool,
+        }
+        impl Drop for ContextInputGuard<'_> {
+            fn drop(&mut self) {
+                if !self.disarmed {
+                    let saved = std::mem::take(&mut self.saved);
+                    Provider::restore_context_inputs(self.vm, self.object, saved);
+                }
+            }
+        }
+        let object = self.behavior(id).object;
+        let mut input_guard = ContextInputGuard {
+            vm,
+            object,
+            saved: Vec::new(),
+            disarmed: false,
+        };
+        let result = match self.bind_context_inputs(input_guard.vm, id, &mut input_guard.saved) {
+            Ok(()) => self.call_handler(input_guard.vm, handler, id, &event, &class, &name),
             Err(e) => Err(e),
         };
-        let mut ids = match result.and_then(|ids| self.clear_context_inputs(vm, id).map(|()| ids)) {
-            Ok(ids) => ids,
+        let mut ids = match result.and_then(|ids| self.clear_context_inputs(input_guard.vm, id).map(|()| ids)) {
+            Ok(ids) => {
+                input_guard.disarmed = true;
+                drop(input_guard);
+                ids
+            }
             Err(e) => {
-                Self::restore_context_inputs(vm, self.behavior(id).object, saved);
+                drop(input_guard);
                 return Err(e);
             }
         };

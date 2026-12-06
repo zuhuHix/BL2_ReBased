@@ -700,31 +700,39 @@ fn shield_stage_preflight_guards_hud_toggle_and_penetration_refusal() {
     assert_eq!(x.get(victim, "RecentDamage"), x.tracker_val(5.0, 2.0, 3.0));
     x.set(pool, "CurrentValue", Value::Float(100.0));
 
-    // 2. Unloaded DamagedPawn or unloaded DamageInstigator -> NotRead, zero writes.
+    // 2. Unloaded DamagedPawn or unloaded WillowMind DamageInstigator -> NotRead, zero writes.
     let cold_pawn = x.lazy("WillowGame.WillowPawn");
-    let cold_ctrl = x.lazy("Engine.Controller");
+    let cold_mind = x.lazy("WillowGame.WillowMind");
     let before = x.marks();
     not_read(plan_shield(&mut x.vm, Some(pipe), cold_pawn, Some(mind), false, None, Some(dt), 10.0));
-    not_read(plan_shield(&mut x.vm, Some(pipe), victim, Some(cold_ctrl), false, None, Some(dt), 10.0));
+    not_read(plan_shield(&mut x.vm, Some(pipe), victim, Some(cold_mind), false, None, Some(dt), 10.0));
     assert_eq!(x.marks(), before);
 
     // 3. WillowPlayerController instigator (non-bullet source):
-    //    - headless HUD setting OFF -> NotRead(HUD_FEEDBACK), zero writes;
+    //    - headless HUD setting OFF -> LayerAbsent(HUD_LAYER, HUD_FEEDBACK, RECORD_GAPS), zero writes;
     //    - headless HUD setting ON -> commits shield + RecentDamage and logs HEADLESS_NOTIFY_LINE;
     //    - bullet source STILL refuses with NotRead(SHIELD_PENETRATION) even when headless HUD setting is ON!
     let before_wpc = x.marks();
-    assert_eq!(
-        not_read(plan_shield(&mut x.vm, Some(pipe), victim, Some(wpc), true, Some(x.melee_src), Some(dt), 10.0)),
-        HUD_FEEDBACK
-    );
+    match plan_shield(&mut x.vm, Some(pipe), victim, Some(wpc), true, Some(x.melee_src), Some(dt), 10.0) {
+        Err(VmError::NotYet(n)) => {
+            assert_eq!(n.missing, Missing::LayerAbsent(HUD_LAYER));
+            assert_eq!(n.what.as_ref(), HUD_FEEDBACK);
+            assert_eq!(n.record, RECORD_GAPS);
+        }
+        other => panic!("expected HUD LayerAbsent, got {other:?}"),
+    }
     assert_eq!(x.marks(), before_wpc);
     // Also via WillowMind whose WillowAIPawn.PlayerMaster is a WillowPlayerController.
     x.set(ai_pawn, "PlayerMaster", Value::Object(Some(wpc)));
     let before_mind_master = x.marks();
-    assert_eq!(
-        not_read(plan_shield(&mut x.vm, Some(pipe), victim, Some(mind), false, Some(x.melee_src), Some(dt), 10.0)),
-        HUD_FEEDBACK
-    );
+    match plan_shield(&mut x.vm, Some(pipe), victim, Some(mind), false, Some(x.melee_src), Some(dt), 10.0) {
+        Err(VmError::NotYet(n)) => {
+            assert_eq!(n.missing, Missing::LayerAbsent(HUD_LAYER));
+            assert_eq!(n.what.as_ref(), HUD_FEEDBACK);
+            assert_eq!(n.record, RECORD_GAPS);
+        }
+        other => panic!("expected HUD LayerAbsent via WillowMind, got {other:?}"),
+    }
     assert_eq!(x.marks(), before_mind_master);
 
     enable_headless_recent_damage_hud_no_op(&mut x.vm).unwrap();
@@ -996,6 +1004,79 @@ fn shield_stage_resist_threshold_order_actual_delta_and_severity_schema() {
         );
         assert_eq!(x.marks(), before, "threshold {bad_thresh}: zero writes");
     }
+}
+
+/// Gaps section 2.1-2.2 (UNVERIFIED in game): exhaustive `Controller.NotifyRecentDamage` dispatch across
+/// `Engine.PlayerController` (no-op), multi-hop `WillowMind -> WillowMind -> WillowPlayerController`, cyclic
+/// `PlayerMaster` (`VmError::Script`), non-`Controller` (`VmError::Script`), and `LayerAbsent(HUD_LAYER)` vs
+/// `HeadlessHudNoOp`.
+#[test]
+fn notify_recent_damage_dispatch_covers_player_controller_chained_mind_cycles_and_non_controllers() {
+    let mut x = fx();
+    let plain_pc = x.make("Engine.PlayerController");
+    let wpc = x.make("WillowGame.WillowPlayerController");
+    let non_ctrl = x.make("Engine.DamageTypeDefinition");
+
+    // 1. Plain Engine.PlayerController (outside WillowPlayerController): native no-op.
+    assert_eq!(plan_notify_recent_damage(&x.vm, Some(plain_pc), "NotifyTest").unwrap(), NotifyAction::None);
+
+    // 2. Non-Controller direct instigator: VmError::Script.
+    script(plan_notify_recent_damage(&x.vm, Some(non_ctrl), "NotifyTest"));
+
+    // 3. WillowMind -> WillowAIPawn -> PlayerMaster = Engine.PlayerController: native no-op.
+    let ai1 = x.make("WillowGame.WillowAIPawn");
+    let mind1 = x.make("WillowGame.WillowMind");
+    x.set(mind1, "MyWillowPawn", Value::Object(Some(ai1)));
+    x.set(ai1, "PlayerMaster", Value::Object(Some(plain_pc)));
+    assert_eq!(plan_notify_recent_damage(&x.vm, Some(mind1), "NotifyTest").unwrap(), NotifyAction::None);
+
+    // 4. WillowMind -> WillowAIPawn -> PlayerMaster = non-Controller: VmError::Script.
+    x.set(ai1, "PlayerMaster", Value::Object(Some(non_ctrl)));
+    script(plan_notify_recent_damage(&x.vm, Some(mind1), "NotifyTest"));
+
+    // 5. Multi-hop WillowMind -> WillowMind -> WillowPlayerController: LayerAbsent when headless off, HeadlessHudNoOp when on.
+    let ai2 = x.make("WillowGame.WillowAIPawn");
+    let mind2 = x.make("WillowGame.WillowMind");
+    x.set(mind2, "MyWillowPawn", Value::Object(Some(ai2)));
+    x.set(ai1, "PlayerMaster", Value::Object(Some(mind2)));
+    x.set(ai2, "PlayerMaster", Value::Object(Some(wpc)));
+    match plan_notify_recent_damage(&x.vm, Some(mind1), "NotifyTest") {
+        Err(VmError::NotYet(n)) => {
+            assert_eq!(n.missing, Missing::LayerAbsent(HUD_LAYER));
+            assert_eq!(n.what.as_ref(), HUD_FEEDBACK);
+            assert_eq!(n.record, RECORD_GAPS);
+        }
+        other => panic!("expected LayerAbsent, got {other:?}"),
+    }
+    enable_headless_recent_damage_hud_no_op(&mut x.vm).unwrap();
+    assert_eq!(plan_notify_recent_damage(&x.vm, Some(mind1), "NotifyTest").unwrap(), NotifyAction::HeadlessHudNoOp);
+
+    // 6. Cyclic WillowMind -> WillowMind -> WillowMind: VmError::Script (no infinite loop).
+    x.set(ai2, "PlayerMaster", Value::Object(Some(mind1)));
+    script(plan_notify_recent_damage(&x.vm, Some(mind1), "NotifyTest"));
+
+    // 7. Class ancestry is checked before residency: cold wrong-class handles must not be masked by NotRead.
+    let cold_non_ctrl = x.lazy("Engine.DamageTypeDefinition");
+    let cold_plain_ctrl = x.lazy("Engine.Controller");
+    let cold_mind = x.lazy("WillowGame.WillowMind");
+    let cold_non_ai_pawn = x.lazy("WillowGame.WillowPawn");
+    let cold_ai_pawn = x.lazy("WillowGame.WillowAIPawn");
+    let ai_cold_master = x.make("WillowGame.WillowAIPawn");
+    let mind_cold_master = x.make("WillowGame.WillowMind");
+    x.set(mind_cold_master, "MyWillowPawn", Value::Object(Some(ai_cold_master)));
+    x.set(ai_cold_master, "PlayerMaster", Value::Object(Some(cold_non_ctrl)));
+    let mind_cold_non_ai = x.make("WillowGame.WillowMind");
+    x.set(mind_cold_non_ai, "MyWillowPawn", Value::Object(Some(cold_non_ai_pawn)));
+    let mind_cold_ai = x.make("WillowGame.WillowMind");
+    x.set(mind_cold_ai, "MyWillowPawn", Value::Object(Some(cold_ai_pawn)));
+    let before_cold = x.marks();
+    script(plan_notify_recent_damage(&x.vm, Some(cold_non_ctrl), "NotifyTest"));
+    assert_eq!(plan_notify_recent_damage(&x.vm, Some(cold_plain_ctrl), "NotifyTest").unwrap(), NotifyAction::None);
+    not_read(plan_notify_recent_damage(&x.vm, Some(cold_mind), "NotifyTest"));
+    script(plan_notify_recent_damage(&x.vm, Some(mind_cold_master), "NotifyTest"));
+    assert_eq!(plan_notify_recent_damage(&x.vm, Some(mind_cold_non_ai), "NotifyTest").unwrap(), NotifyAction::None);
+    not_read(plan_notify_recent_damage(&x.vm, Some(mind_cold_ai), "NotifyTest"));
+    assert_eq!(x.marks(), before_cold, "cold class checks must not write or load");
 }
 
 // --- Test 6: Reference unchanged ------------------------------------------------------------------------------------
