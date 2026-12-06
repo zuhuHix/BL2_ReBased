@@ -196,10 +196,54 @@ fn require_resident(vm: &Vm, o: ObjRef, what: &str) -> Result<(), VmError> {
     Ok(())
 }
 
-/// Object field `name` of `o`, read only (enforcing scalar `array_dim == 1`).
-fn object_field(space: &ObjectSpace, o: ObjRef, name: &str) -> Result<Option<ObjRef>, VmError> {
-    let p = object_prop(space, o, name)?;
-    match space.read(o, PropAddr::scalar(p))? {
+fn check_not_skipped(vm: &Vm, o: ObjRef, prop: PropId, name: &str) -> Result<(), VmError> {
+    let mut cur = Some(o);
+    let mut hops = 0usize;
+    while let Some(at) = cur {
+        if vm.defs.is_skipped_or_inherited(&vm.space, at, prop) {
+            return Err(NotYet::not_read(
+                format!("{UNIT}: {name} was skipped when decoded"),
+                RECORD_GAPS,
+            )
+            .into());
+        }
+        hops += 1;
+        if hops >= 64 {
+            break;
+        }
+        cur = vm.space.heap.get(at).ok().and_then(|x| x.archetype);
+    }
+    Ok(())
+}
+
+fn is_child_defined(space: &ObjectSpace, class: ClassId, base: ClassId) -> Result<bool, VmError> {
+    let mut cur = Some(class);
+    let mut steps = 0usize;
+    while let Some(c) = cur.filter(|_| steps < 256) {
+        steps += 1;
+        if c == base {
+            return Ok(true);
+        }
+        let Some(l) = space.classes.get_layout(c) else {
+            return Ok(false);
+        };
+        if !l.is_defined() {
+            return Err(NotYet::not_read(
+                format!("{UNIT}: class {} is not defined (ancestry cannot be resolved)", l.path().as_str()),
+                RECORD_GAPS,
+            )
+            .into());
+        }
+        cur = l.super_class();
+    }
+    Ok(false)
+}
+
+/// Object field `name` of `o`, read only (enforcing scalar `array_dim == 1` and decode-skip guards).
+fn object_field(vm: &Vm, o: ObjRef, name: &str) -> Result<Option<ObjRef>, VmError> {
+    let p = object_prop(&vm.space, o, name)?;
+    check_not_skipped(vm, o, p, name)?;
+    match vm.space.read(o, PropAddr::scalar(p))? {
         Value::Object(r) => Ok(*r),
         other => Err(script(format!("{name} holds {}, not an object reference", other.kind_name()))),
     }
@@ -267,7 +311,7 @@ impl<'a> TailCursor<'a> {
         self.skip(total, what)
     }
 
-    fn skip_fstring(&mut self, what: &str) -> Result<(), String> {
+    fn skip_string(&mut self, what: &str) -> Result<(), String> {
         let raw = self.i32(what)?;
         if raw == 0 {
             return Ok(());
@@ -311,13 +355,13 @@ pub fn decode_level_list_refs(pkg: &Package, level: i32) -> Result<LevelListRefs
     let actor_count = cur.count("Actors.Count")?;
     cur.skip_n(actor_count, 4, "Actors")?;
 
-    // 2. Level URL (FURL): Protocol, Host, Map, Portal, Options[], Port, Valid.
+    // 2. Level URL: Protocol, Host, Map, Portal, Options[], Port, Valid.
     for field in ["URL.Protocol", "URL.Host", "URL.Map", "URL.Portal"] {
-        cur.skip_fstring(field)?;
+        cur.skip_string(field)?;
     }
     let opt_count = cur.count("URL.Options")?;
     for _ in 0..opt_count {
-        cur.skip_fstring("URL.Options[i]")?;
+        cur.skip_string("URL.Options[i]")?;
     }
     cur.skip(8, "URL.Port+Valid")?;
 
@@ -485,7 +529,11 @@ pub fn join_level_lists(vm: &mut Vm, world_info: ObjRef, lists: &LevelLists) -> 
         let space = &vm.space;
         let world_info_class = space.classes.by_path("Engine.WorldInfo");
         let class = space.heap.get(world_info)?.class;
-        if !world_info_class.is_some_and(|w| space.classes.is_child_of(class, w)) {
+        let ok = match world_info_class {
+            Some(w) => is_child_defined(space, class, w)?,
+            None => false,
+        };
+        if !ok {
             return Err(script(format!("{} is not a WorldInfo", space.classes.layout(class).path())));
         }
     }
@@ -527,13 +575,13 @@ fn check(vm: &Vm, world_info: ObjRef, kind: ListKind, pair: ListPair) -> Result<
     let base = space.classes.by_path(kind.class_path()).ok_or_else(|| not_ported(Some(kind), KIND_CLASS))?;
     let of_kind = |o: ObjRef| -> Result<(), VmError> {
         let class: ClassId = space.heap.get(o)?.class;
-        if !space.classes.is_child_of(class, base) {
+        if !is_child_defined(space, class, base)? {
             return Err(data_err(Some(kind), NOT_OF_KIND));
         }
         require_resident(vm, o, "list entry is not resident (a load is a write)")
     };
     // The world's list of this kind.
-    let head = object_field(space, world_info, kind.head())?;
+    let head = object_field(vm, world_info, kind.head())?;
     let mut world: DetSet<ObjRef> = DetSet::new();
     let mut cur = head;
     while let Some(o) = cur {
@@ -541,7 +589,7 @@ fn check(vm: &Vm, world_info: ObjRef, kind: ListKind, pair: ListPair) -> Result<
             return Err(data_err(Some(kind), WORLD_LOOP));
         }
         of_kind(o)?;
-        cur = object_field(space, o, kind.link())?;
+        cur = object_field(vm, o, kind.link())?;
     }
     if world.contains(&start) {
         return Ok(Plan::AlreadyJoined);
@@ -557,7 +605,7 @@ fn check(vm: &Vm, world_info: ObjRef, kind: ListKind, pair: ListPair) -> Result<
         if world.contains(&cur) {
             return Err(data_err(Some(kind), SHARED));
         }
-        let next = object_field(space, cur, kind.link())?;
+        let next = object_field(vm, cur, kind.link())?;
         if cur == end {
             if next.is_some() {
                 return Err(data_err(Some(kind), PAST_END));
@@ -573,7 +621,7 @@ fn check(vm: &Vm, world_info: ObjRef, kind: ListKind, pair: ListPair) -> Result<
         let Some(PropKind::Object { class: declared }) = space.classes.decl(field).map(|d| &d.kind) else {
             return Err(script("a list field that is not an object property".to_string()));
         };
-        if space.classes.is_child_of(space.heap.get(o)?.class, *declared) { Ok(()) } else { Err(data_err(Some(kind), DECLARED)) }
+        if is_child_defined(space, space.heap.get(o)?.class, *declared)? { Ok(()) } else { Err(data_err(Some(kind), DECLARED)) }
     };
     fits(start, head_field)?;
     if let Some(h) = head {

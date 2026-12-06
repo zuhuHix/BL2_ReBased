@@ -34,8 +34,10 @@ semantics, keeping `0 native_shadows()`, and hardening every write/call/float/st
    - Reclassified `KIND_CLASS` to `NotYet::not_ported` and the 9 malformed-list/topology/class-mismatch stops (`HALF`,
      `PARTLY_JOINED`, `WORLD_LOOP`, `LOOP`, `SHARED`, `PAST_END`, `MISSES_END`, `NOT_OF_KIND`, `DECLARED`) to
      `VmError::Script`.
-   - Enforced scalar `array_dim == 1` in `object_prop`, preflight `check_write_in` before mutating links, and
-     slotless/unloaded residency guards preserving `HeapError::SlotMissing`/`Stale`.
+   - Enforced scalar `array_dim == 1` in `object_prop`, preflight `check_write_in` before mutating links,
+     slotless/unloaded residency guards preserving `HeapError::SlotMissing`/`Stale`, `DefStore::is_skipped_or_inherited`
+     (+ 64-hop runtime `archetype` chain -> write-free `NotYet::not_read`) on every Off list property read, and
+     undefined class-stub refusal (`!l.is_defined()` -> `NotYet::not_read`).
 
 2. **`crates/ow-world/src/world/datastore.rs` (4 -> 0 `NotRead`):**
    - Implemented `HasCompatibilityData` (reading `CachedCompatibilityInfo.{A, B, C, D}` and returning `true` iff any
@@ -45,9 +47,11 @@ semantics, keeping `0 native_shadows()`, and hardening every write/call/float/st
    - Implemented 2-pass `SettingsArrayProviders` construction in `bind_settings_provider` across
      `LocalizedSettingsMappings` and `PVMT_IdMapped` `PropertyMappings` with recursive `check_struct_defined` before
      `zero_struct_checked`.
-   - Removed the script-wrapper refusal so the 20 script functions execute directly, and implemented
-     `ParseArrayDelimiter` (C `wtoi` prefix integer parsing), `BindProviderInstance` and `UnbindProviderInstance`
-     (with `check_write_in` + `vm.check_call` before post-write `vm.call`), and `GetProviderFieldType` (`LayerAbsent`).
+   - Removed the script-wrapper refusal so the 20 script functions execute directly, implemented `ParseArrayDelimiter`
+     (C `wtoi` prefix integer parsing), `BindProviderInstance` and `UnbindProviderInstance` (with `check_write_in` +
+     `vm.check_call` before post-write `vm.call`), and `GetProviderFieldType` (`LayerAbsent`), and hardened live Off
+     property reads with `DefStore::is_skipped_or_inherited` (+ 64-hop runtime `archetype` chain -> write-free
+     `NotYet::not_read`) plus undefined class-stub refusal.
 
 3. **`crates/ow-world/src/levelup.rs` (5 -> 0 `NotRead`):**
    - Reclassified `WillowMind` under `ParityMode::Reference`, `MIND_NOT_LOADED`, and `CLASS_NOT_LOADED` to
@@ -57,8 +61,10 @@ semantics, keeping `0 native_shadows()`, and hardening every write/call/float/st
      `BonusUpgradeList` best-diff `9999` selection, `ow_attr` modifier stack remove/re-add with preflight
      `check_modifier_chain`, `NextContextUpdateTime`, and `bForceRefreshModifiersNextTick = false`).
    - Implemented `plan_player_resistances` writing all 10 `StatusEffectsComponent` base fields and stack recomputes in
-     `RESISTANCES` order, enforcing scalar `array_dim == 1`, bounds-checked `StructValue.fields`, and `.is_finite()`
-     float validation.
+     `RESISTANCES` order, enforcing scalar `array_dim == 1`, bounds-checked `StructValue.fields`, `.is_finite()` float
+     validation, `DefStore::is_skipped_or_inherited` (+ 64-hop runtime `archetype` chain -> write-free
+     `NotYet::not_read`) on every Off semantic property read, undefined class-stub refusal, and 4-counter partial-write
+     tracking (including `class_code_loads`) while keeping `ParityMode::Reference` untouched.
 
 4. **`crates/ow-vm/src/path_name.rs` (3 -> 0 `NotRead`):**
    - Reclassified unpackaged `Origin::Default` and outerless runtime non-package handles to `NotYet::not_ported`.

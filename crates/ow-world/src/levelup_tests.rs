@@ -355,3 +355,76 @@ fn willow_mind_skill_refresh_recomputes_grade_formula_and_guards_reentrancy_and_
     assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotPorted), "{err:?}");
     assert_eq!(vm.space.heap.committed_writes(), before);
 }
+
+/// Direct, cooked-archetype-inherited, and runtime-archetype-inherited decode-skipped properties on a controller
+/// refuse write-free with `NotYet::not_read` in Off while leaving Reference untouched.
+#[test]
+fn skipped_controller_property_refuses_write_free_in_off() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use ow_defs::identity::IdentityPolicy;
+    use ow_package::testkit::{Export, ints};
+    use ow_package::testkit::script::ScriptToy;
+
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "ow-world-levelup-skip-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let mut t = ScriptToy::with_imports(&["Class", "ObjectProperty"]);
+    let obj = t.class("Object", 0);
+    let ctrl = t.class("WillowPlayerController", obj);
+    t.prop("Object", ctrl, "CharacterClass", 0, obj);
+    t.prop("Object", ctrl, "Pawn", 0, obj);
+    t.prop("Object", ctrl, "MyWillowPawn", 0, obj);
+    t.prop("Object", ctrl, "ResourcePoolManager", 0, obj);
+    let none = t.none;
+    let mut bad_p = ints(&[0]);
+    bad_p.extend(t.p.tag("CharacterClass", "DelegateProperty", &[0; 12]));
+    bad_p.extend_from_slice(&none);
+    let direct_exp = t.p.add_export(ctrl, "PcSkipped_0", bad_p);
+    let mut child_p = ints(&[0]);
+    child_p.extend_from_slice(&none);
+    t.p.add_export_with(Export {
+        archetype: direct_exp,
+        ..Export::new(ctrl, "PcSkippedChild_0", child_p)
+    });
+    let bytes = t.p.build();
+
+    let defs = DefStore::from_synthetic(&dir, &[("WillowGame.upk", &bytes)], IdentityPolicy::FirstInScanOrder, ParityMode::Off).unwrap();
+    let mut vm = Vm::new(ObjectSpace::new(), defs, Rc::new(AttributeSystem::new_empty()), ParityMode::Off);
+    let direct = vm.defs.find(&mut vm.space, &ow_core::ObjectPath::parse("WillowGame.PcSkipped_0").unwrap()).unwrap().unwrap();
+    vm.defs.ensure_loaded(&mut vm.space, direct).unwrap();
+    let cooked_child = vm
+        .defs
+        .find(&mut vm.space, &ow_core::ObjectPath::parse("WillowGame.PcSkippedChild_0").unwrap())
+        .unwrap()
+        .unwrap();
+    vm.defs.ensure_loaded(&mut vm.space, cooked_child).unwrap();
+    let ctrl_cls = vm.space.heap.get(direct).unwrap().class;
+    let runtime_child = vm.space.alloc(ctrl_cls, "PcRuntimeChild", None, Origin::Runtime).unwrap();
+    vm.space.heap.get_mut(runtime_child).unwrap().archetype = Some(direct);
+
+    for (label, pc) in [
+        ("direct", direct),
+        ("cooked archetype", cooked_child),
+        ("runtime archetype", runtime_child),
+    ] {
+        let before = crate::pools::Counters::read(&vm);
+        let err = recalculate_attribute_initialized_state(&mut vm, pc).unwrap_err();
+        assert!(matches!(err, VmError::NotYet(ref n) if n.missing == ow_core::Missing::NotRead && n.what.contains("skipped")), "{label}: {err:?}");
+        assert_eq!(crate::pools::Counters::read(&vm), before, "{label}: write-free");
+    }
+
+    // Reference mode skips class parts and leaves `CharacterClass` unread (no NotRead refusal).
+    let defs_ref = DefStore::from_synthetic(&dir, &[("WillowGame.upk", &bytes)], IdentityPolicy::FirstInScanOrder, ParityMode::Reference).unwrap();
+    let mut vm_ref = Vm::new(ObjectSpace::new(), defs_ref, Rc::new(AttributeSystem::new_empty()), ParityMode::Reference);
+    let direct_ref = vm_ref.defs.find(&mut vm_ref.space, &ow_core::ObjectPath::parse("WillowGame.PcSkipped_0").unwrap()).unwrap().unwrap();
+    vm_ref.defs.ensure_loaded(&mut vm_ref.space, direct_ref).unwrap();
+    let out = recalculate_attribute_initialized_state(&mut vm_ref, direct_ref).unwrap();
+    assert!(out.class_parts_skipped);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -1460,3 +1460,75 @@ fn provider_natives_and_two_pass_settings_array_providers() {
     }
     assert_eq!(read_field(&vm.space, prov3, "DataSource", "test").unwrap(), Value::Object(None));
 }
+
+/// Direct, cooked-archetype-inherited, and runtime-archetype-inherited decode-skipped properties refuse write-free
+/// with `NotYet::not_read` in `GetCurrPlaythrough`.
+#[test]
+fn skipped_playthrough_property_refuses_write_free() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use ow_defs::identity::IdentityPolicy;
+    use ow_object::heap::Origin;
+    use ow_package::testkit::{Export, ints};
+    use ow_package::testkit::script::ScriptToy;
+    use ow_vm::api::FunctionDecl;
+
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "ow-world-datastore-skip-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let mut t = ScriptToy::with_imports(&["Class", "IntProperty"]);
+    let obj = t.class("Object", 0);
+    let gri = t.class("WillowGameReplicationInfo", obj);
+    t.prop("Int", gri, "CurrentPlaythrough", 0, 0);
+    let none = t.none;
+    let mut bad_p = ints(&[0]);
+    bad_p.extend(t.p.tag("CurrentPlaythrough", "DelegateProperty", &[0; 12]));
+    bad_p.extend_from_slice(&none);
+    let direct_exp = t.p.add_export(gri, "GriSkipped_0", bad_p);
+    let mut child_p = ints(&[0]);
+    child_p.extend_from_slice(&none);
+    t.p.add_export_with(Export {
+        archetype: direct_exp,
+        ..Export::new(gri, "GriSkippedChild_0", child_p)
+    });
+    let bytes = t.p.build();
+
+    let defs = DefStore::from_synthetic(&dir, &[("WillowGame.upk", &bytes)], IdentityPolicy::FirstInScanOrder, ParityMode::Off).unwrap();
+    let mut vm = Vm::new(ObjectSpace::new(), defs, Rc::new(AttributeSystem::new_empty()), ParityMode::Off);
+    let gri_cls = vm.find_class("WillowGame.WillowGameReplicationInfo").unwrap();
+    let f_pt = vm
+        .declare_function(
+            FunctionDecl::native(ow_core::ObjectPath::parse(GET_CURR_PLAYTHROUGH).unwrap(), GET_CURR_PLAYTHROUGH)
+                .with_owner(gri_cls),
+        )
+        .unwrap();
+    register(&mut vm).unwrap();
+
+    let direct = vm.defs.find(&mut vm.space, &ow_core::ObjectPath::parse("WillowGame.GriSkipped_0").unwrap()).unwrap().unwrap();
+    vm.defs.ensure_loaded(&mut vm.space, direct).unwrap();
+    let cooked_child = vm
+        .defs
+        .find(&mut vm.space, &ow_core::ObjectPath::parse("WillowGame.GriSkippedChild_0").unwrap())
+        .unwrap()
+        .unwrap();
+    vm.defs.ensure_loaded(&mut vm.space, cooked_child).unwrap();
+    let runtime_child = vm.space.alloc(gri_cls, "GriRuntimeChild", None, Origin::Runtime).unwrap();
+    vm.space.heap.get_mut(runtime_child).unwrap().archetype = Some(direct);
+
+    for (label, target) in [
+        ("direct", direct),
+        ("cooked archetype", cooked_child),
+        ("runtime archetype", runtime_child),
+    ] {
+        let before = crate::pools::Counters::read(&vm);
+        let err = vm.call(f_pt, Some(target), vec![]).unwrap_err();
+        assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead && n.what.contains("skipped")), "{label}: {err:?}");
+        assert_eq!(crate::pools::Counters::read(&vm), before, "{label}: write-free");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

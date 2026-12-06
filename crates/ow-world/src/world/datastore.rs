@@ -387,6 +387,7 @@ fn find_data_store(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
             function: FIND_DATA_STORE.to_string(),
             message: format!("{} declares no Tag", ow_attr::eval::class_path(&c.vm.space, store)),
         })?;
+        check_not_skipped(c.vm, store, p, "Tag", FIND_DATA_STORE)?;
         if let Value::Name(t) = c.vm.space.read(store, PropAddr::scalar(p))?
             && c.vm.space.names.text(*t).eq_ignore_ascii_case(&tag_text)
         {
@@ -466,10 +467,60 @@ fn scalar_prop_id(space: &ow_object::heap::ObjectSpace, o: ObjRef, name: &str, u
     class_scalar_prop_id(space, class, name, unit)
 }
 
+fn check_not_skipped(vm: &Vm, o: ObjRef, prop: PropId, name: &str, unit: &str) -> Result<(), VmError> {
+    let mut cur = Some(o);
+    let mut hops = 0usize;
+    while let Some(at) = cur {
+        if vm.defs.is_skipped_or_inherited(&vm.space, at, prop) {
+            return Err(NotYet::not_read(
+                format!("{unit}: {name} was skipped when decoded"),
+                RECORD_GAPS,
+            )
+            .into());
+        }
+        hops += 1;
+        if hops >= 64 {
+            break;
+        }
+        cur = vm.space.heap.get(at).ok().and_then(|x| x.archetype);
+    }
+    Ok(())
+}
+
+fn is_child_defined(space: &ow_object::heap::ObjectSpace, class: ClassId, base: ClassId, unit: &str) -> Result<bool, VmError> {
+    let mut cur = Some(class);
+    let mut steps = 0usize;
+    while let Some(c) = cur.filter(|_| steps < 256) {
+        steps += 1;
+        if c == base {
+            return Ok(true);
+        }
+        let Some(l) = space.classes.get_layout(c) else {
+            return Ok(false);
+        };
+        if !l.is_defined() {
+            return Err(NotYet::not_read(
+                format!("{unit}: class {} is not defined (ancestry cannot be resolved)", l.path().as_str()),
+                RECORD_GAPS,
+            )
+            .into());
+        }
+        cur = l.super_class();
+    }
+    Ok(false)
+}
+
 /// The value of `o.name`; a class that does not declare it as a scalar is bad data.
 fn read_field(space: &ow_object::heap::ObjectSpace, o: ObjRef, name: &str, unit: &str) -> Result<Value, VmError> {
     let p = scalar_prop_id(space, o, name, unit)?;
     Ok(space.read(o, PropAddr::scalar(p))?.clone())
+}
+
+/// Like [`read_field`], also refusing with write-free `NotYet::not_read` when `o.name` (or an archetype) was skipped.
+fn read_field_checked(vm: &Vm, o: ObjRef, name: &str, unit: &str) -> Result<Value, VmError> {
+    let p = scalar_prop_id(&vm.space, o, name, unit)?;
+    check_not_skipped(vm, o, p, name, unit)?;
+    Ok(vm.space.read(o, PropAddr::scalar(p))?.clone())
 }
 
 fn write_field(space: &mut ow_object::heap::ObjectSpace, o: ObjRef, name: &str, v: Value, unit: &str) -> Result<(), VmError> {
@@ -644,7 +695,7 @@ fn apply_fill(
     plan: &FillPlan,
     make: &mut dyn FnMut(&mut Vm, ClassId) -> Result<ObjRef, VmError>,
 ) -> Result<(), VmError> {
-    let list = read_field(&vm.space, store, "GameSettingsCfgList", FILL_UNIT)?;
+    let list = read_field_checked(vm, store, "GameSettingsCfgList", FILL_UNIT)?;
     let mut entries = list.elements().map(<[Value]>::to_vec).unwrap_or_default();
     for (i, class) in plan.entries.iter().enumerate().take(entries.len()) {
         let Some(class) = *class else { continue };
@@ -722,7 +773,7 @@ fn bind_settings_provider(
 
     // Pass 1: Settings.LocalizedSettingsMappings
     if vm.space.prop(settings_class, "LocalizedSettingsMappings").is_some() {
-        let list = read_field(&vm.space, settings, "LocalizedSettingsMappings", FILL_UNIT)?;
+        let list = read_field_checked(vm, settings, "LocalizedSettingsMappings", FILL_UNIT)?;
         let mappings = list.elements().map(<[Value]>::to_vec).unwrap_or_default();
         for entry in &mappings {
             let id = match struct_get(&vm.space, entry, "Id", FILL_UNIT)? {
@@ -759,7 +810,7 @@ fn bind_settings_provider(
 
     // Pass 2: Settings.PropertyMappings with MappingType == PVMT_IdMapped (1)
     if vm.space.prop(settings_class, "PropertyMappings").is_some() {
-        let list = read_field(&vm.space, settings, "PropertyMappings", FILL_UNIT)?;
+        let list = read_field_checked(vm, settings, "PropertyMappings", FILL_UNIT)?;
         let mappings = list.elements().map(<[Value]>::to_vec).unwrap_or_default();
         for entry in &mappings {
             let mapping_type = match struct_get(&vm.space, entry, "MappingType", FILL_UNIT)? {
@@ -910,7 +961,7 @@ fn has_compatibility_data(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     const UNIT: &str = "WillowDownloadableContentManager.HasCompatibilityData";
     let me = c.this.ok_or_else(|| fill_error(UNIT, "called without a DLC manager".into()))?;
     require_resident(c.vm, me, UNIT)?;
-    let info = read_field(&c.vm.space, me, "CachedCompatibilityInfo", UNIT)?;
+    let info = read_field_checked(c.vm, me, "CachedCompatibilityInfo", UNIT)?;
     let mut any = false;
     for field in ["A", "B", "C", "D"] {
         match struct_get(&c.vm.space, &info, field, UNIT)? {
@@ -1001,7 +1052,7 @@ fn static_get_dlc_content_id_for_current_map(c: &mut NativeCall<'_>) -> Result<V
             require_resident(c.vm, eng, UNIT)?;
             let e_cls = c.vm.space.heap.get(eng)?.class;
             if c.vm.space.prop(e_cls, "DLCManager").is_some() {
-                match read_field(&c.vm.space, eng, "DLCManager", UNIT)? {
+                match read_field_checked(c.vm, eng, "DLCManager", UNIT)? {
                     Value::Object(o) => o,
                     Value::None => None,
                     other => return Err(fill_error(UNIT, format!("GameEngine.DLCManager holds {}", other.kind_name()))),
@@ -1035,13 +1086,13 @@ fn static_get_dlc_content_id_for_current_map(c: &mut NativeCall<'_>) -> Result<V
     let Some(willow_dlc_cls) = c.vm.space.classes.by_path(WILLOW_DLC_MANAGER_CLASS) else {
         return make_id(c.vm, 0, 0);
     };
-    if !c.vm.space.classes.is_child_of(c.vm.space.heap.get(dlc_mgr)?.class, willow_dlc_cls) {
+    if !is_child_defined(&c.vm.space, c.vm.space.heap.get(dlc_mgr)?.class, willow_dlc_cls, UNIT)? {
         return make_id(c.vm, 0, 0);
     }
     require_resident(c.vm, dlc_mgr, UNIT)?;
 
     // 5. Expansion map table scan.
-    let exp_list = read_field(&c.vm.space, dlc_mgr, "Expansions", UNIT)?;
+    let exp_list = read_field_checked(c.vm, dlc_mgr, "Expansions", UNIT)?;
     let expansions = exp_list
         .elements()
         .ok_or_else(|| fill_error(UNIT, format!("Expansions holds {}, not an array", exp_list.kind_name())))?;
@@ -1052,13 +1103,13 @@ fn static_get_dlc_content_id_for_current_map(c: &mut NativeCall<'_>) -> Result<V
             ref other => return Err(fill_error(UNIT, format!("Expansions entry holds {}", other.kind_name()))),
         };
         require_resident(c.vm, exp, UNIT)?;
-        let dep_list = match read_field(&c.vm.space, exp, "LevelDependencyList", UNIT)? {
+        let dep_list = match read_field_checked(c.vm, exp, "LevelDependencyList", UNIT)? {
             Value::Object(Some(d)) => d,
             Value::Object(None) | Value::None => continue,
             other => return Err(fill_error(UNIT, format!("LevelDependencyList holds {}", other.kind_name()))),
         };
         require_resident(c.vm, dep_list, UNIT)?;
-        let levels_val = read_field(&c.vm.space, dep_list, "LevelList", UNIT)?;
+        let levels_val = read_field_checked(c.vm, dep_list, "LevelList", UNIT)?;
         let levels = levels_val
             .elements()
             .ok_or_else(|| fill_error(UNIT, format!("LevelList holds {}, not an array", levels_val.kind_name())))?;
@@ -1075,17 +1126,17 @@ fn static_get_dlc_content_id_for_current_map(c: &mut NativeCall<'_>) -> Result<V
         }
         if matched {
             // 6. Result construction.
-            let pkg_def = match read_field(&c.vm.space, exp, "PackageDef", UNIT)? {
+            let pkg_def = match read_field_checked(c.vm, exp, "PackageDef", UNIT)? {
                 Value::Object(Some(p)) => p,
                 Value::Object(None) | Value::None => return make_id(c.vm, 0, 0),
                 other => return Err(fill_error(UNIT, format!("PackageDef holds {}", other.kind_name()))),
             };
             require_resident(c.vm, pkg_def, UNIT)?;
-            let pkg_id = match read_field(&c.vm.space, pkg_def, "PackageId", UNIT)? {
+            let pkg_id = match read_field_checked(c.vm, pkg_def, "PackageId", UNIT)? {
                 Value::Int(i) => i,
                 other => return Err(fill_error(UNIT, format!("PackageDef.PackageId holds {}", other.kind_name()))),
             };
-            let content_id = match read_field(&c.vm.space, exp, "ContentId", UNIT)? {
+            let content_id = match read_field_checked(c.vm, exp, "ContentId", UNIT)? {
                 Value::Int(i) => i,
                 other => return Err(fill_error(UNIT, format!("Expansion.ContentId holds {}", other.kind_name()))),
             };
@@ -1168,8 +1219,8 @@ fn bind_provider_instance_impl(
         (obj.class, obj.state)
     };
     if vm.space.prop(p_cls, "DataClass").is_some()
-        && let Value::Class(Some(want_cls)) = read_field(&vm.space, provider, "DataClass", unit)?
-        && !vm.space.classes.is_child_of(inst_class, want_cls)
+        && let Value::Class(Some(want_cls)) = read_field_checked(vm, provider, "DataClass", unit)?
+        && !is_child_defined(&vm.space, inst_class, want_cls, unit)?
     {
         return Ok(false);
     }
@@ -1224,6 +1275,7 @@ fn unbind_provider_instance(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     let me = c.this.ok_or_else(|| fill_error(UNIT, "called without a provider".into()))?;
     require_resident(c.vm, me, UNIT)?;
     let ds_prop = scalar_prop_id(&c.vm.space, me, "DataSource", UNIT)?;
+    check_not_skipped(c.vm, me, ds_prop, "DataSource", UNIT)?;
     let prev = match *c.vm.space.read(me, PropAddr::scalar(ds_prop))? {
         Value::Object(o) | Value::Interface(o) => o,
         Value::None => None,
@@ -1279,7 +1331,7 @@ fn set_int_property(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     let (Value::Int(id), Value::Int(value)) = (c.arg(0)?.clone(), c.arg(1)?.clone()) else {
         return Err(fill_error(UNIT, "the arguments are not ints".to_string()));
     };
-    let list = read_field(&c.vm.space, me, "Properties", UNIT)?;
+    let list = read_field_checked(c.vm, me, "Properties", UNIT)?;
     let Some(entries) = list.elements() else {
         return Err(fill_error(UNIT, "Properties is not an array".to_string()));
     };
@@ -1326,7 +1378,7 @@ fn int_data_type(space: &ow_object::heap::ObjectSpace, data: &Value, unit: &str)
 fn get_curr_playthrough(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     const UNIT: &str = "WillowGameReplicationInfo.GetCurrPlaythrough";
     let me = c.this.ok_or_else(|| fill_error(UNIT, "called with no replication info".to_string()))?;
-    match read_field(&c.vm.space, me, "CurrentPlaythrough", UNIT)? {
+    match read_field_checked(c.vm, me, "CurrentPlaythrough", UNIT)? {
         Value::Int(i) => Ok(Value::Int(i)),
         Value::Byte(b) => Ok(Value::Int(i32::from(b))),
         other => Err(fill_error(UNIT, format!("CurrentPlaythrough holds {}", other.kind_name()))),

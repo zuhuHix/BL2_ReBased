@@ -109,7 +109,11 @@ pub fn recalculate_attribute_initialized_state(
         if let Some(class_part) = class_part {
             apply_mind_part(vm, controller, &class_part)?;
         }
-        let manager = object(&vm.space, controller, "ResourcePoolManager")?;
+        let manager = if off {
+            object_checked(vm, controller, "ResourcePoolManager", "RecalculateAttributeInitializedState")?
+        } else {
+            object(&vm.space, controller, "ResourcePoolManager")?
+        };
         pools::recalculate_base_values(vm, manager)?;
         if let Some(player_resistances) = player_resistances {
             apply_mind_part(vm, controller, &player_resistances)?;
@@ -141,9 +145,70 @@ pub fn run_class_part(vm: &mut Vm, controller: ObjRef) -> Result<bool, VmError> 
     Ok(true)
 }
 
-/// #518's counters.
-fn marks(vm: &Vm) -> (u64, u64, u64) {
-    (vm.space.heap.committed_writes(), vm.rng.draws(), vm.defs.load_transitions())
+/// #518's counters (writes, RNG draws, definition loads, and class code loads).
+fn marks(vm: &Vm) -> (u64, u64, u64, u64) {
+    (
+        vm.space.heap.committed_writes(),
+        vm.rng.draws(),
+        vm.defs.load_transitions(),
+        vm.class_code_loads(),
+    )
+}
+
+fn check_not_skipped(vm: &Vm, o: ObjRef, prop: PropId, name: &str, what: &str) -> Result<(), VmError> {
+    let mut cur = Some(o);
+    let mut hops = 0usize;
+    while let Some(at) = cur {
+        if vm.defs.is_skipped_or_inherited(&vm.space, at, prop) {
+            return Err(NotYet::not_read(
+                format!("{what}: {name} was skipped when decoded"),
+                RECORD_GAPS,
+            )
+            .into());
+        }
+        hops += 1;
+        if hops >= 64 {
+            break;
+        }
+        cur = vm.space.heap.get(at).ok().and_then(|x| x.archetype);
+    }
+    Ok(())
+}
+
+fn is_a_checked(vm: &Vm, o: ObjRef, short: &str, what: &str) -> Result<bool, VmError> {
+    let mut cur = Some(vm.space.heap.get(o)?.class);
+    let mut steps = 0usize;
+    while let Some(c) = cur.filter(|_| steps < 256) {
+        steps += 1;
+        let Some(l) = vm.space.classes.get_layout(c) else {
+            return Ok(false);
+        };
+        if l.path().name().eq_ignore_ascii_case(short) {
+            return Ok(true);
+        }
+        if !l.is_defined() {
+            return Err(NotYet::not_read(
+                format!("{what}: class {} is not defined (ancestry cannot be resolved)", l.path().as_str()),
+                RECORD_GAPS,
+            )
+            .into());
+        }
+        cur = l.super_class();
+    }
+    Ok(false)
+}
+
+fn object_checked(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<Option<ObjRef>, VmError> {
+    let cls = vm.space.heap.get(o)?.class;
+    if let Some(p) = vm.space.prop(cls, name) {
+        check_not_skipped(vm, o, p, name, what)?;
+    }
+    object(&vm.space, o, name)
+}
+
+fn read_checked(vm: &Vm, o: ObjRef, prop: PropId, name: &str, what: &str) -> Result<Value, VmError> {
+    check_not_skipped(vm, o, prop, name, what)?;
+    Ok(vm.space.read(o, PropAddr::scalar(prop))?.clone())
 }
 
 /// The ten resistances of the mind's own part, in the note's order (section 4.1).
@@ -210,7 +275,7 @@ fn init_data_of(vm: &mut Vm, class: ObjRef, field: &str) -> Result<ow_attr::api:
     if !matches!(d.kind, ow_object::layout::PropKind::Struct(_)) {
         return Err(mind_bad(format!("{field} is not declared as a struct")));
     }
-    let v = vm.space.read(class, ow_object::ids::PropAddr::scalar(p))?.clone();
+    let v = read_checked(vm, class, p, field, "WillowMind.RecalculateAttributeInitializedState")?;
     init_data_resident(vm, &v, mind_resident)
 }
 
@@ -263,10 +328,11 @@ fn class_resident(vm: &Vm, o: ObjRef) -> Result<(), VmError> {
 /// The class-level part, planned (module documentation, step 1): `None` without a pawn, with a `Vehicle` pawn, or
 /// without a `CharacterClass`. Reads only, loads nothing.
 fn plan_class_part(vm: &mut Vm, controller: ObjRef) -> Result<Option<MindPart>, VmError> {
-    let class = object(&vm.space, controller, "CharacterClass")?;
-    let pawn = object(&vm.space, controller, "Pawn")?;
+    const WHAT: &str = "RecalculateAttributeInitializedState";
+    let class = object_checked(vm, controller, "CharacterClass", WHAT)?;
+    let pawn = object_checked(vm, controller, "Pawn", WHAT)?;
     let (Some(class), Some(pawn)) = (class, pawn) else { return Ok(None) };
-    if is_a(&vm.space, pawn, "Vehicle")? {
+    if is_a_checked(vm, pawn, "Vehicle", WHAT)? {
         return Ok(None);
     }
     class_resident(vm, class)?;
@@ -276,7 +342,7 @@ fn plan_class_part(vm: &mut Vm, controller: ObjRef) -> Result<Option<MindPart>, 
         if !matches!(d.kind, ow_object::layout::PropKind::Struct(_)) {
             return Err(class_bad(format!("{field} is not declared as a struct")));
         }
-        Ok(vm.space.read(class, ow_object::ids::PropAddr::scalar(p))?.clone())
+        read_checked(vm, class, p, field, WHAT)
     };
     let member = |vm: &Vm, v: &Value, field: &str, name: &str| -> Result<Value, VmError> {
         let s = v.as_struct().ok_or_else(|| class_bad(format!("{field} is not a struct value")))?;
@@ -346,8 +412,9 @@ fn stack_target(vm: &Vm, o: ObjRef, name: &str) -> Result<Target, VmError> {
 /// The mind's own part, planned (module documentation): `None` without both `AIClass` and `MyWillowPawn`. Reads only,
 /// loads nothing.
 fn plan_mind_part(vm: &mut Vm, mind: ObjRef) -> Result<Option<MindPart>, VmError> {
-    let class = object(&vm.space, mind, "AIClass")?;
-    let pawn = object(&vm.space, mind, "MyWillowPawn")?;
+    const WHAT: &str = "WillowMind.RecalculateAttributeInitializedState";
+    let class = object_checked(vm, mind, "AIClass", WHAT)?;
+    let pawn = object_checked(vm, mind, "MyWillowPawn", WHAT)?;
     let (Some(class), Some(pawn)) = (class, pawn) else { return Ok(None) };
     mind_resident(vm, class)?;
     mind_resident(vm, pawn)?;
@@ -364,7 +431,7 @@ fn plan_mind_part(vm: &mut Vm, mind: ObjRef) -> Result<Option<MindPart>, VmError
     if !matches!(d.kind, ow_object::layout::PropKind::Object { .. }) {
         return Err(mind_bad("StatusEffectComp is not declared as an object"));
     }
-    if let Value::Object(Some(component)) = vm.space.read(pawn, ow_object::ids::PropAddr::scalar(p))?.clone() {
+    if let Value::Object(Some(component)) = read_checked(vm, pawn, p, "StatusEffectComp", WHAT)? {
         mind_resident(vm, component)?;
         for name in RESISTANCES {
             let data = init_data_of(vm, class, &format!("Base{name}ResistanceModifier"))?;
@@ -480,18 +547,18 @@ struct PlannedSkillRefresh {
 /// (grade formula recompute + stack modifier detach/re-attach + `bForceRefreshModifiersNextTick` / `NextContextUpdateTime`).
 fn skill_refresh(vm: &mut Vm, mind: ObjRef) -> Result<(), VmError> {
     const WHAT: &str = "WillowMind.RecalculateAttributeInitializedState (skill refresh)";
-    let world_info = object(&vm.space, mind, "WorldInfo")?;
+    let world_info = object_checked(vm, mind, "WorldInfo", WHAT)?;
     let game = match world_info {
         Some(w) => {
             mind_resident(vm, w)?;
-            object(&vm.space, w, "Game")?
+            object_checked(vm, w, "Game", WHAT)?
         }
         None => None,
     };
     let Some(game) = game else {
         return Ok(());
     };
-    if !is_a(&vm.space, game, "WillowGameInfo")? {
+    if !is_a_checked(vm, game, "WillowGameInfo", WHAT)? {
         return Ok(());
     }
     mind_resident(vm, game)?;
@@ -508,7 +575,7 @@ fn skill_refresh(vm: &mut Vm, mind: ObjRef) -> Result<(), VmError> {
     if !matches!(d_updating.kind, PropKind::Bool) {
         return Err(mind_bad("SkillManager.bUpdatingSkills is not declared as a bool"));
     }
-    match vm.space.read(manager, PropAddr::scalar(p_updating))? {
+    match read_checked(vm, manager, p_updating, "bUpdatingSkills", WHAT)? {
         Value::Bool(true) => return Ok(()),
         Value::Bool(false) => {}
         other => return Err(mind_bad(format!("SkillManager.bUpdatingSkills holds {}, not a bool", other.kind_name()))),
@@ -518,7 +585,7 @@ fn skill_refresh(vm: &mut Vm, mind: ObjRef) -> Result<(), VmError> {
     if !matches!(d_active_skills.kind, PropKind::Array(_)) {
         return Err(mind_bad("SkillManager.ActiveSkills is not declared as an array"));
     }
-    let active_skills: Vec<ObjRef> = match vm.space.read(manager, PropAddr::scalar(p_active_skills))? {
+    let active_skills: Vec<ObjRef> = match read_checked(vm, manager, p_active_skills, "ActiveSkills", WHAT)? {
         Value::Array(items) => items
             .iter()
             .filter_map(|v| match v {
@@ -536,8 +603,8 @@ fn skill_refresh(vm: &mut Vm, mind: ObjRef) -> Result<(), VmError> {
         if !matches!(d_inst.kind, PropKind::Object { .. } | PropKind::Interface { .. }) {
             return Err(mind_bad("Skill.SkillInstigator is not declared as an object"));
         }
-        let inst = match vm.space.read(skill, PropAddr::scalar(p_inst))? {
-            Value::Object(o) | Value::Interface(o) => *o,
+        let inst = match read_checked(vm, skill, p_inst, "SkillInstigator", WHAT)? {
+            Value::Object(o) | Value::Interface(o) => o,
             Value::None => None,
             other => return Err(mind_bad(format!("Skill.SkillInstigator holds {}, not an object", other.kind_name()))),
         };
@@ -556,10 +623,10 @@ fn skill_refresh(vm: &mut Vm, mind: ObjRef) -> Result<(), VmError> {
             if !matches!(d_t.kind, PropKind::Float) {
                 return Err(mind_bad("WorldInfo.TimeSeconds is not declared as a float"));
             }
-            match *vm.space.read(w, PropAddr::scalar(p_t))? {
+            match read_checked(vm, w, p_t, "TimeSeconds", WHAT)? {
                 Value::Float(t) if t.is_finite() => Some(t),
                 Value::Float(t) => return Err(mind_bad(format!("WorldInfo.TimeSeconds is non-finite ({t})"))),
-                ref other => return Err(mind_bad(format!("WorldInfo.TimeSeconds holds {}, not a float", other.kind_name()))),
+                other => return Err(mind_bad(format!("WorldInfo.TimeSeconds holds {}, not a float", other.kind_name()))),
             }
         } else {
             None
@@ -593,18 +660,18 @@ fn skill_refresh(vm: &mut Vm, mind: ObjRef) -> Result<(), VmError> {
         if !matches!(d_state.kind, PropKind::Byte { .. }) {
             return Err(mind_bad("Skill.SkillState is not declared as a byte"));
         }
-        let state = match *vm.space.read(skill, PropAddr::scalar(p_state))? {
+        let state = match read_checked(vm, skill, p_state, "SkillState", WHAT)? {
             Value::Byte(b) => b,
-            ref other => return Err(mind_bad(format!("Skill.SkillState holds {}, not a byte", other.kind_name()))),
+            other => return Err(mind_bad(format!("Skill.SkillState holds {}, not a byte", other.kind_name()))),
         };
         let (p_def, d_def) = decl_of(vm, skill, "Definition")?;
         if !matches!(d_def.kind, PropKind::Object { .. }) {
             return Err(mind_bad("Skill.Definition is not declared as an object"));
         }
-        let def_opt = match *vm.space.read(skill, PropAddr::scalar(p_def))? {
+        let def_opt = match read_checked(vm, skill, p_def, "Definition", WHAT)? {
             Value::Object(o) => o,
             Value::None => None,
-            ref other => return Err(mind_bad(format!("Skill.Definition holds {}, not an object", other.kind_name()))),
+            other => return Err(mind_bad(format!("Skill.Definition holds {}, not an object", other.kind_name()))),
         };
         // Step 3.1: Early exit if SKILL_STATE_Inactive (0) or Definition == None.
         let Some(def) = def_opt.filter(|_| state != 0) else {
@@ -636,7 +703,7 @@ fn skill_refresh(vm: &mut Vm, mind: ObjRef) -> Result<(), VmError> {
             if !matches!(d_c.kind, PropKind::Array(_)) {
                 return Err(mind_bad("SkillDefinition.SkillConstraints is not declared as an array"));
             }
-            let empty = match vm.space.read(def, PropAddr::scalar(p_c))? {
+            let empty = match read_checked(vm, def, p_c, "SkillConstraints", WHAT)? {
                 Value::Array(items) => items.is_empty(),
                 other => return Err(mind_bad(format!("SkillConstraints holds {}, not an array", other.kind_name()))),
             };
@@ -655,9 +722,9 @@ fn skill_refresh(vm: &mut Vm, mind: ObjRef) -> Result<(), VmError> {
             if !matches!(d_dt.kind, PropKind::Byte { .. }) {
                 return Err(mind_bad("SkillDefinition.DurationType is not declared as a byte"));
             }
-            match *vm.space.read(def, PropAddr::scalar(p_dt))? {
+            match read_checked(vm, def, p_dt, "DurationType", WHAT)? {
                 Value::Byte(b) => b,
-                ref other => return Err(mind_bad(format!("DurationType holds {}, not a byte", other.kind_name()))),
+                other => return Err(mind_bad(format!("DurationType holds {}, not a byte", other.kind_name()))),
             }
         } else {
             0
@@ -675,26 +742,26 @@ fn skill_refresh(vm: &mut Vm, mind: ObjRef) -> Result<(), VmError> {
             if !matches!(d_start.kind, PropKind::Float) {
                 return Err(mind_bad("Skill.StartTime is not declared as a float"));
             }
-            let mut start_time = match *vm.space.read(skill, PropAddr::scalar(p_start))? {
+            let mut start_time = match read_checked(vm, skill, p_start, "StartTime", WHAT)? {
                 Value::Float(f) if f.is_finite() => f,
                 Value::Float(f) => return Err(mind_bad(format!("Skill.StartTime is non-finite ({f})"))),
-                ref other => return Err(mind_bad(format!("Skill.StartTime holds {}, not a float", other.kind_name()))),
+                other => return Err(mind_bad(format!("Skill.StartTime holds {}, not a float", other.kind_name()))),
             };
             let (p_dur, d_dur) = decl_of(vm, skill, "Duration")?;
             if !matches!(d_dur.kind, PropKind::Float | PropKind::FloatAttribute) {
                 return Err(mind_bad("Skill.Duration is not declared as a float"));
             }
-            let duration = match *vm.space.read(skill, PropAddr::scalar(p_dur))? {
+            let duration = match read_checked(vm, skill, p_dur, "Duration", WHAT)? {
                 Value::Float(f) if f.is_finite() => f,
                 Value::Float(f) => return Err(mind_bad(format!("Skill.Duration is non-finite ({f})"))),
-                ref other => return Err(mind_bad(format!("Skill.Duration holds {}, not a float", other.kind_name()))),
+                other => return Err(mind_bad(format!("Skill.Duration holds {}, not a float", other.kind_name()))),
             };
             let do_not_shift = if vm.space.prop(def_cls, "bDoNotShiftPastCurrentTime").is_some() {
                 let (p_s, d_s) = decl_of(vm, def, "bDoNotShiftPastCurrentTime")?;
                 if !matches!(d_s.kind, PropKind::Bool) {
                     return Err(mind_bad("bDoNotShiftPastCurrentTime is not declared as a bool"));
                 }
-                matches!(*vm.space.read(def, PropAddr::scalar(p_s))?, Value::Bool(true))
+                matches!(read_checked(vm, def, p_s, "bDoNotShiftPastCurrentTime", WHAT)?, Value::Bool(true))
             } else {
                 false
             };
@@ -729,7 +796,7 @@ fn skill_refresh(vm: &mut Vm, mind: ObjRef) -> Result<(), VmError> {
             if !matches!(d_es.kind, PropKind::Name) {
                 return Err(mind_bad("EffectSourceInstanceDataName is not declared as a name"));
             }
-            if let Value::Name(n) = *vm.space.read(def, PropAddr::scalar(p_es))? {
+            if let Value::Name(n) = read_checked(vm, def, p_es, "EffectSourceInstanceDataName", WHAT)? {
                 let txt = vm.space.names.text(n);
                 if !txt.is_empty() && !txt.eq_ignore_ascii_case("None") {
                     return Err(NotYet::not_ported(
@@ -746,9 +813,9 @@ fn skill_refresh(vm: &mut Vm, mind: ObjRef) -> Result<(), VmError> {
             if !matches!(d_g.kind, PropKind::Int | PropKind::IntAttribute) {
                 return Err(mind_bad("Skill.Grade is not declared as an int"));
             }
-            match *vm.space.read(skill, PropAddr::scalar(p_g))? {
+            match read_checked(vm, skill, p_g, "Grade", WHAT)? {
                 Value::Int(i) => i,
-                ref other => return Err(mind_bad(format!("Skill.Grade holds {}, not an int", other.kind_name()))),
+                other => return Err(mind_bad(format!("Skill.Grade holds {}, not an int", other.kind_name()))),
             }
         };
 
@@ -764,10 +831,10 @@ fn skill_refresh(vm: &mut Vm, mind: ObjRef) -> Result<(), VmError> {
                 if !matches!(d_iv.kind, PropKind::Float) {
                     return Err(mind_bad("SkillEffectUpdateIterval is not declared as a float"));
                 }
-                match *vm.space.read(def, PropAddr::scalar(p_iv))? {
+                match read_checked(vm, def, p_iv, "SkillEffectUpdateIterval", WHAT)? {
                     Value::Float(f) if f.is_finite() => f,
                     Value::Float(f) => return Err(mind_bad(format!("SkillEffectUpdateIterval is non-finite ({f})"))),
-                    ref other => return Err(mind_bad(format!("SkillEffectUpdateIterval holds {}, not a float", other.kind_name()))),
+                    other => return Err(mind_bad(format!("SkillEffectUpdateIterval holds {}, not a float", other.kind_name()))),
                 }
             } else {
                 0.0
@@ -793,8 +860,8 @@ fn skill_refresh(vm: &mut Vm, mind: ObjRef) -> Result<(), VmError> {
             if !matches!(d_se.kind, PropKind::Array(_)) {
                 return Err(mind_bad("Skill.SkillEffects is not declared as an array"));
             }
-            match vm.space.read(skill, PropAddr::scalar(p_se))? {
-                Value::Array(items) => (**items).clone(),
+            match read_checked(vm, skill, p_se, "SkillEffects", WHAT)? {
+                Value::Array(items) => (*items).clone(),
                 other => return Err(mind_bad(format!("Skill.SkillEffects holds {}, not an array", other.kind_name()))),
             }
         } else {
@@ -1064,20 +1131,21 @@ fn skill_refresh(vm: &mut Vm, mind: ObjRef) -> Result<(), VmError> {
 /// `StatusEffectsComponent` resistance base + stack-recompute writes in exact write order (`RESISTANCES`).
 /// Reads only, loads nothing.
 fn plan_player_resistances(vm: &mut Vm, controller: ObjRef) -> Result<Option<MindPart>, VmError> {
-    if !is_a(&vm.space, controller, "WillowPlayerController")? {
+    const WHAT: &str = "RecalculateAttributeInitializedState";
+    if !is_a_checked(vm, controller, "WillowPlayerController", WHAT)? {
         return Ok(None);
     }
-    let Some(class_def) = object(&vm.space, controller, "CharacterClass")? else {
+    let Some(class_def) = object_checked(vm, controller, "CharacterClass", WHAT)? else {
         return Ok(None);
     };
-    if !is_a(&vm.space, class_def, "WillowCharacterClassDefinition")? {
+    if !is_a_checked(vm, class_def, "WillowCharacterClassDefinition", WHAT)? {
         return Ok(None);
     }
-    let Some(pawn) = object(&vm.space, controller, "MyWillowPawn")? else {
+    let Some(pawn) = object_checked(vm, controller, "MyWillowPawn", WHAT)? else {
         return Ok(None);
     };
     class_resident(vm, pawn)?;
-    let Some(component) = object(&vm.space, pawn, "StatusEffectComp")? else {
+    let Some(component) = object_checked(vm, pawn, "StatusEffectComp", WHAT)? else {
         return Ok(None);
     };
     class_resident(vm, class_def)?;
@@ -1089,7 +1157,7 @@ fn plan_player_resistances(vm: &mut Vm, controller: ObjRef) -> Result<Option<Min
         if !matches!(d.kind, PropKind::Struct(_)) {
             return Err(class_bad(format!("{field} is not declared as a struct")));
         }
-        let v = vm.space.read(class_def, PropAddr::scalar(p))?.clone();
+        let v = read_checked(vm, class_def, p, &field, WHAT)?;
         let data = init_data_resident(vm, &v, class_resident)?;
         let target = stack_target(vm, component, &format!("{name}ResistanceModifier")).map_err(|e| match e {
             VmError::Script { message, .. } => class_bad(message),

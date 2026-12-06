@@ -535,3 +535,85 @@ fn slotless_wrong_class_is_script_error_not_residency() {
     x.vm.space.heap.get_mut(wrong_pylon).unwrap().slots.clear();
     refused(x.join(&LevelLists { pylon: pair(wrong_pylon, wrong_pylon), ..LevelLists::default() }), NOT_OF_KIND);
 }
+
+/// Direct, cooked-archetype-inherited, and runtime-archetype-inherited decode-skipped navigation link properties
+/// refuse write-free with `NotYet::not_read`; undefined class stubs refuse cleanly instead of returning false.
+#[test]
+fn skipped_link_property_and_undefined_stub_refuse_write_free() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use ow_defs::identity::IdentityPolicy;
+    use ow_package::testkit::{Export, ints};
+    use ow_package::testkit::script::ScriptToy;
+
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "ow-world-nav-join-skip-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let mut t = ScriptToy::with_imports(&["Class", "ObjectProperty"]);
+    let obj = t.class("Object", 0);
+    let nav = t.class("NavigationPoint", obj);
+    t.prop("Object", nav, "nextNavigationPoint", 0, nav);
+    let cover = t.class("CoverLink", obj);
+    t.prop("Object", cover, "NextCoverLink", 0, cover);
+    let pylon = t.class("Pylon", obj);
+    t.prop("Object", pylon, "NextPylon", 0, pylon);
+    let wi_cls = t.class("WorldInfo", obj);
+    t.prop("Object", wi_cls, "NavigationPointList", 0, nav);
+    t.prop("Object", wi_cls, "CoverList", 0, cover);
+    t.prop("Object", wi_cls, "PylonList", 0, pylon);
+
+    let none = t.none;
+    let mut bad_p = ints(&[0]);
+    bad_p.extend(t.p.tag("nextNavigationPoint", "DelegateProperty", &[0; 12]));
+    bad_p.extend_from_slice(&none);
+    let direct_exp = t.p.add_export(nav, "NavSkipped_0", bad_p);
+    let mut child_p = ints(&[0]);
+    child_p.extend_from_slice(&none);
+    t.p.add_export_with(Export {
+        archetype: direct_exp,
+        ..Export::new(nav, "NavSkippedChild_0", child_p)
+    });
+    let bytes = t.p.build();
+
+    let defs = DefStore::from_synthetic(&dir, &[("Engine.upk", &bytes)], IdentityPolicy::FirstInScanOrder, ParityMode::Off).unwrap();
+    let mut vm = Vm::new(ObjectSpace::new(), defs, Rc::new(AttributeSystem::new_empty()), ParityMode::Off);
+    let wi_id = vm.find_class("Engine.WorldInfo").unwrap();
+    let _ = vm.find_class("Engine.CoverLink").unwrap();
+    let _ = vm.find_class("Engine.Pylon").unwrap();
+    let wi = vm.space.alloc(wi_id, "WI", None, Origin::Runtime).unwrap();
+    let direct = vm.defs.find(&mut vm.space, &ow_core::ObjectPath::parse("Engine.NavSkipped_0").unwrap()).unwrap().unwrap();
+    vm.defs.ensure_loaded(&mut vm.space, direct).unwrap();
+    let cooked_child = vm
+        .defs
+        .find(&mut vm.space, &ow_core::ObjectPath::parse("Engine.NavSkippedChild_0").unwrap())
+        .unwrap()
+        .unwrap();
+    vm.defs.ensure_loaded(&mut vm.space, cooked_child).unwrap();
+    let nav_cls = vm.space.heap.get(direct).unwrap().class;
+    let runtime_child = vm.space.alloc(nav_cls, "NavRuntimeChild", None, Origin::Runtime).unwrap();
+    vm.space.heap.get_mut(runtime_child).unwrap().archetype = Some(direct);
+
+    for (label, node) in [
+        ("direct", direct),
+        ("cooked archetype", cooked_child),
+        ("runtime archetype", runtime_child),
+    ] {
+        let before = crate::pools::Counters::read(&vm);
+        let err = join_level_lists(&mut vm, wi, &LevelLists { navigation: pair(node, node), ..LevelLists::default() }).unwrap_err();
+        assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead && n.what.contains("skipped")), "{label}: {err:?}");
+        assert_eq!(crate::pools::Counters::read(&vm), before, "{label}: write-free");
+    }
+
+    // Undefined class stub refuses cleanly with NotRead.
+    let stub_cls = vm.space.classes.declare("Test.UndefinedNavStub").unwrap();
+    let stub_node = vm.space.alloc(nav_cls, "StubNode", None, Origin::Runtime).unwrap();
+    vm.space.heap.get_mut(stub_node).unwrap().class = stub_cls;
+    let err = join_level_lists(&mut vm, wi, &LevelLists { navigation: pair(stub_node, stub_node), ..LevelLists::default() }).unwrap_err();
+    assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead), "got {err:?}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
