@@ -3816,7 +3816,7 @@ mod resource_pool_gaps {
             );
             assert_eq!(Counters::read(x.vm()), before);
 
-            // Inside an `ow_attr::eval::load_free` scope, an unloaded resolver handle refuses write-free with NotRead
+            // Inside an `ow_attr::eval::load_free` scope, an unloaded resolver handle refuses write-free with NotPorted
             // and 0 loads.
             let lazy_rp = x
                 .vm()
@@ -3833,7 +3833,7 @@ mod resource_pool_gaps {
                 matches!(
                     err,
                     ow_attr::api::AttrError::NotYet(ref n)
-                        if n.missing == ow_core::Missing::NotRead && !ow_core::notyet::is_partial_writes(&n.what)
+                        if n.missing == ow_core::Missing::NotPorted && !ow_core::notyet::is_partial_writes(&n.what)
                 ),
                 "{err:?}"
             );
@@ -4040,7 +4040,7 @@ mod resource_pool_gaps {
                 matches!(
                     err,
                     ow_attr::api::AttrError::NotYet(ref n)
-                        if n.missing == ow_core::Missing::NotRead && !ow_core::notyet::is_partial_writes(&n.what)
+                        if n.missing == ow_core::Missing::NotPorted && !ow_core::notyet::is_partial_writes(&n.what)
                 ),
                 "load_free refuses unloaded resolver write-free: {err:?}"
             );
@@ -4062,7 +4062,7 @@ mod resource_pool_gaps {
                 matches!(
                     err,
                     ow_attr::api::AttrError::NotYet(ref n)
-                        if n.missing == ow_core::Missing::NotRead && !ow_core::notyet::is_partial_writes(&n.what)
+                        if n.missing == ow_core::Missing::NotPorted && !ow_core::notyet::is_partial_writes(&n.what)
                 ),
                 "load_free refuses unloaded Resource.ResourceContextResolver write-free: {err:?}"
             );

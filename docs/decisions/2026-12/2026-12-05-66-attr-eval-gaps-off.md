@@ -7,10 +7,12 @@ Ghidra databases, or disassembly output was read. No dependency, license, or bou
 
 ### Decision
 
-Close all 13 remaining `NotRead` stops in `crates/ow-attr/src/eval.rs`, leaving **zero `NotRead` stops** in
-`eval.rs` while preserving `ParityMode::Reference` invariance (`load_entry` stays Off-only, `fold_chain` keeps the
-`DesignerAttributeDefinition` `BaseValue` stand-in under `Reference`, `tracked` stays Off-only, and existing
-`Reference` evaluations are unchanged) and `0 native_shadows()`:
+Close all 13 remaining behavioral/residency `NotRead` stops in `crates/ow-attr/src/eval.rs`, while guarding direct or
+inherited skipped decode properties (`DefStore::is_skipped_or_inherited`) on `MultiContextResolver`, `Controller.Pawn`,
+`Pawn.Weapon`, and `Pawn.OffHandWeapon` write-free with `NotYet { NotRead }` in `ParityMode::Off`, rejecting undefined
+class stubs in multi-context class-chain walks as `NotPorted`, and preserving `ParityMode::Reference` invariance
+(`load_entry` stays Off-only, `fold_chain` keeps the `DesignerAttributeDefinition` `BaseValue` stand-in under
+`Reference`, `tracked` stays Off-only, and existing `Reference` evaluations are unchanged) and `0 native_shadows()`:
 
 1. **`None` entries in `ValueResolverChain` on reads (4 sites retired: `preflight_read`, `preflight_read_resident`, `fold_chain`, `check_definition`):**
    - `fold_chain`, `preflight_read`, and `preflight_read_resident` skip `None` entries in `ValueResolverChain`

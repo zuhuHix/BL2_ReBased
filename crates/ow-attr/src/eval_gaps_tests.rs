@@ -991,3 +991,143 @@ fn slotless_controller_and_pawn_refuse_as_not_ported_with_store_and_layer_absent
         }
     }
 }
+
+/// Direct and inherited skipped `MultiContextResolver`, `Controller.Pawn`, `Pawn.Weapon`, and `Pawn.OffHandWeapon`
+/// properties (`DefStore::is_skipped_or_inherited`) refuse write-free with `NotYet { NotRead }` in `ParityMode::Off`,
+/// while `ParityMode::Reference` remains untouched.
+#[test]
+fn skipped_direct_and_inherited_multi_context_props_refuse_not_read_in_off() {
+    use ow_object::heap::ObjectSpace;
+    use ow_package::testkit::reflect::Declarations;
+    use ow_package::testkit::{Export, PackageBuilder};
+
+    let mut d = Declarations::new(&["Array", "Object"]);
+    let object = d.cls("Object", 0);
+    d.default_object(object, "Object");
+    let core = d.build();
+
+    let mut e = Declarations::new(&["Array", "Object"]);
+    let obj_imp = e.cls("Object", 0);
+    e.default_object(obj_imp, "Object");
+    let attr_base = e.cls("AttributeDefinitionBase", obj_imp);
+    e.array_of(attr_base, "ContextResolverChain", "Object", obj_imp);
+    e.array_of(attr_base, "ValueResolverChain", "Object", obj_imp);
+    e.default_object(attr_base, "AttributeDefinitionBase");
+    let multi = e.cls("AttributeDefinitionMultiContext", attr_base);
+    e.prop("Object", multi, "MultiContextResolver", obj_imp);
+    e.default_object(multi, "AttributeDefinitionMultiContext");
+    let mcr = e.cls("AttributeMultiContextResolver", obj_imp);
+    e.default_object(mcr, "AttributeMultiContextResolver");
+    let wmcr = e.cls("WeaponAttributeMultiContextResolver", mcr);
+    e.default_object(wmcr, "WeaponAttributeMultiContextResolver");
+    let ctrl = e.cls("Controller", obj_imp);
+    e.prop("Object", ctrl, "Pawn", obj_imp);
+    e.default_object(ctrl, "Controller");
+    let pawn = e.cls("Pawn", obj_imp);
+    e.prop("Object", pawn, "Weapon", obj_imp);
+    e.prop("Object", pawn, "OffHandWeapon", obj_imp);
+    e.default_object(pawn, "Pawn");
+    let id_ctx = e.cls("IdentityCtx", obj_imp);
+    e.default_object(id_ctx, "IdentityCtx");
+    let engine = e.build();
+
+    let mut p = PackageBuilder::new_empty();
+    let pkg_engine = p.add_import("Core", "Package", 0, "Engine");
+    let cls_multi = p.add_import("Core", "Class", pkg_engine, "AttributeDefinitionMultiContext");
+    let cls_ctrl = p.add_import("Core", "Class", pkg_engine, "Controller");
+    let cls_pawn = p.add_import("Core", "Class", pkg_engine, "Pawn");
+    let none = p.none();
+
+    let mut m_arch_body = 0i32.to_le_bytes().to_vec();
+    m_arch_body.extend(p.tag("MultiContextResolver", "IntProperty", &[0u8; 8]));
+    m_arch_body.extend_from_slice(&none);
+    let m_arch = p.add_export(cls_multi, "Multi_DirectSkip", m_arch_body);
+    let mut m_child_body = 0i32.to_le_bytes().to_vec();
+    m_child_body.extend_from_slice(&none);
+    let mut m_child = Export::new(cls_multi, "Multi_InheritedSkip", m_child_body);
+    m_child.archetype = m_arch;
+    p.add_export_with(m_child);
+
+    let mut c_arch_body = 0i32.to_le_bytes().to_vec();
+    c_arch_body.extend(p.tag("Pawn", "IntProperty", &[0u8; 8]));
+    c_arch_body.extend_from_slice(&none);
+    let c_arch = p.add_export(cls_ctrl, "Ctrl_DirectSkip", c_arch_body);
+    let mut c_child_body = 0i32.to_le_bytes().to_vec();
+    c_child_body.extend_from_slice(&none);
+    let mut c_child = Export::new(cls_ctrl, "Ctrl_InheritedSkip", c_child_body);
+    c_child.archetype = c_arch;
+    p.add_export_with(c_child);
+
+    let mut p_arch_body = 0i32.to_le_bytes().to_vec();
+    p_arch_body.extend(p.tag("Weapon", "IntProperty", &[0u8; 8]));
+    p_arch_body.extend_from_slice(&none);
+    let p_arch = p.add_export(cls_pawn, "Pawn_DirectSkip", p_arch_body);
+    let mut p_child_body = 0i32.to_le_bytes().to_vec();
+    p_child_body.extend_from_slice(&none);
+    let mut p_child = Export::new(cls_pawn, "Pawn_InheritedSkip", p_child_body);
+    p_child.archetype = p_arch;
+    p.add_export_with(p_child);
+    let gd = p.build();
+
+    let sys = multi_system().with_context_resolver("Engine.IdentityCtx", IdentityContext).unwrap();
+    for mode in [ParityMode::Off, ParityMode::Reference] {
+        let dir = std::env::temp_dir().join(format!("ow-attr-eval-skip-multi-{mode:?}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut defs = DefStore::from_synthetic(
+            &dir,
+            &[("Core.upk", core.as_slice()), ("Engine.upk", engine.as_slice()), ("GD_SkipMulti.upk", gd.as_slice())],
+            IdentityPolicy::FirstInScanOrder,
+            mode,
+        )
+        .unwrap();
+        let mut space = ObjectSpace::new();
+        let load = |defs: &mut DefStore, space: &mut ObjectSpace, path: &str| {
+            let h = defs.find(space, &ow_core::ObjectPath::parse(path).unwrap()).unwrap().unwrap();
+            defs.load(space, h).unwrap()
+        };
+        let multi_direct = load(&mut defs, &mut space, "GD_SkipMulti.Multi_DirectSkip");
+        let multi_inherited = load(&mut defs, &mut space, "GD_SkipMulti.Multi_InheritedSkip");
+        let ctrl_direct = load(&mut defs, &mut space, "GD_SkipMulti.Ctrl_DirectSkip");
+        let ctrl_inherited = load(&mut defs, &mut space, "GD_SkipMulti.Ctrl_InheritedSkip");
+        let pawn_direct = load(&mut defs, &mut space, "GD_SkipMulti.Pawn_DirectSkip");
+        let pawn_inherited = load(&mut defs, &mut space, "GD_SkipMulti.Pawn_InheritedSkip");
+
+        let id_cls = defs.class_id(&mut space, "Engine.IdentityCtx").unwrap();
+        let wmcr_cls = defs.class_id(&mut space, "Engine.WeaponAttributeMultiContextResolver").unwrap();
+        let multi_cls = defs.class_id(&mut space, "Engine.AttributeDefinitionMultiContext").unwrap();
+        let id_obj = space.alloc(id_cls, "Id", None, Origin::Runtime).unwrap();
+        let wmcr_obj = space.alloc(wmcr_cls, "WMCR", None, Origin::Runtime).unwrap();
+        let good_multi = space.alloc(multi_cls, "GoodMulti", None, Origin::Runtime).unwrap();
+        let p_mcr = space.prop(multi_cls, "MultiContextResolver").unwrap();
+        let p_cc = space.prop(multi_cls, "ContextResolverChain").unwrap();
+        space.write(good_multi, PropAddr::scalar(p_mcr), Value::Object(Some(wmcr_obj))).unwrap();
+        space.write(good_multi, PropAddr::scalar(p_cc), objs(&[Some(id_obj)])).unwrap();
+
+        let mut fx = Fx::new();
+        fx.w.space = space;
+        fx.w.defs = Some(defs);
+
+        for (label, attr, src) in [
+            ("multi direct", multi_direct, None),
+            ("multi inherited", multi_inherited, None),
+            ("ctrl direct", good_multi, Some(ctrl_direct)),
+            ("ctrl inherited", good_multi, Some(ctrl_inherited)),
+            ("pawn direct", good_multi, Some(pawn_direct)),
+            ("pawn inherited", good_multi, Some(pawn_inherited)),
+        ] {
+            let w0 = fx.w.space.heap.committed_writes();
+            let res = sys.resolve_contexts(attr, src, &mut EvalCx::new(&mut fx.w));
+            if mode == ParityMode::Off {
+                let err = res.unwrap_err();
+                assert!(
+                    matches!(err, AttrError::NotYet(ref n) if n.missing == Missing::NotRead && !ow_core::notyet::is_partial_writes(&n.what)),
+                    "{label}: {err:?}"
+                );
+            } else {
+                assert_eq!(res.unwrap(), Vec::<ObjRef>::new(), "Reference {label} untouched");
+            }
+            assert_eq!(fx.w.space.heap.committed_writes(), w0, "{mode:?} {label}: 0 writes");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

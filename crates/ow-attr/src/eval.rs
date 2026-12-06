@@ -631,6 +631,16 @@ fn classify_multi_resolver(space: &ObjectSpace, resolver: ObjRef) -> Result<Mult
             )
             .into());
         };
+        if !layout.is_defined() {
+            return Err(NotYet::not_ported(
+                format!(
+                    "ResolveContexts: multi-context resolver {} has an undefined class layout ({cid:?})",
+                    class_path(space, resolver)
+                ),
+                RECORD_GAPS,
+            )
+            .into());
+        }
         let path = layout.path().as_str();
         if path == WEAPON_MULTI_CONTEXT_RESOLVER_CLASS {
             return Ok(MultiResolverKind::Weapon);
@@ -695,6 +705,16 @@ fn classify_weapon_source(space: &ObjectSpace, obj: ObjRef) -> Result<WeaponSour
             )
             .into());
         };
+        if !layout.is_defined() {
+            return Err(NotYet::not_ported(
+                format!(
+                    "WeaponAttributeMultiContextResolver: context {} has an undefined class layout ({cid:?})",
+                    class_path(space, obj)
+                ),
+                RECORD_GAPS,
+            )
+            .into());
+        }
         let path = layout.path().as_str();
         if path == CONTROLLER_CLASS {
             return Ok(WeaponSourceKind::Controller(cid));
@@ -727,13 +747,16 @@ fn require_resident(cx: &mut EvalCx<'_>, obj: ObjRef, what: &str) -> Result<(), 
 
 /// Reads a required scalar object property `prop_name` declared on `lookup_class` (or `obj`'s own class when `None`)
 /// from a resident `obj` without loading. Rejects undeclared properties, non-`PropKind::Object`, fixed arrays
-/// (`array_dim != 1`), and non-object values as `BadData`.
+/// (`array_dim != 1`), and non-object values as `BadData`. In `ParityMode::Off`, refuses direct or inherited skipped
+/// decode properties (`DefStore::is_skipped_or_inherited`) write-free with `NotYet { NotRead }`.
 fn read_scalar_object_prop_resident(
-    space: &ObjectSpace,
+    cx: &mut EvalCx<'_>,
     obj: ObjRef,
     lookup_class: Option<ClassId>,
     prop_name: &str,
 ) -> Result<Option<ObjRef>, AttrError> {
+    let off = parity(cx) != ow_core::ParityMode::Reference;
+    let WorldParts { space, defs, .. } = cx.world.parts();
     let class = match lookup_class {
         Some(c) => c,
         None => space.heap.get(obj)?.class,
@@ -759,6 +782,13 @@ fn read_scalar_object_prop_resident(
             .into(),
         });
     }
+    if off && defs.is_some_and(|d| d.is_skipped_or_inherited(space, obj, p)) {
+        return Err(NotYet::not_read(
+            format!("{}.{prop_name} was skipped during decode", class_path(space, obj)),
+            RECORD_GAPS,
+        )
+        .into());
+    }
     let v = space.read(obj, PropAddr::scalar(p))?;
     object(prop_name, v)
 }
@@ -770,7 +800,7 @@ fn resolve_multi_contexts(
     source: Option<ObjRef>,
     cx: &mut EvalCx<'_>,
 ) -> Result<Vec<ObjRef>, AttrError> {
-    let mcr = read_scalar_object_prop_resident(cx.world.parts().space, attr, None, "MultiContextResolver")?;
+    let mcr = read_scalar_object_prop_resident(cx, attr, None, "MultiContextResolver")?;
     let Some(mcr) = mcr else {
         // Absent resolver: return empty immediately without running ContextResolverChain.
         return Ok(Vec::new());
@@ -796,7 +826,7 @@ fn expand_weapon_contexts(
     let pawn = match classify_weapon_source(cx.world.parts().space, intermediate)? {
         WeaponSourceKind::Controller(controller_cid) => {
             require_resident(cx, intermediate, "a controller context")?;
-            read_scalar_object_prop_resident(cx.world.parts().space, intermediate, Some(controller_cid), "Pawn")?
+            read_scalar_object_prop_resident(cx, intermediate, Some(controller_cid), "Pawn")?
         }
         WeaponSourceKind::Pawn => Some(intermediate),
         WeaponSourceKind::Other => None,
@@ -805,12 +835,12 @@ fn expand_weapon_contexts(
         return Ok(Vec::new());
     };
     require_resident(cx, pawn, "a pawn context")?;
-    let Some(weapon) = read_scalar_object_prop_resident(cx.world.parts().space, pawn, None, "Weapon")? else {
+    let Some(weapon) = read_scalar_object_prop_resident(cx, pawn, None, "Weapon")? else {
         // Pawn.Weapon absent: return empty without reading Pawn.OffHandWeapon.
         return Ok(Vec::new());
     };
     let mut out = vec![weapon];
-    if let Some(off_hand) = read_scalar_object_prop_resident(cx.world.parts().space, pawn, None, "OffHandWeapon")? {
+    if let Some(off_hand) = read_scalar_object_prop_resident(cx, pawn, None, "OffHandWeapon")? {
         out.push(off_hand);
     }
     Ok(out)
@@ -1578,7 +1608,7 @@ fn check_definition(
     }
     let walk_context_chain = if multi {
         ensure_loaded(cx, attr)?;
-        let mcr = read_scalar_object_prop_resident(cx.world.parts().space, attr, None, "MultiContextResolver")?;
+        let mcr = read_scalar_object_prop_resident(cx, attr, None, "MultiContextResolver")?;
         if let Some(mcr) = mcr {
             if (w.visit)(cx, mcr)? && w.checks {
                 classify_multi_resolver(cx.world.parts().space, mcr)?;
