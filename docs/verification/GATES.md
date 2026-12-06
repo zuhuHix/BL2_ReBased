@@ -178,11 +178,11 @@ non-primitives, 4 `ApexComponentBase`, `InstancedStaticMeshComponent`, and 68 sh
 exact no-op guards or `LayerAbsent`); (2) skeletal cloth step confirmed `SkeletalMesh.bClothMetal` and an exact no-op
 inside `InitializeRBPhysics` because `ClothSim` is `None`, plus `Attachments` check (`bAttached` only, reclassifying
 `UNRECORDED_ATTACHMENT` to `LayerAbsent`); (3) world initialization confirmed as `WillowGlobals` setup caller,
-`RF_PendingKill` confirmed as existing-manager filter (`Transient` outer and `RF_RootSet`), and
+pending-kill flag confirmed as existing-manager filter (`Transient` outer and GC root set), and
 `GetPlayerPawnDataManager()` confirmed as a plain field read returning `None` when unset (`NATIVE_PAWN_DATA.md` open
-questions 1–2); (4) `FindAlreadyLoadedObject` (in-memory `Core.Object` lookup, `InOuter = None`, `ExactClass = false`)
-and full `LoadPlayerPawnData` / `LoadDataPackage` family read (empty `""` returns `None`, single-segment partial path
-matches `Outer == None` only, non-`Transient` dotted path skips outerless runtime objects, unloaded package hit maps to
+questions 1–2); (4) `FindAlreadyLoadedObject` (in-memory `Core.Object` lookup, null outer scope, subclass matching
+enabled) and full `LoadPlayerPawnData` / `LoadDataPackage` family read (empty `""` returns `None`, single-segment
+partial path matches `Outer == None` only, non-`Transient` dotted path skips outerless runtime objects, unloaded package hit maps to
 `LayerAbsent` or `None`, closing open question 3). No code changed, so no measured number moved. UNVERIFIED in game.
 Decision `2026-12-05-46`.
 

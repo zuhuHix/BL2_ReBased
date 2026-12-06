@@ -30,10 +30,10 @@ session (section 6).
 
 | Line | Current `NotRead` site | Disposition | Section / replacement rule |
 |---:|---|---|---|
-| 86 | `set_up`: existing live `WillowPlayerPawnDataManager` (`NATIVE_PAWN_DATA.md` open question 2) | **CLOSED** | §2.2: Native iterates live `WillowPlayerPawnDataManager` instances (excluding CDO and archetype objects), checks the pending-kill flag (`RF_PendingKill`), and picks the first non-pending-kill instance; otherwise constructs a new unnamed instance in the `Transient` package and adds it to the root set (`RF_RootSet`). |
+| 86 | `set_up`: existing live `WillowPlayerPawnDataManager` (`NATIVE_PAWN_DATA.md` open question 2) | **CLOSED** | §2.2: Native iterates live `WillowPlayerPawnDataManager` instances (excluding CDO and archetype objects), checks the pending-kill object flag, and picks the first non-pending-kill instance; otherwise constructs a new unnamed instance in the `Transient` package and adds it to the GC root set. |
 | 105 | `get_manager`: `ThePlayerPawnDataManager == None` (`NATIVE_PAWN_DATA.md` open question 1) | **CLOSED** | §2.1: Exact setup call site located: world initialization creates the world's `WillowGlobals` and immediately invokes its initialization hook before any map actor or controller script runs. `WillowGlobals.GetPlayerPawnDataManager()` itself is a plain field read returning `None` when unset (no lazy creation, no refusal). |
-| 126 | `find_loaded`: empty path `""` | **CLOSED** | §3.1: `FindAlreadyLoadedObject` runs an in-memory object lookup with base class `Core.Object`, `InOuter = None`, and `ExactClass = false`. For `""`, path resolution leaves `InOuter = None` and looks up `NAME_None` with `AnyPackage = false` (requiring `Outer == None` and `Name == NAME_None`), which matches no UE3 object and returns `None`. |
-| 134 | `find_loaded`: partial path without `.` (`NATIVE_PAWN_DATA.md` open question 3) | **CLOSED** | §3.2: After optional `Class'...'` unquoting and `:`-to-`.` normalization, when no `.` is present `InOuter` remains `None` and `AnyPackage` is `false`, so lookup matches **only** a live top-level object with `Outer == None` whose own `Name` equals `Path` case-insensitively (e.g. a top-level package; never a sub-object inside a package). |
+| 126 | `find_loaded`: empty path `""` | **CLOSED** | §3.1: `FindAlreadyLoadedObject` runs an in-memory object lookup with base class `Core.Object`, null outer scope, and subclass matching enabled (non-exact class). For `""`, path resolution leaves the outer scope null and looks up an empty (`None`) name requiring `Outer == None`, which matches no UE3 object and returns `None`. |
+| 134 | `find_loaded`: partial path without `.` (`NATIVE_PAWN_DATA.md` open question 3) | **CLOSED** | §3.2: After optional `Class'...'` unquoting and `:`-to-`.` normalization, when no `.` is present the outer scope remains null (no cross-package wildcard search), so lookup matches **only** a live top-level object with `Outer == None` whose own `Name` equals `Path` case-insensitively (e.g. a top-level package; never a sub-object inside a package). |
 | 200 | `lookup`: path exists in an installed package but is not loaded (`LoadPlayerPawnData` family not read) | **CLOSED / RECLASSIFY** | §3.3: Full `LoadPlayerPawnData` / `LoadPlayerPawnDataAsync` / `LoadDataPackage` family read. `FindAlreadyLoadedObject` itself **never loads** and returns `None` for any unloaded package object. If the port keeps a harness residency guard for unloaded definitions until `LoadPlayerPawnData*` is wired, classify it as typed `LayerAbsent` ("on-demand package loading") (or return `None` once preloading is trusted), not `NotRead`. |
 | 210 | `lookup`: unnamed runtime object matching `leaf` | **CLOSED (non-`Transient`)** | §3.4: Dotted paths walk every outer segment from `Outer == None`, so a path whose top-level package is not `Transient` can never match a transient/outerless runtime object; skip outerless runtime objects for all non-`Transient` dotted paths (only a `Transient.<leaf>` query remains a port-naming limitation). |
 
@@ -49,12 +49,12 @@ where the port chooses to guard absent physics, on-demand loading, or attachment
 
 `WillowGame.WillowPawn.InitializeRBPhysics` invokes actor rigid-body initialization, which visits each attached
 component (or only `CollisionComponent` when `Physics == PHYS_RigidBody`) and runs each component's rigid-body
-initialization hook (`InitComponentRBPhys(bFixed)`, where `bFixed` is true when `Physics != PHYS_RigidBody`).
+initialization hook (with `fixed = (Physics != PHYS_RigidBody)`).
 
 Enumerating every `Engine.ActorComponent` class across all 9 cooked packages gives exactly **160 classes** (64
 non-primitive `ActorComponent` classes and 96 `PrimitiveComponent` classes). Inspecting component rigid-body
 initialization (and, for `PrimitiveComponent` subclasses sharing the base primitive routine, their body-setup shape
-query `GetRB_BodySetup`) partitions all 160 classes with zero remainder into **6 buckets**:
+query) partitions all 160 classes with zero remainder into **6 buckets**:
 
 1. **Exact no-ops (137 of 160 classes — zero writes, zero bodies):**
    - **All 64 non-primitive `ActorComponent` subclasses** (all 63 native classes — including `ActorComponent`,
@@ -69,14 +69,14 @@ query `GetRB_BodySetup`) partitions all 160 classes with zero remainder into **6
      `ApexStaticComponent`, `ApexStaticDestructibleComponent`) and **`Engine.InstancedStaticMeshComponent`**: all 5
      bind component rigid-body initialization to the same empty no-op body.
    - **All 68 shape-less `PrimitiveComponent` subclasses** (66 native classes inheriting `PrimitiveComponent`'s base
-     routine whose `GetRB_BodySetup` returns `None`, plus 2 script-only arrow subclasses `DebugArrowComponent` and
+     routine whose body-setup shape query returns `None`, plus 2 script-only arrow subclasses `DebugArrowComponent` and
      `RotationArrowComponent`): includes `PrimitiveComponent`, `CylinderComponent`, `SphereComponent`,
      `BulletListenerComponent`, `MeshComponent`, `ModelComponent`, `ParticleSystemComponent`, `DecalComponent`,
      `SpriteComponent`, `SpriteRTTComponent`, `ArrowComponent`, `LensFlareComponent`, `FluidSurfaceComponent`,
      `FluidInfluenceComponent`, `FoliageComponent`, `LandscapeComponent`, `SplineComponent`, `SocketComponent`,
      `HomingTargetComponent`, `LineBatchComponent`, `CameraConeComponent`, `RB_ConstraintDrawComponent`,
-     `RB_RadialImpulseComponent`, and all editor/navigation/population/sound/path/draw rendering components. Because
-     `GetRB_BodySetup` returns `None`, `PrimitiveComponent`'s set-up creates nothing and writes nothing.
+     `RB_RadialImpulseComponent`, and all editor/navigation/population/sound/path/draw rendering components. Because the
+     body-setup shape query returns `None`, `PrimitiveComponent`'s set-up creates nothing and writes nothing.
 
 2. **Skeletal mesh components (8 of 160 classes — shared skeletal rule):**
    - `Engine.SkeletalMeshComponent` and all 7 subclasses: `GearboxFramework.GearboxSkeletalMeshComponent`,
@@ -142,7 +142,7 @@ and—when `SkeletalMesh` is non-`None` with `SkeletalMesh.bClothMetal` set (con
 the three adjacent `SkeletalMesh` floats `ClothMetalImpulseThreshold`, `ClothMetalPenetrationDepth`, and
 `ClothMetalMaxDeformationDistance` for PhysX core attachment)—calls the cloth-metal attachment helper. That helper
 requires `bEnableClothSimulation`, a non-null `ClothSim`, `bHasPhysicsAssetInstance`, a non-null `PhysicsAssetInstance`,
-and `PhysicsAssetInstance.Bodies.Num() == 1` before attaching the cloth core to PhysX. Because component rigid-body
+and exactly 1 entry in `PhysicsAssetInstance.Bodies` before attaching the cloth core to PhysX. Because component rigid-body
 initialization does not create `ClothSim` before invoking the helper inside its zero-`ClothSim` branch, `ClothSim` is
 guaranteed zero on entry, making the cloth-metal helper an **exact no-op** with zero writes and zero physics calls.
 
@@ -189,10 +189,9 @@ the sole native attachment check.
 
 Inside `WillowGlobals`'s initialization hook, when `ThePlayerPawnDataManager` is `None`, native first scans live
 non-CDO, non-archetype `WillowGame.WillowPlayerPawnDataManager` instances and selects the first candidate whose
-pending-kill flag (`RF_PendingKill`) is clear, storing it into `ThePlayerPawnDataManager`. If no non-pending-kill
-instance exists, native constructs a new unnamed `WillowPlayerPawnDataManager` with `Outer` set to the `Transient`
-package, stores it into `ThePlayerPawnDataManager`, and adds it to the root set (`RF_RootSet`) so garbage collection
-retains it.
+pending-kill object flag is clear, storing it into `ThePlayerPawnDataManager`. If no non-pending-kill instance exists,
+native constructs a new unnamed `WillowPlayerPawnDataManager` with `Outer` set to the `Transient` package, stores it
+into `ThePlayerPawnDataManager`, and adds it to the GC root set so garbage collection retains it.
 
 - **ParityMode::Off contract (`pawn_data.rs:86`):**
   - Remove the `NotRead` refusal when a live `WillowPlayerPawnDataManager` already exists.
@@ -207,26 +206,29 @@ retains it.
 ### 3.1 Underlying native lookup and empty path `""` (`pawn_data.rs:126`, `UNVERIFIED` in game)
 
 `WillowPlayerPawnDataManager.FindAlreadyLoadedObject(Path)` neither reads nor mutates any field of the manager and never
-loads from disk: it delegates directly to the engine's in-memory object lookup with base class `Core.Object`,
-`InOuter = None`, and `ExactClass = false`.
+loads from disk: it delegates directly to the engine's in-memory object lookup with base class `Core.Object`, a null
+outer scope, and subclass matching enabled (non-exact class).
 
-- **Name resolution and fast lookup:** non-creating, non-throwing path resolution expands any `*-ini:` config prefix if
-  present, strips optional single-quoted class syntax (`ClassName'InnerPath'` becomes `InnerPath`), normalizes `:`
-  separators to `.`, and walks dot-separated outer segments from `InOuter = None` across already-loaded packages and
-  objects (failing with `None` if any outer segment is not resident in memory). In-memory lookup (excluding
-  pending-kill objects) then matches a live `Core.Object` case-insensitively by `Name` whose `Outer` equals the
-  resolved `InOuter` (with `bAnyPackage = false`, so when `InOuter` is `None`, only an object with `Outer == None` can
-  match).
-- **Exact rule for empty string `""` (`pawn_data.rs:126`):** Leaves `InOuter = None` and leaf name `NAME_None`. Because
-  no UE3 package or live object has both `Outer == None` and `Name == NAME_None`, `FindAlreadyLoadedObject("")` returns
-  `None` cleanly with zero writes.
+- **Inputs:** string `Path` (optional `*-ini:` config prefix, optional `ClassName'...'` quoting, `:` or `.` separators).
+- **Observable results:**
+  - Non-creating, non-throwing path resolution expands any `*-ini:` config prefix if present, strips optional
+    single-quoted class syntax (`ClassName'InnerPath'` becomes `InnerPath`), normalizes `:` separators to `.`, and walks
+    dot-separated outer segments from top-level (`Outer == None`) across already-loaded packages and objects (returning
+    `None` if any outer segment is not resident in memory).
+  - In-memory lookup (excluding pending-kill objects) matches a live `Core.Object` case-insensitively by `Name` whose
+    `Outer` equals the resolved outer object (with cross-package wildcard search disabled, so when the resolved outer is
+    `None`, only an object with `Outer == None` can match).
+  - **Empty string `""` (`pawn_data.rs:126`):** leaves the outer scope null and the leaf name empty (`None`). Because no
+    UE3 package or live object has both `Outer == None` and an empty name, `FindAlreadyLoadedObject("")` returns `None`
+    cleanly with zero writes.
+- **Side effects and observable ordering constraints:** strictly read-only; zero heap writes and zero disk/package loads.
 - **ParityMode::Off contract:** remove the `NotRead` at `pawn_data.rs:126` and return `None` for an empty path.
 
 ### 3.2 Partial path without `.` (`NATIVE_PAWN_DATA.md` open question 3, `pawn_data.rs:134`, `UNVERIFIED` in game)
 
 - When `Path` (after optional `Class'...'` unquoting and `:`-to-`.` normalization) contains **no `.`**:
-  - Path resolution succeeds immediately with `InOuter = None` and `InName = Path`.
-  - In-memory lookup runs with `InOuter = None` and `bAnyPackage = false`, so it **requires `obj.Outer == None`**.
+  - Path resolution leaves the outer scope null and keeps `Path` as the leaf name.
+  - Because cross-package wildcard lookup is disabled, in-memory lookup **requires `obj.Outer == None`**.
   - Therefore, a partial path without `.` matches **only** a live top-level object with no outer (such as a top-level
     `Package`, or an outerless runtime object in the port) whose own `Name` equals `Path` case-insensitively.
   - It **never** matches an object nested inside a package (for example, `"Pawn_Siren"` without its package prefix
@@ -238,26 +240,27 @@ loads from disk: it delegates directly to the engine's in-memory object lookup w
 
 ### 3.3 The `LoadPlayerPawnData` family and unloaded package objects (`pawn_data.rs:200`, `UNVERIFIED` in game)
 
-Reading `WillowPlayerPawnDataManager.LoadPlayerPawnData`, `LoadPlayerPawnDataAsync`, and `LoadDataPackage` settles what
-puts player-class pawn archetypes into memory in the running game:
+Behavioral contract for `WillowPlayerPawnDataManager.LoadPlayerPawnData`, `LoadPlayerPawnDataAsync`, and
+`LoadDataPackage` (what brings player-class pawn archetypes into memory in the running game):
 
-1. **`LoadPlayerPawnData(ObjectPath, bNotifyClients)`:**
-   - First calls `FindAlreadyLoadedObject(ObjectPath)` and casts the result to `WillowPlayerPawn`. If found, returns it
-     immediately.
-   - Otherwise, finds the first `.` in `ObjectPath`. If there is no `.`, returns `None`.
-   - Extracts the top-level package name before the first `.` and calls `LoadDataPackage(PackageName, bNotifyClients)`.
-   - If `LoadDataPackage` succeeds, loads and returns the `WillowPlayerPawn` at `ObjectPath`.
-2. **`LoadDataPackage(PackageName, bNotifyClients)`:**
-   - When seekfree cooking is enabled and `PackageName` does not already contain `_SF`, appends `_SF`.
-   - Loads the package by name.
-   - If loading succeeds, registers a referencer for the package on the manager (preventing GC from unloading it), logs
-     the package name, and notifies clients (or queues notification when on a client/listen server). Returns `true`; on
-     failure returns `false`.
-3. **`LoadPlayerPawnDataAsync(ObjectPath, ...)`:**
-   - First calls `FindAlreadyLoadedObject(ObjectPath)`. If already resident, invokes the completion callback
-     immediately.
-   - Otherwise extracts the top-level package prefix before the first `.`, allocates an async request record, and
-     either runs `LoadPlayerPawnData` synchronously (during shutdown/non-async mode) or queues an async package load.
+- **Inputs:** `ObjectPath` (dotted archetype path) or `PackageName`, `bNotifyClients` (`bool`), and (for async) a
+  completion callback.
+- **Observable results:**
+  - **`LoadPlayerPawnData(ObjectPath, bNotifyClients)`:** returns the resident `WillowPlayerPawn` immediately when
+    `FindAlreadyLoadedObject(ObjectPath)` finds one; otherwise requires a `.` separator in `ObjectPath` (returning
+    `None` if absent), extracts the top-level package name before the first `.`, calls
+    `LoadDataPackage(PackageName, bNotifyClients)`, and loads and returns the `WillowPlayerPawn` at `ObjectPath` if
+    package loading succeeded (else `None`).
+  - **`LoadDataPackage(PackageName, bNotifyClients)`:** appends `_SF` when seekfree cooking is enabled and `PackageName`
+    does not already contain `_SF`, loads the package by name, and on success registers a GC referencer on the manager,
+    logs the package name, notifies clients (or queues notification on a client/listen server), and returns `true`
+    (`false` on failure).
+  - **`LoadPlayerPawnDataAsync(ObjectPath, ...)`:** invokes the completion callback immediately if
+    `FindAlreadyLoadedObject(ObjectPath)` already finds a resident object; otherwise extracts the top-level package
+    prefix before the first `.`, allocates an async request record, and either runs `LoadPlayerPawnData` synchronously
+    (during shutdown or non-async mode) or queues an async package load.
+- **Side effects and observable ordering constraints:** `FindAlreadyLoadedObject` is always checked before any package
+  load; `FindAlreadyLoadedObject` itself never loads from disk.
 
 **Consequence for `FindAlreadyLoadedObject` (`pawn_data.rs:200`):**
 - Native `FindAlreadyLoadedObject` **never loads** anything — if an object exists in an installed package on disk that
@@ -376,9 +379,9 @@ puts player-class pawn archetypes into memory in the running game:
 2. **Cloth-metal no-op:** inspect a `SkeletalMeshComponent` with `ClothSim == 0` and a mesh whose `bClothMetal == true`
    before and after `InitializeRBPhysics()` and confirm `ClothSim` remains `0` and `ClothMeshIndexData` is emptied.
 3. **`WillowGlobals.ThePlayerPawnDataManager`:** at main menu and in Sanctuary, inspect
-   `GetWillowGlobals().GetPlayerPawnDataManager()`, confirm its `Outer` is `Transient` and `RF_RootSet` is set, and
-   call `GetPlayerPawnDataManager()` on a freshly constructed `WillowGlobals` (`NewObject`) to confirm it returns
-   `None`.
+   `GetWillowGlobals().GetPlayerPawnDataManager()`, confirm its `Outer` is `Transient` and it is retained in the GC root
+   set, and call `GetPlayerPawnDataManager()` on a freshly constructed `WillowGlobals` (`NewObject`) to confirm it
+   returns `None`.
 4. **`FindAlreadyLoadedObject` edge inputs:** in Sanctuary, call `FindAlreadyLoadedObject("")`,
    `FindAlreadyLoadedObject("Pawn_Siren")` (expect `None`), `FindAlreadyLoadedObject("Engine")` (expect the top-level
    `Engine` package), and `FindAlreadyLoadedObject("WillowPlayerPawn'<Maya archetype path>'")` (expect Maya's

@@ -21,9 +21,9 @@ Record clean-room native behavioural specifications for the listed behavioural `
 
 1. **Complete 160-class `ActorComponent` rigid-body census (`InitializeRBPhysics`):** across all 9 cooked packages, 137
    classes are exact no-ops (all 64 non-primitive `ActorComponent`s, all 4 `ApexComponentBase` subclasses,
-   `InstancedStaticMeshComponent`, and all 68 shape-less `PrimitiveComponent` subclasses whose `GetRB_BodySetup` returns
-   `None`), 8 `SkeletalMeshComponent` subclasses share one skeletal rule, and 15 primitive classes (`StaticMeshComponent`
-   6, `NxForceFieldComponent` 6, `BrushComponent` 1 using `BlockRigidBody` and
+   `InstancedStaticMeshComponent`, and all 68 shape-less `PrimitiveComponent` subclasses whose body-setup shape query
+   returns `None`), 8 `SkeletalMeshComponent` subclasses share one skeletal rule, and 15 primitive classes
+   (`StaticMeshComponent` 6, `NxForceFieldComponent` 6, `BrushComponent` 1 using `BlockRigidBody` and
    `CachedPhysBrushData.CachedConvexElements` inside `KCachedConvexData_Mirror`, `TerrainComponent` 1,
    `LandscapeHeightfieldCollisionComponent` 1) either return early as no-ops under their read guards (`BlockRigidBody`
    without leading `b` in cooked `Engine.upk`) or create a PhysX rigid body / heightfield / force field (`LayerAbsent`).
@@ -36,11 +36,11 @@ Record clean-room native behavioural specifications for the listed behavioural `
    (`BOUNDS_LAYER`), not `NotRead`.
 3. **`WillowGlobals.GetPlayerPawnDataManager` and `set_up` (open questions 1 and 2):** world initialization constructs
    `WillowGlobals` and immediately invokes its initialization hook before any actor or controller script runs; that
-   hook picks the first live non-CDO, non-archetype, non-pending-kill (`RF_PendingKill` clear)
-   `WillowPlayerPawnDataManager`, or else constructs an unnamed one in the `Transient` package and adds it to the root
-   set (`RF_RootSet`). `GetPlayerPawnDataManager()` itself is a plain field read returning `None` when unset.
+   hook picks the first live non-CDO, non-archetype, non-pending-kill `WillowPlayerPawnDataManager`, or else constructs
+   an unnamed one in the `Transient` package and adds it to the GC root set. `GetPlayerPawnDataManager()` itself is a
+   plain field read returning `None` when unset.
 4. **`FindAlreadyLoadedObject` and `LoadPlayerPawnData` family (open question 3 + empty/unloaded/outerless paths):**
-   `FindAlreadyLoadedObject` runs an in-memory object lookup (`Core.Object`, `InOuter = None`, `ExactClass = false`)
+   `FindAlreadyLoadedObject` runs an in-memory object lookup (`Core.Object`, null outer scope, subclass matching enabled)
    and never loads (the `LoadPlayerPawnData` / `LoadPlayerPawnDataAsync` / `LoadDataPackage` family handles on-demand
    `_SF` package loading). Empty `""` returns `None`; single-segment paths without `.` (after optional `Class'...'`
    unquoting and `:`-to-`.` normalization) match only top-level objects with `Outer == None` (never sub-objects inside
