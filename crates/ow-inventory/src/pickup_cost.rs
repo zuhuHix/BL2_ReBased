@@ -116,6 +116,7 @@ fn cost_of(vm: &Vm, pickupable: Option<ObjRef>, name: &str) -> Result<Option<Cos
     }
     let what = format!("WillowPlayerController.{name}");
     let what = what.as_str();
+    crate::pickup::check_not_skipped(vm, p, "bCostsToPickUp", what, RECORD_GAPS)?;
     let costs = match read(vm, p, "bCostsToPickUp")? {
         Some(Value::Bool(b)) => b,
         other => return Err(bad(what, format!("bCostsToPickUp holds {other:?}"))),
@@ -123,10 +124,12 @@ fn cost_of(vm: &Vm, pickupable: Option<ObjRef>, name: &str) -> Result<Option<Cos
     if !costs {
         return Ok(None);
     }
+    crate::pickup::check_not_skipped(vm, p, "CostsToPickUpType", what, RECORD_GAPS)?;
     let currency = match read(vm, p, "CostsToPickUpType")? {
         Some(Value::Byte(b)) => b,
         other => return Err(bad(what, format!("CostsToPickUpType holds {other:?}"))),
     };
+    crate::pickup::check_not_skipped(vm, p, "CostsToPickUpAmount", what, RECORD_GAPS)?;
     let amount = match read(vm, p, "CostsToPickUpAmount")? {
         Some(Value::Int(i)) => i,
         other => return Err(bad(what, format!("CostsToPickUpAmount holds {other:?}"))),
@@ -137,6 +140,7 @@ fn cost_of(vm: &Vm, pickupable: Option<ObjRef>, name: &str) -> Result<Option<Cos
 /// Step 6's not-loaded check and cast: the controller's `PlayerReplicationInfo` when it is a
 /// `WillowPlayerReplicationInfo` (by the class table, nothing loaded), else `None`.
 fn replication_info(vm: &Vm, controller: ObjRef, name: &str) -> Result<Option<ObjRef>, VmError> {
+    crate::pickup::check_not_skipped(vm, controller, "PlayerReplicationInfo", name, RECORD)?;
     let Some(info) = read(vm, controller, "PlayerReplicationInfo")?.map(|v| object_of(&v, "PlayerReplicationInfo")).transpose()?.flatten()
     else {
         return Ok(None);
@@ -183,6 +187,14 @@ fn pickupable_arg(c: &NativeCall<'_>, what: &str) -> Result<Option<ObjRef>, VmEr
 /// UNVERIFIED): `true` if `WorldInfo.NetMode == 0` (`NM_Standalone`), otherwise `true` iff `Player`'s handle class
 /// chain reaches `Engine.LocalPlayer` (no fields on `Player` are read).
 fn is_local_controller(vm: &Vm, controller: ObjRef, what: &str) -> Result<bool, VmError> {
+    if unloaded(vm, controller) {
+        return Err(NotYet::not_read(
+            format!("{CAN_AFFORD_NAME}: controller not loaded (a load is a write)"),
+            RECORD_GAPS,
+        )
+        .into());
+    }
+    crate::pickup::check_not_skipped(vm, controller, "WorldInfo", what, RECORD_GAPS)?;
     let info = match read(vm, controller, "WorldInfo")? {
         Some(v) => object_of(&v, "WorldInfo")?,
         None => return Err(bad(what, "the controller declares no WorldInfo")),
@@ -197,6 +209,7 @@ fn is_local_controller(vm: &Vm, controller: ObjRef, what: &str) -> Result<bool, 
         )
         .into());
     }
+    crate::pickup::check_not_skipped(vm, info, "NetMode", what, RECORD_GAPS)?;
     let net_mode = match read(vm, info, "NetMode")? {
         Some(Value::Byte(b)) => b,
         other => return Err(bad(what, format!("WorldInfo.NetMode holds {other:?}, not a byte"))),
@@ -204,6 +217,7 @@ fn is_local_controller(vm: &Vm, controller: ObjRef, what: &str) -> Result<bool, 
     if net_mode == 0 {
         return Ok(true);
     }
+    crate::pickup::check_not_skipped(vm, controller, "Player", what, RECORD_GAPS)?;
     let Some(player) = read(vm, controller, "Player")?.map(|v| object_of(&v, "Player")).transpose()?.flatten() else {
         return Ok(false);
     };
@@ -219,6 +233,7 @@ fn is_local_controller(vm: &Vm, controller: ObjRef, what: &str) -> Result<bool, 
 ///   [`GOLDEN_KEY_COUNT`] (`NotRead`) until binary profile setting `162` (`WPS_GoldenKeysEarned`) is ported.
 fn can_afford_golden_keys(vm: &Vm, controller: ObjRef, cost_amount: i32, what: &str) -> Result<bool, VmError> {
     if !is_local_controller(vm, controller, what)? {
+        crate::pickup::check_not_skipped(vm, controller, "RemoteNumGoldenKeysAvailable", what, RECORD_GAPS)?;
         let available = match read(vm, controller, "RemoteNumGoldenKeysAvailable")? {
             Some(Value::Int(i)) => i,
             other => return Err(bad(what, format!("RemoteNumGoldenKeysAvailable holds {other:?}, not an int"))),
@@ -242,9 +257,10 @@ fn can_afford_golden_keys(vm: &Vm, controller: ObjRef, cost_amount: i32, what: &
     let Some(f) = found else {
         return Err(NotYet::not_read(GOLDEN_KEY_COUNT, RECORD).into());
     };
-    let is_gearbox = vm
-        .function(f)
-        .is_some_and(|d| d.path.as_str().eq_ignore_ascii_case(GEARBOX_GET_PROFILE_SETTINGS));
+    let is_gearbox = !vm.is_bound_unaudited(f)
+        && vm
+            .function(f)
+            .is_some_and(|d| d.path.as_str().eq_ignore_ascii_case(GEARBOX_GET_PROFILE_SETTINGS));
     if !is_gearbox {
         return Err(NotYet::not_read(
             format!("{CAN_AFFORD_NAME}: GetProfileSettings override not read"),
@@ -252,6 +268,7 @@ fn can_afford_golden_keys(vm: &Vm, controller: ObjRef, cost_amount: i32, what: &
         )
         .into());
     }
+    crate::pickup::check_not_skipped(vm, controller, "CachedProfileSettings", what, RECORD_GAPS)?;
     let cached = match read(vm, controller, "CachedProfileSettings")? {
         Some(v) => object_of(&v, "CachedProfileSettings")?,
         None => return Err(bad(what, "the controller declares no CachedProfileSettings")),

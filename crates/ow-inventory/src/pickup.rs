@@ -188,6 +188,31 @@ fn unloaded(vm: &Vm, o: ow_object::ids::ObjRef) -> bool {
     ow_world::touch_trace::is_unloaded(vm, o) || vm.defs.is_failed(&vm.space, o)
 }
 
+/// Refuses write-free with `NotRead` if `name` was skipped during package decode on `o` or any archetype/CDO ancestor.
+pub(crate) fn check_not_skipped(
+    vm: &Vm,
+    o: ow_object::ids::ObjRef,
+    name: &str,
+    what: &str,
+    record: &'static str,
+) -> Result<(), VmError> {
+    let class = vm.space.heap.get(o)?.class;
+    let Some(prop) = vm.space.prop(class, name) else {
+        return Ok(());
+    };
+    let mut cur = Some(o);
+    for _ in 0..64 {
+        let Some(h) = cur else {
+            break;
+        };
+        if vm.defs.is_skipped_or_inherited(&vm.space, h, prop) {
+            return Err(NotYet::not_read(format!("{what}: {name} was skipped during decode"), record).into());
+        }
+        cur = vm.space.heap.get(h).ok().and_then(|obj| obj.archetype);
+    }
+    Ok(())
+}
+
 fn touch_pickup_trace(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     const WHAT: &str = "DroppedPickup.TouchPickupTrace";
     // 1. The receiver.
@@ -258,16 +283,17 @@ fn pickupable_is_enabled(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
             }
             Some(_) => {}
         }
-        if ow_world::touch_trace::is_unloaded(c.vm, pickup) {
+        if unloaded(c.vm, pickup) {
             return Err(NotYet::not_read(PICKUPABLE_UNLOADED, RECORD_ENABLED).into());
         }
+        check_not_skipped(c.vm, pickup, "bPickupable", WHAT, RECORD_GAPS)?;
         return match required(c.vm, pickup, "bPickupable", WHAT)? {
             Value::Bool(enabled) => Ok(Value::Bool(enabled)),
             other => Err(bad(WHAT, format!("bPickupable is not a bool: {other:?}"))),
         };
     }
     if c.vm.space.classes.by_path(DROPPED_PICKUP) == Some(class) {
-        if ow_world::touch_trace::is_unloaded(c.vm, pickup) {
+        if unloaded(c.vm, pickup) {
             return Err(NotYet::not_read(PICKUPABLE_UNLOADED, RECORD_ENABLED).into());
         }
         return Ok(Value::Bool(true));
@@ -278,6 +304,7 @@ fn pickupable_is_enabled(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
 
 fn pickup_inventory(c: &mut NativeCall<'_>, what: &str) -> Result<Option<ow_object::ids::ObjRef>, VmError> {
     let pickup = c.this.ok_or_else(|| bad(what, "called without a pickup"))?;
+    check_not_skipped(c.vm, pickup, "Inventory", what, RECORD_GAPS)?;
     object_of(&required(c.vm, pickup, "Inventory", what)?, what)
 }
 
@@ -349,26 +376,30 @@ fn resolve_inventory_pawn(
     other_prefix: &str,
     record: &'static str,
 ) -> Result<Option<ow_object::ids::ObjRef>, VmError> {
+    check_not_skipped(vm, controller, "Pawn", what, record)?;
     let Some(pawn) = object_of(&required(vm, controller, "Pawn", what)?, what)? else {
         return Ok(None);
     };
+    let class = vm.space.heap.get(pawn)?.class;
+    let classes = &vm.space.classes;
+    let is_vehicle = classes.by_path(ENGINE_VEHICLE).is_some_and(|v| classes.is_child_of(class, v));
+    let is_pawn = is_vehicle || classes.by_path(ENGINE_PAWN).is_some_and(|p| classes.is_child_of(class, p));
+    if !is_pawn {
+        let path = ow_attr::eval::class_path(&vm.space, pawn);
+        return Err(NotYet::not_read(
+            format!("{other_prefix} {path} (class chain does not reach Engine.Pawn)"),
+            record,
+        )
+        .into());
+    }
     if unloaded(vm, pawn) {
         return Err(NotYet::not_read(unloaded_msg, record).into());
     }
-    let class = vm.space.heap.get(pawn)?.class;
-    let classes = &vm.space.classes;
-    if classes.by_path(ENGINE_VEHICLE).is_some_and(|v| classes.is_child_of(class, v)) {
+    if is_vehicle {
+        check_not_skipped(vm, pawn, "Driver", what, record)?;
         return object_of(&required(vm, pawn, "Driver", what)?, what);
     }
-    if classes.by_path(ENGINE_PAWN).is_some_and(|p| classes.is_child_of(class, p)) {
-        return Ok(Some(pawn));
-    }
-    let path = ow_attr::eval::class_path(&vm.space, pawn);
-    Err(NotYet::not_read(
-        format!("{other_prefix} {path} (class chain does not reach Engine.Pawn)"),
-        record,
-    )
-    .into())
+    Ok(Some(pawn))
 }
 
 fn get_inventory_pawn(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
@@ -405,6 +436,7 @@ fn get_pawn_inventory_manager(c: &mut NativeCall<'_>) -> Result<Value, VmError> 
     if unloaded(vm, pawn) {
         return Err(NotYet::not_read(INVENTORY_MANAGER_UNLOADED, RECORD_HELPERS).into());
     }
+    check_not_skipped(vm, pawn, "InvManager", WHAT, RECORD_HELPERS)?;
     let Some(manager) = object_of(&required(vm, pawn, "InvManager", WHAT)?, WHAT)? else {
         return Ok(Value::Object(None));
     };

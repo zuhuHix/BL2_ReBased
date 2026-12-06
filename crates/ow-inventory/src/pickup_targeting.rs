@@ -292,15 +292,17 @@ pub fn number_globals_challenges(vm: &mut Vm, globals_def: ObjRef) -> Result<(),
     }
     let counters = crate::attach_mesh::pickup_rb::WriteCounters::of(vm);
     let run = (|| -> Result<(), VmError> {
+        crate::pickup::check_not_skipped(vm, globals_def, "ChallengeList", GD_WHAT, RECORD_GAPS)?;
         let Some(list) = object_field(vm, globals_def, "ChallengeList")? else {
             return Ok(());
         };
-        if vm.defs.is_unloaded(&vm.space, list) {
+        if vm.defs.is_unloaded(&vm.space, list) || vm.defs.is_failed(&vm.space, list) {
             let r = vm.defs.ensure_loaded(&mut vm.space, list);
             let log = vm.defs.take_log();
             vm.log.extend(log);
             r?;
         }
+        crate::pickup::check_not_skipped(vm, list, "PlayerChallenges", GD_WHAT, RECORD_GAPS)?;
         let entries = match required(vm, list, "PlayerChallenges", GD_WHAT)? {
             Value::Array(a) => a.as_ref().clone(),
             other => return Err(bad(GD_WHAT, format!("PlayerChallenges is {}, not an array", other.kind_name()))),
@@ -311,12 +313,13 @@ pub fn number_globals_challenges(vm: &mut Vm, globals_def: ObjRef) -> Result<(),
             let Some(challenge) = object_of(&entry, GD_WHAT)? else {
                 continue;
             };
-            if vm.defs.is_unloaded(&vm.space, challenge) {
+            if vm.defs.is_unloaded(&vm.space, challenge) || vm.defs.is_failed(&vm.space, challenge) {
                 let r = vm.defs.ensure_loaded(&mut vm.space, challenge);
                 let log = vm.defs.take_log();
                 vm.log.extend(log);
                 r?;
             }
+            crate::pickup::check_not_skipped(vm, challenge, "ChallengeType", GD_WHAT, RECORD_GAPS)?;
             let challenge_type = match required(vm, challenge, "ChallengeType", GD_WHAT)? {
                 Value::Byte(b) => b,
                 other => return Err(bad(GD_WHAT, format!("ChallengeType is {}, not a byte", other.kind_name()))),
@@ -325,6 +328,7 @@ pub fn number_globals_challenges(vm: &mut Vm, globals_def: ObjRef) -> Result<(),
                 if level_obj_idx == 20 {
                     level_obj_idx = 21;
                 }
+                crate::pickup::check_not_skipped(vm, challenge, "DlcExpansion", GD_WHAT, RECORD_GAPS)?;
                 let dlc = object_field(vm, challenge, "DlcExpansion")?;
                 let is_base_fyrestone = dlc.is_none()
                     && vm
@@ -368,12 +372,14 @@ pub fn load_globals_definition(vm: &mut Vm, globals: ObjRef) -> Result<ObjRef, V
         return Err(NotYet::not_read(format!("{GD_WHAT}: unloaded WillowGlobals"), RECORD_GAPS).into());
     }
     let gd_class = table_class(vm, GLOBALS_DEFINITION_CLASS)?;
+    crate::pickup::check_not_skipped(vm, globals, "TheGlobalsDefinition", GD_WHAT, RECORD_GAPS)?;
     if let Some(d) = object_field(vm, globals, "TheGlobalsDefinition")?
         && !unloaded(vm, d)
         && vm.space.classes.is_child_of(class_of(vm, d)?, gd_class)
     {
         return Ok(d);
     }
+    crate::pickup::check_not_skipped(vm, globals, "DefaultGlobalsDefinitionName", GD_WHAT, RECORD_GAPS)?;
     let name: String = match required(vm, globals, "DefaultGlobalsDefinitionName", GD_WHAT)? {
         Value::Str(s) => s.to_string(),
         Value::Name(n) => vm.space.names.text(n).into_owned(),
@@ -390,48 +396,55 @@ pub fn load_globals_definition(vm: &mut Vm, globals: ObjRef) -> Result<ObjRef, V
             "DefaultGlobalsDefinitionName is empty (native dereferences null GlobalsDefinition)",
         ));
     }
-    let loaded = match ow_core::ObjectPath::parse(&name) {
-        Ok(path) => {
-            let r = vm.defs.find(&mut vm.space, &path);
-            let log = vm.defs.take_log();
-            vm.log.extend(log);
-            r?
-        }
-        Err(_) => None,
-    };
-    let gd = match loaded {
-        Some(o) => o,
-        None => {
-            let tail = name.rsplit('.').next().unwrap_or(&name);
-            let mut found = None;
-            for o in vm.space.live(gd_class) {
-                let obj = vm.space.heap.get(o)?;
-                let own = vm.space.names.text(obj.name);
-                if own.eq_ignore_ascii_case(&name) || own.eq_ignore_ascii_case(tail) {
-                    found = Some(o);
-                    break;
-                }
+    let counters = crate::attach_mesh::pickup_rb::WriteCounters::of(vm);
+    let run = (|| -> Result<ObjRef, VmError> {
+        let loaded = match ow_core::ObjectPath::parse(&name) {
+            Ok(path) => {
+                let r = vm.defs.find(&mut vm.space, &path);
+                let log = vm.defs.take_log();
+                vm.log.extend(log);
+                r?
             }
-            found.ok_or_else(|| {
-                bad(
-                    GD_WHAT,
-                    format!("DefaultGlobalsDefinitionName {name:?} did not resolve to a GlobalsDefinition"),
-                )
-            })?
+            Err(_) => None,
+        };
+        let gd = match loaded {
+            Some(o) => o,
+            None => {
+                let tail = name.rsplit('.').next().unwrap_or(&name);
+                let mut found = None;
+                for o in vm.space.live(gd_class) {
+                    if unloaded(vm, o) {
+                        continue;
+                    }
+                    let obj = vm.space.heap.get(o)?;
+                    let own = vm.space.names.text(obj.name);
+                    if own.eq_ignore_ascii_case(&name) || own.eq_ignore_ascii_case(tail) {
+                        found = Some(o);
+                        break;
+                    }
+                }
+                found.ok_or_else(|| {
+                    bad(
+                        GD_WHAT,
+                        format!("DefaultGlobalsDefinitionName {name:?} did not resolve to a GlobalsDefinition"),
+                    )
+                })?
+            }
+        };
+        if !vm.space.classes.is_child_of(class_of(vm, gd)?, gd_class) {
+            return Err(bad(
+                GD_WHAT,
+                format!(
+                    "{name:?} resolved to {}, not a GlobalsDefinition",
+                    ow_attr::eval::class_path(&vm.space, gd)
+                ),
+            ));
         }
-    };
-    if !vm.space.classes.is_child_of(class_of(vm, gd)?, gd_class) {
-        return Err(bad(
-            GD_WHAT,
-            format!(
-                "{name:?} resolved to {}, not a GlobalsDefinition",
-                ow_attr::eval::class_path(&vm.space, gd)
-            ),
-        ));
-    }
-    write(vm, globals, "TheGlobalsDefinition", Value::Object(Some(gd)), GD_WHAT)?;
-    number_globals_challenges(vm, gd).map_err(after_writes)?;
-    Ok(gd)
+        write(vm, globals, "TheGlobalsDefinition", Value::Object(Some(gd)), GD_WHAT)?;
+        number_globals_challenges(vm, gd)?;
+        Ok(gd)
+    })();
+    run.map_err(|e| counters.mark(vm, e))
 }
 
 fn unloaded(vm: &Vm, o: ObjRef) -> bool {
@@ -791,6 +804,7 @@ fn suspended(vm: &mut Vm, owner: ObjRef, pawn: ObjRef) -> Result<bool, VmError> 
     }
     // No fields on `DrivenVehicle` are read; only its handle's class chain is tested
     // (`NATIVE_INVENTORY_PICKUP_GAPS.md` §2.5, UNVERIFIED).
+    crate::pickup::check_not_skipped(vm, pawn, "DrivenVehicle", WHAT, RECORD_GAPS)?;
     if let Some(dv) = object_field(vm, pawn, "DrivenVehicle")?
         && is_vehicle(class_of(vm, dv)?)
     {
@@ -979,6 +993,7 @@ fn shrink_step(vm: &mut Vm, h: &HudState, owner: ObjRef, candidates: &[ObjRef]) 
     if client {
         return Ok(None);
     }
+    crate::pickup::check_not_skipped(vm, owner, "Player", WHAT, RECORD_GAPS)?;
     if let Some(player) = object_field(vm, owner, "Player")? {
         // No fields on `Player` are read; only its handle's class chain and identity in `GamePlayers` are tested.
         let pclass = class_of(vm, player)?;
@@ -1076,6 +1091,7 @@ fn checked_winner(
         .is_some_and(|pp| vm.space.classes.is_child_of(pclass, pp));
     if is_player_pawn {
         for name in ["bDeleteMe", "bIsInjured", "bIsDead"] {
+            crate::pickup::check_not_skipped(vm, pawn, name, WHAT, RECORD_GAPS)?;
             if flag(vm, pawn, name)? {
                 return Ok(None);
             }

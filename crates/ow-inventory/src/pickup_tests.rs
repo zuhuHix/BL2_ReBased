@@ -777,3 +777,174 @@ fn pickupable_is_enabled_rejects_fixed_array_b_pickupable() {
     assert!(matches!(err, VmError::Script { .. }), "expected Script error for array_dim=2 bPickupable, got {err:?}");
     assert_eq!(marks(&x.vm), before);
 }
+
+#[test]
+fn decode_skipped_pickup_and_globals_properties_refuse_write_free() {
+    use ow_core::ObjectPath;
+    use ow_defs::identity::IdentityPolicy;
+    use ow_object::layout::{PropKind, PropertyDecl};
+    use ow_package::testkit::script::ScriptToy;
+    use ow_package::testkit::{Export, ints};
+    use ow_vm::api::FunctionDecl;
+
+    let mut t = ScriptToy::with_imports(&[
+        "Class",
+        "BoolProperty",
+        "ByteProperty",
+        "IntProperty",
+        "StrProperty",
+        "ObjectProperty",
+    ]);
+    let object = t.class("Object", 0);
+    let actor = t.class("Actor", object);
+    let pawn = t.class("Pawn", actor);
+    let ctrl = t.class("WillowPlayerController", actor);
+    t.prop("Object", ctrl, "Pawn", 0, pawn);
+    let dropped = t.class("DroppedPickup", actor);
+    t.prop("Object", dropped, "Inventory", 0, object);
+    let wp = t.class("WillowPickup", dropped);
+    t.prop("Bool", wp, "bPickupable", 0, 0);
+    t.prop("Bool", wp, "bCostsToPickUp", 0, 0);
+    t.prop("Byte", wp, "CostsToPickUpType", 0, 0);
+    t.prop("Int", wp, "CostsToPickUpAmount", 0, 0);
+    let gd = t.class("GlobalsDefinition", object);
+    let globals = t.class("WillowGlobals", object);
+    t.prop("Object", globals, "TheGlobalsDefinition", 0, gd);
+    t.prop("Str", globals, "DefaultGlobalsDefinitionName", 0, 0);
+
+    // Direct + cooked-archetype-inherited skipped `bPickupable` & `bCostsToPickUp` on WillowPickup.
+    let mut bad_wp = ints(&[0]);
+    bad_wp.extend_from_slice(&t.p.str_tag("bPickupable", "bad-type"));
+    bad_wp.extend_from_slice(&t.p.str_tag("bCostsToPickUp", "bad-type"));
+    bad_wp.extend_from_slice(&t.none);
+    let skipped_wp = t.p.add_export(wp, "SkippedWP", bad_wp);
+    let mut inh_wp_pl = ints(&[0]);
+    inh_wp_pl.extend_from_slice(&t.none);
+    let mut inh_wp = Export::new(wp, "InheritedSkippedWP", inh_wp_pl);
+    inh_wp.archetype = skipped_wp;
+    t.p.add_export_with(inh_wp);
+
+    // Direct + cooked-archetype-inherited skipped `Pawn` on WillowPlayerController.
+    let mut bad_ctrl = ints(&[0]);
+    bad_ctrl.extend_from_slice(&t.p.str_tag("Pawn", "bad-type"));
+    bad_ctrl.extend_from_slice(&t.none);
+    let skipped_ctrl = t.p.add_export(ctrl, "SkippedCtrl", bad_ctrl);
+    let mut inh_ctrl_pl = ints(&[0]);
+    inh_ctrl_pl.extend_from_slice(&t.none);
+    let mut inh_ctrl = Export::new(ctrl, "InheritedSkippedCtrl", inh_ctrl_pl);
+    inh_ctrl.archetype = skipped_ctrl;
+    t.p.add_export_with(inh_ctrl);
+
+    // Direct + cooked-archetype-inherited skipped `DefaultGlobalsDefinitionName` on WillowGlobals.
+    let mut bad_g = ints(&[0]);
+    bad_g.extend_from_slice(&t.p.int_tag("DefaultGlobalsDefinitionName", 42));
+    bad_g.extend_from_slice(&t.none);
+    let skipped_g = t.p.add_export(globals, "SkippedGlobals", bad_g);
+    let mut inh_g_pl = ints(&[0]);
+    inh_g_pl.extend_from_slice(&t.none);
+    let mut inh_g = Export::new(globals, "InheritedSkippedGlobals", inh_g_pl);
+    inh_g.archetype = skipped_g;
+    t.p.add_export_with(inh_g);
+
+    let bytes = t.build();
+    let dir = std::env::temp_dir().join(format!("ow-inv-pickup-skip-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let defs = DefStore::from_synthetic(&dir, &[("WillowGame.upk", &bytes)], IdentityPolicy::FirstInScanOrder, ParityMode::Off).unwrap();
+    let mut vm = Vm::new(ObjectSpace::new(), defs, Rc::new(AttributeSystem::new_empty()), ParityMode::Off);
+    register(&mut vm).unwrap();
+    let obj_cls = vm.find_class("WillowGame.Object").unwrap();
+    let pawn_cls = vm.find_class("WillowGame.Pawn").unwrap();
+    let wp_cls = vm.find_class("WillowGame.WillowPickup").unwrap();
+    let ctrl_cls = vm.find_class("WillowGame.WillowPlayerController").unwrap();
+    let _ = vm.find_class("WillowGame.GlobalsDefinition").unwrap();
+    let _ = vm.find_class("WillowGame.WillowGlobals").unwrap();
+
+    let ret_name = vm.space.names.intern("ReturnValue");
+    let p_name = vm.space.names.intern("Pickupable");
+    let f_en = vm
+        .declare_function(
+            FunctionDecl::native(
+                ObjectPath::parse("WillowGame.WillowPickup.Pickupable_IsEnabled").unwrap(),
+                PICKUPABLE_IS_ENABLED[0],
+            )
+            .with_owner(wp_cls)
+            .with_result(PropertyDecl::new(ret_name, PropKind::Bool)),
+        )
+        .unwrap();
+    let f_pawn = vm
+        .declare_function(
+            FunctionDecl::native(
+                ObjectPath::parse("WillowGame.WillowPlayerController.GetInventoryPawn").unwrap(),
+                GET_INVENTORY_PAWN,
+            )
+            .with_owner(ctrl_cls)
+            .with_result(PropertyDecl::new(ret_name, PropKind::Object { class: pawn_cls })),
+        )
+        .unwrap();
+    let f_aff = vm
+        .declare_function(
+            FunctionDecl::native(
+                ObjectPath::parse("WillowGame.WillowPlayerController.CanAffordToPickUpPickupable").unwrap(),
+                crate::pickup_cost::CAN_AFFORD,
+            )
+            .with_owner(ctrl_cls)
+            .with_params(vec![
+                PropertyDecl::new(p_name, PropKind::Interface { class: obj_cls }).with_flags(PropertyDecl::PARAM),
+            ])
+            .with_result(PropertyDecl::new(ret_name, PropKind::Bool)),
+        )
+        .unwrap();
+
+    let wp_d = vm.defs.find(&mut vm.space, &ObjectPath::parse("WillowGame.SkippedWP").unwrap()).unwrap().unwrap();
+    let wp_i = vm.defs.find(&mut vm.space, &ObjectPath::parse("WillowGame.InheritedSkippedWP").unwrap()).unwrap().unwrap();
+    let wp_rt = vm.instantiate(wp_cls, "RuntimeWP").unwrap();
+    vm.space.heap.get_mut(wp_rt).unwrap().archetype = Some(wp_d);
+    let clean_ctrl = vm.instantiate(ctrl_cls, "CleanCtrl").unwrap();
+    for p in [wp_d, wp_i, wp_rt] {
+        let before = marks(&vm);
+        match vm.call(f_en, Some(p), vec![]).unwrap_err() {
+            VmError::NotYet(ny) => {
+                assert_eq!(ny.missing, Missing::NotRead);
+                assert!(ny.what.contains("bPickupable"), "{ny:?}");
+            }
+            other => panic!("expected NotRead on skipped bPickupable, got {other:?}"),
+        }
+        match vm.call(f_aff, Some(clean_ctrl), vec![Value::Interface(Some(p))]).unwrap_err() {
+            VmError::NotYet(ny) => {
+                assert_eq!(ny.missing, Missing::NotRead);
+                assert!(ny.what.contains("bCostsToPickUp"), "{ny:?}");
+            }
+            other => panic!("expected NotRead on skipped bCostsToPickUp, got {other:?}"),
+        }
+        assert_eq!(marks(&vm), before);
+    }
+
+    let c_d = vm.defs.find(&mut vm.space, &ObjectPath::parse("WillowGame.SkippedCtrl").unwrap()).unwrap().unwrap();
+    let c_i = vm.defs.find(&mut vm.space, &ObjectPath::parse("WillowGame.InheritedSkippedCtrl").unwrap()).unwrap().unwrap();
+    for c in [c_d, c_i] {
+        let before = marks(&vm);
+        match vm.call(f_pawn, Some(c), vec![]).unwrap_err() {
+            VmError::NotYet(ny) => {
+                assert_eq!(ny.missing, Missing::NotRead);
+                assert!(ny.what.contains("Pawn"), "{ny:?}");
+            }
+            other => panic!("expected NotRead on skipped Pawn, got {other:?}"),
+        }
+        assert_eq!(marks(&vm), before);
+    }
+
+    let g_d = vm.defs.find(&mut vm.space, &ObjectPath::parse("WillowGame.SkippedGlobals").unwrap()).unwrap().unwrap();
+    let g_i = vm.defs.find(&mut vm.space, &ObjectPath::parse("WillowGame.InheritedSkippedGlobals").unwrap()).unwrap().unwrap();
+    for g in [g_d, g_i] {
+        let before = marks(&vm);
+        match crate::pickup_targeting::load_globals_definition(&mut vm, g).unwrap_err() {
+            VmError::NotYet(ny) => {
+                assert_eq!(ny.missing, Missing::NotRead);
+                assert!(ny.what.contains("DefaultGlobalsDefinitionName"), "{ny:?}");
+            }
+            other => panic!("expected NotRead on skipped DefaultGlobalsDefinitionName, got {other:?}"),
+        }
+        assert_eq!(marks(&vm), before);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

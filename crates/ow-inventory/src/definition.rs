@@ -291,6 +291,7 @@ pub fn monetary_value_of(vm: &mut Vm, me: ObjRef) -> Result<Value, VmError> {
         vm.log.extend(log);
         r?;
     }
+    crate::pickup::check_not_skipped(vm, definition, "MonetaryValue", NATIVE, RECORD)?;
     let raw = crate::equip::required(vm, definition, "MonetaryValue", NATIVE)?;
     let init = ow_attr::eval::init_data(&vm.space, &raw)?;
     // The context is the inventory itself (NATIVE_INVENTORY_VALUE.md section 3, which answers NATIVE_LOOT_SPAWN.md's
@@ -410,6 +411,7 @@ pub fn inventory_definition_of(vm: &Vm, me: ObjRef) -> Result<Option<ObjRef>, Vm
     };
     // Step 5: a missing layout is a named NotYet before anything is answered; a declared but malformed one is a
     // data error (a scalar struct for DefinitionData, a scalar object reference for the field).
+    crate::pickup::check_not_skipped(vm, me, "DefinitionData", NATIVE, DEFINITION_RECORD)?;
     let prop = vm
         .space
         .prop(class, "DefinitionData")
