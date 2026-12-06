@@ -51,8 +51,9 @@
 //!    set, `CurrentStance` := the stance, its provider's `OnEnterStance`; `bCanCrouch` := the pawn archetype's (the
 //!    heap's archetype, else the class default) for one of the five, false for an override; the rotation branch (a
 //!    `Controller`, the aim test passing before and failing now): copies `Pawn.Rotation` into `Pawn.DesiredRotation`
-//!    and sets `Controller.Rotation = Pawn.Rotation` (+ `Controller.bNetDirty = true` when declared and changed) for
-//!    non-colliding unattached controllers, refusing colliding or attached controllers with [`ROTATION`] (`NotPorted`);
+//!    and applies `Controller.SetRotation(Pawn.Rotation)` via the shared landed `Actor.SetRotation` preflight/commit
+//!    logic (`crate::bleed_natives::plan_set_rotation` / `apply_set_rotation`: deletion/static/immovable rejection,
+//!    equal-rotation early success, headless no-geometry teleport, and `Actor.SetRotation`'s write-free refusals);
 //!    the aim-offset refresh (the stance's `AimOffsetName`, else the source's `AimOffsetNodeName`; when `AimOffset` is
 //!    None or its `NodeName` differs, `Mesh`'s node of that name, kept as a `WillowGame.WillowAnimNodeAimOffset`, else
 //!    None); the left-hand IK step (`LeftHandIK` set: wanted is the current stance None or with `bAllowLeftHandIK`, and
@@ -371,34 +372,10 @@ fn read_ai_range(vm: &Vm, o: ObjRef, field: &str) -> Result<(f32, f32), VmError>
     Ok((out[0], out[1]))
 }
 
-/// Optional scalar bool property on `o`: returns `Ok(None)` when `o`'s class does not declare `field`, else validates
-/// scalar `Bool` and returns `Ok(Some(b))`.
-fn optional_bool(vm: &Vm, o: ObjRef, field: &str) -> Result<Option<bool>, VmError> {
-    let class = vm.space.heap.get(o)?.class;
-    if vm.space.prop(class, field).is_none() {
-        return Ok(None);
-    }
-    boolean(vm, o, field).map(Some)
-}
-
-/// Optional scalar array non-emptiness check on `o`: returns `Ok(false)` when `o`'s class does not declare `field`.
-fn optional_array_non_empty(vm: &Vm, o: ObjRef, field: &str) -> Result<bool, VmError> {
-    let class = vm.space.heap.get(o)?.class;
-    if vm.space.prop(class, field).is_none() {
-        return Ok(false);
-    }
-    match read(vm, o, field)? {
-        (v, PropKind::Array(_)) => Ok(v.elements().is_some_and(|e| !e.is_empty())),
-        _ => Err(bad(format!("{field} is not declared as an array"))),
-    }
-}
-
-/// Planned ST2 rotation writes (`Pawn.DesiredRotation = Pawn.Rotation` and `Controller.SetRotation(Pawn.Rotation)`).
+/// Planned ST2 rotation writes (`Pawn.DesiredRotation = Pawn.Rotation`, then `Controller.SetRotation(Pawn.Rotation)`).
 struct RotationWrite {
     desired_rot: Value,
-    controller: ObjRef,
-    controller_rot: Value,
-    controller_dirty: bool,
+    controller_plan: crate::bleed_natives::SetRotationPlan,
 }
 
 /// The plan of a set-stance that changes something.
@@ -412,8 +389,6 @@ struct Plan {
     rotation: Option<RotationWrite>,
     aim_offset: Option<Option<ObjRef>>,
     controls: Vec<ControlWrite>,
-    /// Hook 2 (`WillowAIPawn::SetStance`): `MyWillowMind` whose `FacingPolicy` resets to `1`.
-    ai_facing_mind: Option<ObjRef>,
 }
 
 /// Resolves `BodyClass` via `bUseParentStances` / `AnimationParentBody` (strictly load-free, cycle- and depth-guarded).
@@ -555,8 +530,9 @@ fn plan_set(vm: &Vm, pawn: ObjRef, source: ObjRef, stance: Option<ObjRef>) -> Re
         boolean(vm, archetype, "bCanCrouch")?
     };
     // 9. The rotation branch (ST2, NATIVE_STANCE_AND_DEATH_TOSS_GAPS.md §2.2):
-    //    `Pawn.DesiredRotation = Pawn.Rotation` and `Controller.SetRotation(Pawn.Rotation)` for non-colliding,
-    //    unattached controllers; colliding or attached controller sweep stops write-free with `NotPorted`.
+    //    `Pawn.DesiredRotation = Pawn.Rotation` and `Controller.SetRotation(Pawn.Rotation)` sharing the landed
+    //    `Actor.SetRotation` preflight and commit logic (`crate::bleed_natives::plan_set_rotation` /
+    //    `apply_set_rotation`).
     let after = aim_test(vm, pawn, Some(stance), aim_offset)?;
     let rotation = if let Some(ctrl) = object(vm, pawn, "Controller")?
         && before
@@ -565,18 +541,11 @@ fn plan_set(vm: &Vm, pawn: ObjRef, source: ObjRef, stance: Option<ObjRef>) -> Re
         resident(vm, ctrl)?;
         let (pawn_rot, _) = read_rotator(vm, pawn, "Rotation")?;
         let (_, desired_rot) = build_rotator_for(vm, pawn, "DesiredRotation", pawn_rot)?;
-        let (prev_ctrl_rot, controller_rot) = build_rotator_for(vm, ctrl, "Rotation", pawn_rot)?;
-        if optional_bool(vm, ctrl, "bCollideActors")?.unwrap_or(false)
-            || optional_array_non_empty(vm, ctrl, "Attached")?
-        {
-            return Err(NotYet::not_ported(ROTATION, RECORD_GAPS).into());
-        }
-        let has_net_dirty = optional_bool(vm, ctrl, "bNetDirty")?.is_some();
+        let (_, controller_rot) = build_rotator_for(vm, ctrl, "Rotation", pawn_rot)?;
+        let controller_plan = crate::bleed_natives::plan_set_rotation(vm, ctrl, controller_rot)?;
         Some(RotationWrite {
             desired_rot,
-            controller: ctrl,
-            controller_rot,
-            controller_dirty: has_net_dirty && prev_ctrl_rot != pawn_rot,
+            controller_plan,
         })
     } else {
         None
@@ -629,7 +598,6 @@ fn plan_set(vm: &Vm, pawn: ObjRef, source: ObjRef, stance: Option<ObjRef>) -> Re
         rotation,
         aim_offset: aim,
         controls,
-        ai_facing_mind: None,
     }))
 }
 
@@ -666,7 +634,7 @@ fn write(vm: &mut Vm, o: ObjRef, name: &str, v: Value) -> Result<(), VmError> {
 fn fire(vm: &mut Vm, route: &Option<Route>, event: &str) -> Result<(), VmError> {
     let Some(Route { pid, path }) = route else { return Ok(()) };
     #[cfg(test)]
-    tests::FIRED.with(|f| f.borrow_mut().push((event.to_string(), path.clone())));
+    tests::on_fire(vm, event, path)?;
     let fired = ow_behavior::kernel::natives::with_provider(vm, *pid, path, |vm, p| {
         p.fire_event(vm, event, &DetMap::new(), -1, &[])
     })?;
@@ -724,10 +692,7 @@ fn apply(vm: &mut Vm, pawn: ObjRef, plan: Plan) -> Result<(), VmError> {
         write(vm, pawn, "bCanCrouch", Value::Bool(plan.can_crouch))?;
         if let Some(rot) = plan.rotation {
             write(vm, pawn, "DesiredRotation", rot.desired_rot)?;
-            write(vm, rot.controller, "Rotation", rot.controller_rot)?;
-            if rot.controller_dirty {
-                write(vm, rot.controller, "bNetDirty", Value::Bool(true))?;
-            }
+            crate::bleed_natives::apply_set_rotation(vm, rot.controller_plan)?;
         }
         if let Some(aim) = plan.aim_offset {
             write(vm, pawn, "AimOffset", Value::Object(aim))?;
@@ -739,9 +704,6 @@ fn apply(vm: &mut Vm, pawn: ObjRef, plan: Plan) -> Result<(), VmError> {
                 write(vm, w.control, "ControlStrength", Value::Float(s))?;
             }
         }
-        if let Some(mind) = plan.ai_facing_mind {
-            write(vm, mind, "FacingPolicy", Value::Byte(1))?;
-        }
         Ok(())
     })();
     match result {
@@ -751,55 +713,58 @@ fn apply(vm: &mut Vm, pawn: ObjRef, plan: Plan) -> Result<(), VmError> {
     }
 }
 
-/// Write-free preflight of the four ordered post-base AI hooks in `WillowAIPawn::SetStance`
-/// (`NATIVE_STANCE_AND_DEATH_TOSS_GAPS.md` §2.3; `UNVERIFIED` in the running game).
-/// Returns the optional `MyWillowMind` whose `FacingPolicy` Hook 2 resets to `1`.
-fn plan_ai_hooks(vm: &Vm, pawn: ObjRef, body_class: ObjRef, new_stance: ObjRef) -> Result<Option<ObjRef>, VmError> {
-    // Hook 1: Movement-dodge timer arming (`CanMovementDodge` + `MovementDodgeTime`).
-    if boolean(vm, new_stance, "bAllowMovementDodges")? {
-        let mut dodge_body = body_class;
-        let mut seen = BTreeSet::new();
-        seen.insert(dodge_body);
-        let mut resolved = false;
-        for _ in 0..MAX_BODY_PARENT_DEPTH {
-            resident(vm, dodge_body)?;
-            if !boolean(vm, dodge_body, "bDodgeUseParent")? {
-                resolved = true;
-                break;
-            }
-            let Some(parent) = object(vm, dodge_body, "AnimationParentBody")? else {
-                resolved = true;
-                break;
-            };
-            resident(vm, parent)?;
-            if !seen.insert(parent) {
-                return Err(bad_ai("BodyClass AnimationParentBody cycle in dodge parent walk"));
-            }
-            dodge_body = parent;
-        }
-        if !resolved {
-            return Err(bad_ai("BodyClass AnimationParentBody chain exceeds depth limit in dodge parent walk"));
-        }
-        let (min, max) = read_ai_range(vm, dodge_body, "MovementDodgeTime")?;
-        if min.is_finite() && max.is_finite() && min > 0.0 && max > 0.0 && min <= max {
-            return Err(NotYet::not_ported(
-                format!("{AI_STANCE_POST_BASE_HOOKS}: DoMovementDodge timer scheduling is not ported"),
-                RECORD_GAPS,
-            )
-            .into());
-        }
+/// Hook 1: Movement-dodge timer arming (`bAllowMovementDodges` + parent-walked `MovementDodgeTime`).
+fn check_ai_hook_1_dodge(vm: &Vm, body_class: ObjRef, stance: ObjRef) -> Result<(), VmError> {
+    if !boolean(vm, stance, "bAllowMovementDodges")? {
+        return Ok(());
     }
+    let mut dodge_body = body_class;
+    let mut seen = BTreeSet::new();
+    seen.insert(dodge_body);
+    let mut resolved = false;
+    for _ in 0..MAX_BODY_PARENT_DEPTH {
+        resident(vm, dodge_body)?;
+        if !boolean(vm, dodge_body, "bDodgeUseParent")? {
+            resolved = true;
+            break;
+        }
+        let Some(parent) = object(vm, dodge_body, "AnimationParentBody")? else {
+            resolved = true;
+            break;
+        };
+        resident(vm, parent)?;
+        if !seen.insert(parent) {
+            return Err(bad_ai("BodyClass AnimationParentBody cycle in dodge parent walk"));
+        }
+        dodge_body = parent;
+    }
+    if !resolved {
+        return Err(bad_ai("BodyClass AnimationParentBody chain exceeds depth limit in dodge parent walk"));
+    }
+    let (min, max) = read_ai_range(vm, dodge_body, "MovementDodgeTime")?;
+    if min.is_finite() && max.is_finite() && min > 0.0 && max > 0.0 && min <= max {
+        return Err(NotYet::not_ported(
+            format!("{AI_STANCE_POST_BASE_HOOKS}: DoMovementDodge timer scheduling is not ported"),
+            RECORD_GAPS,
+        )
+        .into());
+    }
+    Ok(())
+}
 
-    // Hook 2: Mind facing policy reset (`MyWillowMind.SetFacingPolicy(1, None, (0, 0, 0))`).
-    let facing_mind = if let Some(mind) = object(vm, pawn, "MyWillowMind")? {
+/// Hook 2: Mind facing policy reset (`MyWillowMind.SetFacingPolicy(1, None, (0, 0, 0))`).
+fn check_ai_hook_2_mind(vm: &Vm, pawn: ObjRef) -> Result<Option<ObjRef>, VmError> {
+    if let Some(mind) = object(vm, pawn, "MyWillowMind")? {
         resident(vm, mind)?;
         let _ = byte(vm, mind, "FacingPolicy")?;
-        Some(mind)
+        Ok(Some(mind))
     } else {
-        None
-    };
+        Ok(None)
+    }
+}
 
-    // Hook 3: Interrupt active `SpecialMove_Turn` (`SMComponent.IsPlayingClass(SpecialMove_Turn)` -> `StopAny`).
+/// Hook 3: Interrupt active `SpecialMove_Turn` (`SMComponent.IsPlayingClass(SpecialMove_Turn)` -> `StopAny`).
+fn check_ai_hook_3_turn(vm: &Vm, pawn: ObjRef) -> Result<(), VmError> {
     if let Some(sm) = object(vm, pawn, "SMComponent")? {
         resident(vm, sm)?;
         let (data, kind) = read(vm, sm, "CurrentSMData")?;
@@ -841,8 +806,11 @@ fn plan_ai_hooks(vm: &Vm, pawn: ObjRef, body_class: ObjRef, new_stance: ObjRef) 
             .into());
         }
     }
+    Ok(())
+}
 
-    // Hook 4: Navigation handle anchor/obstacle refresh (`GetNavigationHandle`).
+/// Hook 4: Navigation handle anchor/obstacle refresh (`GetNavigationHandle`).
+fn check_ai_hook_4_nav(vm: &Vm, pawn: ObjRef) -> Result<(), VmError> {
     let pawn_class = vm.space.heap.get(pawn)?.class;
     let world_info = if vm.space.prop(pawn_class, "WorldInfo").is_some() {
         object(vm, pawn, "WorldInfo")?
@@ -877,8 +845,32 @@ fn plan_ai_hooks(vm: &Vm, pawn: ObjRef, body_class: ObjRef, new_stance: ObjRef) 
             .into());
         }
     }
+    Ok(())
+}
 
-    Ok(facing_mind)
+/// Write-free preflight of the four ordered post-base AI hooks in `WillowAIPawn::SetStance`
+/// (`NATIVE_STANCE_AND_DEATH_TOSS_GAPS.md` §2.3; `UNVERIFIED` in the running game).
+fn preflight_ai_hooks(vm: &Vm, pawn: ObjRef, body_class: ObjRef, new_stance: ObjRef) -> Result<(), VmError> {
+    check_ai_hook_1_dodge(vm, body_class, new_stance)?;
+    let _ = check_ai_hook_2_mind(vm, pawn)?;
+    check_ai_hook_3_turn(vm, pawn)?;
+    check_ai_hook_4_nav(vm, pawn)?;
+    Ok(())
+}
+
+/// Executes the four ordered post-base AI hooks against live state after `apply()` (including any mutations made by
+/// `OnExitStance` / `OnEnterStance` callbacks).
+fn run_ai_hooks(vm: &mut Vm, pawn: ObjRef) -> Result<(), VmError> {
+    if let (Some(live_stance), Some(live_body)) = (object(vm, pawn, "CurrentStance")?, object(vm, pawn, "BodyClass")?) {
+        resident(vm, live_stance)?;
+        check_ai_hook_1_dodge(vm, live_body, live_stance)?;
+    }
+    if let Some(mind) = check_ai_hook_2_mind(vm, pawn)? {
+        write(vm, mind, "FacingPolicy", Value::Byte(1))?;
+    }
+    check_ai_hook_3_turn(vm, pawn)?;
+    check_ai_hook_4_nav(vm, pawn)?;
+    Ok(())
 }
 
 /// `WillowAIPawn.SetDefaultStance()` (`NATIVE_STAGE15_ARM_AND_TECH_DEATH.md` §5, decision `2026-12-04-19`;
@@ -959,14 +951,20 @@ pub fn ai_set_default_stance(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
         return Ok(Value::None);
     }
 
-    // 4. Full base `WillowPawn::SetStance` preflight + post-base AI Hooks 1–4 preflight (all write-free), then commit.
-    let Some(mut base_plan) = plan_set(c.vm, pawn, source, Some(stance_obj))? else {
+    // 4. Full base `WillowPawn::SetStance` preflight + post-base AI Hooks 1–4 preflight (all write-free), then commit
+    //    base writes/events and run live post-base AI Hooks 1–4 in order (marking any post-event NotYet with
+    //    `after_partial_writes`).
+    let Some(base_plan) = plan_set(c.vm, pawn, source, Some(stance_obj))? else {
         return Ok(Value::None);
     };
-    let facing_mind = plan_ai_hooks(c.vm, pawn, body_class, stance_obj)?;
-    base_plan.ai_facing_mind = facing_mind;
+    preflight_ai_hooks(c.vm, pawn, body_class, stance_obj)?;
+    let before = marks(c.vm);
     apply(c.vm, pawn, base_plan)?;
-    Ok(Value::None)
+    match run_ai_hooks(c.vm, pawn) {
+        Ok(()) => Ok(Value::None),
+        Err(VmError::NotYet(n)) if marks(c.vm) != before => Err(n.after_partial_writes().into()),
+        Err(e) => Err(e),
+    }
 }
 
 /// `WillowPawn.SetDefaultStance()`, dispatched on the receiver's class metadata (read-only superclass walk;

@@ -25,6 +25,25 @@ static NEXT: AtomicU32 = AtomicU32::new(0);
 thread_local! {
     /// Each stance event the native dispatched to the kernel, (event, provider path), in order (review of #781).
     pub(super) static FIRED: std::cell::RefCell<Vec<(String, String)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Optional test hook executed when `fire()` dispatches a stance event, modelling `OnExitStance`/`OnEnterStance`
+    /// side effects on VM objects.
+    static ON_FIRE: std::cell::RefCell<Option<Box<dyn FnMut(&mut Vm, &str, &str) -> Result<(), VmError>>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub(super) fn on_fire(vm: &mut Vm, event: &str, path: &str) -> Result<(), VmError> {
+    FIRED.with(|f| f.borrow_mut().push((event.to_string(), path.to_string())));
+    let mut cb = ON_FIRE.with(|slot| slot.borrow_mut().take());
+    let res = match cb.as_mut() {
+        Some(f) => f(vm, event, path),
+        None => Ok(()),
+    };
+    ON_FIRE.with(|slot| *slot.borrow_mut() = cb);
+    res
+}
+
+fn set_on_fire(cb: Option<Box<dyn FnMut(&mut Vm, &str, &str) -> Result<(), VmError>>>) {
+    ON_FIRE.with(|slot| *slot.borrow_mut() = cb);
 }
 
 fn fired() -> Vec<(String, String)> {
@@ -137,8 +156,14 @@ fn env_with(handle_declared: bool) -> Env {
         ("NextControl", o.clone()),
     ]);
     let controller = class(&mut vm, "Engine.Controller", Some(bare), &[
-        ("Rotation", PropKind::Struct(rot_ty)),
+        ("bDeleteMe", PropKind::Bool),
+        ("bStatic", PropKind::Bool),
+        ("bMovable", PropKind::Bool),
+        ("bAlwaysEncroachCheck", PropKind::Bool),
         ("bCollideActors", PropKind::Bool),
+        ("bCollideAsEncroacher", PropKind::Bool),
+        ("Physics", PropKind::Byte { enum_: Some(physics) }),
+        ("Rotation", PropKind::Struct(rot_ty)),
         ("Attached", PropKind::Array(Box::new(o.clone()))),
         ("bNetDirty", PropKind::Bool),
         ("NavigationHandle", o.clone()),
@@ -229,6 +254,7 @@ fn env_with(handle_declared: bool) -> Env {
     ow_behavior::kernel::natives::Pack.register(&mut vm).unwrap();
     register(&mut vm).unwrap();
     FIRED.with(|f| f.borrow_mut().clear());
+    set_on_fire(None);
     Env {
         vm,
         _dir: dir,
@@ -558,14 +584,23 @@ fn an_override_stance_is_held_and_clears_crouch() {
     assert_eq!(e.get(p, "bCanCrouch"), Value::Bool(false), "an override");
 }
 
-// 5 (ST2): non-colliding unattached controller copies Pawn.Rotation into Pawn.DesiredRotation and Controller.Rotation
-// (setting Controller.bNetDirty when changed); colliding, attached, or unloaded controller refuses NotPorted with 0 writes.
+// 5 (ST2): shares landed `Actor.SetRotation` preflight/commit logic:
+// - non-colliding, unattached, movable controller copies Pawn.Rotation into Pawn.DesiredRotation and Controller.Rotation;
+// - equal-rotation controller succeeds with zero controller writes even with Attached/bCollideActors;
+// - deleted/static/immovable controller after Actors::begun_play() writes Pawn.DesiredRotation and leaves
+//   Controller.Rotation unchanged;
+// - colliding unattached controller with HeadlessNoGeometryTeleport active and no geometry logs
+//   SET_ROTATION_HEADLESS_LINE and updates both rotations;
+// - colliding controller without headless no-geometry service, or attached controller with differing rotation,
+//   refuses write-free via Actor.SetRotation; unloaded controller refuses write-free with NOT_LOADED.
 #[test]
 fn the_aim_test_turning_false_with_a_controller_updates_rotation_or_refuses_not_ported() {
+    // 5a. Non-colliding, unattached, movable controller -> updates Pawn.DesiredRotation then Controller.Rotation.
     let mut e = env();
     let (b, five) = e.body("Body");
     let p = e.pawn(b);
     let controller = e.make(e.controller, "Controller");
+    e.set(controller, "bMovable", Value::Bool(true));
     let pawn_rot = e.rot(1024, 16384, -512);
     e.set(p, "Rotation", pawn_rot.clone());
     e.set(p, "DesiredRotation", e.rot(0, 0, 0));
@@ -577,13 +612,93 @@ fn the_aim_test_turning_false_with_a_controller_updates_rotation_or_refuses_not_
     assert_eq!(e.get(p, "CurrentStance"), Value::Object(Some(five[0])));
     assert_eq!(e.get(p, "DesiredRotation"), pawn_rot);
     assert_eq!(e.get(controller, "Rotation"), pawn_rot);
-    assert_eq!(e.get(controller, "bNetDirty"), Value::Bool(true));
+    assert!(!e.vm.log.iter().any(|l| l == crate::bleed_natives::SET_ROTATION_HEADLESS_LINE));
 
-    // Colliding controller -> NotPorted, zero writes.
+    // 5b. Equal-rotation controller with Attached actors + bCollideActors -> early success, zero controller writes,
+    //     stance commits and Pawn.DesiredRotation updates.
+    let mut e = env();
+    let (b, five) = e.body("Body");
+    let p = e.pawn(b);
+    let controller = e.make(e.controller, "EqualRotAttachedCtrl");
+    let child = e.make(e.bare, "Child");
+    let pawn_rot = e.rot(256, 8192, 0);
+    e.set(p, "Rotation", pawn_rot.clone());
+    e.set(p, "DesiredRotation", e.rot(0, 0, 0));
+    e.set(controller, "bMovable", Value::Bool(true));
+    e.set(controller, "bCollideActors", Value::Bool(true));
+    e.set(controller, "Attached", Value::array(vec![Value::Object(Some(child))]));
+    e.set(controller, "Rotation", pawn_rot.clone());
+    e.set(p, "Controller", Value::Object(Some(controller)));
+    e.set(p, "CurrentStance", Value::Object(Some(five[1])));
+    e.set(five[0], "bCanUseAimOffsets", Value::Bool(false));
+    e.run(p).unwrap();
+    assert_eq!(e.get(p, "CurrentStance"), Value::Object(Some(five[0])));
+    assert_eq!(e.get(p, "DesiredRotation"), pawn_rot);
+    assert_eq!(e.get(controller, "Rotation"), pawn_rot);
+
+    // 5c. Deleted, static, or immovable controller after play begins -> Pawn.DesiredRotation still updates,
+    //     Controller.Rotation remains unchanged without aborting the stance change.
+    for (label, del, stat, mov) in [
+        ("deleted", true, false, true),
+        ("static", false, true, true),
+        ("immovable", false, false, false),
+    ] {
+        let mut e = env();
+        let actors = e.vm.add_service(ow_world::actors::Actors::new(e.bare)).unwrap();
+        actors.borrow_mut().begin_play();
+        let (b, five) = e.body("Body");
+        let p = e.pawn(b);
+        let controller = e.make(e.controller, label);
+        let pawn_rot = e.rot(512, 4096, 128);
+        let orig_ctrl_rot = e.rot(1, 2, 3);
+        e.set(p, "Rotation", pawn_rot.clone());
+        e.set(p, "DesiredRotation", e.rot(0, 0, 0));
+        e.set(controller, "bDeleteMe", Value::Bool(del));
+        e.set(controller, "bStatic", Value::Bool(stat));
+        e.set(controller, "bMovable", Value::Bool(mov));
+        e.set(controller, "Rotation", orig_ctrl_rot.clone());
+        e.set(p, "Controller", Value::Object(Some(controller)));
+        e.set(p, "CurrentStance", Value::Object(Some(five[1])));
+        e.set(five[0], "bCanUseAimOffsets", Value::Bool(false));
+        e.run(p).unwrap();
+        assert_eq!(e.get(p, "CurrentStance"), Value::Object(Some(five[0])), "{label}");
+        assert_eq!(e.get(p, "DesiredRotation"), pawn_rot, "{label}: DesiredRotation updated");
+        assert_eq!(e.get(controller, "Rotation"), orig_ctrl_rot, "{label}: Controller.Rotation unchanged");
+    }
+
+    // 5d. Colliding, unattached, non-encroaching controller with HeadlessNoGeometryTeleport active (no collision
+    //     geometry) -> succeeds, logs SET_ROTATION_HEADLESS_LINE, updates Pawn.DesiredRotation and Controller.Rotation.
+    let mut e = env();
+    e.vm.add_service(crate::bleed_natives::HeadlessNoGeometryTeleport).unwrap();
+    let (b, five) = e.body("Body");
+    let p = e.pawn(b);
+    let controller = e.make(e.controller, "HeadlessCollidingCtrl");
+    let pawn_rot = e.rot(300, 9000, -100);
+    e.set(p, "Rotation", pawn_rot.clone());
+    e.set(p, "DesiredRotation", e.rot(0, 0, 0));
+    e.set(controller, "bMovable", Value::Bool(true));
+    e.set(controller, "bCollideActors", Value::Bool(true));
+    e.set(controller, "Rotation", e.rot(0, 0, 0));
+    e.set(p, "Controller", Value::Object(Some(controller)));
+    e.set(p, "CurrentStance", Value::Object(Some(five[1])));
+    e.set(five[0], "bCanUseAimOffsets", Value::Bool(false));
+    e.run(p).unwrap();
+    assert_eq!(e.get(p, "CurrentStance"), Value::Object(Some(five[0])));
+    assert_eq!(e.get(p, "DesiredRotation"), pawn_rot);
+    assert_eq!(e.get(controller, "Rotation"), pawn_rot);
+    assert!(
+        e.vm.log.iter().any(|l| l == crate::bleed_natives::SET_ROTATION_HEADLESS_LINE),
+        "expected headless rotation log line: {:?}",
+        e.vm.log
+    );
+
+    // 5e. Colliding controller without HeadlessNoGeometryTeleport (differing rotation) -> write-free refusal, 0 writes.
     let mut e = env();
     let (b, five) = e.body("Body");
     let p = e.pawn(b);
     let controller = e.make(e.controller, "CollidingCtrl");
+    e.set(p, "Rotation", e.rot(100, 200, 300));
+    e.set(controller, "bMovable", Value::Bool(true));
     e.set(controller, "bCollideActors", Value::Bool(true));
     e.set(p, "Controller", Value::Object(Some(controller)));
     e.set(p, "CurrentStance", Value::Object(Some(five[1])));
@@ -591,31 +706,38 @@ fn the_aim_test_turning_false_with_a_controller_updates_rotation_or_refuses_not_
     let before = e.writes();
     match e.run(p) {
         Err(VmError::NotYet(n)) => {
-            assert_eq!((n.missing, &*n.what), (Missing::NotPorted, ROTATION));
+            assert_eq!(n.missing, Missing::NotRead);
+            assert!(n.what.contains("Actor.SetRotation"), "{n}");
             assert!(!ow_core::notyet::is_partial_writes(&n.to_string()), "{n}");
         }
         other => panic!("{other:?}"),
     }
     assert_eq!(e.writes(), before, "nothing written");
 
-    // Controller with Attached actors -> NotPorted, zero writes.
+    // 5f. Controller with Attached actors (differing rotation) -> write-free refusal, 0 writes.
     let mut e = env();
     let (b, five) = e.body("Body");
     let p = e.pawn(b);
     let controller = e.make(e.controller, "AttachedCtrl");
     let child = e.make(e.bare, "Child");
+    e.set(p, "Rotation", e.rot(100, 200, 300));
+    e.set(controller, "bMovable", Value::Bool(true));
     e.set(controller, "Attached", Value::array(vec![Value::Object(Some(child))]));
     e.set(p, "Controller", Value::Object(Some(controller)));
     e.set(p, "CurrentStance", Value::Object(Some(five[1])));
     e.set(five[0], "bCanUseAimOffsets", Value::Bool(false));
     let before = e.writes();
     match e.run(p) {
-        Err(VmError::NotYet(n)) => assert_eq!((n.missing, &*n.what), (Missing::NotPorted, ROTATION)),
+        Err(VmError::NotYet(n)) => {
+            assert_eq!(n.missing, Missing::NotRead);
+            assert!(n.what.contains("Actor.SetRotation"), "{n}");
+            assert!(!ow_core::notyet::is_partial_writes(&n.to_string()), "{n}");
+        }
         other => panic!("{other:?}"),
     }
     assert_eq!(e.writes(), before, "nothing written");
 
-    // Unloaded controller -> NotPorted (NOT_LOADED), zero writes.
+    // 5g. Unloaded controller -> NotPorted (NOT_LOADED), zero writes.
     let mut e = env();
     let (b, five) = e.body("Body");
     let p = e.pawn(b);
@@ -1193,4 +1315,123 @@ fn pre_sol_skipped_tags_nonfinite_dodge_time_and_undefined_class_stub() {
     }
     assert_eq!(vm.space.heap.committed_writes(), before);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Sol r1 High #2 (`crates/ow-combat/src/stance.rs`): post-base AI hooks re-read live inputs and run in order AFTER
+/// `OnExitStance`/`OnEnterStance` fire, marking any resulting `NotYet` with `.after_partial_writes()`.
+#[test]
+fn sol_r1_post_event_ai_hooks_re_read_live_state_and_mark_partial_writes() {
+    let setup_ai_with_enter = || {
+        let mut e = env();
+        let (b, five) = e.body("Body");
+        let ai = e.ai_pawn(e.ai, "Bandit", Some(b));
+        let mesh = e.make(e.mesh, "Mesh");
+        e.set(ai, "Mesh", Value::Object(Some(mesh)));
+        let provider = e.make(e.bare, "EnterProvider");
+        e.set(five[0], "BehaviorProviderDefinition", Value::Object(Some(provider)));
+        let reg = e.vm.find_function(ow_behavior::kernel::natives::REGISTER_CONSUMER).unwrap();
+        let handle = e.vm.call(reg, None, vec![Value::Object(Some(ai))]).unwrap().ret;
+        e.set(ai, "ConsumerHandle", handle);
+        (e, b, five, ai)
+    };
+
+    // 1. OnEnterStance swaps MyWillowMind from mind_old to mind_new: mind_new resets to 1, mind_old stays 2.
+    {
+        let (mut e, _b, five, ai) = setup_ai_with_enter();
+        let mind_old = e.make(e.mind, "MindOld");
+        let mind_new = e.make(e.mind, "MindNew");
+        e.set(mind_old, "FacingPolicy", Value::Byte(2));
+        e.set(mind_new, "FacingPolicy", Value::Byte(3));
+        e.set(ai, "MyWillowMind", Value::Object(Some(mind_old)));
+        set_on_fire(Some(Box::new(move |vm, event, _| {
+            if event == ENTER {
+                write(vm, ai, "MyWillowMind", Value::Object(Some(mind_new)))?;
+            }
+            Ok(())
+        })));
+        e.vm.call(e.ai_default, Some(ai), vec![]).unwrap();
+        set_on_fire(None);
+        assert_eq!(e.get(ai, "CurrentStance"), Value::Object(Some(five[0])));
+        assert_eq!(e.get(mind_old, "FacingPolicy"), Value::Byte(2), "old mind must NOT be reset");
+        assert_eq!(e.get(mind_new, "FacingPolicy"), Value::Byte(1), "swapped live mind must reset to 1");
+    }
+
+    // 2. OnEnterStance starts a SpecialMove_Turn on SMComponent: Hook 3 refuses with after_partial_writes().
+    {
+        let (mut e, _b, _five, ai) = setup_ai_with_enter();
+        let mind = e.make(e.mind, "Mind");
+        e.set(mind, "FacingPolicy", Value::Byte(2));
+        e.set(ai, "MyWillowMind", Value::Object(Some(mind)));
+        let sm = e.make(e.sm_comp, "SM");
+        let turn_sm = e.make(e.sm_turn, "TurnMove");
+        e.set(ai, "SMComponent", Value::Object(Some(sm)));
+        let turn_data = e.sm_data(Some(turn_sm));
+        set_on_fire(Some(Box::new(move |vm, event, _| {
+            if event == ENTER {
+                write(vm, sm, "CurrentSMData", turn_data.clone())?;
+            }
+            Ok(())
+        })));
+        match e.vm.call(e.ai_default, Some(ai), vec![]) {
+            Err(VmError::NotYet(n)) => {
+                assert_eq!(n.missing, Missing::NotPorted);
+                assert!(n.what.contains("SpecialMove_Turn"), "{n}");
+                assert!(ow_core::notyet::is_partial_writes(&n.to_string()), "must mark after_partial_writes: {n}");
+            }
+            other => panic!("expected post-event Hook 3 NotPorted(after_partial_writes), got {other:?}"),
+        }
+        set_on_fire(None);
+        assert_eq!(e.get(mind, "FacingPolicy"), Value::Byte(1), "Hook 2 runs before Hook 3");
+    }
+
+    // 3. OnEnterStance installs Controller.NavigationHandle: Hook 4 refuses with after_partial_writes().
+    {
+        let (mut e, _b, _five, ai) = setup_ai_with_enter();
+        let ctrl = e.make(e.controller, "AICtrl");
+        let nav = e.make(e.bare, "NavHandle");
+        e.set(ai, "Controller", Value::Object(Some(ctrl)));
+        set_on_fire(Some(Box::new(move |vm, event, _| {
+            if event == ENTER {
+                write(vm, ctrl, "NavigationHandle", Value::Object(Some(nav)))?;
+            }
+            Ok(())
+        })));
+        match e.vm.call(e.ai_default, Some(ai), vec![]) {
+            Err(VmError::NotYet(n)) => {
+                assert_eq!(n.missing, Missing::NotPorted);
+                assert!(n.what.contains("NavigationHandle"), "{n}");
+                assert!(ow_core::notyet::is_partial_writes(&n.to_string()), "must mark after_partial_writes: {n}");
+            }
+            other => panic!("expected post-event Hook 4 NotPorted(after_partial_writes), got {other:?}"),
+        }
+        set_on_fire(None);
+    }
+
+    // 4. OnEnterStance arms Hook 1 (MovementDodgeTime -> positive range): refuses with after_partial_writes()
+    //    BEFORE Hook 2 writes MyWillowMind.FacingPolicy (proving strict Hook 1 -> Hook 2 order).
+    {
+        let (mut e, b, five, ai) = setup_ai_with_enter();
+        let mind = e.make(e.mind, "Mind");
+        e.set(mind, "FacingPolicy", Value::Byte(2));
+        e.set(ai, "MyWillowMind", Value::Object(Some(mind)));
+        e.set(five[0], "bAllowMovementDodges", Value::Bool(true));
+        e.set(b, "MovementDodgeTime", e.ai_range(0.0, 0.0));
+        let armed = e.ai_range(1.0, 2.0);
+        set_on_fire(Some(Box::new(move |vm, event, _| {
+            if event == ENTER {
+                write(vm, b, "MovementDodgeTime", armed.clone())?;
+            }
+            Ok(())
+        })));
+        match e.vm.call(e.ai_default, Some(ai), vec![]) {
+            Err(VmError::NotYet(n)) => {
+                assert_eq!(n.missing, Missing::NotPorted);
+                assert!(n.what.contains("DoMovementDodge"), "{n}");
+                assert!(ow_core::notyet::is_partial_writes(&n.to_string()), "must mark after_partial_writes: {n}");
+            }
+            other => panic!("expected post-event Hook 1 NotPorted(after_partial_writes), got {other:?}"),
+        }
+        set_on_fire(None);
+        assert_eq!(e.get(mind, "FacingPolicy"), Value::Byte(2), "Hook 1 failure must stop before Hook 2");
+    }
 }
