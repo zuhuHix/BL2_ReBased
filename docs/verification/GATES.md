@@ -604,6 +604,23 @@ yields; at outermost `IteratorPop`, `StateStack[orig_stack_len].code` is patched
 push occurred, `fr.code` commits to the post-loop statement if unmoved, and standard destroyed/gate/moved/latent
 checks run once cleanly). No code changed, so no measured number moved. UNVERIFIED in game. Decision `2026-12-05-56`.
 
+**ANALYST-PAWN-INTERFACE-GAPS (2026-12-05, pc-hummer, docs only, on docs/native-pawn-interface-gaps from main
+36afe7232):** AI-assisted (Antigravity). `NATIVE_PAWN_INTERFACE_GAPS.md` records a complete 193-class class-hierarchy
+census across the nine cooked script packages and supplies clean-room `QueryInterface` behavioral contracts analyzing
+all 16 listed `NotRead` stops in `crates/ow-combat/src/pawn_interface.rs` (8) and
+`crates/ow-combat/src/pawn_interface/read_only.rs` (8) (docs-only; runtime refusals remain on `main` awaiting an
+implementer PR), plus a read-only form for `Engine.ActorComponent` and the previously undiscovered
+`WillowGame.WillowWeaponPawn` override: (1) all 160 `ActorComponent` classes share one read-only contract (retiring
+`COMPONENT_RULE_CLASSES`; keeping the unattached-AI-component guard reclassified from `NotRead` to `NotPorted` across
+the `AIComponent` subtree); (2) all 12 `Controller` classes are covered (`MyWillowPawn` on `WillowMind` and
+`WillowPlayerController`, `Pawn` on the other 8 native classes; `WillowPlayerController` adds an exact
+`WillowGame.IWeatherBehavior` fallback via `Controller.Pawn` or `Vehicle.Driver`; retiring `Engine.PlayerController`
+`NotRead`, `OPEN_ANSWERS`, and `ClassPolicy`); (3) all 21 `Pawn` classes are covered (`WillowAIPawn` `PlayerMaster` for
+exact `WillowGame.IPlayerMaster`; `WillowVehicle` `IAnimBehavior` via `Mesh` and AI-controlled `IAIInterface` via
+`Controller` with `Pawn` fallback; `WillowWeaponPawn` exact `Engine.IBalancedActor` via `MyVehicle` without `Pawn`
+fallback); and (4) unloaded handle and undefined/unresolved interface-layout refusals are reclassified from `NotRead` to
+`NotPorted`. Zero code changed, so no measured number moved. UNVERIFIED in game. Decision `2026-12-05-57`.
+
 **ANALYST-ADD-HIT-LOCATION (2026-12-05, pc-hummer, docs only, on docs/native-add-hit-location from main ef0b55b3):**
 AI-assisted (Antigravity). NATIVE_ADD_HIT_LOCATION.md supplies clean-room evidence for follow-up Off implementations on
 the final tails of Links 3/5 and Link 14: (1) `WillowAIPawn.AddHitLocation(vector)` resolves the root
