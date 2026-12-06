@@ -7,8 +7,9 @@ AI-assisted (Antigravity). Clean-room native analysis (decision `2026-12-05-118`
 `ow-mission`, `ow-skills`, and `ow-vm` on `origin/main` (`67c36a1af`), recorded in
 [NATIVE_GAMEPLAY_BALANCE_SKILLS_AND_VM_GAPS.md](../../verification/NATIVE_GAMEPLAY_BALANCE_SKILLS_AND_VM_GAPS.md). This
 branch is docs-only: analysis is complete for the 13 listed stops, while the corresponding runtime `NotYet::not_read`
-refusals remain present on `main` until follow-up implementer PRs land, and other unread stops outside this list (such
-as `crates/ow-balance/src/playthrough.rs:58`) remain open.
+refusals remain present on `main` until follow-up implementer PRs land, and other stops outside this list stay tracked
+separately (`ow-balance`'s Off playthrough modifier has since landed on `main` in `#872` while `ParityMode::Reference`
+remains untouched).
 
 ### Summary of findings (all UNVERIFIED in the running game)
 
@@ -53,10 +54,12 @@ as `crates/ow-balance/src/playthrough.rs:58`) remain open.
      or not a `Pawn`.
    - `Actor.SetCollision` is an exact no-op when all three requested flags match; otherwise updates `bCollideActors`,
      `bBlockActors`, and `bIgnoreEncroachers`, fires `CollisionChanged`, and marks `bNetDirty` true. Disabling
-     `bCollideActors` drains `Touching` and delivers `UnTouch` to both the initiating actor and touching neighbors before
-     storing the new flags (one-sided/null `Touching` entries and Kismet touch events remain open/`UNVERIFIED`), changing
-     `bCollideActors` clears cached collidable-component state and refreshes live-actor components, and enabling
-     `bCollideActors` runs the spatial overlap query (`LayerAbsent("spatial collision")` when headless).
+     `bCollideActors` drains `Touching` and delivers `UnTouch` to both the initiating actor and touching neighbors and
+     clears cached collision state on attached collidable `PrimitiveComponent`s before storing the new flags
+     (one-sided/null `Touching` entries and Kismet touch events remain open/`UNVERIFIED`), then refreshes attached
+     components on live non-CDO actors after storing the flags and before `CollisionChanged` (scoping any headless no-op
+     strictly to physics-scene work, not world/actor component teardown or refresh); enabling `bCollideActors` runs the
+     spatial overlap query (`LayerAbsent("spatial collision")` when headless).
    - `AttributeStartingValuesNew` is pure UnrealScript (`WillowPawn.GetAttributeStartingValuesFromCharacterClass`): each
      `WillowCharacterClassDefinition.AttributeCategory` holds a `Category` string (ignored at runtime) and an `Attributes`
      array of `AttributeBaseValueData`, walked per class in parent-first order right after `AttributeStartingValues`.
@@ -78,8 +81,9 @@ as `crates/ow-balance/src/playthrough.rs:58`) remain open.
      stored function name on the context object when non-empty, else logs a warning and skips arguments (when linked to a
      source delegate) or invokes the declared fallback function on the context object. `ParityMode::Off` can drop
      `delegate.rs:183`'s `NotRead` for live bound local delegates, align pending-kill clearing and unbound non-empty
-     function-name dispatch, and either skip argument evaluation (returning zero/default) on source-linked unbound
-     delegates or keep source-linked unbound delegates explicitly refused/open (`NotPorted`/`UNVERIFIED`).
+     function-name dispatch, and invoke the declared fallback only when the delegate slot is known to have no source
+     link — refusing or deferring unbound calls with unknown linkage metadata before evaluating arguments rather than
+     silently falling back to `declared`.
 
 ### Verification
 

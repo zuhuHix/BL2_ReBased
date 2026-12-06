@@ -121,8 +121,8 @@ NATIVE_GAMEPLAY_BALANCE_SKILLS_AND_VM_GAPS.md analyzes the 13 listed `NotYet::no
 residency at `default_physics.rs:105` and covers shared `WeaponTypeAttributeValueResolver` at `manufacturer.rs:37`)
 across 11 Rust files (`ow-attr`, `ow-balance`, `ow-combat`, `ow-mission`, `ow-skills`, `ow-vm`) on `origin/main`
 `67c36a1af`; analysis is complete for these 13 listed stops, while the runtime refusals remain present on `main` until
-implementer PRs land and other unread stops outside this list (e.g. `crates/ow-balance/src/playthrough.rs:58`) remain
-open: (1) `ManufacturerAttributeValueResolver` (`WillowInventory.GetManufacturer()` pure virtual on abstract base,
+implementer PRs land (other stops outside this list stay tracked separately; `ow-balance`'s Off playthrough modifier has
+since landed on `main` in `#872` while `ParityMode::Reference` remains untouched): (1) `ManufacturerAttributeValueResolver` (`WillowInventory.GetManufacturer()` pure virtual on abstract base,
 `DefinitionData.ManufacturerDefinition` on `WillowWeapon`/`WillowItem`) and `WeaponTypeAttributeValueResolver`
 (`WillowWeapon` check) both evaluate `ValueIfNotMatched` once before matching and return that saved value on misses or
 non-matching contexts, and `PlayerSkillAttributeValueResolver` hashes `AssociatedSkill == None` into
@@ -137,19 +137,22 @@ level-1 reuse vs second evaluation, and full dirty-flag triggers remain open/`UN
 `GlobalsDefinition.RegionBalanceData.Num() - 1`); (3) `default_physics.rs:105` is load-free (`LayerAbsent("ow-defs")`),
 5-class `WillowPawn.GetDefaultPhysics` census gives `ObjectArchetype.Physics` (or `PHYS_Falling`) for
 `WillowPawn`/`WillowPlayerPawn` and shared AI logic for `WillowAIPawn`/`WillowAICranePawn`/`DeployableTurretActor`,
-null/non-`Pawn` `ObjectArchetype` is an exact no-op in `SetDefaultPhysics`, `Actor.SetCollision` clears `Touching` and
-delivers `UnTouch` to both the initiating actor and touching neighbors before storing new flags when disabling collision
-(one-sided/null `Touching` entries and Kismet touch events remain open/`UNVERIFIED`), writes the three collision
-booleans, refreshes live components, runs the spatial overlap query when enabling collision, fires `CollisionChanged`,
-and marks `bNetDirty` true, and `AttributeStartingValuesNew` is pure script
+null/non-`Pawn` `ObjectArchetype` is an exact no-op in `SetDefaultPhysics`, `Actor.SetCollision` clears `Touching`,
+delivers `UnTouch` to both the initiating actor and touching neighbors, and clears cached collision state on attached
+collidable `PrimitiveComponent`s before storing new flags when disabling collision (one-sided/null `Touching` entries
+and Kismet touch events remain open/`UNVERIFIED`), writes the three collision booleans, refreshes live attached
+components on non-CDO actors before `CollisionChanged` (scoping any headless no-op strictly to physics-scene work), runs
+the spatial overlap query when enabling collision, fires `CollisionChanged`, and marks `bNetDirty` true, and
+`AttributeStartingValuesNew` is pure script
 (`WillowPawn.GetAttributeStartingValuesFromCharacterClass` applying `AttributeCategory.Attributes` after each class's
 `AttributeStartingValues` in parent-first order); (4)
 `WillowPendingLevelPlayerController` is the sole `WillowPlayerController` subclass (pure script, 7 functions, zero
 `GetCurrentPlaythrough` overrides) and `SkillEffectManager.DeactivateAllSkillsForInstigator` calls `Skill.Deactivate` in
 a live-index traversal over `ActiveSkills`; (5) string-to-float calls `MSVCR100.DLL::_wtof` (returns `0.0` on C99
 hex-float strings) and opcode 66 decimal `DelegateFunction` runs one unified dispatch path for local and instance
-delegates (clearing pending-kill slots in place, preserving `ow-vm`'s decoded operand roles, and noting the source-linked
-unbound argument-skip case explicitly as required or open/`UNVERIFIED`). No code changed in this
+delegates (clearing pending-kill slots in place, preserving `ow-vm`'s decoded operand roles, and invoking the declared
+fallback only when the slot is known to have no source link — refusing/deferring unknown-linkage unbound calls before
+evaluating arguments). No code changed in this
 branch, so no measured number on `main` moved. UNVERIFIED in game. Decision `2026-12-05-118`.
 
 **ANALYST-AI-FACTORY-RETURN-AIDEF (2026-12-05, pc-hummer, docs only, on docs/native-ai-factory-return-aidef from main
