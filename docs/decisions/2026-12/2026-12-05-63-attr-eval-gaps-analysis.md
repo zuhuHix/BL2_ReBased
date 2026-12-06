@@ -7,7 +7,7 @@ contracts from [NATIVE_ATTR_EVAL_GAPS.md](../../verification/NATIVE_ATTR_EVAL_GA
 
 ### Decision
 
-Record clean-room native rules closing all 13 remaining `NotRead` stops in `crates/ow-attr/src/eval.rs`:
+Record clean-room behavioral contracts analyzing all 13 listed `NotRead` stops in `crates/ow-attr/src/eval.rs` (docs-only; runtime refusals remain on `main` awaiting an implementer PR):
 
 1. **`None` entries in `ValueResolverChain` on reads (`eval.rs:684`, `713`, `891`, `1350`):**
    - Every native read walk (`GetValue`, `GetBaseValue`, `GetValueFromContext`, `GetBaseValueFromContext`, `GetValues`,
@@ -37,7 +37,8 @@ Record clean-room native rules closing all 13 remaining `NotRead` stops in `crat
 3. **Residency, `load_free`, and slotless stand-in reclassifications (`eval.rs:211`, `280`, `739`, `1231`):**
    - Reclassify `load_free_refusal`, `slotless_refusal` (with a store), `resident`, and `refuse_unloaded`
      (`PREFLIGHT_UNLOADED`) from `NotRead` to `NotPorted`, because native attribute evaluation walks resident objects
-     with zero lazy loads. Zero `NotRead` stops remain in `eval.rs`; `ParityMode::Reference` remains unchanged.
+     with zero lazy loads. Once implemented, zero `NotRead` stops remain in `eval.rs`; `ParityMode::Reference` remains
+     unchanged.
 
 ### Verification
 
