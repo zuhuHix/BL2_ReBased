@@ -45,17 +45,17 @@ production code edits for separate implementer lanes:
    - **Correct `NATIVE_PAWN_INTERACTION_PROXY.md` section 4 (`L253`):** both internal `SetBase` calls inside
      `SetHardAttach` pass `bNotifyActor = false`, so `BaseChange()` never fires during `SetHardAttach` (and neither
      `SetHardAttach` nor `SetBase` checks `this.bDeleteMe`).
-4. **`PrimitiveComponent.SetScale` (`L119`, `L126`):** Name the exact `Owner` object-flag exclusion
-   (`RF_PendingKill | RF_ClassDefaultObject | RF_ArchetypeObject`), explain the 16-byte layout shift (`_LocalToWorld`
-   and `CachedParentToWorld` 16-byte alignment), and audit all 6 `PrimitiveComponent.UpdateTransform` bodies (79
-   primitives) and all 23 `Actor.ForceUpdateComponents(false)` bodies (322 actors), reclassifying `L119` and `L126`
-   from `NotRead` to `NotPorted` / `LayerAbsent`.
+4. **`PrimitiveComponent.SetScale` (`L119`, `L126`):** Name the exact `Owner` object-flag exclusion (pending-kill,
+   class-default-object, archetype), explain the 16-byte layout shift (`_LocalToWorld` and `CachedParentToWorld` 16-byte
+   alignment), and audit all 6 `PrimitiveComponent.UpdateTransform` bodies (79 primitives) and all 23
+   `Actor.ForceUpdateComponents(false)` bodies (322 actors), reclassifying `L119` and `L126` from `NotRead` to
+   `NotPorted` / `LayerAbsent`.
 
 ### Verification status
 
 - **Verified against cooked packages (9 code packages):** class hierarchies, `AttributeDefinitionMultiContext`
-  inheritance of `ContextResolverChain`, `BodyClassDefinition` having 0 subclasses, `CollisionChanged` 3-export
-  disassembly, and `UClass` interface-table counts (150 interfaces; 9 `IBalancedActor`, 2 `IPlayerBehavior`, 1
+  inheritance of `ContextResolverChain`, `BodyClassDefinition` having 0 subclasses, `CollisionChanged` 3-export script
+  inspection, and class interface-table counts (150 interfaces; 9 `IBalancedActor`, 2 `IPlayerBehavior`, 1
   `IPlayerMaster` direct implementers).
 - **UNVERIFIED in the running game:** all binary-derived rules above (no bl-sdk session was run; live checks are
   recorded at the end of `NATIVE_ATTR_BALANCED_AND_WORLD_MISC_GAPS.md`).

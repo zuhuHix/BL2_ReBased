@@ -4,7 +4,7 @@ AI-assisted (Antigravity). Analyst lane `ANALYST-ATTR-BALANCED-AND-WORLD-MISC-GA
 room: docs only, no production code edited.
 
 **Sources:**
-- Local read-only Ghidra 12.1.4 headless decompilation, machine-instruction inspection, and full native vtable scans
+- Local read-only Ghidra 12.1.4 headless binary inspection and full native vtable scans
   of `Borderlands2.exe` (all 2,355 `Object` / `Actor` native vtables, all 322 `Actor` native vtables, and all 79
   `PrimitiveComponent` native vtables). Raw output stays under ignored `local/analysis/attr_balanced_world_misc/`.
 - Cooked-package class, property-layout, interface-table, and UnrealScript bytecode censuses across the 9 installed
@@ -21,9 +21,9 @@ modules:
 |---|---|---|
 | `crates/ow-attr/src/resolve_native.rs` | `L78` (R1), `L108` (R2) | Zero lazy package loads in `AttributeDefinitionBase.ResolveContext`; reclassify both unloaded-handle refusals to `NotPorted` / `LayerAbsent` (host residency boundary). Bonus: `AttributeDefinitionMultiContext` inherits `ContextResolverChain` unchanged. |
 | `crates/ow-attr/src/context_resolvers/balanced.rs` | `L89`, `L105` | `BalancedActorAttributeContextResolver.GetAttributeContext` calls virtual `Object.QueryInterface` for `Engine.IBalancedActor` (returning the implementing object, which may be a delegated target) with zero package loads. 9-package census finds exactly 9 direct `IBalancedActor` implementers, 2 `IPlayerBehavior`, 1 `IPlayerMaster`, and zero native-only stand-in implementers; reclassify `L89` to `LayerAbsent` / `NotPorted` (missing store package) and return `false` (or store-boundary `LayerAbsent`) at `L105`. |
-| `crates/ow-world/src/world/weapon_hold.rs` | `L68` (called at `L97` [from `L163`, `L178`] and `L146` [for `body` and recursive `parent` from `L175`]) | Zero lazy package loads in both `GetWeaponHoldDef` and `GetFirstPersonWeaponHoldDef`; reclassify `L68` to `NotPorted` / `LayerAbsent` (host residency boundary). Bonus: machine instructions prove the recursive call passes `WeaponActionParentClass` as receiver (no longer by fit). |
+| `crates/ow-world/src/world/weapon_hold.rs` | `L68` (called at `L97` [from `L163`, `L178`] and `L146` [for `body` and recursive `parent` from `L175`]) | Zero lazy package loads in both `GetWeaponHoldDef` and `GetFirstPersonWeaponHoldDef`; reclassify `L68` to `NotPorted` / `LayerAbsent` (host residency boundary). Bonus: binary inspection proves the recursive call passes `WeaponActionParentClass` as receiver (no longer by fit). |
 | `crates/ow-world/src/world/proxy_natives.rs` | `L114` (at `L160`, `L165`, `L230`), `L175`, `L184`, `L228`, `L253` | `L114` and `L175`: zero lazy loads (`CollisionChanged` has only 3 cooked exports: `Actor`, `Volume`, `PhysicsVolume`) -> `NotPorted` / `LayerAbsent`. `L184`: `SetCollisionSize` step 2 is `Actor.FindTouchingActors` (full overlap, `BeginTouch`, `EndTouch` rule decoded). `L228`: full 322-actor vtable audit finds only 2 `SetHardAttach` bodies (`Actor` for 303 non-`Pawn` actors; `Pawn` for 19 `Pawn` classes, also preserving `Floor`). `L253`: **correction** — both internal `SetBase` calls pass `bNotifyActor = false`, so `BaseChange` never fires during `SetHardAttach` (and neither `SetHardAttach` nor `SetBase` checks `this.bDeleteMe`). |
-| `crates/ow-world/src/world/primitive_scale.rs` | `L87`, `L119`, `L122`, `L126` | `L87` and `L122`: zero lazy loads -> `NotPorted` / `LayerAbsent`. Exact `Owner` object-flag mask decoded (`RF_PendingKill`, `RF_ClassDefaultObject`, `RF_ArchetypeObject`). `L119`: full 79-primitive audit finds 6 `UpdateTransform` bodies (render/bounds/octree/PhysX/decal/attachment work) -> `NotPorted` / `LayerAbsent`. `L126`: full 322-actor audit of `ForceUpdateComponents(false)` (already governed alongside `HeadlessPresentation`) -> `NotPorted` / `LayerAbsent`. Bonus: 16-byte layout shift explained by 16-byte alignment of `_LocalToWorld` and `CachedParentToWorld`. |
+| `crates/ow-world/src/world/primitive_scale.rs` | `L87`, `L119`, `L122`, `L126` | `L87` and `L122`: zero lazy loads -> `NotPorted` / `LayerAbsent`. Exact `Owner` object-flag mask decoded (pending-kill, class-default-object, archetype). `L119`: full 79-primitive audit finds 6 `UpdateTransform` bodies (render/bounds/octree/PhysX/decal/attachment work) -> `NotPorted` / `LayerAbsent`. `L126`: full 322-actor audit of `ForceUpdateComponents(false)` (already governed alongside `HeadlessPresentation`) -> `NotPorted` / `LayerAbsent`. Bonus: 16-byte layout shift explained by 16-byte alignment of `_LocalToWorld` and `CachedParentToWorld`. |
 
 ---
 
@@ -34,10 +34,10 @@ Extends [NATIVE_RESOLVE_CONTEXT.md](NATIVE_RESOLVE_CONTEXT.md) (**UNVERIFIED** i
 ### 1.1 Zero lazy package loads (`L78` R1, `L108` R2)
 
 Re-reading `AttributeDefinitionBase.ResolveContext` and its inner chain walk confirms that the native reads the
-resident `ContextResolverChain` array pointer directly from the definition instance and invokes each non-`None`
-resolver's `GetAttributeContext` virtual directly on its resident pointer. Neither the exec thunk nor the walk calls
-any package loader (`LoadObject`, `StaticLoadObject`, or `Preload`): in UE3, object references inside a loaded
-definition are already resident when the definition is deserialized.
+resident `ContextResolverChain` array directly from the definition instance and invokes each non-`None` resolver's
+`GetAttributeContext` virtual directly on its resident reference. Neither the native entry point nor the chain walk
+triggers any package loading or asset preloading: in UE3, object references inside a loaded definition are already
+resident when the definition is deserialized.
 
 - **Port action (`L78`, `L108`):** Both unloaded-handle stops are host residency boundaries, not unread native
   behaviour. Reclassify `L78` (R1, unloaded definition) and `L108` (R2, unloaded resolver entry) from `NotYet.not_read`
@@ -59,19 +59,19 @@ inherits `ContextResolverChain` unchanged, closing the open inheritance caveat i
 
 Extends [NATIVE_ATTRIBUTES.md](NATIVE_ATTRIBUTES.md) section 5 (**UNVERIFIED** in the running game).
 
-### 2.1 Exact native rule of `BalancedActorAttributeContextResolver.GetAttributeContext`
+### 2.1 Behavioral contract of `BalancedActorAttributeContextResolver.GetAttributeContext`
 
 In `Borderlands2.exe`, `BalancedActorAttributeContextResolver.GetAttributeContext` does not perform a raw single-object
-`InterfaceCast` returning `source` unconditionally. Instead, it calls the shared `Engine.IBalancedActor` interface
-query helper:
+`InterfaceCast` returning `source` unconditionally. Instead, it delegates through virtual `Object.QueryInterface`:
 
-1. If `ContextSource` is `None`, returns `None`.
-2. Obtains the resident static class object for `Engine.IBalancedActor` (initialized once by `StaticClass`; performs
-   zero package loads at runtime).
-3. Invokes the Gearbox virtual `Object.QueryInterface(Engine.IBalancedActor)` on `ContextSource`, receiving a pair
-   `(ObjectPtr, InterfacePtr)`.
-4. If either `ObjectPtr` or `InterfacePtr` is null, returns `None`; otherwise returns **`ObjectPtr`** (the resolved
-   implementing object).
+- **Inputs:** Context object `ContextSource` (may be `None`) and the resident `Engine.IBalancedActor` interface class.
+- **Observable results:**
+  - Returns `None` when `ContextSource` is `None`.
+  - Otherwise invokes virtual `Object.QueryInterface(Engine.IBalancedActor)` on `ContextSource`, obtaining an
+    `(implementing_object, interface_handle)` pair; returns `implementing_object` if both elements are non-null, and
+    `None` otherwise.
+- **Side effects and observable ordering constraints:** Read-only query with zero package loads at runtime (under
+  `QueryInterface`'s per-class re-entrancy guard).
 
 Because it dispatches through virtual `Object.QueryInterface`, an object that does not implement `Engine.IBalancedActor`
 directly can still resolve to a delegated implementer. A complete scan of all **2,355** native `Object` / `Actor`
@@ -98,8 +98,8 @@ host's `QueryInterface` dispatch rather than testing `source` alone.
 ### 2.2 Interface lookup mechanics and 9-package census (`L89`, `L105`)
 
 Reading `Object.GetInterfaceAddress` and `Class.ImplementsInterface` confirms:
-- Both require the queried interface `Class` pointer to be non-null, to have the `CLASS_Interface` flag set, and not to
-  be `Core.Interface` itself.
+- Both require the queried interface `Class` to be non-null, marked as an interface class, and not `Core.Interface`
+  itself.
 - Both walk `this.Class` along its `SuperStruct` chain and inspect each class's `Interfaces` table, checking whether
   any entry's interface class (or one of its `SuperStruct` ancestors) equals the queried interface class. Neither
   function loads any package at runtime.
@@ -112,7 +112,7 @@ Reading `Object.GetInterfaceAddress` and `Class.ImplementsInterface` confirms:
     `WillowGame.MissionTracker`, `WillowGame.WillowPlayerController`.
   - **1 direct `WillowGame.IPlayerMaster` implementer**: `WillowGame.WillowPlayerController`.
 - Every class that implements an UnrealScript interface declares `implements(...)` in UnrealScript and therefore has a
-  `Class` export (with its `Interfaces` table and `VfTable_` properties) in one of the 9 code packages. **Zero**
+  `Class` export (with its `Interfaces` table and interface-table metadata) in one of the 9 code packages. **Zero**
   native-only stand-in classes (classes without a `Class` export in the 9 code packages) implement
   `Engine.IBalancedActor`, `WillowGame.IPlayerBehavior`, or `WillowGame.IPlayerMaster`.
 
@@ -132,22 +132,22 @@ Extends [NATIVE_GET_WEAPON_HOLD_DEF.md](NATIVE_GET_WEAPON_HOLD_DEF.md) (**UNVERI
 
 ### 3.1 Zero lazy package loads (`L68`, called at `L97` / `L146` / `L163` / `L178`)
 
-Decompilation of both `BodyClassDefinition.GetWeaponHoldDef` and `BodyClassDefinition.GetFirstPersonWeaponHoldDef`
+Binary inspection of both `BodyClassDefinition.GetWeaponHoldDef` and `BodyClassDefinition.GetFirstPersonWeaponHoldDef`
 confirms that both natives (on `WillowGame.BodyClassDefinition`, which has 0 subclasses across all 9 code packages)
 only read `WeaponHoldDefs` / `FirstPersonWeaponHoldDefs`, `DefaultWeaponHoldDef` /
 `DefaultFirstPersonWeaponHoldDef`, `WeaponActionParentClass`, and each hold's `HoldName` and `EnvironmentTag` directly
-from resident pointers. Neither routine performs any package loading (`LoadObject`, `StaticLoadObject`, or `Preload`).
+from resident references. Neither routine performs any package loading or asset preloading.
 
 - **Port action (`L68`):** Reclassify `resident`'s refusal at `L68` (covering receiver body classes, recursive parent
   body classes, scanned hold definitions, and re-read parent answers) from `NotYet.not_read` to `NotYet.layer_absent`
   or `NotYet.not_ported` (host asset-residency boundary).
 
-### 3.2 Parent recursion receiver verified from machine instructions
+### 3.2 Parent recursion receiver verified by binary inspection
 
-Direct inspection of the x86 instructions immediately preceding the recursive calls in both `GetWeaponHoldDef` and
-`GetFirstPersonWeaponHoldDef` confirms that the `this` register is loaded directly from `WeaponActionParentClass`
-before testing it for null and invoking the recursive lookup. This settles open question 1 of
-[NATIVE_GET_WEAPON_HOLD_DEF.md](NATIVE_GET_WEAPON_HOLD_DEF.md) (no longer by fit; still **UNVERIFIED** in game).
+Direct binary inspection of both `GetWeaponHoldDef` and `GetFirstPersonWeaponHoldDef` confirms that the recursive
+fallback checks `WeaponActionParentClass` for null and invokes the lookup with `WeaponActionParentClass` as the
+receiver. This settles open question 1 of [NATIVE_GET_WEAPON_HOLD_DEF.md](NATIVE_GET_WEAPON_HOLD_DEF.md) (no longer by
+fit; still **UNVERIFIED** in game).
 
 ---
 
@@ -162,64 +162,56 @@ running game).
   `CylinderComponent.SetCylinderSize` and `Actor.FindTouchingActors`) nor `Actor.SetHardAttach` performs any lazy
   package loads. Reclassify `L114` from `NotYet.not_read` to `NotYet.layer_absent` / `NotYet.not_ported` (host
   residency boundary).
-- **`L175` (`EVENT_NOT_LOADED`):** `Actor.SetCollisionSize` dispatches `CollisionChanged` through the resident
-  function-lookup and `ProcessEvent` mechanism with zero package loads. Across all 9 cooked code packages, only **3**
-  classes export `CollisionChanged`:
-  1. `Engine.Actor.CollisionChanged` — empty (`Return`).
-  2. `Engine.Volume.CollisionChanged` — `CollisionComponent.SetBlockRigidBody(bCollideActors && bBlockActors)`.
-  3. `Engine.PhysicsVolume.CollisionChanged` — empty (`Return`).
+- **`L175` (`EVENT_NOT_LOADED`):** `Actor.SetCollisionSize` dispatches `CollisionChanged` through standard UnrealScript
+  event lookup with zero package loads. Across all 9 cooked code packages, only **3** classes export `CollisionChanged`:
+  - `Engine.Actor.CollisionChanged` — empty (`Return`).
+  - `Engine.Volume.CollisionChanged` — `CollisionComponent.SetBlockRigidBody(bCollideActors && bBlockActors)`.
+  - `Engine.PhysicsVolume.CollisionChanged` — empty (`Return`).
   Reclassify `L175` from `NotYet.not_read` to `NotYet.layer_absent` / `NotYet.not_ported` (host script-code loading
   boundary).
 
 ### 4.2 `Actor.SetCollisionSize` touch update: `Actor.FindTouchingActors` (`L184`)
 
-Step 2 of `Actor.SetCollisionSize` invokes **`Actor.FindTouchingActors`** (the same routine called by
-`UWorld.FarMoveActor` / `Actor.SetLocation` and `PrimitiveComponent.SetActorCollision`), decoded in full:
+Step 2 of `Actor.SetCollisionSize` invokes **`Actor.FindTouchingActors`** (the same routine called by `Actor.SetLocation`
+and `PrimitiveComponent.SetActorCollision`), whose behavioral contract is:
 
-1. **Zero-extent flag:** calls `this.GetBoundingCylinder(Radius, Height)`. Sets `bZeroExtent = (Radius == 0.0 &&
-   Height == 0.0)`.
-2. **Actor overlap query:** if the world's collision hash is absent, the hit list is empty. Otherwise calls
-   `Hash.ActorOverlapCheck(this, Location, Rotation, AllCollidingFlags)`:
-   - Temporarily writes `(Location, Rotation)` onto `this` (no-op delta here since `SetCollisionSize` queries at the
-     actor's current pose), calls `CollisionComponent.ShouldCollide()` if present, then iterates `this.Components`
-     selecting every attached `PrimitiveComponent` with `CollideActors` set that is either `CollisionComponent` or has
-     `AlwaysCheckCollision` set and passes `ShouldCollide()`.
-   - For each qualifying component, queries the world collision octree against its world-space AABB. For each candidate
-     primitive `OtherComp` (owned by `Other`) in the octree whose AABB overlaps, that passes `ShouldCollide()`, has
-     `BulletListener` clear, is not based on `this`, passes `Other.ShouldTrace(OtherComp, this, TraceFlags)`, and is not
-     a rigid-body actor hitting a `bWorldGeometry` actor, calls `this.IsOverlapping(Other, Hit, OtherComp, MyComp)`:
-     - Rejects two pawns, `WorldInfo`, self, an actor/base relationship in either direction, or either actor having
-       `bCollideActors` clear.
-     - For two `CylinderComponent`s (the standard actor-cylinder case), tests exact cylinder overlap:
-       `(dz * dz) < (h1 + h2) * (h1 + h2)` and `(dx * dx + dy * dy) < (r1 + r2) * (r1 + r2)`.
-     - For non-cylinder pairs or brushes/volumes/blocking volumes, runs `PointCheck` of the smaller AABB (half-extent
-       and center) against the larger component (or volume/encroacher overlap helper).
-   - Restores `(Location, Rotation)` and returns the linked list of collision hit records.
-3. **Begin touches:** for each hit `(Other, OtherComp, MyComp, HitLoc, HitNormal)` in the list:
-   - Skips `Other == this`, any `Other` whose `Base` chain reaches `this`, `Other == WorldInfo`, and any pair where
-     `this.IsBlockedBy(Other, OtherComp)` returns true.
-     - Standard `Actor.IsBlockedBy(Other, OtherComp)` (315 of 322 native `Actor` classes): returns `false` if
-       `OtherComp != None && !OtherComp.BlockActors`, if `Other == None`, if `Other.bIsBlockingMesh` is set, or if
-       either `Other.IgnoreBlockingBy(this)` or `this.IgnoreBlockingBy(Other)` is true; otherwise returns
-       `this.bCollideWorld && Other.bBlockActors` when `Other` is `bWorldGeometry` / pawn / encroacher,
-       `Other.bCollideWorld && this.bBlockActors` when `this` is pawn / encroacher, or
-       `Other.bBlockActors && this.bBlockActors` otherwise. Four game-specific overrides (7 native `Actor` classes,
-       covering player/AI pawns and projectiles) add blocking-mesh team/filter and `bIsWillowInteractiveObject`
-       collision checks before falling back to `Actor.IsBlockedBy`.
-   - If `OtherComp != None`: skips unless `OtherComp.BlockZeroExtent` is set (when `bZeroExtent` is true) or
-     `OtherComp.BlockNonZeroExtent` is set (when `bZeroExtent` is false).
-   - Computes `HitLocation` (`HitLoc` if non-zero, else `this.Location`) and `HitNormal` (`HitNormal` if non-zero, else
-     `this.Location - HitLocation`, normalized when length squared exceeds `1e-8`, or `(0, 0, 1)` when zero).
-   - Records `Other` in a local overlapping-actors set.
-   - Calls `this.BeginTouch(Other, OtherComp, HitLocation, HitNormal)`: if `Other` is already in `this.Touching`,
-     returns `true` immediately; otherwise notifies Kismet `SeqEvent_Touch` handlers in gameplay, appends `Other` to
-     `this.Touching`, dispatches script event `Touch(Other, OtherComp, HitLocation, HitNormal)` when enabled by the
-     state probe mask, and returns whether `Other` remains in `this.Touching`. If `true`, calls
-     `Other.BeginTouch(this, MyComp or this.CollisionComponent, HitLocation, HitNormal)`.
-4. **End touches:** iterates `this.Touching`; for every non-`None` entry not present in the overlapping-actors set,
-   calls `this.EndTouch(Entry, false)`, which dispatches `UnTouch(Entry)` on `this`, removes `Entry` from
-   `this.Touching`, notifies Kismet `SeqEvent_Touch` handlers in gameplay, and (if `this` is in `Entry.Touching`)
-   dispatches `UnTouch(this)` on `Entry` and removes `this` from `Entry.Touching`.
+- **Inputs:** Receiver `Actor` (`this`, with `Location`, `Rotation`, `Components`, `CollisionComponent`, `Touching`,
+  `Base`, collision flags) and the world's actor collision hash.
+- **Observable results:** No return value. Updates reciprocal `Touching` arrays and fires `Touch` / `UnTouch` script
+  events and Kismet `SeqEvent_Touch` notifications so `this.Touching` matches the actors currently overlapping `this`.
+- **Side effects and observable ordering constraints:**
+  - **Zero-extent flag & actor overlap query:** Queries `this.GetBoundingCylinder(Radius, Height)` (`bZeroExtent =
+    (Radius == 0.0 && Height == 0.0)`). If the world's collision hash is absent, the overlap list is empty; otherwise
+    queries `Hash.ActorOverlapCheck(this, Location, Rotation, AllCollidingFlags)` across every attached
+    `PrimitiveComponent` in `this.Components` that has `CollideActors` set, is either `CollisionComponent` or has
+    `AlwaysCheckCollision` set, and passes `ShouldCollide()`. Each candidate primitive `OtherComp` (owned by `Other`) in
+    the collision octree whose AABB overlaps, passes `ShouldCollide()`, has `BulletListener` clear, is not based on
+    `this`, passes `Other.ShouldTrace(OtherComp, this, TraceFlags)`, and is not a rigid-body actor hitting
+    `bWorldGeometry` is tested via `this.IsOverlapping(Other, Hit, OtherComp, MyComp)` (rejecting two pawns, `WorldInfo`,
+    self, a base relationship in either direction, or `!bCollideActors`; using exact cylinder overlap
+    `(dz * dz) < (h1 + h2) * (h1 + h2)` and `(dx * dx + dy * dy) < (r1 + r2) * (r1 + r2)` for two `CylinderComponent`s,
+    and `PointCheck` / volume overlap for non-cylinder pairs).
+  - **Begin-touch pass (strictly before end-touch pass):** For each overlap hit `(Other, OtherComp, MyComp, HitLoc,
+    HitNormal)`: skips `Other == this`, any `Other` whose `Base` chain reaches `this`, `Other == WorldInfo`, any pair
+    where `this.IsBlockedBy(Other, OtherComp)` returns true, and any `OtherComp != None` lacking `BlockZeroExtent` (when
+    `bZeroExtent`) or `BlockNonZeroExtent` (when `!bZeroExtent`). Standard `Actor.IsBlockedBy` (315 of 322 native `Actor`
+    classes) returns `false` if `OtherComp != None && !OtherComp.BlockActors`, `Other == None`, `Other.bIsBlockingMesh`,
+    or either `IgnoreBlockingBy` returns true; otherwise checks `this.bCollideWorld && Other.bBlockActors` (when `Other`
+    is `bWorldGeometry` / pawn / encroacher), `Other.bCollideWorld && this.bBlockActors` (when `this` is pawn /
+    encroacher), or `Other.bBlockActors && this.bBlockActors`. Four game-specific overrides (7 native `Actor` classes,
+    covering player/AI pawns and projectiles) add blocking-mesh team/filter and `bIsWillowInteractiveObject` checks
+    before falling back to `Actor.IsBlockedBy`. Qualifying hits record `Other` in the current-overlaps set, compute
+    `HitLocation` (`HitLoc` if non-zero, else `this.Location`) and `HitNormal` (`HitNormal` if non-zero, else normalized
+    `this.Location - HitLocation` when length squared exceeds `1e-8`, else `(0, 0, 1)`), and invoke
+    `this.BeginTouch(Other, OtherComp, HitLocation, HitNormal)` (already in `this.Touching` -> returns `true`
+    immediately; otherwise notifies Kismet `SeqEvent_Touch` in gameplay, appends `Other` to `this.Touching`, dispatches
+    probe-enabled `Touch(Other, OtherComp, HitLocation, HitNormal)`, and if `Other` remains in `this.Touching`, invokes
+    reciprocal `Other.BeginTouch(this, MyComp or this.CollisionComponent, HitLocation, HitNormal)`).
+  - **End-touch pass:** After all begin-touch checks finish, iterates `this.Touching` and invokes
+    `this.EndTouch(Entry, false)` for every non-`None` entry absent from the current-overlaps set (dispatching
+    `UnTouch(Entry)` on `this`, removing `Entry` from `this.Touching`, notifying Kismet `SeqEvent_Touch` in gameplay,
+    and if `this` is in `Entry.Touching`, dispatching `UnTouch(this)` on `Entry` and removing `this` from
+    `Entry.Touching`).
 
 - **Port action (`L184`):** The overlap rule is now fully read. When the collision service has no overlapping actors
   (e.g., an empty actor hash / `NoLevel`) and `this.Touching` is empty, `FindTouchingActors` produces zero writes and
@@ -229,22 +221,23 @@ Step 2 of `Actor.SetCollisionSize` invokes **`Actor.FindTouchingActors`** (the s
 ### 4.3 Complete 322-actor `SetHardAttach` audit (`L228`) and `bNotifyActor = false` correction (`L253`)
 
 A complete vtable scan of all **322** native `Actor` subclasses in `Borderlands2.exe` reveals ONLY **2**
-implementations of `SetHardAttach` in the entire game:
+implementations of `SetHardAttach` in the entire game (`Actor.SetHardAttach` for all 303 non-`Pawn` native `Actor`
+classes, and `Pawn.SetHardAttach` for all 19 native `Pawn` classes):
 
-1. **`Actor.SetHardAttach(bNewHardAttach)`** (303 native `Actor` classes — every non-`Pawn` `Actor` subclass):
-   - If `bNewHardAttach == bHardAttach`: returns immediately (no write, no call).
-   - If `Base == None`: writes `bHardAttach = bNewHardAttach` and returns.
-   - If `Base != None`: saves `OldBase = Base`, `OldSkel = BaseSkelComponent`, `OldBone = BaseBoneName`; calls
-     `SetBase(None, (0, 0, 1), bNotifyActor = false, None, NAME_None)`; writes `bHardAttach = bNewHardAttach`; then
-     calls `SetBase(OldBase, (0, 0, 1), bNotifyActor = false, OldSkel, OldBone)`.
-2. **`Pawn.SetHardAttach(bNewHardAttach)`** (19 native `Pawn` classes — `Pawn`, `Scout`, `Vehicle`, `SVehicle`,
-   `GamePawn`, `WillowPawn`, `WillowPlayerPawn`, `WillowAIPawn`, `WillowScout`, `WillowVehicle`, and related subclasses):
-   - Identical to `Actor.SetHardAttach`, except when `Base != None` it also saves `Pawn.Floor` before the first
-     `SetBase(None, ...)` call and passes the saved `Floor` instead of `(0, 0, 1)` to the second
-     `SetBase(OldBase, SavedFloor, bNotifyActor = false, OldSkel, OldBone)`.
+- **Inputs:** Receiver `Actor` / `Pawn` (`this`, with `bHardAttach`, `Base`, `BaseSkelComponent`, `BaseBoneName`, and on
+  `Pawn` also `Floor`) and boolean `bNewHardAttach`.
+- **Observable results:** No return value. If `bNewHardAttach == this.bHardAttach`, the call is an immediate no-op with
+  zero writes and zero events.
+- **Side effects and observable ordering constraints:**
+  - When `this.Base == None`, assigns `this.bHardAttach = bNewHardAttach` and returns.
+  - When `this.Base != None`, snapshots `OldBase = Base`, `OldSkel = BaseSkelComponent`, `OldBone = BaseBoneName` (and on
+    `Pawn`, also `SavedFloor = Floor`), detaches via `SetBase(None, (0, 0, 1), bNotifyActor = false, None, 'None')`,
+    assigns `this.bHardAttach = bNewHardAttach`, and re-attaches via `SetBase(OldBase, RestoreFloor, bNotifyActor =
+    false, OldSkel, OldBone)` where `RestoreFloor` is `(0, 0, 1)` on non-`Pawn` actors and `SavedFloor` on `Pawn`
+    subclasses.
 
 **Correction to [NATIVE_PAWN_INTERACTION_PROXY.md](NATIVE_PAWN_INTERACTION_PROXY.md) section 4 (`L253`):**
-- Machine-instruction inspection of both `Actor.SetHardAttach` and `Pawn.SetHardAttach` together with `Actor.SetBase`
+- Binary inspection of both `Actor.SetHardAttach` and `Pawn.SetHardAttach` together with `Actor.SetBase`
   proves that **both internal `SetBase` calls pass `bNotifyActor = false`**, and `Actor.SetBase` dispatches
   `BaseChange()` **only when `bNotifyActor` is true**. Therefore **`BaseChange()` never fires during `SetHardAttach`**
   (in particular, `InteractionProxy.BaseChange` does not run and does not destroy a based proxy when `SetHardAttach`
@@ -274,15 +267,14 @@ Extends [NATIVE_PRIMITIVE_SETSCALE.md](NATIVE_PRIMITIVE_SETSCALE.md) (**UNVERIFI
   `ActorComponent.BeginDeferredUpdateTransform` performs any package loads. Reclassify both stops from
   `NotYet.not_read` to `NotYet.layer_absent` / `NotYet.not_ported` (host residency boundary).
 - **Exact `Owner` object-flag check (closing [NATIVE_PRIMITIVE_SETSCALE.md](NATIVE_PRIMITIVE_SETSCALE.md) section 4):**
-  Verified directly against `Borderlands2.exe`'s own `ObjectFlags` name table, `BeginDeferredUpdateTransform` (and
-  similarly `BeginDeferredReattach`) invokes `Owner.ForceUpdateComponents(false)` iff:
-  `(Owner.bStatic || Owner.bTickIsDisabled) && !Owner.bDeleteMe && !Owner.HasAnyFlags(RF_PendingKill |
-  RF_ClassDefaultObject | RF_ArchetypeObject)`
-  where `RF_ClassDefaultObject` is bit 9 (`512`), `RF_ArchetypeObject` is bit 10 (`1024`), and `RF_PendingKill` is bit
-  61 (matching [NATIVE_IS_TEMPLATE_FLAGS.md](NATIVE_IS_TEMPLATE_FLAGS.md)).
+  Verified directly against `Borderlands2.exe`'s own `ObjectFlags` table, `BeginDeferredUpdateTransform` (and
+  similarly `BeginDeferredReattach`) invokes `Owner.ForceUpdateComponents(false)` iff `Owner` has `bStatic` or
+  `bTickIsDisabled` set, `!Owner.bDeleteMe`, and none of the three exclusion object flags is set: **class-default-object**
+  (bit 9, `512`), **archetype** (bit 10, `1024`), or **pending-kill** (bit 61), matching
+  [NATIVE_IS_TEMPLATE_FLAGS.md](NATIVE_IS_TEMPLATE_FLAGS.md).
 - **Layout-shift explanation (closing section 4):** The 16-byte shift between `class_layout.py` and `Borderlands2.exe`
   for `PrimitiveComponent.Scale` (and `CylinderComponent.CollisionHeight` / `CollisionRadius`) is caused by 16-byte
-  SIMD alignment of the two `Matrix` fields on `PrimitiveComponent` (`_LocalToWorld` adds 8 bytes of alignment padding,
+  alignment of the two `Matrix` fields on `PrimitiveComponent` (`_LocalToWorld` adds 8 bytes of alignment padding,
   and `CachedParentToWorld` adds another 8 bytes before `Translation` / `Rotation` / `Scale` / `Scale3D`).
 
 ### 5.2 Ownerless attached component: `UpdateTransform` across all 79 primitives (`L119`)
@@ -347,12 +339,12 @@ When `Owner != None` passes the static/tick/delete/object-flag predicate above, 
 - **Port action (`L126`):** `ForceUpdateComponents(false)` is already read and governed for headless runs in
   [NATIVE_RECENT_DAMAGE_AND_LINK14_BLEED.md](NATIVE_RECENT_DAMAGE_AND_LINK14_BLEED.md) section 5.15 and
   [NATIVE_L14_BLEED_OUT_RESPAWN.md](NATIVE_L14_BLEED_OUT_RESPAWN.md). Implementers should:
-  1. Skip `ForceUpdateComponents` (allowing `Scale` and `bNeedsUpdateTransform = true` to commit) when `Owner` carries
-     `RF_PendingKill`, `RF_ClassDefaultObject`, or `RF_ArchetypeObject`, or when `Owner.Components` has no non-`None`
-     entries on a class inheriting `Actor.ForceUpdateComponents`.
-  2. Otherwise reclassify `L126` from `NotYet.not_read` to `NotYet.not_ported` / `NotYet.layer_absent` (matching
-     `Actor.SetHidden`'s `ForceUpdateComponents` refusal, or clearing `bNeedsUpdateTransform` under
-     `HeadlessPresentation`).
+  - Skip `ForceUpdateComponents` (allowing `Scale` and `bNeedsUpdateTransform = true` to commit) when `Owner` carries
+    the pending-kill, class-default-object, or archetype object flag, or when `Owner.Components` has no non-`None`
+    entries on a class inheriting `Actor.ForceUpdateComponents`.
+  - Otherwise reclassify `L126` from `NotYet.not_read` to `NotYet.not_ported` / `NotYet.layer_absent` (matching
+    `Actor.SetHidden`'s `ForceUpdateComponents` refusal, or clearing `bNeedsUpdateTransform` under
+    `HeadlessPresentation`).
 
 ---
 
@@ -365,6 +357,6 @@ When `Owner != None` passes the static/tick/delete/object-flag predicate above, 
 3. Call `SetCollisionSize` on a `PawnInteractionProxy` overlapping another player pawn: expect `Touching` to gain the
    overlapping pawn and `Touch` to fire on both actors; shrink radius below separation and expect `UnTouch` and removal
    from `Touching`.
-4. Call `PrimitiveComponent.SetScale` on an attached component of a `bStatic` or `bTickIsDisabled` actor vs a CDO
-   (`RF_ClassDefaultObject`): expect `bNeedsUpdateTransform` cleared after `ForceUpdateComponents(false)` on the live
-   actor and left `true` on the CDO.
+4. Call `PrimitiveComponent.SetScale` on an attached component of a `bStatic` or `bTickIsDisabled` actor vs a class
+   default object: expect `bNeedsUpdateTransform` cleared after `ForceUpdateComponents(false)` on the live actor and
+   left `true` on the class default object.

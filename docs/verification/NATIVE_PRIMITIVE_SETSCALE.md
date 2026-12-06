@@ -81,8 +81,7 @@ there. The preflight is write-free, load-free and draw-free. Each refusal comes 
   same scale. Expect `Scale` written and the flag set on a change, and nothing on the same value.
 
 **Read since (2026-12-05, decision `2026-12-05-107`):** [NATIVE_ATTR_BALANCED_AND_WORLD_MISC_GAPS.md](NATIVE_ATTR_BALANCED_AND_WORLD_MISC_GAPS.md)
-section 5 closes all three open items: names the exact `Owner` object-flag exclusion (`RF_PendingKill`,
-`RF_ClassDefaultObject`, `RF_ArchetypeObject`), explains the 16-byte layout shift (16-byte SIMD alignment of
-`_LocalToWorld` and `CachedParentToWorld`), and audits all 6 `PrimitiveComponent.UpdateTransform` bodies (79 primitives)
+section 5 closes all three open items: names the exact `Owner` object-flag exclusion (pending-kill, class-default-object,
+archetype), explains the 16-byte layout shift (16-byte alignment of `_LocalToWorld` and `CachedParentToWorld`), and audits all 6 `PrimitiveComponent.UpdateTransform` bodies (79 primitives)
 and all 23 `Actor.ForceUpdateComponents(false)` bodies (322 actors), reclassifying all four `primitive_scale.rs`
 `NotRead` stops to host residency / `NotPorted` / `LayerAbsent` boundaries (all `UNVERIFIED` in the running game).
