@@ -5930,12 +5930,47 @@ fn sol_r4_high1_refresh_refuses_transitive_simple_math_to_manufacturer_scripted_
     let pawn_ctx = h.vm.instantiate(h.pawn_ctx_c, "PawnCtx_Transitive").unwrap();
     let maker_name = h.vm.space.names.intern("ToyMaker");
 
+    // For testing a MATCHING `Manufacturers[0].ValueIfMatched` branch, define a resident WillowWeapon carrying
+    // `DefinitionData.ManufacturerDefinition` named `ToyMaker`, reachable via `Engine.WeaponAttributeContextResolver`.
+    let def_data_s = reg_struct(
+        &mut h.vm.space,
+        "WillowGame.WeaponDefinitionData",
+        vec![("ManufacturerDefinition", PropKind::Object { class: h.object_c })],
+    );
+    let eng_weapon_c = reg_class(&mut h.vm.space, "Engine.Weapon", Some(h.object_c), vec![]);
+    let willow_weapon_c = reg_class(
+        &mut h.vm.space,
+        "WillowGame.WillowWeapon",
+        Some(eng_weapon_c),
+        vec![("DefinitionData", PropKind::Struct(def_data_s))],
+    );
+    let weapon_ctx_c = reg_class(
+        &mut h.vm.space,
+        "Engine.WeaponAttributeContextResolver",
+        Some(h.object_c),
+        vec![],
+    );
+    let weapon_ctx = h.vm.instantiate(weapon_ctx_c, "WeaponCtx_Transitive").unwrap();
+    let maker_def = h.vm.instantiate(h.object_c, "ToyMaker").unwrap();
+    let weapon = h.vm.instantiate(willow_weapon_c, "TestGun_Transitive").unwrap();
+    h.set(weapon, "DefinitionData", Value::structure(def_data_s, vec![Value::Object(Some(maker_def))]));
+    let weapon_pawn_c = reg_class(
+        &mut h.vm.space,
+        "Test.WeaponHoldingPawn",
+        Some(h.pawn_c),
+        vec![("Weapon", PropKind::Object { class: eng_weapon_c })],
+    );
+    let weapon_pawn = h.vm.instantiate(weapon_pawn_c, "WeaponPawn_Transitive").unwrap();
+    h.set(weapon_pawn, "MoveSpeed", Value::Float(100.0));
+    h.set(weapon_pawn, "MoveSpeedBaseValue", Value::Float(100.0));
+    h.set(weapon_pawn, "Weapon", Value::Object(Some(weapon)));
+
     // 1. Manufacturer.ValueIfNotMatched -> scripted
     let mfr_fallback_r = h.vm.instantiate(mfr_c, "MfrVR_Fallback").unwrap();
     h.set(mfr_fallback_r, "Manufacturers", Value::array(vec![]));
     h.set(mfr_fallback_r, "ValueIfNotMatched", scripted_init.clone());
 
-    // 2. Manufacturer.Manufacturers[0].ValueIfMatched -> scripted
+    // 2. Manufacturer.Manufacturers[0].ValueIfMatched -> scripted (evaluated on matching WillowWeapon)
     let mfr_matched_r = h.vm.instantiate(mfr_c, "MfrVR_Matched").unwrap();
     let mfr_entry = Value::structure(mfr_entry_s, vec![Value::Name(maker_name), scripted_init.clone()]);
     h.set(mfr_matched_r, "Manufacturers", Value::array(vec![mfr_entry]));
@@ -5954,14 +5989,16 @@ fn sol_r4_high1_refresh_refuses_transitive_simple_math_to_manufacturer_scripted_
     );
     h.set(cond_r, "ValueExpressions", cond_data);
 
-    for (label, mid_vr) in [
-        ("SimpleMath->Manufacturer(ValueIfNotMatched)", mfr_fallback_r),
-        ("SimpleMath->Manufacturer(ValueIfMatched)", mfr_matched_r),
-        ("SimpleMath->WeaponType(ValueIfNotMatched)", wt_fallback_r),
-        ("SimpleMath->Conditional(DefaultBaseValue)", cond_r),
+    for (label, mid_ctx, mid_vr, instigator) in [
+        ("SimpleMath->Manufacturer(ValueIfNotMatched)", pawn_ctx, mfr_fallback_r, h.pawn),
+        ("SimpleMath->Manufacturer(ValueIfMatched)", weapon_ctx, mfr_matched_r, weapon_pawn),
+        ("SimpleMath->WeaponType(ValueIfNotMatched)", pawn_ctx, wt_fallback_r, h.pawn),
+        ("SimpleMath->Conditional(DefaultBaseValue)", pawn_ctx, cond_r, h.pawn),
     ] {
+        h.set(h.controller, "Pawn", Value::Object(Some(instigator)));
+        h.set(skill, "SkillInstigator", Value::Object(Some(instigator)));
         let mid_attr = h.vm.instantiate(h.attr_def_c, &format!("Attr_Mid_{label}")).unwrap();
-        h.set(mid_attr, "ContextResolverChain", Value::array(vec![Value::Object(Some(pawn_ctx))]));
+        h.set(mid_attr, "ContextResolverChain", Value::array(vec![Value::Object(Some(mid_ctx))]));
         h.set(mid_attr, "ValueResolverChain", Value::array(vec![Value::Object(Some(mid_vr))]));
 
         let math_r = h.vm.instantiate(math_c, &format!("MathVR_Trans_{label}")).unwrap();
@@ -6013,4 +6050,257 @@ fn sol_r4_high1_refresh_refuses_transitive_simple_math_to_manufacturer_scripted_
             "{label}: old modifier must remain attached on transitive refusal"
         );
     }
+}
+
+/// Sol r5 High #1 (#859): `Manufacturer` and `WeaponType` selector preflight mirrors runtime branch-selection reads
+/// under `read_only_load_free`:
+/// 1. A resident `WillowWeapon` pointing to an unloaded `WeaponTypeDefinition` refuses write-free BEFORE Step 5.1
+///    detaches active modifiers (0 writes, 0 loads, `WeaponTypeDefinition` stays unloaded).
+/// 2. A non-weapon `Pawn` context with a scripted `ValueIfMatched` and valid constant `ValueIfNotMatched` is NOT
+///    falsely rejected by preflight and refreshes cleanly using `ValueIfNotMatched`.
+#[test]
+fn sol_r5_high1_selector_preflight_checks_weapon_type_residency_and_allows_unmatched_scripted_branch() {
+    use ow_defs::identity::IdentityPolicy;
+    use ow_package::testkit::script::ScriptToy;
+
+    let dir = std::env::temp_dir().join(format!("ow_sol_r5_h1_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let wt_bytes = {
+        let mut t = ScriptToy::with_imports(&["Class", "ObjectProperty", "ByteProperty"]);
+        let object = t.class("Object", 0);
+        let wt_def_cls = t.class("WeaponTypeDef", object);
+        t.prop("Byte", wt_def_cls, "WeaponType", 0, 0);
+        let holder_cls = t.class("Holder", object);
+        t.prop("Object", holder_cls, "WT", 0, wt_def_cls);
+        let mut wt_body = 0i32.to_le_bytes().to_vec();
+        wt_body.extend_from_slice(&t.none);
+        let toy_wt = t.p.add_export(wt_def_cls, "ToyWeaponType", wt_body);
+        let mut holder_body = 0i32.to_le_bytes().to_vec();
+        holder_body.extend(t.p.object_tag("WT", toy_wt));
+        holder_body.extend_from_slice(&t.none);
+        t.p.add_export(holder_cls, "ToyHolder", holder_body);
+        t.build()
+    };
+
+    {
+        let mut h = Harness::new(ParityMode::Off);
+        h.vm.defs = DefStore::from_synthetic(
+            &dir,
+            &[("GD_Wt.upk", wt_bytes.as_slice())],
+            IdentityPolicy::FirstInScanOrder,
+            ParityMode::Off,
+        )
+        .unwrap();
+
+        let holder_cls = h.vm.defs.class_id(&mut h.vm.space, "GD_Wt.Holder").unwrap();
+        let wt_def_cls = h.vm.defs.class_id(&mut h.vm.space, "GD_Wt.WeaponTypeDef").unwrap();
+        let holder_path = ObjectPath::parse("GD_Wt.ToyHolder").unwrap();
+        let holder = h.vm.defs.find(&mut h.vm.space, &holder_path).unwrap().unwrap();
+        let p_wt = h.vm.space.prop(holder_cls, "WT").unwrap();
+        let unloaded_wt = match h.vm.space.read(holder, PropAddr::scalar(p_wt)).unwrap() {
+            Value::Object(Some(o)) => *o,
+            other => panic!("expected unloaded WeaponTypeDefinition handle, got {other:?}"),
+        };
+        assert!(h.vm.defs.is_unloaded(&h.vm.space, unloaded_wt), "ToyWeaponType must start unloaded");
+
+        let speed_attr = h.make_pawn_attr("Attr_Speed", "MoveSpeed", false);
+        let eff = h.make_effect_data(Some(speed_attr), 1, 1, true, 1, 1, 15.0, 0.0);
+        let def = h.make_skill_def("SkillDef_SelectorBranch");
+        h.set(def, "SkillEffectDefinitions", Value::array(vec![eff]));
+        let skill = h.make_skill("Skill_SelectorBranch", def, 1);
+        assert!(skill_activate(&mut h.vm, skill).unwrap());
+        assert_eq!(h.get(h.pawn, "MoveSpeed"), Value::Float(115.0));
+
+        // Build Weapon + WeaponHoldingPawn + WeaponAttributeContextResolver.
+        let def_data_s = reg_struct(
+            &mut h.vm.space,
+            "WillowGame.WeaponDefinitionData",
+            vec![
+                ("ManufacturerDefinition", PropKind::Object { class: h.object_c }),
+                ("WeaponTypeDefinition", PropKind::Object { class: wt_def_cls }),
+            ],
+        );
+        let eng_weapon_c = reg_class(&mut h.vm.space, "Engine.Weapon", Some(h.object_c), vec![]);
+        let willow_weapon_c = reg_class(
+            &mut h.vm.space,
+            "WillowGame.WillowWeapon",
+            Some(eng_weapon_c),
+            vec![("DefinitionData", PropKind::Struct(def_data_s))],
+        );
+        let weapon_ctx_c = reg_class(
+            &mut h.vm.space,
+            "Engine.WeaponAttributeContextResolver",
+            Some(h.object_c),
+            vec![],
+        );
+        let weapon_ctx = h.vm.instantiate(weapon_ctx_c, "WeaponCtx_R5").unwrap();
+        let pawn_ctx = h.vm.instantiate(h.pawn_ctx_c, "PawnCtx_R5").unwrap();
+
+        let weapon = h.vm.instantiate(willow_weapon_c, "ResidentGun_R5").unwrap();
+        h.set(
+            weapon,
+            "DefinitionData",
+            Value::structure(def_data_s, vec![Value::Object(None), Value::Object(Some(unloaded_wt))]),
+        );
+        let weapon_pawn_c = reg_class(
+            &mut h.vm.space,
+            "Test.WeaponPawnR5",
+            Some(h.pawn_c),
+            vec![("Weapon", PropKind::Object { class: eng_weapon_c })],
+        );
+        let weapon_pawn = h.vm.instantiate(weapon_pawn_c, "WeaponPawn_R5").unwrap();
+        h.set(weapon_pawn, "MoveSpeed", Value::Float(100.0));
+        h.set(weapon_pawn, "MoveSpeedBaseValue", Value::Float(100.0));
+        h.set(weapon_pawn, "Weapon", Value::Object(Some(weapon)));
+
+        let wt_entry_s = reg_struct(
+            &mut h.vm.space,
+            "WillowGame.WeaponTypeAttributeValueResolver.WeaponTypeValueData",
+            vec![
+                ("WeaponType", PropKind::Byte { enum_: None }),
+                ("ValueIfMatched", PropKind::Struct(h.init_data_s)),
+            ],
+        );
+        let wt_c = reg_class(
+            &mut h.vm.space,
+            "WillowGame.WeaponTypeAttributeValueResolver",
+            Some(h.object_c),
+            vec![
+                ("WeaponTypes", PropKind::Array(Box::new(PropKind::Struct(wt_entry_s)))),
+                ("ValueIfNotMatched", PropKind::Struct(h.init_data_s)),
+            ],
+        );
+        let mfr_entry_s = reg_struct(
+            &mut h.vm.space,
+            "WillowGame.ManufacturerAttributeValueResolver.ManufacturerValueData",
+            vec![
+                ("AssociatedManufacturerName", PropKind::Name),
+                ("ValueIfMatched", PropKind::Struct(h.init_data_s)),
+            ],
+        );
+        let mfr_c = reg_class(
+            &mut h.vm.space,
+            "WillowGame.ManufacturerAttributeValueResolver",
+            Some(h.object_c),
+            vec![
+                ("Manufacturers", PropKind::Array(Box::new(PropKind::Struct(mfr_entry_s)))),
+                ("ValueIfNotMatched", PropKind::Struct(h.init_data_s)),
+            ],
+        );
+        let const_init = Value::structure(
+            h.init_data_s,
+            vec![Value::Float(4.0), Value::Object(None), Value::Object(None), Value::Float(1.0)],
+        );
+
+        // Case 1: Resident weapon pointing to unloaded `WeaponTypeDefinition` must refuse BEFORE Step 5.1 detachment.
+        let wt_unloaded_r = h.vm.instantiate(wt_c, "WtVR_Unloaded").unwrap();
+        h.set(wt_unloaded_r, "WeaponTypes", Value::array(vec![]));
+        h.set(wt_unloaded_r, "ValueIfNotMatched", const_init.clone());
+        let wt_attr = h.vm.instantiate(h.attr_def_c, "Attr_WtUnloaded").unwrap();
+        h.set(wt_attr, "ContextResolverChain", Value::array(vec![Value::Object(Some(weapon_ctx))]));
+        h.set(wt_attr, "ValueResolverChain", Value::array(vec![Value::Object(Some(wt_unloaded_r))]));
+
+        h.set(h.controller, "Pawn", Value::Object(Some(weapon_pawn)));
+        h.set(skill, "SkillInstigator", Value::Object(Some(weapon_pawn)));
+        let mut rows = h.get(skill, "SkillEffects").elements().unwrap().to_vec();
+        let mut app_sv = rows[0].as_struct().unwrap().clone();
+        let mut ed_sv = app_sv.fields[0].as_struct().unwrap().clone();
+        ed_sv.fields[8] = Value::structure(
+            h.init_data_s,
+            vec![Value::Float(0.0), Value::Object(Some(wt_attr)), Value::Object(None), Value::Float(1.0)],
+        );
+        app_sv.fields[0] = Value::Struct(Rc::new(ed_sv));
+        rows[0] = Value::Struct(Rc::new(app_sv));
+        h.set(skill, "SkillEffects", Value::array(rows));
+
+        let before_writes = h.vm.space.heap.committed_writes();
+        let before_loads = h.vm.defs.load_transitions();
+        let err = skill_force_refresh(&mut h.vm, skill).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                VmError::NotYet(ref n)
+                    if n.missing == Missing::NotRead
+                        && !n.what.starts_with(ow_core::notyet::PARTIAL_WRITES_PREFIX)
+            ),
+            "unloaded WeaponTypeDefinition must refuse write-free NotRead before detachment, got {err:?}"
+        );
+        assert_eq!(h.vm.space.heap.committed_writes(), before_writes, "0 writes before refusal");
+        assert_eq!(h.vm.defs.load_transitions(), before_loads, "0 loads before refusal");
+        assert!(h.vm.defs.is_unloaded(&h.vm.space, unloaded_wt), "WeaponTypeDefinition must stay unloaded");
+        assert_eq!(
+            h.get(h.pawn, "MoveSpeed"),
+            Value::Float(115.0),
+            "existing modifier on pawn must remain attached"
+        );
+
+        // Case 2: Non-weapon pawn context with a SCRIPTED `ValueIfMatched` and valid constant `ValueIfNotMatched`
+        // must NOT be falsely rejected by preflight — ForceRefresh succeeds using `ValueIfNotMatched` (+4 -> 104.0).
+        let proj_ctx_c = reg_class(
+            &mut h.vm.space,
+            "Engine.ProjectileAttributeContextResolver",
+            Some(h.object_c),
+            vec![],
+        );
+        let proj_ctx = h.vm.instantiate(proj_ctx_c, "ProjCtx_Unmatched").unwrap();
+        let val_r = h.vm.instantiate(h.prop_val_c, "PropVR_Unmatched").unwrap();
+        let missing_name = h.vm.space.names.intern("NoSuchProp");
+        h.set(val_r, "PropertyName", Value::Name(missing_name));
+        let scripted_attr = h.vm.instantiate(h.attr_def_c, "Attr_ScriptedUnmatched").unwrap();
+        h.set(scripted_attr, "ContextResolverChain", Value::array(vec![Value::Object(Some(proj_ctx))]));
+        h.set(scripted_attr, "ValueResolverChain", Value::array(vec![Value::Object(Some(val_r))]));
+        let scripted_init = Value::structure(
+            h.init_data_s,
+            vec![Value::Float(0.0), Value::Object(Some(scripted_attr)), Value::Object(None), Value::Float(1.0)],
+        );
+
+        let maker_name = h.vm.space.names.intern("ToyMaker");
+        let mfr_unmatched_r = h.vm.instantiate(mfr_c, "MfrVR_UnmatchedScripted").unwrap();
+        h.set(
+            mfr_unmatched_r,
+            "Manufacturers",
+            Value::array(vec![Value::structure(mfr_entry_s, vec![Value::Name(maker_name), scripted_init.clone()])]),
+        );
+        h.set(mfr_unmatched_r, "ValueIfNotMatched", const_init.clone());
+
+        let wt_unmatched_r = h.vm.instantiate(wt_c, "WtVR_UnmatchedScripted").unwrap();
+        h.set(
+            wt_unmatched_r,
+            "WeaponTypes",
+            Value::array(vec![Value::structure(wt_entry_s, vec![Value::Byte(1), scripted_init])]),
+        );
+        h.set(wt_unmatched_r, "ValueIfNotMatched", const_init);
+
+        h.set(h.controller, "Pawn", Value::Object(Some(h.pawn)));
+        h.set(skill, "SkillInstigator", Value::Object(Some(h.pawn)));
+
+        for (label, vr) in [("Manufacturer", mfr_unmatched_r), ("WeaponType", wt_unmatched_r)] {
+            let attr = h.vm.instantiate(h.attr_def_c, &format!("Attr_PawnFallback_{label}")).unwrap();
+            h.set(attr, "ContextResolverChain", Value::array(vec![Value::Object(Some(pawn_ctx))]));
+            h.set(attr, "ValueResolverChain", Value::array(vec![Value::Object(Some(vr))]));
+
+            let mut rows = h.get(skill, "SkillEffects").elements().unwrap().to_vec();
+            let mut app_sv = rows[0].as_struct().unwrap().clone();
+            let mut ed_sv = app_sv.fields[0].as_struct().unwrap().clone();
+            ed_sv.fields[8] = Value::structure(
+                h.init_data_s,
+                vec![Value::Float(0.0), Value::Object(Some(attr)), Value::Object(None), Value::Float(1.0)],
+            );
+            app_sv.fields[0] = Value::Struct(Rc::new(ed_sv));
+            rows[0] = Value::Struct(Rc::new(app_sv));
+            h.set(skill, "SkillEffects", Value::array(rows));
+
+            skill_force_refresh(&mut h.vm, skill).unwrap_or_else(|e| {
+                panic!("{label}: pawn context with unmatched scripted ValueIfMatched must succeed via ValueIfNotMatched, got {e:?}")
+            });
+            assert_eq!(
+                h.get(h.pawn, "MoveSpeed"),
+                Value::Float(104.0),
+                "{label}: ValueIfNotMatched (+4.0) must apply cleanly on non-weapon pawn context"
+            );
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
