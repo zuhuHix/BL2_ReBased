@@ -122,9 +122,9 @@ fn functions(e: &mut Env) -> (FuncId, FuncId) {
     (a, b)
 }
 
-/// Step 2: a class table without the helper class is the named `NotRead` (a port state), under both keys.
+/// Step 2: a class table without the helper class is the named `NotPorted` (a port state), under both keys.
 #[test]
-fn no_helper_class_is_not_read() {
+fn no_helper_class_is_not_ported() {
     let mut e = env(false, None);
     let (a, b) = functions(&mut e);
     let p = make(&mut e.vm, e.player, "Maya_1");
@@ -133,7 +133,7 @@ fn no_helper_class_is_not_read() {
     for f in [a, b] {
         let err = e.vm.call(f, Some(p), vec![]).unwrap_err();
         let VmError::NotYet(n) = &err else { panic!("{err:?}") };
-        assert!(matches!(n.missing, Missing::NotRead), "{n:?}");
+        assert!(matches!(n.missing, Missing::NotPorted), "{n:?}");
         assert_eq!(n.what, NO_HELPER);
     }
 }
@@ -293,11 +293,11 @@ fn lazy_vm(nested: bool, helper_package: bool) -> (Vm, PathBuf, ObjRef, ClassId,
     (vm, dir, target, pawn, player)
 }
 
-/// Step 3, the slice's stop: a `BodyClass` the store has not loaded is the named `NotRead`, with the record and the
+/// Step 3, the slice's stop: a `BodyClass` the store has not loaded is the named `NotPorted`, with the record and the
 /// handle's full path as the store names it, no prefix, and the handle still unloaded. Both a plain file and a package
 /// cooked into another file (review r2 of #522: no `Startup.` prefix).
 #[test]
-fn an_unloaded_body_class_is_not_read_and_stays_unloaded() {
+fn an_unloaded_body_class_is_not_ported_and_stays_unloaded() {
     for nested in [false, true] {
         let (mut vm, dir, target, pawn, player) = lazy_vm(nested, false);
         let a = native(&mut vm, "WillowGame.WillowPawn.InitializePawnMeshes", pawn);
@@ -308,7 +308,7 @@ fn an_unloaded_body_class_is_not_read_and_stays_unloaded() {
         for f in [a, b] {
             let err = vm.call(f, Some(maya), vec![]).unwrap_err();
             let VmError::NotYet(n) = &err else { panic!("{err:?}") };
-            assert!(matches!(n.missing, Missing::NotRead), "{n:?}");
+            assert!(matches!(n.missing, Missing::NotPorted), "{n:?}");
             assert_eq!(n.what, lazy_body_class("GD_ToyBody.Target"), "nested {nested}");
             assert_eq!(n.record, RECORD);
             assert!(!ow_core::notyet::is_partial_writes(&n.what));
@@ -319,7 +319,7 @@ fn an_unloaded_body_class_is_not_read_and_stays_unloaded() {
     }
 }
 
-/// Step 2 with the helper held by a package but not in the class table (review r2 of #522): still the named `NotRead`,
+/// Step 2 with the helper held by a package but not in the class table (review r2 of #522): still the named `NotPorted`,
 /// the class is not loaded by the lookup, and the lazy body class stays unloaded.
 #[test]
 fn a_helper_only_in_a_package_is_not_loaded_by_the_lookup() {
@@ -331,7 +331,7 @@ fn a_helper_only_in_a_package_is_not_loaded_by_the_lookup() {
     set(&mut vm, maya, "BodyClass", Value::Object(Some(target)));
     let err = vm.call(a, Some(maya), vec![]).unwrap_err();
     let VmError::NotYet(n) = &err else { panic!("{err:?}") };
-    assert!(matches!(n.missing, Missing::NotRead), "{n:?}");
+    assert!(matches!(n.missing, Missing::NotPorted), "{n:?}");
     assert_eq!(n.what, NO_HELPER);
     assert!(vm.space.classes.by_path(HELPER).is_none(), "the lookup loaded nothing");
     assert!(vm.defs.is_unloaded(&vm.space, target), "the body class was not loaded either");
@@ -339,7 +339,7 @@ fn a_helper_only_in_a_package_is_not_loaded_by_the_lookup() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Step 2 before step 3 (review r2 of #522): a missing helper is the named `NotRead` on a pawn with no BodyClass too.
+/// Step 2 before step 3 (review r2 of #522): a missing helper is the named `NotPorted` on a pawn with no BodyClass too.
 #[test]
 fn a_missing_helper_wins_over_a_none_body_class() {
     let mut e = env(false, None);
@@ -348,6 +348,7 @@ fn a_missing_helper_wins_over_a_none_body_class() {
     for f in [a, b] {
         let err = e.vm.call(f, Some(p), vec![]).unwrap_err();
         let VmError::NotYet(n) = &err else { panic!("{err:?}") };
+        assert!(matches!(n.missing, Missing::NotPorted), "{n:?}");
         assert_eq!(n.what, NO_HELPER);
     }
 }
@@ -367,4 +368,148 @@ fn a_root_motion_body_class_meets_the_build_s_preflight_first() {
     let err = e.vm.call(a, Some(p), vec![]).unwrap_err();
     assert!(matches!(&err, VmError::Script { function, .. } if function == crate::world::body_composition::UNIT), "{err:?}");
     assert_eq!(e.vm.space.heap.committed_writes(), before, "write-free");
+}
+
+/// Hardening: fixed-array `BodyClass[2]` refuses with `VmError::Script` (write-free), and a non-resident receiver
+/// refuses with `NotYet { NotPorted }` (write-free, load-free).
+#[test]
+fn non_scalar_body_class_and_non_resident_receiver_refuse_write_free() {
+    let mut e = env(true, None);
+    let (a, _) = functions(&mut e);
+    let obj_cls = e.vm.space.classes.by_path("Core.Object").unwrap();
+    let bad_pawn_cls = e
+        .vm
+        .space
+        .classes
+        .define(
+            "Test.BadArrayBodyClassPawn",
+            Some(e.pawn),
+            vec![
+                PropertyDecl::new(e.vm.space.names.intern("BodyClass"), PropKind::Object { class: obj_cls })
+                    .with_array_dim(2),
+            ],
+        )
+        .unwrap();
+    let bad_p = make(&mut e.vm, bad_pawn_cls, "BadPawn");
+    let before = e.vm.space.heap.committed_writes();
+    let err = e.vm.call(a, Some(bad_p), vec![]).unwrap_err();
+    assert!(matches!(err, VmError::Script { .. }), "fixed-array BodyClass must be Script error, got {err:?}");
+    assert_eq!(e.vm.space.heap.committed_writes(), before);
+
+    let cold_p = make(&mut e.vm, e.player, "ColdPawn");
+    e.vm.space.heap.get_mut(cold_p).unwrap().slots.clear();
+    let before = e.vm.space.heap.committed_writes();
+    let err = e.vm.call(a, Some(cold_p), vec![]).unwrap_err();
+    assert!(
+        matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotPorted),
+        "short-slot receiver must be NotPorted, got {err:?}"
+    );
+    assert_eq!(e.vm.space.heap.committed_writes(), before);
+}
+
+/// Skipped-on-decode properties (direct `BodyClass` and nested `BodyComposition.Attachments`) refuse write-free
+/// with `NotYet { NotRead }` instead of silently falling back to empty/default no-ops.
+#[test]
+fn skipped_properties_refuse_write_free_with_not_read() {
+    use ow_core::ObjectPath;
+    use ow_defs::identity::IdentityPolicy;
+    use ow_package::testkit::reflect::{toy_array_of, toy_struct};
+    use ow_package::testkit::script::{FunctionSpec, ScriptToy};
+    use ow_package::testkit::{Export, ints};
+
+    const IMP: [&str; 8] = [
+        "Class",
+        "Function",
+        "ScriptStruct",
+        "ObjectProperty",
+        "BoolProperty",
+        "IntProperty",
+        "StructProperty",
+        "ArrayProperty",
+    ];
+    const NATIVE_F: u32 = 0x400 | 0x20000;
+
+    let mut eng = ScriptToy::with_imports(&IMP);
+    let obj = eng.class("Object", 0);
+    let _helper = eng.class("InstanceDataHelper", obj);
+    let eng_bytes = eng.build();
+
+    let mut wg = ScriptToy::with_imports(&IMP);
+    let eng_pkg = wg.p.add_import("Core", "Package", 0, "Engine");
+    let obj_imp = wg.p.add_import("Core", "Class", eng_pkg, "Object");
+    let body_c = wg.class("BodyClassDefinition", obj_imp);
+    let comp_s = toy_struct(&mut wg, body_c, "BodyComp", None);
+    toy_array_of(&mut wg, comp_s, "Attachments", "Object", obj_imp);
+    wg.prop("Struct", body_c, "BodyComposition", 0, comp_s);
+    wg.prop("Bool", body_c, "UseRootMotion", 0, 0);
+    let pawn_c = wg.class("WillowPawn", obj_imp);
+    wg.prop("Object", pawn_c, "BodyClass", 0, body_c);
+    wg.function(
+        pawn_c,
+        "InitializePawnMeshes",
+        &[],
+        None,
+        &[],
+        &FunctionSpec::new(NATIVE_F, "InitializePawnMeshes"),
+        |_| None,
+    );
+
+    // 1. Direct skip on Pawn.BodyClass (IntProperty for ObjectProperty).
+    let mut p_skip = ints(&[0]);
+    p_skip.extend(wg.p.tag("BodyClass", "IntProperty", &9i32.to_le_bytes()));
+    p_skip.extend_from_slice(&wg.none);
+    wg.p.add_export(pawn_c, "PawnSkippedBody", p_skip);
+
+    // 2. Inherited archetype skip on BodyClass.BodyComposition (nested Attachments wrong type IntProperty).
+    let mut bc_inner = Vec::new();
+    bc_inner.extend(wg.p.tag("Attachments", "IntProperty", &3i32.to_le_bytes()));
+    bc_inner.extend_from_slice(&wg.none);
+    let mut b_arch = ints(&[0]);
+    b_arch.extend(wg.p.struct_tag("BodyComposition", "BodyComp", &bc_inner));
+    b_arch.extend_from_slice(&wg.none);
+    let arch = wg.p.add_export(body_c, "BodyArchSkippedComp", b_arch);
+    let mut b_child = ints(&[0]);
+    b_child.extend_from_slice(&wg.none);
+    let mut b_child_exp = Export::new(body_c, "BodyChildInheritComp", b_child);
+    b_child_exp.archetype = arch;
+    let bc_ref = wg.p.add_export_with(b_child_exp);
+
+    let mut p_clean = ints(&[0]);
+    p_clean.extend(wg.p.object_tag("BodyClass", bc_ref));
+    p_clean.extend_from_slice(&wg.none);
+    wg.p.add_export(pawn_c, "PawnWithSkippedComp", p_clean);
+
+    let wg_bytes = wg.build();
+    let dir = std::env::temp_dir().join(format!("ow-world-pawn-meshes-skip-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let defs = DefStore::from_synthetic(
+        &dir,
+        &[("Engine.upk", eng_bytes.as_slice()), ("WillowGame.upk", wg_bytes.as_slice())],
+        IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+    )
+    .unwrap();
+    let mut vm = Vm::new(ObjectSpace::new(), defs, Rc::new(AttributeSystem::new_empty()), ParityMode::Off);
+    for c in ["Engine.InstanceDataHelper", "WillowGame.WillowPawn", "WillowGame.BodyClassDefinition"] {
+        vm.find_class(c).unwrap();
+    }
+    register(&mut vm).unwrap();
+    let f = vm.find_function("WillowGame.WillowPawn.InitializePawnMeshes").unwrap();
+
+    // Case 1: direct skip on BodyClass.
+    let p1 = vm.defs.find(&mut vm.space, &ObjectPath::parse("WillowGame.PawnSkippedBody").unwrap()).unwrap().unwrap();
+    let w0 = vm.space.heap.committed_writes();
+    let err = vm.call(f, Some(p1), vec![]).unwrap_err();
+    assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead), "BodyClass skip: {err:?}");
+    assert_eq!(vm.space.heap.committed_writes(), w0);
+
+    // Case 2: inherited nested skip on BodyComposition.Attachments.
+    let _ = vm.defs.find(&mut vm.space, &ObjectPath::parse("WillowGame.BodyChildInheritComp").unwrap()).unwrap().unwrap();
+    let p2 = vm.defs.find(&mut vm.space, &ObjectPath::parse("WillowGame.PawnWithSkippedComp").unwrap()).unwrap().unwrap();
+    let w0 = vm.space.heap.committed_writes();
+    let err = vm.call(f, Some(p2), vec![]).unwrap_err();
+    assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead), "BodyComposition skip: {err:?}");
+    assert_eq!(vm.space.heap.committed_writes(), w0);
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

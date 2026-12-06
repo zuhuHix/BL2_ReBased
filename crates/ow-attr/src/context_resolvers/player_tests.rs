@@ -118,7 +118,7 @@ fn a_store_without_the_interfaces_package_is_not_yet() {
         let plain = s.w.obj(class, "TestPlain");
         match player_controller_of(s.w.parts(), plain) {
             Err(AttrError::NotYet(n)) => {
-                assert_eq!(n.missing, Missing::NotRead, "{mode:?}");
+                assert_eq!(n.missing, Missing::LayerAbsent("ow-defs"), "{mode:?}");
                 assert!(n.what.contains("WillowGame"), "{}", n.what);
             }
             other => panic!("{mode:?}: {other:?}"),
