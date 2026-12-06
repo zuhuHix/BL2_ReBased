@@ -449,42 +449,30 @@ pub fn fill_value(vm: &Vm, current: &Value, g: ObjRef, names: &[NameId]) -> Resu
     Ok(v)
 }
 
-/// A planned whole-slot write: the object, its `GestaltData` property, the new value, and whether the write replaces
-/// every member of the slot from clean inputs (clearing any prior skipped-decode taint on `object.prop`).
+/// A planned whole-slot write: the object, its `GestaltData` property and the new value.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SlotWrite {
     pub object: ObjRef,
     pub prop: ow_object::ids::PropId,
     pub value: Value,
-    pub clear_skipped: bool,
 }
 
 impl SlotWrite {
-    /// The single heap write, clearing any skipped-decode taint when the write replaces the entire slot cleanly.
+    /// The single heap write (a whole-slot `ObjectSpace::write` also supersedes any prior skipped-decode taint in
+    /// `DefStore::is_skipped_or_inherited` via the heap's whole-write counter).
     pub fn apply(self, vm: &mut Vm) -> Result<(), VmError> {
         vm.space.write(self.object, PropAddr::scalar(self.prop), self.value)?;
-        if self.clear_skipped {
-            vm.defs.clear_skipped_taint(self.object, self.prop);
-        }
         Ok(())
     }
 }
 
 /// `value` checked against `o`'s `GestaltData` declaration with the heap's own write rules, as the planned write.
-fn checked(
-    vm: &Vm,
-    o: ObjRef,
-    p: ow_object::ids::PropId,
-    kind: &PropKind,
-    value: Value,
-    what: &str,
-    clear_skipped: bool,
-) -> Result<SlotWrite, VmError> {
+fn checked(vm: &Vm, o: ObjRef, p: ow_object::ids::PropId, kind: &PropKind, value: Value, what: &str) -> Result<SlotWrite, VmError> {
     vm.space
         .heap
         .check_value(&vm.space.classes, kind, &value)
         .map_err(|e| bad(what, format!("the GestaltData write would be refused: {e}")))?;
-    Ok(SlotWrite { object: o, prop: p, value, clear_skipped })
+    Ok(SlotWrite { object: o, prop: p, value })
 }
 
 /// The fill's preflight (module documentation, steps 1 to 5) for component `c`, definition `g` and names `names`:
@@ -517,7 +505,7 @@ pub fn plan_fill(vm: &Vm, c: ObjRef, g: ObjRef, names: &[NameId]) -> Result<Slot
     }
     let current = vm.space.read(c, PropAddr::scalar(p))?.clone();
     let value = fill_value(vm, &current, g, names)?;
-    checked(vm, c, p, &kind, value, BUILD, false)
+    checked(vm, c, p, &kind, value, BUILD)
 }
 
 /// The copy's check 4 and write plan (module documentation): F1 on `this` (destination only needs layout, residency,
@@ -532,7 +520,7 @@ pub fn plan_copy(vm: &Vm, this: ObjRef, from: ObjRef) -> Result<SlotWrite, VmErr
     let from_class = vm.space.heap.get(from)?.class;
     let fp = vm.space.prop(from_class, "GestaltData").ok_or_else(|| bad(INIT, INIT_MISMATCH))?;
     let value = vm.space.read(from, PropAddr::scalar(fp))?.clone();
-    checked(vm, this, p, &kind, value, INIT, true)
+    checked(vm, this, p, &kind, value, INIT)
 }
 
 #[cfg(test)]

@@ -12,7 +12,7 @@
 use ow_object::ids::ObjRef;
 
 use crate::api::{AttrError, EvalCx, ValueResolver};
-use crate::eval::{byte, evaluate_value, required};
+use crate::eval::{byte, evaluate_value, preflight_value_on, required, resident_field_strict};
 use crate::registry::AttributeSystem;
 
 pub(crate) struct SimpleMath;
@@ -21,6 +21,31 @@ pub(crate) struct SimpleMath;
 const DIVIDE_EPSILON: f32 = 1e-8;
 
 impl ValueResolver for SimpleMath {
+    fn preflight_read_on(
+        &self,
+        sys: &AttributeSystem,
+        resolver: ObjRef,
+        context: ObjRef,
+        cx: &mut EvalCx<'_>,
+    ) -> Result<(), AttrError> {
+        let option = byte("Arg1Option", &resident_field_strict(cx, resolver, "Arg1Option")?)?;
+        let operand = byte("Operand", &resident_field_strict(cx, resolver, "Operand")?)?;
+        if operand > 3 {
+            return Err(outside("Operand", operand));
+        }
+        match option {
+            0 => {}
+            1 => {
+                let data = resident_field_strict(cx, resolver, "Arg1Attribute")?;
+                preflight_value_on(sys, &data, context, cx)?;
+            }
+            other => return Err(outside("Arg1Option", other)),
+        }
+        let data = resident_field_strict(cx, resolver, "Argument")?;
+        preflight_value_on(sys, &data, context, cx)?;
+        Ok(())
+    }
+
     fn value(
         &self,
         sys: &AttributeSystem,
