@@ -163,6 +163,20 @@ future Off implementations of all 19 remaining unread/partial/unported Link 14 n
 `Actor.Trace`'s `WillowPlayerPawn` source virtual (`T3` analysis closed; runtime refusal remains on `origin/main`
 awaiting implementation) and approved Hub rulings L14-R1..L14-R3 (Option A) (including `Actor.SetLocation` in
 `ResurrectAtLocation`). No code changed, so no measured number moved. UNVERIFIED in game. Decision `2026-12-05-11`.
+**ANALYST-ANIM-NODE-INIT-GAPS (2026-12-05, pc-hummer, docs only, on docs/native-anim-node-init-gaps from main
+ef0b55b3):** AI-assisted (Antigravity). NATIVE_ANIM_NODE_INIT_GAPS.md documents clean-room contracts for all remaining
+behavioural `NotRead` stops in `crates/ow-world/src/world/anim_node_init.rs` (runtime stops await the follow-up
+implementation lane): `ON_INIT` (confirmed `OnInit` event), `SEQUENCE_CHANGE` (`CachedBoneAtoms` clear +
+`AnimMetaData_SkelControl` / `AnimMetaData_SkelControlKeyFrame` cleanup on `MetaDataSkelControlList`), `CAMERA`
+(`StopCameraAnim` base vs `WillowAnimNodeSequence` override), `ADDITIVE_AUTO_NAME_ISSUING` (unconditional `"Add_None"` +
+`SetAddAnim`) and `ADDITIVE_LINKUP` (`AnimSet.GetMeshLinkupIndex` building `LinkupCache` / `BoneToTrackTable` /
+translation flags), `set_active_child` (`AnimNodeBlendList.SetActiveChild` shared by all 20 subclasses +
+`AnimNodeSlot.SetTargetAnim` shared by all 4 subclasses including `OnAnimEnd`), `ENTRY_WEIGHTS`
+(`AnimNodeSpecialMoveBlend` / `WillowAnimNode_WeaponRecoil` per-bone entry weight builder), and a complete 59-class
+`Engine.AnimNode` census across all nine cooked code packages (46 classes mapped to existing A-H/Slot with
+`WillowAnimNode_AddCameraBone` builder override, plus 13 classes across 12 dedicated Engine/WillowGame `InitAnim`
+overrides including `AnimNodeCrossfader` -> B). No code changed, so no measured number moved. UNVERIFIED in game.
+Decision `2026-12-05-35`.
 
 **ANALYST-ADD-HIT-LOCATION (2026-12-05, pc-hummer, docs only, on docs/native-add-hit-location from main ef0b55b3):**
 AI-assisted (Antigravity). NATIVE_ADD_HIT_LOCATION.md supplies clean-room evidence for follow-up Off implementations on
