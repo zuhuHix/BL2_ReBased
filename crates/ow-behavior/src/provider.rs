@@ -40,8 +40,7 @@
 
 use std::fmt;
 
-use ow_core::NotYet;
-use ow_core::PackageName;
+use ow_core::{NotYet, PackageName};
 use ow_defs::store::DefError;
 use ow_object::heap::{HeapError, ObjectSpace, Origin};
 use ow_object::ids::{ObjRef, PropAddr};
@@ -789,6 +788,165 @@ fn decode_values(vm: &Vm, out: &mut ProviderData) {
         sequence.variables = variables;
     }
     out.values_decoded = true;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Load-free payload preflight schema reading
+// ---------------------------------------------------------------------------------------------------------------
+
+/// One event entry's output variable links for load-free payload preflight.
+#[derive(Debug, Clone)]
+pub(crate) struct PayloadEvent {
+    pub(crate) name: String,
+    pub(crate) output_links: Vec<(i32, Vec<usize>)>,
+}
+
+/// One sequence's variable types and event output links for load-free payload preflight.
+#[derive(Debug, Clone)]
+pub(crate) struct PayloadSequence {
+    pub(crate) variable_types: Vec<String>,
+    pub(crate) events: Vec<PayloadEvent>,
+}
+
+/// Reads enum value names from `defs.packages()` without mutating `defs`: resolves the unique indexed path via
+/// [`ow_package::store::PackageStore::loaded_named`] (matching `PackageStore::load`'s `PackageNotFound` /
+/// `AmbiguousName` rules), reading in place when already cached and otherwise opening it in a throwaway
+/// `preview_clone` so the live package store is never mutated.
+fn enum_names_read_only(
+    defs: &ow_defs::DefStore,
+    package: &str,
+    enum_path: &str,
+) -> Result<Vec<String>, BehaviorError> {
+    let name = PackageName::parse(package).map_err(|e| data(format!("{package}: {e}")))?;
+    let store = defs.packages();
+    if let Some(id) = store
+        .loaded_named(&name)
+        .map_err(|e| BehaviorError::from(DefError::from(e)))?
+    {
+        let pkg = store.get(id);
+        let index = match pkg.find_export(enum_path)? {
+            Some(i) if i > 0 => i,
+            _ => return Err(data(format!("enum not found: {package}.{enum_path}"))),
+        };
+        return read_enum(pkg, index, enum_path);
+    }
+    let mut tmp = store.preview_clone();
+    let id = tmp
+        .load(&name)
+        .map_err(|e| BehaviorError::from(DefError::from(e)))?;
+    let pkg = tmp.get(id);
+    let index = match pkg.find_export(enum_path)? {
+        Some(i) if i > 0 => i,
+        _ => return Err(data(format!("enum not found: {package}.{enum_path}"))),
+    };
+    read_enum(pkg, index, enum_path)
+}
+
+/// Reads the effective event output variable-link schema of `definition` without mutating `vm` (takes shared `&Vm`).
+/// Uses [`ow_defs::DefStore::with_definition_preview`] so cold handles run ordinary loading on an isolated throwaway
+/// clone (preserving exact per-layer resolve budgets, class/struct defaults, archetypes, pending overlays, and exact
+/// `(PackageId, export_index)`) with zero mutations to live VM state.
+pub(crate) fn decode_payload_schema(
+    vm: &Vm,
+    definition: ObjRef,
+) -> Result<Vec<PayloadSequence>, BehaviorError> {
+    vm.space.heap.get(definition)?;
+    let path = vm
+        .defs
+        .handle_path(definition)
+        .unwrap_or_else(|| stock_path(vm, definition).unwrap_or_default());
+    let class = class_path_of(vm, definition)?;
+    if !PROVIDER_CLASSES.contains(&class.as_str()) {
+        return Err(data(format!("not a behavior provider: {path} ({class})")));
+    }
+
+    vm.defs
+        .with_definition_preview(&vm.space, definition, |space, defs, preview| -> Result<Vec<PayloadSequence>, BehaviorError> {
+            let variable_types = enum_names_read_only(defs, ENUM_PACKAGE, VARIABLE_TYPE_ENUM)?;
+            let link_types = enum_names_read_only(defs, ENUM_PACKAGE, LINK_TYPE_ENUM)?;
+            let entry = space.heap.get(preview)?;
+            let short_slots = space
+                .classes
+                .get_layout(entry.class)
+                .is_some_and(|l| entry.slots.len() < l.slot_count() as usize);
+            if short_slots {
+                return Err(NotYet::not_read(
+                    format!("behavior provider {path} is not resident (short slots)"),
+                    crate::kernel::RECORD_PARAMETERS,
+                )
+                .into());
+            }
+            let Some(Value::Array(items)) = property(space, preview, "BehaviorSequences")? else {
+                return Ok(Vec::new());
+            };
+            let mut out = Vec::with_capacity(items.len());
+            for item in items.iter() {
+                let seq_vars: Vec<String> = field(space, item, "VariableData")
+                    .and_then(Value::elements)
+                    .unwrap_or(&[])
+                    .iter()
+                    .map(|v| {
+                        field(space, v, "Type")
+                            .map_or_else(String::new, |t| name_at(&variable_types, integer(t)))
+                    })
+                    .collect();
+                let linked: Vec<i64> = field(space, item, "ConsolidatedLinkedVariables")
+                    .and_then(Value::elements)
+                    .unwrap_or(&[])
+                    .iter()
+                    .map(integer)
+                    .collect();
+                let mut all_links: Vec<(String, i32, Vec<usize>)> = Vec::new();
+                for value in field(space, item, "ConsolidatedVariableLinkData")
+                    .and_then(Value::elements)
+                    .unwrap_or(&[])
+                {
+                    let link_type = field(space, value, "VariableLinkType")
+                        .map_or_else(String::new, |v| name_at(&link_types, integer(v)));
+                    let connection =
+                        field(space, value, "ConnectionIndex").map_or(0, |v| integer(v) as i32);
+                    let (first, count) = unpack(space, field(space, value, "LinkedVariables"));
+                    let mut vars = Vec::new();
+                    if first + count <= linked.len() {
+                        for &v in &linked[first..first + count] {
+                            if let Ok(idx) = usize::try_from(v)
+                                && idx < seq_vars.len()
+                            {
+                                vars.push(idx);
+                            }
+                        }
+                    }
+                    all_links.push((link_type, connection, vars));
+                }
+                let mut events = Vec::new();
+                for event in field(space, item, "EventData2")
+                    .and_then(Value::elements)
+                    .unwrap_or(&[])
+                {
+                    let user = field(space, event, "UserData");
+                    let name = user
+                        .and_then(|u| field(space, u, "EventName"))
+                        .map(|v| text(space, v))
+                        .ok_or_else(|| data(format!("event without an EventName in {path}")))?;
+                    let (first, count) = unpack(space, field(space, event, "OutputVariables"));
+                    let output_links = if first + count <= all_links.len() {
+                        all_links[first..first + count]
+                            .iter()
+                            .filter(|(lt, _, _)| lt == "BVARLINK_Output")
+                            .map(|(_, conn, vars)| (*conn, vars.clone()))
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    events.push(PayloadEvent { name, output_links });
+                }
+                out.push(PayloadSequence {
+                    variable_types: seq_vars,
+                    events,
+                });
+            }
+            Ok(out)
+        })?
 }
 
 #[cfg(test)]
