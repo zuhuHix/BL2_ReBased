@@ -604,13 +604,15 @@ impl NativePack for Pack {
                     }
                 }
                 let mut cx = EvalCx::new(&mut *c.vm);
-                Ok(Value::Bool(sys.expressions_hold(
-                    &[data],
-                    ExprMode::And,
-                    source,
-                    None,
-                    &mut cx,
-                )?))
+                let holds = if require_resident {
+                    ow_attr::eval::load_free(
+                        ow_inventory::equip::particle_effect::GET_PARTICLE_EFFECT,
+                        || sys.expressions_hold(&[data], ExprMode::And, source, None, &mut cx),
+                    )?
+                } else {
+                    sys.expressions_hold(&[data], ExprMode::And, source, None, &mut cx)?
+                };
+                Ok(Value::Bool(holds))
             }),
         )?;
         // VehiclePassengerExpressionEvaluator.Evaluate: not in a vehicle gives bNotInVehicle. The in-vehicle branch

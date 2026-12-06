@@ -85,16 +85,29 @@ fn declares_body_pawn(cx: &mut EvalCx<'_>, source: ObjRef) -> Result<bool, AttrE
     let Some(key) = code.key_of(class) else {
         return Err(unknown(format!("the class {class_path} has no package export behind it")));
     };
-    let iface = match code.find_class(store, BODY_PAWN_INTERFACE) {
-        Ok(iface) => iface,
-        Err(ReflectError::ClassNotFound(_)) => return Ok(false),
-        Err(ReflectError::Store(StoreError::PackageNotFound(_))) if store.indexed_package_count() == 0 => {
-            return Ok(false);
+    let iface = if let Some(unit) = crate::eval::load_free_unit() {
+        match space.classes.by_path(BODY_PAWN_INTERFACE).and_then(|c| code.key_of(c)) {
+            Some(iface) => iface,
+            None => {
+                return Err(NotYet::not_read(
+                    format!("{unit}: interface class {BODY_PAWN_INTERFACE} is not loaded (a load is a write)"),
+                    RECORD,
+                )
+                .into());
+            }
         }
-        Err(ReflectError::Store(StoreError::PackageNotFound(name))) => {
-            return Err(unknown(format!("the package {name} is not in the store")));
+    } else {
+        match code.find_class(store, BODY_PAWN_INTERFACE) {
+            Ok(iface) => iface,
+            Err(ReflectError::ClassNotFound(_)) => return Ok(false),
+            Err(ReflectError::Store(StoreError::PackageNotFound(_))) if store.indexed_package_count() == 0 => {
+                return Ok(false);
+            }
+            Err(ReflectError::Store(StoreError::PackageNotFound(name))) => {
+                return Err(unknown(format!("the package {name} is not in the store")));
+            }
+            Err(e) => return Err(DefError::from(e).into()),
         }
-        Err(e) => return Err(DefError::from(e).into()),
     };
     match code.implements_declared(store, key, iface).map_err(DefError::from)? {
         Some(true) => Ok(true),

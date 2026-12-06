@@ -409,36 +409,48 @@ fn rule_engine(vm: &Vm, context: Option<ObjRef>) -> Result<Option<ObjRef>, VmErr
 /// write ([`WriteCounters::mark`]). Only the
 /// receiver and the chain's shape are checked up front; each conditional is checked when it is reached (note section
 /// 6, "Per conditional").
-pub fn evaluate(vm: &mut Vm, me: Option<ObjRef>, context: Option<ObjRef>) -> Result<bool, VmError> {
-    let mut active = Vec::new();
-    evaluate_with_active(vm, me, context, &mut active)
-}
+/// VM-scoped active `FlagExpressionEvaluator` evaluation path, shared across VM re-entry (e.g.,
+/// `Flag -> ExpressionTree -> same Flag` or `Flag -> CompoundExpressionEvaluator -> same Flag`) so mixed
+/// composite/flag cycles are rejected cleanly before overflowing the native stack.
+#[derive(Debug, Default)]
+struct ActiveFlagEvaluators(Vec<ObjRef>);
 
-fn evaluate_with_active(
-    vm: &mut Vm,
-    me: Option<ObjRef>,
-    context: Option<ObjRef>,
-    active: &mut Vec<ObjRef>,
-) -> Result<bool, VmError> {
-    if let Some(node) = me {
-        if active.contains(&node) {
-            return Err(script("a FlagExpressionEvaluator whose EvaluationExpression loops back on itself".to_string()));
+struct ActiveFlagPop(Rc<std::cell::RefCell<ActiveFlagEvaluators>>);
+
+impl Drop for ActiveFlagPop {
+    fn drop(&mut self) {
+        if let Ok(mut g) = self.0.try_borrow_mut() {
+            g.0.pop();
         }
-        active.push(node);
     }
-    let outcome = evaluate_body(vm, me, context, active);
-    if me.is_some() {
-        active.pop();
-    }
-    outcome
 }
 
-fn evaluate_body(
-    vm: &mut Vm,
-    me: Option<ObjRef>,
-    context: Option<ObjRef>,
-    active: &mut Vec<ObjRef>,
-) -> Result<bool, VmError> {
+pub fn evaluate(vm: &mut Vm, me: Option<ObjRef>, context: Option<ObjRef>) -> Result<bool, VmError> {
+    let _pop = match me {
+        Some(node) => {
+            let service = match vm.service::<ActiveFlagEvaluators>() {
+                Some(s) => s,
+                None => vm.add_service(ActiveFlagEvaluators::default())?,
+            };
+            {
+                let mut g = service
+                    .try_borrow_mut()
+                    .map_err(|_| VmError::ServiceBorrowed("ActiveFlagEvaluators"))?;
+                if g.0.contains(&node) {
+                    return Err(script(
+                        "a FlagExpressionEvaluator whose EvaluationExpression loops back on itself".to_string(),
+                    ));
+                }
+                g.0.push(node);
+            }
+            Some(ActiveFlagPop(service))
+        }
+        None => None,
+    };
+    evaluate_body(vm, me, context)
+}
+
+fn evaluate_body(vm: &mut Vm, me: Option<ObjRef>, context: Option<ObjRef>) -> Result<bool, VmError> {
     let (_, chain, operator) = chain_of(vm, me, context)?;
     let mut engine: Option<Option<ObjRef>> = None;
     provider_first(vm, &chain, context, &mut engine, operator)?;
@@ -478,7 +490,7 @@ fn evaluate_body(
                 if takes_store_path(vm, definition, engine.flatten())? {
                     return Err(not_read("a rule engine's own flag store".to_string()));
                 }
-                definition_answer(vm, definition, context, c.kind == 0, active)?
+                definition_answer(vm, definition, context, c.kind == 0)?
             }
         };
         result = if i == 0 {
@@ -677,7 +689,6 @@ fn definition_answer(
     definition: ObjRef,
     context: Option<ObjRef>,
     is_true: bool,
-    active: &mut Vec<ObjRef>,
 ) -> Result<bool, VmError> {
     // Step 1: a None context answers false, and nothing else runs.
     let Some(context) = context else {
@@ -697,7 +708,7 @@ fn definition_answer(
     }
     if let Some(expression) = object_field(vm, definition, "EvaluationExpression")? {
         load(vm, expression)?;
-        let answer = call_evaluate(vm, expression, Some(resolved), active)?;
+        let answer = call_evaluate(vm, expression, Some(resolved))?;
         if resolver.is_some() {
             return Err(NotYet::not_read("FlagDefinition: handing a computed answer to its value resolver", RECORD).into());
         }
@@ -957,15 +968,10 @@ fn function_update(
 }
 
 /// An expression's `Evaluate(context)` through the VM; a nested flag evaluator goes through this rule directly (with
-/// active-path cycle rejection). The counters see the writes of either.
-fn call_evaluate(
-    vm: &mut Vm,
-    expression: ObjRef,
-    context: Option<ObjRef>,
-    active: &mut Vec<ObjRef>,
-) -> Result<bool, VmError> {
+/// VM-scoped active-path cycle rejection). The counters see the writes of either.
+fn call_evaluate(vm: &mut Vm, expression: ObjRef, context: Option<ObjRef>) -> Result<bool, VmError> {
     if is_a(vm, expression, EVALUATOR)? {
-        return evaluate_with_active(vm, Some(expression), context, active);
+        return evaluate(vm, Some(expression), context);
     }
     load(vm, expression)?;
     let Some(f) = resolve_method(vm, expression, "Evaluate")? else {

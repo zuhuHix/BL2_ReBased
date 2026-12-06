@@ -309,8 +309,40 @@ fn raise(vm: &mut Vm, event: BehaviorEvent) -> Result<(), VmError> {
     }
 }
 
-/// An expression object's `Evaluate(context)` (false for a class without it).
+/// An expression object's `Evaluate(context)` (false for a class without it). When `GetParticleEffect`'s
+/// `RequireResidentEvaluators` guard is active, enforces residency and loaded `Evaluate` class code without loading
+/// (so a compound's first child mutating `Expression2` to a cold evaluator cannot trigger a lazy load).
 fn evaluate_child(vm: &mut Vm, child: ObjRef, context: Value) -> Result<bool, VmError> {
+    if ow_inventory::equip::particle_effect::RequireResidentEvaluators::is_active(vm) {
+        if vm.defs.is_failed(&vm.space, child) {
+            return Err(crate::hit::access::error("an entry's evaluator failed to load"));
+        }
+        if vm.defs.is_unloaded(&vm.space, child) {
+            return Err(ow_core::NotYet::layer_absent(
+                ow_inventory::equip::particle_effect::EVALUATOR_NOT_LOADED,
+                ow_inventory::equip::particle_effect::DEFS_LAYER,
+                ow_inventory::equip::particle_effect::RECORD,
+            )
+            .into());
+        }
+        let (class, state) = {
+            let o = vm.space.heap.get(child)?;
+            (o.class, o.state)
+        };
+        let Some(found) = vm.find_loaded_method(class, "Evaluate", state) else {
+            return Err(ow_core::NotYet::layer_absent(
+                ow_inventory::equip::particle_effect::EVALUATOR_CODE_NOT_LOADED,
+                ow_inventory::equip::particle_effect::DEFS_LAYER,
+                ow_inventory::equip::particle_effect::RECORD,
+            )
+            .into());
+        };
+        let Some(f) = found else {
+            return Ok(false);
+        };
+        let r = vm.call(f, Some(child), vec![context])?.ret;
+        return Ok(truth(vm, &r));
+    }
     let child = loaded(vm, child)?;
     Ok(call_method(vm, child, "Evaluate", vec![context])?.is_some_and(|v| truth(vm, &v)))
 }
@@ -445,6 +477,15 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), VmError> {
     bind_fn(vm, "Engine.ExpressionTree.Evaluate", |c| {
         let me = this(c, "ExpressionTree.Evaluate")?;
         let context = c.arg(0)?.clone();
+        if ow_inventory::equip::particle_effect::RequireResidentEvaluators::is_active(c.vm) {
+            ow_world::world::component_setters::check_not_skipped(
+                c.vm,
+                me,
+                "RootChild",
+                ow_inventory::equip::particle_effect::GET_PARTICLE_EFFECT,
+                ow_inventory::equip::particle_effect::RECORD,
+            )?;
+        }
         Ok(Value::Bool(match object(c.vm, me, "RootChild")? {
             Some(root) => evaluate_child(c.vm, root, context)?,
             None => true,
@@ -469,6 +510,15 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), VmError> {
                 .map(|n| n.to_ascii_lowercase())
                 .unwrap_or_default();
             let side = |vm: &mut Vm, property: &str| -> Result<bool, VmError> {
+                if ow_inventory::equip::particle_effect::RequireResidentEvaluators::is_active(vm) {
+                    ow_world::world::component_setters::check_not_skipped(
+                        vm,
+                        me,
+                        property,
+                        ow_inventory::equip::particle_effect::GET_PARTICLE_EFFECT,
+                        ow_inventory::equip::particle_effect::RECORD,
+                    )?;
+                }
                 match object(vm, me, property)? {
                     Some(child) => evaluate_child(vm, child, context.clone()),
                     None => Ok(false),

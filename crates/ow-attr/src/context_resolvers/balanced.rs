@@ -94,25 +94,38 @@ pub fn implements_interface(
         .into());
     };
     let (code, store) = defs.code_mut();
-    let key = match code.find_class(store, interface) {
-        Ok(key) => Some(key),
-        // No such interface class: nothing implements it. A missing package is that only in a store that holds no
-        // package at all; with packages indexed, the interface's package is missing and the answer is not known
-        // (review r1 of PR #368).
-        Err(ReflectError::ClassNotFound(_)) => None,
-        Err(ReflectError::Store(ow_package::store::StoreError::PackageNotFound(_)))
-            if store.indexed_package_count() == 0 =>
-        {
-            None
+    let key = if let Some(unit) = crate::eval::load_free_unit() {
+        match space.classes.by_path(interface).and_then(|c| code.key_of(c)) {
+            Some(key) => Some(key),
+            None => {
+                return Err(NotYet::not_read(
+                    format!("{unit}: interface class {interface} is not loaded (a load is a write)"),
+                    RECORD,
+                )
+                .into());
+            }
         }
-        Err(ReflectError::Store(ow_package::store::StoreError::PackageNotFound(name))) => {
-            return Err(NotYet::not_read(
-                format!("{who}: the package {name} that holds {interface} is not in the store"),
-                RECORD,
-            )
-            .into());
+    } else {
+        match code.find_class(store, interface) {
+            Ok(key) => Some(key),
+            // No such interface class: nothing implements it. A missing package is that only in a store that holds no
+            // package at all; with packages indexed, the interface's package is missing and the answer is not known
+            // (review r1 of PR #368).
+            Err(ReflectError::ClassNotFound(_)) => None,
+            Err(ReflectError::Store(ow_package::store::StoreError::PackageNotFound(_)))
+                if store.indexed_package_count() == 0 =>
+            {
+                None
+            }
+            Err(ReflectError::Store(ow_package::store::StoreError::PackageNotFound(name))) => {
+                return Err(NotYet::not_read(
+                    format!("{who}: the package {name} that holds {interface} is not in the store"),
+                    RECORD,
+                )
+                .into());
+            }
+            Err(e) => return Err(DefError::from(e).into()),
         }
-        Err(e) => return Err(DefError::from(e).into()),
     };
     let implements = match (key, code.key_of(class)) {
         (Some(key), Some(class)) => code.implements(store, class, key),

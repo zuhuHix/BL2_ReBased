@@ -577,7 +577,16 @@ pub fn preflight_actor_detach(
     what: &str,
     record: &'static str,
 ) -> Result<Option<PreparedActorDetach>, VmError> {
-    if vm.defs.is_unloaded(&vm.space, actor) || vm.defs.is_failed(&vm.space, actor) {
+    let is_not_resident = |o: ObjRef| -> Result<bool, VmError> {
+        let x = vm.space.heap.get(o)?;
+        let short = vm
+            .space
+            .classes
+            .get_layout(x.class)
+            .is_some_and(|l| x.slots.len() < l.slot_count() as usize);
+        Ok(vm.defs.is_unloaded(&vm.space, o) || vm.defs.is_failed(&vm.space, o) || short)
+    };
+    if is_not_resident(actor)? {
         return Err(NotYet::layer_absent(format!("{what}: unloaded handle"), DEFS_LAYER, record).into());
     }
     let actor_cls = vm.space.heap.get(actor)?.class;
@@ -624,7 +633,7 @@ pub fn preflight_actor_detach(
     if !found {
         return Ok(None);
     }
-    if vm.defs.is_unloaded(&vm.space, ex) || vm.defs.is_failed(&vm.space, ex) {
+    if is_not_resident(ex)? {
         return Err(NotYet::layer_absent(format!("{what}: unloaded handle"), DEFS_LAYER, record).into());
     }
     let ex_cls = vm.space.heap.get(ex)?.class;

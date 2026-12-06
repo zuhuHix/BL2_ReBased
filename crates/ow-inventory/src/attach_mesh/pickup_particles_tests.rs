@@ -1516,3 +1516,25 @@ fn rainbow_rarity_refuses_skipped_override_and_failed_anemone_load() {
     }
     assert_eq!(x.vm.space.heap.committed_writes(), w0);
 }
+
+/// Sol r2 Finding 4 (M3): `preflight_actor_detach` preserves L5's short-slot residency check (`slots.len() <
+/// layout.slot_count()`), refusing a slot-short component in `Components` write-free with `LayerAbsent(DEFS_LAYER)`
+/// instead of hitting a heap read error (`HeapError::SlotMissing`).
+#[test]
+fn sol_r2_preflight_actor_detach_refuses_slot_short_component_write_free() {
+    let mut x = slice();
+    let short_comp = make(&mut x.vm, COMPONENT_CLASS);
+    x.vm.space.heap.get_mut(short_comp).unwrap().slots.clear();
+    x.set(x.pickup, "PickupParticles", Value::Object(None));
+    x.set(x.pickup, "PickupParticleComponent", Value::Object(Some(short_comp)));
+    x.set(x.pickup, "Components", Value::array(vec![Value::Object(Some(short_comp))]));
+
+    let w0 = x.vm.space.heap.committed_writes();
+    match x.call() {
+        Err(VmError::NotYet(n)) => assert_eq!(n.missing, Missing::LayerAbsent(DEFS_LAYER), "{n:?}"),
+        other => panic!("expected LayerAbsent(DEFS_LAYER) for slot-short component, got {other:?}"),
+    }
+    assert_eq!(x.vm.space.heap.committed_writes(), w0, "refusal must be write-free");
+    assert_eq!(x.get(x.pickup, "PickupParticleComponent"), Value::Object(Some(short_comp)));
+    assert_eq!(x.get(x.pickup, "Components"), Value::array(vec![Value::Object(Some(short_comp))]));
+}

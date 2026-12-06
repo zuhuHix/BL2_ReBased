@@ -446,7 +446,7 @@ fn evaluate_guarded(vm: &mut Vm, evaluator: ObjRef, context: Option<ObjRef>) -> 
         g.0.set(prev + 1);
         prev
     };
-    let outcome = evaluate(vm, evaluator, context);
+    let outcome = ow_attr::eval::load_free(GET_PARTICLE_EFFECT, || evaluate(vm, evaluator, context));
     if let Ok(g) = guard.try_borrow() {
         g.0.set(prev);
     }
