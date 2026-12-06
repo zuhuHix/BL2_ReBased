@@ -255,34 +255,73 @@ fn a_mind_and_a_weapon_hand_over_their_arrays_as_the_note_reads() {
     assert_eq!(n.entries(weapon).len(), 1);
 }
 
-/// Preflight step 3: an unread class (`WillowMind`, a pawn subclass not read) refuses strategies 1 and 2 with the
-/// note's `NotRead`, and keeps today's strategy-0 path with no `Role` test.
+/// Preflight step 3 closed for all cooked subclasses (`NATIVE_ATTR_RESOLVER_GAPS.md` section 6): `WillowMind` joins
+/// `Provider::Mind` (`Role == 3` required for strategy 0, no replicated array for strategies 1/2); `WillowAICranePawn`
+/// and `DeployableTurretActor` join `Provider::Pawn`; `WillowVehicleWeapon`, `WillowTurretWeapon`, and
+/// `WillowBuzzAxeWeapon` join `Provider::Weapon`; a synthetic class outside the 12 cooked classes (`Test.OtherWillowPawn`)
+/// stays `Provider::Unread`.
 #[test]
-fn an_unread_class_refuses_the_replicated_strategies_only() {
+fn cooked_subclasses_follow_their_hierarchies_and_unrelated_class_stays_unread() {
     let mut n = off();
     let p = providers(&mut n);
-    for (class, path) in [(p.willow_mind, "WillowGame.WillowMind"), (p.other_pawn, "Test.OtherWillowPawn")] {
-        let ctx = n.provider(class, 0);
-        let replicated = n.noun_attr("IsPhaselocked", 2, 1.0);
-        let before = n.heap();
-        match n.value(replicated, ctx) {
-            Err(AttrError::NotYet(e)) => {
-                assert_eq!(e.missing, Missing::NotRead);
-                assert_eq!(
-                    e.what,
-                    format!(
-                        "NounAttributeValueResolver: the noun arrays a {path} hands over, and its \
-                         replicated-copy-changed call, are not read (ReplicationStrategy 2)"
-                    )
-                );
-            }
-            other => panic!("{other:?}"),
-        }
-        assert_eq!(n.heap(), before, "nothing written");
-        let plain = n.noun_attr("Attribute_A", 0, 2.0);
-        assert_eq!(n.value(plain, ctx), Ok(2.0), "strategy 0 with Role 0 is today's path");
-        assert_eq!(n.entries(ctx), vec![Noun::created("Attribute_A", 2.0)]);
+    let space = &mut n.fx.w.space;
+    let crane = space.classes.define("WillowGame.WillowAICranePawn", Some(p.ai_pawn), vec![]).unwrap();
+    let turret = space.classes.define("WillowGame.DeployableTurretActor", Some(p.ai_pawn), vec![]).unwrap();
+    let veh_weapon = space.classes.define("WillowGame.WillowVehicleWeapon", Some(p.weapon), vec![]).unwrap();
+    let turret_weapon = space.classes.define("WillowGame.WillowTurretWeapon", Some(p.weapon), vec![]).unwrap();
+    let buzz_weapon = space.classes.define("WillowGame.WillowBuzzAxeWeapon", Some(p.weapon), vec![]).unwrap();
+
+    let plain = n.noun_attr("Attribute_A", 0, 2.0);
+    let rep1 = n.noun_attr("OwnerOnly", 1, 3.0);
+    let rep2 = n.noun_attr("IsPhaselocked", 2, 1.0);
+
+    // WillowMind: Role == 3 creates/writes NounState for strategy 0; Role != 3 gives 0.0/false; strategies 1 and 2 give 0.0/false.
+    let mind_auth = n.provider(p.willow_mind, 3);
+    assert_eq!(n.value(plain, mind_auth), Ok(2.0));
+    assert_eq!(n.entries(mind_auth), vec![Noun::created("Attribute_A", 2.0)]);
+    assert_eq!(n.value(rep1, mind_auth), Ok(0.0));
+    assert_eq!(n.value(rep2, mind_auth), Ok(0.0));
+    assert_eq!(n.set_base(rep2, mind_auth, 5.0), Ok(false));
+    assert_eq!(n.entries(mind_auth).len(), 1);
+    let mind_remote = n.provider(p.willow_mind, 1);
+    assert_eq!(n.value(plain, mind_remote), Ok(0.0));
+    assert_eq!(n.set_base(plain, mind_remote, 4.0), Ok(false));
+    assert!(n.entries(mind_remote).is_empty());
+
+    // WillowAICranePawn & DeployableTurretActor: mirror into ReplicatedNouns on Role == 3.
+    for class in [crane, turret] {
+        let ctx = n.provider(class, 3);
+        assert_eq!(n.value(rep2, ctx), Ok(1.0));
+        assert_eq!(n.get(ctx, "NumReplicatedNouns"), Value::Int(1));
+        assert_eq!(n.get(ctx, "bNetDirty"), Value::Bool(true));
     }
+
+    // WillowVehicleWeapon, WillowTurretWeapon, WillowBuzzAxeWeapon: NounState regardless of Role, no replicated array.
+    for class in [veh_weapon, turret_weapon, buzz_weapon] {
+        let ctx = n.provider(class, 1);
+        assert_eq!(n.value(plain, ctx), Ok(2.0));
+        assert_eq!(n.value(rep1, ctx), Ok(0.0));
+        assert_eq!(n.value(rep2, ctx), Ok(0.0));
+        assert_eq!(n.set_base(rep2, ctx, 9.0), Ok(false));
+    }
+
+    // Synthetic class outside the 12 cooked classes (Test.OtherWillowPawn) stays Provider::Unread.
+    let ctx = n.provider(p.other_pawn, 0);
+    let before = n.heap();
+    match n.value(rep2, ctx) {
+        Err(AttrError::NotYet(e)) => {
+            assert_eq!(e.missing, Missing::NotRead);
+            assert_eq!(
+                e.what,
+                "NounAttributeValueResolver: the noun arrays a Test.OtherWillowPawn hands over, and its \
+                 replicated-copy-changed call, are not read (ReplicationStrategy 2)"
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(n.heap(), before, "nothing written");
+    assert_eq!(n.value(plain, ctx), Ok(2.0));
+    assert_eq!(n.entries(ctx), vec![Noun::created("Attribute_A", 2.0)]);
 }
 
 /// Preflight steps 4 to 6 leave the heap unchanged: a count outside 0..=20, a slot outside the occupied ones and a
