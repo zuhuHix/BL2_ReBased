@@ -318,6 +318,9 @@ pub struct ClassInfo {
     /// `<package file stem>.<name>`, the C++ `Class::path`; the class's path in the [`ClassTable`].
     pub path: String,
     pub super_class: Option<ClassKey>,
+    /// Whether the export header declared a non-zero `super_` reference (so `super_class == None` indicates a missing
+    /// or failed super-class lookup rather than a true root class such as `Core.Object`).
+    super_declared: bool,
     /// The decoded body, or why it did not decode (synthetic packages give classes a 16-byte stand-in body).
     pub body: Result<ClassBody, ClassBodyError>,
     /// Lower-cased function name -> the function export (the C++ `Class::functions` keys). A later child of the same
@@ -489,7 +492,7 @@ pub struct LayoutSummary {
 /// index files them all under the first it met ([`CodeIndex::filed_id`], decision 2026-11-15-10). Import answers
 /// are cached from the scan they were made in: after `scan()` the index still files second ids correctly, but an
 /// import it answered before keeps that answer, a miss included.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct CodeIndex {
     classes: Vec<ClassInfo>,
     by_export: FixedHashMap<(PackageId, i32), ClassKey>,
@@ -821,6 +824,7 @@ impl CodeIndex {
             name: exported.name.clone(),
             path: format!("{}.{}", pkg.name, exported.name),
             super_class: None,
+            super_declared: exported.super_ != 0,
             body,
             functions: BTreeMap::new(),
             states: BTreeMap::new(),
@@ -1029,6 +1033,50 @@ impl CodeIndex {
     pub fn interface_target_missing(&self, class: ClassKey) -> Option<ClassKey> {
         self.super_chain(class)
             .find(|c| self.classes[c.index()].interface_targets.iter().any(|t| matches!(t, Some(None))))
+    }
+
+    /// Whether `class` declared a non-zero super-class export reference whose lookup failed or resolved to nothing
+    /// (so its super chain in [`CodeIndex`] is truncated). Read-only, never loads.
+    pub fn has_unresolved_super(&self, class: ClassKey) -> bool {
+        let info = &self.classes[class.index()];
+        (info.super_declared && info.super_class.is_none()) || info.load_error.is_some()
+    }
+
+    /// Read-only check that `class`'s own super chain and every resolved interface entry's (`Some(Some(iface))`) full
+    /// super chain up to its root are complete, acyclic, and body-decoded (PR #887 Sol r2 finding 3). Returns the first
+    /// incomplete class key when a resolved interface (or `class` itself) has a missing/errored super-class import, an
+    /// undecoded class body, or a cyclic super chain — preventing a truncated interface super chain from hiding an
+    /// interface derivation.
+    pub fn resolved_interface_ancestry_incomplete(&self, class: ClassKey) -> Option<ClassKey> {
+        let check_chain = |start: ClassKey| -> Option<ClassKey> {
+            let mut cursor = Some(start);
+            let mut steps = 0usize;
+            while let Some(cur) = cursor {
+                let info = &self.classes[cur.index()];
+                if !info.body_decoded() || self.has_unresolved_super(cur) {
+                    return Some(cur);
+                }
+                steps += 1;
+                if steps > self.classes.len() {
+                    return Some(cur);
+                }
+                cursor = info.super_class;
+            }
+            None
+        };
+        if let Some(bad) = check_chain(class) {
+            return Some(bad);
+        }
+        for cursor in self.super_chain(class) {
+            for target in &self.classes[cursor.index()].interface_targets {
+                if let Some(Some(iface_key)) = target
+                    && let Some(bad) = check_chain(*iface_key)
+                {
+                    return Some(bad);
+                }
+            }
+        }
+        None
     }
 
     /// Resolves every interface entry on the super chain of `class` not resolved yet, as [`CodeIndex::implements`]

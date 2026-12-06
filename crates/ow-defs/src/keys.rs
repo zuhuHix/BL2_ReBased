@@ -9,7 +9,7 @@ use ow_core::DetMap;
 use ow_object::ids::PropId;
 
 /// The cache of typed keys: (folded class path, folded property name) -> key.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 
 pub(crate) struct KeyCache {
     pub(crate) keys: DetMap<(String, String), PropId>,
