@@ -13,18 +13,20 @@ alone.
 
 ## 1. Summary
 
-This note supplies clean-room contracts for all seven remaining `NotRead` loot-pool roll gaps in
-`crates/ow-items/src/pools.rs` (Phase 4 loot path; runtime refusals remain on `main` until implemented), extending
-[NATIVE_LOOT.md](NATIVE_LOOT.md) and [NATIVE_ITEM_RULES.md](NATIVE_ITEM_RULES.md):
+This note supplies clean-room contracts for all seven remaining `NotRead` loot-pool roll gaps in the standalone
+`ow-items` roller (`crates/ow-items/src/pools.rs`, against `origin/main` `7292d79c`; runtime refusals remain on `main`
+until implemented) and records how they relate to the VM loot natives (`crates/ow-combat/src/loot.rs` and
+`crates/ow-inventory/src/spawn.rs`), extending [NATIVE_LOOT.md](NATIVE_LOOT.md) and
+[NATIVE_ITEM_RULES.md](NATIVE_ITEM_RULES.md):
 
 | Gap | `pools.rs` site | Rule summary | Confidence | Status |
 |---|---|---|---|---|
 | 1 | Keyed pools (`pools.rs:1479`) | `KeyedItemPoolDefinition` has no roll-time special case; it rolls strictly over `BalancedItems`. During `WillowGlobals` initialization (`bClassDropsInitialized`), a build pass indexes loaded keyed pools by `Key` and appends matching entries from `PlayerClassIdentifiers[*].CharacterCustomizations` and `LegacyPlayerClassIdentifiers[*].CharacterCustomizations` weighted by each class's `ClassDropInitializationDefinition`. Unmatched keys leave `BalancedItems` empty (pool gate fails, zero draws, zero share when nested). | high | UNVERIFIED |
 | 2 | Class mod pool runtime fill (`pools.rs:1495`, dec `2026-11-13-04`) | `WillowGlobals` populates `PlayerClassIdentifiers`, `PlayerNameIdentifiers`, and `LegacyPlayerClassIdentifiers` by scanning all loaded instances in memory (all loaded installed classes, not only active players: 4 in `Startup.upk`, plus Mechromancer and Psycho in `Tulip_Startup_SF.upk` / `Lilac_Startup_SF.upk` / `Anemone_Startup_SF.upk`). Triggered during `WillowGlobals` initialization (guarded by `bClassDropsInitialized`), undone by `WillowGlobals` teardown (clears guard so it can re-run on the next initialization cycle). DLC mount/unmount refreshes the identifier arrays and clears cached balance modifiers. | high | UNVERIFIED |
 | 3 | Uncommon chest multiplier (`pools.rs:1598`) | `BalanceModifierDefinition.GetUncommonChestItemPoolWeightMultiplier(GameStage)`: reads local player 0's 0-based playthrough index (`0` if no active world/player). For `playthrough >= 2`, scans `PlayThroughBasedBalanceModifiers[playthrough].BalanceModifiers` backwards for the first entry with `MinEffectiveLevel <= GameStage` and evaluates `ChestItemPool_Weight_2_Uncommon_PT3_Multiplier` with no context (`0.18` at 50, `0.075` at 61, `0.0375` at 73 in `BalanceMod_PT3`). For `playthrough == 0` or `1`, evaluates `ChestItemPool_Weight_2_Uncommon_PT1_Multiplier` (`1.0`) or `_PT2_Multiplier` (`0.45`) from index `2` (`BalanceMod_PT3`). Missing object, unmatched stage (`< 50` in PT3), negative or out-of-range playthrough, or `abs(result) < 1e-8` yields `1.0`. | high | UNVERIFIED |
-| 4 | Per-player ammo multiplier (`pools.rs:1801`) | `BalanceModifierDefinition.GetAmmoDropsPerPlayerMultiplier(Context, GameStage)`: returns `1.0` when no active world/player or `playthrough < 2` (including negative). For `playthrough >= 2`, looks up `PlayThroughBasedBalanceModifiers[playthrough]` directly (no clamping or wrapping; index `3` or `>= 4` returns `1.0`), scans `BalanceModifiers` backwards for `MinEffectiveLevel <= GameStage`, and evaluates `AmmoDropsPerPlayerMultiplier` with `Context` (`3.0` for levels 50, 61, 73 in `BalanceMod_PT3`; no `1e-8` clamp; unmatched stage `< 50` returns `1.0`). | high | UNVERIFIED |
-| 5 | `bAutoReadyItems` readied roll (`pools.rs:1830`) | Script `WillowPawn.AddPoolItems(ItemsToAdd, bReadiedItems)` DOES test `PoolProbability`: for each entry whose `ItemPool.bAutoReadyItems == bReadiedItems`, draws `r = FRand()`, evaluates `chance = EvaluateInitializationData(PoolProbability, Controller)` (no `AmmoDrops_PerPlayer` multiplier), fires iff `chance > 0.0` and `r <= chance`, calls `SpawnBalancedInventoryFromPool`, and calls `GiveTo(Self, pool.bAutoReadyItems)`. Both `AddPoolItems` and `DropLootOnDeath` draw `FRand()` before testing `chance > 0.0`. | high (script bytecode) | UNVERIFIED |
-| 6 | Single-precision draw past every interval (`pools.rs:1895`) | Both `SpawnBalancedInventoryFromPool` and `SpawnBalancedInventoryFromInventoryBalanceDefinition` use the same weighted-pick helper (`r = total * float(rand) * (1.0 / 32767.0)` in single precision). If rounding leaves `r` strictly past every accumulated closed interval, the draw returns `false` (neither selecting the last entry nor retrying): that `Quantity` iteration spawns nothing, sets the overall boolean return value to `false`, and continues remaining iterations. | high | UNVERIFIED |
+| 4 | Per-player ammo multiplier (`pools.rs:1801`) | `BalanceModifierDefinition.GetAmmoDropsPerPlayerMultiplier(Context, GameStage)`: returns `1.0` when no active world/player or `playthrough < 2` (including negative). For `playthrough >= 2`, looks up `PlayThroughBasedBalanceModifiers[playthrough]` directly (no clamping or wrapping; out-of-range `>= 4` returns `1.0`, and slot `3` is unpopulated on stock data so it also returns `1.0`), scans `BalanceModifiers` backwards for `MinEffectiveLevel <= GameStage`, and evaluates `AmmoDropsPerPlayerMultiplier` with `Context` (`3.0` for levels 50, 61, 73 in `BalanceMod_PT3`; no `1e-8` clamp; unmatched stage `< 50` returns `1.0`). | high | UNVERIFIED |
+| 5 | `bAutoReadyItems` readied roll (`pools.rs:1830`) | Script `WillowPawn.AddPoolItems(ItemsToAdd, bReadiedItems)` DOES test `PoolProbability`: for each entry whose `ItemPool.bAutoReadyItems == bReadiedItems`, draws `r = FRand()` first, evaluates `chance = EvaluateInitializationData(PoolProbability, Controller)` (no `AmmoDrops_PerPlayer` multiplier), fires iff `chance > 0.0` and `r <= chance`, calls `SpawnBalancedInventoryFromPool`, and calls `GiveTo(Self, pool.bAutoReadyItems)`. Both `AddPoolItems` and `DropLootOnDeath` draw `FRand()` before testing `chance > 0.0`. | high (script bytecode) | UNVERIFIED |
+| 6 | Single-precision draw past every interval (`pools.rs:1885,1895`) | Both `SpawnBalancedInventoryFromPool` and `SpawnBalancedInventoryFromInventoryBalanceDefinition` use the same single-precision weighted-pick helper (`r = total * (float(rand) * (1.0 / 32767.0))`, reciprocal constant `3.0518509e-05`). If no candidate matches (empty candidate list or `r` strictly past every accumulated closed interval), the draw returns `false` (neither selecting the last entry nor retrying): that `Quantity` iteration spawns nothing, sets the overall boolean return value to `false`, and continues remaining iterations. | high | UNVERIFIED |
 | 7 | Untagged class & struct defaults (`pools.rs:364,373,391,1346`) | Exact cooked defaults from `WillowGame.upk` and `Engine.upk`: `AttributeInitializationData` = `(0.0, None, None, 1.0)`; `ItemPoolInfo.PoolProbability` = `(0.0, None, None, 1.0)`; `BalancedInventoryData.Probability` = `(1.0, None, None, 1.0)` and `bDropOnDeath = true`; `Default__ItemPoolDefinition.Quantity` = `(1.0, None, None, 1.0)`, `bAutoReadyItems = true`, `bSupportsGameStageVariance = true`; `KeyedItemPoolDefinition` and `CrossDLCItemPoolDefinition` inherit `Default__ItemPoolDefinition` with no overrides. No class or struct named `ItemPoolPartDefinition` exists in cooked packages. | high (cooked data) | UNVERIFIED |
 
 ## 2. Keyed item pools (`KeyedItemPoolDefinition`, `pools.rs:1479`)
@@ -53,21 +55,21 @@ dedicated keyed-pool build pass runs:
 - **Observable results:** Populates `BalancedItems` on every matched `KeyedItemPoolDefinition` and attaches legacy
   `AsterClassMods` / `LobeliaClassMods` onto each resolved base `PlayerClassIdentifierDefinition`.
 - **Side effects and observable ordering constraints:**
-  - **Base pass (`WillowGlobals.PlayerClassIdentifiers`):** For each non-None `PlayerClassIdentifierDefinition` and each
-    `CustomizationItemData` entry in `CharacterCustomizations` whose `CustomizationItemPool` is non-None with
-    `BalancedItems.Length == 1` and whose `ItemPoolKey` matches a resident `KeyedItemPoolDefinition` (`keyed_pool`),
-    sets `BaseValueConstant = 1.0` and `BaseValueScaleConstant = 1.0` on
-    `CustomizationItemPool.BalancedItems[0].Probability`, and appends a `BalancedInventoryData` entry to
-    `keyed_pool.BalancedItems` (`ItmPoolDefinition = CustomizationItemPool`, `InvBalanceDefinition = None`,
-    `Probability = { BaseValueConstant: 1.0, BaseValueAttribute: None, InitializationDefinition:
-    class_id.ClassDropInitializationDefinition, BaseValueScaleConstant: 1.0 }`, `bDropOnDeath = true`).
-  - **Legacy DLC pass (`WillowGlobals.LegacyPlayerClassIdentifiers`, strictly after the base pass):** For each non-None
-    `DLCLegacyPlayerClassIdentifierDefinition` whose `AssociatedPlayerClassIdentifierPath` resolves to a resident
-    `PlayerClassIdentifierDefinition`, applies the exact same `BalancedItems.Length == 1` check, inner probability write,
-    and keyed-pool append using the associated class's `ClassDropInitializationDefinition`. Afterwards copies any
-    non-None `AsterClassMods` onto `associated_class.AsterClassMods` and any non-None `LobeliaClassMods` onto
-    `associated_class.LobeliaClassMods` (supplying the per-class `LobeliaClassMods` references left open in
-    `NATIVE_ITEM_RULES.md` section 3).
+  - **Base pass (`WillowGlobals.PlayerClassIdentifiers`):** Runs first over every non-None `PlayerClassIdentifierDefinition`.
+    For each `CustomizationItemData` entry in `CharacterCustomizations` whose `CustomizationItemPool` is non-None, holds
+    exactly one `BalancedItems` entry, and carries an `ItemPoolKey` matching a resident `KeyedItemPoolDefinition`, the
+    pass updates that single nested entry's `Probability` to base constant `1.0` and scale constant `1.0`, and appends a
+    new `BalancedInventoryData` entry to the matched keyed pool's `BalancedItems`. That appended entry points
+    `ItmPoolDefinition` to the customization pool, leaves `InvBalanceDefinition` unset (`None`), sets `bDropOnDeath` to
+    `true`, and configures `Probability` with base constant `1.0`, no base attribute (`None`), scale constant `1.0`, and
+    `InitializationDefinition` set to that player class's runtime `ClassDropInitializationDefinition`.
+  - **Legacy DLC pass (`WillowGlobals.LegacyPlayerClassIdentifiers`):** Runs strictly after the base pass over every
+    non-None `DLCLegacyPlayerClassIdentifierDefinition` whose `AssociatedPlayerClassIdentifierPath` resolves to a
+    resident `PlayerClassIdentifierDefinition`. It applies the same single-entry `BalancedItems` check, nested
+    probability update, and keyed-pool append using the resolved player class's `ClassDropInitializationDefinition`.
+    Afterwards, it copies any non-None `AsterClassMods` and `LobeliaClassMods` references from the legacy identifier onto
+    the resolved player class identifier's corresponding `AsterClassMods` and `LobeliaClassMods` fields (supplying the
+    per-class `LobeliaClassMods` references left open in `NATIVE_ITEM_RULES.md` section 3).
 
 **Fallback when `Key` is missing (or before build / after teardown):** no entries are appended to `BalancedItems`, so
 the keyed pool stays empty. At roll time, an empty `KeyedItemPoolDefinition` fails the pool gate (no reachable entry),
@@ -137,12 +139,12 @@ current party:
     - Empties and repopulates the six global class mod pools referenced on `GlobalsDefinition` (`CommonClassMods`
       through `SlayerOfTerramorphousClassMods`), plus `GD_Aster_ItemPools.ClassModPools.Pool_ClassMod_00_Aster` (first
       associating the 6 per-class Aster pools onto each class's `AsterClassMods` via each pool's single class mod
-      balance) and `GD_Lobelia_Itempools.ClassModPools.Pool_ClassMod_Lobelia_All` when loaded. Each appended entry sets
-      `ItmPoolDefinition = per_class_pool`, `InvBalanceDefinition = None`, `Probability = (BaseValueConstant = 0.0,
-      BaseValueAttribute = None, InitializationDefinition = class_id.ClassDropInitializationDefinition,
-      BaseValueScaleConstant = 1.0)`, `bDropOnDeath = true`. (Only classes with all six base per-class pools non-None
-      are added to the six base pools; Aster and Lobelia entries require the corresponding per-class pool to be
-      non-None.)
+      balance) and `GD_Lobelia_Itempools.ClassModPools.Pool_ClassMod_Lobelia_All` when loaded. Each appended entry points
+      `ItmPoolDefinition` to that player class's matching per-class pool, leaves `InvBalanceDefinition` unset (`None`),
+      sets `bDropOnDeath` to `true`, and configures `Probability` with base constant `0.0`, no base attribute (`None`),
+      scale constant `1.0`, and `InitializationDefinition` set to that player class's runtime
+      `ClassDropInitializationDefinition`. (Only classes with all six base per-class pools non-None are added to the six
+      base pools; Aster and Lobelia entries require the corresponding per-class pool to be non-None.)
 
 #### `WillowGlobals` cleanup / teardown (overrides `GearboxGlobals` cleanup)
 
@@ -273,19 +275,29 @@ order: for every pool whose `bAutoReadyItems == false`, `FRand()` is drawn **bef
 `PoolProbability` and **before** checking `chance > 0.0`. Thus in stock UnrealScript, a listed pool whose
 `bAutoReadyItems` matches the pass still consumes one `FRand()` draw even when `chance <= 0.0`.
 
-## 8. Single-precision draw past every interval (`pools.rs:1895`)
+## 8. Single-precision draw past every interval (`pools.rs:1885,1895`)
 
 Both `ItemPool.SpawnBalancedInventoryFromPool` and `ItemPool.SpawnBalancedInventoryFromInventoryBalanceDefinition` call
-matching single-precision weighted-pick helpers. Each draw computes `r = total_weight * float(rand()) * (1.0 / 32767.0)`
-in single precision (multiplying by the single-precision reciprocal `3.051851e-05` rather than dividing by `32767.0`)
-and walks active candidates in list order with a single-precision accumulator `running` starting at `0.0`: candidate `i`
+matching single-precision weighted-pick helpers (reconciling [NATIVE_LOOT.md](NATIVE_LOOT.md)'s earlier `/ 32767`
+shorthand). Each draw computes `r = total_weight * (float(rand()) * (1.0 / 32767.0))` in single precision — multiplying
+by the single-precision reciprocal constant `3.0518509e-05` (`0x3800_0100`) rather than dividing by `32767.0` — and
+walks active candidates in list order with a single-precision accumulator `running` starting at `0.0`: candidate `i`
 with weight `w` matches when `running <= r <= running + w` (writing candidate `i` to the output parameter and returning
 `true`), otherwise `running` advances by `w`.
 
-**Past every interval (or empty list):** if single-precision rounding leaves `r` strictly greater than the final
-accumulated `running` (or if there are no candidates), the helper **returns `false`** without selecting the last
-candidate and without retrying. On a `false` return, that iteration of the `Quantity` loop spawns **nothing**, sets the
-native's overall boolean return flag to `false`, and continues executing any remaining `Quantity` iterations.
+**IEEE-754 rounding note (reciprocal multiply vs division):** in IEEE-754 single precision, `32767.0 * (1.0 / 32767.0)`
+equals `1.0` exactly (`0x3f80_0000`), and `(total_weight * 32767.0) * (1.0 / 32767.0) <= total_weight` holds for every
+finite single-precision `total_weight`. When `total_weight` and `running` sum the same positive weights in the same
+order, the final interval endpoint equals `total_weight` bit-for-bit, so reciprocal multiplication lands on (or inside)
+the final closed interval rather than overshooting by 1 ULP the way single-precision division
+`(total_weight * float(rand())) / 32767.0` can (for example the `past = [0x4013_1c7f, 0x3fc6_4701]` pair at
+`rand = 32767` in `crates/ow-items/src/pools.rs:3200`, which overshoots under division but selects candidate `1` under
+reciprocal multiplication).
+
+**Past every interval (or empty list):** if no candidate matches — because the candidate list is empty, or because a
+draw value `r` falls strictly past the final accumulated `running` — the helper **returns `false`** without selecting
+the last candidate and without retrying. On a `false` return, that iteration of the `Quantity` loop spawns **nothing**,
+sets the native's overall boolean return flag to `false`, and continues executing any remaining `Quantity` iterations.
 
 ## 9. Untagged class and struct defaults (`pools.rs:364,373,391,1346`)
 
@@ -326,13 +338,34 @@ In UE3, an untagged struct property or an untagged field inside a struct element
 **No Hub presentation stand-ins are required:** all seven gaps resolve to exact native, script, or cooked-package
 rules.
 
+**Code-path map on `origin/main` (`7292d79c`) and where mode-specific routing is required:**
+
+- **Standalone `ow-items` roller (`crates/ow-items/src/pools.rs`):** Owns all seven `NotRead` gaps (`pools.rs:364, 373,
+  391, 1346, 1479, 1495, 1598, 1801, 1830, 1885/1895`). In particular, `single_draw` (`pools.rs:1885`) currently divides
+  by `32_767.0` and returns `NotYet::NotRead` on an interval miss, `Listing::Readied` (`pools.rs:1829`) refuses with
+  `NotRead`, and `Listing::Death` (`pools.rs:1858-1863`) currently evaluates `PoolProbability` before drawing `FRand()`
+  and skips the draw at `chance <= 0.0`. Every change in `ow-items/src/pools.rs` **requires `ParityMode::Off` gating**
+  so `ParityMode::Reference` remains unchanged.
+- **VM `SpawnBalancedInventoryFromPool` Off native (`crates/ow-combat/src/loot.rs:1788-1800, 1881-1900`):** Runs only on
+  the `ParityMode::Off` path (`spawn_from_pool_off`), already records a failed pick (`Ok(false)`) and continues
+  remaining `Quantity` iterations on a pick miss (`loot.rs:1798-1800`), and currently computes
+  `total * f32::from(rand15) / 32_767.0` (`loot.rs:1788`, needing only the reciprocal-multiply update, with no new mode
+  branch).
+- **VM `SpawnBalancedInventoryFromInventoryBalanceDefinition` native (`crates/ow-inventory/src/spawn.rs:375-398`):**
+  Calls the shared double-precision `pick_candidate` helper with **no `ParityMode` branch at that call site**
+  (`spawn.rs:375-398` serves both `Reference` and `Off`). Switching the VM balance-spawn native to the single-precision
+  reciprocal-multiply picker in `ParityMode::Off` **requires explicit mode-specific routing** (`vm.parity ==
+  ParityMode::Off`) so `ParityMode::Reference` stays unchanged.
+
 **Preflight, residency, and partial-write discipline:** read-only pool evaluation, balance-modifier queries, and default
 lookups perform zero mutations on refusal, checking residency of referenced pool, class-identifier, customization, and
 balance-modifier objects only as each is dereferenced (never pre-loading unreachable entries). On mutating paths
 (`WillowGlobals` class-drop init/teardown and multi-item `AddPoolItems` / `SpawnBalancedInventoryFromPool` loops),
-preflight referenced targets before the first write whenever possible; if a later step or later `Quantity` / list
-iteration refuses after an earlier pool mutation, item spawn, or `GiveTo` call has already committed, surface the
-refusal with `after_partial_writes`.
+preflight referenced targets before the first write whenever possible; as in the landed pool native
+(`crates/ow-combat/src/loot.rs:1881-1886` using `ow_world::pools::Counters` and `after_partial_writes()` at
+`crates/ow-world/src/pools.rs:900-945`), committed heap writes, RNG draws, and definition-store load transitions all
+count as observable side effects, so any `NotYet` raised after any of those counters has moved is prefixed via
+`after_partial_writes()` while preserving its `Missing` kind.
 
 1. **Keyed pools (`pools.rs:1479`, Off):**
    - When runtime class-drop initialization has been applied over the loaded `PlayerClassIdentifierDefinition` and
@@ -356,34 +389,52 @@ refusal with `after_partial_writes`.
      non-present class weight to `(1 - 0.5) / 6`; idempotent across teardown and re-init.
 3. **Uncommon chest multiplier (`pools.rs:1598`, Off):**
    - Implement section 5 directly against the loaded `BalanceModifierDefinition` table (indexed by
-     `PlaythroughToBalance - 1`, length 4, no clamp/wrap). Without a loaded PT3 `BalanceModifierDefinition`, all
-     playthroughs return `1.0`. With `BalanceMod_PT3` loaded: PT1 = `1.0`, PT2 = `0.45`, PT3 = `1.0` (`stage < 50`),
-     `0.18` (`50..=60`), `0.075` (`61..=72`), `0.0375` (`>= 73`); negative or `>= 3` playthrough returns `1.0`;
-     `abs(v) < 1e-8` clamps to `1.0`.
-   - **Synthetic tests:** cover PT1, PT2, PT3 at stages `49`, `50`, `61`, `73`, playthrough `-1` and `3`, missing PT3
-     modifier, and near-zero `< 1e-8` clamping to `1.0`.
+     `PlaythroughToBalance - 1`, length 4, indices `0..=3`, no clamp/wrap). Without a loaded PT3
+     `BalanceModifierDefinition`, all playthroughs return `1.0`. With `BalanceMod_PT3` loaded: PT1 = `1.0`, PT2 =
+     `0.45`, PT3 = `1.0` (`stage < 50`), `0.18` (`50..=60`), `0.075` (`61..=72`), `0.0375` (`>= 73`); negative or
+     out-of-range (`>= 4`) playthrough returns `1.0`; slot `3` is empty (`None`) in stock data (returning `1.0`), whereas
+     a populated synthetic slot `3` (`PlaythroughToBalance = 4`) is evaluated via section 4.2; `abs(v) < 1e-8` clamps to
+     `1.0`.
+   - **Synthetic tests:** cover PT1, PT2, PT3 at stages `49`, `50`, `61`, `73`, playthrough `-1` and `4` (out of range),
+     unpopulated slot `3` (stock data -> `1.0`), a populated synthetic slot `3` (`PlaythroughToBalance = 4`), missing
+     PT3 modifier, and near-zero `< 1e-8` clamping to `1.0`.
 4. **Per-player ammo multiplier (`pools.rs:1801`, Off):**
-   - Implement section 6 directly: `playthrough < 2`, `playthrough >= 4`, unpopulated index (e.g. `3`), missing
-     `BalanceMod_PT3`, or `GameStage < MinEffectiveLevel` all return `1.0`. For `playthrough == 2` with `BalanceMod_PT3`
-     and `GameStage >= 50`, evaluates `AmmoDropsPerPlayerMultiplier` (`3.0` in stock data, with no `1e-8` clamp).
+   - Implement section 6 directly: `playthrough < 2`, out-of-range `playthrough >= 4`, unpopulated slot `3` on stock
+     data, missing `BalanceMod_PT3`, or `GameStage < MinEffectiveLevel` all return `1.0`. For `playthrough == 2` with
+     `BalanceMod_PT3` and `GameStage >= 50` (or a populated synthetic slot `3` with `PlaythroughToBalance = 4`),
+     evaluates `AmmoDropsPerPlayerMultiplier` (`3.0` in stock data, with no `1e-8` clamp).
    - **Synthetic tests:** PT1/PT2 return `1.0`; PT3 at stage `49` returns `1.0`; PT3 at stages `50`, `61`, `73` returns
-     `3.0`; playthrough `3` and `-1` return `1.0`; synthetic entry with `0.0` returns `0.0` (verifying no `1e-8` clamp).
-5. **Readied roll (`Listing::Readied`, `pools.rs:1830`, Off):**
-   - Keep listed pools where `bAutoReadyItems == true` (class default `true`).
-   - Evaluate `PoolProbability` (no `AmmoDrops_PerPlayer` multiplier), draw `r = FRand()` before testing `chance > 0.0`
-     (matching script bytecode order; note `DropLootOnDeath` shares this draw order), and fire iff `chance > 0.0` and
-     `r <= chance`.
-   - **Synthetic tests:** `bAutoReadyItems == true` pool with `PoolProbability = 0.0` does not fire (and consumes one
-     `FRand()` if matching script draw order); pool with `PoolProbability = 1.0` fires; `AmmoDrops_PerPlayer`
-     initialization definition is NOT scaled by `GetAmmoDropsPerPlayerMultiplier` in `Listing::Readied`.
-6. **Single-precision draw past every interval (`pools.rs:1895`, Off):**
-   - Use `r = total * float(rand) * (1.0 / 32767.0)` in single precision (reciprocal multiply).
-   - Return an optional candidate index (`None` when `r` falls past every accumulated closed interval). When `None`,
-     skip spawning for that iteration, mark the pool roll's success boolean `false`, and continue remaining `Quantity`
-     iterations.
-   - **Synthetic tests:** construct weights where single-precision rounding puts `r` strictly past the last accumulated
-     interval (e.g. `rand = 32767` with non-exact binary fractions summing below `total`), verifying that iteration yields
-     zero drops without erroring or selecting the last candidate, and a second `Quantity` iteration still runs.
+     `3.0`; unpopulated slot `3`, `-1`, and `4` return `1.0`; a populated synthetic slot `3` (`PlaythroughToBalance =
+     4`) evaluates its stage entry; synthetic entry with `0.0` returns `0.0` (verifying no `1e-8` clamp).
+5. **Readied roll (`Listing::Readied`, `pools.rs:1829-1835`, proposed follow-up Off contract):**
+   - *(Current `origin/main` `7292d79c`: `Listing::Readied` refuses with `NotRead` at `pools.rs:1829`, and the standalone
+     `Listing::Death` path at `pools.rs:1858-1863` currently evaluates `PoolProbability` first and skips the `FRand()`
+     draw when `chance <= 0.0`. `ParityMode::Reference` keeps that behavior unchanged.)*
+   - In the proposed Off implementation, keep listed pools where `bAutoReadyItems == true` (class default `true`). For
+     each matching entry, **unconditionally draw `r = FRand()` first**, then evaluate `PoolProbability` (no
+     `AmmoDrops_PerPlayer` multiplier), and fire iff `chance > 0.0` and `r <= chance` (matching section 7's script
+     bytecode order for both `AddPoolItems` and `DropLootOnDeath`, so a matching entry with `chance <= 0.0`
+     unconditionally consumes one `FRand()` draw).
+   - **Synthetic tests:** `bAutoReadyItems == true` pool with `PoolProbability = 0.0` does not fire and unconditionally
+     consumes one `FRand()` draw; non-matching `bAutoReadyItems == false` entry is skipped with zero `FRand()` draws;
+     pool with `PoolProbability = 1.0` fires; `AmmoDrops_PerPlayer` initialization definition is NOT scaled by
+     `GetAmmoDropsPerPlayerMultiplier` in `Listing::Readied`.
+6. **Single-precision draw past every interval (`pools.rs:1885,1895`, `loot.rs:1788`, `spawn.rs:375`, Off):**
+   - Use `r = total * (float(rand) * (1.0 / 32767.0))` in single precision (reciprocal constant `3.0518509e-05` /
+     `0x3800_0100`). Apply in Off mode in `ow-items/src/pools.rs:1885` (mode-gated), `ow-combat/src/loot.rs:1788`
+     (already Off-only), and `ow-inventory/src/spawn.rs:375` (requiring an explicit `vm.parity == ParityMode::Off`
+     branch so `Reference`'s double-precision picker stays unchanged).
+   - Return an optional candidate index (`None` when the candidate list is empty or `r` falls strictly past every
+     accumulated closed interval). When `None`, skip spawning for that iteration, mark the pool roll's success boolean
+     `false`, and continue remaining `Quantity` iterations.
+   - **Synthetic tests:** (a) because single-precision reciprocal multiplication satisfies `(total * 32767.0) * (1.0 /
+     32767.0) <= total` and `total * (32767.0 * (1.0 / 32767.0)) == total`, test `pools.rs:3200`'s
+     `[0x4013_1c7f, 0x3fc6_4701]` weights at `rand = 32767` to confirm reciprocal multiplication lands on the final
+     closed endpoint (`Some(1)`) instead of overshooting by 1 ULP as division did; (b) test the miss path directly on
+     the interval-walk helper with `r` strictly past the final accumulated sum (for example `r = total.next_up()`) to
+     confirm it returns `None` without selecting the last candidate or retrying; and (c) test an empty-candidate pool /
+     balance roll with `Quantity = 2` to confirm zero spawns, overall boolean `false`, and all `Quantity` iterations
+     running cleanly.
 7. **Untagged class and struct defaults (`pools.rs:364,373,391,1346`, Off):**
    - Extend `DEFAULT_CHAIN` so `CrossDLCItemPoolDefinition` chains to `ItemPoolDefinition`.
    - Apply cooked struct defaults from section 9.3: untagged `AttributeInitializationData` = `(0.0, None, None, 1.0)`,

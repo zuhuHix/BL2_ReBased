@@ -179,9 +179,7 @@ can run more than once in a session, were not resolved. After the build:
 - Which class mod comes out of a per-class pool is the ordinary balance roll (`NATIVE_LOOT.md`), except the choice among the class mod
   definitions a class mod balance lists (see "Open").
 
-**On this install** [data]: `Startup.upk` holds the four base-class identifiers (Assassin, Mercenary, Siren, Soldier). No installed package
-holds another identifier object: the Mechromancer and Psycho DLC folders (`Tulip`, `Lilac`) hold customization packages, and the scan found no
-identifier in them. So C is 4 here unless something adds identifiers at run time.
+**On this install** [data]: `Startup.upk` holds the four base-class identifiers (Assassin, Mercenary, Siren, Soldier). The earlier scan missed the `*_SF.upk` DLC compatibility startup packages *(updated 2026-12-04 in [NATIVE_ITEM_POOL_ROLL_GAPS.md](NATIVE_ITEM_POOL_ROLL_GAPS.md) section 3.1)*: `DLC/Tulip/Compat/Content/Tulip_Startup_SF.upk` (also `Anemone_Startup_SF.upk`) exports `GD_TulipPackageDef.PlayerClassId.Mechromancer`, and `DLC/Lilac/Compat/Content/Lilac_Startup_SF.upk` (also `GD_Lilac_Psycho_Streaming_SF.upk`, `Anemone_Startup_SF.upk`) exports `GD_LilacPackageDef.PlayerClassId.Psycho`. Thus C is 4 when scanning `Startup.upk` alone and 6 when both DLC startup packages are loaded.
 
 ## Corrections to records on main
 

@@ -9,7 +9,7 @@ game (static Ghidra, UnrealScript bytecode, and cooked-package analysis only).
 Seven remaining `NotYet::NotRead` sites in `crates/ow-items/src/pools.rs` blocked full Phase 4 loot-pool rolling in
 `ParityMode::Off`:
 
-1. `pools.rs:1479` — `KeyedItemPoolDefinition` with a non-empty `Key` and empty `BalancedItems`.
+1. `pools.rs:1479` — `KeyedItemPoolDefinition` with empty `BalancedItems`.
 2. `pools.rs:1495` — runtime fill trigger and class-identifier source for global class mod pools (`2026-11-13-04`).
 3. `pools.rs:1598` — `BalanceModifierDefinition.GetUncommonChestItemPoolWeightMultiplier` rules and cooked values.
 4. `pools.rs:1801` — `BalanceModifierDefinition.GetAmmoDropsPerPlayerMultiplier` for playthrough index `>= 2` and
@@ -42,19 +42,23 @@ unchanged and no production code modified in this lane:
    backwards for `MinEffectiveLevel <= GameStage` and evaluates `ChestItemPool_Weight_2_Uncommon_PT3_Multiplier` with
    no context (`0.18` at 50, `0.075` at 61, `0.0375` at 73 in `Gladiolus_Startup_SF.upk` `BalanceMod_PT3`); for `0`/`1`
    evaluates PT1 (`1.0`) / PT2 (`0.45`) fields on index `2` (`BalanceMod_PT3`); missing object, unmatched stage (`< 50`
-   in PT3), negative/out-of-range playthrough, or `abs(result) < 1e-8` returns `1.0`.
+   in PT3), unpopulated slot `3` on stock data, negative or out-of-range (`>= 4`) playthrough, or `abs(result) < 1e-8`
+   returns `1.0`.
 4. **Per-player ammo multiplier:** `GetAmmoDropsPerPlayerMultiplier(Context, GameStage)` returns `1.0` when no active
    world/player or `playthrough < 2` (including negative); for `>= 2` indexes `PlayThroughBasedBalanceModifiers`
-   directly (no clamp/wrap; index `3` or `>= 4` returns `1.0`), scans backwards for `MinEffectiveLevel <= GameStage`
-   (unmatched `< 50` returns `1.0`), and evaluates `AmmoDropsPerPlayerMultiplier` with `Context` (`3.0` for levels 50,
-   61, 73 in `BalanceMod_PT3`, with no `1e-8` clamp).
-5. **Readied roll (`WillowPawn.AddPoolItems`):** tests `PoolProbability` identically to `DropLootOnDeath` (`chance >
-   0.0` and `r <= chance`, with `FRand()` drawn before testing `chance > 0.0` in both script functions), omitting
+   directly (no clamp/wrap; out-of-range `>= 4` returns `1.0`, and slot `3` returns `1.0` on stock data because no stock
+   modifier populates it, while a populated synthetic slot `3` is evaluated), scans backwards for `MinEffectiveLevel <=
+   GameStage` (unmatched `< 50` returns `1.0`), and evaluates `AmmoDropsPerPlayerMultiplier` with `Context` (`3.0` for
+   levels 50, 61, 73 in `BalanceMod_PT3`, with no `1e-8` clamp).
+5. **Readied roll (`WillowPawn.AddPoolItems`):** tests `PoolProbability` identically to `DropLootOnDeath` (`FRand()`
+   drawn first, then `PoolProbability` evaluated, firing iff `chance > 0.0` and `r <= chance` — unconditionally
+   consuming one `FRand()` draw for matching zero-chance entries in both script functions), omitting
    `GetAmmoDropsPerPlayerMultiplier`, then calls `GiveTo(Self, pool.bAutoReadyItems)`.
 6. **Single-precision interval miss:** both `SpawnBalancedInventoryFromPool` and
-   `SpawnBalancedInventoryFromInventoryBalanceDefinition` use `r = total * float(rand()) * (1.0 / 32767.0)` in single
-   precision and return `false` on a miss (neither selecting the last entry nor retrying); the iteration spawns nothing,
-   marks the overall return value `false`, and continues remaining `Quantity` iterations.
+   `SpawnBalancedInventoryFromInventoryBalanceDefinition` use `r = total * (float(rand()) * (1.0 / 32767.0))` in single
+   precision (reciprocal constant `3.0518509e-05`) and return `false` when no candidate matches (neither selecting the
+   last entry nor retrying); the iteration spawns nothing, marks the overall return value `false`, and continues
+   remaining `Quantity` iterations.
 7. **Untagged defaults:** cooked class and `Core.ScriptStruct` defaults settle all untagged struct/field cases:
    `AttributeInitializationData = (0.0, None, None, 1.0)`, `ItemPoolInfo.PoolProbability = (0.0, None, None, 1.0)`,
    `BalancedInventoryData.Probability = (1.0, None, None, 1.0)` and `bDropOnDeath = true`, `Default__ItemPoolDefinition`

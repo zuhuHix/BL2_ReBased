@@ -112,7 +112,9 @@ player at the region's game stage (below).
      - A candidate weighing 1e-8 or less is not added. A candidate identical in all identity fields to one already present
        replaces its weight and keeps its position (cannot arise from ordinary data).
   3b. If a nested pool is empty or ineligible it takes **no** share: remaining candidates are chosen among themselves.
-  4. **Quantity times:** draw `r = total weight x rand() / 32767` with the C runtime `rand()`, walk the candidates in list
+  4. **Quantity times:** draw `r = total weight x (float(rand()) x (1.0 / 32767.0))` with the C runtime `rand()` in
+     single precision (multiplying by the reciprocal `3.0518509e-05`, not dividing by `32767.0`; see
+     [NATIVE_ITEM_POOL_ROLL_GAPS.md](NATIVE_ITEM_POOL_ROLL_GAPS.md) section 8), walk the candidates in list
      order adding weights, and take the first whose interval `[sum, sum + weight]` (both ends inclusive, single precision)
      contains `r`. The same candidate can be picked again (with replacement); the list is never rebuilt. With no candidate
      the iteration fails (counts against the return value) and nothing is spawned for it.
@@ -141,8 +143,9 @@ player at the region's game stage (below).
 - **Calls other natives:** `GetInventoryDefinitionForManufacturerGrade`, the balance candidate expansion, the attribute
   evaluator (`AttributeInitializationDefinition.EvaluateInitializationData` family), the global level cap, the uncommon chest
   multiplier, `rand()`.
-- **Constants / formulas:** flat random `rand()/32767` (1/32767 = 3.0518509e-05); weight floor 1e-8; level cap 50 (below).
-  Default `OuterPoolChance` 1.0.
+- **Constants / formulas:** flat random `float(rand()) x (1.0 / 32767.0)` in single precision (reciprocal constant
+  `1/32767 = 3.0518509e-05`, `0x3800_0100`; see [NATIVE_ITEM_POOL_ROLL_GAPS.md](NATIVE_ITEM_POOL_ROLL_GAPS.md)
+  section 8); weight floor 1e-8; level cap 50 (below). Default `OuterPoolChance` 1.0.
 - **Edge cases:** `Quantity` <= 0 spawns nothing. A nested pool with an empty `BalancedItems` is treated as absent
   (46 of the 591 pool-to-pool entries in `Startup.upk` point at one). A pool whose every entry is a balance with no
   candidate at the stage rolls but spawns nothing, and it still consumed its share at its parent. Only `Quantity` repeats
@@ -244,8 +247,10 @@ player at the region's game stage (below).
 ## ItemPool.SpawnBalancedInventoryFromInventoryBalanceDefinition
 - **Signature:** as in the table.
 - **Does:** expands the balance into candidates (above) at `min(stage, cap)`, each weighted by its grade modifier divided by
-  the candidate count. Then `Quantity` times: pick one candidate by the same weighted draw (`total x rand() / 32767`, first
-  inclusive interval) and spawn one inventory exactly as the pool variant does, with these differences: the inventory's
+  the candidate count. Then `Quantity` times: pick one candidate by the same weighted draw
+  (`total x (float(rand()) x (1.0 / 32767.0))` in single precision, first inclusive interval; see
+  [NATIVE_ITEM_POOL_ROLL_GAPS.md](NATIVE_ITEM_POOL_ROLL_GAPS.md) section 8) and spawn one inventory exactly as the pool
+  variant does, with these differences: the inventory's
   `SourceDefinitionName` is the balance's name, `bDropOnDeath` is **always set to true** (the pool's flags do not apply),
   and `bShopsHaveInfiniteQuantity` is not touched. When a context source is given, the new inventory's
   `SourceResponsibleName` is taken from it. Returns true when every requested spawn succeeded.
