@@ -164,6 +164,23 @@ future Off implementations of all 19 remaining unread/partial/unported Link 14 n
 awaiting implementation) and approved Hub rulings L14-R1..L14-R3 (Option A) (including `Actor.SetLocation` in
 `ResurrectAtLocation`). No code changed, so no measured number moved. UNVERIFIED in game. Decision `2026-12-05-11`.
 
+**ANALYST-HOLDS-AND-FUNC-NAME-GAPS (2026-12-05, pc-hummer, docs only, on docs/native-holds-and-func-name-gaps from main
+36afe7232):** AI-assisted (Antigravity). `NATIVE_HOLDS_AND_FUNC_NAME_GAPS.md` supplies clean-room behavioral contracts
+analyzing all 15 listed `NotRead` stops across `crates/ow-vm/src/func_name.rs` (3) and `crates/ow-combat/src/holds.rs`
+(12) (docs-only; runtime refusals remain on `main` awaiting an implementer PR): (1) `Core.Object.GetFuncName()` returns
+`'None'` (`NameId::NONE`) with no active script frame, returns the running state's leaf name inside state code, and
+fails with a script error on an undeclared synthetic `FuncId`; (2) all native hold releases (`ReleaseMovement`,
+`ReleaseDemigod`, `ReleaseGod`, `ReleaseDialog`, `ReleasePhaseLock`, `ReleaseHeadLook`, `ReleaseTarget`) preserve
+relative order of all remaining entries while removing every matching `(HoldName, Tag)` pair; (3)
+`AIComponent.HoldMovement`'s side effect on a newly appended pair checks `Owner` via `GetAController`
+(`Engine.Controller`), reads base `Controller.Pawn`, and zeroes `Pawn.Velocity` and `Pawn.Acceleration` to
+`(0.0, 0.0, 0.0)` after write-free preflight; (4) complete 9-UPK censuses prove all 5 `AIComponent` classes share
+identical hold behaviors and resolve all 56 non-`Pawn` classes with `MyWillowMind` (documenting
+`WillowGame.ActionSkill.QueryInterface`, which delegates to `MyWillowPawn` on `Engine.IWorldBody` or when `Actor`'s
+plain answer declines); and (5) unloaded handle, class-default template-component, and direct non-`Off`
+`apply_hold_behavior` guards are reclassified from `NotRead` to `NotPorted`. Zero code changed, so no measured number
+moved. UNVERIFIED in game. Decision `2026-12-05-60`.
+
 **ANALYST-ADD-HIT-LOCATION (2026-12-05, pc-hummer, docs only, on docs/native-add-hit-location from main ef0b55b3):**
 AI-assisted (Antigravity). NATIVE_ADD_HIT_LOCATION.md supplies clean-room evidence for follow-up Off implementations on
 the final tails of Links 3/5 and Link 14: (1) `WillowAIPawn.AddHitLocation(vector)` resolves the root
