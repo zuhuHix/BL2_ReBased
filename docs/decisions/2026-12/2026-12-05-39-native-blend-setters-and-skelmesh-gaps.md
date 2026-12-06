@@ -22,7 +22,7 @@ guards stay unchanged; docs-only, runtime refusals remain on `main` awaiting imp
    - Complete 9-class census (3 native bodies: base on 4 classes, additive/per-bone setting `Children[0].Weight = 1.0`
      after base on 4 classes, and `WillowAnimNode_Simple` switching between additive and base on `bAdditive`), plus all
      6 script-declared `SetBlendTarget(float,float)` registration keys.
-   - Confirm the engine-wide not-rendered flag is `GIsEditor` (`false` in the shipping game, matching
+   - Confirm the engine-wide not-rendered flag is the editor-mode global flag (`false` in the shipping game, matching
      `NATIVE_PARTICLE_ACTIVATION.md`), closing `NOT_RENDERED_FLAG`.
    - `SetBlendTarget` does not null-check `SkelComponent` when `bSkipBlendWhenNotRendered` is true (Off rejects `None`
      with `VmError::Script` and keeps `NOT_RENDERED_COMPONENT` only as the unloaded-handle loader guard).

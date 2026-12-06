@@ -6,7 +6,7 @@ code is edited here; a separate implementer lane implements these contracts from
 
 **Sources:**
 - `Borderlands2.exe`, read locally with the project's Ghidra 12.1.4 tooling (`tools/ghidra/run.ps1 -ReadOnly`, under the
-  machine lock `tools/ue_lock.ps1`) and a read-only local PE vtable census;
+  machine lock `tools/ue_lock.ps1`) and a read-only local class-table census;
 - the nine cooked code packages (`Core`, `Engine`, `GameFramework`, `GFxUI`, `AkAudio`, `IpDrv`,
   `OnlineSubsystemSteamworks`, `GearboxFramework`, `WillowGame`), read with `tools/ghidra/class_layout.py` and
   `research/script_disasm.py`.
@@ -25,7 +25,7 @@ behavioural `NotRead` stops in two `ow-world` modules (docs-only; runtime refusa
 
 It extends [NATIVE_LINK1_TAIL_SETTERS.md](NATIVE_LINK1_TAIL_SETTERS.md) (sections 2.A, 2.B and 2.C) and
 [NATIVE_SKELMESH_MESH_CHANGE.md](NATIVE_SKELMESH_MESH_CHANGE.md) (section 2 steps 5 and 13, section 4 row 9), and
-aligns with [NATIVE_PARTICLE_ACTIVATION.md](NATIVE_PARTICLE_ACTIVATION.md) (`GIsEditor`),
+aligns with [NATIVE_PARTICLE_ACTIVATION.md](NATIVE_PARTICLE_ACTIVATION.md) (editor-mode flag),
 [NATIVE_ATTACH_MESH_TO_PICKUP.md](NATIVE_ATTACH_MESH_TO_PICKUP.md) (`SetForceRefPose` and deferred reattach), and
 [NATIVE_BONE_TRANSFORM_LAYER.md](NATIVE_BONE_TRANSFORM_LAYER.md) (the pose update on reattach).
 
@@ -43,7 +43,7 @@ aligns with [NATIVE_PARTICLE_ACTIVATION.md](NATIVE_PARTICLE_ACTIVATION.md) (`GIs
 | 117 | `FIND_NOT_LOADED` (candidate node unloaded) | VM loader guard | **Keep unchanged** (a load is a write; apply to traversed child nodes too) | Section 1.3 |
 | 217 | `unread_body(&path)` (`SetBlendTarget` subclass dispatch) | Behavioural | **Documented:** full 9-class census (3 native bodies) + all 6 registration keys | Section 2.1 |
 | 239 | `NOT_RENDERED_COMPONENT` (`SkelComponent` None or unloaded on not-rendered check) | Mixed | **Documented for None** (native dereferences without null check -> script/receiver error); **keep unchanged** for unloaded handle | Section 2.3 |
-| 244 | `NOT_RENDERED_FLAG` (engine-wide flag in not-rendered test) | Behavioural | **Documented:** confirmed `GIsEditor` (`false` in shipping game) | Section 2.2 |
+| 244 | `NOT_RENDERED_FLAG` (engine-wide flag in not-rendered test) | Behavioural | **Documented:** confirmed editor-mode global flag (`false` in shipping game) | Section 2.2 |
 | 293 | `SET_ACTIVE_CHILD` (`AnimNodeBlendList.SetActiveChild`) | Behavioural | **Documented:** full 20-class census (1 shared native body + `ReplayAnim` / `PlayAnim`) | Section 3 |
 
 ### 0.2 `crates/ow-world/src/world/skeletal_mesh.rs` (8 sites)
@@ -117,7 +117,7 @@ an explicit Off choice, with updating `SearchTag` matching the native write if `
     structs with an object `Anim` member, else `VmError::Script`) and descend into each non-null `Children[i].Anim` in
     array order.
   - Only after preflight succeeds over the entire reachable subgraph, append every collected node whose `NodeName`
-    matches `InNodeName` (case-insensitive `FName` equality, preserving `OutNodes`'s existing elements).
+    matches `InNodeName` (case-insensitive name equality, preserving `OutNodes`'s existing elements).
 - **`FIND_NOT_LOADED` (lines 104 and 117):** kept unchanged as VM residency guards (never trigger an implicit load).
 
 ---
@@ -150,13 +150,13 @@ method):
 `blend_setters.rs` currently registers only `AnimNodeBlend` and `WillowAnimNodeFeatherBlend`; all six keys should bind
 to the same handler, which dispatches on the receiver's runtime class across the three groups above.
 
-### 2.2 The engine-wide flag (`NOT_RENDERED_FLAG` -> `GIsEditor`)
+### 2.2 The engine-wide flag (`NOT_RENDERED_FLAG` -> editor-mode flag)
 
 The engine-wide boolean flag tested in the not-rendered branch of both `AnimNodeBlend.SetBlendTarget` and
-`AnimNodeBlendList.SetActiveChild` is confirmed from engine startup initialisation to be **`GIsEditor`** (the same
-engine-mode flag documented in [NATIVE_PARTICLE_ACTIVATION.md](NATIVE_PARTICLE_ACTIVATION.md), where `GIsGame` is the
-logical opposite of `GIsEditor`). In the shipping game runtime, `GIsEditor` is always **`false`** (UNVERIFIED in game;
-harness constant).
+`AnimNodeBlendList.SetActiveChild` is confirmed from engine startup initialisation to be the **editor-mode flag** (the
+same engine-mode flag documented in [NATIVE_PARTICLE_ACTIVATION.md](NATIVE_PARTICLE_ACTIVATION.md), logical opposite of
+the shipping-game mode flag). In the shipping game runtime, the editor-mode flag is always **`false`** (UNVERIFIED in
+game; harness constant).
 
 ### 2.3 Exact base, additive, and null-component behaviour (`NOT_RENDERED_COMPONENT`)
 
@@ -165,9 +165,10 @@ For a call `SetBlendTarget(BlendTarget, BlendTime)`:
 - **Clamping and storing the target:** `BlendTarget` is clamped into `[0.0, 1.0]` (values below `0.0`, as well as
   `NaN`, clamp to `0.0`; values at or above `1.0` clamp to `1.0`), and written to `Child2WeightTarget`.
 - **Not-rendered shortcut (`NOT_RENDERED_COMPONENT`):** the shortcut triggers when `bSkipBlendWhenNotRendered` is true,
-  `SkelComponent.bRecentlyRendered` is false, and `GIsEditor` is false. Notably, `AnimNodeBlend.SetBlendTarget` does
-  **not** null-check `SkelComponent` before reading `bRecentlyRendered` when `bSkipBlendWhenNotRendered` is true: a
-  null `SkelComponent` with `bSkipBlendWhenNotRendered` true dereferences a null pointer in the native.
+  `SkelComponent.bRecentlyRendered` is false, and the session is not in editor mode. Notably,
+  `AnimNodeBlend.SetBlendTarget` does **not** null-check `SkelComponent` before reading `bRecentlyRendered` when
+  `bSkipBlendWhenNotRendered` is true: a null `SkelComponent` with `bSkipBlendWhenNotRendered` true dereferences a null
+  pointer in the native.
 - **Timed vs. immediate update:**
   - When the not-rendered shortcut does **not** trigger and `BlendTime > 0.0`, the base body writes only
     `BlendTimeToGo = BlendTime`, leaving `Child2Weight` and `Children[0/1].Weight` unchanged.
@@ -185,7 +186,7 @@ For a call `SetBlendTarget(BlendTarget, BlendTime)`:
 - Register all 6 `SetBlendTarget(float,float)` keys listed in section 2.1.
 - Dispatch on runtime class hierarchy across the 9 classes in section 2.1 (an unknown external subclass outside the 9
   may still keep `NotRead` as a defensive fallback).
-- Treat `GIsEditor` as `false` (matching `NATIVE_PARTICLE_ACTIVATION.md`), closing `NOT_RENDERED_FLAG` (line 244).
+- Treat the editor-mode flag as `false` (matching `NATIVE_PARTICLE_ACTIVATION.md`), closing `NOT_RENDERED_FLAG` (line 244).
 - Evaluate the `bSkipBlendWhenNotRendered` / `SkelComponent` requirement regardless of whether `BlendTime > 0.0`,
   because even when `BlendTime <= 0.0` the native reads `SkelComponent.bRecentlyRendered` to decide whether a negative
   `BlendTime` is forced to `0.0`. When `bSkipBlendWhenNotRendered` is true:
@@ -235,7 +236,7 @@ Given `(ChildIndex, BlendTime)`:
     assertion when clamping `ActiveChildIndex` into `[0, Children.len() - 1]`):
     - Two shortcut conditions collapse `eff` to `0.0`: either both `bForceChildFullWeightWhenBecomingRelevant` and
       `AnimNode.bJustBecameRelevant` are true, or `bSkipBlendWhenNotRendered` is true with a non-null `SkelComponent`
-      whose `bRecentlyRendered` is false while `GIsEditor` is false. Unlike `SetBlendTarget`, `SetActiveChild`
+      whose `bRecentlyRendered` is false while not in editor mode. Unlike `SetBlendTarget`, `SetActiveChild`
       explicitly checks that `SkelComponent` is non-null, so a null `SkelComponent` does **not** trigger the
       not-rendered shortcut.
     - When neither shortcut triggers, let `clamped_active` be `ActiveChildIndex` clamped to `[0, Children.len() - 1]`.
@@ -263,8 +264,7 @@ implementation each:
     `AnimSeq` is non-null (so `AnimSeq.SequenceLength` for `ReplayAnim`), otherwise `StartTime` (`0.0` for
     `ReplayAnim`). Writes `CurrentTime = start`, `PreviousTime = start`, `bPlaying = true`, `bLooping = bLoopingArg`,
     and `Rate = RateArg`.
-  - **Cached pose clearing (`ClearCachedAtoms`):** empties `CachedBoneAtoms` and `CachedCurveKeys` and sets
-    `CachedNumDesiredBones = 0`.
+  - **Cached pose clearing:** empties `CachedBoneAtoms` and `CachedCurveKeys` and sets `CachedNumDesiredBones = 0`.
   - **Forced reference pose clearing:** when `bForceRefposeWhenNotPlaying` is true and `SkelComponent.bForceRefpose` is
     non-zero, invokes `SkelComponent.SetForceRefPose(false)` (clearing `SkelComponent.bForceRefpose` to `0` and setting
     `SkelComponent.bNeedsReattach = true`, per [NATIVE_ATTACH_MESH_TO_PICKUP.md](NATIVE_ATTACH_MESH_TO_PICKUP.md)
@@ -288,7 +288,7 @@ implementation each:
   - Require `TargetWeight.len() >= Children.len()` (else `VmError::Script`, matching the native's array-bounds check).
   - When `BlendTime > 0.0`, `bSkipBlendWhenNotRendered` is true, the becoming-relevant shortcut does not hold, and
     `SkelComponent` is an unloaded or failed handle, refuse with `NotRead` (load-free guard). When `SkelComponent` is
-    null, do **not** refuse — the native skips the not-rendered shortcut. Treat `GIsEditor` as `false`.
+    null, do **not** refuse — the native skips the not-rendered shortcut. Treat the editor-mode flag as `false`.
   - When `bPlayActiveChild` is true and `Children[ChildIndex].Anim` is non-null:
     - Refuse with `NotRead` (load-free guard) if `child_anim` is unloaded or failed.
     - When `child_anim` is an `AnimNodeSequence` (or subclass), preflight its playback properties (`Rate`, `bPlaying`,
@@ -320,14 +320,15 @@ around the `SkeletalMesh` swap and step 13 tears it down. Reading both enter and
 (`ATTACHED`, line 238 of `crates/ow-world/src/world/skeletal_mesh.rs`):
 
 - **Activation gate (step 5, before `SkeletalMesh = NewMesh`):** the reattach guard becomes active only when
-  `ActorComponent.Scene` is non-zero **and** either `bAttached` is true or `IsValidComponent()` is false. Whenever
-  `ActorComponent.Scene` is zero/null — or whenever `bAttached` is false and `IsValidComponent()` is true — the guard
-  stays inactive and performs **no** detach, leaves `Owner` and `Scene` untouched, and does nothing at step 13.
+  `ActorComponent.Scene` is non-zero **and** either `bAttached` is true or the component is invalid (for skeletal
+  components, `SkeletalMesh` is `None`). Whenever `ActorComponent.Scene` is zero/null — or whenever `bAttached` is false
+  and the component is valid — the guard stays inactive and performs **no** detach, leaves `Owner` and `Scene`
+  untouched, and does nothing at step 13.
 - **Active teardown (step 5, non-zero `Scene`):** remembers the component, detaches it with reattach pending when
   `bAttached` is true, saves `Owner` and clears `Component.Owner = None`, and saves `Scene` and clears
   `Component.Scene = 0`.
 - **Active restore (step 13, after `SkeletalMesh = NewMesh` and the bone/tree/transform updates):** when active, checks
-  `IsValidComponent()` (detaching again with reattach pending if valid and still attached), restores saved
+  component validity (detaching again with reattach pending if valid and still attached), restores saved
   `Component.Scene` and `Component.Owner`, calls `Attach()` when valid (for `SkeletalMeshComponent`, creating
   render/physics state and running `UpdateSkelPose` to rebuild `SpaceBases`, per
   [NATIVE_BONE_TRANSFORM_LAYER.md](NATIVE_BONE_TRANSFORM_LAYER.md) and
@@ -348,9 +349,9 @@ during preflight before any write in `SetSkeletalMesh`):
   passes with **no refusal**, `SetSkeletalMesh` proceeds through the remaining rows normally, and `bAttached`, `Scene`,
   and `Owner` are left unchanged (and `SpaceBases` stays empty after the swap because `Attach()` does not run).
 - **When `Scene` is non-zero** and either `bAttached` is true or the old `SkeletalMesh` is `None` (where a skeletal
-  component's `IsValidComponent()` is false): the reattach context would detach from and re-attach to the render scene
-  (including `Attach()`'s pose rebuild into `SpaceBases`). Refuse write-free with `LayerAbsent("the render scene")`
-  (closing the `NotRead` stop cleanly into the existing render-scene layer boundary).
+  component fails validity): the reattach context would detach from and re-attach to the render scene (including
+  `Attach()`'s pose rebuild into `SpaceBases`). Refuse write-free with `LayerAbsent("the render scene")` (closing the
+  `NotRead` stop cleanly into the existing render-scene layer boundary).
 
 ### 4.3 Unchanged loader and schema guards in `skeletal_mesh.rs` (7 sites)
 
@@ -383,7 +384,7 @@ All tests use synthetic packages and objects only (no game-derived data).
      `WillowAnimNode_AddCameraBone`): sets `Children[0].Weight = 1.0` after base on both timed and immediate paths.
    - `WillowAnimNode_Simple`: `bAdditive == true` sets `Children[0].Weight = 1.0`; `bAdditive == false` behaves as base.
    - `bSkipBlendWhenNotRendered == true` with resident `SkelComponent` (`bRecentlyRendered == false`): forces immediate
-     snap and `BlendTimeToGo = 0.0` (with `GIsEditor == false`, no `NOT_RENDERED_FLAG` refusal); with
+     snap and `BlendTimeToGo = 0.0` (with editor mode `false`, no `NOT_RENDERED_FLAG` refusal); with
      `bRecentlyRendered == true` and `BlendTime > 0`: stays timed.
    - `bSkipBlendWhenNotRendered == true` with `SkelComponent == None`: `VmError::Script` (no partial writes); with
      unloaded `SkelComponent`: `NOT_RENDERED_COMPONENT` (`NotRead`).

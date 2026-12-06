@@ -174,7 +174,7 @@ awaiting implementation): (1) `AnimNode.FindAllAnimNodes` `NO_TICK_LIST` fallbac
 across all 59 `AnimNode` subclasses (2 implementations: leaf `AnimNode` and recursive `AnimNodeBlendBase`); (2)
 `AnimNodeBlend.SetBlendTarget` across all 9 subclasses (3 native bodies: base, additive/per-bone setting
 `Children[0].Weight = 1.0`, and `WillowAnimNode_Simple` switching on `bAdditive`), all 6 script registration keys,
-`GIsEditor` confirmed `false` in shipping game (`NOT_RENDERED_FLAG`), and non-null `SkelComponent` check on
+editor-mode global flag confirmed `false` in shipping game (`NOT_RENDERED_FLAG`), and non-null `SkelComponent` check on
 `bSkipBlendWhenNotRendered`; (3) `AnimNodeBlendList.SetActiveChild` across all 20 subclasses (1 shared native body)
 including `bPlayActiveChild` -> `AnimNodeSequence.ReplayAnim()` -> `PlayAnim(bLooping, Rate, 0.0)` across all 5
 `AnimNodeSequence` subclasses; and (4) `SkeletalMeshComponent.SetSkeletalMesh` scoped reattach guard no-op when
