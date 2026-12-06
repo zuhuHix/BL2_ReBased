@@ -113,20 +113,7 @@ fn is_class_child_of(space: &ObjectSpace, class: ClassId, path: &str) -> bool {
 }
 
 fn is_skipped(defs: Option<&DefStore>, space: &ObjectSpace, obj: ObjRef, prop: PropId) -> bool {
-    let Some(defs) = defs else {
-        return false;
-    };
-    let mut cur = Some(obj);
-    for _ in 0..64 {
-        let Some(handle) = cur else {
-            break;
-        };
-        if defs.is_skipped_or_inherited(space, handle, prop) {
-            return true;
-        }
-        cur = space.heap.get(handle).ok().and_then(|e| e.archetype);
-    }
-    false
+    defs.is_some_and(|d| d.is_skipped_or_inherited(space, obj, prop))
 }
 
 fn require_resident(
@@ -2195,7 +2182,21 @@ mod tests {
         inh_exp.archetype = arch_idx;
         let inh_idx = p.add_export_with(inh_exp);
 
-        // Export 4: WillowGlobals pointing slot 2 at BM_NestedSkip and slot 3 at BM_InheritedSkip.
+        // Export 3b: BM_CleanOverride — child over BM_NestedSkip supplying a valid whole-slot `BalanceModifiers`
+        // override (clears inherited archetype taint in DefStore::is_skipped_or_inherited!).
+        let mut clean_row = Vec::new();
+        clean_row.extend(p.byte_tag("MinEffectiveLevel", 60));
+        clean_row.extend(p.float_tag("XPGainedFromCombatMultiplier", 1.75));
+        clean_row.extend(p.float_tag("XPGainedFromQuestsMultiplier", 2.25));
+        clean_row.extend_from_slice(&none);
+        let mut ovr_body = ints(&[0]);
+        ovr_body.extend(p.array_tag("BalanceModifiers", 1, &clean_row));
+        ovr_body.extend_from_slice(&none);
+        let mut ovr_exp = Export::new(cls_bm, "BM_CleanOverride", ovr_body);
+        ovr_exp.archetype = nested_idx;
+        let ovr_idx = p.add_export_with(ovr_exp);
+
+        // Export 4: WillowGlobals pointing slot 2 at BM_NestedSkip, BM_InheritedSkip, and BM_CleanOverride.
         let mut wg_nested_body = ints(&[0]);
         wg_nested_body.extend(p.array_tag(
             "PlayThroughBasedBalanceModifiers",
@@ -2213,6 +2214,15 @@ mod tests {
         ));
         wg_inh_body.extend_from_slice(&none);
         p.add_export(cls_wg, "WG_Inherited", wg_inh_body);
+
+        let mut wg_ovr_body = ints(&[0]);
+        wg_ovr_body.extend(p.array_tag(
+            "PlayThroughBasedBalanceModifiers",
+            3,
+            &ints(&[0, 0, ovr_idx]),
+        ));
+        wg_ovr_body.extend_from_slice(&none);
+        p.add_export(cls_wg, "WG_CleanOverride", wg_ovr_body);
 
         let data_bytes = p.build();
         let dir = temp_dir("nested_inherited_skip");
@@ -2234,6 +2244,10 @@ mod tests {
             .unwrap();
         let wg_inh = defs
             .find(&mut space, &ow_core::ObjectPath::parse("GD_SkipTaint.WG_Inherited").unwrap())
+            .unwrap()
+            .unwrap();
+        let wg_ovr = defs
+            .find(&mut space, &ow_core::ObjectPath::parse("GD_SkipTaint.WG_CleanOverride").unwrap())
             .unwrap()
             .unwrap();
 
@@ -2299,6 +2313,29 @@ mod tests {
                 }
                 other => panic!("expected clean LayerAbsent on repeat, got {other:?}"),
             }
+        }
+
+        // 3. Clean whole-slot override over BM_NestedSkip clears inherited taint in DefStore::is_skipped_or_inherited
+        //    and MUST be accepted by both `xp_multiplier` and `xp_multiplier_resident_off` (Sol r2 finding 2).
+        world.globals = Some(wg_ovr);
+        {
+            let mut cx = EvalCx::new(&mut world);
+            let m = xp_multiplier(&sys, &mut cx, XpKind::Combat, Playthrough::UVHM, ExpLevel::new(60)).unwrap();
+            assert!((m - 1.75).abs() < 1e-6, "clean override must clear archetype skip taint, got {m}");
+        }
+        {
+            let WorldParts { space, defs, .. } = world.parts();
+            let m = xp_multiplier_resident_off(
+                space,
+                defs.as_deref(),
+                Some(wg_ovr),
+                XpKind::Combat,
+                2,
+                60,
+                "clean_override",
+            )
+            .unwrap();
+            assert!((m - 1.75).abs() < 1e-6, "resident helper must accept clean override, got {m}");
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -32,12 +32,13 @@
 
 use std::rc::Rc;
 
-use ow_attr::api::EvalCx;
+use ow_attr::api::{AttrError, AttrWorld, EngineQuery, EvalCx, GlobalSlots, NumForms, WorldParts};
 use ow_balance::playthrough::XpKind;
 use ow_balance::types::{BalanceError, ExpLevel, PlayerCount, Playthrough};
 use ow_balance::xp::{KillCredit, KillEvent, kill_xp, kill_xp_award};
 use ow_core::fmt::fmt_f;
-use ow_core::{NotYet, ParityMode};
+use ow_core::rand::{CrtStream, Rand15};
+use ow_core::{DetMap, DetSet, NotYet, ParityMode};
 use ow_object::ids::{ClassId, FuncId, ObjRef, PropAddr, PropId};
 use ow_object::layout::PropKind;
 use ow_object::value::Value;
@@ -116,10 +117,62 @@ const WHAT_APPLY: &str = "ExperienceResourcePool.ApplyExpPointsToExpLevel";
 /// gains read from the single `ExperienceResourcePool` without duplicating experience state.
 pub type ExpEarnObserver = Rc<dyn Fn(ObjRef, i32, u8, Option<u8>, i32, f32)>;
 
+/// Pre-validated party `ExpEarn` plan stashed on [`OffXpProgression`] across the matching `vm.call(earn_fn, ...)` so
+/// our bound `WillowPlayerController.ExpEarn` commits the validated plan ONCE without re-evaluating the cap formula
+/// (Sol r2 finding 1), while script overrides or custom `register_native_for` bindings still execute normally.
+struct PendingExpEarn {
+    wpc: ObjRef,
+    exp: i32,
+    source: u8,
+    exp_type: Option<u8>,
+    plan: Option<ExpEarnPlan>,
+}
+
 /// Marker & observer service installed on an Off VM when [`register`] binds the five progression natives.
 #[derive(Default)]
 struct OffXpProgression {
     observer: Option<ExpEarnObserver>,
+    pending_exp_earn: Option<PendingExpEarn>,
+}
+
+fn set_pending_exp_earn(vm: &Vm, pending: PendingExpEarn) -> Result<(), VmError> {
+    if let Some(svc) = vm.service::<OffXpProgression>() {
+        svc.try_borrow_mut()
+            .map_err(|_| VmError::ServiceBorrowed("OffXpProgression"))?
+            .pending_exp_earn = Some(pending);
+    }
+    Ok(())
+}
+
+fn clear_pending_exp_earn(vm: &Vm) {
+    if let Some(svc) = vm.service::<OffXpProgression>()
+        && let Ok(mut guard) = svc.try_borrow_mut()
+    {
+        guard.pending_exp_earn = None;
+    }
+}
+
+fn take_pending_exp_earn(
+    vm: &Vm,
+    wpc: ObjRef,
+    exp: i32,
+    source: u8,
+    exp_type: Option<u8>,
+) -> Result<Option<Option<ExpEarnPlan>>, VmError> {
+    let Some(svc) = vm.service::<OffXpProgression>() else {
+        return Ok(None);
+    };
+    let mut guard = svc
+        .try_borrow_mut()
+        .map_err(|_| VmError::ServiceBorrowed("OffXpProgression"))?;
+    let matches = guard.pending_exp_earn.as_ref().is_some_and(|p| {
+        p.wpc == wpc && p.exp == exp && p.source == source && p.exp_type == exp_type
+    });
+    if matches {
+        Ok(guard.pending_exp_earn.take().map(|p| p.plan))
+    } else {
+        Ok(None)
+    }
 }
 
 /// Whether `ow_combat::xp` owns the five Off progression natives (`ExpEarn`, `GetMaxExpLevel`,
@@ -339,17 +392,7 @@ fn after_xp_marks(vm: &Vm, before: XpMarks, e: VmError) -> VmError {
 }
 
 fn is_prop_skipped(vm: &Vm, o: ObjRef, p: PropId) -> bool {
-    let mut cur = Some(o);
-    for _ in 0..64 {
-        let Some(handle) = cur else {
-            break;
-        };
-        if vm.defs.is_skipped_or_inherited(&vm.space, handle, p) {
-            return true;
-        }
-        cur = vm.space.heap.get(handle).ok().and_then(|e| e.archetype);
-    }
-    false
+    vm.defs.is_skipped_or_inherited(&vm.space, o, p)
 }
 
 fn check_not_skipped(vm: &Vm, o: ObjRef, p: PropId, name: &str, what: &str) -> Result<(), VmError> {
@@ -1106,16 +1149,46 @@ pub fn award_combat_experience_to_party_off(
             planned.push((target.wpc, target.player_level, awarded, target.earn_fn));
         }
 
-        // Preflight EVERY party player's computed grant (scale overflow, negative cap, CurrentValue/timestamp write
-        // checks, and telemetry opt-in when raising the pool) BEFORE crediting the first player.
-        for &(controller, _, amount, _) in &planned {
-            let _ = plan_exp_earn_off(vm, controller, amount, Some(EXPERIENCE_COMBAT), WHAT_AWARD)?;
+        // Preflight EVERY party player's computed grant ONCE (scale overflow, negative cap, CurrentValue/timestamp
+        // write checks, and telemetry opt-in when raising the pool) BEFORE crediting the first player, and retain
+        // each validated `ExpEarnPlan` so committing native `ExpEarn` never re-evaluates the cap formula (Sol r2 #1).
+        let mut sim_current: DetMap<ObjRef, f32> = DetMap::new();
+        let mut preflighted: Vec<(ObjRef, i32, i32, FuncId, Option<ExpEarnPlan>)> = Vec::with_capacity(planned.len());
+        for (controller, player_level, amount, earn_fn) in planned {
+            let plan = plan_exp_earn_off_with_current(
+                vm,
+                controller,
+                amount,
+                Some(EXPERIENCE_COMBAT),
+                &sim_current,
+                WHAT_AWARD,
+            )?;
+            if let Some(ref p) = plan
+                && p.will_update
+            {
+                sim_current.insert(p.pool, p.new_val);
+            }
+            preflighted.push((controller, player_level, amount, earn_fn, plan));
         }
 
-        for (controller, player_level, amount, earn_fn) in planned {
+        for (controller, player_level, amount, earn_fn, plan) in preflighted {
             // Reconciled #848 §2.3: WPC.ExpEarn(awarded, EES_XPCombat (1), EXPERIENCE_Combat (1)).
+            // Stash the validated plan across `vm.call` so our bound native commits it without re-evaluating the cap
+            // formula, while any script override or custom test native still executes normally.
+            set_pending_exp_earn(
+                vm,
+                PendingExpEarn {
+                    wpc: controller,
+                    exp: amount,
+                    source: EES_XP_COMBAT,
+                    exp_type: Some(EXPERIENCE_COMBAT),
+                    plan,
+                },
+            )?;
             let args = vec![Value::Int(amount), Value::Byte(EES_XP_COMBAT), Value::Byte(EXPERIENCE_COMBAT)];
-            vm.call(earn_fn, Some(controller), args)?;
+            let call_res = vm.call(earn_fn, Some(controller), args);
+            clear_pending_exp_earn(vm);
+            call_res?;
             // Record each credit only AFTER its ExpEarn succeeds.
             with_state(vm, |s| {
                 if let Some(last) = s.kills.last_mut()
@@ -1226,6 +1299,335 @@ pub fn get_exp_points_off(vm: &mut Vm, wpc: ObjRef) -> Result<i32, VmError> {
     computed.map_err(|e| after_xp_marks(vm, before, e))
 }
 
+/// Side-effect-free `AttrWorld` probe for `ExpPointsRequiredForLevel` when headless presentation is disabled on a
+/// remote controller (Sol r2 finding 4): routes `global_slots()` to a scratch copy and refuses RNG, script contexts,
+/// engine queries, and attribute-change notifications before mutating any VM state.
+struct ProbeCapWorld<'a> {
+    vm: &'a mut Vm,
+    scratch_slots: GlobalSlots,
+}
+
+impl AttrWorld for ProbeCapWorld<'_> {
+    fn parts(&mut self) -> WorldParts<'_> {
+        self.vm.parts()
+    }
+
+    fn globals(&mut self) -> Result<ObjRef, AttrError> {
+        self.vm.globals()
+    }
+
+    fn globals_object(&mut self) -> Result<Option<ObjRef>, AttrError> {
+        self.vm.globals_object()
+    }
+
+    fn game_info(&mut self) -> Result<Option<ObjRef>, AttrError> {
+        self.vm.game_info()
+    }
+
+    fn engine_query(&mut self, _q: EngineQuery, _source: ObjRef) -> Result<Option<ObjRef>, AttrError> {
+        Err(NotYet::not_read(XP_PRESENTATION, RECORD_OFF).into())
+    }
+
+    fn script_context(
+        &mut self,
+        _resolver: ObjRef,
+        _attribute: ObjRef,
+        _source: Option<ObjRef>,
+    ) -> Result<Option<ObjRef>, AttrError> {
+        Err(NotYet::not_read(XP_PRESENTATION, RECORD_OFF).into())
+    }
+
+    fn global_slots(&mut self) -> &mut GlobalSlots {
+        &mut self.scratch_slots
+    }
+
+    fn attribute_changed(
+        &mut self,
+        _owner: ObjRef,
+        _value_prop: PropId,
+        _forms: NumForms,
+    ) -> Result<(), AttrError> {
+        Err(NotYet::not_read(XP_PRESENTATION, RECORD_OFF).into())
+    }
+
+    fn rng(&mut self, _s: CrtStream) -> Result<&mut dyn Rand15, AttrError> {
+        Err(NotYet::not_read(XP_PRESENTATION, RECORD_OFF).into())
+    }
+}
+
+fn is_pure_cap_context_resolver(path: &str) -> bool {
+    matches!(
+        path,
+        "GearboxFramework.NoContextNeededAttributeContextResolver"
+            | "GearboxFramework.ActorAttributeContextResolver"
+            | "Engine.AttributeContextResolver"
+            | "Engine.SimpleAttributeContextResolver"
+            | "Engine.GameInfoAttributeContextResolver"
+            | "Engine.ControllerAttributeContextResolver"
+            | "Engine.PawnAttributeContextResolver"
+            | "Engine.WeaponAttributeContextResolver"
+            | "Engine.OffHandWeaponAttributeContextResolver"
+            | "WillowGame.PlayerReplicationInfoAttributeContextResolver"
+            | "WillowGame.WillowMindAttributeContextResolver"
+    )
+}
+
+fn is_pure_cap_value_resolver(path: &str) -> bool {
+    matches!(
+        path,
+        "Engine.SimpleAttributeValueResolver"
+            | "Engine.ConstantAttributeValueResolver"
+            | "Engine.ObjectPropertyAttributeValueResolver"
+            | "WillowGame.GlobalAttributeValueResolver"
+            | "WillowGame.PlayThroughCountAttributeValueResolver"
+    )
+}
+
+fn is_resident_handle(vm: &Vm, obj: ObjRef) -> bool {
+    let Ok(entry) = vm.space.heap.get(obj) else {
+        return false;
+    };
+    let slotless = vm
+        .space
+        .classes
+        .get_layout(entry.class)
+        .is_some_and(|l| entry.slots.len() < l.slot_count() as usize);
+    !(vm.defs.is_unloaded(&vm.space, obj) || vm.defs.is_failed(&vm.space, obj) || slotless)
+}
+
+/// Checks read-only whether `attr` can be evaluated without lazy loads, RNG, heap writes, or script execution.
+/// Returns `Ok(true)` when strictly pure/resident, `Ok(false)` when evaluating it could have a side effect (so a
+/// non-headless remote controller must refuse `XP_PRESENTATION` write-free upfront), or `Err(...)` for structural/skip
+/// errors that should surface directly.
+fn is_pure_cap_attr(vm: &Vm, attr: ObjRef) -> Result<bool, VmError> {
+    if !is_resident_handle(vm, attr) {
+        return Ok(false);
+    }
+    if is_a(vm, attr, "Engine.AttributeDefinitionMultiContext")? {
+        return Ok(false);
+    }
+    let class = vm.space.heap.get(attr)?.class;
+    for (chain_name, is_ctx) in [("ContextResolverChain", true), ("ValueResolverChain", false)] {
+        let Some(prop) = vm.space.prop(class, chain_name) else {
+            return Ok(false);
+        };
+        if is_prop_skipped(vm, attr, prop) {
+            // Let ProbeCapWorld's ow-attr read surface the exact decode-skip refusal write-free.
+            return Ok(true);
+        }
+        let val = vm.space.read(attr, PropAddr::scalar(prop))?;
+        let Some(elems) = val.elements() else {
+            return Ok(false);
+        };
+        for elem in elems {
+            let Value::Object(Some(res)) = elem else {
+                continue;
+            };
+            if !is_resident_handle(vm, *res) {
+                return Ok(false);
+            }
+            let r_cls = vm.space.heap.get(*res)?.class;
+            let Some(layout) = vm.space.classes.get_layout(r_cls) else {
+                return Ok(false);
+            };
+            let path = layout.path().as_str();
+            let pure = if is_ctx {
+                is_pure_cap_context_resolver(path)
+            } else {
+                is_pure_cap_value_resolver(path)
+            };
+            if !pure {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// Read-only check that an `AttributeInitializationData` tree can be probed without lazy loads, RNG, or heap writes.
+fn is_pure_cap_init(
+    vm: &Vm,
+    init_val: &Value,
+    seen: &mut DetSet<ObjRef>,
+    depth: usize,
+) -> Result<bool, VmError> {
+    if depth > 32 {
+        return Ok(false);
+    }
+    let data = ow_attr::eval::init_data(&vm.space, init_val)?;
+    if let Some(attr) = data.base_value_attribute
+        && !is_pure_cap_attr(vm, attr)?
+    {
+        return Ok(false);
+    }
+    let Some(def) = data.initialization_definition else {
+        return Ok(true);
+    };
+    if !is_resident_handle(vm, def) {
+        return Ok(false);
+    }
+    if !seen.insert(def) {
+        return Ok(false);
+    }
+    let class = vm.space.heap.get(def)?.class;
+    for part in [
+        "ValueFormula",
+        "ConditionalInitialization",
+        "RandomVariance",
+        "RangeRestriction",
+        "BaseValueMode",
+        "RoundingMode",
+    ] {
+        let Some(p) = vm.space.prop(class, part) else {
+            return Ok(true);
+        };
+        if is_prop_skipped(vm, def, p) {
+            // Let ProbeCapWorld's ow-attr read surface the exact decode-skip refusal write-free.
+            return Ok(true);
+        }
+    }
+    let read_part = |name: &str| -> Result<Option<Value>, VmError> {
+        let Some(p) = vm.space.prop(class, name) else {
+            return Ok(None);
+        };
+        Ok(Some(vm.space.read(def, PropAddr::scalar(p))?.clone()))
+    };
+    let flag_on = |v: &Value, name: &str| -> bool {
+        ow_attr::eval::field(&vm.space, v, name)
+            .ok()
+            .and_then(|f| match f {
+                Value::Bool(b) => Some(*b),
+                Value::Byte(b) => Some(*b != 0),
+                _ => None,
+            })
+            .unwrap_or(false)
+    };
+    if let Some(variance) = read_part("RandomVariance")?
+        && flag_on(&variance, "bEnabled")
+    {
+        return Ok(false);
+    }
+    if let Some(formula) = read_part("ValueFormula")?
+        && flag_on(&formula, "bEnabled")
+    {
+        for term in ["Multiplier", "Level", "Power", "Offset"] {
+            if let Ok(fv) = ow_attr::eval::field(&vm.space, &formula, term)
+                && !is_pure_cap_init(vm, fv, seen, depth + 1)?
+            {
+                return Ok(false);
+            }
+        }
+    } else if let Some(cond) = read_part("ConditionalInitialization")?
+        && flag_on(&cond, "bEnabled")
+    {
+        if let Ok(list) = ow_attr::eval::field(&vm.space, &cond, "ConditionalExpressionList")
+            && let Some(entries) = list.elements()
+        {
+            for entry in entries {
+                if let Ok(exprs) = ow_attr::eval::field(&vm.space, entry, "Expressions")
+                    && let Some(es) = exprs.elements()
+                {
+                    for e in es {
+                        for op in ["AttributeOperand1", "AttributeOperand2"] {
+                            if let Ok(Value::Object(Some(a))) = ow_attr::eval::field(&vm.space, e, op)
+                                && !is_pure_cap_attr(vm, *a)?
+                            {
+                                return Ok(false);
+                            }
+                        }
+                    }
+                }
+                if let Ok(v) = ow_attr::eval::field(&vm.space, entry, "BaseValueIfTrue")
+                    && !is_pure_cap_init(vm, v, seen, depth + 1)?
+                {
+                    return Ok(false);
+                }
+            }
+        }
+        if let Ok(def_val) = ow_attr::eval::field(&vm.space, &cond, "DefaultBaseValue")
+            && !is_pure_cap_init(vm, def_val, seen, depth + 1)?
+        {
+            return Ok(false);
+        }
+    }
+    if let Some(range) = read_part("RangeRestriction")? {
+        if flag_on(&range, "bEnableMinValueRestriction")
+            && let Ok(v) = ow_attr::eval::field(&vm.space, &range, "MinValue")
+            && !is_pure_cap_init(vm, v, seen, depth + 1)?
+        {
+            return Ok(false);
+        }
+        if flag_on(&range, "bEnableMaxValueRestriction")
+            && let Ok(v) = ow_attr::eval::field(&vm.space, &range, "MaxValue")
+            && !is_pure_cap_init(vm, v, seen, depth + 1)?
+        {
+            return Ok(false);
+        }
+    }
+    seen.remove(&def);
+    Ok(true)
+}
+
+/// Evaluates `GetExpPointsRequiredForLevel(owner, max_level)` into a scratch [`GlobalSlots`] without mutating
+/// `vm.global_slots`, `vm.rng`, `vm.defs`, or `vm.space.heap`. Used when headless presentation is disabled on a
+/// remote controller whose grant could raise the pool (Sol r2 finding 4).
+fn probe_exp_cap_side_effect_free_off(
+    vm: &mut Vm,
+    owner: ObjRef,
+    max_level: i32,
+) -> Result<(i32, Option<GlobalSlots>), VmError> {
+    resident(vm, owner)?;
+    let (_, globals_def) = resident_globals_off(vm, WHAT_REQ)?;
+    let Some(g) = globals_def else {
+        return Ok((0, None));
+    };
+    let init_val = scalar_struct(vm, g, "ExpPointsRequiredForLevel", WHAT_REQ)?;
+    let mut seen = DetSet::new();
+    if !is_pure_cap_init(vm, &init_val, &mut seen, 0)? {
+        return Err(NotYet::not_read(XP_PRESENTATION, RECORD_OFF).into());
+    }
+    let data = ow_attr::eval::init_data(&vm.space, &init_val)?;
+    let world_info = world_info_off(vm)?;
+    if let Some(wi) = world_info {
+        resident(vm, wi)?;
+    }
+    let sys = vm.attrs.clone();
+    let scratch_slots = vm.global_slots;
+    let mut probe = ProbeCapWorld { vm, scratch_slots };
+    let evaluated = ow_attr::eval::load_free(WHAT_EARN, || -> Result<i32, VmError> {
+        let base_raw = {
+            let mut cx = EvalCx::new(&mut probe);
+            cx.world.global_slots().set(0, 1.0f32)?;
+            sys.evaluate_init(&data, world_info, None, &mut cx)?
+        };
+        let base_level1 = trunc_to_i32(WHAT_REQ, "ExpPointsRequiredForLevel(1)", base_raw)?;
+        let level_raw = {
+            let mut cx = EvalCx::new(&mut probe);
+            cx.world.global_slots().set(0, max_level as f32)?;
+            sys.evaluate_init(&data, world_info, None, &mut cx)?
+        };
+        let raw = trunc_to_i32(WHAT_REQ, "ExpPointsRequiredForLevel(Level)", level_raw)?;
+        if base_level1 > 0 {
+            let diff = raw.checked_sub(base_level1).ok_or_else(|| {
+                bad(
+                    WHAT_REQ,
+                    format!("ExpPointsRequiredForLevel({max_level}) subtraction overflow ({raw} - {base_level1})"),
+                )
+            })?;
+            Ok(diff.max(0))
+        } else {
+            Ok(raw)
+        }
+    });
+    match evaluated {
+        Ok(cap) => Ok((cap, Some(probe.scratch_slots))),
+        Err(VmError::NotYet(n)) if n.what.starts_with(WHAT_EARN) && n.what.contains("unloaded handle") => {
+            Err(NotYet::not_read(XP_PRESENTATION, RECORD_OFF).into())
+        }
+        Err(e) => Err(e),
+    }
+}
+
 /// Validated, preflighted `ExpEarn` plan computed before any heap write to the experience pool.
 struct ExpEarnPlan {
     pool: ObjRef,
@@ -1236,6 +1638,9 @@ struct ExpEarnPlan {
     new_val: f32,
     will_update: bool,
     gained: i32,
+    /// Deferred `GlobalSlots` state produced by a side-effect-free remote at-cap probe; applied only on commit so a
+    /// refusal on a later party player leaves `vm.global_slots` untouched (Sol r2 finding 4).
+    final_slots: Option<GlobalSlots>,
 }
 
 /// Computes and validates an `ExpEarn` grant (local-player predicate, cap >= 0, scaled delta finiteness, pool
@@ -1246,6 +1651,17 @@ fn plan_exp_earn_off(
     wpc: ObjRef,
     exp: i32,
     exp_type_arg: Option<u8>,
+    what: &str,
+) -> Result<Option<ExpEarnPlan>, VmError> {
+    plan_exp_earn_off_with_current(vm, wpc, exp, exp_type_arg, &DetMap::new(), what)
+}
+
+fn plan_exp_earn_off_with_current(
+    vm: &mut Vm,
+    wpc: ObjRef,
+    exp: i32,
+    exp_type_arg: Option<u8>,
+    sim_current: &DetMap<ObjRef, f32>,
     what: &str,
 ) -> Result<Option<ExpEarnPlan>, VmError> {
     resident(vm, wpc)?;
@@ -1263,7 +1679,10 @@ fn plan_exp_earn_off(
 
     // Read-only preflight before computing cap or mutating the pool.
     let exp_type = exp_type_arg.unwrap_or(EXPERIENCE_GENERIC);
-    let current = scalar_float(vm, pool, "CurrentValue", what)?;
+    let current = match sim_current.get(&pool) {
+        Some(&v) => v,
+        None => scalar_float(vm, pool, "CurrentValue", what)?,
+    };
     let all_scale = scalar_float_opt(vm, pool, "ExpAllPointsScale", 1.0, what)?;
     let type_scale = match exp_type {
         EXPERIENCE_COMBAT => scalar_float_opt(vm, pool, "ExpCombatPointsScale", 1.0, what)?,
@@ -1285,16 +1704,33 @@ fn plan_exp_earn_off(
         None
     };
 
+    // Check whether a remote controller with headless presentation disabled could raise the pool.
+    // When it could (`delta > 0.0 || current < 0.0`), probe the cap strictly side-effect-free (scratch GlobalSlots,
+    // no RNG, no lazy loads, no heap writes) so a telemetry refusal leaves global slot 0, RNG, loads, and heap
+    // completely unchanged (Sol r2 finding 4), while an at-cap remote controller still succeeds with 0 gained.
+    let headless_enabled = vm.service::<HeadlessXpPresentationNoOp>().is_some();
+    let probe_remote = if !headless_enabled {
+        let preview_delta = (exp as f32) * type_scale * all_scale;
+        !preview_delta.is_finite() || preview_delta > 0.0 || current < 0.0
+    } else {
+        false
+    };
+
     let before = XpMarks::read(vm);
     let planned: Result<ExpEarnPlan, VmError> = (|| {
-        let cap: f32 = if let Some(owner) = pool_owner
+        let (cap, final_slots): (f32, Option<GlobalSlots>) = if let Some(owner) = pool_owner
             && is_a(vm, owner, "WillowGame.WillowPlayerController")?
         {
             resident(vm, owner)?;
             let max_level = get_max_exp_level_off(vm, owner)?;
-            get_exp_points_required_for_level_off(vm, owner, max_level)? as f32
+            if probe_remote {
+                let (c, slots) = probe_exp_cap_side_effect_free_off(vm, owner, max_level)?;
+                (c as f32, slots)
+            } else {
+                (get_exp_points_required_for_level_off(vm, owner, max_level)? as f32, None)
+            }
         } else {
-            i32::MAX as f32
+            (i32::MAX as f32, None)
         };
         let cap = finite(what, "experience cap", cap)?;
         if cap < 0.0 {
@@ -1340,26 +1776,28 @@ fn plan_exp_earn_off(
             new_val,
             will_update,
             gained,
+            final_slots,
         })
     })();
     planned.map(Some).map_err(|e| after_xp_marks(vm, before, e))
 }
 
-/// `WillowPlayerController.ExpEarn(int Exp, EExperienceSource Source, optional EExperienceType ExpType)` in
-/// `ParityMode::Off` (reconciled #848 @ `081f626` §2.4 step 1, UNVERIFIED in game). Returns the integer XP gained
-/// (`0` if `ExpPool` is missing or the pool was not raised).
-pub fn exp_earn_off(
+/// Commits a pre-validated [`ExpEarnPlan`] without re-evaluating the cap formula.
+fn commit_exp_earn_plan_off(
     vm: &mut Vm,
     wpc: ObjRef,
     exp: i32,
     source: u8,
     exp_type_arg: Option<u8>,
+    plan: Option<ExpEarnPlan>,
+    before: XpMarks,
 ) -> Result<i32, VmError> {
-    let before = XpMarks::read(vm);
-    let Some(plan) = plan_exp_earn_off(vm, wpc, exp, exp_type_arg, WHAT_EARN)? else {
+    let Some(plan) = plan else {
         return Ok(0);
     };
-
+    if let Some(slots) = plan.final_slots {
+        vm.global_slots = slots;
+    }
     if plan.will_update {
         vm.space.write(plan.pool, PropAddr::scalar(plan.cur_prop), Value::Float(plan.new_val))?;
         if let (Some(lm), Some(t)) = (plan.last_mod, plan.world_time) {
@@ -1374,6 +1812,21 @@ pub fn exp_earn_off(
     notify_exp_earn_observer(vm, wpc, exp, source, exp_type_arg, plan.gained, plan.new_val)
         .map_err(|e| after_xp_marks(vm, before, e))?;
     Ok(plan.gained)
+}
+
+/// `WillowPlayerController.ExpEarn(int Exp, EExperienceSource Source, optional EExperienceType ExpType)` in
+/// `ParityMode::Off` (reconciled #848 @ `081f626` §2.4 step 1, UNVERIFIED in game). Returns the integer XP gained
+/// (`0` if `ExpPool` is missing or the pool was not raised).
+pub fn exp_earn_off(
+    vm: &mut Vm,
+    wpc: ObjRef,
+    exp: i32,
+    source: u8,
+    exp_type_arg: Option<u8>,
+) -> Result<i32, VmError> {
+    let before = XpMarks::read(vm);
+    let plan = plan_exp_earn_off(vm, wpc, exp, exp_type_arg, WHAT_EARN)?;
+    commit_exp_earn_plan_off(vm, wpc, exp, source, exp_type_arg, plan, before)
 }
 
 /// Validates and runs the reconciled `ApplyExpPointsToExpLevel` pool snapshot tail (reconciled #848 @ `081f626` §2.4
@@ -1477,28 +1930,63 @@ pub fn apply_exp_points_to_exp_level_off(vm: &mut Vm, pool: ObjRef, cheated: boo
     };
     resident(vm, pclass)?;
 
-    // Write-free preflight of all required pool, controller, and PRI fields before any mutation.
-    preflight_snapshot_exp_pool_off(vm, pool)?;
-    // Fitted guard flag (reconciled #848 §2.4 step 5, UNVERIFIED (fitted)): WillowPlayerController.bSuppressCoopLevelUpDing.
-    let suppress_before = scalar_bool(vm, wpc, "bSuppressCoopLevelUpDing", WHAT_APPLY)?;
-    let wpc_class_pre = vm.space.heap.get(wpc)?.class;
-    let p_suppress = vm
-        .space
-        .prop(wpc_class_pre, "bSuppressCoopLevelUpDing")
-        .ok_or_else(|| bad(WHAT_APPLY, "WPC declares no bSuppressCoopLevelUpDing"))?;
-    vm.space
-        .heap
-        .check_write_in(&vm.space.classes, wpc, PropAddr::scalar(p_suppress), &[], &Value::Bool(false))
-        .map_err(|e| bad(WHAT_APPLY, e.to_string()))?;
-    let _ = scalar_int(vm, pri, "LevelUpCount", WHAT_APPLY)?;
-
+    // Read threshold/loop-entry fields first; only preflight snapshot fields (`LastCurrentValue`, etc.) and
+    // `PRI.LevelUpCount` on the branches that actually touch them (Sol r2 finding 5).
     let current = scalar_float(vm, pool, "CurrentValue", WHAT_APPLY)?;
     let next_at = scalar_int(vm, pri, "ExpPointsNextLevelAt", WHAT_APPLY)?;
     let exp_level = scalar_int(vm, pri, "ExpLevel", WHAT_APPLY)?;
     let max_level = get_max_exp_level_off(vm, wpc)?;
 
+    // Validates that `WPC.bSuppressCoopLevelUpDing` is declared as a writable scalar bool (without refusing a skipped
+    // previous value on branches that unconditionally overwrite it with `false`).
+    let preflight_suppress_write = |vm: &Vm| -> Result<PropId, VmError> {
+        let wpc_class = vm.space.heap.get(wpc)?.class;
+        let p_suppress = vm
+            .space
+            .prop(wpc_class, "bSuppressCoopLevelUpDing")
+            .ok_or_else(|| bad(WHAT_APPLY, "WPC declares no bSuppressCoopLevelUpDing"))?;
+        match vm.space.classes.decl(p_suppress) {
+            Some(d) if d.array_dim == 1 && matches!(d.kind, PropKind::Bool) => {}
+            other => {
+                return Err(bad(
+                    WHAT_APPLY,
+                    format!("bSuppressCoopLevelUpDing is declared as {other:?}, not a scalar bool"),
+                ));
+            }
+        }
+        vm.space
+            .heap
+            .check_write_in(&vm.space.classes, wpc, PropAddr::scalar(p_suppress), &[], &Value::Bool(false))
+            .map_err(|e| bad(WHAT_APPLY, e.to_string()))?;
+        Ok(p_suppress)
+    };
+
     if (next_at as f32) <= current {
         if next_at >= 1 && exp_level < max_level {
+            // Loop will execute at least once; check fitted suppress flag (`bSuppressCoopLevelUpDing`, UNVERIFIED
+            // fitted) to preflight only the fields this branch will touch:
+            // - unsuppressed: preflight `PRI.LevelUpCount` (never snapshot fields — unsuppressed stops at NotRead
+            //   before the snapshot tail);
+            // - suppressed: preflight `bSuppressCoopLevelUpDing` write + snapshot fields (never `PRI.LevelUpCount`).
+            let suppress_before = scalar_bool(vm, wpc, "bSuppressCoopLevelUpDing", WHAT_APPLY)?;
+            if !suppress_before {
+                let pri_class = vm.space.heap.get(pri)?.class;
+                let p_lvl_cnt = vm
+                    .space
+                    .prop(pri_class, "LevelUpCount")
+                    .ok_or_else(|| bad(WHAT_APPLY, "PRI declares no LevelUpCount"))?;
+                let count = scalar_int(vm, pri, "LevelUpCount", WHAT_APPLY)?;
+                let next_count = count
+                    .checked_add(1)
+                    .ok_or_else(|| bad(WHAT_APPLY, "PRI.LevelUpCount overflow"))?;
+                vm.space
+                    .heap
+                    .check_write_in(&vm.space.classes, pri, PropAddr::scalar(p_lvl_cnt), &[], &Value::Int(next_count))
+                    .map_err(|e| bad(WHAT_APPLY, e.to_string()))?;
+            } else {
+                let _ = preflight_suppress_write(vm)?;
+                preflight_snapshot_exp_pool_off(vm, pool)?;
+            }
             let wpc_obj = vm.space.heap.get(wpc)?;
             let (wpc_class, wpc_state) = (wpc_obj.class, wpc_obj.state);
             match vm.find_loaded_method(wpc_class, "ExpLevelUp", wpc_state) {
@@ -1512,21 +2000,10 @@ pub fn apply_exp_points_to_exp_level_off(vm: &mut Vm, pool: ObjRef, cheated: boo
                     .into());
                 }
             }
-            let pri_class = vm.space.heap.get(pri)?.class;
-            let p_lvl_cnt = vm
-                .space
-                .prop(pri_class, "LevelUpCount")
-                .ok_or_else(|| bad(WHAT_APPLY, "PRI declares no LevelUpCount"))?;
-            let count = scalar_int(vm, pri, "LevelUpCount", WHAT_APPLY)?;
-            if !suppress_before {
-                let next_count = count
-                    .checked_add(1)
-                    .ok_or_else(|| bad(WHAT_APPLY, "PRI.LevelUpCount overflow"))?;
-                vm.space
-                    .heap
-                    .check_write_in(&vm.space.classes, pri, PropAddr::scalar(p_lvl_cnt), &[], &Value::Int(next_count))
-                    .map_err(|e| bad(WHAT_APPLY, e.to_string()))?;
-            }
+        } else {
+            // Threshold met but immediate cap / non-positive stop: never enters loop or reads `LevelUpCount`.
+            let _ = preflight_suppress_write(vm)?;
+            preflight_snapshot_exp_pool_off(vm, pool)?;
         }
         let before = XpMarks::read(vm);
         let committed: Result<(), VmError> = (|| {
@@ -1582,15 +2059,18 @@ pub fn apply_exp_points_to_exp_level_off(vm: &mut Vm, pool: ObjRef, cheated: boo
             } else {
                 // Reconciled #848 §2.4 step 5: cap/non-positive stop on entry or all-suppressed loop clears
                 // WPC.bSuppressCoopLevelUpDing = false before running the pool snapshot tail.
+                let p_suppress = preflight_suppress_write(vm)?;
                 vm.space.write(wpc, PropAddr::scalar(p_suppress), Value::Bool(false))?;
             }
-            // LOW-6 & MED-4: Pool snapshot tail runs unconditionally (even when did_level_up == false), never writing MaxValue.
+            // LOW-6 & MED-4: Pool snapshot tail runs unconditionally when did_level_up == false, never writing MaxValue.
             snapshot_exp_pool_off(vm, pool)?;
             Ok(())
         })();
         committed.map_err(|e| after_xp_marks(vm, before, e))?;
     } else {
-        // Clear fitted suppress flag (UNVERIFIED (fitted)), then run the pool snapshot tail.
+        // Unmet threshold: never reads `LevelUpCount` or `ExpLevelUp`; clears fitted suppress flag then snapshots pool.
+        let p_suppress = preflight_suppress_write(vm)?;
+        preflight_snapshot_exp_pool_off(vm, pool)?;
         let before = XpMarks::read(vm);
         vm.space.write(wpc, PropAddr::scalar(p_suppress), Value::Bool(false))?;
         snapshot_exp_pool_off(vm, pool).map_err(|e| after_xp_marks(vm, before, e))?;
@@ -1814,7 +2294,12 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), VmError> {
             let exp = parse_exp_arg(c, 0, WHAT_EARN)?;
             let source = parse_u8_req(c, 1, WHAT_EARN, "Source")?;
             let exp_type = parse_u8_opt_arg(c, 2, WHAT_EARN, "ExpType")?;
-            exp_earn_off(c.vm, wpc, exp, source, exp_type)?;
+            if let Some(plan) = take_pending_exp_earn(c.vm, wpc, exp, source, exp_type)? {
+                let before = XpMarks::read(c.vm);
+                commit_exp_earn_plan_off(c.vm, wpc, exp, source, exp_type, plan, before)?;
+            } else {
+                exp_earn_off(c.vm, wpc, exp, source, exp_type)?;
+            }
             Ok(Value::None)
         })?;
         bind_fn(vm, GET_EXP_FOR_LEVEL, |c| {

@@ -2075,16 +2075,18 @@ fn sol_r1_finding6_remote_controller_at_cap_and_telemetry_gating() {
     assert_eq!(x.marks(), before);
     assert_eq!(x.vm.global_slots.get(0), 777.0);
 
-    // 3. Remote controller below cap (will raise pool) with headless presentation DISABLED -> refuses NotRead for telemetry!
-    let writes_before = x.vm.space.heap.committed_writes();
+    // 3. Remote controller below cap (will raise pool) with headless presentation DISABLED -> refuses NotRead for
+    //    telemetry strictly write-free (Sol r2 finding 4: global slot 0 stays 777.0, zero heap/RNG/load changes!).
+    x.vm.global_slots.set(0, 777.0).unwrap();
+    let before_remote = x.marks();
     match exp_earn_off(&mut x.vm, remote2_wpc, 50, EES_XP_COMBAT, Some(EXPERIENCE_COMBAT)) {
         Err(VmError::NotYet(n)) => {
-            assert_eq!(n.missing, Missing::NotRead);
-            assert!(n.what.contains(XP_PRESENTATION), "{n}");
+            assert_eq!((n.missing, &*n.what), (Missing::NotRead, XP_PRESENTATION));
         }
-        other => panic!("expected NotRead for remote telemetry, got {other:?}"),
+        other => panic!("expected clean NotRead for remote telemetry, got {other:?}"),
     }
-    assert_eq!(x.vm.space.heap.committed_writes(), writes_before);
+    assert_eq!(x.marks(), before_remote, "remote telemetry refusal must not mutate heap, RNG, or loads");
+    assert_eq!(x.vm.global_slots.get(0), 777.0, "remote telemetry refusal must preserve global slot 0");
     assert_eq!(x.get(remote2_pool, "CurrentValue"), Value::Float(0.0));
 
     // 4. Party award with non-IBalancedActor victim (no party-level telemetry) and ONLY remote at-cap player,
@@ -2098,14 +2100,16 @@ fn sol_r1_finding6_remote_controller_at_cap_and_telemetry_gating() {
     assert_eq!(x.vm.log.len(), log_start);
 
     // 5. Party award with remote at-cap player 1 + remote below-cap player 2, headless presentation DISABLED ->
-    //    fails in preflight for player 2's telemetry with zero heap writes to either player!
+    //    fails in preflight for player 2's telemetry with zero heap/RNG/load/slot-0 mutations!
     x.set(x.gri, "PRIArray", Value::array(vec![Value::Object(Some(remote_pri)), Value::Object(Some(remote2_pri))]));
-    let writes_before = x.vm.space.heap.committed_writes();
+    x.vm.global_slots.set(0, 777.0).unwrap();
+    let before_party_remote = x.marks();
     assert!(matches!(
         x.vm.call(x.fn_award, None, vec![Value::Float(100.0), Value::Object(Some(remote_wpc)), Value::Object(Some(plain_actor))]),
-        Err(VmError::NotYet(n)) if n.missing == Missing::NotRead && n.what.contains(XP_PRESENTATION)
+        Err(VmError::NotYet(n)) if n.missing == Missing::NotRead && &*n.what == XP_PRESENTATION
     ));
-    assert_eq!(x.vm.space.heap.committed_writes(), writes_before);
+    assert_eq!(x.marks(), before_party_remote);
+    assert_eq!(x.vm.global_slots.get(0), 777.0);
     assert_eq!(x.get(remote2_pool, "CurrentValue"), Value::Float(0.0));
 
     // 6. Party award with remote at-cap player 1 + local at-cap player 2, headless presentation DISABLED ->
@@ -2157,4 +2161,410 @@ fn sol_r1_finding7_negative_experience_cap_refuses_without_panicking() {
     );
     assert_eq!(x.vm.space.heap.committed_writes(), writes_before);
     assert_eq!(x.get(pool, "CurrentValue"), Value::Float(-2.0));
+}
+
+/// Sol r2 finding 1 & finding 4 (RNG-bearing cap formula):
+/// - `AwardCombatExperienceToParty` evaluates each player's `ExpEarn` cap formula ONCE during preflight and commits
+///   the validated `ExpEarnPlan` without re-evaluating the cap formula (exact RNG draw count: 2 draws per player for
+///   level-1 + level-50, never 4 draws per player).
+/// - On a remote controller with headless presentation disabled and an RNG-bearing cap formula, `ExpEarn` refuses
+///   `NotRead(XP_PRESENTATION)` with zero RNG draws, zero slot-0 mutations, zero loads, and zero heap writes.
+#[test]
+fn sol_r2_finding1_single_party_cap_eval_and_finding4_rng_cap_refusal() {
+    let mut x = fx();
+    let init_data = x.init_data;
+    let const_init = |v: f32| {
+        Value::structure(init_data, vec![Value::Float(v), Value::Object(None), Value::Object(None), Value::Float(1.0)])
+    };
+    // Attach `RandomVariance` [10, 50] to the fixture's existing `ExpPointsRequiredForLevel` curve definition
+    // (`100 * slot0^2`) so level 50 (~250000) is always far above level 1 (~100), keeping cap > 200000 while still
+    // drawing RNG twice per `GetExpPointsRequiredForLevel` call.
+    let curve_def = ow_attr::eval::init_data(&x.vm.space, &x.get(x.gdef, "ExpPointsRequiredForLevel"))
+        .unwrap()
+        .initialization_definition
+        .unwrap();
+    let variance = Value::structure(
+        x.var_st,
+        vec![Value::Bool(true), Value::Bool(true), const_init(10.0), const_init(50.0)],
+    );
+    x.set(curve_def, "RandomVariance", variance);
+
+    let (remote_wpc, _rpri, _rp, remote_pool) = x.remote_player(5, 0);
+    let (wpc1, pri1, _p1, pool1) = x.player(5, 1);
+    let (_wpc2, pri2, _p2, pool2) = x.player(5, 2);
+
+    // Finding 4 with RNG cap formula: remote controller with headless presentation disabled refuses write-free!
+    x.vm.global_slots.set(0, 777.0).unwrap();
+    let before_remote = x.marks();
+    match exp_earn_off(&mut x.vm, remote_wpc, 50, EES_XP_COMBAT, Some(EXPERIENCE_COMBAT)) {
+        Err(VmError::NotYet(n)) => assert_eq!((n.missing, &*n.what), (Missing::NotRead, XP_PRESENTATION)),
+        other => panic!("expected write-free NotRead for remote RNG cap, got {other:?}"),
+    }
+    assert_eq!(x.marks(), before_remote, "RNG cap formula must not draw RNG, load, or write on refusal");
+    assert_eq!(x.vm.global_slots.get(0), 777.0);
+    assert_eq!(x.get(remote_pool, "CurrentValue"), Value::Float(0.0));
+
+    // Finding 1: 2-player party with headless presentation enabled evaluates each player's cap formula ONCE.
+    // Each `GetExpPointsRequiredForLevel` draws RNG twice (level 1 baseline + level 50 cap), so 2 players => 4 draws
+    // total (NOT 8 draws from preflight + re-evaluation inside ExpEarn).
+    enable_headless_xp_presentation_no_op(&mut x.vm).unwrap();
+    let enemy = x.enemy(5);
+    x.set(x.game, "EffectiveNumPlayers", Value::Int(2));
+    x.set(x.gri, "PRIArray", Value::array(vec![Value::Object(Some(pri1)), Value::Object(Some(pri2))]));
+    let draws_before = x.vm.rng.draws();
+    x.vm
+        .call(x.fn_award, None, vec![Value::Float(100.0), Value::Object(Some(wpc1)), Value::Object(Some(enemy))])
+        .unwrap();
+    let draws_after = x.vm.rng.draws();
+    assert_eq!(
+        draws_after - draws_before,
+        4,
+        "2-player party must evaluate cap formula once per player (4 RNG draws total, not 8)"
+    );
+    assert_eq!(x.get(pool1, "CurrentValue"), Value::Float(75.0));
+    assert_eq!(x.get(pool2, "CurrentValue"), Value::Float(50.0));
+}
+
+/// Sol r2 findings 2, 3, and 5 (cooked synthetic DefStore):
+/// - Finding 2 (`xp.rs`): a clean whole-slot override on an archetype child whose archetype had a decode-skipped
+///   `DamageTypeExpModifiers` is accepted cleanly, while an un-overridden archetype child still refuses.
+/// - Finding 3 (`ow-attr` + `xp.rs`): a decode-skipped `RandomVariance` on an `AttributeInitializationDefinition`
+///   refuses with `NotRead` during both `CalculateExperiencePointsForKill` and `GetExpPointsRequiredForLevel` rather
+///   than silently disabling variance and returning a computed XP value.
+/// - Finding 5 (`apply_exp_points_to_exp_level_off`):
+///   - Decode-skipped `LastCurrentValue` on an unsuppressed level-up still runs `ExpLevelUp`, increments
+///     `PRI.LevelUpCount`, and stops at the required `NotRead(POST_LEVEL_UP_NOTIFICATION)`.
+///   - Decode-skipped `LevelUpCount` on an unmet threshold succeeds cleanly (clearing `bSuppressCoopLevelUpDing` and
+///     snapshotting `LastCurrentValue`).
+#[test]
+fn sol_r2_findings_2_3_and_5_clean_override_formula_skip_and_branch_scoped_level_up() {
+    use ow_defs::identity::IdentityPolicy;
+    use ow_package::testkit::reflect::{toy_array_of, toy_struct};
+    use ow_package::testkit::script::ScriptToy;
+    use ow_package::testkit::{Export, ints};
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let dir: PathBuf = std::env::temp_dir().join(format!(
+        "ow-combat-xp-solr2-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let (core_bytes, engine_bytes, wg_bytes) = {
+        let mut core = ScriptToy::with_imports(&["Class"]);
+        core.class("Object", 0);
+
+        // Synthetic Engine.upk with AttributeInitializationDefinition + Variance/Range/Formula/Conditional structs.
+        let mut eng = ScriptToy::with_imports(&[
+            "Class",
+            "ScriptStruct",
+            "ObjectProperty",
+            "ArrayProperty",
+            "StructProperty",
+            "IntProperty",
+            "FloatProperty",
+            "ByteProperty",
+            "BoolProperty",
+        ]);
+        let core_pkg_e = eng.p.add_import("Core", "Package", 0, "Core");
+        let obj_c = eng.p.add_import("Core", "Class", core_pkg_e, "Object");
+        let init_s = toy_struct(&mut eng, 0, "AttributeInitializationData", None);
+        eng.prop("Float", init_s, "BaseValueConstant", 0, 0);
+        eng.prop("Object", init_s, "BaseValueAttribute", 0, obj_c);
+        eng.prop("Object", init_s, "InitializationDefinition", 0, obj_c);
+        eng.prop("Float", init_s, "BaseValueScaleConstant", 0, 0);
+
+        let formula_s = toy_struct(&mut eng, 0, "BalanceFormula", None);
+        eng.prop("Bool", formula_s, "bEnabled", 0, 0);
+        for n in ["Multiplier", "Level", "Power", "Offset"] {
+            eng.prop("Struct", formula_s, n, 0, init_s);
+        }
+        let cond_s = toy_struct(&mut eng, 0, "ConditionalInitializationExpressions", None);
+        eng.prop("Bool", cond_s, "bEnabled", 0, 0);
+        eng.prop("Struct", cond_s, "DefaultBaseValue", 0, init_s);
+
+        let var_s = toy_struct(&mut eng, 0, "Variance", None);
+        eng.prop("Bool", var_s, "bEnabled", 0, 0);
+        eng.prop("Struct", var_s, "LowerBound", 0, init_s);
+        eng.prop("Struct", var_s, "UpperBound", 0, init_s);
+        eng.prop("Bool", var_s, "bUseIntegerRandomization", 0, 0);
+
+        let range_s = toy_struct(&mut eng, 0, "Range", None);
+        eng.prop("Bool", range_s, "bEnableMinValueRestriction", 0, 0);
+        eng.prop("Struct", range_s, "MinValue", 0, init_s);
+        eng.prop("Bool", range_s, "bEnableMaxValueRestriction", 0, 0);
+        eng.prop("Struct", range_s, "MaxValue", 0, init_s);
+
+        let init_def_c = eng.class("AttributeInitializationDefinition", obj_c);
+        eng.prop("Struct", init_def_c, "ValueFormula", 0, formula_s);
+        eng.prop("Struct", init_def_c, "ConditionalInitialization", 0, cond_s);
+        eng.prop("Struct", init_def_c, "RandomVariance", 0, var_s);
+        eng.prop("Struct", init_def_c, "RangeRestriction", 0, range_s);
+        eng.prop("Byte", init_def_c, "BaseValueMode", 0, 0);
+        eng.prop("Byte", init_def_c, "RoundingMode", 0, 0);
+
+        // Export: InitDef with malformed RandomVariance tag (8-byte IntProperty -> decode skip!).
+        let mut skip_var_body = ints(&[0]);
+        skip_var_body.extend(eng.p.tag("RandomVariance", "IntProperty", &ints(&[1, 2])));
+        skip_var_body.extend_from_slice(&eng.none);
+        eng.p.add_export(init_def_c, "InitDef_SkipVariance", skip_var_body);
+
+        // Synthetic WillowGame.upk with GlobalsDefinition, ExperienceResourcePool, WPC, WPRI.
+        let mut wg = ScriptToy::with_imports(&[
+            "Class",
+            "ScriptStruct",
+            "ObjectProperty",
+            "ArrayProperty",
+            "StructProperty",
+            "IntProperty",
+            "FloatProperty",
+            "ByteProperty",
+            "BoolProperty",
+            "ClassProperty",
+        ]);
+        let core_pkg_w = wg.p.add_import("Core", "Package", 0, "Core");
+        let w_obj = wg.p.add_import("Core", "Class", core_pkg_w, "Object");
+        let w_init = toy_struct(&mut wg, 0, "AttributeInitializationData", None);
+        wg.prop("Float", w_init, "BaseValueConstant", 0, 0);
+        wg.prop("Object", w_init, "BaseValueAttribute", 0, w_obj);
+        wg.prop("Object", w_init, "InitializationDefinition", 0, w_obj);
+        wg.prop("Float", w_init, "BaseValueScaleConstant", 0, 0);
+
+        let dt_mod_s = toy_struct(&mut wg, 0, "DamageTypeExpModifier", None);
+        wg.prop_tail("Class", dt_mod_s, "DamageSource", 0, &ints(&[w_obj, w_obj]));
+        wg.prop("Object", dt_mod_s, "TypeDefinition", 0, w_obj);
+        wg.prop("Float", dt_mod_s, "Multiplier", 0, 0);
+
+        let gdef_c = wg.class("GlobalsDefinition", w_obj);
+        wg.prop("Struct", gdef_c, "BaseEnemyExperienceFormula", 0, w_init);
+        wg.prop("Struct", gdef_c, "ExpPointsRequiredForLevel", 0, w_init);
+        toy_array_of(&mut wg, gdef_c, "DamageTypeExpModifiers", "Struct", dt_mod_s);
+
+        let wg_c = wg.class("WillowGlobals", w_obj);
+        wg.prop("Object", wg_c, "TheGlobalsDefinition", 0, w_obj);
+
+        let pool_c = wg.class("ExperienceResourcePool", w_obj);
+        wg.prop("Float", pool_c, "CurrentValue", 0, 0);
+        wg.prop("Float", pool_c, "MinValue", 0, 0);
+        wg.prop("Float", pool_c, "MaxValue", 0, 0);
+        wg.prop("Float", pool_c, "LastCurrentValue", 0, 0);
+        wg.prop("Float", pool_c, "LastMinValue", 0, 0);
+        wg.prop("Float", pool_c, "LastMaxValue", 0, 0);
+        wg.prop("Bool", pool_c, "bCreatedAndNotModified", 0, 0);
+        wg.prop("Object", pool_c, "Definition", 0, w_obj);
+        wg.prop("Object", pool_c, "Owner", 0, w_obj);
+
+        let wpc_c = wg.class("WillowPlayerController", w_obj);
+        wg.prop("Object", wpc_c, "PlayerReplicationInfo", 0, w_obj);
+        wg.prop("Object", wpc_c, "PlayerClass", 0, w_obj);
+        wg.prop("Bool", wpc_c, "bSuppressCoopLevelUpDing", 0, 0);
+
+        let pri_c = wg.class("WillowPlayerReplicationInfo", w_obj);
+        wg.prop("Int", pri_c, "ExpLevel", 0, 0);
+        wg.prop("Int", pri_c, "ExpPointsNextLevelAt", 0, 0);
+        wg.prop("Int", pri_c, "LevelUpCount", 0, 0);
+
+        // Finding 2 exports: archetype with skipped DamageTypeExpModifiers, un-overridden child, and clean override!
+        let mut arch_body = ints(&[0]);
+        arch_body.extend(wg.p.tag("DamageTypeExpModifiers", "IntProperty", &ints(&[1, 2])));
+        arch_body.extend_from_slice(&wg.none);
+        let arch_gd = wg.p.add_export(gdef_c, "GD_ArchSkip", arch_body);
+
+        let mut inh_body = ints(&[0]);
+        inh_body.extend_from_slice(&wg.none);
+        let mut inh_gd = Export::new(gdef_c, "GD_InheritedSkip", inh_body);
+        inh_gd.archetype = arch_gd;
+        wg.p.add_export_with(inh_gd);
+
+        let mut ovr_body = ints(&[0]);
+        ovr_body.extend(wg.p.array_tag("DamageTypeExpModifiers", 0, &[]));
+        ovr_body.extend_from_slice(&wg.none);
+        let mut ovr_gd = Export::new(gdef_c, "GD_CleanOverride", ovr_body);
+        ovr_gd.archetype = arch_gd;
+        wg.p.add_export_with(ovr_gd);
+
+        // Finding 5 exports: Pool with skipped LastCurrentValue, and PRI with skipped LevelUpCount.
+        let mut pool_skip_body = ints(&[0]);
+        pool_skip_body.extend(wg.p.tag("LastCurrentValue", "IntProperty", &ints(&[1, 2])));
+        pool_skip_body.extend_from_slice(&wg.none);
+        wg.p.add_export(pool_c, "Pool_SkipLastCur", pool_skip_body);
+
+        let mut pri_skip_body = ints(&[0]);
+        pri_skip_body.extend(wg.p.tag("LevelUpCount", "IntProperty", &ints(&[1, 2])));
+        pri_skip_body.extend_from_slice(&wg.none);
+        wg.p.add_export(pri_c, "PRI_SkipLvlCount", pri_skip_body);
+
+        (core.build(), eng.build(), wg.build())
+    };
+
+    let defs = DefStore::from_synthetic(
+        &dir,
+        &[
+            ("Core.upk", core_bytes.as_slice()),
+            ("Engine.upk", engine_bytes.as_slice()),
+            ("WillowGame.upk", wg_bytes.as_slice()),
+        ],
+        IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+    )
+    .unwrap();
+    let mut vm = Vm::new(
+        ObjectSpace::new(),
+        defs,
+        Rc::new(AttributeSystem::standard().unwrap()),
+        ParityMode::Off,
+    );
+    let load = |vm: &mut Vm, path: &str| -> ObjRef {
+        let p = ObjectPath::parse(path).unwrap();
+        let h = vm.defs.find(&mut vm.space, &p).unwrap().unwrap();
+        vm.defs.ensure_loaded(&mut vm.space, h).unwrap();
+        h
+    };
+    let set = |vm: &mut Vm, o: ObjRef, name: &str, v: Value| {
+        let cls = vm.space.heap.get(o).unwrap().class;
+        let p = vm.space.prop(cls, name).unwrap();
+        vm.space.write(o, PropAddr::scalar(p), v).unwrap();
+    };
+    let get = |vm: &Vm, o: ObjRef, name: &str| -> Value {
+        let cls = vm.space.heap.get(o).unwrap().class;
+        let p = vm.space.prop(cls, name).unwrap();
+        vm.space.read(o, PropAddr::scalar(p)).unwrap().clone()
+    };
+
+    let wg_cls = vm.find_class("WillowGame.WillowGlobals").unwrap();
+    let obj_cls = vm.find_class("Core.Object").unwrap();
+    let wpc_cls = vm.find_class("WillowGame.WillowPlayerController").unwrap();
+    let pri_cls = vm.find_class("WillowGame.WillowPlayerReplicationInfo").unwrap();
+    let pool_cls = vm.find_class("WillowGame.ExperienceResourcePool").unwrap();
+    let wg_o = vm.space.alloc(wg_cls, "WG", None, Origin::Runtime).unwrap();
+    let dt_o = vm.space.alloc(obj_cls, "DT", None, Origin::Runtime).unwrap();
+    let q = ow_world::query::install(&mut vm).unwrap();
+    q.borrow_mut().set_globals(wg_o);
+
+    // --- Finding 2: inherited skip refuses, clean whole-slot override is accepted ---
+    let gd_inh = load(&mut vm, "WillowGame.GD_InheritedSkip");
+    let gd_ovr = load(&mut vm, "WillowGame.GD_CleanOverride");
+    let make_init = |vm: &Vm, base_const: f32, init_def: Option<ObjRef>| -> Value {
+        let v = get(vm, gd_ovr, "BaseEnemyExperienceFormula");
+        let Value::Struct(ref s) = v else { panic!("expected struct") };
+        let layout = vm.space.classes.struct_layout(s.ty).unwrap();
+        let mut fields = s.fields.clone();
+        let set_f = |fields: &mut [Value], name: &str, val: Value| {
+            let n = vm.space.names.find(name).unwrap();
+            let (idx, _) = layout.field(n).unwrap();
+            fields[usize::try_from(idx).unwrap()] = val;
+        };
+        set_f(&mut fields, "BaseValueConstant", Value::Float(base_const));
+        set_f(&mut fields, "BaseValueAttribute", Value::Object(None));
+        set_f(&mut fields, "InitializationDefinition", Value::Object(init_def));
+        set_f(&mut fields, "BaseValueScaleConstant", Value::Float(1.0));
+        Value::structure(s.ty, fields)
+    };
+    let const50 = make_init(&vm, 50.0, None);
+    set(&mut vm, gd_inh, "BaseEnemyExperienceFormula", const50.clone());
+    set(&mut vm, gd_ovr, "BaseEnemyExperienceFormula", const50);
+
+    set(&mut vm, wg_o, "TheGlobalsDefinition", Value::Object(Some(gd_inh)));
+    let err_inh = calculate_experience_points_for_kill_off(&mut vm, None, None, false, None, Some(dt_o)).unwrap_err();
+    assert!(matches!(err_inh, VmError::NotYet(ref n) if n.missing == Missing::LayerAbsent("ow-defs")), "{err_inh:?}");
+
+    set(&mut vm, wg_o, "TheGlobalsDefinition", Value::Object(Some(gd_ovr)));
+    let xp = calculate_experience_points_for_kill_off(&mut vm, None, None, false, None, Some(dt_o)).unwrap();
+    assert!((xp - 50.0).abs() < 1e-6, "clean override must be accepted, got {xp}");
+
+    // --- Finding 3: decode-skipped RandomVariance on AttributeInitializationDefinition refuses NotRead ---
+    let init_def_skip = load(&mut vm, "Engine.InitDef_SkipVariance");
+    let formula_with_skip = make_init(&vm, 50.0, Some(init_def_skip));
+    set(&mut vm, gd_ovr, "BaseEnemyExperienceFormula", formula_with_skip.clone());
+    let err_calc = calculate_experience_points_for_kill_off(&mut vm, None, None, false, None, None).unwrap_err();
+    assert!(
+        matches!(err_calc, VmError::NotYet(ref n) if n.missing == Missing::NotRead && n.what.contains("RandomVariance")),
+        "decode-skipped RandomVariance must refuse NotRead in kill XP formula: {err_calc:?}"
+    );
+    set(&mut vm, gd_ovr, "ExpPointsRequiredForLevel", formula_with_skip);
+    let wpc_o = vm.space.alloc(wpc_cls, "Wpc", None, Origin::Runtime).unwrap();
+    let err_req = get_exp_points_required_for_level_off(&mut vm, wpc_o, 50).unwrap_err();
+    assert!(
+        matches!(err_req, VmError::NotYet(ref n) if n.missing == Missing::NotRead && n.what.contains("RandomVariance")),
+        "decode-skipped RandomVariance must refuse NotRead in level cap formula: {err_req:?}"
+    );
+
+    // --- Finding 5 Case A: skipped LastCurrentValue on unsuppressed level-up reaches LevelUpCount++ + NotRead ---
+    let lvl_wpc_cls = vm.space.classes.define("Test.LvlWpc", Some(wpc_cls), vec![]).unwrap();
+    let lvl_wpc_o = vm.space.alloc(lvl_wpc_cls, "LvlWpc", None, Origin::Runtime).unwrap();
+    let mut p_cheated = PropertyDecl::new(vm.space.names.intern("bCheated"), PropKind::Bool);
+    p_cheated.flags |= PropertyDecl::OPTIONAL;
+    let fn_lvlup_decl = FunctionDecl::native(
+        ObjectPath::parse("Test.LvlWpc.ExpLevelUp").unwrap(),
+        "Test.LvlWpc.ExpLevelUp",
+    )
+    .with_params(vec![p_cheated]);
+    let fn_lvlup = vm.declare_function(fn_lvlup_decl).unwrap();
+    vm.declare_method(lvl_wpc_cls, "ExpLevelUp", None, fn_lvlup).unwrap();
+    vm.register_native(
+        "Test.LvlWpc.ExpLevelUp",
+        Rc::new(|c: &mut NativeCall<'_>| {
+            let wpc = c.this.unwrap();
+            let pri = scalar_object_opt(c.vm, wpc, "PlayerReplicationInfo", "ExpLevelUp")?.unwrap();
+            let pri_c = c.vm.space.heap.get(pri)?.class;
+            let p_lvl = c.vm.space.prop(pri_c, "ExpLevel").unwrap();
+            let p_next = c.vm.space.prop(pri_c, "ExpPointsNextLevelAt").unwrap();
+            let lvl = scalar_int(c.vm, pri, "ExpLevel", "ExpLevelUp")?;
+            c.vm.space.write(pri, PropAddr::scalar(p_lvl), Value::Int(lvl + 1))?;
+            c.vm.space.write(pri, PropAddr::scalar(p_next), Value::Int(10000))?;
+            Ok(Value::None)
+        }),
+    )
+    .unwrap();
+
+    let def_o = vm.space.alloc(obj_cls, "Def", None, Origin::Runtime).unwrap();
+    let pcls_o = vm.space.alloc(obj_cls, "PCls", None, Origin::Runtime).unwrap();
+    let pri_clean = vm.space.alloc(pri_cls, "PriClean", None, Origin::Runtime).unwrap();
+    let pool_skip = load(&mut vm, "WillowGame.Pool_SkipLastCur");
+    set(&mut vm, lvl_wpc_o, "PlayerReplicationInfo", Value::Object(Some(pri_clean)));
+    set(&mut vm, lvl_wpc_o, "PlayerClass", Value::Object(Some(pcls_o)));
+    set(&mut vm, lvl_wpc_o, "bSuppressCoopLevelUpDing", Value::Bool(false));
+    set(&mut vm, pri_clean, "ExpLevel", Value::Int(1));
+    set(&mut vm, pri_clean, "ExpPointsNextLevelAt", Value::Int(300));
+    set(&mut vm, pri_clean, "LevelUpCount", Value::Int(0));
+    set(&mut vm, pool_skip, "Definition", Value::Object(Some(def_o)));
+    set(&mut vm, pool_skip, "Owner", Value::Object(Some(lvl_wpc_o)));
+    set(&mut vm, pool_skip, "CurrentValue", Value::Float(500.0));
+
+    let err_lvl = apply_exp_points_to_exp_level_off(&mut vm, pool_skip, false).unwrap_err();
+    match err_lvl {
+        VmError::NotYet(n) => {
+            assert_eq!(n.missing, Missing::NotRead);
+            assert!(n.what.starts_with("stopped after partial writes: "), "{n}");
+            assert!(n.what.contains(POST_LEVEL_UP_NOTIFICATION), "{n}");
+        }
+        other => panic!("unsuppressed level-up with skipped LastCurrentValue must reach post-LevelUpCount NotRead, got {other:?}"),
+    }
+    assert_eq!(get(&vm, pri_clean, "ExpLevel"), Value::Int(2));
+    assert_eq!(get(&vm, pri_clean, "LevelUpCount"), Value::Int(1));
+
+    // --- Finding 5 Case B: skipped LevelUpCount on unmet threshold succeeds cleanly ---
+    let pri_skip = load(&mut vm, "WillowGame.PRI_SkipLvlCount");
+    let pool_clean = vm.space.alloc(pool_cls, "PoolClean", None, Origin::Runtime).unwrap();
+    set(&mut vm, lvl_wpc_o, "PlayerReplicationInfo", Value::Object(Some(pri_skip)));
+    set(&mut vm, lvl_wpc_o, "bSuppressCoopLevelUpDing", Value::Bool(true));
+    set(&mut vm, pri_skip, "ExpLevel", Value::Int(1));
+    set(&mut vm, pri_skip, "ExpPointsNextLevelAt", Value::Int(1000));
+    set(&mut vm, pool_clean, "Definition", Value::Object(Some(def_o)));
+    set(&mut vm, pool_clean, "Owner", Value::Object(Some(lvl_wpc_o)));
+    set(&mut vm, pool_clean, "CurrentValue", Value::Float(250.0));
+    set(&mut vm, pool_clean, "MinValue", Value::Float(0.0));
+    set(&mut vm, pool_clean, "MaxValue", Value::Float(1000.0));
+    set(&mut vm, pool_clean, "LastCurrentValue", Value::Float(100.0));
+    set(&mut vm, pool_clean, "bCreatedAndNotModified", Value::Bool(true));
+
+    apply_exp_points_to_exp_level_off(&mut vm, pool_clean, false).unwrap();
+    assert_eq!(get(&vm, lvl_wpc_o, "bSuppressCoopLevelUpDing"), Value::Bool(false));
+    assert_eq!(get(&vm, pool_clean, "bCreatedAndNotModified"), Value::Bool(false));
+    assert_eq!(get(&vm, pool_clean, "LastCurrentValue"), Value::Float(250.0));
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

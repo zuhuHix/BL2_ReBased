@@ -8,8 +8,9 @@ or REA output. No real-game session was run. Every Off rule is **UNVERIFIED** in
 `ParityMode::Reference` is completely unchanged.
 
 - **What was decided**, in `ow-combat` (`crates/ow-combat/src/xp.rs`), `ow-balance`
-  (`crates/ow-balance/src/playthrough.rs` shared resident-only validator), `ow-mission` (`crates/ow-mission/src/bridge.rs`),
-  and `ow-cli` (`crates/ow-cli/src/cmd/slice_gate.rs`, zero edits to `ow-attr` or `ow-skills`):
+  (`crates/ow-balance/src/playthrough.rs` shared resident-only validator), `ow-attr` (`crates/ow-attr/src/eval.rs` and
+  resolver readers: Off-only `DefStore::is_skipped_or_inherited` guard returning `NotRead`), `ow-mission`
+  (`crates/ow-mission/src/bridge.rs`), and `ow-cli` (`crates/ow-cli/src/cmd/slice_gate.rs`, zero edits to `ow-skills`):
   - **`WillowExperiencePipeline.CalculateExperiencePointsForKill`** (`calculate_experience_points_for_kill_off`, Off
     branch inside `xp::register` while Reference keeps `ow_balance::xp::kill_xp_award` unchanged): evaluates
     `GlobalsDefinition.BaseEnemyExperienceFormula` against `KilledPawn`, checks vehicle participation via
@@ -96,3 +97,12 @@ or REA output. No real-game session was run. Every Off rule is **UNVERIFIED** in
   formula evaluations (`CalculateExperiencePointsForKill`, `GetExpPointsRequiredForLevel`, `GetExpPoints`, `ExpEarn`);
   gated LCD on read-only `ow_world::world::is_local_player` and telemetry opt-in on `new_val > CurrentValue`; rejected
   negative experience caps before `clamp(0.0, cap)`; and reconciled this decision note.
+- **Codex Sol r2:** Stashed validated party `ExpEarnPlan`s across `vm.call` in `OffXpProgression` so native `ExpEarn`
+  commits each grant once without re-evaluating its cap formula (preserving overrides and shared-pool accounting);
+  removed manual archetype-chain walks in `ow-balance::playthrough::is_skipped` and `ow-combat::xp::is_prop_skipped`
+  to delegate directly to `DefStore::is_skipped_or_inherited` (preserving clean whole-slot overrides); added Off-only
+  `DefStore::is_skipped_or_inherited` refusal (`NotRead`) in `ow-attr`'s property/resolver readers so decode-skipped
+  formula inputs (e.g. `RandomVariance`) cannot silently default; probed remote non-headless experience caps via a
+  side-effect-free `ProbeCapWorld` + `load_free` so telemetry refusals leave global slot 0, RNG, loads, and heap
+  unchanged while remote at-cap still succeeds; and scoped `ApplyExpPointsToExpLevel` preflight of snapshot fields and
+  `PRI.LevelUpCount` to the branches that actually touch them.
