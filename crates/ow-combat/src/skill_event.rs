@@ -26,15 +26,17 @@
 //! - supported path (no matching skill and empty deferred queue): writes `bAllowSkillActivation = true` and returns
 //!   nothing.
 
+use std::rc::Rc;
+
 use ow_core::{NotYet, ParityMode};
-use ow_object::ids::{ObjRef, PropAddr, PropId};
+use ow_object::ids::{FuncId, ObjRef, PropAddr, PropId};
 use ow_object::layout::PropKind;
 use ow_object::value::Value;
-use ow_vm::api::{NativeCall, Vm};
+use ow_vm::api::{NativeCall, NativeFn, Vm};
 use ow_vm::error::VmError;
 
 use crate::combat_music::bad;
-use crate::hit::bind_fn;
+use crate::hit::bind;
 
 /// The record of the rule.
 pub const RECORD: &str = "docs/verification/NATIVE_CONTROLLER_LIST_AND_SKILL_EVENT.md (section 5)";
@@ -85,14 +87,16 @@ fn scalar_object_slot(vm: &Vm, o: ObjRef, name: &str) -> Result<Option<ObjRef>, 
     }
 }
 
-/// Core Off rule of `SkillEffectManager.NotifySkillEvent` after argument extraction (module documentation).
-pub fn notify_skill_event(
-    vm: &mut Vm,
+/// Read-only, write-free, load-free, RNG-free preflight matching [`notify_skill_event`]: validates `manager`,
+/// `bAllowSkillActivation` writability, `ActiveSkills` residency/slots, `DeferredSkillActivationList`, and all
+/// refusal gates before any caller writes state. Returns the validated `bAllowSkillActivation` property id.
+pub(crate) fn preflight_notify_skill_event(
+    vm: &Vm,
     manager: ObjRef,
     event_type: u8,
     instigator: Option<ObjRef>,
     has_pipeline: bool,
-) -> Result<(), VmError> {
+) -> Result<PropId, VmError> {
     resident_with(vm, manager, MANAGER_NOT_LOADED)?;
 
     // 1. Validate `bAllowSkillActivation` declaration, stored slot kind, and dry-run writability.
@@ -203,6 +207,18 @@ pub fn notify_skill_event(
         return Err(NotYet::not_ported(DEFERRED_ACTIVATIONS, RECORD).into());
     }
 
+    Ok(allow_prop)
+}
+
+/// Core Off rule of `SkillEffectManager.NotifySkillEvent` after argument extraction (module documentation).
+pub fn notify_skill_event(
+    vm: &mut Vm,
+    manager: ObjRef,
+    event_type: u8,
+    instigator: Option<ObjRef>,
+    has_pipeline: bool,
+) -> Result<(), VmError> {
+    let allow_prop = preflight_notify_skill_event(vm, manager, event_type, instigator, has_pipeline)?;
     // 6. Supported path: no matching skill and empty deferred queue -> `bAllowSkillActivation = true`.
     vm.space.write(manager, PropAddr::scalar(allow_prop), Value::Bool(true))?;
     Ok(())
@@ -244,12 +260,44 @@ pub fn notify_skill_event_native(c: &mut NativeCall<'_>) -> Result<Value, VmErro
     Ok(Value::None)
 }
 
+/// Marker service storing the canonical [`notify_skill_event_native`] `Rc` installed by [`register`] so callers
+/// (such as `ClearAllStatusEffects`) can run [`preflight_notify_skill_event`] write-free whenever `f` dispatches
+/// to this production body, without triggering the native shadow audit.
+struct NotifySkillEventBinding(NativeFn);
+
+/// Returns `true` when `f` is currently bound to the production [`notify_skill_event_native`] installed by
+/// [`register`] (unaudited, read-only).
+pub(crate) fn is_production_notify_skill_event(vm: &Vm, f: FuncId) -> Result<bool, VmError> {
+    let Some(svc) = vm.service::<NotifySkillEventBinding>() else {
+        return Ok(false);
+    };
+    let expected = svc
+        .try_borrow()
+        .map_err(|_| VmError::ServiceBorrowed("NotifySkillEventBinding"))?;
+    let Some(d) = vm.function(f) else {
+        return Ok(false);
+    };
+    let Some(key) = d.native_key.as_deref() else {
+        return Ok(false);
+    };
+    let pkg = d.path.as_str().split('.').next().unwrap_or("");
+    let Some(bound) = vm.native_in(pkg, key) else {
+        return Ok(false);
+    };
+    Ok(Rc::ptr_eq(&bound, &expected.0))
+}
+
 /// Binds `WillowGame.SkillEffectManager.NotifySkillEvent` in Off (keep-existing). Reference binds nothing.
 pub fn register(vm: &mut Vm) -> Result<(), VmError> {
     if vm.parity != ParityMode::Off {
         return Ok(());
     }
-    bind_fn(vm, NOTIFY_SKILL_EVENT, notify_skill_event_native)
+    let imp: NativeFn = Rc::new(notify_skill_event_native);
+    bind(vm, NOTIFY_SKILL_EVENT, Rc::clone(&imp))?;
+    if vm.service::<NotifySkillEventBinding>().is_none() {
+        vm.add_service(NotifySkillEventBinding(imp))?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
