@@ -865,3 +865,179 @@ fn monetary_value_marks_partial_writes_when_not_yet_follows_hydration() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Direct and inherited skipped properties (`DefStore::is_skipped_or_inherited`) refuse with `NotYet { NotRead }`
+/// across `inventory_definition_of`, `monetary_value_of`, and `definition_space_requirement_of`, and undefined
+/// receiver/definition class stubs refuse write-free with `NotYet { NotRead }`.
+#[test]
+fn skipped_direct_and_inherited_props_and_undefined_stubs_refuse_not_read() {
+    use ow_defs::identity::IdentityPolicy;
+    use ow_package::testkit::reflect::toy_struct;
+    use ow_package::testkit::script::ScriptToy;
+    use ow_package::testkit::{Export, PackageBuilder};
+
+    let imports = &[
+        "Class",
+        "ScriptStruct",
+        "Enum",
+        "StructProperty",
+        "ObjectProperty",
+        "FloatProperty",
+        "ByteProperty",
+        "BoolProperty",
+        "IntProperty",
+    ];
+    let eng_bytes = {
+        let mut t = ScriptToy::with_imports(imports);
+        let object = t.class("Object", 0);
+        let init_struct = toy_struct(&mut t, object, "AttributeInitializationData", None);
+        t.prop("Float", init_struct, "BaseValueConstant", 0, 0);
+        t.prop("Object", init_struct, "BaseValueAttribute", 0, object);
+        t.prop("Object", init_struct, "InitializationDefinition", 0, object);
+        t.prop("Float", init_struct, "BaseValueScaleConstant", 0, 0);
+        let _inv_base = t.class("WillowInventory", object);
+        let def_base = t.class("WillowInventoryDefinition", object);
+        t.prop("Struct", def_base, "MonetaryValue", 0, init_struct);
+        t.prop("Byte", def_base, "FormOfCurrency", 0, 0);
+        t.build()
+    };
+    let willow_bytes = {
+        let mut t = ScriptToy::with_imports(imports);
+        let engine = t.p.add_import("Core", "Package", 0, "Engine");
+        let object = t.p.add_import("Core", "Class", engine, "Object");
+        let inv_base = t.p.add_import("Core", "Class", engine, "WillowInventory");
+        let def_base = t.p.add_import("Core", "Class", engine, "WillowInventoryDefinition");
+        let weapon_cls = t.class("WillowWeapon", inv_base);
+        let wdd_ty = toy_struct(&mut t, weapon_cls, "WeaponDefinitionData", None);
+        t.prop("Object", wdd_ty, "WeaponTypeDefinition", 0, def_base);
+        t.prop("Object", wdd_ty, "ManufacturerDefinition", 0, object);
+        t.prop("Struct", weapon_cls, "DefinitionData", 0, wdd_ty);
+        let usable_cls = t.class("UsableItemDefinition", def_base);
+        t.prop("Bool", usable_cls, "bPlayerUseItemOnPickup", 0, 0);
+        t.prop("Bool", usable_cls, "bAIUseItemOnPickup", 0, 0);
+        t.build()
+    };
+
+    let mut p = PackageBuilder::new_empty();
+    let pkg_willow = p.add_import("Core", "Package", 0, "WillowGame");
+    let cls_weap = p.add_import("Core", "Class", pkg_willow, "WillowWeapon");
+    let cls_usable = p.add_import("Core", "Class", pkg_willow, "UsableItemDefinition");
+    let none = p.none();
+
+    // Direct + inherited skipped DefinitionData on WillowWeapon.
+    let mut w_arch_body = 0i32.to_le_bytes().to_vec();
+    w_arch_body.extend(p.tag("DefinitionData", "IntProperty", &[0u8; 8]));
+    w_arch_body.extend_from_slice(&none);
+    let w_arch = p.add_export(cls_weap, "Weap_DirectSkip", w_arch_body);
+    let mut w_child_body = 0i32.to_le_bytes().to_vec();
+    w_child_body.extend_from_slice(&none);
+    let mut w_child = Export::new(cls_weap, "Weap_InheritedSkip", w_child_body);
+    w_child.archetype = w_arch;
+    p.add_export_with(w_child);
+
+    // Direct + inherited skipped bPlayerUseItemOnPickup and FormOfCurrency on UsableItemDefinition.
+    let mut u_arch_body = 0i32.to_le_bytes().to_vec();
+    u_arch_body.extend(p.tag("bPlayerUseItemOnPickup", "IntProperty", &[0u8; 8]));
+    u_arch_body.extend(p.tag("FormOfCurrency", "IntProperty", &[0u8; 8]));
+    u_arch_body.extend_from_slice(&none);
+    let u_arch = p.add_export(cls_usable, "Usable_DirectSkip", u_arch_body);
+    let mut u_child_body = 0i32.to_le_bytes().to_vec();
+    u_child_body.extend_from_slice(&none);
+    let mut u_child = Export::new(cls_usable, "Usable_InheritedSkip", u_child_body);
+    u_child.archetype = u_arch;
+    p.add_export_with(u_child);
+    let gd_bytes = p.build();
+
+    let dir = std::env::temp_dir().join(format!("ow-inv-def-skip-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let defs = DefStore::from_synthetic(
+        &dir,
+        &[
+            ("Engine.upk", eng_bytes.as_slice()),
+            ("WillowGame.upk", willow_bytes.as_slice()),
+            ("GD_SkipInvDef.upk", gd_bytes.as_slice()),
+        ],
+        IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+    )
+    .unwrap();
+    let mut vm = Vm::new(
+        ObjectSpace::new(),
+        defs,
+        Rc::new(AttributeSystem::new_empty()),
+        ParityMode::Off,
+    );
+    let load = |vm: &mut Vm, path: &str| {
+        let h = vm
+            .defs
+            .find(&mut vm.space, &ow_core::ObjectPath::parse(path).unwrap())
+            .unwrap()
+            .unwrap();
+        vm.defs.load(&mut vm.space, h).unwrap()
+    };
+    let weap_direct = load(&mut vm, "GD_SkipInvDef.Weap_DirectSkip");
+    let weap_inherited = load(&mut vm, "GD_SkipInvDef.Weap_InheritedSkip");
+    let usable_direct = load(&mut vm, "GD_SkipInvDef.Usable_DirectSkip");
+    let usable_inherited = load(&mut vm, "GD_SkipInvDef.Usable_InheritedSkip");
+
+    for (label, w_obj) in [("direct", weap_direct), ("inherited", weap_inherited)] {
+        let m0 = write_marks(&vm);
+        let err = inventory_definition_of(&vm, w_obj).unwrap_err();
+        assert!(
+            matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead && !ow_core::notyet::is_partial_writes(&n.what)),
+            "GetInventoryDefinition {label}: {err:?}"
+        );
+        assert_eq!(write_marks(&vm), m0);
+    }
+
+    for (label, u_obj) in [("direct", usable_direct), ("inherited", usable_inherited)] {
+        let m0 = write_marks(&vm);
+        let err = definition_space_requirement_of(&mut vm, u_obj).unwrap_err();
+        assert!(
+            matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead && !ow_core::notyet::is_partial_writes(&n.what)),
+            "GetInventorySpaceRequirement {label}: {err:?}"
+        );
+        assert_eq!(write_marks(&vm), m0);
+    }
+
+    // Skipped FormOfCurrency on a weapon's definition refuses ComputeMonetaryValue with NotYet { NotRead }.
+    let w_cid = vm.find_class("WillowGame.WillowWeapon").unwrap();
+    let clean_weap = vm.space.alloc(w_cid, "CleanWeap", None, Origin::Runtime).unwrap();
+    let dd_prop = vm.space.prop(w_cid, "DefinitionData").unwrap();
+    let mut dd_val = vm.space.read(clean_weap, PropAddr::scalar(dd_prop)).unwrap().clone();
+    let dd_ty = dd_val.as_struct().unwrap().ty;
+    let wtd_idx = vm
+        .space
+        .classes
+        .struct_layout(dd_ty)
+        .unwrap()
+        .field(vm.space.names.find("WeaponTypeDefinition").unwrap())
+        .unwrap()
+        .0 as usize;
+    dd_val.struct_mut().unwrap().fields[wtd_idx] = Value::Object(Some(usable_inherited));
+    vm.space.write(clean_weap, PropAddr::scalar(dd_prop), dd_val).unwrap();
+    let m0 = write_marks(&vm);
+    let err = monetary_value_of(&mut vm, clean_weap).unwrap_err();
+    assert!(
+        matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead && !ow_core::notyet::is_partial_writes(&n.what)),
+        "ComputeMonetaryValue inherited skipped FormOfCurrency: {err:?}"
+    );
+    assert_eq!(write_marks(&vm), m0);
+
+    // Undefined class stubs refuse write-free with NotYet { NotRead }.
+    let stub_cls = vm.space.classes.declare("Test.UndefinedInvStub").unwrap();
+    let stub_obj = vm.space.alloc(w_cid, "StubObj", None, Origin::Runtime).unwrap();
+    vm.space.heap.get_mut(stub_obj).unwrap().class = stub_cls;
+    let m0 = write_marks(&vm);
+    assert!(matches!(
+        inventory_definition_of(&vm, stub_obj).unwrap_err(),
+        VmError::NotYet(ref n) if n.missing == Missing::NotRead
+    ));
+    assert!(matches!(
+        definition_space_requirement_of(&mut vm, stub_obj).unwrap_err(),
+        VmError::NotYet(ref n) if n.missing == Missing::NotRead
+    ));
+    assert_eq!(write_marks(&vm), m0);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -19,8 +19,9 @@ float truncation, missing `DefinitionData` or missing definition fields, exact-c
 
 Implement all six `Engine.WillowInventory` / `Engine.WillowInventoryDefinition` contracts from
 `NATIVE_INVENTORY_DEFINITION_GAPS.md` in `ParityMode::Off` (keeping `GenerateUniqueID` intact and retiring all ten
-`NotRead` error sites in `crates/ow-inventory/src/definition.rs` so the only `NotYet` that can propagate out is an
-attribute-evaluator `NotYet` from `ow-attr` while evaluating `MonetaryValue`):
+behavioral `NotRead` error sites in `crates/ow-inventory/src/definition.rs`, while guarding direct/inherited skipped
+decode properties via `DefStore::is_skipped_or_inherited` and undefined receiver/definition class stubs with
+`NotYet { NotRead }`, and tracking `vm.class_code_loads()` inside `write_marks`):
 
 - **Class-hierarchy dispatch (`GetInventoryDefinition` and `GetManufacturer`):** validate receiver is a live
   `Engine.WillowInventory` (data error otherwise); dispatch by most-specific native ancestor (`WillowGame.WillowWeapon`

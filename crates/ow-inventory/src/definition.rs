@@ -33,15 +33,17 @@
 //!   `bAIUseItemOnPickup` before hydrating if unloaded, returns `0` iff either is true else `1` (`bUseCoopRange` is not
 //!   checked); any other `Engine.WillowInventoryDefinition` -> `1` (zero hydration/writes).
 //!
-//! Zero `NotRead` stops remain in this module: the only `NotYet` that can propagate out is an attribute-evaluator
-//! `NotYet` raised inside `ow-attr` while evaluating `MonetaryValue`.
+//! All ten behavioral `NotRead` stops in this module are closed; direct or inherited skipped decode properties
+//! (`DefStore::is_skipped_or_inherited`) and undefined receiver/definition class stubs refuse write-free with
+//! `NotYet { NotRead }` (and attribute-evaluator `NotYet`s from `ow-attr` while evaluating `MonetaryValue` propagate
+//! with `after_partial_writes` when state mutated).
 //!
 //! **Reference: unbound.** `src/` has no stand-in for any of these natives, so `ParityMode::Reference` binds nothing.
 
 use std::rc::Rc;
 
 use ow_attr::api::EvalCx;
-use ow_core::ParityMode;
+use ow_core::{NotYet, ParityMode};
 use ow_core::rand::{CrtStream, Rand15};
 use ow_object::ids::{ObjRef, PropAddr, PropId, StructId};
 use ow_object::layout::PropKind;
@@ -212,12 +214,35 @@ enum InventoryBranch {
     Base,
 }
 
+fn checked_skip(vm: &Vm, o: ObjRef, prop: PropId, name: &str, native: &str) -> Result<(), VmError> {
+    if vm.defs.is_skipped_or_inherited(&vm.space, o, prop) {
+        let class = vm
+            .space
+            .heap
+            .get(o)
+            .ok()
+            .and_then(|x| vm.space.classes.get_layout(x.class))
+            .map(|l| l.path().as_str().to_string())
+            .unwrap_or_default();
+        return Err(
+            NotYet::not_read(format!("{native}: {class}.{name} was skipped during decode"), GAPS_RECORD).into(),
+        );
+    }
+    Ok(())
+}
+
 /// Validates that `me` is a live `Engine.WillowInventory` (or subclass) and classifies it by most-specific native
 /// ancestor (`WillowGame.WillowWeapon`, `WillowGame.WillowItem`, or base `Engine.WillowInventory`). Read-only and
 /// load-free.
 fn inventory_branch(vm: &Vm, me: ObjRef, native: &str) -> Result<InventoryBranch, VmError> {
     let class = vm.space.heap.get(me)?.class;
     let classes = &vm.space.classes;
+    if !classes.get_layout(class).is_some_and(|l| l.is_defined()) {
+        let path = classes
+            .get_layout(class)
+            .map_or_else(|| format!("{class:?}"), |l| l.path().as_str().to_string());
+        return Err(NotYet::not_read(format!("{native}: {path} has an undefined class layout"), GAPS_RECORD).into());
+    }
     let inv_base = classes
         .by_path(INVENTORY_BASE)
         .ok_or_else(|| bad(native, format!("{INVENTORY_BASE} is not in the class table")))?;
@@ -290,6 +315,7 @@ fn read_definition_data_object(
             ));
         }
     }
+    checked_skip(vm, me, prop, "DefinitionData", native)?;
     let data = vm.space.read(me, PropAddr::scalar(prop))?.clone();
     match data.as_struct() {
         Some(s) if s.ty == ty => {}
@@ -327,6 +353,12 @@ fn require_inventory_definition_class(
 ) -> Result<(), VmError> {
     let class = vm.space.heap.get(definition)?.class;
     let classes = &vm.space.classes;
+    if !classes.get_layout(class).is_some_and(|l| l.is_defined()) {
+        let path = classes
+            .get_layout(class)
+            .map_or_else(|| format!("{class:?}"), |l| l.path().as_str().to_string());
+        return Err(NotYet::not_read(format!("{native}: {path} has an undefined class layout"), GAPS_RECORD).into());
+    }
     let def_base = classes.by_path(INVENTORY_DEFINITION_BASE).ok_or_else(|| {
         bad(
             native,
@@ -525,15 +557,16 @@ fn compute_monetary_value(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     monetary_value_of(c.vm, me)
 }
 
-fn write_marks(vm: &Vm) -> (u64, u64, u64) {
+fn write_marks(vm: &Vm) -> (u64, u64, u64, u64) {
     (
         vm.space.heap.committed_writes(),
         vm.rng.draws(),
         vm.defs.load_transitions(),
+        vm.class_code_loads(),
     )
 }
 
-fn mark_partial_not_yet(vm: &Vm, before: (u64, u64, u64), err: VmError) -> VmError {
+fn mark_partial_not_yet(vm: &Vm, before: (u64, u64, u64, u64), err: VmError) -> VmError {
     match err {
         VmError::NotYet(n) if write_marks(vm) != before => n.after_partial_writes().into(),
         other => other,
@@ -554,6 +587,8 @@ pub fn monetary_value_of(vm: &mut Vm, me: ObjRef) -> Result<Value, VmError> {
 
     let before = write_marks(vm);
     let hydrated = hydrate_if_unloaded(vm, definition).map_err(|e| mark_partial_not_yet(vm, before, e))?;
+    checked_skip(vm, definition, monetary_prop, "MonetaryValue", NATIVE)
+        .map_err(|e| mark_partial_not_yet(vm, before, e))?;
     let raw = vm
         .space
         .read(definition, PropAddr::scalar(monetary_prop))?
@@ -591,17 +626,20 @@ pub fn monetary_value_of(vm: &mut Vm, me: ObjRef) -> Result<Value, VmError> {
     let truncated = truncate_monetary_float(value);
 
     // Re-read current inventory definition after evaluation (defaulting to byte 0 if it became None).
-    let currency = match inventory_definition_of_for(vm, me, NATIVE)? {
+    let currency = match inventory_definition_of_for(vm, me, NATIVE).map_err(|e| mark_partial_not_yet(vm, before, e))? {
         None => 0u8,
         Some(cur_def) => {
             let prop = if cur_def == definition {
                 currency_prop
             } else {
-                require_inventory_definition_class(vm, cur_def, NATIVE)?;
+                require_inventory_definition_class(vm, cur_def, NATIVE)
+                    .map_err(|e| mark_partial_not_yet(vm, before, e))?;
                 let p = require_form_of_currency_prop(vm, cur_def, NATIVE)?;
                 let _ = hydrate_if_unloaded(vm, cur_def).map_err(|e| mark_partial_not_yet(vm, before, e))?;
                 p
             };
+            checked_skip(vm, cur_def, prop, "FormOfCurrency", NATIVE)
+                .map_err(|e| mark_partial_not_yet(vm, before, e))?;
             match vm.space.read(cur_def, PropAddr::scalar(prop))? {
                 Value::Byte(b) => *b,
                 other => {
@@ -654,6 +692,8 @@ fn definition_space_requirement_of_for(
         let p_ai = require_scalar_bool_prop(vm, definition, "bAIUseItemOnPickup", native)?;
         let before = write_marks(vm);
         let _ = hydrate_if_unloaded(vm, definition).map_err(|e| mark_partial_not_yet(vm, before, e))?;
+        checked_skip(vm, definition, p_player, "bPlayerUseItemOnPickup", native)
+            .map_err(|e| mark_partial_not_yet(vm, before, e))?;
         let player_use = match vm.space.read(definition, PropAddr::scalar(p_player))? {
             Value::Bool(b) => *b,
             other => {
@@ -663,6 +703,8 @@ fn definition_space_requirement_of_for(
                 ));
             }
         };
+        checked_skip(vm, definition, p_ai, "bAIUseItemOnPickup", native)
+            .map_err(|e| mark_partial_not_yet(vm, before, e))?;
         let ai_use = match vm.space.read(definition, PropAddr::scalar(p_ai))? {
             Value::Bool(b) => *b,
             other => {
