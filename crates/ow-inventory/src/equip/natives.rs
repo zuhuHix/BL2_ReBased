@@ -447,6 +447,24 @@ pub fn bind_add_modifier(vm: &mut Vm) -> Result<(), VmError> {
     vm.register_native(ADD_MODIFIER, Rc::new(add_modifier_native))
 }
 
+/// Marker service noting [`register_remove_modifier`] already ran on this VM, keeping repeated registration from
+/// `combat::world` and [`register`] idempotent with zero native shadows.
+#[derive(Debug, Clone, Copy, Default)]
+struct RemoveModifierBound;
+
+/// Binds [`REMOVE_MODIFIER`] in `ParityMode::Off` (keep-existing, idempotent with [`register`]; no-op in
+/// `ParityMode::Reference`).
+pub fn register_remove_modifier(vm: &mut Vm) -> Result<(), VmError> {
+    if vm.parity != ParityMode::Off || vm.service::<RemoveModifierBound>().is_some() {
+        return Ok(());
+    }
+    if !vm.has_native(REMOVE_MODIFIER) {
+        vm.register_native(REMOVE_MODIFIER, Rc::new(remove_modifier))?;
+    }
+    vm.add_service(RemoveModifierBound)?;
+    Ok(())
+}
+
 /// Binds the module's natives in `ParityMode::Off`; Reference binds nothing (module documentation).
 pub fn register(vm: &mut Vm) -> Result<(), VmError> {
     if vm.parity != ParityMode::Off {
@@ -456,8 +474,9 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
     bind_resolve_context(vm)?;
     // AddAttributeModifier: the shared rule with its preflight (lane IMPL-ADD-ATTRIBUTE-MODIFIER), keep-existing too.
     bind_add_modifier(vm)?;
-    let natives: [(&str, NativeFn); 3] = [
-        (REMOVE_MODIFIER, Rc::new(remove_modifier)),
+    // RemoveAttributeModifier: idempotent with standalone `register_remove_modifier` (zero native shadows).
+    register_remove_modifier(vm)?;
+    let natives: [(&str, NativeFn); 2] = [
         (SLOT_MAX, Rc::new(slot_max)),
         (EXTERNAL_SLOTS, Rc::new(external_slots)),
     ];
