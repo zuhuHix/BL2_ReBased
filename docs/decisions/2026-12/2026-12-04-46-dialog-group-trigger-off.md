@@ -61,9 +61,11 @@ Two dialog behavior gaps remained in `ParityMode::Off`:
      satisfied by `crate::bleed_natives::HeadlessPresentation` under `2026-12-04-05`; refuses in `Reference` or on
      duplicate registration).
    - Validate non-omitted `EventTag` and optional object arguments (`Instigator`, `Other`, `ObjectParameter`), plus
-     residency (including undefined class stubs) of `EventTag` and `DefaultTemplateGroup` and
-     `DefStore::is_skipped_or_inherited` on all semantic reads (`DefaultTemplateGroup`, `TheDialogManager`,
-     `TheGlobalsDefinition`, `Dialog`, `bEnabled`), before dispatching.
+     residency (including undefined class stubs) of objects whose properties are read (`WillowGlobals`,
+     `GlobalsDefinition`, `WillowDialogGlobalsDefinition`, `TheDialogManager`) and `DefStore::is_skipped_or_inherited`
+     on all semantic reads (`DefaultTemplateGroup`, `TheDialogManager`, `TheGlobalsDefinition`, `Dialog`, `bEnabled`),
+     without requiring residency of `EventTag` or `DefaultTemplateGroup` (which are never dereferenced on the
+     no-manager or headless chatter skip paths, matching `NATIVE_DIALOG_TEMPLATE_AND_LOOT_GAMESTAGE.md` §1.3).
    - When opted in, void `TriggerTemplateEvent` / `StaticTriggerTemplateEvent` over a live `WillowDialogManager` +
      non-None `DefaultTemplateGroup` logs `TRIGGER_TEMPLATE_HEADLESS_LINE` and returns `Ok(())` with zero heap writes,
      loads, or RNG draws; when opt-in is off (default), it continues to return typed `NotRead` (`LIVE_DIALOG_MANAGER`).

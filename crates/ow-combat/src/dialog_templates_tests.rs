@@ -894,19 +894,27 @@ fn headless_template_chatter_opt_in_logs_and_skips_live_manager_while_default_st
         2
     );
 
-    // Cold DefaultTemplateGroup or cold EventTag STILL refuses NotRead even with chatter opt-in enabled!
+    // Cold DefaultTemplateGroup and cold EventTag are NOT dereferenced on the chatter skip path, so both succeed
+    // cleanly without triggering NotRead or loading.
     let cold_group = x.lazy(DIALOG_MANAGER_CLASS);
+    let cold_tag = x.lazy(DIALOG_MANAGER_CLASS);
     x.set(dlg, "DefaultTemplateGroup", Value::Object(Some(cold_group)));
+    x.vm.log.clear();
+    let before = x.marks();
+    x.vm.call(x.instance_fn, Some(dlg), vec![Value::Object(Some(cold_tag))]).unwrap();
+    x.vm.call(x.static_fn, None, vec![Value::Object(Some(cold_tag))]).unwrap();
+    assert_eq!(x.marks(), before);
+    assert_eq!(
+        x.vm.log.iter().filter(|l| l.as_str() == TRIGGER_TEMPLATE_HEADLESS_LINE).count(),
+        2
+    );
+
+    // Cold receiver / cold TheDialogManager STILL refuse NotRead even with chatter opt-in enabled.
+    let cold_mgr = x.lazy(DIALOG_MANAGER_CLASS);
+    x.set(globals, "TheDialogManager", Value::Object(Some(cold_mgr)));
     let before = x.marks();
     let msg = not_read(x.vm.call(x.instance_fn, Some(dlg), vec![Value::Object(Some(tag))]));
     assert!(msg.contains("an object the store has not loaded"), "{msg}");
-    assert_eq!(x.marks(), before);
-
-    x.set(dlg, "DefaultTemplateGroup", Value::Object(Some(group)));
-    let cold_tag = x.lazy(DIALOG_MANAGER_CLASS);
-    let before = x.marks();
-    let msg_t = not_read(x.vm.call(x.static_fn, None, vec![Value::Object(Some(cold_tag))]));
-    assert!(msg_t.contains("an object the store has not loaded"), "{msg_t}");
     assert_eq!(x.marks(), before);
 
     // 3. `bleed_natives::enable_headless_presentation` (2026-12-04-05) also enables the stand-in.
@@ -1022,4 +1030,96 @@ fn skipped_properties_refuse_write_free_with_not_read() {
     assert_eq!(vm.space.heap.committed_writes(), w0);
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Regression for Runner R JOB 165 (`L13 go_down` / `L14 bleed_out_respawn`): a non-None unloaded `Origin::Resource`
+/// `EventTag` (and cold `DefaultTemplateGroup`) must NOT abort `TriggerTemplateEvent` / `StaticTriggerTemplateEvent`
+/// with `NotRead` when no live `WillowDialogManager` is installed or when headless template chatter opt-in
+/// (`HeadlessTemplateDialogChatter` or `HeadlessPresentation`) is active.
+#[test]
+fn cold_resource_event_tag_succeeds_without_manager_and_under_headless_opt_in() {
+    let alloc_cold_resource = |x: &mut Fx, name: &str| {
+        let cls = x.vm.space.classes.by_path("Core.Object").unwrap();
+        x.vm.space
+            .alloc_stand_in(cls, name, Origin::Resource { package: 0, index: 42 })
+            .unwrap()
+    };
+
+    // 1. No manager (TheDialogManager == None): cold Origin::Resource EventTag + cold DefaultTemplateGroup -> Ok(())
+    //    with zero writes and zero loads.
+    let mut x = fx();
+    let q = ow_world::query::install(&mut x.vm).unwrap();
+    let cold_tag = alloc_cold_resource(&mut x, "ToyEventTag_Cold");
+    let cold_group = alloc_cold_resource(&mut x, "ToyTemplateGroup_Cold");
+    let globals = x.make("WillowGame.WillowGlobals");
+    let gdef = x.make("WillowGame.GlobalsDefinition");
+    let dlg = x.make(DIALOG_GLOBALS_CLASS);
+    x.set(dlg, "DefaultTemplateGroup", Value::Object(Some(cold_group)));
+    x.set(gdef, "Dialog", Value::Object(Some(dlg)));
+    x.set(globals, "TheGlobalsDefinition", Value::Object(Some(gdef)));
+    x.set(globals, "TheDialogManager", Value::Object(None));
+    q.borrow_mut().set_globals(globals);
+
+    let before = x.marks();
+    x.vm.call(x.instance_fn, Some(dlg), vec![Value::Object(Some(cold_tag))]).unwrap();
+    x.vm.call(x.static_fn, None, vec![Value::Object(Some(cold_tag))]).unwrap();
+    assert_eq!(x.marks(), before);
+    assert!(x.vm.log.is_empty());
+
+    // 2. Live WillowDialogManager with default opt-in OFF: refuses LIVE_DIALOG_MANAGER (not cold EventTag!).
+    let mgr = x.make(DIALOG_MANAGER_CLASS);
+    x.set(globals, "TheDialogManager", Value::Object(Some(mgr)));
+    let before = x.marks();
+    assert_eq!(
+        not_read(x.vm.call(x.instance_fn, Some(dlg), vec![Value::Object(Some(cold_tag))])),
+        LIVE_DIALOG_MANAGER
+    );
+    assert_eq!(
+        not_read(x.vm.call(x.static_fn, None, vec![Value::Object(Some(cold_tag))])),
+        LIVE_DIALOG_MANAGER
+    );
+    assert_eq!(x.marks(), before);
+
+    // 3. Live WillowDialogManager with HeadlessTemplateDialogChatter opt-in: succeeds cleanly and logs chatter line.
+    enable_headless_template_dialog_chatter(&mut x.vm).unwrap();
+    x.vm.log.clear();
+    let before = x.marks();
+    x.vm.call(x.instance_fn, Some(dlg), vec![Value::Object(Some(cold_tag))]).unwrap();
+    x.vm.call(x.static_fn, None, vec![Value::Object(Some(cold_tag))]).unwrap();
+    assert_eq!(x.marks(), before);
+    assert_eq!(
+        x.vm.log,
+        vec![
+            TRIGGER_TEMPLATE_HEADLESS_LINE.to_string(),
+            TRIGGER_TEMPLATE_HEADLESS_LINE.to_string(),
+        ]
+    );
+
+    // 4. Live WillowDialogManager with HeadlessPresentation opt-in: cold Origin::Resource EventTag also succeeds.
+    let mut x2 = fx();
+    let q2 = ow_world::query::install(&mut x2.vm).unwrap();
+    let cold_tag2 = alloc_cold_resource(&mut x2, "ToyEventTag_ColdPres");
+    let cold_group2 = alloc_cold_resource(&mut x2, "ToyTemplateGroup_ColdPres");
+    let globals2 = x2.make("WillowGame.WillowGlobals");
+    let gdef2 = x2.make("WillowGame.GlobalsDefinition");
+    let dlg2 = x2.make(DIALOG_GLOBALS_CLASS);
+    let mgr2 = x2.make(DIALOG_MANAGER_CLASS);
+    x2.set(dlg2, "DefaultTemplateGroup", Value::Object(Some(cold_group2)));
+    x2.set(gdef2, "Dialog", Value::Object(Some(dlg2)));
+    x2.set(globals2, "TheGlobalsDefinition", Value::Object(Some(gdef2)));
+    x2.set(globals2, "TheDialogManager", Value::Object(Some(mgr2)));
+    q2.borrow_mut().set_globals(globals2);
+    crate::bleed_natives::enable_headless_presentation(&mut x2.vm).unwrap();
+    x2.vm.log.clear();
+    let before = x2.marks();
+    x2.vm.call(x2.instance_fn, Some(dlg2), vec![Value::Object(Some(cold_tag2))]).unwrap();
+    x2.vm.call(x2.static_fn, None, vec![Value::Object(Some(cold_tag2))]).unwrap();
+    assert_eq!(x2.marks(), before);
+    assert_eq!(
+        x2.vm.log,
+        vec![
+            TRIGGER_TEMPLATE_HEADLESS_LINE.to_string(),
+            TRIGGER_TEMPLATE_HEADLESS_LINE.to_string(),
+        ]
+    );
 }

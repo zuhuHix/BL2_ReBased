@@ -17,10 +17,10 @@
 //!   `WillowDialogGlobalsDefinition`), returning immediately with zero writes if any link is absent or the cast fails
 //!   (non-resident link is `NotRead`, wrong declaration or `array_dim != 1` is `VmError::Script`), then runs
 //!   `TriggerTemplateEvent`;
-//! - `TriggerTemplateEvent`: receiver and `EventTag` resident (`NotRead`), receiver a `WillowDialogGlobalsDefinition`
-//!   (`VmError::Script`); reads scalar `DefaultTemplateGroup` (None -> exact no-op; non-resident -> `NotRead`); looks
-//!   up `WorldQuery::globals()` -> scalar `TheDialogManager` (absent, None, or not a `WillowDialogManager` -> exact
-//!   no-op; non-resident -> `NotRead`);
+//! - `TriggerTemplateEvent`: receiver resident (`NotRead`) and a `WillowDialogGlobalsDefinition` (`VmError::Script`);
+//!   reads scalar `DefaultTemplateGroup` (None -> exact no-op; does not dereference or require residency of
+//!   `EventTag` or `DefaultTemplateGroup`); looks up `WorldQuery::globals()` -> scalar `TheDialogManager` (absent,
+//!   None, or not a `WillowDialogManager` -> exact no-op; non-resident -> `NotRead`);
 //! - when both `DefaultTemplateGroup` and a resident `WillowDialogManager` are non-None:
 //!   - default (opt-in off): typed `NotRead` ([`LIVE_DIALOG_MANAGER`], hub ruling `2026-12-04-11`);
 //!   - explicit Off opt-in ([`HeadlessTemplateDialogChatter`] via [`enable_headless_template_dialog_chatter`], or
@@ -215,18 +215,16 @@ fn arg_optional_object(c: &NativeCall<'_>, i: usize, what: &str) -> Result<Optio
 
 /// Core Off rule for `WillowDialogGlobalsDefinition.TriggerTemplateEvent` (module documentation). Read-only, load-free.
 pub fn trigger_template_event(vm: &mut Vm, dialog_globals: ObjRef, event_tag: Option<ObjRef>) -> Result<(), VmError> {
-    let Some(tag) = event_tag else {
+    if event_tag.is_none() {
         return Ok(());
-    };
+    }
     resident(vm, dialog_globals, RECORD)?;
     if !is_a(vm, dialog_globals, DIALOG_GLOBALS_CLASS)? {
         return Err(bad(WHAT_INSTANCE, "receiver is not a WillowDialogGlobalsDefinition"));
     }
-    resident(vm, tag, RECORD)?;
-    let Some(group) = scalar_object(vm, dialog_globals, "DefaultTemplateGroup", WHAT_INSTANCE, RECORD)? else {
+    let Some(_group) = scalar_object(vm, dialog_globals, "DefaultTemplateGroup", WHAT_INSTANCE, RECORD)? else {
         return Ok(());
     };
-    resident(vm, group, RECORD)?;
     let Some(globals) = world_globals(vm)? else {
         return Ok(());
     };
@@ -247,10 +245,9 @@ pub fn trigger_template_event(vm: &mut Vm, dialog_globals: ObjRef, event_tag: Op
 
 /// Core Off rule for `WillowDialogGlobalsDefinition.StaticTriggerTemplateEvent` (module documentation). Read-only, load-free.
 pub fn static_trigger_template_event(vm: &mut Vm, event_tag: Option<ObjRef>) -> Result<(), VmError> {
-    let Some(tag) = event_tag else {
+    if event_tag.is_none() {
         return Ok(());
-    };
-    resident(vm, tag, RECORD)?;
+    }
     let Some(globals) = world_globals(vm)? else {
         return Ok(());
     };
@@ -266,7 +263,7 @@ pub fn static_trigger_template_event(vm: &mut Vm, event_tag: Option<ObjRef>) -> 
     if !is_a(vm, dialog, DIALOG_GLOBALS_CLASS)? {
         return Ok(());
     }
-    trigger_template_event(vm, dialog, Some(tag))
+    trigger_template_event(vm, dialog, event_tag)
 }
 
 /// Core Off rule for `GearboxFramework.GearboxDialogComponent.TriggerEvent` (module documentation;
