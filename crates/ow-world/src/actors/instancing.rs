@@ -488,6 +488,11 @@ pub fn apply_plan(vm: &mut Vm, plan: &Plan, actor: ObjRef) -> Result<Vec<(ObjRef
         vm.space.heap.get_mut(o)?.slots = slots;
         vm.space.heap.note_write();
     }
+    if vm.parity != ow_core::ParityMode::Reference {
+        for &(original, copy) in &pairs {
+            vm.defs.inherit_skipped_taints(&vm.space, copy, original);
+        }
+    }
     Ok(pairs)
 }
 

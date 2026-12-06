@@ -478,7 +478,7 @@ fn installed_sanctuary_world_logic() {
     // ---- Off: each attachment's pool fired once through W4-POOLS' roll ----
     let mut defs = DefStore::open(root.clone(), IdentityPolicy::FirstInScanOrder, ParityMode::Off).unwrap();
     let census_off = defs.census().unwrap();
-    let view = MapView::open(&census_off, &root, MAP).unwrap();
+    let view = MapView::open_for_mode(&census_off, &root, MAP, ParityMode::Off).unwrap();
     let input = CensusInput::from_store(census_off, &root);
     let data = RollData::new(&input).unwrap();
     let reg = build_from_census(input, &python_path_text(&root.to_string_lossy()));

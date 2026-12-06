@@ -1613,7 +1613,7 @@ fn oracle_7_cylinder_set_cylinder_size_parameter_order_and_static_refusal() {
         Some(cyl),
         vec![Value::Float(12.0), Value::Float(34.0)],
     ));
-    assert_eq!(ny.missing, Missing::NotRead);
+    assert_eq!(ny.missing, Missing::LayerAbsent(ow_world::world::component_setters::SCENE_RENDER_LAYER));
     assert_eq!(marks(&fx.vm), before_static);
     assert_eq!(read_prop(&fx.vm, cyl, "CollisionRadius"), Value::Float(350.0));
     assert_eq!(read_prop(&fx.vm, cyl, "CollisionHeight"), Value::Float(48.5));
