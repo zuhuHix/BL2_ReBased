@@ -15,16 +15,15 @@
 //!   "a chain that loops back to itself yields -1"; which revisit the native tests is not recorded, and any revisit is
 //!   taken here).
 //! - `GetWeaponReadyMax(optional bWantBaseValue)` answers the stored `WeaponReadyMax` value, the flag ignored.
-//! - `ItemActors(BaseClass, out Inv, optional bOnlyReadied)`, an iterator, in `ParityMode::Off` only (lane
-//!   IMPL-INVENTORY-CONTEXT, decision 2026-11-19-67, coded from NATIVE_INVENTORY_CONTEXT.md section 3 alone): the
-//!   manager's `ItemChain` from its head through each entry's `Inventory` link, in chain order. An entry is given when
-//!   its class is `BaseClass` or below it and, with `bOnlyReadied` set, its `bReadied` is set. The walk counts the
-//!   entries it skips over the whole iteration and ends after more than [`ITEM_ACTORS_SKIP_CAP`] (100) of them. A None
-//!   `BaseClass`, in any of the VM's null forms, is `NotYet { NotRead }`: the engine falls back to a class it looks up, which the note does not
-//!   identify. A chain that comes back to an entry it already passed is a data error (a Rust-only refusal: the note
-//!   does not say what the walk does there). The VM's iterator takes the whole list when the loop starts, so a body
-//!   that changes the chain during the loop does not change what is visited (as `AllParts`; UNVERIFIED). Reference
-//!   leaves it unbound (rule R3: the C++ has no reading).
+//! - `ItemActors(BaseClass, out Inv, optional bOnlyReadied)`, an iterator, in `ParityMode::Off` only (started by lane
+//!   IMPL-INVENTORY-CONTEXT, decision 2026-11-19-67; `BaseClass == None` closed by lane IMPL-INVENTORY-EQUIP-AND-ANIM-TREE
+//!   from `NATIVE_INVENTORY_EQUIP_AND_ANIM_TREE.md` section 2): the manager's `ItemChain` from its head through each
+//!   entry's `Inventory` link, in chain order. A None `BaseClass` resolves load-free to `Engine.Inventory` (if not laid
+//!   out, [`ITEM_ACTORS_NO_FALLBACK`] `NotRead`). Neither `ItemActors` nor `InventoryActors` checks `bDeleteMe`. An
+//!   entry is given when its class is `BaseClass` or below it and, with `bOnlyReadied` set, its `bReadied` is set. The
+//!   walk counts skipped entries and stops after more than [`ITEM_ACTORS_SKIP_CAP`] (100) skips; revisit detection and
+//!   [`MAX_CHAIN`] remain port safety bounds (native has no revisit check and would loop indefinitely on a matching
+//!   cycle). Reference leaves it unbound (rule R3: the C++ has no reading).
 //! - `Engine.InventoryManager.InventoryActors(BaseClass, out Inv, optional bOnlyReadied)`, an iterator over the
 //!   weapon chain (`InventoryChain`), in `ParityMode::Off` only: [`inventory_actors`] (lane IMPL-INVENTORY-ACTORS,
 //!   NATIVE_INVENTORY_ACTORS.md). A None `BaseClass` is `Engine.Inventory`, the walk examines at most 100 entries, and
@@ -241,73 +240,203 @@ fn is_a(space: &ObjectSpace, o: ObjRef, path: &str) -> Result<bool, AttrError> {
 fn attr_object(space: &ObjectSpace, o: ObjRef, name: &str) -> Result<Option<ObjRef>, AttrError> {
     let class = space.heap.get(o)?.class;
     match space.prop(class, name) {
-        Some(p) => match space.read(o, PropAddr::scalar(p))? {
-            Value::Object(x) => Ok(*x),
-            other => Err(AttrError::BadData {
-                reason: format!("{name} holds {}, not an object", other.kind_name()).into(),
-            }),
-        },
+        Some(p) => {
+            if !space.classes.decl(p).is_some_and(|d| d.array_dim == 1) {
+                return Err(AttrError::BadData {
+                    reason: format!("{name} is not a scalar property (array_dim != 1)").into(),
+                });
+            }
+            match space.read(o, PropAddr::scalar(p))? {
+                Value::Object(x) => Ok(*x),
+                other => Err(AttrError::BadData {
+                    reason: format!("{name} holds {}, not an object", other.kind_name()).into(),
+                }),
+            }
+        }
         None => Ok(None),
     }
 }
 
-/// The script function of the item iterator (NATIVE_INVENTORY_CONTEXT.md section 3).
+/// The script function of the item iterator (`NATIVE_INVENTORY_CONTEXT.md` section 3;
+/// `NATIVE_INVENTORY_EQUIP_AND_ANIM_TREE.md` section 2).
 pub const ITEM_ACTORS: &str = "WillowGame.WillowInventoryManager.ItemActors";
 /// The walk ends after more than this many skipped entries, counted over the whole iteration (section 3).
 pub const ITEM_ACTORS_SKIP_CAP: usize = 100;
+/// A None `BaseClass` while `Engine.Inventory` is not laid out at set-up.
+pub const ITEM_ACTORS_NO_FALLBACK: &str =
+    "ItemActors with a None BaseClass: Engine.Inventory is not laid out at set-up (a class load is a write)";
+/// A chain entry the store has not loaded yet.
+pub const ITEM_ACTORS_NOT_LOADED: &str =
+    "ItemActors over an item entry not loaded at set-up (a load is a write)";
+const ITEM_ACTORS_RECORD: &str = "docs/verification/NATIVE_INVENTORY_EQUIP_AND_ANIM_TREE.md";
 
-/// The entries `ItemActors` gives for `manager`, `base` (the `BaseClass` argument) and `only_readied` (module
-/// documentation).
+fn scalar_object_link(
+    space: &ObjectSpace,
+    defs: Option<&ow_defs::DefStore>,
+    off: bool,
+    o: ObjRef,
+    name: &str,
+    what: &str,
+) -> Result<Option<ObjRef>, VmError> {
+    let class = space.heap.get(o)?.class;
+    let Some(p) = space.prop(class, name) else {
+        return Ok(None);
+    };
+    let decl = space
+        .classes
+        .decl(p)
+        .ok_or_else(|| bad(what, format!("{name} has no declaration")))?;
+    if !matches!(decl.kind, ow_object::layout::PropKind::Object { .. }) || decl.array_dim != 1 {
+        return Err(bad(
+            what,
+            format!(
+                "{} declares {name} as something other than a scalar object reference (array_dim {})",
+                ow_attr::eval::class_path(space, o),
+                decl.array_dim
+            ),
+        ));
+    }
+    if off && defs.is_some_and(|d| d.is_skipped_or_inherited(space, o, p)) {
+        return Err(NotYet::not_read(
+            format!("{what}: {}.{name} was skipped when decoded", ow_attr::eval::class_path(space, o)),
+            ITEM_ACTORS_RECORD,
+        )
+        .into());
+    }
+    object_of(space.read(o, PropAddr::scalar(p))?, what)
+}
+
+/// Incremental state for `WillowInventoryManager.ItemActors` (`NATIVE_INVENTORY_EQUIP_AND_ANIM_TREE.md` section 2.3):
+/// dereferences one entry per step, advancing `cursor` to `entry.Inventory` before yielding `entry` so a body that
+/// breaks early never dereferences later unloaded entries, while a body that continues hits `after_partial_writes` on
+/// any later refusal.
+struct ItemActorsStepper {
+    cursor: Option<ObjRef>,
+    base: ow_object::ids::ClassId,
+    only_readied: bool,
+    seen: DetSet<ObjRef>,
+    skipped: usize,
+}
+
+impl ItemActorsStepper {
+    fn new(
+        space: &ObjectSpace,
+        defs: Option<&ow_defs::DefStore>,
+        off: bool,
+        manager: ObjRef,
+        base: Option<ow_object::ids::ClassId>,
+        only_readied: bool,
+    ) -> Result<Self, VmError> {
+        const WHAT: &str = "ItemActors";
+        let base = match base {
+            Some(b) => b,
+            None => space
+                .classes
+                .by_path("Engine.Inventory")
+                .filter(|&c| space.classes.get_layout(c).is_some_and(|l| l.is_defined()))
+                .ok_or_else(|| VmError::from(NotYet::not_read(ITEM_ACTORS_NO_FALLBACK, ITEM_ACTORS_RECORD)))?,
+        };
+        let cursor = scalar_object_link(space, defs, off, manager, "ItemChain", WHAT)?;
+        Ok(Self { cursor, base, only_readied, seen: DetSet::new(), skipped: 0 })
+    }
+
+    fn step(
+        &mut self,
+        space: &ObjectSpace,
+        defs: Option<&ow_defs::DefStore>,
+        off: bool,
+    ) -> Result<Option<ObjRef>, VmError> {
+        const WHAT: &str = "ItemActors";
+        while let Some(entry) = self.cursor {
+            if !self.seen.insert(entry) {
+                return Err(bad(WHAT, "the item chain comes back to an entry it already passed"));
+            }
+            if self.seen.len() > MAX_CHAIN {
+                return Err(bad(WHAT, format!("an item chain longer than {MAX_CHAIN} entries")));
+            }
+            let o = space.heap.get(entry)?;
+            let slotless = space
+                .classes
+                .get_layout(o.class)
+                .is_none_or(|l| !l.is_defined() || (l.slot_count() > 0 && o.slots.is_empty()));
+            if defs.is_some_and(|d| d.is_unloaded(space, entry) || d.is_failed(space, entry)) || slotless {
+                return Err(NotYet::not_read(ITEM_ACTORS_NOT_LOADED, ITEM_ACTORS_RECORD).into());
+            }
+            let class = o.class;
+            let mut given = space.classes.is_child_of(class, self.base);
+            if given && self.only_readied {
+                let p = space.prop(class, "bReadied").ok_or_else(|| {
+                    bad(WHAT, format!("{} declares no bReadied", ow_attr::eval::class_path(space, entry)))
+                })?;
+                let decl = space
+                    .classes
+                    .decl(p)
+                    .ok_or_else(|| bad(WHAT, "bReadied has no declaration"))?;
+                if !matches!(decl.kind, ow_object::layout::PropKind::Bool) || decl.array_dim != 1 {
+                    return Err(bad(
+                        WHAT,
+                        format!(
+                            "{} declares bReadied as something other than a scalar bool (array_dim {})",
+                            ow_attr::eval::class_path(space, entry),
+                            decl.array_dim
+                        ),
+                    ));
+                }
+                if off && defs.is_some_and(|d| d.is_skipped_or_inherited(space, entry, p)) {
+                    return Err(NotYet::not_read(
+                        format!("{WHAT}: {}.bReadied was skipped when decoded", ow_attr::eval::class_path(space, entry)),
+                        ITEM_ACTORS_RECORD,
+                    )
+                    .into());
+                }
+                given = match space.read(entry, PropAddr::scalar(p))? {
+                    Value::Bool(b) => *b,
+                    other => return Err(bad(WHAT, format!("bReadied holds {}, not a bool", other.kind_name()))),
+                };
+            }
+            if given {
+                self.cursor = scalar_object_link(space, defs, off, entry, "Inventory", WHAT)?;
+                return Ok(Some(entry));
+            }
+            self.skipped += 1;
+            if self.skipped > ITEM_ACTORS_SKIP_CAP {
+                self.cursor = None;
+                return Ok(None);
+            }
+            self.cursor = scalar_object_link(space, defs, off, entry, "Inventory", WHAT)?;
+        }
+        Ok(None)
+    }
+}
+
+fn item_actors_in(
+    space: &ObjectSpace,
+    defs: Option<&ow_defs::DefStore>,
+    off: bool,
+    manager: ObjRef,
+    base: Option<ow_object::ids::ClassId>,
+    only_readied: bool,
+) -> Result<Vec<ObjRef>, VmError> {
+    let mut stepper = ItemActorsStepper::new(space, defs, off, manager, base, only_readied)?;
+    let mut out = Vec::new();
+    while let Some(entry) = stepper.step(space, defs, off)? {
+        out.push(entry);
+    }
+    Ok(out)
+}
+
+/// The entries `ItemActors` gives for `manager`, `base` (None resolves load-free to `Engine.Inventory`) and
+/// `only_readied` (module documentation).
 pub fn item_actors(
     space: &ObjectSpace,
     manager: ObjRef,
     base: Option<ow_object::ids::ClassId>,
     only_readied: bool,
 ) -> Result<Vec<ObjRef>, VmError> {
-    const WHAT: &str = "ItemActors";
-    let Some(base) = base else {
-        return Err(NotYet::not_read(
-            "ItemActors with a None BaseClass (the class the engine falls back to is not identified)",
-            "NATIVE_INVENTORY_CONTEXT.md section 3",
-        )
-        .into());
-    };
-    let mut seen: DetSet<ObjRef> = DetSet::new();
-    let mut out = Vec::new();
-    let mut skipped = 0usize;
-    let mut cursor = object_field(space, manager, "ItemChain", WHAT)?;
-    while let Some(entry) = cursor {
-        if !seen.insert(entry) {
-            return Err(bad(WHAT, "the item chain comes back to an entry it already passed"));
-        }
-        if seen.len() > MAX_CHAIN {
-            return Err(bad(WHAT, format!("an item chain longer than {MAX_CHAIN} entries")));
-        }
-        let class = space.heap.get(entry)?.class;
-        let mut given = space.classes.is_child_of(class, base);
-        if given && only_readied {
-            let p = space.prop(class, "bReadied").ok_or_else(|| {
-                bad(WHAT, format!("{} declares no bReadied", ow_attr::eval::class_path(space, entry)))
-            })?;
-            given = match space.read(entry, PropAddr::scalar(p))? {
-                Value::Bool(b) => *b,
-                other => return Err(bad(WHAT, format!("bReadied holds {}, not a bool", other.kind_name()))),
-            };
-        }
-        if given {
-            out.push(entry);
-        } else {
-            skipped += 1;
-            if skipped > ITEM_ACTORS_SKIP_CAP {
-                break;
-            }
-        }
-        cursor = object_field(space, entry, "Inventory", WHAT)?;
-    }
-    Ok(out)
+    item_actors_in(space, None, false, manager, base, only_readied)
 }
 
-/// The `ItemActors` iterator body (the out argument is parameter 1).
+/// The `ItemActors` iterator body (the out argument is parameter 1), stepped lazily one entry at a time.
 fn item_actors_iterator() -> IteratorFn {
     Rc::new(|call: &mut NativeCall<'_>| {
         let m = manager_of(call.vm, call.this, "ItemActors")?;
@@ -319,8 +448,20 @@ fn item_actors_iterator() -> IteratorFn {
             other => return Err(bad("ItemActors", format!("BaseClass holds {}, not a class", other.kind_name()))),
         };
         let only_readied = bool_arg(call, 2)?;
-        let items = item_actors(&call.vm.space, m, base, only_readied)?;
-        Ok(IteratorResult::new(1, items.into_iter().map(|o| Value::Object(Some(o))).collect()))
+        let off = call.vm.parity == ParityMode::Off;
+        let stepper = std::cell::RefCell::new(ItemActorsStepper::new(
+            &call.vm.space,
+            Some(&call.vm.defs),
+            off,
+            m,
+            base,
+            only_readied,
+        )?);
+        let step: ow_vm::api::IteratorStep = Rc::new(move |vm: &Vm| {
+            let mut s = stepper.try_borrow_mut().map_err(|_| VmError::ServiceBorrowed("ItemActors"))?;
+            Ok(s.step(&vm.space, Some(&vm.defs), vm.parity == ParityMode::Off)?.map(|o| Value::Object(Some(o))))
+        });
+        Ok(IteratorResult::lazy_including_pending_kill(1, step))
     })
 }
 
@@ -462,3 +603,32 @@ mod tests;
 
 #[cfg(test)]
 mod script_tests;
+
+#[cfg(test)]
+mod array_dim_tests {
+    use super::*;
+    use ow_object::heap::Origin;
+    use ow_object::layout::{PropKind, PropertyDecl};
+
+    #[test]
+    fn attr_object_rejects_static_array_property_write_free() {
+        let mut space = ObjectSpace::new();
+        let obj_cls = space.classes.define("Core.Object", None, vec![]).unwrap();
+        let mut decl = PropertyDecl::new(
+            space.names.intern("InventoryChain"),
+            PropKind::Object { class: obj_cls },
+        );
+        decl.array_dim = 2;
+        let bad_cls = space
+            .classes
+            .define("Test.StaticChain", Some(obj_cls), vec![decl])
+            .unwrap();
+        let obj = space.alloc(bad_cls, "BadMgr", None, Origin::Runtime).unwrap();
+        let before = space.heap.committed_writes();
+        match attr_object(&space, obj, "InventoryChain") {
+            Err(AttrError::BadData { reason }) => assert!(reason.contains("array_dim"), "{reason}"),
+            other => panic!("expected AttrError::BadData for static-array InventoryChain, got {other:?}"),
+        }
+        assert_eq!(space.heap.committed_writes(), before, "static-array refusal must be write-free");
+    }
+}

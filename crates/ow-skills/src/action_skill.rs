@@ -584,26 +584,48 @@ impl NativePack for Pack {
             Rc::new(move |c: &mut NativeCall<'_>| {
                 let me = this(c, attr_eval)?;
                 let source = arg_obj(c, 0)?;
+                let require_resident =
+                    ow_inventory::equip::particle_effect::RequireResidentEvaluators::is_active(c.vm);
+                if require_resident {
+                    ow_world::world::component_setters::check_not_skipped(
+                        c.vm,
+                        me,
+                        "Expression",
+                        attr_eval,
+                        ow_inventory::equip::particle_effect::RECORD,
+                    )?;
+                }
                 let e = need(c.vm, me, "Expression")?;
                 let data = expr_data(c.vm, &e)?;
                 let sys = c.vm.attrs.clone();
+                if require_resident {
+                    for op in [data.attribute_operand1, data.attribute_operand2].into_iter().flatten() {
+                        sys.preflight_read_resident(op, &mut EvalCx::new(&mut *c.vm))?;
+                    }
+                }
                 let mut cx = EvalCx::new(&mut *c.vm);
-                Ok(Value::Bool(sys.expressions_hold(
-                    &[data],
-                    ExprMode::And,
-                    source,
-                    None,
-                    &mut cx,
-                )?))
+                let holds = if require_resident {
+                    ow_attr::eval::load_free(
+                        ow_inventory::equip::particle_effect::GET_PARTICLE_EFFECT,
+                        || sys.expressions_hold(&[data], ExprMode::And, source, None, &mut cx),
+                    )?
+                } else {
+                    sys.expressions_hold(&[data], ExprMode::And, source, None, &mut cx)?
+                };
+                Ok(Value::Bool(holds))
             }),
         )?;
-        // VehiclePassengerExpressionEvaluator.Evaluate: not in a vehicle gives bNotInVehicle. The in-vehicle branch
-        // (driver of a WillowVehicle, or the seat kind) is NotYet: how the native tells the seat is not read. "In a
-        // vehicle" is read as the context's pawn being a Vehicle (UNVERIFIED).
+        // VehiclePassengerExpressionEvaluator.Evaluate:
+        // - Off: full section 4.3 rule (WPC + Pawn, IsInVehicle via GetVehicle/DrivenVehicle, WillowVehicle driver
+        //   vs IsAttachedRiderSeat/passenger).
+        // - Reference: unchanged (not in a vehicle gives bNotInVehicle; Engine.Vehicle pawn is NotRead).
         bind(
             vm,
             vehicle,
             Rc::new(move |c: &mut NativeCall<'_>| {
+                if c.vm.parity == ow_core::ParityMode::Off {
+                    return evaluators::vehicle_passenger_off(c);
+                }
                 let me = this(c, vehicle)?;
                 let pawn = match arg_obj(c, 0)? {
                     Some(o) => pawn_of(c.vm, o)?,
@@ -624,13 +646,17 @@ impl NativePack for Pack {
                 )))
             }),
         )?;
-        // HealthStateExpressionEvaluator.Evaluate: no pawn gives false; bHealthy asks the pawn's IsAliveAndWell
-        // (whose body is not read: the pawn's own binding decides); bInjured / bDead ask IsInjured / IsDead. More than
-        // one flag, or none, is NotYet (how the native combines them is not read).
+        // HealthStateExpressionEvaluator.Evaluate:
+        // - Off: full section 4.2 rule (WPC + Pawn, short-circuiting OR across bHealthy/bInjured/bDead; zero flags
+        //   returns false).
+        // - Reference: unchanged (single flag calls its method; zero or multiple flags is NotRead).
         bind(
             vm,
             health,
             Rc::new(move |c: &mut NativeCall<'_>| {
+                if c.vm.parity == ow_core::ParityMode::Off {
+                    return evaluators::health_state_off(c);
+                }
                 let me = this(c, health)?;
                 let Some(pawn) = (match arg_obj(c, 0)? {
                     Some(o) => pawn_of(c.vm, o)?,
@@ -662,11 +688,16 @@ impl NativePack for Pack {
                 }
             }),
         )?;
-        // WeaponActionAvailableExpressionEvaluator.Evaluate: the controller's installed CanPerformWeaponAction(0).
+        // WeaponActionAvailableExpressionEvaluator.Evaluate:
+        // - Off: full section 4.1 rule (None or non-WPC returns false; WPC calls CanPerformWeaponAction(0)).
+        // - Reference: unchanged (None or non-WPC is NotRead).
         bind(
             vm,
             weapon,
             Rc::new(move |c: &mut NativeCall<'_>| {
+                if c.vm.parity == ow_core::ParityMode::Off {
+                    return evaluators::weapon_action_available_off(c);
+                }
                 // A None source: what the native answers is not read (it reaches the controller's script).
                 let Some(o) = arg_obj(c, 0)? else {
                     return Err(NotYet::not_read(
@@ -686,6 +717,7 @@ impl NativePack for Pack {
                 )?))
             }),
         )?;
+        evaluators::register(vm)?;
         register_events(vm)?;
         register_get_sm_component(vm)?;
         special_move::register(vm)?;
@@ -1277,6 +1309,10 @@ pub fn skill_behavior_handlers(consumer: ObjRef) -> Vec<(&'static str, Handler)>
         .collect()
 }
 
+/// Maya `ExpressionEvaluator` rules in Off (`NATIVE_KILL_XP_AND_MAYA_RESOLVERS.md` section 4, lane
+/// IMPL-MAYA-RESOLVERS-AND-EVALUATORS).
+pub mod evaluators;
+
 pub mod manager;
 
 /// `SpecialMoveComponent.Play` and the natives it reaches (lane FIX-SM-PLAY, decision 2026-11-19-52), Off only.
@@ -1293,6 +1329,9 @@ pub mod refresh;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod evaluators_tests;
 
 #[cfg(test)]
 mod events_tests;

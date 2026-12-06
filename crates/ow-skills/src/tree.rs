@@ -365,8 +365,12 @@ impl SkillTree {
     /// For a skill the tree does not hold: `NotYet` when the tree lacks its proficiencies and the skill is one (it
     /// may belong to the tree), else the native's "not in this tree".
     fn unknown(&self, cx: &mut EvalCx<'_>, skill: ObjRef, what: &str) -> Result<(), SkillError> {
-        if !self.proficiencies_read && read_skill(cx, skill)?.skill_type == SkillType::Proficiency {
-            return Err(no_proficiencies(what));
+        if !self.proficiencies_read {
+            ensure_loaded(cx, skill)?;
+            guard_skill_props(cx, skill, &["SkillType"], what)?;
+            if read_skill(cx, skill)?.skill_type == SkillType::Proficiency {
+                return Err(no_proficiencies(what));
+            }
         }
         Ok(())
     }
@@ -689,6 +693,20 @@ impl SkillTree {
         Ok(false)
     }
 
+    /// The first `SKILL_TYPE_Proficiency` skill in this tree with `grade > 0` (`NATIVE_KILL_XP_AND_MAYA_RESOLVERS.md`
+    /// section 3.4, UNVERIFIED). Refuses `NotYet { NotRead }` when the tree was built without the globals' proficiency
+    /// skills.
+    pub fn current_proficiency_skill(&self) -> Result<Option<ObjRef>, SkillError> {
+        if !self.proficiencies_read {
+            return Err(no_proficiencies("CurrentProficiencySkillAttributeContextResolver"));
+        }
+        Ok(self
+            .skills
+            .iter()
+            .find(|s| s.skill_type == SkillType::Proficiency && s.grade > 0)
+            .map(|s| s.definition))
+    }
+
     /// The tree's grade of `skill`: `None` when the tree does not hold it (`NotYet` for an unknown proficiency on a
     /// tree built without them).
     pub fn grade(&self, cx: &mut EvalCx<'_>, skill: ObjRef) -> Result<Option<i32>, SkillError> {
@@ -702,11 +720,46 @@ impl SkillTree {
     }
 }
 
+/// Fields of a `SkillDefinition` that [`tree_skill`] caches into a [`TreeSkill`] record.
+const TREE_SKILL_PROPS: &[&str] = &["SkillType", "MaxGrade", "DefaultStartingGrade"];
+
+/// Refuses in `ParityMode::Off` when any property in `names` on `skill` (or inherited from its archetype chain) was
+/// skipped during package decode so tainted fallback slots never become cached tree state.
+fn guard_skill_props(
+    cx: &mut EvalCx<'_>,
+    skill: ObjRef,
+    names: &[&str],
+    what: &str,
+) -> Result<(), SkillError> {
+    let ow_attr::api::WorldParts { space, defs, .. } = cx.world.parts();
+    let Some(defs) = defs else {
+        return Ok(());
+    };
+    if defs.mode() != ParityMode::Off {
+        return Ok(());
+    }
+    let class = space.heap.get(skill)?.class;
+    for &name in names {
+        if let Some(p) = space.prop(class, name)
+            && defs.is_skipped_or_inherited(space, skill, p)
+        {
+            return Err(NotYet::not_read(
+                format!("{what}: SkillDefinition.{name} was skipped during decode"),
+                RECORD,
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
+
 fn tree_skill(
     cx: &mut EvalCx<'_>,
     s: ObjRef,
     place: Option<(usize, usize)>,
 ) -> Result<TreeSkill, SkillError> {
+    ensure_loaded(cx, s)?;
+    guard_skill_props(cx, s, TREE_SKILL_PROPS, "PlayerSkillTree.Initialize")?;
     let def = read_skill(cx, s)?;
     Ok(TreeSkill {
         definition: s,
@@ -1119,6 +1172,14 @@ fn read_proficiencies_preflight(vm: &mut Vm, key: &str) -> Result<Vec<ObjRef>, V
     };
     require_resident(vm, globals, "PlayerSkillTree.Initialize: engine globals")?;
     let g_class = vm.space.heap.get(globals)?.class;
+    if let Some(wg_class) = vm.space.classes.by_path("WillowGame.WillowGlobals")
+        && !vm.space.classes.is_child_of(g_class, wg_class)
+    {
+        return Err(script_err(
+            key,
+            "the world's globals object is not a WillowGame.WillowGlobals",
+        ));
+    }
     let gd_prop = vm
         .space
         .prop(g_class, "TheGlobalsDefinition")
@@ -1133,9 +1194,16 @@ fn read_proficiencies_preflight(vm: &mut Vm, key: &str) -> Result<Vec<ObjRef>, V
             ));
         }
     }
+    let first_load = || -> VmError {
+        NotYet::not_read(
+            "the globals definition's first load, which numbers the challenge list",
+            GLOBALS_RECORD,
+        )
+        .into()
+    };
     let gdef = match vm.space.read(globals, PropAddr::scalar(gd_prop))? {
-        Value::Object(o) => *o,
-        Value::None => None,
+        Value::Object(Some(o)) => *o,
+        Value::Object(None) | Value::None => return Err(first_load()),
         other => {
             return Err(script_err(
                 key,
@@ -1143,11 +1211,30 @@ fn read_proficiencies_preflight(vm: &mut Vm, key: &str) -> Result<Vec<ObjRef>, V
             ));
         }
     };
-    let Some(gdef) = gdef else {
-        return Ok(Vec::new());
-    };
+    if vm.defs.is_unloaded(&vm.space, gdef) {
+        return Err(NotYet::not_read(
+            "the globals definition's lazy load (the handle is not loaded, and a load is a write)",
+            GLOBALS_RECORD,
+        )
+        .into());
+    }
+    if vm.defs.is_failed(&vm.space, gdef) {
+        return Err(script_err(key, "TheGlobalsDefinition failed to load"));
+    }
     require_resident(vm, gdef, "PlayerSkillTree.Initialize: GlobalsDefinition")?;
     let gd_class = vm.space.heap.get(gdef)?.class;
+    match vm.space.classes.by_path("WillowGame.GlobalsDefinition") {
+        Some(gd_base) if vm.space.classes.is_child_of(gd_class, gd_base) => {}
+        Some(_) => return Err(first_load()),
+        None if !vm.defs.packages().paths_named("WillowGame").is_empty() => {
+            return Err(NotYet::not_read(
+                "the class WillowGame.GlobalsDefinition, not loaded (a class load is a write)",
+                GLOBALS_RECORD,
+            )
+            .into());
+        }
+        None => return Err(first_load()),
+    }
     let prof_prop = vm
         .space
         .prop(gd_class, "WeaponProficiencySkills")
@@ -1519,6 +1606,9 @@ fn validate_tree_query_layout(
 /// Marker service ensuring [`register_initialize`] is idempotent when both [`Pack`] and [`init::Pack`] register
 /// on one VM.
 struct InitializeBound;
+
+/// Record for the cached, class-checked `WillowGlobals.TheGlobalsDefinition` lookup rule in `ParityMode::Off`.
+const GLOBALS_RECORD: &str = "NATIVE_WILLOW_GLOBALS.md section 4";
 
 /// Binds `WillowGame.PlayerSkillTree.Initialize` idempotently (zero duplicate keys and zero `native_shadows()`
 /// when both [`Pack`] and [`init::Pack`] register on one VM).
@@ -2044,6 +2134,7 @@ impl NativePack for Pack {
         install(vm)?;
         install_listeners(vm)?;
         register_player_skill_query(vm)?;
+        register_current_proficiency_skill_query(vm)?;
         let [_init, upgrade, set, spent, action, _trained] = NATIVE_PATHS;
         register_initialize(vm)?;
         register_query_natives(vm)?;
@@ -2370,6 +2461,55 @@ pub fn register_player_skill_query(vm: &mut Vm) -> Result<(), VmError> {
         .into())
     });
     q.register(QueryKind::PlayerSkill, handler)
+}
+
+/// Registers the `EngineQuery::CurrentProficiencySkillDefinition` handler on the VM's [`WorldQuery`] service (when
+/// present), backed by [`Trees`] and [`SkillTree::current_proficiency_skill`] (`#848` section 3.4, decision
+/// `2026-12-04-31`, **UNVERIFIED** in the running game). Read-only, load-free:
+/// - returns `Ok(Some(def))` for the first trained `SKILL_TYPE_Proficiency` skill in `source`'s tree;
+/// - returns `Ok(None)` when `source`'s tree has proficiencies loaded and none is trained (`grade == 0`);
+/// - refuses with `NotYet { NotRead }` when `source` was never initialized in [`Trees`] or was initialized without
+///   proficiency definitions (`proficiencies_read == false`).
+pub fn register_current_proficiency_skill_query(vm: &mut Vm) -> Result<(), VmError> {
+    use ow_attr::api::{AttrError, EngineQuery};
+    use ow_world::query::{QueryFn, QueryKind, ReadOnlyQueryFn, WorldQuery};
+    let Some(q) = vm.service::<WorldQuery>() else {
+        return Ok(());
+    };
+    let trees = install(vm)?;
+    let mut q = q
+        .try_borrow_mut()
+        .map_err(|_| VmError::ServiceBorrowed("ow_world::query::WorldQuery"))?;
+    if q.has_handler(QueryKind::CurrentProficiencySkillDefinition) {
+        return Ok(());
+    }
+    let query_trees = |trees: &RefCell<Trees>, query: EngineQuery, source: ObjRef| -> Result<Option<ObjRef>, AttrError> {
+        if !matches!(query, EngineQuery::CurrentProficiencySkillDefinition) {
+            return Err(AttrError::World(format!(
+                "CurrentProficiencySkillDefinition handler received unexpected query {query:?}"
+            )));
+        }
+        let trees = trees.try_borrow().map_err(|_| {
+            AttrError::World("CurrentProficiencySkillDefinition: ow_skills::tree::Trees is borrowed".into())
+        })?;
+        let Some(tree) = trees.get(source) else {
+            return Err(NotYet::not_read(
+                "CurrentProficiencySkillDefinition on a PlayerSkillTree that was never initialized",
+                RECORD,
+            )
+            .into());
+        };
+        match tree.current_proficiency_skill() {
+            Ok(opt) => Ok(opt),
+            Err(SkillError::NotYet(n)) => Err(AttrError::NotYet(n)),
+            Err(other) => Err(AttrError::World(other.to_string())),
+        }
+    };
+    let trees_ro = trees.clone();
+    let handler: QueryFn = Rc::new(move |query, source, _w| query_trees(&trees, query, source));
+    let ro_handler: ReadOnlyQueryFn =
+        Rc::new(move |query, source, _space, _defs| query_trees(&trees_ro, query, source));
+    q.register_with_read_only(QueryKind::CurrentProficiencySkillDefinition, handler, ro_handler)
 }
 
 /// Every entry of the static-array field `name` of the struct value `v` (a static-array field takes `array_dim`

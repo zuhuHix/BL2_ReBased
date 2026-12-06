@@ -10,8 +10,6 @@
 //! increment when its DLC is missing is not read. **Status: UNVERIFIED** in the running game, both rules; the live
 //! install that answered the curve questions had the cap at 80 (REALGAME_GROUND_TRUTH.md), which fits all three packs.
 
-use ow_core::NotYet;
-
 use crate::types::{
     BalanceError, ExpLevel, GameStage, LevelCapPack, LevelCapUpgrades, OpLevel, Playthrough,
 };
@@ -51,15 +49,15 @@ pub fn max_exp_level(upgrades: LevelCapUpgrades) -> ExpLevel {
 }
 
 /// The item stage cap (an internal routine of the spawn natives and the mission reward roll; NATIVE_LOOT.md, "Level
-/// cap"): 50 in every playthrough but the third. In the third (UVHM) with every level-cap pack, 80 (50 plus 11, 11 and
-/// 8) plus the active overpower level capped at 10.
+/// cap", and `NATIVE_GAMEPLAY_BALANCE_SKILLS_AND_VM_GAPS.md` §2.1): 50 in every playthrough but the third. In the
+/// third (UVHM), computes `cap = max_exp_level(upgrades)` (`clamp(50 + sum(owned increments), 50, 80)`):
+/// - When `cap == 80` (all three level-cap packs), returns `80 + min(op, 10)`.
+/// - For every partial subset (`cap != 80`: 50, 58, 61, 69, or 72), returns `cap` directly with zero Overpower bonus.
 ///
 /// - An OP level outside UVHM is refused ([`BalanceError::OpLevelOutsideUvhm`]), as [`OpLevel::check_playthrough`]
 ///   refuses it.
-/// - UVHM without all three packs: the record says "the intermediate value is returned" and lists how the
-///   intermediate values are chosen as open, so this is `NotYet { NotRead }`, never a guessed sum.
 ///
-/// Status: UNVERIFIED; the third-playthrough branch was read at overview level.
+/// Status: UNVERIFIED in the running game.
 pub fn item_stage_cap(
     pt: Playthrough,
     op: OpLevel,
@@ -69,23 +67,19 @@ pub fn item_stage_cap(
     if !pt.is_uvhm() {
         return Ok(GameStage(BASE_LEVEL_CAP));
     }
-    if upgrades != LevelCapUpgrades::ALL {
-        return Err(NotYet::not_read(
-            format!(
-                "the item stage cap in UVHM with level-cap packs {:#x} (not all three): how the intermediate value is chosen",
-                upgrades.bits()
-            ),
-            ITEM_CAP_RECORD,
-        )
-        .into());
-    }
     let all: i32 = LevelCapPack::ALL
         .iter()
         .map(|p| level_cap_increment(*p))
         .sum();
-    // "capped at 10": the game's own cap; OpLevel's type range is the same 0..=10.
-    let op = i32::from(op.get()).min(i32::from(OpLevel::MAX));
-    Ok(GameStage(BASE_LEVEL_CAP + all + op))
+    let full_cap = BASE_LEVEL_CAP + all;
+    let cap = max_exp_level(upgrades).get();
+    if cap == full_cap {
+        // "capped at 10": the game's own cap; OpLevel's type range is the same 0..=10.
+        let op = i32::from(op.get()).min(i32::from(OpLevel::MAX));
+        Ok(GameStage(cap + op))
+    } else {
+        Ok(GameStage(cap))
+    }
 }
 
 #[cfg(test)]
@@ -143,16 +137,29 @@ mod tests {
     }
 
     #[test]
-    fn the_uvhm_item_cap_without_every_pack_is_not_read() {
+    fn the_uvhm_item_cap_without_every_pack_returns_max_exp_level_with_zero_op() {
+        // NATIVE_GAMEPLAY_BALANCE_SKILLS_AND_VM_GAPS.md §2.1: partial subsets (cap != 80) return cap with zero OP bonus.
         use LevelCapPack::*;
-        for up in [LevelCapUpgrades::NONE, set(&[First]), set(&[First, Second])] {
-            match item_stage_cap(Playthrough::UVHM, OpLevel::NONE, up) {
-                Err(BalanceError::NotYet(n)) => {
-                    assert_eq!(n.missing, ow_core::notyet::Missing::NotRead);
-                    assert_eq!(n.record, ITEM_CAP_RECORD);
-                }
-                other => panic!("expected NotYet, got {other:?}"),
-            }
+        let op5 = OpLevel::new(5).unwrap();
+        for (up, expected) in [
+            (LevelCapUpgrades::NONE, 50),
+            (set(&[Third]), 58),
+            (set(&[First]), 61),
+            (set(&[Second]), 61),
+            (set(&[First, Third]), 69),
+            (set(&[Second, Third]), 69),
+            (set(&[First, Second]), 72),
+        ] {
+            assert_eq!(
+                item_stage_cap(Playthrough::UVHM, OpLevel::NONE, up).unwrap(),
+                GameStage(expected),
+                "packs {up:?} OP0"
+            );
+            assert_eq!(
+                item_stage_cap(Playthrough::UVHM, op5, up).unwrap(),
+                GameStage(expected),
+                "packs {up:?} OP5 must add zero OP bonus when cap != 80"
+            );
         }
     }
 }
