@@ -111,23 +111,66 @@ pub(crate) fn resident(vm: &Vm, o: ObjRef, what: &str, record: &'static str) -> 
     Ok(())
 }
 
+/// Whether class `cls` is `path` or a subclass of it, using the class table only (load-free). Refuses with
+/// `NotYet { NotRead }` if `cls` or a traversed ancestor is an unloaded/undefined class stub whose inheritance chain
+/// cannot be checked without loading.
+pub(crate) fn class_id_is(
+    vm: &Vm,
+    cls: ow_object::ids::ClassId,
+    path: &str,
+    what: &str,
+) -> Result<bool, VmError> {
+    let mut cur = Some(cls);
+    let mut steps = 0usize;
+    while let Some(c) = cur {
+        steps += 1;
+        if steps > 256 {
+            return Err(script_err(what, "cyclic class inheritance chain"));
+        }
+        let Some(layout) = vm.space.classes.get_layout(c) else {
+            return Err(NotYet::not_read(
+                format!("{what}: class {c:?} is not loaded (a load is a write)"),
+                RECORD,
+            )
+            .into());
+        };
+        if layout.path().as_str().eq_ignore_ascii_case(path) {
+            return Ok(true);
+        }
+        if !layout.is_defined() {
+            return Err(NotYet::not_read(
+                format!("{what}: class {} is not loaded (a load is a write)", layout.path().as_str()),
+                RECORD,
+            )
+            .into());
+        }
+        cur = layout.super_class();
+    }
+    Ok(false)
+}
+
 /// Whether `o`'s class is `path` or a subclass of it, using the class table only (load-free).
 pub(crate) fn class_is(vm: &Vm, o: ObjRef, path: &str) -> Result<bool, VmError> {
     let cls = vm.space.heap.get(o)?.class;
-    Ok(vm
-        .space
-        .classes
-        .by_path(path)
-        .is_some_and(|base| vm.space.classes.is_child_of(cls, base)))
+    class_id_is(vm, cls, path, "MissionTracker.KillCredit")
 }
 
-/// Reads a declared scalar property (`array_dim == 1`) of `o`, returning its value and declared kind.
+/// Reads a declared scalar property (`array_dim == 1`) of `o`, returning its value and declared kind. Refuses with
+/// `NotYet { NotRead }` if the property (including any nested struct field or inherited CDO/archetype value) was
+/// skipped during `ow-defs` decode.
 pub(crate) fn scalar_prop(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<(Value, PropKind), VmError> {
     let cls = vm.space.heap.get(o)?.class;
     let p = vm
         .space
         .prop(cls, name)
         .ok_or_else(|| script_err(what, format!("{} declares no {name}", class_path(vm, o))))?;
+    if vm.defs.is_skipped_or_inherited(&vm.space, o, p) {
+        return Err(NotYet::not_read(
+            format!("{what}: {}.{name} was skipped on decode (tainted default)", class_path(vm, o)),
+            RECORD,
+        )
+        .into());
+    }
     let decl = vm
         .space
         .classes
@@ -310,7 +353,7 @@ pub(crate) fn check_finite_f32(value: f32, what: &str) -> Result<f32, VmError> {
     }
 }
 
-/// Returns `true` when `name` is an empty or `"None"` (case-insensitive) `FName`.
+/// Returns `true` when `name` is an empty or `"None"` (case-insensitive) name value.
 pub(crate) fn is_none_name(name: &str) -> bool {
     name.is_empty() || name.eq_ignore_ascii_case("None")
 }
@@ -328,7 +371,7 @@ pub struct KillStatEntry {
 }
 
 /// `MissionTracker`'s `(StatId, Objective)` multimap (section 2.2, UNVERIFIED): keyed by canonical ASCII-lowercase
-/// `StatId` `FName` to ordered unique sets of objective registrations. Duplicate `(StatId, Objective)` pairs are
+/// `StatId` name to ordered unique sets of objective registrations. Duplicate `(StatId, Objective)` pairs are
 /// ignored on insert; remove deletes all matching pairs.
 #[derive(Debug, Clone, Default)]
 pub struct KillStatMultimap {
@@ -683,11 +726,7 @@ pub fn classify_damage_causer(
     // Overrides applied after actor classification (section 2.3):
     // 1. WillowDmgSource_Melee (or subclass) -> Melee (10).
     if let Some(cls) = dmg_cls
-        && vm
-            .space
-            .classes
-            .by_path(MELEE_DAMAGE_SOURCE_CLASS)
-            .is_some_and(|melee| vm.space.classes.is_child_of(cls, melee))
+        && class_id_is(vm, cls, MELEE_DAMAGE_SOURCE_CLASS, WHAT)?
     {
         result = damage_causer_type::MELEE;
     }

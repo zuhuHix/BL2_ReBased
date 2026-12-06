@@ -2015,7 +2015,24 @@ impl MissionScript {
     /// (`NATIVE_MISSION_KILL_CREDIT_AND_SECOND_WIND.md` section 2.5, UNVERIFIED): returns 50 on playthroughs 0 and 1;
     /// on playthrough 2 (UVHM), reads `BalanceState` if present (else 50).
     pub fn item_reward_max_level_cap(&self, vm: &Vm) -> Result<i32, MissionError> {
-        let playthrough = self.current_playthrough(vm)?;
+        let playthrough = if vm.parity == ParityMode::Off {
+            const WHAT: &str = "MissionDefinition.GetItemRewardsForPlayer";
+            kill_credit::resident(vm, self.inner.o.replication, WHAT, RECORD_KILL_CREDIT)?;
+            match kill_credit::optional_scalar_prop(vm, self.inner.o.replication, "CurrentPlaythrough", WHAT)? {
+                Some((Value::Int(i), ow_object::layout::PropKind::Int)) => i,
+                Some((Value::Byte(b), ow_object::layout::PropKind::Byte { .. })) => i32::from(b),
+                Some(_) => {
+                    return Err(kill_credit::script_err(
+                        WHAT,
+                        "CurrentPlaythrough is not a scalar Int or Byte",
+                    )
+                    .into());
+                }
+                None => 0,
+            }
+        } else {
+            self.current_playthrough(vm)?
+        };
         if playthrough != i32::from(Playthrough::UVHM.index()) {
             return Ok(ow_balance::cap::BASE_LEVEL_CAP);
         }
@@ -2265,7 +2282,16 @@ impl MissionScript {
         if !self.this_is_mission(c)? {
             return outside_binding(c);
         }
-        let reward = self.reward_data(c.vm, arg_truth(c, 1)?)?;
+        let alt = arg_truth(c, 1)?;
+        let reward = if c.vm.parity == ParityMode::Off {
+            const WHAT: &str = "MissionDefinition.GetCurrencyReward";
+            let def = self.inner.mission.definition();
+            kill_credit::resident(c.vm, def, WHAT, RECORD_KILL_CREDIT)?;
+            let name = if alt { "AlternativeReward" } else { "Reward" };
+            kill_credit::scalar_struct(c.vm, def, name, WHAT)?
+        } else {
+            self.reward_data(c.vm, alt)?
+        };
         let currency = field(&c.vm.space, &reward, "CurrencyRewardType").map_or(0, integer);
         if self.inner.mission.has_optional_objective() {
             Self::not_implemented(
@@ -2279,9 +2305,19 @@ impl MissionScript {
                 .cloned()
                 .ok_or_else(|| data(format!("mission script bridge: the reward has no {name}")))
         };
+        let before = ow_world::pools::Counters::read(c.vm);
+        let mark_partial = |vm: &Vm, e: MissionError| -> MissionError {
+            if vm.parity != ParityMode::Off {
+                return e;
+            }
+            match e {
+                BehaviorError::Vm(v) => BehaviorError::Vm(ow_world::pools::after_counted_writes(vm, before, v)),
+                other => other,
+            }
+        };
         if currency != 0 {
             let other = need("OtherCurrencyReward")?;
-            let x = self.evaluate(c.vm, &other)?;
+            let x = self.evaluate(c.vm, &other).map_err(|e| mark_partial(c.vm, e))?;
             if c.vm.parity == ParityMode::Off {
                 kill_credit::check_finite_f32(x, "MissionDefinition.GetCurrencyReward")?;
             }
@@ -2289,7 +2325,7 @@ impl MissionScript {
             return Ok(Value::Int(ow_core::num::trunc_i64_wrap_i32(f64::from(x))));
         }
         let multiplier = need("CreditRewardMultiplier")?;
-        let mult = self.evaluate(c.vm, &multiplier)?;
+        let mult = self.evaluate(c.vm, &multiplier).map_err(|e| mark_partial(c.vm, e))?;
         if c.vm.parity == ParityMode::Off {
             kill_credit::check_finite_f32(mult, "MissionDefinition.GetCurrencyReward")?;
         }
@@ -2302,7 +2338,8 @@ impl MissionScript {
                      (the formula's attribute values are not decoded in the record)",
                     RECORD,
                 ),
-            )?;
+            )
+            .map_err(|e| mark_partial(c.vm, e))?;
         }
         Ok(Value::Int(0))
     }

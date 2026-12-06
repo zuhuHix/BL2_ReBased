@@ -807,7 +807,12 @@ fn read_set(vm: &mut Vm, d: &mut Data, reference: &Value, object: ObjRef) -> Res
                 Some(v) => integer32(&v),
                 None => 1,
             };
-            let stat_raw = text_prop(vm, objective, "StatId")?;
+            let stat_raw = if vm.parity == ParityMode::Off {
+                kill_credit::optional_scalar_name(vm, objective, "StatId", "MissionTracker.KillStatMultimap")?
+                    .unwrap_or_default()
+            } else {
+                text_prop(vm, objective, "StatId")?
+            };
             let stat_id = if kill_credit::is_none_name(&stat_raw) { String::new() } else { stat_raw };
             let parsed = Objective {
                 path,
@@ -1587,13 +1592,14 @@ impl MissionSystem {
             event,
         )?;
         let before = ow_world::pools::Counters::read(vm);
+        let before_code_loads = vm.class_code_loads();
         let before_state = (self.save_state(), self.inner.state.borrow().effects.len());
         let mut count = 0usize;
         for path in planned {
             let step = self.update_objective_by_path(vm, &path, 0).map_err(|e| {
                 let state_moved = self.save_state() != before_state.0
                     || self.inner.state.borrow().effects.len() != before_state.1;
-                let mutated = count > 0 || before.moved(vm) || state_moved;
+                let mutated = count > 0 || before.moved(vm) || vm.class_code_loads() != before_code_loads || state_moved;
                 if !mutated {
                     return e;
                 }

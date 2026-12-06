@@ -434,7 +434,7 @@ fn kill_stat_multimap_primary_sub_and_branching_lifecycle() {
     let mut life = SetStatLifecycle::new();
     life.set_primary_set(&t.vm, Some(bset)).unwrap();
     assert_eq!(life.multimap.len(), 2);
-    assert_eq!(life.multimap.snapshot("stat_kill_bandit").len(), 1, "case-insensitive FName match");
+    assert_eq!(life.multimap.snapshot("stat_kill_bandit").len(), 1, "case-insensitive Name match");
     assert_eq!(life.multimap.snapshot("STAT_KILL_BANDIT")[0].object, o_prim);
     assert_eq!(life.multimap.snapshot("STAT_KILL_BRANCH")[0].object, o_branch);
     assert!(life.multimap.snapshot("None").is_empty());
@@ -1919,4 +1919,291 @@ fn notify_pawn_died_marks_partial_writes_on_first_update_tracker_mutation() {
         "expected after_partial_writes when first update mutated tracker state, got: {n}"
     );
     assert_eq!(env.mission.objective_progress("KillStatObj"), 1);
+}
+
+#[test]
+fn skipped_properties_direct_inherited_and_nested_refuse_write_free_in_off() {
+    // Pre-Sol hardening: direct, nested-struct, and inherited (archetype) skipped decode tags must refuse write-free
+    // with NotRead in Off via `DefStore::is_skipped_or_inherited` instead of silently falling back to defaults.
+    use ow_core::ObjectPath;
+    use ow_defs::DefStore;
+    use ow_defs::identity::IdentityPolicy;
+    use ow_package::testkit::reflect::toy_array_of;
+    use ow_package::testkit::script::ScriptToy;
+    use ow_package::testkit::{Export, ints};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static DIR_ID: AtomicU64 = AtomicU64::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "ow-mission-skip-hardening-{}-{}",
+        std::process::id(),
+        DIR_ID.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let engine = {
+        let mut t = ScriptToy::with_imports(&[
+            "Class",
+            "ScriptStruct",
+            "ObjectProperty",
+            "BoolProperty",
+            "ByteProperty",
+            "IntProperty",
+            "NameProperty",
+            "StructProperty",
+            "ArrayProperty",
+        ]);
+        let object = t.class("Object", 0);
+        let actor = t.class("Actor", object);
+        let pawn = t.class("Pawn", actor);
+        t.prop("Object", pawn, "Controller", 0, object);
+        t.build()
+    };
+    let willow = {
+        let mut t = ScriptToy::with_imports(&[
+            "Class",
+            "ScriptStruct",
+            "ObjectProperty",
+            "BoolProperty",
+            "ByteProperty",
+            "IntProperty",
+            "NameProperty",
+            "StructProperty",
+            "ArrayProperty",
+        ]);
+        let eng = t.p.add_import("Core", "Package", 0, "Engine");
+        let object = t.p.add_import("Core", "Class", eng, "Object");
+        let actor = t.p.add_import("Core", "Class", eng, "Actor");
+        let pawn = t.p.add_import("Core", "Class", eng, "Pawn");
+
+        let kr = t.p.add_export_with(Export::new(
+            t.import("ScriptStruct"),
+            "MissionObjectiveKillRestrictions",
+            vec![0u8; 16],
+        ));
+        t.prop("Bool", kr, "bUseKillRestrictions", 0, 0);
+        t.prop("Byte", kr, "DamageCauserType", 0, 0);
+        t.prop("Byte", kr, "DamageType", 0, 0);
+        t.prop("Bool", kr, "bCriticalHit", 0, 0);
+        t.prop("Bool", kr, "bNotCriticalHit", 0, 0);
+        t.prop("Name", kr, "HitRegionName", 0, 0);
+        t.prop("Bool", kr, "bNotHitRegion", 0, 0);
+        t.prop("Bool", kr, "bMissionWeapon", 0, 0);
+
+        let obj_def = t.class("MissionObjectiveDefinition", object);
+        t.prop("Name", obj_def, "StatId", 0, 0);
+        t.prop("Struct", obj_def, "KillRestrictions", 0, kr);
+
+        let set_def = t.class("MissionObjectiveSetDefinition", object);
+        toy_array_of(&mut t, set_def, "ObjectiveDefinitions", "Object", object);
+
+        let mission_def = t.class("MissionDefinition", object);
+        t.prop("Bool", mission_def, "bRepeatable", 0, 0);
+        t.prop("Bool", mission_def, "bPlotCritical", 0, 0);
+
+        let tracker = t.class("MissionTracker", actor);
+        toy_array_of(&mut t, tracker, "DefendMissions", "Object", object);
+
+        let wp = t.class("WillowPawn", pawn);
+        t.prop("Object", wp, "MissionObjectiveToUpdateOnDeath", 0, object);
+        t.prop("Object", wp, "Allegiance", 0, object);
+
+        t.build()
+    };
+    let data = {
+        let mut t = ScriptToy::with_imports(&["Class"]);
+        let wg = t.p.add_import("Core", "Package", 0, "WillowGame");
+        let obj_imp = t.p.add_import("Core", "Class", wg, "MissionObjectiveDefinition");
+        let mission_imp = t.p.add_import("Core", "Class", wg, "MissionDefinition");
+        let tracker_imp = t.p.add_import("Core", "Class", wg, "MissionTracker");
+
+        // 1. Direct skip: malformed StatId tag on MissionObjectiveDefinition.
+        let mut body_stat = ints(&[0]);
+        body_stat.extend(t.p.tag("StatId", "ObjectProperty", &[0x01]));
+        body_stat.extend_from_slice(&t.none);
+        t.p.add_export(obj_imp, "Obj_SkippedStatId", body_stat);
+
+        // 2. Nested struct field skip: KillRestrictions StructProperty with malformed inner bUseKillRestrictions tag.
+        let mut inner = Vec::new();
+        inner.extend(t.p.tag("bUseKillRestrictions", "ObjectProperty", &[0x01]));
+        inner.extend_from_slice(&t.none);
+        let mut body_nested = ints(&[0]);
+        body_nested.extend(t.p.struct_tag("KillRestrictions", "MissionObjectiveKillRestrictions", &inner));
+        body_nested.extend_from_slice(&t.none);
+        let base_nested_idx = t.p.add_export(obj_imp, "Obj_NestedSkippedKillRestrictions", body_nested);
+
+        // 3. Inherited skip: derived MissionObjectiveDefinition whose archetype is Obj_NestedSkippedKillRestrictions,
+        //    overriding nothing (inherits the tainted KillRestrictions).
+        let mut body_inherited = ints(&[0]);
+        body_inherited.extend_from_slice(&t.none);
+        let mut exp_inherited = Export::new(obj_imp, "Obj_InheritedSkippedKillRestrictions", body_inherited);
+        exp_inherited.archetype = base_nested_idx;
+        t.p.add_export_with(exp_inherited);
+
+        // 4. Direct skip on MissionDefinition.bPlotCritical.
+        let mut body_m = ints(&[0]);
+        body_m.extend(t.p.tag("bPlotCritical", "ObjectProperty", &[0x01]));
+        body_m.extend_from_slice(&t.none);
+        t.p.add_export(mission_imp, "Mission_SkippedPlotCritical", body_m);
+
+        // 5. Direct skip on MissionTracker.DefendMissions.
+        let mut body_tr = ints(&[0]);
+        body_tr.extend(t.p.tag("DefendMissions", "ArrayProperty", &[0x01]));
+        body_tr.extend_from_slice(&t.none);
+        t.p.add_export(tracker_imp, "Tracker_SkippedDefends", body_tr);
+
+        t.build()
+    };
+
+    let defs = DefStore::from_synthetic(
+        &dir,
+        &[
+            ("Engine.upk", engine.as_slice()),
+            ("WillowGame.upk", willow.as_slice()),
+            ("GD_MissionSkip.upk", data.as_slice()),
+        ],
+        IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+    )
+    .unwrap();
+    let mut vm = Vm::new(
+        ObjectSpace::new(),
+        defs,
+        Rc::new(AttributeSystem::new_empty()),
+        ParityMode::Off,
+    );
+    let set_cls = vm.find_class("WillowGame.MissionObjectiveSetDefinition").unwrap();
+    let wp_cls = vm.find_class("WillowGame.WillowPawn").unwrap();
+    let obj_cls = vm.find_class("WillowGame.MissionObjectiveDefinition").unwrap();
+    let m_cls = vm.find_class("WillowGame.MissionDefinition").unwrap();
+    let tr_cls = vm.find_class("WillowGame.MissionTracker").unwrap();
+
+    let obj_skip_stat = vm
+        .defs
+        .find(&mut vm.space, &ObjectPath::parse("GD_MissionSkip.Obj_SkippedStatId").unwrap())
+        .unwrap()
+        .unwrap();
+    let obj_nested_kr = vm
+        .defs
+        .find(
+            &mut vm.space,
+            &ObjectPath::parse("GD_MissionSkip.Obj_NestedSkippedKillRestrictions").unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+    let obj_inherited_kr = vm
+        .defs
+        .find(
+            &mut vm.space,
+            &ObjectPath::parse("GD_MissionSkip.Obj_InheritedSkippedKillRestrictions").unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+    let mission_skip_plot = vm
+        .defs
+        .find(&mut vm.space, &ObjectPath::parse("GD_MissionSkip.Mission_SkippedPlotCritical").unwrap())
+        .unwrap()
+        .unwrap();
+    let tracker_skip_defends = vm
+        .defs
+        .find(&mut vm.space, &ObjectPath::parse("GD_MissionSkip.Tracker_SkippedDefends").unwrap())
+        .unwrap()
+        .unwrap();
+
+    let p_stat = vm.space.prop(obj_cls, "StatId").unwrap();
+    let p_kr = vm.space.prop(obj_cls, "KillRestrictions").unwrap();
+    let p_plot = vm.space.prop(m_cls, "bPlotCritical").unwrap();
+    let p_defends = vm.space.prop(tr_cls, "DefendMissions").unwrap();
+    assert!(vm.defs.is_skipped_or_inherited(&vm.space, obj_skip_stat, p_stat));
+    assert!(vm.defs.is_skipped_or_inherited(&vm.space, obj_nested_kr, p_kr));
+    assert!(vm.defs.is_skipped_or_inherited(&vm.space, obj_inherited_kr, p_kr));
+    assert!(vm.defs.is_skipped_or_inherited(&vm.space, mission_skip_plot, p_plot));
+    assert!(vm.defs.is_skipped_or_inherited(&vm.space, tracker_skip_defends, p_defends));
+
+    // A. Direct skip on StatId refuses write-free in SetStatLifecycle::set_primary_set.
+    let set_obj = vm.instantiate(set_cls, "SetSkipStat").unwrap();
+    let p_objs = vm.space.prop(set_cls, "ObjectiveDefinitions").unwrap();
+    vm.space
+        .write(set_obj, PropAddr::scalar(p_objs), Value::array(vec![Value::Object(Some(obj_skip_stat))]))
+        .unwrap();
+    let mut life = SetStatLifecycle::new();
+    let before_a = vm.space.heap.committed_writes();
+    match life.set_primary_set(&vm, Some(set_obj)) {
+        Err(VmError::NotYet(n)) => {
+            assert_eq!(n.missing, Missing::NotRead);
+            assert!(n.what.contains("StatId"), "{n}");
+        }
+        other => panic!("expected NotRead on skipped StatId, got {other:?}"),
+    }
+    assert_eq!(vm.space.heap.committed_writes(), before_a);
+
+    // B. Nested struct field skip & inherited archetype skip on KillRestrictions refuse write-free in passes_kill_restrictions.
+    let pawn = vm.instantiate(wp_cls, "Victim").unwrap();
+    let ev = KillEvent {
+        killed_pawn: pawn,
+        instigated_by: None,
+        damage_type_class: Value::None,
+        damage_type_def: None,
+        damage_causer: None,
+        killed_by_critical: false,
+        hit_info: None,
+    };
+    for (label, obj) in [("nested", obj_nested_kr), ("inherited", obj_inherited_kr)] {
+        let before = vm.space.heap.committed_writes();
+        match passes_kill_restrictions(&vm, obj, &ev) {
+            Err(VmError::NotYet(n)) => {
+                assert_eq!(n.missing, Missing::NotRead, "{label}: {n}");
+                assert!(n.what.contains("KillRestrictions"), "{label}: {n}");
+            }
+            other => panic!("{label}: expected NotRead on skipped KillRestrictions, got {other:?}"),
+        }
+        assert_eq!(vm.space.heap.committed_writes(), before);
+    }
+
+    // C. Direct skip on DefendMissions refuses write-free in plan_pawn_died (never treated as empty).
+    let mm = KillStatMultimap::new();
+    let before_c = vm.space.heap.committed_writes();
+    match plan_pawn_died(&vm, tracker_skip_defends, &mm, |_| None, &ev) {
+        Err(VmError::NotYet(n)) => {
+            assert_eq!(n.missing, Missing::NotRead);
+            assert!(n.what.contains("DefendMissions"), "{n}");
+        }
+        other => panic!("expected NotRead on skipped DefendMissions, got {other:?}"),
+    }
+    assert_eq!(vm.space.heap.committed_writes(), before_c);
+
+    // D. Direct skip on bPlotCritical refuses write-free in scalar_bool (used by SetActiveMission / SetMissionStatus).
+    let before_d = vm.space.heap.committed_writes();
+    match super::scalar_bool(&vm, mission_skip_plot, "bPlotCritical", "MissionTracker.SetActiveMission") {
+        Err(VmError::NotYet(n)) => {
+            assert_eq!(n.missing, Missing::NotRead);
+            assert!(n.what.contains("bPlotCritical"), "{n}");
+        }
+        other => panic!("expected NotRead on skipped bPlotCritical, got {other:?}"),
+    }
+    assert_eq!(vm.space.heap.committed_writes(), before_d);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn unloaded_damage_type_class_stub_refuses_not_read_in_classify_damage_causer() {
+    // Pre-Sol hardening: an unloaded/undefined DamageTypeClass stub cannot be checked against
+    // WillowDmgSource_Melee without loading, so classify_damage_causer refuses write-free with NotRead.
+    let mut t = toy_vm(ParityMode::Off);
+    let stub = t
+        .vm
+        .space
+        .classes
+        .declare("WillowGame.WillowDmgSource_UnloadedMeleeSub")
+        .unwrap();
+    let before = t.vm.space.heap.committed_writes();
+    match classify_damage_causer(&t.vm, &Value::Class(Some(stub)), None) {
+        Err(VmError::NotYet(n)) => {
+            assert_eq!(n.missing, Missing::NotRead);
+            assert!(n.what.contains("not loaded"), "{n}");
+        }
+        other => panic!("expected NotRead on unloaded DamageTypeClass stub, got {other:?}"),
+    }
+    assert_eq!(t.vm.space.heap.committed_writes(), before);
 }

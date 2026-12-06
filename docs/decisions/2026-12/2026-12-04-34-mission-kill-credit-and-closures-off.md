@@ -103,3 +103,10 @@ Rebased onto `origin/main` (`ef0b55b3e`) and audited against landed PR #851
   premature residency checks on un-dereferenced `WillowPC` / `ForPlayer` / `Inv` arguments), updated
   `MissionSystem::notify_pawn_died` to wrap `BehaviorError::Vm` with `after_partial_writes` after tracker or VM
   mutations (`count > 0 || before.moved(vm)`), and rejected non-`Object` `Mission` arguments in Off `CanStartMission`.
+- Hardened Off property reads against skipped decode tags (`DefStore::is_skipped_or_inherited` in
+  `kill_credit::scalar_prop`, `tracker::read_set` `StatId`, `bridge::item_reward_max_level_cap` `CurrentPlaythrough`,
+  and `bridge::n_currency` `Reward` / `AlternativeReward` with post-`evaluate` `after_counted_writes`), refused
+  unloaded/undefined class stubs in `class_id_is` / `classify_damage_causer` with `NotRead`, included
+  `vm.class_code_loads()` in `notify_pawn_died` partial-write tracking, scrubbed remaining C++ name-type comments to
+  `Name`, and added synthetic tests for direct, nested-struct, and inherited skipped tags plus unloaded
+  `DamageTypeClass` stubs.
