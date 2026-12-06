@@ -222,15 +222,21 @@ fn set_actor_collision_refusals_are_all_or_nothing() {
     let c = x.make(x.primitive, "Mesh");
     x.set(c, "Owner", Value::Object(Some(owner)));
     let n = x.refusal(ACTOR, c, vec![Value::Bool(true), Value::Bool(true), Value::Bool(true)]);
-    assert_eq!((n.missing, &*n.what), (Missing::NotRead, OWNER_STEP));
+    assert_eq!((n.missing, &*n.what), (Missing::LayerAbsent(SPATIAL_LAYER), OWNER_STEP));
     x.set(owner, "bStatic", Value::Bool(true));
     let n = x.refusal(ACTOR, c, vec![Value::Bool(true), Value::Bool(false), Value::Bool(true)]);
-    assert_eq!(&*n.what, super::super::component_setters::REATTACH_OWNER);
+    assert_eq!(
+        (n.missing, &*n.what),
+        (Missing::LayerAbsent(super::super::component_setters::SCENE_RENDER_LAYER), super::super::component_setters::REATTACH_OWNER)
+    );
     assert_eq!(x.get(c, "AlwaysCheckCollision"), Value::Bool(false), "not written");
     let lone = x.make(x.primitive, "Lone");
     x.set(lone, "Scene", Value::structure(x.scene, vec![Value::Int(7)]));
     let n = x.refusal(ACTOR, lone, vec![Value::Bool(true), Value::Bool(false)]);
-    assert_eq!(&*n.what, super::super::component_setters::REATTACH_SCENE);
+    assert_eq!(
+        (n.missing, &*n.what),
+        (Missing::LayerAbsent(super::super::component_setters::SCENE_RENDER_LAYER), super::super::component_setters::REATTACH_SCENE)
+    );
 }
 
 /// A malformed declaration is `VmError::Script`, nothing written.
