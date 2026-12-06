@@ -121,6 +121,7 @@ fn willowgame() -> Vec<u8> {
     let object = object_import(&mut d.p);
     let mission = d.cls("MissionDefinition", object);
     d.array_of(mission, "ObjectiveSetDefs", "Object", object);
+    d.array_of(mission, "ObjectiveDefs", "Object", object);
     d.prop("Object", mission, "InitialObjectiveSet", object);
     d.prop("Object", mission, "BehaviorProvider", object);
     d.prop("Bool", mission, "bActivateInitialObjectiveSet", 0);
@@ -139,13 +140,18 @@ fn willowgame() -> Vec<u8> {
     d.prop("Object", set, "NextSet", object);
     d.prop("Bool", set, "bCanCompleteMission", 0);
     d.prop("Bool", set, "bAutoEnableNextSet", 0);
-    // A set class the tracker does not activate (collection sets are not modelled).
-    d.cls("MissionObjectiveSetCollectionDefinition", object);
+    // Collection, branching, and an unknown set class.
+    let coll = d.cls("MissionObjectiveSetCollectionDefinition", set);
+    d.array_of(coll, "ObjectiveSetDefinitions", "Object", object);
+    let branch = d.cls("MissionObjectiveSetBranchingDefinition", set);
+    d.array_of(branch, "BranchedObjectiveDefinitions", "Object", object);
+    d.cls("MissionObjectiveSetCustomDefinition", set);
     let objective = d.cls("MissionObjectiveDefinition", object);
     d.prop("Int", objective, "ObjectiveCount", 0);
     d.prop("Bool", objective, "bRememberItemsWithinObjective", 0);
     d.prop("Bool", objective, "bObjectiveIsOptional", 0);
     d.prop("Str", objective, "ProgressMessage", 0);
+    d.prop("Name", objective, "StatId", 0);
     let advance = d.cls("Behavior_AdvanceObjectiveSet", object);
     d.prop("Object", advance, "ObjectiveSetToAdvanceTo", object);
     let remote = d.cls("Behavior_MissionRemoteEvent", object);
@@ -214,6 +220,7 @@ struct Set {
     name: &'static str,
     class: &'static str,
     members: Vec<&'static str>,
+    sub_sets: Vec<&'static str>,
     next: Option<&'static str>,
     can_complete: bool,
     auto: bool,
@@ -224,6 +231,7 @@ fn set(name: &'static str, members: Vec<&'static str>, next: Option<&'static str
         name,
         class: "MissionObjectiveSetDefinition",
         members,
+        sub_sets: Vec::new(),
         next,
         can_complete,
         auto,
@@ -357,6 +365,13 @@ fn mission_package(m: &Mission) -> Vec<u8> {
             members.extend(lookup(member).to_le_bytes());
         }
         payload.extend(p.array_tag("ObjectiveDefinitions", s.members.len() as i32, &members));
+        if !s.sub_sets.is_empty() {
+            let mut subs = Vec::new();
+            for sub in &s.sub_sets {
+                subs.extend(lookup(sub).to_le_bytes());
+            }
+            payload.extend(p.array_tag("ObjectiveSetDefinitions", s.sub_sets.len() as i32, &subs));
+        }
         if let Some(next) = s.next {
             payload.extend(p.object_tag("NextSet", lookup(next)));
         }
@@ -373,7 +388,14 @@ fn mission_package(m: &Mission) -> Vec<u8> {
         set_refs.extend(r.to_le_bytes());
     }
     mission_tags.extend(p.array_tag("ObjectiveSetDefs", sets.len() as i32, &set_refs));
-    mission_tags.extend(p.object_tag("InitialObjectiveSet", lookup(m.initial)));
+    let mut obj_refs = Vec::new();
+    for (_, r) in &objectives {
+        obj_refs.extend(r.to_le_bytes());
+    }
+    mission_tags.extend(p.array_tag("ObjectiveDefs", objectives.len() as i32, &obj_refs));
+    if !m.initial.is_empty() {
+        mission_tags.extend(p.object_tag("InitialObjectiveSet", lookup(m.initial)));
+    }
     mission_tags.extend(p.bool_tag("bActivateInitialObjectiveSet", m.activate_initial));
     mission_tags.extend(p.str_tag("MissionName", "Toy mission"));
     if m.repeatable {
@@ -814,14 +836,17 @@ fn the_completed_branch_reads_the_last_set() {
     assert_eq!(m.completed_branch(), 0);
 }
 
-/// B3: a set of a class the tracker does not activate. In Off mode the mission is refused at construction (`NotYet`,
-/// before any state exists); Reference keeps the C++ error line, and the set stays inactive.
+/// B3: a set of a class the tracker does not activate. In Off mode, collection and branching sets are supported while
+/// an unknown objective-set subclass is refused at construction (`NotYet`, before any state exists); Reference keeps
+/// the C++ error line on any non-`MissionObjectiveSetDefinition` class, and the set stays inactive.
 #[test]
 fn an_unsupported_set_class_is_not_yet_or_the_cxx_error_line() {
+    let mut custom = toy_mission();
+    custom.sets[0].class = "MissionObjectiveSetCustomDefinition";
+    let refused = Env::new(&custom).try_mission().unwrap_err();
+    assert!(matches!(refused.not_yet(), Some(n) if n.missing == Missing::NotPorted), "{refused}");
     let mut toy = toy_mission();
     toy.sets[0].class = "MissionObjectiveSetCollectionDefinition";
-    let refused = Env::new(&toy).try_mission().unwrap_err();
-    assert!(matches!(refused.not_yet(), Some(n) if n.missing == Missing::NotPorted), "{refused}");
     let mut env = Env::with_mode(&toy, ParityMode::Reference);
     let m = env.mission();
     let vm = &mut env.vm;
@@ -1119,8 +1144,10 @@ fn a_refused_zero_bit_leaves_no_progress_line() {
     assert_eq!(m.save_state(), "status=1\nactive=ToyMission.SetB\n");
 }
 
-/// `CanStartMission` of a Complete repeatable mission: restarting is not read, so `NotYet` in Off mode; Reference
-/// answers the C++ false. A NotStarted repeatable mission starts as any other.
+/// Oracle 1 (`NATIVE_MISSION_KILL_CREDIT_AND_SECOND_WIND.md` section 2.4.1 / 4.3(1), UNVERIFIED):
+/// `CanStartMission` and `SetMissionStatus(..., Active)` on a `Complete` repeatable mission accept and reset old
+/// progress/sets in Off mode (subject to dependencies), while `Reference` keeps the C++ `false` and non-repeatable
+/// `Complete` missions stay `false` in both modes.
 #[test]
 fn a_repeatable_complete_mission_is_not_yet() {
     let mut toy = toy_mission();
@@ -1128,25 +1155,45 @@ fn a_repeatable_complete_mission_is_not_yet() {
     let mut env = Env::new(&toy);
     let m = env.mission();
     assert!(m.can_start(&DetSet::new(), &env.vm).unwrap());
-    assert!(m.load_state("status=3\nactive=\n"));
-    let refused = m.can_start(&DetSet::new(), &env.vm).unwrap_err();
-    assert!(matches!(refused.not_yet(), Some(n) if n.missing == Missing::NotRead));
-    assert!(m.accept(&mut env.vm, &DetSet::new()).is_err());
+    // Load a Complete mission with old progress & completed sets/objectives, then restart in Off.
+    assert!(m.load_state("status=3\nactive=\nobjective=Count3\nset=ToyMission.SetA\nprogress=Mask:3\n"));
+    assert!(m.can_start(&DetSet::new(), &env.vm).unwrap());
+    assert!(m.accept(&mut env.vm, &DetSet::new()).unwrap());
+    assert_eq!(m.status(), Status::Active);
+    assert_eq!(m.active_set(), "ToyMission.SetA", "InitialObjectiveSet activated on repeatable restart");
+    assert_eq!(m.objective_progress("Count3"), 0, "old progress cleared");
+    assert!(!m.objective_complete("Count3"), "old completed objective cleared");
+    assert_eq!(m.objective_progress("Mask"), 0, "old mask progress cleared");
+    // Unmet dependency still blocks repeatable restart.
+    let mut dep_toy = toy_mission();
+    dep_toy.repeatable = true;
+    dep_toy.dependencies = vec!["Before"];
+    let mut dep_env = Env::new(&dep_toy);
+    let dm = dep_env.mission();
+    assert!(dm.load_state("status=3\nactive=\n"));
+    assert!(!dm.can_start(&DetSet::new(), &dep_env.vm).unwrap());
+    let mut done = DetSet::new();
+    done.insert("Before".to_string());
+    assert!(dm.can_start(&done, &dep_env.vm).unwrap());
+    // Reference mode unchanged: Complete repeatable mission stays false.
     let mut reference = Env::with_mode(&toy, ParityMode::Reference);
     let m = reference.mission();
     assert!(m.load_state("status=3\nactive=\n"));
     assert!(!m.can_start(&DetSet::new(), &reference.vm).unwrap());
-    // Not repeatable: the C++ false in both modes.
+    assert!(!m.accept(&mut reference.vm, &DetSet::new()).unwrap());
+    // Not repeatable: false and SetMissionStatus(Active) ignored in both modes.
     let mut env = Env::new(&toy_mission());
     let m = env.mission();
     assert!(m.load_state("status=3\nactive=\n"));
     assert!(!m.can_start(&DetSet::new(), &env.vm).unwrap());
+    assert!(!m.accept(&mut env.vm, &DetSet::new()).unwrap());
+    assert_eq!(m.status(), Status::Complete);
 }
 
-/// A plot-critical mission whose activation finds a pending kickoff record: the overwrite is not read, so Off refuses
-/// before the status changes; Reference keeps the C++, which does not overwrite: the record that was pending stays
-/// (not one from this activation), so the tick plays `PlayKickoffDialogOnly` (id 13, linked to nothing here) instead of
-/// the activation's `PlayKickoff` (id 12, `R:Kick`). A one-mission tracker reaches this state only through a test.
+/// Oracle 2 (`NATIVE_MISSION_KILL_CREDIT_AND_SECOND_WIND.md` section 2.4.2 / 4.3(2), UNVERIFIED):
+/// In Off mode, a `bPlotCritical` mission unconditionally overwrites `PendingMissionKickoff` (so the tick plays
+/// `PlayKickoff` id 12, `R:Kick`), whereas a non-plot-critical mission fills only an empty pending kickoff slot.
+/// `Reference` keeps the C++ behavior (does not overwrite a pending kickoff record).
 #[test]
 fn a_plot_critical_overwrite_is_not_yet() {
     let mut toy = toy_mission();
@@ -1154,10 +1201,171 @@ fn a_plot_critical_overwrite_is_not_yet() {
     let mut env = Env::new(&toy);
     let m = env.mission();
     assert!(m.plot_critical());
+    // Pre-existing non-activation pending kickoff is overwritten by plot-critical accept in Off.
     m.inner.state.borrow_mut().kickoff_pending = true;
-    let refused = m.accept(&mut env.vm, &DetSet::new()).unwrap_err();
-    assert!(matches!(refused.not_yet(), Some(n) if n.missing == Missing::NotRead));
-    assert_eq!(m.status(), Status::NotStarted);
+    m.inner.state.borrow_mut().kickoff_from_activation = false;
+    assert!(m.accept(&mut env.vm, &DetSet::new()).unwrap());
+    assert_eq!(m.status(), Status::Active);
+    assert_eq!(
+        m.pending_kickoff(),
+        Some(PendingKickoff {
+            mission: Some(m.definition()),
+            player: None,
+            from_activation: true,
+        })
+    );
+    m.drain();
+    m.tick(&mut env.vm, 0.5).unwrap();
+    assert_eq!(short(&m.drain()), ["R:Kick"], "plot-critical accept overwrote pending kickoff");
+    // Explicit SetActiveMission: non-plot-critical fills empty slot, never overwrites existing; plot-critical does.
+    let mut side_env = Env::new(&toy_mission());
+    let sm = side_env.mission();
+    assert!(sm.accept(&mut side_env.vm, &DetSet::new()).unwrap());
+    // Clear the accept kickoff so we test empty -> filled -> non-overwrite -> plot-critical overwrite.
+    {
+        let mut s = sm.inner.state.borrow_mut();
+        s.kickoff_pending = false;
+        s.kickoff_mission = None;
+        s.kickoff_player = None;
+        s.heard_kickoff = false;
+    }
+    let side_def = sm.definition();
+    let auth_no_tracked = ActiveMissionGuards::default();
+    assert!(sm.set_active_mission(&side_env.vm, Some(side_def), false, None, auth_no_tracked).unwrap());
+    assert_eq!(
+        sm.pending_kickoff(),
+        Some(PendingKickoff {
+            mission: Some(side_def),
+            player: None,
+            from_activation: false,
+        })
+    );
+    // Second non-plot-critical call does NOT overwrite.
+    assert!(!sm.set_active_mission(&side_env.vm, Some(side_def), true, Some(side_def), auth_no_tracked).unwrap());
+    assert_eq!(
+        sm.pending_kickoff(),
+        Some(PendingKickoff {
+            mission: Some(side_def),
+            player: None,
+            from_activation: false,
+        })
+    );
+    // A newly allocated plot-critical mission with NO record on `sm` MUST NOT overwrite `sm`'s pending kickoff.
+    let plot_cls = side_env.vm.space.heap.get(side_def).unwrap().class;
+    let unknown_plot_def = side_env
+        .vm
+        .space
+        .alloc(plot_cls, "UnknownPlotMission", None, Origin::Runtime)
+        .unwrap();
+    let p_plot = side_env.vm.space.prop(plot_cls, "bPlotCritical").unwrap();
+    side_env
+        .vm
+        .space
+        .write(unknown_plot_def, PropAddr::scalar(p_plot), Value::Bool(true))
+        .unwrap();
+    let fake_player = side_env
+        .vm
+        .space
+        .alloc(plot_cls, "FakePlayer", None, Origin::Runtime)
+        .unwrap();
+    assert!(
+        !sm.set_active_mission(&side_env.vm, Some(unknown_plot_def), true, Some(fake_player), auth_no_tracked)
+            .unwrap(),
+        "mission with no record on this tracker must not overwrite PendingMissionKickoff"
+    );
+    assert_eq!(
+        sm.pending_kickoff(),
+        Some(PendingKickoff {
+            mission: Some(side_def),
+            player: None,
+            from_activation: false,
+        })
+    );
+    // Plot-critical mission WITH its own active record enforces authority, player-level gate, heard_kickoff, and
+    // Failed guards, and overwrites PendingMissionKickoff with ActivatingPlayer when all guards hold.
+    let mut plot_env = Env::new(&toy);
+    let pm = plot_env.mission();
+    let plot_def = pm.definition();
+    let plot_cls_p = plot_env.vm.space.heap.get(plot_def).unwrap().class;
+    let accepting_pc = plot_env
+        .vm
+        .space
+        .alloc(plot_cls_p, "AcceptingPlayer", None, Origin::Runtime)
+        .unwrap();
+    // Before accept (no record): SetActiveMission returns false.
+    assert!(!pm.set_active_mission(&plot_env.vm, Some(plot_def), true, Some(accepting_pc), auth_no_tracked).unwrap());
+    assert_eq!(pm.pending_kickoff(), None);
+    // Accept with accepting_player propagates player into PendingMissionKickoff.
+    assert!(pm.accept_with_player(&mut plot_env.vm, &DetSet::new(), Some(accepting_pc), auth_no_tracked).unwrap());
+    assert_eq!(
+        pm.pending_kickoff(),
+        Some(PendingKickoff {
+            mission: Some(plot_def),
+            player: Some(accepting_pc),
+            from_activation: true,
+        })
+    );
+    // Non-authority guard refuses overwrite and leaves pending kickoff intact.
+    let non_auth = ActiveMissionGuards {
+        is_authority: false,
+        ..auth_no_tracked
+    };
+    assert!(!pm.set_active_mission(&plot_env.vm, Some(plot_def), false, None, non_auth).unwrap());
+    assert_eq!(pm.pending_kickoff().unwrap().player, Some(accepting_pc));
+    // Tracked mission + !from_activation triggers the player-level early-exit gate:
+    // - None => NotRead (refused write-free)
+    // - Some(true) => early exit false (untouched)
+    // - Some(false) => passes and plot-critical overwrites pending kickoff!
+    let gate_unread = ActiveMissionGuards {
+        is_authority: true,
+        has_tracked_mission: true,
+        player_level_early_exit: None,
+    };
+    assert!(matches!(
+        pm.set_active_mission(&plot_env.vm, Some(plot_def), false, None, gate_unread),
+        Err(ref e) if matches!(e.not_yet(), Some(n) if n.missing == Missing::NotRead)
+    ));
+    let gate_blocks = ActiveMissionGuards {
+        is_authority: true,
+        has_tracked_mission: true,
+        player_level_early_exit: Some(true),
+    };
+    assert!(!pm.set_active_mission(&plot_env.vm, Some(plot_def), false, None, gate_blocks).unwrap());
+    assert_eq!(pm.pending_kickoff().unwrap().player, Some(accepting_pc));
+    let gate_passes = ActiveMissionGuards {
+        is_authority: true,
+        has_tracked_mission: true,
+        player_level_early_exit: Some(false),
+    };
+    let other_pc = plot_env
+        .vm
+        .space
+        .alloc(plot_cls_p, "OtherPlayer", None, Origin::Runtime)
+        .unwrap();
+    assert!(pm.set_active_mission(&plot_env.vm, Some(plot_def), false, Some(other_pc), gate_passes).unwrap());
+    assert_eq!(
+        pm.pending_kickoff(),
+        Some(PendingKickoff {
+            mission: Some(plot_def),
+            player: Some(other_pc),
+            from_activation: false,
+        })
+    );
+    // Plot-critical + from_activation bypasses the player-level gate even when a tracked mission already exists.
+    assert!(pm.set_active_mission(&plot_env.vm, Some(plot_def), true, Some(accepting_pc), gate_unread).unwrap());
+    assert_eq!(
+        pm.pending_kickoff(),
+        Some(PendingKickoff {
+            mission: Some(plot_def),
+            player: Some(accepting_pc),
+            from_activation: true,
+        })
+    );
+    // Failed status or heard_kickoff == true leaves PendingMissionKickoff untouched.
+    assert!(pm.fail_mission(&mut plot_env.vm).unwrap());
+    assert!(!pm.set_active_mission(&plot_env.vm, Some(plot_def), true, Some(other_pc), auth_no_tracked).unwrap());
+    assert_eq!(pm.pending_kickoff().unwrap().player, Some(accepting_pc));
+    // Reference mode unchanged: does not overwrite a pending kickoff.
     let mut env = Env::with_mode(&toy, ParityMode::Reference);
     let m = env.mission();
     m.inner.state.borrow_mut().kickoff_pending = true;
@@ -1203,4 +1411,548 @@ fn a_failing_status_hook_unwinds_the_status_routine() {
     assert!(m.drain().iter().all(|x| x.kind != EffectKind::StatusChanged), "no status-changed effect");
     assert!(noted.borrow().is_empty(), "no observer ran");
     assert!(!m.kickoff_pending(), "no kickoff record");
+}
+
+/// Sol r3 High #1 (`crates/ow-mission/src/tracker.rs`): after an objective sub-set (id 5) or collection (id 6)
+/// callback mutates mission state (`active_set` or `active_sub_sets`), `evaluate_set` refreshes live tracker state
+/// instead of continuing to operate on the stale active-set / sub-set reference.
+#[test]
+fn sol_r3_subset_id5_and_collection_id6_callbacks_refresh_active_set() {
+    // 1. Sub-set id 5 callback advances primary active_set from SetCol -> SetAfter:
+    //    must NOT fire SetCol id 6 or overwrite SetAfter with ReadyToTurnIn.
+    {
+        let mut col = set("SetCol", vec![], Some("SetAfter"), true, false);
+        col.class = "MissionObjectiveSetCollectionDefinition";
+        col.sub_sets = vec!["SubA"];
+        let mission = Mission {
+            objectives: vec![obj("ObjA", 1), obj("ObjAfter", 1)],
+            sets: vec![
+                col,
+                set("SubA", vec!["ObjA"], None, true, false),
+                set("SetAfter", vec!["ObjAfter"], None, true, false),
+            ],
+            initial: "SetCol",
+            activate_initial: true,
+            behaviors: vec![
+                beh("AdvAfter", "Behavior_AdvanceObjectiveSet", vec![Tag::Obj("ObjectiveSetToAdvanceTo", "SetAfter")]),
+                remote("ColDone"),
+            ],
+            events: vec![
+                ("SubA", vec![(link::SET_COMPLETED, "AdvAfter")]),
+                ("SetCol", vec![(link::COLLECTION_COMPLETED, "RColDone")]),
+            ],
+            weapon_objective: None,
+            stage_region: false,
+            dependency: None,
+            dependencies: vec![],
+            provider: true,
+            repeatable: false,
+            plot_critical: false,
+        };
+        let mut env = Env::new(&mission);
+        let m = env.mission();
+        assert!(m.accept(&mut env.vm, &DetSet::new()).unwrap());
+        assert_eq!(m.active_set(), "ToyMission.SetCol");
+        m.drain();
+
+        assert!(m.update_objective(&mut env.vm, "ObjA", 0).unwrap());
+        let fx = short(&m.drain());
+        assert_eq!(m.status(), Status::Active, "id 5 switch to SetAfter must not be overwritten by stale SetCol");
+        assert_eq!(m.active_set(), "ToyMission.SetAfter");
+        assert!(!fx.contains(&"R:ColDone".to_string()), "stale SetCol id 6 must not fire after id 5 switched sets: {fx:?}");
+    }
+
+    // 2. Sub-set id 5 callback advances SubA -> SubA2 inside SetCol (mutating active_sub_sets while keeping SetCol):
+    //    evaluate_set refreshes active_sub_sets, sees incomplete SubA2, and does NOT fire SetCol id 6 / ReadyToTurnIn.
+    {
+        let mut col = set("SetCol", vec![], None, true, false);
+        col.class = "MissionObjectiveSetCollectionDefinition";
+        col.sub_sets = vec!["SubA"];
+        let mission = Mission {
+            objectives: vec![obj("ObjA", 1), obj("ObjA2", 1)],
+            sets: vec![
+                col,
+                set("SubA", vec!["ObjA"], Some("SubA2"), true, false),
+                set("SubA2", vec!["ObjA2"], None, true, false),
+            ],
+            initial: "SetCol",
+            activate_initial: true,
+            behaviors: vec![
+                beh("AdvSubA2", "Behavior_AdvanceObjectiveSet", vec![Tag::Obj("ObjectiveSetToAdvanceTo", "SubA2")]),
+                remote("ColDone"),
+            ],
+            events: vec![
+                ("SubA", vec![(link::SET_COMPLETED, "AdvSubA2")]),
+                ("SetCol", vec![(link::COLLECTION_COMPLETED, "RColDone")]),
+            ],
+            weapon_objective: None,
+            stage_region: false,
+            dependency: None,
+            dependencies: vec![],
+            provider: true,
+            repeatable: false,
+            plot_critical: false,
+        };
+        let mut env = Env::new(&mission);
+        let m = env.mission();
+        assert!(m.accept(&mut env.vm, &DetSet::new()).unwrap());
+        m.drain();
+
+        assert!(m.update_objective(&mut env.vm, "ObjA", 0).unwrap());
+        let fx = short(&m.drain());
+        assert_eq!(m.status(), Status::Active, "SubA2 is still incomplete; SetCol must stay Active");
+        assert_eq!(m.active_set(), "ToyMission.SetCol");
+        assert_eq!(m.inner.state.borrow().active_sub_sets, vec!["ToyMission.SubA2"]);
+        assert!(!fx.contains(&"R:ColDone".to_string()), "id 6 must not fire while refreshed SubA2 is incomplete: {fx:?}");
+
+        // Completing SubA2 now completes SetCol cleanly (id 6 + ReadyToTurnIn).
+        assert!(m.update_objective(&mut env.vm, "ObjA2", 0).unwrap());
+        let fx2 = short(&m.drain());
+        assert!(fx2.contains(&"R:ColDone".to_string()), "SetCol id 6 fires once SubA2 completes: {fx2:?}");
+        assert_eq!(m.status(), Status::ReadyToTurnIn);
+    }
+
+    // 3. Collection id 6 callback advances primary active_set from SetCol -> SetAfter:
+    //    must NOT overwrite SetAfter with ReadyToTurnIn using stale SetCol.can_complete.
+    {
+        let mut col = set("SetCol", vec![], Some("SetAfter"), true, false);
+        col.class = "MissionObjectiveSetCollectionDefinition";
+        col.sub_sets = vec!["SubA"];
+        let mission = Mission {
+            objectives: vec![obj("ObjA", 1), obj("ObjAfter", 1)],
+            sets: vec![
+                col,
+                set("SubA", vec!["ObjA"], None, true, false),
+                set("SetAfter", vec!["ObjAfter"], None, true, false),
+            ],
+            initial: "SetCol",
+            activate_initial: true,
+            behaviors: vec![
+                beh("AdvAfter", "Behavior_AdvanceObjectiveSet", vec![Tag::Obj("ObjectiveSetToAdvanceTo", "SetAfter")]),
+                remote("AfterActive"),
+            ],
+            events: vec![
+                ("SetCol", vec![(link::COLLECTION_COMPLETED, "AdvAfter")]),
+                ("SetAfter", vec![(link::SET_ACTIVATED, "RAfterActive")]),
+            ],
+            weapon_objective: None,
+            stage_region: false,
+            dependency: None,
+            dependencies: vec![],
+            provider: true,
+            repeatable: false,
+            plot_critical: false,
+        };
+        let mut env = Env::new(&mission);
+        let m = env.mission();
+        assert!(m.accept(&mut env.vm, &DetSet::new()).unwrap());
+        m.drain();
+
+        assert!(m.update_objective(&mut env.vm, "ObjA", 0).unwrap());
+        let fx = short(&m.drain());
+        assert!(fx.contains(&"R:AfterActive".to_string()), "id 6 callback activated SetAfter: {fx:?}");
+        assert_eq!(m.status(), Status::Active, "id 6 switch to SetAfter must not be overwritten by stale SetCol");
+        assert_eq!(m.active_set(), "ToyMission.SetAfter");
+    }
+}
+
+/// Sol r3 High #2 (`crates/ow-mission/src/tracker.rs`, B4): when `ObjectiveDefs` is non-empty and
+/// `InitialObjectiveSet = None`, activation refuses write-free before mutating mission tracker state (preserving
+/// status, active sets, progress, kickoff record, effects, heap writes, and load transitions). Zero-objective
+/// missions with `InitialObjectiveSet = None` remain allowed.
+#[test]
+fn sol_r3_nonempty_objective_defs_with_none_initial_set_refuses_write_free() {
+    // 1. NotStarted mission with non-empty ObjectiveDefs and InitialObjectiveSet = None refuses write-free.
+    {
+        let mission = Mission {
+            objectives: vec![obj("ObjA", 1)],
+            sets: vec![set("SetA", vec!["ObjA"], None, true, false)],
+            initial: "",
+            activate_initial: true,
+            behaviors: vec![],
+            events: vec![],
+            weapon_objective: None,
+            stage_region: false,
+            dependency: None,
+            dependencies: vec![],
+            provider: false,
+            repeatable: false,
+            plot_critical: false,
+        };
+        let mut env = Env::new(&mission);
+        let m = env.mission();
+        let writes_before = env.vm.space.heap.committed_writes();
+        let loads_before = env.vm.defs.load_transitions();
+
+        assert!(!m.accept(&mut env.vm, &DetSet::new()).unwrap(), "non-empty ObjectiveDefs + None InitialObjectiveSet must refuse");
+        assert_eq!(m.status(), Status::NotStarted, "status untouched");
+        assert_eq!(m.active_set(), "", "active_set untouched");
+        assert!(!m.kickoff_pending(), "kickoff_pending untouched");
+        assert!(m.drain().is_empty(), "no effects emitted");
+        assert_eq!(env.vm.space.heap.committed_writes(), writes_before, "zero heap writes");
+        assert_eq!(env.vm.defs.load_transitions(), loads_before, "zero store loads");
+    }
+
+    // 2. Repeatable Complete mission whose InitialObjectiveSet is cleared to None refuses write-free BEFORE
+    //    resetting old progress/completed objectives or status.
+    {
+        let mut toy = toy_mission();
+        toy.repeatable = true;
+        let mut env = Env::new(&toy);
+        let m = env.mission();
+        assert!(m.load_state("status=3\nactive=\nobjective=Count3\nset=ToyMission.SetA\nprogress=Mask:3\n"));
+        let def = m.definition();
+        let m_cls = env.vm.space.heap.get(def).unwrap().class;
+        let p_init = env.vm.space.prop(m_cls, "InitialObjectiveSet").unwrap();
+        env.vm
+            .space
+            .write(def, PropAddr::scalar(p_init), Value::Object(None))
+            .unwrap();
+        let writes_before = env.vm.space.heap.committed_writes();
+        let loads_before = env.vm.defs.load_transitions();
+
+        assert!(!m.accept(&mut env.vm, &DetSet::new()).unwrap(), "repeatable restart without InitialObjectiveSet must refuse");
+        assert_eq!(m.status(), Status::Complete, "status stays Complete");
+        assert!(m.objective_complete("Count3"), "completed objective preserved");
+        assert_eq!(m.objective_progress("Mask"), 2, "existing translated bitmask progress (popcount 0b11 = 2) preserved");
+        assert_eq!(m.stored_progress("ToyMission.Mask"), 3, "existing stored bitmask preserved");
+        assert!(!m.kickoff_pending(), "kickoff_pending untouched");
+        assert!(m.drain().is_empty(), "no effects emitted");
+        assert_eq!(env.vm.space.heap.committed_writes(), writes_before, "zero heap writes");
+        assert_eq!(env.vm.defs.load_transitions(), loads_before, "zero store loads");
+    }
+
+    // 3. Zero-objective mission with InitialObjectiveSet = None is still accepted cleanly.
+    {
+        let mission = Mission {
+            objectives: vec![],
+            sets: vec![],
+            initial: "",
+            activate_initial: true,
+            behaviors: vec![],
+            events: vec![],
+            weapon_objective: None,
+            stage_region: false,
+            dependency: None,
+            dependencies: vec![],
+            provider: false,
+            repeatable: false,
+            plot_critical: false,
+        };
+        let mut env = Env::new(&mission);
+        let m = env.mission();
+        assert!(m.accept(&mut env.vm, &DetSet::new()).unwrap(), "0-objective mission with None InitialObjectiveSet still activates");
+        assert_eq!(m.status(), Status::Active);
+    }
+}
+
+/// Sol r4 High #1 (`crates/ow-mission/src/tracker.rs`): when a collection's id 6 (`COLLECTION_COMPLETED`) callback
+/// advances a completed sub-set to an incomplete successor while leaving the mission `Active` and the primary
+/// collection unchanged, `evaluate_set` must recheck live `active_sub_sets` completion instead of wrongly transitioning
+/// to `ReadyToTurnIn` or auto-advancing, and once the successor sub-set actually completes the transition must proceed
+/// without re-firing id 6.
+#[test]
+fn sol_r4_collection_id6_advancing_subset_defers_transition_until_successor_completes() {
+    // 1. Collection with bCanCompleteMission = true: id 6 advances SubA -> SubA2 (ObjA2 incomplete).
+    {
+        let mut col = set("SetCol", vec![], None, true, false);
+        col.class = "MissionObjectiveSetCollectionDefinition";
+        col.sub_sets = vec!["SubA"];
+        let mission = Mission {
+            objectives: vec![obj("ObjA", 1), obj("ObjA2", 1)],
+            sets: vec![
+                col,
+                set("SubA", vec!["ObjA"], Some("SubA2"), true, false),
+                set("SubA2", vec!["ObjA2"], None, true, false),
+            ],
+            initial: "SetCol",
+            activate_initial: true,
+            behaviors: vec![
+                beh("AdvSubA2", "Behavior_AdvanceObjectiveSet", vec![Tag::Obj("ObjectiveSetToAdvanceTo", "SubA2")]),
+                remote("ColId6"),
+            ],
+            events: vec![(
+                "SetCol",
+                vec![(link::COLLECTION_COMPLETED, "AdvSubA2"), (link::COLLECTION_COMPLETED, "RColId6")],
+            )],
+            weapon_objective: None,
+            stage_region: false,
+            dependency: None,
+            dependencies: vec![],
+            provider: true,
+            repeatable: false,
+            plot_critical: false,
+        };
+        let mut env = Env::new(&mission);
+        let m = env.mission();
+        assert!(m.accept(&mut env.vm, &DetSet::new()).unwrap());
+        assert_eq!(m.active_set(), "ToyMission.SetCol");
+        assert_eq!(m.active_sub_sets(), vec!["ToyMission.SubA"]);
+        m.drain();
+
+        // Completing ObjA fires id 6, which replaces SubA with incomplete SubA2 -> must stay Active on SetCol.
+        assert!(m.update_objective(&mut env.vm, "ObjA", 0).unwrap());
+        let fx1 = short(&m.drain());
+        assert_eq!(m.status(), Status::Active, "unfinished SubA2 must block ReadyToTurnIn: {fx1:?}");
+        assert_eq!(m.active_set(), "ToyMission.SetCol");
+        assert_eq!(m.active_sub_sets(), vec!["ToyMission.SubA2"]);
+        assert_eq!(
+            fx1.iter().filter(|e| e.as_str() == "R:ColId6").count(),
+            1,
+            "id 6 must fire once when SubA completes: {fx1:?}"
+        );
+
+        // Completing ObjA2 finishes the successor sub-set -> mission must transition to ReadyToTurnIn without
+        // re-firing id 6.
+        assert!(m.update_objective(&mut env.vm, "ObjA2", 0).unwrap());
+        let fx2 = short(&m.drain());
+        assert_eq!(m.status(), Status::ReadyToTurnIn, "completing successor SubA2 must transition to ReadyToTurnIn: {fx2:?}");
+        assert!(
+            !fx2.iter().any(|e| e.as_str() == "R:ColId6"),
+            "id 6 must stay deduplicated when successor completes: {fx2:?}"
+        );
+    }
+
+    // 2. Collection with bCanCompleteMission = false, bAutoEnableNextSet = true -> SetAfter:
+    //    id 6 advances SubA -> SubA2 (ObjA2 incomplete) -> must NOT auto-advance to SetAfter until ObjA2 finishes.
+    {
+        let mut col = set("SetCol", vec![], Some("SetAfter"), false, true);
+        col.class = "MissionObjectiveSetCollectionDefinition";
+        col.sub_sets = vec!["SubA"];
+        let mission = Mission {
+            objectives: vec![obj("ObjA", 1), obj("ObjA2", 1), obj("ObjAfter", 1)],
+            sets: vec![
+                col,
+                set("SubA", vec!["ObjA"], Some("SubA2"), true, false),
+                set("SubA2", vec!["ObjA2"], None, true, false),
+                set("SetAfter", vec!["ObjAfter"], None, true, false),
+            ],
+            initial: "SetCol",
+            activate_initial: true,
+            behaviors: vec![
+                beh("AdvSubA2", "Behavior_AdvanceObjectiveSet", vec![Tag::Obj("ObjectiveSetToAdvanceTo", "SubA2")]),
+                remote("ColId6"),
+            ],
+            events: vec![(
+                "SetCol",
+                vec![(link::COLLECTION_COMPLETED, "AdvSubA2"), (link::COLLECTION_COMPLETED, "RColId6")],
+            )],
+            weapon_objective: None,
+            stage_region: false,
+            dependency: None,
+            dependencies: vec![],
+            provider: true,
+            repeatable: false,
+            plot_critical: false,
+        };
+        let mut env = Env::new(&mission);
+        let m = env.mission();
+        assert!(m.accept(&mut env.vm, &DetSet::new()).unwrap());
+        m.drain();
+
+        assert!(m.update_objective(&mut env.vm, "ObjA", 0).unwrap());
+        let fx1 = short(&m.drain());
+        assert_eq!(m.status(), Status::Active);
+        assert_eq!(m.active_set(), "ToyMission.SetCol", "unfinished SubA2 must block auto-advance to SetAfter: {fx1:?}");
+        assert_eq!(m.active_sub_sets(), vec!["ToyMission.SubA2"]);
+        assert_eq!(fx1.iter().filter(|e| e.as_str() == "R:ColId6").count(), 1);
+
+        assert!(m.update_objective(&mut env.vm, "ObjA2", 0).unwrap());
+        let fx2 = short(&m.drain());
+        assert_eq!(m.status(), Status::Active);
+        assert_eq!(m.active_set(), "ToyMission.SetAfter", "completing SubA2 must auto-advance SetCol -> SetAfter: {fx2:?}");
+        assert!(m.active_sub_sets().is_empty());
+        assert!(
+            !fx2.iter().any(|e| e.as_str() == "R:ColId6"),
+            "id 6 must stay deduplicated on successor completion: {fx2:?}"
+        );
+    }
+}
+
+/// Sol r4 High #2 (`crates/ow-mission/src/tracker.rs`): a 2-set `NextSet` cycle driven by id 4 (`SET_ACTIVATED`)
+/// `Behavior_AdvanceObjectiveSet` callbacks (either collection sub-sets via `advance_sub_set` or primary sets via
+/// `activate_set`) is bounded by `MAX_SET_TRANSITION_DEPTH` before mutating the next slot instead of overflowing the
+/// Rust call stack, and unwinds cleanly leaving the tracker/provider usable.
+#[test]
+fn sol_r4_cyclic_set_advance_is_bounded_without_stack_overflow() {
+    // 1. 2-set collection sub-set cycle: SubA.NextSet = SubB, SubB.NextSet = SubA.
+    {
+        let mut col = set("SetCol", vec![], None, false, false);
+        col.class = "MissionObjectiveSetCollectionDefinition";
+        col.sub_sets = vec!["SubA"];
+        let mission = Mission {
+            objectives: vec![obj("ObjA", 1), obj("ObjB", 1)],
+            sets: vec![
+                col,
+                set("SubA", vec!["ObjA"], Some("SubB"), false, false),
+                set("SubB", vec!["ObjB"], Some("SubA"), false, false),
+            ],
+            initial: "SetCol",
+            activate_initial: true,
+            behaviors: vec![
+                beh("AdvSubB", "Behavior_AdvanceObjectiveSet", vec![Tag::Obj("ObjectiveSetToAdvanceTo", "SubB")]),
+                beh("AdvSubA", "Behavior_AdvanceObjectiveSet", vec![Tag::Obj("ObjectiveSetToAdvanceTo", "SubA")]),
+            ],
+            events: vec![
+                ("SubA", vec![(link::SET_ACTIVATED, "AdvSubB")]),
+                ("SubB", vec![(link::SET_ACTIVATED, "AdvSubA")]),
+            ],
+            weapon_objective: None,
+            stage_region: false,
+            dependency: None,
+            dependencies: vec![],
+            provider: true,
+            repeatable: false,
+            plot_critical: false,
+        };
+        let mut env = Env::new(&mission);
+        let m = env.mission();
+        let err = m
+            .accept(&mut env.vm, &DetSet::new())
+            .expect_err("2-set sub-set cycle must fail cleanly at transition depth limit");
+        let msg = err.to_string();
+        assert!(msg.contains("transition depth limit"), "unexpected error: {msg}");
+        assert!(!m.is_lost(), "provider must be restored cleanly after depth-limit unwind");
+        assert_eq!(m.inner.transition_depth.get(), 0, "depth counter must unwind to 0");
+        // Depth 1 = activate_set(SetCol); depths 2..=64 = 63 accepted advance_sub_set transitions (ending on SubB,
+        // whose callback's 65th transition is refused before mutating the slot).
+        let active_events = m
+            .drain()
+            .into_iter()
+            .filter(|e| e.kind == EffectKind::ObjectiveSetActive)
+            .count();
+        assert_eq!(active_events, MAX_SET_TRANSITION_DEPTH - 1);
+        assert_eq!(m.active_sub_sets(), vec!["ToyMission.SubB"]);
+        assert!(m.custom_event(&mut env.vm, "Probe").unwrap(), "tracker remains usable after unwind");
+    }
+
+    // 2. 2-set primary cycle: SetA.NextSet = SetB, SetB.NextSet = SetA.
+    {
+        let mission = Mission {
+            objectives: vec![obj("ObjA", 1), obj("ObjB", 1)],
+            sets: vec![
+                set("SetA", vec!["ObjA"], Some("SetB"), false, false),
+                set("SetB", vec!["ObjB"], Some("SetA"), false, false),
+            ],
+            initial: "SetA",
+            activate_initial: true,
+            behaviors: vec![
+                beh("AdvSetB", "Behavior_AdvanceObjectiveSet", vec![Tag::Obj("ObjectiveSetToAdvanceTo", "SetB")]),
+                beh("AdvSetA", "Behavior_AdvanceObjectiveSet", vec![Tag::Obj("ObjectiveSetToAdvanceTo", "SetA")]),
+            ],
+            events: vec![
+                ("SetA", vec![(link::SET_ACTIVATED, "AdvSetB")]),
+                ("SetB", vec![(link::SET_ACTIVATED, "AdvSetA")]),
+            ],
+            weapon_objective: None,
+            stage_region: false,
+            dependency: None,
+            dependencies: vec![],
+            provider: true,
+            repeatable: false,
+            plot_critical: false,
+        };
+        let mut env = Env::new(&mission);
+        let m = env.mission();
+        let err = m
+            .accept(&mut env.vm, &DetSet::new())
+            .expect_err("2-set primary cycle must fail cleanly at transition depth limit");
+        let msg = err.to_string();
+        assert!(msg.contains("transition depth limit"), "unexpected error: {msg}");
+        assert!(!m.is_lost(), "provider must be restored cleanly after depth-limit unwind");
+        assert_eq!(m.inner.transition_depth.get(), 0, "depth counter must unwind to 0");
+        let active_events = m
+            .drain()
+            .into_iter()
+            .filter(|e| e.kind == EffectKind::ObjectiveSetActive)
+            .count();
+        assert_eq!(active_events, MAX_SET_TRANSITION_DEPTH);
+        assert_eq!(m.active_set(), "ToyMission.SetB");
+        assert!(m.custom_event(&mut env.vm, "Probe").unwrap(), "tracker remains usable after unwind");
+    }
+}
+
+/// Sol r5 High #1 (`crates/ow-mission/src/tracker.rs`): when a collection starts with an already-complete sub-set,
+/// `activate_set` fires id 6 (`COLLECTION_COMPLETED`) outside the objective update queue. If id 6 handler #1 completes
+/// an objective on the collection (synchronously re-entering `evaluate_set`) and id 6 handler #2 advances the sub-set to
+/// an unfinished successor, the nested `evaluate_set` must defer the collection transition while id 6 is still
+/// in-flight so handler #2 can advance to the unfinished successor and keep the mission `Active`.
+#[test]
+fn sol_r5_nested_evaluate_set_during_collection_id6_defers_transition_until_dispatch_finishes() {
+    let mut col = set("SetCol", vec!["ObjCol"], None, true, false);
+    col.class = "MissionObjectiveSetCollectionDefinition";
+    col.sub_sets = vec!["SubA"];
+    let mission = Mission {
+        objectives: vec![obj("ObjCol", 1), obj("ObjA2", 1)],
+        sets: vec![
+            col,
+            // SubA starts complete (no objectives) with bCanCompleteMission = true and unfinished successor SubA2.
+            set("SubA", vec![], Some("SubA2"), true, false),
+            set("SubA2", vec!["ObjA2"], None, true, false),
+        ],
+        initial: "SetCol",
+        activate_initial: true,
+        behaviors: vec![
+            beh("UObjCol", "Behavior_UpdateMissionObjective", vec![Tag::Obj("MissionObjective", "ObjCol")]),
+            beh("AdvSubA2", "Behavior_AdvanceObjectiveSet", vec![Tag::Obj("ObjectiveSetToAdvanceTo", "SubA2")]),
+            remote("ColId6"),
+        ],
+        events: vec![(
+            "SetCol",
+            vec![
+                (link::COLLECTION_COMPLETED, "UObjCol"),
+                (link::COLLECTION_COMPLETED, "AdvSubA2"),
+                (link::COLLECTION_COMPLETED, "RColId6"),
+            ],
+        )],
+        weapon_objective: None,
+        stage_region: false,
+        dependency: None,
+        dependencies: vec![],
+        provider: true,
+        repeatable: false,
+        plot_critical: false,
+    };
+    let mut env = Env::new(&mission);
+    let m = env.mission();
+    assert!(m.accept(&mut env.vm, &DetSet::new()).unwrap());
+    let fx1 = short(&m.drain());
+
+    assert!(
+        m.objective_complete("ObjCol"),
+        "id 6 handler #1 must have completed ObjCol (re-entering evaluate_set): {fx1:?}"
+    );
+    assert_eq!(
+        m.status(),
+        Status::Active,
+        "nested evaluate_set during id 6 must not transition early to ReadyToTurnIn: {fx1:?}"
+    );
+    assert_eq!(m.active_set(), "ToyMission.SetCol");
+    assert_eq!(
+        m.active_sub_sets(),
+        vec!["ToyMission.SubA2"],
+        "id 6 handler #2 must advance SubA -> unfinished SubA2 while mission is still Active: {fx1:?}"
+    );
+    assert!(
+        m.inner.state.borrow().in_flight_collection_completed.is_empty(),
+        "in-flight collection guard must unwind cleanly after id 6 dispatch"
+    );
+    assert_eq!(
+        fx1.iter().filter(|e| e.as_str() == "R:ColId6").count(),
+        1,
+        "id 6 must fire once: {fx1:?}"
+    );
+
+    // Completing ObjA2 on the unfinished successor now transitions the collection cleanly without re-firing id 6.
+    assert!(m.update_objective(&mut env.vm, "ObjA2", 0).unwrap());
+    let fx2 = short(&m.drain());
+    assert_eq!(
+        m.status(),
+        Status::ReadyToTurnIn,
+        "completing successor SubA2 must transition the collection to ReadyToTurnIn: {fx2:?}"
+    );
+    assert!(
+        !fx2.iter().any(|e| e.as_str() == "R:ColId6"),
+        "id 6 must stay deduplicated after successor completes: {fx2:?}"
+    );
 }

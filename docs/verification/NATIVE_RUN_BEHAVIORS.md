@@ -114,9 +114,17 @@ behavior's own `ApplyBehavior`, through the context lookup of section 2.
 
 ## Open questions
 
-1. What a behavior's wait request does when run outside a thread: ignored as read, or kept somewhere (UNVERIFIED).
-2. The names of the instance-data entry kinds `GetFirstInstanceDataObject` accepts.
-3. The exact role of the kernel step that follows `OnStart` / `OnServerStart`'s event activation.
+1. What a behavior's wait request does when run outside a thread: ignored as read, or kept somewhere (UNVERIFIED;
+   read since 2026-12-04:
+   [NATIVE_BEHAVIOR_KERNEL_PASS2_AND_INSTANCEDATA.md](NATIVE_BEHAVIOR_KERNEL_PASS2_AND_INSTANCEDATA.md), section 3.1
+   — discarded after the loop).
+2. The names of the instance-data entry kinds `GetFirstInstanceDataObject` accepts (read since 2026-12-04:
+   [NATIVE_BEHAVIOR_KERNEL_PASS2_AND_INSTANCEDATA.md](NATIVE_BEHAVIOR_KERNEL_PASS2_AND_INSTANCEDATA.md), section 3.2).
+3. The exact role of the kernel step that follows `OnStart` / `OnServerStart`'s event activation (read and corrected
+   since 2026-12-04:
+   [NATIVE_BEHAVIOR_KERNEL_PASS2_AND_INSTANCEDATA.md](NATIVE_BEHAVIOR_KERNEL_PASS2_AND_INSTANCEDATA.md), section 3.4
+   — notifies `Actor.GeneratedEvents`, not due threads; section 3.5 also corrects `CanPlayBehaviorData` `PlayLocal` to
+   `IsLocalPlayerController`).
 
 ## Live checks that would confirm these rules (bl-sdk, the RTSE way)
 
