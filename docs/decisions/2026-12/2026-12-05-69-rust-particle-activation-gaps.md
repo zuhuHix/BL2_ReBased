@@ -7,9 +7,10 @@ implemented here remains **UNVERIFIED** in the running game (no live `bl-sdk` se
 
 ### Decision
 
-Close all 14 remaining `Missing::NotRead` stops in `crates/ow-inventory/src/attach_mesh/particle_activation.rs` in
-`ParityMode::Off`, leaving **`0` `NotRead` stops** in that module, **`ParityMode::Reference` unchanged**, and zero
-new native shadows:
+Close all 14 remaining rule-gap `Missing::NotRead` stops in
+`crates/ow-inventory/src/attach_mesh/particle_activation.rs` in `ParityMode::Off` (keeping only write-free
+`Missing::NotRead` guards via `DefStore::is_skipped_or_inherited` when a decoded tag or inherited archetype/CDO tag
+was skipped on decode), leaving **`ParityMode::Reference` unchanged**, and zero new native shadows:
 
 1. **`StopAudio` and `LoopingAkPlayingInfo` (§2):**
    - Check `Template` residency and audio-event declarations only when `!destroyed` (destroyed components skip reading
@@ -47,6 +48,9 @@ new native shadows:
      `InitParticles` writes while preserving steps 0, 1, 3, 5, 6, 7 outer `AccumTickTime`, 8, 9, 10, 11 `force_lowest`
      flags, 12 component `WarmupTime`, 13, and 15).
    - Enforce `array_dim == 1` on scalar component/template/engine/struct-field declarations in `particle_activation.rs`.
+   - Guard all semantic reads in `Setup::get`, `Setup::resolve_physx_template` (`Engine.PhysXLevel`), and
+     `run_activate_system` (`Template`) with `DefStore::is_skipped_or_inherited`, refusing write-free with
+     `NotYet { NotRead }` when a direct, nested-struct, or inherited archetype/CDO tag was skipped on decode.
 
 ### Verification
 

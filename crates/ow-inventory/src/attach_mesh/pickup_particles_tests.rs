@@ -1309,3 +1309,122 @@ fn activate_system_with_none_template_runs_component_level_steps() {
     assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::LayerAbsent(PARTICLE_LAYER)), "{err:?}");
     assert_eq!(x.vm.space.heap.committed_writes(), w_before, "write-free preflight on WARM_UP");
 }
+
+/// Skipped-on-decode properties (direct, inherited from archetype, nested struct, and `Engine.PhysXLevel`) refuse
+/// write-free with `NotYet { NotRead }` instead of silently falling back to tainted defaults.
+#[test]
+fn skipped_properties_refuse_write_free_with_not_read() {
+    let mut s = ScriptToy::with_imports(&IMPORTS);
+    let eng_pkg = s.p.add_import("Core", "Package", 0, "Engine");
+    let obj_cls = s.p.add_import("Core", "Class", eng_pkg, "Object");
+    let psc_cls = s.p.add_import("Core", "Class", eng_pkg, "ParticleSystemComponent");
+    let eng_cls = s.class("ToySkipEngine", obj_cls);
+    s.prop("Int", eng_cls, "PhysXLevel", 0, 0);
+
+    // 1. Direct skip on Engine.PhysXLevel (wrong type FloatProperty for IntProperty).
+    let mut eng_body = ints(&[0]);
+    eng_body.extend(s.p.tag("PhysXLevel", "FloatProperty", &1.0f32.to_le_bytes()));
+    eng_body.extend_from_slice(&s.none);
+    s.p.add_export(eng_cls, "SkippedEngine", eng_body);
+
+    // 2. Direct skip on ParticleSystemComponent.Template (wrong type IntProperty for ObjectProperty).
+    // ActorComponent subclasses use an 8-byte prefix in DefStore.
+    let mut tpl_skip = ints(&[0, 0]);
+    tpl_skip.extend(s.p.tag("Template", "IntProperty", &1i32.to_le_bytes()));
+    tpl_skip.extend_from_slice(&s.none);
+    s.p.add_export(psc_cls, "PscSkippedTemplate", tpl_skip);
+
+    // 3. Inherited archetype skip on bAutoActivate (wrong type IntProperty for BoolProperty).
+    let mut arch_body = ints(&[0, 0]);
+    arch_body.extend(s.p.tag("bAutoActivate", "IntProperty", &1i32.to_le_bytes()));
+    arch_body.extend_from_slice(&s.none);
+    let arch = s.p.add_export(psc_cls, "PscArchSkippedAuto", arch_body);
+    let mut child_body = ints(&[0, 0]);
+    child_body.extend_from_slice(&s.none);
+    let mut child_exp = Export::new(psc_cls, "PscChildInherit", child_body);
+    child_exp.archetype = arch;
+    s.p.add_export_with(child_exp);
+
+    // 4. Nested struct skip inside LoopingAkPlayingInfo (AkPlayingId wrong type FloatProperty for IntProperty).
+    let mut inner = Vec::new();
+    inner.extend(s.p.tag("AkPlayingId", "FloatProperty", &2.0f32.to_le_bytes()));
+    inner.extend_from_slice(&s.none);
+    let mut nested_body = ints(&[0, 0]);
+    nested_body.extend(s.p.bool_tag("AudioEnabled", true));
+    nested_body.extend(s.p.struct_tag("LoopingAkPlayingInfo", "AkPlayingInfo", &inner));
+    nested_body.extend_from_slice(&s.none);
+    s.p.add_export(psc_cls, "PscNestedSkippedAudio", nested_body);
+
+    let skip_pkg = s.build();
+    let dir = std::env::temp_dir().join(format!(
+        "ow-inventory-pickup-particles-skip-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (e, g, w) = (engine(), gearbox(), willow_game());
+    let files = [
+        ("Engine.upk", e.as_slice()),
+        ("GearboxFramework.upk", g.as_slice()),
+        ("WillowGame.upk", w.as_slice()),
+        ("SkipToy.upk", skip_pkg.as_slice()),
+    ];
+    let defs = DefStore::from_synthetic(&dir, &files, IdentityPolicy::FirstInScanOrder, ParityMode::Off).unwrap();
+    let mut vm = Vm::new(ObjectSpace::new(), defs, Rc::new(AttributeSystem::new_empty()), ParityMode::Off)
+        .with_stub_policy(StubPolicy::refuse_all());
+    for c in ["Engine.ParticleSystemComponent", "Engine.ParticleSystem", "SkipToy.ToySkipEngine"] {
+        vm.find_class(c).unwrap();
+    }
+    add_empty_scene(&mut vm).unwrap();
+    add_particle_engine_flags(&mut vm, ParticleEngineFlags::SLICE).unwrap();
+    vm.add_service(WorldTimeQuery(|_| Ok(None))).unwrap();
+
+    let eng = vm.defs.find(&mut vm.space, &ObjectPath::parse("SkipToy.SkippedEngine").unwrap()).unwrap().unwrap();
+    vm.add_service(ow_world::world::online::EngineObject(eng)).unwrap();
+
+    // Case 1: skipped Engine.PhysXLevel refuses write-free with NotRead during PhysX swap.
+    let c_clean = make(&mut vm, "Engine.ParticleSystemComponent");
+    let t1 = make(&mut vm, "Engine.ParticleSystem");
+    let t2 = make(&mut vm, "Engine.ParticleSystem");
+    set(&mut vm, t1, "PhysxParticleSystemRef", Value::Object(Some(t2)));
+    set(&mut vm, t1, "bLoadIfPhysXLevel1", Value::Bool(true));
+    let w0 = vm.space.heap.committed_writes();
+    let err = run_set_template(&mut vm, c_clean, Some(t1)).unwrap_err();
+    assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead), "PhysXLevel skip: {err:?}");
+    assert_eq!(vm.space.heap.committed_writes(), w0, "PhysXLevel skip must be write-free");
+
+    // Case 2: skipped component Template refuses write-free with NotRead in run_activate_system.
+    let c_tpl = vm
+        .defs
+        .find(&mut vm.space, &ObjectPath::parse("SkipToy.PscSkippedTemplate").unwrap())
+        .unwrap()
+        .unwrap();
+    let w0 = vm.space.heap.committed_writes();
+    let err = run_activate_system(&mut vm, c_tpl, false).unwrap_err();
+    assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead), "Template skip: {err:?}");
+    assert_eq!(vm.space.heap.committed_writes(), w0, "Template skip must be write-free");
+
+    // Case 3: inherited archetype skip on bAutoActivate refuses write-free with NotRead in run_set_template.
+    let c_inh = vm
+        .defs
+        .find(&mut vm.space, &ObjectPath::parse("SkipToy.PscChildInherit").unwrap())
+        .unwrap()
+        .unwrap();
+    let w0 = vm.space.heap.committed_writes();
+    let err = run_set_template(&mut vm, c_inh, Some(t2)).unwrap_err();
+    assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead), "inherited skip: {err:?}");
+    assert_eq!(vm.space.heap.committed_writes(), w0, "inherited skip must be write-free");
+
+    // Case 4: nested struct skip inside LoopingAkPlayingInfo refuses write-free with NotRead in StopAudio.
+    let c_nested = vm
+        .defs
+        .find(&mut vm.space, &ObjectPath::parse("SkipToy.PscNestedSkippedAudio").unwrap())
+        .unwrap()
+        .unwrap();
+    let w0 = vm.space.heap.committed_writes();
+    let err = run_set_template(&mut vm, c_nested, None).unwrap_err();
+    assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead), "nested skip: {err:?}");
+    assert_eq!(vm.space.heap.committed_writes(), w0, "nested skip must be write-free");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

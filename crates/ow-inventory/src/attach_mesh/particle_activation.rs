@@ -8,7 +8,8 @@
 //! `docs/verification/NATIVE_GETPHYSXLEVEL_AND_AFTER.md`; this lane did not read the executable.
 //! **Every behavioral rule here is UNVERIFIED in the running game.** `ParityMode::Reference` remains unbound.
 //!
-//! Zero `NotRead` stops remain in this module:
+//! All 14 rule-gap `NotRead` stops in this module are closed; skipped-on-decode tainted tags (`DefStore::is_skipped_or_inherited`)
+//! still refuse write-free with `NotYet { NotRead }` rather than falling back to defaults:
 //! - **Planned, never applied inside [`Setup`]:** [`Setup`] runs a write-free, load-free, draw-free preflight over an
 //!   overlay; each planned write is validated against scalar (`array_dim == 1`) declarations and heap write rules.
 //!   Callers apply planned writes atomically after preflight passes, marking any late `NotYet` after the first write
@@ -222,6 +223,26 @@ pub(super) const OWNER_FIELDS: [(&str, K); 4] = [
 
 pub(super) const VECTOR_KIND: K = VECTOR;
 
+/// Refuses write-free with `NotYet { NotRead }` when `o.name` (or its inherited archetype/CDO tag) was skipped on
+/// decode, so tainted default values never drive branching or copied timing/LOD/audio state.
+fn require_not_skipped(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<(), VmError> {
+    let class = vm.space.heap.get(o)?.class;
+    let Some(p) = vm.space.prop(class, name) else {
+        return Ok(());
+    };
+    if vm.defs.is_skipped_or_inherited(&vm.space, o, p) {
+        return Err(NotYet::not_read(
+            format!(
+                "{what}: {}.{name} was skipped on decode (tainted default)",
+                ow_attr::eval::class_path(&vm.space, o),
+            ),
+            RECORD_GAPS,
+        )
+        .into());
+    }
+    Ok(())
+}
+
 /// Scalar (`array_dim == 1`) declared [`PropKind`] for `name` on `o`, else `VmError::Script`.
 fn scalar_declared(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<PropKind, VmError> {
     let class = vm.space.heap.get(o)?.class;
@@ -320,7 +341,10 @@ impl<'a> Setup<'a> {
     pub fn get(&self, o: ObjRef, name: &'static str) -> Result<Value, VmError> {
         match self.overlay.get(&(o, name)) {
             Some(v) => Ok(v.clone()),
-            None => required(self.vm, o, name, WHAT),
+            None => {
+                require_not_skipped(self.vm, o, name, WHAT)?;
+                required(self.vm, o, name, WHAT)
+            }
         }
     }
 
@@ -559,6 +583,16 @@ impl<'a> Setup<'a> {
             .space
             .prop(class, "PhysXLevel")
             .ok_or_else(|| bad(WHAT, "Engine declares no PhysXLevel"))?;
+        if self.vm.defs.is_skipped_or_inherited(&self.vm.space, engine, p) {
+            return Err(NotYet::not_read(
+                format!(
+                    "{WHAT}: {}.PhysXLevel was skipped on decode (tainted default)",
+                    ow_attr::eval::class_path(&self.vm.space, engine),
+                ),
+                RECORD_GAPS,
+            )
+            .into());
+        }
         let level = match *self.vm.space.read(engine, PropAddr::scalar(p))? {
             Value::Int(i) => i,
             ref other => {
@@ -948,6 +982,7 @@ pub fn run_activate_system(vm: &mut Vm, component: ObjRef, flag_as_just_attached
             setup.last_render_time()?;
             setup.writes
         } else {
+            require_not_skipped(vm, component, "Template", ACTIVATE_WHAT)?;
             let template = object_of(&required(vm, component, "Template", ACTIVATE_WHAT)?, ACTIVATE_WHAT)?;
             if let Some(t) = template {
                 require_resident_particle(vm, t, T_NOT_LOADED)?;
