@@ -1073,9 +1073,10 @@ pub fn plan(vm: &Vm, i: &Inputs) -> Result<Option<Plan>, VmError> {
                         Some(owner)
                     };
                     let copy = crate::world::anim_tree_copy::attach_plan(vm, template, tree_owner)?;
-                    // NATIVE_ANIM_NODE_LOOKUP.md sections 1 and 2, over the planned copy (lane
-                    // FIX-BODY-COMPOSITION-LOOKUP-STALE), with nothing loaded.
-                    let settled = crate::world::anim_node_lookup::check(vm, template, body_class, copy.as_ref())?;
+                    // NATIVE_ANIM_NODE_LOOKUP.md sections 1 and 2 + NATIVE_WORLD_LEVEL_CONTROL_AND_SPAWN_GAPS.md
+                    // section 4, over the planned copy (with CurrentStance.AimOffsetName fallback), loading nothing.
+                    let settled =
+                        crate::world::anim_node_lookup::check_for_pawn(vm, Some(owner), template, body_class, copy.as_ref())?;
                     let rest = Rest { owner, owner_class, class, authority, mesh_for_collision };
                     post.mesh = Some(mesh_rest(vm, &rest, idx, settled, template)?);
                     assigned_mesh = true;
@@ -1122,11 +1123,26 @@ pub fn build(vm: &mut Vm, i: Inputs) -> Result<(), VmError> {
 /// [`build`], with the caller's own write-free check run after the preflight succeeds and before the first write
 /// (the pawn wrapper's root-motion check, review r1 of #542, item 7).
 pub fn build_then(vm: &mut Vm, i: Inputs, check: impl FnOnce(&Vm) -> Result<(), VmError>) -> Result<(), VmError> {
+    build_with_mesh_check(vm, i, |vm, _| check(vm))
+}
+
+/// [`build_then`], also reporting the `ClassId` of any new `Pawn.Mesh` component that the plan will instantiate and
+/// assign during `writes` (so `pawn_meshes` can preflight `RootMotionMode` / `RootMotionRotationMode` on the newly
+/// built mesh class when `Pawn.Mesh` starts as `None`, or on the existing `Pawn.Mesh` otherwise).
+pub(crate) fn build_with_mesh_check(
+    vm: &mut Vm,
+    i: Inputs,
+    check: impl FnOnce(&Vm, Option<ClassId>) -> Result<(), VmError>,
+) -> Result<(), VmError> {
     let before = Counters::read(vm);
     let Some(plan) = plan(vm, &i)? else {
         return Ok(());
     };
-    check(vm)?;
+    let planned_mesh_class = plan.made.iter().rev().find_map(|m| match m {
+        Made::Component { class, post, .. } if post.mesh.is_some() => Some(*class),
+        _ => None,
+    });
+    check(vm, planned_mesh_class)?;
     let owner = i.owner.expect("a plan has an owner");
     writes(vm, owner, i.set, i.replicated, &plan).map_err(|e| after_writes(vm, before, e))
 }

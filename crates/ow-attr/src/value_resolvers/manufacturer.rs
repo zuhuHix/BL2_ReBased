@@ -20,7 +20,10 @@ use ow_object::value::Value;
 use super::RECORD;
 use crate::api::{AttrError, EvalCx, ValueResolver};
 use crate::context_resolvers::is_a;
-use crate::eval::{class_path, elements, evaluate_value, field, name, object, parity, property, required};
+use crate::eval::{
+    class_path, elements, evaluate_value, field, name, object, parity, preflight_value_on, property,
+    read_only_load_free, required, resident_field_strict,
+};
 use crate::registry::AttributeSystem;
 
 pub(crate) struct Manufacturer;
@@ -189,7 +192,94 @@ pub(super) fn select(
     evaluate_value(sys, &data, Some(context), None, cx)
 }
 
+/// Read-only mirror of [`evaluate_fallback_off`]: in `ParityMode::Off`, checks and probes `ValueIfNotMatched`
+/// up front (returning `Ok(true)`); in `ParityMode::Reference`, defers fallback probing until no entry matches
+/// (`Ok(false)`).
+pub(super) fn preflight_fallback_off(
+    sys: &AttributeSystem,
+    resolver: ObjRef,
+    context: ObjRef,
+    cx: &mut EvalCx<'_>,
+) -> Result<bool, AttrError> {
+    if parity(cx) != ParityMode::Off {
+        return Ok(false);
+    }
+    let fallback = resident_field_strict(cx, resolver, "ValueIfNotMatched")?;
+    preflight_value_on(sys, &fallback, context, cx)?;
+    Ok(true)
+}
+
+/// Read-only mirror of [`select`]: matches entries against the live context and probes ONLY the branch that will
+/// actually run (`ValueIfMatched` of the first matching entry, or `ValueIfNotMatched` if not already probed and no
+/// entry matches). Never probes unmatched entries' `ValueIfMatched`.
+pub(super) fn preflight_select_on(
+    sys: &AttributeSystem,
+    resolver: ObjRef,
+    context: ObjRef,
+    entries: &Value,
+    pre_probed_fallback: bool,
+    matches: impl Fn(&ObjectSpace, &Value) -> Result<bool, AttrError>,
+    cx: &mut EvalCx<'_>,
+) -> Result<(), AttrError> {
+    for entry in elements("selector entries", entries)? {
+        let chosen = {
+            let space = cx.world.parts().space;
+            if matches(space, entry)? {
+                Some(field(space, entry, "ValueIfMatched")?.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(data) = chosen {
+            return preflight_value_on(sys, &data, context, cx);
+        }
+    }
+    if pre_probed_fallback {
+        return Ok(());
+    }
+    let fallback = resident_field_strict(cx, resolver, "ValueIfNotMatched")?;
+    preflight_value_on(sys, &fallback, context, cx)
+}
+
 impl ValueResolver for Manufacturer {
+    fn preflight_read_on(
+        &self,
+        sys: &AttributeSystem,
+        resolver: ObjRef,
+        context: ObjRef,
+        cx: &mut EvalCx<'_>,
+    ) -> Result<(), AttrError> {
+        let entries = resident_field_strict(cx, resolver, "Manufacturers")?;
+        let pre_probed_fallback = preflight_fallback_off(sys, resolver, context, cx)?;
+        let maker = read_only_load_free("preflight_init_resident_on", || {
+            definition_data_object(
+                cx,
+                "ManufacturerAttributeValueResolver",
+                &[
+                    "WillowGame.WillowInventory",
+                    "WillowGame.WillowWeapon",
+                    "WillowGame.WillowItem",
+                ],
+                context,
+                "ManufacturerDefinition",
+            )
+        })?;
+        let maker_name = match maker {
+            Some(m) => Some(cx.world.parts().space.heap.get(m)?.name),
+            None => {
+                if pre_probed_fallback {
+                    return Ok(());
+                }
+                None
+            }
+        };
+        let matches = |space: &ObjectSpace, entry: &Value| -> Result<bool, AttrError> {
+            let field = field(space, entry, "AssociatedManufacturerName")?;
+            Ok(Some(name("AssociatedManufacturerName", field)?) == maker_name)
+        };
+        preflight_select_on(sys, resolver, context, &entries, pre_probed_fallback, matches, cx)
+    }
+
     fn value(
         &self,
         sys: &AttributeSystem,

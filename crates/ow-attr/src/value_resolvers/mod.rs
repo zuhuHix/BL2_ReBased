@@ -55,6 +55,8 @@ mod noun_tests;
 #[cfg(test)]
 mod playthrough_count_tests;
 #[cfg(test)]
+mod resolver_gaps_tests;
+#[cfg(test)]
 mod targetable_tests;
 #[cfg(test)]
 mod tests;
@@ -65,7 +67,7 @@ pub(crate) mod testworld;
 pub(crate) const RECORD: &str = "NATIVE_ATTRIBUTES.md section 6";
 
 /// Every value resolver class this module implements, by its class path in the packages.
-pub(crate) const CLASSES: [&str; 20] = [
+pub(crate) const CLASSES: [&str; 21] = [
     "Engine.ObjectPropertyAttributeValueResolver",
     "GearboxFramework.ConstantAttributeValueResolver",
     "GearboxFramework.SimpleMathValueResolver",
@@ -86,6 +88,7 @@ pub(crate) const CLASSES: [&str; 20] = [
     "GearboxFramework.ConstraintAttributeValueResolver",
     blackmarket_upgrade::CLASS,
     damage_type::CLASS,
+    object_property::READ_ONLY_CLASS,
 ];
 
 /// Registers every value resolver class this module implements ([`CLASSES`], in that order).
@@ -109,5 +112,6 @@ pub(crate) fn register(sys: AttributeSystem) -> Result<AttributeSystem, AttrErro
         .with_value_resolver(CLASSES[16], ammo_drop_weight::AmmoDropWeight)?
         .with_value_resolver(CLASSES[17], constraint::Constraint)?
         .with_value_resolver(CLASSES[18], blackmarket_upgrade::BlackMarketUpgrade)?
-        .with_value_resolver(CLASSES[19], damage_type::DamageType)
+        .with_value_resolver(CLASSES[19], damage_type::DamageType)?
+        .with_value_resolver(CLASSES[20], object_property::ReadOnlyObjectProperty)
 }

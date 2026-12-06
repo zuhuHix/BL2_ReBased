@@ -265,6 +265,49 @@ fn scalar_struct(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<Value, Vm
     Ok(vm.space.read(o, PropAddr::scalar(p))?.clone())
 }
 
+fn is_shield_pool(vm: &Vm, pool: ObjRef) -> Result<bool, VmError> {
+    let mut cursor = Some(vm.space.heap.get(pool)?.class);
+    while let Some(c) = cursor {
+        let Some(layout) = vm.space.classes.get_layout(c) else {
+            break;
+        };
+        if layout.path().name().eq_ignore_ascii_case("ShieldResourcePool") {
+            return Ok(true);
+        }
+        cursor = layout.super_class();
+    }
+    Ok(false)
+}
+
+/// Whether `commit_shield` will actually dispatch a synchronous post-stamp callback (`ShieldPrimedStateChanged` or a
+/// custom `ShieldPostStampHookOff` hook). For the stock hook (whether installed via `ShieldPostStampHookOff` or called
+/// directly by `commit_shield`), returns `true` only when `crate::hit::pools::shield_plan` predicts a `bPrimed`
+/// transition so sub-threshold hits with no primed transition are not treated as callback-dispatching. Custom
+/// (non-stock) `ShieldPostStampHookOff` hooks are conservatively treated as able to dispatch whenever the pool write
+/// is authoritative on a `ShieldResourcePool`.
+fn pool_will_dispatch_callback(vm: &Vm, pool: Option<ObjRef>, stored_current: Option<f32>) -> Result<bool, VmError> {
+    let (Some(p), Some(stored)) = (pool, stored_current) else {
+        return Ok(false);
+    };
+    if !is_shield_pool(vm, p)? {
+        return Ok(false);
+    }
+    if let Some(hook) = vm.service::<ow_world::pools::ShieldPostStampHookOff>() {
+        let hook_fn = hook
+            .try_borrow()
+            .map_err(|_| VmError::ServiceBorrowed("ShieldPostStampHookOff"))?
+            .0;
+        let stock_fn: fn(&mut Vm, ObjRef) -> Result<(), VmError> = crate::hit::pools::shield_post_stamp_hook;
+        if !std::ptr::fn_addr_eq(hook_fn, stock_fn) {
+            return Ok(true);
+        }
+    }
+    if !is_a(vm, p, "WillowGame.ShieldResourcePool")? {
+        return Ok(false);
+    }
+    Ok(crate::hit::pools::shield_plan(vm, p, Some(stored))?.is_some())
+}
+
 /// Validates [`commit_shield`]'s pool preconditions without writing or loading, and computes the exact `CurrentValue`
 /// that `ow_world::pools::set_current(vm, pool, new_value)` will store (`None` when `!bIsAuthoritative`, else the
 /// clamped / integer-truncated stored value matching `ow_world::pools::stored_value`; review r1 of #834, finding 4).
@@ -309,6 +352,17 @@ fn preflight_commit(vm: &Vm, pool: ObjRef, new_value: f32) -> Result<Option<f32>
         crate::hit::pools::shield_hook_preflight(vm, pool, Some(stored_current))?;
     }
     Ok(Some(stored_current))
+}
+
+/// Recomputes against live VM state whether [`commit_shield`] will dispatch a synchronous post-stamp callback
+/// (`ShieldPrimedStateChanged` or a custom `ShieldPostStampHookOff` hook). Called during Stage 15 write-free
+/// preflight (after Stage 11 attribute resolvers have finished) so the prediction cannot go stale.
+pub(crate) fn will_dispatch_callback(vm: &Vm, plan: &ShieldPlan) -> Result<bool, VmError> {
+    let stored_current = match plan.pool {
+        Some(pool) if plan.write_pool => preflight_commit(vm, pool, plan.new_value)?,
+        _ => None,
+    };
+    pool_will_dispatch_callback(vm, plan.pool, stored_current)
 }
 
 /// Dry-runs [`commit_shield`]'s preconditions before any stage commits (review r2 of #822, item 2; #827; #829; #831;
@@ -451,9 +505,12 @@ pub fn plan_shield(
     let new_value = finite(WHAT, "the new shield value", shield - absorbed)?;
     let carry = finite(WHAT, "the carried damage", if factor > 0.0 { (effective - absorbed) / factor } else { 0.0 })?;
     let write_pool = pool.is_some() && absorbed != 0.0;
+    let stored_current = match pool {
+        Some(p) if write_pool => preflight_commit(vm, p, new_value)?,
+        _ => None,
+    };
     let s_after = match pool {
-        Some(p) if write_pool => preflight_commit(vm, p, new_value)?.unwrap_or(shield),
-        Some(_) => shield,
+        Some(_) => stored_current.unwrap_or(shield),
         None => new_value,
     };
     // Pools derive feedback from actual stored delta `S_before - S_after` (review r1 of #834, finding 4); the

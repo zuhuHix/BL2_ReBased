@@ -217,7 +217,12 @@ in the probe (`len 0`). So nothing happens.
 - an array the store marked skipped (not decoded): `NotYet { LayerAbsent }`, the reader's skipped-array refusal;
 - empty: nothing;
 - any entry: `NotYet { NotRead }`, "flag initialization: the value resolver's set-up and the runtime random draw are not
-  read". The draw needs a hub ruling on which stream stands in for the C runtime's.
+  read". The draw needs a hub ruling on which stream stands in for the C runtime's. *(Read since, 2026-12-05, decision
+  `2026-12-05-115`: [NATIVE_LOOT_MAYA9_EQUIP_LOCALIZE_AND_BMU_GAPS.md](NATIVE_LOOT_MAYA9_EQUIP_LOCALIZE_AND_BMU_GAPS.md)
+  section 3.1 confirms exact `FlagDefinitionInitialization` fields (`FlagToSet`, `ChanceTrue`, unused `ProbabilityTrue`,
+  `Duration`), audits all 7 `FlagValueResolver` classes (5 empty setup no-ops; only `RuleEngineFlagValueResolver`
+  registers `FlagToSet` on `RuleEngine`), confirms `Duration` is always evaluated even on failed rolls, and records exact
+  flag-record `SetValue`/`SetValueForDuration` rules; only the CRT `rand()` host stream policy remains a hub ruling.)*
 
 ### 3.4 `BalanceModifierDefinition.ApplyPlayThroughBasedPlayerAttributeEffects(object)` (static)
 
@@ -226,7 +231,11 @@ in the probe (`len 0`). So nothing happens.
    NATIVE_ATTRIBUTES.md's "the exact value tested was not confirmed";
 3. **at 1 or below** (normal and the second playthrough), or with a None argument: nothing;
 4. **above 1:** a table entry is chosen for the player's level, and its attribute effects are applied to the argument.
-   The level number and the effect applier were only partly read.
+   The level number and the effect applier were only partly read. *(Read since, 2026-12-05, decision `2026-12-05-115`:
+   [NATIVE_LOOT_MAYA9_EQUIP_LOCALIZE_AND_BMU_GAPS.md](NATIVE_LOOT_MAYA9_EQUIP_LOCALIZE_AND_BMU_GAPS.md) section 3.2
+   recovers the full effective-level calculation and `[50, max_effective_cap]` clamp, `WillowGlobals.PlayThroughBasedBalanceModifiers`
+   lookup by 1-based `PlaythroughToBalance - 1`, reverse `BalanceModifiers` scan for `MinEffectiveLevel <=
+   effective_level`, and standard `AttributeEffectsForPlayers` application.)*
 
 **Maya:** the slice's playthrough is 0, so nothing happens.
 
