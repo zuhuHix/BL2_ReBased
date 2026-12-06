@@ -13,12 +13,12 @@ no code, no dependency, and no bounds check changed.
   - four new rows in `docs/verification/NATIVE_INDEX.md`;
   - a docs-only row in `docs/verification/GATES.md`.
 - **Evidence:** local read-only headless Ghidra 12.1.4 readings under `tools/ue_lock.ps1` against
-  `Borderlands2.exe` (`PlayerSkillTree::Initialize`, `Reset`, `UpgradeSkill`, `SetSkillGrade`,
+  `Borderlands2.exe` (`PlayerSkillTree.Initialize`, `Reset`, `UpgradeSkill`, `SetSkillGrade`,
   `GetSkillState`, `GetBranchState`, `GetTierState`, `RegisterListener`, `UnRegisterListener`,
   `HasTrainedASkillOfType`, per-tier spent/max point helpers, branch-unlock update,
-  `WillowPlayerController::InitPlayerSkillTree`, `ResetSkillTree`, `HandleSkillTreeReset`,
-  `WillowPlayerPawnDataManager::LoadSkillTreeDefinitionAsync`, `GearboxPawn::GetSMComponent` via
-  `ISpecialMoveInterface`, and `ActionSkill::OnActionSkillActivated` / `OnActionSkillDeactivated`
+  `WillowPlayerController.InitPlayerSkillTree`, `ResetSkillTree`, `HandleSkillTreeReset`,
+  `WillowPlayerPawnDataManager.LoadSkillTreeDefinitionAsync`, `GearboxPawn.GetSMComponent` via
+  `ISpecialMoveInterface`, and `ActionSkill.OnActionSkillActivated` / `OnActionSkillDeactivated`
   through the `BehaviorKernel` provider-scoped event dispatcher), `research/script_disasm.py`
   (`WillowPlayerController.RunStreamingDataEvent`, `ServerUpgradeSkill`, `ClientResetSkillTree`,
   `UpdateSkillsAfterTreeReset`), and `tools/ghidra/class_layout.py` against installed

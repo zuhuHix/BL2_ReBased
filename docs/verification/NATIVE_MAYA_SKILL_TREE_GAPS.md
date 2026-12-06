@@ -14,9 +14,9 @@ AI-assisted (Antigravity / Gemini 4 Neon). Analyst lane `ANALYST-MAYA-SKILL-TREE
   `ActionSkill`, `GearboxPawn`, `ISkillTreeListener`) were inspected from the installed
   `WillowGame.upk` and `GearboxFramework.upk` using `research/script_disasm.py` and
   `tools/ghidra/class_layout.py`.
-- Raw decompiler output stays under ignored `local/analysis/maya_skills/`. This note is written
-  in plain own-words behavioral prose: it reproduces no decompiler listings, pseudo-code, quoted
-  script statements, hex addresses, struct offsets, storage widths, or vtable indices.
+- Raw local analysis output stays under ignored `local/analysis/maya_skills/`. This note is written
+  in plain own-words behavioral prose: it reproduces no listings, pseudo-code, quoted script
+  statements, hex addresses, struct offsets, storage widths, or dispatch-table indices.
 - **Every rule recorded here is UNVERIFIED in the running game.** Section 7 lists the `bl-sdk`
   live checks that would confirm each rule.
 - **Clean room.** This lane edits documentation only (`ParityMode::Off` implementation and
@@ -50,45 +50,30 @@ This completes `NATIVE_SKILLS.md` §3 ("`PlayerSkillTree.Initialize`") and close
 stops at `crates/ow-skills/src/tree.rs:23` (unknown proficiency source) and `tree.rs:852`
 (`Initialize(None)`).
 
-**Observed native behavior:**
+**Behavioral contract:**
 
-1. **Idempotence guard:** If the tree's initialized flag is already set, `Initialize` returns
-   immediately without reading `SkillTreeDef`, without touching globals, and without modifying
-   any tree state.
-2. **Clear and suppress notifications:** Clears the tree's existing branches, tiers, skills, and
-   definition-to-index lookup map, and sets the internal notification-suppression flag so no
-   registered listener is notified during initialization.
-3. **Tree-definition build (optional):**
-   - When `SkillTreeDef` is non-`None`: recursively builds branch records, tier records, and
-     tiered skill records starting from `SkillTreeDef.Root`, storing the root branch index (or
-     none if `SkillTreeDef.Root` is `None`). Each tiered skill records its owning tier index and
-     starts with its grade set to `SkillDefinition.DefaultStartingGrade`.
-   - When **`SkillTreeDef` is `None`**: skips branch and tier construction (leaving branches and
-     tiers empty and the root branch unset) and **does not return early**. Execution continues
-     directly to step 4.
-4. **Proficiency loading (`GlobalsDefinition.WeaponProficiencySkills`):**
-   - Fetches the active `GlobalsDefinition` through `WillowGlobals.GetGlobalsDefinition()`.
-   - When a `GlobalsDefinition` is present, appends one skill entry to the tree's skill list for
-     each non-`None` `SkillDefinition` in **`GlobalsDefinition.WeaponProficiencySkills`**
-     (`ArrayProperty` of `SkillDefinition`).
-   - Each appended proficiency entry has **no parent tier** (sentinel parent tier index `-1`,
-     outside every branch and tier), its initial grade set to
-     `SkillDefinition.DefaultStartingGrade`, and its definition recorded in the tree's
-     definition-to-index lookup map.
-   - If the same `SkillDefinition` appears more than once (for example, both in a tier and in
-     `WeaponProficiencySkills`, or repeated in `WeaponProficiencySkills`), every occurrence is
-     appended to the skill table and included in the per-type chain below, while the
-     definition-to-index lookup map retains the **last-inserted** entry's index.
-5. **Per-type skill chains:** Rebuilds the five per-`ESkillType` (`Passive` 0, `Action` 1,
-   `ActionAugment` 2, `Kill` 3, `Proficiency` 4) linked chains in skill-table insertion order
-   across all entries in the skill list (tiered skills first, then proficiencies). Entries whose
-   `SkillType` is outside `0..=4` are not linked into any type chain.
-6. **Initial reset:** Runs the internal tree reset with `bIgnoreProficiencies = false` (§2.2).
-   Because notification suppression is active, listeners are not notified; every skill's grade is
-   set to `DefaultStartingGrade`, every tier's unlocked flag is cleared, and tier `0` of the root
-   branch (when a root branch with a first tier exists) is marked unlocked.
-7. **Finalize:** Clears the notification-suppression flag and sets the tree's initialized flag so
-   subsequent calls to `Initialize` are no-ops.
+- **Inputs:** Receiver `PlayerSkillTree` (`this`), optional `SkillTreeDef` (`SkillTreeDefinition` or `None`), and the
+  active `GlobalsDefinition` (via `WillowGlobals.GetGlobalsDefinition()`).
+- **Observable results:** No return value. If the tree's initialized flag is already set, returns immediately as a
+  no-op without reading `SkillTreeDef`, without consulting globals, and without changing any state.
+- **Side effects and observable ordering constraints:**
+  - Clears existing branches, tiers, skills, and the definition-to-index lookup map, and enables notification
+    suppression for the entire initialization so no registered listener is notified.
+  - **Optional tree-definition build:** When `SkillTreeDef` is non-`None`, recursively builds branches, tiers, and
+    tiered skill entries from `SkillTreeDef.Root` (storing the root branch index, or none if `Root == None`), setting
+    each tiered skill's grade to `SkillDefinition.DefaultStartingGrade`. When `SkillTreeDef` is `None`, skips branch
+    and tier construction (leaving branches/tiers empty and root branch unset) and **continues** to proficiency loading.
+  - **Proficiency loading (`GlobalsDefinition.WeaponProficiencySkills`):** When `GlobalsDefinition` is present, appends
+    one tierless skill entry (sentinel parent tier index `-1`, initial grade `SkillDefinition.DefaultStartingGrade`) for
+    each non-`None` `SkillDefinition` in `GlobalsDefinition.WeaponProficiencySkills` (`ArrayProperty` of
+    `SkillDefinition`). Every occurrence is appended to the skill list and per-type chains, while the
+    definition-to-index lookup map retains the **last-inserted** index on duplicate definitions.
+  - **Per-type skill chains:** Rebuilds the five per-`ESkillType` (`Passive` `0`, `Action` `1`, `ActionAugment` `2`,
+    `Kill` `3`, `Proficiency` `4`) linked chains in skill-table insertion order (tiered skills first, then
+    proficiencies; types outside `0..=4` are excluded).
+  - **Initial reset and finalization:** Runs the internal tree reset with `bIgnoreProficiencies = false` (§2.2,
+    setting grades to `DefaultStartingGrade`, clearing all tier unlock flags, and unlocking root branch tier `0` when
+    present, with listener notifications suppressed), then clears notification suppression and sets the initialized flag.
 
 ### 1.2 How every `PlayerSkillTree` native handles proficiencies (UNVERIFIED)
 
@@ -200,121 +185,85 @@ This closes the `NotRead` stops at `crates/ow-skills/src/tree.rs:492` (`UpgradeS
 This closes the `NotRead` refusal at `crates/ow-skills/src/tree/init.rs:17` (preflight step P2 in
 `NATIVE_INIT_PLAYER_SKILL_TREE.md` §5).
 
-**Observed native behavior:**
-
-- When `WillowPlayerController.PlayerSkillTree` is already non-`None` on entry to
-  `InitPlayerSkillTree()`:
-  1. It does **not** allocate a new `PlayerSkillTree`, does **not** write `PlayerSkillTree`, and
-     does **not** read `ThePlayerPawnDataManager`, `PlayerClass`, or `SkillTreePath` (no
-     streaming load request is made or delivered).
-  2. It jumps straight to invoking **`WillowPlayerController.ResetSkillTree(false, false)`**
-     (`bIgnoreProficiencies = false`, `bIsCharacterLoad = false`) on the controller and discards
-     the returned integer refund.
+- **Inputs:** Controller `WillowPlayerController` whose `PlayerSkillTree` is already non-`None`.
+- **Observable results:** No return value (discards the integer refund from `ResetSkillTree`).
+- **Side effects and observable ordering constraints:** Does **not** allocate or overwrite `PlayerSkillTree` and does
+  **not** read `ThePlayerPawnDataManager`, `PlayerClass`, or `SkillTreePath` (no streaming load request is queued or
+  delivered); instead invokes **`WillowPlayerController.ResetSkillTree(false, false)`**
+  (`bIgnoreProficiencies = false`, `bIsCharacterLoad = false`).
 
 ### 2.2 `WillowPlayerController.ResetSkillTree(bool bIgnoreProficiencies, optional bool bIsCharacterLoad)` (UNVERIFIED)
 
-**Observed native behavior:**
-
-1. **Tree reset:**
-   - If `WillowPlayerController.PlayerSkillTree` is `None`: the refund is `0` and no tree reset
-     runs.
-   - If `WillowPlayerController.PlayerSkillTree` is non-`None`: executes `PlayerSkillTree`'s
-     internal reset with `bIgnoreProficiencies`:
-     1. Computes total points spent in the tree before reset (`GetSkillPointsSpentInTree()`, §3.3).
-        On an uninitialized tree, this is `0`.
-     2. Temporarily sets the tree's notification-suppression flag.
-     3. For every skill entry in the tree's skill list: resets its grade to
-        `SkillDefinition.DefaultStartingGrade`, **except** when `bIgnoreProficiencies` is `true`
-        and `SkillDefinition.SkillType == Proficiency` (`4`), in which case that skill keeps its
-        current grade.
-     4. Clears every tier's unlocked flag (`bIsUnlocked = false`).
-     5. If the tree has a valid root branch with a first tier (tier `0`), marks that root branch's
-        first tier unlocked (`bIsUnlocked = true`).
-     6. Clears the tree's notification-suppression flag.
-     7. Computes total points spent in the tree after reset (`GetSkillPointsSpentInTree()`).
-     8. Computes the refund as `points_before - points_after`.
-     9. Notifies every listener registered on the tree (§2.3), in registration order, by invoking
-        `ISkillTreeListener.HandleSkillTreeReset(refund)` (skipped only if notification
-        suppression is still active, which happens when this internal reset is called from inside
-        `PlayerSkillTree.Initialize`).
-     10. Returns `refund`.
-2. **Client mirror dispatch (confirms the previously `UNVERIFIED` name in `NATIVE_SKILLS.md` §3.1
-   and `NATIVE_INIT_PLAYER_SKILL_TREE.md` §1 step 5):**
-   - Runs regardless of whether `PlayerSkillTree` was `None` or non-`None`.
-   - When the controller's `Role` is `ROLE_Authority` (`3`) **and** `bIsCharacterLoad` is `false`:
-     dispatches **`WillowPlayerController.ClientResetSkillTree(bIgnoreProficiencies)`** on the
-     controller.
-   - Disassembling `WillowPlayerController.ClientResetSkillTree(bool bIgnoreProficiencies)` from
-     `WillowGame.upk` confirms its entire body: if `Role < ROLE_Authority` (`Role < 3`), it calls
-     `ResetSkillTree(bIgnoreProficiencies)` (with omitted `bIsCharacterLoad` defaulting to
-     `false`); otherwise (on the authority, `Role == 3`) it returns immediately with no effect and
-     cannot re-enter `ResetSkillTree`.
-3. Returns `refund`.
+- **Inputs:** Controller `WillowPlayerController` (with `PlayerSkillTree` and `Role`), boolean `bIgnoreProficiencies`,
+  and optional boolean `bIsCharacterLoad` (default `false`).
+- **Observable results:** Returns the integer `refund` (`points_before - points_after` computed via
+  `GetSkillPointsSpentInTree()`, §3.3), or `0` when `PlayerSkillTree` is `None` or uninitialized.
+- **Side effects and observable ordering constraints:**
+  - **Tree reset (only when `PlayerSkillTree != None`):** Records `points_before`, suppresses notifications during the
+    mutation, resets every skill entry's grade to `SkillDefinition.DefaultStartingGrade` (preserving current grade only
+    when `bIgnoreProficiencies` is `true` and `SkillDefinition.SkillType == Proficiency` (`4`)), clears every tier's
+    `bIsUnlocked` flag, unlocks root branch tier `0` if present, clears the local suppression, computes `points_after`
+    and `refund = points_before - points_after`, and then notifies every registered listener (§2.3) in registration
+    order via `ISkillTreeListener.HandleSkillTreeReset(refund)` (skipped if outer notification suppression from
+    `PlayerSkillTree.Initialize` is active).
+  - **Client mirror dispatch (runs after the tree reset, whether `PlayerSkillTree` was `None` or non-`None`; confirms
+    the previously `UNVERIFIED` name in `NATIVE_SKILLS.md` §3.1 and `NATIVE_INIT_PLAYER_SKILL_TREE.md` §1 step 5):**
+    When `Role == ROLE_Authority` (`3`) and `bIsCharacterLoad` is `false`, dispatches
+    **`WillowPlayerController.ClientResetSkillTree(bIgnoreProficiencies)`** on the controller. Script inspection of
+    `ClientResetSkillTree` in `WillowGame.upk` confirms it calls `ResetSkillTree(bIgnoreProficiencies)` only when
+    `Role < ROLE_Authority` (`Role < 3`) and returns immediately as a no-op on authority (`Role == 3`).
 
 ### 2.3 `PlayerSkillTree.RegisterListener`, `UnRegisterListener`, and `WillowPlayerController.HandleSkillTreeReset` (UNVERIFIED)
-
-**Observed native behavior:**
 
 - **`PlayerSkillTree.RegisterListener(ISkillTreeListener Listener)`:** Appends `Listener` to the
   tree's ordered `Listeners` list only if an identical `(object, interface)` entry is not already
   present (deduplicating while preserving registration order). (The native array helper does not
   check for a null interface entry, though notifying a null entry during reset would dereference
-  a null pointer.)
+  a null reference.)
 - **`PlayerSkillTree.UnRegisterListener(ISkillTreeListener Listener)`:** Removes all occurrences
   of `Listener` from the tree's `Listeners` list, preserving the relative order of all remaining
   listeners.
 - **`WillowPlayerController.HandleSkillTreeReset(int SkillPointsReturned)`** (the controller's
   native `ISkillTreeListener` implementation, previously open in `NATIVE_SKILLS.md` §3.1):
-  1. Checks the controller's `OnSkillTreeReset` delegate (stored in the reflected delegate field
-     `__OnSkillTreeReset__Delegate`): when the delegate has a bound function name and its target
-     object (defaulting to the controller itself when the delegate's object reference is `None`)
-     is not pending kill, invokes the delegate with `(SkillPointsReturned)`.
-  2. Unconditionally invokes the script function
-     **`WillowPlayerController.UpdateSkillsAfterTreeReset()`**, whose body in `WillowGame.upk`:
-     - calls `GetSkillManager()`; if non-`None`, calls
-       `DeactivateAllSkillTreeSkillsForPlayer(Self)`;
-     - sets `WillowPlayerController.KillSkillTimeRemaining` to `0.0` and calls
-       `UpdateKillSkills(false)`;
-     - iterates `PlayerSkillTree.AllSkills()`, calling `CheckSkillActivation(Skill)` on each
-       skill;
-     - calls `HandleBadassSkillActivation()`.
+  - **Inputs:** Controller (`this`) and `SkillPointsReturned`.
+  - **Observable results:** No return value.
+  - **Side effects and observable ordering constraints:** First invokes the controller's `OnSkillTreeReset` delegate
+    (`__OnSkillTreeReset__Delegate`) with `(SkillPointsReturned)` when bound and its target object (defaulting to `this`
+    when null) is not pending kill; then unconditionally invokes script **`WillowPlayerController.UpdateSkillsAfterTreeReset()`**
+    (which calls `GetSkillManager().DeactivateAllSkillTreeSkillsForPlayer(Self)` when non-`None`, zeroes
+    `KillSkillTimeRemaining = 0.0`, calls `UpdateKillSkills(false)`, calls `CheckSkillActivation(Skill)` across
+    `PlayerSkillTree.AllSkills()`, and calls `HandleBadassSkillActivation()`).
 
 ### 2.4 `LoadSkillTreeDefinitionAsync` and `RunStreamingDataEvent('SkillTreeDefinitionLoaded')` delivery path (UNVERIFIED)
 
 This completes `NATIVE_INIT_PLAYER_SKILL_TREE.md` §§2–3 and defines the Off delivery contract for
 draining `PendingSkillTreeLoads`.
 
-**Observed native behavior of `WillowPlayerPawnDataManager.LoadSkillTreeDefinitionAsync`:**
+**Behavioral contract of `WillowPlayerPawnDataManager.LoadSkillTreeDefinitionAsync`:**
 
-1. Finds the first `.` in `SkillTreeDefinitionPath` to extract the package name prefix.
-2. Checks whether the `SkillTreeDefinition` object named by `SkillTreeDefinitionPath` is already
-   loaded in memory.
-   - **Already loaded:** Queries `PlayerContext` for the `GearboxFramework` streaming-event
-     callback interface (`IStreamingDataEvent` / `RunStreamingDataEvent`) and, when present,
-     **synchronously invokes `RunStreamingDataEvent`** with:
-     - `EventName`: `CallbackCustomEventName` (`'SkillTreeDefinitionLoaded'`);
-     - `EventInstigator`: `Payload` (`None` from `InitPlayerSkillTree`);
-     - `OtherEventParticipantObject`: the loaded `SkillTreeDefinition` object;
-     - `IntParam`: `IntParam` (`0`);
-     - `FloatParam`: `FloatParam` (`0.0`).
-     Because this fires inside `LoadSkillTreeDefinitionAsync`, when a definition is already loaded
-     this callback runs **before** step 5 of `InitPlayerSkillTree` (`ResetSkillTree(false, false)`).
-   - **Not loaded, and path contains a `.`:** Allocates a pending streaming request holding all
-     seven parameters. If the global immediate/synchronous-load flag is set, loads the object
-     immediately and delivers `RunStreamingDataEvent` synchronously as above; otherwise queues
-     the request against the package name for later streaming delivery.
-   - **Not loaded, and path contains no `.`:** Drops the request silently (nothing queued, no
-     callback, no error).
+- **Inputs:** `SkillTreeDefinitionPath`, `PlayerContext`, `CallbackCustomEventName` (`'SkillTreeDefinitionLoaded'`),
+  `Payload`, `IntParam`, `FloatParam`, and the global immediate-load flag.
+- **Observable results:** No return value.
+- **Side effects and observable ordering constraints:**
+  - Extracts the package prefix before the first `.` in `SkillTreeDefinitionPath` and checks whether the target
+    `SkillTreeDefinition` is already resident in memory:
+    - **Already resident:** Queries `PlayerContext` for `IStreamingDataEvent` and synchronously invokes
+      `RunStreamingDataEvent(CallbackCustomEventName, Payload, LoadedDef, IntParam, FloatParam)` **before** returning
+      (so in `InitPlayerSkillTree` it runs before step 5's `ResetSkillTree(false, false)`).
+    - **Not resident, path contains `.`:** Allocates a pending streaming request holding all seven parameters; if the
+      global immediate/synchronous-load flag is set, loads the object immediately and delivers `RunStreamingDataEvent`
+      synchronously as above, otherwise queues the request against the package name for later streaming delivery.
+    - **Not resident, path contains no `.`:** Drops the request silently (nothing queued, no callback, no error).
 
-**Observed script behavior of `WillowPlayerController.RunStreamingDataEvent` for
-`EventName == 'SkillTreeDefinitionLoaded'` (`WillowGame.upk`):**
+**Behavioral contract of `WillowPlayerController.RunStreamingDataEvent` for `EventName == 'SkillTreeDefinitionLoaded'` (`WillowGame.upk`):**
 
-1. Dynamic-casts `OtherEventParticipantObject` to `SkillTreeDefinition`.
-2. Calls `PlayerSkillTree.Initialize(SkillTreeDef)` (native; §1.1 — note that if the cast yields
-   `None`, `Initialize(None)` still loads proficiencies and marks the tree initialized).
-3. Calls `PlayerSkillTree.RegisterListener(ISkillTreeListener(Self))` (native; §2.3).
-4. Schedules a one-shot `0.0001` s timer for `NotifyReadyToLoadPendingSavegame` via `SetTimer`
-   (`SetTimer(0.0001, false, 'NotifyReadyToLoadPendingSavegame')`).
+- **Inputs:** `OtherEventParticipantObject` and receiver `WillowPlayerController` (`Self`).
+- **Observable results:** No return value.
+- **Side effects and observable ordering constraints:** Dynamic-casts `OtherEventParticipantObject` to
+  `SkillTreeDefinition`, calls `PlayerSkillTree.Initialize(SkillTreeDef)` (§1.1 — even if the cast yields `None`,
+  `Initialize(None)` loads proficiencies and marks the tree initialized), calls
+  `PlayerSkillTree.RegisterListener(ISkillTreeListener(Self))` (§2.3), and finally schedules a one-shot `0.0001` s
+  timer via `SetTimer(0.0001, false, 'NotifyReadyToLoadPendingSavegame')`.
 
 ### 2.5 `ParityMode::Off` contract for Cluster 2
 
@@ -533,40 +482,25 @@ with no provider or several") and refines `NATIVE_ACTION_SKILL.md` §9.
 - `WillowGame.ActionSkill.OnActionSkillActivated(BehaviorConsumerHandle TheConsumerHandle, WillowPawn SkillInstigator, optional WillowPawn SkillTargetIfAvailable)`
 - `WillowGame.ActionSkill.OnActionSkillDeactivated(BehaviorConsumerHandle TheConsumerHandle, WillowPawn SkillInstigator)`
 
-**Observed native behavior:**
+**Behavioral contract:**
 
-1. **Provider lookup on the `ActionSkill` receiver:** Calls the receiver's `IBehaviorProvider`
-   `GetBehaviorProviderDefinition()` method, which returns
-   `ActionSkill.BehaviorProviderDefinition`.
-2. **Payload construction:** Builds the positional object payload:
-   - `OnActionSkillActivated`: `[SkillInstigator, SkillTargetIfAvailable]` (2 objects, either may
-     be `None`);
-   - `OnActionSkillDeactivated`: `[SkillInstigator]` (1 object, may be `None`).
-3. **Kernel entry guards (silent no-ops):** Invokes the behavior kernel's provider-scoped
-   consumer event dispatcher with `(TheConsumerHandle, ProviderDef, EventName, LinkIdFilter = -1,
-   Payload)`. If the behavior kernel is absent, if `ProviderDef` is `None`, or if
-   `TheConsumerHandle` does not refer to an active consumer process (including invalid handle
-   `-1` or an unregistered / released handle), the call returns immediately with **zero**
-   behavior executions and **no** error.
-4. **Provider-scoped sequence selection across 0, 1, or multiple providers (settles
-   `action_skill.rs:872`):**
-   - Walks every behavior-sequence instance registered on the consumer process in list order.
-   - Keeps a sequence instance **only if** both:
-     1. the sequence instance is currently **enabled**, and
-     2. the `BehaviorProviderDefinition` registered at that sequence instance's provider index in
-        the kernel's provider table equals `ActionSkill.BehaviorProviderDefinition` by **object
-        identity**.
-   - **Zero providers (or zero matching enabled sequences):** The matching snapshot is empty;
-     nothing fires, and the call completes cleanly as a **silent no-op**.
-   - **Multiple providers on the same consumer:** Sequences belonging to **other**
-     `BehaviorProviderDefinition`s on the consumer are **skipped** (never receive the event).
-     Every enabled sequence whose provider definition matches `ActionSkill.BehaviorProviderDefinition`
-     is snapshotted into a temporary list first (preserving list/registration order so mutations
-     during firing cannot corrupt traversal), and the event is then delivered to each snapshotted
-     sequence in that order with `LinkIdFilter = -1` (all outgoing links followed) and the
-     positional object payload.
-5. **Global event listeners:** After dispatching to the snapshotted sequences, notifies the
-   kernel's global event listener list for `(EventName, LinkIdFilter = -1)` (no-op when empty).
+- **Inputs:** Receiver `ActionSkill` (`this`, implementing `IBehaviorProvider.GetBehaviorProviderDefinition()` returning
+  `ActionSkill.BehaviorProviderDefinition`), `TheConsumerHandle`, and positional object payload (`[SkillInstigator,
+  SkillTargetIfAvailable]` for `OnActionSkillActivated`, `[SkillInstigator]` for `OnActionSkillDeactivated`).
+- **Observable results:** No return value. If the behavior kernel is absent, `ActionSkill.BehaviorProviderDefinition` is
+  `None`, `TheConsumerHandle` does not identify an active consumer process (including `-1` or a released handle), or
+  zero enabled sequences on the consumer match `BehaviorProviderDefinition`, completes cleanly as a **silent no-op**
+  with zero behavior executions and no error.
+- **Side effects and observable ordering constraints:**
+  - **Provider-scoped sequence selection across 0, 1, or multiple providers (settles `action_skill.rs:872`):** Walks the
+    consumer's registered behavior-sequence instances in registration order and snapshots every instance that is both
+    currently **enabled** and bound to the exact `ActionSkill.BehaviorProviderDefinition` by **object identity**
+    (skipping sequences belonging to any other provider on the same consumer).
+  - Delivers the event to each snapshotted sequence in registration order with `LinkIdFilter = -1` (all outgoing links
+    followed) and the positional object payload (snapshotting first so mutations during firing cannot corrupt
+    traversal).
+  - After all snapshotted sequences finish, notifies the kernel's global event listeners for `(EventName, LinkIdFilter =
+    -1)` (no-op when empty).
 
 **`ParityMode::Off` contract (load-free, write-free preflight):**
 
