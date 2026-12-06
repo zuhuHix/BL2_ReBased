@@ -70,6 +70,7 @@ It writes nothing.
 - It writes nothing.
 - **Not read here:** who sets `LoggedInStatus` and `LoggedInPlayerNum` (the subsystem's login handling), and which
   object the subsystem stores in its `PlayerInterface` field (open question 2).
+- **Read since (2026-12-05, decision `2026-12-05-97`):** [NATIVE_WORLD_PAWN_MESHES_ONLINE_MISSION_NUMBERS_GAPS.md](NATIVE_WORLD_PAWN_MESHES_ONLINE_MISSION_NUMBERS_GAPS.md) section 3 reads `OnlineSubsystemSteamworks.Init` (binds `PlayerInterface` to `this` and populates Steamworks login state) and `WillowPlayerInput.SetupInputDevices` (native input-device/keybind table rebuild), and confirms `Engine.GameInfo.ChangeName` has zero subclass overrides and `OnlineSubsystemSteamworks` is the sole concrete `OnlineSubsystem` in PC BL2 (UNVERIFIED in game).
 
 ## 5. IsInvalidName (script), as ApplyCharacterClassStartingValues reaches it
 

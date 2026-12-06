@@ -340,6 +340,8 @@ failure contract:
 
 ### 6.4 Open (UNVERIFIED)
 
+> **Read since (2026-12-05, decision `2026-12-05-103`):** Open items 3 (per-point engine call = `AddToNavigationOctree`, zero script-visible writes on `NavigationPoint`, `CoverLink`, and `Pylon`) and 4 (complete `Engine.Level` untagged tail layout through the six list references, verified on 18/18 Sanctuary level files and 37/37 base-game `*_P.upk` maps), plus native nested nav-pair gating in `AddLevelNavList`, are now recorded in [NATIVE_WORLD_NAV_DATASTORE_LEVELUP_AND_PATH_NAME_GAPS.md](NATIVE_WORLD_NAV_DATASTORE_LEVELUP_AND_PATH_NAME_GAPS.md) section 1 (UNVERIFIED in game).
+
 1. Whether the streamed levels visible at load are joined before or after the persistent level, or some of each (5.2).
 2. The mode the streaming add passes to the per-level routine (the streaming join is inferred).
 3. The per-point engine call the join makes.

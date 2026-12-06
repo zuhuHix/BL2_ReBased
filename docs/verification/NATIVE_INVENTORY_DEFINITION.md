@@ -112,8 +112,10 @@ Reference: the C++ has no stand-in, so the key stays unbound there.
 ## Open questions
 
 1. A plain `Engine.Weapon`, any `WillowInventory` subclass outside the two read trees, and any `WillowWeapon` or
-   `WillowItem` descendant beyond the thirteen read classes (step 4): whether each follows the rule of its tree or has
-   its own. No such object is expected in the slice. UNVERIFIED.
+   `WillowItem` descendant beyond the thirteen read classes (step 4): read since in
+   [NATIVE_INVENTORY_DEFINITION_GAPS.md](NATIVE_INVENTORY_DEFINITION_GAPS.md) (decision `2026-12-05-53`), which
+   confirms all 15 native `Engine.WillowInventory` classes in `Borderlands2.exe` (`Engine.Weapon` shares the base
+   null rule, and any DLC or script-only descendant inherits its nearest native ancestor). UNVERIFIED in game.
 2. Whether any installed weapon or item can reach `GetInventoryDefinition` with `DefinitionData` still unset (the
    answer would be None; what the caller then does is the caller's rule).
 

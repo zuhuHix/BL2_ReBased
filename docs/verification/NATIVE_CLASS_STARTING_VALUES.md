@@ -108,6 +108,11 @@ accuracy, experience, action-skill cooldown and melee cooldown.
    as valid again (a new pool in the same slot with the same `PoolGUID`). UNVERIFIED.
 3. Whether the controller's manager can be other than the authority when the call runs (for example on a network
    client, through `ClientNotifyClassChanged`'s path), and what pool creation does on such a manager. UNVERIFIED.
+   *Read since (2026-12-04) in [NATIVE_AI_HOLDS_AND_SCRIPTED_MOVEMENT.md](NATIVE_AI_HOLDS_AND_SCRIPTED_MOVEMENT.md)
+   section 3.1: all six `CreatePool` calls in `Controller` and `WillowPlayerController` pass
+   `bReinitializeExistingPool = false`; both duplicate resources and non-authoritative or unspawned managers leave
+   existing pools untouched and return the invalid `ResourcePoolReference` (discarded for `ResourcePools[i]`, stored
+   into the controller's pool reference field whenever the corresponding definition is set). UNVERIFIED in game.*
 
 ## Live checks that would confirm these rules (bl-sdk, the RTSE way)
 
