@@ -78,46 +78,43 @@ In `WillowGame.WillowAIPawn`'s `SetPhysics` layer, before the `bHardAttach` gate
 
 ### 2.1 `NAV_MESH`: `PHYS_NavMeshWalking` (mode `12`)
 
-When the requested mode is `PHYS_NavMeshWalking (12)`:
-
-1. **Mind / navigation-handle lookup:** reads `WillowAIPawn.MyWillowMind` (`WillowMind`), and if non-`None`, reads
-   `WillowMind.WillowNav` (`WillowNavigationHandle`, subclass of `GearboxFramework.GearboxNavigationHandle` and
-   `Engine.NavigationHandle`).
-   - If `MyWillowMind == None` or `WillowMind.WillowNav == None`, both nav-mesh steps below are skipped and the
-     requested mode stays `PHYS_NavMeshWalking (12)`.
-2. **Anchor refresh on entry (only when `Physics != PHYS_NavMeshWalking (12)`):**
-   - Saves `GearboxNavigationHandle.LastValidAnchor` (`GBXNavMesh.GBXNavMeshPolyRef`, pairing `NavMesh` and `PolyIdx`),
-     clears `LastValidAnchor` to `(None, -1)`, and calls `WillowNavigationHandle`'s anchor-update virtual:
-     - If `WillowNavigationHandle.FixMode == PathFix_Failed (4)` (`WillowNavigationHandle.PathFixMode`), the anchor
-       update is a **no-op**.
-     - Otherwise, the native queries the `GBXNavMesh` world navigation-mesh geometry to locate or walk the pawn's
-       current nav-mesh polygon and updates `Anchor`, `LastValidAnchor`, `LastAnchorPosition`, and `LastAnchorDelta`.
-   - After the update, tests whether `GearboxNavigationHandle.Anchor` is valid (`Anchor.NavMesh != None` and
-     `0 <= Anchor.PolyIdx < Anchor.NavMesh`'s native polygon count). If valid, copies `Anchor` into `LastValidAnchor`;
-     otherwise restores the previously saved `LastValidAnchor`.
-3. **Fallback downgrade to `PHYS_Walking (1)`:**
-   - Reads `NavigationHandle.CachedPathParams.SearchExtent` (`Object.Vector`).
-   - If `SearchExtent` is `(0, 0, 0)` (all three components equal to `0.0`), the downgrade check is skipped and the mode
-     remains `PHYS_NavMeshWalking (12)`.
-   - If `SearchExtent` is non-zero, the requested mode is downgraded to **`PHYS_Walking (1)`** whenever **either**:
-     - the handle's incompatibility test answers `true`:
-       - the handle's `Outer` actor (resolving through `Controller.Pawn` if the `Outer` is a `Controller`, or the pawn
-         itself if `Outer` is a `Pawn`) has `Base != None` with `Base.Physics == PHYS_Interpolating (7)`, **or**
-       - `GearboxNavigationHandle.ActiveSpecialNavMeshMove == GBXNAVSPECIALMOVE_ForceMoveToDestination (2)`
-         (`IGBXNavMeshSpecialMove.GBXNavMeshSpecialMoveType`); **or**
-     - `GearboxNavigationHandle.Anchor` is invalid (`Anchor.NavMesh == None`, `Anchor.PolyIdx < 0`, or `Anchor.PolyIdx`
-       out of range of `Anchor.NavMesh`'s polygon table).
-   - Note that a downgraded mode (`PHYS_Walking (1)`) then runs through the `bHardAttach` check, the same-mode check
-     (comparing against `1`), `Pawn`'s `bForceFloorCheck`, and `Actor`'s base search just like any `PHYS_Walking` call.
+- **Inputs:** receiver `WillowAIPawn` (`Physics`, `MyWillowMind`), `WillowMind.WillowNav` (`WillowNavigationHandle`,
+  subclass of `GearboxFramework.GearboxNavigationHandle` and `Engine.NavigationHandle`) carrying `FixMode`,
+  `LastValidAnchor`, `Anchor` (`GBXNavMesh.GBXNavMeshPolyRef` pairing `NavMesh` and `PolyIdx`),
+  `CachedPathParams.SearchExtent`, `ActiveSpecialNavMeshMove`, and `Outer` (resolving to `Controller.Pawn` if `Outer`
+  is a `Controller`, or the pawn itself if `Outer` is a `Pawn`, and its `Base.Physics`).
+- **Observable results:**
+  - **Absent mind or nav handle:** when `MyWillowMind == None` or `WillowMind.WillowNav == None`, all nav-mesh work is
+    skipped and the requested mode remains `PHYS_NavMeshWalking (12)`.
+  - **Anchor refresh on entry (`Physics != PHYS_NavMeshWalking (12)`):**
+    - When `WillowNavigationHandle.FixMode == PathFix_Failed (4)`, the anchor-update query is a no-op; otherwise the
+      world's `GBXNavMesh` geometry is queried to update `Anchor`, `LastValidAnchor`, `LastAnchorPosition`, and
+      `LastAnchorDelta`.
+    - Afterwards, if `Anchor` is valid (`Anchor.NavMesh != None` and `0 <= Anchor.PolyIdx < Anchor.NavMesh`'s polygon
+      count), `LastValidAnchor` takes `Anchor`; otherwise `LastValidAnchor` retains its prior saved value.
+  - **Fallback downgrade to `PHYS_Walking (1)`:**
+    - When `CachedPathParams.SearchExtent == (0, 0, 0)`, the downgrade check is skipped and the mode remains
+      `PHYS_NavMeshWalking (12)`.
+    - When `CachedPathParams.SearchExtent` is non-zero, the requested mode is downgraded to **`PHYS_Walking (1)`** if
+      and only if any of the following holds:
+      - the handle's `Outer` actor has `Base != None` with `Base.Physics == PHYS_Interpolating (7)`;
+      - `GearboxNavigationHandle.ActiveSpecialNavMeshMove == GBXNAVSPECIALMOVE_ForceMoveToDestination (2)`
+        (`IGBXNavMeshSpecialMove.GBXNavMeshSpecialMoveType`); or
+      - `GearboxNavigationHandle.Anchor` is invalid (`Anchor.NavMesh == None`, `Anchor.PolyIdx < 0`, or
+        `Anchor.PolyIdx` out of range of `Anchor.NavMesh`'s polygon table).
+- **Side effects and observable ordering constraints:**
+  - Anchor refresh and downgrade run before the `bHardAttach` and same-mode gates; a downgraded mode (`PHYS_Walking (1)`)
+    subsequently passes through `bHardAttach`, the same-mode comparison (against `1`), `Pawn.bForceFloorCheck`, and
+    `Actor`'s base search like any `PHYS_Walking` call.
 
 ### 2.2 `RIGID_EVENT`: `PHYS_RigidBody` (mode `10`) below authority
 
-When the requested mode is `PHYS_RigidBody (10)` and `Actor.bTearOff` is `false` and `Actor.Role != ROLE_Authority (3)`:
-
-- Dispatches the script event **`WillowAIPawn.Stagger(None)`** on the pawn (passing `None` for its single
-  `ObjectProperty` parameter `StaggerInstigator`).
-- Because this happens before the `bHardAttach` gate and before the same-mode gate, `Stagger(None)` still fires even if
-  `bHardAttach` is set or `Physics` is already `PHYS_RigidBody (10)`.
+- **Inputs:** receiver `WillowAIPawn` (`bTearOff`, `Role`), requested mode `PHYS_RigidBody (10)`.
+- **Observable results:** when `Actor.bTearOff` is `false` and `Actor.Role != ROLE_Authority (3)`, dispatches script
+  event **`WillowAIPawn.Stagger(None)`** (`StaggerInstigator = None`).
+- **Side effects and observable ordering constraints:** fires **before** both the `bHardAttach` gate and the same-mode
+  gate, so `Stagger(None)` still dispatches even when `bHardAttach` is set or `Physics` is already
+  `PHYS_RigidBody (10)`.
 
 ---
 
@@ -217,41 +214,32 @@ Across all 339 native `Actor` classes (and all 71 script-only subclasses), there
 
 ### 5.1 `Engine.CylinderComponent` swept-box line test (swept-box vs cylinder)
 
-When the world single-line trace pass tests a candidate `CylinderComponent` (with center `C` from the component's world
-origin, `CollisionRadius`, and `CollisionHeight`) against a segment from `Start` to `End` with swept half-extent
-`Extent = (Ex, Ey, Ez)` and `TraceFlags`:
-
-1. **No owner:** if the component's `Owner` is `None`, returns **no hit** immediately.
-2. **Minkowski-expanded dimensions:** `Rx = Ex + CollisionRadius`, `Ry = Ey + CollisionRadius`,
-   `H = Ez + CollisionHeight`.
-3. **AABB pre-check:** requires overlap on each axis between the segment's `[Start, End]` and `[C - (Rx, Ry, H),
-   C + (Rx, Ry, H)]` (specifically, both endpoints cannot lie strictly above `C + half` or strictly below `C - half`;
-   touching passes). Because standard IEEE-754 floating-point comparisons evaluate `false` for `NaN`, any `NaN` in
-   `Start`, `End`, `Extent`, `C`, `CollisionRadius`, or `CollisionHeight` causes this check to fail and return **no
-   hit**; negative `Rx`/`Ry`/`H` can invert the bounds interval and similarly fail the check.
-4. **Vertical slab clip:** starts with interval `[t0 = 0.0, t1 = 1.0]` and default normal `(0, 0, 1)`.
-   - Clips against the top plane `Z = C.z + H`: if entering from above (`Start.z > C.z + H` and `End.z < C.z + H`),
-     sets `t0 = (C.z + H - Start.z) / (End.z - Start.z)` (if `> 0`) and normal `(0, 0, 1)`. If exiting upward, clamps
-     `t1`.
-   - Clips against the bottom plane `Z = C.z - H`: if entering from below (`Start.z < C.z - H` and `End.z > C.z - H`),
-     updates `t0` (if larger) and normal `(0, 0, -1)`. If exiting downward, clamps `t1`.
-   - If `t0 >= t1`, returns **no hit**.
-5. **Horizontal cylinder check** (using `R = Rx = Ex + CollisionRadius`):
-   - Let `dx = End.x - Start.x`, `dy = End.y - Start.y`, `ox = Start.x - C.x`, `oy = Start.y - C.y`,
-     `a = dx^2 + dy^2`, `b = 2 * (dx * ox + dy * oy)`, `c = ox^2 + oy^2 - R^2`, `disc = b^2 - 4 * a * c`.
-   - **Start strictly inside** (`c < 1.0` and `C.z - H < Start.z < C.z + H`): hits (with `Time = 0`, `Location = Start`,
-     horizontal normalized normal `(Start - C)` with `Z = 0`) only if `dx * ox + dy * oy < -0.1`; otherwise returns
-     **no hit**. For a purely vertical floor sweep (`dx = dy = 0`), this dot product is `0.0`, so starting strictly
-     inside another cylinder returns **no hit**.
-   - **Otherwise:** if `disc < 0.0`, returns **no hit**.
-     - If `a >= 1e-8`: solves the quadratic roots `(-b - sqrt(disc)) / (2a)` and `(-b + sqrt(disc)) / (2a)`, tightening
-       `[t0, t1]` (updating normal to the horizontal outward unit vector at entry if the side root advances `t0`), and
-       returns **no hit** if `t0 >= t1`.
-     - If `a < 1e-8` (including a purely vertical floor sweep `dx = dy = 0`): returns **no hit** if `c > 0.0` (i.e.
-       horizontal distance strictly greater than `R`); otherwise keeps the vertical-slab `t0` and normal!
-6. **Hit output:** subtracts `0.001` from `t0` (because floor-trace flags `8415` do not set the accurate-trace bit),
-   clamps `Hit.Time` to `[0.0, 1.0]`, computes `Hit.Location = Start + (End - Start) * Hit.Time`, sets
-   `Hit.Actor = Owner` and `Hit.Component` to the tested cylinder component, and returns **hit**.
+- **Inputs:** candidate `CylinderComponent` (`Owner`, world-origin center `C`, `CollisionRadius`, `CollisionHeight`),
+  segment `(Start, End)`, swept half-extent `Extent = (Ex, Ey, Ez)`, and `TraceFlags`.
+- **Observable results:**
+  - **No owner:** when `Owner == None`, returns **no hit**.
+  - **Minkowski-expanded cylinder & AABB gate:** with `Rx = Ex + CollisionRadius`, `Ry = Ey + CollisionRadius`,
+    `H = Ez + CollisionHeight`, the segment `[Start, End]` must overlap `[C - (Rx, Ry, H), C + (Rx, Ry, H)]` on every
+    axis (touching passes). Under IEEE-754 comparisons, any `NaN` in `Start`, `End`, `Extent`, `C`, `CollisionRadius`,
+    or `CollisionHeight` (or inverted bounds from negative `Rx`/`Ry`/`H`) fails this gate and returns **no hit**.
+  - **Vertical slab & horizontal cylinder intersection (using `R = Rx = Ex + CollisionRadius`):**
+    - Starting from interval `[t0 = 0.0, t1 = 1.0]` and default normal `(0, 0, 1)`, clipping against top plane
+      `Z = C.z + H` (normal `(0, 0, 1)` on entry from above) and bottom plane `Z = C.z - H` (normal `(0, 0, -1)` on
+      entry from below) narrows `[t0, t1]`; `t0 >= t1` returns **no hit**.
+    - With `dx = End.x - Start.x`, `dy = End.y - Start.y`, `ox = Start.x - C.x`, `oy = Start.y - C.y`,
+      `a = dx^2 + dy^2`, `b = 2 * (dx * ox + dy * oy)`, `c = ox^2 + oy^2 - R^2`, and `disc = b^2 - 4 * a * c`:
+      - **Start strictly inside** (`c < 1.0` and `C.z - H < Start.z < C.z + H`): hits at `Time = 0`,
+        `Location = Start`, horizontal outward unit normal `(Start - C)` (`Z = 0`) iff `dx * ox + dy * oy < -0.1`;
+        otherwise returns **no hit** (so a purely vertical floor sweep `dx = dy = 0` starting strictly inside another
+        cylinder always returns **no hit**).
+      - **Otherwise:** `disc < 0.0` returns **no hit**. When `a >= 1e-8`, the quadratic roots
+        `(-b ± sqrt(disc)) / (2a)` narrow `[t0, t1]` (updating the normal to the horizontal outward unit vector at entry
+        if the side root advances `t0`), returning **no hit** if `t0 >= t1`. When `a < 1e-8` (including a purely
+        vertical floor sweep), `c > 0.0` returns **no hit**; otherwise the vertical-slab `t0` and normal stand.
+  - **Hit output:** because floor-trace flags `8415` do not set the accurate-trace bit, `Hit.Time = clamp(t0 - 0.001,
+    0.0, 1.0)`, `Hit.Location = Start + (End - Start) * Hit.Time`, `Hit.Actor = Owner`, and `Hit.Component` is the
+    tested cylinder component.
+- **Side effects:** purely read-only geometry query (zero state mutations).
 
 ### 5.2 Remaining `set_physics.rs` floor-trace boundaries (what stays `NotRead` / `LayerAbsent`)
 
