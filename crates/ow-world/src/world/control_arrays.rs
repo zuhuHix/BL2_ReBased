@@ -44,7 +44,7 @@
 
 use std::rc::Rc;
 
-use ow_core::{DetMap, DetSet, NotYet};
+use ow_core::{DetMap, DetSet, NotYet, ParityMode};
 use ow_object::ids::ObjRef;
 use ow_object::layout::PropKind;
 use ow_object::value::Value;
@@ -128,8 +128,23 @@ fn is_float(k: &PropKind) -> bool {
     matches!(k, PropKind::Float)
 }
 
+fn read_checked(vm: &Vm, o: ObjRef, name: &str) -> Result<Value, VmError> {
+    let c = class_of(vm, o)?;
+    if vm.parity == ParityMode::Off
+        && let Some(p) = vm.space.prop(c, name)
+        && vm.defs.is_skipped_or_inherited(&vm.space, o, p)
+    {
+        return Err(NotYet::not_read(
+            format!("{UNIT}: {}.{name} was skipped when decoded", class_path(vm, c)),
+            RECORD_GAPS,
+        )
+        .into());
+    }
+    read(vm, o, name)
+}
+
 fn int_of(vm: &Vm, o: ObjRef, name: &str) -> Result<i32, VmError> {
-    match read(vm, o, name)? {
+    match read_checked(vm, o, name)? {
         Value::Int(i) => Ok(i),
         other => Err(script(format!("{}.{name} holds {}, not an int", class_path(vm, class_of(vm, o)?), other.kind_name()))),
     }
@@ -138,7 +153,7 @@ fn int_of(vm: &Vm, o: ObjRef, name: &str) -> Result<i32, VmError> {
 /// The component pass (section 2; module notes): checks only, it writes nothing for an empty list.
 fn component_pass(vm: &Vm, component: ObjRef) -> Result<(), VmError> {
     declared(vm, component, "MorphSets", array_of(is_object))?;
-    let sets = elements(&read(vm, component, "MorphSets")?, "MorphSets")?;
+    let sets = elements(&read_checked(vm, component, "MorphSets")?, "MorphSets")?;
     if sets.iter().any(|s| object_of(s).is_some()) {
         return Err(NotYet::not_ported(MORPH_SETS, RECORD).into());
     }
@@ -162,8 +177,8 @@ pub fn plan(vm: &Vm, component: ObjRef, tree: ObjRef, tick_tag: i32, ticks: usiz
     declared(vm, component, "SkeletalMesh", is_object)?;
     let tag = tick_tag.wrapping_add(2);
     let base = Arrays { init_tag, ticks, tag: tick_tag.wrapping_add(1), ..Arrays::default() };
-    let mesh = object_of(&read(vm, component, "SkeletalMesh")?);
-    let lists = elements(&read(vm, tree, "SkelControlLists")?, "SkelControlLists")?;
+    let mesh = object_of(&read_checked(vm, component, "SkeletalMesh")?);
+    let lists = elements(&read_checked(vm, tree, "SkelControlLists")?, "SkelControlLists")?;
     let (Some(mesh), false) = (mesh, lists.is_empty()) else {
         return Ok(base);
     };
@@ -216,25 +231,33 @@ fn build(vm: &Vm, skeleton: &Rc<ReferenceSkeleton>, lists: &[Value], mut out: Ar
                 tags.insert(c, tag);
                 out.listed.push(c);
             }
-            if truth(&read(vm, c, "bPostPhysicsController")?) {
+            if truth(&read_checked(vm, c, "bPostPhysicsController")?) {
                 if out.post.is_empty() {
                     out.post = vec![NO_LIST; bones];
                 }
                 out.post[bone] = byte;
                 break;
             }
-            next = object_of(&read(vm, c, "NextControl")?);
+            next = object_of(&read_checked(vm, c, "NextControl")?);
         }
     }
     Ok(out)
 }
 
-/// A template control reached must declare the three control fields with their kinds (its residency is the copy's
-/// gather's check).
+/// A template control reached must declare the three control fields with their kinds and be resident.
 fn control_fields(vm: &Vm, c: ObjRef) -> Result<(), VmError> {
     declared(vm, c, "ControlTickTag", is_int)?;
     declared(vm, c, "NextControl", is_object)?;
     declared(vm, c, "bPostPhysicsController", |k| matches!(k, PropKind::Bool))?;
+    let entry = vm.space.heap.get(c)?;
+    let short = vm.space.classes.get_layout(entry.class).is_some_and(|l| entry.slots.len() < l.slot_count() as usize);
+    if short || vm.defs.is_unloaded(&vm.space, c) || vm.defs.is_failed(&vm.space, c) {
+        return Err(NotYet::not_ported(
+            "the per-bone control arrays: a skeletal control the store has not loaded",
+            RECORD_GAPS,
+        )
+        .into());
+    }
     Ok(())
 }
 

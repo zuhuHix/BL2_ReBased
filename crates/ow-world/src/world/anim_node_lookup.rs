@@ -42,7 +42,7 @@
 //! No `AnimTreeTemplate` answers None for the four lookups, false for `bUsingFootIK` and an empty `SlotNodes` (the
 //! note's rule 5).
 
-use ow_core::{DetMap, NotYet};
+use ow_core::{DetMap, NotYet, ParityMode};
 use ow_object::ids::{ClassId, NameId, ObjRef, PropAddr};
 use ow_object::layout::PropKind;
 use ow_object::value::Value;
@@ -116,6 +116,13 @@ fn get(vm: &Vm, o: ObjRef, name: &str) -> Result<Value, VmError> {
     if decl.array_dim != 1 {
         return Err(script(format!("{}.{name} has array_dim {}, expected scalar (1)", class_text(vm, class), decl.array_dim)));
     }
+    if vm.parity == ParityMode::Off && vm.defs.is_skipped_or_inherited(&vm.space, o, p) {
+        return Err(NotYet::not_read(
+            format!("{}: {}.{name} was skipped when decoded", super::body_composition::UNIT, class_text(vm, class)),
+            RECORD_GAPS,
+        )
+        .into());
+    }
     Ok(vm.space.read(o, PropAddr::scalar(p))?.clone())
 }
 
@@ -186,6 +193,7 @@ fn kept(vm: &Vm, found: Option<ObjRef>, kept_as: &str) -> Result<Option<ObjRef>,
 
 /// Reads `pawn.CurrentStance` when declared on `pawn`'s class; returns `Ok(None)` when absent or `None`.
 fn stance_of(vm: &Vm, pawn: ObjRef) -> Result<Option<ObjRef>, VmError> {
+    let pawn = need(vm, pawn)?;
     let class = vm.space.heap.get(pawn)?.class;
     let Some(p) = vm.space.prop(class, "CurrentStance") else {
         return Ok(None);
@@ -198,6 +206,13 @@ fn stance_of(vm: &Vm, pawn: ObjRef) -> Result<Option<ObjRef>, VmError> {
             decl.kind.kind_name(),
             decl.array_dim
         )));
+    }
+    if vm.parity == ParityMode::Off && vm.defs.is_skipped_or_inherited(&vm.space, pawn, p) {
+        return Err(NotYet::not_read(
+            format!("{}: {}.CurrentStance was skipped when decoded", super::body_composition::UNIT, class_text(vm, class)),
+            RECORD_GAPS,
+        )
+        .into());
     }
     match vm.space.read(pawn, PropAddr::scalar(p))? {
         Value::Object(o) => Ok(*o),

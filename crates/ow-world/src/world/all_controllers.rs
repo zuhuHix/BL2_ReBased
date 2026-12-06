@@ -15,7 +15,7 @@
 
 use std::rc::Rc;
 
-use ow_core::NotYet;
+use ow_core::{NotYet, ParityMode};
 use ow_object::ids::{ObjRef, PropAddr};
 use ow_object::layout::PropKind;
 use ow_object::value::Value;
@@ -42,6 +42,9 @@ fn link(vm: &Vm, o: ObjRef, name: &str) -> Result<Option<ObjRef>, VmError> {
     let decl = vm.space.classes.decl(p).ok_or_else(|| bad(format!("{name} has no declaration")))?;
     if decl.array_dim != 1 || !matches!(decl.kind, PropKind::Object { .. }) {
         return Err(bad(format!("{name} is not declared as a scalar object (array_dim {})", decl.array_dim)));
+    }
+    if vm.parity == ParityMode::Off && vm.defs.is_skipped_or_inherited(&vm.space, o, p) {
+        return Err(NotYet::not_read(format!("{WHAT}: {name} was skipped when decoded"), RECORD_GAPS).into());
     }
     match vm.space.read(o, PropAddr::scalar(p))? {
         Value::Object(x) => Ok(*x),
@@ -94,7 +97,12 @@ fn all_controllers() -> IteratorFn {
             }
         }
         let guard: ow_vm::api::IteratorGuard = Rc::new(move |vm: &Vm| {
-            if chain(vm, world)? != copy {
+            let now = match chain(vm, world) {
+                Ok(now) => now,
+                Err(VmError::NotYet(n)) => return Err(n.after_partial_writes().into()),
+                Err(e) => return Err(e),
+            };
+            if now != copy {
                 return Err(NotYet::not_ported(CHANGED, RECORD_GAPS).after_partial_writes().into());
             }
             Ok(())

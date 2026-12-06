@@ -16,7 +16,7 @@
 //! `check_call`, the record is spent, and the script runs. Refusals come before the step's first write. Reference
 //! records nothing.
 
-use ow_core::{DetMap, NotYet};
+use ow_core::{DetMap, NotYet, ParityMode};
 use ow_object::ids::ObjRef;
 use ow_object::value::Value;
 use ow_vm::api::Vm;
@@ -69,6 +69,18 @@ fn require_resident(vm: &Vm, obj: ObjRef, what: &'static str) -> Result<(), VmEr
 
 /// The step for `mind`'s pawn (module documentation).
 pub fn run_step(vm: &mut Vm, mind: ObjRef) -> Result<(), VmError> {
+    if vm.parity == ParityMode::Off {
+        let mind_class = vm.space.heap.get(mind)?.class;
+        if let Some(p) = vm.space.prop(mind_class, "MyWillowPawn")
+            && vm.defs.is_skipped_or_inherited(&vm.space, mind, p)
+        {
+            return Err(NotYet::not_read(
+                "the spawn's balance step: MyWillowPawn was skipped when decoded",
+                RECORD_GAPS,
+            )
+            .into());
+        }
+    }
     let Some(pawn) = crate::actors::object(&vm.space, mind, "MyWillowPawn")? else {
         return Ok(());
     };
@@ -79,21 +91,54 @@ pub fn run_step(vm: &mut Vm, mind: ObjRef) -> Result<(), VmError> {
     };
     require_resident(vm, balance, NOT_LOADED)?;
     require_resident(vm, pawn, "the spawn's balance step: a pawn the store has not loaded")?;
+    // Check service borrowability before any potential class-code load so `ServiceBorrowed` returns with 0 loads.
+    if let Some(s) = vm.service::<PendingBalances>() {
+        let _ = s.try_borrow_mut().map_err(|_| borrowed())?;
+    }
     let (class, state) = {
         let p = vm.space.heap.get(pawn)?;
         (p.class, p.state)
     };
-    let Some(f) = vm.find_method(class, "InitializeBalanceDefinitionState", state)? else {
+    let loads_before = vm.class_code_loads();
+    let writes_before = vm.space.heap.committed_writes();
+    let f = match vm.find_loaded_method(class, "InitializeBalanceDefinitionState", state) {
+        Some(found) => found,
+        None => match vm.find_method(class, "InitializeBalanceDefinitionState", state) {
+            Ok(found) => found,
+            Err(VmError::NotYet(n)) if vm.class_code_loads() != loads_before => {
+                return Err(n.after_partial_writes().into());
+            }
+            Err(e) => return Err(e),
+        },
+    };
+    let Some(f) = f else {
         return Err(VmError::Script {
             function: "the spawn's balance step".to_string(),
             message: "the pawn class has no InitializeBalanceDefinitionState".to_string(),
         });
     };
     let args = vec![Value::Object(Some(balance)), Value::Int(-1)];
-    vm.check_call(f, args.clone())?;
-    if let Some(s) = vm.service::<PendingBalances>() {
-        s.try_borrow_mut().map_err(|_| borrowed())?.map.remove(&pawn);
+    if let Err(e) = vm.check_call(f, args.clone()) {
+        return match e {
+            VmError::NotYet(n) if vm.class_code_loads() != loads_before => {
+                Err(n.after_partial_writes().into())
+            }
+            other => Err(other),
+        };
     }
-    vm.call(f, Some(pawn), args)?;
-    Ok(())
+    let mut removed = false;
+    if let Some(s) = vm.service::<PendingBalances>() {
+        removed = s.try_borrow_mut().map_err(|_| borrowed())?.map.remove(&pawn).is_some();
+    }
+    match vm.call(f, Some(pawn), args) {
+        Ok(_) => Ok(()),
+        Err(VmError::NotYet(n))
+            if removed
+                || vm.class_code_loads() != loads_before
+                || vm.space.heap.committed_writes() != writes_before =>
+        {
+            Err(n.after_partial_writes().into())
+        }
+        Err(e) => Err(e),
+    }
 }

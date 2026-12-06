@@ -148,6 +148,14 @@ pub fn get_physx_level(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
         return Err(NotYet::layer_absent(NO_ENGINE, ENGINE_LAYER, RECORD).into());
     };
     let p = level_prop(vm, engine, WHAT)?;
+    let entry = vm.space.heap.get(engine)?;
+    let short = vm.space.classes.get_layout(entry.class).is_some_and(|l| entry.slots.len() < l.slot_count() as usize);
+    if short || vm.defs.is_unloaded(&vm.space, engine) || vm.defs.is_failed(&vm.space, engine) {
+        return Err(NotYet::not_ported(NOT_LOADED, RECORD_GAPS).into());
+    }
+    if vm.parity == ow_core::ParityMode::Off && vm.defs.is_skipped_or_inherited(&vm.space, engine, p) {
+        return Err(NotYet::not_read(format!("{WHAT}: PhysXLevel was skipped when decoded"), RECORD_GAPS).into());
+    }
     match vm.space.read(engine, ow_object::ids::PropAddr::scalar(p))? {
         Value::Int(i) => Ok(Value::Int(*i)),
         other => Err(bad(WHAT, format!("PhysXLevel holds {}, not an int", other.kind_name()))),
@@ -167,6 +175,13 @@ pub fn set_has_physics_asset_instance(c: &mut NativeCall<'_>) -> Result<Value, V
     if short || vm.defs.is_unloaded(&vm.space, component) || vm.defs.is_failed(&vm.space, component) {
         return Err(NotYet::not_ported(NOT_LOADED, RECORD_GAPS).into());
     }
+    if vm.parity == ow_core::ParityMode::Off && vm.defs.is_skipped_or_inherited(&vm.space, component, p_has) {
+        return Err(NotYet::not_read(
+            format!("{SET_WHAT}: bHasPhysicsAssetInstance was skipped when decoded"),
+            RECORD_GAPS,
+        )
+        .into());
+    }
     let current = bool_of(vm.space.read(component, ow_object::ids::PropAddr::scalar(p_has))?, "bHasPhysicsAssetInstance", SET_WHAT)?;
     if current == want {
         return Ok(Value::None);
@@ -184,6 +199,13 @@ pub fn set_has_physics_asset_instance(c: &mut NativeCall<'_>) -> Result<Value, V
         "object",
         SET_WHAT,
     )?;
+    if vm.parity == ow_core::ParityMode::Off && vm.defs.is_skipped_or_inherited(&vm.space, component, p_inst) {
+        return Err(NotYet::not_read(
+            format!("{SET_WHAT}: PhysicsAssetInstance was skipped when decoded"),
+            RECORD_GAPS,
+        )
+        .into());
+    }
     let instance = match vm.space.read(component, ow_object::ids::PropAddr::scalar(p_inst))? {
         Value::Object(o) => *o,
         Value::None => None,
