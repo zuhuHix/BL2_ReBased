@@ -1341,6 +1341,40 @@ fn sol_r2_finding1_all_pellet_traces_complete_before_first_damage_call() {
     assert_eq!(*order_b.borrow(), vec!["trace:0", "trace:1", "damage:0:100", "damage:1:100"]);
 }
 
+/// Sol r3 finding 1: oversized `ProjectilesPerShot` (e.g. `MAX_PELLETS_PER_SHOT + 1` or `i32::MAX`) is refused with a
+/// typed error BEFORE allocating the trace vector, drawing spread RNG, or running any trace/damage callbacks.
+#[test]
+fn sol_r3_finding1_oversized_pellet_count_refused_before_alloc_or_trace() {
+    let mut x = ShotFx::new(ParityMode::Off);
+    let player = x.make("WillowGame.WillowPlayerPawn");
+    let bullet_mode = x.firing_mode_obj(0, None);
+
+    for bad_pellets in [MAX_PELLETS_PER_SHOT + 1, i32::MAX] {
+        let w = x.weapon(bad_pellets, 100.0, 100.0, &[], 1, 10);
+        let before = x.counters();
+        let err = fire_instant_shot(
+            &mut x.vm,
+            w,
+            Some(bullet_mode),
+            Some(player),
+            Some(w),
+            Some(player),
+            None,
+            |_vm, _| panic!("trace_pellet must not run when ProjectilesPerShot exceeds budget"),
+            |_vm, _, _| panic!("take_damage must not run when ProjectilesPerShot exceeds budget"),
+        )
+        .unwrap_err();
+        match err {
+            VmError::Script { function, message } => {
+                assert_eq!(function, "WillowWeapon.InstantFire");
+                assert!(message.contains("exceeds host pellet budget"), "{message}");
+            }
+            other => panic!("expected typed Script budget error for {bad_pellets} pellets, got {other:?}"),
+        }
+        assert_eq!(x.counters(), before, "budget refusal must write, load, and draw nothing");
+    }
+}
+
 /// Sol r1 finding 2: mid-flight removal of an amp modifier (or mutation of `InstantHitDamage`) does NOT alter the
 /// damage of already-fired pellets!
 #[test]

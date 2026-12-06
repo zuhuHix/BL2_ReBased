@@ -176,18 +176,32 @@ impl Run {
         // when the fixture/cooked packages declare them, so parameterized `GetDamageSurfaceTypeFromHit` and impact
         // behaviors receive typed hit data instead of `None`.
         let harness_impact = harness_impact_record(&mut self.world.vm, target_pawn)?;
-        struct PelletHit {
-            result: Result<HitReport, VmError>,
+        struct PelletRecord {
+            regular: Option<Result<HitReport, VmError>>,
             kills: Vec<crate::xp::Kill>,
             drops: Vec<crate::loot::LootDrop>,
             pool_before: f32,
             pool_after: f32,
             level_before: i32,
         }
-        let mut pellet_hits: Vec<PelletHit> = Vec::new();
+        let mut pellet_records: Vec<PelletRecord> = Vec::new();
+        let current_regular: std::cell::RefCell<Option<(Result<HitReport, VmError>, f32, i32)>> =
+            std::cell::RefCell::new(None);
         let mut drops_cursor = self.drops_seen;
         let mut kills_cursor = self.kills_seen;
-        let fired = shot::fire_instant_shot(
+        let mut pellet_pool_before = match &bridge {
+            Some(b) => (b.experience_pool(), b.player_level(&self.world.vm)?),
+            None => (0.0, 0),
+        };
+        // Sol r3 finding 2: snapshot pre-shot state counters so a later-pellet `StepLimit` after any committed write,
+        // kill, loot drop, RNG draw, or load latches `CombatState.partial_commit_stop` at the shot boundary.
+        let pre_writes = self.world.vm.space.heap.committed_writes();
+        let pre_draws = self.world.vm.rng.draws();
+        let pre_loads = self.world.vm.defs.load_transitions() + self.world.vm.class_code_loads();
+        let pre_kills = hit::with_state(&self.world.vm, |st| st.kills.len()).unwrap_or(self.kills_seen);
+        let pre_drops = crate::loot::drop_count(&self.world.vm).unwrap_or(self.drops_seen);
+
+        let fired_res = shot::fire_instant_shot_with_after(
             &mut self.world.vm,
             weapon,
             mode,
@@ -231,12 +245,17 @@ impl Run {
                 let entry_res = match res {
                     Ok(report) => Ok(report),
                     Err(VmError::NotYet(n)) => return Err(VmError::NotYet(n)),
-                    Err(e @ VmError::StepLimit { .. }) => return Err(e),
+                    Err(e @ VmError::StepLimit) => return Err(e),
                     Err(e) if bridge.is_some() => Err(e),
                     Err(e) => return Err(e),
                 };
-                // Sol r2 finding 5: drain kills & loot immediately per pellet so later pellets' drops are attributed
-                // to the pellet that produced them rather than pellet 0.
+                *current_regular.borrow_mut() = Some((entry_res, pool_before, level_before));
+                Ok(())
+            },
+            |vm, _pellet_idx, _outcome| {
+                // Sol r2 finding 5 + Sol r3 finding 3: drain kills & loot right AFTER each pellet's full impact
+                // dispatch (regular damage + `OnAnyImpact` + `ImpactResponses[idx].Behaviors`), including pellets
+                // whose impact response set `bDisableRegularBulletDamage = true`.
                 let _ = crate::loot::observe_off_drop(vm, target_pawn)?;
                 let pellet_drops = crate::loot::drops_from(vm, drops_cursor)?;
                 drops_cursor += pellet_drops.len();
@@ -244,12 +263,17 @@ impl Run {
                     st.kills.get(kills_cursor..).map(<[crate::xp::Kill]>::to_vec).unwrap_or_default()
                 })?;
                 kills_cursor += pellet_kills.len();
-                let pool_after = match &bridge {
-                    Some(b) => b.experience_pool(),
-                    None => 0.0,
+                let (pool_after, level_after) = match &bridge {
+                    Some(b) => (b.experience_pool(), b.player_level(vm)?),
+                    None => (0.0, 0),
                 };
-                pellet_hits.push(PelletHit {
-                    result: entry_res,
+                let (regular, pool_before, level_before) = match current_regular.borrow_mut().take() {
+                    Some((r, pb, lb)) => (Some(r), pb, lb),
+                    None => (None, pellet_pool_before.0, pellet_pool_before.1),
+                };
+                pellet_pool_before = (pool_after, level_after);
+                pellet_records.push(PelletRecord {
+                    regular,
                     kills: pellet_kills,
                     drops: pellet_drops,
                     pool_before,
@@ -258,51 +282,77 @@ impl Run {
                 });
                 Ok(())
             },
-        )?;
+        );
+        let fired = match fired_res {
+            Ok(f) => f,
+            Err(e) => {
+                // Sol r3 finding 2: if a later pellet (or post-write step) hits `StepLimit` after combat state has
+                // already changed, latch the original `StepLimit` on `CombatState.partial_commit_stop` so `Run::apply`
+                // latches its sticky stop, skips the scripted snapshot, and blocks later steps.
+                let state_changed = self.world.vm.space.heap.committed_writes() != pre_writes
+                    || self.world.vm.rng.draws() != pre_draws
+                    || (self.world.vm.defs.load_transitions() + self.world.vm.class_code_loads()) != pre_loads
+                    || hit::with_state(&self.world.vm, |st| st.kills.len() != pre_kills).unwrap_or(false)
+                    || crate::loot::drop_count(&self.world.vm).unwrap_or(pre_drops) != pre_drops
+                    || !pellet_records.is_empty();
+                if matches!(e, VmError::StepLimit) && state_changed {
+                    let _ = hit::with_state(&self.world.vm, |st| {
+                        if st.partial_commit_stop.is_none() {
+                            st.partial_commit_stop = Some(e.clone());
+                        }
+                    });
+                }
+                return Err(e);
+            }
+        };
         self.check_partial_commit_stop()?;
         self.drops_seen = drops_cursor;
         self.kills_seen = kills_cursor;
-        // Capture any trailing drops/kills produced by post-damage impact behaviors after the last pellet's TakeDamage.
-        let _ = crate::loot::observe_off_drop(&mut self.world.vm, target_pawn)?;
-        let trailing_drops = crate::loot::drops_from(&self.world.vm, self.drops_seen)?;
-        self.drops_seen += trailing_drops.len();
-        let trailing_kills = hit::with_state(&self.world.vm, |st| {
-            st.kills.get(self.kills_seen..).map(<[crate::xp::Kill]>::to_vec).unwrap_or_default()
-        })?;
-        self.kills_seen += trailing_kills.len();
-        if let Some(last) = pellet_hits.last_mut() {
-            last.drops.extend(trailing_drops);
-            last.kills.extend(trailing_kills);
-        }
         if fired.pellets_fired == 0 {
             return Ok(r#"{"pellets":0}"#.to_string());
         }
         let mut last_json: Option<String> = None;
         let mut last_loot_json: Option<String> = None;
         let mut last_had_loot = false;
-        for entry in pellet_hits {
-            let report = match entry.result {
-                Ok(r) => r,
-                Err(e) => {
-                    self.script_error(&e);
-                    HitReport::default()
+        for entry in pellet_records {
+            if let Some(regular_res) = entry.regular {
+                let report = match regular_res {
+                    Ok(r) => r,
+                    Err(e) => {
+                        self.script_error(&e);
+                        HitReport::default()
+                    }
+                };
+                let (json, loot_json) = self.record_player_hit_with(
+                    index,
+                    report,
+                    &entry.kills,
+                    &entry.drops,
+                    entry.pool_before,
+                    entry.pool_after,
+                    entry.level_before,
+                    "fire",
+                )?;
+                last_had_loot = loot_json.is_some();
+                if loot_json.is_some() {
+                    last_loot_json = loot_json;
                 }
-            };
-            let (json, loot_json) = self.record_player_hit_with(
-                index,
-                report,
-                &entry.kills,
-                &entry.drops,
-                entry.pool_before,
-                entry.pool_after,
-                entry.level_before,
-                "fire",
-            )?;
-            last_had_loot = loot_json.is_some();
-            if loot_json.is_some() {
-                last_loot_json = loot_json;
+                last_json = Some(json);
+            } else {
+                let loot_json = self.record_impact_only_pellet(
+                    index,
+                    &entry.kills,
+                    &entry.drops,
+                    entry.pool_before,
+                    entry.pool_after,
+                    entry.level_before,
+                    "fire",
+                )?;
+                if loot_json.is_some() {
+                    last_had_loot = false;
+                    last_loot_json = loot_json;
+                }
             }
-            last_json = Some(json);
         }
         if let Some(mut json) = last_json {
             // Retain the last pellet's loot JSON in the fire result if an earlier pellet dropped loot and the final
@@ -314,10 +364,15 @@ impl Run {
             Ok(json)
         } else {
             let batches: usize = fired.outcomes.iter().map(|o| o.behavior_batches_run).sum();
-            Ok(format!(
+            let mut json = format!(
                 r#"{{"pellets":{},"regular_damage_applied":false,"behavior_batches_run":{batches}}}"#,
                 fired.pellets_fired
-            ))
+            );
+            if let Some(loot) = last_loot_json {
+                json.pop();
+                let _ = write!(json, ",\"loot\":{loot}}}");
+            }
+            Ok(json)
         }
     }
 }

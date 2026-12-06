@@ -92,6 +92,9 @@ pub const DAMAGE_SURFACE_INTERFACE: &str = "WillowGame.IDamageSurface";
 pub const IMPACT_DATA_VAR_NAME: &str = "ImpactData";
 /// `EDamageSurfaceType.SURFACE_Default` (returned when `HitActor` is None or does not implement `IDamageSurface`).
 pub const SURFACE_DEFAULT: u8 = 0;
+/// Host work-budget cap for `ProjectilesPerShot` in [`fire_instant_shot`] (prevents OOM or runaway trace loops on
+/// malformed or modded huge pellet counts; Sol r3 finding 1).
+pub const MAX_PELLETS_PER_SHOT: i32 = 256;
 
 /// `FiringModeDefinition.EWillowWeaponFireType` (NATIVE_WEAPON_FIRING.md section 1.1, decoded from the package).
 pub const FIRE_TYPES: [&str; 4] = ["Bullet", "Beam", "Rocket", "HitScan"];
@@ -1014,8 +1017,38 @@ pub fn fire_instant_shot(
     self_object: Option<ObjRef>,
     instigator: Option<ObjRef>,
     event_data: Option<Value>,
+    trace_pellet: impl FnMut(&mut Vm, i32) -> Result<Option<ImpactRecord>, VmError>,
+    take_damage: impl FnMut(&mut Vm, i32, &Shot) -> Result<(), VmError>,
+) -> Result<FiredInstantShot, VmError> {
+    fire_instant_shot_with_after(
+        vm,
+        weapon,
+        mode,
+        shooter,
+        self_object,
+        instigator,
+        event_data,
+        trace_pellet,
+        take_damage,
+        |_vm, _pellet_idx, _outcome| Ok(()),
+    )
+}
+
+/// [`fire_instant_shot`] with an `after_pellet` hook invoked right after each pellet's full impact dispatch
+/// (regular `TakeDamage` + `OnAnyImpact` + `ImpactResponses[idx].Behaviors`, including pellets whose impact response
+/// set `bDisableRegularBulletDamage = true`; Sol r3 finding 3).
+#[allow(clippy::too_many_arguments)]
+pub fn fire_instant_shot_with_after(
+    vm: &mut Vm,
+    weapon: ObjRef,
+    mode: Option<ObjRef>,
+    shooter: Option<ObjRef>,
+    self_object: Option<ObjRef>,
+    instigator: Option<ObjRef>,
+    event_data: Option<Value>,
     mut trace_pellet: impl FnMut(&mut Vm, i32) -> Result<Option<ImpactRecord>, VmError>,
     mut take_damage: impl FnMut(&mut Vm, i32, &Shot) -> Result<(), VmError>,
+    mut after_pellet: impl FnMut(&mut Vm, i32, &BulletImpactOutcome) -> Result<(), VmError>,
 ) -> Result<FiredInstantShot, VmError> {
     if vm.parity != ParityMode::Off {
         return Err(NotYet::not_read(
@@ -1036,6 +1069,16 @@ pub fn fire_instant_shot(
             pellets_fired: 0,
             spread_draws: 0,
             outcomes: Vec::new(),
+        });
+    }
+    // Sol r3 finding 1: enforce host work/allocation budget before sizing trace vectors or running the pellet loop.
+    if tpl.pellets > MAX_PELLETS_PER_SHOT {
+        return Err(VmError::Script {
+            function: "WillowWeapon.InstantFire".to_string(),
+            message: format!(
+                "ProjectilesPerShot {} exceeds host pellet budget ({MAX_PELLETS_PER_SHOT})",
+                tpl.pellets
+            ),
         });
     }
     // For Bullet shots, freeze fire-time per-pellet damage BEFORE the pellet loop so mid-flight changes never alter it.
@@ -1100,6 +1143,7 @@ pub fn fire_instant_shot(
             |vm, s| take_damage(vm, pellet_idx, s),
         )
         .map_err(|e| after_counted_writes(vm, before, e))?;
+        after_pellet(vm, pellet_idx, &out).map_err(|e| after_counted_writes(vm, before, e))?;
         outcomes.push(out);
         if let Some(stop) = super::partial_commit_stop(vm) {
             return Err(stop);

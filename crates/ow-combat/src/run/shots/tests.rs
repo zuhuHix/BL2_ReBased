@@ -1138,3 +1138,251 @@ fn sol_r2_finding5_multi_pellet_loot_attributed_to_killing_pellet_and_retained()
         "fire:0 result JSON must retain the dropped loot: {fire_step}"
     );
 }
+
+/// Sol r3 finding 2: if a later pellet hits `VmError::StepLimit` after earlier pellets already committed damage,
+/// `Run::fire` latches `StepLimit` at the shot boundary so `Run::apply` latches its sticky stop, skips the scripted
+/// snapshot on that step, and blocks subsequent steps from running on partially committed state.
+#[test]
+fn sol_r3_finding2_later_pellet_step_limit_latches_sticky_stop_skips_snapshot_and_blocks_later_steps() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    let (mut run, _dir) = armed_run(ParityMode::Off);
+    run.apply("spawn:ToyPawns/Pawn_Toy:4");
+    run.apply("player:8");
+    let enemy = run.enemy(0).unwrap();
+    set(&mut run.world().vm, enemy.mind, "AIComponent", Value::Object(None)).unwrap();
+
+    let td_calls = Rc::new(Cell::new(0u32));
+    {
+        let tdc = td_calls.clone();
+        run.world()
+            .vm
+            .override_script(
+                "WillowGame.WillowAIPawn.TakeDamage",
+                Rc::new(move |c: &mut ow_vm::api::NativeCall<'_>| {
+                    let n = tdc.get() + 1;
+                    tdc.set(n);
+                    if n == 1 {
+                        // Pellet 0 commits state change cleanly.
+                        let pawn = c.this.unwrap();
+                        let _ = set(c.vm, pawn, "Health", Value::Int(5));
+                        Ok(Value::None)
+                    } else {
+                        // Pellet 1 hits StepLimit directly WITHOUT pre-latching CombatState.partial_commit_stop!
+                        Err(VmError::StepLimit)
+                    }
+                }),
+            )
+            .unwrap();
+    }
+
+    let weapon = toy_weapon(&mut run, 10.0);
+    {
+        let vm = &mut run.world().vm;
+        set(vm, weapon, "ProjectilesPerShot", Value::Int(2)).unwrap();
+        set(vm, weapon, "InstantHitDamageBaseValue", Value::Float(10.0)).unwrap();
+    }
+    let p = parts(&mut run, None, None);
+    run.hold_weapon(weapon, &p).unwrap();
+
+    run.apply("fire:0");
+    assert!(run.failed(), "later-pellet StepLimit must fail fire:0");
+    assert_eq!(td_calls.get(), 2, "pellet 0 succeeded and pellet 1 hit StepLimit");
+    assert!(
+        matches!(run.sticky_stop(), Some(VmError::StepLimit)),
+        "expected latched sticky StepLimit stop, got {:?}",
+        run.sticky_stop()
+    );
+    let rep = run.report(0.0);
+    let fire_step = result_of(&rep, "fire:0");
+    assert!(
+        !fire_step.contains(r#""state":"#),
+        "Run::apply must skip scripted snapshot after latched shot-boundary StepLimit: {fire_step}"
+    );
+
+    // A subsequent step must be blocked immediately by the sticky stop without running TakeDamage again.
+    run.apply("fire:0");
+    assert_eq!(td_calls.get(), 2, "later steps must NOT run on partially committed state");
+}
+
+/// Sol r3 finding 3: when an impact response sets `bDisableRegularBulletDamage = true` and its impact behavior kills
+/// the target and drops loot, both the kill row and the loot rows/JSON are captured and reported.
+#[test]
+fn sol_r3_finding3_impact_only_pellet_behavior_kill_and_loot_are_recorded() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    use ow_object::layout::{PropKind, PropertyDecl};
+    use ow_vm::api::{FunctionDecl, NativePack, Vm};
+
+    let (mut run, _dir) = armed_run(ParityMode::Off);
+    run.apply("spawn:ToyPawns/Pawn_Toy:4");
+    run.apply("player:8");
+    let enemy = run.enemy(0).unwrap();
+    let target_pawn = enemy.pawn;
+    let player_ctrl = run.player(0).unwrap().controller;
+    set(&mut run.world().vm, enemy.mind, "AIComponent", Value::Object(None)).unwrap();
+
+    let beh_calls = Rc::new(Cell::new(0u32));
+    let (beh_obj, resp_sid) = {
+        let vm = &mut run.world().vm;
+        let obj_c = vm.find_class("Engine.Object").unwrap();
+        let decl = |vm: &mut Vm, name: &str, kind: PropKind| {
+            PropertyDecl::new(vm.space.names.intern(name), kind)
+        };
+        let imp_ty = vm.space.classes.define_struct("Engine.Weapon.ImpactInfo", None, vec![]).unwrap();
+        let union_props = vec![
+            decl(vm, "ParameterName", PropKind::Name),
+            decl(vm, "ImpactInfoData", PropKind::Struct(imp_ty)),
+        ];
+        let union_ty = vm
+            .space
+            .classes
+            .define_struct("Engine.BehaviorBase.BehaviorParameterUnion", None, union_props)
+            .unwrap();
+        let bp_props = vec![decl(vm, "Parameters", PropKind::Array(Box::new(PropKind::Struct(union_ty))))];
+        let bp_ty = vm
+            .space
+            .classes
+            .define_struct("Engine.BehaviorBase.BehaviorParameters", None, bp_props)
+            .unwrap();
+        let ki_props = vec![
+            decl(vm, "bIsInitialRunOfThisBehavior", PropKind::Bool),
+            decl(vm, "bShouldReapplyBehavior", PropKind::Bool),
+            decl(vm, "bPauseExecution", PropKind::Bool),
+            decl(vm, "BehaviorFlags", PropKind::Int),
+            decl(vm, "NextExecutionDelayTime", PropKind::Float),
+        ];
+        let ki_ty = vm
+            .space
+            .classes
+            .define_struct("Engine.BehaviorBase.BehaviorKernelInfo", None, ki_props)
+            .unwrap();
+        let bbase_c = vm.space.classes.define("Engine.BehaviorBase", Some(obj_c), vec![]).unwrap();
+        let run_beh_decl = FunctionDecl::native(
+            ow_core::ObjectPath::parse("Engine.BehaviorBase.RunBehaviors").unwrap(),
+            "BehaviorBase.RunBehaviors(array,object,object,object,behaviorparameters)",
+        )
+        .with_owner(bbase_c)
+        .with_params(vec![
+            decl(vm, "Behaviors", PropKind::Array(Box::new(PropKind::Object { class: bbase_c }))),
+            decl(vm, "SelfObject", PropKind::Object { class: obj_c }),
+            decl(vm, "MyInstigatorObject", PropKind::Object { class: obj_c }),
+            decl(vm, "OtherEventParticipantObject", PropKind::Object { class: obj_c }),
+            decl(vm, "EventData", PropKind::Struct(bp_ty)),
+        ]);
+        let run_beh_f = vm.declare_function(run_beh_decl).unwrap();
+        vm.declare_method(bbase_c, "RunBehaviors", None, run_beh_f).unwrap();
+        ow_behavior::kernel::natives::Pack.register(vm).unwrap();
+
+        let beh_c = vm
+            .space
+            .classes
+            .define("Engine.ToyImpactKillBehavior", Some(bbase_c), vec![])
+            .unwrap();
+        let apply_decl = FunctionDecl::native(
+            ow_core::ObjectPath::parse("Engine.ToyImpactKillBehavior.ApplyBehavior").unwrap(),
+            "ToyImpactKillBehavior.ApplyBehavior",
+        )
+        .with_owner(beh_c)
+        .with_params(vec![
+            decl(vm, "SelfObject", PropKind::Object { class: obj_c }),
+            decl(vm, "KernelInfo", PropKind::Struct(ki_ty)).with_flags(0x100),
+            decl(vm, "MyInstigatorObject", PropKind::Object { class: obj_c }),
+            decl(vm, "OtherEventParticipantObject", PropKind::Object { class: obj_c }),
+            decl(vm, "EventData", PropKind::Struct(bp_ty)),
+        ]);
+        let apply_f = vm.declare_function(apply_decl).unwrap();
+        vm.declare_method(beh_c, "ApplyBehavior", None, apply_f).unwrap();
+        let bc = beh_calls.clone();
+        vm.register_native_for(
+            apply_f,
+            Rc::new(move |c: &mut ow_vm::api::NativeCall<'_>| {
+                bc.set(bc.get() + 1);
+                let _ = crate::hit::with_state(c.vm, |st| {
+                    st.kills.push(crate::xp::Kill {
+                        killed: Some(target_pawn),
+                        killed_level: 4,
+                        award: 125.0,
+                        credits: vec![crate::xp::Credit {
+                            controller: player_ctrl,
+                            player_level: 8,
+                            amount: 125,
+                        }],
+                    });
+                });
+                let ls = c.vm.service::<crate::loot::LootState>().unwrap();
+                let mut pool = crate::loot::LootPool::default();
+                pool.pool = "Pool_Impact".to_string();
+                pool.tried = true;
+                pool.returned = true;
+                pool.items = vec![crate::loot::LootItem {
+                    balance: String::new(),
+                    manufacturer: String::new(),
+                    pool: "Pool_Impact".to_string(),
+                    class_name: "ToyImpactLoot".to_string(),
+                    class: None,
+                    level: 4,
+                    drop_on_death: true,
+                    dropped: true,
+                }];
+                ls.borrow_mut().drops.push(crate::loot::LootDrop {
+                    pawn: target_pawn,
+                    stage: 4,
+                    awesome: 0,
+                    below_kill_z: false,
+                    pools: vec![pool],
+                });
+                Ok(Value::None)
+            }),
+        )
+        .unwrap();
+        let beh_obj = vm.instantiate(beh_c, "ImpactKillBeh").unwrap();
+        let _ = vm.find_class("ToyWeaponGame.ToyFiringMode").unwrap();
+        let resp_sid = vm
+            .space
+            .classes
+            .struct_by_path("ToyWeaponGame.ToyFiringMode.BulletImpactEventData")
+            .unwrap();
+        (beh_obj, resp_sid)
+    };
+
+    let weapon = toy_weapon(&mut run, 10.0);
+    let p = parts(&mut run, None, None);
+    run.hold_weapon(weapon, &p).unwrap();
+    let mode = run.held.unwrap().1.unwrap();
+    {
+        let vm = &mut run.world().vm;
+        let mode = crate::hit::access::loaded(vm, mode).unwrap();
+        let mut row = vm.space.classes.struct_defaults(resp_sid).unwrap();
+        assert!(crate::hit::access::set_field(vm, &mut row, "DamageSurfaceType", Value::Byte(0)));
+        assert!(crate::hit::access::set_field(vm, &mut row, "bDisableRegularBulletDamage", Value::Bool(true)));
+        assert!(crate::hit::access::set_field(
+            vm,
+            &mut row,
+            "Behaviors",
+            Value::array(vec![Value::Object(Some(beh_obj))]),
+        ));
+        set(vm, mode, "ImpactResponses", Value::array(vec![row])).unwrap();
+    }
+
+    run.apply("fire:0");
+    let rep = run.report(0.0);
+    assert!(!run.failed(), "impact-only kill+loot fire:0 must succeed: {rep}");
+    assert_eq!(beh_calls.get(), 1);
+    assert!(
+        rep.contains(r#""kill.Toy.L4.p8":{"award":125}"#),
+        "impact-only kill must be reported: {rep}"
+    );
+    assert!(
+        rep.contains(r#""loot.fire.Toy.L4.1.items_dropped":1"#)
+            && rep.contains(r#""loot.fire.Toy.L4.1.Pool_Impact.items":1"#),
+        "impact-only loot rows must be attributed and reported: {rep}"
+    );
+    let fire_step = result_of(&rep, "fire:0");
+    assert!(
+        fire_step.contains(r#""regular_damage_applied":false"#) && fire_step.contains(r#""loot":{"#),
+        "impact-only fire result JSON must include loot: {fire_step}"
+    );
+}

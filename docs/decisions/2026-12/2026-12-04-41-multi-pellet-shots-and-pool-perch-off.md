@@ -1,9 +1,9 @@
 ## 2026-12-04: Multi-pellet shots, impact behaviors, and pool/perch closures in Off
 
 AI-assisted (Antigravity / Gemini 4 Neon). Lane IMPL-MULTI-PELLET-AND-IMPACT-SHOTS (merged with `origin/main`
-`032d78a49b` and hardened for Sol `high` r1 and Sol `medium` r2). Clean room: implemented solely from the own-words
-verification notes `docs/verification/NATIVE_RESOURCE_POOL_GAPS.md` (landed on `main`, sections 2.3 to 2.5, 4.2, and
-4.3) together with the companion unmerged analyst notes `docs/verification/NATIVE_GUN_SHOTS_AND_DIALOG_GROUP.md` (PR
+`032d78a49b` and hardened for Sol `high` r1, Sol `medium` r2, and Sol `medium` r3). Clean room: implemented solely from
+the own-words verification notes `docs/verification/NATIVE_RESOURCE_POOL_GAPS.md` (landed on `main`, sections 2.3 to
+2.5, 4.2, and 4.3) together with the companion unmerged analyst notes `docs/verification/NATIVE_GUN_SHOTS_AND_DIALOG_GROUP.md` (PR
 #845, decision `2026-12-04-23`, sections 1 to 4) and `docs/verification/NATIVE_AI_HOLDS_AND_SCRIPTED_MOVEMENT.md` (PR
 #857, decision `2026-12-04-35`, sections 3, 4, 5, and 6, approved hub rulings R1 and R2). This lane did not read
 `Borderlands2.exe`, `local/analysis/`, Ghidra, or REA. No real-game session was run. **Every rule is UNVERIFIED in the
@@ -26,23 +26,27 @@ running game.** `ParityMode::Reference` is unchanged.
        `scale_pos`/`scale_neg`, `MT_PreAdd` 1, `MT_PostAdd` 2) to split only bonus damage across `ProjectilesPerShot`
        while keeping full `InstantHitDamageBaseValue * scale_factor` for player multi-pellet `Bullet` shots; keeps full
        `InstantHitDamage` for AI, single-pellet, and `HitScan` shots.
-    3. `consume_shot_ammo`, `plan_shot`, `fire_shot_with_ammo`, and `fire_instant_shot`: deducts `ShotCost` once per
-       trigger pull via `AddAmmo(-ShotCost)` (checking `InvManager.bInfiniteAmmo` first so infinite ammo skips reading
-       `ShotCost` and makes zero writes), returns zero pellets (`batch: None` / `pellets_fired: 0`) when
-       `GetFiringModeDefinition()` is `None` while still spending ammo once, collects ALL pellet traces (with
-       `FiringSpread` RNG draws when `Spread > 0`) BEFORE applying any damage or impact behaviors so earlier pellets
-       cannot alter what later pellet traces observe, preserves the fire-time `Shot` snapshot for each `Bullet` pellet
-       so mid-flight amp removal does not alter already-fired pellet damage, enforces trace-before-damage ordering for
-       `HitScan` (`fire_type == 3`) so missed pellets never read `InstantHitDamage`, and stops immediately if a
-       terminal combat stop (`partial_commit_stop`) is latched.
-    4. `run/shots.rs::fire` (`fire:<pawn>`): wired in `ParityMode::Off` to `shot::fire_instant_shot` (multi-pellet
-       loop, absent firing mode returning `{"pellets":0}`, `HitScan`, and `ImpactResponses` / `OnAnyImpact`), supplying
-       a typed harness `ImpactRecord` (`TraceHitInfo` and `ImpactInfo` with `HitActor` / `HitInfo` when declared so
-       parameterized `IDamageSurface.GetDamageSurfaceTypeFromHit` and `"ImpactData"` behaviors receive typed hit data),
-       propagating latched terminal combat stops (`StepLimit` / `partial_commit_stop`) immediately even in bridged runs
-       before impact behaviors or later pellets can run, and draining kills & loot per pellet (retaining loot JSON in
-       the fire result) so later pellets' drops are never attributed to pellet 0. `ParityMode::Reference` is unchanged
-       and single-pellet regular-damage JSON stays identical to `hit`.
+    3. `consume_shot_ammo`, `plan_shot`, `fire_shot_with_ammo`, `fire_instant_shot`, and `fire_instant_shot_with_after`:
+       deducts `ShotCost` once per trigger pull via `AddAmmo(-ShotCost)` (checking `InvManager.bInfiniteAmmo` first so
+       infinite ammo skips reading `ShotCost` and makes zero writes), returns zero pellets (`batch: None` /
+       `pellets_fired: 0`) when `GetFiringModeDefinition()` is `None` while still spending ammo once, guards
+       `ProjectilesPerShot` against host work/allocation budget `MAX_PELLETS_PER_SHOT` (`256`) before allocating or
+       tracing, collects ALL pellet traces (with `FiringSpread` RNG draws when `Spread > 0`) BEFORE applying any damage
+       or impact behaviors so earlier pellets cannot alter what later pellet traces observe, preserves the fire-time
+       `Shot` snapshot for each `Bullet` pellet so mid-flight amp removal does not alter already-fired pellet damage,
+       enforces trace-before-damage ordering for `HitScan` (`fire_type == 3`) so missed pellets never read
+       `InstantHitDamage`, invokes an optional per-pellet post-impact callback, and stops immediately if a terminal
+       combat stop (`partial_commit_stop`) is latched.
+    4. `run/shots.rs::fire` (`fire:<pawn>`): wired in `ParityMode::Off` to `shot::fire_instant_shot_with_after`
+       (multi-pellet loop, absent firing mode returning `{"pellets":0}`, `HitScan`, and `ImpactResponses` /
+       `OnAnyImpact`), supplying a typed harness `ImpactRecord` (`TraceHitInfo` and `ImpactInfo` with `HitActor` /
+       `HitInfo` when declared so parameterized `IDamageSurface.GetDamageSurfaceTypeFromHit` and `"ImpactData"`
+       behaviors receive typed hit data), propagating latched terminal combat stops (`StepLimit` /
+       `partial_commit_stop`) immediately even in bridged runs and latching `StepLimit` at the shot boundary whenever
+       earlier pellets or writes already mutated combat state (so `Run::apply` skips scripted snapshots and blocks
+       later steps), and draining kills & loot after each pellet's full impact dispatch (including pellets with
+       `bDisableRegularBulletDamage = true`) while retaining loot JSON in the fire result. `ParityMode::Reference` is
+       unchanged and single-pellet regular-damage JSON stays identical to `hit`.
     5. `damage_type_for_firing_mode` (also wired into `shot::shot` in `Off`): pure override checking
        `FiringModeDef.DamageTypeDefinition` first (without reading `InstantHitDamageTypeDefinitions` when the override
        is taken), else `InstantHitDamageTypeDefinitions[0]`, else `None`.
@@ -105,11 +109,10 @@ running game.** `ParityMode::Reference` is unchanged.
   - Updated superseded `Off` `NotRead` assertions in `crates/ow-combat/src/run/tests.rs` (4 `apply_class_starting_values`
     tests) and `crates/ow-combat/src/run/shots/tests.rs` (1 `Barrel_OwnType` `Off` branch) while keeping `Reference`
     assertions unchanged.
-- **Verified:** automated `cargo test -p ow-combat -p ow-behavior -p ow-world -p ow-cli` (0 warnings, 0 failures:
-  `ow-behavior` 181 passed, `ow-cli` 239 passed / 8 ignored, `ow-combat` 741 passed / 2 ignored, `ow-world` 904 passed
-  / 7 ignored; 2,065 passed / 0 failed / 17 ignored total), `python tests/crate_edges_test.py` (19/19 OK),
-  `git diff --check`, `git merge-tree --write-tree origin/main HEAD`, `tools/decisions_index.py --check`, and
-  `tools/leak_gate.py`.
+- **Verified:** automated `cargo test -p ow-combat -p ow-cli` (0 warnings, 0 failures: `ow-combat` 744 passed / 2
+  ignored, `ow-cli` 239 passed / 8 ignored; 983 passed / 0 failed / 10 ignored total), `python tests/crate_edges_test.py`
+  (19/19 OK), `git diff --check`, `git merge-tree --write-tree origin/main HEAD`, `tools/decisions_index.py --check`,
+  and `tools/leak_gate.py`.
 - **Not verified:** every rule remains UNVERIFIED in the running game; `Beam`/`Rocket` firing modes, fire modes != 0,
   `DropCombatPerch` D3 projectile gameplay initialization (`WillowProjectile.InitFromDefinition` / `Init`), rigid-body
   projectile impulse physics, and live `IInstanceData` `"CombatPerch"` visual attachment snapping remain

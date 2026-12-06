@@ -2752,6 +2752,59 @@ impl Run {
         Ok((result, loot_json))
     }
 
+    /// Records kills and loot produced by an impact-only pellet (whose impact response set
+    /// `bDisableRegularBulletDamage = true`, so no regular `HitReport` ran; Sol r3 finding 3).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn record_impact_only_pellet(
+        &mut self,
+        index: usize,
+        kills: &[crate::xp::Kill],
+        drops: &[crate::loot::LootDrop],
+        pool_before: f32,
+        pool_after: f32,
+        level_before: i32,
+        row: &str,
+    ) -> Result<Option<String>, VmError> {
+        let (pawn, row_class, level) = {
+            let s = &self.pawns[index];
+            (s.enemy.pawn, s.row_class.clone(), s.level)
+        };
+        let bridge = self.bridge.clone();
+        for kill in kills {
+            if kill.killed != Some(pawn) {
+                continue;
+            }
+            let player_level = kill.credits.first().map_or(level_before, |c| c.player_level);
+            let mut id = format!("kill.{row_class}.L{level}.p{player_level}");
+            if !self.kill_tag.is_empty() {
+                let _ = write!(id, ".{}", self.kill_tag);
+            }
+            let credit = match &bridge {
+                Some(_) if !kill.credits.is_empty() => Some(player::credit(pool_before, pool_after)?),
+                _ => None,
+            };
+            self.kill_rows.push(KillRow {
+                id,
+                award: f64::from(kill.award),
+                credit,
+            });
+        }
+        let has_pawn_drops = drops.iter().any(|d| d.pawn == pawn);
+        if !has_pawn_drops {
+            return Ok(None);
+        }
+        let key = if row == "hit" {
+            format!("{row_class}{level}")
+        } else {
+            format!("{row}:{row_class}{level}")
+        };
+        let count = self.hit_counts.entry(key).or_insert(0);
+        *count += 1;
+        let id = format!("{row}.{row_class}.L{level}.{count}");
+        let key = id.strip_prefix("hit.").unwrap_or(&id).to_string();
+        Ok(self.record_loot_drops(pawn, &key, drops))
+    }
+
     fn record_loot_drops(&mut self, pawn: ObjRef, key: &str, drops: &[crate::loot::LootDrop]) -> Option<String> {
         let mut text = None;
         for drop in drops.iter().filter(|d| d.pawn == pawn) {
