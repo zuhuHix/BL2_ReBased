@@ -438,7 +438,7 @@ impl Fx {
             &mut space,
             "Engine.AttributeDefinitionMultiContext",
             base,
-            vec![],
+            vec![("MultiContextResolver", obj_kind(object))],
         );
         let definition = class(
             &mut space,
@@ -456,6 +456,10 @@ impl Fx {
         let resolvers: Vec<(&str, Vec<(&str, PropKind)>)> = vec![
             (
                 "Engine.ObjectPropertyAttributeValueResolver",
+                vec![("PropertyName", PropKind::Name)],
+            ),
+            (
+                "Engine.ReadOnlyObjectPropertyAttributeValueResolver",
                 vec![("PropertyName", PropKind::Name)],
             ),
             (

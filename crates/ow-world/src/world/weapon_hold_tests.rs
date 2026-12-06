@@ -133,13 +133,13 @@ impl Fx {
     }
 }
 
-fn not_read(e: VmError) -> String {
+fn layer_absent(e: VmError) -> String {
     match e {
         VmError::NotYet(n) => {
-            assert_eq!((n.missing, n.record), (Missing::NotRead, RECORD));
+            assert_eq!((n.missing, n.record), (Missing::LayerAbsent(RESIDENCY_LAYER), RECORD_GAPS));
             n.what.to_string()
         }
-        other => panic!("expected NotYet, got {other:?}"),
+        other => panic!("expected NotYet LayerAbsent(ow-defs), got {other:?}"),
     }
 }
 
@@ -263,7 +263,7 @@ fn the_parent_s_answer_is_re_read() {
     let lazy_default = x.lazy(x.hold, "LazyParentDefault");
     let parent = x.body("Parent3", &[], Some(lazy_default), None);
     let child = x.body("Child4", &[Some(own)], None, Some(parent));
-    assert_eq!(not_read(x.ask(child, "A", Some(tz), true, true).unwrap_err()), HOLD_NOT_LOADED, "read before its fields");
+    assert_eq!(layer_absent(x.ask(child, "A", Some(tz), true, true).unwrap_err()), HOLD_NOT_LOADED, "read before its fields");
     // With no own candidate the returned default is not read: no refusal.
     let empty = x.body("Child5", &[], None, Some(parent));
     assert_eq!(x.ask(empty, "A", Some(tz), true, true).unwrap(), Some(lazy_default));
@@ -289,19 +289,19 @@ fn none_entries_are_skipped() {
     assert_eq!(x.ask(b, "A", None, false, false).unwrap(), Some(a));
 }
 
-/// Test 8: a lazy entry, a lazy parent or a lazy receiver: the not-loaded `NotRead`, nothing loaded. The entry check
-/// comes before any field of it is read: a lazy entry ahead of the match refuses.
+/// Test 8: a lazy entry, a lazy parent or a lazy receiver: the not-loaded `LayerAbsent("ow-defs")` refusal, nothing
+/// loaded. The entry check comes before any field of it is read: a lazy entry ahead of the match refuses.
 #[test]
-fn a_lazy_receiver_entry_or_parent_is_not_read() {
+fn a_lazy_receiver_entry_or_parent_is_layer_absent() {
     let mut x = fx();
     let lazy_body = x.lazy(x.body, "LazyBody");
-    assert_eq!(not_read(x.ask(lazy_body, "A", None, true, true).unwrap_err()), NOT_LOADED);
+    assert_eq!(layer_absent(x.ask(lazy_body, "A", None, true, true).unwrap_err()), NOT_LOADED);
     let lazy_hold = x.lazy(x.hold, "LazyHold");
     let a = x.hold("A", "A", None);
     let b = x.body("Body", &[Some(lazy_hold), Some(a)], None, None);
-    assert_eq!(not_read(x.ask(b, "A", None, false, true).unwrap_err()), HOLD_NOT_LOADED);
+    assert_eq!(layer_absent(x.ask(b, "A", None, false, true).unwrap_err()), HOLD_NOT_LOADED);
     let child = x.body("Child", &[], None, Some(lazy_body));
-    assert_eq!(not_read(x.ask(child, "A", None, true, true).unwrap_err()), NOT_LOADED);
+    assert_eq!(layer_absent(x.ask(child, "A", None, true, true).unwrap_err()), NOT_LOADED);
 }
 
 /// Test 9: malformed declarations are `VmError::Script` naming the field.
@@ -331,6 +331,18 @@ fn malformed_declarations_are_script_errors() {
     let bare = x.vm.space.classes.define("Test.BareBody", Some(object), props).unwrap();
     let b = x.vm.space.alloc(bare, "Bare", None, Origin::Runtime).unwrap();
     assert!(script_message(x.ask(b, "A", None, true, true).unwrap_err()).contains("declares no DefaultWeaponHoldDef"));
+
+    // Static-array declaration (`array_dim != 1`) is rejected as malformed.
+    let mut static_holds = decl(&mut x.vm, "WeaponHoldDefs", PropKind::Array(Box::new(PropKind::Object { class: object })));
+    static_holds.array_dim = 2;
+    let props = vec![
+        decl(&mut x.vm, "WeaponActionParentClass", PropKind::Object { class: object }),
+        decl(&mut x.vm, "DefaultWeaponHoldDef", PropKind::Object { class: object }),
+        static_holds,
+    ];
+    let static_body = x.vm.space.classes.define("Test.StaticBody", Some(object), props).unwrap();
+    let sb = x.vm.space.alloc(static_body, "StaticBody", None, Origin::Runtime).unwrap();
+    assert!(script_message(x.ask(sb, "A", None, true, true).unwrap_err()).contains("WeaponHoldDefs"));
 }
 
 /// Test 10: a parent chain that loops is `VmError::Script` (the port's guard).
@@ -387,12 +399,12 @@ fn the_first_person_lookup_is_the_same_rule_on_the_first_person_fields() {
     let lazy = x.vm.space.alloc_stand_in(x.hold, "LazyHold", Origin::Default { class: x.hold }).unwrap();
     let b = x.body("WithLazy", &[Some(lazy)], None, None);
     match x.ask(b, "A", None, false, true) {
-        Err(VmError::NotYet(n)) => assert_eq!((n.missing, &*n.what), (Missing::NotRead, FIRST_PERSON_HOLD_NOT_LOADED)),
+        Err(VmError::NotYet(n)) => assert_eq!((n.missing, &*n.what), (Missing::LayerAbsent(RESIDENCY_LAYER), FIRST_PERSON_HOLD_NOT_LOADED)),
         other => panic!("{other:?}"),
     }
     let lazy_body = x.vm.space.alloc_stand_in(x.body, "LazyBody", Origin::Default { class: x.body }).unwrap();
     match x.ask(lazy_body, "A", None, false, true) {
-        Err(VmError::NotYet(n)) => assert_eq!(&*n.what, FIRST_PERSON_NOT_LOADED),
+        Err(VmError::NotYet(n)) => assert_eq!((n.missing, &*n.what), (Missing::LayerAbsent(RESIDENCY_LAYER), FIRST_PERSON_NOT_LOADED)),
         other => panic!("{other:?}"),
     }
     let r = fx_with(ParityMode::Reference, true);

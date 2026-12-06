@@ -9,12 +9,23 @@
 use ow_object::ids::ObjRef;
 
 use crate::api::{AttrError, EvalCx, ValueResolver};
-use crate::eval::{conditional_value, required};
+use crate::eval::{conditional_value, preflight_conditional_on, required, resident_field_strict};
 use crate::registry::AttributeSystem;
 
 pub(crate) struct Conditional;
 
 impl ValueResolver for Conditional {
+    fn preflight_read_on(
+        &self,
+        sys: &AttributeSystem,
+        resolver: ObjRef,
+        context: ObjRef,
+        cx: &mut EvalCx<'_>,
+    ) -> Result<(), AttrError> {
+        let expressions = resident_field_strict(cx, resolver, "ValueExpressions")?;
+        preflight_conditional_on(sys, &expressions, context, cx)
+    }
+
     fn value(
         &self,
         sys: &AttributeSystem,

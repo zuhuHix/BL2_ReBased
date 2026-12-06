@@ -1,25 +1,25 @@
-//! Owner: lane IMPL-GET-FUNC-NAME (decision 2026-11-19-178, number pending). `Object.GetFuncName()`, the stock UE3 Core
-//! native that answers the name of the script function calling it. AI-assisted (Claude Code).
+//! Owner: lane IMPL-GET-FUNC-NAME (decision 2026-11-19-178), completed by lane IMPL-HOLDS-AND-FUNC-NAME-GAPS
+//! (decision 2026-12-05-62). `Object.GetFuncName()`, the stock UE3 Core native that returns the name of the active
+//! script call frame's execution node. AI-assisted (Antigravity).
 //!
-//! **The rule** (public UE3 semantics, not a Gearbox rule; no analyst note): a static final native whose answer is
-//! the name of the function whose frame executes the call, the innermost script function running. On slice link 9,
-//! `LiftActionSkill.OnSelectedTarget` passes it as the event name of
-//! `BehaviorKernel.ActivateBehaviorEventFromScript`, so the answer there is `OnSelectedTarget`. **UNVERIFIED** in the
-//! running game.
+//! **Clean room.** Implemented from `docs/verification/NATIVE_HOLDS_AND_FUNC_NAME_GAPS.md` §1 (PR `#932`, decision
+//! `2026-12-05-60`) alone; this lane did not read the executable. **UNVERIFIED in the running game.**
 //!
-//! **Off only** (Reference keeps its stub policy: the C++ VM has no binding), first-wins. Write-free: it reads the
-//! VM's stack of running script functions and the name table. Refusals, each `NotYet { NotRead }` (review r1 of #564):
-//! - no script function running (a native called from outside bytecode): [`NO_FRAME`];
-//! - the innermost frame is a state's code (the interpreter's state-code flag, set only by W5-STATES'
-//!   `declare_state_code`; review r2 of #564: the flag is the only test, not the path's spelling): its name in the
-//!   game is the state's, which the port does not guess ([`STATE_CODE`]);
-//! - the innermost frame's function is not declared in the VM: [`UNKNOWN`].
-//!
-//! The name is the function path's last component (`ObjectPath::name`, which splits at `.` and `:`).
+//! **Off only** (`ParityMode::Reference` keeps its stub policy: the C++ VM has no binding), first-wins.
+//! Zero `NotRead` stops remain in this module:
+//! - Empty script call stack (`vm.code.stack` empty): returns `'None'` (`NameId::NONE`) with zero heap or name-table
+//!   mutations.
+//! - Active script function frame (including state-scoped functions and ordinary functions whose name
+//!   happens to be `<state code>`): returns the function path's leaf name (`ObjectPath::name`).
+//! - Active state-code frame (flagged by `declare_state_code` with path `<state_path>.<state code>`):
+//!   strips `.<state code>` and returns `<state_path>`'s leaf name (after the last `.` or `:`); a malformed
+//!   state-code path lacking a non-empty parent state segment returns `VmError::Script` with zero mutations.
+//! - Undeclared frame `FuncId` on `vm.code.stack`: returns `VmError::Script` with zero mutations.
 
 use std::rc::Rc;
 
-use ow_core::{NotYet, ParityMode};
+use ow_core::ParityMode;
+use ow_object::ids::NameId;
 use ow_object::value::Value;
 
 use crate::api::{NativeCall, Vm};
@@ -28,15 +28,9 @@ use crate::error::VmError;
 /// The native key.
 pub const KEY: &str = "Object.GetFuncName()";
 /// The record of the rule.
-pub const RECORD: &str = "public UE3 Object.GetFuncName";
-/// The `NotYet { NotRead }` with no script function running.
-pub const NO_FRAME: &str =
-    "Object.GetFuncName with no script function running (its answer outside a script frame is not read)";
-
-/// The `NotYet { NotRead }` inside state code.
-pub const STATE_CODE: &str = "GetFuncName: inside state code";
-/// The `NotYet { NotRead }` for a frame whose function the VM does not declare.
-pub const UNKNOWN: &str = "GetFuncName: the running function is not declared in the VM";
+pub const RECORD: &str = "docs/verification/NATIVE_HOLDS_AND_FUNC_NAME_GAPS.md";
+/// The suffix `declare_state_code` appends to a state's path.
+const STATE_CODE_SUFFIX: &str = ".<state code>";
 
 /// Binds `Object.GetFuncName()` in Off, unless another pack bound it first.
 pub(crate) fn register(vm: &mut Vm) -> Result<(), VmError> {
@@ -49,15 +43,33 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), VmError> {
 /// The rule (module documentation).
 pub(crate) fn get_func_name(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     let Some(&f) = c.vm.code.stack.last() else {
-        return Err(NotYet::not_read(NO_FRAME, RECORD).into());
+        return Ok(Value::Name(NameId::NONE));
     };
-    if crate::interp::is_state_code(c.vm, f) {
-        return Err(NotYet::not_read(STATE_CODE, RECORD).into());
-    }
     let Some(decl) = c.vm.function(f) else {
-        return Err(NotYet::not_read(UNKNOWN, RECORD).into());
+        return Err(VmError::Script {
+            function: KEY.to_string(),
+            message: format!("GetFuncName: running frame {f:?} is not declared in the VM"),
+        });
     };
-    let name = decl.path.name().to_string();
+    let name = if crate::interp::is_state_code(c.vm, f) {
+        let full = decl.path.as_str();
+        let Some(parent) = full.strip_suffix(STATE_CODE_SUFFIX) else {
+            return Err(VmError::Script {
+                function: KEY.to_string(),
+                message: format!("GetFuncName: state-code frame path '{full}' has no '{STATE_CODE_SUFFIX}' suffix"),
+            });
+        };
+        let leaf = parent.rsplit(['.', ':']).next().unwrap_or("");
+        if leaf.is_empty() {
+            return Err(VmError::Script {
+                function: KEY.to_string(),
+                message: format!("GetFuncName: state-code frame path '{full}' has no parent state name"),
+            });
+        }
+        leaf.to_string()
+    } else {
+        decl.path.name().to_string()
+    };
     let id = match c.vm.space.names.find(&name) {
         Some(id) => id,
         None => c.vm.space.names.intern(&name),
@@ -70,9 +82,10 @@ mod tests {
     use std::rc::Rc;
 
     use ow_attr::AttributeSystem;
-    use ow_core::{Missing, ObjectPath, ParityMode};
+    use ow_core::{ObjectPath, ParityMode};
     use ow_defs::DefStore;
     use ow_object::heap::ObjectSpace;
+    use ow_object::ids::NameId;
     use ow_object::value::Value;
 
     use super::*;
@@ -106,26 +119,24 @@ mod tests {
         vm.code.stack.clear();
     }
 
-    /// With no script function running, the named `NotRead`; the heap is unchanged.
+    /// With no script function running, returns `'None'` (`NameId::NONE`) with zero heap or name-table mutations.
     #[test]
-    fn with_no_script_frame_it_is_not_read() {
+    fn with_no_script_frame_it_returns_none_name() {
         let mut vm = vm(ParityMode::Off);
         let native = vm.declare_function(FunctionDecl::native(ObjectPath::parse("Core.Object.GetFuncName").unwrap(), KEY)).unwrap();
         let heap = format!("{:?}", vm.space.heap);
+        let names = format!("{:?}", vm.space.names);
         let mut c = NativeCall::new(&mut vm, native, None, Vec::new());
-        match get_func_name(&mut c).unwrap_err() {
-            VmError::NotYet(n) => {
-                assert_eq!(n.missing, Missing::NotRead);
-                assert_eq!(n.what, NO_FRAME);
-                assert_eq!(n.record, RECORD);
-            }
-            other => panic!("{other:?}"),
-        }
+        let got = get_func_name(&mut c).unwrap();
+        assert_eq!(got, Value::Name(NameId::NONE));
+        assert_eq!(vm.space.names.text(NameId::NONE), "None");
         assert_eq!(format!("{:?}", vm.space.heap), heap);
+        assert_eq!(format!("{:?}", vm.space.names), names, "zero name-table mutations");
     }
 
-    /// Review r1 of #564: a state-scoped function answers its own name; state code is the named `NotRead`, not a
-    /// made-up name; a frame whose function the VM does not declare is `NotRead` too.
+    /// State-scoped functions answer their own name; state code answers the state's own leaf name; an ordinary
+    /// function spelled `<state code>` still answers `<state code>`; malformed state-code paths and undeclared
+    /// frame `FuncId`s return `VmError::Script` with zero heap or name-table mutations.
     #[test]
     fn state_functions_state_code_and_unknown_frames() {
         let mut vm = vm(ParityMode::Off);
@@ -143,6 +154,22 @@ mod tests {
             ow_script::function::FunctionInfo::default(),
         )
         .unwrap();
+        let bad_state_code = crate::interp::declare_state_code(
+            &mut vm,
+            0,
+            object,
+            "Toy.ToySkill.MalformedNoSuffix",
+            ow_script::function::FunctionInfo::default(),
+        )
+        .unwrap();
+        let empty_parent_state_code = crate::interp::declare_state_code(
+            &mut vm,
+            0,
+            object,
+            "<state code>",
+            ow_script::function::FunctionInfo::default(),
+        )
+        .unwrap();
         let spelled = vm
             .declare_function(FunctionDecl::script(ObjectPath::parse("Toy.ToySkill.OtherState.<state code>").unwrap()))
             .unwrap();
@@ -151,26 +178,33 @@ mod tests {
         let mut c = NativeCall::new(&mut vm, native, None, Vec::new());
         let Value::Name(n) = get_func_name(&mut c).unwrap() else { panic!() };
         assert_eq!(vm.space.names.text(n), "OnToyEvent", "a state-scoped function, past the ':'");
+        // State code returns the running state's leaf name (`ToyState`).
         vm.code.stack.push(state_code);
-        let names = format!("{:?}", vm.space.names);
         let mut c = NativeCall::new(&mut vm, native, None, Vec::new());
-        match get_func_name(&mut c).unwrap_err() {
-            VmError::NotYet(n) => assert_eq!((n.missing, n.what.as_ref()), (Missing::NotRead, STATE_CODE)),
-            other => panic!("{other:?}"),
-        }
-        assert_eq!(format!("{:?}", vm.space.names), names, "no name-table write before the refusal");
+        let Value::Name(n) = get_func_name(&mut c).unwrap() else { panic!() };
+        assert_eq!(vm.space.names.text(n), "ToyState", "state code returns the state's own leaf name");
         vm.code.stack.pop();
+        // Malformed state-code paths fail with VmError::Script and zero name-table mutations.
+        for bad in [bad_state_code, empty_parent_state_code] {
+            vm.code.stack.push(bad);
+            let names = format!("{:?}", vm.space.names);
+            let mut c = NativeCall::new(&mut vm, native, None, Vec::new());
+            assert!(matches!(get_func_name(&mut c), Err(VmError::Script { .. })));
+            assert_eq!(format!("{:?}", vm.space.names), names, "zero name-table mutations on malformed state code");
+            vm.code.stack.pop();
+        }
+        // Ordinary function spelled `<state code>` is not flagged as state code and keeps `<state code>`.
         vm.code.stack.push(spelled);
         let mut c = NativeCall::new(&mut vm, native, None, Vec::new());
         let Value::Name(n) = get_func_name(&mut c).unwrap() else { panic!() };
         assert_eq!(vm.space.names.text(n), "<state code>", "an ordinary function is answered, whatever its spelling");
+        // Undeclared synthetic FuncId fails with VmError::Script and zero name-table mutations.
         vm.code.stack.clear();
         vm.code.stack.push(ow_object::ids::FuncId::new(9_999));
+        let names = format!("{:?}", vm.space.names);
         let mut c = NativeCall::new(&mut vm, native, None, Vec::new());
-        match get_func_name(&mut c).unwrap_err() {
-            VmError::NotYet(n) => assert_eq!((n.missing, n.what.as_ref()), (Missing::NotRead, UNKNOWN)),
-            other => panic!("{other:?}"),
-        }
+        assert!(matches!(get_func_name(&mut c), Err(VmError::Script { .. })));
+        assert_eq!(format!("{:?}", vm.space.names), names, "zero name-table mutations on undeclared FuncId");
         vm.code.stack.clear();
     }
 

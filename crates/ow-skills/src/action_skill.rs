@@ -320,6 +320,75 @@ fn pawn_of(vm: &mut Vm, o: ObjRef) -> Result<Option<ObjRef>, VmError> {
     Ok(None)
 }
 
+/// Strictly load-free residency check for Off child evaluators: refuses unloaded, failed, or short-slot handles as
+/// `NotYet { NotRead }` without triggering a definition store load.
+fn ensure_resident_off(vm: &Vm, o: ObjRef, what: &str) -> Result<(), VmError> {
+    let entry = vm.space.heap.get(o)?;
+    let short = vm
+        .space
+        .classes
+        .get_layout(entry.class)
+        .is_some_and(|l| entry.slots.len() < l.slot_count() as usize);
+    if vm.defs.is_unloaded(&vm.space, o) || vm.defs.is_failed(&vm.space, o) || short {
+        let name = vm
+            .defs
+            .handle_path(o)
+            .unwrap_or_else(|| ow_attr::eval::object_path(&vm.space, o));
+        return Err(NotYet::not_read(
+            format!("{what}: {name} is an unloaded handle (a load is a write)"),
+            crate::skills::RECORD_CONSTRAINTS,
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// Plain scalar (`array_dim == 1`) property read on a resident object in Off (loads nothing).
+fn resident_prop_off(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<Option<Value>, VmError> {
+    ensure_resident_off(vm, o, what)?;
+    let class = vm.space.heap.get(o)?.class;
+    let Some(p) = vm.space.prop(class, name) else {
+        return Ok(None);
+    };
+    if !vm.space.classes.decl(p).is_some_and(|d| d.array_dim == 1) {
+        return Err(script_error(
+            what,
+            format!(
+                "{}.{name} is not a scalar property (array_dim != 1)",
+                ow_attr::eval::class_path(&vm.space, o)
+            ),
+        ));
+    }
+    if vm.defs.is_skipped_or_inherited(&vm.space, o, p) {
+        return Err(NotYet::not_read(
+            format!(
+                "{what}: {}.{name} was skipped during decode",
+                ow_attr::eval::class_path(&vm.space, o)
+            ),
+            crate::skills::RECORD_CONSTRAINTS,
+        )
+        .into());
+    }
+    Ok(Some(
+        vm.space
+            .read(o, ow_object::ids::PropAddr::scalar(p))?
+            .clone(),
+    ))
+}
+
+/// Required property read on a resident object in Off (loads nothing).
+fn resident_need_off(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<Value, VmError> {
+    resident_prop_off(vm, o, name, what)?.ok_or_else(|| {
+        script_error(
+            what,
+            format!(
+                "{} has no property {name}",
+                ow_attr::eval::class_path(&vm.space, o)
+            ),
+        )
+    })
+}
+
 fn this(c: &NativeCall<'_>, what: &str) -> Result<ObjRef, VmError> {
     c.this
         .ok_or_else(|| script_error(what, "called without an object"))
@@ -571,13 +640,17 @@ impl NativePack for Pack {
             vm,
             state,
             Rc::new(move |c: &mut NativeCall<'_>| {
+                if c.vm.parity == ow_core::ParityMode::Off {
+                    return effects_lifecycle::calculate_state_off(c);
+                }
                 let me = this(c, state)?;
                 let activation = matches!(c.arg(0)?, Value::Bool(true));
                 Ok(Value::Byte(calculate_state(c.vm, me, activation)?.byte()))
             }),
         )?;
         // AttributeExpressionEvaluator.Evaluate(ContextSource): its one expression, as EvaluateExpressions (And of one)
-        // with no override source (NATIVE_ATTRIBUTES.md section 11).
+        // with no override source (NATIVE_ATTRIBUTES.md section 11). Off checks residency and runs load-free when
+        // `RequireResidentEvaluators` is active, and marks partial writes if a lazy load commits before a refusal.
         bind(
             vm,
             attr_eval,
@@ -586,6 +659,54 @@ impl NativePack for Pack {
                 let source = arg_obj(c, 0)?;
                 let require_resident =
                     ow_inventory::equip::particle_effect::RequireResidentEvaluators::is_active(c.vm);
+                if c.vm.parity == ow_core::ParityMode::Off {
+                    return effects_lifecycle::with_partial_writes(c.vm, |vm| {
+                        if !require_resident {
+                            if vm.defs.is_unloaded(&vm.space, me) {
+                                let r = vm.defs.ensure_loaded(&mut vm.space, me);
+                                vm.log.extend(vm.defs.take_log());
+                                r?;
+                            }
+                            if let Some(src) = source
+                                && vm.defs.is_unloaded(&vm.space, src)
+                            {
+                                let r = vm.defs.ensure_loaded(&mut vm.space, src);
+                                vm.log.extend(vm.defs.take_log());
+                                r?;
+                            }
+                        }
+                        ensure_resident_off(vm, me, attr_eval)?;
+                        if let Some(src) = source {
+                            ensure_resident_off(vm, src, attr_eval)?;
+                        }
+                        if require_resident {
+                            ow_world::world::component_setters::check_not_skipped(
+                                vm,
+                                me,
+                                "Expression",
+                                attr_eval,
+                                ow_inventory::equip::particle_effect::RECORD,
+                            )?;
+                        }
+                        let e = resident_need_off(vm, me, "Expression", attr_eval)?;
+                        let data = expr_data(vm, &e)?;
+                        let sys = vm.attrs.clone();
+                        if require_resident {
+                            let unit = ow_attr::eval::no_rng_unit()
+                                .or_else(ow_attr::eval::no_script_unit)
+                                .or_else(ow_attr::eval::load_free_unit)
+                                .unwrap_or(ow_inventory::equip::particle_effect::GET_PARTICLE_EFFECT);
+                            let holds = ow_attr::eval::no_rng_read_only_load_free(unit, || {
+                                let mut cx = EvalCx::new(&mut *vm);
+                                sys.expressions_hold_resident(&[data], ExprMode::And, source, None, &mut cx)
+                            })?;
+                            return Ok(Value::Bool(holds));
+                        }
+                        let mut cx = EvalCx::new(&mut *vm);
+                        let holds = sys.expressions_hold(&[data], ExprMode::And, source, None, &mut cx)?;
+                        Ok(Value::Bool(holds))
+                    });
+                }
                 if require_resident {
                     ow_world::world::component_setters::check_not_skipped(
                         c.vm,
@@ -598,17 +719,15 @@ impl NativePack for Pack {
                 let e = need(c.vm, me, "Expression")?;
                 let data = expr_data(c.vm, &e)?;
                 let sys = c.vm.attrs.clone();
-                if require_resident {
-                    for op in [data.attribute_operand1, data.attribute_operand2].into_iter().flatten() {
-                        sys.preflight_read_resident(op, &mut EvalCx::new(&mut *c.vm))?;
-                    }
-                }
                 let mut cx = EvalCx::new(&mut *c.vm);
                 let holds = if require_resident {
-                    ow_attr::eval::load_free(
-                        ow_inventory::equip::particle_effect::GET_PARTICLE_EFFECT,
-                        || sys.expressions_hold(&[data], ExprMode::And, source, None, &mut cx),
-                    )?
+                    let unit = ow_attr::eval::no_rng_unit()
+                        .or_else(ow_attr::eval::no_script_unit)
+                        .or_else(ow_attr::eval::load_free_unit)
+                        .unwrap_or(ow_inventory::equip::particle_effect::GET_PARTICLE_EFFECT);
+                    ow_attr::eval::no_rng_read_only_load_free(unit, || {
+                        sys.expressions_hold_resident(&[data], ExprMode::And, source, None, &mut cx)
+                    })?
                 } else {
                     sys.expressions_hold(&[data], ExprMode::And, source, None, &mut cx)?
                 };
@@ -640,10 +759,8 @@ impl NativePack for Pack {
                     )
                     .into());
                 }
-                Ok(Value::Bool(matches!(
-                    need(c.vm, me, "bNotInVehicle")?,
-                    Value::Bool(true)
-                )))
+                let not_in = need(c.vm, me, "bNotInVehicle")?;
+                Ok(Value::Bool(matches!(not_in, Value::Bool(true))))
             }),
         )?;
         // HealthStateExpressionEvaluator.Evaluate:
@@ -730,7 +847,9 @@ impl NativePack for Pack {
         register_cast_trace(vm)?;
         register_cast_class_achievement(vm)?;
         register_cast_add_modifier(vm)?;
-        refresh::register(vm)
+        // `effects_lifecycle::register` owns `Skill.Refresh` / `Skill.ForceRefresh` (superseding `refresh::register`
+        // with full non-empty `SkillEffects` context-refresh support, zero duplicate keys / zero native shadows).
+        effects_lifecycle::register(vm)
     }
 }
 
@@ -1324,7 +1443,12 @@ pub mod flag_expression;
 /// `ActionSkill.GetBehaviorProviderDefinition` in Off (lane IMPL-GET-BEHAVIOR-PROVIDER-DEFINITION).
 pub mod provider_definition;
 
-/// `Skill.Refresh` / `Skill.ForceRefresh` and `ActionSkillArchetype` completion in Off (`#835` section 4).
+/// `Skill.Refresh` context tail, constraint evaluation, `CompoundExpressionEvaluator`, skill/manager lifecycle, and
+/// headless Off presentation stand-ins (`NATIVE_SKILL_EFFECTS_AND_CONSTRAINTS.md`, decision `2026-12-04-24`), Off only.
+pub mod effects_lifecycle;
+
+/// `Skill.Refresh` / `Skill.ForceRefresh` and `ActionSkillArchetype` completion in Off (`#835` section 4; superseded
+/// on `Pack::register` by [`effects_lifecycle`]).
 pub mod refresh;
 
 #[cfg(test)]
@@ -1346,3 +1470,41 @@ mod sm_component_tests;
 mod attach_component_tests;
 #[cfg(test)]
 mod class_achievement_tests;
+
+#[cfg(test)]
+mod effects_lifecycle_tests;
+
+#[cfg(test)]
+mod resident_prop_array_dim_tests {
+    use super::*;
+    use ow_attr::AttributeSystem;
+    use ow_core::ParityMode;
+    use ow_defs::DefStore;
+    use ow_object::heap::{ObjectSpace, Origin};
+    use ow_object::layout::{PropKind, PropertyDecl};
+
+    #[test]
+    fn resident_prop_off_rejects_static_array_property_write_free() {
+        let mut space = ObjectSpace::new();
+        let obj_cls = space.classes.define("Core.Object", None, vec![]).unwrap();
+        let mut decl = PropertyDecl::new(space.names.intern("SkillEffect"), PropKind::Bool);
+        decl.array_dim = 2;
+        let bad_cls = space
+            .classes
+            .define("Test.StaticSkillProp", Some(obj_cls), vec![decl])
+            .unwrap();
+        let obj = space.alloc(bad_cls, "BadSkill", None, Origin::Runtime).unwrap();
+        let vm = Vm::new(
+            space,
+            DefStore::new_empty(),
+            Rc::new(AttributeSystem::new_empty()),
+            ParityMode::Off,
+        );
+        let before = vm.space.heap.committed_writes();
+        match resident_prop_off(&vm, obj, "SkillEffect", "Test.ResidentPropOff") {
+            Err(VmError::Script { message, .. }) => assert!(message.contains("array_dim"), "{message}"),
+            other => panic!("expected VmError::Script for static-array SkillEffect, got {other:?}"),
+        }
+        assert_eq!(vm.space.heap.committed_writes(), before, "static-array refusal must be write-free");
+    }
+}

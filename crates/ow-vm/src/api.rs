@@ -873,8 +873,8 @@ impl Vm {
         crate::interp::find_function_if_any(self, path)
     }
 
-    /// The declared function at `path`, if any (paths compare case-insensitively).
-    pub(crate) fn declared_function(&self, path: &str) -> Option<FuncId> {
+    /// The declared function at `path`, if any (paths compare case-insensitively; reads only, loads nothing).
+    pub fn declared_function(&self, path: &str) -> Option<FuncId> {
         ObjectPath::parse(path)
             .ok()
             .and_then(|p| self.function_by_path.get(&p).copied())
@@ -1841,6 +1841,15 @@ impl AttrWorld for Vm {
             .get_layout(class)
             .map(|l| l.path().as_str().to_string())
             .unwrap_or_default();
+        if let Some(unit) = ow_attr::eval::no_script_unit() {
+            return Err(NotYet::not_ported(
+                format!(
+                    "{unit}: scripted context resolver {class_path}.GetAttributeContext cannot run during load-free, script-free preflight"
+                ),
+                "NATIVE_ATTRIBUTES.md section 5",
+            )
+            .into());
+        }
         let function = self.find_method(class, "GetAttributeContext", None)?;
         let Some(function) = function.filter(|f| self.function(*f).is_some_and(|d| !d.is_native())) else {
             return Err(NotYet::not_read(

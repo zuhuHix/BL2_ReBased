@@ -35,16 +35,19 @@
 //!   goes on the end of the array as it stands after that evaluation. Reads give the entry's `Value` / `BaseValue`;
 //!   the chain's previous value is ignored. The writes are [`add`], [`remove`] and [`set_base`] on
 //!   [`Storage::Noun`], with the recompute of section 5 and no change notification.
-//! - **The providers' arrays** (note section 10, lane IMPL-NOUN-REPLICATION, decision 2026-11-19-212, coded from
-//!   section 10 alone; analyst lane ANALYST-NOUN-REPLICATION, not this thread). The classes read, each by its exact
-//!   class path: `WillowPawn`, `WillowAIPawn`, `WillowPlayerPawn` and `WillowPlayerReplicationInfo` hand over
-//!   `NounState` on authority (`Role` 3) and `ReplicatedNouns` always (20 slots, `NumReplicatedNouns`, the change call
-//!   sets `bNetDirty`); `GearboxMind` hands over `NounState` on authority and no replicated array; `WillowWeapon`
-//!   hands over `NounState` always and no replicated array. Their fields and count are preflighted before `d` is
-//!   evaluated (section 10.5, steps 4 to 6), each failure an `AttrError::BadData` with the note's text.
-//! - **An unread class** (any other class declaring `NounState`, `WillowMind` among them) keeps the strategy-0 path
-//!   above, with no `Role` test. Strategy 1 or 2 on it, or a write to one of its entries with a replicated slot, is
-//!   `NotYet { NotRead }` (section 10.5, step 3).
+//! - **The providers' arrays** (note section 10, lane IMPL-NOUN-REPLICATION, decision 2026-11-19-212; step 3 closed by
+//!   lane IMPL-ATTR-RESOLVER-GAPS from `NATIVE_ATTR_RESOLVER_GAPS.md` section 6, clean room). All 12 cooked classes
+//!   across the four `INounAttributeProvider` hierarchies are listed by exact class path: `WillowPawn`,
+//!   `WillowPlayerPawn`, `WillowAIPawn`, `WillowAICranePawn`, `DeployableTurretActor`, and
+//!   `WillowPlayerReplicationInfo` hand over `NounState` on authority (`Role` 3) and `ReplicatedNouns` always (20
+//!   slots, `NumReplicatedNouns`, the change call sets `bNetDirty`); `GearboxMind` and `WillowMind` hand over
+//!   `NounState` on authority and no replicated array; `WillowWeapon`, `WillowVehicleWeapon`, `WillowTurretWeapon`,
+//!   and `WillowBuzzAxeWeapon` hand over `NounState` always and no replicated array. Their fields and count are
+//!   preflighted before `d` is evaluated (section 10.5, steps 4 to 6), each failure an `AttrError::BadData` with the
+//!   note's text.
+//! - **An unread class** (any synthetic/custom class outside those 12 cooked classes declaring `NounState`) keeps the
+//!   strategy-0 path above, with no `Role` test. Strategy 1 or 2 on it, or a write to one of its entries with a
+//!   replicated slot, is `NotYet { NotRead }` (section 10.5, step 3).
 //! - **Strategy 1 or 2 on a read class:** a pawn or a replication info on authority creates a missing entry with a
 //!   replicated slot (section 10.3: `d`, the count read again, the slot and `bNetDirty`, then the `NounState`
 //!   append; no slot when the 20 are taken); off authority it reads `ReplicatedNouns` alone and writes nothing. A
@@ -75,7 +78,7 @@ use crate::api::{
 };
 use crate::eval::{
     byte, class_path, elements, ensure_loaded, evaluate_value, field, name as name_of, number,
-    object, property, required,
+    object, preflight_value_on, property, required, resident_field_strict,
 };
 use crate::registry::AttributeSystem;
 use crate::stack::{CombineForm, NumKind};
@@ -176,19 +179,23 @@ fn reference_read(
 // Off mode: the noun store (module documentation, "Off mode")
 // ---------------------------------------------------------------------------------------------------------------
 
-/// The noun-provider classes the note reads (section 10.2), each by its exact class path, and what each hands over.
+/// The noun-provider hierarchies read (`NATIVE_NOUN_ATTRIBUTES.md` section 10.2, closed across all cooked subclasses
+/// by `NATIVE_ATTR_RESOLVER_GAPS.md` section 6.1; UNVERIFIED in game), and what each hands over.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Provider {
-    /// `WillowPawn`, `WillowAIPawn`, `WillowPlayerPawn`: `NounState` on authority, `ReplicatedNouns` always.
+    /// `WillowPawn` hierarchy (`WillowPawn`, `WillowPlayerPawn`, `WillowAIPawn`, `WillowAICranePawn`,
+    /// `DeployableTurretActor`, and script subclasses): `NounState` on authority, `ReplicatedNouns` always.
     Pawn,
-    /// `WillowPlayerReplicationInfo`: as a pawn.
+    /// `WillowPlayerReplicationInfo` hierarchy: as a pawn.
     ReplicationInfo,
-    /// `GearboxMind`: `NounState` on authority, no replicated array.
+    /// `GearboxMind` hierarchy (`GearboxMind`, `WillowMind`, and subclasses): `NounState` on authority, no replicated
+    /// array.
     Mind,
-    /// `WillowWeapon`: `NounState` always, no replicated array.
+    /// `WillowWeapon` hierarchy (`WillowWeapon`, `WillowVehicleWeapon`, `WillowTurretWeapon`, `WillowBuzzAxeWeapon`,
+    /// and subclasses): `NounState` always, no replicated array.
     Weapon,
-    /// Any other class that declares `NounState` (`WillowMind` among them): today's strategy-0 path, and strategies 1
-    /// and 2 refused (section 10.5).
+    /// Any synthetic/custom class declaring `NounState` outside the four read hierarchies: strategy-0 path without
+    /// `Role` check, strategies 1 and 2 refused (section 10.5, step 3).
     Unread,
 }
 
@@ -203,14 +210,22 @@ impl Provider {
     }
 }
 
-/// The classes read (section 10.2, "each by its exact class").
-const READ_CLASSES: [(&str, Provider); 6] = [
+/// Every cooked `INounAttributeProvider` class across all four hierarchies (`NATIVE_NOUN_ATTRIBUTES.md` section 10.2,
+/// closed across all remaining cooked subclasses by `NATIVE_ATTR_RESOLVER_GAPS.md` section 6.1; matched by exact
+/// class path).
+const READ_CLASSES: [(&str, Provider); 12] = [
     ("WillowGame.WillowPawn", Provider::Pawn),
     ("WillowGame.WillowAIPawn", Provider::Pawn),
     ("WillowGame.WillowPlayerPawn", Provider::Pawn),
+    ("WillowGame.WillowAICranePawn", Provider::Pawn),
+    ("WillowGame.DeployableTurretActor", Provider::Pawn),
     ("WillowGame.WillowPlayerReplicationInfo", Provider::ReplicationInfo),
     ("GearboxFramework.GearboxMind", Provider::Mind),
+    ("WillowGame.WillowMind", Provider::Mind),
     ("WillowGame.WillowWeapon", Provider::Weapon),
+    ("WillowGame.WillowVehicleWeapon", Provider::Weapon),
+    ("WillowGame.WillowTurretWeapon", Provider::Weapon),
+    ("WillowGame.WillowBuzzAxeWeapon", Provider::Weapon),
 ];
 
 /// `ROLE_Authority`.
@@ -300,26 +315,36 @@ fn declared(space: &ObjectSpace, context: ObjRef, name: &str) -> Result<PropId, 
 
 /// Preflight steps 4 and 5 (section 10.5) on a read class: the declarations, the `Role` byte and the count. Reads
 /// only.
-fn shape(space: &ObjectSpace, context: ObjRef, provider: Provider, state: PropId) -> Result<Shape, AttrError> {
+fn shape(
+    space: &ObjectSpace,
+    defs: Option<&ow_defs::DefStore>,
+    context: ObjRef,
+    provider: Provider,
+    state: PropId,
+) -> Result<Shape, AttrError> {
     let path = class_path(space, context);
     let mistyped = |field: &str, what: &str| diag(format!("{path}.{field} is not {what}"));
     let role = declared(space, context, "Role")?;
+    crate::eval::check_skipped_prop_off(space, defs, context, role, "Role", NOTE)?;
     let decl = space.classes.decl(role).ok_or(LayoutError::NotAProperty(role))?;
-    if !matches!(decl.kind, PropKind::Byte { .. }) || decl.array_dim > 1 {
+    if !matches!(decl.kind, PropKind::Byte { .. }) || decl.array_dim != 1 {
         return Err(mistyped("Role", "a byte"));
     }
+    crate::eval::check_skipped_prop_off(space, defs, context, state, NOUN_STATE, NOTE)?;
     let decl = space.classes.decl(state).ok_or(LayoutError::NotAProperty(state))?;
-    let state_ok = match &decl.kind {
-        PropKind::Array(inner) => {
-            matches!(inner.as_ref(), PropKind::Struct(s) if struct_name(space, *s) == "NounAttributeState")
-        }
-        _ => false,
-    };
+    let state_ok = decl.array_dim == 1
+        && match &decl.kind {
+            PropKind::Array(inner) => {
+                matches!(inner.as_ref(), PropKind::Struct(s) if struct_name(space, *s) == "NounAttributeState")
+            }
+            _ => false,
+        };
     if !state_ok {
         return Err(mistyped(NOUN_STATE, "an array of NounAttributeState"));
     }
     let replicated = if provider.replicated() {
         let nouns = declared(space, context, "ReplicatedNouns")?;
+        crate::eval::check_skipped_prop_off(space, defs, context, nouns, "ReplicatedNouns", NOTE)?;
         let decl = space.classes.decl(nouns).ok_or(LayoutError::NotAProperty(nouns))?;
         let ok = matches!(&decl.kind, PropKind::Struct(s) if struct_name(space, *s) == "ReplicatedNounAttributeState")
             && decl.array_dim == CAPACITY;
@@ -327,13 +352,15 @@ fn shape(space: &ObjectSpace, context: ObjRef, provider: Provider, state: PropId
             return Err(mistyped("ReplicatedNouns", "a fixed array of 20 ReplicatedNounAttributeState"));
         }
         let num = declared(space, context, "NumReplicatedNouns")?;
+        crate::eval::check_skipped_prop_off(space, defs, context, num, "NumReplicatedNouns", NOTE)?;
         let decl = space.classes.decl(num).ok_or(LayoutError::NotAProperty(num))?;
-        if !matches!(decl.kind, PropKind::Int) || decl.array_dim > 1 {
+        if !matches!(decl.kind, PropKind::Int) || decl.array_dim != 1 {
             return Err(mistyped("NumReplicatedNouns", "an int"));
         }
         let dirty = declared(space, context, "bNetDirty")?;
+        crate::eval::check_skipped_prop_off(space, defs, context, dirty, "bNetDirty", NOTE)?;
         let decl = space.classes.decl(dirty).ok_or(LayoutError::NotAProperty(dirty))?;
-        if !matches!(decl.kind, PropKind::Bool) || decl.array_dim > 1 {
+        if !matches!(decl.kind, PropKind::Bool) || decl.array_dim != 1 {
             return Err(mistyped("bNetDirty", "a bool"));
         }
         Some(Replicated { nouns, num, dirty, count: count_of(space, context, num)? })
@@ -431,7 +458,7 @@ fn set_field(space: &ObjectSpace, v: &mut Value, name: &str, x: Value) -> Result
         ) => false,
         _ => true,
     };
-    if !fits || decl.array_dim > 1 {
+    if !fits || decl.array_dim != 1 {
         return Err(bad(format!(
             "struct {} field {name} is a {}, which does not take a {}",
             layout.path().as_str(),
@@ -574,7 +601,7 @@ fn locate(
         .into());
     }
     let (provider, shape) = {
-        let space = cx.world.parts().space;
+        let crate::api::WorldParts { space, defs, .. } = cx.world.parts();
         let provider = provider_of(space, context);
         // Step 3: an unread class with strategy 1 or 2.
         if provider == Provider::Unread && strategy != 0 {
@@ -583,7 +610,7 @@ fn locate(
         // Steps 4 and 5: the fields and the count of a read class.
         let shape = match provider {
             Provider::Unread => None,
-            _ => Some(shape(space, context, provider, state)?),
+            _ => Some(shape(space, defs.as_deref(), context, provider, state)?),
         };
         (provider, shape)
     };
@@ -693,6 +720,13 @@ fn locate(
         precheck(space, context, PropAddr::scalar(state), &items_value, NOUN_STATE)?;
         (slot_write, items, index)
     };
+    if let Some(unit) = crate::eval::load_free_unit() {
+        return Err(NotYet::not_read(
+            format!("{unit}: NounAttributeValueResolver entry creation (a noun write is a write)"),
+            NOTE,
+        )
+        .into());
+    }
     cx.note_writes();
     let space = cx.world.parts().space;
     if let Some((r, count, addr, entry)) = slot_write {
@@ -785,7 +819,7 @@ fn plan(
             let strategy = byte("ReplicationStrategy", field(space, &e, "ReplicationStrategy")?)?;
             return Err(unread_refusal(space, owner, strategy));
         }
-        let replicated = shape(space, owner, provider, state)?.replicated;
+        let replicated = shape(space, None, owner, provider, state)?.replicated;
         check_slot(space, owner, &e, replicated)?;
         target = replicated;
     }
@@ -896,6 +930,50 @@ pub(crate) fn set_base(
 }
 
 impl ValueResolver for Noun {
+    fn preflight_read_on(
+        &self,
+        sys: &AttributeSystem,
+        resolver: ObjRef,
+        context: ObjRef,
+        cx: &mut EvalCx<'_>,
+    ) -> Result<(), AttrError> {
+        let default = resident_field_strict(cx, resolver, "DefaultValue")?;
+        preflight_value_on(sys, &default, context, cx)?;
+        if mode(cx) == ParityMode::Reference {
+            let ai_class = crate::eval::read_only_load_free("preflight_init_resident_on", || {
+                match property(cx, context, "AIClass")? {
+                    Some(v) => object("AIClass", &v),
+                    None => Ok(None),
+                }
+            })?;
+            if let Some(ai_class) = ai_class {
+                let starting = crate::eval::read_only_load_free("preflight_init_resident_on", || {
+                    property(cx, ai_class, "AttributeStartingValues")
+                })?;
+                if let Some(starting) = starting {
+                    let attr = crate::eval::read_only_load_free("preflight_init_resident_on", || {
+                        attribute(cx, resolver)
+                    })?;
+                    let chosen = {
+                        let space = cx.world.parts().space;
+                        let mut chosen = None;
+                        for entry in elements("AttributeStartingValues", &starting)? {
+                            if object("Attribute", field(space, entry, "Attribute")?)? == Some(attr) {
+                                chosen = Some(field(space, entry, "BaseValue")?.clone());
+                                break;
+                            }
+                        }
+                        chosen
+                    };
+                    if let Some(data) = chosen {
+                        preflight_value_on(sys, &data, context, cx)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn value(
         &self,
         sys: &AttributeSystem,

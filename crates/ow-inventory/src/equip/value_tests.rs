@@ -160,7 +160,8 @@ impl Toy {
             decl(&mut s, "NormalizedInstantHitDamage", PropKind::Struct(aid)),
             decl(&mut s, "NormalizedMeleeDamage", PropKind::Struct(aid)),
         ];
-        let definition = s.classes.define("Test.Definition", Some(object), definition).unwrap();
+        let def_base = s.classes.define("Engine.WillowInventoryDefinition", Some(object), vec![]).unwrap();
+        let definition = s.classes.define("Test.Definition", Some(def_base), definition).unwrap();
         s.classes.define("WillowGame.MissionItemDefinition", Some(definition), vec![]).unwrap();
         let part = vec![decl(&mut s, "Rarity", PropKind::Struct(aid)), decl(&mut s, "MonetaryValueMod", obj.clone())];
         s.classes.define("Test.Part", Some(object), part).unwrap();
@@ -182,7 +183,7 @@ impl Toy {
                 decl(s, "MonetaryValue", PropKind::Int),
             ]
         };
-        let inventory = s.classes.define("WillowGame.WillowInventory", Some(object), vec![]).unwrap();
+        let inventory = s.classes.define("Engine.WillowInventory", Some(object), vec![]).unwrap();
         let mut wf = fields(&mut s, wdata);
         for (name, stack) in NORMALIZED_FIELDS {
             let kind = if stack { objs.clone() } else { PropKind::Float };
