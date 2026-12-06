@@ -143,7 +143,9 @@ pub(crate) fn read(vm: &Vm, object: ObjRef, name: &str) -> Result<Option<Value>,
                     format!("{} declares {name} with array_dim != 1", ow_attr::eval::class_path(&vm.space, object)),
                 ));
             }
-            check_not_skipped(vm, object, p, name, name, RECORD_GAPS)?;
+            if vm.parity == ow_core::ParityMode::Off {
+                check_not_skipped(vm, object, p, name, name, RECORD_GAPS)?;
+            }
             Ok(Some(vm.space.read(object, PropAddr::scalar(p))?.clone()))
         }
         None => Ok(None),

@@ -50,16 +50,20 @@ use ow_object::layout::{PropKind, PropertyDecl};
 use ow_object::value::{StructValue, Value};
 use ow_vm::api::{NativeCall, NativeFn, Vm};
 use ow_vm::error::VmError;
+use ow_world::query::WorldQuery;
 use ow_world::world::anim_node_lookup::NO_TICK_LIST;
 use ow_world::world::component_setters::after_writes;
 
 use crate::bleed_natives::HeadlessPresentation;
 use crate::hit::{bind_fn, this};
+use crate::reset_ai::PopulationMaster;
 
 /// Primary analyst note for the 13 newly read L13 tail natives.
 pub const RECORD: &str = "docs/verification/NATIVE_L13_INJURED_TAIL.md";
-/// Analyst note for `AIComponent.ForceRemoveTarget`.
+/// Analyst note for `AIComponent.ForceRemoveTarget` (`NATIVE_AI_MELEE.md` + `NATIVE_ADD_HIT_LOCATION.md` §3.2).
 pub const RECORD_AI_MELEE: &str = "docs/verification/NATIVE_AI_MELEE.md";
+/// Reconciled `AIComponent.ForceRemoveTarget` Off contract (`NATIVE_ADD_HIT_LOCATION.md` §3.2, decision `2026-12-05-32`).
+pub const RECORD_FORCE_REMOVE_TARGET: &str = "docs/verification/NATIVE_ADD_HIT_LOCATION.md";
 /// Analyst note for `WillowPlayerController.GetHUDMovie` and `PlayUIAkEvent`.
 pub const RECORD_CONTROLLER_HELPERS: &str = "docs/verification/NATIVE_CONTROLLER_HELPERS.md";
 /// Analyst note for `PrimitiveComponent.SetOwnerNoSee` deferred reattach rules.
@@ -293,6 +297,21 @@ fn read_obj(vm: &Vm, obj: ObjRef, name: &str, what: &str) -> Result<(PropId, Opt
         other => Err(script_err(
             what,
             format!("{name}: expected object, found {}", other.kind_name()),
+        )),
+    }
+}
+
+fn read_obj_or_iface(vm: &Vm, obj: ObjRef, name: &str, what: &str) -> Result<(PropId, Option<ObjRef>), VmError> {
+    let (prop, decl) = scalar_prop(vm, obj, name, what)?;
+    if !matches!(decl.kind, PropKind::Object { .. } | PropKind::Interface { .. }) {
+        return Err(script_err(what, format!("{name}: expected object or interface property")));
+    }
+    match vm.space.read(obj, PropAddr::scalar(prop))? {
+        Value::Object(o) | Value::Interface(o) => Ok((prop, *o)),
+        Value::None => Ok((prop, None)),
+        other => Err(script_err(
+            what,
+            format!("{name}: expected object or interface, found {}", other.kind_name()),
         )),
     }
 }
@@ -1727,27 +1746,420 @@ fn psc_activate_system_native(c: &mut NativeCall<'_>) -> Result<Value, VmError> 
     Ok(Value::None)
 }
 
-/// `GearboxFramework.AIComponent.ForceRemoveTarget(Actor Target)` (`NATIVE_AI_MELEE.md`).
+/// Refuses write-free with `NotRead` whenever a declared property on `obj` (including cooked archetype/CDO skips,
+/// skipped nested struct fields inside `obj`'s property, or effective per-slot taints inherited through runtime
+/// copies/templates, unless subsequently cleared by a whole-property write) was skipped during decode so a skipped tag
+/// can never silently fall back to its default `None`/`0` and authorize a local removal.
+fn ensure_not_skipped(vm: &Vm, obj: ObjRef, name: &str, what: &str) -> Result<(), VmError> {
+    let cls = vm.space.heap.get(obj)?.class;
+    let Some(prop) = vm.space.prop(cls, name) else {
+        return Ok(());
+    };
+    if vm.defs.is_skipped_or_inherited(&vm.space, obj, prop) {
+        return Err(NotYet::not_read(
+            format!("{what}: {name} was skipped when decoded"),
+            RECORD_FORCE_REMOVE_TARGET,
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// Reads an optional object/interface property if declared on `obj`, checking residency and skipped-tag status
+/// load-free before trusting a default `None`.
+fn read_opt_obj_checked(
+    vm: &Vm,
+    obj: ObjRef,
+    name: &str,
+    label: &str,
+    what: &str,
+) -> Result<Option<ObjRef>, VmError> {
+    let cls = vm.space.heap.get(obj)?.class;
+    if vm.space.prop(cls, name).is_none() {
+        return Ok(None);
+    }
+    require_resident(vm, obj, label, what, RECORD_FORCE_REMOVE_TARGET)?;
+    ensure_not_skipped(vm, obj, name, what)?;
+    Ok(read_obj_or_iface(vm, obj, name, what)?.1)
+}
+
+/// Resolves `opp_index` through the world's reflected `GearboxGlobals.ThePopulationMaster.OpportunityList` table
+/// strictly load-free (matching `ow-world`'s `WorldQuery::globals()` lookup and checking residency/skipped tags).
+fn world_population_opportunity(vm: &Vm, opp_index: i32, what: &str) -> Result<Option<ObjRef>, VmError> {
+    if opp_index < 0 {
+        return Ok(None);
+    }
+    let Some(q) = vm.service::<WorldQuery>() else {
+        return Ok(None);
+    };
+    let Some(globals) = q.try_borrow().map_err(|_| VmError::ServiceBorrowed("WorldQuery"))?.globals() else {
+        return Ok(None);
+    };
+    let Some(pm) = read_opt_obj_checked(vm, globals, "ThePopulationMaster", "GearboxGlobals", what)? else {
+        return Ok(None);
+    };
+    let pm_cls = vm.space.heap.get(pm)?.class;
+    if vm.space.prop(pm_cls, "OpportunityList").is_none() {
+        return Ok(None);
+    }
+    require_resident(vm, pm, "ThePopulationMaster", what, RECORD_FORCE_REMOVE_TARGET)?;
+    ensure_not_skipped(vm, pm, "OpportunityList", what)?;
+    let (_, _, entries) = read_array(vm, pm, "OpportunityList", what)?;
+    let Some(entry) = entries.get(opp_index as usize) else {
+        return Ok(None);
+    };
+    match entry {
+        Value::Struct(sv) => {
+            let Some(layout) = vm.space.classes.struct_layout(sv.ty) else {
+                return Err(NotYet::not_read(
+                    format!("{what}: PopulationMaster.OpportunityList element struct has no layout"),
+                    RECORD_FORCE_REMOVE_TARGET,
+                )
+                .into());
+            };
+            let Some((slot_idx, decl)) = vm
+                .space
+                .names
+                .find("LoadedOpportunity")
+                .and_then(|n| layout.field(n))
+            else {
+                return Err(NotYet::not_read(
+                    format!("{what}: PopulationMaster.OpportunityList element struct lacks LoadedOpportunity"),
+                    RECORD_FORCE_REMOVE_TARGET,
+                )
+                .into());
+            };
+            if decl.array_dim != 1 {
+                return Err(script_err(
+                    what,
+                    "OpportunityList.LoadedOpportunity: expected scalar property",
+                ));
+            }
+            match sv.fields.get(slot_idx as usize) {
+                Some(Value::Object(o) | Value::Interface(o)) => Ok(*o),
+                Some(Value::None) => Ok(None),
+                Some(other) => Err(script_err(
+                    what,
+                    format!(
+                        "OpportunityList.LoadedOpportunity: expected object, found {}",
+                        other.kind_name()
+                    ),
+                )),
+                None => Err(NotYet::not_read(
+                    format!("{what}: PopulationMaster.OpportunityList element missing LoadedOpportunity slot"),
+                    RECORD_FORCE_REMOVE_TARGET,
+                )
+                .into()),
+            }
+        }
+        Value::Object(Some(o)) | Value::Interface(Some(o)) => {
+            let o_cls = vm.space.heap.get(*o)?.class;
+            if vm.space.prop(o_cls, "LoadedOpportunity").is_some() {
+                read_opt_obj_checked(vm, *o, "LoadedOpportunity", "PopulationOpportunityTracker", what)
+            } else {
+                Ok(Some(*o))
+            }
+        }
+        Value::Object(None) | Value::Interface(None) | Value::None => Ok(None),
+        other => Err(NotYet::not_read(
+            format!(
+                "{what}: unsupported PopulationMaster.OpportunityList element ({})",
+                other.kind_name()
+            ),
+            RECORD_FORCE_REMOVE_TARGET,
+        )
+        .into()),
+    }
+}
+
+/// Inspects a den (`MyDen`, `PopulationOpportunityDen`, or `PopulationMaster` opportunity) for a parent AI component
+/// distinct from `me`: either the den's own `AIComponent` / `MyAIComponent` / `DenAIComponent` or its
+/// `ParentEncounter`'s component. Load-free and write-free; checks residency and skipped tags on declared fields.
+fn den_parent_ai(vm: &Vm, den: ObjRef, me: ObjRef, what: &str) -> Result<Option<ObjRef>, VmError> {
+    for comp_prop in ["AIComponent", "MyAIComponent", "DenAIComponent"] {
+        if let Some(den_ai) = read_opt_obj_checked(vm, den, comp_prop, "PopulationOpportunityDen", what)?
+            && den_ai != me
+        {
+            return Ok(Some(den_ai));
+        }
+    }
+    if let Some(enc) = read_opt_obj_checked(vm, den, "ParentEncounter", "PopulationOpportunityDen", what)? {
+        for comp_prop in ["AIComponent", "MyAIComponent", "DenAIComponent"] {
+            if let Some(enc_ai) = read_opt_obj_checked(vm, enc, comp_prop, "ParentEncounter", what)?
+                && enc_ai != me
+            {
+                return Ok(Some(enc_ai));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Load-free, write-free check for whether `me` (`AIComponent` / `WillowAIComponent` / `WillowAIDenComponent`) has a
+/// parent AI component (`GetParentComponent()`, `NATIVE_ADD_HIT_LOCATION.md` §3.2; UNVERIFIED).
+///
+/// Inspects declared cooked linkage fields (`ParentDenAI`, `ParentComponent`, `MyBlackboard`, `SpawnParent`, `MyDen`,
+/// `Outer`, and bounded cycle-refusing `AI` / `MyWillowMind` / `Owner` chains including `PopulationOpportunityIndex` ->
+/// reflected `GearboxGlobals.ThePopulationMaster.OpportunityList` and `PopulationMaster` service ->
+/// `PopulationOpportunityDen`, non-den ancestor `AIComponent`s distinct from `me`, and `ParentEncounter` ->
+/// `AIComponent`), checking residency and skipped tags whenever a declared field is read.
+fn ai_parent_component(vm: &Vm, me: ObjRef, what: &str) -> Result<Option<ObjRef>, VmError> {
+    const MAX_OWNER_HOPS: usize = 16;
+
+    // 1. Direct parent component fields (`WillowAIDenComponent.ParentDenAI`, `ParentComponent`, `SpawnParent`).
+    //    `MyBlackboard` is intentionally NOT treated as a parent-delegation trigger (it is bound on standalone
+    //    initialized Willow AI components too; NATIVE_AI_AWARENESS.md:223).
+    for field_name in ["ParentDenAI", "ParentComponent"] {
+        if let Some(parent_ai) = read_opt_obj_checked(vm, me, field_name, "receiver", what)? {
+            if parent_ai == me {
+                return Err(script_err(what, format!("{field_name} self-cycle")));
+            }
+            return Ok(Some(parent_ai));
+        }
+    }
+    if let Some(parent_ref) = read_opt_obj_checked(vm, me, "SpawnParent", "receiver", what)?
+        && parent_ref != me
+    {
+        return Ok(Some(parent_ref));
+    }
+
+    // 2. WillowAIComponent.MyDen -> Den.AIComponent or Den.ParentEncounter.AIComponent (when distinct from `me`).
+    if let Some(den) = read_opt_obj_checked(vm, me, "MyDen", "receiver", what)?
+        && let Some(parent_ai) = den_parent_ai(vm, den, me, what)?
+    {
+        return Ok(Some(parent_ai));
+    }
+
+    // 3. Direct Outer pointing to a parent AIComponent or PopulationOpportunityDen.
+    if let Some(outer) = vm.space.heap.get(me)?.outer
+        && outer != me
+    {
+        if is_a_loaded(vm, outer, "GearboxFramework.AIComponent")? {
+            return Ok(Some(outer));
+        }
+        if is_a_loaded(vm, outer, "WillowGame.PopulationOpportunityDen")?
+            && let Some(parent_ai) = den_parent_ai(vm, outer, me, what)?
+        {
+            return Ok(Some(parent_ai));
+        }
+    }
+
+    // 4. Owning AI / Mind / Den via AIComponent.AI, WillowAIComponent.MyWillowMind, or ActorComponent.Owner,
+    //    walking bounded `Owner` chains (refusing cycles), non-den ancestor `AIComponent`s, and `PopulationMaster`
+    //    opportunity links (reflected `GearboxGlobals.ThePopulationMaster.OpportunityList` plus Rust service).
+    let mut owners: Vec<ObjRef> = Vec::new();
+    for field_name in ["AI", "MyWillowMind", "Owner"] {
+        if let Some(owner) = read_opt_obj_checked(vm, me, field_name, "receiver", what)?
+            && !owners.contains(&owner)
+        {
+            owners.push(owner);
+        }
+    }
+
+    let master = vm.service::<PopulationMaster>();
+    for owner in owners {
+        let mut visited: DetSet<ObjRef> = DetSet::new();
+        visited.insert(me);
+        let mut cursor = Some(owner);
+        let mut hops = 0usize;
+        while let Some(cur) = cursor {
+            if !visited.insert(cur) {
+                return Err(NotYet::not_read(
+                    "AIComponent.ForceRemoveTarget: cyclic Owner chain while checking parent AI component",
+                    RECORD_FORCE_REMOVE_TARGET,
+                )
+                .into());
+            }
+            hops += 1;
+            if hops > MAX_OWNER_HOPS {
+                return Err(NotYet::not_read(
+                    "AIComponent.ForceRemoveTarget: Owner chain depth exceeded while checking parent AI component",
+                    RECORD_FORCE_REMOVE_TARGET,
+                )
+                .into());
+            }
+
+            if is_a_loaded(vm, cur, "GearboxFramework.AIComponent")? {
+                return Ok(Some(cur));
+            }
+            if is_a_loaded(vm, cur, "WillowGame.PopulationOpportunityDen")?
+                && let Some(parent_ai) = den_parent_ai(vm, cur, me, what)?
+            {
+                return Ok(Some(parent_ai));
+            }
+
+            // Distinct AIComponent held by any non-den ancestor (e.g., child mind -> Owner -> parent GearboxMind).
+            for comp_prop in ["AIComponent", "MyAIComponent", "DenAIComponent"] {
+                if let Some(comp) = read_opt_obj_checked(vm, cur, comp_prop, "AI owner", what)?
+                    && comp != me
+                {
+                    return Ok(Some(comp));
+                }
+            }
+            for parent_prop in ["ParentDenAI", "ParentComponent", "SpawnParent"] {
+                if let Some(parent) = read_opt_obj_checked(vm, cur, parent_prop, "AI owner", what)?
+                    && parent != cur
+                    && parent != me
+                {
+                    return Ok(Some(parent));
+                }
+            }
+
+            let cur_cls = vm.space.heap.get(cur)?.class;
+
+            // 4a. Direct owning GearboxMind / WillowMind -> PopulationOpportunityIndex -> reflected
+            //     `GearboxGlobals.ThePopulationMaster.OpportunityList` (and Rust `PopulationMaster` service) -> Den.
+            if hops == 1 && vm.space.prop(cur_cls, "PopulationOpportunityIndex").is_some() {
+                require_resident(vm, cur, "AI owner", what, RECORD_FORCE_REMOVE_TARGET)?;
+                ensure_not_skipped(vm, cur, "PopulationOpportunityIndex", what)?;
+                let (_, opp_index) = read_int(vm, cur, "PopulationOpportunityIndex", what)?;
+                let mut candidates: Vec<ObjRef> = Vec::new();
+                if let Some(opp_ref) = world_population_opportunity(vm, opp_index, what)? {
+                    candidates.push(opp_ref);
+                }
+                if let Some(ref master_svc) = master
+                    && let Some(opp_ref) = master_svc
+                        .try_borrow()
+                        .map_err(|_| VmError::ServiceBorrowed("PopulationMaster"))?
+                        .get_opportunity(opp_index)
+                    && !candidates.contains(&opp_ref)
+                {
+                    candidates.push(opp_ref);
+                }
+                for opp_ref in candidates {
+                    if is_a_loaded(vm, opp_ref, "GearboxFramework.AIComponent")? && opp_ref != me {
+                        return Ok(Some(opp_ref));
+                    }
+                    if is_a_loaded(vm, opp_ref, "WillowGame.PopulationOpportunityDen")?
+                        && let Some(parent_ai) = den_parent_ai(vm, opp_ref, me, what)?
+                    {
+                        return Ok(Some(parent_ai));
+                    }
+                }
+            }
+
+            // 4b. Ancestor declaring MyDen (e.g., Mind -> Den).
+            if let Some(den) = read_opt_obj_checked(vm, cur, "MyDen", "AI owner", what)?
+                && let Some(parent_ai) = den_parent_ai(vm, den, me, what)?
+            {
+                return Ok(Some(parent_ai));
+            }
+
+            // 4c. Advance along declared Owner chain (e.g., WillowMind.Owner -> parent Mind or Den).
+            if vm.space.prop(cur_cls, "Owner").is_some() {
+                cursor = read_opt_obj_checked(vm, cur, "Owner", "AI owner", what)?;
+            } else {
+                break;
+            }
+        }
+    }
+
+    Ok(None)
+}
+
+/// Checks load-free whether `GearboxGlobals.TheAIFactory` is present (`Some`) in the world
+/// (`NATIVE_ADD_HIT_LOCATION.md` §3.2; UNVERIFIED). Refuses write-free if `TheAIFactory` was skipped on decode.
+fn has_ai_factory(vm: &Vm, what: &str) -> Result<bool, VmError> {
+    let Some(q) = vm.service::<WorldQuery>() else {
+        return Ok(false);
+    };
+    let Some(globals) = q.try_borrow().map_err(|_| VmError::ServiceBorrowed("WorldQuery"))?.globals() else {
+        return Ok(false);
+    };
+    Ok(read_opt_obj_checked(vm, globals, "TheAIFactory", "GearboxGlobals", what)?.is_some())
+}
+
+/// `GearboxFramework.AIComponent.ForceRemoveTarget(Actor Target)` (`NATIVE_ADD_HIT_LOCATION.md` §3.2 &
+/// `NATIVE_AI_MELEE.md`; **UNVERIFIED** in game).
+///
+/// Reconciled `ParityMode::Off` contract:
+/// 1. Parent delegation (`GetParentComponent()`) takes precedence over local no-match: when a parent AI component is
+///    present, refuse write-free with typed `NotRead` even if `Target` is `None` or has no local match.
+/// 2. On a standalone AI component (no parent):
+///    - `Target == None` -> exact write-free no-op;
+///    - `CurrentTarget == Some(Target)` -> refuse write-free with typed `NotRead` (active-target teardown, including
+///      when `Targets` has no matching entry);
+///    - scan `Targets` in order for the first non-`None` `MindTargetInfo` whose `Target` matches; if none matches ->
+///      exact write-free no-op;
+///    - when a matching `MindTargetInfo` exists (with `CurrentTarget != Some(Target)`):
+///      - require `Target` to be a resident, unmounted `WillowGame.WillowPlayerPawn` with no vehicle/occupant transfer
+///        and no non-`None` `Targetable` replacement interface (else refuse write-free with typed `NotRead`);
+///      - require `GearboxGlobals.TheAIFactory` to be absent and not skipped (else refuse write-free with typed `NotRead`);
+///      - dry-run and remove that matching entry from `Targets`.
 fn ai_force_remove_target(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     const WHAT: &str = "AIComponent.ForceRemoveTarget";
     let me = this(c, WHAT)?;
-    require_resident(c.vm, me, "receiver", WHAT, RECORD_AI_MELEE)?;
+    require_resident(c.vm, me, "receiver", WHAT, RECORD_FORCE_REMOVE_TARGET)?;
     require_is_a(c.vm, me, "GearboxFramework.AIComponent", WHAT)?;
     if !c.has(0) {
         return Err(script_err(WHAT, "missing Target argument"));
     }
     let target = opt_arg_obj(c, 0, "Target", WHAT)?;
-    let (_, current_target) = read_obj(c.vm, me, "CurrentTarget", WHAT)?;
-    let (_, targets_inner, targets) = read_array(c.vm, me, "Targets", WHAT)?;
-    if !matches!(targets_inner, PropKind::Object { .. }) {
+    if let Some(t) = target
+        && c.vm.space.classes.by_path("Engine.Actor").is_some()
+        && !is_a_loaded(c.vm, t, "Engine.Actor")?
+    {
+        return Err(script_err(WHAT, "Target: expected an Engine.Actor"));
+    }
+
+    // Step 1: Parent delegation takes precedence over local no-match (NATIVE_ADD_HIT_LOCATION.md §3.2).
+    if ai_parent_component(c.vm, me, WHAT)?.is_some() {
+        return Err(NotYet::not_read(
+            "AIComponent.ForceRemoveTarget: parent AI component delegation (GetParentComponent)",
+            RECORD_FORCE_REMOVE_TARGET,
+        )
+        .into());
+    }
+
+    // Step 2: Standalone component local schema validation (`CurrentTarget`, `Targets`).
+    // Keep declaration checks up front, and return early on `Target == None` BEFORE checking whether stored
+    // `CurrentTarget` or `Targets` tags were skipped during decode (stored values are unused on a null target).
+    let me_cls = c.vm.space.heap.get(me)?.class;
+    let p_current = c
+        .vm
+        .space
+        .prop(me_cls, "CurrentTarget")
+        .ok_or_else(|| script_err(WHAT, "missing CurrentTarget property"))?;
+    let Some(d_current) = c.vm.space.classes.decl(p_current) else {
+        return Err(script_err(WHAT, "missing CurrentTarget declaration"));
+    };
+    if d_current.array_dim != 1 || !matches!(d_current.kind, PropKind::Object { .. }) {
+        return Err(script_err(WHAT, "CurrentTarget: expected scalar object property"));
+    }
+    let p_targets = c
+        .vm
+        .space
+        .prop(me_cls, "Targets")
+        .ok_or_else(|| script_err(WHAT, "missing Targets property"))?;
+    let Some(d_targets) = c.vm.space.classes.decl(p_targets) else {
+        return Err(script_err(WHAT, "missing Targets declaration"));
+    };
+    if d_targets.array_dim != 1
+        || !matches!(&d_targets.kind, PropKind::Array(inner) if matches!(**inner, PropKind::Object { .. }))
+    {
         return Err(script_err(WHAT, "Targets: expected array of MindTargetInfo objects"));
     }
     let Some(wanted) = target else {
         return Ok(Value::None);
     };
 
-    let mut found_in_targets = false;
-    for entry in &targets {
+    ensure_not_skipped(c.vm, me, "CurrentTarget", WHAT)?;
+    ensure_not_skipped(c.vm, me, "Targets", WHAT)?;
+    let (_, current_target) = read_obj(c.vm, me, "CurrentTarget", WHAT)?;
+    let (p_targets, _, mut targets) = read_array(c.vm, me, "Targets", WHAT)?;
+
+    // Step 3: Active `CurrentTarget` teardown remains unread (even when `Targets` has no matching entry).
+    if current_target == Some(wanted) {
+        return Err(NotYet::not_read(
+            "AIComponent.ForceRemoveTarget: active CurrentTarget teardown (TargetRemoved and Target_Lost)",
+            RECORD_FORCE_REMOVE_TARGET,
+        )
+        .into());
+    }
+
+    // Step 4: Scan `Targets` in order (`FindTargetInfo` without parent recursion) for the first matching entry.
+    let mut first_match: Option<(usize, ObjRef)> = None;
+    for (idx, entry) in targets.iter().enumerate() {
         let rec = match entry {
             Value::Object(o) | Value::Interface(o) => *o,
             Value::None => None,
@@ -1761,32 +2173,82 @@ fn ai_force_remove_target(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
         let Some(rec_ref) = rec else {
             continue;
         };
-        require_resident(c.vm, rec_ref, "MindTargetInfo", WHAT, RECORD_AI_MELEE)?;
+        require_resident(c.vm, rec_ref, "MindTargetInfo", WHAT, RECORD_FORCE_REMOVE_TARGET)?;
+        ensure_not_skipped(c.vm, rec_ref, "Target", WHAT)?;
         let (_, rec_target) = read_obj(c.vm, rec_ref, "Target", WHAT)?;
         if rec_target == Some(wanted) {
-            found_in_targets = true;
+            first_match = Some((idx, rec_ref));
+            break;
         }
     }
 
-    if current_target != Some(wanted) && !found_in_targets {
+    let Some((match_idx, match_rec)) = first_match else {
         return Ok(Value::None);
+    };
+
+    // Step 5: OnTargetRemoved(Info) transfer gate — only an unmounted WillowPlayerPawn with no vehicle/occupant
+    // transfer and no non-`None` `Targetable` replacement interface is a no-op here; all other cases retain typed
+    // NotRead with zero writes (NATIVE_AI_AWARENESS.md:134, 365).
+    if !is_a_loaded(c.vm, wanted, "WillowGame.WillowPlayerPawn")? {
+        return Err(NotYet::not_read(
+            "AIComponent.ForceRemoveTarget: OnTargetRemoved threat transfer for non-WillowPlayerPawn target",
+            RECORD_FORCE_REMOVE_TARGET,
+        )
+        .into());
+    }
+    require_resident(c.vm, wanted, "Target", WHAT, RECORD_FORCE_REMOVE_TARGET)?;
+    if read_opt_obj_checked(c.vm, wanted, "DrivenVehicle", "Target", WHAT)?.is_some() {
+        return Err(NotYet::not_read(
+            "AIComponent.ForceRemoveTarget: WillowAIComponent.OnTargetRemoved vehicle threat transfer",
+            RECORD_FORCE_REMOVE_TARGET,
+        )
+        .into());
+    }
+    if let Some(base_actor) = read_opt_obj_checked(c.vm, wanted, "Base", "Target", WHAT)?
+        && (is_a_loaded(c.vm, base_actor, "Engine.Vehicle")?
+            || is_a_loaded(c.vm, base_actor, "WillowGame.WillowVehicleBase")?)
+    {
+        return Err(NotYet::not_read(
+            "AIComponent.ForceRemoveTarget: WillowAIComponent.OnTargetRemoved mounted vehicle threat transfer",
+            RECORD_FORCE_REMOVE_TARGET,
+        )
+        .into());
+    }
+    if read_opt_obj_checked(c.vm, match_rec, "Targetable", "MindTargetInfo", WHAT)?.is_some() {
+        return Err(NotYet::not_read(
+            "AIComponent.ForceRemoveTarget: WillowAIComponent.OnTargetRemoved unresolved Targetable replacement actor",
+            RECORD_FORCE_REMOVE_TARGET,
+        )
+        .into());
     }
 
-    Err(NotYet::not_read(
-        "AIComponent.ForceRemoveTarget: TargetRemoved and Target_Lost target-drop teardown",
-        RECORD_AI_MELEE,
-    )
-    .into())
+    // Step 6: GearboxGlobals.TheAIFactory pooling gate — retain NotRead when TheAIFactory is present or skipped.
+    if has_ai_factory(c.vm, WHAT)? {
+        return Err(NotYet::not_read(
+            "AIComponent.ForceRemoveTarget: GearboxGlobals.TheAIFactory MindTargetInfo pool return",
+            RECORD_FORCE_REMOVE_TARGET,
+        )
+        .into());
+    }
+
+    // Step 7: Preflight and commit removal of the first matching MindTargetInfo entry from `Targets`.
+    targets.remove(match_idx);
+    let next_targets = Value::array(targets);
+    dry_run_write(c.vm, me, p_targets, &next_targets, WHAT)?;
+    c.vm.space.write(me, PropAddr::scalar(p_targets), next_targets)?;
+    Ok(Value::None)
 }
 
-/// `WillowGame.WillowPlayerController.PlayUIAkEvent(AkEvent Event)` (`NATIVE_CONTROLLER_HELPERS.md`).
+/// `WillowGame.WillowPlayerController.PlayUIAkEvent(AkEvent Event)` (`NATIVE_SHIELD_PENETRATION_AND_SETLOCATION.md`
+/// §5, hub ruling `2026-12-04-09`). Shares the exact same `HeadlessPresentation` rule (without loading `Event`) as
+/// `WillowPlayerPawn.PlayUIAkEvent`.
 fn play_ui_ak_event(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     const WHAT: &str = "WillowPlayerController.PlayUIAkEvent";
     let me = this(c, WHAT)?;
     require_resident(c.vm, me, "receiver", WHAT, RECORD_CONTROLLER_HELPERS)?;
     require_is_a(c.vm, me, "WillowGame.WillowPlayerController", WHAT)?;
-    let _event = opt_arg_obj(c, 0, "Event", WHAT)?;
-    Ok(Value::None)
+    let event = crate::bleed_natives::req_opt_event_arg(c, WHAT)?;
+    crate::bleed_natives::apply_play_ui_ak_event_presentation(c.vm, event)
 }
 
 /// `WillowGame.WillowPlayerController.GetHUDMovie() -> WillowHUDGFxMovie` (`NATIVE_CONTROLLER_HELPERS.md`).
