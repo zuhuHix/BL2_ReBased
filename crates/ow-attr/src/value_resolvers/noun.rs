@@ -75,7 +75,7 @@ use crate::api::{
 };
 use crate::eval::{
     byte, class_path, elements, ensure_loaded, evaluate_value, field, name as name_of, number,
-    object, property, required,
+    object, preflight_value_on, property, required, resident_field_strict,
 };
 use crate::registry::AttributeSystem;
 use crate::stack::{CombineForm, NumKind};
@@ -896,6 +896,50 @@ pub(crate) fn set_base(
 }
 
 impl ValueResolver for Noun {
+    fn preflight_read_on(
+        &self,
+        sys: &AttributeSystem,
+        resolver: ObjRef,
+        context: ObjRef,
+        cx: &mut EvalCx<'_>,
+    ) -> Result<(), AttrError> {
+        let default = resident_field_strict(cx, resolver, "DefaultValue")?;
+        preflight_value_on(sys, &default, context, cx)?;
+        if mode(cx) == ParityMode::Reference {
+            let ai_class = crate::eval::read_only_load_free("preflight_init_resident_on", || {
+                match property(cx, context, "AIClass")? {
+                    Some(v) => object("AIClass", &v),
+                    None => Ok(None),
+                }
+            })?;
+            if let Some(ai_class) = ai_class {
+                let starting = crate::eval::read_only_load_free("preflight_init_resident_on", || {
+                    property(cx, ai_class, "AttributeStartingValues")
+                })?;
+                if let Some(starting) = starting {
+                    let attr = crate::eval::read_only_load_free("preflight_init_resident_on", || {
+                        attribute(cx, resolver)
+                    })?;
+                    let chosen = {
+                        let space = cx.world.parts().space;
+                        let mut chosen = None;
+                        for entry in elements("AttributeStartingValues", &starting)? {
+                            if object("Attribute", field(space, entry, "Attribute")?)? == Some(attr) {
+                                chosen = Some(field(space, entry, "BaseValue")?.clone());
+                                break;
+                            }
+                        }
+                        chosen
+                    };
+                    if let Some(data) = chosen {
+                        preflight_value_on(sys, &data, context, cx)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn value(
         &self,
         sys: &AttributeSystem,

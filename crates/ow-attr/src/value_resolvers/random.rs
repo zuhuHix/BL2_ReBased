@@ -36,7 +36,10 @@ use ow_object::layout::PropKind;
 use ow_object::value::Value;
 
 use crate::api::{AttrError, EvalCx, Storage, ValueResolver};
-use crate::eval::{elements, evaluate_init, field, flag, init_data, name, number, parity, random_between, required};
+use crate::eval::{
+    elements, evaluate_init, field, flag, init_data, name, number, parity, preflight_value_on, random_between,
+    required, resident_field_strict,
+};
 use crate::registry::AttributeSystem;
 
 pub(crate) const RECORD: &str = "NATIVE_ATTR_RESOLVERS.md (RandomAttributeValueResolver)";
@@ -191,6 +194,24 @@ fn read(sys: &AttributeSystem, cx: &mut EvalCx<'_>, resolver: ObjRef, context: O
 }
 
 impl ValueResolver for Random {
+    fn preflight_read_on(
+        &self,
+        sys: &AttributeSystem,
+        resolver: ObjRef,
+        context: ObjRef,
+        cx: &mut EvalCx<'_>,
+    ) -> Result<(), AttrError> {
+        if parity(cx) != ParityMode::Reference {
+            let lifetime = resident_field_strict(cx, resolver, "ValueLifetime")?;
+            preflight_value_on(sys, &lifetime, context, cx)?;
+        }
+        for bound_name in ["LowerBound", "UpperBound"] {
+            let bound = resident_field_strict(cx, resolver, bound_name)?;
+            preflight_value_on(sys, &bound, context, cx)?;
+        }
+        Ok(())
+    }
+
     fn value(
         &self,
         sys: &AttributeSystem,
