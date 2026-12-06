@@ -34,15 +34,15 @@ notes, and hand implementation to separate clean-room implementer lanes:
    `ArmBoneBlend`, `LeftHandIK`, `bUsingFootIK`, and `SlotNodes` run unconditionally, `HeadLookAt` is set to `None`, and
    `AimOffset` looks up `CurrentStance.AimOffsetName` (if non-`None`) else `BodyClass.AimOffsetNodeName` else `None`.
 5. **`world/control_arrays.rs` (`L167`, `L179`, `L206`):** `SkeletalMeshComponent.InitSkelControls` truncates list index
-   `i` directly to `(u8)i` with no `> 255` bounds check (`L167`, `L179`: mirror truncation or keep an explicit host
+   `i` directly to its low 8 bits with no `> 255` bounds check (`L167`, `L179`: mirror truncation or keep an explicit host
    guard, not `NotRead`). `SkelControlBase.ControlTickTag` is `CPF_Transient` in `Engine.upk`, and `InitSkelControls`
    simply skips duplicate `SkelControlTickArray` insertion when `ControlTickTag == Component.TickTag` while still
    testing `bPostPhysicsController` and advancing `NextControl` (`L206`: remove `NotRead`).
 6. **`world/physx_level.rs` (`L129`, `L138`):** `SkeletalMeshComponent.SetHasPhysicsAssetInstance` never lazy-loads
-   (`L129` -> `LayerAbsent` / `NotPorted`). On `true -> false` (`L138`), it invokes `TermArticulated(NULL)` (same body
+   (`L129` -> `LayerAbsent` / `NotPorted`). On `true -> false` (`L138`), it invokes `TermArticulated` with no scene (same body
    across all four `SkeletalMeshComponent` class tables) and clears `bHasPhysicsAssetInstance = false`: if
    `PhysicsAssetInstance == None`, `TermArticulated` is a no-op (clear flag directly); if `PhysicsAssetInstance != None`,
-   it tears down PhysX constraints and rigid bodies via `TermInstance(NULL)` and nulls `PhysicsAssetInstance`
+   it tears down PhysX constraints and rigid bodies via `TermInstance` and nulls `PhysicsAssetInstance`
    (`LayerAbsent` on the rigid-body physics layer, not `NotRead`).
 
 ### Verification status

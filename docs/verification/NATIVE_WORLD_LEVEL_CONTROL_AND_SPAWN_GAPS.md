@@ -22,11 +22,11 @@ files on `origin/main` (`67c36a1af`):
 | 7 | `crates/ow-world/src/world/anim_node_lookup.rs:193` | `NotYet.not_read(NO_TICK_LIST)` (`!plan.initialise`) | Native `AnimNode.FindAnimNode` falls back when the component's `AnimNodes` tick list is empty (or belongs to another tree) by bumping a global search tag, invoking virtual `GetNodes` on the root, and linearly scanning the collected list for the first `NodeName` match (including matching `None` literally). Across all 58 `AnimNode`-family class tables, only two `GetNodes` bodies exist: `AnimNode` (leaf: check/mark search tag, append self) and `AnimNodeBlendBase` (shared by `AnimTree` and all blend subclasses: check/mark search tag, append self, then recurse in array order on each non-null `Children` entry's `Anim`). In `WillowPawn.PostInitBodyComposition`, `SlotNodes` scans only the component's `AnimNodes` tick list (empty when uninitialised) (section 4.1). | Remove `NotRead` on `!plan.initialise`: run `find_node` over the pre-order depth-first traversal of `Children[*].Anim` (deduplicated by a visit set), keep `find_control` over `SkelControlLists` unchanged, and leave `out.slots` empty. | high (native decompile + 58-table audit) |
 | 8 | `crates/ow-world/src/world/anim_node_lookup.rs:200` | `NotYet.not_read(failed_body_class(...))` (failed definition-store handle for `BodyClass`) | Native `WillowPawn.PostInitBodyComposition` and `GetAimOffsetNodeName` perform zero lazy package loads; a failed store handle is strictly a host store/residency failure (section 4.2). | Reclassify to `NotYet.layer_absent` / `NotYet.not_ported` (or `VmError.Script` for a broken store handle). | high (native decompile) |
 | 9 | `crates/ow-world/src/world/anim_node_lookup.rs:211` | `NotYet.not_read(NO_BODY_CLASS)` (`body.is_none()`) | Native `WillowPawn.PostInitBodyComposition` never stops or errors when `BodyClass == None`: `ArmBoneBlend` (`"ArmBoneBlend"`), `LeftHandIK` (`"LeftHandGrip"`), `bUsingFootIK` (`"WillowFootIK"`), and `SlotNodes` run unconditionally; `HeadLookAt` explicitly stores `None` without calling `FindSkelControl`; `AimOffset` calls virtual `GetAimOffsetNodeName` (one implementation across `WillowPawn` subclasses), which returns `CurrentStance.AimOffsetName` if `CurrentStance != None` and its `AimOffsetName != None`, else `BodyClass.AimOffsetNodeName` if `BodyClass != None`, else `None`, and passes that name to `FindAnimNode` (section 4.3). | Remove `NotRead` on `body.is_none()`: run `ArmBoneBlend`, `LeftHandIK`, `bUsingFootIK`, and `SlotNodes` normally; set `HeadLookAt = None`; resolve the `AimOffset` name from `CurrentStance.AimOffsetName` (when non-`None`) else `BodyClass.AimOffsetNodeName` (when `BodyClass` present) else `None`, then run `kept(find_node(..., aim), "WillowAnimNodeAimOffset")`. | high (native decompile + `WillowGame.upk` check) |
-| 10 | `crates/ow-world/src/world/control_arrays.rs:167` | `NotYet.not_read(TOO_MANY_LISTS)` (`lists.len() > 255`) | Native `SkeletalMeshComponent.InitSkelControls` loops over `SkelControlLists` with an unbounded integer index `i` and truncates `(u8)i` directly into `SkelControlIndex[bone]` and `PostPhysSkelControlIndex[bone]` with no bounds check or assertion against `255`. Index `255` writes `255` (colliding with the `NO_LIST = 255` sentinel so a later list for the same bone overwrites it); index `256` wraps to `0`, etc. (section 5.1). | Remove `NotRead` at `L167`: either match native `(i as u8)` truncation (with sentinel collision at `255`) or enforce an explicit `VmError.Script` / `NotYet.not_ported` host guard if >255 lists are rejected. | high (native decompile) |
+| 10 | `crates/ow-world/src/world/control_arrays.rs:167` | `NotYet.not_read(TOO_MANY_LISTS)` (`lists.len() > 255`) | Native `SkeletalMeshComponent.InitSkelControls` stores the low 8 bits of list index `i` directly into `SkelControlIndex[bone]` and `PostPhysSkelControlIndex[bone]` with no bounds check or assertion against `255`. Index `255` writes `255` (colliding with the `NO_LIST = 255` sentinel so a later list for the same bone overwrites it); index `256` wraps to `0`, etc. (section 5.1). | Remove `NotRead` at `L167`: either match native 8-bit truncation (`i as u8`, with sentinel collision at `255`) or enforce an explicit `VmError.Script` / `NotYet.not_ported` host guard if >255 lists are rejected. | high (native analysis) |
 | 11 | `crates/ow-world/src/world/control_arrays.rs:179` | `NotYet.not_read(TOO_MANY_LISTS)` (`u8.try_from(i)` inside `build`) | Same native finding as `L167`: `InitSkelControls` truncates `i` directly to a byte with no `> 255` check (section 5.1). | Remove `NotRead` at `L179` in lockstep with `L167`. | high (native decompile) |
 | 12 | `crates/ow-world/src/world/control_arrays.rs:206` | `NotYet.not_read(TAG_COLLISION)` (saved `ControlTickTag` equals new `tag`) | Two facts close this completely: (1) `Engine.upk` property flags show `SkelControlBase.ControlTickTag` (plus `AnimNode.NodeTickTag`, `NodeInitTag`, and `SkeletalMeshComponent.TickTag`, `InitTag`, `bAnimTreeInitialised`) is `CPF_Transient`, so cooked templates do not persist runtime tags and fresh copies start at `0`; (2) inside `InitSkelControls`, when a control's `ControlTickTag` already equals `Component.TickTag`, native does not error — it simply skips updating `ControlTickTag` and skips appending the control to `SkelControlTickArray`, then still checks `bPostPhysicsController` (updating `PostPhysSkelControlIndex[bone]` and breaking out of that bone's chain if true) and otherwise advances to `NextControl` (section 5.2). | Remove `NotRead` on `TAG_COLLISION`: fall through to the existing `if now != tag` branch (skipping duplicate append while still checking `bPostPhysicsController` and advancing `NextControl`), and keep transient `ControlTickTag = 0` on fresh tree copies. | high (native decompile + `Engine.upk` `PropertyFlags` audit) |
 | 13 | `crates/ow-world/src/world/physx_level.rs:129` | `NotYet.not_read(NOT_LOADED)` (unloaded or failed component handle) | Native `SkeletalMeshComponent.SetHasPhysicsAssetInstance` reads resident component fields directly with zero lazy package loads (section 6.1). | Reclassify to `NotYet.layer_absent` / `NotYet.not_ported` (host residency boundary). | high (native decompile) |
-| 14 | `crates/ow-world/src/world/physx_level.rs:138` | `NotYet.not_read(TEAR_DOWN)` (`bHasPhysicsAssetInstance` `true -> false`) | Native `SkeletalMeshComponent.SetHasPhysicsAssetInstance(false)` when `bHasPhysicsAssetInstance` is currently `true` calls virtual `TermArticulated(NULL)` (same body across all four `SkeletalMeshComponent` class tables) and then clears `bHasPhysicsAssetInstance = false` (leaving `bSkelCompFixed` untouched). `TermArticulated(NULL)` tests `PhysicsAssetInstance != None`: if `None`, it is a no-op; if non-`None`, it calls `PhysicsAssetInstance.TermInstance(NULL)` to tear down every PhysX constraint in `Constraints` and every PhysX rigid body in `Bodies` via `RB_BodyInstance.TermBody(NULL)`, clears the array slots, and nulls `PhysicsAssetInstance = None` (section 6.2). | Remove `NotRead` on `TEAR_DOWN`: inspect declared property `SkeletalMeshComponent.PhysicsAssetInstance`. If `None`, clear `bHasPhysicsAssetInstance = false` directly; if non-`None`, return `NotYet.layer_absent(TEAR_DOWN, RIGID_LAYER, RECORD)` (the same rigid-body physics layer already named at `L136`). | high (native decompile + `Engine.upk` check + 4-table audit) |
+| 14 | `crates/ow-world/src/world/physx_level.rs:138` | `NotYet.not_read(TEAR_DOWN)` (`bHasPhysicsAssetInstance` `true -> false`) | Native `SkeletalMeshComponent.SetHasPhysicsAssetInstance(false)` when `bHasPhysicsAssetInstance` is currently `true` calls virtual `TermArticulated` with no scene (same body across all four `SkeletalMeshComponent` class tables) and then clears `bHasPhysicsAssetInstance = false` (leaving `bSkelCompFixed` untouched). `TermArticulated` tests `PhysicsAssetInstance != None`: if `None`, it is a no-op; if non-`None`, it tears down every PhysX constraint in `Constraints` and every PhysX rigid body in `Bodies`, clears the array slots, and nulls `PhysicsAssetInstance = None` (section 6.2). | Remove `NotRead` on `TEAR_DOWN`: inspect declared property `SkeletalMeshComponent.PhysicsAssetInstance`. If `None`, clear `bHasPhysicsAssetInstance = false` directly; if non-`None`, return `NotYet.layer_absent(TEAR_DOWN, RIGID_LAYER, RECORD)` (the same rigid-body physics layer already named at `L136`). | high (native analysis + `Engine.upk` check + 4-table audit) |
 
 ## 1. Spawn balance selection and residency (`crates/ow-world/src/spawn_balance.rs`)
 
@@ -38,17 +38,19 @@ the running game.**
 
 ### 1.1 Harness balance-scan refusal (`spawn_balance.rs:62`)
 
-In the running game, spawning a balanced AI pawn never scans a package's exports to guess a `PawnBalanceDefinition`
-from `AIPawnArchetype`:
-1. `PopulationFactoryBalancedAIPawn.SetupBalancedPopulationActor` receives its explicit `PawnBalanceDefinition` (from
-   the population factory's weighted spawn-option list) and passes it directly into
-   `Pawn.InitializeBalanceDefinitionState(PawnBalanceDefinition, -1)`.
-2. Inside `Pawn.InitializeBalanceDefinitionState(InBalanceDefinition, InGradeIndex)`:
-   - It assigns `BalanceDefinitionState.BalanceDefinition = InBalanceDefinition`,
-     `BalanceDefinitionState.GradeIndex = InGradeIndex`, and `BalanceDefinitionState.bGradeCustomizationsApplied = false`.
-   - If `InBalanceDefinition` is `None`, the call completes cleanly with `BalanceDefinition = None` and `GradeIndex = -1`.
-   - Inside `Pawn.ApplyBalanceDefinitionCustomizations`, when `BalanceDefinitionState.BalanceDefinition` is `None`,
-     `ApplyGradeCustomizations` is skipped with no error.
+- **Inputs:** a `PopulationFactoryBalancedAIPawn` weighted spawn-option entry (`PawnBalanceDefinition`, may be `None`)
+  and a spawned `Pawn`.
+- **Observable results:**
+  - The game never scans a package's exports to guess a `PawnBalanceDefinition` from `AIPawnArchetype`:
+    `PopulationFactoryBalancedAIPawn.SetupBalancedPopulationActor` passes its explicit `PawnBalanceDefinition` directly
+    to `Pawn.InitializeBalanceDefinitionState(PawnBalanceDefinition, -1)`.
+  - `Pawn.InitializeBalanceDefinitionState(InBalanceDefinition, InGradeIndex)` sets
+    `BalanceDefinitionState.BalanceDefinition = InBalanceDefinition`, `BalanceDefinitionState.GradeIndex = InGradeIndex`,
+    and `BalanceDefinitionState.bGradeCustomizationsApplied = false`.
+  - When `InBalanceDefinition` is `None`, initialization succeeds with `BalanceDefinition = None` and `GradeIndex = -1`,
+    and `Pawn.ApplyBalanceDefinitionCustomizations` skips `ApplyGradeCustomizations` cleanly without error.
+- **Side effects and observable ordering constraints:** `BalanceDefinitionState` fields are assigned before
+  `ApplyBalanceDefinitionCustomizations` inspects them.
 
 Therefore the "0 matches or >1 matches in the `AIPawnArchetype` package" failure in `spawn_balance.rs:62` is not an
 unread native rule — it is a missing population-factory input boundary in the test harness. Reclassify `L62` from
@@ -69,36 +71,24 @@ Cross-references [NATIVE_TOUCH_PICKUP_TRACE.md](NATIVE_TOUCH_PICKUP_TRACE.md). *
 
 ### 2.1 Zero-length segment (`touch_trace.rs:60`)
 
-`DroppedPickup.TouchPickupTrace` delegates directly to the world's single-line check and multi-line check with zero
-extent, source actor equal to the pickup, and trace flags `134226566` (plus single-result bit `1024` added by the
-single-line wrapper). Neither routine checks for or rejects `Start == End`:
-
-1. **Level BSP pass first (bit `4`).** For each level's `Model`, the fast zero-extent BSP traversal computes the signed
-   plane distance `d0` at `Start` and `d1` at `End`. When `Start == End`, `d0 == d1` at every splitting plane:
-   - If `d0 > -0.001` (front side): descends the front child, marking the ray as having reached outside space unless
-     the node's surface flags keep it solid.
-   - Else if `d0 < 0.001` (back side): descends the back child, updating outside status to solid unless the surface is
-     non-blocking.
-   - Note that the two branches overlap on `[-0.001, 0.001]` (the front test runs first with strict `> -0.001`, so the
-     exact-plane split division `d0 / (d1 - d0)` is only reachable when `d0` and `d1` straddle the plane; with
-     `d0 == d1`, `d0 > -0.001` holds whenever `d0 >= 0` and `d0 < 0.001` holds whenever `d0 < 0`, so every finite
-     zero-length segment walks straight to a leaf without dividing by zero).
-   - At a leaf: if the leaf is outside (open air), traversal returns clear; if the leaf is solid, traversal records a
-     hit at `Start` with the parent splitting plane's normal and returns hit.
-   - On a BSP hit in `Model`'s line check, `Delta = End - Start` is `(0, 0, 0)`, so the projection divides `0 / 0 = NaN`
-     and the pullback clamp (`if 0.0 <= t { min(t, 1.0) } else { 0.0 }`) clamps `NaN` to `Time = 0.0`, setting
-     `Location = Start` and `Actor = WorldInfo`.
-   - Back in the world's multi-line check, the adjusted ray fraction becomes `0.0`, which fails the `> 1e-8` gate before
-     the collision octree, so the actor pass is skipped and `TouchPickupTrace` returns `false`.
-2. **Actor collision octree pass (if BSP is clear).** With `Time = 1.0 > 1e-8`, the multi-line check calls the
-   collision octree's line check. In its zero-extent branch:
-   - Zero delta axes are guarded explicitly rather than causing an invalid octree rejection: for each axis with
-     `delta <= 0`, the octree checks whether `Start` lies within the root box's min/max bounds along that axis and sets
-     the entry/exit parameters to `-FLT_MAX` / `+FLT_MAX` (or `+FLT_MAX` / `+FLT_MAX` if outside) while marking the
-     parallel-axis mask.
-   - If `Start` lies inside the octree root box, the octree traverses every node containing `Start`, performs the
-     candidate primitive AABB overlap test against `Start`, applies the `Owner`-chain exclusion (both directions) and
-     the owner's per-class trace filter, and invokes each surviving primitive's `LineCheck` with `Start == End`.
+- **Inputs:** source `DroppedPickup`, degenerate endpoints `Start == End`, zero extent, and `TouchPickupTrace` trace
+  flags `134226566` (plus single-result bit `1024` from the single-line wrapper).
+- **Observable results:**
+  - Neither `DroppedPickup.TouchPickupTrace` nor the world line-check routines reject `Start == End`.
+  - **Level BSP classification (world-geometry flag bit `4`):** classifies `Start` against each loaded level's CSG BSP
+    `Model` (`0.001` plane tolerance, with points on the splitting plane classified on the front side):
+    - If `Start` classifies inside **solid BSP space**, the level check hits immediately at `Time = 0.0`,
+      `Location = Start`, `Actor = WorldInfo` (with the enclosing splitting plane's normal), and `TouchPickupTrace`
+      returns `false`.
+    - If `Start` classifies in **open BSP space**, the level check reports clear (`Time = 1.0`).
+  - **Actor collision octree (only when level BSP is clear):** handles zero-delta axes without divide-by-zero rejection,
+    testing whether `Start` falls inside the octree root bounds and overlapping nodes; for each candidate primitive
+    whose bounding box contains `Start`, applies bidirectional `Owner`-chain exclusion and the owner's per-class trace
+    filter, then invokes the surviving primitive's line test with `Start == End`.
+- **Side effects and observable ordering constraints:**
+  - Read-only collision query.
+  - The level BSP pass runs before the actor octree; a solid-BSP hit at `Time = 0.0` short-circuits the actor octree
+    entirely (since the remaining trace fraction `0.0` does not exceed the `1e-8` actor-pass threshold).
 
 **Off replacement (`touch_trace.rs:60`).** Remove the `NotRead` early return on `start_loc == end_loc`. Run the level
 check as point-in-solid classification (solid -> `Ok(false)`, open -> continue) and run the actor walk over the
@@ -108,19 +98,24 @@ return `NotYet.layer_absent` / `NotYet.not_ported`, not `NotRead`.
 
 ### 2.2 Level BSP line check and `Sweep.Unsupported` (`touch_trace.rs:65`)
 
-This reading also settles the open question in [NATIVE_TOUCH_PICKUP_TRACE.md](NATIVE_TOUCH_PICKUP_TRACE.md) section 2
+This settles the open question in [NATIVE_TOUCH_PICKUP_TRACE.md](NATIVE_TOUCH_PICKUP_TRACE.md) section 2
 ("Whether the level's own line test is one-sided was not read"):
-- The level's BSP test is a **solid-space CSG BSP classification**, not a single-sided triangle-mesh intersection.
-- `TouchPickupTrace` passes flags `134226566` (bit `4096` clear, so the BSP check's ignore-initial-solid flag is clear).
-- Consequently, a segment that starts inside solid BSP hits immediately at `Time = 0` regardless of travel direction; a
-  segment starting in open air and crossing into solid BSP hits the splitting plane where it enters solid space, pulls
-  back along the segment by `0.5 / segment_length` (clamped to `[0, 1]`), and flips the reported normal if its dot
-  product with `Start - End` is negative so the hit normal always faces toward `Start`.
-- The multi-line check iterates all loaded levels in the world, keeps the earliest hit (`Time`), tags it with
-  `WorldInfo`, and under `TouchPickupTrace`'s first-hit flag (`512`) returns immediately without walking actors, so
-  `TouchPickupTrace` returns `false`.
 
-**Off replacement (`touch_trace.rs:65`).** Because the native level-part rule is now read, `Sweep.Unsupported` from the
+- **Inputs:** segment `(Start, End)`, loaded levels' CSG BSP `Model`s, and `TouchPickupTrace` trace flags `134226566`
+  (first-hit flag bit `512` set; ignore-initial-solid flag bit `4096` clear).
+- **Observable results:**
+  - The level check is a **solid-space CSG BSP classification**, not a single-sided triangle-mesh intersection.
+  - A segment starting inside solid BSP space hits immediately at `Time = 0.0` regardless of travel direction (because
+    bit `4096` is clear).
+  - A segment starting in open air and entering solid BSP space hits the entry splitting plane (`0.001` plane
+    tolerance), pulls back along the segment by `0.5 / segment_length` (clamped to `[0, 1]`), and orients the reported
+    hit normal to face toward `Start` (flipping it whenever its dot product with `Start - End` is negative).
+  - Across all loaded levels, the earliest hit (`Time`) is retained, tagged with `WorldInfo`, and under first-hit flag
+    `512` returns `false` from `TouchPickupTrace` without walking actors.
+- **Side effects and observable ordering constraints:** read-only query; level BSP precedes the actor pass and early-outs
+  on any hit under flag `512`.
+
+**Off replacement (`touch_trace.rs:65`).** Because the native level-part rule is now documented, `Sweep.Unsupported` from the
 host collision service is no longer `NotRead` — reclassify it to `NotYet.layer_absent` (level BSP collision in the
 collision service) or `NotYet.not_ported`.
 
@@ -137,26 +132,30 @@ Cross-references [NATIVE_LINK6_AFTER_TAKE.md](NATIVE_LINK6_AFTER_TAKE.md). **UNV
 
 ### 3.2 Exact live mutation semantics during iteration (`all_controllers.rs:90`)
 
-In `Borderlands2.exe`, `WorldInfo.AllControllers` does **not** snapshot the controller list into an array; it holds a
-single live `Controller` cursor initialized once on entry from `WorldInfo.ControllerList`:
-1. **Unfiltered path (`BaseClass` is `None` or `Engine.Controller`):** On each step, while `Cursor != None`, the native
-   writes `OutController = Cursor`, advances **`Cursor = Cursor.NextController` BEFORE executing the loop body**, and
-   then runs the loop body.
-2. **Subclass-filtered path (`BaseClass` is a strict subclass of `Engine.Controller`):** On each step, the native scans
-   forward until it finds a `Cursor` that `IsA(BaseClass)`, writes `OutController = Cursor`, advances
-   **`Cursor = Cursor.NextController` BEFORE executing the loop body**, and then runs the loop body.
-3. **Consequences for every mutation pattern:**
-   - **Destroying or unlinking `Current` inside the loop body:** Safe and tolerated; because `Cursor` was already
-     advanced to `Current.NextController` before the body ran, iteration continues seamlessly with the successor.
-   - **Splicing or unlinking nodes strictly after `Current` (mutating `Next.NextController`, or unlinking `Next`):**
-     Observed live on subsequent iterations because `Cursor` walks the live `NextController` pointers. (If `Current`
-     unlinks `Next` itself, `Cursor` still holds `Next`, so `Next` is still visited once before following its updated
-     `NextController`.)
-   - **Prepending a new head to `WorldInfo.ControllerList` during the loop:** Never visited by the active loop, because
-     `WorldInfo.ControllerList` is read only once upon entering the iterator.
+- **Inputs:** `WorldInfo.ControllerList` head link, each `Controller`'s live `NextController` link, optional `BaseClass`
+  filter, and an output `OutController` variable bound for each loop body execution.
+- **Observable results:**
+  - `WorldInfo.AllControllers` does **not** snapshot the controller list; it maintains a single live `Cursor` initialized
+    once on iterator entry from `WorldInfo.ControllerList`.
+  - **Unfiltered (`BaseClass` is `None` or `Engine.Controller`):** yields each non-null `Cursor` along the live
+    `NextController` chain until `None`.
+  - **Subclass-filtered (`BaseClass` is a strict subclass of `Engine.Controller`):** skips non-matching controllers until
+    `Cursor.IsA(BaseClass)` holds, yields that `Cursor`, and continues along the live `NextController` chain until
+    `None`.
+  - **Observable mutation outcomes:**
+    - **Destroying or unlinking `Current` during the loop body:** tolerated safely; iteration continues with what was
+      `Current.NextController` immediately prior to entering the body.
+    - **Splicing or unlinking nodes strictly after `Current`:** observed live on subsequent iterations because `Cursor`
+      follows live `NextController` links. (If the body unlinks the saved successor `Next` itself, `Next` is still
+      visited once because `Cursor` already points to it, and iteration then follows `Next`'s updated `NextController`.)
+    - **Prepending a new head to `WorldInfo.ControllerList` during the loop:** never visited by the active loop, because
+      `WorldInfo.ControllerList` is read only once on iterator entry.
+- **Side effects and observable ordering constraints:**
+  - In both the unfiltered and subclass-filtered paths, `OutController = Current` and
+    `Cursor = Current.NextController` are recorded **before** executing the loop body for `Current`.
 
-**Off replacement (`all_controllers.rs:90`).** The native rule is now completely read; `all_controllers.rs` only stops
-on list changes because `ow-vm` currently snapshots iterator outputs into a `Vec` instead of stepping a live cursor.
+**Off replacement (`all_controllers.rs:90`).** The native contract is documented; `all_controllers.rs` only stops on
+list changes because `ow-vm` currently snapshots iterator outputs into a `Vec` instead of stepping a live cursor.
 Reclassify `L90` from `NotYet.not_read` to `NotYet.not_ported` (VM live-cursor iterator stepping), and once live-cursor
 iteration is ported, implement the pre-body `Cursor = Current.NextController` advance directly.
 
@@ -171,25 +170,25 @@ iteration is ported, implement the pre-body `Cursor = Current.NextController` ad
 
 ### 4.1 Fallback lookup when the tick list is uninitialised (`anim_node_lookup.rs:193`)
 
-When `AnimNode.FindAnimNode(NodeName)` runs on a tree root whose component tick list (`AnimNodes`) is empty or does not
-belong to this tree (which is the native state corresponding to `!plan.initialise`):
-1. The native increments a global node-search tag, sets a global gather flag, invokes virtual `GetNodes(&OutNodes)` on
-   the root node, and clears the gather flag.
-2. Auditing all 58 `AnimNode`-family class tables in `Borderlands2.exe` finds **only two** distinct `GetNodes`
-   implementations:
-   - **`AnimNode` (leaf nodes):** If the node's search tag differs from the global search tag, stamps the tag and
-     appends `self` to `OutNodes`.
-   - **`AnimNodeBlendBase` (shared by `AnimTree` and every blend/tree subclass):** If the node's search tag differs from
-     the global search tag, stamps the tag, appends `self` to `OutNodes`, and then loops over `Children` in array order
-     (`0..Children.len()`), calling `Children[i].Anim.GetNodes(&OutNodes)` on each non-null child.
-3. `FindAnimNode` then linearly scans `OutNodes` and returns the first node whose `NodeName` matches (exact name and
-   number; `None` is not special and matches the first unnamed node).
-4. In `WillowPawn.PostInitBodyComposition`, the `SlotNodes` rebuild empties `Pawn.SlotNodes` and scans **only**
-   `Mesh.AnimNodes` (never calling `GetNodes`), so when `!plan.initialise` leaves `AnimNodes` empty, `Pawn.SlotNodes`
-   is empty.
-5. In passing, the same 58-table audit also found only two `GetNodesInternal` bodies (`AnimNode` no-op,
-   `AnimNodeBlendBase` pre-order `Children` recursion gated by all-parents-tagged and `NodeTickTag != Component.TickTag`),
-   confirming the tick-list builder's traversal structure.
+- **Inputs:** root `AnimNode` / `AnimTree` whose component tick list (`Mesh.AnimNodes`) is empty or belongs to another
+  tree (`!plan.initialise`), requested `NodeName`, and the tree's `Children[*].Anim` links.
+- **Observable results:**
+  - Across all 58 `AnimNode`-family class tables, `GetNodes` has **only two** distinct behaviors:
+    - **`AnimNode` (leaf nodes):** visits `self` once (deduplicated per search).
+    - **`AnimNodeBlendBase` (shared by `AnimTree` and every blend/tree subclass):** visits `self` once (deduplicated per
+      search), then visits each non-null `Children[i].Anim` in ascending index order (`0..Children.len()`).
+  - `AnimNode.FindAnimNode(NodeName)` gathers nodes in that pre-order depth-first sequence (with cycle/shared-node
+    deduplication) and returns the first node whose `NodeName` matches exactly (name and number; `None` is matched
+    literally against the first unnamed node).
+  - In `WillowPawn.PostInitBodyComposition`, `Pawn.SlotNodes` is rebuilt by scanning **only** `Mesh.AnimNodes` (never
+    falling back to `GetNodes`), so when `!plan.initialise` leaves `Mesh.AnimNodes` empty, `Pawn.SlotNodes` is empty.
+  - Across the same 58 class tables, `GetNodesInternal` likewise has only two behaviors (`AnimNode` no-op,
+    `AnimNodeBlendBase` pre-order `Children` recursion gated by all-parents-tagged and `NodeTickTag != Component.TickTag`),
+    confirming the tick-list builder's traversal order.
+- **Side effects and observable ordering constraints:**
+  - Each fallback search stamps a fresh search tag on visited nodes to prevent cycles or duplicate visits; traversal
+    order is strictly pre-order (`self` before `Children[0]`, `Children[1]`, ...), which determines which node wins if
+    multiple nodes share the same `NodeName`.
 
 **Off replacement (`anim_node_lookup.rs:193`).** Remove `NotRead` on `!plan.initialise`: traverse the tree from the root
 in pre-order depth-first order over `Children[*].Anim` with a visited set for `find_node`, run `find_control` over
@@ -203,22 +202,22 @@ definition-store handle is a host store/residency failure, not an unread native 
 
 ### 4.3 `BodyClass == None` in `WillowPawn.PostInitBodyComposition` (`anim_node_lookup.rs:211`)
 
-Direct inspection of `WillowPawn.PostInitBodyComposition` and `WillowPawn.GetAimOffsetNodeName` (only one
-implementation across `WillowPawn` subclasses) settles `BodyClass == None` completely:
-1. **`ArmBoneBlend`**, **`LeftHandIK`**, **`bUsingFootIK`**, and **`SlotNodes`** do not read `BodyClass` at all and run
-   unconditionally whenever the new `Mesh` component is non-null.
-2. **`HeadLookAt`** explicitly branches on `BodyClass == None`: if `BodyClass` is `None`, it stores `HeadLookAt = None`
-   without calling `FindSkelControl`; otherwise it calls `FindSkelControl(BodyClass.HeadLookAtName)` and casts to
-   `WillowSkelControl_LookAtActor`.
-3. **`AimOffset`** calls virtual `WillowPawn.GetAimOffsetNodeName()` and passes the returned `FName` to
-   `Mesh.FindAnimNode(...)`, casting the result to `WillowAnimNodeAimOffset`. `GetAimOffsetNodeName()` checks:
-   - First, if `Pawn.CurrentStance != None` and `CurrentStance.AimOffsetName != None`, return
-     `CurrentStance.AimOffsetName`.
-   - Else if `Pawn.BodyClass != None`, return `BodyClass.AimOffsetNodeName`.
-   - Else return `None` (`NameId.NONE`).
-   - Because `FindAnimNode(None)` does not short-circuit, a `None` name searches for the first node whose `NodeName` is
-     `None` and keeps it only if it is a `WillowAnimNodeAimOffset` (typically yielding `None`, since the unnamed root
-     `AnimTree` fails the cast).
+- **Inputs:** receiver `WillowPawn` (with non-null `Mesh`, `CurrentStance`, and `BodyClass == None`) and the mesh's
+  animation tree / skeletal control lists.
+- **Observable results:**
+  - `ArmBoneBlend` (`"ArmBoneBlend"`), `LeftHandIK` (`"LeftHandGrip"`), `bUsingFootIK` (`"WillowFootIK"`), and
+    `SlotNodes` do not depend on `BodyClass` and populate unconditionally whenever `Mesh` is non-null.
+  - `HeadLookAt` is explicitly set to `None` without calling `FindSkelControl` when `BodyClass == None` (when
+    `BodyClass != None`, it calls `FindSkelControl(BodyClass.HeadLookAtName)` and casts to
+    `WillowSkelControl_LookAtActor`).
+  - `AimOffset` resolves its lookup name via `WillowPawn.GetAimOffsetNodeName()` (one implementation across all
+    `WillowPawn` subclasses): returns `CurrentStance.AimOffsetName` when `CurrentStance != None` and
+    `CurrentStance.AimOffsetName != None`, else `BodyClass.AimOffsetNodeName` when `BodyClass != None`, else `None`
+    (`NameId.NONE`). That `name` is passed to `Mesh.FindAnimNode(...)` and cast to `WillowAnimNodeAimOffset`. Because
+    `FindAnimNode(None)` does not short-circuit, a `None` name matches the first unnamed node and yields `None` unless
+    that node is a `WillowAnimNodeAimOffset`.
+- **Side effects and observable ordering constraints:** `PostInitBodyComposition` updates `ArmBoneBlend`, `LeftHandIK`,
+  `bUsingFootIK`, `SlotNodes`, `HeadLookAt`, and `AimOffset` directly on the pawn with no error on `BodyClass == None`.
 
 **Off replacement (`anim_node_lookup.rs:211`).** Remove `NotRead` on `body.is_none()`: execute `ArmBoneBlend`,
 `LeftHandIK`, `bUsingFootIK`, and `SlotNodes` normally; set `out.head_look_at = None`; compute `aim` via
@@ -234,19 +233,20 @@ implementation across `WillowPawn` subclasses) settles `BodyClass == None` compl
 
 ### 5.1 More than 255 control lists (`control_arrays.rs:167` and `control_arrays.rs:179`)
 
-In `SkeletalMeshComponent.InitSkelControls`:
-- The outer loop iterates `i` from `0` to `SkelControlLists.len() - 1` using a signed 32-bit integer with **no**
-  `> 255` check or assertion.
-- When a bone slot currently holds `255` (`NO_LIST`), the builder stores `(u8)i` directly into `SkelControlIndex[bone]`
-  (truncating `i` to its low 8 bits), and when a post-physics controller is encountered, stores `(u8)i` directly into
-  `PostPhysSkelControlIndex[bone]`.
-- Exact overflow consequences:
-  - Index `255` writes `255` into `SkelControlIndex[bone]`, which equals `NO_LIST`, so any later list targeting the same
-    bone sees `NO_LIST` and overwrites that bone's entry (while index `255`'s chain still ran and appended its controls
-    to `SkelControlTickArray`).
-  - Index `256` wraps to `0`, index `257` wraps to `1`, etc.
-  - Later runtime lookups (`AddSkelControl` / `RemoveSkelControl`) read `SkelControlIndex[bone]` as an unsigned byte and
-    index `SkelControlLists[byte]`, asserting `byte < SkelControlLists.len()`.
+- **Inputs:** `SkeletalMeshComponent.SkelControlLists` array of arbitrary length `N` (including `N > 255`) and per-bone
+  index arrays `SkelControlIndex` and `PostPhysSkelControlIndex` (unsigned 8-bit entries, sentinel `NO_LIST = 255`).
+- **Observable results:**
+  - `SkeletalMeshComponent.InitSkelControls` applies **no** `> 255` bounds check or assertion: each list index `i` is
+    truncated to its low 8 bits (`i mod 256`) when stored into `SkelControlIndex[bone]` (when the slot currently holds
+    `255`) and into `PostPhysSkelControlIndex[bone]` (when a post-physics controller is encountered).
+  - At index `255`, storing `255` collides with `NO_LIST`, so any later list targeting the same bone sees `NO_LIST` and
+    overwrites `SkelControlIndex[bone]` (even though list `255`'s chain still appended its controls to
+    `SkelControlTickArray`). Indices `256, 257, ...` wrap to `0, 1, ...`.
+  - Subsequent lookups (`AddSkelControl` / `RemoveSkelControl`) read the stored unsigned byte and index
+    `SkelControlLists[byte]`, asserting `byte < SkelControlLists.len()`.
+- **Side effects and observable ordering constraints:** lists are processed in ascending index order (`0 .. N - 1`), so
+  the first non-colliding list targeting a bone wins `SkelControlIndex[bone]` unless an index-`255` write leaves the
+  `NO_LIST` sentinel exposed to a later list.
 
 **Off replacement (`control_arrays.rs:167, 179`).** Both `NotRead` stops are closed. Either mirror native byte
 truncation (`i as u8`, including the `NO_LIST` collision at `255`), or — if the host deliberately rejects malformed
@@ -254,23 +254,24 @@ truncation (`i as u8`, including the `NO_LIST` collision at `255`), or — if th
 
 ### 5.2 `ControlTickTag` collision (`control_arrays.rs:206`)
 
-Two independent facts close `TAG_COLLISION`:
-1. **`CPF_Transient` in `Engine.upk`.** Checking property flags in `Engine.upk` confirms that
-   `SkelControlBase.ControlTickTag` carries `CPF_Transient` (as do `AnimNode.NodeTickTag`, `AnimNode.NodeInitTag`, and
-   `SkeletalMeshComponent.TickTag`, `InitTag`, `bAnimTreeInitialised`). Cooked package templates therefore never persist
-   runtime tick tags, and freshly duplicated controls begin with `ControlTickTag = 0` (while `InitAnimTree` increments
-   `Component.TickTag` once for the node tick pass and `InitSkelControls` increments it a second time, giving
-   `tag = old_tick_tag + 2`).
-2. **Native behaviour when a tag already equals `Component.TickTag`.** Inside `InitSkelControls`, for every control in a
-   bone's `NextControl` chain:
-   - If `Control.ControlTickTag != Component.TickTag`, native sets `Control.ControlTickTag = Component.TickTag` and
-     appends `Control` to `SkelControlTickArray`.
-   - If `Control.ControlTickTag == Component.TickTag` already (whether from a shared control appearing in two chains or
-     from a pre-populated synthetic tag), native **does not error or abort**: it simply skips modifying `ControlTickTag`
-     and skips appending `Control` to `SkelControlTickArray` (avoiding duplicate tick entries).
-   - Either way, native then checks `Control.bPostPhysicsController`: if true, it allocates (if empty, zero-filled with
-     `255`) and writes `PostPhysSkelControlIndex[bone] = (u8)i` and breaks out of that bone's chain; otherwise it
-     advances to `Control.NextControl`.
+- **Inputs:** `SkeletalMeshComponent.TickTag`, each `SkelControlBase`'s `ControlTickTag`, `bPostPhysicsController`, and
+  `NextControl` chain across `SkelControlLists`.
+- **Observable results:**
+  - In `Engine.upk`, `SkelControlBase.ControlTickTag` (along with `AnimNode.NodeTickTag`, `AnimNode.NodeInitTag`, and
+    `SkeletalMeshComponent.TickTag`, `InitTag`, `bAnimTreeInitialised`) carries the transient property flag
+    (`CPF_Transient`), so cooked templates never persist runtime tags and fresh tree copies start at `0` (while
+    `InitAnimTree` increments `Component.TickTag` once for the node tick pass and `InitSkelControls` increments it a
+    second time, giving `tag = old_tick_tag + 2`).
+  - When a control in a bone's `NextControl` chain already has `ControlTickTag == Component.TickTag` (whether shared
+    across two bone lists or pre-populated synthetically), `InitSkelControls` **does not error**: it skips stamping
+    `ControlTickTag` and skips appending a duplicate entry to `SkelControlTickArray`.
+  - Regardless of whether the control's tag already matched, `bPostPhysicsController` is still evaluated: if true,
+    `PostPhysSkelControlIndex` is allocated (filled with `255` if empty), `PostPhysSkelControlIndex[bone]` is set to the
+    low 8 bits of `i`, and traversal of that bone's chain stops; otherwise traversal advances to `Control.NextControl`.
+- **Side effects and observable ordering constraints:** each unique control appears at most once in
+  `SkelControlTickArray` (at its first encounter in ascending list / chain order), while `PostPhysSkelControlIndex[bone]`
+  still records the first post-physics controller reached along each bone's chain even if that control was already tagged
+  by an earlier bone's chain.
 
 **Off replacement (`control_arrays.rs:206`).** Remove the `TAG_COLLISION` `NotRead` check completely: let `now == tag`
 fall directly into the existing `if now != tag { ... }` guard so duplicate appends are skipped while
@@ -292,26 +293,28 @@ boundary).
 
 ### 6.2 Tear-down branch (`bHasPhysicsAssetInstance` `true -> false`, `physx_level.rs:138`)
 
-When `SetHasPhysicsAssetInstance(bHasInstance = false)` is called on a component whose `bHasPhysicsAssetInstance` is
-currently `true`:
-1. Native invokes virtual `TermArticulated(NULL)` (all four `SkeletalMeshComponent` class tables install the same body)
-   and then unconditionally clears `bHasPhysicsAssetInstance = false` (leaving `bSkelCompFixed` unchanged, and not
-   calling `UpdateSkelPose`).
-2. Inside `TermArticulated(Scene = NULL)`:
-   - If `this.PhysicsAssetInstance == None`, it returns immediately with **zero side effects**.
-   - If `this.PhysicsAssetInstance != None`, it calls `PhysicsAssetInstance.TermInstance(NULL)`, and if that returns
-     true (non-zero), sets `this.PhysicsAssetInstance = None`.
-3. Inside `PhysicsAssetInstance.TermInstance(Scene = NULL)`:
-   - Iterates `Constraints`, destroying each PhysX constraint/joint in its physics scene (or queueing deferred release
-     outside the editor) and clearing each slot to `None`.
-   - Iterates `Bodies`, calling `RB_BodyInstance.TermBody(NULL)` on each body, freeing the wrapper, and clearing each
-     slot to `None`.
-   - Returns true whenever any constraint/body was torn down or `bInitBodies` is clear.
+- **Inputs:** receiver `SkeletalMeshComponent` with `bHasPhysicsAssetInstance == true`, its declared
+  `PhysicsAssetInstance` property (`None` or an active instance holding `Constraints`, `Bodies`, and `bInitBodies`), and
+  argument `bHasInstance = false`.
+- **Observable results:**
+  - Across all four `SkeletalMeshComponent` class tables, `TermArticulated` (invoked with no scene override) shares one
+    implementation:
+    - When `this.PhysicsAssetInstance == None`: `TermArticulated` is a pure no-op with zero side effects, and
+      `SetHasPhysicsAssetInstance(false)` clears `bHasPhysicsAssetInstance = false` (leaving `bSkelCompFixed` unchanged
+      and without calling `UpdateSkelPose`).
+    - When `this.PhysicsAssetInstance != None`: tears down all PhysX constraints in `Constraints` (destroying or queueing
+      deferred release outside the editor and clearing each slot to `None`) and all PhysX rigid bodies in `Bodies`
+      (terminating each body, freeing its wrapper, and clearing each slot to `None`); whenever any constraint/body was
+      torn down or `bInitBodies` is clear, sets `this.PhysicsAssetInstance = None`; then clears
+      `bHasPhysicsAssetInstance = false`.
+- **Side effects and observable ordering constraints:** articulated physics teardown completes before
+  `bHasPhysicsAssetInstance` is cleared to `false`; constraints are released before rigid bodies; `bSkelCompFixed` is
+  never modified and `UpdateSkelPose` is not invoked.
 
 **Off replacement (`physx_level.rs:138`).** `SkeletalMeshComponent.PhysicsAssetInstance` is a declared `ObjectProperty`
 on `Engine.SkeletalMeshComponent`. Remove `NotRead` on `TEAR_DOWN`:
 - Read `PhysicsAssetInstance` on the component.
-- If `PhysicsAssetInstance == None`, `TermArticulated(NULL)` is a native no-op: clear `bHasPhysicsAssetInstance = false`
+- If `PhysicsAssetInstance == None`, `TermArticulated` is a native no-op: clear `bHasPhysicsAssetInstance = false`
   directly and return `Value.None` (no rigid-body layer needed).
 - If `PhysicsAssetInstance != None`, tearing down live PhysX bodies and constraints belongs to the rigid-body physics
   layer: return `NotYet.layer_absent(TEAR_DOWN, RIGID_LAYER, RECORD)` (the same layer already returned at `L136` when

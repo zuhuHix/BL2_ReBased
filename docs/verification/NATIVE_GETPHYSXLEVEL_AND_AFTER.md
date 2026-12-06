@@ -6,7 +6,7 @@ analyst half of the clean room: **another lane implements this note.** Raw outpu
 structure. **Every rule here is UNVERIFIED in the running game.**
 
 > **Read since (2026-12-05, decision `2026-12-05-109`):** [NATIVE_WORLD_LEVEL_CONTROL_AND_SPAWN_GAPS.md](NATIVE_WORLD_LEVEL_CONTROL_AND_SPAWN_GAPS.md)
-> section 6 closes `physx_level.rs` (`L129` residency -> `LayerAbsent` / `NotPorted`, and `L138` `TermArticulated(NULL)`
+> section 6 closes `physx_level.rs` (`L129` residency -> `LayerAbsent` / `NotPorted`, and `L138` `TermArticulated`
 > teardown: no-op flag clear when `PhysicsAssetInstance == None`, else `LayerAbsent` rigid-body physics; `UNVERIFIED`
 > in the running game).
 
