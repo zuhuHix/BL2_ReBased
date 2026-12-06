@@ -415,7 +415,21 @@ fn a_set_sequence_is_the_meta_data_refusal() {
     x.update(c).unwrap();
     assert_eq!(x.get(n, "AnimSeq"), Value::Object(None));
 
-    // 3. Active AnimMetaData_SkelControl / KeyFrame with SkelComponent != None and non-None name -> NotPorted.
+    // 3. Inactive AnimMetaData_SkelControl with SkelComponent != None and only None names -> no-op.
+    let mut x = fx();
+    let n = x.sequence("Engine.AnimNodeSequence", "ToyRun");
+    let anim = x.obj("Engine.AnimSequence");
+    let skel_meta = x.obj("Engine.AnimMetaData_SkelControl");
+    x.set(skel_meta, "SkelControlNameList", Value::array(vec![Value::Name(NameId::NONE)]));
+    x.set(anim, "MetaData", Fx::list(&[skel_meta]));
+    x.set(n, "AnimSeq", Value::Object(Some(anim)));
+    let c = x.component(&[n]);
+    x.set(n, "SkelComponent", Value::Object(Some(c)));
+    x.update(c).unwrap();
+    assert_eq!(x.get(n, "AnimSeq"), Value::Object(None));
+
+    // 4. Active AnimMetaData_SkelControl / KeyFrame with SkelComponent != None and non-None name -> NotPorted;
+    //    when notify guard holds (bIsIssuingNotifies && AnimSeqName != None), metadata is NOT inspected!
     for meta_cls in ["Engine.AnimMetaData_SkelControl", "Engine.AnimMetaData_SkelControlKeyFrame"] {
         let mut x = fx();
         let n = x.sequence("Engine.AnimNodeSequence", "ToyRun");
@@ -428,6 +442,12 @@ fn a_set_sequence_is_the_meta_data_refusal() {
         let c = x.component(&[n]);
         x.set(n, "SkelComponent", Value::Object(Some(c)));
         refused(&mut x, c, SEQUENCE_CHANGES);
+
+        // With notify guard active, metadata is bypassed and AnimSeq stays set.
+        x.set(n, "bIsIssuingNotifies", Value::Bool(true));
+        x.update(c).unwrap();
+        assert_eq!(x.get(n, "AnimSeq"), Value::Object(Some(anim)));
+        assert_eq!(x.get(c, "InitTag"), Value::Int(8));
     }
 }
 
@@ -802,6 +822,206 @@ fn pre_sol_hardening_skipped_node_init_tag_refuses_not_read() {
     vm.space.write(comp, PropAddr::scalar(p_anim), Value::Object(Some(clean))).unwrap();
     let p = plan(&vm, comp).unwrap().unwrap();
     assert_eq!(p.tag, 11);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `#952` §§2.1–2.3 & §4: decode-skipped `Anims`, `old_AnimSeq.MetaData`, `SkelControlNameList`, and additive
+/// preflight `SkelComponent` (including under the notify guard!) each refuse write-free in `plan` with `NotRead`
+/// before `commit` can write `InitTag`.
+#[test]
+fn decode_skipped_anims_metadata_skel_control_and_additive_skel_component_refuse_not_read_write_free() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use ow_package::testkit::reflect::Declarations;
+
+    static SKIP_GAPS_N: AtomicU32 = AtomicU32::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "ow_tree_ticks_gaps_skip_{}_{}",
+        std::process::id(),
+        SKIP_GAPS_N.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let core_pkg = {
+        let mut d = Declarations::new(&[]);
+        let obj = d.cls("Object", 0);
+        d.default_object(obj, "Object");
+        d.build()
+    };
+    let eng_pkg = {
+        let mut d = Declarations::new(&["Array", "Bool", "Byte", "Int", "Name", "Object", "Struct"]);
+        let core_imp = d.p.add_import("Core", "Package", 0, "Core");
+        let obj_imp = d.p.add_import("Core", "Class", core_imp, "Object");
+
+        let mesh_cls = d.cls("SkeletalMesh", obj_imp);
+        d.default_object(mesh_cls, "SkeletalMesh");
+        let comp_cls = d.cls("SkeletalMeshComponent", obj_imp);
+        d.prop("Object", comp_cls, "Animations", obj_imp);
+        d.prop("Int", comp_cls, "InitTag", 0);
+        d.array_of(comp_cls, "AnimTickArray", "Object", obj_imp);
+        d.prop("Object", comp_cls, "SkeletalMesh", mesh_cls);
+        d.array_of(comp_cls, "AnimSets", "Object", obj_imp);
+        d.default_object(comp_cls, "SkeletalMeshComponent");
+
+        let node_cls = d.cls("AnimNode", obj_imp);
+        d.prop("Object", node_cls, "SkelComponent", comp_cls);
+        d.default_object(node_cls, "AnimNode");
+
+        let tree_cls = d.cls("AnimTree", node_cls);
+        d.prop("Int", tree_cls, "NodeInitTag", 0);
+        d.default_object(tree_cls, "AnimTree");
+
+        let seq_cls = d.cls("AnimSequence", obj_imp);
+        d.array_of(seq_cls, "MetaData", "Object", obj_imp);
+        d.default_object(seq_cls, "AnimSequence");
+
+        let meta_base = d.cls("AnimMetaData", obj_imp);
+        d.default_object(meta_base, "AnimMetaData");
+        let meta_sc = d.cls("AnimMetaData_SkelControl", meta_base);
+        d.array_of(meta_sc, "SkelControlNameList", "Name", 0);
+        d.default_object(meta_sc, "AnimMetaData_SkelControl");
+
+        let anim_seq_node = d.cls("AnimNodeSequence", node_cls);
+        d.prop("Name", anim_seq_node, "AnimSeqName", 0);
+        d.prop("Object", anim_seq_node, "AnimSeq", seq_cls);
+        d.prop("Int", anim_seq_node, "AnimLinkupIndex", 0);
+        d.prop("Bool", anim_seq_node, "bIsIssuingNotifies", 0);
+        d.prop("Byte", anim_seq_node, "CachedNumDesiredBones", 0);
+        d.default_object(anim_seq_node, "AnimNodeSequence");
+
+        let info_st = d.struct_("AnimInfo", None);
+        d.prop("Name", info_st, "AnimSeqName", 0);
+        d.prop("Object", info_st, "AnimSeq", seq_cls);
+        d.prop("Int", info_st, "AnimLinkupIndex", 0);
+        let blend_st = d.struct_("AnimBlendInfo", None);
+        d.prop("Name", blend_st, "AnimName", 0);
+        d.prop("Struct", blend_st, "AnimInfo", info_st);
+        let blend_base = d.cls("AnimNodeSequenceBlendBase", anim_seq_node);
+        d.array_of(blend_base, "Anims", "Struct", blend_st);
+        d.default_object(blend_base, "AnimNodeSequenceBlendBase");
+
+        let none = d.none;
+        // 1. AnimNodeSequenceBlendBase with skipped Anims (BoolProperty tag on ArrayProperty).
+        let mut b_body = 0i32.to_le_bytes().to_vec();
+        b_body.extend(d.p.bool_tag("Anims", true));
+        b_body.extend_from_slice(&none);
+        d.p.add_export(blend_base, "BlendSkippedAnims", b_body);
+
+        // 2. AnimSequence with skipped MetaData (BoolProperty tag on ArrayProperty).
+        let mut s_body = 0i32.to_le_bytes().to_vec();
+        s_body.extend(d.p.bool_tag("MetaData", true));
+        s_body.extend_from_slice(&none);
+        d.p.add_export(seq_cls, "SeqSkippedMetaData", s_body);
+
+        // 3. AnimMetaData_SkelControl with skipped SkelControlNameList.
+        let mut m_body = 0i32.to_le_bytes().to_vec();
+        m_body.extend(d.p.bool_tag("SkelControlNameList", true));
+        m_body.extend_from_slice(&none);
+        d.p.add_export(meta_sc, "MetaSkippedControlList", m_body);
+
+        // 4. Clean AnimTree with NodeInitTag = 7.
+        let mut t_body = 0i32.to_le_bytes().to_vec();
+        t_body.extend(d.p.int_tag("NodeInitTag", 7));
+        t_body.extend_from_slice(&none);
+        d.p.add_export(tree_cls, "CleanTree", t_body);
+
+        d.build()
+    };
+    let willow_pkg = {
+        let mut d = Declarations::new(&["Bool", "Int", "Name", "Object"]);
+        let eng_imp = d.p.add_import("Core", "Package", 0, "Engine");
+        let seq_node_imp = d.p.add_import("Core", "Class", eng_imp, "AnimNodeSequence");
+        let seq_imp = d.p.add_import("Core", "Class", eng_imp, "AnimSequence");
+
+        let add_cls = d.cls("WillowAnimNodeSequenceAdditiveBlend", seq_node_imp);
+        d.prop("Bool", add_cls, "bAutoGenerateAdditiveSeqName", 0);
+        d.prop("Name", add_cls, "AddAnimSeqName", 0);
+        d.prop("Object", add_cls, "AddAnimSeq", seq_imp);
+        d.prop("Int", add_cls, "AddAnimLinkupIndex", 0);
+        d.prop("Bool", add_cls, "bReverseAnimSeqSearchOrder", 0);
+        d.default_object(add_cls, "WillowAnimNodeSequenceAdditiveBlend");
+
+        let none = d.none;
+        // 5. WillowAnimNodeSequenceAdditiveBlend with skipped SkelComponent (under notify guard + auto-name!).
+        let mut a_body = 0i32.to_le_bytes().to_vec();
+        a_body.extend(d.p.bool_tag("SkelComponent", true));
+        a_body.extend(d.p.bool_tag("bAutoGenerateAdditiveSeqName", true));
+        a_body.extend(d.p.bool_tag("bIsIssuingNotifies", true));
+        a_body.extend_from_slice(&none);
+        d.p.add_export(add_cls, "AddSkippedSkelComp", a_body);
+
+        d.build()
+    };
+    std::fs::write(dir.join("Core.upk"), core_pkg).unwrap();
+    std::fs::write(dir.join("Engine.upk"), eng_pkg).unwrap();
+    std::fs::write(dir.join("WillowGame.upk"), willow_pkg).unwrap();
+
+    let defs = DefStore::open(dir.clone(), IdentityPolicy::FirstInScanOrder, ParityMode::Off).unwrap();
+    let mut vm = Vm::new(ObjectSpace::new(), defs, Rc::new(AttributeSystem::new_empty()), ParityMode::Off);
+    let tree = vm.defs.find(&mut vm.space, &ObjectPath::parse("Engine.CleanTree").unwrap()).unwrap().unwrap();
+    let blend_skipped = vm.defs.find(&mut vm.space, &ObjectPath::parse("Engine.BlendSkippedAnims").unwrap()).unwrap().unwrap();
+    let seq_skipped_meta = vm.defs.find(&mut vm.space, &ObjectPath::parse("Engine.SeqSkippedMetaData").unwrap()).unwrap().unwrap();
+    let meta_skipped_list = vm.defs.find(&mut vm.space, &ObjectPath::parse("Engine.MetaSkippedControlList").unwrap()).unwrap().unwrap();
+    let add_skipped_comp = vm
+        .defs
+        .find(&mut vm.space, &ObjectPath::parse("WillowGame.AddSkippedSkelComp").unwrap())
+        .unwrap()
+        .unwrap();
+
+    // Give AddSkippedSkelComp a non-None AnimSeqName so the notify guard holds!
+    let add_cls = vm.space.heap.get(add_skipped_comp).unwrap().class;
+    let p_seq_name = vm.space.prop(add_cls, "AnimSeqName").unwrap();
+    let kept = Value::Name(vm.space.names.intern("ToyIdle"));
+    vm.space.write(add_skipped_comp, PropAddr::scalar(p_seq_name), kept).unwrap();
+
+    let comp_cls = vm.find_class("Engine.SkeletalMeshComponent").unwrap();
+    let p_anim = vm.space.prop(comp_cls, "Animations").unwrap();
+    let p_ticks = vm.space.prop(comp_cls, "AnimTickArray").unwrap();
+    let p_init = vm.space.prop(comp_cls, "InitTag").unwrap();
+
+    let make_comp = |vm: &mut Vm, node: ObjRef| {
+        let comp = vm.space.alloc(comp_cls, "Comp", None, ow_object::heap::Origin::Runtime).unwrap();
+        vm.space.write(comp, PropAddr::scalar(p_anim), Value::Object(Some(tree))).unwrap();
+        vm.space.write(comp, PropAddr::scalar(p_ticks), Value::array(vec![Value::Object(Some(node))])).unwrap();
+        comp
+    };
+
+    // Build two plain sequence nodes pointing to seq_skipped_meta and a sequence holding meta_skipped_list.
+    let seq_node_cls = vm.find_class("Engine.AnimNodeSequence").unwrap();
+    let p_anim_seq = vm.space.prop(seq_node_cls, "AnimSeq").unwrap();
+    let node_meta_skip = vm.space.alloc(seq_node_cls, "NodeMetaSkip", None, ow_object::heap::Origin::Runtime).unwrap();
+    vm.space.write(node_meta_skip, PropAddr::scalar(p_anim_seq), Value::Object(Some(seq_skipped_meta))).unwrap();
+
+    let seq_cls = vm.find_class("Engine.AnimSequence").unwrap();
+    let p_meta_arr = vm.space.prop(seq_cls, "MetaData").unwrap();
+    let seq_with_bad_meta = vm.space.alloc(seq_cls, "SeqWithBadMeta", None, ow_object::heap::Origin::Runtime).unwrap();
+    vm.space
+        .write(seq_with_bad_meta, PropAddr::scalar(p_meta_arr), Value::array(vec![Value::Object(Some(meta_skipped_list))]))
+        .unwrap();
+    let node_sc_skip = vm.space.alloc(seq_node_cls, "NodeScSkip", None, ow_object::heap::Origin::Runtime).unwrap();
+    vm.space.write(node_sc_skip, PropAddr::scalar(p_anim_seq), Value::Object(Some(seq_with_bad_meta))).unwrap();
+
+    for (label, node, needle) in [
+        ("skipped Anims on AnimNodeSequenceBlendBase", blend_skipped, "Anims"),
+        ("skipped old_AnimSeq.MetaData", node_meta_skip, "MetaData"),
+        ("skipped AnimMetaData_SkelControl.SkelControlNameList", node_sc_skip, "SkelControlNameList"),
+        ("skipped SkelComponent in guarded additive preflight", add_skipped_comp, "SkelComponent"),
+    ] {
+        let comp = make_comp(&mut vm, node);
+        let writes = vm.space.heap.committed_writes();
+        let names = vm.space.names.len();
+        match plan(&vm, comp) {
+            Err(VmError::NotYet(n)) => {
+                assert_eq!(n.missing, Missing::NotRead, "{label}: {n:?}");
+                assert!(n.what.contains(needle), "{label}: expected {needle} in {n:?}");
+            }
+            other => panic!("{label}: expected NotRead, got {other:?}"),
+        }
+        assert_eq!(vm.space.heap.committed_writes(), writes, "{label}: zero writes");
+        assert_eq!(vm.space.names.len(), names, "{label}: zero interns");
+        assert_eq!(*vm.space.read(comp, PropAddr::scalar(p_init)).unwrap(), Value::Int(0), "{label}: InitTag untouched");
+    }
 
     let _ = std::fs::remove_dir_all(&dir);
 }

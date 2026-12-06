@@ -32,12 +32,14 @@ cannot silently fall back to defaults (`ParityMode::Reference` unchanged, zero n
    - **Host boundaries (§§2.4–2.5):** reclassify additive mesh link-up (`LINKUP`) and residency guards (`NOT_LOADED`,
      `TICK_NODE_NOT_LOADED`) to `NotPorted`, and check `component` residency before reading `Animations`.
    - Enforce scalar `array_dim == 1` on declared fields and `Anims`/`AnimBlendInfo`/`AnimInfo` struct fields, and guard
-     semantic reads (`declared` and `plan_blend_anims`) with `DefStore::is_skipped_or_inherited` in Off.
+     semantic reads (`declared` and `plan_blend_anims`, including `Anims`, `old_AnimSeq.MetaData`,
+     `SkelControlNameList`, and additive preflight `SkelComponent`) with `DefStore::is_skipped_or_inherited` in Off
+     so skipped slots refuse write-free in `plan` with `NotRead` before `InitTag` is written.
 2. **`crates/ow-world/src/world/aim_offset.rs` (7/7 closed):**
    - **Counts past a byte (§3.1):** remove all four `PAST_A_BYTE` `NotRead` refusals; allocate `AimCpntIndexLUT` to
      full `RefSkeleton.Num()`, truncate bone and component indices to low 8 bits (`mod 256`), store component indices
      at full bone index `lut[b]`, sort `RequiredBones` ascending as bytes, and run `with_parents_bytes` over byte
-     indices (with a `NotPorted` safety cap against pathological cycles).
+     indices (infallible because only missing byte values from the finite `0..=255` domain are inserted).
    - **Host residency boundaries (§3.2):** reclassify `NODE_NOT_LOADED`, `TEMPLATE_NOT_LOADED`, and
      `COMPONENT_NOT_LOADED` from `NotRead` to `NotPorted`, checking `Engine.AnimNodeAimOffset` ancestry before receiver
      residency.

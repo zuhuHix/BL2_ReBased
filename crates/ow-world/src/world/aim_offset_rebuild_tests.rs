@@ -287,6 +287,11 @@ fn the_byte_limits_in_the_note_s_order() {
     let broken = Value::structure(x.profile, vec![Value::Name(ow_object::ids::NameId::NONE), Value::array(vec![Value::Int(1)])]);
     let n = x.node(vec![a, broken], 0);
     assert!(matches!(x.refusal(n, 1), VmError::Script { .. }));
+
+    // Parent-bone closure over byte indices terminates cleanly on a 260-bone chain with truncated byte indices.
+    let chain_parents: Vec<Option<usize>> = (0..260).map(|i| if i == 0 { None } else { Some(i - 1) }).collect();
+    let closed = with_parents_bytes(&[3], &chain_parents);
+    assert_eq!(closed, [0, 1, 2, 3]);
 }
 
 /// Test 8: the profiles layer's text names and the decoded name ids give the same lists, a numbered name included

@@ -5,7 +5,8 @@
 //! alone. **Every rule is UNVERIFIED in the running game.** `ParityMode::Reference` binds nothing.
 //! AI-assisted (Antigravity).
 //!
-//! Zero `NotRead` stops remain in this module:
+//! All 8 pre-existing `NotRead` stops in this module are retired or reclassified to `NotPorted` (only read-only
+//! decode-skipped property guards via `DefStore::is_skipped_or_inherited` remain `NotRead` in `plan`):
 //! - **Full 57-class `AnimNode`/`AnimTree` dispatch (§2.2):**
 //!   - `Engine.AnimNodeSequenceBlendBase` (and subclasses such as `Engine.AnimNodeSequenceBlendByAim`): sequence reset
 //!     plus clearing each `Anims[i].AnimInfo` (`AnimSeqName = None`, `AnimSeq = None`, `AnimLinkupIndex = -1`) while
@@ -108,13 +109,21 @@ fn class_path(vm: &Vm, o: ObjRef) -> Result<String, VmError> {
     Ok(vm.space.classes.get_layout(class).map_or_else(|| format!("{class:?}"), |l| l.path().as_str().to_string()))
 }
 
-/// Whether `class` or a loaded ancestor has `path` (case-insensitive). Loads nothing.
+/// Whether `class` or a loaded defined ancestor has `path` (case-insensitive, capped at 256 steps). Loads nothing.
 fn derives_from_path(vm: &Vm, class: ClassId, path: &str) -> bool {
     let mut cursor = Some(class);
+    let mut steps = 0usize;
     while let Some(c) = cursor {
+        if steps >= 256 {
+            return false;
+        }
+        steps += 1;
         let Some(layout) = vm.space.classes.get_layout(c) else {
             return false;
         };
+        if !layout.is_defined() {
+            return false;
+        }
         if layout.path().as_str().eq_ignore_ascii_case(path) {
             return true;
         }
@@ -273,8 +282,15 @@ fn check_sequence_metadata(vm: &Vm, node: ObjRef, seq: ObjRef) -> Result<(), VmE
     require(vm, seq, "the sequence node's AnimSeq")?;
     let meta_list = elements(&declared(vm, seq, "MetaData", Want::Array)?, "MetaData")?;
     for entry in meta_list {
-        let Some(meta) = object(&entry) else {
-            continue;
+        let meta = match entry {
+            Value::Object(None) | Value::Interface(None) => continue,
+            Value::Object(Some(m)) | Value::Interface(Some(m)) => m,
+            other => {
+                return Err(script(format!(
+                    "MetaData entry holds {}, expected Object",
+                    other.kind_name()
+                )));
+            }
         };
         require(vm, meta, "an AnimSequence MetaData entry")?;
         let path = class_path(vm, meta)?;

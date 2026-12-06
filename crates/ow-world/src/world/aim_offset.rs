@@ -8,10 +8,11 @@
 //! is UNVERIFIED in the running game.** Reference keeps the stub policy.
 //!
 //! **Preflight, then the writes;** load-free (no load, no class-code load, nothing interned):
-//! 1. **the receiver** is resident ([`NODE_NOT_LOADED`], `NotPorted`) and an `Engine.AnimNodeAimOffset` or below it
-//!    (found load-free), declaring `TemplateNode` and `SkelComponent` (object references), `Profiles` (an array of a
-//!    struct), `CurrentProfileIndex` (an int), and `RequiredBones` and `AimCpntIndexLUT` (arrays of bytes); otherwise
-//!    `VmError::Script` naming the field. All are checked before anything else, so the write is all or nothing;
+//! 1. **the receiver** is an `Engine.AnimNodeAimOffset` or below it (found load-free) and resident
+//!    ([`NODE_NOT_LOADED`], `NotPorted`), declaring `TemplateNode` and `SkelComponent` (object references), `Profiles`
+//!    (an array of a struct), `CurrentProfileIndex` (an int), and `RequiredBones` and `AimCpntIndexLUT` (arrays of
+//!    bytes); otherwise `VmError::Script` naming the field. All are checked before anything else, so the write is all
+//!    or nothing;
 //! 2. **the list's owner** is `TemplateNode` when set, else the receiver. A `TemplateNode` the store has not loaded is
 //!    [`TEMPLATE_NOT_LOADED`] (`NotPorted`), before any field of it is read. The owner declares `Profiles` too;
 //! 3. **the profiles** (lane IMPL-AIMOFFSET-PROFILES, the hub's ruling on the interim rule): on the list's owner,
@@ -82,7 +83,7 @@ pub const PROFILES: &str = "AnimNodeAimOffset: the profiles (a binary-serialized
 pub const PROFILES_LAYER: &str = "a reader for AnimNodeAimOffset.Profiles";
 /// The rebuild with a mesh, before lane IMPL-AIMOFFSET-REBUILD (kept for reference; no longer answered).
 pub const REBUILD: &str = "AnimNodeAimOffset: the required-bones rebuild's sort and parent pass";
-/// The rebuild's byte limits (more than 256 bones, or more than 255 components).
+/// The former byte-limit refusal text (kept for reference; no longer answered since `NATIVE_TREE_TICKS_AND_AIM_OFFSET_GAPS.md` §3.1).
 pub const PAST_A_BYTE: &str = "AnimNodeAimOffset: a required-bones rebuild past a byte";
 /// The rebuild's record.
 pub const RECORD_REBUILD: &str = "docs/verification/NATIVE_AIMOFFSET_REBUILD.md";
@@ -216,7 +217,7 @@ fn component_bones(vm: &Vm, owner: ObjRef, profiles: &Profiles, index: usize) ->
 
 /// The rebuild's two lists (`NATIVE_AIMOFFSET_REBUILD.md` + `NATIVE_TREE_TICKS_AND_AIM_OFFSET_GAPS.md` §3.1,
 /// UNVERIFIED): allocates `AimCpntIndexLUT` to full `RefSkeleton.Num()`, truncates bone and component indices modulo
-/// 256 (low 8 bits), sorts `RequiredBones` ascending, and runs `EnsureParentsPresent` over byte indices.
+/// 256 (low 8 bits), sorts `RequiredBones` ascending, and runs the parent-bone closure pass over byte indices.
 fn rebuild_lists(vm: &Vm, mesh: ObjRef, bones: impl FnOnce() -> Result<Vec<Bone>, VmError>) -> Result<(Vec<u8>, Vec<u8>), VmError> {
     let skeleton = crate::world::skeletal::reference_skeleton(vm, mesh)?;
     let count = skeleton.len();
@@ -237,17 +238,17 @@ fn rebuild_lists(vm: &Vm, mesh: ObjRef, bones: impl FnOnce() -> Result<Vec<Bone>
     }
     required.sort_unstable();
     let parents: Vec<Option<usize>> = skeleton.bones.iter().map(|b| b.parent).collect();
-    let bytes = with_parents_bytes(&required, &parents)?;
+    let bytes = with_parents_bytes(&required, &parents);
     Ok((bytes, lut))
 }
 
-/// `EnsureParentsPresent` over byte bone indices (`NATIVE_TREE_TICKS_AND_AIM_OFFSET_GAPS.md` §3.1, UNVERIFIED):
-/// skips `b == 0` or `b >= parents.len()`, truncates parent indices to low 8 bits, and guards against pathological
-/// cycles with `NotPorted`.
-fn with_parents_bytes(list: &[u8], parents: &[Option<usize>]) -> Result<Vec<u8>, VmError> {
+/// Parent-bone closure over byte bone indices (`NATIVE_TREE_TICKS_AND_AIM_OFFSET_GAPS.md` §3.1, UNVERIFIED):
+/// skips `b == 0` or `b >= parents.len()` and inserts each missing truncated parent byte directly ahead of `b`.
+/// Only inserts byte values not already in `out` (a finite set of at most 256 values `0..=255`), so it always
+/// terminates without needing a cycle refusal.
+fn with_parents_bytes(list: &[u8], parents: &[Option<usize>]) -> Vec<u8> {
     let mut out = list.to_vec();
     let mut k = 0;
-    let mut insertions = 0usize;
     while k < out.len() {
         let b = usize::from(out[k]);
         if b != 0
@@ -255,17 +256,13 @@ fn with_parents_bytes(list: &[u8], parents: &[Option<usize>]) -> Result<Vec<u8>,
         {
             let parent_byte = (*parent & 0xFF) as u8;
             if !out.contains(&parent_byte) {
-                if insertions >= 256 {
-                    return Err(NotYet::not_ported(PAST_A_BYTE, RECORD_GAPS).into());
-                }
                 out.insert(k, parent_byte);
-                insertions += 1;
                 continue;
             }
         }
         k += 1;
     }
-    Ok(out)
+    out
 }
 
 /// The parent pass (step 5.6) over `list`, with `parents[b]` each bone's parent (`None` for a root).
