@@ -393,10 +393,16 @@ pub fn adjust_damage(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
         return adjust_damage_stages(c, None, None);
     }
     let pipeline = this(c, "AdjustDamage")?;
-    // Review of #824 (Sol, r1 + r2) and #840 (Sol, r2): enforce Off residency, read Off victim health, and build the
-    // reset `DamageSummary` in memory BEFORE stages run so preflight refusals (including stage 10
-    // `SHIELD_ABSORBED_AMMO`) leave `pipeline.DamageSummary` untouched.
+    // Review of #824 (Sol, r1 + r2) and #840 (Sol, r2 + r3): enforce Off residency (including `pipeline.DamageTypeDef`
+    // before stage 4 can trigger a lazy load), read Off victim health, and build the reset `DamageSummary` in memory
+    // BEFORE stages run so preflight refusals (including stage 10 `SHIELD_ABSORBED_AMMO`) leave
+    // `pipeline.DamageSummary` untouched and unmarked.
     crate::links5_13_14::check_resident(c.vm, pipeline)?;
+    if let Some(p) = c.vm.space.prop(c.vm.space.heap.get(pipeline)?.class, "DamageTypeDef")
+        && let Value::Object(Some(dt)) = c.vm.space.read(pipeline, ow_object::ids::PropAddr::scalar(p))?
+    {
+        crate::links5_13_14::check_resident(c.vm, *dt)?;
+    }
     if let Some(v) = arg_object(c, 2)? {
         crate::links5_13_14::check_resident(c.vm, v)?;
     }
@@ -435,6 +441,7 @@ fn adjust_damage_stages(
     };
     let mut damage = to_f32(number(c.arg(0)?));
     let vm = &mut *c.vm;
+    let reset_summary_val = initial_summary.clone();
     let mut summary = match initial_summary {
         Some(s) => s,
         None => get(vm, pipeline, "DamageSummary")?.ok_or_else(|| {
@@ -886,6 +893,12 @@ fn adjust_damage_stages(
         vm.space
             .heap
             .check_write_in(&vm.space.classes, pipeline, ow_object::ids::PropAddr::scalar(sum_prop), &[], &summary)?;
+        // Review of #840 (Sol, r3): publish the freshly reset `DamageSummary` after all preflights pass and before
+        // commit dispatches callbacks (e.g. `ShieldPrimedStateChanged`), while preflight refusals above leave
+        // `pipeline.DamageSummary` untouched.
+        if let Some(reset_val) = reset_summary_val {
+            crate::hit::access::set(vm, pipeline, "DamageSummary", reset_val)?;
+        }
         if let Some(p) = &prot_plan {
             damage = crate::shield_stage::commit_protection(vm, p)?;
             store(vm, &mut summary, "ProtectionTimerReduction", Value::Float(prot_before - damage));

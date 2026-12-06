@@ -2099,3 +2099,553 @@ fn adjust_damage_shield_absorbed_ammo_leaves_damage_summary_untouched() {
     let Value::Struct(ref s) = committed_summary else { panic!("expected Struct") };
     assert!(s.fields[..16].iter().all(|v| *v == Value::Byte(255)), "tag lists must be reset to 255 on commit");
 }
+
+#[test]
+fn adjust_damage_cold_damage_type_def_refuses_write_free_without_partial_write_taint() {
+    // Sol r3 Finding 1: Off `AdjustDamage` with a cold (unloaded `Origin::Resource`) `pipeline.DamageTypeDef` must NOT
+    // lazily load `DamageTypeDef` in stage 4 before stage 10 `SHIELD_ABSORBED_AMMO` (which would trip
+    // `after_counted_writes` and taint the refusal as partial writes). Instead, it refuses write-free and load-free
+    // with unmarked `NotRead`, leaving `DamageSummary` intact; once `DamageTypeDef` is resident, `SHIELD_ABSORBED_AMMO`
+    // also refuses write-free and unmarked.
+    use ow_core::ObjectPath;
+    use ow_defs::identity::IdentityPolicy;
+    use ow_package::testkit::script::ScriptToy;
+    use ow_package::testkit::{Export, ints};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static DIR_ID: AtomicU64 = AtomicU64::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "ow-adjust-cold-dt-{}-{}",
+        std::process::id(),
+        DIR_ID.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let engine = {
+        let mut t = ScriptToy::with_imports(&[
+            "Class",
+            "ScriptStruct",
+            "ObjectProperty",
+            "ByteProperty",
+            "FloatProperty",
+            "BoolProperty",
+            "StructProperty",
+            "IntProperty",
+        ]);
+        let object = t.class("Object", 0);
+        let init_data = t
+            .p
+            .add_export_with(Export::new(t.import("ScriptStruct"), "AttributeInitializationData", vec![0u8; 16]));
+        t.prop("Float", init_data, "BaseValueConstant", 0, 0);
+        t.prop("Object", init_data, "BaseValueAttribute", 0, object);
+        t.prop("Object", init_data, "InitializationDefinition", 0, object);
+        t.prop("Float", init_data, "BaseValueScaleConstant", 0, 0);
+        let dt_base = t.class("DamageTypeDefinition", object);
+        t.prop("Object", dt_base, "CharacterDamageTypeModifierAttribute", 0, object);
+        t.build()
+    };
+    let willow = {
+        let mut t = ScriptToy::with_imports(&[
+            "Class",
+            "ByteProperty",
+            "BoolProperty",
+            "StructProperty",
+        ]);
+        let eng = t.p.add_import("Core", "Package", 0, "Engine");
+        let dt_base = t.p.add_import("Core", "Class", eng, "DamageTypeDefinition");
+        let init_data = t.p.add_import("Core", "ScriptStruct", eng, "AttributeInitializationData");
+        let wdt = t.class("WillowDamageTypeDefinition", dt_base);
+        t.prop("Byte", wdt, "DamageType", 0, 0);
+        t.prop("Bool", wdt, "bUseStatusEffectInstigatorModifiersForDamage", 0, 0);
+        t.prop("Struct", wdt, "ShieldDamageModifier", 0, init_data);
+        t.build()
+    };
+    let data = {
+        let mut t = ScriptToy::with_imports(&["Class"]);
+        let wg = t.p.add_import("Core", "Package", 0, "WillowGame");
+        let wdt_imp = t.p.add_import("Core", "Class", wg, "WillowDamageTypeDefinition");
+        let mut body = ints(&[0]);
+        body.extend_from_slice(&t.none);
+        t.p.add_export(wdt_imp, "DT_Cold", body);
+        t.build()
+    };
+
+    let defs = DefStore::from_synthetic(
+        &dir,
+        &[
+            ("Engine.upk", engine.as_slice()),
+            ("WillowGame.upk", willow.as_slice()),
+            ("GD_ColdDT.upk", data.as_slice()),
+        ],
+        IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+    )
+    .unwrap();
+    let mut vm = Vm::new(ObjectSpace::new(), defs, Rc::new(AttributeSystem::new_empty()), ParityMode::Off);
+    let obj_c = vm.find_class("Engine.Object").unwrap();
+    let o = PropKind::Object { class: obj_c };
+    let decl = |vm: &mut Vm, name: &str, k: PropKind| PropertyDecl::new(vm.space.names.intern(name), k);
+
+    // Build minimal synthetic classes needed for AdjustDamage + stage 10.
+    let pool_ref_props = vec![
+        decl(&mut vm, "PoolManager", o.clone()),
+        decl(&mut vm, "PoolIndexInManager", PropKind::Byte { enum_: None }),
+        decl(&mut vm, "PoolGUID", PropKind::Byte { enum_: None }),
+        decl(&mut vm, "Data", o.clone()),
+    ];
+    let pool_ref_ty = vm
+        .space
+        .classes
+        .define_struct("Engine.Actor.ResourcePoolReference", None, pool_ref_props)
+        .unwrap();
+    let dmg_src_cls = vm.space.classes.define("WillowGame.WillowDamageSource", Some(obj_c), vec![]).unwrap();
+    let bullet_cls = vm
+        .space
+        .classes
+        .define("WillowGame.WillowDmgSource_Bullet", Some(dmg_src_cls), vec![])
+        .unwrap();
+    let sub_bullet_cls = vm
+        .space
+        .classes
+        .define("WillowGame.WillowDmgSource_Bullet_Sub", Some(bullet_cls), vec![])
+        .unwrap();
+    let sum_props = vec![
+        decl(&mut vm, "DamageTakenSkillEventsTriggered", PropKind::Byte { enum_: None }).with_array_dim(8),
+        decl(&mut vm, "DamageDealtSkillEventsTriggered", PropKind::Byte { enum_: None }).with_array_dim(8),
+        decl(&mut vm, "InitialDamage", PropKind::Float),
+        decl(&mut vm, "PreviousHealth", PropKind::Float),
+        decl(&mut vm, "bWasMaxHealth", PropKind::Bool),
+        decl(&mut vm, "bWasInjured", PropKind::Bool),
+        decl(&mut vm, "AIDamageScaleReduction", PropKind::Float),
+        decl(&mut vm, "ExpLevelDifferenceReduction", PropKind::Float),
+        decl(&mut vm, "DamageSourceReduction", PropKind::Float),
+        decl(&mut vm, "InstigatorDamageTypeReduction", PropKind::Float),
+        decl(&mut vm, "HitRegionReduction", PropKind::Float),
+        decl(&mut vm, "ShieldReduction", PropKind::Float),
+        decl(&mut vm, "DamageDealtToShields", PropKind::Float),
+        decl(&mut vm, "DamageSeverityPercent", PropKind::Float),
+        decl(&mut vm, "IntrinsicArmorReduction", PropKind::Float),
+        decl(&mut vm, "DamageSurfaceReduction", PropKind::Float),
+        decl(&mut vm, "HitRegionCapReduction", PropKind::Float),
+        decl(&mut vm, "ProtectionTimerReduction", PropKind::Float),
+        decl(&mut vm, "FinalDamage", PropKind::Float),
+    ];
+    let sum_ty = vm
+        .space
+        .classes
+        .define_struct("WillowGame.DamageEventSummary", None, sum_props)
+        .unwrap();
+    let pipe_props = vec![
+        decl(&mut vm, "DamageSummary", PropKind::Struct(sum_ty)),
+        decl(&mut vm, "DamageTypeDef", o.clone()),
+        decl(&mut vm, "DamageInstigatorWPC", o.clone()),
+        decl(&mut vm, "ResistDamageReductionThreshold", PropKind::Float),
+    ];
+    let pipe_cls = vm
+        .space
+        .classes
+        .define("WillowGame.WillowDamagePipeline", Some(obj_c), pipe_props)
+        .unwrap();
+    let mut adj_decl = ow_vm::api::FunctionDecl::native(
+        ObjectPath::parse("WillowGame.WillowDamagePipeline.AdjustDamage").unwrap(),
+        "WillowDamagePipeline.AdjustDamage",
+    )
+    .with_owner(pipe_cls);
+    adj_decl.params = vec![
+        decl(&mut vm, "IncomingDamage", PropKind::Float),
+        decl(&mut vm, "DamageSeverityPercent", PropKind::Float),
+        decl(&mut vm, "DamagedActor", o.clone()),
+        decl(&mut vm, "DamageInstigator", o.clone()),
+        decl(&mut vm, "HitLocation", PropKind::Float),
+        decl(&mut vm, "DamageSource", PropKind::Class { meta: obj_c }),
+    ];
+    let adj_fn = vm.declare_function(adj_decl).unwrap();
+    vm.declare_method(pipe_cls, "AdjustDamage", None, adj_fn).unwrap();
+    vm.register_native("WillowDamagePipeline.AdjustDamage", Rc::new(crate::damage::adjust_damage))
+        .unwrap();
+    vm.add_service(crate::hit::CombatState::default()).unwrap();
+    enable_headless_recent_damage_hud_no_op(&mut vm).unwrap();
+
+    let v_props = vec![
+        decl(&mut vm, "HealthPool", PropKind::Struct(pool_ref_ty)),
+        decl(&mut vm, "HealthVar", PropKind::Float),
+        decl(&mut vm, "HealthMaxVar", PropKind::Float),
+        decl(&mut vm, "ShieldArmor", PropKind::Struct(pool_ref_ty)),
+        decl(&mut vm, "ShieldVar", PropKind::Int),
+        decl(&mut vm, "ShieldMaxVar", PropKind::Int),
+        decl(&mut vm, "ExpLevel", PropKind::Int),
+        decl(&mut vm, "IntrinsicArmor", PropKind::Float),
+        decl(&mut vm, "PlayerAvertDeathChance", PropKind::Float),
+    ];
+    let v_cls = vm
+        .space
+        .classes
+        .define("WillowGame.WillowPlayerPawn", Some(obj_c), v_props)
+        .unwrap();
+    let wpc_props = vec![
+        decl(&mut vm, "ExpLevel", PropKind::Int),
+        decl(&mut vm, "InstigatedBulletDamageModifier", PropKind::Float),
+        decl(&mut vm, "TargetMinHealthDamageBoostPercent", PropKind::Float),
+        decl(&mut vm, "TargetOverMinHealthGunDamageMultiplier", PropKind::Float),
+        decl(&mut vm, "PercentChanceInstigatedBulletDmgIgnoresShields", PropKind::Float),
+    ];
+    let wpc_cls = vm
+        .space
+        .classes
+        .define("WillowGame.WillowPlayerController", Some(obj_c), wpc_props)
+        .unwrap();
+
+    let set_f = |vm: &mut Vm, obj: ObjRef, name: &str, val: Value| {
+        let cls = vm.space.heap.get(obj).unwrap().class;
+        let p = vm.space.prop(cls, name).unwrap();
+        vm.space.write(obj, PropAddr::scalar(p), val).unwrap();
+    };
+    let get_f = |vm: &Vm, obj: ObjRef, name: &str| -> Value {
+        let cls = vm.space.heap.get(obj).unwrap().class;
+        let p = vm.space.prop(cls, name).unwrap();
+        vm.space.read(obj, PropAddr::scalar(p)).unwrap().clone()
+    };
+
+    let victim = vm.instantiate(v_cls, "Victim").unwrap();
+    set_f(&mut vm, victim, "HealthVar", Value::Float(100.0));
+    set_f(&mut vm, victim, "HealthMaxVar", Value::Float(100.0));
+    set_f(&mut vm, victim, "ShieldVar", Value::Int(50));
+    set_f(&mut vm, victim, "ShieldMaxVar", Value::Int(100));
+    set_f(&mut vm, victim, "ExpLevel", Value::Int(5));
+
+    let wpc = vm.instantiate(wpc_cls, "AttackerWPC").unwrap();
+    set_f(&mut vm, wpc, "ExpLevel", Value::Int(5));
+    set_f(&mut vm, wpc, "InstigatedBulletDamageModifier", Value::Float(1.0));
+    set_f(&mut vm, wpc, "TargetMinHealthDamageBoostPercent", Value::Float(2.0));
+    set_f(&mut vm, wpc, "TargetOverMinHealthGunDamageMultiplier", Value::Float(1.0));
+    set_f(&mut vm, wpc, "PercentChanceInstigatedBulletDmgIgnoresShields", Value::Float(0.0));
+
+    // Obtain a cold (unloaded `Origin::Resource`) `WillowDamageTypeDefinition` handle via `handle_of_ref`.
+    let pkg_id = vm
+        .defs
+        .code_mut()
+        .1
+        .load(&ow_core::PackageName::parse("GD_ColdDT").unwrap())
+        .unwrap();
+    let cold_dt = vm.defs.handle_of_ref(&mut vm.space, pkg_id, 1).unwrap();
+    assert!(vm.defs.is_unloaded(&vm.space, cold_dt), "DamageTypeDef must start cold/unloaded");
+
+    let pipe = vm.instantiate(pipe_cls, "Pipe").unwrap();
+    set_f(&mut vm, pipe, "ResistDamageReductionThreshold", Value::Float(0.8));
+    set_f(&mut vm, pipe, "DamageInstigatorWPC", Value::Object(Some(wpc)));
+    set_f(&mut vm, pipe, "DamageTypeDef", Value::Object(Some(cold_dt)));
+    let mut prev_summary = vm.space.classes.zero_value(&PropKind::Struct(sum_ty));
+    if let Some(s) = prev_summary.struct_mut() {
+        s.fields[16] = Value::Float(77.0); // InitialDamage
+        s.fields[32] = Value::Float(55.0); // FinalDamage
+    }
+    set_f(&mut vm, pipe, "DamageSummary", prev_summary.clone());
+
+    let args = vec![
+        Value::Float(10.0),
+        Value::Float(0.0),
+        Value::Object(Some(victim)),
+        Value::Object(Some(wpc)),
+        Value::Float(0.0),
+        Value::Class(Some(sub_bullet_cls)),
+    ];
+
+    // 1. Cold DamageTypeDef refuses write-free and load-free with unmarked NotRead; DamageSummary untouched!
+    let before_cold = ow_world::pools::Counters::read(&vm);
+    let err_cold = vm.call(adj_fn, Some(pipe), args.clone()).unwrap_err();
+    match err_cold {
+        VmError::NotYet(n) => {
+            assert_eq!(n.missing, Missing::NotRead);
+            assert!(
+                !ow_core::notyet::is_partial_writes(&n.what),
+                "cold DamageTypeDef refusal must not be tainted as partial writes: {}",
+                n.what
+            );
+        }
+        other => panic!("expected unmarked NotRead on cold DamageTypeDef, got {other:?}"),
+    }
+    assert_eq!(ow_world::pools::Counters::read(&vm), before_cold, "zero writes and zero loads on cold DamageTypeDef");
+    assert!(vm.defs.is_unloaded(&vm.space, cold_dt), "DamageTypeDef must remain unloaded");
+    assert_eq!(get_f(&vm, pipe, "DamageSummary"), prev_summary, "DamageSummary must remain untouched");
+
+    // 2. Once DamageTypeDef is loaded, strict bullet subclass hits SHIELD_ABSORBED_AMMO cleanly without partial writes!
+    vm.defs.load(&mut vm.space, cold_dt).unwrap();
+    let before_res = ow_world::pools::Counters::read(&vm);
+    let err_res = vm.call(adj_fn, Some(pipe), args).unwrap_err();
+    match err_res {
+        VmError::NotYet(n) => {
+            assert_eq!(n.missing, Missing::NotRead);
+            assert!(
+                !ow_core::notyet::is_partial_writes(&n.what),
+                "SHIELD_ABSORBED_AMMO must not be tainted as partial writes: {}",
+                n.what
+            );
+            assert_eq!(n.what.as_ref(), SHIELD_ABSORBED_AMMO);
+        }
+        other => panic!("expected unmarked NotRead(SHIELD_ABSORBED_AMMO), got {other:?}"),
+    }
+    assert_eq!(ow_world::pools::Counters::read(&vm), before_res, "zero writes and zero loads on SHIELD_ABSORBED_AMMO");
+    assert_eq!(get_f(&vm, pipe, "DamageSummary"), prev_summary, "DamageSummary must remain untouched");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn adjust_damage_publishes_reset_summary_before_shield_primed_state_changed() {
+    // Sol r3 Finding 2: after all preflights pass and BEFORE commit dispatches callbacks like
+    // `ShieldPrimedStateChanged`, Off `AdjustDamage` must publish the freshly reset `DamageSummary` (zeroed fields,
+    // both 8-byte tag lists set to 255) so callbacks never observe the previous hit's `DamageSummary`, while preflight
+    // refusals still leave `pipeline.DamageSummary` untouched.
+    let mut x = fx_in(ParityMode::Off);
+    let actor_cls = x.vm.space.classes.by_path("Engine.Actor").unwrap();
+    let obj_c = x.vm.space.classes.by_path("Core.Object").unwrap();
+    let o = PropKind::Object { class: obj_c };
+    let decl = |vm: &mut Vm, name: &str, k: PropKind| PropertyDecl::new(vm.space.names.intern(name), k);
+
+    let sum_props = vec![
+        decl(&mut x.vm, "DamageTakenSkillEventsTriggered", PropKind::Byte { enum_: None }).with_array_dim(8),
+        decl(&mut x.vm, "DamageDealtSkillEventsTriggered", PropKind::Byte { enum_: None }).with_array_dim(8),
+        decl(&mut x.vm, "InitialDamage", PropKind::Float),
+        decl(&mut x.vm, "PreviousHealth", PropKind::Float),
+        decl(&mut x.vm, "bWasMaxHealth", PropKind::Bool),
+        decl(&mut x.vm, "bWasInjured", PropKind::Bool),
+        decl(&mut x.vm, "AIDamageScaleReduction", PropKind::Float),
+        decl(&mut x.vm, "ExpLevelDifferenceReduction", PropKind::Float),
+        decl(&mut x.vm, "DamageSourceReduction", PropKind::Float),
+        decl(&mut x.vm, "InstigatorDamageTypeReduction", PropKind::Float),
+        decl(&mut x.vm, "HitRegionReduction", PropKind::Float),
+        decl(&mut x.vm, "ShieldReduction", PropKind::Float),
+        decl(&mut x.vm, "DamageDealtToShields", PropKind::Float),
+        decl(&mut x.vm, "DamageSeverityPercent", PropKind::Float),
+        decl(&mut x.vm, "IntrinsicArmorReduction", PropKind::Float),
+        decl(&mut x.vm, "DamageSurfaceReduction", PropKind::Float),
+        decl(&mut x.vm, "HitRegionCapReduction", PropKind::Float),
+        decl(&mut x.vm, "ProtectionTimerReduction", PropKind::Float),
+        decl(&mut x.vm, "FinalDamage", PropKind::Float),
+    ];
+    let sum_ty = x
+        .vm
+        .space
+        .classes
+        .define_struct("WillowGame.DamageEventSummary", None, sum_props)
+        .unwrap();
+    let pipe_base = x.vm.space.classes.by_path("WillowGame.WillowDamagePipeline").unwrap();
+    let pipe_props = vec![
+        decl(&mut x.vm, "DamageSummary", PropKind::Struct(sum_ty)),
+        decl(&mut x.vm, "DamageTypeDef", o.clone()),
+        decl(&mut x.vm, "DamageInstigatorWPC", o.clone()),
+    ];
+    let pipe_cls = x
+        .vm
+        .space
+        .classes
+        .define("Test.CallbackDamagePipeline", Some(pipe_base), pipe_props)
+        .unwrap();
+    let pool_ref_ty = x.vm.space.classes.struct_by_path("Engine.Actor.ResourcePoolReference").unwrap();
+    let wp_base = x.vm.space.classes.by_path("WillowGame.WillowPlayerPawn").unwrap();
+    let v_props = vec![
+        decl(&mut x.vm, "HealthPool", PropKind::Struct(pool_ref_ty)),
+        decl(&mut x.vm, "HealthVar", PropKind::Float),
+        decl(&mut x.vm, "HealthMaxVar", PropKind::Float),
+        decl(&mut x.vm, "ExpLevel", PropKind::Int),
+        decl(&mut x.vm, "IntrinsicArmor", PropKind::Float),
+        decl(&mut x.vm, "PlayerAvertDeathChance", PropKind::Float),
+    ];
+    let v_cls = x
+        .vm
+        .space
+        .classes
+        .define("Test.CallbackAdjustVictim", Some(wp_base), v_props)
+        .unwrap();
+    let wpc_base = x.vm.space.classes.by_path("WillowGame.WillowPlayerController").unwrap();
+    let wpc_props = vec![
+        decl(&mut x.vm, "ExpLevel", PropKind::Int),
+        decl(&mut x.vm, "InstigatedBulletDamageModifier", PropKind::Float),
+        decl(&mut x.vm, "TargetMinHealthDamageBoostPercent", PropKind::Float),
+        decl(&mut x.vm, "TargetOverMinHealthGunDamageMultiplier", PropKind::Float),
+    ];
+    let wpc_cls = x
+        .vm
+        .space
+        .classes
+        .define("Test.CallbackAdjustWPC", Some(wpc_base), wpc_props)
+        .unwrap();
+
+    let wi = x.make("Engine.WorldInfo");
+    let game = x.make("WillowGame.WillowGameInfo");
+    let sm = x.make("WillowGame.SkillEffectManager");
+    x.set(wi, "Game", Value::Object(Some(game)));
+    x.set(wi, "TimeSeconds", Value::Float(10.0));
+    x.set(game, "GlobalSkillManager", Value::Object(Some(sm)));
+
+    let ctrl_base = x.vm.space.classes.by_path("Engine.Controller").unwrap();
+    let ctrl_props = vec![
+        decl(&mut x.vm, "ReceivedBulletDamageModifier", PropKind::Float),
+        decl(&mut x.vm, "ReceivedAmplifyDamageModifier", PropKind::Float),
+    ];
+    let ctrl_cls = x
+        .vm
+        .space
+        .classes
+        .define("Test.CallbackAdjustCtrl", Some(ctrl_base), ctrl_props)
+        .unwrap();
+    let victim = x.vm.instantiate(v_cls, "Victim").unwrap();
+    let ctrl = x.vm.instantiate(ctrl_cls, "VictimCtrl").unwrap();
+    x.set(ctrl, "bIsPlayer", Value::Bool(false));
+    x.set(ctrl, "Pawn", Value::Object(Some(victim)));
+    x.set(ctrl, "ReceivedBulletDamageModifier", Value::Float(1.0));
+    x.set(ctrl, "ReceivedAmplifyDamageModifier", Value::Float(0.0));
+    x.set(victim, "Controller", Value::Object(Some(ctrl)));
+    x.set(victim, "HealthVar", Value::Float(100.0));
+    x.set(victim, "HealthMaxVar", Value::Float(100.0));
+    x.set(victim, "ExpLevel", Value::Int(5));
+
+    let (_, pool) = x.wire_pool(victim, "WillowGame.ShieldResourcePool", 50.0, 100.0);
+    let pdef = x.make("Engine.ResourcePoolDefinition");
+    let sh_cls = x.vm.space.classes.by_path("WillowGame.WillowShield").unwrap();
+    let shield_item = x.make("WillowGame.WillowShield");
+    let sdef = x.make("WillowGame.ShieldDefinition");
+    x.set(sdef, "ShieldPrimeMechanism", Value::Byte(3)); // SPM_PrimeOnEmpty
+    x.set(shield_item, "ShieldDef", Value::Object(Some(sdef)));
+    x.set(shield_item, "bPrimed", Value::Bool(false));
+    x.set_elem(victim, "EquippedItems", 0, Value::Object(Some(shield_item)));
+    x.set(pool, "Definition", Value::Object(Some(pdef)));
+    x.set(pool, "AssociatedProvider", Value::Object(Some(ctrl)));
+
+    let wpc = x.vm.instantiate(wpc_cls, "AttackerWPC").unwrap();
+    x.set(wpc, "ExpLevel", Value::Int(5));
+    x.set(wpc, "InstigatedBulletDamageModifier", Value::Float(1.0));
+    x.set(wpc, "TargetMinHealthDamageBoostPercent", Value::Float(2.0));
+    x.set(wpc, "TargetOverMinHealthGunDamageMultiplier", Value::Float(1.0));
+    x.set(wpc, "PercentChanceInstigatedBulletDmgIgnoresShields", Value::Float(0.0));
+
+    let pipe = x.vm.instantiate(pipe_cls, "Pipe").unwrap();
+    x.set(pipe, "ResistDamageReductionThreshold", Value::Float(0.8));
+    x.set(pipe, "DamageInstigatorWPC", Value::Object(Some(wpc)));
+    let mut prev_summary = x.vm.space.classes.zero_value(&PropKind::Struct(sum_ty));
+    if let Some(s) = prev_summary.struct_mut() {
+        s.fields[16] = Value::Float(77.0); // InitialDamage
+        s.fields[32] = Value::Float(55.0); // FinalDamage
+    }
+    x.set(pipe, "DamageSummary", prev_summary.clone());
+
+    // Clone space into a fresh VM so we can bind a custom `ShieldPrimedStateChanged` callback that inspects
+    // `pipe.DamageSummary`.
+    let mut vm2 = Vm::new(
+        x.vm.space.clone(),
+        DefStore::new_empty(),
+        Rc::new(AttributeSystem::new_empty()),
+        ParityMode::Off,
+    );
+    let actors2 = vm2.add_service(Actors::new(actor_cls)).unwrap();
+    actors2.borrow_mut().place_world_info(wi).unwrap();
+    vm2.add_service(crate::hit::CombatState::default()).unwrap();
+    vm2.add_service(ow_world::pools::ShieldPostStampHookOff(crate::hit::pools::shield_post_stamp_hook))
+        .unwrap();
+    vm2.add_service(ow_world::pools::ShieldHookPreflightOff(crate::hit::pools::shield_hook_preflight))
+        .unwrap();
+    enable_headless_recent_damage_hud_no_op(&mut vm2).unwrap();
+
+    let mut adj_decl = ow_vm::api::FunctionDecl::native(
+        ow_core::ObjectPath::parse("Test.CallbackDamagePipeline.AdjustDamage").unwrap(),
+        "WillowDamagePipeline.AdjustDamage",
+    )
+    .with_owner(pipe_cls);
+    adj_decl.params = vec![
+        decl(&mut vm2, "IncomingDamage", PropKind::Float),
+        decl(&mut vm2, "DamageSeverityPercent", PropKind::Float),
+        decl(&mut vm2, "DamagedActor", o.clone()),
+        decl(&mut vm2, "DamageInstigator", o.clone()),
+        decl(&mut vm2, "HitLocation", PropKind::Float),
+        decl(&mut vm2, "DamageSource", PropKind::Class { meta: obj_c }),
+    ];
+    let adj_fn = vm2.declare_function(adj_decl).unwrap();
+    vm2.declare_method(pipe_cls, "AdjustDamage", None, adj_fn).unwrap();
+    vm2.register_native("WillowDamagePipeline.AdjustDamage", Rc::new(crate::damage::adjust_damage))
+        .unwrap();
+
+    let seen_in_callback: Rc<std::cell::RefCell<Vec<Value>>> = Rc::new(std::cell::RefCell::new(Vec::new()));
+    let seen_cb = seen_in_callback.clone();
+    let cb_fn = vm2
+        .declare_function(
+            ow_vm::api::FunctionDecl::native(
+                ow_core::ObjectPath::parse("WillowGame.WillowShield.ShieldPrimedStateChanged").unwrap(),
+                "WillowGame.WillowShield.ShieldPrimedStateChanged",
+            )
+            .with_owner(sh_cls),
+        )
+        .unwrap();
+    vm2.declare_method(sh_cls, crate::hit::pools::SHIELD_EVENT, None, cb_fn).unwrap();
+    vm2.register_native_for(
+        cb_fn,
+        Rc::new(move |c| {
+            let p = c.vm.space.prop(pipe_cls, "DamageSummary").unwrap();
+            let v = c.vm.space.read(pipe, PropAddr::scalar(p))?.clone();
+            seen_cb.borrow_mut().push(v);
+            Ok(Value::None)
+        }),
+    )
+    .unwrap();
+
+    // 1. Preflight refusal (`sub_bullet_cls` -> SHIELD_ABSORBED_AMMO) leaves previous DamageSummary intact and does not
+    // dispatch the callback.
+    let err = vm2
+        .call(
+            adj_fn,
+            Some(pipe),
+            vec![
+                Value::Float(60.0),
+                Value::Float(0.0),
+                Value::Object(Some(victim)),
+                Value::Object(Some(wpc)),
+                Value::Float(0.0),
+                Value::Class(Some(x.sub_bullet_cls)),
+            ],
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead && n.what.as_ref() == SHIELD_ABSORBED_AMMO),
+        "expected unmarked NotRead(SHIELD_ABSORBED_AMMO), got {err:?}"
+    );
+    assert!(seen_in_callback.borrow().is_empty(), "callback must not run on preflight refusal");
+    let sum_prop = vm2.space.prop(pipe_cls, "DamageSummary").unwrap();
+    assert_eq!(vm2.space.read(pipe, PropAddr::scalar(sum_prop)).unwrap(), &prev_summary);
+
+    // 2. Hit passing preflight (exact `WillowDmgSource_Bullet`, depleting 50 -> 0 so `ShieldPrimedStateChanged` runs):
+    // callback observes the freshly reset DamageSummary (zeroed fields + 255 tag lists, NOT previous 77.0 / 55.0), and
+    // after AdjustDamage returns, `pipeline.DamageSummary` holds the final hit summary.
+    let res = vm2
+        .call(
+            adj_fn,
+            Some(pipe),
+            vec![
+                Value::Float(60.0),
+                Value::Float(0.0),
+                Value::Object(Some(victim)),
+                Value::Object(Some(wpc)),
+                Value::Float(0.0),
+                Value::Class(Some(x.bullet_cls)),
+            ],
+        )
+        .unwrap();
+    let observed = seen_in_callback.borrow();
+    assert_eq!(observed.len(), 1, "ShieldPrimedStateChanged must run once on depletion");
+    let Value::Struct(ref obs_s) = observed[0] else { panic!("expected Struct in callback") };
+    assert!(
+        obs_s.fields[..16].iter().all(|v| *v == Value::Byte(255)),
+        "callback must observe reset 255 tag lists"
+    );
+    assert_eq!(
+        crate::hit::access::field(&vm2, &observed[0], "InitialDamage"),
+        Some(Value::Float(0.0)),
+        "callback must observe reset InitialDamage (0.0), not previous 77.0"
+    );
+    assert_eq!(
+        crate::hit::access::field(&vm2, &observed[0], "FinalDamage"),
+        Some(Value::Float(0.0)),
+        "callback must observe reset FinalDamage (0.0), not previous 55.0"
+    );
+    assert_eq!(crate::hit::access::field(&vm2, &res.ret, "InitialDamage"), Some(Value::Float(60.0)));
+    assert_eq!(crate::hit::access::field(&vm2, &res.ret, "DamageDealtToShields"), Some(Value::Float(50.0)));
+    assert_eq!(crate::hit::access::field(&vm2, &res.ret, "FinalDamage"), Some(Value::Float(10.0)));
+    assert_eq!(vm2.space.read(pipe, PropAddr::scalar(sum_prop)).unwrap(), &res.ret);
+}
