@@ -30,7 +30,7 @@ use ow_world::world::component_setters::{REATTACH_OWNER, REATTACH_SCENE};
 use super::*;
 
 static NEXT: AtomicU32 = AtomicU32::new(0);
-const IMPORTS: [&str; 10] = [
+const IMPORTS: [&str; 11] = [
     "Class",
     "Function",
     "ScriptStruct",
@@ -41,6 +41,7 @@ const IMPORTS: [&str; 10] = [
     "FloatProperty",
     "IntProperty",
     "BoolProperty",
+    "ByteProperty",
 ];
 const NATIVE: u32 = 0x400 | 0x20000;
 const OUT: u64 = 0x100;
@@ -59,6 +60,29 @@ fn engine() -> Vec<u8> {
     t.prop("Name", entry, "ParameterName", 0, 0);
     t.prop("Float", entry, "ParameterValue", 0, 0);
     toy_array_of(&mut t, mic, "ScalarParameterValues", "Struct", entry);
+    // InterpCurvePointFloat / InterpCurveFloat / MaterialInstanceTimeVarying (NATIVE_MISSION_AND_EQUIP_GAPS.md §3.1)
+    let curve_pt = toy_struct(&mut t, object, "InterpCurvePointFloat", None);
+    t.prop("Float", curve_pt, "InVal", 0, 0);
+    t.prop("Float", curve_pt, "OutVal", 0, 0);
+    t.prop("Float", curve_pt, "ArriveTangent", 0, 0);
+    t.prop("Float", curve_pt, "LeaveTangent", 0, 0);
+    t.prop("Byte", curve_pt, "InterpMode", 0, 0);
+    let curve_f = toy_struct(&mut t, object, "InterpCurveFloat", None);
+    toy_array_of(&mut t, curve_f, "Points", "Struct", curve_pt);
+    let mitv = t.class("MaterialInstanceTimeVarying", instance);
+    t.prop("Object", mitv, "Parent", 0, interface);
+    t.prop("Bool", mitv, "ReentrantFlag", 0, 0);
+    t.prop("Bool", mitv, "bAutoActivateAll", 0, 0);
+    let tv_entry = toy_struct(&mut t, mitv, "ScalarParameterValueOverTime", None);
+    t.prop("Name", tv_entry, "ParameterName", 0, 0);
+    t.prop("Float", tv_entry, "ParameterValue", 0, 0);
+    t.prop("Struct", tv_entry, "ParameterValueCurve", 0, curve_f);
+    t.prop("Float", tv_entry, "StartTime", 0, 0);
+    t.prop("Bool", tv_entry, "bLoop", 0, 0);
+    t.prop("Bool", tv_entry, "bAutoActivate", 0, 0);
+    t.prop("Float", tv_entry, "CycleTime", 0, 0);
+    t.prop("Bool", tv_entry, "bNormalizeTime", 0, 0);
+    toy_array_of(&mut t, mitv, "ScalarParameterValues", "Struct", tv_entry);
     t.class("ToyTimeVarying", instance);
     let expression = t.class("MaterialExpression", object);
     let scalar = t.class("MaterialExpressionScalarParameter", expression);
@@ -71,6 +95,10 @@ fn engine() -> Vec<u8> {
     t.prop("Name", other, "ParameterName", 0, 0);
     let material = t.class("Material", interface);
     toy_array_of(&mut t, material, "Expressions", "Object", expression);
+    let _decal = t.class("DecalMaterial", material);
+    let actor = t.class("Actor", object);
+    let wi = t.class("WorldInfo", actor);
+    t.prop("Float", wi, "TimeSeconds", 0, 0);
     let get = [Param::new("Name", "ParameterName"), Param { flags: OUT, ..Param::new("Float", "OutValue") }];
     t.function(interface, "GetScalarParameterValue", &get, Some(("Bool", 0)), &[], &FunctionSpec::new(NATIVE, "GetScalarParameterValue"), |_| None);
     // The mesh component with the deferred reattach's fields, and two malformed ones.
@@ -157,8 +185,12 @@ fn fx_in(mode: ParityMode) -> Fx {
         "Engine.MaterialInterface",
         "Engine.MaterialInstance",
         "Engine.MaterialInstanceConstant",
+        "Engine.MaterialInstanceTimeVarying",
         "Engine.ToyTimeVarying",
         "Engine.Material",
+        "Engine.DecalMaterial",
+        "Engine.Actor",
+        "Engine.WorldInfo",
         "Engine.MaterialExpressionToyVector",
         "Engine.MeshComponent",
         "Engine.ToyIntMaterialsMesh",
@@ -268,17 +300,27 @@ impl Fx {
     }
 }
 
-/// A refusal of kind `NotRead` with `what`, and nothing moved.
-fn refused(x: &mut Fx, run: impl FnOnce(&mut Fx) -> Result<Value, VmError>, what: &str) {
+/// A refusal of kind `expected` with `what`, and nothing moved.
+fn refused_kind(x: &mut Fx, run: impl FnOnce(&mut Fx) -> Result<Value, VmError>, expected: Missing, what: &str) {
     let before = x.marks();
     match run(x) {
         Err(VmError::NotYet(n)) => {
-            assert_eq!(n.missing, Missing::NotRead, "{n}");
+            assert_eq!(n.missing, expected, "{n}");
             assert_eq!(&*n.what, what, "{n}");
         }
         other => panic!("{other:?}"),
     }
     assert_eq!(x.marks(), before, "nothing written, drawn, loaded or interned: {what}");
+}
+
+/// A refusal of kind `NotRead` (from `component_setters::reattach_check`) with `what`, and nothing moved.
+fn refused(x: &mut Fx, run: impl FnOnce(&mut Fx) -> Result<Value, VmError>, what: &str) {
+    refused_kind(x, run, Missing::NotRead, what);
+}
+
+/// A refusal of kind `NotPorted` (from `material_natives.rs`) with `what`, and nothing moved.
+fn refused_ported(x: &mut Fx, run: impl FnOnce(&mut Fx) -> Result<Value, VmError>, what: &str) {
+    refused_kind(x, run, Missing::NotPorted, what);
 }
 
 #[test]
@@ -439,7 +481,7 @@ fn a_material_answers_from_its_scalar_expressions() {
     x.set(material, "Expressions", Value::array(vec![Value::Object(None), Value::Object(Some(vector))]));
     let f = x.vm.find_function(GET_PATH).unwrap();
     let name = x.name("p_Glow");
-    refused(&mut x, |x| x.vm.call(f, Some(material), vec![name, Value::Float(0.0)]).map(|r| r.ret), &expression_class_not_ready());
+    refused_ported(&mut x, |x| x.vm.call(f, Some(material), vec![name, Value::Float(0.0)]).map(|r| r.ret), &expression_class_not_ready());
     // The scalar class ready.
     let mut x = fx();
     let material = x.obj("Engine.Material");
@@ -468,7 +510,7 @@ fn no_match_keeps_the_out_value() {
     assert_eq!(x.scalar(instance, "p_Glow", 4.5).unwrap(), (Value::Bool(false), Value::Float(4.5)));
 }
 
-/// Test 12: a lazy `Parent`, or a lazy expression: the not-loaded `NotRead`, nothing loaded.
+/// Test 12: a lazy `Parent`, or a lazy expression: the not-loaded `NotPorted`, nothing loaded.
 #[test]
 fn a_lazy_parent_or_expression_is_not_loaded() {
     let mut x = fx();
@@ -476,23 +518,23 @@ fn a_lazy_parent_or_expression_is_not_loaded() {
     let m = x.mic(&[], Some(lazy));
     let f = x.vm.find_function(GET_PATH).unwrap();
     let name = x.name("p_Glow");
-    refused(&mut x, |x| x.vm.call(f, Some(m), vec![name.clone(), Value::Float(0.0)]).map(|r| r.ret), SCALAR_NOT_LOADED);
+    refused_ported(&mut x, |x| x.vm.call(f, Some(m), vec![name.clone(), Value::Float(0.0)]).map(|r| r.ret), SCALAR_NOT_LOADED);
     assert!(x.vm.defs.is_unloaded(&x.vm.space, lazy));
     let expr = x.handle("Expr");
     let material = x.obj("Engine.Material");
     x.set(material, "Expressions", Value::array(vec![Value::Object(Some(expr))]));
-    refused(&mut x, |x| x.vm.call(f, Some(material), vec![name, Value::Float(0.0)]).map(|r| r.ret), SCALAR_NOT_LOADED);
+    refused_ported(&mut x, |x| x.vm.call(f, Some(material), vec![name, Value::Float(0.0)]).map(|r| r.ret), SCALAR_NOT_LOADED);
     assert!(x.vm.defs.is_unloaded(&x.vm.space, expr));
 }
 
-/// Test 13: a receiver of an unlisted first native class: the class `NotRead`.
+/// Test 13: a receiver of a synthetic unknown native material class: `NotPorted`.
 #[test]
-fn an_unlisted_material_class_is_not_read() {
+fn an_unlisted_material_class_is_not_ported() {
     let mut x = fx();
     let m = x.obj("Engine.ToyTimeVarying");
     let f = x.vm.find_function(GET_PATH).unwrap();
     let name = x.name("p_Glow");
-    refused(&mut x, |x| x.vm.call(f, Some(m), vec![name, Value::Float(0.0)]).map(|r| r.ret), &scalar_lookup_of("Engine.ToyTimeVarying"));
+    refused_ported(&mut x, |x| x.vm.call(f, Some(m), vec![name, Value::Float(0.0)]).map(|r| r.ret), &scalar_lookup_of("Engine.ToyTimeVarying"));
 }
 
 /// Test 14: Reference binds neither key.
@@ -518,4 +560,288 @@ fn a_parameter_name_that_is_not_a_name_is_a_script_error() {
         other => panic!("{other:?}"),
     }
     assert_eq!(x.marks(), before);
+}
+
+/// Section 3.1: `Engine.DecalMaterial` shares `Engine.Material`'s exact `Expressions` lookup.
+#[test]
+fn decal_material_shares_material_expression_lookup() {
+    let mut x = fx();
+    let decal = x.obj("Engine.DecalMaterial");
+    let glow = x.name("p_DecalGlow");
+    let scalar = x.obj(SCALAR_EXPRESSION);
+    x.set(scalar, "ParameterName", glow);
+    x.set(scalar, "DefaultValue", Value::Float(3.25));
+    x.set(decal, "Expressions", Value::array(vec![Value::Object(Some(scalar))]));
+    assert_eq!(x.scalar(decal, "p_DecalGlow", 0.0).unwrap(), (Value::Bool(true), Value::Float(3.25)));
+    assert_eq!(x.scalar(decal, "p_Missing", 1.5).unwrap(), (Value::Bool(false), Value::Float(1.5)));
+}
+
+fn set_struct_field(vm: &Vm, s: &mut Value, field_name: &str, val: Value) {
+    let ty = s.as_struct().unwrap().ty;
+    let id = vm.space.names.find(field_name).unwrap();
+    let idx = vm.space.classes.struct_layout(ty).unwrap().field(id).unwrap().0 as usize;
+    s.struct_mut().unwrap().fields[idx] = val;
+}
+
+fn curve_point(vm: &Vm, in_val: f32, out_val: f32, arrive: f32, leave: f32, mode: u8) -> Value {
+    let ty = vm.space.classes.struct_by_path("Engine.Object.InterpCurvePointFloat").unwrap();
+    let mut p = vm.space.classes.struct_defaults(ty).unwrap();
+    set_struct_field(vm, &mut p, "InVal", Value::Float(in_val));
+    set_struct_field(vm, &mut p, "OutVal", Value::Float(out_val));
+    set_struct_field(vm, &mut p, "ArriveTangent", Value::Float(arrive));
+    set_struct_field(vm, &mut p, "LeaveTangent", Value::Float(leave));
+    set_struct_field(vm, &mut p, "InterpMode", Value::Byte(mode));
+    p
+}
+
+#[allow(clippy::too_many_arguments)]
+fn tv_entry(
+    x: &mut Fx,
+    name: &str,
+    param_val: f32,
+    points: Vec<Value>,
+    start_time: f32,
+    b_loop: bool,
+    b_auto_activate: bool,
+    cycle_time: f32,
+    b_normalize_time: bool,
+) -> Value {
+    let curve_ty = x.vm.space.classes.struct_by_path("Engine.Object.InterpCurveFloat").unwrap();
+    let mut curve = x.vm.space.classes.struct_defaults(curve_ty).unwrap();
+    set_struct_field(&x.vm, &mut curve, "Points", Value::array(points));
+    let ty = x
+        .vm
+        .space
+        .classes
+        .struct_by_path("Engine.MaterialInstanceTimeVarying.ScalarParameterValueOverTime")
+        .unwrap();
+    let mut e = x.vm.space.classes.struct_defaults(ty).unwrap();
+    let n = x.name(name);
+    set_struct_field(&x.vm, &mut e, "ParameterName", n);
+    set_struct_field(&x.vm, &mut e, "ParameterValue", Value::Float(param_val));
+    set_struct_field(&x.vm, &mut e, "ParameterValueCurve", curve);
+    set_struct_field(&x.vm, &mut e, "StartTime", Value::Float(start_time));
+    set_struct_field(&x.vm, &mut e, "bLoop", Value::Bool(b_loop));
+    set_struct_field(&x.vm, &mut e, "bAutoActivate", Value::Bool(b_auto_activate));
+    set_struct_field(&x.vm, &mut e, "CycleTime", Value::Float(cycle_time));
+    set_struct_field(&x.vm, &mut e, "bNormalizeTime", Value::Bool(b_normalize_time));
+    e
+}
+
+/// Section 3.1: `Engine.MaterialInstanceTimeVarying` constant entry, active curve with loop/normalize/modes,
+/// missing `WorldInfo` `NotPorted`, inactive curve falling back to `Parent`, and `ReentrantFlag` cycle guard.
+#[test]
+fn material_instance_time_varying_constant_curve_fallback_and_cycle_guard() {
+    let mut x = fx();
+    let parent = x.mic(&[("p_Inactive", 9.0), ("p_ParentOnly", 4.0)], None);
+    let m = x.obj("Engine.MaterialInstanceTimeVarying");
+    x.set(m, "Parent", Value::Object(Some(parent)));
+
+    let linear_pts = vec![
+        curve_point(&x.vm, 0.0, 10.0, 0.0, 0.0, 0), // CIM_Linear
+        curve_point(&x.vm, 1.0, 20.0, 0.0, 0.0, 0),
+    ];
+    let const_pts = vec![
+        curve_point(&x.vm, 0.0, 5.0, 0.0, 0.0, 2), // CIM_Constant
+        curve_point(&x.vm, 2.0, 15.0, 0.0, 0.0, 0),
+    ];
+    let cubic_pts = vec![
+        curve_point(&x.vm, 0.0, 0.0, 0.0, 0.0, 1), // CIM_CurveAuto (Hermite with 0 tangents -> 3a^2 - 2a^3)
+        curve_point(&x.vm, 1.0, 8.0, 0.0, 0.0, 1),
+    ];
+    let inactive_pts = vec![curve_point(&x.vm, 0.0, 99.0, 0.0, 0.0, 0)];
+
+    let e_const = tv_entry(&mut x, "p_Const", 2.75, vec![], -1.0, false, false, 0.0, false);
+    let e_linear = tv_entry(&mut x, "p_Linear", 0.0, linear_pts, 1.0, true, false, 2.0, true);
+    let e_step = tv_entry(&mut x, "p_ConstStep", 0.0, const_pts, 0.0, false, true, 0.0, false);
+    let e_cubic = tv_entry(&mut x, "p_Cubic", 0.0, cubic_pts, 0.0, false, false, 0.0, false);
+    let e_inactive = tv_entry(&mut x, "p_Inactive", 77.0, inactive_pts, -1.0, false, false, 0.0, false);
+    x.set(
+        m,
+        "ScalarParameterValues",
+        Value::array(vec![e_const, e_linear, e_step, e_cubic, e_inactive]),
+    );
+
+    // Constant entry works without any WorldInfo clock.
+    assert_eq!(x.scalar(m, "p_Const", 0.0).unwrap(), (Value::Bool(true), Value::Float(2.75)));
+    // Inactive curve entry (StartTime < 0, no auto-activate) falls through to Parent!
+    assert_eq!(x.scalar(m, "p_Inactive", 0.0).unwrap(), (Value::Bool(true), Value::Float(9.0)));
+    // Missing parameter falls through to Parent.
+    assert_eq!(x.scalar(m, "p_ParentOnly", 0.0).unwrap(), (Value::Bool(true), Value::Float(4.0)));
+    // Active curve entry without WorldInfo refuses with NotPorted (write-free).
+    let f = x.vm.find_function(GET_PATH).unwrap();
+    let lin_name = x.name("p_Linear");
+    refused_ported(&mut x, |x| x.vm.call(f, Some(m), vec![lin_name, Value::Float(0.0)]).map(|r| r.ret), MITV_TIME_REQUIRED);
+
+    // Install WorldInfo with TimeSeconds = 4.0:
+    // - p_Linear: t = 4.0 - 1.0 = 3.0 -> loop(2.0) = 1.0 -> normalize(2.0) = 0.5 -> lerp(10, 20, 0.5) = 15.0
+    // - p_ConstStep: t = 4.0 >= 2.0 -> clamped to last OutVal = 15.0; at t = 1.0 -> CIM_Constant = 5.0
+    // - p_Cubic: at t = 0.5 -> 8.0 * (3*0.25 - 2*0.125) = 4.0
+    let actor_cls = x.vm.find_class("Engine.Actor").unwrap();
+    x.vm.add_service(ow_world::actors::Actors::new(actor_cls)).unwrap();
+    let wi = x.obj("Engine.WorldInfo");
+    x.vm.service::<ow_world::actors::Actors>().unwrap().borrow_mut().place_world_info(wi).unwrap();
+
+    x.set(wi, "TimeSeconds", Value::Float(4.0));
+    assert_eq!(x.scalar(m, "p_Linear", 0.0).unwrap(), (Value::Bool(true), Value::Float(15.0)));
+    assert_eq!(x.scalar(m, "p_ConstStep", 0.0).unwrap(), (Value::Bool(true), Value::Float(15.0)));
+
+    x.set(wi, "TimeSeconds", Value::Float(0.5));
+    // Negative elapsed time for p_Linear: t = 0.5 - 1.0 = -0.5 -> loop(2.0) = 1.5 -> norm(2.0) = 0.75 -> 17.5
+    assert_eq!(x.scalar(m, "p_Linear", 0.0).unwrap(), (Value::Bool(true), Value::Float(17.5)));
+    assert_eq!(x.scalar(m, "p_ConstStep", 0.0).unwrap(), (Value::Bool(true), Value::Float(5.0)));
+    assert_eq!(x.scalar(m, "p_Cubic", 0.0).unwrap(), (Value::Bool(true), Value::Float(4.0)));
+
+    // bAutoActivateAll activates the previously inactive p_Inactive entry!
+    x.set(m, "bAutoActivateAll", Value::Bool(true));
+    assert_eq!(x.scalar(m, "p_Inactive", 0.0).unwrap(), (Value::Bool(true), Value::Float(99.0)));
+
+    // ReentrantFlag set returns false without mutating OutValue.
+    x.set(m, "ReentrantFlag", Value::Bool(true));
+    assert_eq!(x.scalar(m, "p_Const", 3.5).unwrap(), (Value::Bool(false), Value::Float(3.5)));
+
+    // Parent cycle returns false without looping.
+    let c1 = x.obj("Engine.MaterialInstanceTimeVarying");
+    let c2 = x.obj("Engine.MaterialInstanceTimeVarying");
+    x.set(c1, "Parent", Value::Object(Some(c2)));
+    x.set(c2, "Parent", Value::Object(Some(c1)));
+    assert_eq!(x.scalar(c1, "p_Missing", 1.25).unwrap(), (Value::Bool(false), Value::Float(1.25)));
+
+    // Non-finite constant `ParameterValue` (when Points is empty) is rejected with `VmError::Script`.
+    let m_nan = x.obj("Engine.MaterialInstanceTimeVarying");
+    let nan_entry = tv_entry(&mut x, "p_NaN", f32::NAN, vec![], -1.0, false, false, 0.0, false);
+    x.set(m_nan, "ScalarParameterValues", Value::array(vec![nan_entry]));
+    assert!(matches!(x.scalar(m_nan, "p_NaN", 0.0), Err(VmError::Script { .. })));
+}
+
+/// Skip-guard hardening (#981): direct, cooked-archetype-inherited, and runtime-archetype-inherited decode skips
+/// refuse write-free with `Missing::NotRead` in `GetScalarParameterValue` (`ScalarParameterValues`) and
+/// `equip::external_slots` (`AttributeSlotMaxActivated`).
+#[test]
+fn decode_skipped_material_and_equip_properties_refuse_write_free() {
+    use ow_core::ObjectPath;
+    use ow_defs::identity::IdentityPolicy;
+    use ow_object::layout::{PropKind, PropertyDecl};
+    use ow_package::testkit::script::ScriptToy;
+    use ow_package::testkit::{Export, ints};
+    use ow_vm::api::FunctionDecl;
+
+    let mut t = ScriptToy::with_imports(&[
+        "Class",
+        "ScriptStruct",
+        "BoolProperty",
+        "IntProperty",
+        "FloatProperty",
+        "NameProperty",
+        "ObjectProperty",
+        "ArrayProperty",
+        "StructProperty",
+    ]);
+    let object = t.class("Object", 0);
+    let mi = t.class("MaterialInterface", object);
+    let min = t.class("MaterialInstance", mi);
+    t.prop("Object", min, "Parent", 0, mi);
+    t.prop("Bool", min, "ReentrantFlag", 0, 0);
+    let mic = t.class("MaterialInstanceConstant", min);
+    let spv_s = ow_package::testkit::reflect::toy_struct(&mut t, mic, "ScalarParameterValue", None);
+    t.prop("Name", spv_s, "ParameterName", 0, 0);
+    t.prop("Float", spv_s, "ParameterValue", 0, 0);
+    let spv_elem = t.prop("Struct", 0, "SpvElem", 0, spv_s);
+    t.prop("Array", mic, "ScalarParameterValues", 0, spv_elem);
+
+    let item_def = t.class("WillowItemDefinition", object);
+    t.prop("Int", item_def, "AttributeSlotMaxActivated", 0, 0);
+    let item_c = t.class("WillowItem", object);
+    let slot_elem = t.prop("Int", 0, "SlotElem", 0, 0);
+    t.prop("Array", item_c, "AttributeSlots", 0, slot_elem);
+
+    let mut bad_mic = ints(&[0]);
+    bad_mic.extend_from_slice(&t.p.str_tag("ScalarParameterValues", "bad-type"));
+    bad_mic.extend_from_slice(&t.none);
+    let skipped_mic = t.p.add_export(mic, "SkippedMIC", bad_mic);
+    let mut inh_mic_pl = ints(&[0]);
+    inh_mic_pl.extend_from_slice(&t.none);
+    let mut inh_mic = Export::new(mic, "InheritedSkippedMIC", inh_mic_pl);
+    inh_mic.archetype = skipped_mic;
+    t.p.add_export_with(inh_mic);
+    let mut clean_mic_pl = ints(&[0]);
+    clean_mic_pl.extend_from_slice(&t.p.tag("ScalarParameterValues", "ArrayProperty", &0u32.to_le_bytes()));
+    clean_mic_pl.extend_from_slice(&t.none);
+    let mut clean_mic = Export::new(mic, "CleanOverrideMIC", clean_mic_pl);
+    clean_mic.archetype = skipped_mic;
+    t.p.add_export_with(clean_mic);
+
+    let mut bad_def = ints(&[0]);
+    bad_def.extend_from_slice(&t.p.str_tag("AttributeSlotMaxActivated", "bad-type"));
+    bad_def.extend_from_slice(&t.none);
+    let skipped_def = t.p.add_export(item_def, "SkippedItemDef", bad_def);
+    let mut inh_def_pl = ints(&[0]);
+    inh_def_pl.extend_from_slice(&t.none);
+    let mut inh_def = Export::new(item_def, "InheritedSkippedItemDef", inh_def_pl);
+    inh_def.archetype = skipped_def;
+    t.p.add_export_with(inh_def);
+
+    let bytes = t.build();
+    let dir = std::env::temp_dir().join(format!("ow-inv-mat-skip-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let defs = DefStore::from_synthetic(&dir, &[("Engine.upk", &bytes)], IdentityPolicy::FirstInScanOrder, ParityMode::Off).unwrap();
+    let mut vm = Vm::new(ObjectSpace::new(), defs, Rc::new(AttributeSystem::new_empty()), ParityMode::Off);
+    register(&mut vm).unwrap();
+    let mi_cls = vm.find_class("Engine.MaterialInterface").unwrap();
+    let mic_cls = vm.find_class("Engine.MaterialInstanceConstant").unwrap();
+    let item_cls = vm.find_class("Engine.WillowItem").unwrap();
+    let _ = vm.find_class("Engine.WillowItemDefinition").unwrap();
+
+    let p_name = vm.space.names.intern("ParameterName");
+    let out_name = vm.space.names.intern("OutValue");
+    let ret_name = vm.space.names.intern("ReturnValue");
+    let f_get = vm
+        .declare_function(
+            FunctionDecl::native(
+                ObjectPath::parse("Engine.MaterialInterface.GetScalarParameterValue").unwrap(),
+                GET_SCALAR_PARAMETER_VALUE,
+            )
+            .with_owner(mi_cls)
+            .with_params(vec![
+                PropertyDecl::new(p_name, PropKind::Name).with_flags(PropertyDecl::PARAM),
+                PropertyDecl::new(out_name, PropKind::Float).with_flags(PropertyDecl::PARAM | PropertyDecl::OUT),
+            ])
+            .with_result(PropertyDecl::new(ret_name, PropKind::Bool)),
+        )
+        .unwrap();
+
+    let m_d = vm.defs.find(&mut vm.space, &ObjectPath::parse("Engine.SkippedMIC").unwrap()).unwrap().unwrap();
+    let m_i = vm.defs.find(&mut vm.space, &ObjectPath::parse("Engine.InheritedSkippedMIC").unwrap()).unwrap().unwrap();
+    let m_clean = vm.defs.find(&mut vm.space, &ObjectPath::parse("Engine.CleanOverrideMIC").unwrap()).unwrap().unwrap();
+    vm.space.classes.mark_native(mic_cls).unwrap();
+    let q = Value::Name(vm.space.names.intern("Glow"));
+    for m in [m_d, m_i] {
+        let before = vm.space.heap.committed_writes();
+        match vm.call(f_get, Some(m), vec![q.clone(), Value::Float(0.0)]).unwrap_err() {
+            VmError::NotYet(ny) => {
+                assert_eq!(ny.missing, Missing::NotRead);
+                assert!(ny.what.contains("ScalarParameterValues"), "{ny:?}");
+            }
+            other => panic!("expected NotRead on skipped ScalarParameterValues, got {other:?}"),
+        }
+        assert_eq!(vm.space.heap.committed_writes(), before);
+    }
+    // Clean whole-slot override clears ancestor taint (delegating directly to DefStore::is_skipped_or_inherited).
+    assert_eq!(vm.call(f_get, Some(m_clean), vec![q, Value::Float(0.0)]).unwrap().ret, Value::Bool(false));
+
+    let item = vm.instantiate(item_cls, "Item").unwrap();
+    let d_d = vm.defs.find(&mut vm.space, &ObjectPath::parse("Engine.SkippedItemDef").unwrap()).unwrap().unwrap();
+    let d_i = vm.defs.find(&mut vm.space, &ObjectPath::parse("Engine.InheritedSkippedItemDef").unwrap()).unwrap().unwrap();
+    for d in [d_d, d_i] {
+        let before = vm.space.heap.committed_writes();
+        match crate::equip::external_slots(&vm, item, Some(d)).unwrap_err() {
+            VmError::NotYet(ny) => {
+                assert_eq!(ny.missing, Missing::NotRead);
+                assert!(ny.what.contains("AttributeSlotMaxActivated"), "{ny:?}");
+            }
+            other => panic!("expected NotRead on skipped AttributeSlotMaxActivated, got {other:?}"),
+        }
+        assert_eq!(vm.space.heap.committed_writes(), before);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }
