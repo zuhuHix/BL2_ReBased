@@ -70,6 +70,9 @@ enum Source {
     Array(Place),
     /// The list an engine iterator returned, and its guard (run after each body).
     Engine(Vec<Value>, Option<crate::api::IteratorGuard>),
+    /// An incremental engine iterator pulled one element per loop step, its optional guard, and whether to skip
+    /// pending-kill/destroyed objects.
+    Lazy(crate::api::IteratorStep, Option<crate::api::IteratorGuard>, bool),
 }
 
 impl std::fmt::Debug for Source {
@@ -77,6 +80,11 @@ impl std::fmt::Debug for Source {
         match self {
             Source::Array(p) => f.debug_tuple("Array").field(p).finish(),
             Source::Engine(items, guard) => f.debug_tuple("Engine").field(items).field(&guard.is_some()).finish(),
+            Source::Lazy(_, guard, skip_pending_kill) => f
+                .debug_tuple("Lazy")
+                .field(&guard.is_some())
+                .field(skip_pending_kill)
+                .finish(),
         }
     }
 }
@@ -252,7 +260,9 @@ fn engine(
     }
     let mut item: Option<Place> = None;
     let mut items = Vec::new();
+    let mut step = None;
     let mut guard = None;
+    let mut skip_pending_kill = true;
     match receiver {
         Some(receiver) => {
             vm.tick()?;
@@ -276,26 +286,40 @@ fn engine(
                 };
                 if item.is_some() {
                     items = result.items;
+                    step = result.step;
                     guard = result.guard;
+                    skip_pending_kill = result.skip_pending_kill;
                 }
             }
         }
         None => note_none_context(vm, f),
     }
-    let empty = items.is_empty();
+    let (source, first, empty) = match (item.is_some(), step) {
+        (true, Some(step)) => {
+            // Pull only the first eligible element now so an error before any yield stays write-free and later
+            // entries are not dereferenced if the loop body breaks early.
+            let first = next_lazy(vm, &step, skip_pending_kill)?;
+            let empty = first.is_none();
+            (Source::Lazy(step, guard, skip_pending_kill), first, empty)
+        }
+        _ => {
+            let empty = items.is_empty();
+            let first = items.first().cloned();
+            (Source::Engine(items, guard), first, empty)
+        }
+    };
     let item = match item {
         // A None object, or no usable out parameter: the loop body does not run.
         None => Place::Temp(Value::None),
         Some(item) => {
-            let first = items.first().cloned().unwrap_or(Value::Object(None));
-            store(vm, &item, first)?;
+            store(vm, &item, first.unwrap_or(Value::Object(None)))?;
             item
         }
     };
     iterators.push(
         f,
         State {
-            source: Source::Engine(items, guard),
+            source,
             item,
             index: None,
             position: 0,
@@ -336,8 +360,9 @@ fn next(vm: &mut Vm, iterators: &mut Iterators, pc: usize) -> Result<usize, VmEr
     let Some(state) = iterators.states.last_mut() else {
         return Ok(pc + 1);
     };
-    if let Source::Engine(_, Some(guard)) = &state.source {
-        guard(vm)?;
+    match &state.source {
+        Source::Engine(_, Some(guard)) | Source::Lazy(_, Some(guard), _) => guard(vm)?,
+        _ => {}
     }
     state.position += 1;
     let value = match &state.source {
@@ -350,6 +375,11 @@ fn next(vm: &mut Vm, iterators: &mut Iterators, pc: usize) -> Result<usize, VmEr
             }
             items.get(state.position).cloned()
         }
+        Source::Lazy(step, _, skip_pending_kill) => next_lazy(vm, step, *skip_pending_kill).map_err(|e| match e {
+            // At least one element was already yielded and the loop body ran, so a NotYet here is post-yield.
+            VmError::NotYet(n) => n.after_partial_writes().into(),
+            other => other,
+        })?,
     };
     match value {
         Some(value) => {
@@ -361,11 +391,34 @@ fn next(vm: &mut Vm, iterators: &mut Iterators, pc: usize) -> Result<usize, VmEr
             Ok(state.resume)
         }
         None => {
-            if matches!(state.source, Source::Engine(..)) {
+            if matches!(state.source, Source::Engine(..) | Source::Lazy(..)) {
                 store(vm, &state.item, Value::Object(None))?;
             }
             Ok(pc + 1)
         }
+    }
+}
+
+/// Pulls the next eligible element from a lazy engine iterator.
+fn next_lazy(
+    vm: &Vm,
+    step: &crate::api::IteratorStep,
+    skip_pending_kill: bool,
+) -> Result<Option<Value>, VmError> {
+    loop {
+        match step(vm)? {
+            Some(v) if skip_pending_kill && destroyed(vm, &v) => continue,
+            Some(v) if !skip_pending_kill && missing_from_heap(vm, &v) => continue,
+            other => return Ok(other),
+        }
+    }
+}
+
+/// An object no longer in the heap at all.
+fn missing_from_heap(vm: &Vm, v: &Value) -> bool {
+    match v {
+        Value::Object(Some(o)) => !vm.space.heap.contains(*o),
+        _ => false,
     }
 }
 
