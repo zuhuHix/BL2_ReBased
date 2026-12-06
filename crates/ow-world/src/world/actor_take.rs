@@ -80,24 +80,65 @@ fn resident(vm: &Vm, o: ObjRef, what_msg: &'static str) -> Result<(), VmError> {
     Ok(())
 }
 
-fn is_a(vm: &Vm, class: ClassId, path: &str) -> bool {
+fn is_a_checked(vm: &Vm, class: ClassId, path: &str, what: &str) -> Result<bool, VmError> {
     let mut cursor = Some(class);
     let mut steps = 0;
     while let Some(c) = cursor.filter(|_| steps < 256) {
         steps += 1;
         let Some(layout) = vm.space.classes.get_layout(c) else {
-            return false;
+            return Err(NotYet::not_read(
+                format!("{what}: class {c:?} has no layout (ancestry to {path} unknown)"),
+                GAPS_RECORD,
+            )
+            .into());
         };
         if layout.path().as_str().eq_ignore_ascii_case(path) {
-            return true;
+            return Ok(true);
+        }
+        if !layout.is_defined() {
+            return Err(NotYet::not_read(
+                format!(
+                    "{what}: class {} layout is not defined (ancestry to {path} unknown)",
+                    layout.path().as_str()
+                ),
+                GAPS_RECORD,
+            )
+            .into());
         }
         cursor = layout.super_class();
     }
-    false
+    Ok(false)
 }
 
-/// Scalar (`array_dim == 1`) property `name` on `o`: its `PropId`, declared `PropKind`, and current value.
-fn read_scalar(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<(PropId, PropKind, Value), VmError> {
+fn is_child_of_checked(vm: &Vm, class: ClassId, base: ClassId, what: &str) -> Result<bool, VmError> {
+    if vm.space.classes.is_child_of(class, base) {
+        return Ok(true);
+    }
+    let mut cursor = Some(class);
+    let mut steps = 0;
+    while let Some(c) = cursor.filter(|_| steps < 256) {
+        steps += 1;
+        let Some(layout) = vm.space.classes.get_layout(c) else {
+            return Err(NotYet::not_read(
+                format!("{what}: class {c:?} has no layout"),
+                GAPS_RECORD,
+            )
+            .into());
+        };
+        if !layout.is_defined() {
+            return Err(NotYet::not_read(
+                format!("{what}: class {} layout is not defined", layout.path().as_str()),
+                GAPS_RECORD,
+            )
+            .into());
+        }
+        cursor = layout.super_class();
+    }
+    Ok(false)
+}
+
+/// Scalar (`array_dim == 1`) property declaration `name` on `o`: its `PropId` and declared `PropKind`.
+fn decl_scalar(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<(PropId, PropKind), VmError> {
     let class = vm.space.heap.get(o)?.class;
     let p = vm
         .space
@@ -111,7 +152,28 @@ fn read_scalar(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<(PropId, Pr
     if d.array_dim != 1 {
         return Err(bad(what, format!("{name} is a fixed array of {}, not a scalar property", d.array_dim)));
     }
-    Ok((p, d.kind.clone(), vm.space.read(o, PropAddr::scalar(p))?.clone()))
+    Ok((p, d.kind.clone()))
+}
+
+/// Scalar (`array_dim == 1`) property `name` on `o`: validates declaration, refuses skipped/inherited decode marks
+/// with `NotYet { NotRead }`, and returns its `PropId`, declared `PropKind`, and current value.
+fn read_scalar(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<(PropId, PropKind, Value), VmError> {
+    let (p, kind) = decl_scalar(vm, o, name, what)?;
+    if vm.defs.is_skipped_or_inherited(&vm.space, o, p) {
+        return Err(NotYet::not_read(
+            format!("{what}: {}.{name} was skipped during decode", ow_attr::eval::class_path(&vm.space, o)),
+            GAPS_RECORD,
+        )
+        .into());
+    }
+    Ok((p, kind, vm.space.read(o, PropAddr::scalar(p))?.clone()))
+}
+
+fn decl_bool_scalar(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<PropId, VmError> {
+    match decl_scalar(vm, o, name, what)? {
+        (p, PropKind::Bool) => Ok(p),
+        (_, kind) => Err(bad(what, format!("{name} is declared as {}, not a bool", kind.kind_name()))),
+    }
 }
 
 fn bool_scalar(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<bool, VmError> {
@@ -129,10 +191,7 @@ fn object_scalar(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<Option<Ob
 }
 
 fn write_bool_scalar(vm: &mut Vm, o: ObjRef, name: &str, value: bool, what: &str) -> Result<(), VmError> {
-    let (p, kind, _) = read_scalar(vm, o, name, what)?;
-    if !matches!(kind, PropKind::Bool) {
-        return Err(bad(what, format!("{name} is declared as {}, not a bool", kind.kind_name())));
-    }
+    let p = decl_bool_scalar(vm, o, name, what)?;
     vm.space.write(o, PropAddr::scalar(p), Value::Bool(value))?;
     Ok(())
 }
@@ -167,7 +226,7 @@ fn component_list() -> IteratorFn {
         let mut items = Vec::new();
         for entry in copy.iter().flatten() {
             let class = vm.space.heap.get(*entry)?.class;
-            if vm.space.classes.is_child_of(class, base) {
+            if is_child_of_checked(vm, class, base, WHAT)? {
                 items.push(Value::Object(Some(*entry)));
             }
         }
@@ -192,17 +251,17 @@ fn is_using_vehicle(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     let Some(pawn) = object_scalar(vm, controller, "Pawn", WHAT)? else {
         return Ok(Value::Bool(false));
     };
-    resident(vm, pawn, NOT_LOADED)?;
     let pawn_class = vm.space.heap.get(pawn)?.class;
-    if is_a(vm, pawn_class, VEHICLE) {
+    if is_a_checked(vm, pawn_class, VEHICLE, WHAT)? {
         return Ok(Value::Bool(true));
     }
+    resident(vm, pawn, NOT_LOADED)?;
     let driven = object_scalar(vm, pawn, "DrivenVehicle", WHAT)?;
     if check_driven
         && let Some(dv) = driven
     {
         let dv_class = vm.space.heap.get(dv)?.class;
-        return Ok(Value::Bool(is_a(vm, dv_class, VEHICLE)));
+        return Ok(Value::Bool(is_a_checked(vm, dv_class, VEHICLE, WHAT)?));
     }
     Ok(Value::Bool(false))
 }
@@ -210,7 +269,7 @@ fn is_using_vehicle(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
 /// Inline `BeginDeferredReattach` preflight for `Actor.SetOwner`'s owner-visibility refresh (section 3.4 / AT6).
 /// Does not inspect `comp.Scene`. Reads only.
 fn set_owner_reattach_check(vm: &Vm, component: ObjRef, what: &str) -> Result<(), VmError> {
-    let _ = bool_scalar(vm, component, "bNeedsReattach", what)?;
+    let _ = decl_bool_scalar(vm, component, "bNeedsReattach", what)?;
     let Some(comp_owner) = object_scalar(vm, component, "Owner", what)? else {
         return Err(NotYet::not_ported(DEFERRED_REATTACH_QUEUE, GAPS_RECORD).into());
     };
@@ -230,11 +289,11 @@ fn set_owner_reattach_check(vm: &Vm, component: ObjRef, what: &str) -> Result<()
 fn refresh_plan(vm: &Vm, actor: ObjRef) -> Result<Vec<ObjRef>, VmError> {
     const WHAT: &str = "Actor.SetOwner";
     let all = bool_scalar(vm, actor, "bOnlyOwnerSee", WHAT)?;
-    let _ = bool_scalar(vm, actor, "bNetDirty", WHAT)?;
+    let _ = decl_bool_scalar(vm, actor, "bNetDirty", WHAT)?;
     let mut planned = Vec::new();
     for component in objects(vm, actor, "AllComponents", WHAT)?.into_iter().flatten() {
         let class = vm.space.heap.get(component)?.class;
-        if !is_a(vm, class, PRIMITIVE) {
+        if !is_a_checked(vm, class, PRIMITIVE, WHAT)? {
             continue;
         }
         resident(vm, component, COMPONENT_NOT_LOADED)?;
@@ -256,6 +315,7 @@ fn set_owner_native(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     let owner = object_of(c.arg(0)?, WHAT)?;
     resident(c.vm, actor, ACTOR_NOT_LOADED)?;
     let old = object_scalar(c.vm, actor, "Owner", WHAT)?;
+    let _ = bool_scalar(c.vm, actor, "bDeleteMe", WHAT)?;
     if old == owner || crate::actors::is_destroyed(&c.vm.space, actor)? {
         return Ok(Value::None);
     }

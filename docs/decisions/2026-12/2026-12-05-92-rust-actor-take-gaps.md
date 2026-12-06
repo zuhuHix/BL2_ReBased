@@ -8,8 +8,9 @@ in the running game (no live `bl-sdk` session was run).
 ### Decision
 
 Close all **6 / 6** remaining `NotRead` paths (`AT1`–`AT6`) in `crates/ow-world/src/world/actor_take.rs` in
-`ParityMode::Off` while leaving `ParityMode::Reference` unchanged, adding `0` `native_shadows()`, leaving `0`
-`NotRead` stops in `actor_take.rs`, and keeping `crates/ow-inventory/src/gestalt.rs` untouched:
+`ParityMode::Off` while leaving `ParityMode::Reference` unchanged, adding `0` `native_shadows()`, keeping
+`crates/ow-inventory/src/gestalt.rs` untouched, and refusing skipped-decode properties (`DefStore::is_skipped_or_inherited`)
+and undefined class stubs with typed `NotYet { NotRead }`:
 
 1. **`Actor.ComponentList(BaseClass, out Component)` (`AT1`):**
    - Reclassified the iterator guard's `COMPONENTS_CHANGED` refusal from `NotRead` to `NotPorted` (host VM snapshot

@@ -326,11 +326,27 @@ fn is_using_vehicle_exhaustive_vehicle_rule_and_not_ported_residency() {
         assert_eq!(x.vehicle(pc, true).unwrap(), Value::Bool(true), "{cls} (check=true)");
     }
 
-    // Unloaded / slotless Pawn -> NotPorted(NOT_LOADED) (AT2).
+    // Unloaded / slotless Pawn: Vehicle subclass resolves via ancestry before residency -> true;
+    // non-Vehicle Pawn still stops with NotPorted(NOT_LOADED) (AT2).
+    let lazy_veh_pawn = x.vm.space.alloc_stand_in(veh_cls, "LazyVehPawn", Origin::Default { class: veh_cls }).unwrap();
+    x.set(pc, "Pawn", Value::Object(Some(lazy_veh_pawn)));
+    assert_eq!(x.vehicle(pc, false).unwrap(), Value::Bool(true), "ancestry precedes residency for Vehicle Pawn");
+
     let class = x.vm.space.classes.by_path("WillowGame.WillowPawn").unwrap();
     let lazy = x.vm.space.alloc_stand_in(class, "LazyPawn", Origin::Default { class }).unwrap();
     x.set(pc, "Pawn", Value::Object(Some(lazy)));
     assert_eq!(not_ported(x.vehicle(pc, false).unwrap_err()).0, NOT_LOADED);
+
+    // Undefined class stub on DrivenVehicle -> NotYet(NotRead), never silent false!
+    let stub_cls = x.vm.space.classes.declare("Test.UndefinedVehicleStub").unwrap();
+    let stub_obj = x.make("Engine.Actor");
+    x.set(pc, "Pawn", Value::Object(Some(pawn)));
+    x.set(pawn, "DrivenVehicle", Value::Object(Some(stub_obj)));
+    x.vm.space.heap.get_mut(stub_obj).unwrap().class = stub_cls;
+    assert!(matches!(
+        x.vehicle(pc, true),
+        Err(VmError::NotYet(ref n)) if n.missing == Missing::NotRead && n.what.contains("not defined")
+    ));
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -503,4 +519,125 @@ fn reference_binds_nothing() {
         assert!(!x.vm.has_native(key), "{key}");
     }
     assert!(x.vm.iterator_for(x.list).is_none(), "{COMPONENT_LIST}");
+}
+
+/// Pre-Sol hardening: direct and inherited skipped properties (`DefStore::is_skipped_or_inherited`) refuse with
+/// `NotYet { NotRead }` rather than reading default slot values.
+#[test]
+fn skipped_direct_and_inherited_properties_refuse_not_read() {
+    use ow_defs::identity::IdentityPolicy;
+    use ow_package::testkit::{Export, ints, reflect::toy_array_of, script::ScriptToy};
+
+    let dir = std::env::temp_dir().join(format!("ow-world-actor-take-skip-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let eng_pkg = {
+        let mut t = ScriptToy::new(&["Object", "Bool", "Array"]);
+        let obj = t.class("Object", 0);
+        let actor = t.class("Actor", obj);
+        t.prop("Object", actor, "Owner", 0, actor);
+        t.prop("Bool", actor, "bDeleteMe", 0, 0);
+        t.prop("Bool", actor, "bOnlyOwnerSee", 0, 0);
+        t.prop("Bool", actor, "bNetDirty", 0, 0);
+        toy_array_of(&mut t, actor, "Components", "Object", obj);
+        toy_array_of(&mut t, actor, "AllComponents", "Object", obj);
+        let ctrl = t.class("Controller", actor);
+        t.prop("Object", ctrl, "Pawn", 0, actor);
+        t.build()
+    };
+    let data_pkg = {
+        let mut t = ScriptToy::with_imports(&["Class"]);
+        let eng = t.p.add_import("Core", "Package", 0, "Engine");
+        let ctrl_imp = t.p.add_import("Core", "Class", eng, "Controller");
+        let actor_imp = t.p.add_import("Core", "Class", eng, "Actor");
+
+        // Direct skip on Controller.Pawn + child inheriting that skip.
+        let mut c_arch_body = ints(&[0]);
+        c_arch_body.extend(t.p.tag("Pawn", "ObjectProperty", &[0x01]));
+        c_arch_body.extend_from_slice(&t.none);
+        let c_arch = t.p.add_export(ctrl_imp, "Ctrl_SkippedPawn", c_arch_body);
+
+        let mut c_child_body = ints(&[0]);
+        c_child_body.extend_from_slice(&t.none);
+        let mut c_child = Export::new(ctrl_imp, "Ctrl_InheritsSkippedPawn", c_child_body);
+        c_child.archetype = c_arch;
+        t.p.add_export_with(c_child);
+
+        // Direct skip on Actor.bDeleteMe (SetOwner).
+        let mut a_body = ints(&[0]);
+        a_body.extend(t.p.tag("bDeleteMe", "IntProperty", &[0x01]));
+        a_body.extend_from_slice(&t.none);
+        t.p.add_export(actor_imp, "Actor_SkippedDeleteMe", a_body);
+
+        t.build()
+    };
+
+    let defs = DefStore::from_synthetic(
+        &dir,
+        &[("Engine.upk", eng_pkg.as_slice()), ("GD_ActorTakeSkip.upk", data_pkg.as_slice())],
+        IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+    )
+    .unwrap();
+    let mut vm = Vm::new(ObjectSpace::new(), defs, Rc::new(AttributeSystem::new_empty()), ParityMode::Off);
+    let actor_c = vm.find_class("Engine.Actor").unwrap();
+    let ctrl_c = vm.find_class("Engine.Controller").unwrap();
+    let p_check = param(&mut vm, "bCheckDrivenVehicle", PropKind::Bool);
+    let r_bool = decl(&mut vm, "ReturnValue", PropKind::Bool);
+    let f_veh = vm
+        .declare_function(
+            FunctionDecl::native(ObjectPath::parse("Engine.Controller.IsUsingVehicle").unwrap(), IS_USING_VEHICLE)
+                .with_owner(ctrl_c)
+                .with_params(vec![p_check])
+                .with_result(r_bool),
+        )
+        .unwrap();
+    let p_owner = param(&mut vm, "NewOwner", PropKind::Object { class: actor_c });
+    let f_set_owner = vm
+        .declare_function(
+            FunctionDecl::native(ObjectPath::parse("Engine.Actor.SetOwner").unwrap(), SET_OWNER)
+                .with_owner(actor_c)
+                .with_params(vec![p_owner]),
+        )
+        .unwrap();
+    register(&mut vm).unwrap();
+
+    let ctrl_direct = vm
+        .defs
+        .find(&mut vm.space, &ObjectPath::parse("GD_ActorTakeSkip.Ctrl_SkippedPawn").unwrap())
+        .unwrap()
+        .unwrap();
+    let ctrl_inh = vm
+        .defs
+        .find(&mut vm.space, &ObjectPath::parse("GD_ActorTakeSkip.Ctrl_InheritsSkippedPawn").unwrap())
+        .unwrap()
+        .unwrap();
+    let actor_del = vm
+        .defs
+        .find(&mut vm.space, &ObjectPath::parse("GD_ActorTakeSkip.Actor_SkippedDeleteMe").unwrap())
+        .unwrap()
+        .unwrap();
+
+    for (label, ctrl) in [("direct Pawn skip", ctrl_direct), ("inherited Pawn skip", ctrl_inh)] {
+        let before = vm.space.heap.committed_writes();
+        let err = vm.call(f_veh, Some(ctrl), vec![Value::Bool(true)]).unwrap_err();
+        assert!(
+            matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead && n.what.contains("skipped")),
+            "{label}: expected NotRead, got {err:?}"
+        );
+        assert_eq!(vm.space.heap.committed_writes(), before);
+    }
+
+    let new_owner = vm.space.alloc(actor_c, "NewOwner", None, Origin::Runtime).unwrap();
+    let before = vm.space.heap.committed_writes();
+    let err = vm
+        .call(f_set_owner, Some(actor_del), vec![Value::Object(Some(new_owner))])
+        .unwrap_err();
+    assert!(
+        matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead && n.what.contains("skipped")),
+        "skipped bDeleteMe must refuse NotRead, got {err:?}"
+    );
+    assert_eq!(vm.space.heap.committed_writes(), before);
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
