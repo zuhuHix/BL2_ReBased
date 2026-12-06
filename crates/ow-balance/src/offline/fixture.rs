@@ -597,6 +597,20 @@ impl Fx {
         self.definition(vec![("ValueFormula", f)])
     }
 
+    /// A simple linear XP curve `multiplier * (level^1 + offset / multiplier) = multiplier * level + offset`.
+    pub fn linear_xp_curve(&mut self, slope: f32, offset: f32) -> ObjRef {
+        let slot = self.resolver(GLOBAL, vec![("GlobalAttribute", Value::Byte(0))]);
+        let level_attr = self.attr(NO_CONTEXT, slot);
+        let (m, l, p, o) = (
+            self.k(slope),
+            self.of_attr(0.0, level_attr),
+            self.k(1.0),
+            self.k(offset / slope),
+        );
+        let f = self.formula(m, l, p, o);
+        self.definition(vec![("ValueFormula", f)])
+    }
+
     /// A globals definition whose `ExpPointsRequiredForLevel` is `data` (the installed game holds the curve as
     /// `AttributeInitializationData { 0, None, the definition, 1 }`).
     pub fn curve_globals(&mut self, data: InitData) -> ObjRef {

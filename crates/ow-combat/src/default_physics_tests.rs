@@ -51,8 +51,24 @@ const FLYING: u8 = 4;
 const NAV_MESH_WALKING: u8 = 12;
 
 fn engine() -> Vec<u8> {
-    let mut t = ScriptToy::new(&["Byte", "Bool", "Object", "Float", "Struct", "Array"]);
+    let mut t = ScriptToy::new(&["Byte", "Bool", "Object", "Float", "Struct", "Array", "Name"]);
     let object = t.class("Object", 0);
+    let opt = ow_package::testkit::script::CPF_OPT;
+    let goto_spec = FunctionSpec::new(NATIVE, "GotoState");
+    t.function(
+        object,
+        "GotoState",
+        &[
+            Param { flags: opt, ..Param::new("Name", "NewState") },
+            Param { flags: opt, ..Param::new("Name", "Label") },
+            Param { flags: opt, ..Param::new("Bool", "bForceEvents") },
+            Param { flags: opt, ..Param::new("Bool", "bKeepStack") },
+        ],
+        None,
+        &[],
+        &goto_spec,
+        |_| None,
+    );
     let actor = t.class("Actor", object);
     let mut payload = ints(&[0]);
     payload.extend_from_slice(&t.none);
@@ -176,6 +192,26 @@ fn willow() -> Vec<u8> {
     let busy_state = t.p.add_export_with(state_export);
     let cc_spec = FunctionSpec::new(NATIVE, "CollisionChanged");
     t.function(busy_state, "CollisionChanged", &[], None, &[], &cc_spec, |_| None);
+
+    // Second state `Idle` on WillowAIPawn with its own `CollisionChanged`, plus `BeganFalling(byte)` (only called
+    // when `bNotifyBeginFalling == true`, false by default) for callback/GotoState regression tests.
+    let mut idle_payload = ints(&[0]);
+    idle_payload.extend_from_slice(&t.none);
+    idle_payload.extend_from_slice(&ints(&[0, 0, 0, 0, 0, 0, 0, 0, 0]));
+    idle_payload.extend_from_slice(&0u32.to_le_bytes());
+    idle_payload.extend_from_slice(&0xFFFFu16.to_le_bytes());
+    idle_payload.extend_from_slice(&0u16.to_le_bytes());
+    idle_payload.extend_from_slice(&ints(&[0]));
+    let mut idle_export = Export::new(state_class, "Idle", idle_payload);
+    idle_export.outer = ai;
+    let idle_state = t.p.add_export_with(idle_export);
+    t.function(idle_state, "CollisionChanged", &[], None, &[], &cc_spec, |_| None);
+
+    let bf_spec = FunctionSpec::new(NATIVE, "BeganFalling");
+    t.function(ai, "BeganFalling", &[Param::new("Byte", "PrevPhysics")], None, &[], &bf_spec, |_| None);
+
+    // Cold plain actor with NO `CollisionChanged` or `UnTouch` declared (starts genuinely cold).
+    t.class("ToyColdPlainActor", actor);
 
     t.build()
 }
@@ -745,7 +781,7 @@ fn bcollide_actors_clear_with_attached_components_refuses_write_free() {
 ///    and does NOT silently write `bCollideActors = false`.
 #[test]
 fn set_collision_rechecks_components_live_handler_and_drain_limit_after_callbacks() {
-    use std::cell::Cell;
+    use std::cell::RefCell;
 
     // 1. UnTouch attaches a component to `pawn.Components` -> post-drain recheck refuses with after_partial_writes.
     let mut x = fx();
@@ -783,33 +819,47 @@ fn set_collision_rechecks_components_live_handler_and_drain_limit_after_callback
     );
     assert_eq!(x.get(pawn, "bCollideActors"), Value::Bool(true));
 
-    // 2. UnTouch transitions pawn into state `Busy` -> live CollisionChanged lookup invokes `Busy.CollisionChanged`.
+    // 2. Real VM GotoState('Idle') -> GotoState('Busy') inside UnTouch:
+    //    initial Idle.CollisionChanged must stay uncalled while live Busy.CollisionChanged runs.
     let mut x = fx();
+    ow_vm::natives_core::register(x.vm()).unwrap();
     let pawn = x.ai(NONE, false, FLYING);
     let other = x.make("WillowGame.ToyColdTouchActor");
     let other_cls = x.vm().space.heap.get(other).unwrap().class;
+    let ai_cls = x.vm().space.heap.get(pawn).unwrap().class;
+    let idle = x.vm().space.names.intern("Idle");
     let busy = x.vm().space.names.intern("Busy");
-    // Pre-frame & bind `Busy.CollisionChanged`, then reset pawn state to None before calling SetDefaultPhysics.
-    x.vm().space.heap.get_mut(pawn).unwrap().state = Some(busy);
-    let cc_fn = ow_vm::states::find_event(x.vm(), pawn, "CollisionChanged").unwrap().unwrap();
-    let busy_cc_called = Rc::new(Cell::new(false));
-    let busy_cc_cb = Rc::clone(&busy_cc_called);
+    let goto_fn = x.vm().find_function("Engine.Object.GotoState").unwrap();
+
+    // Put `pawn` genuinely into state `Idle` via GotoState('Idle'), then bind the CollisionChanged native key
+    // and record the exact dispatched FuncId (`idle_cc_fn` vs `busy_cc_fn`).
+    x.vm().call(goto_fn, Some(pawn), vec![Value::Name(idle)]).unwrap();
+    let idle_cc_fn = x.vm().find_method(ai_cls, "CollisionChanged", Some(idle)).unwrap().unwrap();
+    let busy_cc_fn = x.vm().find_method(ai_cls, "CollisionChanged", Some(busy)).unwrap().unwrap();
+    assert_ne!(idle_cc_fn, busy_cc_fn, "Idle and Busy must have distinct CollisionChanged FuncIds");
+    assert_eq!(
+        ow_vm::states::find_loaded_event(x.vm(), pawn, "CollisionChanged").unwrap(),
+        Some(Some(idle_cc_fn)),
+        "pawn must start on Idle.CollisionChanged, NOT Busy"
+    );
+    let seen_cc_fns: Rc<RefCell<Vec<ow_object::ids::FuncId>>> = Rc::new(RefCell::new(Vec::new()));
+    let seen_cc_cb = Rc::clone(&seen_cc_fns);
     x.vm()
         .register_native_for(
-            cc_fn,
-            Rc::new(move |_| {
-                busy_cc_cb.set(true);
+            idle_cc_fn,
+            Rc::new(move |cx| {
+                seen_cc_cb.borrow_mut().push(cx.function);
                 Ok(Value::None)
             }),
         )
         .unwrap();
-    x.vm().space.heap.get_mut(pawn).unwrap().state = None;
+
     let untouch_fn = x.vm().find_method(other_cls, "UnTouch", None).unwrap().unwrap();
     x.vm()
         .register_native_for(
             untouch_fn,
             Rc::new(move |cx| {
-                cx.vm.space.heap.get_mut(pawn)?.state = Some(busy);
+                cx.vm.call(goto_fn, Some(pawn), vec![Value::Name(busy)])?;
                 Ok(Value::None)
             }),
         )
@@ -818,7 +868,11 @@ fn set_collision_rechecks_components_live_handler_and_drain_limit_after_callback
     x.set(pawn, "Touching", Value::array(vec![Value::Object(Some(other))]));
     x.set(other, "Touching", Value::array(vec![Value::Object(Some(pawn))]));
     x.run(pawn).unwrap();
-    assert!(busy_cc_called.get(), "live CollisionChanged lookup must invoke state-switched Busy handler");
+    assert_eq!(
+        seen_cc_fns.borrow().as_slice(),
+        &[busy_cc_fn],
+        "stale Idle.CollisionChanged ({idle_cc_fn:?}) must NOT run; live Busy.CollisionChanged ({busy_cc_fn:?}) must run"
+    );
     assert_eq!(x.get(pawn, "bCollideActors"), Value::Bool(false));
 
     // 3. UnTouch re-adds `other` to `pawn.Touching` -> 1,024-iteration cap refuses with TOUCH_DRAIN_LIMIT + partial writes.
@@ -854,4 +908,90 @@ fn set_collision_rechecks_components_live_handler_and_drain_limit_after_callback
         "exhausted 1024-step Touching drain must refuse with after_partial_writes, got {got:?}"
     );
     assert_eq!(x.get(pawn, "bCollideActors"), Value::Bool(true), "must not clear bCollideActors after drain cap");
+}
+
+/// 1. Unresolved `find_loaded_event` (cold class with no `CollisionChanged` declaration OR post-write unframed state
+///    after `UnTouch`) refuses with `LayerAbsent("ow-vm")` and ZERO class-code loads.
+/// 2. Initially matching collision flags still recheck live flags after `SetPhysics` so a `SetPhysics` callback that
+///    mutates `bCollideActors` is not silently ignored.
+#[test]
+fn set_collision_never_loads_code_post_write_and_rechecks_after_set_physics_mutation() {
+    // 1a. Cold actor whose class has NO `CollisionChanged`: plan_set_collision refuses write-free with 0 code loads.
+    let mut x = fx();
+    let cold_plain = cold_actor(x.vm(), "WillowGame.ToyColdPlainActor");
+    let loads_before = x.vm().class_code_loads();
+    let writes_before = x.writes();
+    let err = plan_set_collision(x.vm(), cold_plain, false, true, false).err().unwrap();
+    assert!(
+        matches!(&err, VmError::NotYet(n) if n.missing == Missing::LayerAbsent("ow-vm") && !ow_core::notyet::is_partial_writes(&n.to_string())),
+        "cold actor with unresolved CollisionChanged must refuse write-free, got {err:?}"
+    );
+    assert_eq!(x.vm().class_code_loads(), loads_before, "preflight must load 0 class code");
+    assert_eq!(x.writes(), writes_before);
+
+    // 1b. Live pawn whose `UnTouch` writes an unframed state name (`Busy`): post-write CollisionChanged lookup uses
+    //     resident-only `find_loaded_event`, refusing `LayerAbsent("ow-vm")` + `after_partial_writes` with 0 loads.
+    let mut x = fx();
+    let pawn = x.ai(NONE, false, FLYING);
+    let other = x.make("WillowGame.ToyColdTouchActor");
+    let other_cls = x.vm().space.heap.get(other).unwrap().class;
+    let busy = x.vm().space.names.intern("Busy");
+    let untouch_fn = x.vm().find_method(other_cls, "UnTouch", None).unwrap().unwrap();
+    x.vm()
+        .register_native_for(
+            untouch_fn,
+            Rc::new(move |cx| {
+                cx.vm.space.heap.get_mut(pawn)?.state = Some(busy);
+                Ok(Value::None)
+            }),
+        )
+        .unwrap();
+    x.set(pawn, "bCollideActors", Value::Bool(true));
+    x.set(pawn, "Touching", Value::array(vec![Value::Object(Some(other))]));
+    x.set(other, "Touching", Value::array(vec![Value::Object(Some(pawn))]));
+    let loads_before = x.vm().class_code_loads();
+    let got = x.run(pawn);
+    assert!(
+        matches!(
+            &got,
+            Err(VmError::NotYet(n))
+                if n.missing == Missing::LayerAbsent("ow-vm")
+                    && ow_core::notyet::is_partial_writes(&n.to_string())
+        ),
+        "unframed post-write CollisionChanged must refuse LayerAbsent(\"ow-vm\") with partial writes, got {got:?}"
+    );
+    assert_eq!(
+        x.vm().class_code_loads(),
+        loads_before,
+        "post-write CollisionChanged dispatch must perform ZERO class-code loads"
+    );
+
+    // 2. Initially matching flags (bCollideActors == false on both pawn and archetype), but the real `SetPhysics`
+    //    `BeganFalling` callback flips `pawn.bCollideActors = true`: post-SetPhysics recheck detects the live
+    //    mismatch and restores `bCollideActors = false` (setting bNetDirty = true).
+    let mut x = fx();
+    let pawn = x.ai(NONE, false, NONE);
+    x.set(pawn, "AIClass", Value::Object(None)); // no AIClass -> default physics PHYS_Falling
+    x.set(pawn, "bNotifyBeginFalling", Value::Bool(true));
+    let ai_cls = x.vm().space.heap.get(pawn).unwrap().class;
+    let bf_fn = x.vm().find_method(ai_cls, "BeganFalling", None).unwrap().unwrap();
+    x.vm()
+        .register_native_for(
+            bf_fn,
+            Rc::new(move |cx| {
+                let cls = cx.vm.space.heap.get(pawn)?.class;
+                let p_col = cx.vm.space.prop(cls, "bCollideActors").unwrap();
+                cx.vm.space.write(pawn, PropAddr::scalar(p_col), Value::Bool(true))?;
+                Ok(Value::None)
+            }),
+        )
+        .unwrap();
+    x.run(pawn).unwrap();
+    assert_eq!(x.get(pawn, "Physics"), Value::Byte(FALLING));
+    assert_eq!(
+        x.get(pawn, "bCollideActors"),
+        Value::Bool(false),
+        "post-SetPhysics recheck must restore archetype's bCollideActors even when initially matching"
+    );
+    assert_eq!(x.get(pawn, "bNetDirty"), Value::Bool(true));
 }

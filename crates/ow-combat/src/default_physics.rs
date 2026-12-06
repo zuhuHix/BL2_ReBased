@@ -258,12 +258,23 @@ pub(crate) struct CollisionPlan {
     drain_touching: bool,
 }
 
+/// Requested collision copy carried through `SetPhysics` so post-`SetPhysics` flag mutations are rechecked even
+/// when the three flags initially matched the archetype.
+enum PlannedCollision {
+    Skip,
+    Copy {
+        new_col: bool,
+        new_block: bool,
+        new_ignore: bool,
+    },
+}
+
 /// What the commit does.
 struct Plan {
     mode: u8,
     collide_world: bool,
     p_collide_world: PropId,
-    collision: Option<CollisionPlan>,
+    collision: PlannedCollision,
 }
 
 fn scalar_bool_prop(vm: &Vm, o: ObjRef, name: &str) -> Result<(PropId, bool), VmError> {
@@ -293,46 +304,10 @@ fn scalar_bool_prop(vm: &Vm, o: ObjRef, name: &str) -> Result<(PropId, bool), Vm
     Ok((p, *b))
 }
 
-/// Whether `o`'s class chain (or its active state when `o` is in a package-declared state) may declare `fn_name`
-/// in `CodeIndex`. Used only when `find_loaded_event` returned `Ok(None)` so preflight distinguishes "definitely
-/// absent" from "declared (class-scope or state-scope) but not loaded yet".
-fn chain_or_state_may_declare_event(vm: &Vm, o: ObjRef, fn_name: &str) -> Result<bool, VmError> {
-    let lower = fn_name.to_ascii_lowercase();
-    let entry = vm.space.heap.get(o)?;
-    let mut cursor = Some(entry.class);
-    let mut steps = 0usize;
-    while let Some(c) = cursor.filter(|_| steps < 256) {
-        steps += 1;
-        if let Some(key) = vm.defs.code().key_of(c)
-            && vm.defs.code().class(key).functions.contains_key(&lower)
-        {
-            return Ok(true);
-        }
-        cursor = vm.space.classes.get_layout(c).and_then(|l| l.super_class());
-    }
-    if let Some(state_name) = entry.state
-        && state_name != ow_object::ids::NameId::NONE
-        && let Some(state_text) = vm.space.names.get(state_name)
-    {
-        let state_lower = state_text.to_ascii_lowercase();
-        let mut cur = Some(entry.class);
-        let mut depth = 0usize;
-        while let Some(c) = cur.filter(|_| depth < 256) {
-            depth += 1;
-            if let Some(key) = vm.defs.code().key_of(c)
-                && vm.defs.code().class(key).states().contains_key(&state_lower)
-            {
-                return Ok(true);
-            }
-            cur = vm.space.classes.get_layout(c).and_then(|l| l.super_class());
-        }
-    }
-    Ok(false)
-}
-
-/// Resolves a preloaded event `fn_name` on `o` and verifies `vm.check_call(f, args)` write-free. If `find_loaded_event`
-/// returns `Ok(None)` and `chain_or_state_may_declare_event` is true (unloaded class-scope or state-scope event),
-/// refuses write-free with `LayerAbsent("ow-vm")` instead of loading or calling post-write without `check_call`.
+/// Resolves a preloaded event `fn_name` on `o` strictly without loading class code or initializing a state frame,
+/// and verifies `vm.check_call(f, args)` write-free. When `find_loaded_event` returns `Ok(None)` (unloaded class
+/// code or unframed state), always refuses write-free with `LayerAbsent("ow-vm")` so neither preflight nor post-write
+/// dispatch ever loads class code.
 fn preflight_event(vm: &Vm, o: ObjRef, fn_name: &str, args: Vec<Value>) -> Result<Option<FuncId>, VmError> {
     match ow_vm::states::find_loaded_event(vm, o, fn_name)? {
         Some(Some(f)) => {
@@ -340,17 +315,12 @@ fn preflight_event(vm: &Vm, o: ObjRef, fn_name: &str, args: Vec<Value>) -> Resul
             Ok(Some(f))
         }
         Some(None) => Ok(None),
-        None => {
-            if chain_or_state_may_declare_event(vm, o, fn_name)? {
-                return Err(NotYet::layer_absent(
-                    format!("Actor.SetCollision: {fn_name} event/state code is not loaded (loading class code is a write)"),
-                    "ow-vm",
-                    GAPS_RECORD,
-                )
-                .into());
-            }
-            Ok(None)
-        }
+        None => Err(NotYet::layer_absent(
+            format!("Actor.SetCollision: {fn_name} event/state code is not loaded (loading class code is a write)"),
+            "ow-vm",
+            GAPS_RECORD,
+        )
+        .into()),
     }
 }
 
@@ -569,7 +539,8 @@ pub(crate) fn plan_set_collision(
 }
 
 /// Commits a preflighted [`CollisionPlan`], re-checking live attached-component state across callbacks (`SetPhysics`
-/// and `UnTouch`) and resolving `CollisionChanged` live at dispatch time. Callers wrap post-write errors with
+/// and `UnTouch`) and resolving `CollisionChanged` live via resident-only [`ow_vm::states::find_loaded_event`] (never
+/// loading class code or initializing a state frame after writing flags). Callers wrap post-write errors with
 /// `after_partial_writes`.
 pub(crate) fn commit_set_collision(vm: &mut Vm, actor: ObjRef, col: &CollisionPlan) -> Result<(), VmError> {
     let (_, live_col) = scalar_bool_prop(vm, actor, "bCollideActors")?;
@@ -585,8 +556,7 @@ pub(crate) fn commit_set_collision(vm: &mut Vm, actor: ObjRef, col: &CollisionPl
     vm.space.write(actor, PropAddr::scalar(col.p_col), Value::Bool(col.collide_actors))?;
     vm.space.write(actor, PropAddr::scalar(col.p_block), Value::Bool(col.block_actors))?;
     vm.space.write(actor, PropAddr::scalar(col.p_ignore), Value::Bool(col.ignore_encroachers))?;
-    if let Some(f) = ow_vm::states::find_event(vm, actor, "CollisionChanged")? {
-        vm.check_call(f, Vec::new())?;
+    if let Some(f) = preflight_event(vm, actor, "CollisionChanged", Vec::new())? {
         vm.call(f, Some(actor), Vec::new())?;
     }
     if let Some(p_dirty) = col.p_dirty {
@@ -615,12 +585,17 @@ fn plan(vm: &Vm, pawn: ObjRef) -> Result<Option<Plan>, VmError> {
     let cloaked = byte(vm, pawn, "bCloaked")? != 0;
     let skip = cloaked && cloak_allowed(vm, pawn)?;
     let collision = if skip {
-        None
+        PlannedCollision::Skip
     } else {
         let (_, new_col) = scalar_bool_prop(vm, archetype, "bCollideActors")?;
         let (_, new_block) = scalar_bool_prop(vm, archetype, "bBlockActors")?;
         let (_, new_ignore) = scalar_bool_prop(vm, archetype, "bIgnoreEncroachers")?;
-        plan_set_collision(vm, pawn, new_col, new_block, new_ignore)?
+        let _ = plan_set_collision(vm, pawn, new_col, new_block, new_ignore)?;
+        PlannedCollision::Copy {
+            new_col,
+            new_block,
+            new_ignore,
+        }
     };
     Ok(Some(Plan {
         mode,
@@ -689,17 +664,13 @@ fn drain_touching_pairs(vm: &mut Vm, me: ObjRef) -> Result<(), VmError> {
                     vm.space.write(other, PropAddr::scalar(op_touch), Value::array(kept))?;
                 }
             }
-            if let Some(f) = vm.find_method(class, "UnTouch", vm.space.heap.get(me)?.state)? {
-                let args = vec![Value::Object(Some(other))];
-                vm.check_call(f, args.clone())?;
-                vm.call(f, Some(me), args)?;
+            if let Some(f) = preflight_event(vm, me, "UnTouch", vec![Value::Object(Some(other))])? {
+                vm.call(f, Some(me), vec![Value::Object(Some(other))])?;
             }
-            if let Ok(o_ent) = vm.space.heap.get(other)
-                && let Some(f) = vm.find_method(o_ent.class, "UnTouch", o_ent.state)?
+            if vm.space.heap.get(other).is_ok()
+                && let Some(f) = preflight_event(vm, other, "UnTouch", vec![Value::Object(Some(me))])?
             {
-                let args = vec![Value::Object(Some(me))];
-                vm.check_call(f, args.clone())?;
-                vm.call(f, Some(other), args)?;
+                vm.call(f, Some(other), vec![Value::Object(Some(me))])?;
             }
         }
     }
@@ -741,7 +712,13 @@ pub fn past_the_gates(vm: &mut Vm, pawn: ObjRef) -> Result<(), VmError> {
     vm.space
         .write(pawn, PropAddr::scalar(plan.p_collide_world), Value::Bool(plan.collide_world))
         .map_err(|e| mark(vm, e.into()))?;
-    if let Some(col) = plan.collision {
+    if let PlannedCollision::Copy {
+        new_col,
+        new_block,
+        new_ignore,
+    } = plan.collision
+        && let Some(col) = plan_set_collision(vm, pawn, new_col, new_block, new_ignore).map_err(|e| mark(vm, e))?
+    {
         commit_set_collision(vm, pawn, &col).map_err(|e| mark(vm, e))?;
     }
     Ok(())

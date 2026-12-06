@@ -220,21 +220,26 @@ pub fn experience_point(
     experience_point_from_init(sys, cx, &data, None, level)
 }
 
-/// The experience required to reach `level` from level 1: `if trunc(f(1)) > 0 { max(0, trunc(f(level)) - trunc(f(1))) } else { trunc(f(level)) }`.
+/// The experience required to reach `level` from level 1 (`ParityMode::Reference` / pre-`#993` rule):
+/// `max(0, trunc(f(level)) - trunc(f(1)))`, unconditionally subtracting the level-1 value and clamping to `0`.
 ///
 /// `curve` is the `AttributeInitializationDefinition` the globals name (`GlobalsDefinition.ExpPointsRequiredForLevel`
 /// in the game's data). Level 1 is evaluated first, then `level`, so slot 0 ends at `level`.
+/// For the `ParityMode::Off` full-`InitData` rule (`#991` §2.2, which subtracts/clamps only when `trunc(f(1)) > 0`),
+/// use [`experience_required_from_init`] or [`experience_required_for_globals_cached`].
 pub fn experience_required(
     sys: &AttributeSystem,
     cx: &mut EvalCx<'_>,
     curve: ObjRef,
     level: ExpLevel,
 ) -> Result<i64, BalanceError> {
-    let data = InitData {
-        initialization_definition: Some(curve),
-        ..InitData::constant(0.0)
-    };
-    experience_required_from_init(sys, cx, &data, None, level)
+    let first = experience_point(sys, cx, curve, ExpLevel::new(1))?;
+    let point = experience_point(sys, cx, curve, level)?;
+    let required = point.checked_sub(first).ok_or(BalanceError::OutOfRange {
+        what: "experience required (trunc(f(n)) - trunc(f(1)))",
+        value: point,
+    })?;
+    Ok(required.max(0))
 }
 
 /// The experience a level spans: `R(level + 1) - R(level)` (the mission reward's span, NATIVE_PROGRESSION.md section
@@ -467,5 +472,30 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(world.rng_draws(), 5, "switching globals must refresh level-1 baseline");
+    }
+
+    #[test]
+    fn reference_experience_required_keeps_unconditional_subtraction_on_negative_level_one() {
+        // Curve f(n) = 10 * n - 60: f(1) = -50, f(2) = -40.
+        // Reference (`experience_required`): max(0, -40 - (-50)) = 10.
+        // Off (`experience_required_from_init`): f(1) <= 0 -> returns f(2) = -40 unchanged.
+        let mut fx = Fx::new();
+        let neg_curve = fx.linear_xp_curve(10.0, -60.0);
+        let init = InitData {
+            initialization_definition: Some(neg_curve),
+            ..InitData::constant(0.0)
+        };
+        let (sys, mut world) = fx.into_world();
+        let mut cx = EvalCx::new(&mut world);
+        assert_eq!(
+            experience_required(&sys, &mut cx, neg_curve, ExpLevel::new(2)).unwrap(),
+            10,
+            "Reference must keep unconditional checked_sub.max(0)"
+        );
+        assert_eq!(
+            experience_required_from_init(&sys, &mut cx, &init, None, ExpLevel::new(2)).unwrap(),
+            -40,
+            "Off returns point unchanged when level-1 baseline <= 0"
+        );
     }
 }

@@ -25,12 +25,13 @@ All 13 rules remain **UNVERIFIED** in the running game until confirmed via `bl-s
      - `item_stage_cap`: removes the partial-upgrade `NotRead`; computes `cap = max_exp_level(upgrades).get()` and adds
        `min(op, 10)` only when `cap == 80`, otherwise returns `GameStage(cap)` with zero OP bonus.
      - `ExpPointsRequiredForLevel` (`curve.rs`, wired into `ow-mission` `bridge.rs::required` /
-       `WillowPlayerController.GetExpPointsRequiredForLevel`): replaces the narrow shape gate with full
-       `AttributeInitializationData` evaluation via `AttributeSystem::evaluate_init(..., world_info, None, cx)`, adds a
-       warm `ExpCurveBaseCache` keyed by `(globals_definition, world_info, init_data)` so warm calls reuse the level-1
-       baseline without extra RNG draws, and subtracts/clamps at `0` only when the level-1 baseline evaluates above `0`
-       (cold `level == 1` reuse, `level <= 0` handling, and cache-dirty triggers remain open / `UNVERIFIED` per `#991`
-       §2.2).
+       `WillowPlayerController.GetExpPointsRequiredForLevel`): in `ParityMode::Off`, replaces the narrow shape gate with
+       full `AttributeInitializationData` evaluation via `AttributeSystem::evaluate_init(..., world_info, None, cx)`,
+       adds a warm `ExpCurveBaseCache` keyed by `(globals_definition, world_info, init_data)` so warm calls reuse the
+       level-1 baseline without extra RNG draws, and subtracts/clamps at `0` only when the level-1 baseline evaluates
+       above `0` (cold `level == 1` reuse, `level <= 0` handling, and cache-dirty triggers remain open / `UNVERIFIED`
+       per `#991` §2.2); `ParityMode::Reference` keeps the original unconditional `checked_sub.max(0)` in
+       `experience_required` unchanged.
      - `region_game_stage` (`stage.rs`): in `ParityMode::Off`, clamps the playthrough index against
        `GlobalsDefinition.RegionBalanceData.len() - 1`, reads `DownloadableExpansionDefinition.RegionBalanceData` when
        `DlcExpansion` is set, bounds-checks `idx < dlc_rows.len()` (else `RegionStage::DEFAULT`), and runs the shared
@@ -47,10 +48,11 @@ All 13 rules remain **UNVERIFIED** in the running game until confirmed via `bl-s
        (`CollisionComponent`, `Components`, `AllComponents`) require component collision-state teardown / live
        attached-component refresh (refusing write-free with `Missing::NotPorted` when attached components are present,
        otherwise draining `Touching` reciprocally + `UnTouch` with a typed `TOUCH_DRAIN_LIMIT` refusal if contacts
-       remain after 1,024 iterations, re-checking live attached-component state across `SetPhysics`/`UnTouch` callbacks,
-       writing flags, resolving and calling `CollisionChanged()` live, and setting `bNetDirty = true` if declared),
-       while `bCollideActors` `false -> true` refuses write-free as `Missing::LayerAbsent("spatial collision")`.
-       Post-write/code-load errors carry `after_partial_writes`.
+       remain after 1,024 iterations, re-checking live flags and attached components across `SetPhysics`/`UnTouch`
+       callbacks including initially-matching flags, writing flags, resolving `CollisionChanged()` live via
+       resident-only `find_loaded_event` with zero post-write class-code loads, and setting `bNetDirty = true` if
+       declared), while `bCollideActors` `false -> true` refuses write-free as `Missing::LayerAbsent("spatial
+       collision")`. Post-write/code-load errors carry `after_partial_writes`.
      - `starting_values`: validates and walks `WillowCharacterClassDefinition.AttributeStartingValuesNew`
        (`array<AttributeCategory { Category: string, Attributes: array<AttributeBaseValueData> }>`) right after
        `AttributeStartingValues` per class in parent-first order.
