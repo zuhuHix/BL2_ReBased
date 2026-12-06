@@ -29,7 +29,7 @@ struct Noun {
 }
 
 fn fixture() -> Noun {
-    let mut fx = Fx::new();
+    let mut fx = Fx::new_with_item_classes("Test.WillowItem", "Test.WillowWeapon");
     let object = fx.c.object;
     let aid = fx.c.aid;
     let space = &mut fx.w.space;
