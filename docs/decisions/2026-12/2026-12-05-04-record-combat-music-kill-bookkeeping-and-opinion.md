@@ -16,7 +16,7 @@ only: no code, no dependency, and no bounds check changed. Decision `2026-12-05-
   - concise updates to `docs/verification/NATIVE_INDEX.md` and a docs-only row in `docs/verification/GATES.md`.
 - **Evidence:** cooked-package census of `Core.upk`, `Engine.upk`, `GearboxFramework.upk`, and `WillowGame.upk` (all 8
   `BaseBalanceDefinition` subclasses, all 21 `Engine.Pawn` subclasses, all `ITargetable` implementers, and cooked enum
-  values), `research/script_disasm.py` disassembly of `WillowPlayerController.ClientUnlockAchievement`,
+  values), `research/script_disasm.py` inspection of `WillowPlayerController.ClientUnlockAchievement`,
   `tools/ghidra/class_layout.py`, and headless read-only Ghidra 12.1.4 readings under `tools/ue_lock.ps1`. Raw output
   stays under ignored `local/analysis/combat_tail/`.
 - **Findings** (all UNVERIFIED in game):
