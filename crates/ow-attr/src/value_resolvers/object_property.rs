@@ -127,6 +127,7 @@ fn read(cx: &mut EvalCx<'_>, context: ObjRef, prop: PropId) -> Result<f32, AttrE
 impl ValueResolver for ObjectProperty {
     fn preflight_read_on(
         &self,
+        _sys: &AttributeSystem,
         resolver: ObjRef,
         context: ObjRef,
         cx: &mut EvalCx<'_>,

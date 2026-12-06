@@ -3199,6 +3199,7 @@ fn r2_compound_child_evaluators_are_load_free_for_cold_context_and_cold_methods(
     let obj_k = PropKind::Object { class: object_c };
     let wpawn_c = reg_class(&mut vm.space, "WillowGame.WillowPawn", Some(pawn_c), vec![("Health", PropKind::Float)]);
     let ctrl_c = reg_class(&mut vm.space, "Engine.Controller", Some(object_c), vec![("Pawn", obj_k.clone())]);
+    let wpc_c = reg_class(&mut vm.space, "WillowGame.WillowPlayerController", Some(ctrl_c), vec![]);
     let eval_c = reg_class(&mut vm.space, "GearboxFramework.ExpressionEvaluator", Some(object_c), vec![]);
     let compound_c = reg_class(
         &mut vm.space,
@@ -3247,10 +3248,10 @@ fn r2_compound_child_evaluators_are_load_free_for_cold_context_and_cold_methods(
     set(&mut vm, compound, "Expression1", Value::Object(Some(health_ev)));
     set(&mut vm, compound, "Expression2", Value::Object(None));
 
-    // 1. Cold (short-slot) Controller passed through Compound -> real HealthStateExpressionEvaluator refuses NotRead!
+    // 1. Cold (short-slot) WillowPlayerController passed through Compound -> HealthStateExpressionEvaluator refuses NotRead!
     let cold_ctrl = vm
         .space
-        .alloc_stand_in(ctrl_c, "ColdController", Origin::Default { class: ctrl_c })
+        .alloc_stand_in(wpc_c, "ColdController", Origin::Default { class: wpc_c })
         .unwrap();
     let loads0 = vm.defs.load_transitions();
     let code_loads0 = vm.class_code_loads();
@@ -3261,8 +3262,8 @@ fn r2_compound_child_evaluators_are_load_free_for_cold_context_and_cold_methods(
     assert_eq!(vm.defs.load_transitions(), loads0);
     assert_eq!(vm.class_code_loads(), code_loads0);
 
-    // 2. Resident Controller whose Pawn is a cold (short-slot) WillowPawn -> refuses NotRead with 0 loads!
-    let res_ctrl = vm.instantiate(ctrl_c, "ResidentController").unwrap();
+    // 2. Resident WillowPlayerController whose Pawn is a cold (short-slot) WillowPawn -> refuses NotRead with 0 loads!
+    let res_ctrl = vm.instantiate(wpc_c, "ResidentController").unwrap();
     let cold_wpawn = vm
         .space
         .alloc_stand_in(wpawn_c, "ColdWillowPawn", Origin::Default { class: wpawn_c })
@@ -3278,9 +3279,10 @@ fn r2_compound_child_evaluators_are_load_free_for_cold_context_and_cold_methods(
     // 3. Package-backed Pawn subclass whose IsAliveAndWell code is NOT loaded yet -> refuses NotRead with 0 class code loads!
     let cold_sub_c = vm.defs.class_id(&mut vm.space, "ColdSubPawnPkg.ColdSubPawn").unwrap();
     let cold_sub_inst = vm.instantiate(cold_sub_c, "ColdSubInst").unwrap();
+    set(&mut vm, res_ctrl, "Pawn", Value::Object(Some(cold_sub_inst)));
     let cl_before = vm.class_code_loads();
     let err3 = vm
-        .call(f_compound, Some(compound), vec![Value::Object(Some(cold_sub_inst))])
+        .call(f_compound, Some(compound), vec![Value::Object(Some(res_ctrl))])
         .unwrap_err();
     assert!(matches!(err3, VmError::NotYet(ref n) if n.missing == Missing::NotRead), "got {err3:?}");
     assert_eq!(vm.class_code_loads(), cl_before, "cold child method must not load class code");
@@ -3289,7 +3291,7 @@ fn r2_compound_child_evaluators_are_load_free_for_cold_context_and_cold_methods(
     let _ = vm.find_class("ColdSubPawnPkg.ColdSubPawn").unwrap();
     let _ = vm.find_method(cold_sub_c, "IsAliveAndWell", None).unwrap();
     assert_eq!(
-        vm.call(f_compound, Some(compound), vec![Value::Object(Some(cold_sub_inst))])
+        vm.call(f_compound, Some(compound), vec![Value::Object(Some(res_ctrl))])
             .unwrap()
             .ret,
         Value::Bool(true)
@@ -4034,14 +4036,14 @@ fn pre_sol_compound_and_constraints_mark_after_partial_writes_and_ancestry_prece
             ow_object::heap::Origin::Default { class: mutating_c },
         )
         .unwrap();
-    let err = h
+    let loads_before = h.vm.defs.load_transitions();
+    let ret = h
         .vm
         .call(f_weap, Some(weap_eval), vec![Value::Object(Some(non_wpc_slotless))])
-        .unwrap_err();
-    assert!(
-        matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead && n.what.contains("not a player controller")),
-        "ancestry check must precede residency on WeaponActionAvailableExpressionEvaluator, got {err:?}"
-    );
+        .expect("ancestry check must precede residency on WeaponActionAvailableExpressionEvaluator and return false for non-WPC")
+        .ret;
+    assert_eq!(ret, Value::Bool(false));
+    assert_eq!(h.vm.defs.load_transitions(), loads_before);
 }
 
 /// Sol r1 findings 2, 3, and 9 (#859):
@@ -5435,4 +5437,372 @@ fn sol_r2_finding4_plain_refresh_early_exits_ignore_skipped_force_flag_while_for
     assert_eq!(get(&vm, sk_clean, "bForceRefreshModifiersNextTick"), Value::Bool(true));
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Sol r3 High #1 (#859): `preflight_read_resident_on` recurses into `SimpleMathValueResolver.Argument` (and
+/// `Arg1Attribute`), so a nested attribute with a `SCRIPTED` context resolver refuses BEFORE Step 5.1 detaches the
+/// skill's existing modifiers (0 heap writes, 0 class-code loads, modifier stays attached).
+#[test]
+fn sol_r3_high1_refresh_refuses_nested_simple_math_scripted_context_before_detaching_modifiers() {
+    let mut h = Harness::new(ParityMode::Off);
+    let speed_attr = h.make_pawn_attr("Attr_Speed", "MoveSpeed", false);
+
+    // Activate cleanly with PreAdd +15 -> MoveSpeed == 115.0.
+    let eff = h.make_effect_data(Some(speed_attr), 1, 1, true, 1, 1, 15.0, 0.0);
+    let def = h.make_skill_def("SkillDef_NestedMathRefresh");
+    h.set(def, "SkillEffectDefinitions", Value::array(vec![eff]));
+    let skill = h.make_skill("Skill_NestedMathRefresh", def, 1);
+    assert!(skill_activate(&mut h.vm, skill).unwrap());
+    assert_eq!(h.get(h.pawn, "MoveSpeed"), Value::Float(115.0));
+
+    // Inner attribute: SCRIPTED context resolver (`Engine.ProjectileAttributeContextResolver`).
+    let proj_ctx_c = reg_class(
+        &mut h.vm.space,
+        "Engine.ProjectileAttributeContextResolver",
+        Some(h.object_c),
+        vec![],
+    );
+    let proj_ctx = h.vm.instantiate(proj_ctx_c, "ProjCtx_Nested").unwrap();
+    let val_r = h.vm.instantiate(h.prop_val_c, "MissingPropVR_Nested").unwrap();
+    let missing_name = h.vm.space.names.intern("NoSuchNestedProp");
+    h.set(val_r, "PropertyName", Value::Name(missing_name));
+    let inner_scripted = h.vm.instantiate(h.attr_def_c, "Attr_InnerScripted").unwrap();
+    h.set(inner_scripted, "ContextResolverChain", Value::array(vec![Value::Object(Some(proj_ctx))]));
+    h.set(inner_scripted, "ValueResolverChain", Value::array(vec![Value::Object(Some(val_r))]));
+
+    // Outer attribute: benign context resolver + `GearboxFramework.SimpleMathValueResolver`.
+    let math_c = reg_class(
+        &mut h.vm.space,
+        "GearboxFramework.SimpleMathValueResolver",
+        Some(h.object_c),
+        vec![
+            ("Arg1Option", PropKind::Byte { enum_: None }),
+            ("Operand", PropKind::Byte { enum_: None }),
+            ("Arg1Attribute", PropKind::Struct(h.init_data_s)),
+            ("Argument", PropKind::Struct(h.init_data_s)),
+        ],
+    );
+    let pawn_ctx = h.vm.instantiate(h.pawn_ctx_c, "PawnCtx_Outer").unwrap();
+    let const_init = Value::structure(
+        h.init_data_s,
+        vec![Value::Float(2.0), Value::Object(None), Value::Object(None), Value::Float(1.0)],
+    );
+    let scripted_init = Value::structure(
+        h.init_data_s,
+        vec![
+            Value::Float(0.0),
+            Value::Object(Some(inner_scripted)),
+            Value::Object(None),
+            Value::Float(1.0),
+        ],
+    );
+
+    for (label, arg1_opt, arg1_val, arg_val) in [
+        ("Argument", 0u8, const_init.clone(), scripted_init.clone()),
+        ("Arg1Attribute", 1u8, scripted_init, const_init),
+    ] {
+        let math_r = h.vm.instantiate(math_c, &format!("MathVR_{label}")).unwrap();
+        h.set(math_r, "Arg1Option", Value::Byte(arg1_opt));
+        h.set(math_r, "Operand", Value::Byte(0)); // Add
+        h.set(math_r, "Arg1Attribute", arg1_val);
+        h.set(math_r, "Argument", arg_val);
+        let outer_attr = h.vm.instantiate(h.attr_def_c, &format!("Attr_OuterMath_{label}")).unwrap();
+        h.set(outer_attr, "ContextResolverChain", Value::array(vec![Value::Object(Some(pawn_ctx))]));
+        h.set(outer_attr, "ValueResolverChain", Value::array(vec![Value::Object(Some(math_r))]));
+
+        let mut rows = h.get(skill, "SkillEffects").elements().unwrap().to_vec();
+        let mut app_sv = rows[0].as_struct().unwrap().clone();
+        let mut ed_sv = app_sv.fields[0].as_struct().unwrap().clone();
+        ed_sv.fields[8] = Value::structure(
+            h.init_data_s,
+            vec![
+                Value::Float(0.0),
+                Value::Object(Some(outer_attr)),
+                Value::Object(None),
+                Value::Float(1.0),
+            ],
+        );
+        app_sv.fields[0] = Value::Struct(Rc::new(ed_sv));
+        rows[0] = Value::Struct(Rc::new(app_sv));
+        h.set(skill, "SkillEffects", Value::array(rows));
+
+        let before_writes = h.vm.space.heap.committed_writes();
+        let before_loads = h.vm.defs.load_transitions();
+        let before_code = h.vm.class_code_loads();
+        let err = skill_force_refresh(&mut h.vm, skill).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                VmError::NotYet(ref n)
+                    if n.missing == Missing::NotPorted
+                        && !n.what.starts_with(ow_core::notyet::PARTIAL_WRITES_PREFIX)
+            ),
+            "{label}: nested SimpleMath scripted context must refuse write-free NotPorted before detachment, got {err:?}"
+        );
+        assert_eq!(h.vm.space.heap.committed_writes(), before_writes, "{label}: 0 writes before refusal");
+        assert_eq!(h.vm.defs.load_transitions(), before_loads, "{label}: 0 load transitions");
+        assert_eq!(h.vm.class_code_loads(), before_code, "{label}: 0 class code loads");
+        assert_eq!(
+            h.get(h.pawn, "MoveSpeed"),
+            Value::Float(115.0),
+            "{label}: old modifier must remain attached on nested SimpleMath refusal"
+        );
+    }
+}
+
+/// Sol r3 High #3 (#859): Shared activation preflight validates `Core.AttributeModifier.{Type, Value}` property kinds
+/// (not just existence), so a non-float `Value` (e.g. `Bool`) or non-byte/int `Type` refuses write-free BEFORE
+/// `RegisterBehaviorConsumer` runs (0 writes, no stranded behavior consumer, `SkillState` unchanged).
+#[test]
+fn sol_r3_high3_activation_refuses_bad_attribute_modifier_prop_kinds_before_behavior_consumer_registration() {
+    use ow_defs::identity::IdentityPolicy;
+    use ow_package::testkit::reflect::{toy_array_of, toy_struct};
+    use ow_package::testkit::script::{Asm, FunctionSpec, Param, ScriptToy};
+
+    const NATIVE: u32 = 0x0000_0400;
+    const SCRIPT: u32 = 0x0000_0001;
+
+    for (label, type_kind, value_kind) in [
+        ("bool_value", PropKind::Byte { enum_: None }, PropKind::Bool),
+        ("bool_type", PropKind::Bool, PropKind::Float),
+    ] {
+        let dir = std::env::temp_dir().join(format!("ow_sol_r3_h3_{label}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let gf_bytes = {
+            let mut g = ScriptToy::with_imports(&[
+                "Class",
+                "Function",
+                "ScriptStruct",
+                "ObjectProperty",
+                "IntProperty",
+                "StructProperty",
+            ]);
+            let object = g.class("Object", 0);
+            let bk = g.class("BehaviorKernel", object);
+            let handle_s = toy_struct(&mut g, bk, "BehaviorConsumerHandle", None);
+            g.prop("Int", handle_s, "PID", 0, 0);
+            g.function(
+                bk,
+                "RegisterBehaviorConsumer",
+                &[Param { type_ref: object, ..Param::new("Object", "Consumer") }],
+                Some(("Struct", handle_s)),
+                &[],
+                &FunctionSpec::new(NATIVE, "RegisterBehaviorConsumer"),
+                |_| None,
+            );
+            g.build()
+        };
+
+        let wg_bytes = {
+            let mut t = ScriptToy::with_imports(&[
+                "Class",
+                "Function",
+                "ScriptStruct",
+                "ObjectProperty",
+                "BoolProperty",
+                "ByteProperty",
+                "IntProperty",
+                "IntAttributeProperty",
+                "FloatProperty",
+                "NameProperty",
+                "ArrayProperty",
+                "StructProperty",
+            ]);
+            let gf_pkg = t.p.add_import("Core", "Package", 0, "GearboxFramework");
+            let object = t.p.add_import("Core", "Class", gf_pkg, "Object");
+            let imp_bk = t.p.add_import("Core", "Class", gf_pkg, "BehaviorKernel");
+            let imp_handle_s = t.p.add_import("Core", "ScriptStruct", imp_bk, "BehaviorConsumerHandle");
+            let imp_bk_reg = t.p.add_import("Core", "Function", imp_bk, "RegisterBehaviorConsumer");
+
+            let init_s = toy_struct(&mut t, 0, "AttributeInitializationData", None);
+            t.prop("Float", init_s, "BaseValueConstant", 0, 0);
+            t.prop("Object", init_s, "BaseValueAttribute", 0, object);
+            t.prop("Object", init_s, "InitializationDefinition", 0, object);
+            t.prop("Float", init_s, "BaseValueScaleConstant", 0, 0);
+
+            let bonus_s = toy_struct(&mut t, 0, "BonusUpgrade", None);
+            t.prop("Int", bonus_s, "GradeToApplyAt", 0, 0);
+            t.prop("Float", bonus_s, "Modifier", 0, 0);
+
+            let skill_def = t.class("SkillDefinition", object);
+            let effect_s = toy_struct(&mut t, skill_def, "SkillEffectData", None);
+            t.prop("Object", effect_s, "AttributeToModify", 0, object);
+            t.prop("Byte", effect_s, "ModifierType", 0, 0);
+            t.prop("Byte", effect_s, "EffectTarget", 0, 0);
+            t.prop("Bool", effect_s, "bIncludeSelfAsTarget", 0, 0);
+            t.prop("Byte", effect_s, "TargetCriteria", 0, 0);
+            t.prop("Name", effect_s, "TargetInstanceDataName", 0, 0);
+            t.prop("Int", effect_s, "GradeToStartApplyingEffect", 0, 0);
+            t.prop("Int", effect_s, "PerGradeUpgradeInterval", 0, 0);
+            t.prop("Struct", effect_s, "BaseModifierValue", 0, init_s);
+            t.prop("Struct", effect_s, "PerGradeUpgrade", 0, init_s);
+            toy_array_of(&mut t, effect_s, "BonusUpgradeList", "Struct", bonus_s);
+
+            let constraint_s = toy_struct(&mut t, skill_def, "SkillConstraintData", None);
+            t.prop("Bool", constraint_s, "bApplyConstraintOnActivatation", 0, 0);
+            t.prop("Bool", constraint_s, "bApplyConstraintWhileActive", 0, 0);
+            t.prop("Bool", constraint_s, "bApplyConstraintWhilePaused", 0, 0);
+            t.prop("Object", constraint_s, "Evaluator", 0, object);
+            toy_array_of(&mut t, constraint_s, "EvaluatorDefinitions", "Object", object);
+            t.prop("Byte", constraint_s, "OnFailure", 0, 0);
+
+            toy_array_of(&mut t, skill_def, "SkillConstraints", "Struct", constraint_s);
+            toy_array_of(&mut t, skill_def, "SkillEffectDefinitions", "Struct", effect_s);
+            t.prop("Float", skill_def, "SkillEffectUpdateIterval", 0, 0);
+            t.prop("Byte", skill_def, "DurationType", 0, 0);
+
+            let skill = t.class("Skill", object);
+            let applied_s = toy_struct(&mut t, skill, "AppliedSkillEffect", None);
+            t.prop("Struct", applied_s, "EffectData", 0, effect_s);
+            t.prop("Object", applied_s, "Modifier", 0, object);
+            toy_array_of(&mut t, applied_s, "Contexts", "Object", object);
+
+            t.prop("Object", skill, "Definition", 0, skill_def);
+            t.prop("Object", skill, "SkillInstigator", 0, object);
+            let p_state = t.prop("Byte", skill, "SkillState", 0, 0);
+            let p_handle = t.prop("Struct", skill, "ConsumerHandle", 0, imp_handle_s);
+            t.prop("IntAttribute", skill, "Grade", 0, 0);
+            t.prop("Float", skill, "NextContextUpdateTime", 0, 0);
+            toy_array_of(&mut t, skill, "SkillEffects", "Struct", applied_s);
+
+            let f_calc_state = t
+                .function(
+                    skill,
+                    "CalculateStateBasedOnConstraints",
+                    &[Param::new("Bool", "bActivation")],
+                    Some(("Byte", 0)),
+                    &[],
+                    &FunctionSpec::new(NATIVE, "CalculateStateBasedOnConstraints"),
+                    |_| None,
+                )
+                .function;
+            let f_build_effects = t
+                .function(
+                    skill,
+                    "BuildSkillEffects",
+                    &[],
+                    None,
+                    &[],
+                    &FunctionSpec::new(NATIVE, "BuildSkillEffects"),
+                    |_| None,
+                )
+                .function;
+            t.function(skill, "Activate", &[], Some(("Bool", 0)), &[], &FunctionSpec::new(SCRIPT, "Activate"), |_| {
+                let mut a = Asm::new();
+                a.stmt().raw(&[0x0F]).instance(p_state).final_function(f_calc_state, |a| {
+                    a.raw(&[0x27]);
+                });
+                a.stmt().raw(&[0x0F]).instance(p_handle).class_context(imp_bk, |a| {
+                    a.final_function(imp_bk_reg, |a| {
+                        a.self_();
+                    });
+                });
+                a.stmt().final_function(f_build_effects, |_| {});
+                a.stmt().raw(&[0x04, 0x27]);
+                a.end();
+                Some(a)
+            });
+            t.build()
+        };
+
+        let defs = DefStore::from_synthetic(
+            &dir,
+            &[("GearboxFramework.upk", gf_bytes.as_slice()), ("WillowGame.upk", wg_bytes.as_slice())],
+            IdentityPolicy::FirstInScanOrder,
+            ParityMode::Off,
+        )
+        .unwrap();
+        let mut vm = Vm::new(
+            ObjectSpace::new(),
+            defs,
+            Rc::new(AttributeSystem::standard().unwrap()),
+            ParityMode::Off,
+        );
+        ow_vm::natives_core::Pack.register(&mut vm).unwrap();
+        let gf_obj_c = vm.find_class("GearboxFramework.Object").unwrap();
+        let _ = vm.find_class("GearboxFramework.BehaviorKernel").unwrap();
+        let def_c = vm.find_class("WillowGame.SkillDefinition").unwrap();
+        let sk_c = vm.find_class("WillowGame.Skill").unwrap();
+        ow_behavior::kernel::natives::Pack.register(&mut vm).unwrap();
+        crate::action_skill::Pack.register(&mut vm).unwrap();
+
+        // Register Core.AttributeModifier with the mismatched property kind!
+        let _mod_c = reg_class(
+            &mut vm.space,
+            "Core.AttributeModifier",
+            Some(gf_obj_c),
+            vec![("Type", type_kind), ("Value", value_kind)],
+        );
+        let wi_c = reg_class(&mut vm.space, "Engine.WorldInfo", Some(gf_obj_c), vec![("TimeSeconds", PropKind::Float)]);
+        let wi = vm.instantiate(wi_c, "WI").unwrap();
+        let actors = vm.add_service(ow_world::actors::Actors::new(gf_obj_c)).unwrap();
+        actors.borrow_mut().place_world_info(wi).unwrap();
+        let attr_def_c = reg_class(
+            &mut vm.space,
+            "Engine.AttributeDefinition",
+            Some(gf_obj_c),
+            vec![
+                ("ContextResolverChain", PropKind::Array(Box::new(PropKind::Object { class: gf_obj_c }))),
+                ("ValueResolverChain", PropKind::Array(Box::new(PropKind::Object { class: gf_obj_c }))),
+            ],
+        );
+        let attr_def = vm.instantiate(attr_def_c, "Attr_Empty").unwrap();
+        let inst = vm.instantiate(gf_obj_c, "Inst").unwrap();
+        let def = vm.instantiate(def_c, "Def").unwrap();
+        let sk = vm.instantiate(sk_c, "Sk").unwrap();
+
+        let set = |vm: &mut Vm, o: ObjRef, name: &str, v: Value| {
+            let cls = vm.space.heap.get(o).unwrap().class;
+            let p = vm.space.prop(cls, name).unwrap();
+            vm.space.write(o, PropAddr::scalar(p), v).unwrap();
+        };
+        let set_field = |vm: &Vm, sv: &mut ow_object::value::StructValue, name: &str, v: Value| {
+            let layout = vm.space.classes.struct_layout(sv.ty).unwrap();
+            let nid = vm.space.names.find(name).unwrap();
+            let (idx, _) = layout.field(nid).unwrap();
+            sv.fields[idx as usize] = v;
+        };
+
+        let eff_sid = vm.space.classes.struct_by_path("WillowGame.SkillDefinition.SkillEffectData").unwrap();
+        let init_sid = vm.space.classes.struct_by_path("WillowGame.AttributeInitializationData").unwrap();
+        let mut init_sv = vm.space.classes.struct_layout(init_sid).unwrap().zero().as_struct().unwrap().clone();
+        set_field(&vm, &mut init_sv, "BaseValueConstant", Value::Float(1.0));
+        set_field(&vm, &mut init_sv, "BaseValueScaleConstant", Value::Float(1.0));
+        let mut eff_sv = vm.space.classes.struct_layout(eff_sid).unwrap().zero().as_struct().unwrap().clone();
+        set_field(&vm, &mut eff_sv, "AttributeToModify", Value::Object(Some(attr_def)));
+        set_field(&vm, &mut eff_sv, "EffectTarget", Value::Byte(1)); // TARGET_Self
+        set_field(&vm, &mut eff_sv, "BaseModifierValue", Value::Struct(Rc::new(init_sv.clone())));
+        set_field(&vm, &mut eff_sv, "PerGradeUpgrade", Value::Struct(Rc::new(init_sv)));
+
+        set(&mut vm, def, "SkillEffectDefinitions", Value::array(vec![Value::Struct(Rc::new(eff_sv))]));
+        set(&mut vm, sk, "Definition", Value::Object(Some(def)));
+        set(&mut vm, sk, "SkillInstigator", Value::Object(Some(inst)));
+        set(&mut vm, sk, "Grade", Value::Int(1));
+
+        let f_activate = vm.find_function(SKILL_ACTIVATE).unwrap();
+        let w_before = vm.space.heap.committed_writes();
+        let err_script = vm.call(f_activate, Some(sk), vec![]).unwrap_err();
+        assert!(
+            matches!(err_script, VmError::Script { .. }),
+            "{label}: script Activate must fail with VmError::Script in preflight before RegisterBehaviorConsumer, got {err_script:?}"
+        );
+        assert_eq!(vm.space.heap.committed_writes(), w_before, "{label}: script Activate must make 0 writes");
+        assert_eq!(
+            ow_behavior::kernel::natives::process_of(&vm, sk).unwrap(),
+            None,
+            "{label}: must NOT register behavior consumer on bad AttributeModifier layout"
+        );
+
+        let w_before2 = vm.space.heap.committed_writes();
+        let err_direct = skill_activate(&mut vm, sk).unwrap_err();
+        assert!(
+            matches!(err_direct, VmError::Script { .. }),
+            "{label}: direct skill_activate must fail with VmError::Script in preflight, got {err_direct:?}"
+        );
+        assert_eq!(vm.space.heap.committed_writes(), w_before2, "{label}: direct skill_activate must make 0 writes");
+        assert_eq!(ow_behavior::kernel::natives::process_of(&vm, sk).unwrap(), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

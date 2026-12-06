@@ -181,10 +181,11 @@ thread_local! {
 /// resolvers' own `ensure_loaded` (review r1 of #616). The scope ends when `f` returns, also on an error; scopes nest,
 /// and the outer scope is back when an inner one ends.
 ///
-/// **What it does not cover** (review r1 of #616): the black-market upgrade's `load_for_write` (a write path, which
-/// loads on purpose). The interface checks of the balanced, player-controller, and inventory context resolvers honor
-/// this scope by delegating to `implements_interface_read_only` (zero package loads). The add's probe
-/// (`effects::check_modifier_chain` with `ProbeOp::Add`) resolves no context and writes nothing.
+/// The black-market upgrade's `load_for_write` and cache/array writes also honor this scope (refusing unloaded
+/// upgrades and heap writes under `load_free` / `read_only_load_free`). The interface checks of the balanced,
+/// player-controller, and inventory context resolvers honor this scope by delegating to
+/// `implements_interface_read_only` (zero package loads). The add's probe (`effects::check_modifier_chain` with
+/// `ProbeOp::Add`) resolves no context and writes nothing.
 pub fn load_free<T>(unit: &'static str, f: impl FnOnce() -> T) -> T {
     let before = LOAD_FREE.with(|l| l.replace(Some(unit)));
     struct Restore(Option<&'static str>);
@@ -1220,6 +1221,18 @@ pub(crate) fn preflight_init_resident_on(
     preflight_init_resident_in(sys, data, Some(source), cx, &mut done)
 }
 
+/// Recursively preflights an `AttributeInitializationData` struct `value` on `context` strictly load-free and
+/// script-free (for value resolvers such as `SimpleMathValueResolver` that evaluate nested initialization data).
+pub(crate) fn preflight_value_on(
+    sys: &AttributeSystem,
+    value: &Value,
+    context: ObjRef,
+    cx: &mut EvalCx<'_>,
+) -> Result<(), AttrError> {
+    let data = init_data(cx.world.parts().space, value)?;
+    preflight_init_resident_on(sys, &data, Some(context), cx)
+}
+
 fn preflight_read_resident_on(
     sys: &AttributeSystem,
     attr: ObjRef,
@@ -1236,11 +1249,16 @@ fn preflight_read_resident_on(
     let Some(context) = resolved else {
         return Ok(());
     };
+    let _guard = Guard::enter(Step::Value {
+        attr,
+        context,
+        base: false,
+    })?;
     let val_chain = resident_field_strict(cx, attr, "ValueResolverChain")?;
     for entry in elements("ValueResolverChain", &val_chain)? {
         if let Some(resolver) = object("ValueResolverChain entry", entry)? {
             let r = sys.value_resolver(cx.world.parts().space, resolver)?;
-            r.preflight_read_on(resolver, context, cx)?;
+            r.preflight_read_on(sys, resolver, context, cx)?;
         }
     }
     Ok(())

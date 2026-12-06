@@ -2162,8 +2162,31 @@ fn preflight_add_skill_effect_layouts(
     if !vm.space.classes.get_layout(mod_class).is_some_and(|l| l.is_defined()) {
         return Err(script_error(what, "Core.AttributeModifier class has no defined layout"));
     }
-    if vm.space.prop(mod_class, "Type").is_none() || vm.space.prop(mod_class, "Value").is_none() {
-        return Err(script_error(what, "Core.AttributeModifier is missing Type or Value property"));
+    let type_prop = vm
+        .space
+        .prop(mod_class, "Type")
+        .ok_or_else(|| script_error(what, "Core.AttributeModifier is missing Type property"))?;
+    let value_prop = vm
+        .space
+        .prop(mod_class, "Value")
+        .ok_or_else(|| script_error(what, "Core.AttributeModifier is missing Value property"))?;
+    match vm.space.classes.decl(type_prop) {
+        Some(d) if d.array_dim == 1 && matches!(d.kind, PropKind::Byte { .. } | PropKind::Int) => {}
+        other => {
+            return Err(script_error(
+                what,
+                format!("Core.AttributeModifier.Type has incompatible layout {other:?}"),
+            ));
+        }
+    }
+    match vm.space.classes.decl(value_prop) {
+        Some(d) if d.array_dim == 1 && matches!(d.kind, PropKind::Float | PropKind::FloatAttribute) => {}
+        other => {
+            return Err(script_error(
+                what,
+                format!("Core.AttributeModifier.Value has incompatible layout {other:?}"),
+            ));
+        }
     }
     let template = vm
         .space
