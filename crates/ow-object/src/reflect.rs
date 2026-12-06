@@ -486,6 +486,22 @@ pub struct LayoutSummary {
     pub failures: Vec<(String, ReflectError)>,
 }
 
+/// Outcome of [`CodeIndex::implements_declared_read_only`]: strict package-declaration lookup with no structural
+/// fallback and no lazy loading.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeclaredReadOnly {
+    /// Every class and interface entry on the chain is decoded, complete, and resolved, and an entry implements
+    /// `iface`.
+    Yes,
+    /// Every class and interface entry on the chain is decoded, complete, and resolved, and none implements `iface`
+    /// (or decoded `iface` is not an interface).
+    No,
+    /// A class body failed to decode, an ancestry chain is incomplete or cyclic, or an entry resolved to nothing.
+    Unreadable(ClassKey),
+    /// At least one interface-table entry on the chain is unresolved (resolving it would be a load).
+    Unresolved(ClassKey),
+}
+
 /// The reflection index over a store: loaded classes, cached reference answers, per-package lookup tables, and the
 /// layouts defined from them. Built empty with [`CodeIndex::new`] and filled lazily, or by [`load_code_packages`].
 /// Everything is keyed by package file, not by store id: the store may hand out several ids for one file, and the
@@ -1160,6 +1176,92 @@ impl CodeIndex {
             }
         }
         Ok(readable.then_some(present))
+    }
+
+    /// Read-only strict package-declaration lookup matching [`CodeIndex::implements_declared`] without triggering any
+    /// lazy load or cache mutation, and with NO structural fallback (PR #995 Sol r4 High):
+    ///
+    /// - `Ok(DeclaredReadOnly::Yes)`: every class on `class`'s chain and every interface entry is decoded, complete,
+    ///   and resolved, and an entry is `iface` or derives from it.
+    /// - `Ok(DeclaredReadOnly::No)`: every class on `class`'s chain and every interface entry is decoded, complete,
+    ///   and resolved, and none implements `iface` (or decoded `iface` is not an interface).
+    /// - `Ok(DeclaredReadOnly::Unreadable(at))`: `iface` or a class on `class`'s super chain failed to decode or has
+    ///   an incomplete/cyclic super chain, or an entry resolved to nothing or to a target with an incomplete super
+    ///   chain (matches `implements_declared` returning `Ok(None)`).
+    /// - `Ok(DeclaredReadOnly::Unresolved(at))`: at least one interface-table entry on `class`'s chain is not yet
+    ///   resolved in either cache (resolving it would be a load). A cached match on another entry does NOT win over an
+    ///   unresolved entry.
+    /// - `Err(err)`: a cached strict lookup error from an earlier `implements_declared` call.
+    pub fn implements_declared_read_only(
+        &self,
+        class: ClassKey,
+        iface: ClassKey,
+    ) -> Result<DeclaredReadOnly, ReflectError> {
+        if !self.classes[iface.index()].body_decoded() {
+            return Ok(DeclaredReadOnly::Unreadable(iface));
+        }
+        if !self.classes[iface.index()].is_interface() {
+            return Ok(DeclaredReadOnly::No);
+        }
+        let check_chain = |start: ClassKey, require_decoded: bool| -> Option<ClassKey> {
+            let mut cursor = Some(start);
+            let mut steps = 0usize;
+            while let Some(cur) = cursor {
+                let info = &self.classes[cur.index()];
+                if self.has_unresolved_super(cur) || (require_decoded && !info.body_decoded()) {
+                    return Some(cur);
+                }
+                steps += 1;
+                if steps > self.classes.len() {
+                    return Some(cur);
+                }
+                cursor = info.super_class;
+            }
+            None
+        };
+        let mut unreadable = check_chain(class, true);
+        let mut unresolved: Option<ClassKey> = None;
+        let mut present = false;
+        for cursor in self.super_chain(class) {
+            let info = &self.classes[cursor.index()];
+            if !info.body_decoded() {
+                unreadable.get_or_insert(cursor);
+                continue;
+            }
+            for entry in 0..info.declared_targets.len() {
+                let resolved_target = match &info.declared_targets[entry] {
+                    Some(Ok(opt)) => Some(*opt),
+                    Some(Err(err)) => return Err(err.clone()),
+                    None => info.interface_targets[entry],
+                };
+                match resolved_target {
+                    None => {
+                        unresolved.get_or_insert(cursor);
+                    }
+                    Some(None) => {
+                        unreadable.get_or_insert(cursor);
+                    }
+                    Some(Some(target)) => {
+                        if let Some(bad) = check_chain(target, false) {
+                            unreadable.get_or_insert(bad);
+                        } else {
+                            present |= self.is_child_of(target, iface);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(at) = unreadable {
+            return Ok(DeclaredReadOnly::Unreadable(at));
+        }
+        if let Some(at) = unresolved {
+            return Ok(DeclaredReadOnly::Unresolved(at));
+        }
+        Ok(if present {
+            DeclaredReadOnly::Yes
+        } else {
+            DeclaredReadOnly::No
+        })
     }
 
     /// Whether the super chain of `key` is known to its root: no class on it has a load error, and every class whose

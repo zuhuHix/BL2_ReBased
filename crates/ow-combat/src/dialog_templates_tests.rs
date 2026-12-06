@@ -331,10 +331,25 @@ fn live_dialog_manager_and_unloaded_objects_refuse_and_malformed_decls_are_scrip
     let arr_group_dlg = x.make("Test.ArrayGroupDialogGlobals");
     script(x.vm.call(x.instance_fn, Some(arr_group_dlg), vec![Value::Object(Some(tag))]));
 
-    // Wrong receiver class or non-object EventTag -> VmError::Script.
+    // Wrong receiver class or non-object EventTag / optional args -> VmError::Script.
     let plain = x.make("Core.Object");
     script(x.vm.call(x.instance_fn, Some(plain), vec![Value::Object(Some(tag))]));
     script(x.vm.call(x.static_fn, None, vec![Value::Int(7)]));
+    script(x.vm.call(x.static_fn, None, vec![Value::Object(Some(tag)), Value::Int(3)]));
+}
+
+#[test]
+fn hit_pack_wires_dialog_templates_in_off_only() {
+    use ow_vm::api::NativePack;
+    let mut off = fx_in(ParityMode::Off);
+    crate::hit::Pack.register(&mut off.vm).unwrap();
+    assert!(off.vm.is_bound(off.static_fn));
+    assert!(off.vm.is_bound(off.instance_fn));
+
+    let mut rf = fx_in(ParityMode::Reference);
+    crate::hit::Pack.register(&mut rf.vm).unwrap();
+    assert!(!rf.vm.is_bound(rf.static_fn));
+    assert!(!rf.vm.is_bound(rf.instance_fn));
 }
 
 #[test]
@@ -827,4 +842,284 @@ fn reference_binds_nothing() {
     assert!(!x.vm.is_bound(x.static_fn));
     assert!(!x.vm.is_bound(x.instance_fn));
     assert!(!x.vm.is_bound(x.trigger_event_fn));
+
+    assert!(matches!(
+        enable_headless_template_dialog_chatter(&mut x.vm),
+        Err(VmError::Registration { .. })
+    ));
+}
+
+#[test]
+fn headless_template_chatter_opt_in_logs_and_skips_live_manager_while_default_stays_not_read() {
+    let mut x = fx();
+    let q = ow_world::query::install(&mut x.vm).unwrap();
+    let tag = x.make("Core.Object");
+    let group = x.make("Core.Object");
+    let globals = x.make("WillowGame.WillowGlobals");
+    let gdef = x.make("WillowGame.GlobalsDefinition");
+    let dlg = x.make(DIALOG_GLOBALS_CLASS);
+    let mgr = x.make(DIALOG_MANAGER_CLASS);
+    x.set(dlg, "DefaultTemplateGroup", Value::Object(Some(group)));
+    x.set(gdef, "Dialog", Value::Object(Some(dlg)));
+    x.set(globals, "TheGlobalsDefinition", Value::Object(Some(gdef)));
+    x.set(globals, "TheDialogManager", Value::Object(Some(mgr)));
+    q.borrow_mut().set_globals(globals);
+
+    // 1. Default OFF: live WillowDialogManager refuses NotRead (zero writes/loads/draws/names).
+    let names_before = x.vm.space.names.len();
+    let before = x.marks();
+    assert_eq!(not_read(x.vm.call(x.instance_fn, Some(dlg), vec![Value::Object(Some(tag))])), LIVE_DIALOG_MANAGER);
+    assert_eq!(not_read(x.vm.call(x.static_fn, None, vec![Value::Object(Some(tag))])), LIVE_DIALOG_MANAGER);
+    assert_eq!(x.marks(), before);
+    assert_eq!(x.vm.space.names.len(), names_before);
+
+    // 2. Enable explicit Off chatter stand-in (hub ruling 2026-12-04-23); double-enable refuses.
+    enable_headless_template_dialog_chatter(&mut x.vm).unwrap();
+    assert!(x.vm.log.iter().any(|l| l == HEADLESS_TEMPLATE_CHATTER_INPUT));
+    assert!(matches!(
+        enable_headless_template_dialog_chatter(&mut x.vm),
+        Err(VmError::Registration { .. })
+    ));
+
+    // Both TriggerTemplateEvent and StaticTriggerTemplateEvent succeed, log harness input, and mutate nothing.
+    x.vm.log.clear();
+    let before = x.marks();
+    let names_before = x.vm.space.names.len();
+    x.vm.call(x.instance_fn, Some(dlg), vec![Value::Object(Some(tag))]).unwrap();
+    x.vm.call(x.static_fn, None, vec![Value::Object(Some(tag))]).unwrap();
+    assert_eq!(x.marks(), before);
+    assert_eq!(x.vm.space.names.len(), names_before);
+    assert_eq!(
+        x.vm.log.iter().filter(|l| l.as_str() == TRIGGER_TEMPLATE_HEADLESS_LINE).count(),
+        2
+    );
+
+    // Cold DefaultTemplateGroup and cold EventTag are NOT dereferenced on the chatter skip path, so both succeed
+    // cleanly without triggering NotRead or loading.
+    let cold_group = x.lazy(DIALOG_MANAGER_CLASS);
+    let cold_tag = x.lazy(DIALOG_MANAGER_CLASS);
+    x.set(dlg, "DefaultTemplateGroup", Value::Object(Some(cold_group)));
+    x.vm.log.clear();
+    let before = x.marks();
+    x.vm.call(x.instance_fn, Some(dlg), vec![Value::Object(Some(cold_tag))]).unwrap();
+    x.vm.call(x.static_fn, None, vec![Value::Object(Some(cold_tag))]).unwrap();
+    assert_eq!(x.marks(), before);
+    assert_eq!(
+        x.vm.log.iter().filter(|l| l.as_str() == TRIGGER_TEMPLATE_HEADLESS_LINE).count(),
+        2
+    );
+
+    // Cold receiver / cold TheDialogManager STILL refuse NotRead even with chatter opt-in enabled.
+    let cold_mgr = x.lazy(DIALOG_MANAGER_CLASS);
+    x.set(globals, "TheDialogManager", Value::Object(Some(cold_mgr)));
+    let before = x.marks();
+    let msg = not_read(x.vm.call(x.instance_fn, Some(dlg), vec![Value::Object(Some(tag))]));
+    assert!(msg.contains("an object the store has not loaded"), "{msg}");
+    assert_eq!(x.marks(), before);
+
+    // 3. `bleed_natives::enable_headless_presentation` (2026-12-04-05) also enables the stand-in.
+    let mut x2 = fx();
+    let q2 = ow_world::query::install(&mut x2.vm).unwrap();
+    let tag2 = x2.make("Core.Object");
+    let group2 = x2.make("Core.Object");
+    let globals2 = x2.make("WillowGame.WillowGlobals");
+    let gdef2 = x2.make("WillowGame.GlobalsDefinition");
+    let dlg2 = x2.make(DIALOG_GLOBALS_CLASS);
+    let mgr2 = x2.make(DIALOG_MANAGER_CLASS);
+    x2.set(dlg2, "DefaultTemplateGroup", Value::Object(Some(group2)));
+    x2.set(gdef2, "Dialog", Value::Object(Some(dlg2)));
+    x2.set(globals2, "TheGlobalsDefinition", Value::Object(Some(gdef2)));
+    x2.set(globals2, "TheDialogManager", Value::Object(Some(mgr2)));
+    q2.borrow_mut().set_globals(globals2);
+    crate::bleed_natives::enable_headless_presentation(&mut x2.vm).unwrap();
+    x2.vm.log.clear();
+    let before = x2.marks();
+    x2.vm.call(x2.static_fn, None, vec![Value::Object(Some(tag2))]).unwrap();
+    assert_eq!(x2.marks(), before);
+    assert_eq!(x2.vm.log, vec![TRIGGER_TEMPLATE_HEADLESS_LINE.to_string()]);
+}
+
+/// Skipped-on-decode properties (direct `DefaultTemplateGroup` and inherited archetype `bEnabled`) refuse write-free
+/// with `NotYet { NotRead }` instead of silently returning no-op.
+#[test]
+fn skipped_properties_refuse_write_free_with_not_read() {
+    use ow_package::testkit::{Export, ints};
+
+    const IMP: [&str; 6] = ["Class", "ObjectProperty", "BoolProperty", "IntProperty", "FloatProperty", "Function"];
+    let mut gb = ScriptToy::with_imports(&IMP);
+    let obj = gb.class("Object", 0);
+    let comp = gb.class("GearboxDialogComponent", obj);
+    let mgr_base = gb.class("GearboxDialogManager", obj);
+    gb.prop("Bool", mgr_base, "bEnabled", 0, 0);
+    let _ = comp;
+    let gb_bytes = gb.build();
+
+    let mut wg = ScriptToy::with_imports(&IMP);
+    let gb_pkg = wg.p.add_import("Core", "Package", 0, "GearboxFramework");
+    let obj_imp = wg.p.add_import("Core", "Class", gb_pkg, "Object");
+    let mgr_imp = wg.p.add_import("Core", "Class", gb_pkg, "GearboxDialogManager");
+    let dlg_c = wg.class("WillowDialogGlobalsDefinition", obj_imp);
+    wg.prop("Object", dlg_c, "DefaultTemplateGroup", 0, obj_imp);
+    let wmgr_c = wg.class("WillowDialogManager", mgr_imp);
+    let globals_c = wg.class("WillowGlobals", obj_imp);
+    wg.prop("Object", globals_c, "TheDialogManager", 0, mgr_imp);
+
+    // 1. Direct skip on DefaultTemplateGroup (IntProperty for ObjectProperty).
+    let mut d_body = ints(&[0]);
+    d_body.extend(wg.p.tag("DefaultTemplateGroup", "IntProperty", &5i32.to_le_bytes()));
+    d_body.extend_from_slice(&wg.none);
+    wg.p.add_export(dlg_c, "DlgSkippedGroup", d_body);
+
+    // 2. Inherited archetype skip on bEnabled (FloatProperty for BoolProperty).
+    let mut m_arch = ints(&[0]);
+    m_arch.extend(wg.p.tag("bEnabled", "FloatProperty", &1.0f32.to_le_bytes()));
+    m_arch.extend_from_slice(&wg.none);
+    let arch = wg.p.add_export(wmgr_c, "MgrArchSkippedEnabled", m_arch);
+    let mut m_child = ints(&[0]);
+    m_child.extend_from_slice(&wg.none);
+    let mut m_child_exp = Export::new(wmgr_c, "MgrChildInheritEnabled", m_child);
+    m_child_exp.archetype = arch;
+    wg.p.add_export_with(m_child_exp);
+
+    let wg_bytes = wg.build();
+    let dir = std::env::temp_dir().join(format!(
+        "ow-combat-dialog-templates-skip-{}-{}",
+        std::process::id(),
+        NEXT_DIR.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let defs = DefStore::from_synthetic(
+        &dir,
+        &[("GearboxFramework.upk", gb_bytes.as_slice()), ("WillowGame.upk", wg_bytes.as_slice())],
+        IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+    )
+    .unwrap();
+    let mut vm = Vm::new(ObjectSpace::new(), defs, Rc::new(AttributeSystem::new_empty()), ParityMode::Off);
+    for c in [
+        "GearboxFramework.GearboxDialogComponent",
+        "WillowGame.WillowDialogGlobalsDefinition",
+        "WillowGame.WillowDialogManager",
+        "WillowGame.WillowGlobals",
+    ] {
+        vm.find_class(c).unwrap();
+    }
+    let obj_c = vm.find_class("GearboxFramework.Object").unwrap();
+    let comp_c = vm.find_class("GearboxFramework.GearboxDialogComponent").unwrap();
+    let glb_c = vm.find_class("WillowGame.WillowGlobals").unwrap();
+    let tag = vm.space.alloc(obj_c, "Tag", None, Origin::Runtime).unwrap();
+    let comp_obj = vm.space.alloc(comp_c, "Comp", None, Origin::Runtime).unwrap();
+    let globals = vm.space.alloc(glb_c, "Globals", None, Origin::Runtime).unwrap();
+    let q = ow_world::query::install(&mut vm).unwrap();
+    q.borrow_mut().set_globals(globals);
+
+    // Case 1: direct skip on DefaultTemplateGroup -> trigger_template_event refuses NotRead.
+    let dlg_skip = vm.defs.find(&mut vm.space, &ObjectPath::parse("WillowGame.DlgSkippedGroup").unwrap()).unwrap().unwrap();
+    let w0 = vm.space.heap.committed_writes();
+    let err = trigger_template_event(&mut vm, dlg_skip, Some(tag)).unwrap_err();
+    assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead), "DefaultTemplateGroup skip: {err:?}");
+    assert_eq!(vm.space.heap.committed_writes(), w0);
+
+    // Case 2: inherited archetype skip on TheDialogManager.bEnabled -> component_trigger_event refuses NotRead.
+    let mgr_skip = vm.defs.find(&mut vm.space, &ObjectPath::parse("WillowGame.MgrChildInheritEnabled").unwrap()).unwrap().unwrap();
+    let p_mgr = vm.space.prop(glb_c, "TheDialogManager").unwrap();
+    vm.space.write(globals, PropAddr::scalar(p_mgr), Value::Object(Some(mgr_skip))).unwrap();
+    let w0 = vm.space.heap.committed_writes();
+    let err = component_trigger_event(&vm, comp_obj, Some(tag)).unwrap_err();
+    assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead), "bEnabled skip: {err:?}");
+    assert_eq!(vm.space.heap.committed_writes(), w0);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Regression for Runner R JOB 165 (`L13 go_down` / `L14 bleed_out_respawn`): a non-None unloaded `Origin::Resource`
+/// `EventTag` (and cold `DefaultTemplateGroup`) must NOT abort `TriggerTemplateEvent` / `StaticTriggerTemplateEvent`
+/// with `NotRead` when no live `WillowDialogManager` is installed or when headless template chatter opt-in
+/// (`HeadlessTemplateDialogChatter` or `HeadlessPresentation`) is active.
+#[test]
+fn cold_resource_event_tag_succeeds_without_manager_and_under_headless_opt_in() {
+    let alloc_cold_resource = |x: &mut Fx, name: &str| {
+        let cls = x.vm.space.classes.by_path("Core.Object").unwrap();
+        x.vm.space
+            .alloc_stand_in(cls, name, Origin::Resource { package: 0, index: 42 })
+            .unwrap()
+    };
+
+    // 1. No manager (TheDialogManager == None): cold Origin::Resource EventTag + cold DefaultTemplateGroup -> Ok(())
+    //    with zero writes and zero loads.
+    let mut x = fx();
+    let q = ow_world::query::install(&mut x.vm).unwrap();
+    let cold_tag = alloc_cold_resource(&mut x, "ToyEventTag_Cold");
+    let cold_group = alloc_cold_resource(&mut x, "ToyTemplateGroup_Cold");
+    let globals = x.make("WillowGame.WillowGlobals");
+    let gdef = x.make("WillowGame.GlobalsDefinition");
+    let dlg = x.make(DIALOG_GLOBALS_CLASS);
+    x.set(dlg, "DefaultTemplateGroup", Value::Object(Some(cold_group)));
+    x.set(gdef, "Dialog", Value::Object(Some(dlg)));
+    x.set(globals, "TheGlobalsDefinition", Value::Object(Some(gdef)));
+    x.set(globals, "TheDialogManager", Value::Object(None));
+    q.borrow_mut().set_globals(globals);
+
+    let before = x.marks();
+    x.vm.call(x.instance_fn, Some(dlg), vec![Value::Object(Some(cold_tag))]).unwrap();
+    x.vm.call(x.static_fn, None, vec![Value::Object(Some(cold_tag))]).unwrap();
+    assert_eq!(x.marks(), before);
+    assert!(x.vm.log.is_empty());
+
+    // 2. Live WillowDialogManager with default opt-in OFF: refuses LIVE_DIALOG_MANAGER (not cold EventTag!).
+    let mgr = x.make(DIALOG_MANAGER_CLASS);
+    x.set(globals, "TheDialogManager", Value::Object(Some(mgr)));
+    let before = x.marks();
+    assert_eq!(
+        not_read(x.vm.call(x.instance_fn, Some(dlg), vec![Value::Object(Some(cold_tag))])),
+        LIVE_DIALOG_MANAGER
+    );
+    assert_eq!(
+        not_read(x.vm.call(x.static_fn, None, vec![Value::Object(Some(cold_tag))])),
+        LIVE_DIALOG_MANAGER
+    );
+    assert_eq!(x.marks(), before);
+
+    // 3. Live WillowDialogManager with HeadlessTemplateDialogChatter opt-in: succeeds cleanly and logs chatter line.
+    enable_headless_template_dialog_chatter(&mut x.vm).unwrap();
+    x.vm.log.clear();
+    let before = x.marks();
+    x.vm.call(x.instance_fn, Some(dlg), vec![Value::Object(Some(cold_tag))]).unwrap();
+    x.vm.call(x.static_fn, None, vec![Value::Object(Some(cold_tag))]).unwrap();
+    assert_eq!(x.marks(), before);
+    assert_eq!(
+        x.vm.log,
+        vec![
+            TRIGGER_TEMPLATE_HEADLESS_LINE.to_string(),
+            TRIGGER_TEMPLATE_HEADLESS_LINE.to_string(),
+        ]
+    );
+
+    // 4. Live WillowDialogManager with HeadlessPresentation opt-in: cold Origin::Resource EventTag also succeeds.
+    let mut x2 = fx();
+    let q2 = ow_world::query::install(&mut x2.vm).unwrap();
+    let cold_tag2 = alloc_cold_resource(&mut x2, "ToyEventTag_ColdPres");
+    let cold_group2 = alloc_cold_resource(&mut x2, "ToyTemplateGroup_ColdPres");
+    let globals2 = x2.make("WillowGame.WillowGlobals");
+    let gdef2 = x2.make("WillowGame.GlobalsDefinition");
+    let dlg2 = x2.make(DIALOG_GLOBALS_CLASS);
+    let mgr2 = x2.make(DIALOG_MANAGER_CLASS);
+    x2.set(dlg2, "DefaultTemplateGroup", Value::Object(Some(cold_group2)));
+    x2.set(gdef2, "Dialog", Value::Object(Some(dlg2)));
+    x2.set(globals2, "TheGlobalsDefinition", Value::Object(Some(gdef2)));
+    x2.set(globals2, "TheDialogManager", Value::Object(Some(mgr2)));
+    q2.borrow_mut().set_globals(globals2);
+    crate::bleed_natives::enable_headless_presentation(&mut x2.vm).unwrap();
+    x2.vm.log.clear();
+    let before = x2.marks();
+    x2.vm.call(x2.instance_fn, Some(dlg2), vec![Value::Object(Some(cold_tag2))]).unwrap();
+    x2.vm.call(x2.static_fn, None, vec![Value::Object(Some(cold_tag2))]).unwrap();
+    assert_eq!(x2.marks(), before);
+    assert_eq!(
+        x2.vm.log,
+        vec![
+            TRIGGER_TEMPLATE_HEADLESS_LINE.to_string(),
+            TRIGGER_TEMPLATE_HEADLESS_LINE.to_string(),
+        ]
+    );
 }

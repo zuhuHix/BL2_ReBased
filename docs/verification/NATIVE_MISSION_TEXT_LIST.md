@@ -121,6 +121,7 @@ table. It runs, in order:
 **So for `FocusOn(None)` on a movie with no native player, the game's result is undefined.** That case reads an
 unwritten stage size, and only a scale of exactly 1 makes the clamp's bound 0. The hub ruled on the port's answer for
 that state (section 6, R2).
+- **Read since (2026-12-05, decision `2026-12-05-97`):** [NATIVE_WORLD_PAWN_MESHES_ONLINE_MISSION_NUMBERS_GAPS.md](NATIVE_WORLD_PAWN_MESHES_ONLINE_MISSION_NUMBERS_GAPS.md) section 4.3 decodes the exact IEEE 754 Y-clamp branch order (`if y < -bound { -bound } else if y < bound { y } else { bound }`), closing `FOCUS_BOUND` `NotRead` for negative and NaN bounds (UNVERIFIED in game).
 
 Field names: `FocusObject`, then `FocusOffset`, by the class's declaration order (`ChainedObjectMap`,
 `RedundantClipArray`, `FocusObject`, `FocusOffset`, `InterpFocusOffset`), by fit, UNVERIFIED.
