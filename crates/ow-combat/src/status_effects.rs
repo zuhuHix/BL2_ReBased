@@ -369,6 +369,13 @@ fn prop_decl(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<(PropId, Prop
         .space
         .prop(class, name)
         .ok_or_else(|| bad(what, format!("{} declares no {name}", path_of(vm, o))))?;
+    if vm.defs.is_skipped_or_inherited(&vm.space, o, p) {
+        return Err(NotYet::not_read(
+            format!("{what}: {}'s {name} was skipped when decoded", path_of(vm, o)),
+            RECORD,
+        )
+        .into());
+    }
     let decl = vm
         .space
         .classes
@@ -1059,16 +1066,16 @@ fn eval_opinion_read_only(
             if parent == Some(o) {
                 return Ok(Some(crate::hit::opinion::FRIENDLY));
             }
-            if parent.is_none()
-                && is_a(vm, o, "WillowGame.WillowPawn")?
-                && let Some(their_parent) = read_obj(vm, o, "CharmedParent", what)?.1
-            {
-                resident(vm, their_parent)?;
-                let Some(parent_op) = eval_opinion_read_only(vm, their_parent, Some(me), what, depth + 1)? else {
-                    return Ok(None);
-                };
-                if parent_op == crate::hit::opinion::FRIENDLY {
-                    return Ok(Some(crate::hit::opinion::ENEMY));
+            if parent.is_none() && is_a(vm, o, "WillowGame.WillowPawn")? {
+                resident(vm, o)?;
+                if let Some(their_parent) = read_obj(vm, o, "CharmedParent", what)?.1 {
+                    resident(vm, their_parent)?;
+                    let Some(parent_op) = eval_opinion_read_only(vm, their_parent, Some(me), what, depth + 1)? else {
+                        return Ok(None);
+                    };
+                    if parent_op == crate::hit::opinion::FRIENDLY {
+                        return Ok(Some(crate::hit::opinion::ENEMY));
+                    }
                 }
             }
         }
@@ -1096,8 +1103,8 @@ fn generic_opinion_read_only(
     let Some(other_obj) = other else {
         return Ok(crate::hit::opinion::NEUTRAL);
     };
-    resident(vm, other_obj)?;
     let theirs = if is_a(vm, other_obj, "WillowGame.WillowPawn")? {
+        resident(vm, other_obj)?;
         read_obj(vm, other_obj, "Allegiance", what)?.1
     } else if is_a(vm, other_obj, "Engine.Pawn")? {
         return Err(NotYet::not_read(
@@ -2013,7 +2020,7 @@ fn roll_chance_for_status_effect(c: &mut NativeCall<'_>) -> Result<Value, VmErro
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// §2.4 & §5.1 Native StatusEffectsComponent::Tick helper (`tick_status_effects`)
+// §2.4 & §5.1 Native StatusEffectsComponent.Tick helper (`tick_status_effects`)
 // ---------------------------------------------------------------------------------------------------------------
 
 #[derive(Clone)]
@@ -2323,14 +2330,14 @@ fn preflight_pipeline_for_dot(vm: &Vm, dt_def: ObjRef, what: &str) -> Result<(),
         .filter(|&c| vm.space.classes.get_layout(c).is_some_and(|l| l.is_defined()));
     let Some(pipe_cls) = pipe_cls else {
         return Err(NotYet::not_read(
-            "StatusEffectsComponent::Tick: WillowGame.WillowDamagePipeline class is not loaded",
+            "StatusEffectsComponent.Tick: WillowGame.WillowDamagePipeline class is not loaded",
             RECORD,
         )
         .into());
     };
     if vm.defs.code().key_of(pipe_cls).is_none() {
         return Err(NotYet::not_read(
-            "StatusEffectsComponent::Tick: WillowGame.WillowDamagePipeline has no loaded package defaults",
+            "StatusEffectsComponent.Tick: WillowGame.WillowDamagePipeline has no loaded package defaults",
             RECORD,
         )
         .into());
@@ -2420,6 +2427,19 @@ fn preflight_duration_end_behaviors(
             format!("OnDurationEnd holds {}, not an array", behaviors.kind_name()),
         ));
     };
+    if items.iter().any(|v| matches!(v, Value::Object(Some(_)))) {
+        let Some(kernel) = vm.service::<ow_behavior::kernel::natives::Kernel>() else {
+            return Err(NotYet::layer_absent(
+                "the behavior kernel natives",
+                "ow-behavior (kernel::natives::Pack)",
+                ow_behavior::kernel::natives::RECORD,
+            )
+            .into());
+        };
+        kernel
+            .try_borrow_mut()
+            .map_err(|_| VmError::ServiceBorrowed("ow_behavior::kernel::natives::Kernel"))?;
+    }
     let mut record: Option<Value> = None;
     for item in items.iter() {
         let bo = match item {
@@ -2526,10 +2546,10 @@ fn accumulate_dot_summary(
     Ok(())
 }
 
-/// Native `StatusEffectsComponent::Tick(DeltaTime)` in `ParityMode::Off` (§2.4, §5.1).
+/// Native `StatusEffectsComponent.Tick(DeltaTime)` in `ParityMode::Off` (§2.4, §5.1).
 ///
 /// Runs a strictly write-free / load-free / RNG-free preflight before committing in exact §2.4 order:
-/// 1. Entry gate: verifies load-free `StatusEffectsComponent` ancestry and returns immediately if
+/// 1. Entry gate: verifies load-free `StatusEffectsComponent` ancestry before residency and returns immediately if
 ///    `!bEnabled || bOwnerDied` (before inspecting unrelated fields or arrays).
 /// 2. Once-per-type `OngoingEffects[type].Duration += DeltaTime`.
 /// 3. Clears `bStatusEffectsCleared = false`.
@@ -2541,11 +2561,11 @@ fn accumulate_dot_summary(
 /// 5. Tail-entry `LastPrimaryStatusEffect` update + `OwnerTarget.ReactToPrimaryStatusEffect` on change.
 /// 6. `UpdateAudio()` dispatch when `bUpdateAudio` is true.
 pub fn tick_status_effects(vm: &mut Vm, comp: ObjRef, delta_time: f32) -> Result<(), VmError> {
-    const WHAT: &str = "StatusEffectsComponent::Tick";
+    const WHAT: &str = "StatusEffectsComponent.Tick";
 
     if vm.parity != ParityMode::Off {
         return Err(NotYet::not_ported(
-            "StatusEffectsComponent::Tick is Off-only; Reference is unchanged",
+            "StatusEffectsComponent.Tick is Off-only; Reference is unchanged",
             RECORD,
         )
         .into());
@@ -2555,15 +2575,14 @@ pub fn tick_status_effects(vm: &mut Vm, comp: ObjRef, delta_time: f32) -> Result
         return Err(bad(WHAT, "DeltaTime must be non-negative"));
     }
 
-    resident(vm, comp)?;
-
-    // Load-free receiver ancestry check before reading any fields.
+    // Load-free receiver ancestry check BEFORE residency so wrong-class objects fail as Script, not NotRead.
     if !is_a(vm, comp, "WillowGame.StatusEffectsComponent")? {
         return Err(bad(
             WHAT,
             format!("{} is not a WillowGame.StatusEffectsComponent", path_of(vm, comp)),
         ));
     }
+    resident(vm, comp)?;
 
     // Entry gate (§2.4 step 1): inactive or dead owner returns immediately BEFORE reading unrelated fields/arrays.
     let (_, enabled) = read_bool(vm, comp, "bEnabled", WHAT)?;
@@ -2636,13 +2655,13 @@ pub fn tick_status_effects(vm: &mut Vm, comp: ObjRef, delta_time: f32) -> Result
         let info = parse_active_entry(vm, raw, comp, WHAT)?;
         if info.can_spread && info.spread_interval > SPREAD_INTERVAL_EPSILON {
             return Err(NotYet::not_read(
-                "StatusEffectsComponent::Tick: inter-actor status spreading is not ported",
+                "StatusEffectsComponent.Tick: inter-actor status spreading is not ported",
                 RECORD,
             )
             .into());
         }
         let (step_dt, expired) = if !info.is_infinite && (info.total_elapsed + delta_time >= info.duration) {
-            (info.duration - info.total_elapsed, true)
+            ((info.duration - info.total_elapsed).max(0.0), true)
         } else {
             (delta_time, false)
         };
@@ -2700,7 +2719,7 @@ pub fn tick_status_effects(vm: &mut Vm, comp: ObjRef, delta_time: f32) -> Result
             }
             if has_active_emitters_nonempty {
                 return Err(NotYet::not_read(
-                    "StatusEffectsComponent::Tick: non-empty ActiveEmitters teardown",
+                    "StatusEffectsComponent.Tick: non-empty ActiveEmitters teardown",
                     RECORD,
                 )
                 .into());
@@ -2735,7 +2754,7 @@ pub fn tick_status_effects(vm: &mut Vm, comp: ObjRef, delta_time: f32) -> Result
             && read_obj(vm, o, "MyWillowMind", WHAT)?.1.is_some()
         {
             return Err(NotYet::not_read(
-                "StatusEffectsComponent::Tick: RemoveDenStat on WillowAIPawn den",
+                "StatusEffectsComponent.Tick: RemoveDenStat on WillowAIPawn den",
                 RECORD,
             )
             .into());
@@ -2757,7 +2776,7 @@ pub fn tick_status_effects(vm: &mut Vm, comp: ObjRef, delta_time: f32) -> Result
                     });
                     if !is_canonical {
                         return Err(NotYet::not_read(
-                            "StatusEffectsComponent::Tick: custom GetSkillManager cannot be preflighted write-free",
+                            "StatusEffectsComponent.Tick: custom GetSkillManager cannot be preflighted write-free",
                             RECORD,
                         )
                         .into());
@@ -2824,7 +2843,7 @@ pub fn tick_status_effects(vm: &mut Vm, comp: ObjRef, delta_time: f32) -> Result
     {
         let Some(react_fn) = find_loaded_method_strict(vm, target, "ReactToPrimaryStatusEffect", WHAT)? else {
             return Err(NotYet::not_read(
-                "StatusEffectsComponent::Tick: OwnerTarget.ReactToPrimaryStatusEffect on unsupported target class",
+                "StatusEffectsComponent.Tick: OwnerTarget.ReactToPrimaryStatusEffect on unsupported target class",
                 RECORD,
             )
             .into());
@@ -2905,7 +2924,7 @@ pub fn tick_status_effects(vm: &mut Vm, comp: ObjRef, delta_time: f32) -> Result
             .map_err(|e| after_counted_writes(vm, before, e))?;
 
         let (step_dt, expired) = if !info.is_infinite && (info.total_elapsed + delta_time >= info.duration) {
-            (info.duration - info.total_elapsed, true)
+            ((info.duration - info.total_elapsed).max(0.0), true)
         } else {
             (delta_time, false)
         };
@@ -3029,7 +3048,7 @@ pub fn tick_status_effects(vm: &mut Vm, comp: ObjRef, delta_time: f32) -> Result
                 release_res.map_err(|e| after_counted_writes(vm, before, e))?;
 
                 // LOW-4 (commit 672bce4): on owner death/None or bStatusEffectsCleared, return immediately
-                // from StatusEffectsComponent::Tick (skipping remaining entries, step 5, and step 6).
+                // from StatusEffectsComponent.Tick (skipping remaining entries, step 5, and step 6).
                 if owner_died_or_cleared(vm, comp, WHAT)
                     .map_err(|e| after_counted_writes(vm, before, e))?
                 {
@@ -3059,7 +3078,7 @@ pub fn tick_status_effects(vm: &mut Vm, comp: ObjRef, delta_time: f32) -> Result
                 vm,
                 before,
                 NotYet::not_read(
-                    "StatusEffectsComponent::Tick: inter-actor status spreading is not ported",
+                    "StatusEffectsComponent.Tick: inter-actor status spreading is not ported",
                     RECORD,
                 )
                 .into(),
@@ -3128,21 +3147,44 @@ pub fn tick_status_effects(vm: &mut Vm, comp: ObjRef, delta_time: f32) -> Result
                     }
                 }
                 if !still_has_type {
+                    let cur_owner = read_obj(vm, comp, "Owner", WHAT)
+                        .map_err(|e| after_counted_writes(vm, before, e))?
+                        .1;
                     if let Some(rem_den_fn) = find_loaded_method_strict(vm, comp, "RemoveDenStat", WHAT)
                         .map_err(|e| after_counted_writes(vm, before, e))?
                     {
                         vm.call(rem_den_fn, Some(comp), vec![Value::Byte(ty)])
                             .map_err(|e| after_counted_writes(vm, before, e))?;
-                    }
-                    let cur_owner = read_obj(vm, comp, "Owner", WHAT)
-                        .map_err(|e| after_counted_writes(vm, before, e))?
-                        .1;
-                    if let Some(o) = cur_owner {
-                        resident(vm, o).map_err(|e| after_counted_writes(vm, before, e))?;
-                        if is_a(vm, o, "Engine.Pawn")
+                    } else if let Some(o) = cur_owner
+                        && is_a(vm, o, "WillowGame.WillowAIPawn")
                             .map_err(|e| after_counted_writes(vm, before, e))?
-                            && has_prop(vm, o, "Controller")
+                    {
+                        resident(vm, o).map_err(|e| after_counted_writes(vm, before, e))?;
+                        if has_prop(vm, o, "MyWillowMind")
+                            .map_err(|e| after_counted_writes(vm, before, e))?
+                            && read_obj(vm, o, "MyWillowMind", WHAT)
                                 .map_err(|e| after_counted_writes(vm, before, e))?
+                                .1
+                                .is_some()
+                        {
+                            return Err(after_counted_writes(
+                                vm,
+                                before,
+                                NotYet::not_read(
+                                    "StatusEffectsComponent.Tick: RemoveDenStat on WillowAIPawn den",
+                                    RECORD,
+                                )
+                                .into(),
+                            ));
+                        }
+                    }
+                    if let Some(o) = cur_owner
+                        && is_a(vm, o, "Engine.Pawn")
+                            .map_err(|e| after_counted_writes(vm, before, e))?
+                    {
+                        resident(vm, o).map_err(|e| after_counted_writes(vm, before, e))?;
+                        if has_prop(vm, o, "Controller")
+                            .map_err(|e| after_counted_writes(vm, before, e))?
                             && let Some(ctrl) = read_obj(vm, o, "Controller", WHAT)
                                 .map_err(|e| after_counted_writes(vm, before, e))?
                                 .1
@@ -3228,7 +3270,7 @@ pub fn tick_status_effects(vm: &mut Vm, comp: ObjRef, delta_time: f32) -> Result
                     vm,
                     before,
                     NotYet::not_read(
-                        "StatusEffectsComponent::Tick: OwnerTarget.ReactToPrimaryStatusEffect on unsupported target class",
+                        "StatusEffectsComponent.Tick: OwnerTarget.ReactToPrimaryStatusEffect on unsupported target class",
                         RECORD,
                     )
                     .into(),

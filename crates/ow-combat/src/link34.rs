@@ -65,6 +65,9 @@ fn bad(what: &str, message: impl Into<String>) -> VmError {
 fn read(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<(Value, PropKind), VmError> {
     let class = vm.space.heap.get(o)?.class;
     let p = vm.space.prop(class, name).ok_or_else(|| bad(what, format!("{} declares no {name}", path(vm, o))))?;
+    if vm.parity == ParityMode::Off && vm.defs.is_skipped_or_inherited(&vm.space, o, p) {
+        return Err(NotYet::not_read(format!("{what}: {}'s {name} was skipped when decoded", path(vm, o)), RECORD).into());
+    }
     let kind = vm.space.classes.decl(p).map(|d| d.kind.clone()).ok_or_else(|| bad(what, format!("{name} undeclared")))?;
     Ok((vm.space.read(o, PropAddr::scalar(p))?.clone(), kind))
 }

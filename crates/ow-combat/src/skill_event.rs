@@ -74,6 +74,9 @@ fn resident_with(vm: &Vm, o: ObjRef, what: &'static str) -> Result<(), VmError> 
 fn scalar_prop(vm: &Vm, o: ObjRef, name: &str, want: &str, fits: fn(&PropKind) -> bool) -> Result<PropId, VmError> {
     let class = vm.space.heap.get(o)?.class;
     let p = vm.space.prop(class, name).ok_or_else(|| bad(WHAT, format!("declares no {name}")))?;
+    if vm.parity == ParityMode::Off && vm.defs.is_skipped_or_inherited(&vm.space, o, p) {
+        return Err(NotYet::not_read(format!("{WHAT}: {name} was skipped when decoded"), RECORD).into());
+    }
     match vm.space.classes.decl(p) {
         Some(d) if d.array_dim == 1 && fits(&d.kind) => Ok(p),
         other => Err(bad(WHAT, format!("{name} is declared as {other:?}, not {want}"))),

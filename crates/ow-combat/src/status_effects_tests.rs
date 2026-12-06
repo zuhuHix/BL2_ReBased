@@ -1351,7 +1351,7 @@ fn roll_chance_gates_and_multiplicative_factors() {
 }
 
 // ===============================================================================================================
-// 5. Full §6 StatusEffectsComponent::Tick matrix
+// 5. Full §6 StatusEffectsComponent.Tick matrix
 // ===============================================================================================================
 
 #[test]
@@ -3121,4 +3121,226 @@ fn tick_expiration_skips_cold_non_player_controller_without_not_read() {
 
     tick_status_effects(&mut x.vm, comp, 0.2).unwrap();
     assert_eq!(get(&mut x.vm, comp, "ActiveStatusEffects").unwrap(), Some(Value::array(vec![])));
+}
+
+/// Proactive pre-Sol hardening regressions:
+/// 1. Direct AND inherited skipped-decode property tags (`DefStore::is_skipped_or_inherited`) refuse write-free
+///    with typed `NotRead` instead of silently reading defaults, while a valid whole-slot child override succeeds.
+/// 2. Missing behavior kernel (`ow_behavior::kernel::natives::Pack` not registered) with an expiring
+///    `OnDurationEnd` behavior refuses write-free in `tick_status_effects` preflight (`LayerAbsent`, 0 writes).
+/// 3. Wrong-class unloaded receiver passed to `tick_status_effects` checks class ancestry BEFORE residency
+///    (returning `VmError::Script`, not `NotRead`, with 0 writes and 0 loads).
+/// 4. Overtime active entry (`TotalElapsedTime > Duration`) clamps `step_dt` to `>= 0.0` instead of shrinking
+///    elapsed/accumulated time.
+#[test]
+fn pre_sol_hardening_skipped_tags_missing_kernel_ancestry_order_and_overtime_clamp() {
+    use ow_package::testkit::reflect::Declarations;
+    use ow_package::testkit::Export;
+
+    // --- 1. Direct & inherited skipped-decode tags (`DefStore::is_skipped_or_inherited`) ---
+    let skip_dir = std::env::temp_dir().join(format!(
+        "ow_status_effects_skip_{}_{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&skip_dir);
+    std::fs::create_dir_all(&skip_dir).unwrap();
+    let core_pkg = {
+        let mut d = Declarations::new(&[]);
+        let obj = d.cls("Object", 0);
+        d.default_object(obj, "Object");
+        d.build()
+    };
+    let skip_pkg = {
+        let mut d = Declarations::new(&["Byte"]);
+        let core_imp = d.p.add_import("Core", "Package", 0, "Core");
+        let obj_imp = d.p.add_import("Core", "Class", core_imp, "Object");
+        let def_cls = d.cls("SkipStatusDef", obj_imp);
+        d.prop("Byte", def_cls, "StatusEffectType", 0);
+        d.default_object(def_cls, "SkipStatusDef");
+        let none = d.none;
+
+        let mut arch_body = 0i32.to_le_bytes().to_vec();
+        // Tag type mismatch (`IntProperty` for declared `ByteProperty`) causes DefStore to skip `StatusEffectType`.
+        arch_body.extend(d.p.tag("StatusEffectType", "IntProperty", &1i32.to_le_bytes()));
+        arch_body.extend_from_slice(&none);
+        let arch_idx = d.p.add_export(def_cls, "ArchSkippedDef", arch_body);
+
+        let mut child_inh_body = 0i32.to_le_bytes().to_vec();
+        child_inh_body.extend_from_slice(&none);
+        let mut child_inh = Export::new(def_cls, "ChildInheritedDef", child_inh_body);
+        child_inh.archetype = arch_idx;
+        d.p.add_export_with(child_inh);
+
+        let mut child_ovr_body = 0i32.to_le_bytes().to_vec();
+        child_ovr_body.extend(d.p.byte_tag("StatusEffectType", 1));
+        child_ovr_body.extend_from_slice(&none);
+        let mut child_ovr = Export::new(def_cls, "ChildCleanDef", child_ovr_body);
+        child_ovr.archetype = arch_idx;
+        d.p.add_export_with(child_ovr);
+
+        d.build()
+    };
+    std::fs::write(skip_dir.join("Core.upk"), core_pkg).unwrap();
+    std::fs::write(skip_dir.join("GD_SkipStatus.upk"), skip_pkg).unwrap();
+
+    let defs_skip = DefStore::open(skip_dir.clone(), IdentityPolicy::FirstInScanOrder, ParityMode::Off).unwrap();
+    let mut vm_skip = Vm::new(
+        ObjectSpace::new(),
+        defs_skip,
+        Rc::new(AttributeSystem::new_empty()),
+        ParityMode::Off,
+    );
+    let direct_def = vm_skip
+        .defs
+        .find(&mut vm_skip.space, &ObjectPath::parse("GD_SkipStatus.ArchSkippedDef").unwrap())
+        .unwrap()
+        .unwrap();
+    let inherited_def = vm_skip
+        .defs
+        .find(&mut vm_skip.space, &ObjectPath::parse("GD_SkipStatus.ChildInheritedDef").unwrap())
+        .unwrap()
+        .unwrap();
+    let clean_def = vm_skip
+        .defs
+        .find(&mut vm_skip.space, &ObjectPath::parse("GD_SkipStatus.ChildCleanDef").unwrap())
+        .unwrap()
+        .unwrap();
+    let skip_cls = vm_skip.space.heap.get(direct_def).unwrap().class;
+    let p_status_type = vm_skip.space.prop(skip_cls, "StatusEffectType").unwrap();
+
+    assert!(vm_skip.defs.is_skipped(&vm_skip.space, direct_def, p_status_type));
+    assert!(!vm_skip.defs.is_skipped(&vm_skip.space, inherited_def, p_status_type));
+    assert!(vm_skip.defs.is_skipped_or_inherited(&vm_skip.space, inherited_def, p_status_type));
+    assert!(!vm_skip.defs.is_skipped_or_inherited(&vm_skip.space, clean_def, p_status_type));
+
+    let obj_cls = vm_skip.space.classes.by_path("Core.Object").unwrap();
+    let ase_fields = vec![
+        decl(&mut vm_skip, "OwnerComponent", PropKind::Object { class: obj_cls }),
+        decl(&mut vm_skip, "StatusEffectDefinition", PropKind::Object { class: obj_cls }),
+        decl(&mut vm_skip, "HitRegion", PropKind::Object { class: obj_cls }),
+    ];
+    let ase_sid = vm_skip
+        .space
+        .classes
+        .define_struct("WillowGame.StatusEffectsComponent.ActiveStatusEffect", None, ase_fields)
+        .unwrap();
+    let comp_props = vec![decl(
+        &mut vm_skip,
+        "ActiveStatusEffects",
+        PropKind::Array(Box::new(PropKind::Struct(ase_sid))),
+    )];
+    let comp_cls = def_class(&mut vm_skip, "WillowGame.StatusEffectsComponent", obj_cls, comp_props);
+    let f_reg_decl = FunctionDecl::native(
+        ObjectPath::parse(IS_REGION_AFFECTED_WITH_STATUS_EFFECT).unwrap(),
+        "StatusEffectsComponent.IsRegionAffectedWithStatusEffect(Object,Object,Int)",
+    )
+    .with_owner(comp_cls)
+    .with_params(vec![
+        decl(&mut vm_skip, "Region", PropKind::Object { class: obj_cls }),
+        decl(&mut vm_skip, "StatusEffect", PropKind::Object { class: obj_cls }),
+        decl(&mut vm_skip, "AffectedIndex", PropKind::Int),
+    ]);
+    let f_reg = vm_skip.declare_function(f_reg_decl).unwrap();
+    vm_skip.declare_method(comp_cls, "IsRegionAffectedWithStatusEffect", None, f_reg).unwrap();
+    register(&mut vm_skip).unwrap();
+    let comp = vm_skip.space.alloc(comp_cls, "SkipComp", None, Origin::Runtime).unwrap();
+
+    // Direct skipped tag -> NotRead ("was skipped when decoded"), zero writes.
+    let m0 = marks_all(&vm_skip);
+    assert!(matches!(
+        vm_skip.call(f_reg, Some(comp), vec![Value::Object(None), Value::Object(Some(direct_def))]),
+        Err(VmError::NotYet(n)) if n.missing == Missing::NotRead && n.what.contains("was skipped when decoded")
+    ));
+    assert_eq!(marks_all(&vm_skip), m0);
+
+    // Inherited skipped tag -> NotRead ("was skipped when decoded"), zero writes.
+    assert!(matches!(
+        vm_skip.call(f_reg, Some(comp), vec![Value::Object(None), Value::Object(Some(inherited_def))]),
+        Err(VmError::NotYet(n)) if n.missing == Missing::NotRead && n.what.contains("was skipped when decoded")
+    ));
+    assert_eq!(marks_all(&vm_skip), m0);
+
+    // Valid whole-slot child override -> succeeds cleanly!
+    assert_eq!(
+        vm_skip
+            .call(f_reg, Some(comp), vec![Value::Object(None), Value::Object(Some(clean_def))])
+            .unwrap()
+            .ret,
+        Value::Bool(false)
+    );
+    let _ = std::fs::remove_dir_all(&skip_dir);
+
+    // --- 2. Missing behavior kernel preflight in `tick_status_effects` ---
+    let mut x2 = make_fx(ParityMode::Off, RegMode::None);
+    register(&mut x2.vm).unwrap();
+    enable_headless_status_effect_presentation(&mut x2.vm).unwrap();
+    // Note: `RegMode::None` + `register` does NOT register `ow_behavior::kernel::natives::Pack`.
+    assert!(x2.vm.service::<ow_behavior::kernel::natives::Kernel>().is_none());
+    let beh_cls = def_class(&mut x2.vm, "WillowGame.NoKernelBeh", x2.object, Vec::new());
+    let kinfo_fields = vec![
+        decl(&mut x2.vm, "bIsInitialRunOfThisBehavior", PropKind::Bool),
+        decl(&mut x2.vm, "NextExecutionDelayTime", PropKind::Float),
+    ];
+    let kinfo_sid = x2
+        .vm
+        .space
+        .classes
+        .define_struct("Engine.NoKernelInfo", None, kinfo_fields)
+        .unwrap();
+    let ev_fields = vec![decl(&mut x2.vm, "V", PropKind::Int)];
+    let ev_sid = x2
+        .vm
+        .space
+        .classes
+        .define_struct("Engine.NoKernelEv", None, ev_fields)
+        .unwrap();
+    add_method_native(
+        &mut x2.vm,
+        beh_cls,
+        "WillowGame.NoKernelBeh",
+        "ApplyBehavior",
+        &[
+            ("SelfObject", PropKind::Object { class: x2.object }, 0),
+            ("KernelInfo", PropKind::Struct(kinfo_sid), 0),
+            ("Instigator", PropKind::Object { class: x2.object }, 0),
+            ("Other", PropKind::Object { class: x2.object }, 0),
+            ("EventData", PropKind::Struct(ev_sid), 0),
+        ],
+        None,
+        |_| Ok(Value::None),
+    );
+    let beh = x2.vm.space.alloc(beh_cls, "NoKernelBehObj", None, Origin::Runtime).unwrap();
+    let pawn2 = x2.vm.space.alloc(x2.willow_pawn, "PawnNoKern", None, Origin::Runtime).unwrap();
+    let reg2 = x2.vm.space.alloc(x2.hit_region, "RegNoKern", None, Origin::Runtime).unwrap();
+    let comp2 = make_comp(&mut x2, Some(pawn2), None);
+    let def2 = make_def(&mut x2, "DefNoKern", 1, false, None, &[], 1.0);
+    set(&mut x2.vm, def2, "OnDurationEnd", Value::array(vec![Value::Object(Some(beh))])).unwrap();
+    let entry2 = make_ase(&x2, comp2, Some(def2), Some(reg2), 0.1, 0.0, 0.0, 0.0, None);
+    set(&mut x2.vm, comp2, "ActiveStatusEffects", Value::array(vec![entry2])).unwrap();
+
+    let m2 = marks_all(&x2.vm);
+    assert!(matches!(
+        tick_status_effects(&mut x2.vm, comp2, 0.2),
+        Err(VmError::NotYet(n)) if matches!(n.missing, Missing::LayerAbsent(_))
+    ));
+    assert_eq!(marks_all(&x2.vm), m2, "missing behavior kernel must refuse write-free");
+
+    // --- 3. Wrong-class unloaded receiver in `tick_status_effects` checks ancestry BEFORE residency ---
+    let cold_wrong = x2.vm.space.alloc(x2.willow_pawn, "ColdWrongClass", None, Origin::Runtime).unwrap();
+    x2.vm.space.heap.get_mut(cold_wrong).unwrap().slots.clear();
+    let m3 = marks_all(&x2.vm);
+    assert!(matches!(
+        tick_status_effects(&mut x2.vm, cold_wrong, 0.1),
+        Err(VmError::Script { .. })
+    ));
+    assert_eq!(marks_all(&x2.vm), m3, "wrong-class unloaded receiver must fail Script with 0 writes/loads");
+
+    // --- 4. Overtime entry (`TotalElapsedTime > Duration`) clamps `step_dt` to >= 0.0 ---
+    let comp3 = make_comp(&mut x2, Some(pawn2), None);
+    let def3 = make_def(&mut x2, "DefOvertime", 1, false, None, &[], 1.0);
+    let overtime_entry = make_ase(&x2, comp3, Some(def3), Some(reg2), 1.0, 1.5, 0.2, 0.0, None);
+    set(&mut x2.vm, comp3, "ActiveStatusEffects", Value::array(vec![overtime_entry])).unwrap();
+    tick_status_effects(&mut x2.vm, comp3, 0.1).unwrap();
+    assert_eq!(get(&mut x2.vm, comp3, "ActiveStatusEffects").unwrap(), Some(Value::array(vec![])));
 }

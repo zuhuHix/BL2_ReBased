@@ -12,7 +12,7 @@ Status: **UNVERIFIED** in the running game. `ParityMode::Reference` is unchanged
 `NATIVE_STATUS_EFFECTS_APPLY_AND_PHASELOCK.md` (§2 and §5.1) specifies the native lifecycle of
 `StatusEffectsComponent` in `ParityMode::Off` — chance evaluation (`RollChanceForStatusEffect`), region/type query
 helpers (`IsAffectedWithStatusEffectType`, `IsRegionAffectedWithStatusEffect`), per-frame update
-(`StatusEffectsComponent::Tick`), and Hub Ruling 1's explicit headless Off presentation stand-ins
+(`StatusEffectsComponent.Tick`), and Hub Ruling 1's explicit headless Off presentation stand-ins
 (`GetEmitterForSocketRegion`, `StatusEffectReplicatedEmitter.UpdateEffect`, `UpdateBodyConsumptionPercent`,
 `UpdateAudio`, `StartEffectSound`, `StopEffectSound`). Prior to this change, none of these nine native keys were bound
 in `ow-combat`, and no native `Tick` helper existed.
@@ -52,24 +52,25 @@ helpers in `crates/ow-combat/src/link34.rs` (`hit_region_from_hit`, `region_surf
    - `IsRegionAffectedWithStatusEffect` checks `StatusEffect == None` first and returns `false` immediately without
      inspecting `Region`, `out AffectedIndex`, or `ActiveStatusEffects`; when `StatusEffect` is present, it dry-runs
      `NativeCall::check_out` when supplied and leaves `AffectedIndex` unmodified on miss.
-3. **`StatusEffectsComponent::Tick` helper (`tick_status_effects`, §2.4, §5.1, LOW-4 `672bce4`):**
+3. **`StatusEffectsComponent.Tick` helper (`tick_status_effects`, §2.4, §5.1, LOW-4 `672bce4`):**
    - **Callers:** `tick_status_effects` currently has only unit-test callers; no runtime host tick loop calls it yet.
-   - Checks `ParityMode::Off`, finite non-negative `DeltaTime`, receiver residency, load-free
-     `WillowGame.StatusEffectsComponent` ancestry, and the `!bEnabled || bOwnerDied` entry gate first — returning
-     immediately before reading unrelated fields or arrays.
-   - Preflights before any Tick write: `array_dim == 1`, exact cooked kinds, finite floats, `OngoingEffects.len() >= 7`,
-     strict `0..7` `StatusEffectType` bounds (even when `OngoingEffects` has extra slots),
-     `ActiveStatusEffect.OwnerComponent == Some(comp)`, `bCanSpread && SpreadTimeInterval > 0.0001` (`NotRead`),
-     non-empty `ActiveEmitters` on expiring entries (`NotRead`), DoT `WillowDamagePipeline` loaded package defaults,
-     all four pipeline initializer fields (`DamageTypeDef` including assignability, `ImpactDefinition`,
+   - Checks `ParityMode::Off`, finite non-negative `DeltaTime`, load-free `WillowGame.StatusEffectsComponent` ancestry
+     before receiver residency, skipped-decode guards (`DefStore::is_skipped_or_inherited`) on every semantic property
+     read across `status_effects`, `link34`, and `skill_event`, and the `!bEnabled || bOwnerDied` entry gate first —
+     returning immediately before reading unrelated fields or arrays.
+   - Preflights before any Tick write: `array_dim == 1`, exact cooked kinds, finite floats, non-negative clamped
+     `step_dt`, `OngoingEffects.len() >= 7`, strict `0..7` `StatusEffectType` bounds (even when `OngoingEffects` has
+     extra slots), `ActiveStatusEffect.OwnerComponent == Some(comp)`, `bCanSpread && SpreadTimeInterval > 0.0001`
+     (`NotRead`), non-empty `ActiveEmitters` on expiring entries (`NotRead`), DoT `WillowDamagePipeline` loaded package
+     defaults, all four pipeline initializer fields (`DamageTypeDef` including assignability, `ImpactDefinition`,
      `bCanHitFriendly`, `DirectHitObject`), `DamageSummary.{DamageDealtToShields, FinalDamage}`, `OnStatusEffectEnd`,
-     write-free `OnDurationEnd` behavior-walk validation (`ApplyBehavior`, 5 params, kernel-info
-     `bIsInitialRunOfThisBehavior` + `NextExecutionDelayTime`, `check_call`), last-of-type `RemoveDenStat` and
-     write-free `skill_event::preflight_notify_skill_event` for event `41` when `SkillEffectManager.NotifySkillEvent`
-     uses this crate's handler (or is absent), `OwnerTarget.ReactToPrimaryStatusEffect` (`NotRead` on unsupported
-     target), and `UpdateAudio` (gating on headless presentation only when this module's stand-in was actually
-     installed or `UpdateAudio` is absent, allowing pre-existing `UpdateAudio` bindings to run with headless
-     presentation off).
+     write-free `OnDurationEnd` behavior-walk validation (including behavior `Kernel` presence/borrowability,
+     `ApplyBehavior`, 5 params, kernel-info `bIsInitialRunOfThisBehavior` + `NextExecutionDelayTime`, `check_call`),
+     last-of-type `RemoveDenStat` and write-free `skill_event::preflight_notify_skill_event` for event `41` when
+     `SkillEffectManager.NotifySkillEvent` uses this crate's handler (or is absent),
+     `OwnerTarget.ReactToPrimaryStatusEffect` (`NotRead` on unsupported target), and `UpdateAudio` (gating on headless
+     presentation only when this module's stand-in was actually installed or `UpdateAudio` is absent, allowing
+     pre-existing `UpdateAudio` bindings to run with headless presentation off).
    - Commits in §2.4 order: once-per-type `OngoingEffects[type].Duration += DeltaTime`, `bStatusEffectsCleared =
      false`, per-entry clamped `step_dt`, 0.33 s / final partial DoT ticks acquiring the pipeline before clearing
      `bCanApplyStatusEffects` and unconditionally restoring `bCanApplyStatusEffects` and releasing the pipeline on
