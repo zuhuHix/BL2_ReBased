@@ -60,10 +60,20 @@ A lane adds its row directly under the next line, above the newest row, in the f
 
 Update this file in the commit that changes a number. Paste real output in reports; do not copy these numbers.
 
+**HEADLESS-OFF-SLICE-GATE-14-OF-14 (2026-12-05, pc-hummer, Runner R JOB 152, on main 1e0281e / PR #996):** AI-assisted
+(Antigravity). Baseline recorded on `main` (`1e0281e97a38858e1783f10b6a77bc98ed9d948c`, after 60 PRs landed through
+`#996`). Automated build and tests: `cargo build --workspace` and `cargo build --release -p ow-cli` exited 0 (0
+warnings); `cargo test --workspace --no-fail-fast`: 4,558 passed / 0 failed / 59 ignored; `tests/crate_edges_test.py`:
+19/19 OK; `tools/verify_packages.py --reader target/release/ow-package.exe`: 9/9 packages, 3,339/3,339 class bodies
+exact (verified on Runner R JOB 151 `#889`, unchanged in `#996`); `ctest` not run on Runner R (`build/` is not
+configured there). Runtime (headless host): installed Off strict `--slice-gate` x2 under `tools/ue_lock.ps1` exited 0 /
+0, 14/14 ok (`L1` to `L14`), 0 notyet, 0 errors, `X = 14.000/14 = 100.0%`, `dup/twice = 0`, `rerun diff = 0`. Visual
+and real-game parity: not run (UNVERIFIED in the running game; the passing headless host gate is not real-game parity).
+
 **ANALYST-COMBAT-TIMERS-AND-RECENT-DAMAGE-GAPS (2026-12-05, pc-hummer, docs only, on
 docs/native-combat-timers-and-recent-damage-gaps from main 67c36a1af):** AI-assisted (Antigravity). Decision
 `2026-12-05-111` and verification record `docs/verification/NATIVE_COMBAT_TIMERS_AND_RECENT_DAMAGE_GAPS.md` audit and
-close all 14 remaining literal `NotYet.not_read(...)` stops across three files on `67c36a1af`:
+close the 14 listed literal `NotYet::not_read(...)` stops across three files on `67c36a1af`:
 `crates/ow-combat/src/protection_timer.rs` (`L133`, `L144`, `L156`, `L201`, `L279`),
 `crates/ow-combat/src/recent_damage.rs` (`L254`, `L301`, `L306`, `L309`, `L314`), and
 `crates/ow-world/src/timers.rs` (`L212`, `L224`, `L258`, `L265`), plus 3 `NATIVE_INDEX.md` rows and cross-links in

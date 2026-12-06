@@ -6,9 +6,9 @@ analyst half of the clean room: **another lane implements this note.** Raw outpu
 listing structure. **Every rule here is UNVERIFIED in the running game.**
 
 > **Read since (2026-12-05, decision `2026-12-05-111`):** [NATIVE_COMBAT_TIMERS_AND_RECENT_DAMAGE_GAPS.md](NATIVE_COMBAT_TIMERS_AND_RECENT_DAMAGE_GAPS.md)
-> section 2 closes all remaining `recent_damage.rs` `NotRead` stops (`L254` full `WillowPlayerController.NotifyRecentDamage`
-> HUD ring-buffer body -> `LayerAbsent`; `L301`, `L306`, `L309`, `L314` exhaustive 10-table `Controller` census;
-> `UNVERIFIED` in the running game).
+> section 2 closes the listed `recent_damage.rs` `NotRead` stops (`L254` full `WillowPlayerController.NotifyRecentDamage`
+> HUD ring-buffer body reclassified to `LayerAbsent`; `L301`, `L306`, `L309`, `L314` exhaustive 10-table `Controller`
+> census; `UNVERIFIED` in the running game).
 
 **Why.** Two bounded blockers on the combat slice:
 1. NATIVE_DAMAGE_DEATH.md section 6 left `RecentDamageTracker`'s shield-side fields unnamed, so shield absorption in Off

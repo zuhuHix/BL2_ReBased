@@ -5,8 +5,8 @@ words; no decompiler output, pseudo-code or listing structure is reproduced here
 running game** unless a line says how it was confirmed. Nothing in this note was confirmed in the running game.
 
 > **Read since (2026-12-05, decision `2026-12-05-111`):** [NATIVE_COMBAT_TIMERS_AND_RECENT_DAMAGE_GAPS.md](NATIVE_COMBAT_TIMERS_AND_RECENT_DAMAGE_GAPS.md)
-> section 3 closes all four `timers.rs` `NotRead` stops (`L212`, `L224`, `L258`, `L265`): exact x86 semantics of
-> `Actor.UpdateTimers` for negative rates and looping timers due > `i32.MAX` times (`UNVERIFIED` in the running game).
+> section 3 closes the four listed `timers.rs` `NotRead` stops (`L212`, `L224`, `L258`, `L265`): `Engine.Actor` timer
+> update semantics for negative rates and looping timers due > `i32::MAX` times (`UNVERIFIED` in the running game).
 
 Scope: the stock Core/Engine natives the script VM needs first to run gameplay script. Lane C1 owns MissionTracker, lane
 G1 loot and G2 behavior/population; where a native belongs to them it is only named. The existing VM (`src/natives_core.cpp`)

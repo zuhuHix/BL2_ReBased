@@ -10,9 +10,9 @@ pass ([NATIVE_ENGINE_CORE.md](NATIVE_ENGINE_CORE.md), "Actor timers"), the damag
 section 4) and the down state's script ([NATIVE_DAMAGE_DEATH.md](NATIVE_DAMAGE_DEATH.md) section 10).
 
 > **Read since (2026-12-05, decision `2026-12-05-111`):** [NATIVE_COMBAT_TIMERS_AND_RECENT_DAMAGE_GAPS.md](NATIVE_COMBAT_TIMERS_AND_RECENT_DAMAGE_GAPS.md)
-> section 1 closes the remaining `protection_timer.rs` `NotRead` stops (`L133`, `L144`, `L156`, `L279` exhaustive
-> `IProtectionTimer` / `WillowPawn` class census -> `VmError.Script`; `L201` `ProtectionTimerDurationInSeconds <= 0.0`
-> passed unchecked to `Actor.SetTimer`; `UNVERIFIED` in the running game).
+> section 1 closes the listed `protection_timer.rs` `NotRead` stops (`L133`, `L144`, `L156`, `L279` exhaustive
+> `IProtectionTimer` / `WillowPawn` class census mapping to `VmError::Script`; `L201`
+> `ProtectionTimerDurationInSeconds <= 0.0` passed unchecked to `Actor.SetTimer`; `UNVERIFIED` in the running game).
 
 Tooling note (no addresses): the exec thunks of these natives are folded with look-alike thunks of other classes, so the label the analysis project
 shows for some of them is wrong (the code is right). Every thunk of this note only calls one virtual function of the pawn, so the class tables were

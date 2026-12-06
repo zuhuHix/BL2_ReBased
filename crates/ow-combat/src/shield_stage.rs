@@ -171,7 +171,6 @@ fn preflight_commit(vm: &Vm, pool: ObjRef, new_value: f32) -> Result<Option<f32>
     if !boolean(vm, pool, "bIsAuthoritative", WHAT)? {
         return Ok(None);
     }
-    ow_world::pools::current_hook_refusal(vm, pool)?;
     let mut integer_only = false;
     if let Some(definition) = object(vm, pool, "Definition", WHAT)? {
         resident(vm, definition)?;
@@ -199,7 +198,9 @@ fn preflight_commit(vm: &Vm, pool: ObjRef, new_value: f32) -> Result<Option<f32>
     // Same C++ clamp order as `ow_world::pools::stored_value`: min wins when min > max.
     let low = if maximum < val { maximum } else { val };
     let stored_current = if minimum < low { low } else { minimum };
-    Ok(Some(finite(WHAT, "the stored shield value", stored_current)?))
+    let stored_current = finite(WHAT, "the stored shield value", stored_current)?;
+    ow_world::pools::current_hook_refusal_for(vm, pool, Some(stored_current))?;
+    Ok(Some(stored_current))
 }
 
 /// Dry-runs [`commit_shield`]'s preconditions before any stage commits (review r2 of #822, item 2; #827 section 3.2).
