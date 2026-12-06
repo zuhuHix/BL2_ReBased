@@ -1034,7 +1034,7 @@ fn with_no_primitive_class_the_trace_walk_still_refuses_a_stand_in_part() {
     }
 }
 
-/// §3.2 (`AActor::GetAController`): `Controller` with resident `Pawn` traces as `Pawn` (ignoring its pawn's colliding
+/// §3.2 (`Actor.GetAController`): `Controller` with resident `Pawn` traces as `Pawn` (ignoring its pawn's colliding
 /// primitive), with `Pawn == None` traces as `this`, and with an unloaded `Pawn` refuses with `NotPorted`.
 #[test]
 fn controller_traces_as_its_pawn_when_possessed() {
@@ -1443,4 +1443,104 @@ fn bsp_shortening_avoids_f32_dist_overflow_and_validates_fraction_and_swept_boun
         x.vector([3e38, 0.0, 0.0]),
     ];
     x.refuses(t, overflow_args, not_ported(), BAD_QUERY);
+}
+
+/// Direct and inherited skipped properties (`DefStore::is_skipped_or_inherited`) refuse write-free with
+/// `NotYet { NotRead }` across `resolve_trace_source` (`Controller.Pawn`) and `candidate_filtered_out`
+/// (`Pawn.bIgnoreAllTraces`).
+#[test]
+fn skipped_direct_and_inherited_trace_properties_refuse_not_read() {
+    use ow_defs::identity::IdentityPolicy;
+    use ow_package::testkit::reflect::Declarations;
+    use ow_package::testkit::{Export, PackageBuilder};
+
+    let mut d = Declarations::new(&["Object", "Bool"]);
+    let object = d.cls("Object", 0);
+    d.default_object(object, "Object");
+    let actor = d.cls("Actor", object);
+    d.prop("Object", actor, "Owner", actor);
+    d.default_object(actor, "Actor");
+    let ctrl = d.cls("Controller", actor);
+    d.prop("Object", ctrl, "Pawn", actor);
+    d.default_object(ctrl, "Controller");
+    let pawn = d.cls("Pawn", actor);
+    d.prop("Bool", pawn, "bIgnoreAllTraces", 0);
+    d.default_object(pawn, "Pawn");
+    let prim = d.cls("PrimitiveComponent", object);
+    d.default_object(prim, "PrimitiveComponent");
+    let engine = d.build();
+
+    let mut p = PackageBuilder::new_empty();
+    let pkg_engine = p.add_import("Core", "Package", 0, "Engine");
+    let cls_ctrl = p.add_import("Core", "Class", pkg_engine, "Controller");
+    let cls_pawn = p.add_import("Core", "Class", pkg_engine, "Pawn");
+    let none = p.none();
+
+    let mut c_arch_body = 0i32.to_le_bytes().to_vec();
+    c_arch_body.extend(p.tag("Pawn", "IntProperty", &[0u8; 8]));
+    c_arch_body.extend_from_slice(&none);
+    let c_arch = p.add_export(cls_ctrl, "Ctrl_DirectSkip", c_arch_body);
+    let mut c_child_body = 0i32.to_le_bytes().to_vec();
+    c_child_body.extend_from_slice(&none);
+    let mut c_child = Export::new(cls_ctrl, "Ctrl_InheritedSkip", c_child_body);
+    c_child.archetype = c_arch;
+    p.add_export_with(c_child);
+
+    let mut p_arch_body = 0i32.to_le_bytes().to_vec();
+    p_arch_body.extend(p.tag("bIgnoreAllTraces", "IntProperty", &[0u8; 8]));
+    p_arch_body.extend_from_slice(&none);
+    let p_arch = p.add_export(cls_pawn, "Pawn_DirectSkip", p_arch_body);
+    let mut p_child_body = 0i32.to_le_bytes().to_vec();
+    p_child_body.extend_from_slice(&none);
+    let mut p_child = Export::new(cls_pawn, "Pawn_InheritedSkip", p_child_body);
+    p_child.archetype = p_arch;
+    p.add_export_with(p_child);
+    let gd = p.build();
+
+    let dir = std::env::temp_dir().join(format!("ow-world-actor-trace-skip-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut defs = DefStore::from_synthetic(
+        &dir,
+        &[("Engine.upk", engine.as_slice()), ("GD_SkipTrace.upk", gd.as_slice())],
+        IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+    )
+    .unwrap();
+    let mut space = ObjectSpace::new();
+    let load = |defs: &mut DefStore, space: &mut ObjectSpace, path: &str| {
+        let h = defs.find(space, &ow_core::ObjectPath::parse(path).unwrap()).unwrap().unwrap();
+        defs.load(space, h).unwrap()
+    };
+    let ctrl_direct = load(&mut defs, &mut space, "GD_SkipTrace.Ctrl_DirectSkip");
+    let ctrl_inherited = load(&mut defs, &mut space, "GD_SkipTrace.Ctrl_InheritedSkip");
+    let pawn_direct = load(&mut defs, &mut space, "GD_SkipTrace.Pawn_DirectSkip");
+    let pawn_inherited = load(&mut defs, &mut space, "GD_SkipTrace.Pawn_InheritedSkip");
+    let prim_cls = defs.class_id(&mut space, "Engine.PrimitiveComponent").unwrap();
+    let prim_obj = space.alloc(prim_cls, "Part", None, Origin::Runtime).unwrap();
+    let vm = Vm::new(space, defs, Rc::new(AttributeSystem::new_empty()), ParityMode::Off);
+    let q = Query {
+        start: [0.0; 3],
+        end: [10.0, 0.0, 0.0],
+        extent: [0.0; 3],
+        trace_actors: true,
+        flags: trace_flags(true, 0),
+        has_hit_info: false,
+    };
+
+    for (label, ctrl_obj) in [("direct", ctrl_direct), ("inherited", ctrl_inherited)] {
+        let err = resolve_trace_source(&vm, ctrl_obj).unwrap_err();
+        assert!(
+            matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead),
+            "resolve_trace_source {label} skipped Pawn: {err:?}"
+        );
+    }
+    for (label, pawn_obj) in [("direct", pawn_direct), ("inherited", pawn_inherited)] {
+        let err = candidate_filtered_out(&vm, prim_obj, pawn_obj, ctrl_direct, &q).unwrap_err();
+        assert!(
+            matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead),
+            "candidate_filtered_out {label} skipped bIgnoreAllTraces: {err:?}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

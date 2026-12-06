@@ -7,9 +7,10 @@ Every behavioral rule implemented here remains **UNVERIFIED** in the running gam
 
 ### Decision
 
-Close all 9 remaining runtime `Missing::NotRead` stops in `crates/ow-world/src/world/actor_trace.rs` in
-`ParityMode::Off`, leaving **`0` `NotRead` stops** in `actor_trace.rs`, **`ParityMode::Reference` unchanged**, zero
-new native shadows, and `phaselock_target.rs` / `placement.rs` / `trace_filter.rs` untouched:
+Close all 9 remaining behavioral/residency `Missing::NotRead` stops in `crates/ow-world/src/world/actor_trace.rs` in
+`ParityMode::Off`, keeping **`ParityMode::Reference` unchanged**, zero new native shadows, and `phaselock_target.rs` /
+`placement.rs` / `trace_filter.rs` untouched, while guarding direct or inherited skipped decode properties
+(`DefStore::is_skipped_or_inherited`) write-free with `NotYet { NotRead }`:
 
 1. **T2 options (`ExtraTraceFlags`, `bTraceBulletListeners`, `BulletListenerSource`, `HitInfo`; §3.1):**
    - Map all 12 `ExtraTraceFlags` bits (`1`, `2`, `4`, `8`, `8192`, `16384`, `32768`, `65536`, `131072`, `262144`,
@@ -22,7 +23,7 @@ new native shadows, and `phaselock_target.rs` / `placement.rs` / `trace_filter.r
      `EngineObject`, write `Material = None`, `PhysMaterial = GEngine.DefaultPhysMaterial`, `Item = -1`,
      `LevelIndex = -1`, `BoneName = None`, and `HitComponent = None` after `check_out` preflight; refuse with
      `NotPorted` when `EngineObject` is absent or on a BSP hit (surface material resolution not ported).
-2. **T3 `AActor::GetAController` full-hierarchy dispatch (§3.2):**
+2. **T3 `Actor.GetAController` full-hierarchy dispatch (§3.2):**
    - Remove the narrow `WillowAIPawn` / `NATIVE_DESCENDANTS` allowlist: walk `this`'s loaded `Engine.Actor` class chain
      across all 322 `Actor` classes.
    - `Engine.Controller` subclasses trace as resident `this.Pawn` when non-null (else `this`); every other

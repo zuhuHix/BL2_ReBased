@@ -9,9 +9,10 @@
 //! **Every rule is UNVERIFIED in the running game.** Off only: the binding sites check the mode, and
 //! `ParityMode::Reference` keeps the stub policy and go-down refusal it had.
 //!
-//! **Zero `NotRead` stops remain in this module:**
+//! **Residency, behavioral, and skipped-decode stops in this module:**
 //! 1. **T1 (residency):** no receiver is `VmError::Script`; an unloaded, failed-load, or short/slotless actor or
-//!    component is `NotPorted` (host residency boundary, write-free and load-free).
+//!    component is `NotPorted` (host residency boundary, write-free and load-free). Direct or inherited skipped decode
+//!    properties (`DefStore::is_skipped_or_inherited`) refuse write-free with `NotRead`.
 //! 2. **Arguments:** `TraceEnd`, optional `TraceStart`, and optional `Extent` are `Core.Object.Vector` ([`VECTOR`]) with
 //!    scalar float `X`/`Y`/`Z`; `bTraceActors` and `bTraceBulletListeners` are bool; `ExtraTraceFlags` is int or byte;
 //!    `BulletListenerSource` is object. Omitted defaults read receiver `Location`, `bCollideActors`, and zero extent.
@@ -25,7 +26,7 @@
 //!      `Item = -1`, `LevelIndex = -1`, `BoneName = None`, `HitComponent = None`, and
 //!      `PhysMaterial = GEngine.DefaultPhysMaterial` when [`crate::world::online::EngineObject`] is installed and
 //!      resident (else `NotPorted`); on a BSP hit, refuses with `NotPorted` (BSP surface material resolution not ported).
-//! 4. **T3 (`AActor::GetAController`, §3.2):** walks `this`'s loaded `Engine.Actor` hierarchy across all 322 `Actor`
+//! 4. **T3 (`Actor.GetAController`, §3.2):** walks `this`'s loaded `Engine.Actor` hierarchy across all 322 `Actor`
 //!    classes: `Engine.Controller` subclasses trace as resident `this.Pawn` when non-null (else `this`); every other
 //!    `Engine.Actor` subclass traces as `this`; non-`Actor` or engine-native stand-in classes refuse with `NotPorted`.
 //! 5. **T4 & `BAD_QUERY` (§3.5):** missing collision service is `LayerAbsent`; non-finite endpoint/extent or negative
@@ -93,7 +94,7 @@ pub const BAD_QUERY: &str = "Actor.Trace: a query with a non-finite endpoint or 
 /// The refusal for primitive bounds that are not finite and ordered (host collision-service boundary, `NotPorted`).
 pub const BAD_BOUNDS: &str = "Actor.Trace: a primitive's bounds that are not finite and ordered (they cannot prove a miss)";
 
-/// `ExtraTraceFlags` bits mapped by `AActor::execTrace` (`NATIVE_PHASELOCK_TARGET_AND_ACTOR_TRACE_GAPS.md` §3.1).
+/// `ExtraTraceFlags` bits mapped by `Actor.Trace` (`NATIVE_PHASELOCK_TARGET_AND_ACTOR_TRACE_GAPS.md` §3.1).
 pub const EXTRA_COMPLEX_COLLISION: i64 = 1;
 pub const EXTRA_PHYSICS_VOLUMES: i64 = 2;
 pub const EXTRA_NO_MOVERS: i64 = 4;
@@ -332,18 +333,37 @@ fn zeroed(space: &ObjectSpace, v: &Value, what: &str) -> Result<Value, VmError> 
     with_xyz(space, v, [0.0; 3], what)
 }
 
+/// Refuses write-free with `NotYet { NotRead }` when property `name` on `o` was skipped during package decode
+/// (directly or via archetype/CDO inheritance).
+fn checked_skip(vm: &Vm, o: ObjRef, name: &str) -> Result<(), VmError> {
+    let class = vm.space.heap.get(o)?.class;
+    if let Some(p) = vm.space.prop(class, name)
+        && vm.defs.is_skipped_or_inherited(&vm.space, o, p)
+    {
+        return Err(NotYet::not_read(
+            format!("Actor.Trace: {}.{name} was skipped during decode", ow_attr::eval::class_path(&vm.space, o)),
+            RECORD_GAPS,
+        )
+        .into());
+    }
+    Ok(())
+}
+
 /// The receiver's own scalar field `name` (resident, lookup-only name, `array_dim == 1`); a field its class does not
 /// declare is a `VmError::Script`.
-fn own_field(space: &ObjectSpace, this: ObjRef, name: &str) -> Result<Value, VmError> {
+fn own_field(vm: &Vm, this: ObjRef, name: &str) -> Result<Value, VmError> {
+    let space = &vm.space;
     let class = space.heap.get(this)?.class;
     let Some((p, _)) = scalar_prop(space, class, name)? else {
         return Err(script(format!("{} declares no {name}", ow_attr::eval::class_path(space, this))));
     };
+    checked_skip(vm, this, name)?;
     Ok(space.read(this, PropAddr::scalar(p))?.clone())
 }
 
 /// Required scalar object field `name` on `o` (`PropKind::Object`, `array_dim == 1`).
-fn required_object_field(space: &ObjectSpace, o: ObjRef, name: &str) -> Result<Option<ObjRef>, VmError> {
+fn required_object_field(vm: &Vm, o: ObjRef, name: &str) -> Result<Option<ObjRef>, VmError> {
+    let space = &vm.space;
     let class = space.heap.get(o)?.class;
     let Some((p, kind)) = scalar_prop(space, class, name)? else {
         return Err(script(format!("{} declares no {name}", ow_attr::eval::class_path(space, o))));
@@ -355,6 +375,7 @@ fn required_object_field(space: &ObjectSpace, o: ObjRef, name: &str) -> Result<O
             kind.kind_name()
         )));
     }
+    checked_skip(vm, o, name)?;
     match space.read(o, PropAddr::scalar(p))? {
         Value::Object(v) => Ok(*v),
         other => Err(script(format!("{}.{name} holds {}, not an object", ow_attr::eval::class_path(space, o), other.kind_name()))),
@@ -363,7 +384,8 @@ fn required_object_field(space: &ObjectSpace, o: ObjRef, name: &str) -> Result<O
 
 /// Optional scalar bool field `name` on `o`: `Ok(None)` when undeclared, enforces `PropKind::Bool` + `array_dim == 1`
 /// whenever declared.
-fn optional_bool_field(space: &ObjectSpace, o: ObjRef, name: &str) -> Result<Option<bool>, VmError> {
+fn optional_bool_field(vm: &Vm, o: ObjRef, name: &str) -> Result<Option<bool>, VmError> {
+    let space = &vm.space;
     let class = space.heap.get(o)?.class;
     let Some((p, kind)) = scalar_prop(space, class, name)? else {
         return Ok(None);
@@ -375,6 +397,7 @@ fn optional_bool_field(space: &ObjectSpace, o: ObjRef, name: &str) -> Result<Opt
             kind.kind_name()
         )));
     }
+    checked_skip(vm, o, name)?;
     match space.read(o, PropAddr::scalar(p))? {
         Value::Bool(b) => Ok(Some(*b)),
         other => Err(script(format!("{}.{name} holds {}, not a bool", ow_attr::eval::class_path(space, o), other.kind_name()))),
@@ -399,7 +422,7 @@ fn derives_from_path(space: &ObjectSpace, class: ClassId, path: &str) -> bool {
     false
 }
 
-/// Resolves the `SourceActor` for `this` via `AActor::GetAController` across all 322 `Engine.Actor` classes
+/// Resolves the `SourceActor` for `this` via `Actor.GetAController` across all 322 `Engine.Actor` classes
 /// (`NATIVE_PHASELOCK_TARGET_AND_ACTOR_TRACE_GAPS.md` §3.2, UNVERIFIED):
 /// - `Engine.Controller` subtree: resident `this.Pawn` if non-null, else `this`;
 /// - any other `Engine.Actor` subclass: `this`;
@@ -415,7 +438,7 @@ fn resolve_trace_source(vm: &Vm, this: ObjRef) -> Result<ObjRef, VmError> {
             break;
         };
         if controller == Some(cid) {
-            if let Some(pawn) = required_object_field(space, this, "Pawn")? {
+            if let Some(pawn) = required_object_field(vm, this, "Pawn")? {
                 resident(vm, pawn, "the actor")?;
                 return Ok(pawn);
             }
@@ -472,7 +495,7 @@ fn prepare_miss_hit_info(vm: &Vm, info_arg: &Value) -> Result<Value, VmError> {
         }
     };
     resident(vm, engine, "the engine")?;
-    let default_phys_mat = required_object_field(space, engine, "DefaultPhysMaterial")?;
+    let default_phys_mat = required_object_field(vm, engine, "DefaultPhysMaterial")?;
     if let Some(pm) = default_phys_mat {
         resident(vm, pm, "the physical material")?;
     }
@@ -671,7 +694,7 @@ fn preflight(c: &NativeCall<'_>, this: ObjRef) -> Result<(ObjRef, Query, Prepare
         None
     };
 
-    // Step 4, T3 (§3.2): `AActor::GetAController` across all 322 `Actor` classes.
+    // Step 4, T3 (§3.2): `Actor.GetAController` across all 322 `Actor` classes.
     let source = resolve_trace_source(vm, this)?;
 
     // Step 5, T4.
@@ -681,11 +704,11 @@ fn preflight(c: &NativeCall<'_>, this: ObjRef) -> Result<(ObjRef, Query, Prepare
     // The defaults (note section 1), read from the resident receiver.
     let start = match start {
         Some(s) => s,
-        None => vector(space, &own_field(space, this, "Location")?, "Location")?,
+        None => vector(space, &own_field(vm, this, "Location")?, "Location")?,
     };
     let trace_actors = match trace_actors {
         Some(b) => b,
-        None => match own_field(space, this, "bCollideActors")? {
+        None => match own_field(vm, this, "bCollideActors")? {
             Value::Bool(b) => b,
             other => return Err(script(format!("bCollideActors is a {}, not a bool", other.kind_name()))),
         },
@@ -742,7 +765,7 @@ fn owner_chain_reaches(vm: &Vm, start: ObjRef, target: ObjRef) -> Result<bool, V
         if space.prop(class, "Owner").is_none() {
             return Ok(false);
         }
-        let Some(next) = required_object_field(space, cur, "Owner")? else {
+        let Some(next) = required_object_field(vm, cur, "Owner")? else {
             return Ok(false);
         };
         if next == target {
@@ -760,19 +783,20 @@ fn owner_chain_reaches(vm: &Vm, start: ObjRef, target: ObjRef) -> Result<bool, V
 /// Evaluates read source-aware owner and primitive filters (`NATIVE_PHASELOCK_TARGET_AND_ACTOR_TRACE_GAPS.md` §3.4,
 /// UNVERIFIED) when bounds meet `region`. Returns `Ok(true)` iff the candidate is provably skipped (a miss).
 fn candidate_filtered_out(
-    space: &ObjectSpace,
+    vm: &Vm,
     part: ObjRef,
     owner: ObjRef,
     source: ObjRef,
     q: &Query,
 ) -> Result<bool, VmError> {
+    let space = &vm.space;
     // Primitive BulletListener skip (unless TRACE_BULLET_LISTENERS is set).
-    if q.flags & TRACE_BULLET_LISTENERS == 0 && optional_bool_field(space, part, "BulletListener")? == Some(true) {
+    if q.flags & TRACE_BULLET_LISTENERS == 0 && optional_bool_field(vm, part, "BulletListener")? == Some(true) {
         return Ok(true);
     }
     // Primitive BlockZeroExtent / BlockNonZeroExtent check when declared.
     let block_extent = if q.extent == [0.0; 3] { "BlockZeroExtent" } else { "BlockNonZeroExtent" };
-    if optional_bool_field(space, part, block_extent)? == Some(false) {
+    if optional_bool_field(vm, part, block_extent)? == Some(false) {
         return Ok(true);
     }
 
@@ -784,7 +808,7 @@ fn candidate_filtered_out(
     let is_blocking_vol = derives_from_path(space, owner_class, "Engine.BlockingVolume");
     let is_volume = is_physics_vol || is_blocking_vol || derives_from_path(space, owner_class, "Engine.Volume");
     if is_volume {
-        if optional_bool_field(space, owner, "bPawnsOnly")? == Some(true)
+        if optional_bool_field(vm, owner, "bPawnsOnly")? == Some(true)
             && !derives_from_path(space, source_class, "Engine.Pawn")
         {
             return Ok(true);
@@ -792,14 +816,14 @@ fn candidate_filtered_out(
         if is_physics_vol && (q.flags & TRACE_PHYSICS_VOLUMES != 0) {
             return Ok(false);
         }
-        let world_geom = optional_bool_field(space, owner, "bWorldGeometry")?;
+        let world_geom = optional_bool_field(vm, owner, "bWorldGeometry")?;
         if world_geom == Some(true) && (q.flags & WORLD_GEOMETRY != 0) {
             return Ok(false);
         }
         if !is_physics_vol
             && !is_blocking_vol
             && derives_from_path(space, source_class, "Engine.Projectile")
-            && optional_bool_field(space, owner, "bBlockProjectiles")? == Some(false)
+            && optional_bool_field(vm, owner, "bBlockProjectiles")? == Some(false)
         {
             return Ok(true);
         }
@@ -821,11 +845,11 @@ fn candidate_filtered_out(
 
     // Pawn rules: `bIgnoreAllTraces` and `PAWNS` / `bStationary` flags.
     if derives_from_path(space, owner_class, "Engine.Pawn") {
-        if optional_bool_field(space, owner, "bIgnoreAllTraces")? == Some(true) {
+        if optional_bool_field(vm, owner, "bIgnoreAllTraces")? == Some(true) {
             return Ok(true);
         }
         if q.flags & PAWNS == 0 {
-            if let Some(stationary) = optional_bool_field(space, owner, "bStationary")?
+            if let Some(stationary) = optional_bool_field(vm, owner, "bStationary")?
                 && !(stationary && q.flags & OTHER_ACTORS != 0)
             {
                 return Ok(true);
@@ -840,7 +864,7 @@ fn candidate_filtered_out(
         .classes
         .get_layout(owner_class)
         .is_some_and(|l| matches!(l.path().as_str(), "Engine.Actor" | "Engine.StaticMeshActor" | "Engine.Brush"));
-    if is_actor_row && q.flags & OTHER_ACTORS == 0 && optional_bool_field(space, owner, "bWorldGeometry")? == Some(false) {
+    if is_actor_row && q.flags & OTHER_ACTORS == 0 && optional_bool_field(vm, owner, "bWorldGeometry")? == Some(false) {
         return Ok(true);
     }
 
@@ -910,15 +934,18 @@ fn answer(vm: &Vm, source: ObjRef, q: &Query) -> Result<TraceAnswer, VmError> {
                 continue;
             }
             resident(vm, actor, "the actor")?;
+            checked_skip(vm, actor, "bDeleteMe")?;
             if is_destroyed(space, actor)? {
                 continue;
             }
             let class = space.heap.get(actor)?.class;
             let mut parts: Vec<ObjRef> = Vec::new();
             if space.prop(class, "CollisionComponent").is_some() {
+                checked_skip(vm, actor, "CollisionComponent")?;
                 parts.extend(object(space, actor, "CollisionComponent")?);
             }
             if space.prop(class, "Components").is_some() {
+                checked_skip(vm, actor, "Components")?;
                 for c in objects(space, actor, "Components")?.into_iter().flatten() {
                     if !parts.contains(&c) {
                         parts.push(c);
@@ -944,6 +971,7 @@ fn answer(vm: &Vm, source: ObjRef, q: &Query) -> Result<TraceAnswer, VmError> {
                     }
                 }
                 resident(vm, part, "the component")?;
+                checked_skip(vm, part, "Owner")?;
                 let owner = owner_of(space, part, actor)?;
                 resident(vm, owner, "the actor")?;
                 // Bidirectional Owner-chain exclusion (§3.4).
@@ -955,11 +983,11 @@ fn answer(vm: &Vm, source: ObjRef, q: &Query) -> Result<TraceAnswer, VmError> {
                 }
                 let terrain_part = is_terrain(actor)? || is_terrain(owner)?;
                 if terrain_part {
-                    // `ATerrain::ShouldTrace` tests only the terrain trace bit (8192).
+                    // Terrain trace filtering tests only the terrain trace bit (8192).
                     if q.flags & TERRAIN == 0 {
                         continue;
                     }
-                } else if !collide_flag(space, part, "CollideActors")? || !collide_flag(space, owner, "bCollideActors")? {
+                } else if !collide_flag(vm, part, "CollideActors")? || !collide_flag(vm, owner, "bCollideActors")? {
                     continue;
                 }
                 let Some(bounds) = model.actor_bounds(space, part)? else {
@@ -971,7 +999,7 @@ fn answer(vm: &Vm, source: ObjRef, q: &Query) -> Result<TraceAnswer, VmError> {
                 if !bounds.meets(&region) {
                     continue;
                 }
-                if !terrain_part && candidate_filtered_out(space, part, owner, source, q)? {
+                if !terrain_part && candidate_filtered_out(vm, part, owner, source, q)? {
                     continue;
                 }
                 let rule = if terrain_part { TERRAIN_HANDLING } else { SOURCE_FILTERS };
@@ -997,7 +1025,8 @@ fn answer(vm: &Vm, source: ObjRef, q: &Query) -> Result<TraceAnswer, VmError> {
 
 /// The scalar bool `name` on `o` (NATIVE_ACTOR_TRACE.md section 5): its class must declare it as one scalar bool
 /// (`array_dim == 1`, not an int, not a static bool array), else a `VmError::Script` naming the class.
-fn collide_flag(space: &ObjectSpace, o: ObjRef, name: &str) -> Result<bool, VmError> {
+fn collide_flag(vm: &Vm, o: ObjRef, name: &str) -> Result<bool, VmError> {
+    let space = &vm.space;
     let class = space.heap.get(o)?.class;
     let path = || space.classes.layout(class).path().to_string();
     let Some(p) = space.prop(class, name) else {
@@ -1006,6 +1035,7 @@ fn collide_flag(space: &ObjectSpace, o: ObjRef, name: &str) -> Result<bool, VmEr
     if !space.classes.decl(p).is_some_and(|d| matches!(d.kind, PropKind::Bool) && d.array_dim == 1) {
         return Err(script(format!("{} declares {name} as something other than a bool", path())));
     }
+    checked_skip(vm, o, name)?;
     match space.read(o, PropAddr::scalar(p))? {
         Value::Bool(b) => Ok(*b),
         other => Err(script(format!("{}.{name} holds {}, not a bool", path(), other.kind_name()))),
