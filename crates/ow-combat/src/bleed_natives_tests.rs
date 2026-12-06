@@ -3750,3 +3750,77 @@ fn clear_all_status_effects_missing_kernel_preflight_callback_arrays_and_live_de
         Err(VmError::Script { message, .. }) if message.contains("underflow")
     ));
 }
+
+/// Sol r4 regression: commit step 3 in `ClearAllStatusEffects` must check live `Owner` BEFORE scanning
+/// `ActiveStatusEffects` definitions for den stats. When `OnDurationEnd` inserts an effect whose
+/// `StatusEffectDefinition` is an unloaded stand-in handle onto a player-owned or ownerless component, step 3 skips
+/// den-specific definition reads and step 4 clears `ActiveStatusEffects` cleanly without returning `NotRead`.
+#[test]
+fn clear_all_status_effects_non_ai_owner_skips_live_den_def_reads_on_unloaded_callback_effect() {
+    use ow_vm::api::NativePack;
+
+    for is_player_owned in [true, false] {
+        let mut x = fx(ParityMode::Off);
+        ow_behavior::kernel::natives::Pack.register(&mut x.vm).unwrap();
+
+        let comp = make(&mut x.vm, x.status_comp, "NonAiComp");
+        let owner_opt = if is_player_owned {
+            Some(make(&mut x.vm, x.willow_player_pawn, "PlayerOwner"))
+        } else {
+            None
+        };
+        set(&mut x.vm, comp, "Owner", Value::Object(owner_opt)).unwrap();
+
+        let burn_def = make(&mut x.vm, x.status_effect_def, "InitialBurn");
+        let beh_cb = make(&mut x.vm, x.behavior_cls, "InsertUnloadedBeh");
+        let unloaded_def = x
+            .vm
+            .space
+            .alloc_stand_in(
+                x.status_effect_def,
+                "UnloadedCbEffectDef",
+                Origin::Default { class: x.status_effect_def },
+            )
+            .unwrap();
+
+        set(&mut x.vm, burn_def, "StatusEffectType", Value::Byte(1)).unwrap();
+        set(&mut x.vm, burn_def, "OnDurationEnd", Value::array(vec![Value::Object(Some(beh_cb))])).unwrap();
+        let burn_row = Value::structure(x.active_effect_sid, vec![Value::Object(Some(burn_def))]);
+        let unloaded_row = Value::structure(x.active_effect_sid, vec![Value::Object(Some(unloaded_def))]);
+        set(&mut x.vm, comp, "ActiveStatusEffects", Value::array(vec![burn_row])).unwrap();
+
+        let f_ab = x
+            .vm
+            .find_method(x.behavior_cls, "ApplyBehavior", None)
+            .unwrap()
+            .expect("Behavior_StatusEnd.ApplyBehavior");
+        x.vm.register_native_for(
+            f_ab,
+            Rc::new(move |c| {
+                let cls = c.vm.space.heap.get(comp)?.class;
+                let p_act = c.vm.space.prop(cls, "ActiveStatusEffects").unwrap();
+                c.vm.space
+                    .write(comp, PropAddr::scalar(p_act), Value::array(vec![unloaded_row.clone()]))?;
+                Ok(Value::None)
+            }),
+        )
+        .unwrap();
+
+        let loads_before = x.vm.defs.load_transitions();
+        x.vm.call(x.f_clear_status, Some(comp), vec![]).unwrap();
+        assert_eq!(
+            x.vm.defs.load_transitions(),
+            loads_before,
+            "must not load the unloaded callback effect def"
+        );
+        assert_eq!(
+            get(&mut x.vm, comp, "ActiveStatusEffects").unwrap(),
+            Some(Value::array(vec![])),
+            "step 4 must still clear callback-inserted ActiveStatusEffects (is_player_owned={is_player_owned})"
+        );
+        assert_eq!(
+            get(&mut x.vm, comp, "bStatusEffectsCleared").unwrap(),
+            Some(Value::Bool(true))
+        );
+    }
+}

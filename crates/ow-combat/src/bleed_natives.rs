@@ -1005,15 +1005,16 @@ pub(crate) fn commit_clear_all_status_effects(
             vm.call(func_id, Some(mgr), args)?;
         }
     }
-    // Commit step 3 (§2.1 step 5): derive live ClearDenStats directly from post-callback ActiveStatusEffects and
-    // Owner (not gated on the initial plan), so effects added or removed by earlier callbacks—including across pawns
-    // during ResetAI—properly decrement den stats before step 4 clears the array (any refusal wraps via partial writes).
-    let live_den_stats = live_den_stats_from_active_status_effects(vm, plan.comp, WHAT)?;
-    if !live_den_stats.is_empty() {
-        let live_owner = read_opt_obj(vm, plan.comp, "Owner", WHAT)?;
-        if let Some(o) = live_owner
-            && is_a(vm, o, "WillowGame.WillowAIPawn")?
-        {
+    // Commit step 3 (§2.1 step 5): check live Owner first, and derive live ClearDenStats from post-callback
+    // ActiveStatusEffects only when the component has a live AI owner (not gated on the initial plan, so effects
+    // added or removed by earlier callbacks—including across pawns during ResetAI—properly decrement den stats before
+    // step 4 clears the array, while player-owned and ownerless components skip den-specific definition reads).
+    let live_owner = read_opt_obj(vm, plan.comp, "Owner", WHAT)?;
+    if let Some(o) = live_owner
+        && is_a(vm, o, "WillowGame.WillowAIPawn")?
+    {
+        let live_den_stats = live_den_stats_from_active_status_effects(vm, plan.comp, WHAT)?;
+        if !live_den_stats.is_empty() {
             resident(vm, o)?;
             if let Some(live_den_plan) = preflight_remove_den_stats_for_ai_pawn(vm, o, &live_den_stats, WHAT)? {
                 commit_remove_den_stats(vm, live_den_plan, WHAT)?;
