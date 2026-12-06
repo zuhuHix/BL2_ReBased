@@ -23,17 +23,18 @@
 //! each class's implementation; a slot's children past the first are initialised again between its head and its tail.
 
 use ow_core::{DetMap, DetSet, NotYet};
-use ow_object::ids::{ClassId, NameId, ObjRef};
+use ow_object::ids::{ClassId, NameId, ObjRef, PropId};
 use ow_object::layout::PropKind;
 use ow_object::value::Value;
 use ow_vm::api::Vm;
 use ow_vm::error::VmError;
 
 use super::additive_override::{self, Reads, resident};
-use super::anim_tree_copy::{class_of, class_path, elements, object_of, read, truth, write};
-use super::body_composition::{Counters, after_writes, field, set_field};
+use super::anim_tree_copy::{class_of, class_path, elements, object_of, truth, write};
+use super::body_composition::{field, set_field};
 use super::per_bone_weights::{self, Build, MAX_BONES, too_many_bones};
 use super::skeletal::{self, ReferenceSkeleton};
+use crate::pools::{Counters, after_counted_writes};
 
 /// The original analyst note.
 pub const RECORD: &str = "docs/verification/NATIVE_ANIM_NODE_INIT.md";
@@ -210,8 +211,56 @@ fn byte_of(v: &Value) -> u8 {
     }
 }
 
-fn is_a(vm: &Vm, class: ClassId, path: &str) -> bool {
-    vm.space.classes.by_path(path).is_some_and(|base| vm.space.classes.is_child_of(class, base))
+fn check_not_skipped(vm: &Vm, o: ObjRef, prop: PropId, name: &str) -> Result<(), VmError> {
+    let mut cur = Some(o);
+    let mut hops = 0usize;
+    while let Some(at) = cur {
+        if vm.defs.is_skipped_or_inherited(&vm.space, at, prop) {
+            let class = class_of(vm, o).map(|c| class_path(vm, c)).unwrap_or_default();
+            return Err(NotYet::not_read(
+                format!("{UNIT}: {class}.{name} was skipped when decoded"),
+                RECORD_GAPS,
+            )
+            .into());
+        }
+        hops += 1;
+        if hops >= 64 {
+            break;
+        }
+        cur = vm.space.heap.get(at).ok().and_then(|x| x.archetype);
+    }
+    Ok(())
+}
+
+fn read(vm: &Vm, o: ObjRef, name: &str) -> Result<Value, VmError> {
+    let class = class_of(vm, o)?;
+    if let Some(p) = vm.space.prop(class, name) {
+        check_not_skipped(vm, o, p, name)?;
+    }
+    super::anim_tree_copy::read(vm, o, name)
+}
+
+fn is_a(vm: &Vm, class: ClassId, path: &str) -> Result<bool, VmError> {
+    let mut cur = Some(class);
+    let mut steps = 0usize;
+    while let Some(c) = cur.filter(|_| steps < 256) {
+        steps += 1;
+        let Some(l) = vm.space.classes.get_layout(c) else {
+            return Ok(false);
+        };
+        if l.path().as_str().eq_ignore_ascii_case(path) {
+            return Ok(true);
+        }
+        if !l.is_defined() {
+            return Err(NotYet::not_read(
+                format!("{UNIT}: class {} is not defined (ancestry cannot be resolved)", l.path().as_str()),
+                RECORD_GAPS,
+            )
+            .into());
+        }
+        cur = l.super_class();
+    }
+    Ok(false)
 }
 
 fn has_prop(vm: &Vm, o: ObjRef, name: &str) -> Result<bool, VmError> {
@@ -391,7 +440,7 @@ fn owner_implements_simple_anim_player(vm: &Vm, owner: ObjRef) -> Result<bool, V
     let Some(iface) = vm.space.classes.by_path(SIMPLE_ANIM_PLAYER_INTERFACE) else {
         return Ok(false);
     };
-    if vm.space.classes.is_child_of(class, iface) {
+    if vm.is_child_checked(class, iface)? {
         return Ok(true);
     }
     let code = vm.defs.code();
@@ -643,7 +692,7 @@ fn collect_sequences(vm: &Vm, root: ObjRef) -> Result<Vec<ObjRef>, VmError> {
             continue;
         }
         let c = class_of(vm, cur)?;
-        if is_a(vm, c, "Engine.AnimNodeSequence") {
+        if is_a(vm, c, "Engine.AnimNodeSequence")? {
             out.push(cur);
         }
         if let Some(ch_val) = opt_read(vm, cur, "Children")? {
@@ -818,14 +867,14 @@ fn preflight_event_lookup(vm: &Vm, o: ObjRef, name: &str) -> Result<bool, VmErro
     Ok(true)
 }
 
-/// Preflights `bPlayActiveChild` child residency and `ReplayAnim`/`PlayAnim` lookup for `AnimNodeBlendList::SetActiveChild`.
+/// Preflights `bPlayActiveChild` child residency and `ReplayAnim`/`PlayAnim` lookup for `AnimNodeBlendList.SetActiveChild`.
 fn preflight_blend_list_replay(vm: &Vm, node: ObjRef, children: &[Value], child_index: i32) -> Result<(), VmError> {
     if !opt_bool(vm, node, "bPlayActiveChild")? || children.is_empty() {
         return Ok(());
     }
     let ci = usize::try_from(child_index).ok().filter(|&i| i < children.len()).unwrap_or(0);
     if let Some(child_anim) = object_of(&field(vm, &children[ci], "Anim", "AnimBlendChild")?)
-        && is_a(vm, class_of(vm, child_anim)?, "Engine.AnimNodeSequence")
+        && is_a(vm, class_of(vm, child_anim)?, "Engine.AnimNodeSequence")?
     {
         if !resident(vm, child_anim)? {
             return Err(not_read(not_loaded(vm, child_anim)));
@@ -913,10 +962,10 @@ fn check_node(vm: &Vm, component: ObjRef, node: ObjRef, owner: Option<ObjRef>) -
                 let mut has_skel_ctrl_name = false;
                 for m in elements(&meta_val, "MetaData")? {
                     let Some(md) = object_of(&m) else { continue };
-                    if !resident(vm, md)? {
-                        return Err(not_read(not_loaded(vm, md)));
-                    }
-                    if is_a(vm, class_of(vm, md)?, "Engine.AnimMetaData_SkelControl") {
+                    if is_a(vm, class_of(vm, md)?, "Engine.AnimMetaData_SkelControl")? {
+                        if !resident(vm, md)? {
+                            return Err(not_read(not_loaded(vm, md)));
+                        }
                         for n_val in elements(&read(vm, md, "SkelControlNameList")?, "SkelControlNameList")? {
                             if let Value::Name(n) = n_val
                                 && n != NameId::NONE
@@ -1015,7 +1064,7 @@ fn check_node(vm: &Vm, component: ObjRef, node: ObjRef, owner: Option<ObjRef>) -
                     let cur_w = float(&field(vm, slot, "Weight", "AnimBlendChild")?);
                     if cur_w > 1e-5 || i32::try_from(i).ok() == Some(target) {
                         if let Some(child) = object_of(&field(vm, slot, "Anim", "AnimBlendChild")?)
-                            && is_a(vm, class_of(vm, child)?, "Engine.AnimNodeSequence")
+                            && is_a(vm, class_of(vm, child)?, "Engine.AnimNodeSequence")?
                         {
                             if !resident(vm, child)? {
                                 return Err(not_read(not_loaded(vm, child)));
@@ -1201,7 +1250,12 @@ fn check_node(vm: &Vm, component: ObjRef, node: ObjRef, owner: Option<ObjRef>) -
                 }
                 for br in elements(&field(vm, m, "BranchList", "PerBoneMaskInfo")?, "BranchList")? {
                     field(vm, &br, "BoneName", "BranchInfo")?;
-                    field(vm, &br, "PerBoneWeightIncrease", "BranchInfo")?;
+                    let inc = float(&field(vm, &br, "PerBoneWeightIncrease", "BranchInfo")?);
+                    if !inc.is_finite() {
+                        return Err(script(format!(
+                            "AnimNode_MultiBlendPerBone: PerBoneWeightIncrease is not finite ({inc})"
+                        )));
+                    }
                 }
                 for rule in elements(&field(vm, m, "WeightRuleList", "PerBoneMaskInfo")?, "WeightRuleList")? {
                     for side in ["FirstNode", "SecondNode"] {
@@ -1218,7 +1272,7 @@ fn check_node(vm: &Vm, component: ObjRef, node: ObjRef, owner: Option<ObjRef>) -
             let blend_time = float(&read(vm, node, "BlendTime")?);
             preflight_blend_time_finite(vm, &children, blend_time)?;
             let aim = match object_of(&read(vm, component, "Owner")?) {
-                Some(o) if is_a(vm, class_of(vm, o)?, super::pawn_meshes::WILLOW_PAWN) => {
+                Some(o) if is_a(vm, class_of(vm, o)?, super::pawn_meshes::WILLOW_PAWN)? => {
                     if !resident(vm, o)? {
                         return Err(not_read(not_loaded(vm, o)));
                     }
@@ -1268,10 +1322,10 @@ fn check_node(vm: &Vm, component: ObjRef, node: ObjRef, owner: Option<ObjRef>) -
                     break;
                 }
                 let child_class = class_of(vm, child)?;
-                if is_a(vm, child_class, "Engine.AnimNodeSequence") {
+                if is_a(vm, child_class, "Engine.AnimNodeSequence")? {
                     field(vm, last, "bIsAdditive", "AnimBlendChild")?;
                     break;
-                } else if is_a(vm, child_class, "Engine.AnimNodeBlendBase") {
+                } else if is_a(vm, child_class, "Engine.AnimNodeBlendBase")? {
                     cur = child;
                 } else {
                     break;
@@ -1446,7 +1500,7 @@ fn preflight_blend_time_finite(vm: &Vm, children: &[Value], blend_time: f32) -> 
     Ok(())
 }
 
-/// `AnimNodeBlendList::SetActiveChild(ChildIndex, BlendTime)` (`NATIVE_ANIM_NODE_INIT_GAPS.md` section 5.1).
+/// `AnimNodeBlendList.SetActiveChild(ChildIndex, BlendTime)` (`NATIVE_ANIM_NODE_INIT_GAPS.md` section 5.1).
 fn set_active_child_blend_list(
     vm: &mut Vm,
     component: ObjRef,
@@ -1508,14 +1562,14 @@ fn set_active_child_blend_list(
     if opt_bool(vm, node, "bPlayActiveChild")?
         && n > 0
         && let Some(child_anim) = object_of(&field(vm, &list[ci], "Anim", "AnimBlendChild")?)
-        && is_a(vm, class_of(vm, child_anim)?, "Engine.AnimNodeSequence")
+        && is_a(vm, class_of(vm, child_anim)?, "Engine.AnimNodeSequence")?
     {
         invoke_replay_anim(vm, child_anim)?;
     }
     Ok(())
 }
 
-/// `AnimNodeSlot::SetTargetAnim(ChildIndex, BlendTime)` (`NATIVE_ANIM_NODE_INIT_GAPS.md` section 5.2).
+/// `AnimNodeSlot.SetTargetAnim(ChildIndex, BlendTime)` (`NATIVE_ANIM_NODE_INIT_GAPS.md` section 5.2).
 fn set_target_anim_slot(
     vm: &mut Vm,
     component: ObjRef,
@@ -1574,7 +1628,7 @@ fn set_target_anim_slot(
             if (eff == 0.0 || cur_w == 0.0) && (cur_w > 1e-5 || i32::try_from(i).ok() == Some(old_target)) {
                 set_field(vm, slot, "Weight", Value::Float(0.0), "AnimBlendChild")?;
                 if let Some(child) = object_of(&field(vm, slot, "Anim", "AnimBlendChild")?)
-                    && is_a(vm, class_of(vm, child)?, "Engine.AnimNodeSequence")
+                    && is_a(vm, class_of(vm, child)?, "Engine.AnimNodeSequence")?
                     && opt_bool(vm, child, "bCauseActorAnimEnd")?
                 {
                     write(vm, child, "bCauseActorAnimEnd", Value::Bool(false))?;
@@ -1708,10 +1762,10 @@ fn write_d(vm: &mut Vm, component: ObjRef, node: ObjRef, path: &str) -> Result<(
                 let mut to_remove: Vec<ObjRef> = Vec::new();
                 for m in elements(&meta_val, "MetaData")? {
                     let Some(md) = object_of(&m) else { continue };
-                    if !resident(vm, md)? {
-                        continue;
-                    }
-                    if is_a(vm, class_of(vm, md)?, "Engine.AnimMetaData_SkelControl") {
+                    if is_a(vm, class_of(vm, md)?, "Engine.AnimMetaData_SkelControl")? {
+                        if !resident(vm, md)? {
+                            continue;
+                        }
                         for n_val in elements(&read(vm, md, "SkelControlNameList")?, "SkelControlNameList")? {
                             if let Value::Name(name) = n_val
                                 && name != NameId::NONE
@@ -1849,7 +1903,7 @@ fn write_entry_weights(vm: &mut Vm, component: ObjRef, node: ObjRef) -> Result<(
 /// implementation's steps except a slot's tail ([`write_tail`]).
 pub fn write_head(vm: &mut Vm, component: ObjRef, node: ObjRef, build: Option<&Build>) -> Result<(), VmError> {
     let before = Counters::read(vm);
-    write_head_inner(vm, component, node, build).map_err(|e| after_writes(vm, before, e))
+    write_head_inner(vm, component, node, build).map_err(|e| after_counted_writes(vm, before, e))
 }
 
 fn write_head_inner(vm: &mut Vm, component: ObjRef, node: ObjRef, build: Option<&Build>) -> Result<(), VmError> {
@@ -1968,7 +2022,7 @@ fn write_head_inner(vm: &mut Vm, component: ObjRef, node: ObjRef, build: Option<
                 let a_class = class_of(vm, a)?;
                 let has_named = prop_name.as_deref().is_some_and(|pn| vm.space.prop(a_class, pn).is_some());
                 if !has_named
-                    && (is_a(vm, a_class, "Engine.Pawn") || is_a(vm, a_class, super::pawn_meshes::WILLOW_PAWN))
+                    && (is_a(vm, a_class, "Engine.Pawn")? || is_a(vm, a_class, super::pawn_meshes::WILLOW_PAWN)?)
                     && let Some(w) = opt_read(vm, a, "Weapon")?.and_then(|v| object_of(&v))
                 {
                     actor = Some(w);
@@ -2108,11 +2162,17 @@ fn write_head_inner(vm: &mut Vm, component: ObjRef, node: ObjRef, build: Option<
         Kind::MultiBlendPerBone => {
             let owner = opt_read(vm, component, "Owner")?.and_then(|v| object_of(&v));
             if object_of(&read(vm, node, "PawnOwner")?) != owner {
-                let pawn_owner = owner.filter(|&o| {
-                    class_of(vm, o).is_ok_and(|c| {
-                        is_a(vm, c, "Engine.Pawn") || is_a(vm, c, super::pawn_meshes::WILLOW_PAWN)
-                    })
-                });
+                let pawn_owner = match owner {
+                    Some(o) => {
+                        let c = class_of(vm, o)?;
+                        if is_a(vm, c, "Engine.Pawn")? || is_a(vm, c, super::pawn_meshes::WILLOW_PAWN)? {
+                            Some(o)
+                        } else {
+                            None
+                        }
+                    }
+                    None => None,
+                };
                 write(vm, node, "PawnOwner", Value::Object(pawn_owner))?;
             }
             let n = slots(vm, node)?.len();
@@ -2161,9 +2221,13 @@ fn write_head_inner(vm: &mut Vm, component: ObjRef, node: ObjRef, build: Option<
                             Value::Name(nn) if nn != NameId::NONE => find_anim_node_local(vm, component, nn)?,
                             _ => None,
                         };
-                        let slot_found = found.filter(|&o| {
-                            class_of(vm, o).is_ok_and(|c| is_a(vm, c, "Engine.AnimNodeSlot"))
-                        });
+                        let slot_found = match found {
+                            Some(o) => {
+                                let c = class_of(vm, o)?;
+                                if is_a(vm, c, "Engine.AnimNodeSlot")? { Some(o) } else { None }
+                            }
+                            None => None,
+                        };
                         set_field(vm, &mut nr, "CachedNode", Value::Object(found), "WeightNodeRule")?;
                         set_field(vm, &mut nr, "CachedSlotNode", Value::Object(slot_found), "WeightNodeRule")?;
                         set_field(vm, rule, side, nr, "WeightRule")?;
@@ -2177,7 +2241,7 @@ fn write_head_inner(vm: &mut Vm, component: ObjRef, node: ObjRef, build: Option<
             write_c(vm, component, node)?;
             let blend_time = float(&read(vm, node, "BlendTime")?);
             let aim = match object_of(&read(vm, component, "Owner")?) {
-                Some(o) if is_a(vm, class_of(vm, o)?, super::pawn_meshes::WILLOW_PAWN) => {
+                Some(o) if is_a(vm, class_of(vm, o)?, super::pawn_meshes::WILLOW_PAWN)? => {
                     opt_bool(vm, o, "bShouldUseAimAtActor")?
                 }
                 _ => false,
@@ -2235,13 +2299,13 @@ fn write_head_inner(vm: &mut Vm, component: ObjRef, node: ObjRef, build: Option<
                     break;
                 }
                 let child_class = class_of(vm, child)?;
-                if is_a(vm, child_class, "Engine.AnimNodeSequence") {
+                if is_a(vm, child_class, "Engine.AnimNodeSequence")? {
                     write(vm, node, "SeqNode", Value::Object(Some(child)))?;
                     let _ = set_field(vm, last, "bMirrorSkeleton", Value::Bool(mirror), "AnimBlendChild");
                     set_field(vm, last, "bIsAdditive", Value::Bool(additive), "AnimBlendChild")?;
                     write(vm, cur, "Children", Value::array(ch))?;
                     break;
-                } else if is_a(vm, child_class, "Engine.AnimNodeBlendBase") {
+                } else if is_a(vm, child_class, "Engine.AnimNodeBlendBase")? {
                     cur = child;
                 } else {
                     break;
@@ -2280,7 +2344,7 @@ fn write_head_inner(vm: &mut Vm, component: ObjRef, node: ObjRef, build: Option<
 /// children's.
 pub fn write_tail(vm: &mut Vm, component: ObjRef, node: ObjRef) -> Result<(), VmError> {
     let before = Counters::read(vm);
-    write_tail_inner(vm, component, node).map_err(|e| after_writes(vm, before, e))
+    write_tail_inner(vm, component, node).map_err(|e| after_counted_writes(vm, before, e))
 }
 
 fn write_tail_inner(vm: &mut Vm, component: ObjRef, node: ObjRef) -> Result<(), VmError> {

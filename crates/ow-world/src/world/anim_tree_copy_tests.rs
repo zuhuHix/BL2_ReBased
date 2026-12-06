@@ -3663,8 +3663,8 @@ fn gaps_additive_mesh_linkup_and_cache_reuse() {
     );
 }
 
-/// Section 8.5 (`set_active_child`): `AnimNodeBlendList::SetActiveChild` calls `ReplayAnim` iff `bPlayActiveChild`,
-/// and `AnimNodeSlot::SetTargetAnim` clears `bIsPlayingCustomAnim`, rebalances `Children[0].Weight`, and fires
+/// Section 8.5 (`set_active_child`): `AnimNodeBlendList.SetActiveChild` calls `ReplayAnim` iff `bPlayActiveChild`,
+/// and `AnimNodeSlot.SetTargetAnim` clears `bIsPlayingCustomAnim`, rebalances `Children[0].Weight`, and fires
 /// `OnAnimEnd(child, 0.0, 0.0)` on `Owner` when an ended sequence had `bCauseActorAnimEnd = true`.
 #[test]
 fn gaps_set_active_child_and_slot_target_anim() {
@@ -4625,4 +4625,96 @@ fn anim_node_init_audit_slot_step4_entry_weights_and_stagger_preflight() {
     let before = x.vm.space.heap.committed_writes();
     assert!(matches!(plan(&x.vm, comp2, &[stagger], None), Err(VmError::Script { .. })));
     assert_eq!(x.vm.space.heap.committed_writes(), before);
+}
+
+/// Pre-Sol hardening (#911): direct, cooked-archetype-inherited, and runtime-archetype-inherited decode-skipped
+/// `AnimNode` properties refuse write-free with `NotYet::not_read`; non-`AnimMetaData_SkelControl` unloaded metadata
+/// entries pass ancestry-before-residency without refusing; undefined class stubs refuse cleanly.
+#[test]
+fn gaps_decode_skip_ancestry_before_residency_and_stub_hardening() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use ow_defs::identity::IdentityPolicy;
+    use ow_package::testkit::{Export, ints};
+    use ow_package::testkit::script::ScriptToy;
+    use crate::world::anim_node_init::plan;
+
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "ow-world-anim-node-init-skip-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let mut t = ScriptToy::with_imports(&["Class", "BoolProperty", "IntProperty", "FloatProperty"]);
+    let object = t.class("Object", 0);
+    let comp_cls = t.class("SkeletalMeshComponent", object);
+    t.prop("Int", comp_cls, "TickTag", 0, 0);
+    let node_cls = t.class("AnimNode", object);
+    t.prop("Bool", node_cls, "bRelevant", 0, 0);
+    t.prop("Bool", node_cls, "bJustBecameRelevant", 0, 0);
+    t.prop("Float", node_cls, "NodeTotalWeight", 0, 0);
+    t.prop("Int", node_cls, "NodeTickTag", 0, 0);
+    t.prop("Bool", node_cls, "bCallScriptEventOnInit", 0, 0);
+
+    let none = t.none;
+    let mut bad_p = ints(&[0]);
+    bad_p.extend(t.p.tag("bCallScriptEventOnInit", "DelegateProperty", &[0; 12]));
+    bad_p.extend_from_slice(&none);
+    let direct_exp = t.p.add_export(node_cls, "NodeSkipped_0", bad_p);
+    let mut child_p = ints(&[0]);
+    child_p.extend_from_slice(&none);
+    t.p.add_export_with(Export {
+        archetype: direct_exp,
+        ..Export::new(node_cls, "NodeSkippedChild_0", child_p)
+    });
+    let bytes = t.p.build();
+
+    let defs = DefStore::from_synthetic(&dir, &[("Engine.upk", &bytes)], IdentityPolicy::FirstInScanOrder, ParityMode::Off).unwrap();
+    let mut vm = Vm::new(ObjectSpace::new(), defs, Rc::new(AttributeSystem::new_empty()), ParityMode::Off);
+    let comp_id = vm.find_class("Engine.SkeletalMeshComponent").unwrap();
+    let comp = vm.space.alloc(comp_id, "Comp", None, Origin::Runtime).unwrap();
+    let direct = vm.defs.find(&mut vm.space, &ObjectPath::parse("Engine.NodeSkipped_0").unwrap()).unwrap().unwrap();
+    vm.defs.ensure_loaded(&mut vm.space, direct).unwrap();
+    let cooked_child = vm.defs.find(&mut vm.space, &ObjectPath::parse("Engine.NodeSkippedChild_0").unwrap()).unwrap().unwrap();
+    vm.defs.ensure_loaded(&mut vm.space, cooked_child).unwrap();
+    let n_cls = vm.space.heap.get(direct).unwrap().class;
+    let runtime_child = vm.space.alloc(n_cls, "NodeRuntimeChild", None, Origin::Runtime).unwrap();
+    vm.space.heap.get_mut(runtime_child).unwrap().archetype = Some(direct);
+
+    for (label, node) in [
+        ("direct", direct),
+        ("cooked archetype", cooked_child),
+        ("runtime archetype", runtime_child),
+    ] {
+        let before = crate::pools::Counters::read(&vm);
+        let n = not_yet(plan(&vm, comp, &[node], None).unwrap_err());
+        assert_eq!(n.missing, Missing::NotRead, "{label}: {n}");
+        assert!(n.what.contains("bCallScriptEventOnInit") && n.what.contains("skipped"), "{label}: {n}");
+        assert_eq!(crate::pools::Counters::read(&vm), before, "{label}: write-free");
+    }
+
+    // Ancestry before residency on MetaData: an unloaded non-AnimMetaData_SkelControl entry passes cleanly.
+    let mut x = Fx::new();
+    let o = PropKind::Object { class: x.object };
+    let _skel_md_cls = class(&mut x.vm, "Engine.AnimMetaData_SkelControl", x.object, &[("SkelControlNameList", arr(PropKind::Name))]);
+    let other_md_cls = class(&mut x.vm, "Engine.AnimMetaData_Other", x.object, &[("Dummy", PropKind::Int)]);
+    let anim_seq_base = x.vm.space.classes.by_path("Engine.AnimSequence").unwrap();
+    let seq_cls = class(&mut x.vm, "Test.ToyAnimSequenceMeta", anim_seq_base, &[("MetaData", arr(o.clone()))]);
+    let old_seq = x.vm.space.alloc(seq_cls, "OldSeq", None, Origin::Runtime).unwrap();
+    let unloaded_other_md = x.vm.space.alloc_stand_in(other_md_cls, "UnloadedOtherMd", Origin::Default { class: other_md_cls }).unwrap();
+    x.set(old_seq, "MetaData", Value::array(vec![Value::Object(Some(unloaded_other_md))]));
+    let comp_fx = x.component();
+    let seq_node = x.obj(SEQUENCE);
+    x.set(seq_node, "AnimSeq", Value::Object(Some(old_seq)));
+    plan(&x.vm, comp_fx, &[seq_node], None).expect("unloaded non-SkelControl metadata must pass ancestry-before-residency");
+
+    // Undefined class stub on MetaData entry refuses cleanly (does not silently evaluate as false).
+    let stub_cls = x.vm.space.classes.declare("Test.UndefinedMetaDataStub").unwrap();
+    let stub_md = x.vm.space.alloc(other_md_cls, "StubMd", None, Origin::Runtime).unwrap();
+    x.set(old_seq, "MetaData", Value::array(vec![Value::Object(Some(stub_md))]));
+    x.vm.space.heap.get_mut(stub_md).unwrap().class = stub_cls;
+    assert!(plan(&x.vm, comp_fx, &[seq_node], None).is_err(), "undefined class stub must refuse");
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
