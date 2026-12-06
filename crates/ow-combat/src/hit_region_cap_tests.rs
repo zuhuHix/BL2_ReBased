@@ -738,3 +738,100 @@ fn audit_lazy_provider_on_non_lethal_hit_and_lazy_non_willow_controller_noop() {
     let lazy_ctrl = x2.vm.space.alloc_stand_in(ctrl_cls, "LazyCtrl", Origin::Default { class: ctrl_cls }).unwrap();
     assert_eq!(x2.hit_by(10.0, 100.0, Some(lazy_ctrl), None).unwrap(), 0.0);
 }
+
+/// Pre-Sol hardening (PR #962):
+/// 1. Unloaded non-consumer victim returns `Ok(None)` without residency refusal (ancestry before residency).
+/// 2. Direct and inherited skipped-decode tags (`DefStore::is_skipped_or_inherited`) on `bTrackDamage` refuse
+///    write-free with typed `NotRead` in `plan_cap` (while a clean child override succeeds).
+#[test]
+fn pre_sol_hardening_ancestry_order_and_skipped_tags() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use ow_core::{ObjectPath, ParityMode};
+    use ow_defs::DefStore;
+    use ow_defs::identity::IdentityPolicy;
+    use ow_object::heap::ObjectSpace;
+    use ow_package::testkit::Export;
+    use ow_package::testkit::reflect::Declarations;
+
+    // 1. Unloaded non-consumer victim checks ancestry before residency.
+    let mut x = fx();
+    let actor_cls = x.class("Engine.Actor");
+    let lazy_actor = x.vm.space.alloc_stand_in(actor_cls, "LazyActor", Origin::Default { class: actor_cls }).unwrap();
+    assert!(plan_cap(&x.vm, lazy_actor, x.region, None, None, 10.0, 100.0, 100.0).unwrap().is_none());
+
+    // 2. Direct and inherited skipped-decode tags on bTrackDamage -> NotRead write-free.
+    static SKIP_N: AtomicU32 = AtomicU32::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "ow_hit_region_skip_{}_{}",
+        std::process::id(),
+        SKIP_N.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let core_pkg = {
+        let mut d = Declarations::new(&[]);
+        let obj = d.cls("Object", 0);
+        d.default_object(obj, "Object");
+        d.build()
+    };
+    let wg_pkg = {
+        let mut d = Declarations::new(&["Bool"]);
+        let core_imp = d.p.add_import("Core", "Package", 0, "Core");
+        let obj_imp = d.p.add_import("Core", "Class", core_imp, "Object");
+        let reg_cls = d.cls("HitRegionDefinition", obj_imp);
+        d.prop("Bool", reg_cls, "bTrackDamage", 0);
+        d.default_object(reg_cls, "HitRegionDefinition");
+        let none = d.none;
+
+        let mut arch_body = 0i32.to_le_bytes().to_vec();
+        // Type mismatch (`IntProperty` for declared `BoolProperty`) causes DefStore to skip bTrackDamage.
+        arch_body.extend(d.p.tag("bTrackDamage", "IntProperty", &1i32.to_le_bytes()));
+        arch_body.extend_from_slice(&none);
+        let arch_idx = d.p.add_export(reg_cls, "ArchSkippedRegion", arch_body);
+
+        let mut inh_body = 0i32.to_le_bytes().to_vec();
+        inh_body.extend_from_slice(&none);
+        let mut inh = Export::new(reg_cls, "ChildInheritedRegion", inh_body);
+        inh.archetype = arch_idx;
+        d.p.add_export_with(inh);
+
+        let mut clean_body = 0i32.to_le_bytes().to_vec();
+        clean_body.extend(d.p.bool_tag("bTrackDamage", false));
+        clean_body.extend_from_slice(&none);
+        let mut clean = Export::new(reg_cls, "ChildCleanRegion", clean_body);
+        clean.archetype = arch_idx;
+        d.p.add_export_with(clean);
+
+        d.build()
+    };
+    std::fs::write(dir.join("Core.upk"), core_pkg).unwrap();
+    std::fs::write(dir.join("WillowGame.upk"), wg_pkg).unwrap();
+
+    let defs = DefStore::open(dir.clone(), IdentityPolicy::FirstInScanOrder, ParityMode::Off).unwrap();
+    let mut vm = Vm::new(
+        ObjectSpace::new(),
+        defs,
+        std::rc::Rc::new(ow_attr::registry::AttributeSystem::new_empty()),
+        ParityMode::Off,
+    );
+    let direct = vm.defs.find(&mut vm.space, &ObjectPath::parse("WillowGame.ArchSkippedRegion").unwrap()).unwrap().unwrap();
+    let inherited = vm.defs.find(&mut vm.space, &ObjectPath::parse("WillowGame.ChildInheritedRegion").unwrap()).unwrap().unwrap();
+    let clean = vm.defs.find(&mut vm.space, &ObjectPath::parse("WillowGame.ChildCleanRegion").unwrap()).unwrap().unwrap();
+    let obj_cls = vm.space.classes.by_path("Core.Object").unwrap();
+    let victim = vm.space.alloc(obj_cls, "Victim", None, Origin::Runtime).unwrap();
+
+    for (label, reg) in [("direct skipped", direct), ("inherited skipped", inherited)] {
+        match plan_cap(&vm, victim, reg, None, None, 10.0, 100.0, 100.0) {
+            Err(VmError::NotYet(n)) => {
+                assert_eq!(n.missing, Missing::NotRead, "{label}: {n:?}");
+                assert!(n.what.contains("bTrackDamage"), "{label}: {n:?}");
+            }
+            Err(other) => panic!("{label}: expected NotRead, got {other:?}"),
+            Ok(_) => panic!("{label}: expected NotRead, got Ok"),
+        }
+    }
+    assert!(plan_cap(&vm, victim, clean, None, None, 10.0, 100.0, 100.0).unwrap().is_none());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

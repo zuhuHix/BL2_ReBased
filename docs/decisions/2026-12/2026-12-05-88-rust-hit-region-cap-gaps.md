@@ -7,10 +7,12 @@ remains **UNVERIFIED** in the running game (no live `bl-sdk` session was run).
 
 ### Decision
 
-Close all **6 / 6** remaining `NotRead` stops (`HR1`–`HR6`) in `crates/ow-combat/src/hit_region_cap.rs` in
+Close all **6 / 6** previously-tracked `NotRead` stops (`HR1`–`HR6`) in `crates/ow-combat/src/hit_region_cap.rs` in
 `ParityMode::Off` (and wire `damage_type` / `hit_location` pass-through in `crates/ow-combat/src/damage.rs`) while
-leaving `ParityMode::Reference` unchanged, adding `0` `native_shadows()`, leaving `0` `NotRead` stops in
-`hit_region_cap.rs`, and keeping `crates/ow-world/src/actors/component_attach.rs` untouched:
+adding Off `DefStore::is_skipped_or_inherited` `NotRead` guards on every semantic property read (including
+`RecentDamageEvents[6]` while keeping write-only `bNetDirty` schema-only), enforcing ancestry-before-residency in
+`plan_cap_with` and `is_player_actor`, leaving `ParityMode::Reference` unchanged, adding `0` `native_shadows()`, and
+keeping `crates/ow-world/src/actors/component_attach.rs` untouched:
 
 1. **3-family `IHitRegionConsumer` dispatch and `GetHealthValuesForOwner` (`HR1`):**
    - Accept `WillowGame.WillowPawn`, `WillowGame.WillowVehicle`, and `WillowGame.WillowInteractiveObject` (and all

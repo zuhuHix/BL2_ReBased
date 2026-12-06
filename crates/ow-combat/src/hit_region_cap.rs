@@ -42,7 +42,7 @@
 //! `CurrentPlayerRecentDamageEventIndex` / `bNetDirty` updates in [`commit_cap`] (with `after_partial_writes` on any
 //! error after the first write).
 
-use ow_core::NotYet;
+use ow_core::{NotYet, ParityMode};
 use ow_object::ids::{ClassId, ObjRef, PropAddr, PropId, StructId};
 use ow_object::layout::PropKind;
 use ow_object::value::Value;
@@ -88,15 +88,34 @@ fn resident(vm: &Vm, o: ObjRef) -> Result<(), VmError> {
     Ok(())
 }
 
-/// Scalar (`array_dim == 1`) property `name` on `o`: its `PropId`, value, and declared `PropKind`.
-fn read_scalar(vm: &Vm, o: ObjRef, name: &str) -> Result<(PropId, Value, PropKind), VmError> {
+/// Scalar (`array_dim == 1`) property `name` on `o`: its `PropId` and declared `PropKind` (schema only).
+fn read_scalar_schema(vm: &Vm, o: ObjRef, name: &str) -> Result<(PropId, PropKind), VmError> {
     let class = vm.space.heap.get(o)?.class;
     let p = vm.space.prop(class, name).ok_or_else(|| bad(WHAT, format!("{} declares no {name}", path(vm, o))))?;
     let d = vm.space.classes.decl(p).ok_or_else(|| bad(WHAT, format!("{name} undeclared")))?;
     if d.array_dim != 1 {
         return Err(bad(WHAT, format!("{name} is a fixed array of {}, not a scalar property", d.array_dim)));
     }
-    Ok((p, vm.space.read(o, PropAddr::scalar(p))?.clone(), d.kind.clone()))
+    Ok((p, d.kind.clone()))
+}
+
+fn check_not_skipped(vm: &Vm, o: ObjRef, p: PropId, name: &str) -> Result<(), VmError> {
+    if vm.parity == ParityMode::Off && vm.defs.is_skipped_or_inherited(&vm.space, o, p) {
+        return Err(NotYet::not_read(
+            format!("{WHAT}: {}'s {name} was skipped when decoded", path(vm, o)),
+            GAPS_RECORD,
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// Scalar (`array_dim == 1`) property `name` on `o`: its `PropId`, value, and declared `PropKind`, guarding against
+/// skipped-decode tags in `ParityMode::Off`.
+fn read_scalar(vm: &Vm, o: ObjRef, name: &str) -> Result<(PropId, Value, PropKind), VmError> {
+    let (p, kind) = read_scalar_schema(vm, o, name)?;
+    check_not_skipped(vm, o, p, name)?;
+    Ok((p, vm.space.read(o, PropAddr::scalar(p))?.clone(), kind))
 }
 
 fn boolean_scalar(vm: &Vm, o: ObjRef, name: &str) -> Result<bool, VmError> {
@@ -276,11 +295,12 @@ fn owner_health(vm: &Vm, victim: ObjRef, health: f32, max_health: f32) -> Result
 
 /// `Actor.IsPlayer()` for `SeqEvent_TakeHitRegionDamage` gate 6 (`bPlayerOnly`).
 fn is_player_actor(vm: &Vm, actor: ObjRef) -> Result<bool, VmError> {
-    resident(vm, actor)?;
     if is_a(vm, actor, "Engine.Controller")? {
+        resident(vm, actor)?;
         return boolean_scalar(vm, actor, "bIsPlayer");
     }
     if is_a(vm, actor, "Engine.Pawn")? {
+        resident(vm, actor)?;
         if let Some(ctrl) = object_scalar(vm, actor, "Controller")? {
             resident(vm, ctrl)?;
             return boolean_scalar(vm, ctrl, "bIsPlayer");
@@ -491,7 +511,7 @@ fn plan_wpc_damage_number(
         .ok()
         .filter(|&i| i < RECENT_DAMAGE_SLOTS)
         .ok_or_else(|| bad(WHAT, format!("CurrentPlayerRecentDamageEventIndex {idx_raw} out of range 0..{RECENT_DAMAGE_SLOTS}")))?;
-    let (net_dirty_prop, _, net_dirty_kind) = read_scalar(vm, ctrl, "bNetDirty")?;
+    let (net_dirty_prop, net_dirty_kind) = read_scalar_schema(vm, ctrl, "bNetDirty")?;
     if !matches!(net_dirty_kind, PropKind::Bool) {
         return Err(bad(WHAT, format!("bNetDirty is declared as {net_dirty_kind:?}, not a bool")));
     }
@@ -520,6 +540,7 @@ fn plan_wpc_damage_number(
         }
     }
 
+    check_not_skipped(vm, ctrl, recent_prop, "RecentDamageEvents")?;
     let mut slots: Vec<Value> = Vec::with_capacity(RECENT_DAMAGE_SLOTS);
     for i in 0..RECENT_DAMAGE_SLOTS {
         slots.push(vm.space.read(ctrl, PropAddr::element(recent_prop, i as u32))?.clone());
@@ -676,10 +697,10 @@ pub fn plan_cap_with(
     if !boolean_scalar(vm, r, "bTrackDamage")? {
         return Ok(None);
     }
-    resident(vm, victim)?;
     if !is_hit_region_consumer(vm, victim)? {
         return Ok(None);
     }
+    resident(vm, victim)?;
     let Some(helper) = object_scalar(vm, victim, "MyHitRegionHelper")? else {
         return Ok(None);
     };
