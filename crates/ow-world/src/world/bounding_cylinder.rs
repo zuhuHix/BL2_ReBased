@@ -11,10 +11,13 @@
 //! 1. **The body, by the receiver's exact class:** main's `placement::PAWN_RULE_CLASSES` take the pawn rule,
 //!    `Engine.NavigationPoint` the navigation-point rule, `Engine.Actor` and `WillowGame.WillowPickup` the actor default.
 //!    Any other class is refusal **C**, main's "the bounding-cylinder rule of <class>" on main's record.
-//! 2. **Template or live**, from the heap `Origin` of the receiver and of every object on its outer chain
-//!    ([`template`]), read-only and asked only where it is used. A class default anywhere on the chain wins: a
-//!    template. Otherwise an export or resource stand-in anywhere on the chain (the receiver included) is refusal
-//!    **T**. Only a chain made wholly of run-time objects is live.
+//! 2. **Template or live**, from the heap `Origin` and recorded export `ObjectFlags` of the receiver and of every
+//!    object on its outer chain ([`template`]; `NATIVE_IS_TEMPLATE_FLAGS.md`, UNVERIFIED in game), read-only and asked
+//!    only where it is used. A class default anywhere on the chain wins: a template. An export or resource stand-in
+//!    with recorded `object_flags` tests `(flags & RF_TEMPLATE_MASK) != 0` (`RF_ClassDefaultObject |
+//!    RF_ArchetypeObject`, `0x600`): non-zero is a template, zero continues up the outer chain. An export or resource
+//!    stand-in without recorded `object_flags` (e.g. an import or synthetic stand-in) is refusal **T** unless a
+//!    template ancestor wins first.
 //! 3. **The pawn rule:** a `CylinderComponent` that differs from the `CollisionComponent`, on a template, and set,
 //!    answers that component's `CollisionRadius` and `CollisionHeight`. Otherwise the actor default. No class test is
 //!    made on the component.
@@ -62,7 +65,7 @@
 
 use std::rc::Rc;
 
-use ow_core::{DetSet, NotYet};
+use ow_core::{DetSet, NotYet, ParityMode};
 use ow_object::heap::{ObjectSpace, Origin};
 use ow_object::ids::ObjRef;
 use ow_object::value::Value;
@@ -161,11 +164,19 @@ fn get_bounding_cylinder(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
             message: "the function does not declare two out arguments".to_string(),
         });
     }
-    // Both destinations are checked before either write, so a bad height destination cannot leave the radius written
-    // (review r1 of #660, item 1).
+    // Both destinations are checked before either write, and strict ancestor/descendant alias overlap (for example,
+    // a local array and one of its elements) is rejected before writing so a bad height destination cannot leave the
+    // radius written (review r1 of #660, item 1; review r1 of #898, item 4). Equal destinations (such as two outs
+    // aliasing the same scalar float) are kept, with `height` winning last.
     let (radius, height) = (Value::Float(radius), Value::Float(height));
     c.check_out(0, &radius)?;
     c.check_out(1, &height)?;
+    if c.out_aliases_strictly_overlap(0, 1) {
+        return Err(VmError::Script {
+            function: NATIVE.to_string(),
+            message: "overlapping out arguments (one aliases inside the other)".to_string(),
+        });
+    }
     c.set_out(0, radius)?;
     c.set_out(1, height)?;
     Ok(Value::None)
@@ -199,7 +210,7 @@ pub fn answer(vm: &Vm, this: ObjRef) -> Result<(f32, f32), VmError> {
             let cylinder = object(space, this, "CylinderComponent")?;
             let collision = object(space, this, "CollisionComponent")?;
             if cylinder != collision
-                && template(space, this)?
+                && template(vm, this)?
                 && let Some(c) = cylinder
             {
                 return cylinder_of(vm, c);
@@ -214,17 +225,20 @@ pub fn answer(vm: &Vm, this: ObjRef) -> Result<(f32, f32), VmError> {
     }
 }
 
-/// Step 2: whether `this` is a template. The game tests the receiver and every object on its outer chain for the
-/// class-default and archetype flags, and the port reads that chain from heap origins, read-only (heap reads only, no
-/// load, no write):
-/// - a class default anywhere on the chain: a template;
-/// - otherwise an export or a resource stand-in on the chain (the receiver included): refusal T, because it could be
-///   a placed object or an archetype (the port keeps no archetype flag);
-/// - otherwise (every object on the chain made at run time): live.
-///
-/// A run-time object is not enough on its own: VM `new` can give it any outer, a template among them (a recheck of
-/// #595). UNVERIFIED in the running game.
-fn template(space: &ObjectSpace, this: ObjRef) -> Result<bool, VmError> {
+/// Step 2: whether `this` is a template (`NATIVE_IS_TEMPLATE_FLAGS.md`; UNVERIFIED in the running game). Walks
+/// `this` and each successive `outer` read-only (heap reads only, no load, no write):
+/// - `Origin::Default` anywhere on the chain: a template (`RF_ClassDefaultObject`);
+/// - `Origin::Export` / `Origin::Resource` with recorded `object_flags`: non-zero `(flags & RF_TEMPLATE_MASK)`
+///   (`RF_ClassDefaultObject | RF_ArchetypeObject`, `0x600`) is a template; zero continues walking `outer` (and when
+///   `outer` is `None`, checks `package_outer_template` recorded from the package export table so unloaded stand-ins
+///   under a template ancestor still resolve as templates without loading);
+/// - `Origin::Export` / `Origin::Resource` without recorded `object_flags` (or with `outer == None` and unknown
+///   `package_outer_template`), or any unknown origin: marks `unknown` and continues walking so a template ancestor
+///   still wins; if the chain ends without matching, returns refusal **T**;
+/// - `Origin::Runtime`: neither template bit is set on the object itself; continues walking `outer`.
+fn template(vm: &Vm, this: ObjRef) -> Result<bool, VmError> {
+    let space = &vm.space;
+    let off = vm.parity == ParityMode::Off;
     let mut seen: DetSet<ObjRef> = DetSet::new();
     let mut unknown = false;
     let mut cursor = Some(this);
@@ -234,7 +248,21 @@ fn template(space: &ObjectSpace, this: ObjRef) -> Result<bool, VmError> {
         match obj.origin {
             Origin::Default { .. } => return Ok(true),
             Origin::Runtime => {}
-            // An export, a resource stand-in, or any origin the heap adds later.
+            Origin::Export { .. } | Origin::Resource { .. } if off => {
+                match obj.object_flags {
+                    Some(flags) if (flags & ow_package::tables::RF_TEMPLATE_MASK) != 0 => return Ok(true),
+                    Some(_) => {}
+                    None => unknown = true,
+                }
+                if obj.outer.is_none() {
+                    match obj.package_outer_template {
+                        Some(true) => return Ok(true),
+                        Some(false) => {}
+                        None => unknown = true,
+                    }
+                }
+            }
+            // Reference mode (and any origin the heap adds later): keep refusal T.
             _ => unknown = true,
         }
         cursor = obj.outer;
@@ -264,7 +292,7 @@ fn actor_default(vm: &Vm, this: ObjRef) -> Result<(f32, f32), VmError> {
             continue;
         }
         resident(vm, c)?;
-        if template(space, this)? {
+        if template(vm, this)? {
             // #595's template path: bAttached, CollideActors, the skip check, the component check, then the bounds,
             // which the port does not compute for a template: L.
             if !flag(space, c, "bAttached")? || !flag(space, c, "CollideActors")? || declared_flag(space, c, SKIP_FIELD)? {

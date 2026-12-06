@@ -585,6 +585,11 @@ impl ClassTable {
         Ok(id)
     }
 
+    /// Whether `path` passes [`ClassTable::define`]'s path validation (valid [`ObjectPath`] syntax).
+    pub fn is_valid_path(path: &str) -> bool {
+        parse_path(path).is_ok()
+    }
+
     /// Defines the class at `path` (declaring it if needed) with super class `super_` (already defined) and its own
     /// declarations in order. Checks every id the declarations name, that `array_dim` is at least 1, that no two own
     /// declarations share a name, and any attribute companions given.
