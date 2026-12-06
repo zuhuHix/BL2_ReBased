@@ -1121,3 +1121,126 @@ fn willow_population_master_skips_slotless_non_wgri_worldinfo_gri() {
     let s0 = x.vm.space.read(wpm, PropAddr { prop: p_slots, index: 0 }).unwrap();
     assert_eq!(s0.as_struct().unwrap().fields[1], Value::Int(-1));
 }
+
+#[test]
+fn off_skipped_globals_properties_and_undefined_stub_refuse_cleanly() {
+    use ow_package::testkit::Export;
+    use ow_package::testkit::reflect::Declarations;
+
+    // 1. Direct and inherited skipped-decode tags on TheGlobalsDefinition refuse with typed NotRead,
+    // while a clean whole-slot child override succeeds.
+    let dir = std::env::temp_dir().join(format!(
+        "ow-inventory-globals-skipped-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let gearbox_pkg = {
+        let mut d = Declarations::new(&["Object", "Int"]);
+        let object = d.cls("Object", 0);
+        let gdef = d.cls("GearboxGlobalsDefinition", object);
+        let gglobals = d.cls("GearboxGlobals", object);
+        d.prop("Object", gglobals, "TheGlobalsDefinition", gdef);
+        d.p.build()
+    };
+    let willow_pkg = {
+        let mut d = Declarations::new(&["Object", "Int", "Str"]);
+        let gf = d.p.add_import("Core", "Package", 0, "GearboxFramework");
+        let gdef = d.p.add_import("Core", "Class", gf, "GearboxGlobalsDefinition");
+        let gglobals = d.p.add_import("Core", "Class", gf, "GearboxGlobals");
+        let wdef = d.cls("GlobalsDefinition", gdef);
+        d.prop("Int", wdef, "Marker", 0);
+        let wglobals = d.cls("WillowGlobals", gglobals);
+        d.prop("Str", wglobals, "DefaultGlobalsDefinitionName", 0);
+
+        let def_body = {
+            let mut b = 0i32.to_le_bytes().to_vec();
+            b.extend_from_slice(&d.none);
+            b
+        };
+        let def_id = d.p.add_export(wdef, "LiveGlobalsDef", def_body);
+
+        // CDO with skipped-decode tag on TheGlobalsDefinition (IntProperty vs ObjectProperty).
+        let mut bad_cdo = 0i32.to_le_bytes().to_vec();
+        bad_cdo.extend_from_slice(&d.p.tag("TheGlobalsDefinition", "IntProperty", &1i32.to_le_bytes()));
+        bad_cdo.extend_from_slice(&d.none);
+        let bad_cdo_id = d.p.add_export(wglobals, "Default__WillowGlobals", bad_cdo);
+
+        // Child inheriting bad_cdo without overriding TheGlobalsDefinition.
+        let mut inh_body = 0i32.to_le_bytes().to_vec();
+        inh_body.extend_from_slice(&d.none);
+        let mut inh_exp = Export::new(wglobals, "Globals_Inherited", inh_body);
+        inh_exp.archetype = bad_cdo_id;
+        d.p.add_export_with(inh_exp);
+
+        // Child inheriting bad_cdo with a clean whole-slot ObjectProperty override on TheGlobalsDefinition.
+        let mut clean_body = 0i32.to_le_bytes().to_vec();
+        clean_body.extend_from_slice(&d.p.tag("TheGlobalsDefinition", "ObjectProperty", &def_id.to_le_bytes()));
+        clean_body.extend_from_slice(&d.none);
+        let mut clean_exp = Export::new(wglobals, "Globals_CleanOverride", clean_body);
+        clean_exp.archetype = bad_cdo_id;
+        d.p.add_export_with(clean_exp);
+
+        d.p.build()
+    };
+    let defs = DefStore::from_synthetic(
+        &dir,
+        &[
+            ("GearboxFramework.upk", gearbox_pkg.as_slice()),
+            ("WillowGame.upk", willow_pkg.as_slice()),
+        ],
+        IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+    )
+    .unwrap();
+    let mut vm = Vm::new(
+        ObjectSpace::new(),
+        defs,
+        Rc::new(AttributeSystem::new_empty()),
+        ParityMode::Off,
+    );
+    let _ = vm.find_class(GEARBOX_GLOBALS_DEFINITION).unwrap();
+    let _ = vm.find_class(GLOBALS_DEFINITION_CLASS).unwrap();
+    let cdo = vm
+        .defs
+        .find(&mut vm.space, &ObjectPath::parse("WillowGame.Default__WillowGlobals").unwrap())
+        .unwrap()
+        .unwrap();
+    let inh = vm
+        .defs
+        .find(&mut vm.space, &ObjectPath::parse("WillowGame.Globals_Inherited").unwrap())
+        .unwrap()
+        .unwrap();
+    let clean = vm
+        .defs
+        .find(&mut vm.space, &ObjectPath::parse("WillowGame.Globals_CleanOverride").unwrap())
+        .unwrap()
+        .unwrap();
+    let live_def = vm
+        .defs
+        .find(&mut vm.space, &ObjectPath::parse("WillowGame.LiveGlobalsDef").unwrap())
+        .unwrap()
+        .unwrap();
+    let _ = vm.defs.ensure_loaded(&mut vm.space, live_def).unwrap();
+
+    let err_cdo = globals_definition(&mut vm, cdo, "test").unwrap_err();
+    assert!(matches!(&err_cdo, VmError::NotYet(n) if n.missing == Missing::NotRead), "{err_cdo:?}");
+    let err_inh = globals_definition(&mut vm, inh, "test").unwrap_err();
+    assert!(matches!(&err_inh, VmError::NotYet(n) if n.missing == Missing::NotRead), "{err_inh:?}");
+    assert_eq!(globals_definition(&mut vm, clean, "test").unwrap(), live_def);
+
+    // 2. A slotless stand-in GlobalsDefinition is rejected as unready (NotPorted) rather than returned.
+    let gd_cls = vm.find_class(GLOBALS_DEFINITION_CLASS).unwrap();
+    let cold_gd = vm
+        .space
+        .alloc_stand_in(gd_cls, "ColdGD_0", Origin::Default { class: gd_cls })
+        .unwrap();
+    assert!(is_unready(&vm, cold_gd));
+    let p_gd = vm.space.prop(vm.space.heap.get(clean).unwrap().class, "TheGlobalsDefinition").unwrap();
+    vm.space.write(clean, PropAddr::scalar(p_gd), Value::Object(Some(cold_gd))).unwrap();
+    let err_cold = globals_definition(&mut vm, clean, "test").unwrap_err();
+    assert!(matches!(&err_cold, VmError::NotYet(n) if n.missing == Missing::NotPorted), "{err_cold:?}");
+
+    drop(vm);
+    let _ = std::fs::remove_dir_all(&dir);
+}

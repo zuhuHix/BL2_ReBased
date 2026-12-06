@@ -234,6 +234,7 @@ pub fn pickup_list(vm: &Vm, globals: ObjRef, what: &str) -> Result<Vec<Value>, V
         Some((PropKind::Array(inner), 1)) if matches!(**inner, PropKind::Object { .. }) => {}
         other => return Err(bad(what, format!("PickupList is declared as {other:?}, not a dynamic array of objects"))),
     }
+    check_not_skipped(vm, globals, p, "PickupList", what)?;
     match vm.space.read(globals, PropAddr::scalar(p))? {
         Value::Array(a) => Ok(a.as_ref().clone()),
         other => Err(bad(what, format!("PickupList holds {}, not an array", other.kind_name()))),
@@ -248,6 +249,7 @@ pub fn rarity_bands(vm: &Vm, definition: ObjRef, what: &str) -> Result<Vec<(i32,
     }
     let class = vm.space.heap.get(definition)?.class;
     let p = rarity_schema(vm, class, what)?;
+    check_not_skipped(vm, definition, p, "RarityLevelColors", what)?;
     let entries = match vm.space.read(definition, PropAddr::scalar(p))? {
         Value::Array(a) => a.as_ref().clone(),
         other => return Err(bad(what, format!("RarityLevelColors holds {}, not an array", other.kind_name()))),
@@ -394,12 +396,28 @@ fn resident_or_absent(vm: &mut Vm, path: &str) -> Result<Option<ClassId>, VmErro
     }
 }
 
-/// Whether `o` is not loaded, failed to load, or short of its declared class slots.
+/// Whether `o` is not loaded, failed to load, has an undefined class stub, or is short of its declared class slots.
 fn is_unready(vm: &Vm, o: ObjRef) -> bool {
     let short = vm.space.heap.get(o).is_ok_and(|x| {
-        vm.space.classes.get_layout(x.class).is_none_or(|l| x.slots.len() < l.slot_count() as usize)
+        vm.space
+            .classes
+            .get_layout(x.class)
+            .is_none_or(|l| !l.is_defined() || x.slots.len() < l.slot_count() as usize)
     });
     vm.defs.is_unloaded(&vm.space, o) || vm.defs.is_failed(&vm.space, o) || short
+}
+
+/// In `ParityMode::Off`, refuses with typed `NotYet { NotRead }` when `p` on `o` (or inherited from its
+/// archetype/CDO chain) was skipped during decode.
+fn check_not_skipped(vm: &Vm, o: ObjRef, p: PropId, field: &str, what: &str) -> Result<(), VmError> {
+    if vm.parity == ParityMode::Off && vm.defs.is_skipped_or_inherited(&vm.space, o, p) {
+        return Err(NotYet::not_read(
+            format!("{what}: {}.{field} was skipped when decoded", ow_attr::eval::class_path(&vm.space, o)),
+            RECORD_GAPS,
+        )
+        .into());
+    }
+    Ok(())
 }
 
 fn definition_of_class(vm: &Vm, d: ObjRef, class: ClassId) -> Result<ObjRef, VmError> {
@@ -413,6 +431,10 @@ fn first_load() -> VmError {
 /// The validated holder's definition: None is the first load, a handle not loaded yet the lazy load (review r1 of
 /// #476).
 fn held_definition(vm: &Vm, globals: ObjRef, what: &str) -> Result<ObjRef, VmError> {
+    let class = vm.space.heap.get(globals)?.class;
+    if let Some(p) = vm.space.prop(class, "TheGlobalsDefinition") {
+        check_not_skipped(vm, globals, p, "TheGlobalsDefinition", what)?;
+    }
     // The validated holder first (review r1 of #476): None is the first load.
     let Some(d) = object_of(&required(vm, globals, "TheGlobalsDefinition", what)?, what)? else {
         return Err(first_load());
@@ -450,6 +472,7 @@ fn scalar_prop(vm: &Vm, o: ObjRef, name: &str, want: &str, fits: fn(&PropKind) -
 
 fn scalar_str(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<String, VmError> {
     let p = scalar_prop(vm, o, name, "string", |k| matches!(k, PropKind::Str), what)?;
+    check_not_skipped(vm, o, p, name, what)?;
     match vm.space.read(o, PropAddr::scalar(p))? {
         Value::Str(s) => Ok(s.to_string()),
         other => Err(bad(what, format!("{name} holds {}, not a string", other.kind_name()))),
@@ -458,6 +481,7 @@ fn scalar_str(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<String, VmEr
 
 fn scalar_object_prop(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<(PropId, Option<ObjRef>), VmError> {
     let p = scalar_prop(vm, o, name, "object", |k| matches!(k, PropKind::Object { .. }), what)?;
+    check_not_skipped(vm, o, p, name, what)?;
     match vm.space.read(o, PropAddr::scalar(p))? {
         Value::Object(r) => Ok((p, *r)),
         other => Err(bad(what, format!("{name} holds {}, not an object", other.kind_name()))),
@@ -466,6 +490,7 @@ fn scalar_object_prop(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<(Pro
 
 fn scalar_byte_prop(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<(PropId, u8), VmError> {
     let p = scalar_prop(vm, o, name, "byte", |k| matches!(k, PropKind::Byte { .. }), what)?;
+    check_not_skipped(vm, o, p, name, what)?;
     match vm.space.read(o, PropAddr::scalar(p))? {
         Value::Byte(b) => Ok((p, *b)),
         other => Err(bad(what, format!("{name} holds {}, not a byte", other.kind_name()))),
@@ -474,6 +499,7 @@ fn scalar_byte_prop(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<(PropI
 
 fn scalar_int_prop(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<(PropId, i32), VmError> {
     let p = scalar_prop(vm, o, name, "int", |k| matches!(k, PropKind::Int), what)?;
+    check_not_skipped(vm, o, p, name, what)?;
     match vm.space.read(o, PropAddr::scalar(p))? {
         Value::Int(i) => Ok((p, *i)),
         other => Err(bad(what, format!("{name} holds {}, not an int", other.kind_name()))),
@@ -489,6 +515,7 @@ fn scalar_object_array(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<Vec
         |k| matches!(k, PropKind::Array(inner) if matches!(inner.as_ref(), PropKind::Object { .. })),
         what,
     )?;
+    check_not_skipped(vm, o, p, name, what)?;
     let Value::Array(items) = vm.space.read(o, PropAddr::scalar(p))? else {
         return Err(bad(what, format!("{name} does not hold an array")));
     };
@@ -549,160 +576,173 @@ fn get_globals_definition(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
         return Err(NotYet::not_ported(format!("{WHAT}: globals object is not loaded"), RECORD_GAPS).into());
     }
     let before = write_marks(c.vm);
-    let gearbox = c.vm.find_class(GEARBOX_GLOBALS_DEFINITION).map_err(|e| after_writes_if(write_marks(c.vm) != before, e))?;
-    let gd_class = c.vm.find_class(GLOBALS_DEFINITION_CLASS).map_err(|e| after_writes_if(write_marks(c.vm) != before, e))?;
-    declared_reference_to(c.vm, globals, "TheGlobalsDefinition", Some(gearbox), GEARBOX_GLOBALS_DEFINITION, WHAT)?;
-    let (holder_prop, current) = scalar_object_prop(c.vm, globals, "TheGlobalsDefinition", WHAT)?;
-    if let Some(d) = current
-        && c.vm.space.classes.is_child_of(c.vm.space.heap.get(d)?.class, gd_class)
-    {
-        if is_unready(c.vm, d) {
-            return Err(after_writes_if(write_marks(c.vm) != before, lazy_definition()));
+    let result = (|| -> Result<Value, VmError> {
+        let gearbox = c.vm.find_class(GEARBOX_GLOBALS_DEFINITION)?;
+        let gd_class = c.vm.find_class(GLOBALS_DEFINITION_CLASS)?;
+        declared_reference_to(c.vm, globals, "TheGlobalsDefinition", Some(gearbox), GEARBOX_GLOBALS_DEFINITION, WHAT)?;
+        let (holder_prop, current) = scalar_object_prop(c.vm, globals, "TheGlobalsDefinition", WHAT)?;
+        if let Some(d) = current {
+            let d_class = c.vm.space.heap.get(d)?.class;
+            if !c.vm.space.classes.get_layout(d_class).is_some_and(|l| l.is_defined()) {
+                return Err(lazy_definition());
+            }
+            if c.vm.space.classes.is_child_of(d_class, gd_class) {
+                if is_unready(c.vm, d) {
+                    return Err(lazy_definition());
+                }
+                return Ok(Value::Object(Some(d)));
+            }
         }
-        return Ok(Value::Object(Some(d)));
-    }
 
-    // First-load branch (TheGlobalsDefinition is None or not a GlobalsDefinition).
-    let def_name = scalar_str(c.vm, globals, "DefaultGlobalsDefinitionName", WHAT)?;
-    let loaded: Option<ObjRef> = if def_name.is_empty() {
-        None
-    } else if let Ok(path) = ObjectPath::parse(&def_name) {
-        match c.vm.defs.find(&mut c.vm.space, &path) {
-            Ok(Some(obj)) => {
-                c.vm.log.extend(c.vm.defs.take_log());
-                if c.vm.defs.is_unloaded(&c.vm.space, obj) {
-                    let res = c.vm.defs.ensure_loaded(&mut c.vm.space, obj);
+        // First-load branch (TheGlobalsDefinition is None or not a GlobalsDefinition).
+        let def_name = scalar_str(c.vm, globals, "DefaultGlobalsDefinitionName", WHAT)?;
+        let loaded: Option<ObjRef> = if def_name.is_empty() {
+            None
+        } else if let Ok(path) = ObjectPath::parse(&def_name) {
+            match c.vm.defs.find(&mut c.vm.space, &path) {
+                Ok(Some(obj)) => {
                     c.vm.log.extend(c.vm.defs.take_log());
-                    if let Err(e) = res {
-                        let wrote = write_marks(c.vm) != before;
-                        if matches!(&e, ow_defs::store::DefError::Store(ow_package::store::StoreError::PackageNotFound { .. })) {
-                            return Err(after_writes_if(
-                                wrote,
-                                NotYet::not_ported(
+                    if c.vm.defs.is_unloaded(&c.vm.space, obj) {
+                        let res = c.vm.defs.ensure_loaded(&mut c.vm.space, obj);
+                        c.vm.log.extend(c.vm.defs.take_log());
+                        if let Err(e) = res {
+                            if matches!(
+                                &e,
+                                ow_defs::store::DefError::Store(ow_package::store::StoreError::PackageNotFound { .. })
+                            ) {
+                                return Err(NotYet::not_ported(
                                     format!("{WHAT}: package for DefaultGlobalsDefinitionName '{def_name}' is not loaded"),
                                     RECORD_GAPS,
                                 )
-                                .into(),
-                            ));
+                                .into());
+                            }
+                            return Err(VmError::from(e));
                         }
-                        return Err(after_writes_if(wrote, VmError::from(e)));
+                    }
+                    if is_unready(c.vm, obj) {
+                        return Err(lazy_definition());
+                    }
+                    if c.vm.space.classes.is_child_of(c.vm.space.heap.get(obj)?.class, gd_class) {
+                        Some(obj)
+                    } else {
+                        None
                     }
                 }
-                if is_unready(c.vm, obj) {
-                    let wrote = write_marks(c.vm) != before;
-                    return Err(after_writes_if(wrote, lazy_definition()));
-                }
-                if c.vm.space.classes.is_child_of(c.vm.space.heap.get(obj)?.class, gd_class) {
-                    Some(obj)
-                } else {
+                Ok(None) => {
+                    c.vm.log.extend(c.vm.defs.take_log());
+                    if c.vm.defs.packages().paths_named(path.package()).is_empty() {
+                        return Err(NotYet::not_ported(
+                            format!("{WHAT}: package for DefaultGlobalsDefinitionName '{def_name}' is not loaded"),
+                            RECORD_GAPS,
+                        )
+                        .into());
+                    }
                     None
                 }
-            }
-            Ok(None) => {
-                c.vm.log.extend(c.vm.defs.take_log());
-                let wrote = write_marks(c.vm) != before;
-                if c.vm.defs.packages().paths_named(path.package()).is_empty() {
-                    return Err(after_writes_if(
-                        wrote,
-                        NotYet::not_ported(
+                Err(e) => {
+                    c.vm.log.extend(c.vm.defs.take_log());
+                    if matches!(
+                        &e,
+                        ow_defs::store::DefError::Store(ow_package::store::StoreError::PackageNotFound { .. })
+                    ) {
+                        return Err(NotYet::not_ported(
                             format!("{WHAT}: package for DefaultGlobalsDefinitionName '{def_name}' is not loaded"),
                             RECORD_GAPS,
                         )
-                        .into(),
-                    ));
+                        .into());
+                    }
+                    return Err(VmError::from(e));
                 }
-                None
             }
-            Err(e) => {
-                c.vm.log.extend(c.vm.defs.take_log());
-                let wrote = write_marks(c.vm) != before;
-                if matches!(&e, ow_defs::store::DefError::Store(ow_package::store::StoreError::PackageNotFound { .. })) {
-                    return Err(after_writes_if(
-                        wrote,
-                        NotYet::not_ported(
-                            format!("{WHAT}: package for DefaultGlobalsDefinitionName '{def_name}' is not loaded"),
+        } else {
+            None
+        };
+
+        // Plan ChallengeList numbering write-free before mutating TheGlobalsDefinition or any challenge.
+        let mut planned_writes: Vec<(ObjRef, PropId, Value)> = Vec::new();
+        if let Some(def) = loaded {
+            let def_class = c.vm.space.heap.get(def)?.class;
+            if c.vm.space.prop(def_class, "ChallengeList").is_some()
+                && let (_, Some(challenge_list)) = scalar_object_prop(c.vm, def, "ChallengeList", WHAT)?
+            {
+                if is_unready(c.vm, challenge_list) {
+                    return Err(
+                        NotYet::not_ported(format!("{WHAT}: ChallengeList is not loaded"), RECORD_GAPS).into(),
+                    );
+                }
+                let challenges = scalar_object_array(c.vm, challenge_list, "PlayerChallenges", WHAT)?;
+                let mut group_idx: u16 = 0;
+                let mut one_off_idx: i32 = 0;
+                for entry in challenges.into_iter().flatten() {
+                    if is_unready(c.vm, entry) {
+                        return Err(NotYet::not_ported(
+                            format!("{WHAT}: ChallengeDefinition entry is not loaded"),
                             RECORD_GAPS,
                         )
-                        .into(),
-                    ));
-                }
-                return Err(after_writes_if(wrote, VmError::from(e)));
-            }
-        }
-    } else {
-        None
-    };
-    let wrote_loads = write_marks(c.vm) != before;
-
-    // Plan ChallengeList numbering write-free before mutating TheGlobalsDefinition or any challenge.
-    let mut planned_writes: Vec<(ObjRef, PropId, Value)> = Vec::new();
-    if let Some(def) = loaded {
-        let def_class = c.vm.space.heap.get(def)?.class;
-        if c.vm.space.prop(def_class, "ChallengeList").is_some()
-            && let (_, Some(challenge_list)) = scalar_object_prop(c.vm, def, "ChallengeList", WHAT)?
-        {
-            if is_unready(c.vm, challenge_list) {
-                return Err(after_writes_if(
-                    wrote_loads,
-                    NotYet::not_ported(format!("{WHAT}: ChallengeList is not loaded"), RECORD_GAPS).into(),
-                ));
-            }
-            let challenges = scalar_object_array(c.vm, challenge_list, "PlayerChallenges", WHAT)?;
-            let mut group_idx: u16 = 0;
-            let mut one_off_idx: i32 = 0;
-            for entry in challenges.into_iter().flatten() {
-                if is_unready(c.vm, entry) {
-                    return Err(after_writes_if(
-                        wrote_loads,
-                        NotYet::not_ported(format!("{WHAT}: ChallengeDefinition entry is not loaded"), RECORD_GAPS).into(),
-                    ));
-                }
-                let (_, ctype) = scalar_byte_prop(c.vm, entry, "ChallengeType", WHAT)?;
-                if ctype == ECT_LEVEL_OBJECT {
-                    if group_idx == 20 {
-                        group_idx = 21;
+                        .into());
                     }
-                    let (_, dlc) = scalar_object_prop(c.vm, entry, "DlcExpansion", WHAT)?;
-                    let short_name = c.vm.space.names.text(c.vm.space.heap.get(entry)?.name);
-                    if dlc.is_none() && short_name.eq_ignore_ascii_case("Fyrestone_FindChest") {
-                        continue;
+                    let (_, ctype) = scalar_byte_prop(c.vm, entry, "ChallengeType", WHAT)?;
+                    if ctype == ECT_LEVEL_OBJECT {
+                        if group_idx == 20 {
+                            group_idx = 21;
+                        }
+                        let (_, dlc) = scalar_object_prop(c.vm, entry, "DlcExpansion", WHAT)?;
+                        let short_name = c.vm.space.names.text(c.vm.space.heap.get(entry)?.name);
+                        if dlc.is_none() && short_name.eq_ignore_ascii_case("Fyrestone_FindChest") {
+                            continue;
+                        }
+                        let p_grp = scalar_prop(
+                            c.vm,
+                            entry,
+                            "LevelChallengeObjectGroupIdx",
+                            "byte",
+                            |k| matches!(k, PropKind::Byte { .. }),
+                            WHAT,
+                        )?;
+                        let val = Value::Byte(group_idx as u8);
+                        c.vm.space
+                            .heap
+                            .check_write_in(&c.vm.space.classes, entry, PropAddr::scalar(p_grp), &[], &val)
+                            .map_err(|e| bad(WHAT, e.to_string()))?;
+                        planned_writes.push((entry, p_grp, val));
+                        group_idx += 1;
+                        if group_idx > 127 {
+                            break;
+                        }
+                    } else if ctype == ECT_DESIGNER_TRIGGERED {
+                        let p_one = scalar_prop(
+                            c.vm,
+                            entry,
+                            "LevelChallengeOneOffIdx",
+                            "int",
+                            |k| matches!(k, PropKind::Int),
+                            WHAT,
+                        )?;
+                        let val = Value::Int(one_off_idx);
+                        c.vm.space
+                            .heap
+                            .check_write_in(&c.vm.space.classes, entry, PropAddr::scalar(p_one), &[], &val)
+                            .map_err(|e| bad(WHAT, e.to_string()))?;
+                        planned_writes.push((entry, p_one, val));
+                        one_off_idx = one_off_idx.wrapping_add(1);
                     }
-                    let (p_grp, _) = scalar_byte_prop(c.vm, entry, "LevelChallengeObjectGroupIdx", WHAT)?;
-                    let val = Value::Byte(group_idx as u8);
-                    c.vm.space
-                        .heap
-                        .check_write_in(&c.vm.space.classes, entry, PropAddr::scalar(p_grp), &[], &val)
-                        .map_err(|e| bad(WHAT, e.to_string()))?;
-                    planned_writes.push((entry, p_grp, val));
-                    group_idx += 1;
-                    if group_idx > 127 {
-                        break;
-                    }
-                } else if ctype == ECT_DESIGNER_TRIGGERED {
-                    let (p_one, _) = scalar_int_prop(c.vm, entry, "LevelChallengeOneOffIdx", WHAT)?;
-                    let val = Value::Int(one_off_idx);
-                    c.vm.space
-                        .heap
-                        .check_write_in(&c.vm.space.classes, entry, PropAddr::scalar(p_one), &[], &val)
-                        .map_err(|e| bad(WHAT, e.to_string()))?;
-                    planned_writes.push((entry, p_one, val));
-                    one_off_idx = one_off_idx.wrapping_add(1);
                 }
             }
         }
-    }
 
-    // Dry-run TheGlobalsDefinition write before committing anything.
-    let holder_val = Value::Object(loaded);
-    c.vm.space
-        .heap
-        .check_write_in(&c.vm.space.classes, globals, PropAddr::scalar(holder_prop), &[], &holder_val)
-        .map_err(|e| bad(WHAT, e.to_string()))?;
-    c.vm.space.write(globals, PropAddr::scalar(holder_prop), holder_val.clone())?;
-    for (obj, prop, val) in planned_writes {
-        c.vm.space.write(obj, PropAddr::scalar(prop), val)?;
-    }
-    Ok(holder_val)
+        // Dry-run TheGlobalsDefinition write before committing anything.
+        let holder_val = Value::Object(loaded);
+        c.vm.space
+            .heap
+            .check_write_in(&c.vm.space.classes, globals, PropAddr::scalar(holder_prop), &[], &holder_val)
+            .map_err(|e| bad(WHAT, e.to_string()))?;
+        c.vm.space.write(globals, PropAddr::scalar(holder_prop), holder_val.clone())?;
+        for (obj, prop, val) in planned_writes {
+            c.vm.space.write(obj, PropAddr::scalar(prop), val)?;
+        }
+        Ok(holder_val)
+    })();
+    result.map_err(|e| after_writes_if(write_marks(c.vm) != before, e))
 }
 
 // --- PopulationMaster / WillowPopulationMaster.RemoveSpawnedActor (§2.3) --------------------------------------------
@@ -899,6 +939,7 @@ fn remove_spawned_actor(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
                 WHAT,
             )?;
 
+            check_not_skipped(c.vm, master, slots_prop, "VehicleSpawnStationSlots", WHAT)?;
             let mut slot_vals: [Value; 2] = [
                 c.vm.space.read(master, PropAddr { prop: slots_prop, index: 0 })?.clone(),
                 c.vm.space.read(master, PropAddr { prop: slots_prop, index: 1 })?.clone(),
@@ -988,6 +1029,12 @@ fn remove_spawned_actor(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
                         && let (_, Some(gri)) = scalar_object_prop(c.vm, wi, "GRI", WHAT)?
                     {
                         let gri_class = c.vm.space.heap.get(gri)?.class;
+                        if !c.vm.space.classes.get_layout(gri_class).is_some_and(|l| l.is_defined()) {
+                            return Err(
+                                NotYet::not_ported(format!("{WHAT}: WorldInfo.GRI class is not loaded"), RECORD_GAPS)
+                                    .into(),
+                            );
+                        }
                         let is_wgri = c
                             .vm
                             .space
@@ -1025,6 +1072,7 @@ fn remove_spawned_actor(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
                                     |k| matches!(k, PropKind::Bool),
                                     WHAT,
                                 )?;
+                                check_not_skipped(c.vm, gri, p_psv, "PlayerSpawnedVehicles", WHAT)?;
                                 let mut changed = false;
                                 for (i, desired) in desired_vehicles.iter().enumerate() {
                                     let addr = PropAddr { prop: p_psv, index: i as u32 };
@@ -1096,6 +1144,7 @@ fn remove_spawned_actor(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
         let (sa_actor_idx, _) =
             struct_scalar_field(c.vm, sa_ty, "SpawnedActor", "object", |k| matches!(k, PropKind::Object { .. }), WHAT)?;
 
+        check_not_skipped(c.vm, master, opp_prop, "OpportunityList", WHAT)?;
         let Value::Array(orig_opps) = c.vm.space.read(master, PropAddr::scalar(opp_prop))? else {
             return Err(bad(WHAT, "OpportunityList does not hold an array"));
         };
@@ -1436,8 +1485,13 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
         (
             GET_POPULATION_MASTER,
             Rc::new(|c: &mut NativeCall<'_>| {
-                let globals = this(c, "GearboxGlobals.GetPopulationMaster")?;
-                required(c.vm, globals, "ThePopulationMaster", "GearboxGlobals.GetPopulationMaster")
+                const WHAT: &str = "GearboxGlobals.GetPopulationMaster";
+                let globals = this(c, WHAT)?;
+                let class = c.vm.space.heap.get(globals)?.class;
+                if let Some(p) = c.vm.space.prop(class, "ThePopulationMaster") {
+                    check_not_skipped(c.vm, globals, p, "ThePopulationMaster", WHAT)?;
+                }
+                required(c.vm, globals, "ThePopulationMaster", WHAT)
             }),
         ),
     ];

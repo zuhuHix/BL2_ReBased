@@ -11,8 +11,10 @@ AI-assisted (Antigravity)
 
 Close all 7 remaining runtime `NotRead` stops in `crates/ow-inventory/src/globals.rs` in `ParityMode::Off` while leaving `ParityMode::Reference` unchanged and leaving `crates/ow-inventory/src/equip/material_instances.rs` untouched (owned by a parallel lane):
 
-1. **Host class-load and residency boundaries (G1, G2, G3, G6):**
-   - Reclassify `class_named`, `ready_class`, `globals_definition_resident`, and `lazy_definition` (strengthening residency to `is_unloaded || is_failed || short/slotless`) from `NotRead` to `NotYet { NotPorted }`.
+1. **Host class-load, residency, and skipped-decode boundaries (G1, G2, G3, G6):**
+   - Reclassify `class_named`, `ready_class`, `globals_definition_resident`, and `lazy_definition` (strengthening residency to `is_unloaded || is_failed || undefined class stub || short/slotless`) from `NotRead` to `NotYet { NotPorted }`.
+   - Guard semantic and branch-driving property reads in Off (`TheGlobalsDefinition`, `DefaultGlobalsDefinitionName`, `ChallengeList`, `PlayerChallenges`, `ChallengeType`, `DlcExpansion`, `RarityLevelColors`, `PickupList`, `ThePopulationMaster`, `VehicleSpawnStationSlots`, `GRI`, `Role`, `PlayerSpawnedVehicles`, `ActiveActorCost`, `OpportunityList`, `Aspect`, `Aspects`) with `DefStore::is_skipped_or_inherited`, refusing with typed `NotYet { NotRead }` (and marking any `NotYet` after loads/writes in `GetGlobalsDefinition` with `after_partial_writes()`).
+   - Guard undefined class stubs on `TheGlobalsDefinition` and `WorldInfo.GRI` before `is_child_of` checks so unloaded stub classes refuse with `NotYet { NotPorted }`.
 2. **`WillowGlobals.GetGlobalsDefinition()` first-load and `ChallengeList` numbering (G4, G5, §2.2):**
    - Keeps the zero-write fast path when `TheGlobalsDefinition` already holds a resident `WillowGame.GlobalsDefinition` (or subclass).
    - When `TheGlobalsDefinition` is `None` or not a `GlobalsDefinition`, reads scalar string `DefaultGlobalsDefinitionName`, loads the configured `GlobalsDefinition` via `DefStore::find` / `ensure_loaded` (returning `None` for empty name or absent export in a present package; refusing with `NotYet { NotPorted }` when the package or an object handle is unavailable/unloaded, with `after_partial_writes` if loads ran), stores `TheGlobalsDefinition`, and runs exact `ChallengeList.PlayerChallenges` numbering after write-free preflight:
