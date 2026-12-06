@@ -12,16 +12,20 @@
 //!   ([`bind_add_modifier`]): the shared wrapper (`ow_inventory::equip::natives::add_modifier_native`, over `ow-attr`'s
 //!   `add_modifier_native`), with any `NotYet`'s partial-writes prefix decided by #518's three counters
 //!   ([`crate::links5_13_14::counted_prefix`]), keeping its `Missing` kind and record.
-//! - **The protection timer** (`NATIVE_DOWN_TIMERS.md`, lines 204-230):
-//!   - [`is_protection_timer_active`]: returns `WillowPlayerPawn.bIsProtectionTimerActive` (read-only).
-//!   - [`minimum_health_maintained`]: returns `WillowPlayerPawn.MinimumHealthMaintainedByProtectionTimer` (read-only).
+//! - **The protection timer** (`NATIVE_DOWN_TIMERS.md`, lines 204-230, and
+//!   `NATIVE_COMBAT_TIMERS_AND_RECENT_DAMAGE_GAPS.md` section 1, UNVERIFIED in game):
+//!   - [`is_protection_timer_active`]: returns `WillowPlayerPawn.bIsProtectionTimerActive` (read-only); classes
+//!     outside `WillowPlayerPawn` return `VmError::Script`.
+//!   - [`minimum_health_maintained`]: returns `WillowPlayerPawn.MinimumHealthMaintainedByProtectionTimer` (read-only);
+//!     classes outside `WillowPlayerPawn` return `VmError::Script`.
 //!   - [`protection_timer_elapsed`]: clears `WillowPlayerPawn.bIsProtectionTimerActive`, leaving
-//!     `MinimumHealthMaintainedByProtectionTimer` unchanged.
-//!   - [`enable_protection_timer`]: does nothing on a non-player `WillowPawn` (including `WillowAIPawn`). On a
-//!     `WillowPlayerPawn`: does nothing when `bIsProtectionTimerActive` is already true, or when the world has no
-//!     globals object or its `TheGlobalsDefinition` is None. Otherwise, after a write-free, load-free, RNG-free
-//!     preflight (declarations, residency, `Timers` service when non-static, finite positive duration and finite
-//!     health/pct), sets `bIsProtectionTimerActive = true`, arms a one-shot timer on the pawn for
+//!     `MinimumHealthMaintainedByProtectionTimer` unchanged; classes outside `WillowPlayerPawn` return `VmError::Script`.
+//!   - [`enable_protection_timer`]: does nothing on a non-player `WillowPawn` (including `WillowAIPawn`); classes
+//!     outside `WillowPawn` return `VmError::Script`. On a `WillowPlayerPawn`: does nothing when
+//!     `bIsProtectionTimerActive` is already true, or when the world has no globals object or its
+//!     `TheGlobalsDefinition` is None. Otherwise, after a write-free, load-free, RNG-free preflight (declarations,
+//!     residency, `Timers` service when non-static, finite duration — including `<= 0.0` passed unmodified as in native
+//!     — and finite health/pct), sets `bIsProtectionTimerActive = true`, arms a one-shot timer on the pawn for
 //!     `GlobalsDefinition.ProtectionTimerDurationInSeconds` calling `ProtectionTimerElapsed` (unless `bStatic`), draws
 //!     one MSVC C-runtime `rand()` from `vm.rng.crt(PROTECTION_STREAM)` (`frand_f32 = rand15 / 32767`), computes
 //!     `floor = min(current_health, 1 + rand01 * (max(max_health * pct, 1) - 1))`, and writes
@@ -33,8 +37,8 @@
 //! and matches the note's formula without inventing a fixed stand-in or adding a new `ow-core` stream variant before a
 //! hub ruling.
 
+use ow_core::ParityMode;
 use ow_core::rand::{CrtStream, frand_f32};
-use ow_core::{NotYet, ParityMode};
 use ow_object::ids::{ClassId, ObjRef, PropAddr, PropId};
 use ow_object::layout::PropKind;
 use ow_object::value::Value;
@@ -48,6 +52,8 @@ use crate::hit::bind_fn;
 
 /// The record of the protection timer rules.
 pub const RECORD: &str = "docs/verification/NATIVE_DOWN_TIMERS.md (The protection timer)";
+/// The follow-up analyst record closing all remaining `NotRead` stops in this module (UNVERIFIED in game).
+pub const RECORD_GAPS: &str = "docs/verification/NATIVE_COMBAT_TIMERS_AND_RECENT_DAMAGE_GAPS.md";
 /// The record of `AddAttributeModifier`.
 pub const RECORD_ADD_MODIFIER: &str = "docs/verification/NATIVE_ADD_ATTRIBUTE_MODIFIER.md";
 /// The timer callback function name armed by `EnableProtectionTimer`.
@@ -127,22 +133,22 @@ fn scalar_object(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<Option<Ob
 /// `WillowPlayerPawn.IsProtectionTimerActive()` (module documentation). Load-free, write-free.
 pub fn is_protection_timer_active(vm: &Vm, pawn: ObjRef) -> Result<bool, VmError> {
     const WHAT: &str = "WillowPlayerPawn.IsProtectionTimerActive";
-    resident(vm, pawn)?;
     let class = vm.space.heap.get(pawn)?.class;
     if !class_is(vm, class, WILLOW_PLAYER_PAWN) {
-        return Err(NotYet::not_read(OTHER_CLASS, RECORD).into());
+        return Err(bad(WHAT, OTHER_CLASS));
     }
+    resident(vm, pawn)?;
     scalar_bool(vm, pawn, "bIsProtectionTimerActive", WHAT)
 }
 
 /// `WillowPlayerPawn.GetMinimumHealthMaintainedByProtectionTimer()` (module documentation). Load-free, write-free.
 pub fn minimum_health_maintained(vm: &Vm, pawn: ObjRef) -> Result<f32, VmError> {
     const WHAT: &str = "WillowPlayerPawn.GetMinimumHealthMaintainedByProtectionTimer";
-    resident(vm, pawn)?;
     let class = vm.space.heap.get(pawn)?.class;
     if !class_is(vm, class, WILLOW_PLAYER_PAWN) {
-        return Err(NotYet::not_read(OTHER_CLASS, RECORD).into());
+        return Err(bad(WHAT, OTHER_CLASS));
     }
+    resident(vm, pawn)?;
     scalar_float(vm, pawn, "MinimumHealthMaintainedByProtectionTimer", WHAT)
 }
 
@@ -150,12 +156,16 @@ pub fn minimum_health_maintained(vm: &Vm, pawn: ObjRef) -> Result<f32, VmError> 
 /// `MinimumHealthMaintainedByProtectionTimer` unchanged. Load-free.
 pub fn protection_timer_elapsed(vm: &mut Vm, pawn: ObjRef) -> Result<(), VmError> {
     const WHAT: &str = "WillowPlayerPawn.ProtectionTimerElapsed";
-    resident(vm, pawn)?;
     let class = vm.space.heap.get(pawn)?.class;
     if !class_is(vm, class, WILLOW_PLAYER_PAWN) {
-        return Err(NotYet::not_read(OTHER_CLASS, RECORD).into());
+        return Err(bad(WHAT, OTHER_CLASS));
     }
+    resident(vm, pawn)?;
     let active_prop = prop_checked(vm, pawn, "bIsProtectionTimerActive", "a bool", |k| matches!(k, PropKind::Bool), WHAT)?;
+    vm.space
+        .heap
+        .check_write_in(&vm.space.classes, pawn, PropAddr::scalar(active_prop), &[], &Value::Bool(false))
+        .map_err(|e| bad(WHAT, e.to_string()))?;
     vm.space.write(pawn, PropAddr::scalar(active_prop), Value::Bool(false))?;
     Ok(())
 }
@@ -197,11 +207,11 @@ pub(crate) fn preflight_enable_with_health(
     if !duration.is_finite() {
         return Err(bad(what, "ProtectionTimerDurationInSeconds is not finite"));
     }
-    if duration <= 0.0 {
-        return Err(NotYet::not_read(NON_POSITIVE_DURATION, RECORD).into());
-    }
     if !pct.is_finite() {
         return Err(bad(what, "ProtectionTimerMaintainedMaxHealthPct is not finite"));
+    }
+    if !health.is_finite() || !max_health.is_finite() {
+        return Err(bad(what, format!("health ({health}) or max_health ({max_health}) is not finite")));
     }
     let is_static = scalar_bool(vm, pawn, "bStatic", what)?;
     if !is_static {
@@ -270,14 +280,14 @@ pub(crate) fn commit_enable(vm: &mut Vm, p: &PreparedProtectionStart) -> Result<
 /// write-free, load-free and RNG-free.
 pub fn enable_protection_timer(vm: &mut Vm, pawn: ObjRef) -> Result<(), VmError> {
     const WHAT: &str = "WillowPlayerPawn.EnableProtectionTimer";
-    resident(vm, pawn)?;
     let class = vm.space.heap.get(pawn)?.class;
     if !class_is(vm, class, WILLOW_PLAYER_PAWN) {
         if class_is(vm, class, WILLOW_PAWN) {
             return Ok(());
         }
-        return Err(NotYet::not_read(ENABLE_OTHER_CLASS, RECORD).into());
+        return Err(bad(WHAT, ENABLE_OTHER_CLASS));
     }
+    resident(vm, pawn)?;
     let _ = prop_checked(vm, pawn, "bIsProtectionTimerActive", "a bool", |k| matches!(k, PropKind::Bool), WHAT)?;
     let _ = prop_checked(
         vm,

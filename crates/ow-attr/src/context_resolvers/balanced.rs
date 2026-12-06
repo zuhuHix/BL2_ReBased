@@ -280,6 +280,74 @@ pub fn implements_interface(
         )
         .into());
     };
+    if let Some(unit) = crate::eval::load_free_unit() {
+        let code = defs.code();
+        let Some(iface_k) = space.classes.by_path(interface).and_then(|c| code.key_of(c)) else {
+            return Err(NotYet::not_read(
+                format!("{unit}: interface class {interface} is not loaded (a load is a write)"),
+                RECORD,
+            )
+            .into());
+        };
+        let implements = match code.key_of(class) {
+            Some(class_k) => match code.implements_resolved_chain(class_k, iface_k) {
+                Ok(true) => true,
+                Ok(false) => {
+                    if let Some(at) = code.interface_target_missing(class_k) {
+                        return Err(NotYet::not_read(
+                            format!(
+                                "{unit}: the interface table of {} has a missing target entry (cannot settle {interface} load-free)",
+                                code.class(at).path
+                            ),
+                            RECORD,
+                        )
+                        .into());
+                    }
+                    false
+                }
+                Err(at) => {
+                    return Err(NotYet::not_read(
+                        format!(
+                            "{unit}: the interface table of {} has an unresolved entry (resolving it is a load), asked for {interface}",
+                            code.class(at).path
+                        ),
+                        RECORD,
+                    )
+                    .into());
+                }
+            },
+            None => false,
+        };
+        if implements {
+            return Ok(true);
+        }
+        if let Some(path) = native_stand_in(space, class)
+            && defs.packages().indexed_package_count() > 0
+        {
+            let pkg = path.split('.').next().unwrap_or("");
+            if defs.packages().paths_named(pkg).is_empty() {
+                return Err(NotYet::layer_absent(
+                    format!("{who}: the package {pkg} for native stand-in class {path} is not in the store"),
+                    "ow-defs",
+                    RECORD_GAPS,
+                )
+                .into());
+            }
+            let loaded = PackageName::parse(pkg).is_ok_and(|n| defs.packages().is_loaded(&n));
+            if !loaded {
+                return Err(NotYet::not_read(
+                    format!(
+                        "{unit}: the package {pkg} for native stand-in class {path} is not loaded (a load is a write)"
+                    ),
+                    RECORD_GAPS,
+                )
+                .into());
+            }
+            return Ok(false);
+        }
+        return Ok(false);
+    }
+
     let (code, store) = defs.code_mut();
     let key = match code.find_class(store, interface) {
         Ok(key) => Some(key),
