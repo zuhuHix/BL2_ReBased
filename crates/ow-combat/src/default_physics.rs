@@ -67,7 +67,21 @@ fn bad(message: impl Into<String>) -> VmError {
 
 fn read(vm: &Vm, o: ObjRef, name: &str) -> Result<(Value, PropKind), VmError> {
     let class = vm.space.heap.get(o)?.class;
+    if vm.space.classes.get_layout(class).is_some_and(|l| !l.is_defined()) {
+        return Err(NotYet::not_read(
+            format!("{WHAT}: class {} is not defined (reading {name})", path(vm, o)),
+            RECORD,
+        )
+        .into());
+    }
     let p = vm.space.prop(class, name).ok_or_else(|| bad(format!("{} declares no {name}", path(vm, o))))?;
+    if vm.defs.is_skipped_or_inherited(&vm.space, o, p) {
+        return Err(NotYet::not_read(
+            format!("{WHAT}: skipped property {name} on {}", path(vm, o)),
+            RECORD,
+        )
+        .into());
+    }
     let kind = vm.space.classes.decl(p).map(|d| d.kind.clone()).ok_or_else(|| bad(format!("{name} undeclared")))?;
     Ok((vm.space.read(o, PropAddr::scalar(p))?.clone(), kind))
 }
@@ -246,7 +260,21 @@ struct Plan {
 
 fn scalar_bool_prop(vm: &Vm, o: ObjRef, name: &str) -> Result<(PropId, bool), VmError> {
     let class = vm.space.heap.get(o)?.class;
+    if vm.space.classes.get_layout(class).is_some_and(|l| !l.is_defined()) {
+        return Err(NotYet::not_read(
+            format!("{WHAT}: class {} is not defined (reading {name})", path(vm, o)),
+            GAPS_RECORD,
+        )
+        .into());
+    }
     let p = vm.space.prop(class, name).ok_or_else(|| bad(format!("{} declares no {name}", path(vm, o))))?;
+    if vm.defs.is_skipped_or_inherited(&vm.space, o, p) {
+        return Err(NotYet::not_read(
+            format!("{WHAT}: skipped property {name} on {}", path(vm, o)),
+            GAPS_RECORD,
+        )
+        .into());
+    }
     let decl = vm.space.classes.decl(p).ok_or_else(|| bad(format!("{name} undeclared")))?;
     if decl.array_dim != 1 || !matches!(decl.kind, PropKind::Bool) {
         return Err(bad(format!("{name} is not declared as a scalar bool")));
@@ -356,6 +384,13 @@ fn plan(vm: &Vm, pawn: ObjRef) -> Result<Option<Plan>, VmError> {
             if drain_touching {
                 let class = vm.space.heap.get(pawn)?.class;
                 if let Some(p_touch) = vm.space.prop(class, "Touching") {
+                    if vm.defs.is_skipped_or_inherited(&vm.space, pawn, p_touch) {
+                        return Err(NotYet::not_read(
+                            format!("{WHAT}: skipped property Touching on {}", path(vm, pawn)),
+                            GAPS_RECORD,
+                        )
+                        .into());
+                    }
                     let decl = vm.space.classes.decl(p_touch).ok_or_else(|| bad("Touching undeclared"))?;
                     if decl.array_dim != 1 || !matches!(&decl.kind, PropKind::Array(inner) if matches!(**inner, PropKind::Object { .. })) {
                         return Err(bad("Touching is not declared as an object array"));
@@ -372,6 +407,13 @@ fn plan(vm: &Vm, pawn: ObjRef) -> Result<Option<Plan>, VmError> {
                                 resident(vm, *other)?;
                                 let o_cls = vm.space.heap.get(*other)?.class;
                                 if let Some(op_touch) = vm.space.prop(o_cls, "Touching") {
+                                    if vm.defs.is_skipped_or_inherited(&vm.space, *other, op_touch) {
+                                        return Err(NotYet::not_read(
+                                            format!("{WHAT}: skipped property Touching on {}", path(vm, *other)),
+                                            GAPS_RECORD,
+                                        )
+                                        .into());
+                                    }
                                     let o_decl = vm.space.classes.decl(op_touch).ok_or_else(|| bad("Touching undeclared"))?;
                                     if o_decl.array_dim != 1 || !matches!(&o_decl.kind, PropKind::Array(inner) if matches!(**inner, PropKind::Object { .. })) {
                                         return Err(bad("Touching is not declared as an object array"));
@@ -439,6 +481,13 @@ fn drain_touching_pairs(vm: &mut Vm, me: ObjRef) -> Result<(), VmError> {
     let Some(p_touch) = vm.space.prop(class, "Touching") else {
         return Ok(());
     };
+    if vm.defs.is_skipped_or_inherited(&vm.space, me, p_touch) {
+        return Err(NotYet::not_read(
+            format!("{WHAT}: skipped property Touching on {}", path(vm, me)),
+            GAPS_RECORD,
+        )
+        .into());
+    }
     let mut guard = 0usize;
     while guard < 1024 {
         guard += 1;
@@ -463,6 +512,13 @@ fn drain_touching_pairs(vm: &mut Vm, me: ObjRef) -> Result<(), VmError> {
             resident(vm, other)?;
             let o_cls = vm.space.heap.get(other)?.class;
             if let Some(op_touch) = vm.space.prop(o_cls, "Touching") {
+                if vm.defs.is_skipped_or_inherited(&vm.space, other, op_touch) {
+                    return Err(NotYet::not_read(
+                        format!("{WHAT}: skipped property Touching on {}", path(vm, other)),
+                        GAPS_RECORD,
+                    )
+                    .into());
+                }
                 let o_decl = vm.space.classes.decl(op_touch).ok_or_else(|| bad("Touching undeclared"))?;
                 if o_decl.array_dim != 1 || !matches!(&o_decl.kind, PropKind::Array(inner) if matches!(**inner, PropKind::Object { .. })) {
                     return Err(bad("Touching is not declared as an object array"));

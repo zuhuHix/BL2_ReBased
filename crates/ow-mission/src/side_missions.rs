@@ -73,7 +73,21 @@ fn is_a(vm: &Vm, class: ClassId, path: &str) -> bool {
 /// Property `name` of `o`, or bad data.
 fn prop(vm: &Vm, o: ObjRef, name: &str) -> Result<Value, VmError> {
     let class = vm.space.heap.get(o)?.class;
+    if vm.space.classes.get_layout(class).is_some_and(|l| !l.is_defined()) {
+        return Err(NotYet::not_read(
+            format!("{UNIT}: class {} is not defined (reading {name})", class_path(vm, class)),
+            RECORD,
+        )
+        .into());
+    }
     let p = vm.space.prop(class, name).ok_or_else(|| script(format!("{} has no {name}", class_path(vm, class))))?;
+    if vm.defs.is_skipped_or_inherited(&vm.space, o, p) {
+        return Err(NotYet::not_read(
+            format!("{UNIT}: skipped property {name} on {}", class_path(vm, class)),
+            RECORD,
+        )
+        .into());
+    }
     Ok(vm.space.read(o, ow_object::ids::PropAddr::scalar(p))?.clone())
 }
 

@@ -78,8 +78,19 @@ fn zero_like(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<Value, VmErro
 /// `GlobalSkillManager` is declared with (`SkillEffectManager` in the installed package).
 pub fn get_skill_manager(vm: &mut Vm, game: ObjRef) -> Result<Option<ObjRef>, VmError> {
     let what = NATIVE_PATHS[0];
+    let game_class = vm.space.heap.get(game)?.class;
+    if let Some(p) = vm.space.prop(game_class, "GlobalSkillManager")
+        && vm.defs.is_skipped_or_inherited(&vm.space, game, p)
+    {
+        return Err(NotYet::not_read(format!("{what}: skipped property GlobalSkillManager"), RECORD).into());
+    }
     if let Some(m) = obj_value(what, &need(vm, game, "GlobalSkillManager")?)? {
         return Ok(Some(m));
+    }
+    if let Some(p) = vm.space.prop(game_class, "Role")
+        && vm.defs.is_skipped_or_inherited(&vm.space, game, p)
+    {
+        return Err(NotYet::not_read(format!("{what}: skipped property Role"), RECORD).into());
     }
     if byte_of(&need(vm, game, "Role")?, "Role")? != ROLE_AUTHORITY {
         return Ok(None);
@@ -108,10 +119,16 @@ pub fn deactivate_all_skills_for_instigator(
 ) -> Result<(), VmError> {
     let what = NATIVE_PATHS[1];
     let manager_class = vm.space.heap.get(manager)?.class;
+    if vm.space.classes.get_layout(manager_class).is_some_and(|l| !l.is_defined()) {
+        return Err(NotYet::not_read(format!("{what}: manager class is not defined"), GAPS_RECORD).into());
+    }
     let p_active = vm
         .space
         .prop(manager_class, "ActiveSkills")
         .ok_or_else(|| script_error(what, "the object has no property ActiveSkills"))?;
+    if vm.defs.is_skipped_or_inherited(&vm.space, manager, p_active) {
+        return Err(NotYet::not_read(format!("{what}: skipped property ActiveSkills"), GAPS_RECORD).into());
+    }
     let decl = vm
         .space
         .classes
@@ -179,10 +196,22 @@ pub fn deactivate_all_skills_for_instigator(
                 .into(),
             ));
         }
+        if vm.space.classes.get_layout(skill_class).is_some_and(|l| !l.is_defined()) {
+            return Err(mark(
+                vm,
+                NotYet::not_read(format!("{what}: skill class is not defined"), GAPS_RECORD).into(),
+            ));
+        }
         let p_inst = vm
             .space
             .prop(skill_class, "SkillInstigator")
             .ok_or_else(|| mark(vm, script_error(what, "Skill declares no SkillInstigator")))?;
+        if vm.defs.is_skipped_or_inherited(&vm.space, skill, p_inst) {
+            return Err(mark(
+                vm,
+                NotYet::not_read(format!("{what}: skipped property SkillInstigator"), GAPS_RECORD).into(),
+            ));
+        }
         let inst_decl = vm
             .space
             .classes

@@ -11,7 +11,8 @@ use ow_object::heap::ObjectSpace;
 use ow_object::ids::ObjRef;
 use ow_object::value::Value;
 
-use super::manufacturer::{definition_data_object, select};
+use super::RECORD;
+use super::manufacturer::{check_skipped_off, definition_data_object, select};
 use crate::api::{AttrError, EvalCx, ValueResolver};
 use crate::eval::{byte, field, required};
 use crate::registry::AttributeSystem;
@@ -28,6 +29,13 @@ impl ValueResolver for WeaponType {
         cx: &mut EvalCx<'_>,
     ) -> Result<f32, AttrError> {
         let entries = required(cx, resolver, "WeaponTypes")?;
+        check_skipped_off(
+            cx,
+            resolver,
+            "WeaponTypes",
+            "WeaponTypeAttributeValueResolver",
+            RECORD,
+        )?;
         let definition = definition_data_object(
             cx,
             "WeaponTypeAttributeValueResolver",
@@ -36,7 +44,11 @@ impl ValueResolver for WeaponType {
             "WeaponTypeDefinition",
         )?;
         let weapon_type = match definition {
-            Some(d) => Some(byte("WeaponType", &required(cx, d, "WeaponType")?)?),
+            Some(d) => {
+                let raw = required(cx, d, "WeaponType")?;
+                check_skipped_off(cx, d, "WeaponType", "WeaponTypeAttributeValueResolver", RECORD)?;
+                Some(byte("WeaponType", &raw)?)
+            }
             None => None,
         };
         let matches = |space: &ObjectSpace, entry: &Value| -> Result<bool, AttrError> {

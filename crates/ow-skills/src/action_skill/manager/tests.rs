@@ -146,6 +146,30 @@ fn willow_game() -> Vec<u8> {
     t.class("ToyColdGameInfo", game);
     t.class("ToyColdManager", manager);
     t.class("ToyColdSkill", skill);
+    // Direct + inherited skipped-property exports for `is_skipped_or_inherited` tests.
+    let mut skip_mgr = 0i32.to_le_bytes().to_vec();
+    skip_mgr.extend(t.p.int_tag("ActiveSkills", 1));
+    skip_mgr.extend_from_slice(&t.none);
+    let skip_mgr_idx = t
+        .p
+        .add_export_with(ow_package::testkit::Export::new(manager, "SkippedManager", skip_mgr));
+    let mut child_mgr_body = 0i32.to_le_bytes().to_vec();
+    child_mgr_body.extend_from_slice(&t.none);
+    let mut child_mgr = ow_package::testkit::Export::new(manager, "ChildSkippedManager", child_mgr_body);
+    child_mgr.archetype = skip_mgr_idx;
+    t.p.add_export_with(child_mgr);
+
+    let mut skip_skill = 0i32.to_le_bytes().to_vec();
+    skip_skill.extend(t.p.int_tag("SkillInstigator", 1));
+    skip_skill.extend_from_slice(&t.none);
+    let skip_skill_idx = t
+        .p
+        .add_export_with(ow_package::testkit::Export::new(skill, "SkippedSkill", skip_skill));
+    let mut child_skill_body = 0i32.to_le_bytes().to_vec();
+    child_skill_body.extend_from_slice(&t.none);
+    let mut child_skill = ow_package::testkit::Export::new(skill, "ChildSkippedSkill", child_skill_body);
+    child_skill.archetype = skip_skill_idx;
+    t.p.add_export_with(child_skill);
     t.build()
 }
 
@@ -533,4 +557,57 @@ fn a_cold_manager_s_deactivate_refusal_loads_no_code() {
         "static-array SkillInstigator must fail with VmError::Script"
     );
     assert_eq!(cold_marks(&x.world.vm), before, "no writes or code loads on bad SkillInstigator");
+}
+
+#[test]
+fn deactivate_all_refuses_direct_and_inherited_skipped_properties_write_free() {
+    use ow_core::ObjectPath;
+
+    let mut x = fx(ParityMode::Off, 3, true);
+    let pc = make(x.vm(), "WillowGame.ToyController");
+    let skip_mgr = {
+        let vm = x.vm();
+        vm.defs
+            .find(&mut vm.space, &ObjectPath::parse("WillowGame.SkippedManager").unwrap())
+            .unwrap()
+            .unwrap()
+    };
+    let child_mgr = {
+        let vm = x.vm();
+        vm.defs
+            .find(&mut vm.space, &ObjectPath::parse("WillowGame.ChildSkippedManager").unwrap())
+            .unwrap()
+            .unwrap()
+    };
+    for m in [skip_mgr, child_mgr] {
+        let before = cold_marks(&x.world.vm);
+        let n = not_yet(x.call(NATIVE_PATHS[1], m, vec![Value::Object(Some(pc))]));
+        assert_eq!(n.missing, Missing::NotRead, "{n}");
+        assert!(!ow_core::notyet::is_partial_writes(&n.to_string()), "{n}");
+        assert_eq!(cold_marks(&x.world.vm), before, "skipped ActiveSkills must be write-free");
+    }
+
+    let clean_mgr = x.get_manager().unwrap().unwrap();
+    let skip_skill = {
+        let vm = x.vm();
+        vm.defs
+            .find(&mut vm.space, &ObjectPath::parse("WillowGame.SkippedSkill").unwrap())
+            .unwrap()
+            .unwrap()
+    };
+    let child_skill = {
+        let vm = x.vm();
+        vm.defs
+            .find(&mut vm.space, &ObjectPath::parse("WillowGame.ChildSkippedSkill").unwrap())
+            .unwrap()
+            .unwrap()
+    };
+    for s in [skip_skill, child_skill] {
+        set_required(x.vm(), clean_mgr, "ActiveSkills", Value::array(vec![Value::Object(Some(s))]), "test").unwrap();
+        let before = cold_marks(&x.world.vm);
+        let n = not_yet(x.call(NATIVE_PATHS[1], clean_mgr, vec![Value::Object(Some(pc))]));
+        assert_eq!(n.missing, Missing::NotRead, "{n}");
+        assert!(!ow_core::notyet::is_partial_writes(&n.to_string()), "{n}");
+        assert_eq!(cold_marks(&x.world.vm), before, "skipped SkillInstigator must be write-free");
+    }
 }

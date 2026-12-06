@@ -82,6 +82,13 @@ fn want_struct_array(vm: &Vm, class: ClassId, name: &str) -> Result<(), VmError>
 fn read(vm: &Vm, o: ObjRef, name: &str) -> Result<Value, VmError> {
     let class = vm.space.heap.get(o)?.class;
     let p = vm.space.prop(class, name).ok_or_else(|| bad(format!("no {name}")))?;
+    if vm.defs.is_skipped_or_inherited(&vm.space, o, p) {
+        return Err(ow_core::NotYet::not_read(
+            format!("{WHAT}: skipped property {name} on {}", ow_attr::eval::class_path(&vm.space, o)),
+            RECORD,
+        )
+        .into());
+    }
     Ok(vm.space.read(o, PropAddr::scalar(p))?.clone())
 }
 
@@ -211,7 +218,7 @@ pub fn preload_from(vm: &mut Vm, archetype: ObjRef) -> Result<usize, VmError> {
     for &c in &chain {
         let class = vm.space.heap.get(c)?.class;
         if let Some(p) = vm.space.prop(class, "AttributeStartingValuesNew") {
-            if vm.defs.is_skipped(&vm.space, c, p) {
+            if vm.defs.is_skipped_or_inherited(&vm.space, c, p) {
                 return Err(bad("AttributeStartingValuesNew's tag did not decode (the decoder skipped it)"));
             }
             let Some(prop_decl) = vm.space.classes.decl(p) else {

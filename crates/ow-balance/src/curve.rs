@@ -21,7 +21,8 @@
 
 use ow_attr::AttributeSystem;
 use ow_attr::api::{EvalCx, InitData};
-use ow_attr::eval::{init_data, required};
+use ow_attr::eval::{class_path, init_data, required};
+use ow_core::{NotYet, ParityMode};
 use ow_object::ids::ObjRef;
 
 use crate::types::{BalanceError, ExpLevel};
@@ -37,6 +38,24 @@ pub fn curve_init_data(
     globals_definition: ObjRef,
 ) -> Result<InitData, BalanceError> {
     let v = required(cx, globals_definition, "ExpPointsRequiredForLevel")?;
+    let parts = cx.world.parts();
+    if let Some(defs) = parts.defs
+        && defs.mode() == ParityMode::Off
+    {
+        let class = parts.space.heap.get(globals_definition).map_err(ow_attr::api::AttrError::from)?.class;
+        if let Some(p) = parts.space.prop(class, "ExpPointsRequiredForLevel")
+            && defs.is_skipped_or_inherited(parts.space, globals_definition, p)
+        {
+            return Err(NotYet::not_read(
+                format!(
+                    "curve_init_data: skipped property ExpPointsRequiredForLevel on {}",
+                    class_path(parts.space, globals_definition)
+                ),
+                RECORD,
+            )
+            .into());
+        }
+    }
     Ok(init_data(cx.world.parts().space, &v)?)
 }
 

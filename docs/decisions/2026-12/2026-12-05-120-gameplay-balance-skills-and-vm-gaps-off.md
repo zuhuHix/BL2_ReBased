@@ -58,6 +58,13 @@ All 13 rules remain **UNVERIFIED** in the running game until confirmed via `bl-s
        delegates so local and instance delegates share one unified dispatch path, clears pending-kill/destroyed delegate
        slots in place with a script warning and fallback, and dispatches `FunctionName` on `ctx` when `Object == None`
        and `FunctionName != None`; `ParityMode::Reference` is unchanged.
+  7. **Pre-Sol hardening (`ParityMode::Off` only; `ParityMode::Reference` unchanged):**
+     - Wired `DefStore::is_skipped_or_inherited` -> write-free `NotYet { NotRead }` across Off semantic property reads
+       in `manufacturer.rs`, `weapon_type.rs`, `player_skill.rs`, `curve.rs`, `stage.rs`, `default_physics.rs`,
+       `starting_values.rs`, `side_missions.rs`, `manager.rs`, and `delegate.rs` (plus undefined class-stub guards
+       `!layout.is_defined()` in `default_physics.rs`, `side_missions.rs`, `manager.rs`, and `delegate.rs`).
+     - Fixed `delegate.rs` `mark_partial` in `ParityMode::Off` to track `vm.class_code_loads()` alongside slot clearing
+       so a `NotYet` after cold class-code loading carries `after_partial_writes`.
 - **Verification:**
   - Automated unit and synthetic-package tests across `ow-attr`, `ow-balance`, `ow-combat`, `ow-mission`, `ow-skills`,
     `ow-vm`, and the full workspace (`cargo test --workspace --no-fail-fast`, `cargo build --workspace`,

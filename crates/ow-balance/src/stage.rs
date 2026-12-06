@@ -172,6 +172,37 @@ impl<'a> RegionQuery<'a> {
     }
 }
 
+/// In `ParityMode::Off`, refuses with `NotYet { NotRead }` if `prop` on `obj` (or its archetype/template chain)
+/// was skipped by the tag decoder. `ParityMode::Reference` is left untouched.
+fn check_skipped_off(cx: &mut EvalCx<'_>, obj: ObjRef, prop: &str) -> Result<(), BalanceError> {
+    let parts = cx.world.parts();
+    let Some(defs) = parts.defs else {
+        return Ok(());
+    };
+    if defs.mode() != ParityMode::Off {
+        return Ok(());
+    }
+    let class = parts
+        .space
+        .heap
+        .get(obj)
+        .map_err(ow_attr::api::AttrError::from)?
+        .class;
+    if let Some(p) = parts.space.prop(class, prop)
+        && defs.is_skipped_or_inherited(parts.space, obj, p)
+    {
+        return Err(NotYet::not_read(
+            format!(
+                "region_game_stage: skipped property {prop} on {}",
+                class_path(parts.space, obj)
+            ),
+            RECORD,
+        )
+        .into());
+    }
+    Ok(())
+}
+
 /// The region's game stage (module documentation): the stored stage if `stages` holds one for this region and
 /// playthrough, else the stage computed from `globals_definition`'s `RegionBalanceData`, which is then stored.
 ///
@@ -195,7 +226,10 @@ pub fn region_game_stage(
     }
     // Step 3: the table.
     let dlc_expansion = match property(cx, q.region, "DlcExpansion")? {
-        Some(v) => object("DlcExpansion", &v)?,
+        Some(v) => {
+            check_skipped_off(cx, q.region, "DlcExpansion")?;
+            object("DlcExpansion", &v)?
+        }
         None => None,
     };
     if dlc_expansion.is_some()
@@ -239,6 +273,7 @@ fn region_entry(
     q: &RegionQuery<'_>,
 ) -> Result<Option<Value>, BalanceError> {
     let global_table = required(cx, globals_definition, "RegionBalanceData")?;
+    check_skipped_off(cx, globals_definition, "RegionBalanceData")?;
     let global_rows = elements("RegionBalanceData", &global_table)?;
     let Some(last) = global_rows.len().checked_sub(1) else {
         return Ok(None);
@@ -248,6 +283,7 @@ fn region_entry(
     let row = match dlc_expansion {
         Some(expansion) => {
             let dlc_table = required(cx, expansion, "RegionBalanceData")?;
+            check_skipped_off(cx, expansion, "RegionBalanceData")?;
             let dlc_rows = elements("RegionBalanceData", &dlc_table)?;
             let Some(row) = dlc_rows.get(idx) else {
                 return Ok(None);
@@ -262,6 +298,7 @@ fn region_entry(
             continue;
         };
         let by_region = required(cx, definition, "BalanceByRegion")?;
+        check_skipped_off(cx, definition, "BalanceByRegion")?;
         for entry in elements("BalanceByRegion", &by_region)? {
             let space = cx.world.parts().space;
             if object("Region", field(space, entry, "Region")?)? == Some(q.region) {
@@ -313,7 +350,9 @@ fn computed_stage(
         let space = cx.world.parts().space;
         field(space, entry, "GameStageIncreaseAbovePlayer")?.clone()
     } else {
-        required(cx, globals_definition, "GameStageIncreaseAbovePlayer")?
+        let raw = required(cx, globals_definition, "GameStageIncreaseAbovePlayer")?;
+        check_skipped_off(cx, globals_definition, "GameStageIncreaseAbovePlayer")?;
+        raw
     };
     let boost = bound(sys, cx, &boost_value, q.controller)?;
     let to_player = |min: i32, max: i32| -> Result<i32, BalanceError> {

@@ -25,6 +25,35 @@ use crate::registry::AttributeSystem;
 
 pub(crate) struct Manufacturer;
 
+/// In `ParityMode::Off`, refuses with `NotYet { NotRead }` if `prop` on `obj` (or its archetype/template chain)
+/// was skipped by the tag decoder. `ParityMode::Reference` is left untouched.
+pub(super) fn check_skipped_off(
+    cx: &mut EvalCx<'_>,
+    obj: ObjRef,
+    prop: &str,
+    what: &str,
+    record: &'static str,
+) -> Result<(), AttrError> {
+    let parts = cx.world.parts();
+    let Some(defs) = parts.defs else {
+        return Ok(());
+    };
+    if defs.mode() != ParityMode::Off {
+        return Ok(());
+    }
+    let class = parts.space.heap.get(obj)?.class;
+    if let Some(p) = parts.space.prop(class, prop)
+        && defs.is_skipped_or_inherited(parts.space, obj, p)
+    {
+        return Err(NotYet::not_read(
+            format!("{what}: skipped property {prop} on {}", class_path(parts.space, obj)),
+            record,
+        )
+        .into());
+    }
+    Ok(())
+}
+
 /// The context item's `DefinitionData` field `field_name` (an object reference):
 /// - `ParityMode::Off` (`NATIVE_GAMEPLAY_BALANCE_SKILLS_AND_VM_GAPS.md` §1.1, UNVERIFIED in game): checks the expected
 ///   package-qualified base classes (`expected_classes`: `WillowGame.WillowInventory`/`WillowWeapon`/`WillowItem` for
@@ -68,6 +97,7 @@ pub(super) fn definition_data_object(
         let Some(data) = property(cx, context, "DefinitionData")? else {
             return Ok(None);
         };
+        check_skipped_off(cx, context, "DefinitionData", resolver_class, RECORD)?;
         let space = cx.world.parts().space;
         let Value::Struct(sv) = &data else {
             return Err(AttrError::BadData {
@@ -125,6 +155,7 @@ pub(super) fn select(
 ) -> Result<f32, AttrError> {
     let pre_evaluated_fallback = if parity(cx) == ParityMode::Off {
         let data = required(cx, resolver, "ValueIfNotMatched")?;
+        check_skipped_off(cx, resolver, "ValueIfNotMatched", "AttributeValueResolver", RECORD)?;
         Some(evaluate_value(sys, &data, Some(context), None, cx)?)
     } else {
         None
@@ -159,6 +190,13 @@ impl ValueResolver for Manufacturer {
         cx: &mut EvalCx<'_>,
     ) -> Result<f32, AttrError> {
         let entries = required(cx, resolver, "Manufacturers")?;
+        check_skipped_off(
+            cx,
+            resolver,
+            "Manufacturers",
+            "ManufacturerAttributeValueResolver",
+            RECORD,
+        )?;
         let maker = definition_data_object(
             cx,
             "ManufacturerAttributeValueResolver",
