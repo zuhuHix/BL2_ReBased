@@ -13,25 +13,30 @@ Record clean-room native rules and host-boundary classifications closing the **1
 (**7 of 7 listed closed**):
 
 1. **`crates/ow-world/src/world/tree_ticks.rs` (8 listed `NotRead` sites closed):**
-   - **`AUTO_NAME_ISSUING` (`tree_ticks.rs:241`):** `WillowGame.WillowAnimNodeSequenceAdditiveBlend.SetAnim` invokes
-     the parent `SetAnim` first and then formats `"Add_"` + the node's current `AnimSeqName` (NOT the `NewSeqName`
-     argument). When `bIsIssuingNotifies` is set and `AnimSeqName` is a non-`None` name `X`, the parent `SetAnim(None)`
-     returns early leaving `AnimSeqName == X`, so the built additive name is `"Add_" + X` (otherwise `"Add_None"`).
-     Implement directly (zero refusal).
+   - **`AUTO_NAME_ISSUING` (`tree_ticks.rs:241`):** `WillowGame.WillowAnimNodeSequenceAdditiveBlend.SetAnim` resolves
+     the parent `SetAnim` (or notify-guard early exit) first and then formats `"Add_"` + the node's post-base
+     `AnimSeqName` (not the `NewSeqName` argument). When `bIsIssuingNotifies` is set and `AnimSeqName` is a non-`None`
+     name `X`, the notify guard preserves `AnimSeqName == X`, so the built additive name is `"Add_" + X` (otherwise
+     `"Add_None"`). Implement directly, retiring `AUTO_NAME_ISSUING` (the same additive lookup can still hit `LINKUP`,
+     now `NotPorted`).
    - **`per_node_step` (`tree_ticks.rs:288`):** exhaustive scan of all 57 native `AnimNode` / `AnimTree` classes in
      `Borderlands2.exe` confirms exactly three bodies for the per-node `UpdateAnimations` hook: 52 classes share the
      empty no-op stub, 3 classes are the sequence family (`AnimNodeSequence`, `WillowAnimNodeSequence`,
      `WillowAnimNodeSequenceAdditiveBlend`), and 2 classes (`AnimNodeSequenceBlendBase`,
      `AnimNodeSequenceBlendByAim`) run the sequence reset plus clearing each `Anims[i].AnimInfo` (`AnimSeqName = None`,
-     `AnimSeq = None`, `AnimLinkupIndex = -1`) while preserving `Anims[i].AnimName`. Implement full `AnimNode`
-     hierarchy dispatch; non-`AnimNode` / stand-in classes reclassify as `NotPorted`.
-   - **`SEQUENCE_CHANGES` (`tree_ticks.rs:297`):** when old `AnimSeq` is non-null, `SetAnim(None)` clears native pose
-     caches (`CachedNumDesiredBones = 0`) and calls `AnimUnset` on each non-null entry of `old_AnimSeq.MetaData`.
-     Exhaustive scan of all `Engine.AnimMetaData` classes finds only 3 classes: base `AnimMetaData` (no-op) and
-     `AnimMetaData_SkelControl` / `AnimMetaData_SkelControlKeyFrame` (shared body: looks up each non-`None` name in
-     `SkelControlNameList` on `SkelComponent` and detaches the sequence node). Implement empty / base-`AnimMetaData` /
-     no-`SkelComponent` / empty-list cases directly; active `AnimMetaData_SkelControl` detach reclassifies as
-     `NotPorted`.
+     `AnimSeq = None`, `AnimLinkupIndex = -1`) while preserving `Anims[i].AnimName`. Implement load-free `AnimNode`
+     hierarchy dispatch with all `Anims` / `AnimInfo` layout, writability, and `is_skipped_or_inherited` checks in
+     preflight before `InitTag` is written; non-`AnimNode` / stand-in classes reclassify as `NotPorted`, and
+     decode-skipped `Anims` slots refuse write-free in preflight with `NotRead`.
+   - **`SEQUENCE_CHANGES` (`tree_ticks.rs:297`):** when old `AnimSeq` is non-null and the notify guard is inactive,
+     `SetAnim(None)` clears native pose caches (`CachedNumDesiredBones = 0`) and notifies each non-null entry of
+     `old_AnimSeq.MetaData`. Exhaustive scan of all `Engine.AnimMetaData` classes finds only 3 classes: base
+     `AnimMetaData` (no-op) and `AnimMetaData_SkelControl` / `AnimMetaData_SkelControlKeyFrame` (shared body: looks up
+     each non-`None` name in `SkelControlNameList` on `SkelComponent` and detaches the sequence node). Implement
+     non-skipped empty / base-`AnimMetaData` / no-`SkelComponent` / empty-list cases directly in preflight (keeping the
+     notify guard around metadata reads); active `AnimMetaData_SkelControl` detach reclassifies as `NotPorted`, while
+     decode-skipped `MetaData` / `SkelControlNameList` / `SkelComponent` slots refuse write-free in preflight with
+     `NotRead` via `DefStore::is_skipped_or_inherited`.
    - **`LINKUP` (`tree_ticks.rs:263`):** full `Engine.AnimSet` mesh link-up index lookup and link-up table builder read
      (caches mesh pathname as an interned name, resolves or appends an entry in native-only `AnimSet.LinkupCache` /
      `SkelMesh2LinkupCache`, maps `RefSkeleton` bones to `TrackBoneNames`, writes `AddAnimSeq` and
@@ -42,9 +47,9 @@ Record clean-room native rules and host-boundary classifications closing the **1
    - **`PAST_A_BYTE` (`aim_offset.rs:203, 207, 220, 228` — 4 sites):** `Engine.AnimNodeAimOffset` required-bones
      rebuilding and parent-bone insertion perform no `> 256` bone or `> 255` component check: `AimCpntIndexLUT` has
      length `RefSkeleton.Num()`, bone and component indices truncate to low 8 bits (`mod 256`) on store, and
-     parent-bone insertion operates on byte indices (truncating `ParentIndex` to low 8 bits). Implement directly
-     (adding only a `NotPorted` cycle-safety guard if truncated parent indices ever cycle on a synthetic `> 256`-bone
-     skeleton).
+     parent-bone insertion operates on byte indices (truncating `ParentIndex` to low 8 bits). Implement directly (on a
+     skeleton validated by `check_skeleton` in `crates/ow-world/src/world/skeletal.rs:393`, parent closure only inserts
+     absent bytes into a finite 256-byte set and always terminates without needing a cycle-refusal rule).
    - **`NODE_NOT_LOADED` (`aim_offset.rs:298`), `TEMPLATE_NOT_LOADED` (`aim_offset.rs:317`), and `COMPONENT_NOT_LOADED`
      (`aim_offset.rs:341`) — 3 sites:** `SetActiveProfileByName`, `SetActiveProfileByIndex`, and required-bones
      rebuilding operate strictly on resident objects. Reclassify all three to `NotPorted`.
