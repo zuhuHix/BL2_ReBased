@@ -161,6 +161,16 @@ pub fn world(cooked: &Path, mode: ParityMode) -> Result<World, VmError> {
         // IMPL-COMBAT-GET-INVENTORY-PAWN): the combat go-down path reaches it. Off only; idempotent with
         // `ow_inventory::pickup::register` / `ow_inventory::manager::Pack`.
         ow_inventory::pickup::register_get_inventory_pawn(&mut world.vm)?;
+        // Actor.PlayAkEvent (NATIVE_ACTOR_SETBASE.md §4.2, UNVERIFIED): respawn/combat audio events reuse
+        // ow-inventory's existing Off binding (idempotent with `ow_inventory::link6::register`). Off only.
+        ow_inventory::link6::register_play_ak_event(&mut world.vm)?;
+        // AttributeDefinitionBase.RemoveAttributeModifier (NATIVE_ATTRIBUTES.md §1, UNVERIFIED): respawn/combat
+        // modifier teardown reuses ow-inventory's existing Off binding (idempotent with
+        // `ow_inventory::equip::natives::register`, zero shadows). Off only.
+        ow_inventory::equip::natives::register_remove_modifier(&mut world.vm)?;
+        // BehaviorBase.GetBehaviorContext (NATIVE_BEHAVIOR_CONTEXT.md, UNVERIFIED): reuses ow-behavior's existing
+        // context resolver without changing `ow-mission`'s director `bind_use` ordering (zero shadows). Off only.
+        ow_behavior::kernel::register_get_behavior_context(&mut world.vm)?;
         // The attribute starting values' definitions (NATIVE_SPAWN_SETBASEVALUE.md section 3, lane
         // IMPL-SPAWN-SETBASEVALUE): preloaded at set-up for every AI archetype the run can spawn, each a logged,
         // UNVERIFIED harness input, so SetBaseValue's preflight finds them resident. Off only.
@@ -180,6 +190,10 @@ pub fn world(cooked: &Path, mode: ParityMode) -> Result<World, VmError> {
         // idempotent with `ow_skills::action_skill::Pack`.
         ow_skills::action_skill::special_move::register(&mut world.vm)?;
         ow_skills::action_skill::register_get_sm_component(&mut world.vm)?;
+        // Lane IMPL-COMBAT-AWARENESS-WIRING (NATIVE_AI_AWARENESS.md, UNVERIFIED): bind `WillowMind.NotifyAttackedBy`,
+        // `WillowMind.IsAwareOfTarget`, and `WillowAIComponent.GetThreatLevel` in Off only (0 shadows; Reference
+        // unchanged). Without `ow_ai::awareness::vm::install`, callers receive `NotYet { LayerAbsent }`.
+        ow_ai::awareness::vm::Pack.register(&mut world.vm)?;
     }
     Ok(world)
 }
@@ -1005,6 +1019,9 @@ pub(crate) fn walk_templates(vm: &mut Vm, walk: &mut BodyWalk, templates: &[ObjR
 /// 5a. **Body-class preload:** the body class's definitions `InitializeBehaviorProviders`' preflight reads
 ///    ([`body_class_preload`], lane IMPL-BODYCLASS-PRELOAD), an UNVERIFIED stand-in for their streaming with the
 ///    character.
+/// 5b. **Injured-definition preload:** the player class's `CharacterInjuredDefinition` and the attribute/behavior
+///    handles reached by `InjuredAttributeModifiers` and `InjuredBehaviors` ([`injured_attr_preload`], lane
+///    IMPL-L13-INJURED-ATTR-PRELOAD), an UNVERIFIED stand-in for their streaming with the character class.
 /// 6. **Class select:** the controller's installed `ServerPlayerSelectClass(<Maya's class path>)`.
 pub(crate) fn apply_class_inputs(vm: &mut Vm, controller: ObjRef, class: Option<ObjRef>) -> Result<(), VmError> {
     if vm.parity != ParityMode::Off || has_player_class(vm, controller)? {
@@ -1071,6 +1088,7 @@ fn class_inputs(vm: &mut Vm, controller: ObjRef, class: Option<ObjRef>) -> Resul
                     other.kind_name()
                 )),
             }
+            injured_attr_preload::preload_injured_attributes(vm, definition)?;
         }
     }
     owner_setup::special_move_owner_setup(vm, pawn_class)?;
@@ -1157,6 +1175,7 @@ fn execute(args: &[String], mode: ParityMode) -> Result<(String, bool), Failure>
 }
 
 pub mod body_class_preload;
+pub mod injured_attr_preload;
 pub mod map_route;
 pub mod owner_setup;
 
