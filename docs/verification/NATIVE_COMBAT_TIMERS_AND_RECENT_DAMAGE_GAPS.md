@@ -242,8 +242,12 @@ When a live bl-sdk session is authorized (backups first, read-only hooks, restor
    overwrite one another, sampling `GetTimerCount` before and after a single tick:
    - Non-looping negative rate: arm `'TestNegOnce'` with `Rate = -2.0` (`bLoop = false`), advance one tick, and confirm
      it fires once and is removed (unless `Count == 0.0` after callback).
-   - Looping negative rate: arm `'TestNegLoop'` with `Rate = -2.0` (`bLoop = true`), advance by `delta = 5.0`, and
-     confirm it fires `0` times, stays registered, and updates `GetTimerCount('TestNegLoop')` to
-     `Count - trunc(Count / Rate) * Rate` (`1.0`).
+   - Looping negative rate: arm `'TestNegLoop'` with `Rate = -2.0` (`bLoop = true`), either seed `Count = 5.0` and
+     pause the timer before advancing one pass (`count_at_due = 5.0`) or advance unpaused by one tick (`count_at_due =
+     initial_count + TimerTimeDilation * delta`), and confirm it fires `0` times, stays registered, and updates
+     `GetTimerCount('TestNegLoop')` to `count_at_due - trunc(count_at_due / Rate) * Rate` (`1.0` when
+     `count_at_due = 5.0`).
    - Positive truncation overflow: arm `'TestOverflowLoop'` with a tiny positive rate (`2^-31`, `bLoop = true`) and
-     `Count = 1.0`, advance one pass, and confirm it fires `0` times without hanging and updates `Count` to `2.0`.
+     seed `Count = 1.0`, either pausing the timer before one pass (`count_at_due = 1.0`, expected updated `Count = 2.0`)
+     or leaving it unpaused and computing `count_at_due = 1.0 + TimerTimeDilation * delta` (expected updated
+     `Count = count_at_due + 1.0`, since `(-2^31) * 2^-31 = -1.0`), and confirm it fires `0` times without hanging.

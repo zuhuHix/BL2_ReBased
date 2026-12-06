@@ -161,14 +161,17 @@ Runs once per actor tick with that tick's delta seconds (see the tick order sect
      - Each callback is a normal script call on the target object with every parameter zero-initialised (so timer
        functions with parameters get zeros).
      - After each callback: if the actor was destroyed, stop; if `Rate` became 0 (script cleared it) the entry is
-       removed; if `Count` became exactly 0 (script re-set the same timer, which resets `Count`) the entry is kept even
-       though it was a non-loop timer.
-     - After the callbacks, a due non-loop entry (or one whose function was missing) is removed, unless the re-set case
-       above kept it.
+       removed; otherwise if post-callback `Count == 0.0` (either because the callback re-set the same timer or because a
+       paused negative-rate one-shot was already at `Count == 0.0`), the entry is kept even though it was a non-loop
+       timer.
+     - After the callbacks, a due non-loop entry (or one whose function was missing) is removed unless the post-callback
+       `Count == 0.0` check above kept it (while actor destruction stops the pass and `Rate == 0.0` removes the entry).
    - Entries that are not due are left alone.
-- **Implementer checklist:** strict greater-than; loop catch-up fires several times per pass; non-loop entries disappear
-  after their single firing unless the callback re-armed the same timer; clearing inside a callback removes at the next
-  check without index shifts; callbacks run with zeroed arguments; the pass is stopped by actor destruction.
+- **Implementer checklist:** strict greater-than; loop catch-up fires several times per pass; a due non-loop entry is
+  removed after its single firing unless post-callback `Count == 0.0` (with actor destruction stopping the pass and
+  `Rate == 0.0` removing the entry, so a paused negative-rate one-shot at `Count == 0.0` can fire and stay registered
+  without re-arming); clearing inside a callback removes at the next check without index shifts; callbacks run with
+  zeroed arguments; the pass is stopped by actor destruction.
 - **Open:** negative rates and loop-count truncation overflow were read in
   [NATIVE_COMBAT_TIMERS_AND_RECENT_DAMAGE_GAPS.md](NATIVE_COMBAT_TIMERS_AND_RECENT_DAMAGE_GAPS.md) section 3 (decision
   `2026-12-05-111`, `UNVERIFIED` in game): the due test is strictly `Count > Rate` (so `Count <= Rate` is not due),
