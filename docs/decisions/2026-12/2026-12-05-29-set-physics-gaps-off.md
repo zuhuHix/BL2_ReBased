@@ -12,8 +12,8 @@ Implement the remaining unread native gaps in `crates/ow-world/src/world/set_phy
 
 - **`crates/ow-world/src/world/set_base.rs`:**
   - Extended `SetBase` across all 410 `Engine.Actor` subclasses into the three distinct native behaviours:
-    - `Engine.Actor` and non-`Pawn` `Actor` subclasses: existing `AActor::SetBase` body.
-    - `Engine.Pawn` and non-`WillowAIPawn` `Pawn` subclasses: writes `Pawn.Floor = NewFloor` before `AActor::SetBase` (including when `AActor::SetBase` early-returns).
+    - `Engine.Actor` and non-`Pawn` `Actor` subclasses: existing `Actor.SetBase` body.
+    - `Engine.Pawn` and non-`WillowAIPawn` `Pawn` subclasses: writes `Pawn.Floor = NewFloor` before `Actor.SetBase` (including when `Actor.SetBase` early-returns).
     - `WillowGame.WillowAIPawn` (`WillowAIPawn`, `WillowAICranePawn`, `DeployableTurretActor` and subclasses): saves prior `Pawn.Floor`, runs `Pawn`'s `SetBase`, and restores prior non-zero `Pawn.Floor` when `AIClass != None && AIClass.bIsCrawler`.
   - Exposed `preflight_native` and `run_native` for native `SetPhysics` (`BASE_CLEAR`) and `FindBase` (`BASE_SETTER`) callers without changing `preflight` / `run` signatures.
 - **`crates/ow-world/src/world/set_physics.rs`:**
@@ -22,7 +22,8 @@ Implement the remaining unread native gaps in `crates/ow-world/src/world/set_phy
   - Wired `BASE_CLEAR` (`SetBase(None, (0, 0, 1))`) and `FindBase` `BASE_SETTER` (`SetBase(outActor, outNormal)`) through `set_base::preflight_native` / `set_base::run_native`.
   - Added `NavigationPoint`, `TargetPoint`, and `DynamicPylon` `FindBase` exact no-op when `WorldInfo.bBegunPlay == true`.
   - Replaced `BASE_EXTENT` with `Actor.GetBoundingCylinder` fallback (`bounding_cylinder::answer`) when `CollisionComponent` is `None` or not a `CylinderComponent`.
-  - Implemented `UCylinderComponent::LineCheck` (`cylinder_line_check`) under `NoLevelBaseSearch` for non-`Volume` `CylinderComponent` candidates while retaining `BASE_CANDIDATE` (`NotRead`) for non-cylinder primitives and `Volume` owners.
+  - Implemented `CylinderComponent.LineCheck` (`cylinder_line_check`) under `NoLevelBaseSearch` for non-`Volume` `CylinderComponent` candidates while retaining `BASE_CANDIDATE` (`NotRead`) for non-cylinder primitives and `Volume` owners.
+  - Guarded semantic property reads in `set_physics.rs` and `set_base.rs` with `DefStore::is_skipped_or_inherited` (write-free `NotYet { NotRead }`), enforced scalar `array_dim == 1` in `set_base::field`, refused undefined class stubs in `resident` / `get_layout`, and switched partial-write marking to `Counters::read` + `after_counted_writes` (`vm.class_code_loads()`).
 
 ### Verification status
 

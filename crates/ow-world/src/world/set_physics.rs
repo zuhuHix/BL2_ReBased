@@ -69,8 +69,8 @@
 //! that changes a receiver's state is followed; review r2 of #696): `Physics` = the mode; with a `PhysicsVolume`, its
 //! `PhysicsChangedFor(actor)`; the
 //! four `WillowPawn` events, in that order, each when its condition holds (`BeganFalling` and `BeganWalking` get the
-//! old mode). A refusal after the write is marked "stopped after partial writes: " when #518's counters moved
-//! ([`crate::pools::after_partial_writes`]); `Vm::class_code_loads` (#685) is not on this lane's base.
+//! old mode). A refusal after the write is marked "stopped after partial writes: " when #518's counters or
+//! `Vm::class_code_loads` moved ([`crate::pools::after_counted_writes`]).
 
 use std::rc::Rc;
 
@@ -205,13 +205,29 @@ fn script(message: String) -> VmError {
     VmError::Script { function: WHAT.to_string(), message: format!("{WHAT}: {message}") }
 }
 
-/// `NotYet { NotRead }` ([`NOT_LOADED`]) unless `o` is resident: not a store handle still unloaded (or failed), and not
-/// a stand-in with fewer slots than its class.
+/// `NotYet { NotRead }` ([`NOT_LOADED`]) unless `o` is resident: not a store handle still unloaded (or failed), not an
+/// undefined class stub, and not a stand-in with fewer slots than its class.
 fn resident(vm: &Vm, o: ObjRef) -> Result<(), VmError> {
     let x = vm.space.heap.get(o)?;
+    let undefined = vm.space.classes.get_layout(x.class).is_none_or(|l| !l.is_defined());
     let short = vm.space.classes.get_layout(x.class).is_some_and(|l| x.slots.len() < l.slot_count() as usize);
-    if vm.defs.is_unloaded(&vm.space, o) || vm.defs.is_failed(&vm.space, o) || short {
+    if undefined || vm.defs.is_unloaded(&vm.space, o) || vm.defs.is_failed(&vm.space, o) || short {
         return Err(NotYet::not_read(NOT_LOADED, RECORD).into());
+    }
+    Ok(())
+}
+
+fn require_not_skipped(vm: &Vm, o: ObjRef, name: &str) -> Result<(), VmError> {
+    let class = vm.space.heap.get(o)?.class;
+    let Some(p) = vm.space.prop(class, name) else {
+        return Ok(());
+    };
+    if vm.defs.is_skipped_or_inherited(&vm.space, o, p) {
+        return Err(NotYet::not_read(
+            format!("{WHAT}: {}.{name} was skipped on decode (tainted default)", class_path(vm, o)),
+            RECORD_GAPS,
+        )
+        .into());
     }
     Ok(())
 }
@@ -224,6 +240,13 @@ fn field(vm: &Vm, o: ObjRef, name: &str) -> Result<(PropKind, Value), VmError> {
     let decl = vm.space.classes.decl(p).ok_or_else(|| script(format!("{name} has no declaration")))?;
     if decl.array_dim != 1 {
         return Err(script(format!("{name} has array_dim {}, expected scalar (1)", decl.array_dim)));
+    }
+    if vm.defs.is_skipped_or_inherited(&vm.space, o, p) {
+        return Err(NotYet::not_read(
+            format!("{WHAT}: {}.{name} was skipped on decode (tainted default)", class_path(vm, o)),
+            RECORD_GAPS,
+        )
+        .into());
     }
     let kind = decl.kind.clone();
     Ok((kind, vm.space.read(o, PropAddr::scalar(p))?.clone()))
@@ -251,7 +274,12 @@ fn object(vm: &Vm, o: ObjRef, name: &str) -> Result<Option<ObjRef>, VmError> {
 }
 
 fn class_path(vm: &Vm, o: ObjRef) -> String {
-    vm.space.heap.get(o).map(|x| vm.space.classes.layout(x.class).path().to_string()).unwrap_or_default()
+    vm.space
+        .heap
+        .get(o)
+        .ok()
+        .and_then(|x| vm.space.classes.get_layout(x.class))
+        .map_or_else(String::new, |l| l.path().to_string())
 }
 
 /// Classifies `o` across all 410 `Engine.Actor` subclasses (`NATIVE_SET_PHYSICS_GAPS.md` §1 & §6.1, UNVERIFIED).
@@ -265,7 +293,9 @@ fn dispatch(vm: &Vm, o: ObjRef) -> Result<Dispatch, VmError> {
     }
     let mut cursor = Some(own_class);
     while let Some(c) = cursor {
-        let layout = classes.layout(c);
+        let Some(layout) = classes.get_layout(c) else {
+            break;
+        };
         let native = match code.key_of(c) {
             Some(k) => code.class(k).body.as_ref().map_or(true, |b| b.is_native()),
             None => classes.is_native(c),
@@ -481,7 +511,7 @@ struct Plan {
 
 /// `FindBase` dispatch across `Engine.Actor` subclasses (`NATIVE_SET_PHYSICS_GAPS.md` §4.1 & §6.3, UNVERIFIED).
 enum NavFindBase {
-    /// Normal `Engine.Actor::FindBase` (calls `FindFloor(8.0)` then `SetBase` if hit actor differs from `Base`).
+    /// Normal `Engine.Actor.FindBase` (calls `FindFloor(8.0)` then `SetBase` if hit actor differs from `Base`).
     Actor,
     /// `NavigationPoint` / `TargetPoint` / `DynamicPylon` with `WorldInfo.bBegunPlay == true`: exact no-op.
     NoOp,
@@ -656,7 +686,7 @@ struct BaseSearchResult {
     stand_in: bool,
 }
 
-/// `UCylinderComponent::LineCheck` (swept-box vs cylinder; `NATIVE_SET_PHYSICS_GAPS.md` §5.1, UNVERIFIED).
+/// `CylinderComponent.LineCheck` (swept-box vs cylinder; `NATIVE_SET_PHYSICS_GAPS.md` §5.1, UNVERIFIED).
 /// Returns `Some((hit_time, hit_normal))` on hit, `None` on miss.
 pub fn cylinder_line_check(
     start: [f32; 3],
@@ -798,6 +828,7 @@ fn search_base(vm: &Vm, actor: ObjRef) -> Result<BaseSearchResult, VmError> {
     let swept_extent = [swept.radius, swept.radius, swept.half_height];
     let mut best: Option<(f32, ObjRef, [f32; 3])> = None;
     for walked in list {
+        require_not_skipped(vm, walked, "bDeleteMe")?;
         if crate::actors::is_destroyed(space, walked)? {
             continue;
         }
@@ -808,6 +839,7 @@ fn search_base(vm: &Vm, actor: ObjRef) -> Result<BaseSearchResult, VmError> {
             parts.extend(object(vm, walked, "CollisionComponent")?);
         }
         if space.prop(class, "Components").is_some() {
+            require_not_skipped(vm, walked, "Components")?;
             for c in crate::actors::objects(space, walked, "Components")?.into_iter().flatten() {
                 if !parts.contains(&c) {
                     parts.push(c);
@@ -842,6 +874,9 @@ fn search_base(vm: &Vm, actor: ObjRef) -> Result<BaseSearchResult, VmError> {
             if owner == actor {
                 continue;
             }
+            for f in [crate::trace_filter::SKIP_FLAG_FIELD, "BlockNonZeroExtent", "CollideActors"] {
+                require_not_skipped(vm, part, f)?;
+            }
             if crate::actors::flag(space, part, crate::trace_filter::SKIP_FLAG_FIELD)? {
                 continue;
             }
@@ -852,6 +887,7 @@ fn search_base(vm: &Vm, actor: ObjRef) -> Result<BaseSearchResult, VmError> {
                 continue;
             }
             resident(vm, owner)?;
+            require_not_skipped(vm, owner, "bCollideActors")?;
             if !crate::actors::flag(space, owner, "bCollideActors")? {
                 continue;
             }
@@ -863,6 +899,8 @@ fn search_base(vm: &Vm, actor: ObjRef) -> Result<BaseSearchResult, VmError> {
             if s.disjoint(centre, extent) {
                 continue;
             }
+            require_not_skipped(vm, actor, "Owner")?;
+            require_not_skipped(vm, owner, "Owner")?;
             match crate::trace_filter::owner_chains(space, actor, owner, &unloaded)? {
                 crate::trace_filter::Chain::Excluded => continue,
                 crate::trace_filter::Chain::Unloaded => {
@@ -870,12 +908,15 @@ fn search_base(vm: &Vm, actor: ObjRef) -> Result<BaseSearchResult, VmError> {
                 }
                 crate::trace_filter::Chain::Outside => {}
             }
-            // Evaluate `UCylinderComponent::LineCheck` for CylinderComponent candidates whose owner filter is known
+            // Evaluate `CylinderComponent.LineCheck` for CylinderComponent candidates whose owner filter is known
             // (non-Volume, non-unread-Willow flags); Volume / unread Willow flags retain `NotRead`, non-cylinder
             // primitives return `LayerAbsent` (§5.2 & §6.5).
             let is_cyl = cylinder_cls.is_some_and(|c| space.classes.is_child_of(part_class, c));
             let owner_class = space.heap.get(owner)?.class;
             let is_volume = volume_cls.is_some_and(|v| space.classes.is_child_of(owner_class, v));
+            for f in ["bIsWillowInteractiveObject", "bIsBlockingMesh"] {
+                require_not_skipped(vm, owner, f)?;
+            }
             let unread_willow = (space.prop(owner_class, "bIsWillowInteractiveObject").is_some()
                 && crate::actors::flag(space, owner, "bIsWillowInteractiveObject")?)
                 || (space.prop(owner_class, "bIsBlockingMesh").is_some()
@@ -884,21 +925,26 @@ fn search_base(vm: &Vm, actor: ObjRef) -> Result<BaseSearchResult, VmError> {
                 return Err(NotYet::not_read(BASE_CANDIDATE, RECORD_FLOOR).into());
             }
             if is_cyl {
+                require_not_skipped(vm, owner, "bWorldGeometry")?;
                 let world_geom = space.prop(owner_class, "bWorldGeometry").is_some()
                     && crate::actors::flag(space, owner, "bWorldGeometry")?;
                 if !world_geom {
+                    require_not_skipped(vm, owner, "bBlockActors")?;
                     if space.prop(owner_class, "bBlockActors").is_some()
                         && !crate::actors::flag(space, owner, "bBlockActors")?
                     {
                         continue;
                     }
                     let actor_class = space.heap.get(actor)?.class;
+                    require_not_skipped(vm, actor, "bBlockActors")?;
                     if space.prop(actor_class, "bBlockActors").is_some()
                         && !crate::actors::flag(space, actor, "bBlockActors")?
                     {
                         continue;
                     }
                 }
+                require_not_skipped(vm, part, "CollisionRadius")?;
+                require_not_skipped(vm, part, "CollisionHeight")?;
                 let cr = crate::actors::float(space, part, "CollisionRadius")?;
                 let ch = crate::actors::float(space, part, "CollisionHeight")?;
                 if !(cr.is_finite() && ch.is_finite()) || cr < 0.0 || ch < 0.0 {
@@ -959,6 +1005,7 @@ impl Swept {
 fn swept_box(vm: &Vm, actor: ObjRef) -> Result<Swept, VmError> {
     let space = &vm.space;
     let vector = |o: ObjRef, name: &str| -> Result<[f32; 3], VmError> {
+        require_not_skipped(vm, o, name)?;
         let v = crate::actors::field(space, o, name)?;
         crate::world::bounding_cylinder::vector(space, o, &v, name)
     };
@@ -972,6 +1019,8 @@ fn swept_box(vm: &Vm, actor: ObjRef) -> Result<Swept, VmError> {
             let cylinder =
                 space.classes.by_path("Engine.CylinderComponent").is_some_and(|c| space.classes.is_child_of(class, c));
             if cylinder {
+                require_not_skipped(vm, component, "CollisionRadius")?;
+                require_not_skipped(vm, component, "CollisionHeight")?;
                 let radius = crate::actors::float(space, component, "CollisionRadius")?;
                 let half_height = crate::actors::float(space, component, "CollisionHeight")?;
                 (start, radius, half_height)
@@ -1014,11 +1063,6 @@ pub fn preflight_check(vm: &Vm, actor: ObjRef, mode: u8) -> Result<(), VmError> 
     preflight(vm, actor, mode).map(|_| ())
 }
 
-/// #518's counters.
-fn marks(vm: &Vm) -> (u64, u64, u64) {
-    (vm.space.heap.committed_writes(), vm.rng.draws(), vm.defs.load_transitions())
-}
-
 /// The native (module documentation).
 fn set_physics(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     let actor = c.this.ok_or_else(|| script("called with no actor".to_string()))?;
@@ -1030,12 +1074,8 @@ fn set_physics(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     let Some(plan) = preflight(c.vm, actor, mode)? else {
         return Ok(Value::None);
     };
-    let entry = marks(c.vm);
-    let result = commit(c, &plan);
-    match result {
-        Err(e) if marks(c.vm) != entry => Err(crate::pools::after_partial_writes(e)),
-        other => other,
-    }
+    let entry = crate::pools::Counters::read(c.vm);
+    commit(c, &plan).map_err(|e| crate::pools::after_counted_writes(c.vm, entry, e))
 }
 
 fn commit(c: &mut NativeCall<'_>, plan: &Plan) -> Result<Value, VmError> {

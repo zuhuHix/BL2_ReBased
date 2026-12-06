@@ -1081,7 +1081,7 @@ fn the_floor_trace_sweeps_the_source_s_cylinder_box() {
         assert_eq!(floor(&mut x, source), Err(candidate()), "{at:?}");
     }
     // CylinderComponent candidate directly below at [0, 0, -84] (top plane at -4, crossed by [0, -8]):
-    // `UCylinderComponent::LineCheck` hits and `FindBase` calls `SetBase(Some(floor), (0, 0, 1))`!
+    // `CylinderComponent.LineCheck` hits and `FindBase` calls `SetBase(Some(floor), (0, 0, 1))`!
     {
         let (mut x, source, template) = floor_world();
         x.set(source, "bMovable", Value::Bool(true));
@@ -1502,7 +1502,7 @@ fn willow_ai_pawn_rigid_body_stagger_fires_before_hard_attach_and_same_mode() {
 }
 
 /// `SetBase` across `Pawn` and `WillowAIPawn` (`NATIVE_SET_PHYSICS_GAPS.md` §3.2 & §7.3, UNVERIFIED):
-/// - `Pawn` writes `Pawn.Floor = NewFloor` even when `AActor::SetBase` early-returns (`NewBase == Base`);
+/// - `Pawn` writes `Pawn.Floor = NewFloor` even when `Actor.SetBase` early-returns (`NewBase == Base`);
 /// - `WillowAIPawn` restores prior non-zero `Pawn.Floor` when `AIClass != None && AIClass.bIsCrawler`, and keeps
 ///   `NewFloor` when `bIsCrawler == false` or prior `Floor == (0, 0, 0)`.
 #[test]
@@ -1570,7 +1570,7 @@ fn nav_actors_skip_find_base_when_world_begun_play() {
     }
 }
 
-/// Direct unit tests for `UCylinderComponent::LineCheck` (`NATIVE_SET_PHYSICS_GAPS.md` §5.1, UNVERIFIED).
+/// Direct unit tests for `CylinderComponent.LineCheck` (`NATIVE_SET_PHYSICS_GAPS.md` §5.1, UNVERIFIED).
 #[test]
 fn cylinder_line_check_equations() {
     // Vertical floor sweep hitting top plane at z = -4 from z = 0..=-8: t0 = 0.5 -> hit time = 0.499, normal (0,0,1).
@@ -1718,4 +1718,92 @@ fn floor_cylinder_owner_filter_skips_non_blocking_and_refuses_unread_willow() {
     actors.borrow_mut().place(wio).unwrap();
     x.set(source, "Physics", Value::Byte(PHYS_FALLING));
     assert_eq!(floor(&mut x, source), Err((Missing::NotRead, BASE_CANDIDATE.to_string())));
+}
+
+/// Skipped-on-decode properties (direct `Actor.Physics`, inherited archetype `SVehicle.bAllowPhysFlying`, and
+/// direct `Pawn.Floor` in `SetBase`) refuse write-free with `NotYet { NotRead }`.
+#[test]
+fn skipped_properties_refuse_write_free_with_not_read() {
+    use ow_core::ObjectPath;
+    use ow_package::testkit::{Export, ints};
+
+    let mut s = ScriptToy::with_imports(&["Class", "ByteProperty", "BoolProperty", "IntProperty", "FloatProperty", "StructProperty"]);
+    let eng_pkg = s.p.add_import("Core", "Package", 0, "Engine");
+    let actor_cls = s.p.add_import("Core", "Class", eng_pkg, "Actor");
+    let sveh_cls = s.p.add_import("Core", "Class", eng_pkg, "SVehicle");
+    let pawn_cls = s.p.add_import("Core", "Class", eng_pkg, "Pawn");
+
+    // 1. Direct skip on Actor.Physics (FloatProperty for ByteProperty).
+    let mut a_body = ints(&[0]);
+    a_body.extend(s.p.tag("Physics", "FloatProperty", &2.0f32.to_le_bytes()));
+    a_body.extend_from_slice(&s.none);
+    s.p.add_export(actor_cls, "ActorSkippedPhysics", a_body);
+
+    // 2. Inherited archetype skip on SVehicle.bAllowPhysFlying (IntProperty for BoolProperty).
+    let mut v_arch = ints(&[0]);
+    v_arch.extend(s.p.tag("bAllowPhysFlying", "IntProperty", &1i32.to_le_bytes()));
+    v_arch.extend_from_slice(&s.none);
+    let arch = s.p.add_export(sveh_cls, "SVehArchSkippedFly", v_arch);
+    let mut v_child = ints(&[0]);
+    v_child.extend_from_slice(&s.none);
+    let mut v_child_exp = Export::new(sveh_cls, "SVehChildInheritFly", v_child);
+    v_child_exp.archetype = arch;
+    s.p.add_export_with(v_child_exp);
+
+    // 3. Direct skip on Pawn.Floor (IntProperty for StructProperty).
+    let mut p_body = ints(&[0]);
+    p_body.extend(s.p.tag("Floor", "IntProperty", &5i32.to_le_bytes()));
+    p_body.extend_from_slice(&s.none);
+    s.p.add_export(pawn_cls, "PawnSkippedFloor", p_body);
+
+    let skip_bytes = s.build();
+    let dir = std::env::temp_dir().join(format!(
+        "ow-world-set-physics-skip-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (e, g, w) = (engine(), gearbox(), willow(Variant::Good));
+    let defs = DefStore::from_synthetic(
+        &dir,
+        &[
+            ("Engine.upk", e.as_slice()),
+            ("GearboxFramework.upk", g.as_slice()),
+            ("WillowGame.upk", w.as_slice()),
+            ("SkipPhys.upk", skip_bytes.as_slice()),
+        ],
+        IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+    )
+    .unwrap();
+    let mut vm = Vm::new(ObjectSpace::new(), defs, Rc::new(AttributeSystem::new_empty()), ParityMode::Off);
+    register(&mut vm).unwrap();
+    crate::world::set_base::register(&mut vm).unwrap();
+    vm.find_class("Engine.Actor").unwrap();
+    vm.find_class("Engine.SVehicle").unwrap();
+    vm.find_class("Engine.Pawn").unwrap();
+    let f_phys = vm.find_function("Engine.Actor.SetPhysics").unwrap();
+
+    // Case 1: direct skip on Actor.Physics -> SetPhysics refuses write-free with NotRead.
+    let o_phys = vm.defs.find(&mut vm.space, &ObjectPath::parse("SkipPhys.ActorSkippedPhysics").unwrap()).unwrap().unwrap();
+    let c0 = crate::pools::Counters::read(&vm);
+    let err = vm.call(f_phys, Some(o_phys), vec![Value::Byte(PHYS_FALLING)]).unwrap_err();
+    assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead), "Physics skip: {err:?}");
+    assert!(!c0.moved(&vm));
+
+    // Case 2: inherited archetype skip on SVehicle.bAllowPhysFlying -> SetPhysics(PHYS_Flying) refuses NotRead.
+    let o_veh = vm.defs.find(&mut vm.space, &ObjectPath::parse("SkipPhys.SVehChildInheritFly").unwrap()).unwrap().unwrap();
+    let c0 = crate::pools::Counters::read(&vm);
+    let err = vm.call(f_phys, Some(o_veh), vec![Value::Byte(PHYS_FLYING)]).unwrap_err();
+    assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead), "bAllowPhysFlying skip: {err:?}");
+    assert!(!c0.moved(&vm));
+
+    // Case 3: direct skip on Pawn.Floor -> set_base::preflight_native refuses write-free with NotRead.
+    let o_pawn = vm.defs.find(&mut vm.space, &ObjectPath::parse("SkipPhys.PawnSkippedFloor").unwrap()).unwrap().unwrap();
+    let c0 = crate::pools::Counters::read(&vm);
+    let err = crate::world::set_base::preflight_native(&vm, o_pawn, None, [0.0, 0.0, 1.0]).unwrap_err();
+    assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead), "Floor skip: {err:?}");
+    assert!(!c0.moved(&vm));
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

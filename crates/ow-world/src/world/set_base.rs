@@ -79,7 +79,7 @@ enum SetBaseKind {
     /// `Engine.Actor` and all non-`Pawn` `Actor` subclasses (319 native classes + script subclasses).
     Actor,
     /// `Engine.Pawn` and non-`WillowAIPawn` `Pawn` subclasses (17 native classes + script subclasses): writes
-    /// `Pawn.Floor = NewFloor` before `AActor::SetBase`.
+    /// `Pawn.Floor = NewFloor` before `Actor.SetBase`.
     Pawn,
     /// `WillowGame.WillowAIPawn`, `WillowAICranePawn`, `DeployableTurretActor` (3 native classes + script subclasses):
     /// saves `Pawn.Floor`, runs `Pawn`'s `SetBase`, and restores prior non-zero `Pawn.Floor` when
@@ -149,8 +149,9 @@ fn script(message: String) -> VmError {
 
 pub(crate) fn resident(vm: &Vm, o: ObjRef) -> Result<(), VmError> {
     let x = vm.space.heap.get(o)?;
+    let undefined = vm.space.classes.get_layout(x.class).is_none_or(|l| !l.is_defined());
     let short = vm.space.classes.get_layout(x.class).is_some_and(|l| x.slots.len() < l.slot_count() as usize);
-    if vm.defs.is_unloaded(&vm.space, o) || vm.defs.is_failed(&vm.space, o) || short {
+    if undefined || vm.defs.is_unloaded(&vm.space, o) || vm.defs.is_failed(&vm.space, o) || short {
         return Err(NotYet::not_read(NOT_LOADED, RECORD).into());
     }
     Ok(())
@@ -159,8 +160,18 @@ pub(crate) fn resident(vm: &Vm, o: ObjRef) -> Result<(), VmError> {
 fn field(vm: &Vm, o: ObjRef, name: &str) -> Result<(PropKind, Value), VmError> {
     let class = vm.space.heap.get(o)?.class;
     let p = vm.space.prop(class, name).ok_or_else(|| script(format!("{} declares no {name}", class_path(vm, o))))?;
-    let kind = vm.space.classes.decl(p).map(|d| d.kind.clone()).ok_or_else(|| script(format!("{name} undeclared")))?;
-    Ok((kind, vm.space.read(o, PropAddr::scalar(p))?.clone()))
+    let decl = vm.space.classes.decl(p).ok_or_else(|| script(format!("{name} undeclared")))?;
+    if decl.array_dim != 1 {
+        return Err(script(format!("{name} has array_dim {}, expected scalar (1)", decl.array_dim)));
+    }
+    if vm.defs.is_skipped_or_inherited(&vm.space, o, p) {
+        return Err(NotYet::not_read(
+            format!("{WHAT}: {}.{name} was skipped on decode (tainted default)", class_path(vm, o)),
+            RECORD_GAPS,
+        )
+        .into());
+    }
+    Ok((decl.kind.clone(), vm.space.read(o, PropAddr::scalar(p))?.clone()))
 }
 
 fn flag(vm: &Vm, o: ObjRef, name: &str) -> Result<bool, VmError> {
@@ -299,7 +310,7 @@ fn check_actor(vm: &Vm, o: ObjRef) -> Result<(), VmError> {
     Ok(())
 }
 
-/// What `AActor::SetBase` steps 6-10 do when steps 2-5 do not early-return.
+/// What `Actor.SetBase` steps 6-10 do when steps 2-5 do not early-return.
 struct ActorBodyPlan {
     old: Option<ObjRef>,
     new: Option<ObjRef>,
@@ -407,12 +418,8 @@ pub(crate) fn run_native(vm: &mut Vm, receiver: ObjRef, new: Option<ObjRef>, new
     let Some(plan) = plan_with_floor(vm, receiver, new, new_floor, None, &Value::Name(ow_object::ids::NameId::NONE))? else {
         return Ok(());
     };
-    let entry = marks(vm);
-    match commit(vm, receiver, &plan) {
-        Ok(()) => Ok(()),
-        Err(e) if marks(vm) != entry => Err(crate::pools::after_partial_writes(e)),
-        Err(e) => Err(e),
-    }
+    let entry = crate::pools::Counters::read(vm);
+    commit(vm, receiver, &plan).map_err(|e| crate::pools::after_counted_writes(vm, entry, e))
 }
 
 /// `SetBase(new, , skel, attach)`'s preflight alone, for a caller that must decide its refusals before its own writes
@@ -427,12 +434,8 @@ pub(crate) fn run(vm: &mut Vm, receiver: ObjRef, new: Option<ObjRef>, skel: Opti
     let Some(plan) = plan(vm, receiver, new, skel, attach)? else {
         return Ok(());
     };
-    let entry = marks(vm);
-    match commit(vm, receiver, &plan) {
-        Ok(()) => Ok(()),
-        Err(e) if marks(vm) != entry => Err(crate::pools::after_partial_writes(e)),
-        Err(e) => Err(e),
-    }
+    let entry = crate::pools::Counters::read(vm);
+    commit(vm, receiver, &plan).map_err(|e| crate::pools::after_counted_writes(vm, entry, e))
 }
 
 /// `SetBase(None, , None, 'None')` preflight alone (load-free, write-free), for `Actor.Destroy` unbasing
@@ -625,10 +628,6 @@ fn commit(vm: &mut Vm, receiver: ObjRef, plan: &Plan) -> Result<(), VmError> {
     Ok(())
 }
 
-fn marks(vm: &Vm) -> (u64, u64, u64) {
-    (vm.space.heap.committed_writes(), vm.rng.draws(), vm.defs.load_transitions())
-}
-
 fn set_base(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     let receiver = c.this.ok_or_else(|| script("called with no actor".to_string()))?;
     let object_arg = |c: &NativeCall<'_>, i: usize| -> Result<Option<ObjRef>, VmError> {
@@ -664,12 +663,9 @@ fn set_base(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     let Some(plan) = plan_with_floor(c.vm, receiver, new, new_floor, skel, &attach)? else {
         return Ok(Value::None);
     };
-    let entry = marks(c.vm);
-    match commit(c.vm, receiver, &plan) {
-        Ok(()) => Ok(Value::None),
-        Err(e) if marks(c.vm) != entry => Err(crate::pools::after_partial_writes(e)),
-        Err(e) => Err(e),
-    }
+    let entry = crate::pools::Counters::read(c.vm);
+    commit(c.vm, receiver, &plan).map_err(|e| crate::pools::after_counted_writes(c.vm, entry, e))?;
+    Ok(Value::None)
 }
 
 /// Binds the key in Off (the caller binds in Off only; keep-existing).
