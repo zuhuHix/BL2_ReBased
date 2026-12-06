@@ -219,7 +219,7 @@ pub fn is_champion_off(
     if !BALANCE_CHAMPION.iter().any(|n| n.eq_ignore_ascii_case(&native)) {
         return Err(NotYet::not_read(format!("{IS_CHAMPION} {native}"), RECORD_OFF).into());
     }
-    let state = match scalar_field(space, context, "BalanceDefinitionState")? {
+    let state = match scalar_field(space, defs, context, "BalanceDefinitionState", RECORD_OFF)? {
         (v, PropKind::Struct(_)) => v,
         _ => return Err(bad("BalanceDefinitionState is not declared as a struct".into())),
     };
@@ -234,7 +234,7 @@ pub fn is_champion_off(
     let balance_class = space.heap.get(balance)?.class;
     let balance_native = first_native(space, defs, balance_class).unwrap_or_else(|| class_path(space, balance));
     if CHAMPION_BALANCE_CLASSES.iter().any(|n| n.eq_ignore_ascii_case(&balance_native)) {
-        return match scalar_field(space, balance, "Champion")? {
+        return match scalar_field(space, defs, balance, "Champion", RECORD_OFF)? {
             (Value::Bool(b), PropKind::Bool) => Ok(*b),
             _ => Err(bad("Champion is not declared as a bool".into())),
         };
@@ -253,7 +253,7 @@ pub(super) fn read_off(cx: &mut EvalCx<'_>, resolver: ObjRef, context: Option<Ob
     if not_resident(space, defs, resolver)? {
         return Err(NotYet::not_read(RESOLVER_NOT_LOADED, RECORD_OFF).into());
     }
-    match scalar_field(space, resolver, "ValueToResolve")? {
+    match scalar_field(space, defs, resolver, "ValueToResolve", RECORD_OFF)? {
         (Value::Byte(0), PropKind::Byte { .. }) => {}
         (Value::Byte(_), PropKind::Byte { .. }) => return Ok(0.0),
         _ => return Err(bad("ValueToResolve is not declared as a byte".into())),

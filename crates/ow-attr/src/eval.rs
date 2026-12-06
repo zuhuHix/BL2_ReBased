@@ -51,11 +51,11 @@
 
 use std::cell::RefCell;
 
-use ow_core::NotYet;
+use ow_core::{NotYet, ParityMode};
 use ow_core::num::{RoundingMode, round_mode};
 use ow_core::rand::CrtStream;
 use ow_object::heap::{ObjectSpace, Origin};
-use ow_object::ids::{ClassId, NameId, ObjRef, PropAddr};
+use ow_object::ids::{ClassId, NameId, ObjRef, PropAddr, PropId};
 use ow_object::layout::PropKind;
 use ow_object::value::Value;
 
@@ -744,13 +744,24 @@ fn resident(cx: &mut EvalCx<'_>, obj: ObjRef, what: &str) -> Result<(), AttrErro
 }
 
 /// Scalar property `name` (`array_dim == 1`) of the resident `obj`, read without a load (`BadData` when its class has
-/// none or declares a static array).
+/// none or declares a static array). In `ParityMode::Off`, refuses undefined classes or properties skipped during tag
+/// decoding (`DefStore::is_skipped_or_inherited`) with `NotYet { NotRead }`.
 pub(crate) fn resident_field(cx: &mut EvalCx<'_>, obj: ObjRef, name: &str) -> Result<Value, AttrError> {
-    let space = cx.world.parts().space;
+    let WorldParts { space, defs, .. } = cx.world.parts();
     let class = space.heap.get(obj)?.class;
+    if defs.as_deref().is_some_and(|d| d.mode() == ParityMode::Off)
+        && space.classes.get_layout(class).is_some_and(|l| !l.is_defined())
+    {
+        return Err(NotYet::not_read(
+            format!("{} is not defined (reading {name})", class_path(space, obj)),
+            "NATIVE_ATTR_RESOLVER_GAPS.md",
+        )
+        .into());
+    }
     let p = space.prop(class, name).ok_or_else(|| AttrError::BadData {
         reason: format!("{} has no property {name}", class_path(space, obj)).into(),
     })?;
+    check_skipped_prop_off(space, defs.as_deref(), obj, p, name, "NATIVE_ATTR_RESOLVER_GAPS.md")?;
     let decl = space.classes.decl(p).ok_or_else(|| AttrError::BadData {
         reason: format!("{name} has no declaration").into(),
     })?;
@@ -760,6 +771,29 @@ pub(crate) fn resident_field(cx: &mut EvalCx<'_>, obj: ObjRef, name: &str) -> Re
         });
     }
     Ok(space.read(obj, PropAddr::scalar(p))?.clone())
+}
+
+/// In `ParityMode::Off`, refuses with write-free `NotYet { NotRead }` if `prop` on `o` (or its archetype/template
+/// chain) was skipped by the tag decoder. `ParityMode::Reference` is left untouched.
+pub(crate) fn check_skipped_prop_off(
+    space: &ObjectSpace,
+    defs: Option<&ow_defs::DefStore>,
+    o: ObjRef,
+    prop: PropId,
+    name: &str,
+    record: &'static str,
+) -> Result<(), AttrError> {
+    if let Some(d) = defs
+        && d.mode() == ParityMode::Off
+        && d.is_skipped_or_inherited(space, o, prop)
+    {
+        return Err(NotYet::not_read(
+            format!("skipped property {name} on {}", class_path(space, o)),
+            record,
+        )
+        .into());
+    }
+    Ok(())
 }
 
 /// Whether `o` is not resident: a store handle not loaded (or failed), or a stand-in without its slots. Pure read:
@@ -778,16 +812,27 @@ pub(crate) fn not_resident(
 }
 
 /// Scalar property `name` of resident `o` with its declared [`PropKind`] (`BadData` when undeclared, missing a
-/// declaration, or `array_dim != 1`). Pure read: loads and interns nothing.
+/// declaration, or `array_dim != 1`; `NotYet { NotRead }` on undefined class stubs or properties skipped during tag
+/// decoding in `ParityMode::Off`). Pure read: loads and interns nothing.
 pub(crate) fn scalar_field<'s>(
     space: &'s ObjectSpace,
+    defs: Option<&ow_defs::DefStore>,
     o: ObjRef,
     name: &str,
+    record: &'static str,
 ) -> Result<(&'s Value, &'s PropKind), AttrError> {
     let class = space.heap.get(o)?.class;
+    if space.classes.get_layout(class).is_some_and(|l| !l.is_defined()) {
+        return Err(NotYet::not_read(
+            format!("{} is not defined (reading {name})", class_path(space, o)),
+            record,
+        )
+        .into());
+    }
     let p = space.prop(class, name).ok_or_else(|| AttrError::BadData {
         reason: format!("{} declares no {name}", class_path(space, o)).into(),
     })?;
+    check_skipped_prop_off(space, defs, o, p, name, record)?;
     let decl = space.classes.decl(p).ok_or_else(|| AttrError::BadData {
         reason: format!("{name} has no declaration").into(),
     })?;

@@ -25,7 +25,7 @@ use ow_object::value::Value;
 
 use super::{RECORD, ensure_loaded, native_stand_in, not_declared};
 use crate::api::{AttrError, ContextResolver, EngineQuery, EvalCx, WorldParts};
-use crate::eval::{class_path, not_resident, scalar_field};
+use crate::eval::{check_skipped_prop_off, class_path, not_resident, scalar_field};
 use crate::registry::AttributeSystem;
 
 /// The record of the Off rules.
@@ -138,7 +138,7 @@ fn get_a_willow_pawn(
                     .into());
                 }
                 visited.push(cur);
-                let driver = match scalar_field(space, cur, "Driver")? {
+                let driver = match scalar_field(space, defs, cur, "Driver", RECORD_BODY_PAWN)? {
                     (Value::Object(r), PropKind::Object { .. }) => *r,
                     _ => {
                         return Err(bad(format!(
@@ -209,7 +209,7 @@ pub fn equipped_off(
         )
         .into());
     }
-    let location = match scalar_field(space, resolver, "EquipmentLocation")? {
+    let location = match scalar_field(space, defs, resolver, "EquipmentLocation", RECORD_BODY_PAWN)? {
         (Value::Byte(b), PropKind::Byte { .. }) => *b,
         _ => {
             return Err(bad(format!(
@@ -233,12 +233,20 @@ pub fn equipped_off(
         .into());
     }
     let pawn_class = space.heap.get(pawn)?.class;
+    if space.classes.get_layout(pawn_class).is_some_and(|l| !l.is_defined()) {
+        return Err(NotYet::not_read(
+            format!("{WHO}: {} is not defined (reading EquippedItems)", class_path(space, pawn)),
+            RECORD_BODY_PAWN,
+        )
+        .into());
+    }
     let prop = space.prop(pawn_class, "EquippedItems").ok_or_else(|| {
         bad(format!(
             "{WHO}: {} declares no EquippedItems",
             class_path(space, pawn)
         ))
     })?;
+    check_skipped_prop_off(space, defs, pawn, prop, "EquippedItems", RECORD_BODY_PAWN)?;
     let decl = space
         .classes
         .decl(prop)

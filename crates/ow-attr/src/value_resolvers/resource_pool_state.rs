@@ -56,8 +56,13 @@ fn value_reference(cx: &mut EvalCx<'_>, resolver: ObjRef) -> Result<f32, AttrErr
     .into())
 }
 
-fn scalar_float(space: &ObjectSpace, obj: ObjRef, name: &str) -> Result<f32, AttrError> {
-    match scalar_field(space, obj, name)? {
+fn scalar_float(
+    space: &ObjectSpace,
+    defs: Option<&ow_defs::DefStore>,
+    obj: ObjRef,
+    name: &str,
+) -> Result<f32, AttrError> {
+    match scalar_field(space, defs, obj, name, RECORD_GAPS)? {
         (Value::Float(v), PropKind::Float | PropKind::FloatAttribute) => Ok(*v),
         _ => Err(bad(format!(
             "{WHO}: {}.{name} is not declared as a scalar float",
@@ -78,7 +83,7 @@ fn value_off(cx: &mut EvalCx<'_>, resolver: ObjRef, context: ObjRef) -> Result<f
         )
         .into());
     }
-    let raw = match scalar_field(space, resolver, "PoolState")? {
+    let raw = match scalar_field(space, defs, resolver, "PoolState", RECORD_GAPS)? {
         (Value::Byte(b), PropKind::Byte { .. }) => *b,
         _ => return Err(bad(format!("{WHO}: PoolState is not declared as a scalar byte"))),
     };
@@ -97,10 +102,10 @@ fn value_off(cx: &mut EvalCx<'_>, resolver: ObjRef, context: ObjRef) -> Result<f
         )
         .into());
     }
-    let max_value = scalar_float(space, context, "MaxValue")?;
-    let min_value = scalar_float(space, context, "MinValue")?;
-    let current_value = scalar_float(space, context, "CurrentValue")?;
-    let is_regenerating = match scalar_field(space, context, "IsRegenerating")? {
+    let max_value = scalar_float(space, defs, context, "MaxValue")?;
+    let min_value = scalar_float(space, defs, context, "MinValue")?;
+    let current_value = scalar_float(space, defs, context, "CurrentValue")?;
+    let is_regenerating = match scalar_field(space, defs, context, "IsRegenerating", RECORD_GAPS)? {
         (Value::Int(n), PropKind::Int | PropKind::IntAttribute) => *n,
         _ => {
             return Err(bad(format!(
@@ -110,7 +115,7 @@ fn value_off(cx: &mut EvalCx<'_>, resolver: ObjRef, context: ObjRef) -> Result<f
         }
     };
     // Follow Definition -> Resource -> bIntegerOnlyUpdates unconditionally before the state branch, matching native.
-    let def = match scalar_field(space, context, "Definition")? {
+    let def = match scalar_field(space, defs, context, "Definition", RECORD_GAPS)? {
         (Value::Object(Some(d)), PropKind::Object { .. }) => *d,
         (Value::Object(None), PropKind::Object { .. }) => {
             return Err(bad(format!(
@@ -132,7 +137,7 @@ fn value_off(cx: &mut EvalCx<'_>, resolver: ObjRef, context: ObjRef) -> Result<f
         )
         .into());
     }
-    let resource = match scalar_field(space, def, "Resource")? {
+    let resource = match scalar_field(space, defs, def, "Resource", RECORD_GAPS)? {
         (Value::Object(Some(r)), PropKind::Object { .. }) => *r,
         (Value::Object(None), PropKind::Object { .. }) => {
             return Err(bad(format!(
@@ -157,7 +162,7 @@ fn value_off(cx: &mut EvalCx<'_>, resolver: ObjRef, context: ObjRef) -> Result<f
         )
         .into());
     }
-    let int_only = match scalar_field(space, resource, "bIntegerOnlyUpdates")? {
+    let int_only = match scalar_field(space, defs, resource, "bIntegerOnlyUpdates", RECORD_GAPS)? {
         (Value::Bool(b), PropKind::Bool) => *b,
         _ => {
             return Err(bad(format!(

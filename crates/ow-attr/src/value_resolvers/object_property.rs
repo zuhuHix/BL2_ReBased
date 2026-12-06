@@ -30,8 +30,8 @@ use ow_object::value::Value;
 use super::RECORD;
 use crate::api::{AttrError, EvalCx, Storage, ValueResolver, WorldParts};
 use crate::eval::{
-    class_path, ensure_loaded, is_a_complete, name, not_resident, number, parity, required,
-    scalar_field,
+    check_skipped_prop_off, class_path, ensure_loaded, is_a_complete, name, not_resident, number,
+    parity, required, scalar_field,
 };
 use crate::registry::AttributeSystem;
 use crate::stack::NumKind;
@@ -118,8 +118,8 @@ fn target_reference(cx: &mut EvalCx<'_>, resolver: ObjRef, context: ObjRef) -> R
 fn target_off(cx: &mut EvalCx<'_>, resolver: ObjRef, context: ObjRef) -> Result<Target, AttrError> {
     ensure_loaded(cx, resolver)?;
     let property = {
-        let space = cx.world.parts().space;
-        match scalar_field(space, resolver, "PropertyName")? {
+        let WorldParts { space, defs, .. } = cx.world.parts();
+        match scalar_field(space, defs.as_deref(), resolver, "PropertyName", RECORD_GAPS)? {
             (Value::Name(n), PropKind::Name) => *n,
             _ => return Err(bad(format!("{WHO}: PropertyName is not declared as a scalar name"))),
         }
@@ -161,6 +161,16 @@ fn target_off(cx: &mut EvalCx<'_>, resolver: ObjRef, context: ObjRef) -> Result<
         }
     };
     ensure_loaded(cx, context)?;
+    {
+        let WorldParts { space, defs, .. } = cx.world.parts();
+        let prop_name = space.names.text(property).into_owned();
+        match &target {
+            Target::Stack { prop, .. } | Target::Plain { prop, .. } => {
+                check_skipped_prop_off(space, defs.as_deref(), context, *prop, &prop_name, RECORD_GAPS)?;
+            }
+            Target::Neither => {}
+        }
+    }
     Ok(target)
 }
 
@@ -189,7 +199,13 @@ fn need(
 }
 
 fn read(cx: &mut EvalCx<'_>, context: ObjRef, prop: PropId) -> Result<f32, AttrError> {
-    let space = cx.world.parts().space;
+    let WorldParts { space, defs, .. } = cx.world.parts();
+    let prop_name = space
+        .classes
+        .decl(prop)
+        .map(|d| space.names.text(d.name).into_owned())
+        .unwrap_or_else(|| format!("{prop:?}"));
+    check_skipped_prop_off(space, defs.as_deref(), context, prop, &prop_name, RECORD_GAPS)?;
     number(
         "an attribute property",
         space.read(context, PropAddr::scalar(prop))?,
@@ -275,7 +291,7 @@ fn read_only_off(cx: &mut EvalCx<'_>, resolver: ObjRef, context: ObjRef) -> Resu
         )
         .into());
     }
-    let property = match scalar_field(space, resolver, "PropertyName")? {
+    let property = match scalar_field(space, defs, resolver, "PropertyName", RECORD_GAPS)? {
         (Value::Name(n), PropKind::Name) => *n,
         _ => {
             return Err(bad(format!(
@@ -322,6 +338,8 @@ fn read_only_off(cx: &mut EvalCx<'_>, resolver: ObjRef, context: ObjRef) -> Resu
         )
         .into());
     }
+    let prop_name = space.names.text(property).into_owned();
+    check_skipped_prop_off(space, defs, context, prop, &prop_name, RECORD_GAPS)?;
     let val = number(
         "a read-only object property",
         space.read(context, PropAddr::scalar(prop))?,

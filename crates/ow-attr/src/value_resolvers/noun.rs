@@ -315,14 +315,22 @@ fn declared(space: &ObjectSpace, context: ObjRef, name: &str) -> Result<PropId, 
 
 /// Preflight steps 4 and 5 (section 10.5) on a read class: the declarations, the `Role` byte and the count. Reads
 /// only.
-fn shape(space: &ObjectSpace, context: ObjRef, provider: Provider, state: PropId) -> Result<Shape, AttrError> {
+fn shape(
+    space: &ObjectSpace,
+    defs: Option<&ow_defs::DefStore>,
+    context: ObjRef,
+    provider: Provider,
+    state: PropId,
+) -> Result<Shape, AttrError> {
     let path = class_path(space, context);
     let mistyped = |field: &str, what: &str| diag(format!("{path}.{field} is not {what}"));
     let role = declared(space, context, "Role")?;
+    crate::eval::check_skipped_prop_off(space, defs, context, role, "Role", NOTE)?;
     let decl = space.classes.decl(role).ok_or(LayoutError::NotAProperty(role))?;
     if !matches!(decl.kind, PropKind::Byte { .. }) || decl.array_dim != 1 {
         return Err(mistyped("Role", "a byte"));
     }
+    crate::eval::check_skipped_prop_off(space, defs, context, state, NOUN_STATE, NOTE)?;
     let decl = space.classes.decl(state).ok_or(LayoutError::NotAProperty(state))?;
     let state_ok = decl.array_dim == 1
         && match &decl.kind {
@@ -336,6 +344,7 @@ fn shape(space: &ObjectSpace, context: ObjRef, provider: Provider, state: PropId
     }
     let replicated = if provider.replicated() {
         let nouns = declared(space, context, "ReplicatedNouns")?;
+        crate::eval::check_skipped_prop_off(space, defs, context, nouns, "ReplicatedNouns", NOTE)?;
         let decl = space.classes.decl(nouns).ok_or(LayoutError::NotAProperty(nouns))?;
         let ok = matches!(&decl.kind, PropKind::Struct(s) if struct_name(space, *s) == "ReplicatedNounAttributeState")
             && decl.array_dim == CAPACITY;
@@ -343,11 +352,13 @@ fn shape(space: &ObjectSpace, context: ObjRef, provider: Provider, state: PropId
             return Err(mistyped("ReplicatedNouns", "a fixed array of 20 ReplicatedNounAttributeState"));
         }
         let num = declared(space, context, "NumReplicatedNouns")?;
+        crate::eval::check_skipped_prop_off(space, defs, context, num, "NumReplicatedNouns", NOTE)?;
         let decl = space.classes.decl(num).ok_or(LayoutError::NotAProperty(num))?;
         if !matches!(decl.kind, PropKind::Int) || decl.array_dim != 1 {
             return Err(mistyped("NumReplicatedNouns", "an int"));
         }
         let dirty = declared(space, context, "bNetDirty")?;
+        crate::eval::check_skipped_prop_off(space, defs, context, dirty, "bNetDirty", NOTE)?;
         let decl = space.classes.decl(dirty).ok_or(LayoutError::NotAProperty(dirty))?;
         if !matches!(decl.kind, PropKind::Bool) || decl.array_dim != 1 {
             return Err(mistyped("bNetDirty", "a bool"));
@@ -590,7 +601,7 @@ fn locate(
         .into());
     }
     let (provider, shape) = {
-        let space = cx.world.parts().space;
+        let crate::api::WorldParts { space, defs, .. } = cx.world.parts();
         let provider = provider_of(space, context);
         // Step 3: an unread class with strategy 1 or 2.
         if provider == Provider::Unread && strategy != 0 {
@@ -599,7 +610,7 @@ fn locate(
         // Steps 4 and 5: the fields and the count of a read class.
         let shape = match provider {
             Provider::Unread => None,
-            _ => Some(shape(space, context, provider, state)?),
+            _ => Some(shape(space, defs.as_deref(), context, provider, state)?),
         };
         (provider, shape)
     };
@@ -801,7 +812,7 @@ fn plan(
             let strategy = byte("ReplicationStrategy", field(space, &e, "ReplicationStrategy")?)?;
             return Err(unread_refusal(space, owner, strategy));
         }
-        let replicated = shape(space, owner, provider, state)?.replicated;
+        let replicated = shape(space, None, owner, provider, state)?.replicated;
         check_slot(space, owner, &e, replicated)?;
         target = replicated;
     }

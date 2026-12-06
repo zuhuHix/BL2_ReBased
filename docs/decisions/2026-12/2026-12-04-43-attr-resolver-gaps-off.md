@@ -95,6 +95,13 @@ shared read-only, load-free validation helpers in `crates/ow-attr/src/eval.rs` (
      it is pure read (write-free and load-free), reads plain or attribute `Float`, `Int`, and `Byte` properties (finite
      floats enforced) across the superclass chain, returns `0.0` for non-numeric or missing properties (on complete
      ancestry), forwards `base_value` to `value`, and returns `Ok(None)` from `storage`.
+7. **Pre-Sol hardening (`ParityMode::Off` only; `ParityMode::Reference` unchanged):**
+   - Merged `origin/main` cleanly for `DefStore::is_skipped_or_inherited` and wired `check_skipped_prop_off` +
+     `!layout.is_defined()` guards into `eval.rs` (`scalar_field`, `resident_field`) and every Off semantic property
+     read across `inventory.rs` (`EquippedItems`), `attribute_slot_effect.rs` (`AttributeSlots`),
+     `resource_pool_state.rs`, `targetable.rs`, `object_property.rs` (`target_off`, `read`, `read_only_off`), and
+     `noun.rs` (`shape`).
+   - Added a synthetic direct + archetype-inherited skipped-property regression test in `resolver_gaps_tests.rs`.
 
 ## Verification and open items
 

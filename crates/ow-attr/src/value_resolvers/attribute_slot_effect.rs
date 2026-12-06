@@ -20,7 +20,8 @@ use ow_object::value::Value;
 
 use crate::api::{AttrError, EvalCx, ValueResolver, WorldParts};
 use crate::eval::{
-    byte, class_path, name, not_resident, parity, required, scalar_field, scalar_struct_field,
+    byte, check_skipped_prop_off, class_path, name, not_resident, parity, required, scalar_field,
+    scalar_struct_field,
 };
 use crate::registry::AttributeSystem;
 
@@ -67,10 +68,11 @@ fn value_reference(cx: &mut EvalCx<'_>, resolver: ObjRef) -> Result<f32, AttrErr
 /// Reads `DefinitionData.<field_name>` on a resident `WillowWeapon` or `WillowItem` without loading anything.
 fn inventory_definition(
     space: &ObjectSpace,
+    defs: Option<&ow_defs::DefStore>,
     context: ObjRef,
     field_name: &str,
 ) -> Result<Option<ObjRef>, AttrError> {
-    let def_data = match scalar_field(space, context, "DefinitionData")? {
+    let def_data = match scalar_field(space, defs, context, "DefinitionData", RECORD_GAPS)? {
         (v, PropKind::Struct(_)) => v,
         _ => {
             return Err(bad(format!(
@@ -165,11 +167,11 @@ fn value_off(cx: &mut EvalCx<'_>, resolver: ObjRef, context: ObjRef) -> Result<f
         )
         .into());
     }
-    let slot_name = match scalar_field(space, resolver, "SlotName")? {
+    let slot_name = match scalar_field(space, defs, resolver, "SlotName", RECORD_GAPS)? {
         (Value::Name(n), PropKind::Name) => *n,
         _ => return Err(bad(format!("{WHO}: SlotName is not declared as a scalar name"))),
     };
-    let slot_prop = match scalar_field(space, resolver, "SlotProperty")? {
+    let slot_prop = match scalar_field(space, defs, resolver, "SlotProperty", RECORD_GAPS)? {
         (Value::Byte(b), PropKind::Byte { .. }) => *b,
         _ => return Err(bad(format!("{WHO}: SlotProperty is not declared as a scalar byte"))),
     };
@@ -200,7 +202,7 @@ fn value_off(cx: &mut EvalCx<'_>, resolver: ObjRef, context: ObjRef) -> Result<f
         .into());
     }
     // Virtual WillowInventory.GetInventoryDefinition() (UNVERIFIED fitted layout match).
-    let def_opt = inventory_definition(space, context, def_field)?;
+    let def_opt = inventory_definition(space, defs, context, def_field)?;
     let Some(def) = def_opt else {
         return Ok(0.0);
     };
@@ -211,7 +213,7 @@ fn value_off(cx: &mut EvalCx<'_>, resolver: ObjRef, context: ObjRef) -> Result<f
         )
         .into());
     }
-    let raw_max = match scalar_field(space, def, "AttributeSlotMaxActivated")? {
+    let raw_max = match scalar_field(space, defs, def, "AttributeSlotMaxActivated", RECORD_GAPS)? {
         (Value::Int(n), PropKind::Int) => *n,
         _ => {
             return Err(bad(format!(
@@ -228,6 +230,7 @@ fn value_off(cx: &mut EvalCx<'_>, resolver: ObjRef, context: ObjRef) -> Result<f
     let slots_prop = space.prop(context_class, "AttributeSlots").ok_or_else(|| {
         bad(format!("{WHO}: {} declares no AttributeSlots", class_path(space, context)))
     })?;
+    check_skipped_prop_off(space, defs, context, slots_prop, "AttributeSlots", RECORD_GAPS)?;
     let slots_decl = space
         .classes
         .decl(slots_prop)

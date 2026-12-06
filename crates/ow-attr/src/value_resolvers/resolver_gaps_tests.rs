@@ -745,3 +745,113 @@ fn object_property_and_read_only_off_and_reference_invariance() {
         "value resolver class Engine.ReadOnlyObjectPropertyAttributeValueResolver",
     );
 }
+
+#[test]
+fn off_resolvers_refuse_direct_and_inherited_skipped_properties_write_free() {
+    use crate::api::{AttrError, AttrWorld, EvalCx, GlobalSlots, NumForms, WorldParts};
+    use ow_core::{ObjectPath, ParityMode};
+    use ow_core::rand::{CrtRand, CrtStream, Rand15};
+    use ow_defs::DefStore;
+    use ow_defs::identity::IdentityPolicy;
+    use ow_object::heap::ObjectSpace;
+    use ow_object::ids::{ObjRef, PropId};
+    use ow_package::testkit::Export;
+    use ow_package::testkit::script::ScriptToy;
+
+    struct SkipWorld {
+        space: ObjectSpace,
+        defs: DefStore,
+        slots: GlobalSlots,
+        rng: CrtRand,
+    }
+
+    impl AttrWorld for SkipWorld {
+        fn parts(&mut self) -> WorldParts<'_> {
+            WorldParts::new(&mut self.space, Some(&mut self.defs))
+        }
+        fn globals(&mut self) -> Result<ObjRef, AttrError> {
+            Err(AttrError::BadData {
+                reason: "no globals in test".into(),
+            })
+        }
+        fn game_info(&mut self) -> Result<Option<ObjRef>, AttrError> {
+            Ok(None)
+        }
+        fn global_slots(&mut self) -> &mut GlobalSlots {
+            &mut self.slots
+        }
+        fn attribute_changed(&mut self, _: ObjRef, _: PropId, _: NumForms) -> Result<(), AttrError> {
+            Ok(())
+        }
+        fn rng(&mut self, _: CrtStream) -> Result<&mut dyn Rand15, AttrError> {
+            Ok(&mut self.rng)
+        }
+    }
+
+    let mut t = ScriptToy::with_imports(&["Class", "FloatProperty", "IntProperty", "NameProperty", "ByteProperty"]);
+    let object = t.class("Object", 0);
+    let ro_cls = t.class("ReadOnlyObjectPropertyAttributeValueResolver", object);
+    t.prop("Name", ro_cls, "PropertyName", 0, 0);
+    let holder_cls = t.class("ToyPropHolder", object);
+    t.prop("Float", holder_cls, "PlainFloat", 0, 0);
+
+    // Resolver targeting `PlainFloat`.
+    let mut res_body = 0i32.to_le_bytes().to_vec();
+    res_body.extend(t.p.name_tag("PropertyName", "PlainFloat"));
+    res_body.extend_from_slice(&t.none);
+    t.p.add_export_with(Export::new(ro_cls, "RoResolver", res_body));
+
+    // Direct + archetype-inherited skipped `PlainFloat` on `ToyPropHolder`.
+    let mut skip_body = 0i32.to_le_bytes().to_vec();
+    skip_body.extend(t.p.int_tag("PlainFloat", 1));
+    skip_body.extend_from_slice(&t.none);
+    let skip_idx = t.p.add_export_with(Export::new(holder_cls, "SkippedHolder", skip_body));
+
+    let mut child_body = 0i32.to_le_bytes().to_vec();
+    child_body.extend_from_slice(&t.none);
+    let mut child_exp = Export::new(holder_cls, "ChildSkippedHolder", child_body);
+    child_exp.archetype = skip_idx;
+    t.p.add_export_with(child_exp);
+
+    let pkg = t.build();
+    let dir = std::env::temp_dir().join(format!("ow_attr_skip_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut defs = DefStore::from_synthetic(
+        &dir,
+        &[("Engine.upk", pkg.as_slice())],
+        IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+    )
+    .unwrap();
+    let mut space = ObjectSpace::new();
+    let resolver = defs
+        .find(&mut space, &ObjectPath::parse("Engine.RoResolver").unwrap())
+        .unwrap()
+        .unwrap();
+    let direct = defs
+        .find(&mut space, &ObjectPath::parse("Engine.SkippedHolder").unwrap())
+        .unwrap()
+        .unwrap();
+    let child = defs
+        .find(&mut space, &ObjectPath::parse("Engine.ChildSkippedHolder").unwrap())
+        .unwrap()
+        .unwrap();
+
+    let mut w = SkipWorld {
+        space,
+        defs,
+        slots: GlobalSlots::default(),
+        rng: CrtRand::new(1),
+    };
+    let sys = crate::AttributeSystem::standard().unwrap();
+    let ro = sys.value_resolver(&w.space, resolver).unwrap();
+    for ctx in [direct, child] {
+        let writes_before = w.space.heap.committed_writes();
+        let err = ro
+            .value(&sys, resolver, ctx, 0.0, &mut EvalCx::new(&mut w))
+            .unwrap_err();
+        assert_not_read(err, "skipped property PlainFloat");
+        assert_eq!(w.space.heap.committed_writes(), writes_before);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
