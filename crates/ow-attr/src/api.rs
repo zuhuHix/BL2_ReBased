@@ -698,6 +698,14 @@ pub enum Storage {
         prop: PropId,
         kind: NumKind,
     },
+    /// A non-numeric property carrying an attribute flag (for example the four plain-flagged `Core.Object.Flag`
+    /// struct properties, `NATIVE_ATTR_DAMAGE_TYPE_AND_STORAGE_GAPS.md` section 3.1): reads as `0.0`, writes
+    /// nothing on add/remove/set-base, notifies on add/set-base if flagged, skips notification on remove, and
+    /// returns true.
+    NonNumeric {
+        owner: ObjRef,
+        prop: PropId,
+    },
     /// A noun entry (`NounAttributeValueResolver`, NATIVE_NOUN_ATTRIBUTES.md section 5): element `index` of the
     /// `NounAttributeState` array property `state` (`NounState`) on the provider `owner`, which holds its own value,
     /// base and modifier stack. A float, recomputed in single precision; no change notification. Added by lane

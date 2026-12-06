@@ -98,10 +98,10 @@ fn not_ported(e: AttrError) -> String {
     }
 }
 
-fn not_read(e: AttrError) -> String {
+fn not_ported_with_record(e: AttrError) -> String {
     match e {
-        AttrError::NotYet(n) if n.missing == Missing::NotRead => format!("{} [{}]", n.what, n.record),
-        other => panic!("expected NotYet {{ NotRead }}, got {other:?}"),
+        AttrError::NotYet(n) if n.missing == Missing::NotPorted => format!("{} [{}]", n.what, n.record),
+        other => panic!("expected NotYet {{ NotPorted }}, got {other:?}"),
     }
 }
 
@@ -164,14 +164,66 @@ fn an_empty_list_is_not_matched_and_the_first_match_wins() {
     assert_eq!(value(&mut fx, twice, gun), Ok(Some(2.0)));
 }
 
-/// A context that is not an item (no `DefinitionData`) is refused, as the manufacturer resolver refuses it.
+/// Any non-WillowWeapon context (Object, WillowItem even with its own DefinitionData, PlayerController) returns
+/// `ValueIfNotMatched` cleanly (`NATIVE_ATTR_DAMAGE_TYPE_AND_STORAGE_GAPS.md` §2.1).
 #[test]
-fn a_non_item_context_is_not_read() {
+fn non_weapon_contexts_return_value_if_not_matched() {
     let mut fx = Fx::new();
     let other = fx.obj(fx.c.object, "NotAWeapon", vec![]);
+    let item = fx.obj(fx.c.item, "SomeItem", vec![]);
+    let ctrl = fx.obj(fx.c.controller, "SomeController", vec![]);
+    // A WillowItem subclass declaring its own ItemDefinitionData-shaped `DefinitionData` is still not a WillowWeapon.
+    let item_def = fx
+        .w
+        .space
+        .classes
+        .define_struct("Test.ItemDefinitionData", None, vec![])
+        .unwrap();
+    let prop_name = fx.w.space.names.intern("DefinitionData");
+    let shield_cls = fx
+        .w
+        .space
+        .classes
+        .define(
+            "Test.WillowShield",
+            Some(fx.c.item),
+            vec![ow_object::layout::PropertyDecl::new(
+                prop_name,
+                ow_object::layout::PropKind::Struct(item_def),
+            )],
+        )
+        .unwrap();
+    let shield = fx.obj(shield_cls, "SomeShield", vec![]);
     let r = resolver(&mut fx, &[("TestDmg_Acid", 1.0)]);
-    let what = not_read(value(&mut fx, r, other).unwrap_err());
-    assert!(what.contains("DamageTypeAttributeValueResolver") && what.contains("no DefinitionData"), "{what}");
+    for (label, ctx) in [
+        ("Object", other),
+        ("WillowItem", item),
+        ("PlayerController", ctrl),
+        ("WillowShield", shield),
+    ] {
+        assert_eq!(value(&mut fx, r, ctx), Ok(Some(FALLBACK)), "{label}");
+    }
+    // A subclass of WillowWeapon still resolves its damage type normally.
+    let sub_weapon_cls = fx
+        .w
+        .space
+        .classes
+        .define("Test.SpecialWillowWeapon", Some(fx.c.weapon), vec![])
+        .unwrap();
+    let acid = damage_type(&mut fx, "TestDmg_Acid");
+    let t = weapon_type(&mut fx, Some(acid));
+    let sub_gun = fx.obj(sub_weapon_cls, "SubWeapon", vec![]);
+    let p = fx.w.space.prop(sub_weapon_cls, "DefinitionData").unwrap();
+    let ty = fx.c.def_data;
+    let id = fx.w.space.names.find("WeaponTypeDefinition").unwrap();
+    let entry = fx.w.space.classes.struct_layout(ty).unwrap().field(id).unwrap().0;
+    fx.w.space
+        .slot_mut(sub_gun, PropAddr::scalar(p))
+        .unwrap()
+        .struct_mut()
+        .unwrap()
+        .fields[entry as usize] = Value::Object(Some(t));
+    assert_eq!(value(&mut fx, r, sub_gun), Ok(Some(1.0)));
 }
 
 /// The class is registered, and the resident preflight passes it with nothing written.
@@ -256,7 +308,7 @@ fn store_handles_are_read_only_when_resident() {
         } else {
             DamageType.value(&sys, part_handle, gun, 0.0, &mut cx)
         };
-        let what = not_read(e.unwrap_err());
+        let what = not_ported_with_record(e.unwrap_err());
         assert!(what.contains("the resolver") && what.contains("a load is a write"), "{what}");
     }
     assert_eq!(counters(&fx), before, "no write, no load");
@@ -279,7 +331,7 @@ fn store_handles_are_read_only_when_resident() {
     // The type is cold: refused by name, nothing loaded.
     let gun = weapon(&mut fx, Some(type_handle), None);
     let before = counters(&fx);
-    let what = not_read(value(&mut fx, r, gun).unwrap_err());
+    let what = not_ported_with_record(value(&mut fx, r, gun).unwrap_err());
     assert!(what.contains("the weapon type definition") && what.contains("a load is a write"), "{what}");
     assert!(what.contains(DAMAGE_TYPE_RECORD), "{what}");
     assert_eq!(counters(&fx).1, before.1, "no load");
@@ -288,7 +340,7 @@ fn store_handles_are_read_only_when_resident() {
     // The type resident, the part cold: refused by the part's name.
     fx.w.defs.as_mut().unwrap().ensure_loaded(&mut fx.w.space, type_handle).unwrap();
     let gun = weapon(&mut fx, Some(type_handle), Some(part_handle));
-    let what = not_read(value(&mut fx, r, gun).unwrap_err());
+    let what = not_ported_with_record(value(&mut fx, r, gun).unwrap_err());
     assert!(what.contains("the elemental part definition"), "{what}");
     assert!(fx.w.defs.as_ref().unwrap().is_unloaded(&fx.w.space, part_handle));
 
@@ -359,12 +411,12 @@ fn reference_keeps_the_unregistered_refusal() {
     let expected = format!("value resolver class {CLASS} [NATIVE_ATTRIBUTES.md section 6]");
     let writes = fx.w.space.heap.committed_writes();
     let mut cx = EvalCx::new(&mut fx.w);
-    assert_eq!(not_read(sys.preflight_read(attr, &mut cx).unwrap_err()), expected, "preflight");
-    assert_eq!(not_read(sys.preflight_read_resident(attr, &mut cx).unwrap_err()), expected, "resident preflight");
-    assert_eq!(not_read(DamageType.value(&sys, r, gun, 0.0, &mut cx).unwrap_err()), expected, "value");
-    assert_eq!(not_read(DamageType.base_value(&sys, r, gun, 0.0, &mut cx).unwrap_err()), expected, "base value");
-    assert_eq!(not_read(DamageType.storage(&sys, r, gun, &mut cx).unwrap_err()), expected, "storage");
-    assert_eq!(not_read(sys.value_of(attr, None, None, &mut cx).unwrap_err()), expected, "a read");
+    assert_eq!(not_ported_with_record(sys.preflight_read(attr, &mut cx).unwrap_err()), expected, "preflight");
+    assert_eq!(not_ported_with_record(sys.preflight_read_resident(attr, &mut cx).unwrap_err()), expected, "resident preflight");
+    assert_eq!(not_ported_with_record(DamageType.value(&sys, r, gun, 0.0, &mut cx).unwrap_err()), expected, "value");
+    assert_eq!(not_ported_with_record(DamageType.base_value(&sys, r, gun, 0.0, &mut cx).unwrap_err()), expected, "base value");
+    assert_eq!(not_ported_with_record(DamageType.storage(&sys, r, gun, &mut cx).unwrap_err()), expected, "storage");
+    assert_eq!(not_ported_with_record(sys.value_of(attr, None, None, &mut cx).unwrap_err()), expected, "a read");
     assert_eq!(fx.w.space.heap.committed_writes(), writes);
 }
 
@@ -425,7 +477,7 @@ fn reference_refuses_a_cold_resolver_by_its_class_first() {
     set(&mut fx, attr, "ValueResolverChain", Value::array(vec![Value::Object(Some(handle))]));
     let loads = fx.w.defs.as_ref().unwrap().load_transitions();
     let e = sys.preflight_read_resident(attr, &mut EvalCx::new(&mut fx.w)).unwrap_err();
-    assert_eq!(not_read(e), format!("value resolver class {COLD_CLASS} [NATIVE_ATTRIBUTES.md section 6]"));
+    assert_eq!(not_ported_with_record(e), format!("value resolver class {COLD_CLASS} [NATIVE_ATTRIBUTES.md section 6]"));
     assert_eq!(fx.w.defs.as_ref().unwrap().load_transitions(), loads, "nothing loaded");
     assert!(fx.w.defs.as_ref().unwrap().is_unloaded(&fx.w.space, handle));
     let _ = std::fs::remove_dir_all(&dir);
@@ -454,7 +506,7 @@ fn slotless_resolvers_and_contexts_keep_their_refusals() {
             let mut cx = EvalCx::new(&mut fx.w);
             let (missing, what) = not_yet(DamageType.value(&sys, r, ctx, 0.0, &mut cx).unwrap_err());
             if with_store {
-                assert_eq!(missing, Missing::NotRead, "{case}");
+                assert_eq!(missing, Missing::NotPorted, "{case}");
                 assert!(what.contains("stays a stand-in the definition store does not load"), "{case}: {what}");
             } else {
                 assert_eq!(missing, Missing::LayerAbsent("ow-defs"), "{case}: {what}");
@@ -463,10 +515,11 @@ fn slotless_resolvers_and_contexts_keep_their_refusals() {
     }
 }
 
-/// Review r2 of #584, item 3: the list is checked whole on every path, a weapon with no damage type included, and the
-/// fallback is read only when no entry matched.
+/// Native evaluation order (`NATIVE_ATTR_DAMAGE_TYPE_AND_STORAGE_GAPS.md` §2.1): `ValueIfNotMatched` is evaluated
+/// unconditionally FIRST (so a non-constant or invalid fallback fails even when the weapon matches a `DamageTypes`
+/// entry), and `DamageTypes` is validated whole for any `WillowWeapon`.
 #[test]
-fn the_list_is_checked_on_every_path_and_the_fallback_read_last() {
+fn value_if_not_matched_is_evaluated_first_and_list_is_checked_whole() {
     let mut fx = Fx::new();
     let d = damage_type(&mut fx, "TestDmg_Acid");
     let t = weapon_type(&mut fx, Some(d));
@@ -484,10 +537,163 @@ fn the_list_is_checked_on_every_path_and_the_fallback_read_last() {
         let e = DamageType.value(&sys, bad, gun, 0.0, &mut EvalCx::new(&mut fx.w)).unwrap_err();
         assert!(matches!(e, AttrError::BadData { .. }), "{e:?}");
     }
-    // A fallback that is not initialisation data: never read when an entry matches, bad data when none does.
+    // A non-constant `ValueIfNotMatched` refuses `NotPorted` BEFORE matching `DamageTypes`, even on a matching weapon.
+    let inner_attr = fx.constant_attr("Inner", 4.0);
+    let non_const = resolver(&mut fx, &[("TestDmg_Acid", 2.0)]);
+    let attr_data = fx.of_attr(inner_attr);
+    set(&mut fx, non_const, "ValueIfNotMatched", attr_data);
+    let writes = fx.w.space.heap.committed_writes();
+    let what = not_ported(DamageType.value(&sys, non_const, typed, 0.0, &mut EvalCx::new(&mut fx.w)).unwrap_err());
+    assert!(what.contains("a ValueIfNotMatched with"), "{what}");
+    assert_eq!(fx.w.space.heap.committed_writes(), writes, "write-free");
+    // A malformed `ValueIfNotMatched` is `BadData` on both matched and unmatched weapons.
     let r = resolver(&mut fx, &[("TestDmg_Acid", 2.0)]);
     set(&mut fx, r, "ValueIfNotMatched", Value::Int(3));
-    assert_eq!(DamageType.value(&sys, r, typed, 0.0, &mut EvalCx::new(&mut fx.w)), Ok(2.0));
-    let e = DamageType.value(&sys, r, untyped, 0.0, &mut EvalCx::new(&mut fx.w)).unwrap_err();
+    for gun in [typed, untyped] {
+        let e = DamageType.value(&sys, r, gun, 0.0, &mut EvalCx::new(&mut fx.w)).unwrap_err();
+        assert!(matches!(e, AttrError::BadData { .. }), "{e:?}");
+    }
+}
+
+/// Fixed-size array declarations (`array_dim != 1`) on resolver or weapon properties are rejected as `BadData`.
+#[test]
+fn non_scalar_array_dim_is_bad_data() {
+    let mut fx = Fx::new();
+    let n_fallback = fx.w.space.names.intern("ValueIfNotMatched");
+    let n_list = fx.w.space.names.intern("DamageTypes");
+    let bad_cls = fx
+        .w
+        .space
+        .classes
+        .define(
+            "Test.BadArrayDimDamageTypeResolver",
+            Some(fx.c.object),
+            vec![
+                ow_object::layout::PropertyDecl::new(n_fallback, ow_object::layout::PropKind::Struct(fx.c.aid))
+                    .with_array_dim(2),
+                ow_object::layout::PropertyDecl::new(
+                    n_list,
+                    ow_object::layout::PropKind::Array(Box::new(ow_object::layout::PropKind::Struct(fx.c.damage_sel))),
+                ),
+            ],
+        )
+        .unwrap();
+    let r = fx.obj(bad_cls, "BadResolver", vec![]);
+    let gun = weapon(&mut fx, None, None);
+    let e = DamageType
+        .value(&system(), r, gun, 0.0, &mut EvalCx::new(&mut fx.w))
+        .unwrap_err();
     assert!(matches!(e, AttrError::BadData { .. }), "{e:?}");
+}
+
+/// Skip-guard hardening (#969): direct, cooked-archetype-inherited, and runtime-archetype-inherited decode skips on
+/// `DefaultDamageTypeDefinition` refuse write-free with `Missing::NotRead`, and an undefined context class stub
+/// refuses write-free with `Missing::NotPorted`.
+#[test]
+fn decode_skipped_properties_and_undefined_context_refuse_write_free() {
+    use ow_package::testkit::script::ScriptToy;
+    use ow_package::testkit::{Export, ints};
+
+    // 1. Undefined context class stub refuses write-free with `NotPorted`.
+    {
+        let mut fx = Fx::new();
+        let r = resolver(&mut fx, &[("TestDmg_Acid", 1.0)]);
+        let undef_cls = fx.w.space.classes.declare("Test.UndefinedContextClass").unwrap();
+        let gun = weapon(&mut fx, None, None);
+        fx.w.space.heap.get_mut(gun).unwrap().class = undef_cls;
+        let writes = fx.w.space.heap.committed_writes();
+        let what = not_ported(
+            DamageType
+                .value(&system(), r, gun, 0.0, &mut EvalCx::new(&mut fx.w))
+                .unwrap_err(),
+        );
+        assert!(what.contains("is not defined"), "{what}");
+        assert_eq!(fx.w.space.heap.committed_writes(), writes);
+    }
+
+    // 2. Direct, cooked-archetype-inherited, and runtime-archetype-inherited decode skips via a synthetic UPK.
+    let mut t = ScriptToy::with_imports(&["Class", "ObjectProperty"]);
+    let object = t.class("Object", 0);
+    let wt = t.class("WeaponTypeDefinition", object);
+    t.prop("Object", wt, "DefaultDamageTypeDefinition", 0, object);
+
+    let mut bad_wt = ints(&[0]);
+    bad_wt.extend_from_slice(&t.p.str_tag("DefaultDamageTypeDefinition", "bad-type"));
+    bad_wt.extend_from_slice(&t.none);
+    let skipped_wt = t.p.add_export(wt, "SkippedWT", bad_wt);
+    let mut inh_wt_pl = ints(&[0]);
+    inh_wt_pl.extend_from_slice(&t.none);
+    let mut inh_wt = Export::new(wt, "InheritedSkippedWT", inh_wt_pl);
+    inh_wt.archetype = skipped_wt;
+    t.p.add_export_with(inh_wt);
+    let mut clean_wt_pl = ints(&[0]);
+    clean_wt_pl.extend_from_slice(&t.p.tag("DefaultDamageTypeDefinition", "ObjectProperty", &0i32.to_le_bytes()));
+    clean_wt_pl.extend_from_slice(&t.none);
+    let mut clean_wt = Export::new(wt, "CleanOverrideWT", clean_wt_pl);
+    clean_wt.archetype = skipped_wt;
+    t.p.add_export_with(clean_wt);
+
+    let bytes = t.build();
+    let dir = std::env::temp_dir().join(format!("ow-attr-dt-skip-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut fx = Fx::new();
+    fx.w.defs = Some(
+        DefStore::from_synthetic(&dir, &[("GD_Skip.upk", &bytes)], IdentityPolicy::FirstInScanOrder, ParityMode::Off)
+            .unwrap(),
+    );
+    let wt_d = fx
+        .w
+        .defs
+        .as_mut()
+        .unwrap()
+        .find(&mut fx.w.space, &ow_core::ObjectPath::parse("GD_Skip.SkippedWT").unwrap())
+        .unwrap()
+        .unwrap();
+    let wt_i = fx
+        .w
+        .defs
+        .as_mut()
+        .unwrap()
+        .find(&mut fx.w.space, &ow_core::ObjectPath::parse("GD_Skip.InheritedSkippedWT").unwrap())
+        .unwrap()
+        .unwrap();
+    let wt_clean = fx
+        .w
+        .defs
+        .as_mut()
+        .unwrap()
+        .find(&mut fx.w.space, &ow_core::ObjectPath::parse("GD_Skip.CleanOverrideWT").unwrap())
+        .unwrap()
+        .unwrap();
+
+    let r = resolver(&mut fx, &[("TestDmg_Acid", 1.0)]);
+    let sys = system();
+    for wt_ref in [wt_d, wt_i] {
+        let gun = weapon(&mut fx, Some(wt_ref), None);
+        let before = (
+            fx.w.space.heap.committed_writes(),
+            fx.w.defs.as_ref().unwrap().load_transitions(),
+        );
+        match DamageType.value(&sys, r, gun, 0.0, &mut EvalCx::new(&mut fx.w)).unwrap_err() {
+            AttrError::NotYet(ny) => {
+                assert_eq!(ny.missing, Missing::NotRead);
+                assert!(ny.what.contains("DefaultDamageTypeDefinition"), "{ny:?}");
+            }
+            other => panic!("expected NotRead on skipped DefaultDamageTypeDefinition, got {other:?}"),
+        }
+        assert_eq!(
+            (
+                fx.w.space.heap.committed_writes(),
+                fx.w.defs.as_ref().unwrap().load_transitions(),
+            ),
+            before
+        );
+    }
+    // Clean whole-slot override clears ancestor taint (delegating directly to DefStore::is_skipped_or_inherited).
+    let clean_gun = weapon(&mut fx, Some(wt_clean), None);
+    assert_eq!(
+        DamageType.value(&sys, r, clean_gun, 0.0, &mut EvalCx::new(&mut fx.w)).unwrap(),
+        7.0
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }
