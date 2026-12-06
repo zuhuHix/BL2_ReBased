@@ -3404,7 +3404,11 @@ fn initialize_off_does_not_load_unloaded_skill_constraint_evaluator_definitions(
     })
     .unwrap_err();
     assert!(
-        matches!(err, SkillError::NotYet(ref n) if n.missing == Missing::NotRead),
+        matches!(
+            err,
+            SkillError::NotYet(ref n)
+                if n.missing == Missing::NotPorted && n.what.contains("UnloadedEvalDef")
+        ),
         "read_skill under load_free must refuse on the unloaded EvaluatorDefinitions handle, got {err:?}"
     );
     assert!(vm.defs.is_unloaded(&vm.space, unloaded_eval_def));
