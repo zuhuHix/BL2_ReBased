@@ -105,6 +105,18 @@ rule is UNVERIFIED in the running game.** `ParityMode::Reference` is unchanged.
   3. Added synthetic regression tests in `crates/ow-ai/src/awareness/actions/tests.rs` covering `StopState` post-write
      `after_partial_writes`, `init_ai` skipped `TargetingDef` preflight & post-write refusals, and `InitAI` forced state
      update + non-double-cloning / non-double-`Init()` `tick_brain` and adoption paths.
+- **Runner R `JOB 183` L10 (`mission_accept` `use` step) fix (`crates/ow-mission/src/bridge.rs`, Off only; Reference
+  unchanged):**
+  - Load-free preflight in `AIComponent.ActivateEvent` exposed that `MissionScript::place_marcus` previously built
+    Marcus's `WillowGame.WillowMind` via bare `new_object` (`instantiate_from_defaults`), leaving `mind.AIComponent`
+    pointing to the unloaded class-default sub-object handle `WillowGame.Default__WillowMind.WillowAIComponent0`
+    (the same port bug fixed for the bridge's player pawn in decisions `2026-11-26-16` and `2026-11-26-17`).
+  - Generalized `player_pawn_with_components` to `actor_with_components` and used it for `place_marcus`'s
+    `WillowGame.WillowMind` in `ParityMode::Off` (with entry write-counter tracking so any `NotYet` during mind
+    instancing/attach carries the partial-writes prefix); `ParityMode::Reference` keeps bare `new_object` unchanged.
+  - Added 3 synthetic regression tests in `crates/ow-mission/src/bridge/tests.rs` reproducing the exact `JOB 183`
+    unloaded-handle refusal on bare `instantiate_from_defaults`, verifying `place_marcus` Off instancing + zero-load
+    `ActivateEvent('Used')`, Reference invariance, and partial-writes prefixing on a plan refusal.
 - **Not verified:** every rule and fitted field remains UNVERIFIED in the running game; `FollowPath` / `FinishPath`
   nav-mesh waits, `WillowPawn.GetParent` `DrivenVehicle` live-driver virtuals, `bArbitraryOrientation &&
   bUseLikeHeadLookAt` skeletal socket transforms, `!bFoundPerches` spatial actor query, and non-empty
