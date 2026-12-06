@@ -1746,9 +1746,9 @@ fn psc_activate_system_native(c: &mut NativeCall<'_>) -> Result<Value, VmError> 
     Ok(Value::None)
 }
 
-/// Refuses write-free with `NotRead` whenever a declared property on `obj` (or its class default / archetype chain)
-/// was skipped during package decode so a skipped tag can never silently fall back to its default `None`/`0` and
-/// authorize a local removal.
+/// Refuses write-free with `NotRead` whenever a declared property on `obj` (including cooked archetype/CDO skips,
+/// skipped nested struct fields inside `obj`'s property, or runtime `New` template chains) was skipped during decode
+/// so a skipped tag can never silently fall back to its default `None`/`0` and authorize a local removal.
 fn ensure_not_skipped(vm: &Vm, obj: ObjRef, name: &str, what: &str) -> Result<(), VmError> {
     let cls = vm.space.heap.get(obj)?.class;
     let Some(prop) = vm.space.prop(cls, name) else {
@@ -1762,7 +1762,7 @@ fn ensure_not_skipped(vm: &Vm, obj: ObjRef, name: &str, what: &str) -> Result<()
             break;
         }
         steps += 1;
-        if vm.defs.is_skipped(&vm.space, cur, prop) {
+        if vm.defs.is_skipped_or_inherited(&vm.space, cur, prop) {
             return Err(NotYet::not_read(
                 format!("{what}: {name} was skipped when decoded"),
                 RECORD_FORCE_REMOVE_TARGET,
@@ -1829,10 +1829,11 @@ fn world_population_opportunity(vm: &Vm, opp_index: i32, what: &str) -> Result<O
                 )
                 .into());
             };
-            let Some((field_idx, _)) = layout
-                .fields()
-                .enumerate()
-                .find(|(_, (_, decl))| vm.space.names.text(decl.name).eq_ignore_ascii_case("LoadedOpportunity"))
+            let Some((slot_idx, decl)) = vm
+                .space
+                .names
+                .find("LoadedOpportunity")
+                .and_then(|n| layout.field(n))
             else {
                 return Err(NotYet::not_read(
                     format!("{what}: PopulationMaster.OpportunityList element struct lacks LoadedOpportunity"),
@@ -1840,7 +1841,13 @@ fn world_population_opportunity(vm: &Vm, opp_index: i32, what: &str) -> Result<O
                 )
                 .into());
             };
-            match sv.fields.get(field_idx) {
+            if decl.array_dim != 1 {
+                return Err(script_err(
+                    what,
+                    "OpportunityList.LoadedOpportunity: expected scalar property",
+                ));
+            }
+            match sv.fields.get(slot_idx as usize) {
                 Some(Value::Object(o) | Value::Interface(o)) => Ok(*o),
                 Some(Value::None) => Ok(None),
                 Some(other) => Err(script_err(
@@ -1911,8 +1918,9 @@ fn den_parent_ai(vm: &Vm, den: ObjRef, me: ObjRef, what: &str) -> Result<Option<
 fn ai_parent_component(vm: &Vm, me: ObjRef, what: &str) -> Result<Option<ObjRef>, VmError> {
     const MAX_OWNER_HOPS: usize = 16;
 
-    // 1. Direct parent component fields (`WillowAIDenComponent.ParentDenAI`, `ParentComponent`, `MyBlackboard`,
-    //    `SpawnParent`).
+    // 1. Direct parent component fields (`WillowAIDenComponent.ParentDenAI`, `ParentComponent`, `SpawnParent`).
+    //    `MyBlackboard` is intentionally NOT treated as a parent-delegation trigger (it is bound on standalone
+    //    initialized Willow AI components too; NATIVE_AI_AWARENESS.md:223).
     for field_name in ["ParentDenAI", "ParentComponent"] {
         if let Some(parent_ai) = read_opt_obj_checked(vm, me, field_name, "receiver", what)? {
             if parent_ai == me {
@@ -1921,12 +1929,10 @@ fn ai_parent_component(vm: &Vm, me: ObjRef, what: &str) -> Result<Option<ObjRef>
             return Ok(Some(parent_ai));
         }
     }
-    for field_name in ["MyBlackboard", "SpawnParent"] {
-        if let Some(parent_ref) = read_opt_obj_checked(vm, me, field_name, "receiver", what)?
-            && parent_ref != me
-        {
-            return Ok(Some(parent_ref));
-        }
+    if let Some(parent_ref) = read_opt_obj_checked(vm, me, "SpawnParent", "receiver", what)?
+        && parent_ref != me
+    {
+        return Ok(Some(parent_ref));
     }
 
     // 2. WillowAIComponent.MyDen -> Den.AIComponent or Den.ParentEncounter.AIComponent (when distinct from `me`).
@@ -2002,7 +2008,7 @@ fn ai_parent_component(vm: &Vm, me: ObjRef, what: &str) -> Result<Option<ObjRef>
                     return Ok(Some(comp));
                 }
             }
-            for parent_prop in ["ParentDenAI", "ParentComponent", "MyBlackboard", "SpawnParent"] {
+            for parent_prop in ["ParentDenAI", "ParentComponent", "SpawnParent"] {
                 if let Some(parent) = read_opt_obj_checked(vm, cur, parent_prop, "AI owner", what)?
                     && parent != cur
                     && parent != me
@@ -2118,16 +2124,41 @@ fn ai_force_remove_target(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     }
 
     // Step 2: Standalone component local schema validation (`CurrentTarget`, `Targets`).
-    ensure_not_skipped(c.vm, me, "CurrentTarget", WHAT)?;
-    ensure_not_skipped(c.vm, me, "Targets", WHAT)?;
-    let (_, current_target) = read_obj(c.vm, me, "CurrentTarget", WHAT)?;
-    let (p_targets, targets_inner, mut targets) = read_array(c.vm, me, "Targets", WHAT)?;
-    if !matches!(targets_inner, PropKind::Object { .. }) {
+    // Keep declaration checks up front, and return early on `Target == None` BEFORE checking whether stored
+    // `CurrentTarget` or `Targets` tags were skipped during decode (stored values are unused on a null target).
+    let me_cls = c.vm.space.heap.get(me)?.class;
+    let p_current = c
+        .vm
+        .space
+        .prop(me_cls, "CurrentTarget")
+        .ok_or_else(|| script_err(WHAT, "missing CurrentTarget property"))?;
+    let Some(d_current) = c.vm.space.classes.decl(p_current) else {
+        return Err(script_err(WHAT, "missing CurrentTarget declaration"));
+    };
+    if d_current.array_dim != 1 || !matches!(d_current.kind, PropKind::Object { .. }) {
+        return Err(script_err(WHAT, "CurrentTarget: expected scalar object property"));
+    }
+    let p_targets = c
+        .vm
+        .space
+        .prop(me_cls, "Targets")
+        .ok_or_else(|| script_err(WHAT, "missing Targets property"))?;
+    let Some(d_targets) = c.vm.space.classes.decl(p_targets) else {
+        return Err(script_err(WHAT, "missing Targets declaration"));
+    };
+    if d_targets.array_dim != 1
+        || !matches!(&d_targets.kind, PropKind::Array(inner) if matches!(**inner, PropKind::Object { .. }))
+    {
         return Err(script_err(WHAT, "Targets: expected array of MindTargetInfo objects"));
     }
     let Some(wanted) = target else {
         return Ok(Value::None);
     };
+
+    ensure_not_skipped(c.vm, me, "CurrentTarget", WHAT)?;
+    ensure_not_skipped(c.vm, me, "Targets", WHAT)?;
+    let (_, current_target) = read_obj(c.vm, me, "CurrentTarget", WHAT)?;
+    let (p_targets, _, mut targets) = read_array(c.vm, me, "Targets", WHAT)?;
 
     // Step 3: Active `CurrentTarget` teardown remains unread (even when `Targets` has no matching entry).
     if current_target == Some(wanted) {
