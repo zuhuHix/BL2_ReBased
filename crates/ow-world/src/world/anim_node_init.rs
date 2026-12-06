@@ -56,7 +56,7 @@ use ow_vm::api::Vm;
 use ow_vm::error::VmError;
 
 use super::additive_override::{self, Reads, resident};
-use super::anim_tree_copy::{class_of, class_path, elements, object_of, read, truth, write};
+use super::anim_tree_copy::{class_of, class_path, elements, object_of, read, truth, write, write_fixup};
 use super::body_composition::{field, set_field};
 use super::per_bone_weights::Build;
 
@@ -676,7 +676,7 @@ pub fn write_head(vm: &mut Vm, component: ObjRef, node: ObjRef, build: Option<&B
             }
         }
         if changed {
-            write(vm, node, "Children", Value::array(list))?;
+            write_fixup(vm, node, "Children", Value::array(list))?;
         }
     }
     match k {
@@ -725,7 +725,7 @@ pub fn write_head(vm: &mut Vm, component: ObjRef, node: ObjRef, build: Option<&B
                 && float(&field(vm, first, "Weight", "AnimBlendChild")?) != 1.0
             {
                 set_field(vm, first, "Weight", Value::Float(1.0), "AnimBlendChild")?;
-                write(vm, node, "Children", Value::array(list))?;
+                write_fixup(vm, node, "Children", Value::array(list))?;
             }
         }
         // A slot's step 2 (its children past the first, initialised again) is the planned steps between its head and
@@ -747,7 +747,7 @@ pub fn write_tail(vm: &mut Vm, component: ObjRef, node: ObjRef) -> Result<(), Vm
             let w = first_weight(vm, &list)?;
             if let Some(first) = list.first_mut() {
                 set_field(vm, first, "Weight", Value::Float(w), "AnimBlendChild")?;
-                write(vm, node, "Children", Value::array(list))?;
+                write_fixup(vm, node, "Children", Value::array(list))?;
             }
             write(vm, node, "SynchNode", Value::Object(None))?;
             if k == Kind::H {
