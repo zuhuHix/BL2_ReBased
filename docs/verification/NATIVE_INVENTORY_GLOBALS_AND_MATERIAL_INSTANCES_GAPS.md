@@ -52,51 +52,48 @@ This note addresses the **13** recorded `NotRead` stops across two inventory nat
 Status: **UNVERIFIED** in the running game (high confidence from binary inspection).
 
 `NATIVE_WILLOW_GLOBALS.md` section 4 previously recorded that `GetGlobalsDefinition` loads the configured
-`GlobalsDefinition` on first call and numbers challenges, without documenting the exact numbering rules. Binary
-inspection closes the full behavior:
+`GlobalsDefinition` on first call and numbers challenges, without documenting the exact numbering rules.
 
-1. **Cast check:** `GetGlobalsDefinition` checks whether `this.TheGlobalsDefinition` is an instance of
-   `WillowGame.GlobalsDefinition` (or any subclass).
-   - If it is, the function returns `this.TheGlobalsDefinition` immediately with zero writes.
-   - If `this.TheGlobalsDefinition` is null **or** points to an object that is not a `GlobalsDefinition` (closing both
-     G5 and G4 identically), execution enters the first-load branch.
-2. **Load and store:**
-   - The native loads the `GlobalsDefinition` object named by `this.DefaultGlobalsDefinitionName` (a string property on
-     `WillowGlobals`) via `LoadObject` for class `GlobalsDefinition`.
-   - It writes the result (a `GlobalsDefinition` object reference, or null if the name is empty or loading fails) into
-     `this.TheGlobalsDefinition`.
-   - Note that a non-`GlobalsDefinition` object already stored in `TheGlobalsDefinition` is overwritten by this load,
-     not preserved and not treated as an error.
-3. **Challenge-list numbering (when `this.TheGlobalsDefinition` is non-null):**
-   - The native reads `this.TheGlobalsDefinition.ChallengeList` (a `PlayerChallengeListDefinition` object reference).
-   - If `ChallengeList` is null, numbering returns immediately with no further writes.
-   - Otherwise, it initializes two zero-based integer counters:
-     - `group_idx = 0` (for `ECT_LevelObject` challenges),
-     - `one_off_idx = 0` (for `ECT_DesignerTriggered` challenges).
-   - It iterates `ChallengeList.PlayerChallenges` in order from index 0:
-     - **Null entry:** skip.
-     - **`ChallengeType == ECT_LevelObject` (enum value 1):**
-       1. If `group_idx == 20`, advance `group_idx` to `21` (index 20 is skipped).
-       2. Check the hard-coded exception: if the challenge's `DlcExpansion` is null **and** the challenge object's own
-          short object name matches `"Fyrestone_FindChest"` case-insensitively, skip numbering this entry (do not write
-          `LevelChallengeObjectGroupIdx` and do not increment `group_idx`).
-       3. Otherwise, write `LevelChallengeObjectGroupIdx = group_idx` (as an unsigned 8-bit byte) on the challenge
-          object, then increment `group_idx` by 1.
-       4. If the incremented `group_idx` is strictly greater than `127`, terminate the numbering loop immediately and
-          return (any remaining entries in `PlayerChallenges` are not visited).
-     - **`ChallengeType == ECT_DesignerTriggered` (enum value 2):**
-       - Write `LevelChallengeOneOffIdx = one_off_idx` (as a 32-bit signed integer) on the challenge object, then
-         increment `one_off_idx` by 1.
-     - **Any other `ChallengeType` (including `ECT_Stat`, enum value 0):** skip without writing or incrementing either
-       counter.
-4. **Return value:** returns the updated `this.TheGlobalsDefinition` (or null if the load yielded null).
+- **Inputs:** receiver `WillowGlobals` (`TheGlobalsDefinition`, `DefaultGlobalsDefinitionName`), the loaded
+  `GlobalsDefinition` object (if any), and its `ChallengeList.PlayerChallenges` array (each entry's `ChallengeType`,
+  `DlcExpansion`, and short object name).
+- **Observable results:**
+  - **Cached hit:** if `TheGlobalsDefinition` is already an instance of `WillowGame.GlobalsDefinition` (or a subclass),
+    returns `TheGlobalsDefinition` unchanged with zero writes.
+  - **First-load / type mismatch (closes both G5 and G4 identically):** if `TheGlobalsDefinition` is null **or** points
+    to an object that is not a `GlobalsDefinition`, resolves `DefaultGlobalsDefinitionName` via `LoadObject` for class
+    `GlobalsDefinition` (yielding null if the name is empty or loading fails), stores the result into
+    `TheGlobalsDefinition` (overwriting any non-`GlobalsDefinition` reference without error), and returns that updated
+    reference.
+  - **Challenge numbering (when the loaded `TheGlobalsDefinition` and its `ChallengeList` are both non-null):**
+    - Starting from `group_idx = 0` (`ECT_LevelObject`, enum value `1`) and `one_off_idx = 0` (`ECT_DesignerTriggered`,
+      enum value `2`), `ChallengeList.PlayerChallenges` entries are numbered in index order from `0` until the end of
+      the array or until `group_idx` exceeds `127`:
+    - Null entries and entries with any other `ChallengeType` (including `ECT_Stat`, enum value `0`) are skipped with no
+      writes and no counter increments.
+    - For `ECT_LevelObject` (`1`):
+      - Index `20` is never assigned (when `group_idx == 20`, it advances to `21`).
+      - An entry whose `DlcExpansion` is null **and** whose short object name matches `"Fyrestone_FindChest"`
+        case-insensitively is skipped (neither writes `LevelChallengeObjectGroupIdx` nor increments `group_idx`).
+      - All other `ECT_LevelObject` entries receive `LevelChallengeObjectGroupIdx = group_idx` (unsigned 8-bit byte),
+        and `group_idx` increments by `1`.
+      - As soon as the incremented `group_idx` exceeds `127`, numbering stops immediately (no later entries of any
+        `ChallengeType` in `PlayerChallenges` are visited or written).
+    - For `ECT_DesignerTriggered` (`2`): receives `LevelChallengeOneOffIdx = one_off_idx` (32-bit signed integer), and
+      `one_off_idx` increments by `1`.
+- **Side effects and observable ordering constraints:**
+  - `TheGlobalsDefinition` is updated before `ChallengeList` numbering runs; if `TheGlobalsDefinition` or
+    `ChallengeList` is null, no challenge properties are written.
+  - Because `ChallengeList.PlayerChallenges` is processed in ascending index order and terminates immediately once
+    `group_idx > 127`, the cutoff affects all subsequent entries in the array, including any trailing
+    `ECT_DesignerTriggered` entries.
 
 **Host implementation guidance:**
 
 - When `DefaultGlobalsDefinitionName` is empty, the first-load path writes null to `TheGlobalsDefinition` and returns
   null with no package load required.
 - When `DefaultGlobalsDefinitionName` names a resident or loadable `GlobalsDefinition`, the host performs the load,
-  stores `TheGlobalsDefinition`, and runs the exact `ChallengeList.PlayerChallenges` numbering above.
+  stores `TheGlobalsDefinition`, and applies the `ChallengeList.PlayerChallenges` numbering contract above.
 - If the host cannot load an unloaded `GlobalsDefinition` by string path (or encounters an unloaded `ChallengeList` /
   `ChallengeDefinition` handle in a non-loading store), it stops with `NotPorted` (not `NotRead`).
 
@@ -114,58 +111,52 @@ on `GearboxFramework.PopulationMaster`.
 
 #### Base `GearboxFramework.PopulationMaster.RemoveSpawnedActor(TheActor, bKeepBody, bActorDied)`
 
-1. **Re-entrancy tracking:** Increments a re-entrancy depth counter on entry (`is_outermost = (depth == 1)`). A
-   companion deferred-compaction flag tracks whether any entry was marked for removal during this call tree.
-2. **Outer scan over `OpportunityList`:** Iterates every `PopulationOpportunityTracker` entry `opp_idx` in
-   `this.OpportunityList` from index 0 to `OpportunityList.len() - 1`:
-   - Scans `tracker.SpawnedActors` (array of `SpawnedPopulationActor` structs) linearly from index 0 for the **first**
-     entry whose `SpawnedActor == TheActor`.
-     - If no entry in this tracker matches, advances to the next tracker.
-     - Note: the comparison does not guard against `TheActor == None`; if `TheActor` is null and a `SpawnedActors`
-       entry holds a null `SpawnedActor`, that entry matches.
-   - **On match at `spawn_idx`:**
-     - **First-time death/removal accounting (only when `entry.bIsDead` is false):**
-       1. Decrements `this.ActiveActorCost` by `entry.SpawnCost`.
-       2. If `bActorDied` is true **and** `tracker.LoadedOpportunity` is non-null: notifies `LoadedOpportunity` of the
-          actor's death. All 8 `PopulationOpportunity` subclasses in the cooked packages (`PopulationOpportunity`,
-          `PopulationOpportunityArea`, `PopulationOpportunityCloner`, `PopulationOpportunityCombat`,
-          `PopulationOpportunityPoint`, `PopulationOpportunityDen`, `PopulationOpportunityDen_Dynamic`, and
-          `WillowPopulationOpportunityPoint`) share the exact same death notification:
-          - If `LoadedOpportunity.Aspect` is non-null, dispatches script event `OnActorDeath(TheActor)` on it.
-          - For each non-null element of `LoadedOpportunity.Aspects` in index order, dispatches script event
-            `OnActorDeath(TheActor)` on it.
-       3. Runs the internal opportunity removal notification (shared unchanged by `PopulationMaster` and
-          `WillowPopulationMaster`) with `(opp_idx, TheActor, entry.CreationFlags, entry.Reuse, entry.SpawnFactory)`:
-          - Guards on `tracker.OpportunityOutermostName` being non-null (a `None` name skips this entire step).
-          - If `TheActor` is non-null **and** `tracker.LoadedOpportunity` is non-null: dispatches the subclass-specific
-            opportunity actor-removed handler (section 2.3.1 below) and returns.
-          - Otherwise (either `TheActor` is null or `tracker.LoadedOpportunity` is null): appends a new
-            `RemovedPopulationActor` entry to `tracker.ActorsRemovedWhileUnloaded` with `bReuseActor = entry.Reuse`,
-            `CreationFlags = entry.CreationFlags`, and `FactoryPath` populated as the `NameBasedObjectPath` of
-            `entry.SpawnFactory`.
-     - **Entry disposition (runs even if `entry.bIsDead` was already true):**
-       - If `bKeepBody` is **false**: sets `entry.bShouldRemove = true` and sets the deferred-compaction flag.
-       - If `bKeepBody` is **true**: sets `entry.bIsDead = true` (retaining the entry in `SpawnedActors` so a later
-         cleanup call with `bKeepBody == false` skips cost accounting and notifications and only marks
-         `bShouldRemove = true`).
-   - Continues to the next tracker in `OpportunityList` (it does **not** break out of `OpportunityList` after matching
-     in one tracker).
-3. **Outermost deferred compaction:** When `is_outermost` is true **and** the deferred-compaction flag is set:
-   - Walks every tracker in `OpportunityList` in order and removes in place (preserving remaining order) every
-     `SpawnedActors` entry whose `bShouldRemove` flag is true.
-   - Clears the deferred-compaction flag.
-4. **Exit:** Decrements the re-entrancy depth counter.
+- **Inputs:** receiver `PopulationMaster` (`OpportunityList`, `ActiveActorCost`), target `TheActor` (may be null),
+  `bKeepBody` (`bool`), and `bActorDied` (`bool`).
+- **Observable results:**
+  - Every `PopulationOpportunityTracker` in `OpportunityList` (index `0 .. OpportunityList.len() - 1`) is checked;
+    matching in one tracker does **not** stop scanning later trackers.
+  - Within each tracker, only the **first** `SpawnedPopulationActor` entry in `tracker.SpawnedActors` (from index `0`)
+    whose `SpawnedActor == TheActor` matches (note: null `TheActor` matches a null `SpawnedActor` entry).
+  - If `TheActor` matches no entry in any tracker, the call is a write-free no-op.
+  - **First-time death/removal accounting (only when the matched `entry.bIsDead` is false):**
+    - Subtracts `entry.SpawnCost` from `this.ActiveActorCost`.
+    - When `bActorDied` is true and `tracker.LoadedOpportunity` is non-null, dispatches script event
+      `OnActorDeath(TheActor)` on `LoadedOpportunity.Aspect` (if non-null) and on each non-null element of
+      `LoadedOpportunity.Aspects` in index order (shared identically by all 8 `PopulationOpportunity` subclasses:
+      `PopulationOpportunity`, `PopulationOpportunityArea`, `PopulationOpportunityCloner`,
+      `PopulationOpportunityCombat`, `PopulationOpportunityPoint`, `PopulationOpportunityDen`,
+      `PopulationOpportunityDen_Dynamic`, and `WillowPopulationOpportunityPoint`).
+    - When `tracker.OpportunityOutermostName` is non-`None`, runs the opportunity removal notification (shared unchanged
+      by `PopulationMaster` and `WillowPopulationMaster`):
+      - If both `TheActor` and `tracker.LoadedOpportunity` are non-null, dispatches the subclass-specific loaded
+        opportunity removal hook (section 2.3.1).
+      - Otherwise (either `TheActor` or `tracker.LoadedOpportunity` is null), appends a `RemovedPopulationActor` entry
+        to `tracker.ActorsRemovedWhileUnloaded` with `bReuseActor = entry.Reuse`, `CreationFlags = entry.CreationFlags`,
+        and `FactoryPath` set to the `NameBasedObjectPath` of `entry.SpawnFactory`.
+  - **Entry disposition (applies even if `entry.bIsDead` was already true):**
+    - If `bKeepBody` is false: marks `entry.bShouldRemove = true` for deferred compaction.
+    - If `bKeepBody` is true: sets `entry.bIsDead = true` and leaves the entry in `SpawnedActors` (so a subsequent
+      cleanup call with `bKeepBody == false` skips cost accounting and notifications and only marks `bShouldRemove`).
+- **Side effects and observable ordering constraints:**
+  - For each matched tracker with `entry.bIsDead == false`, `ActiveActorCost` is decremented before `OnActorDeath`,
+    which runs before the loaded-opportunity removal hook (or `ActorsRemovedWhileUnloaded` append), and entry
+    disposition (`bShouldRemove` / `bIsDead`) is written after notifications.
+  - Removal of `bShouldRemove` entries from `SpawnedActors` is **deferred until the outermost `RemoveSpawnedActor` call
+    exits** (tracked via re-entrancy depth so nested re-entrant calls triggered by `OnActorDeath` / opportunity hooks do
+    not shift array indices mid-iteration); on outermost exit, every tracker's `SpawnedActors` is compacted in place
+    preserving relative order of surviving entries.
 
 #### 2.3.1 Loaded-opportunity removal hooks across all 8 `PopulationOpportunity` subclasses
 
 Status: **UNVERIFIED** in the running game (high confidence from binary inspection).
 
-When `tracker.LoadedOpportunity` and `TheActor` are both non-null, step 2.3 dispatches one of 6 native overrides across
-the 8 `PopulationOpportunity` classes; every override ends by calling the base `PopulationOpportunity` tail:
+When `tracker.LoadedOpportunity` and `TheActor` are both non-null, one of 6 native subclass contracts applies across the
+8 `PopulationOpportunity` classes; every subclass ends by running the base `PopulationOpportunity` tail:
 
-- **Base `PopulationOpportunity` tail:** If `Aspect != None` or `Aspects` is non-empty, checks whether the opportunity
-  has zero alive actors left; if so, evaluates whether any actors remain to spawn/stay alive and dispatches script
-  event `AllActorsRemoved(bool)` on `Aspect` (if non-null) and on each non-null element of `Aspects` in order.
+- **Base `PopulationOpportunity` tail:** If `Aspect != None` or `Aspects` is non-empty and the opportunity has zero
+  alive actors left, evaluates whether any actors remain to spawn/stay alive and dispatches script event
+  `AllActorsRemoved(bool)` on `Aspect` (if non-null) and on each non-null element of `Aspects` in order.
 - **`PopulationOpportunityPoint` and `WillowPopulationOpportunityPoint`:** Notifies `SequenceActionLink` (if non-null)
   of actor removal, clears `bActiveSpawn` to false, and if `entry.Reuse` is true clears `bHasSpawned` to false; then
   runs the base tail.
@@ -193,26 +184,26 @@ the 8 `PopulationOpportunity` classes; every override ends by calling the base `
 
 Status: **UNVERIFIED** in the running game (high confidence from binary inspection).
 
-Before delegating to base `PopulationMaster.RemoveSpawnedActor(TheActor, bKeepBody, bActorDied)`:
-
-1. Iterates the 2-element fixed array `this.VehicleSpawnStationSlots[0..2]`:
-   - Scans `slot.PooledVehicles` (array of `VehicleSpawnStationPooledVehicle`) linearly from index 0 for the first
-     entry whose `SpawnedVehicle == TheActor`.
-   - On the **first match** across both slots (stops scanning both loops immediately after this match):
-     1. Removes the matched entry at `matched_idx` from `slot.PooledVehicles` (preserving order).
-     2. Adjusts `slot.PooledVehicleIndex`:
-        - If `slot.PooledVehicleIndex == matched_idx`: sets `slot.PooledVehicleIndex = -1`.
-        - Else if `matched_idx < slot.PooledVehicleIndex`: decrements `slot.PooledVehicleIndex` by 1.
-        - Otherwise leaves `slot.PooledVehicleIndex` unchanged.
-     3. Syncs `WillowGameReplicationInfo.PlayerSpawnedVehicles[0..2]` on authority:
-        - Resolves the current world's `WorldInfo.GRI` cast to `WillowGameReplicationInfo`; if non-null and
-          `Role == ROLE_Authority` (enum value 3):
-          - For each slot `i` in `0..2`, computes the slot's current vehicle (`slot.PooledVehicles[idx].SpawnedVehicle`
-            when `0 <= slot.PooledVehicleIndex < slot.PooledVehicles.len()`, else null).
-          - If `GRI.PlayerSpawnedVehicles[i]` differs, writes the new vehicle reference and records that a change
-            occurred.
-          - Sets `GRI.bNetDirty` to true if either slot changed, or false if neither slot changed.
-2. Always calls base `PopulationMaster.RemoveSpawnedActor(TheActor, bKeepBody, bActorDied)`.
+- **Inputs:** receiver `WillowPopulationMaster` (`VehicleSpawnStationSlots[0..2]`), `WorldInfo.GRI` (if a
+  `WillowGameReplicationInfo`), and `(TheActor, bKeepBody, bActorDied)`.
+- **Observable results:**
+  - Searches `VehicleSpawnStationSlots[0..2]` in slot order, and each slot's `PooledVehicles` linearly from index `0`,
+    stopping at the **first** matching `SpawnedVehicle == TheActor` across both slots.
+  - On that first match at `matched_idx`:
+    - Removes the matched entry from `slot.PooledVehicles` preserving order.
+    - Updates `slot.PooledVehicleIndex`: sets to `-1` if `PooledVehicleIndex == matched_idx`, decrements by `1` if
+      `matched_idx < PooledVehicleIndex`, or leaves it unchanged otherwise.
+    - On authority (`WorldInfo.GRI` is a non-null `WillowGameReplicationInfo` with `Role == ROLE_Authority`, enum value
+      `3`): recomputes each slot `i` in `0..2`'s active vehicle (`slot.PooledVehicles[idx].SpawnedVehicle` when
+      `0 <= slot.PooledVehicleIndex < slot.PooledVehicles.len()`, else null), writes any changed slot to
+      `GRI.PlayerSpawnedVehicles[i]`, and sets `GRI.bNetDirty` to `true` if either slot changed or `false` if neither
+      changed.
+  - Regardless of whether a pooled vehicle matched, delegates to base
+    `PopulationMaster.RemoveSpawnedActor(TheActor, bKeepBody, bActorDied)`.
+- **Side effects and observable ordering constraints:**
+  - Vehicle pool removal and `GRI.PlayerSpawnedVehicles` / `bNetDirty` sync complete **before** base
+    `PopulationMaster.RemoveSpawnedActor` runs (so any `OnActorDeath` / opportunity callbacks observe the updated vehicle
+    pool and GRI state).
 
 **Host implementation guidance:**
 
@@ -244,123 +235,87 @@ Before delegating to base `PopulationMaster.RemoveSpawnedActor(TheActor, bKeepBo
 
 Status: **UNVERIFIED** in the running game (high confidence from binary inspection).
 
-Across all 9 cooked script packages, `Engine.MeshComponent` has **exactly 20** classes (itself plus 19 subclasses).
-Every class dispatches to one of **four** native `GetMaterial` implementations based on its nearest native ancestor:
-
-1. **`SkeletalMeshComponent` family (8 classes — identical to already-implemented `Engine.SkeletalMeshComponent.GetMaterial`):**
-   - `Engine.SkeletalMeshComponent`
-   - `GearboxFramework.GearboxSkeletalMeshComponent`
-   - `WillowGame.CustomSkeletalMeshComponent`
-   - `WillowGame.GearLikenessMeshComponent`
-   - `WillowGame.WillowPreviewComponent`
-   - `WillowGame.PerchPreviewComponent`
-   - `WillowGame.PhysicsJumpPreviewComponent`
-   - `WillowGame.WillowPopulationPointPreviewComponent`
-   - **Rule:** Already documented in `NATIVE_INITIALIZE_BEHAVIOR_PROVIDERS.md` section 4.1 (`Materials[ElementIndex]` if
-     in bounds and non-null, else `SkeletalMesh.Materials[ElementIndex]` if `SkeletalMesh` is non-null and in bounds,
-     else null). Extending the existing family check in `material_instances.rs` to check inheritance from
-     `Engine.SkeletalMeshComponent` covers all 8 classes (and any script subclass of them) automatically.
-
-2. **`StaticMeshComponent` family (7 classes — `Engine.StaticMeshComponent.GetMaterial`):**
-   - `Engine.StaticMeshComponent`
-   - `Engine.BlockingMeshComponent`
-   - `Engine.CoverMeshComponent`
-   - `Engine.InstancedStaticMeshComponent`
-   - `Engine.InteractiveFoliageComponent`
-   - `Engine.SplineMeshComponent`
-   - `GearboxFramework.GearboxStaticMeshComponent`
-   - **Rule:** Calls `GetMaterial(ElementIndex, 0)` (LOD index 0):
-     1. If `0 <= ElementIndex < this.Materials.len()` and `this.Materials[ElementIndex]` is non-null: returns
-        `this.Materials[ElementIndex]`.
-     2. Otherwise, if `this.StaticMesh` is non-null and `this.StaticMesh` has at least one LOD model (LOD 0 exists):
-        iterates the native LOD 0 element list (`LODModels[0].Elements`) in order and returns the `Material` object
-        reference of the first element whose `MaterialIndex == ElementIndex`.
-     3. Otherwise returns null.
-   - **Host guidance:** Step 1 (non-null override in `this.Materials`) and the `this.StaticMesh == None` case resolve
-     purely from reflected properties. When `this.Materials[ElementIndex]` is absent/null and `this.StaticMesh` is
-     non-null, reading the native serialized `StaticMesh` LOD 0 `Elements` material table is a mesh-asset decoding
-     boundary (`NotPorted` if the host has not loaded native `StaticMesh` LOD element materials, or implemented
-     directly if the host exposes LOD 0 `MaterialIndex -> Material` lookup).
-
-3. **`ApexComponentBase` family (4 classes — `Engine.ApexComponentBase.GetMaterial`):**
-   - `Engine.ApexComponentBase`
-   - `Engine.ApexDynamicComponent`
-   - `Engine.ApexStaticComponent`
-   - `Engine.ApexStaticDestructibleComponent`
-   - **Rule:**
-     1. Checks `ElementIndex < this.Materials.len()` (signed comparison without a lower-bound check; in the binary a
-        negative `ElementIndex` triggers an array bounds assertion rather than falling through). For
-        `0 <= ElementIndex < this.Materials.len()`, if `this.Materials[ElementIndex]` is non-null, returns
-        `this.Materials[ElementIndex]`.
-     2. Otherwise, if `this.Asset` (an `ApexAsset` object reference) is null, returns null.
-     3. Otherwise delegates to the native `ApexAsset` material lookup for `ElementIndex`.
-   - **Host guidance:** Step 1 (for `0 <= ElementIndex < Materials.len()` with non-null entry) and step 2 (`Asset ==
-     None` -> null) resolve directly from reflected properties. A negative `ElementIndex` on `ApexComponentBase`
-     (binary assertion) or a fallback into a non-null `ApexAsset` stops with `NotPorted`.
-
-4. **Base `Engine.MeshComponent` (1 class — `Engine.MeshComponent.GetMaterial`):**
-   - **Rule:**
-     - Checks `ElementIndex < this.Materials.len()` (signed comparison without a lower-bound check; in the binary a
-       negative `ElementIndex` triggers an array bounds assertion).
-     - For `0 <= ElementIndex < this.Materials.len()`, returns `this.Materials[ElementIndex]` if non-null, else null.
-     - For `ElementIndex >= this.Materials.len()`, returns null.
-   - **Host guidance:** Resolves directly from reflected `Materials` for all non-negative indices (negative indices
-     stop with `NotPorted` as a native bounds-assertion trap, or mirror the binary trap policy).
+- **Inputs:** receiver `MeshComponent` (one of the **20** classes under `Engine.MeshComponent` across all 9 cooked
+  script packages), its `Materials` override array, class-specific mesh/asset reference (`SkeletalMesh`, `StaticMesh`,
+  or `Asset`), and `ElementIndex` (`int`).
+- **Observable results by nearest native family (4 families covering all 20 classes):**
+  - **`SkeletalMeshComponent` family (8 classes):** `Engine.SkeletalMeshComponent`,
+    `GearboxFramework.GearboxSkeletalMeshComponent`, `WillowGame.CustomSkeletalMeshComponent`,
+    `WillowGame.GearLikenessMeshComponent`, `WillowGame.WillowPreviewComponent`, `WillowGame.PerchPreviewComponent`,
+    `WillowGame.PhysicsJumpPreviewComponent`, `WillowGame.WillowPopulationPointPreviewComponent`.
+    - Matches the existing `NATIVE_INITIALIZE_BEHAVIOR_PROVIDERS.md` section 4.1 contract: returns
+      `Materials[ElementIndex]` when in bounds and non-null, else `SkeletalMesh.Materials[ElementIndex]` when
+      `SkeletalMesh` is non-null and in bounds, else null. Extending the family check in `material_instances.rs` to
+      check inheritance from `Engine.SkeletalMeshComponent` covers all 8 classes (and any script subclass).
+  - **`StaticMeshComponent` family (7 classes):** `Engine.StaticMeshComponent`, `Engine.BlockingMeshComponent`,
+    `Engine.CoverMeshComponent`, `Engine.InstancedStaticMeshComponent`, `Engine.InteractiveFoliageComponent`,
+    `Engine.SplineMeshComponent`, `GearboxFramework.GearboxStaticMeshComponent`.
+    - Resolves at LOD `0`: returns `Materials[ElementIndex]` when `0 <= ElementIndex < Materials.len()` and non-null;
+      otherwise, if `StaticMesh` is non-null and has LOD `0`, returns the `Material` reference of the first entry in
+      LOD `0`'s `Elements` list whose `MaterialIndex == ElementIndex`; otherwise returns null.
+    - **Host guidance:** non-null `Materials[ElementIndex]` overrides and `StaticMesh == None` resolve purely from
+      reflected properties; falling back to serialized `StaticMesh` LOD `0` `Elements` is a mesh-asset decoding
+      boundary (`NotPorted` if the host has not loaded native `StaticMesh` LOD element materials, or implemented
+      directly when exposed).
+  - **`ApexComponentBase` family (4 classes):** `Engine.ApexComponentBase`, `Engine.ApexDynamicComponent`,
+    `Engine.ApexStaticComponent`, `Engine.ApexStaticDestructibleComponent`.
+    - For `0 <= ElementIndex < Materials.len()`, returns `Materials[ElementIndex]` when non-null; otherwise returns null
+      if `Asset` (`ApexAsset`) is null, or delegates to `Asset`'s material lookup for `ElementIndex`. Negative
+      `ElementIndex` values trigger a native array bounds assertion rather than returning null.
+    - **Host guidance:** non-null in-bounds `Materials` entries and `Asset == None` resolve directly from reflected
+      properties; negative `ElementIndex` (native assertion) or fallback into a non-null `ApexAsset` stops with
+      `NotPorted`.
+  - **Base `Engine.MeshComponent` (1 class):**
+    - For `0 <= ElementIndex < Materials.len()`, returns `Materials[ElementIndex]` if non-null else null; for
+      `ElementIndex >= Materials.len()`, returns null. Negative `ElementIndex` triggers a native array bounds assertion.
+    - **Host guidance:** resolves directly from reflected `Materials` for all non-negative indices; negative indices
+      stop with `NotPorted` (native bounds-assertion trap).
+- **Side effects and observable ordering constraints:** read-only query; produces no reflected property mutations.
 
 ### 3.3 `MaterialInstance.SetParent(MaterialInterface NewParent)` across all 3 classes (closes M3)
 
 Status: **UNVERIFIED** in the running game (high confidence from binary inspection).
 
-Across all 9 cooked script packages, `Engine.MaterialInstance` has **exactly 3** classes:
-
-1. **`Engine.MaterialInstance` (base class):**
-   - Unconditionally writes `this.Parent = NewParent`. Does not compare against the old value and does not invoke
-     `InitResources`.
-2. **`Engine.MaterialInstanceConstant`:**
-   - Already documented in `NATIVE_INITIALIZE_BEHAVIOR_PROVIDERS.md` section 4.2: when `this.Parent != NewParent`,
-     writes `this.Parent = NewParent` and refreshes render-side resources (no other reflected properties change).
-3. **`Engine.MaterialInstanceTimeVarying`:**
-   - Performs an internal game-thread / render-resource guard, then when `this.Parent != NewParent`, writes
-     `this.Parent = NewParent` and calls `InitResources` (which refreshes render-side parent and parameter-over-time
-     resources with no reflected UnrealScript property changes).
-
-**Host guidance:** All three native classes produce the exact same reflected property state (`this.Parent = NewParent`,
-no-op when equal on `MaterialInstanceConstant` and `MaterialInstanceTimeVarying`, direct write on base
-`MaterialInstance`). Any script subclass of one of these three inherits its nearest native ancestor's behavior.
+- **Inputs:** receiver `MaterialInstance` (one of the **3** classes across all 9 cooked script packages) and `NewParent`
+  (`MaterialInterface`, may be null).
+- **Observable results by nearest native class:**
+  - **`Engine.MaterialInstance` (base class):** unconditionally writes `this.Parent = NewParent` (no equality check, no
+    render-resource refresh).
+  - **`Engine.MaterialInstanceConstant`:** matches `NATIVE_INITIALIZE_BEHAVIOR_PROVIDERS.md` section 4.2 — when
+    `this.Parent != NewParent`, writes `this.Parent = NewParent` and refreshes render-side resources (no other reflected
+    properties change).
+  - **`Engine.MaterialInstanceTimeVarying`:** when `this.Parent != NewParent`, writes `this.Parent = NewParent` and
+    refreshes render-side parent and parameter-over-time resources (no other reflected properties change).
+- **Side effects and observable ordering constraints:** all three native classes leave the exact same reflected property
+  state (`this.Parent == NewParent`, no-op when already equal on `MaterialInstanceConstant` and
+  `MaterialInstanceTimeVarying`, direct write on base `MaterialInstance`). Any script subclass inherits its nearest
+  native ancestor's behavior.
 
 ### 3.4 `MaterialInstance.SetVectorParameterValue(name ParameterName, LinearColor Value)` across all 3 classes (closes M4)
 
 Status: **UNVERIFIED** in the running game (high confidence from binary inspection).
 
-Across all 9 cooked script packages, the 3 `MaterialInstance` classes behave as follows:
-
-1. **`Engine.MaterialInstance` (base class):**
-   - **Exact no-op** (empty virtual function; performs zero reads and zero writes).
-2. **`Engine.MaterialInstanceConstant`:**
-   - Already documented in `NATIVE_INITIALIZE_BEHAVIOR_PROVIDERS.md` section 4.3: linear scan of `VectorParameterValues`
-     (`VectorParameterValue` structs) by exact `ParameterName`, updating `ParameterValue` when any component differs or
-     appending a new entry with zero `ExpressionGUID`.
-3. **`Engine.MaterialInstanceTimeVarying`:**
-   - Performs the internal game-thread guard, then scans `this.VectorParameterValues` (array of
-     `VectorParameterValueOverTime` structs, inheriting `ParameterValueOverTime`) linearly from index 0 for the **first**
-     entry whose `ParameterName == ParameterName` (exact name comparison).
-   - **If no entry matches:** appends a new `VectorParameterValueOverTime` struct initialized to:
-     - `ExpressionGUID` = zero GUID (`A = 0, B = 0, C = 0, D = 0`)
-     - `StartTime = -1.0`
-     - `ParameterName = ParameterName`
-     - `bLoop = false`
-     - `bAutoActivate = true`
-     - `CycleTime = 1.0`
-     - `bNormalizeTime = false`
-     - `OffsetTime = 0.0`
-     - `bOffsetFromEnd = false`
-     - `ParameterValue = Value` (the native seeds `B` with `Value.B - 1.0` so the immediately following inequality
-       check always triggers, then writes exact `(R, G, B, A)` and refreshes the render-side resource)
-     - `ParameterValueCurve` = empty `InterpCurveVector` (`Points` empty, `InterpMethod = 0`)
-   - **If an entry matches:** compares all four float components (`R`, `G`, `B`, `A`) of `entry.ParameterValue` against
-     `Value` with IEEE float inequality (`!=`). Only when at least one component differs does it write
-     `entry.ParameterValue = Value` and queue the render-side vector parameter update (a non-reflected render-thread
-     side effect).
+- **Inputs:** receiver `MaterialInstance` (one of the **3** classes across all 9 cooked script packages),
+  `ParameterName` (`name`), and `Value` (`LinearColor` with float components `R, G, B, A`).
+- **Observable results by nearest native class:**
+  - **`Engine.MaterialInstance` (base class):** exact write-free no-op (zero reads, zero writes).
+  - **`Engine.MaterialInstanceConstant`:** matches `NATIVE_INITIALIZE_BEHAVIOR_PROVIDERS.md` section 4.3 — linear scan
+    of `VectorParameterValues` (`VectorParameterValue` structs) by exact `ParameterName`, updating `ParameterValue` when
+    any component differs or appending a new entry with zero `ExpressionGUID`.
+  - **`Engine.MaterialInstanceTimeVarying`:** scans `VectorParameterValues` (array of `VectorParameterValueOverTime`
+    structs, inheriting `ParameterValueOverTime`) from index `0` for the **first** entry whose
+    `ParameterName == ParameterName` (exact name match):
+    - **Existing entry:** compares all four float components (`R, G, B, A`) against `Value` using IEEE float inequality
+      (`!=`). Only when at least one component differs does it write `entry.ParameterValue = Value` and queue the
+      render-side vector parameter update.
+    - **No matching entry:** appends a new `VectorParameterValueOverTime` entry initialized to `ExpressionGUID` = zero
+      GUID (`A = 0, B = 0, C = 0, D = 0`), `StartTime = -1.0`, `ParameterName = ParameterName`, `bLoop = false`,
+      `bAutoActivate = true`, `CycleTime = 1.0`, `bNormalizeTime = false`, `OffsetTime = 0.0`, `bOffsetFromEnd = false`,
+      `ParameterValue = Value`, and `ParameterValueCurve` = empty `InterpCurveVector` (`Points` empty,
+      `InterpMethod = 0`), and queues the render-side vector parameter update.
+- **Side effects and observable ordering constraints:** render-side parameter updates are non-reflected render-thread
+  side effects and are skipped on existing entries when all four float components already compare equal; newly appended
+  entries always queue the render-side update.
 
 ---
 
