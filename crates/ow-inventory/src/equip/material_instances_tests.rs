@@ -717,7 +717,7 @@ fn a_static_owner_is_the_reattach_refusal_with_no_object_made() {
     x.set(owner, "bStatic", Value::Bool(true));
     let c = x.component("Engine.SkeletalMeshComponent", &[], None);
     x.set(c, "Owner", Value::Object(Some(owner)));
-    refused_as(&mut x, |x| x.instanced(c, 0), Missing::NotRead, REATTACH_OWNER);
+    refused_as(&mut x, |x| x.instanced(c, 0), Missing::LayerAbsent(crate::attach_mesh::SCENE_RENDER_LAYER), REATTACH_OWNER);
 }
 
 #[test]

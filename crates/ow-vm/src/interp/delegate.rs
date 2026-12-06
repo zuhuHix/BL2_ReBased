@@ -12,9 +12,11 @@
 //!   object. No function is logged (`delegate <name> is not bound`) and gives None. The arguments are bound as for any
 //!   call (`eval::call_function`).
 //! - **A delegate held in a local variable.** The C++ does not read it and always calls the declaration (its own note:
-//!   "not supported yet", UNVERIFIED). Under `ParityMode::Reference` that is reproduced; in Off mode the local is read
-//!   and an unbound one calls the declaration as above (both readings agree), while a bound one is `NotYet`: which
-//!   function the game calls then is not read (architecture R3, a stand-in only under Reference).
+//!   "not supported yet", UNVERIFIED). Under `ParityMode::Reference` that is reproduced; in `ParityMode::Off` local and
+//!   instance delegates share one dispatch path (`NATIVE_GAMEPLAY_BALANCE_SKILLS_AND_VM_GAPS.md` §6.2): live bound
+//!   delegates and unbound-object explicit-name delegates dispatch directly, while unbound (`FunctionName == ""`) and
+//!   pending-kill bound delegates refuse write-free and before evaluating arguments with `NotYet::not_ported` until
+//!   `ow-object`/`ow-vm` carry `DelegateProperty` source-delegate linkage metadata.
 //! - **The comparisons** (`==` and `!=`, delegate with delegate or with a function) compare the object and the
 //!   function name of both sides, as the C++ compares its value's object and text fields: a value that is not a
 //!   delegate contributes its object (an object reference), its text (a string or a name), or nothing. Names compare
@@ -24,7 +26,8 @@
 //! Status: a port of the C++ reading; every rule here is UNVERIFIED in the running game.
 
 use ow_core::{NotYet, ParityMode};
-use ow_object::ids::{ObjRef, PropAddr};
+use ow_object::ids::{NameId, ObjRef, PropAddr};
+use ow_object::layout::PropKind;
 use ow_object::value::{DelegateValue, Value};
 use ow_script::decode::Expr;
 use ow_script::ops::op;
@@ -94,7 +97,20 @@ fn parts(vm: &Vm, v: &Value) -> (Option<ObjRef>, String) {
     }
 }
 
-/// `DelegateFunction` (C++ `callDelegate`).
+/// `DelegateFunction` (opcode 42, C++ `callDelegate`; `NATIVE_GAMEPLAY_BALANCE_SKILLS_AND_VM_GAPS.md` §6.2,
+/// UNVERIFIED in game).
+///
+/// In `ParityMode::Off`, local and instance delegates share one dispatch path:
+/// - a live bound delegate (`object: Some(obj)`, non-empty `function`) dispatches `function` on `obj` in its current
+///   class/state;
+/// - an unbound-object delegate with an explicit non-empty `function` (`object: None`, non-empty `function`) dispatches
+///   `function` on `ctx`;
+/// - an unbound delegate with empty `function` (including after a bound pending-kill object would clear the slot in
+///   place) requires `DelegateProperty` source-delegate linkage metadata to distinguish logging/skipping arguments from
+///   invoking `declared` on `ctx`; until `ow-object`/`ow-vm` carry that metadata, `ParityMode::Off` refuses write-free,
+///   load-free, and before evaluating arguments with `NotYet::not_ported` ([`UNBOUND_LINKAGE_UNKNOWN`]).
+///
+/// `ParityMode::Reference` keeps the C++ reference interpreter behavior unchanged.
 pub(crate) fn call(vm: &mut Vm, f: &mut Frame, e: &Expr, ctx: Ctx) -> Result<Value, VmError> {
     let property = e
         .names
@@ -111,22 +127,165 @@ pub(crate) fn call(vm: &mut Vm, f: &mut Frame, e: &Expr, ctx: Ctx) -> Result<Val
     } else {
         property_delegate(vm, f, ctx, &property)?
     };
-    let (function, target) = match bound(vm, &held) {
-        Some((object, name)) => {
+    if vm.parity != ParityMode::Off {
+        let (function, target) = match bound(vm, &held) {
+            Some((object, name)) => {
+                let (class, state) = {
+                    let o = vm.space.heap.get(object)?;
+                    (o.class, o.state)
+                };
+                (vm.find_method(class, &name, state)?, Some(object))
+            }
+            None => (function_at(vm, f.code.package, declared)?, ctx),
+        };
+        let Some(function) = function else {
+            vm.log.push(format!("delegate {property} is not bound"));
+            return Ok(Value::None);
+        };
+        return call_function(vm, f, function, target, e);
+    }
+
+    // ParityMode::Off unified local/instance dispatch (NATIVE_GAMEPLAY_BALANCE_SKILLS_AND_VM_GAPS.md §6.2).
+    // Check pending-kill BEFORE mutating the slot or evaluating arguments: clearing a pending-kill slot produces an
+    // unbound (`FunctionName == ""`) delegate whose source-delegate linkage metadata is not yet carried by
+    // `ow-object`/`ow-vm`, so refuse write-free and before evaluating arguments rather than partially mutating or
+    // silently falling back to `declared`.
+    let code_loads = vm.class_code_loads();
+    if let Value::Delegate(Some(DelegateValue {
+        object: Some(object),
+        ..
+    })) = held
+        && is_pending_kill(vm, object)?
+    {
+        return Err(NotYet::not_ported(UNBOUND_LINKAGE_UNKNOWN, DELEGATE_GAPS_RECORD).into());
+    }
+
+    let mark_partial = |vm: &Vm, e: VmError| match e {
+        VmError::NotYet(n) if vm.class_code_loads() != code_loads => n.after_partial_writes().into(),
+        other => other,
+    };
+
+    let (function, target) = match held {
+        Value::Delegate(Some(DelegateValue {
+            object: Some(object),
+            function: fn_name_id,
+        })) if fn_name_id != NameId::NONE => {
+            let name = vm
+                .space
+                .names
+                .get(fn_name_id)
+                .ok_or_else(|| script_error(f.path(), format!("delegate holds unknown NameId {fn_name_id:?}")))?
+                .into_owned();
+            if name.is_empty() {
+                return Err(NotYet::not_ported(UNBOUND_LINKAGE_UNKNOWN, DELEGATE_GAPS_RECORD).into());
+            }
             let (class, state) = {
                 let o = vm.space.heap.get(object)?;
                 (o.class, o.state)
             };
-            (vm.find_method(class, &name, state)?, Some(object))
+            if vm.space.classes.get_layout(class).is_some_and(|l| !l.is_defined()) {
+                return Err(mark_partial(
+                    vm,
+                    NotYet::not_read(
+                        format!("delegate call on object whose class is not defined ({name})"),
+                        DELEGATE_GAPS_RECORD,
+                    )
+                    .into(),
+                ));
+            }
+            (vm.find_method(class, &name, state).map_err(|e| mark_partial(vm, e))?, Some(object))
         }
-        // The delegate's own declaration (its default body), on the context object.
-        None => (function_at(vm, f.code.package, declared)?, ctx),
+        Value::Delegate(Some(DelegateValue {
+            object: None,
+            function: fn_name_id,
+        })) if fn_name_id != NameId::NONE => {
+            let name = vm
+                .space
+                .names
+                .get(fn_name_id)
+                .ok_or_else(|| script_error(f.path(), format!("delegate holds unknown NameId {fn_name_id:?}")))?
+                .into_owned();
+            if name.is_empty() {
+                return Err(NotYet::not_ported(UNBOUND_LINKAGE_UNKNOWN, DELEGATE_GAPS_RECORD).into());
+            }
+            if let Some(ctx_obj) = ctx {
+                let (class, state) = {
+                    let o = vm.space.heap.get(ctx_obj)?;
+                    (o.class, o.state)
+                };
+                if vm.space.classes.get_layout(class).is_some_and(|l| !l.is_defined()) {
+                    return Err(mark_partial(
+                        vm,
+                        NotYet::not_read(
+                            format!("delegate call on context whose class is not defined ({name})"),
+                            DELEGATE_GAPS_RECORD,
+                        )
+                        .into(),
+                    ));
+                }
+                (vm.find_method(class, &name, state).map_err(|e| mark_partial(vm, e))?, ctx)
+            } else {
+                (None, None)
+            }
+        }
+        _ => {
+            return Err(NotYet::not_ported(UNBOUND_LINKAGE_UNKNOWN, DELEGATE_GAPS_RECORD).into());
+        }
     };
     let Some(function) = function else {
         vm.log.push(format!("delegate {property} is not bound"));
         return Ok(Value::None);
     };
-    call_function(vm, f, function, target, e)
+    call_function(vm, f, function, target, e).map_err(|e| mark_partial(vm, e))
+}
+
+const DELEGATE_GAPS_RECORD: &str = "docs/verification/NATIVE_GAMEPLAY_BALANCE_SKILLS_AND_VM_GAPS.md (section 6.2)";
+pub(crate) const UNBOUND_LINKAGE_UNKNOWN: &str =
+    "DelegateFunction: unbound delegate call without source-delegate linkage metadata";
+
+fn is_pending_kill(vm: &Vm, object: ObjRef) -> Result<bool, VmError> {
+    let Ok(entry) = vm.space.heap.get(object) else {
+        return Ok(true);
+    };
+    if entry.destroyed {
+        return Ok(true);
+    }
+    let class = entry.class;
+    let short = vm
+        .space
+        .classes
+        .get_layout(class)
+        .is_some_and(|l| entry.slots.len() < l.slot_count() as usize);
+    if vm.defs.is_unloaded(&vm.space, object) || vm.defs.is_failed(&vm.space, object) || short {
+        return Err(NotYet::layer_absent(
+            "delegate pending-kill check: bound object is not loaded (a load is a write)",
+            "ow-defs",
+            DELEGATE_GAPS_RECORD,
+        )
+        .into());
+    }
+    if vm.space.classes.get_layout(class).is_some_and(|l| !l.is_defined()) {
+        return Err(NotYet::not_read(
+            "delegate pending-kill check: object class is not defined",
+            DELEGATE_GAPS_RECORD,
+        )
+        .into());
+    }
+    for flag in ["bPendingDelete", "bDeleteMe"] {
+        if let Some(p) = vm.space.prop(class, flag) {
+            if vm.defs.is_skipped_or_inherited(&vm.space, object, p) {
+                return Err(NotYet::not_read(
+                    format!("delegate pending-kill check: skipped property {flag}"),
+                    DELEGATE_GAPS_RECORD,
+                )
+                .into());
+            }
+            if matches!(vm.space.read(object, PropAddr::scalar(p)), Ok(Value::Bool(true))) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// A delegate bound to an object and a function name (the C++ `o && !s.empty()`).
@@ -144,10 +303,63 @@ fn bound(vm: &Vm, v: &Value) -> Option<(ObjRef, String)> {
 }
 
 /// The delegate property `name` of the context object (the C++ `rt.property(*ctx, name)`), None without one.
+///
+/// In `ParityMode::Off` (`NATIVE_GAMEPLAY_BALANCE_SKILLS_AND_VM_GAPS.md` §6.2), reads are strictly resident-only
+/// (never triggering a definition load before unknown-linkage refusal); `ParityMode::Reference` keeps the existing
+/// [`loaded_for_read`] path unchanged.
 fn property_delegate(vm: &mut Vm, f: &Frame, ctx: Ctx, name: &str) -> Result<Value, VmError> {
     let Some(object) = ctx else {
         return Ok(Value::None);
     };
+    if vm.parity == ParityMode::Off {
+        let entry = vm.space.heap.get(object)?;
+        let class = entry.class;
+        let short = vm
+            .space
+            .classes
+            .get_layout(class)
+            .is_some_and(|l| entry.slots.len() < l.slot_count() as usize);
+        if vm.defs.is_unloaded(&vm.space, object) || vm.defs.is_failed(&vm.space, object) || short {
+            return Err(NotYet::layer_absent(
+                format!("delegate property {name}: receiver object is not loaded (a load is a write)"),
+                "ow-defs",
+                DELEGATE_GAPS_RECORD,
+            )
+            .into());
+        }
+        if vm.space.classes.get_layout(class).is_some_and(|l| !l.is_defined()) {
+            return Err(NotYet::not_read(
+                format!("delegate property {name}: class is not defined"),
+                DELEGATE_GAPS_RECORD,
+            )
+            .into());
+        }
+        let Some(prop) = vm
+            .space
+            .names
+            .find(name)
+            .and_then(|n| vm.space.classes.prop(class, n))
+        else {
+            return Ok(Value::None);
+        };
+        if vm.defs.is_skipped_or_inherited(&vm.space, object, prop) {
+            return Err(NotYet::not_read(
+                format!("delegate property {name}: skipped property"),
+                DELEGATE_GAPS_RECORD,
+            )
+            .into());
+        }
+        let Some(decl) = vm.space.classes.decl(prop) else {
+            return Err(script_error(f.path(), format!("delegate property {name} is undeclared")));
+        };
+        if decl.array_dim != 1 || !matches!(decl.kind, PropKind::Delegate) {
+            return Err(script_error(
+                f.path(),
+                format!("delegate property {name} is not declared as a scalar delegate"),
+            ));
+        }
+        return Ok(vm.space.read(object, PropAddr::scalar(prop))?.clone());
+    }
     if !loaded_for_read(vm, object, f.path())? {
         return Ok(Value::None);
     }
@@ -163,8 +375,9 @@ fn property_delegate(vm: &mut Vm, f: &Frame, ctx: Ctx, name: &str) -> Result<Val
     Ok(vm.space.read(object, PropAddr::scalar(prop))?.clone())
 }
 
-/// A delegate held in a local variable (module documentation): the C++ reading under Reference, the local's value in
-/// Off mode when it is not bound, `NotYet` when it is.
+/// A delegate held in a local variable (`NATIVE_GAMEPLAY_BALANCE_SKILLS_AND_VM_GAPS.md` §6.2, UNVERIFIED in game):
+/// `ParityMode::Reference` keeps the C++ reading (never reads locals); `ParityMode::Off` reads the local slot and
+/// dispatches identically to an instance delegate property.
 fn local_delegate(vm: &mut Vm, f: &Frame, name: &str) -> Result<Value, VmError> {
     if vm.parity == ParityMode::Reference {
         return Ok(Value::None);
@@ -176,16 +389,18 @@ fn local_delegate(vm: &mut Vm, f: &Frame, name: &str) -> Result<Value, VmError> 
         .iter()
         .position(|l| Some(l.decl.name) == wanted);
     let value = match entry {
-        Some(entry) => read(vm, &local_place_of(f, entry))?,
+        Some(idx) => {
+            let decl = &f.code.locals[idx].decl;
+            if decl.array_dim != 1 || !matches!(decl.kind, PropKind::Delegate) {
+                return Err(script_error(
+                    f.path(),
+                    format!("local delegate {name} is not declared as a scalar delegate"),
+                ));
+            }
+            read(vm, &local_place_of(f, idx))?
+        }
         None => Value::None,
     };
-    if bound(vm, &value).is_some() {
-        return Err(NotYet::not_read(
-            format!("calling the bound delegate held in local variable {name} of {}", f.path()),
-            "decision 2026-11-15-20 (the C++ calls the declaration; the game's call through a local is not read)",
-        )
-        .into());
-    }
     Ok(value)
 }
 
@@ -194,13 +409,12 @@ fn local_delegate(vm: &mut Vm, f: &Frame, name: &str) -> Result<Value, VmError> 
 /// `aggregate.rs`.
 #[cfg(test)]
 mod tests {
-    use ow_core::{Missing, ParityMode};
+    use ow_core::ParityMode;
     use ow_object::value::{DelegateValue, Value};
     use ow_package::testkit::reflect::{ClassBodySpec, class_body};
     use ow_package::testkit::script::{CPF_OPT, CPF_OUT, FunctionSpec, Param, ScriptToy};
     use ow_package::testkit::{Export, ints};
 
-    use crate::error::VmError;
     use crate::interp::aggregate::tests::{OPERATOR, Run, SCRIPT, Toy, class_param, let_, returns};
 
     const CPF_PARM: u64 = 0x80;
@@ -334,54 +548,81 @@ mod tests {
 
     #[test]
     fn a_delegate_calls_the_bound_function_on_its_object_or_else_its_declaration() {
+        use crate::error::VmError;
+
         let mut toy = delegates();
-        let mut r = toy.run(ParityMode::Off);
-        let (a, b) = (r.object("Core.Foo"), r.object("Core.Foo"));
-        // Unbound: the declaration's default body, on the context object.
-        assert_eq!(r.on(a, "Core.Foo.CallHit", vec![]), obj(a));
-        // Bound to b.Target: Target runs on b.
-        r.on(a, "Core.Foo.Bind", vec![obj(b)]);
-        assert_eq!(r.on(a, "Core.Foo.CallHit", vec![]), obj(b));
-        assert_eq!(
-            r.on(a, "Core.Foo.IsTarget", vec![obj(b)]),
-            Value::Bool(true)
-        );
-        assert_eq!(
-            r.on(a, "Core.Foo.IsTarget", vec![obj(a)]),
-            Value::Bool(false)
-        );
-        assert_eq!(
-            r.on(a, "Core.Foo.IsNotTarget", vec![obj(b)]),
-            Value::Bool(false)
-        );
-        assert_eq!(
-            r.on(a, "Core.Foo.IsTargetFunc", vec![obj(b)]),
-            Value::Bool(true)
-        );
-        assert_eq!(
-            r.on(a, "Core.Foo.IsNotTargetFunc", vec![obj(a)]),
-            Value::Bool(true)
-        );
-        assert_eq!(r.on(a, "Core.Foo.IsEmpty", vec![]), Value::Bool(false));
-        // A function the bound object does not have: logged, None.
-        r.on(a, "Core.Foo.BindMissing", vec![obj(b)]);
-        assert_eq!(r.on(a, "Core.Foo.CallHit", vec![]), Value::None);
-        assert!(
-            r.vm.log
-                .iter()
-                .any(|l| l == "delegate __OnHit__Delegate is not bound"),
-            "{:?}",
-            r.vm.log
-        );
-        // EmptyDelegate unbinds it.
-        r.on(a, "Core.Foo.Unbind", vec![]);
-        assert_eq!(r.on(a, "Core.Foo.IsEmpty", vec![]), Value::Bool(true));
-        assert_eq!(r.on(a, "Core.Foo.CallHit", vec![]), obj(a));
+        let bytes = toy.t.build();
+        for mode in [ParityMode::Off, ParityMode::Reference] {
+            let mut r = crate::interp::aggregate::tests::run_on(&bytes, mode);
+            let (a, b) = (r.object("Core.Foo"), r.object("Core.Foo"));
+            // Unbound: Reference calls the declaration's default body; Off refuses NotPorted until source-delegate
+            // linkage metadata is tracked (NATIVE_GAMEPLAY_BALANCE_SKILLS_AND_VM_GAPS.md §6.2).
+            match mode {
+                ParityMode::Reference => assert_eq!(r.on(a, "Core.Foo.CallHit", vec![]), obj(a)),
+                ParityMode::Off => {
+                    let writes_before = r.vm.space.heap.committed_writes();
+                    let err = r.call("Core.Foo.CallHit", Some(a), vec![]).unwrap_err();
+                    assert!(
+                        matches!(&err, VmError::NotYet(n) if n.missing == ow_core::notyet::Missing::NotPorted && n.what == super::UNBOUND_LINKAGE_UNKNOWN),
+                        "expected NotPorted on unbound delegate in Off, got {err:?}"
+                    );
+                    assert_eq!(r.vm.space.heap.committed_writes(), writes_before);
+                }
+            }
+            // Bound to b.Target: Target runs on b.
+            r.on(a, "Core.Foo.Bind", vec![obj(b)]);
+            assert_eq!(r.on(a, "Core.Foo.CallHit", vec![]), obj(b));
+            assert_eq!(
+                r.on(a, "Core.Foo.IsTarget", vec![obj(b)]),
+                Value::Bool(true)
+            );
+            assert_eq!(
+                r.on(a, "Core.Foo.IsTarget", vec![obj(a)]),
+                Value::Bool(false)
+            );
+            assert_eq!(
+                r.on(a, "Core.Foo.IsNotTarget", vec![obj(b)]),
+                Value::Bool(false)
+            );
+            assert_eq!(
+                r.on(a, "Core.Foo.IsTargetFunc", vec![obj(b)]),
+                Value::Bool(true)
+            );
+            assert_eq!(
+                r.on(a, "Core.Foo.IsNotTargetFunc", vec![obj(a)]),
+                Value::Bool(true)
+            );
+            assert_eq!(r.on(a, "Core.Foo.IsEmpty", vec![]), Value::Bool(false));
+            // A function the bound object does not have: logged, None.
+            r.on(a, "Core.Foo.BindMissing", vec![obj(b)]);
+            assert_eq!(r.on(a, "Core.Foo.CallHit", vec![]), Value::None);
+            assert!(
+                r.vm.log
+                    .iter()
+                    .any(|l| l == "delegate __OnHit__Delegate is not bound"),
+                "{:?}",
+                r.vm.log
+            );
+            // EmptyDelegate unbinds it.
+            r.on(a, "Core.Foo.Unbind", vec![]);
+            assert_eq!(r.on(a, "Core.Foo.IsEmpty", vec![]), Value::Bool(true));
+            match mode {
+                ParityMode::Reference => assert_eq!(r.on(a, "Core.Foo.CallHit", vec![]), obj(a)),
+                ParityMode::Off => {
+                    let err = r.call("Core.Foo.CallHit", Some(a), vec![]).unwrap_err();
+                    assert!(
+                        matches!(&err, VmError::NotYet(n) if n.missing == ow_core::notyet::Missing::NotPorted && n.what == super::UNBOUND_LINKAGE_UNKNOWN),
+                        "expected NotPorted after Unbind in Off, got {err:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
-    fn a_delegate_held_in_a_local_follows_the_cxx_under_reference_and_is_not_yet_bound_in_off_mode()
-    {
+    fn a_delegate_held_in_a_local_dispatches_in_off_and_follows_the_cxx_under_reference() {
+        use crate::error::VmError;
+
         let mut toy = delegates();
         let bytes = toy.t.build();
         for mode in [ParityMode::Off, ParityMode::Reference] {
@@ -392,18 +633,532 @@ mod tests {
                 object: Some(b),
                 function: target,
             }));
-            // Unbound (not supplied): the declaration, in both readings.
-            assert_eq!(r.on(a, "Core.Foo.CallLocal", vec![]), obj(a));
-            let called = r.call("Core.Foo.CallLocal", Some(a), vec![bound]);
+            // Unbound (not supplied): Reference calls the declaration; Off refuses NotPorted (unknown linkage).
             match mode {
-                // The C++ never reads the local: the declaration again.
-                ParityMode::Reference => assert_eq!(called.unwrap().ret, obj(a)),
-                _ => match called {
-                    Err(VmError::NotYet(n)) => assert_eq!(n.missing, Missing::NotRead),
-                    other => panic!("expected NotYet, got {other:?}"),
-                },
+                ParityMode::Reference => assert_eq!(r.on(a, "Core.Foo.CallLocal", vec![]), obj(a)),
+                ParityMode::Off => {
+                    let err = r.call("Core.Foo.CallLocal", Some(a), vec![]).unwrap_err();
+                    assert!(
+                        matches!(&err, VmError::NotYet(n) if n.missing == ow_core::notyet::Missing::NotPorted && n.what == super::UNBOUND_LINKAGE_UNKNOWN),
+                        "expected NotPorted on unbound local delegate in Off, got {err:?}"
+                    );
+                }
+            }
+            let called = r.call("Core.Foo.CallLocal", Some(a), vec![bound]).unwrap();
+            match mode {
+                // Reference keeps the C++ behavior (never reads the local -> declaration on a).
+                ParityMode::Reference => assert_eq!(called.ret, obj(a)),
+                // Off dispatches the bound local delegate identically to an instance delegate (b.Target -> b).
+                ParityMode::Off => assert_eq!(called.ret, obj(b)),
             }
         }
+    }
+
+    #[test]
+    fn off_delegate_unbound_object_calls_function_on_this_and_pending_kill_refuses_not_ported() {
+        use crate::error::VmError;
+
+        let mut toy = delegates();
+        let foo = toy.foo;
+        toy.t.prop("Bool", foo, "bPendingDelete", 0, 0);
+        let bytes = toy.t.build();
+        let mut r = crate::interp::aggregate::tests::run_on(&bytes, ParityMode::Off);
+        let (a, b) = (r.object("Core.Foo"), r.object("Core.Foo"));
+        let target = r.vm.space.names.intern("Target");
+        let p_pending = r.vm.space.prop(r.vm.space.heap.get(b).unwrap().class, "bPendingDelete").unwrap();
+        let p_del = r.vm.space.prop(r.vm.space.heap.get(a).unwrap().class, "__OnHit__Delegate").unwrap();
+
+        // 1. Instance delegate bound to pending-kill object: clearing would produce an unbound delegate whose
+        //    source-delegate linkage is unknown, so Off refuses write-free with NotPorted without mutating the slot.
+        r.on(a, "Core.Foo.Bind", vec![obj(b)]);
+        let bound_before = r
+            .vm
+            .space
+            .read(a, ow_object::ids::PropAddr::scalar(p_del))
+            .unwrap()
+            .clone();
+        r.vm.space.write(b, ow_object::ids::PropAddr::scalar(p_pending), Value::Bool(true)).unwrap();
+        let writes_before = r.vm.space.heap.committed_writes();
+        let logs_before = r.vm.log.len();
+        let err = r.call("Core.Foo.CallHit", Some(a), vec![]).unwrap_err();
+        assert!(
+            matches!(&err, VmError::NotYet(n) if n.missing == ow_core::notyet::Missing::NotPorted && n.what == super::UNBOUND_LINKAGE_UNKNOWN && !ow_core::notyet::is_partial_writes(&n.to_string())),
+            "pending-kill bound delegate must refuse write-free with NotPorted, got {err:?}"
+        );
+        assert_eq!(r.vm.space.heap.committed_writes(), writes_before);
+        assert_eq!(r.vm.log.len(), logs_before);
+        assert_eq!(
+            r.vm.space.read(a, ow_object::ids::PropAddr::scalar(p_del)).unwrap(),
+            &bound_before,
+            "pending-kill delegate property must stay untouched on write-free NotPorted refusal"
+        );
+
+        // 2. Local delegate with Object == None and non-empty FunctionName ("Target"): calls Target on `a` (ctx).
+        let self_fn = Value::Delegate(Some(DelegateValue {
+            object: None,
+            function: target,
+        }));
+        assert_eq!(r.on(a, "Core.Foo.CallLocal", vec![self_fn]), obj(a));
+    }
+
+    #[test]
+    fn off_delegate_refuses_unbound_and_pending_kill_before_evaluating_args_and_rejects_bad_property() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+        use crate::error::VmError;
+
+        let mut toy = Toy::new();
+        let (foo, object) = (toy.foo, toy.object);
+        toy.t.prop("Bool", foo, "bPendingDelete", 0, 0);
+        let property = toy.t.prop("Delegate", foo, "__OnBoom__Delegate", 0, 0);
+        const FUNC_NATIVE: u32 = 0x400;
+        let on_boom = toy
+            .function(
+                foo,
+                "OnBoom",
+                FUNC_NATIVE | FUNC_DELEGATE,
+                &[Param::new("Int", "X")],
+                Some(("Object", object)),
+                &[],
+                |_, _| {},
+            )
+            .function;
+        let inc_arg = toy
+            .function(
+                foo,
+                "IncArg",
+                FUNC_NATIVE,
+                &[],
+                Some(("Int", 0)),
+                &[],
+                |_, _| {},
+            )
+            .function;
+        toy.function(
+            foo,
+            "Target",
+            0x2 | 0x20000,
+            &[Param::new("Int", "X")],
+            Some(("Object", object)),
+            &[],
+            |_, a| {
+                returns(a, |a| {
+                    a.self_();
+                })
+            },
+        );
+        let prop_name = toy.t.p.fname("__OnBoom__Delegate", 0);
+        let local_name = toy.t.p.fname("D", 0);
+        let target_name = toy.t.p.fname("Target", 0);
+        let o_param = Param {
+            type_ref: object,
+            ..Param::new("Object", "O")
+        };
+        toy.script("BindBoom", std::slice::from_ref(&o_param), None, |ids, a| {
+            a.stmt().raw(&[0x44]).instance(property);
+            a.context(
+                |a| {
+                    a.local(ids.get("O"));
+                },
+                |a| {
+                    a.raw(&[0x4B]).raw(&target_name);
+                },
+            );
+            a.end();
+        });
+        // CallBoomArg() = __OnBoom__Delegate(IncArg())
+        toy.script("CallBoomArg", &[], Some(("Object", object)), |_, a| {
+            returns(a, |a| {
+                a.raw(&[0x42, 0])
+                    .reference(on_boom)
+                    .raw(&prop_name);
+                a.final_function(inc_arg, |_| {});
+                a.raw(&[0x16]);
+            })
+        });
+        // CallLocalArg(D) = D(IncArg())
+        toy.script(
+            "CallLocalArg",
+            &[Param::new("Delegate", "D")],
+            Some(("Object", object)),
+            |_, a| {
+                returns(a, |a| {
+                    a.raw(&[0x42, 1])
+                        .reference(on_boom)
+                        .raw(&local_name);
+                    a.final_function(inc_arg, |_| {});
+                    a.raw(&[0x16]);
+                })
+            },
+        );
+
+        // Non-delegate property (`BadInt`) and static-array delegate property (`array_dim == 2`) named in
+        // EX_DelegateFunction must fail cleanly with VmError::Script before any write or argument evaluation.
+        toy.t.prop("Int", foo, "BadInt", 0, 0);
+        let bad_int_name = toy.t.p.fname("BadInt", 0);
+        toy.script("CallBadInt", &[], Some(("Object", object)), |_, a| {
+            returns(a, |a| {
+                a.raw(&[0x42, 0])
+                    .reference(on_boom)
+                    .raw(&bad_int_name);
+                a.final_function(inc_arg, |_| {});
+                a.raw(&[0x16]);
+            })
+        });
+
+        let bytes = toy.t.build();
+        let mut r = crate::interp::aggregate::tests::run_on(&bytes, ParityMode::Off);
+        let arg_calls = Rc::new(Cell::new(0u32));
+        let arg_calls_cb = Rc::clone(&arg_calls);
+        let inc_arg_id = r.vm.find_function("Core.Foo.IncArg").unwrap();
+        r.vm.register_native_for(
+            inc_arg_id,
+            Rc::new(move |_| {
+                let n = arg_calls_cb.get() + 1;
+                arg_calls_cb.set(n);
+                Ok(Value::Int(n as i32))
+            }),
+        )
+        .unwrap();
+        let (a, b) = (r.object("Core.Foo"), r.object("Core.Foo"));
+        let foo_cls = r.vm.space.heap.get(a).unwrap().class;
+        let p_pending = r.vm.space.prop(foo_cls, "bPendingDelete").unwrap();
+        let target = r.vm.space.names.intern("Target");
+
+        // 1. Unbound instance delegate: refuses NotPorted BEFORE evaluating IncArg() (0 arg calls, 0 writes, 0 logs).
+        let writes_before = r.vm.space.heap.committed_writes();
+        let logs_before = r.vm.log.len();
+        let err = r.call("Core.Foo.CallBoomArg", Some(a), vec![]).unwrap_err();
+        assert!(
+            matches!(&err, VmError::NotYet(n) if n.missing == ow_core::notyet::Missing::NotPorted && n.what == super::UNBOUND_LINKAGE_UNKNOWN),
+            "unbound instance delegate must refuse NotPorted, got {err:?}"
+        );
+        assert_eq!(arg_calls.get(), 0, "unbound delegate refusal must not evaluate arguments");
+        assert_eq!(r.vm.space.heap.committed_writes(), writes_before);
+        assert_eq!(r.vm.log.len(), logs_before);
+
+        // 2. Unbound local delegate: refuses NotPorted BEFORE evaluating IncArg().
+        let err = r.call("Core.Foo.CallLocalArg", Some(a), vec![]).unwrap_err();
+        assert!(
+            matches!(&err, VmError::NotYet(n) if n.missing == ow_core::notyet::Missing::NotPorted && n.what == super::UNBOUND_LINKAGE_UNKNOWN),
+            "unbound local delegate must refuse NotPorted, got {err:?}"
+        );
+        assert_eq!(arg_calls.get(), 0, "unbound local delegate refusal must not evaluate arguments");
+
+        // 3. Pending-kill bound instance and local delegates: refuse NotPorted BEFORE evaluating IncArg() or mutating slots.
+        r.on(a, "Core.Foo.BindBoom", vec![obj(b)]);
+        r.vm.space
+            .write(b, ow_object::ids::PropAddr::scalar(p_pending), Value::Bool(true))
+            .unwrap();
+        let writes_before = r.vm.space.heap.committed_writes();
+        let logs_before = r.vm.log.len();
+        let err = r.call("Core.Foo.CallBoomArg", Some(a), vec![]).unwrap_err();
+        assert!(
+            matches!(&err, VmError::NotYet(n) if n.missing == ow_core::notyet::Missing::NotPorted && n.what == super::UNBOUND_LINKAGE_UNKNOWN && !ow_core::notyet::is_partial_writes(&n.to_string())),
+            "pending-kill instance delegate must refuse write-free with NotPorted, got {err:?}"
+        );
+        assert_eq!(arg_calls.get(), 0, "pending-kill refusal must not evaluate arguments");
+        assert_eq!(r.vm.space.heap.committed_writes(), writes_before);
+        assert_eq!(r.vm.log.len(), logs_before);
+
+        let dead_local = Value::Delegate(Some(DelegateValue {
+            object: Some(b),
+            function: target,
+        }));
+        let err = r.call("Core.Foo.CallLocalArg", Some(a), vec![dead_local]).unwrap_err();
+        assert!(
+            matches!(&err, VmError::NotYet(n) if n.missing == ow_core::notyet::Missing::NotPorted && n.what == super::UNBOUND_LINKAGE_UNKNOWN),
+            "pending-kill local delegate must refuse NotPorted, got {err:?}"
+        );
+        assert_eq!(arg_calls.get(), 0, "pending-kill local refusal must not evaluate arguments");
+
+        // 3b. Heap-destroyed bound target (without reflected bPendingDelete/bDeleteMe flags): treated as
+        //     pending-kill and refuses NotPorted BEFORE evaluating IncArg() or mutating slots.
+        let destroyed_b = r.object("Core.Foo");
+        r.on(a, "Core.Foo.BindBoom", vec![obj(destroyed_b)]);
+        r.vm.space.heap.destroy(destroyed_b).unwrap();
+        let writes_before = r.vm.space.heap.committed_writes();
+        let logs_before = r.vm.log.len();
+        let err = r.call("Core.Foo.CallBoomArg", Some(a), vec![]).unwrap_err();
+        assert!(
+            matches!(&err, VmError::NotYet(n) if n.missing == ow_core::notyet::Missing::NotPorted && n.what == super::UNBOUND_LINKAGE_UNKNOWN && !ow_core::notyet::is_partial_writes(&n.to_string())),
+            "heap-destroyed instance delegate target must refuse write-free with NotPorted, got {err:?}"
+        );
+        assert_eq!(arg_calls.get(), 0, "heap-destroyed refusal must not evaluate arguments");
+        assert_eq!(r.vm.space.heap.committed_writes(), writes_before);
+        assert_eq!(r.vm.log.len(), logs_before);
+
+        let destroyed_local = Value::Delegate(Some(DelegateValue {
+            object: Some(destroyed_b),
+            function: target,
+        }));
+        let err = r.call("Core.Foo.CallLocalArg", Some(a), vec![destroyed_local]).unwrap_err();
+        assert!(
+            matches!(&err, VmError::NotYet(n) if n.missing == ow_core::notyet::Missing::NotPorted && n.what == super::UNBOUND_LINKAGE_UNKNOWN),
+            "heap-destroyed local delegate target must refuse NotPorted, got {err:?}"
+        );
+        assert_eq!(arg_calls.get(), 0, "heap-destroyed local refusal must not evaluate arguments");
+
+        // 3c. Unloaded instance-delegate receiver in Off: refuses LayerAbsent("ow-defs") with 0 loads, 0 writes, 0 arg calls.
+        let unloaded = r
+            .vm
+            .space
+            .alloc_stand_in(
+                foo_cls,
+                "UnloadedHost",
+                ow_object::heap::Origin::Default { class: foo_cls },
+            )
+            .unwrap();
+        let loads_before = r.vm.defs.load_transitions();
+        let writes_before = r.vm.space.heap.committed_writes();
+        let logs_before = r.vm.log.len();
+        let err = r.call("Core.Foo.CallBoomArg", Some(unloaded), vec![]).unwrap_err();
+        assert!(
+            matches!(&err, VmError::NotYet(n) if n.missing == ow_core::notyet::Missing::LayerAbsent("ow-defs") && !ow_core::notyet::is_partial_writes(&n.to_string())),
+            "unloaded instance delegate receiver must refuse LayerAbsent(\"ow-defs\"), got {err:?}"
+        );
+        assert_eq!(r.vm.defs.load_transitions(), loads_before, "unloaded receiver must trigger 0 loads");
+        assert_eq!(r.vm.space.heap.committed_writes(), writes_before);
+        assert_eq!(r.vm.log.len(), logs_before);
+        assert_eq!(arg_calls.get(), 0, "unloaded receiver refusal must not evaluate arguments");
+
+        // 4. Live bound delegate evaluates IncArg() once and dispatches Target on live_b.
+        let live_b = r.object("Core.Foo");
+        r.on(a, "Core.Foo.BindBoom", vec![obj(live_b)]);
+        assert_eq!(r.on(a, "Core.Foo.CallBoomArg", vec![]), obj(live_b));
+        assert_eq!(arg_calls.get(), 1, "live bound delegate must evaluate its argument once");
+
+        // 5. Non-delegate property fails with VmError::Script before evaluating IncArg() or writing/logging.
+        let writes_before = r.vm.space.heap.committed_writes();
+        let logs_before = r.vm.log.len();
+        let err = r.call("Core.Foo.CallBadInt", Some(a), vec![]).unwrap_err();
+        assert!(
+            matches!(err, VmError::Script { .. }),
+            "non-delegate property must fail with VmError::Script, got {err:?}"
+        );
+        assert_eq!(arg_calls.get(), 1);
+        assert_eq!(r.vm.space.heap.committed_writes(), writes_before);
+        assert_eq!(r.vm.log.len(), logs_before);
+
+        // 6. Static-array delegate property (array_dim == 2) fails with VmError::Script before evaluating IncArg().
+        let arr_prop = ow_object::layout::PropertyDecl::new(
+            r.vm.space.names.intern("BadInt"),
+            ow_object::layout::PropKind::Delegate,
+        )
+        .with_array_dim(2);
+        let arr_cls = r
+            .vm
+            .space
+            .classes
+            .define("Core.FooArrDel", Some(foo_cls), vec![arr_prop])
+            .unwrap();
+        let c = r
+            .vm
+            .space
+            .alloc(arr_cls, "ArrHost", None, ow_object::heap::Origin::Runtime)
+            .unwrap();
+        let writes_before = r.vm.space.heap.committed_writes();
+        let logs_before = r.vm.log.len();
+        let err = r.call("Core.Foo.CallBadInt", Some(c), vec![]).unwrap_err();
+        assert!(
+            matches!(err, VmError::Script { .. }),
+            "non-scalar delegate property must fail with VmError::Script, got {err:?}"
+        );
+        assert_eq!(arg_calls.get(), 1);
+        assert_eq!(r.vm.space.heap.committed_writes(), writes_before);
+        assert_eq!(r.vm.log.len(), logs_before);
+    }
+
+    #[test]
+    fn off_delegate_refuses_direct_and_inherited_skipped_props_and_tracks_cold_code_loads() {
+        use std::rc::Rc;
+        use ow_core::ObjectPath;
+        use crate::error::VmError;
+
+        let mut toy = Toy::new();
+        let (object, foo) = (toy.object, toy.foo);
+        toy.t.prop("Bool", foo, "bPendingDelete", 0, 0);
+        let property = toy.t.prop("Delegate", foo, "__OnBoom__Delegate", 0, 0);
+        let on_boom = toy
+            .function(
+                foo,
+                "OnBoom",
+                0x2 | 0x400 | 0x20000,
+                &[],
+                Some(("Object", object)),
+                &[],
+                |_, _| {},
+            )
+            .function;
+        toy.function(
+            foo,
+            "Target",
+            0x2 | 0x20000,
+            &[],
+            Some(("Object", object)),
+            &[],
+            |_, a| {
+                returns(a, |a| {
+                    a.self_();
+                })
+            },
+        );
+        // Cold subclass whose script `Target` calls `OnBoom` (which returns NotYet in step 2).
+        let cold_sub = toy.t.class("ColdSub", foo);
+        toy.function(
+            cold_sub,
+            "Target",
+            0x2 | 0x20000,
+            &[],
+            Some(("Object", object)),
+            &[],
+            |_, a| {
+                returns(a, |a| {
+                    a.final_function(on_boom, |_| {});
+                })
+            },
+        );
+        let prop_name = toy.t.p.fname("__OnBoom__Delegate", 0);
+        let target_name = toy.t.p.fname("Target", 0);
+        let o_param = Param {
+            type_ref: object,
+            ..Param::new("Object", "O")
+        };
+        toy.script("BindBoom", std::slice::from_ref(&o_param), None, |ids, a| {
+            a.stmt().raw(&[0x44]).instance(property);
+            a.context(
+                |a| {
+                    a.local(ids.get("O"));
+                },
+                |a| {
+                    a.raw(&[0x4B]).raw(&target_name);
+                },
+            );
+            a.end();
+        });
+        toy.script("CallBoom", &[], Some(("Object", object)), |_, a| {
+            returns(a, |a| {
+                a.raw(&[0x42, 0])
+                    .reference(on_boom)
+                    .raw(&prop_name)
+                    .raw(&[0x16]);
+            })
+        });
+
+        // Direct and inherited exports with skipped `__OnBoom__Delegate` and `bPendingDelete` tags.
+        let mut skipped_body = 0i32.to_le_bytes().to_vec();
+        skipped_body.extend(toy.t.p.int_tag("__OnBoom__Delegate", 1));
+        skipped_body.extend(toy.t.p.int_tag("bPendingDelete", 1));
+        skipped_body.extend_from_slice(&toy.t.none);
+        let direct_idx = toy.t.p.add_export_with(Export::new(foo, "SkippedFoo", skipped_body));
+
+        let mut child_body = 0i32.to_le_bytes().to_vec();
+        child_body.extend_from_slice(&toy.t.none);
+        let mut child_exp = Export::new(foo, "ChildSkippedFoo", child_body);
+        child_exp.archetype = direct_idx;
+        toy.t.p.add_export_with(child_exp);
+
+        let bytes = toy.t.build();
+
+        // 1. Off mode: direct & inherited skipped delegate property and bPendingDelete refuse with NotRead write-free.
+        let mut r = crate::interp::aggregate::tests::run_on(&bytes, ParityMode::Off);
+        let on_boom_id = r.vm.find_function("Core.Foo.OnBoom").unwrap();
+        r.vm.register_native_for(
+            on_boom_id,
+            Rc::new(|_| Err(ow_core::NotYet::layer_absent("cold delegate body", "test", "test").into())),
+        )
+        .unwrap();
+        let direct = r
+            .vm
+            .defs
+            .find(&mut r.vm.space, &ObjectPath::parse("Core.SkippedFoo").unwrap())
+            .unwrap()
+            .unwrap();
+        let child = r
+            .vm
+            .defs
+            .find(&mut r.vm.space, &ObjectPath::parse("Core.ChildSkippedFoo").unwrap())
+            .unwrap()
+            .unwrap();
+        let clean = r.object("Core.Foo");
+
+        for host in [direct, child] {
+            let writes_before = r.vm.space.heap.committed_writes();
+            let err = r.call("Core.Foo.CallBoom", Some(host), vec![]).unwrap_err();
+            assert!(
+                matches!(&err, VmError::NotYet(n) if n.missing == ow_core::notyet::Missing::NotRead),
+                "expected NotRead on skipped delegate prop, got {err:?}"
+            );
+            assert_eq!(r.vm.space.heap.committed_writes(), writes_before);
+        }
+        for target in [direct, child] {
+            r.on(clean, "Core.Foo.BindBoom", vec![obj(target)]);
+            let writes_before = r.vm.space.heap.committed_writes();
+            let err = r.call("Core.Foo.CallBoom", Some(clean), vec![]).unwrap_err();
+            assert!(
+                matches!(&err, VmError::NotYet(n) if n.missing == ow_core::notyet::Missing::NotRead),
+                "expected NotRead on skipped bPendingDelete, got {err:?}"
+            );
+            assert_eq!(r.vm.space.heap.committed_writes(), writes_before);
+        }
+
+        // 2. Off mode: cold `find_method` loading class code before unbound native `NotYet` marks `after_partial_writes`.
+        let cold_cls = {
+            let (code, store) = r.vm.defs.code_mut();
+            let key = code.find_class(store, "Core.ColdSub").unwrap();
+            code.define_layout(store, &mut r.vm.space.names, &mut r.vm.space.classes, key)
+                .unwrap()
+        };
+        assert!(!r.vm.class_code_loaded(cold_cls), "ColdSub must start cold");
+        let cold_obj = r
+            .vm
+            .space
+            .alloc(cold_cls, "ColdInstance", None, ow_object::heap::Origin::Runtime)
+            .unwrap();
+        r.on(clean, "Core.Foo.BindBoom", vec![obj(cold_obj)]);
+        let loads_before = r.vm.class_code_loads();
+        let err = r.call("Core.Foo.CallBoom", Some(clean), vec![]).unwrap_err();
+        assert!(
+            r.vm.class_code_loads() > loads_before,
+            "cold delegate target must have loaded ColdSub class code"
+        );
+        match err {
+            VmError::NotYet(n) => {
+                assert!(
+                    ow_core::notyet::is_partial_writes(&n.to_string()),
+                    "NotYet after cold class code load must carry after_partial_writes: {n}"
+                );
+            }
+            other => panic!("expected VmError::NotYet, got {other:?}"),
+        }
+
+        // 3. Reference mode stays untouched on the same skipped-property objects.
+        let mut r_ref = crate::interp::aggregate::tests::run_on(&bytes, ParityMode::Reference);
+        let on_boom_ref = r_ref.vm.find_function("Core.Foo.OnBoom").unwrap();
+        r_ref
+            .vm
+            .register_native_for(on_boom_ref, Rc::new(|_| Ok(Value::Object(None))))
+            .unwrap();
+        let direct_ref = r_ref
+            .vm
+            .defs
+            .find(&mut r_ref.vm.space, &ObjectPath::parse("Core.SkippedFoo").unwrap())
+            .unwrap()
+            .unwrap();
+        let child_ref = r_ref
+            .vm
+            .defs
+            .find(&mut r_ref.vm.space, &ObjectPath::parse("Core.ChildSkippedFoo").unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            r_ref.on(direct_ref, "Core.Foo.CallBoom", vec![]),
+            Value::Object(None)
+        );
+        assert_eq!(
+            r_ref.on(child_ref, "Core.Foo.CallBoom", vec![]),
+            Value::Object(None)
+        );
     }
 
     // ---- interfaces

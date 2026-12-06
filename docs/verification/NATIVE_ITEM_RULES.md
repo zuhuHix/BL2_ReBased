@@ -179,9 +179,7 @@ can run more than once in a session, were not resolved. After the build:
 - Which class mod comes out of a per-class pool is the ordinary balance roll (`NATIVE_LOOT.md`), except the choice among the class mod
   definitions a class mod balance lists (see "Open").
 
-**On this install** [data]: `Startup.upk` holds the four base-class identifiers (Assassin, Mercenary, Siren, Soldier). No installed package
-holds another identifier object: the Mechromancer and Psycho DLC folders (`Tulip`, `Lilac`) hold customization packages, and the scan found no
-identifier in them. So C is 4 here unless something adds identifiers at run time.
+**On this install** [data]: `Startup.upk` holds the four base-class identifiers (Assassin, Mercenary, Siren, Soldier). The earlier scan missed the `*_SF.upk` DLC compatibility startup packages *(updated 2026-12-04 in [NATIVE_ITEM_POOL_ROLL_GAPS.md](NATIVE_ITEM_POOL_ROLL_GAPS.md) section 3.1)*: `DLC/Tulip/Compat/Content/Tulip_Startup_SF.upk` (also `Anemone_Startup_SF.upk`) exports `GD_TulipPackageDef.PlayerClassId.Mechromancer`, and `DLC/Lilac/Compat/Content/Lilac_Startup_SF.upk` (also `GD_Lilac_Psycho_Streaming_SF.upk`, `Anemone_Startup_SF.upk`) exports `GD_LilacPackageDef.PlayerClassId.Psycho`. Thus C is 4 when scanning `Startup.upk` alone and 6 when both DLC startup packages are loaded.
 
 ## Corrections to records on main
 
@@ -244,8 +242,13 @@ identifier in them. So C is 4 here unless something adds identifiers at run time
 - The `EPRM_Complete` merge for items (section 1); whether name parts count in item rarity (section 2); how a level in no band (11) is shown,
   since the `GlobalsDefinition` rarity lookups were not read.
 - What triggers the build's caller, whether the build can run more than once, and what fills `PlayerClassIdentifiers` and `LobeliaClassMods`
-  (section 3).
-- The same pass also builds keyed customization pools from each identifier's `CharacterCustomizations` with the class drop weight; not described.
+  (section 3). *(Read since, 2026-12-04, UNVERIFIED in game:
+  [NATIVE_ITEM_POOL_ROLL_GAPS.md](NATIVE_ITEM_POOL_ROLL_GAPS.md) sections 2 and 3 record the `WillowGlobals`
+  initialization/teardown lifecycle, the loaded-object scan populating `PlayerClassIdentifiers` including Mechromancer
+  and Psycho in `Tulip_Startup_SF.upk` / `Lilac_Startup_SF.upk` / `Anemone_Startup_SF.upk`, the keyed customization
+  pool population pass, and `DLCLegacyPlayerClassIdentifierDefinition` populating `AsterClassMods` and
+  `LobeliaClassMods`.)*
+- The same pass also builds keyed customization pools from each identifier's `CharacterCustomizations` with the class drop weight; not described. *(Read since, 2026-12-04, UNVERIFIED in game: [NATIVE_ITEM_POOL_ROLL_GAPS.md](NATIVE_ITEM_POOL_ROLL_GAPS.md) section 2.)*
 - Card rounding of item stats: not read.
 - Counts and bands are of `Startup.upk`; DLC item definitions (for example bands above 500) were not surveyed.
 - Everything above is UNVERIFIED in the running game.
