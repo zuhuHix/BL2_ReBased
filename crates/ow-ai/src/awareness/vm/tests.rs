@@ -151,6 +151,7 @@ pub(crate) fn env_with(mode: ParityMode, extra: &[(&str, Vec<u8>)]) -> Env {
     // `MyWillowPawn` for a WillowMind (lane IMPL-GEARBOXMIND-QUERYINTERFACE).
     let gearbox_mind = class(&mut vm, "GearboxFramework.GearboxMind", object, &[]);
     let mind_class = class(&mut vm, "WillowGame.WillowMind", gearbox_mind, &[
+        ("WorldInfo", o.clone()),
         ("Pawn", o.clone()),
         ("MyWillowPawn", o.clone()),
         ("AIComponent", o.clone()),
@@ -241,6 +242,7 @@ pub(crate) fn env_with(mode: ParityMode, extra: &[(&str, Vec<u8>)]) -> Env {
     }
     let ai = make(&mut vm, pawn, "ToyBeast_0");
     let player = make(&mut vm, pawn, "ToyPlayer_0");
+    let world_info = make(&mut vm, object, "ToyWorldInfo_0");
     let controller = make(&mut vm, object, "ToyController_0");
     let mind = make(&mut vm, mind_class, "ToyMind_0");
     let component = make(&mut vm, component_class, "ToyComponent_0");
@@ -261,6 +263,7 @@ pub(crate) fn env_with(mode: ParityMode, extra: &[(&str, Vec<u8>)]) -> Env {
         (player, "Controller", Value::Object(Some(controller))),
         (player, "Allegiance", Value::Object(Some(players))),
         (player, "Location", vec3(vector, [3000.0, 0.0, 0.0])),
+        (mind, "WorldInfo", Value::Object(Some(world_info))),
         (mind, "Pawn", Value::Object(Some(ai))),
         (mind, "AIComponent", Value::Object(Some(component))),
         (mind, "SightViewCone", Value::Float(0.0)),
@@ -440,4 +443,628 @@ fn get_threat_level_without_state_keeps_the_friendly_rule() {
         let friend = e.vm.call(f, Some(e.component), vec![Value::Object(Some(e.player))]).unwrap().ret;
         assert_eq!(friend, Value::Byte(0), "{mode:?}: ETL_SeenInThreatRadius in the toy order");
     }
+}
+
+/// `WillowMind.NotifyAttackedBy` (NATIVE_AI_AWARENESS.md, "WillowMind.NotifyAttackedBy", UNVERIFIED): requires a
+/// possessed pawn (`mind.Pawn != None`) and a `WillowGame.WillowAIComponent`. In `ParityMode::Off`, `Pawn == None`,
+/// `AIComponent == None`, or a non-Willow `AIComponent` is a no-op (matching `WillowAIPawn.TakeDamage` after
+/// `PawnDied -> UnPossess`), while an undeclared `Pawn` property still returns `VmError::Script`.
+/// `ParityMode::Reference` is unchanged.
+#[test]
+fn notify_attacked_by_is_no_op_without_pawn_or_willow_component_in_off_only() {
+    for mode in [ParityMode::Off, ParityMode::Reference] {
+        let mut e = env(mode);
+        let mind_class = e.vm.space.heap.get(e.mind).unwrap().class;
+        let mut d = FunctionDecl::native(ObjectPath::parse(NOTIFY_ATTACKED_BY).unwrap(), NOTIFY_ATTACKED_BY)
+            .with_owner(mind_class);
+        d.params = vec![
+            decl(&mut e.vm, "Attacker", PropKind::Object { class: mind_class }).with_flags(PropertyDecl::PARAM),
+            decl(&mut e.vm, "bDamaged", PropKind::Bool).with_flags(PropertyDecl::PARAM),
+        ];
+        let f = e.vm.declare_function(d).unwrap();
+        Pack.register(&mut e.vm).unwrap();
+        let h: Rc<RefCell<dyn Host>> = Rc::new(RefCell::new(host(&e, 0.0)));
+        install(&mut e.vm, h, e.globals).unwrap();
+        e.vm.clock.advance(3.0);
+
+        let args = vec![Value::Object(Some(e.player)), Value::Bool(true)];
+        // 1. mind.Pawn == None (as after PawnDied -> UnPossess).
+        set(&mut e.vm, e.mind, "Pawn", Value::Object(None)).unwrap();
+        match mode {
+            ParityMode::Off => {
+                e.vm.call(f, Some(e.mind), args.clone()).unwrap();
+                assert!(state(&e.vm, e.mind).is_none(), "Off: no-op leaves state absent");
+                assert_eq!(get(&mut e.vm, e.component, "LastAttacker").unwrap(), Some(Value::Object(None)));
+                assert_eq!(get(&mut e.vm, e.component, "LastHurtTime").unwrap(), Some(Value::Float(0.0)));
+            }
+            ParityMode::Reference => {
+                let err = e.vm.call(f, Some(e.mind), args.clone()).unwrap_err();
+                assert!(matches!(err, VmError::Script { .. }), "Reference unchanged: {err:?}");
+            }
+        }
+
+        // 2. mind.AIComponent == None.
+        set(&mut e.vm, e.mind, "Pawn", Value::Object(Some(e.ai))).unwrap();
+        set(&mut e.vm, e.mind, "AIComponent", Value::Object(None)).unwrap();
+        match mode {
+            ParityMode::Off => {
+                e.vm.call(f, Some(e.mind), args.clone()).unwrap();
+                assert!(state(&e.vm, e.mind).is_none());
+            }
+            ParityMode::Reference => {
+                let err = e.vm.call(f, Some(e.mind), args.clone()).unwrap_err();
+                assert!(matches!(err, VmError::Script { .. }), "Reference unchanged: {err:?}");
+            }
+        }
+
+        // 3. mind.AIComponent is not a WillowAIComponent (Off no-op).
+        if mode == ParityMode::Off {
+            let plain = make(&mut e.vm, e.object, "PlainComp_0");
+            set(&mut e.vm, e.mind, "AIComponent", Value::Object(Some(plain))).unwrap();
+            e.vm.call(f, Some(e.mind), args.clone()).unwrap();
+            assert!(state(&e.vm, e.mind).is_none());
+
+            // 4. Schema mismatch (undeclared Pawn or non-object Pawn) still errors, never silently no-ops.
+            let broken = make(&mut e.vm, e.object, "BrokenMind_0");
+            let err = e.vm.call(f, Some(broken), args.clone()).unwrap_err();
+            assert!(matches!(err, VmError::Script { .. }), "undeclared Pawn still errors: {err:?}");
+            let bad_pawn_decl = decl(&mut e.vm, "Pawn", PropKind::Int);
+            let bad_pawn_cls = e
+                .vm
+                .space
+                .classes
+                .define("Test.BadPawnMind", Some(e.object), vec![bad_pawn_decl])
+                .unwrap();
+            let bad_mind = make(&mut e.vm, bad_pawn_cls, "BadMind_0");
+            let err = e.vm.call(f, Some(bad_mind), args.clone()).unwrap_err();
+            assert!(matches!(err, VmError::Script { .. }), "non-object Pawn must error, not no-op: {err:?}");
+
+            // 5. Unloaded/slotless stand-in mind refuses with NotRead without loading.
+            let stand_in = e
+                .vm
+                .space
+                .alloc_stand_in(mind_class, "LazyMind_0", Origin::Default { class: mind_class })
+                .unwrap();
+            let loads_before = e.vm.defs.load_transitions();
+            let err = e.vm.call(f, Some(stand_in), args.clone()).unwrap_err();
+            assert!(
+                matches!(err, VmError::NotYet(ref n) if n.missing == ow_core::Missing::NotRead),
+                "unloaded mind: {err:?}"
+            );
+            assert_eq!(e.vm.defs.load_transitions(), loads_before);
+
+            // 6. Unloaded/slotless Pawn stand-in refuses with NotRead without loading (PR #909 r1 MED 2).
+            let pawn_class = e.vm.space.heap.get(e.ai).unwrap().class;
+            let lazy_pawn = e
+                .vm
+                .space
+                .alloc_stand_in(pawn_class, "LazyPawn_0", Origin::Default { class: pawn_class })
+                .unwrap();
+            set(&mut e.vm, e.mind, "Pawn", Value::Object(Some(lazy_pawn))).unwrap();
+            set(&mut e.vm, e.mind, "AIComponent", Value::Object(Some(e.component))).unwrap();
+            let err = e.vm.call(f, Some(e.mind), args.clone()).unwrap_err();
+            assert!(
+                matches!(err, VmError::NotYet(ref n) if n.missing == ow_core::Missing::NotRead),
+                "unloaded pawn: {err:?}"
+            );
+            assert_eq!(e.vm.defs.load_transitions(), loads_before);
+
+            // 7. Unloaded/slotless AIComponent stand-in refuses with NotRead without loading (PR #909 r1 MED 2).
+            let comp_class = e.vm.space.heap.get(e.component).unwrap().class;
+            let lazy_comp = e
+                .vm
+                .space
+                .alloc_stand_in(comp_class, "LazyComp_0", Origin::Default { class: comp_class })
+                .unwrap();
+            set(&mut e.vm, e.mind, "Pawn", Value::Object(Some(e.ai))).unwrap();
+            set(&mut e.vm, e.mind, "AIComponent", Value::Object(Some(lazy_comp))).unwrap();
+            let err = e.vm.call(f, Some(e.mind), args.clone()).unwrap_err();
+            assert!(
+                matches!(err, VmError::NotYet(ref n) if n.missing == ow_core::Missing::NotRead),
+                "unloaded component: {err:?}"
+            );
+            assert_eq!(e.vm.defs.load_transitions(), loads_before);
+
+            // 8. Explicit WorldInfo == None in Off is a write-free no-op before `take` (PR #909 r1 MED 3).
+            let no_world_mind = make(&mut e.vm, mind_class, "NoWorldMind_0");
+            set(&mut e.vm, no_world_mind, "WorldInfo", Value::Object(None)).unwrap();
+            set(&mut e.vm, no_world_mind, "Pawn", Value::Object(Some(e.ai))).unwrap();
+            set(&mut e.vm, no_world_mind, "AIComponent", Value::Object(Some(e.component))).unwrap();
+            let writes_before = e.vm.space.heap.committed_writes();
+            e.vm.call(f, Some(no_world_mind), args.clone()).unwrap();
+            assert!(state(&e.vm, no_world_mind).is_none(), "no-world Off call skips take");
+            assert_eq!(e.vm.space.heap.committed_writes(), writes_before, "no-world Off call writes nothing");
+
+            // 9. Mind with NO WorldInfo property and neither world service refuses write-free with LayerAbsent
+            // (PR #909 r2 MED 3: requires positive evidence of a world).
+            let worldless_cls = class(
+                &mut e.vm,
+                "Test.WorldlessWillowMind",
+                e.object,
+                &[
+                    ("Pawn", PropKind::Object { class: e.object }),
+                    ("AIComponent", PropKind::Object { class: e.object }),
+                ],
+            );
+            let worldless_mind = make(&mut e.vm, worldless_cls, "WorldlessMind_0");
+            set(&mut e.vm, worldless_mind, "Pawn", Value::Object(Some(e.ai))).unwrap();
+            set(&mut e.vm, worldless_mind, "AIComponent", Value::Object(Some(e.component))).unwrap();
+            let writes_before = e.vm.space.heap.committed_writes();
+            let err = e.vm.call(f, Some(worldless_mind), args).unwrap_err();
+            assert!(
+                matches!(err, VmError::NotYet(ref n) if matches!(n.missing, Missing::LayerAbsent(_))),
+                "worldless Off mind must refuse write-free with LayerAbsent: {err:?}"
+            );
+            assert!(state(&e.vm, worldless_mind).is_none(), "worldless Off refusal creates no state");
+            assert_eq!(e.vm.space.heap.committed_writes(), writes_before, "worldless Off refusal writes nothing");
+        }
+    }
+}
+
+/// PR #909 r1 MED 1 + r2 MED 1/2:
+/// - In `ParityMode::Off`, a refused `NotifyAttackedBy` (e.g. `LayerAbsent` exposure) runs on a working copy and
+///   leaves cached awareness (including cached `settings` when `TargetSearchRadius` changed before the refused call)
+///   and reflected `Last*` fields untouched so retries still refuse cleanly.
+/// - In `ParityMode::Reference`, pre-#909 behavior is preserved unchanged (the adapter publishes the component and
+///   writes `Last*` fields before returning the exposure error).
+#[test]
+fn notify_attacked_by_discards_incomplete_record_when_exposure_refuses() {
+    struct RefusingExposureHost {
+        registry: Rc<RefCell<Vec<ObjRef>>>,
+    }
+    impl Host for RefusingExposureHost {
+        fn exposure(&mut self, _vm: &mut Vm, _viewer: ObjRef, _target: ObjRef) -> Result<f32, VmError> {
+            Err(ow_core::NotYet::layer_absent("visibility", "test host", RECORD_AWARENESS).into())
+        }
+        fn targetables(&mut self, _vm: &mut Vm) -> Result<Vec<ObjRef>, VmError> {
+            Ok(self.registry.borrow().clone())
+        }
+        fn can_be_targeted(&mut self, _vm: &mut Vm, _actor: ObjRef) -> Result<bool, VmError> {
+            Ok(true)
+        }
+    }
+
+    for mode in [ParityMode::Off, ParityMode::Reference] {
+        for pre_ticked in [false, true] {
+            let mut e = env(mode);
+            let mind_class = e.vm.space.heap.get(e.mind).unwrap().class;
+            let mut d = FunctionDecl::native(ObjectPath::parse(NOTIFY_ATTACKED_BY).unwrap(), NOTIFY_ATTACKED_BY)
+                .with_owner(mind_class);
+            d.params = vec![
+                decl(&mut e.vm, "Attacker", PropKind::Object { class: mind_class }).with_flags(PropertyDecl::PARAM),
+                decl(&mut e.vm, "bDamaged", PropKind::Bool).with_flags(PropertyDecl::PARAM),
+            ];
+            let f = e.vm.declare_function(d).unwrap();
+            Pack.register(&mut e.vm).unwrap();
+            let registry = Rc::new(RefCell::new(if pre_ticked {
+                vec![e.ai]
+            } else {
+                vec![e.ai, e.player]
+            }));
+            let h: Rc<RefCell<dyn Host>> = Rc::new(RefCell::new(RefusingExposureHost {
+                registry: registry.clone(),
+            }));
+            install(&mut e.vm, h.clone(), e.globals).unwrap();
+            if pre_ticked {
+                e.vm.clock.advance(1.0);
+                let mut borrow_h = h.borrow_mut();
+                tick_mind(&mut e.vm, &mut *borrow_h, e.mind, e.globals).unwrap();
+                assert!(state(&e.vm, e.mind).is_some(), "pre_ticked populates held state");
+                registry.borrow_mut().push(e.player);
+            }
+            let cached_before = state(&e.vm, e.mind);
+            if mode == ParityMode::Off && pre_ticked {
+                // Mutate TargetSearchRadius before the refused Off call; cached settings must stay untouched (r2 MED 1).
+                set(&mut e.vm, e.aidef, "TargetSearchRadius", Value::Float(9876.0)).unwrap();
+            }
+            e.vm.clock.advance(2.0);
+
+            let args = vec![Value::Object(Some(e.player)), Value::Bool(true)];
+            match mode {
+                ParityMode::Off => {
+                    let writes_before = e.vm.space.heap.committed_writes();
+                    for attempt in 1..=2 {
+                        let err = e.vm.call(f, Some(e.mind), args.clone()).unwrap_err();
+                        assert!(
+                            matches!(err, VmError::NotYet(ref n) if matches!(n.missing, Missing::LayerAbsent(_))),
+                            "Off pre_ticked={pre_ticked} attempt {attempt}: {err:?}"
+                        );
+                        assert_eq!(
+                            state(&e.vm, e.mind),
+                            cached_before,
+                            "Off pre_ticked={pre_ticked} attempt {attempt}: cached state (incl. settings) must not change"
+                        );
+                        assert_eq!(e.vm.space.heap.committed_writes(), writes_before);
+                        assert_eq!(get(&mut e.vm, e.mind, "bProvoked").unwrap(), Some(Value::Bool(false)));
+                        assert_eq!(get(&mut e.vm, e.component, "LastAttacker").unwrap(), Some(Value::Object(None)));
+                    }
+                }
+                ParityMode::Reference => {
+                    // Pre-#909 Reference parity: exposure refusal still publishes the pushed record and runs `put`.
+                    let err = e.vm.call(f, Some(e.mind), args).unwrap_err();
+                    assert!(
+                        matches!(err, VmError::NotYet(ref n) if matches!(n.missing, Missing::LayerAbsent(_))),
+                        "Reference pre_ticked={pre_ticked}: {err:?}"
+                    );
+                    assert!(
+                        state(&e.vm, e.mind).and_then(|s| s.record(e.player).cloned()).is_some(),
+                        "Reference pre_ticked={pre_ticked}: preserves pre-#909 state publication on exposure error"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// PR #909 r1 MED 5: `ow_combat::hit::adopt` in `ParityMode::Off` binds `AIComponent.MyWillowMind`, so
+/// `WillowAIComponent.GetThreatLevel` resolves cleanly before the first awareness tick or attack notification.
+#[test]
+fn adopt_off_binds_my_willow_mind_for_get_threat_level_before_first_tick() {
+    use ow_package::testkit::script::{Asm, FunctionSpec, Param};
+
+    const SCRIPT: u32 = 0x1 | 0x2 | 0x20000;
+    let empty_script = |t: &mut ScriptToy, owner: i32, name: &str, params: &[Param]| {
+        t.function(owner, name, params, None, &[], &FunctionSpec::new(SCRIPT, name), |_| {
+            let mut a = Asm::new();
+            a.stmt().return_nothing();
+            a.end();
+            Some(a)
+        });
+    };
+
+    let mut w = ScriptToy::with_imports(&[
+        "Class",
+        "Enum",
+        "Function",
+        "ObjectProperty",
+        "ByteProperty",
+        "IntProperty",
+        "FloatProperty",
+        "BoolProperty",
+    ]);
+    let obj = w.class("Object", 0);
+    let actor = w.class("Actor", obj);
+    w.prop("Byte", actor, "Role", 0, 0);
+    w.prop("Object", actor, "WorldInfo", 0, obj);
+    let wi_cls = w.class("WorldInfo", actor);
+    let _ = wi_cls;
+    let allegiance_cls = w.class("PawnAllegiance", obj);
+    w.prop("Byte", allegiance_cls, "SelfOpinion", 0, 0);
+    w.prop("Byte", allegiance_cls, "DefaultOpinion", 0, 0);
+    let pawn_cls = w.class("WillowAIPawn", actor);
+    w.prop("Int", pawn_cls, "ExpLevel", 0, 0);
+    w.prop("Int", pawn_cls, "GameStage", 0, 0);
+    w.prop("Object", pawn_cls, "AIClass", 0, obj);
+    w.prop("Object", pawn_cls, "Controller", 0, obj);
+    w.prop("Object", pawn_cls, "MyWillowMind", 0, obj);
+    w.prop("Object", pawn_cls, "Allegiance", 0, allegiance_cls);
+    let mind_cls = w.class("WillowMind", actor);
+    w.prop("Object", mind_cls, "AIClass", 0, obj);
+    w.prop("Object", mind_cls, "Pawn", 0, obj);
+    w.prop("Object", mind_cls, "AIComponent", 0, obj);
+    w.prop("Object", mind_cls, "MyWillowPawn", 0, obj);
+    w.prop("Object", mind_cls, "CharacterClass", 0, obj);
+    w.prop("Float", mind_cls, "SightViewCone", 0, 0);
+    w.prop("Float", mind_cls, "MinAggroTimeToConsiderAwareOfTarget", 0, 0);
+    empty_script(&mut w, mind_cls, "InitializeCharacterClass", &[]);
+    let targeting_cls = w.class("AITargetingDefinition", obj);
+    let ai_def_cls = w.class("WillowAIDefinition", obj);
+    w.prop("Object", ai_def_cls, "TargetingDef", 0, targeting_cls);
+    w.prop("Float", ai_def_cls, "TargetSearchRadius", 0, 0);
+    let comp_cls = w.class("WillowAIComponent", obj);
+    w.prop("Object", comp_cls, "MyWillowMind", 0, obj);
+    w.prop("Object", comp_cls, "AIDef", 0, ai_def_cls);
+    w.prop("Object", comp_cls, "TargetingDef", 0, targeting_cls);
+    w.prop("Float", comp_cls, "UpdateRate", 0, 0);
+    let values = ["ETL_SeenInThreatRadius", "ETL_NoThreat", "ETL_InThreatRadius", "ETL_Provoked"];
+    let mut payload = 0i32.to_le_bytes().to_vec();
+    payload.extend_from_slice(&w.none);
+    payload.extend(0i32.to_le_bytes());
+    payload.extend((values.len() as i32).to_le_bytes());
+    for v in values {
+        payload.extend(w.p.fname(v, 0));
+    }
+    let mut enum_exp = Export::new(w.import("Enum"), "EThreatLevel", payload);
+    enum_exp.outer = comp_cls;
+    w.p.add_export_with(enum_exp);
+    let ai_class_def = w.class("AIClassDefinition", obj);
+    w.prop("Object", ai_class_def, "HealthPoolDefinition", 0, obj);
+    w.prop("Object", ai_class_def, "AIDef", 0, ai_def_cls);
+    let hp_def_cls = w.class("ResourcePoolDefinition", obj);
+    let globals_cls = w.class("WillowGlobals", obj);
+    w.prop("Float", globals_cls, "AICloseThreatRadius", 0, 0);
+    let _ = hp_def_cls;
+    let wg_bytes = w.p.build();
+
+    let dir = std::env::temp_dir().join(format!(
+        "ow-ai-adopt-get-threat-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let files: [(&str, &[u8]); 1] = [("WillowGame.upk", &wg_bytes)];
+    let store = DefStore::from_synthetic(&dir, &files, IdentityPolicy::FirstInScanOrder, ParityMode::Off).unwrap();
+    let mut vm = Vm::new(ObjectSpace::new(), store, Rc::new(AttributeSystem::new_empty()), ParityMode::Off);
+
+    let comp_id = vm.find_class("WillowGame.WillowAIComponent").unwrap();
+    let obj_id = vm.find_class("WillowGame.Object").unwrap();
+    let mut d = FunctionDecl::native(ObjectPath::parse(GET_THREAT).unwrap(), GET_THREAT).with_owner(comp_id);
+    d.params = vec![decl(&mut vm, "Target", PropKind::Object { class: obj_id }).with_flags(PropertyDecl::PARAM)];
+    let f = vm.declare_function(d).unwrap();
+    Pack.register(&mut vm).unwrap();
+
+    let wi_id = vm.find_class("WillowGame.WorldInfo").unwrap();
+    let world_info = vm.space.alloc(wi_id, "WorldInfo_0", None, Origin::Runtime).unwrap();
+    let cs = vm.add_service(ow_combat::hit::CombatState::default()).unwrap();
+    cs.borrow_mut().world = Some(world_info);
+
+    let pawn_id = vm.find_class("WillowGame.WillowAIPawn").unwrap();
+    let ai_pawn = vm.space.alloc(pawn_id, "ToyAI", None, Origin::Runtime).unwrap();
+    let player_pawn = vm.space.alloc(pawn_id, "ToyPlayer", None, Origin::Runtime).unwrap();
+    let allegiance_id = vm.find_class("WillowGame.PawnAllegiance").unwrap();
+    let beasts = vm.space.alloc(allegiance_id, "Beasts", None, Origin::Runtime).unwrap();
+    let players = vm.space.alloc(allegiance_id, "Players", None, Origin::Runtime).unwrap();
+    for a in [beasts, players] {
+        set(&mut vm, a, "SelfOpinion", Value::Byte(2)).unwrap();
+        set(&mut vm, a, "DefaultOpinion", Value::Byte(0)).unwrap();
+    }
+    set(&mut vm, ai_pawn, "Allegiance", Value::Object(Some(beasts))).unwrap();
+    set(&mut vm, player_pawn, "Allegiance", Value::Object(Some(players))).unwrap();
+
+    let ai_cls_id = vm.find_class("WillowGame.AIClassDefinition").unwrap();
+    let hp_id = vm.find_class("WillowGame.ResourcePoolDefinition").unwrap();
+    let ai_def_id = vm.find_class("WillowGame.WillowAIDefinition").unwrap();
+    let tgt_id = vm.find_class("WillowGame.AITargetingDefinition").unwrap();
+    let globals_id = vm.find_class("WillowGame.WillowGlobals").unwrap();
+    let ai_cls_obj = vm.space.alloc(ai_cls_id, "ToyAIClass", None, Origin::Runtime).unwrap();
+    let hp_obj = vm.space.alloc(hp_id, "HP_0", None, Origin::Runtime).unwrap();
+    let ai_def_obj = vm.space.alloc(ai_def_id, "AIDef_0", None, Origin::Runtime).unwrap();
+    let tgt_obj = vm.space.alloc(tgt_id, "Targeting_0", None, Origin::Runtime).unwrap();
+    let globals = vm.space.alloc(globals_id, "Globals_0", None, Origin::Runtime).unwrap();
+    set(&mut vm, ai_def_obj, "TargetingDef", Value::Object(Some(tgt_obj))).unwrap();
+    set(&mut vm, ai_cls_obj, "HealthPoolDefinition", Value::Object(Some(hp_obj))).unwrap();
+    set(&mut vm, ai_cls_obj, "AIDef", Value::Object(Some(ai_def_obj))).unwrap();
+    set(&mut vm, ai_pawn, "AIClass", Value::Object(Some(ai_cls_obj))).unwrap();
+
+    let enemy = ow_combat::hit::adopt(&mut vm, ai_pawn, 4, 4).unwrap();
+    let component = object(&mut vm, enemy.mind, "AIComponent").unwrap().unwrap();
+    assert_eq!(object(&mut vm, component, "MyWillowMind").unwrap(), Some(enemy.mind));
+    assert_eq!(
+        object(&mut vm, component, "AIDef").unwrap(),
+        None,
+        "adopt leaves AIComponent.AIDef None (NATIVE_AI_CLEAR_STATE.md §1.6)"
+    );
+    assert!(state(&vm, enemy.mind).is_none(), "no tick or attack yet");
+
+    let h: Rc<RefCell<dyn Host>> = Rc::new(RefCell::new(ToyHost {
+        exposure: DetMap::default(),
+        registry: vec![ai_pawn, player_pawn],
+    }));
+    install(&mut vm, h, globals).unwrap();
+
+    let enemy_threat = vm
+        .call(f, Some(component), vec![Value::Object(Some(player_pawn))])
+        .unwrap()
+        .ret;
+    assert_eq!(enemy_threat, Value::Byte(1), "ETL_NoThreat before first tick");
+    set(&mut vm, player_pawn, "Allegiance", Value::Object(Some(beasts))).unwrap();
+    let friend_threat = vm
+        .call(f, Some(component), vec![Value::Object(Some(player_pawn))])
+        .unwrap()
+        .ret;
+    assert_eq!(friend_threat, Value::Byte(0), "ETL_SeenInThreatRadius for friendly target before first tick");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// PR #909 r1 MED 4: `WillowMind.IsAwareOfTarget` requires the awareness host in `ParityMode::Off` for any non-null
+/// target (returning `LayerAbsent` instead of silent `false` when no host is installed), while `None` returns `false`
+/// and `ParityMode::Reference` stays unchanged.
+#[test]
+fn is_aware_of_target_requires_host_in_off_for_non_null_target() {
+    for mode in [ParityMode::Off, ParityMode::Reference] {
+        let mut e = env(mode);
+        let mind_class = e.vm.space.heap.get(e.mind).unwrap().class;
+        let mut d = FunctionDecl::native(ObjectPath::parse(IS_AWARE).unwrap(), IS_AWARE).with_owner(mind_class);
+        d.params = vec![
+            decl(&mut e.vm, "PotentialTarget", PropKind::Object { class: e.object }).with_flags(PropertyDecl::PARAM),
+        ];
+        d = d.with_result(decl(&mut e.vm, "ReturnValue", PropKind::Bool));
+        let f = e.vm.declare_function(d).unwrap();
+        Pack.register(&mut e.vm).unwrap();
+
+        // None target is always false even without host.
+        assert_eq!(
+            e.vm.call(f, Some(e.mind), vec![Value::Object(None)]).unwrap().ret,
+            Value::Bool(false)
+        );
+
+        let call_target = e.vm.call(f, Some(e.mind), vec![Value::Object(Some(e.player))]);
+        match mode {
+            ParityMode::Off => {
+                let err = call_target.unwrap_err();
+                assert!(
+                    matches!(err, VmError::NotYet(ref n) if matches!(n.missing, Missing::LayerAbsent(_))),
+                    "Off without awareness host must return LayerAbsent: {err:?}"
+                );
+                let h: Rc<RefCell<dyn Host>> = Rc::new(RefCell::new(host(&e, 0.0)));
+                install(&mut e.vm, h, e.globals).unwrap();
+                assert_eq!(
+                    e.vm.call(f, Some(e.mind), vec![Value::Object(Some(e.player))]).unwrap().ret,
+                    Value::Bool(false)
+                );
+            }
+            ParityMode::Reference => {
+                assert_eq!(call_target.unwrap().ret, Value::Bool(false));
+            }
+        }
+    }
+}
+
+/// Pre-Sol audit (`NATIVE_AI_CLEAR_STATE.md` §1.6): `settings()`'s `AIClass.AIDef` fallback is Off-only (leaving
+/// `AIComponent.AIDef == None` and `ParityMode::Reference` unchanged) and refuses slotless/unloaded `AIClass` or
+/// `AIClass.AIDef` cleanly with `NotYet { NotRead }` and zero lazy loads.
+#[test]
+fn settings_aidef_fallback_is_off_only_and_refuses_slotless_without_loading() {
+    for mode in [ParityMode::Off, ParityMode::Reference] {
+        let mut e = env(mode);
+        let obj = e.object;
+        let o = PropKind::Object { class: obj };
+        let ai_class_ty = class(&mut e.vm, "Toy.ToyAIClassDef", obj, &[("AIDef", o.clone())]);
+        let mind_base = e.vm.space.heap.get(e.mind).unwrap().class;
+        let mind_sub = class(
+            &mut e.vm,
+            "Toy.ToyWillowMindWithClass",
+            mind_base,
+            &[("AIClass", o)],
+        );
+        let mind = make(&mut e.vm, mind_sub, "MindWithClass_0");
+        set(&mut e.vm, mind, "Pawn", Value::Object(Some(e.ai))).unwrap();
+        set(&mut e.vm, mind, "MyWillowPawn", Value::Object(Some(e.ai))).unwrap();
+        set(&mut e.vm, mind, "AIComponent", Value::Object(Some(e.component))).unwrap();
+        set(&mut e.vm, e.component, "AIDef", Value::Object(None)).unwrap();
+
+        let ai_cls = make(&mut e.vm, ai_class_ty, "AIClass_0");
+        set(&mut e.vm, ai_cls, "AIDef", Value::Object(Some(e.aidef))).unwrap();
+        set(&mut e.vm, mind, "AIClass", Value::Object(Some(ai_cls))).unwrap();
+
+        match mode {
+            ParityMode::Off => {
+                let s = settings(&mut e.vm, mind, e.globals).unwrap();
+                assert_eq!(s.search_radius, 4000.0);
+                assert_eq!(object(&mut e.vm, e.component, "AIDef").unwrap(), None);
+
+                // Slotless AIClass.AIDef refuses cleanly with NotRead and 0 loads.
+                let aidef_ty = e.vm.space.heap.get(e.aidef).unwrap().class;
+                let slotless_def = e
+                    .vm
+                    .space
+                    .alloc_stand_in(aidef_ty, "SlotlessAIDef", Origin::Default { class: aidef_ty })
+                    .unwrap();
+                set(&mut e.vm, ai_cls, "AIDef", Value::Object(Some(slotless_def))).unwrap();
+                let loads = e.vm.defs.load_transitions();
+                let err = settings(&mut e.vm, mind, e.globals).unwrap_err();
+                assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead), "{err:?}");
+                assert_eq!(e.vm.defs.load_transitions(), loads);
+
+                // Slotless AIClass refuses cleanly with NotRead and 0 loads.
+                let slotless_cls = e
+                    .vm
+                    .space
+                    .alloc_stand_in(ai_class_ty, "SlotlessAIClass", Origin::Default { class: ai_class_ty })
+                    .unwrap();
+                set(&mut e.vm, mind, "AIClass", Value::Object(Some(slotless_cls))).unwrap();
+                let loads = e.vm.defs.load_transitions();
+                let err = settings(&mut e.vm, mind, e.globals).unwrap_err();
+                assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead), "{err:?}");
+                assert_eq!(e.vm.defs.load_transitions(), loads);
+
+                // PR #909 r2 LOW 5: fixed-array (array_dim > 1) or wrong-kind AIClass / AIDef declarations return
+                // VmError::Script rather than silently reading element 0 or returning NotRead.
+                let mut arr_decl = decl(&mut e.vm, "AIClass", PropKind::Object { class: obj });
+                arr_decl.array_dim = 2;
+                let arr_mind_cls = e
+                    .vm
+                    .space
+                    .classes
+                    .define("Toy.ArrAIClassMind", Some(mind_base), vec![arr_decl])
+                    .unwrap();
+                let arr_mind = make(&mut e.vm, arr_mind_cls, "ArrMind_0");
+                set(&mut e.vm, arr_mind, "Pawn", Value::Object(Some(e.ai))).unwrap();
+                set(&mut e.vm, arr_mind, "AIComponent", Value::Object(Some(e.component))).unwrap();
+                let err = settings(&mut e.vm, arr_mind, e.globals).unwrap_err();
+                assert!(matches!(err, VmError::Script { .. }), "fixed-array AIClass must error: {err:?}");
+
+                let int_mind_cls = class(&mut e.vm, "Toy.IntAIClassMind", mind_base, &[("AIClass", PropKind::Int)]);
+                let int_mind = make(&mut e.vm, int_mind_cls, "IntMind_0");
+                set(&mut e.vm, int_mind, "Pawn", Value::Object(Some(e.ai))).unwrap();
+                set(&mut e.vm, int_mind, "AIComponent", Value::Object(Some(e.component))).unwrap();
+                let err = settings(&mut e.vm, int_mind, e.globals).unwrap_err();
+                assert!(matches!(err, VmError::Script { .. }), "int AIClass must error: {err:?}");
+
+                let mut arr_def_decl = decl(&mut e.vm, "AIDef", PropKind::Object { class: obj });
+                arr_def_decl.array_dim = 2;
+                let arr_def_cls = e
+                    .vm
+                    .space
+                    .classes
+                    .define("Toy.ArrAIDefClass", Some(obj), vec![arr_def_decl])
+                    .unwrap();
+                let bad_ai_cls = make(&mut e.vm, arr_def_cls, "BadAIClass_0");
+                set(&mut e.vm, mind, "AIClass", Value::Object(Some(bad_ai_cls))).unwrap();
+                let err = settings(&mut e.vm, mind, e.globals).unwrap_err();
+                assert!(matches!(err, VmError::Script { .. }), "fixed-array AIDef must error: {err:?}");
+            }
+            ParityMode::Reference => {
+                let err = settings(&mut e.vm, mind, e.globals).unwrap_err();
+                assert!(
+                    matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead),
+                    "Reference must not fall back to AIClass.AIDef: {err:?}"
+                );
+            }
+        }
+    }
+}
+
+/// PR #909 r3 MED: in Off `mind_attacked_by`, if a reflected `Last*` write fails `Heap::check_write_in` (e.g.
+/// `LastHurtTime` declared as `Int`, rejecting the float), neither cached awareness (`Minds`) nor earlier reflected
+/// fields (`LastAttackedTime`, `CurrentTarget`, etc.) may be mutated.
+#[test]
+fn off_mind_attacked_by_preflights_last_writes_before_publishing_cache() {
+    let mut e = env(ParityMode::Off);
+    let world_cls = class(&mut e.vm, "Toy.WorldInfoR3", e.object, &[]);
+    let world_obj = make(&mut e.vm, world_cls, "WorldInfoR3_0");
+    let mind_base = e.vm.space.heap.get(e.mind).unwrap().class;
+    let mind_cls = class(
+        &mut e.vm,
+        "Toy.WillowMindWithWorldR3",
+        mind_base,
+        &[("WorldInfo", PropKind::Object { class: world_cls })],
+    );
+    let comp_base = e.vm.space.heap.get(e.component).unwrap().class;
+    let bad_comp_cls = class(
+        &mut e.vm,
+        "Toy.WillowAICompIntLastHurt",
+        comp_base,
+        &[("LastHurtTime", PropKind::Int)],
+    );
+    let mind = make(&mut e.vm, mind_cls, "MindR3_0");
+    let bad_comp = make(&mut e.vm, bad_comp_cls, "BadCompR3_0");
+    set(&mut e.vm, bad_comp, "AIDef", Value::Object(Some(e.aidef))).unwrap();
+    set(&mut e.vm, bad_comp, "TargetingDef", Value::Object(Some(e.targeting))).unwrap();
+    set(&mut e.vm, bad_comp, "UpdateRate", Value::Float(0.25)).unwrap();
+    set(&mut e.vm, bad_comp, "LastAttackedTime", Value::Float(1.5)).unwrap();
+    set(&mut e.vm, mind, "WorldInfo", Value::Object(Some(world_obj))).unwrap();
+    set(&mut e.vm, mind, "Pawn", Value::Object(Some(e.ai))).unwrap();
+    set(&mut e.vm, mind, "MyWillowPawn", Value::Object(Some(e.ai))).unwrap();
+    set(&mut e.vm, mind, "AIComponent", Value::Object(Some(bad_comp))).unwrap();
+    set(&mut e.vm, mind, "SightViewCone", Value::Float(0.5)).unwrap();
+    set(&mut e.vm, mind, "MinAggroTimeToConsiderAwareOfTarget", Value::Float(2.0)).unwrap();
+
+    // Seed a cached awareness entry in Minds via tick_mind first so we verify an existing cache entry stays untouched.
+    let mut host = ToyHost {
+        exposure: DetMap::default(),
+        registry: Vec::new(),
+    };
+    e.vm.clock.advance(5.0);
+    tick_mind(&mut e.vm, &mut host, mind, e.globals).unwrap();
+    let cached_before = state(&e.vm, mind).expect("cached awareness before");
+    assert_eq!(cached_before.last_attacked_time, 0.0);
+    assert!(cached_before.records.is_empty());
+
+    e.vm.clock.advance(4.0);
+    host.exposure.insert(e.player, 1.0);
+    let writes_before = e.vm.space.heap.committed_writes();
+    let err = mind_attacked_by(&mut e.vm, &mut host, mind, e.globals, Some(e.player), true).unwrap_err();
+    assert!(matches!(err, VmError::Heap(_)), "expected Heap write-check error, got {err:?}");
+    assert_eq!(e.vm.space.heap.committed_writes(), writes_before, "zero heap writes on rejected LastHurtTime");
+    assert_eq!(
+        get(&mut e.vm, bad_comp, "LastAttackedTime").unwrap(),
+        Some(Value::Float(1.5)),
+        "LastAttackedTime must remain unchanged"
+    );
+    let cached_after = state(&e.vm, mind).expect("cached awareness after");
+    assert_eq!(cached_after.last_attacked_time, cached_before.last_attacked_time);
+    assert_eq!(cached_after.last_hurt_time, cached_before.last_hurt_time);
+    assert_eq!(cached_after.last_attacker, cached_before.last_attacker);
+    assert_eq!(cached_after.records.len(), cached_before.records.len());
 }
