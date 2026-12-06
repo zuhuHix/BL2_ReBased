@@ -31,7 +31,7 @@ use std::rc::Rc;
 use ow_core::detmap::{FixedHashMap, FixedHashSet};
 use ow_core::{NotYet, ParityMode};
 use ow_object::heap::{HeapError, Step};
-use ow_object::ids::{ClassId, FuncId, ObjRef, PropAddr};
+use ow_object::ids::{ClassId, FuncId, ObjRef, PropAddr, PropId};
 use ow_object::layout::PropKind;
 use ow_object::value::{Value, same_value};
 use ow_script::decode::{Code, Expr};
@@ -1279,13 +1279,14 @@ fn new_object(vm: &mut Vm, f: &mut Frame, e: &Expr, ctx: Ctx) -> Result<Value, V
     if let Value::Object(Some(template)) | Value::Interface(Some(template)) = template {
         let default = template_preflight(vm, class, template)?;
         let flags = flags.ok_or_else(|| NotYet::not_ported(NEW_INSTANCING, RECORD_EVAL_GAPS))?;
-        let slots = would_be_slots(vm, class, template, default)?;
+        let (slots, overwritten) = would_be_slots(vm, class, template, default)?;
         let needs_instancing = flags_preflight(vm, class, flags, &slots, template)?;
         if needs_instancing {
-            return construct_with_instancing(vm, class, template, Some(template), slots, outer, flags)
+            return construct_with_instancing(vm, class, template, default, Some(template), slots, overwritten, outer, flags)
                 .map(|o| Value::Object(Some(o)));
         }
-        return copy_template(vm, class, template, slots, outer).map(|o| Value::Object(Some(o)));
+        return copy_template(vm, class, template, default, slots, overwritten, outer)
+            .map(|o| Value::Object(Some(o)));
     }
     if let Some(flags) = flags.filter(|f| f & (CLASS_HAS_COMPONENTS | CLASS_PER_OBJECT_CONFIG) != 0) {
         let default = built_default(vm, class)
@@ -1300,7 +1301,7 @@ fn new_object(vm: &mut Vm, f: &mut Frame, e: &Expr, ctx: Ctx) -> Result<Value, V
         let slots = vm.space.heap.get(default)?.slots.clone();
         let needs_instancing = flags_preflight(vm, class, flags, &slots, default)?;
         if needs_instancing {
-            return construct_with_instancing(vm, class, default, None, slots, outer, flags)
+            return construct_with_instancing(vm, class, default, default, None, slots, None, outer, flags)
                 .map(|o| Value::Object(Some(o)));
         }
     }
@@ -1587,7 +1588,7 @@ fn preflight_owned_subobject(
         return Err(NotYet::not_ported(NEW_INSTANCING, RECORD_EVAL_GAPS).into());
     };
     check_per_object_config(vm, src_class, src_flags)?;
-    let sub_slots = match would_be_slots(vm, src_class, src, src_default) {
+    let (sub_slots, _) = match would_be_slots(vm, src_class, src, src_default) {
         Ok(s) => s,
         Err(VmError::Heap(HeapError::Layout(_))) => {
             return Err(NotYet::not_ported(NEW_CLASSIFY_NOT_LOADED, RECORD_EVAL_GAPS).into());
@@ -1625,27 +1626,16 @@ fn is_component_field(vm: &Vm, declared: ClassId) -> Result<bool, NotYet> {
 /// 2. copy every slot of `template`'s class (and its superclasses) from `template`;
 /// 3. reset every transient (`PropertyDecl::TRANSIENT`) or duplicate-transient (`CPF_DUPLICATE_TRANSIENT`) property
 ///    of `class` from `default`;
-/// 4. when `class` declares scalar `ObjectArchetype` as an object (`array_dim == 1`), set that slot to `template`.
-fn would_be_slots(vm: &Vm, class: ClassId, template: ObjRef, default: ObjRef) -> Result<Vec<Value>, VmError> {
+/// 4. when `class` declares scalar `ObjectArchetype` as an object (`array_dim == 1`), set that slot to `template` and
+///    return it in `overwritten` so `inherit_skipped_taints_from_template` keeps `ObjectArchetype` clean.
+fn would_be_slots(
+    vm: &Vm,
+    class: ClassId,
+    template: ObjRef,
+    default: ObjRef,
+) -> Result<(Vec<Value>, Option<PropId>), VmError> {
     let mut slots = vm.space.classes.zero_slots(class).map_err(HeapError::Layout)?;
-    let archetype_slot = vm.space.prop(class, "ObjectArchetype").filter(|&p| {
-        vm.space
-            .classes
-            .decl(p)
-            .is_some_and(|d| d.array_dim == 1 && matches!(d.kind, PropKind::Object { .. }))
-    });
     let tpl_class = vm.space.heap.get(template)?.class;
-    for (p, d) in vm.space.classes.props(tpl_class).map_err(HeapError::Layout)? {
-        let reset_from_default = d.is_transient() || d.flags & CPF_DUPLICATE_TRANSIENT != 0;
-        if !reset_from_default && archetype_slot != Some(p) {
-            check_not_skipped(vm, template, p, d.name)?;
-        }
-    }
-    for (p, d) in vm.space.classes.props(class).map_err(HeapError::Layout)? {
-        if (d.is_transient() || d.flags & CPF_DUPLICATE_TRANSIENT != 0) && archetype_slot != Some(p) {
-            check_not_skipped(vm, default, p, d.name)?;
-        }
-    }
     let tpl_slots = &vm.space.heap.get(template)?.slots;
     for (p, d) in vm.space.classes.props(tpl_class).map_err(HeapError::Layout)? {
         for s in p.slot as usize..(p.slot as usize + d.array_dim.max(1) as usize) {
@@ -1665,19 +1655,32 @@ fn would_be_slots(vm: &Vm, class: ClassId, template: ObjRef, default: ObjRef) ->
             }
         }
     }
-    if let Some(slot) = archetype_slot.and_then(|p| slots.get_mut(p.slot as usize)) {
+    let archetype_slot = vm.space.prop(class, "ObjectArchetype").filter(|&p| {
+        vm.space
+            .classes
+            .decl(p)
+            .is_some_and(|d| d.array_dim == 1 && matches!(d.kind, PropKind::Object { .. }))
+    });
+    let mut overwritten = None;
+    if let Some(p) = archetype_slot
+        && let Some(slot) = slots.get_mut(p.slot as usize)
+    {
         *slot = Value::Object(Some(template));
+        overwritten = Some(p);
     }
-    Ok(slots)
+    Ok((slots, overwritten))
 }
 
 /// Allocates `new_obj` and runs the recursive component instancing graph commit pass (§5.2) after write-free preflight.
+#[allow(clippy::too_many_arguments)]
 fn construct_with_instancing(
     vm: &mut Vm,
     class: ClassId,
     source_root: ObjRef,
+    default: ObjRef,
     archetype: Option<ObjRef>,
     mut slots: Vec<Value>,
+    overwritten: Option<PropId>,
     outer: Value,
     flags: u32,
 ) -> Result<ObjRef, VmError> {
@@ -1698,6 +1701,14 @@ fn construct_with_instancing(
         }
         vm.space.heap.get_mut(object)?.slots = slots;
         vm.space.heap.note_write();
+        vm.defs.inherit_skipped_taints_from_template(
+            &vm.space,
+            object,
+            class,
+            source_root,
+            default,
+            overwritten,
+        );
         Ok(())
     })();
     match finish {
@@ -1810,7 +1821,7 @@ fn instance_owned_subobject(
         .ok_or_else(|| VmError::from(NotYet::not_ported(NEW_DEFAULT_NOT_BUILT, RECORD_EVAL_GAPS)))?;
     let src_flags = class_flags(vm, src_class)
         .ok_or_else(|| VmError::from(NotYet::not_ported(NEW_INSTANCING, RECORD_EVAL_GAPS)))?;
-    let mut sub_slots = match would_be_slots(vm, src_class, src, src_default) {
+    let (mut sub_slots, sub_overwritten) = match would_be_slots(vm, src_class, src, src_default) {
         Ok(s) => s,
         Err(VmError::Heap(HeapError::Layout(_))) => {
             return Err(NotYet::not_ported(NEW_CLASSIFY_NOT_LOADED, RECORD_EVAL_GAPS).into());
@@ -1847,6 +1858,14 @@ fn instance_owned_subobject(
     }
     vm.space.heap.get_mut(dest)?.slots = sub_slots;
     vm.space.heap.note_write();
+    vm.defs.inherit_skipped_taints_from_template(
+        &vm.space,
+        dest,
+        src_class,
+        src,
+        src_default,
+        sub_overwritten,
+    );
     Ok(dest)
 }
 
@@ -1855,7 +1874,9 @@ fn copy_template(
     vm: &mut Vm,
     class: ClassId,
     template: ObjRef,
+    default: ObjRef,
     slots: Vec<Value>,
+    overwritten: Option<PropId>,
     outer: Value,
 ) -> Result<ObjRef, VmError> {
     let object = vm.instantiate(class, "")?;
@@ -1867,6 +1888,14 @@ fn copy_template(
             o.outer = Some(outer);
         }
         vm.space.heap.note_write();
+        vm.defs.inherit_skipped_taints_from_template(
+            &vm.space,
+            object,
+            class,
+            template,
+            default,
+            overwritten,
+        );
         Ok(())
     })();
     match finish {

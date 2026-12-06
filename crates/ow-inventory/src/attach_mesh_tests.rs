@@ -303,7 +303,7 @@ fn the_deferred_reattach_refuses_an_owner_or_a_scene_before_any_write() {
             x.set(owner, owner_flag, Value::Bool(true));
             x.set(mesh, "Owner", Value::Object(Some(owner)));
             let before = x.written(mesh);
-            unmarked(&not_yet(x.call(path, mesh, vec![arg.clone()])), Missing::NotRead, REATTACH_OWNER);
+            unmarked(&not_yet(x.call(path, mesh, vec![arg.clone()])), Missing::LayerAbsent(SCENE_RENDER_LAYER), REATTACH_OWNER);
             assert_eq!(x.written(mesh), before, "{path}, {owner_flag}: nothing written");
             x.set(owner, "bDeleteMe", Value::Bool(true));
             x.call(path, mesh, vec![arg.clone()]).unwrap();
@@ -313,7 +313,7 @@ fn the_deferred_reattach_refuses_an_owner_or_a_scene_before_any_write() {
         let mesh = x.obj("Engine.SkeletalMeshComponent");
         x.with_scene(mesh);
         let before = x.written(mesh);
-        unmarked(&not_yet(x.call(path, mesh, vec![arg])), Missing::NotRead, REATTACH_SCENE);
+        unmarked(&not_yet(x.call(path, mesh, vec![arg])), Missing::LayerAbsent(SCENE_RENDER_LAYER), REATTACH_SCENE);
         assert_eq!(x.written(mesh), before, "{path}: nothing written");
     }
 }
@@ -339,10 +339,10 @@ fn set_hidden_and_owner_no_see_write_only_a_changed_flag() {
     }
 }
 
-/// `HideBoneByName`: a None name or no `SkeletalMesh` is "no bone", nothing written; a name on a component with a
-/// mesh is `NotRead` before any write.
+/// `HideBoneByName`: a None name or no `SkeletalMesh` is "no bone", nothing written; a non-`SkeletalMesh` asset
+/// returns a data error before any write (real skeletal mesh bone hiding is tested separately).
 #[test]
-fn hide_bone_by_name_does_nothing_without_a_mesh_and_is_not_read_with_one() {
+fn hide_bone_by_name_does_nothing_without_a_mesh_and_rejects_non_skeletal_asset() {
     let mut x = fx(ParityMode::Off, true);
     let bone = x.vm.space.names.intern("ToyBone");
     let mesh = x.obj("Engine.SkeletalMeshComponent");
@@ -353,7 +353,8 @@ fn hide_bone_by_name_does_nothing_without_a_mesh_and_is_not_read_with_one() {
     let asset = x.obj("Engine.Actor");
     x.set(mesh, "SkeletalMesh", Value::Object(Some(asset)));
     assert_eq!(x.call(HIDE_BONE_FN, mesh, vec![Value::Name(NameId::NONE), Value::Byte(0)]).unwrap(), Value::None);
-    unmarked(&not_yet(x.call(HIDE_BONE_FN, mesh, vec![Value::Name(bone), Value::Byte(0)])), Missing::NotRead, HIDE_BONE);
+    let e = x.call(HIDE_BONE_FN, mesh, vec![Value::Name(bone), Value::Byte(0)]).unwrap_err();
+    assert!(matches!(&e, VmError::Script { message, .. } if message.contains("not a SkeletalMesh")), "{e:?}");
     assert_eq!(x.written(mesh), before);
 }
 
@@ -408,27 +409,48 @@ fn with_the_empty_scene_the_attach_makes_only_the_script_visible_writes() {
     }
     assert_eq!(x.written(mesh), before, "the guards write nothing");
 
+    // An already-attached component (`bAttached == true`): detaches from its prior owner (`other.Components`), clears
+    // `bAttached`, then attaches to `actor` and updates the SceneLayer record (`NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md` §2.2).
     let actor = x.obj("Engine.Actor");
     let attached = x.obj("Engine.SkeletalMeshComponent");
     x.set(attached, "bAttached", Value::Bool(true));
     x.set(attached, "bNeedsReattach", Value::Bool(true));
     x.set(attached, "bNeedsUpdateTransform", Value::Bool(true));
-    // An earlier record of the component, and a full snapshot around the refused attach (review r1 of #643, item 4).
     let other = x.obj("Engine.Actor");
+    let sibling = x.obj("Engine.SkeletalMeshComponent");
     x.set(attached, "Owner", Value::Object(Some(other)));
+    x.set(other, "Components", Value::array(vec![Value::Object(Some(attached)), Value::Object(Some(sibling)), Value::Object(Some(attached))]));
     ow_world::actors::publish_attach(&mut x.vm, attached, other).unwrap();
-    let snapshot = |x: &Fx| {
-        let layer = format!("{:?}", x.vm.service::<SceneLayer>().unwrap().borrow());
-        let space = &x.vm.space;
-        (layer, space.heap.committed_writes(), x.vm.rng.draws(), (x.vm.defs.load_transitions() + x.vm.class_code_loads()), space.names.len())
-    };
-    let held = (x.written(attached), snapshot(&x));
-    let n = not_yet(x.call(ATTACH_FN, actor, vec![Value::Object(Some(attached))]));
-    unmarked(&n, Missing::NotRead, "Actor.AttachComponent on an attached component: the detach before the attach");
-    assert_eq!((x.written(attached), snapshot(&x)), held, "no clear, record change, write, draw, load or name");
     let recorded = |x: &Fx, c: ObjRef| x.vm.service::<SceneLayer>().unwrap().borrow().recorded_owner(c);
-    assert_eq!(recorded(&x, attached), Some(other), "a refused attach keeps the earlier record");
-    assert_eq!(x.get(actor, "Components"), Value::array(Vec::new()));
+    assert_eq!(recorded(&x, attached), Some(other));
+    assert_eq!(x.call(ATTACH_FN, actor, vec![Value::Object(Some(attached))]).unwrap(), Value::None);
+    assert_eq!(x.get(other, "Components"), Value::array(vec![Value::Object(Some(sibling))]), "all copies removed from prior owner");
+    assert_eq!(x.get(attached, "bAttached"), Value::Bool(false), "detached before attach");
+    assert_eq!(x.get(attached, "bNeedsReattach"), Value::Bool(false));
+    assert_eq!(x.get(attached, "bNeedsUpdateTransform"), Value::Bool(false));
+    assert_eq!(x.get(attached, "Owner"), Value::Object(Some(actor)));
+    assert_eq!(x.get(actor, "Components"), Value::array(vec![Value::Object(Some(attached))]));
+    assert_eq!(recorded(&x, attached), Some(actor), "SceneLayer updated to new owner");
+    // Re-attaching an already-attached component to the SAME owner deduplicates prior copies and re-appends once.
+    x.set(attached, "bAttached", Value::Bool(true));
+    assert_eq!(x.call(ATTACH_FN, actor, vec![Value::Object(Some(attached))]).unwrap(), Value::None);
+    assert_eq!(x.get(actor, "Components"), Value::array(vec![Value::Object(Some(attached))]));
+    assert_eq!(x.get(attached, "bAttached"), Value::Bool(false));
+    // Already-attached ownerless component (`bAttached == true, Owner == None`): non-zero Scene refuses REATTACH_SCENE
+    // write-free; zero Scene detaches and attaches cleanly.
+    let ownerless = x.obj("Engine.SkeletalMeshComponent");
+    x.set(ownerless, "bAttached", Value::Bool(true));
+    x.with_scene(ownerless);
+    let w0 = x.vm.space.heap.committed_writes();
+    let n = not_yet(x.call(ATTACH_FN, actor, vec![Value::Object(Some(ownerless))]));
+    unmarked(&n, Missing::LayerAbsent(SCENE_RENDER_LAYER), REATTACH_SCENE);
+    assert_eq!(x.vm.space.heap.committed_writes(), w0, "non-zero Scene refusal is write-free");
+    x.set(ownerless, "Scene", scene.clone());
+    assert_eq!(x.call(ATTACH_FN, actor, vec![Value::Object(Some(ownerless))]).unwrap(), Value::None);
+    assert_eq!(x.get(ownerless, "bAttached"), Value::Bool(false));
+    assert_eq!(x.get(ownerless, "Owner"), Value::Object(Some(actor)));
+    // Clean `actor.Components` back to empty before testing the fresh `mesh` attach plan below.
+    x.set(actor, "Components", Value::array(Vec::new()));
 
     let plan = attach_plan(&x.vm, actor, Some(mesh)).unwrap().expect("the attach writes");
     let order: Vec<(ObjRef, &str)> = plan.iter().map(|w| (w.0, w.1)).collect();
@@ -472,11 +494,12 @@ fn an_unrelated_declaration_error_masks_no_guard_or_refusal() {
     let actor = x.obj("Engine.Actor");
     let odd = x.obj("Engine.BadComponent");
     x.set(odd, "bAttached", Value::Bool(true));
-    let n = not_yet(x.call(ATTACH_FN, actor, vec![Value::Object(Some(odd))]));
-    unmarked(&n, Missing::NotRead, ATTACH_DETACH);
-    x.set(odd, "bAttached", Value::Bool(false));
     x.set(odd, "bNeedsReattach", Value::Bool(true));
     x.set(odd, "bNeedsUpdateTransform", Value::Bool(true));
+    let e = x.call(ATTACH_FN, actor, vec![Value::Object(Some(odd))]).unwrap_err();
+    assert!(matches!(&e, VmError::Script { message, .. } if message.contains("Owner")), "detach checks Owner before writing: {e:?}");
+    assert_eq!(x.get(odd, "bAttached"), Value::Bool(true), "no early clear");
+    x.set(odd, "bAttached", Value::Bool(false));
     let e = x.call(ATTACH_FN, actor, vec![Value::Object(Some(odd))]).unwrap_err();
     assert!(matches!(&e, VmError::Script { message, .. } if message.contains("Owner")), "a data error naming Owner: {e:?}");
     assert_eq!(x.get(odd, "bNeedsReattach"), Value::Bool(true), "no early clear");
@@ -620,7 +643,7 @@ fn set_light_environment_follows_the_three_cases() {
     x.set(pinned, "bAttached", Value::Bool(true));
     x.set(pinned, "Owner", Value::Object(Some(static_owner)));
     let before = light_fields(&x, pinned);
-    unmarked(&not_yet(x.call(LIGHT_FN, pinned, vec![Value::Object(Some(new))])), Missing::NotRead, REATTACH_OWNER);
+    unmarked(&not_yet(x.call(LIGHT_FN, pinned, vec![Value::Object(Some(new))])), Missing::LayerAbsent(SCENE_RENDER_LAYER), REATTACH_OWNER);
     assert_eq!(light_fields(&x, pinned), before, "nothing written");
 }
 
@@ -688,7 +711,7 @@ fn the_light_environment_checks_mask_neither_the_no_op_nor_the_refusal() {
     x.set(tail, "LightEnvironment", Value::Object(Some(old)));
     x.set(tail, "bAttached", Value::Bool(true));
     x.set(tail, "Owner", Value::Object(Some(owner)));
-    unmarked(&not_yet(x.call(LIGHT_FN, tail, vec![Value::Object(Some(new))])), Missing::NotRead, REATTACH_OWNER);
+    unmarked(&not_yet(x.call(LIGHT_FN, tail, vec![Value::Object(Some(new))])), Missing::LayerAbsent(SCENE_RENDER_LAYER), REATTACH_OWNER);
     assert_eq!(x.get(tail, "LightEnvironment"), Value::Object(Some(old)));
     assert_eq!(x.get(tail, "bNeedsReattach"), Value::Bool(false));
     x.set(owner, "bStatic", Value::Bool(false));
@@ -733,7 +756,7 @@ fn the_scene_refusal_comes_before_the_destination_checks() {
     x.set(odd, "bAttached", Value::Bool(true));
     x.with_scene(odd);
     let before = light_fields(&x, odd);
-    unmarked(&not_yet(x.call(LIGHT_FN, odd, vec![Value::Object(Some(new))])), Missing::NotRead, REATTACH_SCENE);
+    unmarked(&not_yet(x.call(LIGHT_FN, odd, vec![Value::Object(Some(new))])), Missing::LayerAbsent(SCENE_RENDER_LAYER), REATTACH_SCENE);
     assert_eq!(light_fields(&x, odd), before, "nothing written");
 }
 
@@ -764,7 +787,7 @@ fn the_owner_rule_touches_only_the_component_and_checks_the_owner_first() {
     let mesh = x.obj("Engine.SkeletalMeshComponent");
     x.set(mesh, "Owner", Value::Object(Some(stand_in)));
     let before = x.written(mesh);
-    unmarked(&not_yet(x.call(NO_SEE, mesh, vec![Value::Bool(true)])), Missing::NotRead, REATTACH_OWNER_NOT_LOADED);
+    unmarked(&not_yet(x.call(NO_SEE, mesh, vec![Value::Bool(true)])), Missing::LayerAbsent(DEFS_LAYER), REATTACH_OWNER_NOT_LOADED);
     assert_eq!(x.written(mesh), before, "nothing written");
 
     // A store handle owner (review of #714, LOW 2): the rule's is_unloaded branch, with #518's counters unchanged.
@@ -779,7 +802,7 @@ fn the_owner_rule_touches_only_the_component_and_checks_the_owner_first() {
         (space.heap.committed_writes(), x.vm.rng.draws(), x.vm.defs.load_transitions() + x.vm.class_code_loads(), space.names.len())
     };
     let before = (x.written(mesh), counters(&x));
-    unmarked(&not_yet(x.call(NO_SEE, mesh, vec![Value::Bool(true)])), Missing::NotRead, REATTACH_OWNER_NOT_LOADED);
+    unmarked(&not_yet(x.call(NO_SEE, mesh, vec![Value::Bool(true)])), Missing::LayerAbsent(DEFS_LAYER), REATTACH_OWNER_NOT_LOADED);
     assert_eq!((x.written(mesh), counters(&x)), before, "nothing written, drawn, loaded or interned");
     assert!(x.vm.defs.is_unloaded(&x.vm.space, lazy), "the owner is still not loaded");
 
@@ -843,4 +866,390 @@ fn set_owner_no_see_refuses_fixed_array_reattach_and_flag_fields() {
             assert_eq!(x.vm.space.heap.committed_writes(), w0, "({field}, {arg}): write-free");
         }
     }
+}
+
+/// `NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md` §1.1: `HideBoneByName` looks up `BoneName` in the reference
+/// skeleton (`MatchRefBone`), resizes/rebuilds `BoneVisibilityStates` (`2` explicit, `0` hidden-by-parent when
+/// `parent != 0 && states[parent] != 1`, else `1` visible), zeroes `SpaceBases[idx].Scale` when populated, and refuses
+/// `LayerAbsent(PHYSICS_LAYER)` write-free when `PhysBodyOption != 0 && PhysicsAssetInstance != None`.
+#[test]
+fn hide_bone_by_name_rebuilds_visibility_zeroes_scale_and_checks_physics() {
+    use ow_object::layout::{PropKind, PropertyDecl};
+    use ow_world::world::skeletal::{ReferenceSkeleton, SkeletalMeshes, SkeletonBone, SkeletonSource};
+
+    struct ToySkel;
+    impl SkeletonSource for ToySkel {
+        fn skeleton(&self, _: &str, _: &str, leaf: &str) -> Result<Option<ReferenceSkeleton>, String> {
+            if leaf != "ToyMesh" {
+                return Ok(None);
+            }
+            let b = |name: &str, parent: Option<usize>| SkeletonBone { name: name.into(), parent, bind: None };
+            Ok(Some(ReferenceSkeleton {
+                bones: vec![b("Root", None), b("Arm", Some(0)), b("Hand", Some(1)), b("Leg", Some(0))],
+            }))
+        }
+    }
+
+    // Build a synthetic Engine package with a real `SkeletalMesh` export (`Engine.ToyMesh`) so `reference_skeleton`
+    // resolves it cleanly via `SkeletalMeshes`.
+    let mut t = ScriptToy::with_imports(&IMPORTS);
+    let object = t.class("Object", 0);
+    let skel_mesh_cls = t.class("SkeletalMesh", object);
+    let mut payload = ow_package::testkit::ints(&[0]);
+    payload.extend_from_slice(&t.none);
+    t.p.add_export(skel_mesh_cls, "ToyMesh", payload);
+    let pkg_bytes = t.build();
+    let dir = std::env::temp_dir().join(format!(
+        "ow-inventory-hide-bone-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let defs = DefStore::from_synthetic(
+        &dir,
+        &[("Engine.upk", pkg_bytes.as_slice())],
+        IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+    )
+    .unwrap();
+    let mut vm = Vm::new(ObjectSpace::new(), defs, Rc::new(AttributeSystem::new_empty()), ParityMode::Off)
+        .with_stub_policy(StubPolicy::refuse_all());
+    SkeletalMeshes::install(&mut vm, Box::new(ToySkel)).unwrap();
+
+    let obj_cls = vm.find_class("Engine.Object").unwrap();
+    let skel_cls = vm.find_class("Engine.SkeletalMesh").unwrap();
+    let mesh = vm
+        .defs
+        .find(&mut vm.space, &ow_core::ObjectPath::parse("Engine.ToyMesh").unwrap())
+        .unwrap()
+        .unwrap();
+    let phys_cls = vm.space.classes.define("Engine.RB_BodyInstance", Some(obj_cls), vec![]).unwrap();
+    let scale_decl = PropertyDecl::new(vm.space.names.intern("Scale"), PropKind::Float);
+    let atom_ty = vm.space.classes.define_struct("Core.Object.BoneAtom", None, vec![scale_decl]).unwrap();
+    let decl = |vm: &mut Vm, name: &str, kind: PropKind| PropertyDecl::new(vm.space.names.intern(name), kind);
+    let comp_props = vec![
+        decl(&mut vm, "SkeletalMesh", PropKind::Object { class: skel_cls }),
+        decl(&mut vm, "PhysicsAssetInstance", PropKind::Object { class: phys_cls }),
+        decl(&mut vm, "BoneVisibilityStates", PropKind::Array(Box::new(PropKind::Byte { enum_: None }))),
+        decl(&mut vm, "SpaceBases", PropKind::Array(Box::new(PropKind::Struct(atom_ty)))),
+    ];
+    let skel_comp_cls = vm.space.classes.define("Test.HideBoneComp", Some(obj_cls), comp_props).unwrap();
+    let comp = vm.space.alloc(skel_comp_cls, "Comp", None, ow_object::heap::Origin::Runtime).unwrap();
+    let set_field = |vm: &mut Vm, o: ObjRef, name: &str, v: Value| {
+        let c = vm.space.heap.get(o).unwrap().class;
+        let p = vm.space.prop(c, name).unwrap();
+        vm.space.write(o, PropAddr::scalar(p), v).unwrap();
+    };
+    let get_field = |vm: &Vm, o: ObjRef, name: &str| -> Value {
+        let c = vm.space.heap.get(o).unwrap().class;
+        let p = vm.space.prop(c, name).unwrap();
+        vm.space.read(o, PropAddr::scalar(p)).unwrap().clone()
+    };
+    set_field(&mut vm, comp, "SkeletalMesh", Value::Object(Some(mesh)));
+    let mk_atom = |s: f32| Value::Struct(Rc::new(StructValue { ty: atom_ty, fields: vec![Value::Float(s)] }));
+    set_field(&mut vm, comp, "SpaceBases", Value::array(vec![mk_atom(1.0), mk_atom(1.0), mk_atom(1.0), mk_atom(1.0)]));
+
+    // 1. Unknown bone name -> no-op, zero writes.
+    let miss = vm.space.names.intern("NoSuchBone");
+    let w0 = vm.space.heap.committed_writes();
+    hide_bone_by_name(&mut vm, comp, miss, 0).unwrap();
+    assert_eq!(vm.space.heap.committed_writes(), w0, "miss writes nothing");
+
+    // 2. Hide Arm (index 1, PhysBodyOption = 0): Arm=2, Hand(parent=1)=0, Root=1, Leg=1; SpaceBases[1].Scale=0.0.
+    let arm = vm.space.names.intern("Arm");
+    hide_bone_by_name(&mut vm, comp, arm, 0).unwrap();
+    assert_eq!(
+        get_field(&vm, comp, "BoneVisibilityStates"),
+        Value::array(vec![Value::Byte(1), Value::Byte(2), Value::Byte(0), Value::Byte(1)])
+    );
+    let scales: Vec<f32> = get_field(&vm, comp, "SpaceBases")
+        .elements()
+        .unwrap()
+        .iter()
+        .map(|v| match v {
+            Value::Struct(s) => match s.fields[0] {
+                Value::Float(f) => f,
+                _ => panic!(),
+            },
+            _ => panic!(),
+        })
+        .collect();
+    assert_eq!(scales, vec![1.0, 0.0, 1.0, 1.0]);
+
+    // 3. Hide Leg (index 3, PhysBodyOption = 1, PhysicsAssetInstance == None): preserves Arm/Hand, sets Leg=2.
+    let leg = vm.space.names.intern("Leg");
+    hide_bone_by_name(&mut vm, comp, leg, 1).unwrap();
+    assert_eq!(
+        get_field(&vm, comp, "BoneVisibilityStates"),
+        Value::array(vec![Value::Byte(1), Value::Byte(2), Value::Byte(0), Value::Byte(2)])
+    );
+
+    // 4. PhysBodyOption != 0 with PhysicsAssetInstance != None -> LayerAbsent(PHYSICS_LAYER), zero writes!
+    let phys = vm.space.alloc(phys_cls, "PhysInst", None, ow_object::heap::Origin::Runtime).unwrap();
+    set_field(&mut vm, comp, "PhysicsAssetInstance", Value::Object(Some(phys)));
+    let root_name = vm.space.names.intern("Root");
+    let w1 = vm.space.heap.committed_writes();
+    let vis_before = get_field(&vm, comp, "BoneVisibilityStates");
+    let n = not_yet(hide_bone_by_name(&mut vm, comp, root_name, 2).map(|()| Value::None));
+    unmarked(&n, Missing::LayerAbsent(PHYSICS_LAYER), HIDE_BONE_PHYSICS);
+    assert_eq!(vm.space.heap.committed_writes(), w1, "physics refusal is write-free");
+    assert_eq!(get_field(&vm, comp, "BoneVisibilityStates"), vis_before);
+
+    // 5. Hiding Root (index 0) on a fresh component sets Root=2; children with parent == 0 stay 1 per native rule.
+    let fresh = vm.space.alloc(skel_comp_cls, "Fresh", None, ow_object::heap::Origin::Runtime).unwrap();
+    set_field(&mut vm, fresh, "SkeletalMesh", Value::Object(Some(mesh)));
+    hide_bone_by_name(&mut vm, fresh, root_name, 0).unwrap();
+    assert_eq!(
+        get_field(&vm, fresh, "BoneVisibilityStates"),
+        Value::array(vec![Value::Byte(2), Value::Byte(1), Value::Byte(1), Value::Byte(1)])
+    );
+
+    // 6. Unloaded / short-slot stand-in component refuses LayerAbsent(DEFS_LAYER) instead of Heap(SlotOutOfRange).
+    let stand_in = vm
+        .space
+        .alloc_stand_in(skel_comp_cls, "ShortComp", ow_object::heap::Origin::Default { class: skel_comp_cls })
+        .unwrap();
+    let w2 = vm.space.heap.committed_writes();
+    let n = not_yet(hide_bone_by_name(&mut vm, stand_in, arm, 0).map(|()| Value::None));
+    assert_eq!(n.missing, Missing::LayerAbsent(DEFS_LAYER), "{n}");
+    assert_eq!(vm.space.heap.committed_writes(), w2, "stand-in refusal is write-free");
+
+    // 7. Malformed `SpaceBases` (non-array) and malformed `BoneAtom.Scale` (Int instead of Float) return VmError::Script
+    //    write-free instead of being silently ignored.
+    let bad_sb_props = vec![
+        decl(&mut vm, "SkeletalMesh", PropKind::Object { class: skel_cls }),
+        decl(&mut vm, "BoneVisibilityStates", PropKind::Array(Box::new(PropKind::Byte { enum_: None }))),
+        decl(&mut vm, "SpaceBases", PropKind::Int),
+    ];
+    let bad_sb_cls = vm.space.classes.define("Test.BadSpaceBasesComp", Some(obj_cls), bad_sb_props).unwrap();
+    let bad_sb = vm.space.alloc(bad_sb_cls, "BadSB", None, ow_object::heap::Origin::Runtime).unwrap();
+    set_field(&mut vm, bad_sb, "SkeletalMesh", Value::Object(Some(mesh)));
+    let w3 = vm.space.heap.committed_writes();
+    assert!(matches!(hide_bone_by_name(&mut vm, bad_sb, arm, 0), Err(VmError::Script { .. })));
+    assert_eq!(vm.space.heap.committed_writes(), w3, "malformed SpaceBases is write-free");
+
+    let bad_scale_decl = PropertyDecl::new(vm.space.names.intern("Scale"), PropKind::Int);
+    let bad_atom_ty = vm.space.classes.define_struct("Test.BadBoneAtom", None, vec![bad_scale_decl]).unwrap();
+    let bad_atom_props = vec![
+        decl(&mut vm, "SkeletalMesh", PropKind::Object { class: skel_cls }),
+        decl(&mut vm, "BoneVisibilityStates", PropKind::Array(Box::new(PropKind::Byte { enum_: None }))),
+        decl(&mut vm, "SpaceBases", PropKind::Array(Box::new(PropKind::Struct(bad_atom_ty)))),
+    ];
+    let bad_atom_cls = vm.space.classes.define("Test.BadBoneAtomComp", Some(obj_cls), bad_atom_props).unwrap();
+    let bad_atom_comp = vm.space.alloc(bad_atom_cls, "BadAtom", None, ow_object::heap::Origin::Runtime).unwrap();
+    set_field(&mut vm, bad_atom_comp, "SkeletalMesh", Value::Object(Some(mesh)));
+    let mk_bad_atom = || Value::Struct(Rc::new(StructValue { ty: bad_atom_ty, fields: vec![Value::Int(1)] }));
+    set_field(&mut vm, bad_atom_comp, "SpaceBases", Value::array(vec![mk_bad_atom(), mk_bad_atom()]));
+    let w4 = vm.space.heap.committed_writes();
+    assert!(matches!(hide_bone_by_name(&mut vm, bad_atom_comp, arm, 0), Err(VmError::Script { .. })));
+    assert_eq!(vm.space.heap.committed_writes(), w4, "malformed BoneAtom.Scale is write-free");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md` §1.2 + `DefStore::is_skipped_or_inherited` regressions:
+/// - `Actor.AttachComponent` on an already-attached `SkeletalMeshComponent` nested inside a prior owner's
+///   `SkeletalMeshComponent.Attachments` removes it from `Attachments`, clears `ParentAnimComponent = None`, clears
+///   `bAttached` and any stale non-zero `Scene`, sets `Owner = target`, and appends to `target.Components`.
+/// - Direct and archetype-inherited decode skips (`DefStore::is_skipped_or_inherited`) on `SkeletalMesh`
+///   (`HideBoneByName`), `bAttached` (`AttachComponent`), and `bOwnerNoSee` (`SetOwnerNoSee`) refuse write-free as
+///   typed `NotRead`.
+#[test]
+fn attach_component_detaches_nested_skeletal_attachments_and_refuses_decode_skips() {
+    use ow_object::layout::{PropKind, PropertyDecl};
+    use ow_package::testkit::reflect::toy_array_of;
+    use ow_package::testkit::{Export, ints};
+
+    // 1. Nested skeletal `Attachments` + `ParentAnimComponent` cleanup + stale `Scene` clear.
+    let mut x = fx(ParityMode::Off, true);
+    let obj_cls = x.vm.find_class("Engine.Object").unwrap();
+    let skel_base = x.vm.find_class("Engine.SkeletalMeshComponent").unwrap();
+    let att_decl = PropertyDecl::new(x.vm.space.names.intern("Component"), PropKind::Object { class: obj_cls });
+    let att_ty = x.vm.space.classes.define_struct("Engine.Attachment", None, vec![att_decl]).unwrap();
+    let skel_ext_p = vec![
+        PropertyDecl::new(
+            x.vm.space.names.intern("Attachments"),
+            PropKind::Array(Box::new(PropKind::Struct(att_ty))),
+        ),
+        PropertyDecl::new(x.vm.space.names.intern("ParentAnimComponent"), PropKind::Object { class: skel_base }),
+    ];
+    let skel_ext_cls = x.vm.space.classes.define("Test.NestedSkelComp", Some(skel_base), skel_ext_p).unwrap();
+
+    let old_owner = x.obj("Engine.Actor");
+    let new_owner = x.obj("Engine.Actor");
+    let host_skel = x.vm.space.alloc(skel_ext_cls, "HostSkel", None, ow_object::heap::Origin::Runtime).unwrap();
+    let child_skel = x.vm.space.alloc(skel_ext_cls, "ChildSkel", None, ow_object::heap::Origin::Runtime).unwrap();
+    let sibling = x.obj("Engine.SkeletalMeshComponent");
+    let mk_att = |o: ObjRef| Value::Struct(Rc::new(StructValue { ty: att_ty, fields: vec![Value::Object(Some(o))] }));
+    x.set(host_skel, "Attachments", Value::array(vec![mk_att(sibling), mk_att(child_skel)]));
+    x.set(old_owner, "Components", Value::array(vec![Value::Object(Some(host_skel))]));
+    x.set(child_skel, "bAttached", Value::Bool(true));
+    x.set(child_skel, "Owner", Value::Object(Some(old_owner)));
+    x.set(child_skel, "ParentAnimComponent", Value::Object(Some(host_skel)));
+    x.with_scene(child_skel);
+
+    attach_component(&mut x.vm, new_owner, Some(child_skel)).unwrap();
+    assert_eq!(x.get(host_skel, "Attachments"), Value::array(vec![mk_att(sibling)]), "removed from nested Attachments");
+    assert_eq!(x.get(child_skel, "ParentAnimComponent"), Value::Object(None), "ParentAnimComponent cleared");
+    assert_eq!(x.get(child_skel, "bAttached"), Value::Bool(false));
+    assert!(is_zero(&x.get(child_skel, "Scene"), "test").unwrap(), "stale Scene cleared on detach");
+    assert_eq!(x.get(child_skel, "Owner"), Value::Object(Some(new_owner)));
+    assert_eq!(x.get(new_owner, "Components"), Value::array(vec![Value::Object(Some(child_skel))]));
+
+    // 2. Direct & archetype-inherited decode skips on SkeletalMesh, bAttached, and bOwnerNoSee -> NotRead!
+    let dir = std::env::temp_dir().join(format!(
+        "ow-inventory-attach-skips-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let pkg = {
+        let mut t = ScriptToy::with_imports(&IMPORTS);
+        let obj = t.class("Object", 0);
+        let ptr = toy_struct(&mut t, obj, "Pointer", None);
+        t.prop("Int", ptr, "Dummy", 0, 0);
+        let actor_c = t.class("Actor", obj);
+        t.prop("Bool", actor_c, "bDeleteMe", 0, 0);
+        toy_array_of(&mut t, actor_c, "Components", "Object", obj);
+        let comp_c = t.class("SkeletalMeshComponent", obj);
+        t.prop("Object", comp_c, "SkeletalMesh", 0, obj);
+        t.prop("Object", comp_c, "Owner", 0, actor_c);
+        t.prop("Struct", comp_c, "Scene", 0, ptr);
+        t.prop("Bool", comp_c, "bAttached", 0, 0);
+        t.prop("Bool", comp_c, "bNeedsReattach", 0, 0);
+        t.prop("Bool", comp_c, "bNeedsUpdateTransform", 0, 0);
+        t.prop("Bool", comp_c, "bOwnerNoSee", 0, 0);
+
+        let mut add_pair = |name: &str, prop_name: &str| {
+            let mut body = ints(&[0]);
+            body.extend(t.p.tag(prop_name, "IntProperty", &ints(&[1, 2])));
+            body.extend_from_slice(&t.none);
+            let arch = t.p.add_export(comp_c, &format!("{name}_Direct"), body);
+            let mut child_body = ints(&[0]);
+            child_body.extend_from_slice(&t.none);
+            let mut child = Export::new(comp_c, &format!("{name}_Inherited"), child_body);
+            child.archetype = arch;
+            t.p.add_export_with(child);
+        };
+        add_pair("SkipMesh", "SkeletalMesh");
+        add_pair("SkipAttached", "bAttached");
+        add_pair("SkipNoSee", "bOwnerNoSee");
+        t.build()
+    };
+    let defs = DefStore::from_synthetic(&dir, &[("Engine.upk", pkg.as_slice())], IdentityPolicy::FirstInScanOrder, ParityMode::Off).unwrap();
+    let mut vm = Vm::new(ObjectSpace::new(), defs, Rc::new(AttributeSystem::new_empty()), ParityMode::Off);
+    add_empty_scene(&mut vm).unwrap();
+    let actor_cls = vm.find_class("Engine.Actor").unwrap();
+    let actor = vm.space.alloc(actor_cls, "A", None, ow_object::heap::Origin::Runtime).unwrap();
+    let bone = vm.space.names.intern("Arm");
+    for suffix in ["Direct", "Inherited"] {
+        let c_mesh = vm.defs.find(&mut vm.space, &ow_core::ObjectPath::parse(&format!("Engine.SkipMesh_{suffix}")).unwrap()).unwrap().unwrap();
+        let err = hide_bone_by_name(&mut vm, c_mesh, bone, 0).unwrap_err();
+        assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead && n.what.contains("SkeletalMesh")), "{suffix}: {err:?}");
+
+        let c_att = vm.defs.find(&mut vm.space, &ow_core::ObjectPath::parse(&format!("Engine.SkipAttached_{suffix}")).unwrap()).unwrap().unwrap();
+        let err = attach_component(&mut vm, actor, Some(c_att)).unwrap_err();
+        assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead && n.what.contains("bAttached")), "{suffix}: {err:?}");
+
+        let c_ns = vm.defs.find(&mut vm.space, &ow_core::ObjectPath::parse(&format!("Engine.SkipNoSee_{suffix}")).unwrap()).unwrap().unwrap();
+        let err = plan_owner_no_see(&vm, c_ns, true, "SetOwnerNoSee").unwrap_err();
+        assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead && n.what.contains("bOwnerNoSee")), "{suffix}: {err:?}");
+    }
+    drop(vm);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Sol r1 Finding 4: when `old_owner.Components` directly contains `component`, `Actor.AttachComponent` finishes
+/// detaching there without scanning `AllComponents` or unrelated `SkeletalMeshComponent.Attachments` (so an unrelated
+/// unloaded `SkeletalMeshComponent` on `old_owner` does not block direct reattachment).
+#[test]
+fn sol_r1_direct_reattach_skips_unrelated_unloaded_skeletal_components() {
+    use ow_object::layout::{PropKind, PropertyDecl};
+    use ow_package::testkit::ints;
+    use ow_package::testkit::reflect::toy_array_of;
+
+    let dir = std::env::temp_dir().join(format!(
+        "ow-inventory-direct-reattach-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let pkg = {
+        let mut t = ScriptToy::with_imports(&IMPORTS);
+        let obj = t.class("Object", 0);
+        let ptr = toy_struct(&mut t, obj, "Pointer", None);
+        t.prop("Int", ptr, "Dummy", 0, 0);
+        let actor_c = t.class("Actor", obj);
+        t.prop("Bool", actor_c, "bDeleteMe", 0, 0);
+        toy_array_of(&mut t, actor_c, "Components", "Object", obj);
+        toy_array_of(&mut t, actor_c, "AllComponents", "Object", obj);
+        let comp_c = t.class("SkeletalMeshComponent", obj);
+        t.prop("Object", comp_c, "Owner", 0, actor_c);
+        t.prop("Object", comp_c, "OtherComp", 0, comp_c);
+        t.prop("Struct", comp_c, "Scene", 0, ptr);
+        t.prop("Bool", comp_c, "bAttached", 0, 0);
+        t.prop("Bool", comp_c, "bNeedsReattach", 0, 0);
+        t.prop("Bool", comp_c, "bNeedsUpdateTransform", 0, 0);
+        // Holder export with a reference to an unloaded SkeletalMeshComponent.
+        let mut cold_body = ints(&[0]);
+        cold_body.extend_from_slice(&t.none);
+        let cold_idx = t.p.add_export(comp_c, "ColdUnrelatedSkel", cold_body);
+        let mut holder_body = ints(&[0]);
+        holder_body.extend(t.p.object_tag("OtherComp", cold_idx));
+        holder_body.extend_from_slice(&t.none);
+        t.p.add_export(comp_c, "RefHolder", holder_body);
+        t.build()
+    };
+    let defs = DefStore::from_synthetic(&dir, &[("Engine.upk", pkg.as_slice())], IdentityPolicy::FirstInScanOrder, ParityMode::Off).unwrap();
+    let mut vm = Vm::new(ObjectSpace::new(), defs, Rc::new(AttributeSystem::new_empty()), ParityMode::Off);
+    add_empty_scene(&mut vm).unwrap();
+
+    let actor_cls = vm.find_class("Engine.Actor").unwrap();
+    let skel_cls = vm.find_class("Engine.SkeletalMeshComponent").unwrap();
+    // Create an unloaded handle for `Engine.ColdUnrelatedSkel` by loading `RefHolder` (which references it lazily).
+    let holder = vm.defs.find(&mut vm.space, &ow_core::ObjectPath::parse("Engine.RefHolder").unwrap()).unwrap().unwrap();
+    let owner_p = vm.space.prop(skel_cls, "Owner").unwrap();
+    let other_p = vm.space.prop(skel_cls, "OtherComp").unwrap();
+    let Value::Object(Some(unloaded_skel)) = *vm.space.read(holder, ow_object::ids::PropAddr::scalar(other_p)).unwrap() else {
+        panic!("expected lazy ref to ColdUnrelatedSkel");
+    };
+    assert!(vm.defs.is_unloaded(&vm.space, unloaded_skel));
+
+    // Attach `comp` directly on `old_owner.Components` alongside `unloaded_skel`, and also list `unloaded_skel` in
+    // `AllComponents`. Reattaching `comp` to `new_owner` must succeed without touching `unloaded_skel`!
+    let old_owner = vm.space.alloc(actor_cls, "OldOwner", None, ow_object::heap::Origin::Runtime).unwrap();
+    let new_owner = vm.space.alloc(actor_cls, "NewOwner", None, ow_object::heap::Origin::Runtime).unwrap();
+    let comp = vm.space.alloc(skel_cls, "MovedComp", None, ow_object::heap::Origin::Runtime).unwrap();
+    let p_comps = vm.space.prop(actor_cls, "Components").unwrap();
+    let p_all = vm.space.prop(actor_cls, "AllComponents").unwrap();
+    let p_att = vm.space.prop(skel_cls, "bAttached").unwrap();
+    vm.space.write(old_owner, ow_object::ids::PropAddr::scalar(p_comps), Value::array(vec![Value::Object(Some(comp)), Value::Object(Some(unloaded_skel))])).unwrap();
+    vm.space.write(old_owner, ow_object::ids::PropAddr::scalar(p_all), Value::array(vec![Value::Object(Some(unloaded_skel))])).unwrap();
+    vm.space.write(comp, ow_object::ids::PropAddr::scalar(p_att), Value::Bool(true)).unwrap();
+    vm.space.write(comp, ow_object::ids::PropAddr::scalar(owner_p), Value::Object(Some(old_owner))).unwrap();
+
+    // Ensure the class table has an Attachments property on a subclass so we know the scan path wasn't skipped merely
+    // due to missing properties.
+    let _extra = vm.space.classes.define(
+        "Test.Unused",
+        Some(skel_cls),
+        vec![PropertyDecl::new(vm.space.names.intern("Extra"), PropKind::Int)],
+    ).unwrap();
+
+    let loads_before = vm.defs.load_transitions();
+    attach_component(&mut vm, new_owner, Some(comp)).unwrap();
+    assert_eq!(vm.defs.load_transitions(), loads_before, "direct reattach must not load unrelated skeletal mesh");
+    assert!(vm.defs.is_unloaded(&vm.space, unloaded_skel), "unrelated skeletal mesh stays unloaded");
+    assert_eq!(
+        *vm.space.read(old_owner, ow_object::ids::PropAddr::scalar(p_comps)).unwrap(),
+        Value::array(vec![Value::Object(Some(unloaded_skel))])
+    );
+    assert_eq!(
+        *vm.space.read(new_owner, ow_object::ids::PropAddr::scalar(p_comps)).unwrap(),
+        Value::array(vec![Value::Object(Some(comp))])
+    );
+    assert_eq!(*vm.space.read(comp, ow_object::ids::PropAddr::scalar(owner_p)).unwrap(), Value::Object(Some(new_owner)));
+
+    drop(vm);
+    let _ = std::fs::remove_dir_all(&dir);
 }

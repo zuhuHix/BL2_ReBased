@@ -895,8 +895,9 @@ fn parent_outer_backreference_dedups_and_distribution_outer_preflights_write_fre
 /// decode-skipped properties on a `new` template refuse write-free with `Missing::NotRead`, and an owned component
 /// whose class layout is undefined refuses write-free with `NotPorted(NEW_CLASSIFY_NOT_LOADED)`.
 #[test]
-fn skipped_template_properties_and_undefined_subobject_class_refuse_write_free() {
-    // 1. Direct cooked decode skip on `Count`.
+fn skipped_template_properties_propagate_taint_and_undefined_subobject_class_refuses_write_free() {
+    // 1. Direct cooked decode skip on `Count`: per #927 (`inherit_skipped_taints_from_template`), `new` copies the
+    //    template and propagates the per-slot skipped taint onto the constructed object.
     {
         let mut r = run(ParityMode::Off);
         r.built("Core.Plain");
@@ -908,14 +909,19 @@ fn skipped_template_properties_and_undefined_subobject_class_refuse_write_free()
             .unwrap();
         let foo = r.object("Core.Foo");
         let f = r.vm.find_function("Core.Foo.MakePlain").unwrap();
-        let before = r.marks();
-        let n = not_yet(r.vm.call(f, Some(foo), vec![Value::Object(Some(skipped))]));
-        assert_eq!(n.missing, Missing::NotRead);
-        assert!(n.what.contains("Count"), "{n:?}");
-        assert_eq!(r.marks(), before, "direct decode-skip refusal must be write-free");
+        let made = match r.vm.call(f, Some(foo), vec![Value::Object(Some(skipped))]).unwrap().ret {
+            Value::Object(Some(o)) => o,
+            other => panic!("expected constructed Plain object, got {other:?}"),
+        };
+        let plain_cls = r.vm.space.heap.get(made).unwrap().class;
+        let p_count = r.vm.space.prop(plain_cls, "Count").unwrap();
+        assert!(
+            r.vm.defs.is_skipped_or_inherited(&r.vm.space, made, p_count),
+            "direct decode-skip taint on Count must propagate to constructed copy"
+        );
     }
 
-    // 2. Cooked archetype-inherited decode skip on `Count`.
+    // 2. Cooked archetype-inherited decode skip on `Count` propagates to constructed copy.
     {
         let mut r = run(ParityMode::Off);
         r.built("Core.Plain");
@@ -927,11 +933,16 @@ fn skipped_template_properties_and_undefined_subobject_class_refuse_write_free()
             .unwrap();
         let foo = r.object("Core.Foo");
         let f = r.vm.find_function("Core.Foo.MakePlain").unwrap();
-        let before = r.marks();
-        let n = not_yet(r.vm.call(f, Some(foo), vec![Value::Object(Some(inh))]));
-        assert_eq!(n.missing, Missing::NotRead);
-        assert!(n.what.contains("Count"), "{n:?}");
-        assert_eq!(r.marks(), before, "cooked inherited decode-skip refusal must be write-free");
+        let made = match r.vm.call(f, Some(foo), vec![Value::Object(Some(inh))]).unwrap().ret {
+            Value::Object(Some(o)) => o,
+            other => panic!("expected constructed Plain object, got {other:?}"),
+        };
+        let plain_cls = r.vm.space.heap.get(made).unwrap().class;
+        let p_count = r.vm.space.prop(plain_cls, "Count").unwrap();
+        assert!(
+            r.vm.defs.is_skipped_or_inherited(&r.vm.space, made, p_count),
+            "archetype-inherited decode-skip taint on Count must propagate to constructed copy"
+        );
     }
 
     // 3. Derived export with clean whole-slot override on `Count` clears ancestor taint and constructs cleanly.
@@ -950,6 +961,12 @@ fn skipped_template_properties_and_undefined_subobject_class_refuse_write_free()
             Value::Object(Some(o)) => o,
             other => panic!("expected constructed Plain object, got {other:?}"),
         };
+        let plain_cls = r.vm.space.heap.get(made).unwrap().class;
+        let p_count = r.vm.space.prop(plain_cls, "Count").unwrap();
+        assert!(
+            !r.vm.defs.is_skipped_or_inherited(&r.vm.space, made, p_count),
+            "clean override on Count must leave constructed copy untainted"
+        );
         let count_slot = r.slot(made, "Count");
         assert_eq!(r.vm.space.heap.get(made).unwrap().slots[count_slot], Value::Int(42));
     }
