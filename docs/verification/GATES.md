@@ -155,6 +155,25 @@ fallback only when the slot is known to have no source link — refusing/deferri
 evaluating arguments). No code changed in this
 branch, so no measured number on `main` moved. UNVERIFIED in game. Decision `2026-12-05-118`.
 
+**ANALYST-STANCE-AND-DEATH-TOSS-GAPS (2026-12-05, pc-hummer, docs only, on docs/native-stance-and-death-toss-gaps from main 221bff25f):**
+AI-assisted (Antigravity). Decision `2026-12-05-90` and `NATIVE_STANCE_AND_DEATH_TOSS_GAPS.md` analyze the 12 listed
+`NotRead` paths across `crates/ow-combat/src/stance.rs` (6) and `crates/ow-combat/src/death/toss.rs` (6) for follow-up
+implementer lanes (docs-only; runtime refusals remain present on `main` until an implementer PR lands, and all
+binary-derived rules are UNVERIFIED in the running game): (1) `WillowPawn.SetStance` aim-disable rotation branch copies
+`Pawn.DesiredRotation = Pawn.Rotation` and invokes `Controller.SetRotation(Pawn.Rotation)` preserving all landed
+`Actor.SetRotation` outcomes (`bDeleteMe`/static/immovable rejection, equal-rotation early success before
+attachment/collision checks, and collision/attachment refusals); (2) `WillowAIPawn.SetStance` (shared by
+`WillowAIPawn`, `WillowAICranePawn`, `DeployableTurretActor`) runs four post-base hooks after base returns `true`
+(Hook 1 `bAllowMovementDodges` + parent-walked `MovementDodgeTime` `DoMovementDodge` timer via 15-bit `rand()`, Hook 2
+`MyWillowMind.FacingPolicy = 1`, Hook 3 `SMComponent.StopAny()` only on active `SpecialMove_Turn` noting `StopAny` is
+already bound as a presentation no-op in `death.rs:75-86`, Hook 4 `GetNavigationHandle()` navmesh refresh with
+on-demand `ClientNavigationHandle` creation on `NM_Client`, classifying absent timer/special-move/navmesh layers as
+`LayerAbsent` and documenting `OnExitStance`/`OnEnterStance` post-event `after_partial_writes` handling); and (3) zero
+package or on-demand asset loads across stance and loot-toss routines (distinct from Hook 4's on-demand client
+navigation-handle creation on `NM_Client`), reclassifying all 9 residency/CDO/cross-crate boundaries (`stance.rs`
+`NOT_LOADED`/`CRATE_OWNED` and `death/toss.rs` `resident`) from `NotRead` to `LayerAbsent` (`ow-defs` /
+`ow-behavior`). Docs only; no Rust build or code edits run.
+
 **ANALYST-AI-FACTORY-RETURN-AIDEF (2026-12-05, pc-hummer, docs only, on docs/native-ai-factory-return-aidef from main
 36afe723):** AI-assisted (Antigravity). Addendum in NATIVE_AI_CLEAR_STATE.md section 1.6 records the analysis for the
 pre-landing integration blocker observed when combining `#906` (`ClearState` `NodeList` guard) with an earlier revision
