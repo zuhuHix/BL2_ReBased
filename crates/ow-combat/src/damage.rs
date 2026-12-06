@@ -896,7 +896,10 @@ fn adjust_damage_stages(
     // (shield pool, hit-region tracker, protection timer, and `pipeline.DamageSummary` with `FinalDamage` populated)
     // before committing any stage or drawing RNG (review r2 of #822, item 2).
     if vm.parity == ParityMode::Off {
-        let shield_runs_hook = shield_plan.as_ref().is_some_and(|p| p.runs_post_stamp_hook);
+        let shield_runs_hook = match &shield_plan {
+            Some(p) => crate::shield_stage::will_dispatch_callback(vm, p)?,
+            None => false,
+        };
         // Spec §3.3 (HR2): when `commit_shield` will run a synchronous `ShieldPrimedStateChanged` (or custom)
         // callback while any enabled `SeqEvent_TakeHitRegionDamage` listener with a `WorldInfo` exists on `victim`
         // (independent of the outer hit's `MinDamageAmount`, damage type/definition, hit region, or `bPlayerOnly`

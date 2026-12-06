@@ -98,8 +98,6 @@ pub struct ShieldPlan {
     pub absorbed: f32,
     pub dealt: f32,
     pub carry: f32,
-    /// Whether `commit_shield` will synchronously invoke `ShieldPostStampHookOff` (`ShieldPrimedStateChanged`).
-    pub runs_post_stamp_hook: bool,
     pub severity_percent: Option<f32>,
     pub recent_damage: Option<(ObjRef, PropId, Value)>,
     pub resist_notify: NotifyAction,
@@ -356,6 +354,17 @@ fn preflight_commit(vm: &Vm, pool: ObjRef, new_value: f32) -> Result<Option<f32>
     Ok(Some(stored_current))
 }
 
+/// Recomputes against live VM state whether [`commit_shield`] will dispatch a synchronous post-stamp callback
+/// (`ShieldPrimedStateChanged` or a custom `ShieldPostStampHookOff` hook). Called during Stage 15 write-free
+/// preflight (after Stage 11 attribute resolvers have finished) so the prediction cannot go stale.
+pub(crate) fn will_dispatch_callback(vm: &Vm, plan: &ShieldPlan) -> Result<bool, VmError> {
+    let stored_current = match plan.pool {
+        Some(pool) if plan.write_pool => preflight_commit(vm, pool, plan.new_value)?,
+        _ => None,
+    };
+    pool_will_dispatch_callback(vm, plan.pool, stored_current)
+}
+
 /// Dry-runs [`commit_shield`]'s preconditions before any stage commits (review r2 of #822, item 2; #827; #829; #831;
 /// #833).
 pub fn check_commit(vm: &Vm, plan: &ShieldPlan) -> Result<(), VmError> {
@@ -424,8 +433,7 @@ pub fn plan_shield(
     if let Some(p) = pool
         && shield <= 0.0
     {
-        let stored_current = preflight_commit(vm, p, shield)?;
-        let runs_post_stamp_hook = pool_will_dispatch_callback(vm, Some(p), stored_current)?;
+        preflight_commit(vm, p, shield)?;
         return Ok(Some(ShieldPlan {
             pool: Some(p),
             new_value: shield,
@@ -433,7 +441,6 @@ pub fn plan_shield(
             absorbed: 0.0,
             dealt: 0.0,
             carry: damage,
-            runs_post_stamp_hook,
             severity_percent: None,
             recent_damage: None,
             resist_notify: NotifyAction::None,
@@ -452,11 +459,13 @@ pub fn plan_shield(
     // Shield-penetration roll (#831, section 2): on `true`, skip absorption, RecentDamage, NotifyRecentDamage, and
     // OnShieldDepleted, leave IncomingDamage unchanged, and still call SetShieldStrength(S_before) when a pool exists.
     if should_penetrate_shields(vm, source, instigator)? {
-        let (write_pool, stored_current) = match pool {
-            Some(p) => (true, preflight_commit(vm, p, shield)?),
-            None => (false, None),
+        let write_pool = match pool {
+            Some(p) => {
+                preflight_commit(vm, p, shield)?;
+                true
+            }
+            None => false,
         };
-        let runs_post_stamp_hook = pool_will_dispatch_callback(vm, pool, stored_current)?;
         return Ok(Some(ShieldPlan {
             pool,
             new_value: shield,
@@ -464,7 +473,6 @@ pub fn plan_shield(
             absorbed: 0.0,
             dealt: 0.0,
             carry: damage,
-            runs_post_stamp_hook,
             severity_percent: None,
             recent_damage: None,
             resist_notify: NotifyAction::None,
@@ -557,7 +565,6 @@ pub fn plan_shield(
     } else {
         (None, None, NotifyAction::None)
     };
-    let runs_post_stamp_hook = pool_will_dispatch_callback(vm, pool, stored_current)?;
     // Depletion is gated on requested `new_value <= 0.0` (#829, section 3), even if `MinValue > 0` clamps `s_after`
     // above 0; conversely, integer truncation storing 0 for a positive request does NOT fire depletion.
     let (depleted, depletion_input) = if new_value <= 0.0 {
@@ -575,7 +582,6 @@ pub fn plan_shield(
         absorbed,
         dealt,
         carry,
-        runs_post_stamp_hook,
         severity_percent,
         recent_damage,
         resist_notify,
