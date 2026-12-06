@@ -563,6 +563,28 @@ begin-play, actor play-initialization, and actor initialization routing (`bReset
 through `NavListStart..PylonListEnd`), and reclassifies remaining engine-subsystem / loader pending items from `NotRead`
 to `LayerAbsent`. No code changed, so no measured number moved. UNVERIFIED in game. Decision `2026-12-05-49`.
 
+**ANALYST-INVENTORY-DEFINITION-GAPS (2026-12-05, pc-hummer, docs only, on docs/native-inventory-definition-gaps from main 36afe7232):**
+AI-assisted (Antigravity). NATIVE_INVENTORY_DEFINITION_GAPS.md settles all ten remaining `NotRead` sites in
+`crates/ow-inventory/src/definition.rs` (zero `NotRead`s remaining in that module) from whole-package and
+whole-executable class censuses (15 native `Engine.WillowInventory` classes, 12 native plus 3 script-only
+`Engine.WillowInventoryDefinition` classes, zero script overrides across all 9 cooked script UPKs):
+(1) `GetInventoryDefinition` and `GetManufacturer` dispatch by most-specific ancestor (`WillowWeapon` descendants
+read `DefinitionData.WeaponTypeDefinition`/`ManufacturerDefinition`, `WillowItem` descendants read
+`DefinitionData.ItemDefinition`/`ManufacturerDefinition`, and `Engine.WillowInventory`, `Engine.Weapon`, and any
+other non-weapon/non-item descendant return null with no diagnostic in Off; missing weapon/item `DefinitionData`
+layout is a schema data error); (2) `ComputeMonetaryValue` delegates definition lookup to `GetInventoryDefinition`
+(null yields `0`), validates `Engine.WillowInventoryDefinition` and scalar `MonetaryValue`/`FormOfCurrency` schema
+before hydration or evaluation, truncates via the PC x86-32 signed 32-bit float-to-int rule (NaN, infinities, and out-of-range
+floats yield `-2,147,483,648`), and applies the fixed 13-entry currency cap directly to the raw `FormOfCurrency`
+byte (`0` caps at `99,999,999`, `1` at `500`, `2` through `12` at `999`, and `13` including `CURRENCY_MAX` through
+`255` return `0` unconditionally, shared with `GetCappedCurrencyAmount`); (3) `GetInventorySpaceRequirement` returns
+`1` on null definition, `0` on `MissionItemDefinition` and descendants, `0` if `bPlayerUseItemOnPickup` or
+`bAIUseItemOnPickup` is true else `1` on `UsableItemDefinition` (including `UsableCustomizationItemDefinition`,
+hydrating unloaded definitions after scalar-bool preflight; `bUseCoopRange` not checked), and `1` on all other
+`Engine.WillowInventoryDefinition` classes (shared with `Engine.WillowInventoryDefinition.GetInventorySpaceRequirement`).
+Notes cooked base class path `Engine.WillowInventoryDefinition` (`Engine.WillowInventoryDefinition.ECurrencyType`).
+No code changed, so no measured number moved. UNVERIFIED in game. Decision `2026-12-05-53`.
+
 **ANALYST-ADD-HIT-LOCATION (2026-12-05, pc-hummer, docs only, on docs/native-add-hit-location from main ef0b55b3):**
 AI-assisted (Antigravity). NATIVE_ADD_HIT_LOCATION.md supplies clean-room evidence for follow-up Off implementations on
 the final tails of Links 3/5 and Link 14: (1) `WillowAIPawn.AddHitLocation(vector)` resolves the root
