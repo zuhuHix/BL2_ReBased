@@ -269,6 +269,7 @@ The score stays 8 ok / 14 until link 4's section 5 items are in.
 1. **The preload:** may the combat world preload the starting values' definitions at set-up, as section 3 proposes (the
    threshold-attribute preload's shape)? Or is a load inside the spawn acceptable as a counted, logged write?
 2. **`AttributeStartingValuesNew`:** read the category entries' layout (lane F), or keep section 3's `NotRead`?
+   **Read since (2026-12-05, decision `2026-12-05-118`):** [NATIVE_GAMEPLAY_BALANCE_SKILLS_AND_VM_GAPS.md](NATIVE_GAMEPLAY_BALANCE_SKILLS_AND_VM_GAPS.md) section 3.2 confirms it is pure UnrealScript (`WillowPawn.GetAttributeStartingValuesFromCharacterClass`): each `WillowCharacterClassDefinition.AttributeCategory` holds a `Category` string (ignored at runtime) and an `Attributes` array of `AttributeBaseValueData`, walked per class in parent-first order right after `AttributeStartingValues`, `UNVERIFIED` in live play.
 3. **The interface value:** should the VM's dynamic cast and interface cast to an interface class yield an interface
    value? Or should the natives that declare an interface parameter (here `IsFriendlyFire`) accept an object whose class
    implements the interface? The first is closer to UnrealScript; the second is local to #798's check.
