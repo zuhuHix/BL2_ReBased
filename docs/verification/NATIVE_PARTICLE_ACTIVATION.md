@@ -394,6 +394,9 @@ compared as the raw byte 1):
    - the owner's component update;
    - the LOD method's value names;
    - the looping-sound test inside the stop-audio step, and where the start events are posted.
+   *(Read since on 2026-12-05: the scene attach/detach bodies, post-load, `UpdateTransform`, PhysX swap, `LODMethod`
+   enum names, looping-sound test, `SetTemplate(None)`, and `ActivateSystem` with `Template == None` are documented in
+   [NATIVE_PARTICLE_ACTIVATION_GAPS.md](NATIVE_PARTICLE_ACTIVATION_GAPS.md), decision `2026-12-05-68`.)*
 2. **UNVERIFIED:**
    - the flag names in section 1 and the game's values of the start-up flags;
    - the field fits, under the shifts named above;

@@ -1,8 +1,9 @@
-//! AI-assisted (Codex/GPT-6.1 Sol). INT-only Object.Localize, from the independently authored own-words
-//! NATIVE_CONTROLLER_HELPERS.md, Object.Localize. Native behavior remains UNVERIFIED against the running game.
-//! No config merger or global language is inferred here: callers supply ordered roots and explicit options.
-//! Like the existing item-card reader, files are UTF-16 (BOM selects endian, otherwise little endian), cached
-//! on first use. Unlike that reader, I/O failures other than absence are errors. Unread selected syntax is NotYet.
+//! AI-assisted (Codex/GPT-6.1 Sol; updated for full native INI rules by Antigravity, decision 2026-12-05-117).
+//! INT-only `Object.Localize`, from the independently authored own-words `NATIVE_CONTROLLER_HELPERS.md` (`Object.Localize`)
+//! and `NATIVE_LOOT_MAYA9_EQUIP_LOCALIZE_AND_BMU_GAPS.md` (section 5). Native behavior remains UNVERIFIED against the
+//! running game. No config merger or global language is inferred here: callers supply ordered roots and explicit
+//! options. Like the existing item-card reader, files are UTF-16 (BOM selects endian, otherwise little endian), cached
+//! on first use. Unlike that reader, I/O failures other than absence are errors.
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -52,7 +53,8 @@ impl Localization {
 
     pub fn get(&mut self, section: &str, key: &str, package: &str) -> Result<String, VmError> {
         if !self.ready {
-            return Ok(cut(key).to_string());
+            // Section 5.2 step 8 (UNVERIFIED in game): pre-init Localize returns KeyName directly without "###" cut.
+            return Ok(key.to_string());
         }
         // Reuse the project's package identity validation before any filesystem lookup. The additional
         // filename checks refuse Windows-invalid spellings too, including wildcard and trailing-space aliases.
@@ -184,63 +186,158 @@ fn utf16(bytes: &[u8]) -> Result<String, VmError> {
     Ok(text)
 }
 
-/// Scan only the requested section/key. Unused escapes, array keys and unfamiliar lines do not invalidate a hit.
+fn hex_nibble(u: u16) -> u16 {
+    match u {
+        0x30..=0x39 => u - 0x30,
+        0x61..=0x66 => u - 0x61 + 10,
+        0x41..=0x46 => u - 0x41 + 10,
+        _ => 0,
+    }
+}
+
+/// Splits `text` into logical lines with UE3's trailing `\\` continuation rule
+/// (`NATIVE_LOOT_MAYA9_EQUIP_LOCALIZE_AND_BMU_GAPS.md` section 5.2 step 4; UNVERIFIED in game):
+/// skips leading `\r`/`\n`, scans to `\r`/`\n`/NUL, and if a line ends with `\\`, replaces the trailing `\\` and any
+/// following `\r`, `\n`, `\t`, or NUL up to the next non-delimiter character with `' '` and merges the next line.
+fn logical_lines(text: &str) -> Vec<String> {
+    let chars: Vec<char> = text.chars().collect();
+    let n = chars.len();
+    let mut i = 0usize;
+    let mut lines = Vec::new();
+    while i < n {
+        while i < n && matches!(chars[i], '\r' | '\n') {
+            i += 1;
+        }
+        if i >= n || chars[i] == '\0' {
+            break;
+        }
+        let mut line = String::new();
+        loop {
+            while i < n && !matches!(chars[i], '\r' | '\n' | '\0') {
+                line.push(chars[i]);
+                i += 1;
+            }
+            if line.ends_with("\\\\") {
+                line.pop();
+                line.pop();
+                line.push(' ');
+                line.push(' ');
+                while i < n && matches!(chars[i], '\r' | '\n' | '\t' | '\0') {
+                    line.push(' ');
+                    i += 1;
+                }
+                if i >= n {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+        lines.push(line);
+        if i < n && chars[i] == '\0' {
+            break;
+        }
+    }
+    lines
+}
+
+/// Decodes a trimmed `.int` localization value (`NATIVE_LOOT_MAYA9_EQUIP_LOCALIZE_AND_BMU_GAPS.md` section 5.2 step 7;
+/// UNVERIFIED in game):
+/// - Quoted (`value` starts with `"`): strips the leading `"` and optional single trailing `"` when len > 1, escapes
+///   any unescaped interior `"` while preserving `\<ch>` pairs, then decodes `\\` -> `\`, `\"` -> `"`, `\n` -> LF, and
+///   any other `\<c1><c2>` as a 2-hex-digit UTF-16 code unit.
+/// - Unquoted (`value` does not start with `"`): keeps trailing `"` literal and replaces `\n` -> LF, `\r` -> CR,
+///   `\t` -> TAB in order (leaving `\\` and `\"` literal).
+fn decode_int_value(value: &str) -> String {
+    if let Some(after_open) = value.strip_prefix('"') {
+        // 1. Strip one leading `"`, and if len > 1 and ends with `"`, strip one trailing `"`.
+        let inner = after_open.strip_suffix('"').unwrap_or(after_open);
+        // 2. Preserve `\<ch>` pairs verbatim; escape unescaped interior `"`.
+        let mut escaped = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                escaped.push('\\');
+                if let Some(next) = chars.next() {
+                    escaped.push(next);
+                }
+            } else if ch == '"' {
+                escaped.push('\\');
+                escaped.push('"');
+            } else {
+                escaped.push(ch);
+            }
+        }
+        // 3. UTF-16 escape-decode loop.
+        let units: Vec<u16> = escaped.encode_utf16().collect();
+        let mut out: Vec<u16> = Vec::with_capacity(units.len());
+        let mut i = 0usize;
+        while i < units.len() {
+            let u = units[i];
+            if u == 0 || u == u16::from(b'"') {
+                break;
+            }
+            if u == u16::from(b'\\') {
+                let Some(&next) = units.get(i + 1) else {
+                    break;
+                };
+                if next == u16::from(b'\\') {
+                    out.push(u16::from(b'\\'));
+                    i += 2;
+                } else if next == u16::from(b'"') {
+                    out.push(u16::from(b'"'));
+                    i += 2;
+                } else if next == u16::from(b'n') {
+                    out.push(u16::from(b'\n'));
+                    i += 2;
+                } else {
+                    let c2 = units.get(i + 2).copied().unwrap_or(0);
+                    out.push((hex_nibble(next) << 4) | hex_nibble(c2));
+                    i = (i + 3).min(units.len());
+                }
+            } else {
+                out.push(u);
+                i += 1;
+            }
+        }
+        String::from_utf16_lossy(&out)
+    } else {
+        // Unquoted branch on `.int` localization files: expand `\n`, `\r`, `\t` only.
+        value.replace("\\n", "\n").replace("\\r", "\r").replace("\\t", "\t")
+    }
+}
+
+/// Scans `text` (an `.int` localization file) using native localization `.int` parsing rules
+/// (`NATIVE_LOOT_MAYA9_EQUIP_LOCALIZE_AND_BMU_GAPS.md` sections 5.1–5.2; UNVERIFIED in game):
+/// - whole-file `%` -> `` ` `` replacement before line splitting;
+/// - trailing `\\` line continuation;
+/// - literal case-insensitive localization key match (no `[N]` array-index parsing) with last-occurrence-wins duplicates;
+/// - native quoted and unquoted value decoders.
 fn selected(text: &str, section: &str, key: &str) -> Result<Option<String>, VmError> {
+    let preprocessed = text.replace('%', "`");
     let mut inside = false;
     let mut found = None;
-    for line in text.split(['\r', '\n']) {
-        let line = line.trim();
-        if line.starts_with(';') || line.is_empty() {
+    for raw_line in logical_lines(&preprocessed) {
+        let line = raw_line.trim_matches([' ', '\t']);
+        if line.is_empty() || line.starts_with(';') {
             continue;
         }
-        if line.starts_with('[') {
-            if let Some(name) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-                inside = name.trim().eq_ignore_ascii_case(section);
-            } else {
-                // A broken boundary cannot safely be treated as another key in the previous section.
-                return Err(bad("malformed localization section boundary"));
-            }
+        if let Some(name) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            inside = name.trim_matches([' ', '\t']).eq_ignore_ascii_case(section);
             continue;
         }
         if !inside {
             continue;
         }
         let Some((name, value)) = line.split_once('=') else {
-            if line.eq_ignore_ascii_case(key) {
-                return Err(bad("selected key has no '='"));
-            }
             continue;
         };
-        let name = name.trim();
-        let array_base = name.split_once('[').map(|(base, _)| base.trim());
-        if !name.eq_ignore_ascii_case(key)
-            && !array_base.is_some_and(|b| b.eq_ignore_ascii_case(key))
-        {
+        let name = name.trim_matches([' ', '\t']);
+        if !name.eq_ignore_ascii_case(key) {
             continue;
         }
-        if name.contains(['[', ']']) {
-            return Err(NotYet::not_read("Object.Localize selected array key", RECORD).into());
-        }
-        if found.is_some() {
-            return Err(bad("ambiguous duplicate localization key"));
-        }
-        let value = value.trim();
-        let value = if value.starts_with('"') || value.ends_with('"') {
-            value
-                .strip_prefix('"')
-                .and_then(|v| v.strip_suffix('"'))
-                .ok_or_else(|| bad("unmatched selected value quotes"))?
-        } else {
-            value
-        };
-        if value.contains('\\') || value.contains('"') {
-            return Err(NotYet::not_read(
-                "Object.Localize selected escape/embedded quote syntax",
-                RECORD,
-            )
-            .into());
-        }
-        found = Some(value.to_string());
+        let value = value.trim_matches([' ', '\t']);
+        found = Some(decode_int_value(value));
     }
     Ok(found)
 }

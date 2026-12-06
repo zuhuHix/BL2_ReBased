@@ -43,7 +43,10 @@ use ow_object::value::Value;
 use ow_vm::api::{InterfaceAsking, ReadOnlyInterfaceRuleFn, Vm};
 use ow_vm::error::VmError;
 
-use super::{AI_INTERFACE, PLAYER_MASTER_INTERFACE};
+use super::{
+    ACTION_SKILL, ACTION_SKILL_RECORD, AI_INTERFACE, PLAYER_MASTER_INTERFACE, WORLD_BODY_INTERFACE,
+    action_skill_pawn_field, class_derives_from, is_unloaded_obj,
+};
 
 /// The analyst note this module implements.
 pub const RECORD: &str = "docs/verification/NATIVE_GEARBOXMIND_QUERYINTERFACE.md";
@@ -59,6 +62,10 @@ pub const PAWN_FIRST: [&str; 2] = ["IWorldBody", "ISoundBehavior"];
 
 /// The guard's mark (step 1): keyed by the controller alone.
 const GUARD: &str = "Controller.QueryInterface";
+/// Per-class reentrancy guard for `WillowAIPawn.QueryInterface` (keyed by `this` across any interface, UNVERIFIED).
+const WILLOW_AI_PAWN_GUARD: &str = "WillowAIPawn.QueryInterface";
+/// The repeat-guard tag of `ActionSkill`'s rule, keyed by the action skill alone (independent of interface).
+const GUARD_ACTION_SKILL: &str = "ActionSkill.QueryInterface";
 
 /// The classes whose interface answer the note read (section 1): each uses `Controller`'s.
 pub const READ_INTERFACE_ANSWER: [&str; 5] = [
@@ -239,8 +246,14 @@ fn class_path(vm: &Vm, class: ClassId) -> String {
 /// Object field `name` of `o`, read-only: an unloaded `o` is `NotYet { NotRead }`; a field its class does not
 /// declare, or that holds something else than an object, is `VmError::Script` (a malformed class).
 pub fn field(vm: &Vm, o: ObjRef, name: &str, who: &str) -> Result<Option<ObjRef>, VmError> {
-    let class = vm.space.heap.get(o)?.class;
-    if vm.defs.is_unloaded(&vm.space, o) {
+    let entry = vm.space.heap.get(o)?;
+    let class = entry.class;
+    let slotless = vm
+        .space
+        .classes
+        .get_layout(class)
+        .is_none_or(|l| !l.is_defined() || entry.slots.len() < l.slot_count() as usize);
+    if vm.defs.is_unloaded(&vm.space, o) || vm.defs.is_failed(&vm.space, o) || slotless {
         return Err(NotYet::not_read(
             format!("{who}'s QueryInterface reads {name} of an unloaded {}: reading it is a load", class_path(vm, class)),
             // A read-only-only refusal: the dispatch's record (review r2 of #648).
@@ -252,6 +265,24 @@ pub fn field(vm: &Vm, o: ObjRef, name: &str, who: &str) -> Result<Option<ObjRef>
     let Some(p) = vm.space.prop(class, name) else {
         return Err(script(format!("{who}'s QueryInterface: {} does not declare {name}", class_path(vm, class))));
     };
+    let Some(decl) = vm.space.classes.decl(p) else {
+        return Err(script(format!("{who}'s QueryInterface: {}.{name} has no declaration", class_path(vm, class))));
+    };
+    if decl.array_dim != 1
+        || !matches!(decl.kind, ow_object::layout::PropKind::Object { .. } | ow_object::layout::PropKind::Interface { .. })
+    {
+        return Err(script(format!(
+            "{who}'s QueryInterface: {}.{name} is not a scalar object property",
+            class_path(vm, class)
+        )));
+    }
+    if vm.parity == ow_core::ParityMode::Off && vm.defs.is_skipped_or_inherited(&vm.space, o, p) {
+        return Err(NotYet::not_read(
+            format!("{who}'s QueryInterface: {}.{name} was skipped when decoded", class_path(vm, class)),
+            RECORD,
+        )
+        .into());
+    }
     match vm.space.read(o, PropAddr::scalar(p))? {
         Value::Object(x) | Value::Interface(x) => Ok(*x),
         other => Err(script(format!(
@@ -317,26 +348,82 @@ pub fn pawn_read_only(vm: &Vm, asking: &mut InterfaceAsking, pawn: ObjRef, iface
     Ok(None)
 }
 
-/// `WillowAIPawn`'s rule read-only: `Pawn`'s, then for exactly `IPlayerMaster` (compared by class path) the same
-/// `NotYet` as its ordinary form.
+/// `WillowAIPawn`'s rule read-only (UNVERIFIED (fitted)): per-class reentrancy guard on `pawn`, `Pawn`'s rule first,
+/// then for exact `IPlayerMaster` (compared by class path, with no lookup), forwards `PlayerMaster.QueryInterface` when
+/// `PlayerMaster` is non-`None`.
 pub fn willow_ai_pawn_read_only(
     vm: &Vm,
     asking: &mut InterfaceAsking,
     pawn: ObjRef,
     iface: ClassId,
 ) -> Result<Option<ObjRef>, VmError> {
-    if let Some(answer) = pawn_read_only(vm, asking, pawn, iface)? {
-        return Ok(Some(answer));
+    if asking.marks.contains(&(WILLOW_AI_PAWN_GUARD, pawn)) || super::willow_ai_pawn_is_asking(pawn) {
+        return Ok(None);
     }
-    if class_path(vm, iface).eq_ignore_ascii_case(PLAYER_MASTER_INTERFACE) {
-        return Err(NotYet::not_read(
-            "WillowAIPawn's QueryInterface(IPlayerMaster) after Pawn's rule declines: it asks the pawn's player \
-             master, a field the layout does not place exactly (PlayerMaster, identified by meaning only)",
-            super::RECORD,
+    let Some(_guard) = super::WillowAiPawnGuard::enter(pawn) else {
+        return Ok(None);
+    };
+    asking.marks.push((WILLOW_AI_PAWN_GUARD, pawn));
+    let answer = (|| {
+        if let Some(answer) = pawn_read_only(vm, asking, pawn, iface)? {
+            return Ok(Some(answer));
+        }
+        if class_path(vm, iface).eq_ignore_ascii_case(PLAYER_MASTER_INTERFACE)
+            && let Some(master) = stepped(field(vm, pawn, "PlayerMaster", "a pawn"), vm, iface, "its PlayerMaster")?
+        {
+            return ask(vm, asking, master, iface, "a pawn", "its PlayerMaster");
+        }
+        Ok(None)
+    })();
+    asking.marks.pop();
+    answer
+}
+
+/// `WillowGame.ActionSkill`'s rule read-only (`NATIVE_HOLDS_AND_FUNC_NAME_GAPS.md` §3.2, UNVERIFIED in game):
+/// per-action-skill repeat guard (`GUARD_ACTION_SKILL`), plain `Object` answer (`own_answer`), then if `iface` derives
+/// from `Engine.IWorldBody` or `own_answer` is none, reads `MyWillowPawn` and delegates to it when set (overriding
+/// `own_answer`, none included), else returns `own_answer`.
+pub fn action_skill_read_only(
+    vm: &Vm,
+    asking: &mut InterfaceAsking,
+    skill: ObjRef,
+    iface: ClassId,
+) -> Result<Option<ObjRef>, VmError> {
+    if asking.marks.contains(&(GUARD_ACTION_SKILL, skill)) {
+        return Ok(None);
+    }
+    asking.marks.push((GUARD_ACTION_SKILL, skill));
+    let answer = action_skill_read_only_body(vm, asking, skill, iface);
+    asking.marks.pop();
+    answer
+}
+
+fn action_skill_read_only_body(
+    vm: &Vm,
+    asking: &mut InterfaceAsking,
+    skill: ObjRef,
+    iface: ClassId,
+) -> Result<Option<ObjRef>, VmError> {
+    let own_answer = vm.plain_interface_read_only(skill, iface)?;
+    let is_world_body = class_derives_from(vm, iface, WORLD_BODY_INTERFACE);
+    if !is_world_body && own_answer.is_some() {
+        return Ok(own_answer);
+    }
+    let Some(pawn) = action_skill_pawn_field(vm, skill)? else {
+        return Ok(own_answer);
+    };
+    if is_unloaded_obj(vm, pawn)? {
+        let p_class = vm.space.heap.get(pawn).map(|x| class_path(vm, x.class)).unwrap_or_default();
+        return Err(NotYet::not_ported(
+            format!(
+                "ActionSkill.QueryInterface({}) goes to its MyWillowPawn, an unloaded {p_class}",
+                class_path(vm, iface)
+            ),
+            ACTION_SKILL_RECORD,
         )
         .into());
     }
-    Ok(None)
+    ask(vm, asking, pawn, iface, "an action skill", "its MyWillowPawn")
 }
 
 /// A read-only form that is the given `NotYet { NotRead }` for every question (`words` names the open answer); with
@@ -373,7 +460,7 @@ pub fn player_controller_rule() -> ReadOnlyInterfaceRuleFn {
 /// `IRuleEngineOwner` is the flag evaluator's need (#586's recommendation), not this rule's: it moves to the
 /// evaluator's own set-up list when #579 adds one (review r1 of #602, item 6). `IWorldBody` and `ISoundBehavior` are compared by the asked class's name, so
 /// they need no lookup (their packages are not identified).
-pub const SETUP_CLASSES: [&str; 7] = [
+pub const SETUP_CLASSES: [&str; 9] = [
     AI_INTERFACE,
     PLAYER_MASTER_INTERFACE,
     "GearboxFramework.IRuleEngineOwner",
@@ -381,11 +468,21 @@ pub const SETUP_CLASSES: [&str; 7] = [
     PLAYER_CONTROLLER,
     "GearboxFramework.GearboxMind",
     WILLOW_MIND,
+    ACTION_SKILL,
+    WORLD_BODY_INTERFACE,
 ];
 
 /// The object fields the set-up follows from its roots to find the objects the rules can ask.
-pub const SETUP_FIELDS: [&str; 7] =
-    ["Controller", "Pawn", "MyWillowPawn", "MyWillowMind", "DrivenVehicle", "Mesh", "PlayerReplicationInfo"];
+pub const SETUP_FIELDS: [&str; 8] = [
+    "Controller",
+    "Pawn",
+    "MyWillowPawn",
+    "MyWillowMind",
+    "DrivenVehicle",
+    "Mesh",
+    "PlayerReplicationInfo",
+    "PlayerMaster",
+];
 
 /// A harness set-up step, before any question (a write the caller logs, UNVERIFIED stand-in for the game having
 /// these loaded): resolves [`SETUP_CLASSES`], then the interface-table entries of the class chain of every object

@@ -51,7 +51,7 @@ const FLYING: u8 = 4;
 const NAV_MESH_WALKING: u8 = 12;
 
 fn engine() -> Vec<u8> {
-    let mut t = ScriptToy::new(&["Byte", "Bool", "Object", "Float", "Struct", "Array", "Name"]);
+    let mut t = ScriptToy::new(&["Byte", "Bool", "Object", "Float", "Struct", "Int", "Array", "Name"]);
     let object = t.class("Object", 0);
     let opt = ow_package::testkit::script::CPF_OPT;
     let goto_spec = FunctionSpec::new(NATIVE, "GotoState");
@@ -109,7 +109,7 @@ fn engine() -> Vec<u8> {
 }
 
 fn willow() -> Vec<u8> {
-    let mut t = ScriptToy::new(&["Byte", "Bool", "Object", "Float", "Struct"]);
+    let mut t = ScriptToy::new(&["Byte", "Bool", "Object", "Float", "Struct", "Int"]);
     let engine = t.p.add_import("Core", "Package", 0, "Engine");
     let object = t.p.add_import("Core", "Class", engine, "Object");
     let actor = t.p.add_import("Core", "Class", engine, "Actor");
@@ -145,6 +145,19 @@ fn willow() -> Vec<u8> {
     t.prop("Object", mind, "WillowNav", 0, object);
     let nav = t.class("WillowNavigationHandle", object);
     t.prop("Byte", nav, "FlightMode", 0, 0);
+    t.prop("Byte", nav, "FixMode", 0, 0);
+    t.prop("Byte", nav, "ActiveSpecialNavMeshMove", 0, 0);
+    let vec_s = ow_package::testkit::reflect::toy_struct(&mut t, nav, "Vector", None);
+    for axis in ["X", "Y", "Z"] {
+        t.prop("Float", vec_s, axis, 0, 0);
+    }
+    let path_params = ow_package::testkit::reflect::toy_struct(&mut t, nav, "NavMeshPathParams", None);
+    t.prop("Struct", path_params, "SearchExtent", 0, vec_s);
+    t.prop("Struct", nav, "CachedPathParams", 0, path_params);
+    let poly_ref = ow_package::testkit::reflect::toy_struct(&mut t, nav, "GBXNavMeshPolyRef", None);
+    t.prop("Object", poly_ref, "NavMesh", 0, object);
+    t.prop("Int", poly_ref, "PolyIdx", 0, 0);
+    t.prop("Struct", nav, "Anchor", 0, poly_ref);
     let body = t.class("BodyClassDefinition", object);
     for f in ["bCloakUseParentData", "bCloakingRequiresShields"] {
         t.prop("Bool", body, f, 0, 0);
@@ -320,19 +333,6 @@ impl Fx {
         assert_eq!(self.writes(), before, "nothing written");
         what
     }
-    fn not_read(&mut self, pawn: ObjRef) -> String {
-        let before = self.writes();
-        let what = match self.run(pawn) {
-            Err(VmError::NotYet(n)) => {
-                assert_eq!(n.missing, Missing::NotRead, "{n}");
-                assert!(!ow_core::notyet::is_partial_writes(&n.to_string()), "{n}");
-                n.what.to_string()
-            }
-            other => panic!("{other:?}"),
-        };
-        assert_eq!(self.writes(), before, "nothing written");
-        what
-    }
 }
 
 // Tests 1 and 2: the default physics by the rule, set through `SetPhysics`, and `bCollideWorld` copied.
@@ -376,12 +376,18 @@ fn the_modes_set_physics_refuses_are_refused_before_any_write() {
     x.mind(pawn, None);
     assert_eq!(x.absent(pawn), BASE_TRACE, "the slice's case");
     assert_eq!(x.get(pawn, "bCollideWorld"), Value::Bool(false));
-    for physics in [NONE, NAV_MESH_WALKING] {
-        let mut x = fx();
-        let pawn = x.ai(physics, false, WALKING);
-        x.mind(pawn, Some(0));
-        assert_eq!(x.not_read(pawn), NAV_MESH, "a walking handle asks for PHYS_NavMeshWalking (from {physics})");
-    }
+    // From NONE, WillowNav != None with FixMode != PathFix_Failed (4) needs nav-mesh geometry (LayerAbsent).
+    let mut x = fx();
+    let pawn = x.ai(NONE, false, WALKING);
+    x.mind(pawn, Some(0));
+    assert_eq!(x.absent(pawn), NAV_MESH, "a walking handle asks for PHYS_NavMeshWalking (from NONE)");
+    // Already in PHYS_NavMeshWalking with zero SearchExtent: same-mode no-op (no nav-mesh needed).
+    let mut x = fx();
+    let pawn = x.ai(NAV_MESH_WALKING, false, WALKING);
+    x.mind(pawn, Some(0));
+    x.run(pawn).unwrap();
+    assert_eq!(x.get(pawn, "Physics"), Value::Byte(NAV_MESH_WALKING));
+    assert_eq!(x.get(pawn, "bCollideWorld"), Value::Bool(true));
 }
 
 // Test 3: the collision copy (`Actor.SetCollision` closed in NATIVE_GAMEPLAY_BALANCE_SKILLS_AND_VM_GAPS.md §3.1).
@@ -581,7 +587,7 @@ fn the_preflight_order_and_the_flight_modes() {
     let mut x = fx();
     let pawn = x.ai(NONE, false, WALKING);
     x.mind(pawn, Some(4));
-    assert_eq!(x.not_read(pawn), NAV_MESH, "FlightMode 4 is not flying");
+    assert_eq!(x.absent(pawn), NAV_MESH, "FlightMode 4 is not flying");
     let mut x = fx();
     let pawn = x.ai(NONE, false, FLYING);
     let c = x.vm().find_class("WillowGame.BodyClassDefinition").unwrap();

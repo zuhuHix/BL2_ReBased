@@ -63,7 +63,13 @@ cache and the controller are untouched.
    of a subclass of it (the check walks the object's class and its superclasses). The class is found by name at first
    use. That it is `WillowPlayerController` is inferred: the level read in step 3 is the same native rule that
    `WillowPlayerController.GetBlackMarketUpgrade` reaches (medium, UNVERIFIED). If the class cannot be found by name,
-   the check lets every object through (high for the structure; a case the installed game should not meet).
+   the check lets every object through (high for the structure; a case the installed game should not meet). *(Read
+   since, 2026-12-05, decision `2026-12-05-115`:
+   [NATIVE_LOOT_MAYA9_EQUIP_LOCALIZE_AND_BMU_GAPS.md](NATIVE_LOOT_MAYA9_EQUIP_LOCALIZE_AND_BMU_GAPS.md) section 6
+   confirms the cast class is exact `WillowPlayerController` at high confidence, confirms all three write methods
+   `AddAttributeModifier`/`RemoveAttributeModifier`/`SetAttributeBaseValue` are constant-false no-ops, and reclassifies
+   the Reference-only `reference_refusal` at `crates/ow-attr/src/value_resolvers/blackmarket_upgrade.rs:142` from
+   `NotRead` to `NotPorted`.)*
 2. **The upgrade index** (section 3). This step runs whether or not step 1 accepted the context. So a rejected context
    still computes, and may write, the cache when it is cold. With no `AssociatedBlackMarketUpgrade` the index is -1 and
    nothing is written.

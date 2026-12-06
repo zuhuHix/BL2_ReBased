@@ -166,9 +166,9 @@ fn an_unloaded_object_on_the_path_is_not_read_and_off_it_is_nothing() {
     ] {
         match x.ask(w) {
             Err(VmError::NotYet(n)) => {
-                assert_eq!(n.missing, Missing::NotRead);
+                assert_eq!(n.missing, Missing::LayerAbsent("ow-defs"));
                 assert!(n.what.contains(label) && n.what.contains("which the store has not loaded"), "{n}");
-                assert_eq!(n.record, RECORD);
+                assert_eq!(n.record, GAPS_RECORD);
             }
             other => panic!("{label}: {other:?}"),
         }

@@ -1022,7 +1022,7 @@ fn an_unloaded_resolver_definition_is_loaded_through_the_store() {
     // (it was the heap's `SlotMissing` from the resolver's own read).
     s.w.defs = Some(DefStore::new_empty());
     let got = walk(&s.sys, &[Some(handle)], Some(player), &mut s.w);
-    assert_eq!(missing(got.clone()), Missing::NotRead, "{got:?}");
+    assert_eq!(missing(got.clone()), Missing::NotPorted, "{got:?}");
     assert!(format!("{got:?}").contains("stays a stand-in"), "{got:?}");
     // A loaded (slotted) resolver never touches the store.
     let loaded = s.w.obj(class, "Loaded");

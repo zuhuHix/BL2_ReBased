@@ -4,7 +4,6 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use ow_core::notyet::Missing;
 use ow_core::{DetMap, ParityMode};
 use ow_defs::DefStore;
 use ow_defs::identity::IdentityPolicy;
@@ -384,22 +383,254 @@ fn the_listing_is_the_tools_reading_and_off_mode_refuses_it() {
 }
 
 #[test]
-fn the_shelf_is_not_read_in_either_mode() {
-    let map = open(ParityMode::Off);
-    let found = machines(&map);
+fn generate_inventory_runs_two_phase_attachment_roll_with_cap_filter_and_featured_override() {
+    use ow_attr::api::{AttrError, AttrWorld, EvalCx, GlobalSlots, WorldParts};
+    use ow_attr::registry::AttributeSystem;
+    use ow_balance::types::{AwesomeLevel, BalanceSnapshot, ExpLevel, GameStage, LevelCapUpgrades, OpLevel, PlayerCount, Playthrough};
+    use ow_core::rand::{CrtRand, CrtStream, Rand15};
+    use ow_items::merge::RollData;
+    use ow_items::registry::build_from_census;
+    use ow_items::roll::{RollCx, RollWorld};
+    use ow_object::heap::ObjectSpace;
+
+    struct DummyWorld {
+        space: ObjectSpace,
+        slots: GlobalSlots,
+    }
+    impl AttrWorld for DummyWorld {
+        fn parts(&mut self) -> WorldParts<'_> {
+            WorldParts::new(&mut self.space, None)
+        }
+        fn globals(&mut self) -> Result<ow_object::ids::ObjRef, AttrError> {
+            Err(NotYet::layer_absent("globals", "test", "test").into())
+        }
+        fn game_info(&mut self) -> Result<Option<ow_object::ids::ObjRef>, AttrError> {
+            Ok(None)
+        }
+        fn global_slots(&mut self) -> &mut GlobalSlots {
+            &mut self.slots
+        }
+        fn attribute_changed(
+            &mut self,
+            _: ow_object::ids::ObjRef,
+            _: ow_object::ids::PropId,
+            _: ow_attr::api::NumForms,
+        ) -> Result<(), AttrError> {
+            Ok(())
+        }
+        fn rng(&mut self, _: CrtStream) -> Result<&mut dyn Rand15, AttrError> {
+            unreachable!("RollWorld provides RNG")
+        }
+    }
+
+    let mut off_syn = Syn::default();
+    off_syn.add("Default__ItemPoolDefinition", POOL, vec![("Quantity", konst(1.0))]);
+    off_syn.add("Mfr.Toy", "WillowGame.ManufacturerDefinition", vec![]);
+    off_syn.add("WepType.Toy", "WillowGame.WeaponTypeDefinition", vec![]);
+    let mfr_grade = V::Array(vec![V::Struct(
+        "ItemBrowserData",
+        vec![
+            ("Manufacturer", V::Ref("Mfr.Toy")),
+            (
+                "Grades",
+                V::Array(vec![V::Struct(
+                    "GameStageGradeWeightData",
+                    vec![(
+                        "GameStageRequirement",
+                        V::Struct("GameStageRange", vec![("MinGameStage", V::Int(1)), ("MaxGameStage", V::Int(100))]),
+                    )],
+                )]),
+            ),
+        ],
+    )]);
+    let off_map_bytes = {
+        let mut s = off_syn;
+        s.add("TheWorld.PersistentLevel.WillowPopulationOpportunityPoint_0", POINT, vec![(
+            "PopulationDef",
+            V::Ref("GD_Population_Shopping.VendingMachine.Pop_Guns"),
+        )]);
+        s.add("GD_Population_Shopping.VendingMachine.Pop_Guns", "WillowGame.WillowPopulationDefinition", vec![]);
+        s.add(
+            "GD_Population_Shopping.VendingMachine.Pop_Guns.Factory",
+            "WillowGame.PopulationFactoryVendingMachine",
+            vec![("ObjectBalanceDefinition", V::Ref("Bal.Guns"))],
+        );
+        s.add("Bal.Guns", "WillowGame.InteractiveObjectBalanceDefinition", vec![(
+            "DefaultLoot",
+            V::Array(vec![config("Inventory", "Pool.Stock", 1.0), config("FeaturedItem", "Pool.Featured", 1.0)]),
+        )]);
+        s.add("Pool.Stock", POOL, vec![
+            ("Quantity", konst(2.0)),
+            (
+                "BalancedItems",
+                V::Array(vec![
+                    balanced("InvBalanceDefinition", "Bal.A", 3.0),
+                    balanced("InvBalanceDefinition", "Bal.B", 1.0),
+                ]),
+            ),
+        ]);
+        s.add("Pool.Featured", POOL, vec![
+            ("Quantity", konst(1.0)),
+            (
+                "BalancedItems",
+                V::Array(vec![balanced("InvBalanceDefinition", "Bal.C", 1.0)]),
+            ),
+        ]);
+        for b in ["Bal.A", "Bal.B", "Bal.C"] {
+            s.add(b, GUN, vec![
+                ("InventoryDefinition", V::Ref("WepType.Toy")),
+                ("Manufacturers", mfr_grade.clone()),
+            ]);
+        }
+        s.build()
+    };
+
+    let dir = std::env::temp_dir().join(format!(
+        "ow-mission-vendors-off-gen-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let files = [
+        ("WillowGame/CookedPCConsole/Toy_P.upk", off_map_bytes),
+        ("WillowGame/CookedPCConsole/WillowGame.upk", willow_game()),
+        ("WillowGame/CookedPCConsole/Startup.upk", startup()),
+    ];
+    let refs: Vec<(&str, &[u8])> = files.iter().map(|(n, b)| (*n, b.as_slice())).collect();
+    let mut defs = DefStore::from_synthetic(&dir, &refs, IdentityPolicy::FirstInScanOrder, ParityMode::Off).unwrap();
+    let census = defs.census().unwrap();
+    let root = defs.packages().root().to_path_buf();
+    let view = MapView::open(&census, &root, "Toy_P").unwrap();
+    let found = view.machines();
     let MachineRead::Machine(guns) = &found[0].1 else { panic!() };
-    let VendorError::NotYet(n) = generate_inventory(guns).unwrap_err() else { panic!() };
-    assert_eq!(n.missing, Missing::NotRead);
+    let pool_input = PoolData::from_files(&census, &root, &["WillowGame/CookedPCConsole/Toy_P.upk"]);
+    let pools = PoolData::new(pool_input.clone()).unwrap();
+    let reg = build_from_census(pool_input.clone(), "BL2");
+    let roll_data = RollData::new(&pool_input).unwrap();
+    let sys = AttributeSystem::standard().unwrap();
+    let snap = BalanceSnapshot::new(
+        Playthrough::NORMAL,
+        OpLevel::NONE,
+        PlayerCount::SINGLE,
+        ExpLevel::new(8),
+        GameStage(8),
+        AwesomeLevel::new(0),
+        LevelCapUpgrades::ALL,
+    )
+    .unwrap();
+
+    // Reference mode is rejected cleanly as WrongMode.
+    {
+        let mut w = DummyWorld { space: ObjectSpace::new(), slots: GlobalSlots::default() };
+        let mut rng = CrtRand::new(1);
+        let mut rw = RollWorld::new(&mut w, &mut rng, false);
+        let mut cx = RollCx::new(&snap, EvalCx::new(&mut rw), &sys, &roll_data, ParityMode::Reference);
+        let err = generate_inventory(guns, &pools, &reg, &mut cx, &GenerateInventoryOptions::default()).unwrap_err();
+        assert!(matches!(err, VendorError::WrongMode { .. }), "{err:?}");
+    }
+
+    // Missing Inventory configuration returns empty immediately with zero RNG draws.
+    {
+        let mut w = DummyWorld { space: ObjectSpace::new(), slots: GlobalSlots::default() };
+        let mut rng = CrtRand::new(1);
+        let mut rw = RollWorld::new(&mut w, &mut rng, false);
+        let mut cx = RollCx::new(&snap, EvalCx::new(&mut rw), &sys, &roll_data, ParityMode::Off);
+        let opts = GenerateInventoryOptions { has_inventory_config: false, ..Default::default() };
+        let out = generate_inventory(guns, &pools, &reg, &mut cx, &opts).unwrap();
+        assert!(out.shelf.is_empty() && out.featured.is_none());
+        assert_eq!(out.shelf_overflow, 0);
+        assert_eq!(out.featured_overflow, 0);
+    }
+
+    // Two-phase roll with 30-slot shelf cap (no deduplication), completed mission-item filter, and featured override!
+    // Build a synthetic machine with 18 copies of Pool.Stock (2 drops each = 36 drops -> 30 shelf + 6 overflow)
+    // and 2 copies of Pool.Featured at prob 1.0 (2 featured drops -> 1 featured + 1 overflow).
+    let mut big_machine = (**guns).clone();
+    big_machine.inventory = vec![guns.inventory[0].clone(); 18];
+    let mut feat_att = guns.featured[0].clone();
+    feat_att.probability = Pv::Map(DetMap::from([
+        ("BaseValueConstant".to_string(), Pv::Float(1.0)),
+        ("BaseValueScaleConstant".to_string(), Pv::Float(1.0)),
+    ]));
+    big_machine.featured = vec![feat_att.clone(), feat_att];
+
+    // Without filter: 30 shelf + 6 overflow, 1 featured + 1 overflow, stage restored.
+    {
+        let mut w = DummyWorld { space: ObjectSpace::new(), slots: GlobalSlots::default() };
+        let mut rng = CrtRand::new(42);
+        let mut rw = RollWorld::new(&mut w, &mut rng, false);
+        let mut cx = RollCx::new(&snap, EvalCx::new(&mut rw), &sys, &roll_data, ParityMode::Off);
+        let opts = GenerateInventoryOptions {
+            featured_stage: Some(12),
+            featured_awesome_level: Some(3),
+            ..Default::default()
+        };
+        let out = generate_inventory(&big_machine, &pools, &reg, &mut cx, &opts).unwrap();
+        assert_eq!(out.shelf.len(), SHELF_SLOTS);
+        assert_eq!(out.shelf_overflow, 6);
+        assert!(out.featured.is_some());
+        assert_eq!(out.featured_overflow, 1);
+        assert_eq!(cx.balance.stage.0, 8, "original GameStage restored");
+        assert_eq!(cx.balance.awesome.get(), 0, "original AwesomeLevel restored");
+    }
+
+    // With mission-item filter rejecting Bal.B: skipped drops do not consume shelf slots!
+    {
+        let mut w = DummyWorld { space: ObjectSpace::new(), slots: GlobalSlots::default() };
+        let mut rng = CrtRand::new(42);
+        let mut rw = RollWorld::new(&mut w, &mut rng, false);
+        let mut cx = RollCx::new(&snap, EvalCx::new(&mut rw), &sys, &roll_data, ParityMode::Off);
+        let filter = |d: &PoolDrop| d.balance == "Bal.B";
+        let opts = GenerateInventoryOptions {
+            is_completed_mission_item: Some(&filter),
+            ..Default::default()
+        };
+        let out = generate_inventory(&big_machine, &pools, &reg, &mut cx, &opts).unwrap();
+        assert!(out.shelf.iter().all(|d| d.balance != "Bal.B"));
+        assert_eq!(out.shelf.len() + out.shelf_overflow + out.filtered_mission_items, 36);
+        assert!(out.filtered_mission_items > 0, "at least one Bal.B drop filtered");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
-fn the_reset_interval_is_read_from_the_class_default_and_the_countdown_is_not_read() {
+fn the_reset_interval_countdown_and_authority_tick_follow_spec() {
     let map = open(ParityMode::Off);
     let minutes = map.view.minutes_between_resets().unwrap();
     assert_eq!(minutes, 12.5);
     assert_eq!(reset_interval_seconds(12.5), 750.0);
-    let VendorError::NotYet(n) = reset_countdown(750.0, 1.0).unwrap_err() else { panic!() };
-    assert_eq!(n.missing, Missing::NotRead);
+    assert_eq!(reset_countdown(750.0, 1.0), Ok(749.0));
+    assert_eq!(reset_countdown(0.5, 2.0), Ok(0.0));
+    assert_eq!(client_reset_countdown(10.0, 2.0, 3.0), Ok(4.0));
+    assert!(reset_countdown(f32::NAN, 1.0).is_err());
+    assert!(reset_countdown(10.0, -1.0).is_err());
+
+    // Authority tick: 10-second resend, shopping deferral at 0.0, then reset + reload when shopping stops.
+    let s0 = ShopResetState::new(1.0); // 60.0 s, resend 10.0 s
+    let t1 = tick_shop_reset(s0, 1.0, 4.5, 1.0, false).unwrap();
+    assert!(!t1.reset_fired && !t1.deferred_by_shopping && t1.replicated_update.is_none());
+    assert_eq!(t1.state.seconds_until_reset, 55.5);
+
+    // Crossing the 10-second resend threshold replicates truncated whole seconds (49.0) and resets resend to 10.0.
+    let t2 = tick_shop_reset(t1.state, 1.0, 6.2, 1.0, false).unwrap();
+    assert!(!t2.reset_fired && !t2.deferred_by_shopping);
+    assert_eq!(t2.replicated_update, Some(49.0));
+    assert_eq!(t2.state.seconds_until_resend, 10.0);
+
+    // Reaching <= 0.0 while a player is shopping defers at 0.0 and updates replicated seconds once.
+    let t3 = tick_shop_reset(t2.state, 2.0, 30.0, 1.0, true).unwrap();
+    assert!(!t3.reset_fired && t3.deferred_by_shopping);
+    assert_eq!(t3.state.seconds_until_reset, 0.0);
+    assert_eq!(t3.replicated_update, Some(0.0));
+    let t4 = tick_shop_reset(t3.state, 2.0, 1.0, 1.0, true).unwrap();
+    assert!(!t4.reset_fired && t4.deferred_by_shopping && t4.replicated_update.is_none());
+
+    // Once no player is shopping, reset fires and reloads minutes * 60.0 with resend = 10.0.
+    let t5 = tick_shop_reset(t4.state, 1.0, 0.5, 12.5, false).unwrap();
+    assert!(t5.reset_fired && !t5.deferred_by_shopping);
+    assert_eq!(t5.state.seconds_until_reset, 750.0);
+    assert_eq!(t5.state.seconds_until_resend, 10.0);
+    assert_eq!(t5.replicated_update, Some(750.0));
 }
 
 #[test]
@@ -427,9 +658,16 @@ fn the_live_markup_constants_are_the_recorded_ones() {
 }
 
 #[test]
-fn the_sale_price_is_not_read() {
-    let VendorError::NotYet(n) = sell_price(10, 3).unwrap_err() else { panic!() };
-    assert_eq!(n.missing, Missing::NotRead);
+fn the_sale_price_is_raw_monetary_value_times_quantity_and_currency_caps_match() {
+    assert_eq!(sell_price(10, 3), Ok(10));
+    assert_eq!(sell_price(10, 72), Ok(10), "no level multiplier");
+    assert_eq!(sell_price_for_quantity(10, 4), Ok(40));
+    assert!(sell_price_for_quantity(i32::MAX, 2).is_err());
+    assert_eq!(capped_currency_amount(0, 120_000_000), 99_999_999);
+    assert_eq!(capped_currency_amount(1, 750), 500);
+    assert_eq!(capped_currency_amount(2, 1500), 999);
+    assert_eq!(capped_currency_amount(12, -5), -5, "negative not clamped up to 0");
+    assert_eq!(capped_currency_amount(13, 100), 0, "currency > 12 returns 0");
 }
 
 #[test]
@@ -513,6 +751,29 @@ fn a_repeated_configuration_name_keeps_the_last_one() {
     let MachineRead::Machine(m) = &found[0].1 else { panic!("{:?}", found[0]) };
     assert_eq!(m.inventory.len(), 1);
     assert_eq!(m.inventory[0].pool, "Pool.Featured");
+}
+
+#[test]
+fn shop_reset_rejects_post_multiply_overflow_and_out_of_i32_range() {
+    // minutes = f32::MAX overflows minutes * 60.0 to +inf -> rejected before writing state.
+    let s = ShopResetState {
+        seconds_until_reset: 1.0,
+        seconds_until_resend: 10.0,
+        replicated_seconds: 1.0,
+    };
+    assert!(matches!(tick_shop_reset(s, 1.0, 2.0, f32::MAX, false), Err(VendorError::Data(_))));
+    // minutes within f32 but exceeding i32::MAX seconds (~3.6e7 minutes -> ~2.16e9 s) rejected before trunc_i32.
+    assert!(matches!(tick_shop_reset(s, 1.0, 2.0, 40_000_000.0, false), Err(VendorError::Data(_))));
+    // rate * dt overflowing to +inf rejected in both tick_shop_reset and client_reset_countdown.
+    assert!(matches!(tick_shop_reset(s, f32::MAX, 2.0, 20.0, false), Err(VendorError::Data(_))));
+    assert!(matches!(client_reset_countdown(10.0, f32::MAX, 2.0), Err(VendorError::Data(_))));
+    // Replicated resend seconds >= 2^31 rejected before trunc_i32 wraps to i32::MIN.
+    let huge = ShopResetState {
+        seconds_until_reset: 3_000_000_000.0,
+        seconds_until_resend: 5.0,
+        replicated_seconds: 100.0,
+    };
+    assert!(matches!(tick_shop_reset(huge, 1.0, 10.0, 20.0, false), Err(VendorError::Data(_))));
 }
 
 /// Sol r1 Finding #1: `MapView::open` initializes `LevelView.pools` runtime class drops, and `vendors::roll_attachment`

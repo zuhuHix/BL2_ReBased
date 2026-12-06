@@ -8,9 +8,9 @@
 //!
 //! **Parity modes** (architecture R3):
 //!
-//! - `ParityMode::Reference`: the C++ has no rule for this class, so every get, get-base and write answers the same
-//!   `NotYet { NotRead }` an unregistered class gives (`value resolver class ...`, NATIVE_ATTRIBUTES.md section 6).
-//!   Reference is unchanged.
+//! - `ParityMode::Reference`: the C++ has no rule for this class, so every get, get-base and write answers
+//!   `NotYet { NotPorted }` (`value resolver class ...`, `NATIVE_LOOT_MAYA9_EQUIP_LOCALIZE_AND_BMU_GAPS.md` section 6:
+//!   native behavior is already read and implemented in Off). Reference behavior is otherwise unchanged.
 //! - `ParityMode::Off`, the note's sections 2 to 4 and 6. Get and get-base are one rule; the chain's previous value is
 //!   not used. Given the resolved context (a None context never reaches a value resolver: `GetValue` answers before
 //!   the value chain runs), in this order:
@@ -111,9 +111,10 @@ fn declared_array(space: &ObjectSpace, p: PropId, element: Element, what: &str) 
 /// is not a handle, is the note's named cache-write `NotPorted`.
 fn load_for_write(cx: &mut EvalCx<'_>, upgrade: ObjRef) -> Result<(), AttrError> {
     let WorldParts { space, defs } = cx.world.parts();
-    // With a store, the store is asked first, whatever the object (it leaves a non-handle as it is), so its own load
-    // error comes back unchanged (review r3 of #458, item 3).
+    // With a store, honor any active load-free scope before calling ensure_loaded; otherwise ask the store first so
+    // its own load error comes back unchanged (review r3 of #458, item 3; Sol r3 High #2 on #859).
     if let Some(defs) = defs {
+        crate::eval::load_free_refusal(space, defs, upgrade, "a black-market upgrade")?;
         defs.ensure_loaded(space, upgrade)?;
         if stand_in(space, upgrade)? {
             return Err(NotYet::not_ported(CACHE_WRITE, NOTE).into());
@@ -136,12 +137,12 @@ fn load_for_write(cx: &mut EvalCx<'_>, upgrade: ObjRef) -> Result<(), AttrError>
     Ok(())
 }
 
-/// What the registry answers for a class it does not implement, with the resolver's class as the object space spells
-/// it (the registry matches without case and printed that spelling; review r3 of #458, item 4): Reference keeps it.
+/// What the Reference mode stand-in answers for this class (native behavior is already read and implemented in Off;
+/// `NATIVE_LOOT_MAYA9_EQUIP_LOCALIZE_AND_BMU_GAPS.md` section 6).
 fn reference_refusal(space: &ObjectSpace, resolver: ObjRef) -> AttrError {
-    NotYet::not_read(
+    NotYet::not_ported(
         format!("value resolver class {}", crate::eval::class_path(space, resolver)),
-        "NATIVE_ATTRIBUTES.md section 6",
+        "NATIVE_LOOT_MAYA9_EQUIP_LOCALIZE_AND_BMU_GAPS.md section 6",
     )
     .into()
 }
@@ -160,11 +161,46 @@ fn prop_of(space: &ObjectSpace, obj: ObjRef, name: &str, what: &str) -> Result<P
         .ok_or_else(|| bad(format!("{what} has no {name}")))
 }
 
+/// Refuses with a write-free `NotYet { NotRead }` if property `prop` was skipped when decoding `obj` or any object
+/// along its cooked or runtime archetype chain (up to 64 hops).
+fn check_not_skipped(
+    space: &ObjectSpace,
+    defs: Option<&ow_defs::DefStore>,
+    obj: ObjRef,
+    prop: PropId,
+    name: &str,
+) -> Result<(), AttrError> {
+    let Some(defs) = defs else {
+        return Ok(());
+    };
+    let mut cur = Some(obj);
+    let mut hops = 0usize;
+    while let Some(o) = cur {
+        if defs.is_skipped_or_inherited(space, o, prop) {
+            return Err(NotYet::not_read(
+                format!(
+                    "BlackMarketUpgradeAttributeValueResolver: property {name} on {} was skipped during store decode",
+                    crate::eval::class_path(space, obj)
+                ),
+                NOTE,
+            )
+            .into());
+        }
+        hops += 1;
+        if hops >= 64 {
+            break;
+        }
+        cur = space.heap.get(o).ok().and_then(|x| x.archetype);
+    }
+    Ok(())
+}
+
 /// The upgrade definition's `CachedUpgradeIndex` and its property (loaded first).
 fn cache_field(cx: &mut EvalCx<'_>, upgrade: ObjRef) -> Result<(PropId, i32), AttrError> {
     ensure_loaded(cx, upgrade)?;
-    let space = cx.world.parts().space;
+    let WorldParts { space, defs } = cx.world.parts();
     let p = prop_of(space, upgrade, "CachedUpgradeIndex", "an upgrade definition")?;
+    check_not_skipped(space, defs.as_deref(), upgrade, p, "CachedUpgradeIndex")?;
     match space.read(upgrade, PropAddr::scalar(p))? {
         Value::Int(i) => Ok((p, *i)),
         other => Err(bad(format!(
@@ -181,9 +217,10 @@ fn plan_cache(cx: &mut EvalCx<'_>) -> Result<Option<Vec<(ObjRef, PropId, i32)>>,
         return Ok(None);
     };
     ensure_loaded(cx, definition)?;
-    let space = cx.world.parts().space;
+    let WorldParts { space, defs } = cx.world.parts();
     let p = prop_of(space, definition, "BlackMarketUpgrades", "the globals definition")?;
     declared_array(space, p, Element::Object, "the globals definition's BlackMarketUpgrades")?;
+    check_not_skipped(space, defs.as_deref(), definition, p, "BlackMarketUpgrades")?;
     let list = match required(cx, definition, "BlackMarketUpgrades")? {
         Value::Array(items) => items,
         other => {
@@ -215,9 +252,14 @@ fn plan_cache(cx: &mut EvalCx<'_>) -> Result<Option<Vec<(ObjRef, PropId, i32)>>,
 }
 
 /// The controller's `BlackMarketUpgrades` (an int array) and its property.
-fn levels(space: &ObjectSpace, controller: ObjRef) -> Result<(PropId, Vec<i32>), AttrError> {
+fn levels(
+    space: &ObjectSpace,
+    defs: Option<&ow_defs::DefStore>,
+    controller: ObjRef,
+) -> Result<(PropId, Vec<i32>), AttrError> {
     let p = prop_of(space, controller, "BlackMarketUpgrades", "the player controller")?;
     declared_array(space, p, Element::Int, "the controller's BlackMarketUpgrades")?;
+    check_not_skipped(space, defs, controller, p, "BlackMarketUpgrades")?;
     let items = match space.read(controller, PropAddr::scalar(p))? {
         Value::Array(items) => items.clone(),
         other => {
@@ -255,6 +297,13 @@ fn native(cx: &mut EvalCx<'_>, resolver: ObjRef, context: ObjRef) -> Result<f32,
     // Step 1, read only.
     let controller = accepted(cx.world.parts().space, context)?;
     // Step 2: the index, and the cache assignments it needs.
+    ensure_loaded(cx, resolver)?;
+    {
+        let WorldParts { space, defs } = cx.world.parts();
+        if let Some(p) = space.prop(space.heap.get(resolver)?.class, "AssociatedBlackMarketUpgrade") {
+            check_not_skipped(space, defs.as_deref(), resolver, p, "AssociatedBlackMarketUpgrade")?;
+        }
+    }
     let Some(upgrade) = object(
         "AssociatedBlackMarketUpgrade",
         &required(cx, resolver, "AssociatedBlackMarketUpgrade")?,
@@ -285,12 +334,12 @@ fn native(cx: &mut EvalCx<'_>, resolver: ObjRef, context: ObjRef) -> Result<f32,
     let growth = if controller && index != COLD {
         let at = usize::try_from(index)
             .map_err(|_| bad(format!("CachedUpgradeIndex {index} is below -1")))?;
-        let space = cx.world.parts().space;
+        let WorldParts { space, defs } = cx.world.parts();
         if stand_in(space, context)? {
             // The controller holds no properties: its array cannot be grown (nor read). Refused before any write.
             return Err(NotYet::not_ported(ARRAY_WRITE, NOTE).into());
         }
-        let (p, items) = levels(space, context)?;
+        let (p, items) = levels(space, defs.as_deref(), context)?;
         if items.len() > at {
             Some((p, None, items[at]))
         } else {
@@ -314,6 +363,24 @@ fn native(cx: &mut EvalCx<'_>, resolver: ObjRef, context: ObjRef) -> Result<f32,
     } else {
         None
     };
+    // Honor active load-free / read-only scopes before mutating CachedUpgradeIndex or growing BlackMarketUpgrades
+    // (Sol r3 High #2 on #859).
+    if let Some(unit) = crate::eval::load_free_unit() {
+        if !plan.is_empty() {
+            return Err(NotYet::not_read(
+                format!("{unit}: {CACHE_WRITE} (a cache write is a write)"),
+                NOTE,
+            )
+            .into());
+        }
+        if growth.as_ref().is_some_and(|(_, grown, _)| grown.is_some()) {
+            return Err(NotYet::not_read(
+                format!("{unit}: {ARRAY_WRITE} (growing BlackMarketUpgrades is a write)"),
+                NOTE,
+            )
+            .into());
+        }
+    }
     // The writes: the cache, then the zero-fill. A later refusal of the same evaluation is terminal (the fold).
     let space = cx.world.parts().space;
     for (u, p, position) in &plan {
@@ -354,6 +421,18 @@ impl ValueResolver for BlackMarketUpgrade {
             ParityMode::Reference => Err(reference_refusal(space, resolver)),
             _ => Ok(()),
         }
+    }
+
+    fn preflight_read_on(
+        &self,
+        _sys: &AttributeSystem,
+        resolver: ObjRef,
+        context: ObjRef,
+        cx: &mut EvalCx<'_>,
+    ) -> Result<(), AttrError> {
+        crate::eval::read_only_load_free("preflight_init_resident_on", || {
+            read(cx, resolver, context).map(|_| ())
+        })
     }
 
     fn value(

@@ -111,6 +111,34 @@ impl AttrWorld for World {
             None => Err(NotYet::layer_absent("GetCurrencyOnHand", "ow-vm", "test world").into()),
         }
     }
+    fn set_currency_on_hand(&mut self, info: ObjRef, form: u8, amount: i32) -> Result<(), AttrError> {
+        let Some(rows) = self.currency.as_mut() else {
+            return Err(NotYet::layer_absent("SetCurrencyOnHand", "ow-vm", "test world").into());
+        };
+        if form > 12 || form == 3 {
+            return Ok(());
+        }
+        let cap = match form {
+            0 => 99_999_999,
+            1 => 500,
+            _ => 999,
+        };
+        let capped = amount.min(cap);
+        if let Some(row) = rows.iter_mut().find(|(i, f, _)| *i == info && *f == form) {
+            row.2 = capped;
+        } else {
+            rows.push((info, form, capped));
+        }
+        self.notified = self.notified.saturating_add(1);
+        Ok(())
+    }
+    fn check_currency_write(&mut self, _info: ObjRef, _form: u8, _needs_read: bool) -> Result<(), AttrError> {
+        if self.currency.is_some() {
+            Ok(())
+        } else {
+            Err(NotYet::layer_absent("SetCurrencyOnHand", "ow-vm", "test world").into())
+        }
+    }
     fn attribute_changed(
         &mut self,
         _owner: ObjRef,
@@ -438,7 +466,7 @@ impl Fx {
             &mut space,
             "Engine.AttributeDefinitionMultiContext",
             base,
-            vec![],
+            vec![("MultiContextResolver", obj_kind(object))],
         );
         let definition = class(
             &mut space,
@@ -456,6 +484,10 @@ impl Fx {
         let resolvers: Vec<(&str, Vec<(&str, PropKind)>)> = vec![
             (
                 "Engine.ObjectPropertyAttributeValueResolver",
+                vec![("PropertyName", PropKind::Name)],
+            ),
+            (
+                "Engine.ReadOnlyObjectPropertyAttributeValueResolver",
                 vec![("PropertyName", PropKind::Name)],
             ),
             (

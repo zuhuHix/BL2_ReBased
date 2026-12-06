@@ -371,9 +371,9 @@ fn layer(e: VmError) -> (String, &'static str) {
     (n.what.to_string(), l)
 }
 
-pub(crate) fn not_read(e: VmError) -> String {
+pub(crate) fn not_ported(e: VmError) -> String {
     let n = not_yet(e);
-    assert_eq!(n.missing, Missing::NotRead, "{n:?}");
+    assert_eq!(n.missing, Missing::NotPorted, "{n:?}");
     n.what.to_string()
 }
 
@@ -466,23 +466,23 @@ fn the_non_gestalt_path_answers_none_one_mesh_or_refuses_the_merge() {
     assert_eq!((what.as_str(), l), (MERGE, MERGE_LAYER));
 }
 
-/// Residency (section 4, checks 2 to 4): an unloaded type or part is `NotRead`, and the walk's refusal comes before
-/// the component's data error.
+/// Residency (section 4, checks 2 to 4; GM1, GM3): an unloaded type or part is `NotPorted` (host residency boundary;
+/// native performs zero lazy loads), and the walk's refusal comes before the component's data error.
 #[test]
-fn an_unloaded_definition_refuses_not_read_before_the_component_is_checked() {
+fn an_unloaded_definition_refuses_not_ported_before_the_component_is_checked() {
     let mut x = fx();
     let un_type = x.handle("UnType");
     let data = x.data(vec![("WeaponTypeDefinition", some(un_type))]);
-    assert_eq!(not_read(build_composite_mesh(&mut x.vm, None, &data).unwrap_err()), NOT_LOADED);
+    assert_eq!(not_ported(build_composite_mesh(&mut x.vm, None, &data).unwrap_err()), NOT_LOADED);
     let ty = x.gestalt_type();
     let un_part = x.handle("UnPart");
     let data = x.data(vec![("WeaponTypeDefinition", some(ty)), ("StockPartDefinition", some(un_part))]);
-    assert_eq!(not_read(build_composite_mesh(&mut x.vm, None, &data).unwrap_err()), NOT_LOADED);
+    assert_eq!(not_ported(build_composite_mesh(&mut x.vm, None, &data).unwrap_err()), NOT_LOADED);
     assert!(x.vm.defs.is_unloaded(&x.vm.space, un_part), "nothing was loaded");
 }
 
-/// The component on the gestalt path (section 4, check 5): None and a wrong class are data errors, an unloaded
-/// handle is `NotRead`.
+/// The component on the gestalt path (section 4, check 5; GM5): None and a wrong class are data errors, an unloaded
+/// handle is `NotPorted`.
 #[test]
 fn the_gestalt_path_checks_the_component() {
     let mut x = fx();
@@ -492,7 +492,7 @@ fn the_gestalt_path_checks_the_component() {
     let mesh = x.o("ToyMeshObj");
     assert!(script(build_composite_mesh(&mut x.vm, Some(mesh), &data).unwrap_err()).contains(COMPONENT_CLASS));
     let un = x.handle("UnComp");
-    assert_eq!(not_read(build_composite_mesh(&mut x.vm, Some(un), &data).unwrap_err()), COMPONENT_NOT_LOADED);
+    assert_eq!(not_ported(build_composite_mesh(&mut x.vm, Some(un), &data).unwrap_err()), COMPONENT_NOT_LOADED);
 }
 
 /// A part whose class lacks a field the walk reads is a data error naming it (section 4, check 4).
@@ -528,24 +528,24 @@ fn the_copy_needs_both_gestalt_slots_held_whole() {
     *x.vm.space.slot_mut(c2, PropAddr::scalar(p)).unwrap() = bad;
     // Through `refused_copy` (review r1 of #634): the counters, the slots and the name table unchanged.
     assert_eq!(script(refused_copy(&mut x, Some(c1), Some(c2))), crate::gestalt_data::INIT_MISMATCH);
-    // A real stand-in (slotless, not a store definition, never loads): F1(ii)'s NotRead (the hub's ruling on #603),
+    // A real stand-in (slotless, not a store definition, never loads): F1(ii)'s NotPorted (GM8),
     // as the receiver or as the argument.
     let class = x.vm.space.heap.get(c1).unwrap().class;
     let ghost = x.vm.space.alloc_stand_in(class, "ToyGhostComp", ow_object::heap::Origin::Resource { package: 0, index: 1 }).unwrap();
     assert!(x.vm.space.heap.get(ghost).unwrap().slots.is_empty() && !x.vm.defs.is_loaded(&x.vm.space, ghost));
     for (this, from) in [(c1, ghost), (ghost, c1)] {
         let e = quiet(&mut x.vm, |vm| init_gestalt_mesh_data(vm, Some(this), Some(from)));
-        assert_eq!(not_read(e), crate::gestalt_data::INIT_STAND_IN);
+        assert_eq!(not_ported(e), crate::gestalt_data::INIT_STAND_IN);
     }
     // The self-copy answers before check 4, so even the stand-in succeeds with nothing written.
     init_gestalt_mesh_data(&mut x.vm, Some(ghost), Some(ghost)).unwrap();
     assert!(x.vm.space.heap.get(ghost).unwrap().slots.is_empty());
-    // A definition, not a stand-in: a loaded store export whose slots were never filled is NOT_DECODED (the store
-    // holds the data), as the receiver and as the argument. The slots are cleared directly (a fixture of that state).
+    // A definition, not a stand-in: a loaded store export whose slots were never filled is NOT_DECODED (`NotPorted`,
+    // GM8), as the receiver and as the argument. The slots are cleared directly (a fixture of that state).
     assert!(x.vm.defs.is_loaded(&x.vm.space, c2), "c2 is a store definition");
     x.vm.space.heap.get_mut(c2).unwrap().slots.clear();
-    assert_eq!(not_read(init_gestalt_mesh_data(&mut x.vm, Some(c1), Some(c2)).unwrap_err()), NOT_DECODED);
-    assert_eq!(not_read(init_gestalt_mesh_data(&mut x.vm, Some(c2), Some(c1)).unwrap_err()), NOT_DECODED);
+    assert_eq!(not_ported(init_gestalt_mesh_data(&mut x.vm, Some(c1), Some(c2)).unwrap_err()), NOT_DECODED);
+    assert_eq!(not_ported(init_gestalt_mesh_data(&mut x.vm, Some(c2), Some(c1)).unwrap_err()), NOT_DECODED);
 }
 
 /// The slot index of `PartMeshNames` in a `GestaltData` value.
@@ -563,28 +563,28 @@ pub(crate) fn quiet<T: std::fmt::Debug>(vm: &mut Vm, f: impl FnOnce(&mut Vm) -> 
     e
 }
 
-/// Review r1 of #596, item 5: an unloaded gestalt definition, and an unloaded part on the non-gestalt path, are
-/// `NotRead`; a stand-in definition is the defined [`STAND_IN`] refusal, not a heap error (item 2).
+/// Review r1 of #596, item 5 (GM2, GM3, GM4): an unloaded gestalt definition, and an unloaded part on the non-gestalt
+/// path, are `NotPorted`; a stand-in definition is the defined [`STAND_IN`] `NotPorted` refusal, not a heap error.
 #[test]
-fn unloaded_and_stand_in_definitions_refuse_not_read() {
+fn unloaded_and_stand_in_definitions_refuse_not_ported() {
     let mut x = fx();
     let (ty, un_gestalt) = (x.o("ToyType"), x.handle("UnGestalt"));
     x.set(ty, "GestaltMesh", some(un_gestalt));
     let data = x.data(vec![("WeaponTypeDefinition", some(ty))]);
-    assert_eq!(not_read(quiet(&mut x.vm, |vm| build_composite_mesh(vm, None, &data))), NOT_LOADED);
+    assert_eq!(not_ported(quiet(&mut x.vm, |vm| build_composite_mesh(vm, None, &data))), NOT_LOADED);
     x.set(ty, "GestaltMesh", Value::Object(None));
     let un_part = x.handle("UnPart");
     let data = x.data(vec![("WeaponTypeDefinition", some(ty)), ("GripPartDefinition", some(un_part))]);
-    assert_eq!(not_read(quiet(&mut x.vm, |vm| build_composite_mesh(vm, None, &data))), NOT_LOADED, "the non-gestalt path");
+    assert_eq!(not_ported(quiet(&mut x.vm, |vm| build_composite_mesh(vm, None, &data))), NOT_LOADED, "the non-gestalt path");
     let part_a = x.o("ToyPartA");
     let part_class = x.vm.space.heap.get(part_a).unwrap().class;
     let ghost = x.vm.space.alloc_stand_in(part_class, "ToyGhostPart", ow_object::heap::Origin::Resource { package: 0, index: 1 }).unwrap();
     let data = x.data(vec![("WeaponTypeDefinition", some(ty)), ("GripPartDefinition", some(ghost))]);
-    assert_eq!(not_read(quiet(&mut x.vm, |vm| build_composite_mesh(vm, None, &data))), STAND_IN);
+    assert_eq!(not_ported(quiet(&mut x.vm, |vm| build_composite_mesh(vm, None, &data))), STAND_IN);
     let type_class = x.vm.space.heap.get(ty).unwrap().class;
     let ghost_type = x.vm.space.alloc_stand_in(type_class, "ToyGhostType", ow_object::heap::Origin::Resource { package: 0, index: 1 }).unwrap();
     let data = x.data(vec![("WeaponTypeDefinition", some(ghost_type))]);
-    assert_eq!(not_read(quiet(&mut x.vm, |vm| build_composite_mesh(vm, None, &data))), STAND_IN);
+    assert_eq!(not_ported(quiet(&mut x.vm, |vm| build_composite_mesh(vm, None, &data))), STAND_IN);
 }
 
 /// Review r1 of #596, item 5: a field holding the wrong kind of value is a data error naming it. The values are
@@ -602,10 +602,14 @@ fn a_field_of_the_wrong_kind_is_a_data_error_naming_it() {
     let data = x.data(vec![("WeaponTypeDefinition", some(ty))]);
     let e = quiet(&mut x.vm, |vm| build_composite_mesh(vm, None, &data));
     assert!(matches!(e, VmError::Script { .. }) && e.to_string().contains("GestaltMesh"), "{e}");
-    for (field, v) in [("GestaltModeSkeletalMeshName", Value::Int(2)), ("NongestaltSkeletalMesh", Value::Int(3))] {
+    for (gestalt_mode, field, v) in [
+        (true, "GestaltModeSkeletalMeshName", Value::Int(2)),
+        (false, "NongestaltSkeletalMesh", Value::Int(3)),
+    ] {
         let mut x = fx();
         let ty = x.gestalt_type();
         let a = x.o("ToyPartA");
+        x.set(a, "bIsGestaltMode", Value::Bool(gestalt_mode));
         put(&mut x, a, field, v);
         let data = x.data(vec![("WeaponTypeDefinition", some(ty)), ("BodyPartDefinition", some(a))]);
         let e = quiet(&mut x.vm, |vm| build_composite_mesh(vm, None, &data));
@@ -654,9 +658,10 @@ fn refused_copy(x: &mut Fx, this: Option<ObjRef>, from: Option<ObjRef>) -> VmErr
     e
 }
 
-/// Lane FOLLOWUP-GESTALT-OPERAND-ORDER: one order on each operand, the receiver first. None is a data error; an
-/// unloaded handle is `NotRead` before its class is read (an unloaded mesh handle is `NotRead`, not a class error);
-/// a resident object of another class is a data error, also when its class declares a same-named `GestaltData`.
+/// Lane FOLLOWUP-GESTALT-OPERAND-ORDER (GM6, GM7): one order on each operand, the receiver first. None is a data
+/// error; an unloaded handle is `NotPorted` before its class is read (an unloaded mesh handle is `NotPorted`, not a
+/// class error); a resident object of another class is a data error, also when its class declares a same-named
+/// `GestaltData`.
 #[test]
 fn each_operand_refuses_in_one_order() {
     let mut x = fx();
@@ -664,33 +669,32 @@ fn each_operand_refuses_in_one_order() {
     let look = lookalike(&mut x);
     // The receiver, with a good argument.
     assert_eq!(script(refused_copy(&mut x, None, Some(c1))), RECEIVER_NONE);
-    assert_eq!(not_read(refused_copy(&mut x, Some(un), Some(c1))), RECEIVER_NOT_LOADED);
-    assert_eq!(not_read(refused_copy(&mut x, Some(un_mesh), Some(c1))), RECEIVER_NOT_LOADED, "residency before class");
+    assert_eq!(not_ported(refused_copy(&mut x, Some(un), Some(c1))), RECEIVER_NOT_LOADED);
+    assert_eq!(not_ported(refused_copy(&mut x, Some(un_mesh), Some(c1))), RECEIVER_NOT_LOADED, "residency before class");
     for wrong in [mesh, look] {
         let e = script(refused_copy(&mut x, Some(wrong), Some(c1)));
         assert!(e.contains("the receiver is a") && e.contains(COMPONENT_CLASS), "{e}");
     }
     // The argument, with a good receiver.
     assert_eq!(script(refused_copy(&mut x, Some(c1), None)), "InitGestaltMeshDataFromOther: ComponentToCopyFrom is None");
-    assert_eq!(not_read(refused_copy(&mut x, Some(c1), Some(un))), ARGUMENT_NOT_LOADED);
-    assert_eq!(not_read(refused_copy(&mut x, Some(c1), Some(un_mesh))), ARGUMENT_NOT_LOADED, "residency before class");
+    assert_eq!(not_ported(refused_copy(&mut x, Some(c1), Some(un))), ARGUMENT_NOT_LOADED);
+    assert_eq!(not_ported(refused_copy(&mut x, Some(c1), Some(un_mesh))), ARGUMENT_NOT_LOADED, "residency before class");
     for wrong in [mesh, look] {
         let e = script(refused_copy(&mut x, Some(c1), Some(wrong)));
         assert!(e.contains("ComponentToCopyFrom is a") && e.contains(COMPONENT_CLASS), "{e}");
     }
     // The receiver is checked whole before the argument: a bad receiver wins over a bad argument.
     assert_eq!(script(refused_copy(&mut x, None, Some(un))), RECEIVER_NONE);
-    assert_eq!(not_read(refused_copy(&mut x, Some(un), None)), RECEIVER_NOT_LOADED);
+    assert_eq!(not_ported(refused_copy(&mut x, Some(un), None)), RECEIVER_NOT_LOADED);
     for o in [un, un_mesh] {
         assert!(x.vm.defs.is_unloaded(&x.vm.space, o), "never loaded");
     }
 }
 
 /// The note's test 5: a self-copy succeeds with nothing written, nothing loaded or drawn and no name interned. Then
-/// the layer's refusals (F1, the hub's ruling on #603: the copy's slot checks replaced the note's pre-layer
-/// `LayerAbsent`) are exact, with nothing changed, and a copy between two whole components is one whole-slot write:
-/// the receiver keeps its identity and its own `SkeletalMesh`, and its `GestaltData` is the argument's value, the
-/// objects inside it the same objects.
+/// the layer's refusals (F1, the hub's ruling on #603; GM8 `NotPorted`) are exact, with nothing changed, and a copy
+/// between two whole components is one whole-slot write: the receiver keeps its identity and its own `SkeletalMesh`,
+/// and its `GestaltData` is the argument's value, the objects inside it the same objects.
 #[test]
 fn the_self_copy_the_layer_refusals_and_one_whole_slot_write() {
     let mut x = fx();
@@ -703,7 +707,7 @@ fn the_self_copy_the_layer_refusals_and_one_whole_slot_write() {
     let ghost = x.vm.space.alloc_stand_in(class, "ToyGhostComp", ow_object::heap::Origin::Resource { package: 0, index: 1 }).unwrap();
     for (this, from) in [(c1, ghost), (ghost, c1)] {
         let n = not_yet(refused_copy(&mut x, Some(this), Some(from)));
-        assert_eq!((n.missing, n.what.as_ref(), n.record), (Missing::NotRead, crate::gestalt_data::INIT_STAND_IN, crate::gestalt_data::DATA_RECORD));
+        assert_eq!((n.missing, n.what.as_ref(), n.record), (Missing::NotPorted, crate::gestalt_data::INIT_STAND_IN, crate::gestalt_data::DATA_RECORD));
     }
     // The whole-slot write. Each component holds its own mesh; c1's GestaltData names mesh A.
     x.set(c1, "SkeletalMesh", some(mesh_a));
@@ -730,7 +734,7 @@ fn the_self_copy_the_layer_refusals_and_one_whole_slot_write() {
     x.vm.space.heap.get_mut(c2).unwrap().slots.clear();
     for (this, from) in [(c1, c2), (c2, c1)] {
         let n = not_yet(refused_copy(&mut x, Some(this), Some(from)));
-        assert_eq!((n.missing, n.what.as_ref(), n.record), (Missing::NotRead, NOT_DECODED, INIT_RECORD));
+        assert_eq!((n.missing, n.what.as_ref(), n.record), (Missing::NotPorted, NOT_DECODED, INIT_RECORD));
     }
 }
 
@@ -772,7 +776,7 @@ fn declare_init(x: &mut Fx) -> ow_object::ids::FuncId {
 }
 
 /// Review r1 of #634, item 1: through the registered native, the receiver is answered whole before argument 0 is read
-/// or converted: an unloaded receiver with a raw int argument is `NotRead`, and a None receiver is `RECEIVER_NONE`.
+/// or converted: an unloaded receiver with a raw int argument is `NotPorted`, and a None receiver is `RECEIVER_NONE`.
 #[test]
 fn the_native_answers_the_receiver_before_converting_its_argument() {
     let mut x = fx();
@@ -780,7 +784,7 @@ fn the_native_answers_the_receiver_before_converting_its_argument() {
     let f = declare_init(&mut x);
     let un = x.handle("UnComp");
     let mark = crate::equip::card::load_and_code_mark(&x.vm);
-    assert_eq!(not_read(x.vm.call(f, Some(un), vec![Value::Int(1)]).unwrap_err()), RECEIVER_NOT_LOADED);
+    assert_eq!(not_ported(x.vm.call(f, Some(un), vec![Value::Int(1)]).unwrap_err()), RECEIVER_NOT_LOADED);
     assert_eq!(script(x.vm.call(f, None, vec![Value::Int(1)]).unwrap_err()), RECEIVER_NONE);
     assert_eq!(crate::equip::card::load_and_code_mark(&x.vm), mark, "nothing written, drawn or loaded");
     assert!(x.vm.defs.is_unloaded(&x.vm.space, un));
@@ -821,4 +825,275 @@ fn register_keeps_an_existing_handler_per_key() {
         }
         register(&mut x.vm).unwrap();
     }
+}
+
+/// Scalar property declarations require `array_dim == 1` and the right `PropKind`; fixed-size arrays or wrong kinds
+/// fail write-free with `VmError::Script` naming the field, and `complete` rejects `dim != 1` for structs and arrays.
+#[test]
+fn non_scalar_and_wrong_declared_kind_fields_are_script_errors() {
+    let mut x = fx();
+    let object = x.vm.space.classes.by_path("Engine.Object").unwrap();
+    let obj = PropKind::Object { class: object };
+    let mut bad_gm = PropertyDecl::new(x.vm.space.names.intern("GestaltMesh"), obj.clone());
+    bad_gm.array_dim = 2;
+    let bad_ty_class = x.vm.space.classes.define("Test.BadArrayType", Some(object), vec![bad_gm]).unwrap();
+    let bad_ty = x.vm.space.alloc(bad_ty_class, "BadTy", None, ow_object::heap::Origin::Runtime).unwrap();
+    let data = x.data(vec![("WeaponTypeDefinition", some(bad_ty))]);
+    let e = script(quiet(&mut x.vm, |vm| build_composite_mesh(vm, None, &data)));
+    assert!(e.contains("GestaltMesh") && e.contains("static array"), "{e}");
+
+    // Wrong declared PropKind on bIsGestaltMode (Int instead of Bool).
+    let bad_part_class = x
+        .vm
+        .space
+        .classes
+        .define(
+            "Test.BadPart",
+            Some(object),
+            vec![
+                PropertyDecl::new(x.vm.space.names.intern("bIsGestaltMode"), PropKind::Int),
+                PropertyDecl::new(x.vm.space.names.intern("NongestaltSkeletalMesh"), obj),
+            ],
+        )
+        .unwrap();
+    let bad_part = x.vm.space.alloc(bad_part_class, "BadPart", None, ow_object::heap::Origin::Runtime).unwrap();
+    let ty = x.gestalt_type();
+    let data = x.data(vec![("WeaponTypeDefinition", some(ty)), ("BodyPartDefinition", some(bad_part))]);
+    let e = script(quiet(&mut x.vm, |vm| build_composite_mesh(vm, None, &data)));
+    assert!(e.contains("bIsGestaltMode") && e.contains("not a bool"), "{e}");
+
+    // `complete` enforces `dim == 1` on structs and arrays as well as primitives.
+    let c1 = x.o("ToyComp1");
+    let class = x.vm.space.heap.get(c1).unwrap().class;
+    let p = x.vm.space.prop(class, "GestaltData").unwrap();
+    let decl = x.vm.space.classes.decl(p).unwrap().kind.clone();
+    let val = x.vm.space.read(c1, PropAddr::scalar(p)).unwrap().clone();
+    assert!(complete(&x.vm, &val, &decl, 1));
+    assert!(!complete(&x.vm, &val, &decl, 2));
+    assert!(complete(&x.vm, &Value::array(vec![]), &PropKind::Array(Box::new(PropKind::Int)), 1));
+    assert!(!complete(&x.vm, &Value::array(vec![]), &PropKind::Array(Box::new(PropKind::Int)), 2));
+}
+
+/// Pre-Sol hardening: direct and inherited skipped decode tags refuse write-free with `NotRead` via
+/// `DefStore::is_skipped_or_inherited`, and unloaded class stubs refuse with `NotPorted` in `is_component`.
+#[test]
+fn skipped_decode_tags_and_unloaded_component_stub_refuse_write_free() {
+    let dir = std::env::temp_dir().join(format!(
+        "ow-gestalt-skip-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let engine = {
+        let mut t = ScriptToy::with_imports(&[
+            "Class",
+            "ScriptStruct",
+            "BoolProperty",
+            "NameProperty",
+            "ObjectProperty",
+            "StructProperty",
+            "IntProperty",
+        ]);
+        let object = t.class("Object", 0);
+        let gd = t.p.add_export_with(Export::new(t.import("ScriptStruct"), "GestaltMeshData", vec![0u8; 16]));
+        t.prop("Int", gd, "Dummy", 0, 0);
+        let smc = t.class("SkeletalMeshComponent", object);
+        t.prop("Struct", smc, "GestaltData", 0, gd);
+
+        let wtype = t.class("WeaponTypeDefinition", object);
+        t.prop("Object", wtype, "GestaltMesh", 0, object);
+
+        let gdef = t.class("GestaltDefinition", object);
+        t.prop("Object", gdef, "GestaltSkeletalMesh", 0, object);
+
+        let part = t.class("WeaponPartDefinition", object);
+        t.prop("Bool", part, "bIsGestaltMode", 0, 0);
+        t.prop("Object", part, "NongestaltSkeletalMesh", 0, object);
+        t.prop("Name", part, "GestaltModeSkeletalMeshName", 0, 0);
+        t.prop("Name", part, "AdditionalGestaltModeSkeletalMeshNames", 0, 0);
+
+        let data_st = t.p.add_export_with(Export::new(t.import("ScriptStruct"), "WeaponDefinitionData", vec![0u8; 16]));
+        t.prop("Object", data_st, "WeaponTypeDefinition", 0, object);
+        for slot in &WEAPON_ALL_PARTS[..WEAPON_ALL_PARTS.len() - 2] {
+            t.prop("Object", data_st, slot, 0, object);
+        }
+        t.prop("Struct", wtype, "DummyData", 0, data_st);
+
+        // 1. Direct skip: WeaponTypeDefinition with malformed GestaltMesh tag (defaults to None -> would take non-gestalt).
+        let mut body_ty = ints(&[0]);
+        body_ty.extend(t.p.tag("GestaltMesh", "ObjectProperty", &[0x01]));
+        body_ty.extend_from_slice(&t.none);
+        t.p.add_export(wtype, "Type_SkippedGestaltMesh", body_ty);
+
+        // Clean WeaponTypeDefinition (GestaltMesh = None -> non-gestalt path reaches part walk).
+        let mut body_clean_ty = ints(&[0]);
+        body_clean_ty.extend_from_slice(&t.none);
+        t.p.add_export(wtype, "Type_Clean", body_clean_ty);
+
+        // Clean gestalt path: Type_Gestalt -> GestaltDef_Clean -> SharedMesh_Clean.
+        let mut body_shared = ints(&[0]);
+        body_shared.extend_from_slice(&t.none);
+        let shared_idx = t.p.add_export(object, "SharedMesh_Clean", body_shared);
+        let mut body_gdef = ints(&[0]);
+        body_gdef.extend(t.p.object_tag("GestaltSkeletalMesh", shared_idx));
+        body_gdef.extend_from_slice(&t.none);
+        let gdef_idx = t.p.add_export(gdef, "GestaltDef_Clean", body_gdef);
+        let mut body_ty_g = ints(&[0]);
+        body_ty_g.extend(t.p.object_tag("GestaltMesh", gdef_idx));
+        body_ty_g.extend_from_slice(&t.none);
+        t.p.add_export(wtype, "Type_Gestalt", body_ty_g);
+
+        // 2. Inherited archetype skip: base part has malformed bIsGestaltMode tag, derived part inherits it.
+        let mut body_part_base = ints(&[0]);
+        body_part_base.extend(t.p.tag("bIsGestaltMode", "ObjectProperty", &[0x01]));
+        body_part_base.extend_from_slice(&t.none);
+        let base_part_idx = t.p.add_export(part, "Part_SkippedGestaltMode", body_part_base);
+        let mut body_part_child = ints(&[0]);
+        body_part_child.extend_from_slice(&t.none);
+        let mut exp_part_child = Export::new(part, "Part_InheritedSkippedGestaltMode", body_part_child);
+        exp_part_child.archetype = base_part_idx;
+        t.p.add_export_with(exp_part_child);
+
+        // Non-gestalt part (bIsGestaltMode = false) with valid NongestaltSkeletalMesh and skipped
+        // GestaltModeSkeletalMeshName (unused on the !gestalt_mode branch).
+        let mut body_mesh = ints(&[0]);
+        body_mesh.extend_from_slice(&t.none);
+        let valid_mesh_idx = t.p.add_export(object, "Mesh_Valid", body_mesh);
+        let mut body_part_unused_skip = ints(&[0]);
+        body_part_unused_skip.extend(t.p.object_tag("NongestaltSkeletalMesh", valid_mesh_idx));
+        body_part_unused_skip.extend(t.p.tag("GestaltModeSkeletalMeshName", "ObjectProperty", &[0x01]));
+        body_part_unused_skip.extend_from_slice(&t.none);
+        t.p.add_export(part, "Part_NonGestaltSkippedName", body_part_unused_skip);
+
+        // Gestalt-mode part with GestaltModeSkeletalMeshName = None and skipped AdditionalGestaltModeSkeletalMeshNames
+        // (unused when primary name is None).
+        let mut body_part_none_extra = ints(&[0]);
+        body_part_none_extra.extend(t.p.bool_tag("bIsGestaltMode", true));
+        body_part_none_extra.extend(t.p.tag("AdditionalGestaltModeSkeletalMeshNames", "ObjectProperty", &[0x01]));
+        body_part_none_extra.extend_from_slice(&t.none);
+        t.p.add_export(part, "Part_GestaltNoneNameSkippedExtra", body_part_none_extra);
+
+        // 3. Direct skip on SkeletalMeshComponent.GestaltData.
+        let mut body_comp_skip = ints(&[0]);
+        body_comp_skip.extend(t.p.tag("GestaltData", "ObjectProperty", &[0x01]));
+        body_comp_skip.extend_from_slice(&t.none);
+        t.p.add_export(smc, "Comp_SkippedGestaltData", body_comp_skip);
+
+        let mut body_comp_clean = ints(&[0]);
+        body_comp_clean.extend_from_slice(&t.none);
+        t.p.add_export(smc, "Comp_Clean", body_comp_clean.clone());
+        t.p.add_export(smc, "Comp_Target", body_comp_clean);
+
+        t.build()
+    };
+
+    let defs = DefStore::from_synthetic(
+        &dir,
+        &[("Engine.upk", engine.as_slice())],
+        IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+    )
+    .unwrap();
+    let mut vm = Vm::new(ObjectSpace::new(), defs, Rc::new(AttributeSystem::new_empty()), ParityMode::Off);
+    let _ = vm.find_class("Engine.SkeletalMeshComponent").unwrap();
+    let _ = vm.find_class("Engine.WeaponTypeDefinition").unwrap();
+    let _ = vm.find_class("Engine.WeaponPartDefinition").unwrap();
+    let _ = vm.find_class("Engine.GestaltDefinition").unwrap();
+
+    let ty_skip = vm.defs.find(&mut vm.space, &ObjectPath::parse("Engine.Type_SkippedGestaltMesh").unwrap()).unwrap().unwrap();
+    let ty_clean = vm.defs.find(&mut vm.space, &ObjectPath::parse("Engine.Type_Clean").unwrap()).unwrap().unwrap();
+    let ty_gestalt = vm.defs.find(&mut vm.space, &ObjectPath::parse("Engine.Type_Gestalt").unwrap()).unwrap().unwrap();
+    let gdef_clean = vm.defs.find(&mut vm.space, &ObjectPath::parse("Engine.GestaltDef_Clean").unwrap()).unwrap().unwrap();
+    let shared_clean = vm.defs.find(&mut vm.space, &ObjectPath::parse("Engine.SharedMesh_Clean").unwrap()).unwrap().unwrap();
+    let mesh_valid = vm.defs.find(&mut vm.space, &ObjectPath::parse("Engine.Mesh_Valid").unwrap()).unwrap().unwrap();
+    let part_inh = vm.defs.find(&mut vm.space, &ObjectPath::parse("Engine.Part_InheritedSkippedGestaltMode").unwrap()).unwrap().unwrap();
+    let part_ng_skip = vm.defs.find(&mut vm.space, &ObjectPath::parse("Engine.Part_NonGestaltSkippedName").unwrap()).unwrap().unwrap();
+    let part_none_extra = vm.defs.find(&mut vm.space, &ObjectPath::parse("Engine.Part_GestaltNoneNameSkippedExtra").unwrap()).unwrap().unwrap();
+    let comp_skip = vm.defs.find(&mut vm.space, &ObjectPath::parse("Engine.Comp_SkippedGestaltData").unwrap()).unwrap().unwrap();
+    let comp_clean = vm.defs.find(&mut vm.space, &ObjectPath::parse("Engine.Comp_Clean").unwrap()).unwrap().unwrap();
+    let comp_target = vm.defs.find(&mut vm.space, &ObjectPath::parse("Engine.Comp_Target").unwrap()).unwrap().unwrap();
+
+    let data_ty = vm.space.classes.struct_by_path("Engine.WeaponDefinitionData").unwrap();
+    let make_data = |vm: &Vm, ty: ObjRef, body: Option<ObjRef>| -> Value {
+        let mut v = vm.space.classes.zero_value(&PropKind::Struct(data_ty));
+        let layout = vm.space.classes.struct_layout(data_ty).unwrap();
+        let sv = v.struct_mut().unwrap();
+        let (ti, _) = layout.field(vm.space.names.find("WeaponTypeDefinition").unwrap()).unwrap();
+        sv.fields[ti as usize] = Value::Object(Some(ty));
+        if let Some(b) = body {
+            let (bi, _) = layout.field(vm.space.names.find("BodyPartDefinition").unwrap()).unwrap();
+            sv.fields[bi as usize] = Value::Object(Some(b));
+        }
+        v
+    };
+
+    // 1. Direct skipped GestaltMesh refuses write-free with NotRead.
+    let d1 = make_data(&vm, ty_skip, None);
+    let n1 = not_yet(quiet(&mut vm, |vm| build_composite_mesh(vm, None, &d1)));
+    assert_eq!(n1.missing, Missing::NotRead, "{n1:?}");
+    assert!(n1.what.contains("GestaltMesh"), "{n1:?}");
+
+    // 2. Inherited skipped bIsGestaltMode refuses write-free with NotRead.
+    let d2 = make_data(&vm, ty_clean, Some(part_inh));
+    let n2 = not_yet(quiet(&mut vm, |vm| build_composite_mesh(vm, None, &d2)));
+    assert_eq!(n2.missing, Missing::NotRead, "{n2:?}");
+    assert!(n2.what.contains("bIsGestaltMode"), "{n2:?}");
+
+    // 2b. Unused skipped fields in composite_plan do not refuse the part:
+    // non-gestalt part with valid NongestaltSkeletalMesh and skipped GestaltModeSkeletalMeshName builds cleanly
+    // on both the non-gestalt and gestalt paths, and a gestalt part with None primary name ignores skipped extras.
+    let d2_ng = make_data(&vm, ty_clean, Some(part_ng_skip));
+    assert_eq!(build_composite_mesh(&mut vm, None, &d2_ng).unwrap(), Some(mesh_valid));
+    let d2_g = make_data(&vm, ty_gestalt, Some(part_ng_skip));
+    let mesh_valid_name = vm.space.heap.get(mesh_valid).unwrap().name;
+    assert_eq!(
+        composite_plan(&vm, &d2_g).unwrap(),
+        Some(CompositePlan::Gestalt { definition: gdef_clean, mesh: shared_clean, names: vec![mesh_valid_name] }),
+    );
+    let d2_none_extra = make_data(&vm, ty_gestalt, Some(part_none_extra));
+    assert_eq!(
+        composite_plan(&vm, &d2_none_extra).unwrap(),
+        Some(CompositePlan::Gestalt { definition: gdef_clean, mesh: shared_clean, names: vec![] }),
+    );
+
+    // 3a. Direct skipped GestaltData on the source refuses write-free with NotRead in InitGestaltMeshDataFromOther.
+    let n3 = not_yet(quiet(&mut vm, |vm| init_gestalt_mesh_data(vm, Some(comp_clean), Some(comp_skip))));
+    assert_eq!(n3.missing, Missing::NotRead, "{n3:?}");
+    assert!(n3.what.contains("GestaltData"), "{n3:?}");
+
+    // 3b. Reversed copy: skipped GestaltData on the destination succeeds when copying from a clean source, clears the
+    // destination's skipped taint, and lets the repaired destination serve as a clean source for a follow-up copy.
+    let smc_cls = vm.space.heap.get(comp_clean).unwrap().class;
+    let gd_prop = vm.space.prop(smc_cls, "GestaltData").unwrap();
+    let mut clean_val = vm.space.read(comp_clean, PropAddr::scalar(gd_prop)).unwrap().clone();
+    clean_val.struct_mut().unwrap().fields[0] = Value::Int(42);
+    vm.space.write(comp_clean, PropAddr::scalar(gd_prop), clean_val.clone()).unwrap();
+    assert!(vm.defs.is_skipped_or_inherited(&vm.space, comp_skip, gd_prop));
+
+    init_gestalt_mesh_data(&mut vm, Some(comp_skip), Some(comp_clean)).unwrap();
+    assert_eq!(vm.space.read(comp_skip, PropAddr::scalar(gd_prop)).unwrap(), &clean_val);
+    assert!(!vm.defs.is_skipped_or_inherited(&vm.space, comp_skip, gd_prop));
+    assert!(vm.defs.is_skipped(&vm.space, comp_skip, gd_prop), "as-loaded mark stays untouched");
+
+    init_gestalt_mesh_data(&mut vm, Some(comp_target), Some(comp_skip)).unwrap();
+    assert_eq!(vm.space.read(comp_target, PropAddr::scalar(gd_prop)).unwrap(), &clean_val);
+
+    // 4. Unloaded/undefined component class stub in is_component refuses write-free with NotPorted.
+    let mut x = fx();
+    let stub_cls = x.vm.space.classes.declare("Test.UnloadedSkeletalSub").unwrap();
+    let obj_cls = x.vm.space.classes.by_path("Engine.Object").unwrap();
+    let stub_comp = x
+        .vm
+        .space
+        .alloc_stand_in(obj_cls, "StubComp", ow_object::heap::Origin::Resource { package: 0, index: 1 })
+        .unwrap();
+    x.vm.space.heap.get_mut(stub_comp).unwrap().class = stub_cls;
+    let ty = x.gestalt_type();
+    let d4 = x.data(vec![("WeaponTypeDefinition", some(ty))]);
+    let n4 = not_yet(quiet(&mut x.vm, |vm| build_composite_mesh(vm, Some(stub_comp), &d4)));
+    assert_eq!(n4.missing, Missing::NotPorted, "{n4:?}");
+    assert!(n4.what.contains("not loaded"), "{n4:?}");
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

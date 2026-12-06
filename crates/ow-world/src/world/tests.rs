@@ -508,6 +508,7 @@ fn package() -> Vec<u8> {
     let pawn = t.class("Pawn", actor);
     t.prop("Object", pawn, "NextPawn", 0, actor);
     t.prop("Object", pawn, "Controller", 0, actor);
+    t.prop("Struct", pawn, "Floor", 0, vector);
     // The kill's state (review r1 of #481, item 1): `Dying.BeginState` notes 30, standing for its dying writes.
     let dying = toy_state(&mut t, pawn, "Dying");
     void(&mut t, dying, "BeginState", &[], |_, a| note(a, &ids, 30));
@@ -2419,7 +2420,14 @@ fn destroy_is_not_yet_where_this_world_cannot_run_the_routine() {
         let mut x = fx();
         let p = x.spawn("Probe");
         let other = x.spawn("Probe");
-        set_field(&mut x.w.vm.space, p, "Base", Value::Object(Some(other))).unwrap();
+        let probe_cls = x.class("Probe");
+        let cold_base = x
+            .w
+            .vm
+            .space
+            .alloc_stand_in(probe_cls, "ColdBase", ow_object::heap::Origin::Default { class: probe_cls })
+            .unwrap();
+        set_field(&mut x.w.vm.space, p, "Base", Value::Object(Some(cold_base))).unwrap();
         assert!(matches!(
             vm_missing(destroy(&mut x.w.vm, p).unwrap_err()),
             Missing::NotRead
@@ -2748,9 +2756,10 @@ fn get_data_store_client_is_the_worlds_outside_reference() {
     });
 }
 
-/// The player pawn data manager (NATIVE_PAWN_DATA.md; decision 2026-11-19-24), Off: the getter reads the field and is
-/// `NotYet` before the set-up; the set-up makes one manager and keeps it; an existing manager the set-up would have to
-/// pick is `NotYet`.
+/// The player pawn data manager (NATIVE_PAWN_DATA.md; NATIVE_PLAYER_PAWN_TAIL_AND_PAWN_DATA_GAPS.md §2), Off: the
+/// getter is a plain field read returning `None` when unset (no `NotRead`, no lazy creation); `set_up` creates one
+/// manager when none is live, keeps a set field, reuses an existing live non-pending-kill manager, and skips a
+/// destroyed (pending-kill) manager.
 #[test]
 fn the_pawn_data_manager_is_read_from_the_globals_after_the_set_up() {
     run(|| {
@@ -2758,22 +2767,30 @@ fn the_pawn_data_manager_is_read_from_the_globals_after_the_set_up() {
         pawn_data::Pack.register(x.vm()).unwrap();
         let class = x.class("WillowGlobals");
         let globals = ow_vm::interp::instantiate_from_defaults(x.vm(), class).unwrap();
-        let get = |x: &mut Fx| x.call("WillowGlobals.GetPlayerPawnDataManager", Some(globals), Vec::new());
-        let before = get(&mut x);
-        assert!(matches!(&before, Err(VmError::NotYet(n)) if n.missing == Missing::NotRead), "{before:?}");
+        let get = |x: &mut Fx, g: ObjRef| x.call("WillowGlobals.GetPlayerPawnDataManager", Some(g), Vec::new());
+        let heap_before = x.w.vm.space.heap.len();
+        assert_eq!(get(&mut x, globals).unwrap(), Value::Object(None), "unset field returns None");
+        assert_eq!(x.w.vm.space.heap.len(), heap_before, "no lazy creation");
         let made = pawn_data::set_up(x.vm(), globals).unwrap();
-        assert_eq!(get(&mut x).unwrap(), Value::Object(Some(made)));
-        assert_eq!(get(&mut x).unwrap(), Value::Object(Some(made)), "the same object on every call");
+        assert_eq!(get(&mut x, globals).unwrap(), Value::Object(Some(made)));
+        assert_eq!(get(&mut x, globals).unwrap(), Value::Object(Some(made)), "the same object on every call");
         assert_eq!(pawn_data::set_up(x.vm(), globals).unwrap(), made, "a set field is kept");
-        // A second globals object with an empty field while a manager is alive: the engine check is not read.
+        // A second globals object with an empty field while a live manager exists reuses that exact instance (§2.2).
         let other = ow_vm::interp::instantiate_from_defaults(x.vm(), class).unwrap();
-        let refused = pawn_data::set_up(x.vm(), other).unwrap_err();
-        assert!(matches!(&refused, VmError::NotYet(n) if n.missing == Missing::NotRead), "{refused}");
+        assert_eq!(pawn_data::set_up(x.vm(), other).unwrap(), made, "reuses existing live manager");
+        assert_eq!(get(&mut x, other).unwrap(), Value::Object(Some(made)));
+        // A destroyed (pending-kill) manager is skipped and a fresh one is constructed (§2.2).
+        x.vm().space.heap.destroy(made).unwrap();
+        let third = ow_vm::interp::instantiate_from_defaults(x.vm(), class).unwrap();
+        let fresh = pawn_data::set_up(x.vm(), third).unwrap();
+        assert_ne!(fresh, made, "pending-kill manager is skipped");
+        assert_eq!(get(&mut x, third).unwrap(), Value::Object(Some(fresh)));
     });
 }
 
-/// `FindAlreadyLoadedObject`, Off: an object in memory at the full path (any case), None for nothing there, and
-/// `NotYet { NotRead }` for a partial path and for an empty one.
+/// `FindAlreadyLoadedObject`, Off (NATIVE_PLAYER_PAWN_TAIL_AND_PAWN_DATA_GAPS.md §3.1-§3.2): resolves full paths
+/// (case-insensitively, with optional `Class'...'` quotes and `:` separators), returns `None` for `""` and for
+/// partial names of nested objects, and matches top-level objects (`Outer == None`) on single-segment paths.
 #[test]
 fn find_already_loaded_object_looks_up_full_paths_in_memory() {
     run(|| {
@@ -2783,26 +2800,38 @@ fn find_already_loaded_object_looks_up_full_paths_in_memory() {
         let globals = ow_vm::interp::instantiate_from_defaults(x.vm(), globals_class).unwrap();
         let manager = pawn_data::set_up(x.vm(), globals).unwrap();
         let thing = x.class("Thing");
-        // A top-level package names its own path (Object.PathName); the toy package set has no Core, so declare it.
-        let package = x.vm().space.classes.define("Core.Package", None, vec![]).unwrap();
+        // A top-level package names its own path (Object.PathName); the toy package set has no Core, so declare it
+        // under Object as Core.Package inherits from Core.Object in UE3.
+        let object = x.class("Object");
+        let package = x.vm().space.classes.define("Core.Package", Some(object), vec![]).unwrap();
         let outer = x.vm().space.alloc(package, "ToyPackage", None, ow_object::heap::Origin::Runtime).unwrap();
         let inner = x.vm().space.alloc(thing, "ToyArchetype", Some(outer), ow_object::heap::Origin::Runtime).unwrap();
+        let sub = x.vm().space.alloc(thing, "SubThing", Some(inner), ow_object::heap::Origin::Runtime).unwrap();
         let find = |x: &mut Fx, p: &str| {
             x.call("WillowPlayerPawnDataManager.FindAlreadyLoadedObject", Some(manager), vec![Value::Str(p.into())])
         };
         assert_eq!(find(&mut x, "ToyPackage.ToyArchetype").unwrap(), Value::Object(Some(inner)));
         assert_eq!(find(&mut x, "toypackage.TOYARCHETYPE").unwrap(), Value::Object(Some(inner)), "names compare in any case");
+        assert_eq!(find(&mut x, "WillowPlayerPawn'ToyPackage.ToyArchetype'").unwrap(), Value::Object(Some(inner)));
+        assert_eq!(find(&mut x, "ToyPackage:ToyArchetype").unwrap(), Value::Object(Some(inner)));
+        assert_eq!(find(&mut x, "WillowPlayerPawn'ToyPackage:ToyArchetype'").unwrap(), Value::Object(Some(inner)));
+        assert_eq!(find(&mut x, "ToyPackage.ToyArchetype:SubThing").unwrap(), Value::Object(Some(sub)));
+        assert_eq!(find(&mut x, "ToyPackage.ToyArchetype.SubThing").unwrap(), Value::Object(Some(sub)));
         assert_eq!(find(&mut x, "ToyPackage.Nothing").unwrap(), Value::Object(None));
-        for partial in ["ToyArchetype", ""] {
-            let r = find(&mut x, partial);
-            assert!(matches!(&r, Err(VmError::NotYet(n)) if n.missing == Missing::NotRead), "{partial:?}: {r:?}");
-        }
+        // Empty path and partial path of a nested object return None (no NotRead).
+        assert_eq!(find(&mut x, "").unwrap(), Value::Object(None));
+        assert_eq!(find(&mut x, "WillowPlayerPawn''").unwrap(), Value::Object(None));
+        assert_eq!(find(&mut x, "ToyArchetype").unwrap(), Value::Object(None), "nested object never matches single segment");
+        // Single-segment path matches a live top-level object with Outer == None (e.g. a Package).
+        assert_eq!(find(&mut x, "ToyPackage").unwrap(), Value::Object(Some(outer)));
+        assert_eq!(find(&mut x, "toypackage").unwrap(), Value::Object(Some(outer)));
     });
 }
 
-/// `FindAlreadyLoadedObject` and the store (review r1 of #411): a loaded definition is in memory; a store handle that
-/// is not loaded, and a path an installed package holds that nothing has named yet, are `NotYet { NotRead }`; a path no
-/// package holds is None. A run-time object with no outer that shares the name is skipped, not an error.
+/// `FindAlreadyLoadedObject` and the store (NATIVE_PLAYER_PAWN_TAIL_AND_PAWN_DATA_GAPS.md §3.3-§3.4): a loaded
+/// definition is in memory; an unloaded path held by an installed package is `LayerAbsent(ON_DEMAND_LOADING_LAYER)`
+/// (never `NotRead`); outerless runtime objects are skipped on non-`Transient` dotted paths and refuse with
+/// `LayerAbsent(TRANSIENT_NAMING_LAYER)` only on `Transient.*` queries.
 #[test]
 fn find_already_loaded_object_asks_the_store_for_paths_not_in_memory() {
     run(|| {
@@ -2814,9 +2843,23 @@ fn find_already_loaded_object_asks_the_store_for_paths_not_in_memory() {
         let find = |x: &mut Fx, p: &str| {
             x.call("WillowPlayerPawnDataManager.FindAlreadyLoadedObject", Some(manager), vec![Value::Str(p.into())])
         };
-        let not_read = |r: &Result<Value, VmError>| matches!(r, Err(VmError::NotYet(n)) if n.missing == Missing::NotRead);
-        // Named by nothing yet: the store's export tables hold it.
-        assert!(not_read(&find(&mut x, "Engine.ToyArchetype")), "a held path nothing has named");
+        let layer_is = |r: &Result<Value, VmError>, expected_layer: &str| {
+            matches!(
+                r,
+                Err(VmError::NotYet(n))
+                    if n.record == pawn_data::RECORD_GAPS
+                        && matches!(n.missing, Missing::LayerAbsent(l) if l == expected_layer)
+            )
+        };
+        // Named by nothing yet: the store's export tables hold it -> LayerAbsent(on-demand package loading).
+        assert!(
+            layer_is(&find(&mut x, "Engine.ToyArchetype"), pawn_data::ON_DEMAND_LOADING_LAYER),
+            "a held path nothing has named"
+        );
+        assert!(
+            layer_is(&find(&mut x, "WillowPlayerPawn'Engine.ToyArchetype'"), pawn_data::ON_DEMAND_LOADING_LAYER),
+            "quoted held path"
+        );
         // Loaded: in memory. Its reference ToyTarget is now a handle the store has not loaded.
         let path = ow_core::ObjectPath::parse("Engine.ToyArchetype").unwrap();
         let vm = &mut x.w.vm;
@@ -2825,12 +2868,36 @@ fn find_already_loaded_object_asks_the_store_for_paths_not_in_memory() {
         let handle = crate::actors::object(&x.w.vm.space, loaded, "Target").unwrap();
         assert!(handle.is_some_and(|h| x.w.vm.defs.is_unloaded(&x.w.vm.space, h)), "ToyTarget is an unloaded handle");
         assert_eq!(find(&mut x, "Engine.ToyArchetype").unwrap(), Value::Object(Some(loaded)));
-        assert!(not_read(&find(&mut x, "engine.toytarget")), "an unloaded handle: {target:?}");
-        // A run-time object with no outer of the same name is skipped but remembered: no package holds Engine.Nothing,
-        // yet the game may hold that object at a path the port cannot name, so the answer is NotYet, not None.
+        assert_eq!(find(&mut x, "WillowPlayerPawn'Engine.ToyArchetype'").unwrap(), Value::Object(Some(loaded)));
+        assert_eq!(
+            find(&mut x, "WillowPlayerPawn'Engine.ToyArchetype'trailing").unwrap(),
+            Value::Object(None),
+            "trailing text after closing quote is not stripped"
+        );
+        assert_eq!(
+            find(&mut x, "ToyArchetype").unwrap(),
+            Value::Object(None),
+            "single-segment path never matches a loaded package export (Origin::Export has outer == None on heap)"
+        );
+        assert!(
+            layer_is(&find(&mut x, "engine.toytarget"), pawn_data::ON_DEMAND_LOADING_LAYER),
+            "an unloaded handle: {target:?}"
+        );
+        // A run-time object with no outer is skipped cleanly for non-Transient dotted paths (§3.4) and single-segment
+        // paths (§3.2, since its UE3 outer is Transient, not None), and refuses with LayerAbsent(transient package
+        // naming) only for explicit Transient.* queries.
         let thing = x.class("Thing");
         x.vm().space.alloc(thing, "Nothing", None, ow_object::heap::Origin::Runtime).unwrap();
-        assert!(not_read(&find(&mut x, "Engine.Nothing")), "a skipped unnamed match is NotYet");
+        assert_eq!(find(&mut x, "Nothing").unwrap(), Value::Object(None), "outerless runtime object is in Transient, not Outer == None");
+        assert_eq!(find(&mut x, "Engine.Nothing").unwrap(), Value::Object(None), "non-Transient skips outerless object");
+        assert!(
+            layer_is(&find(&mut x, "Transient.Nothing"), pawn_data::TRANSIENT_NAMING_LAYER),
+            "Transient.* hits transient naming layer"
+        );
+        assert!(
+            layer_is(&find(&mut x, "transient:nothing"), pawn_data::TRANSIENT_NAMING_LAYER),
+            "case-insensitive colon Transient query"
+        );
     });
 }
 
@@ -2933,7 +3000,7 @@ fn the_world_natives_without_a_world_are_not_yet() {
 mod placement {
     use super::*;
     use crate::placement::{
-        BOUNDING_CYLINDER_OF, Bounds, ENCROACHMENT, Mode, RELOCATION, SPOT_SEARCH, SpawnCollision,
+        Bounds, ENCROACHMENT, Mode, RELOCATION, SPOT_SEARCH, SpawnCollision,
         Sweep, Test, install_collision,
     };
 
@@ -3054,17 +3121,18 @@ mod placement {
     }
 
     #[test]
-    fn no_cylinder_is_not_read_even_in_a_clear_service() {
+    fn no_cylinder_actor_subclass_uses_actor_default_rule_in_clear_service() {
         run(|| {
             let mut x = fx();
             let wi = x.wi;
-            script(&mut x, vec![], vec![], Test::Clear);
+            let s = script(&mut x, vec![], vec![], Test::Clear);
             let probe = colliding_probe(&mut x, None);
             let before = count(&x);
-            let (missing, text) = what(spawn(&mut x.w.vm, wi, &SpawnRequest::new(Some(probe))).unwrap_err());
-            // The probe's class is not one of the five whose rule was read (lane IMPL-LINK9-EXTENT).
-            assert_eq!((missing, text), (Missing::NotRead, format!("{BOUNDING_CYLINDER_OF} Engine.Probe")));
-            assert_eq!(count(&x), before);
+            // Full Actor hierarchy dispatch (NATIVE_PLACEMENT_AND_ENCROACHMENT_GAPS.md section 1): Engine.Probe
+            // inherits Actor's default rule, giving zero extent and succeeding cleanly in a clear service.
+            assert!(spawn(&mut x.w.vm, wi, &SpawnRequest::new(Some(probe))).unwrap().is_some());
+            assert_eq!(count(&x), before + 1);
+            assert!(matches!(s.asked.borrow().first(), Some(Asked::Test([0.0, 0.0, 0.0], ..))));
         });
     }
 
@@ -3229,7 +3297,7 @@ mod placement {
                 match want {
                     Some(rule) => {
                         let (missing, text) = what(got.unwrap_err());
-                        assert_eq!(missing, Missing::NotRead, "{class}");
+                        assert_eq!(missing, Missing::NotPorted, "{class}");
                         assert!(text.starts_with(SPOT_SEARCH), "{text}");
                         assert!(text.contains(rule), "{class}: {text}");
                         assert!(text.contains("whose bounds the collision service does not hold"), "{text}");
@@ -3262,7 +3330,7 @@ mod placement {
                 let got = spawn(&mut x.w.vm, wi, &SpawnRequest::new(Some(probe)));
                 if refused {
                     let (missing, text) = what(got.unwrap_err());
-                    assert_eq!(missing, Missing::NotRead);
+                    assert_eq!(missing, Missing::NotPorted);
                     assert!(text.contains("the collision hash's admission beyond the per-component test (the live actor primitive"), "{text}");
                     assert!(!text.contains("does not hold"), "{text}");
                 } else {
@@ -3312,7 +3380,7 @@ mod placement {
                     assert_eq!(count(&x), before + 1);
                 } else {
                     let (missing, text) = what(got.unwrap_err());
-                    assert_eq!(missing, Missing::NotRead, "{bounds:?}");
+                    assert_eq!(missing, Missing::NotPorted, "{bounds:?}");
                     assert!(text.starts_with(SPOT_SEARCH), "{text}");
                     assert!(text.contains(crate::trace_filter::STAND_IN_PART) && text.contains("Test.NativeOnlyComponent"), "{text}");
                     assert_eq!(count(&x), before, "nothing made");
@@ -3346,7 +3414,7 @@ mod placement {
                         continue;
                     }
                     let VmError::NotYet(n) = got.unwrap_err() else { panic!() };
-                    assert_eq!((n.missing, n.record), (Missing::NotRead, crate::world::actor_trace::RECORD), "{bounds:?}");
+                    assert_eq!((n.missing, n.record), (Missing::NotPorted, crate::world::actor_trace::RECORD), "{bounds:?}");
                     assert!(n.what.starts_with(SPOT_SEARCH) && n.what.contains(crate::placement::INVALID_BOUNDS), "{}", n.what);
                     assert!(crate::world::actor_trace::BAD_BOUNDS.ends_with(crate::placement::INVALID_BOUNDS));
                     assert_eq!(count(&x), before, "nothing made");
@@ -3366,7 +3434,7 @@ mod placement {
                         "R",
                     );
                     let (missing, text) = what(line.unwrap_err());
-                    assert_eq!(missing, Missing::NotRead);
+                    assert_eq!(missing, Missing::NotPorted);
                     assert!(text.contains(crate::placement::INVALID_BOUNDS), "{text}");
                 }
             }
@@ -3401,7 +3469,7 @@ mod placement {
                 let got = crate::placement::box_sweep_in(&x.w.vm, [1.0; 3], [0.0; 3], [100.0, 0.0, 0.0]);
                 if refused {
                     let (missing, text) = what(got.unwrap_err());
-                    assert_eq!(missing, Missing::NotRead);
+                    assert_eq!(missing, Missing::NotPorted);
                     assert!(text.contains("LazyCylinder, which is not loaded"), "{text}");
                 } else {
                     assert_eq!(got.unwrap(), Some(([50.0, 0.0, 0.0], [-1.0, 0.0, 0.0], 0.5)));
@@ -3431,7 +3499,7 @@ mod placement {
                     Test::Blocked => assert_eq!(got.unwrap(), None, "the search fails; no actor read"),
                     _ => {
                         let (missing, text) = what(got.unwrap_err());
-                        assert_eq!(missing, Missing::NotRead);
+                        assert_eq!(missing, Missing::NotPorted);
                         assert!(text.contains("LazyCylinder, which is not loaded"), "{text}");
                     }
                 }
@@ -3468,28 +3536,58 @@ mod placement {
     #[test]
     fn the_encroachment_and_relocation_not_yets_follow_the_live_actor() {
         run(|| {
-            // With a service the check (lane IMPL-ENCROACHMENT-CHECK) passes the attach and location steps (no
-            // primitive, not moved) and stops at the live actor's shape: Collider is not one of the extent's five
-            // classes.
-            let shape = format!("{BOUNDING_CYLINDER_OF} Engine.Collider");
-            for (with_service, no_fail, want, layer) in [
-                (false, false, ENCROACHMENT, true),
-                (true, false, shape.as_str(), false),
-                (false, true, RELOCATION, false),
-            ] {
-                let mut x = fx();
-                let wi = x.wi;
-                if with_service {
-                    script(&mut x, vec![], vec![], Test::Clear);
-                }
-                let before = count(&x);
-                let c = x.class("Collider");
-                let req = SpawnRequest::new(Some(c)).with_no_collision_fail(no_fail);
-                let (missing, text) = what(spawn(&mut x.w.vm, wi, &req).unwrap_err());
-                assert_eq!(text, format!("stopped after partial writes: {want}"));
-                assert_eq!(matches!(missing, Missing::LayerAbsent(_)), layer, "{missing:?}");
-                assert_eq!(count(&x), before + 1, "{want}: made, past PreBeginPlay");
-            }
+            // Without a service, non-no-collision-fail stops at ENCROACHMENT (LayerAbsent).
+            let mut x = fx();
+            let wi = x.wi;
+            let before = count(&x);
+            let c = x.class("Collider");
+            let req = SpawnRequest::new(Some(c)).with_no_collision_fail(false);
+            let (missing, text) = what(spawn(&mut x.w.vm, wi, &req).unwrap_err());
+            assert_eq!(text, format!("stopped after partial writes: {ENCROACHMENT}"));
+            assert!(matches!(missing, Missing::LayerAbsent(_)), "{missing:?}");
+            assert_eq!(count(&x), before + 1, "made, past PreBeginPlay");
+            // With a clear service and no other actors, Collider (an Actor subclass) gets zero extent and completes.
+            let mut x = fx();
+            let wi = x.wi;
+            script(&mut x, vec![], vec![], Test::Clear);
+            let before = count(&x);
+            let c = x.class("Collider");
+            let req = SpawnRequest::new(Some(c)).with_no_collision_fail(false);
+            assert!(spawn(&mut x.w.vm, wi, &req).unwrap().is_some());
+            assert_eq!(count(&x), before + 1);
+            // With bNoCollisionFail = true and no overlapping colliding actors, FindTouchingActors returns cleanly
+            // with zero writes (NATIVE_PLACEMENT_AND_ENCROACHMENT_GAPS.md section 4).
+            let mut x = fx();
+            let wi = x.wi;
+            let before = count(&x);
+            let c = x.class("Collider");
+            let req = SpawnRequest::new(Some(c)).with_no_collision_fail(true);
+            assert!(spawn(&mut x.w.vm, wi, &req).unwrap().is_some());
+            assert_eq!(count(&x), before + 1);
+            // With bNoCollisionFail = true and a live colliding actor with an overlapping colliding primitive,
+            // FindTouchingActors refuses with NotPorted marked "stopped after partial writes".
+            let mut x = fx();
+            let wi = x.wi;
+            let b = blocker(&mut x, "Actor", true, &["CollideActors"]);
+            set_field(&mut x.w.vm.space, b, "bCollideActors", Value::Bool(true)).unwrap();
+            let before = count(&x);
+            let c = x.class("Collider");
+            let req = SpawnRequest::new(Some(c)).with_no_collision_fail(true);
+            let (missing, text) = what(spawn(&mut x.w.vm, wi, &req).unwrap_err());
+            assert_eq!(missing, Missing::NotPorted);
+            assert!(text.starts_with(&format!("stopped after partial writes: {RELOCATION}")), "{text}");
+            assert_eq!(count(&x), before + 1, "made, past PreBeginPlay");
+            // With disjoint service bounds for that colliding primitive, FindTouchingActors proves the miss and succeeds.
+            let mut x = fx();
+            let wi = x.wi;
+            script_with_bounds(&mut x, Bounds { min: [500.0; 3], max: [510.0; 3] });
+            let b = blocker(&mut x, "Actor", true, &["CollideActors"]);
+            set_field(&mut x.w.vm.space, b, "bCollideActors", Value::Bool(true)).unwrap();
+            let before = count(&x);
+            let c = x.class("Collider");
+            let req = SpawnRequest::new(Some(c)).with_no_collision_fail(true);
+            assert!(spawn(&mut x.w.vm, wi, &req).unwrap().is_some());
+            assert_eq!(count(&x), before + 1);
             // An actor that does not collide with actors passes, as before.
             let mut x = fx();
             let wi = x.wi;
@@ -3517,10 +3615,10 @@ mod placement {
         comp
     }
 
-    fn encroach_not_read(r: Result<(), VmError>) -> String {
+    fn encroach_not_ported(r: Result<(), VmError>) -> String {
         match r.unwrap_err() {
             VmError::NotYet(n) => {
-                assert_eq!(n.missing, Missing::NotRead, "{n}");
+                assert_eq!(n.missing, Missing::NotPorted, "{n}");
                 assert!(!n.what.starts_with("stopped after partial writes"), "the check returns it unmarked: {n}");
                 n.what.into_owned()
             }
@@ -3528,13 +3626,13 @@ mod placement {
         }
     }
 
-    /// NATIVE_ENCROACHMENT_CHECK.md section 3, step 3, in its order (lane IMPL-ENCROACHMENT-CHECK), each refusal
-    /// unmarked and `NotRead` under the note's record: the service; the attach step for a primitive with
-    /// `CollideActors`, whatever `bAttached` says; the move for a passed location or rotation that differs; the level
-    /// part for a Blocked or Unsupported box test of the live shape; then no colliding primitive, no overlap, `Ok`.
+    /// NATIVE_PLACEMENT_AND_ENCROACHMENT_GAPS.md §§5–7 (lane IMPL-ENCROACHMENT-GAPS), each refusal unmarked and
+    /// `NotPorted` under `RECORD_GAPS`: the service (`LayerAbsent`); attached override-family component `BeginPlay`
+    /// (`ATTACH_STEP`, while detached or non-overriding components like `CylinderComponent` are no-ops); encroacher
+    /// move (`MOVE_STEP`, skipped for non-encroachers); and no level BSP query (`LEVEL_PART` removed).
     #[test]
     fn the_encroachment_check_follows_the_note_s_order() {
-        use crate::placement::encroachment::{ATTACH_STEP, LEVEL_PART, MOVE_STEP, RECORD_ENCROACHMENT, check};
+        use crate::placement::encroachment::{ATTACH_STEP, MOVE_STEP, RECORD_GAPS, check};
         run(|| {
             let mut x = fx();
             let (a, location, rotation) = live_collider(&mut x);
@@ -3546,44 +3644,56 @@ mod placement {
                 other => panic!("{other:?}"),
             }
             let s = script(&mut x, vec![Test::Blocked, Test::Unsupported], vec![], Test::Clear);
-            // The attach step: an unattached primitive with CollideActors is never taken to pass.
+            // §5: CylinderComponent (detached or attached) has an empty BeginPlay no-op.
             let comp = cylinder(&mut x, 10.0, 20.0, true);
             set_field(&mut x.w.vm.space, comp, "bAttached", Value::Bool(false)).unwrap();
             set_field(&mut x.w.vm.space, a, "CollisionComponent", Value::Object(Some(comp))).unwrap();
-            let what = encroach_not_read(check(&x.w.vm, a, &location, &rotation));
+            check(&x.w.vm, a, &location, &rotation).unwrap();
+            // Attached component in one of the 4 override families (e.g. AudioComponent) refuses with NotPorted.
+            let prim_cls = x.class("PrimitiveComponent");
+            let audio_cls = x.w.vm.space.classes.define("Engine.AudioComponent", Some(prim_cls), vec![]).unwrap();
+            let audio = x.w.vm.instantiate(audio_cls, "ToyAudio").unwrap();
+            set_field(&mut x.w.vm.space, audio, "bAttached", Value::Bool(false)).unwrap();
+            set_field(&mut x.w.vm.space, a, "Components", Value::array(vec![Value::Object(Some(audio))])).unwrap();
+            check(&x.w.vm, a, &location, &rotation).unwrap();
+            set_field(&mut x.w.vm.space, audio, "bAttached", Value::Bool(true)).unwrap();
+            let what = encroach_not_ported(check(&x.w.vm, a, &location, &rotation));
             assert!(what.starts_with(ATTACH_STEP), "{what}");
             match check(&x.w.vm, a, &location, &rotation).unwrap_err() {
-                VmError::NotYet(n) => assert_eq!(n.record, RECORD_ENCROACHMENT),
+                VmError::NotYet(n) => assert_eq!(n.record, RECORD_GAPS),
                 other => panic!("{other:?}"),
             }
+            set_field(&mut x.w.vm.space, a, "Components", Value::array(vec![])).unwrap();
             set_field(&mut x.w.vm.space, comp, "CollideActors", Value::Bool(false)).unwrap();
-            // The move: a passed location or rotation other than the live actor's.
-            for k in [0usize, 1] {
-                let (mut l, mut r) = (location.clone(), rotation.clone());
-                let moved = if k == 0 { &mut l } else { &mut r };
-                let f = &mut moved.struct_mut().unwrap().fields[0];
-                *f = match f {
-                    Value::Float(v) => Value::Float(*v + 1.0),
-                    Value::Int(v) => Value::Int(*v + 1),
-                    other => panic!("{other:?}"),
-                };
-                assert_eq!(encroach_not_read(check(&x.w.vm, a, &l, &r)), MOVE_STEP);
-            }
-            assert!(s.asked.borrow().is_empty(), "no query before the location step passes");
-            // The level part, with the live shape (the cylinder's extent).
-            assert_eq!(encroach_not_read(check(&x.w.vm, a, &location, &rotation)), LEVEL_PART);
-            assert_eq!(encroach_not_read(check(&x.w.vm, a, &location, &rotation)), LEVEL_PART);
+            // §6: Non-encroacher skips MOVE_STEP even when Location/Rotation differ; encroacher (PHYS_Interpolating=7)
+            // refuses with NotPorted(MOVE_STEP).
+            let mut moved_loc = location.clone();
+            let f = &mut moved_loc.struct_mut().unwrap().fields[0];
+            *f = match f {
+                Value::Float(v) => Value::Float(*v + 1.0),
+                other => panic!("{other:?}"),
+            };
+            let mut moved_rot = rotation.clone();
+            let rf = &mut moved_rot.struct_mut().unwrap().fields[0];
+            *rf = match rf {
+                Value::Int(v) => Value::Int(*v + 1),
+                other => panic!("{other:?}"),
+            };
+            check(&x.w.vm, a, &moved_loc, &rotation).unwrap();
+            check(&x.w.vm, a, &location, &moved_rot).unwrap();
+            set_field(&mut x.w.vm.space, a, "Physics", Value::Byte(7)).unwrap();
+            assert_eq!(encroach_not_ported(check(&x.w.vm, a, &moved_loc, &rotation)), MOVE_STEP);
+            assert_eq!(encroach_not_ported(check(&x.w.vm, a, &location, &moved_rot)), MOVE_STEP);
+            // §7: CheckEncroachment never queries level BSP (`model.box_test`), even when script returns Blocked.
             check(&x.w.vm, a, &location, &rotation).unwrap();
-            let asked = s.asked.borrow();
-            assert_eq!(asked.len(), 3, "{asked:?}");
-            assert!(matches!(asked[0], Asked::Test([10.0, 10.0, 20.0], _, Mode::Template { complex: false })), "{asked:?}");
+            assert!(s.asked.borrow().is_empty(), "CheckEncroachment must never call box_test: {:?}", s.asked.borrow());
         });
     }
 
-    /// The port's overlap walk (note section 3, step 3.6), reached only once the attach step is read, so tested
-    /// directly: the actor itself and an actor based on it are skipped; a live primitive with no service bounds is the
-    /// overlap query's `NotRead`; bounds that miss the region leave the walk; bounds that meet it are the per-class
-    /// test's `NotRead`.
+    /// The port's overlap walk (§8): the actor itself, its rider, and candidates failing `bCollideActors` /
+    /// `CollideActors` / `BlockNonZeroExtent` are skipped; a surviving primitive with no service bounds is
+    /// `NotPorted(OVERLAP_QUERY)`; bounds that miss the region leave the walk; bounds that meet it are
+    /// `NotPorted(PER_CLASS_TEST)`.
     #[test]
     fn the_encroachment_walk_needs_bounds_and_the_per_class_test() {
         use crate::placement::encroachment::{OVERLAP_QUERY, PER_CLASS_TEST, walk};
@@ -3599,8 +3709,11 @@ mod placement {
                 let own = cylinder(&mut x, 1.0, 1.0, true);
                 set_field(&mut x.w.vm.space, a, "CollisionComponent", Value::Object(Some(own))).unwrap();
                 // An actor based on the new one is skipped, its primitive never asked.
-                let rider = blocker(&mut x, "Actor", false, &[]);
+                let rider = blocker(&mut x, "Actor", false, &["CollideActors", "BlockNonZeroExtent"]);
+                set_field(&mut x.w.vm.space, rider, "bCollideActors", Value::Bool(true)).unwrap();
                 set_field(&mut x.w.vm.space, rider, "Base", Value::Object(Some(a))).unwrap();
+                // A non-colliding candidate is also skipped cleanly.
+                blocker(&mut x, "Actor", false, &[]);
                 let model = Script {
                     tests: RefCell::new(vec![]),
                     sweeps: RefCell::new(vec![]),
@@ -3608,13 +3721,14 @@ mod placement {
                     asked: RefCell::new(Vec::new()),
                     bounds,
                 };
-                assert!(walk(&x.w.vm, &model, a, region).is_ok(), "only the actor itself and its rider");
-                blocker(&mut x, "Actor", false, &[]);
+                assert!(walk(&x.w.vm, &model, a, region).is_ok(), "only self, rider, and non-colliding actor");
+                let other = blocker(&mut x, "Actor", false, &["CollideActors", "BlockNonZeroExtent"]);
+                set_field(&mut x.w.vm.space, other, "bCollideActors", Value::Bool(true)).unwrap();
                 let got = walk(&x.w.vm, &model, a, region);
                 match want {
                     None => got.unwrap(),
                     Some(w) => {
-                        let what = encroach_not_read(got);
+                        let what = encroach_not_ported(got);
                         assert!(what.starts_with(w), "{what}");
                     }
                 }
@@ -3622,10 +3736,9 @@ mod placement {
         });
     }
 
-    /// Through the spawn, a passing check (review r1 of #503, low 3): a probe that collides with actors and with the
-    /// world, whose cylinder does not have `CollideActors`, passes the check (no colliding primitive, not moved, a
-    /// Clear level part, an empty overlap set) and goes on to PostBeginPlay and SetInitialState; it is made at the
-    /// location the spot search returned (the requested one, the first test being Clear).
+    /// Through the spawn, a passing check: a probe that collides with actors and with the world, whose cylinder does
+    /// not have `CollideActors`, passes the check and goes on to PostBeginPlay and SetInitialState; only the spot
+    /// search calls `box_test` (`CheckEncroachment` never tests level BSP, §7).
     #[test]
     fn a_colliding_actor_with_no_colliding_primitive_passes_the_check_to_post_begin_play() {
         run(|| {
@@ -3642,15 +3755,15 @@ mod placement {
             let begun: Vec<i32> = x.all_notes().into_iter().filter(|(o, _)| *o == p).map(|(_, k)| k).collect();
             assert_eq!(begun, vec![11, 12, 13], "PreBeginPlay, PostBeginPlay, SetInitialState");
             assert_eq!(field(&x.w.vm.space, p, "Location").unwrap(), asked_for, "the spot search's location");
-            // The spot search's first test, then the check's level part: both box tests of the cylinder's extent.
+            // Only the spot search's box test ran (CheckEncroachment never queries level BSP, §7).
             let asked = s.asked.borrow();
-            assert_eq!(asked.len(), 2, "{asked:?}");
+            assert_eq!(asked.len(), 1, "{asked:?}");
             assert!(asked.iter().all(|a| matches!(a, Asked::Test([10.0, 10.0, 20.0], ..))), "{asked:?}");
         });
     }
 
-    /// Through the spawn: a live actor whose primitive has `CollideActors` stops at the attach step, marked by the
-    /// spawn's boundary, its kind kept; the actor stays made.
+    /// Through the spawn: a live actor carrying an attached override-family component stops at the component
+    /// `BeginPlay` step (`NotPorted`), marked by the spawn's boundary, its kind kept; the actor stays made.
     #[test]
     fn a_spawn_s_attach_step_refusal_is_marked() {
         use crate::placement::encroachment::ATTACH_STEP;
@@ -3658,13 +3771,16 @@ mod placement {
             let mut x = fx();
             let wi = x.wi;
             script(&mut x, vec![], vec![], Test::Clear);
-            let comp = cylinder(&mut x, 5.0, 5.0, true);
+            let prim_cls = x.class("PrimitiveComponent");
+            let decal_cls = x.w.vm.space.classes.define("Engine.DecalComponent", Some(prim_cls), vec![]).unwrap();
+            let comp = x.w.vm.instantiate(decal_cls, "ToyDecal").unwrap();
+            set_field(&mut x.w.vm.space, comp, "bAttached", Value::Bool(true)).unwrap();
             let cdo = x.w.vm.defs.class_default(&mut x.w.vm.space, "Engine.Collider").unwrap();
             set_field(&mut x.w.vm.space, cdo, "CollisionComponent", Value::Object(Some(comp))).unwrap();
             let before = count(&x);
             let c = x.class("Collider");
             let (missing, text) = what(spawn(&mut x.w.vm, wi, &SpawnRequest::new(Some(c))).unwrap_err());
-            assert_eq!(missing, Missing::NotRead);
+            assert_eq!(missing, Missing::NotPorted);
             assert!(text.starts_with(&format!("stopped after partial writes: {ATTACH_STEP}")), "{text}");
             assert_eq!(count(&x), before + 1, "made, past PreBeginPlay");
         });
@@ -4116,16 +4232,14 @@ fn a_spawn_refused_after_pre_begin_play_is_not_linked_and_is_marked() {
 }
 
 /// Review r1 of #514, item 3: a first spawn whose class default is cold builds and publishes it, a write, so its later
-/// `NotYet` is marked even with no archetype or extent load. `ColdCollider`'s default asks for the spot search, and its
-/// class is not one of the extent rule's five, so the search refuses on the extent; the same spawn after a warm default
-/// is unmarked.
+/// `NotYet` is marked even with no archetype or extent load. `ColdCollider`'s default asks for the spot search; without
+/// a collision service the search refuses on `SPOT_SEARCH` (`LayerAbsent`), and the same spawn after a warm default is
+/// unmarked.
 #[test]
 fn a_refusal_after_a_cold_class_default_build_is_marked() {
     run(|| {
         let mut x = fx();
         let wi = x.wi;
-        let installed = std::rc::Rc::new(crate::placement::NoLevel);
-        crate::placement::install_collision(&mut x.w.vm, installed).unwrap();
         let class = x.class("ColdCollider");
         let req = SpawnRequest::new(Some(class));
         let heap = x.w.vm.space.heap.len();
@@ -4134,8 +4248,8 @@ fn a_refusal_after_a_cold_class_default_build_is_marked() {
             other => panic!("{other:?}"),
         };
         assert!(x.w.vm.space.heap.len() > heap, "the default was built");
-        assert_eq!(missing, Missing::NotRead);
-        let want = "the bounding-cylinder rule of Engine.ColdCollider";
+        assert!(matches!(missing, Missing::LayerAbsent(_)), "{missing:?}");
+        let want = crate::placement::SPOT_SEARCH;
         assert_eq!(text, format!("{}: {want}", "stopped after partial writes"), "marked once");
         // The default is now cached: the same refusal is unmarked.
         match spawn(&mut x.w.vm, wi, &req).unwrap_err() {
@@ -4312,7 +4426,7 @@ fn a_refusal_after_the_spawn_s_definition_load_is_marked() {
         let arch = vm.defs.find(&mut vm.space, &path).unwrap().unwrap();
         let target = crate::actors::object(&x.w.vm.space, arch, "Body").unwrap().unwrap();
         assert!(x.w.vm.defs.is_unloaded(&x.w.vm.space, target));
-        let req = SpawnRequest::new(Some(class)).with_template(Some(arch)).with_no_collision_fail(true);
+        let req = SpawnRequest::new(Some(class)).with_template(Some(arch)).with_no_collision_fail(false);
         match spawn(&mut x.w.vm, wi, &req) {
             Err(VmError::NotYet(n)) => assert!(n.what.starts_with(crate::actors::PARTIAL_WRITES), "{n}"),
             other => panic!("expected a marked NotYet, got {other:?}"),
@@ -4588,8 +4702,20 @@ mod link6 {
             rot.struct_mut().unwrap().fields[1] = Value::Int(100);
             *x.w.vm.space.slot_mut(turned, PropAddr::scalar(p)).unwrap() = rot;
             assert_eq!(refused(&mut x, r, Some(turned)), crate::world::set_base::TURNED);
+            // `Probe` is an `Engine.Actor` subclass, so `SetBase` now resolves it to `Actor`'s rule
+            // (`NATIVE_SET_PHYSICS_GAPS.md` §3.2); a non-`Actor` object still refuses with `NOT_RESOLVED`.
             let probe = x.spawn("Probe");
-            assert_eq!(refused(&mut x, probe, None), crate::world::set_base::NOT_RESOLVED, "not one of the seven");
+            set_base(&mut x, probe, None).unwrap();
+            let obj_class = x.w.vm.find_class("Engine.Object").unwrap();
+            let non_actor = x.w.vm.space.alloc(obj_class, "NonActor", None, ow_object::heap::Origin::Runtime).unwrap();
+            let f = x.w.vm.find_function("Engine.Actor.SetBase").unwrap();
+            match x.w.vm.call(f, Some(non_actor), vec![Value::Object(None)]).unwrap_err() {
+                VmError::NotYet(n) => {
+                    assert_eq!(n.missing, Missing::NotRead, "{n}");
+                    assert_eq!(n.what.as_ref(), crate::world::set_base::NOT_RESOLVED);
+                }
+                other => panic!("{other:?}"),
+            }
         });
     }
 
@@ -4751,23 +4877,23 @@ mod link6 {
             set_field(&mut x.w.vm.space, wi, "ControllerList", Value::Object(Some(c1))).unwrap();
             set_field(&mut x.w.vm.space, c1, "NextController", Value::Object(Some(c2))).unwrap();
             set_field(&mut x.w.vm.space, c2, "NextController", Value::Object(None)).unwrap();
-            // The guard: quiet on the same chain, the CHANGED NotRead (prefixed) once a body unlinks an entry.
+            // The guard: quiet on the same chain, the CHANGED NotPorted (prefixed) once a body unlinks an entry.
             let g = guard(&mut x);
             g(&x.w.vm).unwrap();
             set_field(&mut x.w.vm.space, c1, "NextController", Value::Object(None)).unwrap();
             match g(&x.w.vm) {
                 Err(VmError::NotYet(n)) => {
-                    assert_eq!(n.missing, Missing::NotRead);
+                    assert_eq!(n.missing, Missing::NotPorted);
                     assert!(n.what.contains(CHANGED) && n.what.starts_with("stopped after partial writes"), "{n}");
                 }
                 other => panic!("{other:?}"),
             }
-            // An unloaded controller in the list: NotRead.
+            // An unloaded controller in the list: NotPorted.
             let class = x.class("Controller");
             let lazy = x.w.vm.space.alloc_stand_in(class, "Lazy", ow_object::heap::Origin::Default { class }).unwrap();
             set_field(&mut x.w.vm.space, c1, "NextController", Value::Object(Some(lazy))).unwrap();
             match iterate(&mut x, None) {
-                Err(VmError::NotYet(n)) => assert_eq!((n.missing, n.what.as_ref()), (Missing::NotRead, NOT_LOADED)),
+                Err(VmError::NotYet(n)) => assert_eq!((n.missing, n.what.as_ref()), (Missing::NotPorted, NOT_LOADED)),
                 other => panic!("{other:?}"),
             }
             // An entry whose class declares no NextController: a script error.
@@ -4927,38 +5053,45 @@ mod link6 {
     fn destroy_unbase_refuses_non_read_classes_write_free_and_honors_early_delete_me() {
         run(|| {
             let mut x = fx();
-            // 3a. Pawn receiver with non-None Base refuses write-free with set_base::NOT_RESOLVED.
-            let floor = destroyable(&mut x, "Actor");
+            // 3a. Pawn receiver with non-None Base now unbases cleanly via `Pawn.SetBase` (`NATIVE_SET_PHYSICS_GAPS.md`
+            //     §3.2), while an unloaded Base refuses write-free with `set_base::NOT_LOADED`.
+            let actor_cls = x.class("Actor");
+            let cold_floor = x
+                .w
+                .vm
+                .space
+                .alloc_stand_in(actor_cls, "ColdFloor", ow_object::heap::Origin::Default { class: actor_cls })
+                .unwrap();
             let pawn = destroyable(&mut x, "Pawn");
-            set_field(&mut x.w.vm.space, pawn, "Base", Value::Object(Some(floor))).unwrap();
+            set_field(&mut x.w.vm.space, pawn, "Base", Value::Object(Some(cold_floor))).unwrap();
             let before = counters(&x);
             let err = crate::actors::destroy(&mut x.w.vm, pawn).unwrap_err();
             match err {
                 VmError::NotYet(n) => {
                     assert_eq!(n.missing, Missing::NotRead);
-                    assert_eq!(n.what, crate::world::set_base::NOT_RESOLVED);
+                    assert_eq!(n.what, crate::world::set_base::NOT_LOADED);
                 }
-                other => panic!("expected NotYet(NOT_RESOLVED), got {other:?}"),
+                other => panic!("expected NotYet(NOT_LOADED), got {other:?}"),
             }
             assert_eq!(counters(&x), before, "write-free preflight refusal");
-            assert_eq!(obj(&x, pawn, "Base"), Some(floor));
+            assert_eq!(obj(&x, pawn, "Base"), Some(cold_floor));
 
-            // 3b. Actor base with a living attached Pawn child refuses write-free with set_base::NOT_RESOLVED.
+            let floor = destroyable(&mut x, "Actor");
+            set_field(&mut x.w.vm.space, pawn, "Base", Value::Object(Some(floor))).unwrap();
+            set_field(&mut x.w.vm.space, floor, "Attached", Value::array(vec![Value::Object(Some(pawn))])).unwrap();
+            assert!(crate::actors::destroy(&mut x.w.vm, pawn).unwrap());
+            assert_eq!(obj(&x, pawn, "Base"), None, "destroyed Pawn unbased");
+            assert!(attached(&x, floor).is_empty(), "floor's Attached emptied");
+
+            // 3b. Actor base with a living attached Pawn child now unbases the Pawn child cleanly via `Pawn.SetBase`.
             let base = destroyable(&mut x, "Actor");
             let attached_pawn = destroyable(&mut x, "Pawn");
             set_field(&mut x.w.vm.space, attached_pawn, "Base", Value::Object(Some(base))).unwrap();
             set_field(&mut x.w.vm.space, base, "Attached", Value::array(vec![Value::Object(Some(attached_pawn))]))
                 .unwrap();
-            let before = counters(&x);
-            let err = crate::actors::destroy(&mut x.w.vm, base).unwrap_err();
-            match err {
-                VmError::NotYet(n) => {
-                    assert_eq!(n.missing, Missing::NotRead);
-                    assert_eq!(n.what, crate::world::set_base::NOT_RESOLVED);
-                }
-                other => panic!("expected NotYet(NOT_RESOLVED), got {other:?}"),
-            }
-            assert_eq!(counters(&x), before, "write-free preflight refusal for attached Pawn");
+            assert!(crate::actors::destroy(&mut x.w.vm, base).unwrap());
+            assert_eq!(obj(&x, attached_pawn, "Base"), None, "attached Pawn child unbased");
+            assert!(attached(&x, base).is_empty(), "destroyed base's Attached emptied");
 
             // 4. Early return when Detach sets bDeleteMe = true on the destroyed actor: skips Attached unbasing
             //    and SetOwner(None), and clears actors.destroying.

@@ -9,7 +9,7 @@ use ow_object::value::Value;
 
 use super::*;
 use crate::gestalt::tests::{
-    FULL_BOUNDS, FULL_PARTS, FULL_SOCKETS, Fx, Mis, fx, fx_mis, not_read, not_yet, quiet, script, some,
+    FULL_BOUNDS, FULL_PARTS, FULL_SOCKETS, Fx, Mis, fx, fx_mis, not_ported, not_yet, quiet, script, some,
 };
 use crate::gestalt::{STAND_IN, build_composite_mesh, init_gestalt_mesh_data};
 
@@ -138,7 +138,7 @@ fn the_union_is_exact_in_single_precision() {
     assert_eq!(u, b([1.5, 0.0, 0.0], [2.5, 1.0, 1.0], 2.5));
     // The same box twice with radius 10: the half diagonal sqrt(3), rounded to f32 (through ow_core::num, rule N3).
     let u = union(b([0.0; 3], [1.0; 3], 10.0), b([0.0; 3], [1.0; 3], 10.0));
-    assert_eq!(u, b([0.0; 3], [1.0; 3], (ow_core::num::sqrt_f64(3.0) as f32)));
+    assert_eq!(u, b([0.0; 3], [1.0; 3], ow_core::num::sqrt_f64(3.0) as f32));
     assert_eq!(u.radius.to_bits(), (ow_core::num::sqrt_f64(3.0) as f32).to_bits());
     // A negative extent: min and max of both ends per axis, so the box is -1..1, not the stock sum's.
     let u = union(b([0.0; 3], [-1.0; 3], 1.0), b([0.0; 3], [0.5; 3], 0.5));
@@ -209,18 +209,18 @@ fn the_refusals_come_before_any_write() {
     *x.vm.space.slot_mut(c1, PropAddr::scalar(p)).unwrap() = bad;
     assert_eq!(script(call(&mut x, c1)), BUILD_MISMATCH);
     *x.vm.space.slot_mut(c1, PropAddr::scalar(p)).unwrap() = good;
-    // F1(ii): a stand-in component (the hub's ruling on #603), with this note's record.
+    // F1(ii): a stand-in component (the hub's ruling on #603; GM8 NotPorted), with this note's record.
     let ghost = x.vm.space.alloc_stand_in(class, "ToyGhostComp", ow_object::heap::Origin::Resource { package: 0, index: 1 }).unwrap();
     let n = not_yet(call(&mut x, ghost));
-    assert_eq!((n.missing, n.what.as_ref(), n.record), (Missing::NotRead, STAND_IN, DATA_RECORD));
-    // F2: the raw tag inside the first part.
+    assert_eq!((n.missing, n.what.as_ref(), n.record), (Missing::NotPorted, STAND_IN, DATA_RECORD));
+    // F2: the raw tag inside the first part (`NotPorted`, GM8).
     point(&mut x, "ToyGestaltRaw");
-    assert_eq!(not_read(call(&mut x, c1)), ARRAYS_NOT_DECODED);
+    assert_eq!(not_ported(call(&mut x, c1)), ARRAYS_NOT_DECODED);
     // F1(i) and F2 both failing: F1 first.
     let c2 = x.o("ToyComp2");
     assert!(x.vm.defs.is_loaded(&x.vm.space, c2));
     x.vm.space.heap.get_mut(c2).unwrap().slots.clear();
-    assert_eq!(not_read(call(&mut x, c2)), BUILD_NOT_DECODED, "F1(i) before F2");
+    assert_eq!(not_ported(call(&mut x, c2)), BUILD_NOT_DECODED, "F1(i) before F2");
     // A definition class without the arrays: a data error naming the first missing member.
     point(&mut x, "ToyGestaltBare");
     assert!(script(call(&mut x, c1)).contains("GestaltInfos"));
@@ -286,7 +286,7 @@ fn the_copy_hands_the_value_on_whole() {
     let ghost = x.vm.space.alloc_stand_in(class, "ToyGhostComp", ow_object::heap::Origin::Resource { package: 0, index: 1 }).unwrap();
     let e = quiet(&mut x.vm, |vm| init_gestalt_mesh_data(vm, Some(c2), Some(ghost)));
     let n = not_yet(e);
-    assert_eq!((n.missing, n.what.as_ref(), n.record), (Missing::NotRead, INIT_STAND_IN, DATA_RECORD));
+    assert_eq!((n.missing, n.what.as_ref(), n.record), (Missing::NotPorted, INIT_STAND_IN, DATA_RECORD));
     let before = x.snapshot();
     let mark = crate::equip::card::load_and_code_mark(&x.vm);
     init_gestalt_mesh_data(&mut x.vm, Some(c1), Some(c1)).unwrap();

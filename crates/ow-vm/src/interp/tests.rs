@@ -2403,8 +2403,9 @@ fn the_worst_case_nesting_fits_the_vm_stack() {
 
 #[test]
 fn goto_label_steps_over_and_a_state_variable_reads_as_an_instance_variable() {
-    // A GotoLabel in a function: stepped over under Reference (the C++); NotYet otherwise (W5-STATES, decision
-    // 2026-11-15-27: where the game resumes is not read, and no installed function has one).
+    // A GotoLabel in a non-state function: Reference steps over (C++); Off evaluates the label, updates the
+    // receiver's StateFrame if active (no-op + log when no StateFrame), and continues at pc + 1
+    // (NATIVE_VM_INTERP_EVAL_GAPS.md §2, UNVERIFIED).
     let mut reference = start(ParityMode::Reference);
     assert_eq!(
         reference.on("Core.Foo", "Core.Foo.StepsOverGotoLabel", vec![]),
@@ -2413,8 +2414,15 @@ fn goto_label_steps_over_and_a_state_variable_reads_as_an_instance_variable() {
     let mut r = start(ParityMode::Off);
     let o = r.object("Core.Foo");
     assert_eq!(
-        not_yet(r.call("Core.Foo.StepsOverGotoLabel", Some(o), vec![])).missing,
-        Missing::NotRead
+        r.call("Core.Foo.StepsOverGotoLabel", Some(o), vec![])
+            .unwrap()
+            .ret,
+        Value::Int(1)
+    );
+    assert!(
+        r.vm.log.iter().any(|l| l.contains("GotoLabel") && l.contains("Label not found")),
+        "{:?}",
+        r.vm.log
     );
     let o = r.object("Core.Foo");
     let foo = r.vm.find_class("Core.Foo").unwrap();
@@ -2461,7 +2469,7 @@ fn heap_typing_of_classes_and_stand_in_objects() {
         Some(o),
         vec![Value::Object(Some(stand_in))],
     ));
-    assert_eq!(n.missing, Missing::NotRead);
+    assert_eq!(n.missing, Missing::NotPorted);
 }
 
 #[test]
