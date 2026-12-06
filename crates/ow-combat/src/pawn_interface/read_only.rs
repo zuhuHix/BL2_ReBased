@@ -59,6 +59,8 @@ pub const PAWN_FIRST: [&str; 2] = ["IWorldBody", "ISoundBehavior"];
 
 /// The guard's mark (step 1): keyed by the controller alone.
 const GUARD: &str = "Controller.QueryInterface";
+/// Per-class reentrancy guard for `WillowAIPawn.QueryInterface` (keyed by `this` across any interface, UNVERIFIED).
+const WILLOW_AI_PAWN_GUARD: &str = "WillowAIPawn.QueryInterface";
 
 /// The classes whose interface answer the note read (section 1): each uses `Controller`'s.
 pub const READ_INTERFACE_ANSWER: [&str; 5] = [
@@ -239,8 +241,14 @@ fn class_path(vm: &Vm, class: ClassId) -> String {
 /// Object field `name` of `o`, read-only: an unloaded `o` is `NotYet { NotRead }`; a field its class does not
 /// declare, or that holds something else than an object, is `VmError::Script` (a malformed class).
 pub fn field(vm: &Vm, o: ObjRef, name: &str, who: &str) -> Result<Option<ObjRef>, VmError> {
-    let class = vm.space.heap.get(o)?.class;
-    if vm.defs.is_unloaded(&vm.space, o) {
+    let entry = vm.space.heap.get(o)?;
+    let class = entry.class;
+    let slotless = vm
+        .space
+        .classes
+        .get_layout(class)
+        .is_none_or(|l| !l.is_defined() || entry.slots.len() < l.slot_count() as usize);
+    if vm.defs.is_unloaded(&vm.space, o) || vm.defs.is_failed(&vm.space, o) || slotless {
         return Err(NotYet::not_read(
             format!("{who}'s QueryInterface reads {name} of an unloaded {}: reading it is a load", class_path(vm, class)),
             // A read-only-only refusal: the dispatch's record (review r2 of #648).
@@ -252,6 +260,24 @@ pub fn field(vm: &Vm, o: ObjRef, name: &str, who: &str) -> Result<Option<ObjRef>
     let Some(p) = vm.space.prop(class, name) else {
         return Err(script(format!("{who}'s QueryInterface: {} does not declare {name}", class_path(vm, class))));
     };
+    let Some(decl) = vm.space.classes.decl(p) else {
+        return Err(script(format!("{who}'s QueryInterface: {}.{name} has no declaration", class_path(vm, class))));
+    };
+    if decl.array_dim != 1
+        || !matches!(decl.kind, ow_object::layout::PropKind::Object { .. } | ow_object::layout::PropKind::Interface { .. })
+    {
+        return Err(script(format!(
+            "{who}'s QueryInterface: {}.{name} is not a scalar object property",
+            class_path(vm, class)
+        )));
+    }
+    if vm.parity == ow_core::ParityMode::Off && vm.defs.is_skipped_or_inherited(&vm.space, o, p) {
+        return Err(NotYet::not_read(
+            format!("{who}'s QueryInterface: {}.{name} was skipped when decoded", class_path(vm, class)),
+            RECORD,
+        )
+        .into());
+    }
     match vm.space.read(o, PropAddr::scalar(p))? {
         Value::Object(x) | Value::Interface(x) => Ok(*x),
         other => Err(script(format!(
@@ -317,26 +343,35 @@ pub fn pawn_read_only(vm: &Vm, asking: &mut InterfaceAsking, pawn: ObjRef, iface
     Ok(None)
 }
 
-/// `WillowAIPawn`'s rule read-only: `Pawn`'s, then for exactly `IPlayerMaster` (compared by class path) the same
-/// `NotYet` as its ordinary form.
+/// `WillowAIPawn`'s rule read-only (UNVERIFIED (fitted)): per-class reentrancy guard on `pawn`, `Pawn`'s rule first,
+/// then for exact `IPlayerMaster` (compared by class path, with no lookup), forwards `PlayerMaster.QueryInterface` when
+/// `PlayerMaster` is non-`None`.
 pub fn willow_ai_pawn_read_only(
     vm: &Vm,
     asking: &mut InterfaceAsking,
     pawn: ObjRef,
     iface: ClassId,
 ) -> Result<Option<ObjRef>, VmError> {
-    if let Some(answer) = pawn_read_only(vm, asking, pawn, iface)? {
-        return Ok(Some(answer));
+    if asking.marks.contains(&(WILLOW_AI_PAWN_GUARD, pawn)) || super::willow_ai_pawn_is_asking(pawn) {
+        return Ok(None);
     }
-    if class_path(vm, iface).eq_ignore_ascii_case(PLAYER_MASTER_INTERFACE) {
-        return Err(NotYet::not_read(
-            "WillowAIPawn's QueryInterface(IPlayerMaster) after Pawn's rule declines: it asks the pawn's player \
-             master, a field the layout does not place exactly (PlayerMaster, identified by meaning only)",
-            super::RECORD,
-        )
-        .into());
-    }
-    Ok(None)
+    let Some(_guard) = super::WillowAiPawnGuard::enter(pawn) else {
+        return Ok(None);
+    };
+    asking.marks.push((WILLOW_AI_PAWN_GUARD, pawn));
+    let answer = (|| {
+        if let Some(answer) = pawn_read_only(vm, asking, pawn, iface)? {
+            return Ok(Some(answer));
+        }
+        if class_path(vm, iface).eq_ignore_ascii_case(PLAYER_MASTER_INTERFACE)
+            && let Some(master) = stepped(field(vm, pawn, "PlayerMaster", "a pawn"), vm, iface, "its PlayerMaster")?
+        {
+            return ask(vm, asking, master, iface, "a pawn", "its PlayerMaster");
+        }
+        Ok(None)
+    })();
+    asking.marks.pop();
+    answer
 }
 
 /// A read-only form that is the given `NotYet { NotRead }` for every question (`words` names the open answer); with
@@ -384,8 +419,16 @@ pub const SETUP_CLASSES: [&str; 7] = [
 ];
 
 /// The object fields the set-up follows from its roots to find the objects the rules can ask.
-pub const SETUP_FIELDS: [&str; 7] =
-    ["Controller", "Pawn", "MyWillowPawn", "MyWillowMind", "DrivenVehicle", "Mesh", "PlayerReplicationInfo"];
+pub const SETUP_FIELDS: [&str; 8] = [
+    "Controller",
+    "Pawn",
+    "MyWillowPawn",
+    "MyWillowMind",
+    "DrivenVehicle",
+    "Mesh",
+    "PlayerReplicationInfo",
+    "PlayerMaster",
+];
 
 /// A harness set-up step, before any question (a write the caller logs, UNVERIFIED stand-in for the game having
 /// these loaded): resolves [`SETUP_CLASSES`], then the interface-table entries of the class chain of every object

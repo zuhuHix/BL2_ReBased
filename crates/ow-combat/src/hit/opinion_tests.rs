@@ -71,21 +71,35 @@ fn engine() -> Vec<u8> {
     native(&mut t, pawn, "IsFriendly", object, "Bool");
     native(&mut t, pawn, "GetOpinion", object, "Byte");
     native(&mut t, pawn, "IsEnemy", object, "Bool");
+    let component = t.class("ActorComponent", object);
+    t.prop("Object", component, "Owner", 0, object);
     t.class("ToyThing", actor);
     t.build()
 }
 
-/// `WillowGame`: `WillowPawn` (`CharmedChild`, `CharmedParent`, its own `GetOpinion`) and a `WillowAIPawn`.
+/// `WillowGame`: `WillowPawn` (`CharmedChild`, `CharmedParent`, its own `GetOpinion`), `WillowAIPawn`,
+/// non-`WillowPawn` pawns (`WillowVehicle`, `WillowWeaponPawn`), and non-pawn `ITargetable` actors
+/// (`WillowInteractiveObject`, `WillowProjectile`).
 fn willow_game() -> Vec<u8> {
     let mut t = ScriptToy::with_imports(&IMPORTS);
     let engine = t.p.add_import("Core", "Package", 0, "Engine");
     let object = t.p.add_import("Core", "Class", engine, "Object");
+    let actor = t.p.add_import("Core", "Class", engine, "Actor");
+    let allegiance = t.p.add_import("Core", "Class", engine, "PawnAllegiance");
     let pawn = t.p.add_import("Core", "Class", engine, "Pawn");
     let willow = t.class("WillowPawn", pawn);
     t.prop("Object", willow, "CharmedChild", 0, willow);
     t.prop("Object", willow, "CharmedParent", 0, willow);
     native(&mut t, willow, "GetOpinion", object, "Byte");
     t.class("WillowAIPawn", willow);
+    t.class("WillowVehicle", pawn);
+    t.class("WillowWeaponPawn", pawn);
+    let interactive = t.class("WillowInteractiveObject", actor);
+    t.prop("Object", interactive, "Allegiance", 0, allegiance);
+    native(&mut t, interactive, "GetOpinion", object, "Byte");
+    let projectile = t.class("WillowProjectile", actor);
+    t.prop("Object", projectile, "Allegiance", 0, allegiance);
+    native(&mut t, projectile, "GetOpinion", object, "Byte");
     // Overrides that resolve but cannot run (review r3 of #449): natives nobody binds, and a script that does not
     // prepare (an invented token the decoder refuses).
     let unbound = t.class("ToyUnboundPawn", willow);
@@ -286,17 +300,69 @@ fn the_generic_rule_in_order() {
     assert_eq!(x.generic(me, Some(stranger)).unwrap(), N, "not the same object: A's DefaultOpinion");
 }
 
-/// The other sides the note does not read are `NotYet`: a pawn that is not a `WillowPawn`, and an object that is none
-/// of a pawn, a `PawnAllegiance` and a controller.
+/// Non-`WillowPawn` pawns, `WillowInteractiveObject`, `WillowProjectile`, `ActorComponent` owners, and non-targetable
+/// actors/objects (NATIVE_COMBAT_MUSIC_KILL_BOOKKEEPING_AND_OPINION.md section 4; UNVERIFIED).
 #[test]
-fn an_unread_other_side_is_not_yet() {
+fn non_willow_pawns_other_targetables_components_and_plain_actors() {
     let mut x = fx(ParityMode::Off, false);
     let a = x.allegiance(FRIENDLY, NEUTRAL);
+    let b = x.allegiance(FRIENDLY, ENEMY);
+    let mine = x.entry(a, b, ENEMY);
+    x.set(a, "MyOpinions", Value::array(vec![mine]));
     let me = x.willow_pawn(Some(a));
-    let plain = x.obj("Engine.Pawn");
-    assert!(not_read(x.generic(me, Some(plain))).contains("not a WillowPawn"));
+
+    // Non-WillowPawn pawns (plain Pawn, WillowVehicle, WillowWeaponPawn) report Pawn.Allegiance with no charm layer.
+    for cls in ["Engine.Pawn", "WillowGame.WillowVehicle", "WillowGame.WillowWeaponPawn"] {
+        let p = x.obj(cls);
+        assert_eq!(x.generic(me, Some(p)).unwrap(), N, "{cls} without Allegiance -> Neutral");
+        x.set(p, "Allegiance", Value::Object(Some(a)));
+        assert_eq!(x.generic(me, Some(p)).unwrap(), F, "{cls} with same Allegiance -> Friendly");
+        assert_eq!(x.friendly(p, Some(me)).unwrap(), Value::Bool(true), "{cls} IsFriendly -> true");
+        x.set(p, "Allegiance", Value::Object(Some(b)));
+        assert_eq!(x.generic(me, Some(p)).unwrap(), E, "{cls} with enemy Allegiance -> Enemy");
+        assert_eq!(x.friendly(p, Some(me)).unwrap(), Value::Bool(false), "{cls} IsFriendly -> false");
+    }
+
+    // WillowInteractiveObject and WillowProjectile report their Allegiance and delegate GetOpinion.
+    for (cls, fn_path) in [
+        ("WillowGame.WillowInteractiveObject", "WillowGame.WillowInteractiveObject.GetOpinion"),
+        ("WillowGame.WillowProjectile", "WillowGame.WillowProjectile.GetOpinion"),
+    ] {
+        let obj = x.obj(cls);
+        assert_eq!(x.generic(me, Some(obj)).unwrap(), N, "{cls} with no Allegiance -> Neutral");
+        assert_eq!(x.call(fn_path, obj, Some(me)).unwrap(), N, "{cls}.GetOpinion with no Allegiance -> Neutral");
+        x.set(obj, "Allegiance", Value::Object(Some(b)));
+        assert_eq!(x.generic(me, Some(obj)).unwrap(), E, "Pawn opinion of {cls} -> Enemy");
+        assert_eq!(x.call(fn_path, obj, Some(me)).unwrap(), E, "{cls}.GetOpinion of enemy -> Enemy");
+        x.set(obj, "Allegiance", Value::Object(Some(a)));
+        assert_eq!(x.generic(me, Some(obj)).unwrap(), F, "Pawn opinion of {cls} -> Friendly");
+        assert_eq!(x.call(fn_path, obj, Some(me)).unwrap(), F, "{cls}.GetOpinion of ally -> Friendly");
+    }
+
+    // ActorComponent resolves through Owner to an ITargetable owner's Allegiance (and Neutral otherwise).
+    let comp = x.obj("Engine.ActorComponent");
+    assert_eq!(x.generic(me, Some(comp)).unwrap(), N, "unowned component -> Neutral");
+    let barrel = x.obj("WillowGame.WillowInteractiveObject");
+    x.set(barrel, "Allegiance", Value::Object(Some(b)));
+    x.set(comp, "Owner", Value::Object(Some(barrel)));
+    assert_eq!(x.generic(me, Some(comp)).unwrap(), E, "component owned by WillowInteractiveObject");
+    let veh = x.obj("WillowGame.WillowVehicle");
+    x.set(veh, "Allegiance", Value::Object(Some(a)));
+    x.set(comp, "Owner", Value::Object(Some(veh)));
+    assert_eq!(x.generic(me, Some(comp)).unwrap(), F, "component owned by WillowVehicle");
+    // Component owned by a PawnAllegiance (not ITargetable) or cyclic Owner -> Neutral.
+    x.set(comp, "Owner", Value::Object(Some(a)));
+    assert_eq!(x.generic(me, Some(comp)).unwrap(), N, "component owned by non-targetable PawnAllegiance -> Neutral");
+    x.set(comp, "Owner", Value::Object(Some(comp)));
+    assert_eq!(x.generic(me, Some(comp)).unwrap(), N, "cyclic component Owner -> Neutral");
+
+    // Non-targetable Actor and plain Object -> Neutral (IsFriendly == false).
     let thing = x.obj("Engine.ToyThing");
-    assert!(not_read(x.generic(me, Some(thing))).contains("targetable"));
+    assert_eq!(x.generic(me, Some(thing)).unwrap(), N);
+    assert_eq!(x.friendly(me, Some(thing)).unwrap(), Value::Bool(false));
+    let plain_obj = x.obj("Engine.Object");
+    assert_eq!(x.generic(me, Some(plain_obj)).unwrap(), N);
+    assert_eq!(x.friendly(me, Some(plain_obj)).unwrap(), Value::Bool(false));
 }
 
 /// Section 2: the charm steps answer first, with or without an allegiance; step 3 needs this pawn to have no
@@ -381,8 +447,8 @@ fn the_combat_pack_binds_the_stand_ins_in_reference_only() {
     }
 }
 
-/// A plain pawn asking about itself answers its allegiance's `SelfOpinion` before the other side is classified
-/// (review r2 of #449); a distinct plain pawn is still refused.
+/// A plain pawn asking about itself answers its allegiance's `SelfOpinion`, and another plain pawn reports its
+/// `Allegiance` (Neutral when unset, Friendly when matching).
 #[test]
 fn a_plain_pawn_asking_about_itself_answers_its_self_opinion() {
     let mut x = fx(ParityMode::Off, false);
@@ -393,20 +459,27 @@ fn a_plain_pawn_asking_about_itself_answers_its_self_opinion() {
     assert_eq!(x.friendly(plain, Some(plain)).unwrap(), Value::Bool(true));
     let other = x.obj("Engine.Pawn");
     let me = x.willow_pawn(Some(a));
-    assert!(not_read(x.generic(me, Some(other))).contains("not a WillowPawn"));
+    assert_eq!(x.generic(me, Some(other)).unwrap(), N, "plain pawn without Allegiance -> Neutral");
+    x.set(other, "Allegiance", Value::Object(Some(a)));
+    assert_eq!(x.generic(me, Some(other)).unwrap(), F, "plain pawn with matching Allegiance -> Friendly");
 }
 
-/// A class object as `Other` is a named `NotYet`, not the None rule (review r2 of #449).
+/// A class object as `Other` neither implements `ITargetable` nor is a `PawnAllegiance` instance, so `B = None` ->
+/// `OPINION_Neutral` and `IsFriendly == false` (UNVERIFIED).
 #[test]
-fn a_class_object_is_not_yet() {
+fn a_class_object_is_neutral_and_not_friendly() {
     let mut x = fx(ParityMode::Off, false);
     let a = x.allegiance(FRIENDLY, NEUTRAL);
     let me = x.willow_pawn(Some(a));
     let class = x.vm.find_class("Engine.Pawn").unwrap();
-    for path in PATHS {
+    for (path, expected) in [
+        ("Engine.Pawn.IsFriendly", Value::Bool(false)),
+        ("Engine.Pawn.GetOpinion", N),
+        ("WillowGame.WillowPawn.GetOpinion", N),
+    ] {
         let f = x.vm.find_function(path).unwrap();
-        let r = x.vm.call(f, Some(me), vec![Value::Class(Some(class))]).map(|r| r.ret);
-        assert!(not_read(r).contains("class object"), "{path}");
+        let r = x.vm.call(f, Some(me), vec![Value::Class(Some(class))]).unwrap().ret;
+        assert_eq!(r, expected, "{path}");
     }
 }
 
