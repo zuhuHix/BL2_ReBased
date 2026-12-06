@@ -60,6 +60,23 @@ A lane adds its row directly under the next line, above the newest row, in the f
 
 Update this file in the commit that changes a number. Paste real output in reports; do not copy these numbers.
 
+**ANALYST-GESTALT-AND-ACTOR-TAKE-GAPS (2026-12-05, pc-hummer, docs only, on
+docs/native-gestalt-and-actor-take-gaps from main 221bff25):** AI-assisted (Antigravity).
+`NATIVE_GESTALT_AND_ACTOR_TAKE_GAPS.md` closes all 14 remaining `NotRead` stops across
+`crates/ow-inventory/src/gestalt.rs` (8 paths) and `crates/ow-world/src/world/actor_take.rs` (6 paths): (1) confirms
+`WillowWeapon.BuildCompositeMesh` performs zero lazy `LoadObject` calls and `SkeletalMeshComponent.InitGestaltMeshDataFromOther`
+is an exact no-op on self-copy (array-copy self-assignment guards), reclassifying all 8 residency / stand-in / decode
+`NotRead` paths in `gestalt.rs` (`NOT_LOADED`, `STAND_IN`, `COMPONENT_NOT_LOADED`, `RECEIVER_NOT_LOADED`,
+`ARGUMENT_NOT_LOADED`, `NOT_DECODED`) to host-only `NotPorted`; (2) confirms `Actor.ComponentList` walks `Components`
+with a live 0-based index (`COMPONENTS_CHANGED` reclassifies to `NotPorted` under `ow-vm`'s snapshot `IteratorResult`);
+(3) proves across all 21 `Pawn` subclasses (19 native dispatch tables + script-only `WillowVehicle_Turret`) that
+`Engine.Pawn.GetAVehicle()` returns non-null if and only if the object is an `Engine.Vehicle` subclass, closing both
+`PAWN_ANSWER` and `VEHICLE_ANSWER` in `Controller.IsUsingVehicle` (`NOT_LOADED` reclassifies to `NotPorted`); and
+(4) proves `Actor.SetOwner` runs its owner-visibility refresh live **after** `LostChild`/`GainedChild` with
+`bNeedsReattach = true` confirmed directly (closing `REFRESH_CHANGED`; unported `BeginDeferredReattach` global-queue /
+`bStatic` / `bTickIsDisabled` cases reclassify to `NotPorted`). No code changed, so no measured number moved.
+UNVERIFIED in game. Decision `2026-12-05-89`.
+
 **HEADLESS-OFF-SLICE-GATE-14-OF-14 (2026-12-05, pc-hummer, Runner R JOB 152, on main 1e0281e / PR #996):** AI-assisted
 (Antigravity). Baseline recorded on `main` (`1e0281e97a38858e1783f10b6a77bc98ed9d948c`, after 60 PRs landed through
 `#996`). Automated build and tests: `cargo build --workspace` and `cargo build --release -p ow-cli` exited 0 (0
