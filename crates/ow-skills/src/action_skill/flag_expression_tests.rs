@@ -1810,3 +1810,571 @@ fn off_flag_expression_refuses_direct_and_inherited_skipped_properties_write_fre
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Sol r1 Findings 1 & 2:
+/// 1. Direct `FlagExpressionEvaluator.Evaluate` rejects both self-cycles (`FlagA -> DefA -> FlagA`) and two-node
+///    cycles (`FlagA -> DefA -> FlagB -> DefB -> FlagA`) with typed `VmError::Script` instead of overflowing the Rust
+///    stack.
+/// 2. Under `RequireResidentEvaluators` (active during `GetParticleEffect`), a mid-chain cold `FlagDefinition` refuses
+///    load-free with `LayerAbsent(DEFS_LAYER)` instead of lazily loading it.
+#[test]
+fn sol_r1_direct_flag_cycles_and_resident_dispatch_guard() {
+    // 1a. Self-cycle (`FlagA -> DefA -> FlagA`).
+    {
+        let mut x = fx();
+        let pawn = x.obj("Engine.Pawn", "Pawn");
+        let def_a = x.obj("GearboxFramework.FlagDefinition", "DefA");
+        let flag_a = x.evaluator(&[(0, Some(def_a))], 0);
+        x.set(def_a, "EvaluationExpression", Value::Object(Some(flag_a)));
+        match x.eval(flag_a, Some(pawn)) {
+            Err(VmError::Script { message, .. }) => assert!(message.contains("loops back"), "{message}"),
+            other => panic!("expected cycle script error, got {other:?}"),
+        }
+    }
+
+    // 1b. Two-node cycle (`FlagA -> DefA -> FlagB -> DefB -> FlagA`).
+    {
+        let mut x = fx();
+        let pawn = x.obj("Engine.Pawn", "Pawn");
+        let def_a = x.obj("GearboxFramework.FlagDefinition", "DefA");
+        let def_b = x.obj("GearboxFramework.FlagDefinition", "DefB");
+        let flag_a = x.evaluator(&[(0, Some(def_a))], 0);
+        let flag_b = x.evaluator(&[(0, Some(def_b))], 0);
+        x.set(def_a, "EvaluationExpression", Value::Object(Some(flag_b)));
+        x.set(def_b, "EvaluationExpression", Value::Object(Some(flag_a)));
+        match x.eval(flag_a, Some(pawn)) {
+            Err(VmError::Script { message, .. }) => assert!(message.contains("loops back"), "{message}"),
+            other => panic!("expected two-node cycle script error, got {other:?}"),
+        }
+    }
+
+    // 2. Under `RequireResidentEvaluators`, a cold `FlagDefinition` reached during evaluation refuses load-free
+    //    instead of lazily loading.
+    {
+        let mut x = fx();
+        let pawn = x.obj("Engine.Pawn", "Pawn");
+        let held = x.held("Held");
+        assert!(x.vm.defs.is_unloaded(&x.vm.space, held));
+        let e = x.evaluator(&[(0, Some(held))], 0);
+        let guard = x.vm.add_service(ow_inventory::equip::particle_effect::RequireResidentEvaluators::default()).unwrap();
+        guard.borrow().0.set(1);
+        let loads_before = x.vm.defs.load_transitions();
+        let err = x.eval(e, Some(pawn)).unwrap_err();
+        guard.borrow().0.set(0);
+        match err {
+            VmError::NotYet(n) => assert_eq!(
+                (n.what.as_ref(), n.missing),
+                (
+                    ow_inventory::equip::particle_effect::EVALUATOR_NOT_LOADED,
+                    Missing::LayerAbsent(ow_inventory::equip::particle_effect::DEFS_LAYER),
+                )
+            ),
+            other => panic!("expected LayerAbsent(DEFS_LAYER) under RequireResidentEvaluators, got {other:?}"),
+        }
+        assert_eq!(x.vm.defs.load_transitions(), loads_before, "zero loads");
+        assert!(x.vm.defs.is_unloaded(&x.vm.space, held), "cold definition stayed unloaded");
+    }
+}
+
+/// Sol r2 Finding 1 (H1): a mixed composite/flag cycle (`Flag -> ExpressionTree -> same Flag`) re-entering
+/// `FlagExpressionEvaluator.Evaluate` through a VM call (`ow_combat::death`'s `ExpressionTree.Evaluate`) must be
+/// rejected cleanly via the VM-scoped `ActiveFlagEvaluators` service instead of resetting the active path and
+/// overflowing the native stack, and must unwind cleanly so a subsequent non-cyclic call succeeds.
+#[test]
+fn sol_r2_mixed_composite_flag_cycle_rejects_across_vm_reentry() {
+    use ow_package::testkit::reflect::{toy_array_of, toy_struct};
+    use ow_package::testkit::script::{DEFAULT_FLAGS, FunctionSpec, Param, ScriptToy};
+    use ow_vm::api::NativePack;
+
+    let dir = std::env::temp_dir().join(format!(
+        "ow-skills-mixed-cycle-r2-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let eng = {
+        let mut t = ScriptToy::with_imports(&["Class", "Function", "BoolProperty", "ObjectProperty"]);
+        let obj = t.class("Object", 0);
+        let _pawn = t.class("Pawn", obj);
+        let eval = t.class("ExpressionEvaluator", obj);
+        let spec = FunctionSpec::new(DEFAULT_FLAGS | 0x400, "Evaluate");
+        t.function(
+            eval,
+            "Evaluate",
+            &[Param { type_ref: obj, ..Param::new("Object", "ContextObject") }],
+            Some(("Bool", 0)),
+            &[],
+            &spec,
+            |_| None,
+        );
+        let tree = t.class("ExpressionTree", eval);
+        t.prop("Object", tree, "RootChild", 0, eval);
+        t.function(
+            tree,
+            "Evaluate",
+            &[Param { type_ref: obj, ..Param::new("Object", "ContextObject") }],
+            Some(("Bool", 0)),
+            &[],
+            &spec,
+            |_| None,
+        );
+        t.build()
+    };
+    let gbx = {
+        let mut t = ScriptToy::with_imports(&[
+            "Class",
+            "Function",
+            "ScriptStruct",
+            "ByteProperty",
+            "BoolProperty",
+            "ObjectProperty",
+            "StructProperty",
+            "ArrayProperty",
+        ]);
+        let eng_pkg = t.p.add_import("Core", "Package", 0, "Engine");
+        let obj = t.p.add_import("Core", "Class", eng_pkg, "Object");
+        let eval = t.p.add_import("Core", "Class", eng_pkg, "ExpressionEvaluator");
+        let _iflag = t.class("IFlagProvider", obj);
+        let _irule = t.class("IRuleEngineOwner", obj);
+        let fdef = t.class("FlagDefinition", obj);
+        t.prop("Object", fdef, "EvaluationExpression", 0, eval);
+        toy_array_of(&mut t, fdef, "ContextResolverChain", "Object", obj);
+        t.prop("Object", fdef, "ValueResolver", 0, obj);
+        let flag = t.class("FlagExpressionEvaluator", eval);
+        let cond = toy_struct(&mut t, flag, "FlagEvalConditional", None);
+        t.prop("Byte", cond, "FlagEvalType", 0, 0);
+        t.prop("Object", cond, "FlagDefinition", 0, fdef);
+        toy_array_of(&mut t, flag, "FlagChain", "Struct", cond);
+        t.prop("Byte", flag, "FlagChainOperator", 0, 0);
+        let spec = FunctionSpec::new(DEFAULT_FLAGS | 0x400, "Evaluate");
+        t.function(
+            flag,
+            "Evaluate",
+            &[Param { type_ref: obj, ..Param::new("Object", "ContextObject") }],
+            Some(("Bool", 0)),
+            &[],
+            &spec,
+            |_| None,
+        );
+        t.build()
+    };
+
+    let defs = DefStore::from_synthetic(
+        &dir,
+        &[("Engine.upk", eng.as_slice()), ("GearboxFramework.upk", gbx.as_slice())],
+        IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+    )
+    .unwrap();
+    let mut vm = Vm::new(
+        ObjectSpace::new(),
+        defs,
+        Rc::new(AttributeSystem::new_empty()),
+        ParityMode::Off,
+    );
+    ow_combat::hit::Pack.register(&mut vm).unwrap();
+    crate::action_skill::Pack.register(&mut vm).unwrap();
+
+    let pawn_cls = vm.find_class("Engine.Pawn").unwrap();
+    let tree_cls = vm.find_class("Engine.ExpressionTree").unwrap();
+    let fdef_cls = vm.find_class("GearboxFramework.FlagDefinition").unwrap();
+    let flag_cls = vm.find_class("GearboxFramework.FlagExpressionEvaluator").unwrap();
+    let _iflag_cls = vm.find_class("GearboxFramework.IFlagProvider").unwrap();
+    let _irule_cls = vm.find_class("GearboxFramework.IRuleEngineOwner").unwrap();
+
+    let pawn = vm.instantiate(pawn_cls, "Pawn").unwrap();
+    let tree = vm.instantiate(tree_cls, "Tree").unwrap();
+    let def_a = vm.instantiate(fdef_cls, "DefA").unwrap();
+    let flag_a = vm.instantiate(flag_cls, "FlagA").unwrap();
+
+    let set_obj = |vm: &mut Vm, o: ObjRef, prop: &str, target: Option<ObjRef>| {
+        let cls = vm.space.heap.get(o).unwrap().class;
+        let p = vm.space.prop(cls, prop).unwrap();
+        vm.space.write(o, PropAddr::scalar(p), Value::Object(target)).unwrap();
+    };
+    set_obj(&mut vm, def_a, "EvaluationExpression", Some(tree));
+    set_obj(&mut vm, tree, "RootChild", Some(flag_a));
+
+    let p_chain = vm.space.prop(flag_cls, "FlagChain").unwrap();
+    let PropKind::Array(inner) = vm.space.classes.decl(p_chain).unwrap().kind.clone() else { panic!() };
+    let PropKind::Struct(ty) = *inner else { panic!() };
+    let mut entry = vm.space.classes.struct_defaults(ty).unwrap();
+    let di = vm.space.classes.struct_layout(ty).unwrap().field(vm.space.names.find("FlagDefinition").unwrap()).unwrap().0 as usize;
+    entry.struct_mut().unwrap().fields[di] = Value::Object(Some(def_a));
+    vm.space.write(flag_a, PropAddr::scalar(p_chain), Value::array(vec![entry])).unwrap();
+
+    // Direct call enters `FlagA -> Tree (via vm.call) -> FlagA (re-entering evaluate)` -> rejected cleanly!
+    match evaluate(&mut vm, Some(flag_a), Some(pawn)) {
+        Err(VmError::Script { message, .. }) => assert!(message.contains("loops back"), "{message}"),
+        other => panic!("expected mixed-cycle script error, got {other:?}"),
+    }
+
+    // Break the cycle (`Tree.RootChild = None` -> true) and confirm the RAII pop cleaned up `ActiveFlagEvaluators`.
+    set_obj(&mut vm, tree, "RootChild", None);
+    assert!(evaluate(&mut vm, Some(flag_a), Some(pawn)).unwrap());
+
+    drop(vm);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Sol r2 Finding 2 (H2): within a single `GetParticleEffect` entry, a `CompoundExpressionEvaluator`'s `Expression1`
+/// mutating `Expression2` to (a) a cold unloaded evaluator handle or (b) a resident evaluator with cold `Evaluate`
+/// class code must be caught at composite child dispatch in `ow_combat::death::evaluate_child` under
+/// `RequireResidentEvaluators` — zero def loads, zero class code loads, marked `.after_partial_writes()`.
+#[test]
+fn sol_r2_compound_child_mutating_expression2_to_cold_refuses_load_free() {
+    use ow_package::testkit::{Export, ints};
+    use ow_package::testkit::reflect::{toy_array_of, toy_struct};
+    use ow_package::testkit::script::{DEFAULT_FLAGS, FunctionSpec, Param, ScriptToy};
+    use ow_vm::api::{NativeCall, NativePack};
+
+    let dir = std::env::temp_dir().join(format!(
+        "ow-skills-compound-mut-r2-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let gbx = {
+        let mut t = ScriptToy::with_imports(&[
+            "Class",
+            "Function",
+            "ScriptStruct",
+            "ByteProperty",
+            "BoolProperty",
+            "ObjectProperty",
+            "StructProperty",
+            "ArrayProperty",
+        ]);
+        let obj = t.class("Object", 0);
+        let sys = t.class("ParticleSystem", obj);
+        let eval = t.class("ExpressionEvaluator", obj);
+        let spec = FunctionSpec::new(DEFAULT_FLAGS | 0x400, "Evaluate");
+        let ctx_p = [Param { type_ref: obj, ..Param::new("Object", "ContextObject") }];
+        t.function(eval, "Evaluate", &ctx_p, Some(("Bool", 0)), &[], &spec, |_| None);
+
+        let mut_eval = t.class("MutatorEval", eval);
+        t.function(mut_eval, "Evaluate", &ctx_p, Some(("Bool", 0)), &[], &spec, |_| None);
+
+        let warm_eval = t.class("WarmEval", eval);
+        t.function(warm_eval, "Evaluate", &ctx_p, Some(("Bool", 0)), &[], &spec, |_| None);
+
+        let cold_code_eval = t.class("ColdCodeEval", eval);
+        t.function(cold_code_eval, "Evaluate", &ctx_p, Some(("Bool", 0)), &[], &spec, |_| None);
+
+        let comp = t.class("CompoundExpressionEvaluator", eval);
+        // Synthetic enum `ECExpressionOperatorType` with `CEOP_And` at 0.
+        let enum_cls = t.p.add_import("Core", "Class", 0, "Enum");
+        let mut enum_body = Vec::new();
+        enum_body.extend_from_slice(&0i32.to_le_bytes());
+        enum_body.extend_from_slice(&t.p.fname("None", 0));
+        enum_body.extend_from_slice(&0i32.to_le_bytes());
+        enum_body.extend_from_slice(&2i32.to_le_bytes());
+        enum_body.extend_from_slice(&t.p.fname("CEOP_And", 0));
+        enum_body.extend_from_slice(&t.p.fname("CEOP_Or", 0));
+        let mut enum_exp = Export::new(enum_cls, "ECExpressionOperatorType", enum_body);
+        enum_exp.outer = comp;
+        let op_enum = t.p.add_export_with(enum_exp);
+        t.prop("Byte", comp, "Operator", 0, op_enum);
+        t.prop("Object", comp, "Expression1", 0, eval);
+        t.prop("Object", comp, "Expression2", 0, eval);
+        t.function(comp, "Evaluate", &ctx_p, Some(("Bool", 0)), &[], &spec, |_| None);
+
+        let coll = t.class("EffectCollectionDefinition", obj);
+        let entry_s = toy_struct(&mut t, coll, "ConditionalParticleEffectData", None);
+        t.prop("Object", entry_s, "Expression", 0, obj);
+        t.prop("Object", entry_s, "ParticleEffect", 0, sys);
+        toy_array_of(&mut t, coll, "ParticleEffects", "Struct", entry_s);
+
+        let holder_cls = t.class("Holder", obj);
+        t.prop("Object", holder_cls, "ColdHandle", 0, warm_eval);
+        t.prop("Object", holder_cls, "ColdCodeObj", 0, cold_code_eval);
+
+        let mut empty = ints(&[0]);
+        empty.extend_from_slice(&t.none);
+        let cold_h_idx = t.p.add_export(warm_eval, "ColdEvalHandle", empty.clone());
+        let cold_code_idx = t.p.add_export(cold_code_eval, "ColdCodeInstance", empty);
+        let mut h_body = ints(&[0]);
+        h_body.extend(t.p.object_tag("ColdHandle", cold_h_idx));
+        h_body.extend(t.p.object_tag("ColdCodeObj", cold_code_idx));
+        h_body.extend_from_slice(&t.none);
+        t.p.add_export(holder_cls, "ToyHolder", h_body);
+        t.build()
+    };
+
+    for case in ["cold_handle", "cold_code"] {
+        let defs = DefStore::from_synthetic(
+            &dir,
+            &[("GearboxFramework.upk", gbx.as_slice())],
+            IdentityPolicy::FirstInScanOrder,
+            ParityMode::Off,
+        )
+        .unwrap();
+        let mut vm = Vm::new(
+            ObjectSpace::new(),
+            defs,
+            Rc::new(AttributeSystem::new_empty()),
+            ParityMode::Off,
+        );
+        ow_combat::hit::Pack.register(&mut vm).unwrap();
+        ow_inventory::equip::particle_effect::register(&mut vm).unwrap();
+
+        let holder = vm
+            .defs
+            .find(&mut vm.space, &ObjectPath::parse("GearboxFramework.ToyHolder").unwrap())
+            .unwrap()
+            .unwrap();
+        let h_cls = vm.space.heap.get(holder).unwrap().class;
+        let read_obj = |vm: &Vm, o: ObjRef, name: &str| {
+            let p = vm.space.prop(vm.space.heap.get(o).unwrap().class, name).unwrap();
+            let Value::Object(Some(r)) = *vm.space.read(o, PropAddr::scalar(p)).unwrap() else { panic!() };
+            r
+        };
+        let cold_handle = read_obj(&vm, holder, "ColdHandle");
+        let cold_code_obj = read_obj(&vm, holder, "ColdCodeObj");
+        let _ = h_cls;
+        if case == "cold_code" {
+            // Load the instance's slots, keeping `ColdCodeEval` class code unloaded!
+            vm.defs.ensure_loaded(&mut vm.space, cold_code_obj).unwrap();
+            assert!(!vm.class_code_loaded(vm.space.heap.get(cold_code_obj).unwrap().class));
+        } else {
+            assert!(vm.defs.is_unloaded(&vm.space, cold_handle));
+        }
+
+        let comp_cls = vm.find_class("GearboxFramework.CompoundExpressionEvaluator").unwrap();
+        let mut_cls = vm.find_class("GearboxFramework.MutatorEval").unwrap();
+        let warm_cls = vm.find_class("GearboxFramework.WarmEval").unwrap();
+        let coll_cls = vm.find_class("GearboxFramework.EffectCollectionDefinition").unwrap();
+
+        let comp = vm.instantiate(comp_cls, "Comp").unwrap();
+        let mutator = vm.instantiate(mut_cls, "Mutator").unwrap();
+        let warm = vm.instantiate(warm_cls, "Warm").unwrap();
+        let coll = vm.instantiate(coll_cls, "Coll").unwrap();
+
+        let target = if case == "cold_handle" { cold_handle } else { cold_code_obj };
+        vm.register_native(
+            "MutatorEval.Evaluate(object)",
+            Rc::new(move |c: &mut NativeCall<'_>| {
+                let p = c.vm.space.prop(comp_cls, "Expression2").unwrap();
+                c.vm.space.write(comp, PropAddr::scalar(p), Value::Object(Some(target)))?;
+                Ok(Value::Bool(true))
+            }),
+        )
+        .unwrap();
+        vm.register_native(
+            "WarmEval.Evaluate(object)",
+            Rc::new(|_| Ok(Value::Bool(true))),
+        )
+        .unwrap();
+
+        let p_e1 = vm.space.prop(comp_cls, "Expression1").unwrap();
+        let p_e2 = vm.space.prop(comp_cls, "Expression2").unwrap();
+        vm.space.write(comp, PropAddr::scalar(p_e1), Value::Object(Some(mutator))).unwrap();
+        vm.space.write(comp, PropAddr::scalar(p_e2), Value::Object(Some(warm))).unwrap();
+
+        let p_fx = vm.space.prop(coll_cls, "ParticleEffects").unwrap();
+        let PropKind::Array(inner) = vm.space.classes.decl(p_fx).unwrap().kind.clone() else { panic!() };
+        let PropKind::Struct(ty) = *inner else { panic!() };
+        let mut entry = vm.space.classes.struct_defaults(ty).unwrap();
+        let ei = vm.space.classes.struct_layout(ty).unwrap().field(vm.space.names.find("Expression").unwrap()).unwrap().0 as usize;
+        entry.struct_mut().unwrap().fields[ei] = Value::Object(Some(comp));
+        vm.space.write(coll, PropAddr::scalar(p_fx), Value::array(vec![entry])).unwrap();
+
+        let loads_before = vm.defs.load_transitions();
+        let code_before = vm.class_code_loads();
+        let err = ow_inventory::equip::particle_effect::get_particle_effect(&mut vm, coll, None).unwrap_err();
+        let VmError::NotYet(n) = err else {
+            panic!("{case}: expected NotYet, got {err:?}");
+        };
+        assert!(n.what.starts_with("stopped after partial writes: "), "{case}: {}", n.what);
+        let expected = if case == "cold_handle" {
+            ow_inventory::equip::particle_effect::EVALUATOR_NOT_LOADED
+        } else {
+            ow_inventory::equip::particle_effect::EVALUATOR_CODE_NOT_LOADED
+        };
+        assert!(n.what.contains(expected), "{case}: {}", n.what);
+        assert_eq!(vm.defs.load_transitions(), loads_before, "{case}: zero def loads");
+        assert_eq!(vm.class_code_loads(), code_before, "{case}: zero class code loads");
+        if case == "cold_handle" {
+            assert!(vm.defs.is_unloaded(&vm.space, cold_handle));
+        } else {
+            assert!(!vm.class_code_loaded(vm.space.heap.get(cold_code_obj).unwrap().class));
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Sol r2 Finding 3 (H2): `AttributeExpressionEvaluator` dispatched from `GetParticleEffect` must run attribute
+/// evaluation inside `ow_attr::eval::load_free` so a resident `RandomAttributeValueResolver` referencing a cold
+/// `BaseValueAttribute` inside `LowerBound` refuses load-free without advancing `load_transitions()`.
+#[test]
+fn sol_r2_attr_expression_evaluator_random_resolver_cold_bound_refuses_load_free() {
+    use ow_package::testkit::ints;
+    use ow_package::testkit::reflect::{toy_array_of, toy_struct};
+    use ow_package::testkit::script::{DEFAULT_FLAGS, FunctionSpec, Param, ScriptToy};
+    use ow_vm::api::NativePack;
+
+    let dir = std::env::temp_dir().join(format!(
+        "ow-skills-attr-loadfree-r2-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let gbx = {
+        let mut t = ScriptToy::with_imports(&[
+            "Class",
+            "Function",
+            "ScriptStruct",
+            "ByteProperty",
+            "BoolProperty",
+            "FloatProperty",
+            "NameProperty",
+            "ObjectProperty",
+            "StructProperty",
+            "ArrayProperty",
+        ]);
+        let obj = t.class("Object", 0);
+        let sys = t.class("ParticleSystem", obj);
+        let eval = t.class("ExpressionEvaluator", obj);
+        let spec = FunctionSpec::new(DEFAULT_FLAGS | 0x400, "Evaluate");
+        let ctx_p = [Param { type_ref: obj, ..Param::new("Object", "ContextObject") }];
+        t.function(eval, "Evaluate", &ctx_p, Some(("Bool", 0)), &[], &spec, |_| None);
+
+        let init_s = toy_struct(&mut t, obj, "AttributeInitializationData", None);
+        t.prop("Float", init_s, "BaseValueConstant", 0, 0);
+        t.prop("Object", init_s, "BaseValueAttribute", 0, obj);
+        t.prop("Object", init_s, "InitializationDefinition", 0, obj);
+        t.prop("Float", init_s, "BaseValueScaleConstant", 0, 0);
+
+        let attr_cls = t.class("AttributeDefinition", obj);
+        toy_array_of(&mut t, attr_cls, "ContextResolverChain", "Object", obj);
+        toy_array_of(&mut t, attr_cls, "ValueResolverChain", "Object", obj);
+
+        let _no_ctx_cr = t.class("NoContextNeededAttributeContextResolver", obj);
+        let rand_vr = t.class("RandomAttributeValueResolver", obj);
+        t.prop("Struct", rand_vr, "LowerBound", 0, init_s);
+        t.prop("Struct", rand_vr, "UpperBound", 0, init_s);
+        t.prop("Bool", rand_vr, "bUseIntegerRandomization", 0, 0);
+        t.prop("Struct", rand_vr, "ValueLifetime", 0, init_s);
+        let saved_s = toy_struct(&mut t, rand_vr, "SavedRandomValue", None);
+        t.prop("Name", saved_s, "Key", 0, 0);
+        t.prop("Float", saved_s, "SavedValue", 0, 0);
+        t.prop("Float", saved_s, "ExpirationTime", 0, 0);
+        toy_array_of(&mut t, rand_vr, "SavedRandomValues", "Struct", saved_s);
+
+        let aee = t.class("AttributeExpressionEvaluator", eval);
+        let expr_s = toy_struct(&mut t, aee, "AttributeExpressionData", None);
+        t.prop("Object", expr_s, "AttributeOperand1", 0, attr_cls);
+        t.prop("Byte", expr_s, "ComparisonOperator", 0, 0);
+        t.prop("Byte", expr_s, "Operand2Usage", 0, 0);
+        t.prop("Object", expr_s, "AttributeOperand2", 0, attr_cls);
+        t.prop("Float", expr_s, "ConstantOperand2", 0, 0);
+        t.prop("Struct", aee, "Expression", 0, expr_s);
+        t.function(aee, "Evaluate", &ctx_p, Some(("Bool", 0)), &[], &spec, |_| None);
+
+        let coll = t.class("EffectCollectionDefinition", obj);
+        let entry_s = toy_struct(&mut t, coll, "ConditionalParticleEffectData", None);
+        t.prop("Object", entry_s, "Expression", 0, obj);
+        t.prop("Object", entry_s, "ParticleEffect", 0, sys);
+        toy_array_of(&mut t, coll, "ParticleEffects", "Struct", entry_s);
+
+        let holder_cls = t.class("Holder", obj);
+        t.prop("Object", holder_cls, "ColdBound", 0, attr_cls);
+
+        let mut empty = ints(&[0]);
+        empty.extend_from_slice(&t.none);
+        let cold_attr_idx = t.p.add_export(attr_cls, "ColdBoundAttr", empty);
+        let mut h_body = ints(&[0]);
+        h_body.extend(t.p.object_tag("ColdBound", cold_attr_idx));
+        h_body.extend_from_slice(&t.none);
+        t.p.add_export(holder_cls, "ToyHolder", h_body);
+        t.build()
+    };
+
+    let defs = DefStore::from_synthetic(
+        &dir,
+        &[("GearboxFramework.upk", gbx.as_slice())],
+        IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+    )
+    .unwrap();
+    let mut vm = Vm::new(
+        ObjectSpace::new(),
+        defs,
+        Rc::new(AttributeSystem::standard().unwrap()),
+        ParityMode::Off,
+    );
+    crate::action_skill::Pack.register(&mut vm).unwrap();
+    ow_inventory::equip::particle_effect::register(&mut vm).unwrap();
+
+    let holder = vm
+        .defs
+        .find(&mut vm.space, &ObjectPath::parse("GearboxFramework.ToyHolder").unwrap())
+        .unwrap()
+        .unwrap();
+    let h_cls = vm.space.heap.get(holder).unwrap().class;
+    let p_cb = vm.space.prop(h_cls, "ColdBound").unwrap();
+    let Value::Object(Some(cold_bound)) = *vm.space.read(holder, PropAddr::scalar(p_cb)).unwrap() else {
+        panic!("expected cold bound handle");
+    };
+    assert!(vm.defs.is_unloaded(&vm.space, cold_bound));
+
+    let obj_cls = vm.find_class("GearboxFramework.Object").unwrap();
+    let attr_cls = vm.find_class("GearboxFramework.AttributeDefinition").unwrap();
+    let no_ctx_cls = vm.find_class("GearboxFramework.NoContextNeededAttributeContextResolver").unwrap();
+    let rand_cls = vm.find_class("GearboxFramework.RandomAttributeValueResolver").unwrap();
+    let aee_cls = vm.find_class("GearboxFramework.AttributeExpressionEvaluator").unwrap();
+    let coll_cls = vm.find_class("GearboxFramework.EffectCollectionDefinition").unwrap();
+
+    let ctx = vm.instantiate(obj_cls, "Ctx").unwrap();
+    let wq = ow_world::query::install(&mut vm).unwrap();
+    wq.borrow_mut().set_globals(ctx);
+    let no_ctx_cr = vm.instantiate(no_ctx_cls, "NoCtx").unwrap();
+    let op1 = vm.instantiate(attr_cls, "Op1").unwrap();
+    let rand_vr = vm.instantiate(rand_cls, "RandVR").unwrap();
+    let aee = vm.instantiate(aee_cls, "Aee").unwrap();
+    let coll = vm.instantiate(coll_cls, "Coll").unwrap();
+
+    // Point `RandVR.LowerBound.BaseValueAttribute = cold_bound` (scale 1.0).
+    let p_low = vm.space.prop(rand_cls, "LowerBound").unwrap();
+    let PropKind::Struct(init_ty) = vm.space.classes.decl(p_low).unwrap().kind else { panic!() };
+    let mut low = vm.space.classes.struct_defaults(init_ty).unwrap();
+    let layout_init = vm.space.classes.struct_layout(init_ty).unwrap();
+    let bi = layout_init.field(vm.space.names.find("BaseValueAttribute").unwrap()).unwrap().0 as usize;
+    let si = layout_init.field(vm.space.names.find("BaseValueScaleConstant").unwrap()).unwrap().0 as usize;
+    low.struct_mut().unwrap().fields[bi] = Value::Object(Some(cold_bound));
+    low.struct_mut().unwrap().fields[si] = Value::Float(1.0);
+    vm.space.write(rand_vr, PropAddr::scalar(p_low), low).unwrap();
+
+    let p_crc = vm.space.prop(attr_cls, "ContextResolverChain").unwrap();
+    vm.space.write(op1, PropAddr::scalar(p_crc), Value::array(vec![Value::Object(Some(no_ctx_cr))])).unwrap();
+    let p_vrc = vm.space.prop(attr_cls, "ValueResolverChain").unwrap();
+    vm.space.write(op1, PropAddr::scalar(p_vrc), Value::array(vec![Value::Object(Some(rand_vr))])).unwrap();
+
+    let p_expr = vm.space.prop(aee_cls, "Expression").unwrap();
+    let PropKind::Struct(expr_ty) = vm.space.classes.decl(p_expr).unwrap().kind else { panic!() };
+    let mut expr = vm.space.classes.struct_defaults(expr_ty).unwrap();
+    let op1_i = vm.space.classes.struct_layout(expr_ty).unwrap().field(vm.space.names.find("AttributeOperand1").unwrap()).unwrap().0 as usize;
+    expr.struct_mut().unwrap().fields[op1_i] = Value::Object(Some(op1));
+    vm.space.write(aee, PropAddr::scalar(p_expr), expr).unwrap();
+
+    let p_fx = vm.space.prop(coll_cls, "ParticleEffects").unwrap();
+    let PropKind::Array(inner) = vm.space.classes.decl(p_fx).unwrap().kind.clone() else { panic!() };
+    let PropKind::Struct(ty) = *inner else { panic!() };
+    let mut entry = vm.space.classes.struct_defaults(ty).unwrap();
+    let ei = vm.space.classes.struct_layout(ty).unwrap().field(vm.space.names.find("Expression").unwrap()).unwrap().0 as usize;
+    entry.struct_mut().unwrap().fields[ei] = Value::Object(Some(aee));
+    vm.space.write(coll, PropAddr::scalar(p_fx), Value::array(vec![entry])).unwrap();
+
+    let loads_before = vm.defs.load_transitions();
+    let err = ow_inventory::equip::particle_effect::get_particle_effect(&mut vm, coll, Some(ctx)).unwrap_err();
+    assert!(matches!(err, VmError::NotYet(_)), "expected load-free NotYet, got {err:?}");
+    assert_eq!(vm.defs.load_transitions(), loads_before, "nested cold bound must not be loaded");
+    assert!(vm.defs.is_unloaded(&vm.space, cold_bound), "ColdBoundAttr must stay unloaded");
+
+    drop(vm);
+    let _ = std::fs::remove_dir_all(&dir);
+}

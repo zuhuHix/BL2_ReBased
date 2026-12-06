@@ -25,7 +25,7 @@ pub(crate) mod fixture;
 use ow_attr::AttributeSystem;
 use ow_attr::api::{AttrError, AttrWorld, EngineQuery, EvalCx, GlobalSlots, NumForms, WorldParts};
 use ow_core::rand::{CrtRand, CrtStream, Rand15};
-use ow_core::{NotYet, ObjectPath};
+use ow_core::{NotYet, ObjectPath, ParityMode};
 use ow_defs::DefStore;
 use ow_object::heap::{ObjectSpace, Origin};
 use ow_object::ids::{ClassId, ObjRef, PropAddr, PropId};
@@ -128,6 +128,290 @@ fn write_integer(
     Ok(())
 }
 
+const BALANCE_MODIFIER_CLASS: &str = "WillowGame.BalanceModifierDefinition";
+const DOWNLOADABLE_BALANCE_MODIFIER_CLASS: &str =
+    "WillowGame.DownloadableBalanceModifierDefinition";
+
+fn is_class_child_of(space: &ObjectSpace, class: ClassId, path: &str) -> bool {
+    let mut cur = Some(class);
+    for _ in 0..256 {
+        let Some(c) = cur else {
+            return false;
+        };
+        let Some(layout) = space.classes.get_layout(c) else {
+            return false;
+        };
+        if layout.path().as_str().eq_ignore_ascii_case(path) {
+            return true;
+        }
+        cur = layout.super_class();
+    }
+    false
+}
+
+fn bad_data(reason: impl Into<String>) -> BalanceError {
+    BalanceError::Attr(AttrError::BadData {
+        reason: reason.into().into(),
+    })
+}
+
+fn validate_dl_class(space: &ObjectSpace, dl_class: ClassId) -> Result<PropId, BalanceError> {
+    if space
+        .classes
+        .get_layout(dl_class)
+        .is_some_and(|l| !l.is_defined())
+    {
+        return Err(NotYet::not_read(
+            "DownloadableBalanceModifierDefinition class is not defined",
+            RECORD,
+        )
+        .into());
+    }
+    if !is_class_child_of(space, dl_class, DOWNLOADABLE_BALANCE_MODIFIER_CLASS) {
+        let path = space
+            .classes
+            .get_layout(dl_class)
+            .map_or("<unknown>", |l| l.path().as_str());
+        return Err(bad_data(format!(
+            "OfflineWorld: modifier wrapper is {path}, not a {DOWNLOADABLE_BALANCE_MODIFIER_CLASS}"
+        )));
+    }
+    let Some(p_bm) = space.prop(dl_class, "BalanceModifier") else {
+        return Err(bad_data(
+            "DownloadableBalanceModifierDefinition declares no BalanceModifier",
+        ));
+    };
+    match space.classes.decl(p_bm) {
+        Some(d)
+            if d.array_dim == 1
+                && matches!(
+                    d.kind,
+                    PropKind::Object { class: target }
+                        if is_class_child_of(space, target, BALANCE_MODIFIER_CLASS)
+                ) =>
+        {
+            Ok(p_bm)
+        }
+        other => Err(bad_data(format!(
+            "DownloadableBalanceModifierDefinition.BalanceModifier has invalid layout {other:?}"
+        ))),
+    }
+}
+
+fn validate_bm_class(space: &ObjectSpace, bm_class: ClassId) -> Result<PropId, BalanceError> {
+    if space
+        .classes
+        .get_layout(bm_class)
+        .is_some_and(|l| !l.is_defined())
+    {
+        return Err(NotYet::not_read(
+            "BalanceModifierDefinition class is not defined",
+            RECORD,
+        )
+        .into());
+    }
+    if !is_class_child_of(space, bm_class, BALANCE_MODIFIER_CLASS) {
+        let path = space
+            .classes
+            .get_layout(bm_class)
+            .map_or("<unknown>", |l| l.path().as_str());
+        return Err(bad_data(format!(
+            "OfflineWorld: balance modifier is {path}, not a {BALANCE_MODIFIER_CLASS}"
+        )));
+    }
+    let Some(p_pt) = space.prop(bm_class, "PlaythroughToBalance") else {
+        return Err(bad_data(
+            "BalanceModifierDefinition declares no PlaythroughToBalance",
+        ));
+    };
+    match space.classes.decl(p_pt) {
+        Some(d) if d.array_dim == 1 && matches!(d.kind, PropKind::Int) => {}
+        other => {
+            return Err(bad_data(format!(
+                "BalanceModifierDefinition.PlaythroughToBalance has invalid layout {other:?}"
+            )));
+        }
+    }
+    let Some(p_mods) = space.prop(bm_class, "BalanceModifiers") else {
+        return Err(bad_data(
+            "BalanceModifierDefinition declares no BalanceModifiers",
+        ));
+    };
+    match space.classes.decl(p_mods) {
+        Some(d)
+            if d.array_dim == 1
+                && matches!(&d.kind, PropKind::Array(inner) if matches!(**inner, PropKind::Struct(_))) =>
+            {}
+        other => {
+            return Err(bad_data(format!(
+                "BalanceModifierDefinition.BalanceModifiers has invalid layout {other:?}"
+            )));
+        }
+    }
+    Ok(p_pt)
+}
+
+/// Lazily populates `WillowGlobals.PlayThroughBasedBalanceModifiers` (4 slots, indices `0..=3`, indexed by
+/// `PlaythroughToBalance - 1`) from active DLC `WillowGame.DownloadableBalanceModifierDefinition` exports in `defs`
+/// (falling back to direct `WillowGame.BalanceModifierDefinition` exports when none are wrapped in a DLC definition;
+/// `NATIVE_ITEM_POOL_ROLL_GAPS.md` section 4.1, UNVERIFIED). Validates `WillowGlobals` and modifier class/property
+/// layouts strictly before loading any definition export, propagates decode-skipped properties as
+/// `NotYet { LayerAbsent("ow-defs") }`, and leaves the table untouched when no modifiers exist in the store.
+fn populate_playthrough_modifiers(
+    space: &mut ObjectSpace,
+    defs: &mut DefStore,
+    globals: ObjRef,
+) -> Result<(), BalanceError> {
+    let wg_class = space.heap.get(globals).map_err(AttrError::from)?.class;
+    if !is_class_child_of(space, wg_class, GLOBALS_CLASS) {
+        let path = space
+            .classes
+            .get_layout(wg_class)
+            .map_or("<unknown>", |l| l.path().as_str());
+        return Err(bad_data(format!(
+            "OfflineWorld: globals object is {path}, not a {GLOBALS_CLASS}"
+        )));
+    }
+    let Some(prop) = space.prop(wg_class, "PlayThroughBasedBalanceModifiers") else {
+        return Ok(());
+    };
+    match space.classes.decl(prop) {
+        Some(d)
+            if d.array_dim == 1
+                && matches!(
+                    &d.kind,
+                    PropKind::Array(inner)
+                        if matches!(
+                            **inner,
+                            PropKind::Object { class: elem_cls }
+                                if is_class_child_of(space, elem_cls, BALANCE_MODIFIER_CLASS)
+                        )
+                ) => {}
+        other => {
+            return Err(bad_data(format!(
+                "WillowGlobals.PlayThroughBasedBalanceModifiers has invalid layout {other:?}"
+            )));
+        }
+    }
+    if defs.is_skipped_or_inherited(space, globals, prop) {
+        return Err(NotYet::layer_absent(
+            "OfflineWorld: WillowGlobals.PlayThroughBasedBalanceModifiers was skipped during decode",
+            "ow-defs",
+            RECORD,
+        )
+        .into());
+    }
+    let current = space
+        .read(globals, PropAddr::scalar(prop))
+        .map_err(AttrError::from)?;
+    if current.elements().is_none() {
+        return Err(bad_data(format!(
+            "WillowGlobals.PlayThroughBasedBalanceModifiers holds {}, not an array",
+            current.kind_name()
+        )));
+    }
+
+    let dl_paths = defs
+        .exports_of_class(DOWNLOADABLE_BALANCE_MODIFIER_CLASS)
+        .map_err(AttrError::from)?;
+    let bm_paths = defs
+        .exports_of_class(BALANCE_MODIFIER_CLASS)
+        .map_err(AttrError::from)?;
+    if dl_paths.is_empty() && bm_paths.is_empty() {
+        return Ok(());
+    }
+
+    // Validate modifier class layouts strictly BEFORE loading any candidate export.
+    if !dl_paths.is_empty() {
+        let dl_class = defs
+            .class_id(space, DOWNLOADABLE_BALANCE_MODIFIER_CLASS)
+            .map_err(AttrError::from)?;
+        validate_dl_class(space, dl_class)?;
+    }
+    let bm_class = defs
+        .class_id(space, BALANCE_MODIFIER_CLASS)
+        .map_err(AttrError::from)?;
+    validate_bm_class(space, bm_class)?;
+
+    let place_bm = |space: &mut ObjectSpace,
+                    defs: &mut DefStore,
+                    bm: ObjRef,
+                    slots: &mut [Option<ObjRef>; 4]|
+     -> Result<(), BalanceError> {
+        let bm_class = space.heap.get(bm).map_err(AttrError::from)?.class;
+        let p_pt = validate_bm_class(space, bm_class)?;
+        defs.ensure_loaded(space, bm).map_err(AttrError::from)?;
+        if defs.is_skipped_or_inherited(space, bm, p_pt) {
+            return Err(NotYet::layer_absent(
+                "OfflineWorld: BalanceModifierDefinition.PlaythroughToBalance was skipped during decode",
+                "ow-defs",
+                RECORD,
+            )
+            .into());
+        }
+        match space
+            .read(bm, PropAddr::scalar(p_pt))
+            .map_err(AttrError::from)?
+        {
+            Value::Int(pt) if (1..=4).contains(pt) => {
+                slots[(*pt - 1) as usize] = Some(bm);
+                Ok(())
+            }
+            Value::Int(_) => Ok(()),
+            other => Err(bad_data(format!(
+                "BalanceModifierDefinition.PlaythroughToBalance holds {}, not an int",
+                other.kind_name()
+            ))),
+        }
+    };
+
+    let mut slots: [Option<ObjRef>; 4] = [None; 4];
+    for path in &dl_paths {
+        let Some(dl) = defs.find(space, path).map_err(AttrError::from)? else {
+            continue;
+        };
+        let dl_class = space.heap.get(dl).map_err(AttrError::from)?.class;
+        let p_bm = validate_dl_class(space, dl_class)?;
+        if defs.is_skipped_or_inherited(space, dl, p_bm) {
+            return Err(NotYet::layer_absent(
+                "OfflineWorld: DownloadableBalanceModifierDefinition.BalanceModifier was skipped during decode",
+                "ow-defs",
+                RECORD,
+            )
+            .into());
+        }
+        match space
+            .read(dl, PropAddr::scalar(p_bm))
+            .map_err(AttrError::from)?
+            .clone()
+        {
+            Value::Object(Some(bm)) => place_bm(space, defs, bm, &mut slots)?,
+            Value::Object(None) => {}
+            other => {
+                return Err(bad_data(format!(
+                    "DownloadableBalanceModifierDefinition.BalanceModifier holds {}, not an object",
+                    other.kind_name()
+                )));
+            }
+        }
+    }
+    if slots.iter().all(Option::is_none) {
+        for path in &bm_paths {
+            let Some(bm) = defs.find(space, path).map_err(AttrError::from)? else {
+                continue;
+            };
+            place_bm(space, defs, bm, &mut slots)?;
+        }
+    }
+    if slots.iter().any(Option::is_some) {
+        let arr = Value::array(slots.into_iter().map(Value::Object).collect());
+        space
+            .write(globals, PropAddr::scalar(prop), arr)
+            .map_err(AttrError::from)?;
+    }
+    Ok(())
+}
+
 impl OfflineWorld {
     /// Builds the world's objects in `space` from `snapshot` (module documentation). The space must lay out
     /// [`PLAYER_CONTROLLER_CLASS`], [`REPLICATION_INFO_CLASS`], [`GAME_REPLICATION_INFO_CLASS`] and
@@ -136,7 +420,7 @@ impl OfflineWorld {
     /// otherwise). More than one player is `NotYet` (D12).
     pub fn new(
         mut space: ObjectSpace,
-        defs: Option<DefStore>,
+        mut defs: Option<DefStore>,
         snapshot: BalanceSnapshot,
     ) -> Result<Self, BalanceError> {
         snapshot.validate()?;
@@ -199,6 +483,11 @@ impl OfflineWorld {
                 )
                 .map_err(AttrError::from)?;
         }
+        if let Some(store) = defs.as_mut()
+            && store.mode() != ParityMode::Reference
+        {
+            populate_playthrough_modifiers(&mut space, store, globals)?;
+        }
         Ok(OfflineWorld {
             space,
             defs,
@@ -217,6 +506,11 @@ impl OfflineWorld {
     pub fn with_rng(mut self, rng: CrtRand) -> Self {
         self.rng = Some(rng);
         self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn rng_draws(&self) -> u64 {
+        self.rng.as_ref().map_or(0, CrtRand::draws)
     }
 
     pub fn snapshot(&self) -> &BalanceSnapshot {
@@ -670,6 +964,424 @@ mod tests {
             .map_err(|e| BalanceError::from(AttrError::from(e)));
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(got, want);
+    }
+
+    #[test]
+    fn offline_world_populates_cold_playthrough_modifiers_from_dlc_store() {
+        use ow_package::testkit::reflect::Declarations;
+
+        let dir = std::env::temp_dir().join(format!(
+            "ow-balance-offline-cold-mods-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let core_pkg = {
+            let mut d = Declarations::new(&[]);
+            let obj = d.cls("Object", 0);
+            d.default_object(obj, "Object");
+            d.build()
+        };
+        let willow_pkg = {
+            let mut d = Declarations::new(&["Array", "Int", "Object", "Struct"]);
+            let core = d.p.add_import("Core", "Package", 0, "Core");
+            let obj = d.p.add_import("Core", "Class", core, "Object");
+            let row_st = d.struct_("BalanceModification", None);
+            let bm_cls = d.cls("BalanceModifierDefinition", obj);
+            d.prop("Int", bm_cls, "PlaythroughToBalance", 0);
+            d.array_of(bm_cls, "BalanceModifiers", "Struct", row_st);
+            d.default_object(bm_cls, "BalanceModifierDefinition");
+            let dl_cls = d.cls("DownloadableBalanceModifierDefinition", obj);
+            d.prop("Object", dl_cls, "BalanceModifier", bm_cls);
+            d.default_object(dl_cls, "DownloadableBalanceModifierDefinition");
+            let wg_cls = d.cls("WillowGlobals", obj);
+            d.array_of(wg_cls, "PlayThroughBasedBalanceModifiers", "Object", bm_cls);
+            d.default_object(wg_cls, "WillowGlobals");
+            let pri_cls = d.cls("WillowPlayerReplicationInfo", obj);
+            d.prop("Int", pri_cls, "ExpLevel", 0);
+            d.default_object(pri_cls, "WillowPlayerReplicationInfo");
+            let pc_cls = d.cls("WillowPlayerController", obj);
+            d.prop("Object", pc_cls, "PlayerReplicationInfo", pri_cls);
+            d.default_object(pc_cls, "WillowPlayerController");
+            let gri_cls = d.cls("WillowGameReplicationInfo", obj);
+            d.prop("Int", gri_cls, "CurrentPlaythrough", 0);
+            d.default_object(gri_cls, "WillowGameReplicationInfo");
+            let none = d.none;
+            let mut bm_body = 0i32.to_le_bytes().to_vec();
+            bm_body.extend(d.p.int_tag("PlaythroughToBalance", 3));
+            bm_body.extend_from_slice(&none);
+            let bm_idx = d.p.add_export(bm_cls, "TestBalanceMod_Tier3", bm_body);
+
+            let mut dl_body = 0i32.to_le_bytes().to_vec();
+            dl_body.extend(d.p.object_tag("BalanceModifier", bm_idx));
+            dl_body.extend_from_slice(&none);
+            d.p.add_export(dl_cls, "TestDownloadBalanceMod_Wrap", dl_body);
+            d.build()
+        };
+        let mut defs = DefStore::from_synthetic(
+            &dir,
+            &[
+                ("Core.upk", core_pkg.as_slice()),
+                ("WillowGame.upk", willow_pkg.as_slice()),
+            ],
+            IdentityPolicy::FirstInScanOrder,
+            ParityMode::Off,
+        )
+        .unwrap();
+        let mut space = ObjectSpace::new();
+        for c in [
+            PLAYER_CONTROLLER_CLASS,
+            REPLICATION_INFO_CLASS,
+            GAME_REPLICATION_INFO_CLASS,
+            GLOBALS_CLASS,
+        ] {
+            defs.class_id(&mut space, c).unwrap();
+        }
+        let world = OfflineWorld::new(space, Some(defs), snapshot()).unwrap();
+        let wg = world.globals_object();
+        let wg_cls = world.space().heap.get(wg).unwrap().class;
+        let prop = world.space().prop(wg_cls, "PlayThroughBasedBalanceModifiers").unwrap();
+        let val = world.space().read(wg, PropAddr::scalar(prop)).unwrap();
+        let elems = val.elements().unwrap();
+        assert_eq!(elems.len(), 4, "4 playthrough slots (0..=3)");
+        assert_eq!(elems[0], Value::Object(None));
+        assert_eq!(elems[1], Value::Object(None));
+        assert!(matches!(elems[2], Value::Object(Some(_))), "slot 2 populated with TestBalanceMod_Tier3");
+        assert_eq!(elems[3], Value::Object(None));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn offline_world_malformed_modifier_layouts_fail_with_zero_loads_and_reference_unchanged() {
+        use ow_package::testkit::reflect::Declarations;
+
+        let core_pkg = {
+            let mut d = Declarations::new(&[]);
+            let obj = d.cls("Object", 0);
+            d.default_object(obj, "Object");
+            d.build()
+        };
+
+        // Case A: WillowGlobals.PlayThroughBasedBalanceModifiers declares Array<Core.Object> (not BalanceModifierDefinition).
+        // Case B: BalanceModifierDefinition lacks BalanceModifiers declaration.
+        // Case C: DownloadableBalanceModifierDefinition.BalanceModifier declares Object<Core.Object>.
+        for case in ["bad-wg-elem", "missing-bm-mods", "bad-dl-target"] {
+            let dir = std::env::temp_dir().join(format!(
+                "ow-balance-offline-malformed-{case}-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let willow_pkg = {
+                let mut d = Declarations::new(&["Array", "Int", "Object", "Struct"]);
+                let core = d.p.add_import("Core", "Package", 0, "Core");
+                let obj = d.p.add_import("Core", "Class", core, "Object");
+                let row_st = d.struct_("BalanceModification", None);
+                let bm_cls = d.cls("BalanceModifierDefinition", obj);
+                d.prop("Int", bm_cls, "PlaythroughToBalance", 0);
+                if case != "missing-bm-mods" {
+                    d.array_of(bm_cls, "BalanceModifiers", "Struct", row_st);
+                }
+                d.default_object(bm_cls, "BalanceModifierDefinition");
+                let dl_cls = d.cls("DownloadableBalanceModifierDefinition", obj);
+                let dl_target = if case == "bad-dl-target" { obj } else { bm_cls };
+                d.prop("Object", dl_cls, "BalanceModifier", dl_target);
+                d.default_object(dl_cls, "DownloadableBalanceModifierDefinition");
+                let wg_cls = d.cls("WillowGlobals", obj);
+                let wg_elem = if case == "bad-wg-elem" { obj } else { bm_cls };
+                d.array_of(wg_cls, "PlayThroughBasedBalanceModifiers", "Object", wg_elem);
+                d.default_object(wg_cls, "WillowGlobals");
+                let pri_cls = d.cls("WillowPlayerReplicationInfo", obj);
+                d.prop("Int", pri_cls, "ExpLevel", 0);
+                d.default_object(pri_cls, "WillowPlayerReplicationInfo");
+                let pc_cls = d.cls("WillowPlayerController", obj);
+                d.prop("Object", pc_cls, "PlayerReplicationInfo", pri_cls);
+                d.default_object(pc_cls, "WillowPlayerController");
+                let gri_cls = d.cls("WillowGameReplicationInfo", obj);
+                d.prop("Int", gri_cls, "CurrentPlaythrough", 0);
+                d.default_object(gri_cls, "WillowGameReplicationInfo");
+
+                let none = d.none;
+                let mut bm_body = 0i32.to_le_bytes().to_vec();
+                bm_body.extend(d.p.int_tag("PlaythroughToBalance", 3));
+                bm_body.extend_from_slice(&none);
+                let bm_idx = d.p.add_export(bm_cls, "ToyBM", bm_body);
+
+                let mut dl_body = 0i32.to_le_bytes().to_vec();
+                dl_body.extend(d.p.object_tag("BalanceModifier", bm_idx));
+                dl_body.extend_from_slice(&none);
+                d.p.add_export(dl_cls, "ToyDL", dl_body);
+                d.build()
+            };
+
+            // Direct helper check: must fail BadData with ZERO load transitions and ZERO writes.
+            let mut defs = DefStore::from_synthetic(
+                &dir,
+                &[
+                    ("Core.upk", core_pkg.as_slice()),
+                    ("WillowGame.upk", willow_pkg.as_slice()),
+                ],
+                IdentityPolicy::FirstInScanOrder,
+                ParityMode::Off,
+            )
+            .unwrap();
+            let mut space = ObjectSpace::new();
+            for c in [
+                PLAYER_CONTROLLER_CLASS,
+                REPLICATION_INFO_CLASS,
+                GAME_REPLICATION_INFO_CLASS,
+                GLOBALS_CLASS,
+            ] {
+                defs.class_id(&mut space, c).unwrap();
+            }
+            let wg_c = class(&space, GLOBALS_CLASS).unwrap();
+            let wg = space.alloc(wg_c, "WG", None, Origin::Runtime).unwrap();
+            let loads_before = defs.load_transitions();
+            let writes_before = space.heap.committed_writes();
+            let err = populate_playthrough_modifiers(&mut space, &mut defs, wg).unwrap_err();
+            assert!(
+                matches!(err, BalanceError::Attr(AttrError::BadData { .. })),
+                "{case}: expected BadData, got {err:?}"
+            );
+            assert_eq!(defs.load_transitions(), loads_before, "{case}: 0 loads allowed");
+            assert_eq!(
+                space.heap.committed_writes(),
+                writes_before,
+                "{case}: 0 writes allowed"
+            );
+
+            // Public OfflineWorld::new in Off mode must also return BadData.
+            let err = OfflineWorld::new(space, Some(defs), snapshot())
+                .err()
+                .expect("Off OfflineWorld::new must reject malformed layout");
+            assert!(
+                matches!(err, BalanceError::Attr(AttrError::BadData { .. })),
+                "{case}: Off OfflineWorld::new expected BadData, got {err:?}"
+            );
+
+            // ParityMode::Reference must stay untouched (succeeds, 0 loads).
+            let mut defs_ref = DefStore::from_synthetic(
+                &dir,
+                &[
+                    ("Core.upk", core_pkg.as_slice()),
+                    ("WillowGame.upk", willow_pkg.as_slice()),
+                ],
+                IdentityPolicy::FirstInScanOrder,
+                ParityMode::Reference,
+            )
+            .unwrap();
+            let mut space_ref = ObjectSpace::new();
+            for c in [
+                PLAYER_CONTROLLER_CLASS,
+                REPLICATION_INFO_CLASS,
+                GAME_REPLICATION_INFO_CLASS,
+                GLOBALS_CLASS,
+            ] {
+                defs_ref.class_id(&mut space_ref, c).unwrap();
+            }
+            let mut world_ref =
+                OfflineWorld::new(space_ref, Some(defs_ref), snapshot()).expect("Reference stays untouched");
+            assert_eq!(
+                world_ref.defs_mut().unwrap().load_transitions(),
+                0,
+                "{case}: Reference loads nothing"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn offline_world_propagates_decode_skipped_modifier_candidates_as_layer_absent() {
+        use ow_package::testkit::reflect::Declarations;
+
+        let core_pkg = {
+            let mut d = Declarations::new(&[]);
+            let obj = d.cls("Object", 0);
+            d.default_object(obj, "Object");
+            d.build()
+        };
+
+        for case in ["dl-skip", "bm-via-dl-skip", "bm-direct-skip"] {
+            let dir = std::env::temp_dir().join(format!(
+                "ow-balance-offline-skip-{case}-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let willow_pkg = {
+                let mut d = Declarations::new(&["Array", "Int", "Object", "Struct"]);
+                let core = d.p.add_import("Core", "Package", 0, "Core");
+                let obj = d.p.add_import("Core", "Class", core, "Object");
+                let row_st = d.struct_("BalanceModification", None);
+                let bm_cls = d.cls("BalanceModifierDefinition", obj);
+                d.prop("Int", bm_cls, "PlaythroughToBalance", 0);
+                d.array_of(bm_cls, "BalanceModifiers", "Struct", row_st);
+                d.default_object(bm_cls, "BalanceModifierDefinition");
+                let dl_cls = d.cls("DownloadableBalanceModifierDefinition", obj);
+                d.prop("Object", dl_cls, "BalanceModifier", bm_cls);
+                d.default_object(dl_cls, "DownloadableBalanceModifierDefinition");
+                let wg_cls = d.cls("WillowGlobals", obj);
+                d.array_of(wg_cls, "PlayThroughBasedBalanceModifiers", "Object", bm_cls);
+                d.default_object(wg_cls, "WillowGlobals");
+                let pri_cls = d.cls("WillowPlayerReplicationInfo", obj);
+                d.prop("Int", pri_cls, "ExpLevel", 0);
+                d.default_object(pri_cls, "WillowPlayerReplicationInfo");
+                let pc_cls = d.cls("WillowPlayerController", obj);
+                d.prop("Object", pc_cls, "PlayerReplicationInfo", pri_cls);
+                d.default_object(pc_cls, "WillowPlayerController");
+                let gri_cls = d.cls("WillowGameReplicationInfo", obj);
+                d.prop("Int", gri_cls, "CurrentPlaythrough", 0);
+                d.default_object(gri_cls, "WillowGameReplicationInfo");
+
+                let none = d.none;
+                match case {
+                    "dl-skip" => {
+                        // IntProperty tag for ObjectProperty BalanceModifier triggers decode skip.
+                        let mut dl_body = 0i32.to_le_bytes().to_vec();
+                        dl_body.extend(d.p.int_tag("BalanceModifier", 77));
+                        dl_body.extend_from_slice(&none);
+                        d.p.add_export(dl_cls, "SkippedDL", dl_body);
+                    }
+                    "bm-via-dl-skip" => {
+                        // BoolProperty tag for IntProperty PlaythroughToBalance triggers decode skip.
+                        let mut bm_body = 0i32.to_le_bytes().to_vec();
+                        bm_body.extend(d.p.bool_tag("PlaythroughToBalance", true));
+                        bm_body.extend_from_slice(&none);
+                        let bm_idx = d.p.add_export(bm_cls, "SkippedBM", bm_body);
+
+                        let mut dl_body = 0i32.to_le_bytes().to_vec();
+                        dl_body.extend(d.p.object_tag("BalanceModifier", bm_idx));
+                        dl_body.extend_from_slice(&none);
+                        d.p.add_export(dl_cls, "WrapperDL", dl_body);
+                    }
+                    _ => {
+                        let mut bm_body = 0i32.to_le_bytes().to_vec();
+                        bm_body.extend(d.p.bool_tag("PlaythroughToBalance", true));
+                        bm_body.extend_from_slice(&none);
+                        d.p.add_export(bm_cls, "SkippedDirectBM", bm_body);
+                    }
+                }
+                d.build()
+            };
+            let mut defs = DefStore::from_synthetic(
+                &dir,
+                &[
+                    ("Core.upk", core_pkg.as_slice()),
+                    ("WillowGame.upk", willow_pkg.as_slice()),
+                ],
+                IdentityPolicy::FirstInScanOrder,
+                ParityMode::Off,
+            )
+            .unwrap();
+            let mut space = ObjectSpace::new();
+            for c in [
+                PLAYER_CONTROLLER_CLASS,
+                REPLICATION_INFO_CLASS,
+                GAME_REPLICATION_INFO_CLASS,
+                GLOBALS_CLASS,
+            ] {
+                defs.class_id(&mut space, c).unwrap();
+            }
+            let err = OfflineWorld::new(space, Some(defs), snapshot())
+                .err()
+                .expect("decode-skipped candidate must refuse instead of dropping to None");
+            assert!(
+                matches!(&err, BalanceError::NotYet(n) if matches!(n.missing, Missing::LayerAbsent("ow-defs"))),
+                "{case}: expected LayerAbsent(\"ow-defs\"), got {err:?}"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn offline_world_ignores_non_willowgame_same_short_name_modifier_class() {
+        use ow_package::testkit::reflect::Declarations;
+
+        let dir = std::env::temp_dir().join(format!(
+            "ow-balance-offline-decoy-cls-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let core_pkg = {
+            let mut d = Declarations::new(&[]);
+            let obj = d.cls("Object", 0);
+            d.default_object(obj, "Object");
+            d.build()
+        };
+        let willow_pkg = {
+            let mut d = Declarations::new(&["Array", "Int", "Object", "Struct"]);
+            let core = d.p.add_import("Core", "Package", 0, "Core");
+            let obj = d.p.add_import("Core", "Class", core, "Object");
+            let row_st = d.struct_("BalanceModification", None);
+            let bm_cls = d.cls("BalanceModifierDefinition", obj);
+            d.prop("Int", bm_cls, "PlaythroughToBalance", 0);
+            d.array_of(bm_cls, "BalanceModifiers", "Struct", row_st);
+            d.default_object(bm_cls, "BalanceModifierDefinition");
+            let wg_cls = d.cls("WillowGlobals", obj);
+            d.array_of(wg_cls, "PlayThroughBasedBalanceModifiers", "Object", bm_cls);
+            d.default_object(wg_cls, "WillowGlobals");
+            let pri_cls = d.cls("WillowPlayerReplicationInfo", obj);
+            d.prop("Int", pri_cls, "ExpLevel", 0);
+            d.default_object(pri_cls, "WillowPlayerReplicationInfo");
+            let pc_cls = d.cls("WillowPlayerController", obj);
+            d.prop("Object", pc_cls, "PlayerReplicationInfo", pri_cls);
+            d.default_object(pc_cls, "WillowPlayerController");
+            let gri_cls = d.cls("WillowGameReplicationInfo", obj);
+            d.prop("Int", gri_cls, "CurrentPlaythrough", 0);
+            d.default_object(gri_cls, "WillowGameReplicationInfo");
+            d.build()
+        };
+        let decoy_pkg = {
+            let mut d = Declarations::new(&["Int"]);
+            let core = d.p.add_import("Core", "Package", 0, "Core");
+            let obj = d.p.add_import("Core", "Class", core, "Object");
+            let fake_bm = d.cls("BalanceModifierDefinition", obj);
+            d.prop("Int", fake_bm, "PlaythroughToBalance", 0);
+            d.default_object(fake_bm, "BalanceModifierDefinition");
+            let none = d.none;
+            let mut body = 0i32.to_le_bytes().to_vec();
+            body.extend(d.p.int_tag("PlaythroughToBalance", 3));
+            body.extend_from_slice(&none);
+            d.p.add_export(fake_bm, "DecoyBM", body);
+            d.build()
+        };
+        let mut defs = DefStore::from_synthetic(
+            &dir,
+            &[
+                ("Core.upk", core_pkg.as_slice()),
+                ("WillowGame.upk", willow_pkg.as_slice()),
+                ("FakePkg.upk", decoy_pkg.as_slice()),
+            ],
+            IdentityPolicy::FirstInScanOrder,
+            ParityMode::Off,
+        )
+        .unwrap();
+        let mut space = ObjectSpace::new();
+        for c in [
+            PLAYER_CONTROLLER_CLASS,
+            REPLICATION_INFO_CLASS,
+            GAME_REPLICATION_INFO_CLASS,
+            GLOBALS_CLASS,
+        ] {
+            defs.class_id(&mut space, c).unwrap();
+        }
+        let mut world = OfflineWorld::new(space, Some(defs), snapshot()).unwrap();
+        assert_eq!(
+            world.defs_mut().unwrap().load_transitions(),
+            0,
+            "non-WillowGame short-name decoy must trigger 0 loads"
+        );
+        let wg = world.globals_object();
+        let wg_cls = world.space().heap.get(wg).unwrap().class;
+        let prop = world.space().prop(wg_cls, "PlayThroughBasedBalanceModifiers").unwrap();
+        assert!(
+            world
+                .space()
+                .read(wg, PropAddr::scalar(prop))
+                .unwrap()
+                .elements()
+                .unwrap()
+                .is_empty(),
+            "table stays empty when only a non-WillowGame decoy exists"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -1,10 +1,13 @@
 //! Owner: lane FIX-POOL-SPAWN-B (decision 2026-11-19-29), extended by lane IMPL-L5-LOOT-TOSS-AND-PICKUP-NATIVES
 //! (closing `NATIVE_LOOT_SPAWN.md` open question 3 from `docs/verification/NATIVE_L5_LOOT_TOSS_AND_PICKUP_SPAWN.md`,
-//! decision `2026-12-04-32`, section 2). AI-assisted (Claude Code; Antigravity / Gemini 4 Neon).
+//! decision `2026-12-04-32`, section 2) and lane IMPL-STANCE-AND-DEATH-TOSS-GAPS
+//! (`docs/verification/NATIVE_STANCE_AND_DEATH_TOSS_GAPS.md`, section 3, decision `2026-12-05-94`). AI-assisted (Claude
+//! Code; Antigravity).
 //!
-//! **Clean room.** Implemented from `NATIVE_LOOT_SPAWN.md` and `NATIVE_L5_LOOT_TOSS_AND_PICKUP_SPAWN.md` (section 2)
-//! alone; this lane did not read the executable, `local/analysis/`, Ghidra, or REA output. **Every rule is UNVERIFIED
-//! in the running game.** `ParityMode::Reference` binds nothing and stays unchanged.
+//! **Clean room.** Implemented from `NATIVE_LOOT_SPAWN.md`, `NATIVE_L5_LOOT_TOSS_AND_PICKUP_SPAWN.md` (section 2), and
+//! `NATIVE_STANCE_AND_DEATH_TOSS_GAPS.md` (section 3) alone; this lane did not read the executable, `local/analysis/`,
+//! Ghidra, or REA output. **Every rule is UNVERIFIED in the running game.** `ParityMode::Reference` binds nothing and
+//! stays unchanged.
 //!
 //! - **`WillowPawn.GetItemTossVelocity(optional bool bFixed)`:** obtains forward direction `F` via
 //!   `IWorldBody.GetWorldBodyRotation()`:
@@ -103,7 +106,7 @@ fn resident(vm: &Vm, o: ObjRef, what: &str) -> Result<(), VmError> {
         .is_some_and(|l| x.slots.len() < l.slot_count() as usize);
     if vm.defs.is_unloaded(&vm.space, o) || vm.defs.is_failed(&vm.space, o) || short {
         let name = vm.defs.handle_path(o).unwrap_or_else(|| path_of(vm, o));
-        return Err(NotYet::not_read(
+        return Err(NotYet::not_ported(
             format!("{what}: {name} is not resident (a load is a write)"),
             RECORD,
         )
@@ -136,6 +139,13 @@ fn scalar_prop(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<(PropId, Pr
     let Some(prop) = vm.space.prop(class, name) else {
         return Err(bad(what, format!("declares no {name}")));
     };
+    if vm.defs.is_skipped_or_inherited(&vm.space, o, prop) {
+        return Err(NotYet::not_read(
+            format!("{what}: {}.{name} was skipped on decode (tainted default)", path_of(vm, o)),
+            RECORD,
+        )
+        .into());
+    }
     let Some(decl) = vm.space.classes.decl(prop) else {
         return Err(bad(what, format!("{name} has no declaration")));
     };
@@ -881,12 +891,19 @@ mod tests {
         let v = x.unwrap_vec(&out);
         assert!(v[0].abs() < 1e-4 && (v[1] - 200.0).abs() < 1e-4 && (v[2] - 150.0).abs() < 1e-4, "{v:?}");
 
-        // 5. WillowPlayerPawn with unloaded Controller: typed NotRead BEFORE any RNG draw, write, load, or name intern.
+        // 5. WillowPlayerPawn with unloaded Controller (DT1): typed NotPorted BEFORE any RNG draw, write, load, or name intern.
         let lazy_ctrl = x.lazy(x.ctrl_cls);
         x.set(player, "Controller", Value::Object(Some(lazy_ctrl)));
         let before = x.marks();
         let err = x.call(PAWN_TOSS, player, vec![Value::Bool(false)]).unwrap_err();
-        assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead), "{err:?}");
+        assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotPorted), "{err:?}");
+        assert_eq!(x.marks(), before);
+
+        // 6. Unloaded WillowPawn receiver (DT5): typed NotPorted BEFORE any RNG draw, write, load, or name intern.
+        let lazy_pawn = x.lazy(x.pawn_cls);
+        let before = x.marks();
+        let err = x.call(PAWN_TOSS, lazy_pawn, vec![Value::Bool(false)]).unwrap_err();
+        assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotPorted), "{err:?}");
         assert_eq!(x.marks(), before);
     }
 
@@ -956,22 +973,31 @@ mod tests {
         let out = x.call(AI_PAWN_TOSS, ai, vec![Value::Bool(false)]).unwrap();
         assert_eq!(x.unwrap_vec(&out), [0.0, 0.0, 0.0]);
 
-        // 6. Unloaded target actor -> typed NotRead, 0 writes/loads/names/draws.
+        // 6. Unloaded target actor (DT3) -> typed NotPorted, 0 writes/loads/names/draws.
         let lazy_target = x.lazy(x.pawn_cls);
         x.set(ai, "ItemTossTargetActors", Value::array(vec![Value::Object(Some(lazy_target))]));
         let before = x.marks();
         let err = x.call(AI_PAWN_TOSS, ai, vec![Value::Bool(false)]).unwrap_err();
-        assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead), "{err:?}");
+        assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotPorted), "{err:?}");
         assert_eq!(x.marks(), before);
 
-        // 7. Unloaded WorldInfo -> typed NotRead, 0 writes/loads/names/draws.
+        // 7. Unloaded WorldInfo (DT4) -> typed NotPorted, 0 writes/loads/names/draws.
         let lazy_wi = x.lazy(x.wi_cls);
         x.set(ai, "ItemTossTargetActors", Value::array(vec![Value::Object(Some(t_near_a))]));
         x.set(ai, "WorldInfo", Value::Object(Some(lazy_wi)));
         let before = x.marks();
         let err = x.call(AI_PAWN_TOSS, ai, vec![Value::Bool(false)]).unwrap_err();
-        assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead), "{err:?}");
+        assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotPorted), "{err:?}");
         assert_eq!(x.marks(), before);
+
+        // 8. Unloaded WillowAIPawn receiver in GetClosestTossTarget (DT2) and GetItemTossVelocity (DT6) -> NotPorted.
+        let lazy_ai = x.lazy(x.ai_cls);
+        for (path, args) in [(AI_CLOSEST_TOSS_TARGET, vec![]), (AI_PAWN_TOSS, vec![Value::Bool(false)])] {
+            let before = x.marks();
+            let err = x.call(path, lazy_ai, args).unwrap_err();
+            assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotPorted), "{path}: {err:?}");
+            assert_eq!(x.marks(), before, "{path}");
+        }
     }
 
     #[test]
@@ -999,5 +1025,79 @@ mod tests {
             let d = random_direction(&mut r);
             assert!((length(d) - 1.0).abs() < 1e-5);
         }
+    }
+
+    #[test]
+    fn skipped_direct_and_nested_properties_refuse_write_free_with_not_read() {
+        use ow_attr::AttributeSystem;
+        use ow_core::ObjectPath;
+        use ow_defs::DefStore;
+        use ow_defs::identity::IdentityPolicy;
+        use ow_object::heap::ObjectSpace;
+        use ow_package::testkit::script::ScriptToy;
+        use ow_package::testkit::{Export, ints};
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static DIR_ID: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "ow-toss-skip-{}-{}",
+            std::process::id(),
+            DIR_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let engine = {
+            let mut t = ScriptToy::with_imports(&[
+                "Class",
+                "ScriptStruct",
+                "IntProperty",
+                "ObjectProperty",
+                "StructProperty",
+            ]);
+            let object = t.class("Object", 0);
+            let rot_st = t.p.add_export_with(Export::new(t.import("ScriptStruct"), "Rotator", vec![0u8; 16]));
+            t.prop("Int", rot_st, "Pitch", 0, 0);
+            t.prop("Int", rot_st, "Yaw", 0, 0);
+            t.prop("Int", rot_st, "Roll", 0, 0);
+            let actor = t.class("Actor", object);
+            t.prop("Struct", actor, "Rotation", 0, rot_st);
+            let pawn = t.class("Pawn", actor);
+            t.prop("Object", pawn, "Controller", 0, object);
+
+            // Direct skip on Controller + nested struct skip on Rotation.Yaw.
+            let mut inner = Vec::new();
+            inner.extend(t.p.tag("Yaw", "ObjectProperty", &[0x01]));
+            inner.extend_from_slice(&t.none);
+            let mut body = ints(&[0]);
+            body.extend(t.p.tag("Controller", "ObjectProperty", &[0x01]));
+            body.extend(t.p.struct_tag("Rotation", "Rotator", &inner));
+            body.extend_from_slice(&t.none);
+            t.p.add_export(pawn, "Pawn_SkippedTossProps", body);
+            t.build()
+        };
+
+        let defs = DefStore::from_synthetic(
+            &dir,
+            &[("Engine.upk", engine.as_slice())],
+            IdentityPolicy::FirstInScanOrder,
+            ParityMode::Off,
+        )
+        .unwrap();
+        let mut vm = Vm::new(ObjectSpace::new(), defs, Rc::new(AttributeSystem::new_empty()), ParityMode::Off);
+        let _ = vm.find_class("Engine.Pawn").unwrap();
+        let p = vm.defs.find(&mut vm.space, &ObjectPath::parse("Engine.Pawn_SkippedTossProps").unwrap()).unwrap().unwrap();
+
+        let before = (vm.space.heap.committed_writes(), vm.rng.draws());
+        for field in ["Controller", "Rotation"] {
+            match scalar_prop(&vm, p, field, PAWN_TOSS) {
+                Err(VmError::NotYet(n)) => {
+                    assert_eq!(n.missing, Missing::NotRead, "{field}: {n:?}");
+                    assert!(n.what.contains(field), "{field}: {n:?}");
+                }
+                other => panic!("expected NotRead({field}), got {other:?}"),
+            }
+        }
+        assert_eq!((vm.space.heap.committed_writes(), vm.rng.draws()), before);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
