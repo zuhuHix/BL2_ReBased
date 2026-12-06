@@ -7,9 +7,10 @@ AI-assisted (Antigravity). Clean-room implementation lane (`IMPL-VM-STATES-GAPS`
 
 ### Decision
 
-Retire all nine remaining `NotYet::not_read` stops in `crates/ow-vm/src/states.rs` (with a small interpreter seam in
-`crates/ow-vm/src/interp/eval.rs`), leaving zero `NotRead` stops in `ow-vm::states` while keeping
-`ParityMode::Reference` and native bindings (`0 native_shadows()`) unchanged:
+Retire all nine remaining rule-gap `NotYet::not_read` stops in `crates/ow-vm/src/states.rs` (with a small interpreter
+seam in `crates/ow-vm/src/interp/eval.rs`), keeping only write-free `NotYet { NotRead }` guards via
+`DefStore::is_skipped_or_inherited` when a decoded/inherited `Role`, `bDeleteMe`, `bInitialized`, or `bDoWorkFinished`
+tag was skipped on decode, while keeping `ParityMode::Reference` and native bindings (`0 native_shadows()`) unchanged:
 
 1. **Complete 32-entry probe event table (`300..=331`):**
    - Expand `PROBES` to all 32 hardcoded engine probe names (`Destroyed` at `300` through `All` at `331`) and retire
@@ -33,8 +34,9 @@ Retire all nine remaining `NotYet::not_read` stops in `crates/ow-vm/src/states.r
    - Gate `process_state` once at entry (before `latent::poll` and state code): classes without `Role` bypass the
      gate; non-scalar-byte `Role` returns a write-free data error (`VmError::Script`); actors with `Role < 3` and
      no `STATE_SIMULATED` bit on the active state node return silently as a no-op with zero writes.
-   - Check `bDeleteMe` alongside `destroyed` at step entry and statement boundaries, and gate
-     `process_action_sequence` on `bInitialized` true and optional `bDoWorkFinished` false.
+   - Check `bDeleteMe` alongside `destroyed` at step entry and statement boundaries, gate `process_action_sequence` on
+     `bInitialized` true and optional `bDoWorkFinished` false, and guard `Role`, `bDeleteMe`, `bInitialized`, and
+     `bDoWorkFinished` with `DefStore::is_skipped_or_inherited` (write-free `NotYet { NotRead }`).
 4. **Synchronous `foreach` inside state code:**
    - Pass `iterators.is_empty()` into `states::at_statement` and `states::goto_label`, record `orig_stack_len` at
      top-level statement entry, defer mid-loop `GotoLabel` and `yields` until the outermost `IteratorPop`, and invoke

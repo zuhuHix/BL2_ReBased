@@ -42,7 +42,7 @@ use std::cell::RefCell;
 use std::fmt;
 use std::rc::Rc;
 
-use ow_core::{FixedHashMap, FixedHashSet, ParityMode};
+use ow_core::{FixedHashMap, FixedHashSet, NotYet, ParityMode};
 use ow_object::ids::{ClassId, FuncId, NameId, ObjRef, PropAddr, PropId};
 use ow_object::layout::PropKind;
 use ow_object::value::Value;
@@ -85,7 +85,7 @@ pub const NO_LABEL_TABLE: u16 = 0xFFFF;
 pub struct StateBody {
     /// The parent state (the export table's super reference, which the body repeats), 0 for none.
     pub super_ref: i32,
-    /// First child field export reference (`UField::Children`), 0 for none.
+    /// First child field export reference (head of the class's field chain), 0 for none.
     pub first_child: i32,
     /// `ScriptBytecodeSize`: the in-memory size of the state code.
     pub memory_size: u32,
@@ -259,7 +259,7 @@ fn read_body(package: &Package, index: i32, state_export: bool) -> Result<StateB
     })
 }
 
-/// Reads the `next_field` export reference of a `UField` export in `package`, handling `Function`'s Gearbox
+/// Reads the `next_field` export reference of a field export in `package`, handling `Function`'s Gearbox
 /// hidden-local header prefix before the base-object header (`NATIVE_VM_STATES_GAPS.md` section 2; UNVERIFIED).
 fn read_next_field(package: &Package, index: i32) -> Result<i32, StateBodyError> {
     let exported = usize::try_from(index)
@@ -281,7 +281,7 @@ fn read_next_field(package: &Package, index: i32) -> Result<i32, StateBodyError>
         r.skip(bytes)?;
     }
     r.i32()?; // net index
-    r.skip(8)?; // empty tagged-properties None FName
+    r.skip(8)?; // empty tagged-properties None name
     Ok(r.reference(imports, exports)?)
 }
 
@@ -1571,6 +1571,17 @@ fn require_scalar_bool(vm: &Vm, prop: PropId, label: &str) -> Result<(), VmError
     Ok(())
 }
 
+fn require_not_skipped(vm: &Vm, o: ObjRef, prop: PropId, label: &str) -> Result<(), VmError> {
+    if vm.defs.is_skipped_or_inherited(&vm.space, o, prop) {
+        return Err(NotYet::not_read(
+            format!("ow_vm::states: {label} was skipped on decode (tainted default)"),
+            "docs/verification/NATIVE_VM_STATES_GAPS.md",
+        )
+        .into());
+    }
+    Ok(())
+}
+
 /// Whether `o` is destroyed or marked `bDeleteMe`.
 fn is_destroyed(vm: &Vm, o: ObjRef) -> Result<bool, VmError> {
     let obj = vm.space.heap.get(o)?;
@@ -1579,6 +1590,7 @@ fn is_destroyed(vm: &Vm, o: ObjRef) -> Result<bool, VmError> {
     }
     if let Some(p) = vm.space.prop(obj.class, "bDeleteMe") {
         require_scalar_bool(vm, p, "actor bDeleteMe")?;
+        require_not_skipped(vm, o, p, "actor bDeleteMe")?;
         if matches!(vm.space.read(o, PropAddr::scalar(p))?, Value::Bool(true)) {
             return Ok(true);
         }
@@ -1591,13 +1603,15 @@ fn gate_open(vm: &Vm, o: ObjRef, gate: Option<ActionGate>) -> Result<bool, VmErr
     let Some(g) = gate else {
         return Ok(true);
     };
+    require_not_skipped(vm, o, g.initialized, "action-sequence bInitialized")?;
     if !matches!(vm.space.read(o, PropAddr::scalar(g.initialized))?, Value::Bool(true)) {
         return Ok(false);
     }
-    if let Some(fin) = g.finished
-        && matches!(vm.space.read(o, PropAddr::scalar(fin))?, Value::Bool(true))
-    {
-        return Ok(false);
+    if let Some(fin) = g.finished {
+        require_not_skipped(vm, o, fin, "action-sequence bDoWorkFinished")?;
+        if matches!(vm.space.read(o, PropAddr::scalar(fin))?, Value::Bool(true)) {
+            return Ok(false);
+        }
     }
     Ok(true)
 }
@@ -1703,7 +1717,7 @@ fn step(vm: &mut Vm, object: ObjRef, delta: f32, rule: StepRule) -> Result<(), V
     )))
 }
 
-/// Authority and simulated-state entry gate for `AActor::ProcessState` (`NATIVE_VM_STATES_GAPS.md` section 3;
+/// Authority and simulated-state entry gate for `Actor.ProcessState` (`NATIVE_VM_STATES_GAPS.md` section 3;
 /// UNVERIFIED in the running game):
 /// - Objects declaring no `Role` property bypass this gate (`true`).
 /// - A `Role` property that is not a scalar byte fails write-free with a data error (`VmError::Script`).
@@ -1723,6 +1737,7 @@ fn authority_allows_step(vm: &mut Vm, o: ObjRef, node: Option<StateKey>) -> Resu
     if !is_scalar_byte {
         return Err(internal("actor Role property is not a scalar byte"));
     }
+    require_not_skipped(vm, o, role, "actor Role")?;
     let role_byte = match vm.space.read(o, PropAddr::scalar(role))? {
         Value::Byte(b) => *b,
         _ => return Err(internal("actor Role value is not a byte")),
@@ -3919,5 +3934,87 @@ mod tests {
             other => panic!("expected VmError::Script for non-bool bDoWorkFinished, got {other:?}"),
         }
         assert_eq!(r.vm.space.heap.committed_writes(), before, "bDoWorkFinished kind refusal must be write-free");
+    }
+
+    #[test]
+    fn skipped_state_gate_properties_refuse_write_free_with_not_read() {
+        use ow_core::{Missing, ObjectPath};
+        use ow_package::testkit::{Export, ints};
+
+        let mut s = ScriptToy::with_imports(&["Class", "BoolProperty", "ByteProperty", "IntProperty", "FloatProperty"]);
+        let core_pkg = s.p.add_import("Core", "Package", 0, "Core");
+        let mach_cls = s.p.add_import("Core", "Class", core_pkg, "Remote");
+        let act_cls = s.class("SkipAction", mach_cls);
+        s.prop("Bool", act_cls, "bInitialized", 0, 0);
+        s.prop("Bool", act_cls, "bDoWorkFinished", 0, 0);
+
+        // 1. Direct skip on Role (FloatProperty for ByteProperty).
+        let mut role_body = ints(&[0]);
+        role_body.extend(s.p.tag("Role", "FloatProperty", &3.0f32.to_le_bytes()));
+        role_body.extend_from_slice(&s.none);
+        s.p.add_export(mach_cls, "MachSkippedRole", role_body);
+
+        // 2. Direct skip on bDeleteMe (IntProperty for BoolProperty).
+        let mut del_body = ints(&[0]);
+        del_body.extend(s.p.tag("bDeleteMe", "IntProperty", &1i32.to_le_bytes()));
+        del_body.extend_from_slice(&s.none);
+        s.p.add_export(mach_cls, "MachSkippedDeleteMe", del_body);
+
+        // 3. Inherited archetype skip on bInitialized (IntProperty for BoolProperty).
+        let mut arch_body = ints(&[0]);
+        arch_body.extend(s.p.tag("bInitialized", "IntProperty", &1i32.to_le_bytes()));
+        arch_body.extend_from_slice(&s.none);
+        let arch = s.p.add_export(act_cls, "ActArchSkippedInit", arch_body);
+        let mut child_body = ints(&[0]);
+        child_body.extend_from_slice(&s.none);
+        let mut child_exp = Export::new(act_cls, "ActChildInheritInit", child_body);
+        child_exp.archetype = arch;
+        s.p.add_export_with(child_exp);
+
+        let skip_bytes = s.build();
+        let core_bytes = package();
+        let dir = std::env::temp_dir().join(format!(
+            "ow-vm-states-skip-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let defs = DefStore::from_synthetic(
+            &dir,
+            &[("Core.upk", core_bytes.as_slice()), ("SkipStates.upk", skip_bytes.as_slice())],
+            IdentityPolicy::FirstInScanOrder,
+            ParityMode::Off,
+        )
+        .unwrap();
+        let mut vm = Vm::new(ObjectSpace::new(), defs, Rc::new(AttributeSystem::new_empty()), ParityMode::Off);
+        crate::natives_core::register(&mut vm).unwrap();
+        vm.find_class("Core.Remote").unwrap();
+        vm.find_class("SkipStates.SkipAction").unwrap();
+
+        // Case 1: skipped bDeleteMe refuses write-free on process_state.
+        let o_del = vm.defs.find(&mut vm.space, &ObjectPath::parse("SkipStates.MachSkippedDeleteMe").unwrap()).unwrap().unwrap();
+        let w0 = vm.space.heap.committed_writes();
+        let err = process_state(&mut vm, o_del, DT).unwrap_err();
+        assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead), "bDeleteMe skip: {err:?}");
+        assert_eq!(vm.space.heap.committed_writes(), w0);
+
+        // Case 2: skipped Role refuses write-free on process_state once state code is pending.
+        let o_role = vm.defs.find(&mut vm.space, &ObjectPath::parse("SkipStates.MachSkippedRole").unwrap()).unwrap().unwrap();
+        let a_name = vm.space.names.intern("A");
+        goto_state(&mut vm, o_role, Some(a_name), NameId::NONE, false, false).unwrap();
+        let w0 = vm.space.heap.committed_writes();
+        let err = process_state(&mut vm, o_role, DT).unwrap_err();
+        assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead), "Role skip: {err:?}");
+        assert_eq!(vm.space.heap.committed_writes(), w0);
+
+        // Case 3: inherited archetype skip on bInitialized refuses write-free on process_action_sequence.
+        let o_act = vm.defs.find(&mut vm.space, &ObjectPath::parse("SkipStates.ActChildInheritInit").unwrap()).unwrap().unwrap();
+        goto_state(&mut vm, o_act, Some(a_name), NameId::NONE, false, false).unwrap();
+        let w0 = vm.space.heap.committed_writes();
+        let err = process_action_sequence(&mut vm, o_act, DT).unwrap_err();
+        assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead), "bInitialized skip: {err:?}");
+        assert_eq!(vm.space.heap.committed_writes(), w0);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
