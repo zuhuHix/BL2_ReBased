@@ -247,6 +247,9 @@ fn is_pending_kill(vm: &Vm, object: ObjRef) -> Result<bool, VmError> {
     let Ok(entry) = vm.space.heap.get(object) else {
         return Ok(true);
     };
+    if entry.destroyed {
+        return Ok(true);
+    }
     let class = entry.class;
     let short = vm
         .space
@@ -300,23 +303,30 @@ fn bound(vm: &Vm, v: &Value) -> Option<(ObjRef, String)> {
 }
 
 /// The delegate property `name` of the context object (the C++ `rt.property(*ctx, name)`), None without one.
+///
+/// In `ParityMode::Off` (`NATIVE_GAMEPLAY_BALANCE_SKILLS_AND_VM_GAPS.md` §6.2), reads are strictly resident-only
+/// (never triggering a definition load before unknown-linkage refusal); `ParityMode::Reference` keeps the existing
+/// [`loaded_for_read`] path unchanged.
 fn property_delegate(vm: &mut Vm, f: &Frame, ctx: Ctx, name: &str) -> Result<Value, VmError> {
     let Some(object) = ctx else {
         return Ok(Value::None);
     };
-    if !loaded_for_read(vm, object, f.path())? {
-        return Ok(Value::None);
-    }
-    let class = vm.space.heap.get(object)?.class;
-    let Some(prop) = vm
-        .space
-        .names
-        .find(name)
-        .and_then(|n| vm.space.classes.prop(class, n))
-    else {
-        return Ok(Value::None);
-    };
     if vm.parity == ParityMode::Off {
+        let entry = vm.space.heap.get(object)?;
+        let class = entry.class;
+        let short = vm
+            .space
+            .classes
+            .get_layout(class)
+            .is_some_and(|l| entry.slots.len() < l.slot_count() as usize);
+        if vm.defs.is_unloaded(&vm.space, object) || vm.defs.is_failed(&vm.space, object) || short {
+            return Err(NotYet::layer_absent(
+                format!("delegate property {name}: receiver object is not loaded (a load is a write)"),
+                "ow-defs",
+                DELEGATE_GAPS_RECORD,
+            )
+            .into());
+        }
         if vm.space.classes.get_layout(class).is_some_and(|l| !l.is_defined()) {
             return Err(NotYet::not_read(
                 format!("delegate property {name}: class is not defined"),
@@ -324,6 +334,14 @@ fn property_delegate(vm: &mut Vm, f: &Frame, ctx: Ctx, name: &str) -> Result<Val
             )
             .into());
         }
+        let Some(prop) = vm
+            .space
+            .names
+            .find(name)
+            .and_then(|n| vm.space.classes.prop(class, n))
+        else {
+            return Ok(Value::None);
+        };
         if vm.defs.is_skipped_or_inherited(&vm.space, object, prop) {
             return Err(NotYet::not_read(
                 format!("delegate property {name}: skipped property"),
@@ -340,7 +358,20 @@ fn property_delegate(vm: &mut Vm, f: &Frame, ctx: Ctx, name: &str) -> Result<Val
                 format!("delegate property {name} is not declared as a scalar delegate"),
             ));
         }
+        return Ok(vm.space.read(object, PropAddr::scalar(prop))?.clone());
     }
+    if !loaded_for_read(vm, object, f.path())? {
+        return Ok(Value::None);
+    }
+    let class = vm.space.heap.get(object)?.class;
+    let Some(prop) = vm
+        .space
+        .names
+        .find(name)
+        .and_then(|n| vm.space.classes.prop(class, n))
+    else {
+        return Ok(Value::None);
+    };
     Ok(vm.space.read(object, PropAddr::scalar(prop))?.clone())
 }
 
@@ -840,6 +871,56 @@ mod tests {
             "pending-kill local delegate must refuse NotPorted, got {err:?}"
         );
         assert_eq!(arg_calls.get(), 0, "pending-kill local refusal must not evaluate arguments");
+
+        // 3b. Heap-destroyed bound target (without reflected bPendingDelete/bDeleteMe flags): treated as
+        //     pending-kill and refuses NotPorted BEFORE evaluating IncArg() or mutating slots.
+        let destroyed_b = r.object("Core.Foo");
+        r.on(a, "Core.Foo.BindBoom", vec![obj(destroyed_b)]);
+        r.vm.space.heap.destroy(destroyed_b).unwrap();
+        let writes_before = r.vm.space.heap.committed_writes();
+        let logs_before = r.vm.log.len();
+        let err = r.call("Core.Foo.CallBoomArg", Some(a), vec![]).unwrap_err();
+        assert!(
+            matches!(&err, VmError::NotYet(n) if n.missing == ow_core::notyet::Missing::NotPorted && n.what == super::UNBOUND_LINKAGE_UNKNOWN && !ow_core::notyet::is_partial_writes(&n.to_string())),
+            "heap-destroyed instance delegate target must refuse write-free with NotPorted, got {err:?}"
+        );
+        assert_eq!(arg_calls.get(), 0, "heap-destroyed refusal must not evaluate arguments");
+        assert_eq!(r.vm.space.heap.committed_writes(), writes_before);
+        assert_eq!(r.vm.log.len(), logs_before);
+
+        let destroyed_local = Value::Delegate(Some(DelegateValue {
+            object: Some(destroyed_b),
+            function: target,
+        }));
+        let err = r.call("Core.Foo.CallLocalArg", Some(a), vec![destroyed_local]).unwrap_err();
+        assert!(
+            matches!(&err, VmError::NotYet(n) if n.missing == ow_core::notyet::Missing::NotPorted && n.what == super::UNBOUND_LINKAGE_UNKNOWN),
+            "heap-destroyed local delegate target must refuse NotPorted, got {err:?}"
+        );
+        assert_eq!(arg_calls.get(), 0, "heap-destroyed local refusal must not evaluate arguments");
+
+        // 3c. Unloaded instance-delegate receiver in Off: refuses LayerAbsent("ow-defs") with 0 loads, 0 writes, 0 arg calls.
+        let unloaded = r
+            .vm
+            .space
+            .alloc_stand_in(
+                foo_cls,
+                "UnloadedHost",
+                ow_object::heap::Origin::Default { class: foo_cls },
+            )
+            .unwrap();
+        let loads_before = r.vm.defs.load_transitions();
+        let writes_before = r.vm.space.heap.committed_writes();
+        let logs_before = r.vm.log.len();
+        let err = r.call("Core.Foo.CallBoomArg", Some(unloaded), vec![]).unwrap_err();
+        assert!(
+            matches!(&err, VmError::NotYet(n) if n.missing == ow_core::notyet::Missing::LayerAbsent("ow-defs") && !ow_core::notyet::is_partial_writes(&n.to_string())),
+            "unloaded instance delegate receiver must refuse LayerAbsent(\"ow-defs\"), got {err:?}"
+        );
+        assert_eq!(r.vm.defs.load_transitions(), loads_before, "unloaded receiver must trigger 0 loads");
+        assert_eq!(r.vm.space.heap.committed_writes(), writes_before);
+        assert_eq!(r.vm.log.len(), logs_before);
+        assert_eq!(arg_calls.get(), 0, "unloaded receiver refusal must not evaluate arguments");
 
         // 4. Live bound delegate evaluates IncArg() once and dispatches Target on live_b.
         let live_b = r.object("Core.Foo");

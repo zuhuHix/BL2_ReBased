@@ -735,3 +735,123 @@ fn bcollide_actors_clear_with_attached_components_refuses_write_free() {
     assert_eq!(x.get(pawn, "bBlockActors"), Value::Bool(false));
     assert_eq!(x.get(pawn, "bNetDirty"), Value::Bool(true));
 }
+
+/// Callbacks during `SetCollision` (`UnTouch`) can mutate attached components, switch states (changing the live
+/// `CollisionChanged` handler), or re-add contacts past the 1,024-iteration drain cap:
+/// 1. Component attached inside `UnTouch` refuses with `COLLISION_COMPONENT_REFRESH` + `after_partial_writes` before
+///    writing `bCollideActors = false`.
+/// 2. State switch inside `UnTouch` resolves `CollisionChanged` live for the new state rather than using a stale handle.
+/// 3. `UnTouch` re-adding a contact past 1,024 iterations refuses with `TOUCH_DRAIN_LIMIT` + `after_partial_writes`
+///    and does NOT silently write `bCollideActors = false`.
+#[test]
+fn set_collision_rechecks_components_live_handler_and_drain_limit_after_callbacks() {
+    use std::cell::Cell;
+
+    // 1. UnTouch attaches a component to `pawn.Components` -> post-drain recheck refuses with after_partial_writes.
+    let mut x = fx();
+    let pawn = x.ai(NONE, false, FLYING);
+    let other = x.make("WillowGame.ToyColdTouchActor");
+    let comp = x.make("Engine.Object");
+    let other_cls = x.vm().space.heap.get(other).unwrap().class;
+    let untouch_fn = x.vm().find_method(other_cls, "UnTouch", None).unwrap().unwrap();
+    x.vm()
+        .register_native_for(
+            untouch_fn,
+            Rc::new(move |cx| {
+                let p_cls = cx.vm.space.heap.get(pawn)?.class;
+                let p_comps = cx.vm.space.prop(p_cls, "Components").unwrap();
+                cx.vm
+                    .space
+                    .write(pawn, PropAddr::scalar(p_comps), Value::array(vec![Value::Object(Some(comp))]))?;
+                Ok(Value::None)
+            }),
+        )
+        .unwrap();
+    x.set(pawn, "bCollideActors", Value::Bool(true));
+    x.set(pawn, "Touching", Value::array(vec![Value::Object(Some(other))]));
+    x.set(other, "Touching", Value::array(vec![Value::Object(Some(pawn))]));
+    let got = x.run(pawn);
+    assert!(
+        matches!(
+            &got,
+            Err(VmError::NotYet(n))
+                if n.missing == Missing::NotPorted
+                    && n.what.contains(COLLISION_COMPONENT_REFRESH)
+                    && ow_core::notyet::is_partial_writes(&n.to_string())
+        ),
+        "component attached in UnTouch must refuse with after_partial_writes, got {got:?}"
+    );
+    assert_eq!(x.get(pawn, "bCollideActors"), Value::Bool(true));
+
+    // 2. UnTouch transitions pawn into state `Busy` -> live CollisionChanged lookup invokes `Busy.CollisionChanged`.
+    let mut x = fx();
+    let pawn = x.ai(NONE, false, FLYING);
+    let other = x.make("WillowGame.ToyColdTouchActor");
+    let other_cls = x.vm().space.heap.get(other).unwrap().class;
+    let busy = x.vm().space.names.intern("Busy");
+    // Pre-frame & bind `Busy.CollisionChanged`, then reset pawn state to None before calling SetDefaultPhysics.
+    x.vm().space.heap.get_mut(pawn).unwrap().state = Some(busy);
+    let cc_fn = ow_vm::states::find_event(x.vm(), pawn, "CollisionChanged").unwrap().unwrap();
+    let busy_cc_called = Rc::new(Cell::new(false));
+    let busy_cc_cb = Rc::clone(&busy_cc_called);
+    x.vm()
+        .register_native_for(
+            cc_fn,
+            Rc::new(move |_| {
+                busy_cc_cb.set(true);
+                Ok(Value::None)
+            }),
+        )
+        .unwrap();
+    x.vm().space.heap.get_mut(pawn).unwrap().state = None;
+    let untouch_fn = x.vm().find_method(other_cls, "UnTouch", None).unwrap().unwrap();
+    x.vm()
+        .register_native_for(
+            untouch_fn,
+            Rc::new(move |cx| {
+                cx.vm.space.heap.get_mut(pawn)?.state = Some(busy);
+                Ok(Value::None)
+            }),
+        )
+        .unwrap();
+    x.set(pawn, "bCollideActors", Value::Bool(true));
+    x.set(pawn, "Touching", Value::array(vec![Value::Object(Some(other))]));
+    x.set(other, "Touching", Value::array(vec![Value::Object(Some(pawn))]));
+    x.run(pawn).unwrap();
+    assert!(busy_cc_called.get(), "live CollisionChanged lookup must invoke state-switched Busy handler");
+    assert_eq!(x.get(pawn, "bCollideActors"), Value::Bool(false));
+
+    // 3. UnTouch re-adds `other` to `pawn.Touching` -> 1,024-iteration cap refuses with TOUCH_DRAIN_LIMIT + partial writes.
+    let mut x = fx();
+    let pawn = x.ai(NONE, false, FLYING);
+    let other = x.make("WillowGame.ToyColdTouchActor");
+    let other_cls = x.vm().space.heap.get(other).unwrap().class;
+    let untouch_fn = x.vm().find_method(other_cls, "UnTouch", None).unwrap().unwrap();
+    x.vm()
+        .register_native_for(
+            untouch_fn,
+            Rc::new(move |cx| {
+                let p_cls = cx.vm.space.heap.get(pawn)?.class;
+                let p_touch = cx.vm.space.prop(p_cls, "Touching").unwrap();
+                cx.vm
+                    .space
+                    .write(pawn, PropAddr::scalar(p_touch), Value::array(vec![Value::Object(Some(other))]))?;
+                Ok(Value::None)
+            }),
+        )
+        .unwrap();
+    x.set(pawn, "bCollideActors", Value::Bool(true));
+    x.set(pawn, "Touching", Value::array(vec![Value::Object(Some(other))]));
+    let got = x.run(pawn);
+    assert!(
+        matches!(
+            &got,
+            Err(VmError::NotYet(n))
+                if n.missing == Missing::NotPorted
+                    && n.what.contains(TOUCH_DRAIN_LIMIT)
+                    && ow_core::notyet::is_partial_writes(&n.to_string())
+        ),
+        "exhausted 1024-step Touching drain must refuse with after_partial_writes, got {got:?}"
+    );
+    assert_eq!(x.get(pawn, "bCollideActors"), Value::Bool(true), "must not clear bCollideActors after drain cap");
+}

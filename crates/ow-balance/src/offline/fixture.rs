@@ -573,6 +573,27 @@ impl Fx {
         self.obj(c, "Globals", vec![("ExpPointsRequiredForLevel", v)])
     }
 
+    /// An `AttributeInitializationDefinition` with enabled `RandomVariance` in `[lo, hi]` so each evaluation
+    /// consumes one RNG draw.
+    pub fn random_xp_def(&mut self, lo: f32, hi: f32) -> ObjRef {
+        let p_var = self.space.prop(self.definition, "RandomVariance").unwrap();
+        let PropKind::Struct(v_ty) = self.space.classes.decl(p_var).unwrap().kind else {
+            panic!("RandomVariance is not a struct");
+        };
+        let lo_v = self.k(lo);
+        let hi_v = self.k(hi);
+        let var = self.st(
+            v_ty,
+            vec![
+                ("bEnabled", Value::Bool(true)),
+                ("LowerBound", lo_v),
+                ("UpperBound", hi_v),
+                ("bUseIntegerRandomization", Value::Bool(false)),
+            ],
+        );
+        self.definition(vec![("RandomVariance", var)])
+    }
+
     /// `Init_PlayerHealth`'s recorded shape (NATIVE_PROGRESSION.md section 4): Multiplier {94, attribute 80}, Level
     /// {attribute 1.13}, Power {1, PlayerExperienceLevel}, no offset, minimum 20, no rounding.
     pub fn player_health_data(&mut self) -> InitData {

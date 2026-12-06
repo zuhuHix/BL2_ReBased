@@ -1787,11 +1787,11 @@ fn casts() {
             "Off _wtof must return 0.0 for {s:?}"
         );
     }
-    // Reference keeps the C++ UCRT strtod path unchanged (hex float -> NotRead, inf -> INFINITY).
+    // Reference keeps the C++ UCRT strtod path (hex float -> NotPorted per #991 §6.1, inf -> INFINITY).
     let mut r_ref = start(ParityMode::Reference);
     let o_ref = r_ref.object("Core.Foo");
     let n = not_yet(r_ref.call("Core.Foo.StrToFloat", Some(o_ref), vec![Value::string("0x1p3")]));
-    assert_eq!(n.missing, Missing::NotRead);
+    assert_eq!(n.missing, Missing::NotPorted);
     assert_eq!(
         r_ref
             .call("Core.Foo.StrToFloat", Some(o_ref), vec![Value::string("inf")])

@@ -30,6 +30,52 @@ use crate::types::{BalanceError, ExpLevel};
 /// The record the curve comes from.
 pub const RECORD: &str = "NATIVE_PROGRESSION.md section 3";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CacheKey {
+    globals: Option<ObjRef>,
+    world_info: Option<ObjRef>,
+    base_value_constant_bits: u32,
+    base_value_attribute: Option<ObjRef>,
+    initialization_definition: Option<ObjRef>,
+    base_value_scale_constant_bits: u32,
+}
+
+impl CacheKey {
+    fn new(globals: Option<ObjRef>, world_info: Option<ObjRef>, data: &InitData) -> Self {
+        Self {
+            globals,
+            world_info,
+            base_value_constant_bits: data.base_value_constant.to_bits(),
+            base_value_attribute: data.base_value_attribute,
+            initialization_definition: data.initialization_definition,
+            base_value_scale_constant_bits: data.base_value_scale_constant.to_bits(),
+        }
+    }
+}
+
+/// Warm cache for the level-1 baseline `trunc(eval(1))` of `GlobalsDefinition.ExpPointsRequiredForLevel`
+/// (`NATIVE_GAMEPLAY_BALANCE_SKILLS_AND_VM_GAPS.md` §2.2, UNVERIFIED in game).
+///
+/// Keyed by `(globals_definition, world_info, init_data)` so warm calls reuse the cached level-1 baseline without
+/// re-evaluating or consuming extra RNG draws, while changing the globals definition, `WorldInfo`, or
+/// `ExpPointsRequiredForLevel` fields refreshes the baseline.
+#[derive(Debug, Clone, Default)]
+pub struct ExpCurveBaseCache {
+    entry: Option<(CacheKey, i64)>,
+}
+
+impl ExpCurveBaseCache {
+    /// Clears the cached level-1 baseline so the next call re-evaluates it.
+    pub fn invalidate(&mut self) {
+        self.entry = None;
+    }
+
+    /// Returns the currently cached level-1 baseline, if warm.
+    pub fn cached(&self) -> Option<i64> {
+        self.entry.map(|(_, first)| first)
+    }
+}
+
 /// Reads the full `GlobalsDefinition.ExpPointsRequiredForLevel` [`InitData`] (`NATIVE_GAMEPLAY_BALANCE_SKILLS_AND_VM_GAPS.md`
 /// §2.2, UNVERIFIED in game): native `GetExpPointsRequiredForLevel` evaluates the complete `AttributeInitializationData`
 /// (constant, attribute, definition, scale, clamp, rounding) rather than restricting to `{0, None, def, 1}`.
@@ -74,22 +120,29 @@ pub fn experience_point_from_init(
     trunc_i64(f)
 }
 
-/// `WillowPlayerController.GetExpPointsRequiredForLevel(level)` (`NATIVE_GAMEPLAY_BALANCE_SKILLS_AND_VM_GAPS.md` §2.2,
-/// UNVERIFIED in game): evaluates `first = trunc(eval(1))` then `point = trunc(eval(level))` against `world_info`
-/// (leaving slot 0 at `level`); subtracts `first` and clamps negatives to `0` **only when `first > 0`** (when
-/// `first <= 0`, returns `point` unchanged).
-///
-/// Open / `UNVERIFIED` static details (noted in §2.2): whether a cold call requesting `level == 1` runs a second
-/// evaluation or reuses the freshly cached baseline, exact native handling of non-positive requests (`level <= 0`,
-/// cold or warm), and the full set of cache-dirty triggers beyond globals reloads.
-pub fn experience_required_from_init(
+/// Cached form of [`experience_required_from_init`] (`NATIVE_GAMEPLAY_BALANCE_SKILLS_AND_VM_GAPS.md` §2.2,
+/// UNVERIFIED in game): evaluates `first = trunc(eval(1))` once per `(globals, world_info, data)` key and reuses the
+/// cached baseline on warm calls (avoiding extra evaluations and RNG draws), then evaluates `point = trunc(eval(level))`
+/// against `world_info` (leaving slot 0 at `level`), subtracting `first` and clamping negatives to `0` only when
+/// `first > 0`.
+pub fn experience_required_from_init_cached(
     sys: &AttributeSystem,
     cx: &mut EvalCx<'_>,
     data: &InitData,
+    globals: Option<ObjRef>,
     world_info: Option<ObjRef>,
     level: ExpLevel,
+    cache: &mut ExpCurveBaseCache,
 ) -> Result<i64, BalanceError> {
-    let first = experience_point_from_init(sys, cx, data, world_info, ExpLevel::new(1))?;
+    let key = CacheKey::new(globals, world_info, data);
+    let first = match cache.entry {
+        Some((cached_key, cached_first)) if cached_key == key => cached_first,
+        _ => {
+            let evaluated = experience_point_from_init(sys, cx, data, world_info, ExpLevel::new(1))?;
+            cache.entry = Some((key, evaluated));
+            evaluated
+        }
+    };
     let point = experience_point_from_init(sys, cx, data, world_info, level)?;
     if first > 0 {
         let required = point.checked_sub(first).ok_or(BalanceError::OutOfRange {
@@ -102,6 +155,39 @@ pub fn experience_required_from_init(
     }
 }
 
+/// `WillowPlayerController.GetExpPointsRequiredForLevel(level)` (`NATIVE_GAMEPLAY_BALANCE_SKILLS_AND_VM_GAPS.md` §2.2,
+/// UNVERIFIED in game): evaluates `first = trunc(eval(1))` then `point = trunc(eval(level))` against `world_info`
+/// (leaving slot 0 at `level`); subtracts `first` and clamps negatives to `0` **only when `first > 0`** (when
+/// `first <= 0`, returns `point` unchanged). Use [`experience_required_from_init_cached`] for warm baseline reuse.
+///
+/// Open / `UNVERIFIED` static details (noted in §2.2): whether a cold call requesting `level == 1` runs a second
+/// evaluation or reuses the freshly cached baseline, exact native handling of non-positive requests (`level <= 0`,
+/// cold or warm), and the full set of cache-dirty triggers beyond globals reloads.
+pub fn experience_required_from_init(
+    sys: &AttributeSystem,
+    cx: &mut EvalCx<'_>,
+    data: &InitData,
+    world_info: Option<ObjRef>,
+    level: ExpLevel,
+) -> Result<i64, BalanceError> {
+    let mut cache = ExpCurveBaseCache::default();
+    experience_required_from_init_cached(sys, cx, data, None, world_info, level, &mut cache)
+}
+
+/// Reads `GlobalsDefinition.ExpPointsRequiredForLevel` and evaluates `GetExpPointsRequiredForLevel(level)` against
+/// `world_info`, reusing `cache` for the level-1 baseline on warm calls.
+pub fn experience_required_for_globals_cached(
+    sys: &AttributeSystem,
+    cx: &mut EvalCx<'_>,
+    globals_definition: ObjRef,
+    world_info: Option<ObjRef>,
+    level: ExpLevel,
+    cache: &mut ExpCurveBaseCache,
+) -> Result<i64, BalanceError> {
+    let data = curve_init_data(cx, globals_definition)?;
+    experience_required_from_init_cached(sys, cx, &data, Some(globals_definition), world_info, level, cache)
+}
+
 /// Reads `GlobalsDefinition.ExpPointsRequiredForLevel` and evaluates `GetExpPointsRequiredForLevel(level)` against
 /// `world_info` ([`curve_init_data`] + [`experience_required_from_init`]).
 pub fn experience_required_for_globals(
@@ -111,8 +197,8 @@ pub fn experience_required_for_globals(
     world_info: Option<ObjRef>,
     level: ExpLevel,
 ) -> Result<i64, BalanceError> {
-    let data = curve_init_data(cx, globals_definition)?;
-    experience_required_from_init(sys, cx, &data, world_info, level)
+    let mut cache = ExpCurveBaseCache::default();
+    experience_required_for_globals_cached(sys, cx, globals_definition, world_info, level, &mut cache)
 }
 
 /// `trunc(f(level))`: the curve definition evaluated with `level` in global slot 0, truncated toward zero.
@@ -333,5 +419,53 @@ mod tests {
         assert!(trunc_i64(f32::NAN).is_err());
         assert!(trunc_i64(9.3e18).is_err());
         assert_eq!(trunc_i64(-2.9).unwrap(), -2);
+    }
+
+    #[test]
+    fn warm_cache_skips_extra_level_one_rng_draw_and_refreshes_on_globals_change() {
+        use ow_core::rand::CrtRand;
+
+        let mut fx = Fx::new();
+        let rand_def = fx.random_xp_def(10.0, 20.0);
+        let init = InitData {
+            base_value_constant: 100.0,
+            initialization_definition: Some(rand_def),
+            ..InitData::constant(0.0)
+        };
+        let globals_a = fx.curve_globals(init);
+        let globals_b = fx.curve_globals(InitData {
+            base_value_scale_constant: 2.0,
+            ..init
+        });
+        let (sys, world) = fx.into_world();
+        let mut world = world.with_rng(CrtRand::new(12345));
+        let mut cache = ExpCurveBaseCache::default();
+
+        // Cold call: evaluates level 1 (1 RNG draw) + requested level 2 (1 RNG draw) = 2 draws.
+        assert_eq!(world.rng_draws(), 0);
+        {
+            let mut cx = EvalCx::new(&mut world);
+            let _ = experience_required_for_globals_cached(&sys, &mut cx, globals_a, None, ExpLevel::new(2), &mut cache)
+                .unwrap();
+        }
+        assert_eq!(world.rng_draws(), 2, "cold call evaluates level 1 + level 2");
+        let cached_first = cache.cached().unwrap();
+
+        // Warm call on same globals: reuses cached level-1 baseline -> ONLY 1 additional RNG draw (total 3).
+        {
+            let mut cx = EvalCx::new(&mut world);
+            let _ = experience_required_for_globals_cached(&sys, &mut cx, globals_a, None, ExpLevel::new(3), &mut cache)
+                .unwrap();
+        }
+        assert_eq!(world.rng_draws(), 3, "warm call must not re-evaluate level 1 or draw extra RNG");
+        assert_eq!(cache.cached(), Some(cached_first));
+
+        // Switching globals refreshes the cache (level 1 + level 3 = +2 draws -> total 5).
+        {
+            let mut cx = EvalCx::new(&mut world);
+            let _ = experience_required_for_globals_cached(&sys, &mut cx, globals_b, None, ExpLevel::new(3), &mut cache)
+                .unwrap();
+        }
+        assert_eq!(world.rng_draws(), 5, "switching globals must refresh level-1 baseline");
     }
 }

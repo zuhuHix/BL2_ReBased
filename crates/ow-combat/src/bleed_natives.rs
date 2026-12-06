@@ -691,51 +691,24 @@ fn set_collision(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     let me = this(c, WHAT)?;
     resident(c.vm, me)?;
     let (_, cur_col) = read_bool(c.vm, me, "bCollideActors", WHAT)?;
-    let (p_block, cur_block) = read_bool(c.vm, me, "bBlockActors", WHAT)?;
-    let (p_ignore, cur_ignore) = read_bool(c.vm, me, "bIgnoreEncroachers", WHAT)?;
-    let (p_dirty, _) = read_bool(c.vm, me, "bNetDirty", WHAT)?;
+    let (_, cur_block) = read_bool(c.vm, me, "bBlockActors", WHAT)?;
+    let (_, cur_ignore) = read_bool(c.vm, me, "bIgnoreEncroachers", WHAT)?;
 
     let new_col = opt_bool_arg(c, 0, cur_col, WHAT)?;
     let new_block = opt_bool_arg(c, 1, cur_block, WHAT)?;
     let new_ignore = opt_bool_arg(c, 2, cur_ignore, WHAT)?;
 
-    if new_col == cur_col && new_block == cur_block && new_ignore == cur_ignore {
+    let Some(plan) = crate::default_physics::plan_set_collision(c.vm, me, new_col, new_block, new_ignore)? else {
         return Ok(Value::None);
-    }
-    if new_col != cur_col {
-        return Err(NotYet::not_read(
-            "Actor.SetCollision: the collision hash and touch updates",
-            RECORD,
-        )
-        .into());
-    }
-    let event_fn = match ow_vm::states::find_loaded_event(c.vm, me, "CollisionChanged")? {
-        Some(f) => f,
-        None => {
-            return Err(NotYet::not_read(
-                "Actor.SetCollision: the code of CollisionChanged is not loaded",
-                RECORD,
-            )
-            .into());
-        }
     };
-    check_write(c.vm, me, p_block, &Value::Bool(new_block), WHAT)?;
-    check_write(c.vm, me, p_ignore, &Value::Bool(new_ignore), WHAT)?;
-    check_write(c.vm, me, p_dirty, &Value::Bool(true), WHAT)?;
 
     let entry = marks(c.vm);
-    let outcome = (|| -> Result<(), VmError> {
-        c.vm.space.write(me, PropAddr::scalar(p_block), Value::Bool(new_block))?;
-        c.vm.space.write(me, PropAddr::scalar(p_ignore), Value::Bool(new_ignore))?;
-        if let Some(f) = event_fn {
-            c.vm.call(f, Some(me), Vec::new())?;
-        }
-        c.vm.space.write(me, PropAddr::scalar(p_dirty), Value::Bool(true))?;
-        Ok(())
-    })();
-    match outcome {
+    let code_loads = c.vm.class_code_loads();
+    match crate::default_physics::commit_set_collision(c.vm, me, &plan) {
         Ok(()) => Ok(Value::None),
-        Err(e) if marks(c.vm) != entry => Err(ow_world::pools::after_partial_writes(e)),
+        Err(e) if marks(c.vm) != entry || c.vm.class_code_loads() != code_loads => {
+            Err(ow_world::pools::after_partial_writes(e))
+        }
         Err(e) => Err(e),
     }
 }

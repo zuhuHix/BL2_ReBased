@@ -191,7 +191,8 @@ pub(crate) fn c_strtod_for(parity: ParityMode, s: &str) -> Result<f64, VmError> 
 
 /// C `strtod(s, nullptr)` for decimal text, `inf`, `infinity` and `nan` (MSVC's UCRT rounds correctly, as Rust's
 /// parser does): the longest prefix that converts, 0 when none does. A hexadecimal float (`0x1.8p3`) is
-/// `NotYet { NotRead }`: no parser for it is written here.
+/// `NotYet { NotPorted }` (`NATIVE_GAMEPLAY_BALANCE_SKILLS_AND_VM_GAPS.md` §6.1: the native game rule is known, only
+/// UCRT-reference hex-float parsing remains unported).
 pub(crate) fn c_strtod(s: &str) -> Result<f64, VmError> {
     let Some(ow_core::num::StrtodPrefix {
         start,
@@ -203,9 +204,9 @@ pub(crate) fn c_strtod(s: &str) -> Result<f64, VmError> {
         return Ok(0.0);
     };
     if hexadecimal {
-        return Err(NotYet::not_read(
+        return Err(NotYet::not_ported(
             format!("string to float of the hexadecimal text {s:?}"),
-            "lane W3-INTERP (C strtod hexadecimal floats are not parsed)",
+            "docs/verification/NATIVE_GAMEPLAY_BALANCE_SKILLS_AND_VM_GAPS.md (section 6.1)",
         )
         .into());
     }

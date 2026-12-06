@@ -3,7 +3,8 @@
 AI-assisted (Antigravity). Lane `IMPL-GAMEPLAY-BALANCE-SKILLS-AND-VM-GAPS`, clean-room implementation from analyst
 spec `docs/verification/NATIVE_GAMEPLAY_BALANCE_SKILLS_AND_VM_GAPS.md` (PR `#991`, landed on `main` at `6b49451f6`). No
 executable or raw Ghidra output was read. No dependency and no bounds check changed. **`ParityMode::Reference` is
-unchanged.** All 13 rules remain **UNVERIFIED** in the running game until confirmed via `bl-sdk`.
+unchanged** (except reclassifying the Reference UCRT hex-float refusal from `NotRead` to `NotPorted` per `#991` §6.1).
+All 13 rules remain **UNVERIFIED** in the running game until confirmed via `bl-sdk`.
 
 - **Why:** Across six runtime crates (`ow-attr`, `ow-balance`, `ow-combat`, `ow-mission`, `ow-skills`, `ow-vm`), 13
   remaining `NotYet { Missing::NotRead }` boundaries had been documented by PR `#991`. Closing them in
@@ -23,10 +24,13 @@ unchanged.** All 13 rules remain **UNVERIFIED** in the running game until confir
   2. **`ow-balance` (`crates/ow-balance/src/cap.rs`, `curve.rs`, `stage.rs`):**
      - `item_stage_cap`: removes the partial-upgrade `NotRead`; computes `cap = max_exp_level(upgrades).get()` and adds
        `min(op, 10)` only when `cap == 80`, otherwise returns `GameStage(cap)` with zero OP bonus.
-     - `ExpPointsRequiredForLevel` (`curve.rs`): replaces the narrow shape gate with full `AttributeInitializationData`
-       evaluation via `AttributeSystem::evaluate_init(..., world_info, None, cx)`, subtracting and clamping at `0` only
-       when the level-1 baseline evaluates above `0` (cold `level == 1` reuse, `level <= 0` handling, and cache-dirty
-       triggers remain open / `UNVERIFIED` per `#991` §2.2).
+     - `ExpPointsRequiredForLevel` (`curve.rs`, wired into `ow-mission` `bridge.rs::required` /
+       `WillowPlayerController.GetExpPointsRequiredForLevel`): replaces the narrow shape gate with full
+       `AttributeInitializationData` evaluation via `AttributeSystem::evaluate_init(..., world_info, None, cx)`, adds a
+       warm `ExpCurveBaseCache` keyed by `(globals_definition, world_info, init_data)` so warm calls reuse the level-1
+       baseline without extra RNG draws, and subtracts/clamps at `0` only when the level-1 baseline evaluates above `0`
+       (cold `level == 1` reuse, `level <= 0` handling, and cache-dirty triggers remain open / `UNVERIFIED` per `#991`
+       §2.2).
      - `region_game_stage` (`stage.rs`): in `ParityMode::Off`, clamps the playthrough index against
        `GlobalsDefinition.RegionBalanceData.len() - 1`, reads `DownloadableExpansionDefinition.RegionBalanceData` when
        `DlcExpansion` is set, bounds-checks `idx < dlc_rows.len()` (else `RegionStage::DEFAULT`), and runs the shared
@@ -37,13 +41,16 @@ unchanged.** All 13 rules remain **UNVERIFIED** in the running game until confir
      - `default_physics::default_physics`: non-`WillowAIPawn` pawns (`WillowPawn`, `WillowPlayerPawn`) use
        `archetype.Physics` when `!= PHYS_None`, else `PHYS_Falling`.
      - `default_physics::plan`: missing or non-`Engine.Pawn` `ObjectArchetype` returns an exact no-op (`Ok(None)`).
-     - `default_physics::plan` / `past_the_gates`: implements `Actor.SetCollision` for flag-only updates (`bBlockActors`,
-       `bIgnoreEncroachers`) and `bCollideActors` `true -> false` when no attached components (`CollisionComponent`,
-       `Components`, `AllComponents`) require component collision-state teardown / live attached-component refresh
-       (refusing write-free with `Missing::NotPorted` when attached components are present, otherwise draining `Touching`
-       reciprocally + `UnTouch`, writing flags, calling `CollisionChanged()` if declared, and setting `bNetDirty = true`
-       if declared), while `bCollideActors` `false -> true` refuses write-free as `Missing::LayerAbsent("spatial
-       collision")`. Post-write/code-load errors carry `after_partial_writes`.
+     - `default_physics::plan_set_collision` / `commit_set_collision` (shared by both `SetDefaultPhysics` and the bound
+       `Engine.Actor.SetCollision` native in `bleed_natives.rs`): implements `Actor.SetCollision` for flag-only updates
+       (`bBlockActors`, `bIgnoreEncroachers`) and `bCollideActors` `true -> false` when no attached components
+       (`CollisionComponent`, `Components`, `AllComponents`) require component collision-state teardown / live
+       attached-component refresh (refusing write-free with `Missing::NotPorted` when attached components are present,
+       otherwise draining `Touching` reciprocally + `UnTouch` with a typed `TOUCH_DRAIN_LIMIT` refusal if contacts
+       remain after 1,024 iterations, re-checking live attached-component state across `SetPhysics`/`UnTouch` callbacks,
+       writing flags, resolving and calling `CollisionChanged()` live, and setting `bNetDirty = true` if declared),
+       while `bCollideActors` `false -> true` refuses write-free as `Missing::LayerAbsent("spatial collision")`.
+       Post-write/code-load errors carry `after_partial_writes`.
      - `starting_values`: validates and walks `WillowCharacterClassDefinition.AttributeStartingValuesNew`
        (`array<AttributeCategory { Category: string, Attributes: array<AttributeBaseValueData> }>`) right after
        `AttributeStartingValues` per class in parent-first order.
@@ -57,13 +64,16 @@ unchanged.** All 13 rules remain **UNVERIFIED** in the running game until confir
        refusals with `after_partial_writes`.
   6. **`ow-vm` (`crates/ow-vm/src/interp/convert.rs`, `delegate.rs`):**
      - `CST_StringToFloat` (`convert.rs`): in `ParityMode::Off`, `c_strtod_for` matches `MSVCR100.DLL::_wtof` (hex-float
-       prefixes, `inf`/`infinity`, and `nan` parse to `0.0`); `ParityMode::Reference` keeps `c_strtod` unchanged.
+       prefixes, `inf`/`infinity`, and `nan` parse to `0.0`); `ParityMode::Reference` keeps `c_strtod` behavior with the
+       UCRT hex-float refusal reclassified from `NotRead` to `NotPorted` per `#991` §6.1.
      - `DelegateFunction` opcode 42 (`delegate.rs`): in `ParityMode::Off`, removes the `NotRead` guard on bound local
        delegates so local and instance delegates share one unified dispatch path (live bound objects dispatch on the
-       bound object; `Object == None` with non-empty `FunctionName` dispatches on `ctx`); unbound (`FunctionName == ""`)
-       calls — including bound pending-kill objects whose slot clear would fall through to `FunctionName == ""` — refuse
-       write-free, load-free, and before evaluating arguments with `NotYet::not_ported` until `ow-object`/`ow-vm` carry
-       `DelegateProperty` source-delegate linkage metadata; `ParityMode::Reference` is unchanged.
+       bound object; `Object == None` with non-empty `FunctionName` dispatches on `ctx`), uses resident-only receiver
+       reads (`LayerAbsent("ow-defs")` with zero loads on unloaded receivers), treats `Heap::destroy` (`entry.destroyed`)
+       as pending-kill alongside `bPendingDelete`/`bDeleteMe`, and refuses unbound (`FunctionName == ""`) or
+       pending-kill/destroyed calls write-free, load-free, and before evaluating arguments with `NotYet::not_ported`
+       until `ow-object`/`ow-vm` carry `DelegateProperty` source-delegate linkage metadata; `ParityMode::Reference` is
+       unchanged.
   7. **Pre-Sol hardening (`ParityMode::Off` only; `ParityMode::Reference` unchanged):**
      - Wired `DefStore::is_skipped_or_inherited` -> write-free `NotYet { NotRead }` across Off semantic property reads
        in `manufacturer.rs`, `weapon_type.rs`, `player_skill.rs`, `curve.rs`, `stage.rs`, `default_physics.rs`,

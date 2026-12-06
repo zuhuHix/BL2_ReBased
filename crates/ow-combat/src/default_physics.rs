@@ -60,6 +60,9 @@ pub const SET_COLLISION: &str = "SetDefaultPhysics: the collision copy (Actor.Se
 pub const SPATIAL_COLLISION_ENABLE: &str = "Actor.SetCollision: FindTouchingActors spatial overlap query";
 pub const COLLISION_COMPONENT_REFRESH: &str =
     "Actor.SetCollision: component collision-state teardown and live attached-component refresh";
+pub const TOUCH_DRAIN_LIMIT: &str =
+    "Actor.SetCollision: Touching drain exceeded 1024 iterations with contacts remaining";
+const MAX_TOUCH_DRAIN_STEPS: usize = 1024;
 pub const CAN_CLOAK: &str = "WillowGame.WillowPawn.StaticCanCloak";
 pub const SET_CAN_CLOAK: &str = "WillowGame.WillowPawn.StaticSetCanCloak";
 const WHAT: &str = "WillowPawn.SetDefaultPhysics";
@@ -243,7 +246,8 @@ fn cloak_allowed(vm: &Vm, pawn: ObjRef) -> Result<bool, VmError> {
 }
 
 /// Collision copy plan when `Actor.SetCollision` runs (`NATIVE_GAMEPLAY_BALANCE_SKILLS_AND_VM_GAPS.md` §3.1).
-struct CollisionPlan {
+/// Shared between `WillowPawn.SetDefaultPhysics` and the bound `Engine.Actor.SetCollision` native.
+pub(crate) struct CollisionPlan {
     collide_actors: bool,
     block_actors: bool,
     ignore_encroachers: bool,
@@ -252,7 +256,6 @@ struct CollisionPlan {
     p_ignore: PropId,
     p_dirty: Option<PropId>,
     drain_touching: bool,
-    collision_changed: Option<FuncId>,
 }
 
 /// What the commit does.
@@ -435,6 +438,163 @@ fn preflight_no_attached_components(vm: &Vm, pawn: ObjRef) -> Result<(), VmError
     Ok(())
 }
 
+/// Write-free preflight for `Actor.SetCollision(new_col, new_block, new_ignore)` on `actor`
+/// (`NATIVE_GAMEPLAY_BALANCE_SKILLS_AND_VM_GAPS.md` §3.1, UNVERIFIED in game). Returns `Ok(None)` when all three
+/// flags already equal the actor's current values (exact no-op).
+pub(crate) fn plan_set_collision(
+    vm: &Vm,
+    actor: ObjRef,
+    new_col: bool,
+    new_block: bool,
+    new_ignore: bool,
+) -> Result<Option<CollisionPlan>, VmError> {
+    resident(vm, actor)?;
+    let (p_col, cur_col) = scalar_bool_prop(vm, actor, "bCollideActors")?;
+    let (p_block, cur_block) = scalar_bool_prop(vm, actor, "bBlockActors")?;
+    let (p_ignore, cur_ignore) = scalar_bool_prop(vm, actor, "bIgnoreEncroachers")?;
+    if (new_col, new_block, new_ignore) == (cur_col, cur_block, cur_ignore) {
+        return Ok(None);
+    }
+    if !cur_col && new_col {
+        return Err(NotYet::layer_absent(SPATIAL_COLLISION_ENABLE, "spatial collision", GAPS_RECORD).into());
+    }
+    let drain_touching = cur_col && !new_col;
+    if drain_touching {
+        preflight_no_attached_components(vm, actor)?;
+        let class = vm.space.heap.get(actor)?.class;
+        if let Some(p_touch) = vm.space.prop(class, "Touching") {
+            if vm.defs.is_skipped_or_inherited(&vm.space, actor, p_touch) {
+                return Err(NotYet::not_read(
+                    format!("{WHAT}: skipped property Touching on {}", path(vm, actor)),
+                    GAPS_RECORD,
+                )
+                .into());
+            }
+            let decl = vm.space.classes.decl(p_touch).ok_or_else(|| bad("Touching undeclared"))?;
+            if decl.array_dim != 1
+                || !matches!(&decl.kind, PropKind::Array(inner) if matches!(**inner, PropKind::Object { .. }))
+            {
+                return Err(bad("Touching is not declared as an object array"));
+            }
+            let Value::Array(items) = vm.space.read(actor, PropAddr::scalar(p_touch))? else {
+                return Err(bad("Touching does not hold an array"));
+            };
+            if !items.is_empty() {
+                vm.space.heap.check_write_in(
+                    &vm.space.classes,
+                    actor,
+                    PropAddr::scalar(p_touch),
+                    &[],
+                    &Value::array(Vec::new()),
+                )?;
+            }
+            let mut checked_me_untouch = false;
+            let mut me_untouch: Option<FuncId> = None;
+            for item in items.iter() {
+                match item {
+                    Value::Object(None) => {}
+                    Value::Object(Some(other)) => {
+                        resident(vm, *other)?;
+                        let o_cls = vm.space.heap.get(*other)?.class;
+                        if let Some(op_touch) = vm.space.prop(o_cls, "Touching") {
+                            if vm.defs.is_skipped_or_inherited(&vm.space, *other, op_touch) {
+                                return Err(NotYet::not_read(
+                                    format!("{WHAT}: skipped property Touching on {}", path(vm, *other)),
+                                    GAPS_RECORD,
+                                )
+                                .into());
+                            }
+                            let o_decl = vm.space.classes.decl(op_touch).ok_or_else(|| bad("Touching undeclared"))?;
+                            if o_decl.array_dim != 1
+                                || !matches!(&o_decl.kind, PropKind::Array(inner) if matches!(**inner, PropKind::Object { .. }))
+                            {
+                                return Err(bad("Touching is not declared as an object array"));
+                            }
+                            let Value::Array(o_items) = vm.space.read(*other, PropAddr::scalar(op_touch))? else {
+                                return Err(bad("Touching does not hold an array"));
+                            };
+                            if o_items.iter().any(|v| matches!(v, Value::Object(Some(x)) if *x == actor)) {
+                                vm.space.heap.check_write_in(
+                                    &vm.space.classes,
+                                    *other,
+                                    PropAddr::scalar(op_touch),
+                                    &[],
+                                    &Value::array(Vec::new()),
+                                )?;
+                            }
+                        }
+                        if !checked_me_untouch {
+                            me_untouch = preflight_event(vm, actor, "UnTouch", vec![Value::Object(Some(*other))])?;
+                            checked_me_untouch = true;
+                        } else if let Some(f) = me_untouch {
+                            vm.check_call(f, vec![Value::Object(Some(*other))])?;
+                        }
+                        let _ = preflight_event(vm, *other, "UnTouch", vec![Value::Object(Some(actor))])?;
+                    }
+                    other => return Err(bad(format!("Touching holds {}, not an object", other.kind_name()))),
+                }
+            }
+        }
+    }
+    let _ = preflight_event(vm, actor, "CollisionChanged", Vec::new())?;
+    let class = vm.space.heap.get(actor)?.class;
+    let p_dirty = if vm.space.prop(class, "bNetDirty").is_some() {
+        let (p, _) = scalar_bool_prop(vm, actor, "bNetDirty")?;
+        vm.space
+            .heap
+            .check_write_in(&vm.space.classes, actor, PropAddr::scalar(p), &[], &Value::Bool(true))?;
+        Some(p)
+    } else {
+        None
+    };
+    vm.space
+        .heap
+        .check_write_in(&vm.space.classes, actor, PropAddr::scalar(p_col), &[], &Value::Bool(new_col))?;
+    vm.space
+        .heap
+        .check_write_in(&vm.space.classes, actor, PropAddr::scalar(p_block), &[], &Value::Bool(new_block))?;
+    vm.space
+        .heap
+        .check_write_in(&vm.space.classes, actor, PropAddr::scalar(p_ignore), &[], &Value::Bool(new_ignore))?;
+    Ok(Some(CollisionPlan {
+        collide_actors: new_col,
+        block_actors: new_block,
+        ignore_encroachers: new_ignore,
+        p_col,
+        p_block,
+        p_ignore,
+        p_dirty,
+        drain_touching,
+    }))
+}
+
+/// Commits a preflighted [`CollisionPlan`], re-checking live attached-component state across callbacks (`SetPhysics`
+/// and `UnTouch`) and resolving `CollisionChanged` live at dispatch time. Callers wrap post-write errors with
+/// `after_partial_writes`.
+pub(crate) fn commit_set_collision(vm: &mut Vm, actor: ObjRef, col: &CollisionPlan) -> Result<(), VmError> {
+    let (_, live_col) = scalar_bool_prop(vm, actor, "bCollideActors")?;
+    if !live_col && col.collide_actors {
+        return Err(NotYet::layer_absent(SPATIAL_COLLISION_ENABLE, "spatial collision", GAPS_RECORD).into());
+    }
+    let need_drain = col.drain_touching || (live_col && !col.collide_actors);
+    if need_drain {
+        preflight_no_attached_components(vm, actor)?;
+        drain_touching_pairs(vm, actor)?;
+        preflight_no_attached_components(vm, actor)?;
+    }
+    vm.space.write(actor, PropAddr::scalar(col.p_col), Value::Bool(col.collide_actors))?;
+    vm.space.write(actor, PropAddr::scalar(col.p_block), Value::Bool(col.block_actors))?;
+    vm.space.write(actor, PropAddr::scalar(col.p_ignore), Value::Bool(col.ignore_encroachers))?;
+    if let Some(f) = ow_vm::states::find_event(vm, actor, "CollisionChanged")? {
+        vm.check_call(f, Vec::new())?;
+        vm.call(f, Some(actor), Vec::new())?;
+    }
+    if let Some(p_dirty) = col.p_dirty {
+        vm.space.write(actor, PropAddr::scalar(p_dirty), Value::Bool(true))?;
+    }
+    Ok(())
+}
+
 /// The preflight past the gates (`NATIVE_GAMEPLAY_BALANCE_SKILLS_AND_VM_GAPS.md` §3.1). Reads only.
 /// Returns `Ok(None)` when `ObjectArchetype` is missing or not an `Engine.Pawn` (exact native no-op).
 fn plan(vm: &Vm, pawn: ObjRef) -> Result<Option<Plan>, VmError> {
@@ -457,124 +617,10 @@ fn plan(vm: &Vm, pawn: ObjRef) -> Result<Option<Plan>, VmError> {
     let collision = if skip {
         None
     } else {
-        let (p_col, cur_col) = scalar_bool_prop(vm, pawn, "bCollideActors")?;
-        let (p_block, cur_block) = scalar_bool_prop(vm, pawn, "bBlockActors")?;
-        let (p_ignore, cur_ignore) = scalar_bool_prop(vm, pawn, "bIgnoreEncroachers")?;
         let (_, new_col) = scalar_bool_prop(vm, archetype, "bCollideActors")?;
         let (_, new_block) = scalar_bool_prop(vm, archetype, "bBlockActors")?;
         let (_, new_ignore) = scalar_bool_prop(vm, archetype, "bIgnoreEncroachers")?;
-        if (new_col, new_block, new_ignore) == (cur_col, cur_block, cur_ignore) {
-            None
-        } else {
-            if !cur_col && new_col {
-                return Err(NotYet::layer_absent(SPATIAL_COLLISION_ENABLE, "spatial collision", GAPS_RECORD).into());
-            }
-            let drain_touching = cur_col && !new_col;
-            if drain_touching {
-                preflight_no_attached_components(vm, pawn)?;
-                let class = vm.space.heap.get(pawn)?.class;
-                if let Some(p_touch) = vm.space.prop(class, "Touching") {
-                    if vm.defs.is_skipped_or_inherited(&vm.space, pawn, p_touch) {
-                        return Err(NotYet::not_read(
-                            format!("{WHAT}: skipped property Touching on {}", path(vm, pawn)),
-                            GAPS_RECORD,
-                        )
-                        .into());
-                    }
-                    let decl = vm.space.classes.decl(p_touch).ok_or_else(|| bad("Touching undeclared"))?;
-                    if decl.array_dim != 1 || !matches!(&decl.kind, PropKind::Array(inner) if matches!(**inner, PropKind::Object { .. })) {
-                        return Err(bad("Touching is not declared as an object array"));
-                    }
-                    let Value::Array(items) = vm.space.read(pawn, PropAddr::scalar(p_touch))? else {
-                        return Err(bad("Touching does not hold an array"));
-                    };
-                    if !items.is_empty() {
-                        vm.space.heap.check_write_in(
-                            &vm.space.classes,
-                            pawn,
-                            PropAddr::scalar(p_touch),
-                            &[],
-                            &Value::array(Vec::new()),
-                        )?;
-                    }
-                    let mut checked_me_untouch = false;
-                    let mut me_untouch: Option<FuncId> = None;
-                    for item in items.iter() {
-                        match item {
-                            Value::Object(None) => {}
-                            Value::Object(Some(other)) => {
-                                resident(vm, *other)?;
-                                let o_cls = vm.space.heap.get(*other)?.class;
-                                if let Some(op_touch) = vm.space.prop(o_cls, "Touching") {
-                                    if vm.defs.is_skipped_or_inherited(&vm.space, *other, op_touch) {
-                                        return Err(NotYet::not_read(
-                                            format!("{WHAT}: skipped property Touching on {}", path(vm, *other)),
-                                            GAPS_RECORD,
-                                        )
-                                        .into());
-                                    }
-                                    let o_decl = vm.space.classes.decl(op_touch).ok_or_else(|| bad("Touching undeclared"))?;
-                                    if o_decl.array_dim != 1 || !matches!(&o_decl.kind, PropKind::Array(inner) if matches!(**inner, PropKind::Object { .. })) {
-                                        return Err(bad("Touching is not declared as an object array"));
-                                    }
-                                    let Value::Array(o_items) = vm.space.read(*other, PropAddr::scalar(op_touch))? else {
-                                        return Err(bad("Touching does not hold an array"));
-                                    };
-                                    if o_items.iter().any(|v| matches!(v, Value::Object(Some(x)) if *x == pawn)) {
-                                        vm.space.heap.check_write_in(
-                                            &vm.space.classes,
-                                            *other,
-                                            PropAddr::scalar(op_touch),
-                                            &[],
-                                            &Value::array(Vec::new()),
-                                        )?;
-                                    }
-                                }
-                                if !checked_me_untouch {
-                                    me_untouch = preflight_event(vm, pawn, "UnTouch", vec![Value::Object(Some(*other))])?;
-                                    checked_me_untouch = true;
-                                } else if let Some(f) = me_untouch {
-                                    vm.check_call(f, vec![Value::Object(Some(*other))])?;
-                                }
-                                let _ = preflight_event(vm, *other, "UnTouch", vec![Value::Object(Some(pawn))])?;
-                            }
-                            other => return Err(bad(format!("Touching holds {}, not an object", other.kind_name()))),
-                        }
-                    }
-                }
-            }
-            let collision_changed = preflight_event(vm, pawn, "CollisionChanged", Vec::new())?;
-            let class = vm.space.heap.get(pawn)?.class;
-            let p_dirty = if vm.space.prop(class, "bNetDirty").is_some() {
-                let (p, _) = scalar_bool_prop(vm, pawn, "bNetDirty")?;
-                vm.space
-                    .heap
-                    .check_write_in(&vm.space.classes, pawn, PropAddr::scalar(p), &[], &Value::Bool(true))?;
-                Some(p)
-            } else {
-                None
-            };
-            vm.space
-                .heap
-                .check_write_in(&vm.space.classes, pawn, PropAddr::scalar(p_col), &[], &Value::Bool(new_col))?;
-            vm.space
-                .heap
-                .check_write_in(&vm.space.classes, pawn, PropAddr::scalar(p_block), &[], &Value::Bool(new_block))?;
-            vm.space
-                .heap
-                .check_write_in(&vm.space.classes, pawn, PropAddr::scalar(p_ignore), &[], &Value::Bool(new_ignore))?;
-            Some(CollisionPlan {
-                collide_actors: new_col,
-                block_actors: new_block,
-                ignore_encroachers: new_ignore,
-                p_col,
-                p_block,
-                p_ignore,
-                p_dirty,
-                drain_touching,
-                collision_changed,
-            })
-        }
+        plan_set_collision(vm, pawn, new_col, new_block, new_ignore)?
     };
     Ok(Some(Plan {
         mode,
@@ -597,7 +643,7 @@ fn drain_touching_pairs(vm: &mut Vm, me: ObjRef) -> Result<(), VmError> {
         .into());
     }
     let mut guard = 0usize;
-    while guard < 1024 {
+    while guard < MAX_TOUCH_DRAIN_STEPS {
         guard += 1;
         let next = {
             let Value::Array(items) = vm.space.read(me, PropAddr::scalar(p_touch))? else {
@@ -657,6 +703,22 @@ fn drain_touching_pairs(vm: &mut Vm, me: ObjRef) -> Result<(), VmError> {
             }
         }
     }
+    let has_remaining = match vm.space.read(me, PropAddr::scalar(p_touch))? {
+        Value::Array(items) => {
+            if items.iter().any(|v| matches!(v, Value::Object(Some(_)))) {
+                true
+            } else {
+                if !items.is_empty() {
+                    vm.space.write(me, PropAddr::scalar(p_touch), Value::array(Vec::new()))?;
+                }
+                false
+            }
+        }
+        _ => false,
+    };
+    if has_remaining {
+        return Err(NotYet::not_ported(TOUCH_DRAIN_LIMIT, GAPS_RECORD).into());
+    }
     Ok(())
 }
 
@@ -680,26 +742,7 @@ pub fn past_the_gates(vm: &mut Vm, pawn: ObjRef) -> Result<(), VmError> {
         .write(pawn, PropAddr::scalar(plan.p_collide_world), Value::Bool(plan.collide_world))
         .map_err(|e| mark(vm, e.into()))?;
     if let Some(col) = plan.collision {
-        if col.drain_touching {
-            drain_touching_pairs(vm, pawn).map_err(|e| mark(vm, e))?;
-        }
-        vm.space
-            .write(pawn, PropAddr::scalar(col.p_col), Value::Bool(col.collide_actors))
-            .map_err(|e| mark(vm, e.into()))?;
-        vm.space
-            .write(pawn, PropAddr::scalar(col.p_block), Value::Bool(col.block_actors))
-            .map_err(|e| mark(vm, e.into()))?;
-        vm.space
-            .write(pawn, PropAddr::scalar(col.p_ignore), Value::Bool(col.ignore_encroachers))
-            .map_err(|e| mark(vm, e.into()))?;
-        if let Some(f) = col.collision_changed {
-            vm.call(f, Some(pawn), Vec::new()).map_err(|e| mark(vm, e))?;
-        }
-        if let Some(p_dirty) = col.p_dirty {
-            vm.space
-                .write(pawn, PropAddr::scalar(p_dirty), Value::Bool(true))
-                .map_err(|e| mark(vm, e.into()))?;
-        }
+        commit_set_collision(vm, pawn, &col).map_err(|e| mark(vm, e))?;
     }
     Ok(())
 }
