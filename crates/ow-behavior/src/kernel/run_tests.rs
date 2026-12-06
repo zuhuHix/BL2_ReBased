@@ -1247,7 +1247,7 @@ fn instance_data_extraction_semantics_across_all_three_callers() {
     assert_eq!(t.instance_reply.borrow().calls, 0, "GetInstanceData must not run on non-out parameter");
 }
 
-/// `Engine.InstanceDataHelper.GetInstanceDataState` appends exact `FName` matches in index order without clearing.
+/// `Engine.InstanceDataHelper.GetInstanceDataState` appends exact `NameId` matches in index order without clearing.
 #[test]
 fn instance_data_state_appends_exact_name_matches_without_clearing() {
     let mut t = toy(ParityMode::Off);
@@ -1262,7 +1262,7 @@ fn instance_data_state_appends_exact_name_matches_without_clearing() {
     let zero_set = t.vm.space.classes.zero_value(&PropKind::Struct(t.inst_set));
     let state = with(&t.vm, &zero_set, "Data", Value::Array(Rc::new(vec![e1.clone(), e2.clone(), e3.clone()])));
 
-    // Exact case-insensitive FName match (e1 and e3 match "BodyMesh"; e2 "BodyMesh_1" has a distinct FName number).
+    // Exact case-insensitive NameId match (e1 and e3 match "BodyMesh"; e2 "BodyMesh_1" has a distinct numbered name).
     let wanted = t.vm.space.names.intern("BodyMesh");
     let r = t
         .call(
@@ -1274,7 +1274,7 @@ fn instance_data_state_appends_exact_name_matches_without_clearing() {
     assert_eq!(r.ret, Value::Bool(true));
     assert_eq!(r.outs[2], Value::Array(Rc::new(vec![e_pre.clone(), e1, e3])));
 
-    // Distinct numbered FName matches only BodyMesh_1.
+    // Distinct numbered NameId matches only BodyMesh_1.
     let numbered = t.vm.space.names.intern("BodyMesh_1");
     let r_num = t
         .call(
@@ -2336,4 +2336,120 @@ fn register_get_behavior_context_is_idempotent_and_returns_none_without_instance
         matches!(err, VmError::Registration { .. }),
         "require_get_behavior_context must reject foreign prebinding, got {err:?}"
     );
+}
+
+#[test]
+fn off_skipped_properties_refuse_write_free_with_not_read() {
+    use ow_package::testkit::Export;
+    use ow_package::testkit::reflect::Declarations;
+
+    let dir = std::env::temp_dir().join(format!(
+        "ow-behavior-run-skipped-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let pkg = {
+        let mut d = Declarations::new(&["Object", "Byte", "Int", "Array", "Name"]);
+        let object = d.cls("Object", 0);
+        let actor = d.cls("Actor", object);
+        d.array_of(actor, "GeneratedEvents", "Object", object);
+        let net_enum = d.enum_(actor, "ENetMode", &["NM_Standalone", "NM_Client"]);
+        let world_info = d.cls("WorldInfo", actor);
+        d.prop("Byte", world_info, "NetMode", net_enum);
+        let sm_comp = d.cls("SpecialMoveComponent", object);
+        d.prop("Object", sm_comp, "SMI", object);
+
+        // CDO with skipped-decode NetMode (IntProperty vs ByteProperty) and child inheriting vs overriding cleanly.
+        let mut bad_wi = 0i32.to_le_bytes().to_vec();
+        bad_wi.extend_from_slice(&d.p.tag("NetMode", "IntProperty", &1i32.to_le_bytes()));
+        bad_wi.extend_from_slice(&d.none);
+        let bad_wi_id = d.p.add_export(world_info, "Default__WorldInfo", bad_wi);
+
+        let mut inh_wi = 0i32.to_le_bytes().to_vec();
+        inh_wi.extend_from_slice(&d.none);
+        let mut inh_wi_exp = Export::new(world_info, "WorldInfo_Inherited", inh_wi);
+        inh_wi_exp.archetype = bad_wi_id;
+        d.p.add_export_with(inh_wi_exp);
+
+        let mut clean_wi = 0i32.to_le_bytes().to_vec();
+        clean_wi.extend_from_slice(&d.p.byte_tag("NetMode", 1));
+        clean_wi.extend_from_slice(&d.none);
+        let mut clean_wi_exp = Export::new(world_info, "WorldInfo_Clean", clean_wi);
+        clean_wi_exp.archetype = bad_wi_id;
+        d.p.add_export_with(clean_wi_exp);
+
+        // CDO with skipped-decode Actor.GeneratedEvents (IntProperty vs ArrayProperty) and inherited child.
+        let mut bad_actor = 0i32.to_le_bytes().to_vec();
+        bad_actor.extend_from_slice(&d.p.tag("GeneratedEvents", "IntProperty", &1i32.to_le_bytes()));
+        bad_actor.extend_from_slice(&d.none);
+        let bad_actor_id = d.p.add_export(actor, "Default__Actor", bad_actor);
+
+        let mut inh_actor = 0i32.to_le_bytes().to_vec();
+        inh_actor.extend_from_slice(&d.none);
+        let mut inh_actor_exp = Export::new(actor, "Actor_Inherited", inh_actor);
+        inh_actor_exp.archetype = bad_actor_id;
+        d.p.add_export_with(inh_actor_exp);
+
+        // SpecialMoveComponent with skipped-decode SMI.
+        let mut bad_sm = 0i32.to_le_bytes().to_vec();
+        bad_sm.extend_from_slice(&d.p.tag("SMI", "IntProperty", &1i32.to_le_bytes()));
+        bad_sm.extend_from_slice(&d.none);
+        d.p.add_export(sm_comp, "SM_Skipped", bad_sm);
+
+        d.p.build()
+    };
+    let defs = DefStore::from_synthetic(
+        &dir,
+        &[("Engine.upk", pkg.as_slice())],
+        IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+    )
+    .unwrap();
+    let mut vm = Vm::new(
+        ObjectSpace::new(),
+        defs,
+        Rc::new(AttributeSystem::new_empty()),
+        ParityMode::Off,
+    );
+    let wi_cdo = vm
+        .defs
+        .find(&mut vm.space, &ObjectPath::parse("Engine.Default__WorldInfo").unwrap())
+        .unwrap()
+        .unwrap();
+    let wi_inh = vm
+        .defs
+        .find(&mut vm.space, &ObjectPath::parse("Engine.WorldInfo_Inherited").unwrap())
+        .unwrap()
+        .unwrap();
+    let wi_clean = vm
+        .defs
+        .find(&mut vm.space, &ObjectPath::parse("Engine.WorldInfo_Clean").unwrap())
+        .unwrap()
+        .unwrap();
+    let actor_inh = vm
+        .defs
+        .find(&mut vm.space, &ObjectPath::parse("Engine.Actor_Inherited").unwrap())
+        .unwrap()
+        .unwrap();
+    let sm_bad = vm
+        .defs
+        .find(&mut vm.space, &ObjectPath::parse("Engine.SM_Skipped").unwrap())
+        .unwrap()
+        .unwrap();
+
+    let err_wi_cdo = is_client(&vm, wi_cdo, SM_CAN_PLAY).unwrap_err();
+    assert!(matches!(&err_wi_cdo, VmError::NotYet(n) if n.missing == Missing::NotRead), "{err_wi_cdo:?}");
+    let err_wi_inh = is_client(&vm, wi_inh, SM_CAN_PLAY).unwrap_err();
+    assert!(matches!(&err_wi_inh, VmError::NotYet(n) if n.missing == Missing::NotRead), "{err_wi_inh:?}");
+    assert!(is_client(&vm, wi_clean, SM_CAN_PLAY).unwrap());
+
+    let err_ge = preflight_generated_events(&vm, actor_inh, "OnStart", ANIM_EVENTS[0]).unwrap_err();
+    assert!(matches!(&err_ge, VmError::NotYet(n) if n.missing == Missing::NotRead), "{err_ge:?}");
+
+    let err_smi = sm_owner(&vm, sm_bad, SM_CAN_PLAY).unwrap_err();
+    assert!(matches!(&err_smi, VmError::NotYet(n) if n.missing == Missing::NotRead), "{err_smi:?}");
+
+    drop(vm);
+    let _ = std::fs::remove_dir_all(&dir);
 }

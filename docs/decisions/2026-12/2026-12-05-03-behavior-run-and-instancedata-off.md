@@ -61,6 +61,15 @@ in the running game. Off only; `ParityMode::Reference` is completely unchanged.
        `Engine.LocalPlayer` subclass returns `true`, else `false`.
      - Retained `pub const READ_ONLY_QUERIES` for downstream `ow-combat` tests while removing all `vm.call` use from
        `CanPlayBehaviorData`.
+  6. **Skipped-decode, undefined-stub, and method-lookup hardening (Off only):**
+     - Guarded semantic property reads (`BehaviorProviderDefinition`, `SMI`, `WorldInfo`, `Controller`, `Player`,
+       `Actor.GeneratedEvents`, `WillowSeqEvent_CustomEvent.EventName`, `WorldInfo.NetMode`) with
+       `DefStore::is_skipped_or_inherited` -> write-free typed `NotYet::NotRead`.
+     - Strengthened `is_resident` and `is_a_path_checked` to refuse unloaded or undefined class stubs with typed
+       `NotYet::NotRead` instead of silently returning `false`.
+     - Used `Vm::find_loaded_method` fast path before `Vm::find_method` in `prepare` and `query_instance_data`, and
+       tracked `counters(vm)` (including `vm.class_code_loads()`) across `implements_instance_data` +
+       `query_instance_data` so any post-load failure carries `PARTIAL_WRITES`.
 - **Files touched:**
   - `crates/ow-behavior/src/kernel/run.rs`
   - `crates/ow-behavior/src/kernel/run_tests.rs`
@@ -68,7 +77,7 @@ in the running game. Off only; `ParityMode::Reference` is completely unchanged.
 - **Tests (`crates/ow-behavior/src/kernel/run_tests.rs`):**
   - Updated and expanded synthetic tests covering `NextExecutionDelayTime` propagation/discard, `StaticGetAllBehaviorContexts`
     append semantics and out-param preflight, `EInstanceDataType` reordered-enum extraction across all three callers plus
-    `GetInstanceDataState` exact `FName` append, out-of-range enum byte handling, post-write `PARTIAL_WRITES` marking,
+    `GetInstanceDataState` exact `NameId` append, out-of-range enum byte handling, post-write `PARTIAL_WRITES` marking,
     load-free residency refusals on cold store objects, `CanPlayBehaviorData` `PlayLocal` across pawns/vehicles/non-pawns/
     AI controllers/player controllers/local players without calling `IsLocalController`, `GearboxAnimDefinition.OnStart` /
     `OnServerStart` single-provider firing and `Actor.GeneratedEvents` preflight (`LayerAbsent`, `NotRead`, no-ops,

@@ -203,10 +203,15 @@ fn struct_field<'v>(vm: &'v Vm, v: &'v Value, name: &str) -> Option<&'v Value> {
     struct_field_with_decl(vm, v, name).map(|(value, _)| value)
 }
 
-/// Whether `o` is resident (not an unloaded or failed store handle, and its slots are built). Load-free.
+/// Whether `o` is resident (not an unloaded or failed store handle, defined class layout, and its slots are built).
+/// Load-free.
 fn is_resident(vm: &Vm, o: ObjRef) -> Result<bool, VmError> {
     let x = vm.space.heap.get(o)?;
-    let short = vm.space.classes.get_layout(x.class).is_some_and(|l| x.slots.len() < l.slot_count() as usize);
+    let short = vm
+        .space
+        .classes
+        .get_layout(x.class)
+        .is_none_or(|l| !l.is_defined() || x.slots.len() < l.slot_count() as usize);
     Ok(!(vm.defs.is_unloaded(&vm.space, o) || vm.defs.is_failed(&vm.space, o) || short))
 }
 
@@ -222,21 +227,49 @@ fn require_resident(vm: &Vm, o: ObjRef, function: &str, what: &str) -> Result<()
     Ok(())
 }
 
-/// Whether `class` is `target_path` or a subclass, by the paths of its own layout chain (load-free).
-fn is_a_path(vm: &Vm, class: ClassId, target_path: &str) -> bool {
+/// In `ParityMode::Off`, refuses write-free with typed `NotYet::NotRead` when property `p` on `o` (or inherited from
+/// its CDO/archetype chain) was skipped during decode.
+fn check_not_skipped(vm: &Vm, o: ObjRef, p: PropId, field: &str, function: &str) -> Result<(), VmError> {
+    if vm.parity == ow_core::ParityMode::Off && vm.defs.is_skipped_or_inherited(&vm.space, o, p) {
+        return Err(NotYet::not_read(
+            format!("{function}: {}.{field} was skipped when decoded", ow_attr::eval::class_path(&vm.space, o)),
+            RECORD_PASS2,
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// Whether `class` is `target_path` or a subclass, by the paths of its own layout chain (load-free). Refuses with
+/// typed `NotYet::NotRead` if an unloaded or undefined class stub is reached before matching `target_path`.
+fn is_a_path_checked(vm: &Vm, class: ClassId, target_path: &str, function: &str) -> Result<bool, VmError> {
     let mut cursor = Some(class);
     let mut steps = 0;
     while let Some(c) = cursor.filter(|_| steps < 256) {
         steps += 1;
         let Some(layout) = vm.space.classes.get_layout(c) else {
-            return false;
+            return Err(NotYet::not_read(
+                format!("{function}: class hierarchy contains an unloaded class stub"),
+                RECORD_PASS2,
+            )
+            .into());
         };
         if layout.path().as_str().eq_ignore_ascii_case(target_path) {
-            return true;
+            return Ok(true);
+        }
+        if !layout.is_defined() {
+            return Err(NotYet::not_read(
+                format!(
+                    "{function}: class {} is an undefined stub (cannot prove ancestry)",
+                    layout.path().as_str()
+                ),
+                RECORD_PASS2,
+            )
+            .into());
         }
         cursor = layout.super_class();
     }
-    false
+    Ok(false)
 }
 
 /// Looks up a scalar (`array_dim == 1`) property on `class`, returning its id and kind.
@@ -267,6 +300,7 @@ fn read_scalar_object(vm: &Vm, o: ObjRef, name: &str, function: &str) -> Result<
             format!("{}'s {name} is {}, not an object or interface property", ow_attr::eval::class_path(&vm.space, o), kind.kind_name()),
         ));
     }
+    check_not_skipped(vm, o, p, name, function)?;
     let val = vm.space.read(o, PropAddr::scalar(p))?;
     match val {
         Value::Object(r) | Value::Interface(r) => Ok(*r),
@@ -311,13 +345,17 @@ struct Prepared {
     params: Vec<PropertyDecl>,
 }
 
-/// Resolves `behavior`'s `ApplyBehavior` and checks its form. Changes nothing.
+/// Resolves `behavior`'s `ApplyBehavior` and checks its form (uses `find_loaded_method` fast path before loading).
 fn prepare(vm: &mut Vm, behavior: ObjRef) -> Result<Prepared, VmError> {
     let (class, state) = {
         let o = vm.space.heap.get(behavior)?;
         (o.class, o.state)
     };
-    let f = vm.find_method(class, "ApplyBehavior", state)?.ok_or_else(|| {
+    let found = match vm.find_loaded_method(class, "ApplyBehavior", state) {
+        Some(f) => f,
+        None => vm.find_method(class, "ApplyBehavior", state)?,
+    };
+    let f = found.ok_or_else(|| {
         script(
             RUN_BEHAVIORS,
             format!("{} has no ApplyBehavior", ow_attr::eval::class_path(&vm.space, behavior)),
@@ -717,32 +755,41 @@ fn non_empty_name(vm: &Vm, v: &Value) -> Option<NameId> {
 
 /// Calls `Engine.IInstanceData.GetInstanceData(DataName, out InstanceData)` on resident `target` and returns
 /// `(bool_return, out_entries, mutated)` (`NATIVE_BEHAVIOR_KERNEL_PASS2_AND_INSTANCEDATA.md` §3.2, UNVERIFIED).
-/// Preflights residency, method signature, and `vm.check_call` before invoking; marks post-write failures as partial.
+/// Preflights residency, method signature (using `find_loaded_method` before cold load), and `vm.check_call` before
+/// invoking; marks any post-write or post-load failure as partial relative to `before`.
 fn query_instance_data(
     vm: &mut Vm,
     function: &str,
     target: ObjRef,
     data_name: NameId,
+    before: (u64, u64, u64, u64),
 ) -> Result<(bool, Vec<Value>, bool), VmError> {
-    require_resident(vm, target, function, "instance-data target")?;
-    let before = counters(vm);
+    let mark = |vm: &Vm, e: VmError| if counters(vm) != before { partial(e) } else { e };
+    require_resident(vm, target, function, "instance-data target").map_err(|e| mark(vm, e))?;
     let (class, state) = {
-        let o = vm.space.heap.get(target)?;
+        let o = vm.space.heap.get(target).map_err(|e| mark(vm, e.into()))?;
         (o.class, o.state)
     };
-    let f = vm
-        .find_method(class, "GetInstanceData", state)
-        .map_err(|e| if counters(vm) != before { partial(e) } else { e })?
-        .ok_or_else(|| {
+    let found = match vm.find_loaded_method(class, "GetInstanceData", state) {
+        Some(f) => f,
+        None => vm.find_method(class, "GetInstanceData", state).map_err(|e| mark(vm, e))?,
+    };
+    let f = found.ok_or_else(|| {
+        mark(
+            vm,
             script(
                 function,
-                format!("{} implements Engine.IInstanceData but has no GetInstanceData", ow_attr::eval::class_path(&vm.space, target)),
-            )
-        })?;
+                format!(
+                    "{} implements Engine.IInstanceData but has no GetInstanceData",
+                    ow_attr::eval::class_path(&vm.space, target)
+                ),
+            ),
+        )
+    })?;
     let params = vm
         .function(f)
         .map(|d| d.params.clone())
-        .ok_or_else(|| script(function, "GetInstanceData is not in this VM"))?;
+        .ok_or_else(|| mark(vm, script(function, "GetInstanceData is not in this VM")))?;
     if params.len() < 2
         || params[0].array_dim != 1
         || !matches!(params[0].kind, PropKind::Name)
@@ -750,17 +797,17 @@ fn query_instance_data(
         || !matches!(params[1].kind, PropKind::Array(_))
         || !params[1].is_out()
     {
-        return Err(script(
-            function,
-            "GetInstanceData must take (name DataName, out array<InstanceDataUnion> InstanceData)",
+        return Err(mark(
+            vm,
+            script(
+                function,
+                "GetInstanceData must take (name DataName, out array<InstanceDataUnion> InstanceData)",
+            ),
         ));
     }
     let args = vec![Value::Name(data_name), Value::Array(Rc::new(Vec::new()))];
-    vm.check_call(f, args.clone())
-        .map_err(|e| if counters(vm) != before { partial(e) } else { e })?;
-    let ran = vm
-        .call(f, Some(target), args)
-        .map_err(|e| if counters(vm) != before { partial(e) } else { e })?;
+    vm.check_call(f, args.clone()).map_err(|e| mark(vm, e))?;
+    let ran = vm.call(f, Some(target), args).map_err(|e| mark(vm, e))?;
     let mutated = counters(vm) != before;
     let ok = matches!(ran.ret, Value::Bool(true));
     let entries = match ran.outs.get(1) {
@@ -804,10 +851,11 @@ fn resolve(
     let Some(data_name) = data_name else {
         return Ok((vec![Some(base)], false));
     };
-    if !implements_instance_data(vm, base)? {
-        return Ok((Vec::new(), false));
+    let before = counters(vm);
+    if !implements_instance_data(vm, base).map_err(|e| if counters(vm) != before { partial(e) } else { e })? {
+        return Ok((Vec::new(), counters(vm) != before));
     }
-    let (ok, entries, mutated) = query_instance_data(vm, function, base, data_name)?;
+    let (ok, entries, mutated) = query_instance_data(vm, function, base, data_name, before)?;
     if !ok {
         return Ok((Vec::new(), mutated));
     }
@@ -982,10 +1030,11 @@ fn first_instance_data(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     let (Some(context), Some(data_name)) = (context, data_name) else {
         return Ok(default);
     };
-    if !implements_instance_data(c.vm, context)? {
+    let before = counters(c.vm);
+    if !implements_instance_data(c.vm, context).map_err(|e| if counters(c.vm) != before { partial(e) } else { e })? {
         return Ok(default);
     }
-    let (ok, entries, mutated) = query_instance_data(c.vm, FIRST_INSTANCE_DATA[0], context, data_name)?;
+    let (ok, entries, mutated) = query_instance_data(c.vm, FIRST_INSTANCE_DATA[0], context, data_name, before)?;
     if !ok {
         return Ok(default);
     }
@@ -1027,11 +1076,12 @@ fn all_instance_data(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     let (Some(context), Some(data_name)) = (context, data_name) else {
         return Ok(Value::Bool(false));
     };
-    if !implements_instance_data(c.vm, context)? {
+    let before = counters(c.vm);
+    if !implements_instance_data(c.vm, context).map_err(|e| if counters(c.vm) != before { partial(e) } else { e })? {
         return Ok(Value::Bool(false));
     }
     // Ignores GetInstanceData's bool return value, skips None references, and appends onto existing entries (§3.2).
-    let (_ignored_ok, entries, mutated) = query_instance_data(c.vm, ALL_INSTANCE_DATA, context, data_name)?;
+    let (_ignored_ok, entries, mutated) = query_instance_data(c.vm, ALL_INSTANCE_DATA, context, data_name, before)?;
     let mut out = existing;
     let mut appended = false;
     for entry in &entries {
@@ -1153,7 +1203,7 @@ fn kernel_consumer(vm: &mut Vm, pid: i32, paths: &[String]) -> Result<Option<Obj
 /// (`NATIVE_BEHAVIOR_KERNEL_PASS2_AND_INSTANCEDATA.md` §3.4, §5.2 item 4, UNVERIFIED). Read-only, load-free.
 fn preflight_generated_events(vm: &Vm, consumer: ObjRef, event_name: &str, function: &str) -> Result<(), VmError> {
     let consumer_class = vm.space.heap.get(consumer)?.class;
-    if !is_a_path(vm, consumer_class, "Engine.Actor") {
+    if !is_a_path_checked(vm, consumer_class, "Engine.Actor", function)? {
         return Ok(());
     }
     let Some((prop, kind)) = scalar_prop(vm, consumer_class, "GeneratedEvents", function)? else {
@@ -1166,6 +1216,7 @@ fn preflight_generated_events(vm: &Vm, consumer: ObjRef, event_name: &str, funct
         ));
     }
     require_resident(vm, consumer, function, "consumer actor")?;
+    check_not_skipped(vm, consumer, prop, "GeneratedEvents", function)?;
     let events: &[Value] = match vm.space.read(consumer, PropAddr::scalar(prop))? {
         Value::Array(items) => items.as_ref(),
         Value::None => &[],
@@ -1198,6 +1249,7 @@ fn preflight_generated_events(vm: &Vm, consumer: ObjRef, event_name: &str, funct
                     format!("WillowSeqEvent_CustomEvent.EventName is {}, not a name property", name_kind.kind_name()),
                 ));
             }
+            check_not_skipped(vm, ev, name_prop, "EventName", function)?;
             let Value::Name(n) = *vm.space.read(ev, PropAddr::scalar(name_prop))? else {
                 return Err(script(function, "WillowSeqEvent_CustomEvent.EventName does not hold a name"));
             };
@@ -1330,6 +1382,7 @@ pub(crate) fn is_client(vm: &Vm, world: ObjRef, function: &str) -> Result<bool, 
     let Some(client) = client.and_then(|i| u8::try_from(i).ok()) else {
         return Err(NotYet::not_read("CanPlayBehaviorData: a NetMode enum with no NM_Client", RECORD).into());
     };
+    check_not_skipped(vm, world, p, "NetMode", function)?;
     match vm.space.read(world, PropAddr::scalar(p))? {
         Value::Byte(m) => Ok(*m == client),
         other => Err(script(function, format!("NetMode holds {}", other.kind_name()))),
@@ -1354,7 +1407,7 @@ fn can_play(vm: &Vm, owner: ObjRef, data: &Value, function: &str) -> Result<bool
         return Ok(true);
     }
     if flag(vm, data, "PlayLocal", function)? {
-        if !is_a_path(vm, vm.space.heap.get(owner)?.class, "Engine.Pawn") {
+        if !is_a_path_checked(vm, vm.space.heap.get(owner)?.class, "Engine.Pawn", function)? {
             return Ok(false);
         }
         require_resident(vm, owner, function, "special-move owner")?;
@@ -1362,14 +1415,14 @@ fn can_play(vm: &Vm, owner: ObjRef, data: &Value, function: &str) -> Result<bool
             return Ok(false);
         };
         let ctrl_class = vm.space.heap.get(controller)?.class;
-        if !is_a_path(vm, ctrl_class, "Engine.PlayerController") {
+        if !is_a_path_checked(vm, ctrl_class, "Engine.PlayerController", function)? {
             return Ok(false);
         }
         require_resident(vm, controller, function, "pawn Controller")?;
         let Some(player) = read_scalar_object(vm, controller, "Player", function)? else {
             return Ok(false);
         };
-        return Ok(is_a_path(vm, vm.space.heap.get(player)?.class, "Engine.LocalPlayer"));
+        return is_a_path_checked(vm, vm.space.heap.get(player)?.class, "Engine.LocalPlayer", function);
     }
     Ok(false)
 }
