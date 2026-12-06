@@ -144,7 +144,7 @@ pub struct ResolveCheck {
 }
 
 /// The global fallback's candidates: positions in the scan order, ascending in each list.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 struct GlobalIndex {
     /// A path's first segment, folded -> the files that could hold a path starting with it.
     by_root: FixedHashMap<String, Vec<u32>>,
@@ -181,6 +181,27 @@ impl PackageStore {
     /// An empty store: no root, nothing scanned. Resolving an import in it finds nothing.
     pub fn new_empty() -> Self {
         Self::default()
+    }
+
+    /// An isolated read-only-preview clone of this store, sharing loaded `Arc<Package>` buffers while keeping any
+    /// subsequent package loads, global-fallback caches, and checks completely isolated from `self`.
+    pub fn preview_clone(&self) -> Self {
+        PackageStore {
+            root: self.root.clone(),
+            indexed: self.indexed.clone(),
+            by_name: self.by_name.clone(),
+            packages: self.packages.clone(),
+            loaded: self.loaded.clone(),
+            global_matches: self.global_matches.clone(),
+            global_root_matches: self.global_root_matches.clone(),
+            global_misses: self.global_misses.clone(),
+            global_index: self.global_index.clone(),
+            global_files: self.global_files.clone(),
+            #[cfg(test)]
+            global_file_loads: FixedHashMap::default(),
+            check: self.check.clone(),
+            check_log: Vec::new(),
+        }
     }
 
     /// A store over `cooked_root`, made absolute and lexically normal as the C++ constructor does. Unlike the C++
@@ -284,6 +305,15 @@ impl PackageStore {
         }
     }
 
+    /// The already-loaded package id of the unique file named `name`, read only (no load): returns
+    /// [`StoreError::PackageNotFound`] or [`StoreError::AmbiguousName`] under the exact same rule as
+    /// [`load`](Self::load), `Ok(Some(id))` when that unique path is already cached in `self`, and `Ok(None)` when it
+    /// has not been loaded yet.
+    pub fn loaded_named(&self, name: &PackageName) -> Result<Option<PackageId>, StoreError> {
+        let path = self.unique_path_named(name.as_str())?;
+        Ok(self.loaded.get(&path_key(&normal_absolute(path))).copied())
+    }
+
     /// Loads the one file named `name` (C++ `loadPackage`): an error when no file or several files have that stem.
     pub fn load(&mut self, name: &PackageName) -> Result<PackageId, StoreError> {
         self.load_named(name.as_str())
@@ -380,14 +410,16 @@ impl PackageStore {
         id
     }
 
+    fn unique_path_named(&self, name: &str) -> Result<&Path, StoreError> {
+        match self.by_name.get(&fold(name)) {
+            None => Err(StoreError::PackageNotFound(name.to_string())),
+            Some(paths) if paths.len() != 1 => Err(StoreError::AmbiguousName(name.to_string())),
+            Some(paths) => Ok(paths[0].as_path()),
+        }
+    }
+
     fn load_named(&mut self, name: &str) -> Result<PackageId, StoreError> {
-        let path = match self.by_name.get(&fold(name)) {
-            None => return Err(StoreError::PackageNotFound(name.to_string())),
-            Some(paths) if paths.len() != 1 => {
-                return Err(StoreError::AmbiguousName(name.to_string()));
-            }
-            Some(paths) => paths[0].clone(),
-        };
+        let path = self.unique_path_named(name)?.to_path_buf();
         self.load_path(&path)
     }
 
@@ -637,7 +669,7 @@ impl PackageStore {
 }
 
 /// What the global fallback keeps of a candidate file (module documentation, "Candidate files").
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct FileExports {
     /// `<package name>.`, folded: the prefix `find_export` strips.
     prefix: String,
@@ -1601,5 +1633,58 @@ mod tests {
     fn the_store_is_send_and_sync() {
         fn check<T: Send + Sync>() {}
         check::<PackageStore>();
+    }
+
+    /// PR #889 Sol r6: `preview_clone` preserves `ResolveCheck` while isolating `check_log`, and `loaded_named`
+    /// enforces the exact unique-path rule of `load` (`PackageNotFound`, `AmbiguousName`, exact path cache lookup).
+    #[test]
+    fn sol_r6_preview_clone_preserves_resolve_check_and_loaded_named_matches_load() {
+        let tree = Tree::new("solr6-preview-check");
+        let outside = Tree::new("solr6-outside");
+        let src_path = tree.write("Source.upk", &package(GDX_OBJ, &[]));
+        let holder_path = tree.write("Holder.upk", &package(&[], HOLDS));
+        let decoy_path = outside.write("Holder.upk", &package(&[], HOLDS));
+
+        let mut store = tree.store();
+        store.set_resolve_check(Some(ResolveCheck::default()));
+        let source = store.load_path(&src_path).unwrap();
+
+        // 1. preview_clone preserves ResolveCheck and runs the oracle without touching parent check_log.
+        let mut clone = store.preview_clone();
+        assert_eq!(clone.check, store.check);
+        let resolved = clone.resolve(source, -2).unwrap().unwrap();
+        assert_eq!(clone.get(resolved.0).path_of(resolved.1).unwrap(), "GDX.Obj");
+        assert!(
+            !clone.take_check_log().is_empty(),
+            "preview_clone must run ResolveCheck when configured"
+        );
+        assert!(
+            store.take_check_log().is_empty(),
+            "preview_clone must not mutate parent check_log"
+        );
+
+        // 2. loaded_named ignores a differently-pathed decoy loaded via load_path and checks only the unique indexed path.
+        let _decoy_id = store.load_path(&decoy_path).unwrap();
+        let holder_name = PackageName::parse("Holder").unwrap();
+        assert_eq!(
+            store.loaded_named(&holder_name).unwrap(),
+            None,
+            "decoy outside root must not satisfy loaded_named for the uniquely indexed Holder.upk"
+        );
+        let real_id = store.load_path(&holder_path).unwrap();
+        assert_eq!(store.loaded_named(&holder_name).unwrap(), Some(real_id));
+        assert!(matches!(
+            store.loaded_named(&PackageName::parse("MissingPkg").unwrap()),
+            Err(StoreError::PackageNotFound(_))
+        ));
+
+        // 3. Duplicate indexed stems fail loaded_named with AmbiguousName even when one copy is loaded.
+        tree.write("sub/Holder.upk", &package(&[], HOLDS));
+        store.scan().unwrap();
+        let _ = store.load_path(&holder_path).unwrap();
+        assert!(matches!(
+            store.loaded_named(&holder_name),
+            Err(StoreError::AmbiguousName(_))
+        ));
     }
 }
