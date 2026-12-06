@@ -8,7 +8,10 @@ output stays under ignored `local/analysis/`. **Every rule is UNVERIFIED in the 
 the bl-sdk check that would confirm it.
 
 **Clean room.** The lane that wrote this note implements none of it. A fresh implementer codes the rule from this
-note alone.
+note alone. **Read since (2026-12-05):** the remaining `Controller` classes (`PlayerController`,
+`DebugCameraController`, `Admin`, `GamePlayerController`, `GearboxPlayerController`), `WillowPlayerController`'s
+override and `MyWillowPawn` accessor, and full `ActorComponent` read-only coverage are recorded in
+[NATIVE_PAWN_INTERFACE_GAPS.md](NATIVE_PAWN_INTERFACE_GAPS.md) (decision `2026-12-05-57`).
 
 **What it answers.** The open item of NATIVE_PAWN_AI_INTERFACE.md, "`GearboxMind`'s own answer: whether it adds steps
 before or after its class's declared interfaces". It is link 9's stop since lane IMPL-LINK9-TARGET-MIND (#579): the

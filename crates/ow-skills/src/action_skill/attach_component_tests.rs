@@ -13,7 +13,7 @@ use ow_attr::AttributeSystem;
 use ow_balance::types::{
     AwesomeLevel, BalanceSnapshot, ExpLevel, GameStage, LevelCapUpgrades, OpLevel, PlayerCount, Playthrough,
 };
-use ow_core::{Missing, NotYet, ParityMode};
+use ow_core::{NotYet, ParityMode};
 use ow_defs::DefStore;
 use ow_defs::identity::IdentityPolicy;
 use ow_object::heap::ObjectSpace;
@@ -197,13 +197,6 @@ impl Fx {
     }
 }
 
-fn not_yet(r: Result<Value, VmError>) -> NotYet {
-    match r {
-        Err(VmError::NotYet(n)) => n,
-        other => panic!("expected NotYet, got {other:?}"),
-    }
-}
-
 /// Phaselock's case in the skill world: a light component attached to a pawn. The attach makes only the rule's
 /// script-visible writes, exactly four committed (the two flags, `Owner`, `Components`): both flags false, `Owner` the
 /// pawn, the component appended. No draw and no load.
@@ -250,18 +243,22 @@ fn the_skill_world_s_own_scene_layer_lets_the_attach_answer() {
     assert_eq!(x.get(pawn, "Components"), Value::array(vec![Value::Object(Some(light))]));
 }
 
-/// A light already attached is the rule's detach-before-attach refusal, not read, before any write.
+/// `NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md` §2.2: a light already attached detaches before attaching to the
+/// new owner (removing it from the prior owner's `Components`, clearing `bAttached`, then attaching to `pawn`).
 #[test]
-fn an_attached_light_refuses_before_any_write() {
+fn an_attached_light_detaches_before_attaching() {
     let mut x = fx(ParityMode::Off, true, Inventory::Absent);
+    let old_owner = x.obj("Engine.Pawn");
     let pawn = x.obj("Engine.Pawn");
     let light = x.obj("Engine.PointLightComponent");
     x.set(light, "bAttached", Value::Bool(true));
-    let (before, counters) = (x.written(light), x.counters());
-    let n = not_yet(x.attach(pawn, light));
-    assert_eq!(n.missing, Missing::NotRead);
-    assert!(!ow_core::notyet::is_partial_writes(&n.what), "a preflight refusal is unmarked");
-    assert_eq!((x.written(light), x.counters()), (before, counters));
+    x.set(light, "Owner", Value::Object(Some(old_owner)));
+    x.set(old_owner, "Components", Value::array(vec![Value::Object(Some(light))]));
+    assert_eq!(x.attach(pawn, light).unwrap(), Value::None);
+    assert_eq!(x.get(old_owner, "Components"), Value::array(Vec::new()));
+    assert_eq!(x.get(light, "bAttached"), Value::Bool(false));
+    assert_eq!(x.get(light, "Owner"), Value::Object(Some(pawn)));
+    assert_eq!(x.get(pawn, "Components"), Value::array(vec![Value::Object(Some(light))]));
 }
 
 /// A world with both registrations, in either order, binds the one function once (no duplicate registration) and

@@ -253,3 +253,4 @@ rendering presentation state with no gameplay reads in the combat slice). **Opti
    `2026-12-04-05`.
 2. **Unread items left out of scope:** the four post-base AI hooks inside `WillowAIPawn::SetStance` when a non-None
    `Mesh` actually changes stance (keep `NotRead` in Off until needed).
+   - **Read since (2026-12-05, decision `2026-12-05-90`):** [NATIVE_STANCE_AND_DEATH_TOSS_GAPS.md](NATIVE_STANCE_AND_DEATH_TOSS_GAPS.md) section 2.3 closes all four post-base hooks (`DoMovementDodge` timer, `MyWillowMind.FacingPolicy = 1`, `SpecialMove_Turn` `StopAny()`, and `GetNavigationHandle()` navmesh refresh, UNVERIFIED in game).

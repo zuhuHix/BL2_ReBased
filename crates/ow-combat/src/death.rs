@@ -10,9 +10,11 @@
 //! (W5-WORLD: the world's destroy rule, which removes the actor where the C++ only sets `bDeleteMe` and logs
 //! `Destroy <name>`).
 
+use std::cell::RefCell;
 use std::rc::Rc;
 
 use ow_behavior::kernel::natives;
+use ow_core::ParityMode;
 use ow_object::ids::ObjRef;
 use ow_object::value::Value;
 use ow_vm::api::{NativeCall, NativeFn, Vm};
@@ -309,10 +311,194 @@ fn raise(vm: &mut Vm, event: BehaviorEvent) -> Result<(), VmError> {
     }
 }
 
-/// An expression object's `Evaluate(context)` (false for a class without it).
+thread_local! {
+    static ACTIVE_EVALUATORS: std::cell::RefCell<Vec<ObjRef>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+const MAX_EXPRESSION_EVAL_DEPTH: usize = 64;
+
+/// RAII cycle and depth guard for all-native expression evaluation (`ExpressionTree.Evaluate` and
+/// `CompoundExpressionEvaluator.Evaluate`): prevents infinite recursion / stack overflow if `Expression1` mutates
+/// `Expression2` (or `RootChild`) to point back to an active enclosing evaluator.
+struct ActiveEvalGuard {
+    target: ObjRef,
+}
+
+impl ActiveEvalGuard {
+    fn enter(target: ObjRef, what: &str) -> Result<Self, VmError> {
+        ACTIVE_EVALUATORS.with(|stack| {
+            let mut stack = stack.borrow_mut();
+            if stack.contains(&target) {
+                return Err(crate::hit::access::error(format!(
+                    "{what}: expression cycle detected (evaluator re-entered while active)"
+                )));
+            }
+            if stack.len() >= MAX_EXPRESSION_EVAL_DEPTH {
+                return Err(crate::hit::access::error(format!(
+                    "{what}: expression nesting exceeded {MAX_EXPRESSION_EVAL_DEPTH}"
+                )));
+            }
+            stack.push(target);
+            Ok(Self { target })
+        })
+    }
+}
+
+impl Drop for ActiveEvalGuard {
+    fn drop(&mut self) {
+        ACTIVE_EVALUATORS.with(|stack| {
+            let mut stack = stack.borrow_mut();
+            if let Some(pos) = stack.iter().rposition(|&o| o == self.target) {
+                stack.remove(pos);
+            }
+        });
+    }
+}
+
+/// An expression object's `Evaluate(context)` (false for a class without it). When `GetParticleEffect`'s
+/// `RequireResidentEvaluators` guard is active, enforces residency and loaded `Evaluate` class code without loading
+/// (so a compound's first child mutating `Expression2` to a cold evaluator cannot trigger a lazy load).
 fn evaluate_child(vm: &mut Vm, child: ObjRef, context: Value) -> Result<bool, VmError> {
+    if ow_inventory::equip::particle_effect::RequireResidentEvaluators::is_active(vm) {
+        if vm.defs.is_failed(&vm.space, child) {
+            return Err(crate::hit::access::error("an entry's evaluator failed to load"));
+        }
+        if vm.defs.is_unloaded(&vm.space, child) {
+            return Err(ow_core::NotYet::layer_absent(
+                ow_inventory::equip::particle_effect::EVALUATOR_NOT_LOADED,
+                ow_inventory::equip::particle_effect::DEFS_LAYER,
+                ow_inventory::equip::particle_effect::RECORD,
+            )
+            .into());
+        }
+        let (class, state) = {
+            let o = vm.space.heap.get(child)?;
+            (o.class, o.state)
+        };
+        let Some(found) = vm.find_loaded_method(class, "Evaluate", state) else {
+            return Err(ow_core::NotYet::layer_absent(
+                ow_inventory::equip::particle_effect::EVALUATOR_CODE_NOT_LOADED,
+                ow_inventory::equip::particle_effect::DEFS_LAYER,
+                ow_inventory::equip::particle_effect::RECORD,
+            )
+            .into());
+        };
+        let Some(f) = found else {
+            return Ok(false);
+        };
+        let r = vm.call(f, Some(child), vec![context])?.ret;
+        return Ok(truth(vm, &r));
+    }
     let child = loaded(vm, child)?;
     Ok(call_method(vm, child, "Evaluate", vec![context])?.is_some_and(|v| truth(vm, &v)))
+}
+
+/// Shared native path for `WillowGame.MissionTracker.NotifyPawnDied`.
+pub const NOTIFY_PAWN_DIED_PATH: &str = "WillowGame.MissionTracker.NotifyPawnDied";
+
+#[derive(Default)]
+struct NotifyPawnDiedRoute {
+    owned: bool,
+    mission_handler: Option<NativeFn>,
+}
+
+fn ensure_notify_pawn_died_route(vm: &mut Vm) -> Result<Rc<RefCell<NotifyPawnDiedRoute>>, VmError> {
+    if let Some(svc) = vm.service::<NotifyPawnDiedRoute>() {
+        return Ok(svc);
+    }
+    vm.add_service(NotifyPawnDiedRoute::default())
+}
+
+fn combat_notify_pawn_died_placeholder(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    let me = this(c, "NotifyPawnDied")?;
+    let dead = arg_object(c, 0)?;
+    let mut stat = String::new();
+    if let Some(dead) = dead {
+        if object(c.vm, dead, "MissionObjectiveToUpdateOnDeath")?.is_some() {
+            not_implemented(
+                c.vm,
+                "MissionTracker.NotifyPawnDied: the pawn's MissionObjectiveToUpdateOnDeath",
+                RECORD,
+            )?;
+        }
+        if let Some(controller) = object(c.vm, dead, "Controller")?
+            && let Some(class) = object(c.vm, controller, "CharacterClass")?
+        {
+            let class = loaded(c.vm, class)?;
+            if let Some(Value::Name(n)) = get(c.vm, class, "KilledStatID")? {
+                stat = c.vm.space.names.text(n).into_owned();
+            }
+        }
+    }
+    if !crate::hit::access::array(c.vm, me, "DefendMissions")?.is_empty() {
+        not_implemented(
+            c.vm,
+            "MissionTracker.NotifyPawnDied: defend entries",
+            RECORD,
+        )?;
+    }
+    note(
+        c.vm,
+        format!(
+            "NotifyPawnDied killed_stat={stat} (no objective is registered with the VM tracker for it)"
+        ),
+    )?;
+    Ok(Value::None)
+}
+
+fn notify_pawn_died_dispatch(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    let mission_handler = match c.vm.service::<NotifyPawnDiedRoute>() {
+        Some(svc) => svc
+            .try_borrow()
+            .map_err(|_| VmError::ServiceBorrowed("NotifyPawnDiedRoute"))?
+            .mission_handler
+            .clone(),
+        None => None,
+    };
+    if c.vm.parity == ParityMode::Off
+        && let Some(handler) = mission_handler
+    {
+        return handler(c);
+    }
+    combat_notify_pawn_died_placeholder(c)
+}
+
+/// Registers `ow-mission`'s `WillowGame.MissionTracker.NotifyPawnDied` handler through this module's single shared
+/// binding owner (`ParityMode::Off` only; `Reference` binds nothing). Composes cleanly with `ow-combat`'s
+/// `death::register` in either registration order with zero shadows, skips only confirmed absence, and refuses a
+/// duplicate mission handler strictly with `VmError::Registration`.
+pub fn route_notify_pawn_died(vm: &mut Vm, mission_handler: NativeFn) -> Result<(), VmError> {
+    if vm.parity != ParityMode::Off {
+        return Ok(());
+    }
+    let Some(id) = vm.find_function_if_any(NOTIFY_PAWN_DIED_PATH)? else {
+        return Ok(());
+    };
+    if !vm.function(id).is_some_and(|d| d.is_native()) {
+        return Ok(());
+    }
+    let svc = ensure_notify_pawn_died_route(vm)?;
+    let owned = {
+        let g = svc
+            .try_borrow()
+            .map_err(|_| VmError::ServiceBorrowed("NotifyPawnDiedRoute"))?;
+        if g.mission_handler.is_some() {
+            return Err(VmError::Registration {
+                key: NOTIFY_PAWN_DIED_PATH.to_string(),
+                reason: "duplicate mission NotifyPawnDied handler registration",
+            });
+        }
+        g.owned
+    };
+    if !owned {
+        vm.register_native_for(id, Rc::new(notify_pawn_died_dispatch))?;
+    }
+    let mut g = svc
+        .try_borrow_mut()
+        .map_err(|_| VmError::ServiceBorrowed("NotifyPawnDiedRoute"))?;
+    g.owned = true;
+    g.mission_handler = Some(mission_handler);
+    Ok(())
 }
 
 pub(crate) fn register(vm: &mut Vm) -> Result<(), VmError> {
@@ -324,46 +510,21 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), VmError> {
     })?;
 
     // MissionTracker.NotifyPawnDied(KilledPawn, InstigatedBy, DamageTypeClass, DamageTypeDefinition, DamageCauser,
-    // bKilledByCritical, HitInfo) (NATIVE_COMBAT_GROUNDWORK.md section 4.2, UNVERIFIED): the defend entries of the
-    // tracker, the pawn's own objective and the objectives registered under the class's KilledStatID and the
-    // allegiance's stat name. The VM's tracker registers none of the latter, so with no defend entry and no objective
-    // on the pawn nothing observable happens; a pawn that has one of them is not implemented, never silently skipped.
-    bind_fn(vm, "WillowGame.MissionTracker.NotifyPawnDied", |c| {
-        let me = this(c, "NotifyPawnDied")?;
-        let dead = arg_object(c, 0)?;
-        let mut stat = String::new();
-        if let Some(dead) = dead {
-            if object(c.vm, dead, "MissionObjectiveToUpdateOnDeath")?.is_some() {
-                not_implemented(
-                    c.vm,
-                    "MissionTracker.NotifyPawnDied: the pawn's MissionObjectiveToUpdateOnDeath",
-                    RECORD,
-                )?;
-            }
-            if let Some(controller) = object(c.vm, dead, "Controller")?
-                && let Some(class) = object(c.vm, controller, "CharacterClass")?
-            {
-                let class = loaded(c.vm, class)?;
-                if let Some(Value::Name(n)) = get(c.vm, class, "KilledStatID")? {
-                    stat = c.vm.space.names.text(n).into_owned();
-                }
-            }
-        }
-        if !crate::hit::access::array(c.vm, me, "DefendMissions")?.is_empty() {
-            not_implemented(
-                c.vm,
-                "MissionTracker.NotifyPawnDied: defend entries",
-                RECORD,
-            )?;
-        }
-        note(
-            c.vm,
-            format!(
-                "NotifyPawnDied killed_stat={stat} (no objective is registered with the VM tracker for it)"
-            ),
-        )?;
-        Ok(Value::None)
-    })?;
+    // bKilledByCritical, HitInfo) (NATIVE_COMBAT_GROUNDWORK.md section 4.2, UNVERIFIED): owned once through
+    // `NotifyPawnDiedRoute` so `ow-mission`'s Off kill-credit handler and `ow-combat`'s standalone/Reference
+    // placeholder compose in either pack order with zero shadows.
+    let route = ensure_notify_pawn_died_route(vm)?;
+    let already_owned = route
+        .try_borrow()
+        .map_err(|_| VmError::ServiceBorrowed("NotifyPawnDiedRoute"))?
+        .owned;
+    if !already_owned {
+        bind_fn(vm, NOTIFY_PAWN_DIED_PATH, notify_pawn_died_dispatch)?;
+        route
+            .try_borrow_mut()
+            .map_err(|_| VmError::ServiceBorrowed("NotifyPawnDiedRoute"))?
+            .owned = true;
+    }
 
     // The death definition's behavior events (WillowPawn.Died: OnKilledBy; PlayDying: OnPlayDeathPizazz,
     // OnDeathNonGib / OnDeathGib): the native raises the event on the definition's provider for the consumer the
@@ -444,7 +605,17 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), VmError> {
     // expression's state, inverted when bIsInState is false.
     bind_fn(vm, "Engine.ExpressionTree.Evaluate", |c| {
         let me = this(c, "ExpressionTree.Evaluate")?;
+        let _guard = ActiveEvalGuard::enter(me, "ExpressionTree.Evaluate")?;
         let context = c.arg(0)?.clone();
+        if ow_inventory::equip::particle_effect::RequireResidentEvaluators::is_active(c.vm) {
+            ow_world::world::component_setters::check_not_skipped(
+                c.vm,
+                me,
+                "RootChild",
+                ow_inventory::equip::particle_effect::GET_PARTICLE_EFFECT,
+                ow_inventory::equip::particle_effect::RECORD,
+            )?;
+        }
         Ok(Value::Bool(match object(c.vm, me, "RootChild")? {
             Some(root) => evaluate_child(c.vm, root, context)?,
             None => true,
@@ -455,6 +626,7 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), VmError> {
         "GearboxFramework.CompoundExpressionEvaluator.Evaluate",
         |c| {
             let me = this(c, "CompoundExpressionEvaluator.Evaluate")?;
+            let _guard = ActiveEvalGuard::enter(me, "CompoundExpressionEvaluator.Evaluate")?;
             let context = c.arg(0)?.clone();
             let operators = ow_behavior::provider::enum_names(
                 c.vm,
@@ -469,6 +641,15 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), VmError> {
                 .map(|n| n.to_ascii_lowercase())
                 .unwrap_or_default();
             let side = |vm: &mut Vm, property: &str| -> Result<bool, VmError> {
+                if ow_inventory::equip::particle_effect::RequireResidentEvaluators::is_active(vm) {
+                    ow_world::world::component_setters::check_not_skipped(
+                        vm,
+                        me,
+                        property,
+                        ow_inventory::equip::particle_effect::GET_PARTICLE_EFFECT,
+                        ow_inventory::equip::particle_effect::RECORD,
+                    )?;
+                }
                 match object(vm, me, property)? {
                     Some(child) => evaluate_child(vm, child, context.clone()),
                     None => Ok(false),

@@ -133,6 +133,8 @@ horizontal `(cos(Yaw), sin(Yaw), 0)`. On `WillowAIPawn` (including the L5 bullym
      `ItemTossSpeed <= 0.0` with a script/data error before any draw or write.
 
 **Off preflight contract for `GetItemTossVelocity` / `GetClosestTossTarget`:**
+
+- **Read since (2026-12-05, decision `2026-12-05-90`):** [NATIVE_STANCE_AND_DEATH_TOSS_GAPS.md](NATIVE_STANCE_AND_DEATH_TOSS_GAPS.md) section 3 confirms zero package or on-demand asset loads across all three loot-toss natives and `IWorldBody.GetWorldBodyRotation`, reclassifying all 6 `resident()` stops in `crates/ow-combat/src/death/toss.rs` from `NotRead` to `LayerAbsent("ow-defs")` (UNVERIFIED in game).
 - Load-free and write-free before any RNG draw.
 - `WillowPawn` / `WillowAIPawn`: validate `Actor.Rotation` (rotator, three int components), `Actor.Velocity` (vector);
   for `WillowPlayerPawn`, validate `Pawn.Controller` (if non-None, must be resident and declare `Rotation`) and
