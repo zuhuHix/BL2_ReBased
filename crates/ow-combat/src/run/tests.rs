@@ -2154,10 +2154,10 @@ fn a_victim_with_a_shield_pool_is_not_yet_in_off_mode_and_noted_in_reference_mod
     };
     match bare_hit(ParityMode::Off, "Pawn_Armored", None, shield) {
         Err(VmError::NotYet(n)) => {
-            // Since lane IMPL-LINKS-3-4-TAIL the stage is ported in Off: this toy shield would reach 0, so the plan refuses
-            // with the shield-depleted handler's NotRead.
+            // Stage 10's OnShieldDepleted now runs; this toy world has no GlobalSkillManager, so preflight refuses
+            // lazy GlobalSkillManager creation before any write.
             assert_eq!(n.missing, ow_core::Missing::NotRead);
-            assert!(n.to_string().contains(crate::shield_stage::DEPLETED), "{n}");
+            assert!(n.to_string().contains(crate::shield_depleted::LAZY_SKILL_MANAGER), "{n}");
         }
         other => panic!("{other:?}"),
     }
@@ -2586,7 +2586,8 @@ fn adjust_damage_end_to_end_schema_stage15_and_hit_region_cap() {
     let _ = player_body;
     set(vm, pipeline, "DamageTypeDef", Value::Object(None));
     // With DamageTypeDef = None, shield absorbs 10.0 (20.0 * 0.5 AI scale, factor 1.0, carry 0.0, RecentDamage skipped)
-    // and commits severity 0.1; a depleting hit (250.0 -> 125.0 >= 90.0) refuses at DEPLETED before committing the pool.
+    // and commits severity 0.1; a depleting hit (250.0 -> 125.0 >= 90.0) now runs OnShieldDepleted (#840), draining the
+    // pool to 0.0 and carrying 35.0 to health (below stage 15's threshold -> FinalDamage 35.0).
     set(vm, player, "HealthVar", Value::Float(40.0));
     set(vm, player, "bIsProtectionTimerActive", Value::Bool(false));
     let sum_sh = call_adjust(vm, pipeline, player, Some(ai), 20.0).unwrap().ret;
@@ -2595,13 +2596,11 @@ fn adjust_damage_end_to_end_schema_stage15_and_hit_region_cap() {
     assert_eq!(crate::hit::access::field(vm, &sum_sh, "FinalDamage"), Some(Value::Float(0.0)));
     assert_eq!(get(vm, shield_pool, "CurrentValue"), Value::Float(90.0));
     set(vm, shield_pool, "PoolIdleDelayStartTime", Value::Float(1.25));
-    let err = call_adjust(vm, pipeline, player, Some(ai), 250.0).unwrap_err();
-    assert!(
-        matches!(&err, VmError::NotYet(n) if n.missing == ow_core::Missing::NotRead && n.what.contains(crate::shield_stage::DEPLETED)),
-        "{err:?}"
-    );
-    assert_eq!(get(vm, shield_pool, "CurrentValue"), Value::Float(90.0), "shield pool unchanged on stage-10 refusal");
-    assert_eq!(get(vm, shield_pool, "PoolIdleDelayStartTime"), Value::Float(1.25), "shield pool idle time unchanged");
+    let sum_dep = call_adjust(vm, pipeline, player, Some(ai), 250.0).unwrap().ret;
+    assert_eq!(crate::hit::access::field(vm, &sum_dep, "DamageDealtToShields"), Some(Value::Float(90.0)));
+    assert_eq!(crate::hit::access::field(vm, &sum_dep, "DamageSeverityPercent"), Some(Value::Float(0.9)));
+    assert_eq!(crate::hit::access::field(vm, &sum_dep, "FinalDamage"), Some(Value::Float(35.0)));
+    assert_eq!(get(vm, shield_pool, "CurrentValue"), Value::Float(0.0), "depleting hit drains shield pool to 0");
 
     // 4. Stage-15 refusal (TIMER_START) with BOTH a tracked hit region AND a shield pool on a WillowPlayerPawn
     // inheriting WillowPawn: neither the shield pool nor `HitRegionDamageList` mutates.
@@ -4237,8 +4236,14 @@ fn the_route_natives_answer_what_the_note_settles() {
     let pawn = make(vm, "ToyRoute.ToyRoutePawn");
     let component = make(vm, "ToyRoute.ToySMComponent");
     set(vm, pawn, "SMComponent", Value::Object(Some(component))).unwrap();
-    let refused = set_default_physics(vm, pawn).unwrap_err();
-    assert!(matches!(&refused, VmError::NotYet(n) if n.missing == ow_core::Missing::NotRead), "{refused}");
+    // Missing archetype is an exact no-op (NATIVE_GAMEPLAY_BALANCE_SKILLS_AND_VM_GAPS.md §3.1).
+    set_default_physics(vm, pawn).unwrap();
+    // With an archetype recorded, going past the gates reaches default_physics (which reads `Physics`),
+    // while `bIsDead` still exits early before touching `past_the_gates`.
+    let arch = make(vm, "ToyRoute.ToyRoutePawn");
+    crate::hit::with_state(vm, |s| s.archetypes.insert(pawn, arch)).unwrap();
+    let past_gates = set_default_physics(vm, pawn).unwrap_err();
+    assert!(matches!(&past_gates, VmError::Script { .. }), "{past_gates}");
     set(vm, pawn, "bIsDead", Value::Bool(true)).unwrap();
     set_default_physics(vm, pawn).unwrap();
     let player = make(vm, "WillowGame.WillowPlayerPawn");
@@ -4339,10 +4344,14 @@ fn a_pawn_in_its_spawn_move_keeps_its_physics() {
         pawn
     };
     let spawning = with_move(vm, "WillowGame.SpecialMove_Spawned");
+    let arch_s = make(vm, "ToyRoute.ToyRoutePawn");
+    crate::hit::with_state(vm, |s| s.archetypes.insert(spawning, arch_s)).unwrap();
     set_default_physics(vm, spawning).unwrap();
     let other = with_move(vm, "ToyRoute.ToyOtherMove");
-    let refused = set_default_physics(vm, other).unwrap_err();
-    assert!(matches!(&refused, VmError::NotYet(n) if n.missing == ow_core::Missing::NotRead), "{refused}");
+    let arch_o = make(vm, "ToyRoute.ToyRoutePawn");
+    crate::hit::with_state(vm, |s| s.archetypes.insert(other, arch_o)).unwrap();
+    let past_gates = set_default_physics(vm, other).unwrap_err();
+    assert!(matches!(&past_gates, VmError::Script { .. }), "{past_gates}");
 }
 
 /// NATIVE_LINKS_13_14.md section 8, test 2 (lane IMPL-LINKS-13-14, the hub's rulings on #796): the Off AI adopt sets

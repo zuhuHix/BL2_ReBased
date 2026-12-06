@@ -423,6 +423,7 @@ fn apply(vm: &mut Vm, pickup: ObjRef, plan: Plan) -> Result<(), VmError> {
             let x = vm.space.heap.get_mut(o)?;
             x.outer = Some(pickup);
             x.slots = n.slots.clone();
+            vm.defs.inherit_skipped_taints(&vm.space, o, n.defaults);
             (o, Some(n.defaults))
         }
         None => (plan.component, None),
