@@ -104,6 +104,10 @@ pub const COLLECTION_SET_CLASS: &str = "WillowGame.MissionObjectiveSetCollection
 /// Branching objective-set class (`WillowGame.MissionObjectiveSetBranchingDefinition`, `BranchedObjectiveDefinitions` in Off).
 pub const BRANCHING_SET_CLASS: &str = "WillowGame.MissionObjectiveSetBranchingDefinition";
 
+/// Maximum synchronous nesting depth for objective-set / sub-set transitions (`activate_set` / `advance_sub_set`) so a
+/// cyclic `NextSet` chain driven by callbacks cannot overflow the Rust call stack under the provider execution budget.
+const MAX_SET_TRANSITION_DEPTH: usize = 64;
+
 /// The errors are the behavior crate's: the VM, the store, a package read, or a C++ `RuntimeError` text.
 pub type MissionError = BehaviorError;
 
@@ -445,9 +449,21 @@ struct Inner {
     has_provider: bool,
     /// The provider was lost by a failed lend ([`lend`]): every later call is refused.
     lost: Cell<bool>,
+    /// Current synchronous nesting depth inside `activate_set` / `advance_sub_set` (restored by RAII guard).
+    transition_depth: Cell<usize>,
     hooks: RefCell<Hooks>,
     /// The mission's dialog, shared with the script bridge's dialog-component native (module documentation).
     dialog: Rc<RefCell<DialogSystem>>,
+}
+
+struct TransitionDepthGuard<'a> {
+    cell: &'a Cell<usize>,
+}
+
+impl Drop for TransitionDepthGuard<'_> {
+    fn drop(&mut self) {
+        self.cell.set(self.cell.get().saturating_sub(1));
+    }
 }
 
 /// One mission and its provider (module documentation). Cheap to clone: every clone is the same mission.
@@ -729,6 +745,7 @@ impl MissionSystem {
                 provider: RefCell::new(provider),
                 has_provider,
                 lost: Cell::new(false),
+                transition_depth: Cell::new(0),
                 hooks: RefCell::new(Hooks::default()),
                 dialog: Rc::new(RefCell::new(DialogSystem::new(package))),
             }),
@@ -1712,6 +1729,20 @@ impl MissionSystem {
         if self.inner.lost.get() { Err(lost_error()) } else { Ok(()) }
     }
 
+    /// Bounds synchronous set-transition recursion (`activate_set` / `advance_sub_set`) before mutating the next slot.
+    fn enter_set_transition(&self, what: &str) -> Result<TransitionDepthGuard<'_>, MissionError> {
+        let depth = self.inner.transition_depth.get();
+        if depth >= MAX_SET_TRANSITION_DEPTH {
+            return Err(data_error(format!(
+                "objective set transition depth limit ({MAX_SET_TRANSITION_DEPTH}) exceeded while advancing {what}"
+            )));
+        }
+        self.inner.transition_depth.set(depth + 1);
+        Ok(TransitionDepthGuard {
+            cell: &self.inner.transition_depth,
+        })
+    }
+
     /// The mission's dialog (module documentation): the one the dialog behavior of its provider runs on, which the
     /// script bridge's dialog-component native shares. Two rules for a holder of this `Rc` (review of PR #337):
     /// - do not replace `DialogSystem::on_line`: the tracker's sink lives there, and every chosen line becomes a
@@ -2252,6 +2283,7 @@ impl MissionSystem {
                 .push(format!("unsupported objective set class {} ({})", set.cls, set.name));
             return Ok(false);
         }
+        let _depth_guard = self.enter_set_transition(path)?;
         let activated_subs: Vec<String> = {
             let mut s = self.inner.state.borrow_mut();
             let mut subs_out = Vec::new();
@@ -2313,11 +2345,19 @@ impl MissionSystem {
             return Ok(false);
         }
         let d = self.data();
-        let next_path = {
-            let mut s = self.inner.state.borrow_mut();
+        let pos = {
+            let s = self.inner.state.borrow();
             let Some(pos) = s.active_sub_sets.iter().position(|p| p == sub_set_path) else {
                 return Ok(false);
             };
+            pos
+        };
+        let _depth_guard = self.enter_set_transition(sub_set_path)?;
+        let next_path = {
+            let mut s = self.inner.state.borrow_mut();
+            if s.active_sub_sets.get(pos).is_none_or(|p| p != sub_set_path) {
+                return Ok(false);
+            }
             unregister_parsed_set(d, &mut s, sub_set_path);
             let next = d.find_set(sub_set_path).map(|set| set.next.clone()).unwrap_or_default();
             if !next.is_empty() && d.find_set(&next).is_some() {
@@ -2356,6 +2396,13 @@ impl MissionSystem {
             return Ok(());
         };
         if vm.parity == ParityMode::Off && set.cls == COLLECTION_SET_CLASS {
+            let collection_is_complete = |s: &State| -> bool {
+                !s.active_sub_sets.is_empty()
+                    && s.active_sub_sets.iter().all(|sp| {
+                        d.find_set(sp)
+                            .is_some_and(|sub| sub.can_complete && set_is_complete(s, sub))
+                    })
+            };
             let mut finished_obj = just_completed;
             for _ in 0..64 {
                 if self.status() != Status::Active || self.active_set() != active {
@@ -2408,43 +2455,40 @@ impl MissionSystem {
                         }
                     }
                 }
-                if !restarted {
-                    break;
+                if restarted {
+                    continue;
                 }
-            }
-            // Refresh active set after sub-set callbacks before evaluating collection completion.
-            if self.status() != Status::Active {
-                return Ok(());
-            }
-            let current_active = self.active_set();
-            if current_active != active {
-                return Ok(());
-            }
-            let Some(current_set) = d.find_set(&current_active) else {
-                return Ok(());
-            };
-            let collection_complete = {
-                let s = self.inner.state.borrow();
-                !s.active_sub_sets.is_empty()
-                    && s.active_sub_sets.iter().all(|sp| {
-                        d.find_set(sp)
-                            .is_some_and(|sub| sub.can_complete && set_is_complete(&s, sub))
-                    })
-            };
-            if collection_complete {
-                if !self.inner.state.borrow_mut().completed_sets.insert(current_set.path.clone()) {
-                    return Ok(());
-                }
-                self.fire(vm, &current_set.name, link::COLLECTION_COMPLETED)?;
-                // Refresh status and active set after id 6 callback so we never act on a stale collection reference.
+                // Refresh status and active set after sub-set callbacks before evaluating collection completion.
                 if self.status() != Status::Active {
                     return Ok(());
                 }
-                let post_active = self.active_set();
-                if post_active != current_active {
+                let current_active = self.active_set();
+                if current_active != active {
                     return Ok(());
                 }
-                let Some(post_set) = d.find_set(&post_active) else {
+                let Some(current_set) = d.find_set(&current_active) else {
+                    return Ok(());
+                };
+                let pre_id6_subs = self.inner.state.borrow().active_sub_sets.clone();
+                if !collection_is_complete(&self.inner.state.borrow()) {
+                    return Ok(());
+                }
+                if self.inner.state.borrow_mut().completed_sets.insert(current_set.path.clone()) {
+                    self.fire(vm, &current_set.name, link::COLLECTION_COMPLETED)?;
+                    // Refresh status, active set, and live active_sub_sets after id 6 callback so advancing a
+                    // completed sub-set to an unfinished successor does not wrongly transition the collection.
+                    if self.status() != Status::Active || self.active_set() != current_active {
+                        return Ok(());
+                    }
+                    if self.inner.state.borrow().active_sub_sets != pre_id6_subs {
+                        finished_obj = None;
+                        continue;
+                    }
+                    if !collection_is_complete(&self.inner.state.borrow()) {
+                        return Ok(());
+                    }
+                }
+                let Some(post_set) = d.find_set(&current_active) else {
                     return Ok(());
                 };
                 if post_set.can_complete {
@@ -2452,6 +2496,7 @@ impl MissionSystem {
                 } else if post_set.auto_next && !post_set.next.is_empty() {
                     self.activate_set(vm, &post_set.next)?;
                 }
+                return Ok(());
             }
             return Ok(());
         }

@@ -1645,3 +1645,229 @@ fn sol_r3_nonempty_objective_defs_with_none_initial_set_refuses_write_free() {
         assert_eq!(m.status(), Status::Active);
     }
 }
+
+/// Sol r4 High #1 (`crates/ow-mission/src/tracker.rs`): when a collection's id 6 (`COLLECTION_COMPLETED`) callback
+/// advances a completed sub-set to an incomplete successor while leaving the mission `Active` and the primary
+/// collection unchanged, `evaluate_set` must recheck live `active_sub_sets` completion instead of wrongly transitioning
+/// to `ReadyToTurnIn` or auto-advancing, and once the successor sub-set actually completes the transition must proceed
+/// without re-firing id 6.
+#[test]
+fn sol_r4_collection_id6_advancing_subset_defers_transition_until_successor_completes() {
+    // 1. Collection with bCanCompleteMission = true: id 6 advances SubA -> SubA2 (ObjA2 incomplete).
+    {
+        let mut col = set("SetCol", vec![], None, true, false);
+        col.class = "MissionObjectiveSetCollectionDefinition";
+        col.sub_sets = vec!["SubA"];
+        let mission = Mission {
+            objectives: vec![obj("ObjA", 1), obj("ObjA2", 1)],
+            sets: vec![
+                col,
+                set("SubA", vec!["ObjA"], Some("SubA2"), true, false),
+                set("SubA2", vec!["ObjA2"], None, true, false),
+            ],
+            initial: "SetCol",
+            activate_initial: true,
+            behaviors: vec![
+                beh("AdvSubA2", "Behavior_AdvanceObjectiveSet", vec![Tag::Obj("ObjectiveSetToAdvanceTo", "SubA2")]),
+                remote("ColId6"),
+            ],
+            events: vec![(
+                "SetCol",
+                vec![(link::COLLECTION_COMPLETED, "AdvSubA2"), (link::COLLECTION_COMPLETED, "RColId6")],
+            )],
+            weapon_objective: None,
+            stage_region: false,
+            dependency: None,
+            dependencies: vec![],
+            provider: true,
+            repeatable: false,
+            plot_critical: false,
+        };
+        let mut env = Env::new(&mission);
+        let m = env.mission();
+        assert!(m.accept(&mut env.vm, &DetSet::new()).unwrap());
+        assert_eq!(m.active_set(), "ToyMission.SetCol");
+        assert_eq!(m.active_sub_sets(), vec!["ToyMission.SubA"]);
+        m.drain();
+
+        // Completing ObjA fires id 6, which replaces SubA with incomplete SubA2 -> must stay Active on SetCol.
+        assert!(m.update_objective(&mut env.vm, "ObjA", 0).unwrap());
+        let fx1 = short(&m.drain());
+        assert_eq!(m.status(), Status::Active, "unfinished SubA2 must block ReadyToTurnIn: {fx1:?}");
+        assert_eq!(m.active_set(), "ToyMission.SetCol");
+        assert_eq!(m.active_sub_sets(), vec!["ToyMission.SubA2"]);
+        assert_eq!(
+            fx1.iter().filter(|e| e.as_str() == "R:ColId6").count(),
+            1,
+            "id 6 must fire once when SubA completes: {fx1:?}"
+        );
+
+        // Completing ObjA2 finishes the successor sub-set -> mission must transition to ReadyToTurnIn without
+        // re-firing id 6.
+        assert!(m.update_objective(&mut env.vm, "ObjA2", 0).unwrap());
+        let fx2 = short(&m.drain());
+        assert_eq!(m.status(), Status::ReadyToTurnIn, "completing successor SubA2 must transition to ReadyToTurnIn: {fx2:?}");
+        assert!(
+            !fx2.iter().any(|e| e.as_str() == "R:ColId6"),
+            "id 6 must stay deduplicated when successor completes: {fx2:?}"
+        );
+    }
+
+    // 2. Collection with bCanCompleteMission = false, bAutoEnableNextSet = true -> SetAfter:
+    //    id 6 advances SubA -> SubA2 (ObjA2 incomplete) -> must NOT auto-advance to SetAfter until ObjA2 finishes.
+    {
+        let mut col = set("SetCol", vec![], Some("SetAfter"), false, true);
+        col.class = "MissionObjectiveSetCollectionDefinition";
+        col.sub_sets = vec!["SubA"];
+        let mission = Mission {
+            objectives: vec![obj("ObjA", 1), obj("ObjA2", 1), obj("ObjAfter", 1)],
+            sets: vec![
+                col,
+                set("SubA", vec!["ObjA"], Some("SubA2"), true, false),
+                set("SubA2", vec!["ObjA2"], None, true, false),
+                set("SetAfter", vec!["ObjAfter"], None, true, false),
+            ],
+            initial: "SetCol",
+            activate_initial: true,
+            behaviors: vec![
+                beh("AdvSubA2", "Behavior_AdvanceObjectiveSet", vec![Tag::Obj("ObjectiveSetToAdvanceTo", "SubA2")]),
+                remote("ColId6"),
+            ],
+            events: vec![(
+                "SetCol",
+                vec![(link::COLLECTION_COMPLETED, "AdvSubA2"), (link::COLLECTION_COMPLETED, "RColId6")],
+            )],
+            weapon_objective: None,
+            stage_region: false,
+            dependency: None,
+            dependencies: vec![],
+            provider: true,
+            repeatable: false,
+            plot_critical: false,
+        };
+        let mut env = Env::new(&mission);
+        let m = env.mission();
+        assert!(m.accept(&mut env.vm, &DetSet::new()).unwrap());
+        m.drain();
+
+        assert!(m.update_objective(&mut env.vm, "ObjA", 0).unwrap());
+        let fx1 = short(&m.drain());
+        assert_eq!(m.status(), Status::Active);
+        assert_eq!(m.active_set(), "ToyMission.SetCol", "unfinished SubA2 must block auto-advance to SetAfter: {fx1:?}");
+        assert_eq!(m.active_sub_sets(), vec!["ToyMission.SubA2"]);
+        assert_eq!(fx1.iter().filter(|e| e.as_str() == "R:ColId6").count(), 1);
+
+        assert!(m.update_objective(&mut env.vm, "ObjA2", 0).unwrap());
+        let fx2 = short(&m.drain());
+        assert_eq!(m.status(), Status::Active);
+        assert_eq!(m.active_set(), "ToyMission.SetAfter", "completing SubA2 must auto-advance SetCol -> SetAfter: {fx2:?}");
+        assert!(m.active_sub_sets().is_empty());
+        assert!(
+            !fx2.iter().any(|e| e.as_str() == "R:ColId6"),
+            "id 6 must stay deduplicated on successor completion: {fx2:?}"
+        );
+    }
+}
+
+/// Sol r4 High #2 (`crates/ow-mission/src/tracker.rs`): a 2-set `NextSet` cycle driven by id 4 (`SET_ACTIVATED`)
+/// `Behavior_AdvanceObjectiveSet` callbacks (either collection sub-sets via `advance_sub_set` or primary sets via
+/// `activate_set`) is bounded by `MAX_SET_TRANSITION_DEPTH` before mutating the next slot instead of overflowing the
+/// Rust call stack, and unwinds cleanly leaving the tracker/provider usable.
+#[test]
+fn sol_r4_cyclic_set_advance_is_bounded_without_stack_overflow() {
+    // 1. 2-set collection sub-set cycle: SubA.NextSet = SubB, SubB.NextSet = SubA.
+    {
+        let mut col = set("SetCol", vec![], None, false, false);
+        col.class = "MissionObjectiveSetCollectionDefinition";
+        col.sub_sets = vec!["SubA"];
+        let mission = Mission {
+            objectives: vec![obj("ObjA", 1), obj("ObjB", 1)],
+            sets: vec![
+                col,
+                set("SubA", vec!["ObjA"], Some("SubB"), false, false),
+                set("SubB", vec!["ObjB"], Some("SubA"), false, false),
+            ],
+            initial: "SetCol",
+            activate_initial: true,
+            behaviors: vec![
+                beh("AdvSubB", "Behavior_AdvanceObjectiveSet", vec![Tag::Obj("ObjectiveSetToAdvanceTo", "SubB")]),
+                beh("AdvSubA", "Behavior_AdvanceObjectiveSet", vec![Tag::Obj("ObjectiveSetToAdvanceTo", "SubA")]),
+            ],
+            events: vec![
+                ("SubA", vec![(link::SET_ACTIVATED, "AdvSubB")]),
+                ("SubB", vec![(link::SET_ACTIVATED, "AdvSubA")]),
+            ],
+            weapon_objective: None,
+            stage_region: false,
+            dependency: None,
+            dependencies: vec![],
+            provider: true,
+            repeatable: false,
+            plot_critical: false,
+        };
+        let mut env = Env::new(&mission);
+        let m = env.mission();
+        let err = m
+            .accept(&mut env.vm, &DetSet::new())
+            .expect_err("2-set sub-set cycle must fail cleanly at transition depth limit");
+        let msg = err.to_string();
+        assert!(msg.contains("transition depth limit"), "unexpected error: {msg}");
+        assert!(!m.is_lost(), "provider must be restored cleanly after depth-limit unwind");
+        assert_eq!(m.inner.transition_depth.get(), 0, "depth counter must unwind to 0");
+        // Depth 1 = activate_set(SetCol); depths 2..=64 = 63 accepted advance_sub_set transitions (ending on SubB,
+        // whose callback's 65th transition is refused before mutating the slot).
+        let active_events = m
+            .drain()
+            .into_iter()
+            .filter(|e| e.kind == EffectKind::ObjectiveSetActive)
+            .count();
+        assert_eq!(active_events, MAX_SET_TRANSITION_DEPTH - 1);
+        assert_eq!(m.active_sub_sets(), vec!["ToyMission.SubB"]);
+        assert!(m.custom_event(&mut env.vm, "Probe").unwrap(), "tracker remains usable after unwind");
+    }
+
+    // 2. 2-set primary cycle: SetA.NextSet = SetB, SetB.NextSet = SetA.
+    {
+        let mission = Mission {
+            objectives: vec![obj("ObjA", 1), obj("ObjB", 1)],
+            sets: vec![
+                set("SetA", vec!["ObjA"], Some("SetB"), false, false),
+                set("SetB", vec!["ObjB"], Some("SetA"), false, false),
+            ],
+            initial: "SetA",
+            activate_initial: true,
+            behaviors: vec![
+                beh("AdvSetB", "Behavior_AdvanceObjectiveSet", vec![Tag::Obj("ObjectiveSetToAdvanceTo", "SetB")]),
+                beh("AdvSetA", "Behavior_AdvanceObjectiveSet", vec![Tag::Obj("ObjectiveSetToAdvanceTo", "SetA")]),
+            ],
+            events: vec![
+                ("SetA", vec![(link::SET_ACTIVATED, "AdvSetB")]),
+                ("SetB", vec![(link::SET_ACTIVATED, "AdvSetA")]),
+            ],
+            weapon_objective: None,
+            stage_region: false,
+            dependency: None,
+            dependencies: vec![],
+            provider: true,
+            repeatable: false,
+            plot_critical: false,
+        };
+        let mut env = Env::new(&mission);
+        let m = env.mission();
+        let err = m
+            .accept(&mut env.vm, &DetSet::new())
+            .expect_err("2-set primary cycle must fail cleanly at transition depth limit");
+        let msg = err.to_string();
+        assert!(msg.contains("transition depth limit"), "unexpected error: {msg}");
+        assert!(!m.is_lost(), "provider must be restored cleanly after depth-limit unwind");
+        assert_eq!(m.inner.transition_depth.get(), 0, "depth counter must unwind to 0");
+        let active_events = m
+            .drain()
+            .into_iter()
+            .filter(|e| e.kind == EffectKind::ObjectiveSetActive)
+            .count();
+        assert_eq!(active_events, MAX_SET_TRANSITION_DEPTH);
+        assert_eq!(m.active_set(), "ToyMission.SetB");
+        assert!(m.custom_event(&mut env.vm, "Probe").unwrap(), "tracker remains usable after unwind");
+    }
+}
