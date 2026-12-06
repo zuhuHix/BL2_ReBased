@@ -60,6 +60,7 @@ use ow_vm::api::{NativeCall, NativeFn, Vm};
 use ow_vm::error::VmError;
 
 use super::bad;
+use ow_world::world::component_setters::check_not_skipped;
 
 /// The record this native follows.
 pub const RECORD: &str = "NATIVE_GET_PARTICLE_EFFECT.md";
@@ -83,8 +84,10 @@ pub const EVALUATOR_CODE_NOT_LOADED: &str =
 pub const EVALUATOR_CHILDREN_NOT_PROVEN: &str = "GetParticleEffect: an evaluator whose children this native cannot \
      dispatch without a load (a FlagExpressionEvaluator; a load is a write)";
 
-/// The evaluator class whose children rule 5 cannot follow read-only (review r2 of #686).
+/// The evaluator class whose children rule 5 transitively preflights (and refuses write-free wherever load-freedom
+/// cannot be established; `NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md` §6).
 const FLAG_EVALUATOR: &str = "GearboxFramework.FlagExpressionEvaluator";
+const OBJECT_FUNCTION_FLAG_RESOLVER: &str = "GearboxFramework.ObjectFunctionFlagValueResolver";
 
 /// The collection's one field.
 const EFFECTS: &str = "ParticleEffects";
@@ -127,6 +130,7 @@ fn plan(vm: &Vm, collection: ObjRef) -> Result<Vec<Entry>, VmError> {
         }
     };
     let (expression, effect) = (index("Expression")?, index("ParticleEffect")?);
+    check_not_skipped(vm, collection, EFFECTS, what, RECORD)?;
     let value = vm.space.read(collection, PropAddr::scalar(p))?;
     let entries = value.elements().ok_or_else(|| bad(what, format!("{EFFECTS} holds {}", value.kind_name())))?;
     let mut reachable = Vec::new();
@@ -171,6 +175,7 @@ fn check_operands(vm: &mut Vm, entries: &[Entry]) -> Result<(), VmError> {
         if !vm.space.classes.is_child_of(vm.space.heap.get(e)?.class, class) {
             continue;
         }
+        check_not_skipped(vm, e, "Expression", GET_PARTICLE_EFFECT, RECORD)?;
         let expression = crate::equip::read_prop(vm, e, "Expression")
             .ok_or_else(|| bad(GET_PARTICLE_EFFECT, "an attribute evaluator has no Expression"))?;
         let mut operands = Vec::new();
@@ -198,9 +203,137 @@ const COMPOSITES: [(&str, &[&str]); 2] = [
 /// How many evaluator nodes rule 5 walks at most from one entry (more is a data error).
 const NODE_LIMIT: usize = 1024;
 
-/// Preflight rule 5 over `root` and the composite children it reaches (module documentation), reading resident
+fn check_handle_resident(vm: &Vm, handle: ObjRef, what_failed: &str) -> Result<(), VmError> {
+    if vm.defs.is_failed(&vm.space, handle) {
+        return Err(bad(GET_PARTICLE_EFFECT, what_failed));
+    }
+    if vm.defs.is_unloaded(&vm.space, handle) {
+        return Err(NotYet::layer_absent(EVALUATOR_NOT_LOADED, DEFS_LAYER, RECORD).into());
+    }
+    Ok(())
+}
+
+/// Transitive load-free preflight for a `GearboxFramework.FlagExpressionEvaluator`
+/// (`NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md` §6; UNVERIFIED):
+/// - Verifies `FlagChain` (refusing decode-skipped fields as `NotRead`), each entry's `TimeSeconds` initialization
+///   operands, `FlagDefinition` residency, and pushes nested `EvaluationExpression` evaluators onto `stack` so their
+///   residency and `Evaluate` class code are verified transitively.
+/// - Checks `ContextResolverChain` and `ValueResolver` residency, plus `ObjectFunctionFlagValueResolver`'s
+///   `FunctionCall` class code on `context` when resolvable without running resolvers.
+/// - Retains the write-free [`EVALUATOR_CHILDREN_NOT_PROVEN`] refusal whenever load-freedom cannot be established
+///   statically (non-empty `ContextResolverChain` whose runtime output handle cannot be proven resident without running
+///   the resolver, non-constant `TimeSeconds` operands, or `ValueResolver` whose runtime target/class code cannot be
+///   proven warm).
+fn check_flag_evaluator(
+    vm: &Vm,
+    node: ObjRef,
+    context: Option<ObjRef>,
+    stack: &mut Vec<ObjRef>,
+) -> Result<(), VmError> {
+    if let Some(ctx) = context {
+        check_handle_resident(vm, ctx, "the context object failed to load")?;
+    }
+    let node_cls = vm.space.heap.get(node)?.class;
+    let Some(chain_p) = vm.space.prop(node_cls, "FlagChain") else {
+        return Err(NotYet::layer_absent(EVALUATOR_CHILDREN_NOT_PROVEN, DEFS_LAYER, RECORD).into());
+    };
+    check_not_skipped(vm, node, "FlagChain", GET_PARTICLE_EFFECT, RECORD)?;
+    let chain_val = vm.space.read(node, PropAddr::scalar(chain_p))?;
+    let Some(entries) = chain_val.elements() else {
+        return Err(NotYet::layer_absent(EVALUATOR_CHILDREN_NOT_PROVEN, DEFS_LAYER, RECORD).into());
+    };
+    let obj_fn_cls = vm.space.classes.by_path(OBJECT_FUNCTION_FLAG_RESOLVER);
+    for entry in entries {
+        let Some(s) = entry.as_struct() else {
+            return Err(NotYet::layer_absent(EVALUATOR_CHILDREN_NOT_PROVEN, DEFS_LAYER, RECORD).into());
+        };
+        let Some(layout) = vm.space.classes.struct_layout(s.ty) else {
+            return Err(NotYet::layer_absent(EVALUATOR_CHILDREN_NOT_PROVEN, DEFS_LAYER, RECORD).into());
+        };
+        // 1. Check `TimeSeconds` initialization operands if present on the conditional struct.
+        if let Some((ti, _)) = vm.space.names.find("TimeSeconds").and_then(|id| layout.field(id))
+            && let Some(ts_val) = s.fields.get(ti as usize)
+            && ts_val.as_struct().is_some()
+        {
+            let data = ow_attr::eval::init_data(&vm.space, ts_val)?;
+            if let Some(attr) = data.base_value_attribute {
+                check_handle_resident(vm, attr, "a TimeSeconds BaseValueAttribute failed to load")?;
+                return Err(NotYet::layer_absent(EVALUATOR_CHILDREN_NOT_PROVEN, DEFS_LAYER, RECORD).into());
+            }
+            if let Some(init_def) = data.initialization_definition {
+                check_handle_resident(vm, init_def, "a TimeSeconds InitializationDefinition failed to load")?;
+                return Err(NotYet::layer_absent(EVALUATOR_CHILDREN_NOT_PROVEN, DEFS_LAYER, RECORD).into());
+            }
+        }
+        // 2. Check `FlagDefinition` residency and its nested expression / resolver graph.
+        let Some((di, _)) = vm.space.names.find("FlagDefinition").and_then(|id| layout.field(id)) else {
+            return Err(NotYet::layer_absent(EVALUATOR_CHILDREN_NOT_PROVEN, DEFS_LAYER, RECORD).into());
+        };
+        let def = match s.fields.get(di as usize) {
+            Some(Value::Object(Some(d))) => *d,
+            Some(Value::Object(None)) | Some(Value::None) => continue,
+            _ => return Err(NotYet::layer_absent(EVALUATOR_CHILDREN_NOT_PROVEN, DEFS_LAYER, RECORD).into()),
+        };
+        check_handle_resident(vm, def, "a FlagDefinition failed to load")?;
+        let def_cls = vm.space.heap.get(def)?.class;
+
+        // 2a. Nested `EvaluationExpression`: check residency, `Evaluate` class code, and children transitively.
+        if let Some(ep) = vm.space.prop(def_cls, "EvaluationExpression") {
+            check_not_skipped(vm, def, "EvaluationExpression", GET_PARTICLE_EFFECT, RECORD)?;
+            if let Value::Object(Some(expr)) = vm.space.read(def, PropAddr::scalar(ep))? {
+                stack.push(*expr);
+            }
+        }
+
+        // 2b. `ContextResolverChain`: verify every resolver is resident; if any resolver is set, retain the write-free
+        // refusal because its runtime output object cannot be proven resident without invoking the resolver.
+        let mut has_context_resolver = false;
+        if let Some(cp) = vm.space.prop(def_cls, "ContextResolverChain") {
+            check_not_skipped(vm, def, "ContextResolverChain", GET_PARTICLE_EFFECT, RECORD)?;
+            if let Some(resolvers) = vm.space.read(def, PropAddr::scalar(cp))?.elements() {
+                for r in resolvers {
+                    if let Value::Object(Some(res)) = *r {
+                        check_handle_resident(vm, res, "a ContextResolverChain entry failed to load")?;
+                        has_context_resolver = true;
+                    }
+                }
+            }
+        }
+        if has_context_resolver {
+            return Err(NotYet::layer_absent(EVALUATOR_CHILDREN_NOT_PROVEN, DEFS_LAYER, RECORD).into());
+        }
+
+        // 2c. `ValueResolver`: check residency and `ObjectFunctionFlagValueResolver.FunctionCall` class code on
+        // `context` (retaining write-free refusal wherever load-freedom cannot be established statically).
+        if let Some(vp) = vm.space.prop(def_cls, "ValueResolver") {
+            check_not_skipped(vm, def, "ValueResolver", GET_PARTICLE_EFFECT, RECORD)?;
+            if let Value::Object(Some(vr)) = *vm.space.read(def, PropAddr::scalar(vp))? {
+                check_handle_resident(vm, vr, "a FlagDefinition ValueResolver failed to load")?;
+                let vr_cls = vm.space.heap.get(vr)?.class;
+                if obj_fn_cls.is_some_and(|c| vm.space.classes.is_child_of(vr_cls, c)) {
+                    check_not_skipped(vm, vr, "FunctionCall", GET_PARTICLE_EFFECT, RECORD)?;
+                    let Some(ctx) = context else {
+                        return Err(NotYet::layer_absent(EVALUATOR_CHILDREN_NOT_PROVEN, DEFS_LAYER, RECORD).into());
+                    };
+                    let ctx_o = vm.space.heap.get(ctx)?;
+                    if let Some(fp) = vm.space.prop(vr_cls, "FunctionCall")
+                        && let Value::Str(fn_name) = vm.space.read(vr, PropAddr::scalar(fp))?
+                        && !fn_name.is_empty()
+                        && vm.find_loaded_method(ctx_o.class, fn_name, ctx_o.state).is_none()
+                    {
+                        return Err(NotYet::layer_absent(EVALUATOR_CODE_NOT_LOADED, DEFS_LAYER, RECORD).into());
+                    }
+                }
+                return Err(NotYet::layer_absent(EVALUATOR_CHILDREN_NOT_PROVEN, DEFS_LAYER, RECORD).into());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Preflight rule 5 over `root` and the composite/flag children it reaches (module documentation), reading resident
 /// objects only. Refuses only what would need a load; a node with no `Evaluate` is left to the walk.
-fn check_dispatch(vm: &Vm, root: ObjRef) -> Result<(), VmError> {
+fn check_dispatch(vm: &Vm, root: ObjRef, context: Option<ObjRef>) -> Result<(), VmError> {
     let composites: Vec<(ow_object::ids::ClassId, &[&str])> =
         COMPOSITES.iter().filter_map(|(path, fields)| vm.space.classes.by_path(path).map(|c| (c, *fields))).collect();
     let flag = vm.space.classes.by_path(FLAG_EVALUATOR);
@@ -213,22 +346,18 @@ fn check_dispatch(vm: &Vm, root: ObjRef) -> Result<(), VmError> {
         if seen.len() > NODE_LIMIT {
             return Err(bad(GET_PARTICLE_EFFECT, format!("an evaluator graph of more than {NODE_LIMIT} nodes")));
         }
-        if vm.defs.is_failed(&vm.space, node) {
-            return Err(bad(GET_PARTICLE_EFFECT, "an entry's evaluator failed to load"));
-        }
-        if vm.defs.is_unloaded(&vm.space, node) {
-            return Err(NotYet::layer_absent(EVALUATOR_NOT_LOADED, DEFS_LAYER, RECORD).into());
-        }
+        check_handle_resident(vm, node, "an entry's evaluator failed to load")?;
         let o = vm.space.heap.get(node)?;
-        if flag.is_some_and(|f| vm.space.classes.is_child_of(o.class, f)) {
-            return Err(NotYet::layer_absent(EVALUATOR_CHILDREN_NOT_PROVEN, DEFS_LAYER, RECORD).into());
-        }
         if vm.find_loaded_method(o.class, "Evaluate", o.state).is_none() {
             return Err(NotYet::layer_absent(EVALUATOR_CODE_NOT_LOADED, DEFS_LAYER, RECORD).into());
+        }
+        if flag.is_some_and(|f| vm.space.classes.is_child_of(o.class, f)) {
+            check_flag_evaluator(vm, node, context, &mut stack)?;
         }
         for &(class, fields) in &composites {
             if vm.space.classes.is_child_of(o.class, class) {
                 for f in fields {
+                    check_not_skipped(vm, node, f, GET_PARTICLE_EFFECT, RECORD)?;
                     if let Some(Value::Object(Some(child))) = crate::equip::read_prop(vm, node, f) {
                         stack.push(child);
                     }
@@ -266,7 +395,7 @@ pub fn get_particle_effect(vm: &mut Vm, collection: ObjRef, context: Option<ObjR
     check_operands(vm, &entries)?;
     for &(e, _) in &entries {
         if let Some(e) = e {
-            check_dispatch(vm, e)?;
+            check_dispatch(vm, e, context)?;
         }
     }
     for (expression, effect) in entries {

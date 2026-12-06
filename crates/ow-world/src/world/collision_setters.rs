@@ -145,10 +145,12 @@ pub fn set_actor_collision(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
         &[("CollideActors", Want::Bool), ("BlockActors", Want::Bool), ("AlwaysCheckCollision", Want::Bool)],
         WHAT,
     )?;
+    super::component_setters::check_not_skipped(c.vm, o, "CollideActors", WHAT, RECORD)?;
     let change = bool_of(&read(c.vm, o, "CollideActors")?, "CollideActors", WHAT)? != collide;
     if change {
         schemas(c.vm, o, &REATTACH_FIELDS, WHAT)?;
         reattach_check(c.vm, Slots::of(o), WHAT)?;
+        super::component_setters::check_not_skipped(c.vm, o, "Owner", WHAT, RECORD)?;
         let owner = object_of(&read(c.vm, o, "Owner")?, WHAT)?;
         if collide && always && owner.is_some() {
             return Err(NotYet::layer_absent(OWNER_STEP, SPATIAL_LAYER, RECORD).into());

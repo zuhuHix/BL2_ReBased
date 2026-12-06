@@ -110,15 +110,30 @@ fn readable(vm: &Vm, o: ObjRef) -> Result<ObjRef, VmError> {
     Ok(o)
 }
 
+fn read_checked(vm: &Vm, o: ObjRef, prop: &str) -> Result<Value, VmError> {
+    super::component_setters::check_not_skipped(
+        vm,
+        o,
+        prop,
+        "SkeletalMeshComponent.FindAnimNode / FindSkelControl",
+        RECORD,
+    )?;
+    read(vm, o, prop)
+}
+
 fn name_in(vm: &Vm, o: ObjRef, prop: &str) -> Result<NameId, VmError> {
-    match read(vm, o, prop)? {
+    match read_checked(vm, o, prop)? {
         Value::Name(n) => Ok(n),
         other => Err(script(format!("{prop} holds {}, not a name", other.kind_name()))),
     }
 }
 
+fn animations_of_raw(vm: &Vm, component: ObjRef) -> Result<Option<ObjRef>, VmError> {
+    Ok(object_of(&read_checked(vm, component, "Animations")?))
+}
+
 fn tree_of(vm: &Vm, component: ObjRef) -> Result<Option<ObjRef>, VmError> {
-    match object_of(&read(vm, component, "Animations")?) {
+    match animations_of_raw(vm, component)? {
         Some(t) => readable(vm, t).map(Some),
         None => Ok(None),
     }
@@ -153,7 +168,7 @@ fn gather_anim_nodes(vm: &Vm, root: ObjRef) -> Result<Vec<ObjRef>, VmError> {
         nodes.push(node);
         let class = vm.space.heap.get(node)?.class;
         if vm.space.prop(class, "Children").is_some() {
-            let children = elements(&read(vm, node, "Children")?, "Children")?;
+            let children = elements(&read_checked(vm, node, "Children")?, "Children")?;
             let mut child_anims = Vec::with_capacity(children.len());
             for entry in &children {
                 if let Some(child) = object_of(&field(vm, entry, "Anim", "AnimBlendChild")?) {
@@ -173,19 +188,20 @@ fn gather_anim_nodes(vm: &Vm, root: ObjRef) -> Result<Vec<ObjRef>, VmError> {
 /// && !AnimTickArray.is_empty()`; otherwise runs the pre-order cycle-guarded `GetNodes` walk over `Animations`
 /// (`Children[*].Anim`). No `Outer` or copy-membership filter.
 pub fn find_anim_node(vm: &Vm, component: ObjRef, name: NameId) -> Result<Option<ObjRef>, VmError> {
+    let component = readable(vm, component)?;
     let Some(root) = tree_of(vm, component)? else {
         return Ok(None);
     };
     let root_cls = vm.space.heap.get(root)?.class;
     let fast_owner = if vm.space.prop(root_cls, "SkelComponent").is_some() {
-        object_of(&read(vm, root, "SkelComponent")?)
+        object_of(&read_checked(vm, root, "SkelComponent")?)
     } else {
         Some(component)
     };
     if let Some(skel) = fast_owner {
         let skel = if skel == component { skel } else { readable(vm, skel)? };
         if tree_of(vm, skel)? == Some(root) {
-            let ticks = elements(&read(vm, skel, "AnimTickArray")?, "AnimTickArray")?;
+            let ticks = elements(&read_checked(vm, skel, "AnimTickArray")?, "AnimTickArray")?;
             if !ticks.is_empty() {
                 for t in &ticks {
                     let Some(node) = object_of(t) else { continue };
@@ -213,13 +229,16 @@ pub fn find_skel_control(vm: &Vm, component: ObjRef, name: NameId) -> Result<Opt
     if name == NameId::NONE {
         return Ok(None);
     }
-    let Some(root) = tree_of(vm, component)? else {
+    let component = readable(vm, component)?;
+    let Some(root) = animations_of_raw(vm, component)? else {
         return Ok(None);
     };
+    // Check `AnimTree` class ancestry strictly BEFORE residency so non-`AnimTree` roots return `Ok(None)`.
     if !is_tree(vm, root)? {
         return Ok(None);
     }
-    for list in elements(&read(vm, root, "SkelControlLists")?, "SkelControlLists")? {
+    let root = readable(vm, root)?;
+    for list in elements(&read_checked(vm, root, "SkelControlLists")?, "SkelControlLists")? {
         let mut seen = DetSet::new();
         let mut next = object_of(&field(vm, &list, "ControlHead", "SkelControlListHead")?);
         while let Some(c) = next {
@@ -230,7 +249,7 @@ pub fn find_skel_control(vm: &Vm, component: ObjRef, name: NameId) -> Result<Opt
             if name_in(vm, c, "ControlName")? == name {
                 return Ok(Some(c));
             }
-            next = object_of(&read(vm, c, "NextControl")?);
+            next = object_of(&read_checked(vm, c, "NextControl")?);
         }
     }
     Ok(None)

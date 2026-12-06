@@ -96,6 +96,7 @@ fn plan(vm: &Vm, c: ObjRef, name: NameId, rgba: [u8; 4]) -> Result<Option<Value>
     }
     resident(vm, c)?;
     pa::check(vm, c, &FIELDS, WHAT)?;
+    ow_world::world::component_setters::check_not_skipped(vm, c, "InstanceParameters", WHAT, RECORD)?;
     let list = required(vm, c, "InstanceParameters", WHAT)?;
     let mut params = list.elements().map(<[Value]>::to_vec).ok_or_else(|| bad(WHAT, "InstanceParameters holds no array"))?;
     let mut at = None;

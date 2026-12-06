@@ -66,6 +66,7 @@ fn receiver(c: &NativeCall<'_>, function: &str) -> Result<ObjRef, VmError> {
 
 fn force_skel_update(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     let o = receiver(c, "ForceSkelUpdate")?;
+    super::component_setters::check_not_skipped(c.vm, o, "bAttached", "ForceSkelUpdate", RECORD)?;
     if skeletal::read_kind(c.vm, o, "bAttached", Kind::Bool, "ForceSkelUpdate")?
         == Value::Bool(true)
     {
@@ -76,6 +77,7 @@ fn force_skel_update(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
 
 fn update_animations(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     let o = receiver(c, "UpdateAnimations")?;
+    super::component_setters::check_not_skipped(c.vm, o, "Animations", "UpdateAnimations", RECORD)?;
     if skeletal::read_kind(c.vm, o, "Animations", Kind::Object, "UpdateAnimations")?
         == Value::Object(None)
     {

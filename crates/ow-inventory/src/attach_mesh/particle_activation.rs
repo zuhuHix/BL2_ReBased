@@ -31,7 +31,7 @@ use ow_vm::error::VmError;
 
 use super::{ATTACH, RECORD, REATTACH_OWNER, REATTACH_SCENE, SCENE_LAYER, SceneLayer, declared, is_zero};
 use crate::equip::{bad, field, object_of, required};
-use ow_world::world::component_setters::{DEFS_LAYER, SCENE_RENDER_LAYER};
+use ow_world::world::component_setters::{DEFS_LAYER, SCENE_RENDER_LAYER, check_not_skipped};
 
 /// The record of this module's refusals.
 pub const RECORD_ACTIVATION: &str = "docs/verification/NATIVE_PARTICLE_ACTIVATION.md";
@@ -253,11 +253,14 @@ impl<'a> Setup<'a> {
         Setup { vm, c, new, flags, overlay: DetMap::new(), writes: Vec::new() }
     }
 
-    /// `name` on `o` as the plan has it so far.
+    /// `name` on `o` as the plan has it so far (refusing decode-skipped heap slots as typed `NotRead`).
     pub fn get(&self, o: ObjRef, name: &'static str) -> Result<Value, VmError> {
         match self.overlay.get(&(o, name)) {
             Some(v) => Ok(v.clone()),
-            None => required(self.vm, o, name, WHAT),
+            None => {
+                check_not_skipped(self.vm, o, name, WHAT, RECORD_ACTIVATION)?;
+                required(self.vm, o, name, WHAT)
+            }
         }
     }
 
@@ -355,8 +358,9 @@ impl<'a> Setup<'a> {
         Ok(self.array(owner, "Components")?.contains(&Value::Object(Some(self.c))))
     }
 
-    /// Part 1's conditional component update (section 2, step 4; section 7.3, step 3): planned once where the note
-    /// puts it (hub ruling 3).
+    /// Part 1's immediate conditional component update (section 2, step 4; section 7.3, step 3;
+    /// `NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md` §2.1): reached whenever `bAttached` and `bNeedsReattach` are
+    /// set regardless of whether `Owner` is static or has ticking disabled (distinct from deferred `deferred_reattach`).
     fn conditional_update(&mut self, owner: ObjRef) -> Result<(), VmError> {
         let c = self.c;
         if self.attached()? {
@@ -660,6 +664,9 @@ impl<'a> Setup<'a> {
                 }
                 self.conditional_update(owner)?;
             }
+            // Immediate activation ownerless transform update (`NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md`
+            // §2.1): distinct from `BeginDeferredUpdateTransform` (`transform_refusals`), reached only when `Owner` is
+            // absent, `bAttached` is set, and `bWasDeactivated` was previously set.
             None if w && self.flag(c, "bAttached")? => {
                 return Err(NotYet::layer_absent(D, SCENE_RENDER_LAYER, RECORD_PARTICLES).into());
             }
@@ -814,6 +821,7 @@ pub fn run_activate_system(vm: &mut Vm, component: ObjRef, flag_as_just_attached
             setup.last_render_time()?;
             setup.writes
         } else {
+            check_not_skipped(vm, component, "Template", ACTIVATE_WHAT, RECORD_ACTIVATION)?;
             let template = object_of(&required(vm, component, "Template", ACTIVATE_WHAT)?, ACTIVATE_WHAT)?;
             if let Some(t) = template {
                 require_resident_particle(vm, t, T_NOT_LOADED)?;

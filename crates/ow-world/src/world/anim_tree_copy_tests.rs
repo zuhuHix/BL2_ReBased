@@ -3391,3 +3391,120 @@ fn the_lookups_follow_direct_tick_and_control_links() {
     x.set(second, "SkelControlLists", Value::array(vec![l]));
     assert_eq!(find_skel_control(&x.vm, comp, grip).unwrap(), Some(t.k1), "walks ControlHead directly");
 }
+
+/// `DefStore::is_skipped_or_inherited` & ancestry-before-residency regressions for `FindAnimNode` / `FindSkelControl`:
+/// - Direct and archetype-inherited decode skips on `AnimNode.Children` (`FindAnimNode`) and `AnimTree.SkelControlLists`
+///   (`FindSkelControl`) refuse as typed `NotRead` instead of looking like empty arrays.
+/// - A cold non-`AnimTree` root in `FindSkelControl` returns `Ok(None)` cleanly (ancestry checked before residency).
+#[test]
+fn tree_lookups_refuse_direct_and_inherited_decode_skips_and_check_tree_ancestry_first() {
+    use ow_package::testkit::reflect::{toy_array_of, toy_struct};
+    use ow_package::testkit::script::ScriptToy;
+    use ow_package::testkit::{Export, ints};
+
+    let dir = std::env::temp_dir().join(format!(
+        "ow-world-tree-lookup-skips-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let pkg = {
+        let mut t = ScriptToy::with_imports(&[
+            "Class",
+            "ScriptStruct",
+            "NameProperty",
+            "IntProperty",
+            "ObjectProperty",
+            "StructProperty",
+            "ArrayProperty",
+        ]);
+        let obj = t.class("Object", 0);
+        let node = t.class("AnimNode", obj);
+        t.prop("Name", node, "NodeName", 0, 0);
+        t.prop("Object", node, "SkelComponent", 0, obj);
+        let child_s = toy_struct(&mut t, node, "AnimBlendChild", None);
+        t.prop("Object", child_s, "Anim", 0, node);
+        toy_array_of(&mut t, node, "Children", "Struct", child_s);
+        let tree = t.class("AnimTree", node);
+        let head_s = toy_struct(&mut t, tree, "SkelControlListHead", None);
+        t.prop("Object", head_s, "ControlHead", 0, obj);
+        toy_array_of(&mut t, tree, "SkelControlLists", "Struct", head_s);
+        let comp = t.class("SkeletalMeshComponent", obj);
+        t.prop("Object", comp, "Animations", 0, node);
+        toy_array_of(&mut t, comp, "AnimTickArray", "Object", node);
+
+        let mut empty = ints(&[0]);
+        empty.extend_from_slice(&t.none);
+        // Holder export keeps ColdPlainNode unloaded as a store handle.
+        let cold_plain = t.p.add_export(node, "ColdPlainNode", empty.clone());
+        let holder_cls = t.class("Holder", obj);
+        t.prop("Object", holder_cls, "Target", 0, node);
+        let mut h = ints(&[0]);
+        h.extend(t.p.object_tag("Target", cold_plain));
+        h.extend_from_slice(&t.none);
+        t.p.add_export(holder_cls, "ToyHolder", h);
+
+        // Direct + inherited skipped Children on AnimNode.
+        let mut skip_kids = ints(&[0]);
+        skip_kids.extend(t.p.tag("Children", "IntProperty", &ints(&[1, 2])));
+        skip_kids.extend_from_slice(&t.none);
+        let arch_kids = t.p.add_export(node, "Node_SkipChildren_Direct", skip_kids);
+        let mut inh_kids = Export::new(node, "Node_SkipChildren_Inherited", empty.clone());
+        inh_kids.archetype = arch_kids;
+        t.p.add_export_with(inh_kids);
+
+        // Direct + inherited skipped SkelControlLists on AnimTree.
+        let mut skip_ctrl = ints(&[0]);
+        skip_ctrl.extend(t.p.tag("SkelControlLists", "IntProperty", &ints(&[1, 2])));
+        skip_ctrl.extend_from_slice(&t.none);
+        let arch_ctrl = t.p.add_export(tree, "Tree_SkipControls_Direct", skip_ctrl);
+        let mut inh_ctrl = Export::new(tree, "Tree_SkipControls_Inherited", empty);
+        inh_ctrl.archetype = arch_ctrl;
+        t.p.add_export_with(inh_ctrl);
+
+        t.build()
+    };
+    let defs = DefStore::from_synthetic(&dir, &[("Engine.upk", pkg.as_slice())], IdentityPolicy::FirstInScanOrder, ParityMode::Off).unwrap();
+    let mut vm = Vm::new(ObjectSpace::new(), defs, Rc::new(AttributeSystem::new_empty()), ParityMode::Off);
+    let comp_cls = vm.find_class("Engine.SkeletalMeshComponent").unwrap();
+    let comp = vm.space.alloc(comp_cls, "Comp", None, Origin::Runtime).unwrap();
+    let p_anim = vm.space.prop(comp_cls, "Animations").unwrap();
+    let want = vm.space.names.intern("TargetNode");
+
+    // 1. Cold non-AnimTree root in FindSkelControl -> Ok(None) (ancestry before residency; stays unloaded!).
+    let holder = vm.defs.find(&mut vm.space, &ObjectPath::parse("Engine.ToyHolder").unwrap()).unwrap().unwrap();
+    let h_cls = vm.space.heap.get(holder).unwrap().class;
+    let p_tgt = vm.space.prop(h_cls, "Target").unwrap();
+    let Value::Object(Some(cold_plain)) = *vm.space.read(holder, PropAddr::scalar(p_tgt)).unwrap() else { panic!() };
+    assert!(vm.defs.is_unloaded(&vm.space, cold_plain));
+    vm.space.write(comp, PropAddr::scalar(p_anim), Value::Object(Some(cold_plain))).unwrap();
+    assert_eq!(find_skel_control(&vm, comp, want).unwrap(), None);
+    assert!(vm.defs.is_unloaded(&vm.space, cold_plain));
+
+    // 2. Direct & inherited skipped Children -> FindAnimNode refuses typed NotRead.
+    for suffix in ["Direct", "Inherited"] {
+        let root = vm
+            .defs
+            .find(&mut vm.space, &ObjectPath::parse(&format!("Engine.Node_SkipChildren_{suffix}")).unwrap())
+            .unwrap()
+            .unwrap();
+        vm.space.write(comp, PropAddr::scalar(p_anim), Value::Object(Some(root))).unwrap();
+        let err = find_anim_node(&vm, comp, want).unwrap_err();
+        assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead && n.what.contains("Children")), "{suffix}: {err:?}");
+    }
+
+    // 3. Direct & inherited skipped SkelControlLists -> FindSkelControl refuses typed NotRead.
+    for suffix in ["Direct", "Inherited"] {
+        let root = vm
+            .defs
+            .find(&mut vm.space, &ObjectPath::parse(&format!("Engine.Tree_SkipControls_{suffix}")).unwrap())
+            .unwrap()
+            .unwrap();
+        vm.space.write(comp, PropAddr::scalar(p_anim), Value::Object(Some(root))).unwrap();
+        let err = find_skel_control(&vm, comp, want).unwrap_err();
+        assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead && n.what.contains("SkelControlLists")), "{suffix}: {err:?}");
+    }
+
+    drop(vm);
+    let _ = std::fs::remove_dir_all(&dir);
+}

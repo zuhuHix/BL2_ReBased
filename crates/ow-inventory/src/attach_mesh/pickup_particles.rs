@@ -43,7 +43,7 @@ use super::particle_activation::{self as pa, HARNESS_LAYER, K, Setup};
 use super::pickup_rb::WriteCounters;
 use super::{Want, attach_plan, schemas};
 use crate::equip::{bad, field, object_of, required, write};
-use ow_world::world::component_setters::DEFS_LAYER;
+use ow_world::world::component_setters::{DEFS_LAYER, check_not_skipped};
 
 /// The record of this rule.
 pub use super::particle_activation::RECORD_PARTICLES;
@@ -131,6 +131,7 @@ fn byte_in(vm: &Vm, v: &Value, name: &str) -> Result<u8, VmError> {
 
 /// The inventory's definition, checked loaded; None without an inventory or a definition.
 fn definition(vm: &Vm, pickup: ObjRef) -> Result<Option<ObjRef>, VmError> {
+    check_not_skipped(vm, pickup, "Inventory", WHAT, RECORD_PARTICLES)?;
     let Some(inventory) = object_of(&required(vm, pickup, "Inventory", WHAT)?, WHAT)? else {
         return Ok(None);
     };
@@ -150,8 +151,10 @@ fn planned_offset(vm: &Vm, pickup: ObjRef) -> Result<[f32; 3], VmError> {
         return Ok([0.0; 3]);
     };
     schemas(vm, definition, &[("PickupFlagOffset", Want::Struct)], WHAT)?;
+    check_not_skipped(vm, definition, "PickupFlagOffset", WHAT, RECORD_PARTICLES)?;
     let v = required(vm, definition, "PickupFlagOffset", WHAT)?;
     let offset = [float_in(vm, &v, "X")?, float_in(vm, &v, "Y")?, float_in(vm, &v, "Z")?];
+    check_not_skipped(vm, pickup, "Rotation", WHAT, RECORD_PARTICLES)?;
     let r = required(vm, pickup, "Rotation", WHAT)?;
     let (p, y, roll) = (int_in(vm, &r, "Pitch")?, int_in(vm, &r, "Yaw")?, int_in(vm, &r, "Roll")?);
     if offset == [0.0; 3] {
@@ -178,6 +181,7 @@ fn rarity_entry(vm: &Vm, definition: ObjRef, level: i32) -> Result<Option<(Value
         return Err(bad(WHAT, "RarityLevelColor.RarityRating is not an enum byte"));
     };
     let values = vm.space.classes.enum_layout(e).ok_or_else(|| bad(WHAT, "RarityRating's enum has no layout"))?.values().to_vec();
+    check_not_skipped(vm, definition, "RarityLevelColors", WHAT, RECORD_PARTICLES)?;
     let entries = match required(vm, definition, "RarityLevelColors", WHAT)? {
         Value::Array(a) => a.as_ref().clone(),
         other => return Err(bad(WHAT, format!("RarityLevelColors holds {}, not an array", other.kind_name()))),
@@ -262,6 +266,8 @@ fn preflight(vm: &mut Vm, pickup: ObjRef) -> Result<Plan, VmError> {
     schemas(vm, pickup, &PICKUP_FIELDS, WHAT)?;
     // 2. Step 1: `PickupParticles == None` calls `DestroyPickupParticles()` directly and returns
     // (`NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md` §4.1; UNVERIFIED).
+    check_not_skipped(vm, pickup, "PickupParticles", WHAT, RECORD_PARTICLES)?;
+    check_not_skipped(vm, pickup, "PickupParticleComponent", WHAT, RECORD_PARTICLES)?;
     let Some(mut template) = object_of(&required(vm, pickup, "PickupParticles", WHAT)?, WHAT)? else {
         let Some(comp) = object_of(&required(vm, pickup, "PickupParticleComponent", WHAT)?, WHAT)? else {
             return Ok(Plan::Remove { writes: Vec::new(), forget: None });
@@ -277,6 +283,7 @@ fn preflight(vm: &mut Vm, pickup: ObjRef) -> Result<Plan, VmError> {
         // `apply` forgets `comp` from `SceneLayer` after writing; check the service is not borrowed first.
         ow_world::actors::record_ready(vm)?;
         schemas(vm, comp, &[("bAttached", Want::Bool), ("Owner", Want::Object)], WHAT)?;
+        check_not_skipped(vm, pickup, "Components", WHAT, RECORD_PARTICLES)?;
         let mut comps = match required(vm, pickup, "Components", WHAT)? {
             Value::Array(a) => a.as_ref().clone(),
             other => return Err(bad(WHAT, format!("Components holds {}, not an array", other.kind_name()))),
@@ -285,6 +292,7 @@ fn preflight(vm: &mut Vm, pickup: ObjRef) -> Result<Plan, VmError> {
         let mut writes = vec![(pickup, "Components", Value::array(comps))];
         // If `comp.Owner` points at another actor (`other != pickup`), remove `comp` from `other.Components` as well
         // so `comp` is never left dangling after `comp.Owner` is cleared.
+        check_not_skipped(vm, comp, "Owner", WHAT, RECORD_PARTICLES)?;
         if let Some(other) = object_of(&required(vm, comp, "Owner", WHAT)?, WHAT)?
             && other != pickup
         {
@@ -297,6 +305,7 @@ fn preflight(vm: &mut Vm, pickup: ObjRef) -> Result<Plan, VmError> {
                 .into());
             }
             schemas(vm, other, &[("Components", Want::Array)], WHAT)?;
+            check_not_skipped(vm, other, "Components", WHAT, RECORD_PARTICLES)?;
             let mut other_comps = match required(vm, other, "Components", WHAT)? {
                 Value::Array(a) => a.as_ref().clone(),
                 other_val => return Err(bad(WHAT, format!("Owner.Components holds {}, not an array", other_val.kind_name()))),
@@ -366,10 +375,12 @@ fn preflight(vm: &mut Vm, pickup: ObjRef) -> Result<Plan, VmError> {
         let world = crate::globals::world_globals(vm)?;
         let vm: &Vm = vm;
         crate::globals::declared_reference_loaded(vm, world, "TheGlobalsDefinition", Some(crate::globals::GEARBOX_GLOBALS_DEFINITION), WHAT)?;
+        check_not_skipped(vm, pickup, "InventoryRarityLevel", WHAT, RECORD_PARTICLES)?;
         let level = match required(vm, pickup, "InventoryRarityLevel", WHAT)? {
             Value::Int(i) => i,
             other => return Err(bad(WHAT, format!("InventoryRarityLevel holds {}, not an int", other.kind_name()))),
         };
+        check_not_skipped(vm, world, "TheGlobalsDefinition", WHAT, RECORD_PARTICLES)?;
         let entry = match object_of(&required(vm, world, "TheGlobalsDefinition", WHAT)?, WHAT)? {
             None => None,
             Some(_) => {
@@ -387,17 +398,7 @@ fn preflight(vm: &mut Vm, pickup: ObjRef) -> Result<Plan, VmError> {
                     }
                     if let Some(anemone) = vm.defs.find_loaded(&vm.space, &anemone_path) {
                         schemas(vm, anemone, &[("RainbowRarityLocatorStickOverride", Want::Object)], WHAT)?;
-                        let cls = vm.space.heap.get(anemone)?.class;
-                        let prop = vm.space.prop(cls, "RainbowRarityLocatorStickOverride").ok_or_else(|| {
-                            bad(WHAT, "ItemSetDef_Anemone declares no RainbowRarityLocatorStickOverride")
-                        })?;
-                        if vm.defs.is_skipped(&vm.space, anemone, prop) {
-                            return Err(NotYet::not_read(
-                                "WillowPickup.SpawnPickupParticles: ItemSetDef_Anemone.RainbowRarityLocatorStickOverride was skipped during decode",
-                                RECORD_PARTICLES,
-                            )
-                            .into());
-                        }
+                        check_not_skipped(vm, anemone, "RainbowRarityLocatorStickOverride", WHAT, RECORD_PARTICLES)?;
                         if let Some(override_tpl) =
                             object_of(&required(vm, anemone, "RainbowRarityLocatorStickOverride", WHAT)?, WHAT)?
                         {
@@ -438,6 +439,7 @@ fn preflight(vm: &mut Vm, pickup: ObjRef) -> Result<Plan, VmError> {
         };
         if let Some(definition) = definition(vm, pickup)? {
             pa::check(vm, definition, &[("LootBeamColorOverride", COLOR)], WHAT)?;
+            check_not_skipped(vm, definition, "LootBeamColorOverride", WHAT, RECORD_PARTICLES)?;
             let (over, zero) = rgb(vm, &required(vm, definition, "LootBeamColorOverride", WHAT)?)?;
             if !zero {
                 colour = over;

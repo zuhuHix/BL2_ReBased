@@ -52,13 +52,34 @@ pub struct Slots<'a> {
     pub overrides: &'a [(&'a str, Value)],
 }
 
+/// Returns typed `NotYet::not_read` when declared property `name` on `o` (or any cooked/runtime archetype ancestor)
+/// was skipped or had a nested field skipped during decode (`DefStore::is_skipped_or_inherited`). Read-only.
+pub fn check_not_skipped(vm: &Vm, o: ObjRef, name: &str, what: &str, record: &'static str) -> Result<(), VmError> {
+    let class = vm.space.heap.get(o)?.class;
+    let Some(prop) = vm.space.prop(class, name) else {
+        return Ok(());
+    };
+    let mut cur = Some(o);
+    for _ in 0..64 {
+        let Some(handle) = cur else {
+            break;
+        };
+        if vm.defs.is_skipped_or_inherited(&vm.space, handle, prop) {
+            return Err(NotYet::not_read(format!("{what}: {name} was skipped during decode"), record).into());
+        }
+        cur = vm.space.heap.get(handle).ok().and_then(|e| e.archetype);
+    }
+    Ok(())
+}
+
 impl<'a> Slots<'a> {
     /// The object as it stands.
     pub fn of(object: ObjRef) -> Slots<'static> {
         Slots { object, overrides: &[] }
     }
 
-    /// The value of `name`: its stand-in, else the object's slot. A class that declares no `name` is a data error.
+    /// The value of `name`: its stand-in, else the object's slot (refusing decode-skipped slots as typed `NotRead`).
+    /// A class that declares no `name` is a data error.
     pub fn required(&self, vm: &Vm, name: &str, what: &str) -> Result<Value, VmError> {
         let class = vm.space.heap.get(self.object)?.class;
         let Some(p) = vm.space.prop(class, name) else {
@@ -67,6 +88,7 @@ impl<'a> Slots<'a> {
         if let Some((_, v)) = self.overrides.iter().find(|(n, _)| *n == name) {
             return Ok(v.clone());
         }
+        check_not_skipped(vm, self.object, name, what, RECORD)?;
         Ok(vm.space.read(self.object, ow_object::ids::PropAddr::scalar(p))?.clone())
     }
 }

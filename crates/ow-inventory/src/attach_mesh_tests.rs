@@ -1046,3 +1046,115 @@ fn hide_bone_by_name_rebuilds_visibility_zeroes_scale_and_checks_physics() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md` §1.2 + `DefStore::is_skipped_or_inherited` regressions:
+/// - `Actor.AttachComponent` on an already-attached `SkeletalMeshComponent` nested inside a prior owner's
+///   `SkeletalMeshComponent.Attachments` removes it from `Attachments`, clears `ParentAnimComponent = None`, clears
+///   `bAttached` and any stale non-zero `Scene`, sets `Owner = target`, and appends to `target.Components`.
+/// - Direct and archetype-inherited decode skips (`DefStore::is_skipped_or_inherited`) on `SkeletalMesh`
+///   (`HideBoneByName`), `bAttached` (`AttachComponent`), and `bOwnerNoSee` (`SetOwnerNoSee`) refuse write-free as
+///   typed `NotRead`.
+#[test]
+fn attach_component_detaches_nested_skeletal_attachments_and_refuses_decode_skips() {
+    use ow_object::layout::{PropKind, PropertyDecl};
+    use ow_package::testkit::reflect::toy_array_of;
+    use ow_package::testkit::{Export, ints};
+
+    // 1. Nested skeletal `Attachments` + `ParentAnimComponent` cleanup + stale `Scene` clear.
+    let mut x = fx(ParityMode::Off, true);
+    let obj_cls = x.vm.find_class("Engine.Object").unwrap();
+    let skel_base = x.vm.find_class("Engine.SkeletalMeshComponent").unwrap();
+    let att_decl = PropertyDecl::new(x.vm.space.names.intern("Component"), PropKind::Object { class: obj_cls });
+    let att_ty = x.vm.space.classes.define_struct("Engine.Attachment", None, vec![att_decl]).unwrap();
+    let skel_ext_p = vec![
+        PropertyDecl::new(
+            x.vm.space.names.intern("Attachments"),
+            PropKind::Array(Box::new(PropKind::Struct(att_ty))),
+        ),
+        PropertyDecl::new(x.vm.space.names.intern("ParentAnimComponent"), PropKind::Object { class: skel_base }),
+    ];
+    let skel_ext_cls = x.vm.space.classes.define("Test.NestedSkelComp", Some(skel_base), skel_ext_p).unwrap();
+
+    let old_owner = x.obj("Engine.Actor");
+    let new_owner = x.obj("Engine.Actor");
+    let host_skel = x.vm.space.alloc(skel_ext_cls, "HostSkel", None, ow_object::heap::Origin::Runtime).unwrap();
+    let child_skel = x.vm.space.alloc(skel_ext_cls, "ChildSkel", None, ow_object::heap::Origin::Runtime).unwrap();
+    let sibling = x.obj("Engine.SkeletalMeshComponent");
+    let mk_att = |o: ObjRef| Value::Struct(Rc::new(StructValue { ty: att_ty, fields: vec![Value::Object(Some(o))] }));
+    x.set(host_skel, "Attachments", Value::array(vec![mk_att(sibling), mk_att(child_skel)]));
+    x.set(old_owner, "Components", Value::array(vec![Value::Object(Some(host_skel))]));
+    x.set(child_skel, "bAttached", Value::Bool(true));
+    x.set(child_skel, "Owner", Value::Object(Some(old_owner)));
+    x.set(child_skel, "ParentAnimComponent", Value::Object(Some(host_skel)));
+    x.with_scene(child_skel);
+
+    attach_component(&mut x.vm, new_owner, Some(child_skel)).unwrap();
+    assert_eq!(x.get(host_skel, "Attachments"), Value::array(vec![mk_att(sibling)]), "removed from nested Attachments");
+    assert_eq!(x.get(child_skel, "ParentAnimComponent"), Value::Object(None), "ParentAnimComponent cleared");
+    assert_eq!(x.get(child_skel, "bAttached"), Value::Bool(false));
+    assert!(is_zero(&x.get(child_skel, "Scene"), "test").unwrap(), "stale Scene cleared on detach");
+    assert_eq!(x.get(child_skel, "Owner"), Value::Object(Some(new_owner)));
+    assert_eq!(x.get(new_owner, "Components"), Value::array(vec![Value::Object(Some(child_skel))]));
+
+    // 2. Direct & archetype-inherited decode skips on SkeletalMesh, bAttached, and bOwnerNoSee -> NotRead!
+    let dir = std::env::temp_dir().join(format!(
+        "ow-inventory-attach-skips-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let pkg = {
+        let mut t = ScriptToy::with_imports(&IMPORTS);
+        let obj = t.class("Object", 0);
+        let ptr = toy_struct(&mut t, obj, "Pointer", None);
+        t.prop("Int", ptr, "Dummy", 0, 0);
+        let actor_c = t.class("Actor", obj);
+        t.prop("Bool", actor_c, "bDeleteMe", 0, 0);
+        toy_array_of(&mut t, actor_c, "Components", "Object", obj);
+        let comp_c = t.class("SkeletalMeshComponent", obj);
+        t.prop("Object", comp_c, "SkeletalMesh", 0, obj);
+        t.prop("Object", comp_c, "Owner", 0, actor_c);
+        t.prop("Struct", comp_c, "Scene", 0, ptr);
+        t.prop("Bool", comp_c, "bAttached", 0, 0);
+        t.prop("Bool", comp_c, "bNeedsReattach", 0, 0);
+        t.prop("Bool", comp_c, "bNeedsUpdateTransform", 0, 0);
+        t.prop("Bool", comp_c, "bOwnerNoSee", 0, 0);
+
+        let mut add_pair = |name: &str, prop_name: &str| {
+            let mut body = ints(&[0]);
+            body.extend(t.p.tag(prop_name, "IntProperty", &ints(&[1, 2])));
+            body.extend_from_slice(&t.none);
+            let arch = t.p.add_export(comp_c, &format!("{name}_Direct"), body);
+            let mut child_body = ints(&[0]);
+            child_body.extend_from_slice(&t.none);
+            let mut child = Export::new(comp_c, &format!("{name}_Inherited"), child_body);
+            child.archetype = arch;
+            t.p.add_export_with(child);
+        };
+        add_pair("SkipMesh", "SkeletalMesh");
+        add_pair("SkipAttached", "bAttached");
+        add_pair("SkipNoSee", "bOwnerNoSee");
+        t.build()
+    };
+    let defs = DefStore::from_synthetic(&dir, &[("Engine.upk", pkg.as_slice())], IdentityPolicy::FirstInScanOrder, ParityMode::Off).unwrap();
+    let mut vm = Vm::new(ObjectSpace::new(), defs, Rc::new(AttributeSystem::new_empty()), ParityMode::Off);
+    add_empty_scene(&mut vm).unwrap();
+    let actor_cls = vm.find_class("Engine.Actor").unwrap();
+    let actor = vm.space.alloc(actor_cls, "A", None, ow_object::heap::Origin::Runtime).unwrap();
+    let bone = vm.space.names.intern("Arm");
+    for suffix in ["Direct", "Inherited"] {
+        let c_mesh = vm.defs.find(&mut vm.space, &ow_core::ObjectPath::parse(&format!("Engine.SkipMesh_{suffix}")).unwrap()).unwrap().unwrap();
+        let err = hide_bone_by_name(&mut vm, c_mesh, bone, 0).unwrap_err();
+        assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead && n.what.contains("SkeletalMesh")), "{suffix}: {err:?}");
+
+        let c_att = vm.defs.find(&mut vm.space, &ow_core::ObjectPath::parse(&format!("Engine.SkipAttached_{suffix}")).unwrap()).unwrap().unwrap();
+        let err = attach_component(&mut vm, actor, Some(c_att)).unwrap_err();
+        assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead && n.what.contains("bAttached")), "{suffix}: {err:?}");
+
+        let c_ns = vm.defs.find(&mut vm.space, &ow_core::ObjectPath::parse(&format!("Engine.SkipNoSee_{suffix}")).unwrap()).unwrap().unwrap();
+        let err = plan_owner_no_see(&vm, c_ns, true, "SetOwnerNoSee").unwrap_err();
+        assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead && n.what.contains("bOwnerNoSee")), "{suffix}: {err:?}");
+    }
+    drop(vm);
+    let _ = std::fs::remove_dir_all(&dir);
+}

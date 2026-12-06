@@ -75,7 +75,8 @@ pub use ow_world::world::component_setters::{
     set_light_environment,
 };
 use ow_world::world::component_setters::{
-    REATTACH_FIELDS, Slots, Want, apply_flag, bool_of, declared, fits, is_zero, plan_flag, reattach_check, schemas,
+    REATTACH_FIELDS, Slots, Want, apply_flag, bool_of, check_not_skipped, declared, fits, is_zero, plan_flag,
+    reattach_check, schemas,
 };
 
 pub mod particle_activation;
@@ -172,6 +173,7 @@ pub fn hide_bone_by_name(vm: &mut Vm, component: ObjRef, bone: NameId, phys_body
     if bone_text.eq_ignore_ascii_case("None") {
         return Ok(());
     }
+    check_not_skipped(vm, component, SKELETAL_MESH, WHAT, RECORD)?;
     let Some(mesh) = object_of(&required(vm, component, SKELETAL_MESH, WHAT)?, WHAT)? else {
         return Ok(());
     };
@@ -181,6 +183,7 @@ pub fn hide_bone_by_name(vm: &mut Vm, component: ObjRef, bone: NameId, phys_body
     };
     if phys_body_option != 0 {
         schemas(vm, component, &[("PhysicsAssetInstance", Want::Object)], WHAT)?;
+        check_not_skipped(vm, component, "PhysicsAssetInstance", WHAT, RECORD)?;
         if object_of(&required(vm, component, "PhysicsAssetInstance", WHAT)?, WHAT)?.is_some() {
             return Err(NotYet::layer_absent(HIDE_BONE_PHYSICS, PHYSICS_LAYER, RECORD).into());
         }
@@ -201,6 +204,7 @@ pub fn hide_bone_by_name(vm: &mut Vm, component: ObjRef, bone: NameId, phys_body
             ));
         }
     }
+    check_not_skipped(vm, component, "BoneVisibilityStates", WHAT, RECORD)?;
     let cur_vis = required(vm, component, "BoneVisibilityStates", WHAT)?;
     let cur_elems = cur_vis
         .elements()
@@ -251,6 +255,7 @@ pub fn hide_bone_by_name(vm: &mut Vm, component: ObjRef, bone: NameId, phys_body
                 ),
             ));
         }
+        check_not_skipped(vm, component, "SpaceBases", WHAT, RECORD)?;
         let sb = required(vm, component, "SpaceBases", WHAT)?;
         let elems = sb
             .elements()
@@ -332,6 +337,7 @@ pub fn attach_plan(vm: &Vm, actor: ObjRef, component: Option<ObjRef>) -> Result<
         return Ok(None);
     }
     schemas(vm, actor, &[("bDeleteMe", Want::Bool)], WHAT)?;
+    check_not_skipped(vm, actor, "bDeleteMe", WHAT, RECORD)?;
     if bool_of(&required(vm, actor, "bDeleteMe", WHAT)?, "bDeleteMe", WHAT)? {
         return Ok(None);
     }
@@ -341,24 +347,38 @@ pub fn attach_plan(vm: &Vm, actor: ObjRef, component: Option<ObjRef>) -> Result<
     // The record is published after the writes: the layer must not be borrowed (review r1 of #643, item 3).
     ow_world::actors::record_ready(vm)?;
     schemas(vm, component, &[("bAttached", Want::Bool)], WHAT)?;
+    check_not_skipped(vm, component, "bAttached", WHAT, RECORD)?;
     let was_attached = bool_of(&required(vm, component, "bAttached", WHAT)?, "bAttached", WHAT)?;
     let fields = [("bNeedsReattach", Want::Bool), ("bNeedsUpdateTransform", Want::Bool), ("Owner", Want::Object)];
     schemas(vm, component, &fields, WHAT)?;
     schemas(vm, actor, &[("Components", Want::Array)], WHAT)?;
+    check_not_skipped(vm, actor, "Components", WHAT, RECORD)?;
 
     // When `bAttached` is already set (`NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md` §1.2; UNVERIFIED):
-    // detach from any prior `Owner` (removing all copies from `old_owner.Components`) and clear `bAttached` before
-    // proceeding with the empty-scene attach writes.
+    // detach from any prior `Owner` (`Owner.Components` plus nested `SkeletalMeshComponent.Attachments` +
+    // `ParentAnimComponent` cleanup), clear `bAttached` and any stale `Scene`, then run the empty-scene attach writes.
     let mut plan: Vec<AttachWrite> = Vec::new();
     let mut list = match required(vm, actor, "Components", WHAT)? {
         Value::Array(a) => a.as_ref().clone(),
         other => return Err(bad(WHAT, format!("Components holds {}, not an array", other.kind_name()))),
     };
+    let is_skel_mesh = |o: ObjRef| -> Result<bool, VmError> {
+        let cls = vm.space.heap.get(o)?.class;
+        Ok(vm
+            .space
+            .classes
+            .by_path("Engine.SkeletalMeshComponent")
+            .is_some_and(|s| vm.space.classes.is_child_of(cls, s)))
+    };
+    let is_unloaded_or_short = |o: ObjRef| -> Result<bool, VmError> {
+        let ox = vm.space.heap.get(o)?;
+        let short = vm.space.classes.get_layout(ox.class).is_some_and(|l| ox.slots.len() < l.slot_count() as usize);
+        Ok(vm.defs.is_unloaded(&vm.space, o) || vm.defs.is_failed(&vm.space, o) || short)
+    };
     if was_attached {
+        check_not_skipped(vm, component, "Owner", WHAT, RECORD)?;
         if let Some(old_owner) = object_of(&required(vm, component, "Owner", WHAT)?, WHAT)? {
-            let ox = vm.space.heap.get(old_owner)?;
-            let short = vm.space.classes.get_layout(ox.class).is_some_and(|l| ox.slots.len() < l.slot_count() as usize);
-            if vm.defs.is_unloaded(&vm.space, old_owner) || vm.defs.is_failed(&vm.space, old_owner) || short {
+            if is_unloaded_or_short(old_owner)? {
                 return Err(NotYet::layer_absent(
                     "Actor.AttachComponent: prior owner is not loaded (a load is a write)",
                     DEFS_LAYER,
@@ -366,21 +386,125 @@ pub fn attach_plan(vm: &Vm, actor: ObjRef, component: Option<ObjRef>) -> Result<
                 )
                 .into());
             }
+            let mut candidate_skels: Vec<ObjRef> = Vec::new();
+            let mut seen_skels = ow_core::DetSet::new();
+            let mut collect_skels = |items: &[Value]| -> Result<(), VmError> {
+                for item in items {
+                    if let Value::Object(Some(cand)) = *item
+                        && cand != component
+                        && is_skel_mesh(cand)?
+                        && seen_skels.insert(cand)
+                    {
+                        candidate_skels.push(cand);
+                    }
+                }
+                Ok(())
+            };
             if old_owner == actor {
+                collect_skels(&list)?;
                 list.retain(|v| *v != Value::Object(Some(component)));
             } else {
                 schemas(vm, old_owner, &[("Components", Want::Array)], WHAT)?;
+                check_not_skipped(vm, old_owner, "Components", WHAT, RECORD)?;
                 let mut old_list = match required(vm, old_owner, "Components", WHAT)? {
                     Value::Array(a) => a.as_ref().clone(),
                     other => return Err(bad(WHAT, format!("prior Owner.Components holds {}, not an array", other.kind_name()))),
                 };
+                collect_skels(&old_list)?;
                 old_list.retain(|v| *v != Value::Object(Some(component)));
                 plan.push((old_owner, "Components", Value::array(old_list)));
+            }
+            let old_owner_cls = vm.space.heap.get(old_owner)?.class;
+            if vm.space.prop(old_owner_cls, "AllComponents").is_some() {
+                schemas(vm, old_owner, &[("AllComponents", Want::Array)], WHAT)?;
+                check_not_skipped(vm, old_owner, "AllComponents", WHAT, RECORD)?;
+                let all_list = match required(vm, old_owner, "AllComponents", WHAT)? {
+                    Value::Array(a) => a.as_ref().clone(),
+                    other => {
+                        return Err(bad(
+                            WHAT,
+                            format!("prior Owner.AllComponents holds {}, not an array", other.kind_name()),
+                        ));
+                    }
+                };
+                collect_skels(&all_list)?;
+            }
+            // Nested skeletal attachment cleanup (`NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md` §1.2):
+            // remove `component` from any prior owner's `SkeletalMeshComponent.Attachments` and clear
+            // `ParentAnimComponent = None` when `component` is itself a `SkeletalMeshComponent`.
+            let mut detached_from_skel = false;
+            for skel in candidate_skels {
+                if is_unloaded_or_short(skel)? {
+                    return Err(NotYet::layer_absent(
+                        "Actor.AttachComponent: prior owner skeletal mesh component is not loaded (a load is a write)",
+                        DEFS_LAYER,
+                        RECORD,
+                    )
+                    .into());
+                }
+                let skel_cls = vm.space.heap.get(skel)?.class;
+                if vm.space.prop(skel_cls, "Attachments").is_none() {
+                    continue;
+                }
+                schemas(vm, skel, &[("Attachments", Want::Array)], WHAT)?;
+                check_not_skipped(vm, skel, "Attachments", WHAT, RECORD)?;
+                let att_val = required(vm, skel, "Attachments", WHAT)?;
+                let att_elems = att_val
+                    .elements()
+                    .ok_or_else(|| bad(WHAT, format!("Attachments holds {}, not an array", att_val.kind_name())))?;
+                let mut kept = Vec::with_capacity(att_elems.len());
+                let mut found = false;
+                for entry in att_elems {
+                    let s = entry
+                        .as_struct()
+                        .ok_or_else(|| bad(WHAT, format!("Attachments entry holds {}, not a struct", entry.kind_name())))?;
+                    let layout = vm
+                        .space
+                        .classes
+                        .struct_layout(s.ty)
+                        .ok_or_else(|| bad(WHAT, "Attachments entry struct has no layout"))?;
+                    let Some((ci, d)) = vm.space.names.find("Component").and_then(|id| layout.field(id)) else {
+                        return Err(bad(WHAT, "Attachments entry struct declares no Component field"));
+                    };
+                    if d.array_dim != 1 || !matches!(d.kind, ow_object::layout::PropKind::Object { .. }) {
+                        return Err(bad(
+                            WHAT,
+                            format!("Attachment.Component is declared as {:?}[{}], not an object", d.kind, d.array_dim),
+                        ));
+                    }
+                    match s.fields.get(ci as usize) {
+                        Some(Value::Object(Some(o))) if *o == component => found = true,
+                        Some(Value::Object(_)) | Some(Value::None) => kept.push(entry.clone()),
+                        other => return Err(bad(WHAT, format!("Attachment.Component holds {other:?}, not an object"))),
+                    }
+                }
+                if found {
+                    detached_from_skel = true;
+                    plan.push((skel, "Attachments", Value::array(kept)));
+                }
+            }
+            if detached_from_skel && is_skel_mesh(component)? {
+                let comp_cls = vm.space.heap.get(component)?.class;
+                if vm.space.prop(comp_cls, "ParentAnimComponent").is_some() {
+                    schemas(vm, component, &[("ParentAnimComponent", Want::Object)], WHAT)?;
+                    check_not_skipped(vm, component, "ParentAnimComponent", WHAT, RECORD)?;
+                    plan.push((component, "ParentAnimComponent", Value::Object(None)));
+                }
+            }
+            let comp_cls = vm.space.heap.get(component)?.class;
+            if vm.space.prop(comp_cls, "Scene").is_some() {
+                schemas(vm, component, &[("Scene", Want::Struct)], WHAT)?;
+                check_not_skipped(vm, component, "Scene", WHAT, RECORD)?;
+                if !is_zero(&required(vm, component, "Scene", WHAT)?, WHAT)? {
+                    let scene_kind = declared(vm, component, "Scene", WHAT)?;
+                    plan.push((component, "Scene", vm.space.classes.zero_value(&scene_kind)));
+                }
             }
         } else {
             let comp_cls = vm.space.heap.get(component)?.class;
             if vm.space.prop(comp_cls, "Scene").is_some() {
                 schemas(vm, component, &[("Scene", Want::Struct)], WHAT)?;
+                check_not_skipped(vm, component, "Scene", WHAT, RECORD)?;
                 if !is_zero(&required(vm, component, "Scene", WHAT)?, WHAT)? {
                     return Err(NotYet::layer_absent(REATTACH_SCENE, SCENE_RENDER_LAYER, RECORD).into());
                 }
