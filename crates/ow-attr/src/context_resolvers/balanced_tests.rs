@@ -151,3 +151,44 @@ fn balanced_actor_needs_the_store_and_a_known_ancestry() {
 fn the_interface_path_is_the_one_read_from_the_packages() {
     assert_eq!(BALANCED_ACTOR_INTERFACE, "Engine.IBalancedActor");
 }
+
+/// Regression: inside a `load_free` scope, `implements_interface` must NOT call `CodeIndex::implements` (which
+/// lazily resolves uncached interface-table entries); an unresolved interface-table entry refuses `NotRead` and
+/// stays unresolved afterwards.
+#[test]
+fn load_free_balanced_actor_refuses_uncached_interface_entry_without_resolving() {
+    let (mut s, dir) = scene_with_store(ParityMode::Off, true, "load-free-uncached");
+    let r = registered(&mut s, RESOLVER, vec![]);
+    let _iface_obj = package_object(&mut s, "IBalancedActor");
+    let balanced = package_object(&mut s, "TestBalanced");
+    let balanced_cls = s.w.space.heap.get(balanced).unwrap().class;
+    let iface_cls = s.w.space.classes.by_path(BALANCED_ACTOR_INTERFACE).unwrap();
+    let (balanced_k, iface_k) = {
+        let code = s.w.defs.as_ref().unwrap().code();
+        (code.key_of(balanced_cls).unwrap(), code.key_of(iface_cls).unwrap())
+    };
+    assert!(
+        s.w.defs
+            .as_ref()
+            .unwrap()
+            .code()
+            .implements_resolved_chain(balanced_k, iface_k)
+            .is_err(),
+        "TestBalanced interface table must start unresolved"
+    );
+
+    let loads_before = s.w.defs.as_ref().unwrap().load_transitions();
+    let res = crate::eval::load_free("test", || walk(&s.sys, &[Some(r)], Some(balanced), &mut s.w));
+    assert_eq!(missing(res), Missing::NotRead);
+    assert_eq!(s.w.defs.as_ref().unwrap().load_transitions(), loads_before);
+    assert!(
+        s.w.defs
+            .as_ref()
+            .unwrap()
+            .code()
+            .implements_resolved_chain(balanced_k, iface_k)
+            .is_err(),
+        "load_free refusal must leave uncached interface-table entry unresolved"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

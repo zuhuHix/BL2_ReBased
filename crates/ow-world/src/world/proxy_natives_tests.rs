@@ -348,7 +348,7 @@ fn set_collision_size_refusals_write_nothing() {
     x.set(owner, "bStatic", Value::Bool(true));
     x.set(c, "Owner", Value::Object(Some(owner)));
     let before = x.counters();
-    assert_eq!(not_yet(x.size(a)).0, Missing::NotRead);
+    assert_eq!(not_yet(x.size(a)).0, Missing::LayerAbsent(crate::world::component_setters::SCENE_RENDER_LAYER));
     assert_eq!(x.counters(), before);
     // A mistyped argument: VmError::Script.
     let (b, _) = sized(&mut x, "Engine.Actor");
