@@ -30,7 +30,13 @@ cannot silently fall back to defaults (`ParityMode::Reference` unchanged, zero n
      or no non-`None` entry in `SkelControlNameList`) as no-ops, and refuse active skel-control detach or unknown
      metadata classes with `NotPorted`.
    - **Host boundaries (§§2.4–2.5):** reclassify additive mesh link-up (`LINKUP`) and residency guards (`NOT_LOADED`,
-     `TICK_NODE_NOT_LOADED`) to `NotPorted`, and check `component` residency before reading `Animations`.
+     `TICK_NODE_NOT_LOADED`) to `NotPorted`, route `SkeletalMeshComponent.UpdateAnimations()` in `bone_transform.rs`
+     through `tree_ticks::plan` so both unloaded receivers (`NotPorted`) and decode-skipped `Animations` (`NotRead`)
+     are enforced on the registered native path, require `Engine.AnimNode` ancestry before sequence-family dispatch,
+     compute the notify guard before reading old `AnimSeq` (bypassing `AnimSeq` when guarded while keeping the
+     independent additive lookup intact), dry-run every planned write (`InitTag` and node fields) via
+     `Heap::check_write_in` in `plan`, and use checked `NameTable::get` lookups so foreign `NameId`s return
+     `VmError::Script` write-free instead of panicking.
    - Enforce scalar `array_dim == 1` on declared fields and `Anims`/`AnimBlendInfo`/`AnimInfo` struct fields, and guard
      semantic reads (`declared` and `plan_blend_anims`, including `Anims`, `old_AnimSeq.MetaData`,
      `SkelControlNameList`, and additive preflight `SkelComponent`) with `DefStore::is_skipped_or_inherited` in Off

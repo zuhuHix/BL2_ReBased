@@ -173,6 +173,29 @@ fn declared_schema(vm: &Vm, o: ObjRef, name: &str, want: Want) -> Result<ow_obje
     Ok(p)
 }
 
+/// Scalar field `name` of `o` (enforcing `array_dim == 1` and `want`) plus a dry-run write check of `sample` against
+/// `o`'s backing slots (`Heap::check_write_in`), so `commit` cannot fail after partial writes on partly-slotted objects.
+fn check_writable(
+    vm: &Vm,
+    o: ObjRef,
+    name: &str,
+    want: Want,
+    sample: &Value,
+) -> Result<ow_object::ids::PropId, VmError> {
+    let p = declared_schema(vm, o, name, want)?;
+    vm.space.heap.check_write_in(&vm.space.classes, o, PropAddr::scalar(p), &[], sample)?;
+    Ok(p)
+}
+
+/// Checked name-table lookup (returns `VmError::Script` instead of panicking on a foreign/out-of-range `NameId`).
+fn name_text(vm: &Vm, id: NameId, field: &str) -> Result<String, VmError> {
+    vm.space
+        .names
+        .get(id)
+        .map(|s| s.into_owned())
+        .ok_or_else(|| script(format!("{field} holds unknown NameId {id:?}")))
+}
+
 /// Scalar field `name` of `o` (enforcing `array_dim == 1`, `want`, and `DefStore::is_skipped_or_inherited` in Off),
 /// else `VmError::Script` / `NotRead`; read without a load.
 fn declared(vm: &Vm, o: ObjRef, name: &str, want: Want) -> Result<Value, VmError> {
@@ -399,7 +422,7 @@ fn plan_blend_anims(vm: &Vm, node: ObjRef) -> Result<Value, VmError> {
     let planned = Value::array(entries);
     vm.space
         .heap
-        .check_value(&vm.space.classes, &decl.kind, &planned)
+        .check_write_in(&vm.space.classes, node, PropAddr::scalar(p), &[], &planned)
         .map_err(|e| script(format!("Anims cannot hold the planned values: {e}")))?;
     Ok(planned)
 }
@@ -409,20 +432,28 @@ fn plan_blend_anims(vm: &Vm, node: ObjRef) -> Result<Value, VmError> {
 /// - Looks up the target text without interning; match -> `NotPorted(LINKUP)`.
 fn additive(vm: &Vm, node: ObjRef, kept_name: NameId, guard: bool) -> Result<Option<String>, VmError> {
     let auto = matches!(declared(vm, node, "bAutoGenerateAdditiveSeqName", Want::Bool)?, Value::Bool(true));
-    let own = name_of(&declared(vm, node, "AddAnimSeqName", Want::Name)?);
-    declared_schema(vm, node, "AddAnimSeq", Want::Object)?;
-    declared_schema(vm, node, "AddAnimLinkupIndex", Want::Int)?;
+    let own_val = declared(vm, node, "AddAnimSeqName", Want::Name)?;
+    let own = name_of(&own_val);
+    check_writable(
+        vm,
+        node,
+        "AddAnimSeqName",
+        Want::Name,
+        if auto { &Value::Name(NameId::NONE) } else { &own_val },
+    )?;
+    check_writable(vm, node, "AddAnimSeq", Want::Object, &Value::Object(None))?;
+    check_writable(vm, node, "AddAnimLinkupIndex", Want::Int, &Value::Int(-1))?;
     let reverse = matches!(declared(vm, node, "bReverseAnimSeqSearchOrder", Want::Bool)?, Value::Bool(true));
     let text = if auto {
         if guard {
-            format!("Add_{}", vm.space.names.text(kept_name))
+            format!("Add_{}", name_text(vm, kept_name, "AnimSeqName")?)
         } else {
             AUTO_NAME.to_string()
         }
     } else if own == NameId::NONE {
         return Ok(None);
     } else {
-        vm.space.names.text(own).into_owned()
+        name_text(vm, own, "AddAnimSeqName")?
     };
     let result = auto.then(|| text.clone());
     // The gate, read without a load.
@@ -451,7 +482,7 @@ pub fn plan(vm: &Vm, component: ObjRef) -> Result<Option<Plan>, VmError> {
     };
     require(vm, root, "the tree root")?;
     let tag = int_of(&declared(vm, root, "NodeInitTag", Want::Int)?);
-    declared_schema(vm, component, "InitTag", Want::Int)?;
+    check_writable(vm, component, "InitTag", Want::Int, &Value::Int(tag.wrapping_add(1)))?;
     let ticks = elements(&declared(vm, component, "AnimTickArray", Want::Array)?, "AnimTickArray")?;
     let mut steps = Vec::new();
     for node in ticks.iter().filter_map(object) {
@@ -459,6 +490,10 @@ pub fn plan(vm: &Vm, component: ObjRef) -> Result<Option<Plan>, VmError> {
             return Err(not_ported(TICK_NODE_NOT_LOADED));
         }
         let class = vm.space.heap.get(node)?.class;
+        if !derives_from_path(vm, class, "Engine.AnimNode") {
+            let path = class_path(vm, node)?;
+            return Err(not_ported(per_node_step(&path)));
+        }
         let is_blend_base = derives_from_path(vm, class, BLEND_BASE_SEQUENCE);
         let is_additive = derives_from_path(vm, class, ADDITIVE_SEQUENCE);
         let is_sequence = is_blend_base
@@ -466,24 +501,23 @@ pub fn plan(vm: &Vm, component: ObjRef) -> Result<Option<Plan>, VmError> {
             || derives_from_path(vm, class, "Engine.AnimNodeSequence")
             || derives_from_path(vm, class, "WillowGame.WillowAnimNodeSequence");
         if !is_sequence {
-            if derives_from_path(vm, class, "Engine.AnimNode") {
-                continue;
-            }
-            let path = class_path(vm, node)?;
-            return Err(not_ported(per_node_step(&path)));
+            continue;
         }
         let kept = declared(vm, node, "AnimSeqName", Want::Name)?;
-        let sequence = object(&declared(vm, node, "AnimSeq", Want::Object)?);
-        declared_schema(vm, node, "AnimLinkupIndex", Want::Int)?;
-        let issuing = matches!(declared(vm, node, "bIsIssuingNotifies", Want::Bool)?, Value::Bool(true));
-        declared_schema(vm, node, "CachedNumDesiredBones", Want::Byte)?;
         let kept_name = name_of(&kept);
+        let issuing = matches!(declared(vm, node, "bIsIssuingNotifies", Want::Bool)?, Value::Bool(true));
         let guard = issuing && kept_name != NameId::NONE;
-        if !guard
-            && let Some(seq) = sequence
-        {
-            check_sequence_metadata(vm, node, seq)?;
+        check_writable(vm, node, "AnimSeqName", Want::Name, &kept)?;
+        if !guard {
+            check_writable(vm, node, "AnimSeqName", Want::Name, &Value::Name(NameId::NONE))?;
+            let sequence = object(&declared(vm, node, "AnimSeq", Want::Object)?);
+            check_writable(vm, node, "AnimSeq", Want::Object, &Value::Object(None))?;
+            check_writable(vm, node, "AnimLinkupIndex", Want::Int, &Value::Int(-1))?;
+            if let Some(seq) = sequence {
+                check_sequence_metadata(vm, node, seq)?;
+            }
         }
+        check_writable(vm, node, "CachedNumDesiredBones", Want::Byte, &Value::Byte(0))?;
         let additive = if is_additive { Some(additive(vm, node, kept_name, guard)?) } else { None };
         let blend_anims = if is_blend_base { Some(plan_blend_anims(vm, node)?) } else { None };
         steps.push(SequenceStep { node, kept, reset: !guard, additive, blend_anims });

@@ -1025,3 +1025,467 @@ fn decode_skipped_anims_metadata_skel_control_and_additive_skel_component_refuse
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Sol r1 Finding 1: preflight dry-runs every planned write (`InitTag` and every node field) via `Heap::check_write_in`
+/// so a partly-slotted additive node missing its final `AddAnimLinkupIndex` slot fails in `plan` with zero writes
+/// (`InitTag` and earlier tick-list nodes stay untouched).
+#[test]
+fn sol_r1_partly_slotted_additive_node_fails_write_free_before_commit() {
+    for (label, auto, add_name) in [
+        ("auto-name additive", true, None),
+        ("non-auto None additive", false, None),
+    ] {
+        let mut x = fx();
+        let earlier = x.sequence("Engine.AnimNodeSequence", "EarlierRun");
+        let n = x.additive(auto, add_name);
+        let len = x.vm.space.heap.get(n).unwrap().slots.len();
+        assert!(len > 1, "{label}: additive node must have > 1 slot");
+        // Drop the last slot (`AddAnimLinkupIndex`) while keeping the object non-empty (`resident == true`).
+        x.vm.space.heap.get_mut(n).unwrap().slots.truncate(len - 1);
+        assert!(resident(&x.vm, n).unwrap(), "{label}: partly-slotted node still counts as resident");
+
+        let c = x.component(&[earlier, n]);
+        let before = x.marks();
+        let err = x.update(c).unwrap_err();
+        assert!(matches!(err, VmError::Heap(_)), "{label}: expected Heap error from preflight, got {err:?}");
+        assert_eq!(x.marks(), before, "{label}: zero writes, draws, loads, or interns");
+        assert_eq!(x.get(c, "InitTag"), Value::Int(0), "{label}: InitTag untouched");
+        assert_eq!(x.get(earlier, "AnimLinkupIndex"), Value::Int(5), "{label}: earlier node AnimLinkupIndex untouched");
+        assert_eq!(x.get(earlier, "CachedNumDesiredBones"), Value::Byte(9), "{label}: earlier node bones untouched");
+    }
+}
+
+/// Sol r1 Finding 2: registered native `SkeletalMeshComponent.UpdateAnimations()` routes receiver residency and
+/// `Animations` decode-skip checks through `tree_ticks::plan`:
+/// - an unloaded component receiver returns `NotPorted` (not `NotRead`);
+/// - a component whose `Animations` decode was skipped (leaving `None`) returns `NotRead` write-free instead of
+///   early-returning success.
+#[test]
+fn sol_r1_registered_update_animations_enforces_receiver_residency_and_skipped_animations() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use ow_package::testkit::Export;
+    use ow_package::testkit::reflect::Declarations;
+
+    // Case A: unloaded component receiver through registered `UpdateAnimations` -> `NotPorted`, zero loads/writes.
+    {
+        let mut x = fx();
+        let lazy = x.holder("Node");
+        let before = x.marks();
+        match x.update(lazy) {
+            Err(VmError::NotYet(n)) => {
+                assert_eq!(n.missing, Missing::NotPorted, "unloaded receiver must be NotPorted: {n:?}");
+                assert!(n.what.starts_with(NOT_LOADED), "{n:?}");
+            }
+            other => panic!("expected NotPorted for unloaded component, got {other:?}"),
+        }
+        assert_eq!(x.marks(), before, "unloaded receiver: zero writes/loads/interns");
+        assert!(x.vm.defs.is_unloaded(&x.vm.space, lazy));
+    }
+
+    // Case B: decode-skipped `Animations` (direct and inherited) leaving `None` -> `NotRead` via registered native.
+    static SKIP_ANIM_N: AtomicU32 = AtomicU32::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "ow_tree_ticks_skip_anim_{}_{}",
+        std::process::id(),
+        SKIP_ANIM_N.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let core_pkg = {
+        let mut d = Declarations::new(&[]);
+        let obj = d.cls("Object", 0);
+        d.default_object(obj, "Object");
+        d.build()
+    };
+    let eng_pkg = {
+        let mut d = Declarations::new(&["Array", "Int", "Object"]);
+        let core_imp = d.p.add_import("Core", "Package", 0, "Core");
+        let obj_imp = d.p.add_import("Core", "Class", core_imp, "Object");
+        let comp_cls = d.cls("SkeletalMeshComponent", obj_imp);
+        d.prop("Object", comp_cls, "Animations", obj_imp);
+        d.prop("Int", comp_cls, "InitTag", 0);
+        d.array_of(comp_cls, "AnimTickArray", "Object", obj_imp);
+        d.default_object(comp_cls, "SkeletalMeshComponent");
+        let none = d.none;
+
+        // Type mismatch (`BoolProperty` tag for `ObjectProperty` Animations) causes DefStore to skip Animations,
+        // leaving its slot at `Value::Object(None)`.
+        let mut direct_body = 0i32.to_le_bytes().to_vec();
+        direct_body.extend(d.p.bool_tag("Animations", true));
+        direct_body.extend_from_slice(&none);
+        let direct_idx = d.p.add_export(comp_cls, "CompSkippedAnimations", direct_body);
+
+        let mut inh_body = 0i32.to_le_bytes().to_vec();
+        inh_body.extend_from_slice(&none);
+        let mut inh = Export::new(comp_cls, "CompInheritedSkippedAnimations", inh_body);
+        inh.archetype = direct_idx;
+        d.p.add_export_with(inh);
+
+        let mut clean_body = 0i32.to_le_bytes().to_vec();
+        clean_body.extend_from_slice(&none);
+        d.p.add_export(comp_cls, "CompCleanNoneAnimations", clean_body);
+
+        d.build()
+    };
+    std::fs::write(dir.join("Core.upk"), core_pkg).unwrap();
+    std::fs::write(dir.join("Engine.upk"), eng_pkg).unwrap();
+
+    let defs = DefStore::open(dir.clone(), IdentityPolicy::FirstInScanOrder, ParityMode::Off).unwrap();
+    let mut vm = Vm::new(ObjectSpace::new(), defs, Rc::new(AttributeSystem::new_empty()), ParityMode::Off);
+    let comp_cls = vm.find_class(COMPONENT).unwrap();
+    let func_decl = ow_vm::api::FunctionDecl::native(ObjectPath::parse(UPDATE).unwrap(), UPDATE_ANIMATIONS)
+        .with_owner(comp_cls)
+        .with_params(Vec::<ow_object::layout::PropertyDecl>::new());
+    vm.declare_function(func_decl).unwrap();
+    register(&mut vm).unwrap();
+    let f = vm.find_function(UPDATE).unwrap();
+
+    let direct = vm.defs.find(&mut vm.space, &ObjectPath::parse("Engine.CompSkippedAnimations").unwrap()).unwrap().unwrap();
+    let inherited =
+        vm.defs.find(&mut vm.space, &ObjectPath::parse("Engine.CompInheritedSkippedAnimations").unwrap()).unwrap().unwrap();
+    let clean = vm.defs.find(&mut vm.space, &ObjectPath::parse("Engine.CompCleanNoneAnimations").unwrap()).unwrap().unwrap();
+
+    let p_anim = vm.space.prop(comp_cls, "Animations").unwrap();
+    for (label, comp) in [("direct skipped Animations", direct), ("inherited skipped Animations", inherited)] {
+        assert_eq!(*vm.space.read(comp, PropAddr::scalar(p_anim)).unwrap(), Value::Object(None), "{label}: slot is None");
+        let writes = vm.space.heap.committed_writes();
+        let loads = vm.defs.load_transitions() + vm.class_code_loads();
+        match vm.call(f, Some(comp), vec![]) {
+            Err(VmError::NotYet(n)) => {
+                assert_eq!(n.missing, Missing::NotRead, "{label}: {n:?}");
+                assert!(n.what.contains("Animations"), "{label}: {n:?}");
+            }
+            other => panic!("{label}: expected NotRead, got {other:?}"),
+        }
+        assert_eq!(vm.space.heap.committed_writes(), writes, "{label}: zero writes");
+        assert_eq!(vm.defs.load_transitions() + vm.class_code_loads(), loads, "{label}: zero loads");
+    }
+
+    assert_eq!(vm.call(f, Some(clean), vec![]).unwrap().ret, Value::None, "clean Animations=None succeeds");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Sol r1 Finding 3: when the notify guard holds (`bIsIssuingNotifies && AnimSeqName != None`), old `AnimSeq` is
+/// bypassed (so a decode-skipped `AnimSeq` does NOT fail with `NotRead`), while the independent additive lookup still
+/// runs and unguarded reset still refuses a decode-skipped `AnimSeq` with `NotRead`.
+#[test]
+fn sol_r1_notify_guard_bypasses_decode_skipped_anim_seq_while_keeping_additive_lookup() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use ow_package::testkit::reflect::Declarations;
+
+    static GUARD_SKIP_N: AtomicU32 = AtomicU32::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "ow_tree_ticks_guard_skip_{}_{}",
+        std::process::id(),
+        GUARD_SKIP_N.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let core_pkg = {
+        let mut d = Declarations::new(&[]);
+        let obj = d.cls("Object", 0);
+        d.default_object(obj, "Object");
+        d.build()
+    };
+    let eng_pkg = {
+        let mut d = Declarations::new(&["Array", "Bool", "Byte", "Int", "Name", "Object"]);
+        let core_imp = d.p.add_import("Core", "Package", 0, "Core");
+        let obj_imp = d.p.add_import("Core", "Class", core_imp, "Object");
+
+        let mesh_cls = d.cls("SkeletalMesh", obj_imp);
+        d.default_object(mesh_cls, "SkeletalMesh");
+        let comp_cls = d.cls("SkeletalMeshComponent", obj_imp);
+        d.prop("Object", comp_cls, "Animations", obj_imp);
+        d.prop("Int", comp_cls, "InitTag", 0);
+        d.array_of(comp_cls, "AnimTickArray", "Object", obj_imp);
+        d.prop("Object", comp_cls, "SkeletalMesh", mesh_cls);
+        d.array_of(comp_cls, "AnimSets", "Object", obj_imp);
+        d.default_object(comp_cls, "SkeletalMeshComponent");
+
+        let node_cls = d.cls("AnimNode", obj_imp);
+        d.prop("Object", node_cls, "SkelComponent", comp_cls);
+        d.default_object(node_cls, "AnimNode");
+
+        let tree_cls = d.cls("AnimTree", node_cls);
+        d.prop("Int", tree_cls, "NodeInitTag", 0);
+        d.default_object(tree_cls, "AnimTree");
+
+        let seq_cls = d.cls("AnimSequence", obj_imp);
+        d.prop("Name", seq_cls, "SequenceName", 0);
+        d.array_of(seq_cls, "MetaData", "Object", obj_imp);
+        d.default_object(seq_cls, "AnimSequence");
+
+        let set_cls = d.cls("AnimSet", obj_imp);
+        d.array_of(set_cls, "Sequences", "Object", seq_cls);
+        d.default_object(set_cls, "AnimSet");
+
+        let anim_seq_node = d.cls("AnimNodeSequence", node_cls);
+        d.prop("Name", anim_seq_node, "AnimSeqName", 0);
+        d.prop("Object", anim_seq_node, "AnimSeq", seq_cls);
+        d.prop("Int", anim_seq_node, "AnimLinkupIndex", 0);
+        d.prop("Bool", anim_seq_node, "bIsIssuingNotifies", 0);
+        d.prop("Byte", anim_seq_node, "CachedNumDesiredBones", 0);
+        d.prop("Bool", anim_seq_node, "bReverseAnimSeqSearchOrder", 0);
+        d.default_object(anim_seq_node, "AnimNodeSequence");
+
+        let none = d.none;
+        let mut t_body = 0i32.to_le_bytes().to_vec();
+        t_body.extend(d.p.int_tag("NodeInitTag", 7));
+        t_body.extend_from_slice(&none);
+        d.p.add_export(tree_cls, "CleanTree", t_body);
+
+        // Plain AnimNodeSequence with skipped AnimSeq (BoolProperty tag on ObjectProperty).
+        let mut s_body = 0i32.to_le_bytes().to_vec();
+        s_body.extend(d.p.bool_tag("AnimSeq", true));
+        s_body.extend(d.p.bool_tag("bIsIssuingNotifies", true));
+        s_body.extend(d.p.int_tag("AnimLinkupIndex", 5));
+        s_body.extend_from_slice(&none);
+        d.p.add_export(anim_seq_node, "PlainSkippedAnimSeq", s_body);
+
+        d.build()
+    };
+    let willow_pkg = {
+        let mut d = Declarations::new(&["Bool", "Int", "Name", "Object"]);
+        let eng_imp = d.p.add_import("Core", "Package", 0, "Engine");
+        let seq_node_imp = d.p.add_import("Core", "Class", eng_imp, "AnimNodeSequence");
+        let seq_imp = d.p.add_import("Core", "Class", eng_imp, "AnimSequence");
+
+        let add_cls = d.cls("WillowAnimNodeSequenceAdditiveBlend", seq_node_imp);
+        d.prop("Bool", add_cls, "bAutoGenerateAdditiveSeqName", 0);
+        d.prop("Name", add_cls, "AddAnimSeqName", 0);
+        d.prop("Object", add_cls, "AddAnimSeq", seq_imp);
+        d.prop("Int", add_cls, "AddAnimLinkupIndex", 0);
+        d.default_object(add_cls, "WillowAnimNodeSequenceAdditiveBlend");
+
+        let none = d.none;
+        // Additive node with skipped AnimSeq, notify guard active, and auto-name enabled.
+        let mut a_body = 0i32.to_le_bytes().to_vec();
+        a_body.extend(d.p.bool_tag("AnimSeq", true));
+        a_body.extend(d.p.bool_tag("bIsIssuingNotifies", true));
+        a_body.extend(d.p.bool_tag("bAutoGenerateAdditiveSeqName", true));
+        a_body.extend(d.p.int_tag("AnimLinkupIndex", 5));
+        a_body.extend_from_slice(&none);
+        d.p.add_export(add_cls, "AddSkippedAnimSeq", a_body);
+
+        d.build()
+    };
+    std::fs::write(dir.join("Core.upk"), core_pkg).unwrap();
+    std::fs::write(dir.join("Engine.upk"), eng_pkg).unwrap();
+    std::fs::write(dir.join("WillowGame.upk"), willow_pkg).unwrap();
+
+    let defs = DefStore::open(dir.clone(), IdentityPolicy::FirstInScanOrder, ParityMode::Off).unwrap();
+    let mut vm = Vm::new(ObjectSpace::new(), defs, Rc::new(AttributeSystem::new_empty()), ParityMode::Off);
+    let tree = vm.defs.find(&mut vm.space, &ObjectPath::parse("Engine.CleanTree").unwrap()).unwrap().unwrap();
+    let plain = vm.defs.find(&mut vm.space, &ObjectPath::parse("Engine.PlainSkippedAnimSeq").unwrap()).unwrap().unwrap();
+    let additive =
+        vm.defs.find(&mut vm.space, &ObjectPath::parse("WillowGame.AddSkippedAnimSeq").unwrap()).unwrap().unwrap();
+
+    let comp_cls = vm.find_class(COMPONENT).unwrap();
+    let p_anim = vm.space.prop(comp_cls, "Animations").unwrap();
+    let p_ticks = vm.space.prop(comp_cls, "AnimTickArray").unwrap();
+    let p_init = vm.space.prop(comp_cls, "InitTag").unwrap();
+    let p_mesh = vm.space.prop(comp_cls, "SkeletalMesh").unwrap();
+    let p_sets = vm.space.prop(comp_cls, "AnimSets").unwrap();
+
+    let seq_node_cls = vm.find_class("Engine.AnimNodeSequence").unwrap();
+    let p_seq_name = vm.space.prop(seq_node_cls, "AnimSeqName").unwrap();
+    let p_issuing = vm.space.prop(seq_node_cls, "bIsIssuingNotifies").unwrap();
+    let p_linkup = vm.space.prop(seq_node_cls, "AnimLinkupIndex").unwrap();
+    let p_skel_comp = vm.space.prop(seq_node_cls, "SkelComponent").unwrap();
+
+    let kept = Value::Name(vm.space.names.intern("ToyIdle"));
+    vm.space.write(plain, PropAddr::scalar(p_seq_name), kept.clone()).unwrap();
+    vm.space.write(additive, PropAddr::scalar(p_seq_name), kept).unwrap();
+
+    // 1. Guarded plain node with skipped AnimSeq succeeds (old AnimSeq bypassed).
+    let comp = vm.space.alloc(comp_cls, "Comp1", None, ow_object::heap::Origin::Runtime).unwrap();
+    vm.space.write(comp, PropAddr::scalar(p_anim), Value::Object(Some(tree))).unwrap();
+    vm.space.write(comp, PropAddr::scalar(p_ticks), Value::array(vec![Value::Object(Some(plain))])).unwrap();
+    let p = plan(&vm, comp).unwrap().unwrap();
+    commit(&mut vm, comp, p).unwrap();
+    assert_eq!(*vm.space.read(comp, PropAddr::scalar(p_init)).unwrap(), Value::Int(8));
+    assert_eq!(*vm.space.read(plain, PropAddr::scalar(p_linkup)).unwrap(), Value::Int(5), "AnimLinkupIndex preserved");
+
+    // 2. Guarded additive node with skipped AnimSeq bypasses AnimSeq AND still runs its independent additive lookup.
+    let comp2 = vm.space.alloc(comp_cls, "Comp2", None, ow_object::heap::Origin::Runtime).unwrap();
+    let mesh_cls = vm.find_class("Engine.SkeletalMesh").unwrap();
+    let mesh = vm.space.alloc(mesh_cls, "Mesh", None, ow_object::heap::Origin::Runtime).unwrap();
+    let seq_cls = vm.find_class("Engine.AnimSequence").unwrap();
+    let add_seq = vm.space.alloc(seq_cls, "AddSeq", None, ow_object::heap::Origin::Runtime).unwrap();
+    let p_seq_seqname = vm.space.prop(seq_cls, "SequenceName").unwrap();
+    let add_target = Value::Name(vm.space.names.intern("Add_ToyIdle"));
+    vm.space.write(add_seq, PropAddr::scalar(p_seq_seqname), add_target).unwrap();
+    let set_cls = vm.find_class("Engine.AnimSet").unwrap();
+    let set = vm.space.alloc(set_cls, "Set", None, ow_object::heap::Origin::Runtime).unwrap();
+    let p_sequences = vm.space.prop(set_cls, "Sequences").unwrap();
+    vm.space.write(set, PropAddr::scalar(p_sequences), Value::array(vec![Value::Object(Some(add_seq))])).unwrap();
+    vm.space.write(comp2, PropAddr::scalar(p_anim), Value::Object(Some(tree))).unwrap();
+    vm.space.write(comp2, PropAddr::scalar(p_ticks), Value::array(vec![Value::Object(Some(additive))])).unwrap();
+    vm.space.write(comp2, PropAddr::scalar(p_mesh), Value::Object(Some(mesh))).unwrap();
+    vm.space.write(comp2, PropAddr::scalar(p_sets), Value::array(vec![Value::Object(Some(set))])).unwrap();
+    vm.space.write(additive, PropAddr::scalar(p_skel_comp), Value::Object(Some(comp2))).unwrap();
+    match plan(&vm, comp2) {
+        Err(VmError::NotYet(n)) => {
+            assert_eq!(n.missing, Missing::NotPorted, "additive lookup still runs under guard: {n:?}");
+            assert_eq!(&*n.what, LINKUP);
+        }
+        other => panic!("expected NotPorted(LINKUP) from additive lookup under guard, got {other:?}"),
+    }
+
+    // 3. Unguarded plain node with skipped AnimSeq refuses write-free with NotRead.
+    vm.space.write(plain, PropAddr::scalar(p_issuing), Value::Bool(false)).unwrap();
+    match plan(&vm, comp) {
+        Err(VmError::NotYet(n)) => {
+            assert_eq!(n.missing, Missing::NotRead, "unguarded skipped AnimSeq must be NotRead: {n:?}");
+            assert!(n.what.contains("AnimSeq"), "{n:?}");
+        }
+        other => panic!("expected NotRead for unguarded skipped AnimSeq, got {other:?}"),
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Sol r1 Finding 4: sequence-named classes whose superclass chain never reaches `Engine.AnimNode` must return
+/// `NotPorted` instead of entering the sequence reset path.
+#[test]
+fn sol_r1_sequence_named_class_outside_anim_node_refuses_not_ported() {
+    use ow_object::layout::{PropKind, PropertyDecl};
+
+    for fake_path in [
+        "Engine.AnimNodeSequence",
+        "WillowGame.WillowAnimNodeSequence",
+        "Engine.AnimNodeSequenceBlendBase",
+        "WillowGame.WillowAnimNodeSequenceAdditiveBlend",
+    ] {
+        let mut space = ObjectSpace::new();
+        let obj_cls = space.classes.define("Core.Object", None, vec![]).unwrap();
+        let comp_cls = space
+            .classes
+            .define(
+                COMPONENT,
+                Some(obj_cls),
+                vec![
+                    PropertyDecl::new(space.names.intern("Animations"), PropKind::Object { class: obj_cls }),
+                    PropertyDecl::new(space.names.intern("InitTag"), PropKind::Int),
+                    PropertyDecl::new(
+                        space.names.intern("AnimTickArray"),
+                        PropKind::Array(Box::new(PropKind::Object { class: obj_cls })),
+                    ),
+                ],
+            )
+            .unwrap();
+        let anim_node_cls = space
+            .classes
+            .define(
+                "Engine.AnimNode",
+                Some(obj_cls),
+                vec![PropertyDecl::new(space.names.intern("NodeInitTag"), PropKind::Int)],
+            )
+            .unwrap();
+        let tree_cls = space.classes.define("Engine.AnimTree", Some(anim_node_cls), vec![]).unwrap();
+        // Fake sequence-named class directly inheriting Core.Object (NOT Engine.AnimNode).
+        let fake_cls = space
+            .classes
+            .define(
+                fake_path,
+                Some(obj_cls),
+                vec![
+                    PropertyDecl::new(space.names.intern("AnimSeqName"), PropKind::Name),
+                    PropertyDecl::new(space.names.intern("AnimSeq"), PropKind::Object { class: obj_cls }),
+                    PropertyDecl::new(space.names.intern("AnimLinkupIndex"), PropKind::Int),
+                    PropertyDecl::new(space.names.intern("bIsIssuingNotifies"), PropKind::Bool),
+                    PropertyDecl::new(space.names.intern("CachedNumDesiredBones"), PropKind::Byte { enum_: None }),
+                ],
+            )
+            .unwrap();
+
+        let root = space.alloc(tree_cls, "Root", None, ow_object::heap::Origin::Runtime).unwrap();
+        let fake = space.alloc(fake_cls, "FakeSeq", None, ow_object::heap::Origin::Runtime).unwrap();
+        let comp = space.alloc(comp_cls, "Comp", None, ow_object::heap::Origin::Runtime).unwrap();
+        let p_anim = space.prop(comp_cls, "Animations").unwrap();
+        let p_ticks = space.prop(comp_cls, "AnimTickArray").unwrap();
+        let p_init = space.prop(comp_cls, "InitTag").unwrap();
+        space.write(comp, PropAddr::scalar(p_anim), Value::Object(Some(root))).unwrap();
+        space.write(comp, PropAddr::scalar(p_ticks), Value::array(vec![Value::Object(Some(fake))])).unwrap();
+
+        let vm = Vm::new(space, DefStore::new_empty(), Rc::new(AttributeSystem::new_empty()), ParityMode::Off);
+        let writes = vm.space.heap.committed_writes();
+        match plan(&vm, comp) {
+            Err(VmError::NotYet(n)) => {
+                assert_eq!(n.missing, Missing::NotPorted, "{fake_path}: {n:?}");
+                assert_eq!(&*n.what, per_node_step(fake_path));
+            }
+            other => panic!("{fake_path}: expected NotPorted, got {other:?}"),
+        }
+        assert_eq!(vm.space.heap.committed_writes(), writes, "{fake_path}: write-free");
+        assert_eq!(*vm.space.read(comp, PropAddr::scalar(p_init)).unwrap(), Value::Int(0), "{fake_path}: InitTag untouched");
+    }
+}
+
+/// Sol r1 Finding 5: an out-of-range / foreign `NameId` in guarded additive auto-naming (`AnimSeqName`), non-auto
+/// `AddAnimSeqName`, or `AnimSequence.SequenceName` returns `VmError::Script` in preflight with zero writes instead of
+/// panicking in `NameTable::text`.
+#[test]
+fn sol_r1_foreign_name_id_in_additive_preflight_returns_script_error_without_panic() {
+    let make_foreign = |vm: &Vm| {
+        let mut other = ow_object::names::NameTable::new();
+        let mut id = NameId::NONE;
+        for i in 0..=vm.space.names.len() + 32 {
+            id = other.intern(&format!("Foreign{i}Name"));
+        }
+        assert!(vm.space.names.get(id).is_none(), "foreign NameId must be out-of-range for vm's table");
+        id
+    };
+
+    // 1. Guarded auto-name path (`bAutoGenerateAdditiveSeqName = true`, `bIsIssuingNotifies = true`).
+    {
+        let mut x = fx();
+        let n = x.additive(true, None);
+        x.set(n, "bIsIssuingNotifies", Value::Bool(true));
+        let c = x.component(&[n]);
+        let foreign = make_foreign(&x.vm);
+        x.set(n, "AnimSeqName", Value::Name(foreign));
+        assert!(x.vm.space.names.get(foreign).is_none());
+        let before = x.marks();
+        let msg = script(x.update(c));
+        assert!(msg.contains("AnimSeqName") && msg.contains("unknown NameId"), "{msg}");
+        assert_eq!(x.marks(), before, "guarded auto-name foreign NameId: zero writes/interns");
+        assert_eq!(x.get(c, "InitTag"), Value::Int(0), "InitTag untouched");
+    }
+
+    // 2. Non-auto path (`bAutoGenerateAdditiveSeqName = false`, foreign `AddAnimSeqName`).
+    {
+        let mut x = fx();
+        let n = x.additive(false, None);
+        let c = x.component(&[n]);
+        let foreign = make_foreign(&x.vm);
+        x.set(n, "AddAnimSeqName", Value::Name(foreign));
+        assert!(x.vm.space.names.get(foreign).is_none());
+        let before = x.marks();
+        let msg = script(x.update(c));
+        assert!(msg.contains("AddAnimSeqName") && msg.contains("unknown NameId"), "{msg}");
+        assert_eq!(x.marks(), before, "non-auto foreign NameId: zero writes/interns");
+        assert_eq!(x.get(c, "InitTag"), Value::Int(0), "InitTag untouched");
+    }
+
+    // 3. `AnimSequence.SequenceName` holding foreign `NameId` during additive lookup.
+    {
+        let mut x = fx();
+        let n = x.additive(false, Some("ToyAdd"));
+        let c = x.component(&[n]);
+        let set = x.obj("Engine.AnimSet");
+        let seq = x.obj("Engine.AnimSequence");
+        let foreign = make_foreign(&x.vm);
+        x.set(seq, "SequenceName", Value::Name(foreign));
+        x.set(set, "Sequences", Fx::list(&[seq]));
+        x.link(n, c, &[set]);
+        assert!(x.vm.space.names.get(foreign).is_none());
+        let before = x.marks();
+        let msg = script(x.update(c));
+        assert!(msg.contains("SequenceName") && msg.contains("unknown NameId"), "{msg}");
+        assert_eq!(x.marks(), before, "SequenceName foreign NameId: zero writes/interns");
+        assert_eq!(x.get(c, "InitTag"), Value::Int(0), "InitTag untouched");
+    }
+}
