@@ -1073,7 +1073,7 @@ mod tests {
             Err(BalanceError::NotYet(n)) if n.missing == Missing::LayerAbsent("ow-defs")
         ));
 
-        // Unloaded stand-in BalanceModifierDefinition with an empty synthetic DefStore -> NotRead.
+        // Unloaded stand-in BalanceModifierDefinition with an empty synthetic DefStore -> NotPorted (`slotless_refusal`).
         let dir = temp_dir("standin");
         let defs = DefStore::from_synthetic(&dir, &[], IdentityPolicy::default(), ParityMode::Off)
             .unwrap();
@@ -1091,7 +1091,7 @@ mod tests {
         let mut cx = EvalCx::new(&mut world);
         assert!(matches!(
             playthrough_modifier(&mut cx, Playthrough::UVHM),
-            Err(BalanceError::NotYet(n)) if n.missing == Missing::NotRead
+            Err(BalanceError::NotYet(n)) if n.missing == Missing::NotPorted
         ));
         let _ = std::fs::remove_dir_all(&dir);
 
