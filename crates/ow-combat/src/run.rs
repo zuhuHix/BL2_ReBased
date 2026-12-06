@@ -3080,9 +3080,18 @@ impl Run {
             None
         };
         let before = ow_world::pools::Counters::read(&self.world.vm);
+        let timers_before = ow_world::timers::timers_of(&self.world.vm)
+            .ok()
+            .and_then(|t| t.try_borrow().ok().map(|g| g.writes()));
         let pass = ow_world::timers::update_pass(&mut self.world.vm, pawn, delta);
         if let Err(e) = pass {
-            return Err(if ow_world::pools::Counters::read(&self.world.vm) != before {
+            let timers_changed = timers_before.is_some_and(|tb| {
+                ow_world::timers::timers_of(&self.world.vm)
+                    .ok()
+                    .and_then(|t| t.try_borrow().ok().map(|g| g.writes() != tb))
+                    .unwrap_or(false)
+            });
+            return Err(if timers_changed || ow_world::pools::Counters::read(&self.world.vm) != before {
                 match e {
                     VmError::NotYet(n) => VmError::NotYet(n.after_partial_writes()),
                     other => other,

@@ -1401,15 +1401,91 @@ fn a_due_timer_with_a_negative_rate_is_not_yet() {
         assert_eq!(xl.timer_rate(pl, "Ping"), -2.0);
 
         // 4. Looping positive rate with Count / Rate >= 2^31: CVTTSS2SI returns i32::MIN <= 0 -> 0 callbacks (no hang),
-        //    Count updated by `Count - (i32::MIN as f32) * Rate`, entry stays.
+        //    Count updated by `Count - (i32::MIN as f32) * Rate`, entry stays. Using Count = 1.0 and Rate = 2^-31 makes
+        //    the adjusted count exactly 2.0 (unlike 1e-30 where 0.1 - (-2^31)*1e-30 rounds back to 0.1).
         let mut y = fx();
         let q = y.spawn("Probe");
-        y.set_timer(q, 1e-30, true, "Ping", None);
-        y.w.tick(0.1).unwrap();
+        let rate = 1.0_f32 / 2_147_483_648.0_f32; // exact 2^-31 in f32
+        y.set_timer(q, rate, true, "Ping", None);
+        y.w.tick(1.0).unwrap();
         assert_eq!(y.noted(q), Vec::<i32>::new(), "CVTTSS2SI i32::MIN fires 0 callbacks without hanging");
-        let expected = 0.1f32 - (i32::MIN as f32) * 1e-30f32;
-        assert_eq!(y.timer_count(q, "Ping"), expected);
-        assert_eq!(y.timer_rate(q, "Ping"), 1e-30);
+        assert_eq!(y.timer_count(q, "Ping"), 2.0);
+        assert_eq!(y.timer_rate(q, "Ping"), rate);
+
+        // 5. ParityMode::Reference preserves base preflight and NotRead refusals write-free for negative rates and
+        //    overflowing loops.
+        let mut xr = fx_in(true, ParityMode::Reference);
+        let pr = xr.spawn("Probe");
+        xr.set_timer(pr, -1.0, false, "Ping", None);
+        let err_neg = crate::timers::update_pass(&mut xr.w.vm, pr, 0.1).unwrap_err();
+        assert!(
+            matches!(&err_neg, VmError::NotYet(n) if n.missing == Missing::NotRead),
+            "Reference negative rate must stay NotRead, got {err_neg:?}"
+        );
+        assert_eq!(xr.noted(pr), Vec::<i32>::new(), "Reference negative rate must not fire");
+        assert_eq!(xr.timer_count(pr, "Ping"), 0.0, "Reference negative rate preflight must be write-free");
+
+        let mut yr = fx_in(true, ParityMode::Reference);
+        let qr = yr.spawn("Probe");
+        yr.set_timer(qr, rate, true, "Ping", None);
+        let err_ovf = crate::timers::update_pass(&mut yr.w.vm, qr, 1.0).unwrap_err();
+        assert!(
+            matches!(&err_ovf, VmError::NotYet(n) if n.missing == Missing::NotRead),
+            "Reference overflowing loop must stay NotRead, got {err_ovf:?}"
+        );
+        assert_eq!(yr.noted(qr), Vec::<i32>::new());
+        assert_eq!(yr.timer_count(qr, "Ping"), 0.0, "Reference overflowing loop preflight must be write-free");
+
+        // 6. Off read-only target validation catches a malformed later target before advancing counts or firing
+        //    earlier due callbacks.
+        let mut xm = fx();
+        let pm = xm.spawn("Probe");
+        let bad_prop = ow_object::layout::PropertyDecl::new(
+            xm.w.vm.space.names.intern("bDeleteMe"),
+            ow_object::layout::PropKind::Int,
+        );
+        let bad_c = xm
+            .w
+            .vm
+            .space
+            .classes
+            .define("Test.MalformedTimerTarget", None, vec![bad_prop])
+            .unwrap();
+        let bad_target = xm
+            .w
+            .vm
+            .space
+            .alloc(bad_c, "BadTarget", None, ow_object::heap::Origin::Runtime)
+            .unwrap();
+        xm.set_timer(pm, 0.05, false, "Pong", None);
+        xm.set_timer(pm, 1.0, false, "Ping", Some(bad_target));
+        let err_bad = crate::timers::update_pass(&mut xm.w.vm, pm, 0.1).unwrap_err();
+        assert!(
+            matches!(&err_bad, VmError::Script { .. }),
+            "malformed later target must fail with Script error, got {err_bad:?}"
+        );
+        assert_eq!(xm.noted(pm), Vec::<i32>::new(), "earlier due callback must not fire before target validation");
+        assert_eq!(xm.timer_count(pm, "Pong"), 0.0, "counts must not advance on preflight failure");
+        assert_eq!(xm.w.timers().borrow().of(pm)[1].count, 0.0);
+
+        // 7. Off marks a callback NotYet with after_partial_writes when timer state mutated (e.g. count advance) even
+        //    if heap/RNG/load counters did not change.
+        let mut xp = fx();
+        let pp = xp.spawn("Probe");
+        xp.set_timer(pp, 0.05, false, "Ping", None);
+        REFUSE_NOTE.with(|r| r.set(Some(1)));
+        let err_partial = crate::timers::update_pass(&mut xp.w.vm, pp, 0.1).unwrap_err();
+        REFUSE_NOTE.with(|r| r.set(None));
+        match err_partial {
+            VmError::NotYet(n) => {
+                assert!(
+                    ow_core::notyet::is_partial_writes(&n.what),
+                    "expected after_partial_writes marker after timer count advance, got: {}",
+                    n.what
+                );
+            }
+            other => panic!("expected NotYet after partial timer mutation, got {other:?}"),
+        }
     });
 }
 

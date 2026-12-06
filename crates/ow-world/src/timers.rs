@@ -67,11 +67,17 @@ pub struct Timer {
 #[derive(Debug, Default)]
 pub struct Timers {
     by_actor: DetMap<ObjRef, Vec<Timer>>,
+    writes: u64,
 }
 
 impl Timers {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Number of committed timer-table mutations (set, clear, pause, dilation, removal, or count advance/adjustment).
+    pub fn writes(&self) -> u64 {
+        self.writes
     }
 
     /// `actor`'s entries in array order.
@@ -94,6 +100,7 @@ impl Timers {
 
     /// `SetTimer` on an actor that is not static (module documentation).
     pub fn set(&mut self, actor: ObjRef, rate: f32, looping: bool, func: NameId, object: ObjRef) {
+        self.writes += 1;
         if let Some(t) = self.first_mut(actor, func, object) {
             if rate == 0.0 {
                 t.rate = 0.0;
@@ -121,6 +128,7 @@ impl Timers {
         for t in self.by_actor.get_mut(&actor).into_iter().flatten() {
             if t.func == func && t.object == object {
                 t.rate = 0.0;
+                self.writes += 1;
             }
         }
     }
@@ -130,6 +138,7 @@ impl Timers {
         for t in self.by_actor.get_mut(&actor).into_iter().flatten() {
             if t.object == object {
                 t.rate = 0.0;
+                self.writes += 1;
             }
         }
     }
@@ -139,6 +148,7 @@ impl Timers {
         for t in self.by_actor.get_mut(&actor).into_iter().flatten() {
             if t.func == func && t.object == object {
                 t.paused = paused;
+                self.writes += 1;
             }
         }
     }
@@ -163,12 +173,15 @@ impl Timers {
     pub fn set_dilation(&mut self, actor: ObjRef, func: NameId, object: ObjRef, dilation: f32) {
         if let Some(t) = self.first_mut(actor, func, object) {
             t.dilation = dilation;
+            self.writes += 1;
         }
     }
 
     /// Drops every entry of `actor` (its destroy).
     pub(crate) fn forget(&mut self, actor: ObjRef) {
-        self.by_actor.remove(&actor);
+        if self.by_actor.remove(&actor).is_some() {
+            self.writes += 1;
+        }
     }
 
     fn entry(&self, actor: ObjRef, i: usize) -> Option<Timer> {
@@ -180,6 +193,7 @@ impl Timers {
             && i < v.len()
         {
             v.remove(i);
+            self.writes += 1;
         }
     }
 }
@@ -205,24 +219,86 @@ fn borrow_mut(t: &RefCell<Timers>) -> Result<std::cell::RefMut<'_, Timers>, VmEr
 pub fn update_pass(vm: &mut Vm, actor: ObjRef, delta: f32) -> Result<(), VmError> {
     let timers = timers_of(vm)?;
     crate::world::check_callback_stop(vm)?;
-    let off_before = (vm.parity == ParityMode::Off).then(|| crate::pools::Counters::read(vm));
-    {
-        let mut t = borrow_mut(&timers)?;
-        for e in t.by_actor.get_mut(&actor).into_iter().flatten() {
-            if !e.paused {
-                e.count += e.dilation * delta;
+    let is_off = vm.parity == ParityMode::Off;
+    let off_before = is_off.then(|| crate::pools::Counters::read(vm));
+    let timers_before = borrow(&timers)?.writes();
+    let entries = borrow(&timers)?.of(actor).to_vec();
+    if !is_off {
+        // Reference: preserve the base preflight before anything changes, for each entry whose target is still there:
+        // a timer with a negative rate (refused up front, due or not), and a loop that step 1 would make due more than
+        // i32::MAX times. Entries a callback appends or re-sets during the pass meet the same refusals below.
+        for e in entries {
+            if e.rate == 0.0 || is_destroyed(&vm.space, e.object)? {
+                continue;
+            }
+            if e.rate < 0.0 {
+                return Err(NotYet::not_read(
+                    "a timer with a negative rate (refused up front, due or not)",
+                    RECORD,
+                )
+                .into());
+            }
+            let count = if e.paused {
+                e.count
+            } else {
+                e.count + e.dilation * delta
+            };
+            if e.looping && count > e.rate && trunc_i32(count / e.rate) < 1 {
+                return Err(NotYet::not_read(
+                    "a loop timer due more than i32::MAX times in one pass",
+                    RECORD,
+                )
+                .into());
+            }
+        }
+    } else {
+        // Off: read-only target validation pass for `actor` and all initial entries before advancing counts or firing
+        // any callbacks, so a malformed initial target fails write-free.
+        let _ = is_destroyed(&vm.space, actor)?;
+        for e in entries {
+            if e.rate != 0.0 {
+                let _ = is_destroyed(&vm.space, e.object)?;
             }
         }
     }
+    {
+        let mut t = borrow_mut(&timers)?;
+        let mut changed = false;
+        for e in t.by_actor.get_mut(&actor).into_iter().flatten() {
+            if !e.paused {
+                let next = e.count + e.dilation * delta;
+                if next.to_bits() != e.count.to_bits() {
+                    changed = true;
+                }
+                e.count = next;
+            }
+        }
+        if changed {
+            t.writes += 1;
+        }
+    }
+    let mark_partial = |vm: &Vm, err: VmError| -> VmError {
+        let timers_changed = borrow(&timers).is_ok_and(|t| t.writes() != timers_before);
+        if let Some(before) = off_before
+            && (timers_changed || crate::pools::Counters::read(vm) != before)
+        {
+            match err {
+                VmError::NotYet(n) => VmError::NotYet(n.after_partial_writes()),
+                other => other,
+            }
+        } else {
+            err
+        }
+    };
     let mut i = 0usize;
     loop {
-        if is_destroyed(&vm.space, actor)? {
+        if is_destroyed(&vm.space, actor).map_err(|e| mark_partial(vm, e))? {
             return Ok(());
         }
         let Some(e) = borrow(&timers)?.entry(actor, i) else {
             return Ok(());
         };
-        if e.rate == 0.0 || is_destroyed(&vm.space, e.object)? {
+        if e.rate == 0.0 || is_destroyed(&vm.space, e.object).map_err(|e| mark_partial(vm, e))? {
             borrow_mut(&timers)?.remove(actor, i);
             continue;
         }
@@ -232,10 +308,29 @@ pub fn update_pass(vm: &mut Vm, actor: ObjRef, delta: f32) -> Result<(), VmError
             i += 1;
             continue;
         }
-        // Section 3.1-3.2 (UNVERIFIED in game): looping timers compute signed CVTTSS2SI `trunc_i32(Count / Rate)`
-        // (returning `i32::MIN` on overflow or NaN, or `<= 0` for `Rate < 0.0`); `Count` is still adjusted before
-        // the callback loop, and `for _ in 0..firings` runs 0 times whenever `firings <= 0`.
-        let firings = if e.looping {
+        let firings = if !is_off {
+            if e.rate < 0.0 {
+                return Err(NotYet::not_read("a due timer with a negative rate", RECORD).into());
+            }
+            if e.looping {
+                // floor(Count / Rate) of two positive floats; the integer part through the attribute path's truncation,
+                // which gives i32::MIN outside the int range (refused below).
+                let n = trunc_i32(e.count / e.rate);
+                if n < 1 {
+                    return Err(NotYet::not_read(
+                        "a loop timer due more than i32::MAX times in one pass",
+                        RECORD,
+                    )
+                    .into());
+                }
+                n
+            } else {
+                1
+            }
+        } else if e.looping {
+            // Section 3.1-3.2 (UNVERIFIED in game): looping timers compute signed CVTTSS2SI `trunc_i32(Count / Rate)`
+            // (returning `i32::MIN` on overflow or NaN, or `<= 0` for `Rate < 0.0`); `Count` is still adjusted before
+            // the callback loop, and `for _ in 0..firings` runs 0 times whenever `firings <= 0`.
             trunc_i32(e.count / e.rate)
         } else {
             1
@@ -245,7 +340,7 @@ pub fn update_pass(vm: &mut Vm, actor: ObjRef, delta: f32) -> Result<(), VmError
             (x.class, x.state)
         };
         let name = vm.space.names.text(e.func).into_owned();
-        let Some(f) = vm.find_method(class, &name, state)? else {
+        let Some(f) = vm.find_method(class, &name, state).map_err(|e| mark_partial(vm, e))? else {
             borrow_mut(&timers)?.remove(actor, i);
             continue;
         };
@@ -254,27 +349,30 @@ pub fn update_pass(vm: &mut Vm, actor: ObjRef, delta: f32) -> Result<(), VmError
             // beyond, as the engine's int-to-float conversion does.
             let firings_f = firings as f32;
             let mut t = borrow_mut(&timers)?;
+            let mut changed = false;
             if let Some(entry) = t.by_actor.get_mut(&actor).and_then(|v| v.get_mut(i)) {
-                entry.count -= firings_f * e.rate;
+                let next = entry.count - firings_f * e.rate;
+                if next.to_bits() != entry.count.to_bits() {
+                    changed = true;
+                }
+                entry.count = next;
+            }
+            if changed {
+                t.writes += 1;
             }
         }
         let mut keep = e.looping;
         let mut removed = false;
         for _ in 0..firings {
-            call_with_zeros(vm, f, Some(e.object), Vec::new())?;
-            if let Some(before) = off_before
+            if let Err(err) = call_with_zeros(vm, f, Some(e.object), Vec::new()) {
+                return Err(mark_partial(vm, err));
+            }
+            if is_off
                 && let Err(err) = crate::world::check_callback_stop(vm)
             {
-                return Err(if crate::pools::Counters::read(vm) != before {
-                    match err {
-                        VmError::NotYet(n) => VmError::NotYet(n.after_partial_writes()),
-                        other => other,
-                    }
-                } else {
-                    err
-                });
+                return Err(mark_partial(vm, err));
             }
-            if is_destroyed(&vm.space, actor)? {
+            if is_destroyed(&vm.space, actor).map_err(|e| mark_partial(vm, e))? {
                 return Ok(());
             }
             let now = borrow(&timers)?.entry(actor, i);

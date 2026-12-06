@@ -419,6 +419,37 @@ fn enable_protection_timer_noop_on_ai_or_missing_globals_and_preflight_writes_no
     let before_mgr = x.marks();
     not_read(enable_protection_timer(&mut x.vm, player));
     assert_eq!(x.marks(), before_mgr);
+
+    // Cold wrong-class handles: class ancestry is checked before residency (no-op for cold WillowPawn/WillowAIPawn on
+    // EnableProtectionTimer; VmError::Script for cold non-WillowPawn on EnableProtectionTimer and for cold non-player
+    // receivers on the other three entry points; cold WillowPlayerPawn still returns NotRead).
+    let cold_wp = x.lazy("WillowGame.WillowPawn");
+    let cold_ai = x.lazy("WillowGame.WillowAIPawn");
+    let cold_plain = x.lazy("Engine.Pawn");
+    let cold_player = x.lazy("WillowGame.WillowPlayerPawn");
+    let before_cold_cls = x.marks();
+    enable_protection_timer(&mut x.vm, cold_wp).unwrap();
+    enable_protection_timer(&mut x.vm, cold_ai).unwrap();
+    assert!(matches!(
+        enable_protection_timer(&mut x.vm, cold_plain),
+        Err(VmError::Script { message, .. }) if message.contains(ENABLE_OTHER_CLASS)
+    ));
+    not_read(enable_protection_timer(&mut x.vm, cold_player));
+    for wrong in [cold_ai, cold_plain] {
+        assert!(matches!(
+            is_protection_timer_active(&x.vm, wrong),
+            Err(VmError::Script { message, .. }) if message.contains(OTHER_CLASS)
+        ));
+        assert!(matches!(
+            minimum_health_maintained(&x.vm, wrong),
+            Err(VmError::Script { message, .. }) if message.contains(OTHER_CLASS)
+        ));
+        assert!(matches!(
+            protection_timer_elapsed(&mut x.vm, wrong),
+            Err(VmError::Script { message, .. }) if message.contains(OTHER_CLASS)
+        ));
+    }
+    assert_eq!(x.marks(), before_cold_cls, "cold class checks must not write, draw, or load");
 }
 
 // --- Combat-world AddAttributeModifier binding & Reference mode -----------------------------------------------------

@@ -700,12 +700,12 @@ fn shield_stage_preflight_guards_hud_toggle_and_penetration_refusal() {
     assert_eq!(x.get(victim, "RecentDamage"), x.tracker_val(5.0, 2.0, 3.0));
     x.set(pool, "CurrentValue", Value::Float(100.0));
 
-    // 2. Unloaded DamagedPawn or unloaded DamageInstigator -> NotRead, zero writes.
+    // 2. Unloaded DamagedPawn or unloaded WillowMind DamageInstigator -> NotRead, zero writes.
     let cold_pawn = x.lazy("WillowGame.WillowPawn");
-    let cold_ctrl = x.lazy("Engine.Controller");
+    let cold_mind = x.lazy("WillowGame.WillowMind");
     let before = x.marks();
     not_read(plan_shield(&mut x.vm, Some(pipe), cold_pawn, Some(mind), false, None, Some(dt), 10.0));
-    not_read(plan_shield(&mut x.vm, Some(pipe), victim, Some(cold_ctrl), false, None, Some(dt), 10.0));
+    not_read(plan_shield(&mut x.vm, Some(pipe), victim, Some(cold_mind), false, None, Some(dt), 10.0));
     assert_eq!(x.marks(), before);
 
     // 3. WillowPlayerController instigator (non-bullet source):
@@ -1054,6 +1054,29 @@ fn notify_recent_damage_dispatch_covers_player_controller_chained_mind_cycles_an
     // 6. Cyclic WillowMind -> WillowMind -> WillowMind: VmError::Script (no infinite loop).
     x.set(ai2, "PlayerMaster", Value::Object(Some(mind1)));
     script(plan_notify_recent_damage(&x.vm, Some(mind1), "NotifyTest"));
+
+    // 7. Class ancestry is checked before residency: cold wrong-class handles must not be masked by NotRead.
+    let cold_non_ctrl = x.lazy("Engine.DamageTypeDefinition");
+    let cold_plain_ctrl = x.lazy("Engine.Controller");
+    let cold_mind = x.lazy("WillowGame.WillowMind");
+    let cold_non_ai_pawn = x.lazy("WillowGame.WillowPawn");
+    let cold_ai_pawn = x.lazy("WillowGame.WillowAIPawn");
+    let ai_cold_master = x.make("WillowGame.WillowAIPawn");
+    let mind_cold_master = x.make("WillowGame.WillowMind");
+    x.set(mind_cold_master, "MyWillowPawn", Value::Object(Some(ai_cold_master)));
+    x.set(ai_cold_master, "PlayerMaster", Value::Object(Some(cold_non_ctrl)));
+    let mind_cold_non_ai = x.make("WillowGame.WillowMind");
+    x.set(mind_cold_non_ai, "MyWillowPawn", Value::Object(Some(cold_non_ai_pawn)));
+    let mind_cold_ai = x.make("WillowGame.WillowMind");
+    x.set(mind_cold_ai, "MyWillowPawn", Value::Object(Some(cold_ai_pawn)));
+    let before_cold = x.marks();
+    script(plan_notify_recent_damage(&x.vm, Some(cold_non_ctrl), "NotifyTest"));
+    assert_eq!(plan_notify_recent_damage(&x.vm, Some(cold_plain_ctrl), "NotifyTest").unwrap(), NotifyAction::None);
+    not_read(plan_notify_recent_damage(&x.vm, Some(cold_mind), "NotifyTest"));
+    script(plan_notify_recent_damage(&x.vm, Some(mind_cold_master), "NotifyTest"));
+    assert_eq!(plan_notify_recent_damage(&x.vm, Some(mind_cold_non_ai), "NotifyTest").unwrap(), NotifyAction::None);
+    not_read(plan_notify_recent_damage(&x.vm, Some(mind_cold_ai), "NotifyTest"));
+    assert_eq!(x.marks(), before_cold, "cold class checks must not write or load");
 }
 
 // --- Test 6: Reference unchanged ------------------------------------------------------------------------------------

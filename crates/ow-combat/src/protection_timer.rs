@@ -133,22 +133,22 @@ fn scalar_object(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<Option<Ob
 /// `WillowPlayerPawn.IsProtectionTimerActive()` (module documentation). Load-free, write-free.
 pub fn is_protection_timer_active(vm: &Vm, pawn: ObjRef) -> Result<bool, VmError> {
     const WHAT: &str = "WillowPlayerPawn.IsProtectionTimerActive";
-    resident(vm, pawn)?;
     let class = vm.space.heap.get(pawn)?.class;
     if !class_is(vm, class, WILLOW_PLAYER_PAWN) {
         return Err(bad(WHAT, OTHER_CLASS));
     }
+    resident(vm, pawn)?;
     scalar_bool(vm, pawn, "bIsProtectionTimerActive", WHAT)
 }
 
 /// `WillowPlayerPawn.GetMinimumHealthMaintainedByProtectionTimer()` (module documentation). Load-free, write-free.
 pub fn minimum_health_maintained(vm: &Vm, pawn: ObjRef) -> Result<f32, VmError> {
     const WHAT: &str = "WillowPlayerPawn.GetMinimumHealthMaintainedByProtectionTimer";
-    resident(vm, pawn)?;
     let class = vm.space.heap.get(pawn)?.class;
     if !class_is(vm, class, WILLOW_PLAYER_PAWN) {
         return Err(bad(WHAT, OTHER_CLASS));
     }
+    resident(vm, pawn)?;
     scalar_float(vm, pawn, "MinimumHealthMaintainedByProtectionTimer", WHAT)
 }
 
@@ -156,11 +156,11 @@ pub fn minimum_health_maintained(vm: &Vm, pawn: ObjRef) -> Result<f32, VmError> 
 /// `MinimumHealthMaintainedByProtectionTimer` unchanged. Load-free.
 pub fn protection_timer_elapsed(vm: &mut Vm, pawn: ObjRef) -> Result<(), VmError> {
     const WHAT: &str = "WillowPlayerPawn.ProtectionTimerElapsed";
-    resident(vm, pawn)?;
     let class = vm.space.heap.get(pawn)?.class;
     if !class_is(vm, class, WILLOW_PLAYER_PAWN) {
         return Err(bad(WHAT, OTHER_CLASS));
     }
+    resident(vm, pawn)?;
     let active_prop = prop_checked(vm, pawn, "bIsProtectionTimerActive", "a bool", |k| matches!(k, PropKind::Bool), WHAT)?;
     vm.space
         .heap
@@ -280,7 +280,6 @@ pub(crate) fn commit_enable(vm: &mut Vm, p: &PreparedProtectionStart) -> Result<
 /// write-free, load-free and RNG-free.
 pub fn enable_protection_timer(vm: &mut Vm, pawn: ObjRef) -> Result<(), VmError> {
     const WHAT: &str = "WillowPlayerPawn.EnableProtectionTimer";
-    resident(vm, pawn)?;
     let class = vm.space.heap.get(pawn)?.class;
     if !class_is(vm, class, WILLOW_PLAYER_PAWN) {
         if class_is(vm, class, WILLOW_PAWN) {
@@ -288,6 +287,7 @@ pub fn enable_protection_timer(vm: &mut Vm, pawn: ObjRef) -> Result<(), VmError>
         }
         return Err(bad(WHAT, ENABLE_OTHER_CLASS));
     }
+    resident(vm, pawn)?;
     let _ = prop_checked(vm, pawn, "bIsProtectionTimerActive", "a bool", |k| matches!(k, PropKind::Bool), WHAT)?;
     let _ = prop_checked(
         vm,

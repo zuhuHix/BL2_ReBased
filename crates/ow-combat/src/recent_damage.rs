@@ -270,20 +270,20 @@ pub fn plan_notify_recent_damage(vm: &Vm, instigator: Option<ObjRef>, what: &str
         if !seen.insert(ctrl) {
             return Err(bad(what, "cyclic Controller.NotifyRecentDamage PlayerMaster chain"));
         }
-        resident(vm, ctrl)?;
         if is_a(vm, ctrl, "WillowGame.WillowPlayerController")? {
             return check_player_controller_notify(vm);
         }
         if is_a(vm, ctrl, "WillowGame.WillowMind")? {
             // Section 2.2: WillowMind reads MyWillowPawn directly (not Controller.Pawn), casts to WillowAIPawn, and
             // forwards to PlayerMaster if non-None.
+            resident(vm, ctrl)?;
             let Some(ai_pawn) = scalar_object(vm, ctrl, "MyWillowPawn", what)? else {
                 return Ok(NotifyAction::None);
             };
-            resident(vm, ai_pawn)?;
             if !is_a(vm, ai_pawn, "WillowGame.WillowAIPawn")? {
                 return Ok(NotifyAction::None);
             }
+            resident(vm, ai_pawn)?;
             current = scalar_object(vm, ai_pawn, "PlayerMaster", what)?;
             continue;
         }
