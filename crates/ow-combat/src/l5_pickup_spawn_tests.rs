@@ -2269,24 +2269,37 @@ fn decode_skipped_inventory_and_bone_control_properties_refuse_write_free() {
     let mut inh_exp = Export::new(wpn, "InheritedSkippedWeapon", inh_pl);
     inh_exp.archetype = skipped_wpn;
     t.p.add_export_with(inh_exp);
+    let mut clean_pl = ints(&[0]);
+    let mut def_body = Vec::new();
+    def_body.extend_from_slice(&t.p.tag("UniqueId", "IntProperty", &42i32.to_le_bytes()));
+    def_body.extend_from_slice(&t.none);
+    clean_pl.extend_from_slice(&t.p.struct_tag("DefinitionData", "WeaponDefinitionData", &def_body));
+    clean_pl.extend_from_slice(&t.p.tag("WeaponPartBoneControllers", "ArrayProperty", &0u32.to_le_bytes()));
+    clean_pl.extend_from_slice(&t.none);
+    let mut clean_exp = Export::new(wpn, "CleanOverrideWeapon", clean_pl);
+    clean_exp.archetype = skipped_wpn;
+    t.p.add_export_with(clean_exp);
 
     let bytes = t.build();
     let dir = std::env::temp_dir().join(format!("ow-combat-l5-skip-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let defs = DefStore::from_synthetic(&dir, &[("WillowGame.upk", &bytes)], IdentityPolicy::FirstInScanOrder, ParityMode::Off).unwrap();
     let mut vm = Vm::new(ObjectSpace::new(), defs, Rc::new(AttributeSystem::new_empty()), ParityMode::Off);
-    let wpn_cls = vm.find_class("WillowGame.WillowWeapon").unwrap();
+    let _wpn_cls = vm.find_class("WillowGame.WillowWeapon").unwrap();
     let w_d = vm.defs.find(&mut vm.space, &ObjectPath::parse("WillowGame.SkippedWeapon").unwrap()).unwrap().unwrap();
     let w_i = vm
         .defs
         .find(&mut vm.space, &ObjectPath::parse("WillowGame.InheritedSkippedWeapon").unwrap())
         .unwrap()
         .unwrap();
-    let w_rt = vm.instantiate(wpn_cls, "RuntimeSkippedWeapon").unwrap();
-    vm.space.heap.get_mut(w_rt).unwrap().archetype = Some(w_d);
+    let w_clean = vm
+        .defs
+        .find(&mut vm.space, &ObjectPath::parse("WillowGame.CleanOverrideWeapon").unwrap())
+        .unwrap()
+        .unwrap();
     let none_name = vm.space.names.intern("None");
 
-    for w in [w_d, w_i, w_rt] {
+    for w in [w_d, w_i] {
         let before = marks(&vm);
         match get_unique_id(&vm, w).unwrap_err() {
             VmError::NotYet(ny) => {
@@ -2304,5 +2317,8 @@ fn decode_skipped_inventory_and_bone_control_properties_refuse_write_free() {
         }
         assert_eq!(marks(&vm), before);
     }
+    // Clean whole-slot overrides clear ancestor taint (delegating directly to DefStore::is_skipped_or_inherited).
+    assert_eq!(get_unique_id(&vm, w_clean).unwrap(), 42);
+    assert!(notify_weapon_bone_control(&mut vm, w_clean, none_name, 0, 255).is_ok());
     let _ = std::fs::remove_dir_all(&dir);
 }

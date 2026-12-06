@@ -589,20 +589,13 @@ fn check_not_skipped(
     prop: ow_object::ids::PropId,
     name: ow_object::ids::NameId,
 ) -> Result<(), VmError> {
-    let mut cur = Some(holder);
-    for _ in 0..64 {
-        let Some(h) = cur else {
-            break;
-        };
-        if vm.defs.is_skipped_or_inherited(&vm.space, h, prop) {
-            let label = vm.space.names.text(name);
-            return Err(NotYet::not_read(
-                format!("Spawn: property {label} on {} was skipped during decode", describe(vm, holder)),
-                RECORD_GAPS,
-            )
-            .into());
-        }
-        cur = vm.space.heap.get(h).ok().and_then(|obj| obj.archetype);
+    if vm.defs.is_skipped_or_inherited(&vm.space, holder, prop) {
+        let label = vm.space.names.text(name);
+        return Err(NotYet::not_read(
+            format!("Spawn: property {label} on {} was skipped during decode", describe(vm, holder)),
+            RECORD_GAPS,
+        )
+        .into());
     }
     Ok(())
 }

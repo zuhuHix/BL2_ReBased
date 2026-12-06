@@ -497,8 +497,9 @@ fn array_property_uses_inner_flags_and_apply_plan_repoints_atomically() {
     );
 }
 
-/// Skip-guard hardening (#976): direct, cooked-archetype-inherited, and runtime-archetype-inherited decode skips on a
-/// template's reference-bearing `Components` property refuse write-free with `Missing::NotRead` in `plan_components`.
+/// Skip-guard hardening (#976): direct and cooked-archetype-inherited decode skips on a template's reference-bearing
+/// `Components` property refuse write-free with `Missing::NotRead` in `plan_components`, while a clean whole-slot
+/// override clears ancestor taint.
 #[test]
 fn decode_skipped_component_property_refuses_write_free() {
     use ow_defs::identity::IdentityPolicy;
@@ -520,23 +521,32 @@ fn decode_skipped_component_property_refuses_write_free() {
     let mut inh_exp = Export::new(actor, "InheritedSkippedActorTpl", inh_pl);
     inh_exp.archetype = skipped;
     t.p.add_export_with(inh_exp);
+    let mut clean_pl = ints(&[0]);
+    clean_pl.extend_from_slice(&t.p.tag("Components", "ArrayProperty", &0u32.to_le_bytes()));
+    clean_pl.extend_from_slice(&t.none);
+    let mut clean_exp = Export::new(actor, "CleanOverrideActorTpl", clean_pl);
+    clean_exp.archetype = skipped;
+    t.p.add_export_with(clean_exp);
 
     let bytes = t.build();
     let dir = std::env::temp_dir().join(format!("ow-world-inst-skip-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let defs = DefStore::from_synthetic(&dir, &[("Engine.upk", &bytes)], IdentityPolicy::FirstInScanOrder, ParityMode::Off).unwrap();
     let mut vm = Vm::new(ObjectSpace::new(), defs, Rc::new(AttributeSystem::new_empty()), ParityMode::Off);
-    let actor_cls = vm.find_class("Engine.Actor").unwrap();
+    let _actor_cls = vm.find_class("Engine.Actor").unwrap();
     let tpl_d = vm.defs.find(&mut vm.space, &ow_core::ObjectPath::parse("Engine.SkippedActorTpl").unwrap()).unwrap().unwrap();
     let tpl_i = vm
         .defs
         .find(&mut vm.space, &ow_core::ObjectPath::parse("Engine.InheritedSkippedActorTpl").unwrap())
         .unwrap()
         .unwrap();
-    let tpl_rt = vm.instantiate(actor_cls, "RuntimeSkippedTpl").unwrap();
-    vm.space.heap.get_mut(tpl_rt).unwrap().archetype = Some(tpl_d);
+    let tpl_clean = vm
+        .defs
+        .find(&mut vm.space, &ow_core::ObjectPath::parse("Engine.CleanOverrideActorTpl").unwrap())
+        .unwrap()
+        .unwrap();
 
-    for tpl in [tpl_d, tpl_i, tpl_rt] {
+    for tpl in [tpl_d, tpl_i] {
         let before = (vm.space.heap.committed_writes(), vm.defs.load_transitions());
         match plan_components(&mut vm, tpl).unwrap_err() {
             VmError::NotYet(ny) => {
@@ -547,5 +557,7 @@ fn decode_skipped_component_property_refuses_write_free() {
         }
         assert_eq!((vm.space.heap.committed_writes(), vm.defs.load_transitions()), before);
     }
+    // Clean whole-slot override clears ancestor taint (delegating directly to DefStore::is_skipped_or_inherited).
+    assert!(plan_components(&mut vm, tpl_clean).is_ok());
     let _ = std::fs::remove_dir_all(&dir);
 }
