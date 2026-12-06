@@ -348,10 +348,14 @@ impl Session {
         let census = defs.census().map_err(ItemError::from)?;
         let root = defs.packages().root().to_path_buf();
         let package = line.package.as_deref().unwrap_or(PARITY_PACKAGE);
-        let mut pools = PoolData::new(PoolData::one_file(&census, &root, package))?;
-        if mode != ParityMode::Reference {
-            pools.initialize_class_drops(None)?;
-        }
+        let pools = if mode == ParityMode::Reference {
+            PoolData::new(PoolData::one_file(&census, &root, package))?
+        } else {
+            let mut p =
+                PoolData::new(PoolData::from_files_and_startups(&census, &root, &[package]))?;
+            p.initialize_class_drops(None)?;
+            p
+        };
         let (reg, data) = if mode == ParityMode::Reference {
             // The oracle reads no registry and no balance values.
             (None, RollData::new(&CensusInput::new(root.clone()))?)
@@ -756,6 +760,104 @@ mod tests {
             out_ref.contains("\"drops\":[]"),
             "Reference CLI session must stay unchanged on raw empty package pool: {out_ref}"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Sol r2 Finding #2: CLI `Session::open(..., Off)` loads `Startup.upk` and installed DLC `*_Startup_SF.upk`
+    /// packages together so an Aster sub-pool in `Aster_Startup_SF.upk` associates onto a
+    /// `PlayerClassIdentifierDefinition` exported from `Startup.upk`.
+    #[test]
+    fn off_session_associates_aster_subpool_across_startup_and_dlc_packages() {
+        use ow_package::testkit::{PackageBuilder, ints};
+
+        let dir = std::env::temp_dir().join(format!("ow-cli-items-pools-aster-xpkg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let base_dir = dir.join("WillowGame/CookedPCConsole");
+        let dlc_dir = dir.join("DLC/Aster/Compat/Content");
+        std::fs::create_dir_all(&base_dir).unwrap();
+        std::fs::create_dir_all(&dlc_dir).unwrap();
+
+        // Package 1 (Startup.upk): exports GD_PlayerClassId.Siren only.
+        let startup_bytes = {
+            let mut p = PackageBuilder::new_empty();
+            let none = p.none();
+            let wg = p.add_import("Core", "Package", 0, "WillowGame");
+            let cls_pc = p.add_import("Core", "Class", wg, "PlayerClassIdentifierDefinition");
+            let mut body = ints(&[0]);
+            body.extend_from_slice(&none);
+            p.add_export(cls_pc, "GD_PlayerClassId.Siren", body);
+            p.build()
+        };
+
+        // Package 2 (DLC/Aster/Compat/Content/Aster_Startup_SF.upk): exports Aster global pool + Siren Aster sub-pool
+        // + ClassModBalanceDefinition -> ClassModDefinition (RequiredPlayerClass -> import GD_PlayerClassId.Siren).
+        let aster_bytes = {
+            let mut p = PackageBuilder::new_empty();
+            let none = p.none();
+            let wg = p.add_import("Core", "Package", 0, "WillowGame");
+            let cls_ip = p.add_import("Core", "Class", wg, "ItemPoolDefinition");
+            let cls_cm_bal = p.add_import("Core", "Class", wg, "ClassModBalanceDefinition");
+            let cls_cm_def = p.add_import("Core", "Class", wg, "ClassModDefinition");
+            let siren_imp = p.add_import("Core", "Object", 0, "GD_PlayerClassId.Siren");
+
+            let init_struct = |p: &mut PackageBuilder, c: f32| -> Vec<u8> {
+                let mut b = Vec::new();
+                b.extend(p.float_tag("BaseValueConstant", c));
+                b.extend(p.float_tag("BaseValueScaleConstant", 1.0));
+                b.extend_from_slice(&none);
+                b
+            };
+            let mut def_body = ints(&[0]);
+            def_body.extend(p.object_tag("RequiredPlayerClass", siren_imp));
+            def_body.extend_from_slice(&none);
+            let cm_def = p.add_export(cls_cm_def, "CM.Def_Siren_Aster", def_body);
+
+            let mut bal_body = ints(&[0]);
+            bal_body.extend(p.array_tag("ClassModDefinitions", 1, &ints(&[cm_def])));
+            bal_body.extend_from_slice(&none);
+            let cm_bal = p.add_export(cls_cm_bal, "CM.Bal_Siren_Aster", bal_body);
+
+            let mut bid = Vec::new();
+            bid.extend(p.object_tag("InvBalanceDefinition", cm_bal));
+            let pr = init_struct(&mut p, 1.0);
+            bid.extend(p.struct_tag("Probability", "AttributeInitializationData", &pr));
+            bid.extend(p.bool_tag("bDropOnDeath", true));
+            bid.extend_from_slice(&none);
+            let mut sub_body = ints(&[0]);
+            let q = init_struct(&mut p, 1.0);
+            sub_body.extend(p.struct_tag("Quantity", "AttributeInitializationData", &q));
+            sub_body.extend(p.array_tag("BalancedItems", 1, &bid));
+            sub_body.extend_from_slice(&none);
+            p.add_export(
+                cls_ip,
+                "GD_Aster_ItemPools.ClassModPools.Pool_ClassMod_Siren_Aster",
+                sub_body,
+            );
+
+            let mut glob_body = ints(&[0]);
+            let q2 = init_struct(&mut p, 1.0);
+            glob_body.extend(p.struct_tag("Quantity", "AttributeInitializationData", &q2));
+            glob_body.extend_from_slice(&none);
+            p.add_export(cls_ip, ow_items::pools::ASTER_CLASS_MOD_POOL, glob_body);
+            p.build()
+        };
+
+        std::fs::write(base_dir.join("Startup.upk"), startup_bytes).unwrap();
+        std::fs::write(dlc_dir.join("Aster_Startup_SF.upk"), aster_bytes).unwrap();
+
+        let line = Line {
+            count: 1,
+            seeds: 1,
+            ..Line::default()
+        };
+        let off = Session::open(&dir, &line, ParityMode::Off).unwrap();
+        assert_eq!(
+            off.pools.aster_class_mods("GD_PlayerClassId.Siren"),
+            Some("GD_Aster_ItemPools.ClassModPools.Pool_ClassMod_Siren_Aster"),
+            "CLI Off session must associate Aster sub-pool across Startup.upk and Aster_Startup_SF.upk"
+        );
+        let ref_sess = Session::open(&dir, &line, ParityMode::Reference).unwrap();
+        assert!(!ref_sess.pools.class_drops_initialized());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

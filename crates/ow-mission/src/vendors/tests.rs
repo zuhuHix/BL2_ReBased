@@ -293,7 +293,7 @@ pub(crate) fn open_map(mode: ParityMode, map: Vec<u8>) -> Map {
     let mut defs = DefStore::from_synthetic(&dir, &refs, IdentityPolicy::FirstInScanOrder, mode).unwrap();
     let census = defs.census().unwrap();
     let root = defs.packages().root().to_path_buf();
-    let view = MapView::open(&census, &root, "Toy_P").unwrap();
+    let view = MapView::open_for_mode(&census, &root, "Toy_P", mode).unwrap();
     Map { view, dir }
 }
 
@@ -676,4 +676,120 @@ fn level_view_initializes_class_drops_for_vendor_off_rolls() {
     let drops = roll_attachment(pools, &reg, &att, &mut cx).unwrap();
     assert_eq!(drops.len(), 1);
     assert_eq!(drops[0].balance, "Bal.ToyCM");
+}
+
+/// Sol r2 Finding #1: `ParityMode::Reference` `MapView::open` / `open_for_mode(..., Reference)` NEVER runs
+/// `initialize_class_drops`, so an unrelated malformed class-drop export (non-int `KeyedItemPoolDefinition.Key`)
+/// cannot prevent Reference vendor listings from opening, whereas Off-mode `open_for_mode(..., Off)` surfaces it.
+#[test]
+fn reference_map_view_open_ignores_malformed_class_drop_exports() {
+    let mut s = Syn::default();
+    s.add("TheWorld.PersistentLevel.WorldInfo_0", "Engine.WorldInfo", vec![]);
+    // Malformed KeyedItemPoolDefinition: Key holds Float instead of Int, which makes initialize_class_drops error!
+    s.add(
+        "Pool.MalformedKeyed",
+        "WillowGame.KeyedItemPoolDefinition",
+        vec![("Key", V::Float(3.5))],
+    );
+    let dir = std::env::temp_dir().join(format!(
+        "ow-mission-vendors-ref-guard-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let files = [
+        ("WillowGame/CookedPCConsole/Toy_P.upk", s.build()),
+        ("WillowGame/CookedPCConsole/WillowGame.upk", willow_game()),
+        ("WillowGame/CookedPCConsole/Startup.upk", startup()),
+    ];
+    let refs: Vec<(&str, &[u8])> = files.iter().map(|(n, b)| (*n, b.as_slice())).collect();
+    let mut defs = DefStore::from_synthetic(&dir, &refs, IdentityPolicy::FirstInScanOrder, ParityMode::Reference).unwrap();
+    let census = defs.census().unwrap();
+    let root = defs.packages().root().to_path_buf();
+
+    // Both MapView::open and MapView::open_for_mode(..., Reference) succeed without running initialize_class_drops!
+    let view_open = MapView::open(&census, &root, "Toy_P").unwrap();
+    assert!(!view_open.levels[0].pools.class_drops_initialized());
+    let view_ref = MapView::open_for_mode(&census, &root, "Toy_P", ParityMode::Reference).unwrap();
+    assert!(!view_ref.levels[0].pools.class_drops_initialized());
+
+    // Off-mode open_for_mode runs initialize_class_drops and reports the malformed KeyedItemPoolDefinition.
+    assert!(
+        MapView::open_for_mode(&census, &root, "Toy_P", ParityMode::Off).is_err(),
+        "Off-mode open_for_mode must run initialize_class_drops"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Sol r2 Finding #2: `MapView::open_for_mode(..., Off)` includes installed DLC `*_Startup_SF.upk` packages alongside
+/// `Startup.upk` in `LevelView.pools`, so an Aster sub-pool in `Aster_Startup_SF.upk` associates cleanly onto a
+/// `PlayerClassIdentifierDefinition` exported from `Startup.upk`.
+#[test]
+fn vendor_off_open_associates_aster_subpool_across_startup_packages() {
+    let mut startup_pkg = Syn::default();
+    startup_pkg.add("GD_PlayerClassId.Siren", "WillowGame.PlayerClassIdentifierDefinition", vec![]);
+
+    let mut aster_pkg = Syn::default();
+    aster_pkg.add(
+        "CM.Def_Siren_Aster",
+        "WillowGame.ClassModDefinition",
+        vec![("RequiredPlayerClass", V::Ref("GD_PlayerClassId.Siren"))],
+    );
+    aster_pkg.add(
+        "CM.Bal_Siren_Aster",
+        "WillowGame.ClassModBalanceDefinition",
+        vec![("ClassModDefinitions", V::Array(vec![V::Ref("CM.Def_Siren_Aster")]))],
+    );
+    aster_pkg.add(
+        "GD_Aster_ItemPools.ClassModPools.Pool_ClassMod_Siren_Aster",
+        "WillowGame.ItemPoolDefinition",
+        vec![
+            ("Quantity", konst(1.0)),
+            (
+                "BalancedItems",
+                V::Array(vec![V::Struct(
+                    "BalancedInventoryData",
+                    vec![
+                        ("InvBalanceDefinition", V::Ref("CM.Bal_Siren_Aster")),
+                        ("Probability", konst(1.0)),
+                        ("bDropOnDeath", V::Bool(true)),
+                    ],
+                )]),
+            ),
+        ],
+    );
+    aster_pkg.add(
+        ow_items::pools::ASTER_CLASS_MOD_POOL,
+        "WillowGame.ItemPoolDefinition",
+        vec![("Quantity", konst(1.0))],
+    );
+
+    let mut map_pkg = Syn::default();
+    map_pkg.add("TheWorld.PersistentLevel.WorldInfo_0", "Engine.WorldInfo", vec![]);
+
+    let dir = std::env::temp_dir().join(format!(
+        "ow-mission-vendors-aster-xpkg-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let files = [
+        ("WillowGame/CookedPCConsole/Toy_P.upk", map_pkg.build()),
+        ("WillowGame/CookedPCConsole/WillowGame.upk", willow_game()),
+        ("WillowGame/CookedPCConsole/Startup.upk", startup_pkg.build()),
+        ("DLC/Aster/Compat/Content/Aster_Startup_SF.upk", aster_pkg.build()),
+    ];
+    let refs: Vec<(&str, &[u8])> = files.iter().map(|(n, b)| (*n, b.as_slice())).collect();
+    let mut defs = DefStore::from_synthetic(&dir, &refs, IdentityPolicy::FirstInScanOrder, ParityMode::Off).unwrap();
+    let census = defs.census().unwrap();
+    let root = defs.packages().root().to_path_buf();
+
+    let view = MapView::open_for_mode(&census, &root, "Toy_P", ParityMode::Off).unwrap();
+    let pools = &view.levels[0].pools;
+    assert_eq!(
+        pools.aster_class_mods("GD_PlayerClassId.Siren"),
+        Some("GD_Aster_ItemPools.ClassModPools.Pool_ClassMod_Siren_Aster"),
+        "vendor Off open must associate Aster sub-pool in Aster_Startup_SF.upk with Siren in Startup.upk"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }

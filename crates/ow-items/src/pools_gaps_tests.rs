@@ -703,11 +703,11 @@ fn gap3_uncommon_chest_multiplier_pt1_pt2_pt3_bounds_and_near_zero_clamp() {
         }
     }
 
-    // With stock BalanceMod_PT3 values loaded at index 2 (PlaythroughToBalance = 3).
+    // With synthetic BalanceMod_PT3 values loaded at index 2 (PlaythroughToBalance = 3; invented constants per rule 9).
     world.add_pt3_modifier(
         1.0,
-        0.45,
-        vec![(50, 0.18, 3.0), (61, 0.075, 3.0), (73, 0.0375, 3.0)],
+        0.625,
+        vec![(50, 0.25, 2.5), (61, 0.125, 2.5), (73, 0.0625, 2.5)],
         true,
     );
     {
@@ -716,20 +716,20 @@ fn gap3_uncommon_chest_multiplier_pt1_pt2_pt3_bounds_and_near_zero_clamp() {
         let mut cx = RollCx::new(&snap, EvalCx::new(&mut rw), &fx.sys, &fx.data, ParityMode::Off)
             .with_known("GD_PoolTest.Weight_2_Uncommon", unc_def);
         assert_eq!(uncommon_chest_multiplier_for(&mut cx, 0, 8).unwrap(), 1.0);
-        assert_eq!(uncommon_chest_multiplier_for(&mut cx, 1, 35).unwrap(), 0.45);
+        assert_eq!(uncommon_chest_multiplier_for(&mut cx, 1, 35).unwrap(), 0.625);
         assert_eq!(uncommon_chest_multiplier_for(&mut cx, 2, 49).unwrap(), 1.0);
-        assert_eq!(uncommon_chest_multiplier_for(&mut cx, 2, 50).unwrap(), 0.18);
-        assert_eq!(uncommon_chest_multiplier_for(&mut cx, 2, 60).unwrap(), 0.18);
-        assert_eq!(uncommon_chest_multiplier_for(&mut cx, 2, 61).unwrap(), 0.075);
-        assert_eq!(uncommon_chest_multiplier_for(&mut cx, 2, 72).unwrap(), 0.075);
-        assert_eq!(uncommon_chest_multiplier_for(&mut cx, 2, 73).unwrap(), 0.0375);
-        assert_eq!(uncommon_chest_multiplier_for(&mut cx, 2, 80).unwrap(), 0.0375);
+        assert_eq!(uncommon_chest_multiplier_for(&mut cx, 2, 50).unwrap(), 0.25);
+        assert_eq!(uncommon_chest_multiplier_for(&mut cx, 2, 60).unwrap(), 0.25);
+        assert_eq!(uncommon_chest_multiplier_for(&mut cx, 2, 61).unwrap(), 0.125);
+        assert_eq!(uncommon_chest_multiplier_for(&mut cx, 2, 72).unwrap(), 0.125);
+        assert_eq!(uncommon_chest_multiplier_for(&mut cx, 2, 73).unwrap(), 0.0625);
+        assert_eq!(uncommon_chest_multiplier_for(&mut cx, 2, 80).unwrap(), 0.0625);
         // Negative and out-of-range playthrough indices return 1.0 (no clamp, no wrap).
         assert_eq!(uncommon_chest_multiplier_for(&mut cx, -1, 61).unwrap(), 1.0);
         assert_eq!(uncommon_chest_multiplier_for(&mut cx, 3, 61).unwrap(), 1.0);
         assert_eq!(uncommon_chest_multiplier_for(&mut cx, 4, 61).unwrap(), 1.0);
 
-        // End-to-end Off::candidates multiplies Off.Uncommon's Weight_2_Uncommon (10.0) by 0.075 at UVHM stage 61.
+        // End-to-end Off::candidates multiplies Off.Uncommon's Weight_2_Uncommon (10.0) by 0.125 at UVHM stage 61.
         let mut off = Off {
             pools: &fx.fx.pools,
             reg: &fx.reg,
@@ -741,7 +741,7 @@ fn gap3_uncommon_chest_multiplier_pt1_pt2_pt3_bounds_and_near_zero_clamp() {
             .candidates("Off.Uncommon", 61, None, &mut vec!["Off.Uncommon".to_string()])
             .unwrap();
         assert_eq!(list.len(), 1);
-        assert_eq!(list[0].1, 10.0f32 * 0.075f32);
+        assert_eq!(list[0].1, 10.0f32 * 0.125f32);
     }
 
     // Near-zero (< 1e-8) clamps to 1.0 (section 5 step 5).
@@ -756,7 +756,7 @@ fn gap3_uncommon_chest_multiplier_pt1_pt2_pt3_bounds_and_near_zero_clamp() {
 
     // Non-finite multiplier values and malformed PlayThroughBasedBalanceModifiers layout refuse with BadData.
     let mut world_nan = BalanceModWorld::new(true);
-    world_nan.add_pt3_modifier(f32::NAN, 0.45, vec![(50, f32::INFINITY, f32::NAN)], true);
+    world_nan.add_pt3_modifier(f32::NAN, 0.625, vec![(50, f32::INFINITY, f32::NAN)], true);
     let mut rng_nan = CrtRand::new(1);
     let mut rw_nan = RollWorld::new(&mut world_nan, &mut rng_nan, false);
     let mut cx_nan = RollCx::new(&snap, EvalCx::new(&mut rw_nan), &fx.sys, &fx.data, ParityMode::Off);
@@ -781,8 +781,8 @@ fn gap4_per_player_ammo_multiplier_pt1_pt2_pt3_bounds_and_no_zero_clamp() {
     let mut world = BalanceModWorld::new(true);
     world.add_pt3_modifier(
         1.0,
-        0.45,
-        vec![(50, 0.18, 3.0), (61, 0.075, 3.0), (73, 0.0375, 3.0)],
+        0.625,
+        vec![(50, 0.25, 2.5), (61, 0.125, 2.5), (73, 0.0625, 2.5)],
         true,
     );
     {
@@ -794,16 +794,16 @@ fn gap4_per_player_ammo_multiplier_pt1_pt2_pt3_bounds_and_no_zero_clamp() {
         assert_eq!(ammo_multiplier_for(&mut cx, 0, 61, None).unwrap(), 1.0);
         assert_eq!(ammo_multiplier_for(&mut cx, 1, 61, None).unwrap(), 1.0);
         assert_eq!(ammo_multiplier_for(&mut cx, 2, 49, None).unwrap(), 1.0);
-        assert_eq!(ammo_multiplier_for(&mut cx, 2, 50, None).unwrap(), 3.0);
-        assert_eq!(ammo_multiplier_for(&mut cx, 2, 61, None).unwrap(), 3.0);
-        assert_eq!(ammo_multiplier_for(&mut cx, 2, 73, None).unwrap(), 3.0);
+        assert_eq!(ammo_multiplier_for(&mut cx, 2, 50, None).unwrap(), 2.5);
+        assert_eq!(ammo_multiplier_for(&mut cx, 2, 61, None).unwrap(), 2.5);
+        assert_eq!(ammo_multiplier_for(&mut cx, 2, 73, None).unwrap(), 2.5);
         assert_eq!(ammo_multiplier_for(&mut cx, 3, 61, None).unwrap(), 1.0);
         assert_eq!(ammo_multiplier_for(&mut cx, 4, 61, None).unwrap(), 1.0);
     }
 
     // Synthetic entry with 0.0 returns exact 0.0 (verifying NO 1e-8 clamp, unlike uncommon chest).
     let mut world_zero = BalanceModWorld::new(true);
-    world_zero.add_pt3_modifier(1.0, 0.45, vec![(50, 0.18, 0.0)], true);
+    world_zero.add_pt3_modifier(1.0, 0.625, vec![(50, 0.25, 0.0)], true);
     let mut rng = CrtRand::new(1);
     let mut rw = RollWorld::new(&mut world_zero, &mut rng, false);
     let mut cx = RollCx::new(&snap, EvalCx::new(&mut rw), &fx.sys, &fx.data, ParityMode::Off);
@@ -811,7 +811,7 @@ fn gap4_per_player_ammo_multiplier_pt1_pt2_pt3_bounds_and_no_zero_clamp() {
 
     // Malformed MinEffectiveLevel (IntProperty instead of cooked ByteProperty) refuses with BadData.
     let mut world_bad_lvl = BalanceModWorld::new(false);
-    world_bad_lvl.add_pt3_modifier(1.0, 0.45, vec![(50, 0.18, 3.0)], false);
+    world_bad_lvl.add_pt3_modifier(1.0, 0.625, vec![(50, 0.25, 2.5)], false);
     let mut rng_bad = CrtRand::new(1);
     let mut rw_bad = RollWorld::new(&mut world_bad_lvl, &mut rng_bad, false);
     let mut cx_bad = RollCx::new(&snap, EvalCx::new(&mut rw_bad), &fx.sys, &fx.data, ParityMode::Off);
@@ -885,21 +885,21 @@ fn gap5_readied_roll_tests_probability_draws_frand_first_and_skips_ammo_mult() {
         assert_eq!(rng, once);
     }
 
-    // 2. Seed whose first FRand() is in (0.2, 0.6]: AmmoDrops_PerPlayer = 0.2 in UVHM stage 50 with
-    //    AmmoDropsPerPlayerMultiplier = 3.0 -> Death roll scales to 0.6 (FIRES), Readied roll does NOT scale (0.2, SKIPS).
+    // 2. Seed whose first FRand() is in (0.2, 0.5]: AmmoDrops_PerPlayer = 0.2 in UVHM stage 50 with
+    //    synthetic AmmoDropsPerPlayerMultiplier = 2.5 -> Death roll scales to 0.5 (FIRES), Readied roll does NOT scale (0.2, SKIPS).
     let seed = crate::roll::spread_seeds(500)
         .into_iter()
         .find(|&s| {
             let r = frand_f32(&mut CrtRand::new(s));
-            r > 0.2 && r <= 0.6
+            r > 0.2 && r <= 0.5
         })
         .unwrap();
     let snap_uvhm50 = snap_pt(Playthrough::UVHM, 50);
     let mut world = BalanceModWorld::new(true);
     let ammo_def = world.const_def("AmmoDrops_PerPlayer", 0.2);
-    world.add_pt3_modifier(1.0, 0.45, vec![(50, 0.18, 3.0)], true);
+    world.add_pt3_modifier(1.0, 0.625, vec![(50, 0.25, 2.5)], true);
 
-    // OnDeath: 0.2 * 3.0 = 0.6 >= r -> fires Pool.DeathOnly.
+    // OnDeath: 0.2 * 2.5 = 0.5 >= r -> fires Pool.DeathOnly.
     {
         let mut rng = CrtRand::new(seed);
         let mut rw = RollWorld::new(&mut world, &mut rng, false);
@@ -1213,7 +1213,7 @@ fn source_error_does_not_advance_loot_pool_rng() {
     let snap = snap_pt(Playthrough::UVHM, 50);
     let mut world = BalanceModWorld::new(true);
     let ammo_def = world.const_def("AmmoDrops_PerPlayer", 0.5);
-    world.add_pt3_modifier(1.0, 0.45, vec![(50, 0.18, f32::NAN)], true);
+    world.add_pt3_modifier(1.0, 0.625, vec![(50, 0.25, f32::NAN)], true);
     let mut rng = CrtRand::new(42);
     let expected = rng.clone();
     let err = {
@@ -1330,8 +1330,9 @@ fn off_balance_modifier_refuses_direct_and_inherited_skipped_properties_write_fr
 
     let mut t = ScriptToy::with_imports(&["Class", "IntProperty", "ObjectProperty", "ArrayProperty"]);
     let object = t.class("Object", 0);
+    let bm_cls = t.class("BalanceModifierDefinition", object);
     let wg_cls = t.class("WillowGlobals", object);
-    toy_array_of(&mut t, wg_cls, "PlayThroughBasedBalanceModifiers", "Object", object);
+    toy_array_of(&mut t, wg_cls, "PlayThroughBasedBalanceModifiers", "Object", bm_cls);
 
     let mut skip_body = 0i32.to_le_bytes().to_vec();
     skip_body.extend(t.p.int_tag("PlayThroughBasedBalanceModifiers", 1));
@@ -1501,12 +1502,12 @@ fn sol_r1_cold_modifier_table_populates_from_downloadable_balance_modifier() {
         world.entry_st,
         vec![
             ("MinEffectiveLevel", Value::Byte(50)),
-            ("ChestItemPool_Weight_2_Uncommon_PT3_Multiplier", world.aid_val(0.18)),
-            ("AmmoDropsPerPlayerMultiplier", world.aid_val(3.0)),
+            ("ChestItemPool_Weight_2_Uncommon_PT3_Multiplier", world.aid_val(0.25)),
+            ("AmmoDropsPerPlayerMultiplier", world.aid_val(2.5)),
         ],
     );
     world.space.write(bm, PropAddr::scalar(p_pt1), world.aid_val(1.0)).unwrap();
-    world.space.write(bm, PropAddr::scalar(p_pt2), world.aid_val(0.45)).unwrap();
+    world.space.write(bm, PropAddr::scalar(p_pt2), world.aid_val(0.625)).unwrap();
     world.space.write(bm, PropAddr::scalar(p_rows), Value::array(vec![row50])).unwrap();
 
     let object = world.space.classes.by_path("Core.Object").unwrap();
@@ -1533,9 +1534,9 @@ fn sol_r1_cold_modifier_table_populates_from_downloadable_balance_modifier() {
     let mut rw = RollWorld::new(&mut world, &mut rng, false);
     let mut cx = RollCx::new(&snap, EvalCx::new(&mut rw), &sys, &fx.4, ParityMode::Off);
     assert!((uncommon_chest_multiplier_for(&mut cx, 0, 10).unwrap() - 1.0).abs() < 1e-6);
-    assert!((uncommon_chest_multiplier_for(&mut cx, 1, 35).unwrap() - 0.45).abs() < 1e-6);
-    assert!((uncommon_chest_multiplier_for(&mut cx, 2, 50).unwrap() - 0.18).abs() < 1e-6);
-    assert!((ammo_multiplier_for(&mut cx, 2, 50, None).unwrap() - 3.0).abs() < 1e-6);
+    assert!((uncommon_chest_multiplier_for(&mut cx, 1, 35).unwrap() - 0.625).abs() < 1e-6);
+    assert!((uncommon_chest_multiplier_for(&mut cx, 2, 50).unwrap() - 0.25).abs() < 1e-6);
+    assert!((ammo_multiplier_for(&mut cx, 2, 50, None).unwrap() - 2.5).abs() < 1e-6);
     assert_eq!(ammo_multiplier_for(&mut cx, 3, 50, None).unwrap(), 1.0);
     drop(cx);
     drop(rw);
@@ -1799,7 +1800,7 @@ fn sol_r1_ammo_scaling_uses_pawn_game_stage_and_controller_context() {
         .unwrap();
     let ctrl = world.space.alloc(ctrl_cls, "Controller_0", None, Origin::Runtime).unwrap();
     let p_bonus = world.space.prop(ctrl_cls, "AmmoBonus").unwrap();
-    world.space.write(ctrl, PropAddr::scalar(p_bonus), Value::Float(3.0)).unwrap();
+    world.space.write(ctrl, PropAddr::scalar(p_bonus), Value::Float(2.5)).unwrap();
 
     let no_ctx = world.space.alloc(no_ctx_cls, "NoCtx", None, Origin::Runtime).unwrap();
     let bonus_vr = world.space.alloc(bonus_vr_cls, "BonusVr", None, Origin::Runtime).unwrap();
@@ -1833,7 +1834,7 @@ fn sol_r1_ammo_scaling_uses_pawn_game_stage_and_controller_context() {
         world.entry_st,
         vec![
             ("MinEffectiveLevel", Value::Byte(50)),
-            ("ChestItemPool_Weight_2_Uncommon_PT3_Multiplier", world.aid_val(0.18)),
+            ("ChestItemPool_Weight_2_Uncommon_PT3_Multiplier", world.aid_val(0.25)),
             ("AmmoDropsPerPlayerMultiplier", attr_aid),
         ],
     );
@@ -1862,17 +1863,17 @@ fn sol_r1_ammo_scaling_uses_pawn_game_stage_and_controller_context() {
         .with_value_resolver("Test.ControllerBonusResolver", ControllerBonusResolver)
         .unwrap();
 
-    // Pick a seed with first FRand() in (0.2, 0.6]: fires iff ammo multiplier is 3.0 (stage 50 + controller)!
+    // Pick a seed with first FRand() in (0.2, 0.5]: fires iff ammo multiplier is 2.5 (stage 50 + controller)!
     let seed = crate::roll::spread_seeds(500)
         .into_iter()
         .find(|&s| {
             let r = frand_f32(&mut CrtRand::new(s));
-            r > 0.2 && r <= 0.6
+            r > 0.2 && r <= 0.5
         })
         .unwrap();
 
-    // Spawn stage = 49 (< 50), pawn_game_stage = 50 (>= 50), controller_context = ctrl (AmmoBonus = 3.0):
-    // -> ammo multiplier evaluates at stage 50 with ctrl -> 3.0 -> 0.2 * 3.0 = 0.6 >= r -> fires!
+    // Spawn stage = 49 (< 50), pawn_game_stage = 50 (>= 50), controller_context = ctrl (AmmoBonus = 2.5):
+    // -> ammo multiplier evaluates at stage 50 with ctrl -> 2.5 -> 0.2 * 2.5 = 0.5 >= r -> fires!
     // -> dropped candidate stage is spawn stage 49 (distinct from pawn_game_stage 50)!
     let snap_spawn49 = snap_pt(Playthrough::UVHM, 49);
     {
@@ -2130,5 +2131,313 @@ fn sol_r1_validate_before_load_and_after_partial_writes_on_post_draw_refusal() {
             );
         }
         other => panic!("expected NotYet after partial writes, got {other:?}"),
+    }
+}
+
+/// Sol r2 Finding #3:
+/// 1. Unloaded `WillowGlobals` whose `PlayThroughBasedBalanceModifiers` declares `Array<Core.Object>` (not
+///    `BalanceModifierDefinition`) fails `BadData` with ZERO load transitions.
+/// 2. Unloaded `BalanceModifierDefinition` lacking a `BalanceModifiers` declaration fails `BadData` with ZERO load
+///    transitions.
+#[test]
+fn sol_r2_malformed_modifier_layouts_fail_before_loading() {
+    use ow_defs::DefStore;
+    use ow_defs::identity::IdentityPolicy;
+    use ow_package::testkit::reflect::Declarations;
+
+    struct SimpleDefWorld {
+        space: ObjectSpace,
+        defs: DefStore,
+        slots: GlobalSlots,
+        globals: ObjRef,
+        rng: CrtRand,
+    }
+    impl AttrWorld for SimpleDefWorld {
+        fn parts(&mut self) -> WorldParts<'_> {
+            WorldParts::new(&mut self.space, Some(&mut self.defs))
+        }
+        fn globals(&mut self) -> Result<ObjRef, AttrError> {
+            Ok(self.globals)
+        }
+        fn globals_object(&mut self) -> Result<Option<ObjRef>, AttrError> {
+            Ok(Some(self.globals))
+        }
+        fn game_info(&mut self) -> Result<Option<ObjRef>, AttrError> {
+            Ok(None)
+        }
+        fn global_slots(&mut self) -> &mut GlobalSlots {
+            &mut self.slots
+        }
+        fn attribute_changed(&mut self, _: ObjRef, _: PropId, _: NumForms) -> Result<(), AttrError> {
+            Ok(())
+        }
+        fn rng(&mut self, _: CrtStream) -> Result<&mut dyn Rand15, AttrError> {
+            Ok(&mut self.rng)
+        }
+    }
+
+    let fx = build_pkg("sol-r2-bad-layouts", |_| {});
+    let sys = AttributeSystem::standard().unwrap();
+    let snap = snap_pt(Playthrough::UVHM, 50);
+
+    // Case 1: Unloaded WillowGlobals with Array<Core.Object> element class -> BadData, 0 loads!
+    {
+        let dir = std::env::temp_dir().join(format!("ow-items-r2-bad-elem-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let core_pkg = {
+            let mut d = Declarations::new(&[]);
+            let obj = d.cls("Object", 0);
+            d.default_object(obj, "Object");
+            d.build()
+        };
+        let wg_pkg = {
+            let mut d = Declarations::new(&["Array", "Object"]);
+            let core = d.p.add_import("Core", "Package", 0, "Core");
+            let obj = d.p.add_import("Core", "Class", core, "Object");
+            let _bm_cls = d.cls("BalanceModifierDefinition", obj);
+            let wg_cls = d.cls("WillowGlobals", obj);
+            // Wrong element class: Core.Object instead of WillowGame.BalanceModifierDefinition!
+            d.array_of(wg_cls, "PlayThroughBasedBalanceModifiers", "Object", obj);
+            d.default_object(wg_cls, "WillowGlobals");
+            let none = d.none;
+            let mut body = 0i32.to_le_bytes().to_vec();
+            body.extend_from_slice(&none);
+            d.p.add_export(wg_cls, "ColdGlobals", body);
+            d.build()
+        };
+        let mut defs = DefStore::from_synthetic(
+            &dir,
+            &[("Core.upk", core_pkg.as_slice()), ("WillowGame.upk", wg_pkg.as_slice())],
+            IdentityPolicy::FirstInScanOrder,
+            ParityMode::Off,
+        )
+        .unwrap();
+        let mut space = ObjectSpace::new();
+        let wg_cls = defs.class_id(&mut space, "WillowGame.WillowGlobals").unwrap();
+        let _ = defs.class_id(&mut space, "WillowGame.BalanceModifierDefinition").unwrap();
+        let unloaded_wg = space
+            .alloc_stand_in(wg_cls, "ColdGlobals", Origin::Resource { package: 0, index: 1 })
+            .unwrap();
+        let mut world = SimpleDefWorld {
+            space,
+            defs,
+            slots: GlobalSlots::default(),
+            globals: unloaded_wg,
+            rng: CrtRand::new(1),
+        };
+        let loads_before = world.defs.load_transitions();
+        let mut rng = CrtRand::new(1);
+        let err = {
+            let mut rw = RollWorld::new(&mut world, &mut rng, false);
+            let mut cx = RollCx::new(&snap, EvalCx::new(&mut rw), &sys, &fx.4, ParityMode::Off);
+            balance_modifier_for_playthrough(&mut cx, 2).unwrap_err()
+        };
+        assert!(matches!(err, ItemError::BadData(_)), "expected BadData, got {err:?}");
+        assert_eq!(world.defs.load_transitions(), loads_before, "wrong element class must not load wg");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Case 2: Unloaded BalanceModifierDefinition missing `BalanceModifiers` declaration -> BadData, 0 loads!
+    {
+        let dir = std::env::temp_dir().join(format!("ow-items-r2-missing-bm-decl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let core_pkg = {
+            let mut d = Declarations::new(&[]);
+            let obj = d.cls("Object", 0);
+            d.default_object(obj, "Object");
+            d.build()
+        };
+        let wg_pkg = {
+            let mut d = Declarations::new(&["Array", "Object"]);
+            let core = d.p.add_import("Core", "Package", 0, "Core");
+            let obj = d.p.add_import("Core", "Class", core, "Object");
+            // BalanceModifierDefinition declares NO BalanceModifiers property!
+            let bm_cls = d.cls("BalanceModifierDefinition", obj);
+            d.default_object(bm_cls, "BalanceModifierDefinition");
+            let wg_cls = d.cls("WillowGlobals", obj);
+            d.array_of(wg_cls, "PlayThroughBasedBalanceModifiers", "Object", bm_cls);
+            d.default_object(wg_cls, "WillowGlobals");
+            let none = d.none;
+            let mut body = 0i32.to_le_bytes().to_vec();
+            body.extend_from_slice(&none);
+            d.p.add_export(bm_cls, "ColdBadBM", body);
+            d.build()
+        };
+        let mut defs = DefStore::from_synthetic(
+            &dir,
+            &[("Core.upk", core_pkg.as_slice()), ("WillowGame.upk", wg_pkg.as_slice())],
+            IdentityPolicy::FirstInScanOrder,
+            ParityMode::Off,
+        )
+        .unwrap();
+        let mut space = ObjectSpace::new();
+        let wg_cls = defs.class_id(&mut space, "WillowGame.WillowGlobals").unwrap();
+        let bm_cls = defs.class_id(&mut space, "WillowGame.BalanceModifierDefinition").unwrap();
+        let unloaded_bm = space
+            .alloc_stand_in(bm_cls, "ColdBadBM", Origin::Resource { package: 0, index: 1 })
+            .unwrap();
+        let wg = space.alloc(wg_cls, "WG", None, Origin::Runtime).unwrap();
+        let p_mods = space.prop(wg_cls, "PlayThroughBasedBalanceModifiers").unwrap();
+        space
+            .write(
+                wg,
+                PropAddr::scalar(p_mods),
+                Value::array(vec![
+                    Value::Object(None),
+                    Value::Object(None),
+                    Value::Object(Some(unloaded_bm)),
+                ]),
+            )
+            .unwrap();
+        let mut world = SimpleDefWorld {
+            space,
+            defs,
+            slots: GlobalSlots::default(),
+            globals: wg,
+            rng: CrtRand::new(1),
+        };
+        let loads_before = world.defs.load_transitions();
+        let mut rng = CrtRand::new(1);
+        let err = {
+            let mut rw = RollWorld::new(&mut world, &mut rng, false);
+            let mut cx = RollCx::new(&snap, EvalCx::new(&mut rw), &sys, &fx.4, ParityMode::Off);
+            ammo_multiplier_for(&mut cx, 2, 50, None).unwrap_err()
+        };
+        assert!(matches!(err, ItemError::BadData(_)), "expected BadData, got {err:?}");
+        assert_eq!(
+            world.defs.load_transitions(),
+            loads_before,
+            "missing BalanceModifiers declaration must refuse before loading bm"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Sol r2 Finding #4: cold modifier discovery propagates `NotYet { LayerAbsent("ow-defs") }` when a resident
+/// `DownloadableBalanceModifierDefinition.BalanceModifier` or `BalanceModifierDefinition.PlaythroughToBalance` was
+/// skipped during decode instead of silently falling back to `1.0`.
+#[test]
+fn sol_r2_cold_discovery_propagates_decode_skip_instead_of_neutral_one() {
+    use ow_defs::DefStore;
+    use ow_defs::identity::IdentityPolicy;
+    use ow_package::testkit::reflect::Declarations;
+
+    struct ColdSkipWorld {
+        space: ObjectSpace,
+        defs: DefStore,
+        slots: GlobalSlots,
+        globals: ObjRef,
+        rng: CrtRand,
+    }
+    impl AttrWorld for ColdSkipWorld {
+        fn parts(&mut self) -> WorldParts<'_> {
+            WorldParts::new(&mut self.space, Some(&mut self.defs))
+        }
+        fn globals(&mut self) -> Result<ObjRef, AttrError> {
+            Ok(self.globals)
+        }
+        fn globals_object(&mut self) -> Result<Option<ObjRef>, AttrError> {
+            Ok(Some(self.globals))
+        }
+        fn game_info(&mut self) -> Result<Option<ObjRef>, AttrError> {
+            Ok(None)
+        }
+        fn global_slots(&mut self) -> &mut GlobalSlots {
+            &mut self.slots
+        }
+        fn attribute_changed(&mut self, _: ObjRef, _: PropId, _: NumForms) -> Result<(), AttrError> {
+            Ok(())
+        }
+        fn rng(&mut self, _: CrtStream) -> Result<&mut dyn Rand15, AttrError> {
+            Ok(&mut self.rng)
+        }
+    }
+
+    let fx = build_pkg("sol-r2-cold-skip", |_| {});
+    let sys = AttributeSystem::standard().unwrap();
+    let snap = snap_pt(Playthrough::UVHM, 50);
+
+    for (tag, skip_on_dl) in [("dl-skip", true), ("bm-skip", false)] {
+        let dir = std::env::temp_dir().join(format!("ow-items-r2-cold-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let core_pkg = {
+            let mut d = Declarations::new(&[]);
+            let obj = d.cls("Object", 0);
+            d.default_object(obj, "Object");
+            d.build()
+        };
+        let wg_pkg = {
+            let mut d = Declarations::new(&["Array", "Int", "Object", "Struct"]);
+            let core = d.p.add_import("Core", "Package", 0, "Core");
+            let obj = d.p.add_import("Core", "Class", core, "Object");
+            let row_st = d.struct_("BalanceModification", None);
+            let bm_cls = d.cls("BalanceModifierDefinition", obj);
+            d.prop("Int", bm_cls, "PlaythroughToBalance", 0);
+            d.array_of(bm_cls, "BalanceModifiers", "Struct", row_st);
+            d.default_object(bm_cls, "BalanceModifierDefinition");
+            let dl_cls = d.cls("DownloadableBalanceModifierDefinition", obj);
+            d.prop("Object", dl_cls, "BalanceModifier", bm_cls);
+            d.default_object(dl_cls, "DownloadableBalanceModifierDefinition");
+            let wg_cls = d.cls("WillowGlobals", obj);
+            d.array_of(wg_cls, "PlayThroughBasedBalanceModifiers", "Object", bm_cls);
+            d.default_object(wg_cls, "WillowGlobals");
+            let none = d.none;
+
+            if skip_on_dl {
+                // IntProperty tag for ObjectProperty `BalanceModifier` causes decode skip!
+                let mut dl_body = 0i32.to_le_bytes().to_vec();
+                dl_body.extend(d.p.int_tag("BalanceModifier", 99));
+                dl_body.extend_from_slice(&none);
+                d.p.add_export(dl_cls, "SkippedDL", dl_body);
+            } else {
+                // BoolProperty tag for IntProperty `PlaythroughToBalance` causes decode skip!
+                let mut bm_body = 0i32.to_le_bytes().to_vec();
+                bm_body.extend(d.p.bool_tag("PlaythroughToBalance", true));
+                bm_body.extend_from_slice(&none);
+                d.p.add_export(bm_cls, "SkippedBM", bm_body);
+            }
+            d.build()
+        };
+        let mut defs = DefStore::from_synthetic(
+            &dir,
+            &[("Core.upk", core_pkg.as_slice()), ("WillowGame.upk", wg_pkg.as_slice())],
+            IdentityPolicy::FirstInScanOrder,
+            ParityMode::Off,
+        )
+        .unwrap();
+        let mut space = ObjectSpace::new();
+        let target_path = if skip_on_dl {
+            "WillowGame.SkippedDL"
+        } else {
+            "WillowGame.SkippedBM"
+        };
+        let _resident = defs
+            .find(&mut space, &ObjectPath::parse(target_path).unwrap())
+            .unwrap()
+            .unwrap();
+        let wg_cls = defs.class_id(&mut space, "WillowGame.WillowGlobals").unwrap();
+        let cold_wg = space.alloc(wg_cls, "ColdWG", None, Origin::Runtime).unwrap();
+        let mut world = ColdSkipWorld {
+            space,
+            defs,
+            slots: GlobalSlots::default(),
+            globals: cold_wg,
+            rng: CrtRand::new(1),
+        };
+        let writes_before = world.space.heap.committed_writes();
+        let mut rng = CrtRand::new(1);
+        let expected_rng = rng.clone();
+        let err = {
+            let mut rw = RollWorld::new(&mut world, &mut rng, false);
+            let mut cx = RollCx::new(&snap, EvalCx::new(&mut rw), &sys, &fx.4, ParityMode::Off);
+            ammo_multiplier_for(&mut cx, 2, 50, None).unwrap_err()
+        };
+        assert!(
+            matches!(&err, ItemError::NotYet(n) if matches!(n.missing, Missing::LayerAbsent("ow-defs"))),
+            "{tag}: expected LayerAbsent(\"ow-defs\"), got {err:?}"
+        );
+        assert_eq!(world.space.heap.committed_writes(), writes_before);
+        assert_eq!(rng, expected_rng);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

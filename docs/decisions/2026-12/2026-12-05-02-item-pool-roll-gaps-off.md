@@ -17,10 +17,12 @@ session was run. **Every rule is UNVERIFIED in the running game.** `ParityMode::
     (4 slots `0..=3`, indexed by `PlaythroughToBalance - 1`) from active DLC `DownloadableBalanceModifierDefinition`
     exports in `DefStore` (falling back to `BalanceModifierDefinition` exports) when `mode != ParityMode::Reference`
     and modifier exports are present, leaving empty stores untouched.
-  - **`crates/ow-cli/src/cmd/items_pools.rs` & `crates/ow-mission/src/vendors.rs`:** wired `PoolData::initialize_class_drops`
-    and `PoolData::default_class_drop_context` into `Session::open` / `Session::line` (Off mode only) and
-    `LevelView::level` / `vendors::roll_attachment` so stock empty class mod and keyed pools populate and drop cleanly
-    in Off while keeping `ParityMode::Reference` unchanged.
+  - **`crates/ow-cli/src/cmd/items_pools.rs` & `crates/ow-mission/src/vendors.rs`:** wired
+    `PoolData::from_files_and_startups` (scanning `Startup.upk` plus installed DLC `*_Startup_SF.upk` packages for
+    cross-package class-identifier and Aster/Lobelia associations), `PoolData::initialize_class_drops`, and
+    `PoolData::default_class_drop_context` into CLI (`Session::open` / `Session::line`, Off mode only) and vendors
+    (`MapView::open_for_mode(..., ParityMode::Off)` / `vendors::roll_attachment`), keeping `MapView::open` and
+    `ParityMode::Reference` 100% free of Off class-drop initialization.
   - **`crates/ow-items/src/roll.rs`:** forwarded `AttrWorld::globals_object` through `RollWorld` so Off-mode pool
     rolls reach `WillowGlobals` without breaking worlds that return `Ok(None)`.
   - **`crates/ow-items/src/pools.rs`:**
@@ -38,14 +40,18 @@ session was run. **Every rule is UNVERIFIED in the running game.** `ParityMode::
        pools roll strictly over `BalancedItems` (unmatched or unfilled pools fail the gate with 0 draws and 0 nested
        share).
     2. **Uncommon chest & per-player ammo multipliers (`GetUncommonChestItemPoolWeightMultiplier`,
-       `GetAmmoDropsPerPlayerMultiplier`):** validates `WillowGlobals` and `BalanceModifierDefinition` class layouts
-       and ancestry strictly BEFORE calling `ensure_loaded`; indexes `PlayThroughBasedBalanceModifiers` directly by
-       playthrough index (no clamp/wrap; cold empty tables resolve the 4 slots `0..=3` read-only from resident
-       `DownloadableBalanceModifierDefinition` / `BalanceModifierDefinition` objects by `PlaythroughToBalance - 1`);
-       scans `BalanceModifiers` backwards by `MinEffectiveLevel <= stage`; applies the `abs(result) < 1e-8 -> 1.0`
-       guard to uncommon chest only (no clamp on ammo); passes `PoolRequest::pawn_game_stage` (`GetGameStage()`,
-       distinct from spawn stage) and `PoolRequest::controller_context` (`Controller`) into ammo scaling; aligns
-       decode-skip refusals with `ow-balance/src/playthrough.rs` (`NotYet { LayerAbsent("ow-defs") }`).
+       `GetAmmoDropsPerPlayerMultiplier`):** validates `WillowGlobals` class ancestry and
+       `PlayThroughBasedBalanceModifiers` element-class ancestry (`BalanceModifierDefinition`), plus each selected
+       `BalanceModifierDefinition`'s required field declarations (`BalanceModifiers` or PT1/PT2 `Struct` field)
+       strictly BEFORE calling `ensure_loaded`; indexes `PlayThroughBasedBalanceModifiers` directly by playthrough
+       index (no clamp/wrap; cold empty tables resolve the 4 slots `0..=3` read-only from resident
+       `DownloadableBalanceModifierDefinition` / `BalanceModifierDefinition` objects by `PlaythroughToBalance - 1`,
+       propagating `NotYet { LayerAbsent("ow-defs") }` on any decode-skipped candidate rather than silently falling
+       back to `1.0`); scans `BalanceModifiers` backwards by `MinEffectiveLevel <= stage`; applies the
+       `abs(result) < 1e-8 -> 1.0` guard to uncommon chest only (no clamp on ammo); passes
+       `PoolRequest::pawn_game_stage` (`GetGameStage()`, distinct from spawn stage) and
+       `PoolRequest::controller_context` (`Controller`) into ammo scaling; aligns decode-skip refusals with
+       `ow-balance/src/playthrough.rs` (`NotYet { LayerAbsent("ow-defs") }`).
     3. **Readied & death listed-roll RNG order (`Listing::Readied`, `Listing::OnDeath`):** preflights static list
        structure and `bAutoReadyItems` flags before the first draw; draws `FRand()` strictly BEFORE evaluating
        `PoolProbability` (with `controller_context`) and testing `chance > 0.0` so randomized probabilities consume
@@ -62,13 +68,21 @@ session was run. **Every rule is UNVERIFIED in the running game.** `ParityMode::
        `ItemPoolInfo.PoolProbability = (0, None, None, 1)`, `BalancedInventoryData.Probability = (1, None, None, 1)`
        and `bDropOnDeath = true`). Unknown classes outside `DEFAULT_CHAIN` still refuse with `NotYet { NotRead }`,
        and tagged-but-undecoded values still refuse with `BadData`.
-- **Tests (synthetic fixtures):**
+- **Tests (synthetic fixtures, invented values only per rule 9):**
   - Updated existing Off-mode tests in `crates/ow-items/src/pools.rs` for retired `NotRead` paths.
-  - Added `crates/ow-items/src/pools_gaps_tests.rs` (8 dedicated suites covering all 7 gaps plus CDO filtering,
-    case-insensitive class-drop matching, cooked `ByteProperty` layout enforcement, and `ParityMode::Reference`
-    invariance, including 4 vs 6 loaded classes, legacy DLC customizations/class mods, teardown/re-init idempotence,
-    PT1/PT2/PT3 uncommon chest & ammo multipliers across stages 49/50/61/73 and negative/OOB playthroughs, `< 1e-8`
-    clamp vs no clamp, `Readied` draw order and no ammo scaling, `Quantity = 2` single-precision miss continuing to
-    iteration 2, `CrossDLCItemPoolDefinition` inheritance, and unknown-class / malformed-data refusals).
+  - Added `crates/ow-items/src/pools_gaps_tests.rs` covering all 7 gaps plus CDO filtering, case-insensitive class-drop
+    matching, cooked `ByteProperty` layout enforcement, `ParityMode::Reference` invariance, 4 vs 6 loaded classes,
+    legacy DLC customizations/class mods, Aster single-balance sub-pool association, teardown/re-init idempotence,
+    invented PT1/PT2/PT3 uncommon chest & ammo multipliers (including cold-table resolution and cold decode-skip
+    refusals), `< 1e-8` clamp vs no clamp, randomized-`PoolProbability` draw order (`FRand()` before evaluation),
+    distinct `pawn_game_stage` & `controller_context` ammo scaling, validate-before-load guards (wrong globals class,
+    wrong array element class, missing `BalanceModifiers` declaration) and `after_partial_writes` on post-draw
+    refusals, weight-sum & draw-product overflow rejection (`BadData`) distinct from finite interval misses in
+    `single_draw_at` (`None`, no fallback), `CrossDLCItemPoolDefinition` inheritance, and unknown-class / malformed-data
+    refusals.
+  - Added production-caller tests in `crates/ow-balance/src/offline.rs` (cold `PlayThroughBasedBalanceModifiers`
+    population), `crates/ow-cli/src/cmd/items_pools.rs`, and `crates/ow-mission/src/vendors/tests.rs` (Off class-drop
+    wiring, cross-package Aster association across `Startup.upk` and `Aster_Startup_SF.upk`, and `ParityMode::Reference`
+    open safety against malformed class-drop exports).
 - **Verification:** automated synthetic Rust unit tests only (`cargo test --workspace`, `crate_edges_test.py`,
   `leak_gate.py`, `decisions_index.py`). Not verified in the running game (UNVERIFIED).

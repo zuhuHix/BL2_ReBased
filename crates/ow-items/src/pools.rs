@@ -893,6 +893,61 @@ impl PoolData {
         input
     }
 
+    /// Like [`PoolData::from_files`], also appending `Startup.upk` and every installed DLC startup package
+    /// (`*_Startup_SF.upk`, sorted deterministically, with base `Startup.upk` first) not already listed in `files_in`.
+    /// Used by Off-mode callers so [`PoolData::initialize_class_drops`] resolves cross-package
+    /// `PlayerClassIdentifierDefinition`, `DLCLegacyPlayerClassIdentifierDefinition`, `KeyedItemPoolDefinition`, and
+    /// Aster/Lobelia class mod sub-pools (`NATIVE_ITEM_POOL_ROLL_GAPS.md` sections 3.1–3.2).
+    pub fn from_files_and_startups(
+        census: &ow_defs::identity::Census,
+        root: &Path,
+        files_in: &[&str],
+    ) -> CensusInput {
+        let mut owned: Vec<String> = files_in.iter().map(|s| (*s).to_string()).collect();
+        let mut push_if_new = |rel: String| {
+            if !owned.iter().any(|existing| {
+                ow_core::install::ends_with(Path::new(&rel), existing)
+                    || ow_core::install::ends_with(Path::new(existing), &rel)
+            }) {
+                owned.push(rel);
+            }
+        };
+        let mut startups: Vec<String> = census
+            .files
+            .iter()
+            .filter_map(|f| {
+                let name = f.file_name()?.to_str()?;
+                let lower = name.to_ascii_lowercase();
+                if lower == "startup.upk" || lower.ends_with("_startup_sf.upk") {
+                    let rel = f.strip_prefix(root).unwrap_or(f);
+                    Some(rel.to_string_lossy().replace('\\', "/"))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        startups.sort();
+        startups.dedup();
+        for s in startups.iter().filter(|s| {
+            Path::new(s)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("startup.upk"))
+        }) {
+            push_if_new(s.clone());
+        }
+        for s in startups.iter().filter(|s| {
+            Path::new(s)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| !n.eq_ignore_ascii_case("startup.upk"))
+        }) {
+            push_if_new(s.clone());
+        }
+        let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
+        Self::from_files(census, root, &refs)
+    }
+
     /// The class default object of a pool class (unqualified name), when the census held it.
     fn class_default(&self, class: &str) -> Option<Props> {
         self.lookup.get(&format!("{CLASS_DEFAULT_KEY}{class}"))
@@ -2144,9 +2199,6 @@ fn is_class_child_of(space: &ObjectSpace, class: ClassId, ancestor_path: &str) -
         let Some(layout) = space.classes.get_layout(c) else {
             return false;
         };
-        if !layout.is_defined() {
-            return false;
-        }
         if layout.path().as_str().eq_ignore_ascii_case(ancestor_path) {
             return true;
         }
@@ -2174,7 +2226,12 @@ fn with_partial_writes<T>(
 /// from resident objects on the heap when `WillowGlobals.PlayThroughBasedBalanceModifiers` is cold/empty
 /// (`NATIVE_ITEM_POOL_ROLL_GAPS.md` section 4.1, UNVERIFIED): walks resident `DownloadableBalanceModifierDefinition`
 /// entries first, then falls back to resident `BalanceModifierDefinition` entries. Performs zero loads and zero writes.
-fn resolve_cold_balance_modifiers(space: &ObjectSpace, defs: Option<&DefStore>) -> [Option<ObjRef>; 4] {
+/// Propagates `NotYet { LayerAbsent("ow-defs") }` if any candidate's `BalanceModifier` or `PlaythroughToBalance`
+/// property was skipped during decode so a decode skip never silently degrades to `1.0`.
+fn resolve_cold_balance_modifiers(
+    space: &ObjectSpace,
+    defs: Option<&DefStore>,
+) -> Result<[Option<ObjRef>; 4], ItemError> {
     let mut slots: [Option<ObjRef>; 4] = [None; 4];
     let is_resident = |o: ObjRef| -> bool {
         let Ok(obj) = space.heap.get(o) else {
@@ -2186,27 +2243,33 @@ fn resolve_cold_balance_modifiers(space: &ObjectSpace, defs: Option<&DefStore>) 
             .map_or(true, |l| obj.slots.len() < l.slot_count() as usize);
         !short_slots && !defs.is_some_and(|d| d.is_unloaded(space, o) || d.is_failed(space, o))
     };
-    let place_bm = |bm: ObjRef, slots: &mut [Option<ObjRef>; 4]| {
+    let place_bm = |bm: ObjRef, slots: &mut [Option<ObjRef>; 4]| -> Result<(), ItemError> {
         if !is_resident(bm) {
-            return;
+            return Ok(());
         }
         let Ok(obj) = space.heap.get(bm) else {
-            return;
+            return Ok(());
         };
         if !is_class_child_of(space, obj.class, BALANCE_MODIFIER_CLASS) {
-            return;
+            return Ok(());
         }
         let Some(p_pt) = space.prop(obj.class, "PlaythroughToBalance") else {
-            return;
+            return Ok(());
         };
         if is_skipped(defs, space, bm, p_pt) {
-            return;
+            return Err(NotYet::layer_absent(
+                "BalanceModifierDefinition.PlaythroughToBalance was skipped during decode",
+                "ow-defs",
+                RECORD_GAPS,
+            )
+            .into());
         }
         if let Ok(Value::Int(pt)) = space.read(bm, PropAddr::scalar(p_pt))
             && (1..=4).contains(pt)
         {
             slots[(*pt - 1) as usize] = Some(bm);
         }
+        Ok(())
     };
     if let Some(dl_cls) = space.classes.by_path(DOWNLOADABLE_BALANCE_MODIFIER_CLASS) {
         for o in space.heap.live(&space.classes, dl_cls) {
@@ -2220,10 +2283,15 @@ fn resolve_cold_balance_modifiers(space: &ObjectSpace, defs: Option<&DefStore>) 
                 continue;
             };
             if is_skipped(defs, space, o, p_bm) {
-                continue;
+                return Err(NotYet::layer_absent(
+                    "DownloadableBalanceModifierDefinition.BalanceModifier was skipped during decode",
+                    "ow-defs",
+                    RECORD_GAPS,
+                )
+                .into());
             }
             if let Ok(Value::Object(Some(bm))) = space.read(o, PropAddr::scalar(p_bm)) {
-                place_bm(*bm, &mut slots);
+                place_bm(*bm, &mut slots)?;
             }
         }
     }
@@ -2231,20 +2299,28 @@ fn resolve_cold_balance_modifiers(space: &ObjectSpace, defs: Option<&DefStore>) 
         && let Some(bm_cls) = space.classes.by_path(BALANCE_MODIFIER_CLASS)
     {
         for o in space.heap.live(&space.classes, bm_cls) {
-            place_bm(o, &mut slots);
+            place_bm(o, &mut slots)?;
         }
     }
-    slots
+    Ok(slots)
 }
 
 /// `WillowGlobals` playthrough modifier table lookup (`NATIVE_ITEM_POOL_ROLL_GAPS.md` section 4.1, UNVERIFIED):
-/// validates `WillowGlobals` and `PlayThroughBasedBalanceModifiers` layout BEFORE loading; indexes
-/// `WillowGlobals.PlayThroughBasedBalanceModifiers[playthrough]` directly (or resolves the 4 cold slots by
-/// `PlaythroughToBalance - 1` when empty) with no clamping and no wrapping; validates the selected
-/// `BalanceModifierDefinition` BEFORE loading it.
+/// validates `WillowGlobals` and `PlayThroughBasedBalanceModifiers` layout (including `BalanceModifierDefinition`
+/// element-class ancestry) BEFORE loading `wg`; indexes `WillowGlobals.PlayThroughBasedBalanceModifiers[playthrough]`
+/// directly (or resolves the 4 cold slots by `PlaythroughToBalance - 1` when empty) with no clamping and no wrapping;
+/// validates the selected `BalanceModifierDefinition` class and required field declarations BEFORE loading `bm`.
 fn balance_modifier_for_playthrough(
     cx: &mut RollCx<'_>,
     playthrough: i32,
+) -> Result<Option<ObjRef>, ItemError> {
+    balance_modifier_for_playthrough_for(cx, playthrough, None)
+}
+
+fn balance_modifier_for_playthrough_for(
+    cx: &mut RollCx<'_>,
+    playthrough: i32,
+    required_struct_field: Option<&str>,
 ) -> Result<Option<ObjRef>, ItemError> {
     if playthrough < 0 {
         return Ok(None);
@@ -2259,7 +2335,9 @@ fn balance_modifier_for_playthrough(
             Err(e) => return Err(e.into()),
         };
 
-        // Validate WillowGlobals class ancestry and PlayThroughBasedBalanceModifiers layout BEFORE loading `wg`.
+        // Validate WillowGlobals class ancestry and PlayThroughBasedBalanceModifiers layout (matching
+        // `ow-balance/src/playthrough.rs:354`, requiring element class deriving from BalanceModifierDefinition)
+        // strictly BEFORE calling `ensure_loaded` on `wg`.
         let prop = {
             let WorldParts { space, .. } = cx.eval.world.parts();
             let class = space.heap.get(wg).map_err(AttrError::from)?.class;
@@ -2287,7 +2365,8 @@ fn balance_modifier_for_playthrough(
                     if d.array_dim == 1
                         && matches!(
                             &d.kind,
-                            PropKind::Array(inner) if matches!(**inner, PropKind::Object { .. })
+                            PropKind::Array(inner)
+                                if matches!(**inner, PropKind::Object { class: elem_cls } if is_class_child_of(space, elem_cls, BALANCE_MODIFIER_CLASS))
                         ) => {}
                 other => {
                     return Err(bad(format!(
@@ -2321,7 +2400,7 @@ fn balance_modifier_for_playthrough(
             let slot = usize::try_from(playthrough).ok();
             let selected = if elems.is_empty() {
                 // Cold table (§4.1): resolve the 4 slots (0..=3) by PlaythroughToBalance - 1 without writing or loading.
-                let cold = resolve_cold_balance_modifiers(space, defs.as_deref());
+                let cold = resolve_cold_balance_modifiers(space, defs.as_deref())?;
                 slot.and_then(|i| cold.get(i).copied().flatten())
             } else {
                 match slot.and_then(|i| elems.get(i)) {
@@ -2335,7 +2414,8 @@ fn balance_modifier_for_playthrough(
                     }
                 }
             };
-            // Validate BalanceModifierDefinition class layout & ancestry BEFORE calling `ensure_loaded` on `bm`.
+            // Validate BalanceModifierDefinition class layout, ancestry, AND required property declarations
+            // strictly BEFORE calling `ensure_loaded` on `bm`.
             if let Some(bm) = selected {
                 let bm_class = space.heap.get(bm).map_err(AttrError::from)?.class;
                 if space.classes.get_layout(bm_class).is_some_and(|l| !l.is_defined()) {
@@ -2354,6 +2434,40 @@ fn balance_modifier_for_playthrough(
                         "WillowGlobals.PlayThroughBasedBalanceModifiers[{playthrough}] is {path}, not a \
                          {BALANCE_MODIFIER_CLASS}"
                     )));
+                }
+                if let Some(field_name) = required_struct_field {
+                    let Some(fp) = space.prop(bm_class, field_name) else {
+                        return Err(bad(format!(
+                            "BalanceModifierDefinition declares no {field_name}"
+                        )));
+                    };
+                    match space.classes.decl(fp) {
+                        Some(d) if d.array_dim == 1 && matches!(d.kind, PropKind::Struct(_)) => {}
+                        other => {
+                            return Err(bad(format!(
+                                "BalanceModifierDefinition.{field_name} has invalid layout {other:?}"
+                            )));
+                        }
+                    }
+                } else {
+                    let Some(bp) = space.prop(bm_class, "BalanceModifiers") else {
+                        return Err(bad(
+                            "BalanceModifierDefinition declares no BalanceModifiers",
+                        ));
+                    };
+                    match space.classes.decl(bp) {
+                        Some(d)
+                            if d.array_dim == 1
+                                && matches!(
+                                    &d.kind,
+                                    PropKind::Array(inner) if matches!(**inner, PropKind::Struct(_))
+                                ) => {}
+                        other => {
+                            return Err(bad(format!(
+                                "BalanceModifierDefinition.BalanceModifiers has invalid layout {other:?}"
+                            )));
+                        }
+                    }
                 }
             }
             selected
@@ -2607,12 +2721,12 @@ fn uncommon_chest_multiplier_for(
                 result = v;
             }
         } else if playthrough == 0 || playthrough == 1 {
-            if let Some(bm) = balance_modifier_for_playthrough(cx, 2)? {
-                let field = if playthrough == 0 {
-                    "ChestItemPool_Weight_2_Uncommon_PT1_Multiplier"
-                } else {
-                    "ChestItemPool_Weight_2_Uncommon_PT2_Multiplier"
-                };
+            let field = if playthrough == 0 {
+                "ChestItemPool_Weight_2_Uncommon_PT1_Multiplier"
+            } else {
+                "ChestItemPool_Weight_2_Uncommon_PT2_Multiplier"
+            };
+            if let Some(bm) = balance_modifier_for_playthrough_for(cx, 2, Some(field))? {
                 result = eval_balance_mod_prop(cx, bm, field, None)?;
             }
         }
