@@ -164,6 +164,23 @@ future Off implementations of all 19 remaining unread/partial/unported Link 14 n
 awaiting implementation) and approved Hub rulings L14-R1..L14-R3 (Option A) (including `Actor.SetLocation` in
 `ResurrectAtLocation`). No code changed, so no measured number moved. UNVERIFIED in game. Decision `2026-12-05-11`.
 
+**ANALYST-BLEND-SETTERS-AND-SKELMESH-GAPS (2026-12-05, pc-hummer, docs only, on
+docs/native-blend-setters-and-skelmesh-gaps from main ef0b55b3):** AI-assisted (Antigravity).
+NATIVE_BLEND_SETTERS_AND_SKELMESH_GAPS.md documents clean-room contracts for a follow-up implementation lane covering
+the 7 listed behavioural `NotRead` stops in `crates/ow-world/src/world/blend_setters.rs` (6 of 8 sites; 2
+`FIND_NOT_LOADED` loader guards stay unchanged) and `crates/ow-world/src/world/skeletal_mesh.rs` (1 of 8 sites,
+`ATTACHED` row 9; 7 residency and LOD-entry schema guards stay unchanged; docs-only, runtime refusals remain on `main`
+awaiting implementation): (1) `AnimNode.FindAllAnimNodes` `NO_TICK_LIST` fallback via pre-order depth-first `GetNodes`
+across all 59 `AnimNode` subclasses (2 implementations: leaf `AnimNode` and recursive `AnimNodeBlendBase`); (2)
+`AnimNodeBlend.SetBlendTarget` across all 9 subclasses (3 native bodies: base, additive/per-bone setting
+`Children[0].Weight = 1.0`, and `WillowAnimNode_Simple` switching on `bAdditive`), all 6 script registration keys,
+editor-mode global flag confirmed `false` in shipping game (`NOT_RENDERED_FLAG`), and non-null `SkelComponent` check on
+`bSkipBlendWhenNotRendered`; (3) `AnimNodeBlendList.SetActiveChild` across all 20 subclasses (1 shared native body)
+including `bPlayActiveChild` -> `AnimNodeSequence.ReplayAnim()` -> `PlayAnim(bLooping, Rate, 0.0)` across all 5
+`AnimNodeSequence` subclasses; and (4) `SkeletalMeshComponent.SetSkeletalMesh` scoped reattach guard no-op when
+`ActorComponent.Scene` is zero even when `bAttached` is true (`LayerAbsent("the render scene")` when `Scene` is
+non-zero). No code changed, so no measured number moved. UNVERIFIED in game. Decision `2026-12-05-39`.
+
 **ANALYST-ADD-HIT-LOCATION (2026-12-05, pc-hummer, docs only, on docs/native-add-hit-location from main ef0b55b3):**
 AI-assisted (Antigravity). NATIVE_ADD_HIT_LOCATION.md supplies clean-room evidence for follow-up Off implementations on
 the final tails of Links 3/5 and Link 14: (1) `WillowAIPawn.AddHitLocation(vector)` resolves the root
