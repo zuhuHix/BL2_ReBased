@@ -687,6 +687,24 @@ missing `ParticleEngineFlags` reclassifies to `LayerAbsent` (with all nine engin
 `Template == None` are specified in full. No code changed, so no measured number moved. UNVERIFIED in game. Decision
 `2026-12-05-68`.
 
+**ANALYST-PLACEMENT-AND-ENCROACHMENT-GAPS (2026-12-05, pc-hummer, docs only, on docs/native-placement-and-encroachment-gaps from main 36afe723):**
+AI-assisted (Antigravity). NATIVE_PLACEMENT_AND_ENCROACHMENT_GAPS.md closes the 16 listed runtime `NotRead` stops
+across `crates/ow-world/src/placement.rs` (10) and `crates/ow-world/src/placement_encroachment.rs` (6): (1) confirms
+only 3 `GetBoundingCylinder` implementations exist across all 322 `Engine.Actor` class tables (`NavigationPoint`
+subtree 21, `Pawn` subtree 19, `Actor` default 282), closing full-hierarchy dispatch; (2) reads the world multi-line
+sweep check's two-key unstable-sort comparator (ascending `Time`, then `bStartPenetrating` true before false, then `0`);
+(3) reads `Engine.Terrain` / `Engine.LandscapeProxy` trace filtering (terrain trace flag `8192` only) and
+`Volume`/`BlockingVolume`/`PhysicsVolume` `bPawnsOnly` (source is `Pawn`; `Volume` also checks `bBlockProjectiles` vs
+`Projectile`); (4) identifies the `bNoCollisionFail` and `bCollideActors` branch as an actor touch-overlap scan
+(`FindTouchingActors`) plus `bDeleteMe` check (not relocation); (5) identifies the pre-encroachment component loop as
+component conditional begin-play (empty no-op on 143 of 155 component classes; 4 override families only); (6) settles
+the encroachment `MOVE_STEP` gate (encroacher predicate: `bCollideActors` and
+`PHYS_Interpolating`/`PHYS_RigidBody`/`bCollideAsEncroacher`), removes `LEVEL_PART` (no level BSP query in encroachment
+checking), reads the actor encroachment query, overlap test (2 bodies), blocking test (5 bodies), encroacher push, and
+`EncroachingOn`/`RanInto`/`UnTouchActors`/`BeginTouch`/`EncroachedBy` pipeline, and reclassifies the listed host
+residency, stand-in, and unported spatial-collision boundaries to `NotPorted`. No code changed, so no measured number
+moved. UNVERIFIED in game. Decision `2026-12-05-73`.
+
 **ANALYST-ADD-HIT-LOCATION (2026-12-05, pc-hummer, docs only, on docs/native-add-hit-location from main ef0b55b3):**
 AI-assisted (Antigravity). NATIVE_ADD_HIT_LOCATION.md supplies clean-room evidence for follow-up Off implementations on
 the final tails of Links 3/5 and Link 14: (1) `WillowAIPawn.AddHitLocation(vector)` resolves the root
