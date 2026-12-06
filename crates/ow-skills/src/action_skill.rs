@@ -649,7 +649,8 @@ impl NativePack for Pack {
             }),
         )?;
         // AttributeExpressionEvaluator.Evaluate(ContextSource): its one expression, as EvaluateExpressions (And of one)
-        // with no override source (NATIVE_ATTRIBUTES.md section 11). Off checks residency and runs load-free.
+        // with no override source (NATIVE_ATTRIBUTES.md section 11). Off checks residency and runs load-free when
+        // `RequireResidentEvaluators` is active, and marks partial writes if a lazy load commits before a refusal.
         bind(
             vm,
             attr_eval,
@@ -659,52 +660,53 @@ impl NativePack for Pack {
                 let require_resident =
                     ow_inventory::equip::particle_effect::RequireResidentEvaluators::is_active(c.vm);
                 if c.vm.parity == ow_core::ParityMode::Off {
-                    if !require_resident {
-                        if c.vm.defs.is_unloaded(&c.vm.space, me) {
-                            let r = c.vm.defs.ensure_loaded(&mut c.vm.space, me);
-                            c.vm.log.extend(c.vm.defs.take_log());
-                            r.map_err(VmError::Def)?;
+                    return effects_lifecycle::with_partial_writes(c.vm, |vm| {
+                        if !require_resident {
+                            if vm.defs.is_unloaded(&vm.space, me) {
+                                let r = vm.defs.ensure_loaded(&mut vm.space, me);
+                                vm.log.extend(vm.defs.take_log());
+                                r?;
+                            }
+                            if let Some(src) = source
+                                && vm.defs.is_unloaded(&vm.space, src)
+                            {
+                                let r = vm.defs.ensure_loaded(&mut vm.space, src);
+                                vm.log.extend(vm.defs.take_log());
+                                r?;
+                            }
                         }
-                        if let Some(src) = source
-                            && c.vm.defs.is_unloaded(&c.vm.space, src)
-                        {
-                            let r = c.vm.defs.ensure_loaded(&mut c.vm.space, src);
-                            c.vm.log.extend(c.vm.defs.take_log());
-                            r.map_err(VmError::Def)?;
+                        ensure_resident_off(vm, me, attr_eval)?;
+                        if let Some(src) = source {
+                            ensure_resident_off(vm, src, attr_eval)?;
                         }
-                    }
-                    ensure_resident_off(c.vm, me, attr_eval)?;
-                    if let Some(src) = source {
-                        ensure_resident_off(c.vm, src, attr_eval)?;
-                    }
-                    if require_resident {
-                        ow_world::world::component_setters::check_not_skipped(
-                            c.vm,
-                            me,
-                            "Expression",
-                            attr_eval,
-                            ow_inventory::equip::particle_effect::RECORD,
-                        )?;
-                    }
-                    let e = resident_need_off(c.vm, me, "Expression", attr_eval)?;
-                    let data = expr_data(c.vm, &e)?;
-                    let sys = c.vm.attrs.clone();
-                    if require_resident {
-                        for op in [data.attribute_operand1, data.attribute_operand2].into_iter().flatten() {
-                            sys.preflight_read_resident(op, &mut EvalCx::new(&mut *c.vm))?;
+                        if require_resident {
+                            ow_world::world::component_setters::check_not_skipped(
+                                vm,
+                                me,
+                                "Expression",
+                                attr_eval,
+                                ow_inventory::equip::particle_effect::RECORD,
+                            )?;
                         }
-                        let holds = ow_attr::eval::load_free(
-                            ow_inventory::equip::particle_effect::GET_PARTICLE_EFFECT,
-                            || {
-                                let mut cx = EvalCx::new(&mut *c.vm);
+                        let e = resident_need_off(vm, me, "Expression", attr_eval)?;
+                        let data = expr_data(vm, &e)?;
+                        let sys = vm.attrs.clone();
+                        if require_resident {
+                            for op in [data.attribute_operand1, data.attribute_operand2].into_iter().flatten() {
+                                sys.preflight_read_resident(op, &mut EvalCx::new(&mut *vm))?;
+                            }
+                            let unit = ow_attr::eval::load_free_unit()
+                                .unwrap_or(ow_inventory::equip::particle_effect::GET_PARTICLE_EFFECT);
+                            let holds = ow_attr::eval::load_free(unit, || {
+                                let mut cx = EvalCx::new(&mut *vm);
                                 sys.expressions_hold(&[data], ExprMode::And, source, None, &mut cx)
-                            },
-                        )?;
-                        return Ok(Value::Bool(holds));
-                    }
-                    let mut cx = EvalCx::new(&mut *c.vm);
-                    let holds = sys.expressions_hold(&[data], ExprMode::And, source, None, &mut cx)?;
-                    return Ok(Value::Bool(holds));
+                            })?;
+                            return Ok(Value::Bool(holds));
+                        }
+                        let mut cx = EvalCx::new(&mut *vm);
+                        let holds = sys.expressions_hold(&[data], ExprMode::And, source, None, &mut cx)?;
+                        Ok(Value::Bool(holds))
+                    });
                 }
                 if require_resident {
                     ow_world::world::component_setters::check_not_skipped(
@@ -725,10 +727,11 @@ impl NativePack for Pack {
                 }
                 let mut cx = EvalCx::new(&mut *c.vm);
                 let holds = if require_resident {
-                    ow_attr::eval::load_free(
-                        ow_inventory::equip::particle_effect::GET_PARTICLE_EFFECT,
-                        || sys.expressions_hold(&[data], ExprMode::And, source, None, &mut cx),
-                    )?
+                    let unit = ow_attr::eval::load_free_unit()
+                        .unwrap_or(ow_inventory::equip::particle_effect::GET_PARTICLE_EFFECT);
+                    ow_attr::eval::load_free(unit, || {
+                        sys.expressions_hold(&[data], ExprMode::And, source, None, &mut cx)
+                    })?
                 } else {
                     sys.expressions_hold(&[data], ExprMode::And, source, None, &mut cx)?
                 };

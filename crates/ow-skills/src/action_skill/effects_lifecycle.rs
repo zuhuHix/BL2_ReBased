@@ -317,7 +317,7 @@ fn after_counted_writes(vm: &Vm, before: (u64, u64, u64, u64, u32, u32), err: Vm
     }
 }
 
-fn with_partial_writes<T>(vm: &mut Vm, f: impl FnOnce(&mut Vm) -> Result<T, VmError>) -> Result<T, VmError> {
+pub(crate) fn with_partial_writes<T>(vm: &mut Vm, f: impl FnOnce(&mut Vm) -> Result<T, VmError>) -> Result<T, VmError> {
     let before = marks(vm);
     f(vm).map_err(|e| after_counted_writes(vm, before, e))
 }
@@ -1412,9 +1412,45 @@ fn parse_effect_target_field(vm: &Vm, decl: &PropertyDecl, v: &Value, what: &str
 // §3: CompoundExpressionEvaluator.Evaluate & Skill.CalculateStateBasedOnConstraints
 // ---------------------------------------------------------------------------------------------------------------
 
-fn call_evaluator_resident(vm: &mut Vm, evaluator: ObjRef, context: Option<ObjRef>, what: &str) -> Result<bool, VmError> {
+fn with_require_resident_evaluators<T>(
+    vm: &mut Vm,
+    f: impl FnOnce(&mut Vm) -> Result<T, VmError>,
+) -> Result<T, VmError> {
+    use ow_inventory::equip::particle_effect::RequireResidentEvaluators;
+    let guard = match vm.service::<RequireResidentEvaluators>() {
+        Some(g) => g,
+        None => vm.add_service(RequireResidentEvaluators::default())?,
+    };
+    let prev = {
+        let g = guard
+            .try_borrow()
+            .map_err(|_| VmError::ServiceBorrowed("RequireResidentEvaluators"))?;
+        let prev = g.0.get();
+        g.0.set(prev + 1);
+        prev
+    };
+    struct Restore(std::rc::Rc<std::cell::RefCell<RequireResidentEvaluators>>, usize);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            if let Ok(g) = self.0.try_borrow() {
+                g.0.set(self.1);
+            }
+        }
+    }
+    let _restore = Restore(guard, prev);
+    f(vm)
+}
+
+fn call_evaluator_resident(
+    vm: &mut Vm,
+    evaluator: ObjRef,
+    context: Option<ObjRef>,
+    what: &'static str,
+) -> Result<bool, VmError> {
     ensure_resident(vm, evaluator, what)?;
-    call_bool_loaded(vm, evaluator, "Evaluate", vec![Value::Object(context)], what)
+    with_require_resident_evaluators(vm, |vm| {
+        load_free(what, || call_bool_loaded(vm, evaluator, "Evaluate", vec![Value::Object(context)], what))
+    })
 }
 
 /// `CompoundExpressionEvaluator.Evaluate(Object Context)` in `ParityMode::Off` (§3.1, UNVERIFIED):

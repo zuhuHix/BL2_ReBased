@@ -6534,3 +6534,379 @@ fn job166_compound_and_attribute_evaluators_lazy_load_normally_and_refuse_under_
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Sol delta High regression: `Skill.Activate` constraint evaluation activates `RequireResidentEvaluators` +
+/// `load_free` around `call_evaluator_resident` so resident `AttributeExpressionEvaluator` (both direct and nested
+/// inside `CompoundExpressionEvaluator`) cannot mutate `CachedUpgradeIndex` or grow `BlackMarketUpgrades` on a
+/// black-market upgrade resolver before `Skill.Activate` refuses an unsupported `BehaviorProviderDefinition`.
+#[test]
+fn sol_delta_high_skill_activate_constraint_guard_prevents_blackmarket_writes_on_provider_refusal() {
+    let mut h = Harness::new(ParityMode::Off);
+    let obj = PropKind::Object { class: h.object_c };
+    let ints_kind = PropKind::Array(Box::new(PropKind::Int));
+
+    let expr_data_s = reg_struct(
+        &mut h.vm.space,
+        "GearboxFramework.AttributeExpressionData",
+        vec![
+            ("AttributeOperand1", obj.clone()),
+            ("ComparisonOperator", PropKind::Byte { enum_: None }),
+            ("Operand2Usage", PropKind::Byte { enum_: None }),
+            ("AttributeOperand2", obj.clone()),
+            ("ConstantOperand2", PropKind::Float),
+        ],
+    );
+    let eval_base_c = h.vm.find_class("GearboxFramework.ExpressionEvaluator").unwrap();
+    let ctx_res_c = h.vm.find_class("Engine.AttributeContextResolver").unwrap();
+    let val_res_c = h.vm.find_class("Engine.AttributeValueResolver").unwrap();
+    let ctrl_ctx_c = reg_class(
+        &mut h.vm.space,
+        "Engine.ControllerAttributeContextResolver",
+        Some(ctx_res_c),
+        vec![],
+    );
+    let attr_eval_c = reg_class(
+        &mut h.vm.space,
+        "GearboxFramework.AttributeExpressionEvaluator",
+        Some(eval_base_c),
+        vec![("Expression", PropKind::Struct(expr_data_s))],
+    );
+    let f_attr_eval = declare_native(
+        &mut h.vm,
+        "GearboxFramework.AttributeExpressionEvaluator.Evaluate",
+        vec![("ContextSource", obj.clone(), 0)],
+        Some(PropKind::Bool),
+    );
+    Pack.register(&mut h.vm).unwrap();
+
+    let bm_wpc_c = reg_class(
+        &mut h.vm.space,
+        "Test.BmWpc",
+        Some(h.wpc_c),
+        vec![("BlackMarketUpgrades", ints_kind)],
+    );
+    let bm_upgrade_c = reg_class(
+        &mut h.vm.space,
+        "WillowGame.BlackMarketUpgradeDefinition",
+        Some(h.object_c),
+        vec![("CachedUpgradeIndex", PropKind::Int)],
+    );
+    let bm_res_c = reg_class(
+        &mut h.vm.space,
+        "WillowGame.BlackMarketUpgradeAttributeValueResolver",
+        Some(val_res_c),
+        vec![("AssociatedBlackMarketUpgrade", obj.clone())],
+    );
+    let globals_obj_c = reg_class(
+        &mut h.vm.space,
+        "WillowGame.WillowGlobals",
+        Some(h.object_c),
+        vec![("DefaultGlobalsDefinitionName", PropKind::Str)],
+    );
+    let bpd_c = reg_class(
+        &mut h.vm.space,
+        "GearboxFramework.BehaviorProviderDefinition",
+        Some(h.object_c),
+        vec![],
+    );
+
+    let bm_wpc = h.vm.instantiate(bm_wpc_c, "BmWpc").unwrap();
+    h.set(bm_wpc, "BlackMarketUpgrades", Value::array(vec![]));
+    let bm_upgrade = h.vm.instantiate(bm_upgrade_c, "BmUpgrade").unwrap();
+    h.set(bm_upgrade, "CachedUpgradeIndex", Value::Int(2));
+    let globals_obj = h.vm.instantiate(globals_obj_c, "WillowGlobals").unwrap();
+    h.set(
+        globals_obj,
+        "DefaultGlobalsDefinitionName",
+        Value::Str("TestPkg.GlobalsDef".into()),
+    );
+
+    struct GlobalsHooks(ObjRef);
+    impl ow_vm::api::WorldHooks for GlobalsHooks {
+        fn globals(&mut self, _w: ow_attr::api::WorldParts<'_>) -> Result<ObjRef, ow_attr::api::AttrError> {
+            Ok(self.0)
+        }
+        fn game_info(&mut self, _w: ow_attr::api::WorldParts<'_>) -> Result<ObjRef, ow_attr::api::AttrError> {
+            Err(ow_attr::api::AttrError::World("unused".into()))
+        }
+        fn engine_query(
+            &mut self,
+            _q: ow_attr::api::EngineQuery,
+            _source: ObjRef,
+            _w: ow_attr::api::WorldParts<'_>,
+        ) -> Result<Option<ObjRef>, ow_attr::api::AttrError> {
+            Ok(None)
+        }
+    }
+    h.vm.set_world_hooks(Rc::new(RefCell::new(GlobalsHooks(globals_obj)))).unwrap();
+
+    let ctrl_ctx = h.vm.instantiate(ctrl_ctx_c, "CtrlCtx").unwrap();
+    let bm_res = h.vm.instantiate(bm_res_c, "BmResolver").unwrap();
+    h.set(bm_res, "AssociatedBlackMarketUpgrade", Value::Object(Some(bm_upgrade)));
+    let attr_def = h.vm.instantiate(h.attr_def_c, "Attr_BM").unwrap();
+    h.set(attr_def, "ContextResolverChain", Value::array(vec![Value::Object(Some(ctrl_ctx))]));
+    h.set(attr_def, "ValueResolverChain", Value::array(vec![Value::Object(Some(bm_res))]));
+
+    let expr_val = {
+        let layout = h.vm.space.classes.struct_layout(expr_data_s).unwrap();
+        let mut sv = layout.zero().as_struct().unwrap().clone();
+        sv.fields[0] = Value::Object(Some(attr_def));
+        sv.fields[1] = Value::Byte(0); // Equal
+        sv.fields[2] = Value::Byte(1); // Constant
+        sv.fields[3] = Value::Object(None);
+        sv.fields[4] = Value::Float(0.0);
+        Value::Struct(Rc::new(sv))
+    };
+    let attr_eval = h.vm.instantiate(attr_eval_c, "AttrEval_BM").unwrap();
+    h.set(attr_eval, "Expression", expr_val);
+    let comp_eval = h.vm.instantiate(h.compound_c, "CompEval_BM").unwrap();
+    h.set(comp_eval, "Operator", Value::Byte(1)); // And
+    h.set(comp_eval, "Expression1", Value::Object(Some(attr_eval)));
+    h.set(comp_eval, "Expression2", Value::Object(None));
+
+    let bpd = h.vm.instantiate(bpd_c, "UnsupportedBpd").unwrap();
+    let def = h.vm.instantiate(h.skill_def_c, "Def_BM").unwrap();
+    h.set(def, "BehaviorProviderDefinition", Value::Object(Some(bpd)));
+    let skill = h.vm.instantiate(h.skill_c, "Skill_BM").unwrap();
+    h.set(skill, "Definition", Value::Object(Some(def)));
+    h.set(skill, "SkillInstigator", Value::Object(Some(bm_wpc)));
+
+    let p_cached = h.vm.space.prop(bm_upgrade_c, "CachedUpgradeIndex").unwrap();
+    let p_upgrades = h.vm.space.prop(bm_wpc_c, "BlackMarketUpgrades").unwrap();
+
+    // 1. Warm CachedUpgradeIndex (2) with short BlackMarketUpgrades ([]) via nested Compound ->
+    //    AttributeExpressionEvaluator: must refuse load-free without growing BlackMarketUpgrades.
+    h.set(
+        def,
+        "SkillConstraints",
+        Value::array(vec![h.make_constraint(
+            Some(comp_eval),
+            vec![],
+            true,
+            false,
+            false,
+            SkillState::Deactivated,
+        )]),
+    );
+    let writes0 = h.vm.space.heap.committed_writes();
+    let err1 = skill_activate(&mut h.vm, skill).unwrap_err();
+    assert!(
+        matches!(
+            err1,
+            VmError::NotYet(ref n)
+                if n.missing == Missing::NotRead
+                    && n.what.contains("BlackMarketUpgrades")
+                    && !n.what.starts_with(ow_core::notyet::PARTIAL_WRITES_PREFIX)
+        ),
+        "BlackMarketUpgrades array growth during Skill.Activate constraint must refuse write-free NotRead, got {err1:?}"
+    );
+    assert_eq!(h.vm.space.heap.committed_writes(), writes0);
+    assert_eq!(
+        h.vm.space.read(bm_wpc, PropAddr::scalar(p_upgrades)).unwrap().elements().unwrap().len(),
+        0
+    );
+    assert!(
+        !ow_inventory::equip::particle_effect::RequireResidentEvaluators::is_active(&h.vm),
+        "RequireResidentEvaluators guard must be restored after error"
+    );
+
+    // 2. Cold CachedUpgradeIndex (-1) via direct AttributeExpressionEvaluator: must refuse load-free
+    //    with 0 mutations (neither CachedUpgradeIndex nor BlackMarketUpgrades touched).
+    h.set(bm_upgrade, "CachedUpgradeIndex", Value::Int(-1));
+    h.set(
+        def,
+        "SkillConstraints",
+        Value::array(vec![h.make_constraint(
+            Some(attr_eval),
+            vec![],
+            true,
+            false,
+            false,
+            SkillState::Deactivated,
+        )]),
+    );
+    let writes1 = h.vm.space.heap.committed_writes();
+    let err2 = skill_activate(&mut h.vm, skill).unwrap_err();
+    assert!(
+        matches!(
+            err2,
+            VmError::NotYet(ref n)
+                if n.missing == Missing::NotRead && !n.what.starts_with(ow_core::notyet::PARTIAL_WRITES_PREFIX)
+        ),
+        "cold CachedUpgradeIndex during Skill.Activate constraint must refuse write-free NotRead, got {err2:?}"
+    );
+    assert_eq!(h.vm.space.heap.committed_writes(), writes1);
+    assert_eq!(h.vm.space.read(bm_upgrade, PropAddr::scalar(p_cached)).unwrap(), &Value::Int(-1));
+    assert_eq!(
+        h.vm.space.read(bm_wpc, PropAddr::scalar(p_upgrades)).unwrap().elements().unwrap().len(),
+        0
+    );
+    assert!(!ow_inventory::equip::particle_effect::RequireResidentEvaluators::is_active(&h.vm));
+
+    // 3. Warm CachedUpgradeIndex (0) with in-bounds BlackMarketUpgrades ([0]): constraint evaluates cleanly
+    //    without mutating state, and Skill.Activate then refuses BehaviorProviderDefinition write-free.
+    h.set(bm_upgrade, "CachedUpgradeIndex", Value::Int(0));
+    h.set(bm_wpc, "BlackMarketUpgrades", Value::array(vec![Value::Int(0)]));
+    let writes2 = h.vm.space.heap.committed_writes();
+    let err3 = skill_activate(&mut h.vm, skill).unwrap_err();
+    assert!(
+        matches!(
+            err3,
+            VmError::NotYet(ref n)
+                if matches!(n.missing, Missing::LayerAbsent("BehaviorKernel"))
+                    && !n.what.starts_with(ow_core::notyet::PARTIAL_WRITES_PREFIX)
+        ),
+        "expected write-free BehaviorKernel refusal after clean constraint pass, got {err3:?}"
+    );
+    assert_eq!(h.vm.space.heap.committed_writes(), writes2);
+    assert!(!ow_inventory::equip::particle_effect::RequireResidentEvaluators::is_active(&h.vm));
+
+    // 4. Control check: outside Skill.Activate / RequireResidentEvaluators, direct AttributeExpressionEvaluator
+    //    with CachedUpgradeIndex=2 and BlackMarketUpgrades=[] DOES grow BlackMarketUpgrades to len 3, proving the
+    //    guard in cases 1-2 is what blocked the leak.
+    h.set(bm_upgrade, "CachedUpgradeIndex", Value::Int(2));
+    h.set(bm_wpc, "BlackMarketUpgrades", Value::array(vec![]));
+    let ret = h.vm.call(f_attr_eval, Some(attr_eval), vec![Value::Object(Some(bm_wpc))]).unwrap().ret;
+    assert_eq!(ret, Value::Bool(true));
+    assert_eq!(
+        h.vm.space.read(bm_wpc, PropAddr::scalar(p_upgrades)).unwrap().elements().unwrap().len(),
+        3
+    );
+}
+
+/// Sol delta Medium regression: in Off mode (`!RequireResidentEvaluators`), if `AttributeExpressionEvaluator.Evaluate`
+/// lazy-loads a cold `me` handle and then refuses because `Expression` was decode-skipped, the returned `NotYet` must
+/// be marked with `PARTIAL_WRITES_PREFIX` (while a second call on the now-resident handle is unmarked).
+#[test]
+fn sol_delta_medium_cold_attr_eval_skipped_expression_marks_partial_writes() {
+    use ow_defs::identity::IdentityPolicy;
+    use ow_package::testkit::ints;
+    use ow_package::testkit::reflect::toy_struct;
+    use ow_package::testkit::script::{FunctionSpec, Param, ScriptToy};
+
+    const NATIVE: u32 = 0x0000_0400;
+    let dir = std::env::temp_dir().join(format!("ow_sol_delta_skipped_attr_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let gb_bytes = {
+        let mut t = ScriptToy::with_imports(&[
+            "Class",
+            "Function",
+            "ScriptStruct",
+            "ObjectProperty",
+            "ByteProperty",
+            "BoolProperty",
+            "FloatProperty",
+            "StructProperty",
+        ]);
+        let obj_c = t.class("Object", 0);
+        let expr_s = toy_struct(&mut t, obj_c, "AttributeExpressionData", None);
+        t.prop("Object", expr_s, "AttributeOperand1", 0, obj_c);
+        t.prop("Byte", expr_s, "ComparisonOperator", 0, 0);
+        t.prop("Byte", expr_s, "Operand2Usage", 0, 0);
+        t.prop("Object", expr_s, "AttributeOperand2", 0, obj_c);
+        t.prop("Float", expr_s, "ConstantOperand2", 0, 0);
+
+        let eval_c = t.class("ExpressionEvaluator", obj_c);
+        let ctx_param = || vec![Param { type_ref: obj_c, ..Param::new("Object", "Context") }];
+        t.function(
+            eval_c,
+            "Evaluate",
+            &ctx_param(),
+            Some(("Bool", 0)),
+            &[],
+            &FunctionSpec::new(NATIVE, "Evaluate"),
+            |_| None,
+        );
+
+        let attr_eval_c = t.class("AttributeExpressionEvaluator", eval_c);
+        t.prop("Struct", attr_eval_c, "Expression", 0, expr_s);
+        t.function(
+            attr_eval_c,
+            "Evaluate",
+            &ctx_param(),
+            Some(("Bool", 0)),
+            &[],
+            &FunctionSpec::new(NATIVE, "Evaluate"),
+            |_| None,
+        );
+
+        let holder_c = t.class("EvalHolder", obj_c);
+        t.prop("Object", holder_c, "Ref", 0, eval_c);
+
+        // Cold AttributeExpressionEvaluator whose Expression tag is malformed -> decode-skipped on load.
+        let mut bad_body = ints(&[0]);
+        bad_body.extend(t.p.tag("Expression", "IntProperty", &[0x01]));
+        bad_body.extend_from_slice(&t.none);
+        let bad_exp = t.p.add_export(attr_eval_c, "Attr_SkippedExpr", bad_body);
+
+        let mut holder_body = ints(&[0]);
+        holder_body.extend(t.p.object_tag("Ref", bad_exp));
+        holder_body.extend_from_slice(&t.none);
+        t.p.add_export(holder_c, "Holder_0", holder_body);
+
+        t.build()
+    };
+
+    let defs = DefStore::from_synthetic(
+        &dir,
+        &[("GearboxFramework.upk", gb_bytes.as_slice())],
+        IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+    )
+    .unwrap();
+    let mut vm = Vm::new(
+        ObjectSpace::new(),
+        defs,
+        Rc::new(AttributeSystem::standard().unwrap()),
+        ParityMode::Off,
+    );
+    let _ = vm.find_class("GearboxFramework.AttributeExpressionEvaluator").unwrap();
+    crate::action_skill::Pack.register(&mut vm).unwrap();
+
+    let holder = vm
+        .defs
+        .find(&mut vm.space, &ObjectPath::parse("GearboxFramework.Holder_0").unwrap())
+        .unwrap()
+        .unwrap();
+    let holder_cls = vm.space.heap.get(holder).unwrap().class;
+    let p_ref = vm.space.prop(holder_cls, "Ref").unwrap();
+    let cold_attr = match vm.space.read(holder, PropAddr::scalar(p_ref)).unwrap() {
+        Value::Object(Some(o)) => *o,
+        other => panic!("expected cold Attr_SkippedExpr handle, got {other:?}"),
+    };
+    assert!(vm.defs.is_unloaded(&vm.space, cold_attr), "Attr_SkippedExpr must start unloaded");
+
+    let f_attr = vm
+        .find_function("GearboxFramework.AttributeExpressionEvaluator.Evaluate")
+        .unwrap();
+    let loads0 = vm.defs.load_transitions();
+
+    // 1. Cold handle: ensure_loaded commits the load, then skipped Expression refuses -> MUST mark partial writes.
+    let err1 = vm.call(f_attr, Some(cold_attr), vec![Value::Object(None)]).unwrap_err();
+    assert!(!vm.defs.is_unloaded(&vm.space, cold_attr), "cold handle must have been loaded");
+    assert!(vm.defs.load_transitions() > loads0, "load_transitions must have incremented");
+    assert!(
+        matches!(
+            err1,
+            VmError::NotYet(ref n)
+                if n.missing == Missing::NotRead && n.what.starts_with(ow_core::notyet::PARTIAL_WRITES_PREFIX)
+        ),
+        "skipped Expression after cold load must mark PARTIAL_WRITES_PREFIX, got {err1:?}"
+    );
+
+    // 2. Now-resident handle: no load/write occurs before refusal -> MUST stay unmarked.
+    let loads1 = vm.defs.load_transitions();
+    let err2 = vm.call(f_attr, Some(cold_attr), vec![Value::Object(None)]).unwrap_err();
+    assert_eq!(vm.defs.load_transitions(), loads1);
+    assert!(
+        matches!(
+            err2,
+            VmError::NotYet(ref n)
+                if n.missing == Missing::NotRead && !n.what.starts_with(ow_core::notyet::PARTIAL_WRITES_PREFIX)
+        ),
+        "skipped Expression on already-resident handle must stay unmarked, got {err2:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

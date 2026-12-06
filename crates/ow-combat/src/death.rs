@@ -800,6 +800,16 @@ fn compound_scalar_obj(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<Opt
     }
 }
 
+/// Loads an unloaded definition handle while preserving typed `DefError::NotYet` -> `VmError::NotYet`.
+fn load_typed_off(vm: &mut Vm, o: ObjRef) -> Result<(), VmError> {
+    if vm.defs.is_unloaded(&vm.space, o) {
+        let r = vm.defs.ensure_loaded(&mut vm.space, o);
+        vm.log.extend(vm.defs.take_log());
+        r?;
+    }
+    Ok(())
+}
+
 /// Canonical `ParityMode::Off` rule for `CompoundExpressionEvaluator.Evaluate(Object Context)`
 /// (`NATIVE_SKILL_EFFECTS_AND_CONSTRAINTS.md` §3.1; UNVERIFIED):
 /// `Or` (`0` or `*_or` enum) / `And` (`1` or `*_and` enum); `None` child evaluates as `true`;
@@ -815,6 +825,8 @@ pub fn evaluate_compound_expression_off(
         vm.rng.draws(),
         vm.defs.load_transitions(),
         vm.class_code_loads(),
+        vm.global_slots.get(0).to_bits(),
+        vm.global_slots.get(1).to_bits(),
     );
     evaluate_compound_expression_off_inner(vm, evaluator, context).map_err(|err| {
         let after = (
@@ -822,6 +834,8 @@ pub fn evaluate_compound_expression_off(
             vm.rng.draws(),
             vm.defs.load_transitions(),
             vm.class_code_loads(),
+            vm.global_slots.get(0).to_bits(),
+            vm.global_slots.get(1).to_bits(),
         );
         match err {
             VmError::NotYet(n) if after != before => VmError::NotYet(n.after_partial_writes()),
@@ -840,7 +854,7 @@ fn evaluate_compound_expression_off_inner(
     let require_resident =
         ow_inventory::equip::particle_effect::RequireResidentEvaluators::is_active(vm);
     if !require_resident {
-        loaded(vm, evaluator)?;
+        load_typed_off(vm, evaluator)?;
     }
     compound_resident(vm, evaluator, WHAT)?;
     let expr1 = compound_scalar_obj(vm, evaluator, "Expression1", WHAT)?;
@@ -895,7 +909,7 @@ fn evaluate_compound_expression_off_inner(
         if ow_inventory::equip::particle_effect::RequireResidentEvaluators::is_active(vm) {
             return evaluate_child(vm, c_obj, Value::Object(context));
         }
-        loaded(vm, c_obj)?;
+        load_typed_off(vm, c_obj)?;
         compound_resident(vm, c_obj, WHAT)?;
         let (c_class, c_state) = {
             let entry = vm.space.heap.get(c_obj)?;
