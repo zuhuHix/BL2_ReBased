@@ -8,26 +8,32 @@
 //! `docs/verification/NATIVE_GETPHYSXLEVEL_AND_AFTER.md`; this lane did not read the executable.
 //! **Every behavioral rule here is UNVERIFIED in the running game.** `ParityMode::Reference` remains unbound.
 //!
-//! All 14 rule-gap `NotRead` stops in this module are closed; skipped-on-decode tainted tags (`DefStore::is_skipped_or_inherited`)
-//! still refuse write-free with `NotYet { NotRead }` rather than falling back to defaults:
+//! All 14 rule-gap `NotRead` stops in this module are closed (keeping `LayerAbsent(HARNESS_LAYER / DEFS_LAYER /
+//! SCENE_RENDER_LAYER)` from PR #995 for unported layer stops, plus `NATIVE_PARTICLE_ACTIVATION_GAPS.md`'s native
+//! behavioral refinements); skipped-on-decode tainted tags (`DefStore::is_skipped_or_inherited`) still refuse write-free
+//! with `NotYet { NotRead }` rather than falling back to defaults:
 //! - **Planned, never applied inside [`Setup`]:** [`Setup`] runs a write-free, load-free, draw-free preflight over an
 //!   overlay; each planned write is validated against scalar (`array_dim == 1`) declarations and heap write rules.
 //!   Callers apply planned writes atomically after preflight passes, marking any late `NotYet` after the first write
 //!   with `after_writes`.
-//! - **Engine flags (`ParticleEngineFlags`):** missing service is `NotYet { LayerAbsent }` ([`FLAGS_LAYER`]);
+//! - **Engine flags (`ParticleEngineFlags`):** missing service is `NotYet { LayerAbsent }` ([`HARNESS_LAYER`]);
 //!   non-game or editor sessions are `NotYet { NotPorted }` ([`OUTSIDE_SESSION`]).
 //! - **`StopAudio`:** looping-sound active test requires both `SourceComponent != None` and `AkPlayingId != 0`;
 //!   `StopLoopingAudioEvent` posts only when looping is active; `StopAudioEvent` posts only when `!destroyed` and (in
 //!   a game session) `Owner != None`; destroyed components skip reading `Template` while still clearing
 //!   `bStartEventPlayed` and zeroing `LoopingAkPlayingInfo`.
 //! - **`PhysxParticleSystemRef` swap:** single-hop `EffectiveParticleSystemAfterPhysXMutator()` against
-//!   `EngineObject.PhysXLevel` (`0..=2`; `LayerAbsent` on absent `EngineObject`; skipped with zero `EngineObject`
-//!   lookup when `PhysxParticleSystemRef` is `None` or all three `bLoadIfPhysXLevel{0,1,2}` flags are false).
-//! - **Reattach & transform:** `ConditionalUpdateComponent` with `bAttached && bNeedsReattach` refuses `NotPorted`;
-//!   owned `BeginDeferredReattach`/`BeginDeferredUpdateTransform` exclude `destroyed` and template/CDO owners;
-//!   ownerless `BeginDeferredReattach` is a no-op when `!bAttached && !destroyed`; ownerless attached
-//!   `UpdateTransform` is a no-op when `!bIsActive` and `NotPorted` when `bIsActive`.
-//! - **`SetTemplate(None)` and `ActivateSystem` with `Template == None`:** fully implemented per sections 7 and 8.
+//!   `EngineObject.PhysXLevel` (`0..=2`; `LayerAbsent(ENGINE_LAYER)` on absent `EngineObject`; skipped with zero
+//!   `EngineObject` lookup when `PhysxParticleSystemRef` is `None` or all three `bLoadIfPhysXLevel{0,1,2}` flags are
+//!   false).
+//! - **Reattach & transform:** `ConditionalUpdateComponent` with `bAttached && bNeedsReattach` refuses
+//!   `LayerAbsent(SCENE_RENDER_LAYER)`; owned `BeginDeferredReattach`/`BeginDeferredUpdateTransform` exclude
+//!   `destroyed` and template/CDO owners; ownerless `BeginDeferredReattach` is a no-op when `!bAttached && !destroyed`;
+//!   ownerless attached `UpdateTransform` is a no-op when `!bIsActive` and `LayerAbsent(SCENE_RENDER_LAYER)` when
+//!   `bIsActive`.
+//! - **`SetTemplate(None)` and `ActivateSystem` with `Template == None`:** `SetTemplate` clears `bIsActive := false`
+//!   before clearing `SMComponents`/`SMMaterialInterfaces`; `ActivateSystem(None)` follows `#941` §8 (`SetLODLevel(0)`
+//!   is a no-op when `Template == None`, leaving `LODLevel` untouched).
 
 use ow_core::{DetMap, NotYet};
 use ow_object::heap::Origin;
@@ -41,6 +47,7 @@ use super::{
     ATTACH, RECORD, REATTACH_OWNER, REATTACH_OWNER_NOT_LOADED, REATTACH_SCENE, SCENE_LAYER, SceneLayer, is_zero,
 };
 use crate::equip::{bad, field, object_of, required};
+use ow_world::world::component_setters::{DEFS_LAYER, SCENE_RENDER_LAYER, check_not_skipped};
 
 /// The original activation analyst note.
 pub const RECORD_ACTIVATION: &str = "docs/verification/NATIVE_PARTICLE_ACTIVATION.md";
@@ -49,8 +56,6 @@ pub const RECORD_GAPS: &str = "docs/verification/NATIVE_PARTICLE_ACTIVATION_GAPS
 /// The engine flags not supplied by the world's set-up (hub ruling 1 on #597).
 pub const FLAGS: &str =
     "ParticleSystemComponent.SetTemplate: the engine flags (a harness input the world's set-up did not supply)";
-/// Absent layer name when [`ParticleEngineFlags`] is not installed in the world.
-pub const FLAGS_LAYER: &str = "the particle engine flags service (the port's world has none)";
 /// The implementer's guard: engine flags this port does not take, the editor or a session that is not a game.
 pub const OUTSIDE_SESSION: &str =
     "ParticleSystemComponent.SetTemplate: engine flags outside a game session (the editor or a non-game session; not ported)";
@@ -66,20 +71,18 @@ pub const WORLD_TIME: &str = "ParticleSystemComponent.ActivateSystem: the world'
 /// The implementer's guard: an LOD level that would change (step 16's reattach and the instances' LOD).
 pub const LOD_CHANGE: &str =
     "ParticleSystemComponent.ActivateSystem: a change of LOD level (the instances' LOD and its reattach)";
-/// `ConditionalUpdateComponent` scene detach and immediate reattach (not ported).
-pub const CONDITIONAL_REATTACH: &str =
-    "ParticleSystemComponent.ConditionalUpdateComponent: scene detach and immediate reattach";
-/// The reset's stop-audio step met an old template that is not resident (`NotPorted`).
+/// The reset's stop-audio step met an old template that is not resident (`LayerAbsent(DEFS_LAYER)`).
 pub const OLD_NOT_LOADED: &str =
     "ParticleSystemComponent.SetTemplate: the old template's stop audio events read a template that is not loaded (a load is a write)";
-/// The same residency guard for `Template` in activation's stop-audio step (`NotPorted`).
+/// The same residency guard for `Template` in activation's stop-audio step (`LayerAbsent(DEFS_LAYER)`).
 pub const T_NOT_LOADED: &str =
     "ParticleSystemComponent.ActivateSystem: the template's stop audio events read a template that is not loaded (a load is a write)";
 pub const PARTICLE_LAYER: &str = "a particle simulation layer (the port has none)";
 pub const AUDIO_LAYER: &str = "an audio layer (the port has none)";
 pub const CAMERA_LAYER: &str = "a camera layer (the port has none)";
 pub const CLOCK_LAYER: &str = "a world clock (the port's world has none)";
-/// #581's refusal C2 (static/tick-disabled owner immediate component update, not ported).
+pub const HARNESS_LAYER: &str = "harness / world setup";
+/// #581's refusal C2 (static/tick-disabled owner immediate component update).
 pub const C2: &str = "the deferred transform update: the owner's component update";
 /// #581's refusal D (active ownerless component transform update, not ported).
 pub const D: &str = "the deferred transform update: the component's own transform update";
@@ -223,26 +226,6 @@ pub(super) const OWNER_FIELDS: [(&str, K); 4] = [
 
 pub(super) const VECTOR_KIND: K = VECTOR;
 
-/// Refuses write-free with `NotYet { NotRead }` when `o.name` (or its inherited archetype/CDO tag) was skipped on
-/// decode, so tainted default values never drive branching or copied timing/LOD/audio state.
-fn require_not_skipped(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<(), VmError> {
-    let class = vm.space.heap.get(o)?.class;
-    let Some(p) = vm.space.prop(class, name) else {
-        return Ok(());
-    };
-    if vm.defs.is_skipped_or_inherited(&vm.space, o, p) {
-        return Err(NotYet::not_read(
-            format!(
-                "{what}: {}.{name} was skipped on decode (tainted default)",
-                ow_attr::eval::class_path(&vm.space, o),
-            ),
-            RECORD_GAPS,
-        )
-        .into());
-    }
-    Ok(())
-}
-
 /// Scalar (`array_dim == 1`) declared [`PropKind`] for `name` on `o`, else `VmError::Script`.
 fn scalar_declared(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<PropKind, VmError> {
     let class = vm.space.heap.get(o)?.class;
@@ -337,12 +320,12 @@ impl<'a> Setup<'a> {
         }
     }
 
-    /// `name` on `o` as the plan has it so far.
+    /// `name` on `o` as the plan has it so far (refusing decode-skipped heap slots as typed `NotRead`).
     pub fn get(&self, o: ObjRef, name: &'static str) -> Result<Value, VmError> {
         match self.overlay.get(&(o, name)) {
             Some(v) => Ok(v.clone()),
             None => {
-                require_not_skipped(self.vm, o, name, WHAT)?;
+                check_not_skipped(self.vm, o, name, WHAT, RECORD_ACTIVATION)?;
                 required(self.vm, o, name, WHAT)
             }
         }
@@ -451,15 +434,20 @@ impl<'a> Setup<'a> {
         Ok(self.array(owner, "Components")?.contains(&Value::Object(Some(self.c))))
     }
 
-    /// `ActorComponent.ConditionalUpdateComponent` (`NATIVE_PARTICLE_ACTIVATION_GAPS.md` §4.1, UNVERIFIED):
-    /// called only when `Owner` is present. `bAttached && bNeedsReattach` triggers unported scene detach/reattach
-    /// (`NotPorted`); `bAttached && bNeedsUpdateTransform` clears `bNeedsUpdateTransform`; unattached attaches via
-    /// `SceneLayer`.
+    /// Part 1's immediate conditional component update (section 2, step 4; section 7.3, step 3;
+    /// `NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md` §2.1): reached whenever `bAttached` and `bNeedsReattach` are
+    /// set regardless of whether `Owner` is static or has ticking disabled (distinct from deferred `deferred_reattach`).
     fn conditional_update(&mut self, owner: ObjRef) -> Result<(), VmError> {
         let c = self.c;
         if self.attached()? {
             if self.flag(c, "bNeedsReattach")? {
-                return Err(NotYet::not_ported(CONDITIONAL_REATTACH, RECORD_GAPS).into());
+                if self.object(c, "Owner")?.is_some() {
+                    return Err(NotYet::layer_absent(REATTACH_OWNER, SCENE_RENDER_LAYER, RECORD).into());
+                }
+                if !is_zero(&self.get(c, "Scene")?, WHAT)? {
+                    return Err(NotYet::layer_absent(REATTACH_SCENE, SCENE_RENDER_LAYER, RECORD).into());
+                }
+                return Ok(());
             }
             if self.flag(c, "bNeedsUpdateTransform")? {
                 self.set(c, "bNeedsUpdateTransform", Value::Bool(false))?;
@@ -700,18 +688,20 @@ impl<'a> Setup<'a> {
     }
 
     /// `BeginDeferredReattach` (`NATIVE_PARTICLE_ACTIVATION_GAPS.md` §4.2, UNVERIFIED):
-    /// static/tick-disabled live non-template owner -> `NotPorted`; ownerless with non-zero `Scene` AND
-    /// (`bAttached || destroyed`) -> `NotPorted`; else plans `bNeedsReattach := true`.
+    /// static/tick-disabled live non-template owner -> `LayerAbsent(SCENE_RENDER_LAYER)`; ownerless with non-zero
+    /// `Scene` AND (`bAttached || destroyed`) -> `LayerAbsent(SCENE_RENDER_LAYER)`; else plans `bNeedsReattach := true`.
     pub fn deferred_reattach(&mut self) -> Result<(), VmError> {
         let c = self.c;
         match self.object(c, "Owner")? {
-            Some(o) if self.static_owner(o)? => return Err(NotYet::not_ported(REATTACH_OWNER, RECORD_GAPS).into()),
+            Some(o) if self.static_owner(o)? => {
+                return Err(NotYet::layer_absent(REATTACH_OWNER, SCENE_RENDER_LAYER, RECORD).into());
+            }
             Some(_) => {}
             None => {
                 let attached = self.flag(c, "bAttached")?;
                 let destroyed = self.vm.space.heap.get(c)?.destroyed;
                 if (attached || destroyed) && !is_zero(&self.get(c, "Scene")?, WHAT)? {
-                    return Err(NotYet::not_ported(REATTACH_SCENE, RECORD_GAPS).into());
+                    return Err(NotYet::layer_absent(REATTACH_SCENE, SCENE_RENDER_LAYER, RECORD).into());
                 }
             }
         }
@@ -719,14 +709,17 @@ impl<'a> Setup<'a> {
     }
 
     /// `BeginDeferredUpdateTransform` refusals (`NATIVE_PARTICLE_ACTIVATION_GAPS.md` §§4.2–4.3, UNVERIFIED):
-    /// static/tick-disabled live non-template owner -> `NotPorted` ([`C2`]); ownerless `bAttached && bIsActive` ->
-    /// `NotPorted` ([`D`]); ownerless inactive (`!bIsActive`) -> exact no-op.
+    /// static/tick-disabled live non-template owner -> `LayerAbsent(SCENE_RENDER_LAYER)` ([`C2`]); ownerless
+    /// `bAttached && bIsActive` -> `LayerAbsent(SCENE_RENDER_LAYER)` ([`D`]); ownerless inactive (`!bIsActive`) -> exact
+    /// no-op.
     pub fn transform_refusals(&self) -> Result<(), VmError> {
         match self.object(self.c, "Owner")? {
-            Some(o) if self.static_owner(o)? => Err(NotYet::not_ported(C2, RECORD_GAPS).into()),
+            Some(o) if self.static_owner(o)? => {
+                Err(NotYet::layer_absent(C2, SCENE_RENDER_LAYER, RECORD_PARTICLES).into())
+            }
             Some(_) => Ok(()),
             None if self.flag(self.c, "bAttached")? && self.flag(self.c, "bIsActive")? => {
-                Err(NotYet::not_ported(D, RECORD_GAPS).into())
+                Err(NotYet::layer_absent(D, SCENE_RENDER_LAYER, RECORD_PARTICLES).into())
             }
             None => Ok(()),
         }
@@ -834,11 +827,17 @@ impl<'a> Setup<'a> {
                 }
                 self.conditional_update(owner)?;
             }
-            None if w && self.flag(c, "bAttached")? => return Err(NotYet::not_ported(D, RECORD_GAPS).into()),
+            // Immediate activation ownerless transform update (`NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md`
+            // §2.1): distinct from `BeginDeferredUpdateTransform` (`transform_refusals`), reached only when `Owner` is
+            // absent, `bAttached` is set, and `bWasDeactivated` was previously set.
+            None if w && self.flag(c, "bAttached")? => {
+                return Err(NotYet::layer_absent(D, SCENE_RENDER_LAYER, RECORD_PARTICLES).into());
+            }
             None => {}
         }
-        // Step 11: LOD level (forced lowest always writes bOverrideLODMethod/LODMethod even when Template is None;
-        // SetLODLevel is a no-op when Template is None).
+        // Step 11: LOD level (`NATIVE_PARTICLE_ACTIVATION_GAPS.md` §8): forced lowest always writes
+        // `bOverrideLODMethod`/`LODMethod` even when `Template == None`, while `SetLODLevel(0)` is a native no-op when
+        // `Template == None` (leaves `LODLevel`, `bRecacheViewRelevance`, and `bNeedsReattach` untouched).
         if f.force_lowest {
             self.set(c, "bOverrideLODMethod", Value::Bool(true))?;
             self.set(c, "LODMethod", Value::Byte(LOD_METHOD_DIRECT_SET))?;
@@ -898,13 +897,11 @@ impl<'a> Setup<'a> {
     }
 }
 
-/// The engine flags from the world (`LayerAbsent` if missing, `NotPorted` outside a game session; §6).
+/// The engine flags from the world (`LayerAbsent(HARNESS_LAYER)` if missing, `NotPorted` outside a game session).
 pub fn engine_flags(vm: &Vm) -> Result<ParticleEngineFlags, VmError> {
     let flags = match vm.service::<ParticleEngineFlags>() {
-        Some(f) => *f
-            .try_borrow()
-            .map_err(|_| VmError::ServiceBorrowed("ParticleEngineFlags"))?,
-        None => return Err(NotYet::layer_absent(FLAGS, FLAGS_LAYER, RECORD_GAPS).into()),
+        Some(f) => *f.try_borrow().map_err(|_| VmError::ServiceBorrowed("ParticleEngineFlags"))?,
+        None => return Err(NotYet::layer_absent(FLAGS, HARNESS_LAYER, RECORD_ACTIVATION).into()),
     };
     if !flags.is_game || flags.is_editor {
         return Err(NotYet::not_ported(OUTSIDE_SESSION, RECORD_ACTIVATION).into());
@@ -912,7 +909,7 @@ pub fn engine_flags(vm: &Vm) -> Result<ParticleEngineFlags, VmError> {
     Ok(flags)
 }
 
-/// Residency guard without loading (`NotPorted` for unloaded, failed, or short/slotless handles; §5).
+/// Residency guard without loading (`LayerAbsent(DEFS_LAYER)` for unloaded, failed, or short/slotless handles).
 fn require_resident_particle(vm: &Vm, o: ObjRef, what: &'static str) -> Result<(), VmError> {
     let x = vm.space.heap.get(o)?;
     let short = vm
@@ -921,7 +918,7 @@ fn require_resident_particle(vm: &Vm, o: ObjRef, what: &'static str) -> Result<(
         .get_layout(x.class)
         .is_some_and(|l| x.slots.len() < l.slot_count() as usize);
     if vm.defs.is_unloaded(&vm.space, o) || vm.defs.is_failed(&vm.space, o) || short {
-        return Err(NotYet::not_ported(what, RECORD_GAPS).into());
+        return Err(NotYet::layer_absent(what, DEFS_LAYER, RECORD_ACTIVATION).into());
     }
     Ok(())
 }
@@ -982,7 +979,7 @@ pub fn run_activate_system(vm: &mut Vm, component: ObjRef, flag_as_just_attached
             setup.last_render_time()?;
             setup.writes
         } else {
-            require_not_skipped(vm, component, "Template", ACTIVATE_WHAT)?;
+            check_not_skipped(vm, component, "Template", ACTIVATE_WHAT, RECORD_ACTIVATION)?;
             let template = object_of(&required(vm, component, "Template", ACTIVATE_WHAT)?, ACTIVATE_WHAT)?;
             if let Some(t) = template {
                 require_resident_particle(vm, t, T_NOT_LOADED)?;

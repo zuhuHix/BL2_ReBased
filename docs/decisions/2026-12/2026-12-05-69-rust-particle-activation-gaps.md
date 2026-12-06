@@ -25,19 +25,20 @@ was skipped on decode), leaving **`ParityMode::Reference` unchanged**, and zero 
      needed and absent, and skipping the lookup when `PhysxParticleSystemRef` is `None` or all three
      `bLoadIfPhysXLevel{0,1,2}` flags are false.
 3. **`ConditionalUpdateComponent`, `BeginDeferredReattach`, and `BeginDeferredUpdateTransform` (§4):**
-   - Collapse `conditional_update`'s `bAttached && bNeedsReattach` branches into a single `NotPorted` refusal
-     (`CONDITIONAL_REATTACH`).
-   - Refine `static_owner` to require a resident owner and exclude destroyed and self-template (`Default__*` /
-     `Origin::Default`) owners, and reclassify the owned immediate-update refusals (`REATTACH_OWNER`, `C2`) to
-     `NotPorted`.
+   - Retain PR `#995`'s landed `LayerAbsent(SCENE_RENDER_LAYER)` refusal taxonomy (`REATTACH_OWNER`, `REATTACH_SCENE`,
+     `C2`, `D`) for unported scene/render stops.
+   - Refine `static_owner` to require a resident owner (`LayerAbsent(DEFS_LAYER)`) and exclude destroyed and
+     self-template (`Default__*` / `Origin::Default`) owners.
    - Make ownerless `BeginDeferredReattach` a no-op (planning `bNeedsReattach := true`) when `!bAttached && !destroyed`
-     even if `Scene` is non-zero, and `NotPorted` (`REATTACH_SCENE`) only when `(bAttached || destroyed) && Scene != 0`.
-   - Make ownerless `BeginDeferredUpdateTransform` an exact no-op when `bAttached && !bIsActive`, and `NotPorted` (`D`)
-     when `bAttached && bIsActive` (and in `ActivateSystem` step 10 when `Owner == None && w && bAttached`).
+     even if `Scene` is non-zero, and `LayerAbsent(SCENE_RENDER_LAYER)` (`REATTACH_SCENE`) only when
+     `(bAttached || destroyed) && Scene != 0`.
+   - Make ownerless `BeginDeferredUpdateTransform` an exact no-op when `bAttached && !bIsActive`, and
+     `LayerAbsent(SCENE_RENDER_LAYER)` (`D`) when `bAttached && bIsActive` (and in `ActivateSystem` step 10 when
+     `Owner == None && w && bAttached`).
 4. **Residency guards (§5) and `ParticleEngineFlags` (§6):**
-   - Reclassify `require_resident_particle` (covering component, template, `StopAudio`, `static_owner`, and swapped
-     `PhysxParticleSystemRef` residency guards) from `NotRead` to `NotPorted`.
-   - Reclassify missing `ParticleEngineFlags` service in `engine_flags` from `NotRead` to `LayerAbsent(FLAGS_LAYER)`.
+   - Retain PR `#995`'s landed `LayerAbsent(DEFS_LAYER)` in `require_resident_particle` (covering component, template,
+     `StopAudio`, `static_owner`, `EngineObject`, and swapped `PhysxParticleSystemRef`) and
+     `LayerAbsent(HARNESS_LAYER)` for missing `ParticleEngineFlags` in `engine_flags`.
 5. **`SetTemplate(None)` (§7) and `ActivateSystem` with `Template == None` (§8):**
    - Extend `Setup::set_template` and `run_set_template` to accept `Option<ObjRef>`: on `None`, handle
      `!particles_allowed`, `ResetParticles(changed)` (writing `bIsActive := false` before clearing `SMComponents` and
