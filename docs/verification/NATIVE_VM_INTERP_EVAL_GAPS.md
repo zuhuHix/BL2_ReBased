@@ -15,7 +15,7 @@ counting the local closure helper shared by lines 1268, 1271, and 1274). Every s
 | 1 | `eval.rs:596` (`run`, `GOTO_LABEL`) | `GotoLabel` executed inside a non-state function | **Implement directly** — evaluate label, apply receiver state-frame transition, continue function at next statement (section 2) |
 | 2 | `eval.rs:1274` (`template_preflight`, `NEW_TEMPLATE_OTHER_CLASS`) | `new` template has a class other than the new class | **Implement superclass templates; `NotPorted` for incompatible subclass or unrelated templates** (section 3) |
 | 3 | `eval.rs:1306` (`flags_preflight`, `NEW_CONFIG`) | `new` class has `CLASS_PerObjectConfig` (bit 10) set | **No-op when neither `CLASS_Config` (with config properties) nor `CLASS_Localized` is set; `NotPorted` otherwise** (section 4) |
-| 4 | `eval.rs:1350` (`classify_component_field`, `NEW_COMPONENT_INSTANCING`) | `new` class has `CLASS_HasComponents` (bit 23) and a non-null component field | **Full algorithm read** — implement subobject instancing graph pass (or `NotPorted` for any deferred recursive construction / unported native component override) (section 5) |
+| 4 | `eval.rs:1350` (`classify_component_field`, `NEW_COMPONENT_INSTANCING`) | `new` class has `CLASS_HasComponents` (bit 23) and a non-null component field | **Contract documented** — implement subobject instancing graph pass (or `NotPorted` for any deferred recursive construction / unported native component override) (section 5) |
 | 5–8 | `eval.rs:133`, `894`, `1559`, `1587` (`check_alias_write`, `store_property`, `is_child`, `is_a_named`) | Class hierarchy query or typed assignment crosses an engine-native stand-in class (`through_native`) | **`NotPorted`** — host stand-in class-chain boundary, not an unread native rule (section 6) |
 | 9–14 | `eval.rs:1200`, `1206`, `1268`, `1271`, `1296`, `1347` (`eval_new`, `template_preflight`, `flags_preflight`, `classify_component_field`) | Missing class flags (decode failure), unbuilt class default object, unloaded template handle, unloaded class property table, or undefined property target class | **`NotPorted`** — host residency / decode-failure boundary, not an unread native rule (section 7) |
 
@@ -25,35 +25,27 @@ All **14** runtime `NotRead` stops in `crates/ow-vm/src/interp/eval.rs` are clos
 
 ## 2. `GotoLabel` inside a non-state function (`eval.rs:596`)
 
-### 2.1 Native behaviour (`UNVERIFIED` in game)
+### 2.1 Native behavioural contract (`UNVERIFIED` in game)
 
-1. **`GotoLabel` bytecode opcode:**
-   - Increments the script runaway-loop counter; if the counter exceeds one million, logs a runaway-loop error and
-     resets the counter.
-   - Evaluates the single label-name argument expression unconditionally.
-   - Calls `Core.Object.GotoLabel(Label)` on the receiver object (`self`).
-   - If `GotoLabel` returns false, logs a diagnostic warning (`GotoLabel (<label>): Label not found`).
-   - **Does not modify the currently executing function frame's code cursor.** Control returns normally to the next
-     statement of the calling function.
-2. **`Core.Object.GotoLabel`:**
-   - Operates **exclusively** on the receiver object's `StateFrame`, never on a function call frame.
-   - If the receiver has no active `StateFrame` (it is not currently in a state), returns false immediately with no
-     state change.
-   - Otherwise clears any pending latent action on the receiver's `StateFrame`, then searches the label tables of the
-     active state and its super-state chain for the requested label name (treating an empty/none name as not found):
-     - **Match:** updates the receiver's `StateFrame` node and code cursor to the matched label and returns true.
-     - **Miss:** clears the receiver's `StateFrame` code cursor (stopping state-body execution) and returns false.
+- **Inputs:** the receiver object (`self`), its active state frame (if any), and a label-name expression evaluated in the calling frame.
+- **Observable results:**
+  - `Core.Object.GotoLabel` acts **exclusively** on the receiver's active `StateFrame`, never on a function call frame.
+  - When the receiver is not in a state (no active `StateFrame`), `GotoLabel` returns `false` with no state mutation.
+  - When the receiver has an active `StateFrame` and the label name (non-empty / non-`None`) matches a label on the active state or its super-state chain, the receiver's `StateFrame` node and code cursor move to the matched label and `GotoLabel` returns `true`.
+  - When the receiver has an active `StateFrame` and the label name is empty/`None` or not found on the active state or its super-state chain, the receiver's `StateFrame` code cursor is cleared (stopping state-body execution) and `GotoLabel` returns `false`.
+  - The calling function frame's code cursor is never altered; execution continues at the next statement of the calling function regardless of whether `GotoLabel` succeeded or failed.
+- **Side effects and observable ordering constraints:**
+  - The label-name argument expression is always evaluated (including any argument side effects), even when the receiver has no active state.
+  - Whenever the receiver has an active `StateFrame`, any pending latent action on that `StateFrame` is cleared before applying the label lookup outcome.
+  - Each `GotoLabel` opcode execution counts toward the script runaway-loop limit (1,000,000 iterations, after which a runaway-loop diagnostic is logged and the counter resets), and a `false` return logs a diagnostic warning (`GotoLabel (<label>): Label not found`).
 
 ### 2.2 Clean-room Off contract (`eval.rs:596`)
 
 When `GOTO_LABEL` executes with no enclosing state body (inside a regular function):
 
-1. Evaluate the label argument expression against the receiver (`f.this`).
-2. Apply the receiver state-frame transition on `f.this`:
-   - If `f.this` has an active state frame, delegate to `states::goto_label` (repositioning `f.this`'s state cursor on
-     match, or clearing `f.this`'s state cursor on miss).
-   - If `f.this` has no active state frame, perform no state mutation.
-3. Advance the calling function's statement counter to the next statement (`pc += 1`).
+- **Label argument:** evaluate the label argument expression against the receiver (`f.this`).
+- **Receiver state frame:** if `f.this` has an active state frame, delegate to `states::goto_label` (clearing any pending latent action and repositioning `f.this`'s state cursor on match, or clearing it on miss); if `f.this` has no active state frame, perform no state mutation.
+- **Caller continuation:** advance the calling function's statement counter to the next statement (`pc += 1`).
 
 No `NotRead` and no `NotPorted` refusal remains at `eval.rs:596`. Note that existing unit test
 `goto_label_steps_over_and_a_state_variable_reads_as_an_instance_variable` in `crates/ow-vm/src/interp/tests.rs`
@@ -64,52 +56,29 @@ receiver state-frame transition plus function continuation.
 
 ## 3. `new` with a template of another class (`eval.rs:1274`, `NEW_TEMPLATE_OTHER_CLASS`)
 
-### 3.1 Native behaviour (`UNVERIFIED` in game)
+### 3.1 Native behavioural contract (`UNVERIFIED` in game)
 
-1. **`new` expression opcode:** evaluates all five operands in order (outer, name, flags, class, template). It rejects
-   a null class and rejects any `Engine.Actor` subclass, and enables copying transient properties from class defaults
-   whenever a non-null template is given. It performs **no class-equality or inheritance check** on the template.
-2. **Object allocation:** zero-fills the entire property allocation for the new class, stores the template as the new
-   object's `ObjectArchetype`, takes the template's class property-buffer size as the defaults count, and runs the
-   property-initialization pass. Again, there is **no runtime class check** in the shipping executable.
-3. **Property-initialization pass:**
-   - **Step 1 (bulk copy):** copies the raw property region (past the base `Core.Object` header) from the template up
-     to the template class's property size. Any property declared only on a more-derived new class lies past that size
-     and stays zeroed from allocation.
-   - **Step 2 (transient reset):** when copying transients from class defaults is active (always true for script `new`
-     with a template), walks the new class's transient-property chain and copies or deep-copies each such property from
-     the new class's own class default object.
-   - **Step 3 (constructed-property deep copy):** walks the new class's constructor-property chain and, for each
-     property whose offset falls within the template class's property size (skipping transient and duplicate-transient
-     properties when copying transients from class defaults is active), zero-initializes and deep-copies the property
-     value from the template (strings, dynamic arrays, delegates, and structs with constructors).
-4. **Consequence for non-matching template classes:**
-   - **Template's class is an ancestor (superclass) of the new class:** every property of the template sits at the same
-     layout position in the new class. All non-transient properties inherited from the template's class come from the
-     template; transient properties of the new class are reset from the new class's default object; non-transient
-     properties declared strictly on the new derived class (beyond the template's class) remain zero-initialized rather
-     than copied from the new class's default object.
-   - **Template's class is a strict subclass of the new class, or an unrelated class:** the shipping executable has no
-     runtime guard (debug assertions are stripped) and copies the template class's full property buffer straight over
-     the destination allocation. For a larger subclass this overflows the destination object in memory, and for an
-     unrelated class it reinterprets unrelated property bytes (undefined behaviour in native code).
+- **Inputs:** the five `new` expression operands (outer, name, flags, requested `new_class`, and an optional non-null `template` object) together with `new_class`'s class default object.
+- **Observable results:**
+  - A null `new_class` or any `Engine.Actor` subclass is rejected.
+  - **Template of the same class (`template_class == new_class`):** non-transient properties come from `template` (with deep copies for strings, dynamic arrays, delegates, and structs with constructors), transient and duplicate-transient properties are reset from `new_class`'s class default object, and `ObjectArchetype` is set to `template`.
+  - **Template of a strict superclass (`new_class` inherits from `template_class`):** all non-transient properties declared on `template_class` or its ancestors take their values from `template` (deep-copied for constructed types); transient and duplicate-transient properties declared anywhere on `new_class` (or its ancestors) are reset from `new_class`'s class default object; non-transient properties declared strictly on `new_class` (below `template_class`) remain zero-initialized rather than copied from `new_class`'s class default object; and `ObjectArchetype` is set to `template`.
+  - **Template of a strict subclass or unrelated class:** the shipping executable performs **no runtime class-compatibility check** on `template` (debug assertions are stripped) and initializes the allocation using `template`'s class property extent, causing out-of-bounds overwrites for larger subclasses or reinterpretation of unrelated property storage for unrelated classes (undefined behaviour in native code).
+- **Side effects and observable ordering constraints:**
+  - All five `new` operands evaluate in source order (outer, name, flags, class, template) before class rejection or allocation.
+  - Copying transient properties from `new_class`'s class default object is always enabled whenever script `new` supplies a non-null template, so transient defaults override any template values in those slots.
+  - Property initialization completes before post-constructor passes (config/localization and component instancing) inspect the newly constructed object.
 
 ### 3.2 Clean-room Off contract (`eval.rs:1274`)
 
-1. **Same class (`template_class == new_class`):** existing behaviour (copy template properties, reset transient
-   properties from the new class's default object, set `ObjectArchetype` to the template).
-2. **Strict superclass (`new_class` inherits from `template_class`):** implement directly without refusal:
-   - Start the new object's properties zero-valued (default zero per property type).
-   - Copy every property declared on `template_class` or its superclasses from the template.
-   - Reset every transient (and duplicate-transient) property declared on `new_class` (or its superclasses) to
-     `new_class`'s class default object value.
-   - Set `ObjectArchetype` to the template.
-   - Leave non-transient properties declared strictly below `template_class` on `new_class` at their zero values (do
-     not overwrite them from `new_class`'s class default object).
-   - Run the normal post-allocation flags preflight / component-instancing pass against those would-be values.
-3. **Strict subclass or unrelated class:** refuse with **`NotPorted`** (not `NotRead`), documenting that the shipping
-   executable has no guard and would perform unchecked raw-memory copying / buffer overflow that a typed-slot VM host
-   intentionally does not reproduce.
+- **Same class (`template_class == new_class`):** keep existing behaviour (copy template properties, reset transient properties from `new_class`'s class default object, set `ObjectArchetype` to `template`).
+- **Strict superclass (`new_class` inherits from `template_class`):** implement directly without refusal:
+  - Zero-initialize all properties of the new object.
+  - Copy every non-transient property declared on `template_class` or its superclasses from `template`.
+  - Reset every transient (and duplicate-transient) property declared on `new_class` (or its superclasses) to `new_class`'s class default object value.
+  - Leave non-transient properties declared strictly below `template_class` on `new_class` at their zero values (do not overwrite them from `new_class`'s class default object).
+  - Set `ObjectArchetype` to `template`, then run the normal post-allocation flags preflight and component-instancing pass against those values.
+- **Strict subclass or unrelated class:** refuse with **`NotPorted`** (not `NotRead`), documenting that the shipping executable has no runtime guard and would perform unchecked raw-memory copying / buffer overflow that a typed-slot VM host intentionally does not reproduce.
 
 Note that `new_tests.rs:351` currently tests a subclass template expecting `NotRead`; the implementing lane should
 update that assertion to `NotPorted` and add a positive test covering a strict superclass template.
@@ -118,34 +87,24 @@ update that assertion to `NotPorted` and add a positive test covering a strict s
 
 ## 4. `new` on a `CLASS_PerObjectConfig` class (`eval.rs:1306`, `NEW_CONFIG`)
 
-### 4.1 Native behaviour (`UNVERIFIED` in game)
+### 4.1 Native behavioural contract (`UNVERIFIED` in game)
 
-During runtime object construction, after invoking the class constructor, the configuration and localization pass runs
-only when the new object is not being loaded from a package (not marked need-load), the process is not running under a
-commandlet/UCC tool, the new class has **`CLASS_PerObjectConfig`** (bit 10) set, and the new object is neither a class
-default object nor an archetype object. When those guards pass, it runs two steps in order:
-
-1. **Configuration loading:**
-   - **Immediate early return (no-op)** if the class does **not** have **`CLASS_Config`** (bit 2) set.
-   - Otherwise walks the class's config-property chain (`CPF_Config` properties). If that chain is empty, no config
-     keys are queried and nothing is written.
-   - For each config property, formats the per-object section name (`<ObjectName> <ClassName>` when the object's
-     outermost is the transient package, or `<OutermostPath> <ClassName>` otherwise), queries the engine's loaded
-     `.ini` configuration store, and applies any found value via property text import.
-2. **Localization loading:**
-   - **Immediate early return (no-op)** if the class does **not** have **`CLASS_Localized`** (bit 5) set.
-   - Otherwise queries the engine's `.int` localization store for localized property overrides and applies them.
+- **Inputs:** a newly constructed runtime object (not being package-loaded, not under a commandlet/UCC tool, and neither a class default object nor an archetype), its class flags (`CLASS_PerObjectConfig` bit 10, `CLASS_Config` bit 2, `CLASS_Localized` bit 5), its declared `CPF_Config` properties, its outermost/object name, and the engine's loaded `.ini` / `.int` stores.
+- **Observable results:**
+  - When `CLASS_PerObjectConfig` (bit 10) is set **without** `CLASS_Config` (bit 2) — or with `CLASS_Config` set but zero `CPF_Config` properties on the class and its ancestors — configuration loading is an exact no-op (no `.ini` keys are queried and no properties are modified).
+  - When both `CLASS_PerObjectConfig` (bit 10) and `CLASS_Config` (bit 2) are set and the class (or an ancestor) has at least one `CPF_Config` property, each config property is queried from the loaded `.ini` store under the per-object section `<ObjectName> <ClassName>` (when the outermost package is the transient package) or `<OutermostPath> <ClassName>` (otherwise), and any matching value is imported into the property.
+  - When `CLASS_Localized` (bit 5) is unset, localization loading is an exact no-op; when `CLASS_Localized` is set, localized property overrides are queried from the engine's `.int` localization store and applied.
+- **Side effects and observable ordering constraints:**
+  - The pass runs after the class constructor finishes.
+  - Configuration loading (`.ini`) runs before localization loading (`.int`), so localized overrides see and may overwrite config-loaded values.
+  - When neither (`CLASS_Config` with at least one `CPF_Config` property) nor `CLASS_Localized` applies, the entire `CLASS_PerObjectConfig` post-constructor pass produces zero observable side effects.
 
 ### 4.2 Clean-room Off contract (`eval.rs:1306`)
 
-1. If the new class has `CLASS_PerObjectConfig` (bit 10) set, check whether either:
-   - `CLASS_Config` (bit 2) is set **and** the class (or its superclasses) declares at least one config property
-     (`CPF_Config`), or
-   - `CLASS_Localized` (bit 5) is set.
-2. If **neither** condition holds, the post-constructor pass is a **pure no-op** — proceed with construction without
-   refusal.
-3. If **either** condition holds, refuse with **`NotPorted`** (not `NotRead`): the native rules are fully read, and
-   the sole missing piece is the host's external `.ini` / `.int` configuration and localization file store.
+When the new class has `CLASS_PerObjectConfig` (bit 10) set:
+
+- **No-op case:** if `CLASS_Localized` (bit 5) is unset and either `CLASS_Config` (bit 2) is unset or the class (and its superclasses) declare no `CPF_Config` properties, proceed with construction without refusal.
+- **External store boundary:** if either (`CLASS_Config` is set and at least one `CPF_Config` property exists) or `CLASS_Localized` is set, refuse with **`NotPorted`** (not `NotRead`): the native rules are documented, and the sole missing piece is the host's external `.ini` / `.int` configuration and localization file store.
 
 Note that `new_tests.rs:358` and `new_tests.rs:602` construct synthetic bit-10 classes; the implementing lane should
 update those tests to cover both the no-op path (bit 10 alone) and the `NotPorted` path (bit 10 with `CLASS_Config` +
@@ -158,84 +117,36 @@ config property, or with `CLASS_Localized`).
 This closes the unread items listed in `NATIVE_NEW_COMPONENT_INSTANCING.md` section 2.2 and "Open questions" item 2
 (engine-state branches, exact property virtuals, and template header refresh).
 
-### 5.1 Native behaviour (`UNVERIFIED` in game)
+### 5.1 Native behavioural contract (`UNVERIFIED` in game)
 
-1. **Trigger and graph setup (runtime object construction and allocation):**
-   - When the new class has **`CLASS_HasComponents`** (bit 23) set and the caller did not supply an existing
-     instancing graph, object construction allocates a fresh subobject instancing graph with instancing enabled by
-     default.
-   - During object allocation, the graph registers `SourceRoot = template` (or the class default object when no
-     template was supplied) mapped to `DestinationRoot = new_obj`, and records whether `DestinationRoot` is an
-     archetype object.
-   - After the class constructor runs, if the new object is not being loaded from a package, is not a class default
-     object, and the graph has instancing enabled, object construction runs component-template instancing across the
-     new class's component properties using the defaults/template buffer and the instancing graph.
-2. **Property walk (component-template instancing and per-property-kind handlers):**
-   - Walks the class's component-property link chain and invokes each property's component-instancing handler.
-   - Plain `ObjectProperty` instancing is an **empty no-op** (confirming that only true component properties
-     participate).
-   - `ComponentProperty`, `ArrayProperty`, and `StructProperty` instancing handlers all **return immediately as a
-     no-op if the property carries the `CPF_Native` flag (bit 12)**.
-   - `ArrayProperty` instancing recurses over array elements only when its inner property carries the
-     contains-instanced-reference flag (`CPF_ContainsInstancedReference`, bit 19).
-   - `StructProperty` instancing recurses into the struct's component-property link chain for each fixed-array element
-     of the struct property.
-   - For each fixed-array element of a `ComponentProperty` whose slot currently holds a non-null component
-     `CurrentValue`:
-     - Looks up `SourceComponent` from the matching slot of the defaults/template object (if present and non-null).
-     - **If no matching template slot value exists:** sets `SourceComponent = CurrentValue`. If `CurrentValue.Outer`
-       is not the new object itself, walks the new object's `ObjectArchetype` chain; if `CurrentValue.Outer` matches
-       any archetype in that chain, clears the slot directly to `None` without consulting the instancing graph.
-     - **Otherwise (non-null template slot):** for normal non-archetype runtime construction (as in script `new`),
-       passes `(SourceComponent, CurrentValue, Owner)` to the subobject instancing lookup.
-     - If the lookup returns anything other than the "leave unchanged" sentinel, writes the returned object reference
-       (or `None`) into the slot.
-3. **Subobject instancing decision (subobject instancing lookup):**
-   - **Leave slot unchanged (sentinel):** returned immediately when `SourceComponent` is null, `CurrentValue` is null,
-     instancing is disabled on the graph, or `CurrentValue` is **not** owned (via its `Outer` chain) by `SourceRoot`
-     and its `Outer` is not `Owner`'s `ObjectArchetype`. **Crucially, external or shared components owned by another
-     actor or package outside the template's outer hierarchy are left untouched as shared references.**
-   - **Already instanced in this graph:** if `SourceComponent` is already present in the graph's source-to-destination
-     map, returns the previously created destination instance immediately (preserving internal sharing when multiple
-     properties on the same template point to the same owned subobject).
-   - **Already owned by destination (`CurrentValue != SourceComponent` and `CurrentValue.Outer == Owner`):** reuses
-     `CurrentValue` without allocating a new object; if `CurrentValue` carries a template name and its outer is not a
-     class default object, refreshes its template metadata (`TemplateOwnerClass` and `TemplateName`) from
-     `SourceComponent` and updates its archetype.
-   - **Runtime non-editor filtering (shipping game):**
-     - If `SourceComponent` is an instance of `Core.DistributionFloat` or `Core.DistributionVector`, returns
-       **`None`** (clears the slot; distributions are not instanced at runtime outside the editor).
-     - Checks the component's client-load and server-load eligibility predicates; if neither client nor server load
-       applies under the active engine mode (or the global skip-instancing flag is set), returns **`None`**.
-   - **Fresh subobject allocation:**
-     - Looks up `SourceComponent.Outer` in the graph's source-to-destination map to determine the new component's
-       `Outer` (mapping `SourceRoot` to `DestinationRoot` for direct subobjects, or a previously instanced parent
-       component to its fresh instance for nested subobjects).
-     - Recursively constructs the new component with `Class = SourceComponent.Class`, `Outer = mapped_outer`,
-       `Template = SourceComponent`, and the **same subobject instancing graph** (so nested components inside the
-       component are instanced in the same pass and share the same deduplication map).
-     - Records the mapping from `SourceComponent` to `NewComponent` in the graph's map and updates `TemplateName` when
-       appropriate.
-     - Returns `NewComponent`.
+- **Inputs:** a newly constructed non-CDO, non-package-loaded runtime object `DestinationRoot` whose class has **`CLASS_HasComponents`** (bit 23) set; its source defaults object `SourceRoot` (`template`, or the class default object when no template was supplied); the class's component-bearing properties (`ComponentProperty`, `ArrayProperty`, `StructProperty`); and an optional caller-supplied subobject instancing graph (otherwise created fresh with instancing enabled and `SourceRoot -> DestinationRoot` registered).
+- **Observable results by property kind:**
+  - **Plain `ObjectProperty`:** never instanced (exact no-op).
+  - **Any property carrying `CPF_Native` (bit 12):** skipped as a no-op (applies to `ComponentProperty`, `ArrayProperty`, and `StructProperty`).
+  - **`ArrayProperty`:** recurses over array elements only when its inner property carries `CPF_ContainsInstancedReference` (bit 19).
+  - **`StructProperty`:** recurses into the struct's component-bearing properties for each fixed-array element of the struct property.
+  - **`ComponentProperty` (per fixed-array element holding a non-null `CurrentValue`):**
+    - **No matching non-null slot on the template/defaults object:** if `CurrentValue.Outer` is not the new object itself and matches any object in the new object's `ObjectArchetype` chain, the slot is cleared to `None`; otherwise it is evaluated with `SourceComponent = CurrentValue`.
+    - **External or shared component (not owned by `SourceRoot`):** if `CurrentValue` is not owned (via its `Outer` chain) by `SourceRoot` and `CurrentValue.Outer` is not the owner's `ObjectArchetype` (or if instancing is disabled on the graph), the slot is **left unchanged as a shared reference**.
+    - **Already instanced in the same graph:** if `SourceComponent` was already instanced earlier in this `new` operation, the slot receives the previously created destination instance (preserving internal sharing when multiple properties reference the same owned subobject).
+    - **Already owned by destination (`CurrentValue != SourceComponent` and `CurrentValue.Outer == Owner`):** `CurrentValue` is reused without allocating a new object; when `CurrentValue` carries a template name and its outer is not a class default object, its template metadata (`TemplateOwnerClass`, `TemplateName`) and archetype are refreshed from `SourceComponent`.
+    - **Shipping runtime distribution / load-eligibility filtering:** if `SourceComponent` is a `Core.DistributionFloat` or `Core.DistributionVector` (or subclass), or if neither client-load nor server-load eligibility applies under the active engine mode (or the global skip-instancing flag is set), the slot is cleared to **`None`**.
+    - **Fresh subobject allocation:** otherwise a new component is constructed with `Class = SourceComponent.Class`, `Outer` mapped from `SourceComponent.Outer` through the graph (`SourceRoot -> DestinationRoot` for direct subobjects, or parent template -> parent instance for nested subobjects), `Template = SourceComponent`, and `ObjectArchetype = SourceComponent`, sharing the same instancing graph so nested components are instanced and deduplicated in the same pass, and the slot is updated to the new component.
+- **Side effects and observable ordering constraints:**
+  - Component-template instancing runs after the class constructor completes and only when the instancing graph has instancing enabled.
+  - Because every fresh component allocation records `SourceComponent -> NewComponent` in the shared graph and passes the same graph recursively, multi-reference sharing across sibling and nested properties is preserved without duplicating subobjects, and nested components receive the newly instanced parent component as their `Outer`.
+  - Refreshing `TemplateName` / `TemplateOwnerClass` occurs on reused or freshly allocated components as part of the instancing pass.
 
 ### 5.2 Clean-room Off contract (`eval.rs:1350`)
 
-Because the entire native instancing pass is now read, `eval.rs:1350` is **no longer `NotRead`**:
+Because the native instancing contract is documented above, `eval.rs:1350` is **no longer `NotRead`**:
 
-1. **Skip `CPF_Native` (bit 12) properties** during the component walk (including arrays and structs marked native).
-2. **External / non-owned components:** if a component field's value is not owned (via its `Outer` chain) by the
-   template (or class default object on the no-template path) and its `Outer` is not the new object's archetype,
-   **leave the reference unchanged** — no instancing and no refusal.
-3. **Runtime distribution stripping:** if an owned component's class is `DistributionFloat` or `DistributionVector`
-   (or a subclass), clear the slot to `None` without constructing an instance.
-4. **Owned components:**
-   - **Full implementation:** run the recursive subobject instancing graph pass (deduplicating via a per-`new`
-     source-to-destination map, mapping `Outer` through the graph, copying properties from `SourceComponent` with
-     transient reset, setting `ObjectArchetype = SourceComponent`, and recursing into the component's own component
-     fields).
-   - **Bounded fallback / unported native overrides:** if an owned component's class requires an unported native
-     constructor or a custom client/server load-eligibility override not yet ported in the host (or if recursive
-     component allocation is staged in a follow-up PR), stop with **`NotPorted`** rather than `NotRead`.
+- **`CPF_Native` properties:** skip properties carrying `CPF_Native` (bit 12) during the component walk (including arrays and structs marked native).
+- **External / non-owned components:** if a component field's value is not owned (via its `Outer` chain) by the template (or class default object on the no-template path) and its `Outer` is not the new object's archetype, **leave the reference unchanged** — no instancing and no refusal.
+- **Runtime distribution stripping:** if an owned component's class is `DistributionFloat` or `DistributionVector` (or a subclass), clear the slot to `None` without constructing an instance.
+- **Owned components:**
+  - **Full implementation:** run the recursive subobject instancing graph pass (deduplicating via a per-`new` source-to-destination map, mapping `Outer` through the graph, copying properties from `SourceComponent` with transient reset, setting `ObjectArchetype = SourceComponent`, and recursing into the component's own component fields).
+  - **Bounded fallback / unported native overrides:** if an owned component's class requires an unported native constructor or a custom client/server load-eligibility override not yet ported in the host (or if recursive component allocation is staged in a follow-up PR), stop with **`NotPorted`** rather than `NotRead`.
 
 ---
 
