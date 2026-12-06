@@ -17,7 +17,7 @@
 //!    `Physics` in `{PHYS_Interpolating (7), PHYS_RigidBody (10)}` or `bCollideAsEncroacher`). Non-encroachers skip
 //!    the move block unconditionally even if `PreBeginPlay` changed `Location` or `Rotation`; encroachers with
 //!    changed `Location` or `Rotation` refuse with `NotPorted` (`MOVE_STEP`).
-//! 4. **Shape (`extent`):** computes the live actor's bounding cylinder via [`super::extent`] and builds the overlap
+//! 4. **Shape (`extent_live`):** computes the live actor's bounding cylinder via [`super::extent_live`] and builds the overlap
 //!    region around `location`. **Level BSP is never tested here (§7; `LEVEL_PART` removed).**
 //! 5. **Actor overlap walk (§8):** if `actor` has no attached colliding query primitive (`CollisionComponent` or
 //!    `AlwaysCheckCollision`, `bAttached`, `CollideActors`), the overlap set is empty (`Ok(())`).
@@ -39,7 +39,7 @@ use ow_vm::api::Vm;
 use ow_vm::error::VmError;
 
 use super::{
-    Bounds, ENCROACHMENT, INVALID_BOUNDS, LAYER, RECORD, SpawnCollision, collision_model, extent, name, vector,
+    Bounds, ENCROACHMENT, INVALID_BOUNDS, LAYER, RECORD, SpawnCollision, collision_model, extent_live, name, vector,
 };
 use crate::actors::{actors_of, field, is_destroyed, object, objects};
 
@@ -361,8 +361,8 @@ pub fn check(vm: &Vm, actor: ObjRef, location: &Value, rotation: &Value) -> Resu
             return Err(not_ported(MOVE_STEP));
         }
     }
-    // Step 4: live actor shape (`extent`). Level BSP is NEVER tested in CheckEncroachment (§7).
-    let e = extent(vm, actor)?;
+    // Step 4: live actor shape (`extent_live`, not template `extent`). Level BSP is NEVER tested in CheckEncroachment (§7).
+    let e = extent_live(vm, actor)?;
     let at = vector(space, location)?;
     let zero_extent = e[0] == 0.0 && e[1] == 0.0 && e[2] == 0.0;
     // Step 5: qualifying colliding primitives on `actor` (§8.1).

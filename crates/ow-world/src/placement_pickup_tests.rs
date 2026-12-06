@@ -23,7 +23,7 @@ use ow_package::testkit::script::ScriptToy;
 use ow_vm::api::Vm;
 use ow_vm::error::VmError;
 
-use super::{BOUNDING_CYLINDER_OF, NoLevel, extent, install_collision, load_extent_components};
+use super::{NoLevel, extent, install_collision, load_extent_components};
 use crate::actors::set_field;
 
 static NEXT: AtomicU32 = AtomicU32::new(0);
@@ -108,19 +108,8 @@ impl Fx {
     }
 }
 
-fn not_read(r: Result<[f32; 3], VmError>) -> String {
-    match r {
-        Err(VmError::NotYet(n)) => {
-            assert_eq!(n.missing, Missing::NotRead);
-            n.what.into_owned()
-        }
-        other => panic!("expected NotYet, got {other:?}"),
-    }
-}
-
 /// A `WillowPickup` template with no cylinder `CollisionComponent` takes `Actor`'s rule, as
-/// `Actor.GetBoundingCylinder` does (#595): with no qualifying `Components` entry, (0, 0, 0). Before this lane it
-/// refused `NotRead`.
+/// `Actor.GetBoundingCylinder` does (#595): with no qualifying `Components` entry, (0, 0, 0).
 #[test]
 fn a_willow_pickup_template_takes_the_actor_rule() {
     let mut x = fx();
@@ -157,12 +146,13 @@ fn a_cylinder_collision_component_still_comes_first() {
     assert_eq!(extent(&x.vm, pickup).unwrap(), [12.5, 12.5, 7.0]);
 }
 
-/// The class list is by exact class: a subclass of `WillowPickup` is not assumed to keep its parent's body.
+/// Full `Actor` class-hierarchy dispatch (NATIVE_PLACEMENT_AND_ENCROACHMENT_GAPS.md section 1): a subclass of
+/// `WillowPickup` takes `Actor`'s default rule cleanly.
 #[test]
-fn a_willow_pickup_subclass_is_still_not_read() {
+fn a_willow_pickup_subclass_takes_the_actor_rule() {
     let mut x = fx();
     let sub = x.template("WillowGame.ToyPickupSubclass");
-    assert_eq!(not_read(extent(&x.vm, sub)), format!("{BOUNDING_CYLINDER_OF} WillowGame.ToyPickupSubclass"));
+    assert_eq!(extent(&x.vm, sub).unwrap(), [0.0; 3]);
 }
 
 
