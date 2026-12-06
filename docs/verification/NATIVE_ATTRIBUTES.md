@@ -5,7 +5,9 @@ words; no decompiler output, pseudo-code or listing structure is reproduced here
 running game** unless a line says how it was confirmed. Script signatures come from the packages
 (`tools/ghidra/class_layout.py` machinery), enum names from the package enums, and script behaviour from the local
 `research/script_disasm.py` listings. Field offsets were named with `tools/ghidra/class_layout.py` and are given as
-field names.
+field names. **Read since (2026-12-05):** null entries in `ValueResolverChain` on reads,
+`AttributeDefinitionMultiContext.ResolveContexts` / `WeaponAttributeMultiContextResolver`, and `eval.rs` residency
+reclassifications are recorded in [NATIVE_ATTR_EVAL_GAPS.md](NATIVE_ATTR_EVAL_GAPS.md) (decision `2026-12-05-63`).
 
 Already covered elsewhere and not repeated: the stack formula `(base + PreAdd) * (1 + up) / (1 - down) + PostAdd`
 and the weapon effect order ([NATIVE_WEAPON_RULES.md](NATIVE_WEAPON_RULES.md) section 1), the
@@ -135,6 +137,7 @@ context in order; the optional second array receives the contexts. Not used in t
 - **Edge cases:** a second add of the same modifier object: false; removing a modifier that is not there: false.
 - **Implementer checklist:** return false for non-property attributes; apply section 3 for property attributes; fire the
   notification (section 4) after a successful change unless `bSuppressNotify`.
+- **Correction (2026-12-05, decision `2026-12-05-95`):** [NATIVE_ATTR_EFFECTS_AND_ADD_NATIVE_GAPS.md](NATIVE_ATTR_EFFECTS_AND_ADD_NATIVE_GAPS.md) section 2 exhaustively sweeps all 35 `AttributeValueResolver` subclasses and shows that six (not only `ObjectProperty`) override at least one write virtual: `ObjectProperty`, `Noun`, `AmmoResourceUpgrade` (`Add`/`Remove`-true-no-op/`SetBase`), `Badass` (`SetBase`), `Currency` (`Add`/`SetBase`), and `ShopTimerRate` (`Add`/`Remove`), while all other 28 concrete subclasses return `false` across all three (UNVERIFIED in game).
 
 ### AttributeDefinitionBase.SetAttributeBaseValue(ContextSource, BaseValue, bSuppressNotify)
 Resolves the context list (as `ResolveContexts`), then for each value resolver and each context sets the base value
@@ -223,6 +226,7 @@ Two overrides were read:
 Other owners (weapon `ClipSize`, inventory manager `WeaponReadyMax`, interactive object `MaxHealth`, game info
 `ShopTimerRate`) have the flag; whether their classes override the virtual was not resolved (see Open). No script event is
 raised by this path.
+- **Read since (2026-12-05, decision `2026-12-05-93`):** [NATIVE_ATTR_DAMAGE_TYPE_AND_STORAGE_GAPS.md](NATIVE_ATTR_DAMAGE_TYPE_AND_STORAGE_GAPS.md) section 3.2 sweeps all 2,355 `Object` and `Actor` class virtual tables and documents all 8 and only 8 `OnAttributeValueChanged` overrides (`ResourcePool`, `Skill`, `WillowWeapon`, `WillowInteractiveObject`, `WillowPlayerReplicationInfo`, `WillowGameInfo`, `WillowInventoryManager`, and `WillowPlayerPawn` — matching all 13 notifying properties in the cooked packages), including `WillowInventoryManager`'s `UnreadyExcessWeapons` script-event dispatch (all UNVERIFIED in game).
 
 ## 5. Context resolvers (class `AttributeContextResolver`, virtual `GetAttributeContext`)
 Each takes the context from the previous step (or the source) and returns an object or None.
@@ -427,7 +431,9 @@ property fallback, and plain (non-attribute) property rules. Every rule remains 
   `ShopTimerRateValueResolver`, `AmmoResourceUpgradeAttributeValueResolver`,
   `BlackMarketUpgradeAttributeValueResolver`, `ClassDropWeightValueResolver`, `DamageTypeAttributeValueResolver`, `PlayerStat...`,
   `AIResourceAttributeValueResolver`. (`BlackMarketUpgradeAttributeValueResolver` has since been read in
-  NATIVE_BLACKMARKET_UPGRADES.md, decision 2026-11-19-63.)
+  NATIVE_BLACKMARKET_UPGRADES.md, decision 2026-11-19-63; `DamageTypeAttributeValueResolver` has since been read in
+  [NATIVE_ATTR_DAMAGE_TYPE_AND_STORAGE_GAPS.md](NATIVE_ATTR_DAMAGE_TYPE_AND_STORAGE_GAPS.md) section 2, decision
+  `2026-12-05-93`, UNVERIFIED in game.)
 - `AWillowInventory` interface bodies (slot computed value), `PopulationFactoryBalancedAIPawn.ApplyAttributeStartingValues`,
   `BalanceModifierDefinition.*` body detail (other lanes), `AttributePresentationDefinition.*` natives (display rules, see
   NATIVE_WEAPON_RULES section 2), `WillowGameInfo` startup-teleporter attribute natives.
@@ -458,12 +464,12 @@ property fallback, and plain (non-attribute) property rules. Every rule remains 
 
 ## Open
 - Whether `ObjectPropertyAttributeValueResolver`'s property lookup walks superclasses (the data relies on inherited properties
-  such as `ExpLevel`); behaviourally a name lookup over the whole class chain is what the data needs.
+  such as `ExpLevel`); behaviourally a name lookup over the whole class chain is what the data needs. *(Read since 2026-12-05, decision `2026-12-05-93`: confirmed to walk the superclass chain nearest declaration first in [NATIVE_ATTR_DAMAGE_TYPE_AND_STORAGE_GAPS.md](NATIVE_ATTR_DAMAGE_TYPE_AND_STORAGE_GAPS.md) section 3.1, UNVERIFIED in game.)*
 - How the script VM's typed assignment to an attribute property (the Gearbox typed-let opcodes used by
   `InstancedDesignerAttribute.SetBaseValue` and `WillowWeapon.CalculateWeaponBaseValues`) is executed. Read here as "set the
   base and recompute from the stack, with notification" because nothing else in the packages writes a stack attribute's base;
   not read in the VM. This matters for `src/vm.cpp`.
-- Which classes besides `ResourcePool` and `Skill` override the change notification.
+- Which classes besides `ResourcePool` and `Skill` override the change notification. *(Read since 2026-12-05, decision `2026-12-05-93`: exhaustive 2,355-class sweep in [NATIVE_ATTR_DAMAGE_TYPE_AND_STORAGE_GAPS.md](NATIVE_ATTR_DAMAGE_TYPE_AND_STORAGE_GAPS.md) section 3.2 identifies all 6 additional overrides—`WillowWeapon`, `WillowInteractiveObject`, `WillowPlayerReplicationInfo`, `WillowGameInfo`, `WillowInventoryManager`, `WillowPlayerPawn`—and confirms all other 2,328 classes inherit `Object`'s empty no-op, UNVERIFIED in game.)*
 - Context-resolver chain order is not decodable from the packages (object arrays are not decoded); the table in section 5
   states each resolver's behaviour, and the chains seen in `Startup.upk` are consistent with "first resolver takes the source,
   later ones refine" (for example `HealthMaxValue_Player`: player controller, then pool).

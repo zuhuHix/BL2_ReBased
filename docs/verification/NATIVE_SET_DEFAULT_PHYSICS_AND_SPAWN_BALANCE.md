@@ -5,6 +5,10 @@ analyst half of the clean room: **another lane implements this note.** Raw outpu
 `local/analysis/sdp/` and, for review r1 of #788, `local/analysis/l34/`. This note is in our own words: no decompiler output, pseudo-code, addresses, offsets or listing
 structure. **Every rule here is UNVERIFIED in the running game.**
 
+> **Read since (2026-12-05, decision `2026-12-05-109`):** [NATIVE_WORLD_LEVEL_CONTROL_AND_SPAWN_GAPS.md](NATIVE_WORLD_LEVEL_CONTROL_AND_SPAWN_GAPS.md)
+> section 1 closes the remaining `spawn_balance.rs` `NotRead` stops (`L62` harness balance scan and `L68` unloaded
+> handle -> `LayerAbsent` / `NotPorted`; `UNVERIFIED` in the running game).
+
 **Why.** NATIVE_TARGETABLE_RESOLVER.md (#783) predicts that, once the resolver is bound, links 3 and 4's spawn stops at
 `WillowPawn.SetDefaultPhysics` past its gates. That is NATIVE_MIND_ROUTE.md section 1's open part: two unnamed pawn
 queries and an unnamed navigation-handle query. #783 also found that the port's spawn never fills the pawn's

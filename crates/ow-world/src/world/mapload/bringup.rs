@@ -1,91 +1,53 @@
-//! Owner: lanes MAP-LOAD-NATIVES and MAP-LOAD-C. Bringing a loaded map up for play (NATIVE_MAP_LOAD.md, sections 2 to
-//! 4, first pass and the second pass of lane MAP-LOAD-B), coded from the note alone by a lane that did not read the
-//! executable (clean room, docs/LANE_BRIEF.md). AI-assisted (Claude Code). Decisions `2026-11-19-04` and
-//! `2026-11-19-20`. Every rule here is **UNVERIFIED** in the running game.
+//! Owner: lanes MAP-LOAD-NATIVES, MAP-LOAD-C, and IMPL-MAPLOAD-GAPS. Bringing a loaded map up for play
+//! (`NATIVE_MAP_LOAD.md` sections 2 to 4; `NATIVE_MAPLOAD_GAPS.md` section 3), coded from the published notes alone
+//! (clean room, `docs/LANE_BRIEF.md`). AI-assisted (Antigravity). Every rule here is **UNVERIFIED** in the running game.
 //!
-//! [`bring_up_for_play`] runs, in the note's order, what the note settles, and names in [`BringUp::pending`] the steps
-//! it does not run:
+//! [`bring_up_for_play`] runs world begin-play, level actor initialization, and actor initialization routing
+//! (`NATIVE_MAPLOAD_GAPS.md` §3.1–§3.5):
 //!
-//! 1. **Before anything changes**, three refusals, after every `WorldInfo` field the bring-up uses is read. The game info must already be in `WorldInfo.Game` ([`game_info`]):
-//!    the map load runs the game info routine first, and its class choice is still `NotYet` (the receiver of
-//!    `SetGameType` in each branch is open). A caller that puts a game info there itself says so (the installed test's
-//!    harness set-up does). And the routing's mode argument must be the stock "every actor" reading
-//!    ([`RouteMode::EveryActor`]); its value as the bring-up passes it is open in the note, so the other value,
-//!    [`RouteMode::SkipStatic`], is `NotYet`. Only static actors tell the two apart. And a network client's world
-//!    (`NetMode`) is `NotYet` as a whole: its initialisation pass (the role swap, the destroys) is not modelled.
-//! 2. **Time reset**, when the caller's `reset_time` says so: `TimeSeconds`, `RealTimeSeconds` and `AudioTimeSeconds`
-//!    become 0. Which value the map load passes is open; on a fresh load the three are 0 either way.
-//! 3. **Once**: nothing more when `WorldInfo.bBegunPlay` is already set.
-//! 4. **The initialisation pass** (section 2.2) over the world's actor list in order (the persistent level, then the
-//!    streaming levels: [`super::load_map`] places them in that order). An actor whose three `bLoadIfPhysXLevel` flags are not all set is `NotYet`: which physics level
-//!    the engine runs at is not read, and only all three set is the same at every level. For an actor that is not
-//!    `bDeleteMe`: `LastRenderTime` becomes the most negative float and `Touching` is emptied. Not done: the
-//!    unnamed object flag that also exempts an actor (taken as clear), `PhysicsVolume` (the world's default physics
-//!    volume; volumes are not modelled, as in `actors::spawn`), and the script-execution set-up virtual (low).
-//! 5. `bBegunPlay` and `bStartup` are set; the world's actor list begins play (`Actors::begin_play`: from now on a
-//!    spawn runs its begin-play events).
-//! 6. **`InitGame(Options, Error)`** on the game info when its `bScriptInitialized` is clear. The options are the URL's
-//!    options joined; this load has no URL options, so the text is empty.
-//! 7. **The routing** (section 2.1), two passes over the actor list as it was when the routing began (actors spawned by
-//!    an event are not visited: whether the engine's loop sees them is not read). An actor already
-//!    `bScriptInitialized` gets nothing. An actor *routes* when it is not `bStatic`, or is static with
-//!    `bRouteBeginPlayEvenIfStatic`.
-//!    - Pass 1: each routing actor gets `PreBeginPlay`.
-//!    - Pass 2: each routing actor gets `PostBeginPlay` and, unless `bDeleteMe`, `SetInitialState`; then, when it has
-//!      no `Base`, collides with the world, `bShouldBaseAtStartup` and `Physics` is `PHYS_None` or `PHYS_Rotating`, the
-//!      base search, which needs collision (`NotYet`, as in `actors::spawn`). A static actor that does not route has
-//!      `bScriptInitialized` set and nothing else.
-//!    - Not done (each an engine call with no script event, or unread): the physics volume list and the volume
-//!      assignment, the component begin-play calls, the "pre" routine's extra virtual and rigid-body tick group, the
-//!      `Pawn` / `SkeletalMeshActor` registration, `WillowGameInfo`'s `Hardcore` call.
-//!    - The events go through `actors::send_event`, which raises an event the actor's class or state defines (the
-//!      note's state probe raises it for an actor outside any state, which is every freshly loaded actor). An actor
-//!      whose `PreBeginPlay` sent it into a state still gets `PostBeginPlay` and `SetInitialState` whether or not that
-//!      state ignores them: the probe mask is not checked here (UNVERIFIED for such an actor).
-//!    - Pass 2 reads `bScriptInitialized` and whether the actor routes again, per actor, as the note tests them in
-//!      each pass.
-//! 8. `bStartup` is cleared, on the error path too.
+//! 1. **Inputs & pre-checks:** reads `WorldInfo.Game` (allowing `None` inside `bring_up_for_play` to match native
+//!    world begin-play, which skips `InitGame` when `WorldInfo.Game == None`), validates `WorldInfo` fields
+//!    (`bBegunPlay`, `bStartup`, `NetMode`, and time fields when `reset_time` is set), and reads the engine PhysX level
+//!    (`Engine.PhysXLevel`, defaulting to [`HARNESS_PHYSX_LEVEL`] = `0` when no engine object is installed).
+//! 2. **Time reset:** when `options.reset_time` is set (map load passes `reset_time = true` and
+//!    `RouteMode::EveryActor`), resets `TimeSeconds`, `RealTimeSeconds`, and `AudioTimeSeconds` to `0.0`.
+//! 3. **Once:** nothing more when `WorldInfo.bBegunPlay` is already set.
+//! 4. **Initialisation pass (level actor initialization, §3.2):**
+//!    - Skip guard: when `RouteMode::SkipStatic`, skips every actor with `bStatic == true`.
+//!    - Network client pass (`NetMode == NM_Client` and `!bScriptInitialized`): destroys actors with
+//!      `!bStatic && !bNoDelete`; otherwise when `!bExchangedRoles`, swaps `Role` and `RemoteRole` and sets
+//!      `bExchangedRoles = true`.
+//!    - PhysX level filter: keeps an actor iff `bLoadIfPhysXLevel{0,1,2}` matches `Engine.PhysXLevel`. If clear:
+//!      non-static actors are destroyed (`actors::destroy`); static actors are hidden (`bHidden = true`) and have
+//!      `CollisionType = COLLIDE_NO_COLLISION` (`1`).
+//!    - Core actor init (when `!bDeleteMe`): sets `LastRenderTime = f32::MIN` and clears `Touching`.
+//! 5. Sets `bBegunPlay = true`, `bStartup = true`, and `Actors::begin_play()`.
+//! 6. **`InitGame(Options, Error)`** on `WorldInfo.Game` when present and `!bScriptInitialized`.
+//! 7. **Routing (actor initialization routing, §3.3):** two passes over the actor list snapshot. When
+//!    `RouteMode::SkipStatic`, skips every `bStatic` actor in both passes (even if `bRouteBeginPlayEvenIfStatic` is
+//!    set, and without marking `bScriptInitialized = true`).
+//! 8. Clears `bStartup = false`, on the error path too.
 //!
-//! **Marking a recorded failure** (review r1 of #537): #518's counters are read when the routing (step 7, with
-//! `InitGame`) begins; a `NotYet` recorded after one of them moved has its text marked "stopped after partial writes".
-//! The init pass's failures (step 4) are not marked.
-//!
-//! **Failures are counted, not hidden** (a project choice for measuring a map, not the game's rule: UNVERIFIED). An
-//! event or a check that fails (a `NotYet`, an unbound native, a script error) is recorded with its step and the
-//! actor's class in [`BringUp::failures`], and the pass goes on to the next actor. An actor whose init-pass check or
-//! `PreBeginPlay` failed gets no later step; one whose `PostBeginPlay` or `SetInitialState` failed gets no later step
-//! of pass 2. A run with any failure is not the game's bring-up: [`BringUp::complete`] is false, and it cannot be
-//! redone, because `bBegunPlay` is set and the once test then makes every later call a no-op. In particular an actor
-//! the physics level filter could not decide ends neither script-initialised nor hidden nor destroyed, a state the note
-//! does not describe.
-//!
-//! Not run, in [`BringUp::pending`]: the URL options and the setup calls (steps 2 and 3 of the note), the flagged and
-//! second engine objects of step 4, the per-level call of step 5, the testing support of step 6, and the local player's
-//! play actor (section 4: `SpawnPlayActor`'s call site in the map load, and where the engine fills `GamePlayers`, are
-//! open; this project's hook for that list is `Actors::add_local_player`, decision 2026-11-16-81). Step 6 (the
-//! `BandwidthLimit=` option passed to the game info, and the automated-testing support) is left out on purpose: a
-//! network setting and test support, not behaviour a single-player run depends on.
-//!
-//! Both parity modes run the same rules: the C++ has no map load, so there is no Reference stand-in (R3).
-//!
-//! **The map route** ([`bring_up_map_for_play`], lane IMPL-MAPLOAD-GAMEINFO, SLICE_MAPLOAD.md section 3, steps 4 and
-//! 5): the game info routine ([`super::game_info::spawn_game_info`], Off only) puts the game info in `WorldInfo.Game`,
-//! then [`bring_up_for_play`] runs, so the game info's own script (`InitGame`, its `PreBeginPlay`) makes what it makes.
-//! The route mode is checked before the spawn, so that refusal stays unmarked; any `NotYet` the bring-up returns after
-//! the routine wrote is marked "stopped after partial writes". The navigation list the design places before the game
-//! info (its step 3) is not built: where `WorldInfo.NavigationPointList` and each point's `nextNavigationPoint` come
-//! from at load is open (SLICE_MAPLOAD.md section 5, Q1), so it is a `NotYet { NotRead }` in [`MapBringUp::pending`].
+//! Remaining unmodeled engine subsystems (timing helper, world subsystem setup, `DefaultPhysicsVolume` / Kismet
+//! `GameSequences`, level actor-list sort, component/volume/registration layers, and the level binary tail nav-list
+//! loader) are reported as typed `NotYet { LayerAbsent }` in [`BringUp::pending`] and [`MapBringUp::pending`].
 
-use ow_core::NotYet;
+use ow_core::{NotYet, ParityMode};
 use ow_object::ids::ObjRef;
+use ow_object::layout::PropKind;
 use ow_object::value::Value;
 use ow_vm::api::Vm;
 use ow_vm::error::VmError;
 
-use super::RECORD;
-use super::game_info::WriteMark;
+use super::{GAPS_RECORD, RECORD};
+use super::game_info::{WriteMark, require_not_skipped, require_resident};
 use crate::actors::{self, NET_MODE_CLIENT, is_destroyed, send_event};
 use crate::world::World;
+use crate::world::online::EngineObject;
+use crate::world::physx_level::HARNESS_PHYSX_LEVEL;
+
+/// `Engine.Actor.ECollisionType.COLLIDE_NoCollision` (`1`, verified in `Engine.upk`).
+pub const COLLIDE_NO_COLLISION: u8 = 1;
 
 /// What the begin-play routing would reach over the world's actor list (NATIVE_MAP_LOAD.md, section 2.1). Null list
 /// entries are never placed, so none is counted.
@@ -106,6 +68,8 @@ pub struct BeginPlayReach {
 
 /// Whether `o` routes (module documentation, step 7).
 fn routes(vm: &Vm, o: ObjRef) -> Result<bool, VmError> {
+    require_not_skipped(vm, o, "bStatic", "begin_play_reach (Actor)")?;
+    require_not_skipped(vm, o, "bRouteBeginPlayEvenIfStatic", "begin_play_reach (Actor)")?;
     let space = &vm.space;
     Ok(!actors::flag(space, o, "bStatic")? || actors::flag(space, o, "bRouteBeginPlayEvenIfStatic")?)
 }
@@ -116,6 +80,8 @@ pub fn begin_play_reach(world: &World) -> Result<BeginPlayReach, VmError> {
     let vm = &world.vm;
     let mut reach = BeginPlayReach { actors: list.len(), ..BeginPlayReach::default() };
     for &o in &list {
+        require_resident(vm, o, "begin_play_reach (Actor)")?;
+        require_not_skipped(vm, o, "bScriptInitialized", "begin_play_reach (Actor)")?;
         if actors::flag(&vm.space, o, "bScriptInitialized")? {
             reach.script_initialized += 1;
         } else if routes(vm, o)? {
@@ -125,8 +91,10 @@ pub fn begin_play_reach(world: &World) -> Result<BeginPlayReach, VmError> {
         }
     }
     if let Some(info) = world_info_of(world)? {
+        require_resident(vm, info, "begin_play_reach (WorldInfo)")?;
         let class = vm.space.heap.get(info)?.class;
         if vm.space.prop(class, "bBegunPlay").is_some() {
+            require_not_skipped(vm, info, "bBegunPlay", "begin_play_reach (WorldInfo)")?;
             reach.world_info_begun_play = Some(actors::flag(&vm.space, info, "bBegunPlay")?);
         }
     }
@@ -141,10 +109,9 @@ fn world_info_of(world: &World) -> Result<Option<ObjRef>, VmError> {
     Ok(world.actors().try_borrow().map_err(|_| VmError::ServiceBorrowed("Actors"))?.world_info())
 }
 
-/// The game info routine (NATIVE_MAP_LOAD.md, section 3): the persistent `WorldInfo.Game` when it is set (the routine
-/// then does nothing); otherwise `NotYet`, since the class choice is not settled by the note. No `WorldInfo` placed is
-/// `NotYet` naming the map load. A class that declares no object property `Game` is a typed error, never a default.
-pub fn game_info(world: &World) -> Result<ObjRef, VmError> {
+/// Reads `WorldInfo.Game` (`Ok(Some(game))` or `Ok(None)` when unset, matching native world begin-play;
+/// `NATIVE_MAPLOAD_GAPS.md` section 1.1). No `WorldInfo` placed is `NotYet { LayerAbsent }` naming the map load.
+pub fn game_info(world: &World) -> Result<Option<ObjRef>, VmError> {
     let Some(info) = world_info_of(world)? else {
         return Err(NotYet::layer_absent(
             "the game info of a world without its WorldInfo",
@@ -153,14 +120,10 @@ pub fn game_info(world: &World) -> Result<ObjRef, VmError> {
         )
         .into());
     };
+    require_resident(&world.vm, info, "WorldInfo.Game")?;
+    require_not_skipped(&world.vm, info, "Game", "WorldInfo.Game")?;
     match actors::field(&world.vm.space, info, "Game")? {
-        Value::Object(Some(game)) => Ok(game),
-        Value::Object(None) => Err(NotYet::not_read(
-            "the game info's class choice outside the map route (NATIVE_MAP_LOAD.md section 3: the receiver of \
-             SetGameType in each branch; bring_up_map_for_play runs the configured DefaultGame branch)",
-            RECORD,
-        )
-        .into()),
+        Value::Object(game) => Ok(game),
         other => Err(VmError::Script {
             function: "Game".into(),
             message: format!("WorldInfo.Game holds {}, expected an object ({RECORD}, section 3)", other.kind_name()),
@@ -168,16 +131,18 @@ pub fn game_info(world: &World) -> Result<ObjRef, VmError> {
     }
 }
 
-/// The routing's mode argument (module documentation, step 1).
+/// The routing's `bSkipStatic` argument (`NATIVE_MAPLOAD_GAPS.md` section 3.1).
+/// Map load invokes world begin-play with `bResetTime = true` and [`RouteMode::EveryActor`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RouteMode {
-    /// The stock UE3 reading: every actor goes through the passes (static ones as the routing rule says). UNVERIFIED.
+    /// `bSkipStatic = false`: every actor goes through init and routing (the map-load default). UNVERIFIED.
     EveryActor,
-    /// Static actors skipped entirely. Not run: `NotYet`.
+    /// `bSkipStatic = true`: static actors are skipped in both init and routing, and nav-list join is skipped. UNVERIFIED.
     SkipStatic,
 }
 
-/// What the caller states about the two values the note leaves open.
+/// What the caller passes to [`bring_up_for_play`].
+/// Map load passes `reset_time: true, mode: RouteMode::EveryActor` (`NATIVE_MAPLOAD_GAPS.md` §3.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BringUpOptions {
     pub reset_time: bool,
@@ -220,19 +185,18 @@ pub struct Failure {
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
 pub struct BringUp {
-    pub game: ObjRef,
+    /// `WorldInfo.Game` at bring-up (`None` when unset, e.g. on a network client).
+    pub game: Option<ObjRef>,
     /// The reach before the bring-up.
     pub reach: BeginPlayReach,
     pub routed: Routed,
     pub failures: Vec<Failure>,
-    /// The steps not run, in the routine's order (module documentation).
+    /// Unmodeled engine-subsystem steps not run (each `LayerAbsent`, `NATIVE_MAPLOAD_GAPS.md` section 3.4).
     pub pending: Vec<NotYet>,
 }
 
 impl BringUp {
-    /// Every settled step ran without a failure (the unread steps in `pending` still did not run). Counting a failure
-    /// and going on is this project's choice for measuring a map, not the game's rule (UNVERIFIED): an incomplete
-    /// bring-up has still set `bBegunPlay`, so the once test makes a second call a no-op and it cannot be redone.
+    /// Every settled step ran without a failure (the unmodeled subsystem layers in `pending` still did not run).
     pub fn complete(&self) -> bool {
         self.failures.is_empty()
     }
@@ -252,44 +216,163 @@ fn failure(vm: &Vm, step: &'static str, actor: ObjRef, e: &VmError) -> Failure {
     }
 }
 
+/// Remaining unmodeled engine subsystems in world begin-play and actor initialization routing
+/// (`NATIVE_MAPLOAD_GAPS.md` section 3.4; closed items removed, subsystems reclassified to `LayerAbsent`).
 fn pending() -> Vec<NotYet> {
     [
-        "the flag the map load sets on the new game info before the bring-up (NATIVE_MAP_LOAD.md section 2)",
-        "the time reset's two engine calls (section 2, step 1)",
-        "the bring-up's URL options and setup calls (NATIVE_MAP_LOAD.md section 2, steps 2 and 3)",
-        "the flagged engine object and the second engine object of begin play (section 2, step 4)",
-        "the initialisation pass's PhysicsVolume (the world's default physics volume), the unnamed object flag that \
-         exempts an actor (taken as clear) and the script-execution set-up virtual (section 2.2)",
-        "the per-level engine call after begin play (section 2, step 5)",
-        "the engine calls of the routing without a script event: physics volumes, component begin play, the pre \
-         routine's extra virtual, the Pawn and SkeletalMeshActor registration (section 2.1)",
-        "WillowGameInfo's pre override's engine call with the text Hardcore (section 2.1)",
-        "the local player's play actor: where the map load calls SpawnPlayActor and where GamePlayers is filled \
-         (section 4)",
+        ("the time reset's engine timing helper struct (world begin-play step 1)", "engine timing helper"),
+        (
+            "the bring-up's internal world URL copy and world subsystem setup (world begin-play steps 2-3)",
+            "world subsystem setup",
+        ),
+        (
+            "WorldInfo.GetDefaultPhysicsVolume() and PersistentLevel.GameSequences[0].BeginPlay() \
+             (world begin-play step 4)",
+            "physics volume / Kismet sequence",
+        ),
+        ("level actor-list sort and TickableActors cache rebuild (world begin-play step 5)", "level actor-list sort / tick cache"),
+        (
+            "routing engine calls without script events: SetVolumes, component begin-play, rigid-body \
+             TickGroup hook, Pawn/SkeletalMeshActor registration (actor initialization routing)",
+            "collision/component/registration subsystems",
+        ),
     ]
     .into_iter()
-    .map(|what| NotYet::not_read(what, RECORD))
+    .map(|(what, layer)| NotYet::layer_absent(what, layer, GAPS_RECORD))
     .collect()
 }
 
-/// The init pass for one actor (module documentation, step 4).
-fn init_actor(vm: &mut Vm, o: ObjRef) -> Result<bool, VmError> {
-    for level in ["bLoadIfPhysXLevel0", "bLoadIfPhysXLevel1", "bLoadIfPhysXLevel2"] {
-        if !actors::flag(&vm.space, o, level)? {
-            return Err(NotYet::not_read(
-                "the physics level filter on an actor that does not load at every physics level (which level the \
-                 engine runs at)",
-                RECORD,
-            )
-            .into());
+/// Reads `Engine.PhysXLevel` from the world's [`EngineObject`] when installed, defaulting to [`HARNESS_PHYSX_LEVEL`] (`0`).
+fn world_physx_level(vm: &Vm) -> Result<i32, VmError> {
+    let Some(svc) = vm.service::<EngineObject>() else {
+        return Ok(HARNESS_PHYSX_LEVEL);
+    };
+    let engine = svc.try_borrow().map_err(|_| VmError::ServiceBorrowed("EngineObject"))?.0;
+    require_resident(vm, engine, "bring_up_for_play (EngineObject)")?;
+    let class = vm.space.heap.get(engine)?.class;
+    let Some(prop) = vm.space.prop(class, "PhysXLevel") else {
+        return Ok(HARNESS_PHYSX_LEVEL);
+    };
+    require_not_skipped(vm, engine, "PhysXLevel", "bring_up_for_play (EngineObject)")?;
+    match vm.space.classes.decl(prop).map(|d| (&d.kind, d.array_dim)) {
+        Some((PropKind::Int, 1)) => {}
+        Some((other, _)) => {
+            return Err(VmError::Script {
+                function: "bring_up_for_play".into(),
+                message: format!("Engine.PhysXLevel is declared as {}, expected scalar int", other.kind_name()),
+            });
+        }
+        None => {
+            return Err(VmError::Script {
+                function: "bring_up_for_play".into(),
+                message: "Engine.PhysXLevel has no declaration".into(),
+            });
         }
     }
-    if actors::flag(&vm.space, o, "bDeleteMe")? {
-        return Ok(false);
+    match vm.space.read(engine, prop.into())? {
+        Value::Int(level) => Ok(*level),
+        other => Err(VmError::Script {
+            function: "bring_up_for_play".into(),
+            message: format!("Engine.PhysXLevel holds {}, expected int", other.kind_name()),
+        }),
     }
+}
+
+enum InitOutcome {
+    Initialized,
+    Skipped,
+    Destroyed,
+}
+
+/// Level actor initialization for one actor (`NATIVE_MAPLOAD_GAPS.md` section 3.2, UNVERIFIED in game).
+fn init_actor(
+    vm: &mut Vm,
+    o: ObjRef,
+    client: bool,
+    physx_level: i32,
+    skip_static: bool,
+) -> Result<InitOutcome, VmError> {
+    // 0. Skip actors already marked `bDeleteMe` or `RF_PendingKill` (`o.destroyed`), e.g. destroyed earlier in the
+    //    pass by another actor's `Destroyed` event (`NATIVE_MAPLOAD_GAPS.md` section 3.2).
+    require_not_skipped(vm, o, "bDeleteMe", "init_actor (Actor)")?;
+    if is_destroyed(&vm.space, o)? {
+        return Ok(InitOutcome::Skipped);
+    }
+    require_not_skipped(vm, o, "bStatic", "init_actor (Actor)")?;
+    let is_static = actors::flag(&vm.space, o, "bStatic")?;
+    // 1. Skip guard.
+    if skip_static && is_static {
+        return Ok(InitOutcome::Skipped);
+    }
+
+    // 2. Network client pass (`NM_Client` and `!bScriptInitialized`).
+    if client {
+        require_not_skipped(vm, o, "bScriptInitialized", "init_actor (Actor)")?;
+    }
+    if client && !actors::flag(&vm.space, o, "bScriptInitialized")? {
+        require_not_skipped(vm, o, "bNoDelete", "init_actor (Actor)")?;
+        let no_delete = actors::flag(&vm.space, o, "bNoDelete")?;
+        if !is_static && !no_delete {
+            if actors::destroy(vm, o)? {
+                return Ok(InitOutcome::Destroyed);
+            }
+        } else {
+            require_not_skipped(vm, o, "bExchangedRoles", "init_actor (Actor)")?;
+            if !actors::flag(&vm.space, o, "bExchangedRoles")? {
+                require_not_skipped(vm, o, "Role", "init_actor (Actor)")?;
+                require_not_skipped(vm, o, "RemoteRole", "init_actor (Actor)")?;
+                let role = actors::byte(&vm.space, o, "Role")?;
+                let remote = actors::byte(&vm.space, o, "RemoteRole")?;
+                actors::set_field(&mut vm.space, o, "Role", Value::Byte(remote))?;
+                actors::set_field(&mut vm.space, o, "RemoteRole", Value::Byte(role))?;
+                actors::set_field(&mut vm.space, o, "bExchangedRoles", Value::Bool(true))?;
+            }
+        }
+    }
+
+    // 3. PhysX level filter (`Engine.PhysXLevel` against `bLoadIfPhysXLevel{0,1,2}`).
+    let passes_physx = match physx_level {
+        0 => {
+            require_not_skipped(vm, o, "bLoadIfPhysXLevel0", "init_actor (Actor)")?;
+            actors::flag(&vm.space, o, "bLoadIfPhysXLevel0")?
+        }
+        1 => {
+            require_not_skipped(vm, o, "bLoadIfPhysXLevel1", "init_actor (Actor)")?;
+            actors::flag(&vm.space, o, "bLoadIfPhysXLevel1")?
+        }
+        2 => {
+            require_not_skipped(vm, o, "bLoadIfPhysXLevel2", "init_actor (Actor)")?;
+            actors::flag(&vm.space, o, "bLoadIfPhysXLevel2")?
+        }
+        _ => false,
+    };
+    if !passes_physx {
+        if !is_static {
+            if actors::destroy(vm, o)? {
+                return Ok(InitOutcome::Destroyed);
+            }
+        } else {
+            require_not_skipped(vm, o, "bHidden", "init_actor (Actor)")?;
+            require_not_skipped(vm, o, "CollisionType", "init_actor (Actor)")?;
+            actors::flag(&vm.space, o, "bHidden")?;
+            actors::byte(&vm.space, o, "CollisionType")?;
+            actors::set_field(&mut vm.space, o, "bHidden", Value::Bool(true))?;
+            actors::set_field(&mut vm.space, o, "CollisionType", Value::Byte(COLLIDE_NO_COLLISION))?;
+        }
+    }
+
+    // 4. Core actor initialization (`!bDeleteMe && !RF_PendingKill`).
+    require_not_skipped(vm, o, "bDeleteMe", "init_actor (Actor)")?;
+    if is_destroyed(&vm.space, o)? {
+        return Ok(InitOutcome::Skipped);
+    }
+    require_not_skipped(vm, o, "LastRenderTime", "init_actor (Actor)")?;
+    require_not_skipped(vm, o, "Touching", "init_actor (Actor)")?;
+    actors::float(&vm.space, o, "LastRenderTime")?;
+    actors::prop_of(&vm.space, o, "Touching")?;
     actors::set_field(&mut vm.space, o, "LastRenderTime", Value::Float(f32::MIN))?;
     actors::set_field(&mut vm.space, o, "Touching", Value::array(Vec::new()))?;
-    Ok(true)
+    Ok(InitOutcome::Initialized)
 }
 
 fn base_search() -> VmError {
@@ -301,12 +384,21 @@ fn base_search() -> VmError {
     .into()
 }
 
-/// Brings `world`'s loaded map up for play (module documentation).
-pub fn bring_up_for_play(world: &mut World, options: BringUpOptions) -> Result<BringUp, VmError> {
+struct BringUpPreflight {
+    reach: BeginPlayReach,
+    game: Option<ObjRef>,
+    info: ObjRef,
+    begun: bool,
+    client: bool,
+    physx_level: i32,
+}
+
+fn preflight_bring_up(world: &World, options: BringUpOptions) -> Result<BringUpPreflight, VmError> {
     let reach = begin_play_reach(world)?;
     let game = game_info(world)?;
-    if options.mode == RouteMode::SkipStatic {
-        return Err(skip_static());
+    if let Some(g) = game {
+        require_resident(&world.vm, g, "bring_up_for_play (GameInfo)")?;
+        require_not_skipped(&world.vm, g, "bScriptInitialized", "bring_up_for_play (GameInfo)")?;
     }
     let info = world_info_of(world)?.ok_or_else(|| VmError::Script {
         function: "bring_up_for_play".into(),
@@ -314,28 +406,32 @@ pub fn bring_up_for_play(world: &mut World, options: BringUpOptions) -> Result<B
     })?;
     // Every WorldInfo field the bring-up reads or writes is checked before anything changes (review r1 of #409).
     let space = &world.vm.space;
+    require_not_skipped(&world.vm, info, "bBegunPlay", "bring_up_for_play (WorldInfo)")?;
     let begun = actors::flag(space, info, "bBegunPlay")?;
+    require_not_skipped(&world.vm, info, "bStartup", "bring_up_for_play (WorldInfo)")?;
     actors::flag(space, info, "bStartup")?;
+    require_not_skipped(&world.vm, info, "NetMode", "bring_up_for_play (WorldInfo)")?;
     let client = actors::byte(space, info, "NetMode")? == NET_MODE_CLIENT;
     if options.reset_time {
         for name in TIME_FIELDS {
+            require_not_skipped(&world.vm, info, name, "bring_up_for_play (WorldInfo)")?;
             actors::float(space, info, name)?;
         }
     }
-    // A network client's initialisation pass (the role swap and the destroys) is not modelled: a whole-world
-    // condition, refused before any change rather than once per actor.
-    if client && !begun {
-        return Err(NotYet::not_read(
-            "the bring-up on a network client (the initialisation pass's role swap and destroys)",
-            RECORD,
-        )
-        .into());
-    }
+    let physx_level = world_physx_level(&world.vm)?;
+    Ok(BringUpPreflight { reach, game, info, begun, client, physx_level })
+}
+
+/// Brings `world`'s loaded map up for play (`NATIVE_MAPLOAD_GAPS.md` section 3, UNVERIFIED in game).
+pub fn bring_up_for_play(world: &mut World, options: BringUpOptions) -> Result<BringUp, VmError> {
+    let BringUpPreflight { reach, game, info, begun, client, physx_level } = preflight_bring_up(world, options)?;
+    let skip_static = options.mode == RouteMode::SkipStatic;
     let mut out = BringUp { game, reach, routed: Routed::default(), failures: Vec::new(), pending: pending() };
+    let mark = WriteMark::now(&world.vm);
     let vm = &mut world.vm;
     if options.reset_time {
         for name in TIME_FIELDS {
-            actors::set_field(&mut vm.space, info, name, Value::Float(0.0))?;
+            actors::set_field(&mut vm.space, info, name, Value::Float(0.0)).map_err(|e| mark.mark_all(vm, e))?;
         }
     }
     if begun {
@@ -343,31 +439,35 @@ pub fn bring_up_for_play(world: &mut World, options: BringUpOptions) -> Result<B
     }
     let list = {
         let a = world.actors();
-        let a = a.try_borrow().map_err(|_| VmError::ServiceBorrowed("Actors"))?;
+        let a = a.try_borrow().map_err(|_| mark.mark_all(&world.vm, VmError::ServiceBorrowed("Actors")))?;
         a.list().to_vec()
     };
     let vm = &mut world.vm;
-    // `stopped` holds the actors a failure or a destroy took out of the routing: an init-pass check that could not be
-    // decided (the physics level filter may have removed the actor), and a failed "pre" event.
+    // `stopped` holds actors removed or failed during init_pass or PreBeginPlay so later routing passes skip them.
     let mut stopped: Vec<ObjRef> = Vec::new();
     for &o in &list {
-        match init_actor(vm, o) {
-            Ok(true) => out.routed.init_pass += 1,
-            Ok(false) => {}
+        match init_actor(vm, o, client, physx_level, skip_static) {
+            Ok(InitOutcome::Initialized) => out.routed.init_pass += 1,
+            Ok(InitOutcome::Skipped) => {}
+            Ok(InitOutcome::Destroyed) => stopped.push(o),
             Err(e) => {
-                out.failures.push(failure(vm, "init_pass", o, &e));
+                out.failures.push(failure(vm, "init_pass", o, &mark.mark_all(vm, e)));
                 stopped.push(o);
             }
         }
     }
-    actors::set_field(&mut vm.space, info, "bBegunPlay", Value::Bool(true))?;
-    actors::set_field(&mut vm.space, info, "bStartup", Value::Bool(true))?;
-    world.actors().try_borrow_mut().map_err(|_| VmError::ServiceBorrowed("Actors"))?.begin_play();
+    actors::set_field(&mut vm.space, info, "bBegunPlay", Value::Bool(true)).map_err(|e| mark.mark_all(vm, e))?;
+    actors::set_field(&mut vm.space, info, "bStartup", Value::Bool(true)).map_err(|e| mark.mark_all(vm, e))?;
+    world
+        .actors()
+        .try_borrow_mut()
+        .map_err(|_| mark.mark_all(&world.vm, VmError::ServiceBorrowed("Actors")))?
+        .begin_play();
     let vm = &mut world.vm;
-    let routed = route(vm, game, &list, &mut stopped, &mut out);
+    let routed = route(vm, &mark, game, &list, skip_static, &mut stopped, &mut out);
     // bStartup is cleared on the error path too: it is set only while begin play is routed.
-    actors::set_field(&mut vm.space, info, "bStartup", Value::Bool(false))?;
-    routed?;
+    actors::set_field(&mut vm.space, info, "bStartup", Value::Bool(false)).map_err(|e| mark.mark_all(vm, e))?;
+    routed.map_err(|e| mark.mark_all(vm, e))?;
     Ok(out)
 }
 
@@ -375,88 +475,114 @@ pub fn bring_up_for_play(world: &mut World, options: BringUpOptions) -> Result<B
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
 pub struct MapBringUp {
-    /// The game info routine's result (the actor in `WorldInfo.Game`).
+    /// The game info routine's result (`game: None` on `NM_Client`).
     pub game_info: super::game_info::GameInfoSpawned,
     pub bring_up: BringUp,
-    /// The map route's own steps not run (module documentation, "The map route").
+    /// Unmodeled map-route loader boundaries (`LayerAbsent`, `NATIVE_MAPLOAD_GAPS.md` section 3.5).
     pub pending: Vec<NotYet>,
 }
 
-/// The map route's steps not run.
+/// The map route's remaining loader boundary (`NATIVE_MAPLOAD_GAPS.md` section 3.5: runtime `AddLevelNavList` is read;
+/// decoding the level binary tail for `NavListStart..PylonListEnd` is a loader follow-up).
 pub fn map_route_pending() -> Vec<NotYet> {
-    vec![NotYet::not_read(
-        "WorldInfo.NavigationPointList and each point's nextNavigationPoint at load (SLICE_MAPLOAD.md section 5, Q1: \
-         built at load or read from untagged data, and how the streamed levels' points join)",
-        RECORD,
+    vec![NotYet::layer_absent(
+        "WorldInfo.NavigationPointList prepend from level binary tail NavListStart..PylonListEnd \
+         (NATIVE_MAPLOAD_GAPS.md section 3.5)",
+        "level binary tail / nav-list loader",
+        GAPS_RECORD,
     )]
 }
 
-/// The map route (module documentation): the game info routine, then the bring-up.
+/// The map route: `SetGameInfo`, then `BeginPlay` (`NATIVE_MAPLOAD_GAPS.md` sections 1 and 3).
 pub fn bring_up_map_for_play(
     world: &mut World,
     input: &super::game_info::GameInfoInput<'_>,
     options: BringUpOptions,
 ) -> Result<MapBringUp, VmError> {
-    if options.mode == RouteMode::SkipStatic {
-        return Err(skip_static());
+    if world.vm.parity != ParityMode::Off {
+        return Err(NotYet::not_ported(
+            "the map load's game info routine under ParityMode::Reference (the C++ has no map load)",
+            RECORD,
+        )
+        .into());
     }
-    let mark = super::game_info::WriteMark::now(&world.vm);
+    // Write-free bring-up preflight before `spawn_game_info` can mutate the world (`NATIVE_MAPLOAD_GAPS.md` §4).
+    preflight_bring_up(world, options)?;
+    let mark = WriteMark::now(&world.vm);
     let game_info = super::game_info::spawn_game_info(world, input)?;
-    let bring_up = bring_up_for_play(world, options).map_err(|e| mark.mark(&world.vm, e))?;
-    Ok(MapBringUp { game_info, bring_up, pending: map_route_pending() })
-}
-
-fn skip_static() -> VmError {
-    NotYet::not_read(
-        "the begin-play routing with its mode argument set (static actors skipped): which value the bring-up \
-         passes (NATIVE_MAP_LOAD.md, Open)",
-        RECORD,
-    )
-    .into()
+    let bring_up = bring_up_for_play(world, options).map_err(|e| mark.mark_all(&world.vm, e))?;
+    // NATIVE_MAPLOAD_GAPS.md section 3.1: RouteMode::SkipStatic skips AddLevelNavList.
+    let pending = if options.mode == RouteMode::SkipStatic { Vec::new() } else { map_route_pending() };
+    Ok(MapBringUp { game_info, bring_up, pending })
 }
 
 /// The world info's three time fields (step 2).
 const TIME_FIELDS: [&str; 3] = ["TimeSeconds", "RealTimeSeconds", "AudioTimeSeconds"];
 
-/// `InitGame` and the two routing passes (module documentation, steps 6 and 7). Pass 2 reads `bScriptInitialized` and
-/// whether the actor routes again, per actor, as the note tests them in each pass.
-fn route(vm: &mut Vm, game: ObjRef, list: &[ObjRef], stopped: &mut Vec<ObjRef>, out: &mut BringUp) -> Result<(), VmError> {
-    // A failure recorded after any of #518's counters moved since the routing began is marked "stopped after partial
-    // writes" (the hub's ruling in review r1 of #537): the events before it, the failing one included, may have
-    // written (InitGame's own script spawns the replication info before its stop).
-    let mark = WriteMark::now(vm);
-    if !actors::flag(&vm.space, game, "bScriptInitialized")? {
-        match send_event(vm, game, "InitGame", vec![Value::Str("".into())]) {
-            Ok(raised) => out.routed.init_game = raised,
-            Err(e) => out.failures.push(failure(vm, "InitGame", game, &mark.mark(vm, e))),
+/// `InitGame` and the two routing passes (`NATIVE_MAPLOAD_GAPS.md` section 3.3).
+fn route(
+    vm: &mut Vm,
+    mark: &WriteMark,
+    game: Option<ObjRef>,
+    list: &[ObjRef],
+    skip_static: bool,
+    stopped: &mut Vec<ObjRef>,
+    out: &mut BringUp,
+) -> Result<(), VmError> {
+    if let Some(game) = game {
+        require_not_skipped(vm, game, "bScriptInitialized", "route (GameInfo)")?;
+        if !actors::flag(&vm.space, game, "bScriptInitialized")? {
+            match send_event(vm, game, "InitGame", vec![Value::Str("".into())]) {
+                Ok(raised) => out.routed.init_game = raised,
+                Err(e) => out.failures.push(failure(vm, "InitGame", game, &mark.mark_all(vm, e))),
+            }
         }
     }
     // Pass 1.
     for &o in list {
+        if skip_static {
+            require_not_skipped(vm, o, "bStatic", "route (Actor)")?;
+            if actors::flag(&vm.space, o, "bStatic")? {
+                continue;
+            }
+        }
+        require_not_skipped(vm, o, "bScriptInitialized", "route (Actor)")?;
         if actors::flag(&vm.space, o, "bScriptInitialized")? {
             out.routed.skipped_initialized += 1;
             continue;
         }
-        if !routes(vm, o)? || stopped.contains(&o) || is_destroyed(&vm.space, o)? {
+        if !routes(vm, o)? || stopped.contains(&o) {
+            continue;
+        }
+        require_not_skipped(vm, o, "bDeleteMe", "route (Actor)")?;
+        if is_destroyed(&vm.space, o)? {
             continue;
         }
         match send_event(vm, o, "PreBeginPlay", Vec::new()) {
             Ok(raised) => out.routed.pre_begin_play += usize::from(raised),
             Err(e) => {
-                out.failures.push(failure(vm, "PreBeginPlay", o, &mark.mark(vm, e)));
+                out.failures.push(failure(vm, "PreBeginPlay", o, &mark.mark_all(vm, e)));
                 stopped.push(o);
             }
         }
     }
     // Pass 2.
     for &o in list {
+        if skip_static {
+            require_not_skipped(vm, o, "bStatic", "route (Actor)")?;
+            if actors::flag(&vm.space, o, "bStatic")? {
+                continue;
+            }
+        }
         if stopped.contains(&o) {
             continue;
         }
+        require_not_skipped(vm, o, "bDeleteMe", "route (Actor)")?;
         if is_destroyed(&vm.space, o)? {
             out.routed.destroyed += 1;
             continue;
         }
+        require_not_skipped(vm, o, "bScriptInitialized", "route (Actor)")?;
         if actors::flag(&vm.space, o, "bScriptInitialized")? {
             continue;
         }
@@ -468,10 +594,11 @@ fn route(vm: &mut Vm, game: ObjRef, list: &[ObjRef], stopped: &mut Vec<ObjRef>, 
         match send_event(vm, o, "PostBeginPlay", Vec::new()) {
             Ok(raised) => out.routed.post_begin_play += usize::from(raised),
             Err(e) => {
-                out.failures.push(failure(vm, "PostBeginPlay", o, &mark.mark(vm, e)));
+                out.failures.push(failure(vm, "PostBeginPlay", o, &mark.mark_all(vm, e)));
                 continue;
             }
         }
+        require_not_skipped(vm, o, "bDeleteMe", "route (Actor)")?;
         if is_destroyed(&vm.space, o)? {
             out.routed.destroyed += 1;
             continue;
@@ -480,13 +607,19 @@ fn route(vm: &mut Vm, game: ObjRef, list: &[ObjRef], stopped: &mut Vec<ObjRef>, 
             match send_event(vm, o, "SetInitialState", Vec::new()) {
                 Ok(raised) => out.routed.set_initial_state += usize::from(raised),
                 Err(e) => {
-                    out.failures.push(failure(vm, "SetInitialState", o, &mark.mark(vm, e)));
+                    out.failures.push(failure(vm, "SetInitialState", o, &mark.mark_all(vm, e)));
                     continue;
                 }
             }
         }
-        if !is_destroyed(&vm.space, o)? && actors::needs_base_search(&vm.space, o)? {
-            out.failures.push(failure(vm, "base search", o, &mark.mark(vm, base_search())));
+        require_not_skipped(vm, o, "bDeleteMe", "route (Actor)")?;
+        if !is_destroyed(&vm.space, o)? {
+            for name in ["Base", "bCollideWorld", "bShouldBaseAtStartup", "Physics"] {
+                require_not_skipped(vm, o, name, "route (Actor)")?;
+            }
+            if actors::needs_base_search(&vm.space, o)? {
+                out.failures.push(failure(vm, "base search", o, &mark.mark_all(vm, base_search())));
+            }
         }
     }
     Ok(())

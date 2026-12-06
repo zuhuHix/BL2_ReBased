@@ -11,6 +11,15 @@ part.
 
 **Clean room.** This lane implements nothing. A fresh implementer codes the Off answers from this note.
 
+**Read since (2026-12-05, decision `2026-12-05-73`):** [NATIVE_PLACEMENT_AND_ENCROACHMENT_GAPS.md](NATIVE_PLACEMENT_AND_ENCROACHMENT_GAPS.md)
+settles the listed open questions here: the `bNoCollisionFail` and `bCollideActors` step is an actor touch-overlap scan
+(`FindTouchingActors`) plus a `bDeleteMe` check (section 4); the per-component step before encroachment checking is
+component conditional begin-play (empty no-op on 143 of 155 component classes, section 5); `MOVE_STEP` runs only when
+the encroacher predicate holds (`PHYS_Interpolating`, `PHYS_RigidBody`, or `bCollideAsEncroacher`, section 6);
+encroachment checking never queries level BSP (`LEVEL_PART` removed, section 7); and the full actor encroachment query,
+overlap test, blocking test, encroacher push, and `EncroachingOn` / `RanInto` / `UnTouchActors` / `BeginTouch` /
+`EncroachedBy` pipeline is read (section 8). Every rule remains UNVERIFIED in the running game.
+
 ## 1. Where it runs in the spawn
 
 The spawn routine (NATIVE_ENGINE_CORE.md step 3, NATIVE_SPAWN_PLACEMENT.md section 5), after the actor is made,

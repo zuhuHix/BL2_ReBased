@@ -14,14 +14,18 @@ use ow_package::testkit::reflect::{ClassBodySpec, class_body, toy_struct};
 
 use super::*;
 use crate::interp::eval::{
-    NEW_CLASSIFY_NOT_LOADED, NEW_COMPONENT_INSTANCING, NEW_CONFIG, NEW_DEFAULT_NOT_BUILT, NEW_INSTANCING,
-    NEW_TEMPLATE_NOT_LOADED, NEW_TEMPLATE_OTHER_CLASS,
+    NEW_CLASSIFY_NOT_LOADED, NEW_CONFIG, NEW_DEFAULT_NOT_BUILT, NEW_INSTANCING, NEW_TEMPLATE_NOT_LOADED,
+    NEW_TEMPLATE_OTHER_CLASS,
 };
 
 const HAS_COMPONENTS: u32 = 0x0080_0000;
 const PER_OBJECT_CONFIG: u32 = 0x0000_0400;
-/// The transient property flag (`PropertyDecl::TRANSIENT`).
+const CLASS_CONFIG: u32 = 1 << 2;
+const CLASS_LOCALIZED: u32 = 1 << 5;
+/// Property flags (`CPF_Native`, `PropertyDecl::TRANSIENT`, `CPF_Config`).
+const CPF_NATIVE: u64 = 1 << 12;
 const TRANSIENT: u64 = 0x2000;
+const CPF_CONFIG: u64 = 1 << 14;
 
 /// `New(o, n, f, c, t)` with each operand written by `operand(a, i)`.
 fn new_of(a: &mut Asm, operand: impl Fn(&mut Asm, usize)) {
@@ -64,9 +68,14 @@ fn core() -> Vec<u8> {
         at
     };
     let real = |t: &mut ScriptToy, name: &str, flags: u32, tags: &[u8]| real_on(t, object, name, flags, tags);
-    // The component class, and a struct holding one.
+    // The component class, Gadget (real body + CDO for owned instancing), DistributionFloat, and a struct holding one.
     let component = t.class("Component", object);
-    let gadget = t.class("Gadget", component);
+    let mut g_tags = t.p.int_tag("Val", 11);
+    g_tags.extend(t.p.int_tag("TempVal", 33));
+    let gadget = real_on(&mut t, component, "Gadget", 2, &g_tags);
+    t.prop("Int", gadget, "Val", 0, 0);
+    t.prop("Int", gadget, "TempVal", TRANSIENT, 0);
+    let dist_float = real_on(&mut t, component, "DistributionFloat", 2, &[]);
     let gadget_box = toy_struct(&mut t, object, "GadgetBox", None);
     t.prop("Object", gadget_box, "Inside", 0, gadget);
     let engine = t.p.add_import("Core", "Package", 0, "Engine");
@@ -81,11 +90,22 @@ fn core() -> Vec<u8> {
     let items = t.prop("Array", plain, "Items", 0, inner);
     t.p.set_outer(inner, items);
     t.prop("Object", plain, "Gear", 0, gadget);
+    // SubPlain extends Plain: Extra (non-transient, CDO 42) and SubTemp (transient, CDO 77) for superclass template test.
+    let mut sub_tags = t.p.int_tag("Count", 5);
+    sub_tags.extend(t.p.int_tag("Temp", 2));
+    sub_tags.extend(t.p.int_tag("Extra", 42));
+    sub_tags.extend(t.p.int_tag("SubTemp", 77));
+    let sub_plain = real_on(&mut t, plain, "SubPlain", 2, &sub_tags);
+    t.prop("Int", sub_plain, "Extra", 0, 0);
+    t.prop("Int", sub_plain, "SubTemp", TRANSIENT, 0);
     // Holds (bit 23) on HoldsBase (bit 23).
     let holds_base = real(&mut t, "HoldsBase", 2 | HAS_COMPONENTS, &[]);
     t.prop("Object", holds_base, "BaseFar", 0, remote);
     let holds = real_on(&mut t, holds_base, "Holds", 2 | HAS_COMPONENTS, &[]);
     t.prop("Object", holds, "Part", 0, gadget);
+    t.prop("Object", holds, "Part2", 0, gadget);
+    t.prop("Object", holds, "NativePart", CPF_NATIVE, gadget);
+    t.prop("Object", holds, "Dist", 0, dist_float);
     let part_inner = t.prop("Object", 0, "PartsInner", 0, gadget);
     let parts = t.prop("Array", holds, "Parts", 0, part_inner);
     t.p.set_outer(part_inner, parts);
@@ -94,7 +114,13 @@ fn core() -> Vec<u8> {
     t.prop("Object", holds, "Other", 0, thing);
     t.prop("Object", holds, "Far", 0, remote);
     let comp = real(&mut t, "Comp", 2 | HAS_COMPONENTS, &[]);
+    // Bit 10 alone (no CLASS_Config, no CLASS_Localized) -> no-op.
     let config = real(&mut t, "Config", 2 | PER_OBJECT_CONFIG, &[]);
+    // Bit 10 + CLASS_Config + CPF_Config prop -> NotPorted(NEW_CONFIG).
+    let config_real = real(&mut t, "ConfigReal", 2 | PER_OBJECT_CONFIG | CLASS_CONFIG, &[]);
+    t.prop("Int", config_real, "CfgVal", CPF_CONFIG, 0);
+    // Bit 10 + CLASS_Localized -> NotPorted(NEW_CONFIG).
+    let localized_config = real(&mut t, "LocalizedConfig", 2 | PER_OBJECT_CONFIG | CLASS_LOCALIZED, &[]);
     // A lazy Thing behind a holder.
     let mut empty = ints(&[0]);
     empty.extend_from_slice(&t.none);
@@ -139,14 +165,22 @@ fn core() -> Vec<u8> {
     script(&mut t, foo, "MakeActor", &[], result, &[], plain_new(actor));
     script(&mut t, foo, "MakeHoldsBare", &[], result, &[], plain_new(holds));
     script(&mut t, foo, "MakeConfigBare", &[], result, &[], plain_new(config));
+    script(&mut t, foo, "MakeConfigRealBare", &[], result, &[], plain_new(config_real));
     // Test 8: a parameter of component type on Holds is not a field.
     let g_param = [Param { type_ref: gadget, ..param("Object", "G", 0) }];
     let use_spec = spec(FUNC_NATIVE | FUNC_FINAL | FUNC_PUBLIC, "Use");
     t.function(holds, "Use", &g_param, None, &[], &use_spec, |_| None);
     let t_param = [Param { type_ref: object, ..param("Object", "T", 0) }];
-    for (name, class) in
-        [("MakeThing", thing), ("MakePlain", plain), ("MakeComp", comp), ("MakeConfig", config), ("MakeHolds", holds)]
-    {
+    for (name, class) in [
+        ("MakeThing", thing),
+        ("MakePlain", plain),
+        ("MakeSubPlain", sub_plain),
+        ("MakeComp", comp),
+        ("MakeConfig", config),
+        ("MakeConfigReal", config_real),
+        ("MakeLocalizedConfig", localized_config),
+        ("MakeHolds", holds),
+    ] {
         script(&mut t, foo, name, &t_param, result, &[], |ids, a| {
             let template = ids.get("T");
             returns(a, |a| {
@@ -167,6 +201,22 @@ fn core() -> Vec<u8> {
             });
         });
     }
+    // Synthetic cooked templates with direct and archetype-inherited decode skips on `Count`.
+    let mut bad_plain = ints(&[0]);
+    bad_plain.extend_from_slice(&t.p.str_tag("Count", "bad-type"));
+    bad_plain.extend_from_slice(&t.none);
+    let skipped_plain = t.p.add_export(plain, "SkippedPlain", bad_plain);
+    let mut inh_payload = ints(&[0]);
+    inh_payload.extend_from_slice(&t.none);
+    let mut inh_exp = Export::new(plain, "InheritedSkippedPlain", inh_payload);
+    inh_exp.archetype = skipped_plain;
+    t.p.add_export_with(inh_exp);
+    let mut clean_payload = ints(&[0]);
+    clean_payload.extend_from_slice(&t.p.int_tag("Count", 42));
+    clean_payload.extend_from_slice(&t.none);
+    let mut clean_exp = Export::new(plain, "CleanOverridePlain", clean_payload);
+    clean_exp.archetype = skipped_plain;
+    t.p.add_export_with(clean_exp);
     let _ = sub;
     t.build()
 }
@@ -214,9 +264,13 @@ fn run(mode: ParityMode) -> Run {
         "Core.Thing",
         "Core.SubThing",
         "Core.Plain",
+        "Core.SubPlain",
         "Core.Comp",
         "Core.Config",
+        "Core.ConfigReal",
+        "Core.LocalizedConfig",
         "Core.Gadget",
+        "Core.DistributionFloat",
         "Core.Holds",
         "Engine.Actor",
     ] {
@@ -338,24 +392,35 @@ fn a_template_is_refused_by_the_first_check_that_fails() {
     let p = r.vm.space.prop(r.vm.space.heap.get(holder).unwrap().class, "Held").unwrap();
     let lazy = object_of(&r.vm.space.read(holder, PropAddr::scalar(p)).unwrap().clone());
     assert!(r.vm.defs.is_unloaded(&r.vm.space, lazy));
-    r.refused("MakeThing", lazy, Missing::NotRead, NEW_TEMPLATE_NOT_LOADED);
+    r.refused("MakeThing", lazy, Missing::NotPorted, NEW_TEMPLATE_NOT_LOADED);
     assert!(r.vm.defs.is_unloaded(&r.vm.space, lazy), "still unloaded");
     // A resident template, the class default not built yet.
     let thing = r.class("Core.Thing");
     let own = r.vm.instantiate(thing, "OwnThing").unwrap();
-    r.refused("MakeThing", own, Missing::NotRead, NEW_DEFAULT_NOT_BUILT);
-    // The default built; a template of a subclass.
+    r.refused("MakeThing", own, Missing::NotPorted, NEW_DEFAULT_NOT_BUILT);
+    // The default built; a template of a strict subclass is NotPorted.
     r.built("Core.Thing");
     let sub = r.class("Core.SubThing");
     let sub_template = r.vm.instantiate(sub, "Sub").unwrap();
-    r.refused("MakeThing", sub_template, Missing::NotRead, NEW_TEMPLATE_OTHER_CLASS);
-    // Thing's body does not decode, so its flags cannot rule the instancing step out.
-    r.refused("MakeThing", own, Missing::NotRead, NEW_INSTANCING);
-    // Test 7: bit 10 is the configuration read.
+    r.refused("MakeThing", sub_template, Missing::NotPorted, NEW_TEMPLATE_OTHER_CLASS);
+    // Thing's body does not decode, so its flags cannot rule the instancing step out (NotPorted).
+    r.refused("MakeThing", own, Missing::NotPorted, NEW_INSTANCING);
+    // §4: bit 10 alone (no CLASS_Config, no CLASS_Localized) is a pure no-op and succeeds.
     r.built("Core.Config");
     let c = r.class("Core.Config");
     let template = r.vm.instantiate(c, "Template").unwrap();
-    r.refused("MakeConfig", template, Missing::NotRead, NEW_CONFIG);
+    let foo = r.object("Core.Foo");
+    r.make_on(foo, "MakeConfig", template);
+    // Bit 10 + CLASS_Config + CPF_Config property -> NotPorted(NEW_CONFIG).
+    r.built("Core.ConfigReal");
+    let cr = r.class("Core.ConfigReal");
+    let cr_tpl = r.vm.instantiate(cr, "CrTpl").unwrap();
+    r.refused("MakeConfigReal", cr_tpl, Missing::NotPorted, NEW_CONFIG);
+    // Bit 10 + CLASS_Localized -> NotPorted(NEW_CONFIG).
+    r.built("Core.LocalizedConfig");
+    let lc = r.class("Core.LocalizedConfig");
+    let lc_tpl = r.vm.instantiate(lc, "LcTpl").unwrap();
+    r.refused("MakeLocalizedConfig", lc_tpl, Missing::NotPorted, NEW_CONFIG);
     // Bit 23 with no object field: the pass has nothing to check, so the object is made.
     r.built("Core.Comp");
     let c = r.class("Core.Comp");
@@ -480,13 +545,13 @@ impl Run {
         (template, g)
     }
 
-    /// `Core.Foo.<function>()` (no template) refused with `what`: nothing made, written, loaded or interned.
+    /// `Core.Foo.<function>()` (no template) refused with `what` (`NotPorted`): nothing made, written, loaded or interned.
     fn refused_bare(&mut self, function: &str, what: &str) {
         let foo = self.object("Core.Foo");
         let f = self.vm.find_function(&format!("Core.Foo.{function}")).unwrap();
         let before = self.marks();
         let n = not_yet(self.vm.call(f, Some(foo), vec![]));
-        assert_eq!((&n.missing, &*n.what), (&Missing::NotRead, what), "{function}");
+        assert_eq!((&n.missing, &*n.what), (&Missing::NotPorted, what), "{function}");
         assert!(!n.what.starts_with("stopped after partial writes"), "{}", n.what);
         assert_eq!(self.marks(), before, "{function}: nothing made, written, loaded or interned");
     }
@@ -508,53 +573,57 @@ fn a_bit_23_template_with_no_component_value_is_made() {
     assert_eq!(r.get(made, "Other"), Value::Object(Some(other)), "test 12: copied as is");
 }
 
-/// Tests 2, 3, 4 and 10: a non-None value in a component field, an array element, a struct member, or a field whose
-/// class is not loaded is refused before anything is made.
+/// §5.2: external (non-owned) components in `Part`, `Parts`, `Box` are left unchanged; fields whose declared
+/// class is not loaded (`Far`, `BaseFar`) refuse with `NotPorted(NEW_CLASSIFY_NOT_LOADED)` before anything is made.
 #[test]
 fn a_non_none_component_value_is_refused_before_anything_is_made() {
-    let cases: [(&str, fn(&mut Run, ObjRef, ObjRef), &str); 5] = [
-        ("Part", |r, t, g| r.set(t, "Part", Value::Object(Some(g))), NEW_COMPONENT_INSTANCING),
-        (
-            "Parts",
-            |r, t, g| r.set(t, "Parts", Value::array(vec![Value::Object(None), Value::Object(Some(g))])),
-            NEW_COMPONENT_INSTANCING,
-        ),
-        (
-            "Box",
-            |r, t, g| {
-                let s = r.slot(t, "Box");
-                r.vm.space.heap.get_mut(t).unwrap().slots[s].struct_mut().unwrap().fields[0] = Value::Object(Some(g));
-            },
-            NEW_COMPONENT_INSTANCING,
-        ),
-        ("Far", |r, t, g| r.set(t, "Far", Value::Object(Some(g))), NEW_CLASSIFY_NOT_LOADED),
-        ("BaseFar", |r, t, g| r.set(t, "BaseFar", Value::Object(Some(g))), NEW_CLASSIFY_NOT_LOADED),
-    ];
-    for (field, set, what) in cases {
+    // 1. External non-owned components (outer != template) are preserved unchanged as shared references.
+    for set in [
+        (|r, t, g| r.set(t, "Part", Value::Object(Some(g)))) as fn(&mut Run, ObjRef, ObjRef),
+        |r, t, g| r.set(t, "Parts", Value::array(vec![Value::Object(None), Value::Object(Some(g))])),
+        |r, t, g| {
+            let s = r.slot(t, "Box");
+            r.vm.space.heap.get_mut(t).unwrap().slots[s].struct_mut().unwrap().fields[0] = Value::Object(Some(g));
+        },
+    ] {
         let mut r = run(ParityMode::Off);
         let (template, g) = r.holds_template();
+        assert_eq!(r.vm.space.heap.get(g).unwrap().outer, None, "external component");
         set(&mut r, template, g);
+        let foo = r.object("Core.Foo");
+        let objs_before = r.vm.space.heap.handles().len();
+        let made = r.make_on(foo, "MakeHolds", template);
+        assert_eq!(r.vm.space.heap.handles().len(), objs_before + 1, "external component not duplicated");
+        assert_ne!(made, template);
+    }
+
+    // 2. Unloaded declared classes (Far, BaseFar) refuse with NotPorted before anything is made.
+    for field in ["Far", "BaseFar"] {
+        let mut r = run(ParityMode::Off);
+        let (template, g) = r.holds_template();
+        r.set(template, field, Value::Object(Some(g)));
         let remote = r.vm.space.classes.by_path("Engine.Remote");
         assert!(
             remote.is_none_or(|c| !r.vm.space.classes.get_layout(c).is_some_and(|l| l.is_defined())),
             "Engine.Remote is not loaded"
         );
-        r.refused("MakeHolds", template, Missing::NotRead, what);
-        assert!(!field.is_empty());
+        r.refused("MakeHolds", template, Missing::NotPorted, NEW_CLASSIFY_NOT_LOADED);
     }
 }
 
-/// Test 11: the walk takes the super class's fields first: `HoldsBase.BaseFar` (an unloaded class) is met before
-/// `Holds.Part` (a component), and names the refusal.
+/// Superclass fields are visited first: `HoldsBase.BaseFar` (unloaded class) is met before owned `Holds.Part`
+/// (whose `Gadget` CDO is not built yet), both `NotPorted`.
 #[test]
 fn the_super_class_s_field_is_met_first() {
     let mut r = run(ParityMode::Off);
     let (template, g) = r.holds_template();
+    r.vm.space.heap.get_mut(g).unwrap().outer = Some(template);
     r.set(template, "Part", Value::Object(Some(g)));
     r.set(template, "BaseFar", Value::Object(Some(g)));
-    r.refused("MakeHolds", template, Missing::NotRead, NEW_CLASSIFY_NOT_LOADED);
+    r.refused("MakeHolds", template, Missing::NotPorted, NEW_CLASSIFY_NOT_LOADED);
     r.set(template, "BaseFar", Value::Object(None));
-    r.refused("MakeHolds", template, Missing::NotRead, NEW_COMPONENT_INSTANCING);
+    // Gadget's CDO is not built yet -> preflight refuses NotPorted(NEW_DEFAULT_NOT_BUILT) write-free.
+    r.refused("MakeHolds", template, Missing::NotPorted, NEW_DEFAULT_NOT_BUILT);
 }
 
 /// Test 5: a transient component field set on the template but None on the class default is made: its would-be value
@@ -582,9 +651,9 @@ fn without_bit_23_a_component_reference_is_copied() {
     assert_eq!(r.get(made, "Gear"), Value::Object(Some(g)));
 }
 
-/// Test 9 and bit 10 with no template: the class default's values go through the same rule. A bit-23 or bit-10 class
-/// whose default is not built is refused (building it is a write); with the default built and its component field
-/// None the object is made; with that field holding a component, refused; bit 10 is the configuration read.
+/// The no-template path checks the class default's values: unbuilt CDO -> `NotPorted(NEW_DEFAULT_NOT_BUILT)`;
+/// owned subobject on CDO -> instanced with `outer = Some(made)` and `archetype = Some(sub)`; bit 10 alone -> no-op;
+/// bit 10 + `CLASS_Config` + `CPF_Config` -> `NotPorted(NEW_CONFIG)`.
 #[test]
 fn the_no_template_path_checks_the_class_default_s_values() {
     let mut r = run(ParityMode::Off);
@@ -596,8 +665,327 @@ fn the_no_template_path_checks_the_class_default_s_values() {
     let default = r.vm.defs.class_default(&mut r.vm.space, "Core.Holds").unwrap();
     let gadget = r.class("Core.Gadget");
     let g = r.vm.instantiate(gadget, "G").unwrap();
+    r.vm.space.heap.get_mut(g).unwrap().outer = Some(default);
     r.set(default, "Part", Value::Object(Some(g)));
-    r.refused_bare("MakeHoldsBare", NEW_COMPONENT_INSTANCING);
+    // Gadget CDO not built yet -> refused write-free.
+    r.refused_bare("MakeHoldsBare", NEW_DEFAULT_NOT_BUILT);
+    // Build Gadget CDO -> owned component on CDO is instanced cleanly.
+    r.built("Core.Gadget");
+    let made2 = object_of(&r.make("MakeHoldsBare", vec![]).unwrap());
+    let inst_g = object_of(&r.get(made2, "Part"));
+    assert_ne!(inst_g, g);
+    assert_eq!(r.vm.space.heap.get(inst_g).unwrap().outer, Some(made2));
+    assert_eq!(r.vm.space.heap.get(inst_g).unwrap().archetype, Some(g));
+    // Bit 10 alone is a no-op; bit 10 + CLASS_Config + CPF_Config is NotPorted(NEW_CONFIG).
     r.built("Core.Config");
-    r.refused_bare("MakeConfigBare", NEW_CONFIG);
+    let _ = object_of(&r.make("MakeConfigBare", vec![]).unwrap());
+    r.built("Core.ConfigReal");
+    r.refused_bare("MakeConfigRealBare", NEW_CONFIG);
+}
+
+/// `NATIVE_VM_INTERP_EVAL_GAPS.md` §3.2: strict superclass template (`new SubPlain(plain_template)`) copies inherited
+/// non-transient properties from `plain_template`, leaves derived non-transient properties (`Extra`) zeroed (NOT from
+/// `SubPlain` CDO's 42), resets both inherited and derived transient properties (`Temp`, `SubTemp`) from `SubPlain`'s
+/// CDO, and sets `ObjectArchetype` to `plain_template`.
+#[test]
+fn strict_superclass_template_copies_inherited_zeroes_derived_and_resets_transients() {
+    let mut r = run(ParityMode::Off);
+    let (plain_tpl, _, _) = r.plain_template();
+    r.built("Core.SubPlain");
+    let foo = r.object("Core.Foo");
+    let made = r.make_on(foo, "MakeSubPlain", plain_tpl);
+    let sub_plain = r.class("Core.SubPlain");
+    assert_eq!(r.vm.space.heap.get(made).unwrap().class, sub_plain);
+    assert_eq!(r.get(made, "Count"), Value::Int(7), "inherited non-transient copied from Plain template");
+    assert_eq!(r.get(made, "Temp"), Value::Int(2), "inherited transient reset from SubPlain CDO");
+    assert_eq!(r.get(made, "Extra"), Value::Int(0), "derived non-transient stays zeroed, not CDO 42");
+    assert_eq!(r.get(made, "SubTemp"), Value::Int(77), "derived transient reset from SubPlain CDO");
+    assert_eq!(r.vm.space.heap.get(made).unwrap().archetype, Some(plain_tpl));
+    assert_eq!(r.get(made, "ObjectArchetype"), Value::Object(Some(plain_tpl)));
+}
+
+/// `NATIVE_VM_INTERP_EVAL_GAPS.md` §5.2: component instancing graph instances owned components recursively with
+/// deduplication across fields/arrays/structs, strips owned `DistributionFloat` to `None`, skips `CPF_Native` fields,
+/// and preserves external non-owned components unchanged.
+#[test]
+fn owned_components_instanced_deduped_distributions_stripped_and_native_skipped() {
+    let mut r = run(ParityMode::Off);
+    r.built("Core.Gadget");
+    r.built("Core.DistributionFloat");
+    let (template, owned_g) = r.holds_template();
+    r.vm.space.heap.get_mut(owned_g).unwrap().outer = Some(template);
+    r.set(owned_g, "Val", Value::Int(99));
+    r.set(owned_g, "TempVal", Value::Int(88));
+
+    let gadget = r.class("Core.Gadget");
+    let ext_g = r.vm.instantiate(gadget, "ExternalG").unwrap();
+    let native_g = r.vm.instantiate(gadget, "NativeOwnedG").unwrap();
+    r.vm.space.heap.get_mut(native_g).unwrap().outer = Some(template);
+    let dist_cls = r.class("Core.DistributionFloat");
+    let dist = r.vm.instantiate(dist_cls, "OwnedDist").unwrap();
+    r.vm.space.heap.get_mut(dist).unwrap().outer = Some(template);
+
+    // Part, Part2, Parts[0], and Box.Inside all point to `owned_g` (should dedup to ONE fresh copy);
+    // Parts[1] points to external `ext_g` (kept as-is); NativePart skipped; Dist cleared to None.
+    r.set(template, "Part", Value::Object(Some(owned_g)));
+    r.set(template, "Part2", Value::Object(Some(owned_g)));
+    r.set(template, "Parts", Value::array(vec![Value::Object(Some(owned_g)), Value::Object(Some(ext_g))]));
+    let box_slot = r.slot(template, "Box");
+    r.vm.space.heap.get_mut(template).unwrap().slots[box_slot].struct_mut().unwrap().fields[0] =
+        Value::Object(Some(owned_g));
+    r.set(template, "NativePart", Value::Object(Some(native_g)));
+    r.set(template, "Dist", Value::Object(Some(dist)));
+
+    let foo = r.object("Core.Foo");
+    let objs_before = r.vm.space.heap.handles().len();
+    let made = r.make_on(foo, "MakeHolds", template);
+    // Exactly 2 new objects: `made` + ONE deduplicated copy of `owned_g`.
+    assert_eq!(r.vm.space.heap.handles().len(), objs_before + 2);
+    let inst_g = object_of(&r.get(made, "Part"));
+    assert_ne!(inst_g, owned_g);
+    assert_eq!(r.get(made, "Part2"), Value::Object(Some(inst_g)), "deduped across scalar fields");
+    assert_eq!(
+        r.get(made, "Parts"),
+        Value::array(vec![Value::Object(Some(inst_g)), Value::Object(Some(ext_g))]),
+        "owned deduped, external preserved"
+    );
+    let box_val = r.get(made, "Box");
+    assert_eq!(box_val.as_struct().unwrap().fields[0], Value::Object(Some(inst_g)), "deduped in struct");
+    assert_eq!(r.get(made, "NativePart"), Value::Object(Some(native_g)), "CPF_Native field skipped");
+    assert_eq!(r.get(made, "Dist"), Value::Object(None), "owned DistributionFloat stripped to None");
+    assert_eq!(r.vm.space.heap.get(inst_g).unwrap().outer, Some(made));
+    assert_eq!(r.vm.space.heap.get(inst_g).unwrap().archetype, Some(owned_g));
+    assert_eq!(r.get(inst_g, "Val"), Value::Int(99), "non-transient copied from template subobject");
+    assert_eq!(r.get(inst_g, "TempVal"), Value::Int(33), "transient reset from Gadget CDO");
+}
+
+/// Wave 4 Class H hardening (#951): stale `template` or subobject/`Outer` handles propagate `VmError::Heap`
+/// write-free instead of being swallowed or misclassified as `NEW_TEMPLATE_OTHER_CLASS`, and cyclic `Outer` chains
+/// refuse with `VmError::Script` write-free instead of silently returning `false`.
+#[test]
+fn stale_handles_and_outer_cycle_refuse_write_free() {
+    // 1. Stale template handle propagates `VmError::Heap` write-free.
+    {
+        let mut r = run(ParityMode::Off);
+        r.built("Core.Plain");
+        let plain = r.class("Core.Plain");
+        let stale_tpl = r.vm.instantiate(plain, "StalePlain").unwrap();
+        r.vm.space.heap.free(stale_tpl).unwrap();
+        let foo = r.object("Core.Foo");
+        let f = r.vm.find_function("Core.Foo.MakePlain").unwrap();
+        let before = r.marks();
+        let err = r.vm.call(f, Some(foo), vec![Value::Object(Some(stale_tpl))]).unwrap_err();
+        assert!(matches!(err, VmError::Heap(_)), "expected VmError::Heap for stale template, got {err:?}");
+        assert_eq!(r.marks(), before, "stale template refusal must be write-free");
+    }
+
+    // 2. Stale component subobject handle in template propagates `VmError::Heap` write-free.
+    {
+        let mut r = run(ParityMode::Off);
+        r.built("Core.Gadget");
+        let (template, owned_g) = r.holds_template();
+        r.vm.space.heap.free(owned_g).unwrap();
+        let part_slot = r.slot(template, "Part");
+        r.vm.space.heap.get_mut(template).unwrap().slots[part_slot] = Value::Object(Some(owned_g));
+        let foo = r.object("Core.Foo");
+        let f = r.vm.find_function("Core.Foo.MakeHolds").unwrap();
+        let before = r.marks();
+        let err = r.vm.call(f, Some(foo), vec![Value::Object(Some(template))]).unwrap_err();
+        assert!(matches!(err, VmError::Heap(_)), "expected VmError::Heap for stale subobject, got {err:?}");
+        assert_eq!(r.marks(), before, "stale subobject refusal must be write-free");
+    }
+
+    // 3. Stale `Outer` handle along a component's `Outer` chain propagates `VmError::Heap` write-free.
+    {
+        let mut r = run(ParityMode::Off);
+        r.built("Core.Gadget");
+        let (template, owned_g) = r.holds_template();
+        let gadget = r.class("Core.Gadget");
+        let stale_mid = r.vm.instantiate(gadget, "StaleMid").unwrap();
+        r.vm.space.heap.free(stale_mid).unwrap();
+        r.vm.space.heap.get_mut(owned_g).unwrap().outer = Some(stale_mid);
+        r.set(template, "Part", Value::Object(Some(owned_g)));
+        let foo = r.object("Core.Foo");
+        let f = r.vm.find_function("Core.Foo.MakeHolds").unwrap();
+        let before = r.marks();
+        let err = r.vm.call(f, Some(foo), vec![Value::Object(Some(template))]).unwrap_err();
+        assert!(matches!(err, VmError::Heap(_)), "expected VmError::Heap for stale Outer, got {err:?}");
+        assert_eq!(r.marks(), before, "stale Outer refusal must be write-free");
+    }
+
+    // 4. Cyclic `Outer` chain refuses with `VmError::Script` write-free instead of silently returning `false`.
+    {
+        let mut r = run(ParityMode::Off);
+        r.built("Core.Gadget");
+        let (template, g1) = r.holds_template();
+        let gadget = r.class("Core.Gadget");
+        let g2 = r.vm.instantiate(gadget, "CycleG2").unwrap();
+        r.vm.space.heap.get_mut(g1).unwrap().outer = Some(g2);
+        r.vm.space.heap.get_mut(g2).unwrap().outer = Some(g1);
+        r.set(template, "Part", Value::Object(Some(g1)));
+        let foo = r.object("Core.Foo");
+        let f = r.vm.find_function("Core.Foo.MakeHolds").unwrap();
+        let before = r.marks();
+        let err = r.vm.call(f, Some(foo), vec![Value::Object(Some(template))]).unwrap_err();
+        match err {
+            VmError::Script { message, .. } => assert!(message.contains("Outer chain"), "{message}"),
+            other => panic!("expected VmError::Script for cyclic Outer chain, got {other:?}"),
+        }
+        assert_eq!(r.marks(), before, "cyclic Outer chain refusal must be write-free");
+    }
+}
+
+/// Regression (#951 cross-lane audit): when an owned subobject's `Outer` is itself an owned
+/// `CLASS_HasComponents` subobject that references the child back, instancing must deduplicate the child
+/// to a single instance; and when an owned subobject's `Outer` is an owned distribution missing its CDO,
+/// preflight must refuse write-free instead of failing after partial writes.
+#[test]
+fn parent_outer_backreference_dedups_and_distribution_outer_preflights_write_free() {
+    // 1. Parent outer with CLASS_HasComponents referencing child back -> single deduplicated child.
+    {
+        let mut r = run(ParityMode::Off);
+        r.built("Core.Gadget");
+        let (template, child) = r.holds_template();
+        let holds = r.class("Core.Holds");
+        let parent_holds = r.vm.instantiate(holds, "ParentHolds").unwrap();
+        r.vm.space.heap.get_mut(parent_holds).unwrap().outer = Some(template);
+        r.vm.space.heap.get_mut(child).unwrap().outer = Some(parent_holds);
+        r.set(parent_holds, "Part", Value::Object(Some(child)));
+        r.set(template, "Part", Value::Object(Some(child)));
+
+        let foo = r.object("Core.Foo");
+        let objs_before = r.vm.space.heap.handles().len();
+        let made = r.make_on(foo, "MakeHolds", template);
+        // Exactly 3 new objects: `made`, `inst_parent`, and ONE deduplicated `inst_child`.
+        assert_eq!(r.vm.space.heap.handles().len(), objs_before + 3);
+        let inst_child = object_of(&r.get(made, "Part"));
+        assert_ne!(inst_child, child);
+        let inst_parent = r.vm.space.heap.get(inst_child).unwrap().outer.expect("inst_child outer");
+        assert_ne!(inst_parent, parent_holds);
+        assert_eq!(r.vm.space.heap.get(inst_parent).unwrap().outer, Some(made));
+        assert_eq!(
+            r.get(inst_parent, "Part"),
+            Value::Object(Some(inst_child)),
+            "parent's reference to child must share the single deduplicated instance"
+        );
+    }
+
+    // 2. Non-distribution subobject whose Outer is an owned DistributionFloat missing its CDO -> write-free NotPorted.
+    {
+        let mut r = run(ParityMode::Off);
+        r.built("Core.Gadget");
+        let (template, child) = r.holds_template();
+        let dist_class = r.class("Core.DistributionFloat");
+        let dist_outer = r.vm.instantiate(dist_class, "DistOuter").unwrap();
+        r.vm.space.heap.get_mut(dist_outer).unwrap().outer = Some(template);
+        r.vm.space.heap.get_mut(child).unwrap().outer = Some(dist_outer);
+        r.set(template, "Part", Value::Object(Some(child)));
+
+        let foo = r.object("Core.Foo");
+        let f = r.vm.find_function("Core.Foo.MakeHolds").unwrap();
+        let before = r.marks();
+        let n = not_yet(r.vm.call(f, Some(foo), vec![Value::Object(Some(template))]));
+        assert_eq!(n.missing, Missing::NotPorted);
+        assert_eq!(n.what, NEW_DEFAULT_NOT_BUILT, "distribution-outer CDO check must be write-free");
+        assert_eq!(r.marks(), before, "must not allocate or write before refusing");
+    }
+}
+
+/// Regression (#951 skip-guard hardening): direct, cooked-archetype-inherited, and runtime-archetype-inherited
+/// decode-skipped properties on a `new` template refuse write-free with `Missing::NotRead`, and an owned component
+/// whose class layout is undefined refuses write-free with `NotPorted(NEW_CLASSIFY_NOT_LOADED)`.
+#[test]
+fn skipped_template_properties_propagate_taint_and_undefined_subobject_class_refuses_write_free() {
+    // 1. Direct cooked decode skip on `Count`: per #927 (`inherit_skipped_taints_from_template`), `new` copies the
+    //    template and propagates the per-slot skipped taint onto the constructed object.
+    {
+        let mut r = run(ParityMode::Off);
+        r.built("Core.Plain");
+        let skipped = r
+            .vm
+            .defs
+            .find(&mut r.vm.space, &ObjectPath::parse("Core.SkippedPlain").unwrap())
+            .unwrap()
+            .unwrap();
+        let foo = r.object("Core.Foo");
+        let f = r.vm.find_function("Core.Foo.MakePlain").unwrap();
+        let made = match r.vm.call(f, Some(foo), vec![Value::Object(Some(skipped))]).unwrap().ret {
+            Value::Object(Some(o)) => o,
+            other => panic!("expected constructed Plain object, got {other:?}"),
+        };
+        let plain_cls = r.vm.space.heap.get(made).unwrap().class;
+        let p_count = r.vm.space.prop(plain_cls, "Count").unwrap();
+        assert!(
+            r.vm.defs.is_skipped_or_inherited(&r.vm.space, made, p_count),
+            "direct decode-skip taint on Count must propagate to constructed copy"
+        );
+    }
+
+    // 2. Cooked archetype-inherited decode skip on `Count` propagates to constructed copy.
+    {
+        let mut r = run(ParityMode::Off);
+        r.built("Core.Plain");
+        let inh = r
+            .vm
+            .defs
+            .find(&mut r.vm.space, &ObjectPath::parse("Core.InheritedSkippedPlain").unwrap())
+            .unwrap()
+            .unwrap();
+        let foo = r.object("Core.Foo");
+        let f = r.vm.find_function("Core.Foo.MakePlain").unwrap();
+        let made = match r.vm.call(f, Some(foo), vec![Value::Object(Some(inh))]).unwrap().ret {
+            Value::Object(Some(o)) => o,
+            other => panic!("expected constructed Plain object, got {other:?}"),
+        };
+        let plain_cls = r.vm.space.heap.get(made).unwrap().class;
+        let p_count = r.vm.space.prop(plain_cls, "Count").unwrap();
+        assert!(
+            r.vm.defs.is_skipped_or_inherited(&r.vm.space, made, p_count),
+            "archetype-inherited decode-skip taint on Count must propagate to constructed copy"
+        );
+    }
+
+    // 3. Derived export with clean whole-slot override on `Count` clears ancestor taint and constructs cleanly.
+    {
+        let mut r = run(ParityMode::Off);
+        r.built("Core.Plain");
+        let clean = r
+            .vm
+            .defs
+            .find(&mut r.vm.space, &ObjectPath::parse("Core.CleanOverridePlain").unwrap())
+            .unwrap()
+            .unwrap();
+        let foo = r.object("Core.Foo");
+        let f = r.vm.find_function("Core.Foo.MakePlain").unwrap();
+        let made = match r.vm.call(f, Some(foo), vec![Value::Object(Some(clean))]).unwrap().ret {
+            Value::Object(Some(o)) => o,
+            other => panic!("expected constructed Plain object, got {other:?}"),
+        };
+        let plain_cls = r.vm.space.heap.get(made).unwrap().class;
+        let p_count = r.vm.space.prop(plain_cls, "Count").unwrap();
+        assert!(
+            !r.vm.defs.is_skipped_or_inherited(&r.vm.space, made, p_count),
+            "clean override on Count must leave constructed copy untainted"
+        );
+        let count_slot = r.slot(made, "Count");
+        assert_eq!(r.vm.space.heap.get(made).unwrap().slots[count_slot], Value::Int(42));
+    }
+
+    // 4. Owned component whose runtime class is an undefined stub refuses write-free (`NEW_CLASSIFY_NOT_LOADED`).
+    {
+        let mut r = run(ParityMode::Off);
+        let (template, owned_g) = r.holds_template();
+        let undef_cls = r.vm.space.classes.declare("Core.UndefinedSubComp").unwrap();
+        r.vm.space.heap.get_mut(owned_g).unwrap().class = undef_cls;
+        r.vm.space.heap.get_mut(owned_g).unwrap().outer = Some(template);
+        let part_slot = r.slot(template, "Part");
+        r.vm.space.heap.get_mut(template).unwrap().slots[part_slot] = Value::Object(Some(owned_g));
+        let foo = r.object("Core.Foo");
+        let f = r.vm.find_function("Core.Foo.MakeHolds").unwrap();
+        let before = r.marks();
+        let n = not_yet(r.vm.call(f, Some(foo), vec![Value::Object(Some(template))]));
+        assert_eq!(n.missing, Missing::NotPorted);
+        assert_eq!(n.what, NEW_CLASSIFY_NOT_LOADED);
+        assert_eq!(r.marks(), before, "undefined subobject class refusal must be write-free");
+    }
 }

@@ -2928,7 +2928,13 @@ mod mind_part {
             let before = x.vm().space.heap.committed_writes();
             let e = recalc(&mut x, mind).unwrap_err();
             let VmError::NotYet(n) = &e else { panic!("{e:?}") };
-            assert_eq!((n.missing.clone(), n.what.as_ref()), (Missing::NotRead, "the spawn's pawn balance: none (an invented refusal)"));
+            assert_eq!(
+                (n.missing.clone(), n.what.as_ref()),
+                (
+                    Missing::LayerAbsent(crate::spawn_balance::FACTORY_LAYER),
+                    "the spawn's pawn balance: none (an invented refusal)"
+                )
+            );
             assert_eq!(x.vm().space.heap.committed_writes(), before);
             assert_eq!(x.noted(pool), rebased);
             let balance = x.new_obj("Thing");
@@ -3000,7 +3006,7 @@ mod mind_order {
             let before = x.vm().space.heap.committed_writes();
             let e = x.call("WillowMind.RecalculateAttributeInitializedState", Some(mind), vec![]).unwrap_err();
             let VmError::NotYet(n) = &e else { panic!("{e:?}") };
-            assert_eq!((n.missing.clone(), n.what.as_ref()), (Missing::NotRead, crate::spawn_balance::NOT_LOADED));
+            assert_eq!((n.missing.clone(), n.what.as_ref()), (Missing::NotPorted, crate::spawn_balance::NOT_LOADED));
             assert_eq!(x.vm().space.heap.committed_writes(), before, "nothing written");
         });
     }
@@ -4040,7 +4046,7 @@ mod resource_pool_gaps {
                 matches!(
                     err,
                     ow_attr::api::AttrError::NotYet(ref n)
-                        if n.missing == ow_core::Missing::NotRead && !ow_core::notyet::is_partial_writes(&n.what)
+                        if n.missing == ow_core::Missing::NotPorted && !ow_core::notyet::is_partial_writes(&n.what)
                 ),
                 "load_free refuses unloaded resolver write-free: {err:?}"
             );
@@ -4062,7 +4068,7 @@ mod resource_pool_gaps {
                 matches!(
                     err,
                     ow_attr::api::AttrError::NotYet(ref n)
-                        if n.missing == ow_core::Missing::NotRead && !ow_core::notyet::is_partial_writes(&n.what)
+                        if n.missing == ow_core::Missing::NotPorted && !ow_core::notyet::is_partial_writes(&n.what)
                 ),
                 "load_free refuses unloaded Resource.ResourceContextResolver write-free: {err:?}"
             );
@@ -4777,7 +4783,7 @@ mod resource_pool_gaps {
             );
             assert_eq!(Counters::read(&w.vm), before, "0 heap writes / 0 loads on resident PlayerController query");
 
-            // 2. Unresolved interface table entry refuses NotRead load-free without mutating DefStore.
+            // 2. Unresolved interface table entry refuses LayerAbsent("ow-defs") load-free without mutating DefStore.
             let unresolved_ctrl = ow_vm::interp::instantiate_from_defaults(&mut w.vm, unresolved_cls).unwrap();
             let before_unres = Counters::read(&w.vm);
             let err = w
@@ -4785,8 +4791,8 @@ mod resource_pool_gaps {
                 .engine_query(EngineQuery::ResourcePool { resource: res }, unresolved_ctrl)
                 .unwrap_err();
             assert!(
-                matches!(err, AttrError::NotYet(ref n) if n.missing == Missing::NotRead && n.what.contains("unresolved entry")),
-                "unresolved interface entry must refuse NotRead load-free, got {err:?}"
+                matches!(err, AttrError::NotYet(ref n) if n.missing == Missing::LayerAbsent("ow-defs") && n.what.contains("unresolved entry")),
+                "unresolved interface entry must refuse LayerAbsent(\"ow-defs\") load-free, got {err:?}"
             );
             assert_eq!(Counters::read(&w.vm), before_unres, "0 heap writes / 0 loads on unresolved interface refusal");
 

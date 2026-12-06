@@ -213,24 +213,6 @@ fn class_path(vm: &Vm, o: ObjRef) -> String {
     vm.space.heap.get(o).ok().and_then(|x| vm.space.classes.get_layout(x.class)).map_or_else(String::new, |l| l.path().to_string())
 }
 
-/// The path of `o`'s first native class (the class table only, as `Actor.SetPhysics`' layers take it).
-pub(crate) fn first_native(vm: &Vm, o: ObjRef) -> Result<Option<String>, VmError> {
-    let code = vm.defs.code();
-    let mut cursor = Some(vm.space.heap.get(o)?.class);
-    while let Some(c) = cursor {
-        let Some(layout) = vm.space.classes.get_layout(c) else { return Ok(None) };
-        let native = match code.key_of(c) {
-            Some(k) => code.class(k).body.as_ref().map_or(true, |b| b.is_native()),
-            None => vm.space.classes.is_native(c),
-        };
-        if native {
-            return Ok(Some(layout.path().to_string()));
-        }
-        cursor = layout.super_class();
-    }
-    Ok(None)
-}
-
 /// Whether any class on `o`'s chain is named one of `names` (names already in the table only; nothing interned).
 fn chain_named(vm: &Vm, o: ObjRef, names: &[&str]) -> Result<bool, VmError> {
     let ids: Vec<_> = names.iter().filter_map(|n| vm.space.names.find(n)).collect();
@@ -419,7 +401,7 @@ pub(crate) fn run_native(vm: &mut Vm, receiver: ObjRef, new: Option<ObjRef>, new
         return Ok(());
     };
     let entry = crate::pools::Counters::read(vm);
-    commit(vm, receiver, &plan).map_err(|e| crate::pools::after_counted_writes(vm, entry, e))
+    commit(vm, receiver, &plan, true).map_err(|e| crate::pools::after_counted_writes(vm, entry, e))
 }
 
 /// `SetBase(new, , skel, attach)`'s preflight alone, for a caller that must decide its refusals before its own writes
@@ -428,14 +410,22 @@ pub(crate) fn preflight(vm: &Vm, receiver: ObjRef, new: Option<ObjRef>, skel: Op
     plan(vm, receiver, new, skel, attach).map(|_| ())
 }
 
-/// `SetBase(new, , skel, attach)` as the native runs it: the preflight, then the commit, a refusal after its first
-/// write prefixed. For `SetHardAttach`'s two inner calls.
-pub(crate) fn run(vm: &mut Vm, receiver: ObjRef, new: Option<ObjRef>, skel: Option<ObjRef>, attach: &Value) -> Result<(), VmError> {
+/// `SetBase(new, , skel, attach)` as the native runs it, with `bNotifyActor` controllable (`false` for
+/// `SetHardAttach`'s internal `SetBase` calls so `BaseChange` does not fire; NATIVE_ATTR_BALANCED_AND_WORLD_MISC_GAPS.md
+/// section 4.3, UNVERIFIED in game): the preflight, then the commit, a refusal after its first write prefixed.
+pub(crate) fn run_with_notify(
+    vm: &mut Vm,
+    receiver: ObjRef,
+    new: Option<ObjRef>,
+    skel: Option<ObjRef>,
+    attach: &Value,
+    b_notify_actor: bool,
+) -> Result<(), VmError> {
     let Some(plan) = plan(vm, receiver, new, skel, attach)? else {
         return Ok(());
     };
     let entry = crate::pools::Counters::read(vm);
-    commit(vm, receiver, &plan).map_err(|e| crate::pools::after_counted_writes(vm, entry, e))
+    commit(vm, receiver, &plan, b_notify_actor).map_err(|e| crate::pools::after_counted_writes(vm, entry, e))
 }
 
 /// `SetBase(None, , None, 'None')` preflight alone (load-free, write-free), for `Actor.Destroy` unbasing
@@ -448,7 +438,7 @@ pub(crate) fn preflight_unbase(vm: &Vm, actor: ObjRef) -> Result<(), VmError> {
 /// detaching from old base's `Attached`, and firing `Detach` + `BaseChange`), for `Actor.Destroy` unbasing
 /// (`NATIVE_ACTOR_DESTROY_ENGINE_NOTIFICATION.md` §4.2; UNVERIFIED).
 pub(crate) fn commit_unbase(vm: &mut Vm, actor: ObjRef) -> Result<(), VmError> {
-    run(vm, actor, None, None, &Value::Name(ow_object::ids::NameId::NONE))
+    run_with_notify(vm, actor, None, None, &Value::Name(ow_object::ids::NameId::NONE), true)
 }
 
 /// The preflight (module documentation): `None` for nothing to do. Reads only.
@@ -583,7 +573,7 @@ fn minus(vm: &Vm, a: &Value, b: &Value) -> Value {
     out
 }
 
-fn commit(vm: &mut Vm, receiver: ObjRef, plan: &Plan) -> Result<(), VmError> {
+fn commit(vm: &mut Vm, receiver: ObjRef, plan: &Plan, b_notify_actor: bool) -> Result<(), VmError> {
     if let Some(nf) = &plan.floor_write {
         write(vm, receiver, "Floor", nf.clone())?;
     }
@@ -619,8 +609,10 @@ fn commit(vm: &mut Vm, receiver: ObjRef, plan: &Plan) -> Result<(), VmError> {
             write(vm, new, "Attached", Value::array(attached))?;
             crate::actors::send_event(vm, new, "Attach", vec![Value::Object(Some(receiver))])?;
         }
-        // Step 10.
-        crate::actors::send_event(vm, receiver, "BaseChange", vec![])?;
+        // Step 10: BaseChange fires only when bNotifyActor is true (Actor.SetHardAttach passes false).
+        if b_notify_actor {
+            crate::actors::send_event(vm, receiver, "BaseChange", vec![])?;
+        }
     }
     if let Some(saved) = &plan.restore_floor {
         write(vm, receiver, "Floor", saved.clone())?;
@@ -664,7 +656,7 @@ fn set_base(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
         return Ok(Value::None);
     };
     let entry = crate::pools::Counters::read(c.vm);
-    commit(c.vm, receiver, &plan).map_err(|e| crate::pools::after_counted_writes(c.vm, entry, e))?;
+    commit(c.vm, receiver, &plan, true).map_err(|e| crate::pools::after_counted_writes(c.vm, entry, e))?;
     Ok(Value::None)
 }
 

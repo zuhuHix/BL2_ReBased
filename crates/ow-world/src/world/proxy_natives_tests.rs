@@ -309,20 +309,20 @@ fn set_collision_size_writes_in_order_under_the_stand_in() {
     x.size(d).unwrap();
     assert_eq!(x.get(dc, "bNeedsReattach"), Value::Bool(true));
     assert_eq!(&x.w.vm.log[logged..], [NOTHING_TOUCHED_NO_LEVEL_LINE.to_string()], "one line");
-    // A service with geometry: the overlap rule's NotRead, nothing written.
+    // A service with geometry: actor-overlap collision hash NotPorted, nothing written.
     let mut g = fx();
     enable_nothing_touched(g.vm()).unwrap();
     crate::placement::install_collision(g.vm(), Rc::new(WithGeometry)).unwrap();
     let (e, _) = sized(&mut g, "Engine.Actor");
     let before = g.counters();
-    assert_eq!(not_yet(g.size(e)), (Missing::NotRead, TOUCH_RULE.to_string()));
+    assert_eq!(not_yet(g.size(e)), (Missing::NotPorted, TOUCH_RULE.to_string()));
     assert_eq!(g.counters(), before);
-    // NoLevel without the setting: the overlap rule's NotRead too.
+    // NoLevel without the setting: actor-overlap collision hash NotPorted too.
     let mut n = fx();
     crate::placement::install_collision(n.vm(), Rc::new(crate::placement::NoLevel)).unwrap();
     let (f, _) = sized(&mut n, "Engine.Actor");
     let before = n.counters();
-    assert_eq!(not_yet(n.size(f)), (Missing::NotRead, TOUCH_RULE.to_string()));
+    assert_eq!(not_yet(n.size(f)), (Missing::NotPorted, TOUCH_RULE.to_string()));
     assert_eq!(n.counters(), before);
     // The setting is Off only and turned on once.
     assert!(matches!(enable_nothing_touched(x.vm()), Err(VmError::Registration { .. })), "twice");
@@ -376,8 +376,8 @@ fn set_hard_attach_with_and_without_a_base() {
         x.hard(t, true).unwrap();
         assert_eq!(x.get(t, "bHardAttach"), Value::Bool(true), "{class}");
     }
-    // A change with a Base: SetBase(None), the flag, then SetBase(old) (here an identity: the receiver sits on the
-    // base, so the hard attach takes the zero pose).
+    // A change with a Base: SetBase(None, bNotifyActor=false), the flag, then SetBase(old, bNotifyActor=false).
+    // BaseChange never fires during SetHardAttach (NATIVE_ATTR_BALANCED_AND_WORLD_MISC_GAPS.md §4.3); Detach and Attach do.
     let (r, base) = (x.obj("Engine.Actor"), x.obj("Engine.Actor"));
     x.base(r, Some(base)).unwrap();
     x.calls.borrow_mut().clear();
@@ -385,21 +385,34 @@ fn set_hard_attach_with_and_without_a_base() {
     assert_eq!(x.get(r, "bHardAttach"), Value::Bool(true));
     assert_eq!(x.get(r, "Base"), Value::Object(Some(base)), "rebased");
     let order: Vec<String> = x.events().into_iter().map(|(_, e)| e).collect();
-    assert_eq!(order, ["Detach", "BaseChange", "Attach", "BaseChange"], "SetBase(None) then SetBase(old)");
+    assert_eq!(order, ["Detach", "Attach"], "bNotifyActor = false suppresses BaseChange during SetHardAttach");
 }
 
 #[test]
-fn set_hard_attach_refusals_and_the_prefix() {
+fn set_hard_attach_all_actors_b_notify_actor_false_and_refusals() {
     let mut x = fx();
-    // A class outside the four (a toy WillowWeapon, on SetBase's list): the unresolved NotRead, nothing written.
+    // Every non-Pawn Actor (e.g. WillowWeapon, previously refused by the 4-class guard) runs Actor.SetHardAttach.
     let w = x.obj("WillowGame.WillowWeapon");
+    x.hard(w, true).unwrap();
+    assert_eq!(x.get(w, "bHardAttach"), Value::Bool(true));
+    // WillowWeapon with a Base also succeeds (and suppresses BaseChange).
+    let base = x.obj("Engine.Actor");
+    x.base(w, Some(base)).unwrap();
+    x.calls.borrow_mut().clear();
+    x.hard(w, false).unwrap();
+    assert_eq!(x.get(w, "bHardAttach"), Value::Bool(false));
+    assert_eq!(x.get(w, "Base"), Value::Object(Some(base)));
+    let order: Vec<String> = x.events().into_iter().map(|(_, e)| e).collect();
+    assert_eq!(order, ["Detach", "Attach"], "WillowWeapon SetHardAttach suppresses BaseChange");
+    // Unloaded receiver: LayerAbsent("ow-defs"), write-free.
+    let actor_cls = x.w.vm.find_class("Engine.Actor").unwrap();
+    let lazy_receiver = x.w.vm.space.alloc_stand_in(actor_cls, "LazyRecv", ow_object::heap::Origin::Default { class: actor_cls }).unwrap();
     let before = x.counters();
-    assert_eq!(not_yet(x.hard(w, true)), (Missing::NotRead, HARD_ATTACH_UNRESOLVED.to_string()));
+    assert_eq!(not_yet(x.hard(lazy_receiver, true)).0, Missing::LayerAbsent(RESIDENCY_LAYER));
     assert_eq!(x.counters(), before);
     // A refusal in the first SetBase(None)'s preflight (the old base not loaded): nothing written, no prefix.
     let r = x.obj("Engine.Actor");
-    let class = x.w.vm.find_class("Engine.Actor").unwrap();
-    let lazy = x.w.vm.space.alloc_stand_in(class, "Lazy", ow_object::heap::Origin::Default { class }).unwrap();
+    let lazy = x.w.vm.space.alloc_stand_in(actor_cls, "Lazy", ow_object::heap::Origin::Default { class: actor_cls }).unwrap();
     x.set(r, "Base", Value::Object(Some(lazy)));
     let before = x.counters();
     let (missing, what) = not_yet(x.hard(r, true));
@@ -437,19 +450,20 @@ fn set_hard_attach_refusals_and_the_prefix() {
     assert_eq!(missing, Missing::NotRead);
     assert!(what.contains(crate::world::set_base::HARD_ATTACH) && what.starts_with("stopped after partial writes"), "{what}");
     assert_eq!((x.get(q, "Base"), x.get(q, "bHardAttach")), (Value::Object(None), Value::Bool(true)), "the first writes kept");
-    // A toy InteractionProxy going from hard-attached to not: its BaseChange destroys it; the NotRead, prefixed, and
-    // no second SetBase. (An InteractionProxy is not on SetBase's list either, so a PawnInteractionProxy runs this.)
+    // Correction (§4.3): PawnInteractionProxy.SetHardAttach(false) while based on Maya does NOT fire BaseChange,
+    // so InteractionProxy.BaseChange does NOT destroy the proxy (bDeleteMe stays false) and Base remains Maya!
     let (p, base) = (x.obj("WillowGame.PawnInteractionProxy"), x.obj("Engine.Actor"));
     x.set(p, "Role", Value::Byte(SIMULATED));
     x.base(p, Some(base)).unwrap();
     x.set(p, "bHardAttach", Value::Bool(true));
     *x.destroying.borrow_mut() = true;
     x.calls.borrow_mut().clear();
-    let (missing, what) = not_yet(x.hard(p, false));
-    assert_eq!(missing, Missing::NotRead);
-    assert!(what.contains(DESTROYED) && what.starts_with("stopped after partial writes"), "{what}");
-    assert_eq!(x.get(p, "Base"), Value::Object(None), "no second SetBase");
-    assert!(!x.events().iter().any(|(_, e)| e == "Attach"), "no Attach");
+    x.hard(p, false).unwrap();
+    assert_eq!(x.get(p, "bHardAttach"), Value::Bool(false), "bHardAttach flipped");
+    assert_eq!(x.get(p, "Base"), Value::Object(Some(base)), "rebased onto Maya");
+    assert_eq!(x.get(p, "bDeleteMe"), Value::Bool(false), "BaseChange did not fire or destroy proxy");
+    let order: Vec<String> = x.events().into_iter().map(|(_, e)| e).collect();
+    assert_eq!(order, ["Detach", "Attach"], "only Detach and Attach fired, never BaseChange");
 }
 
 // Test 3: SetBase on a toy PawnInteractionProxy, the identity case.

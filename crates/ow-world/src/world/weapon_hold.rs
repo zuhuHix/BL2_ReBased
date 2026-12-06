@@ -1,32 +1,36 @@
-//! Owner: lane IMPL-GETWEAPONHOLDDEF. `BodyClassDefinition.GetWeaponHoldDef(HoldName, EnvironmentTag,
-//! bSearchParentClass, bFallbackToDefaultDef)` in `ParityMode::Off`: link 1's stop in `maya:8`
-//! (`WillowPawn.UpdateAnimSets` through `GetWeaponHoldAnimSets`), and links 3, 4, 5, 13 and 14's. AI-assisted (Claude
-//! Code).
+//! Owner: lane IMPL-GETWEAPONHOLDDEF (updated by IMPL-ATTR-BALANCED-AND-WORLD-MISC-GAPS, decision 2026-12-05-110).
+//! `BodyClassDefinition.GetWeaponHoldDef(HoldName, EnvironmentTag, bSearchParentClass, bFallbackToDefaultDef)` in
+//! `ParityMode::Off`: link 1's stop in `maya:8` (`WillowPawn.UpdateAnimSets` through `GetWeaponHoldAnimSets`), and
+//! links 3, 4, 5, 13 and 14's. AI-assisted (Claude Code / Antigravity).
 //!
-//! **Clean room.** Implemented from docs/verification/NATIVE_GET_WEAPON_HOLD_DEF.md section 3 alone (lane
-//! ANALYST-GETWEAPONHOLDDEF, #728 at its review fix 7e0ed56c); this lane did not read the executable.
-//! **Every rule is UNVERIFIED in the running game.** Reference keeps the stub policy.
+//! **Clean room.** Implemented from docs/verification/NATIVE_GET_WEAPON_HOLD_DEF.md section 3 (lane
+//! ANALYST-GETWEAPONHOLDDEF, #728 at its review fix 7e0ed56c) and docs/verification/NATIVE_ATTR_BALANCED_AND_WORLD_MISC_GAPS.md
+//! section 3 alone; this lane did not read the executable. **Every rule is UNVERIFIED in the running game.** Reference
+//! keeps the stub policy.
 //!
-//! **A pure read:** no load, no class-code load, nothing interned, nothing written. On body class B with name N, tag
-//! T, search-parent P and fallback F:
+//! **A pure read:** no load, no class-code load, nothing interned, nothing written (both natives perform zero lazy
+//! package loads, and machine-instruction analysis confirms the recursive call passes `WeaponActionParentClass` as
+//! receiver; NATIVE_ATTR_BALANCED_AND_WORLD_MISC_GAPS.md section 3, UNVERIFIED in game). On body class B with name N,
+//! tag T, search-parent P and fallback F:
 //! 1. **the receiver** is resident: a store handle not loaded yet (`DefStore::is_unloaded` / `is_failed`, or a slotless
-//!    stand-in) is [`NOT_LOADED`] for a body class (`NotRead`), before any field read. Its class declares
-//!    `WeaponHoldDefs` (an array of object references), `DefaultWeaponHoldDef` and `WeaponActionParentClass` (object
-//!    references); otherwise `VmError::Script` naming the field;
+//!    non-runtime stand-in) is [`NOT_LOADED`] for a body class (`LayerAbsent("ow-defs")`, host residency boundary),
+//!    before any field read. Its class declares scalar (`array_dim == 1`) `WeaponHoldDefs` (an array of object
+//!    references), `DefaultWeaponHoldDef` and `WeaponActionParentClass` (object references); otherwise `VmError::Script`
+//!    naming the field;
 //! 2. **the own list**, in order, None entries skipped. Each entry is resident (the same refusal, for "a weapon hold
-//!    definition", before any field of it is read) and declares `HoldName` (a name) and `EnvironmentTag` (an object
-//!    reference). Among entries named N: one whose tag is T is the answer at once (the exact match). Otherwise the
-//!    first name match is the candidate, replaced by a later name match only when that entry's tag is None. Names
-//!    compare by id, objects by identity;
-//! 3. **the parent**, when P is true and `WeaponActionParentClass` is set (the receiver of the parent lookup is that
-//!    field, by fit): the same lookup on the parent (with the same residency check), with N, T, P, and F passed on
-//!    only when B has no `DefaultWeaponHoldDef`. With a candidate, the parent's answer stands only when it is an exact
-//!    match, otherwise (or when it is None) the candidate. With no candidate, the parent's answer when it is not None.
-//!    **"An exact match" is a field read** (the note's fix, #728 at 7e0ed56c): only when this class has a candidate
-//!    and the parent answers non-None, the returned hold's own `HoldName` and `EnvironmentTag` are re-read and compared
-//!    with N and T; the recursion does not report how it matched. So a parent default whose name and tag equal N and T
-//!    stands over the candidate. The returned hold gets the same residency check before its fields are read (it can be
-//!    the parent's `DefaultWeaponHoldDef`, returned unread);
+//!    definition", before any field of it is read) and declares scalar (`array_dim == 1`) `HoldName` (a name) and
+//!    `EnvironmentTag` (an object reference). Among entries named N: one whose tag is T is the answer at once (the exact
+//!    match). Otherwise the first name match is the candidate, replaced by a later name match only when that entry's tag
+//!    is None. Names compare by id, objects by identity;
+//! 3. **the parent**, when P is true and `WeaponActionParentClass` is set (the receiver of the parent lookup is
+//!    `WeaponActionParentClass`): the same lookup on the parent (with the same residency check), with N, T, P, and F
+//!    passed on only when B has no `DefaultWeaponHoldDef`. With a candidate, the parent's answer stands only when it is
+//!    an exact match, otherwise (or when it is None) the candidate. With no candidate, the parent's answer when it is
+//!    not None. **"An exact match" is a field read** (the note's fix, #728 at 7e0ed56c): only when this class has a
+//!    candidate and the parent answers non-None, the returned hold's own `HoldName` and `EnvironmentTag` are re-read and
+//!    compared with N and T; the recursion does not report how it matched. So a parent default whose name and tag equal
+//!    N and T stands over the candidate. The returned hold gets the same residency check before its fields are read (it
+//!    can be the parent's `DefaultWeaponHoldDef`, returned unread);
 //! 4. **the candidate**, when there is one;
 //! 5. **the default**: `DefaultWeaponHoldDef` when F is true, else None.
 //!
@@ -35,7 +39,8 @@
 
 use std::rc::Rc;
 
-use ow_core::NotYet;
+use ow_core::{NotYet, ParityMode};
+use ow_object::heap::Origin;
 use ow_object::ids::{NameId, ObjRef, PropAddr};
 use ow_object::layout::PropKind;
 use ow_object::value::Value;
@@ -44,6 +49,10 @@ use ow_vm::error::VmError;
 
 /// The record of the rule.
 pub const RECORD: &str = "docs/verification/NATIVE_GET_WEAPON_HOLD_DEF.md";
+/// The follow-up analysis record closing the residency `NotRead` and parent-receiver caveat (decision 2026-12-05-110).
+pub const RECORD_GAPS: &str = "docs/verification/NATIVE_ATTR_BALANCED_AND_WORLD_MISC_GAPS.md";
+/// The host residency layer named by unloaded body/hold refusals.
+pub const RESIDENCY_LAYER: &str = "ow-defs";
 /// The native key.
 pub const KEY: &str = "BodyClassDefinition.GetWeaponHoldDef(name,object,bool,bool)";
 /// `GetFirstPersonWeaponHoldDef`'s key: the same rule on the first-person fields (NATIVE_LINK1_RBPHYSICS_AND_AFTER.md
@@ -60,23 +69,29 @@ fn script(message: String) -> VmError {
     VmError::Script { function: WHAT.to_string(), message }
 }
 
-/// `o` is resident (neither a handle the store has not loaded nor a slotless stand-in), else `what`'s `NotRead`.
+/// `o` is resident (neither a handle the store has not loaded nor a slotless non-runtime stand-in), else `what`'s
+/// `LayerAbsent("ow-defs")` host residency refusal (zero lazy package loads in the native).
 fn resident(vm: &Vm, o: ObjRef, what: &'static str) -> Result<(), VmError> {
     let x = vm.space.heap.get(o)?;
-    let slotless = vm.space.classes.get_layout(x.class).is_some_and(|l| x.slots.len() < l.slot_count() as usize);
+    let slotless = !matches!(x.origin, Origin::Runtime)
+        && vm.space.classes.get_layout(x.class).is_some_and(|l| x.slots.len() < l.slot_count() as usize);
     if vm.defs.is_unloaded(&vm.space, o) || vm.defs.is_failed(&vm.space, o) || slotless {
-        return Err(NotYet::not_read(what, RECORD).into());
+        return Err(NotYet::layer_absent(what, RESIDENCY_LAYER, RECORD_GAPS).into());
     }
     Ok(())
 }
 
-/// The value of `o`'s field `name`, whose declaration must satisfy `kind_ok` (else `VmError::Script` naming it).
+/// The value of `o`'s scalar (`array_dim == 1`) field `name`, whose declaration must satisfy `kind_ok` (else
+/// `VmError::Script` naming it).
 fn field<'a>(vm: &'a Vm, o: ObjRef, name: &str, kind: &str, kind_ok: fn(&PropKind) -> bool) -> Result<&'a Value, VmError> {
     let class = vm.space.heap.get(o)?.class;
     let path = || crate::world::pawn_meshes::handle_path(vm, o);
     let p = vm.space.prop(class, name).ok_or_else(|| script(format!("{}'s class declares no {name}", path())))?;
-    if !vm.space.classes.decl(p).is_some_and(|d| kind_ok(&d.kind)) {
+    if !vm.space.classes.decl(p).is_some_and(|d| d.array_dim == 1 && kind_ok(&d.kind)) {
         return Err(script(format!("{}'s class declares {name} as something other than {kind}", path())));
+    }
+    if vm.parity == ParityMode::Off && vm.defs.is_skipped_or_inherited(&vm.space, o, p) {
+        return Err(NotYet::not_read(format!("{WHAT}: {}'s {name} was skipped when decoded", path()), RECORD_GAPS).into());
     }
     Ok(vm.space.read(o, PropAddr::scalar(p))?)
 }

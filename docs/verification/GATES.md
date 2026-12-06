@@ -60,6 +60,96 @@ A lane adds its row directly under the next line, above the newest row, in the f
 
 Update this file in the commit that changes a number. Paste real output in reports; do not copy these numbers.
 
+**ANALYST-ATTR-BALANCED-AND-WORLD-MISC-GAPS (2026-12-05, pc-hummer, docs only, on
+docs/native-attr-balanced-and-world-misc-gaps from main 67c36a1af):** AI-assisted (Antigravity). New record
+`docs/verification/NATIVE_ATTR_BALANCED_AND_WORLD_MISC_GAPS.md` (+5 `NATIVE_INDEX.md` rows and cross-links in 4 cited
+`NATIVE_*.md` records) documents clean-room contracts (docs only; runtime refusals remain until implemented) for all 14 literal runtime `NotRead` stops (18 call sites) plus 3 fitted/open items across
+`crates/ow-attr/src/resolve_native.rs` (2 sites), `crates/ow-attr/src/context_resolvers/balanced.rs` (2 sites +
+`QueryInterface` delegation refinement), `crates/ow-world/src/world/weapon_hold.rs` (1 helper / 3 call sites +
+parent-receiver proof), `crates/ow-world/src/world/proxy_natives.rs` (5 sites / 7 call sites, including full
+`FindTouchingActors`, 322-actor 2-body `SetHardAttach` audit, and `bNotifyActor = false` correction), and
+`crates/ow-world/src/world/primitive_scale.rs` (4 sites + exact `Owner` `ObjectFlags` + 79-primitive `UpdateTransform`
+and 322-actor `ForceUpdateComponents(false)` audits). All binary-derived rules remain `UNVERIFIED` in the running
+game. Decision `2026-12-05-107`.
+
+**ANALYST-MISSION-AND-EQUIP-GAPS (2026-12-05, pc-hummer, docs only, on docs/native-mission-and-equip-gaps from main
+67c36a1af):** AI-assisted (Antigravity). New record `docs/verification/NATIVE_MISSION_AND_EQUIP_GAPS.md` (+4
+`NATIVE_INDEX.md` rows and cross-links in 4 cited `NATIVE_*.md` records) documents clean-room contracts (docs only; runtime refusals remain until implemented) for all 11 literal runtime `NotRead` stops
+(13 call sites) plus 2 bonus fitted/unread checks across `crates/ow-mission/src/mission_list.rs` (4 sites),
+`crates/ow-mission/src/balance_refresh.rs` (2 sites), `crates/ow-inventory/src/equip/material_natives.rs` (3 sites /
+5 call sites + `L160` grown-slot zeroing), and `crates/ow-inventory/src/equip.rs` (2 sites + `L38` `AllParts` iterator).
+All binary-derived rules remain `UNVERIFIED` in the running game. Decision `2026-12-05-105`.
+
+**ANALYST-WORLD-NAV-DATASTORE-LEVELUP-AND-PATH-NAME-GAPS (2026-12-05, pc-hummer, docs only, on
+docs/native-world-nav-datastore-levelup-and-path-name-gaps from main 67c36a1af):** AI-assisted (Antigravity). Recorded
+[NATIVE_WORLD_NAV_DATASTORE_LEVELUP_AND_PATH_NAME_GAPS.md](NATIVE_WORLD_NAV_DATASTORE_LEVELUP_AND_PATH_NAME_GAPS.md)
+closing all remaining `NotRead` stops across four files: (1) `crates/ow-world/src/world/nav_join.rs` (11 sites):
+decoded the exact `Engine.Level` untagged tail layout through the six nav/cover/pylon list references (verified as a
+structural oracle on 18/18 Sanctuary level files and 37/37 base-game `*_P.upk` maps with 0 failures), identified the
+per-point engine call as `AddToNavigationOctree` (zero script-visible writes on `NavigationPoint`, `CoverLink`, and
+`Pylon`), and established native nested nav-pair gating and unchecked pointer splices reclassifying the 10
+list-validation refusals; (2) `crates/ow-world/src/world/datastore.rs` (4 sites): decoded
+`WillowDownloadableContentManager.HasCompatibilityData` (`CachedCompatibilityInfo.{A,B,C,D}` non-zero),
+`StaticGetDlcContentIdForCurrentMap` (`WorldInfo` outermost package + optional `FakeEntry` substitution against
+`Expansions[*].LevelDependencyList.LevelList[*].PersistentMap`), `UIDataProvider_Settings` two-pass
+`SettingsArrayProviders` construction (`LocalizedSettingsMappings` + `PVMT_IdMapped` `PropertyMappings`, 1 entry on
+`Default__WillowOnlineGameSettings`), and all 4 native `PROVIDER_FUNCTIONS` (`ParseArrayDelimiter`,
+`BindProviderInstance`, `UnbindProviderInstance`, `GetProviderFieldType`); (3) `crates/ow-world/src/levelup.rs` (5
+sites): named and byte-verified all 10 `StatusEffectsComponent` status-effect resistance stack attributes for
+`WillowPlayerController` and `WillowMind`, decoded `WillowMind`'s direct `Skill` update pass (constraints, timed
+expiry, state transitions, stack-modifier detach/re-attach, target rebuild, grade + `BonusUpgradeList` formula), and
+confirmed zero lazy package loads across all three overrides; (4) `crates/ow-vm/src/path_name.rs` (3 sites): confirmed
+`Object.PathName(None)` returns `"None"`, decoded `GetPathName` outerless fallback and `:` vs `.` delimiter rule, and
+verified the engine's object allocator rejects `InOuter == None` for non-package classes. No code changed in this branch, so
+no measured number on `main` moved. UNVERIFIED in game. Decision `2026-12-05-103`.
+
+**ANALYST-INVENTORY-PICKUP-TAKE-AND-HUD-HARNESS-GAPS (2026-12-05, pc-hummer, docs only, on
+docs/native-inventory-pickup-take-and-hud-harness-gaps from main 67c36a1a):** AI-assisted (Antigravity). New native
+verification note `NATIVE_INVENTORY_PICKUP_TAKE_AND_HUD_HARNESS_GAPS.md` closes all 18 remaining literal `NotRead`
+stops across `crates/ow-inventory/src/pickup_take.rs` (4 sites plus delegated `VEHICLE_POOL` already closed by
+`2026-12-05-44`) and `crates/ow-inventory/src/hud_harness.rs` (14 sites across headless HUD setup and the
+pickup-targeting line walk) from read-only Ghidra 12.1.4 inspection of `Borderlands2.exe` and all 9 cooked script
+packages: complete 15-class `Engine.WillowInventory.IsDLCRequirementMet` census (base/Weapon true, 4-class
+`WillowWeapon` and 9-class `WillowItem` share `DefinitionData.BalanceDefinition.DlcItemSet`), full
+`DownloadableItemSetDefinition.CanUse` -> `CanConsume` -> `IsInstalled && IsLicensed` chain through
+`WillowDownloadableContentManager` (pure-data false on missing `PackageDef` or zero `LicenseMask`, else typed DLC
+entitlement `LayerAbsent`), zero lazy loads for `AMMO_NOT_LOADED` / `BALANCE_NOT_LOADED` / `HUD_DEFINITION` /
+`LINE_UNLOADED` (`NotPorted`), complete `ClientSetHUD` / `WillowHUD.Destroyed` / `CreateHUDMovie` inspection, exact
+IEEE 754 octree and slab rules for `LINE_MALFORMED`, complete 5-class `WillowPawn` trace-filter census (adding
+`WillowAICranePawn` and `DeployableTurretActor`), `Volume.bPawnsOnly` pawn-cast rejection for `WillowHUD`, and
+`Terrain.ShouldTrace` (`TraceFlags & 8192` on resolved primitive `Owner` only). No code changed in this branch, so no
+measured number on `main` moved. UNVERIFIED in game. Decision `2026-12-05-99`.
+
+**ANALYST-ATTR-EFFECTS-AND-ADD-NATIVE-GAPS (2026-12-05, pc-hummer, docs only, on docs/native-attr-effects-and-add-native-gaps from main 67c36a1af):**
+AI-assisted (Antigravity). Decision `2026-12-05-95` and `NATIVE_ATTR_EFFECTS_AND_ADD_NATIVE_GAPS.md` close all 10
+remaining `NotRead` paths across `crates/ow-attr/src/effects.rs` (5) and `crates/ow-attr/src/add_native.rs` (5) for
+follow-up implementer lanes (all binary-derived rules UNVERIFIED in the running game): (1) exhaustive 35-class sweep of
+all cooked `AttributeValueResolver` subclasses in `Borderlands2.exe` confirms 28 of 34 concrete subclasses share the
+`false` refuse stub across `AddAttributeModifier`, `RemoveAttributeModifier`, and `SetAttributeBaseValue`, while only 6
+override any write virtual (`ObjectProperty`, `Noun`, `AmmoResourceUpgrade` `Add`/`Remove`-true-no-op/`SetBase`,
+`Badass` `SetBase`-only, `Currency` `Add`/`SetBase`, and `ShopTimerRate` `Add`/`Remove`), all decoded in full; (2) zero
+lazy object loads across `AttributeDefinitionBase.AddAttributeModifier`, `ObjectProperty`, and `Noun`, reclassifying
+A1/A0/A2/load-free probe residency stops and unwired writable resolvers from `NotRead` to `NotPorted`; and (3) confirms
+`AttributeEffect.ApplyAttributeEffects`/`RemoveAttributeEffects` are pure UnrealScript matching `effects.rs`. Docs only;
+no Rust build or code edits run.
+
+**ANALYST-GESTALT-AND-ACTOR-TAKE-GAPS (2026-12-05, pc-hummer, docs only, on
+docs/native-gestalt-and-actor-take-gaps from main 221bff25):** AI-assisted (Antigravity).
+`NATIVE_GESTALT_AND_ACTOR_TAKE_GAPS.md` closes all 14 remaining `NotRead` stops across
+`crates/ow-inventory/src/gestalt.rs` (8 paths) and `crates/ow-world/src/world/actor_take.rs` (6 paths): (1) confirms
+`WillowWeapon.BuildCompositeMesh` performs zero lazy `LoadObject` calls and `SkeletalMeshComponent.InitGestaltMeshDataFromOther`
+is an exact no-op on self-copy (array-copy self-assignment guards), reclassifying all 8 residency / stand-in / decode
+`NotRead` paths in `gestalt.rs` (`NOT_LOADED`, `STAND_IN`, `COMPONENT_NOT_LOADED`, `RECEIVER_NOT_LOADED`,
+`ARGUMENT_NOT_LOADED`, `NOT_DECODED`) to host-only `NotPorted`; (2) confirms `Actor.ComponentList` walks `Components`
+with a live 0-based index (`COMPONENTS_CHANGED` reclassifies to `NotPorted` under `ow-vm`'s snapshot `IteratorResult`);
+(3) proves across all 21 `Pawn` subclasses (19 native dispatch tables + script-only `WillowVehicle_Turret`) that
+`Engine.Pawn.GetAVehicle()` returns non-null if and only if the object is an `Engine.Vehicle` subclass, closing both
+`PAWN_ANSWER` and `VEHICLE_ANSWER` in `Controller.IsUsingVehicle` (`NOT_LOADED` reclassifies to `NotPorted`); and
+(4) proves `Actor.SetOwner` runs its owner-visibility refresh live **after** `LostChild`/`GainedChild` with
+`bNeedsReattach = true` confirmed directly (closing `REFRESH_CHANGED`; unported `BeginDeferredReattach` global-queue /
+`bStatic` / `bTickIsDisabled` cases reclassify to `NotPorted`). No code changed, so no measured number moved.
+UNVERIFIED in game. Decision `2026-12-05-89`.
+
 **ANALYST-MAYA-SKILL-TREE-GAPS (2026-12-05, pc-hummer, docs only, on docs/native-maya-skill-tree-gaps from main
 ef0b55b3):** AI-assisted (Antigravity / Gemini 4 Neon). `NATIVE_MAYA_SKILL_TREE_GAPS.md` documents clean-room contracts
 for all four remaining `NotRead` analyst clusters in `crates/ow-skills/` for Maya's Motion, Harmony, and Cataclysm
@@ -136,6 +226,109 @@ reclassification remain pending in follow-up implementer lanes):
 `NATIVE_DOWN_TIMERS.md`, `NATIVE_RECENT_DAMAGE_AND_LINK14_BLEED.md`, and `NATIVE_ENGINE_CORE.md`. Every binary-derived
 rule is `UNVERIFIED` in the running game (no bl-sdk session). No Rust code edited; docs gates (`decisions_index`,
 `leak_gate`, `git diff --check`, LF/BOM/7-pipe/hygiene, `merge-tree`) checked on `HEAD`.
+
+**ANALYST-LOOT-MAYA9-EQUIP-LOCALIZE-AND-BMU-GAPS (2026-12-05, pc-hummer, docs only, on
+docs/native-loot-maya9-equip-localize-and-bmu-gaps from main 67c36a1af):** AI-assisted (Antigravity).
+NATIVE_LOOT_MAYA9_EQUIP_LOCALIZE_AND_BMU_GAPS.md supplies clean-room evidence for follow-up Off implementer PRs closing
+all 11 remaining literal `NotYet::not_read` stops across six files on `67c36a1af` (`loot_gamestage.rs:62,118`,
+`maya9.rs:68,120`, `damage_type.rs:112,121`, `firing_mode.rs:117,122`, `localize.rs:222,237`,
+`blackmarket_upgrade.rs:142`; runtime refusals remain on `main` awaiting implementation): (1)
+`WillowPlayerPawn.GetGameStage` compares `GetExpLevel()` against static constant `GetMaximumPossiblePlayerLevelCap() =
+80` (`50 + 11 + 11 + 8`) and returns `exp_level + GRI.OverpowerLevelModifier` unclamped on match; (2)
+`FlagDefinition.ApplyFlagInitializationData` uses `FlagToSet`/`ChanceTrue`/`Duration` (ignoring `ProbabilityTrue`),
+audits all 7 `FlagValueResolver` classes (5 empty setup no-ops; only `RuleEngineFlagValueResolver` registers `FlagToSet`
+on `RuleEngine`), always evaluates `Duration`, draws CRT `rand() / 32767.0f`, and writes flag-record state; (3)
+`BalanceModifierDefinition.ApplyPlayThroughBasedPlayerAttributeEffects` computes clamped effective level (`[50,
+max_effective_cap]` with owned DLC caps + up to 10 OP), looks up `WillowGlobals.PlayThroughBasedBalanceModifiers`
+(indexed by 1-based `PlaythroughToBalance - 1`), scans `BalanceModifiers` backwards for `MinEffectiveLevel <=
+effective_level`, and applies `AttributeEffectsForPlayers`; (4) all 5 residency guards across `loot_gamestage.rs`,
+`damage_type.rs`, and `firing_mode.rs` are load-free native reads -> reclassify to `LayerAbsent("ow-defs")`; (5)
+`Object.Localize` performs zero `[N]` array-key parsing (literal case-insensitive key lookup, duplicate keys last-wins), applies
+`.int` `%`->`` ` `` and `\\` line continuation, preserves unescaped embedded `"` inside quoted values with
+`\\`/`\"`/`\n`/`\XY` hex escapes, replaces `\n`/`\r`/`\t` on unquoted `.int` values, and skips `###` cut when not ready;
+(6) `blackmarket_upgrade.rs:142` is Reference-only -> reclassify to `NotPorted` (also confirms exact
+`WillowPlayerController` cast and read-only write overrides). No code changed, so no measured number on `main` moved.
+UNVERIFIED in game. Decision `2026-12-05-115`.
+
+**ANALYST-MISSION-VENDORS-AND-ATTR-RESOLVER-GAPS (2026-12-05, pc-hummer, docs only, on
+docs/native-mission-vendors-and-attr-resolver-gaps from main 67c36a1a):** AI-assisted (Antigravity).
+NATIVE_MISSION_VENDORS_AND_ATTR_RESOLVER_GAPS.md supplies clean-room evidence for a follow-up Off implementation
+closing all 13 remaining literal `NotRead` stops across `crates/ow-mission/src/interactive.rs` (4),
+`crates/ow-mission/src/vendors.rs` (3), `crates/ow-attr/src/value_resolvers/currency.rs` (2),
+`crates/ow-attr/src/value_resolvers/random.rs` (2), and `crates/ow-ai/src/awareness/iterators.rs` (2) (runtime
+refusals remain on `main` awaiting implementation): (1) `WillowPlayerController` golden-key count
+(`GetNumGoldenKeysAvailable` summing 3-byte profile records locally and returning `RemoteNumGoldenKeysAvailable`
+remotely), `PayForUsedObject` silent no-op without `WillowPlayerReplicationInfo`, exhaustive 28-class `IUsable`
+cost-query census across all 6 core packages (`WillowInteractiveObject`, `WillowAIPawn`, `WillowPawn`,
+`InteractionProxy`, `WillowTrigger`, `WillowVehicle`), and `WillowInteractiveObject.IsComponentUsable` shared across
+all 13 interactive-object classes; (2) `WillowVendingMachine.GenerateInventory` two-phase attachment roll (30-slot
+cap, featured stage/awesome override, completed-`MissionItemDefinition` filter, no deduplication), player sell and
+buy-back prices (`WillowInventory.GetMonetaryValue` raw `MonetaryValue * Quantity`), and authority `WillowGameInfo`
+shop reset countdown (10 s `WillowGameReplicationInfo` resends, `bIsShopping` deferral, `IShop.ResetInventory`
+dispatch, client tick); (3) `CurrencyAttributeValueResolver` `WillowPlayerReplicationInfo` cast confirmed at high
+confidence, Reference-only `refused` reclassification, and correction to `NATIVE_ATTR_RESOLVERS.md`
+(`AddAttributeModifier` and `SetAttributeBaseValue` call `SetCurrencyOnHand` immediately, only
+`RemoveAttributeModifier` is a false no-op), plus `RandomAttributeValueResolver` integer `span > 512` single-precision
+`f32` multiply and constant-false write stubs across `Random`, `AmmoDropWeight`, and `Constraint` resolvers; and
+(4) `TargetIteratorPrioritizeNearbyTarget` (`MaxDistance <= 0.0`) and `WillowTI_PrioritizeIdle`
+(`MaxAICurrentlyTargeting <= 0` / absent) unguarded `f32` division with ordered IEEE-754 comparison clamping (`0/0` `NaN` -> `1.0`)
+and direct `OnePriority = 1.0` for non-`WillowPawn` / non-`WillowInteractiveObject` targets. No code changed in this
+PR, so no measured number on `main` moved. UNVERIFIED in game. Decision `2026-12-05-113`.
+
+**ANALYST-WORLD-LEVEL-CONTROL-AND-SPAWN-GAPS (2026-12-05, pc-hummer, docs only, on
+docs/native-world-level-control-and-spawn-gaps from main 67c36a1af):** AI-assisted (Antigravity). Decision
+`2026-12-05-109` and verification record `docs/verification/NATIVE_WORLD_LEVEL_CONTROL_AND_SPAWN_GAPS.md` audit and
+close all 14 remaining literal `NotYet.not_read(...)` stops across six `crates/ow-world` files on `67c36a1af`:
+`spawn_balance.rs` (`L62`, `L68`), `touch_trace.rs` (`L60`, `L65`), `world/all_controllers.rs` (`L49`, `L90`),
+`world/anim_node_lookup.rs` (`L193`, `L200`, `L211`), `world/control_arrays.rs` (`L167`, `L179`, `L206`), and
+`world/physx_level.rs` (`L129`, `L138`), plus 6 `NATIVE_INDEX.md` rows and cross-links in all 6 cited `NATIVE_*.md`
+notes. Every binary-derived rule is `UNVERIFIED` in the running game (no bl-sdk session). No Rust code edited; docs
+gates (`decisions_index`, `leak_gate`, `git diff --check`, LF/BOM/7-pipe/hygiene, `merge-tree`) checked on `HEAD`.
+
+**ANALYST-VM-INTERFACE-INSTANCING-AND-PICKUP-SPAWN-GAPS (2026-12-05, pc-hummer, docs only, on
+docs/native-vm-interface-instancing-and-pickup-spawn-gaps from main 67c36a1a):** AI-assisted (Antigravity). New native
+verification note `NATIVE_VM_INTERFACE_INSTANCING_AND_PICKUP_SPAWN_GAPS.md` closes every remaining runtime `NotRead`
+stop across `crates/ow-vm/src/interface_read_only.rs` (lines 111, 192), `crates/ow-world/src/actors/instancing.rs` (10
+call sites via helpers at lines 444, 448), and `crates/ow-combat/src/l5_pickup_spawn.rs` (lines 260, 531, 1094) from
+read-only Ghidra 12.1.4 inspection of `Borderlands2.exe` and all 9 installed script packages: zero lazy loads in
+`Object.QueryInterface` (and its interface-table lookup) and all 19 `l5_pickup_spawn.rs` natives (`NotPorted` residency
+boundaries); complete two-pass spawn instancing (property-copy pass flag `4194304` on object properties, CDO delegate
+re-pointing, non-delegate self-reference unchanged, component-instancing pass flag `524288`, recursive nested instancing
+with outer remapping, name-disambiguated inherited stand-ins, shared parent-CDO fallback); complete 15-class `Engine.WillowInventory.GetUniqueID` census (`Engine.Weapon` shares base `0`); and complete 3-class
+`IWeaponBoneController` census (`WillowSkelControlLerpSingleBone`, `WillowSkelControl_RotateFlapFromFiring`,
+`WillowSkelControl_RotateWeaponBoneFromFiring`) with `SkelControlBase.ControlName` matching and all 4
+`NotifyWeaponBoneControl` actions (`0..=3`). No code changed in this branch, so no measured number on `main` moved.
+UNVERIFIED in game. Decision `2026-12-05-102`.
+
+**ANALYST-WORLD-PAWN-MESHES-ONLINE-MISSION-NUMBERS-GAPS (2026-12-05, pc-hummer, docs only, on docs/native-world-pawn-meshes-online-mission-numbers-gaps from main 67c36a1af):**
+AI-assisted (Antigravity). Decision `2026-12-05-97` and `NATIVE_WORLD_PAWN_MESHES_ONLINE_MISSION_NUMBERS_GAPS.md` close
+all 15 remaining `NotRead` paths across `crates/ow-world/src/world/pawn_meshes.rs` (5), `online.rs` (5), and
+`mission_numbers.rs` (5) for follow-up implementer lanes (all binary-derived rules UNVERIFIED in the running game):
+(1) `pawn_meshes.rs`: cooked `SkeletalMeshComponent` property order confirms `Mesh.RootMotionMode = 3` (`RMM_Accel`)
+and `Mesh.RootMotionRotationMode = 1` (`RMRM_RotateActor`) with zero lazy loads (`NO_HELPER` and unloaded/failed
+`BodyClass` -> `NotPorted`); (2) `online.rs`: 9-package census confirms `Engine.GameInfo.ChangeName` has 0 subclass
+overrides and `OnlineSubsystemSteamworks` is the sole concrete `OnlineSubsystem` in PC BL2, `WillowPlayerInput.SetupInputDevices`
+is pure native input-device/keybind table rebuilding (`NotPorted`), and `OnlineSubsystemSteamworks.Init` sets
+`PlayerInterface = this` and Steamworks login state (`OnlineSetUp` gates -> `NotPorted`); (3) `mission_numbers.rs`: 0
+strict `WillowGameReplicationInfo` subclasses and sole `WillowPlayerController` subclass (`WillowPendingLevelPlayerController`)
+is pure script (no C++ `GetCurrentPlaythrough` override), `GetActiveMissionNumber` dereferences `GetAllMissions` entries
+unchecked (`None` -> `Script` bad data), and `WillowGFxMovie3D.FocusOn` Y-clamp uses exact IEEE 754 `if y < -bound {
+-bound } else if y < bound { y } else { bound }`. Docs only; no Rust build or code edits run.
+
+**ANALYST-ATTR-DAMAGE-TYPE-AND-STORAGE-GAPS (2026-12-05, pc-hummer, docs only, on docs/native-attr-damage-type-and-storage-gaps from main 21cb3aee9):**
+AI-assisted (Antigravity). Decision `2026-12-05-93` and `NATIVE_ATTR_DAMAGE_TYPE_AND_STORAGE_GAPS.md` close all 12
+remaining `NotRead` paths across `crates/ow-attr/src/value_resolvers/damage_type.rs` (6) and
+`crates/ow-attr/src/storage.rs` (6) for follow-up implementer lanes (all binary-derived rules UNVERIFIED in the running
+game): (1) `WillowGame.DamageTypeAttributeValueResolver` `GetValue` evaluates `ValueIfNotMatched` first, casts `Context`
+via `IsA(WillowWeapon)` (returning `ValueIfNotMatched` for any non-weapon context), runs `StaticGetWeaponDamageType`,
+compares exact object names (name and instance number) across `DamageTypes`, and performs zero lazy loads (reclassifying unloaded/slotless/Reference
+stops to `NotPorted`); (2) full cooked-package census (0 flagged non-numeric stack/notify or `BoolProperty` fields; 4
+plain-flagged `Core.Object.Flag` `StructProperty` fields) plus 17-class `Property` override audit confirms non-numeric
+attribute properties return `0.0` on read and no-op returning `true` on plain add/remove/set-base; and (3) exhaustive
+2,355-class sweep of `Borderlands2.exe` enumerates all 8 and only 8 `OnAttributeValueChanged` overrides (`ResourcePool`,
+`Skill`, `WillowWeapon`, `WillowInteractiveObject`, `WillowPlayerReplicationInfo`, `WillowGameInfo`,
+`WillowInventoryManager`, `WillowPlayerPawn` — exact bijection with all 13 notifying properties), with all other 2,328
+classes inheriting `Object`'s empty no-op (`NoEffect`). Docs only; no Rust build or code edits run.
 
 **ANALYST-GAMEPLAY-BALANCE-SKILLS-AND-VM-GAPS (2026-12-05, pc-hummer, docs only, on
 docs/native-gameplay-balance-skills-and-vm-gaps from main 67c36a1af):** AI-assisted (Antigravity).
@@ -244,6 +437,54 @@ future Off implementations of all 19 remaining unread/partial/unported Link 14 n
 `Actor.Trace`'s `WillowPlayerPawn` source virtual (`T3` analysis closed; runtime refusal remains on `origin/main`
 awaiting implementation) and approved Hub rulings L14-R1..L14-R3 (Option A) (including `Actor.SetLocation` in
 `ResurrectAtLocation`). No code changed, so no measured number moved. UNVERIFIED in game. Decision `2026-12-05-11`.
+
+**ANALYST-INVENTORY-GLOBALS-AND-MATERIAL-INSTANCES-GAPS (2026-12-05, pc-hummer, docs only, on
+docs/native-inventory-globals-and-material-instances-gaps from main 36afe723):** AI-assisted (Antigravity).
+`NATIVE_INVENTORY_GLOBALS_AND_MATERIAL_INSTANCES_GAPS.md` documents the 13 recorded `NotRead` stops across
+`crates/ow-inventory/src/globals.rs` (7 sites) and `crates/ow-inventory/src/equip/material_instances.rs` (6 sites):
+(1) `WillowGlobals.GetGlobalsDefinition` first-load path (both null and non-`GlobalsDefinition` values) overwrites
+`TheGlobalsDefinition` from `DefaultGlobalsDefinitionName` and numbers `ChallengeList.PlayerChallenges`
+(`ECT_LevelObject` writes `LevelChallengeObjectGroupIdx` from 0, skipping 20 and base-game `Fyrestone_FindChest`,
+halting past 127; `ECT_DesignerTriggered` writes `LevelChallengeOneOffIdx` from 0); (2) `PopulationMaster` and
+`WillowPopulationMaster.RemoveSpawnedActor` (all 2 classes in hierarchy + all 8 `PopulationOpportunity` subclasses)
+handles `VehicleSpawnStationSlots` removal and authority `GRI.PlayerSpawnedVehicles` sync, re-entrant `OpportunityList`
+scanning, `ActiveActorCost`, `OnActorDeath`/`AllActorsRemoved`, `bIsDead` vs `bShouldRemove` deferred compaction,
+`ActorsRemovedWhileUnloaded`, and exact write-free no-op when untracked; (3) `MeshComponent.GetMaterial` exhaustive
+4-family dispatch across all 20 subclasses (`SkeletalMeshComponent`, `StaticMeshComponent` LOD 0 `MaterialIndex`,
+`ApexComponentBase` `ApexAsset`, base `MeshComponent`) and `MaterialInstance.SetParent`/`SetVectorParameterValue`
+exhaustive 3-class dispatch (`MaterialInstance`, `MaterialInstanceConstant`, `MaterialInstanceTimeVarying`); and
+(4) reclassifies all 7 host class-load / residency / stand-in stops to `NotPorted`. No code changed, so no measured
+number moved. UNVERIFIED in game. Decision `2026-12-05-83`.
+
+**ANALYST-ANIM-TREE-COPY-GAPS (2026-12-05, pc-hummer, docs only, on docs/native-anim-tree-copy-gaps from main
+ef0b55b3):** AI-assisted (Antigravity). NATIVE_ANIM_TREE_COPY_GAPS.md documents clean-room contracts for the nine
+recorded behavioural `NotRead` stops in `crates/ow-world/src/world/anim_tree_copy.rs` (runtime stops await the
+follow-up implementation lane): complete 59-class `AnimNode` link fix-up census (54 no-ops, 3 AimOffset adding
+`WillowAnimNodeAimOffset_BoundaryTurret`, 2 AnimTree), complete 7-class `MorphNodeBase` gather/copy/init
+(`RootMorphNodes`, `NodeConns[i].ChildNodes[j]`, `InitMorphNodes`), `ROOT_CHILDREN` (`AnimTree`/`WillowAnimTree` root
+copy + `Children[0].Anim`-only remap), `REBUILD` (`bRebuildAnimTickArray` clearing `Children[1..].Anim` on
+`Engine.AnimNodeSlot` subclasses), `PARENTS` (2-implementation `BuildParentNodesArray`), `TAG_COLLISION` (`Transient`
+`NodeTickTag`, archetype reset to the class default object with zero field writes, direct `BuildAnimTickArray` tag
+check), `IN_STATE` (zero state-scoped `PostInitAnimTree` overrides in cooked packages), complete 5-override
+`PostInitAnimTree` census (adding `Engine.SkeletalMeshActorMAT` and `Engine.SVehicle`), and `OWN_MESH`
+(`Engine.Pawn.CacheAnimNodes` scanning `Mesh.AnimTickArray` for `Engine.AnimNodeSlot` subclasses into `Pawn.SlotNodes`).
+No code changed, so no measured number moved. UNVERIFIED in game. Decision `2026-12-05-37`.
+
+**ANALYST-ANIM-NODE-INIT-GAPS (2026-12-05, pc-hummer, docs only, on docs/native-anim-node-init-gaps from main
+ef0b55b3):** AI-assisted (Antigravity). NATIVE_ANIM_NODE_INIT_GAPS.md documents clean-room contracts for all remaining
+behavioural `NotRead` stops in `crates/ow-world/src/world/anim_node_init.rs` (runtime stops await the follow-up
+implementation lane): `ON_INIT` (confirmed `OnInit` event), `SEQUENCE_CHANGE` (`CachedBoneAtoms` clear +
+`AnimMetaData_SkelControl` / `AnimMetaData_SkelControlKeyFrame` cleanup on `MetaDataSkelControlList`), `CAMERA`
+(`StopCameraAnim` base vs `WillowAnimNodeSequence` override), `ADDITIVE_AUTO_NAME_ISSUING` (unconditional `"Add_None"` +
+`SetAddAnim`) and `ADDITIVE_LINKUP` (`AnimSet.GetMeshLinkupIndex` building `LinkupCache` / `BoneToTrackTable` /
+translation flags), `set_active_child` (`AnimNodeBlendList.SetActiveChild` shared by all 20 subclasses +
+`AnimNodeSlot.SetTargetAnim` shared by all 4 subclasses including `OnAnimEnd`), `ENTRY_WEIGHTS`
+(`AnimNodeSpecialMoveBlend` / `WillowAnimNode_WeaponRecoil` per-bone entry weight builder), and a complete 59-class
+`Engine.AnimNode` census across all nine cooked code packages (46 classes mapped to existing A-H/Slot with
+`WillowAnimNode_AddCameraBone` builder override, plus 13 classes across 12 dedicated Engine/WillowGame `InitAnim`
+overrides including `AnimNodeCrossfader` -> B). No code changed, so no measured number moved. UNVERIFIED in game.
+Decision `2026-12-05-35`.
+
 **ANALYST-BODY-COMPOSITION-GAPS (2026-12-05, pc-hummer, docs only, on docs/native-body-composition-gaps from main
 ef0b55b3):** AI-assisted (Antigravity). NATIVE_BODY_COMPOSITION_GAPS.md resolves all remaining analyst evidence gaps in
 `crates/ow-world/src/world/body_composition.rs` (runtime refusals remain on `main` awaiting implementation): (1)
@@ -457,6 +698,263 @@ idempotent duplicate provider registration, `ProcessReplicatedBehaviorConsumerSt
 step, and direct confirmation of `DefaultHitRegion` list membership and
 `StanceTypeDefinition.GetBehaviorProviderDefinition`). No code changed, so no measured number moved. UNVERIFIED in
 game. Decision `2026-12-04-48`.
+
+**ANALYST-BLEND-SETTERS-AND-SKELMESH-GAPS (2026-12-05, pc-hummer, docs only, on
+docs/native-blend-setters-and-skelmesh-gaps from main ef0b55b3):** AI-assisted (Antigravity).
+NATIVE_BLEND_SETTERS_AND_SKELMESH_GAPS.md documents clean-room contracts for a follow-up implementation lane covering
+the 7 listed behavioural `NotRead` stops in `crates/ow-world/src/world/blend_setters.rs` (6 of 8 sites; 2
+`FIND_NOT_LOADED` loader guards stay unchanged) and `crates/ow-world/src/world/skeletal_mesh.rs` (1 of 8 sites,
+`ATTACHED` row 9; 7 residency and LOD-entry schema guards stay unchanged; docs-only, runtime refusals remain on `main`
+awaiting implementation): (1) `AnimNode.FindAllAnimNodes` `NO_TICK_LIST` fallback via pre-order depth-first `GetNodes`
+across all 59 `AnimNode` subclasses (2 implementations: leaf `AnimNode` and recursive `AnimNodeBlendBase`); (2)
+`AnimNodeBlend.SetBlendTarget` across all 9 subclasses (3 native bodies: base, additive/per-bone setting
+`Children[0].Weight = 1.0`, and `WillowAnimNode_Simple` switching on `bAdditive`), all 6 script registration keys,
+editor-mode global flag confirmed `false` in shipping game (`NOT_RENDERED_FLAG`), and non-null `SkelComponent` check on
+`bSkipBlendWhenNotRendered`; (3) `AnimNodeBlendList.SetActiveChild` across all 20 subclasses (1 shared native body)
+including `bPlayActiveChild` -> `AnimNodeSequence.ReplayAnim()` -> `PlayAnim(bLooping, Rate, 0.0)` across all 5
+`AnimNodeSequence` subclasses; and (4) `SkeletalMeshComponent.SetSkeletalMesh` scoped reattach guard no-op when
+`ActorComponent.Scene` is zero even when `bAttached` is true (`LayerAbsent("the render scene")` when `Scene` is
+non-zero). No code changed, so no measured number moved. UNVERIFIED in game. Decision `2026-12-05-39`.
+
+**ANALYST-SKEL-BOUNDS-AND-RENDER-HOOKS-GAPS (2026-12-05, pc-hummer, docs only, on
+docs/native-skel-bounds-and-render-hooks-gaps from main ef0b55b3):** AI-assisted (Antigravity).
+NATIVE_SKEL_BOUNDS_AND_RENDER_HOOKS_GAPS.md documents clean-room contracts for a follow-up implementation lane to close
+the listed behavioural `NotRead` stops in `crates/ow-world/src/world/skeletal_bounds.rs` (8 of 9 listed sites resolved
+or reclassified; Hub port guard `TEMPLATE` kept until `new` applies templates) and
+`crates/ow-world/src/world/render_hooks.rs` (4 of 11 listed sites resolved or reclassified; 7 VM loader/setup guards
+kept unchanged; runtime refusals remain on `main` awaiting implementation): (1) `Engine.SkeletalMeshComponent` bounds
+update and local-to-world transform: `SLEEPING` unread check identified as `WorldInfo.bBegunPlay`
+(`LayerAbsent(BOUNDS_LAYER)` when sleeping); `SKIP_POSE` reclassifies to `LayerAbsent(BOUNDS_LAYER)`; `DETAIL_MODE`
+compares against the engine global detail-mode setting (default PC `DM_High` = 2); `HIDDEN_NO_MESH` dereferences
+`SkeletalMesh` unchecked (`VmError::Script`); Source b `PARENT_ROOT` adds `ParentAnimComponent.RootBoneTranslation`;
+full `WORLD_TRANSFORM` local-to-world and bounding-box transform maths read (`PrePivot`, `Absolute*`,
+`M_comp * M_parent`, `bRemoveRootBoneScale`, `bForceRawOffset`, `SkeletalMesh.Origin`/`RotOrigin`); `PER_BONE` KDOP
+union read (`LayerAbsent`); (2) `Engine.Pawn.IsPlayerPawn` 21-class census (2 native bodies: `WillowPlayerPawn` true,
+all other 20 `Pawn` subclasses check non-null `Controller` with `bIsPlayer` true); (3)
+`Engine.PlayerController.UsingFirstPersonCamera` 7-class census (2 native bodies: `WillowPlayerController` /
+`WillowPendingLevelPlayerController`, and base checking `Engine.LocalPlayer` `Player` with null `PlayerCamera` or
+`CameraStyle` `'FirstPerson'`); and (4) hook 3 `STATIC_LIGHTMAP` reclassified to
+`LayerAbsent("a static mesh component's LOD lightmap data")`. No code changed, so no measured number moved. UNVERIFIED
+in game. Decision `2026-12-05-42`.
+
+**ANALYST-PLAYER-PAWN-TAIL-AND-PAWN-DATA-GAPS (2026-12-05, pc-hummer, docs only, on
+docs/native-player-pawn-tail-and-pawn-data-gaps from main ef0b55b3):** AI-assisted (Antigravity).
+NATIVE_PLAYER_PAWN_TAIL_AND_PAWN_DATA_GAPS.md supplies clean-room evidence for a follow-up Off implementation closing
+the listed behavioural `NotRead` gaps across `crates/ow-world/src/world/player_pawn_tail.rs` (14 listed mentions, 5
+runtime sites; 2 loader/residency `NOT_LOADED` guards kept) and `crates/ow-world/src/world/pawn_data.rs` (11 listed
+mentions, 6 runtime sites; runtime refusals remain on `main` awaiting implementation): (1) complete 160-class
+`ActorComponent` rigid-body census in `WillowGame.WillowPawn.InitializeRBPhysics` (137 exact no-ops across all 64
+non-primitives, 4 `ApexComponentBase`, `InstancedStaticMeshComponent`, and 68 shape-less `PrimitiveComponent`s; 8
+`SkeletalMeshComponent` subclasses sharing one skeletal rule; 15 body-creating primitive classes across
+`StaticMeshComponent` 6, `NxForceFieldComponent` 6, `BrushComponent` 1 using `BlockRigidBody` and
+`CachedPhysBrushData.CachedConvexElements`, `TerrainComponent` 1, `LandscapeHeightfieldCollisionComponent` 1 mapping to
+exact no-op guards or `LayerAbsent`); (2) skeletal cloth step confirmed `SkeletalMesh.bClothMetal` and an exact no-op
+inside `InitializeRBPhysics` because `ClothSim` is `None`, plus `Attachments` check (`bAttached` only, reclassifying
+`UNRECORDED_ATTACHMENT` to `LayerAbsent`); (3) world initialization confirmed as `WillowGlobals` setup caller,
+pending-kill flag confirmed as existing-manager filter (`Transient` outer and GC root set), and
+`GetPlayerPawnDataManager()` confirmed as a plain field read returning `None` when unset (`NATIVE_PAWN_DATA.md` open
+questions 1–2); (4) `FindAlreadyLoadedObject` (in-memory `Core.Object` lookup, null outer scope, subclass matching
+enabled) and full `LoadPlayerPawnData` / `LoadDataPackage` family read (empty `""` returns `None`, single-segment
+partial path matches `Outer == None` only, non-`Transient` dotted path skips outerless runtime objects, unloaded package hit maps to
+`LayerAbsent` or `None`, closing open question 3). No code changed, so no measured number moved. UNVERIFIED in game.
+Decision `2026-12-05-46`.
+
+**ANALYST-MAPLOAD-GAPS (2026-12-05, pc-hummer, docs only, on docs/native-mapload-gaps from main ef0b55b):**
+AI-assisted (Antigravity). NATIVE_MAPLOAD_GAPS.md supplies clean-room evidence for a follow-up Off implementation
+auditing the 30 listed `NotRead` / `not_read` mentions (23 runtime sites) across
+`crates/ow-world/src/world/mapload/game_info.rs`, `player.rs`, `bringup.rs`, and `mapload.rs` (runtime refusals remain
+on `main` awaiting implementation): covers world game-info setup (`NM_Client`/demo-client gate, `GAME=` and
+`GameInfoClassAliases`, then `DefaultGameType`, then `DefaultGame`/`DefaultServerGame`, then `Engine.GameInfo`,
+`SetGameType` receiver = candidate game class CDO, zero subclass overrides in cooked UPKs), game INI rules
+(`BaseGame.ini`, then `DefaultGame.ini`, then `WillowGame.ini` override, quotes/escapes, `+`/`-`/`.`/`!` operators,
+last-wins duplicates, `game-ini:` lookup), local-player and world play-actor spawn (`ROLE_SimulatedProxy`, `NM_Client`
+branch, overwrite existing `Actor`, empty-error `Login == None`, scripted `Engine.LocalPlayer.GetUniqueNetId`), world
+begin-play, actor play-initialization, and actor initialization routing (`bResetTime = true`, `bSkipStatic = false`,
+`NM_Client` pass, `Engine.PhysXLevel` `bLoadIfPhysXLevel0/1/2` filter, pending-kill flag and `DefaultPhysicsVolume`,
+`WillowGame.WillowGameInfo.PreBeginPlay` `Hardcore` no-op, level actor-list sort, and cooked `Engine.Level` tail order
+through `NavListStart..PylonListEnd`), and reclassifies remaining engine-subsystem / loader pending items from `NotRead`
+to `LayerAbsent`. No code changed, so no measured number moved. UNVERIFIED in game. Decision `2026-12-05-49`.
+
+**ANALYST-INVENTORY-DEFINITION-GAPS (2026-12-05, pc-hummer, docs only, on docs/native-inventory-definition-gaps from main 36afe7232):**
+AI-assisted (Antigravity). NATIVE_INVENTORY_DEFINITION_GAPS.md settles all ten remaining `NotRead` sites in
+`crates/ow-inventory/src/definition.rs` (zero `NotRead`s remaining in that module) from whole-package and
+whole-executable class censuses (15 native `Engine.WillowInventory` classes, 12 native plus 3 script-only
+`Engine.WillowInventoryDefinition` classes, zero script overrides across all 9 cooked script UPKs):
+(1) `GetInventoryDefinition` and `GetManufacturer` dispatch by most-specific ancestor (`WillowWeapon` descendants
+read `DefinitionData.WeaponTypeDefinition`/`ManufacturerDefinition`, `WillowItem` descendants read
+`DefinitionData.ItemDefinition`/`ManufacturerDefinition`, and `Engine.WillowInventory`, `Engine.Weapon`, and any
+other non-weapon/non-item descendant return null with no diagnostic in Off; missing weapon/item `DefinitionData`
+layout is a schema data error); (2) `ComputeMonetaryValue` delegates definition lookup to `GetInventoryDefinition`
+(null yields `0`), validates `Engine.WillowInventoryDefinition` and scalar `MonetaryValue`/`FormOfCurrency` schema
+before hydration or evaluation, truncates via the PC x86-32 signed 32-bit float-to-int rule (NaN, infinities, and out-of-range
+floats yield `-2,147,483,648`), and applies the fixed 13-entry currency cap directly to the raw `FormOfCurrency`
+byte (`0` caps at `99,999,999`, `1` at `500`, `2` through `12` at `999`, and `13` including `CURRENCY_MAX` through
+`255` return `0` unconditionally, shared with `GetCappedCurrencyAmount`); (3) `GetInventorySpaceRequirement` returns
+`1` on null definition, `0` on `MissionItemDefinition` and descendants, `0` if `bPlayerUseItemOnPickup` or
+`bAIUseItemOnPickup` is true else `1` on `UsableItemDefinition` (including `UsableCustomizationItemDefinition`,
+hydrating unloaded definitions after scalar-bool preflight; `bUseCoopRange` not checked), and `1` on all other
+`Engine.WillowInventoryDefinition` classes (shared with `Engine.WillowInventoryDefinition.GetInventorySpaceRequirement`).
+Notes cooked base class path `Engine.WillowInventoryDefinition` (`Engine.WillowInventoryDefinition.ECurrencyType`).
+No code changed, so no measured number moved. UNVERIFIED in game. Decision `2026-12-05-53`.
+
+**ANALYST-VM-STATES-GAPS (2026-12-05, pc-hummer, docs only, on docs/native-vm-states-gaps from main 36afe7232):**
+AI-assisted (Antigravity). NATIVE_VM_STATES_GAPS.md retires all nine remaining `NotRead` call sites in
+`crates/ow-vm/src/states.rs` (zero `NotRead`s remaining in that module): (1) confirms all 32 hardcoded probe names
+(indices `300` through `331`) in `Borderlands2.exe` match the public UE3 table verbatim, with `Enable`/`Disable`
+treating every id `300` through `331` uniformly as one mask position (`All` at `331` has no wildcard behavior);
+(2) makes `GotoState('Auto')` total by removing the unreachable legacy branch and all four remaining `auto_state_off`
+refusals (testing the class's own auto flag value `2` first to short-circuit to no state, walking each class's
+`State` exports in engine `first_child` through `next_field` order — verified identical to descending export-index
+order across 36 of 36 multi-state classes in `Engine.upk` and `WillowGame.upk` — falling back to no state when none
+is found, returning `VmError::Decode` for unreadable class bodies, and treating synthetic classes without a package
+export as having the own flag clear); (3) settles non-authority actor state code (`Engine.Actor.ProcessState` skips both
+latent polling and state code as a silent no-op at step entry when `Role` is below `3` and the active state node
+lacks `STATE_Simulated` value `4`; all 166 cooked states carry only flag values `0`, `2`, `4`, or `6`); and
+(4) settles `PushState`, `bInitialized` gate clear, and latent calls inside `foreach` of state code (native
+iterators and `DynArrayIterator` finish synchronously inside one top-level `ProcessState` statement without mid-loop
+yields; at outermost `IteratorPop`, `StateStack[orig_stack_len].code` is patched to the post-loop statement if a
+push occurred, `fr.code` commits to the post-loop statement if unmoved, and standard destroyed/gate/moved/latent
+checks run once cleanly). No code changed, so no measured number moved. UNVERIFIED in game. Decision `2026-12-05-56`.
+
+**ANALYST-PAWN-INTERFACE-GAPS (2026-12-05, pc-hummer, docs only, on docs/native-pawn-interface-gaps from main
+36afe7232):** AI-assisted (Antigravity). `NATIVE_PAWN_INTERFACE_GAPS.md` records a complete 193-class class-hierarchy
+census across the nine cooked script packages and supplies clean-room `QueryInterface` behavioral contracts analyzing
+all 16 listed `NotRead` stops in `crates/ow-combat/src/pawn_interface.rs` (8) and
+`crates/ow-combat/src/pawn_interface/read_only.rs` (8) (docs-only; runtime refusals remain on `main` awaiting an
+implementer PR), plus a read-only form for `Engine.ActorComponent` and the previously undiscovered
+`WillowGame.WillowWeaponPawn` override: (1) all 160 `ActorComponent` classes share one read-only contract (retiring
+`COMPONENT_RULE_CLASSES`; keeping the unattached-AI-component guard reclassified from `NotRead` to `NotPorted` across
+the `AIComponent` subtree); (2) all 12 `Controller` classes are covered (`MyWillowPawn` on `WillowMind` and
+`WillowPlayerController`, `Pawn` on the other 8 native classes; `WillowPlayerController` adds an exact
+`WillowGame.IWeatherBehavior` fallback via `Controller.Pawn` or `Vehicle.Driver`; retiring `Engine.PlayerController`
+`NotRead`, `OPEN_ANSWERS`, and `ClassPolicy`); (3) all 21 `Pawn` classes are covered (`WillowAIPawn` `PlayerMaster` for
+exact `WillowGame.IPlayerMaster`; `WillowVehicle` `IAnimBehavior` via `Mesh` and AI-controlled `IAIInterface` via
+`Controller` with `Pawn` fallback; `WillowWeaponPawn` exact `Engine.IBalancedActor` via `MyVehicle` without `Pawn`
+fallback); and (4) unloaded handle and undefined/unresolved interface-layout refusals are reclassified from `NotRead` to
+`NotPorted`. Zero code changed, so no measured number moved. UNVERIFIED in game. Decision `2026-12-05-57`.
+
+**ANALYST-HOLDS-AND-FUNC-NAME-GAPS (2026-12-05, pc-hummer, docs only, on docs/native-holds-and-func-name-gaps from main
+36afe7232):** AI-assisted (Antigravity). `NATIVE_HOLDS_AND_FUNC_NAME_GAPS.md` supplies clean-room behavioral contracts
+analyzing all 15 listed `NotRead` stops across `crates/ow-vm/src/func_name.rs` (3) and `crates/ow-combat/src/holds.rs`
+(12) (docs-only; runtime refusals remain on `main` awaiting an implementer PR): (1) `Core.Object.GetFuncName()` returns
+`'None'` (`NameId::NONE`) with no active script frame, returns the running state's leaf name inside state code, and
+fails with a script error on an undeclared synthetic `FuncId`; (2) all native hold releases (`ReleaseMovement`,
+`ReleaseDemigod`, `ReleaseGod`, `ReleaseDialog`, `ReleasePhaseLock`, `ReleaseHeadLook`, `ReleaseTarget`) preserve
+relative order of all remaining entries while removing every matching `(HoldName, Tag)` pair; (3)
+`AIComponent.HoldMovement`'s side effect on a newly appended pair checks `Owner` via `GetAController`
+(`Engine.Controller`), reads base `Controller.Pawn`, and zeroes `Pawn.Velocity` and `Pawn.Acceleration` to
+`(0.0, 0.0, 0.0)` after write-free preflight; (4) complete 9-UPK censuses prove all 5 `AIComponent` classes share
+identical hold behaviors and resolve all 56 non-`Pawn` classes with `MyWillowMind` (documenting
+`WillowGame.ActionSkill.QueryInterface`, which delegates to `MyWillowPawn` on `Engine.IWorldBody` or when `Actor`'s
+plain answer declines); and (5) unloaded handle, class-default template-component, and direct non-`Off`
+`apply_hold_behavior` guards are reclassified from `NotRead` to `NotPorted`. Zero code changed, so no measured number
+moved. UNVERIFIED in game. Decision `2026-12-05-60`.
+
+**ANALYST-ATTR-EVAL-GAPS (2026-12-05, pc-hummer, docs only, on docs/native-attr-eval-gaps from main 36afe7232):**
+AI-assisted (Antigravity). `NATIVE_ATTR_EVAL_GAPS.md` supplies clean-room behavioral contracts analyzing all 13 listed
+`NotRead` stops in `crates/ow-attr/src/eval.rs` (docs-only; runtime refusals remain on `main` awaiting an implementer
+PR): (1) every native read walk over `ValueResolverChain` (`GetValue`, `GetBaseValue`, `GetValueFromContext`,
+`GetBaseValueFromContext`, `GetValues`, `GetBaseValues`) skips null entries and continues with the running value
+unchanged (retiring all 4 read-path `None` `NotRead`s and keeping `walk_set_base_value` in lockstep with
+`preflight_set_base_value`); (2) across all nine cooked script packages, `Engine.AttributeDefinitionMultiContext` extends
+`AttributeDefinitionBase` (not `AttributeDefinition`, zero subclasses) and `Engine.AttributeMultiContextResolver` has
+only two classes (`AttributeMultiContextResolver` no-op and `WeaponAttributeMultiContextResolver`, which resolves a
+`Controller` via base `Controller.Pawn` or uses a `Pawn` directly and appends `Weapon` and, only when `Weapon` is set,
+`OffHandWeapon`); `ResolveContexts` returns empty without running `ContextResolverChain` when `MultiContextResolver` is
+absent and otherwise runs `ContextResolverChain` first, while passing an `AttributeDefinitionMultiContext` to
+single-value `GetValue` / `GetBaseValue` returns `BadData`; and (3) `load_free_refusal`, `slotless_refusal`, `resident`,
+and `refuse_unloaded` (`PREFLIGHT_UNLOADED`) are reclassified from `NotRead` to `NotPorted`. Zero code changed, so no
+measured number moved. UNVERIFIED in game. Decision `2026-12-05-63`.
+
+**ANALYST-CLASS-ROUTE-GAPS (2026-12-05, pc-hummer, docs only, on docs/native-class-route-gaps from main 36afe7232):**
+AI-assisted (Antigravity). `NATIVE_CLASS_ROUTE_GAPS.md` supplies clean-room rules addressing the 11 recorded runtime
+`NotRead` call sites in `crates/ow-world/src/world/class_route.rs`: (1) `GBXDefinition.GetDefinition` uses
+`IsA(DefinitionClass)` (non-exact class match) in both its in-memory any-package lookup and object-by-name loader
+(admitting subclasses, skipping unrelated live objects, and returning `None` without loading unrelated exports via
+`DefStore::holder_class`), resolves bare names in memory across all packages (newest-first hash order; `None` if absent
+without disk load), and splits on fixed delimiter `"."` in Step 3 (package load + retry, returning `None` when
+`DefStore` misses); (2) `WillowPlayerPawnDataManager.LoadPlayerPawnDataAsync` looks up bare paths in memory with a null
+outer (matching only top-level objects with absent `Outer`, else exact no-op), queues asynchronous package loading
+(with `"_SF"` under seek-free loading when the editor flag is false in shipping builds) on dotted-path misses
+(reclassified from `NotRead` to `NotPorted`), dispatches callbacks via
+`PlayerContext.QueryInterface(IStreamingDataEvent)` (clean no-op on `None`), and treats wrong `RunStreamingDataEvent`
+parameter shapes as `VmError::Script`. Zero code changed, so no measured number moved. UNVERIFIED in game. Decision
+`2026-12-05-65`.
+
+**ANALYST-PARTICLE-ACTIVATION-GAPS (2026-12-05, pc-hummer, docs only, on docs/native-particle-activation-gaps from
+main 36afe7232):** AI-assisted (Antigravity). `NATIVE_PARTICLE_ACTIVATION_GAPS.md` analyzes the 14 listed `NotRead`
+stops in `crates/ow-inventory/src/attach_mesh/particle_activation.rs` (docs-only; runtime refusals remain on `main`
+until an implementer PR lands; `ParityMode::Reference` remains unbound): (1) `StopAudio` `LoopingAkPlayingInfo` playing
+test requires both `SourceComponent != None` and `AkPlayingId != 0` before querying the audio component (retiring
+`LOOPING_UNREAD`; either half alone is not playing, `StopLoopingAudioEvent` only posts when playing, and `destroyed`
+skips reading `Template`); (2) `SetTemplate` PhysX swap calls single-hop `EffectiveParticleSystemAfterPhysXMutator()`
+against `EngineObject.PhysXLevel` (0, 1, or 2, reusing `ow-world`'s `physx_level`; `LayerAbsent` when `EngineObject` is
+absent); (3) `ConditionalUpdateComponent` (`bAttached && bNeedsReattach`), `BeginDeferredReattach` /
+`BeginDeferredUpdateTransform` owned static/tick-disabled update (excluding `destroyed` and template/CDO owners),
+ownerless `BeginDeferredReattach` (no-op when `!bAttached && !destroyed` even with non-zero `Scene`), and
+`ParticleSystemComponent.UpdateTransform` (no-op when `!bIsActive`) are specified as behavioral contracts and
+reclassified to `NotPorted` where unported; (4) unloaded/failed/stand-in residency guards reclassify to `NotPorted`, and
+missing `ParticleEngineFlags` reclassifies to `LayerAbsent` (with all nine engine session/render settings and
+`ParticleSystemLODMethod` / `EDetailMode` enum values verified); (5) `SetTemplate(None)` and `ActivateSystem` with
+`Template == None` are specified in full. No code changed, so no measured number moved. UNVERIFIED in game. Decision
+`2026-12-05-68`.
+
+**ANALYST-PLACEMENT-AND-ENCROACHMENT-GAPS (2026-12-05, pc-hummer, docs only, on docs/native-placement-and-encroachment-gaps from main 36afe723):**
+AI-assisted (Antigravity). NATIVE_PLACEMENT_AND_ENCROACHMENT_GAPS.md closes the 16 listed runtime `NotRead` stops
+across `crates/ow-world/src/placement.rs` (10) and `crates/ow-world/src/placement_encroachment.rs` (6): (1) confirms
+only 3 `GetBoundingCylinder` implementations exist across all 322 `Engine.Actor` class tables (`NavigationPoint`
+subtree 21, `Pawn` subtree 19, `Actor` default 282), closing full-hierarchy dispatch; (2) reads the world multi-line
+sweep check's two-key unstable-sort comparator (ascending `Time`, then `bStartPenetrating` true before false, then `0`);
+(3) reads `Engine.Terrain` / `Engine.LandscapeProxy` trace filtering (terrain trace flag `8192` only) and
+`Volume`/`BlockingVolume`/`PhysicsVolume` `bPawnsOnly` (source is `Pawn`; `Volume` also checks `bBlockProjectiles` vs
+`Projectile`); (4) identifies the `bNoCollisionFail` and `bCollideActors` branch as an actor touch-overlap scan
+(`FindTouchingActors`) plus `bDeleteMe` check (not relocation); (5) identifies the pre-encroachment component loop as
+component conditional begin-play (empty no-op on 143 of 155 component classes; 4 override families only); (6) settles
+the encroachment `MOVE_STEP` gate (encroacher predicate: `bCollideActors` and
+`PHYS_Interpolating`/`PHYS_RigidBody`/`bCollideAsEncroacher`), removes `LEVEL_PART` (no level BSP query in encroachment
+checking), reads the actor encroachment query, overlap test (2 bodies), blocking test (5 bodies), encroacher push, and
+`EncroachingOn`/`RanInto`/`UnTouchActors`/`BeginTouch`/`EncroachedBy` pipeline, and reclassifies the listed host
+residency, stand-in, and unported spatial-collision boundaries to `NotPorted`. No code changed, so no measured number
+moved. UNVERIFIED in game. Decision `2026-12-05-73`.
+
+**ANALYST-VM-INTERP-EVAL-GAPS (2026-12-05, pc-hummer, docs only, on docs/native-vm-interp-eval-gaps from main 36afe723):**
+AI-assisted (Antigravity). NATIVE_VM_INTERP_EVAL_GAPS.md closes all **14** remaining runtime `NotRead` stops in
+`crates/ow-vm/src/interp/eval.rs` (0 `NotRead` remaining): (1) `Core.Object.GotoLabel` in a non-state function
+(`eval.rs:596`) evaluates the label, updates only the receiver's `StateFrame` (no-op if absent, moves cursor on match,
+clears cursor on miss), logs on miss, and continues the calling function at the next statement; (2)
+`NEW_TEMPLATE_OTHER_CLASS` (`eval.rs:1274`) — property initialization has no shipping runtime class check and copies up
+to the template class's property size before resetting transients from the new class default, so Off implements strict
+superclass templates directly and marks strict subclass or unrelated templates `NotPorted` (avoiding native buffer
+overflow UB); (3) `NEW_CONFIG` (`eval.rs:1306`) — post-constructor configuration and localization loading are pure
+no-ops on `CLASS_PerObjectConfig` (bit 10) unless `CLASS_Config` (bit 2, with `CPF_Config` properties) or
+`CLASS_Localized` (bit 5) is set, in which case reading external `.ini` / `.int` files is `NotPorted`; (4)
+`NEW_COMPONENT_INSTANCING` (`eval.rs:1350`) — full component-template instancing, per-property-kind handlers (plain
+`ObjectProperty` no-op; `CPF_Native` bit 12 skipped), and subobject instancing graph lookup read (non-owned external
+components preserved unchanged, `DistributionFloat` / `DistributionVector` cleared to `None`, owned subobjects
+instanced recursively with deduplication map; unported native component overrides or staged recursion are `NotPorted`);
+and (5) all 4 engine-native stand-in class sites (`eval.rs:133`, `894`, `1559`, `1587`) and 6 unloaded/undecoded
+residency sites (`eval.rs:1200`, `1206`, `1268`, `1271`, `1296`, `1347`) are host-boundary `NotPorted` stops, not
+unread native rules. No code changed, so no measured number moved. UNVERIFIED in game. Decision `2026-12-05-76`.
+
+**ANALYST-PHASELOCK-TARGET-AND-ACTOR-TRACE-GAPS (2026-12-05, pc-hummer, docs only, on
+docs/native-phaselock-target-and-actor-trace-gaps from main 36afe723):** AI-assisted (Antigravity).
+NATIVE_PHASELOCK_TARGET_AND_ACTOR_TRACE_GAPS.md documents the **19** recorded runtime `NotRead` stops across
+`crates/ow-combat/src/phaselock_target.rs` (**10/10**) and `crates/ow-world/src/world/actor_trace.rs` (**9/9**): (1)
+`phaselock_target.rs` — exhaustive 47-table `ITargetable` census (only `Pawn`, `WillowProjectile`, and
+`WillowInteractiveObject` families); `IsAutoAimTarget` checks `bHidden`/`bAutoAimTarget` before `DrivenVehicle`, then
+runs the exact `IsAttachedRiderSeat` (`WillowWeaponPawn`) and `DisplayHealthBarForPassenger` (`WillowVehicle` /
+`WillowWeaponPawn`) checks across all 9 `Vehicle` subclasses; `WillowPawn.GetTargetableLocation` queries socket
+`"SnapZoom"` on `Mesh`, immediately falling back to `Location + (0, 0, BaseEyeHeight)` when `Mesh.SkeletalMesh == None`
+(with non-null `SkeletalMesh` socket lookup `NotPorted`); `WillowGame.BodyClassDefinition.GetCloakBody` has no cycle
+guard in the binary, reclassifying cycle/missing-field/non-`Pawn` guards to `NotPorted`; (2) `actor_trace.rs` —
+exhaustive 322-class `Engine.Actor` controller-lookup scan resolves T3 across all `Actor` classes (10 `Controller`
+classes trace as `Pawn` when non-null, 312 other `Actor` classes trace as themselves); all 12 mapped `ExtraTraceFlags`
+bits, inactive `BulletListenerSource` no-op, active bullet-listener dispatch, and `HitInfo` miss layout (`Item = -1`,
+`LevelIndex = -1`, `PhysMaterial` falling back to the engine's `DefaultPhysMaterial`) resolve T2; BSP `WorldInfo` hit
+identity and shortening scale resolve T6; `Terrain` bit `8192`, `Volume.bPawnsOnly`, and bidirectional `Owner`-chain
+exclusion (`NATIVE_FLOOR_TRACE_FLAGS.md`) resolve T7; and residency, `BAD_QUERY`, `LEVEL_SWEEP`, `STAND_IN_PART`, and
+`BAD_BOUNDS` reclassify to `NotPorted`. No code changed, so no measured number moved. UNVERIFIED in game. Decision
+`2026-12-05-78`.
 
 **ANALYST-ADD-HIT-LOCATION (2026-12-05, pc-hummer, docs only, on docs/native-add-hit-location from main ef0b55b3):**
 AI-assisted (Antigravity). NATIVE_ADD_HIT_LOCATION.md supplies clean-room evidence for follow-up Off implementations on
