@@ -60,6 +60,61 @@ A lane adds its row directly under the next line, above the newest row, in the f
 
 Update this file in the commit that changes a number. Paste real output in reports; do not copy these numbers.
 
+**HEADLESS-OFF-SLICE-GATE-14-OF-14 (2026-12-05, pc-hummer, Runner R JOB 152, on main 1e0281e / PR #996):** AI-assisted
+(Antigravity). Baseline recorded on `main` (`1e0281e97a38858e1783f10b6a77bc98ed9d948c`, after 60 PRs landed through
+`#996`). Automated build and tests: `cargo build --workspace` and `cargo build --release -p ow-cli` exited 0 (0
+warnings); `cargo test --workspace --no-fail-fast`: 4,558 passed / 0 failed / 59 ignored; `tests/crate_edges_test.py`:
+19/19 OK; `tools/verify_packages.py --reader target/release/ow-package.exe`: 9/9 packages, 3,339/3,339 class bodies
+exact (verified on Runner R JOB 151 `#889`, unchanged in `#996`); `ctest` not run on Runner R (`build/` is not
+configured there). Runtime (headless host): installed Off strict `--slice-gate` x2 under `tools/ue_lock.ps1` exited 0 /
+0, 14/14 ok (`L1` to `L14`), 0 notyet, 0 errors, `X = 14.000/14 = 100.0%`, `dup/twice = 0`, `rerun diff = 0`. Visual
+and real-game parity: not run (UNVERIFIED in the running game; the passing headless host gate is not real-game parity).
+
+**ANALYST-COMPONENT-ATTACH-SKELETAL-AND-TREE-GAPS (2026-12-05, pc-hummer, docs only, on
+docs/native-component-attach-skeletal-and-tree-gaps from main 46d458852):** AI-assisted (Antigravity). Analyst Batch 2
+of 2: NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md documents the 44 listed literal `NotYet::not_read` sites across
+10 simulation-engine files (`ow-inventory` `attach_mesh.rs`, `particle_activation.rs`, `pickup_particles.rs`,
+`pickup_rb.rs`, `psc_color.rs`, `equip/particle_effect.rs`; `ow-world` `bone_transform.rs`, `collision_setters.rs`,
+`component_setters.rs`, `tree_lookup.rs`) on `origin/main` `46d458852` (analysis complete; runtime refusals remain on
+`main` awaiting Off implementer lanes): (1) `SkeletalMeshComponent.HideBoneByName` updates reflected
+`BoneVisibilityStates` (`2` explicit / `0` hidden-by-parent / `1` visible) and zeroes matching `SpaceBases` scale,
+touching PhysX only when `PhysBodyOption` is non-zero and `PhysicsAssetInstance` is present; `Actor.AttachComponent` on
+`bAttached` detaches first (removing from prior `Owner.Components` and handling nested `SkeletalMeshComponent.Attachments`
+plus `ParentAnimComponent` cleanup, or refusing nested skeletal detach as `LayerAbsent("scene detach")`); (2) immediate
+`conditional_update` reattach stops (`particle_activation.rs:362, 365`) run regardless of owner tick flags, while
+deferred `BeginDeferredReattach` (`REATTACH_OWNER`) and `BeginDeferredUpdateTransform` (`C2`) invoke
+`Owner.ForceUpdateComponents(false)` strictly on static or tick-disabled live non-template owners, and ownerless
+`REATTACH_SCENE` and `D` are pure scene/render proxy refreshes (`LayerAbsent` / `HeadlessPresentation`); (3)
+`ParticleSystemComponent` `StopAudio` requires non-null `SourceComponent`, non-zero `AkPlayingId`, and `IsPlaying`
+(`LOOPING_UNREAD` zero `AkPlayingId` is not playing), `PHYSX` is a rendering-tier config boundary, `SetTemplate(None)`
+resets and clears `bAcceptsLights` and `WarmupTime` without activate/reattach, and `ActivateSystem` with null `Template`
+skips delay/audio steps while updating `bIsActive`, `bHasBeenActivated`, and `LastRenderTime`; (4)
+`SpawnPickupParticles` calls `DestroyPickupParticles` when `PickupParticles` is null, loads
+`GD_AnemonePackageDef.ItemSetDef_Anemone` and reads `RainbowRarityLocatorStickOverride` on `RARITY_Rainbow`, and
+`InitializePickupForRBPhysics` `NO_ASSET` calls `InitializeRBPhysics` (`Actor.InitRBPhys`, default `LayerAbsent`, with
+the logged at-rest no-op strictly within decision `2026-12-04-32` R3's L5 `WillowItem` scope); (5) `ForceSkelUpdate`
+runs zero-dt `TickAnimNodes`, `TickMorphTargets`, `UpdateLOD`, `UpdateSkelPose`, and `ConditionalUpdateTransform` with
+temporary `LastRenderTime`, `SetActorCollision` `OWNER_STEP` calls `Owner.FindTouchingActors`
+(`LayerAbsent("spatial collision")`), and `FindAnimNode` (`GATHER`: depth-first pre-order `GetNodes`) and
+`FindSkelControl` (`FOREIGN`) perform zero `Outer` or copy-membership checks; (6) 16 pure residency/harness guards
+reclassify to `LayerAbsent`, and `FlagExpressionEvaluator` (`particle_effect.rs:222`, walking `FlagChain` /
+`FlagDefinition` / `TimeSeconds`) requires transitive residency and loaded-code preflight before reclassification.
+Workspace sanity census on `origin/main` `46d458852`: 1,114 non-comment `NotRead` calls across 204 production files. No
+code changed in this branch, so no measured number on `main` moved. Visual and real-game parity: not run (UNVERIFIED in
+the running game). Decision `2026-12-05-119`.
+
+**ANALYST-COMBAT-TIMERS-AND-RECENT-DAMAGE-GAPS (2026-12-05, pc-hummer, docs only, on
+docs/native-combat-timers-and-recent-damage-gaps from main 67c36a1af):** AI-assisted (Antigravity). Decision
+`2026-12-05-111` and verification record `docs/verification/NATIVE_COMBAT_TIMERS_AND_RECENT_DAMAGE_GAPS.md` analyze the
+14 listed literal `NotYet::not_read(...)` stops across three files on `67c36a1af` (docs only; Rust implementation and
+reclassification remain pending in follow-up implementer lanes):
+`crates/ow-combat/src/protection_timer.rs` (`L133`, `L144`, `L156`, `L201`, `L279`),
+`crates/ow-combat/src/recent_damage.rs` (`L254`, `L301`, `L306`, `L309`, `L314`), and
+`crates/ow-world/src/timers.rs` (`L212`, `L224`, `L258`, `L265`), plus 3 `NATIVE_INDEX.md` rows and cross-links in
+`NATIVE_DOWN_TIMERS.md`, `NATIVE_RECENT_DAMAGE_AND_LINK14_BLEED.md`, and `NATIVE_ENGINE_CORE.md`. Every binary-derived
+rule is `UNVERIFIED` in the running game (no bl-sdk session). No Rust code edited; docs gates (`decisions_index`,
+`leak_gate`, `git diff --check`, LF/BOM/7-pipe/hygiene, `merge-tree`) checked on `HEAD`.
+
 **ANALYST-VM-INTERFACE-INSTANCING-AND-PICKUP-SPAWN-GAPS (2026-12-05, pc-hummer, docs only, on
 docs/native-vm-interface-instancing-and-pickup-spawn-gaps from main 67c36a1a):** AI-assisted (Antigravity). New native
 verification note `NATIVE_VM_INTERFACE_INSTANCING_AND_PICKUP_SPAWN_GAPS.md` closes every remaining runtime `NotRead`
