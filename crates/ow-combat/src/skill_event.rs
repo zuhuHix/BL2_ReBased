@@ -38,6 +38,10 @@ use ow_vm::error::VmError;
 use crate::combat_music::bad;
 use crate::hit::bind;
 
+/// VM service recording the exact `FuncId` when THIS module installed `notify_skill_event_native`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct InstalledSkillEvent(pub FuncId);
+
 /// The record of the rule.
 pub const RECORD: &str = "docs/verification/NATIVE_CONTROLLER_LIST_AND_SKILL_EVENT.md (section 5)";
 /// The script function path bound in Off.
@@ -73,6 +77,9 @@ fn resident_with(vm: &Vm, o: ObjRef, what: &'static str) -> Result<(), VmError> 
 fn scalar_prop(vm: &Vm, o: ObjRef, name: &str, want: &str, fits: fn(&PropKind) -> bool) -> Result<PropId, VmError> {
     let class = vm.space.heap.get(o)?.class;
     let p = vm.space.prop(class, name).ok_or_else(|| bad(WHAT, format!("declares no {name}")))?;
+    if vm.parity == ParityMode::Off && vm.defs.is_skipped_or_inherited(&vm.space, o, p) {
+        return Err(NotYet::not_read(format!("{WHAT}: {name} was skipped when decoded"), RECORD).into());
+    }
     match vm.space.classes.decl(p) {
         Some(d) if d.array_dim == 1 && fits(&d.kind) => Ok(p),
         other => Err(bad(WHAT, format!("{name} is declared as {other:?}, not {want}"))),
@@ -293,10 +300,22 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
     if vm.parity != ParityMode::Off {
         return Ok(());
     }
+    let was_bound = vm
+        .find_function(NOTIFY_SKILL_EVENT)
+        .ok()
+        .is_some_and(|id| vm.is_bound_unaudited(id));
     let imp: NativeFn = Rc::new(notify_skill_event_native);
     bind(vm, NOTIFY_SKILL_EVENT, Rc::clone(&imp))?;
-    if vm.service::<NotifySkillEventBinding>().is_none() {
-        vm.add_service(NotifySkillEventBinding(imp))?;
+    if !was_bound
+        && let Ok(id) = vm.find_function(NOTIFY_SKILL_EVENT)
+        && vm.is_bound_unaudited(id)
+    {
+        if vm.service::<InstalledSkillEvent>().is_none() {
+            vm.add_service(InstalledSkillEvent(id))?;
+        }
+        if vm.service::<NotifySkillEventBinding>().is_none() {
+            vm.add_service(NotifySkillEventBinding(imp))?;
+        }
     }
     Ok(())
 }
