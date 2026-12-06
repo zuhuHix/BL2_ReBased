@@ -21,19 +21,18 @@ AI-assisted (Antigravity / Gemini 4 Neon). Analyst lane
 - **Clean room.** This lane edits documentation only (`ParityMode::Off` implementation awaits a
   follow-up lane; `ParityMode::Reference` remains unchanged).
 
-**Why it matters.** Following `ANALYST-MAYA-SKILL-TREE-GAPS` (PR `#888`), the only remaining
-unread native specs in `crates/ow-skills/` were the `NotRead` stops inside
-`crates/ow-skills/src/action_skill/flag_expression.rs` and
+**Why it matters.** The remaining unread native specs in `crates/ow-skills/src/action_skill/` were
+the `NotRead` stops inside `crates/ow-skills/src/action_skill/flag_expression.rs` and
 `crates/ow-skills/src/action_skill/special_move.rs`. This note supplies clean-room behavioural
 contracts for every remaining unread native behavior across both modules (runtime refusals remain
 on `main` until implemented).
 
-## Summary of target stops closed
+## Summary of target stops analyzed
 
 | Area | Current Rust stops (`crates/ow-skills/src/action_skill/`) | Natives / types settled | Confidence | Status |
 |---|---|---|---|---|
 | Part 1 (`flag_expression.rs`) | Lines `341, 394, 408, 420, 631, 642, 651, 714, 725, 736, 777, 833, 878, 888, 894, 907` | Timed tests (`FLAG_HasBeenTrueForXSeconds`, `FLAG_HasBeenFalseForXSeconds`) and opposite-timestamp zeroing; `IRuleEngineOwner` 9-UPK census (`GearboxMind` only); `IFlagProvider` across all 3 implementers (`RuleEngine` / `GearboxRuleEngine` read-only lookup vs `GearboxMind` / `WillowPlayerController` auto-create); all 6 `FlagValueResolver` subclasses (`RuleEngine`, `ObjectFunction`, `ObjectProperty`, `Multiple`, `FromContext`, `Transformed`); computed-flag + `ValueResolver` hand-off; `IsFalse` with neither field | high | UNVERIFIED |
-| Part 2 (`special_move.rs`) | Lines `238, 272, 681, 751, 758, 776, 873, 874, 898, 1024, 1027, 1030` | `SpecialMoveDefinition.IsLocalAuthority(None)`; `SetReplicatedSMData` across all 4 `SpecialMoveInterface` implementers (`GearboxPawn`, `WillowInteractiveObject`, `WillowVehicle`, `WillowPopulationPoint`); `NextSpecialMove` reverse-prepended queueing and `Stop` queue drain; completion callback missing-function no-op and zero-filled extra parameters; missing script events (`FindFunctionChecked`); `Owner == None` and `Owner != SMI` actor separation in `Play` and `Queue`; `Queue` unconditional `Role < ROLE_Authority` server forward | high | UNVERIFIED |
+| Part 2 (`special_move.rs`) | Lines `238, 272, 681, 751, 758, 776, 873, 874, 898, 1024, 1027, 1030` | `SpecialMoveDefinition.IsLocalAuthority(None)`; `SetReplicatedSMData` across all 4 `SpecialMoveInterface` implementers (`GearboxPawn`, `WillowInteractiveObject`, `WillowVehicle`, `WillowPopulationPoint`); `NextSpecialMove` reverse-prepended queueing and `Stop` queue drain; completion callback missing-function no-op and zero-filled extra parameters; missing script events (checked function lookup); `Owner == None` and `Owner != SMI` actor separation in `Play` and `Queue`; `Queue` unconditional `Role < ROLE_Authority` server forward | high | UNVERIFIED |
 
 ---
 
@@ -45,47 +44,36 @@ Questions 1–5) and closes every remaining unread native rule in
 
 ### 1.1 Timed flag tests (`FLAG_HasBeenTrueForXSeconds`, `FLAG_HasBeenFalseForXSeconds`) and flag timestamp rules (UNVERIFIED)
 
-Closes `flag_expression.rs:394` and fixes a timestamp-clearing discrepancy at
-`flag_expression.rs:833`.
+Closes `flag_expression.rs:394` and fixes a timestamp-clearing discrepancy at `flag_expression.rs:833`.
 
-**Observed native behavior:**
-
-1. **Threshold evaluation:** For `Rule.EFlagEvalType` values `2`
-   (`FLAG_HasBeenTrueForXSeconds`) and `3` (`FLAG_HasBeenFalseForXSeconds`),
-   `FlagExpressionEvaluator.Evaluate` evaluates `Rule.FlagEvalConditional.TimeSeconds`
-   (`AttributeInitializationDefinition.AttributeInitializationData`) with `ContextSource` to
-   obtain a float threshold before dispatching to either the store path or the definition path.
-2. **Timestamp clearing on state transitions (correction to `flag_expression.rs:833`):**
-   - When a flag transitions from `false` (`0`) to `true` (`1`): sets `Value = 1`, `Raised = 1`,
-     `Lowered = 0`, `RaisedTime = now`, **`LoweredTime = 0.0`**, and `Duration = 0.0`.
-   - When a flag transitions from `true` (`1`) to `false` (`0`) (both in explicit `SetValue` and
-     in timed-flag expiry): sets `Value = 0`, `Raised = 0`, `Lowered = 1`, `LoweredTime = now`,
-     **`RaisedTime = 0.0`**, and `Duration = 0.0`.
-   - When `SetValue` writes the same boolean value again: always clears `Duration = 0.0`; if
-     refresh is requested, updates `RaisedTime = now` (when true) or `LoweredTime = now` (when
-     false) without clearing the opposite timestamp.
-3. **Held-true and held-false elapsed time on an `Object.Flag` entry:**
-   - First runs timed-flag expiry: when `Value != 0` and `Duration > 0.0001`, if `now < RaisedTime`
-     or `now - RaisedTime > Duration` (strictly greater than `Duration`), lowers the flag using
-     the `true -> false` transition above (`LoweredTime = now`, `RaisedTime = 0.0`,
-     `Duration = 0.0`).
-   - **Time held true (`HasBeenTrueForXSeconds`):** if `Value != 0` and `now > RaisedTime`, the
-     elapsed time is `now - RaisedTime`; otherwise `0.0`. The test returns `true` when
-     `threshold <= elapsed_true_time` (so a threshold `<= 0.0` returns `true` even when
-     `elapsed_true_time == 0.0`, including on a false flag).
-   - **Time held false (`HasBeenFalseForXSeconds`):** after running the expiry check above, if
-     `Value != 0`, the elapsed false time is `0.0`; otherwise (`Value == 0`), if
-     `now > LoweredTime`, the elapsed false time is `now - LoweredTime`, else `0.0`. The test
-     returns `true` when `threshold <= elapsed_false_time`.
-4. **Definition-path dispatch for types `2` and `3`:**
-   - If `FlagDefinition == None`, `Context == None`, or `FlagDefinition.ValueResolver == None`:
-     returns `false` immediately with zero writes.
-   - Otherwise resolves `ContextResolverChain` to obtain the resolved context.
-   - If `FlagDefinition.EvaluationExpression` is non-`None`: evaluates `EvaluationExpression` on
-     the resolved context and hands the resulting boolean to `FlagDefinition.SetValue` (§1.5),
-     discarding the direct boolean return.
-   - Invokes `ValueResolver`'s `HasBeenTrueForXSeconds(FlagDef, resolved_context, threshold)` or
-     `HasBeenFalseForXSeconds(FlagDef, resolved_context, threshold)` method.
+- **Inputs:** `Rule.FlagEvalConditional` (`EvalType` `2` `FLAG_HasBeenTrueForXSeconds` or `3`
+  `FLAG_HasBeenFalseForXSeconds`, `TimeSeconds` `AttributeInitializationData`, `FlagDefinition`),
+  `ContextSource`, world time `now`, and target `Object.Flag` entry (`Value`, `Raised`, `Lowered`,
+  `RaisedTime`, `LoweredTime`, `Duration`).
+- **Observable results:**
+  - `TimeSeconds` is evaluated with `ContextSource` to a float `threshold` before dispatching to
+    either the store path or the definition path.
+  - **Held-true / held-false elapsed time on an `Object.Flag` entry:**
+    - Timed-flag expiry runs first: when `Value != 0` and `Duration > 0.0001`, if `now < RaisedTime`
+      or `now - RaisedTime > Duration` (strictly greater than `Duration`), the flag lowers via the
+      `true -> false` transition below (`LoweredTime = now`, `RaisedTime = 0.0`, `Duration = 0.0`).
+    - `HasBeenTrueForXSeconds`: `elapsed_true = (Value != 0 && now > RaisedTime) ? (now - RaisedTime) : 0.0`;
+      returns `threshold <= elapsed_true` (so `threshold <= 0.0` returns `true` even on a false flag).
+    - `HasBeenFalseForXSeconds`: after expiry, `elapsed_false = (Value == 0 && now > LoweredTime) ? (now - LoweredTime) : 0.0`;
+      returns `threshold <= elapsed_false`.
+  - **Definition-path dispatch for types `2` and `3`:** returns `false` immediately with zero writes
+    when `FlagDefinition == None`, `Context == None`, or `FlagDefinition.ValueResolver == None`.
+    Otherwise resolves `ContextResolverChain`, runs computed-flag `EvaluationExpression` ->
+    `FlagDefinition.SetValue` (§1.5) when `EvaluationExpression != None`, and returns
+    `ValueResolver.HasBeenTrueForXSeconds(FlagDef, resolved_context, threshold)` or
+    `ValueResolver.HasBeenFalseForXSeconds(FlagDef, resolved_context, threshold)`.
+- **Side effects and observable ordering constraints (timestamp clearing on state transitions, correcting `flag_expression.rs:833`):**
+  - `false -> true`: writes `Value = 1`, `Raised = 1`, `Lowered = 0`, `RaisedTime = now`,
+    **`LoweredTime = 0.0`**, `Duration = 0.0`.
+  - `true -> false` (both explicit `SetValue` and timed-flag expiry): writes `Value = 0`,
+    `Raised = 0`, `Lowered = 1`, `LoweredTime = now`, **`RaisedTime = 0.0`**, `Duration = 0.0`.
+  - Same-value `SetValue`: always clears `Duration = 0.0`; when refresh is requested, updates
+    `RaisedTime = now` (true) or `LoweredTime = now` (false) without clearing the opposite timestamp.
 
 ### 1.2 `IRuleEngineOwner` 9-UPK census (UNVERIFIED)
 
@@ -133,11 +121,11 @@ containing `DynamicFlag` of `Object.Flag` and `LastEvaluatedExpressionTime` of `
   - If `FlagDef.EvaluationExpression` is non-`None` and the entry's
     `LastEvaluatedExpressionTime` differs from `WorldInfo.TimeSeconds`:
     - Evaluates `FlagDef.EvaluationExpression` with:
-      - `this` on `GearboxMind` and `WillowPlayerController`;
+      - the provider itself on `GearboxMind` and `WillowPlayerController`;
       - **`RuleEngine.GetContextSource()`** on `RuleEngine` / `GearboxRuleEngine` — specifically
         **`None`** on base `RuleEngine` and **`GearboxRuleEngine.MyGearboxMind`** on
         `GearboxRuleEngine`.
-    - Updates the entry's `DynamicFlag` via `SetValue(answer, refresh = false)` (§1.1 item 2).
+    - Updates the entry's `DynamicFlag` via `SetValue(answer, refresh = false)` (§1.1).
     - Writes `WorldInfo.TimeSeconds` to `LastEvaluatedExpressionTime`.
 - **Store-path tests on `RuleEngine` (`IsTrue`, `IsFalse`, `HasBeenTrueForXSeconds`,
   `HasBeenFalseForXSeconds`):** All four call `RuleEngine`'s `IFlagProvider.GetFlag(FlagDef)`.
@@ -175,9 +163,9 @@ six concrete subclasses of `GearboxFramework.FlagValueResolver` exist:
    - Computes elapsed time since last change (`now - RaisedTime` when `Value != 0`, else
      `now - LoweredTime`). When `elapsed >= CheckRate`:
      - Parses the function name from `FunctionCall` and looks it up on the resolved context via
-       non-throwing `FindFunction` (not `FindFunctionChecked`).
+       non-throwing function lookup (never throwing on miss).
      - Requires the function to exist, have no fixed native opcode slot, be callable in the
-       object's current state (probe check), and carry `FUNC_Defined` or `FUNC_Native`. If any
+       object's current state (probe check), and be a defined script or native function. If any
        check fails (including a **missing function** or empty `FunctionCall`), the invocation
        yields **`0.0`** without error.
      - Invokes the function on the resolved context with zero-filled arguments (any trailing
@@ -194,15 +182,15 @@ six concrete subclasses of `GearboxFramework.FlagValueResolver` exist:
          currently accepts `Value::Byte` as numeric; the executable checks only `FloatProperty`,
          `IntProperty`, and `BoolProperty`.)*
      - **Rounding rule (`flag_expression.rs:888`):** Converts the resulting `float` to an integer
-       using **round-to-nearest-even** (`appRound`: e.g. `0.5 -> 0` false, `0.51 -> 1` true,
+       using **round-to-nearest-even** (e.g. `0.5 -> 0` false, `0.51 -> 1` true,
        `1.5 -> 2` true, `-0.5 -> 0` false, `-0.51 -> -1` true), then calls
        `SetValue(rounded != 0, refresh = true)` on the flag entry.
    - Then runs `IsTrue`, `IsFalse`, `HasBeenTrueForXSeconds`, or `HasBeenFalseForXSeconds` (§1.1)
      on the flag entry. `SetValue` updates the flag entry directly (`refresh = false`) without
      calling `FunctionCall`.
-3. **`GearboxFramework.ObjectPropertyFlagValueResolver`** (`PropertyName` of `FName`):
+3. **`GearboxFramework.ObjectPropertyFlagValueResolver`** (`PropertyName` of `Name`):
    - Walks the resolved context's class property chain looking for a `StructProperty` whose name
-     matches `PropertyName` (case-insensitive `FName`), is readable, and whose struct type is
+     matches `PropertyName` (case-insensitive name), is readable, and whose struct type is
      `Core.Object.Flag`.
    - `IsTrue`, `IsFalse`, `HasBeenTrueForXSeconds`, `HasBeenFalseForXSeconds`: if found, copies
      the `Object.Flag` struct to a temporary local value and evaluates the flag test (§1.1) on
@@ -249,32 +237,27 @@ six concrete subclasses of `GearboxFramework.FlagValueResolver` exist:
 
 Closes `flag_expression.rs:642, 651, 907`.
 
-1. **Computed flag with a `ValueResolver` (`flag_expression.rs:642`):**
-   - When `FlagDefinition.EvaluationExpression` is non-`None` (in `IsTrue`, `IsFalse`,
-     `HasBeenTrueForXSeconds`, or `HasBeenFalseForXSeconds`), `FlagDefinition` evaluates
-     `EvaluationExpression.Evaluate(resolved_context)` to boolean `answer`, and then calls
-     `FlagDefinition.SetValue(resolved_context, answer)`:
-     - If `FlagDefinition.ValueResolver` is `None`: `SetValue` returns `false` immediately
-       without touching `ContextResolverChain` or any store.
-     - If `FlagDefinition.ValueResolver` is non-`None`: `SetValue` **re-runs
-       `FlagDefinition.ContextResolverChain` starting from `resolved_context`**, producing a
-       re-resolved context, and calls `ValueResolver.SetValue(FlagDef, re_resolved_context,
-       answer)`!
-   - For `IsTrue`, the return value is `answer`; for `IsFalse`, the return value is `!answer`;
-     for `HasBeenTrueForXSeconds` and `HasBeenFalseForXSeconds`, execution then invokes
-     `ValueResolver`'s timed test on `resolved_context` with the evaluated threshold.
-2. **`IsFalse` with neither `EvaluationExpression` nor `ValueResolver` (`flag_expression.rs:651`):**
-   - Unlike `FlagDefinition::IsTrue` (which checks `ValueResolver != None`), `FlagDefinition::IsFalse`
-     omits the `ValueResolver != None` check and dereferences `ValueResolver` unconditionally (a
-     null-pointer crash in `Borderlands2.exe`).
-   - In `Off`, return a typed `VmError::Script` (invalid `FlagDefinition`: `IsFalse` with neither
-     `EvaluationExpression` nor `ValueResolver`) rather than inventing a boolean answer.
-3. **Missing `Evaluate` on `EvaluationExpression` (`flag_expression.rs:907`):**
-   - In the executable, `EvaluationExpression` has reflected type `Engine.ExpressionEvaluator`
-     and is called via C++ virtual dispatch rather than script `FindFunction`. In `Off`, require
-     `EvaluationExpression` to be an `Engine.ExpressionEvaluator` (else `VmError::Script`);
-     subclasses whose native `Evaluate` is not yet ported continue to surface their standard
-     unbound/unported refusal.
+- **Computed flag with a `ValueResolver` (`flag_expression.rs:642`):**
+  - **Inputs:** `FlagDefinition` with non-`None` `EvaluationExpression`, optional `ValueResolver`,
+    `ContextResolverChain`, and `resolved_context`.
+  - **Observable results & side effects:** evaluates `EvaluationExpression.Evaluate(resolved_context)`
+    to boolean `answer`, then calls `FlagDefinition.SetValue(resolved_context, answer)`:
+    - when `ValueResolver == None`: `SetValue` returns `false` without touching `ContextResolverChain`
+      or any store;
+    - when `ValueResolver != None`: `SetValue` **re-runs `ContextResolverChain` starting from
+      `resolved_context`** and passes the re-resolved context to
+      `ValueResolver.SetValue(FlagDef, re_resolved_context, answer)`.
+    After `SetValue`, `IsTrue` returns `answer`, `IsFalse` returns `!answer`, and timed tests
+    invoke `ValueResolver`'s timed test on `resolved_context` with the evaluated threshold.
+- **`IsFalse` with neither `EvaluationExpression` nor `ValueResolver` (`flag_expression.rs:651`):**
+  - Unlike `FlagDefinition.IsTrue` (which checks `ValueResolver != None`), `FlagDefinition.IsFalse`
+    omits the null check and dereferences `ValueResolver` unconditionally (a null-pointer crash in
+    `Borderlands2.exe`). In `Off`, return typed `VmError::Script` rather than inventing a boolean.
+- **Missing `Evaluate` on `EvaluationExpression` (`flag_expression.rs:907`):**
+  - `EvaluationExpression` has reflected type `Engine.ExpressionEvaluator` and uses native dispatch
+    rather than script function lookup. In `Off`, require `EvaluationExpression` to be an
+    `Engine.ExpressionEvaluator` (else `VmError::Script`); unported subclasses surface their standard
+    unbound/unported refusal.
 
 ### 1.6 `ParityMode::Off` contract for Part 1
 
@@ -342,101 +325,72 @@ implement `GearboxFramework.SpecialMoveInterface`:
 
 Closes `special_move.rs:898` and Open Question 3 of `NATIVE_SPECIAL_MOVE_PLAY.md`.
 
-**Observed native behavior:**
-
-1. **Queueing `NextSpecialMove` inside `Start` (after writing `CurrentSMData` and `StartTime`,
-   before `SetReplicatedSMData` / `ServerStarted` / `ClientStarted`):**
-   - Starting from `Next = CurrentSMData.SMD.NextSpecialMove`, while `Next` is non-`None`:
-     - Prepends one `SpecialMoveData` at **index `0`** of `SMDQueue` with:
-       - `SMD = Next`
-       - `Data = parent_request.Data` (copied from the `Play` call's `Data` argument)
-       - `PlayRateScale = 1.0`
-       - `Duration = 0.0`
-       - `CallbackName = NAME_None`
-       - `CallbackObject = None`
-     - Advances `Next` to `Next.NextSpecialMove`.
-   - Because each follow-up is inserted at index `0`, a chain `A -> B -> C` places `[C, B]` into
-     `SMDQueue` (reverse order).
-   - **Zero-duration interaction:** If `ClientStarted` later returns `<= 0.0`, `Start` calls
-     `Stop(bClearQueue = true, bInterrupted = false)`, which empties `SMDQueue` — wiping any
-     `NextSpecialMove` entries that `Start` just prepended.
-2. **Draining `SMDQueue` at the end of `Stop` (after `ClientFinished` and the completion
-   callback):**
-   - Only when `SMI` is non-`None`, `CurrentSMData.SMD` is `None`, and `SMDQueue` is non-empty
-     (note: if `bClearQueue` was `true`, `SMDQueue` was emptied at the start of `Stop`, so this
-     step is a no-op):
-     - Removes and takes `SMDQueue[0]` (unconditionally, even if the gates below fail — it does
-       not loop to later entries).
-     - If the popped entry's `SMD` is non-`None`, passes `IsLocalAuthority(SMI)`, and passes
-       `AuthorityCanPlay(SMI)`: starts that popped move through `Start` with all six fields of
-       the popped `SpecialMoveData` (`SMD`, `PlayRateScale`, `Duration`, `CallbackName`,
-       `CallbackObject`, `Data`).
+- **Inputs:** `CurrentSMData.SMD.NextSpecialMove` chain, parent `Play` request `Data`, `SMDQueue`,
+  `SMI`, `bClearQueue`, and `ClientStarted` return duration.
+- **Observable results:**
+  - **Queueing `NextSpecialMove` inside `Start`:** walking `Next = CurrentSMData.SMD.NextSpecialMove`
+    while non-`None`, each follow-up is prepended at **index `0`** of `SMDQueue` with
+    `SMD = Next`, `Data = parent_request.Data`, `PlayRateScale = 1.0`, `Duration = 0.0`,
+    `CallbackName = 'None'`, `CallbackObject = None`. A chain `A -> B -> C` therefore places
+    `[C, B]` into `SMDQueue` (reverse order).
+  - **Draining `SMDQueue` at the end of `Stop`:** when `SMI != None`, `CurrentSMData.SMD == None`,
+    and `SMDQueue` is non-empty (no-op if `bClearQueue == true`, which emptied `SMDQueue` at the
+    start of `Stop`), pops `SMDQueue[0]` unconditionally (single pop; does not loop to later entries).
+    If the popped entry's `SMD` is non-`None`, passes `IsLocalAuthority(SMI)`, and passes
+    `AuthorityCanPlay(SMI)`, starts it via `Start` with all six popped fields.
+- **Side effects and observable ordering constraints:**
+  - `NextSpecialMove` entries are prepended after writing `CurrentSMData` and `StartTime` and before
+    `SetReplicatedSMData` / `ServerStarted` / `ClientStarted`.
+  - If `ClientStarted` subsequently returns `<= 0.0`, `Start` calls `Stop(bClearQueue = true,
+    bInterrupted = false)`, wiping any `NextSpecialMove` entries just prepended.
+  - `Stop`'s queue drain runs after `ClientFinished` and the completion callback.
 
 ### 2.4 Completion callback (`CallbackName` / `CallbackObject`) and missing script events (UNVERIFIED)
 
 Closes `special_move.rs:238, 751, 758, 776`.
 
-1. **Completion callback dispatch (`Stop`, after `ClientFinished`, when `old_smd.IsLocalAuthority(SMI)`
-   is true):**
-   - If `CallbackName == NAME_None` or `SMI == None`: returns immediately (no-op).
-   - Resolves `Target = CallbackObject` if non-`None`, else `SMI`'s actor.
-   - Looks up `CallbackName` on `Target` using non-throwing `FindFunction` (not
-     `FindFunctionChecked`).
-   - **Missing or non-callable function:** If `Target` does not declare `CallbackName`, or the
-     function has a fixed native opcode slot or lacks both `FUNC_Defined` and `FUNC_Native`,
-     returns immediately as a **silent no-op** (never an error).
-   - **Parameter passing for arbitrary signatures:** Allocates a zero-initialized parameter frame
-     for all parameters of `CallbackName`, then walks the function's parameter properties
-     (`CPF_Parm`) and copies `bInterrupted` (`bool`) into every non-return parameter whose name
-     matches `'bInterrupted'` (case-insensitive `FName`). All other parameters keep their zero
-     default values (`false`, `0`, `0.0`, `None`, `""`, zeroed struct, empty array), and the
-     function is invoked on `Target`.
-2. **Missing definition script events (`AuthorityCanPlay`, `ServerStarted`, `ClientStarted`,
-   `ServerFinished`, `ClientFinished`):**
-   - All five native event wrappers invoke `FindFunctionChecked` (fatal error if absent). In
-     `Off`, a `SpecialMoveDefinition` class that does not declare one of the reached events is a
-     `VmError::Script` (not `NotRead` and not a silent no-op).
-   - **Out-parameter write-back on `ClientStarted`:** `SpecialMoveDefinition.ClientStarted(SMI,
-     out SMData)` copies `SMData` back into `CurrentSMData` upon return; the `Off` commit should
-     propagate any `out SMData` mutations made by `ClientStarted` back into `CurrentSMData`
-     before checking `duration <= 0.0`.
+- **Completion callback dispatch (in `Stop`, after `ClientFinished`, when `old_smd.IsLocalAuthority(SMI)` is true):**
+  - **Inputs:** `CallbackName`, `CallbackObject`, `SMI`, and `bInterrupted`.
+  - **Observable results:** exact silent no-op when `CallbackName == 'None'`, `SMI == None`, or
+    non-throwing function lookup on `Target = CallbackObject ?? SMI.actor` finds no callable script
+    or native function (or one with a fixed native opcode slot). When found, invokes `CallbackName`
+    on `Target` with a zero-initialized parameter frame in which every non-return parameter named
+    `'bInterrupted'` (case-insensitive) receives `bInterrupted` (`bool`) and all other parameters
+    receive zero defaults.
+- **Missing definition script events (`AuthorityCanPlay`, `ServerStarted`, `ClientStarted`, `ServerFinished`, `ClientFinished`):**
+  - All five native event wrappers use checked function lookup (fatal error if absent). In `Off`, a
+    `SpecialMoveDefinition` class that does not declare one of the reached events fails with
+    `VmError::Script` (not `NotRead` and not a silent no-op).
+  - **Out-parameter write-back on `ClientStarted`:** `SpecialMoveDefinition.ClientStarted(SMI,
+    out SMData)` propagates any `out SMData` mutations back into `CurrentSMData` before checking
+    `duration <= 0.0`.
 
 ### 2.5 `Owner == None`, `Owner != SMI`, and `Queue`'s server forward (UNVERIFIED)
 
 Closes `special_move.rs:873, 874, 1024, 1027, 1030`.
 
-1. **`SpecialMoveComponent.Play` with `Owner == None`:**
-   - `GetSMDToPlay`, `IsLocalAuthority`, and `AuthorityCanPlay` all read `SMI`, not `Owner`.
-   - When both gates pass and `Owner` is `None`: `Play` **empties `SMDQueue`**, then enters
-     `Start`. `Start` sees `CurrentSMData.SMD` (if set) and calls `Stop`, which itself immediately
-     exits because `Owner == None` (leaving `CurrentSMData` untouched). `Start` then checks
-     `Owner != None`, fails, and returns **`0.0`** without writing `CurrentSMData`/`StartTime` or
-     invoking `ServerStarted`/`ClientStarted`. Back in `Play`, the network-client forward check
-     also guards `Owner != None` and skips.
-2. **`SpecialMoveComponent.Play` with `Owner != SMI` actor:**
-   - Every actor read/write is explicitly separated in the executable:
-     - `Owner` supplies `Role` for the exact `ROLE_Authority` check in `Start` and `Stop`, and
-       for the `< ROLE_Authority` network-client forward guard in `Play`.
-     - `SMI` supplies the actor for `GetSMDToPlay`, `IsLocalAuthority`, `AuthorityCanPlay`,
-       `SetReplicatedSMData`, `ServerStarted`, `ClientStarted`, `ServerFinished`,
-       `ClientFinished`, default `CallbackObject`, and `ServerSpecialMove_Play`.
-3. **`SpecialMoveComponent.Queue` with `Owner == None`, `Owner != SMI`, and `Role < ROLE_Authority`:**
-   - `IsLocalAuthority` uses `SMI`; if `CurrentSMData.SMD == None`, delegates to `Play` (passing
-     `Data = None`); else appends to `SMDQueue`.
-   - **Unconditional post-check on `Owner.Role`:** After the `IsLocalAuthority` block (whether it
-     passed or failed!), `Queue` reads `Owner.Role` **without null-checking `Owner`** and, if
-     `Owner.Role < ROLE_Authority` (with **no** `WorldInfo.NetMode == NM_Client` check), calls
-     `SMI.ServerSpecialMove_Queue` with all seven arguments!
-   - Therefore in `Off`:
-     - `Owner == None` in `Queue` is a null-pointer dereference in the executable -> refuse
-       write-free with `VmError::Script` (invalid component state: `Queue` requires non-`None`
-       `Owner`).
-     - `Owner != SMI` in `Queue` is completely specified (read `Owner.Role` for the `< ROLE_Authority`
-       check, pass `SMI` to `IsLocalAuthority` and `Play` / `ServerSpecialMove_Queue`), removing
-       `QUEUE_OWNER_MISMATCH`.
-     - `Owner.Role < ROLE_Authority` in `Queue` forwards to the server (`ServerSpecialMove_Queue`)
-       -> reclassify from `NotRead` to **`NotPorted`** (network play, matching `Play`'s
-       `ServerSpecialMove_Play` refusal).
+- **`SpecialMoveComponent.Play` with `Owner == None`:**
+  - **Observable results & side effects:** `GetSMDToPlay`, `IsLocalAuthority`, and `AuthorityCanPlay`
+    read `SMI` (not `Owner`). When both gates pass and `Owner == None`, `Play` **empties `SMDQueue`**
+    and returns **`0.0`** without writing `CurrentSMData`/`StartTime`, firing `Stop`/`ServerStarted`/
+    `ClientStarted`, or running the network-client forward check.
+- **`SpecialMoveComponent.Play` and `Queue` with `Owner != SMI` actor:**
+  - `Owner` supplies `Role` for the exact `ROLE_Authority` check in `Start`/`Stop` and the
+    `< ROLE_Authority` network-client forward check in `Play`/`Queue`.
+  - `SMI` supplies the actor for `GetSMDToPlay`, `IsLocalAuthority`, `AuthorityCanPlay`,
+    `SetReplicatedSMData`, `ServerStarted`, `ClientStarted`, `ServerFinished`, `ClientFinished`,
+    default `CallbackObject`, `ServerSpecialMove_Play`, and `ServerSpecialMove_Queue`.
+- **`SpecialMoveComponent.Queue` with `Owner == None` and `Role < ROLE_Authority`:**
+  - `IsLocalAuthority` uses `SMI`; if `CurrentSMData.SMD == None`, delegates to `Play` (`Data = None`);
+    else appends to `SMDQueue`.
+  - **Unconditional post-check on `Owner.Role`:** regardless of whether `IsLocalAuthority` passed or
+    failed, `Queue` reads `Owner.Role` without null-checking `Owner` and, whenever
+    `Owner.Role < ROLE_Authority` (with no `NetMode == NM_Client` check), calls
+    `SMI.ServerSpecialMove_Queue` with all seven arguments.
+  - **Off contract:** `Owner == None` in `Queue` refuses write-free with `VmError::Script`;
+    `Owner != SMI` uses the explicit actor split above (retiring `QUEUE_OWNER_MISMATCH`);
+    `Owner.Role < ROLE_Authority` in `Queue` reclassifies from `NotRead` to **`NotPorted`**
+    (network play, matching `Play`'s `ServerSpecialMove_Play` refusal).
 
 ### 2.6 `ParityMode::Off` contract for Part 2
 
@@ -451,14 +405,14 @@ Closes `special_move.rs:873, 874, 1024, 1027, 1030`.
   chain requiring each definition to be resident (`NotRead` if unloaded) and acyclic
   (`VmError::Script` on cycle, using a visited set); during commit `Start`, prepend each
   follow-up at index `0` of `SMDQueue` with `Data = request.Data`, `PlayRateScale = 1.0`,
-  `Duration = 0.0`, `CallbackName = NAME_None`, `CallbackObject = None`.
+  `Duration = 0.0`, `CallbackName = 'None'`, `CallbackObject = None`.
 - Support `callback_of`: missing `CallbackName` on `Target` yields `Callback::None` (silent
   no-op); any callable function signature is supported by zero-filling all parameters and setting
   every non-return `BoolProperty` parameter named `bInterrupted` (case-insensitive) to
   `bInterrupted`.
 - Reclassify missing `AuthorityCanPlay` / `ClientStarted` / `ClientFinished` / `ServerStarted` /
   `ServerFinished` (when class code is loaded and the function is genuinely absent) from
-  `NotRead` to `VmError::Script` (matching `FindFunctionChecked`).
+  `NotRead` to `VmError::Script` (matching checked function lookup).
 - Support `Owner == None` in `Play` (clear `SMDQueue` after gates pass and return `0.0` without
   writing `CurrentSMData` or firing start/stop events) and `Owner != SMI` in both `Play` and
   `Queue` using the exact actor split in §2.5; refuse `Owner == None` in `Queue` with

@@ -3,22 +3,21 @@
 AI-assisted (Antigravity / Gemini 4 Neon). Lane `ANALYST-MAYA-ACTION-SKILL-FLAGS-AND-SPECIAL-MOVE`,
 analyst only. Docs only: no code, no dependency, and no bounds check changed.
 
-- **Why:** Following `ANALYST-MAYA-SKILL-TREE-GAPS` (PR `#888`), the last remaining unread native
-  behaviors in `crates/ow-skills/` were the `NotRead` stops in
+- **Why:** The remaining unread native behaviors in `crates/ow-skills/src/action_skill/` were the `NotRead` stops in
   `crates/ow-skills/src/action_skill/flag_expression.rs` and
   `crates/ow-skills/src/action_skill/special_move.rs`. Recording all of them in one clean-room
-  analyst pass finishes 100% of `ow-skills` native specs for Maya's Phaselock and skill trees.
+  analyst pass finishes the action-skill flag and special-move native specs for Maya's Phaselock.
 - **What:**
   - the new note `docs/verification/NATIVE_MAYA_ACTION_SKILL_TAIL.md`;
   - two new rows in `docs/verification/NATIVE_INDEX.md`;
   - a docs-only row in `docs/verification/GATES.md`.
 - **Evidence:** local read-only headless Ghidra 12.1.4 readings under `tools/ue_lock.ps1` against
-  `Borderlands2.exe` (`FlagExpressionEvaluator::Evaluate`, `FlagDefinition` `IsTrue`/`IsFalse`/
+  `Borderlands2.exe` (`FlagExpressionEvaluator.Evaluate`, `FlagDefinition` `IsTrue`/`IsFalse`/
   `HasBeenTrueForXSeconds`/`HasBeenFalseForXSeconds`/`SetValue`/computed hand-off, `Object.Flag`
   set/expiry/held-true/held-false routines, `RuleEngine`/`GearboxRuleEngine` and
   `WillowPlayerController` `IFlagProvider` implementations and `GetContextSource`, all six
-  `FlagValueResolver` subclasses, `SpecialMoveDefinition::IsLocalAuthority`,
-  `SpecialMoveComponent::Play`/`Queue`/`Stop`/`StopAny`/`Start`/queue-drain/callback-dispatch/
+  `FlagValueResolver` subclasses, `SpecialMoveDefinition.IsLocalAuthority`,
+  `SpecialMoveComponent.Play`/`Queue`/`Stop`/`StopAny`/`Start`/queue-drain/callback-dispatch/
   `NextSpecialMove`-enqueue, and `SetReplicatedSMData` on `WillowInteractiveObject`,
   `WillowPopulationPoint`, and `WillowVehicle`), plus full 9-package UPK verification via
   `research/script_disasm.py` and `tools/ghidra/class_layout.py`. Raw output stays under ignored
@@ -37,7 +36,7 @@ analyst only. Docs only: no code, no dependency, and no bounds check changed.
       refreshes `EvaluationExpression` with `GetContextSource()` (`None` on base `RuleEngine`,
       `MyGearboxMind` on `GearboxRuleEngine`).
     - All six `FlagValueResolver` subclasses are documented: `RuleEngineFlagValueResolver`,
-      `ObjectFunctionFlagValueResolver` (non-throwing `FindFunction` returning `0.0` on miss,
+      `ObjectFunctionFlagValueResolver` (non-throwing function lookup returning `0.0` on miss,
       converting only `FloatProperty`/`IntProperty`/`BoolProperty`, rounding via
       round-to-nearest-even), `ObjectPropertyFlagValueResolver` (copy-on-read `Object.Flag`
       property), `MultipleFlagValueResolver` (queries `IFlagProviderGroup`, which 0 classes in
@@ -58,9 +57,9 @@ analyst only. Docs only: no code, no dependency, and no bounds check changed.
       parent `Data`, `PlayRateScale = 1.0`, `Duration = 0.0`, no callback) and wiped if
       `ClientStarted` returns `<= 0.0`; `Stop` with `bClearQueue = false` pops `SMDQueue[0]` once
       and starts it if gates pass.
-    - Completion callbacks use non-throwing `FindFunction` (silent no-op on miss) with a
+    - Completion callbacks use non-throwing function lookup (silent no-op on miss) with a
       zero-filled parameter frame writing `bInterrupted` into every non-return `bInterrupted`
-      bool parameter; missing definition script events use `FindFunctionChecked` (`VmError::Script`
+      bool parameter; missing definition script events use checked function lookup (`VmError::Script`
       in `Off`); `ClientStarted` copies `out SMData` back into `CurrentSMData`.
     - `Owner == None` in `Play` clears `SMDQueue` after gates pass and returns `0.0` without
       writing `CurrentSMData`; `Owner != SMI` actor separation is explicit across both `Play` and
