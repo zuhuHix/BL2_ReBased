@@ -496,10 +496,11 @@ struct Handles {
     /// Loaded definition -> the declared top-level properties its load skipped (`DecodeState::skipped`, keyed by the
     /// handle the load moved into; [`DefStore::is_skipped`]).
     skipped: FixedHashMap<ObjRef, Vec<PropId>>,
-    /// In `ParityMode::Off`, loaded object (definition, instance, or CDO) -> declared top-level properties effectively
-    /// tainted by a skipped top-level decode, a skipped declared nested struct field, or an un-overridden archetype/CDO
-    /// taint (`DefStore::is_skipped_or_inherited`).
-    tainted_skipped: FixedHashMap<ObjRef, Vec<PropId>>,
+    /// In `ParityMode::Off`, loaded or copied object (definition, instance, or CDO) -> declared top-level properties
+    /// effectively tainted by a skipped top-level decode, a skipped declared nested struct field, or an un-overridden
+    /// archetype/CDO taint, paired with the heap's `committed_writes` counter when the taint was recorded
+    /// (`DefStore::is_skipped_or_inherited` treats any later committed whole-property write as clearing the taint).
+    tainted_skipped: FixedHashMap<ObjRef, Vec<(PropId, u64)>>,
     /// The export paths of every candidate file a holder lookup read, or why it could not be read: read once, and no
     /// package kept for it (only a holder's file is loaded into the package store).
     files: FixedHashMap<PathBuf, Result<Rc<FileIndex>, PackageError>>,
@@ -608,6 +609,39 @@ impl Handles {
         self.skipped.retain(|o, _| live(o));
         self.tainted_skipped.retain(|o, _| live(o));
     }
+}
+
+/// Whether `prop` on `obj` currently carries an active skipped-decode taint (recorded at `tainted_at` and not
+/// cleared by any subsequent committed whole-property write on `(obj, prop)`).
+fn is_prop_tainted(handles: &Handles, w: &ObjectSpace, obj: ObjRef, prop: PropId) -> bool {
+    let Some(tainted_at) = handles
+        .tainted_skipped
+        .get(&obj)
+        .and_then(|props| props.iter().find(|&&(p, _)| p == prop).map(|&(_, m)| m))
+    else {
+        return false;
+    };
+    !w.heap
+        .last_whole_write(obj, prop)
+        .is_some_and(|written_at| written_at > tainted_at)
+}
+
+/// Every property on `obj` whose skipped-decode taint is still active (not cleared by a later committed
+/// whole-property write).
+fn active_taints(handles: &Handles, w: &ObjectSpace, obj: ObjRef) -> Vec<PropId> {
+    let Some(entries) = handles.tainted_skipped.get(&obj) else {
+        return Vec::new();
+    };
+    entries
+        .iter()
+        .filter_map(|&(prop, tainted_at)| {
+            let cleared = w
+                .heap
+                .last_whole_write(obj, prop)
+                .is_some_and(|written_at| written_at > tainted_at);
+            (!cleared).then_some(prop)
+        })
+        .collect()
 }
 
 /// The store's [`ReferenceResolver`]: every decoded reference becomes the store's object for its path (module
@@ -1195,11 +1229,13 @@ impl Loader<'_, '_> {
         if let Some(tainted) = moved_tainted
             && !tainted.is_empty()
         {
+            let mark = self.cx.space.heap.committed_writes();
+            let refreshed = tainted.into_iter().map(|(p, _)| (p, mark)).collect();
             self.linker
                 .handles
                 .borrow_mut()
                 .tainted_skipped
-                .insert(o, tainted);
+                .insert(o, refreshed);
         }
         let class = built.class;
         {
@@ -1348,14 +1384,7 @@ impl Loader<'_, '_> {
     /// combining the store's drained `tainted_skipped` map with any un-drained `DecodeState::prop_taints` in exact
     /// stream order so a derived CDO's clean whole-slot override clears a base CDO's skip.
     fn tainted_of(&self, obj: ObjRef) -> Vec<PropId> {
-        let mut out = self
-            .linker
-            .handles
-            .borrow()
-            .tainted_skipped
-            .get(&obj)
-            .cloned()
-            .unwrap_or_default();
+        let mut out = active_taints(&self.linker.handles.borrow(), self.cx.space, obj);
         for &(o, prop, tainted) in &self.cx.state.prop_taints {
             if o != obj {
                 continue;
@@ -1395,11 +1424,14 @@ impl Loader<'_, '_> {
 
     /// Records the effective `tainted` skipped properties against `obj` in `Handles::tainted_skipped`.
     fn record_tainted_skipped(&self, obj: ObjRef, tainted: Vec<PropId>) {
+        let mark = self.cx.space.heap.committed_writes();
         let mut handles = self.linker.handles.borrow_mut();
         if tainted.is_empty() {
             handles.tainted_skipped.remove(&obj);
         } else {
-            handles.tainted_skipped.insert(obj, tainted);
+            handles
+                .tainted_skipped
+                .insert(obj, tainted.into_iter().map(|p| (p, mark)).collect());
         }
     }
 
@@ -2063,15 +2095,13 @@ impl DefStore {
                 }
             }
         }
+        let mark = w.heap.committed_writes();
         for (o, prop, tainted) in prop_taints {
             if w.heap.contains(o) {
                 let props = handles.tainted_skipped.entry(o).or_default();
+                props.retain(|(p, _)| *p != prop);
                 if tainted {
-                    if !props.contains(&prop) {
-                        props.push(prop);
-                    }
-                } else {
-                    props.retain(|p| *p != prop);
+                    props.push((prop, mark));
                 }
             }
         }
@@ -2216,8 +2246,8 @@ impl DefStore {
     /// Whether `obj`'s slot for declared top-level property `prop` is tainted by a skipped decode: in
     /// [`ParityMode::Off`], true when loading `obj` skipped `prop`, decoded a struct/array value for `prop` with a
     /// skipped/malformed declared nested field, or inherited an un-overridden taint from an archetype or class default
-    /// object (cleared when a derived CDO, archetype, or export supplies a clean whole-slot override). Read only;
-    /// matches [`DefStore::is_skipped`] in [`ParityMode::Reference`].
+    /// object, and no subsequent committed whole-property write has replaced `(obj, prop)` (partial/sub-field and
+    /// failed writes retain the taint). Read only; matches [`DefStore::is_skipped`] in [`ParityMode::Reference`].
     pub fn is_skipped_or_inherited(&self, w: &ObjectSpace, obj: ObjRef, prop: PropId) -> bool {
         if !w.heap.contains(obj) {
             return false;
@@ -2226,10 +2256,137 @@ impl DefStore {
         if self.mode == ParityMode::Reference {
             return handles.skipped.get(&obj).is_some_and(|props| props.contains(&prop));
         }
+        is_prop_tainted(&handles, w, obj, prop)
+    }
+
+    /// Copies [`ParityMode::Off`] active skipped-decode slot taints from `source` to `dest` when a runtime object is
+    /// constructed by cloning `source`'s property slots (for example `instantiate_from_defaults` cloning a class
+    /// default object, or runtime actor/component/archetype copies). Any property already cleared on `source` by a
+    /// committed whole-property write is not copied. Leaves [`ParityMode::Reference`] and [`DefStore::is_skipped`]
+    /// untouched.
+    pub fn inherit_skipped_taints(&self, w: &ObjectSpace, dest: ObjRef, source: ObjRef) {
+        if self.mode == ParityMode::Reference
+            || dest == source
+            || !w.heap.contains(dest)
+            || !w.heap.contains(source)
+        {
+            return;
+        }
+        let mark = w.heap.committed_writes();
+        let mut handles = self.handles.borrow_mut();
+        let taints = active_taints(&handles, w, source);
+        if taints.is_empty() {
+            handles.tainted_skipped.remove(&dest);
+            return;
+        }
         handles
             .tainted_skipped
-            .get(&obj)
-            .is_some_and(|props| props.contains(&prop))
+            .insert(dest, taints.into_iter().map(|prop| (prop, mark)).collect());
+    }
+
+    /// Copies [`ParityMode::Off`] effective skipped-decode slot taints onto `dest` when script `New` constructs `dest`
+    /// from a `template` and class default object `default`: non-transient properties inherit active taints from
+    /// `template`, transient properties (`PropertyDecl::is_transient`) inherit active taints from `default`, and any
+    /// explicitly overwritten property (such as `ObjectArchetype`) stays clean. Leaves [`ParityMode::Reference`] and
+    /// [`DefStore::is_skipped`] untouched.
+    pub fn inherit_skipped_taints_from_template(
+        &self,
+        w: &ObjectSpace,
+        dest: ObjRef,
+        class: ClassId,
+        template: ObjRef,
+        default: ObjRef,
+        overwritten: Option<PropId>,
+    ) {
+        if self.mode == ParityMode::Reference || !w.heap.contains(dest) {
+            return;
+        }
+        let Ok(props) = w.classes.props(class) else {
+            return;
+        };
+        let mark = w.heap.committed_writes();
+        let mut handles = self.handles.borrow_mut();
+        let mut effective = Vec::new();
+        for (prop, decl) in props {
+            if Some(prop) == overwritten {
+                continue;
+            }
+            let source = if decl.is_transient() { default } else { template };
+            if source == dest || !w.heap.contains(source) {
+                continue;
+            }
+            if is_prop_tainted(&handles, w, source, prop)
+                && !effective.iter().any(|&(p, _)| p == prop)
+            {
+                effective.push((prop, mark));
+            }
+        }
+        if effective.is_empty() {
+            handles.tainted_skipped.remove(&dest);
+        } else {
+            handles.tainted_skipped.insert(dest, effective);
+        }
+    }
+
+    /// Publishes [`ParityMode::Off`] effective skipped-decode taints produced by a direct
+    /// [`ow_object::cdo::instantiate_export`] call outside [`DefStore`] (such as combat's `instantiate_copy`),
+    /// combining any active CDO taints (both pre-existing and newly decoded in `state`) with `made`'s own decoded
+    /// `state.prop_taints` in stream order. Leaves [`ParityMode::Reference`] and [`DefStore::is_skipped`] untouched.
+    pub fn record_export_decode_taints(
+        &self,
+        w: &ObjectSpace,
+        made: ObjRef,
+        class_default: Option<ObjRef>,
+        state: &mut DecodeState,
+    ) {
+        let events = std::mem::take(&mut state.prop_taints);
+        if self.mode == ParityMode::Reference || !w.heap.contains(made) {
+            return;
+        }
+        let mark = w.heap.committed_writes();
+        let mut handles = self.handles.borrow_mut();
+        let mut made_events = Vec::new();
+        for (o, prop, is_tainted) in events {
+            if o == made {
+                made_events.push((prop, is_tainted));
+            } else if w.heap.contains(o) {
+                let mut current = active_taints(&handles, w, o);
+                if is_tainted {
+                    if !current.contains(&prop) {
+                        current.push(prop);
+                    }
+                } else {
+                    current.retain(|p| *p != prop);
+                }
+                if current.is_empty() {
+                    handles.tainted_skipped.remove(&o);
+                } else {
+                    handles
+                        .tainted_skipped
+                        .insert(o, current.into_iter().map(|p| (p, mark)).collect());
+                }
+            }
+        }
+        let mut effective = match class_default {
+            Some(cdo) if w.heap.contains(cdo) => active_taints(&handles, w, cdo),
+            _ => Vec::new(),
+        };
+        for (prop, is_tainted) in made_events {
+            if is_tainted {
+                if !effective.contains(&prop) {
+                    effective.push(prop);
+                }
+            } else {
+                effective.retain(|p| *p != prop);
+            }
+        }
+        if effective.is_empty() {
+            handles.tainted_skipped.remove(&made);
+        } else {
+            handles
+                .tainted_skipped
+                .insert(made, effective.into_iter().map(|p| (p, mark)).collect());
+        }
     }
 
     /// Whether `obj` is a handle whose load already failed: [`DefStore::ensure_loaded`] returns that error again and
