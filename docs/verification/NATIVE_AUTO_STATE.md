@@ -197,8 +197,10 @@ it. `process_state` already runs state code only on the authority.
 3. The game info's `StartGameState` range for `StartMatch`. The state code compares it against two small values. What
    sets `StartGameState` before the first tick (the game info's `PreBeginPlay` copies it from an older GRI when there is
    one) is the map-load lanes' to trace.
-4. The order of the class's own fields where two auto states could meet. The packages have none, so it is moot for
-   installed data.
+4. The order of the class's own fields where two auto states could meet: read since in
+   [NATIVE_VM_STATES_GAPS.md](NATIVE_VM_STATES_GAPS.md) Section 2 (decision `2026-12-05-56`), which confirms
+   `first_child` through `next_field` matches descending export-index order on 36 of 36 cooked multi-state classes
+   and retires both `AUTO_TWO_IN_ONE_CLASS` and `AUTO_FLAGS_DISAGREE`. UNVERIFIED in game.
 
 ## Live check that would confirm the rule (bl-sdk, the RTSE way)
 
