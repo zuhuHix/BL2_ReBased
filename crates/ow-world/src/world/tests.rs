@@ -3576,10 +3576,10 @@ mod placement {
         comp
     }
 
-    fn encroach_not_read(r: Result<(), VmError>) -> String {
+    fn encroach_not_ported(r: Result<(), VmError>) -> String {
         match r.unwrap_err() {
             VmError::NotYet(n) => {
-                assert_eq!(n.missing, Missing::NotRead, "{n}");
+                assert_eq!(n.missing, Missing::NotPorted, "{n}");
                 assert!(!n.what.starts_with("stopped after partial writes"), "the check returns it unmarked: {n}");
                 n.what.into_owned()
             }
@@ -3587,13 +3587,13 @@ mod placement {
         }
     }
 
-    /// NATIVE_ENCROACHMENT_CHECK.md section 3, step 3, in its order (lane IMPL-ENCROACHMENT-CHECK), each refusal
-    /// unmarked and `NotRead` under the note's record: the service; the attach step for a primitive with
-    /// `CollideActors`, whatever `bAttached` says; the move for a passed location or rotation that differs; the level
-    /// part for a Blocked or Unsupported box test of the live shape; then no colliding primitive, no overlap, `Ok`.
+    /// NATIVE_PLACEMENT_AND_ENCROACHMENT_GAPS.md §§5–7 (lane IMPL-ENCROACHMENT-GAPS), each refusal unmarked and
+    /// `NotPorted` under `RECORD_GAPS`: the service (`LayerAbsent`); attached override-family component `BeginPlay`
+    /// (`ATTACH_STEP`, while detached or non-overriding components like `CylinderComponent` are no-ops); encroacher
+    /// move (`MOVE_STEP`, skipped for non-encroachers); and no level BSP query (`LEVEL_PART` removed).
     #[test]
     fn the_encroachment_check_follows_the_note_s_order() {
-        use crate::placement::encroachment::{ATTACH_STEP, LEVEL_PART, MOVE_STEP, RECORD_ENCROACHMENT, check};
+        use crate::placement::encroachment::{ATTACH_STEP, MOVE_STEP, RECORD_GAPS, check};
         run(|| {
             let mut x = fx();
             let (a, location, rotation) = live_collider(&mut x);
@@ -3605,44 +3605,56 @@ mod placement {
                 other => panic!("{other:?}"),
             }
             let s = script(&mut x, vec![Test::Blocked, Test::Unsupported], vec![], Test::Clear);
-            // The attach step: an unattached primitive with CollideActors is never taken to pass.
+            // §5: CylinderComponent (detached or attached) has an empty BeginPlay no-op.
             let comp = cylinder(&mut x, 10.0, 20.0, true);
             set_field(&mut x.w.vm.space, comp, "bAttached", Value::Bool(false)).unwrap();
             set_field(&mut x.w.vm.space, a, "CollisionComponent", Value::Object(Some(comp))).unwrap();
-            let what = encroach_not_read(check(&x.w.vm, a, &location, &rotation));
+            check(&x.w.vm, a, &location, &rotation).unwrap();
+            // Attached component in one of the 4 override families (e.g. AudioComponent) refuses with NotPorted.
+            let prim_cls = x.class("PrimitiveComponent");
+            let audio_cls = x.w.vm.space.classes.define("Engine.AudioComponent", Some(prim_cls), vec![]).unwrap();
+            let audio = x.w.vm.instantiate(audio_cls, "ToyAudio").unwrap();
+            set_field(&mut x.w.vm.space, audio, "bAttached", Value::Bool(false)).unwrap();
+            set_field(&mut x.w.vm.space, a, "Components", Value::array(vec![Value::Object(Some(audio))])).unwrap();
+            check(&x.w.vm, a, &location, &rotation).unwrap();
+            set_field(&mut x.w.vm.space, audio, "bAttached", Value::Bool(true)).unwrap();
+            let what = encroach_not_ported(check(&x.w.vm, a, &location, &rotation));
             assert!(what.starts_with(ATTACH_STEP), "{what}");
             match check(&x.w.vm, a, &location, &rotation).unwrap_err() {
-                VmError::NotYet(n) => assert_eq!(n.record, RECORD_ENCROACHMENT),
+                VmError::NotYet(n) => assert_eq!(n.record, RECORD_GAPS),
                 other => panic!("{other:?}"),
             }
+            set_field(&mut x.w.vm.space, a, "Components", Value::array(vec![])).unwrap();
             set_field(&mut x.w.vm.space, comp, "CollideActors", Value::Bool(false)).unwrap();
-            // The move: a passed location or rotation other than the live actor's.
-            for k in [0usize, 1] {
-                let (mut l, mut r) = (location.clone(), rotation.clone());
-                let moved = if k == 0 { &mut l } else { &mut r };
-                let f = &mut moved.struct_mut().unwrap().fields[0];
-                *f = match f {
-                    Value::Float(v) => Value::Float(*v + 1.0),
-                    Value::Int(v) => Value::Int(*v + 1),
-                    other => panic!("{other:?}"),
-                };
-                assert_eq!(encroach_not_read(check(&x.w.vm, a, &l, &r)), MOVE_STEP);
-            }
-            assert!(s.asked.borrow().is_empty(), "no query before the location step passes");
-            // The level part, with the live shape (the cylinder's extent).
-            assert_eq!(encroach_not_read(check(&x.w.vm, a, &location, &rotation)), LEVEL_PART);
-            assert_eq!(encroach_not_read(check(&x.w.vm, a, &location, &rotation)), LEVEL_PART);
+            // §6: Non-encroacher skips MOVE_STEP even when Location/Rotation differ; encroacher (PHYS_Interpolating=7)
+            // refuses with NotPorted(MOVE_STEP).
+            let mut moved_loc = location.clone();
+            let f = &mut moved_loc.struct_mut().unwrap().fields[0];
+            *f = match f {
+                Value::Float(v) => Value::Float(*v + 1.0),
+                other => panic!("{other:?}"),
+            };
+            let mut moved_rot = rotation.clone();
+            let rf = &mut moved_rot.struct_mut().unwrap().fields[0];
+            *rf = match rf {
+                Value::Int(v) => Value::Int(*v + 1),
+                other => panic!("{other:?}"),
+            };
+            check(&x.w.vm, a, &moved_loc, &rotation).unwrap();
+            check(&x.w.vm, a, &location, &moved_rot).unwrap();
+            set_field(&mut x.w.vm.space, a, "Physics", Value::Byte(7)).unwrap();
+            assert_eq!(encroach_not_ported(check(&x.w.vm, a, &moved_loc, &rotation)), MOVE_STEP);
+            assert_eq!(encroach_not_ported(check(&x.w.vm, a, &location, &moved_rot)), MOVE_STEP);
+            // §7: CheckEncroachment never queries level BSP (`model.box_test`), even when script returns Blocked.
             check(&x.w.vm, a, &location, &rotation).unwrap();
-            let asked = s.asked.borrow();
-            assert_eq!(asked.len(), 3, "{asked:?}");
-            assert!(matches!(asked[0], Asked::Test([10.0, 10.0, 20.0], _, Mode::Template { complex: false })), "{asked:?}");
+            assert!(s.asked.borrow().is_empty(), "CheckEncroachment must never call box_test: {:?}", s.asked.borrow());
         });
     }
 
-    /// The port's overlap walk (note section 3, step 3.6), reached only once the attach step is read, so tested
-    /// directly: the actor itself and an actor based on it are skipped; a live primitive with no service bounds is the
-    /// overlap query's `NotRead`; bounds that miss the region leave the walk; bounds that meet it are the per-class
-    /// test's `NotRead`.
+    /// The port's overlap walk (§8): the actor itself, its rider, and candidates failing `bCollideActors` /
+    /// `CollideActors` / `BlockNonZeroExtent` are skipped; a surviving primitive with no service bounds is
+    /// `NotPorted(OVERLAP_QUERY)`; bounds that miss the region leave the walk; bounds that meet it are
+    /// `NotPorted(PER_CLASS_TEST)`.
     #[test]
     fn the_encroachment_walk_needs_bounds_and_the_per_class_test() {
         use crate::placement::encroachment::{OVERLAP_QUERY, PER_CLASS_TEST, walk};
@@ -3658,8 +3670,11 @@ mod placement {
                 let own = cylinder(&mut x, 1.0, 1.0, true);
                 set_field(&mut x.w.vm.space, a, "CollisionComponent", Value::Object(Some(own))).unwrap();
                 // An actor based on the new one is skipped, its primitive never asked.
-                let rider = blocker(&mut x, "Actor", false, &[]);
+                let rider = blocker(&mut x, "Actor", false, &["CollideActors", "BlockNonZeroExtent"]);
+                set_field(&mut x.w.vm.space, rider, "bCollideActors", Value::Bool(true)).unwrap();
                 set_field(&mut x.w.vm.space, rider, "Base", Value::Object(Some(a))).unwrap();
+                // A non-colliding candidate is also skipped cleanly.
+                blocker(&mut x, "Actor", false, &[]);
                 let model = Script {
                     tests: RefCell::new(vec![]),
                     sweeps: RefCell::new(vec![]),
@@ -3667,13 +3682,14 @@ mod placement {
                     asked: RefCell::new(Vec::new()),
                     bounds,
                 };
-                assert!(walk(&x.w.vm, &model, a, region).is_ok(), "only the actor itself and its rider");
-                blocker(&mut x, "Actor", false, &[]);
+                assert!(walk(&x.w.vm, &model, a, region).is_ok(), "only self, rider, and non-colliding actor");
+                let other = blocker(&mut x, "Actor", false, &["CollideActors", "BlockNonZeroExtent"]);
+                set_field(&mut x.w.vm.space, other, "bCollideActors", Value::Bool(true)).unwrap();
                 let got = walk(&x.w.vm, &model, a, region);
                 match want {
                     None => got.unwrap(),
                     Some(w) => {
-                        let what = encroach_not_read(got);
+                        let what = encroach_not_ported(got);
                         assert!(what.starts_with(w), "{what}");
                     }
                 }
@@ -3681,10 +3697,9 @@ mod placement {
         });
     }
 
-    /// Through the spawn, a passing check (review r1 of #503, low 3): a probe that collides with actors and with the
-    /// world, whose cylinder does not have `CollideActors`, passes the check (no colliding primitive, not moved, a
-    /// Clear level part, an empty overlap set) and goes on to PostBeginPlay and SetInitialState; it is made at the
-    /// location the spot search returned (the requested one, the first test being Clear).
+    /// Through the spawn, a passing check: a probe that collides with actors and with the world, whose cylinder does
+    /// not have `CollideActors`, passes the check and goes on to PostBeginPlay and SetInitialState; only the spot
+    /// search calls `box_test` (`CheckEncroachment` never tests level BSP, §7).
     #[test]
     fn a_colliding_actor_with_no_colliding_primitive_passes_the_check_to_post_begin_play() {
         run(|| {
@@ -3701,15 +3716,15 @@ mod placement {
             let begun: Vec<i32> = x.all_notes().into_iter().filter(|(o, _)| *o == p).map(|(_, k)| k).collect();
             assert_eq!(begun, vec![11, 12, 13], "PreBeginPlay, PostBeginPlay, SetInitialState");
             assert_eq!(field(&x.w.vm.space, p, "Location").unwrap(), asked_for, "the spot search's location");
-            // The spot search's first test, then the check's level part: both box tests of the cylinder's extent.
+            // Only the spot search's box test ran (CheckEncroachment never queries level BSP, §7).
             let asked = s.asked.borrow();
-            assert_eq!(asked.len(), 2, "{asked:?}");
+            assert_eq!(asked.len(), 1, "{asked:?}");
             assert!(asked.iter().all(|a| matches!(a, Asked::Test([10.0, 10.0, 20.0], ..))), "{asked:?}");
         });
     }
 
-    /// Through the spawn: a live actor whose primitive has `CollideActors` stops at the attach step, marked by the
-    /// spawn's boundary, its kind kept; the actor stays made.
+    /// Through the spawn: a live actor carrying an attached override-family component stops at the component
+    /// `BeginPlay` step (`NotPorted`), marked by the spawn's boundary, its kind kept; the actor stays made.
     #[test]
     fn a_spawn_s_attach_step_refusal_is_marked() {
         use crate::placement::encroachment::ATTACH_STEP;
@@ -3717,13 +3732,16 @@ mod placement {
             let mut x = fx();
             let wi = x.wi;
             script(&mut x, vec![], vec![], Test::Clear);
-            let comp = cylinder(&mut x, 5.0, 5.0, true);
+            let prim_cls = x.class("PrimitiveComponent");
+            let decal_cls = x.w.vm.space.classes.define("Engine.DecalComponent", Some(prim_cls), vec![]).unwrap();
+            let comp = x.w.vm.instantiate(decal_cls, "ToyDecal").unwrap();
+            set_field(&mut x.w.vm.space, comp, "bAttached", Value::Bool(true)).unwrap();
             let cdo = x.w.vm.defs.class_default(&mut x.w.vm.space, "Engine.Collider").unwrap();
             set_field(&mut x.w.vm.space, cdo, "CollisionComponent", Value::Object(Some(comp))).unwrap();
             let before = count(&x);
             let c = x.class("Collider");
             let (missing, text) = what(spawn(&mut x.w.vm, wi, &SpawnRequest::new(Some(c))).unwrap_err());
-            assert_eq!(missing, Missing::NotRead);
+            assert_eq!(missing, Missing::NotPorted);
             assert!(text.starts_with(&format!("stopped after partial writes: {ATTACH_STEP}")), "{text}");
             assert_eq!(count(&x), before + 1, "made, past PreBeginPlay");
         });
