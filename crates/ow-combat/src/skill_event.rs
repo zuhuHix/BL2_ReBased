@@ -19,22 +19,24 @@
 //!   structs (matched by canonical `StructId` via `ClassTable::struct_by_path`) + stored `Value::Array` of matching
 //!   `Value::Struct`;
 //! - any matching skill (`SkillInstigator == EventInstigator`, including both `None`, and `Definition` set): unread
-//!   event (`10, 11, 14, 17..=22, 27..=29, 31..=33, 35, 36, 40..=42`) or non-None `Pipeline` -> typed `NotRead`;
-//!   read/no-handler event (`0..=9, 12, 13, 15, 16, 23..=26, 30, 34, 37..=39, 43..=255`) with no damage data -> typed
-//!   `NotPorted` ([`SKILL_HANDLER`]);
+//!   event (`11, 14, 17..=22, 27..=29, 33, 35, 36, 40..=42`) or non-None `Pipeline` -> typed `NotRead`;
+//!   read/no-handler event (`0..=10, 12, 13, 15, 16, 23..=26, 30..=32, 34, 37..=39, 43..=255`) with no damage data ->
+//!   typed `NotPorted` ([`SKILL_HANDLER`]);
 //! - non-empty `DeferredSkillActivationList` -> typed `NotPorted` ([`DEFERRED_ACTIVATIONS`]);
 //! - supported path (no matching skill and empty deferred queue): writes `bAllowSkillActivation = true` and returns
 //!   nothing.
+
+use std::rc::Rc;
 
 use ow_core::{NotYet, ParityMode};
 use ow_object::ids::{FuncId, ObjRef, PropAddr, PropId};
 use ow_object::layout::PropKind;
 use ow_object::value::Value;
-use ow_vm::api::{NativeCall, Vm};
+use ow_vm::api::{NativeCall, NativeFn, Vm};
 use ow_vm::error::VmError;
 
 use crate::combat_music::bad;
-use crate::hit::bind_fn;
+use crate::hit::bind;
 
 /// VM service recording the exact `FuncId` when THIS module installed `notify_skill_event_native`.
 #[derive(Debug, Clone, Copy)]
@@ -57,9 +59,10 @@ const WHAT: &str = "SkillEffectManager.NotifySkillEvent";
 
 /// Whether `event` is one whose skill handler is unread or has an open response filter
 /// (`NATIVE_CONTROLLER_LIST_AND_SKILL_EVENT.md` section 5.1; events 30, 34, 38, and 39 were read in
-/// `NATIVE_RECENT_DAMAGE_AND_LINK14_BLEED.md` section 5.2, review r1 of #828).
+/// `NATIVE_RECENT_DAMAGE_AND_LINK14_BLEED.md` section 5.2, review r1 of #828; events 10, 31, and 32 were read in
+/// `NATIVE_RESET_AI_AND_SHIELD_DEPLETED.md` section 3.2/3.3, #840).
 pub fn is_unread_event(event: u8) -> bool {
-    matches!(event, 10 | 11 | 14 | 17..=22 | 27..=29 | 31..=33 | 35 | 36 | 40..=42)
+    matches!(event, 11 | 14 | 17..=22 | 27..=29 | 33 | 35 | 36 | 40..=42)
 }
 
 fn resident_with(vm: &Vm, o: ObjRef, what: &'static str) -> Result<(), VmError> {
@@ -91,8 +94,9 @@ fn scalar_object_slot(vm: &Vm, o: ObjRef, name: &str) -> Result<Option<ObjRef>, 
     }
 }
 
-/// Write-free, load-free, RNG-free preflight of `SkillEffectManager.NotifySkillEvent`. Returns the validated
-/// `bAllowSkillActivation` `PropId` when the call is on the supported no-match / empty-deferred path.
+/// Read-only, write-free, load-free, RNG-free preflight matching [`notify_skill_event`]: validates `manager`,
+/// `bAllowSkillActivation` writability, `ActiveSkills` residency/slots, `DeferredSkillActivationList`, and all
+/// refusal gates before any caller writes state. Returns the validated `bAllowSkillActivation` property id.
 pub(crate) fn preflight_notify_skill_event(
     vm: &Vm,
     manager: ObjRef,
@@ -263,6 +267,33 @@ pub fn notify_skill_event_native(c: &mut NativeCall<'_>) -> Result<Value, VmErro
     Ok(Value::None)
 }
 
+/// Marker service storing the canonical [`notify_skill_event_native`] `Rc` installed by [`register`] so callers
+/// (such as `ClearAllStatusEffects`) can run [`preflight_notify_skill_event`] write-free whenever `f` dispatches
+/// to this production body, without triggering the native shadow audit.
+struct NotifySkillEventBinding(NativeFn);
+
+/// Returns `true` when `f` is currently bound to the production [`notify_skill_event_native`] installed by
+/// [`register`] (unaudited, read-only).
+pub(crate) fn is_production_notify_skill_event(vm: &Vm, f: FuncId) -> Result<bool, VmError> {
+    let Some(svc) = vm.service::<NotifySkillEventBinding>() else {
+        return Ok(false);
+    };
+    let expected = svc
+        .try_borrow()
+        .map_err(|_| VmError::ServiceBorrowed("NotifySkillEventBinding"))?;
+    let Some(d) = vm.function(f) else {
+        return Ok(false);
+    };
+    let Some(key) = d.native_key.as_deref() else {
+        return Ok(false);
+    };
+    let pkg = d.path.as_str().split('.').next().unwrap_or("");
+    let Some(bound) = vm.native_in(pkg, key) else {
+        return Ok(false);
+    };
+    Ok(Rc::ptr_eq(&bound, &expected.0))
+}
+
 /// Binds `WillowGame.SkillEffectManager.NotifySkillEvent` in Off (keep-existing). Reference binds nothing.
 pub fn register(vm: &mut Vm) -> Result<(), VmError> {
     if vm.parity != ParityMode::Off {
@@ -272,13 +303,18 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
         .find_function(NOTIFY_SKILL_EVENT)
         .ok()
         .is_some_and(|id| vm.is_bound_unaudited(id));
-    bind_fn(vm, NOTIFY_SKILL_EVENT, notify_skill_event_native)?;
+    let imp: NativeFn = Rc::new(notify_skill_event_native);
+    bind(vm, NOTIFY_SKILL_EVENT, Rc::clone(&imp))?;
     if !was_bound
         && let Ok(id) = vm.find_function(NOTIFY_SKILL_EVENT)
         && vm.is_bound_unaudited(id)
-        && vm.service::<InstalledSkillEvent>().is_none()
     {
-        vm.add_service(InstalledSkillEvent(id))?;
+        if vm.service::<InstalledSkillEvent>().is_none() {
+            vm.add_service(InstalledSkillEvent(id))?;
+        }
+        if vm.service::<NotifySkillEventBinding>().is_none() {
+            vm.add_service(NotifySkillEventBinding(imp))?;
+        }
     }
     Ok(())
 }
