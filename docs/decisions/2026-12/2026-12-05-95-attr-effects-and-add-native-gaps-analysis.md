@@ -39,7 +39,7 @@ so a separate implementer lane can close every `NotRead` in both files:
 3. **`effects.rs` script verification and test hygiene (EF1–EF2):**
    - `Engine.AttributeEffect.ApplyAttributeEffects` and `RemoveAttributeEffects` are 100% pure UnrealScript matching
      `effects.rs`. Replace `TestSteps.value`'s synthetic `NotRead` (`L874`) with `NotPorted`, and update `L1322`
-     (`WillowWeapon.ClipSize`) in lockstep with `storage.rs` (`2026-12-05-93`).
+     (`WillowWeapon.ClipSize`) in lockstep once the separate `storage.rs` `OnAttributeValueChanged` lane lands.
 
 ### Verification status
 
