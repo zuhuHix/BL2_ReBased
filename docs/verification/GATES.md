@@ -654,6 +654,21 @@ single-value `GetValue` / `GetBaseValue` returns `BadData`; and (3) `load_free_r
 and `refuse_unloaded` (`PREFLIGHT_UNLOADED`) are reclassified from `NotRead` to `NotPorted`. Zero code changed, so no
 measured number moved. UNVERIFIED in game. Decision `2026-12-05-63`.
 
+**ANALYST-CLASS-ROUTE-GAPS (2026-12-05, pc-hummer, docs only, on docs/native-class-route-gaps from main 36afe7232):**
+AI-assisted (Antigravity). `NATIVE_CLASS_ROUTE_GAPS.md` supplies clean-room rules addressing the 11 recorded runtime
+`NotRead` call sites in `crates/ow-world/src/world/class_route.rs`: (1) `GBXDefinition.GetDefinition` uses
+`IsA(DefinitionClass)` (non-exact class match) in both its in-memory any-package lookup and object-by-name loader
+(admitting subclasses, skipping unrelated live objects, and returning `None` without loading unrelated exports via
+`DefStore::holder_class`), resolves bare names in memory across all packages (newest-first hash order; `None` if absent
+without disk load), and splits on fixed delimiter `"."` in Step 3 (package load + retry, returning `None` when
+`DefStore` misses); (2) `WillowPlayerPawnDataManager.LoadPlayerPawnDataAsync` looks up bare paths in memory with a null
+outer (matching only top-level objects with absent `Outer`, else exact no-op), queues asynchronous package loading
+(with `"_SF"` under seek-free loading when the editor flag is false in shipping builds) on dotted-path misses
+(reclassified from `NotRead` to `NotPorted`), dispatches callbacks via
+`PlayerContext.QueryInterface(IStreamingDataEvent)` (clean no-op on `None`), and treats wrong `RunStreamingDataEvent`
+parameter shapes as `VmError::Script`. Zero code changed, so no measured number moved. UNVERIFIED in game. Decision
+`2026-12-05-65`.
+
 **ANALYST-ADD-HIT-LOCATION (2026-12-05, pc-hummer, docs only, on docs/native-add-hit-location from main ef0b55b3):**
 AI-assisted (Antigravity). NATIVE_ADD_HIT_LOCATION.md supplies clean-room evidence for follow-up Off implementations on
 the final tails of Links 3/5 and Link 14: (1) `WillowAIPawn.AddHitLocation(vector)` resolves the root
