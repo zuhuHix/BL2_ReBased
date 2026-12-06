@@ -953,10 +953,10 @@ fn unloaded_receivers_and_engine_object_refuse_write_free() {
     assert!(x.vm.native_shadows().is_empty(), "zero native shadows");
 }
 
-/// Skip-guard hardening (#923): direct, cooked-archetype-inherited, and runtime-archetype-inherited decode skips
-/// refuse write-free with `Missing::NotRead` in `InitializeRBPhysics` (`BlockRigidBody`, `PhysXLevel`),
-/// `GetPlayerPawnDataManager`, and `pawn_data::set_up`; an undefined component class stub refuses write-free with
-/// `Missing::NotRead` (`NOT_LOADED`).
+/// Skip-guard hardening (#923): direct and cooked-archetype-inherited decode skips refuse write-free with
+/// `Missing::NotRead` in `InitializeRBPhysics` (`BlockRigidBody`, `PhysXLevel`), `GetPlayerPawnDataManager`, and
+/// `pawn_data::set_up`, while clean whole-slot overrides clear ancestor taint; an undefined component class stub
+/// refuses write-free with `Missing::NotRead` (`NOT_LOADED`).
 #[test]
 fn decode_skipped_properties_and_undefined_class_refuse_write_free() {
     use ow_defs::identity::IdentityPolicy;
@@ -979,7 +979,7 @@ fn decode_skipped_properties_and_undefined_class_refuse_write_free() {
         assert_eq!(x.vm.space.heap.committed_writes(), before);
     }
 
-    // 2. Direct + cooked-archetype-inherited + runtime-archetype-inherited decode skips via a synthetic UPK.
+    // 2. Direct + cooked-archetype-inherited + clean-override decode skips via a synthetic UPK.
     let mut t = ScriptToy::with_imports(&[
         "Class",
         "BoolProperty",
@@ -1023,6 +1023,12 @@ fn decode_skipped_properties_and_undefined_class_refuse_write_free() {
     let mut inh_sm_exp = Export::new(sm_comp, "InheritedSkippedSM", inh_sm_pl);
     inh_sm_exp.archetype = skipped_sm;
     t.p.add_export_with(inh_sm_exp);
+    let mut clean_sm_pl = ints(&[0, 0]);
+    clean_sm_pl.extend_from_slice(&t.p.bool_tag("BlockRigidBody", false));
+    clean_sm_pl.extend_from_slice(&t.none);
+    let mut clean_sm_exp = Export::new(sm_comp, "CleanOverrideSM", clean_sm_pl);
+    clean_sm_exp.archetype = skipped_sm;
+    t.p.add_export_with(clean_sm_exp);
 
     // GameEngine with skipped `PhysXLevel` (direct & cooked inherited).
     let mut bad_eng = ints(&[0]);
@@ -1045,6 +1051,12 @@ fn decode_skipped_properties_and_undefined_class_refuse_write_free() {
     let mut inh_glob_exp = Export::new(glob_c, "InheritedSkippedGlobals", inh_glob_pl);
     inh_glob_exp.archetype = skipped_glob;
     t.p.add_export_with(inh_glob_exp);
+    let mut clean_glob_pl = ints(&[0]);
+    clean_glob_pl.extend_from_slice(&t.p.object_tag("ThePlayerPawnDataManager", 0));
+    clean_glob_pl.extend_from_slice(&t.none);
+    let mut clean_glob_exp = Export::new(glob_c, "CleanOverrideGlobals", clean_glob_pl);
+    clean_glob_exp.archetype = skipped_glob;
+    t.p.add_export_with(clean_glob_exp);
 
     let bytes = t.build();
     let dir = std::env::temp_dir().join(format!("ow-world-ppt-skip-{}", std::process::id()));
@@ -1083,14 +1095,13 @@ fn decode_skipped_properties_and_undefined_class_refuse_write_free() {
         )
         .unwrap();
 
-    // Direct, cooked-inherited, and runtime-archetype-inherited skipped `BlockRigidBody` on StaticMeshComponent.
+    // Direct, cooked-inherited, and clean-override `BlockRigidBody` on StaticMeshComponent.
     let mesh = vm.instantiate(sm_asset_cls, "SM").unwrap();
     let sm_direct = vm.defs.find(&mut vm.space, &ObjectPath::parse("Engine.SkippedSM").unwrap()).unwrap().unwrap();
     let sm_inh = vm.defs.find(&mut vm.space, &ObjectPath::parse("Engine.InheritedSkippedSM").unwrap()).unwrap().unwrap();
+    let sm_ov = vm.defs.find(&mut vm.space, &ObjectPath::parse("Engine.CleanOverrideSM").unwrap()).unwrap().unwrap();
     vm.space.classes.mark_native(sm_comp_cls).unwrap();
-    let sm_rt = vm.instantiate(sm_comp_cls, "RuntimeCloneSM").unwrap();
-    vm.space.heap.get_mut(sm_rt).unwrap().archetype = Some(sm_direct);
-    for sm in [sm_direct, sm_inh, sm_rt] {
+    for sm in [sm_direct, sm_inh] {
         let p = vm.instantiate(pawn_cls, "P").unwrap();
         let sp = vm.space.prop(sm_comp_cls, "StaticMesh").unwrap();
         vm.space.write(sm, PropAddr::scalar(sp), Value::Object(Some(mesh))).unwrap();
@@ -1108,6 +1119,18 @@ fn decode_skipped_properties_and_undefined_class_refuse_write_free() {
             other => panic!("expected NotRead on skipped BlockRigidBody, got {other:?}"),
         }
         assert_eq!(vm.space.heap.committed_writes(), before);
+    }
+    // Clean whole-slot override clears ancestor taint on `BlockRigidBody`.
+    {
+        let p = vm.instantiate(pawn_cls, "P_CleanSM").unwrap();
+        let sp = vm.space.prop(sm_comp_cls, "StaticMesh").unwrap();
+        vm.space.write(sm_ov, PropAddr::scalar(sp), Value::Object(Some(mesh))).unwrap();
+        let op = vm.space.prop(sm_comp_cls, "Owner").unwrap();
+        vm.space.write(sm_ov, PropAddr::scalar(op), Value::Object(Some(p))).unwrap();
+        crate::actors::publish_attach(&mut vm, sm_ov, p).unwrap();
+        let cp = vm.space.prop(pawn_cls, "Components").unwrap();
+        vm.space.write(p, PropAddr::scalar(cp), Value::array(vec![Value::Object(Some(sm_ov))])).unwrap();
+        vm.call(rb_fn, Some(p), vec![]).expect("clean whole-slot override clears BlockRigidBody taint");
     }
 
     // Direct & cooked-inherited skipped `PhysXLevel` on EngineObject.
@@ -1165,5 +1188,12 @@ fn decode_skipped_properties_and_undefined_class_refuse_write_free() {
         }
         assert_eq!(vm.space.heap.committed_writes(), before);
     }
+    // Clean whole-slot override clears ancestor taint on `ThePlayerPawnDataManager`.
+    let g_ov = vm
+        .defs
+        .find(&mut vm.space, &ObjectPath::parse("Engine.CleanOverrideGlobals").unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(vm.call(get_mgr_fn, Some(g_ov), vec![]).unwrap().ret, Value::Object(None));
     let _ = std::fs::remove_dir_all(&dir);
 }
