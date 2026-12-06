@@ -245,6 +245,24 @@ future Off implementations of all 19 remaining unread/partial/unported Link 14 n
 awaiting implementation) and approved Hub rulings L14-R1..L14-R3 (Option A) (including `Actor.SetLocation` in
 `ResurrectAtLocation`). No code changed, so no measured number moved. UNVERIFIED in game. Decision `2026-12-05-11`.
 
+**ANALYST-INVENTORY-PICKUP-GAPS (2026-12-05, pc-hummer, docs only, on docs/native-inventory-pickup-gaps from main
+ef0b55b3):** AI-assisted (Antigravity / Gemini 4 Neon). NATIVE_INVENTORY_PICKUP_GAPS.md (decision `2026-12-05-24`)
+documents clean-room behavioral contracts for the remaining unread native gaps (`NotRead`) in
+`crates/ow-inventory/src/pickup.rs`, `pickup_targeting.rs`, and `pickup_cost.rs` (runtime refusals remain on `main`
+awaiting implementation): (1) `pickup.rs`: `GetInventoryPawn` / `GetPawnInventoryManager` vehicle/driver resolution
+across all 21 `Pawn` subclasses, 9-UPK `DroppedPickup`/`IPickupable` census (`DroppedPickup` and `WillowPickup` are the
+only two implementers/subclasses; `DroppedPickup.Pickupable_IsEnabled` returns `true`,
+`GetPickupableInventoryDefinition` returns `None` on null `Inventory` and calls `WillowInventory`'s native
+`GetInventoryDefinition`, and `Engine.Weapon` shares `Engine.WillowInventory`'s `None` stub for 15/15 coverage); (2)
+`pickup_targeting.rs`: `WillowGlobals.GetGlobalsDefinition` first-load and challenge numbering, HUD suspend query
+(`IsDead` + `Controller.IsUsingVehicle(true)` across all 21 `Pawn` classes and `DrivenVehicle`), post-score
+`WillowPlayerPawn`-only cast, `shrink_step` `PlayerController.IsSplitscreenPlayer` rule, and unguarded `WPlayerOwner`
+dispatch confirmation; (3) `pickup_cost.rs`: `IPickupable` cost query (`DroppedPickup` returns `false`, `WillowPickup`
+reads `bCostsToPickUp`/`CostsToPickUpType`/`CostsToPickUpAmount`) and golden-key affordability/payment
+(`GetNumGoldenKeysAvailable`, `RemoteNumGoldenKeysAvailable`, `CachedProfileSettings` setting `WPS_GoldenKeysEarned =
+162`, returning `0` cleanly when `CachedProfileSettings == None`, `SpendGoldenKey`). Zero Hub rulings needed. No code
+changed, so no measured number moved. UNVERIFIED in game. Decision `2026-12-05-24`.
+
 **ANALYST-MAYA-ACTION-SKILL-FLAGS-AND-SPECIAL-MOVE (2026-12-05, pc-hummer, docs only, on
 docs/native-maya-action-skill-flags-and-special-move from main ef0b55b3):** AI-assisted (Antigravity / Gemini 4 Neon).
 `NATIVE_MAYA_ACTION_SKILL_TAIL.md` documents clean-room behavioral contracts for the remaining unread native behavior in
