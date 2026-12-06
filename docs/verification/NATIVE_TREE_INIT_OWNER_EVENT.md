@@ -264,3 +264,11 @@ after.
 2. After the event, `AimOffset` is the instanced tree's `WillowAnimNodeAimOffset` (its outer the `Mesh`),
    `LeftHandIK` the instanced `LeftHandGrip` control, and `ArmBoneBlend` None.
 3. On a spawned enemy, the event fires once per animated mesh with `Pawn`'s version only.
+
+## Read since (2026-12-05, decision `2026-12-05-119`)
+
+[NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md](NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md) section 5.3
+documents `GATHER` (`tree_lookup.rs:153, 158`) and `FOREIGN` (`tree_lookup.rs:180, 190`): `FindAnimNode` falls back to a
+depth-first pre-order, cycle-guarded walk from `Animations` through each child's `Anim` reference in `Children` array
+order, and neither `FindAnimNode` nor `FindSkelControl` checks `Outer` or copy membership (analysis complete; runtime
+refusals remain on `main` awaiting implementation, `UNVERIFIED` in game).
