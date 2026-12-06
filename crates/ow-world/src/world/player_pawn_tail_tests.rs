@@ -952,3 +952,218 @@ fn unloaded_receivers_and_engine_object_refuse_write_free() {
     assert_eq!(x.vm.space.heap.committed_writes(), before);
     assert!(x.vm.native_shadows().is_empty(), "zero native shadows");
 }
+
+/// Skip-guard hardening (#923): direct, cooked-archetype-inherited, and runtime-archetype-inherited decode skips
+/// refuse write-free with `Missing::NotRead` in `InitializeRBPhysics` (`BlockRigidBody`, `PhysXLevel`),
+/// `GetPlayerPawnDataManager`, and `pawn_data::set_up`; an undefined component class stub refuses write-free with
+/// `Missing::NotRead` (`NOT_LOADED`).
+#[test]
+fn decode_skipped_properties_and_undefined_class_refuse_write_free() {
+    use ow_defs::identity::IdentityPolicy;
+    use ow_package::testkit::script::ScriptToy;
+    use ow_package::testkit::{Export, ints};
+
+    // 1. Undefined component class stub refuses write-free with `NotRead` (`NOT_LOADED`).
+    {
+        let mut x = fx();
+        let undef_cls = x.vm.space.classes.declare("Engine.UndefinedCompStub").unwrap();
+        let stub = x.make(x.component, "StubComp");
+        let before = x.vm.space.heap.committed_writes();
+        match is_actor_component(&x.vm, stub, undef_cls).unwrap_err() {
+            VmError::NotYet(ny) => {
+                assert_eq!(ny.missing, Missing::NotRead);
+                assert!(ny.what.contains(NOT_LOADED), "{ny:?}");
+            }
+            other => panic!("expected NotRead(NOT_LOADED) on undefined class stub, got {other:?}"),
+        }
+        assert_eq!(x.vm.space.heap.committed_writes(), before);
+    }
+
+    // 2. Direct + cooked-archetype-inherited + runtime-archetype-inherited decode skips via a synthetic UPK.
+    let mut t = ScriptToy::with_imports(&[
+        "Class",
+        "BoolProperty",
+        "IntProperty",
+        "ByteProperty",
+        "ObjectProperty",
+        "ArrayProperty",
+    ]);
+    let object = t.class("Object", 0);
+    let actor = t.class("Actor", object);
+    t.prop("Bool", actor, "bDeleteMe", 0, 0);
+    t.prop("Byte", actor, "Physics", 0, 0);
+    let comp_elem = t.prop("Object", 0, "CompElem", 0, object);
+    t.prop("Array", actor, "Components", 0, comp_elem);
+    t.prop("Object", actor, "CollisionComponent", 0, object);
+    t.prop("Bool", actor, "bPushesRigidBodies", 0, 0);
+    let _pawn_c = t.class("WillowPawn", actor);
+    let ac = t.class("ActorComponent", object);
+    t.prop("Object", ac, "Owner", 0, actor);
+    t.prop("Bool", ac, "bAttached", 0, 0);
+    let prim = t.class("PrimitiveComponent", ac);
+    t.prop("Object", prim, "BodyInstance", 0, object);
+    t.prop("Bool", prim, "bDisableAllRigidBody", 0, 0);
+    t.prop("Bool", prim, "BlockRigidBody", 0, 0);
+    let sm_asset = t.class("StaticMesh", object);
+    let sm_comp = t.class("StaticMeshComponent", prim);
+    t.prop("Object", sm_comp, "StaticMesh", 0, sm_asset);
+    let eng_c = t.class("GameEngine", object);
+    t.prop("Int", eng_c, "PhysXLevel", 0, 0);
+    let mgr_c = t.class("WillowPlayerPawnDataManager", object);
+    let glob_c = t.class("WillowGlobals", object);
+    t.prop("Object", glob_c, "ThePlayerPawnDataManager", 0, mgr_c);
+
+    // StaticMeshComponent (Engine.ActorComponent subclass -> 8-byte component preamble) with skipped `BlockRigidBody`.
+    let mut bad_sm = ints(&[0, 0]);
+    bad_sm.extend_from_slice(&t.p.str_tag("BlockRigidBody", "bad-type"));
+    bad_sm.extend_from_slice(&t.none);
+    let skipped_sm = t.p.add_export(sm_comp, "SkippedSM", bad_sm);
+    let mut inh_sm_pl = ints(&[0, 0]);
+    inh_sm_pl.extend_from_slice(&t.none);
+    let mut inh_sm_exp = Export::new(sm_comp, "InheritedSkippedSM", inh_sm_pl);
+    inh_sm_exp.archetype = skipped_sm;
+    t.p.add_export_with(inh_sm_exp);
+
+    // GameEngine with skipped `PhysXLevel` (direct & cooked inherited).
+    let mut bad_eng = ints(&[0]);
+    bad_eng.extend_from_slice(&t.p.str_tag("PhysXLevel", "bad-type"));
+    bad_eng.extend_from_slice(&t.none);
+    let skipped_eng = t.p.add_export(eng_c, "SkippedEngine", bad_eng);
+    let mut inh_eng_pl = ints(&[0]);
+    inh_eng_pl.extend_from_slice(&t.none);
+    let mut inh_eng_exp = Export::new(eng_c, "InheritedSkippedEngine", inh_eng_pl);
+    inh_eng_exp.archetype = skipped_eng;
+    t.p.add_export_with(inh_eng_exp);
+
+    // WillowGlobals with skipped `ThePlayerPawnDataManager` (direct & cooked inherited).
+    let mut bad_glob = ints(&[0]);
+    bad_glob.extend_from_slice(&t.p.str_tag("ThePlayerPawnDataManager", "bad-type"));
+    bad_glob.extend_from_slice(&t.none);
+    let skipped_glob = t.p.add_export(glob_c, "SkippedGlobals", bad_glob);
+    let mut inh_glob_pl = ints(&[0]);
+    inh_glob_pl.extend_from_slice(&t.none);
+    let mut inh_glob_exp = Export::new(glob_c, "InheritedSkippedGlobals", inh_glob_pl);
+    inh_glob_exp.archetype = skipped_glob;
+    t.p.add_export_with(inh_glob_exp);
+
+    let bytes = t.build();
+    let dir = std::env::temp_dir().join(format!("ow-world-ppt-skip-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let defs = DefStore::from_synthetic(&dir, &[("Engine.upk", &bytes)], IdentityPolicy::FirstInScanOrder, ParityMode::Off).unwrap();
+    let mut vm = Vm::new(ObjectSpace::new(), defs, Rc::new(AttributeSystem::new_empty()), ParityMode::Off);
+    register(&mut vm).unwrap();
+    ow_vm::api::NativePack::register(&crate::world::pawn_data::Pack, &mut vm).unwrap();
+    let pawn_cls = vm.find_class("Engine.WillowPawn").unwrap();
+    let actor_cls = vm.find_class("Engine.Actor").unwrap();
+    let sm_asset_cls = vm.find_class("Engine.StaticMesh").unwrap();
+    let sm_comp_cls = vm.find_class("Engine.StaticMeshComponent").unwrap();
+    let glob_cls = vm.find_class("Engine.WillowGlobals").unwrap();
+    let mgr_cls = vm.find_class("Engine.WillowPlayerPawnDataManager").unwrap();
+    vm.add_service(crate::actors::Actors::new(actor_cls)).unwrap();
+    crate::actors::add_empty_scene(&mut vm).unwrap();
+
+    let rb_fn = vm
+        .declare_function(
+            FunctionDecl::native(
+                ObjectPath::parse("Engine.WillowPawn.InitializeRBPhysics").unwrap(),
+                "WillowPawn.InitializeRBPhysics()",
+            )
+            .with_owner(pawn_cls),
+        )
+        .unwrap();
+    let ret_name = vm.space.names.intern("ReturnValue");
+    let get_mgr_fn = vm
+        .declare_function(
+            FunctionDecl::native(
+                ObjectPath::parse("Engine.WillowGlobals.GetPlayerPawnDataManager").unwrap(),
+                crate::world::pawn_data::GET_MANAGER,
+            )
+            .with_owner(glob_cls)
+            .with_result(PropertyDecl::new(ret_name, PropKind::Object { class: mgr_cls })),
+        )
+        .unwrap();
+
+    // Direct, cooked-inherited, and runtime-archetype-inherited skipped `BlockRigidBody` on StaticMeshComponent.
+    let mesh = vm.instantiate(sm_asset_cls, "SM").unwrap();
+    let sm_direct = vm.defs.find(&mut vm.space, &ObjectPath::parse("Engine.SkippedSM").unwrap()).unwrap().unwrap();
+    let sm_inh = vm.defs.find(&mut vm.space, &ObjectPath::parse("Engine.InheritedSkippedSM").unwrap()).unwrap().unwrap();
+    vm.space.classes.mark_native(sm_comp_cls).unwrap();
+    let sm_rt = vm.instantiate(sm_comp_cls, "RuntimeCloneSM").unwrap();
+    vm.space.heap.get_mut(sm_rt).unwrap().archetype = Some(sm_direct);
+    for sm in [sm_direct, sm_inh, sm_rt] {
+        let p = vm.instantiate(pawn_cls, "P").unwrap();
+        let sp = vm.space.prop(sm_comp_cls, "StaticMesh").unwrap();
+        vm.space.write(sm, PropAddr::scalar(sp), Value::Object(Some(mesh))).unwrap();
+        let op = vm.space.prop(sm_comp_cls, "Owner").unwrap();
+        vm.space.write(sm, PropAddr::scalar(op), Value::Object(Some(p))).unwrap();
+        crate::actors::publish_attach(&mut vm, sm, p).unwrap();
+        let cp = vm.space.prop(pawn_cls, "Components").unwrap();
+        vm.space.write(p, PropAddr::scalar(cp), Value::array(vec![Value::Object(Some(sm))])).unwrap();
+        let before = vm.space.heap.committed_writes();
+        match vm.call(rb_fn, Some(p), vec![]).unwrap_err() {
+            VmError::NotYet(ny) => {
+                assert_eq!(ny.missing, Missing::NotRead);
+                assert!(ny.what.contains("BlockRigidBody"), "{ny:?}");
+            }
+            other => panic!("expected NotRead on skipped BlockRigidBody, got {other:?}"),
+        }
+        assert_eq!(vm.space.heap.committed_writes(), before);
+    }
+
+    // Direct & cooked-inherited skipped `PhysXLevel` on EngineObject.
+    let eng_direct = vm.defs.find(&mut vm.space, &ObjectPath::parse("Engine.SkippedEngine").unwrap()).unwrap().unwrap();
+    let eng_inh = vm
+        .defs
+        .find(&mut vm.space, &ObjectPath::parse("Engine.InheritedSkippedEngine").unwrap())
+        .unwrap()
+        .unwrap();
+    let clean_sm = vm.instantiate(sm_comp_cls, "CleanSM").unwrap();
+    let sp = vm.space.prop(sm_comp_cls, "StaticMesh").unwrap();
+    vm.space.write(clean_sm, PropAddr::scalar(sp), Value::Object(Some(mesh))).unwrap();
+    let p_eng = vm.instantiate(pawn_cls, "P_Eng").unwrap();
+    let op = vm.space.prop(sm_comp_cls, "Owner").unwrap();
+    vm.space.write(clean_sm, PropAddr::scalar(op), Value::Object(Some(p_eng))).unwrap();
+    crate::actors::publish_attach(&mut vm, clean_sm, p_eng).unwrap();
+    let cp = vm.space.prop(pawn_cls, "Components").unwrap();
+    vm.space.write(p_eng, PropAddr::scalar(cp), Value::array(vec![Value::Object(Some(clean_sm))])).unwrap();
+    vm.add_service(EngineObject(eng_direct)).unwrap();
+    for eng in [eng_direct, eng_inh] {
+        vm.service::<EngineObject>().unwrap().borrow_mut().0 = eng;
+        let before = vm.space.heap.committed_writes();
+        match vm.call(rb_fn, Some(p_eng), vec![]).unwrap_err() {
+            VmError::NotYet(ny) => {
+                assert_eq!(ny.missing, Missing::NotRead);
+                assert!(ny.what.contains("PhysXLevel"), "{ny:?}");
+            }
+            other => panic!("expected NotRead on skipped PhysXLevel, got {other:?}"),
+        }
+        assert_eq!(vm.space.heap.committed_writes(), before);
+    }
+
+    // Direct & cooked-inherited skipped `ThePlayerPawnDataManager` on WillowGlobals (`GetPlayerPawnDataManager` & `set_up`).
+    let g_direct = vm.defs.find(&mut vm.space, &ObjectPath::parse("Engine.SkippedGlobals").unwrap()).unwrap().unwrap();
+    let g_inh = vm
+        .defs
+        .find(&mut vm.space, &ObjectPath::parse("Engine.InheritedSkippedGlobals").unwrap())
+        .unwrap()
+        .unwrap();
+    for g in [g_direct, g_inh] {
+        let before = vm.space.heap.committed_writes();
+        match vm.call(get_mgr_fn, Some(g), vec![]).unwrap_err() {
+            VmError::NotYet(ny) => {
+                assert_eq!(ny.missing, Missing::NotRead);
+                assert!(ny.what.contains("ThePlayerPawnDataManager"), "{ny:?}");
+            }
+            other => panic!("expected NotRead on skipped ThePlayerPawnDataManager in get_manager, got {other:?}"),
+        }
+        match crate::world::pawn_data::set_up(&mut vm, g).unwrap_err() {
+            VmError::NotYet(ny) => {
+                assert_eq!(ny.missing, Missing::NotRead);
+                assert!(ny.what.contains("ThePlayerPawnDataManager"), "{ny:?}");
+            }
+            other => panic!("expected NotRead on skipped ThePlayerPawnDataManager in set_up, got {other:?}"),
+        }
+        assert_eq!(vm.space.heap.committed_writes(), before);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

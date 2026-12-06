@@ -20,7 +20,12 @@ behavioural stop (9 of 11 sites), keeping only the 2 VM loader/residency guards 
      `Engine.ActorComponent` classes by `first_native(vm, class)`:
      - **Bucket 1 (137 classes):** all non-primitive `ActorComponent`s, all 4 `ApexComponentBase` subclasses,
        `InstancedStaticMeshComponent`, and all 68 shape-less `PrimitiveComponent`s -> exact no-op (`Ok(())`, zero
-       writes). A non-`Engine.ActorComponent` class is a `VmError::Script` data error.
+       writes). An undefined class stub along the chain refuses write-free with `NotRead` (`NOT_LOADED`); a defined
+       non-`Engine.ActorComponent` class is a `VmError::Script` data error.
+   - Wired `DefStore::is_skipped_or_inherited` (walking runtime `archetype` hops) on every branch-driving/semantic
+     property read in `player_pawn_tail.rs` (including `Engine.PhysXLevel`) and `pawn_data.rs`
+     (`ThePlayerPawnDataManager`) so decoded property skips refuse write-free with typed `NotRead` instead of falling
+     back to defaults.
      - **Bucket 2 (`SET_UP_SKELETAL`, 8 classes):** expanded from 4 to all 8 `SkeletalMeshComponent` subclasses
        (adding `WillowPreviewComponent`, `PerchPreviewComponent`, `PhysicsJumpPreviewComponent`,
        `WillowPopulationPointPreviewComponent`).
@@ -93,6 +98,4 @@ behavioural stop (9 of 11 sites), keeping only the 2 VM loader/residency guards 
 
 ## Open items
 
-- Renumber placeholder `NNN` to the next sequential decision number on merge (after PR `#919`, decision
-  `2026-12-05-46`).
 - Live `bl-sdk` confirmation of all 4 items in `NATIVE_PLAYER_PAWN_TAIL_AND_PAWN_DATA_GAPS.md` section 6.

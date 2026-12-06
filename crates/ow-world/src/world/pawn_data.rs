@@ -6,9 +6,9 @@
 //! game.
 //!
 //! **GetPlayerPawnDataManager** (section 2.1). A plain read of the globals' `ThePlayerPawnDataManager`: it creates
-//! nothing and returns `None` when unset. During world initialization (`UWorld::Init`), the game creates the world's
-//! `WillowGlobals` and invokes its setup virtual before any actor or controller script runs; the host/harness calls
-//! [`set_up`] at the same point.
+//! nothing and returns `None` when unset. During world initialization, the game creates the world's `WillowGlobals`
+//! and runs its globals setup hook before any actor or controller script runs; the host/harness calls [`set_up`] at
+//! the same point.
 //!
 //! **The set-up step** ([`set_up`], section 2.2). When `ThePlayerPawnDataManager` is `None`:
 //! 1. picks the first live, non-pending-kill `WillowPlayerPawnDataManager` (`vm.space.live(class)` already skips CDOs
@@ -17,7 +17,7 @@
 //!    `Transient` package and adds it to the root set; the port has no `Transient` package, so it has no outer, and
 //!    nothing frees run-time objects here.
 //!
-//! **FindAlreadyLoadedObject(Path)** (section 3). Calls `StaticFindObject(Object, None, Path, false)` without loading
+//! **FindAlreadyLoadedObject(Path)** (section 3). Performs an in-memory object lookup by path without loading
 //! anything:
 //! - normalizes optional `Class'InnerPath'` single quotes (stripping outside the first and last `'`) and replaces `:`
 //!   separators with `.`;
@@ -91,19 +91,41 @@ fn require_resident(vm: &Vm, o: ObjRef, what: &str) -> Result<(), VmError> {
     Ok(())
 }
 
+fn check_not_skipped(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<(), VmError> {
+    let class = vm.space.heap.get(o)?.class;
+    let Some(prop) = vm.space.prop(class, name) else {
+        return Ok(());
+    };
+    let mut cur = Some(o);
+    for _ in 0..64 {
+        let Some(h) = cur else {
+            break;
+        };
+        if vm.defs.is_skipped_or_inherited(&vm.space, h, prop) {
+            return Err(NotYet::not_read(format!("{what}: {name} was skipped during decode"), RECORD_GAPS).into());
+        }
+        cur = vm.space.heap.get(h).ok().and_then(|obj| obj.archetype);
+    }
+    Ok(())
+}
+
 /// The globals set-up step for `ThePlayerPawnDataManager` on `globals` (section 2.2; UNVERIFIED in game). A field
 /// already set is kept; otherwise reuses the first live non-pending-kill `WillowPlayerPawnDataManager`, or creates one
 /// from class defaults (preflighting the field write before creation and marking post-creation write failures
 /// `after_partial_writes`). Returns the manager the field holds afterwards.
 pub fn set_up(vm: &mut Vm, globals: ObjRef) -> Result<ObjRef, VmError> {
     require_resident(vm, globals, GET_MANAGER)?;
+    check_not_skipped(vm, globals, FIELD, GET_MANAGER)?;
     if let Some(m) = object(&vm.space, globals, FIELD)? {
         return Ok(m);
     }
     let (prop, class) = manager_field(vm, globals)?;
     // Preflight slot writability before allocating a new manager (section 2.2).
     vm.space.heap.check_write_in(&vm.space.classes, globals, PropAddr::scalar(prop), &[], &Value::Object(None))?;
-    let existing = vm.space.live(class).next();
+    let existing = vm
+        .space
+        .live(class)
+        .find(|&o| !vm.defs.is_unloaded(&vm.space, o) && !vm.defs.is_failed(&vm.space, o));
     let (manager, created) = match existing {
         Some(existing) => (existing, false),
         None => (instantiate_from_defaults(vm, class)?, true),
@@ -124,10 +146,11 @@ fn get_manager(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
         return Ok(Value::Object(None));
     };
     require_resident(c.vm, globals, GET_MANAGER)?;
+    check_not_skipped(c.vm, globals, FIELD, GET_MANAGER)?;
     Ok(Value::Object(object(&c.vm.space, globals, FIELD)?))
 }
 
-/// Normalizes a `StaticFindObject` path (section 3.1): strips optional `Class'InnerPath'` quotes (only when the
+/// Normalizes an object-lookup path (section 3.1): strips optional `Class'InnerPath'` quotes (only when the
 /// string ends with `'`) and replaces `:` separators with `.`.
 fn normalize_find_path(raw: &str) -> String {
     let inner = match (raw.find('\''), raw.rfind('\'')) {
@@ -161,7 +184,7 @@ pub fn find_already_loaded(vm: &mut Vm, any: ObjRef, path: &str) -> Result<Optio
     lookup(vm, any, path)
 }
 
-/// `FindAlreadyLoadedObject`'s `StaticFindObject(Object, None, path, false)` lookup (section 3; UNVERIFIED in game),
+/// `FindAlreadyLoadedObject`'s in-memory path lookup (section 3; UNVERIFIED in game),
 /// for the manager `me`: the object in memory, or None, or `LayerAbsent` where the port lacks on-demand package
 /// loading or `Transient` package naming. `LoadPlayerPawnDataAsync` asks the same routine (NATIVE_PLAYER_CLASS.md
 /// section 3 step 2).
@@ -172,13 +195,16 @@ pub(crate) fn lookup(vm: &mut Vm, me: ObjRef, raw_path: &str) -> Result<Option<O
     }
     // Every class: the root of the manager's own class chain (`Core.Object` in the installed packages).
     let mut base = vm.space.heap.get(me)?.class;
-    while let Some(up) = vm.space.classes.layout(base).super_class() {
+    for _ in 0..256 {
+        let Some(up) = vm.space.classes.get_layout(base).and_then(|l| l.super_class()) else {
+            break;
+        };
         base = up;
     }
-    // Single-segment path (no `.`, section 3.2): `InOuter == None, bAnyPackage == false` matches only a live top-level
-    // object whose full UE3 path has no outer (such as a top-level `Core.Package`), never a loaded package export
-    // (`Origin::Export`, whose outer lives in its package table) and never an outerless runtime object (whose UE3 outer
-    // is `Transient`).
+    // Single-segment path (no `.`, section 3.2): with no outer constraint and exact-outer matching, only a live
+    // top-level object whose full UE3 path has no outer (such as a top-level `Core.Package`) matches — never a loaded
+    // package export (`Origin::Export`, whose outer lives in its package table) and never an outerless runtime object
+    // (whose UE3 outer is `Transient`).
     if !path.contains('.') {
         let candidates: Vec<ObjRef> = vm
             .space

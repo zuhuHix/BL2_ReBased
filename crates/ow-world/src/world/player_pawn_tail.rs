@@ -196,7 +196,26 @@ pub fn not_loaded(vm: &Vm, entry: ObjRef) -> String {
 pub const PHYS_RIGID_BODY: u8 = 10;
 const RB: &str = "WillowPawn.InitializeRBPhysics";
 
+fn check_not_skipped(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<(), VmError> {
+    let class = vm.space.heap.get(o)?.class;
+    let Some(prop) = vm.space.prop(class, name) else {
+        return Ok(());
+    };
+    let mut cur = Some(o);
+    for _ in 0..64 {
+        let Some(h) = cur else {
+            break;
+        };
+        if vm.defs.is_skipped_or_inherited(&vm.space, h, prop) {
+            return Err(NotYet::not_read(format!("{what}: {name} was skipped during decode"), RECORD_GAPS).into());
+        }
+        cur = vm.space.heap.get(h).ok().and_then(|obj| obj.archetype);
+    }
+    Ok(())
+}
+
 fn read(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<Value, VmError> {
+    check_not_skipped(vm, o, name, what)?;
     super::component_setters::Slots::of(o).required(vm, name, what)
 }
 
@@ -276,17 +295,23 @@ fn flag(vm: &Vm, o: ObjRef, name: &str) -> Result<bool, VmError> {
     bool_of(&read(vm, o, name, RB)?, name, RB)
 }
 
-/// Whether `class` is `Engine.ActorComponent` or inherits from it.
-fn is_actor_component(vm: &Vm, class: ClassId) -> bool {
+/// Whether `class` is `Engine.ActorComponent` or inherits from it. Refuses with `NotRead` if any hop along the
+/// chain is an undefined class stub (or exceeds 256 links).
+fn is_actor_component(vm: &Vm, entry: ObjRef, class: ClassId) -> Result<bool, VmError> {
     let mut cur = Some(class);
-    while let Some(c) = cur {
-        let layout = vm.space.classes.layout(c);
+    for _ in 0..256 {
+        let Some(c) = cur else {
+            return Ok(false);
+        };
+        let Some(layout) = vm.space.classes.get_layout(c).filter(|l| l.is_defined()) else {
+            return Err(NotYet::not_read(not_loaded(vm, entry), RECORD_GAPS).into());
+        };
         if layout.path().as_str().eq_ignore_ascii_case("Engine.ActorComponent") {
-            return true;
+            return Ok(true);
         }
         cur = layout.super_class();
     }
-    false
+    Err(NotYet::not_read(not_loaded(vm, entry), RECORD_GAPS).into())
 }
 
 /// The world's `Engine.PhysXLevel`, or `0` when no `EngineObject` service is registered (section 1.1).
@@ -296,6 +321,7 @@ fn physx_level(vm: &Vm) -> Result<i32, VmError> {
     };
     let engine = engine.try_borrow().map_err(|_| VmError::ServiceBorrowed("EngineObject"))?.0;
     require_resident(vm, engine)?;
+    check_not_skipped(vm, engine, "PhysXLevel", RB)?;
     let class = vm.space.heap.get(engine)?.class;
     let p = vm.space.prop(class, "PhysXLevel").ok_or_else(|| bad(RB, "the engine object declares no PhysXLevel"))?;
     match vm.space.classes.decl(p).map(|d| (&d.kind, d.array_dim)) {
@@ -424,7 +450,7 @@ fn plan(
         return plan_heightfield(vm, entry);
     }
     if !is(&SET_UP_SKELETAL) {
-        if is_actor_component(vm, class) {
+        if is_actor_component(vm, entry, class)? {
             // Bucket 1 (137 of 160 classes; section 1.1): exact no-op with zero writes.
             return Ok(());
         }
