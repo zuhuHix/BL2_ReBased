@@ -352,3 +352,52 @@ fn attribute_currency_bridge_refuses_unrepresented_keys_only_in_off_mode() {
         assert_eq!(AttrWorld::currency_on_hand(vm, info, 13).unwrap(), 0);
     }
 }
+
+#[test]
+fn set_currency_on_hand_caps_above_keeps_negatives_and_is_off_only() {
+    use ow_attr::api::AttrWorld;
+    // Off mode: bound; caps above without clamping negative up to 0; ignores golden keys (3) and >12.
+    {
+        let (mut run, _dir) = fresh(ParityMode::Off);
+        let vm = &mut run.world().vm;
+        let info = make(vm, "WillowGame.WillowPlayerReplicationInfo");
+        let set_c = |vm: &mut Vm, ty: u8, amount: i32| {
+            native(
+                vm,
+                "WillowGame.WillowPlayerReplicationInfo.SetCurrencyOnHand",
+                Some(info),
+                vec![Value::Byte(ty), Value::Int(amount)],
+            );
+        };
+        set_c(vm, 0, 123_456_789);
+        assert_eq!(currency_on_hand(vm, info, 0).unwrap(), CREDITS_CAP);
+        set_c(vm, 1, 900);
+        assert_eq!(currency_on_hand(vm, info, 1).unwrap(), ERIDIUM_CAP);
+        set_c(vm, 4, 2_000);
+        assert_eq!(currency_on_hand(vm, info, 4).unwrap(), OTHER_CAP);
+        set_c(vm, 0, -25);
+        assert_eq!(currency_on_hand(vm, info, 0).unwrap(), -25, "SetCurrencyOnHand preserves negative amounts");
+        set_c(vm, 3, 77);
+        assert_eq!(currency_on_hand(vm, info, 3).unwrap(), 0, "golden keys ignored");
+        set_c(vm, 13, 77);
+        assert_eq!(currency_on_hand(vm, info, 13).unwrap(), 0, "out-of-range ignored");
+        AttrWorld::check_currency_write(vm, info, 0, true).unwrap();
+        AttrWorld::check_currency_write(vm, info, 3, false).unwrap();
+        assert!(matches!(
+            AttrWorld::check_currency_write(vm, info, 3, true),
+            Err(ow_attr::api::AttrError::NotYet(n)) if n.missing == ow_core::Missing::NotPorted
+        ));
+        AttrWorld::set_currency_on_hand(vm, info, 0, 500).unwrap();
+        assert_eq!(currency_on_hand(vm, info, 0).unwrap(), 500);
+    }
+    // Reference mode: SetCurrencyOnHand is not bound (Reference parity unchanged).
+    {
+        let (mut run, _dir) = fresh(ParityMode::Reference);
+        let vm = &mut run.world().vm;
+        let f = vm
+            .find_function("WillowGame.WillowPlayerReplicationInfo.SetCurrencyOnHand")
+            .unwrap();
+        let key = vm.function(f).and_then(|d| d.native_key.clone()).unwrap();
+        assert!(!vm.has_native(&key), "Reference leaves SetCurrencyOnHand unbound");
+    }
+}

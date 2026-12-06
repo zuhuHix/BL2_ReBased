@@ -278,6 +278,24 @@ impl<'a> RollCx<'a> {
         self
     }
 
+    /// Runs `f` with a temporary [`BalanceSnapshot`] override (e.g., `WillowVendingMachine.GenerateInventory` featured
+    /// item stage/awesome-level override), restoring the caller's balance automatically on return or error.
+    pub fn with_balance<R>(&mut self, balance: &BalanceSnapshot, f: impl FnOnce(&mut RollCx<'_>) -> R) -> R {
+        let mut eval = EvalCx::new(&mut *self.eval.world);
+        eval.forms = self.eval.forms;
+        let mut temp = RollCx {
+            balance,
+            eval,
+            sys: self.sys,
+            data: self.data,
+            mode: self.mode,
+            item: self.item,
+            manufacturer: self.manufacturer.clone(),
+            known: self.known.clone(),
+        };
+        f(&mut temp)
+    }
+
     fn rng(&mut self) -> Result<&mut dyn Rand15, ItemError> {
         Ok(self.eval.world.rng(CrtStream::ItemRoll)?)
     }

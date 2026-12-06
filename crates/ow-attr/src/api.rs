@@ -337,6 +337,34 @@ pub trait AttrWorld {
         .into())
     }
 
+    /// `WillowPlayerReplicationInfo.SetCurrencyOnHand(form, amount)` of the replication info `info`
+    /// (`CurrencyAttributeValueResolver` add and set-base in `ParityMode::Off`,
+    /// `NATIVE_MISSION_VENDORS_AND_ATTR_RESOLVER_GAPS.md` section 4.2, UNVERIFIED in the running game).
+    /// The default answers `NotYet { LayerAbsent("ow-vm") }`. Added by IMPL-MISSION-VENDORS-AND-ATTR-RESOLVER-GAPS
+    /// (decision 2026-12-05-116).
+    fn set_currency_on_hand(&mut self, info: ObjRef, form: u8, amount: i32) -> Result<(), AttrError> {
+        let _ = (info, form, amount);
+        Err(NotYet::layer_absent(
+            "WillowPlayerReplicationInfo.SetCurrencyOnHand from an attribute",
+            "ow-vm",
+            "NATIVE_MISSION_VENDORS_AND_ATTR_RESOLVER_GAPS.md section 4.2",
+        )
+        .into())
+    }
+
+    /// Write-free preflight check for [`AttrWorld::currency_on_hand`] (when `needs_read` is true, i.e. add) and
+    /// [`AttrWorld::set_currency_on_hand`] (`CurrencyAttributeValueResolver::probe_storage`, decision 2026-12-05-116).
+    /// The default answers `NotYet { LayerAbsent("ow-vm") }`.
+    fn check_currency_write(&mut self, info: ObjRef, form: u8, needs_read: bool) -> Result<(), AttrError> {
+        let _ = (info, form, needs_read);
+        Err(NotYet::layer_absent(
+            "WillowPlayerReplicationInfo.SetCurrencyOnHand from an attribute",
+            "ow-vm",
+            "NATIVE_MISSION_VENDORS_AND_ATTR_RESOLVER_GAPS.md section 4.2",
+        )
+        .into())
+    }
+
     /// The engine globals object, or `Ok(None)` when this world supports one but has none (review r1 of #458, item 6).
     /// The default cannot tell the two apart, so it is [`AttrWorld::globals`] as `Some`: a world without engine-globals
     /// support keeps its `NotYet { LayerAbsent }`. A world that can tell (the VM world, through its hooks) overrides
@@ -708,6 +736,15 @@ pub enum Storage {
         owner: ObjRef,
         state: PropId,
         index: usize,
+    },
+    /// A currency slot on `WillowPlayerReplicationInfo` (`CurrencyAttributeValueResolver`,
+    /// `NATIVE_MISSION_VENDORS_AND_ATTR_RESOLVER_GAPS.md` section 4.2, UNVERIFIED in the running game): add and
+    /// set-base mutate via `SetCurrencyOnHand` immediately with no stack entry; remove is a constant-false no-op.
+    /// Added by IMPL-MISSION-VENDORS-AND-ATTR-RESOLVER-GAPS (decision 2026-12-05-116).
+    #[non_exhaustive]
+    Currency {
+        info: ObjRef,
+        form: u8,
     },
 }
 
