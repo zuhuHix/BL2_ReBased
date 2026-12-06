@@ -164,6 +164,22 @@ future Off implementations of all 19 remaining unread/partial/unported Link 14 n
 awaiting implementation) and approved Hub rulings L14-R1..L14-R3 (Option A) (including `Actor.SetLocation` in
 `ResurrectAtLocation`). No code changed, so no measured number moved. UNVERIFIED in game. Decision `2026-12-05-11`.
 
+**ANALYST-MAPLOAD-GAPS (2026-12-05, pc-hummer, docs only, on docs/native-mapload-gaps from main ef0b55b):**
+AI-assisted (Antigravity). NATIVE_MAPLOAD_GAPS.md supplies clean-room evidence for a follow-up Off implementation
+auditing the 30 listed `NotRead` / `not_read` mentions (23 runtime sites) across
+`crates/ow-world/src/world/mapload/game_info.rs`, `player.rs`, `bringup.rs`, and `mapload.rs` (runtime refusals remain
+on `main` awaiting implementation): covers world game-info setup (`NM_Client`/demo-client gate, `GAME=` and
+`GameInfoClassAliases`, then `DefaultGameType`, then `DefaultGame`/`DefaultServerGame`, then `Engine.GameInfo`,
+`SetGameType` receiver = candidate game class CDO, zero subclass overrides in cooked UPKs), game INI rules
+(`BaseGame.ini`, then `DefaultGame.ini`, then `WillowGame.ini` override, quotes/escapes, `+`/`-`/`.`/`!` operators,
+last-wins duplicates, `game-ini:` lookup), local-player and world play-actor spawn (`ROLE_SimulatedProxy`, `NM_Client`
+branch, overwrite existing `Actor`, empty-error `Login == None`, scripted `Engine.LocalPlayer.GetUniqueNetId`), world
+begin-play, actor play-initialization, and actor initialization routing (`bResetTime = true`, `bSkipStatic = false`,
+`NM_Client` pass, `Engine.PhysXLevel` `bLoadIfPhysXLevel0/1/2` filter, pending-kill flag and `DefaultPhysicsVolume`,
+`WillowGame.WillowGameInfo.PreBeginPlay` `Hardcore` no-op, level actor-list sort, and cooked `Engine.Level` tail order
+through `NavListStart..PylonListEnd`), and reclassifies remaining engine-subsystem / loader pending items from `NotRead`
+to `LayerAbsent`. No code changed, so no measured number moved. UNVERIFIED in game. Decision `2026-12-05-49`.
+
 **ANALYST-ADD-HIT-LOCATION (2026-12-05, pc-hummer, docs only, on docs/native-add-hit-location from main ef0b55b3):**
 AI-assisted (Antigravity). NATIVE_ADD_HIT_LOCATION.md supplies clean-room evidence for follow-up Off implementations on
 the final tails of Links 3/5 and Link 14: (1) `WillowAIPawn.AddHitLocation(vector)` resolves the root
