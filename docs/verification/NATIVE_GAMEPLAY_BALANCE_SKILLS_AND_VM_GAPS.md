@@ -296,6 +296,12 @@ Four sites in `crates/ow-combat/src/default_physics.rs` were investigated (all U
        - When `bCollideActors` does not change (only `bBlockActors` and/or `bIgnoreEncroachers` change): write the flags,
          dispatch `CollisionChanged`, and set `bNetDirty` to true (zero spatial queries needed).
        - When `bCollideActors` transitions from enabled to disabled:
+         - *Write-free preflight first:* before draining `Touching`, delivering `UnTouch`, or storing the new collision
+           flags (matching the write-free preflight in `crates/ow-combat/src/bleed_natives.rs:702`), verify that any
+           required world/actor-layer component collision-state teardown and live attached-component refresh operations
+           are available; if any required world-layer operation is unavailable, refuse write-free with
+           `NotYet::not_ported` / `LayerAbsent` so collision is never left partially disabled and
+           `CollisionChanged`/`bNetDirty` are never skipped after partial writes.
          - *Before storing the new flags:* drain `Touching`, deliver `UnTouch` to both the initiating actor and each
            touching neighbor (keeping one-sided/Kismet edge behavior marked `UNVERIFIED`), and clear cached collision
            state on attached collidable `PrimitiveComponent`s.
@@ -304,8 +310,7 @@ Four sites in `crates/ow-combat/src/default_physics.rs` were investigated (all U
            pending kill, nor a class default object) *before* dispatching `CollisionChanged` and setting `bNetDirty` to
            true.
          - *Headless scope:* scope any headless no-op strictly to work that requires the physics scene, not to component
-           collision-state teardown or live-component refresh in the world/actor layer (wire those in the world/actor
-           layer, or refuse explicitly with `NotYet::not_ported` / `LayerAbsent` if not yet ported).
+           collision-state teardown or live-component refresh in the world/actor layer.
        - When `bCollideActors` transitions from disabled to enabled and no spatial collision hash service is present:
          refuse with `NotYet::layer_absent("spatial collision", ...)` (not `NotRead`), or run the spatial overlap query
          when the collision service is active.
