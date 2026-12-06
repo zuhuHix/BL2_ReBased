@@ -33,7 +33,7 @@ Record clean-room native rules and port-boundary reclassifications analyzing the
    - `ConditionalUpdateComponent` (`362`, `365`) directly runs `ParticleSystemComponent` detach and immediate reattach
      when `bAttached && bNeedsReattach` -> single **`NotPorted`** refusal (scene detach/reattach not ported).
    - `BeginDeferredReattach` and `BeginDeferredUpdateTransform` owned branch (`509`, `523`): refine `static_owner` to
-     require residency (`NotPorted` if unloaded) and exclude `destroyed` (`RF_PendingKill`) and template/CDO owners;
+     require residency (`NotPorted` if unloaded) and exclude `destroyed` (pending-kill) and template/CDO owners;
      when triggered -> **`NotPorted`** (immediate `Owner.ForceUpdateComponents` body already read in
      `NATIVE_ATTACH_MESH_TO_PICKUP.md` section 2.1, scene update not ported).
    - `BeginDeferredReattach` ownerless branch (`513`): exact no-op (only `bNeedsReattach := true`) when `Scene` is zero
@@ -43,9 +43,9 @@ Record clean-room native rules and port-boundary reclassifications analyzing the
 4. **Residency guards and `ParticleEngineFlags` (`particle_activation.rs:677`, `689`):**
    - Reclassify `require_resident_particle` (`689`) from `NotRead` to **`NotPorted`** (lazy-load/stand-in host
      boundary; native `ConditionalPostLoad` does not lazy-load from disk).
-   - Audit all nine engine globals read by `SetTemplate` and `ActivateSystem` (and verify `ParticleSystemLODMethod` and
-     `EDetailMode` enum values from `Engine.upk`); reclassify missing `ParticleEngineFlags` (`677`) from `NotRead` to
-     **`LayerAbsent`**.
+   - Audit all nine engine session/render settings read by `SetTemplate` and `ActivateSystem` (and verify
+     `ParticleSystemLODMethod` and `EDetailMode` enum values from `Engine.upk`); reclassify missing
+     `ParticleEngineFlags` (`677`) from `NotRead` to **`LayerAbsent`**.
 5. **`SetTemplate(None)` (`particle_activation.rs:703`) and `ActivateSystem` with `Template == None` (`756`):**
    - Implement `SetTemplate(None)` in full: `!particles_allowed` writes only `Template := None`; otherwise writes
      `bIsViewRelevanceDirty := true`, `bWasCompleted := false`, runs `ResetParticles(old != None)` on non-template
