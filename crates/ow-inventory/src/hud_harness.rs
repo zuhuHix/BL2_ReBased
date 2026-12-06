@@ -2,38 +2,38 @@
 //! headless pickup world, as the hub's four rulings on NATIVE_LINK7_HUD_TARGETING.md (#806) allow them: each Off only,
 //! logged as a harness input, **UNVERIFIED**. AI-assisted (Claude Code).
 //!
-//! **Clean room.** Implemented from docs/verification/NATIVE_LINK7_HUD_TARGETING.md sections 3 to 5 (#806 as landed)
-//! alone; this lane did not read the executable. The targeting pass itself is `crate::pickup_targeting`.
+//! **Clean room.** Implemented from `docs/verification/NATIVE_LINK7_HUD_TARGETING.md` sections 3 to 5 (#806 as landed)
+//! and `docs/verification/NATIVE_INVENTORY_PICKUP_TAKE_AND_HUD_HARNESS_GAPS.md` sections 2 and 3 (decision
+//! 2026-12-05-99) alone; this lane did not read the executable. The targeting pass itself is `crate::pickup_targeting`.
 //!
-//! 1. **The harness HUD** ([`harness_hud`], ruling 1, section 3): the world's `GameInfo.HUDType` spawned owned by the
-//!    controller into `myHUD`, as `ClientSetHUD` spawns it; then the data steps only: `PlayerOwner` := the controller
-//!    (`HUD.PostBeginPlay`), `WPlayerOwner` := the controller (`WillowHUD.PostBeginPlay`), `HUDDef` := the globals
-//!    definition's `HUDDefinition` (`CreateHUDMovie`'s first step). `InitHud`, `LoadBuildInfo`, the timer, the movies
-//!    and the material instances are skipped. Before any write: the HUD class (a `HUDType` of None, or one not in the
-//!    class table, is [`HUD_CLASS`] `NotRead`), the definition resident ([`HUD_DEFINITION`] `NotRead`), each field
-//!    declared as an object, else `VmError::Script`. A controller that already has a HUD is left as it is.
+//! 1. **The harness HUD** ([`harness_hud`], ruling 1, section 3; gaps section 2): the world's `GameInfo.HUDType`
+//!    spawned owned by the controller into `myHUD`, as `ClientSetHUD` spawns it; then the data steps only:
+//!    `PlayerOwner` := the controller (`HUD.PostBeginPlay`), `WPlayerOwner` := the controller (`WillowHUD.PostBeginPlay`),
+//!    `HUDDef` := the globals definition's `HUDDefinition` (`CreateHUDMovie`'s first step, including `None`, which leaves
+//!    targeting idle). `InitHud`, `LoadBuildInfo`, the timer, the movies and the material instances are skipped. Before
+//!    any write: a second set-up is [`SECOND_SET_UP`] (`NotPorted` single-shot harness contract), missing `Game` or
+//!    `None`/non-`WillowHUD` `HUDType` is `LayerAbsent` ([`HUD_HARNESS_LAYER`]), an undefined `HUDType` or unloaded
+//!    `HUDDefinition` is `NotPorted` (host residency), a world that has begun play is `LayerAbsent`
+//!    ([`PRESENTATION_LAYER`]), and each field must be declared as a scalar object (else `VmError::Script`).
 //! 2. **The pickups' registration** ([`register_pickup`], ruling 2, section 4, its narrower form): a dropped pickup is
 //!    added to the world's globals' `PickupList` through the bound `WillowGlobals.AddPickup`, as its `PostBeginPlay`
 //!    would, since the pickup world never begins play. The rest of `PostBeginPlay` is not run.
 //! 3. **The view** ([`HarnessHost`], ruling 3, section 5): the owner's pawn's eye point (`Location` + (0, 0,
 //!    `BaseEyeHeight`)) with the controller's `Rotation`, by fit the first-person view. Off, the camera's `LayerAbsent`
 //!    stands (`crate::pickup_targeting::Headless`).
-//! 4. **The line check** ([`HarnessHost`]; NATIVE_LINK7_LINE_CHECK.md section 5, the hub's ruling (decision
-//!    2026-11-26-71) that replaces ruling 4's three-actor list; lane IMPL-LINK7-LINE-CHECK; its own setting,
+//! 4. **The line check** ([`HarnessHost`]; `NATIVE_LINK7_LINE_CHECK.md` section 5 and gaps section 3; its own setting,
 //!    `pickup_targeting::NoLevelLineCheck`): under the world's `NoLevel` collision service (no level geometry) the
 //!    game's rule. A point line from the view point to 25 units short of the target, with the HUD as the source, walks
 //!    every live actor's primitives (`CollisionComponent`, then `Components`; each one's owner resolved) through
-//!    `ow_world::trace_filter`'s point-line filter, the touch trace's (`Query::PointLine`; the complex-collision bit
-//!    only reaches the primitive's own test). In the walkers' order a primitive is passed over by rule, reading no
-//!    bounds: terrain first, then the skip flag, `BlockZeroExtent`, `CollideActors`, the source's `Owner` chains both
-//!    ways, the owner's `bCollideActors`, and the owner's filter row (no bits 1, 8, 16, 32 or 64, so every pawn, every
-//!    `Actor`-row owner without `bWorldGeometry`, pickups included, and every plain volume is passed over; the three
-//!    Willow pawn classes keep the `Pawn` row, NATIVE_FLOOR_TRACE_FLAGS.md section 3). A candidate left is the target
-//!    or its `Base` (kept), or is passed over when its bounds box (the bounding-cylinder rule) is disjoint from the
-//!    line's box, with finite, ordered, non-negative values only; anything else is `NotRead`, naming the first unread
-//!    rule on its path ([`LINE_ACTOR`]). Malformed endpoints or bounds are [`LINE_MALFORMED`]; an object the store has
-//!    not loaded that decides a candidate is [`LINE_UNLOADED`]. Reads only, resident objects only. A world with geometry
-//!    is [`LINE_GEOMETRY`] `NotRead`; with the setting off or no collision service, the headless `LayerAbsent`.
+//!    `ow_world::trace_filter`'s point-line filter (`Query::PointLine`). NaN endpoints skip actor traversal (no hit);
+//!    candidate bounds use exact IEEE 754 slab arithmetic (negative extents match `abs(extent)`, overflowing limits
+//!    produce infinities without error so finite axes still cull, and NaN bounds fall through conservatively). All five
+//!    `WillowPawn` classes (`WILLOW_PAWN_ROWS`) and `bPawnsOnly` volumes (for non-`Pawn` sources such as `WillowHUD`)
+//!    are passed over (`NotTested`). `Terrain` runs only on the resolved primitive `Owner` and maps to
+//!    [`TERRAIN_COLLISION_LAYER`] `LayerAbsent`; surviving blocking candidates map to [`COLLISION_OCTREE_LAYER`]
+//!    `LayerAbsent`; unloaded handles, uncertain stand-in component classes, unloaded `Owner` links, and unmapped
+//!    synthetic actor classes map to `NotPorted`. A world with level geometry is [`LINE_GEOMETRY`] `LayerAbsent`
+//!    ([`LEVEL_BSP_LAYER`]); with the setting off or no collision service, the headless `LayerAbsent`.
 //!
 //! **The settings.** Rulings 2 and 3 are one Off-only harness setting, [`HudTargetingHarness`] (a VM service; the
 //! pickup world's set-up turns it on, logging [`SETTING_INPUT`], and makes the harness HUD there, ruling 1). Without
@@ -45,7 +45,7 @@
 //! a stand-in.
 
 use ow_core::{NotYet, ParityMode};
-use ow_object::ids::{ClassId, ObjRef, PropAddr};
+use ow_object::ids::{ClassId, ObjRef, PropAddr, StructId};
 use ow_object::layout::PropKind;
 use ow_object::value::Value;
 use ow_vm::api::Vm;
@@ -55,21 +55,34 @@ use crate::pickup_targeting::{Headless, Host, View};
 
 /// The record of the rulings.
 pub const RECORD: &str = "NATIVE_LINK7_HUD_TARGETING.md";
+/// The gaps record closing the remaining stops in this module.
+pub const RECORD_GAPS: &str = "NATIVE_INVENTORY_PICKUP_TAKE_AND_HUD_HARNESS_GAPS.md";
+pub const HUD_HARNESS_LAYER: &str = "a WillowHUD (headless HUD harness)";
+pub const PRESENTATION_LAYER: &str = "the Bink/Scaleform HUD presentation layer";
+pub const LEVEL_BSP_LAYER: &str = "level BSP line check";
+pub const COLLISION_OCTREE_LAYER: &str = "collision octree and primitive line test";
+pub const TERRAIN_COLLISION_LAYER: &str = "terrain heightfield collision";
 pub const NO_GAME: &str = "the harness HUD: the world has no game";
 pub const HUD_CLASS: &str = "the harness HUD: HUDType is not a WillowHUD";
 pub const SECOND_SET_UP: &str = "the harness HUD: a second set-up";
 pub const BEGUN_PLAY: &str = "the harness HUD: the world has begun play (the spawn would run the HUD's begin-play events)";
 pub const HUD_DEFINITION: &str = "the harness HUD: the globals definition's HUDDefinition, not loaded (a load is a write)";
-pub const LINE_GEOMETRY: &str = "the pickup targeting's line check against level geometry (not read)";
+pub const LINE_GEOMETRY: &str = "the pickup targeting's line check against level geometry";
 pub const LINE_ACTOR: &str = "the pickup targeting's line check: another actor's collision";
-/// The line check's endpoints, or a candidate's bounds, not finite, ordered and non-negative (NATIVE_LINK7_LINE_CHECK.md
-/// section 5, step 4).
+/// Legacy malformed-bounds label (kept exported for reference; IEEE 754 slab arithmetic now handles non-finite/negative
+/// values per gaps section 3.2).
 pub const LINE_MALFORMED: &str = "the pickup targeting's line check: a malformed endpoint or bounds";
 /// An object the store has not loaded that decides a candidate of the line check.
 pub const LINE_UNLOADED: &str = "the pickup targeting's line check: an object the store has not loaded (a load is a write)";
-/// The pawn classes whose trace filter keeps the `Pawn` row for this query (NATIVE_FLOOR_TRACE_FLAGS.md section 3: the
-/// `WillowPawn` step only rejects, then the `Pawn` row, which needs bit 1 or bit 16 with `bStationary`).
-pub const WILLOW_PAWN_ROWS: [&str; 3] = ["WillowGame.WillowPawn", "WillowGame.WillowAIPawn", "WillowGame.WillowPlayerPawn"];
+/// All five `WillowPawn` classes in the installed packages whose `ShouldTrace` rejects `WillowHUD`'s flags (134357638;
+/// gaps section 3.4).
+pub const WILLOW_PAWN_ROWS: [&str; 5] = [
+    "WillowGame.WillowPawn",
+    "WillowGame.WillowAIPawn",
+    "WillowGame.WillowAICranePawn",
+    "WillowGame.DeployableTurretActor",
+    "WillowGame.WillowPlayerPawn",
+];
 pub const HUD_INPUT: &str = "harness input: the player's HUD made with its data steps only (PlayerOwner, WPlayerOwner, \
      HUDDef; no movie natives), the hub's ruling 1 on #806 (UNVERIFIED)";
 pub const REGISTER_INPUT: &str = "harness input: the dropped pickup registered with WillowGlobals.AddPickup (its \
@@ -112,11 +125,36 @@ fn off_only(vm: &Vm, what: &'static str) -> Result<(), VmError> {
     Ok(())
 }
 
+fn require_not_skipped(vm: &Vm, o: ObjRef, name: &str) -> Result<(), VmError> {
+    let class = vm.space.heap.get(o)?.class;
+    let Some(p) = vm.space.prop(class, name) else {
+        return Ok(());
+    };
+    if vm.defs.is_skipped_or_inherited(&vm.space, o, p) {
+        return Err(NotYet::not_read(
+            format!("{WHAT}: {}.{name} was skipped on decode (tainted default)", ow_attr::eval::class_path(&vm.space, o)),
+            RECORD_GAPS,
+        )
+        .into());
+    }
+    Ok(())
+}
+
 fn read(vm: &Vm, o: ObjRef, name: &str) -> Result<(Value, PropKind), VmError> {
     let class = vm.space.heap.get(o)?.class;
     let p = vm.space.prop(class, name).ok_or_else(|| bad(format!("{} declares no {name}", ow_attr::eval::class_path(&vm.space, o))))?;
-    let kind = vm.space.classes.decl(p).map(|d| d.kind.clone()).ok_or_else(|| bad(format!("{name} undeclared")))?;
-    Ok((vm.space.read(o, PropAddr::scalar(p))?.clone(), kind))
+    let decl = vm.space.classes.decl(p).ok_or_else(|| bad(format!("{name} undeclared")))?;
+    if decl.array_dim != 1 {
+        return Err(bad(format!("{name} is declared as a fixed array [{}], not a scalar", decl.array_dim)));
+    }
+    if vm.defs.is_skipped_or_inherited(&vm.space, o, p) {
+        return Err(NotYet::not_read(
+            format!("{WHAT}: {}.{name} was skipped on decode (tainted default)", ow_attr::eval::class_path(&vm.space, o)),
+            RECORD_GAPS,
+        )
+        .into());
+    }
+    Ok((vm.space.read(o, PropAddr::scalar(p))?.clone(), decl.kind.clone()))
 }
 
 fn object(vm: &Vm, o: ObjRef, name: &str) -> Result<Option<ObjRef>, VmError> {
@@ -126,13 +164,57 @@ fn object(vm: &Vm, o: ObjRef, name: &str) -> Result<Option<ObjRef>, VmError> {
     }
 }
 
-/// `name` declared on `class` as an object, else a data error.
-fn declared_object(vm: &Vm, class: ClassId, name: &str) -> Result<(), VmError> {
-    let p = vm.space.prop(class, name).ok_or_else(|| bad(format!("{} declares no {name}", vm.space.classes.layout(class).path().as_str())))?;
-    match vm.space.classes.decl(p).map(|d| &d.kind) {
-        Some(PropKind::Object { .. }) => Ok(()),
+fn flag_scalar(vm: &Vm, o: ObjRef, name: &str) -> Result<bool, VmError> {
+    match read(vm, o, name)? {
+        (Value::Bool(b), PropKind::Bool) => Ok(b),
+        _ => Err(bad(format!("{name} is not declared as a bool"))),
+    }
+}
+
+/// `name` declared on `class` as a scalar object, returning its declared target class, else a data error.
+fn declared_object_class(vm: &Vm, class: ClassId, name: &str) -> Result<ClassId, VmError> {
+    let class_name = vm.space.classes.get_layout(class).map_or("<undefined>", |l| l.path().as_str());
+    let p = vm.space.prop(class, name).ok_or_else(|| bad(format!("{class_name} declares no {name}")))?;
+    let decl = vm.space.classes.decl(p).ok_or_else(|| bad(format!("{name} undeclared")))?;
+    if decl.array_dim != 1 {
+        return Err(bad(format!("{name} is declared as a fixed array [{}], not a scalar object", decl.array_dim)));
+    }
+    match decl.kind {
+        PropKind::Object { class: target } => Ok(target),
         _ => Err(bad(format!("{name} is not declared as an object"))),
     }
+}
+
+fn check_kind_structs(vm: &Vm, kind: &PropKind, stack: &mut Vec<StructId>) -> Result<(), VmError> {
+    match kind {
+        PropKind::Struct(ty) => check_struct_defined(vm, *ty, stack),
+        PropKind::Array(inner) => check_kind_structs(vm, inner, stack),
+        _ => Ok(()),
+    }
+}
+
+fn check_struct_defined(vm: &Vm, ty: StructId, stack: &mut Vec<StructId>) -> Result<(), VmError> {
+    if stack.contains(&ty) {
+        return Err(bad("cyclic struct layout"));
+    }
+    let Some(layout) = vm.space.classes.struct_layout(ty) else {
+        return Err(bad("struct layout is declared but not defined"));
+    };
+    stack.push(ty);
+    for (_, decl) in layout.fields() {
+        check_kind_structs(vm, &decl.kind, stack)?;
+    }
+    stack.pop();
+    Ok(())
+}
+
+fn check_class_structs(vm: &Vm, class: ClassId) -> Result<(), VmError> {
+    let props = vm.space.classes.props(class).map_err(|e| bad(format!("class props: {e}")))?;
+    let mut stack = Vec::new();
+    for (_, decl) in props {
+        check_kind_structs(vm, &decl.kind, &mut stack)?;
+    }
+    Ok(())
 }
 
 fn write(vm: &mut Vm, o: ObjRef, name: &str, v: Value) -> Result<(), VmError> {
@@ -142,52 +224,88 @@ fn write(vm: &mut Vm, o: ObjRef, name: &str, v: Value) -> Result<(), VmError> {
     Ok(())
 }
 
-fn resident(vm: &Vm, o: ObjRef) -> bool {
-    let Ok(x) = vm.space.heap.get(o) else { return false };
-    let short = vm.space.classes.get_layout(x.class).is_some_and(|l| x.slots.len() < l.slot_count() as usize);
-    !(vm.defs.is_unloaded(&vm.space, o) || vm.defs.is_failed(&vm.space, o) || short)
+/// Whether `o` is an unloaded/failed definition handle or a slotless stand-in whose class has slots.
+/// Non-empty truncated runtime objects are not marked unloaded so `HeapError::SlotMissing` propagates.
+fn is_unloaded(vm: &Vm, o: ObjRef) -> bool {
+    ow_world::touch_trace::is_unloaded(vm, o) || vm.defs.is_failed(&vm.space, o)
 }
 
 // --- 1. The harness HUD ---------------------------------------------------------------------------------------------
 
-/// The plan of [`harness_hud`]: the HUD class and the definition.
-fn hud_plan(vm: &mut Vm, controller: ObjRef) -> Result<(ClassId, ObjRef), VmError> {
-    if object(vm, controller, "myHUD")?.is_some() {
-        return Err(NotYet::not_read(SECOND_SET_UP, RECORD).into());
+/// The plan of [`harness_hud`]: the HUD class and the optional `HUDDefinition` (`None` is allowed, matching
+/// `WillowHUD.CreateHUDMovie`; gaps section 2.3).
+fn hud_plan(vm: &mut Vm, controller: ObjRef) -> Result<(ClassId, Option<ObjRef>), VmError> {
+    if is_unloaded(vm, controller) {
+        return Err(NotYet::not_ported("the harness HUD: controller not loaded (a load is a write)", RECORD_GAPS).into());
     }
+    if object(vm, controller, "myHUD")?.is_some() {
+        return Err(NotYet::not_ported(SECOND_SET_UP, RECORD_GAPS).into());
+    }
+    let controller_class = vm.space.heap.get(controller)?.class;
+    let my_hud_target = declared_object_class(vm, controller_class, "myHUD")?;
+    let my_hud_prop = vm.space.prop(controller_class, "myHUD").ok_or_else(|| bad("no myHUD"))?;
+    vm.space.heap.check_write_in(&vm.space.classes, controller, PropAddr::scalar(my_hud_prop), &[], &Value::Object(None))?;
+
     let info = object(vm, controller, "WorldInfo")?.ok_or_else(|| bad("the controller has no WorldInfo"))?;
-    let game = object(vm, info, "Game")?.ok_or_else(|| NotYet::not_read(NO_GAME, RECORD))?;
+    if is_unloaded(vm, info) {
+        return Err(NotYet::not_ported("the harness HUD: WorldInfo not loaded (a load is a write)", RECORD_GAPS).into());
+    }
+    let game = object(vm, info, "Game")?.ok_or_else(|| NotYet::layer_absent(NO_GAME, HUD_HARNESS_LAYER, RECORD_GAPS))?;
+    if is_unloaded(vm, game) {
+        return Err(NotYet::not_ported("the harness HUD: GameInfo not loaded (a load is a write)", RECORD_GAPS).into());
+    }
     let class = match read(vm, game, "HUDType")? {
         (Value::Class(Some(c)), PropKind::Class { .. }) => c,
-        (Value::Class(None), PropKind::Class { .. }) => return Err(NotYet::not_read(HUD_CLASS, RECORD).into()),
+        (Value::Class(None), PropKind::Class { .. }) => {
+            return Err(NotYet::layer_absent(HUD_CLASS, HUD_HARNESS_LAYER, RECORD_GAPS).into());
+        }
         _ => return Err(bad("HUDType is not declared as a class")),
     };
-    // A WillowHUD or a subclass, by the class table only (the hub's ruling 3 on #806).
+    // Undefined class in the class table is a host residency boundary (NotPorted); a defined non-WillowHUD class
+    // spawns without WillowHUD pickup targeting (LayerAbsent; gaps section 2.2).
+    if vm.space.classes.get_layout(class).is_none_or(|l| !l.is_defined()) {
+        return Err(NotYet::not_ported(HUD_CLASS, RECORD_GAPS).into());
+    }
     let willow = vm.space.classes.by_path("WillowGame.WillowHUD");
-    if vm.space.classes.get_layout(class).is_none_or(|l| !l.is_defined())
-        || !willow.is_some_and(|w| vm.space.classes.is_child_of(class, w))
-    {
-        return Err(NotYet::not_read(HUD_CLASS, RECORD).into());
+    if !willow.is_some_and(|w| vm.space.classes.is_child_of(class, w)) {
+        return Err(NotYet::layer_absent(HUD_CLASS, HUD_HARNESS_LAYER, RECORD_GAPS).into());
     }
-    for f in ["PlayerOwner", "WPlayerOwner", "HUDDef"] {
-        declared_object(vm, class, f)?;
+    if !vm.space.classes.is_child_of(class, my_hud_target) {
+        return Err(bad("HUDType is not assignable to controller.myHUD"));
     }
+    let player_owner_target = declared_object_class(vm, class, "PlayerOwner")?;
+    let w_player_owner_target = declared_object_class(vm, class, "WPlayerOwner")?;
+    let hud_def_target = declared_object_class(vm, class, "HUDDef")?;
+    if !vm.space.classes.is_child_of(controller_class, player_owner_target) {
+        return Err(bad("controller is not assignable to HUD.PlayerOwner"));
+    }
+    if !vm.space.classes.is_child_of(controller_class, w_player_owner_target) {
+        return Err(bad("controller is not assignable to HUD.WPlayerOwner"));
+    }
+    check_class_structs(vm, class)?;
     let globals = crate::globals::world_globals(vm)?;
     let definition = crate::globals::globals_definition_resident(vm, globals, WHAT)?;
-    let hud_definition = object(vm, definition, "HUDDefinition")?.ok_or_else(|| NotYet::not_read(HUD_DEFINITION, RECORD))?;
-    if !resident(vm, hud_definition) {
-        return Err(NotYet::not_read(HUD_DEFINITION, RECORD).into());
+    let hud_definition = object(vm, definition, "HUDDefinition")?;
+    if let Some(d) = hud_definition {
+        if is_unloaded(vm, d) {
+            return Err(NotYet::not_ported(HUD_DEFINITION, RECORD_GAPS).into());
+        }
+        let d_class = vm.space.heap.get(d)?.class;
+        if !vm.space.classes.is_child_of(d_class, hud_def_target) {
+            return Err(bad("HUDDefinition is not assignable to HUD.HUDDef"));
+        }
     }
     Ok((class, hud_definition))
 }
 
 /// Ruling 1 (module documentation): the controller's harness HUD, made at set-up before the world could begin play
-/// (so no begin-play event runs on it), once: a second set-up is [`SECOND_SET_UP`] `NotRead`. Without the setting,
+/// (so no begin-play event runs on it), once: a second set-up is [`SECOND_SET_UP`] `NotPorted`. Without the setting,
 /// nothing is made and the targeting answers as it does (its no-HUD `LayerAbsent`).
 ///
 /// It checks its own conditions (review of #810, item 3): with the setting off it answers as the headless world does
 /// (the targeting's own `myHUD`, else its no-HUD `LayerAbsent`), nothing made; in a world that has begun play it is
-/// [`BEGUN_PLAY`] `NotRead` before any write, since the spawn would then run the HUD's begin-play events.
+/// [`BEGUN_PLAY`] `LayerAbsent` ([`PRESENTATION_LAYER`]) before any write, since the spawn would then run the HUD's
+/// begin-play presentation events.
 pub fn harness_hud(vm: &mut Vm, controller: ObjRef) -> Result<ObjRef, VmError> {
     off_only(vm, "HarnessHud")?;
     if !harness_on(vm) {
@@ -198,18 +316,21 @@ pub fn harness_hud(vm: &mut Vm, controller: ObjRef) -> Result<ObjRef, VmError> {
         None => false,
     };
     if begun {
-        return Err(NotYet::not_read(BEGUN_PLAY, RECORD).into());
+        return Err(NotYet::layer_absent(BEGUN_PLAY, PRESENTATION_LAYER, RECORD_GAPS).into());
     }
+    let before = ow_world::pools::Counters::read(vm);
     let (class, definition) = hud_plan(vm, controller)?;
     let request = ow_world::actors::SpawnRequest::new(Some(class)).with_owner(Some(controller)).with_no_collision_fail(true);
-    let hud = ow_world::actors::spawn(vm, controller, &request)?.ok_or_else(|| bad("the HUD class did not spawn"))?;
+    let hud = ow_world::actors::spawn(vm, controller, &request)
+        .map_err(|e| ow_world::pools::after_counted_writes(vm, before, e))?
+        .ok_or_else(|| bad("the HUD class did not spawn"))?;
     let rest = (|| -> Result<(), VmError> {
         write(vm, controller, "myHUD", Value::Object(Some(hud)))?;
         write(vm, hud, "PlayerOwner", Value::Object(Some(controller)))?;
         write(vm, hud, "WPlayerOwner", Value::Object(Some(controller)))?;
-        write(vm, hud, "HUDDef", Value::Object(Some(definition)))
+        write(vm, hud, "HUDDef", Value::Object(definition))
     })();
-    rest.map_err(ow_world::pools::after_partial_writes)?;
+    rest.map_err(|e| ow_world::pools::after_counted_writes(vm, before, e))?;
     vm.log.push(HUD_INPUT.to_string());
     Ok(hud)
 }
@@ -222,9 +343,16 @@ pub fn register_pickup(vm: &mut Vm, pickup: ObjRef) -> Result<(), VmError> {
     if !harness_on(vm) {
         return Ok(());
     }
+    let before = ow_world::pools::Counters::read(vm);
     let globals = crate::globals::world_globals(vm)?;
-    let f = vm.find_function(crate::globals::ADD_PICKUP)?;
-    vm.call(f, Some(globals), vec![Value::Object(Some(pickup))])?;
+    let f = vm
+        .find_function(crate::globals::ADD_PICKUP)
+        .map_err(|e| ow_world::pools::after_counted_writes(vm, before, e))?;
+    let args = vec![Value::Object(Some(pickup))];
+    vm.check_call(f, args.clone())
+        .map_err(|e| ow_world::pools::after_counted_writes(vm, before, e))?;
+    vm.call(f, Some(globals), args)
+        .map_err(|e| ow_world::pools::after_counted_writes(vm, before, e))?;
     if !vm.log.iter().any(|l| l == REGISTER_INPUT) {
         vm.log.push(REGISTER_INPUT.to_string());
     }
@@ -259,7 +387,10 @@ impl HarnessHost {
 }
 
 fn vector(vm: &Vm, o: ObjRef, name: &str) -> Result<[f32; 3], VmError> {
-    let v = read(vm, o, name)?.0;
+    let (v, kind) = read(vm, o, name)?;
+    if !matches!(kind, PropKind::Struct(_)) {
+        return Err(bad(format!("{name} is not declared as a struct")));
+    }
     let mut out = [0.0; 3];
     for (slot, axis) in out.iter_mut().zip(["X", "Y", "Z"]) {
         // A missing axis is a data error, as for Rotation (review r2 of #810, item 4).
@@ -276,14 +407,23 @@ impl Host for HarnessHost {
         if !self.eye_point_view || vm.parity != ParityMode::Off {
             return Headless.view(vm, owner);
         }
+        if is_unloaded(vm, owner) {
+            return Err(NotYet::not_ported("the harness view: owner not loaded (a load is a write)", RECORD_GAPS).into());
+        }
         // No pawn: the camera's LayerAbsent stays (the hub's ruling 3 on #806).
         let Some(pawn) = object(vm, owner, "Pawn")? else { return Headless.view(vm, owner) };
+        if is_unloaded(vm, pawn) {
+            return Err(NotYet::not_ported("the harness view: pawn not loaded (a load is a write)", RECORD_GAPS).into());
+        }
         let at = vector(vm, pawn, "Location")?;
         let eye = match read(vm, pawn, "BaseEyeHeight")? {
             (Value::Float(f), PropKind::Float) => f,
             _ => return Err(bad("BaseEyeHeight is not declared as a float")),
         };
-        let (rotation, _) = read(vm, owner, "Rotation")?;
+        let (rotation, rot_kind) = read(vm, owner, "Rotation")?;
+        if !matches!(rot_kind, PropKind::Struct(_)) {
+            return Err(bad("Rotation is not declared as a struct"));
+        }
         let part = |p: &str| -> Result<i32, VmError> {
             // An undeclared member is a data error of this harness (review of #810, item 5).
             match crate::equip::field(vm, &rotation, p).map_err(|e| bad(format!("the controller's Rotation.{p}: {e}")))? {
@@ -323,7 +463,7 @@ impl Host for HarnessHost {
                 self.note(LINE_INPUT);
                 Ok(None)
             }
-            Some(_) => Err(NotYet::not_read(LINE_GEOMETRY, RECORD).into()),
+            Some(_) => Err(NotYet::layer_absent(LINE_GEOMETRY, LEVEL_BSP_LAYER, RECORD_GAPS).into()),
         }
     }
 }
@@ -331,23 +471,114 @@ impl Host for HarnessHost {
 /// The record of the line check's rule.
 pub const RECORD_LINE: &str = "NATIVE_LINK7_LINE_CHECK.md";
 
+/// Resolves `primitive`'s `Owner` if declared as a scalar object and non-None, else `walked`.
+fn owner_of_scalar(vm: &Vm, primitive: ObjRef, walked: ObjRef) -> Result<ObjRef, VmError> {
+    let class = vm.space.heap.get(primitive)?.class;
+    if vm.space.prop(class, "Owner").is_some()
+        && let Some(owner) = object(vm, primitive, "Owner")?
+    {
+        return Ok(owner);
+    }
+    Ok(walked)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OwnerChain {
+    Excluded,
+    Outside,
+    Unloaded,
+}
+
+fn owner_walk_scalar(vm: &Vm, from: ObjRef, target: ObjRef) -> Result<OwnerChain, VmError> {
+    if is_unloaded(vm, from) {
+        return Ok(OwnerChain::Unloaded);
+    }
+    let mut seen = vec![from];
+    let mut at = from;
+    loop {
+        match object(vm, at, "Owner")? {
+            None => return Ok(OwnerChain::Outside),
+            Some(next) if seen.contains(&next) => return Ok(OwnerChain::Outside),
+            Some(next) if next == target => return Ok(OwnerChain::Excluded),
+            Some(next) if is_unloaded(vm, next) => return Ok(OwnerChain::Unloaded),
+            Some(next) => {
+                seen.push(next);
+                at = next;
+            }
+        }
+    }
+}
+
+fn owner_chains_scalar(vm: &Vm, source: ObjRef, owner: ObjRef) -> Result<OwnerChain, VmError> {
+    if owner == source {
+        return Ok(OwnerChain::Excluded);
+    }
+    let up = owner_walk_scalar(vm, source, owner)?;
+    if up == OwnerChain::Excluded {
+        return Ok(up);
+    }
+    let down = owner_walk_scalar(vm, owner, source)?;
+    Ok(match (up, down) {
+        (_, OwnerChain::Excluded) => OwnerChain::Excluded,
+        (OwnerChain::Unloaded, _) | (_, OwnerChain::Unloaded) => OwnerChain::Unloaded,
+        _ => OwnerChain::Outside,
+    })
+}
+
+/// Exact IEEE 754 single-precision slab cull for a zero-extent segment `[from, to]` against `(centre, extent)`
+/// (gaps section 3.2):
+/// - NaN `centre` or `extent` never culls the primitive (returns `false`, flowing conservatively to collision);
+/// - negative `extent` swaps `slabA`/`slabB` and matches `abs(extent)`;
+/// - overflowing `centre[i] +/- extent[i]` produces infinities without error so finite axes can still cull.
+fn slab_culls(from: [f32; 3], to: [f32; 3], centre: [f32; 3], extent: [f32; 3]) -> bool {
+    if centre.iter().chain(extent.iter()).any(|v| v.is_nan()) {
+        return false;
+    }
+    let mut t_enter = 0.0_f32;
+    let mut t_exit = 1.0_f32;
+    for i in 0..3 {
+        let inv_dir = 1.0_f32 / (to[i] - from[i]);
+        let a = ((centre[i] - extent[i]) - from[i]) * inv_dir;
+        let b = ((centre[i] + extent[i]) - from[i]) * inv_dir;
+        if a.is_nan() || b.is_nan() {
+            continue;
+        }
+        let (t_min, t_max) = if a < b { (a, b) } else { (b, a) };
+        if t_min > t_enter {
+            t_enter = t_min;
+        }
+        if t_max < t_exit {
+            t_exit = t_max;
+        }
+    }
+    t_exit < t_enter
+}
+
 /// The actor part of the line check (module documentation, item 4): Ok when nothing it could hit is left but the
 /// target and its `Base`. Reads only.
 fn line_walk(vm: &Vm, from: [f32; 3], to: [f32; 3], source: ObjRef, target: ObjRef) -> Result<(), VmError> {
-    use ow_world::trace_filter::{self as tf, Candidate, PartClass, Query};
+    use ow_world::trace_filter::{self as tf, Candidate, PartClass, Query, Unread};
     let space = &vm.space;
-    if !from.iter().chain(to.iter()).all(|v| v.is_finite()) {
-        return Err(NotYet::not_read(LINE_MALFORMED, RECORD_LINE).into());
+    // Gaps section 3.2: NaN endpoints (or NaN direction) fail the ordered root-octree `tEnter < tExit` test -> no hit.
+    if from.iter().chain(to.iter()).any(|v| v.is_nan()) || (0..3).any(|i| (to[i] - from[i]).is_nan()) {
+        return Ok(());
     }
     let unloaded_named = |what: String| -> VmError {
-        NotYet::not_read(format!("{LINE_UNLOADED}: {what}"), RECORD_LINE).into()
+        NotYet::not_ported(format!("{LINE_UNLOADED}: {what}"), RECORD_GAPS).into()
     };
-    if !resident(vm, target) {
+    if is_unloaded(vm, target) {
         return Err(unloaded_named(ow_attr::eval::class_path(space, target)));
     }
     let base = object(vm, target, "Base")?;
-    // A store handle not loaded, or a slotless stand-in, is an unloaded link (an unloaded Owner link is not None).
-    let unloaded = |o: ObjRef| ow_world::touch_trace::is_unloaded(vm, o);
+    let source_class = space.heap.get(source)?.class;
+    let is_source_pawn = space.classes.by_path("Engine.Pawn").is_some_and(|p| space.classes.is_child_of(source_class, p));
+    let terrain_class = space.classes.by_path("Engine.Terrain");
+    let is_terrain = |o: ObjRef| -> Result<bool, VmError> {
+        let c = space.heap.get(o)?.class;
+        Ok(terrain_class.is_some_and(|t| space.classes.is_child_of(c, t)))
+    };
+    // A store handle not loaded/failed, or a slotless stand-in, is an unloaded link (an unloaded Owner link is not None).
+    let unloaded = |o: ObjRef| is_unloaded(vm, o);
     let s = tf::Source {
         actor: source,
         unloaded: &unloaded,
@@ -357,14 +588,15 @@ fn line_walk(vm: &Vm, from: [f32; 3], to: [f32; 3], source: ObjRef, target: ObjR
     let actors = ow_world::actors::actors_of(vm)?;
     let list = actors.try_borrow().map_err(|_| VmError::ServiceBorrowed("Actors"))?.list().to_vec();
     for walked in list {
-        if !resident(vm, walked) {
+        if is_unloaded(vm, walked) {
             return Err(unloaded_named(format!("a live actor {}", ow_attr::eval::class_path(space, walked))));
         }
+        require_not_skipped(vm, walked, "bDeleteMe")?;
         if ow_world::actors::is_destroyed(space, walked)? {
             continue;
         }
-        // Both fields declared with their kinds, else a data error (review of #818, item 5): `CollisionComponent` an
-        // object, `Components` an array of objects.
+        // Both fields declared with their scalar kinds, else a data error (review of #818, item 5): `CollisionComponent`
+        // an object, `Components` an array of objects.
         let mut parts: Vec<ObjRef> = Vec::new();
         parts.extend(object(vm, walked, "CollisionComponent")?);
         let (list, kind) = read(vm, walked, "Components")?;
@@ -398,64 +630,146 @@ fn line_walk(vm: &Vm, from: [f32; 3], to: [f32; 3], source: ObjRef, target: ObjR
                     if walked == source {
                         continue;
                     }
-                    return Err(NotYet::not_read(
+                    return Err(NotYet::not_ported(
                         format!("{LINE_ACTOR}: {} {path} ({})", tf::STAND_IN_PART, who()),
-                        RECORD_LINE,
+                        RECORD_GAPS,
                     )
                     .into());
                 }
             }
-            if !resident(vm, part) {
+            if is_unloaded(vm, part) {
                 return Err(unloaded_named(who()));
             }
-            // Steps 3 and 6's rule: the touch trace's point-line filter with the HUD as the source.
-            let rule = match tf::tested_from(space, part, walked, Query::PointLine, Some(&s))? {
+            // Gaps section 3.4: resolve `owner = primitive.Owner` (else `walked`); `ShouldTrace` runs exclusively on
+            // `owner`, never on `walked` when `owner` differs.
+            let owner = owner_of_scalar(vm, part, walked)?;
+            if is_terrain(owner)? {
+                // Gaps section 3.4 (item 4): standard walker checks first, then `Terrain.ShouldTrace`
+                // `(TraceFlags & 8192) != 0` (true for WillowHUD's 134357638) -> terrain heightfield LayerAbsent.
+                if flag_scalar(vm, part, tf::SKIP_FLAG_FIELD)?
+                    || !flag_scalar(vm, part, Query::PointLine.blocking_flag())?
+                    || !flag_scalar(vm, part, "CollideActors")?
+                {
+                    continue;
+                }
+                let undecided = match owner_chains_scalar(vm, source, owner)? {
+                    OwnerChain::Excluded => continue,
+                    OwnerChain::Unloaded if is_unloaded(vm, owner) => {
+                        return Err(NotYet::not_ported(
+                            format!("{LINE_ACTOR}: {} ({})", tf::OWNER_CHAIN_LINK, who()),
+                            RECORD_GAPS,
+                        )
+                        .into());
+                    }
+                    OwnerChain::Unloaded => true,
+                    OwnerChain::Outside => false,
+                };
+                if is_unloaded(vm, owner) {
+                    return Err(unloaded_named(who()));
+                }
+                if !flag_scalar(vm, owner, "bCollideActors")? {
+                    continue;
+                }
+                if owner == target || Some(owner) == base {
+                    continue;
+                }
+                match ow_world::world::bounding_cylinder::entry_box(vm, owner, part) {
+                    Ok((centre, extent)) if slab_culls(from, to, centre, extent) => continue,
+                    Ok(_) | Err(VmError::NotYet(_)) => {}
+                    Err(e) => return Err(e),
+                }
+                if undecided {
+                    return Err(NotYet::not_ported(
+                        format!("{LINE_ACTOR}: {} ({})", tf::OWNER_CHAIN_LINK, who()),
+                        RECORD_GAPS,
+                    )
+                    .into());
+                }
+                if Query::PointLine.flags() & tf::TERRAIN == 0 {
+                    continue;
+                }
+                return Err(NotYet::layer_absent(
+                    format!("{LINE_ACTOR}: {} ({})", tf::TERRAIN_HANDLING, who()),
+                    TERRAIN_COLLISION_LAYER,
+                    RECORD_GAPS,
+                )
+                .into());
+            }
+
+            // Non-terrain owner: guard decoded properties that `trace_filter::tested_from` reads directly from `space`
+            // (without `DefStore`), then run `trace_filter` against resolved `owner` (not `walked`).
+            for f in [tf::SKIP_FLAG_FIELD, Query::PointLine.blocking_flag(), "CollideActors", "BlockActors", "Owner"] {
+                require_not_skipped(vm, part, f)?;
+            }
+            if !is_unloaded(vm, source) {
+                require_not_skipped(vm, source, "Owner")?;
+            }
+            if !is_unloaded(vm, owner) {
+                for f in [
+                    "bCollideActors",
+                    "bWorldGeometry",
+                    "bPawnsOnly",
+                    "bIgnoreAllTraces",
+                    "bStationary",
+                    "bProjTarget",
+                    "bBlockActors",
+                    "Owner",
+                ] {
+                    require_not_skipped(vm, owner, f)?;
+                }
+            }
+            let rule = match tf::tested_from(space, part, owner, Query::PointLine, Some(&s))? {
                 Candidate::NotTested => continue,
                 Candidate::Unsupported(rule) => rule,
             };
-            let owner = tf::owner_of(space, part, walked)?;
-            // The three Willow pawn classes keep the Pawn row for this query, by their exact class alone, whatever the
-            // rule the filter met first (an Owner-chain link included; review of #818, item 4): not tested.
+            // Gaps section 3.4 (item 1): all 5 WillowPawn subclasses reject under WillowHUD's flags (134357638),
+            // regardless of an undecided Owner-chain link (review of #818, item 4).
             let owner_class = space.heap.get(owner)?.class;
             if WILLOW_PAWN_ROWS.iter().any(|p| space.classes.by_path(p) == Some(owner_class)) {
                 continue;
+            }
+            // Gaps section 3.4 (item 3): `Volume` with `bPawnsOnly` calls `SourceActor.GetAPawn()`.
+            // Non-pawn sources (`WillowHUD`, `HUD`, `Actor`, `WillowPickup`) return None -> `NotTested`.
+            if rule == Unread::SourceVolumeTest {
+                if !is_source_pawn {
+                    continue;
+                }
+                if !flag_scalar(vm, owner, "bWorldGeometry")? {
+                    continue;
+                }
             }
             // Step 5: a hit on the target or its Base keeps the target.
             if owner == target || Some(owner) == base {
                 continue;
             }
-            // Step 4: bounds disjoint from the line's box, well-formed values only.
-            if !resident(vm, owner) {
+            // Step 4: residency check before reading owner bounds.
+            if is_unloaded(vm, owner) {
+                if rule == Unread::OwnerChainLink {
+                    return Err(NotYet::not_ported(
+                        format!("{LINE_ACTOR}: {} ({})", rule.rule(), who()),
+                        RECORD_GAPS,
+                    )
+                    .into());
+                }
                 return Err(unloaded_named(who()));
             }
-            // Step 6's refusal: the first unread rule on its path.
             let refusal = || -> VmError {
-                NotYet::not_read(format!("{LINE_ACTOR}: {} ({})", rule.rule(), who()), rule.record()).into()
+                let what = format!("{LINE_ACTOR}: {} ({})", rule.rule(), who());
+                match rule {
+                    Unread::HashAdmission | Unread::PrimitiveLineTest | Unread::SourceVolumeTest => {
+                        NotYet::layer_absent(what, COLLISION_OCTREE_LAYER, RECORD_GAPS).into()
+                    }
+                    Unread::TerrainHandling => NotYet::layer_absent(what, TERRAIN_COLLISION_LAYER, RECORD_GAPS).into(),
+                    Unread::OwnerChainLink | Unread::OwnerClass(_) => NotYet::not_ported(what, RECORD_GAPS).into(),
+                }
             };
-            // Bounds the rule does not answer prove no miss, so the candidate's own refusal stands (review of #818,
-            // item 3); a data error still passes through.
-            let (centre, extent) = match ow_world::world::bounding_cylinder::entry_box(vm, owner, part) {
-                Ok(b) => b,
-                Err(VmError::NotYet(_)) => return Err(refusal()),
+            // Exact IEEE 754 slab test (gaps section 3.2): bounds the rule does not answer prove no miss, so the
+            // candidate's collision-layer / residency refusal stands; data errors pass through.
+            match ow_world::world::bounding_cylinder::entry_box(vm, owner, part) {
+                Ok((centre, extent)) if slab_culls(from, to, centre, extent) => continue,
+                Ok(_) | Err(VmError::NotYet(_)) => return Err(refusal()),
                 Err(e) => return Err(e),
-            };
-            if !(centre.iter().chain(extent.iter()).all(|v| v.is_finite()) && extent.iter().all(|v| *v >= 0.0)) {
-                return Err(NotYet::not_read(format!("{LINE_MALFORMED} ({})", who()), RECORD_LINE).into());
             }
-            // The box's limits must be finite and ordered too (review of #818, item 1): a finite centre and extent can
-            // still overflow.
-            let limits = [0, 1, 2].map(|i| (centre[i] - extent[i], centre[i] + extent[i]));
-            if !limits.iter().all(|(lo, hi)| lo.is_finite() && hi.is_finite() && lo <= hi) {
-                return Err(NotYet::not_read(format!("{LINE_MALFORMED} ({})", who()), RECORD_LINE).into());
-            }
-            let disjoint = (0..3).any(|i| {
-                let (lo, hi) = (from[i].min(to[i]), from[i].max(to[i]));
-                hi < limits[i].0 || lo > limits[i].1
-            });
-            if disjoint {
-                continue;
-            }
-            return Err(refusal());
         }
     }
     Ok(())
