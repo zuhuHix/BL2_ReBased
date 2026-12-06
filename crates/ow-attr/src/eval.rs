@@ -51,11 +51,12 @@
 
 use std::cell::RefCell;
 
-use ow_core::NotYet;
+use ow_core::{NotYet, ParityMode};
 use ow_core::num::{RoundingMode, round_mode};
 use ow_core::rand::CrtStream;
 use ow_object::heap::{ObjectSpace, Origin};
-use ow_object::ids::{NameId, ObjRef, PropAddr};
+use ow_object::ids::{ClassId, NameId, ObjRef, PropAddr, PropId};
+use ow_object::layout::PropKind;
 use ow_object::value::Value;
 
 use crate::api::{AttrError, AttrValue, EvalCx, ExprMode, InitData, WorldParts};
@@ -171,6 +172,10 @@ impl Drop for Guard {
 thread_local! {
     /// The unit of the innermost [`load_free`] scope, or None outside one.
     static LOAD_FREE: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+    /// The unit of the innermost [`read_only_load_free`] scope (no loads and no script execution), or None outside one.
+    static NO_SCRIPT: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+    /// The unit of the innermost [`no_rng_read_only_load_free`] scope (no loads, no script, no RNG draws), or None outside one.
+    static NO_RNG: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
 }
 
 /// Runs `f` with definition loads refused (lane IMPL-ADD-ATTRIBUTE-MODIFIER, NATIVE_ADD_ATTRIBUTE_MODIFIER.md section
@@ -179,10 +184,11 @@ thread_local! {
 /// resolvers' own `ensure_loaded` (review r1 of #616). The scope ends when `f` returns, also on an error; scopes nest,
 /// and the outer scope is back when an inner one ends.
 ///
-/// **What it does not cover** (review r1 of #616): the black-market upgrade's `load_for_write` (a write path, which
-/// loads on purpose) and the interface class lookups (`find_class`) of the balanced and inventory context resolvers,
-/// which can load a class package. A probe that reaches either is not made load-free by this scope. The add's probe
-/// (`effects::check_modifier_chain` with `ProbeOp::Add`) reaches neither: it resolves no context and writes nothing.
+/// The black-market upgrade's `load_for_write` and cache/array writes also honor this scope (refusing unloaded
+/// upgrades and heap writes under `load_free` / `read_only_load_free`). The interface checks of the balanced,
+/// player-controller, and inventory context resolvers honor this scope by delegating to
+/// `implements_interface_read_only` (zero package loads). The add's probe (`effects::check_modifier_chain` with
+/// `ProbeOp::Add`) resolves no context and writes nothing.
 pub fn load_free<T>(unit: &'static str, f: impl FnOnce() -> T) -> T {
     let before = LOAD_FREE.with(|l| l.replace(Some(unit)));
     struct Restore(Option<&'static str>);
@@ -221,6 +227,66 @@ pub(crate) fn load_free_refusal(
 /// Whether a [`load_free`] scope is open, and its unit (for tests of the scope).
 pub fn load_free_unit() -> Option<&'static str> {
     LOAD_FREE.with(|l| l.get())
+}
+
+/// Runs `f` with both definition loads and scripted context execution refused (Sol r2 findings 1–2 on #859).
+/// Any scripted context resolver (`SCRIPTED`, `Designer`, `Inventory` in Off, or any `AttrWorld::script_context`
+/// call) answers `NotYet::not_ported` without calling `find_method`, loading class code, or running UnrealScript.
+pub fn read_only_load_free<T>(unit: &'static str, f: impl FnOnce() -> T) -> T {
+    load_free(unit, || {
+        let before = NO_SCRIPT.with(|s| s.replace(Some(unit)));
+        struct Restore(Option<&'static str>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                NO_SCRIPT.with(|s| s.set(self.0));
+            }
+        }
+        let _restore = Restore(before);
+        f()
+    })
+}
+
+/// Whether a [`read_only_load_free`] no-script scope is open, and its unit.
+pub fn no_script_unit() -> Option<&'static str> {
+    NO_SCRIPT.with(|s| s.get())
+}
+
+/// Runs `f` with definition loads, scripted context execution, and RNG draws refused (Sol r9 on #859).
+/// Commit-time paths that intentionally draw `RandomVariance` stay on [`read_only_load_free`]; preflight constraint
+/// and guarded evaluator paths use this scope so nested `RandomVariance` bounds/lifetimes/defaults cannot advance RNG.
+pub fn no_rng_read_only_load_free<T>(unit: &'static str, f: impl FnOnce() -> T) -> T {
+    read_only_load_free(unit, || {
+        let before = NO_RNG.with(|r| r.replace(Some(unit)));
+        struct Restore(Option<&'static str>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                NO_RNG.with(|r| r.set(self.0));
+            }
+        }
+        let _restore = Restore(before);
+        f()
+    })
+}
+
+/// Whether a [`no_rng_read_only_load_free`] no-RNG scope is open, and its unit.
+pub fn no_rng_unit() -> Option<&'static str> {
+    NO_RNG.with(|r| r.get())
+}
+
+/// Refuses scripted context resolution inside a [`read_only_load_free`] scope with `NotYet::not_ported` without
+/// loading class code or executing script.
+pub(crate) fn no_script_refusal(space: &ObjectSpace, resolver: ObjRef) -> Result<(), AttrError> {
+    if let Some(unit) = no_script_unit() {
+        return Err(NotYet::not_ported(
+            format!(
+                "{unit}: scripted context resolver {} cannot run during load-free, script-free preflight",
+                class_path(space, resolver)
+            ),
+            "docs/verification/NATIVE_ATTRIBUTES.md",
+        )
+        .into());
+    }
+    Ok(())
 }
 
 /// Makes sure `obj` can be read (module documentation). Only an object with `Origin::Resource` can be an unloaded
@@ -366,15 +432,39 @@ pub fn object_path(space: &ObjectSpace, obj: ObjRef) -> String {
     out
 }
 
+/// In `ParityMode::Off`, refuses reading a declared property whose decode was skipped (or inherited an un-overridden
+/// archetype/CDO skip in `DefStore::is_skipped_or_inherited`) rather than silently falling back to class defaults.
+/// `ParityMode::Reference` is unchanged.
+pub(crate) fn check_not_skipped(
+    space: &ObjectSpace,
+    defs: Option<&ow_defs::DefStore>,
+    obj: ObjRef,
+    prop: PropId,
+    name: &str,
+) -> Result<(), AttrError> {
+    if let Some(d) = defs
+        && d.mode() == ow_core::ParityMode::Off
+        && d.is_skipped_or_inherited(space, obj, prop)
+    {
+        return Err(NotYet::not_read(
+            format!("reading {}.{} (skipped during decode)", class_path(space, obj), name),
+            CHAINS,
+        )
+        .into());
+    }
+    Ok(())
+}
+
 /// Property `name` of `obj` (element 0), loaded first; `Ok(None)` when the object's class (its whole super chain)
 /// has no property of that name.
 pub fn property(cx: &mut EvalCx<'_>, obj: ObjRef, name: &str) -> Result<Option<Value>, AttrError> {
     ensure_loaded(cx, obj)?;
-    let space = cx.world.parts().space;
+    let WorldParts { space, defs, .. } = cx.world.parts();
     let class = space.heap.get(obj)?.class;
     let Some(p) = space.prop(class, name) else {
         return Ok(None);
     };
+    check_not_skipped(space, defs.as_deref(), obj, p, name)?;
     Ok(Some(space.read(obj, PropAddr::scalar(p))?.clone()))
 }
 
@@ -743,14 +833,199 @@ fn resident(cx: &mut EvalCx<'_>, obj: ObjRef, what: &str) -> Result<(), AttrErro
     Ok(())
 }
 
-/// Property `name` of the resident `obj`, read without a load (`BadData` when its class has none).
+/// Scalar property `name` (`array_dim == 1`) of the resident `obj`, read without a load (`BadData` when its class has
+/// none or declares a static array). In `ParityMode::Off`, refuses undefined classes or properties skipped during tag
+/// decoding (`DefStore::is_skipped_or_inherited`) with `NotYet { NotRead }`.
 pub(crate) fn resident_field(cx: &mut EvalCx<'_>, obj: ObjRef, name: &str) -> Result<Value, AttrError> {
-    let space = cx.world.parts().space;
+    let WorldParts { space, defs, .. } = cx.world.parts();
     let class = space.heap.get(obj)?.class;
-    match space.prop(class, name) {
-        Some(p) => Ok(space.read(obj, PropAddr::scalar(p))?.clone()),
-        None => Err(AttrError::BadData { reason: format!("{} has no property {name}", class_path(space, obj)).into() }),
+    if defs.as_deref().is_some_and(|d| d.mode() == ParityMode::Off)
+        && space.classes.get_layout(class).is_some_and(|l| !l.is_defined())
+    {
+        return Err(NotYet::not_read(
+            format!("{} is not defined (reading {name})", class_path(space, obj)),
+            "NATIVE_ATTR_RESOLVER_GAPS.md",
+        )
+        .into());
     }
+    let p = space.prop(class, name).ok_or_else(|| AttrError::BadData {
+        reason: format!("{} has no property {name}", class_path(space, obj)).into(),
+    })?;
+    check_skipped_prop_off(space, defs.as_deref(), obj, p, name, "NATIVE_ATTR_RESOLVER_GAPS.md")?;
+    let decl = space.classes.decl(p).ok_or_else(|| AttrError::BadData {
+        reason: format!("{name} has no declaration").into(),
+    })?;
+    if decl.array_dim != 1 {
+        return Err(AttrError::BadData {
+            reason: format!("{name} is not a scalar property (array_dim == {})", decl.array_dim).into(),
+        });
+    }
+    Ok(space.read(obj, PropAddr::scalar(p))?.clone())
+}
+
+/// In `ParityMode::Off`, refuses with write-free `NotYet { NotRead }` if `prop` on `o` (or its archetype/template
+/// chain) was skipped by the tag decoder. `ParityMode::Reference` is left untouched.
+pub(crate) fn check_skipped_prop_off(
+    space: &ObjectSpace,
+    defs: Option<&ow_defs::DefStore>,
+    o: ObjRef,
+    prop: PropId,
+    name: &str,
+    record: &'static str,
+) -> Result<(), AttrError> {
+    if let Some(d) = defs
+        && d.mode() == ParityMode::Off
+        && d.is_skipped_or_inherited(space, o, prop)
+    {
+        return Err(NotYet::not_read(
+            format!("skipped property {name} on {}", class_path(space, o)),
+            record,
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// Whether `o` is not resident: a store handle not loaded (or failed), or a stand-in without its slots. Pure read:
+/// writes, loads, and interns nothing.
+pub(crate) fn not_resident(
+    space: &ObjectSpace,
+    defs: Option<&ow_defs::DefStore>,
+    o: ObjRef,
+) -> Result<bool, AttrError> {
+    let x = space.heap.get(o)?;
+    let stand_in = space
+        .classes
+        .get_layout(x.class)
+        .is_some_and(|l| x.slots.len() < l.slot_count() as usize);
+    Ok(stand_in || defs.is_some_and(|d| d.is_unloaded(space, o) || d.is_failed(space, o)))
+}
+
+/// Scalar property `name` of resident `o` with its declared [`PropKind`] (`BadData` when undeclared, missing a
+/// declaration, or `array_dim != 1`; `NotYet { NotRead }` on undefined class stubs or properties skipped during tag
+/// decoding in `ParityMode::Off`). Pure read: loads and interns nothing.
+pub(crate) fn scalar_field<'s>(
+    space: &'s ObjectSpace,
+    defs: Option<&ow_defs::DefStore>,
+    o: ObjRef,
+    name: &str,
+    record: &'static str,
+) -> Result<(&'s Value, &'s PropKind), AttrError> {
+    let class = space.heap.get(o)?.class;
+    if space.classes.get_layout(class).is_some_and(|l| !l.is_defined()) {
+        return Err(NotYet::not_read(
+            format!("{} is not defined (reading {name})", class_path(space, o)),
+            record,
+        )
+        .into());
+    }
+    let p = space.prop(class, name).ok_or_else(|| AttrError::BadData {
+        reason: format!("{} declares no {name}", class_path(space, o)).into(),
+    })?;
+    check_skipped_prop_off(space, defs, o, p, name, record)?;
+    let decl = space.classes.decl(p).ok_or_else(|| AttrError::BadData {
+        reason: format!("{name} has no declaration").into(),
+    })?;
+    if decl.array_dim != 1 {
+        return Err(AttrError::BadData {
+            reason: format!("{name} is not a scalar property (array_dim == {})", decl.array_dim).into(),
+        });
+    }
+    Ok((space.read(o, PropAddr::scalar(p))?, &decl.kind))
+}
+
+/// Scalar field `name` of struct value `v` with its declared [`PropKind`] (`BadData` when `v` is not a struct, the
+/// field is missing, or `array_dim != 1`). Pure read: loads and interns nothing.
+pub(crate) fn scalar_struct_field<'s>(
+    space: &'s ObjectSpace,
+    v: &'s Value,
+    name: &str,
+) -> Result<(&'s Value, &'s PropKind), AttrError> {
+    let s = v.as_struct().ok_or_else(|| AttrError::BadData {
+        reason: format!("expected a struct with field {name}, found {}", v.kind_name()).into(),
+    })?;
+    let layout = space
+        .classes
+        .struct_layout(s.ty)
+        .ok_or_else(|| AttrError::BadData {
+            reason: format!("struct {:?} has no layout", s.ty).into(),
+        })?;
+    let (index, decl) = space
+        .names
+        .find(name)
+        .and_then(|id| layout.field(id))
+        .ok_or_else(|| AttrError::BadData {
+            reason: format!("struct {} has no field {name}", layout.path().as_str()).into(),
+        })?;
+    if decl.array_dim != 1 {
+        return Err(AttrError::BadData {
+            reason: format!(
+                "struct {} field {name} is not a scalar field (array_dim == {})",
+                layout.path().as_str(),
+                decl.array_dim
+            )
+            .into(),
+        });
+    }
+    let val = usize::try_from(index)
+        .ok()
+        .and_then(|i| s.fields.get(i))
+        .ok_or_else(|| AttrError::BadData {
+            reason: format!("struct {} value lacks field {name}", layout.path().as_str()).into(),
+        })?;
+    Ok((val, &decl.kind))
+}
+
+/// Walks `class`'s superclass chain (capped at 256 classes) looking for any path in `targets` (ASCII case-insensitive).
+/// Returns `Ok(true)` on the first match. If no match is found, returns `Ok(false)` only when the chain cleanly reaches
+/// `Core.Object` without hitting an engine-native stand-in (`ClassTable::is_native`), an unknown super class, a missing
+/// layout, or the 256-class cap; otherwise returns `NotYet { NotRead }` naming `who` and `record`.
+pub(crate) fn is_a_complete(
+    space: &ObjectSpace,
+    class: ClassId,
+    targets: &[&str],
+    who: &str,
+    record: &'static str,
+) -> Result<bool, AttrError> {
+    let mut cursor = Some(class);
+    let mut steps = 0;
+    while let Some(c) = cursor {
+        if steps >= 256 {
+            return Err(NotYet::not_read(
+                format!("{who}: class ancestry longer than 256 classes"),
+                record,
+            )
+            .into());
+        }
+        steps += 1;
+        let Some(layout) = space.classes.get_layout(c) else {
+            return Err(NotYet::not_read(
+                format!("{who}: class ancestry hit a class with no layout ({c:?})"),
+                record,
+            )
+            .into());
+        };
+        let path = layout.path().as_str();
+        if targets.iter().any(|t| t.eq_ignore_ascii_case(path)) {
+            return Ok(true);
+        }
+        if space.classes.is_native(c) {
+            return Err(NotYet::not_read(
+                format!("{who}: class ancestry runs through the engine-native stand-in {path}"),
+                record,
+            )
+            .into());
+        }
+        if layout.super_class().is_none() && !path.eq_ignore_ascii_case("Core.Object") {
+            return Err(NotYet::not_read(
+                format!("{who}: class ancestry stops at {path}, whose super class is not known"),
+                record,
+            )
+            .into());
+        }
+        cursor = layout.super_class();
+    }
+    Ok(false)
 }
 
 /// The mark of a refusal after committed writes (the hub's ruling, the same text the script-native wrappers use).
@@ -1151,6 +1426,229 @@ fn preflight_init_in(
     Ok(())
 }
 
+/// What evaluating the `AttributeInitializationData` value `data` can refuse before it evaluates anything, loading
+/// nothing and drawing no RNG: checks `BaseValueAttribute` via [`preflight_read_resident`], checks any
+/// `InitializationDefinition` for residency (no load, no short-slot stand-in), validates its four struct parts and
+/// two enum modes, and recursively validates all reachable enabled terms (formula, conditional expressions and
+/// branches, random variance bounds without drawing RNG, and range limits) under the evaluator's depth/work/cycle
+/// guard.
+pub(crate) fn preflight_init_resident(
+    sys: &AttributeSystem,
+    data: &InitData,
+    cx: &mut EvalCx<'_>,
+) -> Result<(), AttrError> {
+    let mut done = ow_core::DetSet::new();
+    preflight_init_resident_in(sys, data, None, cx, &mut done)
+}
+
+/// Like [`preflight_init_resident`], and additionally resolves every reachable `BaseValueAttribute` and conditional
+/// operand against `source` strictly load-free and script-free ([`read_only_load_free`]) and runs
+/// [`crate::api::ValueResolver::preflight_read_on`] on the resolved context so missing target properties (e.g.
+/// `ObjectPropertyAttributeValueResolver` with an absent `PropertyName`) and scripted context chains refuse
+/// write-free BEFORE detaching modifiers.
+pub(crate) fn preflight_init_resident_on(
+    sys: &AttributeSystem,
+    data: &InitData,
+    source: Option<ObjRef>,
+    cx: &mut EvalCx<'_>,
+) -> Result<(), AttrError> {
+    let mut done = ow_core::DetSet::new();
+    preflight_init_resident_in(sys, data, Some(source), cx, &mut done)
+}
+
+/// Recursively preflights an `AttributeInitializationData` struct `value` on `context` strictly load-free and
+/// script-free (for value resolvers such as `SimpleMathValueResolver` that evaluate nested initialization data).
+pub(crate) fn preflight_value_on(
+    sys: &AttributeSystem,
+    value: &Value,
+    context: ObjRef,
+    cx: &mut EvalCx<'_>,
+) -> Result<(), AttrError> {
+    let data = init_data(cx.world.parts().space, value)?;
+    preflight_init_resident_on(sys, &data, Some(context), cx)
+}
+
+/// Recursively preflights a `ConditionalAttributeInitializationData` struct on `context` strictly load-free and
+/// script-free (for `ConditionalAttributeValueResolver`).
+pub(crate) fn preflight_conditional_on(
+    sys: &AttributeSystem,
+    conditional: &Value,
+    context: ObjRef,
+    cx: &mut EvalCx<'_>,
+) -> Result<(), AttrError> {
+    let mut done = ow_core::DetSet::new();
+    preflight_conditional_in(sys, conditional, Some(Some(context)), cx, &mut done)
+}
+
+fn preflight_conditional_in(
+    sys: &AttributeSystem,
+    conditional: &Value,
+    probe_source: Option<Option<ObjRef>>,
+    cx: &mut EvalCx<'_>,
+    seen: &mut ow_core::DetSet<ObjRef>,
+) -> Result<(), AttrError> {
+    let list = field_of(cx, conditional, "ConditionalExpressionList")?;
+    let mut always = false;
+    for entry in elements("ConditionalExpressionList", &list)? {
+        let exprs = {
+            let space = cx.world.parts().space;
+            crate::expr::read_expressions(space, field(space, entry, "Expressions")?)?
+        };
+        for e in &exprs {
+            for attr in [e.attribute_operand1, e.attribute_operand2].into_iter().flatten() {
+                preflight_read_resident_on(sys, attr, probe_source, cx)?;
+            }
+        }
+        let t = field_of(cx, entry, "BaseValueIfTrue")?;
+        let nested = init_data(cx.world.parts().space, &t)?;
+        preflight_init_resident_in(sys, &nested, probe_source, cx, seen)?;
+        if exprs.is_empty() {
+            always = true;
+            break;
+        }
+    }
+    if !always {
+        let t = field_of(cx, conditional, "DefaultBaseValue")?;
+        let nested = init_data(cx.world.parts().space, &t)?;
+        preflight_init_resident_in(sys, &nested, probe_source, cx, seen)?;
+    }
+    Ok(())
+}
+
+fn preflight_read_resident_on(
+    sys: &AttributeSystem,
+    attr: ObjRef,
+    probe_source: Option<Option<ObjRef>>,
+    cx: &mut EvalCx<'_>,
+) -> Result<(), AttrError> {
+    preflight_read_resident(sys, attr, cx)?;
+    let Some(source) = probe_source else {
+        return Ok(());
+    };
+    let resolved = read_only_load_free("preflight_init_resident_on", || {
+        resolve_context(sys, attr, source, cx)
+    })?;
+    let Some(context) = resolved else {
+        return Ok(());
+    };
+    let _guard = Guard::enter(Step::Value {
+        attr,
+        context,
+        base: false,
+    })?;
+    let val_chain = resident_field_strict(cx, attr, "ValueResolverChain")?;
+    for entry in elements("ValueResolverChain", &val_chain)? {
+        if let Some(resolver) = object("ValueResolverChain entry", entry)? {
+            let r = sys.value_resolver(cx.world.parts().space, resolver)?;
+            r.preflight_read_on(sys, resolver, context, cx)?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn resident_strict(cx: &mut EvalCx<'_>, obj: ObjRef, what: &str) -> Result<(), AttrError> {
+    resident(cx, obj, what)?;
+    let WorldParts { space, defs, .. } = cx.world.parts();
+    slotless_refusal(space, defs.is_some(), obj)?;
+    let o = space.heap.get(obj)?;
+    let short = space
+        .classes
+        .get_layout(o.class)
+        .is_some_and(|l| o.slots.len() < l.slot_count() as usize);
+    if short {
+        let name = format!(
+            "{} {}",
+            class_path(space, obj),
+            space.names.text(o.name)
+        );
+        return Err(NotYet::not_read(
+            format!("{what} ({name}) has short slots (not loaded; a load is a write)"),
+            CHAINS,
+        )
+        .into());
+    }
+    Ok(())
+}
+
+pub(crate) fn resident_field_strict(cx: &mut EvalCx<'_>, obj: ObjRef, name: &str) -> Result<Value, AttrError> {
+    let WorldParts { space, defs, .. } = cx.world.parts();
+    let class = space.heap.get(obj)?.class;
+    let Some(p) = space.prop(class, name) else {
+        return Err(AttrError::BadData {
+            reason: format!("{} has no property {name}", class_path(space, obj)).into(),
+        });
+    };
+    if defs
+        .as_deref()
+        .is_some_and(|d| d.is_skipped_or_inherited(space, obj, p))
+    {
+        return Err(NotYet::not_read(
+            format!("{}.{name} was skipped during decode", class_path(space, obj)),
+            CHAINS,
+        )
+        .into());
+    }
+    Ok(space.read(obj, PropAddr::scalar(p))?.clone())
+}
+
+fn preflight_init_resident_in(
+    sys: &AttributeSystem,
+    data: &InitData,
+    probe_source: Option<Option<ObjRef>>,
+    cx: &mut EvalCx<'_>,
+    seen: &mut ow_core::DetSet<ObjRef>,
+) -> Result<(), AttrError> {
+    if let Some(attr) = data.base_value_attribute {
+        preflight_read_resident_on(sys, attr, probe_source, cx)?;
+    }
+    let Some(definition) = data.initialization_definition else {
+        return Ok(());
+    };
+    if seen.contains(&definition) {
+        return Ok(());
+    }
+    let _guard = Guard::enter(Step::Definition {
+        definition,
+        source: None,
+        override_source: None,
+    })?;
+    resident_strict(cx, definition, "an initialization definition")?;
+    let formula = resident_field_strict(cx, definition, "ValueFormula")?;
+    let conditional = resident_field_strict(cx, definition, "ConditionalInitialization")?;
+    let variance = resident_field_strict(cx, definition, "RandomVariance")?;
+    let range = resident_field_strict(cx, definition, "RangeRestriction")?;
+    let mode_raw = byte("BaseValueMode", &resident_field_strict(cx, definition, "BaseValueMode")?)?;
+    let rounding_raw = byte("RoundingMode", &resident_field_strict(cx, definition, "RoundingMode")?)?;
+    if BaseValueMode::from_raw(i64::from(mode_raw)).is_none() {
+        return Err(AttrError::BadData {
+            reason: format!("BaseValueMode {mode_raw} is outside the enum").into(),
+        });
+    }
+    if RoundingMode::from_value(rounding_raw).is_none() {
+        return Err(AttrError::BadData {
+            reason: format!("RoundingMode {rounding_raw} is outside the enum").into(),
+        });
+    }
+    let enabled = |cx: &mut EvalCx<'_>, v: &Value, name: &str| -> Result<bool, AttrError> {
+        flag(name, &field_of(cx, v, name)?)
+    };
+    let term = |cx: &mut EvalCx<'_>, v: &Value, name: &str, seen: &mut ow_core::DetSet<ObjRef>| -> Result<(), AttrError> {
+        let t = field_of(cx, v, name)?;
+        let nested = init_data(cx.world.parts().space, &t)?;
+        preflight_init_resident_in(sys, &nested, probe_source, cx, seen)
+    };
+    if enabled(cx, &formula, "bEnabled")? {
+        for name in ["Multiplier", "Level", "Power", "Offset"] {
+            term(cx, &formula, name, seen)?;
+        }
+    } else if enabled(cx, &conditional, "bEnabled")? {
+        preflight_conditional_in(sys, &conditional, probe_source, cx, seen)?;
+    }
+    range_and_variance(cx, &variance, &range, seen, &term)?;
+    seen.insert(definition);
+    Ok(())
+}
+
 /// The check of one initialization-data term of [`preflight_init_in`].
 type Term<'a> = dyn Fn(&mut EvalCx<'_>, &Value, &str, &mut ow_core::DetSet<ObjRef>) -> Result<(), AttrError> + 'a;
 
@@ -1195,6 +1693,13 @@ pub(crate) fn random_between(
     integer: bool,
     cx: &mut EvalCx<'_>,
 ) -> Result<f32, AttrError> {
+    if let Some(unit) = no_rng_unit() {
+        return Err(NotYet::not_read(
+            format!("{unit}: AttributeInitializationData RandomVariance RNG draw (a draw is a write)"),
+            "NATIVE_ATTR_RESOLVERS.md (RandomAttributeValueResolver)",
+        )
+        .into());
+    }
     // A draw is a write in Off (review r2 of #523, the hub's ruling).
     if parity(cx) == ow_core::ParityMode::Off {
         cx.note_writes();
@@ -1486,5 +1991,29 @@ mod load_free_tests {
         });
         assert!(outer.is_err());
         assert_eq!(load_free_unit(), None, "closed after an error");
+    }
+
+    #[test]
+    fn resident_field_rejects_static_array_property_write_free() {
+        use crate::api::{AttrError, EvalCx};
+        use ow_object::heap::Origin;
+        use ow_object::layout::{PropKind, PropertyDecl};
+
+        let (mut w, c) = crate::effects::fixture::world();
+        let mut decl = PropertyDecl::new(w.space.names.intern("ValueResolverChain"), PropKind::Int);
+        decl.array_dim = 2;
+        let bad_cls = w
+            .space
+            .classes
+            .define("Test.StaticResidentField", Some(c.object), vec![decl])
+            .unwrap();
+        let obj = w.space.alloc(bad_cls, "BadDef", None, Origin::Runtime).unwrap();
+        let before = w.space.heap.committed_writes();
+        let err = super::resident_field(&mut EvalCx::new(&mut w), obj, "ValueResolverChain").unwrap_err();
+        match err {
+            AttrError::BadData { reason } => assert!(reason.contains("array_dim"), "{reason}"),
+            other => panic!("expected AttrError::BadData, got {other:?}"),
+        }
+        assert_eq!(w.space.heap.committed_writes(), before, "static-array refusal must be write-free");
     }
 }

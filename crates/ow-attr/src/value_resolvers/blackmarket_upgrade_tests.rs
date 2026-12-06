@@ -739,3 +739,285 @@ fn the_resident_preflight_keeps_the_reference_refusal() {
     let n = not_yet(&e).expect("a NotYet");
     assert_eq!((n.missing, n.what.as_ref()), (Missing::NotRead, format!("value resolver class {CLASS}").as_str()));
 }
+
+/// Sol r3 High #2 (#859): `BlackMarketUpgrade` honors the load-free/read-only guard:
+/// - unloaded upgrades in `GlobalsDefinition.BlackMarketUpgrades` refuse BEFORE `DefStore::ensure_loaded` (0 loads),
+/// - cold cache with resident upgrades refuses BEFORE writing `CachedUpgradeIndex` (0 writes),
+/// - warm cache with an undersized controller `BlackMarketUpgrades` array refuses BEFORE growing it (0 writes),
+/// - warm cache with an in-bounds controller array succeeds read-only with 0 loads and 0 writes.
+#[test]
+fn sol_r3_high2_load_free_refuses_cold_cache_loads_and_writes_and_array_growth_but_allows_warm_in_bounds() {
+    use ow_package::testkit::script::ScriptToy;
+
+    // Case A: unloaded store-backed upgrade handle in GlobalsDefinition.BlackMarketUpgrades refuses before load.
+    let dir = std::env::temp_dir().join(format!("ow-attr-bm-r3-h2-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut t = ScriptToy::with_imports(&["Class", "ObjectProperty", "IntProperty"]);
+    let object = t.class("Object", 0);
+    let thing = t.class("Thing", object);
+    t.prop("Object", thing, "Target", 0, thing);
+    t.prop("Int", thing, "CachedUpgradeIndex", 0, 0);
+    let mut unloaded_body = 0i32.to_le_bytes().to_vec();
+    unloaded_body.extend_from_slice(&t.none);
+    let toy_target = t.p.add_export(thing, "ToyTarget", unloaded_body);
+    let mut archetype = 0i32.to_le_bytes().to_vec();
+    archetype.extend(t.p.object_tag("Target", toy_target));
+    archetype.extend_from_slice(&t.none);
+    t.p.add_export(thing, "ToyArchetype", archetype);
+    let bytes = t.build();
+    {
+        let mut fx = Fx::new();
+        let defs = DefStore::from_synthetic(
+            &dir,
+            &[("Engine.upk", bytes.as_slice())],
+            IdentityPolicy::FirstInScanOrder,
+            ParityMode::Off,
+        )
+        .unwrap();
+        fx.w.defs = Some(defs);
+        let c = classes(&mut fx);
+        let thing_class = fx.w.defs.as_mut().unwrap().class_id(&mut fx.w.space, "Engine.Thing").unwrap();
+        let path = ow_core::ObjectPath::parse("Engine.ToyArchetype").unwrap();
+        let arch = fx.w.defs.as_mut().unwrap().find(&mut fx.w.space, &path).unwrap().unwrap();
+        let p = fx.w.space.prop(thing_class, "Target").unwrap();
+        let unloaded = match fx.w.space.read(arch, PropAddr::scalar(p)).unwrap() {
+            Value::Object(Some(h)) => *h,
+            other => panic!("{other:?}"),
+        };
+        let a = fx.obj(thing_class, "ColdResident", vec![("CachedUpgradeIndex", Value::Int(-1))]);
+        let decls = vec![PropertyDecl::new(
+            fx.w.space.names.intern("BlackMarketUpgrades"),
+            PropKind::Array(Box::new(PropKind::Object { class: thing_class })),
+        )];
+        let list_class = fx.w.space.classes.define("Test.ThingGlobals", Some(fx.c.object), decls).unwrap();
+        let def = fx.obj(
+            list_class,
+            "Globals",
+            vec![("BlackMarketUpgrades", Value::array(vec![Value::Object(Some(a)), Value::Object(Some(unloaded))]))],
+        );
+        let pc = holder(&mut fx, c.controller, "PC", &[1, 2]);
+        let at = attr(&mut fx, pc, None);
+        let chain = fx.w.space.prop(fx.w.space.heap.get(at).unwrap().class, "ValueResolverChain").unwrap();
+        let resolver = match fx.w.space.read(at, PropAddr::scalar(chain)).unwrap() {
+            Value::Array(items) => match items[0] {
+                Value::Object(Some(r)) => r,
+                _ => panic!(),
+            },
+            _ => panic!(),
+        };
+        let field = fx.w.space.prop(fx.w.space.heap.get(resolver).unwrap().class, "AssociatedBlackMarketUpgrade").unwrap();
+        *fx.w.space.slot_mut(resolver, PropAddr::scalar(field)).unwrap() = Value::Object(Some(a));
+
+        let loads_before = fx.w.defs.as_ref().unwrap().load_transitions();
+        let writes_before = fx.w.space.heap.committed_writes();
+        let sys = system();
+        let mut w = GlobalsWorld { inner: &mut fx.w, definition: Ok(Some(def)), asked: 0 };
+        let err = crate::eval::read_only_load_free("test", || {
+            let mut cx = EvalCx::new(&mut w);
+            sys.value_of(at, None, None, &mut cx)
+        })
+        .unwrap_err();
+        let n = not_yet(&err).expect("load-free refusal on unloaded upgrade");
+        assert_eq!(n.missing, Missing::NotPorted, "expected NotPorted, got {n:?}");
+        assert_eq!(
+            fx.w.defs.as_ref().unwrap().load_transitions(),
+            loads_before,
+            "load-free must refuse BEFORE DefStore::ensure_loaded"
+        );
+        assert_eq!(fx.w.space.heap.committed_writes(), writes_before, "load-free must make 0 writes");
+        assert_eq!(cache(&fx, a), -1, "cold cache must stay -1");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Case B: cold cache with already-resident upgrades refuses BEFORE writing CachedUpgradeIndex.
+    {
+        let mut fx = Fx::new();
+        let c = classes(&mut fx);
+        let ([_, b, _], _, def) = setup(&mut fx, &c);
+        let pc = holder(&mut fx, c.controller, "PC", &[0, 0, 7]);
+        let at = attr(&mut fx, pc, Some(b));
+        let writes_before = fx.w.space.heap.committed_writes();
+        let sys = system();
+        {
+            let mut w = GlobalsWorld { inner: &mut fx.w, definition: Ok(Some(def)), asked: 0 };
+            let err = crate::eval::read_only_load_free("test", || {
+                let mut cx = EvalCx::new(&mut w);
+                sys.value_of(at, None, None, &mut cx)
+            })
+            .unwrap_err();
+            assert_eq!(not_yet(&err).unwrap().missing, Missing::NotRead);
+            let mut cx = EvalCx::new(&mut w);
+            let init = crate::api::InitData {
+                base_value_constant: 0.0,
+                base_value_attribute: Some(at),
+                initialization_definition: None,
+                base_value_scale_constant: 1.0,
+            };
+            let pre_err = sys.preflight_init_resident_on(&init, Some(pc), &mut cx).unwrap_err();
+            assert_eq!(not_yet(&pre_err).unwrap().missing, Missing::NotRead);
+        }
+        assert_eq!(fx.w.space.heap.committed_writes(), writes_before);
+        assert_eq!(cache(&fx, b), -1);
+    }
+
+    // Case C: warm cache with undersized controller BlackMarketUpgrades refuses BEFORE growing array.
+    {
+        let mut fx = Fx::new();
+        let c = classes(&mut fx);
+        let up = upgrade(&mut fx, &c, "WarmGrow", 2);
+        let pc = holder(&mut fx, c.controller, "PC", &[1]);
+        let at = attr(&mut fx, pc, Some(up));
+        let writes_before = fx.w.space.heap.committed_writes();
+        let sys = system();
+        {
+            let mut w = GlobalsWorld { inner: &mut fx.w, definition: Ok(None), asked: 0 };
+            let err = crate::eval::read_only_load_free("test", || {
+                let mut cx = EvalCx::new(&mut w);
+                sys.value_of(at, None, None, &mut cx)
+            })
+            .unwrap_err();
+            assert_eq!(not_yet(&err).unwrap().missing, Missing::NotRead);
+            let mut cx = EvalCx::new(&mut w);
+            let init = crate::api::InitData {
+                base_value_constant: 0.0,
+                base_value_attribute: Some(at),
+                initialization_definition: None,
+                base_value_scale_constant: 1.0,
+            };
+            let pre_err = sys.preflight_init_resident_on(&init, Some(pc), &mut cx).unwrap_err();
+            assert_eq!(not_yet(&pre_err).unwrap().missing, Missing::NotRead);
+        }
+        assert_eq!(fx.w.space.heap.committed_writes(), writes_before);
+        assert_eq!(array(&fx, pc), vec![1]);
+    }
+
+    // Case D: warm cache with in-bounds controller array succeeds read-only with 0 writes.
+    {
+        let mut fx = Fx::new();
+        let c = classes(&mut fx);
+        let up = upgrade(&mut fx, &c, "WarmHit", 1);
+        let pc = holder(&mut fx, c.controller, "PC", &[3, 5]);
+        let at = attr(&mut fx, pc, Some(up));
+        let writes_before = fx.w.space.heap.committed_writes();
+        let sys = system();
+        {
+            let mut w = GlobalsWorld { inner: &mut fx.w, definition: Ok(None), asked: 0 };
+            let val = crate::eval::read_only_load_free("test", || {
+                let mut cx = EvalCx::new(&mut w);
+                sys.value_of(at, None, None, &mut cx)
+            })
+            .unwrap()
+            .unwrap()
+            .value;
+            assert_eq!(val, 5.0);
+            let mut cx = EvalCx::new(&mut w);
+            let init = crate::api::InitData {
+                base_value_constant: 0.0,
+                base_value_attribute: Some(at),
+                initialization_definition: None,
+                base_value_scale_constant: 1.0,
+            };
+            sys.preflight_init_resident_on(&init, Some(pc), &mut cx).unwrap();
+        }
+        assert_eq!(fx.w.space.heap.committed_writes(), writes_before);
+    }
+}
+
+/// Sol r4 High #2 (#859): under `load_free` / `preflight_init_resident_on`, the default `AttrWorld::globals_definition`
+/// must honor `load_free` BEFORE invoking `DefStore::find`, so a cold cache whose configured globals definition is NOT
+/// resident refuses `NotRead` with 0 loads, 0 writes, and leaves the globals definition unloaded in `DefStore`.
+#[test]
+fn sol_r4_high2_load_free_refuses_non_resident_globals_before_defstore_find() {
+    use ow_package::testkit::reflect::toy_array_of;
+    use ow_package::testkit::script::ScriptToy;
+
+    let dir = std::env::temp_dir().join(format!("ow-attr-bm-r4-h2-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let mut t = ScriptToy::with_imports(&["Class", "ObjectProperty", "ArrayProperty"]);
+    let object = t.class("Object", 0);
+    let gdef = t.class("GlobalsDef", object);
+    toy_array_of(&mut t, gdef, "BlackMarketUpgrades", "Object", object);
+    let mut gbody = 0i32.to_le_bytes().to_vec();
+    gbody.extend_from_slice(&t.none);
+    t.p.add_export(gdef, "ToyGlobals", gbody);
+    let bytes = t.build();
+
+    {
+        let mut fx = Fx::new();
+        let defs = DefStore::from_synthetic(
+            &dir,
+            &[("GD_Test.upk", bytes.as_slice())],
+            IdentityPolicy::FirstInScanOrder,
+            ParityMode::Off,
+        )
+        .unwrap();
+        fx.w.defs = Some(defs);
+
+        // Configure `fx.w.globals` so the default `AttrWorld::globals_definition()` looks up `GD_Test.ToyGlobals`.
+        let g_decl = PropertyDecl::new(fx.w.space.names.intern("DefaultGlobalsDefinitionName"), PropKind::Str);
+        let g_cls = fx.w.space.classes.define("WillowGame.WillowGlobals", Some(fx.c.object), vec![g_decl]).unwrap();
+        let g_obj = fx.obj(g_cls, "TheGlobals", vec![("DefaultGlobalsDefinitionName", Value::string("GD_Test.ToyGlobals"))]);
+        fx.w.globals = g_obj;
+
+        let c = classes(&mut fx);
+        let up = upgrade(&mut fx, &c, "ColdUpgrade", -1);
+        let pc = holder(&mut fx, c.controller, "PC", &[1, 2]);
+        let at = attr(&mut fx, pc, Some(up));
+        let globals_path = ow_core::ObjectPath::parse("GD_Test.ToyGlobals").unwrap();
+
+        assert!(
+            fx.w.defs.as_ref().unwrap().find_loaded(&fx.w.space, &globals_path).is_none(),
+            "GD_Test.ToyGlobals must start non-resident"
+        );
+
+        let sys = system();
+        let loads_before = fx.w.defs.as_ref().unwrap().load_transitions();
+        let writes_before = fx.w.space.heap.committed_writes();
+
+        // 1. Direct load-free evaluation via the default `AttrWorld::globals_definition()` must refuse without loading.
+        let err = crate::eval::read_only_load_free("test", || {
+            let mut cx = EvalCx::new(&mut fx.w);
+            sys.value_of(at, None, None, &mut cx)
+        })
+        .unwrap_err();
+        let n = not_yet(&err).expect("expected NotYet refusal for non-resident globals");
+        assert_eq!(n.missing, Missing::NotRead, "expected NotRead, got {n:?}");
+        assert!(n.what.contains("is not loaded"), "expected non-resident refusal, got {n:?}");
+        assert_eq!(fx.w.defs.as_ref().unwrap().load_transitions(), loads_before, "0 loads under load_free");
+        assert_eq!(fx.w.space.heap.committed_writes(), writes_before, "0 writes under load_free");
+        assert!(
+            fx.w.defs.as_ref().unwrap().find_loaded(&fx.w.space, &globals_path).is_none(),
+            "DefStore::find must NOT have loaded GD_Test.ToyGlobals"
+        );
+
+        // 2. `preflight_init_resident_on` must also refuse without loading or writing.
+        let init = crate::api::InitData {
+            base_value_constant: 0.0,
+            base_value_attribute: Some(at),
+            initialization_definition: None,
+            base_value_scale_constant: 1.0,
+        };
+        let pre_err = {
+            let mut cx = EvalCx::new(&mut fx.w);
+            sys.preflight_init_resident_on(&init, Some(pc), &mut cx).unwrap_err()
+        };
+        assert_eq!(not_yet(&pre_err).unwrap().missing, Missing::NotRead);
+        assert_eq!(fx.w.defs.as_ref().unwrap().load_transitions(), loads_before);
+        assert_eq!(fx.w.space.heap.committed_writes(), writes_before);
+        assert!(fx.w.defs.as_ref().unwrap().find_loaded(&fx.w.space, &globals_path).is_none());
+        assert_eq!(cache(&fx, up), -1);
+
+        // 3. Outside load_free, normal evaluation loads `GD_Test.ToyGlobals` (empty list -> 0.0).
+        let val = {
+            let mut cx = EvalCx::new(&mut fx.w);
+            sys.value_of(at, None, None, &mut cx).unwrap().unwrap().value
+        };
+        assert_eq!(val, 0.0);
+        assert!(
+            fx.w.defs.as_ref().unwrap().find_loaded(&fx.w.space, &globals_path).is_some(),
+            "normal evaluation outside load_free loads GD_Test.ToyGlobals"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

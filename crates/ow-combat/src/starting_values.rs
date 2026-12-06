@@ -13,11 +13,12 @@
 //!    (logged), after its class's declarations are checked: `AttributeStartingValues` an array of structs,
 //!    `AttributeParentClass` an object (else `VmError::Script`, nothing loaded). The chain ends at a None parent or at
 //!    a class already seen, so a loop cannot run forever;
-//! 2. a class whose `AttributeStartingValuesNew` is declared and non-empty is [`CATEGORIES`] (`NotRead`: the category
-//!    entries' layout is not read), decided before any definition loads;
-//! 3. the starting values, parents first, then the archetype's own list: each entry's `Attribute` (an object), and its
-//!    `BaseValue` read with the evaluator's own data reader (`ow_attr::eval::init_data`): its `BaseValueAttribute` and
-//!    `InitializationDefinition`;
+//! 2. a class declaring `AttributeStartingValuesNew` has its category-array layout and skipped tags validated before
+//!    any definition loads (`NATIVE_GAMEPLAY_BALANCE_SKILLS_AND_VM_GAPS.md` §3.2, UNVERIFIED in game);
+//! 3. the starting values, parents first (`AttributeStartingValues`, then each `AttributeCategory.Attributes` entry of
+//!    `AttributeStartingValuesNew` per class), then the archetype's own list: each entry's `Attribute` (an object),
+//!    and its `BaseValue` read with the evaluator's own data reader (`ow_attr::eval::init_data`): its
+//!    `BaseValueAttribute` and `InitializationDefinition`;
 //! 4. the closure `SetBaseValue`'s preflight walks, by that preflight's own walk (`AttributeSystem::walk_set_base_value`
 //!    in `ow-attr`, the note's step 5, so the two cannot drift): the destination with its context resolvers and its
 //!    value resolvers up to the first None; the base value's attribute and definition, followed into the nested data
@@ -32,7 +33,7 @@
 //! own refusal shows it later; its fields are not read.
 
 use ow_attr::api::{AttrError, EvalCx, InitData, WorldParts};
-use ow_core::{NotYet, ParityMode};
+use ow_core::ParityMode;
 use ow_defs::DefStore;
 use ow_object::heap::ObjectSpace;
 use ow_object::ids::{ClassId, ObjRef, PropAddr};
@@ -82,6 +83,13 @@ fn want_struct_array(vm: &Vm, class: ClassId, name: &str) -> Result<(), VmError>
 fn read(vm: &Vm, o: ObjRef, name: &str) -> Result<Value, VmError> {
     let class = vm.space.heap.get(o)?.class;
     let p = vm.space.prop(class, name).ok_or_else(|| bad(format!("no {name}")))?;
+    if vm.defs.is_skipped_or_inherited(&vm.space, o, p) {
+        return Err(ow_core::NotYet::not_read(
+            format!("{WHAT}: skipped property {name} on {}", ow_attr::eval::class_path(&vm.space, o)),
+            RECORD,
+        )
+        .into());
+    }
     Ok(vm.space.read(o, PropAddr::scalar(p))?.clone())
 }
 
@@ -135,14 +143,10 @@ fn preload(vm: &mut Vm, o: ObjRef, loaded: &mut usize) -> bool {
     ok
 }
 
-/// The starting-value entries of `o`'s `AttributeStartingValues`: (attribute, base value) for each. Reads only.
-fn entries(vm: &Vm, o: ObjRef) -> Result<Vec<(Option<ObjRef>, InitData)>, VmError> {
-    let list = match read(vm, o, "AttributeStartingValues")? {
-        Value::Array(a) => a,
-        other => return Err(bad(format!("AttributeStartingValues holds {}, not an array", other.kind_name()))),
-    };
-    let mut out = Vec::new();
-    for entry in list.iter() {
+/// Extracts `(Attribute, BaseValue)` from an `Array<AttributeBaseValueData>`. Reads only.
+fn extract_entries(vm: &Vm, list: &[Value]) -> Result<Vec<(Option<ObjRef>, InitData)>, VmError> {
+    let mut out = Vec::with_capacity(list.len());
+    for entry in list {
         let attribute = match ow_attr::eval::field(&vm.space, entry, "Attribute").map_err(script)? {
             Value::Object(a) => *a,
             other => return Err(bad(format!("a starting value's Attribute holds {}, not an object", other.kind_name()))),
@@ -150,6 +154,37 @@ fn entries(vm: &Vm, o: ObjRef) -> Result<Vec<(Option<ObjRef>, InitData)>, VmErro
         let base = ow_attr::eval::field(&vm.space, entry, "BaseValue").map_err(script)?.clone();
         let data = ow_attr::eval::init_data(&vm.space, &base).map_err(script)?;
         out.push((attribute, data));
+    }
+    Ok(out)
+}
+
+/// The starting-value entries of `o`'s `AttributeStartingValues`: (attribute, base value) for each. Reads only.
+fn entries(vm: &Vm, o: ObjRef) -> Result<Vec<(Option<ObjRef>, InitData)>, VmError> {
+    let list = match read(vm, o, "AttributeStartingValues")? {
+        Value::Array(a) => a,
+        other => return Err(bad(format!("AttributeStartingValues holds {}, not an array", other.kind_name()))),
+    };
+    extract_entries(vm, &list)
+}
+
+/// Extracts `(Attribute, BaseValue)` from every `AttributeCategory.Attributes` array in `o.AttributeStartingValuesNew`
+/// (`NATIVE_GAMEPLAY_BALANCE_SKILLS_AND_VM_GAPS.md` §3.2, UNVERIFIED in game; `Category` label ignored at runtime).
+fn category_entries(vm: &Vm, o: ObjRef) -> Result<Vec<(Option<ObjRef>, InitData)>, VmError> {
+    let class = vm.space.heap.get(o)?.class;
+    if vm.space.prop(class, "AttributeStartingValuesNew").is_none() {
+        return Ok(Vec::new());
+    }
+    let categories = match read(vm, o, "AttributeStartingValuesNew")? {
+        Value::Array(a) => a,
+        other => return Err(bad(format!("AttributeStartingValuesNew holds {}, not an array", other.kind_name()))),
+    };
+    let mut out = Vec::new();
+    for cat in categories.iter() {
+        let attrs = match ow_attr::eval::field(&vm.space, cat, "Attributes").map_err(script)? {
+            Value::Array(a) => a,
+            other => return Err(bad(format!("AttributeCategory.Attributes holds {}, not an array", other.kind_name()))),
+        };
+        out.extend(extract_entries(vm, attrs)?);
     }
     Ok(out)
 }
@@ -180,30 +215,57 @@ pub fn preload_from(vm: &mut Vm, archetype: ObjRef) -> Result<usize, VmError> {
         chain.push(c);
         cursor = object(&read(vm, c, "AttributeParentClass")?);
     }
-    // Step 2: the categories, before any definition loads.
+    // Step 2: validate AttributeStartingValuesNew declarations and skipped tags before any definition loads.
     for &c in &chain {
         let class = vm.space.heap.get(c)?.class;
         if let Some(p) = vm.space.prop(class, "AttributeStartingValuesNew") {
-            // A tag the decoder skipped left the default in the slot: malformed, not an empty list (review r2 of #815,
-            // item 4).
-            if vm.defs.is_skipped(&vm.space, c, p) {
+            if vm.defs.is_skipped_or_inherited(&vm.space, c, p) {
                 return Err(bad("AttributeStartingValuesNew's tag did not decode (the decoder skipped it)"));
             }
-            // Declared: an array, else a data error, before any definition loads (review of #815, item 4).
+            let Some(prop_decl) = vm.space.classes.decl(p) else {
+                return Err(bad("AttributeStartingValuesNew is undeclared"));
+            };
+            if prop_decl.array_dim != 1 {
+                return Err(bad(format!(
+                    "AttributeStartingValuesNew has array_dim {}, expected 1",
+                    prop_decl.array_dim
+                )));
+            }
             match (declared(vm, class, "AttributeStartingValuesNew"), read(vm, c, "AttributeStartingValuesNew")?) {
-                (Some(PropKind::Array(_)), Value::Array(items)) => {
-                    if !items.is_empty() {
-                        return Err(NotYet::not_read(CATEGORIES, RECORD).into());
+                (Some(PropKind::Array(inner)), Value::Array(_)) if matches!(*inner, PropKind::Struct(_)) => {
+                    let PropKind::Struct(cat_sid) = *inner else { unreachable!() };
+                    let layout = vm
+                        .space
+                        .classes
+                        .struct_layout(cat_sid)
+                        .ok_or_else(|| bad("AttributeCategory struct has no layout"))?;
+                    let attrs_decl = vm
+                        .space
+                        .names
+                        .find("Attributes")
+                        .and_then(|n| layout.field(n))
+                        .map(|(_, d)| d)
+                        .ok_or_else(|| bad("AttributeCategory struct declares no Attributes"))?;
+                    if attrs_decl.array_dim != 1
+                        || !matches!(&attrs_decl.kind, PropKind::Array(a) if matches!(**a, PropKind::Struct(_)))
+                    {
+                        return Err(bad("AttributeCategory.Attributes is not declared as an array of structs"));
                     }
                 }
-                (kind, _) => return Err(bad(format!("AttributeStartingValuesNew is declared as {kind:?}, not an array"))),
+                (kind, _) => {
+                    return Err(bad(format!(
+                        "AttributeStartingValuesNew is declared as {kind:?}, not an array of structs"
+                    )));
+                }
             }
         }
     }
-    // Step 3: the entries, parents first, then the archetype's own list.
+    // Step 3: the entries, parents first (`AttributeStartingValues`, then `AttributeStartingValuesNew` categories per
+    // class, matching `WillowPawn.GetAttributeStartingValuesFromCharacterClass`), then the archetype's own list.
     let mut found: Vec<(Option<ObjRef>, InitData)> = Vec::new();
     for &c in chain.iter().rev() {
         found.extend(entries(vm, c)?);
+        found.extend(category_entries(vm, c)?);
     }
     if vm.space.prop(archetype_class, "AttributeStartingValues").is_some() {
         want_struct_array(vm, archetype_class, "AttributeStartingValues")?;

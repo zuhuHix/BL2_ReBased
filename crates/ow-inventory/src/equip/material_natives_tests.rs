@@ -268,6 +268,19 @@ impl Fx {
     }
 }
 
+/// A refusal of kind `LayerAbsent` with `what`, and nothing moved.
+fn refused_layer(x: &mut Fx, run: impl FnOnce(&mut Fx) -> Result<Value, VmError>, layer: &'static str, what: &str) {
+    let before = x.marks();
+    match run(x) {
+        Err(VmError::NotYet(n)) => {
+            assert_eq!(n.missing, Missing::LayerAbsent(layer), "{n}");
+            assert_eq!(&*n.what, what, "{n}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(x.marks(), before, "nothing written, drawn, loaded or interned: {what}");
+}
+
 /// A refusal of kind `NotRead` with `what`, and nothing moved.
 fn refused(x: &mut Fx, run: impl FnOnce(&mut Fx) -> Result<Value, VmError>, what: &str) {
     let before = x.marks();
@@ -329,14 +342,14 @@ fn the_deferred_reattach_refuses_before_any_write() {
     let owner = x.obj("WillowGame.ToyWeapon");
     x.set(owner, "bStatic", Value::Bool(true));
     let with_owner = x.mesh(Some(owner), 0);
-    refused(&mut x, |x| x.set_material(with_owner, 0, Some(m)), REATTACH_OWNER);
+    refused_layer(&mut x, |x| x.set_material(with_owner, 0, Some(m)), crate::attach_mesh::SCENE_RENDER_LAYER, REATTACH_OWNER);
     let dynamic = x.obj("WillowGame.ToyWeapon");
     let with_dynamic = x.mesh(Some(dynamic), 0);
     x.set_material(with_dynamic, 0, Some(m)).unwrap();
     assert_eq!(x.get(with_dynamic, "Materials"), Value::array(vec![Value::Object(Some(m))]));
     assert_eq!(x.get(with_dynamic, "bNeedsReattach"), Value::Bool(true));
     let with_scene = x.mesh(None, 7);
-    refused(&mut x, |x| x.set_material(with_scene, 0, Some(m)), REATTACH_SCENE);
+    refused_layer(&mut x, |x| x.set_material(with_scene, 0, Some(m)), crate::attach_mesh::SCENE_RENDER_LAYER, REATTACH_SCENE);
     assert_eq!(x.get(with_scene, "Materials"), Value::array(vec![]));
 }
 
@@ -389,7 +402,7 @@ fn link_8_s_call_shape_two_meshes_then_the_glow() {
     let weapon = x.obj("WillowGame.ToyWeapon");
     x.set(weapon, "bStatic", Value::Bool(true));
     let (first, third) = (x.mesh(Some(weapon), 0), x.mesh(None, 0));
-    refused(&mut x, |x| x.set_material(first, 0, Some(m)), REATTACH_OWNER);
+    refused_layer(&mut x, |x| x.set_material(first, 0, Some(m)), crate::attach_mesh::SCENE_RENDER_LAYER, REATTACH_OWNER);
     assert_eq!(x.get(first, "Materials"), Value::array(vec![]));
     assert_eq!(x.get(third, "Materials"), Value::array(vec![]), "the ThirdPersonMesh is untouched");
 }

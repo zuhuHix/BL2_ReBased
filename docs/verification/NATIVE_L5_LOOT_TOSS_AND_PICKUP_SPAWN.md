@@ -133,6 +133,8 @@ horizontal `(cos(Yaw), sin(Yaw), 0)`. On `WillowAIPawn` (including the L5 bullym
      `ItemTossSpeed <= 0.0` with a script/data error before any draw or write.
 
 **Off preflight contract for `GetItemTossVelocity` / `GetClosestTossTarget`:**
+
+- **Read since (2026-12-05, decision `2026-12-05-90`):** [NATIVE_STANCE_AND_DEATH_TOSS_GAPS.md](NATIVE_STANCE_AND_DEATH_TOSS_GAPS.md) section 3 confirms zero package or on-demand asset loads across all three loot-toss natives and `IWorldBody.GetWorldBodyRotation`, reclassifying all 6 `resident()` stops in `crates/ow-combat/src/death/toss.rs` from `NotRead` to `LayerAbsent("ow-defs")` (UNVERIFIED in game).
 - Load-free and write-free before any RNG draw.
 - `WillowPawn` / `WillowAIPawn`: validate `Actor.Rotation` (rotator, three int components), `Actor.Velocity` (vector);
   for `WillowPlayerPawn`, validate `Pawn.Controller` (if non-None, must be resident and declare `Rotation`) and
@@ -620,7 +622,11 @@ streams, and the name table unchanged.
 
 1. **UNVERIFIED in game:** every rule in this note awaits live `bl-sdk` confirmation.
 2. **Non-empty `WeaponPartBoneControllers`:** virtual actions `0..3` in `WillowWeapon.NotifyWeaponBoneControl` were
-   not read (not needed for empty arrays on L5; returns typed `NotRead` if non-empty).
+   not read (not needed for empty arrays on L5; returns typed `NotRead` if non-empty) — **read since (2026-12-05,
+   decision `2026-12-05-102`):** closed in `NATIVE_VM_INTERFACE_INSTANCING_AND_PICKUP_SPAWN_GAPS.md` section 3
+   (complete 3-class `IWeaponBoneController` census, `SkelControlBase.ControlName` matcher, all 4 actions `0..=3`,
+   complete 15-class `GetUniqueID` census adding `Engine.Weapon -> 0`, and `NotPorted` residency classification for
+   `l5_pickup_spawn.rs`; UNVERIFIED in game).
 3. **`SkeletalMeshComponent.GetSocketWorldLocationAndRotation` bone-transform path:** exact world-matrix calculation
    when a socket AND bone both match depends on the bone-transform layer (`NATIVE_BONE_TRANSFORM_LAYER.md`); on L5,
    a dead bullymong without matching weapon socket takes the `false` fallback to `(0, 0, 0)`.

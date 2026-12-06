@@ -29,7 +29,7 @@ struct Noun {
 }
 
 fn fixture() -> Noun {
-    let mut fx = Fx::new();
+    let mut fx = Fx::new_with_item_classes("Test.WillowItem", "Test.WillowWeapon");
     let object = fx.c.object;
     let aid = fx.c.aid;
     let space = &mut fx.w.space;
@@ -1165,13 +1165,13 @@ fn the_shared_add_refuses_an_unregistered_resolver_class_before_writing() {
     assert_eq!(n.writes(), before);
     assert!(n.entries(mind).is_empty(), "the first entry did not write");
 
-    // Cooked read-only unregistered subclass (`ReadOnlyObjectPropertyAttributeValueResolver`): answers false write-free.
+    // Cooked read-only resolver (`ReadOnlyObjectPropertyAttributeValueResolver`): answers false write-free.
     let ro_cls = n
         .fx
         .w
         .space
         .classes
-        .define("Engine.ReadOnlyObjectPropertyAttributeValueResolver", Some(n.fx.c.object), vec![])
+        .by_path("Engine.ReadOnlyObjectPropertyAttributeValueResolver")
         .unwrap();
     let ro = n.fx.obj(ro_cls, "RO", vec![]);
     n.set_chain(attr, vec![Some(ro)]);
