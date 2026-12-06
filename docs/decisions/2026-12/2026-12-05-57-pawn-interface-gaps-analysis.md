@@ -7,11 +7,12 @@ behavioral rule is **UNVERIFIED** in the running game (no live `bl-sdk` session 
 
 ### Decision
 
-Record complete clean-room native `QueryInterface` contracts across the entire `Engine.ActorComponent` (160 classes),
-`Engine.Controller` (12 classes), and `Engine.Pawn` (21 classes) subtrees in the nine cooked script packages, closing
-all 16 remaining `NotRead` stops in `crates/ow-combat/src/pawn_interface.rs` (8) and
-`crates/ow-combat/src/pawn_interface/read_only.rs` (8), adding a read-only form for `ActorComponent`, and covering one
-previously undiscovered native override (`WillowGame.WillowWeaponPawn`):
+Record complete clean-room native `QueryInterface` behavioral contracts across the entire `Engine.ActorComponent` (160 classes),
+`Engine.Controller` (12 classes), and `Engine.Pawn` (21 classes) subtrees in the nine cooked script packages, analyzing
+all 16 listed `NotRead` stops in `crates/ow-combat/src/pawn_interface.rs` (8) and
+`crates/ow-combat/src/pawn_interface/read_only.rs` (8) (docs-only; runtime refusals remain on `main` awaiting an
+implementer PR), adding a read-only form for `ActorComponent`, and covering one previously undiscovered native override
+(`WillowGame.WillowWeaponPawn`):
 
 1. **`Engine.ActorComponent` subtree (all 160 classes: 156 native, 4 script-only):**
    - Every `ActorComponent` subclass shares the single `ActorComponent` `QueryInterface` body (per-component repeat
@@ -55,7 +56,7 @@ previously undiscovered native override (`WillowGame.WillowWeaponPawn`):
    - Reclassify unloaded `DefStore` definition-handle refusals (`pawn_interface::field`,
      `pawn_interface::component_answer`, `read_only::field`) and undefined/unresolved interface-layout refusals
      (`read_only::defined_interface`, `read_only::interface_name`) from `NotRead` to `NotPorted` because native
-     `QueryInterface` is strictly read-only and load-free. Zero `NotRead` stops remain in either file.
+     `QueryInterface` is strictly read-only and load-free. Once implemented, zero `NotRead` stops remain in either file.
    - Update `read_only::prepare`'s `SETUP_CLASSES` and `SETUP_FIELDS` for the newly covered classes and properties.
    - Keep `ParityMode::Reference` completely unchanged.
 
