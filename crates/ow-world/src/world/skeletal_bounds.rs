@@ -148,42 +148,90 @@ fn world_has_begun_play(vm: &Vm) -> Result<bool, VmError> {
     match wi {
         Some(wi) => {
             resident(vm, wi)?;
-            flag(&vm.space, wi, "bBegunPlay")
+            sk_flag(vm, wi, "bBegunPlay")
         }
         None => Ok(false),
     }
 }
 
+/// Refuses with `NotYet { NotRead }` when property `name` on `o` was skipped during package decode (directly or via
+/// archetype/CDO inheritance).
+fn checked_prop(vm: &Vm, o: ObjRef, name: &str) -> Result<(), VmError> {
+    let class = vm.space.heap.get(o)?.class;
+    if let Some(prop) = vm.space.prop(class, name)
+        && vm.defs.is_skipped_or_inherited(&vm.space, o, prop)
+    {
+        return Err(NotYet::not_read(
+            format!(
+                "Actor.GetBoundingCylinder: {}.{name} was skipped during decode",
+                ow_attr::eval::class_path(&vm.space, o)
+            ),
+            GAPS_RECORD,
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn sk_field(vm: &Vm, o: ObjRef, name: &str) -> Result<Value, VmError> {
+    checked_prop(vm, o, name)?;
+    field(&vm.space, o, name)
+}
+
+fn sk_flag(vm: &Vm, o: ObjRef, name: &str) -> Result<bool, VmError> {
+    checked_prop(vm, o, name)?;
+    flag(&vm.space, o, name)
+}
+
+fn sk_byte(vm: &Vm, o: ObjRef, name: &str) -> Result<u8, VmError> {
+    checked_prop(vm, o, name)?;
+    byte(&vm.space, o, name)
+}
+
+fn sk_float(vm: &Vm, o: ObjRef, name: &str) -> Result<f32, VmError> {
+    checked_prop(vm, o, name)?;
+    float(&vm.space, o, name)
+}
+
+fn sk_object(vm: &Vm, o: ObjRef, name: &str) -> Result<Option<ObjRef>, VmError> {
+    checked_prop(vm, o, name)?;
+    object(&vm.space, o, name)
+}
+
+fn sk_physics(vm: &Vm, o: ObjRef) -> Result<String, VmError> {
+    checked_prop(vm, o, "Physics")?;
+    physics(&vm.space, o)
+}
+
 /// The box (origin, box extent) of live, recorded, colliding entry `c` of exact class `Engine.SkeletalMeshComponent`
 /// on receiver `owner` (module documentation, steps 1 to 8). Writes, loads and draws nothing.
 pub fn skeletal_box(vm: &Vm, owner: ObjRef, c: ObjRef) -> Result<([f32; 3], [f32; 3]), VmError> {
-    let space = &vm.space;
-    let component_owner = object(space, c, "Owner")?;
+    let component_owner = sk_object(vm, c, "Owner")?;
     // 1. A sleeping rigid body (section 1.1: gated on WorldInfo.bBegunPlay).
     if let Some(o) = component_owner {
         resident(vm, o)?;
-        if physics(space, o)? == "PHYS_RigidBody" && int(vm, c, "FramesPhysicsAsleep")? > 5 && world_has_begun_play(vm)? {
+        if sk_physics(vm, o)? == "PHYS_RigidBody" && int(vm, c, "FramesPhysicsAsleep")? > 5 && world_has_begun_play(vm)? {
             return Err(NotYet::layer_absent(SLEEPING, BOUNDS_LAYER, GAPS_RECORD).into());
         }
     }
     // 2. A skipped pose update (section 1.2: keeps previous Bounds).
-    if flag(space, c, "bSkipUpdateSkelPose")? {
+    if sk_flag(vm, c, "bSkipUpdateSkelPose")? {
         return Err(NotYet::layer_absent(SKIP_POSE, BOUNDS_LAYER, GAPS_RECORD).into());
     }
     // 3. Visible or not (section 1.3: DetailMode > ENGINE_DETAIL_MODE forces visible = false).
-    let detail_mode = byte(space, c, "DetailMode")?;
+    let detail_mode = sk_byte(vm, c, "DetailMode")?;
     let visible = if detail_mode > ENGINE_DETAIL_MODE {
         false
     } else {
         let owner_shown = match component_owner {
             None => true,
-            Some(o) => !flag(space, o, "bHidden")? || flag(space, c, "bIgnoreOwnerHidden")?,
+            Some(o) => !sk_flag(vm, o, "bHidden")? || sk_flag(vm, c, "bIgnoreOwnerHidden")?,
         };
-        (!flag(space, c, "HiddenGame")? && owner_shown) || flag(space, c, "bCastHiddenShadow")?
+        (!sk_flag(vm, c, "HiddenGame")? && owner_shown) || sk_flag(vm, c, "bCastHiddenShadow")?
     };
     let mesh = resident_object(vm, c, "SkeletalMesh")?;
     // 4. Source a (section 1.4: unchecked SkeletalMesh dereference -> VmError::Script).
-    if !visible || flag(space, c, "bComponentUseFixedSkelBounds")? {
+    if !visible || sk_flag(vm, c, "bComponentUseFixedSkelBounds")? {
         let Some(mesh) = mesh else {
             return Err(VmError::Script {
                 function: "Actor.GetBoundingCylinder".to_string(),
@@ -192,30 +240,30 @@ pub fn skeletal_box(vm: &Vm, owner: ObjRef, c: ObjRef) -> Result<([f32; 3], [f32
         };
         // Source a / local_to_world only checks whether `ParentAnimComponent` is set (never reads its fields),
         // so an unloaded parent handle must not trigger a spurious residency refusal here.
-        let parent = object(space, c, "ParentAnimComponent")?;
+        let parent = sk_object(vm, c, "ParentAnimComponent")?;
         return stored_box(vm, owner, c, mesh, c, Some(mesh), parent);
     }
     // 5. Source b (section 1.5: ParentAnimComponent fixed bounds + ParentAnimComponent.RootBoneTranslation).
     let parent = resident_object(vm, c, "ParentAnimComponent")?;
     if let Some(p) = parent
-        && flag(space, p, "bComponentUseFixedSkelBounds")?
+        && sk_flag(vm, p, "bComponentUseFixedSkelBounds")?
         && let Some(parent_mesh) = resident_object(vm, p, "SkeletalMesh")?
     {
         return stored_box(vm, owner, c, parent_mesh, p, mesh, parent);
     }
     // 6. Sources c and d.
     let parent_asset = match parent {
-        Some(p) => object(space, p, "PhysicsAsset")?.is_some(),
+        Some(p) => sk_object(vm, p, "PhysicsAsset")?.is_some(),
         None => false,
     };
-    if object(space, c, "PhysicsAsset")?.is_some()
-        && flag(space, c, "bHasValidBodies")?
+    if sk_object(vm, c, "PhysicsAsset")?.is_some()
+        && sk_flag(vm, c, "bHasValidBodies")?
         && can_use_bones(vm, c, component_owner, mesh, parent_asset)?
     {
         return Err(NotYet::layer_absent(BODIES, BODIES_LAYER, BOUNDS_RECORD).into());
     }
     if parent_asset && can_use_bones(vm, c, component_owner, mesh, parent_asset)? {
-        if flag(space, c, "bUseBoundsFromParentAnimComponent")? {
+        if sk_flag(vm, c, "bUseBoundsFromParentAnimComponent")? {
             return Err(NotYet::layer_absent(PARENT_BOUNDS, BOUNDS_LAYER, BOUNDS_RECORD).into());
         }
         return Err(NotYet::layer_absent(BODIES, BODIES_LAYER, BOUNDS_RECORD).into());
@@ -230,7 +278,7 @@ pub fn skeletal_box(vm: &Vm, owner: ObjRef, c: ObjRef) -> Result<([f32; 3], [f32
 /// Computes the skeletal component local-to-world matrix for component `c` on receiver `owner` (section 1.6). Read-only.
 fn local_to_world(vm: &Vm, owner: ObjRef, c: ObjRef, own_mesh: Option<ObjRef>, parent: Option<ObjRef>) -> Result<Mat4, VmError> {
     let space = &vm.space;
-    let component_owner = object(space, c, "Owner")?;
+    let component_owner = sk_object(vm, c, "Owner")?;
     let transform_from_parent = int(vm, c, "bTransformFromAnimParent")? != 0;
     if parent.is_some() && transform_from_parent {
         return Err(NotYet::layer_absent(WORLD_TRANSFORM, BONES_LAYER, GAPS_RECORD).into());
@@ -242,11 +290,11 @@ fn local_to_world(vm: &Vm, owner: ObjRef, c: ObjRef, own_mesh: Option<ObjRef>, p
             return Err(NotYet::layer_absent(WORLD_TRANSFORM, BONES_LAYER, GAPS_RECORD).into());
         }
         Some(o) => {
-            let draw = float(space, o, "DrawScale")? as f64;
-            let draw3 = vector(space, o, &field(space, o, "DrawScale3D")?, "DrawScale3D")?;
-            let pre_pivot = vector(space, o, &field(space, o, "PrePivot")?, "PrePivot")?;
+            let draw = sk_float(vm, o, "DrawScale")? as f64;
+            let draw3 = vector(space, o, &sk_field(vm, o, "DrawScale3D")?, "DrawScale3D")?;
+            let pre_pivot = vector(space, o, &sk_field(vm, o, "PrePivot")?, "PrePivot")?;
             let owner_rot = rotator(vm, o, "Rotation")?;
-            let location = vector(space, o, &field(space, o, "Location")?, "Location")?;
+            let location = vector(space, o, &sk_field(vm, o, "Location")?, "Location")?;
             let s = mat_scale([draw * draw3[0] as f64, draw * draw3[1] as f64, draw * draw3[2] as f64]);
             let neg_pivot = mat_translation([-(pre_pivot[0] as f64), -(pre_pivot[1] as f64), -(pre_pivot[2] as f64)]);
             let rot = mat_rotation(owner_rot);
@@ -255,12 +303,12 @@ fn local_to_world(vm: &Vm, owner: ObjRef, c: ObjRef, own_mesh: Option<ObjRef>, p
         }
     };
     // 2. Absolute* modifiers applied to M_parent in exact order.
-    if flag(space, c, "AbsoluteTranslation")? {
+    if sk_flag(vm, c, "AbsoluteTranslation")? {
         m_parent[3][0] = 0.0;
         m_parent[3][1] = 0.0;
         m_parent[3][2] = 0.0;
     }
-    if flag(space, c, "AbsoluteScale")? {
+    if sk_flag(vm, c, "AbsoluteScale")? {
         for row in m_parent.iter_mut().take(3) {
             let sq = row[0] * row[0] + row[1] * row[1] + row[2] * row[2];
             if sq > 1e-8 {
@@ -271,7 +319,7 @@ fn local_to_world(vm: &Vm, owner: ObjRef, c: ObjRef, own_mesh: Option<ObjRef>, p
             }
         }
     }
-    if flag(space, c, "AbsoluteRotation")? {
+    if sk_flag(vm, c, "AbsoluteRotation")? {
         let mut lens = [0.0; 3];
         for r in 0..3 {
             let sq = m_parent[r][0] * m_parent[r][0] + m_parent[r][1] * m_parent[r][1] + m_parent[r][2] * m_parent[r][2];
@@ -287,11 +335,11 @@ fn local_to_world(vm: &Vm, owner: ObjRef, c: ObjRef, own_mesh: Option<ObjRef>, p
     let s_comp = if int(vm, c, "bRemoveRootBoneScale")? != 0 {
         1.0
     } else {
-        float(space, c, "Scale")? as f64
+        sk_float(vm, c, "Scale")? as f64
     };
-    let scale3 = vector(space, c, &field(space, c, "Scale3D")?, "Scale3D")?;
+    let scale3 = vector(space, c, &sk_field(vm, c, "Scale3D")?, "Scale3D")?;
     let comp_rot = rotator(vm, c, "Rotation")?;
-    let comp_trans = vector(space, c, &field(space, c, "Translation")?, "Translation")?;
+    let comp_trans = vector(space, c, &sk_field(vm, c, "Translation")?, "Translation")?;
     let m_comp = mat_mul(
         mat_mul(
             mat_scale([s_comp * scale3[0] as f64, s_comp * scale3[1] as f64, s_comp * scale3[2] as f64]),
@@ -306,7 +354,7 @@ fn local_to_world(vm: &Vm, owner: ObjRef, c: ObjRef, own_mesh: Option<ObjRef>, p
         && !force_raw
         && (parent.is_none() || !transform_from_parent)
     {
-        let mesh_origin = vector(space, mesh, &field(space, mesh, "Origin")?, "Origin")?;
+        let mesh_origin = vector(space, mesh, &sk_field(vm, mesh, "Origin")?, "Origin")?;
         let mesh_rot = rotator(vm, mesh, "RotOrigin")?;
         let m_mesh = mat_mul(
             mat_translation([mesh_origin[0] as f64, mesh_origin[1] as f64, mesh_origin[2] as f64]),
@@ -320,17 +368,17 @@ fn local_to_world(vm: &Vm, owner: ObjRef, c: ObjRef, own_mesh: Option<ObjRef>, p
 /// The simplest world transform kept for `CylinderComponent`'s [`translated_unit_transform`].
 fn simple_transform(vm: &Vm, owner: ObjRef, c: ObjRef) -> Result<Option<(f32, [f32; 3])>, VmError> {
     let space = &vm.space;
-    let component_owner = object(space, c, "Owner")?;
-    let translation = vector(space, c, &field(space, c, "Translation")?, "Translation")?;
+    let component_owner = sk_object(vm, c, "Owner")?;
+    let translation = vector(space, c, &sk_field(vm, c, "Translation")?, "Translation")?;
     let mut absolute = false;
     for name in ["AbsoluteTranslation", "AbsoluteRotation", "AbsoluteScale"] {
-        absolute |= flag(space, c, name)?;
+        absolute |= sk_flag(vm, c, name)?;
     }
     if absolute
         || component_owner != Some(owner)
         || !rotation_zero(vm, c)?
         || !rotation_zero(vm, owner)?
-        || vector(space, owner, &field(space, owner, "PrePivot")?, "PrePivot")? != [0.0; 3]
+        || vector(space, owner, &sk_field(vm, owner, "PrePivot")?, "PrePivot")? != [0.0; 3]
     {
         return Ok(None);
     }
@@ -407,8 +455,8 @@ fn stored_box(
     {
         return Err(NotYet::layer_absent(PER_BONE, PER_BONE_LAYER, GAPS_RECORD).into());
     }
-    let root = vector(space, root_source, &field(space, root_source, "RootBoneTranslation")?, "RootBoneTranslation")?;
-    let bounds_scale = float(space, c, "BoundsScale")? as f64;
+    let root = vector(space, root_source, &sk_field(vm, root_source, "RootBoneTranslation")?, "RootBoneTranslation")?;
+    let bounds_scale = sk_float(vm, c, "BoundsScale")? as f64;
     let o = [
         bounds.origin[0] as f64 + root[0] as f64,
         bounds.origin[1] as f64 + root[1] as f64,
@@ -429,12 +477,12 @@ fn stored_box(
 /// `Scale` × `Scale3D`, times the owner's `DrawScale` × `DrawScale3D` when there is an owner.
 fn combined_scale(vm: &Vm, c: ObjRef, component_owner: Option<ObjRef>) -> Result<[f32; 3], VmError> {
     let space = &vm.space;
-    let own = float(space, c, "Scale")?;
-    let own3 = vector(space, c, &field(space, c, "Scale3D")?, "Scale3D")?;
+    let own = sk_float(vm, c, "Scale")?;
+    let own3 = vector(space, c, &sk_field(vm, c, "Scale3D")?, "Scale3D")?;
     let mut out = own3.map(|v| v * own);
     if let Some(o) = component_owner {
-        let draw = float(space, o, "DrawScale")?;
-        let draw3 = vector(space, o, &field(space, o, "DrawScale3D")?, "DrawScale3D")?;
+        let draw = sk_float(vm, o, "DrawScale")?;
+        let draw3 = vector(space, o, &sk_field(vm, o, "DrawScale3D")?, "DrawScale3D")?;
         for k in 0..3 {
             out[k] *= draw * draw3[k];
         }
@@ -449,13 +497,13 @@ fn space_bases(vm: &Vm, c: ObjRef) -> Result<usize, VmError> {
 
 /// The length of array field `name` of `o`; another kind is a `VmError::Script` naming it.
 fn list_len(vm: &Vm, o: ObjRef, name: &str) -> Result<usize, VmError> {
-    let v = field(&vm.space, o, name)?;
+    let v = sk_field(vm, o, name)?;
     v.elements().map(<[Value]>::len).ok_or_else(|| wrong(vm, o, name, "an array", &v))
 }
 
 /// Int field `name` of `o`; another kind is a `VmError::Script` naming it.
 fn int(vm: &Vm, o: ObjRef, name: &str) -> Result<i32, VmError> {
-    match field(&vm.space, o, name)? {
+    match sk_field(vm, o, name)? {
         Value::Int(i) => Ok(i),
         other => Err(wrong(vm, o, name, "an int", &other)),
     }
@@ -464,7 +512,7 @@ fn int(vm: &Vm, o: ObjRef, name: &str) -> Result<i32, VmError> {
 /// Reads rotator field `name` of `o` as `[Pitch, Yaw, Roll]`, read by name lookup only.
 fn rotator(vm: &Vm, o: ObjRef, name: &str) -> Result<[i32; 3], VmError> {
     let space = &vm.space;
-    let v = field(space, o, name)?;
+    let v = sk_field(vm, o, name)?;
     let s = v.as_struct().ok_or_else(|| wrong(vm, o, name, "a rotator", &v))?;
     let layout = space.classes.struct_layout(s.ty).ok_or_else(|| wrong(vm, o, name, "a rotator", &v))?;
     let mut out = [0i32; 3];
@@ -491,7 +539,7 @@ fn rotation_zero(vm: &Vm, o: ObjRef) -> Result<bool, VmError> {
 
 /// Object field `name` of `o`, which must be resident when set (else refusal N).
 fn resident_object(vm: &Vm, o: ObjRef, name: &str) -> Result<Option<ObjRef>, VmError> {
-    let found = object(&vm.space, o, name)?;
+    let found = sk_object(vm, o, name)?;
     if let Some(x) = found {
         resident(vm, x)?;
     }

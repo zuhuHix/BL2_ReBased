@@ -117,6 +117,18 @@ fn path_of(vm: &Vm, class: ClassId) -> String {
     vm.space.classes.get_layout(class).map_or_else(|| format!("{class:?}"), |l| l.path().as_str().to_string())
 }
 
+/// Refuses with `NotYet { NotRead }` when property `p` on `o` was skipped during package decode (directly or via
+/// archetype/CDO inheritance).
+fn checked_skip(vm: &Vm, o: ObjRef, class: ClassId, p: ow_object::ids::PropId, name: &str) -> Result<(), VmError> {
+    if vm.defs.is_skipped_or_inherited(&vm.space, o, p) {
+        return Err(
+            NotYet::not_read(format!("{WHAT}: {}.{name} was skipped during decode", path_of(vm, class)), GAPS_RECORD)
+                .into(),
+        );
+    }
+    Ok(())
+}
+
 /// `name` on `o`, declared as an object reference, else `VmError::Script` naming it.
 fn object_field(vm: &Vm, o: ObjRef, name: &str) -> Result<Option<ObjRef>, VmError> {
     let class = vm.space.heap.get(o)?.class;
@@ -125,6 +137,7 @@ fn object_field(vm: &Vm, o: ObjRef, name: &str) -> Result<Option<ObjRef>, VmErro
         Some((PropKind::Object { .. }, 1)) => {}
         _ => return Err(script(format!("{}.{name} is not declared as an object reference", path_of(vm, class)))),
     }
+    checked_skip(vm, o, class, p, name)?;
     match vm.space.read(o, ow_object::ids::PropAddr::scalar(p))? {
         Value::Object(r) => Ok(*r),
         other => Err(script(format!("{}.{name} holds {}, not an object", path_of(vm, class), other.kind_name()))),
@@ -209,6 +222,7 @@ fn name_field(vm: &Vm, o: ObjRef, name: &str) -> Result<ow_object::ids::NameId, 
         Some((PropKind::Name, 1)) => {}
         _ => return Err(script(format!("{}.{name} is not declared as a name", path_of(vm, class)))),
     }
+    checked_skip(vm, o, class, p, name)?;
     match vm.space.read(o, ow_object::ids::PropAddr::scalar(p))? {
         Value::Name(n) => Ok(*n),
         other => Err(script(format!("{}.{name} holds {}, not a name", path_of(vm, class), other.kind_name()))),
@@ -218,6 +232,10 @@ fn name_field(vm: &Vm, o: ObjRef, name: &str) -> Result<ow_object::ids::NameId, 
 /// `name` on `o`, declared as a bool, else `VmError::Script` naming it.
 fn bool_field(vm: &Vm, o: ObjRef, name: &str) -> Result<bool, VmError> {
     component_setters::schemas(vm, o, &[(name, component_setters::Want::Bool)], WHAT)?;
+    let class = vm.space.heap.get(o)?.class;
+    if let Some(p) = vm.space.prop(class, name) {
+        checked_skip(vm, o, class, p, name)?;
+    }
     component_setters::bool_of(&Slots::of(o).required(vm, name, WHAT)?, name, WHAT)
 }
 
@@ -358,6 +376,15 @@ fn camera_test(vm: &Vm, pc: ObjRef) -> Result<Test, VmError> {
             return Ok(Test::Fail);
         };
         let player_class = vm.space.heap.get(player)?.class;
+        if !vm.space.classes.get_layout(player_class).is_some_and(|l| l.is_defined()) {
+            return Ok(Test::Undecided(
+                NotYet::not_read(
+                    format!("{CAMERA_TEST}{} has an undefined class layout)", path_of(vm, player_class)),
+                    GAPS_RECORD,
+                )
+                .into(),
+            ));
+        }
         return Ok(if is_a(vm, player_class, LOCAL_PLAYER) { Test::Pass } else { Test::Fail });
     }
     let named = first_native(vm, class).unwrap_or_else(|| path_of(vm, class));
@@ -419,6 +446,10 @@ pub fn light_environment(vm: &Vm, pawn: ObjRef, template: ObjRef, class: ClassId
         return Ok(None);
     }
     settled(vm, template)?;
+    let tpl_class = vm.space.heap.get(template)?.class;
+    if let Some(p) = vm.space.prop(tpl_class, "bAcceptsLights") {
+        checked_skip(vm, template, tpl_class, p, "bAcceptsLights")?;
+    }
     let accepts = Slots::of(template).required(vm, "bAcceptsLights", WHAT)?;
     if !component_setters::bool_of(&accepts, "bAcceptsLights", WHAT)? {
         return Ok(None);

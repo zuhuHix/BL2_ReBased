@@ -49,6 +49,10 @@ Implement all resolved and reclassified rules in `ParityMode::Off` only (`Parity
      PlayerCamera.CameraStyle == 'FirstPerson') && Player != None && Player.IsA(Engine.LocalPlayer)` (with unloaded
      `PlayerCamera` -> `Undecided(NOT_LOADED)`).
    - **Hook 3 (`STATIC_LIGHTMAP`):** reclassify to `Missing::LayerAbsent("a static mesh component's LOD lightmap data")`.
+3. **Skipped-decode and undefined-stub guards (`skeletal_bounds.rs`, `render_hooks.rs`):**
+   - Check `DefStore::is_skipped_or_inherited` before reading semantic/branch-driving fields in both
+     `skeletal_bounds.rs` and `render_hooks.rs`, and refuse undefined `Player` class stubs in `camera_test`,
+     returning `NotYet { NotRead }` instead of silently falling back to defaults.
 
 ### Verification status
 

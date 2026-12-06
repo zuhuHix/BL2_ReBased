@@ -260,3 +260,99 @@ fn reference_leaves_is_player_pawn_unbound() {
     ow_vm::api::NativePack::register(&crate::world::Pack, &mut vm).unwrap();
     assert!(!vm.has_native(IS_PLAYER_PAWN));
 }
+
+/// Direct and inherited skipped decode properties (`DefStore::is_skipped_or_inherited`) refuse with
+/// `NotYet { NotRead }` across both `render_hooks` (`is_player_pawn`, `owner_no_see`) and
+/// `skeletal_bounds::skeletal_box`.
+#[test]
+fn skipped_direct_and_inherited_properties_refuse_not_read_in_render_hooks_and_skeletal_bounds() {
+    use ow_defs::identity::IdentityPolicy;
+    use ow_package::testkit::reflect::Declarations;
+    use ow_package::testkit::{Export, PackageBuilder};
+
+    let mut d = Declarations::new(&["Object", "Bool", "Byte", "Int", "Name"]);
+    let object = d.cls("Object", 0);
+    d.default_object(object, "Object");
+    let actor = d.cls("Actor", object);
+    d.default_object(actor, "Actor");
+    let pawn = d.cls("Pawn", actor);
+    d.prop("Object", pawn, "Controller", object);
+    d.default_object(pawn, "Pawn");
+    let ctrl = d.cls("Controller", actor);
+    d.prop("Bool", ctrl, "bIsPlayer", 0);
+    d.default_object(ctrl, "Controller");
+    let skel_comp = d.cls("SkeletalMeshComponent", object);
+    d.prop("Object", skel_comp, "Owner", actor);
+    d.prop("Bool", skel_comp, "bSkipUpdateSkelPose", 0);
+    d.prop("Byte", skel_comp, "DetailMode", 0);
+    d.default_object(skel_comp, "SkeletalMeshComponent");
+    let engine = d.build();
+
+    let mut p = PackageBuilder::new_empty();
+    let pkg_engine = p.add_import("Core", "Package", 0, "Engine");
+    let cls_pawn = p.add_import("Core", "Class", pkg_engine, "Pawn");
+    let cls_skel = p.add_import("Core", "Class", pkg_engine, "SkeletalMeshComponent");
+    let none = p.none();
+
+    // Direct + inherited skipped Controller on Pawn.
+    let mut pawn_arch_body = 0i32.to_le_bytes().to_vec();
+    pawn_arch_body.extend(p.tag("Controller", "IntProperty", &[0u8; 8]));
+    pawn_arch_body.extend_from_slice(&none);
+    let pawn_arch = p.add_export(cls_pawn, "Pawn_DirectSkip", pawn_arch_body);
+
+    let mut pawn_child_body = 0i32.to_le_bytes().to_vec();
+    pawn_child_body.extend_from_slice(&none);
+    let mut pawn_child = Export::new(cls_pawn, "Pawn_InheritedSkip", pawn_child_body);
+    pawn_child.archetype = pawn_arch;
+    p.add_export_with(pawn_child);
+
+    // Direct + inherited skipped bSkipUpdateSkelPose on SkeletalMeshComponent.
+    let mut skel_arch_body = 0i32.to_le_bytes().to_vec();
+    skel_arch_body.extend(p.tag("bSkipUpdateSkelPose", "IntProperty", &[0u8; 8]));
+    skel_arch_body.extend_from_slice(&none);
+    let skel_arch = p.add_export(cls_skel, "Skel_DirectSkip", skel_arch_body);
+
+    let mut skel_child_body = 0i32.to_le_bytes().to_vec();
+    skel_child_body.extend_from_slice(&none);
+    let mut skel_child = Export::new(cls_skel, "Skel_InheritedSkip", skel_child_body);
+    skel_child.archetype = skel_arch;
+    p.add_export_with(skel_child);
+    let gd = p.build();
+
+    let dir = std::env::temp_dir().join(format!("ow-world-skel-render-skip-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut defs = DefStore::from_synthetic(
+        &dir,
+        &[("Engine.upk", engine.as_slice()), ("GD_SkipHooks.upk", gd.as_slice())],
+        IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+    )
+    .unwrap();
+    let mut space = ObjectSpace::new();
+    let load = |defs: &mut DefStore, space: &mut ObjectSpace, path: &str| {
+        let h = defs.find(space, &ow_core::ObjectPath::parse(path).unwrap()).unwrap().unwrap();
+        defs.load(space, h).unwrap()
+    };
+    let pawn_direct = load(&mut defs, &mut space, "GD_SkipHooks.Pawn_DirectSkip");
+    let pawn_inherited = load(&mut defs, &mut space, "GD_SkipHooks.Pawn_InheritedSkip");
+    let skel_direct = load(&mut defs, &mut space, "GD_SkipHooks.Skel_DirectSkip");
+    let skel_inherited = load(&mut defs, &mut space, "GD_SkipHooks.Skel_InheritedSkip");
+    let vm = Vm::new(space, defs, Rc::new(AttributeSystem::new_empty()), ParityMode::Off);
+
+    for (label, obj) in [("direct", pawn_direct), ("inherited", pawn_inherited)] {
+        let err = is_player_pawn(&vm, obj).unwrap_err();
+        assert!(
+            matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead),
+            "render_hooks {label} skipped Controller: {err:?}"
+        );
+    }
+    for (label, comp) in [("direct", skel_direct), ("inherited", skel_inherited)] {
+        let err = crate::world::skeletal_bounds::skeletal_box(&vm, pawn_direct, comp).unwrap_err();
+        assert!(
+            matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead),
+            "skeletal_bounds {label} skipped bSkipUpdateSkelPose: {err:?}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

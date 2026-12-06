@@ -1298,7 +1298,7 @@ fn the_pickup_gun_s_copied_component_takes_source_f() {
 }
 
 /// Uniform, non-uniform, zero, and negative scales transform the stored box through `CalcLocalToWorld` +
-/// `FBoxSphereBounds::TransformBy` (NATIVE_SKEL_BOUNDS_AND_RENDER_HOOKS_GAPS.md section 1.6).
+/// Box-sphere bounds matrix transform (NATIVE_SKEL_BOUNDS_AND_RENDER_HOOKS_GAPS.md section 1.6).
 #[test]
 fn a_uniform_positive_scale_scales_the_stored_box() {
     let mut x = fx();
