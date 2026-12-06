@@ -419,12 +419,36 @@ impl Walk {
         Ok(())
     }
 
+    /// Read-only, write-free, load-free preflight over `behaviors` before any dispatch (review r1 of #439, item 2a;
+    /// review r2 of #808, item 2): verifies the behavior kernel service is installed/unborrowed when `behaviors` is
+    /// non-empty, resolves each behavior's `ApplyBehavior` from loaded code only, builds the kernel-info record, and
+    /// runs `Vm::check_call` with the exact arguments the walk will pass.
+    fn preflight_read_only(&mut self, vm: &Vm, behaviors: &[ObjRef]) -> Result<(), VmError> {
+        if !behaviors.is_empty() {
+            super::natives::check_kernel(vm)?;
+        }
+        for (i, &b) in behaviors.iter().enumerate() {
+            let p = prepare_read_only(vm, b)?;
+            if i == 0 && self.record.is_none() {
+                self.start(vm, &p)?;
+            }
+            let args = self.args(vm, &p);
+            vm.check_call(p.f, args)?;
+        }
+        Ok(())
+    }
+
     /// Preflight over `behaviors` before any dispatch (review r1 of #439, item 2a): every one's `ApplyBehavior` is
     /// resolved and checked, and the record is made. A wait request itself is seen only after a behavior ran.
     fn preflight(&mut self, vm: &mut Vm, behaviors: &[ObjRef]) -> Result<(), VmError> {
+        if self.counted.is_some() {
+            return self.preflight_read_only(vm, behaviors);
+        }
+        if !behaviors.is_empty() {
+            super::natives::check_kernel(vm)?;
+        }
         for (i, &b) in behaviors.iter().enumerate() {
-            // The counted walk's plan loads nothing (review r2 of #808, item 2).
-            let p = if self.counted.is_some() { prepare_read_only(vm, b)? } else { prepare(vm, b)? };
+            let p = prepare(vm, b)?;
             if i == 0 && self.record.is_none() {
                 self.start(vm, &p)?;
             }
@@ -444,6 +468,22 @@ fn entries_of(list: &Value, function: &str) -> Result<Vec<ObjRef>, VmError> {
         Value::None => Ok(Vec::new()),
         other => Err(script(function, format!("Behaviors holds {}, not an array", other.kind_name()))),
     }
+}
+
+/// Strictly write-free, load-free, dispatch-free preflight matching [`run_behaviors_counted`]: validates `behaviors`,
+/// resolves each non-None behavior's `ApplyBehavior` from loaded code only (`NotRead` if unloaded), checks its
+/// 5-parameter form and kernel-info record (`bIsInitialRunOfThisBehavior`, `NextExecutionDelayTime`), and runs
+/// `Vm::check_call` with the exact dispatch arguments before any caller writes state.
+pub fn preflight_run_behaviors_counted(
+    vm: &Vm,
+    behaviors: &Value,
+    self_object: Option<ObjRef>,
+    instigator: Option<ObjRef>,
+) -> Result<(), VmError> {
+    let mut walk = Walk::new(self_object, instigator, None, None);
+    walk.counted = Some(counters(vm));
+    let now = entries_of(behaviors, RUN_BEHAVIORS)?;
+    walk.preflight_read_only(vm, &now)
 }
 
 /// `BehaviorBase.RunBehaviors(behaviors, self_object, instigator)` for a native caller that must not report a refusal
