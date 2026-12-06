@@ -121,11 +121,11 @@ remaining `NotRead` paths across `crates/ow-attr/src/value_resolvers/damage_type
 `crates/ow-attr/src/storage.rs` (6) for follow-up implementer lanes (all binary-derived rules UNVERIFIED in the running
 game): (1) `WillowGame.DamageTypeAttributeValueResolver` `GetValue` evaluates `ValueIfNotMatched` first, casts `Context`
 via `IsA(WillowWeapon)` (returning `ValueIfNotMatched` for any non-weapon context), runs `StaticGetWeaponDamageType`,
-compares exact `FName` across `DamageTypes`, and performs zero lazy loads (reclassifying unloaded/slotless/Reference
+compares exact object names (name and instance number) across `DamageTypes`, and performs zero lazy loads (reclassifying unloaded/slotless/Reference
 stops to `NotPorted`); (2) full cooked-package census (0 flagged non-numeric stack/notify or `BoolProperty` fields; 4
-plain-flagged `Core.Object.Flag` `StructProperty` fields) plus 17-class `Property` vtable audit confirms non-numeric
+plain-flagged `Core.Object.Flag` `StructProperty` fields) plus 17-class `Property` override audit confirms non-numeric
 attribute properties return `0.0` on read and no-op returning `true` on plain add/remove/set-base; and (3) exhaustive
-2,355-vtable sweep of `Borderlands2.exe` enumerates all 8 and only 8 `OnAttributeValueChanged` overrides (`ResourcePool`,
+2,355-class sweep of `Borderlands2.exe` enumerates all 8 and only 8 `OnAttributeValueChanged` overrides (`ResourcePool`,
 `Skill`, `WillowWeapon`, `WillowInteractiveObject`, `WillowPlayerReplicationInfo`, `WillowGameInfo`,
 `WillowInventoryManager`, `WillowPlayerPawn` — exact bijection with all 13 notifying properties), with all other 2,328
 classes inheriting `Object`'s empty no-op (`NoEffect`). Docs only; no Rust build or code edits run.

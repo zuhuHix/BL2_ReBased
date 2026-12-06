@@ -20,9 +20,10 @@ so a separate implementer lane can close every `NotRead` in both files:
 1. **`WillowGame.DamageTypeAttributeValueResolver` (`damage_type.rs`, DT1–DT6):**
    - `GetValue` evaluates `ValueIfNotMatched` first (unconditionally), casts `Context` via `IsA(WillowWeapon)` (returning
      `ValueIfNotMatched` for any non-`WillowWeapon` context including `None` and `WillowItem`, closing `L84`), resolves
-     the weapon's damage type via `StaticGetWeaponDamageType(DefinitionData)`, compares exact `FName` equality across
-     `DamageTypes` in ascending index order, and returns the first matched entry's `ValueIfMatched` (else
-     `ValueIfNotMatched`). `GetBaseValue` delegates to `GetValue`; `Add`/`Remove`/`SetBase` return `false`.
+     the weapon's damage type via `StaticGetWeaponDamageType(DefinitionData)`, compares exact object-name equality
+     (name and instance number) across `DamageTypes` in ascending index order, and returns the first matched entry's
+     `ValueIfMatched` (else `ValueIfNotMatched`). `GetBaseValue` delegates to `GetValue`; `Add`/`Remove`/`SetBase`
+     return `false`.
    - Zero lazy object loads occur in either routine: reclassify all unloaded/slotless handle checks (`L69`, `L75`) and
      any `Reference` parity-policy gate (`L51`) from `NotRead` to `NotPorted`.
 2. **Non-numeric attribute properties (`storage.rs:425`, `L445`, `L453`, STG1–STG2):**
