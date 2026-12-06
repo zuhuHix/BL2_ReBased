@@ -66,17 +66,19 @@ Updated `ai_force_remove_target` in `crates/ow-combat/src/l13_injured_tail.rs` (
    whichever source supplied each slot (template for non-transient properties, CDO for transient properties, clean for
    overwritten `ObjectArchetype`), and `ow_combat::hit::instantiate_copy` publishes combined CDO + export decode taints
    in stream order onto the copied export. `Heap` records committed whole-property write watermarks (`Heap::write` and
-   empty-path `Heap::write_in` on scalar and dynamic-array slots) so any subsequent successful whole-property write
-   clears inherited taint on that property while failed writes, sub-field writes, and single-element static-array writes
-   retain it (**UNVERIFIED**).
+   empty-path `Heap::write_in` on single-slot declarations with `array_dim <= 1`) so any subsequent successful
+   whole-property write clears inherited taint on that property while failed writes, sub-field writes, single-element
+   static-array writes (including static arrays of dynamic arrays), and `anim_tree_copy` / `anim_node_init` partial
+   field fix-up writes retain it (**UNVERIFIED**).
 5. **Synthetic tests (`AGENTS.md` rule 9):** added `force_remove_target_reconciled_off_contract_and_parent_precedence`,
    `force_remove_target_sol_r2_skipped_archetype_padded_tracker_blackboard_and_none`,
    `force_remove_target_preserves_skipped_cdo_taint_through_instantiate_from_defaults`,
    `script_new_with_template_tracks_per_slot_taint_from_template_vs_cdo`,
    `force_remove_target_whole_write_clears_inherited_taint_while_partial_or_failed_keeps_it`,
    `hit_instantiate_copy_preserves_cdo_and_export_decode_taints`, and
-   `combat_music_manager_resident_cdo_propagates_skipped_taint` in `crates/ow-combat/src/l13_injured_tail_tests.rs`
-   covering every §3.2 and §4 item 4 branch plus `0 native_shadows()`.
+   `combat_music_manager_resident_cdo_propagates_skipped_taint` in `crates/ow-combat/src/l13_injured_tail_tests.rs`, plus
+   `sol_r5_anim_tree_copy_preserves_inherited_taint_across_partial_fixups` in
+   `crates/ow-world/src/world/anim_tree_copy_tests.rs`, covering every §3.2 and §4 item 4 branch plus `0 native_shadows()`.
 
 ## Verification
 

@@ -3367,3 +3367,258 @@ fn the_lookups_refuse_a_stale_copy_s_node_or_control() {
     x.set(second, "SkelControlLists", Value::array(vec![l]));
     refused(find_skel_control(&x.vm, comp, grip).unwrap_err(), FOREIGN);
 }
+
+/// Sol r5 Finding 1: partial/remapped fix-up writes in `anim_tree_copy` (`Children`, `AnimGroups`,
+/// `SkelControlLists`, `ParentNodes`, `bRebuildAnimTickArray`, `NextControl`) and `anim_node_init` (`Children`
+/// weight updates) must NOT clear inherited skipped-decode taints on untouched fields or remapped defaults, while
+/// true whole-property replacements (`AnimTickArray` rebuilt by `initialise`) still clear cleanly.
+#[test]
+fn sol_r5_anim_tree_copy_preserves_inherited_taint_across_partial_fixups() {
+    use ow_package::testkit::ints;
+    use ow_package::testkit::reflect::{toy_array_of, toy_struct};
+
+    static DIR_N: AtomicU32 = AtomicU32::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "ow-world-anim-tree-taint-r5-{}-{}",
+        std::process::id(),
+        DIR_N.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let eng = {
+        let mut t = ScriptToy::with_imports(&[
+            "Class",
+            "ScriptStruct",
+            "IntProperty",
+            "FloatProperty",
+            "BoolProperty",
+            "ByteProperty",
+            "NameProperty",
+            "ObjectProperty",
+            "StructProperty",
+            "ArrayProperty",
+        ]);
+        let obj = t.class("Object", 0);
+        let anim_obj = t.class("AnimObject", obj);
+        t.prop("Object", anim_obj, "SkelComponent", 0, obj);
+
+        let node = t.class("AnimNode", anim_obj);
+        t.prop("Int", node, "NodeTickTag", 0, 0);
+        t.prop("Int", node, "NodeInitTag", 0, 0);
+        t.prop("Int", node, "TickArrayIndex", 0, 0);
+        toy_array_of(&mut t, node, "ParentNodes", "Object", obj);
+        t.prop("Name", node, "NodeName", 0, 0);
+        t.prop("Bool", node, "bRelevant", 0, 0);
+        t.prop("Bool", node, "bJustBecameRelevant", 0, 0);
+        t.prop("Float", node, "NodeTotalWeight", 0, 0);
+        t.prop("Bool", node, "bCallScriptEventOnInit", 0, 0);
+
+        let child_s = toy_struct(&mut t, 0, "AnimBlendChild", None);
+        t.prop("Name", child_s, "Name", 0, 0);
+        t.prop("Object", child_s, "Anim", 0, obj);
+        t.prop("Float", child_s, "Weight", 0, 0);
+        t.prop("Bool", child_s, "bIsAdditive", 0, 0);
+        t.prop("Float", child_s, "AdditiveWeightScale", 0, 0);
+
+        let blend = t.class("AnimNodeBlendBase", node);
+        toy_array_of(&mut t, blend, "Children", "Struct", child_s);
+
+        let group_s = toy_struct(&mut t, 0, "AnimGroup", None);
+        toy_array_of(&mut t, group_s, "SeqNodes", "Object", obj);
+        t.prop("Object", group_s, "SynchMaster", 0, obj);
+        t.prop("Object", group_s, "NotifyMaster", 0, obj);
+        t.prop("Name", group_s, "GroupName", 0, 0);
+
+        let list_head_s = toy_struct(&mut t, 0, "SkelControlListHead", None);
+        t.prop("Name", list_head_s, "BoneName", 0, 0);
+        t.prop("Object", list_head_s, "ControlHead", 0, obj);
+
+        let ctrl = t.class("SkelControlBase", obj);
+        t.prop("Name", ctrl, "ControlName", 0, 0);
+        t.prop("Object", ctrl, "NextControl", 0, obj);
+        t.prop("Int", ctrl, "ControlTickTag", 0, 0);
+        t.prop("Bool", ctrl, "bPostPhysicsController", 0, 0);
+
+        let tree = t.class("AnimTree", blend);
+        t.prop("Object", tree, "AnimTreeTemplate", 0, obj);
+        t.prop("Bool", tree, "bParentNodeArrayBuilt", 0, 0);
+        t.prop("Bool", tree, "bRebuildAnimTickArray", 0, 0);
+        toy_array_of(&mut t, tree, "AnimGroups", "Struct", group_s);
+        toy_array_of(&mut t, tree, "RootMorphNodes", "Object", obj);
+        toy_array_of(&mut t, tree, "SkelControlLists", "Struct", list_head_s);
+        toy_array_of(&mut t, tree, "AnimTickArray", "Object", obj);
+
+        let skel = t.class("SkeletalMeshComponent", obj);
+        t.prop("Object", skel, "AnimTreeTemplate", 0, obj);
+        t.prop("Object", skel, "Animations", 0, obj);
+        toy_array_of(&mut t, skel, "AnimTickArray", "Object", obj);
+        t.prop("Int", skel, "TickTag", 0, 0);
+        t.prop("Bool", skel, "bAnimTreeInitialised", 0, 0);
+        t.prop("Object", skel, "ParentAnimComponent", 0, obj);
+        t.prop("Object", skel, "SkeletalMesh", 0, obj);
+        toy_array_of(&mut t, skel, "AnimSets", "Object", obj);
+        toy_array_of(&mut t, skel, "MorphSets", "Object", obj);
+        t.prop("Object", skel, "Owner", 0, obj);
+        t.prop("Int", skel, "InitTag", 0, 0);
+        toy_array_of(&mut t, skel, "AnimTickRelevancyArray", "Int", 0);
+        toy_array_of(&mut t, skel, "AnimTickWeightsArray", "Float", 0);
+        toy_array_of(&mut t, skel, "SkelControlIndex", "Byte", 0);
+        toy_array_of(&mut t, skel, "SkelControlTickArray", "Object", obj);
+        toy_array_of(&mut t, skel, "PostPhysSkelControlIndex", "Byte", 0);
+        t.prop("Bool", skel, "bUpdateComposeSkeletonPasses", 0, 0);
+        t.build()
+    };
+
+    let data = {
+        let mut t = ScriptToy::with_imports(&["Class"]);
+        let eng_pkg = t.p.add_import("Core", "Package", 0, "Engine");
+        let blend_cls = t.p.add_import("Core", "Class", eng_pkg, "AnimNodeBlendBase");
+        let ctrl_cls = t.p.add_import("Core", "Class", eng_pkg, "SkelControlBase");
+        let tree_cls = t.p.add_import("Core", "Class", eng_pkg, "AnimTree");
+
+        // Control export with skipped `NextControl`.
+        let mut ctrl_body = ints(&[0]);
+        ctrl_body.extend(t.p.tag("NextControl", "ObjectProperty", &[0x01]));
+        ctrl_body.extend_from_slice(&t.none);
+        let ctrl_idx = t.p.add_export(ctrl_cls, "Ctrl_SkippedNext", ctrl_body);
+
+        // Child blend node with skipped nested `Name` inside `Children[0]` (plus `AdditiveWeightScale == 0.0`,
+        // so `anim_node_init::write_head` also updates `Children[0].AdditiveWeightScale := 1.0`), and skipped `ParentNodes`.
+        let mut child_elem = Vec::new();
+        child_elem.extend(t.p.tag("Name", "NameProperty", &[0x01]));
+        child_elem.extend_from_slice(&t.none);
+        let mut child_arr = ints(&[1]);
+        child_arr.extend_from_slice(&child_elem);
+        let mut child_body = ints(&[0]);
+        child_body.extend(t.p.tag("Children", "ArrayProperty", &child_arr));
+        child_body.extend(t.p.tag("ParentNodes", "ArrayProperty", &[0x01]));
+        child_body.extend_from_slice(&t.none);
+        let child_idx = t.p.add_export(blend_cls, "Blend_SkippedChild", child_body);
+
+        // Root AnimTree export:
+        // - `Children[0]`: clean `Anim = child_idx`, skipped nested `Name`
+        // - `AnimGroups[0]`: skipped nested `GroupName`
+        // - `SkelControlLists[0]`: clean `ControlHead = ctrl_idx`, skipped nested `BoneName`
+        // - `bRebuildAnimTickArray`: skipped top-level bool
+        // - `AnimTickArray`: skipped top-level array (rebuilt cleanly by `initialise`!)
+        let mut root_child_elem = Vec::new();
+        root_child_elem.extend(t.p.object_tag("Anim", child_idx));
+        root_child_elem.extend(t.p.tag("Name", "NameProperty", &[0x01]));
+        root_child_elem.extend_from_slice(&t.none);
+        let mut root_children = ints(&[1]);
+        root_children.extend_from_slice(&root_child_elem);
+
+        let mut grp_elem = Vec::new();
+        grp_elem.extend(t.p.tag("GroupName", "NameProperty", &[0x01]));
+        grp_elem.extend_from_slice(&t.none);
+        let mut grps = ints(&[1]);
+        grps.extend_from_slice(&grp_elem);
+
+        let mut head_elem = Vec::new();
+        head_elem.extend(t.p.object_tag("ControlHead", ctrl_idx));
+        head_elem.extend(t.p.tag("BoneName", "NameProperty", &[0x01]));
+        head_elem.extend_from_slice(&t.none);
+        let mut heads = ints(&[1]);
+        heads.extend_from_slice(&head_elem);
+
+        let mut root_body = ints(&[0]);
+        root_body.extend(t.p.bool_tag("bParentNodeArrayBuilt", true));
+        // Wrong tag kind (IntProperty for BoolProperty) cleanly skips `bRebuildAnimTickArray` without breaking framing.
+        root_body.extend(t.p.int_tag("bRebuildAnimTickArray", 1));
+        root_body.extend(t.p.tag("Children", "ArrayProperty", &root_children));
+        root_body.extend(t.p.tag("AnimGroups", "ArrayProperty", &grps));
+        root_body.extend(t.p.tag("SkelControlLists", "ArrayProperty", &heads));
+        root_body.extend(t.p.tag("AnimTickArray", "ArrayProperty", &[0x01]));
+        root_body.extend_from_slice(&t.none);
+        t.p.add_export(tree_cls, "Tree_SkippedFixups", root_body);
+        t.build()
+    };
+
+    let defs = DefStore::from_synthetic(
+        &dir,
+        &[("Engine.upk", eng.as_slice()), ("GD_AnimTreeR5.upk", data.as_slice())],
+        IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+    )
+    .unwrap();
+    let mut vm = Vm::new(
+        ObjectSpace::new(),
+        defs,
+        Rc::new(AttributeSystem::new_empty()),
+        ParityMode::Off,
+    );
+
+    let tpl_root = vm
+        .defs
+        .find(&mut vm.space, &ObjectPath::parse("GD_AnimTreeR5.Tree_SkippedFixups").unwrap())
+        .unwrap()
+        .unwrap();
+    let tpl_child = vm
+        .defs
+        .find(&mut vm.space, &ObjectPath::parse("GD_AnimTreeR5.Blend_SkippedChild").unwrap())
+        .unwrap()
+        .unwrap();
+    let tpl_ctrl = vm
+        .defs
+        .find(&mut vm.space, &ObjectPath::parse("GD_AnimTreeR5.Ctrl_SkippedNext").unwrap())
+        .unwrap()
+        .unwrap();
+
+    let skel_cls = vm.find_class("Engine.SkeletalMeshComponent").unwrap();
+    let comp = vm.instantiate(skel_cls, "SkelComp").unwrap();
+    let (root_copy, map) = instance_with_map(&mut vm, comp, tpl_root).unwrap();
+    let child_copy = map[&tpl_child];
+    let ctrl_copy = map[&tpl_ctrl];
+
+    let tree_cls = vm.space.heap.get(root_copy).unwrap().class;
+    let blend_cls = vm.space.heap.get(child_copy).unwrap().class;
+    let ctrl_cls = vm.space.heap.get(ctrl_copy).unwrap().class;
+
+    let p_root_children = vm.space.prop(tree_cls, "Children").unwrap();
+    let p_root_groups = vm.space.prop(tree_cls, "AnimGroups").unwrap();
+    let p_root_lists = vm.space.prop(tree_cls, "SkelControlLists").unwrap();
+    let p_root_rebuild = vm.space.prop(tree_cls, "bRebuildAnimTickArray").unwrap();
+    let p_root_tick_arr = vm.space.prop(tree_cls, "AnimTickArray").unwrap();
+    let p_child_children = vm.space.prop(blend_cls, "Children").unwrap();
+    let p_child_parents = vm.space.prop(blend_cls, "ParentNodes").unwrap();
+    let p_ctrl_next = vm.space.prop(ctrl_cls, "NextControl").unwrap();
+
+    // Partial/remapped fix-ups MUST preserve inherited skipped-decode taints!
+    assert!(
+        vm.defs.is_skipped_or_inherited(&vm.space, root_copy, p_root_children),
+        "root Children partial fixup must preserve inherited taint"
+    );
+    assert!(
+        vm.defs.is_skipped_or_inherited(&vm.space, root_copy, p_root_groups),
+        "root AnimGroups partial fixup must preserve inherited taint"
+    );
+    assert!(
+        vm.defs.is_skipped_or_inherited(&vm.space, root_copy, p_root_lists),
+        "root SkelControlLists partial fixup must preserve inherited taint"
+    );
+    assert!(
+        vm.defs.is_skipped_or_inherited(&vm.space, root_copy, p_root_rebuild),
+        "root bRebuildAnimTickArray copy-back must preserve inherited taint"
+    );
+    assert!(
+        vm.defs.is_skipped_or_inherited(&vm.space, child_copy, p_child_children),
+        "child blend Children partial fixup (map_children + anim_node_init) must preserve inherited taint"
+    );
+    assert!(
+        vm.defs.is_skipped_or_inherited(&vm.space, child_copy, p_child_parents),
+        "child blend ParentNodes remap must preserve inherited taint"
+    );
+    assert!(
+        vm.defs.is_skipped_or_inherited(&vm.space, ctrl_copy, p_ctrl_next),
+        "control NextControl remap must preserve inherited taint"
+    );
+    // True whole-property replacement (`AnimTickArray` rebuilt from scratch by `initialise`) clears taint.
+    assert!(
+        !vm.defs.is_skipped_or_inherited(&vm.space, root_copy, p_root_tick_arr),
+        "whole-property rebuild of AnimTickArray in initialise must clear inherited taint"
+    );
+
+    drop(vm);
+    let _ = std::fs::remove_dir_all(&dir);
+}

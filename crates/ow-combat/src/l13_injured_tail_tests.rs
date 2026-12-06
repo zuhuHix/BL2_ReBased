@@ -3529,7 +3529,7 @@ fn force_remove_target_whole_write_clears_inherited_taint_while_partial_or_faile
         t.prop("Object", ai_comp, "AI", 0, obj);
         t.prop("Object", ai_comp, "CurrentTarget", 0, actor);
         t.prop("Struct", ai_comp, "SubBox", 0, pair_s);
-        // Static array `StaticArr[2]` (dim = 2):
+        // Static array `StaticArr[2]` (dim = 2) and static array of dynamic arrays `StaticDynArr[2]` (dim = 2, Array<Int>):
         let int_prop_cls = t.p.add_import("Core", "Class", 0, "IntProperty");
         let mut arr_exp = Export::new(
             int_prop_cls,
@@ -3538,6 +3538,16 @@ fn force_remove_target_whole_write_clears_inherited_taint_while_partial_or_faile
         );
         arr_exp.outer = ai_comp;
         t.p.add_export_with(arr_exp);
+        let dyn_arr_idx = t.p.next_export();
+        let arr_prop_cls = t.p.add_import("Core", "Class", 0, "ArrayProperty");
+        let mut dyn_arr_exp = Export::new(
+            arr_prop_cls,
+            "StaticDynArr",
+            ow_package::testkit::reflect::property_payload(&t.none, 2, 0, &(dyn_arr_idx + 1).to_le_bytes()),
+        );
+        dyn_arr_exp.outer = ai_comp;
+        assert_eq!(t.p.add_export_with(dyn_arr_exp), dyn_arr_idx);
+        t.prop("Int", dyn_arr_idx, "StaticDynArr", 0, 0);
         toy_array_of(&mut t, ai_comp, "Targets", "Object", mti);
         native_fn(&mut t, ai_comp, "ForceRemoveTarget", &[("Object", "Target", 0, actor)], None);
         t.build()
@@ -3555,6 +3565,7 @@ fn force_remove_target_whole_write_clears_inherited_taint_while_partial_or_faile
         cdo_body.extend(t.p.tag("Owner", "ObjectProperty", &[0x01]));
         cdo_body.extend(t.p.struct_tag("SubBox", "ToyPair", &[0x01]));
         cdo_body.extend(t.p.tag("StaticArr", "IntProperty", &[0x01]));
+        cdo_body.extend(t.p.tag("StaticDynArr", "ArrayProperty", &[0x01]));
         cdo_body.extend_from_slice(&t.none);
         t.p.add_export(willow_ai, "Default__WillowAIComponent", cdo_body);
         t.build()
@@ -3591,11 +3602,13 @@ fn force_remove_target_whole_write_clears_inherited_taint_while_partial_or_faile
     let p_owner = vm.space.prop(willow_ai_cls, "Owner").unwrap();
     let p_box = vm.space.prop(willow_ai_cls, "SubBox").unwrap();
     let p_arr = vm.space.prop(willow_ai_cls, "StaticArr").unwrap();
+    let p_dyn_arr = vm.space.prop(willow_ai_cls, "StaticDynArr").unwrap();
 
     assert!(vm.defs.is_skipped_or_inherited(&vm.space, comp, p_ct));
     assert!(vm.defs.is_skipped_or_inherited(&vm.space, comp, p_owner));
     assert!(vm.defs.is_skipped_or_inherited(&vm.space, comp, p_box));
     assert!(vm.defs.is_skipped_or_inherited(&vm.space, comp, p_arr));
+    assert!(vm.defs.is_skipped_or_inherited(&vm.space, comp, p_dyn_arr));
 
     // 1. Failed whole-property write (wrong type) -> taint MUST be retained!
     assert!(vm.space.write(comp, PropAddr::scalar(p_ct), Value::Int(42)).is_err());
@@ -3624,13 +3637,21 @@ fn force_remove_target_whole_write_clears_inherited_taint_while_partial_or_faile
         "partial struct field write must retain taint"
     );
 
-    // 3. Single-element write into a static array (`dim == 2`) -> taint MUST be retained!
+    // 3. Single-element write into a static array (`dim == 2`) — including a static array of dynamic arrays —
+    //    MUST retain taint (slots `1..array_dim` remain untouched)!
     vm.space
         .write(comp, PropAddr { prop: p_arr, index: 0 }, Value::Int(5))
         .unwrap();
     assert!(
         vm.defs.is_skipped_or_inherited(&vm.space, comp, p_arr),
         "single-element static array write must retain taint"
+    );
+    vm.space
+        .write(comp, PropAddr { prop: p_dyn_arr, index: 0 }, Value::array(vec![Value::Int(1)]))
+        .unwrap();
+    assert!(
+        vm.defs.is_skipped_or_inherited(&vm.space, comp, p_dyn_arr),
+        "element-0 write to a static array of dynamic arrays must retain taint"
     );
 
     // 4. Successful whole-property writes to `CurrentTarget` and `Owner` clear inherited taints ->

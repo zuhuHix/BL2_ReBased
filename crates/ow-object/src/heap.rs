@@ -440,8 +440,8 @@ impl Heap {
     }
 
     /// The [`Heap::committed_writes`] counter at which `(o, prop)` last received a committed whole-property write
-    /// ([`Heap::write`] or empty-path [`Heap::write_in`] on a scalar or dynamic-array property), or `None` if no such
-    /// write has committed on `o`.
+    /// ([`Heap::write`] or empty-path [`Heap::write_in`] on a single-slot declaration, i.e. `array_dim <= 1`), or
+    /// `None` if no such write has committed on `o`.
     pub fn last_whole_write(&self, o: ObjRef, prop: PropId) -> Option<u64> {
         self.contains(o)
             .then(|| self.whole_writes.0.get(&(o, prop)).copied())
@@ -449,11 +449,7 @@ impl Heap {
     }
 
     fn record_whole_write(&mut self, classes: &ClassTable, o: ObjRef, a: PropAddr) {
-        if a.index == 0
-            && classes
-                .decl(a.prop)
-                .is_some_and(|d| d.array_dim <= 1 || matches!(d.kind, PropKind::Array(_)))
-        {
+        if a.index == 0 && classes.decl(a.prop).is_some_and(|d| d.array_dim <= 1) {
             self.whole_writes.0.insert((o, a.prop), self.writes.0);
         }
     }
