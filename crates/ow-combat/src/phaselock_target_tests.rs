@@ -81,11 +81,13 @@ fn fx_in(mode: ParityMode) -> Fx {
         decl(&mut vm, "Bounds", PropKind::Struct(bounds_ty)),
         decl(&mut vm, "bAttached", PropKind::Bool),
         decl(&mut vm, "Owner", o.clone()),
+        decl(&mut vm, "SkeletalMesh", o.clone()),
     ];
     vm.space
         .classes
         .define("Engine.SkeletalMeshComponent", Some(obj), mesh_props)
         .unwrap();
+    vm.space.classes.define("Engine.SkeletalMesh", Some(obj), vec![]).unwrap();
 
     let bc_props = vec![
         decl(&mut vm, "bCloakUseParentData", PropKind::Bool),
@@ -104,7 +106,6 @@ fn fx_in(mode: ParityMode) -> Fx {
         decl(&mut vm, "Rotation", PropKind::Struct(rot_ty)),
     ];
     let actor = vm.space.classes.define("Engine.Actor", Some(obj), actor_props).unwrap();
-    vm.space.classes.define("Engine.Vehicle", Some(actor), vec![]).unwrap();
 
     let pawn_props = vec![
         decl(&mut vm, "bIsInjured", PropKind::Bool),
@@ -115,6 +116,80 @@ fn fx_in(mode: ParityMode) -> Fx {
         decl(&mut vm, "BaseEyeHeight", PropKind::Float),
     ];
     let pawn = vm.space.classes.define("Engine.Pawn", Some(actor), pawn_props).unwrap();
+    let driver_decl = decl(&mut vm, "Driver", o.clone());
+    let vehicle = vm
+        .space
+        .classes
+        .define("Engine.Vehicle", Some(pawn), vec![driver_decl])
+        .unwrap();
+    let svehicle = vm.space.classes.define("Engine.SVehicle", Some(vehicle), vec![]).unwrap();
+    let seat_def_props = vec![
+        decl(&mut vm, "IsAttachedRiderSeat", PropKind::Bool),
+        decl(&mut vm, "DisplayHealthBarForPassenger", PropKind::Bool),
+    ];
+    vm.space
+        .classes
+        .define("WillowGame.WillowVehicleSeatDefinition", Some(obj), seat_def_props)
+        .unwrap();
+    let seat_def_field = decl(&mut vm, "SeatDefinition", o.clone());
+    let def_seat_ty = vm
+        .space
+        .classes
+        .define_struct("WillowGame.VehicleClassDefinition.SeatDefEntry", None, vec![seat_def_field])
+        .unwrap();
+    let vdef_props = vec![
+        decl(&mut vm, "Seats", PropKind::Array(Box::new(PropKind::Struct(def_seat_ty)))),
+        decl(&mut vm, "TargetableSocket", PropKind::Name),
+    ];
+    vm.space
+        .classes
+        .define("WillowGame.VehicleClassDefinition", Some(obj), vdef_props)
+        .unwrap();
+    let seat_pawn_field = decl(&mut vm, "SeatPawn", o.clone());
+    let seat_ty = vm
+        .space
+        .classes
+        .define_struct("WillowGame.WillowVehicle.SeatEntry", None, vec![seat_pawn_field])
+        .unwrap();
+    let wvb = vm.space.classes.define("WillowGame.WillowVehicleBase", Some(svehicle), vec![]).unwrap();
+    let wveh_props = vec![
+        decl(&mut vm, "VehicleDef", o.clone()),
+        decl(&mut vm, "Seats", PropKind::Array(Box::new(PropKind::Struct(seat_ty)))),
+    ];
+    let wveh = vm.space.classes.define("WillowGame.WillowVehicle", Some(wvb), wveh_props).unwrap();
+    vm.space.classes.define("WillowGame.WillowVehicle_WheeledVehicle", Some(wveh), vec![]).unwrap();
+    let wwp_props = vec![
+        decl(&mut vm, "SeatIndexReceived", PropKind::Bool),
+        decl(&mut vm, "MyVehicle", o.clone()),
+        decl(&mut vm, "MySeatIndex", PropKind::Int),
+    ];
+    vm.space.classes.define("WillowGame.WillowWeaponPawn", Some(wvb), wwp_props).unwrap();
+
+    let proj_props = vec![
+        decl(&mut vm, "bAutoAimTarget", PropKind::Bool),
+        decl(&mut vm, "MyMeshClone", o.clone()),
+    ];
+    let proj = vm.space.classes.define("WillowGame.WillowProjectile", Some(actor), proj_props).unwrap();
+    vm.space.classes.define("WillowGame.WillowServerSideProjectile", Some(proj), vec![]).unwrap();
+
+    let io_def_props = vec![
+        decl(&mut vm, "TargetableSocket", PropKind::Name),
+        decl(&mut vm, "TargetableOffset", PropKind::Struct(vec_ty)),
+    ];
+    vm.space
+        .classes
+        .define("WillowGame.InteractiveObjectDefinition", Some(obj), io_def_props)
+        .unwrap();
+    let io_props = vec![
+        decl(&mut vm, "InteractiveObjectDefinition", o.clone()),
+        decl(&mut vm, "ObjectMesh", o.clone()),
+    ];
+    let io_cls = vm
+        .space
+        .classes
+        .define("WillowGame.WillowInteractiveObject", Some(actor), io_props)
+        .unwrap();
+    vm.space.classes.define("Test.SubInteractiveObject", Some(io_cls), vec![]).unwrap();
     let gpawn = vm.space.classes.define("GearboxFramework.GearboxPawn", Some(pawn), vec![]).unwrap();
     let wp_props = vec![
         decl(&mut vm, "BodyClass", o.clone()),
@@ -190,13 +265,13 @@ impl Fx {
     }
 }
 
-fn not_read<T: std::fmt::Debug>(r: Result<T, VmError>) -> String {
+fn not_ported<T: std::fmt::Debug>(r: Result<T, VmError>) -> String {
     match r {
         Err(VmError::NotYet(n)) => {
-            assert_eq!(n.missing, Missing::NotRead, "expected NotRead, got {n:?}");
+            assert_eq!(n.missing, Missing::NotPorted, "expected NotPorted, got {n:?}");
             n.what.to_string()
         }
-        other => panic!("expected NotYet(NotRead), got {other:?}"),
+        other => panic!("expected NotYet(NotPorted), got {other:?}"),
     }
 }
 
@@ -227,13 +302,13 @@ fn is_alive_and_well_matches_three_flags_across_all_five_pawn_classes() {
         }
     }
 
-    // Non-pawn -> NotRead; cold pawn -> NotRead (never loads); array_dim != 1 -> VmError::Script.
+    // Non-pawn -> NotPorted; cold pawn -> NotPorted (never loads); array_dim != 1 -> VmError::Script.
     let pawn_method = x.vm.find_function(BASE_IS_ALIVE_AND_WELL_KEY).unwrap();
     let actor = x.make("Engine.Actor");
-    assert_eq!(not_read(x.vm.call(pawn_method, Some(actor), vec![])), UNSUPPORTED_ALIVE_CLASS);
+    assert_eq!(not_ported(x.vm.call(pawn_method, Some(actor), vec![])), UNSUPPORTED_ALIVE_CLASS);
     let cold = x.lazy("WillowGame.WillowAIPawn");
     let before_cold = x.marks();
-    not_read(x.vm.call(pawn_method, Some(cold), vec![]));
+    not_ported(x.vm.call(pawn_method, Some(cold), vec![]));
     assert_eq!(x.marks(), before_cold, "cold receiver stays unloaded");
     let bad_arr = x.make("Test.ArrayDeletePawn");
     assert!(matches!(x.vm.call(pawn_method, Some(bad_arr), vec![]), Err(VmError::Script { .. })));
@@ -246,11 +321,39 @@ fn is_alive_and_well_matches_three_flags_across_all_five_pawn_classes() {
 }
 
 #[test]
-fn is_auto_aim_target_checks_hidden_on_ai_and_refuses_driven_vehicle() {
+fn is_auto_aim_target_checks_hidden_and_flag_before_driven_vehicle_virtuals() {
     let mut x = fx_in(ParityMode::Off);
     let ai = x.make("WillowGame.WillowAIPawn");
     let player = x.make("WillowGame.WillowPlayerPawn");
-    let veh = x.make("Engine.Vehicle");
+    let plain_veh = x.make("Engine.Vehicle");
+    let wveh = x.make("WillowGame.WillowVehicle_WheeledVehicle");
+    let turret = x.make("WillowGame.WillowWeaponPawn");
+    let vdef = x.make("WillowGame.VehicleClassDefinition");
+    let seat0_def = x.make("WillowGame.WillowVehicleSeatDefinition");
+    let seat1_def = x.make("WillowGame.WillowVehicleSeatDefinition");
+    let def_seat_ty = x.vm.space.classes.struct_by_path("WillowGame.VehicleClassDefinition.SeatDefEntry").unwrap();
+    let seat_ty = x.vm.space.classes.struct_by_path("WillowGame.WillowVehicle.SeatEntry").unwrap();
+
+    // Wire up VehicleDef.Seats[0] = seat0_def, Seats[1] = seat1_def; wveh.Seats[0].SeatPawn = wveh, [1] = turret.
+    x.set(
+        vdef,
+        "Seats",
+        Value::array(vec![
+            Value::structure(def_seat_ty, vec![Value::Object(Some(seat0_def))]),
+            Value::structure(def_seat_ty, vec![Value::Object(Some(seat1_def))]),
+        ]),
+    );
+    x.set(wveh, "VehicleDef", Value::Object(Some(vdef)));
+    x.set(
+        wveh,
+        "Seats",
+        Value::array(vec![
+            Value::structure(seat_ty, vec![Value::Object(Some(wveh))]),
+            Value::structure(seat_ty, vec![Value::Object(Some(turret))]),
+        ]),
+    );
+    x.set(turret, "MyVehicle", Value::Object(Some(wveh)));
+    x.set(turret, "MySeatIndex", Value::Int(1));
 
     // bAutoAimTarget false -> false.
     assert!(!is_auto_aim_target(&x.vm, ai).unwrap());
@@ -264,20 +367,66 @@ fn is_auto_aim_target_checks_hidden_on_ai_and_refuses_driven_vehicle() {
     assert!(!is_auto_aim_target(&x.vm, ai).unwrap());
     assert!(is_auto_aim_target(&x.vm, player).unwrap());
 
-    // Review r1 of #842 (finding 4): non-None DrivenVehicle refuses NotRead BEFORE returning false on hidden AI pawn
-    // or bAutoAimTarget == false!
-    x.set(ai, "DrivenVehicle", Value::Object(Some(veh)));
-    assert_eq!(not_read(is_auto_aim_target(&x.vm, ai)), DRIVEN_VEHICLE_AUTO_AIM, "hidden AI + DrivenVehicle -> NotRead");
+    // NATIVE_PHASELOCK_TARGET_AND_ACTOR_TRACE_GAPS.md §2.3: bHidden (on AI) and !bAutoAimTarget (all pawns)
+    // short-circuit to false BEFORE reading DrivenVehicle (even if DrivenVehicle is an unloaded stand-in!).
+    let cold_veh = x.lazy("WillowGame.WillowVehicle");
+    x.set(ai, "DrivenVehicle", Value::Object(Some(cold_veh)));
+    assert!(!is_auto_aim_target(&x.vm, ai).unwrap(), "hidden AI short-circuits before DrivenVehicle");
     x.set(ai, "bHidden", Value::Bool(false));
     x.set(ai, "bAutoAimTarget", Value::Bool(false));
-    assert_eq!(not_read(is_auto_aim_target(&x.vm, ai)), DRIVEN_VEHICLE_AUTO_AIM, "!bAutoAimTarget AI + DrivenVehicle -> NotRead");
+    assert!(!is_auto_aim_target(&x.vm, ai).unwrap(), "!bAutoAimTarget AI short-circuits before DrivenVehicle");
     x.set(player, "bAutoAimTarget", Value::Bool(false));
-    x.set(player, "DrivenVehicle", Value::Object(Some(veh)));
-    assert_eq!(not_read(is_auto_aim_target(&x.vm, player)), DRIVEN_VEHICLE_AUTO_AIM, "!bAutoAimTarget player + DrivenVehicle -> NotRead");
+    x.set(player, "DrivenVehicle", Value::Object(Some(cold_veh)));
+    assert!(!is_auto_aim_target(&x.vm, player).unwrap(), "!bAutoAimTarget player short-circuits before DrivenVehicle");
 
-    // Clear DrivenVehicle -> normal true/false behavior.
-    x.set(ai, "DrivenVehicle", Value::Object(None));
+    // When flags pass and DrivenVehicle is cold -> NotPorted!
+    x.set(player, "bAutoAimTarget", Value::Bool(true));
+    not_ported(is_auto_aim_target(&x.vm, player));
+
+    // Virtual A (non-AI pawn): Vehicle / SVehicle / WillowVehicleBase / WillowVehicle -> constant false;
+    // WillowWeaponPawn -> SeatIndexReceived && IsAttachedRiderSeat!
+    x.set(player, "DrivenVehicle", Value::Object(Some(plain_veh)));
+    assert!(!is_auto_aim_target(&x.vm, player).unwrap());
+    x.set(player, "DrivenVehicle", Value::Object(Some(wveh)));
+    assert!(!is_auto_aim_target(&x.vm, player).unwrap());
+    x.set(player, "DrivenVehicle", Value::Object(Some(turret)));
+    assert!(!is_auto_aim_target(&x.vm, player).unwrap(), "SeatIndexReceived=false -> false");
+    x.set(turret, "SeatIndexReceived", Value::Bool(true));
+    assert!(!is_auto_aim_target(&x.vm, player).unwrap(), "IsAttachedRiderSeat=false -> false");
+    x.set(seat1_def, "IsAttachedRiderSeat", Value::Bool(true));
+    assert!(is_auto_aim_target(&x.vm, player).unwrap(), "IsAttachedRiderSeat=true -> true");
+    x.set(turret, "MySeatIndex", Value::Int(-1));
+    assert!(!is_auto_aim_target(&x.vm, player).unwrap(), "negative MySeatIndex -> false");
+    x.set(turret, "MySeatIndex", Value::Int(1));
+
+    // Virtual B (AI pawn): Vehicle/SVehicle/WillowVehicleBase -> false; WillowVehicle -> Driver && Seats[0].DisplayHealthBarForPassenger;
+    // WillowWeaponPawn -> Driver && matching seat i DisplayHealthBarForPassenger!
     x.set(ai, "bAutoAimTarget", Value::Bool(true));
+    x.set(ai, "DrivenVehicle", Value::Object(Some(plain_veh)));
+    assert!(!is_auto_aim_target(&x.vm, ai).unwrap());
+    x.set(ai, "DrivenVehicle", Value::Object(Some(wveh)));
+    assert!(!is_auto_aim_target(&x.vm, ai).unwrap(), "Driver=None -> false");
+    x.set(wveh, "Driver", Value::Object(Some(ai)));
+    assert!(!is_auto_aim_target(&x.vm, ai).unwrap(), "seat0 DisplayHealthBarForPassenger=false -> false");
+    x.set(seat0_def, "DisplayHealthBarForPassenger", Value::Bool(true));
+    assert!(is_auto_aim_target(&x.vm, ai).unwrap(), "seat0 DisplayHealthBarForPassenger=true -> true");
+    x.set(ai, "DrivenVehicle", Value::Object(Some(turret)));
+    assert!(!is_auto_aim_target(&x.vm, ai).unwrap(), "turret Driver=None -> false");
+    x.set(turret, "Driver", Value::Object(Some(ai)));
+    assert!(!is_auto_aim_target(&x.vm, ai).unwrap(), "seat1 DisplayHealthBarForPassenger=false -> false");
+    x.set(seat1_def, "DisplayHealthBarForPassenger", Value::Bool(true));
+    assert!(is_auto_aim_target(&x.vm, ai).unwrap(), "seat1 DisplayHealthBarForPassenger=true -> true");
+
+    // Engine-native stand-in DrivenVehicle refuses NotPorted.
+    let obj_cls = x.vm.space.classes.by_path("Core.Object").unwrap();
+    let native_veh_cls = x.vm.space.classes.define("Test.NativeVehicleStandIn", Some(obj_cls), vec![]).unwrap();
+    x.vm.space.classes.mark_native(native_veh_cls).unwrap();
+    let native_veh = x.vm.space.alloc(native_veh_cls, "NatVeh", None, Origin::Runtime).unwrap();
+    x.set(ai, "DrivenVehicle", Value::Object(Some(native_veh)));
+    assert_eq!(not_ported(is_auto_aim_target(&x.vm, ai)), DRIVEN_VEHICLE_AUTO_AIM);
+
+    // Clear DrivenVehicle -> normal true behavior.
+    x.set(ai, "DrivenVehicle", Value::Object(None));
     assert!(is_auto_aim_target(&x.vm, ai).unwrap());
 }
 
@@ -311,10 +460,10 @@ fn is_targetable_checks_ai_cloak_parent_walk_and_injured_fallback() {
     x.set(parent_bc, "CloakStyle", Value::Byte(x.cloak_none));
     assert!(!is_targetable(&x.vm, ai, false).unwrap());
 
-    // Cycle in AnimationParentBody while bCloakUseParentData is set -> NotRead.
+    // Cycle in AnimationParentBody while bCloakUseParentData is set -> NotPorted.
     x.set(parent_bc, "bCloakUseParentData", Value::Bool(true));
     x.set(parent_bc, "AnimationParentBody", Value::Object(Some(child_bc)));
-    assert_eq!(not_read(is_targetable(&x.vm, ai, false)), CLOAK_PARENT_CYCLE);
+    assert_eq!(not_ported(is_targetable(&x.vm, ai, false)), CLOAK_PARENT_CYCLE);
 
     // AI has NO injured fallback when bIsDead = true (even if bIsInjured = true).
     x.set(ai, "bCloaked", Value::Byte(0));
@@ -363,8 +512,8 @@ fn is_targetable_checks_ai_cloak_parent_walk_and_injured_fallback() {
     let ai_min = vm2.space.alloc(ai_min_cls, "MinAI", None, Origin::Runtime).unwrap();
     // With ignore_cloak=true, skips bCloaked/BodyClass and returns true!
     assert!(is_targetable(&vm2, ai_min, true).unwrap());
-    // With ignore_cloak=false, missing bCloaked returns NotRead (NOT Script)!
-    assert_eq!(not_read(is_targetable(&vm2, ai_min, false)), CLOAK_MISSING_FIELD);
+    // With ignore_cloak=false, missing bCloaked returns NotPorted (NOT Script)!
+    assert_eq!(not_ported(is_targetable(&vm2, ai_min, false)), CLOAK_MISSING_FIELD);
 
     // BodyClass without AnimationParentBody: bCloakUseParentData=false skips AnimationParentBody and succeeds;
     // bCloakUseParentData=true refuses NotRead on missing AnimationParentBody; missing CloakStyle refuses NotRead.
@@ -394,9 +543,9 @@ fn is_targetable_checks_ai_cloak_parent_walk_and_injured_fallback() {
     set2(&mut vm2, bc_np, "CloakStyle", Value::Byte(2));
     assert!(is_targetable(&vm2, ai_c, false).unwrap(), "bCloakUseParentData=false skips AnimationParentBody");
     set2(&mut vm2, bc_np, "bCloakUseParentData", Value::Bool(true));
-    assert_eq!(not_read(is_targetable(&vm2, ai_c, false)), CLOAK_MISSING_FIELD);
+    assert_eq!(not_ported(is_targetable(&vm2, ai_c, false)), CLOAK_MISSING_FIELD);
     set2(&mut vm2, ai_c, "BodyClass", Value::Object(Some(bc_ns)));
-    assert_eq!(not_read(is_targetable(&vm2, ai_c, false)), CLOAK_MISSING_FIELD);
+    assert_eq!(not_ported(is_targetable(&vm2, ai_c, false)), CLOAK_MISSING_FIELD);
 }
 
 #[test]
@@ -434,12 +583,18 @@ fn center_radius_los_and_headless_harness_bounds_follow_contract() {
     assert_eq!(auto_aim_center(&x.vm, ai).unwrap(), [10.0, 20.0, 30.0]);
     assert_eq!(auto_aim_radius(&x.vm, ai).unwrap(), 55.0);
 
-    // LOS aim point: Mesh non-None + BodyClass None -> fallback Location + (0, 0, BaseEyeHeight);
-    // Mesh non-None + BodyClass non-None -> NotRead(LOS_SOCKET_LOOKUP)!
+    // LOS aim point (§2.5): Mesh non-None + BodyClass None -> fallback Location + (0, 0, BaseEyeHeight);
+    // Mesh non-None + BodyClass non-None + Mesh.SkeletalMesh == None -> immediate fallback Location + (0, 0, BaseEyeHeight);
+    // Mesh.SkeletalMesh != None -> NotPorted(LOS_SOCKET_LOOKUP)!
     assert_eq!(los_aim_point(&x.vm, ai).unwrap(), [100.0, 200.0, 364.0]);
     x.set(ai, "BodyClass", Value::Object(Some(bc)));
-    assert_eq!(not_read(los_aim_point(&x.vm, ai)), LOS_SOCKET_LOOKUP);
-    // GearboxPawn ignores socket lookup even with Mesh set.
+    let before_fallback = x.marks();
+    assert_eq!(los_aim_point(&x.vm, ai).unwrap(), [100.0, 200.0, 364.0], "SkeletalMesh == None falls back immediately");
+    assert_eq!(x.marks(), before_fallback);
+    let skel_asset = x.make("Engine.SkeletalMesh");
+    x.set(mesh, "SkeletalMesh", Value::Object(Some(skel_asset)));
+    assert_eq!(not_ported(los_aim_point(&x.vm, ai)), LOS_SOCKET_LOOKUP);
+    // GearboxPawn ignores socket lookup even with Mesh + SkeletalMesh set.
     x.set(gpawn, "Location", x.vec(1.0, 2.0, 3.0));
     x.set(gpawn, "BaseEyeHeight", Value::Float(40.0));
     x.set(gpawn, "Mesh", Value::Object(Some(mesh)));
@@ -483,9 +638,13 @@ fn center_radius_los_and_headless_harness_bounds_follow_contract() {
     assert_eq!(auto_aim_center(&x.vm, ai_nomesh).unwrap(), [5.0, 6.0, 7.0]);
     assert!(x.vm.log[log_before..].iter().any(|l| l.contains("Mesh.Bounds")));
     assert!(x.vm.log[log_before..].iter().any(|l| l.contains("AutoAimRangeOverride")));
-    // Once `standin_mesh` is attached to `ai_nomesh`, LOS_SOCKET_LOOKUP still refuses when BodyClass is set!
+    // Once `standin_mesh` is attached to `ai_nomesh`, SkeletalMesh == None falls back cleanly; setting SkeletalMesh -> NotPorted!
+    x.set(ai_nomesh, "Location", x.vec(1.0, 2.0, 3.0));
+    x.set(ai_nomesh, "BaseEyeHeight", Value::Float(10.0));
     x.set(ai_nomesh, "BodyClass", Value::Object(Some(bc)));
-    assert_eq!(not_read(los_aim_point(&x.vm, ai_nomesh)), LOS_SOCKET_LOOKUP);
+    assert_eq!(los_aim_point(&x.vm, ai_nomesh).unwrap(), [1.0, 2.0, 13.0]);
+    x.set(standin_mesh, "SkeletalMesh", Value::Object(Some(skel_asset)));
+    assert_eq!(not_ported(los_aim_point(&x.vm, ai_nomesh)), LOS_SOCKET_LOOKUP);
 
     // Fixed-array nested Bounds fields (`SphereRadius[2]` and `Origin.X[2]`) refuse as VmError::Script with zero writes!
     let obj_cls = x.vm.space.classes.by_path("Core.Object").unwrap();
@@ -526,4 +685,253 @@ fn center_radius_los_and_headless_harness_bounds_follow_contract() {
     // Reference refuses enabling HeadlessTargetBoundsHarness.
     let mut rfx = fx_in(ParityMode::Reference);
     assert!(enable_headless_target_bounds_harness(&mut rfx.vm).is_err());
+}
+
+/// NATIVE_PHASELOCK_TARGET_AND_ACTOR_TRACE_GAPS.md §2.2: full `ITargetable` family dispatch for `WillowProjectile`,
+/// `WillowInteractiveObject`, `WillowVehicleBase`/`WillowWeaponPawn`, `WillowVehicle`, and non-`ITargetable` actors.
+#[test]
+fn itargetable_families_projectile_interactive_vehicle_and_non_targetable() {
+    let mut x = fx_in(ParityMode::Off);
+    let skel_asset = x.make("Engine.SkeletalMesh");
+    let mesh = x.make("Engine.SkeletalMeshComponent");
+    x.set(mesh, "Bounds", x.bounds([10.0, 20.0, 30.0], 45.0));
+
+    // 1. WillowProjectile (and subclass WillowServerSideProjectile).
+    let proj = x.make("WillowGame.WillowServerSideProjectile");
+    x.set(proj, "Location", x.vec(5.0, 6.0, 7.0));
+    assert!(!is_auto_aim_target(&x.vm, proj).unwrap());
+    x.set(proj, "bAutoAimTarget", Value::Bool(true));
+    assert!(is_auto_aim_target(&x.vm, proj).unwrap());
+    assert!(is_targetable(&x.vm, proj, false).unwrap());
+    assert_eq!(auto_aim_center(&x.vm, proj).unwrap(), [5.0, 6.0, 7.0]);
+    assert_eq!(los_aim_point(&x.vm, proj).unwrap(), [5.0, 6.0, 7.0]);
+    assert_eq!(auto_aim_radius(&x.vm, proj).unwrap(), 0.0);
+    x.set(proj, "MyMeshClone", Value::Object(Some(mesh)));
+    assert_eq!(auto_aim_radius(&x.vm, proj).unwrap(), 45.0);
+
+    // 2. WillowInteractiveObject (and subclass).
+    let io = x.make("Test.SubInteractiveObject");
+    x.set(io, "Location", x.vec(100.0, 200.0, 300.0));
+    x.set(io, "Rotation", x.rot(0, 16384, 0));
+    assert!(is_auto_aim_target(&x.vm, io).unwrap());
+    assert!(is_targetable(&x.vm, io, false).unwrap());
+    assert_eq!(auto_aim_center(&x.vm, io).unwrap(), [100.0, 200.0, 300.0]);
+    assert_eq!(los_aim_point(&x.vm, io).unwrap(), [100.0, 200.0, 300.0]);
+    assert_eq!(not_ported(auto_aim_radius(&x.vm, io)), INTERACTIVE_MULTI_MESH_RADIUS);
+    // InteractiveObjectDefinition with non-zero TargetableOffset (rotated by yaw +90 deg) and no socket:
+    let io_def = x.make("WillowGame.InteractiveObjectDefinition");
+    let none_name = x.vm.space.names.intern("None");
+    x.set(io_def, "TargetableSocket", Value::Name(none_name));
+    x.set(io_def, "TargetableOffset", x.vec(10.0, 0.0, 5.0));
+    x.set(io, "InteractiveObjectDefinition", Value::Object(Some(io_def)));
+    let c = auto_aim_center(&x.vm, io).unwrap();
+    assert!((c[0] - 100.0).abs() < 1e-4 && (c[1] - 210.0).abs() < 1e-4 && (c[2] - 305.0).abs() < 1e-4, "{c:?}");
+    assert_eq!(los_aim_point(&x.vm, io).unwrap(), c);
+    // Non-empty TargetableSocket with ObjectMesh.SkeletalMesh == None falls back to offset; with SkeletalMesh -> NotPorted!
+    let sock_name = x.vm.space.names.intern("TargetSocket");
+    x.set(io_def, "TargetableSocket", Value::Name(sock_name));
+    x.set(io, "ObjectMesh", Value::Object(Some(mesh)));
+    assert_eq!(auto_aim_center(&x.vm, io).unwrap(), c, "SkeletalMesh == None misses socket and uses offset");
+    x.set(mesh, "SkeletalMesh", Value::Object(Some(skel_asset)));
+    assert_eq!(not_ported(auto_aim_center(&x.vm, io)), SOCKET_LOOKUP_UNPORTED);
+    assert_eq!(not_ported(los_aim_point(&x.vm, io)), SOCKET_LOOKUP_UNPORTED);
+
+    // 3. WillowVehicleBase / WillowWeaponPawn / WillowVehicle.
+    let wvb = x.make("WillowGame.WillowVehicleBase");
+    let turret = x.make("WillowGame.WillowWeaponPawn");
+    let wveh = x.make("WillowGame.WillowVehicle_WheeledVehicle");
+    let driver = x.make("WillowGame.WillowPlayerPawn");
+    assert!(!is_targetable(&x.vm, wvb, false).unwrap());
+    x.set(wvb, "Driver", Value::Object(Some(driver)));
+    assert!(is_targetable(&x.vm, wvb, false).unwrap());
+
+    assert_eq!(not_ported(is_auto_aim_target(&x.vm, wveh)), WILLOW_VEHICLE_AUTO_AIM_VISIBILITY);
+    let seat_ty = x.vm.space.classes.struct_by_path("WillowGame.WillowVehicle.SeatEntry").unwrap();
+    x.set(
+        wveh,
+        "Seats",
+        Value::array(vec![
+            Value::structure(seat_ty, vec![Value::Object(Some(wveh))]),
+            Value::structure(seat_ty, vec![Value::Object(Some(turret))]),
+        ]),
+    );
+    assert!(!is_targetable(&x.vm, wveh, false).unwrap(), "neither driver nor turret has Driver");
+    x.set(turret, "Driver", Value::Object(Some(driver)));
+    assert!(is_targetable(&x.vm, wveh, false).unwrap(), "recursing to turret seat returns true");
+    // Seat cycle refuses with NotPorted(SEAT_CYCLE).
+    let wveh2 = x.make("WillowGame.WillowVehicle_WheeledVehicle");
+    x.set(wveh, "Seats", Value::array(vec![Value::structure(seat_ty, vec![Value::Object(Some(wveh2))])]));
+    x.set(wveh2, "Seats", Value::array(vec![Value::structure(seat_ty, vec![Value::Object(Some(wveh))])]));
+    assert_eq!(not_ported(is_targetable(&x.vm, wveh, false)), SEAT_CYCLE);
+
+    // WillowVehicle.LosAimPoint: falls back when TargetableSocket is None or SkeletalMesh is None, else NotPorted!
+    x.set(wveh, "Location", x.vec(1.0, 2.0, 3.0));
+    x.set(wveh, "BaseEyeHeight", Value::Float(50.0));
+    let vdef = x.make("WillowGame.VehicleClassDefinition");
+    x.set(vdef, "TargetableSocket", Value::Name(sock_name));
+    x.set(wveh, "VehicleDef", Value::Object(Some(vdef)));
+    x.set(wveh, "Mesh", Value::Object(Some(mesh)));
+    assert_eq!(not_ported(los_aim_point(&x.vm, wveh)), SOCKET_LOOKUP_UNPORTED);
+    x.set(mesh, "SkeletalMesh", Value::Object(None));
+    assert_eq!(los_aim_point(&x.vm, wveh).unwrap(), [1.0, 2.0, 53.0]);
+
+    // 4. Non-ITargetable Actor refuses with NotPorted(UNSUPPORTED_TARGET_CLASS) on all 5 queries.
+    let plain = x.make("Engine.Actor");
+    assert_eq!(not_ported(is_auto_aim_target(&x.vm, plain)), UNSUPPORTED_TARGET_CLASS);
+    assert_eq!(not_ported(is_targetable(&x.vm, plain, false)), UNSUPPORTED_TARGET_CLASS);
+    assert_eq!(not_ported(auto_aim_center(&x.vm, plain)), UNSUPPORTED_TARGET_CLASS);
+    assert_eq!(not_ported(auto_aim_radius(&x.vm, plain)), UNSUPPORTED_TARGET_CLASS);
+    assert_eq!(not_ported(los_aim_point(&x.vm, plain)), UNSUPPORTED_TARGET_CLASS);
+}
+
+#[test]
+fn skipped_direct_inherited_and_nested_properties_refuse_write_free_with_not_read() {
+    use ow_defs::identity::IdentityPolicy;
+    use ow_package::testkit::script::ScriptToy;
+    use ow_package::testkit::{Export, ints};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static DIR_ID: AtomicU64 = AtomicU64::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "ow-phaselock-skip-{}-{}",
+        std::process::id(),
+        DIR_ID.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let engine = {
+        let mut t = ScriptToy::with_imports(&[
+            "Class",
+            "ScriptStruct",
+            "BoolProperty",
+            "ByteProperty",
+            "FloatProperty",
+            "NameProperty",
+            "ObjectProperty",
+            "StructProperty",
+        ]);
+        let object = t.class("Object", 0);
+        let vec_st = t.p.add_export_with(Export::new(t.import("ScriptStruct"), "Vector", vec![0u8; 16]));
+        t.prop("Float", vec_st, "X", 0, 0);
+        t.prop("Float", vec_st, "Y", 0, 0);
+        t.prop("Float", vec_st, "Z", 0, 0);
+        let actor = t.class("Actor", object);
+        t.prop("Bool", actor, "bDeleteMe", 0, 0);
+        t.prop("Bool", actor, "bHidden", 0, 0);
+        t.prop("Struct", actor, "Location", 0, vec_st);
+        let pawn = t.class("Pawn", actor);
+        t.prop("Bool", pawn, "bIsInjured", 0, 0);
+        t.prop("Bool", pawn, "bIsDead", 0, 0);
+        t.prop("Bool", pawn, "bAutoAimTarget", 0, 0);
+        t.prop("Object", pawn, "DrivenVehicle", 0, object);
+        t.build()
+    };
+    let willow = {
+        let mut t = ScriptToy::with_imports(&[
+            "Class",
+            "ScriptStruct",
+            "BoolProperty",
+            "ByteProperty",
+            "NameProperty",
+            "ObjectProperty",
+            "StructProperty",
+        ]);
+        let eng = t.p.add_import("Core", "Package", 0, "Engine");
+        let object = t.p.add_import("Core", "Class", eng, "Object");
+        let actor = t.p.add_import("Core", "Class", eng, "Actor");
+        let pawn = t.p.add_import("Core", "Class", eng, "Pawn");
+        let vec_st = t.p.add_import("Core", "ScriptStruct", eng, "Vector");
+
+        let wp = t.class("WillowPawn", pawn);
+        let ai = t.class("WillowAIPawn", wp);
+        t.prop("Byte", ai, "bCloaked", 0, 0);
+        t.prop("Object", ai, "BodyClass", 0, object);
+
+        let io_def = t.class("InteractiveObjectDefinition", object);
+        t.prop("Name", io_def, "TargetableSocket", 0, 0);
+        t.prop("Struct", io_def, "TargetableOffset", 0, vec_st);
+        let io = t.class("WillowInteractiveObject", actor);
+        t.prop("Object", io, "InteractiveObjectDefinition", 0, io_def);
+        t.prop("Object", io, "ObjectMesh", 0, object);
+        t.build()
+    };
+    let data = {
+        let mut t = ScriptToy::with_imports(&["Class"]);
+        let wg = t.p.add_import("Core", "Package", 0, "WillowGame");
+        let ai_imp = t.p.add_import("Core", "Class", wg, "WillowAIPawn");
+        let iodef_imp = t.p.add_import("Core", "Class", wg, "InteractiveObjectDefinition");
+
+        // 1. Direct skip: bDeleteMe & bAutoAimTarget skipped on AI pawn.
+        let mut body_direct = ints(&[0]);
+        body_direct.extend(t.p.tag("bDeleteMe", "ObjectProperty", &[0x01]));
+        body_direct.extend(t.p.tag("bAutoAimTarget", "ObjectProperty", &[0x01]));
+        body_direct.extend_from_slice(&t.none);
+        t.p.add_export(ai_imp, "AI_DirectSkip", body_direct);
+
+        // 2. Inherited archetype skip on bCloaked (cloak_prop path).
+        let mut body_cloak_base = ints(&[0]);
+        body_cloak_base.extend(t.p.tag("bCloaked", "ObjectProperty", &[0x01]));
+        body_cloak_base.extend_from_slice(&t.none);
+        let base_idx = t.p.add_export(ai_imp, "AI_CloakBase", body_cloak_base);
+        let mut body_cloak_child = ints(&[0]);
+        body_cloak_child.extend_from_slice(&t.none);
+        let mut exp_child = Export::new(ai_imp, "AI_CloakInherited", body_cloak_child);
+        exp_child.archetype = base_idx;
+        t.p.add_export_with(exp_child);
+
+        // 3. Nested struct field skip on InteractiveObjectDefinition.TargetableOffset.
+        let mut inner = Vec::new();
+        inner.extend(t.p.tag("X", "ObjectProperty", &[0x01]));
+        inner.extend_from_slice(&t.none);
+        let mut body_iodef = ints(&[0]);
+        body_iodef.extend(t.p.struct_tag("TargetableOffset", "Vector", &inner));
+        body_iodef.extend_from_slice(&t.none);
+        t.p.add_export(iodef_imp, "IODef_NestedSkip", body_iodef);
+
+        t.build()
+    };
+
+    let defs = DefStore::from_synthetic(
+        &dir,
+        &[
+            ("Engine.upk", engine.as_slice()),
+            ("WillowGame.upk", willow.as_slice()),
+            ("GD_PhaselockSkip.upk", data.as_slice()),
+        ],
+        IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+    )
+    .unwrap();
+    let mut vm = Vm::new(ObjectSpace::new(), defs, Rc::new(AttributeSystem::new_empty()), ParityMode::Off);
+    let _ = vm.find_class("WillowGame.WillowAIPawn").unwrap();
+    let io_cls = vm.find_class("WillowGame.WillowInteractiveObject").unwrap();
+
+    let ai_direct = vm.defs.find(&mut vm.space, &ObjectPath::parse("GD_PhaselockSkip.AI_DirectSkip").unwrap()).unwrap().unwrap();
+    let ai_cloak_inh = vm.defs.find(&mut vm.space, &ObjectPath::parse("GD_PhaselockSkip.AI_CloakInherited").unwrap()).unwrap().unwrap();
+    let iodef_nested = vm.defs.find(&mut vm.space, &ObjectPath::parse("GD_PhaselockSkip.IODef_NestedSkip").unwrap()).unwrap().unwrap();
+
+    fn assert_not_read<T: std::fmt::Debug>(res: Result<T, VmError>, needle: &str) {
+        match res {
+            Err(VmError::NotYet(n)) => {
+                assert_eq!(n.missing, Missing::NotRead, "{n:?}");
+                assert!(n.what.contains(needle), "{n:?}");
+            }
+            other => panic!("expected NotRead({needle}), got {other:?}"),
+        }
+    }
+
+    let before = vm.space.heap.committed_writes();
+    assert_not_read(is_alive_and_well(&vm, ai_direct), "bDeleteMe");
+    assert_not_read(is_auto_aim_target(&vm, ai_direct), "bAutoAimTarget");
+    assert_not_read(is_targetable(&vm, ai_cloak_inh, false), "bCloaked");
+    assert_eq!(vm.space.heap.committed_writes(), before);
+
+    let io = vm.instantiate(io_cls, "IO").unwrap();
+    let p_def = vm.space.prop(io_cls, "InteractiveObjectDefinition").unwrap();
+    vm.space.write(io, PropAddr::scalar(p_def), Value::Object(Some(iodef_nested))).unwrap();
+    let before_io = vm.space.heap.committed_writes();
+    assert_not_read(auto_aim_center(&vm, io), "TargetableOffset");
+    assert_eq!(vm.space.heap.committed_writes(), before_io);
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
