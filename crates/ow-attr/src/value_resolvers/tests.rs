@@ -773,7 +773,7 @@ fn value_chains_fold_the_previous_value() {
 }
 
 #[test]
-fn a_none_entry_in_a_value_chain_is_not_read() {
+fn a_none_entry_in_a_value_chain_is_skipped() {
     let mut fx = Fx::new();
     let ctx = fx.no_context();
     let objs = |v: Vec<Option<ObjRef>>| Value::array(v.into_iter().map(Value::Object).collect());
@@ -786,10 +786,13 @@ fn a_none_entry_in_a_value_chain_is_not_read() {
         ],
     );
     let sys = system();
-    let e = sys
-        .value_of(attr, None, None, &mut EvalCx::new(&mut fx.w))
-        .unwrap_err();
-    assert_eq!(missing(e), Missing::NotRead);
+    assert_eq!(
+        sys.value_of(attr, None, None, &mut EvalCx::new(&mut fx.w))
+            .unwrap()
+            .unwrap()
+            .value,
+        0.0
+    );
 }
 
 #[test]
@@ -1215,20 +1218,19 @@ fn resolvers_without_their_layer_or_rule_say_what_is_missing() {
 }
 
 #[test]
-fn a_multi_context_definition_is_not_read() {
+fn a_multi_context_definition_rejects_single_value_reads_and_runs_resolve_contexts() {
     let mut fx = Fx::new();
     let (ctx, r) = (fx.no_context(), fx.constant(1.0));
     let attr = fx.attr_in(fx.c.multi, "Multi", vec![ctx], vec![r]);
     let sys = system();
     let mut cx = EvalCx::new(&mut fx.w);
-    assert_eq!(
-        missing(sys.resolve_contexts(attr, None, &mut cx).unwrap_err()),
-        Missing::NotRead
-    );
-    assert_eq!(
-        missing(sys.value_of(attr, None, None, &mut cx).unwrap_err()),
-        Missing::NotRead
-    );
+    // Absent MultiContextResolver returns empty without error.
+    assert_eq!(sys.resolve_contexts(attr, None, &mut cx).unwrap(), Vec::<ObjRef>::new());
+    // Single-value reads reject AttributeDefinitionMultiContext as BadData.
+    assert!(is_bad_data(&sys.value_of(attr, None, None, &mut cx).unwrap_err(), "AttributeDefinitionMultiContext"));
+    assert!(is_bad_data(&sys.base_value_of(attr, None, None, &mut cx).unwrap_err(), "AttributeDefinitionMultiContext"));
+    assert!(is_bad_data(&sys.preflight_read(attr, &mut cx).unwrap_err(), "AttributeDefinitionMultiContext"));
+    assert!(is_bad_data(&sys.preflight_read_resident(attr, &mut cx).unwrap_err(), "AttributeDefinitionMultiContext"));
     // ResolveContext itself is AttributeDefinitionBase's, so it runs.
     assert!(sys.resolve_context(attr, None, &mut cx).unwrap().is_some());
 }
@@ -1294,7 +1296,7 @@ fn an_unloaded_definition_needs_the_store() {
     fx.w.defs = Some(DefStore::new_empty());
     let e = eval(&mut fx, of_def(handle), None).unwrap_err();
     assert!(e.to_string().contains("stays a stand-in the definition store does not load"), "{e}");
-    assert_eq!(missing(e), Missing::NotRead);
+    assert_eq!(missing(e), Missing::NotPorted);
     // A loaded (runtime) definition needs no store at all.
     let (m, l, p, o) = (fx.k(2.0), fx.k(3.0), fx.k(2.0), fx.k(1.0));
     let f = fx.formula(m, l, p, o);

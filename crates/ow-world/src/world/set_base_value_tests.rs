@@ -71,8 +71,11 @@ impl Toy {
             decl(&mut s, "ValueResolverChain", objs.clone(), 0),
         ];
         let base = s.classes.define("Engine.AttributeDefinitionBase", Some(object), chains).unwrap();
-        let attribute = s.classes.define("Engine.AttributeDefinition", Some(base), vec![]).unwrap();
-        s.classes.define("Engine.AttributeDefinitionMultiContext", Some(attribute), vec![]).unwrap();
+        s.classes.define("Engine.AttributeDefinition", Some(base), vec![]).unwrap();
+        let multi_props = vec![decl(&mut s, "MultiContextResolver", obj.clone(), 0)];
+        s.classes.define("Engine.AttributeDefinitionMultiContext", Some(base), multi_props).unwrap();
+        let mcr_base = s.classes.define("Engine.AttributeMultiContextResolver", Some(object), vec![]).unwrap();
+        s.classes.define("Engine.WeaponAttributeMultiContextResolver", Some(mcr_base), vec![]).unwrap();
         // The definition's structs, with the fields the evaluator reads (invented layout; review r1 of #572).
         let toggle = |s: &mut ObjectSpace, path: &str, flags: &[&str], datas: &[&str]| {
             let mut fields: Vec<PropertyDecl> = flags.iter().map(|f| decl(s, f, PropKind::Bool, 0)).collect();
@@ -343,14 +346,19 @@ fn an_unloaded_destination_refuses_without_loading() {
     });
 }
 
-/// Review r1 of #572, case 1: a loaded multi-context destination with variance on refuses in the preflight, before
-/// the evaluation draws. The refusal is unmarked, and the heap, RNG and load counters are unchanged. The control
-/// (the same data on a plain destination) does draw, so the test would catch a draw before the refusal.
+/// Review r1 of #572, case 1 (updated for NATIVE_ATTR_EVAL_GAPS.md section 2.2): a loaded destination whose preflight
+/// refuses (an unregistered context resolver on a multi-context destination with a valid `MultiContextResolver`, or an
+/// invalid `MultiContextResolver` class) refuses in the preflight before the evaluation draws. The refusal is unmarked,
+/// and the heap, RNG and load counters are unchanged. The control (the same data on a plain destination) does draw, so
+/// the test would catch a draw before the refusal.
 #[test]
 fn a_multi_context_destination_refuses_before_the_variance_draw() {
     let mut t = Toy::new(ParityMode::Off);
     let definition = t.variance_definition();
     let multi = t.obj("Engine.AttributeDefinitionMultiContext", "Test.Multi");
+    let bad_mcr = t.obj("Test.Target", "Test.NotAMultiResolver");
+    let p_mcr = t.vm.space.prop(t.vm.space.heap.get(multi).unwrap().class, "MultiContextResolver").unwrap();
+    t.vm.space.write(multi, PropAddr::scalar(p_mcr), Value::Object(Some(bad_mcr))).unwrap();
     let target = t.obj("Test.Target", "Test.Gun");
     let base = t.data(4.0, None, 1.0);
     let data = t.with_definition(base, definition);
@@ -359,9 +367,8 @@ fn a_multi_context_destination_refuses_before_the_variance_draw() {
         .call(vec![Value::Object(Some(multi)), data.clone(), Value::Object(None), Value::Object(Some(target))])
         .unwrap_err();
     match &e {
-        VmError::NotYet(n) => {
-            assert!(!ow_core::notyet::is_partial_writes(&n.what), "{}", n.what);
-            assert_eq!(n.missing, ow_core::Missing::NotRead);
+        VmError::Attr(ow_attr::api::AttrError::BadData { reason }) => {
+            assert!(reason.contains("AttributeMultiContextResolver"), "{reason}");
         }
         other => panic!("{other:?}"),
     }
@@ -432,7 +439,7 @@ fn a_lazy_value_resolver_refuses_without_loading() {
         match &e {
             VmError::NotYet(n) => {
                 assert!(n.what.starts_with(ow_attr::eval::PREFLIGHT_UNLOADED), "{}", n.what);
-                assert_eq!(n.missing, ow_core::Missing::NotRead);
+                assert_eq!(n.missing, ow_core::Missing::NotPorted);
             }
             other => panic!("{other:?}"),
         }

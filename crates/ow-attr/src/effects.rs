@@ -126,7 +126,8 @@ fn resolver_class_path<'a>(space: &'a ObjectSpace, r: ObjRef) -> Result<&'a str,
 ///
 /// - 29 read-only cooked classes (abstract base + 28 concrete) -> `WriteResolver::NotWritable` for all ops;
 /// - `BadassAttributeValueResolver`: `Add`/`Remove` -> `NotWritable`, `SetBase` -> `NotPorted`;
-/// - `CurrencyAttributeValueResolver`: `Remove` -> `NotWritable`, `Add`/`SetBase` -> `NotPorted`;
+/// - `CurrencyAttributeValueResolver`: `Remove` -> `NotWritable`, `Add`/`SetBase` -> `WriteResolver::Registered`
+///   (or `NotPorted` when unregistered);
 /// - `AmmoResourceUpgradeAttributeValueResolver`: `Remove` -> `PlainNoOp` (`true`), `Add`/`SetBase` -> `NotPorted`;
 /// - `ShopTimerRateValueResolver`: `SetBase` -> `NotWritable`, `Add`/`Remove` -> `NotPorted`;
 /// - `ObjectProperty`, `Noun`, or any custom registered test resolver -> `WriteResolver::Registered`;
@@ -172,16 +173,15 @@ pub(crate) fn check_write_resolver<'a>(
     if path.eq_ignore_ascii_case(CURRENCY_CLASS) {
         return match op {
             WriteOp::Remove => Ok(WriteResolver::NotWritable),
-            WriteOp::Add => Err(NotYet::not_ported(
-                "CurrencyAttributeValueResolver.AddAttributeModifier: WillowPlayerReplicationInfo currency setter is not ported",
-                RECORD_GAPS,
-            )
-            .into()),
-            WriteOp::SetBase => Err(NotYet::not_ported(
-                "CurrencyAttributeValueResolver.SetAttributeBaseValue: WillowPlayerReplicationInfo currency setter is not ported",
-                RECORD_GAPS,
-            )
-            .into()),
+            WriteOp::Add | WriteOp::SetBase => match sys.value_resolver(space, r) {
+                Ok(res) => Ok(WriteResolver::Registered(res)),
+                Err(AttrError::NotYet(_)) => Err(NotYet::not_ported(
+                    "CurrencyAttributeValueResolver: WillowPlayerReplicationInfo currency setter is not registered",
+                    RECORD_GAPS,
+                )
+                .into()),
+                Err(e) => Err(e),
+            },
         };
     }
     if path.eq_ignore_ascii_case(SHOP_TIMER_RATE_CLASS) {
@@ -1553,7 +1553,7 @@ mod tests {
     }
 
     #[test]
-    fn a_skill_grade_change_flags_the_refresh_and_notifies_other_flagged_owners() {
+    fn a_skill_grade_change_flags_the_refresh_and_non_overriding_owners_are_no_effect() {
         let (mut w, c) = world();
         let skill = w.obj(c.skill, "Skill");
         w.base(skill, "Grade", Value::Int(1));
@@ -1567,20 +1567,64 @@ mod tests {
         );
         let removed = remove(&mut w, grade, Some(skill), bonus);
         assert_eq!(removed, RemoveModifierOutcome::Removed { count: 1 });
-        // The weapon's ClipSize has the NOTIFY flag, so `attribute_changed` is dispatched once for it;
-        // InstantHitDamage has no NOTIFY flag, so it triggers no notification at all.
+        // `Test.Weapon`'s ClipSize has the NOTIFY flag and is not one of the 8 overriding classes: notified, NoEffect.
+        // InstantHitDamage has no NOTIFY flag: no notification at all.
         let gun = weapon(&mut w, &c);
         let clip = w.property_attribute(&c, "ClipSize");
         let damage = w.property_attribute(&c, "InstantHitDamage");
         let m = w.modifier(&c, PRE, 1.0);
         add(&mut w, clip, Some(gun), m);
         add(&mut w, damage, Some(gun), m);
-        assert_eq!(w.notified.len(), 3);
-        assert_eq!(w.notified[0].1, "Grade");
-        assert_eq!(w.notified[0].2, Notified::SkillRefreshFlagged);
-        assert_eq!(w.notified[1].1, "Grade");
-        assert_eq!(w.notified[1].2, Notified::SkillRefreshFlagged);
-        assert_eq!(w.notified[2].1, "ClipSize");
+        let seen: Vec<(String, Notified)> =
+            w.notified.iter().map(|(_, n, d)| (n.clone(), *d)).collect();
+        let flagged = ("Grade".to_string(), Notified::SkillRefreshFlagged);
+        let no_effect = ("ClipSize".to_string(), Notified::NoEffect);
+        assert_eq!(seen, vec![flagged.clone(), flagged, no_effect]);
+
+        // A `WillowWeapon` subclass clamps `ReloadCnt` to `min(avail, ClipSize)` on `ClipSize` change.
+        use ow_object::layout::{PropKind, PropertyDecl};
+        let ref_fields = vec![
+            PropertyDecl::new(w.space.names.intern("PoolManager"), PropKind::Object { class: c.object }),
+            PropertyDecl::new(w.space.names.intern("PoolIndexInManager"), PropKind::Byte { enum_: None }),
+            PropertyDecl::new(w.space.names.intern("PoolGUID"), PropKind::Byte { enum_: None }),
+            PropertyDecl::new(w.space.names.intern("Data"), PropKind::Object { class: c.object }),
+        ];
+        let pool_ref = w
+            .space
+            .classes
+            .define_struct("Engine.Actor.ResourcePoolReference", None, ref_fields)
+            .unwrap();
+        let ww_props = vec![
+            PropertyDecl::new(w.space.names.intern("InvManager"), PropKind::Object { class: c.object }),
+            PropertyDecl::new(w.space.names.intern("AmmoPool"), PropKind::Struct(pool_ref)),
+            PropertyDecl::new(w.space.names.intern("bUseOverheatBehavior"), PropKind::Bool),
+            PropertyDecl::new(w.space.names.intern("StoredAmmo"), PropKind::Int),
+            PropertyDecl::new(w.space.names.intern("OverheatAmmo"), PropKind::Int),
+        ];
+        let ww_cls = w
+            .space
+            .classes
+            .define("WillowGame.WillowWeapon", Some(c.weapon), ww_props)
+            .unwrap();
+        let ww = w.obj(ww_cls, "RealGun");
+        w.base(ww, "ClipSize", Value::Int(12));
+        w.set(ww, "ReloadCnt", Value::Int(10));
+        w.set(ww, "StoredAmmo", Value::Int(30));
+        let shrink = w.modifier(&c, PRE, -4.0);
+        add(&mut w, clip, Some(ww), shrink);
+        assert_eq!(w.get(ww, "ClipSize"), Value::Int(8));
+        assert_eq!(w.get(ww, "ReloadCnt"), Value::Int(8));
+        assert_eq!(
+            w.notified.last(),
+            Some(&(
+                ww,
+                "ClipSize".to_string(),
+                Notified::WeaponClipSize {
+                    before: 10,
+                    after: 8,
+                }
+            ))
+        );
     }
 
     #[test]
@@ -2119,26 +2163,39 @@ mod tests {
         check_modifier_chain(&sys, badass, gun, ProbeOp::Remove(m), &mut EvalCx::new(&mut w)).unwrap();
         assert_eq!(w.space.heap.committed_writes(), w0);
 
-        // 4. Currency: Add -> NotPorted, Remove -> NotWritable, SetBase -> NotPorted.
+        // 4. Currency: Remove -> NotWritable; Add/SetBase delegate to registered Currency resolver (on non-PRI gun ->
+        // NotWritable/false; when unregistered -> NotPorted).
         let currency = make_attr(&mut w, CURRENCY_CLASS, "Currency");
         let w0 = w.space.heap.committed_writes();
         assert_eq!(
-            not_yet(sys.add_modifier(currency, Some(gun), m, false, &mut EvalCx::new(&mut w)).unwrap_err()),
-            Missing::NotPorted
+            sys.add_modifier(currency, Some(gun), m, false, &mut EvalCx::new(&mut w)).unwrap(),
+            AddModifierOutcome::Refused(Refusal::NotWritable)
         );
         assert_eq!(
             sys.remove_modifier(currency, Some(gun), m, false, &mut EvalCx::new(&mut w)).unwrap(),
             RemoveModifierOutcome::Refused(Refusal::NotWritable)
         );
-        assert_eq!(
-            not_yet(set_base_in(&sys, currency, &[gun], 50.0, false, &mut EvalCx::new(&mut w)).unwrap_err()),
-            Missing::NotPorted
-        );
-        assert_eq!(
-            not_yet(check_modifier_chain(&sys, currency, gun, ProbeOp::Add, &mut EvalCx::new(&mut w)).unwrap_err()),
-            Missing::NotPorted
-        );
+        assert!(!set_base_in(&sys, currency, &[gun], 50.0, false, &mut EvalCx::new(&mut w)).unwrap());
+        check_modifier_chain(&sys, currency, gun, ProbeOp::Add, &mut EvalCx::new(&mut w)).unwrap();
         check_modifier_chain(&sys, currency, gun, ProbeOp::Remove(m), &mut EvalCx::new(&mut w)).unwrap();
+        let empty_sys = AttributeSystem::new_empty();
+        assert_eq!(
+            not_yet(empty_sys.add_modifier(currency, Some(gun), m, false, &mut EvalCx::new(&mut w)).unwrap_err()),
+            Missing::NotPorted
+        );
+        assert_eq!(
+            empty_sys.remove_modifier(currency, Some(gun), m, false, &mut EvalCx::new(&mut w)).unwrap(),
+            RemoveModifierOutcome::Refused(Refusal::NotWritable)
+        );
+        assert_eq!(
+            not_yet(set_base_in(&empty_sys, currency, &[gun], 50.0, false, &mut EvalCx::new(&mut w)).unwrap_err()),
+            Missing::NotPorted
+        );
+        assert_eq!(
+            not_yet(check_modifier_chain(&empty_sys, currency, gun, ProbeOp::Add, &mut EvalCx::new(&mut w)).unwrap_err()),
+            Missing::NotPorted
+        );
+        check_modifier_chain(&empty_sys, currency, gun, ProbeOp::Remove(m), &mut EvalCx::new(&mut w)).unwrap();
         assert_eq!(w.space.heap.committed_writes(), w0);
 
         // 5. ShopTimerRate: Add -> NotPorted, Remove -> NotPorted, SetBase -> false.

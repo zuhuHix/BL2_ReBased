@@ -149,6 +149,22 @@ fn engine_with(owners: Owners, attached: Attached) -> Vec<u8> {
     t.build()
 }
 
+/// A synthetic `WillowGame.upk` holding `IPlayerMaster`, `WillowPlayerController` (listing `IPlayerMaster` and
+/// declaring `MyWillowPawn`), and `WillowAIPawn` (declaring `PlayerMaster`).
+fn willow_game() -> Vec<u8> {
+    let mut t = ScriptToy::with_imports(&["Class", "ObjectProperty"]);
+    let engine = t.p.add_import("Core", "Package", 0, "Engine");
+    let object = t.p.add_import("Core", "Class", engine, "Object");
+    let pawn = t.p.add_import("Core", "Class", engine, "Pawn");
+    let player_controller = t.p.add_import("Core", "Class", engine, "PlayerController");
+    let master = real_class(&mut t, "IPlayerMaster", object, object, INTERFACE, &[]);
+    let wpc = real_class(&mut t, "WillowPlayerController", player_controller, object, 2, &[master]);
+    t.prop("Object", wpc, "MyWillowPawn", 0, object);
+    let ai_pawn = real_class(&mut t, "WillowAIPawn", pawn, object, 2, &[]);
+    t.prop("Object", ai_pawn, "PlayerMaster", 0, object);
+    t.build()
+}
+
 /// How the invented `ActorComponent` declares `bAttached`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Attached {
@@ -192,36 +208,38 @@ impl Env {
         ));
         let _ = std::fs::remove_dir_all(&dir);
         let engine = engine_with(owners, attached);
-        let defs =
-            DefStore::from_synthetic(&dir, &[("Engine.upk", engine.as_slice())], IdentityPolicy::FirstInScanOrder, mode)
-                .unwrap();
+        let willow = willow_game();
+        let defs = DefStore::from_synthetic(
+            &dir,
+            &[("Engine.upk", engine.as_slice()), ("WillowGame.upk", willow.as_slice())],
+            IdentityPolicy::FirstInScanOrder,
+            mode,
+        )
+        .unwrap();
         let mut vm = Vm::new(ObjectSpace::new(), defs, Rc::new(AttributeSystem::new_empty()), mode);
         vm.defs.code_mut().1.load(&PackageName::parse("Engine").unwrap()).unwrap();
+        vm.defs.code_mut().1.load(&PackageName::parse("WillowGame").unwrap()).unwrap();
         let class = |vm: &mut Vm, path: &str| vm.find_class(path).unwrap();
-        let (object, pawn, controller) =
+        let (object, _pawn, controller) =
             (class(&mut vm, "Engine.Object"), class(&mut vm, "Engine.Pawn"), class(&mut vm, "Engine.Controller"));
-        let player_controller = class(&mut vm, "Engine.PlayerController");
         let vehicle = class(&mut vm, "Engine.Vehicle");
+        let wpc = class(&mut vm, "WillowGame.WillowPlayerController");
+        let wai = class(&mut vm, "WillowGame.WillowAIPawn");
+        let master = class(&mut vm, "WillowGame.IPlayerMaster");
+        vm.resolve_interface_tables(wpc);
         let mind = vm.space.classes.define("GearboxFramework.GearboxMind", Some(controller), vec![]).unwrap();
         let my_pawn = PropertyDecl::new(vm.space.names.intern("MyWillowPawn"), PropKind::Object { class: object });
-        vm.space.classes.define("WillowGame.WillowMind", Some(mind), vec![my_pawn.clone()]).unwrap();
-        let player_master_prop =
-            PropertyDecl::new(vm.space.names.intern("PlayerMaster"), PropKind::Object { class: object });
+        vm.space.classes.define("WillowGame.WillowMind", Some(mind), vec![my_pawn]).unwrap();
         let my_vehicle_prop =
             PropertyDecl::new(vm.space.names.intern("MyVehicle"), PropKind::Object { class: object });
         let classes = &mut vm.space.classes;
-        let wpc = classes
-            .define("WillowGame.WillowPlayerController", Some(player_controller), vec![my_pawn])
-            .unwrap();
         classes.define("WillowGame.WillowPendingLevelPlayerController", Some(wpc), vec![]).unwrap();
-        let wai = classes.define("WillowGame.WillowAIPawn", Some(pawn), vec![player_master_prop]).unwrap();
         classes.define("WillowGame.WillowAICranePawn", Some(wai), vec![]).unwrap();
         classes.define("WillowGame.DeployableTurretActor", Some(wai), vec![]).unwrap();
         let wv = classes.define("WillowGame.WillowVehicle", Some(vehicle), vec![]).unwrap();
         classes.define("WillowGame.WillowVehicle_WheeledVehicle", Some(wv), vec![]).unwrap();
         classes.define("WillowGame.WillowVehicle_Turret", Some(wv), vec![]).unwrap();
         classes.define("WillowGame.WillowWeaponPawn", Some(vehicle), vec![my_vehicle_prop]).unwrap();
-        let master = classes.define("WillowGame.IPlayerMaster", Some(object), vec![]).unwrap();
         classes.define("Toy.IToyPlayerMasterChild", Some(master), vec![]).unwrap();
         classes.define("GearboxFramework.IAIInterface", Some(object), vec![]).unwrap();
         classes.define("WillowGame.IWeatherBehavior", Some(object), vec![]).unwrap();
@@ -451,8 +469,9 @@ fn a_question_asked_twice_gets_none_and_the_asker_goes_on() {
     assert!(!e.vm.interface_asked(pawn, e.iface), "the chain is unwound");
 }
 
-/// `WillowAIPawn` (and subclasses `WillowAICranePawn`, `DeployableTurretActor`): `Pawn`'s rule first; only when it
-/// declines and the asked class is exact `WillowGame.IPlayerMaster`, delegates to `PlayerMaster` when set (else none).
+/// `WillowAIPawn` (and subclasses `WillowAICranePawn`, `DeployableTurretActor`): per-class reentrancy guard on `this`
+/// across any interface, `Pawn`'s rule first; only when it declines and the asked class is exact
+/// `WillowGame.IPlayerMaster`, forwards `PlayerMaster.QueryInterface(IPlayerMaster)` when set (else none).
 #[test]
 fn willow_ai_pawn_delegates_i_player_master_to_player_master() {
     for path in ["WillowGame.WillowAIPawn", "WillowGame.WillowAICranePawn", "WillowGame.DeployableTurretActor"] {
@@ -487,14 +506,62 @@ fn willow_ai_pawn_delegates_i_player_master_to_player_master() {
         e2.answers("Engine.ToyAnsweringController", None);
         assert_eq!(e2.vm.query_interface(pawn2, master2).unwrap(), None, "{path}: declining PlayerMaster -> None");
     }
-    // Unloaded PlayerMaster -> NotPorted without loading.
+    // Unloaded PlayerMaster -> NotPorted without loading; non-IPlayerMaster never reads it.
     let mut e = Env::new(ParityMode::Off);
     let master = e.vm.find_class("WillowGame.IPlayerMaster").unwrap();
     let (lazy, _) = lazy_handles(&mut e);
-    let pawn = e.make("WillowGame.WillowAIPawn", "AIPawnLazy");
-    e.link(pawn, "PlayerMaster", lazy);
-    not_ported(e.vm.query_interface(pawn, master), "goes to its PlayerMaster, an unloaded");
+    let pawn_lazy = e.make("WillowGame.WillowAIPawn", "AIPawnLazy");
+    e.link(pawn_lazy, "PlayerMaster", lazy);
+    assert_eq!(e.ask(pawn_lazy).unwrap(), None, "non-IPlayerMaster never reads unloaded PlayerMaster");
+    assert!(e.vm.defs.is_unloaded(&e.vm.space, lazy), "PlayerMaster stays unloaded for non-IPlayerMaster");
+    not_ported(e.vm.query_interface(pawn_lazy, master), "goes to its PlayerMaster, an unloaded");
     assert!(e.vm.defs.is_unloaded(&e.vm.space, lazy), "PlayerMaster stays unloaded");
+
+    // PlayerMaster set to a WillowPlayerController (implements IPlayerMaster), plain Object declining,
+    // and self-cycle / 2-node mutual cycle breaking cleanly.
+    let pawn = e.make("WillowGame.WillowAIPawn", "AIPawn_0");
+    let child_iface = e.vm.find_class("Toy.IToyPlayerMasterChild").unwrap();
+    let player = e.make("WillowGame.WillowPlayerController", "PlayerMaster_0");
+    e.link(pawn, "PlayerMaster", player);
+    assert_eq!(e.vm.query_interface(pawn, master).unwrap(), Some(player));
+    assert_eq!(e.ask(pawn).unwrap(), None, "non-IPlayerMaster ignores PlayerMaster");
+    assert_eq!(e.vm.query_interface(pawn, child_iface).unwrap(), None, "exact IPlayerMaster only");
+
+    let plain = e.make("Engine.Object", "Plain_0");
+    e.link(pawn, "PlayerMaster", plain);
+    assert_eq!(e.vm.query_interface(pawn, master).unwrap(), None);
+
+    e.link(pawn, "PlayerMaster", pawn);
+    assert_eq!(e.vm.query_interface(pawn, master).unwrap(), None, "self-cycle breaks cleanly");
+    let peer = e.make("WillowGame.WillowAIPawn", "AIPawn_1");
+    e.link(pawn, "PlayerMaster", peer);
+    e.link(peer, "PlayerMaster", pawn);
+    assert_eq!(e.vm.query_interface(pawn, master).unwrap(), None, "mutual cycle breaks cleanly");
+
+    // Per-class reentrancy guard breaks cycles across DIFFERENT interfaces on the same WillowAIPawn:
+    // while pawn is answering IToyThing, its controller asks pawn for IPlayerMaster (even with a valid PlayerMaster).
+    let mut e2 = Env::new(ParityMode::Off);
+    let pawn2 = e2.make("WillowGame.WillowAIPawn", "AIPawn_Reent");
+    let player2 = e2.make("WillowGame.WillowPlayerController", "PlayerMaster_Reent");
+    let master_iface2 = e2.vm.find_class("WillowGame.IPlayerMaster").unwrap();
+    e2.link(pawn2, "PlayerMaster", player2);
+    let ctrl2 = e2.make("Engine.ToyAnsweringController", "CrossIfaceController");
+    e2.link(pawn2, "Controller", ctrl2);
+    let inner = Rc::new(RefCell::new(Vec::new()));
+    let seen = inner.clone();
+    let ctrl_class = e2.vm.find_class("Engine.ToyAnsweringController").unwrap();
+    e2.vm
+        .register_interface_rule(
+            ctrl_class,
+            Rc::new(move |vm: &mut Vm, _this, _iface| {
+                let back = vm.query_interface(pawn2, master_iface2)?;
+                seen.borrow_mut().push(back);
+                Ok(None)
+            }),
+        )
+        .unwrap();
+    assert_eq!(e2.ask(pawn2).unwrap(), None);
+    assert_eq!(*inner.borrow(), [None], "reentrancy on WillowAIPawn breaks across interfaces");
 }
 
 /// `WillowVehicle` (and subclasses): `IAnimBehavior` -> `Mesh` shortcut, AI-controlled `IAIInterface` -> `Controller`

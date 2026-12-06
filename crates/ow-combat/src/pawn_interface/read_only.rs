@@ -1,7 +1,8 @@
 //! Owner: lane IMPL-GEARBOXMIND-QUERYINTERFACE (decision 2026-11-19-238), completed by lane IMPL-PAWN-INTERFACE-GAPS
 //! (decision 2026-12-05-59). Read-only `QueryInterface` rules for `Engine.Controller`, `WillowGame.WillowMind`,
 //! `WillowGame.WillowPlayerController`, `Engine.Pawn`, `WillowGame.WillowAIPawn`, `WillowGame.WillowVehicle`,
-//! `WillowGame.WillowWeaponPawn`, and `Engine.ActorComponent` in `ParityMode::Off`. AI-assisted (Antigravity).
+//! `WillowGame.WillowWeaponPawn`, `Engine.ActorComponent`, and `WillowGame.ActionSkill` in `ParityMode::Off`.
+//! AI-assisted (Antigravity).
 //!
 //! **Clean room.** Implemented from `docs/verification/NATIVE_PAWN_INTERFACE_GAPS.md` (decision `2026-12-05-57`),
 //! `docs/verification/NATIVE_GEARBOXMIND_QUERYINTERFACE.md`, and `docs/verification/NATIVE_PAWN_AI_INTERFACE.md`
@@ -12,9 +13,9 @@
 //! `NotYet { NotRead }`):
 //! - Every rule takes `&Vm` and writes, loads, and draws nothing.
 //! - Each rule (`ActorComponent`, `Controller`, `WillowPlayerController`, `Pawn`, `WillowAIPawn`, `WillowVehicle`,
-//!   `WillowWeaponPawn`) carries its own distinct per-object repeat guard tag on `InterfaceAsking.marks`, so a
-//!   re-entrant callback back to the same object for any interface returns none immediately, while subclass fallbacks
-//!   into superclass rules run normally.
+//!   `WillowWeaponPawn`, `ActionSkill`) carries its own distinct per-object repeat guard tag on `InterfaceAsking.marks`,
+//!   so a re-entrant callback back to the same object for any interface returns none immediately, while subclass
+//!   fallbacks into superclass rules run normally.
 //! - Unloaded definition handles and undefined/unresolved interface layouts are port-boundary refusals of kind
 //!   `NotYet { NotPorted }`.
 
@@ -28,10 +29,11 @@ use ow_vm::api::{InterfaceAsking, ReadOnlyInterfaceRuleFn, Vm};
 use ow_vm::error::VmError;
 
 use super::{
-    ACTOR_COMPONENT, AI_COMPONENT, AI_INTERFACE, AI_INTERFACE_LEAF, ANIM_BEHAVIOR_LEAF, BALANCED_ACTOR_INTERFACE,
-    COMPONENT_UNIT, GAPS_RECORD, PLAYER_MASTER_INTERFACE, VEHICLE, WEATHER_BEHAVIOR_INTERFACE,
-    WILLOW_PLAYER_CONTROLLER, WILLOW_VEHICLE, WILLOW_WEAPON_PAWN, check_skipped, class_derives_from, is_unloaded_obj,
-    object_path, owner_declaration_read_only, read_component_owner, require_defined_class, unowned_ai_component,
+    ACTION_SKILL, ACTION_SKILL_RECORD, ACTOR_COMPONENT, AI_COMPONENT, AI_INTERFACE, AI_INTERFACE_LEAF,
+    ANIM_BEHAVIOR_LEAF, BALANCED_ACTOR_INTERFACE, COMPONENT_UNIT, GAPS_RECORD, PLAYER_MASTER_INTERFACE, VEHICLE,
+    WEATHER_BEHAVIOR_INTERFACE, WILLOW_PLAYER_CONTROLLER, WILLOW_VEHICLE, WILLOW_WEAPON_PAWN, WORLD_BODY_INTERFACE,
+    action_skill_pawn_field, check_skipped, class_derives_from, is_unloaded_obj, object_path,
+    owner_declaration_read_only, read_component_owner, require_defined_class, unowned_ai_component,
 };
 
 /// The original controller-query analyst note.
@@ -49,9 +51,12 @@ const GUARD_COMPONENT: &str = "ActorComponent.QueryInterface";
 const GUARD_CONTROLLER: &str = "Controller.QueryInterface";
 const GUARD_WILLOW_PC: &str = "WillowPlayerController.QueryInterface";
 const GUARD_PAWN: &str = "Pawn.QueryInterface";
-const GUARD_WILLOW_AI_PAWN: &str = "WillowAIPawn.QueryInterface";
+/// Per-class reentrancy guard for `WillowAIPawn.QueryInterface` (keyed by `this` across any interface, UNVERIFIED).
+const WILLOW_AI_PAWN_GUARD: &str = "WillowAIPawn.QueryInterface";
 const GUARD_WILLOW_VEHICLE: &str = "WillowVehicle.QueryInterface";
 const GUARD_WILLOW_WEAPON_PAWN: &str = "WillowWeaponPawn.QueryInterface";
+/// The repeat-guard tag of `ActionSkill`'s rule, keyed by the action skill alone (independent of interface).
+const GUARD_ACTION_SKILL: &str = "ActionSkill.QueryInterface";
 
 /// `this`'s read-only answer to `QueryInterface(iface)`, the entry a caller in Rust uses: `None` is a caller error
 /// (`VmError::Script`; the script native returns None before any rule runs).
@@ -425,29 +430,79 @@ pub fn pawn_read_only(
     })
 }
 
-/// `WillowAIPawn`'s rule read-only (`NATIVE_PAWN_INTERFACE_GAPS.md` §4.1, UNVERIFIED in game): `Pawn`'s rule, then
-/// for exact `WillowGame.IPlayerMaster`, delegates to `PlayerMaster` when set.
+/// `WillowAIPawn`'s rule read-only (`NATIVE_PAWN_INTERFACE_GAPS.md` §4.1 &
+/// `NATIVE_COMBAT_MUSIC_KILL_BOOKKEEPING_AND_OPINION.md` §5.1, UNVERIFIED in game): per-class reentrancy guard on
+/// `pawn`, `Pawn`'s rule first, then for exact `WillowGame.IPlayerMaster`, forwards `PlayerMaster.QueryInterface` when
+/// `PlayerMaster` is non-`None`.
 pub fn willow_ai_pawn_read_only(
     vm: &Vm,
     asking: &mut InterfaceAsking,
     pawn: ObjRef,
     iface: ClassId,
 ) -> Result<Option<ObjRef>, VmError> {
-    if asking.marks.contains(&(GUARD_WILLOW_AI_PAWN, pawn)) {
+    if asking.marks.contains(&(WILLOW_AI_PAWN_GUARD, pawn)) || super::willow_ai_pawn_is_asking(pawn) {
         return Ok(None);
     }
     defined_interface(vm, iface)?;
-    with_guard(asking, GUARD_WILLOW_AI_PAWN, pawn, |asking| {
+    let Some(_guard) = super::WillowAiPawnGuard::enter(pawn) else {
+        return Ok(None);
+    };
+    with_guard(asking, WILLOW_AI_PAWN_GUARD, pawn, |asking| {
         if let Some(answer) = pawn_read_only(vm, asking, pawn, iface)? {
             return Ok(Some(answer));
         }
         if class_path(vm, iface).eq_ignore_ascii_case(PLAYER_MASTER_INTERFACE)
-            && let Some(master) = field(vm, pawn, "PlayerMaster", "a pawn")?
+            && let Some(master) = stepped(field(vm, pawn, "PlayerMaster", "a pawn"), vm, iface, "its PlayerMaster")?
         {
             return ask(vm, asking, master, iface, "a pawn", "its PlayerMaster");
         }
         Ok(None)
     })
+}
+
+/// `WillowGame.ActionSkill`'s rule read-only (`NATIVE_HOLDS_AND_FUNC_NAME_GAPS.md` §3.2, UNVERIFIED in game):
+/// per-action-skill repeat guard (`GUARD_ACTION_SKILL`), plain `Object` answer (`own_answer`), then if `iface` derives
+/// from `Engine.IWorldBody` or `own_answer` is none, reads `MyWillowPawn` and delegates to it when set (overriding
+/// `own_answer`, none included), else returns `own_answer`.
+pub fn action_skill_read_only(
+    vm: &Vm,
+    asking: &mut InterfaceAsking,
+    skill: ObjRef,
+    iface: ClassId,
+) -> Result<Option<ObjRef>, VmError> {
+    if asking.marks.contains(&(GUARD_ACTION_SKILL, skill)) {
+        return Ok(None);
+    }
+    defined_interface(vm, iface)?;
+    with_guard(asking, GUARD_ACTION_SKILL, skill, |asking| action_skill_read_only_body(vm, asking, skill, iface))
+}
+
+fn action_skill_read_only_body(
+    vm: &Vm,
+    asking: &mut InterfaceAsking,
+    skill: ObjRef,
+    iface: ClassId,
+) -> Result<Option<ObjRef>, VmError> {
+    let own_answer = vm.plain_interface_read_only(skill, iface)?;
+    let is_world_body = class_derives_from(vm, iface, WORLD_BODY_INTERFACE);
+    if !is_world_body && own_answer.is_some() {
+        return Ok(own_answer);
+    }
+    let Some(pawn) = action_skill_pawn_field(vm, skill)? else {
+        return Ok(own_answer);
+    };
+    if is_unloaded_obj(vm, pawn)? {
+        let p_class = vm.space.heap.get(pawn).map(|x| class_path(vm, x.class)).unwrap_or_default();
+        return Err(NotYet::not_ported(
+            format!(
+                "ActionSkill.QueryInterface({}) goes to its MyWillowPawn, an unloaded {p_class}",
+                class_path(vm, iface)
+            ),
+            ACTION_SKILL_RECORD,
+        )
+        .into());
+    }
+    ask(vm, asking, pawn, iface, "an action skill", "its MyWillowPawn")
 }
 
 /// `WillowVehicle`'s rule read-only (`NATIVE_PAWN_INTERFACE_GAPS.md` §4.2, UNVERIFIED in game).
@@ -515,8 +570,9 @@ pub fn willow_weapon_pawn_read_only(
     })
 }
 
-/// The classes a harness set-up resolves for the rules (`NATIVE_PAWN_INTERFACE_GAPS.md` §5.2).
-pub const SETUP_CLASSES: [&str; 14] = [
+/// The classes a harness set-up resolves for the rules (`NATIVE_PAWN_INTERFACE_GAPS.md` §5.2 &
+/// `NATIVE_HOLDS_AND_FUNC_NAME_GAPS.md` §3.2).
+pub const SETUP_CLASSES: [&str; 16] = [
     AI_INTERFACE,
     PLAYER_MASTER_INTERFACE,
     "GearboxFramework.IRuleEngineOwner",
@@ -531,6 +587,8 @@ pub const SETUP_CLASSES: [&str; 14] = [
     WILLOW_PLAYER_CONTROLLER,
     WILLOW_VEHICLE,
     WILLOW_WEAPON_PAWN,
+    ACTION_SKILL,
+    WORLD_BODY_INTERFACE,
 ];
 
 /// The object fields the set-up follows from its roots to find the objects the rules can ask.

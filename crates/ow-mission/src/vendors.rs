@@ -21,11 +21,13 @@
 //!   `loot_pools.expand` (`ow_items::pools::expand`, W4-POOLS' port) and flattened into its leaf balances with their
 //!   expected count per firing, sorted by count then path, counts rounded to 6 places. The tool's reading, not the
 //!   game's.
-//! - [`ParityMode::Off`]: how a machine fills its 30 slots (`WillowVendingMachine.GenerateInventory`, native) is not
-//!   read, so [`generate_inventory`] is `NotYet`. What is settled is the input: the attachments the balance names.
-//!   [`roll_attachment`] fires one attachment's pool once through W4-POOLS' Off-mode roll
-//!   (`ow_items::pools::roll_pool`), with no variance formula (the machine's is not read); it is a building block for
-//!   the native once read, not the shelf.
+//! - [`ParityMode::Off`]: `WillowVendingMachine.GenerateInventory` ([`generate_inventory`],
+//!   `NATIVE_MISSION_VENDORS_AND_ATTR_RESOLVER_GAPS.md` §3.1, UNVERIFIED in game) runs the two-phase attachment roll:
+//!   phase 1 rolls `Inventory` attachments with `(rand() as f32) * (1.0f32 / 32767.0f32) <= prob` (when `prob > 0.0`)
+//!   into up to 30 (`SHELF_SLOTS`) shelf slots with no deduplication, filtering completed mission items and discarding
+//!   overflow; phase 2 rolls `FeaturedItem` under optional temporary `FeaturedItemGameStage` /
+//!   `FeaturedItemAwesomeLevel` overrides (restored immediately), filtering entry 0 and discarding extras.
+//!   [`roll_attachment`] remains available to roll a single attachment directly.
 //!
 //! **Prices.**
 //! - The shop's price of an item, `trunc(value * markup)` in single precision, where `value` is the item's monetary
@@ -36,11 +38,11 @@
 //!   live ([`Markup::SANCTUARY_LIVE`]; the packages hold no value for them). The featured item's price is script
 //!   (`WillowVendingMachine.GetFeaturedItem`: a fixed cost when `FixedFeaturedItemCost` is above 0, else the item's
 //!   monetary value times the featured markup evaluated with the item as the source, truncated, then capped by
-//!   `WillowInventory.GetCappedCurrencyAmount`, a native not read here, so [`shop_price`] applies no cap). The stock
-//!   price is the native `GetSellingPriceForInventory`, not read; the live rows fit the same arithmetic.
+//!   `WillowInventory.GetCappedCurrencyAmount`, [`capped_currency_amount`]).
 //! - Buy-back is script (`WillowVendingMachineBase.GetBuyBackList`): the item's own monetary value, no markup.
-//! - The price paid when the player sells is not read ([`sell_price`] is `NotYet`): the same native quote asked live
-//!   about the player's backpack returned the buy formula (VENDORS.md section 3).
+//! - The price paid when the player sells ([`sell_price`], [`sell_price_for_quantity`],
+//!   `NATIVE_MISSION_VENDORS_AND_ATTR_RESOLVER_GAPS.md` §3.2, UNVERIFIED in game) is exact `MonetaryValue` per unit
+//!   (`MonetaryValue * Quantity` for stacks) with no level multiplier or vendor discount.
 //! - Whether an item can be bought is script (`WillowVendingMachineBase.GetItemStatus`), in this order: no backpack
 //!   room (its space requirement is above 0 and the unreadied count plus it exceeds the maximum), then not enough of
 //!   the item's currency (`price > GetCurrencyOnHand`), then an item used at once that the pawn cannot use (ammo on a
@@ -48,15 +50,20 @@
 //!
 //! **The shop reset.** `WillowGameInfo.PostBeginPlay` (script) starts the countdown at `MinutesBetweenShopResets * 60`
 //! seconds ([`reset_interval_seconds`]; the class default read 20 minutes live) and sends it to the replication info
-//! with the `ShopTimerRate` attribute. What counts it down and resets the machines (`ResetInventory`, script, which
-//! clears the shelf, calls `GenerateInventory` and stamps `LastInventoryResetTime`) is native and not read:
-//! [`reset_countdown`] is `NotYet`. `ShopResetCost` is 0 in the class default.
+//! with the `ShopTimerRate` attribute. Native countdown and reset ([`reset_countdown`], [`tick_shop_reset`],
+//! [`client_reset_countdown`], `NATIVE_MISSION_VENDORS_AND_ATTR_RESOLVER_GAPS.md` §3.3, UNVERIFIED in game) subtract
+//! `ShopTimerRate * DeltaSeconds`, replicate truncated seconds every 10 scaled seconds, defer at `0.0` while any
+//! player is shopping (`bIsShopping`), and otherwise reset shops and reload `MinutesBetweenShopResets * 60.0`.
+//! `ShopResetCost` is 0 in the class default.
 
 use std::path::Path;
 use std::sync::Arc;
 
+use ow_attr::api::InitData;
+use ow_balance::types::{AwesomeLevel, GameStage};
 use ow_core::num::trunc_i32;
-use ow_core::{DetMap, NotYet, ParityMode};
+use ow_core::rand::CrtStream;
+use ow_core::{DetMap, NotYet, ObjectPath, ParityMode};
 use ow_defs::identity::Census;
 use ow_items::ItemError;
 use ow_items::pools::{
@@ -452,14 +459,186 @@ pub fn listing(
 // Off mode: the shelf and one attachment's roll
 // ---------------------------------------------------------------------------------------------------------------
 
-/// `WillowVendingMachine.GenerateInventory` (native, not read): how a machine fills its shelf from its attachments.
-pub fn generate_inventory(_machine: &Machine) -> Result<Vec<PoolDrop>, VendorError> {
-    Err(NotYet::not_read(
-        "WillowVendingMachine.GenerateInventory: how a machine fills its 30 shelf slots and picks the featured item \
-         from its attachments (VENDORS.md section 2, NATIVE_LOOT.md Not read yet)",
-        RECORD,
-    )
-    .into())
+/// Single-precision reciprocal `1.0f32 / 32767.0f32` (`3.051850945e-5`) used by `WillowVendingMachine.GenerateInventory`
+/// for attachment probability rolls (`NATIVE_MISSION_VENDORS_AND_ATTR_RESOLVER_GAPS.md` §3.1, UNVERIFIED in game).
+const RECIP_32767: f32 = 1.0f32 / 32767.0f32;
+
+/// Options for [`generate_inventory`] (`NATIVE_MISSION_VENDORS_AND_ATTR_RESOLVER_GAPS.md` §3.1, UNVERIFIED in game).
+pub struct GenerateInventoryOptions<'a> {
+    /// Whether the machine's `Loot` table contained an `InventoryConfigurationName` entry. When `false`,
+    /// `GenerateInventory` returns immediately without rolling shelf stock or featured item.
+    pub has_inventory_config: bool,
+    /// Optional temporary `FeaturedItemGameStage` override (truncated `i32`) applied during Phase 2 and restored
+    /// immediately afterwards.
+    pub featured_stage: Option<i32>,
+    /// Optional temporary `FeaturedItemAwesomeLevel` override (truncated `i32`) applied during Phase 2 and restored
+    /// immediately afterwards.
+    pub featured_awesome_level: Option<i32>,
+    /// Optional filter returning `true` for a spawned `MissionItemDefinition` whose linked mission objective is
+    /// already complete (destroyed and skipped without advancing the shelf slot or populating the featured slot).
+    pub is_completed_mission_item: Option<&'a dyn Fn(&PoolDrop) -> bool>,
+}
+
+impl Default for GenerateInventoryOptions<'_> {
+    fn default() -> Self {
+        GenerateInventoryOptions {
+            has_inventory_config: true,
+            featured_stage: None,
+            featured_awesome_level: None,
+            is_completed_mission_item: None,
+        }
+    }
+}
+
+/// Output of [`generate_inventory`] (`NATIVE_MISSION_VENDORS_AND_ATTR_RESOLVER_GAPS.md` §3.1, UNVERIFIED in game).
+#[non_exhaustive]
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct GeneratedInventory {
+    /// Up to [`SHELF_SLOTS`] (30) shelf items in attachment roll order, with no deduplication.
+    pub shelf: Vec<PoolDrop>,
+    /// Featured item (Item of the Day), if Phase 2 produced a surviving entry 0.
+    pub featured: Option<PoolDrop>,
+    /// Overflow shelf drops beyond [`SHELF_SLOTS`] (30) destroyed after filling the shelf.
+    pub shelf_overflow: usize,
+    /// Extra featured drops beyond entry 0 destroyed after setting the featured item.
+    pub featured_overflow: usize,
+    /// Drops destroyed by the completed-`MissionItemDefinition` filter.
+    pub filtered_mission_items: usize,
+}
+
+fn eval_attachment_probability(prob: &Pv, cx: &mut RollCx) -> Result<f32, VendorError> {
+    if matches!(prob, Pv::Null) {
+        return Ok(0.0);
+    }
+    let number = |v: &Pv, default: f32| -> Result<f32, VendorError> {
+        match v {
+            Pv::Null => Ok(default),
+            other => other
+                .number()
+                .map(|x| x as f32)
+                .ok_or_else(|| VendorError::Data(format!("PoolProbability field expected a number, got {}", other.to_json()))),
+        }
+    };
+    let find_opt = |v: &Pv, cx: &mut RollCx| -> Result<Option<ow_object::ids::ObjRef>, VendorError> {
+        let Some(path_str) = v.as_str().filter(|s| !s.is_empty() && *s != "None") else {
+            return Ok(None);
+        };
+        if let Some(&obj) = cx.known.get(path_str) {
+            return Ok(Some(obj));
+        }
+        let path = ObjectPath::parse(path_str)
+            .map_err(|e| VendorError::Data(format!("PoolProbability reference {path_str}: {e}")))?;
+        let parts = cx.eval.world.parts();
+        let Some(defs) = parts.defs else {
+            return Err(VendorError::Data(format!(
+                "PoolProbability reference {path_str} requires a definition store"
+            )));
+        };
+        defs.find(parts.space, &path)
+            .map_err(|e| VendorError::Data(format!("PoolProbability reference {path_str}: {e}")))
+    };
+    let data = InitData {
+        base_value_constant: number(prob.at("BaseValueConstant"), 0.0)?,
+        base_value_attribute: find_opt(prob.at("BaseValueAttribute"), cx)?,
+        initialization_definition: find_opt(prob.at("InitializationDefinition"), cx)?,
+        base_value_scale_constant: number(prob.at("BaseValueScaleConstant"), 1.0)?,
+    };
+    let sys = cx.sys;
+    let source = cx.item;
+    sys.evaluate_init(&data, source, None, &mut cx.eval)
+        .map_err(|e| VendorError::Item(e.into()))
+}
+
+fn roll_attachments(
+    attachments: &[Attachment],
+    pools: &PoolData,
+    reg: &Registry,
+    cx: &mut RollCx,
+) -> Result<Vec<PoolDrop>, VendorError> {
+    let mut spawned = Vec::new();
+    for att in attachments {
+        let r = cx
+            .eval
+            .world
+            .rng(CrtStream::LootPool)
+            .map_err(|e| VendorError::Item(e.into()))?
+            .rand15();
+        let roll = f32::from(r) * RECIP_32767;
+        let prob = eval_attachment_probability(&att.probability, cx)?;
+        if prob > 0.0 && roll <= prob {
+            let path = ObjectPath::parse(&att.pool)
+                .map_err(|e| VendorError::Data(format!("{}: {e}", att.pool)))?;
+            let drops = roll_pool(pools, Some(reg), &path, &PoolRequest::for_mode(cx.mode), cx)?;
+            spawned.extend(drops);
+        }
+    }
+    Ok(spawned)
+}
+
+/// `WillowVendingMachine.GenerateInventory` (`NATIVE_MISSION_VENDORS_AND_ATTR_RESOLVER_GAPS.md` §3.1, UNVERIFIED in
+/// game): two-phase Off-mode attachment roll with 30-slot shelf cap, no deduplication, temporary featured-item
+/// stage/awesome-level overrides, completed-mission-item filter, and overflow discard.
+pub fn generate_inventory(
+    machine: &Machine,
+    pools: &PoolData,
+    reg: &Registry,
+    cx: &mut RollCx,
+    options: &GenerateInventoryOptions<'_>,
+) -> Result<GeneratedInventory, VendorError> {
+    if cx.mode != ParityMode::Off {
+        return Err(VendorError::WrongMode {
+            call: "vendors::generate_inventory (WillowVendingMachine.GenerateInventory)",
+            mode: cx.mode,
+        });
+    }
+    if !options.has_inventory_config {
+        return Ok(GeneratedInventory::default());
+    }
+    let mut out = GeneratedInventory::default();
+    let is_filtered = |drop: &PoolDrop| options.is_completed_mission_item.is_some_and(|f| f(drop));
+
+    // Phase 1: roll InventoryConfigurationName attachments into up to SHELF_SLOTS (30) slots.
+    let shelf_rolls = roll_attachments(&machine.inventory, pools, reg, cx)?;
+    for drop in shelf_rolls {
+        if out.shelf.len() < SHELF_SLOTS {
+            if is_filtered(&drop) {
+                out.filtered_mission_items += 1;
+            } else {
+                out.shelf.push(drop);
+            }
+        } else {
+            out.shelf_overflow += 1;
+        }
+    }
+
+    // Phase 2: roll FeaturedItemConfigurationName with optional temporary stage / awesome-level overrides.
+    if !machine.featured.is_empty() {
+        let featured_rolls = if options.featured_stage.is_some() || options.featured_awesome_level.is_some() {
+            let mut override_snap = *cx.balance;
+            if let Some(stage) = options.featured_stage {
+                override_snap.stage = GameStage(stage);
+            }
+            if let Some(awesome) = options.featured_awesome_level {
+                override_snap.awesome = AwesomeLevel::new(awesome);
+            }
+            cx.with_balance(&override_snap, |temp_cx| {
+                roll_attachments(&machine.featured, pools, reg, temp_cx)
+            })?
+        } else {
+            roll_attachments(&machine.featured, pools, reg, cx)?
+        };
+        let mut iter = featured_rolls.into_iter();
+        if let Some(first) = iter.next() {
+            if is_filtered(&first) {
+                out.filtered_mission_items += 1;
+            } else {
+                out.featured = Some(first);
+            }
+            out.featured_overflow = iter.count();
+        }
+    }
+
+    Ok(out)
 }
 
 /// One firing of one attachment's pool through W4-POOLS' Off-mode roll (`ow_items::pools::roll_pool`), at the roll
@@ -538,14 +717,30 @@ pub fn shop_price(monetary_value: i32, factor: f32) -> Result<i32, VendorError> 
     Ok(price)
 }
 
-/// The price the shop pays when the player sells (not read; VENDORS.md section 3).
-pub fn sell_price(_monetary_value: i32, _item_level: i32) -> Result<i32, VendorError> {
-    Err(NotYet::not_read(
-        "the price a shop pays for the player's item (GetSellingPriceForInventory on the player's own item answered \
-         the buy formula live; no sale was observed)",
-        RECORD,
-    )
-    .into())
+/// `WillowInventory.GetCappedCurrencyAmount(currency, amount)` (`NATIVE_MISSION_VENDORS_AND_ATTR_RESOLVER_GAPS.md`
+/// §3.2 and §4.2, UNVERIFIED in game): returns `0` for `currency > 12`, otherwise caps above at `99_999_999` (Credits),
+/// `500` (Eridium), or `999` (currencies `2..=12`), without clamping negative inputs up to `0`.
+pub fn capped_currency_amount(currency: u8, amount: i32) -> i32 {
+    match currency {
+        0 => amount.min(99_999_999),
+        1 => amount.min(500),
+        2..=12 => amount.min(999),
+        _ => 0,
+    }
+}
+
+/// The price the shop pays per unit when the player sells (`NATIVE_MISSION_VENDORS_AND_ATTR_RESOLVER_GAPS.md` §3.2,
+/// UNVERIFIED in game): exact `MonetaryValue` with no level multiplier, markup, or vendor discount.
+pub fn sell_price(monetary_value: i32, _item_level: i32) -> Result<i32, VendorError> {
+    Ok(monetary_value)
+}
+
+/// The total payout when the player sells `quantity` stacked units (`Inv.GetMonetaryValue() * Quantity`;
+/// `NATIVE_MISSION_VENDORS_AND_ATTR_RESOLVER_GAPS.md` §3.2, UNVERIFIED in game). Refuses `i32` overflow.
+pub fn sell_price_for_quantity(monetary_value: i32, quantity: i32) -> Result<i32, VendorError> {
+    monetary_value
+        .checked_mul(quantity)
+        .ok_or_else(|| VendorError::Data(format!("sell price overflow: {monetary_value} x {quantity}")))
 }
 
 /// The first shop countdown, in seconds: `MinutesBetweenShopResets * 60` in single precision
@@ -554,14 +749,179 @@ pub fn reset_interval_seconds(minutes_between_resets: f32) -> f32 {
     minutes_between_resets * 60.0
 }
 
-/// What counts the shop countdown down and resets the machines (native, not read).
-pub fn reset_countdown(_seconds_until_reset: f32, _dt: f32) -> Result<f32, VendorError> {
-    Err(NotYet::not_read(
-        "the shop countdown (WillowGameInfo's SecondsUntilShopsReset and ShopTimerRate are set by script; what counts \
-         them down and calls ResetInventory on the machines is native)",
-        RECORD,
-    )
-    .into())
+/// Simple shop countdown decrement at rate `1.0`, clamped at `0.0` (matches non-authority client countdown and
+/// authority decrement before reset/reload; `NATIVE_MISSION_VENDORS_AND_ATTR_RESOLVER_GAPS.md` §3.3, UNVERIFIED in game).
+/// For the full authority resend/deferral/reload state machine, see [`tick_shop_reset`].
+pub fn reset_countdown(seconds_until_reset: f32, dt: f32) -> Result<f32, VendorError> {
+    client_reset_countdown(seconds_until_reset, 1.0, dt)
+}
+
+/// Non-authority client countdown (`WillowGameReplicationInfo` tick, `Role != ROLE_Authority`;
+/// `NATIVE_MISSION_VENDORS_AND_ATTR_RESOLVER_GAPS.md` §3.3, UNVERIFIED in game):
+/// `max(seconds_until_reset - shop_timer_rate * dt, 0.0)` in single precision.
+pub fn client_reset_countdown(seconds_until_reset: f32, shop_timer_rate: f32, dt: f32) -> Result<f32, VendorError> {
+    if !(seconds_until_reset.is_finite() && shop_timer_rate.is_finite() && dt.is_finite()) {
+        return Err(VendorError::Data(format!(
+            "non-finite shop countdown input: seconds={seconds_until_reset}, rate={shop_timer_rate}, dt={dt}"
+        )));
+    }
+    if dt < 0.0 || shop_timer_rate < 0.0 {
+        return Err(VendorError::Data(format!(
+            "negative shop countdown rate or dt: rate={shop_timer_rate}, dt={dt}"
+        )));
+    }
+    let scaled_dt = shop_timer_rate * dt;
+    if !scaled_dt.is_finite() {
+        return Err(VendorError::Data(format!(
+            "shop countdown step overflowed f32: rate={shop_timer_rate}, dt={dt}"
+        )));
+    }
+    let next = seconds_until_reset - scaled_dt;
+    if !next.is_finite() {
+        return Err(VendorError::Data(format!(
+            "shop countdown arithmetic overflowed f32: seconds={seconds_until_reset}, step={scaled_dt}"
+        )));
+    }
+    Ok(next.max(0.0))
+}
+
+/// Authority shop-reset timer state (`WillowGameInfo.SecondsUntilShopsReset`, `SecondsUntilShopTimerResend`, and
+/// `WillowGameReplicationInfo.SecondsUntilShopsReset`; `NATIVE_MISSION_VENDORS_AND_ATTR_RESOLVER_GAPS.md` §3.3,
+/// UNVERIFIED in game).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ShopResetState {
+    pub seconds_until_reset: f32,
+    pub seconds_until_resend: f32,
+    pub replicated_seconds: f32,
+}
+
+impl ShopResetState {
+    /// Initializes the countdown as `WillowGameInfo.PostBeginPlay` does (`minutes * 60.0`, resend interval `10.0`).
+    pub fn new(minutes_between_resets: f32) -> Self {
+        let initial = reset_interval_seconds(minutes_between_resets);
+        ShopResetState {
+            seconds_until_reset: initial,
+            seconds_until_resend: 10.0,
+            replicated_seconds: initial,
+        }
+    }
+}
+
+/// Outcome of one authority shop-reset tick ([`tick_shop_reset`]).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ShopResetTick {
+    pub state: ShopResetState,
+    /// `true` when the countdown reached `<= 0.0` with no player shopping, triggering `IShop.ResetInventory()`.
+    pub reset_fired: bool,
+    /// `true` when the countdown reached `<= 0.0` while at least one player had `bIsShopping == true` (clamped at 0).
+    pub deferred_by_shopping: bool,
+    /// `Some(seconds)` when `WillowGameReplicationInfo.SecondsUntilShopsReset` was updated and marked net-dirty.
+    pub replicated_update: Option<f32>,
+}
+
+/// Authority per-frame shop countdown tick (`WillowGameInfo` native tick helper;
+/// `NATIVE_MISSION_VENDORS_AND_ATTR_RESOLVER_GAPS.md` §3.3, UNVERIFIED in game):
+/// - Subtracts `shop_timer_rate * dt` in single precision.
+/// - While `> 0.0`, decrements `seconds_until_resend` and replicates truncated whole seconds every 10 scaled seconds.
+/// - At `<= 0.0`, defers at `0.0` while `any_player_shopping` is true; otherwise fires reset and reloads
+///   `minutes_between_resets * 60.0` with resend reset to `10.0`.
+pub fn tick_shop_reset(
+    mut state: ShopResetState,
+    shop_timer_rate: f32,
+    dt: f32,
+    minutes_between_resets: f32,
+    any_player_shopping: bool,
+) -> Result<ShopResetTick, VendorError> {
+    if !(state.seconds_until_reset.is_finite()
+        && state.seconds_until_resend.is_finite()
+        && state.replicated_seconds.is_finite()
+        && shop_timer_rate.is_finite()
+        && dt.is_finite()
+        && minutes_between_resets.is_finite())
+    {
+        return Err(VendorError::Data("non-finite shop reset tick input".into()));
+    }
+    if dt < 0.0 || shop_timer_rate < 0.0 || minutes_between_resets < 0.0 {
+        return Err(VendorError::Data(format!(
+            "negative shop reset tick parameter: rate={shop_timer_rate}, dt={dt}, minutes={minutes_between_resets}"
+        )));
+    }
+    let scaled_dt = shop_timer_rate * dt;
+    if !scaled_dt.is_finite() {
+        return Err(VendorError::Data(format!(
+            "shop reset step overflowed f32: rate={shop_timer_rate}, dt={dt}"
+        )));
+    }
+    let next_reset = state.seconds_until_reset - scaled_dt;
+    if !next_reset.is_finite() {
+        return Err(VendorError::Data(format!(
+            "shop reset countdown overflowed f32: seconds={}, step={scaled_dt}",
+            state.seconds_until_reset
+        )));
+    }
+    if next_reset > 0.0 {
+        let next_resend = state.seconds_until_resend - scaled_dt;
+        if !next_resend.is_finite() {
+            return Err(VendorError::Data(format!(
+                "shop reset resend countdown overflowed f32: resend={}, step={scaled_dt}",
+                state.seconds_until_resend
+            )));
+        }
+        let replicated_update = if next_resend <= 0.0 {
+            if next_reset >= 2_147_483_648.0 {
+                return Err(VendorError::Data(format!(
+                    "shop reset replicated seconds {next_reset} exceeds i32 range"
+                )));
+            }
+            let truncated = trunc_i32(next_reset) as f32;
+            state.seconds_until_resend = 10.0;
+            state.replicated_seconds = truncated;
+            Some(truncated)
+        } else {
+            state.seconds_until_resend = next_resend;
+            None
+        };
+        state.seconds_until_reset = next_reset;
+        return Ok(ShopResetTick {
+            state,
+            reset_fired: false,
+            deferred_by_shopping: false,
+            replicated_update,
+        });
+    }
+    if any_player_shopping {
+        state.seconds_until_reset = 0.0;
+        let replicated_update = if state.replicated_seconds != 0.0 {
+            state.replicated_seconds = 0.0;
+            Some(0.0)
+        } else {
+            None
+        };
+        return Ok(ShopResetTick {
+            state,
+            reset_fired: false,
+            deferred_by_shopping: true,
+            replicated_update,
+        });
+    }
+    let reloaded = reset_interval_seconds(minutes_between_resets);
+    if !reloaded.is_finite() || reloaded >= 2_147_483_648.0 {
+        return Err(VendorError::Data(format!(
+            "shop reset interval overflowed f32/i32 range: minutes={minutes_between_resets}, seconds={reloaded}"
+        )));
+    }
+    state.seconds_until_reset = reloaded;
+    state.seconds_until_resend = 10.0;
+    let truncated = trunc_i32(reloaded) as f32;
+    state.replicated_seconds = truncated;
+    Ok(ShopResetTick {
+        state,
+        reset_fired: true,
+        deferred_by_shopping: false,
+        replicated_update: Some(truncated),
+    })
 }
 
 // ---------------------------------------------------------------------------------------------------------------

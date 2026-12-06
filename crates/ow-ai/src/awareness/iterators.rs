@@ -143,6 +143,20 @@ pub fn calc_threat(
     Ok(())
 }
 
+/// Ordered SSE clamp to `0.0..=1.0` matching the binary's `if 0.0 > v { 0.0 } else if 1.0 > v { v } else { 1.0 }`
+/// (`NATIVE_MISSION_VENDORS_AND_ATTR_RESOLVER_GAPS.md` §6.1–6.2, UNVERIFIED in game). Unlike `f32::clamp(0.0, 1.0)`,
+/// `NaN` (including `0.0 / 0.0`) falls into the `else` branch and returns `1.0`.
+#[inline]
+fn ordered_unit_clamp(v: f32) -> f32 {
+    if 0.0f32 > v {
+        0.0
+    } else if 1.0f32 > v {
+        v
+    } else {
+        1.0
+    }
+}
+
 /// `PrioritizeTarget(record)`: `Priority = sum(OnePriority * Weight) / sum(Weight)` over the Prioritization
 /// iterators; the record keeps its priority when the weight sum is not positive (G25; live, L8: 134 samples to 5e-8
 /// with the weights 1, 1, 0.4 and 1 and the Idle and Attacking iterators at weight 0). One whose inputs are not read
@@ -168,16 +182,7 @@ pub fn prioritize(
         let r = &c.records[index];
         let one = match p {
             Prioritizer::Exposed => r.exposure_to_me,
-            Prioritizer::Nearby { max_distance } => {
-                if max_distance <= 0.0 {
-                    return Err(NotYet::not_read(
-                        "TargetIteratorPrioritizeNearbyTarget with a MaxDistance of 0 or less",
-                        RECORD_MELEE,
-                    )
-                    .into());
-                }
-                (1.0 - r.distance / max_distance).clamp(0.0, 1.0)
-            }
+            Prioritizer::Nearby { max_distance } => ordered_unit_clamp(1.0f32 - r.distance / max_distance),
             Prioritizer::Previous => {
                 if c.current == Some(target) {
                     1.0
@@ -186,20 +191,16 @@ pub fn prioritize(
                 }
             }
             Prioritizer::Bonus => r.bonus_priority,
-            Prioritizer::Idle { max_targeting } => {
-                let Some(max) = max_targeting.filter(|m| *m > 0.0) else {
-                    return Err(NotYet::not_read(
-                        "WillowTI_PrioritizeIdle with a weight and no positive MaxAICurrentlyTargeting",
-                        RECORD_MELEE,
-                    )
-                    .into());
-                };
-                let mut count = senses.targeted_by(target)?;
-                if c.current == Some(target) {
-                    count = count.saturating_sub(1);
+            Prioritizer::Idle { max_targeting } => match senses.targeted_by_if_countable(target)? {
+                None => 1.0,
+                Some(mut count) => {
+                    if c.current == Some(target) {
+                        count = count.wrapping_sub(1);
+                    }
+                    let max = max_targeting.unwrap_or(0.0);
+                    ordered_unit_clamp(1.0f32 - (count as f32) / max)
                 }
-                (1.0 - count as f32 / max).clamp(0.0, 1.0)
-            }
+            },
             Prioritizer::Attacking => {
                 return Err(NotYet::not_ported(
                     "WillowTI_PrioritizeAttacking with a weight: the hit history it reads is not modelled",

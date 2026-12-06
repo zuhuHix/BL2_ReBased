@@ -10,8 +10,8 @@
 //! All behavioral/residency `NotRead` stops in this module and [`read_only`] are closed (direct or inherited skipped
 //! decode properties via `DefStore::is_skipped_or_inherited` and undefined receiver/target class stubs refuse
 //! write-free with `NotYet { NotRead }`): every native `QueryInterface` implementation across
-//! `Engine.ActorComponent` (160 classes), `Engine.Controller` (12 classes), and `Engine.Pawn` (21 classes) is
-//! implemented in `ParityMode::Off`:
+//! `Engine.ActorComponent` (160 classes), `Engine.Controller` (12 classes), `Engine.Pawn` (21 classes), and
+//! `WillowGame.ActionSkill` (7 classes) is implemented in `ParityMode::Off`:
 //! - **`Engine.ActorComponent`** ([`component_answer`] / [`read_only::component_read_only`]): single rule inherited by
 //!   every component subclass — plain `Object` answer, then `Owner` delegation (`Owner` declared as scalar `Actor`
 //!   reference; unloaded component or `Owner` is `NotPorted`). For any subclass of `GearboxFramework.AIComponent`,
@@ -26,8 +26,9 @@
 //! - **`Engine.Pawn`** ([`pawn_answer`] / [`read_only::pawn_read_only`]): plain `Object` answer, then `Controller` (or
 //!   `DrivenVehicle.Controller` only when `Controller` is absent), then `Mesh`, else none.
 //! - **`WillowGame.WillowAIPawn`** ([`willow_ai_pawn_answer`] / [`read_only::willow_ai_pawn_read_only`], inherited by
-//!   `WillowAICranePawn` and `DeployableTurretActor`): `Pawn`'s rule, then for exact `WillowGame.IPlayerMaster`,
-//!   delegates to `PlayerMaster` when set.
+//!   `WillowAICranePawn` and `DeployableTurretActor`): per-class reentrancy guard on `this` across any interface
+//!   (`NATIVE_COMBAT_MUSIC_KILL_BOOKKEEPING_AND_OPINION.md` §5.1), `Pawn`'s rule, then for exact
+//!   `WillowGame.IPlayerMaster`, delegates to `PlayerMaster` when set.
 //! - **`WillowGame.WillowVehicle`** ([`willow_vehicle_answer`] / [`read_only::willow_vehicle_read_only`], inherited by
 //!   all 5 vehicle subclasses): for leaf name `IAnimBehavior` tries `Mesh` first (falling through to `Pawn`'s rule if
 //!   absent or declining); else for leaf name `IAIInterface` when `IsAIControlled` (`!bIsHumanPlayer` on effective
@@ -36,9 +37,14 @@
 //! - **`WillowGame.WillowWeaponPawn`** ([`willow_weapon_pawn_answer`] / [`read_only::willow_weapon_pawn_read_only`]):
 //!   for exact `Engine.IBalancedActor`, delegates directly to `MyVehicle` when set (returning its answer, none included,
 //!   without falling through to `Pawn`'s rule); otherwise runs `Pawn`'s rule.
+//! - **`WillowGame.ActionSkill`** ([`action_skill_answer`] / [`read_only::action_skill_read_only`],
+//!   `NATIVE_HOLDS_AND_FUNC_NAME_GAPS.md` §3.2, inherited by all 7 `ActionSkill` classes): plain `Object` answer, then
+//!   if `iface` derives from `Engine.IWorldBody` or the own answer is none, delegates to `MyWillowPawn` when set
+//!   (overriding own answer, none included).
 //!
 //! **Reference** (R3) registers none of this: `crate::hit::ai_interface_for` keeps the C++ stand-in there.
 
+use std::cell::RefCell;
 use std::rc::Rc;
 
 use ow_core::{NotYet, ParityMode};
@@ -54,6 +60,8 @@ pub const RECORD: &str = "docs/verification/NATIVE_PAWN_AI_INTERFACE.md";
 pub const GAPS_RECORD: &str = "docs/verification/NATIVE_PAWN_INTERFACE_GAPS.md";
 /// The record of the AI components' unattached-owner guard.
 pub const AI_COMPONENT_RECORD: &str = "docs/verification/NATIVE_WILLOWAICOMPONENT_QUERYINTERFACE.md";
+/// The analyst note for `ActionSkill.QueryInterface` (`PR #932`, decision `2026-12-05-60`).
+pub const ACTION_SKILL_RECORD: &str = "docs/verification/NATIVE_HOLDS_AND_FUNC_NAME_GAPS.md";
 
 /// The classes whose answers are registered.
 pub const PAWN: &str = "Engine.Pawn";
@@ -66,12 +74,14 @@ pub const WILLOW_AI_PAWN: &str = "WillowGame.WillowAIPawn";
 pub const WILLOW_VEHICLE: &str = "WillowGame.WillowVehicle";
 pub const WILLOW_WEAPON_PAWN: &str = "WillowGame.WillowWeaponPawn";
 pub const WILLOW_PLAYER_CONTROLLER: &str = "WillowGame.WillowPlayerController";
+pub const ACTION_SKILL: &str = "WillowGame.ActionSkill";
 
 /// Interfaces matched by exact class path or leaf name across the rules.
 pub const AI_INTERFACE: &str = "GearboxFramework.IAIInterface";
 pub const PLAYER_MASTER_INTERFACE: &str = "WillowGame.IPlayerMaster";
 pub const WEATHER_BEHAVIOR_INTERFACE: &str = "WillowGame.IWeatherBehavior";
 pub const BALANCED_ACTOR_INTERFACE: &str = "Engine.IBalancedActor";
+pub const WORLD_BODY_INTERFACE: &str = "Engine.IWorldBody";
 pub const ANIM_BEHAVIOR_LEAF: &str = "IAnimBehavior";
 pub const AI_INTERFACE_LEAF: &str = "IAIInterface";
 
@@ -79,7 +89,7 @@ pub const AI_INTERFACE_LEAF: &str = "IAIInterface";
 pub const COMPONENT_UNIT: &str = "ActorComponent.QueryInterface";
 
 /// Registers the `ParityMode::Off` `QueryInterface` rules for `Pawn`, `WillowAIPawn`, `WillowVehicle`,
-/// `WillowWeaponPawn`, `ActorComponent` (each with both ordinary and read-only forms), and `Controller`,
+/// `WillowWeaponPawn`, `ActorComponent`, `ActionSkill` (each with both ordinary and read-only forms), and `Controller`,
 /// `WillowMind`, `WillowPlayerController` (registered as read-only rules so both ordinary and read-only dispatch run
 /// the same strictly read-only body). Nothing is registered under `ParityMode::Reference`.
 ///
@@ -90,12 +100,13 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
     if vm.parity != ParityMode::Off {
         return Ok(());
     }
-    let rules: [(&str, InterfaceRuleFn, ReadOnlyInterfaceRuleFn); 5] = [
+    let rules: [(&str, InterfaceRuleFn, ReadOnlyInterfaceRuleFn); 6] = [
         (PAWN, Rc::new(pawn_answer), Rc::new(read_only::pawn_read_only)),
         (WILLOW_AI_PAWN, Rc::new(willow_ai_pawn_answer), Rc::new(read_only::willow_ai_pawn_read_only)),
         (WILLOW_VEHICLE, Rc::new(willow_vehicle_answer), Rc::new(read_only::willow_vehicle_read_only)),
         (WILLOW_WEAPON_PAWN, Rc::new(willow_weapon_pawn_answer), Rc::new(read_only::willow_weapon_pawn_read_only)),
         (ACTOR_COMPONENT, Rc::new(component_answer), Rc::new(read_only::component_read_only)),
+        (ACTION_SKILL, Rc::new(action_skill_answer), Rc::new(read_only::action_skill_read_only)),
     ];
     for (path, rule, form) in rules {
         let Some(class) = vm.find_class_if_present(path)? else {
@@ -337,10 +348,50 @@ pub fn pawn_answer(vm: &mut Vm, pawn: ObjRef, iface: ClassId) -> Result<Option<O
     Ok(None)
 }
 
-/// `WillowAIPawn`'s answer (`NATIVE_PAWN_INTERFACE_GAPS.md` §4.1, UNVERIFIED in game; inherited by
-/// `WillowAICranePawn` and `DeployableTurretActor`): `Pawn`'s rule, then only when that declines and `iface` is exact
-/// `WillowGame.IPlayerMaster`, delegates to `PlayerMaster` when set.
+thread_local! {
+    /// Per-class reentrancy stack for `WillowAIPawn.QueryInterface` (breaks cycles on `this` across any interface,
+    /// matching `NATIVE_COMBAT_MUSIC_KILL_BOOKKEEPING_AND_OPINION.md` section 5.1; UNVERIFIED).
+    static WILLOW_AI_PAWN_ASKING: RefCell<Vec<ObjRef>> = const { RefCell::new(Vec::new()) };
+}
+
+pub(crate) fn willow_ai_pawn_is_asking(pawn: ObjRef) -> bool {
+    WILLOW_AI_PAWN_ASKING.with(|stack| stack.borrow().contains(&pawn))
+}
+
+pub(crate) struct WillowAiPawnGuard(ObjRef);
+
+impl WillowAiPawnGuard {
+    pub(crate) fn enter(pawn: ObjRef) -> Option<Self> {
+        WILLOW_AI_PAWN_ASKING.with(|stack| {
+            let mut s = stack.borrow_mut();
+            if s.contains(&pawn) {
+                return None;
+            }
+            s.push(pawn);
+            Some(Self(pawn))
+        })
+    }
+}
+
+impl Drop for WillowAiPawnGuard {
+    fn drop(&mut self) {
+        WILLOW_AI_PAWN_ASKING.with(|stack| {
+            let mut s = stack.borrow_mut();
+            if let Some(pos) = s.iter().rposition(|&o| o == self.0) {
+                s.remove(pos);
+            }
+        });
+    }
+}
+
+/// `WillowAIPawn`'s answer (`NATIVE_PAWN_INTERFACE_GAPS.md` §4.1 & `NATIVE_COMBAT_MUSIC_KILL_BOOKKEEPING_AND_OPINION.md`
+/// §5.1, UNVERIFIED in game; inherited by `WillowAICranePawn` and `DeployableTurretActor`): per-class reentrancy guard
+/// on `pawn`, `Pawn`'s rule first, then only when that declines and `iface` is exact `WillowGame.IPlayerMaster`,
+/// delegates to `PlayerMaster` when set.
 pub fn willow_ai_pawn_answer(vm: &mut Vm, pawn: ObjRef, iface: ClassId) -> Result<Option<ObjRef>, VmError> {
+    let Some(_guard) = WillowAiPawnGuard::enter(pawn) else {
+        return Ok(None);
+    };
     if let Some(answer) = pawn_answer(vm, pawn, iface)? {
         return Ok(Some(answer));
     }
@@ -350,6 +401,103 @@ pub fn willow_ai_pawn_answer(vm: &mut Vm, pawn: ObjRef, iface: ClassId) -> Resul
         return ask(vm, master, iface, "its PlayerMaster");
     }
     Ok(None)
+}
+
+/// Reads scalar object field `MyWillowPawn` on `skill` (load-free: unloaded `skill` is `NotYet { NotPorted }`,
+/// undeclared or non-object `MyWillowPawn` is `VmError::Script`).
+pub(crate) fn action_skill_pawn_field(vm: &Vm, skill: ObjRef) -> Result<Option<ObjRef>, VmError> {
+    const UNIT: &str = "ActionSkill.QueryInterface";
+    if is_unloaded_obj(vm, skill)? {
+        return Err(NotYet::not_ported(
+            format!("{UNIT}: reading MyWillowPawn of {}, an unloaded definition handle", object_path(vm, skill)),
+            ACTION_SKILL_RECORD,
+        )
+        .into());
+    }
+    let class = vm.space.heap.get(skill)?.class;
+    require_defined_class(vm, class, UNIT)?;
+    let Some(p) = vm.space.prop(class, "MyWillowPawn") else {
+        return Err(crate::hit::access::error(format!(
+            "{UNIT}: {} has no property MyWillowPawn",
+            crate::hit::access::class_name(vm, skill)
+        )));
+    };
+    let Some(decl) = vm.space.classes.decl(p) else {
+        return Err(crate::hit::access::error(format!(
+            "{UNIT}: {}.MyWillowPawn has no declaration",
+            crate::hit::access::class_name(vm, skill)
+        )));
+    };
+    if decl.array_dim != 1
+        || !matches!(
+            decl.kind,
+            ow_object::layout::PropKind::Object { .. } | ow_object::layout::PropKind::Interface { .. }
+        )
+    {
+        return Err(crate::hit::access::error(format!(
+            "{UNIT}: {}.MyWillowPawn is not declared as a scalar object reference",
+            crate::hit::access::class_name(vm, skill)
+        )));
+    }
+    if vm.parity == ParityMode::Off && vm.defs.is_skipped_or_inherited(&vm.space, skill, p) {
+        return Err(NotYet::not_read(
+            format!("{UNIT}: {}.MyWillowPawn was skipped when decoded", crate::hit::access::class_name(vm, skill)),
+            ACTION_SKILL_RECORD,
+        )
+        .into());
+    }
+    match vm.space.read(skill, ow_object::ids::PropAddr::scalar(p))? {
+        Value::Object(x) | Value::Interface(x) => Ok(*x),
+        Value::None => Ok(None),
+        other => Err(crate::hit::access::error(format!(
+            "{UNIT}: {}.MyWillowPawn holds {}, not an object",
+            crate::hit::access::class_name(vm, skill),
+            other.kind_name()
+        ))),
+    }
+}
+
+/// `WillowGame.ActionSkill`'s answer (`NATIVE_HOLDS_AND_FUNC_NAME_GAPS.md` §3.2, UNVERIFIED in game; shared by all 7
+/// `ActionSkill` classes):
+/// 1. plain `Object` answer (`own_answer`);
+/// 2. if `iface` is or derives from `Engine.IWorldBody`, OR `own_answer` is none: reads `MyWillowPawn` (unloaded is
+///    `NotPorted`, missing/mistyped is `VmError::Script`); when set, checks residency (`NotPorted` if unloaded) and
+///    delegates to `MyWillowPawn` (returning its answer, none included, overriding `own_answer`); when absent, returns
+///    `own_answer`;
+/// 3. otherwise returns `own_answer` without reading `MyWillowPawn`.
+pub fn action_skill_answer(vm: &mut Vm, skill: ObjRef, iface: ClassId) -> Result<Option<ObjRef>, VmError> {
+    let own_answer = vm.plain_interface(skill, iface)?;
+    let is_world_body = class_derives_from(vm, iface, WORLD_BODY_INTERFACE);
+    if !is_world_body && own_answer.is_some() {
+        return Ok(own_answer);
+    }
+    let Some(pawn) = action_skill_pawn_field(vm, skill)? else {
+        return Ok(own_answer);
+    };
+    if is_unloaded_obj(vm, pawn)? {
+        let p_class = class_path(vm, vm.space.heap.get(pawn)?.class);
+        return Err(NotYet::not_ported(
+            format!(
+                "ActionSkill.QueryInterface({}) goes to its MyWillowPawn, an unloaded {p_class} ({})",
+                class_path(vm, iface),
+                object_path(vm, pawn)
+            ),
+            ACTION_SKILL_RECORD,
+        )
+        .into());
+    }
+    match vm.query_interface(pawn, iface) {
+        Err(VmError::NotYet(n)) => {
+            let p_class = class_path(vm, vm.space.heap.get(pawn)?.class);
+            let text = format!(
+                "ActionSkill.QueryInterface({}) goes to its MyWillowPawn, a {p_class}: {}",
+                class_path(vm, iface),
+                n.what
+            );
+            Err(NotYet::new(text, n.missing, n.record).into())
+        }
+        other => other,
+    }
 }
 
 /// `WillowVehicle`'s answer (`NATIVE_PAWN_INTERFACE_GAPS.md` §4.2, UNVERIFIED in game; inherited by all 5 subclasses):

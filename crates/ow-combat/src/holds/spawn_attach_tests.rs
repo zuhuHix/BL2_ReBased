@@ -338,11 +338,12 @@ fn pre_begin_play_sees_the_copy_s_owner() {
     assert_eq!(*x.seen.borrow(), vec![(actor, Value::Object(Some(actor)))]);
 }
 
-/// `HoldMovement` on an AI component the world spawned (review r1 of #610 item 2): its copy is attached (`bAttached`
-/// true, in the actor's `AllComponents`) and owned, so a new movement hold appends the pair and then stops with the
-/// terminal `NotYet { NotRead }`.
+/// `HoldMovement` on an AI component the world spawned (review r1 of #610 item 2; updated for
+/// `NATIVE_HOLDS_AND_FUNC_NAME_GAPS.md` §2.2): its copy is attached (`bAttached` true, in the actor's `AllComponents`)
+/// and owned by `ToyHolder` (a non-`Controller` `Actor`), so a new movement hold appends the pair cleanly without
+/// touching motion properties.
 #[test]
-fn hold_movement_on_a_spawned_ai_component_is_terminal() {
+fn hold_movement_on_a_spawned_ai_component_with_non_controller_owner_appends_cleanly() {
     let mut x = fx(true, true);
     let (archetype, _) = x.archetype(Some("GearboxFramework.AIComponent"));
     let actor = x.spawn(archetype).unwrap().unwrap();
@@ -352,12 +353,9 @@ fn hold_movement_on_a_spawned_ai_component_is_terminal() {
     let tag = actor;
     let f = x.vm.find_function("GearboxFramework.AIComponent.HoldMovement").unwrap();
     let name = Value::Name(x.vm.space.names.intern("Safe"));
-    let err = x.vm.call(f, Some(copy), vec![name, Value::Object(Some(tag))]).unwrap_err();
-    assert!(matches!(&err, VmError::NotYet(n) if n.missing == Missing::NotRead), "{err}");
-    assert!(err.to_string().contains(PARTIAL_WRITES), "terminal: {err}");
-    // Review r2 of #610: the hold's pair was appended before the stop.
+    assert_eq!(x.vm.call(f, Some(copy), vec![name, Value::Object(Some(tag))]).unwrap().ret, Value::None);
     let holds = crate::hit::access::array(&mut x.vm, copy, "MovementHolds").unwrap();
-    assert_eq!(holds.len(), 1, "the new hold is appended before the terminal stop");
+    assert_eq!(holds.len(), 1, "the new hold is appended cleanly");
 }
 
 /// Every `AIComponent` subclass (CA6, NATIVE_COMPONENT_ATTACH_AND_HIT_REGION_CAP_GAPS.md section 2.6) attaches

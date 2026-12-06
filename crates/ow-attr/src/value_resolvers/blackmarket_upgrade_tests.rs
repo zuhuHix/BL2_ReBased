@@ -328,7 +328,7 @@ fn reference_answers_the_unregistered_refusal() {
     let at = attr(&mut fx, pc, Some(up));
     let e = read(&mut fx, at, Ok(None), false).0.unwrap_err();
     let n = not_yet(&e).expect("a NotYet");
-    assert!(matches!(n.missing, Missing::NotRead), "{n:?}");
+    assert!(matches!(n.missing, Missing::NotPorted), "{n:?}");
     // The class as the object space spells it, as the registry printed it (review r3 of #458, item 4).
     let spelled = crate::eval::class_path(&fx.w.space, fx.w.space.heap.get(at).map(|_| ()).map(|()| {
         let p = fx.w.space.prop(fx.w.space.heap.get(at).unwrap().class, "ValueResolverChain").unwrap();
@@ -483,7 +483,7 @@ fn reference_preflight_refuses_the_class_as_before() {
     let sys = system();
     let e = sys.preflight_read(at, &mut EvalCx::new(&mut fx.w)).unwrap_err();
     let n = not_yet(&e).expect("a NotYet");
-    assert_eq!(n.missing, Missing::NotRead);
+    assert_eq!(n.missing, Missing::NotPorted);
     assert_eq!(n.what.as_ref(), format!("value resolver class {CLASS}"));
     // Off passes the same preflight.
     let mut off = Fx::new();
@@ -553,7 +553,9 @@ fn no_globals_object_is_none_found_and_no_support_is_its_not_yet() {
 // Review r3 of #458
 // ---------------------------------------------------------------------------------------------------------------
 
-/// Item 1: a chain [BlackMarket, None] commits the writes, then the None entry's `NotYet` leaves the fold prefixed.
+/// Item 1 (updated for NATIVE_ATTR_EVAL_GAPS.md section 1): a None entry in a value chain is now skipped, so
+/// `[BlackMarket, None]` commits the writes and returns the BlackMarket value; an unread resolver after the writes
+/// (`[BlackMarket, Unread]`) still leaves the fold prefixed with `stopped after partial writes: ` and the writes stay.
 #[test]
 fn a_none_entry_after_the_writes_is_prefixed() {
     let mut fx = Fx::new();
@@ -564,16 +566,25 @@ fn a_none_entry_after_the_writes_is_prefixed() {
     let r = fx.obj(bm, "BM", vec![("AssociatedBlackMarketUpgrade", Value::Object(Some(b)))]);
     let ctx = fx.target(Some(pc));
     let at = fx.attr("Att_BM_Then_None", vec![ctx], vec![r]);
-    // Append a None entry to the value chain.
+    // Append a None entry to the value chain: None is skipped and the read returns BM's value (0.0).
     let p = fx.w.space.prop(fx.w.space.heap.get(at).unwrap().class, "ValueResolverChain").unwrap();
     fx.w.space
         .write(at, PropAddr::scalar(p), Value::array(vec![Value::Object(Some(r)), Value::Object(None)]))
         .unwrap();
-    let e = read(&mut fx, at, Ok(Some(def)), false).0.unwrap_err();
+    assert_eq!(read(&mut fx, at, Ok(Some(def)), false).0.unwrap(), 0.0);
+    assert_eq!((cache(&fx, b), array(&fx, pc)), (2, vec![0, 0, 0]), "the writes stay");
+
+    // An unregistered resolver after the writes still leaves the fold prefixed.
+    let pc2 = holder(&mut fx, c.controller, "PC2", &[]);
+    let ctx2 = fx.target(Some(pc2));
+    let unread_class = fx.by_path("Test.UnreadValueResolver");
+    let unread = fx.obj(unread_class, "UnreadAfterBM", vec![]);
+    let at2 = fx.attr("Att_BM_Then_Unread", vec![ctx2], vec![r, unread]);
+    let e = read(&mut fx, at2, Ok(Some(def)), false).0.unwrap_err();
     let n = not_yet(&e).expect("a NotYet");
     assert_eq!(n.missing, Missing::NotRead);
-    assert!(n.what.starts_with("stopped after partial writes: a None entry"), "{n:?}");
-    assert_eq!((cache(&fx, b), array(&fx, pc)), (2, vec![0, 0, 0]), "the writes stay");
+    assert!(n.what.starts_with("stopped after partial writes: "), "{n:?}");
+    assert_eq!(array(&fx, pc2), vec![0, 0, 0], "the writes stay");
 }
 
 /// Item 2: two independent reads on one context: the first commits writes and succeeds; the second refuses plainly.
@@ -737,7 +748,93 @@ fn the_resident_preflight_keeps_the_reference_refusal() {
     let at = attr(&mut fx, pc, Some(up));
     let e = system().preflight_read_resident(at, &mut EvalCx::new(&mut fx.w)).unwrap_err();
     let n = not_yet(&e).expect("a NotYet");
-    assert_eq!((n.missing, n.what.as_ref()), (Missing::NotRead, format!("value resolver class {CLASS}").as_str()));
+    assert_eq!((n.missing, n.what.as_ref()), (Missing::NotPorted, format!("value resolver class {CLASS}").as_str()));
+}
+
+/// Direct, cooked-archetype-inherited, and runtime-archetype-inherited decode-skipped `CachedUpgradeIndex` refuse
+/// write-free with `NotYet::not_read`.
+#[test]
+fn skipped_cached_upgrade_index_refuses_write_free() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use ow_package::testkit::{Export, ints};
+    use ow_package::testkit::script::ScriptToy;
+
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "ow-attr-bmu-skip-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let mut t = ScriptToy::with_imports(&["Class", "IntProperty"]);
+    let object = t.class("Object", 0);
+    let up_cls = t.class("ToyBMUDef", object);
+    t.prop("Int", up_cls, "CachedUpgradeIndex", 0, 0);
+    let none = t.none;
+    let mut bad_p = ints(&[0]);
+    bad_p.extend(t.p.tag("CachedUpgradeIndex", "DelegateProperty", &[0; 12]));
+    bad_p.extend_from_slice(&none);
+    let direct_exp = t.p.add_export(up_cls, "UpgradeSkipped_0", bad_p);
+    let mut child_p = ints(&[0]);
+    child_p.extend_from_slice(&none);
+    t.p.add_export_with(Export {
+        archetype: direct_exp,
+        ..Export::new(up_cls, "UpgradeSkippedChild_0", child_p)
+    });
+    let bytes = t.p.build();
+
+    let mut fx = Fx::new();
+    let defs = DefStore::from_synthetic(&dir, &[("WillowGame.upk", &bytes)], IdentityPolicy::FirstInScanOrder, ParityMode::Off).unwrap();
+    fx.w.defs = Some(defs);
+
+    let c = classes(&mut fx);
+    let pc = holder(&mut fx, c.controller, "PC", &[4]);
+    let direct = fx
+        .w
+        .defs
+        .as_mut()
+        .unwrap()
+        .find(&mut fx.w.space, &ow_core::ObjectPath::parse("WillowGame.UpgradeSkipped_0").unwrap())
+        .unwrap()
+        .unwrap();
+    fx.w.defs.as_mut().unwrap().ensure_loaded(&mut fx.w.space, direct).unwrap();
+    let cooked_child = fx
+        .w
+        .defs
+        .as_mut()
+        .unwrap()
+        .find(&mut fx.w.space, &ow_core::ObjectPath::parse("WillowGame.UpgradeSkippedChild_0").unwrap())
+        .unwrap()
+        .unwrap();
+    fx.w.defs.as_mut().unwrap().ensure_loaded(&mut fx.w.space, cooked_child).unwrap();
+    let cls = fx.w.space.heap.get(direct).unwrap().class;
+    let runtime_child = fx.w.space.alloc(cls, "UpgradeRuntimeChild", None, Origin::Runtime).unwrap();
+    fx.w.space.heap.get_mut(runtime_child).unwrap().archetype = Some(direct);
+
+    for (label, up) in [
+        ("direct", direct),
+        ("cooked archetype", cooked_child),
+        ("runtime archetype", runtime_child),
+    ] {
+        let at = attr(&mut fx, pc, None);
+        let chain = fx.w.space.prop(fx.w.space.heap.get(at).unwrap().class, "ValueResolverChain").unwrap();
+        let resolver = match fx.w.space.read(at, PropAddr::scalar(chain)).unwrap() {
+            Value::Array(items) => match items[0] {
+                Value::Object(Some(r)) => r,
+                _ => panic!(),
+            },
+            _ => panic!(),
+        };
+        let field = fx.w.space.prop(fx.w.space.heap.get(resolver).unwrap().class, "AssociatedBlackMarketUpgrade").unwrap();
+        *fx.w.space.slot_mut(resolver, PropAddr::scalar(field)).unwrap() = Value::Object(Some(up));
+        let writes_before = fx.w.space.heap.committed_writes();
+        let e = system().value_of(at, Some(pc), None, &mut EvalCx::new(&mut fx.w)).unwrap_err();
+        let n = not_yet(&e).unwrap_or_else(|| panic!("{label}: expected NotYet, got {e:?}"));
+        assert_eq!(n.missing, Missing::NotRead, "{label}: {n}");
+        assert_eq!(fx.w.space.heap.committed_writes(), writes_before, "{label}: write-free");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Sol r3 High #2 (#859): `BlackMarketUpgrade` honors the load-free/read-only guard:
