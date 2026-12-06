@@ -18,10 +18,12 @@ Phase 4 Maya skill-tree work (Motion, Harmony, Cataclysm) and `#844` needed `Par
    continues so a later `Deactivated` overrides; `Definition == None` returns `Active`; `EvaluatorDefinitions` entries
    fail on missing `SkillInstigator`, missing `def.Evaluator`, or `Evaluate == false`) and
    `CompoundExpressionEvaluator.Evaluate` (`0 = Or`, `1 = And` short-circuiting with `None => true`).
-3. `Skill` lifecycle (`Initialize`, `Activate`, `Deactivate`, `Pause`, `Resume`), `SkillEffectManager` lifecycle
-   (`ActivateSkill` with kill-skill pre-refresh and no native stack cap, `DeactivateSkill` deactivating only the first
-   matching non-Deactivated entry, `DeferActivateSkill`, `RefreshSkillsForInstigator`, and
-   `RefreshSkillsAffectingInstigator` with per-manager re-entry guard).
+3. `Skill` lifecycle (`Initialize`, `Activate`, `Deactivate`, `Pause`, `Resume`), `SkillEffectManager` native
+   entry points (`DeferActivateSkill`, `RefreshSkillsForInstigator`, and `RefreshSkillsAffectingInstigator` with
+   per-manager re-entry guard), and direct Rust helpers for synthetic callers (`manager_activate_skill` with
+   kill-skill pre-refresh and no native stack cap, and `manager_deactivate_skill` deactivating only the first
+   matching non-Deactivated entry; installed `SkillEffectManager.ActivateSkill` / `DeactivateSkill` entry points
+   remain UnrealScript).
 4. Settled hub ruling `2026-12-04-24`: extending `2026-12-04-05`'s explicit opt-in `HeadlessPresentation` Off stand-in
    to `AddVisionModeForPawns` / `RemoveVisionModeFromPawns` (when `SkillVisionModeCoordinatedEffect != None`) and
    `ClientConsoleCommand` (when `SkillActivationActions` / `SkillDeactivationActions` are non-empty), while keeping
@@ -46,12 +48,19 @@ unchanged):
    `PARTIAL_WRITES_PREFIX`. In `Skill.Refresh`, Step 5 preflight uses a structural, load-free, zero-RNG-draw probe
    (`AttributeSystem::preflight_init_resident`) instead of evaluating initialization terms with old modifiers attached;
    expiry staging only preflights the selected branch (so a blocked `ActionSkill` expiry never rejects on `Deactivate`
-   teardown); transition preflight (`Pause`, `Resume`, `Deactivate`, `Activate`) reuses
-   `ow_combat::skill_event::preflight_notify_skill_event` before any state or modifier write (refusing a non-empty
+   teardown); transition preflight (`Pause`, `Resume`, `Deactivate`, `Activate`) runs
+   `ow_combat::skill_event::preflight_notify_skill_event` only when `Skill.NotifySkillEvent` resolves to the production
+   `ow-combat` binding (`is_production_notify_skill_event`), before any state or modifier write (refusing a non-empty
    `DeferredSkillActivationList` or matched skill handler write-free); and during Step 5 commit, active non-simple
    modifiers are removed (`AdjustModifiers` mode 2, notifications suppressed) before evaluating each row's `Contexts`
    and `CalculateModifierValue` initialization terms **once** against the post-removal attribute state (single RNG draw
    per variance term) and committing `SkillEffects` and `Modifier.Value` writes only after every row validates.
+   Before detaching old modifiers, `Refresh` preflight also validates target property presence and readability on
+   resolved contexts (e.g. `ObjectPropertyAttributeValueResolver`) under `load_free`, without loading cold interface
+   packages (`IBalancedActor` / `IInventory` checks stay read-only). During re-entrant modifier notifications in
+   `AdjustModifiers`, live `SkillState` and `SkillEffects` row ownership are rechecked per iteration so a deactivated
+   skill never receives remaining modifiers. `Skill.ForceRefresh` sets the reflected `bForceRefreshModifiersNextTick`
+   flag before constraint, expiry, or transition callbacks and retains it on early exit or expiry.
 2. **One-row-at-a-time constraints, single-loop `EvaluatorDefinitions`, and load-free child evaluators:**
    `CalculateStateBasedOnConstraints` returns `Active` on missing `Definition` or empty `SkillConstraints` BEFORE
    reading `SkillState` or `SkillInstigator`, checks phase flags per row before parsing row fields, decodes and
@@ -67,13 +76,19 @@ unchanged):
 3. **Production VM script entry-point parity, real `BehaviorKernel` provider preflight, reflected
    `DeferredSkillActivationList`, and headless Off presentation stand-ins:** UnrealScript `WillowGame.Skill.Activate`,
    `Deactivate`, `Pause`, and `Resume` remain authoritative via `Vm::wrap_script` in Off (preserving
-   `OnSkillStateChanged` delegate invocation and `BehaviorKernel` consumer registration/teardown). `Skill.Activate`
-   preflight evaluates `CalculateStateBasedOnConstraints(true)` first so the script's constraint early return (`false`)
-   stays authoritative before rejecting presentation or provider work, then validates non-None
-   `BehaviorProviderDefinition` support via `ow_behavior::kernel::natives::preflight_register_and_init_provider` BEFORE
-   `RegisterBehaviorConsumer` can run (so an unsupported provider or absent `BehaviorKernel` refuses without leaking a
-   registered consumer handle and retries succeed without duplicate registration, while supported resident providers
-   initialize and tear down cleanly through the real `ow-behavior` kernel pack and reflected `BehaviorConsumerHandle`).
+   `OnSkillStateChanged` delegate invocation and `BehaviorKernel` consumer registration/teardown), while
+   `SkillEffectManager.ActivateSkill` and `DeactivateSkill` remain UnrealScript in cooked packages (the Rust
+   `manager_activate_skill` / `manager_deactivate_skill` helpers are exercised by synthetic callers, and
+   `DeferActivateSkill`, `RefreshSkillsForInstigator`, and `RefreshSkillsAffectingInstigator` are bound as Off natives).
+   `Skill.Activate` wraps preflight and the UnrealScript body in one `with_partial_writes` scope, evaluates
+   `CalculateStateBasedOnConstraints(true)` once (caching the result for the wrapped body's `CalculateStateBasedOnConstraints`
+   call so stateful evaluators never run twice), validates `BehaviorProviderDefinition` ancestry and defined layout
+   before residency, validates non-None `BehaviorProviderDefinition` support via
+   `ow_behavior::kernel::natives::preflight_register_and_init_provider`, and preflights `SkillEffectDefinitions` BEFORE
+   `RegisterBehaviorConsumer` can run (so an unsupported provider, absent `BehaviorKernel`, or unsupported effect
+   definition refuses without leaking a registered consumer handle and retries succeed without duplicate registration,
+   while supported resident providers initialize and tear down cleanly through the real `ow-behavior` kernel pack and
+   reflected `BehaviorConsumerHandle`).
    `AddVisionModeForPawns`, `RemoveVisionModeFromPawns`, and `ClientConsoleCommand` log UNVERIFIED harness input lines
    when `HeadlessPresentation` is enabled in Off, refuse `NotYet::not_ported` when disabled, and refuse
    `enable_headless_presentation` in `Reference`. `SkillEffectManager.DeferActivateSkill` validates and writes all 5
@@ -85,23 +100,31 @@ unchanged):
 
 - **Verified in the running game:** nothing yet; every rule remains `UNVERIFIED` until confirmed via the bl-sdk checks
   in section 7 of `NATIVE_SKILL_EFFECTS_AND_CONSTRAINTS.md`.
-- **Automated tests (synthetic fixtures only):** 27 synthetic unit tests in
-  `crates/ow-skills/src/action_skill/effects_lifecycle_tests.rs` covering every section 6 oracle, structural
-  zero-RNG-draw `Refresh` preflight + single RNG draw on commit against post-removal attribute state, branch-selective
+- **Automated tests (synthetic fixtures only):** 39 synthetic unit tests in
+  `crates/ow-skills/src/action_skill/effects_lifecycle_tests.rs` (plus compound short-circuit tests in
+  `crates/ow-combat/src/death/tests.rs`) covering every section 6 oracle, structural
+  zero-RNG-draw `Refresh` preflight (including `ObjectPropertyAttributeValueResolver` target-property validation before
+  detaching old modifiers and load-free interface context checks) + single RNG draw on commit against post-removal
+  attribute state, branch-selective
   expiry staging (blocked `ActionSkill` expiry never rejecting on `Deactivate` teardown) and write-free
-  `NotifySkillEvent` deferred-queue preflight on `Pause`/`Resume`/`Refresh`, real synthetic multi-UPK UnrealScript
-  `Skill.Activate`/`Skill.Deactivate` entry-point parity via `Vm::wrap_script` with the real `ow-behavior` kernel pack
-  and reflected `BehaviorConsumerHandle` (authoritative constraint early return, provider preflight refusal without
-  handle leak, retry and non-None provider initialization success, `OnSkillStateChanged` delegate, `Deactivate`
-  teardown resetting `PID = -1`, and strict `LayerAbsent` when `BehaviorKernel` is absent), reflected
+  production-only `NotifySkillEvent` deferred-queue preflight on `Pause`/`Resume`/`Refresh`, real synthetic multi-UPK
+  UnrealScript `Skill.Activate`/`Skill.Deactivate` entry-point parity via `Vm::wrap_script` with the real `ow-behavior`
+  kernel pack and reflected `BehaviorConsumerHandle` (single constraint evaluation with `PARTIAL_WRITES_PREFIX` across
+  preflight+body, provider ancestry-before-residency and preflight refusal without handle leak, `SkillEffectDefinitions`
+  preflight before `RegisterBehaviorConsumer` + `BuildSkillEffects`, retry and non-None provider initialization success,
+  `OnSkillStateChanged` delegate, `Deactivate` teardown resetting `PID = -1`, and strict `LayerAbsent` when
+  `BehaviorKernel` is absent), reflected `bForceRefreshModifiersNextTick` ordering in `ForceRefresh`, re-entrant
+  notification deactivation safety in `AdjustModifiers`, reflected
   `DeferredSkillActivationList` write + `skill_event` integration, load-free state-aware singly owned
-  `CompoundExpressionEvaluator` and load-free Off child evaluators (`HealthStateExpressionEvaluator` with cold
-  controller, cold pawn, and cold class code), one-row-at-a-time and one-element-at-a-time short-circuiting
+  `CompoundExpressionEvaluator` (with lazy `Expression2` reads after short-circuit) and load-free Off child evaluators
+  (`HealthStateExpressionEvaluator` with cold controller, cold pawn, and cold class code), one-row-at-a-time and
+  one-element-at-a-time short-circuiting
   constraints, field-specific reflected shapes (`FloatAttribute` `Duration` vs plain `Float` `StartTime`, strict
   `PropKind::Class` + `Value::Class` `SkillClass` rejecting object-shaped declarations/values, foreign-owned modifier
-  rejection), timed expiry and `ActionSkillArchetype` blocking, `SkillEffectManager` re-entry guards, post-write
-  `PARTIAL_WRITES_PREFIX` propagation, and `ParityMode::Reference` invariance (`cargo test --workspace`: 4,266 passed, 0 failed, 59 ignored;
-  `tests/crate_edges_test.py`: 19/19 OK).
+  rejection), timed expiry and `ActionSkillArchetype` blocking, `SkillEffectManager` re-entry guards and synthetic
+  manager activation/deactivation helpers, post-write `PARTIAL_WRITES_PREFIX` propagation, and `ParityMode::Reference`
+  invariance (`cargo test -p ow-attr -p ow-skills -p ow-combat -p ow-world -p ow-behavior -p ow-cli`: 2,586 passed,
+  0 failed, 22 ignored; `tests/crate_edges_test.py`: 19/19 OK).
 - **Left out of scope (typed `NotRead` / `LayerAbsent`):** opinion-scanned targets (`TARGET_Allies`, `TARGET_Enemies`,
   `TARGET_All`), `TARGET_Pets`, `TargetCriteria != 0` ranked selection, `EffectSourceInstanceDataName` /
   `TargetInstanceDataName` instance-data resolution, and unsupported `BehaviorProviderDefinition` branches (absent
@@ -117,3 +140,17 @@ unchanged):
     dispatch.
   - Wrapped `evaluate_compound_expression_off`, `calculate_state_based_on_constraints`, and `add_skill_effect` with
     `after_partial_writes`, and re-checked live `SkillState` per entry in `manager_refresh_affecting_instigator`.
+- **Sol high r1 fixes (2026-12-06):**
+  - Guarded `ow_combat::skill_event::preflight_notify_skill_event` behind `is_production_notify_skill_event`.
+  - Eliminated double constraint evaluation in `wrap_skill_activate` and wrapped preflight + script body in one
+    `with_partial_writes`; preflighted `SkillEffectDefinitions` before `RegisterBehaviorConsumer`; validated
+    `BehaviorProviderDefinition` ancestry and defined layout before `ensure_resident` on both script and direct
+    `Activate` paths.
+  - Added `ValueResolver::preflight_read_on` / `AttributeSystem::preflight_init_resident_on` so `Refresh` validates
+    `ObjectPropertyAttributeValueResolver` target properties on resolved contexts before detaching old modifiers; kept
+    `BalancedActor` / `Inventory` interface lookups read-only under `load_free` and avoided spurious
+    `PARTIAL_WRITES_PREFIX` on write-free context preflight refusals.
+  - Rechecked live `SkillState` and `SkillEffects` row ownership across re-entrant notifications in `AdjustModifiers`,
+    set reflected `bForceRefreshModifiersNextTick` before callbacks in `ForceRefresh` (retaining it on early
+    exit/expiry), and deferred reading `Expression2` in `CompoundExpressionEvaluator.Evaluate` until after
+    short-circuiting.

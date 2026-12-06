@@ -125,6 +125,53 @@ fn read(cx: &mut EvalCx<'_>, context: ObjRef, prop: PropId) -> Result<f32, AttrE
 }
 
 impl ValueResolver for ObjectProperty {
+    fn preflight_read_on(
+        &self,
+        resolver: ObjRef,
+        context: ObjRef,
+        cx: &mut EvalCx<'_>,
+    ) -> Result<(), AttrError> {
+        let prop_val = crate::eval::resident_field_strict(cx, resolver, "PropertyName")?;
+        let property = name("PropertyName", &prop_val)?;
+        crate::eval::resident_strict(cx, context, "an attribute context")?;
+        let crate::api::WorldParts { space, defs, .. } = cx.world.parts();
+        let class = space.heap.get(context)?.class;
+        let Some(prop) = space.classes.prop(class, property) else {
+            return Err(NotYet::not_read(
+                format!(
+                    "ObjectPropertyAttributeValueResolver on a {} context, which has no property {}",
+                    class_path(space, context),
+                    space.names.text(property)
+                ),
+                RECORD,
+            )
+            .into());
+        };
+        if defs
+            .as_deref()
+            .is_some_and(|d| d.mode() == ow_core::ParityMode::Off && d.is_skipped_or_inherited(space, context, prop))
+        {
+            return Err(NotYet::not_read(
+                format!(
+                    "{}.{} was skipped during decode",
+                    class_path(space, context),
+                    space.names.text(property)
+                ),
+                RECORD,
+            )
+            .into());
+        }
+        let decl = space.classes.decl(prop).ok_or_else(|| AttrError::BadData {
+            reason: format!("property {prop:?} has no declaration").into(),
+        })?;
+        let what = space.names.text(property).into_owned();
+        if decl.is_stack_attribute() || decl.is_plain_attribute() {
+            let _ = num_kind(&decl.kind, &what)?;
+            let _ = number("an attribute property", space.read(context, PropAddr::scalar(prop))?)?;
+        }
+        Ok(())
+    }
+
     fn value(
         &self,
         _sys: &AttributeSystem,

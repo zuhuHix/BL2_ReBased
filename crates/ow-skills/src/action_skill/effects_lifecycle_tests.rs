@@ -1374,7 +1374,9 @@ fn activate_deactivate_headless_presentation_opt_in_and_strict_behavior_provider
     assert!(h.vm.log.iter().any(|l| l == REMOVE_VISION_MODE_HEADLESS_LINE));
 
     // 3. BehaviorProviderDefinition remains STRICT even with HeadlessPresentation enabled!
-    let bpd = h.vm.instantiate(h.object_c, "BPD_0").unwrap();
+    //    (Using a proper BehaviorProviderDefinition class; wrong-class ancestry is checked before residency/layer.)
+    let bpd_c = reg_class(&mut h.vm.space, "GearboxFramework.BehaviorProviderDefinition", Some(h.object_c), vec![]);
+    let bpd = h.vm.instantiate(bpd_c, "BPD_0").unwrap();
     h.set(def, "BehaviorProviderDefinition", Value::Object(Some(bpd)));
     let err_bpd = skill_activate(&mut h.vm, skill).unwrap_err();
     assert!(
@@ -3056,8 +3058,11 @@ fn r2_refresh_stages_selected_expiry_branch_and_preflights_notify_skill_event_de
     assert_eq!(h.get(skill, "CachedActionSkill"), Value::Object(Some(as_obj)));
     assert_eq!(h.get(skill, "SkillState"), Value::Byte(1));
 
-    // 2. Transition with a non-empty DeferredSkillActivationList: Pause, Resume, and Refresh refuse NotPorted
-    //    (DEFERRED_ACTIVATIONS) BEFORE mutating SkillState or modifiers!
+    // 2. Live skill registered in manager.ActiveSkills with a SkillEffectManager present on WorldInfo.Game:
+    //    `Skill.NotifySkillEvent` is a direct call on the transitioning skill (NOT a manager broadcast), so
+    //    Pause, Resume, Refresh, and Deactivate succeed cleanly even while the skill itself is in ActiveSkills
+    //    and DeferredSkillActivationList is non-empty (Sol r1 finding 1). Direct `SkillEffectManager.NotifySkillEvent`
+    //    still enforces manager-broadcast refusals (`SKILL_HANDLER` / `DEFERRED_ACTIVATIONS`).
     let game_c = reg_class(
         &mut h.vm.space,
         "WillowGame.WillowGameInfo",
@@ -3069,7 +3074,7 @@ fn r2_refresh_stages_selected_expiry_branch_and_preflights_notify_skill_event_de
     h.set(h.world_info, "TimeSeconds", Value::Float(25.0));
     h.set(h.world_info, "Game", Value::Object(Some(game)));
 
-    let ev_pass = h.vm.instantiate(h.custom_eval_c, "Ev_DeferredTrans").unwrap();
+    let ev_pass = h.vm.instantiate(h.custom_eval_c, "Ev_LiveManager").unwrap();
     let allow_active = Rc::new(std::cell::Cell::new(true));
     declare_native(
         &mut h.vm,
@@ -3085,10 +3090,11 @@ fn r2_refresh_stages_selected_expiry_branch_and_preflights_notify_skill_event_de
         .unwrap();
     }
     let con_pause = h.make_constraint(Some(ev_pass), vec![], false, true, true, SkillState::Paused);
-    let def_t = h.make_skill_def("Def_DeferredTransition");
+    let def_t = h.make_skill_def("Def_LiveManagerTransition");
     h.set(def_t, "SkillEffectDefinitions", Value::array(vec![eff]));
     h.set(def_t, "SkillConstraints", Value::array(vec![con_pause]));
-    let sk_t = h.make_skill("Skill_DeferredTransition", def_t, 1);
+    let sk_t = h.make_skill("Skill_LiveManagerTransition", def_t, 1);
+    h.set(h.manager, "ActiveSkills", Value::array(vec![Value::Object(Some(sk_t))]));
     assert!(skill_activate(&mut h.vm, sk_t).unwrap());
     assert_eq!(h.get(h.pawn, "MoveSpeed"), Value::Float(115.0));
 
@@ -3103,60 +3109,42 @@ fn r2_refresh_stages_selected_expiry_branch_and_preflights_notify_skill_event_de
     )
     .unwrap();
 
-    // Direct skill_pause refuses DEFERRED_ACTIVATIONS BEFORE mutating SkillState or MoveSpeed!
-    let w_p = h.vm.space.heap.committed_writes();
-    let p_err = skill_pause(&mut h.vm, sk_t).unwrap_err();
-    assert!(
-        matches!(p_err, VmError::NotYet(ref n)
-            if n.missing == Missing::NotPorted
-            && n.what.contains(ow_combat::skill_event::DEFERRED_ACTIVATIONS)
-            && !n.what.starts_with("stopped after partial writes")),
-        "Pause with non-empty deferred queue must refuse cleanly before writes, got {p_err:?}"
-    );
-    assert_eq!(h.vm.space.heap.committed_writes(), w_p);
+    // Direct skill transitions succeed cleanly with manager present & sk_t in ActiveSkills!
+    skill_pause(&mut h.vm, sk_t).unwrap();
+    assert_eq!(h.get(sk_t, "SkillState"), Value::Byte(2));
+    assert_eq!(h.get(h.pawn, "MoveSpeed"), Value::Float(100.0));
+
+    skill_resume(&mut h.vm, sk_t).unwrap();
     assert_eq!(h.get(sk_t, "SkillState"), Value::Byte(1));
     assert_eq!(h.get(h.pawn, "MoveSpeed"), Value::Float(115.0));
 
-    // Refresh Active -> Paused refuses DEFERRED_ACTIVATIONS BEFORE mutating SkillState or MoveSpeed!
     allow_active.set(false);
-    let w_rp = h.vm.space.heap.committed_writes();
-    let rp_err = skill_refresh(&mut h.vm, sk_t).unwrap_err();
-    assert!(
-        matches!(rp_err, VmError::NotYet(ref n)
-            if n.missing == Missing::NotPorted
-            && n.what.contains(ow_combat::skill_event::DEFERRED_ACTIVATIONS)
-            && !n.what.starts_with("stopped after partial writes")),
-        "Refresh Active->Paused with non-empty deferred queue must refuse before writes, got {rp_err:?}"
-    );
-    assert_eq!(h.vm.space.heap.committed_writes(), w_rp);
+    skill_refresh(&mut h.vm, sk_t).unwrap();
+    assert_eq!(h.get(sk_t, "SkillState"), Value::Byte(2));
+    assert_eq!(h.get(h.pawn, "MoveSpeed"), Value::Float(100.0));
+
+    allow_active.set(true);
+    skill_refresh(&mut h.vm, sk_t).unwrap();
     assert_eq!(h.get(sk_t, "SkillState"), Value::Byte(1));
     assert_eq!(h.get(h.pawn, "MoveSpeed"), Value::Float(115.0));
 
-    // Paused state: Resume (direct & via Refresh Paused -> Active) also refuses with 0 writes!
-    h.set(sk_t, "SkillState", Value::Byte(2));
-    allow_active.set(true);
-    let w_r = h.vm.space.heap.committed_writes();
-    let r_err = skill_resume(&mut h.vm, sk_t).unwrap_err();
-    assert!(
-        matches!(r_err, VmError::NotYet(ref n)
-            if n.missing == Missing::NotPorted
-            && n.what.contains(ow_combat::skill_event::DEFERRED_ACTIVATIONS)
-            && !n.what.starts_with("stopped after partial writes")),
-        "Resume with non-empty deferred queue must refuse before writes, got {r_err:?}"
-    );
-    assert_eq!(h.vm.space.heap.committed_writes(), w_r);
-    assert_eq!(h.get(sk_t, "SkillState"), Value::Byte(2));
+    skill_deactivate(&mut h.vm, sk_t).unwrap();
+    assert_eq!(h.get(sk_t, "SkillState"), Value::Byte(0));
+    assert_eq!(h.get(h.pawn, "MoveSpeed"), Value::Float(100.0));
 
-    let rr_err = skill_refresh(&mut h.vm, sk_t).unwrap_err();
+    // Meanwhile, calling `SkillEffectManager.NotifySkillEvent` directly still enforces manager broadcast preflight.
+    let mgr_err = ow_combat::skill_event::notify_skill_event(
+        &mut h.vm,
+        h.manager,
+        SKILL_EVENT_PAUSED,
+        Some(h.controller),
+        false,
+    )
+    .unwrap_err();
     assert!(
-        matches!(rr_err, VmError::NotYet(ref n)
-            if n.missing == Missing::NotPorted
-            && n.what.contains(ow_combat::skill_event::DEFERRED_ACTIVATIONS)
-            && !n.what.starts_with("stopped after partial writes")),
-        "Refresh Paused->Active with non-empty deferred queue must refuse before writes, got {rr_err:?}"
+        matches!(mgr_err, VmError::NotYet(ref n) if n.missing == Missing::NotPorted && n.what.contains(ow_combat::skill_event::SKILL_HANDLER)),
+        "direct SkillEffectManager.NotifySkillEvent must still refuse matched skill handler, got {mgr_err:?}"
     );
-    assert_eq!(h.vm.space.heap.committed_writes(), w_r);
-    assert_eq!(h.get(sk_t, "SkillState"), Value::Byte(2));
 }
 
 /// Sol r2 Finding 4 [MED]: Off child evaluators under `CompoundExpressionEvaluator` (e.g.
@@ -4053,5 +4041,785 @@ fn pre_sol_compound_and_constraints_mark_after_partial_writes_and_ancestry_prece
     assert!(
         matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead && n.what.contains("not a player controller")),
         "ancestry check must precede residency on WeaponActionAvailableExpressionEvaluator, got {err:?}"
+    );
+}
+
+/// Sol r1 findings 2, 3, and 9 (#859):
+/// - Finding 2: UnrealScript `Skill.Activate` evaluates constraints ONCE (not twice!) via cached preflight state,
+///   and a stateful constraint evaluator that writes before a later preflight refusal causes that refusal to carry
+///   `PARTIAL_WRITES_PREFIX`.
+/// - Finding 3: UnrealScript `Skill.Activate` (with `BuildSkillEffects`) preflights `SkillEffectDefinitions` BEFORE
+///   `RegisterBehaviorConsumer` runs, so an unsupported target (`TARGET_Enemies`) refuses without stranding a
+///   registered consumer handle, and fixing the target lets retry succeed without duplicate registration.
+/// - Finding 9: Cold wrong-class `BehaviorProviderDefinition` refuses with a class-ancestry `VmError::Script` BEFORE
+///   `ensure_resident` on BOTH `skill_activate` and UnrealScript `Skill.Activate`.
+#[test]
+fn sol_r1_findings_2_3_and_9_script_activate_single_constraint_eval_effects_preflight_and_provider_ancestry() {
+    use ow_defs::identity::IdentityPolicy;
+    use ow_object::heap::Origin;
+    use ow_package::testkit::reflect::{toy_array_of, toy_struct};
+    use ow_package::testkit::script::{Asm, FunctionSpec, Param, ScriptToy};
+    use std::cell::Cell;
+
+    const SCRIPT: u32 = 0x1 | 0x2 | 0x20000;
+    const NATIVE: u32 = 0x400 | 0x20000;
+    const STATIC_NATIVE: u32 = 0x400 | 0x2000 | 0x20000;
+    const OUT_PARAM: u64 = 0x100;
+
+    // 1. Build GearboxFramework.upk with BehaviorKernel + BehaviorProviderDefinition + ExpressionEvaluator.
+    let mut gf = ScriptToy::with_imports(&[
+        "Class",
+        "Function",
+        "ScriptStruct",
+        "ObjectProperty",
+        "IntProperty",
+        "BoolProperty",
+        "NameProperty",
+        "ByteProperty",
+        "ArrayProperty",
+        "StructProperty",
+    ]);
+    let gf_obj = gf.class("Object", 0);
+    let bk = gf.class("BehaviorKernel", gf_obj);
+    let handle_s = toy_struct(&mut gf, bk, "BehaviorConsumerHandle", None);
+    let _ = gf.prop("Int", handle_s, "PID", 0, 0);
+    let gf_obj_param = |name: &str| Param {
+        type_ref: gf_obj,
+        ..Param::new("Object", name)
+    };
+    let _ = gf.function(
+        bk,
+        "RegisterBehaviorConsumer",
+        &[gf_obj_param("Consumer")],
+        Some(("Struct", handle_s)),
+        &[],
+        &FunctionSpec::new(STATIC_NATIVE, "RegisterBehaviorConsumer"),
+        |_| None,
+    );
+    let _ = gf.function(
+        bk,
+        "IntializeBehaviorProviderForConsumer",
+        &[
+            Param { type_ref: handle_s, ..Param::new("Struct", "ConsumerHandle") },
+            gf_obj_param("ProviderDefinition"),
+        ],
+        None,
+        &[],
+        &FunctionSpec::new(STATIC_NATIVE, "IntializeBehaviorProviderForConsumer"),
+        |_| None,
+    );
+    let _ = gf.function(
+        bk,
+        "BeginNondeterministicProviderRegistration",
+        &[Param { type_ref: handle_s, ..Param::new("Struct", "ConsumerHandle") }],
+        None,
+        &[],
+        &FunctionSpec::new(STATIC_NATIVE, "BeginNondeterministicProviderRegistration"),
+        |_| None,
+    );
+    let _ = gf.function(
+        bk,
+        "ForceUnregisterBehaviorConsumer",
+        &[Param { type_ref: handle_s, flags: OUT_PARAM, ..Param::new("Struct", "ConsumerHandle") }],
+        None,
+        &[],
+        &FunctionSpec::new(STATIC_NATIVE, "ForceUnregisterBehaviorConsumer"),
+        |_| None,
+    );
+    let bpd_c = gf.class("BehaviorProviderDefinition", gf_obj);
+    let seq_s = toy_struct(&mut gf, bpd_c, "BehaviorSequenceData", None);
+    let _ = gf.prop("Name", seq_s, "BehaviorSequenceName", 0, 0);
+    let _ = gf.prop("Bool", seq_s, "bEnabledOnSpawn", 0, 0);
+    let _ = gf.prop("Object", seq_s, "CustomEnableCondition", 0, gf_obj);
+    let _ = toy_array_of(&mut gf, bpd_c, "BehaviorSequences", "Struct", seq_s);
+    let eval_c = gf.class("ExpressionEvaluator", gf_obj);
+    let _ = gf.function(
+        eval_c,
+        "Evaluate",
+        &[gf_obj_param("Context")],
+        Some(("Bool", 0)),
+        &[],
+        &FunctionSpec::new(NATIVE, "Evaluate"),
+        |_| None,
+    );
+    let gf_bytes = gf.build();
+
+    // 2. Build WillowGame.upk with SkillDefinition (SkillEffectDefinitions + SkillConstraints + BPD),
+    //    Skill (Grade, SkillEffects, BuildSkillEffects, AddSkillEffect, Activate).
+    let mut t = ScriptToy::with_imports(&[
+        "Class",
+        "Function",
+        "ScriptStruct",
+        "ObjectProperty",
+        "BoolProperty",
+        "ByteProperty",
+        "IntProperty",
+        "IntAttributeProperty",
+        "FloatProperty",
+        "StrProperty",
+        "NameProperty",
+        "ArrayProperty",
+        "StructProperty",
+    ]);
+    let gf_pkg = t.p.add_import("Core", "Package", 0, "GearboxFramework");
+    let object = t.p.add_import("Core", "Class", gf_pkg, "Object");
+    let imp_bk = t.p.add_import("Core", "Class", gf_pkg, "BehaviorKernel");
+    let imp_handle_s = t.p.add_import("Core", "ScriptStruct", imp_bk, "BehaviorConsumerHandle");
+    let imp_bk_reg = t.p.add_import("Core", "Function", imp_bk, "RegisterBehaviorConsumer");
+    let imp_bk_init = t.p.add_import("Core", "Function", imp_bk, "IntializeBehaviorProviderForConsumer");
+    let imp_bk_begin = t.p.add_import("Core", "Function", imp_bk, "BeginNondeterministicProviderRegistration");
+
+    let wpc = t.class("WillowPlayerController", object);
+    let _p_scratch = t.prop("Int", wpc, "ScratchCounter", 0, 0);
+
+    let init_s = toy_struct(&mut t, 0, "AttributeInitializationData", None);
+    let _ = t.prop("Float", init_s, "BaseValueConstant", 0, 0);
+    let _ = t.prop("Object", init_s, "BaseValueAttribute", 0, object);
+    let _ = t.prop("Object", init_s, "InitializationDefinition", 0, object);
+    let _ = t.prop("Float", init_s, "BaseValueScaleConstant", 0, 0);
+
+    let bonus_s = toy_struct(&mut t, 0, "BonusUpgrade", None);
+    let _ = t.prop("Int", bonus_s, "GradeToApplyAt", 0, 0);
+    let _ = t.prop("Float", bonus_s, "Modifier", 0, 0);
+
+    let skill_def = t.class("SkillDefinition", object);
+    let effect_s = toy_struct(&mut t, skill_def, "SkillEffectData", None);
+    let _ = t.prop("Object", effect_s, "AttributeToModify", 0, object);
+    let _ = t.prop("Byte", effect_s, "ModifierType", 0, 0);
+    let _ = t.prop("Byte", effect_s, "EffectTarget", 0, 0);
+    let _ = t.prop("Bool", effect_s, "bIncludeSelfAsTarget", 0, 0);
+    let _ = t.prop("Byte", effect_s, "TargetCriteria", 0, 0);
+    let _ = t.prop("Name", effect_s, "TargetInstanceDataName", 0, 0);
+    let _ = t.prop("Int", effect_s, "GradeToStartApplyingEffect", 0, 0);
+    let _ = t.prop("Int", effect_s, "PerGradeUpgradeInterval", 0, 0);
+    let _ = t.prop("Struct", effect_s, "BaseModifierValue", 0, init_s);
+    let _ = t.prop("Struct", effect_s, "PerGradeUpgrade", 0, init_s);
+    let _ = toy_array_of(&mut t, effect_s, "BonusUpgradeList", "Struct", bonus_s);
+
+    let constraint_s = toy_struct(&mut t, skill_def, "SkillConstraintData", None);
+    let _ = t.prop("Bool", constraint_s, "bApplyConstraintOnActivatation", 0, 0);
+    let _ = t.prop("Bool", constraint_s, "bApplyConstraintWhileActive", 0, 0);
+    let _ = t.prop("Bool", constraint_s, "bApplyConstraintWhilePaused", 0, 0);
+    let _ = t.prop("Object", constraint_s, "Evaluator", 0, object);
+    let _ = toy_array_of(&mut t, constraint_s, "EvaluatorDefinitions", "Object", object);
+    let _ = t.prop("Byte", constraint_s, "OnFailure", 0, 0);
+
+    let p_bpd = t.prop("Object", skill_def, "BehaviorProviderDefinition", 0, object);
+    let _ = t.prop("Object", skill_def, "SkillVisionModeCoordinatedEffect", 0, object);
+    let _ = toy_array_of(&mut t, skill_def, "SkillConstraints", "Struct", constraint_s);
+    let _ = toy_array_of(&mut t, skill_def, "SkillEffectDefinitions", "Struct", effect_s);
+    let _ = t.prop("Float", skill_def, "SkillEffectUpdateIterval", 0, 0);
+
+    let skill = t.class("Skill", object);
+    let applied_s = toy_struct(&mut t, skill, "AppliedSkillEffect", None);
+    let _ = t.prop("Struct", applied_s, "EffectData", 0, effect_s);
+    let _ = t.prop("Object", applied_s, "Modifier", 0, object);
+    let _ = toy_array_of(&mut t, applied_s, "Contexts", "Object", object);
+
+    let p_def = t.prop("Object", skill, "Definition", 0, skill_def);
+    let _p_inst = t.prop("Object", skill, "SkillInstigator", 0, object);
+    let p_state = t.prop("Byte", skill, "SkillState", 0, 0);
+    let p_handle = t.prop("Struct", skill, "ConsumerHandle", 0, imp_handle_s);
+    let _p_grade = t.prop("IntAttribute", skill, "Grade", 0, 0);
+    let _p_next = t.prop("Float", skill, "NextContextUpdateTime", 0, 0);
+    let _p_effects = toy_array_of(&mut t, skill, "SkillEffects", "Struct", applied_s);
+
+    let f_calc_state = t
+        .function(
+            skill,
+            "CalculateStateBasedOnConstraints",
+            &[Param::new("Bool", "bActivation")],
+            Some(("Byte", 0)),
+            &[],
+            &FunctionSpec::new(NATIVE, "CalculateStateBasedOnConstraints"),
+            |_| None,
+        )
+        .function;
+    let f_build_effects = t
+        .function(
+            skill,
+            "BuildSkillEffects",
+            &[],
+            None,
+            &[],
+            &FunctionSpec::new(NATIVE, "BuildSkillEffects"),
+            |_| None,
+        )
+        .function;
+
+    // UnrealScript `Skill.Activate`:
+    //   SkillState = CalculateStateBasedOnConstraints(true);
+    //   if (SkillState != 0) {
+    //     ConsumerHandle = BehaviorKernel.RegisterBehaviorConsumer(self);
+    //     BehaviorKernel.IntializeBehaviorProviderForConsumer(ConsumerHandle, Definition.BehaviorProviderDefinition);
+    //     BehaviorKernel.BeginNondeterministicProviderRegistration(ConsumerHandle);
+    //     BuildSkillEffects();
+    //     return true;
+    //   }
+    //   return false;
+    t.function(skill, "Activate", &[], Some(("Bool", 0)), &[], &FunctionSpec::new(SCRIPT, "Activate"), |_| {
+        let mut a = Asm::new();
+        a.stmt().raw(&[0x0F]).instance(p_state).final_function(f_calc_state, |a| {
+            a.raw(&[0x27]); // True
+        });
+        let j_skip = a.stmt().jump_if_not(|a| {
+            a.raw(&[0x38, 0x3B]).instance(p_state);
+        });
+        a.stmt().raw(&[0x0F]).instance(p_handle).class_context(imp_bk, |a| {
+            a.final_function(imp_bk_reg, |a| {
+                a.self_();
+            });
+        });
+        a.stmt().class_context(imp_bk, |a| {
+            a.final_function(imp_bk_init, |a| {
+                a.instance(p_handle);
+                a.context(|a| { a.instance(p_def); }, |a| { a.instance(p_bpd); });
+            });
+        });
+        a.stmt().class_context(imp_bk, |a| {
+            a.final_function(imp_bk_begin, |a| {
+                a.instance(p_handle);
+            });
+        });
+        a.stmt().final_function(f_build_effects, |_| {});
+        a.stmt().raw(&[0x04, 0x27]);
+        a.patch(j_skip);
+        a.stmt().raw(&[0x04, 0x28]);
+        a.end();
+        Some(a)
+    });
+
+    let wg_bytes = t.build();
+    let dir = std::env::temp_dir().join(format!("ow_sol_r1_239_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("GearboxFramework.upk"), &gf_bytes).unwrap();
+    std::fs::write(dir.join("WillowGame.upk"), &wg_bytes).unwrap();
+
+    let defs = DefStore::open(dir.clone(), IdentityPolicy::FirstInScanOrder, ParityMode::Off).unwrap();
+    let mut vm = Vm::new(
+        ObjectSpace::new(),
+        defs,
+        Rc::new(AttributeSystem::standard().unwrap()),
+        ParityMode::Off,
+    );
+    let eval_calls = Rc::new(Cell::new(0u32));
+    let eval_mutates = Rc::new(Cell::new(false));
+    let eval_ret = Rc::new(Cell::new(true));
+    let build_calls = Rc::new(Cell::new(0u32));
+
+    ow_vm::natives_core::Pack.register(&mut vm).unwrap();
+    let _ = vm.find_class("GearboxFramework.BehaviorKernel").unwrap();
+    let _ = vm.find_class("GearboxFramework.BehaviorProviderDefinition").unwrap();
+    let _ = vm.find_class("GearboxFramework.ExpressionEvaluator").unwrap();
+    let _ = vm.find_class("WillowGame.Skill").unwrap();
+    let _ = vm.find_class("WillowGame.SkillDefinition").unwrap();
+    let _ = vm.find_class("WillowGame.WillowPlayerController").unwrap();
+    ow_behavior::kernel::natives::Pack.register(&mut vm).unwrap();
+    crate::action_skill::Pack.register(&mut vm).unwrap();
+
+    // Register stateful constraint evaluator & BuildSkillEffects native.
+    {
+        let calls = eval_calls.clone();
+        let mutates = eval_mutates.clone();
+        let ret = eval_ret.clone();
+        ow_combat::hit::bind_fn(&mut vm, "GearboxFramework.ExpressionEvaluator.Evaluate", move |c| {
+            calls.set(calls.get() + 1);
+            if mutates.get()
+                && let Ok(Value::Object(Some(ctx))) = c.arg(0)
+            {
+                let cls = c.vm.space.heap.get(*ctx)?.class;
+                if let Some(p) = c.vm.space.prop(cls, "ScratchCounter") {
+                    c.vm.space.write(*ctx, PropAddr::scalar(p), Value::Int(calls.get() as i32))?;
+                }
+            }
+            Ok(Value::Bool(ret.get()))
+        })
+        .unwrap();
+    }
+    {
+        let bcalls = build_calls.clone();
+        ow_combat::hit::bind_fn(&mut vm, "WillowGame.Skill.BuildSkillEffects", move |c| {
+            bcalls.set(bcalls.get() + 1);
+            let skill = c.this.unwrap();
+            let sk_c = c.vm.space.heap.get(skill)?.class;
+            let p_def = c.vm.space.prop(sk_c, "Definition").unwrap();
+            let Value::Object(Some(def)) = *c.vm.space.read(skill, PropAddr::scalar(p_def))? else {
+                return Ok(Value::None);
+            };
+            let inst = get_effect_instigator(c.vm, skill)?;
+            let def_c = c.vm.space.heap.get(def)?.class;
+            let p_defs = c.vm.space.prop(def_c, "SkillEffectDefinitions").unwrap();
+            let defs = c.vm.space.read(def, PropAddr::scalar(p_defs))?.elements().unwrap().to_vec();
+            for ed in defs {
+                add_skill_effect(c.vm, skill, inst, ed)?;
+            }
+            Ok(Value::None)
+        })
+        .unwrap();
+    }
+
+    // Define Core.AttributeModifier and Engine.AttributeDefinition so AddSkillEffect & preflight run.
+    let gf_obj_c = vm.find_class("GearboxFramework.Object").unwrap();
+    let _mod_c = reg_class(
+        &mut vm.space,
+        "Core.AttributeModifier",
+        Some(gf_obj_c),
+        vec![
+            ("Type", PropKind::Byte { enum_: None }),
+            ("Value", PropKind::Float),
+        ],
+    );
+    let attr_def_c = reg_class(
+        &mut vm.space,
+        "Engine.AttributeDefinition",
+        Some(gf_obj_c),
+        vec![
+            ("ContextResolverChain", PropKind::Array(Box::new(PropKind::Object { class: gf_obj_c }))),
+            ("ValueResolverChain", PropKind::Array(Box::new(PropKind::Object { class: gf_obj_c }))),
+        ],
+    );
+    let attr_def = vm.instantiate(attr_def_c, "AttrDef_Enemies").unwrap();
+
+    let set = |vm: &mut Vm, o: ObjRef, name: &str, v: Value| {
+        let cls = vm.space.heap.get(o).unwrap().class;
+        let p = vm.space.prop(cls, name).unwrap();
+        vm.space.write(o, PropAddr::scalar(p), v).unwrap();
+    };
+    let get = |vm: &Vm, o: ObjRef, name: &str| -> Value {
+        let cls = vm.space.heap.get(o).unwrap().class;
+        let p = vm.space.prop(cls, name).unwrap();
+        vm.space.read(o, PropAddr::scalar(p)).unwrap().clone()
+    };
+    let set_field = |vm: &Vm, sv: &mut ow_object::value::StructValue, name: &str, v: Value| {
+        let layout = vm.space.classes.struct_layout(sv.ty).unwrap();
+        let nid = vm.space.names.find(name).unwrap();
+        let (idx, _) = layout.field(nid).unwrap();
+        sv.fields[idx as usize] = v;
+    };
+
+    let pc_c = vm.find_class("WillowGame.WillowPlayerController").unwrap();
+    let def_c = vm.find_class("WillowGame.SkillDefinition").unwrap();
+    let sk_c = vm.find_class("WillowGame.Skill").unwrap();
+    let ev_c = vm.find_class("GearboxFramework.ExpressionEvaluator").unwrap();
+    let pc = vm.instantiate(pc_c, "PC").unwrap();
+    let def = vm.instantiate(def_c, "Def").unwrap();
+    let sk = vm.instantiate(sk_c, "Sk").unwrap();
+    let ev = vm.instantiate(ev_c, "Ev").unwrap();
+    let vision = vm.instantiate(gf_obj_c, "Vis").unwrap();
+
+    // Populate constraint row & invalid handle.
+    let con_sid = vm.space.classes.struct_by_path("WillowGame.SkillDefinition.SkillConstraintData").unwrap();
+    let mut con = vm.space.classes.struct_layout(con_sid).unwrap().zero().as_struct().unwrap().clone();
+    set_field(&vm, &mut con, "bApplyConstraintOnActivatation", Value::Bool(true));
+    set_field(&vm, &mut con, "Evaluator", Value::Object(Some(ev)));
+    set_field(&vm, &mut con, "OnFailure", Value::Byte(0));
+    set(&mut vm, def, "SkillConstraints", Value::array(vec![Value::Struct(Rc::new(con))]));
+    set(&mut vm, sk, "Definition", Value::Object(Some(def)));
+    set(&mut vm, sk, "SkillInstigator", Value::Object(Some(pc)));
+    set(&mut vm, sk, "Grade", Value::Int(1));
+    let handle_sid = vm.space.classes.struct_by_path("GearboxFramework.BehaviorKernel.BehaviorConsumerHandle").unwrap();
+    let mut inv = vm.space.classes.struct_layout(handle_sid).unwrap().zero().as_struct().unwrap().clone();
+    set_field(&vm, &mut inv, "PID", Value::Int(-1));
+    set(&mut vm, sk, "ConsumerHandle", Value::Struct(Rc::new(inv)));
+
+    let f_activate = vm.find_function(SKILL_ACTIVATE).unwrap();
+
+    // --- Finding 9: Cold wrong-class BehaviorProviderDefinition refuses ancestry BEFORE ensure_resident ---
+    let cold_wrong_bpd = vm
+        .space
+        .alloc_stand_in(pc_c, "ColdWrongBpd", Origin::Default { class: pc_c })
+        .unwrap();
+    set(&mut vm, def, "BehaviorProviderDefinition", Value::Object(Some(cold_wrong_bpd)));
+    let err_script_bpd = vm.call(f_activate, Some(sk), vec![]).unwrap_err();
+    assert!(
+        matches!(err_script_bpd, VmError::Script { ref message, .. } if message.contains("not a behavior provider")),
+        "script Activate must reject cold wrong-class provider on ancestry BEFORE residency, got {err_script_bpd:?}"
+    );
+    set(&mut vm, def, "BehaviorProviderDefinition", Value::Object(None));
+    {
+        let mut h = Harness::new(ParityMode::Off);
+        let cold_wrong = h
+            .vm
+            .space
+            .alloc_stand_in(h.pawn_c, "ColdWrongBpdDirect", Origin::Default { class: h.pawn_c })
+            .unwrap();
+        let d = h.make_skill_def("SkillDef_ColdWrongBpd");
+        h.set(d, "BehaviorProviderDefinition", Value::Object(Some(cold_wrong)));
+        let s = h.make_skill("Skill_ColdWrongBpd", d, 1);
+        let err_direct_bpd = skill_activate(&mut h.vm, s).unwrap_err();
+        assert!(
+            matches!(err_direct_bpd, VmError::Script { ref message, .. } if message.contains("not a behavior provider")),
+            "direct skill_activate must reject cold wrong-class provider on ancestry BEFORE residency, got {err_direct_bpd:?}"
+        );
+    }
+
+    // --- Finding 2: Stateful constraint evaluator writes before a later preflight refusal -> single eval + PARTIAL_WRITES_PREFIX ---
+    eval_calls.set(0);
+    eval_mutates.set(true);
+    eval_ret.set(true);
+    set(&mut vm, def, "SkillVisionModeCoordinatedEffect", Value::Object(Some(vision)));
+    let err_partial = vm.call(f_activate, Some(sk), vec![]).unwrap_err();
+    assert_eq!(eval_calls.get(), 1, "constraint evaluator must run exactly once on refusal");
+    assert!(
+        matches!(err_partial, VmError::NotYet(ref n) if n.missing == Missing::NotPorted && n.what.starts_with(ow_core::notyet::PARTIAL_WRITES_PREFIX)),
+        "refusal after stateful constraint evaluator write must carry PARTIAL_WRITES_PREFIX, got {err_partial:?}"
+    );
+    set(&mut vm, def, "SkillVisionModeCoordinatedEffect", Value::Object(None));
+    eval_mutates.set(false);
+
+    // --- Finding 3: Unsupported SkillEffectDefinitions refuses BEFORE RegisterBehaviorConsumer (no stranded consumer!) ---
+    let eff_sid = vm.space.classes.struct_by_path("WillowGame.SkillDefinition.SkillEffectData").unwrap();
+    let init_sid = vm.space.classes.struct_by_path("WillowGame.AttributeInitializationData").unwrap();
+    let mut base_init = vm.space.classes.struct_layout(init_sid).unwrap().zero().as_struct().unwrap().clone();
+    set_field(&vm, &mut base_init, "BaseValueConstant", Value::Float(10.0));
+    set_field(&vm, &mut base_init, "BaseValueScaleConstant", Value::Float(1.0));
+    let mut bad_eff = vm.space.classes.struct_layout(eff_sid).unwrap().zero().as_struct().unwrap().clone();
+    set_field(&vm, &mut bad_eff, "AttributeToModify", Value::Object(Some(attr_def)));
+    set_field(&vm, &mut bad_eff, "EffectTarget", Value::Byte(3)); // TARGET_Enemies (unsupported)
+    set_field(&vm, &mut bad_eff, "BaseModifierValue", Value::Struct(Rc::new(base_init.clone())));
+    set_field(&vm, &mut bad_eff, "PerGradeUpgrade", Value::Struct(Rc::new(base_init.clone())));
+    set(&mut vm, def, "SkillEffectDefinitions", Value::array(vec![Value::Struct(Rc::new(bad_eff))]));
+
+    eval_calls.set(0);
+    let w_before_eff = vm.space.heap.committed_writes();
+    let err_eff = vm.call(f_activate, Some(sk), vec![]).unwrap_err();
+    assert_eq!(eval_calls.get(), 1, "constraint evaluator must run once before effects preflight refusal");
+    assert!(
+        matches!(err_eff, VmError::NotYet(ref n) if n.missing == Missing::NotRead && n.what.contains("TARGET_Enemies")),
+        "expected NotRead for TARGET_Enemies in SkillEffectDefinitions preflight, got {err_eff:?}"
+    );
+    assert_eq!(vm.space.heap.committed_writes(), w_before_eff, "effects preflight refusal must make 0 writes");
+    assert_eq!(
+        ow_behavior::kernel::natives::process_of(&vm, sk).unwrap(),
+        None,
+        "unsupported SkillEffectDefinitions must NOT strand a registered behavior consumer"
+    );
+    assert_eq!(build_calls.get(), 0, "BuildSkillEffects must not run when preflight refuses");
+
+    // --- Fix SkillEffectDefinitions to clean no-attr effect & retry -> succeeds cleanly with single constraint eval! ---
+    let mut ok_eff = vm.space.classes.struct_layout(eff_sid).unwrap().zero().as_struct().unwrap().clone();
+    set_field(&vm, &mut ok_eff, "AttributeToModify", Value::Object(None));
+    set_field(&vm, &mut ok_eff, "EffectTarget", Value::Byte(1)); // TARGET_Self
+    set_field(&vm, &mut ok_eff, "BaseModifierValue", Value::Struct(Rc::new(base_init.clone())));
+    set_field(&vm, &mut ok_eff, "PerGradeUpgrade", Value::Struct(Rc::new(base_init)));
+    set(&mut vm, def, "SkillEffectDefinitions", Value::array(vec![Value::Struct(Rc::new(ok_eff))]));
+
+    eval_calls.set(0);
+    assert_eq!(vm.call(f_activate, Some(sk), vec![]).unwrap().ret, Value::Bool(true));
+    assert_eq!(eval_calls.get(), 1, "Skill.Activate must evaluate constraints exactly ONCE (never twice)");
+    assert_eq!(ow_behavior::kernel::natives::process_of(&vm, sk).unwrap(), Some(0));
+    assert_eq!(build_calls.get(), 1);
+    assert_eq!(get(&vm, sk, "SkillEffects").elements().unwrap().len(), 1);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Sol r1 finding 4 (#859): `Skill.Refresh` / `Skill.ForceRefresh` validates `ObjectPropertyAttributeValueResolver`
+/// target properties on resolved contexts BEFORE detaching old modifiers, so a missing `PropertyName` refuses
+/// write-free and leaves existing modifiers attached!
+#[test]
+fn sol_r1_finding4_refresh_missing_property_name_leaves_old_modifiers_attached() {
+    let mut h = Harness::new(ParityMode::Off);
+    let speed_attr = h.make_pawn_attr("Attr_Speed", "MoveSpeed", false);
+    let missing_prop_attr = h.make_pawn_attr("Attr_MissingProp", "NoSuchPawnProperty", false);
+
+    // Activate cleanly with a constant modifier (PreAdd +15 -> MoveSpeed == 115.0).
+    let eff = h.make_effect_data(Some(speed_attr), 1, 1, true, 1, 1, 15.0, 0.0);
+    let def = h.make_skill_def("SkillDef_MissingPropRefresh");
+    h.set(def, "SkillEffectDefinitions", Value::array(vec![eff]));
+    let skill = h.make_skill("Skill_MissingPropRefresh", def, 1);
+    assert!(skill_activate(&mut h.vm, skill).unwrap());
+    assert_eq!(h.get(h.pawn, "MoveSpeed"), Value::Float(115.0));
+
+    // Mutate the live AppliedSkillEffect's BaseModifierValue.BaseValueAttribute to `missing_prop_attr`.
+    let mut rows = h.get(skill, "SkillEffects").elements().unwrap().to_vec();
+    let mut app_sv = rows[0].as_struct().unwrap().clone();
+    let mut ed_sv = app_sv.fields[0].as_struct().unwrap().clone();
+    ed_sv.fields[8] = Value::structure(
+        h.init_data_s,
+        vec![
+            Value::Float(0.0),
+            Value::Object(Some(missing_prop_attr)),
+            Value::Object(None),
+            Value::Float(1.0),
+        ],
+    );
+    app_sv.fields[0] = Value::Struct(Rc::new(ed_sv));
+    rows[0] = Value::Struct(Rc::new(app_sv));
+    h.set(skill, "SkillEffects", Value::array(rows));
+
+    // ForceRefresh must refuse NotRead for NoSuchPawnProperty with ZERO writes and MoveSpeed STILL 115.0!
+    let w_before = h.vm.space.heap.committed_writes();
+    let err = skill_force_refresh(&mut h.vm, skill).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            VmError::NotYet(ref n)
+                if n.missing == Missing::NotRead
+                    && n.what.contains("NoSuchPawnProperty")
+                    && !n.what.starts_with(ow_core::notyet::PARTIAL_WRITES_PREFIX)
+        ),
+        "missing PropertyName must refuse write-free in Refresh preflight, got {err:?}"
+    );
+    assert_eq!(h.vm.space.heap.committed_writes(), w_before, "Refresh must make 0 writes on missing PropertyName");
+    assert_eq!(
+        h.get(h.pawn, "MoveSpeed"),
+        Value::Float(115.0),
+        "old modifier must remain attached on Refresh refusal"
+    );
+}
+
+/// Sol r1 finding 5 (#859): Context preflight in `UpdateSkillEffectContexts` / `AddSkillEffect` does NOT load cold
+/// interface packages (e.g. `BalancedActorAttributeContextResolver` -> `Engine.IBalancedActor`) and does NOT
+/// spuriously prefix write-free `NotYet` refusals with `"stopped after partial writes: "`.
+#[test]
+fn sol_r1_finding5_context_preflight_is_load_free_for_interfaces_and_unmarked_when_write_free() {
+    use ow_defs::identity::IdentityPolicy;
+    use ow_package::testkit::script::ScriptToy;
+
+    let dir = std::env::temp_dir().join(format!("ow_sol_r1_f5_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Cold Engine.upk exporting Engine.IBalancedActor (not loaded into ClassTable yet!).
+    let eng_bytes = {
+        let mut eng = ScriptToy::with_imports(&["Class"]);
+        let obj = eng.class("Object", 0);
+        let iface = eng.class("Interface", obj);
+        eng.class("IBalancedActor", iface);
+        eng.build()
+    };
+
+    let defs = DefStore::from_synthetic(
+        &dir,
+        &[("Engine.upk", eng_bytes.as_slice())],
+        IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+    )
+    .unwrap();
+    let mut h = Harness::new(ParityMode::Off);
+    h.vm.defs = defs;
+
+    let bal_ctx_c = reg_class(
+        &mut h.vm.space,
+        "Engine.BalancedActorAttributeContextResolver",
+        Some(h.object_c),
+        vec![],
+    );
+    let bal_ctx = h.vm.instantiate(bal_ctx_c, "BalCtx").unwrap();
+    let bal_attr = h.vm.instantiate(h.attr_def_c, "Attr_Balanced").unwrap();
+    h.set(bal_attr, "ContextResolverChain", Value::array(vec![Value::Object(Some(bal_ctx))]));
+    h.set(bal_attr, "ValueResolverChain", Value::array(vec![]));
+
+    let eff = h.make_effect_data(Some(bal_attr), 0, 1, true, 1, 1, 10.0, 0.0);
+    let def = h.make_skill_def("SkillDef_BalancedCtx");
+    h.set(def, "SkillEffectDefinitions", Value::array(vec![eff]));
+    let skill = h.make_skill("Skill_BalancedCtx", def, 1);
+
+    let before_writes = h.vm.space.heap.committed_writes();
+    let before_loads = h.vm.defs.load_transitions();
+    let before_code = h.vm.class_code_loads();
+    let err = skill_activate(&mut h.vm, skill).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            VmError::NotYet(ref n)
+                if n.missing == Missing::NotRead
+                    && !n.what.starts_with(ow_core::notyet::PARTIAL_WRITES_PREFIX)
+        ),
+        "cold interface context preflight must refuse NotRead without partial-writes prefix, got {err:?}"
+    );
+    assert_eq!(h.vm.space.heap.committed_writes(), before_writes);
+    assert_eq!(h.vm.defs.load_transitions(), before_loads);
+    assert_eq!(h.vm.class_code_loads(), before_code);
+    assert!(
+        h.vm.space.classes.by_path("Engine.IBalancedActor").is_none(),
+        "context preflight must not load cold Engine.IBalancedActor package"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Sol r1 finding 6 (#859): When re-adding staged modifiers with notifications enabled during `Skill.Refresh`, if
+/// the first row's attribute-change notification deactivates the skill (clearing `SkillEffects`), the outer loop must
+/// stop and NOT attach remaining rows to the deactivated skill.
+#[test]
+fn sol_r1_finding6_reentrant_notification_deactivating_skill_does_not_attach_remaining_modifiers() {
+    let mut h = Harness::new(ParityMode::Off);
+    // Add a second notified attribute `MaxHealth` on `h.pawn_c`? Better: define a pawn subclass with two stack
+    // attributes (`MoveSpeed` notified + `HealthMax`)!
+    let speed_attr = h.make_pawn_attr("Attr_Speed", "MoveSpeed", false);
+    let health_attr = h.make_pawn_attr("Attr_MaxHealth", "MaxHealth", false);
+    // Define `WillowGame.TwoAttrPawn` with two stack attributes (`NotifiedSpeed` notified + `MaxHealth`).
+    let mod_c = h.vm.space.classes.by_path("Core.AttributeModifier").unwrap();
+    let mut props = stack_triple(&mut h.vm.space, "NotifiedSpeed", mod_c);
+    props[0].flags |= PropertyDecl::NOTIFY;
+    props.extend(stack_triple(&mut h.vm.space, "MaxHealth", mod_c));
+    let pawn2_c = h
+        .vm
+        .space
+        .classes
+        .define("WillowGame.TwoAttrPawn", Some(h.pawn_c), props)
+        .unwrap();
+    link_attr(&mut h.vm.space, pawn2_c, "NotifiedSpeed");
+    link_attr(&mut h.vm.space, pawn2_c, "MaxHealth");
+    let pawn2 = h.vm.instantiate(pawn2_c, "Pawn_TwoAttr").unwrap();
+    h.set(pawn2, "NotifiedSpeed", Value::Float(100.0));
+    h.set(pawn2, "NotifiedSpeedBaseValue", Value::Float(100.0));
+    h.set(pawn2, "MaxHealth", Value::Float(200.0));
+    h.set(pawn2, "MaxHealthBaseValue", Value::Float(200.0));
+    h.set(h.controller, "Pawn", Value::Object(Some(pawn2)));
+    let _ = speed_attr;
+
+    let notified_speed_attr = h.make_pawn_attr("Attr_NotifiedSpeed", "NotifiedSpeed", false);
+    let eff0 = h.make_effect_data(Some(notified_speed_attr), 1, 1, true, 1, 1, 10.0, 0.0);
+    let eff1 = h.make_effect_data(Some(health_attr), 1, 1, true, 1, 1, 50.0, 0.0);
+    let def = h.make_skill_def("SkillDef_ReentrantDeact");
+    h.set(def, "SkillEffectDefinitions", Value::array(vec![eff0, eff1]));
+    let skill = h.make_skill("Skill_ReentrantDeact", def, 1);
+
+    assert!(skill_activate(&mut h.vm, skill).unwrap());
+    assert_eq!(h.get(pawn2, "NotifiedSpeed"), Value::Float(110.0));
+    assert_eq!(h.get(pawn2, "MaxHealth"), Value::Float(250.0));
+
+    // Register a change notification on `WillowGame.TwoAttrPawn` that deactivates `skill` when `NotifiedSpeed`
+    // is re-added during `skill_force_refresh`.
+    let armed = Rc::new(std::cell::Cell::new(true));
+    let armed_cb = armed.clone();
+    h.vm.register_attribute_notify(
+        "WillowGame.TwoAttrPawn",
+        Rc::new(move |vm, _owner, _prop, _forms| {
+            if armed_cb.replace(false) {
+                skill_deactivate(vm, skill)?;
+            }
+            Ok(())
+        }),
+    )
+    .unwrap();
+
+    skill_force_refresh(&mut h.vm, skill).unwrap();
+    assert_eq!(h.get(skill, "SkillState"), Value::Byte(SkillState::Deactivated.byte()));
+    assert!(h.get(skill, "SkillEffects").elements().unwrap().is_empty());
+    assert_eq!(h.get(pawn2, "NotifiedSpeed"), Value::Float(100.0), "row 0 modifier must be removed on deactivate");
+    assert_eq!(
+        h.get(pawn2, "MaxHealth"),
+        Value::Float(200.0),
+        "row 1 modifier must NOT be attached after row 0 notification deactivated the skill"
+    );
+    assert!(
+        h.get(pawn2, "MaxHealthModifierStack").elements().unwrap().is_empty(),
+        "MaxHealthModifierStack must stay empty on deactivated skill"
+    );
+}
+
+/// Sol r1 finding 7 (#859): `Skill.ForceRefresh` sets the reflected `bForceRefreshModifiersNextTick = true` BEFORE
+/// invoking constraint or expiry callbacks, and preserves it as `true` when an expiry deactivates the skill.
+#[test]
+fn sol_r1_finding7_force_refresh_sets_reflected_flag_before_callbacks_and_preserves_on_expiry() {
+    let mut h = Harness::new(ParityMode::Off);
+    let speed_attr = h.make_pawn_attr("Attr_Speed", "MoveSpeed", false);
+    let eff = h.make_effect_data(Some(speed_attr), 0, 1, true, 1, 1, 15.0, 0.0);
+
+    // 1. Constraint callback observes `bForceRefreshModifiersNextTick == true` during ForceRefresh.
+    let ev = h.vm.instantiate(h.custom_eval_c, "Ev_FlagObserver").unwrap();
+    let seen_in_constraint = Rc::new(std::cell::Cell::new(None::<bool>));
+    declare_native(
+        &mut h.vm,
+        "Test.CustomEvaluator.Evaluate",
+        vec![("ContextSource", PropKind::Object { class: h.object_c }, 0)],
+        Some(PropKind::Bool),
+    );
+    let def1 = h.make_skill_def("SkillDef_ForceFlagConstraint");
+    let con = h.make_constraint(Some(ev), vec![], false, true, false, SkillState::Paused);
+    h.set(def1, "SkillEffectDefinitions", Value::array(vec![eff.clone()]));
+    h.set(def1, "SkillConstraints", Value::array(vec![con]));
+    let sk1 = h.make_skill("Skill_ForceFlagConstraint", def1, 1);
+    assert!(skill_activate(&mut h.vm, sk1).unwrap());
+    h.set(sk1, "bForceRefreshModifiersNextTick", Value::Bool(false));
+    {
+        let obs = seen_in_constraint.clone();
+        ow_combat::hit::bind_fn(&mut h.vm, "Test.CustomEvaluator.Evaluate", move |c| {
+            let cls = c.vm.space.heap.get(sk1)?.class;
+            let p = c.vm.space.prop(cls, "bForceRefreshModifiersNextTick").unwrap();
+            let flag = matches!(c.vm.space.read(sk1, PropAddr::scalar(p))?, Value::Bool(true));
+            obs.set(Some(flag));
+            Ok(Value::Bool(true))
+        })
+        .unwrap();
+    }
+    skill_force_refresh(&mut h.vm, sk1).unwrap();
+    assert_eq!(
+        seen_in_constraint.get(),
+        Some(true),
+        "constraint evaluator must observe bForceRefreshModifiersNextTick == true during ForceRefresh"
+    );
+    assert_eq!(
+        h.get(sk1, "bForceRefreshModifiersNextTick"),
+        Value::Bool(false),
+        "Step 5.5 clears bForceRefreshModifiersNextTick after refreshing active skill"
+    );
+
+    // 2. ActionSkill expiry callbacks (`OnActionSkillWantsToDeactivate` & `IsDeactivateBlocked`) observe
+    //    `bForceRefreshModifiersNextTick == true`, and unblocked expiry returns with it STILL `true`!
+    let as_obj = h.vm.instantiate(h.action_skill_c, "AS_FlagObserver").unwrap();
+    let seen_wants = Rc::new(std::cell::Cell::new(None::<bool>));
+    let seen_blocked = Rc::new(std::cell::Cell::new(None::<bool>));
+    declare_native(
+        &mut h.vm,
+        "Engine.Pawn.ActionSkillStarted",
+        vec![("Def", PropKind::Object { class: h.object_c }, 0)],
+        None,
+    );
+    declare_native(&mut h.vm, "Engine.Pawn.ActionSkillEnded", vec![], None);
+    ow_combat::hit::bind_fn(&mut h.vm, "Engine.Pawn.ActionSkillStarted", |_| Ok(Value::None)).unwrap();
+    ow_combat::hit::bind_fn(&mut h.vm, "Engine.Pawn.ActionSkillEnded", |_| Ok(Value::None)).unwrap();
+    declare_native(&mut h.vm, "WillowGame.ActionSkill.OnActionSkillWantsToDeactivate", vec![], None);
+    declare_native(
+        &mut h.vm,
+        "WillowGame.ActionSkill.IsDeactivateBlocked",
+        vec![],
+        Some(PropKind::Bool),
+    );
+    let def2 = h.make_skill_def("SkillDef_ForceFlagExpiry");
+    h.set(def2, "DurationType", Value::Byte(1)); // Timed
+    h.set(def2, "ActionSkillArchetype", Value::Object(Some(as_obj)));
+    h.set(def2, "SkillEffectDefinitions", Value::array(vec![eff]));
+    let sk2 = h.make_skill("Skill_ForceFlagExpiry", def2, 1);
+    h.set(h.pawn, "MyActionSkill", Value::Object(Some(as_obj)));
+    assert!(skill_activate(&mut h.vm, sk2).unwrap());
+    h.set(sk2, "StartTime", Value::Float(10.0));
+    h.set(sk2, "Duration", Value::Float(5.0));
+    h.set(h.world_info, "TimeSeconds", Value::Float(20.0));
+    h.set(sk2, "bForceRefreshModifiersNextTick", Value::Bool(false));
+    {
+        let obs = seen_wants.clone();
+        ow_combat::hit::bind_fn(&mut h.vm, "WillowGame.ActionSkill.OnActionSkillWantsToDeactivate", move |c| {
+            let cls = c.vm.space.heap.get(sk2)?.class;
+            let p = c.vm.space.prop(cls, "bForceRefreshModifiersNextTick").unwrap();
+            let flag = matches!(c.vm.space.read(sk2, PropAddr::scalar(p))?, Value::Bool(true));
+            obs.set(Some(flag));
+            Ok(Value::None)
+        })
+        .unwrap();
+    }
+    {
+        let obs = seen_blocked.clone();
+        ow_combat::hit::bind_fn(&mut h.vm, "WillowGame.ActionSkill.IsDeactivateBlocked", move |c| {
+            let cls = c.vm.space.heap.get(sk2)?.class;
+            let p = c.vm.space.prop(cls, "bForceRefreshModifiersNextTick").unwrap();
+            let flag = matches!(c.vm.space.read(sk2, PropAddr::scalar(p))?, Value::Bool(true));
+            obs.set(Some(flag));
+            Ok(Value::Bool(false))
+        })
+        .unwrap();
+    }
+    skill_force_refresh(&mut h.vm, sk2).unwrap();
+    assert_eq!(seen_wants.get(), Some(true), "OnActionSkillWantsToDeactivate must observe force flag == true");
+    assert_eq!(seen_blocked.get(), Some(true), "IsDeactivateBlocked must observe force flag == true");
+    assert_eq!(h.get(sk2, "SkillState"), Value::Byte(SkillState::Deactivated.byte()));
+    assert_eq!(
+        h.get(sk2, "bForceRefreshModifiersNextTick"),
+        Value::Bool(true),
+        "ForceRefresh expiring a skill must return with bForceRefreshModifiersNextTick still true"
     );
 }

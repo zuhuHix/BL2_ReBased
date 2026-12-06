@@ -268,7 +268,7 @@ struct NotifySkillEventBinding(NativeFn);
 
 /// Returns `true` when `f` is currently bound to the production [`notify_skill_event_native`] installed by
 /// [`register`] (unaudited, read-only).
-pub(crate) fn is_production_notify_skill_event(vm: &Vm, f: FuncId) -> Result<bool, VmError> {
+pub fn is_production_notify_skill_event(vm: &Vm, f: FuncId) -> Result<bool, VmError> {
     let Some(svc) = vm.service::<NotifySkillEventBinding>() else {
         return Ok(false);
     };

@@ -67,6 +67,16 @@ fn equipment_location(cx: &mut EvalCx<'_>, resolver: ObjRef) -> Result<u8, AttrE
 /// store with packages but no `IBodyPawn` class has no implementer. Any other lookup failure (a table entry naming a
 /// non-class export, a package that fails to load) is its typed error, not this `NotYet`.
 fn declares_body_pawn(cx: &mut EvalCx<'_>, source: ObjRef) -> Result<bool, AttrError> {
+    if crate::eval::load_free_unit().is_some() {
+        let parts = cx.world.parts();
+        return super::implements_interface_read_only(
+            parts.space,
+            parts.defs.as_deref(),
+            source,
+            BODY_PAWN_INTERFACE,
+            WHO,
+        );
+    }
     let unknown = |why: String| -> AttrError {
         NotYet::not_read(
             format!("{WHO}: whether the source class implements IBodyPawn ({why})"),

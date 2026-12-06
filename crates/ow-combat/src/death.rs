@@ -658,7 +658,6 @@ fn evaluate_compound_expression_off_inner(
     const WHAT: &str = COMPOUND_EVALUATE_PATH;
     compound_resident(vm, evaluator, WHAT)?;
     let expr1 = compound_scalar_obj(vm, evaluator, "Expression1", WHAT)?;
-    let expr2 = compound_scalar_obj(vm, evaluator, "Expression2", WHAT)?;
     let (op_p, op_d) = compound_scalar_decl(vm, evaluator, "Operator", WHAT)?;
     let op_kind = op_d.kind.clone();
     if !matches!(
@@ -744,6 +743,7 @@ fn evaluate_compound_expression_off_inner(
     if !is_and && first {
         return Ok(true);
     }
+    let expr2 = compound_scalar_obj(vm, evaluator, "Expression2", WHAT)?;
     let second = eval_side(vm, expr2)?;
     Ok(if is_and { first && second } else { first || second })
 }

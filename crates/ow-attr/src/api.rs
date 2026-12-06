@@ -625,6 +625,18 @@ pub trait ValueResolver {
         Ok(())
     }
 
+    /// Read-only, load-free check of resolver-specific data on a resolved `context` before mutating or detaching
+    /// modifiers ([`AttributeSystem::preflight_init_resident_on`]). Implementations must not load, write, or draw
+    /// RNG. Defaults to `Ok(())`.
+    fn preflight_read_on(
+        &self,
+        _resolver: ObjRef,
+        _context: ObjRef,
+        _cx: &mut EvalCx<'_>,
+    ) -> Result<(), AttrError> {
+        Ok(())
+    }
+
     /// The base value. The class default is the same as [`ValueResolver::value`] (section 6).
     fn base_value(
         &self,

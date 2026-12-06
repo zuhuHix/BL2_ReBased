@@ -83,6 +83,9 @@ pub fn implements_interface(
     interface: &str,
     who: &str,
 ) -> Result<bool, AttrError> {
+    if crate::eval::load_free_unit().is_some() {
+        return implements_interface_read_only(parts.space, parts.defs.as_deref(), o, interface, who);
+    }
     let space = &*parts.space;
     let class = space.heap.get(o)?.class;
     let Some(defs) = parts.defs else {

@@ -490,3 +490,128 @@ fn adopt_reference_mode_preserves_pre_aiclass_writes_on_missing_aiclass() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// Sol r1 finding 8 (#859): `CompoundExpressionEvaluator.Evaluate` reads `Expression2` lazily ONLY when not
+/// short-circuited:
+/// - `Or` with `Expression1 == None` (true) returns `Ok(true)` without failing on a decode-skipped `Expression2`.
+/// - `And` with `Expression1` returning `false` returns `Ok(false)` without failing on a decode-skipped `Expression2`.
+/// - `And` with `Expression1` returning `true` and mutating `evaluator.Expression2` observes the updated `Expression2`.
+#[test]
+fn sol_r1_finding8_compound_short_circuit_skips_expr2_and_sees_expr1_mutation() {
+    use ow_attr::AttributeSystem;
+    use ow_defs::DefStore;
+    use ow_defs::identity::IdentityPolicy;
+    use ow_object::heap::ObjectSpace;
+    use ow_object::ids::PropAddr;
+    use ow_object::layout::{PropKind, PropertyDecl};
+    use ow_object::value::Value;
+    use ow_package::testkit::ints;
+    use ow_package::testkit::script::ScriptToy;
+    use ow_vm::api::{FunctionDecl, NativeCall, Vm};
+    use std::rc::Rc;
+
+    let dir = std::env::temp_dir().join(format!("ow_combat_compound_lazy_expr2_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let pkg_bytes = {
+        let mut t = ScriptToy::with_imports(&["Class", "ObjectProperty", "ByteProperty", "IntProperty"]);
+        let obj_c = t.class("Object", 0);
+        let cmp_c = t.class("CompoundExpressionEvaluator", obj_c);
+        t.prop("Object", cmp_c, "Expression1", 0, obj_c);
+        t.prop("Object", cmp_c, "Expression2", 0, obj_c);
+        t.prop("Byte", cmp_c, "Operator", 0, 0);
+
+        // Export with malformed (8-byte IntProperty) Expression2 tag -> decode-skipped!
+        let mut body = ints(&[0]);
+        body.extend(t.p.tag("Expression2", "IntProperty", &ints(&[1, 2])));
+        body.extend_from_slice(&t.none);
+        t.p.add_export(cmp_c, "Cmp_SkipExpr2", body);
+        t.build()
+    };
+
+    let defs = DefStore::from_synthetic(
+        &dir,
+        &[("GearboxFramework.upk", pkg_bytes.as_slice())],
+        IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+    )
+    .unwrap();
+    let mut vm = Vm::new(
+        ObjectSpace::new(),
+        defs,
+        Rc::new(AttributeSystem::standard().unwrap()),
+        ParityMode::Off,
+    );
+
+    let cmp_path = ow_core::ObjectPath::parse("GearboxFramework.Cmp_SkipExpr2").unwrap();
+    let cmp_skip = vm.defs.find(&mut vm.space, &cmp_path).unwrap().unwrap();
+    vm.defs.ensure_loaded(&mut vm.space, cmp_skip).unwrap();
+
+    let obj_c = vm.find_class("GearboxFramework.Object").unwrap();
+    let cmp_c = vm.find_class("GearboxFramework.CompoundExpressionEvaluator").unwrap();
+    let p_e1 = vm.space.prop(cmp_c, "Expression1").unwrap();
+    let p_e2 = vm.space.prop(cmp_c, "Expression2").unwrap();
+    let p_op = vm.space.prop(cmp_c, "Operator").unwrap();
+
+    // 1. Or (0) with Expression1 == None (true): short-circuits and returns Ok(true) despite skipped Expression2!
+    vm.space.write(cmp_skip, PropAddr::scalar(p_op), Value::Byte(0)).unwrap();
+    vm.space.write(cmp_skip, PropAddr::scalar(p_e1), Value::Object(None)).unwrap();
+    assert!(crate::death::evaluate_compound_expression_off(&mut vm, cmp_skip, None).unwrap());
+
+    // 2. And (1) with Expression1 returning false: short-circuits and returns Ok(false) despite skipped Expression2!
+    let ev_false_c = vm.space.classes.define("Test.FalseEval", Some(obj_c), vec![]).unwrap();
+    let n_ctx = vm.space.names.intern("Context");
+    let n_ret = vm.space.names.intern("ReturnValue");
+    let f_false = vm
+        .declare_function(
+            FunctionDecl::native(
+                ow_core::ObjectPath::parse("Test.FalseEval.Evaluate").unwrap(),
+                "Test.FalseEval.Evaluate",
+            )
+            .with_owner(ev_false_c)
+            .with_params(vec![PropertyDecl::new(n_ctx, PropKind::Object { class: obj_c })])
+            .with_result(PropertyDecl::new(n_ret, PropKind::Bool).with_flags(PropertyDecl::PARAM | PropertyDecl::RETURN)),
+        )
+        .unwrap();
+    vm.declare_method(ev_false_c, "Evaluate", None, f_false).unwrap();
+    vm.register_native("Test.FalseEval.Evaluate", Rc::new(|_| Ok(Value::Bool(false)))).unwrap();
+    let ev_false = vm.instantiate(ev_false_c, "EvFalse").unwrap();
+
+    vm.space.write(cmp_skip, PropAddr::scalar(p_op), Value::Byte(1)).unwrap();
+    vm.space.write(cmp_skip, PropAddr::scalar(p_e1), Value::Object(Some(ev_false))).unwrap();
+    assert!(!crate::death::evaluate_compound_expression_off(&mut vm, cmp_skip, None).unwrap());
+
+    // 3. And (1) with Expression1 returning true and mutating evaluator.Expression2 to ev_false -> returns false!
+    let cmp_mut = vm.instantiate(cmp_c, "CmpMut").unwrap();
+    let ev_mut_c = vm.space.classes.define("Test.MutEval", Some(obj_c), vec![]).unwrap();
+    let f_mut = vm
+        .declare_function(
+            FunctionDecl::native(
+                ow_core::ObjectPath::parse("Test.MutEval.Evaluate").unwrap(),
+                "Test.MutEval.Evaluate",
+            )
+            .with_owner(ev_mut_c)
+            .with_params(vec![PropertyDecl::new(n_ctx, PropKind::Object { class: obj_c })])
+            .with_result(PropertyDecl::new(n_ret, PropKind::Bool).with_flags(PropertyDecl::PARAM | PropertyDecl::RETURN)),
+        )
+        .unwrap();
+    vm.declare_method(ev_mut_c, "Evaluate", None, f_mut).unwrap();
+    vm.register_native(
+        "Test.MutEval.Evaluate",
+        Rc::new(move |c: &mut NativeCall<'_>| {
+            c.vm.space.write(cmp_mut, PropAddr::scalar(p_e2), Value::Object(Some(ev_false)))?;
+            Ok(Value::Bool(true))
+        }),
+    )
+    .unwrap();
+    let ev_mut = vm.instantiate(ev_mut_c, "EvMut").unwrap();
+    vm.space.write(cmp_mut, PropAddr::scalar(p_op), Value::Byte(1)).unwrap();
+    vm.space.write(cmp_mut, PropAddr::scalar(p_e1), Value::Object(Some(ev_mut))).unwrap();
+    vm.space.write(cmp_mut, PropAddr::scalar(p_e2), Value::Object(None)).unwrap();
+    assert!(
+        !crate::death::evaluate_compound_expression_off(&mut vm, cmp_mut, None).unwrap(),
+        "non-short-circuited And must read Expression2 lazily after Expression1 mutates it"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

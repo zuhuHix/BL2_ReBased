@@ -180,9 +180,9 @@ thread_local! {
 /// and the outer scope is back when an inner one ends.
 ///
 /// **What it does not cover** (review r1 of #616): the black-market upgrade's `load_for_write` (a write path, which
-/// loads on purpose) and the interface class lookups (`find_class`) of the balanced and inventory context resolvers,
-/// which can load a class package. A probe that reaches either is not made load-free by this scope. The add's probe
-/// (`effects::check_modifier_chain` with `ProbeOp::Add`) reaches neither: it resolves no context and writes nothing.
+/// loads on purpose). The interface checks of the balanced, player-controller, and inventory context resolvers honor
+/// this scope by delegating to `implements_interface_read_only` (zero package loads). The add's probe
+/// (`effects::check_modifier_chain` with `ProbeOp::Add`) resolves no context and writes nothing.
 pub fn load_free<T>(unit: &'static str, f: impl FnOnce() -> T) -> T {
     let before = LOAD_FREE.with(|l| l.replace(Some(unit)));
     struct Restore(Option<&'static str>);
@@ -1162,10 +1162,67 @@ pub(crate) fn preflight_init_resident(
     cx: &mut EvalCx<'_>,
 ) -> Result<(), AttrError> {
     let mut done = ow_core::DetSet::new();
-    preflight_init_resident_in(sys, data, cx, &mut done)
+    preflight_init_resident_in(sys, data, None, cx, &mut done)
 }
 
-fn resident_strict(cx: &mut EvalCx<'_>, obj: ObjRef, what: &str) -> Result<(), AttrError> {
+/// Like [`preflight_init_resident`], and additionally resolves every reachable `BaseValueAttribute` and conditional
+/// operand against `source` load-free (when its context chain uses non-scripted resolvers) and runs
+/// [`crate::api::ValueResolver::preflight_read_on`] on the resolved context so missing target properties (e.g.
+/// `ObjectPropertyAttributeValueResolver` with an absent `PropertyName`) refuse BEFORE detaching modifiers.
+pub(crate) fn preflight_init_resident_on(
+    sys: &AttributeSystem,
+    data: &InitData,
+    source: Option<ObjRef>,
+    cx: &mut EvalCx<'_>,
+) -> Result<(), AttrError> {
+    let mut done = ow_core::DetSet::new();
+    preflight_init_resident_in(sys, data, Some(source), cx, &mut done)
+}
+
+fn preflight_read_resident_on(
+    sys: &AttributeSystem,
+    attr: ObjRef,
+    probe_source: Option<Option<ObjRef>>,
+    cx: &mut EvalCx<'_>,
+) -> Result<(), AttrError> {
+    preflight_read_resident(sys, attr, cx)?;
+    let Some(source) = probe_source else {
+        return Ok(());
+    };
+    let ctx_chain = resident_field_strict(cx, attr, "ContextResolverChain")?;
+    let mut scripted = false;
+    for entry in elements("ContextResolverChain", &ctx_chain)? {
+        if let Some(r) = object("ContextResolverChain entry", entry)? {
+            let path = class_path(cx.world.parts().space, r);
+            if crate::context_resolvers::SCRIPTED
+                .iter()
+                .any(|s| s.eq_ignore_ascii_case(&path))
+            {
+                scripted = true;
+                break;
+            }
+        }
+    }
+    if scripted {
+        return Ok(());
+    }
+    let resolved = load_free("preflight_init_resident_on", || {
+        resolve_context(sys, attr, source, cx)
+    })?;
+    let Some(context) = resolved else {
+        return Ok(());
+    };
+    let val_chain = resident_field_strict(cx, attr, "ValueResolverChain")?;
+    for entry in elements("ValueResolverChain", &val_chain)? {
+        if let Some(resolver) = object("ValueResolverChain entry", entry)? {
+            let r = sys.value_resolver(cx.world.parts().space, resolver)?;
+            r.preflight_read_on(resolver, context, cx)?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn resident_strict(cx: &mut EvalCx<'_>, obj: ObjRef, what: &str) -> Result<(), AttrError> {
     resident(cx, obj, what)?;
     let WorldParts { space, defs, .. } = cx.world.parts();
     slotless_refusal(space, defs.is_some(), obj)?;
@@ -1189,7 +1246,7 @@ fn resident_strict(cx: &mut EvalCx<'_>, obj: ObjRef, what: &str) -> Result<(), A
     Ok(())
 }
 
-fn resident_field_strict(cx: &mut EvalCx<'_>, obj: ObjRef, name: &str) -> Result<Value, AttrError> {
+pub(crate) fn resident_field_strict(cx: &mut EvalCx<'_>, obj: ObjRef, name: &str) -> Result<Value, AttrError> {
     let WorldParts { space, defs, .. } = cx.world.parts();
     let class = space.heap.get(obj)?.class;
     let Some(p) = space.prop(class, name) else {
@@ -1213,11 +1270,12 @@ fn resident_field_strict(cx: &mut EvalCx<'_>, obj: ObjRef, name: &str) -> Result
 fn preflight_init_resident_in(
     sys: &AttributeSystem,
     data: &InitData,
+    probe_source: Option<Option<ObjRef>>,
     cx: &mut EvalCx<'_>,
     seen: &mut ow_core::DetSet<ObjRef>,
 ) -> Result<(), AttrError> {
     if let Some(attr) = data.base_value_attribute {
-        preflight_read_resident(sys, attr, cx)?;
+        preflight_read_resident_on(sys, attr, probe_source, cx)?;
     }
     let Some(definition) = data.initialization_definition else {
         return Ok(());
@@ -1253,7 +1311,7 @@ fn preflight_init_resident_in(
     let term = |cx: &mut EvalCx<'_>, v: &Value, name: &str, seen: &mut ow_core::DetSet<ObjRef>| -> Result<(), AttrError> {
         let t = field_of(cx, v, name)?;
         let nested = init_data(cx.world.parts().space, &t)?;
-        preflight_init_resident_in(sys, &nested, cx, seen)
+        preflight_init_resident_in(sys, &nested, probe_source, cx, seen)
     };
     if enabled(cx, &formula, "bEnabled")? {
         for name in ["Multiplier", "Level", "Power", "Offset"] {
@@ -1269,7 +1327,7 @@ fn preflight_init_resident_in(
             };
             for e in &exprs {
                 for attr in [e.attribute_operand1, e.attribute_operand2].into_iter().flatten() {
-                    preflight_read_resident(sys, attr, cx)?;
+                    preflight_read_resident_on(sys, attr, probe_source, cx)?;
                 }
             }
             term(cx, entry, "BaseValueIfTrue", seen)?;
