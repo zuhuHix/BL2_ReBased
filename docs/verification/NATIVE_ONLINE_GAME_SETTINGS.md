@@ -122,6 +122,8 @@ a named `NotYet`). The push to the online subsystem is not reached on this path 
 
 ## Open questions
 
+> **Read since (2026-12-05, decision `2026-12-05-103`):** `WillowDownloadableContentManager.HasCompatibilityData` and `StaticGetDlcContentIdForCurrentMap` (section 5 step 5) are now decoded in [NATIVE_WORLD_NAV_DATASTORE_LEVELUP_AND_PATH_NAME_GAPS.md](NATIVE_WORLD_NAV_DATASTORE_LEVELUP_AND_PATH_NAME_GAPS.md) sections 2.1–2.2 (UNVERIFIED in game).
+
 1. **UNVERIFIED:** whether, in a running single-player game, the online subsystem already answers game settings
    named `Game` (a session exists), so that the data store route is never taken.
 2. **UNVERIFIED:** whether the online game settings store's `GameSettings` is filled when the engine starts (section 4),

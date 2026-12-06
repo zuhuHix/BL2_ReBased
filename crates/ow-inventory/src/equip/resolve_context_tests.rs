@@ -241,6 +241,16 @@ impl Fx {
     }
 }
 
+fn layer_absent(r: Result<impl std::fmt::Debug, VmError>) -> String {
+    match r {
+        Err(VmError::NotYet(n)) => {
+            assert_eq!(n.missing, Missing::LayerAbsent("ow-defs"), "{n}");
+            n.to_string()
+        }
+        other => panic!("expected a NotYet LayerAbsent(ow-defs), got {other:?}"),
+    }
+}
+
 fn not_read(r: Result<impl std::fmt::Debug, VmError>) -> String {
     match r {
         Err(VmError::NotYet(n)) => {
@@ -323,7 +333,7 @@ fn an_unloaded_definition_is_r1_and_stays_unloaded() {
     let (d, _) = fx.lazy();
     let pawn = fx.obj("Engine.Pawn");
     let before = Counters::read(&fx.vm);
-    let text = not_read(fx.call_on(Some(d), Value::Object(Some(pawn))));
+    let text = layer_absent(fx.call_on(Some(d), Value::Object(Some(pawn))));
     assert!(text.contains("the definition Engine.ToyLazyDefinition_0 ") && text.contains(UNLOADED) && !text.contains("partial writes"), "{text}");
     assert!(fx.vm.defs.is_unloaded(&fx.vm.space, d), "not loaded");
     assert_eq!(Counters::read(&fx.vm), before, "nothing counted");
@@ -340,7 +350,7 @@ fn an_unloaded_resolver_is_r2_before_any_r3() {
     for chain in [vec![Some(lazy)], vec![Some(unread), Some(lazy)]] {
         let d = fx.definition(&chain);
         let before = Counters::read(&fx.vm);
-        let text = not_read(fx.call_on(Some(d), Value::Object(Some(pawn))));
+        let text = layer_absent(fx.call_on(Some(d), Value::Object(Some(pawn))));
         assert!(text.contains("the context resolver Engine.ToyLazyResolver_0 ") && text.contains(UNLOADED), "{text}");
         assert!(fx.vm.defs.is_unloaded(&fx.vm.space, lazy), "not loaded");
         assert_eq!(Counters::read(&fx.vm), before, "nothing counted");
@@ -423,7 +433,7 @@ fn the_equip_pack_and_the_shared_rule_register_in_either_order() {
         assert!(fx.vm.has_native(RESOLVE_CONTEXT));
         let (d, _) = fx.lazy();
         let pawn = fx.obj("Engine.Pawn");
-        let text = not_read(fx.call(d, Value::Object(Some(pawn))));
+        let text = layer_absent(fx.call(d, Value::Object(Some(pawn))));
         assert!(text.contains(UNLOADED), "{equip_first}: {text}");
     }
 }

@@ -216,6 +216,11 @@ Probe-only stand-ins:
 3. **UNVERIFIED:** that no other script path on the slice reaches this native with a definition whose chain needs a
    resolver `ow-attr` does not implement.
 
+**Read since (2026-12-05, decision `2026-12-05-107`):** [NATIVE_ATTR_BALANCED_AND_WORLD_MISC_GAPS.md](NATIVE_ATTR_BALANCED_AND_WORLD_MISC_GAPS.md)
+section 1 confirms zero lazy package loads in `ResolveContext` (reclassifying `resolve_native.rs` R1/R2 unloaded-handle
+stops to host residency boundaries) and confirms from the 9-package layout census that `AttributeDefinitionMultiContext`
+inherits `ContextResolverChain` unchanged (all `UNVERIFIED` in the running game).
+
 ## Live checks that would confirm the rules (bl-sdk, the RTSE way; none run, no session granted)
 
 1. During a Phaselock on an enemy, hook `ResolveContext` (pre and post) on `IsPhaselocked`: expect the target pawn in

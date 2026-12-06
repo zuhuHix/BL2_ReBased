@@ -354,6 +354,12 @@ Returns false for no owner pawn, a non-WillowInventory, or an item the pawn cann
 - `WillowPlayerController.UpdateAmmoCounts` body (a virtual call that refreshes the ammo HUD).
 - The sell, buy-back, bank/stash and trade paths (`PlayerSoldItem`, `TheBank`, `TheStash`, trade manager).
 
+**Read since (2026-12-05, decision `2026-12-05-105`):** [NATIVE_MISSION_AND_EQUIP_GAPS.md](NATIVE_MISSION_AND_EQUIP_GAPS.md)
+section 4 decodes `WillowInventory.ApplyExternalSlotEffectModifiers` in full, confirms `WillowWeapon.CalculateWeaponBaseValues`
+on `WeaponTypeDefinition == None` (base `0` / `0.0` across all 22 non-overheat attributes, skipping the 3 overheat
+attributes), and records the shared `WillowWeapon.AllParts` / `WillowItem.AllParts` iterator order (all `UNVERIFIED` in
+the running game).
+
 ## Corrections to earlier notes
 - NATIVE_USE_INTERACTION.md says the pickup binding "was not traced": still true. Its statement that a current pickupable wins the key
   matches script; the manual pickup is `PickupSomething`, and the auto pickup is the touch path above (no per-frame ray for pickups).

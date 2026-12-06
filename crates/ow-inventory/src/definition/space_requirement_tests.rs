@@ -128,12 +128,17 @@ fn what_the_row_does_not_read_is_refused() {
     assert!(not_read(w.quiet(g)).contains("no definition"));
 }
 
-/// The inventory side is `GetInventoryDefinition`'s: an inventory class it does not read refuses with its text.
+/// The inventory side is `GetInventoryDefinition`'s: `Engine.Weapon` answers None (no definition), and an unread
+/// inventory class refuses with `GetInventoryDefinition`'s text.
 #[test]
 fn the_definition_lookup_comes_first() {
     let mut w = world(ParityMode::Off);
     let g = w.obj("Engine.Weapon");
-    assert!(not_read(w.quiet(g)).contains("GetInventoryDefinition on a Engine.Weapon"));
+    assert!(not_read(w.quiet(g)).contains("no definition"));
+    let weapon_base = w.vm.space.classes.by_path("Engine.Weapon").unwrap();
+    let other = w.vm.space.classes.define("Test.OtherWeapon", Some(weapon_base), vec![]).unwrap();
+    let o = w.vm.space.alloc(other, "O", None, Origin::Runtime).unwrap();
+    assert!(not_read(w.quiet(o)).contains("GetInventoryDefinition on a Test.OtherWeapon"));
 }
 
 /// Reference binds nothing.
