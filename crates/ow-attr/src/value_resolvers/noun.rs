@@ -693,6 +693,13 @@ fn locate(
         precheck(space, context, PropAddr::scalar(state), &items_value, NOUN_STATE)?;
         (slot_write, items, index)
     };
+    if let Some(unit) = crate::eval::load_free_unit() {
+        return Err(NotYet::not_read(
+            format!("{unit}: NounAttributeValueResolver entry creation (a noun write is a write)"),
+            NOTE,
+        )
+        .into());
+    }
     cx.note_writes();
     let space = cx.world.parts().space;
     if let Some((r, count, addr, entry)) = slot_write {

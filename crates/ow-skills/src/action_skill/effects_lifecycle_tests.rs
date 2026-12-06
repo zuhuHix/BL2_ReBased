@@ -6910,3 +6910,306 @@ fn sol_delta_medium_cold_attr_eval_skipped_expression_marks_partial_writes() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Sol r8 High regression: under active `load_free` / `Skill.Activate` constraint evaluation,
+/// `RandomAttributeValueResolver` must refuse before drawing RNG or writing `SavedRandomValues` (cache miss or
+/// expired-entry cleanup), leaving zero RNG draws and zero heap writes before an unsupported
+/// `BehaviorProviderDefinition` refusal; a live non-expired cached entry is read purely with 0 RNG draws and 0 writes.
+#[test]
+fn sol_r8_high_skill_activate_random_resolver_constraint_refuses_zero_rng_zero_writes_on_provider_refusal() {
+    let mut h = Harness::new(ParityMode::Off);
+    let obj = PropKind::Object { class: h.object_c };
+
+    let expr_data_s = reg_struct(
+        &mut h.vm.space,
+        "GearboxFramework.AttributeExpressionData",
+        vec![
+            ("AttributeOperand1", obj.clone()),
+            ("ComparisonOperator", PropKind::Byte { enum_: None }),
+            ("Operand2Usage", PropKind::Byte { enum_: None }),
+            ("AttributeOperand2", obj.clone()),
+            ("ConstantOperand2", PropKind::Float),
+        ],
+    );
+    let saved_rand_s = reg_struct(
+        &mut h.vm.space,
+        "GearboxFramework.RandomAttributeValueResolver.SavedRandomValue",
+        vec![
+            ("ContextName", PropKind::Name),
+            ("SavedValue", PropKind::Float),
+            ("ExpirationTime", PropKind::Float),
+        ],
+    );
+    let eval_base_c = h.vm.find_class("GearboxFramework.ExpressionEvaluator").unwrap();
+    let ctx_res_c = h.vm.find_class("Engine.AttributeContextResolver").unwrap();
+    let val_res_c = h.vm.find_class("Engine.AttributeValueResolver").unwrap();
+    let ctrl_ctx_c = reg_class(
+        &mut h.vm.space,
+        "Engine.ControllerAttributeContextResolver",
+        Some(ctx_res_c),
+        vec![],
+    );
+    let attr_eval_c = reg_class(
+        &mut h.vm.space,
+        "GearboxFramework.AttributeExpressionEvaluator",
+        Some(eval_base_c),
+        vec![("Expression", PropKind::Struct(expr_data_s))],
+    );
+    let _f_attr_eval = declare_native(
+        &mut h.vm,
+        "GearboxFramework.AttributeExpressionEvaluator.Evaluate",
+        vec![("ContextSource", obj.clone(), 0)],
+        Some(PropKind::Bool),
+    );
+    Pack.register(&mut h.vm).unwrap();
+
+    let rand_res_c = reg_class(
+        &mut h.vm.space,
+        "GearboxFramework.RandomAttributeValueResolver",
+        Some(val_res_c),
+        vec![
+            ("LowerBound", PropKind::Struct(h.init_data_s)),
+            ("UpperBound", PropKind::Struct(h.init_data_s)),
+            ("bUseIntegerRandomization", PropKind::Bool),
+            ("ValueLifetime", PropKind::Struct(h.init_data_s)),
+            ("SavedRandomValues", PropKind::Array(Box::new(PropKind::Struct(saved_rand_s)))),
+        ],
+    );
+    let bpd_c = reg_class(
+        &mut h.vm.space,
+        "GearboxFramework.BehaviorProviderDefinition",
+        Some(h.object_c),
+        vec![],
+    );
+
+    let ctrl_ctx = h.vm.instantiate(ctrl_ctx_c, "CtrlCtx").unwrap();
+    let rand_res = h.vm.instantiate(rand_res_c, "RandRes").unwrap();
+    let low_v = h.init_const(1.0);
+    let high_v = h.init_const(10.0);
+    let life_zero = h.init_const(0.0);
+    let life_long = h.init_const(60.0);
+    h.set(rand_res, "LowerBound", low_v);
+    h.set(rand_res, "UpperBound", high_v);
+    h.set(rand_res, "bUseIntegerRandomization", Value::Bool(false));
+    h.set(rand_res, "ValueLifetime", life_zero);
+    h.set(rand_res, "SavedRandomValues", Value::array(vec![]));
+
+    let attr_def = h.vm.instantiate(h.attr_def_c, "Attr_Rand").unwrap();
+    h.set(attr_def, "ContextResolverChain", Value::array(vec![Value::Object(Some(ctrl_ctx))]));
+    h.set(attr_def, "ValueResolverChain", Value::array(vec![Value::Object(Some(rand_res))]));
+
+    let expr_val = {
+        let layout = h.vm.space.classes.struct_layout(expr_data_s).unwrap();
+        let mut sv = layout.zero().as_struct().unwrap().clone();
+        sv.fields[0] = Value::Object(Some(attr_def));
+        sv.fields[1] = Value::Byte(0); // Equal
+        sv.fields[2] = Value::Byte(1); // Constant
+        sv.fields[3] = Value::Object(None);
+        sv.fields[4] = Value::Float(5.0);
+        Value::Struct(Rc::new(sv))
+    };
+    let attr_eval = h.vm.instantiate(attr_eval_c, "AttrEval_Rand").unwrap();
+    h.set(attr_eval, "Expression", expr_val);
+
+    let bpd = h.vm.instantiate(bpd_c, "UnsupportedBpd").unwrap();
+    let def = h.vm.instantiate(h.skill_def_c, "Def_Rand").unwrap();
+    h.set(def, "BehaviorProviderDefinition", Value::Object(Some(bpd)));
+    h.set(
+        def,
+        "SkillConstraints",
+        Value::array(vec![h.make_constraint(
+            Some(attr_eval),
+            vec![],
+            true,
+            false,
+            false,
+            SkillState::Deactivated,
+        )]),
+    );
+    let skill = h.vm.instantiate(h.skill_c, "Skill_Rand").unwrap();
+    h.set(skill, "Definition", Value::Object(Some(def)));
+    h.set(skill, "SkillInstigator", Value::Object(Some(h.controller)));
+
+    let p_saved = h.vm.space.prop(rand_res_c, "SavedRandomValues").unwrap();
+    let ctrl_name = h.vm.space.heap.get(h.controller).unwrap().name;
+    let make_saved = |space: &ObjectSpace, ctx_name, val: f32, exp: f32| {
+        let layout = space.classes.struct_layout(saved_rand_s).unwrap();
+        let mut sv = layout.zero().as_struct().unwrap().clone();
+        sv.fields[0] = Value::Name(ctx_name);
+        sv.fields[1] = Value::Float(val);
+        sv.fields[2] = Value::Float(exp);
+        Value::Struct(Rc::new(sv))
+    };
+
+    // 1. ValueLifetime <= 0.0001 (direct RNG draw): refuses with 0 RNG draws, 0 heap writes, unmarked.
+    let (w0, d0) = (h.vm.space.heap.committed_writes(), h.vm.rng.draws());
+    let err1 = skill_activate(&mut h.vm, skill).unwrap_err();
+    assert!(
+        matches!(
+            err1,
+            VmError::NotYet(ref n)
+                if n.missing == Missing::NotRead && !n.what.starts_with(ow_core::notyet::PARTIAL_WRITES_PREFIX)
+        ),
+        "RandomAttributeValueResolver RNG draw under Skill.Activate must refuse NotRead unmarked, got {err1:?}"
+    );
+    assert_eq!(h.vm.space.heap.committed_writes(), w0, "0 heap writes");
+    assert_eq!(h.vm.rng.draws(), d0, "0 RNG draws");
+
+    // 2. ValueLifetime > 0.0001 with empty SavedRandomValues (cache miss): refuses with 0 draws, 0 writes.
+    h.set(rand_res, "ValueLifetime", life_long);
+    let (w1, d1) = (h.vm.space.heap.committed_writes(), h.vm.rng.draws());
+    let err2 = skill_activate(&mut h.vm, skill).unwrap_err();
+    assert!(
+        matches!(
+            err2,
+            VmError::NotYet(ref n)
+                if n.missing == Missing::NotRead && !n.what.starts_with(ow_core::notyet::PARTIAL_WRITES_PREFIX)
+        ),
+        "RandomAttributeValueResolver cache miss under Skill.Activate must refuse NotRead unmarked, got {err2:?}"
+    );
+    assert_eq!(h.vm.space.heap.committed_writes(), w1, "0 heap writes");
+    assert_eq!(h.vm.rng.draws(), d1, "0 RNG draws");
+    assert_eq!(
+        h.vm.space.read(rand_res, PropAddr::scalar(p_saved)).unwrap().elements().unwrap().len(),
+        0,
+        "SavedRandomValues must remain untouched"
+    );
+
+    // 3. ValueLifetime > 0.0001 with an expired entry before a live match: refuses before cleanup write.
+    h.vm.clock.advance(10.0);
+    let other_name = h.vm.space.names.intern("OtherCtx");
+    let expired_entry = make_saved(&h.vm.space, other_name, 2.0, 5.0);
+    let live_entry = make_saved(&h.vm.space, ctrl_name, 5.0, 100.0);
+    h.set(rand_res, "SavedRandomValues", Value::array(vec![expired_entry, live_entry.clone()]));
+    let (w2, d2) = (h.vm.space.heap.committed_writes(), h.vm.rng.draws());
+    let err3 = skill_activate(&mut h.vm, skill).unwrap_err();
+    assert!(
+        matches!(
+            err3,
+            VmError::NotYet(ref n)
+                if n.missing == Missing::NotRead && !n.what.starts_with(ow_core::notyet::PARTIAL_WRITES_PREFIX)
+        ),
+        "RandomAttributeValueResolver expired cleanup under Skill.Activate must refuse NotRead unmarked, got {err3:?}"
+    );
+    assert_eq!(h.vm.space.heap.committed_writes(), w2, "0 heap writes");
+    assert_eq!(h.vm.rng.draws(), d2, "0 RNG draws");
+    assert_eq!(
+        h.vm.space.read(rand_res, PropAddr::scalar(p_saved)).unwrap().elements().unwrap().len(),
+        2,
+        "SavedRandomValues must not have removed expired entry"
+    );
+
+    // 4. ValueLifetime > 0.0001 with only a live matching entry (value == 5.0): read-only hit passes constraint
+    //    with 0 RNG draws and 0 heap writes, then Skill.Activate refuses unsupported BehaviorProviderDefinition cleanly.
+    h.set(rand_res, "SavedRandomValues", Value::array(vec![live_entry]));
+    let (w3, d3) = (h.vm.space.heap.committed_writes(), h.vm.rng.draws());
+    let err4 = skill_activate(&mut h.vm, skill).unwrap_err();
+    assert!(
+        matches!(
+            err4,
+            VmError::NotYet(ref n)
+                if matches!(n.missing, Missing::LayerAbsent("BehaviorKernel"))
+                    && !n.what.starts_with(ow_core::notyet::PARTIAL_WRITES_PREFIX)
+        ),
+        "live non-expired SavedRandomValues hit must pass cleanly to BehaviorKernel refusal, got {err4:?}"
+    );
+    assert_eq!(h.vm.space.heap.committed_writes(), w3, "0 heap writes on pure cached hit");
+    assert_eq!(h.vm.rng.draws(), d3, "0 RNG draws on pure cached hit");
+}
+
+/// Sol r8 Medium regression: under `RequireResidentEvaluators`, `AttributeExpressionEvaluator.Evaluate` must preserve
+/// `expr.rs`'s operand-1 short-circuit so an absent (`None`) or unresolved `AttributeOperand1` returns `Ok(false)`
+/// without eagerly preflighting a cold or unsupported `AttributeOperand2`.
+#[test]
+fn sol_r8_medium_attr_eval_require_resident_short_circuits_operand2_when_operand1_absent_or_unresolved() {
+    let mut h = Harness::new(ParityMode::Off);
+    let obj = PropKind::Object { class: h.object_c };
+
+    let expr_data_s = reg_struct(
+        &mut h.vm.space,
+        "GearboxFramework.AttributeExpressionData",
+        vec![
+            ("AttributeOperand1", obj.clone()),
+            ("ComparisonOperator", PropKind::Byte { enum_: None }),
+            ("Operand2Usage", PropKind::Byte { enum_: None }),
+            ("AttributeOperand2", obj.clone()),
+            ("ConstantOperand2", PropKind::Float),
+        ],
+    );
+    let eval_base_c = h.vm.find_class("GearboxFramework.ExpressionEvaluator").unwrap();
+    let val_res_c = h.vm.find_class("Engine.AttributeValueResolver").unwrap();
+    let attr_eval_c = reg_class(
+        &mut h.vm.space,
+        "GearboxFramework.AttributeExpressionEvaluator",
+        Some(eval_base_c),
+        vec![("Expression", PropKind::Struct(expr_data_s))],
+    );
+    let f_attr_eval = declare_native(
+        &mut h.vm,
+        "GearboxFramework.AttributeExpressionEvaluator.Evaluate",
+        vec![("ContextSource", obj.clone(), 0)],
+        Some(PropKind::Bool),
+    );
+    Pack.register(&mut h.vm).unwrap();
+
+    // Operand 1: resident, valid PawnAttributeContextResolver + ObjectPropertyAttributeValueResolver on MoveSpeed
+    // (resolves to None when ContextSource is None, and resolves to a float when ContextSource is a Pawn).
+    let op1 = h.make_pawn_attr("Attr_Op1", "MoveSpeed", false);
+
+    // Operand 2: uses an unsupported value resolver class -> preflight_read_resident refuses NotYet!
+    let unknown_val_c = reg_class(&mut h.vm.space, "Test.UnsupportedValueResolver", Some(val_res_c), vec![]);
+    let unknown_val = h.vm.instantiate(unknown_val_c, "UnknownVal").unwrap();
+    let op2_unsupported = h.vm.instantiate(h.attr_def_c, "Attr_Op2Unsupported").unwrap();
+    h.set(op2_unsupported, "ContextResolverChain", Value::array(vec![]));
+    h.set(op2_unsupported, "ValueResolverChain", Value::array(vec![Value::Object(Some(unknown_val))]));
+
+    let make_expr = |space: &ObjectSpace, a1: Option<ObjRef>, a2: Option<ObjRef>| {
+        let layout = space.classes.struct_layout(expr_data_s).unwrap();
+        let mut sv = layout.zero().as_struct().unwrap().clone();
+        sv.fields[0] = Value::Object(a1);
+        sv.fields[1] = Value::Byte(0); // Equal
+        sv.fields[2] = Value::Byte(0); // PreferAttribute
+        sv.fields[3] = Value::Object(a2);
+        sv.fields[4] = Value::Float(1.0);
+        Value::Struct(Rc::new(sv))
+    };
+
+    let attr_eval = h.vm.instantiate(attr_eval_c, "AttrEval_ShortCircuit").unwrap();
+    let guard = h
+        .vm
+        .add_service(ow_inventory::equip::particle_effect::RequireResidentEvaluators::default())
+        .unwrap();
+    guard.borrow().0.set(1);
+
+    // 1. AttributeOperand1 == None, AttributeOperand2 == unsupported -> short-circuits to Ok(false).
+    let e_none = make_expr(&h.vm.space, None, Some(op2_unsupported));
+    h.set(attr_eval, "Expression", e_none);
+    let r1 = h
+        .vm
+        .call(f_attr_eval, Some(attr_eval), vec![Value::Object(Some(h.pawn))])
+        .unwrap()
+        .ret;
+    assert_eq!(r1, Value::Bool(false), "None operand1 must short-circuit before operand2 preflight");
+
+    // 2. AttributeOperand1 resolves to no context (ContextSource = None), AttributeOperand2 == unsupported
+    //    -> short-circuits to Ok(false).
+    let e_both = make_expr(&h.vm.space, Some(op1), Some(op2_unsupported));
+    h.set(attr_eval, "Expression", e_both);
+    let r2 = h
+        .vm
+        .call(f_attr_eval, Some(attr_eval), vec![Value::Object(None)])
+        .unwrap()
+        .ret;
+    assert_eq!(r2, Value::Bool(false), "unresolved operand1 must short-circuit before operand2 preflight");
+
+    // 3. Control: when AttributeOperand1 DOES resolve (ContextSource = Pawn), operand2 preflight runs and refuses NotYet.
+    let err3 = h
+        .vm
+        .call(f_attr_eval, Some(attr_eval), vec![Value::Object(Some(h.pawn))])
+        .unwrap_err();
+    assert!(
+        matches!(err3, VmError::NotYet(_)),
+        "resolved operand1 must still preflight operand2 and refuse unsupported resolver, got {err3:?}"
+    );
+    guard.borrow().0.set(0);
+}

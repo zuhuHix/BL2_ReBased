@@ -310,6 +310,19 @@ impl AttributeSystem {
         expr::expressions_hold(self, exprs, mode, source, override_source, cx)
     }
 
+    /// Like [`AttributeSystem::expressions_hold`], preflighting each operand with
+    /// [`AttributeSystem::preflight_read_resident`] right before evaluating it (preserving operand-1 short-circuit).
+    pub fn expressions_hold_resident(
+        &self,
+        exprs: &[ExprData],
+        mode: ExprMode,
+        source: Option<ObjRef>,
+        override_source: Option<ObjRef>,
+        cx: &mut EvalCx<'_>,
+    ) -> Result<bool, AttrError> {
+        expr::expressions_hold_resident(self, exprs, mode, source, override_source, cx)
+    }
+
     /// `AttributeDefinitionBase.AddAttributeModifier(Context, Modifier, bSuppressNotify)`: `context` is the
     /// **resolved** context, not a source; `modifier` is the `AttributeModifier` object (its `Type` and `Value` are
     /// read at each recompute). Notifies through [`crate::api::AttrWorld::attribute_changed`] unless

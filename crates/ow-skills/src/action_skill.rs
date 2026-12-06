@@ -692,14 +692,11 @@ impl NativePack for Pack {
                         let data = expr_data(vm, &e)?;
                         let sys = vm.attrs.clone();
                         if require_resident {
-                            for op in [data.attribute_operand1, data.attribute_operand2].into_iter().flatten() {
-                                sys.preflight_read_resident(op, &mut EvalCx::new(&mut *vm))?;
-                            }
                             let unit = ow_attr::eval::load_free_unit()
                                 .unwrap_or(ow_inventory::equip::particle_effect::GET_PARTICLE_EFFECT);
                             let holds = ow_attr::eval::load_free(unit, || {
                                 let mut cx = EvalCx::new(&mut *vm);
-                                sys.expressions_hold(&[data], ExprMode::And, source, None, &mut cx)
+                                sys.expressions_hold_resident(&[data], ExprMode::And, source, None, &mut cx)
                             })?;
                             return Ok(Value::Bool(holds));
                         }
@@ -720,17 +717,12 @@ impl NativePack for Pack {
                 let e = need(c.vm, me, "Expression")?;
                 let data = expr_data(c.vm, &e)?;
                 let sys = c.vm.attrs.clone();
-                if require_resident {
-                    for op in [data.attribute_operand1, data.attribute_operand2].into_iter().flatten() {
-                        sys.preflight_read_resident(op, &mut EvalCx::new(&mut *c.vm))?;
-                    }
-                }
                 let mut cx = EvalCx::new(&mut *c.vm);
                 let holds = if require_resident {
                     let unit = ow_attr::eval::load_free_unit()
                         .unwrap_or(ow_inventory::equip::particle_effect::GET_PARTICLE_EFFECT);
                     ow_attr::eval::load_free(unit, || {
-                        sys.expressions_hold(&[data], ExprMode::And, source, None, &mut cx)
+                        sys.expressions_hold_resident(&[data], ExprMode::And, source, None, &mut cx)
                     })?
                 } else {
                     sys.expressions_hold(&[data], ExprMode::And, source, None, &mut cx)?

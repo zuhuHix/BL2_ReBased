@@ -84,11 +84,18 @@ fn draw(sys: &AttributeSystem, cx: &mut EvalCx<'_>, resolver: ObjRef, context: O
     let integer = flag("bUseIntegerRandomization", &required(cx, resolver, "bUseIntegerRandomization")?)?;
     let low = bound(sys, cx, resolver, context, "LowerBound")?;
     let high = bound(sys, cx, resolver, context, "UpperBound")?;
-    // A draw is a write in Off (review r2 of #523, the hub's ruling).
-    if crate::eval::parity(cx) == ow_core::ParityMode::Off {
-        cx.note_writes();
-    }
     if !integer {
+        if let Some(unit) = crate::eval::load_free_unit() {
+            return Err(NotYet::not_read(
+                format!("{unit}: RandomAttributeValueResolver RNG draw (a draw is a write)"),
+                RECORD,
+            )
+            .into());
+        }
+        // A draw is a write in Off (review r2 of #523, the hub's ruling).
+        if crate::eval::parity(cx) == ow_core::ParityMode::Off {
+            cx.note_writes();
+        }
         let r = f32::from(cx.world.rng(CrtStream::AttributeVariance)?.rand15());
         return Ok(low + r / 32767.0 * (high - low));
     }
@@ -107,6 +114,17 @@ fn draw(sys: &AttributeSystem, cx: &mut EvalCx<'_>, resolver: ObjRef, context: O
             RECORD,
         )
         .into());
+    }
+    if let Some(unit) = crate::eval::load_free_unit() {
+        return Err(NotYet::not_read(
+            format!("{unit}: RandomAttributeValueResolver RNG draw (a draw is a write)"),
+            RECORD,
+        )
+        .into());
+    }
+    // A draw is a write in Off (review r2 of #523, the hub's ruling).
+    if crate::eval::parity(cx) == ow_core::ParityMode::Off {
+        cx.note_writes();
     }
     let r = f64::from(cx.world.rng(CrtStream::AttributeVariance)?.rand15());
     // Exact for this span in either precision (EXACT_SPAN); the product is below `span`, so the cast cannot saturate.
@@ -137,6 +155,7 @@ fn native(sys: &AttributeSystem, cx: &mut EvalCx<'_>, resolver: ObjRef, context:
     let saved = required(cx, resolver, "SavedRandomValues")?;
     let mut list = elements("SavedRandomValues", &saved)?.to_vec();
     let mut found = None;
+    let mut removed = false;
     let mut i = 0;
     {
         let space = cx.world.parts().space;
@@ -144,6 +163,7 @@ fn native(sys: &AttributeSystem, cx: &mut EvalCx<'_>, resolver: ObjRef, context:
             let entry = &list[i];
             if number("ExpirationTime", field(space, entry, "ExpirationTime")?)? < clock {
                 list.remove(i);
+                removed = true;
                 continue;
             }
             if name("ContextName", field(space, entry, "ContextName")?)? == key {
@@ -158,8 +178,19 @@ fn native(sys: &AttributeSystem, cx: &mut EvalCx<'_>, resolver: ObjRef, context:
     let p = space.prop(class, "SavedRandomValues").ok_or_else(|| AttrError::BadData {
         reason: "RandomAttributeValueResolver has no SavedRandomValues".into(),
     })?;
-    // Commit ordered cleanup before evaluating bounds: they may re-enter this resolver.
-    space.write(resolver, PropAddr::scalar(p), Value::array(list))?;
+    if let Some(unit) = crate::eval::load_free_unit()
+        && (removed || found.is_none())
+    {
+        return Err(NotYet::not_read(
+            format!("{unit}: RandomAttributeValueResolver SavedRandomValues write (a cache write is a write)"),
+            RECORD,
+        )
+        .into());
+    }
+    if removed {
+        // Commit ordered cleanup before evaluating bounds: they may re-enter this resolver.
+        space.write(resolver, PropAddr::scalar(p), Value::array(list))?;
+    }
     if let Some(value) = found {
         return Ok(value);
     }
@@ -190,6 +221,13 @@ fn read(sys: &AttributeSystem, cx: &mut EvalCx<'_>, resolver: ObjRef, context: O
     let integer = flag("bUseIntegerRandomization", &required(cx, resolver, "bUseIntegerRandomization")?)?;
     let low = bound(sys, cx, resolver, context, "LowerBound")?;
     let high = bound(sys, cx, resolver, context, "UpperBound")?;
+    if let Some(unit) = crate::eval::load_free_unit() {
+        return Err(NotYet::not_read(
+            format!("{unit}: RandomAttributeValueResolver RNG draw (a draw is a write)"),
+            RECORD,
+        )
+        .into());
+    }
     random_between(low, high, integer, cx)
 }
 
