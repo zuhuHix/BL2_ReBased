@@ -439,10 +439,11 @@ fn off_combat_world_runs_kill_skill_path_through_bound_has_trained_a_skill_of_ty
         .vm
         .space
         .classes
-        .define("Test.SkillTreeDefinition", Some(obj_cls), tree_def_props)
+        .define("WillowGame.SkillTreeDefinition", Some(obj_cls), tree_def_props)
         .unwrap();
 
-    // Seed a nonzero kill-skill duration (7.0s for 1 player) via GlobalsDefinition.KillSkillDurationsPerPlayers.
+    // Seed a nonzero kill-skill duration (7.0s for 1 player) via GlobalsDefinition.KillSkillDurationsPerPlayers,
+    // plus WeaponProficiencySkills (empty array) required by `PlayerSkillTree.Initialize` in Off.
     let ksd_fields = vec![
         d(&mut w.vm, "Players", PropKind::Int),
         d(&mut w.vm, "Duration", PropKind::Float),
@@ -453,11 +454,18 @@ fn off_combat_world_runs_kill_skill_path_through_bound_has_trained_a_skill_of_ty
         .classes
         .define_struct("WillowGame.GlobalsDefinition.KillSkillDuration", None, ksd_fields)
         .unwrap();
-    let gdef_props = vec![d(
-        &mut w.vm,
-        "KillSkillDurationsPerPlayers",
-        PropKind::Array(Box::new(PropKind::Struct(ksd_sid))),
-    )];
+    let gdef_props = vec![
+        d(
+            &mut w.vm,
+            "KillSkillDurationsPerPlayers",
+            PropKind::Array(Box::new(PropKind::Struct(ksd_sid))),
+        ),
+        d(
+            &mut w.vm,
+            "WeaponProficiencySkills",
+            PropKind::Array(Box::new(PropKind::Object { class: obj_cls })),
+        ),
+    ];
     let gdef_cls = w
         .vm
         .space
