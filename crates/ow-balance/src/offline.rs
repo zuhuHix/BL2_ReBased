@@ -1004,12 +1004,12 @@ mod tests {
             let mut bm_body = 0i32.to_le_bytes().to_vec();
             bm_body.extend(d.p.int_tag("PlaythroughToBalance", 3));
             bm_body.extend_from_slice(&none);
-            let bm_idx = d.p.add_export(bm_cls, "BalanceMod_PT3", bm_body);
+            let bm_idx = d.p.add_export(bm_cls, "TestBalanceMod_Tier3", bm_body);
 
             let mut dl_body = 0i32.to_le_bytes().to_vec();
             dl_body.extend(d.p.object_tag("BalanceModifier", bm_idx));
             dl_body.extend_from_slice(&none);
-            d.p.add_export(dl_cls, "DownloadBalanceModDef_Gladiolus", dl_body);
+            d.p.add_export(dl_cls, "TestDownloadBalanceMod_Wrap", dl_body);
             d.build()
         };
         let mut defs = DefStore::from_synthetic(
@@ -1040,7 +1040,7 @@ mod tests {
         assert_eq!(elems.len(), 4, "4 playthrough slots (0..=3)");
         assert_eq!(elems[0], Value::Object(None));
         assert_eq!(elems[1], Value::Object(None));
-        assert!(matches!(elems[2], Value::Object(Some(_))), "slot 2 populated with BalanceMod_PT3");
+        assert!(matches!(elems[2], Value::Object(Some(_))), "slot 2 populated with TestBalanceMod_Tier3");
         assert_eq!(elems[3], Value::Object(None));
         let _ = std::fs::remove_dir_all(&dir);
     }

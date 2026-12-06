@@ -222,7 +222,7 @@ impl BalanceModWorld {
     ) -> ObjRef {
         let bm = self
             .space
-            .alloc(self.bm_cls, "BalanceMod_PT3", None, Origin::Runtime)
+            .alloc(self.bm_cls, "TestBalanceMod_Tier3", None, Origin::Runtime)
             .unwrap();
         let p_pt = self.space.prop(self.bm_cls, "PlaythroughToBalance").unwrap();
         self.space.write(bm, PropAddr::scalar(p_pt), Value::Int(3)).unwrap();
@@ -690,24 +690,25 @@ fn gap2_class_mod_pools_fill_four_vs_six_classes_legacy_and_teardown_reinit() {
 #[test]
 fn gap3_uncommon_chest_multiplier_pt1_pt2_pt3_bounds_and_near_zero_clamp() {
     let fx = OffFx::new("gap3-uncommon");
-    let snap = snap_pt(Playthrough::UVHM, 61);
+    let snap = snap_pt(Playthrough::UVHM, 24);
     let mut world = BalanceModWorld::new(true);
     let unc_def = world.const_def("Weight_2_Uncommon", 10.0);
-    // Without BalanceMod_PT3 loaded: all playthroughs return 1.0.
+    // Without TestBalanceMod_Tier3 loaded: all playthroughs return 1.0.
     {
         let mut rng = CrtRand::new(1);
         let mut rw = RollWorld::new(&mut world, &mut rng, false);
         let mut cx = RollCx::new(&snap, EvalCx::new(&mut rw), &fx.sys, &fx.data, ParityMode::Off);
         for pt in [-1, 0, 1, 2, 3, 4] {
-            assert_eq!(uncommon_chest_multiplier_for(&mut cx, pt, 61).unwrap(), 1.0);
+            assert_eq!(uncommon_chest_multiplier_for(&mut cx, pt, 24).unwrap(), 1.0);
         }
     }
 
-    // With synthetic BalanceMod_PT3 values loaded at index 2 (PlaythroughToBalance = 3; invented constants per rule 9).
+    // With synthetic TestBalanceMod_Tier3 values loaded at index 2 (PlaythroughToBalance = 3; invented constants and
+    // breakpoints per rule 9).
     world.add_pt3_modifier(
         1.0,
         0.625,
-        vec![(50, 0.25, 2.5), (61, 0.125, 2.5), (73, 0.0625, 2.5)],
+        vec![(12, 0.25, 2.5), (24, 0.125, 2.5), (37, 0.0625, 2.5)],
         true,
     );
     {
@@ -716,20 +717,20 @@ fn gap3_uncommon_chest_multiplier_pt1_pt2_pt3_bounds_and_near_zero_clamp() {
         let mut cx = RollCx::new(&snap, EvalCx::new(&mut rw), &fx.sys, &fx.data, ParityMode::Off)
             .with_known("GD_PoolTest.Weight_2_Uncommon", unc_def);
         assert_eq!(uncommon_chest_multiplier_for(&mut cx, 0, 8).unwrap(), 1.0);
-        assert_eq!(uncommon_chest_multiplier_for(&mut cx, 1, 35).unwrap(), 0.625);
-        assert_eq!(uncommon_chest_multiplier_for(&mut cx, 2, 49).unwrap(), 1.0);
-        assert_eq!(uncommon_chest_multiplier_for(&mut cx, 2, 50).unwrap(), 0.25);
-        assert_eq!(uncommon_chest_multiplier_for(&mut cx, 2, 60).unwrap(), 0.25);
-        assert_eq!(uncommon_chest_multiplier_for(&mut cx, 2, 61).unwrap(), 0.125);
-        assert_eq!(uncommon_chest_multiplier_for(&mut cx, 2, 72).unwrap(), 0.125);
-        assert_eq!(uncommon_chest_multiplier_for(&mut cx, 2, 73).unwrap(), 0.0625);
-        assert_eq!(uncommon_chest_multiplier_for(&mut cx, 2, 80).unwrap(), 0.0625);
+        assert_eq!(uncommon_chest_multiplier_for(&mut cx, 1, 19).unwrap(), 0.625);
+        assert_eq!(uncommon_chest_multiplier_for(&mut cx, 2, 11).unwrap(), 1.0);
+        assert_eq!(uncommon_chest_multiplier_for(&mut cx, 2, 12).unwrap(), 0.25);
+        assert_eq!(uncommon_chest_multiplier_for(&mut cx, 2, 23).unwrap(), 0.25);
+        assert_eq!(uncommon_chest_multiplier_for(&mut cx, 2, 24).unwrap(), 0.125);
+        assert_eq!(uncommon_chest_multiplier_for(&mut cx, 2, 36).unwrap(), 0.125);
+        assert_eq!(uncommon_chest_multiplier_for(&mut cx, 2, 37).unwrap(), 0.0625);
+        assert_eq!(uncommon_chest_multiplier_for(&mut cx, 2, 44).unwrap(), 0.0625);
         // Negative and out-of-range playthrough indices return 1.0 (no clamp, no wrap).
-        assert_eq!(uncommon_chest_multiplier_for(&mut cx, -1, 61).unwrap(), 1.0);
-        assert_eq!(uncommon_chest_multiplier_for(&mut cx, 3, 61).unwrap(), 1.0);
-        assert_eq!(uncommon_chest_multiplier_for(&mut cx, 4, 61).unwrap(), 1.0);
+        assert_eq!(uncommon_chest_multiplier_for(&mut cx, -1, 24).unwrap(), 1.0);
+        assert_eq!(uncommon_chest_multiplier_for(&mut cx, 3, 24).unwrap(), 1.0);
+        assert_eq!(uncommon_chest_multiplier_for(&mut cx, 4, 24).unwrap(), 1.0);
 
-        // End-to-end Off::candidates multiplies Off.Uncommon's Weight_2_Uncommon (10.0) by 0.125 at UVHM stage 61.
+        // End-to-end Off::candidates multiplies Off.Uncommon's Weight_2_Uncommon (10.0) by 0.125 at UVHM stage 24.
         let mut off = Off {
             pools: &fx.fx.pools,
             reg: &fx.reg,
@@ -738,7 +739,7 @@ fn gap3_uncommon_chest_multiplier_pt1_pt2_pt3_bounds_and_near_zero_clamp() {
             class_drops: None,
         };
         let list = off
-            .candidates("Off.Uncommon", 61, None, &mut vec!["Off.Uncommon".to_string()])
+            .candidates("Off.Uncommon", 24, None, &mut vec!["Off.Uncommon".to_string()])
             .unwrap();
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].1, 10.0f32 * 0.125f32);
@@ -746,17 +747,17 @@ fn gap3_uncommon_chest_multiplier_pt1_pt2_pt3_bounds_and_near_zero_clamp() {
 
     // Near-zero (< 1e-8) clamps to 1.0 (section 5 step 5).
     let mut world_zero = BalanceModWorld::new(true);
-    world_zero.add_pt3_modifier(0.0, 1e-9, vec![(50, -1e-9, 0.0)], true);
+    world_zero.add_pt3_modifier(0.0, 1e-9, vec![(17, -1e-9, 0.0)], true);
     let mut rng = CrtRand::new(1);
     let mut rw = RollWorld::new(&mut world_zero, &mut rng, false);
     let mut cx = RollCx::new(&snap, EvalCx::new(&mut rw), &fx.sys, &fx.data, ParityMode::Off);
     assert_eq!(uncommon_chest_multiplier_for(&mut cx, 0, 8).unwrap(), 1.0);
-    assert_eq!(uncommon_chest_multiplier_for(&mut cx, 1, 35).unwrap(), 1.0);
-    assert_eq!(uncommon_chest_multiplier_for(&mut cx, 2, 50).unwrap(), 1.0);
+    assert_eq!(uncommon_chest_multiplier_for(&mut cx, 1, 19).unwrap(), 1.0);
+    assert_eq!(uncommon_chest_multiplier_for(&mut cx, 2, 17).unwrap(), 1.0);
 
     // Non-finite multiplier values and malformed PlayThroughBasedBalanceModifiers layout refuse with BadData.
     let mut world_nan = BalanceModWorld::new(true);
-    world_nan.add_pt3_modifier(f32::NAN, 0.625, vec![(50, f32::INFINITY, f32::NAN)], true);
+    world_nan.add_pt3_modifier(f32::NAN, 0.625, vec![(17, f32::INFINITY, f32::NAN)], true);
     let mut rng_nan = CrtRand::new(1);
     let mut rw_nan = RollWorld::new(&mut world_nan, &mut rng_nan, false);
     let mut cx_nan = RollCx::new(&snap, EvalCx::new(&mut rw_nan), &fx.sys, &fx.data, ParityMode::Off);
@@ -765,11 +766,11 @@ fn gap3_uncommon_chest_multiplier_pt1_pt2_pt3_bounds_and_near_zero_clamp() {
         Err(ItemError::BadData(_))
     ));
     assert!(matches!(
-        uncommon_chest_multiplier_for(&mut cx_nan, 2, 50),
+        uncommon_chest_multiplier_for(&mut cx_nan, 2, 17),
         Err(ItemError::BadData(_))
     ));
     assert!(matches!(
-        ammo_multiplier_for(&mut cx_nan, 2, 50, None),
+        ammo_multiplier_for(&mut cx_nan, 2, 17, None),
         Err(ItemError::BadData(_))
     ));
 }
@@ -777,46 +778,48 @@ fn gap3_uncommon_chest_multiplier_pt1_pt2_pt3_bounds_and_near_zero_clamp() {
 #[test]
 fn gap4_per_player_ammo_multiplier_pt1_pt2_pt3_bounds_and_no_zero_clamp() {
     let fx = OffFx::new("gap4-ammo");
-    let snap = snap_pt(Playthrough::UVHM, 61);
+    let snap = snap_pt(Playthrough::UVHM, 24);
     let mut world = BalanceModWorld::new(true);
     world.add_pt3_modifier(
         1.0,
         0.625,
-        vec![(50, 0.25, 2.5), (61, 0.125, 2.5), (73, 0.0625, 2.5)],
+        vec![(12, 0.25, 2.5), (24, 0.125, 2.5), (37, 0.0625, 2.5)],
         true,
     );
     {
         let mut rng = CrtRand::new(1);
         let mut rw = RollWorld::new(&mut world, &mut rng, false);
         let mut cx = RollCx::new(&snap, EvalCx::new(&mut rw), &fx.sys, &fx.data, ParityMode::Off);
-        // pt < 2, negative, unpopulated slot 3, out-of-range 4, and stage < 50 all return 1.0.
-        assert_eq!(ammo_multiplier_for(&mut cx, -1, 61, None).unwrap(), 1.0);
-        assert_eq!(ammo_multiplier_for(&mut cx, 0, 61, None).unwrap(), 1.0);
-        assert_eq!(ammo_multiplier_for(&mut cx, 1, 61, None).unwrap(), 1.0);
-        assert_eq!(ammo_multiplier_for(&mut cx, 2, 49, None).unwrap(), 1.0);
-        assert_eq!(ammo_multiplier_for(&mut cx, 2, 50, None).unwrap(), 2.5);
-        assert_eq!(ammo_multiplier_for(&mut cx, 2, 61, None).unwrap(), 2.5);
-        assert_eq!(ammo_multiplier_for(&mut cx, 2, 73, None).unwrap(), 2.5);
-        assert_eq!(ammo_multiplier_for(&mut cx, 3, 61, None).unwrap(), 1.0);
-        assert_eq!(ammo_multiplier_for(&mut cx, 4, 61, None).unwrap(), 1.0);
+        // pt < 2, negative, unpopulated slot 3, out-of-range 4, and stage < 12 all return 1.0.
+        assert_eq!(ammo_multiplier_for(&mut cx, -1, 24, None).unwrap(), 1.0);
+        assert_eq!(ammo_multiplier_for(&mut cx, 0, 24, None).unwrap(), 1.0);
+        assert_eq!(ammo_multiplier_for(&mut cx, 1, 24, None).unwrap(), 1.0);
+        assert_eq!(ammo_multiplier_for(&mut cx, 2, 11, None).unwrap(), 1.0);
+        assert_eq!(ammo_multiplier_for(&mut cx, 2, 12, None).unwrap(), 2.5);
+        assert_eq!(ammo_multiplier_for(&mut cx, 2, 23, None).unwrap(), 2.5);
+        assert_eq!(ammo_multiplier_for(&mut cx, 2, 24, None).unwrap(), 2.5);
+        assert_eq!(ammo_multiplier_for(&mut cx, 2, 36, None).unwrap(), 2.5);
+        assert_eq!(ammo_multiplier_for(&mut cx, 2, 37, None).unwrap(), 2.5);
+        assert_eq!(ammo_multiplier_for(&mut cx, 3, 24, None).unwrap(), 1.0);
+        assert_eq!(ammo_multiplier_for(&mut cx, 4, 24, None).unwrap(), 1.0);
     }
 
     // Synthetic entry with 0.0 returns exact 0.0 (verifying NO 1e-8 clamp, unlike uncommon chest).
     let mut world_zero = BalanceModWorld::new(true);
-    world_zero.add_pt3_modifier(1.0, 0.625, vec![(50, 0.25, 0.0)], true);
+    world_zero.add_pt3_modifier(1.0, 0.625, vec![(17, 0.25, 0.0)], true);
     let mut rng = CrtRand::new(1);
     let mut rw = RollWorld::new(&mut world_zero, &mut rng, false);
     let mut cx = RollCx::new(&snap, EvalCx::new(&mut rw), &fx.sys, &fx.data, ParityMode::Off);
-    assert_eq!(ammo_multiplier_for(&mut cx, 2, 50, None).unwrap(), 0.0);
+    assert_eq!(ammo_multiplier_for(&mut cx, 2, 17, None).unwrap(), 0.0);
 
     // Malformed MinEffectiveLevel (IntProperty instead of cooked ByteProperty) refuses with BadData.
     let mut world_bad_lvl = BalanceModWorld::new(false);
-    world_bad_lvl.add_pt3_modifier(1.0, 0.625, vec![(50, 0.25, 2.5)], false);
+    world_bad_lvl.add_pt3_modifier(1.0, 0.625, vec![(17, 0.25, 2.5)], false);
     let mut rng_bad = CrtRand::new(1);
     let mut rw_bad = RollWorld::new(&mut world_bad_lvl, &mut rng_bad, false);
     let mut cx_bad = RollCx::new(&snap, EvalCx::new(&mut rw_bad), &fx.sys, &fx.data, ParityMode::Off);
     assert!(matches!(
-        ammo_multiplier_for(&mut cx_bad, 2, 50, None),
+        ammo_multiplier_for(&mut cx_bad, 2, 17, None),
         Err(ItemError::BadData(_))
     ));
 }
@@ -894,16 +897,16 @@ fn gap5_readied_roll_tests_probability_draws_frand_first_and_skips_ammo_mult() {
             r > 0.2 && r <= 0.5
         })
         .unwrap();
-    let snap_uvhm50 = snap_pt(Playthrough::UVHM, 50);
+    let snap_uvhm = snap_pt(Playthrough::UVHM, 17);
     let mut world = BalanceModWorld::new(true);
     let ammo_def = world.const_def("AmmoDrops_PerPlayer", 0.2);
-    world.add_pt3_modifier(1.0, 0.625, vec![(50, 0.25, 2.5)], true);
+    world.add_pt3_modifier(1.0, 0.625, vec![(17, 0.25, 2.5)], true);
 
     // OnDeath: 0.2 * 2.5 = 0.5 >= r -> fires Pool.DeathOnly.
     {
         let mut rng = CrtRand::new(seed);
         let mut rw = RollWorld::new(&mut world, &mut rng, false);
-        let mut cx = RollCx::new(&snap_uvhm50, EvalCx::new(&mut rw), &sys, &data, ParityMode::Off)
+        let mut cx = RollCx::new(&snap_uvhm, EvalCx::new(&mut rw), &sys, &data, ParityMode::Off)
             .with_known("GD_Test.AmmoDrops_PerPlayer", ammo_def);
         let drops = roll_pool(
             &pools,
@@ -921,7 +924,7 @@ fn gap5_readied_roll_tests_probability_draws_frand_first_and_skips_ammo_mult() {
     {
         let mut rng = CrtRand::new(seed);
         let mut rw = RollWorld::new(&mut world, &mut rng, false);
-        let mut cx = RollCx::new(&snap_uvhm50, EvalCx::new(&mut rw), &sys, &data, ParityMode::Off)
+        let mut cx = RollCx::new(&snap_uvhm, EvalCx::new(&mut rw), &sys, &data, ParityMode::Off)
             .with_known("GD_Test.AmmoDrops_PerPlayer", ammo_def);
         let drops = roll_pool(
             &pools,
@@ -1210,10 +1213,10 @@ fn source_error_does_not_advance_loot_pool_rng() {
         );
     });
     let sys = AttributeSystem::standard().unwrap();
-    let snap = snap_pt(Playthrough::UVHM, 50);
+    let snap = snap_pt(Playthrough::UVHM, 17);
     let mut world = BalanceModWorld::new(true);
     let ammo_def = world.const_def("AmmoDrops_PerPlayer", 0.5);
-    world.add_pt3_modifier(1.0, 0.625, vec![(50, 0.25, f32::NAN)], true);
+    world.add_pt3_modifier(1.0, 0.625, vec![(17, 0.25, f32::NAN)], true);
     let mut rng = CrtRand::new(42);
     let expected = rng.clone();
     let err = {
@@ -1484,7 +1487,7 @@ fn sol_r1_cold_modifier_table_populates_from_downloadable_balance_modifier() {
     // Allocate a BalanceModifierDefinition (PlaythroughToBalance = 3) wrapped by DownloadableBalanceModifierDefinition.
     let bm = world
         .space
-        .alloc(world.bm_cls, "BalanceMod_PT3", None, Origin::Runtime)
+        .alloc(world.bm_cls, "TestBalanceMod_Tier3", None, Origin::Runtime)
         .unwrap();
     let p_pt = world.space.prop(world.bm_cls, "PlaythroughToBalance").unwrap();
     world.space.write(bm, PropAddr::scalar(p_pt), Value::Int(3)).unwrap();
@@ -1497,18 +1500,18 @@ fn sol_r1_cold_modifier_table_populates_from_downloadable_balance_modifier() {
         .prop(world.bm_cls, "ChestItemPool_Weight_2_Uncommon_PT2_Multiplier")
         .unwrap();
     let p_rows = world.space.prop(world.bm_cls, "BalanceModifiers").unwrap();
-    let row50 = set_struct_fields(
+    let row17 = set_struct_fields(
         &world.space,
         world.entry_st,
         vec![
-            ("MinEffectiveLevel", Value::Byte(50)),
+            ("MinEffectiveLevel", Value::Byte(17)),
             ("ChestItemPool_Weight_2_Uncommon_PT3_Multiplier", world.aid_val(0.25)),
             ("AmmoDropsPerPlayerMultiplier", world.aid_val(2.5)),
         ],
     );
     world.space.write(bm, PropAddr::scalar(p_pt1), world.aid_val(1.0)).unwrap();
     world.space.write(bm, PropAddr::scalar(p_pt2), world.aid_val(0.625)).unwrap();
-    world.space.write(bm, PropAddr::scalar(p_rows), Value::array(vec![row50])).unwrap();
+    world.space.write(bm, PropAddr::scalar(p_rows), Value::array(vec![row17])).unwrap();
 
     let object = world.space.classes.by_path("Core.Object").unwrap();
     let dl_decls = vec![PropertyDecl::new(
@@ -1522,22 +1525,23 @@ fn sol_r1_cold_modifier_table_populates_from_downloadable_balance_modifier() {
         .unwrap();
     let dl = world
         .space
-        .alloc(dl_cls, "DownloadBalanceModDef_Gladiolus", None, Origin::Runtime)
+        .alloc(dl_cls, "TestDownloadBalanceMod_Wrap", None, Origin::Runtime)
         .unwrap();
     let p_bm = world.space.prop(dl_cls, "BalanceModifier").unwrap();
     world.space.write(dl, PropAddr::scalar(p_bm), Value::Object(Some(bm))).unwrap();
 
     let sys = AttributeSystem::standard().unwrap();
-    let snap = snap_pt(Playthrough::UVHM, 50);
+    let snap = snap_pt(Playthrough::UVHM, 17);
     let mut rng = CrtRand::new(1);
     let writes_before = world.space.heap.committed_writes();
     let mut rw = RollWorld::new(&mut world, &mut rng, false);
     let mut cx = RollCx::new(&snap, EvalCx::new(&mut rw), &sys, &fx.4, ParityMode::Off);
     assert!((uncommon_chest_multiplier_for(&mut cx, 0, 10).unwrap() - 1.0).abs() < 1e-6);
-    assert!((uncommon_chest_multiplier_for(&mut cx, 1, 35).unwrap() - 0.625).abs() < 1e-6);
-    assert!((uncommon_chest_multiplier_for(&mut cx, 2, 50).unwrap() - 0.25).abs() < 1e-6);
-    assert!((ammo_multiplier_for(&mut cx, 2, 50, None).unwrap() - 2.5).abs() < 1e-6);
-    assert_eq!(ammo_multiplier_for(&mut cx, 3, 50, None).unwrap(), 1.0);
+    assert!((uncommon_chest_multiplier_for(&mut cx, 1, 19).unwrap() - 0.625).abs() < 1e-6);
+    assert!((uncommon_chest_multiplier_for(&mut cx, 2, 16).unwrap() - 1.0).abs() < 1e-6);
+    assert!((uncommon_chest_multiplier_for(&mut cx, 2, 17).unwrap() - 0.25).abs() < 1e-6);
+    assert!((ammo_multiplier_for(&mut cx, 2, 17, None).unwrap() - 2.5).abs() < 1e-6);
+    assert_eq!(ammo_multiplier_for(&mut cx, 3, 17, None).unwrap(), 1.0);
     drop(cx);
     drop(rw);
     assert_eq!(
@@ -1816,8 +1820,11 @@ fn sol_r1_ammo_scaling_uses_pawn_game_stage_and_controller_context() {
         .write(bonus_attr, PropAddr::scalar(p_vrc), Value::array(vec![Value::Object(Some(bonus_vr))]))
         .unwrap();
 
-    // BalanceMod_PT3 row at MinEffectiveLevel = 50 whose AmmoDropsPerPlayerMultiplier reads `bonus_attr` on context!
-    let bm = world.space.alloc(world.bm_cls, "BalanceMod_PT3", None, Origin::Runtime).unwrap();
+    // TestBalanceMod_Tier3 row at MinEffectiveLevel = 17 whose AmmoDropsPerPlayerMultiplier reads `bonus_attr` on context!
+    let bm = world
+        .space
+        .alloc(world.bm_cls, "TestBalanceMod_Tier3", None, Origin::Runtime)
+        .unwrap();
     let p_pt = world.space.prop(world.bm_cls, "PlaythroughToBalance").unwrap();
     world.space.write(bm, PropAddr::scalar(p_pt), Value::Int(3)).unwrap();
     let attr_aid = set_struct_fields(
@@ -1829,17 +1836,17 @@ fn sol_r1_ammo_scaling_uses_pawn_game_stage_and_controller_context() {
             ("BaseValueScaleConstant", Value::Float(1.0)),
         ],
     );
-    let row50 = set_struct_fields(
+    let row17 = set_struct_fields(
         &world.space,
         world.entry_st,
         vec![
-            ("MinEffectiveLevel", Value::Byte(50)),
+            ("MinEffectiveLevel", Value::Byte(17)),
             ("ChestItemPool_Weight_2_Uncommon_PT3_Multiplier", world.aid_val(0.25)),
             ("AmmoDropsPerPlayerMultiplier", attr_aid),
         ],
     );
     let p_rows = world.space.prop(world.bm_cls, "BalanceModifiers").unwrap();
-    world.space.write(bm, PropAddr::scalar(p_rows), Value::array(vec![row50])).unwrap();
+    world.space.write(bm, PropAddr::scalar(p_rows), Value::array(vec![row17])).unwrap();
     let wg = world.space.alloc(world.wg_cls, "WillowGlobals_0", None, Origin::Runtime).unwrap();
     let p_mods = world.space.prop(world.wg_cls, "PlayThroughBasedBalanceModifiers").unwrap();
     world
@@ -1863,7 +1870,7 @@ fn sol_r1_ammo_scaling_uses_pawn_game_stage_and_controller_context() {
         .with_value_resolver("Test.ControllerBonusResolver", ControllerBonusResolver)
         .unwrap();
 
-    // Pick a seed with first FRand() in (0.2, 0.5]: fires iff ammo multiplier is 2.5 (stage 50 + controller)!
+    // Pick a seed with first FRand() in (0.2, 0.5]: fires iff ammo multiplier is 2.5 (stage 17 + controller)!
     let seed = crate::roll::spread_seeds(500)
         .into_iter()
         .find(|&s| {
@@ -1872,18 +1879,18 @@ fn sol_r1_ammo_scaling_uses_pawn_game_stage_and_controller_context() {
         })
         .unwrap();
 
-    // Spawn stage = 49 (< 50), pawn_game_stage = 50 (>= 50), controller_context = ctrl (AmmoBonus = 2.5):
-    // -> ammo multiplier evaluates at stage 50 with ctrl -> 2.5 -> 0.2 * 2.5 = 0.5 >= r -> fires!
-    // -> dropped candidate stage is spawn stage 49 (distinct from pawn_game_stage 50)!
-    let snap_spawn49 = snap_pt(Playthrough::UVHM, 49);
+    // Spawn stage = 16 (< 17), pawn_game_stage = 17 (>= 17), controller_context = ctrl (AmmoBonus = 2.5):
+    // -> ammo multiplier evaluates at stage 17 with ctrl -> 2.5 -> 0.2 * 2.5 = 0.5 >= r -> fires!
+    // -> dropped candidate stage is spawn stage 16 (distinct from pawn_game_stage 17)!
+    let snap_spawn16 = snap_pt(Playthrough::UVHM, 16);
     {
         let mut rng = CrtRand::new(seed);
         let mut rw = RollWorld::new(&mut world, &mut rng, false);
-        let mut cx = RollCx::new(&snap_spawn49, EvalCx::new(&mut rw), &sys, &data, ParityMode::Off)
+        let mut cx = RollCx::new(&snap_spawn16, EvalCx::new(&mut rw), &sys, &data, ParityMode::Off)
             .with_known("GD_Test.AmmoDrops_PerPlayer", ammo_def);
         let req = PoolRequest::for_mode(ParityMode::Off)
             .with_listing(Listing::OnDeath)
-            .with_pawn_game_stage(50)
+            .with_pawn_game_stage(17)
             .with_controller_context(ctrl);
         let drops = roll_pool(
             &pools,
@@ -1894,13 +1901,13 @@ fn sol_r1_ammo_scaling_uses_pawn_game_stage_and_controller_context() {
         )
         .unwrap();
         assert_eq!(drops.len(), 1);
-        assert_eq!(drops[0].candidate.as_ref().unwrap().stage, 49, "spawn stage stays 49");
+        assert_eq!(drops[0].candidate.as_ref().unwrap().stage, 16, "spawn stage stays 16");
     }
-    // Without pawn_game_stage override (falls back to spawn stage 49 < 50): multiplier is 1.0 -> 0.2 < r -> no drop.
+    // Without pawn_game_stage override (falls back to spawn stage 16 < 17): multiplier is 1.0 -> 0.2 < r -> no drop.
     {
         let mut rng = CrtRand::new(seed);
         let mut rw = RollWorld::new(&mut world, &mut rng, false);
-        let mut cx = RollCx::new(&snap_spawn49, EvalCx::new(&mut rw), &sys, &data, ParityMode::Off)
+        let mut cx = RollCx::new(&snap_spawn16, EvalCx::new(&mut rw), &sys, &data, ParityMode::Off)
             .with_known("GD_Test.AmmoDrops_PerPlayer", ammo_def);
         let req = PoolRequest::for_mode(ParityMode::Off)
             .with_listing(Listing::OnDeath)
@@ -1913,17 +1920,17 @@ fn sol_r1_ammo_scaling_uses_pawn_game_stage_and_controller_context() {
             &mut cx,
         )
         .unwrap();
-        assert!(drops.is_empty(), "stage 49 does not match MinEffectiveLevel 50");
+        assert!(drops.is_empty(), "stage 16 does not match MinEffectiveLevel 17");
     }
-    // With pawn_game_stage = 50 but NO controller_context: AmmoBonus reads 0.0 -> 0.2 * 0.0 = 0.0 -> no drop.
+    // With pawn_game_stage = 17 but NO controller_context: AmmoBonus reads 0.0 -> 0.2 * 0.0 = 0.0 -> no drop.
     {
         let mut rng = CrtRand::new(seed);
         let mut rw = RollWorld::new(&mut world, &mut rng, false);
-        let mut cx = RollCx::new(&snap_spawn49, EvalCx::new(&mut rw), &sys, &data, ParityMode::Off)
+        let mut cx = RollCx::new(&snap_spawn16, EvalCx::new(&mut rw), &sys, &data, ParityMode::Off)
             .with_known("GD_Test.AmmoDrops_PerPlayer", ammo_def);
         let req = PoolRequest::for_mode(ParityMode::Off)
             .with_listing(Listing::OnDeath)
-            .with_pawn_game_stage(50);
+            .with_pawn_game_stage(17);
         let drops = roll_pool(
             &pools,
             Some(&reg),
