@@ -244,6 +244,23 @@ future Off implementations of all 19 remaining unread/partial/unported Link 14 n
 `Actor.Trace`'s `WillowPlayerPawn` source virtual (`T3` analysis closed; runtime refusal remains on `origin/main`
 awaiting implementation) and approved Hub rulings L14-R1..L14-R3 (Option A) (including `Actor.SetLocation` in
 `ResurrectAtLocation`). No code changed, so no measured number moved. UNVERIFIED in game. Decision `2026-12-05-11`.
+**ANALYST-BODY-COMPOSITION-GAPS (2026-12-05, pc-hummer, docs only, on docs/native-body-composition-gaps from main
+ef0b55b3):** AI-assisted (Antigravity). NATIVE_BODY_COMPOSITION_GAPS.md resolves all remaining analyst evidence gaps in
+`crates/ow-world/src/world/body_composition.rs` (runtime refusals remain on `main` awaiting implementation): (1)
+`ReattachWeapons` (`REATTACH_UNREAD`, `REATTACH_OVERRIDE`, `HELD_WEAPON`) and `MESH_NOT_SKELETAL`
+(`WillowPawn.ReattachWeapons` sole definition in all 9 UPKs; `WillowWeapon.AttachThirdPersonMeshToComponent` pure
+reflected-state early exit on `ThirdPersonMesh == None`, third-person visual `NotPorted` when non-`None`); (2)
+`SOCKET_DETACH` (`Engine.ActorComponent.DetachFromAny`), `SOCKET_PARENT_ANIM` (`ParentAnimComponent != None` skips
+`Attachments`/`AttachedToSkelComponent` while still returning `true`), `SOCKET_DECAL` (`bAcceptsDynamicDecals = true` +
+`BeginDeferredReattach` via `component_setters.rs`), `ACTOR_SOCKETS` (`Engine.SocketComponent` lookup +
+`GetWorldBodyAttachmentBase` delegation), and `other_target` (all 130+ non-`SkeletalMeshComponent` classes inherit
+`Engine.ActorComponent.WorldBodyAttachComponent`); (3) `REBUILD` (reverse entry teardown + empty + rebuild),
+`CLIENT_APPLY` (`ApplyReplicatedInstanceDataState`), `MENU_MODES` (`EBodyCompositionApplicationMode` 1/2/4/5 visibility
+toggles via `component_setters.rs`), `OBJECT_TEMPLATES` (`IDT_Object` `SkelControlBase` +
+`IDT_ActorTemplate`/`IDT_PickupTemplate` spawning as `IDT_Actor`), `unknown_type` (`Made::No`), and `HIT_REGION` (gore
+visual replay + `BodyHitRegionDefinition.BehaviorProviderDefinition` registration in `BehaviorKernel`, exact no-op when
+`None`/empty). Zero Hub rulings needed. No code changed, so no measured number moved. UNVERIFIED in game. Decision
+`2026-12-05-31`.
 
 **ANALYST-SET-PHYSICS-GAPS (2026-12-05, pc-hummer, docs only, on docs/native-set-physics-gaps from main ef0b55b3):**
 AI-assisted (Antigravity). NATIVE_SET_PHYSICS_GAPS.md (decision `2026-12-05-27`) documents clean-room behavioral
