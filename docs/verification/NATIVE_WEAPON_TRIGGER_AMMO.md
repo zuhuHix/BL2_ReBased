@@ -445,6 +445,11 @@ WEAPON_PROJECTILES.md section 3 (`weapon_firing::statusLevelScale`).
 - How a still-held trigger starts the next burst (the pending flag is cleared at the end of a burst; the re-arm path was not found).
 - `CalcWeaponFire`'s "pass through" actor class and whether bullets penetrate pawns (the two branches of `ProcessInstantHitBullet` are outlined above, 2026-11-03);
   whether `GetMultiProjectileDamage` or the plain damage is stored for the slice shotgun (the pawn-kind check in `AddProj`).
+  *(Read since, 2026-12-04, UNVERIFIED in game:
+  [NATIVE_GUN_SHOTS_AND_DIALOG_GROUP.md](NATIVE_GUN_SHOTS_AND_DIALOG_GROUP.md) sections 2 to 4 identify the check as
+  `Pawn.IsPlayerPawn()`, record that `GetMultiProjectileDamage` splits only `MT_PreAdd`/`MT_PostAdd` bonus damage,
+  record `GetDamageTypeDefinitionForFiringMode` as a pure override, and record `ImpactResponses` and
+  `RunBehaviorsForImpact`.)*
 - The per-frame light projectile update beyond the outline (gravity or acceleration, friction, ricochet, how a bullet that
   misses ends).
 - The interpolation function used for the kick; whether the kick moves the aim as well as the camera.
