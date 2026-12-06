@@ -27,7 +27,9 @@ Record complete clean-room native rules across all 37 `Engine.ITargetable` class
    - `WillowGame.InteractiveObjectBalanceDefinition` silently returns `false`.
    - The remaining 6 classes (`BaseBalanceDefinition`, `InventoryBalanceDefinition`, `ItemBalanceDefinition`,
      `ClassModBalanceDefinition`, `WeaponBalanceDefinition`, `MissionWeaponBalanceDefinition`) share the base body,
-     which logs a pure-virtual diagnostic warning and returns `false` with zero writes, zero loads, and zero draws.
+     which logs a pure-virtual diagnostic warning and returns `false` with zero writes, zero loads, and zero draws. In
+     `ParityMode::Off`, `ow-attr` deliberately omits the pure-virtual diagnostic warning (value resolvers carry no log
+     sink) and returns `false` silently.
    - Non-`BaseBalanceDefinition` objects in `BalanceDefinitionState.BalanceDefinition` return `BadData`; incomplete or
      capped class chains refuse with `NotPorted`.
 3. **`TargetableAttributeValueResolver` writes (`targetable.rs:243`, `337`):**
@@ -39,8 +41,10 @@ Record complete clean-room native rules across all 37 `Engine.ITargetable` class
    `290`):**
    - Reclassify unloaded/slotless handle refusals (`RESOLVER_NOT_LOADED`, `CONTEXT_NOT_LOADED`, `BALANCE_NOT_LOADED`),
      incomplete/capped class-table walks (missing layout, import-only superclass short of `Core.Object`, or > 256 cap),
-     and out-of-scope `ParityMode::Reference` C++ stand-in refusals from `NotRead` to `NotPorted`. Zero `NotRead` stops
-     remain in `targetable.rs`; `Reference` still answers `0.0` for `Targetable_Is_Champion`.
+     and out-of-scope `ParityMode::Reference` C++ stand-in refusals from `NotRead` to `NotPorted`. All 10 pre-existing
+     `NotRead` sites in `targetable.rs` are retired or reclassified; only decode-skipped property guards
+     (`DefStore::is_skipped_or_inherited` on `ValueToResolve`, `BalanceDefinitionState`, and `Champion`) still refuse
+     with `NotRead`. `Reference` still answers `0.0` for `Targetable_Is_Champion`.
 
 ### Verification
 
