@@ -273,6 +273,30 @@ fn object(vm: &Vm, o: ObjRef, name: &str) -> Result<Option<ObjRef>, VmError> {
     }
 }
 
+fn opt_flag(vm: &Vm, o: ObjRef, name: &str, default: bool) -> Result<bool, VmError> {
+    let class = vm.space.heap.get(o)?.class;
+    if vm.space.prop(class, name).is_none() {
+        return Ok(default);
+    }
+    flag(vm, o, name)
+}
+
+fn opt_byte(vm: &Vm, o: ObjRef, name: &str, default: u8) -> Result<u8, VmError> {
+    let class = vm.space.heap.get(o)?.class;
+    if vm.space.prop(class, name).is_none() {
+        return Ok(default);
+    }
+    byte(vm, o, name)
+}
+
+fn opt_object(vm: &Vm, o: ObjRef, name: &str) -> Result<Option<ObjRef>, VmError> {
+    let class = vm.space.heap.get(o)?.class;
+    if vm.space.prop(class, name).is_none() {
+        return Ok(None);
+    }
+    object(vm, o, name)
+}
+
 fn class_path(vm: &Vm, o: ObjRef) -> String {
     vm.space
         .heap
@@ -700,10 +724,13 @@ pub fn cylinder_line_check(
     let ry = extent[1] + radius;
     let h = extent[2] + half_height;
     let halves = [rx, ry, h];
-    // 3. AABB pre-check (NaN fails via IEEE-754 comparisons).
+    // 3. AABB pre-check (NaN and degenerate lo > hi fail cleanly).
     for axis in 0..3 {
         let lo = center[axis] - halves[axis];
         let hi = center[axis] + halves[axis];
+        if lo > hi {
+            return None;
+        }
         if !(start[axis] <= hi || end[axis] <= hi) || !(start[axis] >= lo || end[axis] >= lo) {
             return None;
         }
@@ -711,38 +738,38 @@ pub fn cylinder_line_check(
             return None;
         }
     }
-    // 4. Vertical slab clip.
+    // 4. Vertical slab clip (boundary equality included so grazing endpoints close [t0, t1]).
     let mut t0 = 0.0f32;
     let mut t1 = 1.0f32;
     let mut normal = [0.0f32, 0.0, 1.0];
     let top = center[2] + h;
     let bot = center[2] - h;
     let dz = end[2] - start[2];
-    if start[2] > top && end[2] < top {
+    if start[2] > top && end[2] <= top {
         let t = (top - start[2]) / dz;
         if t > t0 {
             t0 = t;
             normal = [0.0, 0.0, 1.0];
         }
-    } else if start[2] < top && end[2] > top {
+    } else if start[2] <= top && end[2] > top {
         let t = (top - start[2]) / dz;
         if t < t1 {
             t1 = t;
         }
     }
-    if start[2] < bot && end[2] > bot {
+    if start[2] < bot && end[2] >= bot {
         let t = (bot - start[2]) / dz;
         if t > t0 {
             t0 = t;
             normal = [0.0, 0.0, -1.0];
         }
-    } else if start[2] > bot && end[2] < bot {
+    } else if start[2] >= bot && end[2] < bot {
         let t = (bot - start[2]) / dz;
         if t < t1 {
             t1 = t;
         }
     }
-    if t0 >= t1 {
+    if !(t0 < t1) {
         return None;
     }
     // 5. Horizontal cylinder check (R = rx = Ex + CollisionRadius).
@@ -791,6 +818,183 @@ pub fn cylinder_line_check(
     Some((time, normal))
 }
 
+/// Exact-class owner filter rows read in `NATIVE_FLOOR_TRACE_FLAGS.md` §3 (UNVERIFIED).
+/// Subclasses are not inherited because they may override the native filter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FloorOwnerRow {
+    /// `Engine.Actor`, `Engine.StaticMeshActor`, `Engine.Brush`, `Engine.Terrain`.
+    Actor,
+    /// `Engine.InterpActor`, `Engine.KActor`.
+    Mover,
+    /// `Engine.Pawn`.
+    Pawn,
+    /// `WillowGame.WillowPawn`, `WillowGame.WillowAIPawn`, `WillowGame.WillowPlayerPawn`.
+    WillowPawn(ActorFilterKind),
+}
+
+/// Actor class family for the blocked-by and ignore-blocking virtuals (`NATIVE_FLOOR_TRACE_FLAGS.md` §3, UNVERIFIED).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActorFilterKind {
+    Actor,
+    Pawn,
+    WillowPawn,
+    WillowAIPawn,
+    WillowPlayerPawn,
+}
+
+impl FloorOwnerRow {
+    fn filter_kind(self) -> ActorFilterKind {
+        match self {
+            FloorOwnerRow::Actor | FloorOwnerRow::Mover => ActorFilterKind::Actor,
+            FloorOwnerRow::Pawn => ActorFilterKind::Pawn,
+            FloorOwnerRow::WillowPawn(kind) => kind,
+        }
+    }
+}
+
+fn floor_owner_row(space: &ow_object::heap::ObjectSpace, class: ow_object::ids::ClassId) -> Option<FloorOwnerRow> {
+    const ALLOW: [(&str, FloorOwnerRow); 10] = [
+        ("Engine.Actor", FloorOwnerRow::Actor),
+        ("Engine.StaticMeshActor", FloorOwnerRow::Actor),
+        ("Engine.Brush", FloorOwnerRow::Actor),
+        ("Engine.Terrain", FloorOwnerRow::Actor),
+        ("Engine.InterpActor", FloorOwnerRow::Mover),
+        ("Engine.KActor", FloorOwnerRow::Mover),
+        ("Engine.Pawn", FloorOwnerRow::Pawn),
+        ("WillowGame.WillowPawn", FloorOwnerRow::WillowPawn(ActorFilterKind::WillowPawn)),
+        ("WillowGame.WillowAIPawn", FloorOwnerRow::WillowPawn(ActorFilterKind::WillowAIPawn)),
+        ("WillowGame.WillowPlayerPawn", FloorOwnerRow::WillowPawn(ActorFilterKind::WillowPlayerPawn)),
+    ];
+    ALLOW.into_iter().find(|(path, _)| space.classes.by_path(path) == Some(class)).map(|(_, row)| row)
+}
+
+/// Resolves `source`'s blocked-by / ignore-blocking class family by walking up to its first native class
+/// (same native walk as [`dispatch`]). Script-only subclasses inherit their native parent's virtual.
+fn source_filter_kind(vm: &Vm, source: ObjRef) -> Result<Option<ActorFilterKind>, VmError> {
+    let code = vm.defs.code();
+    let classes = &vm.space.classes;
+    let mut cursor = Some(vm.space.heap.get(source)?.class);
+    while let Some(c) = cursor {
+        let Some(layout) = classes.get_layout(c) else {
+            break;
+        };
+        let native = match code.key_of(c) {
+            Some(k) => code.class(k).body.as_ref().map_or(true, |b| b.is_native()),
+            None => classes.is_native(c),
+        };
+        if native {
+            return Ok(floor_owner_row(&vm.space, c).map(FloorOwnerRow::filter_kind));
+        }
+        cursor = layout.super_class();
+    }
+    Ok(None)
+}
+
+/// Encroacher test (`NATIVE_FLOOR_TRACE_FLAGS.md` §3, UNVERIFIED):
+/// `bCollideActors && (Physics == PHYS_RigidBody || Physics == PHYS_Interpolating || bCollideAsEncroacher)`.
+fn is_encroacher(vm: &Vm, o: ObjRef) -> Result<bool, VmError> {
+    if !opt_flag(vm, o, "bCollideActors", false)? {
+        return Ok(false);
+    }
+    let phys = opt_byte(vm, o, "Physics", PHYS_NONE)?;
+    if phys == PHYS_RIGID_BODY || phys == PHYS_INTERPOLATING {
+        return Ok(true);
+    }
+    opt_flag(vm, o, "bCollideAsEncroacher", false)
+}
+
+/// Ignore-blocking test (`NATIVE_FLOOR_TRACE_FLAGS.md` §3, UNVERIFIED).
+fn ignores_blocking(vm: &Vm, a: ObjRef, a_kind: ActorFilterKind, other: ObjRef) -> Result<bool, VmError> {
+    if a_kind == ActorFilterKind::WillowAIPawn {
+        return Err(NotYet::not_read(BASE_CANDIDATE, RECORD_FLOOR).into());
+    }
+    if matches!(a_kind, ActorFilterKind::WillowPawn | ActorFilterKind::WillowPlayerPawn)
+        && opt_flag(vm, other, "bIsWillowInteractiveObject", false)?
+    {
+        return Err(NotYet::not_read(BASE_CANDIDATE, RECORD_FLOOR).into());
+    }
+    if matches!(a_kind, ActorFilterKind::Pawn | ActorFilterKind::WillowPawn | ActorFilterKind::WillowPlayerPawn)
+        && opt_byte(vm, a, "Physics", PHYS_NONE)? == PHYS_RIGID_BODY
+        && opt_flag(vm, other, "bIgnoreRigidBodyPawns", false)?
+    {
+        return Ok(true);
+    }
+    if opt_flag(vm, a, "bIgnoreEncroachers", false)? && is_encroacher(vm, other)? {
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// The source's blocked-by test (`NATIVE_FLOOR_TRACE_FLAGS.md` §3, UNVERIFIED).
+fn source_blocked_by(
+    vm: &Vm,
+    source: ObjRef,
+    owner: ObjRef,
+    owner_kind: ActorFilterKind,
+    part: ObjRef,
+) -> Result<bool, VmError> {
+    let Some(source_kind) = source_filter_kind(vm, source)? else {
+        return Err(NotYet::not_read(BASE_CANDIDATE, RECORD_FLOOR).into());
+    };
+    // Willow pawn overrides (most-derived first, falling back up to Actor's body).
+    if source_kind == ActorFilterKind::WillowPlayerPawn {
+        if opt_flag(vm, owner, "bIsBlockingMesh", false)? {
+            return Err(NotYet::not_read(BASE_CANDIDATE, RECORD_FLOOR).into());
+        }
+        if opt_object(vm, source, "TemporaryNonBlockedBy")? == Some(owner) {
+            return Ok(false);
+        }
+    } else if source_kind == ActorFilterKind::WillowAIPawn && opt_flag(vm, owner, "bIsBlockingMesh", false)? {
+        return Err(NotYet::not_read(BASE_CANDIDATE, RECORD_FLOOR).into());
+    }
+    if matches!(
+        source_kind,
+        ActorFilterKind::WillowPawn | ActorFilterKind::WillowAIPawn | ActorFilterKind::WillowPlayerPawn
+    ) && opt_flag(vm, owner, "bIsWillowInteractiveObject", false)?
+    {
+        return Err(NotYet::not_read(BASE_CANDIDATE, RECORD_FLOOR).into());
+    }
+    // Actor's body (kept by Pawn):
+    // 1. PrimitiveComponent.BlockActors clear -> does not block (when declared).
+    if !opt_flag(vm, part, "BlockActors", true)? {
+        return Ok(false);
+    }
+    // 2. owner.bIsBlockingMesh set -> does not block (WillowAIPawn/WillowPlayerPawn already refused above).
+    if opt_flag(vm, owner, "bIsBlockingMesh", false)? {
+        return Ok(false);
+    }
+    // 3. owner.bWorldGeometry set -> source.bCollideWorld && owner.bBlockActors.
+    if opt_flag(vm, owner, "bWorldGeometry", false)? {
+        return Ok(opt_flag(vm, source, "bCollideWorld", false)? && opt_flag(vm, owner, "bBlockActors", false)?);
+    }
+    // 4. owner ignores source, or source ignores owner -> does not block.
+    match ignores_blocking(vm, owner, owner_kind, source) {
+        Ok(true) => return Ok(false),
+        Ok(false) => {
+            if ignores_blocking(vm, source, source_kind, owner)? {
+                return Ok(false);
+            }
+        }
+        Err(err @ VmError::NotYet(_)) => {
+            if ignores_blocking(vm, source, source_kind, owner)? {
+                return Ok(false);
+            }
+            return Err(err);
+        }
+        Err(err) => return Err(err),
+    }
+    // 5. owner is an encroacher -> source.bCollideWorld && owner.bBlockActors.
+    if is_encroacher(vm, owner)? {
+        return Ok(opt_flag(vm, source, "bCollideWorld", false)? && opt_flag(vm, owner, "bBlockActors", false)?);
+    }
+    // 6. source is an encroacher -> owner.bCollideWorld && source.bBlockActors.
+    if is_encroacher(vm, source)? {
+        return Ok(opt_flag(vm, owner, "bCollideWorld", false)? && opt_flag(vm, source, "bBlockActors", false)?);
+    }
+    // 7. otherwise -> both have bBlockActors.
+    Ok(opt_flag(vm, owner, "bBlockActors", false)? && opt_flag(vm, source, "bBlockActors", false)?)
+}
+
 /// The base search's preflight (module documentation, step 3; NATIVE_FLOOR_TRACE_FLAGS.md section 6.1;
 /// NATIVE_SET_PHYSICS_GAPS.md sections 4-5). Reads only.
 fn search_base(vm: &Vm, actor: ObjRef) -> Result<BaseSearchResult, VmError> {
@@ -807,7 +1011,7 @@ fn search_base(vm: &Vm, actor: ObjRef) -> Result<BaseSearchResult, VmError> {
     let space = &vm.space;
     let primitive = space.classes.by_path("Engine.PrimitiveComponent");
     let cylinder_cls = space.classes.by_path("Engine.CylinderComponent");
-    let volume_cls = space.classes.by_path("Engine.Volume");
+    let mesh_cls = space.classes.by_path("Engine.MeshComponent");
     // A handle the store has not loaded or failed to load, or a short-slotted stand-in, is an unloaded link
     // (the touch walk's rule; review of #816, item 2), so a chain never reads a missing slot.
     let unloaded = |o: ObjRef| {
@@ -908,41 +1112,45 @@ fn search_base(vm: &Vm, actor: ObjRef) -> Result<BaseSearchResult, VmError> {
                 }
                 crate::trace_filter::Chain::Outside => {}
             }
-            // Evaluate `CylinderComponent.LineCheck` for CylinderComponent candidates whose owner filter is known
-            // (non-Volume, non-unread-Willow flags); Volume / unread Willow flags retain `NotRead`, non-cylinder
-            // primitives return `LayerAbsent` (§5.2 & §6.5).
-            let is_cyl = cylinder_cls.is_some_and(|c| space.classes.is_child_of(part_class, c));
+            // Owner filter and source blocked-by test (`NATIVE_FLOOR_TRACE_FLAGS.md` §3, UNVERIFIED).
             let owner_class = space.heap.get(owner)?.class;
-            let is_volume = volume_cls.is_some_and(|v| space.classes.is_child_of(owner_class, v));
-            for f in ["bIsWillowInteractiveObject", "bIsBlockingMesh"] {
-                require_not_skipped(vm, owner, f)?;
-            }
-            let unread_willow = (space.prop(owner_class, "bIsWillowInteractiveObject").is_some()
-                && crate::actors::flag(space, owner, "bIsWillowInteractiveObject")?)
-                || (space.prop(owner_class, "bIsBlockingMesh").is_some()
-                    && crate::actors::flag(space, owner, "bIsBlockingMesh")?);
-            if is_volume || unread_willow {
+            let Some(owner_row) = floor_owner_row(space, owner_class) else {
                 return Err(NotYet::not_read(BASE_CANDIDATE, RECORD_FLOOR).into());
-            }
-            if is_cyl {
-                require_not_skipped(vm, owner, "bWorldGeometry")?;
-                let world_geom = space.prop(owner_class, "bWorldGeometry").is_some()
-                    && crate::actors::flag(space, owner, "bWorldGeometry")?;
-                if !world_geom {
-                    require_not_skipped(vm, owner, "bBlockActors")?;
-                    if space.prop(owner_class, "bBlockActors").is_some()
-                        && !crate::actors::flag(space, owner, "bBlockActors")?
-                    {
-                        continue;
-                    }
-                    let actor_class = space.heap.get(actor)?.class;
-                    require_not_skipped(vm, actor, "bBlockActors")?;
-                    if space.prop(actor_class, "bBlockActors").is_some()
-                        && !crate::actors::flag(space, actor, "bBlockActors")?
-                    {
-                        continue;
+            };
+            let passes_owner_filter = match owner_row {
+                FloorOwnerRow::Actor => {
+                    if opt_flag(vm, owner, "bWorldGeometry", false)? {
+                        true
+                    } else {
+                        source_blocked_by(vm, actor, owner, owner_row.filter_kind(), part)?
                     }
                 }
+                FloorOwnerRow::Mover => source_blocked_by(vm, actor, owner, owner_row.filter_kind(), part)?,
+                FloorOwnerRow::Pawn => {
+                    if opt_flag(vm, owner, "bIgnoreAllTraces", false)? {
+                        false
+                    } else {
+                        source_blocked_by(vm, actor, owner, owner_row.filter_kind(), part)?
+                    }
+                }
+                FloorOwnerRow::WillowPawn(_) => {
+                    let mesh_skip = mesh_cls.is_some_and(|m| space.classes.is_child_of(part_class, m))
+                        && !opt_flag(vm, owner, "bAllowProjectilesToCollideWithSkeletalMesh", false)?
+                        && opt_flag(vm, actor, "bTraceIgnoreRigidBodyForPawns", false)?;
+                    if mesh_skip || opt_flag(vm, owner, "bIgnoreAllTraces", false)? {
+                        false
+                    } else {
+                        source_blocked_by(vm, actor, owner, owner_row.filter_kind(), part)?
+                    }
+                }
+            };
+            if !passes_owner_filter {
+                continue;
+            }
+            // Evaluate `CylinderComponent.LineCheck` for CylinderComponent candidates; non-cylinder
+            // primitives return `LayerAbsent` (§5.2 & §6.5).
+            let is_cyl = cylinder_cls.is_some_and(|c| space.classes.is_child_of(part_class, c));
+            if is_cyl {
                 require_not_skipped(vm, part, "CollisionRadius")?;
                 require_not_skipped(vm, part, "CollisionHeight")?;
                 let cr = crate::actors::float(space, part, "CollisionRadius")?;

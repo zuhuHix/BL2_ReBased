@@ -155,7 +155,21 @@ fn engine() -> Vec<u8> {
     t.prop("Object", actor, "CollisionComponent", 0, object);
     ow_package::testkit::reflect::toy_array_of(&mut t, actor, "Components", "Object", object);
     ow_package::testkit::reflect::toy_array_of(&mut t, actor, "Attached", "Object", actor);
-    for b in ["bTearOff", "bHardAttach", "bStatic", "bMovable", "bDeleteMe", "bWorldGeometry"] {
+    for b in [
+        "bTearOff",
+        "bHardAttach",
+        "bStatic",
+        "bMovable",
+        "bDeleteMe",
+        "bWorldGeometry",
+        "bBlockActors",
+        "bCollideWorld",
+        "bCollideAsEncroacher",
+        "bIgnoreEncroachers",
+        "bIgnoreRigidBodyPawns",
+        "bIsBlockingMesh",
+        "bIsWillowInteractiveObject",
+    ] {
         t.prop("Bool", actor, b, 0, 0);
     }
     let world_info = t.class("WorldInfo", actor);
@@ -182,7 +196,7 @@ fn engine() -> Vec<u8> {
     for f in ["AbsoluteTranslation", "AbsoluteRotation", "AbsoluteScale"] {
         t.prop("Bool", primitive, f, 0, 0);
     }
-    for f in ["CollideActors", "BlockNonZeroExtent", "BulletListener"] {
+    for f in ["CollideActors", "BlockNonZeroExtent", "BlockActors", "BulletListener"] {
         t.prop("Bool", primitive, f, 0, 0);
     }
     let cylinder = t.class("CylinderComponent", primitive);
@@ -209,14 +223,16 @@ fn engine() -> Vec<u8> {
     let unrelated = t.class("ToyUnrelatedVolume", actor);
     let other_volume = Param { type_ref: volume, ..Param::new("Object", "Other") };
     native(&mut t, unrelated, "PhysicsChangedFor", std::slice::from_ref(&other_volume));
-    // Additional Actor subclasses for 410-class dispatch, FindBase no-op, and Volume candidate filter.
+    // Additional Actor subclasses for 410-class dispatch, FindBase no-op, mover and Volume candidate filters.
     t.class("Volume", actor);
+    t.class("InterpActor", actor);
     t.class("ApexDestructibleActor", actor);
     t.class("NavigationPoint", actor);
     t.class("TargetPoint", actor);
     t.class("DynamicPylon", actor);
     let pawn = t.class("Pawn", actor);
     t.prop("Bool", pawn, "bForceFloorCheck", 0, 0);
+    t.prop("Bool", pawn, "bIgnoreAllTraces", 0, 0);
     t.prop("Struct", pawn, "Floor", 0, vector);
     let vehicle = t.class("Vehicle", pawn);
     let svehicle = t.class("SVehicle", vehicle);
@@ -271,7 +287,14 @@ fn willow(variant: Variant) -> Vec<u8> {
     let gbx = t.p.add_import("Core", "Package", 0, "GearboxFramework");
     let gearbox_pawn = t.p.add_import("Core", "Class", gbx, "GearboxPawn");
     let willow_pawn = t.class("WillowPawn", gearbox_pawn);
-    for f in ["bNotifyStopFalling", "bNotifyBeginFalling", "bNotifyBeginWalking", "bNotifyStopWalking"] {
+    for f in [
+        "bNotifyStopFalling",
+        "bNotifyBeginFalling",
+        "bNotifyBeginWalking",
+        "bNotifyStopWalking",
+        "bAllowProjectilesToCollideWithSkeletalMesh",
+        "bTraceIgnoreRigidBodyForPawns",
+    ] {
         t.prop("Bool", willow_pawn, f, 0, 0);
     }
     match variant {
@@ -301,7 +324,8 @@ fn willow(variant: Variant) -> Vec<u8> {
     t.class("WillowAICranePawn", ai);
     t.class("WillowVehicle", svehicle);
     t.class("WillowPickup", actor);
-    t.class("WillowPlayerPawn", willow_pawn);
+    let player_pawn = t.class("WillowPlayerPawn", willow_pawn);
+    t.prop("Object", player_pawn, "TemporaryNonBlockedBy", 0, actor);
     script_class(&mut t, "ToyAIPawn", ai);
     script_class(&mut t, "ToyWillowPawn", willow_pawn);
     script_class(&mut t, "ToyColdWillowPawn", willow_pawn);
@@ -985,21 +1009,33 @@ fn vec3(x: &mut Fx, template: &Value, v: [f32; 3]) -> Value {
     out
 }
 
-/// A world for the floor trace's walk (NATIVE_FLOOR_TRACE_FLAGS.md section 6.1): `NoLevel`, the setting on, a first
-/// actor with no collision, and a source pawn at the origin with a cylinder of radius 30 and half-height 40.
-fn floor_world() -> (Fx, ObjRef, Value) {
+/// A world for the floor trace's walk (NATIVE_FLOOR_TRACE_FLAGS.md section 6.1): `NoLevel`, the setting on, and a
+/// first actor with no collision (no source placed yet).
+fn empty_floor_world() -> (Fx, Value) {
     let mut x = fx();
     crate::placement::install_collision(x.vm(), Rc::new(crate::placement::NoLevel)).unwrap();
     enable_no_level_base_search(x.vm()).unwrap();
     let actors = crate::actors::actors_of(x.vm()).unwrap();
     let info = x.obj("Engine.Actor");
+    let template = x.get(info, "Location");
     actors.borrow_mut().place_world_info(info).unwrap();
-    let source = x.obj("Engine.ToyPlainPawn");
-    let template = x.get(source, "Location");
+    (x, template)
+}
+
+/// [`empty_floor_world`] plus a source actor of `class` at the origin with a cylinder of radius 30 and half-height 40.
+fn floor_world_for(class: &str) -> (Fx, ObjRef, Value) {
+    let (mut x, template) = empty_floor_world();
+    let source = x.obj(class);
     let own = cylinder(&mut x, source, 30.0, 40.0);
     x.set(source, "CollisionComponent", Value::Object(Some(own)));
-    actors.borrow_mut().place(source).unwrap();
+    crate::actors::actors_of(x.vm()).unwrap().borrow_mut().place(source).unwrap();
     (x, source, template)
+}
+
+/// A world for the floor trace's walk (NATIVE_FLOOR_TRACE_FLAGS.md section 6.1): `NoLevel`, the setting on, a first
+/// actor with no collision, and a source pawn at the origin with a cylinder of radius 30 and half-height 40.
+fn floor_world() -> (Fx, ObjRef, Value) {
+    floor_world_for("Engine.ToyPlainPawn")
 }
 
 /// A colliding cylinder of `owner` (radius `r`, half-height `h`), the owner's `bCollideActors` set.
@@ -1008,7 +1044,7 @@ fn cylinder(x: &mut Fx, owner: ObjRef, r: f32, h: f32) -> ObjRef {
     x.set(c, "Owner", Value::Object(Some(owner)));
     x.set(c, "CollisionRadius", Value::Float(r));
     x.set(c, "CollisionHeight", Value::Float(h));
-    for f in ["CollideActors", "BlockNonZeroExtent"] {
+    for f in ["CollideActors", "BlockNonZeroExtent", "BlockActors"] {
         x.set(c, f, Value::Bool(true));
     }
     x.set(owner, "bCollideActors", Value::Bool(true));
@@ -1028,7 +1064,18 @@ fn other_volume(x: &mut Fx, template: &Value, at: [f32; 3]) -> (ObjRef, ObjRef) 
 
 /// Another placed pawn at `at` with a colliding cylinder of radius 10 and half-height 40.
 fn other(x: &mut Fx, template: &Value, at: [f32; 3]) -> (ObjRef, ObjRef) {
-    let o = x.obj("Engine.ToyPlainPawn");
+    let o = x.obj("Engine.Pawn");
+    let v = vec3(x, template, at);
+    x.set(o, "Location", v);
+    let c = cylinder(x, o, 10.0, 40.0);
+    x.set(o, "CollisionComponent", Value::Object(Some(c)));
+    crate::actors::actors_of(x.vm()).unwrap().borrow_mut().place(o).unwrap();
+    (o, c)
+}
+
+/// Another placed `class` actor at `at` with a colliding cylinder of radius 10 and half-height 40.
+fn other_of(x: &mut Fx, class: &str, template: &Value, at: [f32; 3]) -> (ObjRef, ObjRef) {
+    let o = x.obj(class);
     let v = vec3(x, template, at);
     x.set(o, "Location", v);
     let c = cylinder(x, o, 10.0, 40.0);
@@ -1081,11 +1128,12 @@ fn the_floor_trace_sweeps_the_source_s_cylinder_box() {
         assert_eq!(floor(&mut x, source), Err(candidate()), "{at:?}");
     }
     // CylinderComponent candidate directly below at [0, 0, -84] (top plane at -4, crossed by [0, -8]):
-    // `CylinderComponent.LineCheck` hits and `FindBase` calls `SetBase(Some(floor), (0, 0, 1))`!
+    // `Engine.Actor` with `bWorldGeometry = true` passes on bit 128; `CylinderComponent.LineCheck` hits and
+    // `FindBase` calls `SetBase(Some(floor), (0, 0, 1))`!
     {
         let (mut x, source, template) = floor_world();
         x.set(source, "bMovable", Value::Bool(true));
-        let (fl, _) = other(&mut x, &template, [0.0, 0.0, -84.0]);
+        let (fl, _) = other_of(&mut x, "Engine.Actor", &template, [0.0, 0.0, -84.0]);
         x.set(fl, "bWorldGeometry", Value::Bool(true));
         floor(&mut x, source).unwrap();
         assert_eq!(x.get(source, "Base"), Value::Object(Some(fl)));
@@ -1125,7 +1173,7 @@ fn the_swept_box_needs_a_well_formed_cylinder_extent() {
     x.set(source, "CollisionComponent", Value::Object(None));
     assert_eq!(floor(&mut x, source), Err(bc_not_read), "no CollisionComponent delegates to GetBoundingCylinder");
     {
-        let (mut x, _, _) = floor_world();
+        let (mut x, _) = empty_floor_world();
         let actor_no_col = x.obj("Engine.Actor");
         x.set(actor_no_col, "Physics", Value::Byte(2));
         x.physics(actor_no_col, 0).unwrap();
@@ -1599,12 +1647,35 @@ fn cylinder_line_check_equations() {
             .expect("side cylinder hit");
     assert!((t_side - 0.499).abs() < 1e-5, "t_side={t_side}");
     assert_eq!(n_side, [1.0, 0.0, 0.0]);
+    // Vertical slab boundary cases (end == top, start == top moving up, end == bot, start == bot moving down):
+    // top = -80 + (40 + 40) = 0, bot = -80 - 80 = -160; grazing endpoints must close [t0, t1] -> None.
+    assert_eq!(
+        cylinder_line_check([0.0, 0.0, 8.0], [0.0, 0.0, 0.0], [30.0, 30.0, 40.0], [0.0, 0.0, -80.0], 10.0, 40.0),
+        None
+    );
+    assert_eq!(
+        cylinder_line_check([0.0, 0.0, 0.0], [0.0, 0.0, 8.0], [30.0, 30.0, 40.0], [0.0, 0.0, -80.0], 10.0, 40.0),
+        None
+    );
+    assert_eq!(
+        cylinder_line_check([0.0, 0.0, -168.0], [0.0, 0.0, -160.0], [30.0, 30.0, 40.0], [0.0, 0.0, -80.0], 10.0, 40.0),
+        None
+    );
+    assert_eq!(
+        cylinder_line_check([0.0, 0.0, -160.0], [0.0, 0.0, -168.0], [30.0, 30.0, 40.0], [0.0, 0.0, -80.0], 10.0, 40.0),
+        None
+    );
+    // Degenerate lo > hi (negative combined half-extent) -> None.
+    assert_eq!(
+        cylinder_line_check([0.0, 0.0, 0.0], [0.0, 0.0, -8.0], [10.0, 10.0, 40.0], [0.0, 0.0, -84.0], -20.0, 40.0),
+        None
+    );
 }
 
 #[test]
 fn fixed_array_force_floor_check_is_rejected_write_free() {
-    let (mut x, source, _) = floor_world();
-    let pawn_cls = x.vm().space.heap.get(source).unwrap().class;
+    let (mut x, _) = empty_floor_world();
+    let pawn_cls = x.vm().find_class("Engine.ToyPlainPawn").unwrap();
     let p_bad = ow_object::layout::PropertyDecl::new(
         x.vm().space.names.intern("bForceFloorCheck"),
         PropKind::Bool,
@@ -1621,8 +1692,8 @@ fn fixed_array_force_floor_check_is_rejected_write_free() {
         .space
         .alloc(bad_cls, "BadFloorPawn", None, Origin::Runtime)
         .unwrap();
-    let col = x.get(source, "CollisionComponent");
-    x.set(pawn, "CollisionComponent", col);
+    let col = cylinder(&mut x, pawn, 30.0, 40.0);
+    x.set(pawn, "CollisionComponent", Value::Object(Some(col)));
     x.set(pawn, "Physics", Value::Byte(PHYS_FALLING));
     let writes = x.vm().space.heap.committed_writes();
     let err = x.same(pawn, PHYS_WALKING).unwrap_err();
@@ -1675,49 +1746,151 @@ fn nav_mesh_slotless_non_controller_outer_does_not_fail_residency() {
 #[test]
 fn floor_cylinder_owner_filter_skips_non_blocking_and_refuses_unread_willow() {
     let (mut x, source, template) = floor_world();
-    let actor_cls = x.vm().space.classes.by_path("Engine.Actor").unwrap();
-    let p_block = ow_object::layout::PropertyDecl::new(x.vm().space.names.intern("bBlockActors"), PropKind::Bool);
-    let non_block_cls = x
-        .vm()
-        .space
-        .classes
-        .define("Test.NonBlockingFloor", Some(actor_cls), vec![p_block])
-        .unwrap();
-    let nb = x.vm().space.alloc(non_block_cls, "NBFloor", None, Origin::Runtime).unwrap();
-    let nb_loc = vec3(&mut x, &template, [0.0, 0.0, -84.0]);
-    x.set(nb, "Location", nb_loc);
-    x.set(nb, "bCollideActors", Value::Bool(true));
+    x.set(source, "bMovable", Value::Bool(true));
+    x.set(source, "bBlockActors", Value::Bool(true));
+    let (nb, _) = other_of(&mut x, "Engine.Actor", &template, [0.0, 0.0, -84.0]);
     x.set(nb, "bWorldGeometry", Value::Bool(false));
     x.set(nb, "bBlockActors", Value::Bool(false));
-    let nb_cyl = cylinder(&mut x, nb, 10.0, 40.0);
-    x.set(nb, "CollisionComponent", Value::Object(Some(nb_cyl)));
-    let actors = crate::actors::actors_of(x.vm()).unwrap();
-    actors.borrow_mut().place(nb).unwrap();
-    // Non-blocking candidate must NOT become the floor (no hit).
-    x.physics(source, PHYS_NONE).unwrap();
+    // Non-blocking Actor candidate must NOT become the floor (no hit).
+    floor(&mut x, source).unwrap();
     assert_eq!(x.get(source, "Base"), Value::Object(None));
 
-    // Unread Willow interactive-object flag on cylinder candidate must refuse NotRead(BASE_CANDIDATE) write-free.
-    let p_wio = ow_object::layout::PropertyDecl::new(
-        x.vm().space.names.intern("bIsWillowInteractiveObject"),
-        PropKind::Bool,
-    );
-    let wio_cls = x
-        .vm()
-        .space
-        .classes
-        .define("Test.WillowIOFloor", Some(actor_cls), vec![p_wio])
-        .unwrap();
-    let wio = x.vm().space.alloc(wio_cls, "WIOFloor", None, Origin::Runtime).unwrap();
-    let wio_loc = vec3(&mut x, &template, [0.0, 0.0, -84.0]);
-    x.set(wio, "Location", wio_loc);
-    x.set(wio, "bCollideActors", Value::Bool(true));
+    // Unread Willow interactive-object flag on cylinder candidate against a WillowPawn source refuses NotRead write-free.
+    let (mut x, wp, template) = floor_world_for("WillowGame.ToyWillowPawn");
+    x.set(wp, "bMovable", Value::Bool(true));
+    x.set(wp, "bBlockActors", Value::Bool(true));
+    let (wio, _) = other_of(&mut x, "Engine.Actor", &template, [0.0, 0.0, -84.0]);
+    x.set(wio, "bBlockActors", Value::Bool(true));
+    x.set(wio, "bIsWillowInteractiveObject", Value::Bool(false));
+    floor(&mut x, wp).unwrap();
+    assert_eq!(x.get(wp, "Base"), Value::Object(Some(wio)), "non-WIO blocking Actor hits");
     x.set(wio, "bIsWillowInteractiveObject", Value::Bool(true));
-    let wio_cyl = cylinder(&mut x, wio, 10.0, 40.0);
-    x.set(wio, "CollisionComponent", Value::Object(Some(wio_cyl)));
-    actors.borrow_mut().place(wio).unwrap();
-    x.set(source, "Physics", Value::Byte(PHYS_FALLING));
-    assert_eq!(floor(&mut x, source), Err((Missing::NotRead, BASE_CANDIDATE.to_string())));
+    assert_eq!(floor(&mut x, wp), Err((Missing::NotRead, BASE_CANDIDATE.to_string())));
+}
+
+/// `NATIVE_FLOOR_TRACE_FLAGS.md` §3 owner filter & blocked-by rules in `search_base`:
+/// - `PrimitiveComponent.BlockActors == false` skips the primitive;
+/// - `Pawn` checks `bIgnoreAllTraces` and does NOT apply the `bWorldGeometry` bit-128 bypass;
+/// - Encroacher (`InterpActor` / `PHYS_Interpolating`) uses `source.bCollideWorld && owner.bBlockActors` and is
+///   skipped when `source.bIgnoreEncroachers` is set; `Pawn` in `PHYS_RigidBody` is skipped when
+///   `source.bIgnoreRigidBodyPawns` is set;
+/// - `WillowPlayerPawn.TemporaryNonBlockedBy` skips that owner; `WillowAIPawn` refuses `NotRead(BASE_CANDIDATE)`
+///   on its unread `PerchState` ignore rule;
+/// - Any `Actor` subclass outside the §3 allowlist refuses `NotRead(BASE_CANDIDATE)` write-free.
+#[test]
+fn floor_owner_filter_block_actors_pawn_encroacher_willow_and_unknown_class() {
+    // 1. PrimitiveComponent.BlockActors == false skips; true hits.
+    {
+        let (mut x, source, template) = floor_world();
+        x.set(source, "bMovable", Value::Bool(true));
+        x.set(source, "bBlockActors", Value::Bool(true));
+        let (fl, fl_cyl) = other_of(&mut x, "Engine.Actor", &template, [0.0, 0.0, -84.0]);
+        x.set(fl, "bBlockActors", Value::Bool(true));
+        x.set(fl_cyl, "BlockActors", Value::Bool(false));
+        floor(&mut x, source).unwrap();
+        assert_eq!(x.get(source, "Base"), Value::Object(None), "BlockActors=false skipped");
+        x.set(fl_cyl, "BlockActors", Value::Bool(true));
+        floor(&mut x, source).unwrap();
+        assert_eq!(x.get(source, "Base"), Value::Object(Some(fl)), "BlockActors=true hits");
+    }
+
+    // 2. Pawn row: no bWorldGeometry bit-128 bypass, and bIgnoreAllTraces skips.
+    {
+        let (mut x, source, template) = floor_world();
+        x.set(source, "bMovable", Value::Bool(true));
+        x.set(source, "bCollideWorld", Value::Bool(true));
+        let (fl, _) = other(&mut x, &template, [0.0, 0.0, -84.0]);
+        x.set(fl, "bWorldGeometry", Value::Bool(true));
+        x.set(fl, "bBlockActors", Value::Bool(false));
+        floor(&mut x, source).unwrap();
+        assert_eq!(x.get(source, "Base"), Value::Object(None), "Pawn with bWorldGeometry does not bypass blocked-by");
+        x.set(fl, "bBlockActors", Value::Bool(true));
+        x.set(fl, "bIgnoreAllTraces", Value::Bool(true));
+        floor(&mut x, source).unwrap();
+        assert_eq!(x.get(source, "Base"), Value::Object(None), "Pawn.bIgnoreAllTraces skips");
+        x.set(fl, "bIgnoreAllTraces", Value::Bool(false));
+        floor(&mut x, source).unwrap();
+        assert_eq!(x.get(source, "Base"), Value::Object(Some(fl)), "blocking Pawn with bCollideWorld hits");
+    }
+
+    // 3. Encroacher (InterpActor with PHYS_Interpolating) + bCollideWorld + bIgnoreEncroachers.
+    {
+        let (mut x, source, template) = floor_world();
+        x.set(source, "bMovable", Value::Bool(true));
+        x.set(source, "bBlockActors", Value::Bool(false));
+        x.set(source, "bCollideWorld", Value::Bool(true));
+        let (mover, _) = other_of(&mut x, "Engine.InterpActor", &template, [0.0, 0.0, -84.0]);
+        x.set(mover, "Physics", Value::Byte(PHYS_INTERPOLATING));
+        x.set(mover, "bBlockActors", Value::Bool(true));
+        // With bIgnoreEncroachers = true, source ignores the encroacher.
+        x.set(source, "bIgnoreEncroachers", Value::Bool(true));
+        floor(&mut x, source).unwrap();
+        assert_eq!(x.get(source, "Base"), Value::Object(None), "bIgnoreEncroachers skips encroacher");
+        // Without bIgnoreEncroachers, encroacher blocks via source.bCollideWorld && owner.bBlockActors.
+        x.set(source, "bIgnoreEncroachers", Value::Bool(false));
+        floor(&mut x, source).unwrap();
+        assert_eq!(x.get(source, "Base"), Value::Object(Some(mover)), "encroacher hits when bCollideWorld=true");
+        // With bCollideWorld = false, encroacher does not block.
+        x.set(source, "Base", Value::Object(None));
+        x.set(source, "bCollideWorld", Value::Bool(false));
+        floor(&mut x, source).unwrap();
+        assert_eq!(x.get(source, "Base"), Value::Object(None), "encroacher skipped when bCollideWorld=false");
+    }
+
+    // 4. Pawn in PHYS_RigidBody ignored by source.bIgnoreRigidBodyPawns.
+    {
+        let (mut x, source, template) = floor_world();
+        x.set(source, "bMovable", Value::Bool(true));
+        x.set(source, "bCollideWorld", Value::Bool(true));
+        x.set(source, "bIgnoreRigidBodyPawns", Value::Bool(true));
+        let (rb_pawn, _) = other(&mut x, &template, [0.0, 0.0, -84.0]);
+        x.set(rb_pawn, "Physics", Value::Byte(PHYS_RIGID_BODY));
+        x.set(rb_pawn, "bBlockActors", Value::Bool(true));
+        floor(&mut x, source).unwrap();
+        assert_eq!(x.get(source, "Base"), Value::Object(None), "bIgnoreRigidBodyPawns skips rigid-body pawn");
+    }
+
+    // 5. WillowPlayerPawn.TemporaryNonBlockedBy skips; WillowAIPawn refuses unread PerchState ignore rule.
+    {
+        let (mut x, pp, template) = floor_world_for("WillowGame.WillowPlayerPawn");
+        x.set(pp, "bMovable", Value::Bool(true));
+        x.set(pp, "bBlockActors", Value::Bool(true));
+        let (fl, _) = other_of(&mut x, "Engine.Actor", &template, [0.0, 0.0, -84.0]);
+        x.set(fl, "bBlockActors", Value::Bool(true));
+        x.set(pp, "TemporaryNonBlockedBy", Value::Object(Some(fl)));
+        floor(&mut x, pp).unwrap();
+        assert_eq!(x.get(pp, "Base"), Value::Object(None), "TemporaryNonBlockedBy skips owner");
+        x.set(pp, "TemporaryNonBlockedBy", Value::Object(None));
+        floor(&mut x, pp).unwrap();
+        assert_eq!(x.get(pp, "Base"), Value::Object(Some(fl)), "clearing TemporaryNonBlockedBy allows hit");
+    }
+    {
+        let (mut x, source, template) = floor_world();
+        x.set(source, "bMovable", Value::Bool(true));
+        x.set(source, "bBlockActors", Value::Bool(true));
+        let (ai, _) = other_of(&mut x, "WillowGame.WillowAIPawn", &template, [0.0, 0.0, -84.0]);
+        x.set(ai, "bBlockActors", Value::Bool(true));
+        x.set(ai, "bIgnoreAllTraces", Value::Bool(true));
+        floor(&mut x, source).unwrap();
+        assert_eq!(x.get(source, "Base"), Value::Object(None), "WillowAIPawn with bIgnoreAllTraces skips before PerchState");
+        x.set(ai, "bIgnoreAllTraces", Value::Bool(false));
+        assert_eq!(floor(&mut x, source), Err(candidate()), "WillowAIPawn unread PerchState ignore rule");
+    }
+
+    // 6. Unknown Actor subclass outside the §3 allowlist refuses NotRead(BASE_CANDIDATE) write-free.
+    {
+        let (mut x, source, template) = floor_world();
+        let actor_cls = x.vm().space.classes.by_path("Engine.Actor").unwrap();
+        let unk_cls = x.vm().space.classes.define("Test.UnknownFloorActor", Some(actor_cls), vec![]).unwrap();
+        let unk = x.vm().space.alloc(unk_cls, "UnkFloor", None, Origin::Runtime).unwrap();
+        let loc = vec3(&mut x, &template, [0.0, 0.0, -84.0]);
+        x.set(unk, "Location", loc);
+        x.set(unk, "bWorldGeometry", Value::Bool(true));
+        let cyl = cylinder(&mut x, unk, 10.0, 40.0);
+        x.set(unk, "CollisionComponent", Value::Object(Some(cyl)));
+        crate::actors::actors_of(x.vm()).unwrap().borrow_mut().place(unk).unwrap();
+        assert_eq!(floor(&mut x, source), Err(candidate()), "unknown Actor subclass must refuse NotRead");
+    }
 }
 
 /// Skipped-on-decode properties (direct `Actor.Physics`, inherited archetype `SVehicle.bAllowPhysFlying`, and
