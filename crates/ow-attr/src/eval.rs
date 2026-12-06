@@ -179,7 +179,7 @@ thread_local! {
 }
 
 /// Runs `f` with definition loads refused (lane IMPL-ADD-ATTRIBUTE-MODIFIER, NATIVE_ADD_ATTRIBUTE_MODIFIER.md section
-/// 3, step 8). Inside, an unloaded definition handle answers `NotYet { NotRead }` naming `unit` and loads nothing, on
+/// 3, step 8). Inside, an unloaded definition handle answers `NotYet { NotPorted }` naming `unit` and loads nothing, on
 /// the two load paths that check the scope ([`load_free_refusal`]): this module's [`ensure_loaded`] and the context
 /// resolvers' own `ensure_loaded` (review r1 of #616). The scope ends when `f` returns, also on an error; scopes nest,
 /// and the outer scope is back when an inner one ends.
@@ -202,8 +202,9 @@ pub fn load_free<T>(unit: &'static str, f: impl FnOnce() -> T) -> T {
 }
 
 /// The load-free scope's check, shared by every load path that honours it ([`load_free`]): inside a scope, an unloaded
-/// handle `obj` is `NotYet { NotRead }`, "<unit>: <role> <name> is an unloaded handle (a load is a write)"; otherwise,
-/// or for any other object, nothing.
+/// handle `obj` is `NotYet { NotPorted }` (host residency boundary; binary audit confirms zero lazy package loads in
+/// `AddAttributeModifier` / `EvaluateInitializationData`, `NATIVE_ATTR_EFFECTS_AND_ADD_NATIVE_GAPS.md` §3),
+/// "<unit>: <role> <name> is an unloaded handle (a load is a write)"; otherwise, or for any other object, nothing.
 pub(crate) fn load_free_refusal(
     space: &ObjectSpace,
     defs: &ow_defs::DefStore,
@@ -214,7 +215,7 @@ pub(crate) fn load_free_refusal(
         && defs.is_unloaded(space, obj)
     {
         let name = space.names.text(space.heap.get(obj)?.name).into_owned();
-        return Err(NotYet::not_read(
+        return Err(NotYet::not_ported(
             format!("{unit}: {role} {name} is an unloaded handle (a load is a write)"),
             "NATIVE_ADD_ATTRIBUTE_MODIFIER.md",
         )

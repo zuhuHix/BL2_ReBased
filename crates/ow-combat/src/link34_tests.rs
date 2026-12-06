@@ -569,7 +569,13 @@ fn adjust_momentum_review_of_798() {
     x.set(body, "DefaultHitRegion", Value::Object(Some(region)));
     x.set(pawn, "MyHitRegionHelper", Value::Object(Some(helper)));
     x.set(pawn, "BodyClass", Value::Object(Some(body)));
-    let what = not_read(x.call(path, Some(pawn), args(hit)));
+    let what = match x.call(path, Some(pawn), args(hit)) {
+        Err(VmError::NotYet(n)) => {
+            assert_eq!(n.missing, Missing::NotPorted, "{n}");
+            n.what.to_string()
+        }
+        other => panic!("expected NotPorted, got {other:?}"),
+    };
     assert!(what.contains("is an unloaded handle (a load is a write)"), "{what}");
     assert!(x.world.vm.defs.is_unloaded(&x.world.vm.space, cold), "nothing loaded");
 }
