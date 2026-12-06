@@ -406,12 +406,24 @@ fn set_hard_attach_refusals_and_the_prefix() {
     assert_eq!(missing, Missing::NotRead);
     assert!(!what.starts_with("stopped after partial writes"), "{what}");
     assert_eq!(x.counters(), before);
-    // A toy Trigger with a Base (set by hand): a Trigger is not on SetBase's list, so the first SetBase(None) is
-    // already refused, before any write and with no prefix (the note's test 2 expected the second; see the decision).
+    // A toy Trigger with a Base (set by hand): since `SetBase` now covers all 410 `Engine.Actor` classes
+    // (`NATIVE_SET_PHYSICS_GAPS.md` §3.2), `Engine.Trigger` resolves to `Actor`'s `SetBase`; a non-`Actor` object
+    // retains `NOT_RESOLVED`.
     let (t, base) = (x.obj("Engine.Trigger"), x.obj("Engine.Actor"));
     x.set(t, "Base", Value::Object(Some(base)));
+    x.set(t, "Role", Value::Byte(SIMULATED));
+    x.hard(t, true).unwrap();
+    assert_eq!(x.get(t, "Base"), Value::Object(Some(base)));
+    assert_eq!(x.get(t, "bHardAttach"), Value::Bool(true));
+    let non_actor = x.obj("Engine.Object");
     let before = x.counters();
-    let (missing, what) = not_yet(x.hard(t, true));
+    let (missing, what) = not_yet(crate::world::set_base::preflight(
+        &x.w.vm,
+        non_actor,
+        None,
+        None,
+        &Value::Name(ow_object::ids::NameId::NONE),
+    ).map(|()| Value::None));
     assert_eq!((missing, what.as_str()), (Missing::NotRead, crate::world::set_base::NOT_RESOLVED));
     assert_eq!(x.counters(), before);
     // The second SetBase refused: a proxy one unit off its base, hard-attaching as the authority, gets the full
