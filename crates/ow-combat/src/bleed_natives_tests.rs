@@ -2301,11 +2301,11 @@ fn clear_all_status_effects_nonempty_sounds_behaviors_skill_events_den_stats_and
     set(&mut x.vm, comp, "ActiveEffectSounds", Value::array(vec![Value::Object(Some(sound_obj))])).unwrap();
     set(&mut x.vm, comp, "LastPrimaryStatusEffect", Value::Object(Some(fire1))).unwrap();
 
-    // 1. ActiveEffectSounds non-empty + HeadlessPresentation OFF -> NotPorted BEFORE any write or dispatch.
+    // 1. ActiveEffectSounds non-empty + HeadlessPresentation OFF -> NotRead BEFORE any write or dispatch (§2.3 step 5).
     let before = counters(&x.vm);
     assert!(matches!(
         x.vm.call(x.f_clear_status, Some(comp), vec![Value::Bool(true)]),
-        Err(VmError::NotYet(n)) if n.missing == Missing::NotPorted
+        Err(VmError::NotYet(n)) if n.missing == Missing::NotRead && n.what.contains("ActiveEffectSounds audio stop")
     ));
     assert_eq!(counters(&x.vm), before);
     assert!(beh_contexts.borrow().is_empty());
@@ -2412,21 +2412,45 @@ fn go_down_register_wires_set_location_play_ui_ak_event_and_clear_status_without
     assert_eq!(get(&mut x.vm, a, "bJustTeleported").unwrap(), Some(Value::Bool(true)));
     assert!(x.vm.log.iter().any(|l| l == SET_LOCATION_HEADLESS_LINE));
 
-    // 2. WillowPlayerPawn.PlayUIAkEvent refuses NotPorted when HeadlessPresentation is off and logs when enabled;
-    //    WillowPlayerController.PlayUIAkEvent is owned by l13_injured_tail::ControllerHelperRoutes (bound by
-    //    go_down::register without any native shadow).
+    // 2. Both WillowPlayerController.PlayUIAkEvent (owned by l13_injured_tail::ControllerHelperRoutes) and
+    //    WillowPlayerPawn.PlayUIAkEvent share the exact same HeadlessPresentation rule without loading AkEvent
+    //    and with zero native shadows.
     assert!(x.vm.native_shadows().is_empty());
-    assert!(x.vm.is_bound(x.f_play_ui_pc));
+    assert!(x.vm.is_bound_unaudited(x.f_play_ui_pc));
     let wpc = make(&mut x.vm, x.willow_player_controller, "ProdWPC");
     let pawn = make(&mut x.vm, x.willow_player_pawn, "ProdPawn");
-    let ak = make(&mut x.vm, x.ak_event_cls, "ProdAk");
+    let cold_ak = x
+        .vm
+        .space
+        .alloc_stand_in(x.ak_event_cls, "ProdColdAk", Origin::Default { class: x.ak_event_cls })
+        .unwrap();
     set(&mut x.vm, pawn, "Controller", Value::Object(Some(wpc))).unwrap();
+    let loads_before = x.vm.defs.load_transitions();
+    let log_before = x.vm.log.len();
+    // Both entry points accept None even with HeadlessPresentation OFF (zero logs, zero loads).
+    assert_eq!(x.vm.call(x.f_play_ui_pc, Some(wpc), vec![Value::Object(None)]).unwrap().ret, Value::None);
+    assert_eq!(x.vm.call(x.f_play_ui_pawn, Some(pawn), vec![Value::Object(None)]).unwrap().ret, Value::None);
+    assert_eq!(x.vm.log.len(), log_before);
+    // Both entry points refuse unloaded non-None AkEvent with NotPorted when HeadlessPresentation is OFF.
     assert!(matches!(
-        x.vm.call(x.f_play_ui_pawn, Some(pawn), vec![Value::Object(Some(ak))]),
+        x.vm.call(x.f_play_ui_pc, Some(wpc), vec![Value::Object(Some(cold_ak))]),
         Err(VmError::NotYet(n)) if n.missing == Missing::NotPorted
     ));
+    assert!(matches!(
+        x.vm.call(x.f_play_ui_pawn, Some(pawn), vec![Value::Object(Some(cold_ak))]),
+        Err(VmError::NotYet(n)) if n.missing == Missing::NotPorted
+    ));
+    assert_eq!(x.vm.defs.load_transitions(), loads_before);
+    assert_eq!(x.vm.log.len(), log_before);
+    // With HeadlessPresentation ON, both log PLAY_UI_AK_EVENT_HEADLESS_LINE without loading AkEvent.
     enable_headless_presentation(&mut x.vm).unwrap();
-    x.vm.call(x.f_play_ui_pawn, Some(pawn), vec![Value::Object(Some(ak))]).unwrap();
+    let log_after_enable = x.vm.log.len();
+    x.vm.call(x.f_play_ui_pc, Some(wpc), vec![Value::Object(Some(cold_ak))]).unwrap();
+    x.vm.call(x.f_play_ui_pawn, Some(pawn), vec![Value::Object(Some(cold_ak))]).unwrap();
+    assert_eq!(x.vm.defs.load_transitions(), loads_before);
+    assert_eq!(x.vm.log.len(), log_after_enable + 2);
+    assert_eq!(x.vm.log[log_after_enable], PLAY_UI_AK_EVENT_HEADLESS_LINE);
+    assert_eq!(x.vm.log[log_after_enable + 1], PLAY_UI_AK_EVENT_HEADLESS_LINE);
 
     // 3. Non-empty ClearAllStatusEffects clears ActiveStatusEffects and sets bStatusEffectsCleared through `go_down::register`.
     let comp = make(&mut x.vm, x.status_comp, "ProdSC");
@@ -3288,4 +3312,224 @@ fn clear_all_status_effects_preflight_keeps_zero_shadows_and_preserves_step_limi
     ));
     assert_eq!(counters(&x.vm), before);
     x.vm.limits.step_limit = saved_limit;
+}
+
+/// Sol r1 findings 2 & 3 regressions for `StatusEffectsComponent.ClearAllStatusEffects`:
+/// 1. Unbound native `OnDurationEnd` `ApplyBehavior` refuses write-free BEFORE clearing `ActiveEffectSounds` or
+///    logging `CLEAR_STATUS_SOUNDS_HEADLESS_LINE`.
+/// 2. Production `SkillEffectManager.NotifySkillEvent` (`skill_event::register`) refuses write-free BEFORE clearing
+///    `ActiveEffectSounds` or logging when `ActiveSkills` holds an unloaded skill (`NotRead`) or when
+///    `DeferredSkillActivationList` is non-empty (`NotPorted`).
+/// 3. Live post-callback teardown re-reads `LastPrimaryStatusEffect` and `OwnerTarget` after `OnDurationEnd` runs:
+///    - when a callback sets `LastPrimaryStatusEffect` (initially `None`) and switches `OwnerTarget`, the final step
+///      clears `LastPrimaryStatusEffect` and invokes `ReactToPrimaryStatusEffect(None)` on the new `OwnerTarget`;
+///    - when a callback sets `LastPrimaryStatusEffect` and switches `OwnerTarget` to an unbound target, the post-
+///      callback refusal carries the `"stopped after partial writes"` prefix.
+#[test]
+fn clear_all_status_effects_write_free_behavior_and_skill_event_preflight_and_live_final_teardown() {
+    use ow_vm::api::NativePack;
+
+    let mut x = fx(ParityMode::Off);
+    ow_behavior::kernel::natives::Pack.register(&mut x.vm).unwrap();
+    enable_headless_presentation(&mut x.vm).unwrap();
+
+    // Build a SkillEffectManager subclass declaring the production `skill_event` properties.
+    let dummy_field = vec![decl(&mut x.vm, "Dummy", PropKind::Int)];
+    let deferred_sid = x
+        .vm
+        .space
+        .classes
+        .define_struct(crate::skill_event::DEFERRED_ACTIVATION_STRUCT, None, dummy_field)
+        .unwrap();
+    let skill_props = vec![
+        decl(&mut x.vm, "SkillInstigator", PropKind::Object { class: x.object }),
+        decl(&mut x.vm, "Definition", PropKind::Object { class: x.object }),
+    ];
+    let skill_cls = def_class(&mut x.vm, "Test.ActiveSkill", x.object, skill_props);
+    let prod_mgr_props = vec![
+        decl(&mut x.vm, "bAllowSkillActivation", PropKind::Bool),
+        decl(
+            &mut x.vm,
+            "ActiveSkills",
+            PropKind::Array(Box::new(PropKind::Object { class: x.object })),
+        ),
+        decl(
+            &mut x.vm,
+            "DeferredSkillActivationList",
+            PropKind::Array(Box::new(PropKind::Struct(deferred_sid))),
+        ),
+    ];
+    let prod_mgr_cls = def_class(&mut x.vm, "Test.ProdSkillEffectManager", x.skill_mgr, prod_mgr_props);
+    crate::skill_event::register(&mut x.vm).unwrap();
+
+    let wi = make(&mut x.vm, x.world_info, "WI_S2");
+    let gi = make(&mut x.vm, x.game_info, "GI_S2");
+    let mgr = make(&mut x.vm, prod_mgr_cls, "ProdMgr");
+    let wpc = make(&mut x.vm, x.willow_player_controller, "WPC_S2");
+    let pawn = make(&mut x.vm, x.willow_player_pawn, "Pawn_S2");
+    let comp = make(&mut x.vm, x.status_comp, "Comp_S2");
+    let sound_obj = make(&mut x.vm, x.object, "Sound_S2");
+    let fire = make(&mut x.vm, x.status_effect_def, "Fire_S2");
+    let beh_unbound = make(&mut x.vm, x.behavior_cls, "BehUnbound");
+
+    set(&mut x.vm, wi, "Game", Value::Object(Some(gi))).unwrap();
+    set(&mut x.vm, gi, "GlobalSkillManager", Value::Object(Some(mgr))).unwrap();
+    set(&mut x.vm, wpc, "WorldInfo", Value::Object(Some(wi))).unwrap();
+    set(&mut x.vm, pawn, "Controller", Value::Object(Some(wpc))).unwrap();
+    set(&mut x.vm, comp, "Owner", Value::Object(Some(pawn))).unwrap();
+    set(&mut x.vm, fire, "StatusEffectType", Value::Byte(1)).unwrap();
+    set(
+        &mut x.vm,
+        fire,
+        "OnDurationEnd",
+        Value::array(vec![Value::Object(Some(beh_unbound))]),
+    )
+    .unwrap();
+    let active_row = Value::structure(x.active_effect_sid, vec![Value::Object(Some(fire))]);
+    set(&mut x.vm, comp, "ActiveStatusEffects", Value::array(vec![active_row.clone()])).unwrap();
+    set(
+        &mut x.vm,
+        comp,
+        "ActiveEffectSounds",
+        Value::array(vec![Value::Object(Some(sound_obj))]),
+    )
+    .unwrap();
+
+    // 1. Unbound native `OnDurationEnd` ApplyBehavior -> NotPorted BEFORE any write or sound-skip log!
+    let before = counters(&x.vm);
+    let log_before = x.vm.log.len();
+    assert!(matches!(
+        x.vm.call(x.f_clear_status, Some(comp), vec![]),
+        Err(VmError::NotYet(n)) if n.missing == Missing::NotPorted
+    ));
+    assert_eq!(counters(&x.vm), before, "unbound ApplyBehavior must refuse write-free");
+    assert_eq!(x.vm.log.len(), log_before, "sound-skip must not log before preflight passes");
+    assert_eq!(
+        get(&mut x.vm, comp, "ActiveEffectSounds").unwrap(),
+        Some(Value::array(vec![Value::Object(Some(sound_obj))]))
+    );
+
+    // Clear OnDurationEnd so we isolate production `NotifySkillEvent` preflight refusals.
+    set(&mut x.vm, fire, "OnDurationEnd", Value::array(vec![])).unwrap();
+
+    // 2a. Production NotifySkillEvent with an unloaded active skill -> NotRead write-free, zero logs!
+    let cold_skill = x
+        .vm
+        .space
+        .alloc_stand_in(skill_cls, "ColdSkill", Origin::Default { class: skill_cls })
+        .unwrap();
+    set(&mut x.vm, mgr, "ActiveSkills", Value::array(vec![Value::Object(Some(cold_skill))])).unwrap();
+    let before = counters(&x.vm);
+    let log_before = x.vm.log.len();
+    assert!(matches!(
+        x.vm.call(x.f_clear_status, Some(comp), vec![]),
+        Err(VmError::NotYet(n)) if n.missing == Missing::NotRead
+    ));
+    assert_eq!(counters(&x.vm), before, "unloaded active skill must refuse write-free");
+    assert_eq!(x.vm.log.len(), log_before);
+    assert_eq!(
+        get(&mut x.vm, comp, "ActiveEffectSounds").unwrap(),
+        Some(Value::array(vec![Value::Object(Some(sound_obj))]))
+    );
+
+    // 2b. Production NotifySkillEvent with non-empty DeferredSkillActivationList -> NotPorted write-free, zero logs!
+    set(&mut x.vm, mgr, "ActiveSkills", Value::array(vec![])).unwrap();
+    let deferred_row = Value::structure(deferred_sid, vec![Value::Int(1)]);
+    set(&mut x.vm, mgr, "DeferredSkillActivationList", Value::array(vec![deferred_row])).unwrap();
+    let before = counters(&x.vm);
+    let log_before = x.vm.log.len();
+    assert!(matches!(
+        x.vm.call(x.f_clear_status, Some(comp), vec![]),
+        Err(VmError::NotYet(n)) if n.missing == Missing::NotPorted
+    ));
+    assert_eq!(counters(&x.vm), before, "non-empty deferred queue must refuse write-free");
+    assert_eq!(x.vm.log.len(), log_before);
+    assert_eq!(
+        get(&mut x.vm, comp, "ActiveEffectSounds").unwrap(),
+        Some(Value::array(vec![Value::Object(Some(sound_obj))]))
+    );
+
+    // Clear deferred queue and verify live post-callback LastPrimaryStatusEffect / OwnerTarget teardown (Finding 3).
+    set(&mut x.vm, mgr, "DeferredSkillActivationList", Value::array(vec![])).unwrap();
+
+    let react_calls: Rc<RefCell<Vec<(ObjRef, Option<ObjRef>)>>> = Rc::new(RefCell::new(Vec::new()));
+    {
+        let calls = Rc::clone(&react_calls);
+        let f_rt = x
+            .vm
+            .find_function("WillowGame.TestReactTarget.ReactToPrimaryStatusEffect")
+            .unwrap();
+        x.vm.register_native_for(
+            f_rt,
+            Rc::new(move |c| {
+                let me = c.this.unwrap();
+                let arg = match c.arg(0)? {
+                    Value::Object(o) => *o,
+                    _ => None,
+                };
+                calls.borrow_mut().push((me, arg));
+                Ok(Value::None)
+            }),
+        )
+        .unwrap();
+    }
+
+    let react_old = make(&mut x.vm, x.react_target, "ReactOld");
+    let react_new = make(&mut x.vm, x.react_target, "ReactNew");
+    let plain_unbound = make(&mut x.vm, x.object, "PlainUnboundTarget");
+    let next_target: Rc<RefCell<ObjRef>> = Rc::new(RefCell::new(react_new));
+
+    // Bind `Behavior_StatusEnd.ApplyBehavior` so OnDurationEnd populates LastPrimaryStatusEffect (initially None)
+    // and switches OwnerTarget to `*next_target` during commit.
+    {
+        let target_cell = Rc::clone(&next_target);
+        let f_ab = x
+            .vm
+            .find_method(x.behavior_cls, "ApplyBehavior", None)
+            .unwrap()
+            .expect("Behavior_StatusEnd.ApplyBehavior");
+        x.vm.register_native_for(
+            f_ab,
+            Rc::new(move |c| {
+                let p_lp = c.vm.space.prop(c.vm.space.heap.get(comp)?.class, "LastPrimaryStatusEffect").unwrap();
+                let p_ot = c.vm.space.prop(c.vm.space.heap.get(comp)?.class, "OwnerTarget").unwrap();
+                c.vm.space.write(comp, PropAddr::scalar(p_lp), Value::Object(Some(fire)))?;
+                let tgt = *target_cell.borrow();
+                c.vm.space.write(comp, PropAddr::scalar(p_ot), Value::Object(Some(tgt)))?;
+                Ok(Value::None)
+            }),
+        )
+        .unwrap();
+    }
+
+    // 3a. Initially LastPrimaryStatusEffect == None and OwnerTarget == react_old; callback sets LastPrimaryStatusEffect
+    //     and switches OwnerTarget to react_new -> teardown clears LastPrimaryStatusEffect and notifies react_new only!
+    set(&mut x.vm, fire, "OnDurationEnd", Value::array(vec![Value::Object(Some(beh_unbound))])).unwrap();
+    set(&mut x.vm, comp, "OwnerTarget", Value::Object(Some(react_old))).unwrap();
+    set(&mut x.vm, comp, "LastPrimaryStatusEffect", Value::Object(None)).unwrap();
+    x.vm.call(x.f_clear_status, Some(comp), vec![]).unwrap();
+    assert_eq!(get(&mut x.vm, comp, "LastPrimaryStatusEffect").unwrap(), Some(Value::Object(None)));
+    assert_eq!(
+        *react_calls.borrow(),
+        vec![(react_new, None)],
+        "teardown must invoke ReactToPrimaryStatusEffect(None) on live post-callback OwnerTarget"
+    );
+
+    // 3b. Callback sets LastPrimaryStatusEffect and switches OwnerTarget to unbound target -> NotRead WITH partial-writes prefix!
+    *next_target.borrow_mut() = plain_unbound;
+    set(&mut x.vm, comp, "ActiveStatusEffects", Value::array(vec![active_row])).unwrap();
+    set(&mut x.vm, comp, "OwnerTarget", Value::Object(Some(react_old))).unwrap();
+    set(&mut x.vm, comp, "LastPrimaryStatusEffect", Value::Object(None)).unwrap();
+    let err = x.vm.call(x.f_clear_status, Some(comp), vec![]).unwrap_err();
+    match err {
+        VmError::NotYet(n) => {
+            assert_eq!(n.missing, Missing::NotRead);
+            assert!(
+                n.what.starts_with("stopped after partial writes"),
+                "post-callback teardown refusal must carry partial-writes prefix, got: {}",
+                n.what
+            );
+        }
+        other => panic!("expected NotYet after partial writes, got {other:?}"),
+    }
 }

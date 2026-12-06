@@ -2014,3 +2014,94 @@ fn clear_den_stats_malformed_signature_preflight_and_live_callback_mutations() {
         "callbacks must dispatch to live replacement aspects in order, never stale aspects"
     );
 }
+
+/// Sol r1 findings 4 & 5 regressions:
+/// 1. Bound native `DenStatRemoved` on the shared den-removal path adds zero `vm.native_shadows()` entries and
+///    preserves `VmError::StepLimit` from `Vm::check_call` without reclassifying it as `VmError::Script`.
+/// 2. `ResetAI` accumulates planned den-stat decrements across ALL pawns sharing a den during preflight so two
+///    matching pawns sharing a den at `StatValue == i32::MIN + 1` refuse write-free BEFORE any reset write commits.
+#[test]
+fn den_stat_removed_keeps_zero_shadows_preserves_step_limit_and_reset_ai_catches_shared_den_underflow() {
+    // 1. Finding 4: zero native_shadows() on bound DenStatRemoved + StepLimit preserved verbatim.
+    let mut x = fx(ParityMode::Off);
+    let ai = make(&mut x.vm, x.willow_ai_pawn, "ShadowAI");
+    let mind = make(&mut x.vm, x.willow_mind, "ShadowMind");
+    let sc = make(&mut x.vm, x.status_comp, "ShadowSC");
+    let fire = make(&mut x.vm, x.status_effect_def, "ShadowFire");
+    let den = make(&mut x.vm, x.pop_den, "ShadowDen");
+    let aspect = make(&mut x.vm, x.aspect_recording, "ShadowAspect");
+    set(&mut x.vm, fire, "StatusEffectType", Value::Byte(1)).unwrap(); // Burn -> EDenStat 2
+    let eff_row = make_active_effect(&mut x, Some(fire));
+    set(&mut x.vm, mind, "PopulationOpportunityIndex", Value::Int(11)).unwrap();
+    set(&mut x.vm, ai, "MyWillowMind", Value::Object(Some(mind))).unwrap();
+    set(&mut x.vm, sc, "Owner", Value::Object(Some(ai))).unwrap();
+    set(&mut x.vm, sc, "ActiveStatusEffects", Value::array(vec![eff_row.clone()])).unwrap();
+    set(&mut x.vm, den, "TrackedStat", Value::Byte(2)).unwrap();
+    set(&mut x.vm, den, "StatValue", Value::Int(5)).unwrap();
+    set(&mut x.vm, den, "Aspect", Value::Object(Some(aspect))).unwrap();
+    population_master(&mut x.vm).unwrap().borrow_mut().set_opportunity(11, den);
+
+    x.vm.audit_native_shadows();
+    x.vm.call(x.f_clear_den_stats, Some(sc), vec![]).unwrap();
+    assert!(
+        x.vm.native_shadows().is_empty(),
+        "bound DenStatRemoved preflight/commit must record 0 native shadows: {:?}",
+        x.vm.native_shadows()
+    );
+    assert_eq!(get(&mut x.vm, den, "StatValue").unwrap(), Some(Value::Int(4)));
+
+    let saved_limit = x.vm.limits.step_limit;
+    x.vm.limits.step_limit = 1; // 1 step for ClearDenStats; DenStatRemoved check_call hits StepLimit.
+    let before = counters(&x.vm);
+    assert!(matches!(
+        x.vm.call(x.f_clear_den_stats, Some(sc), vec![]),
+        Err(VmError::StepLimit)
+    ));
+    assert_eq!(counters(&x.vm), before, "StepLimit refusal must be write-free");
+    assert_eq!(get(&mut x.vm, den, "StatValue").unwrap(), Some(Value::Int(4)));
+    x.vm.limits.step_limit = saved_limit;
+
+    // 2. Finding 5: two matching pawns sharing a den at `i32::MIN + 1` -> ResetAI refuses write-free in preflight!
+    let mut x2 = fx(ParityMode::Off);
+    let gi = make(&mut x2.vm, x2.game_info, "GI_Underflow");
+    let p1 = make_damaged_ai(&mut x2, "P1", false, true, false);
+    let p2 = make_damaged_ai(&mut x2, "P2", false, true, false);
+    let shared_den = make(&mut x2.vm, x2.pop_den, "SharedMinDen");
+    let burn = make(&mut x2.vm, x2.status_effect_def, "BurnDef");
+    set(&mut x2.vm, burn, "StatusEffectType", Value::Byte(1)).unwrap(); // Burn -> EDenStat 2
+    let burn_row = make_active_effect(&mut x2, Some(burn));
+
+    set(&mut x2.vm, shared_den, "TrackedStat", Value::Byte(2)).unwrap();
+    set(&mut x2.vm, shared_den, "StatValue", Value::Int(i32::MIN + 1)).unwrap();
+    population_master(&mut x2.vm)
+        .unwrap()
+        .borrow_mut()
+        .set_opportunity(20, shared_den);
+
+    for p in [&p1, &p2] {
+        set(&mut x2.vm, p.mind, "PopulationOpportunityIndex", Value::Int(20)).unwrap();
+        set(&mut x2.vm, p.sc, "Owner", Value::Object(Some(p.pawn))).unwrap();
+        set(&mut x2.vm, p.sc, "ActiveStatusEffects", Value::array(vec![burn_row.clone()])).unwrap();
+    }
+    let tl = targetable_list(&mut x2.vm).unwrap();
+    tl.borrow_mut().register(p1.pawn);
+    tl.borrow_mut().register(p2.pawn);
+
+    let before = counters(&x2.vm);
+    assert!(matches!(
+        x2.vm.call(x2.f_reset_ai, Some(gi), vec![]),
+        Err(VmError::Script { message, .. }) if message.contains("underflow")
+    ));
+    assert_eq!(counters(&x2.vm), before, "shared-den cumulative underflow must refuse write-free");
+    assert_eq!(get(&mut x2.vm, shared_den, "StatValue").unwrap(), Some(Value::Int(i32::MIN + 1)));
+    assert_eq!(get(&mut x2.vm, p1.hp, "CurrentValue").unwrap(), Some(Value::Float(20.0)));
+    assert_eq!(get(&mut x2.vm, p2.hp, "CurrentValue").unwrap(), Some(Value::Float(20.0)));
+    assert_eq!(
+        get(&mut x2.vm, p1.sc, "ActiveStatusEffects").unwrap(),
+        Some(Value::array(vec![burn_row.clone()]))
+    );
+    assert_eq!(
+        get(&mut x2.vm, p2.sc, "ActiveStatusEffects").unwrap(),
+        Some(Value::array(vec![burn_row]))
+    );
+}

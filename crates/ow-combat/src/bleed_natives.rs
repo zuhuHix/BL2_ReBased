@@ -12,11 +12,11 @@
 //!   `WillowPawn.StopSounds`, `WillowPlayerPawn.MarkDLEsForUpdate`, `Actor.SetHidden`'s component refresh (retaining
 //!   `SetHidden`'s `bHidden`/`bNetDirty` writes), `WillowPawn.RefreshPawnGearLikenessComponents`'s 3D holstered gear
 //!   likeness mesh refresh (Hub ruling L14-R6 extending `2026-12-04-05`, retaining the counter zeroes),
-//!   `WillowPlayerPawn.PlayUIAkEvent` (without loading the `AkEvent`; `WillowPlayerController.PlayUIAkEvent` is owned
-//!   by `l13_injured_tail::ControllerHelperRoutes` on `origin/main` so `bleed_natives` leaves it unbound for zero
-//!   native shadows), and `StatusEffectsComponent.ClearAllStatusEffects`'s `ActiveEffectSounds` Wwise audio stop/fade
-//!   (retaining array clearing). Default off; without it each refuses with typed `NotPorted` / `NotRead` before
-//!   writing.
+//!   `WillowPlayerController.PlayUIAkEvent` and `WillowPlayerPawn.PlayUIAkEvent` (without loading the `AkEvent`;
+//!   `WillowPlayerController.PlayUIAkEvent` stays owned by `l13_injured_tail::ControllerHelperRoutes` on `origin/main`
+//!   for zero native shadows and shares the same `HeadlessPresentation` rule), and
+//!   `StatusEffectsComponent.ClearAllStatusEffects`'s `ActiveEffectSounds` Wwise audio stop/fade (retaining array
+//!   clearing). Default off; without it each refuses with typed `NotPorted` / `NotRead` before writing.
 //! - [`HeadlessNoGeometryTeleport`] ([`enable_headless_no_geometry_teleport`]): enables logged no-geometry collision
 //!   teleport stand-ins in `Off` for `WillowPlayerController.NoFailSetPawnLocation`, `Actor.SetRotation`, and
 //!   `Actor.SetLocation` (approved Hub rulings `2026-12-04-09`, `2026-12-05-11` L14-R3 Option A, and
@@ -389,7 +389,7 @@ fn check_struct_defined_rec(
     Ok(())
 }
 
-fn safe_zero_value(vm: &Vm, kind: &PropKind, what: &str) -> Result<Value, VmError> {
+pub(crate) fn safe_zero_value(vm: &Vm, kind: &PropKind, what: &str) -> Result<Value, VmError> {
     if let PropKind::Struct(sid) = kind {
         check_struct_defined_rec(vm, *sid, &mut Vec::new(), what)?;
     }
@@ -554,10 +554,46 @@ pub(crate) struct ClearAllStatusEffectsPlan {
     clear_sounds: bool,
     log_sound_headless: bool,
     p_last_primary: PropId,
-    clear_last_primary: bool,
-    react_target: Option<(ObjRef, FuncId, Vec<Value>)>,
     active_steps: Vec<ActiveEffectStep>,
     den_plan: Option<DenRemovalPlan>,
+}
+
+impl ClearAllStatusEffectsPlan {
+    pub(crate) fn den_plan(&self) -> Option<&DenRemovalPlan> {
+        self.den_plan.as_ref()
+    }
+}
+
+fn prepare_react_to_primary_status_effect(
+    vm: &Vm,
+    target: ObjRef,
+    what: &str,
+) -> Result<(FuncId, Vec<Value>), VmError> {
+    resident(vm, target)?;
+    match ow_vm::states::find_loaded_event(vm, target, "ReactToPrimaryStatusEffect")? {
+        Some(Some(f)) if vm.is_bound_unaudited(f) || vm.function(f).is_some_and(|d| d.native_key.is_none()) => {
+            let mut args = vec![Value::Object(None)];
+            if let Some(decl) = vm.function(f) {
+                let trailing: Vec<PropKind> = decl.params.iter().skip(args.len()).map(|p| p.kind.clone()).collect();
+                for kind in trailing {
+                    args.push(safe_zero_value(vm, &kind, what)?);
+                }
+            }
+            vm.check_call(f, args.clone()).map_err(|e| match e {
+                VmError::NotYet(_) | VmError::StepLimit | VmError::ServiceBorrowed(_) => e,
+                other => bad(
+                    what,
+                    format!("IStatusEffectTarget.ReactToPrimaryStatusEffect call check failed: {other}"),
+                ),
+            })?;
+            Ok((f, args))
+        }
+        _ => Err(NotYet::not_read(
+            "IStatusEffectTarget.ReactToPrimaryStatusEffect",
+            RECORD_STATUS_CLEAR,
+        )
+        .into()),
+    }
 }
 
 fn read_opt_interface_or_obj(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<Option<ObjRef>, VmError> {
@@ -662,23 +698,16 @@ pub(crate) fn preflight_clear_all_status_effects(
         ));
     }
 
-    // Dry-run heap writes up front via Heap::check_write_in.
+    // Dry-run heap writes up front via Heap::check_write_in (including array and LastPrimaryStatusEffect slots
+    // unconditionally so post-callback live teardown can safely clear any newly populated LastPrimaryStatusEffect).
     let zero_info = safe_zero_value(vm, &PropKind::Struct(ongoing_sid), what)?;
     let refilled = Value::array(vec![zero_info; ONGOING_EFFECT_SLOTS]);
     check_write(vm, me, p_ongoing, &refilled, what)?;
     check_write(vm, me, p_cleared, &Value::Bool(true), what)?;
-    if !active.is_empty() {
-        check_write(vm, me, p_active, &Value::array(Vec::new()), what)?;
-    }
-    if !emitters.is_empty() {
-        check_write(vm, me, p_emitters, &Value::array(Vec::new()), what)?;
-    }
-    if !sounds.is_empty() {
-        check_write(vm, me, p_sounds, &Value::array(Vec::new()), what)?;
-    }
-    if last_primary.is_some() {
-        check_write(vm, me, p_last_primary, &Value::Object(None), what)?;
-    }
+    check_write(vm, me, p_active, &Value::array(Vec::new()), what)?;
+    check_write(vm, me, p_emitters, &Value::array(Vec::new()), what)?;
+    check_write(vm, me, p_sounds, &Value::array(Vec::new()), what)?;
+    check_write(vm, me, p_last_primary, &Value::Object(None), what)?;
 
     // §2.3 step 4 (hub ruling 2026-12-04-13): non-empty ActiveEmitters stays typed NotRead.
     if active_emitters_has_live_actor(vm, &emitters) {
@@ -690,14 +719,14 @@ pub(crate) fn preflight_clear_all_status_effects(
     }
 
     // §2.3 step 5 (hub ruling 2026-12-04-13): non-empty ActiveEffectSounds uses HeadlessPresentation stand-in
-    // when enabled, else refuses with typed NotPorted before any write.
+    // when enabled, else refuses with typed NotRead before any write.
     let mut log_sound_headless = false;
     if !sounds.is_empty() {
         if headless_presentation(vm) {
             log_sound_headless = true;
         } else {
-            return Err(NotYet::not_ported(
-                "StatusEffectsComponent.ClearAllStatusEffects: ActiveEffectSounds Wwise audio stop",
+            return Err(NotYet::not_read(
+                "StatusEffectsComponent.ClearAllStatusEffects: ActiveEffectSounds audio stop",
                 RECORD_STATUS_CLEAR,
             )
             .into());
@@ -813,7 +842,9 @@ pub(crate) fn preflight_clear_all_status_effects(
                     resident(vm, b)?;
                 }
                 if beh_objs.iter().any(Option::is_some) {
-                    Some(vm.space.read(def, PropAddr::scalar(p_beh))?.clone())
+                    let beh_val = vm.space.read(def, PropAddr::scalar(p_beh))?.clone();
+                    ow_behavior::kernel::run::preflight_run_behaviors_counted(vm, &beh_val, owner, None)?;
+                    Some(beh_val)
                 } else {
                     None
                 }
@@ -843,6 +874,9 @@ pub(crate) fn preflight_clear_all_status_effects(
                     VmError::NotYet(_) | VmError::StepLimit | VmError::ServiceBorrowed(_) => e,
                     other => bad(what, format!("SkillEffectManager.NotifySkillEvent call check failed: {other}")),
                 })?;
+                if crate::skill_event::is_production_notify_skill_event(vm, func_id)? {
+                    crate::skill_event::preflight_notify_skill_event(vm, mgr, 41, None, false)?;
+                }
                 Some((mgr, func_id, args))
             } else {
                 None
@@ -867,42 +901,13 @@ pub(crate) fn preflight_clear_all_status_effects(
         }
     }
 
-    // §2.3 step 7: LastPrimaryStatusEffect and OwnerTarget.ReactToPrimaryStatusEffect(None).
-    let react_target = if last_primary.is_some() {
-        if let Some(target) = owner_target {
-            resident(vm, target)?;
-            match ow_vm::states::find_loaded_event(vm, target, "ReactToPrimaryStatusEffect")? {
-                Some(Some(f)) if vm.is_bound_unaudited(f) || vm.function(f).is_some_and(|d| d.native_key.is_none()) => {
-                    let mut args = vec![Value::Object(None)];
-                    if let Some(decl) = vm.function(f) {
-                        let trailing: Vec<PropKind> = decl.params.iter().skip(args.len()).map(|p| p.kind.clone()).collect();
-                        for kind in trailing {
-                            args.push(safe_zero_value(vm, &kind, what)?);
-                        }
-                    }
-                    vm.check_call(f, args.clone()).map_err(|e| match e {
-                        VmError::NotYet(_) | VmError::StepLimit | VmError::ServiceBorrowed(_) => e,
-                        other => bad(
-                            what,
-                            format!("IStatusEffectTarget.ReactToPrimaryStatusEffect call check failed: {other}"),
-                        ),
-                    })?;
-                    Some((target, f, args))
-                }
-                _ => {
-                    return Err(NotYet::not_read(
-                        "IStatusEffectTarget.ReactToPrimaryStatusEffect",
-                        RECORD_STATUS_CLEAR,
-                    )
-                    .into());
-                }
-            }
-        } else {
-            None
-        }
-    } else {
-        None
-    };
+    // §2.3 step 7: write-free preflight of initial LastPrimaryStatusEffect and OwnerTarget.ReactToPrimaryStatusEffect(None).
+    // Commit step 5 re-reads live LastPrimaryStatusEffect and OwnerTarget after callbacks run.
+    if last_primary.is_some()
+        && let Some(target) = owner_target
+    {
+        let _ = prepare_react_to_primary_status_effect(vm, target, what)?;
+    }
 
     Ok(ClearAllStatusEffectsPlan {
         comp: me,
@@ -918,8 +923,6 @@ pub(crate) fn preflight_clear_all_status_effects(
         clear_sounds: !sounds.is_empty(),
         log_sound_headless,
         p_last_primary,
-        clear_last_primary: last_primary.is_some(),
-        react_target,
         active_steps,
         den_plan,
     })
@@ -969,11 +972,17 @@ pub(crate) fn commit_clear_all_status_effects(
     }
     vm.space
         .write(plan.comp, PropAddr::scalar(plan.p_cleared), Value::Bool(true))?;
-    // Commit step 5: clear LastPrimaryStatusEffect and notify OwnerTarget.
-    if plan.clear_last_primary {
+    // Commit step 5 (§2.1 step 8): read live LastPrimaryStatusEffect and resolve live OwnerTarget after callbacks.
+    let (_, live_last_primary) = read_obj(vm, plan.comp, "LastPrimaryStatusEffect", WHAT)?;
+    if live_last_primary.is_some() {
+        let live_owner_target = read_opt_interface_or_obj(vm, plan.comp, "OwnerTarget", WHAT)?;
+        let react_call = match live_owner_target {
+            Some(target) => Some((target, prepare_react_to_primary_status_effect(vm, target, WHAT)?)),
+            None => None,
+        };
         vm.space
             .write(plan.comp, PropAddr::scalar(plan.p_last_primary), Value::Object(None))?;
-        if let Some((target, func_id, args)) = plan.react_target {
+        if let Some((target, (func_id, args))) = react_call {
             vm.call(func_id, Some(target), args)?;
         }
     }
@@ -1978,7 +1987,7 @@ fn set_hidden(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
 // #831 §5 WillowPlayerPawn.PlayUIAkEvent (controller PlayUIAkEvent owned by l13_injured_tail::ControllerHelperRoutes)
 // ---------------------------------------------------------------------------------------------------------------
 
-fn req_opt_event_arg(c: &NativeCall<'_>, what: &str) -> Result<Option<ObjRef>, VmError> {
+pub(crate) fn req_opt_event_arg(c: &NativeCall<'_>, what: &str) -> Result<Option<ObjRef>, VmError> {
     if !c.has(0) {
         return Ok(None);
     }
@@ -1992,14 +2001,30 @@ fn req_opt_event_arg(c: &NativeCall<'_>, what: &str) -> Result<Option<ObjRef>, V
     }
 }
 
+/// Shared `PlayUIAkEvent` audio presentation rule (`#831` §5.2, hub ruling `2026-12-04-09`) used by both
+/// `WillowPlayerController.PlayUIAkEvent` (`l13_injured_tail`) and `WillowPlayerPawn.PlayUIAkEvent` (`bleed_natives`):
+/// `None` is an exact no-op; a non-`None` `AkEvent` reference (never loaded) logs [`PLAY_UI_AK_EVENT_HEADLESS_LINE`]
+/// when `HeadlessPresentation` is enabled, or refuses write-free with typed `NotPorted` when it is disabled.
+pub(crate) fn apply_play_ui_ak_event_presentation(vm: &mut Vm, event: Option<ObjRef>) -> Result<Value, VmError> {
+    if event.is_none() {
+        return Ok(Value::None);
+    }
+    if headless_presentation(vm) {
+        vm.log.push(PLAY_UI_AK_EVENT_HEADLESS_LINE.to_string());
+        return Ok(Value::None);
+    }
+    Err(NotYet::not_ported("WillowPlayerController.PlayUIAkEvent: Wwise UI audio", RECORD_SETLOC).into())
+}
+
 fn play_ui_ak_event_pawn(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     const WHAT: &str = "WillowPlayerPawn.PlayUIAkEvent";
     let me = this(c, WHAT)?;
     resident(c.vm, me)?;
     let (_, ctrl) = read_obj(c.vm, me, "Controller", WHAT)?;
-    let Some(_ev) = req_opt_event_arg(c, WHAT)? else {
+    let event = req_opt_event_arg(c, WHAT)?;
+    if event.is_none() {
         return Ok(Value::None);
-    };
+    }
     let Some(ctrl) = ctrl else {
         return Ok(Value::None);
     };
@@ -2007,11 +2032,7 @@ fn play_ui_ak_event_pawn(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     if !is_a(c.vm, ctrl, "WillowGame.WillowPlayerController")? {
         return Ok(Value::None);
     }
-    if headless_presentation(c.vm) {
-        c.vm.log.push(PLAY_UI_AK_EVENT_HEADLESS_LINE.to_string());
-        return Ok(Value::None);
-    }
-    Err(NotYet::not_ported("WillowPlayerController.PlayUIAkEvent: Wwise UI audio", RECORD_SETLOC).into())
+    apply_play_ui_ak_event_presentation(c.vm, event)
 }
 
 #[cfg(test)]
