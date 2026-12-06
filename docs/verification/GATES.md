@@ -403,6 +403,24 @@ reached native groups (`WillowPlayerController.SetupPostProcessOverlay`, `Update
 `PlayerStats` under either setting). No code changed, so no measured number moved. UNVERIFIED in game. Decision
 `2026-12-05-06`.
 
+**ANALYST-ITEM-POOL-ROLL-GAPS (2026-12-04, pc-hummer, docs only, on docs/native-item-pool-roll-gaps from main
+5ecc6d82, rebased onto ef0b55b3e, merged with main 7292d79c):** AI-assisted (Antigravity).
+NATIVE_ITEM_POOL_ROLL_GAPS.md supplies evidence for future `ParityMode::Off` implementation of all seven remaining
+`NotRead` loot-pool roll gaps in `crates/ow-items/src/pools.rs` (and maps how they relate to `ow-combat/src/loot.rs` and
+`ow-inventory/src/spawn.rs`): (1) `KeyedItemPoolDefinition` runtime build via `WillowGlobals` (`PlayerClassIdentifiers`
++ `LegacyPlayerClassIdentifiers` `CharacterCustomizations` keyed by `Key`, empty fallback on unmatched keys); (2) class
+mod pool runtime fill triggers (`WillowGlobals` init/teardown guarded by `bClassDropsInitialized`, loaded-object scan of
+all installed Vault Hunter classes including DLC `*_SF.upk` Mechromancer/Psycho, and DLC mount/unmount refresh); (3)
+`GetUncommonChestItemPoolWeightMultiplier` rules and cooked `BalanceMod_PT3` values (`1.0` PT1, `0.45` PT2,
+`0.18`/`0.075`/`0.0375` PT3, unpopulated slot `3` on stock data, `1e-8` clamp); (4) `GetAmmoDropsPerPlayerMultiplier`
+bounds (no clamp/wrap, unpopulated slot `3` on stock data, `3.0` from level 50 in PT3, no `1e-8` clamp); (5)
+`WillowPawn.AddPoolItems` readied roll (`FRand()` drawn before `PoolProbability` evaluation, firing iff `chance > 0.0`
+and `r <= chance`, no ammo multiplier); (6) single-precision reciprocal-multiply draw (`total * (float(rand) * (1.0 /
+32767.0))`) and miss handling (returns `false`, skips spawn for that iteration, sets overall return `false`, no retry or
+last-entry fallback); and (7) cooked class and `Core.ScriptStruct` defaults (`ItemPoolInfo.PoolProbability = 0.0`,
+`BalancedInventoryData.Probability = 1.0`, `bDropOnDeath = true`, `Default__ItemPoolDefinition.Quantity = 1.0`). No Hub
+rulings required; no code changed, so no measured number moved. UNVERIFIED in game. Decision 2026-12-04-49.
+
 **ANALYST-SHIELD-PENETRATION-AND-SETLOCATION (2026-12-04, pc-hummer, docs only, on
 docs/native-shield-penetration-and-setlocation from main fe092ee4, rebased onto ef0b55b3):** AI-assisted (Antigravity /
 Gemini 4 Neon). NATIVE_SHIELD_PENETRATION_AND_SETLOCATION.md supplies the evidence for future Off implementations of
