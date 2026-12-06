@@ -1774,7 +1774,10 @@ fn cross_crate_wired_natives_and_pack_coordination() {
     let tpl = vm.instantiate(psys_cls, "Tpl").unwrap();
     let f_set_tpl = vm.find_function(SET_TEMPLATE_PATH).unwrap();
     let f_act = vm.find_function(ACTIVATE_SYSTEM_PATH).unwrap();
-    expect_not_yet(vm.call(f_set_tpl, Some(psc), vec![Value::Object(Some(tpl))]).unwrap_err(), Missing::NotRead);
+    expect_not_yet(
+        vm.call(f_set_tpl, Some(psc), vec![Value::Object(Some(tpl))]).unwrap_err(),
+        Missing::LayerAbsent(ow_inventory::attach_mesh::particle_activation::FLAGS_LAYER),
+    );
     add_particle_engine_flags(&mut vm, ParticleEngineFlags::SLICE).unwrap();
     vm.add_service(TestWorldInfo(wi)).unwrap();
     vm.add_service(WorldTimeQuery(test_world_time)).unwrap();
@@ -2014,11 +2017,11 @@ fn hub_ruling_l14_r4_headless_particle_set_template_and_activate_system() {
     // 1. HeadlessPresentation OFF + no ParticleEngineFlags -> delegates to run_set_template / run_activate_system.
     expect_not_yet(
         vm.call(f_set_tpl, Some(psc), vec![Value::Object(Some(resident_tpl))]).unwrap_err(),
-        Missing::NotRead,
+        Missing::LayerAbsent(ow_inventory::attach_mesh::particle_activation::FLAGS_LAYER),
     );
     expect_not_yet(
         vm.call(f_act, Some(psc), vec![Value::Bool(true)]).unwrap_err(),
-        Missing::NotRead,
+        Missing::LayerAbsent(ow_inventory::attach_mesh::particle_activation::FLAGS_LAYER),
     );
 
     // 2. Enable HeadlessPresentation (still no ParticleEngineFlags) -> L14-R4 stand-in active!
@@ -2119,7 +2122,7 @@ fn hub_ruling_l14_r4_headless_particle_set_template_and_activate_system() {
             Some(psc),
             vec![ow_vm::api::Arg::new(Value::Object(Some(cold_tpl)), false, true)],
         );
-        expect_not_yet(psc_set_template_native(&mut call).unwrap_err(), Missing::NotRead);
+        expect_not_yet(psc_set_template_native(&mut call).unwrap_err(), Missing::NotPorted);
     }
     {
         let mut call = ow_vm::api::NativeCall::new(
@@ -2128,7 +2131,7 @@ fn hub_ruling_l14_r4_headless_particle_set_template_and_activate_system() {
             Some(psc),
             vec![ow_vm::api::Arg::new(Value::Bool(true), false, true)],
         );
-        expect_not_yet(psc_activate_system_native(&mut call).unwrap_err(), Missing::NotRead);
+        expect_not_yet(psc_activate_system_native(&mut call).unwrap_err(), Missing::NotPorted);
     }
     assert_eq!(vm.log.len(), logs_ref, "Reference mode switch must not log R4 headless lines");
     assert_eq!(vm.space.heap.committed_writes(), writes_ref, "Reference mode switch must not commit R4 writes");
