@@ -9,7 +9,7 @@ use ow_object::layout::PropKind;
 use ow_object::value::{StructValue, Value};
 use ow_vm::api::Vm;
 use ow_vm::error::VmError;
-use ow_world::actors::{Actors, SpawnRequest};
+use ow_world::actors::Actors;
 use ow_world::pools::{Counters, POOL_SLOTS, after_counted_writes};
 
 use super::access::{get, object, object_of, required, set_required};
@@ -691,6 +691,15 @@ fn struct_scalar_field(
     usize::try_from(index).map_err(|_| super::access::error(format!("{what}: struct.{name} index out of range")))
 }
 
+/// Safe diagnostic name lookup: never panics on a foreign or out-of-range `NameId` (Sol r1 finding 7).
+fn safe_name(space: &ObjectSpace, id: ow_object::ids::NameId) -> String {
+    space
+        .names
+        .get(id)
+        .map(|s| s.into_owned())
+        .unwrap_or_else(|| format!("<unknown:{id:?}>"))
+}
+
 /// The base's pools from the class argument: its `ResourcePools` in order (None entries skipped: `CreatePool` makes
 /// nothing for one), then the two accuracy definitions when set. The three fields must be declared with their kinds.
 fn base_plan(vm: &mut Vm, class: Option<ObjRef>, unit: &str) -> Result<Vec<Step>, VmError> {
@@ -699,13 +708,21 @@ fn base_plan(vm: &mut Vm, class: Option<ObjRef>, unit: &str) -> Result<Vec<Step>
     let mut plan = Vec::new();
     // The declared element kind, checked even for an empty array (review r2 of #444, item 5), with scalar array_dim == 1.
     let own = vm.space.heap.get(class)?.class;
-    let decl = vm.space.prop(own, "ResourcePools").and_then(|p| vm.space.classes.decl(p));
+    let rp_prop = vm.space.prop(own, "ResourcePools").ok_or_else(|| {
+        super::access::error(format!(
+            "{unit}: {} does not declare ResourcePools as an array of objects",
+            super::access::class_name(vm, class)
+        ))
+    })?;
+    let decl = vm.space.classes.decl(rp_prop);
     if !matches!(decl, Some(d) if d.array_dim == 1 && matches!(&d.kind, PropKind::Array(inner) if matches!(**inner, PropKind::Object { .. }))) {
         return Err(super::access::error(format!(
             "{unit}: {} does not declare ResourcePools as an array of objects",
             super::access::class_name(vm, class)
         )));
     }
+    // Check inherited/direct decode-skip taint on ResourcePools BEFORE any deletion runs (Sol r1 finding 5).
+    check_not_skipped(vm, class, rp_prop, "ResourcePools", unit, RECORD_POOL_PERCH_CLOSURES)?;
     match required(vm, class, "ResourcePools", unit)? {
         Value::Array(list) => {
             for v in list.iter() {
@@ -847,9 +864,9 @@ fn check_plan(
     let mut occupied = existing.len();
     let mut types = Vec::with_capacity(plan.len());
     for &(def, field) in plan {
-        let def = super::access::loaded(vm, def)?;
         if !creates_in_manager {
-            // Non-authoritative / unspawned manager: CreatePool creates nothing and returns PoolRef::INVALID.
+            // Non-authoritative / unspawned manager: CreatePool creates nothing and returns PoolRef::INVALID
+            // without loading pool definitions (Sol r1 finding 5).
             let ty = match field {
                 Some(field) => Some(reference_type(vm, controller, field, unit)?),
                 None => None,
@@ -857,6 +874,7 @@ fn check_plan(
             types.push(ty);
             continue;
         }
+        let def = super::access::loaded(vm, def)?;
         let resource = object(vm, def, "Resource")?;
         let is_dup = seen_defs.contains(&def) || resource.is_some_and(|r| seen_resources.contains(&r));
         if is_dup {
@@ -1198,7 +1216,7 @@ pub fn is_staggered_with(vm: &Vm, pawn: ObjRef, _native: &[&str]) -> Result<bool
         return Err(super::access::error(format!("WillowPawn.IsStaggered: {path} is not a WillowPawn")));
     }
     // S1 names the object, as ow-attr's eval.rs stand-in text does: its class path and its own name (review r1 of #619).
-    let object = format!("{path} {}", space.names.text(obj.name));
+    let object = format!("{path} {}", safe_name(space, obj.name));
     if vm.defs.is_unloaded(space, pawn) {
         return Err(NotYet::not_read(
             format!("WillowPawn.IsStaggered: the pawn {object} is an unloaded handle (a load is a write)"),
@@ -1279,8 +1297,6 @@ pub const DROP_COMBAT_PERCH: &str = "WillowGame.WillowAIPawn.DropCombatPerch";
 pub const PERCH_DROP: &str = "WillowAIPawn.DropCombatPerch: perch projectile spawn and launch";
 /// `ROLE_Authority` as the raw byte the guard compares (the stock enum, UNVERIFIED).
 pub const ROLE_AUTHORITY: u8 = 3;
-/// `EPhysics.PHYS_RigidBody` raw byte value (UE3 stock enum, UNVERIFIED).
-const PHYS_RIGID_BODY: u8 = 10;
 /// `DropCombatPerch` launch speed along pawn facing in Unreal units per second (§3.3 step 5, UNVERIFIED).
 pub const PERCH_LAUNCH_SPEED: f64 = 100.0;
 
@@ -1323,7 +1339,7 @@ pub fn drop_combat_perch_with(vm: &mut Vm, pawn: ObjRef, _native: &[&str]) -> Re
             return Err(super::access::error(format!("{WHAT}: {path} is not a WillowAIPawn")));
         }
         // D1 names the object (class path and name) and uses ow-attr's stand-in condition, as IsStaggered's S1 does.
-        let object = format!("{path} {}", space.names.text(obj.name));
+        let object = format!("{path} {}", safe_name(space, obj.name));
         if vm.defs.is_unloaded(space, pawn) {
             return Err(NotYet::not_read(format!("{WHAT}: the pawn {object} is an unloaded handle (a load is a write)"), RECORD_PERCH).into());
         }
@@ -1368,51 +1384,33 @@ pub fn drop_combat_perch_with(vm: &mut Vm, pawn: ObjRef, _native: &[&str]) -> Re
         return Err(NotYet::not_ported(PERCH_DROP_VISUALS_REFUSAL, RECORD_POOL_PERCH_CLOSURES).into());
     }
     // Strict write-free, load-free, RNG-free D3 preflight before any spawn or write.
-    let plan = plan_perch_drop(vm, pawn, class, proj_def, proj_p, attached_p)?;
-    let Some(plan) = plan else {
+    let will_spawn = preflight_perch_drop(vm, pawn, class, proj_def, proj_p, attached_p)?;
+    if !will_spawn {
         // ProjectileClass is None: spawn fails immediately without modifying PerchState, bPerchAttached, or PerchProjectile.
         return Ok(());
-    };
-    let before = Counters::read(vm);
-    let outcome = execute_perch_drop(vm, pawn, proj_def, &plan);
-    outcome.map_err(|e| after_counted_writes(vm, before, e))
+    }
+    // NATIVE_RESOURCE_POOL_GAPS.md §4.3 + Sol r1 finding 4: R1 covers visual/audio effects only; full gameplay
+    // projectile initialization (`WillowProjectile.InitFromDefinition` / `InitializeProjectile` setting damage, fuse,
+    // collision, lifespan, allegiance, and null-instigator spawn semantics) is not yet ported, so refuse write-free
+    // with `LayerAbsent` BEFORE spawning any actor or running begin-play callbacks.
+    Err(NotYet::layer_absent(
+        "WillowAIPawn.DropCombatPerch: WillowProjectile.InitFromDefinition and WillowProjectile.Init gameplay initialization",
+        PERCH_INIT_LAYER,
+        GAPS_RECORD,
+    )
+    .into())
 }
 
-struct PerchDropPlan {
-    proj_class: ClassId,
-    pawn_loc: Value,
-    pawn_rot: Value,
-    perch_state_p: PropId,
-    cleared_perch_state: Value,
-    attached_p: PropId,
-    proj_p: PropId,
-    has_mesh: bool,
-    exp_level: i32,
-    launch_vel: [f64; 3],
-    launch_rot: [i32; 3],
-    proj_vel_p: PropId,
-    proj_vel_ty: StructId,
-    proj_rot_p: PropId,
-    proj_rot_ty: StructId,
-    proj_accel_p: PropId,
-    proj_accel_ty: StructId,
-    proj_def_p: PropId,
-    proj_exp_level_p: PropId,
-    proj_physics_p: PropId,
-    proj_accel_rate_p: Option<PropId>,
-    proj_collision_p: Option<PropId>,
-    proj_instigator_p: Option<PropId>,
-}
-
-/// Strictly read-only, load-free preflight for D3. Returns `Ok(None)` if `PerchProjectile.ProjectileClass` is `None`.
-fn plan_perch_drop(
+/// Strictly read-only, load-free preflight for D3. Returns `Ok(false)` if `PerchProjectile.ProjectileClass` is `None`,
+/// or `Ok(true)` once all pawn/projectile fields and `Actors`/`WorldInfo` residency validate.
+fn preflight_perch_drop(
     vm: &Vm,
     pawn: ObjRef,
     pawn_class: ClassId,
     proj_def: ObjRef,
     proj_p: PropId,
     attached_p: PropId,
-) -> Result<Option<PerchDropPlan>, VmError> {
+) -> Result<bool, VmError> {
     const WHAT: &str = "WillowAIPawn.DropCombatPerch";
     let space = &vm.space;
     // 1. Verify PerchProjectile definition residency (no load).
@@ -1421,7 +1419,7 @@ fn plan_perch_drop(
         .get(proj_def)
         .map_err(|e| super::access::error(format!("{WHAT}: PerchProjectile is not a live object ({e})")))?;
     let def_path = ow_attr::eval::class_path(space, proj_def);
-    let def_label = format!("{def_path} {}", space.names.text(def_obj.name));
+    let def_label = format!("{def_path} {}", safe_name(space, def_obj.name));
     if vm.defs.is_unloaded(space, proj_def) {
         return Err(NotYet::not_read(
             format!("{WHAT}: PerchProjectile {def_label} is an unloaded handle (a load is a write)"),
@@ -1452,7 +1450,7 @@ fn plan_perch_drop(
     check_not_skipped(vm, proj_def, pc_p, "ProjectileClass", WHAT, RECORD_POOL_PERCH_CLOSURES)?;
     let proj_class = match space.read(proj_def, PropAddr::scalar(pc_p))? {
         Value::Class(Some(c)) => *c,
-        Value::Class(None) | Value::None => return Ok(None),
+        Value::Class(None) | Value::None => return Ok(false),
         other => {
             return Err(super::access::error(format!(
                 "{WHAT}: ProjectileClass holds {}, not a class",
@@ -1530,12 +1528,7 @@ fn plan_perch_drop(
         other => return Err(super::access::error(format!("{WHAT}: Mesh holds {}, not an object", other.kind_name()))),
     };
 
-    let exp_p = scalar_prop(space, pawn_class, "ExpLevel", WHAT, "an int", |k| matches!(k, PropKind::Int))?;
-    check_not_skipped(vm, pawn, exp_p, "ExpLevel", WHAT, RECORD_POOL_PERCH_CLOSURES)?;
-    let exp_level = match space.read(pawn, PropAddr::scalar(exp_p))? {
-        Value::Int(n) => *n,
-        other => return Err(super::access::error(format!("{WHAT}: ExpLevel holds {}, not an int", other.kind_name()))),
-    };
+    let _ = read_scalar_int_prop(vm, pawn, pawn_class, "ExpLevel", WHAT)?;
 
     // Dry-run pawn heap writes before any mutation.
     space.heap.check_write_in(&space.classes, pawn, PropAddr::scalar(perch_state_p), &[], &cleared_perch_state)?;
@@ -1545,7 +1538,7 @@ fn plan_perch_drop(
     space.heap.check_write_in(&space.classes, pawn, PropAddr::scalar(proj_p), &[], &Value::Object(None))?;
 
     // 5. Compute launch velocity (100 uu/s along pawn facing) and facing rotation (finite checked).
-    let (launch_vel, launch_rot) = compute_perch_launch(pitch, yaw, WHAT)?;
+    let _ = compute_perch_launch(pitch, yaw, WHAT)?;
 
     // 6. Validate projectile class fields (all scalar array_dim == 1).
     let proj_struct_prop = |name: &str| -> Result<(PropId, StructId), VmError> {
@@ -1557,11 +1550,11 @@ fn plan_perch_drop(
     };
     let (_proj_loc_p, proj_loc_ty) = proj_struct_prop("Location")?;
     validate_vector_layout(space, proj_loc_ty, WHAT, "Projectile.Location")?;
-    let (proj_rot_p, proj_rot_ty) = proj_struct_prop("Rotation")?;
+    let (_proj_rot_p, proj_rot_ty) = proj_struct_prop("Rotation")?;
     validate_rotator_layout(space, proj_rot_ty, WHAT, "Projectile.Rotation")?;
-    let (proj_vel_p, proj_vel_ty) = proj_struct_prop("Velocity")?;
+    let (_proj_vel_p, proj_vel_ty) = proj_struct_prop("Velocity")?;
     validate_vector_layout(space, proj_vel_ty, WHAT, "Projectile.Velocity")?;
-    let (proj_accel_p, proj_accel_ty) = proj_struct_prop("Acceleration")?;
+    let (_proj_accel_p, proj_accel_ty) = proj_struct_prop("Acceleration")?;
     validate_vector_layout(space, proj_accel_ty, WHAT, "Projectile.Acceleration")?;
 
     let proj_def_p = scalar_prop(space, proj_class, "Definition", WHAT, "an object", |k| matches!(k, PropKind::Object { .. }))?;
@@ -1572,8 +1565,8 @@ fn plan_perch_drop(
             "{WHAT}: Projectile.Definition cannot hold {def_path}"
         )));
     }
-    let proj_exp_level_p = scalar_prop(space, proj_class, "ExpLevel", WHAT, "an int", |k| matches!(k, PropKind::Int))?;
-    let proj_physics_p = scalar_prop(space, proj_class, "Physics", WHAT, "a byte", |k| matches!(k, PropKind::Byte { .. }))?;
+    let _ = scalar_prop(space, proj_class, "ExpLevel", WHAT, "an int", |k| matches!(k, PropKind::Int))?;
+    let _ = scalar_prop(space, proj_class, "Physics", WHAT, "a byte", |k| matches!(k, PropKind::Byte { .. }))?;
 
     let opt_scalar = |name: &str, want: &str, ok: fn(&PropKind) -> bool| -> Result<Option<PropId>, VmError> {
         if space.prop(proj_class, name).is_none() {
@@ -1581,124 +1574,20 @@ fn plan_perch_drop(
         }
         Ok(Some(scalar_prop(space, proj_class, name, WHAT, want, ok)?))
     };
-    let proj_accel_rate_p = opt_scalar("AccelRate", "a float", |k| matches!(k, PropKind::Float | PropKind::FloatAttribute))?;
-    let proj_collision_p = opt_scalar("CollisionComponent", "an object", |k| matches!(k, PropKind::Object { .. }))?;
-    let proj_instigator_p = opt_scalar("Instigator", "an object", |k| matches!(k, PropKind::Object { .. }))?;
+    let _ = opt_scalar("AccelRate", "a float", |k| matches!(k, PropKind::Float | PropKind::FloatAttribute))?;
+    let _ = opt_scalar("CollisionComponent", "an object", |k| matches!(k, PropKind::Object { .. }))?;
+    let _ = opt_scalar("Instigator", "an object", |k| matches!(k, PropKind::Object { .. }))?;
 
-    Ok(Some(PerchDropPlan {
-        proj_class,
-        pawn_loc,
-        pawn_rot,
-        perch_state_p,
-        cleared_perch_state,
-        attached_p,
-        proj_p,
-        has_mesh,
-        exp_level,
-        launch_vel,
-        launch_rot,
-        proj_vel_p,
-        proj_vel_ty,
-        proj_rot_p,
-        proj_rot_ty,
-        proj_accel_p,
-        proj_accel_ty,
-        proj_def_p,
-        proj_exp_level_p,
-        proj_physics_p,
-        proj_accel_rate_p,
-        proj_collision_p,
-        proj_instigator_p,
-    }))
+    Ok(true)
 }
 
-fn execute_perch_drop(vm: &mut Vm, pawn: ObjRef, proj_def: ObjRef, plan: &PerchDropPlan) -> Result<(), VmError> {
-    const WHAT: &str = "WillowAIPawn.DropCombatPerch";
-    // Step 1: Spawn actor of PerchProjectile.ProjectileClass at pawn's Location and Rotation (null owner/template).
-    let req = SpawnRequest::new(Some(plan.proj_class))
-        .with_location(plan.pawn_loc.clone())
-        .with_rotation(plan.pawn_rot.clone());
-    let Some(proj) = ow_world::actors::spawn(vm, pawn, &req)? else {
-        // Spawn failed: return immediately without modifying PerchState, bPerchAttached, or PerchProjectile.
-        return Ok(());
-    };
-    // Null instigator per §3.3 step 1.
-    if let Some(inst_p) = plan.proj_instigator_p {
-        vm.space.write(proj, PropAddr::scalar(inst_p), Value::Object(None))?;
+fn read_scalar_int_prop(vm: &Vm, o: ObjRef, class: ClassId, name: &str, what: &str) -> Result<i32, VmError> {
+    let p = scalar_prop(&vm.space, class, name, what, "an int", |k| matches!(k, PropKind::Int))?;
+    check_not_skipped(vm, o, p, name, what, RECORD_POOL_PERCH_CLOSURES)?;
+    match vm.space.read(o, PropAddr::scalar(p))? {
+        Value::Int(n) => Ok(*n),
+        other => Err(super::access::error(format!("{what}: {name} holds {}, not an int", other.kind_name()))),
     }
-    // Step 2: Clear PerchState.AttachmentName = None.
-    vm.space.write(pawn, PropAddr::scalar(plan.perch_state_p), plan.cleared_perch_state.clone())?;
-    // Step 3: UpdatePerchState(false) — clears bPerchAttached only when Mesh != None (CombatPerch detach skipped under R1).
-    if plan.has_mesh {
-        vm.space.write(pawn, PropAddr::scalar(plan.attached_p), Value::Bool(false))?;
-    }
-    // Step 4: WillowProjectile.InitializeProjectile(PerchProjectile, ExpLevel) gameplay state (visual/FX skipped under R1).
-    let clamped_level = plan.exp_level.max(1);
-    vm.space.write(proj, PropAddr::scalar(plan.proj_def_p), Value::Object(Some(proj_def)))?;
-    vm.space.write(proj, PropAddr::scalar(plan.proj_exp_level_p), Value::Int(clamped_level))?;
-    // Step 5: WillowProjectile.Init(100 * forward(pawn.Rotation)).
-    check_not_skipped(vm, proj, plan.proj_physics_p, "Physics", WHAT, RECORD_POOL_PERCH_CLOSURES)?;
-    let physics = match vm.space.read(proj, PropAddr::scalar(plan.proj_physics_p))? {
-        Value::Byte(b) => *b,
-        other => {
-            return Err(super::access::error(format!(
-                "{WHAT}: Projectile.Physics holds {}, not a byte",
-                other.kind_name()
-            )));
-        }
-    };
-    let has_collision = match plan.proj_collision_p {
-        Some(col_p) => {
-            check_not_skipped(vm, proj, col_p, "CollisionComponent", WHAT, RECORD_POOL_PERCH_CLOSURES)?;
-            matches!(vm.space.read(proj, PropAddr::scalar(col_p))?, Value::Object(Some(_)))
-        }
-        None => false,
-    };
-    if physics == PHYS_RIGID_BODY && has_collision {
-        return Err(NotYet::layer_absent(
-            "WillowProjectile.Init rigid-body impulse (PHYS_RigidBody)",
-            "physics",
-            RECORD_POOL_PERCH_CLOSURES,
-        )
-        .into());
-    }
-    let accel_mag = match plan.proj_accel_rate_p {
-        Some(acc_p) => {
-            check_not_skipped(vm, proj, acc_p, "AccelRate", WHAT, RECORD_POOL_PERCH_CLOSURES)?;
-            match vm.space.read(proj, PropAddr::scalar(acc_p))? {
-                Value::Float(f) if f.is_finite() => f64::from(*f),
-                Value::Float(_) => return Err(super::access::error(format!("{WHAT}: Projectile.AccelRate is not finite"))),
-                other => {
-                    return Err(super::access::error(format!(
-                        "{WHAT}: Projectile.AccelRate holds {}, not a float",
-                        other.kind_name()
-                    )));
-                }
-            }
-        }
-        None => 0.0,
-    };
-    let [vx, vy, vz] = plan.launch_vel;
-    let speed = ow_core::num::sqrt_f64(vx * vx + vy * vy + vz * vz);
-    let (ax, ay, az) = if speed > 0.0 {
-        (vx / speed * accel_mag, vy / speed * accel_mag, vz / speed * accel_mag)
-    } else {
-        (0.0, 0.0, 0.0)
-    };
-    if !(ax.is_finite() && ay.is_finite() && az.is_finite()) {
-        return Err(super::access::error(format!("{WHAT}: computed Acceleration is not finite")));
-    }
-    let vel_val = make_vector(&vm.space, plan.proj_vel_ty, [vx as f32, vy as f32, vz as f32], WHAT)?;
-    let rot_val = make_rotator(&vm.space, plan.proj_rot_ty, plan.launch_rot, WHAT)?;
-    let accel_val = make_vector(&vm.space, plan.proj_accel_ty, [ax as f32, ay as f32, az as f32], WHAT)?;
-    vm.space.write(proj, PropAddr::scalar(plan.proj_vel_p), vel_val)?;
-    vm.space.write(proj, PropAddr::scalar(plan.proj_rot_p), rot_val)?;
-    vm.space.write(proj, PropAddr::scalar(plan.proj_accel_p), accel_val)?;
-    // Step 6: MatchCombatPerch(proj) — no-op under R1 when no visual CombatPerch attachment is resident.
-    // Step 7: Clear PerchProjectile = None.
-    vm.space.write(pawn, PropAddr::scalar(plan.proj_p), Value::Object(None))?;
-    vm.log.push(PERCH_DROP_VISUALS_HEADLESS_LINE.to_string());
-    Ok(())
 }
 
 /// Computes `(100.0 * forward(Pitch, Yaw), facing_rotator)` from UE3 rotator units (65536 per turn).
@@ -1750,6 +1639,7 @@ fn read_vector_finite(space: &ObjectSpace, v: &Value, what: &str, label: &str) -
     Ok(out)
 }
 
+#[cfg(test)]
 fn make_vector(space: &ObjectSpace, ty: StructId, vals: [f32; 3], what: &str) -> Result<Value, VmError> {
     let idxs = validate_vector_layout(space, ty, what, "Vector")?;
     let mut v = space
@@ -1789,6 +1679,7 @@ fn read_rotator(space: &ObjectSpace, v: &Value, what: &str, label: &str) -> Resu
     Ok(out)
 }
 
+#[cfg(test)]
 fn make_rotator(space: &ObjectSpace, ty: StructId, vals: [i32; 3], what: &str) -> Result<Value, VmError> {
     let idxs = validate_rotator_layout(space, ty, what, "Rotator")?;
     let mut v = space

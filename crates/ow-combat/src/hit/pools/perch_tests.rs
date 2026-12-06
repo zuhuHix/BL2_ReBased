@@ -479,6 +479,8 @@ mod d3_tests {
         t.prop("Object", proj, "Definition", 0, def);
         t.prop("Int", proj, "ExpLevel", 0, 0);
         t.prop("Float", proj, "AccelRate", 0, 0);
+        let pre_spec = FunctionSpec::new(NATIVE_FLAGS, "PreBeginPlay");
+        t.function(proj, "PreBeginPlay", &[], None, &[], &pre_spec, |_| None);
         let pawn = t.class("WillowPawn", actor);
         t.prop("Object", pawn, "Mesh", 0, object);
         let ai = t.class("WillowAIPawn", pawn);
@@ -602,8 +604,13 @@ mod d3_tests {
         }
     }
 
+    /// Sol r1 Finding 4 (`NATIVE_RESOURCE_POOL_GAPS.md` §4.3): active D3 perch drop refuses write-free with
+    /// `LayerAbsent("projectile initialization")` BEFORE spawning any actor, mutating pawn fields, or firing
+    /// `PreBeginPlay` (so incomplete projectile gameplay state and inherited `Instigator` cannot leak).
     #[test]
-    fn d3_spawns_clears_and_launches_at_100_uu_s_for_ai_crane_and_turret() {
+    fn d3_active_drop_refuses_layer_absent_write_free_without_spawning_or_begin_play() {
+        use std::cell::RefCell;
+
         for class in [
             "WillowGame.WillowAIPawn",
             "WillowGame.WillowAICranePawn",
@@ -611,50 +618,45 @@ mod d3_tests {
         ] {
             let mut x = D3Fx::new(ParityMode::Off);
             enable_headless_perch_drop_visuals(&mut x.world.vm).unwrap();
-            // Yaw = 16384 (+90 deg -> +Y axis): forward = (0, 1, 0), velocity = (0, 100, 0).
+            let pre_calls = Rc::new(RefCell::new(0u32));
+            let pre_calls_cb = pre_calls.clone();
+            let pre_fn = x.world.vm.find_function("WillowGame.WillowProjectile.PreBeginPlay").unwrap();
+            x.world
+                .vm
+                .register_native_for(
+                    pre_fn,
+                    Rc::new(move |_c: &mut NativeCall<'_>| {
+                        *pre_calls_cb.borrow_mut() += 1;
+                        Ok(Value::None)
+                    }),
+                )
+                .unwrap();
+
             let (pawn, def) = x.setup_perched(class, true, true, 7, 16384);
-            let before_count = x.world.actors().borrow().list().len();
-            drop_combat_perch(&mut x.world.vm, pawn).unwrap();
-            let actors: Vec<ObjRef> = x.world.actors().borrow().list().to_vec();
-            assert_eq!(actors.len(), before_count + 1, "{class}: spawned 1 projectile");
-            let proj = *actors.last().unwrap();
-            // Pawn state updated.
+            let before_writes = x.world.vm.space.heap.committed_writes();
+            let before_loads = x.world.vm.defs.load_transitions() + x.world.vm.class_code_loads();
+            let before_actors = x.world.actors().borrow().list().len();
+
+            let err = drop_combat_perch(&mut x.world.vm, pawn).unwrap_err();
+            match err {
+                VmError::NotYet(n) => {
+                    assert_eq!(n.missing, Missing::LayerAbsent(PERCH_INIT_LAYER), "{class}: {n:?}");
+                    assert_eq!(n.record, GAPS_RECORD, "{class}: {n:?}");
+                    assert!(!ow_core::notyet::is_partial_writes(&n.what), "{class}: must be write-free: {n}");
+                }
+                other => panic!("{class}: expected LayerAbsent, got {other:?}"),
+            }
+            assert_eq!(x.world.vm.space.heap.committed_writes(), before_writes, "{class}: zero heap writes");
+            assert_eq!(x.world.vm.defs.load_transitions() + x.world.vm.class_code_loads(), before_loads, "{class}: zero loads");
+            assert_eq!(x.world.actors().borrow().list().len(), before_actors, "{class}: zero spawned actors");
+            assert_eq!(*pre_calls.borrow(), 0, "{class}: PreBeginPlay must not fire");
+            // Pawn state remains intact.
             let ps = x.get(pawn, "PerchState");
             let attach = access::field(&x.world.vm, &ps, "AttachmentName").unwrap();
-            assert_eq!(attach, Value::Name(x.world.vm.space.names.find("None").unwrap()), "{class}: AttachmentName cleared");
-            assert_eq!(x.get(pawn, "bPerchAttached"), Value::Bool(false), "{class}: bPerchAttached cleared with Mesh != None");
-            assert_eq!(x.get(pawn, "PerchProjectile"), Value::Object(None), "{class}: PerchProjectile cleared");
-            // Projectile initialized and launched at 100 uu/s along +Y.
-            assert_eq!(x.get(proj, "Definition"), Value::Object(Some(def)));
-            assert_eq!(x.get(proj, "ExpLevel"), Value::Int(7));
-            assert_eq!(x.get(proj, "Owner"), Value::Object(None));
-            assert_eq!(x.get(proj, "Instigator"), Value::Object(None));
-            let loc = read_vector_finite(&x.world.vm.space, &x.get(proj, "Location"), "test", "Location").unwrap();
-            assert_eq!(loc, [10.0, 20.0, 30.0]);
-            let vel = read_vector_finite(&x.world.vm.space, &x.get(proj, "Velocity"), "test", "Velocity").unwrap();
-            assert!(vel[0].abs() < 1e-4 && (vel[1] - 100.0).abs() < 1e-4 && vel[2].abs() < 1e-4, "{class}: vel={vel:?}");
-            let rot = read_rotator(&x.world.vm.space, &x.get(proj, "Rotation"), "test", "Rotation").unwrap();
-            assert_eq!(rot, [0, 16384, 0], "{class}: facing rotation");
-            assert!(
-                x.world.vm.log.iter().any(|l| l == PERCH_DROP_VISUALS_HEADLESS_LINE),
-                "{class}: logged R1 harness input"
-            );
+            assert_eq!(attach, Value::Name(x.world.vm.space.names.find("CombatPerchRock").unwrap()));
+            assert_eq!(x.get(pawn, "bPerchAttached"), Value::Bool(true));
+            assert_eq!(x.get(pawn, "PerchProjectile"), Value::Object(Some(def)));
         }
-    }
-
-    #[test]
-    fn d3_mesh_none_leaves_b_perch_attached_true_and_clamps_gamestage_to_1() {
-        let mut x = D3Fx::new(ParityMode::Off);
-        enable_headless_perch_drop_visuals(&mut x.world.vm).unwrap();
-        let (pawn, _def) = x.setup_perched("WillowGame.WillowAIPawn", false, true, 0, 0);
-        drop_combat_perch(&mut x.world.vm, pawn).unwrap();
-        let proj = *x.world.actors().borrow().list().last().unwrap();
-        assert_eq!(x.get(pawn, "bPerchAttached"), Value::Bool(true), "Mesh == None leaves bPerchAttached unchanged");
-        let ps = x.get(pawn, "PerchState");
-        let attach = access::field(&x.world.vm, &ps, "AttachmentName").unwrap();
-        assert_eq!(attach, Value::Name(x.world.vm.space.names.find("None").unwrap()));
-        assert_eq!(x.get(pawn, "PerchProjectile"), Value::Object(None));
-        assert_eq!(x.get(proj, "ExpLevel"), Value::Int(1), "ExpLevel 0 clamped to 1");
     }
 
     #[test]
@@ -669,33 +671,6 @@ mod d3_tests {
         assert_eq!(x.world.actors().borrow().list().len(), before_actors);
         assert_eq!(x.get(pawn, "bPerchAttached"), Value::Bool(true));
         assert_eq!(x.get(pawn, "PerchProjectile"), Value::Object(Some(def)));
-    }
-
-    #[test]
-    fn d3_acceleration_scales_along_facing_and_rigid_body_collision_refuses_layer_absent() {
-        let mut x = D3Fx::new(ParityMode::Off);
-        enable_headless_perch_drop_visuals(&mut x.world.vm).unwrap();
-        let proj_cdo = x.world.vm.defs.class_default(&mut x.world.vm.space, "WillowGame.WillowProjectile").unwrap();
-        x.set(proj_cdo, "AccelRate", Value::Float(50.0));
-        let (pawn, _def) = x.setup_perched("WillowGame.WillowAIPawn", true, true, 3, 0);
-        drop_combat_perch(&mut x.world.vm, pawn).unwrap();
-        let proj = *x.world.actors().borrow().list().last().unwrap();
-        let accel = read_vector_finite(&x.world.vm.space, &x.get(proj, "Acceleration"), "test", "Acceleration").unwrap();
-        assert!((accel[0] - 50.0).abs() < 1e-4 && accel[1].abs() < 1e-4 && accel[2].abs() < 1e-4, "accel={accel:?}");
-
-        // PHYS_RigidBody (10) with CollisionComponent != None refuses with LayerAbsent (partial writes after spawn).
-        let col = x.make("Engine.Object");
-        x.set(proj_cdo, "Physics", Value::Byte(PHYS_RIGID_BODY));
-        x.set(proj_cdo, "CollisionComponent", Value::Object(Some(col)));
-        let (pawn2, _def2) = x.setup_perched("WillowGame.WillowAIPawn", true, true, 3, 0);
-        let err = drop_combat_perch(&mut x.world.vm, pawn2).unwrap_err();
-        match err {
-            VmError::NotYet(n) => {
-                assert!(matches!(n.missing, Missing::LayerAbsent { .. }), "{n:?}");
-                assert!(n.what.starts_with("stopped after partial writes: "), "{}", n.what);
-            }
-            other => panic!("expected LayerAbsent, got {other:?}"),
-        }
     }
 
     #[test]
@@ -714,5 +689,38 @@ mod d3_tests {
         assert_eq!(x.world.vm.space.heap.committed_writes(), before_writes, "zero writes on stale WorldInfo");
         assert_eq!(x.get(pawn, "bPerchAttached"), Value::Bool(true));
         assert_eq!(x.get(pawn, "PerchProjectile"), Value::Object(Some(def)));
+    }
+
+    /// Sol r1 Finding 7: residency diagnostics must not panic on a foreign `NameId`.
+    #[test]
+    fn sol_r1_finding7_residency_diagnostics_handle_foreign_name_id() {
+        let mut x = fx();
+        let ai = x.vm.find_class("WillowGame.WillowAIPawn").unwrap();
+        let stand_in = x
+            .vm
+            .space
+            .alloc_stand_in(ai, "TempStandIn", Origin::Resource { package: 0, index: -1 })
+            .unwrap();
+        let mut foreign = ow_object::names::NameTable::new();
+        let mut foreign_id = ow_object::ids::NameId::NONE;
+        for i in 0..=x.vm.space.names.len() + 4 {
+            foreign_id = foreign.intern(&format!("ForeignPerchX{i}X"));
+        }
+        assert!(x.vm.space.names.get(foreign_id).is_none());
+        x.vm.space.heap.get_mut(stand_in).unwrap().name = foreign_id;
+        match drop_combat_perch(&mut x.vm, stand_in) {
+            Err(VmError::NotYet(n)) => {
+                assert_eq!(n.missing, Missing::NotRead);
+                assert!(n.what.contains("<unknown:"), "expected safe NameId fallback: {n}");
+            }
+            other => panic!("expected NotRead refusal on stand-in, got {other:?}"),
+        }
+        match is_staggered(&x.vm, stand_in) {
+            Err(VmError::NotYet(n)) => {
+                assert_eq!(n.missing, Missing::NotRead);
+                assert!(n.what.contains("<unknown:"), "expected safe NameId fallback: {n}");
+            }
+            other => panic!("expected NotRead refusal on stand-in, got {other:?}"),
+        }
     }
 }

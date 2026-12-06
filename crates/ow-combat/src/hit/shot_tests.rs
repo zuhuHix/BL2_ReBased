@@ -22,6 +22,7 @@ use ow_vm::api::{NativeCall, NativePack, Vm};
 use ow_vm::error::VmError;
 
 use super::*;
+use crate::hit::bind_fn;
 
 static NEXT: AtomicU32 = AtomicU32::new(0);
 const NATIVE_FLAGS: u32 = 0x400 | 0x20000;
@@ -288,6 +289,10 @@ impl Drop for ShotFx {
 
 impl ShotFx {
     fn new(mode: ParityMode) -> Self {
+        Self::new_with_surface(mode, true)
+    }
+
+    fn new_with_surface(mode: ParityMode, bind_default_surface: bool) -> Self {
         let dir = std::env::temp_dir().join(format!(
             "ow-combat-shot-{}-{}",
             std::process::id(),
@@ -341,21 +346,23 @@ impl ShotFx {
         ] {
             let _ = vm.find_function(fn_path).unwrap();
         }
-        let surf_fn = vm.find_function("WillowGame.ToySurfaceActor.GetDamageSurfaceTypeFromHit").unwrap();
-        vm.register_native_for(
-            surf_fn,
-            Rc::new(|c: &mut NativeCall<'_>| {
-                let info = c.arg(0)?;
-                let b = super::super::access::field(c.vm, info, "ToySurfaceHint")
-                    .and_then(|v| match v {
-                        Value::Byte(b) => Some(b),
-                        _ => None,
-                    })
-                    .unwrap_or(0);
-                Ok(Value::Byte(b))
-            }),
-        )
-        .unwrap();
+        if bind_default_surface {
+            let surf_fn = vm.find_function("WillowGame.ToySurfaceActor.GetDamageSurfaceTypeFromHit").unwrap();
+            vm.register_native_for(
+                surf_fn,
+                Rc::new(|c: &mut NativeCall<'_>| {
+                    let info = c.arg(0)?;
+                    let b = super::super::access::field(c.vm, info, "ToySurfaceHint")
+                        .and_then(|v| match v {
+                            Value::Byte(b) => Some(b),
+                            _ => None,
+                        })
+                        .unwrap_or(0);
+                    Ok(Value::Byte(b))
+                }),
+            )
+            .unwrap();
+        }
 
         let iface = vm.find_class("WillowGame.IDamageSurface").unwrap();
         for cls in ["WillowGame.ToySurfaceActor", "Engine.ToyPlainActor"] {
@@ -671,13 +678,14 @@ fn impact_responses_surface_lookup_disable_regular_damage_and_run_behaviors_with
     x.set(mode, "ImpactResponses", Value::array(vec![r4]));
 
     // (a) Non-matching surface (plain_actor -> surface 0, empty OnAnyImpact): TakeDamage runs normally with override DT.
+    let planned_shot = plan_shot(&mut x.vm, w, Some(mode), Some(player)).unwrap().unwrap().shot;
     let mut took_damage = None;
     let impact_plain = ImpactRecord::new(Some(plain_actor), None, None);
     let out = process_instant_hit_bullet(
         &mut x.vm,
         w,
         Some(mode),
-        Some(player),
+        Some(&planned_shot),
         &impact_plain,
         Some(w),
         Some(player),
@@ -709,7 +717,7 @@ fn impact_responses_surface_lookup_disable_regular_damage_and_run_behaviors_with
         &mut x.vm,
         w,
         Some(mode),
-        Some(player),
+        Some(&planned_shot),
         &impact_surf,
         Some(w),
         Some(player),
@@ -747,7 +755,7 @@ fn impact_responses_surface_lookup_disable_regular_damage_and_run_behaviors_with
         &mut x.vm,
         w,
         Some(mode),
-        Some(player),
+        Some(&planned_shot),
         &impact_plain,
         Some(w),
         Some(player),
@@ -774,7 +782,7 @@ fn impact_responses_surface_lookup_disable_regular_damage_and_run_behaviors_with
         &mut x.vm,
         w,
         Some(mode),
-        Some(player),
+        Some(&planned_shot),
         &impact_plain,
         Some(w),
         Some(player),
@@ -1031,6 +1039,7 @@ fn is_player_pawn_checks_ancestry_before_residency_and_preflights_run_behaviors_
     let plain_actor = x.make("Engine.ToyPlainActor");
     x.set(mode, "OnAnyImpact", Value::array(vec![Value::Object(Some(plain_actor))]));
     let w = x.weapon(1, 50.0, 50.0, &[], 1, 10);
+    let planned_shot = plan_shot(&mut x.vm, w, Some(mode), Some(player)).unwrap().unwrap().shot;
     let impact = ImpactRecord::new(Some(plain_actor), None, None);
 
     let before = x.counters();
@@ -1039,7 +1048,7 @@ fn is_player_pawn_checks_ancestry_before_residency_and_preflights_run_behaviors_
         &mut x.vm,
         w,
         Some(mode),
-        Some(player),
+        Some(&planned_shot),
         &impact,
         Some(w),
         Some(player),
@@ -1158,4 +1167,507 @@ fn off_skipped_shot_and_pool_properties_refuse_write_free_with_not_read() {
 
     drop(vm);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Sol r1 finding 1: `fire_instant_shot` runs the pellet loop, draws spread when `Spread > 0`, returns 0 pellets on
+/// `mode == None`, and for `HitScan` (`fire_type == 3`) traces BEFORE reading `InstantHitDamage` (so a missed pellet
+/// never reads `InstantHitDamage`, and a hit pellet reads full `InstantHitDamage` after trace).
+#[test]
+fn sol_r1_finding1_fire_instant_shot_pellet_loop_spread_and_hitscan_trace_before_damage() {
+    let mut x = ShotFx::new(ParityMode::Off);
+    let player = x.make("WillowGame.WillowPlayerPawn");
+    let target = x.make("Engine.ToyPlainActor");
+    let bullet_mode = x.firing_mode_obj(0, None);
+    let hitscan_mode = x.firing_mode_obj(3, None);
+
+    // Add optional `Spread` scalar float on ToyWeapon to verify spread RNG draws.
+    let w_cls = x.vm.find_class("WillowGame.WillowWeapon").unwrap();
+    let _ = x.vm.space.classes.define(
+        "WillowGame.ToySpreadWeapon",
+        Some(w_cls),
+        vec![ow_object::layout::PropertyDecl::new(
+            x.vm.space.names.intern("Spread"),
+            ow_object::layout::PropKind::Float,
+        )],
+    );
+    let sw_cls = x.vm.space.classes.by_path("WillowGame.ToySpreadWeapon").unwrap();
+    let sw = x.vm.space.alloc(sw_cls, "ToySpreadW", None, Origin::Runtime).unwrap();
+    let dmg_cls = x.vm.find_class("WillowGame.WillowDmgSource_Bullet").unwrap();
+    x.set(sw, "ProjectilesPerShot", Value::Int(3));
+    x.set(sw, "InstantHitDamage", Value::Float(100.0));
+    x.set(sw, "InstantHitDamageBaseValue", Value::Float(100.0));
+    x.set(sw, "InstantHitDamageTypes", Value::array(vec![Value::Class(Some(dmg_cls))]));
+    x.set(sw, "Spread", Value::Float(0.05));
+
+    // 1. Multi-pellet Bullet with Spread > 0: 3 pellets -> 6 spread RNG draws, 3 hits.
+    let rng_before = x.vm.rng.draws();
+    let mut seen_pellets = Vec::new();
+    let fired = fire_instant_shot(
+        &mut x.vm,
+        sw,
+        Some(bullet_mode),
+        Some(player),
+        Some(sw),
+        Some(player),
+        None,
+        |_vm, _| Ok(Some(ImpactRecord::new(Some(target), None, None))),
+        |_vm, idx, s| {
+            seen_pellets.push((idx, s.damage));
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(fired.pellets_fired, 3);
+    assert_eq!(fired.spread_draws, 6);
+    assert_eq!(x.vm.rng.draws() - rng_before, 6);
+    assert_eq!(seen_pellets, vec![(0, 100.0), (1, 100.0), (2, 100.0)]);
+
+    // 2. Absent firing mode -> 0 pellets, 0 spread draws, 0 hits.
+    let rng_before2 = x.vm.rng.draws();
+    let fired_none = fire_instant_shot(
+        &mut x.vm,
+        sw,
+        None,
+        Some(player),
+        Some(sw),
+        Some(player),
+        None,
+        |_vm, _| panic!("trace must not run when mode is None"),
+        |_vm, _, _| panic!("take_damage must not run when mode is None"),
+    )
+    .unwrap();
+    assert_eq!(fired_none.pellets_fired, 0);
+    assert_eq!(fired_none.spread_draws, 0);
+    assert_eq!(x.vm.rng.draws(), rng_before2);
+
+    // 3. HitScan trace-before-damage ordering: pellet 0 misses (even with InstantHitDamage = NaN -> no error!),
+    //    pellet 1 traces FIRST and sets InstantHitDamage = 77.0 inside trace -> pellet 1 deals 77.0!
+    let w_hs = x.weapon(2, 10.0, f32::NAN, &[], 1, 10);
+    let order: RefCell<Vec<String>> = RefCell::new(Vec::new());
+    let fired_hs = fire_instant_shot(
+        &mut x.vm,
+        w_hs,
+        Some(hitscan_mode),
+        Some(player),
+        Some(w_hs),
+        Some(player),
+        None,
+        |vm, idx| {
+            order.borrow_mut().push(format!("trace:{idx}"));
+            if idx == 0 {
+                Ok(None) // miss: InstantHitDamage (NaN!) is NEVER read!
+            } else {
+                // Mutate InstantHitDamage during trace to prove damage is read AFTER trace!
+                let cls = vm.space.heap.get(w_hs).unwrap().class;
+                let p = vm.space.prop(cls, "InstantHitDamage").unwrap();
+                vm.space.write(w_hs, PropAddr::scalar(p), Value::Float(77.0)).unwrap();
+                Ok(Some(ImpactRecord::new(Some(target), None, None)))
+            }
+        },
+        |_vm, idx, s| {
+            order.borrow_mut().push(format!("damage:{idx}:{}", s.damage));
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(fired_hs.pellets_fired, 2);
+    assert_eq!(fired_hs.outcomes.len(), 1);
+    assert_eq!(*order.borrow(), vec!["trace:0", "trace:1", "damage:1:77"]);
+}
+
+/// Sol r1 finding 2: mid-flight removal of an amp modifier (or mutation of `InstantHitDamage`) does NOT alter the
+/// damage of already-fired pellets!
+#[test]
+fn sol_r1_finding2_mid_flight_amp_removal_preserves_fired_pellet_damage() {
+    let mut x = ShotFx::new(ParityMode::Off);
+    let player = x.make("WillowGame.WillowPlayerPawn");
+    let target = x.make("Engine.ToyPlainActor");
+    let bullet_mode = x.firing_mode_obj(0, None);
+    // Player 4-pellet shotgun: base 100, PostAdd +200 amp -> 100 + 200/4 = 150 per pellet.
+    let amp = x.modifier(2, 200.0);
+    let w = x.weapon(4, 100.0, 300.0, &[amp], 1, 10);
+
+    // 1. Direct `plan_shot` -> remove amp mid-flight -> `process_instant_hit_bullet` still applies 150.0!
+    let fired_batch = plan_shot(&mut x.vm, w, Some(bullet_mode), Some(player)).unwrap().unwrap();
+    assert!((fired_batch.shot.damage - 150.0).abs() < 1e-6);
+
+    x.set(w, "InstantHitDamageModifierStack", Value::array(Vec::new()));
+    x.set(w, "InstantHitDamage", Value::Float(100.0));
+    let mut applied_direct = 0.0;
+    process_instant_hit_bullet(
+        &mut x.vm,
+        w,
+        Some(bullet_mode),
+        Some(&fired_batch.shot),
+        &ImpactRecord::new(Some(target), None, None),
+        Some(w),
+        Some(player),
+        Some(target),
+        None,
+        |_vm, s| {
+            applied_direct = s.damage;
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert!(
+        (applied_direct - 150.0).abs() < 1e-6,
+        "mid-flight amp removal must NOT alter fired pellet damage, got {applied_direct}"
+    );
+
+    // 2. Across pellets in `fire_instant_shot`: removing amp during pellet 0's TakeDamage preserves 150.0 on pellets 1..3!
+    let amp2 = x.modifier(2, 200.0);
+    let w2 = x.weapon(4, 100.0, 300.0, &[amp2], 1, 10);
+    let mut pellet_damages = Vec::new();
+    fire_instant_shot(
+        &mut x.vm,
+        w2,
+        Some(bullet_mode),
+        Some(player),
+        Some(w2),
+        Some(player),
+        None,
+        |_vm, _| Ok(Some(ImpactRecord::new(Some(target), None, None))),
+        |vm, idx, s| {
+            pellet_damages.push(s.damage);
+            if idx == 0 {
+                let cls = vm.space.heap.get(w2).unwrap().class;
+                let p_stack = vm.space.prop(cls, "InstantHitDamageModifierStack").unwrap();
+                let p_dmg = vm.space.prop(cls, "InstantHitDamage").unwrap();
+                vm.space.write(w2, PropAddr::scalar(p_stack), Value::array(Vec::new())).unwrap();
+                vm.space.write(w2, PropAddr::scalar(p_dmg), Value::Float(100.0)).unwrap();
+            }
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(pellet_damages, vec![150.0, 150.0, 150.0, 150.0]);
+}
+
+/// Sol r1 finding 3:
+/// (a) Explosion-override check refuses write-free BEFORE an `IDamageSurface` callback runs;
+/// (b) Missing `BehaviorKernel` refuses write-free BEFORE `IDamageSurface` and BEFORE `TakeDamage`;
+/// (c) `TakeDamage` shrinking `mode.ImpactResponses` does NOT break prepared behavior dispatch;
+/// (d) `GetDamageSurfaceTypeFromHit` mutating `mode.ImpactResponses` is observed cleanly on live re-read.
+#[test]
+fn sol_r1_finding3_impact_preflight_explosion_override_missing_kernel_and_stale_index() {
+    use std::cell::Cell;
+
+    let mut x = ShotFx::new_with_surface(ParityMode::Off, false);
+    let player = x.make("WillowGame.WillowPlayerPawn");
+    let surf_actor = x.make("WillowGame.ToySurfaceActor");
+    let plain_actor = x.make("Engine.ToyPlainActor");
+    let explode_beh = x.make("WillowGame.Behavior_Explode");
+    let resp_beh = x.make("Engine.ToyImpactBehavior");
+    let explosion_ov = x.make("WillowGame.ExplosionDefinition");
+    let mode = x.firing_mode_obj(0, None);
+    let w = x.weapon(1, 50.0, 50.0, &[], 1, 10);
+    let planned = plan_shot(&mut x.vm, w, Some(mode), Some(player)).unwrap().unwrap().shot;
+
+    let surface_calls = Rc::new(Cell::new(0u32));
+    let surface_mutates_responses = Rc::new(Cell::new(false));
+    let beh_calls = Rc::new(Cell::new(0u32));
+    {
+        let sc = surface_calls.clone();
+        let mut_r = surface_mutates_responses.clone();
+        let m_ref = mode;
+        let rb = resp_beh;
+        let r_sid = x.vm.space.classes.struct_by_path("WillowGame.FiringModeDefinition.BulletImpactEventData").unwrap();
+        let r_layout = x.vm.space.classes.struct_layout(r_sid).unwrap().clone();
+        let f_surf = r_layout.field(x.vm.space.names.find("DamageSurfaceType").unwrap()).unwrap().0 as usize;
+        let f_dis = r_layout.field(x.vm.space.names.find("bDisableRegularBulletDamage").unwrap()).unwrap().0 as usize;
+        let f_beh = r_layout.field(x.vm.space.names.find("Behaviors").unwrap()).unwrap().0 as usize;
+        let zero_r = r_layout.zero().clone();
+        let surf_fn = x
+            .vm
+            .find_function("WillowGame.ToySurfaceActor.GetDamageSurfaceTypeFromHit")
+            .unwrap();
+        x.vm.register_native_for(
+            surf_fn,
+            Rc::new(move |c: &mut ow_vm::api::NativeCall<'_>| {
+                sc.set(sc.get() + 1);
+                let _ = ow_core::rand::frand_f32(c.vm.rng.crt(ow_core::rand::CrtStream::FiringSpread));
+                if mut_r.get() {
+                    let mut row = zero_r.clone();
+                    if let Some(sv) = row.struct_mut() {
+                        sv.fields[f_surf] = Value::Byte(4);
+                        sv.fields[f_dis] = Value::Bool(true);
+                        sv.fields[f_beh] = Value::array(vec![Value::Object(Some(rb))]);
+                    }
+                    let cls = c.vm.space.heap.get(m_ref)?.class;
+                    let p = c.vm.space.prop(cls, "ImpactResponses").unwrap();
+                    c.vm.space.write(m_ref, PropAddr::scalar(p), Value::array(vec![row]))?;
+                }
+                Ok(Value::Byte(4))
+            }),
+        )
+        .unwrap();
+    }
+    for path in ["Engine.ToyImpactBehavior.ApplyBehavior", "WillowGame.Behavior_Explode.ApplyBehavior"] {
+        let bc = beh_calls.clone();
+        let f = x.vm.find_function(path).unwrap();
+        x.vm.register_native_for(
+            f,
+            Rc::new(move |_c: &mut ow_vm::api::NativeCall<'_>| {
+                bc.set(bc.get() + 1);
+                Ok(Value::None)
+            }),
+        )
+        .unwrap();
+    }
+
+    let hi = x.hit_info_val(4);
+    let imp_val = x.impact_val(Some(surf_actor), hi.clone());
+    let impact_surf = ImpactRecord::new(Some(surf_actor), Some(hi), Some(imp_val));
+
+    // (a) ExplosionOverrideDefinition != None with Behavior_Explode in ImpactResponses[0]: refuses write-free BEFORE
+    //     GetDamageSurfaceTypeFromHit runs (0 surface calls, 0 writes, 0 RNG draws)!
+    let r4_exp = x.impact_response_val(4, false, vec![explode_beh]);
+    x.set(mode, "ImpactResponses", Value::array(vec![r4_exp]));
+    x.set(mode, "ExplosionOverrideDefinition", Value::Object(Some(explosion_ov)));
+    let before = x.counters();
+    let err_ov = process_instant_hit_bullet(
+        &mut x.vm,
+        w,
+        Some(mode),
+        Some(&planned),
+        &impact_surf,
+        Some(w),
+        Some(player),
+        Some(surf_actor),
+        None,
+        |_, _| panic!("TakeDamage must not run"),
+    )
+    .unwrap_err();
+    assert!(matches!(err_ov, VmError::NotYet(ref n) if n.missing == Missing::NotRead), "{err_ov:?}");
+    assert_eq!(surface_calls.get(), 0, "surface callback must NOT run before explosion-override check");
+    assert_eq!(x.counters(), before, "zero writes/loads/RNG draws on explosion-override refusal");
+    x.set(mode, "ExplosionOverrideDefinition", Value::Object(None));
+
+    // (c) TakeDamage shrinks mode.ImpactResponses to []: prepared batches still run cleanly without stale-index error!
+    let r0_ok = x.impact_response_val(0, false, vec![resp_beh]);
+    x.set(mode, "ImpactResponses", Value::array(vec![r0_ok]));
+    beh_calls.set(0);
+    let out_shrink = process_instant_hit_bullet(
+        &mut x.vm,
+        w,
+        Some(mode),
+        Some(&planned),
+        &ImpactRecord::new(Some(plain_actor), None, None),
+        Some(w),
+        Some(player),
+        Some(plain_actor),
+        None,
+        |vm, _s| {
+            // Mutate/clear mode.ImpactResponses during TakeDamage!
+            let cls = vm.space.heap.get(mode).unwrap().class;
+            let p = vm.space.prop(cls, "ImpactResponses").unwrap();
+            vm.space.write(mode, PropAddr::scalar(p), Value::array(Vec::new())).unwrap();
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert!(out_shrink.regular_damage_applied);
+    assert_eq!(out_shrink.behavior_batches_run, 1);
+    assert_eq!(beh_calls.get(), 1, "prepared impact behavior batch must dispatch even if TakeDamage shrank ImpactResponses");
+
+    // (d) Surface callback mutates mode.ImpactResponses from [] to [surface 4, disable_regular=true, resp_beh]:
+    //     re-reading live ImpactResponses skips TakeDamage and runs resp_beh!
+    x.set(mode, "ImpactResponses", Value::array(Vec::new()));
+    surface_mutates_responses.set(true);
+    beh_calls.set(0);
+    let mut td_ran_d = false;
+    let out_mut = process_instant_hit_bullet(
+        &mut x.vm,
+        w,
+        Some(mode),
+        Some(&planned),
+        &impact_surf,
+        Some(w),
+        Some(player),
+        Some(surf_actor),
+        None,
+        |_, _| {
+            td_ran_d = true;
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert!(!td_ran_d, "live mutated ImpactResponses disabling regular damage must skip TakeDamage");
+    assert_eq!(out_mut.response_index, Some(0));
+    assert_eq!(out_mut.behavior_batches_run, 1);
+    assert_eq!(beh_calls.get(), 1);
+
+    // (b) Missing BehaviorKernel service: refuses write-free BEFORE surface callback and BEFORE TakeDamage!
+    let dir2 = std::env::temp_dir().join(format!("ow-combat-shot-nokernel-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir2);
+    let defs2 = DefStore::from_synthetic(
+        &dir2,
+        &[("Core.upk", &core_pkg()), ("Engine.upk", &engine_pkg()), ("WillowGame.upk", &willow_pkg())],
+        IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+    )
+    .unwrap();
+    let mut vm2 = Vm::new(ObjectSpace::new(), defs2, Rc::new(AttributeSystem::new_empty()), ParityMode::Off);
+    // Bind RunBehaviors directly WITHOUT installing ow_behavior::kernel::natives::Pack (no BehaviorKernel service!).
+    for path in [
+        "Core.AttributeModifier",
+        "Engine.BehaviorBase",
+        "Engine.ToyImpactBehavior",
+        "Engine.ToyPlainActor",
+        "WillowGame.WillowWeapon",
+        "WillowGame.FiringModeDefinition",
+        "WillowGame.WillowDmgSource_Bullet",
+        "WillowGame.WillowPlayerPawn",
+    ] {
+        vm2.find_class(path).unwrap();
+    }
+    vm2.find_function("Engine.BehaviorBase.RunBehaviors").unwrap();
+    vm2.find_function("Engine.ToyImpactBehavior.ApplyBehavior").unwrap();
+    bind_fn(&mut vm2, "Engine.BehaviorBase.RunBehaviors", |_| Ok(Value::None)).unwrap();
+    bind_fn(&mut vm2, "Engine.ToyImpactBehavior.ApplyBehavior", |_| Ok(Value::None)).unwrap();
+    let m2_cls = vm2.find_class("WillowGame.FiringModeDefinition").unwrap();
+    let m2 = ow_vm::interp::instantiate_from_defaults(&mut vm2, m2_cls).unwrap();
+    let b2_cls = vm2.find_class("Engine.ToyImpactBehavior").unwrap();
+    let b2 = ow_vm::interp::instantiate_from_defaults(&mut vm2, b2_cls).unwrap();
+    let p_any = vm2.space.prop(m2_cls, "OnAnyImpact").unwrap();
+    vm2.space.write(m2, PropAddr::scalar(p_any), Value::array(vec![Value::Object(Some(b2))])).unwrap();
+    let a2_cls = vm2.find_class("Engine.ToyPlainActor").unwrap();
+    let a2 = ow_vm::interp::instantiate_from_defaults(&mut vm2, a2_cls).unwrap();
+    let w2_cls = vm2.find_class("WillowGame.WillowWeapon").unwrap();
+    let w2 = ow_vm::interp::instantiate_from_defaults(&mut vm2, w2_cls).unwrap();
+    let d2_cls = vm2.find_class("WillowGame.WillowDmgSource_Bullet").unwrap();
+    let s2 = Shot {
+        damage: 10.0,
+        source: d2_cls,
+        damage_type: None,
+        parts: ShotParts::new(None, Some(w2)),
+        fire_type: 0,
+    };
+    let w_before = vm2.space.heap.committed_writes();
+    let mut td_ran_nk = false;
+    let err_nk = process_instant_hit_bullet(
+        &mut vm2,
+        w2,
+        Some(m2),
+        Some(&s2),
+        &ImpactRecord::new(Some(a2), None, None),
+        Some(w2),
+        None,
+        Some(a2),
+        None,
+        |_, _| {
+            td_ran_nk = true;
+            Ok(())
+        },
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err_nk, VmError::NotYet(ref n) if matches!(n.missing, Missing::LayerAbsent(_))),
+        "missing BehaviorKernel must refuse write-free with LayerAbsent, got {err_nk:?}"
+    );
+    assert!(!td_ran_nk, "missing BehaviorKernel must refuse BEFORE TakeDamage");
+    assert_eq!(vm2.space.heap.committed_writes(), w_before);
+    drop(vm2);
+    let _ = std::fs::remove_dir_all(&dir2);
+}
+
+/// Sol r1 finding 6: untaken branches must NOT refuse valid shots:
+/// (a) Valid `FiringModeDef.DamageTypeDefinition` succeeds even when `weapon.InstantHitDamageTypeDefinitions` was
+///     decode-skipped;
+/// (b) `InvManager.bInfiniteAmmo == true` succeeds with 0 writes even when `weapon.ShotCost` was decode-skipped.
+#[test]
+fn sol_r1_finding6_untaken_branches_skip_fallback_array_and_shot_cost() {
+    let dir = std::env::temp_dir().join(format!("ow-combat-shot-untaken-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let wg = {
+        let mut t = ScriptToy::with_imports(&[
+            "Class",
+            "ObjectProperty",
+            "BoolProperty",
+            "IntProperty",
+            "ArrayProperty",
+        ]);
+        let obj = t.class("Object", 0);
+        let dt_c = t.class("DamageTypeDefinition", obj);
+        let fm_c = t.class("FiringModeDefinition", obj);
+        t.prop("Object", fm_c, "DamageTypeDefinition", 0, dt_c);
+        let inv_c = t.class("InventoryManager", obj);
+        t.prop("Bool", inv_c, "bInfiniteAmmo", 0, 0);
+        let w_c = t.class("WillowWeapon", obj);
+        toy_array_of(&mut t, w_c, "InstantHitDamageTypeDefinitions", "Object", dt_c);
+        t.prop("Int", w_c, "ShotCost", 0, 0);
+        t.prop("Object", w_c, "InvManager", 0, inv_c);
+
+        // Export a weapon with BOTH `InstantHitDamageTypeDefinitions` and `ShotCost` decode-skipped!
+        let mut bad_w = ints(&[0]);
+        bad_w.extend_from_slice(&t.p.str_tag("InstantHitDamageTypeDefinitions", "corrupt"));
+        bad_w.extend_from_slice(&t.p.str_tag("ShotCost", "corrupt"));
+        bad_w.extend_from_slice(&t.none);
+        t.p.add_export(w_c, "Weapon_SkippedUntaken", bad_w);
+        t.build()
+    };
+    let defs = DefStore::from_synthetic(&dir, &[("WillowGame.upk", &wg)], IdentityPolicy::FirstInScanOrder, ParityMode::Off).unwrap();
+    let mut vm = Vm::new(ObjectSpace::new(), defs, Rc::new(AttributeSystem::new_empty()), ParityMode::Off);
+    let dt_c = vm.find_class("WillowGame.DamageTypeDefinition").unwrap();
+    let fm_c = vm.find_class("WillowGame.FiringModeDefinition").unwrap();
+    let inv_c = vm.find_class("WillowGame.InventoryManager").unwrap();
+    let w_c = vm.find_class("WillowGame.WillowWeapon").unwrap();
+    let dt = ow_vm::interp::instantiate_from_defaults(&mut vm, dt_c).unwrap();
+    let fm = ow_vm::interp::instantiate_from_defaults(&mut vm, fm_c).unwrap();
+    let inv = ow_vm::interp::instantiate_from_defaults(&mut vm, inv_c).unwrap();
+    let w = vm
+        .defs
+        .find(&mut vm.space, &ow_core::ObjectPath::parse("WillowGame.Weapon_SkippedUntaken").unwrap())
+        .unwrap()
+        .unwrap();
+
+    let p_dt = vm.space.prop(fm_c, "DamageTypeDefinition").unwrap();
+    vm.space.write(fm, PropAddr::scalar(p_dt), Value::Object(Some(dt))).unwrap();
+    let p_inf = vm.space.prop(inv_c, "bInfiniteAmmo").unwrap();
+    vm.space.write(inv, PropAddr::scalar(p_inf), Value::Bool(true)).unwrap();
+    let p_inv = vm.space.prop(w_c, "InvManager").unwrap();
+    vm.space.write(w, PropAddr::scalar(p_inv), Value::Object(Some(inv))).unwrap();
+
+    // (a) Taken firing-mode override returns `Some(dt)` without failing on skipped InstantHitDamageTypeDefinitions!
+    assert_eq!(damage_type_for_firing_mode(&vm, w, Some(fm)).unwrap(), Some(dt));
+    // Fallback branch (mode == None) DOES still refuse skipped InstantHitDamageTypeDefinitions!
+    let err_fb = damage_type_for_firing_mode(&vm, w, None).unwrap_err();
+    assert!(matches!(err_fb, VmError::NotYet(ref n) if n.missing == Missing::NotRead), "{err_fb:?}");
+
+    // (b) Infinite ammo returns Ok(0) without failing on skipped ShotCost!
+    let before_writes = vm.space.heap.committed_writes();
+    assert_eq!(consume_shot_ammo(&mut vm, w).unwrap(), 0);
+    assert_eq!(vm.space.heap.committed_writes(), before_writes);
+    // Finite ammo DOES still refuse skipped ShotCost!
+    vm.space.write(inv, PropAddr::scalar(p_inf), Value::Bool(false)).unwrap();
+    let err_cost = consume_shot_ammo(&mut vm, w).unwrap_err();
+    assert!(matches!(err_cost, VmError::NotYet(ref n) if n.missing == Missing::NotRead), "{err_cost:?}");
+
+    drop(vm);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Sol r1 finding 7: residency diagnostics in `hit/shot.rs` never panic on a foreign/out-of-range `NameId`.
+#[test]
+fn sol_r1_finding7_shot_residency_diagnostic_handles_foreign_name_id() {
+    let mut x = ShotFx::new(ParityMode::Off);
+    let w_cls = x.vm.find_class("WillowGame.WillowWeapon").unwrap();
+    let stand_in = x
+        .vm
+        .space
+        .alloc_stand_in(w_cls, "StandInW", ow_object::heap::Origin::Resource { package: 0, index: -1 })
+        .unwrap();
+    let mut foreign = ow_object::names::NameTable::new();
+    let mut foreign_id = ow_object::ids::NameId::NONE;
+    for i in 0..=x.vm.space.names.len() + 4 {
+        foreign_id = foreign.intern(&format!("ForeignShotX{i}X"));
+    }
+    assert!(x.vm.space.names.get(foreign_id).is_none());
+    x.vm.space.heap.get_mut(stand_in).unwrap().name = foreign_id;
+    let err = check_resident(&x.vm, stand_in, "test_foreign_name").unwrap_err();
+    assert!(
+        matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead && n.what.contains("unknown")),
+        "expected safe NotRead diagnostic without panic, got {err:?}"
+    );
 }

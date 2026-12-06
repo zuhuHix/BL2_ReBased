@@ -465,6 +465,24 @@ pub struct BulletImpactOutcome {
     pub behavior_batches_run: usize,
 }
 
+/// Result of [`fire_instant_shot`]: pellets fired, spread RNG draws taken, and per-pellet impact outcomes.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FiredInstantShot {
+    pub pellets_fired: i32,
+    pub spread_draws: usize,
+    pub outcomes: Vec<BulletImpactOutcome>,
+}
+
+/// Safe diagnostic name lookup: never panics on a foreign or out-of-range `NameId` (Sol r1 finding 7).
+fn safe_name(space: &ObjectSpace, id: ow_object::ids::NameId) -> String {
+    space
+        .names
+        .get(id)
+        .map(|s| s.into_owned())
+        .unwrap_or_else(|| format!("<unknown:{id:?}>"))
+}
+
 fn check_resident(vm: &Vm, o: ObjRef, what: &str) -> Result<(), VmError> {
     let space = &vm.space;
     let obj = space
@@ -472,7 +490,7 @@ fn check_resident(vm: &Vm, o: ObjRef, what: &str) -> Result<(), VmError> {
         .get(o)
         .map_err(|e| error(format!("{what}: object is not live ({e})")))?;
     let path = ow_attr::eval::class_path(space, o);
-    let label = format!("{path} {}", space.names.text(obj.name));
+    let label = format!("{path} {}", safe_name(space, obj.name));
     if vm.defs.is_unloaded(space, o) {
         return Err(NotYet::not_read(
             format!("{what}: {label} is an unloaded handle (a load is a write)"),
@@ -759,19 +777,20 @@ pub fn pellet_damage(
 
 /// `WillowWeapon.GetDamageTypeDefinitionForFiringMode(FiringModeDef)` (NATIVE_GUN_SHOTS_AND_DIALOG_GROUP.md §3.3,
 /// UNVERIFIED). Strictly read-only and load-free. Pure override:
-/// 1. `FiringModeDef.DamageTypeDefinition` when `mode` is `Some` and its field is non-None;
+/// 1. `FiringModeDef.DamageTypeDefinition` when `mode` is `Some` and its field is non-None (does NOT touch weapon
+///    fallback `InstantHitDamageTypeDefinitions` on the taken override branch; Sol r1 finding 6);
 /// 2. else `weapon.InstantHitDamageTypeDefinitions[0]` when non-empty (always index `0`, not `CurrentFireMode`);
 /// 3. else `None`.
 pub fn damage_type_for_firing_mode(vm: &Vm, weapon: ObjRef, mode: Option<ObjRef>) -> Result<Option<ObjRef>, VmError> {
     const WHAT: &str = "WillowWeapon.GetDamageTypeDefinitionForFiringMode";
     check_resident(vm, weapon, WHAT)?;
-    let defs = read_object_array(vm, weapon, "InstantHitDamageTypeDefinitions", WHAT)?;
     if let Some(mode) = mode {
         check_resident(vm, mode, WHAT)?;
         if let Some(dt) = read_scalar_object(vm, mode, "DamageTypeDefinition", WHAT)? {
             return Ok(Some(dt));
         }
     }
+    let defs = read_object_array(vm, weapon, "InstantHitDamageTypeDefinitions", WHAT)?;
     match defs.first() {
         Some(Value::Object(o)) => Ok(*o),
         Some(other) => Err(error(format!(
@@ -782,12 +801,18 @@ pub fn damage_type_for_firing_mode(vm: &Vm, weapon: ObjRef, mode: Option<ObjRef>
     }
 }
 
-/// Preflight for [`consume_shot_ammo`]: returns `Ok(None)` if infinite ammo (`bInfiniteAmmo == true`), or
-/// `Ok(Some((add_ammo_fn, shot_cost)))` after validating residency, scalar declarations, finite floats, and VM call
-/// entry (`check_call`) with zero writes/loads.
+/// Preflight for [`consume_shot_ammo`]: returns `Ok(None)` if infinite ammo (`bInfiniteAmmo == true`, without
+/// reading untaken `ShotCost` or `AddAmmo`; Sol r1 finding 6), or `Ok(Some((add_ammo_fn, shot_cost)))` after
+/// validating residency, scalar declarations, and VM call entry (`check_call`) with zero writes/loads.
 fn preflight_consume_ammo(vm: &Vm, weapon: ObjRef) -> Result<Option<(FuncId, i32)>, VmError> {
     const WHAT: &str = "WillowWeapon.ConsumeAmmo";
     check_resident(vm, weapon, WHAT)?;
+    if let Some(mgr) = read_scalar_object(vm, weapon, "InvManager", WHAT)? {
+        check_resident(vm, mgr, WHAT)?;
+        if read_scalar_bool(vm, mgr, "bInfiniteAmmo", WHAT)? {
+            return Ok(None);
+        }
+    }
     let space = &vm.space;
     let class = space.heap.get(weapon)?.class;
     let cost_p = scalar_prop(space, class, "ShotCost", WHAT, "an int", |k| {
@@ -798,12 +823,6 @@ fn preflight_consume_ammo(vm: &Vm, weapon: ObjRef) -> Result<Option<(FuncId, i32
         Value::Int(i) => *i,
         other => return Err(error(format!("{WHAT}: ShotCost holds {}, not an int", other.kind_name()))),
     };
-    if let Some(mgr) = read_scalar_object(vm, weapon, "InvManager", WHAT)? {
-        check_resident(vm, mgr, WHAT)?;
-        if read_scalar_bool(vm, mgr, "bInfiniteAmmo", WHAT)? {
-            return Ok(None);
-        }
-    }
     let state = space.heap.get(weapon)?.state;
     let f = match vm.find_loaded_method(class, "AddAmmo", state) {
         None => {
@@ -844,16 +863,45 @@ pub fn consume_shot_ammo(vm: &mut Vm, weapon: ObjRef) -> Result<i32, VmError> {
 /// - When `mode == Some(m)` in Off: resolves `FireType` (`Bullet` 0 or `HitScan` 3; `Beam`/`Rocket` -> `NotPorted`),
 ///   `ProjectilesPerShot` (0..N), per-pellet damage (`GetMultiProjectileDamage` for player multi-pellet `Bullet`, full
 ///   `InstantHitDamage` for AI, single-pellet, or `HitScan`), and pure-override `DamageTypeDefinition`.
-pub fn plan_shot(
-    vm: &mut Vm,
+/// Optional scalar `Spread` float/float-attribute on `weapon` (`0.0` when undeclared). Checks decode-skip taint and
+/// finiteness when declared.
+fn read_optional_spread(vm: &Vm, weapon: ObjRef, what: &str) -> Result<f64, VmError> {
+    let class = vm.space.heap.get(weapon)?.class;
+    if vm.space.prop(class, "Spread").is_none() {
+        return Ok(0.0);
+    }
+    read_scalar_float_finite(vm, weapon, "Spread", what)
+}
+
+/// Per-pellet spread perturbation draws when `Spread > 0.0` (2 uniform draws: azimuth + radial scale; 0 draws when
+/// `spread <= 0.0`).
+fn draw_pellet_spread(vm: &mut Vm, spread: f64) -> usize {
+    if spread > 0.0 {
+        let rng = vm.rng.crt(ow_core::rand::CrtStream::FiringSpread);
+        let _ = ow_core::rand::frand_f32(rng);
+        let _ = ow_core::rand::frand_f32(rng);
+        2
+    } else {
+        0
+    }
+}
+
+/// Validates and reads firing-mode & weapon fields needed for an Off instant shot WITHOUT evaluating damage yet (so
+/// `HitScan` can trace before reading `InstantHitDamage`; Sol r1 finding 1).
+struct ShotTemplate {
+    pellets: i32,
+    fire_type: usize,
+    source: ClassId,
+    damage_type: Option<ObjRef>,
+    parts: ShotParts,
+    spread: f64,
+}
+
+fn plan_shot_template(
+    vm: &Vm,
     weapon: ObjRef,
     mode: Option<ObjRef>,
-    shooter: Option<ObjRef>,
-) -> Result<Option<ShotBatch>, VmError> {
-    if vm.parity == ParityMode::Reference {
-        let s = reference_shot(vm, weapon, mode)?;
-        return Ok(Some(ShotBatch { pellets: 1, shot: s }));
-    }
+) -> Result<Option<ShotTemplate>, VmError> {
     const WHAT: &str = "combat shot";
     check_resident(vm, weapon, WHAT)?;
     let fire_mode = read_scalar_byte(vm, weapon, "CurrentFireMode", WHAT)?;
@@ -912,18 +960,144 @@ pub fn plan_shot(
             other => return Err(error(format!("{WHAT}: InstantHitDamageTypes holds {}, not an array", other.kind_name()))),
         }
     };
-    let damage = pellet_damage(vm, weapon, fire_type, projectiles, shooter)?;
-    let pellets = projectiles.max(0);
+    let spread = read_optional_spread(vm, weapon, WHAT)?;
+    Ok(Some(ShotTemplate {
+        pellets: projectiles.max(0),
+        fire_type,
+        source,
+        damage_type,
+        parts: ShotParts::new(impact, Some(weapon)),
+        spread,
+    }))
+}
+
+pub fn plan_shot(
+    vm: &mut Vm,
+    weapon: ObjRef,
+    mode: Option<ObjRef>,
+    shooter: Option<ObjRef>,
+) -> Result<Option<ShotBatch>, VmError> {
+    if vm.parity == ParityMode::Reference {
+        let s = reference_shot(vm, weapon, mode)?;
+        return Ok(Some(ShotBatch { pellets: 1, shot: s }));
+    }
+    let Some(tpl) = plan_shot_template(vm, weapon, mode)? else {
+        return Ok(None);
+    };
+    let damage = pellet_damage(vm, weapon, tpl.fire_type, tpl.pellets, shooter)?;
     Ok(Some(ShotBatch {
-        pellets,
+        pellets: tpl.pellets,
         shot: Shot {
             damage,
-            source,
-            damage_type,
-            parts: ShotParts::new(impact, Some(weapon)),
-            fire_type,
+            source: tpl.source,
+            damage_type: tpl.damage_type,
+            parts: tpl.parts,
+            fire_type: tpl.fire_type,
         },
     }))
+}
+
+/// Executes the Off `InstantFire` pellet loop for `weapon` and `mode` (Sol r1 finding 1; UNVERIFIED):
+/// - `mode == None` or `ProjectilesPerShot <= 0`: returns 0 pellets with 0 writes/hits.
+/// - `Bullet` (`fire_type == 0`): computes and stores fire-time per-pellet `Shot` ONCE before the loop (so mid-flight
+///   amp/weapon edits never alter already-fired pellets; Sol r1 finding 2), draws spread per pellet when `Spread > 0`,
+///   traces, and runs [`process_instant_hit_bullet`] with the stored fire-time `Shot`.
+/// - `HitScan` (`fire_type == 3`): per pellet, draws spread when `Spread > 0`, runs `trace_pellet` FIRST (skipping
+///   damage on a miss `Ok(None)`), and on a hit evaluates full `InstantHitDamage` and runs
+///   [`process_instant_hit_bullet`] (trace-before-damage ordering).
+#[allow(clippy::too_many_arguments)]
+pub fn fire_instant_shot(
+    vm: &mut Vm,
+    weapon: ObjRef,
+    mode: Option<ObjRef>,
+    shooter: Option<ObjRef>,
+    self_object: Option<ObjRef>,
+    instigator: Option<ObjRef>,
+    event_data: Option<Value>,
+    mut trace_pellet: impl FnMut(&mut Vm, i32) -> Result<Option<ImpactRecord>, VmError>,
+    mut take_damage: impl FnMut(&mut Vm, i32, &Shot) -> Result<(), VmError>,
+) -> Result<FiredInstantShot, VmError> {
+    if vm.parity != ParityMode::Off {
+        return Err(NotYet::not_read(
+            "fire_instant_shot is Off-only (Reference unchanged)",
+            RECORD_GUN_SHOTS,
+        )
+        .into());
+    }
+    let Some(tpl) = plan_shot_template(vm, weapon, mode)? else {
+        return Ok(FiredInstantShot {
+            pellets_fired: 0,
+            spread_draws: 0,
+            outcomes: Vec::new(),
+        });
+    };
+    if tpl.pellets <= 0 {
+        return Ok(FiredInstantShot {
+            pellets_fired: 0,
+            spread_draws: 0,
+            outcomes: Vec::new(),
+        });
+    }
+    // For Bullet shots, freeze fire-time per-pellet damage BEFORE the pellet loop so mid-flight changes never alter it.
+    let bullet_shot = if tpl.fire_type == 0 {
+        let damage = pellet_damage(vm, weapon, tpl.fire_type, tpl.pellets, shooter)?;
+        Some(Shot {
+            damage,
+            source: tpl.source,
+            damage_type: tpl.damage_type,
+            parts: tpl.parts,
+            fire_type: tpl.fire_type,
+        })
+    } else {
+        None
+    };
+
+    let before = Counters::read(vm);
+    let mut spread_draws = 0usize;
+    let mut outcomes = Vec::with_capacity(tpl.pellets as usize);
+    for pellet_idx in 0..tpl.pellets {
+        spread_draws += draw_pellet_spread(vm, tpl.spread);
+        let Some(impact) = trace_pellet(vm, pellet_idx)
+            .map_err(|e| after_counted_writes(vm, before, e))?
+        else {
+            continue;
+        };
+        let pellet_shot = match &bullet_shot {
+            Some(s) => s.clone(),
+            None => {
+                // HitScan (fire_type == 3): trace ran FIRST; now read full InstantHitDamage after the hit.
+                let damage = pellet_damage(vm, weapon, tpl.fire_type, tpl.pellets, shooter)
+                    .map_err(|e| after_counted_writes(vm, before, e))?;
+                Shot {
+                    damage,
+                    source: tpl.source,
+                    damage_type: tpl.damage_type,
+                    parts: tpl.parts,
+                    fire_type: tpl.fire_type,
+                }
+            }
+        };
+        let other = impact.hit_actor;
+        let out = process_instant_hit_bullet(
+            vm,
+            weapon,
+            mode,
+            Some(&pellet_shot),
+            &impact,
+            self_object,
+            instigator,
+            other,
+            event_data.clone(),
+            |vm, s| take_damage(vm, pellet_idx, s),
+        )
+        .map_err(|e| after_counted_writes(vm, before, e))?;
+        outcomes.push(out);
+    }
+    Ok(FiredInstantShot {
+        pellets_fired: tpl.pellets,
+        spread_draws,
+        outcomes,
+    })
 }
 
 /// `WillowWeapon.SharedFireAmmunition` -> `ConsumeAmmo` + `InstantFire` in `ParityMode::Off`
@@ -1270,6 +1444,193 @@ struct PreparedImpactBehaviors {
     batches: Vec<Vec<Value>>,
 }
 
+/// Read-only, load-free check of whether `hit_actor` implements `WillowGame.IDamageSurface`.
+fn actor_implements_damage_surface(vm: &Vm, hit_actor: Option<ObjRef>, what: &str) -> Result<bool, VmError> {
+    let Some(actor) = hit_actor else {
+        return Ok(false);
+    };
+    let class = vm.space.heap.get(actor)?.class;
+    let Some(iface) = vm.space.classes.by_path("WillowGame.IDamageSurface") else {
+        return Ok(false);
+    };
+    match vm.implements_read_only(class, iface)? {
+        Some(b) => Ok(b),
+        None => Err(NotYet::not_read(
+            format!(
+                "{what}: interface table of {} for IDamageSurface is not loaded (a load is a write)",
+                ow_attr::eval::class_path(&vm.space, actor)
+            ),
+            RECORD_GUN_SHOTS,
+        )
+        .into()),
+    }
+}
+
+/// Strictly read-only, load-free preflight of explicit candidate behavior batches (`raw_batches`), checking
+/// `Engine.BehaviorBase.RunBehaviors`, `BehaviorKernel` presence (`preflight_run_behaviors_counted`),
+/// `EventData` / `ImpactData` layout, `ExplosionOverrideDefinition` on `Behavior_Explode`, and every behavior's
+/// `ApplyBehavior` signature (Sol r1 finding 3).
+#[allow(clippy::too_many_arguments)]
+fn preflight_behavior_batches(
+    vm: &Vm,
+    mode: ObjRef,
+    raw_batches: Vec<Vec<Value>>,
+    impact_value: Option<&Value>,
+    self_object: Option<ObjRef>,
+    instigator: Option<ObjRef>,
+    other: Option<ObjRef>,
+    event_data: Option<&Value>,
+    what: &str,
+) -> Result<Option<PreparedImpactBehaviors>, VmError> {
+    if raw_batches.is_empty() {
+        return Ok(None);
+    }
+    let space = &vm.space;
+    // Locate BehaviorBase.RunBehaviors load-free.
+    let Some(base_cls) = space.classes.by_path("Engine.BehaviorBase") else {
+        return Err(NotYet::not_read(
+            format!("{what}: Engine.BehaviorBase is not loaded (a load is a write)"),
+            RECORD_GUN_SHOTS,
+        )
+        .into());
+    };
+    let run_behaviors_fn = match vm.find_loaded_method(base_cls, "RunBehaviors", None) {
+        None => {
+            return Err(NotYet::not_read(
+                format!("{what}: code of Engine.BehaviorBase.RunBehaviors is not loaded (a load is a write)"),
+                RECORD_GUN_SHOTS,
+            )
+            .into());
+        }
+        Some(None) => return Err(error(format!("{what}: Engine.BehaviorBase has no RunBehaviors"))),
+        Some(Some(f)) => f,
+    };
+    if vm.function(run_behaviors_fn).and_then(|d| d.native_key.as_ref()).is_some() && !vm.is_bound_unaudited(run_behaviors_fn) {
+        return Err(NotYet::not_ported(
+            format!("{what}: Engine.BehaviorBase.RunBehaviors is unbound"),
+            RECORD_GUN_SHOTS,
+        )
+        .into());
+    }
+    let rb_params = vm
+        .function(run_behaviors_fn)
+        .map(|d| d.params.clone())
+        .ok_or_else(|| error(format!("{what}: RunBehaviors not in VM")))?;
+    if rb_params.len() < 5 {
+        return Err(error(format!("{what}: RunBehaviors has {} parameters, expected 5", rb_params.len())));
+    }
+    let PropKind::Struct(event_ty) = rb_params[4].kind else {
+        return Err(error(format!("{what}: RunBehaviors EventData parameter is not a struct")));
+    };
+    if let Some(ev) = event_data
+        && ev.as_struct().is_none_or(|s| s.ty != event_ty)
+    {
+        return Err(error(format!("{what}: EventData struct type does not match RunBehaviors parameter")));
+    }
+    let params_layout = validate_behavior_params_layout(space, event_ty, impact_value, what)?;
+    let rb_event_zero = checked_zero_value(&space.classes, &PropKind::Struct(event_ty), "RunBehaviors param 4", what)?;
+    for batch in &raw_batches {
+        vm.check_call(
+            run_behaviors_fn,
+            vec![
+                Value::array(batch.clone()),
+                Value::Object(self_object),
+                Value::Object(instigator),
+                Value::Object(other),
+                rb_event_zero.clone(),
+            ],
+        )?;
+    }
+    // Read mode.ExplosionOverrideDefinition if declared (cooked WillowGame.FiringModeDefinition.ExplosionOverrideDefinition).
+    let mode_cls = space.heap.get(mode)?.class;
+    let override_def = if space.prop(mode_cls, "ExplosionOverrideDefinition").is_some() {
+        read_scalar_object(vm, mode, "ExplosionOverrideDefinition", what)?
+    } else {
+        None
+    };
+
+    let mut batches = Vec::with_capacity(raw_batches.len());
+    for batch in raw_batches {
+        for entry in &batch {
+            let b = match entry {
+                Value::Object(Some(b)) => *b,
+                Value::Object(None) => continue,
+                other => {
+                    return Err(error(format!("{what}: behavior entry holds {}, not an object", other.kind_name())));
+                }
+            };
+            check_resident(vm, b, what)?;
+            if is_behavior_explode(space, b)? && override_def.is_some() {
+                // Cooked WillowGame.Behavior_Explode declares no ExplosionOverrideDefinition property (only
+                // Definition / OverrideActor / OverrideName / OverrideContext); do not invent a field or clobber
+                // Behavior_Explode.Definition when an override is present.
+                return Err(NotYet::not_read(
+                    format!(
+                        "{what}: Behavior_Explode explosion override target field is not a cooked property in WillowGame.upk"
+                    ),
+                    RECORD_GUN_SHOTS,
+                )
+                .into());
+            }
+            // Preflight ApplyBehavior load-free before dispatching.
+            let b_obj = space.heap.get(b)?;
+            let apply_fn = match vm.find_loaded_method(b_obj.class, "ApplyBehavior", b_obj.state) {
+                None => {
+                    return Err(NotYet::not_read(
+                        format!(
+                            "{what}: code of ApplyBehavior on {} is not loaded (a load is a write)",
+                            ow_attr::eval::class_path(space, b)
+                        ),
+                        RECORD_GUN_SHOTS,
+                    )
+                    .into());
+                }
+                Some(None) => {
+                    return Err(error(format!(
+                        "{what}: {} has no ApplyBehavior",
+                        ow_attr::eval::class_path(space, b)
+                    )));
+                }
+                Some(Some(f)) => f,
+            };
+            let apply_params = vm
+                .function(apply_fn)
+                .map(|d| d.params.clone())
+                .ok_or_else(|| error(format!("{what}: ApplyBehavior not in VM")))?;
+            if apply_params.len() < 5 {
+                return Err(error(format!("{what}: ApplyBehavior has {} parameters, expected 5", apply_params.len())));
+            }
+            let record_zero = checked_zero_value(&space.classes, &apply_params[1].kind, "ApplyBehavior param 1", what)?;
+            let event_zero = checked_zero_value(&space.classes, &apply_params[4].kind, "ApplyBehavior param 4", what)?;
+            vm.check_call(
+                apply_fn,
+                vec![
+                    Value::Object(self_object),
+                    record_zero,
+                    Value::Object(instigator),
+                    Value::Object(other),
+                    event_zero,
+                ],
+            )?;
+        }
+        // Check BehaviorKernel availability and kernel-info record requirements write-free BEFORE any callback or
+        // TakeDamage runs (Sol r1 finding 3).
+        ow_behavior::kernel::run::preflight_run_behaviors_counted(
+            vm,
+            &Value::array(batch.clone()),
+            self_object,
+            instigator,
+        )?;
+        batches.push(batch);
+    }
+    Ok(Some(PreparedImpactBehaviors {
+        run_behaviors_fn,
+        event_ty,
+        params_layout,
+        batches,
+    }))
+}
+
 /// Strictly read-only, load-free preflight for [`run_behaviors_for_impact`].
 #[allow(clippy::too_many_arguments)]
 fn preflight_impact_behaviors(
@@ -1284,7 +1645,6 @@ fn preflight_impact_behaviors(
 ) -> Result<Option<PreparedImpactBehaviors>, VmError> {
     const WHAT: &str = "FiringModeDefinition.RunBehaviorsForImpact";
     check_resident(vm, mode, WHAT)?;
-    let space = &vm.space;
     let on_any = read_object_array(vm, mode, "OnAnyImpact", WHAT)?;
     let responses = read_impact_responses(vm, mode, WHAT)?;
     let resp_behaviors = match response_index {
@@ -1305,144 +1665,57 @@ fn preflight_impact_behaviors(
     {
         raw_batches.push(rb);
     }
-    if raw_batches.is_empty() {
-        return Ok(None);
-    }
-    // Locate BehaviorBase.RunBehaviors load-free.
-    let Some(base_cls) = space.classes.by_path("Engine.BehaviorBase") else {
-        return Err(NotYet::not_read(
-            format!("{WHAT}: Engine.BehaviorBase is not loaded (a load is a write)"),
-            RECORD_GUN_SHOTS,
-        )
-        .into());
-    };
-    let run_behaviors_fn = match vm.find_loaded_method(base_cls, "RunBehaviors", None) {
-        None => {
-            return Err(NotYet::not_read(
-                format!("{WHAT}: code of Engine.BehaviorBase.RunBehaviors is not loaded (a load is a write)"),
-                RECORD_GUN_SHOTS,
-            )
-            .into());
-        }
-        Some(None) => return Err(error(format!("{WHAT}: Engine.BehaviorBase has no RunBehaviors"))),
-        Some(Some(f)) => f,
-    };
-    if vm.function(run_behaviors_fn).and_then(|d| d.native_key.as_ref()).is_some() && !vm.is_bound_unaudited(run_behaviors_fn) {
-        return Err(NotYet::not_ported(
-            format!("{WHAT}: Engine.BehaviorBase.RunBehaviors is unbound"),
-            RECORD_GUN_SHOTS,
-        )
-        .into());
-    }
-    let rb_params = vm
-        .function(run_behaviors_fn)
-        .map(|d| d.params.clone())
-        .ok_or_else(|| error(format!("{WHAT}: RunBehaviors not in VM")))?;
-    if rb_params.len() < 5 {
-        return Err(error(format!("{WHAT}: RunBehaviors has {} parameters, expected 5", rb_params.len())));
-    }
-    let PropKind::Struct(event_ty) = rb_params[4].kind else {
-        return Err(error(format!("{WHAT}: RunBehaviors EventData parameter is not a struct")));
-    };
-    if let Some(ev) = event_data
-        && ev.as_struct().is_none_or(|s| s.ty != event_ty)
-    {
-        return Err(error(format!("{WHAT}: EventData struct type does not match RunBehaviors parameter")));
-    }
-    let params_layout = validate_behavior_params_layout(space, event_ty, impact_value, WHAT)?;
-    let rb_event_zero = checked_zero_value(&space.classes, &PropKind::Struct(event_ty), "RunBehaviors param 4", WHAT)?;
-    for batch in &raw_batches {
-        vm.check_call(
-            run_behaviors_fn,
+    preflight_behavior_batches(
+        vm,
+        mode,
+        raw_batches,
+        impact_value,
+        self_object,
+        instigator,
+        other,
+        event_data,
+        WHAT,
+    )
+}
+
+/// Dispatches already-prepared impact behavior batches directly without re-reading `ImpactResponses` with a stale
+/// index (Sol r1 finding 3).
+#[allow(clippy::too_many_arguments)]
+fn dispatch_prepared_impact_behaviors(
+    vm: &mut Vm,
+    prepared: PreparedImpactBehaviors,
+    impact: &ImpactRecord,
+    self_object: Option<ObjRef>,
+    instigator: Option<ObjRef>,
+    other: Option<ObjRef>,
+    event_data: Option<Value>,
+) -> Result<usize, VmError> {
+    let packed_event = pack_impact_event_data(
+        vm,
+        prepared.event_ty,
+        prepared.params_layout.as_ref(),
+        event_data,
+        impact.impact_value.as_ref(),
+        "FiringModeDefinition.RunBehaviorsForImpact",
+    )?;
+    let before = Counters::read(vm);
+    let mut ran = 0usize;
+    for batch in prepared.batches {
+        vm.call(
+            prepared.run_behaviors_fn,
+            None,
             vec![
-                Value::array(batch.clone()),
+                Value::array(batch),
                 Value::Object(self_object),
                 Value::Object(instigator),
                 Value::Object(other),
-                rb_event_zero.clone(),
+                packed_event.clone(),
             ],
-        )?;
+        )
+        .map_err(|e| after_counted_writes(vm, before, e))?;
+        ran += 1;
     }
-    // Read mode.ExplosionOverrideDefinition if declared (cooked WillowGame.FiringModeDefinition.ExplosionOverrideDefinition).
-    let mode_cls = space.heap.get(mode)?.class;
-    let override_def = if space.prop(mode_cls, "ExplosionOverrideDefinition").is_some() {
-        read_scalar_object(vm, mode, "ExplosionOverrideDefinition", WHAT)?
-    } else {
-        None
-    };
-
-    let mut batches = Vec::with_capacity(raw_batches.len());
-    for batch in raw_batches {
-        for entry in &batch {
-            let b = match entry {
-                Value::Object(Some(b)) => *b,
-                Value::Object(None) => continue,
-                other => {
-                    return Err(error(format!("{WHAT}: behavior entry holds {}, not an object", other.kind_name())));
-                }
-            };
-            check_resident(vm, b, WHAT)?;
-            if is_behavior_explode(space, b)? && override_def.is_some() {
-                // Cooked WillowGame.Behavior_Explode declares no ExplosionOverrideDefinition property (only
-                // Definition / OverrideActor / OverrideName / OverrideContext); do not invent a field or clobber
-                // Behavior_Explode.Definition when an override is present.
-                return Err(NotYet::not_read(
-                    format!(
-                        "{WHAT}: Behavior_Explode explosion override target field is not a cooked property in WillowGame.upk"
-                    ),
-                    RECORD_GUN_SHOTS,
-                )
-                .into());
-            }
-            // Preflight ApplyBehavior load-free before dispatching.
-            let b_obj = space.heap.get(b)?;
-            let apply_fn = match vm.find_loaded_method(b_obj.class, "ApplyBehavior", b_obj.state) {
-                None => {
-                    return Err(NotYet::not_read(
-                        format!(
-                            "{WHAT}: code of ApplyBehavior on {} is not loaded (a load is a write)",
-                            ow_attr::eval::class_path(space, b)
-                        ),
-                        RECORD_GUN_SHOTS,
-                    )
-                    .into());
-                }
-                Some(None) => {
-                    return Err(error(format!(
-                        "{WHAT}: {} has no ApplyBehavior",
-                        ow_attr::eval::class_path(space, b)
-                    )));
-                }
-                Some(Some(f)) => f,
-            };
-            let apply_params = vm
-                .function(apply_fn)
-                .map(|d| d.params.clone())
-                .ok_or_else(|| error(format!("{WHAT}: ApplyBehavior not in VM")))?;
-            if apply_params.len() < 5 {
-                return Err(error(format!("{WHAT}: ApplyBehavior has {} parameters, expected 5", apply_params.len())));
-            }
-            let record_zero = checked_zero_value(&space.classes, &apply_params[1].kind, "ApplyBehavior param 1", WHAT)?;
-            let event_zero = checked_zero_value(&space.classes, &apply_params[4].kind, "ApplyBehavior param 4", WHAT)?;
-            vm.check_call(
-                apply_fn,
-                vec![
-                    Value::Object(self_object),
-                    record_zero,
-                    Value::Object(instigator),
-                    Value::Object(other),
-                    event_zero,
-                ],
-            )?;
-        }
-        batches.push(batch);
-    }
-    Ok(Some(PreparedImpactBehaviors {
-        run_behaviors_fn,
-        event_ty,
-        params_layout,
-        batches,
-    }))
+    Ok(ran)
 }
 
 fn check_struct_defined(
@@ -1520,42 +1793,21 @@ pub fn run_behaviors_for_impact(
     else {
         return Ok(0);
     };
-    let packed_event = pack_impact_event_data(
-        vm,
-        prepared.event_ty,
-        prepared.params_layout.as_ref(),
-        event_data,
-        impact.impact_value.as_ref(),
-        "FiringModeDefinition.RunBehaviorsForImpact",
-    )?;
-    let before = Counters::read(vm);
-    let mut ran = 0usize;
-    for batch in prepared.batches {
-        vm.call(
-            prepared.run_behaviors_fn,
-            None,
-            vec![
-                Value::array(batch),
-                Value::Object(self_object),
-                Value::Object(instigator),
-                Value::Object(other),
-                packed_event.clone(),
-            ],
-        )
-        .map_err(|e| after_counted_writes(vm, before, e))?;
-        ran += 1;
-    }
-    Ok(ran)
+    dispatch_prepared_impact_behaviors(vm, prepared, impact, self_object, instigator, other, event_data)
 }
 
 /// `WillowWeapon.ProcessInstantHitBullet` impact-response & behavior orchestration in `ParityMode::Off`
 /// (NATIVE_GUN_SHOTS_AND_DIALOG_GROUP.md §§3.3, 4.2, UNVERIFIED):
 /// 1. Early return when `mode == None` (no `TakeDamage`, no behaviors);
-/// 2. Computes `surface = GetDamageSurfaceTypeFromImpact(Impact)` and `idx = GetImpactResponseIndex(surface)`;
-/// 3. Preflights `RunBehaviorsForImpact` and shot parameters before any write;
+/// 2. When `impact.hit_actor` implements `WillowGame.IDamageSurface`, preflights all candidate behavior batches
+///    (`OnAnyImpact` + `ImpactResponses`, including `ExplosionOverrideDefinition` and `BehaviorKernel`) BEFORE
+///    invoking `GetDamageSurfaceTypeFromHit`, then re-reads live `ImpactResponses` after the surface callback
+///    (Sol r1 finding 3);
+/// 3. Uses the stored fire-time `fired_shot` without re-reading live weapon/amp state (Sol r1 finding 2);
 /// 4. Skips `TakeDamage` when `ImpactResponses[idx].bDisableRegularBulletDamage` is true; otherwise invokes
-///    `take_damage(vm, &shot)` using `GetDamageTypeDefinitionForFiringMode(mode)` and `bSuppressImpactEffects`;
-/// 5. Unconditionally invokes `RunBehaviorsForImpact(idx, Impact, ...)`.
+///    `take_damage(vm, stored_shot)`;
+/// 5. Dispatches the already-prepared behavior batches directly (no stale `response_index` re-read after `TakeDamage`;
+///    Sol r1 finding 3).
 ///
 /// In `ParityMode::Reference`, delegates to [`reference_shot`] (keeping all existing `NotRead` refusals unchanged).
 #[allow(clippy::too_many_arguments)]
@@ -1563,7 +1815,7 @@ pub fn process_instant_hit_bullet(
     vm: &mut Vm,
     weapon: ObjRef,
     mode: Option<ObjRef>,
-    shooter: Option<ObjRef>,
+    fired_shot: Option<&Shot>,
     impact: &ImpactRecord,
     self_object: Option<ObjRef>,
     instigator: Option<ObjRef>,
@@ -1591,21 +1843,74 @@ pub fn process_instant_hit_bullet(
     };
     const WHAT: &str = "ProcessInstantHitBullet";
     check_resident(vm, mode, WHAT)?;
-    let responses = read_impact_responses(vm, mode, WHAT)?;
+    if let Some(s) = fired_shot
+        && !s.damage.is_finite()
+    {
+        return Err(error(format!("{WHAT}: stored pellet damage is not finite")));
+    }
+    let on_any_initial = read_object_array(vm, mode, "OnAnyImpact", WHAT)?;
+    let responses_initial = read_impact_responses(vm, mode, WHAT)?;
+    let has_surface_cb = actor_implements_damage_surface(vm, impact.hit_actor, WHAT)?;
+
+    // When a surface callback will run, preflight ALL candidate behavior batches (OnAnyImpact + every ImpactResponses
+    // entry, including ExplosionOverrideDefinition and BehaviorKernel) BEFORE calling GetDamageSurfaceTypeFromHit
+    // so predictable refusals happen strictly write-free (Sol r1 finding 3).
+    if has_surface_cb {
+        let mut all_candidates = Vec::new();
+        if on_any_initial.iter().any(|v| object_of(v).is_some()) {
+            all_candidates.push(on_any_initial);
+        }
+        for r in &responses_initial {
+            if r.behaviors.iter().any(|v| object_of(v).is_some()) {
+                all_candidates.push(r.behaviors.clone());
+            }
+        }
+        let _ = preflight_behavior_batches(
+            vm,
+            mode,
+            all_candidates,
+            impact.impact_value.as_ref(),
+            self_object,
+            instigator,
+            other,
+            event_data.as_ref(),
+            WHAT,
+        )?;
+    }
+
     let before = Counters::read(vm);
-    let surface = damage_surface_type_from_impact(vm, impact.hit_actor, impact.hit_info.as_ref())
-        .map_err(|e| after_counted_writes(vm, before, e))?;
-    let response_index = responses.iter().position(|r| r.damage_surface_type == surface);
-    let disable_regular = response_index.is_some_and(|i| responses[i].disable_regular_bullet_damage);
-    // Preflight both shot resolution (when regular damage will run) and behavior dispatch before any write.
-    let planned_shot = if disable_regular {
+    let surface = if has_surface_cb {
+        damage_surface_type_from_impact(vm, impact.hit_actor, impact.hit_info.as_ref())
+            .map_err(|e| after_counted_writes(vm, before, e))?
+    } else {
+        SURFACE_DEFAULT
+    };
+
+    // Re-read live ImpactResponses when a surface callback ran (it may have mutated mode.ImpactResponses).
+    let live_responses = if has_surface_cb {
+        read_impact_responses(vm, mode, WHAT).map_err(|e| after_counted_writes(vm, before, e))?
+    } else {
+        responses_initial
+    };
+    let response_index = live_responses.iter().position(|r| r.damage_surface_type == surface);
+    let disable_regular = response_index.is_some_and(|i| live_responses[i].disable_regular_bullet_damage);
+
+    // Keep the stored fire-time Shot (never recompute from live weapon/amp state; Sol r1 finding 2).
+    let shot_to_apply = if disable_regular {
         None
     } else {
-        plan_shot(vm, weapon, Some(mode), shooter)
-            .map_err(|e| after_counted_writes(vm, before, e))?
-            .map(|b| b.shot)
+        let Some(s) = fired_shot else {
+            return Err(after_counted_writes(
+                vm,
+                before,
+                error(format!("{WHAT}: missing fire-time stored Shot for regular bullet damage")),
+            ));
+        };
+        Some(s)
     };
-    let _ = preflight_impact_behaviors(
+
+    // Keep prepared behavior batches (never discard and re-index mode.ImpactResponses after TakeDamage; Sol r1 #3).
+    let prepared = preflight_impact_behaviors(
         vm,
         mode,
         response_index,
@@ -1616,23 +1921,19 @@ pub fn process_instant_hit_bullet(
         event_data.as_ref(),
     )
     .map_err(|e| after_counted_writes(vm, before, e))?;
-    let regular_damage_applied = if let Some(s) = planned_shot {
-        take_damage(vm, &s).map_err(|e| after_counted_writes(vm, before, e))?;
+
+    let regular_damage_applied = if let Some(s) = shot_to_apply {
+        take_damage(vm, s).map_err(|e| after_counted_writes(vm, before, e))?;
         true
     } else {
         false
     };
-    let behavior_batches_run = run_behaviors_for_impact(
-        vm,
-        mode,
-        response_index,
-        impact,
-        self_object,
-        instigator,
-        other,
-        event_data,
-    )
-    .map_err(|e| after_counted_writes(vm, before, e))?;
+    let behavior_batches_run = if let Some(prepared) = prepared {
+        dispatch_prepared_impact_behaviors(vm, prepared, impact, self_object, instigator, other, event_data)
+            .map_err(|e| after_counted_writes(vm, before, e))?
+    } else {
+        0
+    };
     Ok(BulletImpactOutcome {
         surface,
         response_index,

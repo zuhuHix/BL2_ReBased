@@ -2610,10 +2610,7 @@ impl Run {
         shot: hit::ShotParts,
         row: &str,
     ) -> Result<String, VmError> {
-        let (pawn, row_class, level) = {
-            let s = &self.pawns[index];
-            (s.enemy.pawn, s.row_class.clone(), s.level)
-        };
+        let pawn = self.pawns[index].enemy.pawn;
         let bridge = self.bridge.clone();
         let vm = &mut self.world.vm;
         let (pool_before, level_before) = match &bridge {
@@ -2652,6 +2649,23 @@ impl Run {
                 res?
             }
         };
+        self.record_player_hit(index, report, pool_before, level_before, row)
+    }
+
+    /// Records kills, rows, loot, and down-state JSON after one player hit on `self.pawns[index]`.
+    pub(super) fn record_player_hit(
+        &mut self,
+        index: usize,
+        report: HitReport,
+        pool_before: f32,
+        level_before: i32,
+        row: &str,
+    ) -> Result<String, VmError> {
+        let (pawn, row_class, level) = {
+            let s = &self.pawns[index];
+            (s.enemy.pawn, s.row_class.clone(), s.level)
+        };
+        let bridge = self.bridge.clone();
         let vm = &mut self.world.vm;
         // The kills this hit made (the experience natives record them): one row per kill, the credit being what the
         // bridge player's pool gained.

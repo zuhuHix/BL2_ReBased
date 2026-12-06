@@ -1197,4 +1197,148 @@ mod r2_overflow_and_duplicate_tests {
             assert!(enable_headless_pool_overflow_warning(&mut ref_fx.world.vm).is_err());
         });
     }
+
+    /// Sol r1 Finding 5:
+    /// (a) a decode-skipped `ResourcePools` array on the starting-values class refuses write-free `NotRead` BEFORE
+    ///     deleting existing pools on an authoritative manager;
+    /// (b) non-authoritative or absent/unspawnable managers do NOT eagerly load cold pool definition handles.
+    #[test]
+    fn sol_r1_finding5_skipped_resource_pools_preserves_pools_and_non_authoritative_skips_cold_loads() {
+        run(|| {
+            use ow_package::testkit::PackageBuilder;
+
+            let dir = std::env::temp_dir().join(format!(
+                "ow-pool-f5-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            let engine_bytes = overflow_engine();
+            let starting_bytes = {
+                let mut p = PackageBuilder::new_empty();
+                let engine = p.add_import("Core", "Package", 0, "Engine");
+                let char_cls = p.add_import("Core", "Class", engine, "CharacterClass");
+                let def_cls = p.add_import("Core", "Class", engine, "ResourcePoolDefinition");
+                let none = p.none();
+
+                // Cold pool definition export (remains unloaded unless eagerly touched).
+                let mut def_body = ints(&[0]);
+                def_body.extend_from_slice(&none);
+                let cold_def = p.add_export(def_cls, "ColdPoolDef", def_body);
+
+                // CharacterClass whose ResourcePools tag is malformed (count=1, 1 trailing byte) -> decode-skipped.
+                let mut skipped_body = ints(&[0]);
+                skipped_body.extend(p.tag("ResourcePools", "ArrayProperty", &[1, 0, 0, 0, 0xFF]));
+                skipped_body.extend_from_slice(&none);
+                p.add_export(char_cls, "SkippedClass", skipped_body);
+
+                // CharacterClass referencing the cold pool definition in both ResourcePools and AccuracyPoolDefinition.
+                let mut cold_body = ints(&[0]);
+                cold_body.extend(p.array_tag("ResourcePools", 1, &ints(&[cold_def])));
+                cold_body.extend(p.object_tag("AccuracyPoolDefinition", cold_def));
+                cold_body.extend_from_slice(&none);
+                p.add_export(char_cls, "ColdClass", cold_body);
+
+                p.build()
+            };
+            let defs = DefStore::from_synthetic(
+                &dir,
+                &[("Engine.upk", &engine_bytes), ("GD_Starting.upk", &starting_bytes)],
+                IdentityPolicy::FirstInScanOrder,
+                ParityMode::Off,
+            )
+            .unwrap();
+            let vm = Vm::new(ObjectSpace::new(), defs, Rc::new(AttributeSystem::new_empty()), ParityMode::Off);
+            let snapshot = BalanceSnapshot::new(
+                Playthrough::NORMAL,
+                OpLevel::NONE,
+                PlayerCount::SINGLE,
+                ExpLevel::new(1),
+                GameStage(1),
+                AwesomeLevel::new(0),
+                LevelCapUpgrades::ALL,
+            )
+            .unwrap();
+            let mut world = World::new(vm, BalanceState::new(snapshot), &[&crate::hit::Pack]).unwrap();
+            let _dir = crate::run::tests::Dir(dir);
+            let wi_cls = world.vm.find_class("Engine.WorldInfo").unwrap();
+            let wi = ow_vm::interp::instantiate_from_defaults(&mut world.vm, wi_cls).unwrap();
+            world.actors().borrow_mut().place_world_info(wi).unwrap();
+            let mgr_cdo = world.vm.defs.class_default(&mut world.vm.space, "Engine.ResourcePoolManager").unwrap();
+            set_required(&mut world.vm, mgr_cdo, "Role", Value::Byte(ROLE_AUTHORITY), "test").unwrap();
+
+            // (a) Skipped ResourcePools must refuse write-free BEFORE deleting existing pools.
+            let ctrl_cls = world.vm.find_class("Engine.Controller").unwrap();
+            let mgr_cls = world.vm.find_class("Engine.ResourcePoolManager").unwrap();
+            let pool_cls = world.vm.find_class("Engine.ResourcePool").unwrap();
+            let ctrl = ow_vm::interp::instantiate_from_defaults(&mut world.vm, ctrl_cls).unwrap();
+            let mgr = ow_vm::interp::instantiate_from_defaults(&mut world.vm, mgr_cls).unwrap();
+            let existing = ow_vm::interp::instantiate_from_defaults(&mut world.vm, pool_cls).unwrap();
+            set_required(&mut world.vm, ctrl, "Role", Value::Byte(ROLE_AUTHORITY), "test").unwrap();
+            set_required(&mut world.vm, mgr, "Role", Value::Byte(ROLE_AUTHORITY), "test").unwrap();
+            set_required(&mut world.vm, ctrl, "ResourcePoolManager", Value::Object(Some(mgr)), "test").unwrap();
+            let rp_mgr_prop = world.vm.space.prop(mgr_cls, "ResourcePools").unwrap();
+            world
+                .vm
+                .space
+                .write(mgr, PropAddr::element(rp_mgr_prop, 0), Value::Object(Some(existing)))
+                .unwrap();
+
+            let skipped_path = ow_core::ObjectPath::parse("GD_Starting.SkippedClass").unwrap();
+            let skipped_cls = world.vm.defs.find(&mut world.vm.space, &skipped_path).unwrap().unwrap();
+            let cc_cls = world.vm.space.heap.get(skipped_cls).unwrap().class;
+            let rp_cc_prop = world.vm.space.prop(cc_cls, "ResourcePools").unwrap();
+            assert!(
+                world.vm.defs.is_skipped_or_inherited(&world.vm.space, skipped_cls, rp_cc_prop),
+                "fixture must decode-skip ResourcePools"
+            );
+
+            let before_writes = world.vm.space.heap.committed_writes();
+            let err = apply_class_starting_values(&mut world.vm, ctrl, Some(skipped_cls)).unwrap_err();
+            match err {
+                VmError::NotYet(n) => {
+                    assert_eq!(n.missing, ow_core::Missing::NotRead, "{n:?}");
+                    assert!(!ow_core::notyet::is_partial_writes(&n.what), "must be write-free: {n}");
+                    assert!(n.what.contains("ResourcePools"), "{n}");
+                }
+                other => panic!("expected write-free NotRead on skipped ResourcePools, got {other:?}"),
+            }
+            assert_eq!(world.vm.space.heap.committed_writes(), before_writes, "zero writes on skipped ResourcePools");
+            let remaining = ow_world::pools::pools_of(&world.vm.space, mgr).unwrap();
+            assert_eq!(remaining, vec![(0, existing)], "existing pool must NOT be deleted");
+
+            // (b) Non-authoritative manager & absent/unspawnable manager must NOT eagerly load ColdPoolDef.
+            let cold_path = ow_core::ObjectPath::parse("GD_Starting.ColdClass").unwrap();
+            let cold_cls = world.vm.defs.find(&mut world.vm.space, &cold_path).unwrap().unwrap();
+            let cold_def = object(&mut world.vm, cold_cls, "AccuracyPoolDefinition").unwrap().unwrap();
+            assert!(world.vm.defs.is_unloaded(&world.vm.space, cold_def), "ColdPoolDef starts unloaded");
+
+            let non_auth_ctrl = ow_vm::interp::instantiate_from_defaults(&mut world.vm, ctrl_cls).unwrap();
+            let non_auth_mgr = ow_vm::interp::instantiate_from_defaults(&mut world.vm, mgr_cls).unwrap();
+            set_required(&mut world.vm, non_auth_ctrl, "Role", Value::Byte(1), "test").unwrap();
+            set_required(&mut world.vm, non_auth_mgr, "Role", Value::Byte(1), "test").unwrap();
+            set_required(&mut world.vm, non_auth_ctrl, "ResourcePoolManager", Value::Object(Some(non_auth_mgr)), "test")
+                .unwrap();
+
+            let loads_before = world.vm.defs.load_transitions() + world.vm.class_code_loads();
+            apply_class_starting_values(&mut world.vm, non_auth_ctrl, Some(cold_cls)).unwrap();
+            assert_eq!(
+                world.vm.defs.load_transitions() + world.vm.class_code_loads(),
+                loads_before,
+                "non-authoritative manager must not load ColdPoolDef"
+            );
+            assert!(world.vm.defs.is_unloaded(&world.vm.space, cold_def), "ColdPoolDef stays unloaded");
+
+            // Also test absent/unspawnable manager (controller Role = 1, ResourcePoolManager = None).
+            let absent_ctrl = ow_vm::interp::instantiate_from_defaults(&mut world.vm, ctrl_cls).unwrap();
+            set_required(&mut world.vm, absent_ctrl, "Role", Value::Byte(1), "test").unwrap();
+            let loads_before = world.vm.defs.load_transitions() + world.vm.class_code_loads();
+            apply_class_starting_values(&mut world.vm, absent_ctrl, Some(cold_cls)).unwrap();
+            assert_eq!(
+                world.vm.defs.load_transitions() + world.vm.class_code_loads(),
+                loads_before,
+                "absent/unspawnable manager must not load ColdPoolDef"
+            );
+            assert!(world.vm.defs.is_unloaded(&world.vm.space, cold_def), "ColdPoolDef still unloaded");
+        });
+    }
 }

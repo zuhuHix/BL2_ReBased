@@ -19,7 +19,11 @@ use crate::hit::shot::{self, WeaponParts};
 
 /// `ToyWeaponGame`: the toy classes.
 fn toy_weapon_game() -> Vec<u8> {
-    let mut t = ScriptToy::new(&["Byte", "Object", "Int", "Float", "Bool", "Class", "Array"]);
+    use ow_package::testkit::reflect::{toy_array_of, toy_struct};
+
+    let mut t = ScriptToy::new(&[
+        "Byte", "Object", "Int", "Float", "Bool", "Class", "Array", "Struct", "ScriptStruct",
+    ]);
     let engine = t.p.add_import("Core", "Package", 0, "Engine");
     let root = t.p.add_import("Core", "Class", engine, "Object");
     let prop = |t: &mut ScriptToy, kind: &str, owner: i32, name: &str| -> i32 {
@@ -37,6 +41,9 @@ fn toy_weapon_game() -> Vec<u8> {
     };
     let weapon = t.class("ToyWeapon", root);
     prop(&mut t, "Float", weapon, "InstantHitDamage");
+    prop(&mut t, "Float", weapon, "InstantHitDamageBaseValue");
+    array(&mut t, weapon, "InstantHitDamageModifierStack", "Object");
+    prop(&mut t, "Float", weapon, "Spread");
     prop(&mut t, "Int", weapon, "ProjectilesPerShot");
     prop(&mut t, "Byte", weapon, "CurrentFireMode");
     array(&mut t, weapon, "InstantHitDamageTypes", "Class");
@@ -55,7 +62,11 @@ fn toy_weapon_game() -> Vec<u8> {
     prop(&mut t, "Byte", mode, "FireType");
     prop(&mut t, "Object", mode, "DamageTypeDefinition");
     prop(&mut t, "Bool", mode, "bSuppressImpactEffects");
-    array(&mut t, mode, "ImpactResponses", "Int");
+    let resp_st = toy_struct(&mut t, mode, "BulletImpactEventData", None);
+    prop(&mut t, "Byte", resp_st, "DamageSurfaceType");
+    prop(&mut t, "Bool", resp_st, "bDisableRegularBulletDamage");
+    toy_array_of(&mut t, resp_st, "Behaviors", "Object", root);
+    toy_array_of(&mut t, mode, "ImpactResponses", "Struct", resp_st);
     array(&mut t, mode, "OnAnyImpact", "Object");
     t.class("ToyImpact", root);
     t.build()
@@ -99,7 +110,11 @@ fn toy_weapons() -> Vec<u8> {
     let bullet_mode = mode(&mut p, "Mode_Bullet", 0, Vec::new());
     let beam = mode(&mut p, "Mode_Beam", 1, Vec::new());
     let responses = {
-        let tag = p.array_tag("ImpactResponses", 1, &ints(&[3]));
+        let mut elem = Vec::new();
+        elem.extend(p.byte_tag("DamageSurfaceType", 0));
+        elem.extend(p.bool_tag("bDisableRegularBulletDamage", true));
+        elem.extend_from_slice(&p.none());
+        let tag = p.array_tag("ImpactResponses", 1, &elem);
         mode(&mut p, "Mode_Responses", 3, vec![tag])
     };
     let suppress = {
@@ -526,4 +541,87 @@ fn the_shot_helper_and_the_native_s_rule_agree_on_resident_parts() {
         let native_answer = rule(vm, p.barrel, p.elemental, Some(p.weapon_type), &mut resident).unwrap();
         assert_eq!(shot_answer, native_answer, "{elemental:?} {barrel:?}");
     }
+}
+
+/// Sol r1 Finding 1: end-to-end `fire:<pawn>` in `ParityMode::Off` executes multi-pellet `Bullet` shots (with spread
+/// draws and pellet loop), zero-pellet absent firing mode (`Type_NoMode`), `HitScan` (`Barrel_Suppress`), and
+/// `ImpactResponses` (`bDisableRegularBulletDamage = true` on `Barrel_Responses`), while `ParityMode::Reference` stays
+/// unchanged.
+#[test]
+fn sol_r1_finding1_fire_step_runs_multi_pellet_no_mode_hitscan_and_impact_responses_in_off() {
+    // 1. Multi-pellet Bullet shot (3 pellets, Spread = 0.05 -> 6 RNG draws, 3 hits landed).
+    let (mut run, _dir) = armed_run(ParityMode::Off);
+    run.apply("spawn:ToyPawns/Pawn_Toy:4");
+    run.apply("player:8");
+    let enemy = run.enemy(0).unwrap();
+    set(&mut run.world().vm, enemy.mind, "AIComponent", Value::Object(None)).unwrap();
+    let weapon = toy_weapon(&mut run, 25.0);
+    {
+        let vm = &mut run.world().vm;
+        set(vm, weapon, "ProjectilesPerShot", Value::Int(3)).unwrap();
+        set(vm, weapon, "InstantHitDamageBaseValue", Value::Float(10.0)).unwrap();
+        set(vm, weapon, "Spread", Value::Float(0.05)).unwrap();
+    }
+    let p = parts(&mut run, None, None);
+    run.hold_weapon(weapon, &p).unwrap();
+    let rng_before = run.world().vm.rng.draws();
+    run.apply("fire:0");
+    assert!(!run.failed(), "multi-pellet fire:0 must succeed: {}", run.report(0.0));
+    let rng_after = run.world().vm.rng.draws();
+    assert!(rng_after >= rng_before + 6, "3 pellets with Spread > 0 draw at least 6 RNG values");
+    let rep = run.report(0.0);
+    // 3 pellets -> 3 fire hit groups (fire.Toy.L4.1.*, .2.*, .3.*)
+    assert!(rep.contains("fire.Toy.L4.1.arriving"), "expected first pellet row in {rep}");
+    assert!(rep.contains("fire.Toy.L4.2.arriving"), "expected second pellet row in {rep}");
+    assert!(rep.contains("fire.Toy.L4.3.arriving"), "expected third pellet row in {rep}");
+
+    // 2. Absent firing mode (`Type_NoMode`): Off returns {"pellets":0} cleanly; Reference still refuses NotRead.
+    let (mut run_off, _dir_off) = armed_run(ParityMode::Off);
+    run_off.apply("spawn:ToyPawns/Pawn_Toy:4");
+    run_off.apply("player:8");
+    let enemy = run_off.enemy(0).unwrap();
+    set(&mut run_off.world().vm, enemy.mind, "AIComponent", Value::Object(None)).unwrap();
+    let w_off = toy_weapon(&mut run_off, 10.0);
+    let p_no_mode = parts_of(&mut run_off, "Type_NoMode", None, None);
+    run_off.hold_weapon(w_off, &p_no_mode).unwrap();
+    run_off.apply("fire:0");
+    assert!(!run_off.failed(), "no-mode fire:0 must succeed in Off: {}", run_off.report(0.0));
+    assert!(run_off.report(0.0).contains(r#""pellets":0"#));
+
+    let (mut run_ref, _dir_ref) = armed_run(ParityMode::Reference);
+    run_ref.apply("spawn:ToyPawns/Pawn_Toy:4");
+    run_ref.apply("player:8");
+    let w_ref = toy_weapon(&mut run_ref, 10.0);
+    let p_no_mode_ref = parts_of(&mut run_ref, "Type_NoMode", None, None);
+    run_ref.hold_weapon(w_ref, &p_no_mode_ref).unwrap();
+    run_ref.apply("fire:0");
+    assert!(run_ref.failed(), "Reference keeps refusing absent firing mode");
+
+    // 3. HitScan (`Barrel_Suppress`, FireType = 3, bSuppressImpactEffects = true) runs through fire:0 in Off.
+    let (mut run_hs, _dir_hs) = armed_run(ParityMode::Off);
+    run_hs.apply("spawn:ToyPawns/Pawn_Toy:4");
+    run_hs.apply("player:8");
+    let enemy = run_hs.enemy(0).unwrap();
+    set(&mut run_hs.world().vm, enemy.mind, "AIComponent", Value::Object(None)).unwrap();
+    let w_hs = toy_weapon(&mut run_hs, 10.0);
+    let p_hs = parts(&mut run_hs, None, Some("Barrel_Suppress"));
+    run_hs.hold_weapon(w_hs, &p_hs).unwrap();
+    run_hs.apply("fire:0");
+    assert!(!run_hs.failed(), "HitScan fire:0 must succeed in Off: {}", run_hs.report(0.0));
+    assert!(run_hs.report(0.0).contains("NotifyTakeHit damage=10"));
+
+    // 4. ImpactResponses (`Barrel_Responses`, surface 0 sets bDisableRegularBulletDamage = true): skips TakeDamage!
+    let (mut run_ir, _dir_ir) = armed_run(ParityMode::Off);
+    run_ir.apply("spawn:ToyPawns/Pawn_Toy:4");
+    run_ir.apply("player:8");
+    let enemy = run_ir.enemy(0).unwrap();
+    set(&mut run_ir.world().vm, enemy.mind, "AIComponent", Value::Object(None)).unwrap();
+    let w_ir = toy_weapon(&mut run_ir, 10.0);
+    let p_ir = parts(&mut run_ir, None, Some("Barrel_Responses"));
+    run_ir.hold_weapon(w_ir, &p_ir).unwrap();
+    run_ir.apply("fire:0");
+    let rep_ir = run_ir.report(0.0);
+    assert!(!run_ir.failed(), "ImpactResponses fire:0 must succeed in Off: {rep_ir}");
+    assert!(rep_ir.contains(r#""regular_damage_applied":false"#), "{rep_ir}");
+    assert!(!rep_ir.contains("NotifyTakeHit"), "bDisableRegularBulletDamage must skip TakeDamage: {rep_ir}");
 }

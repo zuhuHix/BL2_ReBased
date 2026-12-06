@@ -21,7 +21,7 @@
 use std::fmt::Write as _;
 
 use ow_attr::api::EvalCx;
-use ow_core::DetMap;
+use ow_core::{DetMap, ParityMode};
 use ow_core::fmt::{fmt_g, json_quote};
 use ow_items::ItemError;
 use ow_items::data::{WeaponSlot, parse_weapon_spec, weapon_definition_data};
@@ -31,8 +31,9 @@ use ow_vm::error::VmError;
 
 use super::Run;
 use crate::hit::access::{array, error, get, integer, label_of, number, object_of, path_of};
-use crate::hit::shot::{self, FIRE_TYPES, WeaponParts};
-use crate::hit::{self};
+use crate::hit::shot::{self, FIRE_TYPES, ImpactRecord, WeaponParts};
+use crate::hit::{self, HitReport};
+use super::player;
 
 /// An `ow-items` error as the step's error: a `NotYet` stays one.
 fn item_error(e: ItemError) -> VmError {
@@ -148,8 +149,104 @@ impl Run {
             ));
         };
         let index = self.pawn(parts[1])?;
-        let s = shot::shot(&mut self.world.vm, weapon, mode)?;
-        self.player_hit(index, s.damage, super::DamageTypeOf::Object(s.damage_type), s.source, s.parts, "fire")
+        if self.world.vm.parity == ParityMode::Reference {
+            let s = shot::shot(&mut self.world.vm, weapon, mode)?;
+            return self.player_hit(
+                index,
+                s.damage,
+                super::DamageTypeOf::Object(s.damage_type),
+                s.source,
+                s.parts,
+                "fire",
+            );
+        }
+        // Off (Sol r1 finding 1): route `fire:<pawn>` through the full Off multi-pellet / no-firing-mode /
+        // HitScan trace-before-damage / ImpactResponses + RunBehaviorsForImpact pipeline.
+        let mode = match mode {
+            Some(m) => Some(crate::hit::access::loaded(&mut self.world.vm, m)?),
+            None => None,
+        };
+        let target_pawn = self.pawns[index].enemy.pawn;
+        let bridge = self.bridge.clone();
+        let (shooter_controller, shooter_pawn) = match &bridge {
+            Some(b) => (b.player_controller(), self.bridge_pawn(&**b)?),
+            None => (self.players[0].controller, self.players[0].pawn),
+        };
+        let (pool_before, level_before) = match &bridge {
+            Some(b) => (b.experience_pool(), b.player_level(&self.world.vm)?),
+            None => (0.0, 0),
+        };
+        let mut pellet_reports: Vec<Result<HitReport, VmError>> = Vec::new();
+        let fired = shot::fire_instant_shot(
+            &mut self.world.vm,
+            weapon,
+            mode,
+            Some(shooter_pawn),
+            Some(weapon),
+            Some(shooter_controller),
+            None,
+            |_vm, _pellet_idx| Ok(Some(ImpactRecord::new(Some(target_pawn), None, None))),
+            |vm, _pellet_idx, s| {
+                let res = match &bridge {
+                    Some(_) => player::with_player_pawn(vm, shooter_controller, shooter_pawn, |vm, _| {
+                        hit::hit_with(
+                            vm,
+                            target_pawn,
+                            Some(shooter_controller),
+                            s.damage,
+                            s.damage_type,
+                            Some(s.source),
+                            s.parts,
+                        )
+                    }),
+                    None => hit::hit_with(
+                        vm,
+                        target_pawn,
+                        Some(shooter_controller),
+                        s.damage,
+                        s.damage_type,
+                        Some(s.source),
+                        s.parts,
+                    ),
+                };
+                match res {
+                    Ok(report) => {
+                        pellet_reports.push(Ok(report));
+                        Ok(())
+                    }
+                    Err(VmError::NotYet(n)) => Err(VmError::NotYet(n)),
+                    Err(e) if bridge.is_some() => {
+                        pellet_reports.push(Err(e));
+                        Ok(())
+                    }
+                    Err(e) => Err(e),
+                }
+            },
+        )?;
+        self.check_partial_commit_stop()?;
+        if fired.pellets_fired == 0 {
+            return Ok(r#"{"pellets":0}"#.to_string());
+        }
+        let mut last_json: Option<String> = None;
+        for entry in pellet_reports {
+            let report = match entry {
+                Ok(r) => r,
+                Err(e) => {
+                    self.script_error(&e);
+                    HitReport::default()
+                }
+            };
+            last_json = Some(self.record_player_hit(index, report, pool_before, level_before, "fire")?);
+        }
+        if let Some(json) = last_json {
+            Ok(json)
+        } else {
+            let batches: usize = fired.outcomes.iter().map(|o| o.behavior_batches_run).sum();
+            Ok(format!(
+                r#"{{"pellets":{},"regular_damage_applied":false,"behavior_batches_run":{batches}}}"#,
+                fired.pellets_fired
+            ))
+        }
     }
 }
 
