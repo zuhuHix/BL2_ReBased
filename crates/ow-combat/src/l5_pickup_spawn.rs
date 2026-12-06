@@ -304,21 +304,41 @@ fn zero_struct_checked(vm: &Vm, ty: StructId, what: &str) -> Result<Value, VmErr
 
 fn is_a(vm: &Vm, o: ObjRef, wanted: &str) -> Result<bool, VmError> {
     let mut cursor = Some(vm.space.heap.get(o)?.class);
-    let mut steps = 0usize;
-    while let Some(c) = cursor {
-        if steps >= 256 {
-            break;
-        }
-        steps += 1;
-        let Some(layout) = vm.space.classes.get_layout(c) else {
-            break;
+    for _ in 0..256 {
+        let Some(c) = cursor else {
+            return Ok(false);
+        };
+        let Some(layout) = vm.space.classes.get_layout(c).filter(|l| l.is_defined()) else {
+            return Err(NotYet::not_ported(
+                format!("{} has undefined class layout (a load is a write)", path_of(vm, o)),
+                RECORD_GAPS,
+            )
+            .into());
         };
         if layout.path().as_str().eq_ignore_ascii_case(wanted) {
             return Ok(true);
         }
         cursor = layout.super_class();
     }
-    Ok(false)
+    Err(NotYet::not_ported(
+        format!("{} class chain exceeded 256 links", path_of(vm, o)),
+        RECORD_GAPS,
+    )
+    .into())
+}
+
+fn check_not_skipped(vm: &Vm, o: ObjRef, prop: PropId, name: &str, what: &str) -> Result<(), VmError> {
+    let mut cur = Some(o);
+    for _ in 0..64 {
+        let Some(h) = cur else {
+            break;
+        };
+        if vm.defs.is_skipped_or_inherited(&vm.space, h, prop) {
+            return Err(NotYet::not_read(format!("{what}: {name} was skipped during decode"), RECORD_GAPS).into());
+        }
+        cur = vm.space.heap.get(h).ok().and_then(|obj| obj.archetype);
+    }
+    Ok(())
 }
 
 fn is_none_name(vm: &Vm, id: NameId) -> bool {
@@ -342,6 +362,7 @@ fn scalar_prop(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<(PropId, Pr
     if dim != 1 {
         return Err(bad(what, format!("{name} must be scalar (array_dim == 1), found {dim}")));
     }
+    check_not_skipped(vm, o, prop, name, what)?;
     Ok((prop, kind))
 }
 

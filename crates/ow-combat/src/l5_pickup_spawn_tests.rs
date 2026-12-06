@@ -2215,3 +2215,94 @@ fn class_checks_precede_residency_and_control_name_lookup() {
         Err(VmError::Script { .. })
     ));
 }
+
+/// Skip-guard hardening (#976): direct, cooked-archetype-inherited, and runtime-archetype-inherited decode skips on
+/// `DefinitionData` (`GetUniqueID`) and `WeaponPartBoneControllers` (`NotifyWeaponBoneControl`) refuse write-free with
+/// `Missing::NotRead`, and an undefined receiver class stub refuses write-free with `Missing::NotPorted`.
+#[test]
+fn decode_skipped_inventory_and_bone_control_properties_refuse_write_free() {
+    use ow_defs::identity::IdentityPolicy;
+    use ow_package::testkit::script::ScriptToy;
+    use ow_package::testkit::{Export, ints};
+
+    // 1. Undefined receiver class stub refuses write-free with `NotPorted`.
+    {
+        let mut fx = define_fixture(ParityMode::Off);
+        let undef_cls = fx.vm.space.classes.declare("Test.UndefinedInvStub").unwrap();
+        let wpn = alloc(&mut fx.vm, fx.weapon_c, "WpnUndef");
+        fx.vm.space.heap.get_mut(wpn).unwrap().class = undef_cls;
+        let before = marks(&fx.vm);
+        let ny = expect_not_yet(call(&mut fx.vm, INV_GET_UNIQUE_ID, Some(wpn), vec![]));
+        assert_eq!(ny.missing, Missing::NotPorted);
+        assert!(ny.what.contains("undefined class layout"), "{ny:?}");
+        assert_eq!(marks(&fx.vm), before);
+    }
+
+    // 2. Direct, cooked-archetype-inherited, and runtime-archetype-inherited decode skips via a synthetic UPK.
+    let mut t = ScriptToy::with_imports(&[
+        "Class",
+        "ScriptStruct",
+        "IntProperty",
+        "ByteProperty",
+        "ObjectProperty",
+        "ArrayProperty",
+        "StructProperty",
+    ]);
+    let object = t.class("Object", 0);
+    let def_data = ow_package::testkit::reflect::toy_struct(&mut t, object, "WeaponDefinitionData", None);
+    t.prop("Int", def_data, "UniqueId", 0, 0);
+    let bc_entry = ow_package::testkit::reflect::toy_struct(&mut t, object, "WeaponPartBoneController", None);
+    t.prop("Object", bc_entry, "BoneController", 0, object);
+    t.prop("Byte", bc_entry, "SourcePartType", 0, 0);
+    let wpn = t.class("WillowWeapon", object);
+    t.prop("Struct", wpn, "DefinitionData", 0, def_data);
+    let bc_elem = t.prop("Struct", 0, "BCElem", 0, bc_entry);
+    t.prop("Array", wpn, "WeaponPartBoneControllers", 0, bc_elem);
+
+    let mut bad_wpn = ints(&[0]);
+    bad_wpn.extend_from_slice(&t.p.str_tag("DefinitionData", "bad-type"));
+    bad_wpn.extend_from_slice(&t.p.str_tag("WeaponPartBoneControllers", "bad-type"));
+    bad_wpn.extend_from_slice(&t.none);
+    let skipped_wpn = t.p.add_export(wpn, "SkippedWeapon", bad_wpn);
+    let mut inh_pl = ints(&[0]);
+    inh_pl.extend_from_slice(&t.none);
+    let mut inh_exp = Export::new(wpn, "InheritedSkippedWeapon", inh_pl);
+    inh_exp.archetype = skipped_wpn;
+    t.p.add_export_with(inh_exp);
+
+    let bytes = t.build();
+    let dir = std::env::temp_dir().join(format!("ow-combat-l5-skip-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let defs = DefStore::from_synthetic(&dir, &[("WillowGame.upk", &bytes)], IdentityPolicy::FirstInScanOrder, ParityMode::Off).unwrap();
+    let mut vm = Vm::new(ObjectSpace::new(), defs, Rc::new(AttributeSystem::new_empty()), ParityMode::Off);
+    let wpn_cls = vm.find_class("WillowGame.WillowWeapon").unwrap();
+    let w_d = vm.defs.find(&mut vm.space, &ObjectPath::parse("WillowGame.SkippedWeapon").unwrap()).unwrap().unwrap();
+    let w_i = vm
+        .defs
+        .find(&mut vm.space, &ObjectPath::parse("WillowGame.InheritedSkippedWeapon").unwrap())
+        .unwrap()
+        .unwrap();
+    let w_rt = vm.instantiate(wpn_cls, "RuntimeSkippedWeapon").unwrap();
+    vm.space.heap.get_mut(w_rt).unwrap().archetype = Some(w_d);
+    let none_name = vm.space.names.intern("None");
+
+    for w in [w_d, w_i, w_rt] {
+        let before = marks(&vm);
+        match get_unique_id(&vm, w).unwrap_err() {
+            VmError::NotYet(ny) => {
+                assert_eq!(ny.missing, Missing::NotRead);
+                assert!(ny.what.contains("DefinitionData"), "{ny:?}");
+            }
+            other => panic!("expected NotRead on skipped DefinitionData, got {other:?}"),
+        }
+        match notify_weapon_bone_control(&mut vm, w, none_name, 0, 255).unwrap_err() {
+            VmError::NotYet(ny) => {
+                assert_eq!(ny.missing, Missing::NotRead);
+                assert!(ny.what.contains("WeaponPartBoneControllers"), "{ny:?}");
+            }
+            other => panic!("expected NotRead on skipped WeaponPartBoneControllers, got {other:?}"),
+        }
+        assert_eq!(marks(&vm), before);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -9,8 +9,10 @@ UNVERIFIED in the running game** until confirmed with a live `bl-sdk` session. `
 
 ### Decision
 
-Close every remaining runtime `NotRead` stop across `crates/ow-vm/src/interface_read_only.rs` (2 -> 0),
-`crates/ow-world/src/actors/instancing.rs` (10 call sites -> 0), and `crates/ow-combat/src/l5_pickup_spawn.rs` (3 -> 0):
+Close every prior runtime `NotRead` stop across `crates/ow-vm/src/interface_read_only.rs` (2 -> 0),
+`crates/ow-world/src/actors/instancing.rs` (10 call sites -> 0), and `crates/ow-combat/src/l5_pickup_spawn.rs` (3 -> 0),
+while wiring typed `NotRead` decode-skip guards via `DefStore::is_skipped_or_inherited` in `instancing.rs` and
+`l5_pickup_spawn.rs` and refusing undefined receiver class stubs with `NotPorted` in `l5_pickup_spawn::is_a`:
 
 1. **`crates/ow-vm/src/interface_read_only.rs` (2 -> 0):**
    - `plain_interface_read_only` (unresolved `CodeIndex` interface-table entry) and `refuse_unloaded` (unloaded or

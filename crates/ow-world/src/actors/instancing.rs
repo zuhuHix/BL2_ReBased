@@ -486,6 +486,7 @@ pub fn apply_plan(vm: &mut Vm, plan: &Plan, actor: ObjRef) -> Result<Vec<(ObjRef
     };
     for (o, slots) in updates {
         vm.space.heap.get_mut(o)?.slots = slots;
+        vm.space.heap.note_write();
     }
     Ok(pairs)
 }
@@ -582,6 +583,30 @@ fn is_cdo_obj(vm: &Vm, obj: &ow_object::heap::Object) -> bool {
     matches!(obj.origin, Origin::Default { .. }) || vm.space.names.text(obj.name).starts_with("Default__")
 }
 
+fn check_not_skipped(
+    vm: &Vm,
+    holder: ObjRef,
+    prop: ow_object::ids::PropId,
+    name: ow_object::ids::NameId,
+) -> Result<(), VmError> {
+    let mut cur = Some(holder);
+    for _ in 0..64 {
+        let Some(h) = cur else {
+            break;
+        };
+        if vm.defs.is_skipped_or_inherited(&vm.space, h, prop) {
+            let label = vm.space.names.text(name);
+            return Err(NotYet::not_read(
+                format!("Spawn: property {label} on {} was skipped during decode", describe(vm, holder)),
+                RECORD_GAPS,
+            )
+            .into());
+        }
+        cur = vm.space.heap.get(h).ok().and_then(|obj| obj.archetype);
+    }
+    Ok(())
+}
+
 /// Collects every object reference held by `holder`'s slots along with whether its declaring property has
 /// [`CPF_NEED_CTOR_LINK`] set (gaps section 2.4).
 fn collect_holder_refs(vm: &Vm, holder: ObjRef, out: &mut Vec<(ObjRef, bool)>) -> Result<(), VmError> {
@@ -593,6 +618,16 @@ fn collect_holder_refs(vm: &Vm, holder: ObjRef, out: &mut Vec<(ObjRef, bool)>) -
     })?;
     let mut covered = vec![false; obj.slots.len()];
     for (prop_id, decl) in props {
+        if matches!(
+            decl.kind,
+            PropKind::Object { .. }
+                | PropKind::Interface { .. }
+                | PropKind::Delegate
+                | PropKind::Array(_)
+                | PropKind::Struct(_)
+        ) {
+            check_not_skipped(vm, holder, prop_id, decl.name)?;
+        }
         let start = prop_id.slot as usize;
         let dim = usize::try_from(decl.array_dim).unwrap_or(0);
         let ctor_link = (decl.flags & CPF_NEED_CTOR_LINK) != 0;

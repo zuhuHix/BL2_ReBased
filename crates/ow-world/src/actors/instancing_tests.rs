@@ -412,7 +412,7 @@ fn collect_holder_refs_and_needs_repoint_propagate_layout_and_stale_errors() {
 }
 
 /// Hardening:
-/// 1. `ArrayProperty` carrying outer `CPF_NEED_CTOR_LINK` (as every cooked UE3 `TArray` does) with `inner_flags == 0`
+/// 1. `ArrayProperty` carrying outer `CPF_NEED_CTOR_LINK` (as every cooked UE3 dynamic array does) with `inner_flags == 0`
 ///    leaves non-component sub-objects shared, while `inner_flags` carrying `CPF_NEED_CTOR_LINK` instances them.
 /// 2. `apply_plan` stages all repoints before writing any slot, so a stale delegate on a copied component frees the
 ///    copies without leaving `actor` holding dangling references to the freed copies.
@@ -495,4 +495,57 @@ fn array_property_uses_inner_flags_and_apply_plan_repoints_atomically() {
         before_slots,
         "actor slots must remain untouched on repoint failure"
     );
+}
+
+/// Skip-guard hardening (#976): direct, cooked-archetype-inherited, and runtime-archetype-inherited decode skips on a
+/// template's reference-bearing `Components` property refuse write-free with `Missing::NotRead` in `plan_components`.
+#[test]
+fn decode_skipped_component_property_refuses_write_free() {
+    use ow_defs::identity::IdentityPolicy;
+    use ow_package::testkit::script::ScriptToy;
+    use ow_package::testkit::{Export, ints};
+
+    let mut t = ScriptToy::with_imports(&["Class", "ObjectProperty", "ArrayProperty"]);
+    let object = t.class("Object", 0);
+    let actor = t.class("Actor", object);
+    let comp_elem = t.prop("Object", 0, "CompElem", 0, object);
+    t.prop("Array", actor, "Components", 0, comp_elem);
+
+    let mut bad = ints(&[0]);
+    bad.extend_from_slice(&t.p.str_tag("Components", "bad-type"));
+    bad.extend_from_slice(&t.none);
+    let skipped = t.p.add_export(actor, "SkippedActorTpl", bad);
+    let mut inh_pl = ints(&[0]);
+    inh_pl.extend_from_slice(&t.none);
+    let mut inh_exp = Export::new(actor, "InheritedSkippedActorTpl", inh_pl);
+    inh_exp.archetype = skipped;
+    t.p.add_export_with(inh_exp);
+
+    let bytes = t.build();
+    let dir = std::env::temp_dir().join(format!("ow-world-inst-skip-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let defs = DefStore::from_synthetic(&dir, &[("Engine.upk", &bytes)], IdentityPolicy::FirstInScanOrder, ParityMode::Off).unwrap();
+    let mut vm = Vm::new(ObjectSpace::new(), defs, Rc::new(AttributeSystem::new_empty()), ParityMode::Off);
+    let actor_cls = vm.find_class("Engine.Actor").unwrap();
+    let tpl_d = vm.defs.find(&mut vm.space, &ow_core::ObjectPath::parse("Engine.SkippedActorTpl").unwrap()).unwrap().unwrap();
+    let tpl_i = vm
+        .defs
+        .find(&mut vm.space, &ow_core::ObjectPath::parse("Engine.InheritedSkippedActorTpl").unwrap())
+        .unwrap()
+        .unwrap();
+    let tpl_rt = vm.instantiate(actor_cls, "RuntimeSkippedTpl").unwrap();
+    vm.space.heap.get_mut(tpl_rt).unwrap().archetype = Some(tpl_d);
+
+    for tpl in [tpl_d, tpl_i, tpl_rt] {
+        let before = (vm.space.heap.committed_writes(), vm.defs.load_transitions());
+        match plan_components(&mut vm, tpl).unwrap_err() {
+            VmError::NotYet(ny) => {
+                assert_eq!(ny.missing, Missing::NotRead);
+                assert!(ny.what.contains("Components"), "{ny:?}");
+            }
+            other => panic!("expected NotRead on skipped Components, got {other:?}"),
+        }
+        assert_eq!((vm.space.heap.committed_writes(), vm.defs.load_transitions()), before);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }
