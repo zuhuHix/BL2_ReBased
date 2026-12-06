@@ -153,3 +153,15 @@ So after this native, link 8's next stops are, in order:
 2. The same with a corrosive (or shock) variant of the gun: expect that element's flash, and expect the hook on
    `AttributeExpressionEvaluator.Evaluate` to fire once per entry up to the first that passes, and no more.
 3. Read the weapon's `MuzzleFlashPSTemplate` after the build, and compare.
+
+## Read since (2026-12-05, decision `2026-12-05-119`)
+
+[NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md](NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md) section 6 records
+that both `EffectCollectionDefinition.GetParticleEffect` and `FlagExpressionEvaluator.Evaluate` perform zero direct
+`LoadObject` calls in native (`FlagExpressionEvaluator.Evaluate` walks `FlagChain` / `FlagDefinition` / `TimeSeconds`
+with `FlagChainOperator` short-circuiting per `NATIVE_FLAG_EXPRESSION_EVALUATE.md`); the 5 pure residency/code-load
+guards in `equip/particle_effect.rs` reclassify to `LayerAbsent`, while `particle_effect.rs:222`
+(`EVALUATOR_CHILDREN_NOT_PROVEN`) requires transitive residency and loaded-code preflight covering reachable flag-chain
+definitions, nested evaluators, context-resolver output objects, `ObjectFunctionFlagValueResolver` `FunctionCall` class
+code, and context flag providers — retaining the refusal wherever load-freedom cannot be established (analysis complete;
+runtime refusals remain on `main` awaiting implementation, `UNVERIFIED` in game).
