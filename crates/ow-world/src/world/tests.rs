@@ -858,6 +858,16 @@ fn package() -> Vec<u8> {
     // Review of #800, item 3: a base whose `Detach` is a native a test binds, to change the state the recheck reads.
     let hook = t.class("DetachHookActor", actor);
     native(&mut t, hook, "Detach", &[opt("Object", "Other", actor)], None, NATIVE);
+    // Lane IMPL-ACTOR-DESTROY-UNBASE-SETBASE (NATIVE_ACTOR_DESTROY_REENTRANT.md): Engine.DroppedPickup (in set_base::READ_CLASSES) with native BaseChange/Destroyed hooks, plus a bytecode self-recursing Destroyed() actor and a LostChild hook owner.
+    let reentrant = t.class("DroppedPickup", actor);
+    native(&mut t, reentrant, "BaseChange", &[], None, NATIVE);
+    native(&mut t, reentrant, "Destroyed", &[], None, NATIVE);
+    let loop_destroy = t.class("LoopDestroyActor", actor);
+    void(&mut t, loop_destroy, "Destroyed", &[], |_, a| {
+        a.stmt().final_function(ids.destroy, |_| {});
+    });
+    let lost_child_hook = t.class("LostChildHookOwner", actor);
+    native(&mut t, lost_child_hook, "LostChild", &[opt("Object", "Other", actor)], None, NATIVE);
     let stated = t.class("StatedActor", actor);
     void(&mut t, stated, "EndState", &[opt("Name", "NextStateName", 0)], |_, _| {});
     void(&mut t, stated, "Destroyed", &[], |_, a| note(a, &ids, 41));
@@ -1014,7 +1024,7 @@ fn fx_files(begin: bool, mode: ParityMode, core: bool) -> Fx {
         "Probe", "Dud", "Collider", "Halter", "Controller", "PlayerController", "WorldInfo", "Pawn", "GearboxMind", "WillowMind", "DoomedPawn",
 
         "Probe", "Dud", "Controller", "PlayerController", "WorldInfo", "Pawn", "GearboxMind", "WillowMind", "DoomedPawn",
-        "ListedPawn", "ListedOwner", "CollidingPawn", "StatedActor", "BusyStatedActor", "DetachHookActor",
+        "ListedPawn", "ListedOwner", "CollidingPawn", "StatedActor", "BusyStatedActor", "DetachHookActor", "DroppedPickup", "LoopDestroyActor", "LostChildHookOwner",
     ] {
         let cdo =
             w.vm.defs
@@ -1356,30 +1366,126 @@ fn callbacks_get_zeroed_parameters_and_static_actors_ignore_set_timer() {
     });
 }
 
+/// Gaps section 3.1-3.2 (UNVERIFIED in game): native `Actor.UpdateTimers` handles negative rates and `>= 2^31`
+/// looping overflow via signed `CVTTSS2SI` (`trunc_i32`) + signed `CallCount > 0`.
 #[test]
 fn a_due_timer_with_a_negative_rate_is_not_yet() {
     run(|| {
+        // 1. Non-loop negative rate with delta > 0: fires once and is removed (Count != 0.0).
         let mut x = fx();
         let p = x.spawn("Probe");
         x.set_timer(p, 0.05, false, "Pong", None);
         x.set_timer(p, -1.0, false, "Ping", None);
         assert_eq!(x.timer_rate(p, "Ping"), -1.0, "stored as given");
-        assert!(matches!(
-            missing(x.w.tick(0.1).unwrap_err()),
-            Missing::NotRead
-        ));
-        // Refused before the pass changed anything: Pong (first, due) neither grew nor fired.
-        assert_eq!(x.noted(p), Vec::<i32>::new());
-        assert_eq!(x.timer_count(p, "Pong"), 0.0);
-        // The same before step 1 for a loop that would come due more than i32::MAX times.
+        x.w.tick(0.1).unwrap();
+        assert_eq!(x.noted(p), vec![2, 1], "Pong and negative-rate non-loop Ping both fired once");
+        assert!(x.w.timers().borrow().of(p).is_empty(), "both non-loop timers removed");
+
+        // 2. Non-loop negative rate with delta == 0 (Count == 0.0 > -1.0): fires once and STAYS because Count == 0.0.
+        let mut x0 = fx();
+        let p0 = x0.spawn("Probe");
+        x0.set_timer(p0, -1.0, false, "Ping", None);
+        x0.w.tick(0.0).unwrap();
+        assert_eq!(x0.noted(p0), vec![1]);
+        assert_eq!(x0.timer_rate(p0, "Ping"), -1.0, "Count == 0.0 keeps the non-loop entry");
+        assert_eq!(x0.timer_count(p0, "Ping"), 0.0);
+
+        // 3. Looping negative rate (Count = 5.0, Rate = -2.0): CallCount = trunc_i32(-2.5) = -2 <= 0 -> 0 callbacks,
+        //    Count updated to 5.0 - (-2.0) * (-2.0) = 1.0, entry stays.
+        let mut xl = fx();
+        let pl = xl.spawn("Probe");
+        xl.set_timer(pl, -2.0, true, "Ping", None);
+        xl.w.tick(5.0).unwrap();
+        assert_eq!(xl.noted(pl), Vec::<i32>::new(), "negative-rate loop fires 0 callbacks");
+        assert_eq!(xl.timer_count(pl, "Ping"), 1.0);
+        assert_eq!(xl.timer_rate(pl, "Ping"), -2.0);
+
+        // 4. Looping positive rate with Count / Rate >= 2^31: CVTTSS2SI returns i32::MIN <= 0 -> 0 callbacks (no hang),
+        //    Count updated by `Count - (i32::MIN as f32) * Rate`, entry stays. Using Count = 1.0 and Rate = 2^-31 makes
+        //    the adjusted count exactly 2.0 (unlike 1e-30 where 0.1 - (-2^31)*1e-30 rounds back to 0.1).
         let mut y = fx();
         let q = y.spawn("Probe");
-        y.set_timer(q, 1e-30, true, "Ping", None);
-        assert!(matches!(
-            missing(y.w.tick(0.1).unwrap_err()),
-            Missing::NotRead
-        ));
-        assert_eq!(y.timer_count(q, "Ping"), 0.0);
+        let rate = 1.0_f32 / 2_147_483_648.0_f32; // exact 2^-31 in f32
+        y.set_timer(q, rate, true, "Ping", None);
+        y.w.tick(1.0).unwrap();
+        assert_eq!(y.noted(q), Vec::<i32>::new(), "CVTTSS2SI i32::MIN fires 0 callbacks without hanging");
+        assert_eq!(y.timer_count(q, "Ping"), 2.0);
+        assert_eq!(y.timer_rate(q, "Ping"), rate);
+
+        // 5. ParityMode::Reference preserves base preflight and NotRead refusals write-free for negative rates and
+        //    overflowing loops.
+        let mut xr = fx_in(true, ParityMode::Reference);
+        let pr = xr.spawn("Probe");
+        xr.set_timer(pr, -1.0, false, "Ping", None);
+        let err_neg = crate::timers::update_pass(&mut xr.w.vm, pr, 0.1).unwrap_err();
+        assert!(
+            matches!(&err_neg, VmError::NotYet(n) if n.missing == Missing::NotRead),
+            "Reference negative rate must stay NotRead, got {err_neg:?}"
+        );
+        assert_eq!(xr.noted(pr), Vec::<i32>::new(), "Reference negative rate must not fire");
+        assert_eq!(xr.timer_count(pr, "Ping"), 0.0, "Reference negative rate preflight must be write-free");
+
+        let mut yr = fx_in(true, ParityMode::Reference);
+        let qr = yr.spawn("Probe");
+        yr.set_timer(qr, rate, true, "Ping", None);
+        let err_ovf = crate::timers::update_pass(&mut yr.w.vm, qr, 1.0).unwrap_err();
+        assert!(
+            matches!(&err_ovf, VmError::NotYet(n) if n.missing == Missing::NotRead),
+            "Reference overflowing loop must stay NotRead, got {err_ovf:?}"
+        );
+        assert_eq!(yr.noted(qr), Vec::<i32>::new());
+        assert_eq!(yr.timer_count(qr, "Ping"), 0.0, "Reference overflowing loop preflight must be write-free");
+
+        // 6. Off read-only target validation catches a malformed later target before advancing counts or firing
+        //    earlier due callbacks.
+        let mut xm = fx();
+        let pm = xm.spawn("Probe");
+        let bad_prop = ow_object::layout::PropertyDecl::new(
+            xm.w.vm.space.names.intern("bDeleteMe"),
+            ow_object::layout::PropKind::Int,
+        );
+        let bad_c = xm
+            .w
+            .vm
+            .space
+            .classes
+            .define("Test.MalformedTimerTarget", None, vec![bad_prop])
+            .unwrap();
+        let bad_target = xm
+            .w
+            .vm
+            .space
+            .alloc(bad_c, "BadTarget", None, ow_object::heap::Origin::Runtime)
+            .unwrap();
+        xm.set_timer(pm, 0.05, false, "Pong", None);
+        xm.set_timer(pm, 1.0, false, "Ping", Some(bad_target));
+        let err_bad = crate::timers::update_pass(&mut xm.w.vm, pm, 0.1).unwrap_err();
+        assert!(
+            matches!(&err_bad, VmError::Script { .. }),
+            "malformed later target must fail with Script error, got {err_bad:?}"
+        );
+        assert_eq!(xm.noted(pm), Vec::<i32>::new(), "earlier due callback must not fire before target validation");
+        assert_eq!(xm.timer_count(pm, "Pong"), 0.0, "counts must not advance on preflight failure");
+        assert_eq!(xm.w.timers().borrow().of(pm)[1].count, 0.0);
+
+        // 7. Off marks a callback NotYet with after_partial_writes when timer state mutated (e.g. count advance) even
+        //    if heap/RNG/load counters did not change.
+        let mut xp = fx();
+        let pp = xp.spawn("Probe");
+        xp.set_timer(pp, 0.05, false, "Ping", None);
+        REFUSE_NOTE.with(|r| r.set(Some(1)));
+        let err_partial = crate::timers::update_pass(&mut xp.w.vm, pp, 0.1).unwrap_err();
+        REFUSE_NOTE.with(|r| r.set(None));
+        match err_partial {
+            VmError::NotYet(n) => {
+                assert!(
+                    ow_core::notyet::is_partial_writes(&n.what),
+                    "expected after_partial_writes marker after timer count advance, got: {}",
+                    n.what
+                );
+            }
+            other => panic!("expected NotYet after partial timer mutation, got {other:?}"),
+        }
     });
 }
 
@@ -4746,6 +4852,509 @@ mod link6 {
             let mut r = fx_in(true, ParityMode::Reference);
             let a = in_state(&mut r, "StatedActor", "Bare");
             assert!(matches!(missing(WorldError::Vm(crate::actors::destroy(&mut r.w.vm, a).unwrap_err())), Missing::LayerAbsent(_)));
+        });
+    }
+
+    // Lane IMPL-ACTOR-DESTROY-UNBASE-SETBASE (NATIVE_ACTOR_DESTROY_ENGINE_NOTIFICATION.md §4.2, Off only):
+    // 1. Destroying an actor with non-None Base unbases it cleanly (Detach -> BaseChange, removes from old base's
+    //    Attached, clears Base) after Destroyed() and before SetOwner(None)'s LostChild.
+    // 2. Destroying a base actor with living READ_CLASSES attached children unbases each living child and empties
+    //    Attached.
+    // 3. Receiver or living attached child outside READ_CLASSES (Pawn) refuses write-free in preflight with
+    //    set_base::NOT_RESOLVED.
+    // 4. Early return when Detach sets bDeleteMe = true on the destroyed actor (skips Attached unbasing and
+    //    SetOwner(None), and clears actors.destroying).
+    // 5. ParityMode::Reference stays completely unchanged (returns original NotRead).
+    fn destroyable(x: &mut Fx, class: &str) -> ObjRef {
+        let a = movable(x, class);
+        set_field(&mut x.w.vm.space, a, "Role", Value::Byte(crate::actors::ROLE_AUTHORITY)).unwrap();
+        a
+    }
+
+    #[test]
+    fn destroy_unbases_actor_and_living_attached_children_in_off() {
+        run(|| {
+            let mut x = fx();
+            // 1. Destroyed actor with Base + Owner: Destroyed -> Detach(actor) -> BaseChange -> LostChild.
+            let base = destroyable(&mut x, "Actor");
+            let owner = destroyable(&mut x, "Actor");
+            let child = destroyable(&mut x, "Actor");
+            set_base(&mut x, child, Some(base)).unwrap();
+            crate::actors::set_owner(&mut x.w.vm, child, Some(owner)).unwrap();
+            assert_eq!(obj(&x, child, "Base"), Some(base));
+            assert_eq!(attached(&x, base), [Some(child)]);
+
+            let from = x.notes.borrow().len();
+            assert!(crate::actors::destroy(&mut x.w.vm, child).unwrap());
+            assert_eq!(obj(&x, child, "Base"), None, "Base cleared");
+            assert!(attached(&x, base).is_empty(), "old base Attached loses destroyed actor");
+            assert!(crate::actors::is_destroyed(&x.w.vm.space, child).unwrap());
+            assert_eq!(obj(&x, child, "Owner"), None, "SetOwner(None) ran after unbasing");
+            let seq: Vec<(ObjRef, i32)> = x.notes.borrow()[from..]
+                .iter()
+                .copied()
+                .filter(|(_, k)| matches!(k, 41 | 50 | 52))
+                .collect();
+            assert_eq!(
+                seq,
+                [(base, 50), (child, 52)],
+                "Detach on old base then BaseChange on destroyed actor"
+            );
+
+            // 2. Destroying a base with two living READ_CLASSES children unbases both and empties Attached.
+            let parent = destroyable(&mut x, "Actor");
+            let c1 = destroyable(&mut x, "Actor");
+            let c2 = destroyable(&mut x, "Actor");
+            set_base(&mut x, c1, Some(parent)).unwrap();
+            set_base(&mut x, c2, Some(parent)).unwrap();
+            assert_eq!(attached(&x, parent), [Some(c1), Some(c2)]);
+            let from = x.notes.borrow().len();
+            assert!(crate::actors::destroy(&mut x.w.vm, parent).unwrap());
+            assert_eq!(obj(&x, c1, "Base"), None);
+            assert_eq!(obj(&x, c2, "Base"), None);
+            assert!(attached(&x, parent).is_empty(), "destroyed base's Attached emptied");
+            assert_eq!(
+                events(&x, from),
+                [(parent, 50), (c1, 52), (parent, 50), (c2, 52)],
+                "each living child receives Detach on parent then BaseChange on child"
+            );
+        });
+    }
+
+    #[test]
+    fn destroy_unbase_refuses_non_read_classes_write_free_and_honors_early_delete_me() {
+        run(|| {
+            let mut x = fx();
+            // 3a. Pawn receiver with non-None Base refuses write-free with set_base::NOT_RESOLVED.
+            let floor = destroyable(&mut x, "Actor");
+            let pawn = destroyable(&mut x, "Pawn");
+            set_field(&mut x.w.vm.space, pawn, "Base", Value::Object(Some(floor))).unwrap();
+            let before = counters(&x);
+            let err = crate::actors::destroy(&mut x.w.vm, pawn).unwrap_err();
+            match err {
+                VmError::NotYet(n) => {
+                    assert_eq!(n.missing, Missing::NotRead);
+                    assert_eq!(n.what, crate::world::set_base::NOT_RESOLVED);
+                }
+                other => panic!("expected NotYet(NOT_RESOLVED), got {other:?}"),
+            }
+            assert_eq!(counters(&x), before, "write-free preflight refusal");
+            assert_eq!(obj(&x, pawn, "Base"), Some(floor));
+
+            // 3b. Actor base with a living attached Pawn child refuses write-free with set_base::NOT_RESOLVED.
+            let base = destroyable(&mut x, "Actor");
+            let attached_pawn = destroyable(&mut x, "Pawn");
+            set_field(&mut x.w.vm.space, attached_pawn, "Base", Value::Object(Some(base))).unwrap();
+            set_field(&mut x.w.vm.space, base, "Attached", Value::array(vec![Value::Object(Some(attached_pawn))]))
+                .unwrap();
+            let before = counters(&x);
+            let err = crate::actors::destroy(&mut x.w.vm, base).unwrap_err();
+            match err {
+                VmError::NotYet(n) => {
+                    assert_eq!(n.missing, Missing::NotRead);
+                    assert_eq!(n.what, crate::world::set_base::NOT_RESOLVED);
+                }
+                other => panic!("expected NotYet(NOT_RESOLVED), got {other:?}"),
+            }
+            assert_eq!(counters(&x), before, "write-free preflight refusal for attached Pawn");
+
+            // 4. Early return when Detach sets bDeleteMe = true on the destroyed actor: skips Attached unbasing
+            //    and SetOwner(None), and clears actors.destroying.
+            let hook_base = destroyable(&mut x, "DetachHookActor");
+            let mid = destroyable(&mut x, "Actor");
+            let grand = destroyable(&mut x, "Actor");
+            let owner = destroyable(&mut x, "Actor");
+            set_base(&mut x, mid, Some(hook_base)).unwrap();
+            set_base(&mut x, grand, Some(mid)).unwrap();
+            crate::actors::set_owner(&mut x.w.vm, mid, Some(owner)).unwrap();
+            let detach_fn = x.w.vm.find_function("Engine.DetachHookActor.Detach").unwrap();
+            let key = x.w.vm.function(detach_fn).unwrap().native_key.clone().unwrap();
+            x.w.vm
+                .register_native(
+                    &key,
+                    Rc::new(move |c: &mut ow_vm::api::NativeCall<'_>| {
+                        if let &Value::Object(Some(other)) = c.arg(0)? {
+                            set_field(&mut c.vm.space, other, "bDeleteMe", Value::Bool(true))?;
+                        }
+                        Ok(Value::None)
+                    }),
+                )
+                .unwrap();
+            assert!(crate::actors::destroy(&mut x.w.vm, mid).unwrap());
+            assert_eq!(obj(&x, mid, "Base"), None, "mid unbased from hook_base");
+            assert_eq!(obj(&x, grand, "Base"), Some(mid), "early return skipped Attached unbasing");
+            assert_eq!(obj(&x, mid, "Owner"), Some(owner), "early return skipped SetOwner(None)");
+            // actors.destroying was cleaned up so a repeat destroy returns Ok(true) cleanly (not re-entrant NotRead).
+            assert!(crate::actors::destroy(&mut x.w.vm, mid).unwrap());
+
+            // 4. Short-slot stand-in in Attached refuses write-free with set_base::NOT_LOADED (not HeapError).
+            let mut x = fx();
+            let base = destroyable(&mut x, "Actor");
+            let actor_cls = x.class("Actor");
+            let stand_in = x
+                .w
+                .vm
+                .space
+                .alloc_stand_in(
+                    actor_cls,
+                    "ShortAttached",
+                    ow_object::heap::Origin::Resource { package: 0, index: 1 },
+                )
+                .unwrap();
+            set_field(&mut x.w.vm.space, base, "Attached", Value::array(vec![Value::Object(Some(stand_in))])).unwrap();
+            let before = counters(&x);
+            match crate::actors::destroy(&mut x.w.vm, base) {
+                Err(VmError::NotYet(n)) => {
+                    assert_eq!(n.missing, Missing::NotRead);
+                    assert_eq!(n.what, crate::world::set_base::NOT_LOADED);
+                }
+                other => panic!("expected set_base::NOT_LOADED on short-slot Attached child, got {other:?}"),
+            }
+            assert_eq!(counters(&x), before, "short-slot Attached refusal must be write-free");
+        });
+    }
+
+    #[test]
+    fn destroy_unbase_keeps_reference_mode_unchanged() {
+        run(|| {
+            let mut r = fx_in(true, ParityMode::Reference);
+            let base = destroyable(&mut r, "Actor");
+            let child = destroyable(&mut r, "Actor");
+            set_field(&mut r.w.vm.space, child, "Base", Value::Object(Some(base))).unwrap();
+            set_field(&mut r.w.vm.space, base, "Attached", Value::array(vec![Value::Object(Some(child))]))
+                .unwrap();
+            let err_child = crate::actors::destroy(&mut r.w.vm, child).unwrap_err();
+            match err_child {
+                VmError::NotYet(n) => {
+                    assert_eq!(n.missing, Missing::NotRead);
+                    assert_eq!(n.what, "unbasing a destroyed actor (SetBase)");
+                }
+                other => panic!("Reference child Base expected NotRead, got {other:?}"),
+            }
+            let err_base = crate::actors::destroy(&mut r.w.vm, base).unwrap_err();
+            match err_base {
+                VmError::NotYet(n) => {
+                    assert_eq!(n.missing, Missing::NotRead);
+                    assert_eq!(n.what, "unbasing the actors attached to a destroyed actor");
+                }
+                other => panic!("Reference Attached expected NotRead, got {other:?}"),
+            }
+        });
+    }
+
+    #[test]
+    fn reentrant_destroy_from_base_change_and_destroyed_and_depth_cap() {
+        run(|| {
+            // 1. Exact Link 14 InteractionProxy pattern: BaseChange() calls Destroy() when Base == None.
+            let mut x = fx();
+            let base = destroyable(&mut x, "Actor");
+            let owner = destroyable(&mut x, "ListedOwner");
+            let child = destroyable(&mut x, "DroppedPickup");
+            let destroyed_calls = Rc::new(RefCell::new(0usize));
+            let base_change_calls = Rc::new(RefCell::new(0usize));
+            let d_cnt = destroyed_calls.clone();
+            let f_dest = x.w.vm.find_function("Engine.DroppedPickup.Destroyed").unwrap();
+            let k_dest = x.w.vm.function(f_dest).unwrap().native_key.clone().unwrap();
+            x.w.vm
+                .register_native(
+                    &k_dest,
+                    Rc::new(move |_: &mut ow_vm::api::NativeCall<'_>| {
+                        *d_cnt.borrow_mut() += 1;
+                        Ok(Value::None)
+                    }),
+                )
+                .unwrap();
+            let bc_cnt = base_change_calls.clone();
+            let f_bc = x.w.vm.find_function("Engine.DroppedPickup.BaseChange").unwrap();
+            let k_bc = x.w.vm.function(f_bc).unwrap().native_key.clone().unwrap();
+            x.w.vm
+                .register_native(
+                    &k_bc,
+                    Rc::new(move |c: &mut ow_vm::api::NativeCall<'_>| {
+                        *bc_cnt.borrow_mut() += 1;
+                        let me = c.this.unwrap();
+                        if crate::actors::object(&c.vm.space, me, "Base")?.is_none() {
+                            assert!(crate::actors::destroy(c.vm, me)?);
+                        }
+                        Ok(Value::None)
+                    }),
+                )
+                .unwrap();
+
+            set_base(&mut x, child, Some(base)).unwrap();
+            crate::actors::set_owner(&mut x.w.vm, child, Some(owner)).unwrap();
+            *base_change_calls.borrow_mut() = 0;
+
+            x.pawn_lists.borrow_mut().clear();
+            assert!(crate::actors::destroy(&mut x.w.vm, child).unwrap());
+            assert_eq!(*destroyed_calls.borrow(), 2, "outer + inner Destroyed()");
+            assert_eq!(*base_change_calls.borrow(), 1, "BaseChange() ran once");
+            assert_eq!(obj(&x, child, "Base"), None);
+            assert_eq!(obj(&x, child, "Owner"), None);
+            assert!(attached(&x, base).is_empty());
+            assert!(crate::actors::is_destroyed(&x.w.vm.space, child).unwrap());
+            // ListedOwner.LostChild records to `pawn_lists`: must fire exactly once (no double LostChild).
+            let lost_child_count = x.pawn_lists.borrow().iter().filter(|(o, _)| *o == owner).count();
+            assert_eq!(lost_child_count, 1, "LostChild must fire exactly once: {lost_child_count}");
+
+            // 2. Finite re-entrant Destroy() inside Destroyed(): exits at post-Attached bDeleteMe gate.
+            let mut x2 = fx();
+            let owner2 = destroyable(&mut x2, "ListedOwner");
+            let a2 = destroyable(&mut x2, "DroppedPickup");
+            crate::actors::set_owner(&mut x2.w.vm, a2, Some(owner2)).unwrap();
+            let d2_calls = Rc::new(RefCell::new(0usize));
+            let d2_c = d2_calls.clone();
+            let f_dest2 = x2.w.vm.find_function("Engine.DroppedPickup.Destroyed").unwrap();
+            let k_dest2 = x2.w.vm.function(f_dest2).unwrap().native_key.clone().unwrap();
+            x2.w.vm
+                .register_native(
+                    &k_dest2,
+                    Rc::new(move |c: &mut ow_vm::api::NativeCall<'_>| {
+                        let n = {
+                            let mut g = d2_c.borrow_mut();
+                            *g += 1;
+                            *g
+                        };
+                        if n == 1 {
+                            assert!(crate::actors::destroy(c.vm, c.this.unwrap())?);
+                        }
+                        Ok(Value::None)
+                    }),
+                )
+                .unwrap();
+            x2.pawn_lists.borrow_mut().clear();
+            assert!(crate::actors::destroy(&mut x2.w.vm, a2).unwrap());
+            assert_eq!(*d2_calls.borrow(), 2);
+            assert!(crate::actors::is_destroyed(&x2.w.vm.space, a2).unwrap());
+            assert_eq!(obj(&x2, a2, "Owner"), None);
+            assert_eq!(
+                x2.pawn_lists.borrow().iter().filter(|(o, _)| *o == owner2).count(),
+                1,
+                "LostChild must fire exactly once in finite Destroyed() re-entry"
+            );
+
+            // 3. Re-entrant Destroy() inside Owner.LostChild (SetOwner(None) checkpoint; #903 §4 item 3).
+            let mut x_lc = fx();
+            let owner_lc = destroyable(&mut x_lc, "LostChildHookOwner");
+            let child_lc = destroyable(&mut x_lc, "Actor");
+            crate::actors::set_owner(&mut x_lc.w.vm, child_lc, Some(owner_lc)).unwrap();
+            let lc_calls = Rc::new(RefCell::new(0usize));
+            let lc_c = lc_calls.clone();
+            let f_lc = x_lc.w.vm.find_function("Engine.LostChildHookOwner.LostChild").unwrap();
+            let k_lc = x_lc.w.vm.function(f_lc).unwrap().native_key.clone().unwrap();
+            x_lc.w.vm
+                .register_native(
+                    &k_lc,
+                    Rc::new(move |c: &mut ow_vm::api::NativeCall<'_>| {
+                        let n = {
+                            let mut g = lc_c.borrow_mut();
+                            *g += 1;
+                            *g
+                        };
+                        if n == 1
+                            && let Value::Object(Some(other)) = c.arg(0)?
+                        {
+                            assert!(crate::actors::destroy(c.vm, *other)?);
+                        }
+                        Ok(Value::None)
+                    }),
+                )
+                .unwrap();
+            assert!(crate::actors::destroy(&mut x_lc.w.vm, child_lc).unwrap());
+            assert_eq!(*lc_calls.borrow(), 2);
+            assert!(crate::actors::is_destroyed(&x_lc.w.vm.space, child_lc).unwrap());
+            assert_eq!(x_lc.w.vm.service::<crate::actors::Actors>().unwrap().borrow().destroying_len(), 0);
+
+            // 4. Finite re-entrant Destroy() deeper than 8 (proving no arbitrary 8-frame host cap; #903 §3 item 1).
+            let mut x_deep = fx();
+            let a_deep = destroyable(&mut x_deep, "DroppedPickup");
+            let deep_calls = Rc::new(RefCell::new(0usize));
+            let deep_c = deep_calls.clone();
+            let f_deep = x_deep.w.vm.find_function("Engine.DroppedPickup.Destroyed").unwrap();
+            let k_deep = x_deep.w.vm.function(f_deep).unwrap().native_key.clone().unwrap();
+            x_deep.w.vm
+                .register_native(
+                    &k_deep,
+                    Rc::new(move |c: &mut ow_vm::api::NativeCall<'_>| {
+                        let n = {
+                            let mut g = deep_c.borrow_mut();
+                            *g += 1;
+                            *g
+                        };
+                        if n < 10 {
+                            assert!(crate::actors::destroy(c.vm, c.this.unwrap())?);
+                        }
+                        Ok(Value::None)
+                    }),
+                )
+                .unwrap();
+            assert!(crate::actors::destroy(&mut x_deep.w.vm, a_deep).unwrap());
+            assert_eq!(*deep_calls.borrow(), 10);
+            assert!(crate::actors::is_destroyed(&x_deep.w.vm.space, a_deep).unwrap());
+            assert_eq!(x_deep.w.vm.service::<crate::actors::Actors>().unwrap().borrow().destroying_len(), 0);
+
+            // 5. Unbounded infinite bytecode re-entrant Destroyed() -> self.Destroy() hits Limits::max_call_depth
+            //    (Vm::check_depth) cleanly with VmError::Script and pops every active destroying frame (#903 §4 item 4).
+            let mut x3 = fx();
+            let a3 = destroyable(&mut x3, "LoopDestroyActor");
+            let err = crate::actors::destroy(&mut x3.w.vm, a3).unwrap_err();
+            match err {
+                VmError::Script { message, .. } => {
+                    assert!(message.contains("call depth limit reached"), "{message}");
+                }
+                other => panic!("expected VmError::Script from Limits::max_call_depth, got {other:?}"),
+            }
+            assert_eq!(
+                x3.w.vm.service::<crate::actors::Actors>().unwrap().borrow().destroying_len(),
+                0,
+                "active destroying frames popped cleanly on unwind"
+            );
+        });
+    }
+
+    /// Sol r1 findings 1-3 on PR #899:
+    /// 1. Infinite native `Destroyed` callback re-entry hits `max_call_depth` cleanly instead of overflowing stack.
+    /// 2. `BaseChange` adding a live `Touching` pair during unbase triggers partial-writes untouch refusal before `LostChild`.
+    /// 3a. Unloaded stand-in actor passed to `destroy` returns `NotYet::not_read` (unloaded) instead of `SlotMissing`.
+    /// 3b. Earlier unbase callback freeing a later child in `attached_snapshot` is skipped cleanly instead of `HeapError::Stale`.
+    #[test]
+    fn sol_r1_native_reentry_cap_unbase_touching_and_residency_order() {
+        run(|| {
+            // 1. Infinite native Destroyed() re-entry stops at `vm.limits.max_call_depth` without stack overflow.
+            let mut x1 = fx();
+            x1.w.vm.limits.max_call_depth = 12;
+            let a1 = destroyable(&mut x1, "DroppedPickup");
+            let f_d1 = x1.w.vm.find_function("Engine.DroppedPickup.Destroyed").unwrap();
+            let k_d1 = x1.w.vm.function(f_d1).unwrap().native_key.clone().unwrap();
+            x1.w.vm
+                .register_native(
+                    &k_d1,
+                    Rc::new(|c: &mut ow_vm::api::NativeCall<'_>| {
+                        let _ = crate::actors::destroy(c.vm, c.this.unwrap())?;
+                        Ok(Value::None)
+                    }),
+                )
+                .unwrap();
+            match crate::actors::destroy(&mut x1.w.vm, a1).unwrap_err() {
+                VmError::Script { message, .. } => assert!(message.contains("call depth limit reached"), "{message}"),
+                other => panic!("expected VmError::Script depth refusal, got {other:?}"),
+            }
+            assert_eq!(x1.w.vm.service::<crate::actors::Actors>().unwrap().borrow().destroying_len(), 0);
+
+            // 2. BaseChange callback adding a reciprocal live Touching pair during unbase refuses with marked NotRead
+            //    BEFORE SetOwner(None) / LostChild runs.
+            let mut x2 = fx();
+            let base = destroyable(&mut x2, "Actor");
+            let owner = destroyable(&mut x2, "ListedOwner");
+            let neighbor = destroyable(&mut x2, "Actor");
+            let child = destroyable(&mut x2, "DroppedPickup");
+            let f_d2 = x2.w.vm.find_function("Engine.DroppedPickup.Destroyed").unwrap();
+            let k_d2 = x2.w.vm.function(f_d2).unwrap().native_key.clone().unwrap();
+            x2.w.vm.register_native(&k_d2, Rc::new(|_| Ok(Value::None))).unwrap();
+            let f_bc2 = x2.w.vm.find_function("Engine.DroppedPickup.BaseChange").unwrap();
+            let k_bc2 = x2.w.vm.function(f_bc2).unwrap().native_key.clone().unwrap();
+            x2.w.vm
+                .register_native(
+                    &k_bc2,
+                    Rc::new(move |c: &mut ow_vm::api::NativeCall<'_>| {
+                        let me = c.this.unwrap();
+                        if crate::actors::object(&c.vm.space, me, "Base")?.is_none() {
+                            set_field(&mut c.vm.space, me, "Touching", Value::array(vec![Value::Object(Some(neighbor))]))?;
+                            set_field(&mut c.vm.space, neighbor, "Touching", Value::array(vec![Value::Object(Some(me))]))?;
+                        }
+                        Ok(Value::None)
+                    }),
+                )
+                .unwrap();
+            set_base(&mut x2, child, Some(base)).unwrap();
+            crate::actors::set_owner(&mut x2.w.vm, child, Some(owner)).unwrap();
+            x2.pawn_lists.borrow_mut().clear();
+            match crate::actors::destroy(&mut x2.w.vm, child).unwrap_err() {
+                VmError::NotYet(n) => {
+                    assert_eq!(n.missing, Missing::NotRead);
+                    assert!(n.what.starts_with(ow_core::notyet::PARTIAL_WRITES_PREFIX), "{}", n.what);
+                    assert!(n.what.contains("untouch"), "{}", n.what);
+                }
+                other => panic!("expected partial-writes NotRead untouch refusal, got {other:?}"),
+            }
+            assert_eq!(
+                x2.pawn_lists.borrow().iter().filter(|(o, _)| *o == owner).count(),
+                0,
+                "LostChild must not run after post-unbase untouch refusal"
+            );
+            assert_eq!(obj(&x2, child, "Owner"), Some(owner), "Owner stays intact when untouch refuses");
+
+            // 3a. Unloaded stand-in actor passed to `destroy` returns `NotYet::not_read` (unloaded, not SlotMissing).
+            let mut x3 = fx();
+            let actor_cls = x3.class("Actor");
+            let stand_in = x3
+                .w
+                .vm
+                .space
+                .alloc_stand_in(actor_cls, "UnloadedActor", ow_object::heap::Origin::Resource { package: 0, index: 1 })
+                .unwrap();
+            match crate::actors::destroy(&mut x3.w.vm, stand_in).unwrap_err() {
+                VmError::NotYet(n) => {
+                    assert_eq!(n.missing, Missing::NotRead);
+                    assert!(n.what.contains("unloaded"), "{}", n.what);
+                }
+                other => panic!("expected NotRead(unloaded) for unloaded stand-in, got {other:?}"),
+            }
+
+            // 3b. Earlier unbase callback freeing a later child in `attached_snapshot` is skipped cleanly.
+            let mut x4 = fx();
+            let base4 = destroyable(&mut x4, "Actor");
+            let child_a = destroyable(&mut x4, "DroppedPickup");
+            let child_b = destroyable(&mut x4, "Actor");
+            let f_d4 = x4.w.vm.find_function("Engine.DroppedPickup.Destroyed").unwrap();
+            let k_d4 = x4.w.vm.function(f_d4).unwrap().native_key.clone().unwrap();
+            x4.w.vm.register_native(&k_d4, Rc::new(|_| Ok(Value::None))).unwrap();
+            let f_bc4 = x4.w.vm.find_function("Engine.DroppedPickup.BaseChange").unwrap();
+            let k_bc4 = x4.w.vm.function(f_bc4).unwrap().native_key.clone().unwrap();
+            x4.w.vm
+                .register_native(
+                    &k_bc4,
+                    Rc::new(move |c: &mut ow_vm::api::NativeCall<'_>| {
+                        let me = c.this.unwrap();
+                        if crate::actors::object(&c.vm.space, me, "Base")?.is_none() && c.vm.space.heap.contains(child_b) {
+                            c.vm.space.free(child_b)?;
+                        }
+                        Ok(Value::None)
+                    }),
+                )
+                .unwrap();
+            set_base(&mut x4, child_a, Some(base4)).unwrap();
+            set_base(&mut x4, child_b, Some(base4)).unwrap();
+            assert!(crate::actors::destroy(&mut x4.w.vm, base4).unwrap());
+            assert!(crate::actors::is_destroyed(&x4.w.vm.space, base4).unwrap());
+            assert!(!x4.w.vm.space.heap.contains(child_b));
+        });
+    }
+
+    #[test]
+    fn reentrant_destroy_keeps_reference_mode_unchanged() {
+        run(|| {
+            let mut r = fx_in(true, ParityMode::Reference);
+            let a = destroyable(&mut r, "DroppedPickup");
+            let f_dest = r.w.vm.find_function("Engine.DroppedPickup.Destroyed").unwrap();
+            let k_dest = r.w.vm.function(f_dest).unwrap().native_key.clone().unwrap();
+            r.w.vm
+                .register_native(
+                    &k_dest,
+                    Rc::new(move |c: &mut ow_vm::api::NativeCall<'_>| {
+                        crate::actors::destroy(c.vm, c.this.unwrap())?;
+                        Ok(Value::None)
+                    }),
+                )
+                .unwrap();
+            let err = crate::actors::destroy(&mut r.w.vm, a).unwrap_err();
+            match err {
+                VmError::NotYet(n) => {
+                    assert_eq!(n.missing, Missing::NotRead);
+                    assert_eq!(n.what, "Destroy of an actor whose destroy routine is running");
+                }
+                other => panic!("Reference re-entrant destroy expected NotRead, got {other:?}"),
+            }
         });
     }
 }
