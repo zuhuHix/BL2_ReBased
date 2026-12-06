@@ -1056,3 +1056,114 @@ fn reset_skill_tree_preflight_keeps_zero_shadows_and_refuses_slotless_delegate_t
     );
     assert_eq!(x.vm.space.heap.committed_writes(), before);
 }
+
+#[test]
+fn off_init_reset_and_sm_component_refuse_direct_and_inherited_skipped_props_write_free() {
+    use ow_core::{Missing, ObjectPath};
+    use ow_defs::DefStore;
+    use ow_defs::identity::IdentityPolicy;
+    use ow_object::heap::ObjectSpace;
+    use ow_package::testkit::reflect::Declarations;
+    use ow_package::testkit::{Export, PackageBuilder, ints};
+
+    let core_bytes = {
+        let mut d = Declarations::new(&["Int"]);
+        let obj = d.cls("Object", 0);
+        d.default_object(obj, "Object");
+        d.build()
+    };
+    let wg_bytes = {
+        let mut d = Declarations::new(&["Int", "Byte", "Object"]);
+        let core_imp = d.p.add_import("Core", "Package", 0, "Core");
+        let obj = d.p.add_import("Core", "Class", core_imp, "Object");
+        let pst = d.cls("PlayerSkillTree", obj);
+        d.default_object(pst, "PlayerSkillTree");
+        let wpc = d.cls("WillowPlayerController", obj);
+        d.prop("Object", wpc, "PlayerSkillTree", pst);
+        d.prop("Byte", wpc, "Role", 0);
+        d.prop("Object", wpc, "SMComponent", obj);
+        d.default_object(wpc, "WillowPlayerController");
+        d.build()
+    };
+    let defs_bytes = {
+        let mut p = PackageBuilder::new_empty();
+        p.names(["None", "PlayerSkillTree", "SMComponent", "IntProperty"]);
+        let wg = p.add_import("Core", "Package", 0, "WillowGame");
+        let wpc_cls = p.add_import("Core", "Class", wg, "WillowPlayerController");
+        // Direct skip: PlayerSkillTree and SMComponent declared as Object, tagged as IntProperty.
+        let mut direct_body = vec![0u8; 4];
+        direct_body.extend(p.tag("PlayerSkillTree", "IntProperty", &ints(&[0])));
+        direct_body.extend(p.tag("SMComponent", "IntProperty", &ints(&[0])));
+        direct_body.extend(p.none());
+        let direct_idx = p.add_export_with(Export::new(wpc_cls, "DirectSkipCtrl", direct_body));
+        let mut child_body = vec![0u8; 4];
+        child_body.extend(p.none());
+        let mut child = Export::new(wpc_cls, "InheritedSkipCtrl", child_body);
+        child.archetype = direct_idx;
+        p.add_export_with(child);
+        p.build()
+    };
+
+    for (label, path) in [
+        ("direct", "SkipSkills.DirectSkipCtrl"),
+        ("inherited", "SkipSkills.InheritedSkipCtrl"),
+    ] {
+        let dir = std::env::temp_dir().join(format!("ow-skills-skip-{}-{label}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let files: [(&str, &[u8]); 3] = [
+            ("Core.upk", &core_bytes),
+            ("WillowGame.upk", &wg_bytes),
+            ("SkipSkills.upk", &defs_bytes),
+        ];
+        let store = DefStore::from_synthetic(&dir, &files, IdentityPolicy::FirstInScanOrder, ParityMode::Off).unwrap();
+        let mut vm = Vm::new(
+            ObjectSpace::new(),
+            store,
+            Rc::new(ow_attr::AttributeSystem::new_empty()),
+            ParityMode::Off,
+        );
+        setup(&mut vm).unwrap();
+        crate::action_skill::register_get_sm_component(&mut vm).unwrap();
+        let wpc_cls = vm.find_class("WillowGame.WillowPlayerController").unwrap();
+        let sm_fn = vm
+            .declare_function(
+                ow_vm::api::FunctionDecl::native(
+                    ObjectPath::parse("WillowGame.WillowPlayerController.GetSMComponent").unwrap(),
+                    crate::action_skill::GET_SM_COMPONENT,
+                )
+                .with_owner(wpc_cls),
+            )
+            .unwrap();
+        let h = vm.defs.find(&mut vm.space, &ObjectPath::parse(path).unwrap()).unwrap().unwrap();
+        let ctrl = vm.defs.load(&mut vm.space, h).unwrap();
+        let p_tree = vm.space.prop(wpc_cls, "PlayerSkillTree").unwrap();
+        let p_sm = vm.space.prop(wpc_cls, "SMComponent").unwrap();
+        assert!(vm.defs.is_skipped_or_inherited(&vm.space, ctrl, p_tree), "{label}");
+        assert!(vm.defs.is_skipped_or_inherited(&vm.space, ctrl, p_sm), "{label}");
+        if label == "inherited" {
+            assert!(!vm.defs.is_skipped(&vm.space, ctrl, p_tree));
+            assert!(!vm.defs.is_skipped(&vm.space, ctrl, p_sm));
+        }
+        let marks = (
+            vm.space.heap.committed_writes(),
+            vm.defs.load_transitions(),
+            vm.class_code_loads(),
+        );
+        let err1 = init_player_skill_tree(&mut vm, ctrl).unwrap_err();
+        assert!(matches!(err1, VmError::NotYet(ref n) if n.missing == Missing::NotRead), "{label}: {err1:?}");
+        let err2 = reset_skill_tree(&mut vm, ctrl, false, false).unwrap_err();
+        assert!(matches!(err2, VmError::NotYet(ref n) if n.missing == Missing::NotRead), "{label}: {err2:?}");
+        let err3 = vm.call(sm_fn, Some(ctrl), Vec::new()).unwrap_err();
+        assert!(matches!(err3, VmError::NotYet(ref n) if n.missing == Missing::NotRead), "{label}: {err3:?}");
+        assert_eq!(
+            (
+                vm.space.heap.committed_writes(),
+                vm.defs.load_transitions(),
+                vm.class_code_loads(),
+            ),
+            marks
+        );
+        assert!(vm.native_shadows().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

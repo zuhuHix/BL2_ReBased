@@ -830,12 +830,11 @@ const RECORD_MAYA_GAPS: &str = "docs/verification/NATIVE_MAYA_SKILL_TREE_GAPS.md
 
 fn is_unloaded_obj(vm: &Vm, o: ObjRef) -> Result<bool, VmError> {
     let x = vm.space.heap.get(o)?;
-    let short = vm
-        .space
-        .classes
-        .get_layout(x.class)
-        .is_some_and(|l| x.slots.len() < l.slot_count() as usize);
-    Ok(vm.defs.is_unloaded(&vm.space, o) || vm.defs.is_failed(&vm.space, o) || short)
+    let not_ready = match vm.space.classes.get_layout(x.class) {
+        Some(l) => !l.is_defined() || x.slots.len() < l.slot_count() as usize,
+        None => true,
+    };
+    Ok(vm.defs.is_unloaded(&vm.space, o) || vm.defs.is_failed(&vm.space, o) || not_ready)
 }
 
 fn get_sm_component(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
@@ -853,6 +852,13 @@ fn get_sm_component(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
         .space
         .prop(class, "SMComponent")
         .ok_or_else(|| script_error(GET_SM_COMPONENT, "the pawn's class declares no SMComponent"))?;
+    if c.vm.defs.is_skipped_or_inherited(&c.vm.space, pawn, prop) {
+        return Err(NotYet::not_read(
+            "GearboxPawn.GetSMComponent: SMComponent was skipped when loading this object or its archetype",
+            RECORD_MAYA_GAPS,
+        )
+        .into());
+    }
     match c.vm.space.classes.decl(prop) {
         Some(d) if d.array_dim == 1 && matches!(d.kind, ow_object::layout::PropKind::Object { .. }) => {}
         _ => {
@@ -939,6 +945,13 @@ fn fire_action_skill_event(
                 "the ActionSkill receiver's class declares no BehaviorProviderDefinition",
             )
         })?;
+    if c.vm.defs.is_skipped_or_inherited(&c.vm.space, skill, bpd_prop) {
+        return Err(NotYet::not_read(
+            format!("{event}: BehaviorProviderDefinition was skipped when loading this object or its archetype"),
+            RECORD_MAYA_GAPS,
+        )
+        .into());
+    }
     match c.vm.space.classes.decl(bpd_prop) {
         Some(d) if d.array_dim == 1 && matches!(d.kind, ow_object::layout::PropKind::Object { .. }) => {}
         _ => {

@@ -49,7 +49,10 @@ use ow_vm::error::VmError;
 
 use crate::skills::is_a;
 
-use super::{RECORD_GAPS, TreeListeners, Trees, install, install_listeners, require_resident};
+use super::{
+    RECORD_GAPS, TreeListeners, Trees, install, install_listeners, require_class_defined, require_not_skipped,
+    require_resident,
+};
 
 /// The record this native follows.
 pub const RECORD: &str = "docs/verification/NATIVE_INIT_PLAYER_SKILL_TREE.md";
@@ -152,12 +155,11 @@ fn object_value(v: &Value, name: &str) -> Result<Option<ObjRef>, VmError> {
 /// that is not loaded yet is a named `NotYet`, raised before any write, and nothing is loaded.
 fn resident(vm: &Vm, o: ObjRef, what: &str) -> Result<(), VmError> {
     let entry = vm.space.heap.get(o)?;
-    let short = vm
-        .space
-        .classes
-        .get_layout(entry.class)
-        .is_some_and(|l| entry.slots.len() < l.slot_count() as usize);
-    if vm.defs.is_unloaded(&vm.space, o) || vm.defs.is_failed(&vm.space, o) || short {
+    let not_ready = match vm.space.classes.get_layout(entry.class) {
+        Some(l) => !l.is_defined() || entry.slots.len() < l.slot_count() as usize,
+        None => true,
+    };
+    if vm.defs.is_unloaded(&vm.space, o) || vm.defs.is_failed(&vm.space, o) || not_ready {
         return Err(NotYet::not_ported(
             format!(
                 "InitPlayerSkillTree: {what} ({}) is not loaded; loading it in the preflight would be a write before the plan's refusals (hub ruling: a lazy load is a write)",
@@ -194,6 +196,7 @@ fn is_pending_kill(vm: &Vm, obj: ObjRef) -> Result<bool, VmError> {
     };
     for name in ["bPendingDelete", "bDeleteMe"] {
         if let Some(p) = vm.space.prop(class, name) {
+            require_not_skipped(vm, obj, p, name, RESET_WHAT)?;
             match vm.space.classes.decl(p) {
                 Some(d) if d.array_dim == 1 && matches!(d.kind, PropKind::Bool) => {}
                 _ => {
@@ -218,6 +221,7 @@ fn read_reset_delegate(vm: &Vm, listener: ObjRef) -> Result<Option<(ObjRef, Stri
     let Some(p) = vm.space.prop(class, "__OnSkillTreeReset__Delegate") else {
         return Ok(None);
     };
+    require_not_skipped(vm, listener, p, "__OnSkillTreeReset__Delegate", RESET_WHAT)?;
     match vm.space.classes.decl(p) {
         Some(d) if d.array_dim == 1 && is_delegate(&d.kind) => {}
         _ => {
@@ -249,7 +253,7 @@ fn read_reset_delegate(vm: &Vm, listener: ObjRef) -> Result<Option<(ObjRef, Stri
 /// `__OnSkillTreeReset__Delegate` is bound to a live non-pending-kill target, that target is resident and its
 /// method passes `check_call`, and the listener's `UpdateSkillsAfterTreeReset` (when declared) passes `check_call`.
 fn validate_reset_listener(vm: &Vm, listener: ObjRef) -> Result<(), VmError> {
-    require_resident(vm, listener, "ResetSkillTree: skill tree listener")?;
+    require_class_defined(vm, listener, "ResetSkillTree: skill tree listener")?;
     if !is_a(&vm.space, listener, CONTROLLER_CLASS).map_err(crate::skills::SkillError::from)? {
         return Err(NotYet::not_read(
             "PlayerSkillTree reset listener of non-WillowPlayerController class",
@@ -257,6 +261,7 @@ fn validate_reset_listener(vm: &Vm, listener: ObjRef) -> Result<(), VmError> {
         )
         .into());
     }
+    require_resident(vm, listener, "ResetSkillTree: skill tree listener")?;
     if let Some((target, func_name)) = read_reset_delegate(vm, listener)?
         && !matches!(vm.space.heap.get(target), Err(HeapError::Stale(_)))
     {
@@ -311,8 +316,10 @@ fn preflight_reset(
 ) -> Result<(Option<ObjRef>, u8), VmError> {
     require_resident(vm, controller, RESET_WHAT)?;
     let tree_prop = declared(vm, controller, "PlayerSkillTree", "an object property", is_object)?;
+    require_not_skipped(vm, controller, tree_prop, "PlayerSkillTree", RESET_WHAT)?;
     let tree_opt = object_value(vm.space.read(controller, PropAddr::scalar(tree_prop))?, "PlayerSkillTree")?;
     let role_prop = declared(vm, controller, "Role", "a byte property", is_byte)?;
+    require_not_skipped(vm, controller, role_prop, "Role", RESET_WHAT)?;
     let role = match vm.space.read(controller, PropAddr::scalar(role_prop))? {
         Value::Byte(b) => *b,
         other => {
@@ -342,13 +349,14 @@ fn preflight_reset(
         }
     }
     if let Some(tree) = tree_opt {
-        require_resident(vm, tree, "ResetSkillTree: PlayerSkillTree")?;
+        require_class_defined(vm, tree, "ResetSkillTree: PlayerSkillTree")?;
         if !is_a(&vm.space, tree, TREE_CLASS).map_err(crate::skills::SkillError::from)? {
             return Err(bad_reset(format!(
                 "PlayerSkillTree is {}, not {TREE_CLASS}",
                 class_path(vm, tree)
             )));
         }
+        require_resident(vm, tree, "ResetSkillTree: PlayerSkillTree")?;
         if let Some(trees) = vm.service::<Trees>() {
             let _ = trees
                 .try_borrow_mut()
@@ -386,7 +394,11 @@ fn handle_skill_tree_reset(
                 let o = vm.space.heap.get(target)?;
                 (o.class, o.state)
             };
-            if let Some(func) = vm.find_method(t_class, &func_name, t_state)? {
+            let delegate_fn = match vm.find_loaded_method(t_class, &func_name, t_state) {
+                Some(found) => found,
+                None => vm.find_method(t_class, &func_name, t_state)?,
+            };
+            if let Some(func) = delegate_fn {
                 *mutated = true;
                 vm.call(func, Some(target), vec![Value::Int(refund)])?;
             }
@@ -396,7 +408,11 @@ fn handle_skill_tree_reset(
         let o = vm.space.heap.get(listener)?;
         (o.class, o.state)
     };
-    if let Some(func) = vm.find_method(l_class, "UpdateSkillsAfterTreeReset", l_state)? {
+    let update_fn = match vm.find_loaded_method(l_class, "UpdateSkillsAfterTreeReset", l_state) {
+        Some(found) => found,
+        None => vm.find_method(l_class, "UpdateSkillsAfterTreeReset", l_state)?,
+    };
+    if let Some(func) = update_fn {
         *mutated = true;
         vm.call(func, Some(listener), Vec::new())?;
     }
@@ -416,6 +432,7 @@ pub fn reset_skill_tree(
         vm.space.heap.committed_writes(),
         vm.rng.draws(),
         vm.defs.load_transitions(),
+        vm.class_code_loads(),
     );
     let mut mutated = false;
     let refund = if let Some(tree) = tree_opt {
@@ -438,6 +455,7 @@ pub fn reset_skill_tree(
             vm.space.heap.committed_writes(),
             vm.rng.draws(),
             vm.defs.load_transitions(),
+            vm.class_code_loads(),
         ) != entry_marks;
         if did_mutate || moved { after_write(e) } else { e }
     };
@@ -468,9 +486,12 @@ pub fn reset_skill_tree(
             let o = vm.space.heap.get(controller)?;
             (o.class, o.state)
         };
-        let found = match vm.find_method(c_class, "ClientResetSkillTree", c_state) {
-            Ok(f) => f,
-            Err(e) => return Err(map_err(vm, e, mutated)),
+        let found = match vm.find_loaded_method(c_class, "ClientResetSkillTree", c_state) {
+            Some(f) => f,
+            None => match vm.find_method(c_class, "ClientResetSkillTree", c_state) {
+                Ok(f) => f,
+                Err(e) => return Err(map_err(vm, e, mutated)),
+            },
         };
         if let Some(func) = found
             && let Err(e) = vm.call(func, Some(controller), vec![Value::Bool(b_ignore_proficiencies)])
@@ -510,14 +531,16 @@ pub fn deliver_pending_skill_tree_loads(
             let o = vm.space.heap.get(req.player_context)?;
             (o.class, o.state)
         };
-        let func = vm
-            .find_method(c_class, "RunStreamingDataEvent", c_state)?
-            .ok_or_else(|| {
-                bad(format!(
-                    "{} has no RunStreamingDataEvent method",
-                    class_path(vm, req.player_context)
-                ))
-            })?;
+        let func = match vm.find_loaded_method(c_class, "RunStreamingDataEvent", c_state) {
+            Some(found) => found,
+            None => vm.find_method(c_class, "RunStreamingDataEvent", c_state)?,
+        }
+        .ok_or_else(|| {
+            bad(format!(
+                "{} has no RunStreamingDataEvent method",
+                class_path(vm, req.player_context)
+            ))
+        })?;
         let event_name = vm.space.names.intern(&req.event);
         vm.call(
             func,
@@ -544,12 +567,14 @@ fn pawn_data_manager(vm: &mut Vm) -> Result<Option<ObjRef>, VmError> {
     };
     resident(vm, globals, "the engine globals")?;
     let p = declared(vm, globals, "ThePlayerPawnDataManager", "an object property", is_object)?;
+    require_not_skipped(vm, globals, p, "ThePlayerPawnDataManager", WHAT)?;
     object_value(vm.space.read(globals, PropAddr::scalar(p))?, "ThePlayerPawnDataManager")
 }
 
 /// P5a: the controller's `PlayerClass`, read whether or not P4 found a manager; None means no player class.
 fn player_class(vm: &Vm, controller: ObjRef) -> Result<Option<ObjRef>, VmError> {
     let p = declared(vm, controller, "PlayerClass", "an object property", is_object)?;
+    require_not_skipped(vm, controller, p, "PlayerClass", WHAT)?;
     object_value(vm.space.read(controller, PropAddr::scalar(p))?, "PlayerClass")
 }
 
@@ -557,6 +582,7 @@ fn player_class(vm: &Vm, controller: ObjRef) -> Result<Option<ObjRef>, VmError> 
 fn skill_tree_path(vm: &Vm, class: ObjRef) -> Result<String, VmError> {
     resident(vm, class, "the player class")?;
     let p = declared(vm, class, "SkillTreePath", "a string property", is_str)?;
+    require_not_skipped(vm, class, p, "SkillTreePath", WHAT)?;
     match vm.space.read(class, PropAddr::scalar(p))? {
         Value::Str(s) => Ok(s.to_string()),
         other => Err(bad(format!("SkillTreePath holds a {}, not a string", other.kind_name()))),
@@ -682,7 +708,9 @@ fn preflight_fresh(
 /// - When `PlayerSkillTree` is `None`: allocates a new `PlayerSkillTree`, sets `outer` and `PlayerSkillTree`, and
 ///   records any dotted `SkillTreePath` request in [`PendingSkillTreeLoads`].
 pub fn init_player_skill_tree(vm: &mut Vm, controller: ObjRef) -> Result<(), VmError> {
+    resident(vm, controller, "the controller")?;
     let tree_prop = declared(vm, controller, "PlayerSkillTree", "an object property", is_object)?;
+    require_not_skipped(vm, controller, tree_prop, "PlayerSkillTree", WHAT)?;
     if object_value(vm.space.read(controller, PropAddr::scalar(tree_prop))?, "PlayerSkillTree")?.is_some() {
         let _ = reset_skill_tree(vm, controller, false, false)?;
         return Ok(());

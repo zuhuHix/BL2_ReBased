@@ -33,6 +33,12 @@ Implement all four clusters of Maya skill-tree gaps in `ParityMode::Off` while l
    - `GearboxPawn.GetSMComponent()` in `Off` now reads and returns `SMComponent` verbatim without rejecting foreign-outer components (`NotRead` on unloaded receiver, script error on missing/non-object property).
    - Added `ow_behavior::kernel::natives::fire_provider_event_for_definition` and updated `ActionSkill.OnActionSkillActivated` / `OnActionSkillDeactivated` in `Off` to read `self.BehaviorProviderDefinition` on the resident `ActionSkill` receiver and deliver events only to matching provider bindings in registration order (silent no-op on `None`/`Owner::Released`/`BehaviorProviderDefinition == None`/zero matching bindings; `Owner::Crate` retains typed `NotRead`).
 
+5. **Pre-Sol skip-guard, `find_loaded_method`, and residency hardening (`ow-behavior`, `ow-skills`):**
+   - Added `vm.class_code_loads()` to partial-write counter snapshots in `fire_provider_event_for_definition` (`ow-behavior/src/kernel/natives.rs`) and `reset_skill_tree` (`ow-skills/src/tree/init.rs`).
+   - Added `find_loaded_method` fast paths before cold `find_method` across `handle_skill_tree_reset`, `reset_skill_tree`, and `deliver_pending_skill_tree_loads`.
+   - Refused undefined class layouts (`!layout.is_defined()`) in `require_resident`, `require_resident_tree`, `resident`, and `is_unloaded_obj`, and enforced defined-class ancestry before residency in `resident_skill_tree`, `validate_reset_listener`, `preflight_reset`, `preflight_upgrade_player_stats`, and `Initialize`.
+   - Added `resident(vm, controller, ...)` at entry of `init_player_skill_tree` and wired Off `DefStore::is_skipped_or_inherited` guards on every semantic property read across `action_skill.rs`, `tree.rs`, and `tree/init.rs` (`ParityMode::Reference` untouched; 0 `native_shadows()`).
+
 ## Scope & Parity
 
 - `ParityMode::Reference` is unchanged across all four clusters.

@@ -536,6 +536,7 @@ pub fn fire_provider_event_for_definition(
         vm.space.heap.committed_writes(),
         vm.rng.draws(),
         vm.defs.load_transitions(),
+        vm.class_code_loads(),
     );
     let mut fired_any = false;
     for binding_id in matching {
@@ -565,6 +566,7 @@ pub fn fire_provider_event_for_definition(
                     vm.space.heap.committed_writes(),
                     vm.rng.draws(),
                     vm.defs.load_transitions(),
+                    vm.class_code_loads(),
                 ) != entry_marks;
                 if fired_any || moved {
                     return Err(n.after_partial_writes().into());

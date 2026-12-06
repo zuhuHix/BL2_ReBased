@@ -909,40 +909,98 @@ fn this_tree(c: &NativeCall<'_>, key: &str) -> Result<ObjRef, VmError> {
     c.this.ok_or_else(|| script_err(key, "called without a skill tree"))
 }
 
-/// Checks that `obj` is resident (neither unloaded, failed, nor short-slotted), refusing write-free with
-/// `NotYet { NotRead }` without triggering a lazy load.
+/// Checks that `obj` has a defined class layout and is resident (neither unloaded, failed, nor short-slotted),
+/// refusing write-free with `NotYet { NotRead }` without triggering a lazy load.
 pub(crate) fn require_resident(vm: &Vm, obj: ObjRef, what: &str) -> Result<(), VmError> {
     let entry = vm.space.heap.get(obj)?;
-    let short = vm
-        .space
-        .classes
-        .get_layout(entry.class)
-        .is_some_and(|l| entry.slots.len() < l.slot_count() as usize);
-    if vm.defs.is_unloaded(&vm.space, obj) || vm.defs.is_failed(&vm.space, obj) || short {
+    let not_ready = match vm.space.classes.get_layout(entry.class) {
+        Some(l) => !l.is_defined() || entry.slots.len() < l.slot_count() as usize,
+        None => true,
+    };
+    if vm.defs.is_unloaded(&vm.space, obj) || vm.defs.is_failed(&vm.space, obj) || not_ready {
         return Err(NotYet::not_read(format!("{what} is not loaded"), RECORD_GAPS).into());
     }
     Ok(())
 }
 
-/// Validates that `this` is a resident `WillowGame.PlayerSkillTree` instance (load-free, write-free).
+/// Checks that `obj`'s class layout is defined (before ancestry checks so an undefined stub cannot silently answer
+/// `is_a == false`), refusing write-free with `NotYet { NotRead }`.
+pub(crate) fn require_class_defined(vm: &Vm, obj: ObjRef, what: &str) -> Result<(), VmError> {
+    let class = vm.space.heap.get(obj)?.class;
+    if vm.space.classes.get_layout(class).is_none_or(|l| !l.is_defined()) {
+        return Err(NotYet::not_read(format!("{what} has an undefined class layout"), RECORD_GAPS).into());
+    }
+    Ok(())
+}
+
+/// Refuses write-free in `ParityMode::Off` when `prop` on `obj` (or its archetype chain) was skipped at load time.
+pub(crate) fn require_not_skipped(
+    vm: &Vm,
+    obj: ObjRef,
+    prop: ow_object::ids::PropId,
+    name: &str,
+    what: &str,
+) -> Result<(), VmError> {
+    if vm.parity != ParityMode::Off {
+        return Ok(());
+    }
+    if vm.defs.is_skipped_or_inherited(&vm.space, obj, prop) {
+        return Err(NotYet::not_read(
+            format!("{what}: {name} was skipped when loading this object or its archetype"),
+            RECORD_GAPS,
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn require_skill_def_not_skipped(vm: &Vm, skill_ref: ObjRef, what: &str) -> Result<(), VmError> {
+    if vm.parity != ParityMode::Off {
+        return Ok(());
+    }
+    let class = vm.space.heap.get(skill_ref)?.class;
+    for name in [
+        "SkillName",
+        "SkillType",
+        "MaxGrade",
+        "bSubjectToGradeRules",
+        "InitialDuration",
+        "DefaultStartingGrade",
+        "bCanBeToggledOff",
+        "ActionSkillArchetype",
+        "SkillEffectDefinitions",
+        "SkillConstraints",
+        "SkillEffectPresentations",
+    ] {
+        if let Some(p) = vm.space.prop(class, name) {
+            require_not_skipped(vm, skill_ref, p, name, what)?;
+        }
+    }
+    Ok(())
+}
+
+/// Validates that `this` is a resident `WillowGame.PlayerSkillTree` instance (ancestry before residency; load-free,
+/// write-free).
 fn resident_skill_tree(c: &NativeCall<'_>, key: &str) -> Result<ObjRef, VmError> {
     let this = this_tree(c, key)?;
-    require_resident(c.vm, this, key)?;
+    require_class_defined(c.vm, this, key)?;
     if !is_a(&c.vm.space, this, "WillowGame.PlayerSkillTree").map_err(SkillError::from)? {
         return Err(script_err(key, "receiver is not a WillowGame.PlayerSkillTree"));
     }
+    require_resident(c.vm, this, key)?;
     Ok(this)
 }
 
 /// Load-free preflight walk of a `SkillTreeDefinition` and every reachable branch, layout, and tier skill.
-/// Missing or malformed properties are left for [`read_tree`] to report as `BadData`; any unloaded handle refuses
-/// immediately with `NotYet { NotRead }` and zero lazy loads.
+/// Missing or malformed properties are left for [`read_tree`] to report as `BadData`; any unloaded handle or skipped
+/// semantic property refuses immediately with `NotYet { NotRead }` and zero lazy loads.
 fn preflight_tree_resident(vm: &Vm, tree_def: ObjRef) -> Result<(), VmError> {
     require_resident(vm, tree_def, "PlayerSkillTree.Initialize: SkillTreeDefinition")?;
     let class = vm.space.heap.get(tree_def)?.class;
     let Some(root_prop) = vm.space.prop(class, "Root") else {
         return Ok(());
     };
+    require_not_skipped(vm, tree_def, root_prop, "Root", "PlayerSkillTree.Initialize: SkillTreeDefinition")?;
     if !vm.space.classes.decl(root_prop).is_some_and(|d| d.array_dim == 1) {
         return Err(SkillError::bad("SkillTreeDefinition.Root is not a scalar property (array_dim != 1)").into());
     }
@@ -966,6 +1024,13 @@ fn preflight_branch_resident(
     require_resident(vm, branch, "PlayerSkillTree.Initialize: SkillTreeBranchDefinition")?;
     let class = vm.space.heap.get(branch)?.class;
     if let Some(layout_prop) = vm.space.prop(class, "Layout") {
+        require_not_skipped(
+            vm,
+            branch,
+            layout_prop,
+            "Layout",
+            "PlayerSkillTree.Initialize: SkillTreeBranchDefinition",
+        )?;
         if !vm.space.classes.decl(layout_prop).is_some_and(|d| d.array_dim == 1) {
             return Err(SkillError::bad("SkillTreeBranchDefinition.Layout is not a scalar property (array_dim != 1)").into());
         }
@@ -975,9 +1040,26 @@ fn preflight_branch_resident(
                 *layout,
                 "PlayerSkillTree.Initialize: SkillTreeBranchLayoutDefinition",
             )?;
+            let l_class = vm.space.heap.get(*layout)?.class;
+            if let Some(lt_prop) = vm.space.prop(l_class, "Tiers") {
+                require_not_skipped(
+                    vm,
+                    *layout,
+                    lt_prop,
+                    "Tiers",
+                    "PlayerSkillTree.Initialize: SkillTreeBranchLayoutDefinition",
+                )?;
+            }
         }
     }
     if let Some(tiers_prop) = vm.space.prop(class, "Tiers") {
+        require_not_skipped(
+            vm,
+            branch,
+            tiers_prop,
+            "Tiers",
+            "PlayerSkillTree.Initialize: SkillTreeBranchDefinition",
+        )?;
         if !vm.space.classes.decl(tiers_prop).is_some_and(|d| d.array_dim == 1) {
             return Err(SkillError::bad("SkillTreeBranchDefinition.Tiers is not a scalar property (array_dim != 1)").into());
         }
@@ -988,12 +1070,24 @@ fn preflight_branch_resident(
                 for s in skills.iter() {
                     if let Value::Object(Some(skill_ref)) = s {
                         require_resident(vm, *skill_ref, "PlayerSkillTree.Initialize: tier SkillDefinition")?;
+                        require_skill_def_not_skipped(
+                            vm,
+                            *skill_ref,
+                            "PlayerSkillTree.Initialize: tier SkillDefinition",
+                        )?;
                     }
                 }
             }
         }
     }
     let children: Vec<ObjRef> = if let Some(children_prop) = vm.space.prop(class, "Children") {
+        require_not_skipped(
+            vm,
+            branch,
+            children_prop,
+            "Children",
+            "PlayerSkillTree.Initialize: SkillTreeBranchDefinition",
+        )?;
         if !vm.space.classes.decl(children_prop).is_some_and(|d| d.array_dim == 1) {
             return Err(SkillError::bad("SkillTreeBranchDefinition.Children is not a scalar property (array_dim != 1)").into());
         }
@@ -1029,6 +1123,7 @@ fn read_proficiencies_preflight(vm: &mut Vm, key: &str) -> Result<Vec<ObjRef>, V
         .space
         .prop(g_class, "TheGlobalsDefinition")
         .ok_or_else(|| script_err(key, "engine globals class declares no TheGlobalsDefinition"))?;
+    require_not_skipped(vm, globals, gd_prop, "TheGlobalsDefinition", key)?;
     match vm.space.classes.decl(gd_prop) {
         Some(d) if d.array_dim == 1 && matches!(d.kind, PropKind::Object { .. }) => {}
         _ => {
@@ -1057,6 +1152,7 @@ fn read_proficiencies_preflight(vm: &mut Vm, key: &str) -> Result<Vec<ObjRef>, V
         .space
         .prop(gd_class, "WeaponProficiencySkills")
         .ok_or_else(|| script_err(key, "GlobalsDefinition declares no WeaponProficiencySkills"))?;
+    require_not_skipped(vm, gdef, prof_prop, "WeaponProficiencySkills", key)?;
     match vm.space.classes.decl(prof_prop) {
         Some(d) if d.array_dim == 1 && matches!(&d.kind, PropKind::Array(inner) if matches!(inner.as_ref(), PropKind::Object { .. })) => {}
         _ => {
@@ -1084,6 +1180,11 @@ fn read_proficiencies_preflight(vm: &mut Vm, key: &str) -> Result<Vec<ObjRef>, V
                     *skill_ref,
                     "PlayerSkillTree.Initialize: WeaponProficiencySkills entry",
                 )?;
+                require_skill_def_not_skipped(
+                    vm,
+                    *skill_ref,
+                    "PlayerSkillTree.Initialize: WeaponProficiencySkills entry",
+                )?;
                 profs.push(*skill_ref);
             }
             Value::Object(None) | Value::None => {}
@@ -1107,6 +1208,7 @@ fn preflight_upgrade_player_stats(vm: &Vm, tree_obj: ObjRef, key: &str) -> Resul
     let Some(outer) = vm.space.heap.get(tree_obj)?.outer else {
         return Ok(());
     };
+    require_class_defined(vm, outer, "PlayerSkillTree.UpgradeSkill: outer")?;
     if !is_a(&vm.space, outer, "WillowGame.WillowPlayerController").map_err(SkillError::from)? {
         return Ok(());
     }
@@ -1120,6 +1222,7 @@ fn preflight_upgrade_player_stats(vm: &Vm, tree_obj: ObjRef, key: &str) -> Resul
         .space
         .prop(class, "PlayerStats")
         .ok_or_else(|| script_err(key, "WillowPlayerController declares no PlayerStats"))?;
+    require_not_skipped(vm, outer, stats_prop, "PlayerStats", key)?;
     match vm.space.classes.decl(stats_prop) {
         Some(d) if d.array_dim == 1 && matches!(d.kind, PropKind::Object { .. }) => {}
         _ => {
@@ -1336,12 +1439,11 @@ fn skill_type_of_byte(b: u8) -> Option<SkillType> {
 
 fn require_resident_tree(vm: &Vm, this: ObjRef, what: &str) -> Result<(), VmError> {
     let entry = vm.space.heap.get(this)?;
-    let short_slots = vm
-        .space
-        .classes
-        .get_layout(entry.class)
-        .is_some_and(|l| entry.slots.len() < l.slot_count() as usize);
-    if short_slots || vm.defs.is_unloaded(&vm.space, this) || vm.defs.is_failed(&vm.space, this) {
+    let not_ready = match vm.space.classes.get_layout(entry.class) {
+        Some(l) => !l.is_defined() || entry.slots.len() < l.slot_count() as usize,
+        None => true,
+    };
+    if not_ready || vm.defs.is_unloaded(&vm.space, this) || vm.defs.is_failed(&vm.space, this) {
         return Err(NotYet::not_read(
             format!("{what}: PlayerSkillTree is not resident (a load is a write)"),
             RECORD_UNINIT,
@@ -1362,6 +1464,7 @@ fn validate_tree_query_layout(
     let class = vm.space.heap.get(this)?.class;
     let mut reflected_non_empty = false;
     if let Some(p_skills) = vm.space.prop(class, "Skills") {
+        require_not_skipped(vm, this, p_skills, "Skills", what)?;
         let Some(decl) = vm.space.classes.decl(p_skills) else {
             return Err(VmError::Script {
                 function: what.to_string(),
@@ -1387,6 +1490,7 @@ fn validate_tree_query_layout(
     if let Some(b) = skill_type_byte
         && let Some(p_idx) = vm.space.prop(class, "FirstSkillTypeIndex")
     {
+        require_not_skipped(vm, this, p_idx, "FirstSkillTypeIndex", what)?;
         let Some(decl) = vm.space.classes.decl(p_idx) else {
             return Err(VmError::Script {
                 function: what.to_string(),
@@ -1441,6 +1545,7 @@ pub fn register_initialize(vm: &mut Vm) -> Result<(), VmError> {
                 }
                 let def = obj_arg(c, 0)?;
                 if let Some(def_ref) = def {
+                    require_class_defined(c.vm, def_ref, "PlayerSkillTree.Initialize: SkillTreeDefinition")?;
                     if !is_a(&c.vm.space, def_ref, "WillowGame.SkillTreeDefinition")
                         .map_err(SkillError::from)?
                     {
