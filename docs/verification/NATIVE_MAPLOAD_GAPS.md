@@ -36,7 +36,7 @@ Doc-comment mentions (`game_info.rs` lines 9, 39, 102; `player.rs` line 29; `bri
 | 13 | `player.rs:156` | Local player that already has `Actor` set | **Closed** (§2.1) | Neither local-player spawn nor world play-actor spawn refuses an already-set `LocalPlayer.Actor`; `LocalPlayer.Actor` is unconditionally overwritten with the new controller (or `None` on failure). |
 | 14 | `player.rs:198` | `Login` returned `None` with empty `ErrorMessage` | **Closed** (§2.3) | World play-actor spawn returns `None`, local-player spawn sets `LocalPlayer.Actor = None` and returns `false`, and map load skips error localization when the error string is empty and continues cleanly. |
 | 15 | `bringup.rs:158` | `game_info()` outside map route when `WorldInfo.Game == None` | **Closed** (§1.1) | Same full game-info setup rule as items 4–8 (or, inside world begin-play itself, `WorldInfo.Game == None` simply skips `InitGame` and post-bringup `GameInfo` hooks without spawning a `GameInfo`). |
-| 16 | `bringup.rs:271` | `bringup::pending()` list of 9 `NotYet::not_read` items | **Closed / Reclassified** (§3.4) | All 9 listed items are now identified: `WillowGame.WillowGameInfo.PreBeginPlay`'s `Hardcore` command-line check discards its result (no-op); the pre-bringup flag is an engine global, not a `GameInfo` field; `PhysicsVolume`, pending-kill (`RF_PendingKill`), script execution-frame setup, `DefaultPhysicsVolume`, and the local-player spawn call site are closed; remaining engine-subsystem items (time-reset helper, Kismet `GameSequences`, level actor-list sort, component/volume/registration layers) reclassify from `NotRead` to `LayerAbsent`. |
+| 16 | `bringup.rs:271` | `bringup::pending()` list of 9 `NotYet::not_read` items | **Closed / Reclassified** (§3.4) | All 9 listed items are now identified: `WillowGame.WillowGameInfo.PreBeginPlay`'s `Hardcore` command-line check discards its result (no-op); the pre-bringup flag is an engine global, not a `GameInfo` field; `PhysicsVolume`, pending-kill flag, script execution-frame setup, `DefaultPhysicsVolume`, and the local-player spawn call site are closed; remaining engine-subsystem items (time-reset helper, Kismet `GameSequences`, level actor-list sort, component/volume/registration layers) reclassify from `NotRead` to `LayerAbsent`. |
 | 17 | `bringup.rs:279` | `bLoadIfPhysXLevel0/1/2` filter in `init_actor` | **Closed** (§3.2) | Reads `Engine.PhysXLevel` (`0`, `1`, `2`). Keeps an actor if and only if the matching `bLoadIfPhysXLevel{0,1,2}` flag is set. If clear: non-static actors are destroyed; static actors are hidden (`SetHidden(true)`) and have collision disabled (`SetCollisionType(COLLIDE_NoCollision)`). |
 | 18 | `bringup.rs:328` | Network client bring-up pass | **Closed** (§3.2) | During the level actor play-initialization pass on a network client, for actors not yet script-initialized: destroys dynamic deletable actors (neither `bStatic` nor `bNoDelete`); otherwise, when `bExchangedRoles` is clear, swaps `Role` and `RemoteRole` and sets `bExchangedRoles` to true. |
 | 19 | `bringup.rs:387` | `map_route_pending()`: `WorldInfo.NavigationPointList` at load | **Partially Closed / Layer Guard** (§3.5) | Level navigation-list join prepends each level's `NavListStart..NavListEnd` (plus `CoverList` and `PylonList`) onto `WorldInfo.NavigationPointList` after running each point's level-added registration hook; dynamic additions append to the level's tail. Reading the untagged tail of `Engine.Level` from cooked packages stays a package-loader gap (`LayerAbsent` / loader follow-up; see §3.5). |
@@ -76,12 +76,13 @@ The receiver of `SetGameType(MapName, Options, Portal)` is **always the class de
 
 ### 1.3 Game INI hierarchy (`WillowGame.ini` vs `DefaultGame.ini`, closes `game_info.rs:282`)
 
-Native config initialization builds the merged game INI (`game-ini:`) through a multi-file hierarchy (`UNVERIFIED` in game):
+Behavioral contract for merged game INI (`game-ini:`) resolution (`UNVERIFIED` in game):
 
-1. Starts from the game's default config file (`DefaultGame.ini`, overridable on the command line via `DEFGAMEINI=`) and recursively follows `[Configuration] BasedOn=` entries (so `BaseGame.ini` is read as the base, then `DefaultGame.ini` is overlaid on top of it).
-2. Merges the user's generated/saved `WillowGame.ini` (overridable via `GAMEINI=`) on top of that hierarchy (or reads `WillowGame.ini` directly when already generated and up to date with the defaults).
-3. Therefore, **`WillowGame.ini` overrides `DefaultGame.ini`** whenever present and newer/active.
-4. When `[Engine.GameInfo] DefaultGame` (or `DefaultServerGame` on servers) is absent or empty across the merged game INI, the engine does **not** error — Priority 3 falls back to `Engine.GameInfo` (skipping `SetGameType`).
+- **Inputs:** `BaseGame.ini` (referenced via `[Configuration] BasedOn=`), `DefaultGame.ini` (overridable via `DEFGAMEINI=`), and user `WillowGame.ini` (overridable via `GAMEINI=`).
+- **Observable results:**
+  - `DefaultGame.ini` overlays `BaseGame.ini`, and user `WillowGame.ini` overlays that merged hierarchy (or is read directly when already generated and up to date with defaults), so **`WillowGame.ini` overrides `DefaultGame.ini`** whenever present and active.
+  - When `[Engine.GameInfo] DefaultGame` (or `DefaultServerGame` on servers) is absent or empty across the merged game INI, Priority 3 falls back to `Engine.GameInfo` without error (skipping `SetGameType`).
+- **Side effects and observable ordering constraints:** layering applies in strict precedence order `BaseGame.ini` -> `DefaultGame.ini` -> `WillowGame.ini`.
 
 ### 1.4 INI parsing semantics: quotes, prefixes, and duplicates (closes `game_info.rs:129, 132, 136`)
 
@@ -132,23 +133,18 @@ The engine's config-file loader has two distinct parsing modes (`UNVERIFIED` in 
 - `Engine.LocalPlayer`: 1 class (no subclasses).
 - `Engine.PlayerController`: subclassed through `WillowGame.WillowPlayerController` (and split-screen/debug subclasses).
 
-**Native behavior (local-player spawn and world play-actor spawn, `UNVERIFIED` in game):**
+**Behavioral contract (local-player spawn and world play-actor spawn, `UNVERIFIED` in game):**
 
-1. **No guard against an existing `LocalPlayer.Actor` (closes `player.rs:156`).** Neither local-player spawn nor world play-actor spawn checks whether `LocalPlayer.Actor` is already non-None. Both branches unconditionally overwrite `LocalPlayer.Actor` with the newly spawned controller (or `None` if server `Login` fails).
-
-2. **Server / standalone branch (`NM_Standalone`, `NM_DedicatedServer`, `NM_ListenServer`):**
-   - Calls `Engine.LocalPlayer.GetUniqueNetId()` (see §2.2).
-   - Calls world play-actor spawn with URL, `ROLE_SimulatedProxy` (`1`) as `RemoteRole`, the `LocalPlayer`, the unique net ID, an output error string, and the net player index.
-   - **`RemoteRole` is unconditionally `ROLE_SimulatedProxy` (`1`)** (closes `player.rs:148` and `:153`). Inside world play-actor spawn, after `GameInfo.Login` returns a non-None `PlayerController`, the engine assigns `Role = ROLE_Authority` (`3`) and `RemoteRole = ROLE_SimulatedProxy` (`1`), binds the controller to the `LocalPlayer` via `SetPlayer`, and sets `LocalPlayer.Actor` to the controller.
-   - Returns whether `LocalPlayer.Actor` is non-None.
-
-3. **Network client branch (`NM_Client` — closes `player.rs:140`):**
-   - Checks whether the engine instance is an `Engine.GameEngine` and reads `PendingLevelPlayerControllerClassName` (`StrProperty` on `Engine.GameEngine`).
-   - Loads that class as a subclass of `Engine.PlayerController`. If the name is empty or fails to load, falls back to `Engine.PlayerController`.
-   - Spawns the controller directly at zero location and zero rotation (does **not** call `GameInfo.Login`).
-   - Casts the spawned actor to `Engine.PlayerController` and stores it in `LocalPlayer.Actor`.
-   - Sets the controller's `NetPlayerIndex` to the `LocalPlayer`'s index inside `Engine.GamePlayers` (or `255` if not found in `GamePlayers`).
-   - Binds the controller to the `LocalPlayer` via `SetPlayer`, notifies the viewport client, clears `LocalPlayer.bSentSplitJoin`, and returns whether `LocalPlayer.Actor` is non-None.
+- **Inputs:** receiver `LocalPlayer` (which may already have `LocalPlayer.Actor` set), world `NetMode`, travel URL, `Engine.GamePlayers`, and (on `NM_Client`) `Engine.GameEngine.PendingLevelPlayerControllerClassName`.
+- **Observable results:**
+  - **Existing `LocalPlayer.Actor` (closes `player.rs:156`):** neither local-player spawn nor world play-actor spawn guards against an already-set `LocalPlayer.Actor`; both branches unconditionally overwrite `LocalPlayer.Actor` with the newly spawned controller (or `None` if server `Login` fails).
+  - **Server / standalone (`NM_Standalone`, `NM_DedicatedServer`, `NM_ListenServer`; closes `player.rs:148, 153`):**
+    - Queries `Engine.LocalPlayer.GetUniqueNetId()` (§2.2) and passes **`RemoteRole = ROLE_SimulatedProxy` (`1`)** unconditionally to world play-actor spawn along with the URL, `LocalPlayer`, unique net ID, output error string, and net player index.
+    - When `GameInfo.Login` returns a non-`None` `PlayerController`, sets `Role = ROLE_Authority` (`3`) and `RemoteRole = ROLE_SimulatedProxy` (`1`), binds the controller to the `LocalPlayer` via `SetPlayer`, stores it in `LocalPlayer.Actor`, and returns `true` (or `false` with `LocalPlayer.Actor = None` on failure).
+  - **Network client (`NM_Client`; closes `player.rs:140`):**
+    - Does **not** call `GameInfo.Login`. When the engine instance is an `Engine.GameEngine`, loads `PendingLevelPlayerControllerClassName` (`StrProperty` on `Engine.GameEngine`) as a subclass of `Engine.PlayerController`, falling back to `Engine.PlayerController` when empty or unloadable.
+    - Spawns the controller directly at zero location and zero rotation, stores the `Engine.PlayerController` in `LocalPlayer.Actor`, sets `NetPlayerIndex` to the `LocalPlayer`'s index in `Engine.GamePlayers` (or `255` if absent), binds via `SetPlayer`, notifies the viewport client, clears `LocalPlayer.bSentSplitJoin`, and returns whether `LocalPlayer.Actor` is non-`None`.
+- **Side effects and observable ordering constraints:** `GetUniqueNetId()` runs before `GameInfo.Login` on server/standalone worlds; on `NM_Client`, controller spawning and `LocalPlayer.Actor` assignment precede `SetPlayer` binding, viewport notification, and clearing `bSentSplitJoin`.
 
 ### 2.2 `Engine.LocalPlayer.GetUniqueNetId` (closes `player.rs:143`)
 
@@ -184,7 +180,7 @@ Across non-null entries in `Level.Actors` (in index order, skipping `bStatic` ac
 
 - **Network client pass (closes `bringup.rs:328`):** On `NM_Client` for any actor with `bScriptInitialized` clear, destroys actors that are neither `bStatic` nor `bNoDelete` (actor destruction with network-force false and level-modify true); otherwise, if `bExchangedRoles` is clear, swaps `Role` and `RemoteRole` and sets `bExchangedRoles` to true.
 - **PhysX level filter (closes `bringup.rs:279`):** Reads `Engine.PhysXLevel` (`0` = low, `1` = medium, `2` = high). An actor passes only when the flag corresponding to that level (`bLoadIfPhysXLevel0`, `bLoadIfPhysXLevel1`, or `bLoadIfPhysXLevel2`) is set. When an actor fails the filter (or `PhysXLevel` is outside `0..=2`), non-static actors are destroyed while `bStatic` actors are hidden (`SetHidden(true)`) and have collision disabled (`SetCollisionType(COLLIDE_NoCollision)`, value `1`).
-- **Core actor initialization:** For surviving actors with both `bDeleteMe` and the pending-kill flag (`RF_PendingKill`) clear, initializes `LastRenderTime` to the largest-magnitude negative finite IEEE-754 single-precision float (`-f32::MAX` / `f32::MIN`), assigns `PhysicsVolume` to the world's default physics volume, empties `Touching`, and initializes the actor's script execution state frame whenever `bScriptInitialized` is clear or the actor has no script `StateFrame`.
+- **Core actor initialization:** For surviving actors with both `bDeleteMe` and the pending-kill object flag clear, initializes `LastRenderTime` to the largest-magnitude negative finite IEEE-754 single-precision float (`-f32::MAX` / `f32::MIN`), assigns `PhysicsVolume` to the world's default physics volume, empties `Touching`, and initializes the actor's script execution state frame whenever `bScriptInitialized` is clear or the actor has no script state frame.
 
 ### 3.3 Level actor initialization routing details
 
@@ -198,7 +194,7 @@ Confirmed from the actor initialization routing pass (`UNVERIFIED` in game): whe
 | 2 | Time reset's two engine calls | First call lazily initializes a singleton engine timing/physics helper; second resets its state to `0`. Zero UnrealScript property writes. | **Reclassify to `LayerAbsent`** ("engine timing helper"). |
 | 3 | Bring-up's URL options and setup calls | Copies URL parts into the world's internal URL state (unless `?load`), clears two world strings and streaming-level bookkeeping fields, and initializes rendering/physics/nav subsystems. No UnrealScript events or gameplay fields. | **Reclassify to `LayerAbsent`** ("world subsystem setup"). |
 | 4 | Flagged engine object and second engine object of `BeginPlay` | First obtains or spawns the world's default physics volume (`Engine.DefaultPhysicsVolume`, setting `Priority = -1000000` and `bNoDelete = true`); second obtains the persistent level's first Kismet game sequence (`PersistentLevel.GameSequences[0]`) and starts its begin-play. | **First: Closed** (implement `DefaultPhysicsVolume` creation or `LayerAbsent("physics volume")` if unmodeled); **Second: Reclassify to `LayerAbsent`** ("Kismet sequence"). |
-| 5 | `init_actor`: `PhysicsVolume`, unnamed object flag, script-execution virtual | `PhysicsVolume` is set to the world's default physics volume; the unnamed object flag is the pending-kill flag (`RF_PendingKill`); the hook initializes the actor's script execution `StateFrame`. | **Closed** — implement `PhysicsVolume` + `RF_PendingKill` check (or mark `DefaultPhysicsVolume` as `LayerAbsent` if not spawned). |
+| 5 | `init_actor`: `PhysicsVolume`, unnamed object flag, script-execution virtual | `PhysicsVolume` is set to the world's default physics volume; the unnamed object flag is the pending-kill object flag; the hook initializes the actor's script execution state frame. | **Closed** — implement `PhysicsVolume` + pending-kill check (or mark `DefaultPhysicsVolume` as `LayerAbsent` if not spawned). |
 | 6 | Per-level engine call after `BeginPlay` | Level actor-list sort: keeps slot 0 (`WorldInfo`) and slot 1 (`DefaultBrush`), partitions remaining non-`bDeleteMe` actors into static non-replicated, static replicated, and dynamic ranges, and rebuilds the tickable-actors cache. | **Reclassify to `LayerAbsent`** ("level actor-list sort / tick cache"). |
 | 7 | Routing engine calls without script events (physics volumes, component begin play, pre extra virtual, `Pawn`/`SkeletalMeshActor` registration) | Engine subsystem bookkeeping (physics-volume assignment, attached component begin-play, `Engine.Actor.PreBeginPlay` physics/tick-group hook, world `Engine.Pawn` and `Engine.SkeletalMeshActor` registration). | **Reclassify to `LayerAbsent`** ("collision/component/registration subsystems"). |
 | 8 | `WillowGameInfo`'s `PreBeginPlay` override call with text `Hardcore` | `WillowGame.WillowGameInfo.PreBeginPlay` calls its parent `PreBeginPlay`, then checks the command line for the `Hardcore` parameter and **discards the return value**. Exact no-op. | **Closed (exact no-op)** — remove from `pending()`. |

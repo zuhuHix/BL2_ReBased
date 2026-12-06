@@ -175,7 +175,7 @@ on `main` awaiting implementation): covers world game-info setup (`NM_Client`/de
 last-wins duplicates, `game-ini:` lookup), local-player and world play-actor spawn (`ROLE_SimulatedProxy`, `NM_Client`
 branch, overwrite existing `Actor`, empty-error `Login == None`, scripted `Engine.LocalPlayer.GetUniqueNetId`), world
 begin-play, actor play-initialization, and actor initialization routing (`bResetTime = true`, `bSkipStatic = false`,
-`NM_Client` pass, `Engine.PhysXLevel` `bLoadIfPhysXLevel0/1/2` filter, `RF_PendingKill` and `DefaultPhysicsVolume`,
+`NM_Client` pass, `Engine.PhysXLevel` `bLoadIfPhysXLevel0/1/2` filter, pending-kill flag and `DefaultPhysicsVolume`,
 `WillowGame.WillowGameInfo.PreBeginPlay` `Hardcore` no-op, level actor-list sort, and cooked `Engine.Level` tail order
 through `NavListStart..PylonListEnd`), and reclassifies remaining engine-subsystem / loader pending items from `NotRead`
 to `LayerAbsent`. No code changed, so no measured number moved. UNVERIFIED in game. Decision `2026-12-05-49`.
