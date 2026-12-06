@@ -71,8 +71,8 @@ packages: complete 15-class `Engine.WillowInventory.IsDLCRequirementMet` census 
 `DownloadableItemSetDefinition.CanUse` -> `CanConsume` -> `IsInstalled && IsLicensed` chain through
 `WillowDownloadableContentManager` (pure-data false on missing `PackageDef` or zero `LicenseMask`, else typed DLC
 entitlement `LayerAbsent`), zero lazy loads for `AMMO_NOT_LOADED` / `BALANCE_NOT_LOADED` / `HUD_DEFINITION` /
-`LINE_UNLOADED` (`NotPorted`), complete `ClientSetHUD` / `WillowHUD.Destroyed` / `CreateHUDMovie` disassembly, exact
-IEEE 754 octree and SIMD slab rules for `LINE_MALFORMED`, complete 5-class `WillowPawn` trace-filter census (adding
+`LINE_UNLOADED` (`NotPorted`), complete `ClientSetHUD` / `WillowHUD.Destroyed` / `CreateHUDMovie` inspection, exact
+IEEE 754 octree and slab rules for `LINE_MALFORMED`, complete 5-class `WillowPawn` trace-filter census (adding
 `WillowAICranePawn` and `DeployableTurretActor`), `Volume.bPawnsOnly` pawn-cast rejection for `WillowHUD`, and
 `Terrain.ShouldTrace` (`TraceFlags & 8192` on resolved primitive `Owner` only). No code changed in this branch, so no
 measured number on `main` moved. UNVERIFIED in game. Decision `2026-12-05-99`.

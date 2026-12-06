@@ -23,7 +23,7 @@ so a separate clean-room implementer lane can close every remaining `NotRead` in
      `LicenseMask` returns false purely from definition data; otherwise maps to a typed `LayerAbsent` boundary for the
      downloadable content entitlement manager.
 2. **`hud_harness.rs` — HUD setup (7 literal sites closed):**
-   - `SECOND_SET_UP`: disassembled `PlayerController.ClientSetHUD`, `WillowPlayerController.ClientSetHUD`, and
+   - `SECOND_SET_UP`: inspected `PlayerController.ClientSetHUD`, `WillowPlayerController.ClientSetHUD`, and
      `WillowHUD.Destroyed` (no unread destroy behaviour; `HUD` adds no override and `WillowHUD.Destroyed` clears 3
      timers, closes 3 movie references that are None headlessly, and calls `Actor.Destroyed`).
    - `NO_GAME`, `HUD_CLASS`, `HUD_DEFINITION` (None and non-resident), and `BEGUN_PLAY`: settled from `ClientSetHUD`,
@@ -34,9 +34,9 @@ so a separate clean-room implementer lane can close every remaining `NotRead` in
    - `LINE_GEOMETRY`: level-BSP collision-geometry layer (`LayerAbsent`).
    - `LINE_UNLOADED` and uncertain stand-in component classes: zero lazy loads -> host residency/class-table boundary
      (`NotPorted`).
-   - `LINE_MALFORMED`: exact IEEE 754 octree and SIMD slab behaviour read (NaN endpoints skip octree traversal; negative
-     extents equal `abs(extent)`; NaN bounds do not cull and flow conservatively into collision; overflowing limits
-     still allow finite axes to cull).
+   - `LINE_MALFORMED`: exact IEEE 754 octree and axis-aligned slab behaviour read (NaN endpoints skip octree traversal;
+     negative extents equal `abs(extent)`; NaN bounds do not cull and flow conservatively into collision; overflowing
+     limits still allow finite axes to cull).
    - `LINE_ACTOR`: all 5 `WillowPawn` subclasses (`WillowPawn`, `WillowAIPawn`, `WillowAICranePawn`,
      `DeployableTurretActor`, `WillowPlayerPawn`) reject under flags 134357638; zero `WillowPickup` subclasses exist;
      `Volume` with `bPawnsOnly` calls `SourceActor`'s pawn-cast virtual which returns None for `WillowHUD` (so every

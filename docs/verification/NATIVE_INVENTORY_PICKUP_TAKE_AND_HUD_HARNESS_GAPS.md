@@ -46,8 +46,8 @@ harness setup and the pickup-targeting line walk), leaving **zero** remaining `N
 | 343 (used at 346, 361, 409, 429) | `LINE_UNLOADED` (`line_walk`) | Non-resident `target`, live `walked` actor, `part` component, or `owner` | **CLOSED -> `NotPorted` (host residency)** | Section 3.3: The world line check and collision-octree walker perform zero lazy package loads; pure host residency boundary (`NotPorted`). |
 | 401 | Uncertain stand-in component class (`line_walk`) | Stand-in component class not loaded in class table | **CLOSED -> `NotPorted` (host class table)** | Section 3.3: Pure host class-table/residency boundary (`NotPorted`), not unread native behaviour. |
 | 433 (used at 439, 458) | `LINE_ACTOR` (`line_walk`) | Candidate not rejected by `trace_filter` and bounds overlap or bounds unavailable | **CLOSED (exact native rules + `LayerAbsent`)** | Section 3.4: Closes every sub-rule: (1) all 5 `WillowPawn` subclasses (`WillowPawn`, `WillowAIPawn`, `WillowAICranePawn`, `DeployableTurretActor`, `WillowPlayerPawn`) reject under flags 134357638; (2) zero subclasses of `WillowPickup` exist across all 9 script packages; (3) `Volume` with `bPawnsOnly` calls `SourceActor`'s pawn-cast virtual, which returns None for `WillowHUD`, so every `bPawnsOnly` volume is rejected (`NotTested`); (4) `Terrain` trace filter returns `(TraceFlags & 8192) != 0` on the resolved primitive `Owner` only (never the walked actor when `Owner` differs), reaching terrain heightfield collision (`LayerAbsent`); (5) `Owner` chain walk performs zero lazy loads (`NotPorted`); (6) surviving blockers (world geometry, movers, terrain, or unknown primitive bounds) reach collision-octree admission and per-primitive line tests -> typed `LayerAbsent` ("collision octree and primitive line test"). |
-| 443 | `LINE_MALFORMED` (`line_walk`) | Non-finite `centre`/`extent` or negative `extent` | **CLOSED (exact IEEE SIMD slab rule)** | Section 3.2: Per-primitive SIMD slab test computes both `centre - extent` and `centre + extent` slabs and immediately takes elementwise min and max, so negative extents behave identically to `abs(extent)`; NaN centre or extent makes the SIMD `<` cull check evaluate false, so it never culls the primitive (flows conservatively into the collision layer `LayerAbsent`). |
-| 449 | `LINE_MALFORMED` (`line_walk`) | Overflowing `centre[i] +/- extent[i]` (non-finite or unordered limits) | **CLOSED (exact IEEE SIMD slab rule)** | Section 3.2: Overflow produces positive/negative infinity on that axis without erroring; finite axes can still cull the primitive cleanly, while an infinite slab on one axis simply fails to cull on that axis (passing conservatively into the collision layer `LayerAbsent` if no other axis culls it). |
+| 443 | `LINE_MALFORMED` (`line_walk`) | Non-finite `centre`/`extent` or negative `extent` | **CLOSED (exact IEEE 754 slab rule)** | Section 3.2: Per-primitive axis-aligned slab testing is symmetric in `extent`, so negative extents behave identically to `abs(extent)`; NaN centre or extent causes the cull comparison to evaluate false, so it never culls the primitive (flows conservatively into the collision layer `LayerAbsent`). |
+| 449 | `LINE_MALFORMED` (`line_walk`) | Overflowing `centre[i] +/- extent[i]` (non-finite or unordered limits) | **CLOSED (exact IEEE 754 slab rule)** | Section 3.2: Overflow produces positive/negative infinity on that axis without erroring; finite axes can still cull the primitive cleanly, while an infinite slab on one axis simply fails to cull on that axis (passing conservatively into the collision layer `LayerAbsent` if no other axis culls it). |
 
 ---
 
@@ -105,42 +105,39 @@ reveals **only three distinct native implementations** (`UNVERIFIED` in game):
 
 ### 1.3 `DownloadableItemSetDefinition.CanUse(Other)`: full DLC entitlement chain (`DLC_ITEM_SET`, line 301)
 
-Decompilation of the complete call chain in `Borderlands2.exe` settles what happens whenever
+Static inspection of the DLC entitlement chain in `Borderlands2.exe` settles the behavioral contract whenever
 `BalanceDefinition.DlcItemSet` is non-None (`UNVERIFIED` in game):
 
-1. **`DownloadableItemSetDefinition.CanUse(Other)`** tail-calls **`DownloadableContentDefinition.CanConsume(Other)`**
-   (inherited on `DownloadableItemSetDefinition`).
-2. **`DownloadableContentDefinition.CanConsume(Other)`** evaluates:
-   - first checks `this.IsInstalled()`,
-   - if true, checks `this.IsLicensed(Other)`,
-   - returns **true** if and only if both return true, otherwise **false**.
-   *(Before returning, it also runs debug-string formatting calls that check `IsLicensed(None)` and `IsInstalled()` for
-   diagnostic logging with no gameplay state side effects.)*
-3. **Engine DLC manager lookup (`IsInstalled` and `IsLicensed`):**
-   - Both methods fetch the engine singleton, cast it to `GameEngine`, read its `DownloadableContentManager`, and cast
-     that to `WillowDownloadableContentManager`.
-   - **If no `WillowDownloadableContentManager` exists**, both `IsInstalled()` and `IsLicensed(Other)` immediately return
-     **false**.
-4. **`WillowDownloadableContentManager.IsContentInstalled(ContentDef)`:**
-   - If `ContentDef` is None or `ContentDef.PackageDef` is None: returns **false**.
-   - Looks up `ContentDef.PackageDef` in the manager's `PackageDefToContentState` map (inserting a zero-initialized
-     entry `{licensedMask = 0, installedMask = 0}` if absent).
-   - Computes the bitwise AND of the entry's installed mask and `ContentDef.LicenseMask`, interpreted as a signed 32-bit
-     integer, and returns **true** iff that signed result is strictly greater than 0.
-   - **Pure-data short-circuit:** whenever `ContentDef.PackageDef` is None OR `ContentDef.LicenseMask` is 0,
-     `IsContentInstalled` is guaranteed to return **false** regardless of platform entitlements!
-5. **`WillowDownloadableContentManager.IsContentLicensed(ContentDef, PlayerController)`:**
-   - If `ContentDef` is None: returns **false**.
-   - **Local branch (`PlayerController` is None, or `PlayerController.IsLocalPlayerController()` returns true):**
-     - Looks up `ContentDef.PackageDef` in `PackageDefToContentState` (returning **false** if `PackageDef` is None).
-     - Returns **true** iff `ContentDef.LicenseMask == 0` OR the signed 32-bit bitwise AND of the entry's licensed mask
-       and `ContentDef.LicenseMask` is strictly greater than 0.
-   - **Remote branch (`PlayerController` is non-None and not a local player controller):**
-     - Casts `PlayerController.Player` to `NetConnection`; if it is a child connection, resolves its parent connection.
-     - If `ContentDef.PackageDef` is non-None, first tests `PackageDef.PackageId` (1-based bit index in a 128-bit
-       bitmask) against the connection's replicated simple package license cache. If that returns false and
-       `PackageDef.bUsesExtendedLicensing` is nonzero, looks up `ContentDef`'s full content ID in the extended license
-       table and tests that bit against the connection's replicated extended license cache.
+- **Inputs:** Receiver `DownloadableItemSetDefinition` (`this`, inheriting `DownloadableContentDefinition`, with
+  `PackageDef` and `LicenseMask`) and optional player controller `Other`.
+- **Observable results:**
+  - `DownloadableItemSetDefinition.CanUse(Other)` delegates to `DownloadableContentDefinition.CanConsume(Other)`, which
+    returns **true** if and only if both `IsInstalled()` and `IsLicensed(Other)` return true (otherwise **false**).
+  - Both `IsInstalled()` and `IsLicensed(Other)` resolve the engine singleton as `GameEngine` and read its
+    `DownloadableContentManager` as `WillowDownloadableContentManager`; if no `WillowDownloadableContentManager` is
+    present, both return **false**.
+  - **`WillowDownloadableContentManager.IsContentInstalled(ContentDef)`:** Returns **false** when `ContentDef` is
+    None or `ContentDef.PackageDef` is None. Otherwise resolves `ContentDef.PackageDef` in `PackageDefToContentState`
+    (defaulting absent entries to `{licensedMask = 0, installedMask = 0}`) and returns **true** iff
+    `(installedMask & ContentDef.LicenseMask)` interpreted as a signed 32-bit integer is strictly greater than `0`.
+    Consequently, whenever `ContentDef.PackageDef` is None or `ContentDef.LicenseMask` is `0`, `IsContentInstalled` is
+    guaranteed to return **false** regardless of platform entitlements.
+  - **`WillowDownloadableContentManager.IsContentLicensed(ContentDef, PlayerController)`:** Returns **false** when
+    `ContentDef` is None.
+    - For a local query (`PlayerController` is None or `PlayerController.IsLocalPlayerController()` is true): returns
+      **false** if `ContentDef.PackageDef` is None; otherwise returns **true** iff `ContentDef.LicenseMask == 0` or the
+      signed 32-bit bitwise AND of `PackageDefToContentState[PackageDef].licensedMask` and `ContentDef.LicenseMask` is
+      strictly greater than `0`.
+    - For a remote player (`PlayerController` is non-None and not local): resolves `PlayerController.Player` as a
+      `NetConnection` (walking from a child connection to its parent connection). When `ContentDef.PackageDef` is
+      non-None, tests `PackageDef.PackageId` (1-based bit index in a 128-bit bitmask) against the connection's
+      replicated simple package license cache; if unset and `PackageDef.bUsesExtendedLicensing` is nonzero, tests
+      `ContentDef`'s full content ID against the connection's replicated extended license cache.
+- **Side effects and observable ordering constraints:**
+  - `CanConsume` tests `IsInstalled()` before `IsLicensed(Other)` (short-circuiting on false). Diagnostic logging in
+    `CanConsume` may also query `IsLicensed(None)` and `IsInstalled()` with no gameplay state side effects.
+  - Looking up an absent `PackageDef` in `PackageDefToContentState` inserts a zero-initialized `{licensedMask = 0,
+    installedMask = 0}` cache entry on the DLC manager; no package loads or gameplay actor mutations occur.
 
 **Proposed Off answer (zero `NotRead`):**
 
@@ -158,31 +155,30 @@ Decompilation of the complete call chain in `Borderlands2.exe` settles what happ
 ## 2. `crates/ow-inventory/src/hud_harness.rs`: headless HUD harness setup (`hud_plan` / `harness_hud`)
 
 The headless HUD harness in `hud_harness.rs` is a Rust host test-harness helper (not a game native) created under Hub
-rulings 1–3 on `#806`. Disassembling the relevant `Engine.upk` and `WillowGame.upk` UnrealScript functions closes every
-remaining `NotRead` stop in `hud_plan` and `harness_hud`.
+rulings 1–3 on `#806`. Static inspection of the relevant `Engine.upk` and `WillowGame.upk` UnrealScript functions closes
+every remaining `NotRead` stop in `hud_plan` and `harness_hud`.
 
 ### 2.1 Second set-up when `myHUD` is already set (`SECOND_SET_UP`, line 156)
 
 `NATIVE_LINK7_HUD_TARGETING.md` section 3 left `SECOND_SET_UP` as `NotRead` solely because the old HUD's destroy events
-had not been read. Disassembly of `Engine.upk` and `WillowGame.upk` now settles them completely (`UNVERIFIED` in game):
+had not been read. Static inspection of `Engine.upk` and `WillowGame.upk` now settles them completely (`UNVERIFIED` in
+game):
 
-- **`PlayerController.ClientSetHUD(class newHUDType, optional bool bShowLobby)`:**
-  1. If `myHUD` is non-None, calls `myHUD.Destroy()`.
-  2. Sets `myHUD` to `Spawn(newHUDType, Self)` when `newHUDType` is non-None, else None.
-- **`WillowPlayerController.ClientSetHUD(class newHUDType, optional bool bShowLobby)`:**
-  1. Captures `bShowHUD` from the existing `myHUD` (or from `newHUDType.default.bShowHUD` when `myHUD` is None, or true
-     when `newHUDType` is None).
-  2. Calls `PlayerController.ClientSetHUD(newHUDType, bShowLobby)`.
-  3. On a local player controller, subscribes to `GFxMovieManager`, initializes `GFxUIManager`, and handles lobby UI
-     (presentation/Scaleform layer), then restores `bShowHUD`.
-- **`Engine.HUD.Destroyed`:** does **not** override `Actor.Destroyed`.
-- **`WillowHUD.Destroyed`:**
-  1. Clears three timers on `Self`: `PlayStatusMovie`, `_OpenHUDMovie`, and `CreateWeaponScopeMovie`.
-  2. If `HUDMovie` is non-None: calls `HUDMovie.Close()`, then sets `HUDMovie` to None.
-  3. If `WeaponScopeMovie` is non-None: calls `WeaponScopeMovie.Close()`, then sets `WeaponScopeMovie` to None.
-  4. If `PickupItemCard` is non-None: calls `PickupItemCard.Show(false)` and `PickupItemCard.Close()`, then sets
-     `PickupItemCard` to None.
-  5. Calls `Actor.Destroyed()`.
+- **Inputs:** Controller (`PlayerController` / `WillowPlayerController`), `newHUDType` class (may be None), optional
+  `bShowLobby` flag, and any existing `myHUD`.
+- **Observable results:** No return value. After `ClientSetHUD` completes, `myHUD` holds the newly spawned instance of
+  `newHUDType` owned by the controller, or `None` when `newHUDType` is `None`.
+- **Side effects and observable ordering constraints:**
+  - `PlayerController.ClientSetHUD` destroys any existing non-None `myHUD` (`myHUD.Destroy()`) strictly **before**
+    spawning `newHUDType` (when non-None) and assigning `myHUD`.
+  - `WillowPlayerController.ClientSetHUD` preserves `bShowHUD` from the prior `myHUD` (falling back to
+    `newHUDType.default.bShowHUD` when `myHUD` is None, or `true` when `newHUDType` is None), delegates to
+    `PlayerController.ClientSetHUD`, runs local-player presentation/Scaleform setup (`GFxMovieManager` subscription,
+    `GFxUIManager` init, lobby UI), and restores `bShowHUD`.
+  - `Engine.HUD` does **not** override `Actor.Destroyed`.
+  - `WillowHUD.Destroyed` clears three timers on `Self` (`PlayStatusMovie`, `_OpenHUDMovie`, `CreateWeaponScopeMovie`),
+    closes and nulls any non-None movie references (`HUDMovie.Close()`, `WeaponScopeMovie.Close()`,
+    `PickupItemCard.Show(false)` then `PickupItemCard.Close()`), and chains to `Actor.Destroyed()`.
 
 Because the headless harness HUD never creates `HUDMovie`, `WeaponScopeMovie`, or `PickupItemCard` (all three stay
 None) and never starts those timers, tearing down an existing harness HUD has **no unread destroy behaviour**. The
@@ -193,7 +189,7 @@ error) rather than `NotRead`.
 
 ### 2.2 Missing `Game`, missing `HUDType`, or non-`WillowHUD` `HUDType` (`NO_GAME`, line 159; `HUD_CLASS`, lines 162 and 170)
 
-Script disassembly of `GameInfo.GenericPlayerInitialization`, `WillowPlayerController.SwitchPlayerClass`, and
+Static inspection of `GameInfo.GenericPlayerInitialization`, `WillowPlayerController.SwitchPlayerClass`, and
 `PlayerController.ClientSetHUD` settles every branch (`UNVERIFIED` in game):
 
 - **`WorldInfo.Game` is None (`NO_GAME`, line 159):** `GenericPlayerInitialization` is a method on `GameInfo` (only
@@ -218,7 +214,7 @@ Script disassembly of `GameInfo.GenericPlayerInitialization`, `WillowPlayerContr
 
 ### 2.3 Missing or non-resident `GlobalsDefinition.HUDDefinition` (`HUD_DEFINITION`, lines 177 and 179)
 
-Script disassembly of `WillowHUD.CreateHUDMovie` and `NATIVE_PICKUP_TARGETING.md` section 1 confirm (`UNVERIFIED` in
+Static inspection of `WillowHUD.CreateHUDMovie` and `NATIVE_PICKUP_TARGETING.md` section 1 confirm (`UNVERIFIED` in
 game):
 
 - `WillowHUD.CreateHUDMovie` fetches `GlobalsDefinition` via `WillowGlobals.GetGlobalsDefinition()`. When
@@ -271,40 +267,34 @@ In the world multi-line check:
 
 ### 3.2 Non-finite endpoints, negative extents, and overflowing bounds (`LINE_MALFORMED`, lines 340, 443, and 449)
 
-Reading the exact zero-extent line-check implementation in `Borderlands2.exe` (the collision-octree actor line check and
-its recursive octree node walker) settles all three `LINE_MALFORMED` stops (`UNVERIFIED` in game):
+Static inspection of the zero-extent octree line check in `Borderlands2.exe` establishes the IEEE 754 single-precision
+behavioral contract for all three `LINE_MALFORMED` stops (`UNVERIFIED` in game):
 
-1. **Endpoints `from` and `to` (line 340):**
-   - The native computes `dir = to - from` and `invDir = 1.0 / dir` in IEEE 754 single precision, flips negative
-     direction axes into a positive-ray octant frame, computes root-octree entry/exit times (`tEnter`, `tExit`), and
-     enters octree recursion only when `tEnter < tExit` (an ordered single-precision comparison).
-   - When an endpoint component is NaN and propagates into `tEnter` or `tExit`, the ordered comparison `tEnter < tExit`
-     evaluates **false**, so the octree is never entered and the actor line check reports **no hit**.
-   - Infinite endpoint components proceed through normal IEEE 754 slab arithmetic without throwing or refusing.
-   - **Proposed Off answer:** either follow the exact IEEE 754 slab behaviour (returning no hit on NaN endpoints) or
-     treat non-finite synthetic endpoints as a **script data error** — never `NotRead`.
-2. **Candidate bounds `centre` and `extent` (line 443):**
-   - For every candidate primitive in an octree node, the native runs a 4-lane SIMD slab test computing:
-     - `slabA = (centre - extent - lineExtent - start) * invDir`,
-     - `slabB = (centre + extent + lineExtent - start) * invDir`,
-     - elementwise `tMaxVec = max(slabA, slabB)` (clamped against the current best hit fraction `1.0`),
-     - elementwise `tMinVec = min(slabA, slabB)` (clamped against `0.0`),
-     - horizontal `tExit = min(tMaxVec)` and `tEnter = max(tMinVec)`,
-     - and enters the owner-chain / `ShouldTrace` / `LineCheck` path when the SIMD comparison `(tExit < tEnter)` yields
-       an all-zero mask (i.e., **not** strictly `tExit < tEnter`).
-   - **Negative `extent`:** because the native immediately takes elementwise `min(slabA, slabB)` and `max(slabA, slabB)`
-     on `centre - extent` and `centre + extent`, swapping `extent` to `-extent` merely swaps `slabA` and `slabB` and
-     produces the **exact same slab** as `abs(extent)`! Negative extents are therefore handled identically to the
-     absolute extent.
-   - **NaN `centre` or `extent`:** because SIMD `<` (`tExit < tEnter`) returns false (mask bit 0) whenever either side
-     is NaN, a NaN slab **never culls the primitive**; the candidate falls through conservatively to `ShouldTrace` and
-     `LineCheck` (which maps to the collision-octree / primitive-line-test `LayerAbsent` in section 3.4, not `NotRead`).
-3. **Overflowing box limits `centre[i] +/- extent[i]` (line 449):**
-   - In IEEE 754 single precision, overflow produces `+Inf` or `-Inf` on that axis with no error.
-   - Finite axes can still cull the primitive cleanly (for instance, a primitive with overflowing X bounds that is far
-     away on finite Z still produces `tExit_Z < tEnter_Z` or `tExit_Z < 0` or `tEnter_Z > 1` and is culled!).
-   - An axis whose slab spans `[-Inf, +Inf]` simply fails to cull on that axis; if no other axis culls it, the candidate
-     falls through conservatively to `ShouldTrace` and `LineCheck` (`LayerAbsent`), not `NotRead`.
+- **Inputs:** Ray endpoints `from` and `to`, and each candidate primitive's axis-aligned bounding box (`centre`,
+  `extent`, combined with `lineExtent`).
+- **Observable results:**
+  - **Endpoints `from` and `to` (line 340):** The root octree entry check uses an ordered single-precision interval test
+    (`tEnter < tExit`). Whenever a NaN endpoint component propagates into the interval bounds, the ordered check
+    evaluates **false**, actor octree traversal is skipped, and the actor line check reports **no hit**. Infinite
+    endpoint components follow ordinary IEEE 754 single-precision slab arithmetic without raising an error.
+  - **Negative `extent` (line 443):** Per-primitive slab bounds are formed symmetrically from both `centre - extent`
+    and `centre + extent` and ordered per axis via min/max before clamping to `[0.0, bestHitFraction]`, so a negative
+    extent component produces the **exact same slab interval** as `abs(extent)`.
+  - **NaN `centre` or `extent` (line 443):** A primitive is culled only when the ordered comparison `tExit < tEnter`
+    holds; because a NaN component makes that comparison evaluate **false**, a NaN box never culls the primitive and
+    instead passes conservatively to `ShouldTrace` and `LineCheck` (mapping to the collision-octree / primitive-line-test
+    `LayerAbsent` in section 3.4, not `NotRead`).
+  - **Overflowing box limits `centre[i] +/- extent[i]` (line 449):** Single-precision overflow yields `+Inf` or `-Inf`
+    on that axis without error. Finite axes can still cull the primitive cleanly (for example, a primitive with
+    overflowing X bounds that is disjoint on finite Z is still culled); an axis spanning `[-Inf, +Inf]` simply does not
+    cull on that axis and passes conservatively to `ShouldTrace` and `LineCheck` (`LayerAbsent`) if no other axis culls
+    it.
+- **Side effects and observable ordering constraints:**
+  - Pure read-only geometric culling with zero lazy loads and zero state mutations.
+  - **Proposed Off answer:** Follow the exact IEEE 754 slab behavior above (returning no hit on NaN endpoints, treating
+    negative extents as `abs(extent)`, allowing finite axes to cull overflowing boxes, and passing unculled NaN/infinite
+    boxes conservatively to `ShouldTrace` / collision `LayerAbsent`), or reject non-finite synthetic endpoints as a
+    script data error — never `NotRead`.
 
 ### 3.3 Unloaded objects and uncertain stand-in component classes (`LINE_UNLOADED`, line 343; uncertain stand-in part, line 401)
 
@@ -337,7 +327,7 @@ static analysis of `Borderlands2.exe` and the 9 installed script packages (`UNVE
    - Across all 9 script packages, **zero subclasses of `WillowPickup` exist**; the entire subtree is solely
      `Engine.DroppedPickup` and `WillowGame.WillowPickup`, both inheriting `Actor.ShouldTrace`.
 3. **`Volume` with `bPawnsOnly` (`SOURCE_VOLUME_TEST`):**
-   - Decompilation of `Volume.ShouldTrace` settles the source-actor volume test completely: when `Volume.bPawnsOnly` is
+   - Static inspection of `Volume.ShouldTrace` settles the source-actor volume test completely: when `Volume.bPawnsOnly` is
      set, it returns false if `SourceActor` is None, and otherwise calls `SourceActor`'s pawn-cast virtual (`GetAPawn`),
      returning false if that returns None.
    - Checking that virtual slot across `Actor`, `Pawn`, `WillowPawn` (all 5 subclasses), `DroppedPickup`,
@@ -346,7 +336,7 @@ static analysis of `Borderlands2.exe` and the 9 installed script packages (`UNVE
    - **Result:** for `WillowHUD`'s pickup-targeting line check (whose `SourceActor` is the `WillowHUD`, not a `Pawn`),
      **every `bPawnsOnly` volume is unconditionally `NotTested`**! This closes `SOURCE_VOLUME_TEST` completely.
 4. **`Terrain` trace filter (`TERRAIN_HANDLING`):**
-   - Decompilation of `Terrain.ShouldTrace` shows a single test: it returns **`(TraceFlags & 8192) != 0`** (bit 8192 =
+   - Static inspection of `Terrain.ShouldTrace` shows a single test: it returns **`(TraceFlags & 8192) != 0`** (bit 8192 =
      terrain flag), reading no other actor or component flags.
    - Furthermore, the octree walker resolves `owner = primitive.Owner` and calls `ShouldTrace` **exclusively on
      `owner`** (never on the walked actor when `primitive.Owner` points to a different actor). Thus the conservative
