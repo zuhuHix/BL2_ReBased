@@ -150,21 +150,12 @@ fn resident_scalar_field(cx: &mut EvalCx<'_>, obj: ObjRef, prop_name: &str) -> R
             .into(),
         });
     }
-    if let Some(defs) = defs {
-        let mut cur = Some(obj);
-        for _ in 0..64 {
-            let Some(h) = cur else {
-                break;
-            };
-            if defs.is_skipped_or_inherited(space, h, p) {
-                return Err(NotYet::not_read(
-                    format!("{RESOLVER}: {prop_name} was skipped during decode"),
-                    RECORD,
-                )
-                .into());
-            }
-            cur = space.heap.get(h).ok().and_then(|o| o.archetype);
-        }
+    if defs.is_some_and(|d| d.is_skipped_or_inherited(space, obj, p)) {
+        return Err(NotYet::not_read(
+            format!("{RESOLVER}: {prop_name} was skipped during decode"),
+            RECORD,
+        )
+        .into());
     }
     Ok(space.read(obj, PropAddr::scalar(p))?.clone())
 }

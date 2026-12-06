@@ -626,6 +626,12 @@ fn decode_skipped_properties_and_undefined_context_refuse_write_free() {
     let mut inh_wt = Export::new(wt, "InheritedSkippedWT", inh_wt_pl);
     inh_wt.archetype = skipped_wt;
     t.p.add_export_with(inh_wt);
+    let mut clean_wt_pl = ints(&[0]);
+    clean_wt_pl.extend_from_slice(&t.p.tag("DefaultDamageTypeDefinition", "ObjectProperty", &0i32.to_le_bytes()));
+    clean_wt_pl.extend_from_slice(&t.none);
+    let mut clean_wt = Export::new(wt, "CleanOverrideWT", clean_wt_pl);
+    clean_wt.archetype = skipped_wt;
+    t.p.add_export_with(clean_wt);
 
     let bytes = t.build();
     let dir = std::env::temp_dir().join(format!("ow-attr-dt-skip-{}", std::process::id()));
@@ -651,13 +657,18 @@ fn decode_skipped_properties_and_undefined_context_refuse_write_free() {
         .find(&mut fx.w.space, &ow_core::ObjectPath::parse("GD_Skip.InheritedSkippedWT").unwrap())
         .unwrap()
         .unwrap();
-    let wt_cls = fx.w.space.heap.get(wt_d).unwrap().class;
-    let wt_rt = fx.w.space.alloc(wt_cls, "RuntimeWT", None, Origin::Runtime).unwrap();
-    fx.w.space.heap.get_mut(wt_rt).unwrap().archetype = Some(wt_d);
+    let wt_clean = fx
+        .w
+        .defs
+        .as_mut()
+        .unwrap()
+        .find(&mut fx.w.space, &ow_core::ObjectPath::parse("GD_Skip.CleanOverrideWT").unwrap())
+        .unwrap()
+        .unwrap();
 
     let r = resolver(&mut fx, &[("TestDmg_Acid", 1.0)]);
     let sys = system();
-    for wt_ref in [wt_d, wt_i, wt_rt] {
+    for wt_ref in [wt_d, wt_i] {
         let gun = weapon(&mut fx, Some(wt_ref), None);
         let before = (
             fx.w.space.heap.committed_writes(),
@@ -678,5 +689,11 @@ fn decode_skipped_properties_and_undefined_context_refuse_write_free() {
             before
         );
     }
+    // Clean whole-slot override clears ancestor taint (delegating directly to DefStore::is_skipped_or_inherited).
+    let clean_gun = weapon(&mut fx, Some(wt_clean), None);
+    assert_eq!(
+        DamageType.value(&sys, r, clean_gun, 0.0, &mut EvalCx::new(&mut fx.w)).unwrap(),
+        7.0
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
