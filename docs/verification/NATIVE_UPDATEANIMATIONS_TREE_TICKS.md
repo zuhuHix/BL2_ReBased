@@ -98,7 +98,10 @@ On an `AnimNodeSequence`, `WillowAnimNodeSequence` or `WillowAnimNodeSequenceAdd
 
 **Net effect:** the node keeps its name and holds no sequence (link-up -1), unless it is issuing notifies under
 another name. Every additive node also re-sets its additive sequence by `AddAnimSeqName` and looks that name up; with
-the auto-name flag that name is first set to `Add_<asked name>`.
+the auto-name flag that name is first set to `Add_<asked name>` *(superseded for the notify-guarded case by
+[NATIVE_TREE_TICKS_AND_AIM_OFFSET_GAPS.md](NATIVE_TREE_TICKS_AND_AIM_OFFSET_GAPS.md) section 2.1, decision
+`2026-12-05-81`: formatted from the post-base `AnimSeqName`, so `"Add_" + kept_name` when notify-guarded and
+`"Add_None"` otherwise)*.
 
 **A correction to NATIVE_ANIM_NODE_INIT.md section 2 D.** The sequence family's initialisation calls the same "set
 animation" with None through the class table, as here. So for `WillowAnimNodeSequenceAdditiveBlend` the initialisation
@@ -124,6 +127,14 @@ Asked a name that is not None, on the component:
 - the first set that answers gives the sequence. No set: None.
 
 ## 5. Proposed Off answer (for the implementer)
+
+> **Partially superseded by [NATIVE_TREE_TICKS_AND_AIM_OFFSET_GAPS.md](NATIVE_TREE_TICKS_AND_AIM_OFFSET_GAPS.md)
+> section 2 (decision `2026-12-05-81`):** the exact-class 28-class `EMPTY_STEP` allowlist below is superseded by
+> load-free `Engine.AnimNode` hierarchy dispatch (including `AnimNodeSequenceBlendBase` / `AnimNodeSequenceBlendByAim`);
+> `AUTO_NAME_ISSUING` is retired (`"Add_" + kept_name` when notify-guarded); `SEQUENCE_CHANGES` is implemented for
+> clean empty / base `AnimMetaData` / inactive `AnimMetaData_SkelControl*` (with decode-skip `NotRead` guards via
+> `DefStore::is_skipped_or_inherited` in preflight and active skel-control detach reclassified to `NotPorted`); and
+> `LINKUP`, `NOT_LOADED`, and `TICK_NODE_NOT_LOADED` are reclassified from `NotRead` to `NotPorted`.
 
 This replaces `bone_transform`'s `TREE_TICKS` refusal for a tree whose tick list holds only these classes. **Every rule
 is UNVERIFIED.** The preflight is write-free and load-free: no store load, no class-code load and nothing interned. A
@@ -239,11 +250,16 @@ After `UpdateAnimations`, `UpdateAnimSets` returns and `ApplyBodyClassStartingVa
 2. **By fit:** the 4-byte shift past `CachedNumDesiredBones`, and the component's tag field, anim-set list and the
    set's sequence list.
 3. **Not read:**
-   - the virtual called on the old sequence's `MetaData` objects;
-   - the found sequence's mesh link-up;
+   - the virtual called on the old sequence's `MetaData` objects *(read since in
+     [NATIVE_TREE_TICKS_AND_AIM_OFFSET_GAPS.md](NATIVE_TREE_TICKS_AND_AIM_OFFSET_GAPS.md) section 2.3, decision
+     `2026-12-05-81`)*;
+   - the found sequence's mesh link-up *(read since in
+     [NATIVE_TREE_TICKS_AND_AIM_OFFSET_GAPS.md](NATIVE_TREE_TICKS_AND_AIM_OFFSET_GAPS.md) section 2.4, decision
+     `2026-12-05-81`)*;
    - the lookup's fallback switch;
    - which name the additive override builds from when `bIsIssuingNotifies` keeps the old name (issuing, name not
-     None);
+     None) *(read since in [NATIVE_TREE_TICKS_AND_AIM_OFFSET_GAPS.md](NATIVE_TREE_TICKS_AND_AIM_OFFSET_GAPS.md)
+     section 2.1, decision `2026-12-05-81`)*;
    - which anim sets her mesh's list holds at `UpdateAnimations` (it decides whether `ADD_Idle` matches).
 4. **The hub's call:** NATIVE_ANIM_NODE_INIT.md D's missing additive override and its issuing-notifies guard (section
    3), and an anim-set preload if the lookup needs one.
