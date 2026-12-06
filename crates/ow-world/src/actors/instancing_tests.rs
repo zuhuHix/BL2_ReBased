@@ -561,3 +561,255 @@ fn decode_skipped_component_property_refuses_write_free() {
     assert!(plan_components(&mut vm, tpl_clean).is_ok());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Regression for Runner R JOB 181 (`L9 phaselock_enemy` `Spawn`):
+/// 1. A component sub-object carrying decode-skipped non-instanced properties (a non-reference nested struct like
+///    `Zone { Bounds: ToyBounds, Index: int }`, a scalar `array<int>`, a plain non-component `ObjectProperty` without
+///    `CPF_NEED_CTOR_LINK`, a container struct with only a plain non-component `ObjectProperty`, and a `CPF_NATIVE`
+///    struct holding an object field) must NOT block `plan_components` / `instance_components` (both direct and
+///    inherited from the component CDO), and the copied component must retain its skipped-decode taint via
+///    `DefStore::inherit_skipped_taints`.
+/// 2. Genuine subobject-bearing decode-skipped properties (a component property, a `CPF_NEED_CTOR_LINK` object
+///    property, a `CPF_NEED_CTOR_LINK`-inner array, or a struct containing a component/delegate field) STILL refuse
+///    with `Missing::NotRead` (and template-level refusals stay write-free and load-free).
+#[test]
+fn decode_skipped_non_instanced_component_props_succeed_while_subobject_bearing_props_still_refuse() {
+    use ow_defs::identity::IdentityPolicy;
+    use ow_package::testkit::reflect::{toy_array_of, toy_struct};
+    use ow_package::testkit::script::ScriptToy;
+    use ow_package::testkit::{Export, ints};
+
+    use super::{CPF_COMPONENT, CPF_NATIVE};
+
+    let core_bytes = {
+        let mut t = ScriptToy::with_imports(&["Class"]);
+        let object = t.class("Object", 0);
+        t.class("Component", object);
+        t.build()
+    };
+
+    let engine_bytes = {
+        let mut t = ScriptToy::with_imports(&[
+            "Class",
+            "ScriptStruct",
+            "IntProperty",
+            "FloatProperty",
+            "ObjectProperty",
+            "ComponentProperty",
+            "DelegateProperty",
+            "ArrayProperty",
+            "StructProperty",
+        ]);
+        let core = t.p.add_import("Core", "Package", 0, "Core");
+        let object = t.p.add_import("Core", "Class", core, "Object");
+        let component = t.p.add_import("Core", "Class", core, "Component");
+
+        let asset = t.class("ToyAsset", object);
+        let toy_comp = t.class("ToyZoneComponent", component);
+
+        // Non-reference nested struct: ToyZone { Bounds: ToyBounds { MinX: float }, Index: int }
+        let toy_bounds = toy_struct(&mut t, toy_comp, "ToyBounds", None);
+        t.prop("Float", toy_bounds, "MinX", 0, 0);
+        let toy_zone = toy_struct(&mut t, toy_comp, "ToyZone", None);
+        t.prop("Struct", toy_zone, "Bounds", 0, toy_bounds);
+        t.prop("Int", toy_zone, "Index", 0, 0);
+
+        // Container struct holding only a plain non-component ObjectProperty (outer CPF_NEED_CTOR_LINK does not make
+        // the inner plain object field instanced).
+        let toy_meta = toy_struct(&mut t, toy_comp, "ToyMeta", None);
+        t.prop("Object", toy_meta, "Asset", 0, asset);
+        t.prop("Int", toy_meta, "Tag", 0, 0);
+
+        // Native-only struct holding an Object field (Pass 2 skips CPF_NATIVE structs).
+        let toy_native = toy_struct(&mut t, toy_comp, "ToyNativeBox", None);
+        t.prop("Object", toy_native, "Owner", 0, object);
+
+        // Reference-bearing struct holding a component field (must still refuse when skipped).
+        let toy_comp_box = toy_struct(&mut t, toy_comp, "ToyCompBox", None);
+        t.prop("Component", toy_comp_box, "SubComp", CPF_COMPONENT, toy_comp);
+
+        // Reference-bearing struct holding a delegate field (must still refuse when skipped).
+        let toy_del_box = toy_struct(&mut t, toy_comp, "ToyDelBox", None);
+        t.prop("Delegate", toy_del_box, "OnTick", 0, 0);
+
+        // Non-instanced properties on ToyZoneComponent:
+        t.prop("Struct", toy_comp, "LastZone", 0x2002, toy_zone);
+        toy_array_of(&mut t, toy_comp, "Numbers", "Int", 0);
+        t.prop("Object", toy_comp, "PlainAsset", 0, asset);
+        t.prop("Struct", toy_comp, "Meta", CPF_NEED_CTOR_LINK, toy_meta);
+        t.prop("Struct", toy_comp, "NativeBox", CPF_NATIVE | 0x2002, toy_native);
+
+        // Instanced / subobject-bearing properties on ToyZoneComponent:
+        t.prop("Component", toy_comp, "ChildComp", CPF_COMPONENT, toy_comp);
+        t.prop("Object", toy_comp, "InstancedAsset", CPF_NEED_CTOR_LINK, asset);
+        let inst_elem = t.prop("Object", 0, "InstElem", CPF_NEED_CTOR_LINK, asset);
+        t.prop("Array", toy_comp, "InstancedAssets", CPF_NEED_CTOR_LINK, inst_elem);
+        t.prop("Struct", toy_comp, "CompBox", 0, toy_comp_box);
+        t.prop("Struct", toy_comp, "DelBox", 0, toy_del_box);
+
+        // Default__ToyZoneComponent carries skipped tags on all five non-instanced properties so ToyComp0 inherits
+        // every taint from its class default object (matching cooked Default__WillowAIComponent -> WillowAIComponent0).
+        let mut cdo_pl = ints(&[0]);
+        for name in ["LastZone", "Numbers", "PlainAsset", "Meta", "NativeBox"] {
+            cdo_pl.extend_from_slice(&t.p.str_tag(name, "bad-type"));
+        }
+        cdo_pl.extend_from_slice(&t.none);
+        t.p.add_export(toy_comp, "Default__ToyZoneComponent", cdo_pl);
+
+        // Actor template owning ToyComp0 (inherits the non-instanced decode skips from Default__ToyZoneComponent).
+        let actor = t.class("ToyMindActor", object);
+        t.prop("Component", actor, "ZoneComp", CPF_COMPONENT, toy_comp);
+        t.prop("Struct", actor, "ActorCompBox", 0, toy_comp_box);
+        t.prop("Struct", actor, "ActorDelBox", 0, toy_del_box);
+        let actor_inst_elem = t.prop("Object", 0, "ActorInstElem", CPF_NEED_CTOR_LINK, asset);
+        t.prop("Array", actor, "ActorInstancedAssets", CPF_NEED_CTOR_LINK, actor_inst_elem);
+
+        // Pre-allocate actor template export index: comp export needs template as outer, and template references comp.
+        // Build clean actor template first with placeholder, or add component after with template as outer?
+        // Export indices are 1-based; compute the next two indices cleanly.
+        let tpl_idx = t.p.next_export();
+        let comp_idx = tpl_idx + 1;
+
+        let mut tpl_pl = ints(&[0]);
+        tpl_pl.extend_from_slice(&t.p.tag("ZoneComp", "ObjectProperty", &comp_idx.to_le_bytes()));
+        tpl_pl.extend_from_slice(&t.none);
+        let made_tpl = t.p.add_export(actor, "GoodMindTpl", tpl_pl);
+        assert_eq!(made_tpl, tpl_idx);
+
+        let mut comp_pl = ints(&[0, 0]);
+        comp_pl.extend_from_slice(&t.none);
+        let mut comp_exp = Export::new(toy_comp, "ToyComp0", comp_pl);
+        comp_exp.outer = tpl_idx;
+        let made_comp = t.p.add_export_with(comp_exp);
+        assert_eq!(made_comp, comp_idx);
+
+        // Templates / sub-objects with genuinely subobject-bearing skipped properties:
+        for (tpl_name, bad_prop) in [
+            ("BadActorCompBoxTpl", "ActorCompBox"),
+            ("BadActorDelBoxTpl", "ActorDelBox"),
+            ("BadActorInstArrTpl", "ActorInstancedAssets"),
+        ] {
+            let mut pl = ints(&[0]);
+            pl.extend_from_slice(&t.p.str_tag(bad_prop, "bad-type"));
+            pl.extend_from_slice(&t.none);
+            t.p.add_export(actor, tpl_name, pl);
+        }
+
+        for (tpl_name, comp_name, bad_prop) in [
+            ("BadSubChildCompTpl", "BadChildComp0", "ChildComp"),
+            ("BadSubInstAssetTpl", "BadInstAsset0", "InstancedAsset"),
+            ("BadSubInstArrTpl", "BadInstArr0", "InstancedAssets"),
+            ("BadSubCompBoxTpl", "BadCompBox0", "CompBox"),
+            ("BadSubDelBoxTpl", "BadDelBox0", "DelBox"),
+        ] {
+            let t_idx = t.p.next_export();
+            let c_idx = t_idx + 1;
+            let mut pl = ints(&[0]);
+            pl.extend_from_slice(&t.p.tag("ZoneComp", "ObjectProperty", &c_idx.to_le_bytes()));
+            pl.extend_from_slice(&t.none);
+            assert_eq!(t.p.add_export(actor, tpl_name, pl), t_idx);
+
+            let mut c_pl = ints(&[0, 0]);
+            c_pl.extend_from_slice(&t.p.str_tag(bad_prop, "bad-type"));
+            c_pl.extend_from_slice(&t.none);
+            let mut c_exp = Export::new(toy_comp, comp_name, c_pl);
+            c_exp.outer = t_idx;
+            assert_eq!(t.p.add_export_with(c_exp), c_idx);
+        }
+
+        t.build()
+    };
+
+    let dir = std::env::temp_dir().join(format!("ow-world-inst-nonref-skip-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let defs = DefStore::from_synthetic(
+        &dir,
+        &[("Core.upk", &core_bytes), ("Engine.upk", &engine_bytes)],
+        IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+    )
+    .unwrap();
+    let mut vm = Vm::new(ObjectSpace::new(), defs, Rc::new(AttributeSystem::new_empty()), ParityMode::Off);
+    let actor_cls = vm.find_class("Engine.ToyMindActor").unwrap();
+    let comp_cls = vm.find_class("Engine.ToyZoneComponent").unwrap();
+
+    // 1. GoodMindTpl: ToyComp0 inherits decode-skipped LastZone, Numbers, PlainAsset, Meta, and NativeBox.
+    //    plan_components and instance_components succeed, copy ToyComp0, repoint ZoneComp, and preserve all taints.
+    let good_tpl = vm
+        .defs
+        .find(&mut vm.space, &ow_core::ObjectPath::parse("Engine.GoodMindTpl").unwrap())
+        .unwrap()
+        .unwrap();
+    let spawned = vm.instantiate(actor_cls, "").unwrap();
+    vm.space.heap.get_mut(spawned).unwrap().slots = vm.space.heap.get(good_tpl).unwrap().slots.clone();
+    let pairs = instance_components(&mut vm, good_tpl, spawned).unwrap();
+    assert_eq!(pairs.len(), 1, "ToyComp0 should be instanced cleanly");
+    let (orig_comp, copy_comp) = pairs[0];
+    assert_ne!(orig_comp, copy_comp);
+    assert_eq!(vm.space.heap.get(copy_comp).unwrap().outer, Some(spawned));
+    assert_eq!(get(&vm, spawned, "ZoneComp"), obj(copy_comp));
+    for skipped_prop in ["LastZone", "Numbers", "PlainAsset", "Meta", "NativeBox"] {
+        let p = vm.space.prop(comp_cls, skipped_prop).unwrap();
+        assert!(
+            vm.defs.is_skipped_or_inherited(&vm.space, orig_comp, p),
+            "expected {skipped_prop} taint on original component"
+        );
+        assert!(
+            vm.defs.is_skipped_or_inherited(&vm.space, copy_comp, p),
+            "expected {skipped_prop} taint inherited onto copied component"
+        );
+    }
+
+    // 2. Template-level skipped subobject-bearing properties refuse write-free and load-free with Missing::NotRead.
+    for (tpl_name, bad_prop) in [
+        ("Engine.BadActorCompBoxTpl", "ActorCompBox"),
+        ("Engine.BadActorDelBoxTpl", "ActorDelBox"),
+        ("Engine.BadActorInstArrTpl", "ActorInstancedAssets"),
+    ] {
+        let tpl = vm
+            .defs
+            .find(&mut vm.space, &ow_core::ObjectPath::parse(tpl_name).unwrap())
+            .unwrap()
+            .unwrap();
+        let before = (vm.space.heap.committed_writes(), vm.defs.load_transitions());
+        match plan_components(&mut vm, tpl).unwrap_err() {
+            VmError::NotYet(ny) => {
+                assert_eq!(ny.missing, Missing::NotRead);
+                assert!(ny.what.contains(bad_prop), "{tpl_name}: {ny:?}");
+            }
+            other => panic!("{tpl_name}: expected NotRead on {bad_prop}, got {other:?}"),
+        }
+        assert_eq!((vm.space.heap.committed_writes(), vm.defs.load_transitions()), before);
+    }
+
+    // 3. Component-level skipped subobject-bearing properties still refuse with Missing::NotRead (allocating no
+    //    copies, and write-free / load-free once the component is resident).
+    for (tpl_name, bad_prop) in [
+        ("Engine.BadSubChildCompTpl", "ChildComp"),
+        ("Engine.BadSubInstAssetTpl", "InstancedAsset"),
+        ("Engine.BadSubInstArrTpl", "InstancedAssets"),
+        ("Engine.BadSubCompBoxTpl", "CompBox"),
+        ("Engine.BadSubDelBoxTpl", "DelBox"),
+    ] {
+        let tpl = vm
+            .defs
+            .find(&mut vm.space, &ow_core::ObjectPath::parse(tpl_name).unwrap())
+            .unwrap()
+            .unwrap();
+        let before_len = vm.space.heap.len();
+        match plan_components(&mut vm, tpl).unwrap_err() {
+            VmError::NotYet(ny) => {
+                assert_eq!(ny.missing, Missing::NotRead);
+                assert!(ny.what.contains(bad_prop), "{tpl_name}: {ny:?}");
+            }
+            other => panic!("{tpl_name}: expected NotRead on {bad_prop}, got {other:?}"),
+        }
+        assert_eq!(vm.space.heap.len(), before_len, "{tpl_name}: refusal must allocate nothing");
+        // Re-running once the component is resident is strictly write-free and load-free.
+        let before = (vm.space.heap.committed_writes(), vm.defs.load_transitions());
+        assert!(matches!(plan_components(&mut vm, tpl), Err(VmError::NotYet(ny)) if ny.missing == Missing::NotRead));
+        assert_eq!((vm.space.heap.committed_writes(), vm.defs.load_transitions()), before);
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

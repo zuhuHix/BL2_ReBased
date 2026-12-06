@@ -31,8 +31,8 @@
 
 use ow_core::NotYet;
 use ow_object::heap::Origin;
-use ow_object::ids::{ClassId, ObjRef};
-use ow_object::layout::PropKind;
+use ow_object::ids::{ClassId, ObjRef, StructId};
+use ow_object::layout::{PropKind, PropertyDecl};
 use ow_object::value::{DelegateValue, StructValue, Value};
 use ow_vm::api::Vm;
 use ow_vm::error::VmError;
@@ -41,6 +41,12 @@ use std::rc::Rc;
 /// The class whose subclasses are components (public UE3 `Core.Component`), matched by path along a class's own
 /// layout chain (no lookup that could fail).
 pub const COMPONENT_CLASS: &str = "Core.Component";
+
+/// Property flag `CPF_Native` (bit 12, `4096`): Pass 2 component-instancing skip bit (gaps section 2.2).
+pub const CPF_NATIVE: u64 = 1 << 12;
+
+/// Property flag `CPF_Component` (bit 19, `524288`): component property / inner array component bit (gaps section 2.2).
+pub const CPF_COMPONENT: u64 = 1 << 19;
 
 /// Property flag `CPF_NeedCtorLink` (bit 22, `4194304`): Pass 1 deep-copy / instanced non-component sub-object gate
 /// (gaps section 2.2 and 2.4).
@@ -605,6 +611,87 @@ fn check_not_skipped(
     Ok(())
 }
 
+/// Whether an object property declared with `class` can hold a `Core.Component` instance:
+/// - `class` is `Core.Component` or a subclass of `Core.Component`, OR
+/// - `Core.Component` is a subclass of `class` (e.g. `Core.Object`), OR
+/// - when `Core.Component` is absent from a synthetic class table, `class` is a root object class
+///   (`super_class().is_none()`) or has no layout yet (conservative).
+fn class_can_hold_component(vm: &Vm, class: ClassId) -> bool {
+    if is_component(vm, class) {
+        return true;
+    }
+    let Some(layout) = vm.space.classes.get_layout(class) else {
+        return true;
+    };
+    match vm.space.classes.by_path(COMPONENT_CLASS) {
+        Some(comp_cls) => vm.space.classes.is_child_of(comp_cls, class),
+        None => layout.super_class().is_none(),
+    }
+}
+
+/// Whether a property declaration can hold a sub-object, component, interface, or CDO-delegate reference that
+/// instancing (`plan_components` / `apply_plan`) inspects (gaps section 2.2–2.4). Non-reference structs (such as
+/// bounds/index records), scalar arrays, plain non-component object properties without `CPF_NEED_CTOR_LINK`, and
+/// `CPF_NATIVE` (4096) Pass 2 properties are copied verbatim and keep any skipped-decode taint via
+/// `DefStore::inherit_skipped_taints` instead of blocking `Spawn`.
+fn may_hold_instancing_ref(vm: &Vm, decl: &PropertyDecl) -> bool {
+    let mut visited = Vec::new();
+    kind_may_hold_instancing_ref(vm, &decl.kind, decl.flags, decl.inner_flags, &mut visited)
+}
+
+fn kind_may_hold_instancing_ref(
+    vm: &Vm,
+    kind: &PropKind,
+    flags: u64,
+    inner_flags: u64,
+    visited: &mut Vec<StructId>,
+) -> bool {
+    let ctor_link = (flags & CPF_NEED_CTOR_LINK) != 0;
+    let native_only = (flags & CPF_NATIVE) != 0;
+    match kind {
+        PropKind::Object { class } => {
+            if ctor_link {
+                return true;
+            }
+            if native_only {
+                return false;
+            }
+            (flags & CPF_COMPONENT) != 0 || class_can_hold_component(vm, *class)
+        }
+        PropKind::Interface { .. } => !native_only,
+        PropKind::Delegate => true,
+        PropKind::Array(inner) => {
+            let effective_inner = inner_flags | (flags & CPF_NATIVE);
+            kind_may_hold_instancing_ref(vm, inner, effective_inner, 0, visited)
+        }
+        PropKind::Struct(sid) => {
+            if visited.len() >= 64 {
+                return true;
+            }
+            let Some(layout) = vm.space.classes.struct_layout(*sid) else {
+                return true;
+            };
+            if visited.contains(sid) {
+                return false;
+            }
+            visited.push(*sid);
+            let mut any = false;
+            for (_, field) in layout.fields() {
+                // Propagate outer `CPF_NATIVE` (Pass 2 skips native structs, gaps 2.2), but keep each field's own
+                // `CPF_NEED_CTOR_LINK` so a container struct's array ctor-link does not taint plain object fields.
+                let field_flags = field.flags | (flags & CPF_NATIVE);
+                if kind_may_hold_instancing_ref(vm, &field.kind, field_flags, field.inner_flags, visited) {
+                    any = true;
+                    break;
+                }
+            }
+            visited.pop();
+            any
+        }
+        _ => false,
+    }
+}
+
 /// Collects every object reference held by `holder`'s slots along with whether its declaring property has
 /// [`CPF_NEED_CTOR_LINK`] set (gaps section 2.4).
 fn collect_holder_refs(vm: &Vm, holder: ObjRef, out: &mut Vec<(ObjRef, bool)>) -> Result<(), VmError> {
@@ -616,14 +703,7 @@ fn collect_holder_refs(vm: &Vm, holder: ObjRef, out: &mut Vec<(ObjRef, bool)>) -
     })?;
     let mut covered = vec![false; obj.slots.len()];
     for (prop_id, decl) in props {
-        if matches!(
-            decl.kind,
-            PropKind::Object { .. }
-                | PropKind::Interface { .. }
-                | PropKind::Delegate
-                | PropKind::Array(_)
-                | PropKind::Struct(_)
-        ) {
+        if may_hold_instancing_ref(vm, decl) {
             check_not_skipped(vm, holder, prop_id, decl.name)?;
         }
         let start = prop_id.slot as usize;
