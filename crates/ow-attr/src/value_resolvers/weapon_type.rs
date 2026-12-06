@@ -12,7 +12,9 @@ use ow_object::ids::ObjRef;
 use ow_object::value::Value;
 
 use super::RECORD;
-use super::manufacturer::{check_skipped_off, definition_data_object, evaluate_fallback_off, select};
+use super::manufacturer::{
+    check_skipped_off, definition_data_object, evaluate_fallback_off, preflight_selector_on, select,
+};
 use crate::api::{AttrError, EvalCx, ValueResolver};
 use crate::eval::{byte, field, required};
 use crate::registry::AttributeSystem;
@@ -20,6 +22,16 @@ use crate::registry::AttributeSystem;
 pub(crate) struct WeaponType;
 
 impl ValueResolver for WeaponType {
+    fn preflight_read_on(
+        &self,
+        sys: &AttributeSystem,
+        resolver: ObjRef,
+        context: ObjRef,
+        cx: &mut EvalCx<'_>,
+    ) -> Result<(), AttrError> {
+        preflight_selector_on(sys, resolver, context, "WeaponTypes", cx)
+    }
+
     fn value(
         &self,
         sys: &AttributeSystem,

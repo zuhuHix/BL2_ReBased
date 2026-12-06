@@ -2195,6 +2195,19 @@ impl DefStore {
             )
     }
 
+    /// The loaded definition object at `path` if it is already resident in this store, without loading or scanning any
+    /// package; `None` if `path` is unloaded, failed, or not yet looked up.
+    pub fn find_loaded(&self, w: &ObjectSpace, path: &ObjectPath) -> Option<ObjRef> {
+        let key = path_key(path.as_str());
+        let handles = self.handles.borrow();
+        let obj = handles.by_path.get(&key).copied()?;
+        if w.heap.contains(obj) && matches!(handles.entries.get(&obj), Some(Entry::Loaded { .. })) {
+            Some(obj)
+        } else {
+            None
+        }
+    }
+
     /// The object path an unloaded handle (one whose load failed included; review r2 of #616), or a stand-in that stays
     /// one, was made for, read from the store's own record
     /// without loading anything; None for any other object. For messages (review r1 of #615: refusal texts name the

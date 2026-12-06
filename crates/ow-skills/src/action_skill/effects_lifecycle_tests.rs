@@ -5806,3 +5806,211 @@ fn sol_r3_high3_activation_refuses_bad_attribute_modifier_prop_kinds_before_beha
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// Sol r4 High #1 (#859): `preflight_read_on` recurses through `ManufacturerAttributeValueResolver`
+/// (`ValueIfNotMatched` + `Manufacturers[i].ValueIfMatched`), `WeaponTypeAttributeValueResolver`, and
+/// `ConditionalAttributeValueResolver`, so a transitive chain (`SimpleMath` -> `Manufacturer` / `WeaponType` /
+/// `Conditional` -> scripted `ProjectileAttributeContextResolver`) refuses write-free BEFORE Step 5.1 detaches the
+/// skill's existing modifiers (0 writes, 0 loads, 0 class-code loads, modifier stays attached).
+#[test]
+fn sol_r4_high1_refresh_refuses_transitive_simple_math_to_manufacturer_scripted_context_before_detaching_modifiers() {
+    let mut h = Harness::new(ParityMode::Off);
+    let speed_attr = h.make_pawn_attr("Attr_Speed", "MoveSpeed", false);
+
+    // Activate cleanly with PreAdd +15 -> MoveSpeed == 115.0.
+    let eff = h.make_effect_data(Some(speed_attr), 1, 1, true, 1, 1, 15.0, 0.0);
+    let def = h.make_skill_def("SkillDef_TransitiveMfrRefresh");
+    h.set(def, "SkillEffectDefinitions", Value::array(vec![eff]));
+    let skill = h.make_skill("Skill_TransitiveMfrRefresh", def, 1);
+    assert!(skill_activate(&mut h.vm, skill).unwrap());
+    assert_eq!(h.get(h.pawn, "MoveSpeed"), Value::Float(115.0));
+
+    // Leaf attribute: SCRIPTED context resolver (`Engine.ProjectileAttributeContextResolver`).
+    let proj_ctx_c = reg_class(
+        &mut h.vm.space,
+        "Engine.ProjectileAttributeContextResolver",
+        Some(h.object_c),
+        vec![],
+    );
+    let proj_ctx = h.vm.instantiate(proj_ctx_c, "ProjCtx_Transitive").unwrap();
+    let val_r = h.vm.instantiate(h.prop_val_c, "MissingPropVR_Transitive").unwrap();
+    let missing_name = h.vm.space.names.intern("NoSuchTransitiveProp");
+    h.set(val_r, "PropertyName", Value::Name(missing_name));
+    let inner_scripted = h.vm.instantiate(h.attr_def_c, "Attr_TransitiveScripted").unwrap();
+    h.set(inner_scripted, "ContextResolverChain", Value::array(vec![Value::Object(Some(proj_ctx))]));
+    h.set(inner_scripted, "ValueResolverChain", Value::array(vec![Value::Object(Some(val_r))]));
+
+    let const_init = Value::structure(
+        h.init_data_s,
+        vec![Value::Float(1.0), Value::Object(None), Value::Object(None), Value::Float(1.0)],
+    );
+    let scripted_init = Value::structure(
+        h.init_data_s,
+        vec![
+            Value::Float(0.0),
+            Value::Object(Some(inner_scripted)),
+            Value::Object(None),
+            Value::Float(1.0),
+        ],
+    );
+
+    // Register selector & conditional & SimpleMath classes.
+    let mfr_entry_s = h.vm.space.classes.define_struct(
+        "WillowGame.ManufacturerAttributeValueResolver.ManufacturerValueData",
+        None,
+        vec![
+            PropertyDecl::new(h.vm.space.names.intern("AssociatedManufacturerName"), PropKind::Name),
+            PropertyDecl::new(h.vm.space.names.intern("ValueIfMatched"), PropKind::Struct(h.init_data_s)),
+        ],
+    ).unwrap();
+    let mfr_c = reg_class(
+        &mut h.vm.space,
+        "WillowGame.ManufacturerAttributeValueResolver",
+        Some(h.object_c),
+        vec![
+            ("Manufacturers", PropKind::Array(Box::new(PropKind::Struct(mfr_entry_s)))),
+            ("ValueIfNotMatched", PropKind::Struct(h.init_data_s)),
+        ],
+    );
+    let wt_entry_s = h.vm.space.classes.define_struct(
+        "WillowGame.WeaponTypeAttributeValueResolver.WeaponTypeValueData",
+        None,
+        vec![
+            PropertyDecl::new(h.vm.space.names.intern("WeaponType"), PropKind::Byte { enum_: None }),
+            PropertyDecl::new(h.vm.space.names.intern("ValueIfMatched"), PropKind::Struct(h.init_data_s)),
+        ],
+    ).unwrap();
+    let wt_c = reg_class(
+        &mut h.vm.space,
+        "WillowGame.WeaponTypeAttributeValueResolver",
+        Some(h.object_c),
+        vec![
+            ("WeaponTypes", PropKind::Array(Box::new(PropKind::Struct(wt_entry_s)))),
+            ("ValueIfNotMatched", PropKind::Struct(h.init_data_s)),
+        ],
+    );
+    let cond_entry_s = h.vm.space.classes.define_struct(
+        "GearboxFramework.ConditionalAttributeInitializationData.ConditionalExpressionListEntry",
+        None,
+        vec![
+            PropertyDecl::new(h.vm.space.names.intern("Expressions"), PropKind::Array(Box::new(PropKind::Int))),
+            PropertyDecl::new(h.vm.space.names.intern("BaseValueIfTrue"), PropKind::Struct(h.init_data_s)),
+        ],
+    ).unwrap();
+    let cond_data_s = h.vm.space.classes.define_struct(
+        "GearboxFramework.ConditionalAttributeInitializationData",
+        None,
+        vec![
+            PropertyDecl::new(h.vm.space.names.intern("bEnabled"), PropKind::Bool),
+            PropertyDecl::new(
+                h.vm.space.names.intern("ConditionalExpressionList"),
+                PropKind::Array(Box::new(PropKind::Struct(cond_entry_s))),
+            ),
+            PropertyDecl::new(h.vm.space.names.intern("DefaultBaseValue"), PropKind::Struct(h.init_data_s)),
+        ],
+    ).unwrap();
+    let cond_c = reg_class(
+        &mut h.vm.space,
+        "GearboxFramework.ConditionalAttributeValueResolver",
+        Some(h.object_c),
+        vec![("ValueExpressions", PropKind::Struct(cond_data_s))],
+    );
+    let math_c = reg_class(
+        &mut h.vm.space,
+        "GearboxFramework.SimpleMathValueResolver",
+        Some(h.object_c),
+        vec![
+            ("Arg1Option", PropKind::Byte { enum_: None }),
+            ("Operand", PropKind::Byte { enum_: None }),
+            ("Arg1Attribute", PropKind::Struct(h.init_data_s)),
+            ("Argument", PropKind::Struct(h.init_data_s)),
+        ],
+    );
+
+    let pawn_ctx = h.vm.instantiate(h.pawn_ctx_c, "PawnCtx_Transitive").unwrap();
+    let maker_name = h.vm.space.names.intern("ToyMaker");
+
+    // 1. Manufacturer.ValueIfNotMatched -> scripted
+    let mfr_fallback_r = h.vm.instantiate(mfr_c, "MfrVR_Fallback").unwrap();
+    h.set(mfr_fallback_r, "Manufacturers", Value::array(vec![]));
+    h.set(mfr_fallback_r, "ValueIfNotMatched", scripted_init.clone());
+
+    // 2. Manufacturer.Manufacturers[0].ValueIfMatched -> scripted
+    let mfr_matched_r = h.vm.instantiate(mfr_c, "MfrVR_Matched").unwrap();
+    let mfr_entry = Value::structure(mfr_entry_s, vec![Value::Name(maker_name), scripted_init.clone()]);
+    h.set(mfr_matched_r, "Manufacturers", Value::array(vec![mfr_entry]));
+    h.set(mfr_matched_r, "ValueIfNotMatched", const_init.clone());
+
+    // 3. WeaponType.ValueIfNotMatched -> scripted
+    let wt_fallback_r = h.vm.instantiate(wt_c, "WtVR_Fallback").unwrap();
+    h.set(wt_fallback_r, "WeaponTypes", Value::array(vec![]));
+    h.set(wt_fallback_r, "ValueIfNotMatched", scripted_init.clone());
+
+    // 4. Conditional.ValueExpressions.DefaultBaseValue -> scripted
+    let cond_r = h.vm.instantiate(cond_c, "CondVR_Default").unwrap();
+    let cond_data = Value::structure(
+        cond_data_s,
+        vec![Value::Bool(true), Value::array(vec![]), scripted_init],
+    );
+    h.set(cond_r, "ValueExpressions", cond_data);
+
+    for (label, mid_vr) in [
+        ("SimpleMath->Manufacturer(ValueIfNotMatched)", mfr_fallback_r),
+        ("SimpleMath->Manufacturer(ValueIfMatched)", mfr_matched_r),
+        ("SimpleMath->WeaponType(ValueIfNotMatched)", wt_fallback_r),
+        ("SimpleMath->Conditional(DefaultBaseValue)", cond_r),
+    ] {
+        let mid_attr = h.vm.instantiate(h.attr_def_c, &format!("Attr_Mid_{label}")).unwrap();
+        h.set(mid_attr, "ContextResolverChain", Value::array(vec![Value::Object(Some(pawn_ctx))]));
+        h.set(mid_attr, "ValueResolverChain", Value::array(vec![Value::Object(Some(mid_vr))]));
+
+        let math_r = h.vm.instantiate(math_c, &format!("MathVR_Trans_{label}")).unwrap();
+        h.set(math_r, "Arg1Option", Value::Byte(0)); // UsePreviousValue
+        h.set(math_r, "Operand", Value::Byte(0)); // Add
+        h.set(math_r, "Arg1Attribute", const_init.clone());
+        h.set(
+            math_r,
+            "Argument",
+            Value::structure(
+                h.init_data_s,
+                vec![Value::Float(0.0), Value::Object(Some(mid_attr)), Value::Object(None), Value::Float(1.0)],
+            ),
+        );
+        let outer_attr = h.vm.instantiate(h.attr_def_c, &format!("Attr_Outer_{label}")).unwrap();
+        h.set(outer_attr, "ContextResolverChain", Value::array(vec![Value::Object(Some(pawn_ctx))]));
+        h.set(outer_attr, "ValueResolverChain", Value::array(vec![Value::Object(Some(math_r))]));
+
+        let mut rows = h.get(skill, "SkillEffects").elements().unwrap().to_vec();
+        let mut app_sv = rows[0].as_struct().unwrap().clone();
+        let mut ed_sv = app_sv.fields[0].as_struct().unwrap().clone();
+        ed_sv.fields[8] = Value::structure(
+            h.init_data_s,
+            vec![Value::Float(0.0), Value::Object(Some(outer_attr)), Value::Object(None), Value::Float(1.0)],
+        );
+        app_sv.fields[0] = Value::Struct(Rc::new(ed_sv));
+        rows[0] = Value::Struct(Rc::new(app_sv));
+        h.set(skill, "SkillEffects", Value::array(rows));
+
+        let before_writes = h.vm.space.heap.committed_writes();
+        let before_loads = h.vm.defs.load_transitions();
+        let before_code = h.vm.class_code_loads();
+        let err = skill_force_refresh(&mut h.vm, skill).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                VmError::NotYet(ref n)
+                    if n.missing == Missing::NotPorted
+                        && !n.what.starts_with(ow_core::notyet::PARTIAL_WRITES_PREFIX)
+            ),
+            "{label}: transitive scripted context must refuse write-free NotPorted before detachment, got {err:?}"
+        );
+        assert_eq!(h.vm.space.heap.committed_writes(), before_writes, "{label}: 0 writes before refusal");
+        assert_eq!(h.vm.defs.load_transitions(), before_loads, "{label}: 0 load transitions");
+        assert_eq!(h.vm.class_code_loads(), before_code, "{label}: 0 class code loads");
+        assert_eq!(
+            h.get(h.pawn, "MoveSpeed"),
+            Value::Float(115.0),
+            "{label}: old modifier must remain attached on transitive refusal"
+        );
+    }
+}

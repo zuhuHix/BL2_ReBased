@@ -20,7 +20,10 @@ use ow_object::value::Value;
 use super::RECORD;
 use crate::api::{AttrError, EvalCx, ValueResolver};
 use crate::context_resolvers::is_a;
-use crate::eval::{class_path, elements, evaluate_value, field, name, object, parity, property, required};
+use crate::eval::{
+    class_path, elements, evaluate_value, field, name, object, parity, preflight_value_on, property, required,
+    resident_field_strict,
+};
 use crate::registry::AttributeSystem;
 
 pub(crate) struct Manufacturer;
@@ -189,7 +192,44 @@ pub(super) fn select(
     evaluate_value(sys, &data, Some(context), None, cx)
 }
 
+/// Recursively preflights selector resolvers (`ManufacturerAttributeValueResolver`, `WeaponTypeAttributeValueResolver`)
+/// strictly load-free and script-free: probes `ValueIfNotMatched` (always evaluated in Off mode) and every entry's
+/// `ValueIfMatched` initialization data on `context`.
+pub(super) fn preflight_selector_on(
+    sys: &AttributeSystem,
+    resolver: ObjRef,
+    context: ObjRef,
+    entries_field: &str,
+    cx: &mut EvalCx<'_>,
+) -> Result<(), AttrError> {
+    let fallback = resident_field_strict(cx, resolver, "ValueIfNotMatched")?;
+    preflight_value_on(sys, &fallback, context, cx)?;
+    let entries = resident_field_strict(cx, resolver, entries_field)?;
+    let matched_values: Vec<Value> = {
+        let space = cx.world.parts().space;
+        let mut out = Vec::new();
+        for entry in elements("selector entries", &entries)? {
+            out.push(field(space, entry, "ValueIfMatched")?.clone());
+        }
+        out
+    };
+    for data in &matched_values {
+        preflight_value_on(sys, data, context, cx)?;
+    }
+    Ok(())
+}
+
 impl ValueResolver for Manufacturer {
+    fn preflight_read_on(
+        &self,
+        sys: &AttributeSystem,
+        resolver: ObjRef,
+        context: ObjRef,
+        cx: &mut EvalCx<'_>,
+    ) -> Result<(), AttrError> {
+        preflight_selector_on(sys, resolver, context, "Manufacturers", cx)
+    }
+
     fn value(
         &self,
         sys: &AttributeSystem,

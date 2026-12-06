@@ -1233,6 +1233,53 @@ pub(crate) fn preflight_value_on(
     preflight_init_resident_on(sys, &data, Some(context), cx)
 }
 
+/// Recursively preflights a `ConditionalAttributeInitializationData` struct on `context` strictly load-free and
+/// script-free (for `ConditionalAttributeValueResolver`).
+pub(crate) fn preflight_conditional_on(
+    sys: &AttributeSystem,
+    conditional: &Value,
+    context: ObjRef,
+    cx: &mut EvalCx<'_>,
+) -> Result<(), AttrError> {
+    let mut done = ow_core::DetSet::new();
+    preflight_conditional_in(sys, conditional, Some(Some(context)), cx, &mut done)
+}
+
+fn preflight_conditional_in(
+    sys: &AttributeSystem,
+    conditional: &Value,
+    probe_source: Option<Option<ObjRef>>,
+    cx: &mut EvalCx<'_>,
+    seen: &mut ow_core::DetSet<ObjRef>,
+) -> Result<(), AttrError> {
+    let list = field_of(cx, conditional, "ConditionalExpressionList")?;
+    let mut always = false;
+    for entry in elements("ConditionalExpressionList", &list)? {
+        let exprs = {
+            let space = cx.world.parts().space;
+            crate::expr::read_expressions(space, field(space, entry, "Expressions")?)?
+        };
+        for e in &exprs {
+            for attr in [e.attribute_operand1, e.attribute_operand2].into_iter().flatten() {
+                preflight_read_resident_on(sys, attr, probe_source, cx)?;
+            }
+        }
+        let t = field_of(cx, entry, "BaseValueIfTrue")?;
+        let nested = init_data(cx.world.parts().space, &t)?;
+        preflight_init_resident_in(sys, &nested, probe_source, cx, seen)?;
+        if exprs.is_empty() {
+            always = true;
+            break;
+        }
+    }
+    if !always {
+        let t = field_of(cx, conditional, "DefaultBaseValue")?;
+        let nested = init_data(cx.world.parts().space, &t)?;
+        preflight_init_resident_in(sys, &nested, probe_source, cx, seen)?;
+    }
+    Ok(())
+}
+
 fn preflight_read_resident_on(
     sys: &AttributeSystem,
     attr: ObjRef,
@@ -1360,27 +1407,7 @@ fn preflight_init_resident_in(
             term(cx, &formula, name, seen)?;
         }
     } else if enabled(cx, &conditional, "bEnabled")? {
-        let list = field_of(cx, &conditional, "ConditionalExpressionList")?;
-        let mut always = false;
-        for entry in elements("ConditionalExpressionList", &list)? {
-            let exprs = {
-                let space = cx.world.parts().space;
-                crate::expr::read_expressions(space, field(space, entry, "Expressions")?)?
-            };
-            for e in &exprs {
-                for attr in [e.attribute_operand1, e.attribute_operand2].into_iter().flatten() {
-                    preflight_read_resident_on(sys, attr, probe_source, cx)?;
-                }
-            }
-            term(cx, entry, "BaseValueIfTrue", seen)?;
-            if exprs.is_empty() {
-                always = true;
-                break;
-            }
-        }
-        if !always {
-            term(cx, &conditional, "DefaultBaseValue", seen)?;
-        }
+        preflight_conditional_in(sys, &conditional, probe_source, cx, seen)?;
     }
     range_and_variance(cx, &variance, &range, seen, &term)?;
     seen.insert(definition);

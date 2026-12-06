@@ -922,3 +922,102 @@ fn sol_r3_high2_load_free_refuses_cold_cache_loads_and_writes_and_array_growth_b
         assert_eq!(fx.w.space.heap.committed_writes(), writes_before);
     }
 }
+
+/// Sol r4 High #2 (#859): under `load_free` / `preflight_init_resident_on`, the default `AttrWorld::globals_definition`
+/// must honor `load_free` BEFORE invoking `DefStore::find`, so a cold cache whose configured globals definition is NOT
+/// resident refuses `NotRead` with 0 loads, 0 writes, and leaves the globals definition unloaded in `DefStore`.
+#[test]
+fn sol_r4_high2_load_free_refuses_non_resident_globals_before_defstore_find() {
+    use ow_package::testkit::reflect::toy_array_of;
+    use ow_package::testkit::script::ScriptToy;
+
+    let dir = std::env::temp_dir().join(format!("ow-attr-bm-r4-h2-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let mut t = ScriptToy::with_imports(&["Class", "ObjectProperty", "ArrayProperty"]);
+    let object = t.class("Object", 0);
+    let gdef = t.class("GlobalsDef", object);
+    toy_array_of(&mut t, gdef, "BlackMarketUpgrades", "Object", object);
+    let mut gbody = 0i32.to_le_bytes().to_vec();
+    gbody.extend_from_slice(&t.none);
+    t.p.add_export(gdef, "ToyGlobals", gbody);
+    let bytes = t.build();
+
+    {
+        let mut fx = Fx::new();
+        let defs = DefStore::from_synthetic(
+            &dir,
+            &[("GD_Test.upk", bytes.as_slice())],
+            IdentityPolicy::FirstInScanOrder,
+            ParityMode::Off,
+        )
+        .unwrap();
+        fx.w.defs = Some(defs);
+
+        // Configure `fx.w.globals` so the default `AttrWorld::globals_definition()` looks up `GD_Test.ToyGlobals`.
+        let g_decl = PropertyDecl::new(fx.w.space.names.intern("DefaultGlobalsDefinitionName"), PropKind::Str);
+        let g_cls = fx.w.space.classes.define("WillowGame.WillowGlobals", Some(fx.c.object), vec![g_decl]).unwrap();
+        let g_obj = fx.obj(g_cls, "TheGlobals", vec![("DefaultGlobalsDefinitionName", Value::string("GD_Test.ToyGlobals"))]);
+        fx.w.globals = g_obj;
+
+        let c = classes(&mut fx);
+        let up = upgrade(&mut fx, &c, "ColdUpgrade", -1);
+        let pc = holder(&mut fx, c.controller, "PC", &[1, 2]);
+        let at = attr(&mut fx, pc, Some(up));
+        let globals_path = ow_core::ObjectPath::parse("GD_Test.ToyGlobals").unwrap();
+
+        assert!(
+            fx.w.defs.as_ref().unwrap().find_loaded(&fx.w.space, &globals_path).is_none(),
+            "GD_Test.ToyGlobals must start non-resident"
+        );
+
+        let sys = system();
+        let loads_before = fx.w.defs.as_ref().unwrap().load_transitions();
+        let writes_before = fx.w.space.heap.committed_writes();
+
+        // 1. Direct load-free evaluation via the default `AttrWorld::globals_definition()` must refuse without loading.
+        let err = crate::eval::read_only_load_free("test", || {
+            let mut cx = EvalCx::new(&mut fx.w);
+            sys.value_of(at, None, None, &mut cx)
+        })
+        .unwrap_err();
+        let n = not_yet(&err).expect("expected NotYet refusal for non-resident globals");
+        assert_eq!(n.missing, Missing::NotRead, "expected NotRead, got {n:?}");
+        assert!(n.what.contains("is not loaded"), "expected non-resident refusal, got {n:?}");
+        assert_eq!(fx.w.defs.as_ref().unwrap().load_transitions(), loads_before, "0 loads under load_free");
+        assert_eq!(fx.w.space.heap.committed_writes(), writes_before, "0 writes under load_free");
+        assert!(
+            fx.w.defs.as_ref().unwrap().find_loaded(&fx.w.space, &globals_path).is_none(),
+            "DefStore::find must NOT have loaded GD_Test.ToyGlobals"
+        );
+
+        // 2. `preflight_init_resident_on` must also refuse without loading or writing.
+        let init = crate::api::InitData {
+            base_value_constant: 0.0,
+            base_value_attribute: Some(at),
+            initialization_definition: None,
+            base_value_scale_constant: 1.0,
+        };
+        let pre_err = {
+            let mut cx = EvalCx::new(&mut fx.w);
+            sys.preflight_init_resident_on(&init, Some(pc), &mut cx).unwrap_err()
+        };
+        assert_eq!(not_yet(&pre_err).unwrap().missing, Missing::NotRead);
+        assert_eq!(fx.w.defs.as_ref().unwrap().load_transitions(), loads_before);
+        assert_eq!(fx.w.space.heap.committed_writes(), writes_before);
+        assert!(fx.w.defs.as_ref().unwrap().find_loaded(&fx.w.space, &globals_path).is_none());
+        assert_eq!(cache(&fx, up), -1);
+
+        // 3. Outside load_free, normal evaluation loads `GD_Test.ToyGlobals` (empty list -> 0.0).
+        let val = {
+            let mut cx = EvalCx::new(&mut fx.w);
+            sys.value_of(at, None, None, &mut cx).unwrap().unwrap().value
+        };
+        assert_eq!(val, 0.0);
+        assert!(
+            fx.w.defs.as_ref().unwrap().find_loaded(&fx.w.space, &globals_path).is_some(),
+            "normal evaluation outside load_free loads GD_Test.ToyGlobals"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
