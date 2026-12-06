@@ -223,6 +223,24 @@ future Off implementations of all 19 remaining unread/partial/unported Link 14 n
 awaiting implementation) and approved Hub rulings L14-R1..L14-R3 (Option A) (including `Actor.SetLocation` in
 `ResurrectAtLocation`). No code changed, so no measured number moved. UNVERIFIED in game. Decision `2026-12-05-11`.
 
+**ANALYST-ATTR-RESOLVER-GAPS (2026-12-04, pc-hummer, docs only, on docs/native-attr-resolver-gaps from main 0c70b77e,
+merged with main 36afe723):** AI-assisted (Antigravity / Gemini 4 Neon). NATIVE_ATTR_RESOLVER_GAPS.md supplies
+clean-room evidence and contracts for the six remaining `NotRead` native gaps in `crates/ow-attr/`: (1)
+`EquippedInventoryAttributeContextResolver` (`IBodyPawn.GetAWillowPawn` and `WillowPawn` / `WillowVehicleBase`
+implementations); (2) `AttributeSlotEffectAttributeValueResolver` and `IAttributeSlotEffectProvider`
+(`GetInventoryDefinition` across `WillowWeapon` / `WillowItem` subclasses, `AttributeSlotMaxActivated` limit, first
+activated `SlotName` match); (3) `ResourcePoolStateAttributeValueResolver` and `ResourcePool.IsResourcePoolInState`
+(shared across all five pool classes; `bIntegerOnlyUpdates` truncation on `RPS_Filled`, double-precision `0.0001`
+tolerance, `CurrentValue < MaxValue` on `RPS_Depleted`, `IsRegenerating != 0` on `RPS_Regenerating`); (4)
+`TargetableAttributeValueResolver` (write virtuals all false; `IsChampion` across every native `ITargetable` class and
+`DoesSpawnChampion` across all nine balance classes); (5) `INounAttributeProvider` open step 3 (`WillowMind` matches
+`GearboxMind`; remaining pawn/weapon subclasses match their bases); and (6) `ObjectPropertyAttributeValueResolver` /
+`ReadOnlyObjectPropertyAttributeValueResolver` (superclass lookup proven, missing properties return `0.0` / `false`,
+plain non-attribute properties return `0.0` on `ObjectProperty` and read `Float`/`Int`/`Byte` on
+`ReadOnlyObjectProperty`), and records approved Hub rulings R1-R2 (Off only: `0.0` for out-of-range enum bytes in
+`AttributeSlotEffect`/`ResourcePoolState`, `false` for base/inventory `DoesSpawnChampion`). No code changed, so no
+measured number moved. UNVERIFIED in game. Decision 2026-12-04-38.
+
 **ANALYST-AI-HOLDS-AND-SCRIPTED-MOVEMENT (2026-12-04, pc-hummer, docs only, on
 docs/native-ai-holds-and-scripted-movement from main 0c70b77e, merged with main 36afe723):** AI-assisted (Antigravity /
 Gemini 4 Neon). NATIVE_AI_HOLDS_AND_SCRIPTED_MOVEMENT.md supplies clean-room evidence and contracts for the remaining
