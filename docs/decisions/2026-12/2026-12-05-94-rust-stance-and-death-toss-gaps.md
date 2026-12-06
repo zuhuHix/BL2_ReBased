@@ -45,6 +45,12 @@ Close all 12/12 remaining `NotRead` paths across `crates/ow-combat/src/stance.rs
    6 residency sites (`WillowPlayerPawn.Controller`, `WillowAIPawn` receiver, `ItemTossTargetActors` entries,
    `WorldInfo`, `WillowPawn` receiver, and `ai_pawn_toss_native` receiver), matching binary confirmation of zero lazy
    loads while preserving write-free and RNG-free preflight.
+5. **Pre-Sol skip, finite, class-stub, and partial-write hardening:**
+   - Guarded `stance.rs::read` and `death/toss.rs::scalar_prop` with `DefStore::is_skipped_or_inherited` (direct,
+     nested-struct, and inherited CDO/archetype skips refuse write-free with `NotYet { NotRead }`).
+   - Refused undefined class stubs (`!is_defined()`) with `NotYet { NotPorted }` in `stance.rs::is_a`, rejected
+     non-finite `MovementDodgeTime.{Min,Max}` with `VmError::Script`, and included `vm.class_code_loads()` in
+     `stance.rs::marks`.
 
 ### Verification Status
 
@@ -53,4 +59,5 @@ Close all 12/12 remaining `NotRead` paths across `crates/ow-combat/src/stance.rs
   `NATIVE_STANCE_AND_DEATH_TOSS_GAPS.md` and has not been confirmed in a live bl-sdk session.
 - **Automated tests:** Synthetic unit tests in `crates/ow-combat/src/stance_tests.rs` and
   `crates/ow-combat/src/death/toss.rs` verify all 12 closed paths, write-free/RNG-free refusals, scalar/`array_dim == 1`
-  checks, `0` remaining `NotRead` in both files, and full workspace build and tests.
+  checks, direct/nested/inherited skipped-decode `NotRead` guards, undefined class-stub `NotPorted` refusal, non-finite
+  `MovementDodgeTime` script error, and `ow-combat`/`ow-cli` tests.

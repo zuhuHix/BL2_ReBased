@@ -1078,3 +1078,119 @@ fn willow_ai_pawn_post_base_hooks_one_through_four() {
     }
     assert_eq!(e.writes(), w);
 }
+
+#[test]
+fn pre_sol_skipped_tags_nonfinite_dodge_time_and_undefined_class_stub() {
+    use ow_core::ObjectPath;
+    use ow_defs::identity::IdentityPolicy;
+    use ow_package::testkit::script::ScriptToy;
+    use ow_package::testkit::{Export, ints};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    // 1. Non-finite MovementDodgeTime.Min refuses with VmError::Script (not silent no-op).
+    let mut e = env();
+    let (b, five) = e.body("BodyNan");
+    let ai = e.ai_pawn(e.ai, "BanditNan", Some(b));
+    let mesh = e.make(e.mesh, "MeshNan");
+    e.set(ai, "Mesh", Value::Object(Some(mesh)));
+    e.set(five[0], "bAllowMovementDodges", Value::Bool(true));
+    e.set(b, "MovementDodgeTime", e.ai_range(f32::NAN, 1.0));
+    let w = e.writes();
+    match e.vm.call(e.ai_default, Some(ai), vec![]) {
+        Err(VmError::Script { message, .. }) => assert!(message.contains("not finite"), "{message}"),
+        other => panic!("expected Script on NaN MovementDodgeTime, got {other:?}"),
+    }
+    assert_eq!(e.writes(), w);
+
+    // 2. Undefined class stub on WillowPawn.SetDefaultStance refuses with NotPorted (not silent no-op).
+    let stub_cls = e.vm.space.classes.declare("Test.UnloadedPawnSub").unwrap();
+    let stub_obj = e
+        .vm
+        .space
+        .alloc_stand_in(e.bare, "StubPawn", ow_object::heap::Origin::Resource { package: 0, index: 1 })
+        .unwrap();
+    e.vm.space.heap.get_mut(stub_obj).unwrap().class = stub_cls;
+    match e.vm.call(e.pawn_default, Some(stub_obj), vec![]) {
+        Err(VmError::NotYet(n)) => assert_eq!(n.missing, Missing::NotPorted, "{n:?}"),
+        other => panic!("expected NotPorted on undefined class stub, got {other:?}"),
+    }
+
+    // 3. Direct, nested-struct, and inherited skipped decode tags refuse write-free with NotRead.
+    static DIR_ID: AtomicU64 = AtomicU64::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "ow-stance-skip-{}-{}",
+        std::process::id(),
+        DIR_ID.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let engine = {
+        let mut t = ScriptToy::with_imports(&[
+            "Class",
+            "ScriptStruct",
+            "BoolProperty",
+            "FloatProperty",
+            "ObjectProperty",
+            "StructProperty",
+        ]);
+        let object = t.class("Object", 0);
+        let range_st = t.p.add_export_with(Export::new(t.import("ScriptStruct"), "AIRange", vec![0u8; 16]));
+        t.prop("Float", range_st, "Min", 0, 0);
+        t.prop("Float", range_st, "Max", 0, 0);
+        let body = t.class("BodyClassDefinition", object);
+        t.prop("Bool", body, "bUseParentStances", 0, 0);
+        t.prop("Struct", body, "MovementDodgeTime", 0, range_st);
+
+        // Direct skip on bUseParentStances + inherited archetype copy.
+        let mut body_base = ints(&[0]);
+        body_base.extend(t.p.tag("bUseParentStances", "ObjectProperty", &[0x01]));
+        body_base.extend_from_slice(&t.none);
+        let base_idx = t.p.add_export(body, "Body_SkippedParentFlag", body_base);
+        let mut body_child = ints(&[0]);
+        body_child.extend_from_slice(&t.none);
+        let mut exp_child = Export::new(body, "Body_InheritedSkippedParentFlag", body_child);
+        exp_child.archetype = base_idx;
+        t.p.add_export_with(exp_child);
+
+        // Nested struct field skip on MovementDodgeTime.Min.
+        let mut inner = Vec::new();
+        inner.extend(t.p.tag("Min", "ObjectProperty", &[0x01]));
+        inner.extend_from_slice(&t.none);
+        let mut body_nested = ints(&[0]);
+        body_nested.extend(t.p.struct_tag("MovementDodgeTime", "AIRange", &inner));
+        body_nested.extend_from_slice(&t.none);
+        t.p.add_export(body, "Body_NestedSkippedDodgeTime", body_nested);
+
+        t.build()
+    };
+
+    let defs = DefStore::from_synthetic(
+        &dir,
+        &[("Engine.upk", engine.as_slice())],
+        IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+    )
+    .unwrap();
+    let mut vm = Vm::new(ObjectSpace::new(), defs, Rc::new(AttributeSystem::new_empty()), ParityMode::Off);
+    let _ = vm.find_class("Engine.BodyClassDefinition").unwrap();
+    let b_direct = vm.defs.find(&mut vm.space, &ObjectPath::parse("Engine.Body_SkippedParentFlag").unwrap()).unwrap().unwrap();
+    let b_inh = vm.defs.find(&mut vm.space, &ObjectPath::parse("Engine.Body_InheritedSkippedParentFlag").unwrap()).unwrap().unwrap();
+    let b_nested = vm.defs.find(&mut vm.space, &ObjectPath::parse("Engine.Body_NestedSkippedDodgeTime").unwrap()).unwrap().unwrap();
+
+    let before = vm.space.heap.committed_writes();
+    for (label, obj, field) in [
+        ("direct", b_direct, "bUseParentStances"),
+        ("inherited", b_inh, "bUseParentStances"),
+        ("nested", b_nested, "MovementDodgeTime"),
+    ] {
+        match read(&vm, obj, field) {
+            Err(VmError::NotYet(n)) => {
+                assert_eq!(n.missing, Missing::NotRead, "{label}: {n:?}");
+                assert!(n.what.contains(field), "{label}: {n:?}");
+            }
+            other => panic!("{label}: expected NotRead({field}), got {other:?}"),
+        }
+    }
+    assert_eq!(vm.space.heap.committed_writes(), before);
+    let _ = std::fs::remove_dir_all(&dir);
+}

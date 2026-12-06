@@ -125,9 +125,18 @@ fn not_loaded() -> VmError {
 }
 
 /// `o`'s scalar (`array_dim == 1`) `name` with its declared kind, else a script error naming it.
+/// Refuses skipped-on-decode properties (direct, nested-struct, or inherited CDO/archetype via
+/// `DefStore::is_skipped_or_inherited`) with `NotYet { NotRead }`.
 fn read(vm: &Vm, o: ObjRef, name: &str) -> Result<(Value, PropKind), VmError> {
     let class = vm.space.heap.get(o)?.class;
     let p = vm.space.prop(class, name).ok_or_else(|| bad(format!("{} declares no {name}", class_path(vm, o))))?;
+    if vm.defs.is_skipped_or_inherited(&vm.space, o, p) {
+        return Err(NotYet::not_read(
+            format!("{WHAT}: {}.{name} was skipped on decode (tainted default)", class_path(vm, o)),
+            RECORD_GAPS,
+        )
+        .into());
+    }
     let decl = vm.space.classes.decl(p).ok_or_else(|| bad(format!("{name} has no declaration")))?;
     if decl.array_dim != 1 {
         return Err(bad(format!("{name} is not declared as a scalar (array_dim={})", decl.array_dim)));
@@ -206,9 +215,14 @@ fn is_a(vm: &Vm, o: ObjRef, path: &str) -> Result<bool, VmError> {
     let mut steps = 0;
     while let Some(c) = cursor.filter(|_| steps < 256) {
         steps += 1;
-        let Some(l) = vm.space.classes.get_layout(c) else { return Ok(false) };
+        let Some(l) = vm.space.classes.get_layout(c) else {
+            return Err(not_loaded());
+        };
         if l.path().as_str().eq_ignore_ascii_case(path) {
             return Ok(true);
+        }
+        if !l.is_defined() {
+            return Err(not_loaded());
         }
         cursor = l.super_class();
     }
@@ -349,7 +363,8 @@ fn read_ai_range(vm: &Vm, o: ObjRef, field: &str) -> Result<(f32, f32), VmError>
         }
         let i = usize::try_from(idx).map_err(|_| bad_ai(format!("{field}.{member} bad index")))?;
         match s.fields.get(i) {
-            Some(Value::Float(f)) => out[slot] = *f,
+            Some(Value::Float(f)) if f.is_finite() => out[slot] = *f,
+            Some(Value::Float(f)) => return Err(bad_ai(format!("{field}.{member} is not finite ({f})"))),
             other => return Err(bad_ai(format!("{field}.{member} holds {other:?}, not a float"))),
         }
     }
@@ -664,9 +679,14 @@ fn fire(vm: &mut Vm, route: &Option<Route>, event: &str) -> Result<(), VmError> 
     }
 }
 
-/// The marks of #518's counters.
-fn marks(vm: &Vm) -> (u64, u64, u64) {
-    (vm.space.heap.committed_writes(), vm.rng.draws(), vm.defs.load_transitions())
+/// The marks of #518's counters plus class-code loads.
+fn marks(vm: &Vm) -> (u64, u64, u64, u64) {
+    (
+        vm.space.heap.committed_writes(),
+        vm.rng.draws(),
+        vm.defs.load_transitions(),
+        vm.class_code_loads(),
+    )
 }
 
 /// `WillowPlayerPawn.SetDefaultStance()` (module documentation).
