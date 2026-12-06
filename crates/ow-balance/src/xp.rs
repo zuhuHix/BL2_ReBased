@@ -23,7 +23,7 @@ use crate::curve::experience_span;
 use ow_attr::eval::{elements, field, init_data, number, object, property, required};
 
 use crate::offline::data::is_a;
-use crate::playthrough::{XpKind, xp_multiplier};
+use crate::playthrough::{XpKind, tracked, xp_multiplier};
 use crate::types::{BalanceError, ExpLevel, GameStage, PlayerCount, Playthrough};
 
 /// The record of the mission reward.
@@ -88,33 +88,35 @@ impl MissionXp {
 ///
 /// plus the same term for each completed optional objective, each truncated on its own. `pct` is evaluated with the
 /// player controller as the source; `m` is [`xp_multiplier`] for quests (1.0 in the first two playthroughs below level
-/// 50, else `NotYet`). The C++ oracle refuses every playthrough but the first and any optional objective; the
-/// record reads both, so this port computes them. The edge case "objectives but no mission tracker gives 0" is the
-/// caller's (it knows whether a tracker exists). Status: verified at stage 8 (395, the Fire mission, live), the
-/// rest UNVERIFIED.
+/// 50, else `BalanceModifierDefinition` in `ParityMode::Off` and `NotYet` in `ParityMode::Reference`). The C++ oracle
+/// refuses every playthrough but the first and any optional objective; the record reads both, so this port computes
+/// them. The edge case "objectives but no mission tracker gives 0" is the caller's (it knows whether a tracker exists).
+/// Status: verified at stage 8 (395, the Fire mission, live), the rest UNVERIFIED.
 pub fn mission_xp(
     sys: &AttributeSystem,
     cx: &mut EvalCx<'_>,
     curve: ObjRef,
     reward: &MissionXp,
 ) -> Result<i32, BalanceError> {
-    let m = xp_multiplier(
-        sys,
-        cx,
-        XpKind::Quests,
-        reward.playthrough,
-        reward.player_level,
-    )?;
-    let span = experience_span(sys, cx, curve, ExpLevel::new(reward.stage.get()))?;
-    let mut total = mission_term(sys, cx, span, &reward.percentage, m, reward.controller)?;
-    for pct in &reward.optional {
-        let term = mission_term(sys, cx, span, pct, m, reward.controller)?;
-        total = total.checked_add(term).ok_or(BalanceError::OutOfRange {
-            what: "mission experience reward (the sum of the terms overflows an int)",
-            value: i64::from(total),
-        })?;
-    }
-    Ok(total)
+    tracked(cx, |cx| {
+        let m = xp_multiplier(
+            sys,
+            cx,
+            XpKind::Quests,
+            reward.playthrough,
+            reward.player_level,
+        )?;
+        let span = experience_span(sys, cx, curve, ExpLevel::new(reward.stage.get()))?;
+        let mut total = mission_term(sys, cx, span, &reward.percentage, m, reward.controller)?;
+        for pct in &reward.optional {
+            let term = mission_term(sys, cx, span, pct, m, reward.controller)?;
+            total = total.checked_add(term).ok_or(BalanceError::OutOfRange {
+                what: "mission experience reward (the sum of the terms overflows an int)",
+                value: i64::from(total),
+            })?;
+        }
+        Ok(total)
+    })
 }
 
 /// One term: `trunc(float(span x pct x m))`.
@@ -294,8 +296,9 @@ impl KillCredit {
 /// 2. the level difference `d` (player against victim): equal levels or a missing level leave it; otherwise the entry
 ///    at position `min(|d|, length) - 1` of `ExpScaleByLevelDifference` multiplies by `HigherLevelEnemyExpScale`
 ///    when the victim is above the player, `LowerLevelEnemyExpScale` below (an empty table leaves it);
-/// 3. the combat multiplier [`xp_multiplier`] (1.0 in the first two playthroughs below level 50, else `NotYet`; a
-///    missing player level is `NotYet` there too, since the helper reads it);
+/// 3. the combat multiplier [`xp_multiplier`] (1.0 in the first two playthroughs below level 50, else
+///    `BalanceModifierDefinition` in `ParityMode::Off` and `NotYet` in `ParityMode::Reference`; a missing player level
+///    is `NotYet` there too, since the helper reads it);
 /// 4. truncated toward zero.
 ///
 /// Who is in the party, the loop order and the `ExpEarn` call are the world's. Status: the first-playthrough,
@@ -307,59 +310,61 @@ pub fn kill_xp(
     globals_definition: ObjRef,
     credit: &KillCredit,
 ) -> Result<i32, BalanceError> {
-    let Some(player_level) = credit.player_level else {
-        return Err(NotYet::not_read(
-            "the kill credit of a player with no level source: the playthrough multiplier reads the player's level",
-            KILL_RECORD,
-        )
-        .into());
-    };
-    let m = xp_multiplier(sys, cx, XpKind::Combat, credit.playthrough, player_level)?;
+    tracked(cx, |cx| {
+        let Some(player_level) = credit.player_level else {
+            return Err(NotYet::not_read(
+                "the kill credit of a player with no level source: the playthrough multiplier reads the player's level",
+                KILL_RECORD,
+            )
+            .into());
+        };
+        let m = xp_multiplier(sys, cx, XpKind::Combat, credit.playthrough, player_level)?;
 
-    // 1. The share.
-    let weights = required(cx, globals_definition, "ExpAwardWeights")?;
-    let (bonus, weight) = {
-        let space = cx.world.parts().space;
-        let rows = elements("ExpAwardWeights", &weights)?;
-        match rows.get(usize::from(credit.players.get()) - 1) {
-            Some(row) => (
-                number("KillerExpBonus", field(space, row, "KillerExpBonus")?)?,
-                number("ExpWeight", field(space, row, "ExpWeight")?)?,
-            ),
-            None => (0.0, 1.0),
-        }
-    };
-    let mut amount = if credit.is_killer {
-        (bonus + weight) * credit.points
-    } else {
-        weight * credit.points
-    };
-
-    // 2. The level difference.
-    if let Some(victim) = credit.victim_level {
-        let d = i64::from(player_level.get()) - i64::from(victim.get());
-        if d != 0 {
-            let scales = required(cx, globals_definition, "ExpScaleByLevelDifference")?;
+        // 1. The share.
+        let weights = required(cx, globals_definition, "ExpAwardWeights")?;
+        let (bonus, weight) = {
             let space = cx.world.parts().space;
-            let rows = elements("ExpScaleByLevelDifference", &scales)?;
-            if !rows.is_empty() {
-                let at = usize::try_from(d.unsigned_abs())
-                    .unwrap_or(usize::MAX)
-                    .min(rows.len())
-                    - 1;
-                let name = if victim.get() > player_level.get() {
-                    "HigherLevelEnemyExpScale"
-                } else {
-                    "LowerLevelEnemyExpScale"
-                };
-                amount *= number(name, field(space, &rows[at], name)?)?;
+            let rows = elements("ExpAwardWeights", &weights)?;
+            match rows.get(usize::from(credit.players.get()) - 1) {
+                Some(row) => (
+                    number("KillerExpBonus", field(space, row, "KillerExpBonus")?)?,
+                    number("ExpWeight", field(space, row, "ExpWeight")?)?,
+                ),
+                None => (0.0, 1.0),
+            }
+        };
+        let mut amount = if credit.is_killer {
+            (bonus + weight) * credit.points
+        } else {
+            weight * credit.points
+        };
+
+        // 2. The level difference.
+        if let Some(victim) = credit.victim_level {
+            let d = i64::from(player_level.get()) - i64::from(victim.get());
+            if d != 0 {
+                let scales = required(cx, globals_definition, "ExpScaleByLevelDifference")?;
+                let space = cx.world.parts().space;
+                let rows = elements("ExpScaleByLevelDifference", &scales)?;
+                if !rows.is_empty() {
+                    let at = usize::try_from(d.unsigned_abs())
+                        .unwrap_or(usize::MAX)
+                        .min(rows.len())
+                        - 1;
+                    let name = if victim.get() > player_level.get() {
+                        "HigherLevelEnemyExpScale"
+                    } else {
+                        "LowerLevelEnemyExpScale"
+                    };
+                    amount *= number(name, field(space, &rows[at], name)?)?;
+                }
             }
         }
-    }
 
-    // 3. The combat multiplier, then 4. toward zero.
-    amount *= m;
-    Ok(trunc_i32(amount))
+        // 3. The combat multiplier, then 4. toward zero.
+        amount *= m;
+        Ok(trunc_i32(amount))
+    })
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -757,5 +762,358 @@ mod tests {
         }
         // The level the world holds is left as it was.
         assert_eq!(world.player_level(), ExpLevel::new(8));
+    }
+
+    #[test]
+    fn mission_and_kill_xp_apply_populated_playthrough_modifiers() {
+        let mut fx = Fx::new();
+        let curve = fx.xp_curve();
+        let pct = fx.constant_data(0.05);
+        let kill_globals = fx.kill_globals();
+        let pt3 = fx.balance_modifier("BM_UVHM", 3, vec![(50, 1.5, 2.0)], [0.25, 0.5]);
+        let (sys, mut world) = fx.into_world();
+        let wg = world.globals_object();
+        crate::offline::fixture::set(
+            &mut world,
+            wg,
+            "PlayThroughBasedBalanceModifiers",
+            Value::array(vec![
+                Value::Object(None),
+                Value::Object(None),
+                Value::Object(Some(pt3)),
+                Value::Object(None),
+            ]),
+        );
+        let controller = world.controller();
+        let mut cx = EvalCx::new(&mut world);
+
+        // Stage 8 span is 7,918; 7,918 * 0.05 = 395.9.
+        // UVHM L60 quests mult 2.0 -> 791.8 -> 791; Normal L50 attenuation 0.25 -> 98.975 -> 98;
+        // TVHM L50 attenuation 0.5 -> 197.95 -> 197.
+        let r = |pt, level| {
+            MissionXp::new(
+                GameStage(8),
+                pct,
+                Some(controller),
+                pt,
+                ExpLevel::new(level),
+            )
+        };
+        assert_eq!(
+            mission_xp(&sys, &mut cx, curve, &r(Playthrough::UVHM, 60)).unwrap(),
+            791
+        );
+        assert_eq!(
+            mission_xp(&sys, &mut cx, curve, &r(Playthrough::NORMAL, 50)).unwrap(),
+            98
+        );
+        assert_eq!(
+            mission_xp(&sys, &mut cx, curve, &r(Playthrough::TVHM, 50)).unwrap(),
+            197
+        );
+
+        // Kill credit with points = 100.0, single player, equal levels:
+        // UVHM L60 combat mult 1.5 -> 150; Normal L50 attenuation 0.25 -> 25; TVHM L50 attenuation 0.5 -> 50.
+        let c = |pt, level| {
+            KillCredit::new(
+                100.0,
+                PlayerCount::SINGLE,
+                true,
+                Some(ExpLevel::new(level)),
+                Some(ExpLevel::new(level)),
+                pt,
+            )
+        };
+        assert_eq!(
+            kill_xp(&sys, &mut cx, kill_globals, &c(Playthrough::UVHM, 60)).unwrap(),
+            150
+        );
+        assert_eq!(
+            kill_xp(&sys, &mut cx, kill_globals, &c(Playthrough::NORMAL, 50)).unwrap(),
+            25
+        );
+        assert_eq!(
+            kill_xp(&sys, &mut cx, kill_globals, &c(Playthrough::TVHM, 50)).unwrap(),
+            50
+        );
+    }
+
+    #[test]
+    fn mission_and_kill_xp_prefix_subsequent_not_yet_after_lazy_modifier_load() {
+        use ow_attr::api::{AttrWorld, GlobalSlots, NumForms, WorldParts};
+        use ow_attr::eval::PARTIAL_WRITES;
+        use ow_core::parity::ParityMode;
+        use ow_core::rand::{CrtStream, Rand15};
+        use ow_defs::DefStore;
+        use ow_defs::identity::IdentityPolicy;
+        use ow_object::heap::{ObjectSpace, Origin};
+        use ow_object::ids::PropId;
+        use ow_object::layout::{PropKind, PropertyDecl};
+        use ow_package::testkit::reflect::{Declarations, PropSpec};
+        use ow_package::testkit::{PackageBuilder, ints};
+        use std::path::PathBuf;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        struct LazyWorld {
+            space: ObjectSpace,
+            defs: DefStore,
+            globals: ObjRef,
+            slots: GlobalSlots,
+        }
+        impl AttrWorld for LazyWorld {
+            fn parts(&mut self) -> WorldParts<'_> {
+                WorldParts::new(&mut self.space, Some(&mut self.defs))
+            }
+            fn globals(&mut self) -> Result<ObjRef, AttrError> {
+                Err(NotYet::not_read("unused globals", "test").into())
+            }
+            fn globals_object(&mut self) -> Result<Option<ObjRef>, AttrError> {
+                Ok(Some(self.globals))
+            }
+            fn game_info(&mut self) -> Result<Option<ObjRef>, AttrError> {
+                Ok(None)
+            }
+            fn global_slots(&mut self) -> &mut GlobalSlots {
+                &mut self.slots
+            }
+            fn attribute_changed(
+                &mut self,
+                _o: ObjRef,
+                _a: PropId,
+                _v: NumForms,
+            ) -> Result<(), AttrError> {
+                Ok(())
+            }
+            fn rng(&mut self, _s: CrtStream) -> Result<&mut dyn Rand15, AttrError> {
+                Err(NotYet::not_read("rng", "test").into())
+            }
+        }
+
+        let mut core_d = Declarations::new(&["Object", "Array", "Struct", "Float", "Byte"]);
+        let object = core_d.cls("Object", 0);
+        core_d.default_object(object, "Object");
+        let core_bytes = core_d.build();
+
+        let mut wg_d = Declarations::new(&["Object", "Array", "Struct", "Float", "Byte"]);
+        let core_pkg = wg_d.p.add_import("Core", "Package", 0, "Core");
+        let core_obj = wg_d.p.add_import("Core", "Class", core_pkg, "Object");
+        let bm_cls = wg_d.cls("BalanceModifierDefinition", core_obj);
+        let row_st = wg_d.struct_in(bm_cls, "BalanceModification", 0, None);
+        wg_d.prop("Byte", row_st, "MinEffectiveLevel", 0);
+        wg_d.prop("Float", row_st, "XPGainedFromCombatMultiplier", 0);
+        wg_d.prop("Float", row_st, "XPGainedFromQuestsMultiplier", 0);
+        wg_d.array_of(bm_cls, "BalanceModifiers", "Struct", row_st);
+        let mut earlier_spec = PropSpec::new(
+            "Float",
+            bm_cls,
+            "ModifierToXPGainedTowardsNewLevelsInEarlierPlaythroughs",
+        );
+        earlier_spec.dim = 2;
+        wg_d.prop_with(&earlier_spec);
+        wg_d.default_object(bm_cls, "BalanceModifierDefinition");
+        let wg_cls = wg_d.cls("WillowGlobals", core_obj);
+        wg_d.array_of(wg_cls, "PlayThroughBasedBalanceModifiers", "Object", bm_cls);
+        wg_d.default_object(wg_cls, "WillowGlobals");
+        let wg_bytes = wg_d.build();
+
+        let mut p = PackageBuilder::new_empty();
+        let pkg_willow = p.add_import("Core", "Package", 0, "WillowGame");
+        let cls_wg = p.add_import("Core", "Class", pkg_willow, "WillowGlobals");
+        let cls_bm = p.add_import("Core", "Class", pkg_willow, "BalanceModifierDefinition");
+        let none = p.none();
+
+        let mut row_bytes = Vec::new();
+        row_bytes.extend(p.byte_tag("MinEffectiveLevel", 50));
+        row_bytes.extend(p.float_tag("XPGainedFromCombatMultiplier", 1.5));
+        row_bytes.extend(p.float_tag("XPGainedFromQuestsMultiplier", 2.0));
+        row_bytes.extend_from_slice(&none);
+
+        // Two separate unloaded BM exports so mission_xp and kill_xp each perform a fresh lazy load.
+        let mut bm1_body = ints(&[0]);
+        bm1_body.extend(p.array_tag("BalanceModifiers", 1, &row_bytes));
+        bm1_body.extend_from_slice(&none);
+        let bm1_idx = p.add_export(cls_bm, "BM_Mission", bm1_body);
+
+        let mut bm2_body = ints(&[0]);
+        bm2_body.extend(p.array_tag("BalanceModifiers", 1, &row_bytes));
+        bm2_body.extend_from_slice(&none);
+        let bm2_idx = p.add_export(cls_bm, "BM_Kill", bm2_body);
+
+        let mut wg1_body = ints(&[0]);
+        wg1_body.extend(p.array_tag(
+            "PlayThroughBasedBalanceModifiers",
+            3,
+            &ints(&[0, 0, bm1_idx]),
+        ));
+        wg1_body.extend_from_slice(&none);
+        p.add_export(cls_wg, "WG_Mission", wg1_body);
+
+        let mut wg2_body = ints(&[0]);
+        wg2_body.extend(p.array_tag(
+            "PlayThroughBasedBalanceModifiers",
+            3,
+            &ints(&[0, 0, bm2_idx]),
+        ));
+        wg2_body.extend_from_slice(&none);
+        p.add_export(cls_wg, "WG_Kill", wg2_body);
+
+        let data_bytes = p.build();
+        let dir: PathBuf = std::env::temp_dir().join(format!(
+            "ow-balance-xp-partial-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut defs = DefStore::from_synthetic(
+            &dir,
+            &[
+                ("Core.upk", &core_bytes),
+                ("WillowGame.upk", &wg_bytes),
+                ("GD_XpPartial.upk", &data_bytes),
+            ],
+            IdentityPolicy::default(),
+            ParityMode::Off,
+        )
+        .unwrap();
+
+        let mut space = ObjectSpace::new();
+        let wg_mission = defs
+            .find(&mut space, &ow_core::ObjectPath::parse("GD_XpPartial.WG_Mission").unwrap())
+            .unwrap()
+            .unwrap();
+        let wg_kill = defs
+            .find(&mut space, &ow_core::ObjectPath::parse("GD_XpPartial.WG_Kill").unwrap())
+            .unwrap()
+            .unwrap();
+        let core_obj_cls = space.classes.by_path("Core.Object").unwrap();
+
+        // Build a minimal XP curve + an unsupported resolver for mission_xp's reward percentage.
+        let p_formula = space.names.intern("BaseValueFormula");
+        let p_base = space.names.intern("BaseValueConstant");
+        let p_mult = space.names.intern("Multiplier");
+        let p_pre = space.names.intern("PreAdd");
+        let p_post = space.names.intern("PostAdd");
+        let p_pow = space.names.intern("Power");
+        let p_curve_base = space.names.intern("BaseValueAttribute");
+        let p_init_def = space.names.intern("InitializationDefinition");
+        let p_scale = space.names.intern("BaseValueScaleConstant");
+        let aid_st = space
+            .classes
+            .define_struct(
+                "Engine.AttributeInitializationDefinition.AttributeInitializationData",
+                None,
+                vec![
+                    PropertyDecl::new(p_base, PropKind::Float),
+                    PropertyDecl::new(p_curve_base, PropKind::Object { class: core_obj_cls }),
+                    PropertyDecl::new(p_init_def, PropKind::Object { class: core_obj_cls }),
+                    PropertyDecl::new(p_scale, PropKind::Float),
+                ],
+            )
+            .unwrap();
+        let formula_st = space
+            .classes
+            .define_struct(
+                "Engine.AttributeInitializationDefinition.AttributeInitializationFormula",
+                None,
+                vec![
+                    PropertyDecl::new(p_mult, PropKind::Struct(aid_st)),
+                    PropertyDecl::new(p_pre, PropKind::Struct(aid_st)),
+                    PropertyDecl::new(p_post, PropKind::Struct(aid_st)),
+                    PropertyDecl::new(p_pow, PropKind::Struct(aid_st)),
+                ],
+            )
+            .unwrap();
+        let curve_cls = space
+            .classes
+            .define(
+                "Engine.AttributeInitializationDefinition",
+                Some(core_obj_cls),
+                vec![PropertyDecl::new(p_formula, PropKind::Struct(formula_st))],
+            )
+            .unwrap();
+        let cold_curve = space
+            .alloc_stand_in(curve_cls, "ColdCurve", Origin::Resource { package: 99, index: 1 })
+            .unwrap();
+
+        // Unloaded GlobalsDefinition stand-in for kill_xp so reading ExpAwardWeights refuses after lazy BM load.
+        let p_weights = space.names.intern("ExpAwardWeights");
+        let gdef_cls = space
+            .classes
+            .define(
+                "WillowGame.GlobalsDefinition",
+                Some(core_obj_cls),
+                vec![PropertyDecl::new(p_weights, PropKind::Array(Box::new(PropKind::Float)))],
+            )
+            .unwrap();
+        let cold_gdef = space
+            .alloc_stand_in(gdef_cls, "ColdGlobalsDef", Origin::Resource { package: 99, index: 2 })
+            .unwrap();
+
+        let sys = AttributeSystem::standard().unwrap();
+        let mut world = LazyWorld {
+            space,
+            defs,
+            globals: wg_mission,
+            slots: GlobalSlots::default(),
+        };
+
+        // 1. mission_xp lazily loads BM_Mission (succeeds), then cold_curve refuses -> NotYet MUST carry
+        //    "stopped after partial writes: " once and preserve missing/record!
+        let loads_before = world.defs.load_transitions();
+        {
+            let mut cx = EvalCx::new(&mut world);
+            let reward = MissionXp::new(
+                GameStage(8),
+                InitData::constant(0.05),
+                None,
+                Playthrough::UVHM,
+                ExpLevel::new(60),
+            );
+            let err = mission_xp(&sys, &mut cx, cold_curve, &reward).unwrap_err();
+            match err {
+                BalanceError::NotYet(n) => {
+                    assert!(
+                        n.what.starts_with("stopped after partial writes: "),
+                        "mission_xp must prefix NotYet after lazy modifier load: {}",
+                        n.what
+                    );
+                    assert_eq!(n.what.matches(PARTIAL_WRITES).count(), 1, "prefix once: {}", n.what);
+                }
+                other => panic!("expected NotYet from cold curve after lazy load, got {other:?}"),
+            }
+        }
+        assert!(world.defs.load_transitions() > loads_before, "BM_Mission was lazily loaded");
+
+        // 2. kill_xp lazily loads BM_Kill (succeeds), then cold_gdef refuses ExpAwardWeights -> NotYet MUST carry
+        //    "stopped after partial writes: " once!
+        world.globals = wg_kill;
+        let loads_before = world.defs.load_transitions();
+        {
+            let mut cx = EvalCx::new(&mut world);
+            let credit = KillCredit::new(
+                100.0,
+                PlayerCount::SINGLE,
+                true,
+                Some(ExpLevel::new(60)),
+                Some(ExpLevel::new(60)),
+                Playthrough::UVHM,
+            );
+            let err = kill_xp(&sys, &mut cx, cold_gdef, &credit).unwrap_err();
+            match err {
+                BalanceError::NotYet(n) => {
+                    assert!(
+                        n.what.starts_with("stopped after partial writes: "),
+                        "kill_xp must prefix NotYet after lazy modifier load: {}",
+                        n.what
+                    );
+                    assert_eq!(n.what.matches(PARTIAL_WRITES).count(), 1, "prefix once: {}", n.what);
+                }
+                other => panic!("expected NotYet from cold globals_definition after lazy load, got {other:?}"),
+            }
+        }
+        assert!(world.defs.load_transitions() > loads_before, "BM_Kill was lazily loaded");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

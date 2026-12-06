@@ -106,6 +106,15 @@ pub struct Object {
     /// 2026-11-26-14, NATIVE_TOUCH_COMPONENT_TEMPLATE.md section 3.2). `None` otherwise: the archetype is then the
     /// class default object (or, for an export, not modelled), as before this field existed.
     pub archetype: Option<ObjRef>,
+    /// Export-table 64-bit `ObjectFlags` when this object was created from a package export entry
+    /// (`NATIVE_IS_TEMPLATE_FLAGS.md`; UNVERIFIED in the running game). `None` for runtime objects, class defaults,
+    /// imports, and synthetic stand-ins built without export flags.
+    pub object_flags: Option<u64>,
+    /// Whether any strict package-local `outer` ancestor of this export carries `RF_TEMPLATE_MASK`
+    /// (`ow_package::tables::export_outer_template`), used when `outer` is `None` in the heap (for example, on an
+    /// unloaded `Origin::Resource` stand-in or a direct `cdo::instantiate` export). `None` if unrecorded or if the
+    /// package outer chain could not be resolved to package root (`0`).
+    pub package_outer_template: Option<bool>,
 }
 
 impl Object {
@@ -126,6 +135,8 @@ impl Object {
             destroyed: false,
             origin,
             archetype: None,
+            object_flags: None,
+            package_outer_template: None,
         }
     }
 }
