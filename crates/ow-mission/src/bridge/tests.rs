@@ -2896,9 +2896,10 @@ fn an_archetype_not_in_memory_is_refused_before_anything_is_made() {
     assert_eq!(s.inner.state.borrow().player_pawn, None);
 }
 
-/// A refusal from the component attach's own preflight (review of #760, LOW 2): the class default's sub-object with
-/// `bAttached` set is the attach's `NotRead` (`component_attach::ATTACHED`), met after the instancing plan and before
-/// the pawn is made. No pawn object is made and none is cached.
+/// A refusal from the component attach's own preflight (review of #760, LOW 2; updated for CA5): the class default's
+/// non-`AIComponent` sub-object with `bAttached` and `bNeedsReattach` set is the attach's `NotPorted`
+/// (`component_attach::ATTACHED`), met after the instancing plan and before the pawn is made. No pawn object is made
+/// and none is cached.
 #[test]
 fn an_attach_plan_refusal_makes_and_caches_no_player_pawn() {
     let mut env = Env::new(false);
@@ -2906,6 +2907,7 @@ fn an_attach_plan_refusal_makes_and_caches_no_player_pawn() {
     let vm = env.vm();
     let own = willow(vm, "Default__WillowPlayerPawn.ToyPawnComp0");
     set(&mut vm.space, own, "bAttached", Value::Bool(true)).unwrap();
+    set(&mut vm.space, own, "bNeedsReattach", Value::Bool(true)).unwrap();
     let pawn_class = vm.find_class(crate::bridge::PLAYER_PAWN_CLASS).unwrap();
     let runtime = ow_object::heap::Origin::Runtime;
     let pawns = |vm: &Vm| {
@@ -2919,7 +2921,7 @@ fn an_attach_plan_refusal_makes_and_caches_no_player_pawn() {
     let before = pawns(vm);
     match s.player_pawn(vm) {
         Err(BehaviorError::Vm(VmError::NotYet(n))) => {
-            assert_eq!(n.missing, ow_core::Missing::NotRead);
+            assert_eq!(n.missing, ow_core::Missing::NotPorted);
             assert!(n.what.ends_with(ow_world::actors::component_attach::ATTACHED), "{}", n.what);
         }
         other => panic!("{other:?}"),
