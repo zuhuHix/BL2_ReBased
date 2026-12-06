@@ -219,6 +219,11 @@ impl OfflineWorld {
         self
     }
 
+    #[cfg(test)]
+    pub(crate) fn rng_draws(&self) -> u64 {
+        self.rng.as_ref().map_or(0, CrtRand::draws)
+    }
+
     pub fn snapshot(&self) -> &BalanceSnapshot {
         &self.snapshot
     }

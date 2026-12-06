@@ -1072,14 +1072,41 @@ fn set_collision_handles_noop_block_toggle_event_and_collide_actors_refusal() {
     assert_eq!(get(&mut x.vm, pawn, "bNetDirty").unwrap(), Some(Value::Bool(true)));
     assert_eq!(changed_calls.get(), 1);
 
-    // bCollideActors changed -> NotRead, nothing written.
+    // bCollideActors true -> false with attached component refuses write-free as NotPorted (shared with default_physics).
+    let comp = make(&mut x.vm, x.object, "Comp");
+    set(&mut x.vm, pawn, "Components", Value::array(vec![Value::Object(Some(comp))])).unwrap();
     let before = counters(&x.vm);
     assert!(matches!(
         x.vm.call(x.f_set_collision, Some(pawn), vec![Value::Bool(false), Value::Bool(true)]),
-        Err(VmError::NotYet(n)) if n.missing == Missing::NotRead
+        Err(VmError::NotYet(n))
+            if n.missing == Missing::NotPorted
+                && n.what == crate::default_physics::COLLISION_COMPONENT_REFRESH
+                && !ow_core::notyet::is_partial_writes(&n.to_string())
     ));
     assert_eq!(counters(&x.vm), before);
     assert_eq!(changed_calls.get(), 1);
+
+    // Clear attached components: bCollideActors true -> false now succeeds directly via bound Actor.SetCollision.
+    set(&mut x.vm, pawn, "Components", Value::array(Vec::new())).unwrap();
+    set(&mut x.vm, pawn, "bNetDirty", Value::Bool(false)).unwrap();
+    x.vm.call(x.f_set_collision, Some(pawn), vec![Value::Bool(false), Value::Bool(true)])
+        .unwrap();
+    assert_eq!(get(&mut x.vm, pawn, "bCollideActors").unwrap(), Some(Value::Bool(false)));
+    assert_eq!(get(&mut x.vm, pawn, "bBlockActors").unwrap(), Some(Value::Bool(true)));
+    assert_eq!(get(&mut x.vm, pawn, "bNetDirty").unwrap(), Some(Value::Bool(true)));
+    assert_eq!(changed_calls.get(), 2);
+
+    // bCollideActors false -> true refuses write-free as LayerAbsent("spatial collision").
+    let before = counters(&x.vm);
+    assert!(matches!(
+        x.vm.call(x.f_set_collision, Some(pawn), vec![Value::Bool(true), Value::Bool(true)]),
+        Err(VmError::NotYet(n))
+            if n.missing == Missing::LayerAbsent("spatial collision")
+                && n.what == crate::default_physics::SPATIAL_COLLISION_ENABLE
+                && !ow_core::notyet::is_partial_writes(&n.to_string())
+    ));
+    assert_eq!(counters(&x.vm), before);
+    assert_eq!(changed_calls.get(), 2);
 
     // Failing CollisionChanged preserves typed stop kind and attaches partial-writes evidence mark.
     let mut x2 = fx(ParityMode::Off);
