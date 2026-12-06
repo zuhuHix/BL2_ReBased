@@ -1189,6 +1189,27 @@ fn resident_strict(cx: &mut EvalCx<'_>, obj: ObjRef, what: &str) -> Result<(), A
     Ok(())
 }
 
+fn resident_field_strict(cx: &mut EvalCx<'_>, obj: ObjRef, name: &str) -> Result<Value, AttrError> {
+    let WorldParts { space, defs, .. } = cx.world.parts();
+    let class = space.heap.get(obj)?.class;
+    let Some(p) = space.prop(class, name) else {
+        return Err(AttrError::BadData {
+            reason: format!("{} has no property {name}", class_path(space, obj)).into(),
+        });
+    };
+    if defs
+        .as_deref()
+        .is_some_and(|d| d.is_skipped_or_inherited(space, obj, p))
+    {
+        return Err(NotYet::not_read(
+            format!("{}.{name} was skipped during decode", class_path(space, obj)),
+            CHAINS,
+        )
+        .into());
+    }
+    Ok(space.read(obj, PropAddr::scalar(p))?.clone())
+}
+
 fn preflight_init_resident_in(
     sys: &AttributeSystem,
     data: &InitData,
@@ -1210,12 +1231,12 @@ fn preflight_init_resident_in(
         override_source: None,
     })?;
     resident_strict(cx, definition, "an initialization definition")?;
-    let formula = resident_field(cx, definition, "ValueFormula")?;
-    let conditional = resident_field(cx, definition, "ConditionalInitialization")?;
-    let variance = resident_field(cx, definition, "RandomVariance")?;
-    let range = resident_field(cx, definition, "RangeRestriction")?;
-    let mode_raw = byte("BaseValueMode", &resident_field(cx, definition, "BaseValueMode")?)?;
-    let rounding_raw = byte("RoundingMode", &resident_field(cx, definition, "RoundingMode")?)?;
+    let formula = resident_field_strict(cx, definition, "ValueFormula")?;
+    let conditional = resident_field_strict(cx, definition, "ConditionalInitialization")?;
+    let variance = resident_field_strict(cx, definition, "RandomVariance")?;
+    let range = resident_field_strict(cx, definition, "RangeRestriction")?;
+    let mode_raw = byte("BaseValueMode", &resident_field_strict(cx, definition, "BaseValueMode")?)?;
+    let rounding_raw = byte("RoundingMode", &resident_field_strict(cx, definition, "RoundingMode")?)?;
     if BaseValueMode::from_raw(i64::from(mode_raw)).is_none() {
         return Err(AttrError::BadData {
             reason: format!("BaseValueMode {mode_raw} is outside the enum").into(),

@@ -500,6 +500,11 @@ pub fn preflight_register_and_init_provider(
     let Some(def) = definition else {
         return Ok(());
     };
+    let class = provider::class_path_of(vm, def).map_err(to_vm)?;
+    if !provider::PROVIDER_CLASSES.contains(&class.as_str()) {
+        let path = stock_path(vm, def).map_err(to_vm)?;
+        return Err(error(format!("not a behavior provider: {path} ({class})")));
+    }
     if !definition_resident(vm, def)? {
         let name = vm
             .defs
@@ -513,10 +518,15 @@ pub fn preflight_register_and_init_provider(
         )
         .into());
     }
-    let class = provider::class_path_of(vm, def).map_err(to_vm)?;
-    if !provider::PROVIDER_CLASSES.contains(&class.as_str()) {
-        let path = stock_path(vm, def).map_err(to_vm)?;
-        return Err(error(format!("not a behavior provider: {path} ({class})")));
+    let def_class = vm.space.heap.get(def)?.class;
+    if let Some(p_seq) = vm.space.prop(def_class, "BehaviorSequences")
+        && vm.defs.is_skipped_or_inherited(&vm.space, def, p_seq)
+    {
+        return Err(NotYet::not_read(
+            format!("IntializeBehaviorProviderForConsumer: {class}.BehaviorSequences was skipped during decode"),
+            RECORD_SECTION_C,
+        )
+        .into());
     }
     if no_sequences(vm, def)? {
         return Ok(());

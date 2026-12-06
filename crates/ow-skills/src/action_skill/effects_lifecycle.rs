@@ -329,6 +329,13 @@ fn prop_scalar<'a>(vm: &'a Vm, o: ObjRef, name: &str, what: &str) -> Result<(Pro
             format!("{name} must be scalar (array_dim == 1), found {}", decl.array_dim),
         ));
     }
+    if vm.defs.is_skipped_or_inherited(&vm.space, o, p) {
+        return Err(NotYet::not_read(
+            format!("{what}: {}.{name} was skipped during decode", ow_attr::eval::class_path(&vm.space, o)),
+            RECORD,
+        )
+        .into());
+    }
     Ok((p, decl))
 }
 
@@ -352,6 +359,13 @@ fn opt_prop_scalar<'a>(
             what,
             format!("{name} must be scalar (array_dim == 1), found {}", decl.array_dim),
         ));
+    }
+    if vm.defs.is_skipped_or_inherited(&vm.space, o, p) {
+        return Err(NotYet::not_read(
+            format!("{what}: {}.{name} was skipped during decode", ow_attr::eval::class_path(&vm.space, o)),
+            RECORD,
+        )
+        .into());
     }
     Ok(Some((p, decl)))
 }
@@ -1283,6 +1297,14 @@ pub fn calculate_state_based_on_constraints(
     skill: ObjRef,
     activation: bool,
 ) -> Result<SkillState, VmError> {
+    with_partial_writes(vm, |vm| calculate_state_based_on_constraints_inner(vm, skill, activation))
+}
+
+fn calculate_state_based_on_constraints_inner(
+    vm: &mut Vm,
+    skill: ObjRef,
+    activation: bool,
+) -> Result<SkillState, VmError> {
     const WHAT: &str = "WillowGame.Skill.CalculateStateBasedOnConstraints";
     ensure_resident(vm, skill, WHAT)?;
     let (_, def_opt) = read_obj(vm, skill, "Definition", WHAT)?;
@@ -1657,17 +1679,17 @@ fn gather_and_resolve_contexts(
     ensure_resident(vm, attr, what)?;
 
     let (_, chain) = read_obj_array(vm, attr, "ContextResolverChain", what)?;
-    for r in chain.iter().flatten() {
-        ensure_resident(vm, *r, what)?;
-    }
 
-    // Skill-attribute shortcut (§2.2 step 2.1): if the first resolver is `WillowGame.SkillAttributeContextResolver`,
-    // use `[skill]` directly and bypass general target gathering.
+    // Skill-attribute shortcut (§2.2 step 2.1): check `WillowGame.SkillAttributeContextResolver` ancestry before
+    // requiring residency on resolvers; if it matches, use `[skill]` directly and bypass general target gathering.
     if let Some(Some(first_resolver)) = chain.first().copied()
         && is_a(&vm.space, first_resolver, SKILL_CONTEXT_RESOLVER_CLASS)?
     {
         if chain.len() == 1 {
             return Ok(Some(vec![skill]));
+        }
+        for r in chain[1..].iter().flatten() {
+            ensure_resident(vm, *r, what)?;
         }
         // Remaining resolvers after index 0 (if any) resolve starting from `skill`, strictly load-free.
         let attrs = vm.attrs.clone();
@@ -1689,6 +1711,9 @@ fn gather_and_resolve_contexts(
             }
         }
         return Ok(Some(cursor.into_iter().collect()));
+    }
+    for r in chain.iter().flatten() {
+        ensure_resident(vm, *r, what)?;
     }
 
     // General target gathering (`GatherEffectTargets`, §2.2 step 2.2 & §6.1).
@@ -1832,7 +1857,6 @@ fn attr_is_simple(vm: &Vm, attr: ObjRef, what: &str) -> Result<bool, VmError> {
 }
 
 fn validate_modifier_object(vm: &Vm, skill: ObjRef, modifier: ObjRef, what: &str) -> Result<PropId, VmError> {
-    ensure_resident(vm, modifier, what)?;
     let entry = vm.space.heap.get(modifier)?;
     if !class_is_a(&vm.space, entry.class, ow_attr::storage::ATTRIBUTE_MODIFIER_CLASS) {
         return Err(script_error(
@@ -1844,6 +1868,7 @@ fn validate_modifier_object(vm: &Vm, skill: ObjRef, modifier: ObjRef, what: &str
             ),
         ));
     }
+    ensure_resident(vm, modifier, what)?;
     if entry.outer != Some(skill) {
         return Err(script_error(
             what,
@@ -1953,6 +1978,15 @@ fn get_attribute_contexts_native(c: &mut NativeCall<'_>) -> Result<Value, VmErro
 /// `CalculateModifierValue`, resolves `Contexts` via `UpdateSkillEffectContexts`, appends the `AppliedSkillEffect` to
 /// `Skill.SkillEffects`, and updates `NextContextUpdateTime`. Does not attach the modifier to any attribute.
 pub fn add_skill_effect(
+    vm: &mut Vm,
+    skill: ObjRef,
+    effect_instigator: Option<ObjRef>,
+    effect_data: Value,
+) -> Result<(), VmError> {
+    with_partial_writes(vm, |vm| add_skill_effect_inner(vm, skill, effect_instigator, effect_data))
+}
+
+fn add_skill_effect_inner(
     vm: &mut Vm,
     skill: ObjRef,
     effect_instigator: Option<ObjRef>,
@@ -3532,6 +3566,10 @@ fn manager_refresh_affecting_instigator_inner(
     }
 
     for s in to_refresh {
+        ensure_resident(vm, s, WHAT)?;
+        if read_skill_state(vm, s, WHAT)? == SkillState::Deactivated {
+            continue;
+        }
         if let Some(f) = loaded_method_of(vm, s, "ForceRefresh", WHAT)? {
             vm.call(f, Some(s), Vec::new())?;
         } else {

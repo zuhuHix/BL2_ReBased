@@ -359,6 +359,16 @@ fn resident_prop_off(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<Optio
             ),
         ));
     }
+    if vm.defs.is_skipped_or_inherited(&vm.space, o, p) {
+        return Err(NotYet::not_read(
+            format!(
+                "{what}: {}.{name} was skipped during decode",
+                ow_attr::eval::class_path(&vm.space, o)
+            ),
+            crate::skills::RECORD_CONSTRAINTS,
+        )
+        .into());
+    }
     Ok(Some(
         vm.space
             .read(o, ow_object::ids::PropAddr::scalar(p))?
@@ -862,11 +872,11 @@ impl NativePack for Pack {
                     )
                     .into());
                 };
-                if off {
-                    ensure_resident_off(c.vm, o, weapon)?;
-                }
                 if !crate::skills::is_a(&c.vm.space, o, "WillowGame.WillowPlayerController")? {
                     return Err(NotYet::not_read("WeaponActionAvailableExpressionEvaluator on a source that is not a player controller", crate::skills::RECORD_CONSTRAINTS).into());
+                }
+                if off {
+                    ensure_resident_off(c.vm, o, weapon)?;
                 }
                 Ok(Value::Bool(if off {
                     call_bool_loaded_off(c.vm, o, "CanPerformWeaponAction", vec![Value::Byte(0)], weapon)?

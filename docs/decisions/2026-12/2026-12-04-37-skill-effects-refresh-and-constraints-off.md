@@ -106,3 +106,14 @@ unchanged):
   `TARGET_All`), `TARGET_Pets`, `TargetCriteria != 0` ranked selection, `EffectSourceInstanceDataName` /
   `TargetInstanceDataName` instance-data resolution, and unsupported `BehaviorProviderDefinition` branches (absent
   `BehaviorKernel`, unloaded/non-definition providers, and pass-2 `CustomEnableCondition` refusals).
+- **Pre-Sol hardening (2026-12-06, after merging `68c4f01`):**
+  - Added `DefStore::is_skipped_or_inherited` guards to every Off property reader in `effects_lifecycle.rs`
+    (`prop_scalar`, `opt_prop_scalar`), `action_skill.rs` (`resident_prop_off`), `death.rs` (`compound_scalar_decl`),
+    `ow-attr/src/eval.rs` (`preflight_init_resident_in`), and `ow-behavior/src/kernel/natives.rs`
+    (`preflight_register_and_init_provider` `BehaviorSequences`) so direct, inherited, and nested skipped decode tags
+    refuse with `NotYet { NotRead }` instead of reading default values (`ParityMode::Reference` untouched).
+  - Ordered class-ancestry checks before residency checks in `WeaponActionAvailableExpressionEvaluator`,
+    `preflight_register_and_init_provider`, `validate_modifier_object`, and `SkillAttributeContextResolver` shortcut
+    dispatch.
+  - Wrapped `evaluate_compound_expression_off`, `calculate_state_based_on_constraints`, and `add_skill_effect` with
+    `after_partial_writes`, and re-checked live `SkillState` per entry in `manager_refresh_affecting_instigator`.

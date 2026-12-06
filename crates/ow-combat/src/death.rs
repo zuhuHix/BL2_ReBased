@@ -596,6 +596,13 @@ fn compound_scalar_decl<'a>(
             d.array_dim
         )));
     }
+    if vm.defs.is_skipped_or_inherited(&vm.space, o, p) {
+        return Err(NotYet::not_read(
+            format!("{what}: {}.{name} was skipped during decode", class_name(vm, o)),
+            RECORD_COMPOUND_OFF,
+        )
+        .into());
+    }
     Ok((p, d))
 }
 
@@ -619,6 +626,31 @@ fn compound_scalar_obj(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<Opt
 /// short-circuits `And` on false `Expression1` and `Or` on true `Expression1` without evaluating `Expression2`.
 /// Shared between `ow-combat::death` and `ow-skills::action_skill::effects_lifecycle`.
 pub fn evaluate_compound_expression_off(
+    vm: &mut Vm,
+    evaluator: ObjRef,
+    context: Option<ObjRef>,
+) -> Result<bool, VmError> {
+    let before = (
+        vm.space.heap.committed_writes(),
+        vm.rng.draws(),
+        vm.defs.load_transitions(),
+        vm.class_code_loads(),
+    );
+    evaluate_compound_expression_off_inner(vm, evaluator, context).map_err(|err| {
+        let after = (
+            vm.space.heap.committed_writes(),
+            vm.rng.draws(),
+            vm.defs.load_transitions(),
+            vm.class_code_loads(),
+        );
+        match err {
+            VmError::NotYet(n) if after != before => VmError::NotYet(n.after_partial_writes()),
+            other => other,
+        }
+    })
+}
+
+fn evaluate_compound_expression_off_inner(
     vm: &mut Vm,
     evaluator: ObjRef,
     context: Option<ObjRef>,

@@ -3759,3 +3759,299 @@ fn declared_only_skill_class_no_panic_and_add_skill_effect_zero_rng_on_preflight
         &Value::Byte(SkillState::Deactivated.byte())
     );
 }
+
+#[test]
+fn pre_sol_skipped_decode_direct_and_inherited_refuse_not_read_in_effects_and_compound() {
+    use ow_defs::identity::IdentityPolicy;
+    use ow_object::heap::ObjectSpace;
+    use ow_package::testkit::{Export, ints, reflect::toy_array_of, script::ScriptToy};
+
+    let dir = std::env::temp_dir().join(format!(
+        "ow-skills-859-skipped-{}",
+        std::process::id(),
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let gbx_pkg = {
+        let mut t = ScriptToy::new(&["Object", "Byte"]);
+        let obj = t.class("Object", 0);
+        let comp = t.class("CompoundExpressionEvaluator", obj);
+        t.prop("Object", comp, "Expression1", 0, obj);
+        t.prop("Object", comp, "Expression2", 0, obj);
+        t.prop("Byte", comp, "Operator", 0, 0);
+        t.build()
+    };
+    let willow_pkg = {
+        let mut t = ScriptToy::new(&["Object", "Byte", "Array", "Bool"]);
+        let gbx = t.p.add_import("Core", "Package", 0, "GearboxFramework");
+        let obj = t.p.add_import("Core", "Class", gbx, "Object");
+        let sdef = t.class("SkillDefinition", obj);
+        toy_array_of(&mut t, sdef, "SkillConstraints", "Object", obj);
+        let skill = t.class("Skill", obj);
+        t.prop("Object", skill, "Definition", 0, obj);
+        t.prop("Byte", skill, "SkillState", 0, 0);
+        t.prop("Object", skill, "SkillInstigator", 0, obj);
+        let veh = t.class("VehiclePassengerExpressionEvaluator", obj);
+        t.prop("Bool", veh, "bNotInVehicle", 0, 0);
+        t.build()
+    };
+    let data_pkg = {
+        let mut t = ScriptToy::with_imports(&["Class"]);
+        let gbx = t.p.add_import("Core", "Package", 0, "GearboxFramework");
+        let wp = t.p.add_import("Core", "Package", 0, "WillowGame");
+        let comp_imp = t.p.add_import("Core", "Class", gbx, "CompoundExpressionEvaluator");
+        let skill_imp = t.p.add_import("Core", "Class", wp, "Skill");
+        let veh_imp = t.p.add_import("Core", "Class", wp, "VehiclePassengerExpressionEvaluator");
+
+        // 1. Direct skip on Skill.Definition (malformed 1-byte ObjectProperty payload).
+        let mut s_arch_body = ints(&[0]);
+        s_arch_body.extend(t.p.tag("Definition", "ObjectProperty", &[0x01]));
+        s_arch_body.extend_from_slice(&t.none);
+        let s_arch = t.p.add_export(skill_imp, "Skill_ArchSkippedDef", s_arch_body);
+
+        // 2. Child Skill inherits skipped Definition from archetype.
+        let mut s_child_body = ints(&[0]);
+        s_child_body.extend_from_slice(&t.none);
+        let mut s_child = Export::new(skill_imp, "Skill_ChildInheritsSkippedDef", s_child_body);
+        s_child.archetype = s_arch;
+        t.p.add_export_with(s_child);
+
+        // 3. Direct skip on CompoundExpressionEvaluator.Operator + inherited skip on Expression1.
+        let mut c_op_body = ints(&[0]);
+        c_op_body.extend(t.p.tag("Operator", "IntProperty", &[0x01]));
+        c_op_body.extend_from_slice(&t.none);
+        t.p.add_export(comp_imp, "Comp_SkippedOp", c_op_body);
+
+        let mut c_arch_body = ints(&[0]);
+        c_arch_body.extend(t.p.tag("Expression1", "ObjectProperty", &[0x01]));
+        c_arch_body.extend_from_slice(&t.none);
+        let c_arch = t.p.add_export(comp_imp, "Comp_ArchSkippedExpr1", c_arch_body);
+
+        let mut c_child_body = ints(&[0]);
+        c_child_body.extend_from_slice(&t.none);
+        let mut c_child = Export::new(comp_imp, "Comp_ChildInheritsSkippedExpr1", c_child_body);
+        c_child.archetype = c_arch;
+        t.p.add_export_with(c_child);
+
+        // 4. Direct skip on VehiclePassengerExpressionEvaluator.bNotInVehicle (action_skill::resident_prop_off).
+        let mut v_body = ints(&[0]);
+        v_body.extend(t.p.tag("bNotInVehicle", "IntProperty", &[0x01]));
+        v_body.extend_from_slice(&t.none);
+        t.p.add_export(veh_imp, "Veh_SkippedFlag", v_body);
+
+        t.build()
+    };
+
+    let defs = DefStore::from_synthetic(
+        &dir,
+        &[
+            ("GearboxFramework.upk", gbx_pkg.as_slice()),
+            ("WillowGame.upk", willow_pkg.as_slice()),
+            ("GD_859Skip.upk", data_pkg.as_slice()),
+        ],
+        IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+    )
+    .unwrap();
+    let mut vm = Vm::new(
+        ObjectSpace::new(),
+        defs,
+        Rc::new(AttributeSystem::standard().unwrap()),
+        ParityMode::Off,
+    );
+
+    let skill_direct = vm
+        .defs
+        .find(&mut vm.space, &ObjectPath::parse("GD_859Skip.Skill_ArchSkippedDef").unwrap())
+        .unwrap()
+        .unwrap();
+    let skill_inh = vm
+        .defs
+        .find(&mut vm.space, &ObjectPath::parse("GD_859Skip.Skill_ChildInheritsSkippedDef").unwrap())
+        .unwrap()
+        .unwrap();
+    let comp_op = vm
+        .defs
+        .find(&mut vm.space, &ObjectPath::parse("GD_859Skip.Comp_SkippedOp").unwrap())
+        .unwrap()
+        .unwrap();
+    let comp_inh = vm
+        .defs
+        .find(
+            &mut vm.space,
+            &ObjectPath::parse("GD_859Skip.Comp_ChildInheritsSkippedExpr1").unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+    let veh_skip = vm
+        .defs
+        .find(&mut vm.space, &ObjectPath::parse("GD_859Skip.Veh_SkippedFlag").unwrap())
+        .unwrap()
+        .unwrap();
+
+    // Direct & inherited skipped Skill.Definition must refuse NotRead instead of returning Active!
+    for (label, s) in [
+        ("direct Skill.Definition skip", skill_direct),
+        ("inherited Skill.Definition skip", skill_inh),
+    ] {
+        let before = vm.space.heap.committed_writes();
+        let err = calculate_state_based_on_constraints(&mut vm, s, true).unwrap_err();
+        assert!(
+            matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead && n.what.contains("skipped")),
+            "{label}: expected NotRead, got {err:?}"
+        );
+        assert_eq!(vm.space.heap.committed_writes(), before, "{label}: 0 writes");
+    }
+
+    // Direct & inherited skipped CompoundExpressionEvaluator properties must refuse NotRead!
+    for (label, c) in [
+        ("direct Compound.Operator skip", comp_op),
+        ("inherited Compound.Expression1 skip", comp_inh),
+    ] {
+        let before = vm.space.heap.committed_writes();
+        let err = ow_combat::death::evaluate_compound_expression_off(&mut vm, c, None).unwrap_err();
+        assert!(
+            matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead && n.what.contains("skipped")),
+            "{label}: expected NotRead, got {err:?}"
+        );
+        assert_eq!(vm.space.heap.committed_writes(), before, "{label}: 0 writes");
+    }
+
+    // Skipped VehiclePassengerExpressionEvaluator.bNotInVehicle via action_skill::Pack refuses NotRead!
+    let obj_c = vm.find_class("GearboxFramework.Object").unwrap();
+    let veh_c = vm.find_class("WillowGame.VehiclePassengerExpressionEvaluator").unwrap();
+    let n_ctx = vm.space.names.intern("Context");
+    let n_ret = vm.space.names.intern("ReturnValue");
+    let f_veh = vm
+        .declare_function(
+            FunctionDecl::native(
+                ObjectPath::parse(crate::action_skill::NATIVE_PATHS[6]).unwrap(),
+                crate::action_skill::NATIVE_PATHS[6],
+            )
+            .with_owner(veh_c)
+            .with_params(vec![PropertyDecl::new(n_ctx, PropKind::Object { class: obj_c })])
+            .with_result(
+                PropertyDecl::new(n_ret, PropKind::Bool)
+                    .with_flags(PropertyDecl::PARAM | PropertyDecl::RETURN),
+            ),
+        )
+        .unwrap();
+    crate::action_skill::Pack.register(&mut vm).unwrap();
+    let before = vm.space.heap.committed_writes();
+    let err = vm.call(f_veh, Some(veh_skip), vec![Value::Object(None)]).unwrap_err();
+    assert!(
+        matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead && n.what.contains("skipped")),
+        "skipped bNotInVehicle must refuse NotRead, got {err:?}"
+    );
+    assert_eq!(vm.space.heap.committed_writes(), before);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pre_sol_compound_and_constraints_mark_after_partial_writes_and_ancestry_precedes_residency() {
+    let mut h = Harness::new(ParityMode::Off);
+    let obj_kind = PropKind::Object { class: h.object_c };
+
+    // 1. CompoundExpressionEvaluator: Expression1 writes a slot and returns true (And), then Expression2 is slotless
+    //    (unloaded -> NotRead) -> must carry PARTIAL_WRITES_PREFIX!
+    let flag_decl = PropertyDecl::new(h.vm.space.names.intern("Flag"), PropKind::Bool);
+    let mutating_c = h
+        .vm
+        .space
+        .classes
+        .define("Test.MutatingEval", Some(h.object_c), vec![flag_decl])
+        .unwrap();
+    let n_ctx = h.vm.space.names.intern("Context");
+    let n_ret = h.vm.space.names.intern("ReturnValue");
+    let f_mut_eval = h
+        .vm
+        .declare_function(
+            FunctionDecl::native(
+                ObjectPath::parse("Test.MutatingEval.Evaluate").unwrap(),
+                "Test.MutatingEval.Evaluate",
+            )
+            .with_owner(mutating_c)
+            .with_params(vec![PropertyDecl::new(n_ctx, obj_kind.clone())])
+            .with_result(
+                PropertyDecl::new(n_ret, PropKind::Bool)
+                    .with_flags(PropertyDecl::PARAM | PropertyDecl::RETURN),
+            ),
+        )
+        .unwrap();
+    h.vm.declare_method(mutating_c, "Evaluate", None, f_mut_eval).unwrap();
+    let p_flag = h.vm.space.prop(mutating_c, "Flag").unwrap();
+    h.vm.register_native_for(
+        f_mut_eval,
+        Rc::new(move |c| {
+            let me = c.this.unwrap();
+            c.vm.space.write(me, PropAddr::scalar(p_flag), Value::Bool(true))?;
+            Ok(Value::Bool(true))
+        }),
+    )
+    .unwrap();
+
+    let ev1 = h.vm.instantiate(mutating_c, "MutEval1").unwrap();
+    let ev2_slotless = h
+        .vm
+        .space
+        .alloc_stand_in(
+            mutating_c,
+            "SlotlessEval2",
+            ow_object::heap::Origin::Default { class: mutating_c },
+        )
+        .unwrap();
+    let comp = h.vm.instantiate(h.compound_c, "CompPartial").unwrap();
+    h.set(comp, "Operator", Value::Byte(1)); // And
+    h.set(comp, "Expression1", Value::Object(Some(ev1)));
+    h.set(comp, "Expression2", Value::Object(Some(ev2_slotless)));
+
+    let err = ow_combat::death::evaluate_compound_expression_off(&mut h.vm, comp, None).unwrap_err();
+    assert!(
+        matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead && n.what.starts_with(ow_core::notyet::PARTIAL_WRITES_PREFIX)),
+        "post-write refusal in CompoundExpressionEvaluator must carry PARTIAL_WRITES_PREFIX, got {err:?}"
+    );
+
+    // 2. Ancestry before residency on WeaponActionAvailableExpressionEvaluator:
+    //    slotless non-WillowPlayerController refuses with non-controller NotRead (not unloaded-handle NotRead).
+    let weapon_c = h
+        .vm
+        .space
+        .classes
+        .define("WillowGame.WeaponActionAvailableExpressionEvaluator", Some(h.object_c), vec![])
+        .unwrap();
+    let f_weap = h
+        .vm
+        .declare_function(
+            FunctionDecl::native(
+                ObjectPath::parse(crate::action_skill::NATIVE_PATHS[8]).unwrap(),
+                crate::action_skill::NATIVE_PATHS[8],
+            )
+            .with_owner(weapon_c)
+            .with_params(vec![PropertyDecl::new(n_ctx, obj_kind)])
+            .with_result(
+                PropertyDecl::new(n_ret, PropKind::Bool)
+                    .with_flags(PropertyDecl::PARAM | PropertyDecl::RETURN),
+            ),
+        )
+        .unwrap();
+    crate::action_skill::Pack.register(&mut h.vm).unwrap();
+    let weap_eval = h.vm.instantiate(weapon_c, "WeapEval").unwrap();
+    let non_wpc_slotless = h
+        .vm
+        .space
+        .alloc_stand_in(
+            mutating_c,
+            "SlotlessNonWpc",
+            ow_object::heap::Origin::Default { class: mutating_c },
+        )
+        .unwrap();
+    let err = h
+        .vm
+        .call(f_weap, Some(weap_eval), vec![Value::Object(Some(non_wpc_slotless))])
+        .unwrap_err();
+    assert!(
+        matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead && n.what.contains("not a player controller")),
+        "ancestry check must precede residency on WeaponActionAvailableExpressionEvaluator, got {err:?}"
+    );
+}
