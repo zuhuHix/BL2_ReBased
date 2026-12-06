@@ -7,29 +7,29 @@
 //! implemented in decision `2026-12-05-92`) alone; this lane did not read the executable. **Every rule is UNVERIFIED in
 //! the running game.** Reference binds nothing (the stub policy answers).
 //!
-//! - **`ComponentList(BaseClass, out Component)`** (3.3 / AT1): a None class iterates nothing; otherwise each non-None
-//!   entry of the resident actor's scalar `Components` (array of objects) whose class is `BaseClass` or below it, in
-//!   array order, by the class table only. The game re-reads `Components` live by index on each step, while `ow-vm`'s
-//!   snapshot `IteratorResult` API takes a list at call time; the iterator guard detects a body mutating `Components`
-//!   and stops with `NotPorted` ([`COMPONENTS_CHANGED`], marked `after_partial_writes`).
+//! - **`ComponentList(BaseClass, out Component)`** (3.3 / AT1): a None class iterates nothing; otherwise lazily walks
+//!   the resident actor's live scalar `Components` (array of objects) by index via
+//!   [`IteratorResult::lazy_including_pending_kill`], yielding each non-None entry whose class is `BaseClass` or below
+//!   it by the class table only. Appends and removals performed by the loop body take effect on the live array.
 //! - **`MakeNoise(Loudness, NoiseType)`** (3.4): exact no-op.
 //! - **`IsUsingVehicle(bCheckDrivenVehicle)`** (3.5 / AT2–AT4): exhaustive across all 21 cooked `Pawn` subclasses (11
 //!   non-`Vehicle` return false, 10 `Engine.Vehicle` subclasses return true). No `Pawn`: false. Unloaded, failed, or
-//!   slotless `Pawn`: `NotPorted` ([`NOT_LOADED`]). If `Pawn` is an `Engine.Vehicle` (or subclass): true without
-//!   reading `DrivenVehicle`. Else with scalar `DrivenVehicle` declared as an object: if `bCheckDrivenVehicle` is true
-//!   and `DrivenVehicle` is non-None, returns whether `DrivenVehicle` is an `Engine.Vehicle` (by heap class chain,
-//!   without loading `DrivenVehicle`'s slots); else false.
+//!   slotless `Pawn`: `NotPorted` ([`NOT_LOADED`]) checked before `Engine.Vehicle` ancestry. If `Pawn` is an
+//!   `Engine.Vehicle` (or subclass): true without reading `DrivenVehicle`. Else if `bCheckDrivenVehicle` is false:
+//!   false without checking `DrivenVehicle`. Else reads scalar `DrivenVehicle` (object): if non-None, returns whether
+//!   `DrivenVehicle` is an `Engine.Vehicle` (by heap class chain, without loading `DrivenVehicle`'s slots); else false.
 //! - **`SetOwner(NewOwner)`** (3.7 / AT5–AT6): `ow_world::actors::set_owner`'s rule, then when it completes, live
 //!   post-event owner-visibility refresh on `AllComponents` (no pre-event snapshot comparison: changes made by
-//!   `LostChild`/`GainedChild` to `AllComponents` or visibility flags are applied live), followed by `bNetDirty = true`.
-//!   For each non-None `Engine.PrimitiveComponent` (or subclass) in `AllComponents` when `actor.bOnlyOwnerSee`,
-//!   `comp.bOnlyOwnerSee`, or `comp.bOwnerNoSee` is set, inline `BeginDeferredReattach` sets `comp.bNeedsReattach =
-//!   true`: when `comp.Owner` is None it stops with `NotPorted` ([`DEFERRED_REATTACH_QUEUE`], global deferred-reattach
-//!   list not ported; `comp.Scene` is never read); when `comp.Owner` is non-None, an unloaded/slotless owner stops with
-//!   `NotPorted` ([`REATTACH_OWNER_NOT_LOADED`]) and a non-default live owner with `bStatic` or `bTickIsDisabled` and
-//!   `!bDeleteMe` stops with `NotPorted` ([`REATTACH_OWNER`], immediate `UpdateComponentsInternal(false)` not ported).
-//!   Pre-write schema/preflight runs before `set_owner_completed`; any refusal after the first write carries
-//!   `after_partial_writes`.
+//!   `LostChild`/`GainedChild` to `AllComponents`, component `Owner`, or visibility flags are applied live), followed by
+//!   `bNetDirty = true`. For each non-None `Engine.PrimitiveComponent` (or subclass) in `AllComponents` when
+//!   `actor.bOnlyOwnerSee`, `comp.bOnlyOwnerSee`, or `comp.bOwnerNoSee` is set, inline deferred reattach sets
+//!   `comp.bNeedsReattach = true`: when `comp.Owner` is None it stops with `NotPorted` ([`DEFERRED_REATTACH_QUEUE`],
+//!   global deferred-reattach list not ported; `comp.Scene` is never read); when `comp.Owner` is non-None, an
+//!   unloaded/slotless owner stops with `NotPorted` ([`REATTACH_OWNER_NOT_LOADED`]) and a non-template, non-pending-kill
+//!   live owner with `bStatic` or `bTickIsDisabled` and `!bDeleteMe` stops with `NotPorted` ([`REATTACH_OWNER`],
+//!   immediate component update not ported). When neither `LostChild` nor `GainedChild` can execute, pre-write refresh
+//!   preflight runs before `set_owner_completed`; when a callback may run, component-dependent refresh checks defer
+//!   until the live post-event refresh; any refusal after the first write carries `after_partial_writes`.
 
 use std::rc::Rc;
 
@@ -58,8 +58,6 @@ pub const NOT_LOADED: &str = "Controller.IsUsingVehicle: a pawn the store has no
 pub const CONTROLLER_NOT_LOADED: &str = "Controller.IsUsingVehicle: a controller the store has not loaded (a load is a write)";
 /// `ComponentList`'s actor residency boundary refusal.
 pub const COMPONENT_LIST_NOT_LOADED: &str = "Actor.ComponentList: an actor the store has not loaded (a load is a write)";
-/// `ComponentList`'s refusal for a loop body that changed `Components` under snapshot iteration (AT1).
-pub const COMPONENTS_CHANGED: &str = "ComponentList: the loop body changed Components";
 /// `SetOwner`'s residency refusals.
 pub const ACTOR_NOT_LOADED: &str = "Actor.SetOwner: an actor the store has not loaded (a load is a write)";
 pub const COMPONENT_NOT_LOADED: &str = "Actor.SetOwner: a component the store has not loaded (a load is a write)";
@@ -220,24 +218,28 @@ fn component_list() -> IteratorFn {
         let Some(base) = base else {
             return Ok(IteratorResult::new(1, Vec::new()));
         };
-        let vm: &Vm = c.vm;
-        resident(vm, actor, COMPONENT_LIST_NOT_LOADED)?;
-        let copy = objects(vm, actor, "Components", WHAT)?;
-        let mut items = Vec::new();
-        for entry in copy.iter().flatten() {
-            let class = vm.space.heap.get(*entry)?.class;
-            if is_child_of_checked(vm, class, base, WHAT)? {
-                items.push(Value::Object(Some(*entry)));
+        resident(c.vm, actor, COMPONENT_LIST_NOT_LOADED)?;
+        let _ = objects(c.vm, actor, "Components", WHAT)?;
+        let index = std::cell::Cell::new(0usize);
+        let step: ow_vm::api::IteratorStep = Rc::new(move |vm: &Vm| {
+            loop {
+                resident(vm, actor, COMPONENT_LIST_NOT_LOADED)?;
+                let current = objects(vm, actor, "Components", WHAT)?;
+                let i = index.get();
+                if i >= current.len() {
+                    return Ok(None);
+                }
+                index.set(i + 1);
+                let Some(entry) = current[i] else {
+                    continue;
+                };
+                let class = vm.space.heap.get(entry)?.class;
+                if is_child_of_checked(vm, class, base, WHAT)? {
+                    return Ok(Some(Value::Object(Some(entry))));
+                }
             }
-        }
-        let guard: ow_vm::api::IteratorGuard = Rc::new(move |vm: &Vm| {
-            resident(vm, actor, COMPONENT_LIST_NOT_LOADED)?;
-            if objects(vm, actor, "Components", WHAT)? != copy {
-                return Err(NotYet::not_ported(COMPONENTS_CHANGED, GAPS_RECORD).after_partial_writes().into());
-            }
-            Ok(())
         });
-        Ok(IteratorResult::new(1, items).with_guard(guard))
+        Ok(IteratorResult::lazy_including_pending_kill(1, step))
     })
 }
 
@@ -251,22 +253,45 @@ fn is_using_vehicle(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     let Some(pawn) = object_scalar(vm, controller, "Pawn", WHAT)? else {
         return Ok(Value::Bool(false));
     };
+    resident(vm, pawn, NOT_LOADED)?;
     let pawn_class = vm.space.heap.get(pawn)?.class;
     if is_a_checked(vm, pawn_class, VEHICLE, WHAT)? {
         return Ok(Value::Bool(true));
     }
-    resident(vm, pawn, NOT_LOADED)?;
-    let driven = object_scalar(vm, pawn, "DrivenVehicle", WHAT)?;
-    if check_driven
-        && let Some(dv) = driven
-    {
+    if !check_driven {
+        return Ok(Value::Bool(false));
+    }
+    if let Some(dv) = object_scalar(vm, pawn, "DrivenVehicle", WHAT)? {
         let dv_class = vm.space.heap.get(dv)?.class;
         return Ok(Value::Bool(is_a_checked(vm, dv_class, VEHICLE, WHAT)?));
     }
     Ok(Value::Bool(false))
 }
 
-/// Inline `BeginDeferredReattach` preflight for `Actor.SetOwner`'s owner-visibility refresh (section 3.4 / AT6).
+/// Whether `start` (or any outer on its chain) is a class default or archetype template (reads only).
+fn is_template_owner(vm: &Vm, start: ObjRef) -> Result<bool, VmError> {
+    let mut seen = DetSet::new();
+    let mut cursor = Some(start);
+    while let Some(o) = cursor.filter(|&o| seen.insert(o)) {
+        let obj = vm.space.heap.get(o)?;
+        if matches!(obj.origin, Origin::Default { .. }) {
+            return Ok(true);
+        }
+        if obj
+            .object_flags
+            .is_some_and(|flags| (flags & ow_package::tables::RF_TEMPLATE_MASK) != 0)
+        {
+            return Ok(true);
+        }
+        if obj.outer.is_none() && obj.package_outer_template == Some(true) {
+            return Ok(true);
+        }
+        cursor = obj.outer;
+    }
+    Ok(false)
+}
+
+/// Inline deferred-reattach preflight for `Actor.SetOwner`'s owner-visibility refresh (section 3.4 / AT6).
 /// Does not inspect `comp.Scene`. Reads only.
 fn set_owner_reattach_check(vm: &Vm, component: ObjRef, what: &str) -> Result<(), VmError> {
     let _ = decl_bool_scalar(vm, component, "bNeedsReattach", what)?;
@@ -277,11 +302,21 @@ fn set_owner_reattach_check(vm: &Vm, component: ObjRef, what: &str) -> Result<()
     let b_static = bool_scalar(vm, comp_owner, "bStatic", what)?;
     let b_tick_disabled = bool_scalar(vm, comp_owner, "bTickIsDisabled", what)?;
     let b_delete_me = bool_scalar(vm, comp_owner, "bDeleteMe", what)?;
-    let is_default = matches!(vm.space.heap.get(comp_owner)?.origin, Origin::Default { .. });
-    if (b_static || b_tick_disabled) && !b_delete_me && !is_default {
+    let is_pending_kill = vm.space.heap.get(comp_owner)?.destroyed;
+    let is_template = is_template_owner(vm, comp_owner)?;
+    if (b_static || b_tick_disabled) && !b_delete_me && !is_pending_kill && !is_template {
         return Err(NotYet::not_ported(REATTACH_OWNER, GAPS_RECORD).into());
     }
     Ok(())
+}
+
+/// Whether `target` has (or, with unloaded class code, may have) a runnable `name` event callback. Reads only.
+fn may_run_owner_event(vm: &Vm, target: Option<ObjRef>, name: &str) -> Result<bool, VmError> {
+    let Some(o) = target else {
+        return Ok(false);
+    };
+    let x = vm.space.heap.get(o)?;
+    Ok(!matches!(vm.find_loaded_method(x.class, name, x.state), Some(None)))
 }
 
 /// The components `SetOwner`'s owner-visibility refresh reattaches (module documentation), each checked by
@@ -339,8 +374,13 @@ fn set_owner_native(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     if crate::actors::set_owner_is_noop(c.vm, actor, owner)? {
         return Ok(Value::None);
     }
-    // Pre-write schema and reattach preflight before mutating `Owner` or firing `LostChild`/`GainedChild`.
-    let _pre_refresh = refresh_plan(c.vm, actor)?;
+    let callback_may_run =
+        may_run_owner_event(c.vm, old, "LostChild")? || may_run_owner_event(c.vm, owner, "GainedChild")?;
+    if !callback_may_run {
+        // No `LostChild`/`GainedChild` callback can intervene: run the refresh preflight write-free before mutating
+        // `Owner`.
+        let _pre_refresh = refresh_plan(c.vm, actor)?;
+    }
     let before = crate::pools::Counters::read(c.vm);
     let done = (|| -> Result<(), VmError> {
         if !crate::actors::set_owner_completed(c.vm, actor, owner)? {

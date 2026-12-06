@@ -28,9 +28,10 @@ struct Fx {
     vehicle: FuncId,
     set_owner: FuncId,
     /// What the toy owner's `GainedChild` does: flip a component's `bOwnerNoSee`, append a component to
-    /// `AllComponents`, or move the owner on.
+    /// `AllComponents`, assign a component's `Owner`, or move the owner on.
     flip: Rc<Cell<Option<ObjRef>>>,
     append: Rc<Cell<Option<ObjRef>>>,
+    assign_comp_owner: Rc<Cell<Option<(ObjRef, ObjRef)>>>,
     reown: Rc<Cell<Option<ObjRef>>>,
 }
 
@@ -108,14 +109,15 @@ fn fx_in(mode: ParityMode) -> Fx {
     let p = vec![param(&mut vm, "Other", PropKind::Object { class: actor })];
     let gained = declare(&mut vm, "Test.ToyOwner.GainedChild", GAINED_CHILD, owner_class, p, None);
     vm.declare_method(owner_class, "GainedChild", None, gained).unwrap();
-    let (flip, append, reown) = (
+    let (flip, append, assign_comp_owner, reown) = (
         Rc::new(Cell::new(None::<ObjRef>)),
         Rc::new(Cell::new(None::<ObjRef>)),
+        Rc::new(Cell::new(None::<(ObjRef, ObjRef)>)),
         Rc::new(Cell::new(None::<ObjRef>)),
     );
     if mode == ParityMode::Off {
         register(&mut vm).unwrap();
-        let (f, a, r) = (flip.clone(), append.clone(), reown.clone());
+        let (f, a, ao, r) = (flip.clone(), append.clone(), assign_comp_owner.clone(), reown.clone());
         vm.register_native(
             GAINED_CHILD,
             Rc::new(move |c: &mut NativeCall<'_>| {
@@ -130,6 +132,10 @@ fn fx_in(mode: ParityMode) -> Fx {
                     items.push(Value::Object(Some(added)));
                     c.vm.space.write(child, PropAddr::scalar(p), Value::array(items))?;
                 }
+                if let Some((component, comp_owner)) = ao.get() {
+                    let p = c.vm.space.prop(c.vm.space.heap.get(component)?.class, "Owner").unwrap();
+                    c.vm.space.write(component, PropAddr::scalar(p), Value::Object(Some(comp_owner)))?;
+                }
                 if let Some(other) = r.get() {
                     let p = c.vm.space.prop(c.vm.space.heap.get(child)?.class, "Owner").unwrap();
                     c.vm.space.write(child, PropAddr::scalar(p), Value::Object(Some(other)))?;
@@ -139,7 +145,7 @@ fn fx_in(mode: ParityMode) -> Fx {
         )
         .unwrap();
     }
-    Fx { vm, list, noise, vehicle: vehicle_fn, set_owner, flip, append, reown }
+    Fx { vm, list, noise, vehicle: vehicle_fn, set_owner, flip, append, assign_comp_owner, reown }
 }
 
 fn fx() -> Fx {
@@ -182,6 +188,20 @@ impl Fx {
         let r = it(&mut NativeCall::new(&mut self.vm, self.list, Some(actor), args)).unwrap();
         assert_eq!(self.marks(), before, "ComponentList writes nothing");
         r
+    }
+
+    /// Pulls all items from `ComponentList` on `actor` with `base` (supports both empty and lazy iterators).
+    fn drain_component_list(&mut self, actor: ObjRef, base: Option<&str>) -> Vec<Value> {
+        let r = self.component_list(actor, base);
+        let Some(step) = r.step else {
+            return r.items;
+        };
+        assert!(!r.skip_pending_kill, "ComponentList must use lazy_including_pending_kill");
+        let mut out = Vec::new();
+        while let Some(v) = step(&self.vm).unwrap() {
+            out.push(v);
+        }
+        out
     }
 
     fn vehicle(&mut self, controller: ObjRef, check: bool) -> Result<Value, VmError> {
@@ -231,28 +251,53 @@ fn component_list_filters_components_by_class_in_order() {
         x.primitive(Some(actor), false, false),
     );
     x.list_of(actor, "Components", &[Some(a), None, Some(light), Some(b)]);
-    assert!(x.component_list(actor, None).items.is_empty());
-    let items = x.component_list(actor, Some("Engine.PrimitiveComponent")).items;
+    assert!(x.drain_component_list(actor, None).is_empty());
+    let items = x.drain_component_list(actor, Some("Engine.PrimitiveComponent"));
     assert_eq!(items, vec![Value::Object(Some(a)), Value::Object(Some(b))]);
-    let items = x.component_list(actor, Some("Engine.ActorComponent")).items;
+    let items = x.drain_component_list(actor, Some("Engine.ActorComponent"));
     assert_eq!(items, vec![Value::Object(Some(a)), Value::Object(Some(light)), Value::Object(Some(b))]);
 }
 
-/// AT1: the guard passes while `Components` is unchanged; a body that changed it stops with prefixed `NotPorted`.
+/// AT1: lazy `ComponentList` follows live array mutations (append and removal during `foreach`) and yields pending-kill
+/// components via `lazy_including_pending_kill`.
 #[test]
-fn component_list_s_guard_refuses_a_changed_array_with_not_ported() {
+fn component_list_handles_live_append_removal_and_pending_kill_during_iteration() {
     let mut x = fx();
     let actor = x.make("Engine.Actor");
     let a = x.primitive(Some(actor), false, false);
+    let b = x.primitive(Some(actor), false, false);
+    let c = x.primitive(Some(actor), false, false);
+
+    // 1. Append during iteration: appended matching entry is yielded on subsequent steps.
     x.list_of(actor, "Components", &[Some(a)]);
     let r = x.component_list(actor, Some("Engine.PrimitiveComponent"));
-    let guard = r.guard.clone().expect("a guard");
-    guard(&x.vm).unwrap();
-    let b = x.primitive(Some(actor), false, false);
+    assert!(!r.skip_pending_kill);
+    assert!(r.guard.is_none());
+    let step = r.step.expect("lazy stepper");
+    assert_eq!(step(&x.vm).unwrap(), Some(Value::Object(Some(a))));
     x.list_of(actor, "Components", &[Some(a), Some(b)]);
-    let (what, marked) = not_ported(guard(&x.vm).unwrap_err());
-    assert!(marked, "the body wrote");
-    assert!(what.ends_with(COMPONENTS_CHANGED), "{what}");
+    assert_eq!(step(&x.vm).unwrap(), Some(Value::Object(Some(b))));
+    assert_eq!(step(&x.vm).unwrap(), None);
+
+    // 2. Removal during iteration (trailing removal shrinks array; current-index removal shifts next element).
+    x.list_of(actor, "Components", &[Some(a), Some(b), Some(c)]);
+    let step = x.component_list(actor, Some("Engine.PrimitiveComponent")).step.expect("lazy stepper");
+    assert_eq!(step(&x.vm).unwrap(), Some(Value::Object(Some(a))));
+    x.list_of(actor, "Components", &[Some(a), Some(b)]);
+    assert_eq!(step(&x.vm).unwrap(), Some(Value::Object(Some(b))));
+    assert_eq!(step(&x.vm).unwrap(), None);
+
+    x.list_of(actor, "Components", &[Some(a), Some(b), Some(c)]);
+    let step = x.component_list(actor, Some("Engine.PrimitiveComponent")).step.expect("lazy stepper");
+    assert_eq!(step(&x.vm).unwrap(), Some(Value::Object(Some(a))));
+    x.list_of(actor, "Components", &[Some(b), Some(c)]);
+    assert_eq!(step(&x.vm).unwrap(), Some(Value::Object(Some(c))));
+    assert_eq!(step(&x.vm).unwrap(), None);
+
+    // 3. Pending-kill component is still yielded (lazy_including_pending_kill).
+    x.vm.space.heap.destroy(a).unwrap();
+    x.list_of(actor, "Components", &[Some(a)]);
+    assert_eq!(x.drain_component_list(actor, Some("Engine.PrimitiveComponent")), vec![Value::Object(Some(a))]);
 }
 
 /// 3.4: `MakeNoise` does nothing.
@@ -326,11 +371,11 @@ fn is_using_vehicle_exhaustive_vehicle_rule_and_not_ported_residency() {
         assert_eq!(x.vehicle(pc, true).unwrap(), Value::Bool(true), "{cls} (check=true)");
     }
 
-    // Unloaded / slotless Pawn: Vehicle subclass resolves via ancestry before residency -> true;
-    // non-Vehicle Pawn still stops with NotPorted(NOT_LOADED) (AT2).
+    // Unloaded / slotless Pawn: residency runs BEFORE Vehicle ancestry -> both Vehicle and non-Vehicle stand-ins stop
+    // with NotPorted(NOT_LOADED) (AT2).
     let lazy_veh_pawn = x.vm.space.alloc_stand_in(veh_cls, "LazyVehPawn", Origin::Default { class: veh_cls }).unwrap();
     x.set(pc, "Pawn", Value::Object(Some(lazy_veh_pawn)));
-    assert_eq!(x.vehicle(pc, false).unwrap(), Value::Bool(true), "ancestry precedes residency for Vehicle Pawn");
+    assert_eq!(not_ported(x.vehicle(pc, false).unwrap_err()).0, NOT_LOADED);
 
     let class = x.vm.space.classes.by_path("WillowGame.WillowPawn").unwrap();
     let lazy = x.vm.space.alloc_stand_in(class, "LazyPawn", Origin::Default { class }).unwrap();
@@ -427,6 +472,36 @@ fn set_owner_applies_live_post_event_visibility_and_all_components_changes() {
     assert_eq!(x.get(plain, "bNeedsReattach"), Value::Bool(true), "flipped during GainedChild");
     assert_eq!(x.get(added, "bNeedsReattach"), Value::Bool(true), "appended during GainedChild");
     assert_eq!(x.get(actor, "bNetDirty"), Value::Bool(true));
+}
+
+/// Sol r1 High: when `GainedChild` assigns a live ticking `Owner` to a component that started ownerless, `SetOwner`
+/// must not reject the pre-event ownerless state before `GainedChild` runs; when `GainedChild` leaves it ownerless,
+/// the post-event refusal carries `after_partial_writes`.
+#[test]
+fn set_owner_defers_component_reattach_until_after_gained_child_callback() {
+    let mut x = fx();
+    let actor = x.make("Engine.Actor");
+    let ownerless = x.primitive(None, false, true);
+    x.list_of(actor, "AllComponents", &[Some(ownerless)]);
+    let new_owner = x.make("Test.ToyOwner");
+    let live_comp_owner = x.make("Engine.Actor");
+    x.assign_comp_owner.set(Some((ownerless, live_comp_owner)));
+    x.set_owner(actor, Some(new_owner)).unwrap();
+    assert_eq!(x.get(actor, "Owner"), Value::Object(Some(new_owner)));
+    assert_eq!(x.get(ownerless, "Owner"), Value::Object(Some(live_comp_owner)));
+    assert_eq!(x.get(ownerless, "bNeedsReattach"), Value::Bool(true));
+    assert_eq!(x.get(actor, "bNetDirty"), Value::Bool(true));
+
+    // If `GainedChild` runs and leaves the component ownerless, post-event refresh refuses with `after_partial_writes`.
+    let mut x = fx();
+    let actor = x.make("Engine.Actor");
+    let ownerless = x.primitive(None, false, true);
+    x.list_of(actor, "AllComponents", &[Some(ownerless)]);
+    let new_owner = x.make("Test.ToyOwner");
+    let (what, marked) = not_ported(x.set_owner(actor, Some(new_owner)).unwrap_err());
+    assert!(marked, "Owner was written before GainedChild");
+    assert!(what.ends_with(DEFERRED_REATTACH_QUEUE), "{what}");
+    assert_eq!(x.get(actor, "Owner"), Value::Object(Some(new_owner)));
 }
 
 /// AT6: inline `BeginDeferredReattach` unported boundaries stop with `NotPorted` before any write:
@@ -638,6 +713,152 @@ fn skipped_direct_and_inherited_properties_refuse_not_read() {
         "skipped bDeleteMe must refuse NotRead, got {err:?}"
     );
     assert_eq!(vm.space.heap.committed_writes(), before);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Sol r1 Mediums 3 & 4:
+/// - `IsUsingVehicle(false)` does not validate/read a skipped `DrivenVehicle` on a resident non-vehicle pawn
+///   (`true` refuses `NotRead`).
+/// - `SetOwner` reattach check skips `REATTACH_OWNER` for a static owner marked pending-kill (`destroyed`, `bDeleteMe`
+///   clear) and for an exported archetype owner (`RF_ARCHETYPE_OBJECT`) with `bTickIsDisabled` set.
+#[test]
+fn is_using_vehicle_skipped_driven_vehicle_and_reattach_pending_kill_or_archetype_owner() {
+    use ow_defs::identity::IdentityPolicy;
+    use ow_package::testkit::{Export, ints, reflect::toy_array_of, script::ScriptToy};
+
+    // 1. Pending-kill static owner (`bDeleteMe == false`, `heap.destroy` set) does not trigger `REATTACH_OWNER`.
+    let mut x = fx();
+    let actor = x.make("Engine.Actor");
+    let comp_owner = x.make("Engine.Actor");
+    x.set(comp_owner, "bStatic", Value::Bool(true));
+    assert_eq!(x.get(comp_owner, "bDeleteMe"), Value::Bool(false));
+    x.vm.space.heap.destroy(comp_owner).unwrap();
+    let comp = x.primitive(Some(comp_owner), false, true);
+    x.list_of(actor, "AllComponents", &[Some(comp)]);
+    let new_owner = x.make("Engine.Actor");
+    x.set_owner(actor, Some(new_owner)).unwrap();
+    assert_eq!(x.get(comp, "bNeedsReattach"), Value::Bool(true));
+    assert_eq!(x.get(actor, "bNetDirty"), Value::Bool(true));
+
+    // 2. Synthetic package: resident non-vehicle pawn with decode-skipped `DrivenVehicle`, and an exported archetype
+    //    component owner (`RF_ARCHETYPE_OBJECT`) with `bTickIsDisabled == true` and `bDeleteMe == false`.
+    let dir = std::env::temp_dir().join(format!("ow-world-actor-take-r1-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let eng_pkg = {
+        let mut t = ScriptToy::new(&["Object", "Bool", "Array"]);
+        let obj = t.class("Object", 0);
+        let actor_c = t.class("Actor", obj);
+        t.prop("Object", actor_c, "Owner", 0, actor_c);
+        t.prop("Bool", actor_c, "bStatic", 0, 0);
+        t.prop("Bool", actor_c, "bTickIsDisabled", 0, 0);
+        t.prop("Bool", actor_c, "bDeleteMe", 0, 0);
+        t.prop("Bool", actor_c, "bOnlyOwnerSee", 0, 0);
+        t.prop("Bool", actor_c, "bNetDirty", 0, 0);
+        toy_array_of(&mut t, actor_c, "AllComponents", "Object", obj);
+        let ctrl_c = t.class("Controller", actor_c);
+        t.prop("Object", ctrl_c, "Pawn", 0, actor_c);
+        let pawn_c = t.class("Pawn", actor_c);
+        t.prop("Object", pawn_c, "DrivenVehicle", 0, actor_c);
+        let _veh_c = t.class("Vehicle", pawn_c);
+        let comp_c = t.class("ActorComponent", obj);
+        t.prop("Object", comp_c, "Owner", 0, actor_c);
+        t.prop("Bool", comp_c, "bNeedsReattach", 0, 0);
+        let prim_c = t.class("PrimitiveComponent", comp_c);
+        t.prop("Bool", prim_c, "bOnlyOwnerSee", 0, 0);
+        t.prop("Bool", prim_c, "bOwnerNoSee", 0, 0);
+        t.build()
+    };
+    let data_pkg = {
+        let mut t = ScriptToy::with_imports(&["Class"]);
+        let eng = t.p.add_import("Core", "Package", 0, "Engine");
+        let pawn_imp = t.p.add_import("Core", "Class", eng, "Pawn");
+        let actor_imp = t.p.add_import("Core", "Class", eng, "Actor");
+
+        let mut p_body = ints(&[0]);
+        p_body.extend(t.p.tag("DrivenVehicle", "IntProperty", &[0x01]));
+        p_body.extend_from_slice(&t.none);
+        t.p.add_export(pawn_imp, "Pawn_SkippedDriven", p_body);
+
+        let mut a_body = ints(&[0]);
+        a_body.extend(t.p.bool_tag("bTickIsDisabled", true));
+        a_body.extend_from_slice(&t.none);
+        let mut arch = Export::new(actor_imp, "Actor_TickDisabledArch", a_body);
+        arch.flags = ow_package::tables::RF_ARCHETYPE_OBJECT;
+        t.p.add_export_with(arch);
+        t.build()
+    };
+
+    let defs = DefStore::from_synthetic(
+        &dir,
+        &[("Engine.upk", eng_pkg.as_slice()), ("GD_ActorTakeR1.upk", data_pkg.as_slice())],
+        IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+    )
+    .unwrap();
+    let mut vm = Vm::new(ObjectSpace::new(), defs, Rc::new(AttributeSystem::new_empty()), ParityMode::Off);
+    let actor_c = vm.find_class("Engine.Actor").unwrap();
+    let ctrl_c = vm.find_class("Engine.Controller").unwrap();
+    let prim_c = vm.find_class("Engine.PrimitiveComponent").unwrap();
+    let p_check = param(&mut vm, "bCheckDrivenVehicle", PropKind::Bool);
+    let r_bool = decl(&mut vm, "ReturnValue", PropKind::Bool);
+    let f_veh = vm
+        .declare_function(
+            FunctionDecl::native(ObjectPath::parse("Engine.Controller.IsUsingVehicle").unwrap(), IS_USING_VEHICLE)
+                .with_owner(ctrl_c)
+                .with_params(vec![p_check])
+                .with_result(r_bool),
+        )
+        .unwrap();
+    let p_owner = param(&mut vm, "NewOwner", PropKind::Object { class: actor_c });
+    let f_set_owner = vm
+        .declare_function(
+            FunctionDecl::native(ObjectPath::parse("Engine.Actor.SetOwner").unwrap(), SET_OWNER)
+                .with_owner(actor_c)
+                .with_params(vec![p_owner]),
+        )
+        .unwrap();
+    register(&mut vm).unwrap();
+
+    // Resident non-vehicle pawn with skipped DrivenVehicle: false succeeds, true refuses NotRead write-free.
+    let pawn_skip = vm
+        .defs
+        .find(&mut vm.space, &ObjectPath::parse("GD_ActorTakeR1.Pawn_SkippedDriven").unwrap())
+        .unwrap()
+        .unwrap();
+    let pc = vm.space.alloc(ctrl_c, "PC", None, Origin::Runtime).unwrap();
+    let p_pawn = vm.space.prop(ctrl_c, "Pawn").unwrap();
+    vm.space.write(pc, PropAddr::scalar(p_pawn), Value::Object(Some(pawn_skip))).unwrap();
+    assert_eq!(vm.call(f_veh, Some(pc), vec![Value::Bool(false)]).unwrap().ret, Value::Bool(false));
+    let before = vm.space.heap.committed_writes();
+    let err = vm.call(f_veh, Some(pc), vec![Value::Bool(true)]).unwrap_err();
+    assert!(
+        matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead && n.what.contains("DrivenVehicle")),
+        "expected NotRead on skipped DrivenVehicle when flag is true, got {err:?}"
+    );
+    assert_eq!(vm.space.heap.committed_writes(), before);
+
+    // Exported archetype owner with bTickIsDisabled=true and bDeleteMe=false does not trigger REATTACH_OWNER.
+    let arch_owner = vm
+        .defs
+        .find(&mut vm.space, &ObjectPath::parse("GD_ActorTakeR1.Actor_TickDisabledArch").unwrap())
+        .unwrap()
+        .unwrap();
+    let actor = vm.space.alloc(actor_c, "Actor", None, Origin::Runtime).unwrap();
+    let new_owner = vm.space.alloc(actor_c, "NewOwner", None, Origin::Runtime).unwrap();
+    let comp = vm.space.alloc(prim_c, "Comp", None, Origin::Runtime).unwrap();
+    let p_comp_owner = vm.space.prop(prim_c, "Owner").unwrap();
+    let p_owner_no_see = vm.space.prop(prim_c, "bOwnerNoSee").unwrap();
+    let p_needs_reattach = vm.space.prop(prim_c, "bNeedsReattach").unwrap();
+    let p_all = vm.space.prop(actor_c, "AllComponents").unwrap();
+    let p_dirty = vm.space.prop(actor_c, "bNetDirty").unwrap();
+    vm.space.write(comp, PropAddr::scalar(p_comp_owner), Value::Object(Some(arch_owner))).unwrap();
+    vm.space.write(comp, PropAddr::scalar(p_owner_no_see), Value::Bool(true)).unwrap();
+    vm.space.write(actor, PropAddr::scalar(p_all), Value::array(vec![Value::Object(Some(comp))])).unwrap();
+
+    vm.call(f_set_owner, Some(actor), vec![Value::Object(Some(new_owner))]).unwrap();
+    assert_eq!(vm.space.read(comp, PropAddr::scalar(p_needs_reattach)).unwrap(), &Value::Bool(true));
+    assert_eq!(vm.space.read(actor, PropAddr::scalar(p_dirty)).unwrap(), &Value::Bool(true));
 
     let _ = std::fs::remove_dir_all(&dir);
 }
