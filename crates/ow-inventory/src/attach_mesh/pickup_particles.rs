@@ -39,10 +39,11 @@ use ow_object::value::{StructValue, Value};
 use ow_vm::api::Vm;
 use ow_vm::error::VmError;
 
-use super::particle_activation::{self as pa, K, Setup};
+use super::particle_activation::{self as pa, HARNESS_LAYER, K, Setup};
 use super::pickup_rb::WriteCounters;
-use super::{PARTICLES_REMOVAL, RECORD, Want, attach_plan, schemas};
+use super::{Want, attach_plan, schemas};
 use crate::equip::{bad, field, object_of, required, write};
+use ow_world::world::component_setters::{DEFS_LAYER, check_not_skipped};
 
 /// The record of this rule.
 pub use super::particle_activation::RECORD_PARTICLES;
@@ -130,6 +131,7 @@ fn byte_in(vm: &Vm, v: &Value, name: &str) -> Result<u8, VmError> {
 
 /// The inventory's definition, checked loaded; None without an inventory or a definition.
 fn definition(vm: &Vm, pickup: ObjRef) -> Result<Option<ObjRef>, VmError> {
+    check_not_skipped(vm, pickup, "Inventory", WHAT, RECORD_PARTICLES)?;
     let Some(inventory) = object_of(&required(vm, pickup, "Inventory", WHAT)?, WHAT)? else {
         return Ok(None);
     };
@@ -137,7 +139,7 @@ fn definition(vm: &Vm, pickup: ObjRef) -> Result<Option<ObjRef>, VmError> {
         return Ok(None);
     };
     if unloaded(vm, definition)? {
-        return Err(NotYet::not_read(UNLOADED_DEFINITION, RECORD_PARTICLES).into());
+        return Err(NotYet::layer_absent(UNLOADED_DEFINITION, DEFS_LAYER, RECORD_PARTICLES).into());
     }
     Ok(Some(definition))
 }
@@ -149,8 +151,10 @@ fn planned_offset(vm: &Vm, pickup: ObjRef) -> Result<[f32; 3], VmError> {
         return Ok([0.0; 3]);
     };
     schemas(vm, definition, &[("PickupFlagOffset", Want::Struct)], WHAT)?;
+    check_not_skipped(vm, definition, "PickupFlagOffset", WHAT, RECORD_PARTICLES)?;
     let v = required(vm, definition, "PickupFlagOffset", WHAT)?;
     let offset = [float_in(vm, &v, "X")?, float_in(vm, &v, "Y")?, float_in(vm, &v, "Z")?];
+    check_not_skipped(vm, pickup, "Rotation", WHAT, RECORD_PARTICLES)?;
     let r = required(vm, pickup, "Rotation", WHAT)?;
     let (p, y, roll) = (int_in(vm, &r, "Pitch")?, int_in(vm, &r, "Yaw")?, int_in(vm, &r, "Roll")?);
     if offset == [0.0; 3] {
@@ -177,6 +181,7 @@ fn rarity_entry(vm: &Vm, definition: ObjRef, level: i32) -> Result<Option<(Value
         return Err(bad(WHAT, "RarityLevelColor.RarityRating is not an enum byte"));
     };
     let values = vm.space.classes.enum_layout(e).ok_or_else(|| bad(WHAT, "RarityRating's enum has no layout"))?.values().to_vec();
+    check_not_skipped(vm, definition, "RarityLevelColors", WHAT, RECORD_PARTICLES)?;
     let entries = match required(vm, definition, "RarityLevelColors", WHAT)? {
         Value::Array(a) => a.as_ref().clone(),
         other => return Err(bad(WHAT, format!("RarityLevelColors holds {}, not an array", other.kind_name()))),
@@ -227,29 +232,54 @@ struct NewComponent {
     slots: Vec<Value>,
 }
 
-struct Plan {
-    /// The component the plan reads: a held one, or the default object a new one stands for.
-    component: ObjRef,
-    new: Option<NewComponent>,
-    /// The writes up to and including step 7, then the parameter step, then the rest.
-    before: Vec<(ObjRef, &'static str, Value)>,
-    /// The `InstanceParameters` value, built whole in the plan (review r1 of #609), and the index of an appended entry
-    /// whose `Name` is still the placeholder because the name table has no "RColor" yet: the apply phase interns the
-    /// name and sets it there before the write (review r2 of #617), so the preflight never interns.
-    parameter: Option<(Value, Option<usize>)>,
-    after: Vec<(ObjRef, &'static str, Value)>,
-    /// Whether part 1's attach is planned: its component goes into the attach record after every write (review r1
-    /// of #643, item 2).
-    attached: bool,
+/// The Fight for Sanctuary DLC item-set definition queried for `RARITY_Rainbow` pickups
+/// (`NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md` §4.1; UNVERIFIED).
+const ANEMONE_PACKAGE: &str = "GD_AnemonePackageDef";
+const ANEMONE_ITEM_SET: &str = "GD_AnemonePackageDef.ItemSetDef_Anemone";
+
+enum Plan {
+    /// `PickupParticles == None` (`DestroyPickupParticles`): detach `PickupParticleComponent` through the shared
+    /// `Actor.DetachComponent` planner (`preflight_actor_detach`) and clear it.
+    Remove {
+        detach: Option<super::PreparedActorDetach>,
+        clear_comp: bool,
+    },
+    Spawn {
+        /// The component the plan reads: a held one, or the default object a new one stands for.
+        component: ObjRef,
+        new: Option<NewComponent>,
+        /// The writes up to and including step 7, then the parameter step, then the rest.
+        before: Vec<(ObjRef, &'static str, Value)>,
+        /// The `InstanceParameters` value, built whole in the plan (review r1 of #609), and the index of an appended
+        /// entry whose `Name` is still the placeholder because the name table has no "RColor" yet: the apply phase
+        /// interns the name and sets it there before the write (review r2 of #617), so the preflight never interns.
+        parameter: Option<(Value, Option<usize>)>,
+        after: Vec<(ObjRef, &'static str, Value)>,
+        /// Whether part 1's attach is planned: its component goes into the attach record after every write (review r1
+        /// of #643, item 2).
+        attached: bool,
+    },
 }
 
 /// The preflight (module documentation): the whole plan, or the first refusal or data error.
 fn preflight(vm: &mut Vm, pickup: ObjRef) -> Result<Plan, VmError> {
     // 1. The pickup's declarations.
     schemas(vm, pickup, &PICKUP_FIELDS, WHAT)?;
-    // 2. Step 1.
-    let Some(template) = object_of(&required(vm, pickup, "PickupParticles", WHAT)?, WHAT)? else {
-        return Err(NotYet::not_read(PARTICLES_REMOVAL, RECORD).into());
+    // 2. Step 1: `PickupParticles == None` calls `DestroyPickupParticles()` directly and returns
+    // (`NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md` §4.1; UNVERIFIED).
+    check_not_skipped(vm, pickup, "PickupParticles", WHAT, RECORD_PARTICLES)?;
+    check_not_skipped(vm, pickup, "PickupParticleComponent", WHAT, RECORD_PARTICLES)?;
+    let Some(mut template) = object_of(&required(vm, pickup, "PickupParticles", WHAT)?, WHAT)? else {
+        let Some(comp) = object_of(&required(vm, pickup, "PickupParticleComponent", WHAT)?, WHAT)? else {
+            return Ok(Plan::Remove { detach: None, clear_comp: false });
+        };
+        let detach = super::preflight_actor_detach(vm, pickup, Some(comp), WHAT, RECORD_PARTICLES)?;
+        super::fits(vm, pickup, "PickupParticleComponent", &Value::Object(None), WHAT)?;
+        if detach.is_some() {
+            // `apply` forgets `comp` from `SceneLayer` after detaching; verify the service is not borrowed first.
+            ow_world::actors::record_ready(vm)?;
+        }
+        return Ok(Plan::Remove { detach, clear_comp: true });
     };
     // 3. Step 2, the component C and its inputs.
     let mut early: Vec<(ObjRef, &'static str, Value)> = Vec::new();
@@ -268,7 +298,7 @@ fn preflight(vm: &mut Vm, pickup: ObjRef) -> Result<Plan, VmError> {
             // The preload, looked up once; the defaults' values are the new C's, captured here.
             let preload = match vm.service::<ParticlePreload>() {
                 Some(p) => *p.try_borrow().map_err(|_| VmError::ServiceBorrowed("ParticlePreload"))?,
-                None => return Err(NotYet::not_read(G, RECORD_PARTICLES).into()),
+                None => return Err(NotYet::layer_absent(G, HARNESS_LAYER, RECORD_PARTICLES).into()),
             };
             let held = vm.space.heap.get(preload.defaults)?.class;
             if held != preload.class || !is_a(vm, preload.defaults, COMPONENT_CLASS)? {
@@ -302,24 +332,47 @@ fn preflight(vm: &mut Vm, pickup: ObjRef) -> Result<Plan, VmError> {
         let world = crate::globals::world_globals(vm)?;
         let vm: &Vm = vm;
         crate::globals::declared_reference_loaded(vm, world, "TheGlobalsDefinition", Some(crate::globals::GEARBOX_GLOBALS_DEFINITION), WHAT)?;
+        check_not_skipped(vm, pickup, "InventoryRarityLevel", WHAT, RECORD_PARTICLES)?;
         let level = match required(vm, pickup, "InventoryRarityLevel", WHAT)? {
             Value::Int(i) => i,
             other => return Err(bad(WHAT, format!("InventoryRarityLevel holds {}, not an int", other.kind_name()))),
         };
+        check_not_skipped(vm, world, "TheGlobalsDefinition", WHAT, RECORD_PARTICLES)?;
         let entry = match object_of(&required(vm, world, "TheGlobalsDefinition", WHAT)?, WHAT)? {
             None => None,
             Some(_) => {
                 let g = crate::globals::globals_definition_loaded(vm, world, WHAT)?;
                 let entry = rarity_entry(vm, g, level)?;
                 if entry.as_ref().is_some_and(|(_, rainbow)| *rainbow) {
-                    return Err(NotYet::not_read(A, RECORD_PARTICLES).into());
+                    // `NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md` §4.1 (UNVERIFIED):
+                    // use preloaded `GD_AnemonePackageDef.ItemSetDef_Anemone.RainbowRarityLocatorStickOverride`
+                    // when non-null; fall back to `PickupParticles` when the DLC is not installed or the override is
+                    // null; refuse as `LayerAbsent("ow-defs")` when the DLC package is installed but not preloaded.
+                    let anemone_path = ow_core::ObjectPath::parse(ANEMONE_ITEM_SET)
+                        .map_err(|e| bad(WHAT, format!("invalid Anemone item-set path: {e}")))?;
+                    if let Some(err) = vm.defs.failed_error_at(&vm.space, &anemone_path) {
+                        return Err(err.into());
+                    }
+                    if let Some(anemone) = vm.defs.find_loaded(&vm.space, &anemone_path) {
+                        schemas(vm, anemone, &[("RainbowRarityLocatorStickOverride", Want::Object)], WHAT)?;
+                        check_not_skipped(vm, anemone, "RainbowRarityLocatorStickOverride", WHAT, RECORD_PARTICLES)?;
+                        if let Some(override_tpl) =
+                            object_of(&required(vm, anemone, "RainbowRarityLocatorStickOverride", WHAT)?, WHAT)?
+                        {
+                            template = override_tpl;
+                        }
+                    } else if !vm.defs.packages().paths_named(ANEMONE_PACKAGE).is_empty()
+                        || vm.defs.has_unloaded_path(&vm.space, &anemone_path)
+                    {
+                        return Err(NotYet::layer_absent(A, DEFS_LAYER, RECORD_PARTICLES).into());
+                    }
                 }
                 entry
             }
         };
         // 5. Step 5, SetTemplate.
         if unloaded(vm, template)? {
-            return Err(NotYet::not_read(B, RECORD_PARTICLES).into());
+            return Err(NotYet::layer_absent(B, DEFS_LAYER, RECORD_PARTICLES).into());
         }
         let flags = pa::engine_flags(vm)?;
         let mut s = Setup::new(vm, c, new.is_some(), flags);
@@ -343,6 +396,7 @@ fn preflight(vm: &mut Vm, pickup: ObjRef) -> Result<Plan, VmError> {
         };
         if let Some(definition) = definition(vm, pickup)? {
             pa::check(vm, definition, &[("LootBeamColorOverride", COLOR)], WHAT)?;
+            check_not_skipped(vm, definition, "LootBeamColorOverride", WHAT, RECORD_PARTICLES)?;
             let (over, zero) = rgb(vm, &required(vm, definition, "LootBeamColorOverride", WHAT)?)?;
             if !zero {
                 colour = over;
@@ -412,20 +466,42 @@ fn preflight(vm: &mut Vm, pickup: ObjRef) -> Result<Plan, VmError> {
     let value = Value::array(params);
     super::fits(vm, c, "InstanceParameters", &value, WHAT)?;
     let parameter = Some((value, patch));
-    Ok(Plan { component: c, new, before, parameter, after, attached })
+    Ok(Plan::Spawn { component: c, new, before, parameter, after, attached })
 }
 
 /// The write phase: the plan applied in order (module documentation).
 fn apply(vm: &mut Vm, pickup: ObjRef, plan: Plan) -> Result<(), VmError> {
-    let (c, defaults) = match &plan.new {
+    let (component, new, before, parameter, after, attached) = match plan {
+        Plan::Remove { detach, clear_comp } => {
+            if let Some(plan) = detach {
+                let comp = plan.comp;
+                super::commit_actor_detach(vm, pickup, plan)?;
+                if let Some(layer) = vm.service::<ow_world::actors::SceneLayer>() {
+                    layer
+                        .try_borrow_mut()
+                        .map_err(|_| VmError::ServiceBorrowed("SceneLayer"))?
+                        .forget(comp);
+                }
+            }
+            if clear_comp {
+                write(vm, pickup, "PickupParticleComponent", Value::Object(None), WHAT)?;
+            }
+            return Ok(());
+        }
+        Plan::Spawn { component, new, before, parameter, after, attached } => {
+            (component, new, before, parameter, after, attached)
+        }
+    };
+    let (c, defaults) = match &new {
         Some(n) => {
             let o = vm.instantiate(n.class, "")?;
             let x = vm.space.heap.get_mut(o)?;
             x.outer = Some(pickup);
             x.slots = n.slots.clone();
+            vm.defs.inherit_skipped_taints(&vm.space, o, n.defaults);
             (o, Some(n.defaults))
         }
-        None => (plan.component, None),
+        None => (component, None),
     };
     let remap = |o: ObjRef| if Some(o) == defaults { c } else { o };
     let remap_value = |v: Value| match (v, defaults) {
@@ -435,10 +511,10 @@ fn apply(vm: &mut Vm, pickup: ObjRef, plan: Plan) -> Result<(), VmError> {
         ),
         (v, _) => v,
     };
-    for (o, name, v) in plan.before {
+    for (o, name, v) in before {
         write(vm, remap(o), name, remap_value(v), WHAT)?;
     }
-    if let Some((v, patch)) = plan.parameter {
+    if let Some((v, patch)) = parameter {
         // The appended entry's real name, interned only now, in the write phase (review r2 of #617).
         let v = match patch {
             Some(i) => {
@@ -452,11 +528,11 @@ fn apply(vm: &mut Vm, pickup: ObjRef, plan: Plan) -> Result<(), VmError> {
         };
         write(vm, c, "InstanceParameters", v, WHAT)?;
     }
-    for (o, name, v) in plan.after {
+    for (o, name, v) in after {
         write(vm, remap(o), name, remap_value(v), WHAT)?;
     }
     // The runtime copy enters the attach record only after every write succeeded (review r1 of #643, item 2).
-    if plan.attached {
+    if attached {
         ow_world::actors::publish_attach(vm, c, pickup)?;
     }
     Ok(())

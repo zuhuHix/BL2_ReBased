@@ -338,7 +338,7 @@ fn a_refresh_the_owner_events_changed_is_refused() {
     assert!(what.ends_with(REFRESH_CHANGED), "{what}");
     assert!(marked, "the owner was written");
     assert_eq!(x.get(actor, "bNetDirty"), Value::Bool(false));
-    // Up front: a component in a scene with no owner is the reattach's refusal, before any write.
+    // Up front: a component in a scene with no owner is the reattach's LayerAbsent refusal, before any write.
     let mut x = fx();
     let actor = x.make("Engine.Actor");
     let c = x.primitive(false, true);
@@ -347,8 +347,9 @@ fn a_refresh_the_owner_events_changed_is_refused() {
     x.list_of(actor, "AllComponents", &[Some(c)]);
     let owner = x.make("Engine.Actor");
     let before = x.marks();
-    let (_, marked) = not_read(x.set_owner(actor, Some(owner)).unwrap_err());
-    assert!(!marked);
+    let VmError::NotYet(n) = x.set_owner(actor, Some(owner)).unwrap_err() else { panic!("expected NotYet") };
+    assert_eq!(n.missing, Missing::LayerAbsent(crate::world::component_setters::SCENE_RENDER_LAYER));
+    assert!(!ow_core::notyet::is_partial_writes(&n.what));
     assert_eq!(x.marks(), before, "nothing written");
     assert_eq!(x.get(actor, "Owner"), Value::Object(None));
 }

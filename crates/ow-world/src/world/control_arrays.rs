@@ -177,11 +177,13 @@ pub fn plan(vm: &Vm, component: ObjRef, tree: ObjRef, tick_tag: i32, ticks: usiz
     declared(vm, component, "SkeletalMesh", is_object)?;
     let tag = tick_tag.wrapping_add(2);
     let base = Arrays { init_tag, ticks, tag: tick_tag.wrapping_add(1), ..Arrays::default() };
-    let mesh = object_of(&read_checked(vm, component, "SkeletalMesh")?);
-    let lists = elements(&read_checked(vm, tree, "SkelControlLists")?, "SkelControlLists")?;
-    let (Some(mesh), false) = (mesh, lists.is_empty()) else {
+    let Some(mesh) = object_of(&read_checked(vm, component, "SkeletalMesh")?) else {
         return Ok(base);
     };
+    let lists = elements(&read_checked(vm, tree, "SkelControlLists")?, "SkelControlLists")?;
+    if lists.is_empty() {
+        return Ok(base);
+    }
     let skeleton = crate::world::per_bone_weights::skeleton(vm, mesh)?;
     build(vm, &skeleton, &lists, Arrays { tag, build: true, ..base })
 }
@@ -213,7 +215,8 @@ fn build(vm: &Vm, skeleton: &Rc<ReferenceSkeleton>, lists: &[Value], mut out: Ar
             continue;
         }
         out.index[bone] = byte;
-        // Guard against looping NextControl chains even when called directly outside anim_tree_copy::plan.
+        // Reject a repeat within this chain defensively even when called directly outside anim_tree_copy::plan
+        // (separate lists may still share an acyclic tail).
         let mut chain_seen = DetSet::new();
         let mut next = head;
         while let Some(c) = next {
