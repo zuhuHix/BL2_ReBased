@@ -283,6 +283,7 @@ fn toy_with(mode: ParityMode, extra: &[(&str, &[u8])]) -> Toy {
         ps
     };
     let ps = resolver(&mut vm, false);
+    declare(&mut vm, GET_CONTEXT, base, ps[1..].to_vec(), Some(o.clone()));
     declare(&mut vm, STATIC_CONTEXT, base, ps, Some(o.clone()));
     let ps = resolver(&mut vm, true);
     declare(&mut vm, STATIC_ALL_CONTEXTS, base, ps, Some(PropKind::Bool));
@@ -1192,4 +1193,167 @@ fn static_all_contexts_bytecode_caller_omits_optional_args_and_writes_back_local
         "StaticGetAllBehaviorContexts wrote resolved object back into caller's LocalContexts local"
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `BehaviorBase.GetBehaviorContext` (`register_get_behavior_context`): resolves selectors 0/1/2/4 (and 3 -> None),
+/// is idempotent in Off with zero native shadows, and stays unbound in `ParityMode::Reference`.
+#[test]
+fn get_behavior_context_resolves_selectors_is_idempotent_and_off_only() {
+    let mut t = toy(ParityMode::Off);
+    t.vm.audit_native_shadows();
+    register_get_behavior_context(&mut t.vm).unwrap();
+    register_get_behavior_context(&mut t.vm).unwrap();
+    assert!(t.vm.native_shadows().is_empty(), "expected zero shadows, got {:?}", t.vm.native_shadows());
+
+    let self_obj = t.make("Engine.Object", "SelfObj");
+    let inst_obj = t.make("Engine.Object", "InstObj");
+    let other_obj = t.make("Engine.Object", "OtherObj");
+    let ctx_obj = t.make("Engine.Object", "CtxObj");
+    let zero = t.vm.space.classes.zero_value(&PropKind::Struct(t.context));
+
+    let call = |t: &mut Toy, sel: u8, explicit: Option<ObjRef>| {
+        let d = with(&t.vm, &zero, "BehaviorContext", Value::Byte(sel));
+        let d = with(&t.vm, &d, "ContextObject", Value::Object(explicit));
+        t.call(
+            GET_CONTEXT,
+            None,
+            vec![
+                d,
+                Value::Object(Some(self_obj)),
+                Value::Object(Some(inst_obj)),
+                Value::Object(Some(other_obj)),
+            ],
+        )
+        .unwrap()
+        .ret
+    };
+
+    assert_eq!(call(&mut t, 0, None), Value::Object(Some(self_obj)));
+    assert_eq!(call(&mut t, 1, None), Value::Object(Some(inst_obj)));
+    assert_eq!(call(&mut t, 2, None), Value::Object(Some(other_obj)));
+    assert_eq!(call(&mut t, 3, Some(ctx_obj)), Value::Object(None));
+    assert_eq!(call(&mut t, 4, Some(ctx_obj)), Value::Object(Some(ctx_obj)));
+
+    // Reference mode: register_get_behavior_context binds nothing.
+    let mut r = toy(ParityMode::Reference);
+    register_get_behavior_context(&mut r.vm).unwrap();
+    let rf = r.vm.find_function(GET_CONTEXT).unwrap();
+    assert!(!r.vm.is_bound(rf), "Reference must leave GetBehaviorContext unbound");
+}
+
+#[test]
+fn register_get_behavior_context_skips_missing_package_and_propagates_corrupt_package() {
+    let base = std::env::temp_dir().join(format!(
+        "ow-behavior-get-context-pkg-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed),
+    ));
+    let dir_missing = base.join("missing");
+    let dir_corrupt = base.join("corrupt");
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&dir_missing).unwrap();
+    std::fs::create_dir_all(&dir_corrupt).unwrap();
+
+    // Minimal valid non-Engine package only (Engine.upk absent).
+    let toy_bytes = {
+        let mut s = ScriptToy::new(&["Object"]);
+        let _ = s.class("Object", 0);
+        s.build()
+    };
+    std::fs::write(dir_missing.join("ToyPkg.upk"), &toy_bytes).unwrap();
+    std::fs::write(dir_corrupt.join("ToyPkg.upk"), &toy_bytes).unwrap();
+    // Corrupt Engine.upk in dir_corrupt (invalid header bytes).
+    std::fs::write(dir_corrupt.join("Engine.upk"), b"NOT_A_VALID_UPK").unwrap();
+
+    // 1. Missing Engine.upk: register_get_behavior_context skips cleanly without failing.
+    {
+        let defs = DefStore::open(dir_missing.clone(), IdentityPolicy::FirstInScanOrder, ParityMode::Off).unwrap();
+        let mut vm = Vm::new(
+            ObjectSpace::new(),
+            defs,
+            Rc::new(AttributeSystem::standard().unwrap()),
+            ParityMode::Off,
+        );
+        register_get_behavior_context(&mut vm).unwrap();
+    }
+
+    // 2. Missing Engine.upk + manually declared in-memory GetBehaviorContext: still binds it!
+    {
+        let defs = DefStore::open(dir_missing, IdentityPolicy::FirstInScanOrder, ParityMode::Off).unwrap();
+        let mut vm = Vm::new(
+            ObjectSpace::new(),
+            defs,
+            Rc::new(AttributeSystem::standard().unwrap()),
+            ParityMode::Off,
+        );
+        let f_id = vm
+            .declare_function(FunctionDecl::native(
+                ObjectPath::parse(GET_CONTEXT).unwrap(),
+                "BehaviorBase.GetBehaviorContext(struct,object,object,object)",
+            ))
+            .unwrap();
+        register_get_behavior_context(&mut vm).unwrap();
+        assert!(vm.is_bound(f_id), "manually declared GetBehaviorContext must still bind");
+    }
+
+    // 3. Corrupt Engine.upk: register_get_behavior_context propagates the package error!
+    {
+        let defs = DefStore::open(dir_corrupt, IdentityPolicy::FirstInScanOrder, ParityMode::Off).unwrap();
+        let mut vm = Vm::new(
+            ObjectSpace::new(),
+            defs,
+            Rc::new(AttributeSystem::standard().unwrap()),
+            ParityMode::Off,
+        );
+        let err = register_get_behavior_context(&mut vm).unwrap_err();
+        assert!(
+            matches!(err, VmError::Script { .. }),
+            "corrupt Engine.upk must propagate error, got {err:?}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// PR #887 Sol r2 finding 2: `register_get_behavior_context` is idempotent in Off with zero native shadows, keeps
+/// `IInstanceData`-aware resolution (returning `None`, not `NotPorted`, for a named lookup on an object lacking
+/// `Engine.IInstanceData`), and is a no-op in `ParityMode::Reference`.
+#[test]
+fn register_get_behavior_context_is_idempotent_and_returns_none_without_instance_data() {
+    let mut t = toy(ParityMode::Off);
+    t.vm.audit_native_shadows();
+    register_get_behavior_context(&mut t.vm).unwrap();
+    register_get_behavior_context(&mut t.vm).unwrap();
+    assert!(
+        t.vm.native_shadows().is_empty(),
+        "repeated register_get_behavior_context must record zero native shadows: {:?}",
+        t.vm.native_shadows()
+    );
+
+    let obj = t.make("Engine.Object", "PlainObj");
+    let zero = t.vm.space.classes.zero_value(&PropKind::Struct(t.context));
+    let named = t.vm.space.names.intern("SomeInstanceData");
+    let data = with(&t.vm, &zero, "BehaviorContext", Value::Byte(0));
+    let data = with(&t.vm, &data, "InstancedDataContextName", Value::Name(named));
+    let got = t
+        .call(
+            GET_CONTEXT,
+            None,
+            vec![data, Value::Object(Some(obj)), Value::Object(None), Value::Object(None)],
+        )
+        .unwrap()
+        .ret;
+    assert_eq!(got, Value::Object(None), "object lacking Engine.IInstanceData must return None");
+
+    // Sol r3 finding 2: if a foreign host prebinds GetBehaviorContext, optional `register_get_behavior_context` keeps
+    // the foreign binding WITHOUT setting `GetContextBound`, so `require_get_behavior_context` fails with Registration.
+    let mut f = toy(ParityMode::Off);
+    let fid = f.vm.find_function(GET_CONTEXT).unwrap();
+    f.vm.register_native_for(fid, Rc::new(|_c| Ok(Value::Object(None)))).unwrap();
+    register_get_behavior_context(&mut f.vm).unwrap();
+    let err = require_get_behavior_context(&mut f.vm).unwrap_err();
+    assert!(
+        matches!(err, VmError::Registration { .. }),
+        "require_get_behavior_context must reject foreign prebinding, got {err:?}"
+    );
 }
