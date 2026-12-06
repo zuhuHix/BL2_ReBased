@@ -66,6 +66,9 @@ use crate::registry::AttributeSystem;
 /// The record the chain rules come from.
 pub(crate) const CHAINS: &str = "NATIVE_ATTRIBUTES.md section 1";
 
+/// The record for the remaining `eval.rs` gap closures (decision 2026-12-05-66, **UNVERIFIED** in the running game).
+pub(crate) const RECORD_GAPS: &str = "NATIVE_ATTR_EVAL_GAPS.md";
+
 /// How deep one evaluation may nest (definitions, attributes and context chains together) before it is refused as
 /// bad data. The shipped data nests a few levels; the budget is a guard, not a rule of the game.
 pub const MAX_DEPTH: usize = 64;
@@ -74,8 +77,17 @@ pub const MAX_DEPTH: usize = 64;
 /// tens; the budget is a guard against data that names one sub-definition many times, not a rule of the game.
 pub const MAX_WORK: usize = 10_000;
 
-/// The class whose definitions expand to several contexts (`ResolveContexts`); its expansion is not read.
+/// The class whose definitions expand to several contexts (`ResolveContexts`, NATIVE_ATTR_EVAL_GAPS.md section 2).
 const MULTI_CONTEXT_CLASS: &str = "Engine.AttributeDefinitionMultiContext";
+/// Base multi-context resolver (`ResolveContexts` is a no-op appending nothing).
+const MULTI_CONTEXT_RESOLVER_CLASS: &str = "Engine.AttributeMultiContextResolver";
+/// Only subclass of `AttributeMultiContextResolver` in cooked packages: expands a controller/pawn to its weapons.
+const WEAPON_MULTI_CONTEXT_RESOLVER_CLASS: &str = "Engine.WeaponAttributeMultiContextResolver";
+const CONTROLLER_CLASS: &str = "Engine.Controller";
+const PAWN_CLASS: &str = "Engine.Pawn";
+const CORE_OBJECT_CLASS: &str = "Core.Object";
+/// Maximum super-class hops in complete class-chain walks (NATIVE_ATTR_EVAL_GAPS.md section 2.2).
+const MAX_CLASS_CHAIN_STEPS: usize = 256;
 
 // ---------------------------------------------------------------------------------------------------------------
 // The cycle guard
@@ -179,10 +191,11 @@ thread_local! {
 }
 
 /// Runs `f` with definition loads refused (lane IMPL-ADD-ATTRIBUTE-MODIFIER, NATIVE_ADD_ATTRIBUTE_MODIFIER.md section
-/// 3, step 8). Inside, an unloaded definition handle answers `NotYet { NotPorted }` naming `unit` and loads nothing, on
-/// the two load paths that check the scope ([`load_free_refusal`]): this module's [`ensure_loaded`] and the context
-/// resolvers' own `ensure_loaded` (review r1 of #616). The scope ends when `f` returns, also on an error; scopes nest,
-/// and the outer scope is back when an inner one ends.
+/// 3, step 8; reclassified to `NotPorted` in NATIVE_ATTR_EVAL_GAPS.md section 3). Inside, an unloaded definition handle
+/// answers `NotYet { NotPorted }` naming `unit` and loads nothing, on the two load paths that check the scope
+/// ([`load_free_refusal`]): this module's [`ensure_loaded`] and the context resolvers' own `ensure_loaded` (review r1
+/// of #616). The scope ends when `f` returns, also on an error; scopes nest, and the outer scope is back when an inner
+/// one ends.
 ///
 /// The black-market upgrade's `load_for_write` and cache/array writes also honor this scope (refusing unloaded
 /// upgrades and heap writes under `load_free` / `read_only_load_free`). The interface checks of the balanced,
@@ -203,8 +216,9 @@ pub fn load_free<T>(unit: &'static str, f: impl FnOnce() -> T) -> T {
 
 /// The load-free scope's check, shared by every load path that honours it ([`load_free`]): inside a scope, an unloaded
 /// handle `obj` is `NotYet { NotPorted }` (host residency boundary; binary audit confirms zero lazy package loads in
-/// `AddAttributeModifier` / `EvaluateInitializationData`, `NATIVE_ATTR_EFFECTS_AND_ADD_NATIVE_GAPS.md` §3),
-/// "<unit>: <role> <name> is an unloaded handle (a load is a write)"; otherwise, or for any other object, nothing.
+/// `AddAttributeModifier` / `EvaluateInitializationData`, `NATIVE_ATTR_EFFECTS_AND_ADD_NATIVE_GAPS.md` §3 and
+/// `NATIVE_ATTR_EVAL_GAPS.md` §3), "<unit>: <role> <name> is an unloaded handle (a load is a write)"; otherwise, or
+/// for any other object, nothing.
 pub(crate) fn load_free_refusal(
     space: &ObjectSpace,
     defs: &ow_defs::DefStore,
@@ -217,7 +231,7 @@ pub(crate) fn load_free_refusal(
         let name = space.names.text(space.heap.get(obj)?.name).into_owned();
         return Err(NotYet::not_ported(
             format!("{unit}: {role} {name} is an unloaded handle (a load is a write)"),
-            "NATIVE_ADD_ATTRIBUTE_MODIFIER.md",
+            "NATIVE_ADD_ATTRIBUTE_MODIFIER.md; NATIVE_ATTR_EVAL_GAPS.md",
         )
         .into());
     }
@@ -326,9 +340,10 @@ fn ensure_loaded_as(cx: &mut EvalCx<'_>, obj: ObjRef, role: &str) -> Result<(), 
 
 /// The refusals [`ensure_loaded`] gives a slotless resource object, without loading anything: with a store, a handle
 /// the store leaves a stand-in (an object inside a class default object, for one) holds no field although its class
-/// has some, so reading it would be a heap error and it is `NotYet { NotRead }` naming the object (lane
-/// FIX-PHASELOCK-CHAIN, decision 2026-11-16-69); without a store, any slotless object is `NotYet { LayerAbsent }`
-/// for `ow-defs`. Any other object passes. Shared with resident-only readers (review r2 of #584, item 2).
+/// has some, so reading it would be a heap error and it is `NotYet { NotPorted }` naming the object (lane
+/// FIX-PHASELOCK-CHAIN, decision 2026-11-16-69; reclassified in NATIVE_ATTR_EVAL_GAPS.md section 3); without a store,
+/// any slotless object is `NotYet { LayerAbsent }` for `ow-defs`. Any other object passes. Shared with resident-only
+/// readers (review r2 of #584, item 2).
 pub(crate) fn slotless_refusal(space: &ObjectSpace, with_store: bool, obj: ObjRef) -> Result<(), AttrError> {
     let o = space.heap.get(obj)?;
     if !matches!(o.origin, Origin::Resource { .. }) || !o.slots.is_empty() {
@@ -344,12 +359,12 @@ pub(crate) fn slotless_refusal(space: &ObjectSpace, with_store: bool, obj: ObjRe
             space.classes.get_layout(o.class).map_or_else(String::new, |l| l.path().as_str().to_string()),
             space.names.text(o.name)
         );
-        return Err(NotYet::not_read(
+        return Err(NotYet::not_ported(
             format!(
                 "the reference ({path}) stays a stand-in the definition store does not load (an object inside a \
                  class default object is one), so its fields cannot be read"
             ),
-            CHAINS,
+            RECORD_GAPS,
         )
         .into());
     }
@@ -654,7 +669,7 @@ pub(crate) fn conditional_value(
     )
 }
 
-/// Whether `attr` is an `AttributeDefinitionMultiContext` (or a subclass), whose context expansion is not read.
+/// Whether `attr` is an `AttributeDefinitionMultiContext` (or a subclass).
 fn is_multi_context(space: &ObjectSpace, attr: ObjRef) -> Result<bool, AttrError> {
     let class = space.heap.get(attr)?.class;
     Ok(match space.classes.by_path(MULTI_CONTEXT_CLASS) {
@@ -663,14 +678,263 @@ fn is_multi_context(space: &ObjectSpace, attr: ObjRef) -> Result<bool, AttrError
     })
 }
 
-fn multi_context_not_read(what: &str) -> AttrError {
-    NotYet::not_read(
+/// Single-value read APIs reject `AttributeDefinitionMultiContext` as `BadData` (it extends `AttributeDefinitionBase`
+/// directly and exposes no single-value `GetValue` / `GetBaseValue`; NATIVE_ATTR_EVAL_GAPS.md section 2.3, UNVERIFIED).
+fn multi_context_bad_data(what: &str) -> AttrError {
+    AttrError::BadData {
+        reason: format!(
+            "{what}: AttributeDefinitionMultiContext is not a single-value AttributeDefinition"
+        )
+        .into(),
+    }
+}
+
+/// Which native `AttributeMultiContextResolver` dispatch applies (NATIVE_ATTR_EVAL_GAPS.md section 2.1, UNVERIFIED).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MultiResolverKind {
+    /// Base `Engine.AttributeMultiContextResolver` (or any other subclass): appends zero contexts.
+    BaseNoOp,
+    /// `Engine.WeaponAttributeMultiContextResolver` (or any subclass): expands a controller/pawn to its weapons.
+    Weapon,
+}
+
+/// Complete class-chain walk (capped at [`MAX_CLASS_CHAIN_STEPS`]) classifying a `MultiContextResolver`.
+fn classify_multi_resolver(space: &ObjectSpace, resolver: ObjRef) -> Result<MultiResolverKind, AttrError> {
+    let mut cursor = Some(space.heap.get(resolver)?.class);
+    for _ in 0..MAX_CLASS_CHAIN_STEPS {
+        let Some(cid) = cursor else {
+            return Err(NotYet::not_ported(
+                format!(
+                    "ResolveContexts: multi-context resolver {} has an incomplete class chain",
+                    class_path(space, resolver)
+                ),
+                RECORD_GAPS,
+            )
+            .into());
+        };
+        let Some(layout) = space.classes.get_layout(cid) else {
+            return Err(NotYet::not_ported(
+                format!(
+                    "ResolveContexts: multi-context resolver {} has a missing class layout ({cid:?})",
+                    class_path(space, resolver)
+                ),
+                RECORD_GAPS,
+            )
+            .into());
+        };
+        if !layout.is_defined() {
+            return Err(NotYet::not_ported(
+                format!(
+                    "ResolveContexts: multi-context resolver {} has an undefined class layout ({cid:?})",
+                    class_path(space, resolver)
+                ),
+                RECORD_GAPS,
+            )
+            .into());
+        }
+        let path = layout.path().as_str();
+        if path == WEAPON_MULTI_CONTEXT_RESOLVER_CLASS {
+            return Ok(MultiResolverKind::Weapon);
+        }
+        if path == MULTI_CONTEXT_RESOLVER_CLASS {
+            return Ok(MultiResolverKind::BaseNoOp);
+        }
+        if path == CORE_OBJECT_CLASS {
+            return Err(AttrError::BadData {
+                reason: format!(
+                    "MultiContextResolver {} does not derive from {MULTI_CONTEXT_RESOLVER_CLASS}",
+                    class_path(space, resolver)
+                )
+                .into(),
+            });
+        }
+        cursor = layout.super_class();
+    }
+    Err(NotYet::not_ported(
         format!(
-            "{what} of an AttributeDefinitionMultiContext (its MultiContextResolver expansion)"
+            "ResolveContexts: multi-context resolver {} class chain exceeded {MAX_CLASS_CHAIN_STEPS} steps",
+            class_path(space, resolver)
         ),
-        "NATIVE_ATTRIBUTES.md sections 1 and Not read yet",
+        RECORD_GAPS,
     )
-    .into()
+    .into())
+}
+
+/// Classification of the intermediate object passed into `WeaponAttributeMultiContextResolver`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WeaponSourceKind {
+    /// Derives from `Engine.Controller`; holds the `Engine.Controller` `ClassId` so base `Controller.Pawn` is read.
+    Controller(ClassId),
+    /// Derives from `Engine.Pawn`.
+    Pawn,
+    /// Reaches `Core.Object` without hitting `Engine.Controller` or `Engine.Pawn`.
+    Other,
+}
+
+/// Complete class-chain walk (capped at [`MAX_CLASS_CHAIN_STEPS`]) classifying an intermediate context for
+/// `WeaponAttributeMultiContextResolver` without loading or dereferencing slots.
+fn classify_weapon_source(space: &ObjectSpace, obj: ObjRef) -> Result<WeaponSourceKind, AttrError> {
+    let mut cursor = Some(space.heap.get(obj)?.class);
+    for _ in 0..MAX_CLASS_CHAIN_STEPS {
+        let Some(cid) = cursor else {
+            return Err(NotYet::not_ported(
+                format!(
+                    "WeaponAttributeMultiContextResolver: context {} has an incomplete class chain",
+                    class_path(space, obj)
+                ),
+                RECORD_GAPS,
+            )
+            .into());
+        };
+        let Some(layout) = space.classes.get_layout(cid) else {
+            return Err(NotYet::not_ported(
+                format!(
+                    "WeaponAttributeMultiContextResolver: context {} has a missing class layout ({cid:?})",
+                    class_path(space, obj)
+                ),
+                RECORD_GAPS,
+            )
+            .into());
+        };
+        if !layout.is_defined() {
+            return Err(NotYet::not_ported(
+                format!(
+                    "WeaponAttributeMultiContextResolver: context {} has an undefined class layout ({cid:?})",
+                    class_path(space, obj)
+                ),
+                RECORD_GAPS,
+            )
+            .into());
+        }
+        let path = layout.path().as_str();
+        if path == CONTROLLER_CLASS {
+            return Ok(WeaponSourceKind::Controller(cid));
+        }
+        if path == PAWN_CLASS {
+            return Ok(WeaponSourceKind::Pawn);
+        }
+        if path == CORE_OBJECT_CLASS {
+            return Ok(WeaponSourceKind::Other);
+        }
+        cursor = layout.super_class();
+    }
+    Err(NotYet::not_ported(
+        format!(
+            "WeaponAttributeMultiContextResolver: context {} class chain exceeded {MAX_CLASS_CHAIN_STEPS} steps",
+            class_path(space, obj)
+        ),
+        RECORD_GAPS,
+    )
+    .into())
+}
+
+/// Residency guard without loading: `BadData` for a failed handle, `NotPorted` for an unloaded or slotless stand-in
+/// handle with a store (`LayerAbsent("ow-defs")` for a slotless stand-in without a store).
+fn require_resident(cx: &mut EvalCx<'_>, obj: ObjRef, what: &str) -> Result<(), AttrError> {
+    resident(cx, obj, what)?;
+    let WorldParts { space, defs, .. } = cx.world.parts();
+    slotless_refusal(space, defs.is_some(), obj)
+}
+
+/// Reads a required scalar object property `prop_name` declared on `lookup_class` (or `obj`'s own class when `None`)
+/// from a resident `obj` without loading. Rejects undeclared properties, non-`PropKind::Object`, fixed arrays
+/// (`array_dim != 1`), and non-object values as `BadData`. In `ParityMode::Off`, refuses direct or inherited skipped
+/// decode properties (`DefStore::is_skipped_or_inherited`) write-free with `NotYet { NotRead }`.
+fn read_scalar_object_prop_resident(
+    cx: &mut EvalCx<'_>,
+    obj: ObjRef,
+    lookup_class: Option<ClassId>,
+    prop_name: &str,
+) -> Result<Option<ObjRef>, AttrError> {
+    let off = parity(cx) != ow_core::ParityMode::Reference;
+    let WorldParts { space, defs, .. } = cx.world.parts();
+    let class = match lookup_class {
+        Some(c) => c,
+        None => space.heap.get(obj)?.class,
+    };
+    let Some(p) = space.prop(class, prop_name) else {
+        return Err(AttrError::BadData {
+            reason: format!("{} has no property {prop_name}", class_path(space, obj)).into(),
+        });
+    };
+    let Some(decl) = space.classes.decl(p) else {
+        return Err(AttrError::BadData {
+            reason: format!("{} property {prop_name} has no declaration", class_path(space, obj)).into(),
+        });
+    };
+    if !matches!(decl.kind, PropKind::Object { .. }) || decl.array_dim != 1 {
+        return Err(AttrError::BadData {
+            reason: format!(
+                "{}.{prop_name} must be a scalar object property (kind {:?}, array_dim {})",
+                class_path(space, obj),
+                decl.kind,
+                decl.array_dim
+            )
+            .into(),
+        });
+    }
+    if off && defs.is_some_and(|d| d.is_skipped_or_inherited(space, obj, p)) {
+        return Err(NotYet::not_read(
+            format!("{}.{prop_name} was skipped during decode", class_path(space, obj)),
+            RECORD_GAPS,
+        )
+        .into());
+    }
+    let v = space.read(obj, PropAddr::scalar(p))?;
+    object(prop_name, v)
+}
+
+/// `Engine.AttributeDefinitionMultiContext.ResolveContexts` (NATIVE_ATTR_EVAL_GAPS.md section 2.2, **UNVERIFIED**).
+fn resolve_multi_contexts(
+    sys: &AttributeSystem,
+    attr: ObjRef,
+    source: Option<ObjRef>,
+    cx: &mut EvalCx<'_>,
+) -> Result<Vec<ObjRef>, AttrError> {
+    let mcr = read_scalar_object_prop_resident(cx, attr, None, "MultiContextResolver")?;
+    let Some(mcr) = mcr else {
+        // Absent resolver: return empty immediately without running ContextResolverChain.
+        return Ok(Vec::new());
+    };
+    load_entry(cx, mcr, "a multi-context resolver")?;
+    let kind = classify_multi_resolver(cx.world.parts().space, mcr)?;
+    // Intermediate single-context step runs even for the base AttributeMultiContextResolver no-op.
+    let intermediate = resolve_context(sys, attr, source, cx)?;
+    match kind {
+        MultiResolverKind::BaseNoOp => Ok(Vec::new()),
+        MultiResolverKind::Weapon => expand_weapon_contexts(intermediate, cx),
+    }
+}
+
+/// `Engine.WeaponAttributeMultiContextResolver.ResolveContexts` (NATIVE_ATTR_EVAL_GAPS.md section 2.2, **UNVERIFIED**).
+fn expand_weapon_contexts(
+    intermediate: Option<ObjRef>,
+    cx: &mut EvalCx<'_>,
+) -> Result<Vec<ObjRef>, AttrError> {
+    let Some(intermediate) = intermediate else {
+        return Ok(Vec::new());
+    };
+    let pawn = match classify_weapon_source(cx.world.parts().space, intermediate)? {
+        WeaponSourceKind::Controller(controller_cid) => {
+            require_resident(cx, intermediate, "a controller context")?;
+            read_scalar_object_prop_resident(cx, intermediate, Some(controller_cid), "Pawn")?
+        }
+        WeaponSourceKind::Pawn => Some(intermediate),
+        WeaponSourceKind::Other => None,
+    };
+    let Some(pawn) = pawn else {
+        return Ok(Vec::new());
+    };
+    require_resident(cx, pawn, "a pawn context")?;
+    let Some(weapon) = read_scalar_object_prop_resident(cx, pawn, None, "Weapon")? else {
+        // Pawn.Weapon absent: return empty without reading Pawn.OffHandWeapon.
+        return Ok(Vec::new());
+    };
+    let mut out = vec![weapon];
+    if let Some(off_hand) = read_scalar_object_prop_resident(cx, pawn, None, "OffHandWeapon")? {
+        out.push(off_hand);
+    }
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -681,7 +945,7 @@ fn multi_context_not_read(what: &str) -> AttrError {
 /// RESOLVER.md section 5.1, the hub's ruling on #787), **in `ParityMode::Off` only**: Reference keeps main's
 /// behaviour, loading nothing here (review of #791, item 1). The port's store is lazy, so a resident definition's
 /// chain can still hold unloaded handles; the game's package load has them resident with it, by fit (UNVERIFIED). The
-/// load is [`ensure_loaded`]'s, so a load-free scope refuses it as before (`NotRead` naming the entry by its role).
+/// load is [`ensure_loaded`]'s, so a load-free scope refuses it as before (`NotPorted` naming the entry by its role).
 /// A load that fails leaves the handle in place, and the walk's residency check ([`resident`]) answers the store's
 /// `BadData` for it here, where the entry is reached.
 fn load_entry(cx: &mut EvalCx<'_>, entry: ObjRef, what: &str) -> Result<(), AttrError> {
@@ -731,37 +995,41 @@ pub(crate) fn resolve_context(
 }
 
 /// [`AttributeSystem::resolve_contexts`]: an `AttributeDefinition` gives its one context when it resolves; an
-/// `AttributeDefinitionMultiContext` is `NotYet { NotRead }` (its expansion is not read).
+/// `AttributeDefinitionMultiContext` expands through `MultiContextResolver` (NATIVE_ATTR_EVAL_GAPS.md section 2.2,
+/// **UNVERIFIED**).
 pub(crate) fn resolve_contexts(
     sys: &AttributeSystem,
     attr: ObjRef,
     source: Option<ObjRef>,
     cx: &mut EvalCx<'_>,
 ) -> Result<Vec<ObjRef>, AttrError> {
-    ensure_loaded(cx, attr)?;
-    if is_multi_context(cx.world.parts().space, attr)? {
-        return Err(multi_context_not_read("ResolveContexts"));
-    }
-    Ok(resolve_context(sys, attr, source, cx)?
-        .into_iter()
-        .collect())
+    tracked(cx, |cx| {
+        ensure_loaded(cx, attr)?;
+        if is_multi_context(cx.world.parts().space, attr)? {
+            return resolve_multi_contexts(sys, attr, source, cx);
+        }
+        Ok(resolve_context(sys, attr, source, cx)?
+            .into_iter()
+            .collect())
+    })
 }
 
 /// The context `GetValue` uses: the override source's when the override is given and resolves, else the source's.
 /// [`AttributeSystem::preflight_read`]: what a read can refuse before it evaluates anything (review of #442). The
-/// definition is loaded, and must not be multi-context. Its chain entries are not loaded here (the hub's ruling on
-/// review of #791, item 2): the class and availability checks run on the handles, so a refusal here comes before any
-/// load or write. The walks load each entry ([`load_entry`], Off), after this preflight: a read through `GetValue`
-/// loads the definition and each of its N unloaded chain entries, 1+N loads, and #518's `load_transitions` rises by as
-/// many (it was 1); a refusal from those walks follows the loads and is prefixed by the counters.
-/// Every resolver of its context chain must be a class this library implements. Every entry of its value chain must be
-/// set and a class it implements. Nothing is resolved or evaluated, so no generator is drawn and no resolver writes. A
-/// refusal from deeper in a read (a nested attribute, a resolver's own data) can only be found by evaluating, and is
-/// not covered here.
+/// definition is loaded, and must not be multi-context (`BadData`; NATIVE_ATTR_EVAL_GAPS.md section 2.3). Its chain
+/// entries are not loaded here (the hub's ruling on review of #791, item 2): the class and availability checks run on
+/// the handles, so a refusal here comes before any load or write. The walks load each entry ([`load_entry`], Off),
+/// after this preflight: a read through `GetValue` loads the definition and each of its N unloaded chain entries, 1+N
+/// loads, and #518's `load_transitions` rises by as many (it was 1); a refusal from those walks follows the loads and
+/// is prefixed by the counters.
+/// Every non-None resolver of its context chain must be a class this library implements. Every non-None entry of its
+/// value chain must be a class it implements (`None` entries are skipped on reads; NATIVE_ATTR_EVAL_GAPS.md section 1).
+/// Nothing is resolved or evaluated, so no generator is drawn and no resolver writes. A refusal from deeper in a read
+/// (a nested attribute, a resolver's own data) can only be found by evaluating, and is not covered here.
 pub(crate) fn preflight_read(sys: &AttributeSystem, attr: ObjRef, cx: &mut EvalCx<'_>) -> Result<(), AttrError> {
     ensure_loaded(cx, attr)?;
     if is_multi_context(cx.world.parts().space, attr)? {
-        return Err(multi_context_not_read("GetValue"));
+        return Err(multi_context_bad_data("GetValue"));
     }
     let chain = required(cx, attr, "ContextResolverChain")?;
     for entry in elements("ContextResolverChain", &chain)? {
@@ -772,7 +1040,7 @@ pub(crate) fn preflight_read(sys: &AttributeSystem, attr: ObjRef, cx: &mut EvalC
     let chain = required(cx, attr, "ValueResolverChain")?;
     for entry in elements("ValueResolverChain", &chain)? {
         let Some(resolver) = object("ValueResolverChain entry", entry)? else {
-            return Err(NotYet::not_read("a None entry in a ValueResolverChain on a read", CHAINS).into());
+            continue;
         };
         sys.value_resolver(cx.world.parts().space, resolver)?.available(resolver, cx)?;
     }
@@ -780,16 +1048,17 @@ pub(crate) fn preflight_read(sys: &AttributeSystem, attr: ObjRef, cx: &mut EvalC
 }
 
 /// [`AttributeSystem::preflight_read_resident`]: [`preflight_read`]'s checks, loading nothing (review r1 of #573, item
-/// 2; under #518 a lazy load is a write). The definition and every resolver object of its two chains must be
-/// resident: a handle the definition store has not loaded is `NotYet { NotRead }` naming it, and one whose load failed
-/// is `BadData`. Then, as [`preflight_read`]: not multi-context, every context resolver class implemented, every value
-/// chain entry set and of an implemented class available in this mode, asked through
+/// 2; under #518 a lazy load is a write). The definition and every non-None resolver object of its two chains must be
+/// resident: a handle the definition store has not loaded is `NotYet { NotPorted }` naming it (reclassified in
+/// NATIVE_ATTR_EVAL_GAPS.md section 3), and one whose load failed is `BadData`. Then, as [`preflight_read`]: not
+/// multi-context (`BadData`), every non-None context resolver class implemented, every non-None value chain entry of
+/// an implemented class available in this mode (`None` entries skipped), asked through
 /// [`crate::api::ValueResolver::availability`] with shared references only (review r2 of #573). Nothing is loaded,
 /// resolved or evaluated, and no resolver code that gets the mutable context runs.
 pub(crate) fn preflight_read_resident(sys: &AttributeSystem, attr: ObjRef, cx: &mut EvalCx<'_>) -> Result<(), AttrError> {
     resident(cx, attr, "the attribute definition")?;
     if is_multi_context(cx.world.parts().space, attr)? {
-        return Err(multi_context_not_read("GetValue"));
+        return Err(multi_context_bad_data("GetValue"));
     }
     let chain = resident_field(cx, attr, "ContextResolverChain")?;
     for entry in elements("ContextResolverChain", &chain)? {
@@ -801,7 +1070,7 @@ pub(crate) fn preflight_read_resident(sys: &AttributeSystem, attr: ObjRef, cx: &
     let chain = resident_field(cx, attr, "ValueResolverChain")?;
     for entry in elements("ValueResolverChain", &chain)? {
         let Some(resolver) = object("ValueResolverChain entry", entry)? else {
-            return Err(NotYet::not_read("a None entry in a ValueResolverChain on a read", CHAINS).into());
+            continue;
         };
         // The dispatch first: a class this library does not implement is refused by its name, resident or not.
         let r = sys.value_resolver(cx.world.parts().space, resolver)?;
@@ -817,7 +1086,7 @@ pub(crate) fn preflight_read_resident(sys: &AttributeSystem, attr: ObjRef, cx: &
     Ok(())
 }
 
-/// `obj` as a read may use it without a load: `NotYet { NotRead }` for a handle the store has not loaded, `BadData`
+/// `obj` as a read may use it without a load: `NotYet { NotPorted }` for a handle the store has not loaded, `BadData`
 /// for one whose load failed. Loads nothing.
 fn resident(cx: &mut EvalCx<'_>, obj: ObjRef, what: &str) -> Result<(), AttrError> {
     let WorldParts { space, defs, .. } = cx.world.parts();
@@ -827,7 +1096,7 @@ fn resident(cx: &mut EvalCx<'_>, obj: ObjRef, what: &str) -> Result<(), AttrErro
             return Err(AttrError::BadData { reason: format!("{what} ({}) failed to load", name()).into() });
         }
         if defs.is_unloaded(space, obj) {
-            return Err(NotYet::not_read(format!("{what} ({}) is not loaded (a load is a write)", name()), CHAINS).into());
+            return Err(NotYet::not_ported(format!("{what} ({}) is not loaded (a load is a write)", name()), RECORD_GAPS).into());
         }
     }
     Ok(())
@@ -1051,7 +1320,7 @@ pub(crate) fn value_context(
 ) -> Result<Option<ObjRef>, AttrError> {
     ensure_loaded(cx, attr)?;
     if is_multi_context(cx.world.parts().space, attr)? {
-        return Err(multi_context_not_read("GetValue"));
+        return Err(multi_context_bad_data("GetValue"));
     }
     if let Some(o) = override_source
         && let Some(context) = resolve_context(sys, attr, Some(o), cx)?
@@ -1114,8 +1383,8 @@ pub(crate) fn parity(cx: &mut EvalCx<'_>) -> ow_core::ParityMode {
 const DESIGNER_DEFINITION: &str = "WillowGame.DesignerAttributeDefinition";
 
 /// The value chain on a resolved context: one fold, each resolver receiving the previous result (0.0 first); the
-/// last result is the value; an empty chain is 0.0. A None entry in a value chain is not read (the record says what
-/// a None entry does only for add and remove), so it is `NotYet { NotRead }`.
+/// last result is the value; an empty chain (or one containing only None entries) is 0.0. None entries are skipped,
+/// keeping `previous` unchanged (NATIVE_ATTR_EVAL_GAPS.md section 1, **UNVERIFIED**).
 ///
 /// Every exit goes through the partial-write rule (review r3 of #458, item 1): once a resolver of the current outer
 /// evaluation committed writes, any `NotYet` leaving the fold is terminal and prefixed, its kind kept.
@@ -1163,9 +1432,7 @@ fn fold_chain(
     let mut previous = 0.0f32;
     for entry in elements("ValueResolverChain", &chain)? {
         let Some(resolver) = object("ValueResolverChain entry", entry)? else {
-            return Err(
-                NotYet::not_read("a None entry in a ValueResolverChain on a read", CHAINS).into(),
-            );
+            continue;
         };
         // Loaded before its dispatch (`load_entry`, lane IMPL-RESOLVER-CHAIN-LOADS).
         load_entry(cx, resolver, "a value resolver")?;
@@ -1734,7 +2001,7 @@ fn is_unloaded_handle(cx: &mut EvalCx<'_>, obj: ObjRef) -> bool {
 fn refuse_unloaded(cx: &mut EvalCx<'_>, obj: ObjRef) -> Result<(), AttrError> {
     if is_unloaded_handle(cx, obj) {
         let path = class_path(cx.world.parts().space, obj);
-        return Err(NotYet::not_read(format!("{PREFLIGHT_UNLOADED}: an object of class {path}"), CHAINS).into());
+        return Err(NotYet::not_ported(format!("{PREFLIGHT_UNLOADED}: an object of class {path}"), RECORD_GAPS).into());
     }
     Ok(())
 }
@@ -1823,8 +2090,11 @@ fn too_deep() -> AttrError {
     }
 }
 
-/// One attribute definition: loaded, not multi-context, its resolvers loaded and implemented. `set` is the set-base
-/// form (the value chain stops at its first None entry); otherwise the read form (a None entry refuses).
+/// One attribute definition: loaded, its resolvers loaded and implemented. `set` is the set-base form (a multi-context
+/// destination checks/visits `MultiContextResolver`, skips `ContextResolverChain` when it is absent, and stops
+/// `ValueResolverChain` at its first None entry to match `effects.rs::set_base_in`); otherwise the read form (multi-
+/// context is `BadData` when `w.checks` is true, and `ValueResolverChain` skips None entries in both preflight and
+/// preload walks so both visit the exact same objects in the same order; NATIVE_ATTR_EVAL_GAPS.md sections 1-2).
 fn check_definition(
     sys: &AttributeSystem,
     attr: ObjRef,
@@ -1835,25 +2105,45 @@ fn check_definition(
     if !(w.visit)(cx, attr)? {
         return Ok(());
     }
-    if w.checks && is_multi_context(cx.world.parts().space, attr)? {
-        return Err(multi_context_not_read(if set { "ResolveContexts" } else { "GetValue" }));
+    let multi = is_multi_context(cx.world.parts().space, attr)?;
+    if multi && !set {
+        if w.checks {
+            return Err(multi_context_bad_data("GetValue"));
+        }
+        return Ok(());
     }
-    let chain = required(cx, attr, "ContextResolverChain")?;
-    for entry in elements("ContextResolverChain", &chain)? {
-        if let Some(resolver) = object("ContextResolverChain entry", entry)?
-            && (w.visit)(cx, resolver)?
-            && w.checks
-        {
-            sys.context_resolver(cx.world.parts().space, resolver)?;
+    let walk_context_chain = if multi {
+        ensure_loaded(cx, attr)?;
+        let mcr = read_scalar_object_prop_resident(cx, attr, None, "MultiContextResolver")?;
+        if let Some(mcr) = mcr {
+            if (w.visit)(cx, mcr)? && w.checks {
+                classify_multi_resolver(cx.world.parts().space, mcr)?;
+            }
+            true
+        } else {
+            false
+        }
+    } else {
+        true
+    };
+    if walk_context_chain {
+        let chain = required(cx, attr, "ContextResolverChain")?;
+        for entry in elements("ContextResolverChain", &chain)? {
+            if let Some(resolver) = object("ContextResolverChain entry", entry)?
+                && (w.visit)(cx, resolver)?
+                && w.checks
+            {
+                sys.context_resolver(cx.world.parts().space, resolver)?;
+            }
         }
     }
     let chain = required(cx, attr, "ValueResolverChain")?;
     for entry in elements("ValueResolverChain", &chain)? {
         let Some(resolver) = object("ValueResolverChain entry", entry)? else {
-            if set || !w.checks {
+            if set {
                 break;
             }
-            return Err(NotYet::not_read("a None entry in a ValueResolverChain on a read", CHAINS).into());
+            continue;
         };
         if (w.visit)(cx, resolver)? && w.checks {
             sys.value_resolver(cx.world.parts().space, resolver)?;
@@ -2017,3 +2307,7 @@ mod load_free_tests {
         assert_eq!(w.space.heap.committed_writes(), before, "static-array refusal must be write-free");
     }
 }
+
+#[cfg(test)]
+#[path = "eval_gaps_tests.rs"]
+mod eval_gaps_tests;

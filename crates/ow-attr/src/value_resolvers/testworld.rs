@@ -438,7 +438,7 @@ impl Fx {
             &mut space,
             "Engine.AttributeDefinitionMultiContext",
             base,
-            vec![],
+            vec![("MultiContextResolver", obj_kind(object))],
         );
         let definition = class(
             &mut space,
