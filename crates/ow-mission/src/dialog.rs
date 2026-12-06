@@ -1917,10 +1917,8 @@ impl DialogSystem {
                     }
                 }
             }
-            if once_per_session {
-                return Err(DialogError::Vm(
-                    NotYet::not_read(ONCE_PER_SESSION_LIST, RECORD_GROUP_TRIGGER).into(),
-                ));
+            if once_per_session && self.played.contains(&path_of(vm, tag)?) {
+                return Ok(GroupEventMatchOff::None);
             }
         }
 

@@ -2086,3 +2086,224 @@ fn off_behavior_trigger_dialog_event_ancestor_only_match_refuses_before_pool_or_
     assert!(f2.lines.borrow().is_empty(), "no dialog line started");
     assert!(provider2.boundary.is_empty(), "neither Finished nor Out selected on immediate refusal");
 }
+
+/// Sol r2 finding 1 (#868): `DialogSystem::preflight_grouped_mission_event_off` uses `DialogSystem::played` for
+/// `WillowDialogEventTag.bOncePerSession` instead of refusing `NotRead(ONCE_PER_SESSION_LIST)`:
+/// - An unplayed `WillowGame.WillowDialogEventTag` (`bOncePerSession = true`) on an exact-match grouped mission line
+///   plays cleanly on first trigger and fires `Finished`.
+/// - A repeat trigger of the same tag completes cleanly (`Finished`) without replaying or returning `NotRead`.
+/// - The standalone native `TriggerGroupEvent` entry point still preserves `NotRead(ONCE_PER_SESSION_LIST)`.
+#[test]
+fn off_behavior_trigger_dialog_event_willow_once_per_session_plays_once_and_completes_on_repeat() {
+    use ow_core::Missing;
+    use ow_package::testkit::ints;
+    use ow_package::testkit::script::ScriptToy;
+
+    let dir = std::env::temp_dir().join(format!(
+        "ow-dialog-willow-once-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (bytes, ids) = fixture();
+    let file = format!("{PACKAGE}.upk");
+    let (gearbox, provider_pkg) = (kernel::gearbox(), kernel::provider_package());
+
+    // Synthetic WillowGame.upk defining WillowGame.WillowDialogEventTag (subclass of TestDialog.GearboxDialogEventTag)
+    // and exporting `WillowGame.Tag_WillowOnce` with `Priority = Priority_Low` and `bOncePerSession = true`.
+    let wg_bytes = {
+        let mut wg = ScriptToy::with_imports(&["Class", "ObjectProperty", "BoolProperty"]);
+        let dlg_pkg = wg.p.add_import("Core", "Package", 0, PACKAGE);
+        let base_tag = wg.p.add_import("Core", "Class", dlg_pkg, "GearboxDialogEventTag");
+        let p_low_imp = wg.p.add_import(PACKAGE, "Object", dlg_pkg, "Priority_Low");
+        let w_tag = wg.class("WillowDialogEventTag", base_tag);
+        let mut body = ints(&[0]);
+        body.extend(wg.p.object_tag("Priority", p_low_imp));
+        body.extend(wg.p.bool_tag("bOncePerSession", true));
+        body.extend_from_slice(&wg.none);
+        wg.p.add_export(w_tag, "Tag_WillowOnce", body);
+        wg.build()
+    };
+
+    let defs = DefStore::from_synthetic(
+        &dir,
+        &[
+            (file.as_str(), &bytes),
+            ("GearboxFramework.upk", &gearbox),
+            ("TestBpd.upk", &provider_pkg),
+            ("WillowGame.upk", &wg_bytes),
+        ],
+        IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+    )
+    .unwrap();
+    let mut vm = Vm::new(
+        ObjectSpace::new(),
+        defs,
+        Rc::new(AttributeSystem::new_empty()),
+        ParityMode::Off,
+    );
+    let (code, store) = vm.defs.code_mut();
+    let package = code.package(store, PACKAGE).unwrap();
+    let mut d = DialogSystem::new(Some(package));
+    let lines = Rc::new(RefCell::new(Vec::new()));
+    let sink = lines.clone();
+    d.on_line = Some(Box::new(move |line: &Line, outcome: &str| {
+        sink.borrow_mut().push((line.clone(), outcome.to_string()));
+    }));
+    let stopped = Rc::new(RefCell::new(Vec::new()));
+    let sink = stopped.clone();
+    d.on_line_stopped = Some(Box::new(move |id| sink.borrow_mut().push(id)));
+    let mut f = Fx { vm, package, ids, dir, lines, stopped };
+
+    let dialog = Rc::new(RefCell::new(d));
+    register(&mut f.vm, Rc::clone(&dialog)).unwrap();
+    marcus(&f, &mut dialog.borrow_mut());
+    dialog.borrow_mut().set_test_line_length(1.0);
+
+    let definition = {
+        let name = ow_core::PackageName::parse("TestBpd").unwrap();
+        let (_, store) = f.vm.defs.code_mut();
+        let id = store.load(&name).unwrap();
+        let index = store.get(id).find_export("Provider").unwrap().unwrap();
+        f.vm.defs
+            .load_export(&mut f.vm.space, id, index, ow_object::prefix::PropertyPrefix::Ordinary)
+            .unwrap()
+    };
+    let mut provider = Provider::new(&mut f.vm, definition).unwrap();
+    for class in [kernel::OUT, kernel::FINISHED] {
+        provider.report_at_boundary(class, None, Vec::new());
+    }
+
+    // Load `WillowGame.Tag_WillowOnce` and bind it as an exact-match entry in `Group_Main.DialogEvents` and on `TalkMain`.
+    let tag_willow_once = f
+        .vm
+        .defs
+        .find(&mut f.vm.space, &ow_core::ObjectPath::parse("WillowGame.Tag_WillowOnce").unwrap())
+        .unwrap()
+        .unwrap();
+    let group_main = f.object(f.ids.group);
+    let act_marcus = f.object(f.ids.act);
+    {
+        let g_cls = f.vm.space.heap.get(group_main).unwrap().class;
+        let p_ev = f.vm.space.prop(g_cls, "DialogEvents").unwrap();
+        let mut events = f.vm.space.read(group_main, PropAddr::scalar(p_ev)).unwrap().elements().unwrap().to_vec();
+        let mut entry = events[0].as_struct().unwrap().clone();
+        let layout = f.vm.space.classes.struct_layout(entry.ty).unwrap();
+        let tag_idx = layout.field(f.vm.space.names.find("Tag").unwrap()).unwrap().0 as usize;
+        let en_idx = layout.field(f.vm.space.names.find("bEnabled").unwrap()).unwrap().0 as usize;
+        let act_idx = layout.field(f.vm.space.names.find("OutputAction").unwrap()).unwrap().0 as usize;
+        entry.fields[tag_idx] = Value::Object(Some(tag_willow_once));
+        entry.fields[en_idx] = Value::Bool(true);
+        entry.fields[act_idx] = Value::Object(Some(act_marcus));
+        events.push(Value::Struct(Rc::new(entry)));
+        f.vm.space.write(group_main, PropAddr::scalar(p_ev), Value::array(events)).unwrap();
+    }
+    let talk_main = f
+        .vm
+        .defs
+        .find(&mut f.vm.space, &ow_core::ObjectPath::parse("TestBpd.Provider.TalkMain").unwrap())
+        .unwrap()
+        .unwrap();
+    {
+        let cls = f.vm.space.heap.get(talk_main).unwrap().class;
+        let p = f.vm.space.prop(cls, "EventTag").unwrap();
+        f.vm.space.write(talk_main, PropAddr::scalar(p), Value::Object(Some(tag_willow_once))).unwrap();
+    }
+
+    // 1. First trigger: plays cleanly and fires Finished once the line ends.
+    fire(&mut f, &mut provider, "OnTalk", &[]).unwrap();
+    assert_eq!(provider.boundary, [boundary("OnTalk", kernel::OUT, "OutMain")]);
+    provider.tick(&mut f.vm, 0.05).unwrap();
+    assert_eq!(f.outcomes(), ["started"], "first trigger must play cleanly");
+    assert_eq!(dialog.borrow().pool_len(), 1);
+    dialog.borrow_mut().tick(2.0);
+    dialog.borrow_mut().tick(0.5);
+    provider.tick(&mut f.vm, 0.5).unwrap();
+    assert_eq!(
+        provider.boundary,
+        [
+            boundary("OnTalk", kernel::OUT, "OutMain"),
+            boundary("OnTalk", kernel::FINISHED, "FinishedMain"),
+        ]
+    );
+
+    // 2. Repeat trigger: does NOT replay and completes cleanly with Finished (no NotRead).
+    let pool_before_repeat = dialog.borrow().pool_len();
+    fire(&mut f, &mut provider, "OnTalk", &[]).unwrap();
+    provider.tick(&mut f.vm, 0.05).unwrap();
+    assert_eq!(f.outcomes(), ["started"], "repeat trigger must NOT replay bOncePerSession tag");
+    assert_eq!(dialog.borrow().pool_len(), pool_before_repeat, "repeat trigger allocates no new pool slot");
+    assert_eq!(
+        provider.boundary,
+        [
+            boundary("OnTalk", kernel::OUT, "OutMain"),
+            boundary("OnTalk", kernel::FINISHED, "FinishedMain"),
+            boundary("OnTalk", kernel::OUT, "OutMain"),
+            boundary("OnTalk", kernel::FINISHED, "FinishedMain"),
+        ]
+    );
+
+    // 3. Native TriggerGroupEvent entry point still preserves NotRead(ONCE_PER_SESSION_LIST).
+    let obj_cls = f.vm.defs.class_id(&mut f.vm.space, &format!("{PACKAGE}.Object")).unwrap();
+    let gb_mgr_cls = f
+        .vm
+        .space
+        .classes
+        .define("GearboxFramework.GearboxDialogManager", Some(obj_cls), vec![])
+        .unwrap();
+    let w_mgr_cls = f
+        .vm
+        .space
+        .classes
+        .define("WillowGame.WillowDialogManager", Some(gb_mgr_cls), vec![])
+        .unwrap();
+    let obj_k = ow_object::layout::PropKind::Object { class: obj_cls };
+    let p_decl = |vm: &mut Vm, name: &str| ow_object::layout::PropertyDecl::new(vm.space.names.intern(name), obj_k.clone());
+    let params = vec![
+        p_decl(&mut f.vm, "Group"),
+        p_decl(&mut f.vm, "Tag"),
+        p_decl(&mut f.vm, "Instigator"),
+        p_decl(&mut f.vm, "Other"),
+        p_decl(&mut f.vm, "ObjParam"),
+        p_decl(&mut f.vm, "Reuse"),
+    ];
+    let ret = p_decl(&mut f.vm, "ReturnValue");
+    let f_native = f
+        .vm
+        .declare_function(
+            ow_vm::api::FunctionDecl::native(
+                ow_core::ObjectPath::parse(TRIGGER_GROUP_EVENT_WILLOW).unwrap(),
+                TRIGGER_GROUP_EVENT_WILLOW,
+            )
+            .with_owner(w_mgr_cls)
+            .with_params(params)
+            .with_result(ret),
+        )
+        .unwrap();
+    register_trigger_group_event(&mut f.vm).unwrap();
+    let mgr = f.vm.space.alloc(w_mgr_cls, "Mgr_Once", None, Origin::Runtime).unwrap();
+    let g_cls = f.vm.space.heap.get(group_main).unwrap().class;
+    let grp_cls = f
+        .vm
+        .space
+        .classes
+        .define(
+            "Test.NativeGroup",
+            Some(g_cls),
+            vec![ow_object::layout::PropertyDecl::new(
+                f.vm.space.names.intern("SharedDialogEvent"),
+                ow_object::layout::PropKind::Object { class: obj_cls },
+            )],
+        )
+        .unwrap();
+    let nat_grp = f.vm.space.alloc(grp_cls, "NatGrp", None, Origin::Runtime).unwrap();
+    let err = f
+        .vm
+        .call(f_native, Some(mgr), vec![Value::Object(Some(nat_grp)), Value::Object(Some(tag_willow_once))])
+        .unwrap_err();
+    assert!(
+        matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead && n.what == ONCE_PER_SESSION_LIST),
+        "native TriggerGroupEvent must preserve NotRead(ONCE_PER_SESSION_LIST), got {err:?}"
+    );
+}
