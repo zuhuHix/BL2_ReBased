@@ -537,6 +537,11 @@ impl DecodeState {
     pub fn new() -> Self {
         Self::default()
     }
+
+    /// The class default object built in this state for `class`, if any.
+    pub fn class_default(&self, class: ClassKey) -> Option<ObjRef> {
+        self.class_defaults.get(&class).copied()
+    }
 }
 
 /// How decoded object references become heap objects: [`ValueCx`] asks its resolver for every object, component and
