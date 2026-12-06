@@ -79,7 +79,8 @@ use ow_vm::latent::{self, HostLatentKind, HostLatentPoll, LatentStatus};
 use super::Vec3;
 use super::actions::{Locomotion, locomotion_host};
 use super::preflight::{
-    RECORD_HOLDS_AND_MOVEMENT, bad, find_loaded_method_ro, has_prop, is_a, map_partial_writes, marks, path_of,
+    RECORD_HOLDS_AND_MOVEMENT, bad, check_skipped_prop, find_loaded_method_ro, has_prop, is_a, map_partial_writes,
+    marks, path_of,
     read_array, read_bool, read_finite_float, read_int, read_obj, read_opt_bool, read_opt_obj, read_rotator,
     read_struct, read_vec3, resident, struct_field_decl, struct_finite_float, struct_obj, world_now,
 };
@@ -128,12 +129,21 @@ fn this(c: &NativeCall<'_>) -> Result<ObjRef, VmError> {
 /// A bool field the class must declare.
 fn flag(vm: &mut Vm, o: ObjRef, name: &str) -> Result<bool, VmError> {
     let v = get(vm, o, name)?.ok_or_else(|| error(format!("the object declares no {name}")))?;
+    let class = vm.space.heap.get(o)?.class;
+    if let Some(p) = vm.space.prop(class, name) {
+        check_skipped_prop(vm, o, p, name)?;
+    }
     Ok(truth(vm, &v))
 }
 
 /// A float field the class must declare.
 fn float(vm: &mut Vm, o: ObjRef, name: &str) -> Result<f32, VmError> {
-    match get(vm, o, name)? {
+    let v = get(vm, o, name)?;
+    let class = vm.space.heap.get(o)?.class;
+    if let Some(p) = vm.space.prop(class, name) {
+        check_skipped_prop(vm, o, p, name)?;
+    }
+    match v {
         Some(Value::Float(f)) => Ok(f),
         Some(other) => Err(error(format!("{name} holds {}, not a float", other.kind_name()))),
         None => Err(error(format!("the object declares no {name}"))),
@@ -262,7 +272,15 @@ fn n_finish_path(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
 /// The name of scalar byte enum field `name` of `o` (checks `array_dim == 1`).
 fn enum_name(vm: &mut Vm, o: ObjRef, name: &str) -> Result<String, VmError> {
     let class = vm.space.heap.get(o)?.class;
+    if vm.space.classes.get_layout(class).is_some_and(|l| !l.is_defined()) {
+        return Err(NotYet::not_read(
+            format!("{} is not defined (reading {name})", path_of(vm, o)),
+            RECORD_HOLDS_AND_MOVEMENT,
+        )
+        .into());
+    }
     let p = vm.space.prop(class, name).ok_or_else(|| error(format!("the object declares no {name}")))?;
+    check_skipped_prop(vm, o, p, name)?;
     let decl = vm
         .space
         .classes

@@ -32,22 +32,36 @@ pub(crate) fn path_of(vm: &Vm, o: ObjRef) -> String {
         .map_or_else(String::new, |l| l.path().to_string())
 }
 
-/// Write/draw/load watermark for deciding whether a later `NotYet` requires the
+/// Write/draw/load/code-load watermark for deciding whether a later `NotYet` requires the
 /// `"stopped after partial writes: "` prefix.
-pub(crate) fn marks(vm: &Vm) -> (u64, u64, u64) {
+pub(crate) fn marks(vm: &Vm) -> (u64, u64, u64, u64) {
     (
         vm.space.heap.committed_writes(),
         vm.rng.draws(),
         vm.defs.load_transitions(),
+        vm.class_code_loads(),
     )
 }
 
 /// Prefixes `NotYet` errors with `"stopped after partial writes: "` when `marks(vm) != entry`.
-pub(crate) fn map_partial_writes(vm: &Vm, entry: (u64, u64, u64), err: VmError) -> VmError {
+pub(crate) fn map_partial_writes(vm: &Vm, entry: (u64, u64, u64, u64), err: VmError) -> VmError {
     match err {
         VmError::NotYet(n) if marks(vm) != entry => VmError::NotYet(n.after_partial_writes()),
         other => other,
     }
+}
+
+/// Refuses with write-free `NotYet { NotRead }` in `ParityMode::Off` when `p` on `o` (or its
+/// archetype/template chain) was skipped during tag decoding (`DefStore::is_skipped_or_inherited`).
+pub(crate) fn check_skipped_prop(vm: &Vm, o: ObjRef, p: PropId, name: &str) -> Result<(), VmError> {
+    if vm.parity == ow_core::ParityMode::Off && vm.defs.is_skipped_or_inherited(&vm.space, o, p) {
+        return Err(NotYet::not_read(
+            format!("skipped property {name} on {}", path_of(vm, o)),
+            RECORD_HOLDS_AND_MOVEMENT,
+        )
+        .into());
+    }
+    Ok(())
 }
 
 /// Verifies `o` is resident on the heap (neither unloaded nor failed nor short-slotted) without loading.
@@ -80,6 +94,13 @@ pub(crate) fn is_a(vm: &Vm, o: ObjRef, wanted: &str) -> Result<bool, VmError> {
         };
         if l.path().as_str().eq_ignore_ascii_case(wanted) {
             return Ok(true);
+        }
+        if !l.is_defined() {
+            return Err(NotYet::not_read(
+                format!("{} is not defined (checking IsA {wanted})", l.path().as_str()),
+                RECORD_HOLDS_AND_MOVEMENT,
+            )
+            .into());
         }
         cursor = l.super_class();
     }
@@ -134,6 +155,13 @@ pub(crate) fn find_loaded_method_ro(vm: &Vm, o: ObjRef, name: &str) -> Result<Op
 
 pub(crate) fn prop_decl(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<(PropId, PropertyDecl), VmError> {
     let class = vm.space.heap.get(o)?.class;
+    if vm.space.classes.get_layout(class).is_some_and(|l| !l.is_defined()) {
+        return Err(NotYet::not_read(
+            format!("{} is not defined (reading {name})", path_of(vm, o)),
+            RECORD_HOLDS_AND_MOVEMENT,
+        )
+        .into());
+    }
     let p = vm
         .space
         .prop(class, name)
@@ -149,11 +177,19 @@ pub(crate) fn prop_decl(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<(P
 
 pub(crate) fn has_prop(vm: &Vm, o: ObjRef, name: &str) -> Result<bool, VmError> {
     let class = vm.space.heap.get(o)?.class;
+    if vm.space.classes.get_layout(class).is_some_and(|l| !l.is_defined()) {
+        return Err(NotYet::not_read(
+            format!("{} is not defined (checking {name})", path_of(vm, o)),
+            RECORD_HOLDS_AND_MOVEMENT,
+        )
+        .into());
+    }
     Ok(vm.space.prop(class, name).is_some())
 }
 
 pub(crate) fn read_bool(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<(PropId, bool), VmError> {
     let (p, d) = prop_decl(vm, o, name, what)?;
+    check_skipped_prop(vm, o, p, name)?;
     if !matches!(d.kind, PropKind::Bool) || d.array_dim != 1 {
         return Err(bad(what, format!("{name} is not declared as a scalar bool")));
     }
@@ -172,6 +208,7 @@ pub(crate) fn read_opt_bool(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Resul
 
 pub(crate) fn read_int(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<(PropId, i32), VmError> {
     let (p, d) = prop_decl(vm, o, name, what)?;
+    check_skipped_prop(vm, o, p, name)?;
     if !matches!(d.kind, PropKind::Int) || d.array_dim != 1 {
         return Err(bad(what, format!("{name} is not declared as a scalar int")));
     }
@@ -183,6 +220,7 @@ pub(crate) fn read_int(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<(Pr
 
 pub(crate) fn read_finite_float(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<(PropId, f32), VmError> {
     let (p, d) = prop_decl(vm, o, name, what)?;
+    check_skipped_prop(vm, o, p, name)?;
     if !matches!(d.kind, PropKind::Float) || d.array_dim != 1 {
         return Err(bad(what, format!("{name} is not declared as a scalar float")));
     }
@@ -195,6 +233,7 @@ pub(crate) fn read_finite_float(vm: &Vm, o: ObjRef, name: &str, what: &str) -> R
 
 pub(crate) fn read_obj(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<(PropId, Option<ObjRef>), VmError> {
     let (p, d) = prop_decl(vm, o, name, what)?;
+    check_skipped_prop(vm, o, p, name)?;
     if !matches!(d.kind, PropKind::Object { .. }) || d.array_dim != 1 {
         return Err(bad(what, format!("{name} is not declared as a scalar object")));
     }
@@ -219,6 +258,7 @@ pub(crate) fn read_obj_or_iface(
     what: &str,
 ) -> Result<(PropId, bool, Option<ObjRef>), VmError> {
     let (p, d) = prop_decl(vm, o, name, what)?;
+    check_skipped_prop(vm, o, p, name)?;
     let is_iface = match d.kind {
         PropKind::Interface { .. } => true,
         PropKind::Object { .. } => false,
@@ -239,6 +279,7 @@ pub(crate) fn read_obj_or_iface(
 
 pub(crate) fn read_struct(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<(PropId, StructId, Value), VmError> {
     let (p, d) = prop_decl(vm, o, name, what)?;
+    check_skipped_prop(vm, o, p, name)?;
     let PropKind::Struct(sid) = d.kind else {
         return Err(bad(what, format!("{name} is not declared as a struct")));
     };
@@ -254,6 +295,7 @@ pub(crate) fn read_struct(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<
 
 pub(crate) fn read_array(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<(PropId, PropKind, Vec<Value>), VmError> {
     let (p, d) = prop_decl(vm, o, name, what)?;
+    check_skipped_prop(vm, o, p, name)?;
     let PropKind::Array(inner) = d.kind else {
         return Err(bad(what, format!("{name} is not declared as a dynamic array")));
     };

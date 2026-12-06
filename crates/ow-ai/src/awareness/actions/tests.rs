@@ -1740,3 +1740,93 @@ fn pre_sol_check_call_preflights_hold_set_look_at_target_and_activate_event_writ
     assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotPorted), "{err:?}");
     assert_eq!(vm.space.heap.committed_writes(), before, "unbound SetLookAtTarget must refuse before mutating Holds");
 }
+
+#[test]
+fn off_on_hold_refuses_direct_and_inherited_skipped_holds_write_free() {
+    use ow_defs::DefStore;
+    use ow_defs::identity::IdentityPolicy;
+    use ow_package::testkit::Export;
+    use ow_package::testkit::reflect::{toy_array_of, toy_struct};
+    use ow_package::testkit::script::{FunctionSpec, ScriptToy};
+
+    let mut t = ScriptToy::with_imports(&[
+        "Class",
+        "Function",
+        "ScriptStruct",
+        "IntProperty",
+        "BoolProperty",
+        "NameProperty",
+        "ObjectProperty",
+        "ArrayProperty",
+        "StructProperty",
+    ]);
+    let object = t.class("Object", 0);
+    let comp_cls = t.class("WillowAIComponent", object);
+    let hold_struct = toy_struct(&mut t, comp_cls, "HoldEntry", None);
+    t.prop("Name", hold_struct, "HoldName", 0, 0);
+    t.prop("Object", hold_struct, "Tag", 0, object);
+    t.prop("Object", comp_cls, "Owner", 0, object);
+    toy_array_of(&mut t, comp_cls, "Holds", "Struct", hold_struct);
+    t.function(
+        comp_cls,
+        "OnHold",
+        &[],
+        Some(("Bool", 0)),
+        &[],
+        &FunctionSpec::new(0x400 | 0x20000, "OnHold"),
+        |_| None,
+    );
+
+    let mut skip_body = 0i32.to_le_bytes().to_vec();
+    skip_body.extend(t.p.int_tag("Holds", 1));
+    skip_body.extend_from_slice(&t.none);
+    let skip_idx = t
+        .p
+        .add_export_with(Export::new(comp_cls, "SkippedComp", skip_body));
+
+    let mut child_body = 0i32.to_le_bytes().to_vec();
+    child_body.extend_from_slice(&t.none);
+    let mut child_exp = Export::new(comp_cls, "ChildSkippedComp", child_body);
+    child_exp.archetype = skip_idx;
+    t.p.add_export_with(child_exp);
+
+    let pkg = t.build();
+    let dir = std::env::temp_dir().join(format!("ow_ai_skip_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let defs = DefStore::from_synthetic(
+        &dir,
+        &[("WillowGame.upk", pkg.as_slice())],
+        IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+    )
+    .unwrap();
+    let mut vm = Vm::new(
+        ow_object::heap::ObjectSpace::new(),
+        defs,
+        Rc::new(ow_attr::AttributeSystem::new_empty()),
+        ParityMode::Off,
+    );
+    Pack.register(&mut vm).unwrap();
+    let on_hold_f = vm.find_function(WILLOW_BASE_KIND[2]).unwrap();
+    let direct = vm
+        .defs
+        .find(&mut vm.space, &ObjectPath::parse("WillowGame.SkippedComp").unwrap())
+        .unwrap()
+        .unwrap();
+    let child = vm
+        .defs
+        .find(&mut vm.space, &ObjectPath::parse("WillowGame.ChildSkippedComp").unwrap())
+        .unwrap()
+        .unwrap();
+
+    for comp in [direct, child] {
+        let before = marks(&vm);
+        let err = vm.call(on_hold_f, Some(comp), vec![]).unwrap_err();
+        assert!(
+            matches!(&err, VmError::NotYet(n) if n.missing == Missing::NotRead && n.what.contains("skipped property Holds")),
+            "expected NotRead for skipped Holds, got {err:?}"
+        );
+        assert_eq!(marks(&vm), before, "skipped Holds refusal must be write-free and load-free");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

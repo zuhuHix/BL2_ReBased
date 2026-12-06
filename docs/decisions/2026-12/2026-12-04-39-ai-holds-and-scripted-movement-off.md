@@ -88,6 +88,11 @@ rule is UNVERIFIED in the running game.** `ParityMode::Reference` is unchanged.
   `WILLOW_BASE_KIND[0..3]` in mutually exclusive `Off` vs `Reference` branches (verified `0 native_shadows()`), and
   narrowed residency checks strictly to dereferenced objects in `willow_ai_pawn_get_parent`, `willow_on_hold_eval`,
   `preflight_set_look_at_target`, `get_pop_op_den`, `n_in_scripted_movement`, and `n_look_at_player`.
+- **Pre-Sol hardening (`ParityMode::Off` only; `ParityMode::Reference` unchanged):** merged `origin/main` cleanly for
+  `DefStore::is_skipped_or_inherited`, wired `check_skipped_prop` and `!layout.is_defined()` guards into
+  `preflight.rs` (`is_a`, `prop_decl`, `has_prop`, and all `read_*` helpers) and `movement.rs` (`flag`, `float`,
+  `enum_name`), extended `preflight::marks` to track `Vm::class_code_loads()` for `after_partial_writes`, and added
+  synthetic direct + archetype-inherited skip regression tests in `actions/tests.rs`.
 - **Not verified:** every rule and fitted field remains UNVERIFIED in the running game; `FollowPath` / `FinishPath`
   nav-mesh waits, `WillowPawn.GetParent` `DrivenVehicle` live-driver virtuals, `bArbitraryOrientation &&
   bUseLikeHeadLookAt` skeletal socket transforms, `!bFoundPerches` spatial actor query, and non-empty
