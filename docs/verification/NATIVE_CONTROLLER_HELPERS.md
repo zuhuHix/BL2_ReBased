@@ -377,7 +377,13 @@ members), so the AI pawn cost fields below are named, not numbered. Fields used 
 - **Implementer checklist:** (1) parse the three `.int` roots lazily and cache; (2) order Engine, Gearbox, WillowGame, with
   later roots winning; (3) quotes stripped; (4) placeholder format exact; (5) language INT only for the slice.
 - **Open:** escape handling inside values (backslash sequences) was not read; whether `Key[0]=` array syntax matters (not
-  used by the Fire script).
+  used by the Fire script). *(Read since, 2026-12-05, decision `2026-12-05-115`:
+  [NATIVE_LOOT_MAYA9_EQUIP_LOCALIZE_AND_BMU_GAPS.md](NATIVE_LOOT_MAYA9_EQUIP_LOCALIZE_AND_BMU_GAPS.md) section 5 documents
+  the full INI localization parser: zero `[N]` array-key parsing (keys are stored literally as case-insensitive
+  names, duplicate keys last-wins), `.int` whole-file `%`->`` ` `` and `\\` line continuation, quoted values
+  (starting with `"`) preserving embedded `"` and decoding `\\`/`\"`/`\n`/`\XY` hex escapes, unquoted `.int` values
+  replacing only `\n`/`\r`/`\t`, and case-sensitive `###` truncation confirmed at high confidence and skipped when
+  localization is not ready — closing `crates/ow-world/src/world/localize.rs:222,237`.)*
 
 ## Object.QueryInterface
 
