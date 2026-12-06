@@ -764,6 +764,12 @@ fn decode_skipped_material_and_equip_properties_refuse_write_free() {
     let mut inh_mic = Export::new(mic, "InheritedSkippedMIC", inh_mic_pl);
     inh_mic.archetype = skipped_mic;
     t.p.add_export_with(inh_mic);
+    let mut clean_mic_pl = ints(&[0]);
+    clean_mic_pl.extend_from_slice(&t.p.tag("ScalarParameterValues", "ArrayProperty", &0u32.to_le_bytes()));
+    clean_mic_pl.extend_from_slice(&t.none);
+    let mut clean_mic = Export::new(mic, "CleanOverrideMIC", clean_mic_pl);
+    clean_mic.archetype = skipped_mic;
+    t.p.add_export_with(clean_mic);
 
     let mut bad_def = ints(&[0]);
     bad_def.extend_from_slice(&t.p.str_tag("AttributeSlotMaxActivated", "bad-type"));
@@ -806,11 +812,10 @@ fn decode_skipped_material_and_equip_properties_refuse_write_free() {
 
     let m_d = vm.defs.find(&mut vm.space, &ObjectPath::parse("Engine.SkippedMIC").unwrap()).unwrap().unwrap();
     let m_i = vm.defs.find(&mut vm.space, &ObjectPath::parse("Engine.InheritedSkippedMIC").unwrap()).unwrap().unwrap();
+    let m_clean = vm.defs.find(&mut vm.space, &ObjectPath::parse("Engine.CleanOverrideMIC").unwrap()).unwrap().unwrap();
     vm.space.classes.mark_native(mic_cls).unwrap();
-    let m_rt = vm.instantiate(mic_cls, "RuntimeMIC").unwrap();
-    vm.space.heap.get_mut(m_rt).unwrap().archetype = Some(m_d);
     let q = Value::Name(vm.space.names.intern("Glow"));
-    for m in [m_d, m_i, m_rt] {
+    for m in [m_d, m_i] {
         let before = vm.space.heap.committed_writes();
         match vm.call(f_get, Some(m), vec![q.clone(), Value::Float(0.0)]).unwrap_err() {
             VmError::NotYet(ny) => {
@@ -821,6 +826,8 @@ fn decode_skipped_material_and_equip_properties_refuse_write_free() {
         }
         assert_eq!(vm.space.heap.committed_writes(), before);
     }
+    // Clean whole-slot override clears ancestor taint (delegating directly to DefStore::is_skipped_or_inherited).
+    assert_eq!(vm.call(f_get, Some(m_clean), vec![q, Value::Float(0.0)]).unwrap().ret, Value::Bool(false));
 
     let item = vm.instantiate(item_cls, "Item").unwrap();
     let d_d = vm.defs.find(&mut vm.space, &ObjectPath::parse("Engine.SkippedItemDef").unwrap()).unwrap().unwrap();

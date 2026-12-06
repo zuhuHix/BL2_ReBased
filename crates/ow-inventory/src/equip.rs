@@ -126,15 +126,8 @@ pub(crate) fn check_not_skipped(
     what: &str,
     record: &'static str,
 ) -> Result<(), VmError> {
-    let mut cur = Some(object);
-    for _ in 0..64 {
-        let Some(h) = cur else {
-            break;
-        };
-        if vm.defs.is_skipped_or_inherited(&vm.space, h, prop) {
-            return Err(NotYet::not_read(format!("{what}: {name} was skipped during decode"), record).into());
-        }
-        cur = vm.space.heap.get(h).ok().and_then(|obj| obj.archetype);
+    if vm.defs.is_skipped_or_inherited(&vm.space, object, prop) {
+        return Err(NotYet::not_read(format!("{what}: {name} was skipped during decode"), record).into());
     }
     Ok(())
 }

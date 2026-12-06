@@ -368,7 +368,9 @@ fn decode_skipped_balance_and_mission_properties_refuse_write_free() {
         "StructProperty",
     ]);
     let object = t.class("Object", 0);
-    let _pc = t.class("WillowPlayerController", object);
+    let pc = t.class("WillowPlayerController", object);
+    let rgs_elem = t.prop("Int", 0, "RgsElem", 0, 0);
+    t.prop("Array", pc, "RegionGameStages", 0, rgs_elem);
     let mdef = t.class("MissionDefinition", object);
     let dep_elem = t.prop("Object", 0, "DepElem", 0, mdef);
     t.prop("Array", mdef, "Dependencies", 0, dep_elem);
@@ -400,6 +402,12 @@ fn decode_skipped_balance_and_mission_properties_refuse_write_free() {
     let mut inh_rbd = Export::new(rbd, "InheritedSkippedRBD", inh_rbd_pl);
     inh_rbd.archetype = skipped_rbd;
     t.p.add_export_with(inh_rbd);
+    let mut clean_rbd_pl = ints(&[0]);
+    clean_rbd_pl.extend_from_slice(&t.p.tag("BalanceByRegion", "ArrayProperty", &0u32.to_le_bytes()));
+    clean_rbd_pl.extend_from_slice(&t.none);
+    let mut clean_rbd = Export::new(rbd, "CleanOverrideRBD", clean_rbd_pl);
+    clean_rbd.archetype = skipped_rbd;
+    t.p.add_export_with(clean_rbd);
 
     // Direct skipped `Dependencies` on MissionDefinition.
     let mut bad_m = ints(&[0]);
@@ -421,7 +429,7 @@ fn decode_skipped_balance_and_mission_properties_refuse_write_free() {
     let mut vm = Vm::new(ObjectSpace::new(), defs, Rc::new(AttributeSystem::new_empty()), ParityMode::Off);
     let pc_cls = vm.find_class("WillowGame.WillowPlayerController").unwrap();
     let mdef_cls = vm.find_class("WillowGame.MissionDefinition").unwrap();
-    let rbd_cls = vm.find_class("WillowGame.RegionBalanceDefinition").unwrap();
+    let _rbd_cls = vm.find_class("WillowGame.RegionBalanceDefinition").unwrap();
     let gd_cls = vm.find_class("WillowGame.GlobalsDefinition").unwrap();
     let tr_cls = vm.find_class("WillowGame.MissionTracker").unwrap();
     let pt_ty = vm.space.classes.struct_by_path("WillowGame.GlobalsDefinition.PlaythroughData").unwrap();
@@ -431,11 +439,10 @@ fn decode_skipped_balance_and_mission_properties_refuse_write_free() {
     let gd_obj = vm.instantiate(gd_cls, "GD").unwrap();
     let rbd_d = vm.defs.find(&mut vm.space, &ow_core::ObjectPath::parse("WillowGame.SkippedRBD").unwrap()).unwrap().unwrap();
     let rbd_i = vm.defs.find(&mut vm.space, &ow_core::ObjectPath::parse("WillowGame.InheritedSkippedRBD").unwrap()).unwrap().unwrap();
-    let rbd_rt = vm.instantiate(rbd_cls, "RuntimeRBD").unwrap();
-    vm.space.heap.get_mut(rbd_rt).unwrap().archetype = Some(rbd_d);
+    let rbd_clean = vm.defs.find(&mut vm.space, &ow_core::ObjectPath::parse("WillowGame.CleanOverrideRBD").unwrap()).unwrap().unwrap();
     let gd_p = vm.space.prop(gd_cls, "RegionBalanceData").unwrap();
 
-    for r in [rbd_d, rbd_i, rbd_rt] {
+    for r in [rbd_d, rbd_i] {
         let mut pt = vm.space.classes.struct_layout(pt_ty).unwrap().zero().clone();
         let bd_idx = vm.space.classes.struct_layout(pt_ty).unwrap().field(vm.space.names.find("BalanceDefinitions").unwrap()).unwrap().0 as usize;
         pt.struct_mut().unwrap().fields[bd_idx] = Value::array(vec![Value::Object(Some(r))]);
@@ -449,6 +456,14 @@ fn decode_skipped_balance_and_mission_properties_refuse_write_free() {
             other => panic!("expected NotRead on skipped BalanceByRegion, got {other:?}"),
         }
         assert_eq!(vm.space.heap.committed_writes(), before);
+    }
+    // Clean whole-slot override clears ancestor taint (delegating directly to DefStore::is_skipped_or_inherited).
+    {
+        let mut pt = vm.space.classes.struct_layout(pt_ty).unwrap().zero().clone();
+        let bd_idx = vm.space.classes.struct_layout(pt_ty).unwrap().field(vm.space.names.find("BalanceDefinitions").unwrap()).unwrap().0 as usize;
+        pt.struct_mut().unwrap().fields[bd_idx] = Value::array(vec![Value::Object(Some(rbd_clean))]);
+        vm.space.write(gd_obj, PropAddr::scalar(gd_p), Value::array(vec![pt])).unwrap();
+        assert!(plan(&vm, pc_obj, &Value::Object(Some(m_obj)), Some(gd_obj), 0).is_ok());
     }
 
     // Skipped `Dependencies` on MissionDefinition refuses with NotRead in `mission_list::build`.

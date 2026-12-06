@@ -78,15 +78,8 @@ fn object_of(v: &Value, what: &str) -> Result<Option<ObjRef>, VmError> {
 }
 
 fn check_not_skipped(vm: &Vm, o: ObjRef, prop: ow_object::ids::PropId, name: &str) -> Result<(), VmError> {
-    let mut cur = Some(o);
-    for _ in 0..64 {
-        let Some(h) = cur else {
-            break;
-        };
-        if vm.defs.is_skipped_or_inherited(&vm.space, h, prop) {
-            return Err(NotYet::not_read(format!("{UNIT}: {name} was skipped during decode"), RECORD_GAPS).into());
-        }
-        cur = vm.space.heap.get(h).ok().and_then(|obj| obj.archetype);
+    if vm.defs.is_skipped_or_inherited(&vm.space, o, prop) {
+        return Err(NotYet::not_read(format!("{UNIT}: {name} was skipped during decode"), RECORD_GAPS).into());
     }
     Ok(())
 }
