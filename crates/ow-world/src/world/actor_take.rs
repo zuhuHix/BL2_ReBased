@@ -1,84 +1,213 @@
-//! Owner: lane IMPL-UPDATEAMMOCOUNTS. The engine natives link 6's take reaches (`PickupPickupable` → `GiveTo` →
-//! `AddInventory`), in `ParityMode::Off`: `Actor.ComponentList`, `Actor.MakeNoise`, `Controller.IsUsingVehicle` and
-//! `Actor.SetOwner`. AI-assisted (Claude Code).
+//! Owner: lane IMPL-UPDATEAMMOCOUNTS, extended by lane IMPL-ACTOR-TAKE-GAPS. The engine natives link 6's take reaches
+//! (`PickupPickupable` -> `GiveTo` -> `AddInventory`), in `ParityMode::Off`: `Actor.ComponentList`, `Actor.MakeNoise`,
+//! `Controller.IsUsingVehicle` and `Actor.SetOwner`. AI-assisted (Claude Code / Antigravity).
 //!
-//! **Clean room.** Implemented from docs/verification/NATIVE_UPDATE_AMMO_COUNTS_AND_TAKE.md sections 3.3, 3.4, 3.5 and
-//! 3.7 alone (lane ANALYST-UPDATEAMMOCOUNTS, #785, landed at 0195ce94); this lane did not read the executable. **Every rule is
-//! UNVERIFIED in the running game.** Reference binds nothing (the stub policy answers).
+//! **Clean room.** Implemented from `docs/verification/NATIVE_UPDATE_AMMO_COUNTS_AND_TAKE.md` sections 3.3, 3.4, 3.5
+//! and 3.7 (#785) and `docs/verification/NATIVE_GESTALT_AND_ACTOR_TAKE_GAPS.md` section 3 (decision `2026-12-05-89`,
+//! implemented in decision `2026-12-05-92`) alone; this lane did not read the executable. **Every rule is UNVERIFIED in
+//! the running game.** Reference binds nothing (the stub policy answers).
 //!
-//! - **`ComponentList(BaseClass, out Component)`** (3.3): a None class iterates nothing; otherwise each non-None entry
-//!   of the actor's `Components` whose class is `BaseClass` or below it, in array order, by the class table only (a
-//!   lazy entry is judged by the class its handle carries). `Components` declared as an array of objects, else
-//!   `VmError::Script`. The game re-reads the array at each step, and the VM's iterators hand over a list taken at the
-//!   call. So the iterator keeps a copy of `Components` and compares it after each body (the VM's iterator guard, the
-//!   hub's correction on #785): a body that changed it is [`COMPONENTS_CHANGED`] (`NotRead`), marked "stopped after
-//!   partial writes" (the body wrote). On the slice the body never runs (the pickup has no `WaypointComponent`).
-//! - **`MakeNoise(Loudness, NoiseType)`** (3.4): nothing (it does nothing in this build).
-//! - **`IsUsingVehicle(bCheckDrivenVehicle)`** (3.5): no `Pawn`: false. A pawn whose first native class is
-//!   `WillowGame.WillowPlayerPawn`, `WillowGame.WillowPawn` or `GearboxFramework.GearboxPawn`: false, unless the flag is
-//!   set with a `DrivenVehicle`, which is [`VEHICLE_ANSWER`] (`NotRead`: a vehicle's body was not read). Any other first
-//!   native class: [`PAWN_ANSWER`] (`NotRead`). `Pawn` and `DrivenVehicle` declared as objects, else `VmError::Script`;
-//!   a pawn the store has not loaded is [`NOT_LOADED`] (`NotRead`). It replaces `ow-combat`'s `NotRead` for this key.
-//! - **`SetOwner(NewOwner)`** (3.7): `ow_world::actors::set_owner`'s rule, then, when that ran to its end, the two
-//!   steps it leaves out: the owner-visibility refresh, then `bNetDirty`. The refresh: each primitive component (by the
-//!   class table, `Engine.PrimitiveComponent` or below) in the actor's `AllComponents` with `bOnlyOwnerSee` or
-//!   `bOwnerNoSee` set, or every primitive component when the actor's `bOnlyOwnerSee` is set, gets the deferred
-//!   reattach (`component_setters`: its owner and scene refusals, then `bNeedsReattach`). The "marked" flag is by fit
-//!   `bNeedsReattach`. **Planned before the first write**: the declarations (`AllComponents`, the three flags,
-//!   `bNetDirty`, the reattach's fields) and every reattach refusal, only when the owner would change. After
-//!   `LostChild` and `GainedChild` (script) the plan is made again on the state they left (the hub's correction on
-//!   #785): a different set of components is [`REFRESH_CHANGED`] (`NotRead`), and the plan's own refusals then stand.
-//!   A refusal after the first write carries the "stopped after partial writes" prefix (#518's counters).
+//! - **`ComponentList(BaseClass, out Component)`** (3.3 / AT1): a None class iterates nothing; otherwise each non-None
+//!   entry of the resident actor's scalar `Components` (array of objects) whose class is `BaseClass` or below it, in
+//!   array order, by the class table only. The game re-reads `Components` live by index on each step, while `ow-vm`'s
+//!   snapshot `IteratorResult` API takes a list at call time; the iterator guard detects a body mutating `Components`
+//!   and stops with `NotPorted` ([`COMPONENTS_CHANGED`], marked `after_partial_writes`).
+//! - **`MakeNoise(Loudness, NoiseType)`** (3.4): exact no-op.
+//! - **`IsUsingVehicle(bCheckDrivenVehicle)`** (3.5 / AT2–AT4): exhaustive across all 21 cooked `Pawn` subclasses (11
+//!   non-`Vehicle` return false, 10 `Engine.Vehicle` subclasses return true). No `Pawn`: false. Unloaded, failed, or
+//!   slotless `Pawn`: `NotPorted` ([`NOT_LOADED`]). If `Pawn` is an `Engine.Vehicle` (or subclass): true without
+//!   reading `DrivenVehicle`. Else with scalar `DrivenVehicle` declared as an object: if `bCheckDrivenVehicle` is true
+//!   and `DrivenVehicle` is non-None, returns whether `DrivenVehicle` is an `Engine.Vehicle` (by heap class chain,
+//!   without loading `DrivenVehicle`'s slots); else false.
+//! - **`SetOwner(NewOwner)`** (3.7 / AT5–AT6): `ow_world::actors::set_owner`'s rule, then when it completes, live
+//!   post-event owner-visibility refresh on `AllComponents` (no pre-event snapshot comparison: changes made by
+//!   `LostChild`/`GainedChild` to `AllComponents` or visibility flags are applied live), followed by `bNetDirty = true`.
+//!   For each non-None `Engine.PrimitiveComponent` (or subclass) in `AllComponents` when `actor.bOnlyOwnerSee`,
+//!   `comp.bOnlyOwnerSee`, or `comp.bOwnerNoSee` is set, inline `BeginDeferredReattach` sets `comp.bNeedsReattach =
+//!   true`: when `comp.Owner` is None it stops with `NotPorted` ([`DEFERRED_REATTACH_QUEUE`], global deferred-reattach
+//!   list not ported; `comp.Scene` is never read); when `comp.Owner` is non-None, an unloaded/slotless owner stops with
+//!   `NotPorted` ([`REATTACH_OWNER_NOT_LOADED`]) and a non-default live owner with `bStatic` or `bTickIsDisabled` and
+//!   `!bDeleteMe` stops with `NotPorted` ([`REATTACH_OWNER`], immediate `UpdateComponentsInternal(false)` not ported).
+//!   Pre-write schema/preflight runs before `set_owner_completed`; any refusal after the first write carries
+//!   `after_partial_writes`.
 
 use std::rc::Rc;
 
-use ow_core::NotYet;
-use ow_object::ids::{ClassId, ObjRef};
+use ow_core::{DetSet, NotYet};
+use ow_object::heap::Origin;
+use ow_object::ids::{ClassId, ObjRef, PropAddr, PropId};
 use ow_object::layout::PropKind;
 use ow_object::value::Value;
 use ow_vm::api::{IteratorFn, IteratorResult, NativeCall, NativeFn, Vm};
 use ow_vm::error::VmError;
 
-use super::component_setters::{REATTACH_FIELDS, Slots, Want, bad, bool_of, object_of, reattach_check, schemas, write};
+use super::component_setters::{REATTACH_OWNER, REATTACH_OWNER_NOT_LOADED, bad, bool_of, object_of};
 
-/// The record of the rules.
+/// The original record of the rules.
 pub const RECORD: &str = "docs/verification/NATIVE_UPDATE_AMMO_COUNTS_AND_TAKE.md";
+/// The gaps record closing all 6 `NotRead` paths in this module.
+pub const GAPS_RECORD: &str = "docs/verification/NATIVE_GESTALT_AND_ACTOR_TAKE_GAPS.md (section 3)";
 /// The native keys.
 pub const COMPONENT_LIST: &str = "Actor.ComponentList(class,object)";
 pub const MAKE_NOISE: &str = "Actor.MakeNoise(float,name)";
 pub const IS_USING_VEHICLE: &str = "Controller.IsUsingVehicle(bool)";
 pub const SET_OWNER: &str = "Actor.SetOwner(object)";
-/// `IsUsingVehicle`'s refusals.
-pub const VEHICLE_ANSWER: &str = "Controller.IsUsingVehicle: the driven vehicle's own answer";
-pub const PAWN_ANSWER: &str = "Controller.IsUsingVehicle: the vehicle answer of";
+/// `IsUsingVehicle`'s host residency boundary refusal (AT2).
 pub const NOT_LOADED: &str = "Controller.IsUsingVehicle: a pawn the store has not loaded (a load is a write)";
-/// The pawn classes whose vehicle virtual answers none.
-pub const ON_FOOT: [&str; 3] = ["WillowGame.WillowPlayerPawn", "WillowGame.WillowPawn", "GearboxFramework.GearboxPawn"];
-const PRIMITIVE: &str = "Engine.PrimitiveComponent";
-/// `ComponentList`'s refusal for a loop body that changed `Components`.
+/// `IsUsingVehicle`'s controller residency boundary refusal.
+pub const CONTROLLER_NOT_LOADED: &str = "Controller.IsUsingVehicle: a controller the store has not loaded (a load is a write)";
+/// `ComponentList`'s actor residency boundary refusal.
+pub const COMPONENT_LIST_NOT_LOADED: &str = "Actor.ComponentList: an actor the store has not loaded (a load is a write)";
+/// `ComponentList`'s refusal for a loop body that changed `Components` under snapshot iteration (AT1).
 pub const COMPONENTS_CHANGED: &str = "ComponentList: the loop body changed Components";
-/// `SetOwner`'s refusal when the owner events changed which components the refresh reattaches.
-pub const REFRESH_CHANGED: &str = "Actor.SetOwner: LostChild or GainedChild changed the owner-visibility refresh";
+/// `SetOwner`'s residency refusals.
+pub const ACTOR_NOT_LOADED: &str = "Actor.SetOwner: an actor the store has not loaded (a load is a write)";
+pub const COMPONENT_NOT_LOADED: &str = "Actor.SetOwner: a component the store has not loaded (a load is a write)";
+/// `SetOwner`'s unported global deferred-reattach queue when `comp.Owner == None` (AT6).
+pub const DEFERRED_REATTACH_QUEUE: &str =
+    "Actor.SetOwner: BeginDeferredReattach on an ownerless component (world deferred-reattach list not ported)";
 
-fn read(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<Value, VmError> {
-    Slots::of(o).required(vm, name, what)
+const PRIMITIVE: &str = "Engine.PrimitiveComponent";
+const VEHICLE: &str = "Engine.Vehicle";
+
+/// `o` resident without loading: unloaded, failed, or slotless/no-layout stops with `NotPorted`.
+fn resident(vm: &Vm, o: ObjRef, what_msg: &'static str) -> Result<(), VmError> {
+    let x = vm.space.heap.get(o)?;
+    let slotless = vm.space.classes.get_layout(x.class).map_or(true, |l| x.slots.len() < l.slot_count() as usize);
+    if vm.defs.is_unloaded(&vm.space, o) || vm.defs.is_failed(&vm.space, o) || slotless {
+        return Err(NotYet::not_ported(what_msg, GAPS_RECORD).into());
+    }
+    Ok(())
 }
 
-fn is_a(vm: &Vm, class: ClassId, path: &str) -> bool {
-    vm.space.classes.by_path(path).is_some_and(|b| vm.space.classes.is_child_of(class, b))
+fn is_a_checked(vm: &Vm, class: ClassId, path: &str, what: &str) -> Result<bool, VmError> {
+    let mut cursor = Some(class);
+    let mut steps = 0;
+    while let Some(c) = cursor.filter(|_| steps < 256) {
+        steps += 1;
+        let Some(layout) = vm.space.classes.get_layout(c) else {
+            return Err(NotYet::not_read(
+                format!("{what}: class {c:?} has no layout (ancestry to {path} unknown)"),
+                GAPS_RECORD,
+            )
+            .into());
+        };
+        if layout.path().as_str().eq_ignore_ascii_case(path) {
+            return Ok(true);
+        }
+        if !layout.is_defined() {
+            return Err(NotYet::not_read(
+                format!(
+                    "{what}: class {} layout is not defined (ancestry to {path} unknown)",
+                    layout.path().as_str()
+                ),
+                GAPS_RECORD,
+            )
+            .into());
+        }
+        cursor = layout.super_class();
+    }
+    Ok(false)
 }
 
-/// `name` on `o` declared as an array of objects, its entries (None kept), else a data error.
+fn is_child_of_checked(vm: &Vm, class: ClassId, base: ClassId, what: &str) -> Result<bool, VmError> {
+    if vm.space.classes.is_child_of(class, base) {
+        return Ok(true);
+    }
+    let mut cursor = Some(class);
+    let mut steps = 0;
+    while let Some(c) = cursor.filter(|_| steps < 256) {
+        steps += 1;
+        let Some(layout) = vm.space.classes.get_layout(c) else {
+            return Err(NotYet::not_read(
+                format!("{what}: class {c:?} has no layout"),
+                GAPS_RECORD,
+            )
+            .into());
+        };
+        if !layout.is_defined() {
+            return Err(NotYet::not_read(
+                format!("{what}: class {} layout is not defined", layout.path().as_str()),
+                GAPS_RECORD,
+            )
+            .into());
+        }
+        cursor = layout.super_class();
+    }
+    Ok(false)
+}
+
+/// Scalar (`array_dim == 1`) property declaration `name` on `o`: its `PropId` and declared `PropKind`.
+fn decl_scalar(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<(PropId, PropKind), VmError> {
+    let class = vm.space.heap.get(o)?.class;
+    let p = vm
+        .space
+        .prop(class, name)
+        .ok_or_else(|| bad(what, format!("{} declares no {name}", ow_attr::eval::class_path(&vm.space, o))))?;
+    let d = vm
+        .space
+        .classes
+        .decl(p)
+        .ok_or_else(|| bad(what, format!("{name} has no declaration")))?;
+    if d.array_dim != 1 {
+        return Err(bad(what, format!("{name} is a fixed array of {}, not a scalar property", d.array_dim)));
+    }
+    Ok((p, d.kind.clone()))
+}
+
+/// Scalar (`array_dim == 1`) property `name` on `o`: validates declaration, refuses skipped/inherited decode marks
+/// with `NotYet { NotRead }`, and returns its `PropId`, declared `PropKind`, and current value.
+fn read_scalar(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<(PropId, PropKind, Value), VmError> {
+    let (p, kind) = decl_scalar(vm, o, name, what)?;
+    if vm.defs.is_skipped_or_inherited(&vm.space, o, p) {
+        return Err(NotYet::not_read(
+            format!("{what}: {}.{name} was skipped during decode", ow_attr::eval::class_path(&vm.space, o)),
+            GAPS_RECORD,
+        )
+        .into());
+    }
+    Ok((p, kind, vm.space.read(o, PropAddr::scalar(p))?.clone()))
+}
+
+fn decl_bool_scalar(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<PropId, VmError> {
+    match decl_scalar(vm, o, name, what)? {
+        (p, PropKind::Bool) => Ok(p),
+        (_, kind) => Err(bad(what, format!("{name} is declared as {}, not a bool", kind.kind_name()))),
+    }
+}
+
+fn bool_scalar(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<bool, VmError> {
+    match read_scalar(vm, o, name, what)? {
+        (_, PropKind::Bool, Value::Bool(b)) => Ok(b),
+        (_, kind, _) => Err(bad(what, format!("{name} is declared as {}, not a bool", kind.kind_name()))),
+    }
+}
+
+fn object_scalar(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<Option<ObjRef>, VmError> {
+    match read_scalar(vm, o, name, what)? {
+        (_, PropKind::Object { .. }, Value::Object(x)) => Ok(x),
+        (_, kind, _) => Err(bad(what, format!("{name} is declared as {}, not an object", kind.kind_name()))),
+    }
+}
+
+fn write_bool_scalar(vm: &mut Vm, o: ObjRef, name: &str, value: bool, what: &str) -> Result<(), VmError> {
+    let p = decl_bool_scalar(vm, o, name, what)?;
+    vm.space.write(o, PropAddr::scalar(p), Value::Bool(value))?;
+    Ok(())
+}
+
+/// Scalar `name` on `o` declared as an array of objects, its entries (None kept), else a data error.
 fn objects(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<Vec<Option<ObjRef>>, VmError> {
-    match super::component_setters::declared(vm, o, name, what)? {
+    let (_, kind, v) = read_scalar(vm, o, name, what)?;
+    match kind {
         PropKind::Array(inner) if matches!(*inner, PropKind::Object { .. }) => {}
         other => return Err(bad(what, format!("{name} is declared as {}, not an array of objects", other.kind_name()))),
     }
-    let v = read(vm, o, name, what)?;
-    v.elements().unwrap_or(&[]).iter().map(|e| object_of(e, what)).collect()
+    let items = v.elements().ok_or_else(|| bad(what, format!("{name} holds {}, not an array", v.kind_name())))?;
+    items.iter().map(|e| object_of(e, what)).collect()
 }
 
-/// `ComponentList` (module documentation).
+/// `ComponentList` (module documentation, AT1).
 fn component_list() -> IteratorFn {
     Rc::new(|c: &mut NativeCall<'_>| {
         const WHAT: &str = "Actor.ComponentList";
@@ -92,17 +221,19 @@ fn component_list() -> IteratorFn {
             return Ok(IteratorResult::new(1, Vec::new()));
         };
         let vm: &Vm = c.vm;
+        resident(vm, actor, COMPONENT_LIST_NOT_LOADED)?;
         let copy = objects(vm, actor, "Components", WHAT)?;
         let mut items = Vec::new();
         for entry in copy.iter().flatten() {
             let class = vm.space.heap.get(*entry)?.class;
-            if vm.space.classes.is_child_of(class, base) {
+            if is_child_of_checked(vm, class, base, WHAT)? {
                 items.push(Value::Object(Some(*entry)));
             }
         }
         let guard: ow_vm::api::IteratorGuard = Rc::new(move |vm: &Vm| {
+            resident(vm, actor, COMPONENT_LIST_NOT_LOADED)?;
             if objects(vm, actor, "Components", WHAT)? != copy {
-                return Err(NotYet::not_read(COMPONENTS_CHANGED, RECORD).after_partial_writes().into());
+                return Err(NotYet::not_ported(COMPONENTS_CHANGED, GAPS_RECORD).after_partial_writes().into());
             }
             Ok(())
         });
@@ -110,78 +241,117 @@ fn component_list() -> IteratorFn {
     })
 }
 
-/// `IsUsingVehicle` (module documentation). Reads only.
+/// `IsUsingVehicle` (module documentation, AT2–AT4). Reads only.
 fn is_using_vehicle(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     const WHAT: &str = "Controller.IsUsingVehicle";
     let controller = c.this.ok_or_else(|| bad(WHAT, "called without a controller"))?;
     let check_driven = bool_of(c.arg(0)?, "bCheckDrivenVehicle", WHAT)?;
     let vm: &Vm = c.vm;
-    schemas(vm, controller, &[("Pawn", Want::Object)], WHAT)?;
-    let Some(pawn) = object_of(&read(vm, controller, "Pawn", WHAT)?, WHAT)? else {
+    resident(vm, controller, CONTROLLER_NOT_LOADED)?;
+    let Some(pawn) = object_scalar(vm, controller, "Pawn", WHAT)? else {
         return Ok(Value::Bool(false));
     };
-    if crate::touch_trace::is_unloaded(vm, pawn) || vm.defs.is_failed(&vm.space, pawn) {
-        return Err(NotYet::not_read(NOT_LOADED, RECORD).into());
+    let pawn_class = vm.space.heap.get(pawn)?.class;
+    if is_a_checked(vm, pawn_class, VEHICLE, WHAT)? {
+        return Ok(Value::Bool(true));
     }
-    let class = vm.space.heap.get(pawn)?.class;
-    let native = super::render_hooks::first_native(vm, class);
-    if !native.as_deref().is_some_and(|n| ON_FOOT.iter().any(|p| n.eq_ignore_ascii_case(p))) {
-        let named = native.unwrap_or_else(|| ow_attr::eval::class_path(&vm.space, pawn));
-        return Err(NotYet::not_read(format!("{PAWN_ANSWER} {named}"), RECORD).into());
-    }
-    schemas(vm, pawn, &[("DrivenVehicle", Want::Object)], WHAT)?;
-    if check_driven && object_of(&read(vm, pawn, "DrivenVehicle", WHAT)?, WHAT)?.is_some() {
-        return Err(NotYet::not_read(VEHICLE_ANSWER, RECORD).into());
+    resident(vm, pawn, NOT_LOADED)?;
+    let driven = object_scalar(vm, pawn, "DrivenVehicle", WHAT)?;
+    if check_driven
+        && let Some(dv) = driven
+    {
+        let dv_class = vm.space.heap.get(dv)?.class;
+        return Ok(Value::Bool(is_a_checked(vm, dv_class, VEHICLE, WHAT)?));
     }
     Ok(Value::Bool(false))
 }
 
-/// The components `SetOwner`'s refresh reattaches (module documentation), each checked by the deferred reattach's
-/// preflight. Reads only.
+/// Inline `BeginDeferredReattach` preflight for `Actor.SetOwner`'s owner-visibility refresh (section 3.4 / AT6).
+/// Does not inspect `comp.Scene`. Reads only.
+fn set_owner_reattach_check(vm: &Vm, component: ObjRef, what: &str) -> Result<(), VmError> {
+    let _ = decl_bool_scalar(vm, component, "bNeedsReattach", what)?;
+    let Some(comp_owner) = object_scalar(vm, component, "Owner", what)? else {
+        return Err(NotYet::not_ported(DEFERRED_REATTACH_QUEUE, GAPS_RECORD).into());
+    };
+    resident(vm, comp_owner, REATTACH_OWNER_NOT_LOADED)?;
+    let b_static = bool_scalar(vm, comp_owner, "bStatic", what)?;
+    let b_tick_disabled = bool_scalar(vm, comp_owner, "bTickIsDisabled", what)?;
+    let b_delete_me = bool_scalar(vm, comp_owner, "bDeleteMe", what)?;
+    let is_default = matches!(vm.space.heap.get(comp_owner)?.origin, Origin::Default { .. });
+    if (b_static || b_tick_disabled) && !b_delete_me && !is_default {
+        return Err(NotYet::not_ported(REATTACH_OWNER, GAPS_RECORD).into());
+    }
+    Ok(())
+}
+
+/// The components `SetOwner`'s owner-visibility refresh reattaches (module documentation), each checked by
+/// [`set_owner_reattach_check`]. Reads only.
 fn refresh_plan(vm: &Vm, actor: ObjRef) -> Result<Vec<ObjRef>, VmError> {
     const WHAT: &str = "Actor.SetOwner";
-    schemas(vm, actor, &[("bOnlyOwnerSee", Want::Bool), ("bNetDirty", Want::Bool)], WHAT)?;
-    let all = bool_of(&read(vm, actor, "bOnlyOwnerSee", WHAT)?, "bOnlyOwnerSee", WHAT)?;
+    let all = bool_scalar(vm, actor, "bOnlyOwnerSee", WHAT)?;
+    let _ = decl_bool_scalar(vm, actor, "bNetDirty", WHAT)?;
     let mut planned = Vec::new();
     for component in objects(vm, actor, "AllComponents", WHAT)?.into_iter().flatten() {
         let class = vm.space.heap.get(component)?.class;
-        if !is_a(vm, class, PRIMITIVE) {
+        if !is_a_checked(vm, class, PRIMITIVE, WHAT)? {
             continue;
         }
-        schemas(vm, component, &[("bOnlyOwnerSee", Want::Bool), ("bOwnerNoSee", Want::Bool)], WHAT)?;
-        let own = |name: &str| -> Result<bool, VmError> { bool_of(&read(vm, component, name, WHAT)?, name, WHAT) };
-        if !(all || own("bOnlyOwnerSee")? || own("bOwnerNoSee")?) {
+        resident(vm, component, COMPONENT_NOT_LOADED)?;
+        let only_owner = bool_scalar(vm, component, "bOnlyOwnerSee", WHAT)?;
+        let owner_no = bool_scalar(vm, component, "bOwnerNoSee", WHAT)?;
+        if !(all || only_owner || owner_no) {
             continue;
         }
-        schemas(vm, component, &REATTACH_FIELDS, WHAT)?;
-        reattach_check(vm, Slots::of(component), WHAT)?;
+        set_owner_reattach_check(vm, component, WHAT)?;
         planned.push(component);
     }
     Ok(planned)
 }
 
-/// `SetOwner` (module documentation).
+/// `SetOwner` (module documentation, AT5–AT6).
 fn set_owner_native(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     const WHAT: &str = "Actor.SetOwner";
     let actor = c.this.ok_or_else(|| bad(WHAT, "called without an actor"))?;
     let owner = object_of(c.arg(0)?, WHAT)?;
+    resident(c.vm, actor, ACTOR_NOT_LOADED)?;
+    let old = object_scalar(c.vm, actor, "Owner", WHAT)?;
+    let _ = bool_scalar(c.vm, actor, "bDeleteMe", WHAT)?;
+    if old == owner || crate::actors::is_destroyed(&c.vm.space, actor)? {
+        return Ok(Value::None);
+    }
+    if let Some(new) = owner {
+        let mut seen = DetSet::new();
+        let mut cursor = Some(new);
+        while let Some(cur) = cursor {
+            if cur == actor {
+                return Ok(Value::None);
+            }
+            if !seen.insert(cur) {
+                break;
+            }
+            resident(c.vm, cur, ACTOR_NOT_LOADED)?;
+            cursor = object_scalar(c.vm, cur, "Owner", WHAT)?;
+        }
+    }
+    if let Some(prev) = old {
+        resident(c.vm, prev, ACTOR_NOT_LOADED)?;
+    }
     if crate::actors::set_owner_is_noop(c.vm, actor, owner)? {
         return Ok(Value::None);
     }
-    let refresh = refresh_plan(c.vm, actor)?;
+    // Pre-write schema and reattach preflight before mutating `Owner` or firing `LostChild`/`GainedChild`.
+    let _pre_refresh = refresh_plan(c.vm, actor)?;
     let before = crate::pools::Counters::read(c.vm);
     let done = (|| -> Result<(), VmError> {
         if !crate::actors::set_owner_completed(c.vm, actor, owner)? {
             return Ok(());
         }
-        // The refresh on the state the owner events left: the same components, or the refusal.
-        if refresh_plan(c.vm, actor)? != refresh {
-            return Err(NotYet::not_read(REFRESH_CHANGED, RECORD).into());
+        // Live post-event refresh on the state `LostChild`/`GainedChild` left (section 3.4 / AT5).
+        let post_refresh = refresh_plan(c.vm, actor)?;
+        for component in post_refresh {
+            write_bool_scalar(c.vm, component, "bNeedsReattach", true, WHAT)?;
         }
-        for component in refresh {
-            write(c.vm, component, "bNeedsReattach", Value::Bool(true), WHAT)?;
-        }
-        write(c.vm, actor, "bNetDirty", Value::Bool(true), WHAT)
+        write_bool_scalar(c.vm, actor, "bNetDirty", true, WHAT)
     })();
     done.map_err(|e| crate::pools::after_counted_writes(c.vm, before, e))?;
     Ok(Value::None)
