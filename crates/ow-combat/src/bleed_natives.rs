@@ -997,7 +997,6 @@ pub(crate) fn commit_clear_all_status_effects(
             .write(plan.comp, PropAddr::scalar(plan.p_sounds), Value::array(Vec::new()))?;
     }
     // Commit step 2: OnDurationEnd behaviors and deduplicated NotifySkillEvent(41).
-    let had_active_steps = !plan.active_steps.is_empty();
     for step in plan.active_steps {
         if let Some(behaviors) = step.on_duration_end {
             ow_behavior::kernel::run::run_behaviors_counted(vm, &behaviors, plan.owner, None)?;
@@ -1006,17 +1005,18 @@ pub(crate) fn commit_clear_all_status_effects(
             vm.call(func_id, Some(mgr), args)?;
         }
     }
-    // Commit step 3 (§2.1 step 5): derive live ClearDenStats from post-callback ActiveStatusEffects and Owner
-    // so status effects removed or added by callbacks take effect accurately (any refusal wraps via partial writes).
-    if had_active_steps || plan.den_plan.is_some() {
+    // Commit step 3 (§2.1 step 5): derive live ClearDenStats directly from post-callback ActiveStatusEffects and
+    // Owner (not gated on the initial plan), so effects added or removed by earlier callbacks—including across pawns
+    // during ResetAI—properly decrement den stats before step 4 clears the array (any refusal wraps via partial writes).
+    let live_den_stats = live_den_stats_from_active_status_effects(vm, plan.comp, WHAT)?;
+    if !live_den_stats.is_empty() {
         let live_owner = read_opt_obj(vm, plan.comp, "Owner", WHAT)?;
-        if let Some(o) = live_owner {
+        if let Some(o) = live_owner
+            && is_a(vm, o, "WillowGame.WillowAIPawn")?
+        {
             resident(vm, o)?;
-            if is_a(vm, o, "WillowGame.WillowAIPawn")? {
-                let live_den_stats = live_den_stats_from_active_status_effects(vm, plan.comp, WHAT)?;
-                if let Some(live_den_plan) = preflight_remove_den_stats_for_ai_pawn(vm, o, &live_den_stats, WHAT)? {
-                    commit_remove_den_stats(vm, live_den_plan, WHAT)?;
-                }
+            if let Some(live_den_plan) = preflight_remove_den_stats_for_ai_pawn(vm, o, &live_den_stats, WHAT)? {
+                commit_remove_den_stats(vm, live_den_plan, WHAT)?;
             }
         }
     }

@@ -261,6 +261,8 @@ struct Fx {
     /// Optional mutation applied by `TestMutatingAspect.DenStatRemoved`:
     /// `(den_to_match, new_tracked_stat, den_for_new_aspect, replacement_aspect)`.
     aspect_mutations: Rc<RefCell<Vec<(ObjRef, Option<u8>, Option<ObjRef>)>>>,
+    /// Optional one-shot callback invoked by `TestMutatingAspect.DenStatRemoved`.
+    aspect_hook: Rc<RefCell<Option<Box<dyn FnMut(&mut Vm)>>>>,
     // Structs
     pool_ref_sid: StructId,
     hit_region_sid: StructId,
@@ -376,6 +378,7 @@ fn fx_with(mode: ParityMode, reg: fn(&mut Vm) -> Result<(), VmError>) -> Fx {
     let aspect_calls: Rc<RefCell<Vec<(ObjRef, Option<ObjRef>)>>> = Rc::new(RefCell::new(Vec::new()));
     let aspect_mutations: Rc<RefCell<Vec<(ObjRef, Option<u8>, Option<ObjRef>)>>> =
         Rc::new(RefCell::new(Vec::new()));
+    let aspect_hook: Rc<RefCell<Option<Box<dyn FnMut(&mut Vm)>>>> = Rc::new(RefCell::new(None));
     {
         let calls = aspect_calls.clone();
         let _ = vm
@@ -417,6 +420,7 @@ fn fx_with(mode: ParityMode, reg: fn(&mut Vm) -> Result<(), VmError>) -> Fx {
         )
         .unwrap();
         let muts = aspect_mutations.clone();
+        let hook_m = aspect_hook.clone();
         let calls_m = aspect_calls.clone();
         let _ = vm
             .find_method(aspect_mutating, "DenStatRemoved", None)
@@ -440,6 +444,10 @@ fn fx_with(mode: ParityMode, reg: fn(&mut Vm) -> Result<(), VmError>) -> Fx {
                     if let Some(asp) = new_aspect {
                         set(c.vm, den, "Aspect", Value::Object(Some(asp)))?;
                     }
+                }
+                let cb = hook_m.borrow_mut().take();
+                if let Some(mut f) = cb {
+                    f(c.vm);
                 }
                 Ok(Value::None)
             },
@@ -716,6 +724,7 @@ fn fx_with(mode: ParityMode, reg: fn(&mut Vm) -> Result<(), VmError>) -> Fx {
         aspect_mutating,
         aspect_calls,
         aspect_mutations,
+        aspect_hook,
         pool_ref_sid,
         hit_region_sid,
         active_effect_sid,
@@ -2104,4 +2113,113 @@ fn den_stat_removed_keeps_zero_shadows_preserves_step_limit_and_reset_ai_catches
         get(&mut x2.vm, p2.sc, "ActiveStatusEffects").unwrap(),
         Some(Value::array(vec![burn_row]))
     );
+}
+
+/// Sol r3 finding regression: when `ResetAI` preflights pawn 2 with an initially empty `ActiveStatusEffects`, and
+/// pawn 1's callback adds a tracked status effect to pawn 2 before pawn 2 commits, step 3 must still derive live
+/// `ClearDenStats` from pawn 2's live `ActiveStatusEffects` and decrement pawn 2's den before step 4 clears the array.
+#[test]
+fn reset_ai_cleans_live_den_stats_added_to_initially_empty_later_pawn_by_earlier_callback() {
+    let mut x = fx(ParityMode::Off);
+    let gi = make(&mut x.vm, x.game_info, "GI_CrossPawnDen");
+    let p1 = make_damaged_ai(&mut x, "CrossP1", false, true, false);
+    let p2 = make_damaged_ai(&mut x, "CrossP2", false, true, false);
+
+    let burn = make(&mut x.vm, x.status_effect_def, "CrossBurn");
+    set(&mut x.vm, burn, "StatusEffectType", Value::Byte(1)).unwrap(); // Burn -> EDenStat 2
+    let burn_row = make_active_effect(&mut x, Some(burn));
+
+    let den1 = make(&mut x.vm, x.pop_den, "CrossDen1");
+    set(&mut x.vm, den1, "TrackedStat", Value::Byte(2)).unwrap();
+    set(&mut x.vm, den1, "StatValue", Value::Int(2)).unwrap();
+    let den2 = make(&mut x.vm, x.pop_den, "CrossDen2");
+    set(&mut x.vm, den2, "TrackedStat", Value::Byte(2)).unwrap();
+    set(&mut x.vm, den2, "StatValue", Value::Int(5)).unwrap();
+
+    // Aspect on den1 whose DenStatRemoved callback adds a tracked Burn effect to p2 (initially empty!) and bumps den2
+    // from 5 -> 10, so step 3 must decrement den2 from 10 -> 9 before step 4 clears p2's ActiveStatusEffects.
+    let mut_aspect = make(&mut x.vm, x.aspect_mutating, "AddAspect");
+    set(&mut x.vm, den1, "Aspect", Value::Object(Some(mut_aspect))).unwrap();
+    let cb_ran = Rc::new(std::cell::Cell::new(false));
+    let cb_ran_clone = cb_ran.clone();
+    let p2_sc = p2.sc;
+    let row_for_cb = burn_row.clone();
+    *x.aspect_hook.borrow_mut() = Some(Box::new(move |vm| {
+        cb_ran_clone.set(true);
+        set(vm, p2_sc, "ActiveStatusEffects", Value::array(vec![row_for_cb.clone()])).unwrap();
+        set(vm, den2, "StatValue", Value::Int(10)).unwrap();
+    }));
+
+    population_master(&mut x.vm).unwrap().borrow_mut().set_opportunity(30, den1);
+    population_master(&mut x.vm).unwrap().borrow_mut().set_opportunity(31, den2);
+
+    set(&mut x.vm, p1.mind, "PopulationOpportunityIndex", Value::Int(30)).unwrap();
+    set(&mut x.vm, p1.sc, "Owner", Value::Object(Some(p1.pawn))).unwrap();
+    set(&mut x.vm, p1.sc, "ActiveStatusEffects", Value::array(vec![burn_row])).unwrap();
+
+    // p2 starts with an EMPTY ActiveStatusEffects array.
+    set(&mut x.vm, p2.mind, "PopulationOpportunityIndex", Value::Int(31)).unwrap();
+    set(&mut x.vm, p2.sc, "Owner", Value::Object(Some(p2.pawn))).unwrap();
+    set(&mut x.vm, p2.sc, "ActiveStatusEffects", Value::array(vec![])).unwrap();
+
+    let tl = targetable_list(&mut x.vm).unwrap();
+    tl.borrow_mut().register(p1.pawn);
+    tl.borrow_mut().register(p2.pawn);
+
+    x.vm.audit_native_shadows();
+    x.vm.call(x.f_reset_ai, Some(gi), vec![]).unwrap();
+    assert!(cb_ran.get(), "p1 DenStatRemoved callback must have executed");
+    assert!(x.vm.native_shadows().is_empty(), "zero native shadows");
+    assert_eq!(get(&mut x.vm, den1, "StatValue").unwrap(), Some(Value::Int(1)));
+    assert_eq!(
+        get(&mut x.vm, den2, "StatValue").unwrap(),
+        Some(Value::Int(9)),
+        "p2's den stat added by p1's callback must be decremented from 10 to 9 before step 4 clears ActiveStatusEffects"
+    );
+    assert_eq!(get(&mut x.vm, p2.sc, "ActiveStatusEffects").unwrap(), Some(Value::array(vec![])));
+    assert_eq!(get(&mut x.vm, p2.sc, "bStatusEffectsCleared").unwrap(), Some(Value::Bool(true)));
+
+    // Post-callback refusal on p2's newly added effect (unloaded den) must carry PARTIAL_WRITES.
+    let mut x2 = fx(ParityMode::Off);
+    let gi2 = make(&mut x2.vm, x2.game_info, "GI_CrossPawnPartial");
+    let q1 = make_damaged_ai(&mut x2, "CrossQ1", false, true, false);
+    let q2 = make_damaged_ai(&mut x2, "CrossQ2", false, true, false);
+    let burn2 = make(&mut x2.vm, x2.status_effect_def, "CrossBurn2");
+    set(&mut x2.vm, burn2, "StatusEffectType", Value::Byte(1)).unwrap();
+    let burn_row2 = make_active_effect(&mut x2, Some(burn2));
+    let qden1 = make(&mut x2.vm, x2.pop_den, "CrossQDen1");
+    set(&mut x2.vm, qden1, "TrackedStat", Value::Byte(2)).unwrap();
+    set(&mut x2.vm, qden1, "StatValue", Value::Int(2)).unwrap();
+    let unloaded_qden2 = stand_in(&mut x2.vm, x2.pop_den, "UnloadedQDen2");
+
+    let mut_asp2 = make(&mut x2.vm, x2.aspect_mutating, "AddAspect2");
+    set(&mut x2.vm, qden1, "Aspect", Value::Object(Some(mut_asp2))).unwrap();
+    let cb2_ran = Rc::new(std::cell::Cell::new(false));
+    let cb2_ran_clone = cb2_ran.clone();
+    let q2_sc = q2.sc;
+    let row_for_cb2 = burn_row2.clone();
+    *x2.aspect_hook.borrow_mut() = Some(Box::new(move |vm| {
+        cb2_ran_clone.set(true);
+        set(vm, q2_sc, "ActiveStatusEffects", Value::array(vec![row_for_cb2.clone()])).unwrap();
+    }));
+    population_master(&mut x2.vm).unwrap().borrow_mut().set_opportunity(32, qden1);
+    population_master(&mut x2.vm).unwrap().borrow_mut().set_opportunity(33, unloaded_qden2);
+    set(&mut x2.vm, q1.mind, "PopulationOpportunityIndex", Value::Int(32)).unwrap();
+    set(&mut x2.vm, q1.sc, "Owner", Value::Object(Some(q1.pawn))).unwrap();
+    set(&mut x2.vm, q1.sc, "ActiveStatusEffects", Value::array(vec![burn_row2])).unwrap();
+    set(&mut x2.vm, q2.mind, "PopulationOpportunityIndex", Value::Int(33)).unwrap();
+    set(&mut x2.vm, q2.sc, "Owner", Value::Object(Some(q2.pawn))).unwrap();
+    set(&mut x2.vm, q2.sc, "ActiveStatusEffects", Value::array(vec![])).unwrap();
+    let tl2 = targetable_list(&mut x2.vm).unwrap();
+    tl2.borrow_mut().register(q1.pawn);
+    tl2.borrow_mut().register(q2.pawn);
+
+    match x2.vm.call(x2.f_reset_ai, Some(gi2), vec![]) {
+        Err(VmError::NotYet(n)) => {
+            assert!(cb2_ran.get(), "q1 DenStatRemoved callback must have executed");
+            assert_eq!(n.missing, Missing::NotRead, "{n}");
+            assert!(n.what.starts_with(ow_core::notyet::PARTIAL_WRITES_PREFIX), "expected partial-writes prefix: {n}");
+        }
+        other => panic!("expected partial NotRead on unloaded live den, got {other:?}"),
+    }
 }
