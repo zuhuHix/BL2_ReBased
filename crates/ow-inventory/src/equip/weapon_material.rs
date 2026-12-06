@@ -7,8 +7,10 @@
 //! `2026-12-05-70`) alone; this lane did not read `local/analysis/`, Ghidra, or disassembly output.
 //! **Every rule is UNVERIFIED in the running game.** `ParityMode::Reference` binds nothing.
 //!
-//! Zero `NotRead` stops remain in this module:
+//! Residency/readiness and behavioral stops in this module:
 //! - Lazy/failed/short residency guards and unloaded class/CDO readiness guards are typed `NotPorted`.
+//! - Direct or inherited skipped decode properties (`DefStore::is_skipped_or_inherited`) and undefined mesh-class stubs
+//!   refuse write-free with `NotRead`.
 //! - `Weapon == None` and abstract `MaterialInstance` classes return `None` write-free (matching
 //!   `StaticAllocateObject` returning null on `"NotPackaged"` / `"Abstract"`).
 //! - `MaterialClass == None` and classes outside `Engine.MaterialInstance` are `VmError::Script`.
@@ -135,10 +137,24 @@ fn scalar_prop(vm: &Vm, class: ClassId, name: &str) -> Result<(PropId, PropKind)
     Ok((p, decl.kind.clone()))
 }
 
+/// Refuses write-free with `NotYet { NotRead }` when property `p` on `o` was skipped during package decode
+/// (directly or via archetype/CDO inheritance).
+fn checked_skip(vm: &Vm, o: ObjRef, p: PropId, name: &str) -> Result<(), VmError> {
+    if vm.defs.is_skipped_or_inherited(&vm.space, o, p) {
+        let class = vm.space.heap.get(o).map(|x| class_path(vm, x.class)).unwrap_or_default();
+        return Err(
+            NotYet::not_read(format!("BuildWeaponMaterial: {class}.{name} was skipped during decode"), RECORD_GAPS)
+                .into(),
+        );
+    }
+    Ok(())
+}
+
 /// Scalar field `name` of the resident `o`, by name, with its declared kind.
 fn object_field(vm: &Vm, o: ObjRef, name: &str) -> Result<(PropKind, Value), VmError> {
     let class = vm.space.heap.get(o)?.class;
     let (p, kind) = scalar_prop(vm, class, name)?;
+    checked_skip(vm, o, p, name)?;
     Ok((kind, vm.space.read(o, PropAddr::scalar(p))?.clone()))
 }
 
@@ -203,21 +219,27 @@ pub(super) fn default_built(vm: &Vm, c: ClassId) -> bool {
 
 /// `SkeletalMeshComponent.GetMaterial(0)` fallback (`NATIVE_NAV_POINTS_AND_WEAPON_MATERIAL_GAPS.md` §4.1 step 4).
 fn fallback_mesh_material(vm: &Vm, mesh_comp: ObjRef) -> Result<Option<ObjRef>, VmError> {
-    resident(vm, mesh_comp)?;
     let mesh_class = vm.space.heap.get(mesh_comp)?.class;
+    if !vm.space.classes.get_layout(mesh_class).is_some_and(|l| l.is_defined()) {
+        return Err(NotYet::not_read(
+            format!("BuildWeaponMaterial: Mesh class {} has an undefined layout", class_path(vm, mesh_class)),
+            RECORD_GAPS,
+        )
+        .into());
+    }
     if !derives_from_path(vm, mesh_class, SKELETAL_MESH_COMPONENT) {
         if derives_from_path(vm, mesh_class, MESH_COMPONENT) {
             return Err(NotYet::not_ported(NON_SKELETAL_MESH, RECORD_GAPS).into());
         }
         return Err(bad(WHAT, format!("Mesh is {}, not a MeshComponent", class_path(vm, mesh_class))));
     }
+    resident(vm, mesh_comp)?;
     let own = object_array_of(vm, mesh_comp, "Materials")?;
-    let skel_mesh = object_of(vm, mesh_comp, "SkeletalMesh")?;
     if let Some(Some(m)) = own.first() {
         resident(vm, *m)?;
         return Ok(Some(*m));
     }
-    let Some(skel_mesh) = skel_mesh else {
+    let Some(skel_mesh) = object_of(vm, mesh_comp, "SkeletalMesh")? else {
         return Ok(None);
     };
     resident(vm, skel_mesh)?;
@@ -389,6 +411,7 @@ fn plan_vector_params(
     collected: &[(Value, [f32; 4])],
 ) -> Result<Option<(PropId, Value)>, VmError> {
     let (prop, prop_kind, layout) = target_vector_layout(vm, class, kind)?;
+    checked_skip(vm, default_obj, prop, "VectorParameterValues")?;
     let list = vm.space.read(default_obj, PropAddr::scalar(prop))?;
     let mut entries = list
         .elements()
@@ -543,6 +566,7 @@ fn preflight(vm: &Vm, weapon: Option<ObjRef>, mesh: Option<ObjRef>, data: &Value
     let Some(weapon) = weapon else {
         return Ok(None);
     };
+    vm.space.heap.get(weapon)?;
     ready(vm, class, true)?;
     let default_obj = default_object(vm, class)
         .ok_or_else(|| VmError::from(NotYet::not_ported(class_not_ready(&class_path(vm, class)), RECORD_GAPS)))?;
@@ -562,6 +586,7 @@ fn preflight(vm: &Vm, weapon: Option<ObjRef>, mesh: Option<ObjRef>, data: &Value
         .heap
         .check_value(&vm.space.classes, &parent_kind, &Value::Object(parent))
         .map_err(|e| bad(WHAT, format!("Parent cannot hold the parent material: {e}")))?;
+    checked_skip(vm, default_obj, parent_prop, "Parent")?;
     let cdo_parent = vm.space.read(default_obj, PropAddr::scalar(parent_prop))?;
     let write_parent = match kind {
         InstanceKind::Constant | InstanceKind::TimeVarying => *cdo_parent != Value::Object(parent),

@@ -875,3 +875,221 @@ fn reference_binds_nothing() {
     let x = fx_with(ParityMode::Reference, false);
     assert!(!x.vm.has_native(KEY));
 }
+
+/// Direct and inherited skipped properties (`DefStore::is_skipped_or_inherited`) refuse write-free with
+/// `NotYet { NotRead }`, and `fallback_mesh_material` checks ancestry before residency and skips reading
+/// `SkeletalMesh` when `Materials[0]` is present.
+#[test]
+fn skipped_props_and_fallback_mesh_ancestry_order_refuse_write_free() {
+    use ow_defs::identity::IdentityPolicy;
+    use ow_package::testkit::{Export, PackageBuilder};
+
+    let mut p = PackageBuilder::new_empty();
+    let pkg_engine = p.add_import("Core", "Package", 0, "Engine");
+    let pkg_willow = p.add_import("Core", "Package", 0, "WillowGame");
+    let cls_wtype = p.add_import("Core", "Class", pkg_willow, "WeaponTypeDefinition");
+    let cls_mat_part = p.add_import("Core", "Class", pkg_willow, "WeaponPartDefinition");
+    let cls_skel_comp = p.add_import("Core", "Class", pkg_engine, "SkeletalMeshComponent");
+    let cls_static_comp = p.add_import("Core", "Class", pkg_engine, "StaticMeshComponent");
+    let cls_obj = p.add_import("Core", "Class", pkg_engine, "ToyNotMI");
+    let none = p.none();
+
+    // Direct + inherited skipped MaterialClass on WeaponTypeDefinition.
+    let mut wt_arch_body = 0i32.to_le_bytes().to_vec();
+    wt_arch_body.extend(p.tag("MaterialClass", "IntProperty", &[0u8; 8]));
+    wt_arch_body.extend_from_slice(&none);
+    let wt_arch = p.add_export(cls_wtype, "WT_DirectSkip", wt_arch_body);
+
+    let mut wt_child_body = 0i32.to_le_bytes().to_vec();
+    wt_child_body.extend_from_slice(&none);
+    let mut wt_child = Export::new(cls_wtype, "WT_InheritedSkip", wt_child_body);
+    wt_child.archetype = wt_arch;
+    p.add_export_with(wt_child);
+
+    // Direct + inherited skipped MaterialVectorParameterValues on WeaponPartDefinition.
+    let mut part_arch_body = 0i32.to_le_bytes().to_vec();
+    part_arch_body.extend(p.tag("MaterialVectorParameterValues", "IntProperty", &[0u8; 8]));
+    part_arch_body.extend_from_slice(&none);
+    let part_arch = p.add_export(cls_mat_part, "Part_DirectSkip", part_arch_body);
+
+    let mut part_child_body = 0i32.to_le_bytes().to_vec();
+    part_child_body.extend_from_slice(&none);
+    let mut part_child = Export::new(cls_mat_part, "Part_InheritedSkip", part_child_body);
+    part_child.archetype = part_arch;
+    p.add_export_with(part_child);
+
+    // SkeletalMeshComponent with skipped SkeletalMesh (to verify Materials[0] wins without reading SkeletalMesh).
+    let mut skel_skip_body = 0i32.to_le_bytes().to_vec();
+    skel_skip_body.extend(p.tag("SkeletalMesh", "IntProperty", &[0u8; 8]));
+    skel_skip_body.extend_from_slice(&none);
+    p.add_export(cls_skel_comp, "Skel_SkippedMesh", skel_skip_body);
+
+    // Unloaded non-skeletal StaticMeshComponent and non-MeshComponent Object handles.
+    let mut empty_body = 0i32.to_le_bytes().to_vec();
+    empty_body.extend_from_slice(&none);
+    p.add_export(cls_static_comp, "LazyStaticMesh", empty_body.clone());
+    p.add_export(cls_obj, "LazyNonMesh", empty_body);
+    let extra = p.build();
+
+    let dir = std::env::temp_dir().join(format!("ow-inv-wmat-skip-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let defs = DefStore::from_synthetic(
+        &dir,
+        &[
+            ("Engine.upk", engine().as_slice()),
+            ("WillowGame.upk", willow(false).as_slice()),
+            ("GD_SkipWMat.upk", extra.as_slice()),
+        ],
+        IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+    )
+    .unwrap();
+    let mut vm = Vm::new(ObjectSpace::new(), defs, Rc::new(AttributeSystem::new_empty()), ParityMode::Off);
+    for c in [
+        "Engine.MaterialInterface",
+        "Engine.MaterialInstance",
+        "Engine.MaterialInstanceConstant",
+        "Engine.ToyMIC",
+        "Engine.ToyNotMI",
+        "Engine.MeshComponent",
+        "Engine.SkeletalMesh",
+        "Engine.SkeletalMeshComponent",
+        "Engine.StaticMeshComponent",
+        "WillowGame.WeaponTypeDefinition",
+        "WillowGame.WeaponPartDefinition",
+        "WillowGame.WillowWeapon",
+    ] {
+        vm.find_class(c).unwrap();
+    }
+    vm.defs.class_default(&mut vm.space, "Engine.ToyMIC").unwrap();
+    register(&mut vm).unwrap();
+
+    let find = |vm: &mut Vm, path: &str| {
+        vm.defs
+            .find(&mut vm.space, &ow_core::ObjectPath::parse(path).unwrap())
+            .unwrap()
+            .unwrap()
+    };
+    let load = |vm: &mut Vm, path: &str| {
+        let h = find(vm, path);
+        vm.defs.load(&mut vm.space, h).unwrap()
+    };
+
+    let wt_direct = load(&mut vm, "GD_SkipWMat.WT_DirectSkip");
+    let wt_inherited = load(&mut vm, "GD_SkipWMat.WT_InheritedSkip");
+    let part_direct = load(&mut vm, "GD_SkipWMat.Part_DirectSkip");
+    let part_inherited = load(&mut vm, "GD_SkipWMat.Part_InheritedSkip");
+    let skel_skip = load(&mut vm, "GD_SkipWMat.Skel_SkippedMesh");
+    let static_cls = vm.find_class("Engine.StaticMeshComponent").unwrap();
+    let lazy_static = vm
+        .space
+        .alloc_stand_in(static_cls, "LazyStaticMesh", Origin::Resource { package: 0, index: 901 })
+        .unwrap();
+    let wt_cls = vm.find_class("WillowGame.WeaponTypeDefinition").unwrap();
+    let lazy_obj = vm
+        .space
+        .alloc_stand_in(wt_cls, "LazyNonMesh", Origin::Resource { package: 0, index: 902 })
+        .unwrap();
+    assert!(resident(&vm, lazy_static).is_err(), "precondition: lazy_static is non-resident");
+    assert!(resident(&vm, lazy_obj).is_err(), "precondition: lazy_obj is non-resident");
+
+    let w_cls = vm.find_class("WillowGame.WillowWeapon").unwrap();
+    let weapon = vm.space.alloc(w_cls, "Gun", None, Origin::Runtime).unwrap();
+    let good_wt = vm.space.alloc(wt_cls, "GoodWT", None, Origin::Runtime).unwrap();
+    let mic_cls = vm.find_class("Engine.ToyMIC").unwrap();
+    let p_mc = vm.space.prop(wt_cls, "MaterialClass").unwrap();
+    vm.space.write(good_wt, PropAddr::scalar(p_mc), Value::Class(Some(mic_cls))).unwrap();
+    let mat_cls = vm.find_class("Engine.MaterialInterface").unwrap();
+    let mat0 = vm.space.alloc(mat_cls, "Mat0", None, Origin::Runtime).unwrap();
+
+    let wdd_ty = vm.space.classes.struct_by_path("WillowGame.WillowWeapon.WeaponDefinitionData").unwrap();
+    let make_data = |vm: &Vm, pairs: &[(&str, Option<ObjRef>)]| {
+        let mut v = vm.space.classes.struct_layout(wdd_ty).unwrap().zero().clone();
+        let layout = vm.space.classes.struct_layout(wdd_ty).unwrap();
+        let s = v.struct_mut().unwrap();
+        for (name, obj) in pairs {
+            let id = vm.space.names.find(name).unwrap();
+            let (idx, _) = layout.field(id).unwrap();
+            s.fields[idx as usize] = Value::Object(*obj);
+        }
+        v
+    };
+    let call_fn = vm.find_method(w_cls, "BuildWeaponMaterial", None).unwrap().unwrap();
+
+    // 1. Direct + inherited skipped MaterialClass refuse write-free with NotYet { NotRead }.
+    for (label, wt) in [("direct", wt_direct), ("inherited", wt_inherited)] {
+        let m0 = marks(&vm);
+        let data = make_data(&vm, &[("WeaponTypeDefinition", Some(wt))]);
+        let err = vm
+            .call(call_fn, Some(weapon), vec![Value::Object(Some(weapon)), Value::Object(None), data])
+            .unwrap_err();
+        assert!(
+            matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead && !ow_core::notyet::is_partial_writes(&n.what)),
+            "{label} skipped MaterialClass: {err:?}"
+        );
+        assert_eq!(marks(&vm), m0);
+    }
+
+    // 2. Direct + inherited skipped MaterialVectorParameterValues refuse write-free with NotYet { NotRead }.
+    for (label, part) in [("direct", part_direct), ("inherited", part_inherited)] {
+        let m0 = marks(&vm);
+        let data = make_data(&vm, &[("WeaponTypeDefinition", Some(good_wt)), ("BodyPartDefinition", Some(part))]);
+        let err = vm
+            .call(call_fn, Some(weapon), vec![Value::Object(Some(weapon)), Value::Object(None), data])
+            .unwrap_err();
+        assert!(
+            matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead && !ow_core::notyet::is_partial_writes(&n.what)),
+            "{label} skipped MaterialVectorParameterValues: {err:?}"
+        );
+        assert_eq!(marks(&vm), m0);
+    }
+
+    // 3. FallbackMeshComp ancestry before residency: non-resident StaticMeshComponent -> NON_SKELETAL_MESH;
+    //    non-resident non-MeshComponent -> VmError::Script (neither loads the handle).
+    let m0 = marks(&vm);
+    let data = make_data(&vm, &[("WeaponTypeDefinition", Some(good_wt))]);
+    let err = vm
+        .call(call_fn, Some(weapon), vec![Value::Object(Some(weapon)), Value::Object(Some(lazy_static)), data])
+        .unwrap_err();
+    assert_eq!(not_yet(Err(err)), (Missing::NotPorted, NON_SKELETAL_MESH.to_string()));
+    assert_eq!(marks(&vm), m0);
+
+    let data = make_data(&vm, &[("WeaponTypeDefinition", Some(good_wt))]);
+    let err = vm
+        .call(call_fn, Some(weapon), vec![Value::Object(Some(weapon)), Value::Object(Some(lazy_obj)), data])
+        .unwrap_err();
+    assert!(script_err(Err(err)).contains("MeshComponent"));
+    assert_eq!(marks(&vm), m0);
+
+    // 4. SkeletalMeshComponent with Materials[0] set succeeds without touching skipped SkeletalMesh;
+    //    clearing Materials[0] hits the skipped SkeletalMesh guard (NotRead).
+    let skel_cls = vm.find_class("Engine.SkeletalMeshComponent").unwrap();
+    let p_mats = vm.space.prop(skel_cls, "Materials").unwrap();
+    vm.space
+        .write(skel_skip, PropAddr::scalar(p_mats), Value::array(vec![Value::Object(Some(mat0))]))
+        .unwrap();
+    let data = make_data(&vm, &[("WeaponTypeDefinition", Some(good_wt))]);
+    let Value::Object(Some(inst)) = vm
+        .call(call_fn, Some(weapon), vec![Value::Object(Some(weapon)), Value::Object(Some(skel_skip)), data])
+        .unwrap()
+        .ret
+    else {
+        panic!("expected ToyMIC instance");
+    };
+    let p_parent = vm.space.prop(mic_cls, "Parent").unwrap();
+    assert_eq!(vm.space.read(inst, PropAddr::scalar(p_parent)).unwrap(), &Value::Object(Some(mat0)));
+
+    vm.space.write(skel_skip, PropAddr::scalar(p_mats), Value::array(vec![])).unwrap();
+    let m0 = marks(&vm);
+    let data = make_data(&vm, &[("WeaponTypeDefinition", Some(good_wt))]);
+    let err = vm
+        .call(call_fn, Some(weapon), vec![Value::Object(Some(weapon)), Value::Object(Some(skel_skip)), data])
+        .unwrap_err();
+    assert!(
+        matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead && !ow_core::notyet::is_partial_writes(&n.what)),
+        "empty Materials[0] must refuse skipped SkeletalMesh: {err:?}"
+    );
+    assert_eq!(marks(&vm), m0);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -8,18 +8,20 @@ reading `local/analysis/`, Ghidra, or disassembly output). Every behavioral rule
 
 ### Decision
 
-Close all 8 remaining `Missing::NotRead` stops in `crates/ow-inventory/src/equip/weapon_material.rs` in
-`ParityMode::Off`, leaving **`0` `NotRead` stops** in that module, **`ParityMode::Reference` unchanged**, and zero
-new native shadows:
+Close all 8 remaining behavioral/residency `Missing::NotRead` stops in
+`crates/ow-inventory/src/equip/weapon_material.rs` in `ParityMode::Off`, keeping **`ParityMode::Reference` unchanged**
+and zero new native shadows, while guarding direct/inherited skipped decode properties
+(`DefStore::is_skipped_or_inherited`) and undefined mesh-class stubs write-free with `NotYet { NotRead }`:
 
 1. **Residency and class/CDO readiness guards (`NOT_LOADED`, `class_not_ready` x2):**
    - Reclassify `resident` (checking `is_unloaded || is_failed || short`) and `ready` (class layout, class code,
      `Engine.MaterialInstance` readiness, and CDO residency) from `NotRead` to `NotPorted`.
 2. **`FallbackMeshComp` slot-0 material lookup (`MESH_MATERIAL`):**
-   - When `MaterialPartDefinition.Material` is `None` and `Mesh` is present, validate `Mesh` is resident and derives
-     from `Engine.SkeletalMeshComponent` (non-skeletal `Engine.MeshComponent` -> `NotPorted`, non-`MeshComponent` ->
-     `VmError::Script`), then resolve `Materials[0]` else resident `SkeletalMesh.Materials[0]` else `None` (matching
-     `SkeletalMeshComponent.GetMaterial(0)` without touching `SkeletalMesh` when `Materials[0]` is set).
+   - When `MaterialPartDefinition.Material` is `None` and `Mesh` is present, validate `Mesh`'s class is defined and
+     derives from `Engine.SkeletalMeshComponent` before checking residency (undefined stub -> `NotRead`, non-skeletal
+     `Engine.MeshComponent` -> `NotPorted`, non-`MeshComponent` -> `VmError::Script`), then resolve `Materials[0]` else
+     resident `SkeletalMesh.Materials[0]` else `None` (matching `SkeletalMeshComponent.GetMaterial(0)` without touching
+     `SkeletalMesh` when `Materials[0]` is set).
 3. **`MaterialClass` family, abstract classes, and `Weapon == None` (`NO_CLASS`, `outside_family`, `NO_WEAPON`):**
    - `MaterialClass == None` and classes not deriving from `Engine.MaterialInstance` return `VmError::Script`.
    - `Engine.MaterialInstance` itself or any class carrying `CLASS_Abstract` (bit 0 of `ClassBody.class_flags`; fitted,
