@@ -49,13 +49,13 @@
 //! kind kept:
 //! - `bNoCollisionFail` false: the flag false passes the check with no write. The flag true runs the check
 //!   ([`encroachment`], lane IMPL-ENCROACHMENT-CHECK);
-//! - `bNoCollisionFail` true and the flag true: `AActor::FindTouchingActors()` (not a relocation step; UNVERIFIED).
+//! - `bNoCollisionFail` true and the flag true: `Actor.FindTouchingActors()` (not a relocation step; UNVERIFIED).
 //!   Returns cleanly with zero writes when `Touching` is empty and no other colliding actor overlaps; otherwise refuses
 //!   with `NotYet { NotPorted }` (unported overlap / `BeginTouch` / `EndTouch` dispatch).
 
 use std::rc::Rc;
 
-use ow_core::NotYet;
+use ow_core::{NotYet, ParityMode};
 use ow_object::heap::ObjectSpace;
 use ow_object::ids::ObjRef;
 use ow_object::layout::PropKind;
@@ -252,7 +252,24 @@ fn is_resident_full(vm: &Vm, o: ObjRef) -> Result<bool, VmError> {
     Ok(u32::try_from(obj.slots.len()).ok() == space.classes.get_layout(obj.class).map(|l| l.slot_count()))
 }
 
-fn scalar_object_prop(space: &ObjectSpace, o: ObjRef, field: &str) -> Result<Option<ObjRef>, VmError> {
+fn check_not_skipped(vm: &Vm, o: ObjRef, field: &str) -> Result<(), VmError> {
+    if vm.parity == ParityMode::Off {
+        let class = vm.space.heap.get(o)?.class;
+        if let Some(p) = vm.space.prop(class, field)
+            && vm.defs.is_skipped_or_inherited(&vm.space, o, p)
+        {
+            return Err(NotYet::not_read(
+                format!("{SPOT_SEARCH}: {}.{field} was skipped when decoded", class_path(&vm.space, o)?),
+                RECORD_GAPS,
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
+
+fn scalar_object_prop(vm: &Vm, o: ObjRef, field: &str) -> Result<Option<ObjRef>, VmError> {
+    let space = &vm.space;
     let class = space.heap.get(o)?.class;
     if let Some(p) = space.prop(class, field) {
         let decl = space.classes.decl(p);
@@ -263,10 +280,12 @@ fn scalar_object_prop(space: &ObjectSpace, o: ObjRef, field: &str) -> Result<Opt
             });
         }
     }
+    check_not_skipped(vm, o, field)?;
     object(space, o, field)
 }
 
-fn scalar_bool_prop(space: &ObjectSpace, o: ObjRef, field: &str) -> Result<bool, VmError> {
+fn scalar_bool_prop(vm: &Vm, o: ObjRef, field: &str) -> Result<bool, VmError> {
+    let space = &vm.space;
     let class = space.heap.get(o)?.class;
     if let Some(p) = space.prop(class, field) {
         let decl = space.classes.decl(p);
@@ -277,10 +296,12 @@ fn scalar_bool_prop(space: &ObjectSpace, o: ObjRef, field: &str) -> Result<bool,
             });
         }
     }
+    check_not_skipped(vm, o, field)?;
     flag(space, o, field)
 }
 
-fn scalar_object_array_prop(space: &ObjectSpace, o: ObjRef, field: &str) -> Result<Vec<Option<ObjRef>>, VmError> {
+fn scalar_object_array_prop(vm: &Vm, o: ObjRef, field: &str) -> Result<Vec<Option<ObjRef>>, VmError> {
+    let space = &vm.space;
     let class = space.heap.get(o)?.class;
     if let Some(p) = space.prop(class, field) {
         let decl = space.classes.decl(p);
@@ -295,10 +316,12 @@ fn scalar_object_array_prop(space: &ObjectSpace, o: ObjRef, field: &str) -> Resu
             });
         }
     }
+    check_not_skipped(vm, o, field)?;
     objects(space, o, field)
 }
 
-fn scalar_float_prop(space: &ObjectSpace, o: ObjRef, field: &str) -> Result<f32, VmError> {
+fn scalar_float_prop(vm: &Vm, o: ObjRef, field: &str) -> Result<f32, VmError> {
+    let space = &vm.space;
     let class = space.heap.get(o)?.class;
     if let Some(p) = space.prop(class, field) {
         let decl = space.classes.decl(p);
@@ -309,10 +332,12 @@ fn scalar_float_prop(space: &ObjectSpace, o: ObjRef, field: &str) -> Result<f32,
             });
         }
     }
+    check_not_skipped(vm, o, field)?;
     float(space, o, field)
 }
 
-fn scalar_struct_prop(space: &ObjectSpace, o: ObjRef, field: &str) -> Result<Value, VmError> {
+fn scalar_struct_prop(vm: &Vm, o: ObjRef, field: &str) -> Result<Value, VmError> {
+    let space = &vm.space;
     let class = space.heap.get(o)?.class;
     if let Some(p) = space.prop(class, field) {
         let decl = space.classes.decl(p);
@@ -323,6 +348,7 @@ fn scalar_struct_prop(space: &ObjectSpace, o: ObjRef, field: &str) -> Result<Val
             });
         }
     }
+    check_not_skipped(vm, o, field)?;
     crate::actors::field(space, o, field)
 }
 
@@ -338,8 +364,9 @@ enum Rule {
     NotPorted(String),
 }
 
-fn rule(space: &ObjectSpace, actor: ObjRef, is_template: bool) -> Result<Rule, VmError> {
-    let collision = scalar_object_prop(space, actor, "CollisionComponent")?;
+fn rule(vm: &Vm, actor: ObjRef, is_template: bool) -> Result<Rule, VmError> {
+    let space = &vm.space;
+    let collision = scalar_object_prop(vm, actor, "CollisionComponent")?;
     if let Some(c) = collision
         && is_cylinder(space, c)?
     {
@@ -357,14 +384,14 @@ fn rule(space: &ObjectSpace, actor: ObjRef, is_template: bool) -> Result<Rule, V
             return Ok(Rule::NotPorted(path));
         };
         if nav == Some(cid) {
-            if let Some(c) = scalar_object_prop(space, actor, "CylinderComponent")? {
+            if let Some(c) = scalar_object_prop(vm, actor, "CylinderComponent")? {
                 return Ok(Rule::Cylinder(c));
             }
             return Ok(Rule::Actor(path));
         }
         if pawn == Some(cid) {
             if is_template
-                && let Some(c) = scalar_object_prop(space, actor, "CylinderComponent")?
+                && let Some(c) = scalar_object_prop(vm, actor, "CylinderComponent")?
                 && Some(c) != collision
                 && is_cylinder(space, c)?
             {
@@ -397,9 +424,10 @@ pub fn load_extent_components(vm: &mut Vm, template: ObjRef) -> Result<bool, VmE
     if collision_model(vm)?.is_none() {
         return Ok(false);
     }
-    if !matches!(rule(&vm.space, template, true)?, Rule::Actor(_)) {
+    if !matches!(rule(vm, template, true)?, Rule::Actor(_)) {
         return Ok(false);
     }
+    check_not_skipped(vm, template, "Components")?;
     let mut wrote = false;
     for c in objects(&vm.space, template, "Components")?.into_iter().flatten() {
         if !is_primitive(&vm.space, c)? || !vm.defs.is_unloaded(&vm.space, c) {
@@ -421,7 +449,6 @@ pub fn load_extent_components(vm: &mut Vm, template: ObjRef) -> Result<bool, VmE
 
 /// (radius, radius, half height) of a cylinder component.
 fn cylinder_extent(vm: &Vm, component: ObjRef, class: &str) -> Result<[f32; 3], VmError> {
-    let space = &vm.space;
     if !is_resident_full(vm, component)? {
         // The engine reads the resident component pointer directly and never lazy-loads here
         // (NATIVE_PLACEMENT_AND_ENCROACHMENT_GAPS.md section 1).
@@ -431,8 +458,8 @@ fn cylinder_extent(vm: &Vm, component: ObjRef, class: &str) -> Result<[f32; 3], 
         )
         .into());
     }
-    let radius = scalar_float_prop(space, component, "CollisionRadius")?;
-    let height = scalar_float_prop(space, component, "CollisionHeight")?;
+    let radius = scalar_float_prop(vm, component, "CollisionRadius")?;
+    let height = scalar_float_prop(vm, component, "CollisionHeight")?;
     Ok([radius, radius, height])
 }
 
@@ -455,7 +482,7 @@ pub fn extent(vm: &Vm, template: ObjRef) -> Result<[f32; 3], VmError> {
 
 fn extent_for(vm: &Vm, actor: ObjRef, is_template: bool) -> Result<[f32; 3], VmError> {
     let class = class_path(&vm.space, actor)?;
-    match rule(&vm.space, actor, is_template)? {
+    match rule(vm, actor, is_template)? {
         Rule::Cylinder(c) => cylinder_extent(vm, c, &class),
         Rule::Actor(path) => actor_rule(vm, actor, &path, is_template),
         Rule::NotPorted(path) => Err(NotYet::not_ported(format!("{BOUNDING_CYLINDER_OF} {path}"), RECORD_GAPS).into()),
@@ -483,6 +510,7 @@ fn extent_for(vm: &Vm, actor: ObjRef, is_template: bool) -> Result<[f32; 3], VmE
 fn actor_rule(vm: &Vm, actor: ObjRef, class: &str, is_template: bool) -> Result<[f32; 3], VmError> {
     let space = &vm.space;
     let primitive = space.classes.by_path("Engine.PrimitiveComponent");
+    check_not_skipped(vm, actor, "Components")?;
     for c in objects(space, actor, "Components")?.into_iter().flatten() {
         // A chain through an engine-native stand-in is refused, not skipped (lane UNDECLARED-COMPONENT-CLASS), also
         // when the table has no PrimitiveComponent (review r1 of #681).
@@ -524,6 +552,9 @@ fn actor_rule(vm: &Vm, actor: ObjRef, class: &str, is_template: bool) -> Result<
             )
             .into());
         }
+        check_not_skipped(vm, c, "bAttached")?;
+        check_not_skipped(vm, c, "CollideActors")?;
+        check_not_skipped(vm, c, trace_filter::SKIP_FLAG_FIELD)?;
         if !flag(space, c, "bAttached")?
             || !flag(space, c, "CollideActors")?
             || crate::actors::declared_flag(space, c, trace_filter::SKIP_FLAG_FIELD)?
@@ -741,15 +772,18 @@ pub(crate) fn actor_walk(
     let list = actors_of(vm)?.try_borrow().map_err(|_| VmError::ServiceBorrowed("Actors"))?.list().to_vec();
     for actor in list {
         let who = name(space, actor)?;
+        check_not_skipped(vm, actor, "bDeleteMe")?;
         if missing_data(is_destroyed(space, actor), &named(&who), record)? {
             continue;
         }
         let class = space.heap.get(actor)?.class;
         let mut parts: Vec<ObjRef> = Vec::new();
         if space.prop(class, "CollisionComponent").is_some() {
+            check_not_skipped(vm, actor, "CollisionComponent")?;
             parts.extend(missing_data(object(space, actor, "CollisionComponent"), &named(&who), record)?);
         }
         if space.prop(class, "Components").is_some() {
+            check_not_skipped(vm, actor, "Components")?;
             for c in missing_data(objects(space, actor, "Components"), &named(&who), record)?.into_iter().flatten() {
                 if !parts.contains(&c) {
                     parts.push(c);
@@ -794,7 +828,7 @@ pub(crate) fn actor_walk(
             if bounds.is_some_and(|b| b.is_sound() && !b.meets(&region)) {
                 continue;
             }
-            let standing = trace_filter::tested_from(space, part, actor, kind, source);
+            let standing = trace_filter::tested_from_with_defs(space, Some(&vm.defs), part, actor, kind, source);
             let Candidate::Unsupported(rule) = missing_data(standing, &named(&what), record)? else {
                 continue;
             };
@@ -943,7 +977,7 @@ pub fn spot_search(vm: &Vm, template: ObjRef, location: &Value) -> Result<Option
     spot_search_for(vm, template, location, true)
 }
 
-/// The spot search (`UWorld::FindSpot`, **UNVERIFIED**) for a live `actor` (such as `Actor.SetLocation`): uses live
+/// The spot search (`World.FindSpot`, **UNVERIFIED**) for a live `actor` (such as `Actor.SetLocation`): uses live
 /// `GetBoundingCylinder` (`is_template = false`, so `Pawn` reads `CollisionComponent` -> `Actor`'s rule rather than
 /// template `Pawn.CylinderComponent`). Reads only.
 pub fn spot_search_live(vm: &Vm, actor: ObjRef, location: &Value) -> Result<Option<Value>, VmError> {
@@ -956,6 +990,7 @@ fn spot_search_for(vm: &Vm, actor: ObjRef, location: &Value, is_template: bool) 
         return Err(NotYet::layer_absent(SPOT_SEARCH, LAYER, RECORD).into());
     };
     let e = extent_for(vm, actor, is_template)?;
+    check_not_skipped(vm, actor, "bCollideComplex")?;
     let complex = flag(space, actor, "bCollideComplex")?;
     let l0 = vector(space, location)?;
     let q = Queries { model: model.as_ref(), vm: Some(vm) };
@@ -984,7 +1019,7 @@ fn is_based_on(vm: &Vm, child: ObjRef, target: ObjRef) -> Result<bool, VmError> 
         if space.prop(class, "Base").is_none() {
             return Ok(false);
         }
-        let Some(next) = scalar_object_prop(space, cur, "Base")? else {
+        let Some(next) = scalar_object_prop(vm, cur, "Base")? else {
             return Ok(false);
         };
         if next == target {
@@ -999,7 +1034,7 @@ fn is_based_on(vm: &Vm, child: ObjRef, target: ObjRef) -> Result<bool, VmError> 
     Ok(false)
 }
 
-/// `AActor::FindTouchingActors()` fast path for `bNoCollisionFail && bCollideActors`
+/// `Actor.FindTouchingActors()` fast path for `bNoCollisionFail && bCollideActors`
 /// (`NATIVE_PLACEMENT_AND_ENCROACHMENT_GAPS.md` section 4, **UNVERIFIED**):
 /// returns `Ok(())` with zero writes when `actor.Touching` is empty and no other colliding actor in the world has a
 /// potentially overlapping colliding primitive; otherwise refuses with `NotYet { NotPorted }`.
@@ -1027,6 +1062,7 @@ fn find_touching_actors(vm: &Vm, actor: ObjRef, location: &Value) -> Result<(), 
                 message: format!("{}.Touching must be a dynamic array of objects", class_path(space, actor)?),
             });
         }
+        check_not_skipped(vm, actor, "Touching")?;
         let touching = missing_data(objects(space, actor, "Touching"), &actor_named, RECORD_GAPS)?;
         if !touching.is_empty() {
             return Err(NotYet::not_ported(
@@ -1059,11 +1095,12 @@ fn find_touching_actors(vm: &Vm, actor: ObjRef, location: &Value) -> Result<(), 
         }
         let who = name(space, other)?;
         let named = format!("{RELOCATION}: the data of live actor {who}, which is not loaded");
+        check_not_skipped(vm, other, "bDeleteMe")?;
         if missing_data(is_destroyed(space, other), &named, RECORD_GAPS)? {
             continue;
         }
         if space.prop(other_class, "bCollideActors").is_some()
-            && !missing_data(scalar_bool_prop(space, other, "bCollideActors"), &named, RECORD_GAPS)?
+            && !missing_data(scalar_bool_prop(vm, other, "bCollideActors"), &named, RECORD_GAPS)?
         {
             continue;
         }
@@ -1073,10 +1110,10 @@ fn find_touching_actors(vm: &Vm, actor: ObjRef, location: &Value) -> Result<(), 
 
         let mut parts: Vec<ObjRef> = Vec::new();
         if space.prop(other_class, "CollisionComponent").is_some() {
-            parts.extend(missing_data(scalar_object_prop(space, other, "CollisionComponent"), &named, RECORD_GAPS)?);
+            parts.extend(missing_data(scalar_object_prop(vm, other, "CollisionComponent"), &named, RECORD_GAPS)?);
         }
         if space.prop(other_class, "Components").is_some() {
-            for c in missing_data(scalar_object_array_prop(space, other, "Components"), &named, RECORD_GAPS)?
+            for c in missing_data(scalar_object_array_prop(vm, other, "Components"), &named, RECORD_GAPS)?
                 .into_iter()
                 .flatten()
             {
@@ -1098,7 +1135,7 @@ fn find_touching_actors(vm: &Vm, actor: ObjRef, location: &Value) -> Result<(), 
                         .into());
                     }
                     let part_named = format!("{RELOCATION}: the data of live actor primitive {part_who}, which is not loaded");
-                    if !missing_data(scalar_bool_prop(space, part, "CollideActors"), &part_named, RECORD_GAPS)? {
+                    if !missing_data(scalar_bool_prop(vm, part, "CollideActors"), &part_named, RECORD_GAPS)? {
                         continue;
                     }
                 }
@@ -1118,7 +1155,7 @@ fn find_touching_actors(vm: &Vm, actor: ObjRef, location: &Value) -> Result<(), 
                     Some(r) => r,
                     None => {
                         let loc = if space.prop(actor_class, "Location").is_some() {
-                            let v = missing_data(scalar_struct_prop(space, actor, "Location"), &actor_named, RECORD_GAPS)?;
+                            let v = missing_data(scalar_struct_prop(vm, actor, "Location"), &actor_named, RECORD_GAPS)?;
                             vector(space, &v)?
                         } else {
                             vector(space, location)?
@@ -1153,7 +1190,7 @@ fn find_touching_actors(vm: &Vm, actor: ObjRef, location: &Value) -> Result<(), 
 }
 
 /// The step after `PreBeginPlay` for a live actor that collides with actors (module documentation):
-/// `AActor::FindTouchingActors()` for a `bNoCollisionFail` spawn (`NATIVE_PLACEMENT_AND_ENCROACHMENT_GAPS.md` section
+/// `Actor.FindTouchingActors()` for a `bNoCollisionFail` spawn (`NATIVE_PLACEMENT_AND_ENCROACHMENT_GAPS.md` section
 /// 4, **UNVERIFIED**), else the encroachment check ([`encroachment::check`], `NATIVE_ENCROACHMENT_CHECK.md`) at the
 /// spawn's `location` and `rotation`. Unmarked: the spawn's post-insertion boundary marks every refusal after the actor
 /// was made.

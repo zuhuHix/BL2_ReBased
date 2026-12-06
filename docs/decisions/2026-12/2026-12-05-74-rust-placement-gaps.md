@@ -9,7 +9,7 @@ AI-assisted (Antigravity)
 
 ## Decision
 
-Close all 10 remaining runtime `NotRead` stops in `crates/ow-world/src/placement.rs` (and supporting filter/spawn rules in `crates/ow-world/src/trace_filter.rs` and `crates/ow-world/src/actors.rs`) in `ParityMode::Off` while leaving `ParityMode::Reference` unchanged and leaving `crates/ow-world/src/placement_encroachment.rs` untouched (owned by a parallel lane):
+Close all 10 previously-tracked runtime `NotRead` stops in `crates/ow-world/src/placement.rs` (and supporting filter/spawn rules in `crates/ow-world/src/trace_filter.rs` and `crates/ow-world/src/actors.rs`) in `ParityMode::Off`, while adding Off `DefStore::is_skipped_or_inherited` `NotRead` guards on semantic property reads across `placement.rs` and `trace_filter.rs`, leaving `ParityMode::Reference` unchanged and `crates/ow-world/src/placement_encroachment.rs` untouched (owned by a parallel lane):
 
 1. **Full `Actor` class-hierarchy dispatch for `GetBoundingCylinder` (`placement.rs` `extent` / `rule`):**
    - Replaces the 6-class exact allowlist with hierarchy dispatch up to 256 super steps:
@@ -29,7 +29,7 @@ Close all 10 remaining runtime `NotRead` stops in `crates/ow-world/src/placement
    - `Engine.Volume` also checks scalar bool `bBlockProjectiles` (when declared) for `Engine.Projectile` sources after the `bWorldGeometry` shortcut.
    - `Engine.PhysicsVolume` accepts immediately when `PHYSICS_VOLUMES` (`32768`) is set (after `bPawnsOnly`).
    - Remaining unported collision-service / host-boundary refusals in `placement.rs` (`unsupported`, `refusal`, `missing_data`, `PartClass::Uncertain`, `INVALID_BOUNDS`, `Candidate::Unsupported`) are classified as `NotYet { NotPorted }` (0 `NotRead` stops left in `placement.rs`).
-4. **`AActor::FindTouchingActors()` fast path for `bNoCollisionFail && bCollideActors` (`placement.rs` `after_pre_begin_play` + `actors.rs` `bDeleteMe` check):**
+4. **`Actor.FindTouchingActors()` fast path for `bNoCollisionFail && bCollideActors` (`placement.rs` `after_pre_begin_play` + `actors.rs` `bDeleteMe` check):**
    - Replaces the unconditional `RELOCATION` `NotRead` stop with `find_touching_actors`: returns `Ok(())` with zero writes when `actor.Touching` is empty (validated as dynamic array of objects when declared) and no other resident colliding actor (excluding self, `WorldInfo`, destroyed actors, `Base`-linked actors, actors without colliding primitives, and primitives proven disjoint by sound `actor_bounds`) overlaps; otherwise refuses with `NotYet { NotPorted }`.
    - `actors.rs` checks `is_destroyed` (`bDeleteMe`) immediately after `after_pre_begin_play`, returning `Ok(None)` if set.
 

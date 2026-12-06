@@ -581,7 +581,7 @@ fn the_fixed_note_s_section_6_4a_cases() {
     let p = x.w.vm.space.prop(x.w.vm.space.heap.get(m).unwrap().class, "bWorldGeometry").unwrap();
     *x.w.vm.space.slot_mut(m, PropAddr::scalar(p)).unwrap() = Value::Int(1);
     assert!(matches!(host.line_blocker_for(&x.w.vm, FROM, TO, hud, target), Err(VmError::Script { .. })));
-    // A terrain on the line (TOUCH_TRACE sets TERRAIN = 8192, so ATerrain::ShouldTrace passes to HASH_ADMISSION),
+    // A terrain on the line (TOUCH_TRACE sets TERRAIN = 8192, so Terrain.ShouldTrace passes to HASH_ADMISSION),
     // and a Pawn subclass with no read row.
     let (mut x, hud, target, mut host) = line_world();
     x.colliding("Engine.Terrain", [60.0, 0.0, 40.0], 20.0, 20.0);

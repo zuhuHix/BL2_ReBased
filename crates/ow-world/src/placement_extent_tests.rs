@@ -775,3 +775,100 @@ fn find_touching_actors_base_direction_live_location_and_live_pawn_extent() {
     assert_eq!((unloaded_err.missing, unloaded_err.record), (Missing::NotPorted, super::RECORD_GAPS));
     assert_eq!(x.vm.space.heap.committed_writes(), before);
 }
+
+/// Pre-Sol hardening (PR #949): direct and inherited skipped-decode tags (`DefStore::is_skipped_or_inherited`) on
+/// `CollisionRadius` refuse write-free with typed `NotRead` in `placement::extent` (while a clean child override
+/// succeeds).
+#[test]
+fn pre_sol_hardening_skipped_cylinder_radius_refuses_not_read() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use ow_core::{ObjectPath, ParityMode};
+    use ow_defs::DefStore;
+    use ow_defs::identity::IdentityPolicy;
+    use ow_package::testkit::Export;
+    use ow_package::testkit::reflect::Declarations;
+
+    static SKIP_N: AtomicU32 = AtomicU32::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "ow_placement_skip_{}_{}",
+        std::process::id(),
+        SKIP_N.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let core_pkg = {
+        let mut d = Declarations::new(&[]);
+        let obj = d.cls("Object", 0);
+        d.default_object(obj, "Object");
+        d.build()
+    };
+    let eng_pkg = {
+        let mut d = Declarations::new(&["Float", "Object"]);
+        let core_imp = d.p.add_import("Core", "Package", 0, "Core");
+        let obj_imp = d.p.add_import("Core", "Class", core_imp, "Object");
+        let prim = d.cls("PrimitiveComponent", obj_imp);
+        d.default_object(prim, "PrimitiveComponent");
+        let cyl = d.cls("CylinderComponent", prim);
+        d.prop("Float", cyl, "CollisionRadius", 0);
+        d.prop("Float", cyl, "CollisionHeight", 0);
+        d.default_object(cyl, "CylinderComponent");
+        let actor_cls = d.cls("Actor", obj_imp);
+        d.prop("Object", actor_cls, "CollisionComponent", obj_imp);
+        d.default_object(actor_cls, "Actor");
+        let none = d.none;
+
+        let mut arch_body = 0i32.to_le_bytes().to_vec();
+        // Type mismatch (`IntProperty` for declared `FloatProperty`) causes DefStore to skip CollisionRadius.
+        arch_body.extend(d.p.tag("CollisionRadius", "IntProperty", &1i32.to_le_bytes()));
+        arch_body.extend(d.p.float_tag("CollisionHeight", 25.0));
+        arch_body.extend_from_slice(&none);
+        let arch_idx = d.p.add_export(cyl, "ArchSkippedCyl", arch_body);
+
+        let mut inh_body = 0i32.to_le_bytes().to_vec();
+        inh_body.extend_from_slice(&none);
+        let mut inh = Export::new(cyl, "ChildInheritedCyl", inh_body);
+        inh.archetype = arch_idx;
+        d.p.add_export_with(inh);
+
+        let mut clean_body = 0i32.to_le_bytes().to_vec();
+        clean_body.extend(d.p.float_tag("CollisionRadius", 12.0));
+        clean_body.extend_from_slice(&none);
+        let mut clean = Export::new(cyl, "ChildCleanCyl", clean_body);
+        clean.archetype = arch_idx;
+        d.p.add_export_with(clean);
+
+        d.build()
+    };
+    std::fs::write(dir.join("Core.upk"), core_pkg).unwrap();
+    std::fs::write(dir.join("Engine.upk"), eng_pkg).unwrap();
+
+    let defs = DefStore::open(dir.clone(), IdentityPolicy::FirstInScanOrder, ParityMode::Off).unwrap();
+    let mut vm = Vm::new(
+        ObjectSpace::new(),
+        defs,
+        std::rc::Rc::new(ow_attr::registry::AttributeSystem::new_empty()),
+        ParityMode::Off,
+    );
+    let direct = vm.defs.find(&mut vm.space, &ObjectPath::parse("Engine.ArchSkippedCyl").unwrap()).unwrap().unwrap();
+    let inherited = vm.defs.find(&mut vm.space, &ObjectPath::parse("Engine.ChildInheritedCyl").unwrap()).unwrap().unwrap();
+    let clean = vm.defs.find(&mut vm.space, &ObjectPath::parse("Engine.ChildCleanCyl").unwrap()).unwrap().unwrap();
+    let actor_cls = vm.find_class("Engine.Actor").unwrap();
+    let actor = vm.space.alloc(actor_cls, "ToyActor", None, Origin::Runtime).unwrap();
+    let p_col = vm.space.prop(actor_cls, "CollisionComponent").unwrap();
+
+    for (label, cyl) in [("direct skipped", direct), ("inherited skipped", inherited)] {
+        vm.space.write(actor, ow_object::ids::PropAddr::scalar(p_col), Value::Object(Some(cyl))).unwrap();
+        match super::extent(&vm, actor) {
+            Err(VmError::NotYet(n)) => {
+                assert_eq!(n.missing, Missing::NotRead, "{label}: {n:?}");
+                assert!(n.what.contains("CollisionRadius"), "{label}: {n:?}");
+            }
+            other => panic!("{label}: expected NotRead, got {other:?}"),
+        }
+    }
+    vm.space.write(actor, ow_object::ids::PropAddr::scalar(p_col), Value::Object(Some(clean))).unwrap();
+    assert_eq!(super::extent(&vm, actor).unwrap(), [12.0, 12.0, 25.0]);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

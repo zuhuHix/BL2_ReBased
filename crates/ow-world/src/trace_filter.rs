@@ -60,6 +60,8 @@
 //! BSP hit). A BSP hit together with an actor hit is Unsupported (the comparator between them was not read). Among the
 //! actors every hit at the minimum fraction is kept, and a tie whose locations or normals differ is Unsupported.
 
+use ow_core::NotYet;
+use ow_defs::DefStore;
 use ow_object::heap::ObjectSpace;
 use ow_object::ids::{ClassId, ObjRef};
 use ow_vm::error::VmError;
@@ -86,9 +88,9 @@ pub const WORLD_GEOMETRY: u32 = 128;
 pub const STOP_AT_FIRST: u32 = 512;
 /// Bit 1024: one result, added by the sweep routine.
 pub const ONE_RESULT: u32 = 1024;
-/// Bit 8192: terrain (`ATerrain::ShouldTrace` tests only this bit; NATIVE_PLACEMENT_AND_ENCROACHMENT_GAPS.md §3).
+/// Bit 8192: terrain (`Terrain.ShouldTrace` tests only this bit; NATIVE_PLACEMENT_AND_ENCROACHMENT_GAPS.md §3).
 pub const TERRAIN: u32 = 8192;
-/// Bit 32768: physics volumes (`APhysicsVolume::ShouldTrace` accepts immediately when set).
+/// Bit 32768: physics volumes (`PhysicsVolume.ShouldTrace` accepts immediately when set).
 pub const PHYSICS_VOLUMES: u32 = 32768;
 /// Bit 131072: complex (per-polygon) collision.
 pub const COMPLEX: u32 = 131072;
@@ -222,7 +224,7 @@ pub enum Row {
     BlockingVolume,
     /// `Engine.PhysicsVolume` (checks `bPawnsOnly`, accepts when `PHYSICS_VOLUMES` bit is set, else `BlockingVolume`).
     PhysicsVolume,
-    /// `Engine.Terrain` and `Engine.LandscapeProxy` (`ATerrain::ShouldTrace`: returns `flags & TERRAIN != 0`).
+    /// `Engine.Terrain` and `Engine.LandscapeProxy` (`Terrain.ShouldTrace`: returns `flags & TERRAIN != 0`).
     Terrain,
     /// `InterpActor` and `KActor`.
     Mover,
@@ -255,7 +257,7 @@ const ROWS: [(&str, Row); 17] = [
 ];
 
 /// The row of `class` when its filter was read; `None` for any other class (a subclass of a read class included,
-/// since it may override the filter, except `Terrain` / `LandscapeProxy` which share `ATerrain::ShouldTrace`).
+/// since it may override the filter, except `Terrain` / `LandscapeProxy` which share `Terrain.ShouldTrace`).
 pub fn row_of(space: &ObjectSpace, class: ClassId) -> Option<Row> {
     if let Some((_, row)) = ROWS.into_iter().find(|(path, _)| space.classes.by_path(path) == Some(class)) {
         return Some(row);
@@ -274,7 +276,7 @@ fn is_pawn(space: &ObjectSpace, o: ObjRef) -> Result<bool, VmError> {
     Ok(space.classes.by_path("Engine.Pawn").is_some_and(|p| space.classes.is_child_of(class, p)))
 }
 
-/// Whether `o` is a `Projectile` (`Engine.Projectile` or a subclass) for `AVolume::ShouldTrace`'s `bBlockProjectiles`.
+/// Whether `o` is a `Projectile` (`Engine.Projectile` or a subclass) for `Volume.ShouldTrace`'s `bBlockProjectiles`.
 fn is_projectile(space: &ObjectSpace, o: ObjRef) -> Result<bool, VmError> {
     let class = space.heap.get(o)?.class;
     Ok(space.classes.by_path("Engine.Projectile").is_some_and(|p| space.classes.is_child_of(class, p)))
@@ -511,6 +513,27 @@ pub fn tested(space: &ObjectSpace, primitive: ObjRef, walked: ObjRef, query: Que
     tested_from(space, primitive, walked, query, None)
 }
 
+fn check_not_skipped(space: &ObjectSpace, defs: Option<&DefStore>, o: ObjRef, name: &str) -> Result<(), VmError> {
+    if let Some(d) = defs {
+        let class = space.heap.get(o)?.class;
+        if let Some(p) = space.prop(class, name)
+            && d.is_skipped_or_inherited(space, o, p)
+        {
+            return Err(NotYet::not_read(
+                format!("trace_filter: {}.{name} was skipped when decoded", ow_attr::eval::class_path(space, o)),
+                crate::placement::RECORD_GAPS,
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
+
+fn flag_checked(space: &ObjectSpace, defs: Option<&DefStore>, o: ObjRef, name: &str) -> Result<bool, VmError> {
+    check_not_skipped(space, defs, o, name)?;
+    flag(space, o, name)
+}
+
 /// [`tested`] for a query that may pass a source actor (module documentation, the touch's line check).
 pub fn tested_from(
     space: &ObjectSpace,
@@ -519,25 +542,38 @@ pub fn tested_from(
     query: Query,
     source: Option<&Source<'_>>,
 ) -> Result<Candidate, VmError> {
+    tested_from_with_defs(space, None, primitive, walked, query, source)
+}
+
+/// Like [`tested_from`], also guarding every semantic flag/Owner read against `DefStore::is_skipped_or_inherited`.
+pub(crate) fn tested_from_with_defs(
+    space: &ObjectSpace,
+    defs: Option<&DefStore>,
+    primitive: ObjRef,
+    walked: ObjRef,
+    query: Query,
+    source: Option<&Source<'_>>,
+) -> Result<Candidate, VmError> {
     if !query.walks_actors() {
         return Ok(Candidate::NotTested);
     }
+    check_not_skipped(space, defs, primitive, "Owner")?;
     let owner = owner_of(space, primitive, walked)?;
     let class = space.heap.get(owner)?.class;
     // Component-level gates run before `ShouldTrace` for every class including `Terrain` / `LandscapeProxy`
     // (NATIVE_PLACEMENT_AND_ENCROACHMENT_GAPS.md section 3.1).
     let ignores_skip =
         matches!(query, Query::BoxSweep | Query::PointSweep | Query::PointLine) && query.flags() & SKIP_IGNORED != 0;
-    if !ignores_skip && flag(space, primitive, SKIP_FLAG_FIELD)? {
+    if !ignores_skip && flag_checked(space, defs, primitive, SKIP_FLAG_FIELD)? {
         return Ok(Candidate::NotTested);
     }
-    if !flag(space, primitive, query.blocking_flag())? {
+    if !flag_checked(space, defs, primitive, query.blocking_flag())? {
         return Ok(Candidate::NotTested);
     }
     // The primitive's own half of the per-component test (note section 2) comes before the Owner walks: a primitive
     // that collides with no actor is never a candidate, so no link of the chain can refuse it (review r2 of #638,
     // item 1).
-    if !flag(space, primitive, "CollideActors")? {
+    if !flag_checked(space, defs, primitive, "CollideActors")? {
         return Ok(Candidate::NotTested);
     }
     // The source actor's exclusion (module documentation), before any flag of the owner is read. An undecided chain
@@ -553,13 +589,13 @@ pub fn tested_from(
     };
     let unsupported = |rule: Unread| Candidate::Unsupported(if undecided { Unread::OwnerChainLink } else { rule });
     // The owner's half of the per-component test (note section 2), after the source and Owner-chain checks.
-    if !flag(space, owner, "bCollideActors")? {
+    if !flag_checked(space, defs, owner, "bCollideActors")? {
         return Ok(Candidate::NotTested);
     }
     let Some(row) = row_of(space, class) else {
         return Ok(unsupported(Unread::OwnerClass(ow_attr::eval::class_path(space, owner))));
     };
-    let read = |name: &str| flag(space, owner, name);
+    let read = |name: &str| flag_checked(space, defs, owner, name);
     let mut o = Owner::default();
     let mut block_projectiles = true;
     let source_is_pawn = match source {
@@ -614,7 +650,7 @@ pub fn tested_from(
     let primitive_blocks = if !matches!(row, Row::Pawn | Row::Terrain) && flags & PROJ_TARGETS != 0 {
         o.proj_target = read("bProjTarget")?;
         o.block_actors = read("bBlockActors")?;
-        flag(space, primitive, "BlockActors")?
+        flag_checked(space, defs, primitive, "BlockActors")?
     } else {
         false
     };

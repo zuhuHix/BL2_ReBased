@@ -284,7 +284,7 @@ fn an_unread_owner_class_is_unsupported_past_the_read_tests_and_terrain_checks_c
     // Terrain with TERRAIN bit (8192) set in box_test / BoxSweep passes ShouldTrace and reaches HashAdmission.
     assert_eq!(t(&w, blocking, terrain, box_test), Candidate::Unsupported(Unread::HashAdmission));
     assert_eq!(t(&w, blocking, terrain, Query::BoxSweep), Candidate::Unsupported(Unread::HashAdmission));
-    // Without the TERRAIN bit (8192), ATerrain::ShouldTrace returns false.
+    // Without the TERRAIN bit (8192), Terrain.ShouldTrace returns false.
     assert!(!owner_tested(Row::Terrain, &Owner::default(), false, WORLD_GEOMETRY | OTHER_ACTORS));
     assert!(owner_tested(Row::Terrain, &Owner::default(), false, TERRAIN));
 }
@@ -357,7 +357,7 @@ fn the_game_framework_controller_path_takes_the_actor_row() {
 }
 
 /// NATIVE_PLACEMENT_AND_ENCROACHMENT_GAPS.md section 3.1: `Terrain` resolves its explicit `Owner` like any other
-/// primitive and runs `ATerrain::ShouldTrace` (`flags & TERRAIN != 0`) after component gates.
+/// primitive and runs `Terrain.ShouldTrace` (`flags & TERRAIN != 0`) after component gates.
 #[test]
 fn a_terrain_follows_explicit_owner_and_component_gates() {
     let mut w = world();
