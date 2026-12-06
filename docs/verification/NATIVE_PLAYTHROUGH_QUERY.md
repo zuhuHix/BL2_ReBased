@@ -62,6 +62,7 @@ codes it from this note alone.
 - **Not read:** overrides of the controller's virtual in subclasses of `WillowPlayerController`, and overrides of the
   replication info's virtual in subclasses of `WillowGameReplicationInfo`. Only the two classes' own versions were read
   (open question 1).
+- **Read since (2026-12-05, decision `2026-12-05-97`):** [NATIVE_WORLD_PAWN_MESHES_ONLINE_MISSION_NUMBERS_GAPS.md](NATIVE_WORLD_PAWN_MESHES_ONLINE_MISSION_NUMBERS_GAPS.md) section 4.1 confirms `WillowGameReplicationInfo` has zero strict subclasses and `WillowPlayerController`'s sole subclass (`WillowPendingLevelPlayerController`) is pure UnrealScript with no C++ override, retiring `CONTROLLER_OVERRIDE` and `GRI_OVERRIDE` (UNVERIFIED in game).
 
 **Relation to existing records and code.**
 - **The record.** NATIVE_CONTROLLER_HELPERS.md, section "WillowPlayerController.GetCurrentPlaythrough" (and its index
