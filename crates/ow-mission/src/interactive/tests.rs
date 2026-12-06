@@ -634,3 +634,87 @@ fn query_cost_checks_residency_after_class_dispatch() {
     ));
     assert_eq!(query_cost(&mut env.vm, proxy, 2).unwrap(), None);
 }
+
+#[test]
+fn query_cost_refuses_direct_and_inherited_skipped_props_write_free_in_off() {
+    use ow_core::{Missing, ObjectPath};
+    use ow_defs::DefStore;
+    use ow_defs::identity::IdentityPolicy;
+    use ow_object::heap::ObjectSpace;
+    use ow_package::testkit::reflect::Declarations;
+    use ow_package::testkit::{Export, PackageBuilder, ints};
+
+    let core_bytes = {
+        let mut d = Declarations::new(&["Int"]);
+        let obj = d.cls("Object", 0);
+        d.default_object(obj, "Object");
+        d.build()
+    };
+    let wg_bytes = {
+        let mut d = Declarations::new(&["Int", "Byte", "Bool"]);
+        let core_imp = d.p.add_import("Core", "Package", 0, "Core");
+        let obj = d.p.add_import("Core", "Class", core_imp, "Object");
+        let trig = d.cls("WillowTrigger", obj);
+        d.prop("Bool", trig, "bCostsToUse", 0);
+        d.prop("Byte", trig, "CostsToUseType", 0);
+        d.prop("Int", trig, "CostsToUseAmount", 0);
+        d.default_object(trig, "WillowTrigger");
+        d.build()
+    };
+    let defs_bytes = {
+        let mut p = PackageBuilder::new_empty();
+        p.names(["None", "bCostsToUse", "IntProperty"]);
+        let wg = p.add_import("Core", "Package", 0, "WillowGame");
+        let trig_cls = p.add_import("Core", "Class", wg, "WillowTrigger");
+        // Direct skip: bCostsToUse declared as Bool, tagged as IntProperty.
+        let mut direct_body = vec![0u8; 4];
+        direct_body.extend(p.tag("bCostsToUse", "IntProperty", &ints(&[1])));
+        direct_body.extend(p.none());
+        let direct_idx = p.add_export_with(Export::new(trig_cls, "DirectSkipTrig", direct_body));
+        // Inherited skip: clean child whose archetype is DirectSkipTrig.
+        let mut child_body = vec![0u8; 4];
+        child_body.extend(p.none());
+        let mut child = Export::new(trig_cls, "InheritedSkipTrig", child_body);
+        child.archetype = direct_idx;
+        p.add_export_with(child);
+        p.build()
+    };
+
+    for (label, path) in [
+        ("direct", "SkipTrig.DirectSkipTrig"),
+        ("inherited", "SkipTrig.InheritedSkipTrig"),
+    ] {
+        let dir = std::env::temp_dir().join(format!("ow-mission-skip-{}-{label}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let files: [(&str, &[u8]); 3] = [
+            ("Core.upk", &core_bytes),
+            ("WillowGame.upk", &wg_bytes),
+            ("SkipTrig.upk", &defs_bytes),
+        ];
+        let store = DefStore::from_synthetic(&dir, &files, IdentityPolicy::FirstInScanOrder, ParityMode::Off).unwrap();
+        let mut vm = Vm::new(
+            ObjectSpace::new(),
+            store,
+            Rc::new(ow_attr::AttributeSystem::new_empty()),
+            ParityMode::Off,
+        );
+        let h = vm.defs.find(&mut vm.space, &ObjectPath::parse(path).unwrap()).unwrap().unwrap();
+        let trig = vm.defs.load(&mut vm.space, h).unwrap();
+        let trig_cls = vm.space.heap.get(trig).unwrap().class;
+        let prop = vm.space.prop(trig_cls, "bCostsToUse").unwrap();
+        assert!(vm.defs.is_skipped_or_inherited(&vm.space, trig, prop), "{label}");
+        if label == "inherited" {
+            assert!(!vm.defs.is_skipped(&vm.space, trig, prop));
+        }
+        let writes = vm.space.heap.committed_writes();
+        let loads = vm.defs.load_transitions();
+        let err = query_cost(&mut vm, trig, UT_PRIMARY).unwrap_err();
+        assert!(
+            matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead),
+            "{label}: expected NotRead on skipped bCostsToUse, got {err:?}"
+        );
+        assert_eq!((vm.space.heap.committed_writes(), vm.defs.load_transitions()), (writes, loads));
+        assert!(vm.native_shadows().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

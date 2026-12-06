@@ -714,3 +714,108 @@ fn pre_write_layer_absent_in_currency_and_random_is_not_marked_after_partial_wri
         );
     }
 }
+
+#[test]
+fn currency_and_random_refuse_direct_and_inherited_skipped_props_write_free() {
+    use crate::api::ValueResolver as _;
+    use ow_core::{Missing, ObjectPath};
+    use ow_defs::DefStore;
+    use ow_defs::identity::IdentityPolicy;
+    use ow_object::heap::ObjectSpace;
+    use ow_package::testkit::reflect::Declarations;
+    use ow_package::testkit::{Export, PackageBuilder, ints};
+
+    let core_bytes = {
+        let mut d = Declarations::new(&["Int"]);
+        let obj = d.cls("Object", 0);
+        d.default_object(obj, "Object");
+        d.build()
+    };
+    let wg_bytes = {
+        let mut d = Declarations::new(&["Int", "Byte", "Bool", "Float", "Object"]);
+        let core_imp = d.p.add_import("Core", "Package", 0, "Core");
+        let obj = d.p.add_import("Core", "Class", core_imp, "Object");
+        let pri = d.cls("WillowPlayerReplicationInfo", obj);
+        d.default_object(pri, "WillowPlayerReplicationInfo");
+        let cur = d.cls("CurrencyAttributeValueResolver", obj);
+        d.prop("Byte", cur, "FormOfCurrency", 0);
+        d.default_object(cur, "CurrencyAttributeValueResolver");
+        d.build()
+    };
+    let defs_bytes = {
+        let mut p = PackageBuilder::new_empty();
+        p.names(["None", "FormOfCurrency", "IntProperty"]);
+        let wg = p.add_import("Core", "Package", 0, "WillowGame");
+        let cur_cls = p.add_import("Core", "Class", wg, "CurrencyAttributeValueResolver");
+        let mut direct_body = vec![0u8; 4];
+        direct_body.extend(p.tag("FormOfCurrency", "IntProperty", &ints(&[0])));
+        direct_body.extend(p.none());
+        let direct_idx = p.add_export_with(Export::new(cur_cls, "DirectSkipCur", direct_body));
+        let mut child_body = vec![0u8; 4];
+        child_body.extend(p.none());
+        let mut child = Export::new(cur_cls, "InheritedSkipCur", child_body);
+        child.archetype = direct_idx;
+        p.add_export_with(child);
+        p.build()
+    };
+
+    for (label, path) in [
+        ("direct", "SkipAttr.DirectSkipCur"),
+        ("inherited", "SkipAttr.InheritedSkipCur"),
+    ] {
+        let dir = std::env::temp_dir().join(format!("ow-attr-skip-{}-{label}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let files: [(&str, &[u8]); 3] = [
+            ("Core.upk", &core_bytes),
+            ("WillowGame.upk", &wg_bytes),
+            ("SkipAttr.upk", &defs_bytes),
+        ];
+        let mut store = DefStore::from_synthetic(&dir, &files, IdentityPolicy::FirstInScanOrder, ParityMode::Off).unwrap();
+        let mut space = ObjectSpace::new();
+        let h = store.find(&mut space, &ObjectPath::parse(path).unwrap()).unwrap().unwrap();
+        let resolver = store.load(&mut space, h).unwrap();
+        let res_cls = space.heap.get(resolver).unwrap().class;
+        let prop = space.prop(res_cls, "FormOfCurrency").unwrap();
+        assert!(store.is_skipped_or_inherited(&space, resolver, prop), "{label}");
+        if label == "inherited" {
+            assert!(!store.is_skipped(&space, resolver, prop));
+        }
+        let pri_cls = store.class_id(&mut space, "WillowGame.WillowPlayerReplicationInfo").unwrap();
+        let pri = space.alloc(pri_cls, "PRI_0", None, ow_object::heap::Origin::Runtime).unwrap();
+        let mut w = crate::value_resolvers::testworld::World {
+            space,
+            defs: Some(store),
+            globals: pri,
+            rng: None,
+            slots: crate::api::GlobalSlots::default(),
+            streams: Vec::new(),
+            skills: None,
+            local_pools: None,
+            controllers: None,
+            controller_pools: None,
+            clock: None,
+            currency: None,
+            notified: 0,
+        };
+
+        let sys = system();
+        let vr = crate::value_resolvers::currency::Currency;
+        let writes = w.space.heap.committed_writes();
+        let loads = w.defs.as_ref().unwrap().load_transitions();
+        let err = vr.value(&sys, resolver, pri, 0.0, &mut EvalCx::new(&mut w)).unwrap_err();
+        assert!(
+            matches!(err, AttrError::NotYet(ref n) if n.missing == Missing::NotRead),
+            "{label}: value expected NotRead, got {err:?}"
+        );
+        let err = vr
+            .probe_storage(&sys, resolver, pri, crate::api::ProbeOp::Add, &mut EvalCx::new(&mut w))
+            .unwrap_err();
+        assert!(
+            matches!(err, AttrError::NotYet(ref n) if n.missing == Missing::NotRead),
+            "{label}: probe_storage expected NotRead, got {err:?}"
+        );
+        assert_eq!(w.space.heap.committed_writes(), writes);
+        assert_eq!(w.defs.as_ref().unwrap().load_transitions(), loads);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

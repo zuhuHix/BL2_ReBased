@@ -43,6 +43,29 @@ const CPP: &str = "src/progression.cpp (RandomAttributeValueResolver, randomBetw
 
 pub(crate) struct Random;
 
+fn check_not_skipped(cx: &mut EvalCx<'_>, obj: ObjRef, prop_name: &str) -> Result<(), AttrError> {
+    if parity(cx) != ParityMode::Off {
+        return Ok(());
+    }
+    let parts = cx.world.parts();
+    let Some(defs) = parts.defs else {
+        return Ok(());
+    };
+    let class = parts.space.heap.get(obj)?.class;
+    if let Some(p) = parts.space.prop(class, prop_name)
+        && defs.is_skipped_or_inherited(parts.space, obj, p)
+    {
+        return Err(NotYet::not_read(
+            format!(
+                "RandomAttributeValueResolver: {prop_name} was skipped when loading this object or its archetype"
+            ),
+            "NATIVE_MISSION_VENDORS_AND_ATTR_RESOLVER_GAPS.md section 5.1",
+        )
+        .into());
+    }
+    Ok(())
+}
+
 /// The bound `name` of the resolver, evaluated on the context.
 fn bound(
     sys: &AttributeSystem,
@@ -52,6 +75,7 @@ fn bound(
     name: &str,
 ) -> Result<f32, AttrError> {
     let v = required(cx, resolver, name)?;
+    check_not_skipped(cx, resolver, name)?;
     let data = init_data(cx.world.parts().space, &v)?;
     evaluate_init(sys, &data, Some(context), None, cx)
 }
@@ -82,7 +106,9 @@ fn trunc(what: &str, x: f32) -> Result<i32, AttrError> {
 
 /// The native's draw (`NATIVE_MISSION_VENDORS_AND_ATTR_RESOLVER_GAPS.md` §5.1, UNVERIFIED in game).
 fn draw(sys: &AttributeSystem, cx: &mut EvalCx<'_>, resolver: ObjRef, context: ObjRef) -> Result<f32, AttrError> {
-    let integer = flag("bUseIntegerRandomization", &required(cx, resolver, "bUseIntegerRandomization")?)?;
+    let raw_int = required(cx, resolver, "bUseIntegerRandomization")?;
+    check_not_skipped(cx, resolver, "bUseIntegerRandomization")?;
+    let integer = flag("bUseIntegerRandomization", &raw_int)?;
     let low = bound(sys, cx, resolver, context, "LowerBound")?;
     let high = bound(sys, cx, resolver, context, "UpperBound")?;
     if !integer {
@@ -130,6 +156,7 @@ fn native(sys: &AttributeSystem, cx: &mut EvalCx<'_>, resolver: ObjRef, context:
     let key = cx.world.parts().space.heap.get(context)?.name;
     let clock = cx.world.time_seconds()?.unwrap_or(0.0);
     let saved = required(cx, resolver, "SavedRandomValues")?;
+    check_not_skipped(cx, resolver, "SavedRandomValues")?;
     let mut list = elements("SavedRandomValues", &saved)?.to_vec();
     let mut found = None;
     let mut i = 0;

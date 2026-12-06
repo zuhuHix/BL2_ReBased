@@ -101,13 +101,43 @@ fn reference(cx: &mut EvalCx<'_>, resolver: ObjRef, context: ObjRef) -> Result<f
 /// high confidence, UNVERIFIED in game).
 pub(crate) const REPLICATION_INFO: &str = "WillowGame.WillowPlayerReplicationInfo";
 
-fn read_form_of_currency(cx: &mut EvalCx<'_>, resolver: ObjRef) -> Result<u8, AttrError> {
-    ensure_loaded(cx, resolver)?;
-    let space = cx.world.parts().space;
+fn read_form_of_currency(cx: &mut EvalCx<'_>, resolver: ObjRef, allow_load: bool) -> Result<u8, AttrError> {
+    if allow_load {
+        ensure_loaded(cx, resolver)?;
+    } else {
+        let parts = cx.world.parts();
+        let entry = parts.space.heap.get(resolver)?;
+        let not_ready = match parts.space.classes.get_layout(entry.class) {
+            Some(l) => !l.is_defined() || entry.slots.len() < l.slot_count() as usize,
+            None => true,
+        };
+        let unloaded = parts
+            .defs
+            .as_ref()
+            .is_some_and(|d| d.is_unloaded(parts.space, resolver) || d.is_failed(parts.space, resolver));
+        if unloaded || not_ready {
+            return Err(NotYet::not_read(
+                "CurrencyAttributeValueResolver: resolver is not loaded (a load is a write)",
+                "NATIVE_MISSION_VENDORS_AND_ATTR_RESOLVER_GAPS.md section 4.2",
+            )
+            .into());
+        }
+    }
+    let parts = cx.world.parts();
+    let space = parts.space;
     let class = space.heap.get(resolver)?.class;
     let p = space.prop(class, "FormOfCurrency").ok_or_else(|| AttrError::BadData {
         reason: "CurrencyAttributeValueResolver declares no FormOfCurrency".into(),
     })?;
+    if let Some(defs) = parts.defs
+        && defs.is_skipped_or_inherited(space, resolver, p)
+    {
+        return Err(NotYet::not_read(
+            "CurrencyAttributeValueResolver: FormOfCurrency was skipped when loading this object or its archetype",
+            "NATIVE_MISSION_VENDORS_AND_ATTR_RESOLVER_GAPS.md section 4.2",
+        )
+        .into());
+    }
     match space.classes.decl(p) {
         Some(d) if d.array_dim == 1 && matches!(d.kind, PropKind::Byte { .. }) => {}
         _ => {
@@ -125,7 +155,7 @@ fn native(cx: &mut EvalCx<'_>, resolver: ObjRef, context: ObjRef) -> Result<f32,
     if !crate::context_resolvers::is_a(cx.world.parts().space, context, REPLICATION_INFO)? {
         return Ok(0.0);
     }
-    let form = read_form_of_currency(cx, resolver)?;
+    let form = read_form_of_currency(cx, resolver, true)?;
     let amount = cx.world.currency_on_hand(context, form)?;
     // The int to single precision (the note: "the int converted to a float"); an amount past 2^24 rounds, as a
     // float conversion does.
@@ -168,7 +198,7 @@ impl ValueResolver for Currency {
         if !crate::context_resolvers::is_a(cx.world.parts().space, context, REPLICATION_INFO)? {
             return Ok(None);
         }
-        let form = read_form_of_currency(cx, resolver)?;
+        let form = read_form_of_currency(cx, resolver, true)?;
         Ok(Some(Storage::Currency { info: context, form }))
     }
 
@@ -189,7 +219,7 @@ impl ValueResolver for Currency {
         if !crate::context_resolvers::is_a(cx.world.parts().space, context, REPLICATION_INFO)? {
             return Ok(());
         }
-        let form = read_form_of_currency(cx, resolver)?;
+        let form = read_form_of_currency(cx, resolver, false)?;
         cx.world.check_currency_write(context, form, matches!(op, ProbeOp::Add))
     }
 }

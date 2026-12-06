@@ -299,15 +299,39 @@ fn script_error(text: impl Into<String>) -> VmError {
     }
 }
 
+fn require_class_defined(vm: &Vm, o: ObjRef, what: &str) -> Result<(), VmError> {
+    let class = vm.space.heap.get(o)?.class;
+    if vm.space.classes.get_layout(class).is_none_or(|l| !l.is_defined()) {
+        return Err(NotYet::not_ported(format!("{what}: object has an undefined class layout"), RECORD_GAPS).into());
+    }
+    Ok(())
+}
+
 fn require_resident(vm: &Vm, o: ObjRef, what: &str) -> Result<(), VmError> {
     let entry = vm.space.heap.get(o)?;
-    let short = vm
-        .space
-        .classes
-        .get_layout(entry.class)
-        .is_some_and(|l| entry.slots.len() < l.slot_count() as usize);
-    if vm.defs.is_unloaded(&vm.space, o) || vm.defs.is_failed(&vm.space, o) || short {
+    let not_ready = match vm.space.classes.get_layout(entry.class) {
+        Some(l) => !l.is_defined() || entry.slots.len() < l.slot_count() as usize,
+        None => true,
+    };
+    if vm.defs.is_unloaded(&vm.space, o) || vm.defs.is_failed(&vm.space, o) || not_ready {
         return Err(NotYet::not_ported(format!("{what}: object is not resident"), RECORD_GAPS).into());
+    }
+    Ok(())
+}
+
+fn require_not_skipped(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<(), VmError> {
+    if vm.parity != ParityMode::Off {
+        return Ok(());
+    }
+    let class = vm.space.heap.get(o)?.class;
+    if let Some(p) = vm.space.prop(class, name)
+        && vm.defs.is_skipped_or_inherited(&vm.space, o, p)
+    {
+        return Err(NotYet::not_read(
+            format!("{what}: {name} was skipped when loading this object or its archetype"),
+            RECORD_GAPS,
+        )
+        .into());
     }
     Ok(())
 }
@@ -319,6 +343,7 @@ fn element(vm: &mut Vm, o: ObjRef, name: &str, index: u8) -> Result<Option<Value
     if get(vm, o, name)?.is_none() {
         return Ok(None);
     }
+    require_not_skipped(vm, o, name, "query_cost")?;
     let class = vm.space.heap.get(o)?.class;
     let Some(p) = vm.space.prop(class, name) else {
         return Ok(None);
@@ -349,6 +374,7 @@ fn scalar_prop_value(
     if get(vm, o, name)?.is_none() {
         return Err(script_error(format!("the usable object's class has no {name}")));
     }
+    require_not_skipped(vm, o, name, "query_cost")?;
     let class = vm.space.heap.get(o)?.class;
     let p = vm
         .space
@@ -419,7 +445,7 @@ fn scalar_cost_fields(
 /// The `IUsable` cost query of `object` for usability type `ty` (`NATIVE_MISSION_VENDORS_AND_ATTR_RESOLVER_GAPS.md`
 /// §2.2 exhaustive 28-class census, UNVERIFIED in game): `Ok(None)` for no cost.
 pub fn query_cost(vm: &mut Vm, object: ObjRef, ty: u8) -> Result<Option<UseCost>, VmError> {
-    let _ = vm.space.heap.get(object)?;
+    require_class_defined(vm, object, "query_cost")?;
     if is_a(vm, object, INTERACTIVE_OBJECT)? || is_a(vm, object, AI_PAWN)? {
         require_resident(vm, object, "query_cost")?;
         let read = |vm: &mut Vm, name: &str| -> Result<i64, VmError> {
@@ -478,6 +504,7 @@ pub fn query_cost(vm: &mut Vm, object: ObjRef, ty: u8) -> Result<Option<UseCost>
 fn is_local_controller(vm: &mut Vm, controller: ObjRef) -> Result<bool, VmError> {
     let class = vm.space.heap.get(controller)?.class;
     let mut wi = if let Some(wi_p) = vm.space.prop(class, "WorldInfo") {
+        require_not_skipped(vm, controller, "WorldInfo", "GetNumGoldenKeysAvailable (Controller)")?;
         if !matches!(
             vm.space.classes.decl(wi_p).map(|d| (&d.kind, d.array_dim)),
             Some((PropKind::Object { .. }, 1))
@@ -508,6 +535,7 @@ fn is_local_controller(vm: &mut Vm, controller: ObjRef) -> Result<bool, VmError>
         require_resident(vm, wi, "GetNumGoldenKeysAvailable (WorldInfo)")?;
         let wi_class = vm.space.heap.get(wi)?.class;
         if let Some(nm_p) = vm.space.prop(wi_class, "NetMode") {
+            require_not_skipped(vm, wi, "NetMode", "GetNumGoldenKeysAvailable (WorldInfo)")?;
             if !matches!(
                 vm.space.classes.decl(nm_p).map(|d| (&d.kind, d.array_dim)),
                 Some((PropKind::Byte { .. }, 1))
@@ -518,6 +546,7 @@ fn is_local_controller(vm: &mut Vm, controller: ObjRef) -> Result<bool, VmError>
                 && *nm != 0
             {
                 if let Some(pl_p) = vm.space.prop(class, "Player") {
+                    require_not_skipped(vm, controller, "Player", "GetNumGoldenKeysAvailable (Controller)")?;
                     if !matches!(
                         vm.space.classes.decl(pl_p).map(|d| (&d.kind, d.array_dim)),
                         Some((PropKind::Object { .. }, 1))
@@ -548,6 +577,12 @@ pub fn golden_keys_available(vm: &mut Vm, controller: ObjRef) -> Result<i32, VmE
         let Some(p) = vm.space.prop(class, "RemoteNumGoldenKeysAvailable") else {
             return Ok(0);
         };
+        require_not_skipped(
+            vm,
+            controller,
+            "RemoteNumGoldenKeysAvailable",
+            "GetNumGoldenKeysAvailable (Controller)",
+        )?;
         if !matches!(
             vm.space.classes.decl(p).map(|d| (&d.kind, d.array_dim)),
             Some((PropKind::Int, 1))
@@ -580,12 +615,21 @@ fn get_num_golden_keys_available_native(c: &mut NativeCall<'_>) -> Result<Value,
 
 /// The controller's `PlayerReplicationInfo` when it is a `WillowPlayerReplicationInfo`.
 fn replication_info(vm: &mut Vm, controller: ObjRef) -> Result<Option<ObjRef>, VmError> {
+    require_resident(vm, controller, "PlayerReplicationInfo")?;
+    require_not_skipped(vm, controller, "PlayerReplicationInfo", "interactive (Controller)")?;
     let info = get(vm, controller, "PlayerReplicationInfo")?
         .as_ref()
         .and_then(object_of);
     match info {
-        Some(i) if is_a(vm, i, REPLICATION_INFO)? => Ok(Some(i)),
-        _ => Ok(None),
+        Some(i) => {
+            require_class_defined(vm, i, "PlayerReplicationInfo")?;
+            if is_a(vm, i, REPLICATION_INFO)? {
+                Ok(Some(i))
+            } else {
+                Ok(None)
+            }
+        }
+        None => Ok(None),
     }
 }
 
@@ -707,12 +751,16 @@ fn is_component_usable_native(c: &mut NativeCall<'_>) -> Result<Value, VmError> 
     };
     let used_type = usability_type(c, 1)?;
     let class = c.vm.space.heap.get(obj)?.class;
-    let state_prop = c
-        .vm
-        .space
-        .prop(class, "InstanceDataState")
-        .or_else(|| c.vm.space.prop(class, "InstanceState"))
-        .ok_or_else(|| script_error("IsComponentUsable: receiver declares neither InstanceDataState nor InstanceState"))?;
+    let (state_name, state_prop) = if let Some(p) = c.vm.space.prop(class, "InstanceDataState") {
+        ("InstanceDataState", p)
+    } else if let Some(p) = c.vm.space.prop(class, "InstanceState") {
+        ("InstanceState", p)
+    } else {
+        return Err(script_error(
+            "IsComponentUsable: receiver declares neither InstanceDataState nor InstanceState",
+        ));
+    };
+    require_not_skipped(c.vm, obj, state_name, "WillowInteractiveObject.IsComponentUsable")?;
     let state_sid = match c.vm.space.classes.decl(state_prop) {
         Some(d) if d.array_dim == 1 => match d.kind {
             PropKind::Struct(sid) => sid,

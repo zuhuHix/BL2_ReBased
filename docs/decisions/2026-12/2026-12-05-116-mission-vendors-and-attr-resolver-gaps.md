@@ -54,6 +54,13 @@ while keeping `ParityMode::Reference` unchanged (`0` new `native_shadows()`):
      `count.wrapping_sub(1)` for the current target, default `0` for unset `MaxAICurrentlyTargeting`, and immediate `1.0`
      for targets that are neither `WillowPawn` nor `WillowInteractiveObject` (`Senses::targeted_by_if_countable`).
 
+5. **Pre-Sol skip-guard, load-free preflight, and residency hardening:**
+   - `ow-vm/src/api.rs`: switched `check_currency_write` to load-free `find_loaded_method` across the full superclass chain (preventing unloaded superclass code loads during write-free preflight), added defined-layout/slot-count residency checks and `DefStore::is_skipped_or_inherited` guard on `Currency`, and added `find_loaded_method` fast paths before `find_method` in `currency_on_hand` and `set_currency_on_hand`.
+   - `ow-attr/src/value_resolvers/{currency,random}.rs`: kept `Currency::probe_storage` write-free without calling `ensure_loaded`, and wired `DefStore::is_skipped_or_inherited` on `FormOfCurrency`, `bUseIntegerRandomization`, `LowerBound`, `UpperBound`, `ValueLifetime`, and `SavedRandomValues` in Off mode (`Reference` untouched).
+   - `ow-combat/src/down.rs`: added residency/defined-layout checks in Off `SetCurrencyOnHand` and `DefStore::is_skipped_or_inherited` on `Currency` in Off `currency_slot` (`Reference` untouched).
+   - `ow-ai/src/awareness/vm.rs`: added defined-layout, residency, and Off `DefStore::is_skipped_or_inherited` checks on `NumAICurrentlyTargeting` in `targeted_by_if_countable` (keeping ancestry dispatch before residency and `Reference` untouched).
+   - `ow-mission/src/interactive.rs`: refused undefined class layouts in `require_resident` and before `is_a` dispatch, and wired `DefStore::is_skipped_or_inherited` on every Off semantic property read (`bCostsToUse`/`CostsToUseType`/`CostsToUseAmount`, secondary cost fields, `WorldInfo`, `NetMode`, `Player`, `RemoteNumGoldenKeysAvailable`, `PlayerReplicationInfo`, `InstanceDataState`/`InstanceState`).
+
 ### Verification
 
 - **Verified:** synthetic unit tests across `ow-attr`, `ow-vm`, `ow-combat`, `ow-ai`, `ow-items`, and `ow-mission`;
