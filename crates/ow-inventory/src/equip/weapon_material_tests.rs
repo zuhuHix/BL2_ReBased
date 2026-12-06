@@ -323,9 +323,9 @@ impl Fx {
         p
     }
 
-    /// A weapon part with optional single default `p_EmissiveColor` entry.
+    /// A weapon part with optional single default `p_TestAccentColor` entry.
     fn part(&mut self, class: &str, material: Option<ObjRef>, entry: bool) -> ObjRef {
-        let entries: &[(&str, [f32; 4])] = if entry { &[("p_EmissiveColor", [0.25, 0.5, 0.75, 1.0])] } else { &[] };
+        let entries: &[(&str, [f32; 4])] = if entry { &[("p_TestAccentColor", [0.25, 0.5, 0.75, 1.0])] } else { &[] };
         self.part_with(class, material, entries)
     }
 
@@ -719,12 +719,12 @@ fn vector_parameters_applied_for_mic_mitv_and_base() {
     let body = x.part_with(
         "WillowGame.WeaponPartDefinition",
         None,
-        &[("p_EmissiveColor", [1.0, 0.0, 0.0, 1.0]), ("p_Tint", [0.1, 0.2, 0.3, 1.0])],
+        &[("p_TestAccentColor", [1.0, 0.0, 0.0, 1.0]), ("p_TestPrimaryTint", [0.1, 0.2, 0.3, 1.0])],
     );
     let elemental = x.part_with(
         "WillowGame.WeaponPartDefinition",
         None,
-        &[("p_EmissiveColor", [0.0, 1.0, 0.5, 1.0])],
+        &[("p_TestAccentColor", [0.0, 1.0, 0.5, 1.0])],
     );
     let prefix = x.part_with(
         "WillowGame.WeaponNamePartDefinition",
@@ -746,12 +746,12 @@ fn vector_parameters_applied_for_mic_mitv_and_base() {
     assert_eq!(vpvs.len(), 2, "two unique parameters (Prefix ignored, Elemental overwrote Body)");
     assert_eq!(
         ow_attr::eval::field(&x.vm.space, &vpvs[0], "ParameterName").unwrap(),
-        &Value::Name(x.vm.space.names.find("p_EmissiveColor").unwrap())
+        &Value::Name(x.vm.space.names.find("p_TestAccentColor").unwrap())
     );
     assert_eq!(rgba_of(&x.vm, &vpvs[0]), [0.0, 1.0, 0.5, 1.0]);
     assert_eq!(
         ow_attr::eval::field(&x.vm.space, &vpvs[1], "ParameterName").unwrap(),
-        &Value::Name(x.vm.space.names.find("p_Tint").unwrap())
+        &Value::Name(x.vm.space.names.find("p_TestPrimaryTint").unwrap())
     );
     assert_eq!(rgba_of(&x.vm, &vpvs[1]), [0.1, 0.2, 0.3, 1.0]);
 
@@ -765,7 +765,7 @@ fn vector_parameters_applied_for_mic_mitv_and_base() {
     };
     let PropKind::Struct(tv_ty) = *inner else { panic!() };
     let mut existing = x.vm.space.classes.struct_layout(tv_ty).unwrap().zero().clone();
-    let name_id = x.vm.space.names.intern("p_Tint");
+    let name_id = x.vm.space.names.intern("p_TestPrimaryTint");
     let color = x.linear_color([0.1, 0.2, 0.3, 1.0]);
     {
         let layout = x.vm.space.classes.struct_layout(tv_ty).unwrap();
@@ -782,7 +782,7 @@ fn vector_parameters_applied_for_mic_mitv_and_base() {
     let body_tv = x.part_with(
         "WillowGame.WeaponPartDefinition",
         None,
-        &[("p_Tint", [0.4, 0.5, 0.6, 1.0]), ("p_NewTV", [0.8, 0.7, 0.6, 1.0])],
+        &[("p_TestPrimaryTint", [0.4, 0.5, 0.6, 1.0]), ("p_NewTV", [0.8, 0.7, 0.6, 1.0])],
     );
     let data = x.data(&[
         ("WeaponTypeDefinition", Some(wt_mitv)),
