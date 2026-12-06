@@ -12,8 +12,8 @@
 //!   whose attribute path ends in `Targetable_Is_Champion` with `AttributeContext::champion`, which is false
 //!   ("not a champion", `src/progression.hpp`) and which nothing sets. So **0.0**, whatever the context and the field,
 //!   for a resolver that serves an attribute named that way. Every other attribute this class may serve, or an outer
-//!   that is not an attribute definition listing this resolver in its `ValueResolverChain`, is `NotYet { NotPorted }`
-//!   (C++ Reference stand-in boundary). Writes are `NotYet { NotPorted }`.
+//!   that is not an attribute definition listing this resolver in its `ValueResolverChain`, is `NotYet { NotRead }`
+//!   (unchanged C++ Reference stand-in boundary). Writes are `NotYet { NotPorted }`.
 //! - `ParityMode::Off` (`NATIVE_TARGETABLE_RESOLVER.md` section 5 + `NATIVE_TARGETABLE_RESOLVER_GAPS.md` sections
 //!   1–3; **UNVERIFIED in the running game**). Pure read: writes, loads, interns, and draws nothing. Get and get-base
 //!   answer the same, in order:
@@ -83,11 +83,14 @@ fn bad(reason: String) -> AttrError {
     AttrError::BadData { reason: reason.into() }
 }
 
-/// Whether `o` is not resident: a store handle not loaded (or failed), or a stand-in without its slots.
+/// Whether `o` is not resident: a store handle not loaded (or failed), or a stand-in with missing/short slots.
 fn not_resident(space: &ObjectSpace, defs: Option<&ow_defs::DefStore>, o: ObjRef) -> Result<bool, AttrError> {
     let x = space.heap.get(o)?;
-    let stand_in = x.slots.is_empty() && space.classes.get_layout(x.class).is_some_and(|l| l.slot_count() > 0);
-    Ok(stand_in || defs.is_some_and(|d| d.is_unloaded(space, o) || d.is_failed(space, o)))
+    let short_slots = space
+        .classes
+        .get_layout(x.class)
+        .map_or(true, |l| x.slots.len() < l.slot_count() as usize);
+    Ok(short_slots || defs.is_some_and(|d| d.is_unloaded(space, o) || d.is_failed(space, o)))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -124,6 +127,13 @@ fn classify_targetable(space: &ObjectSpace, class: ClassId) -> Result<Targetable
         }
         if TARGETABLE_CLASSES.iter().any(|t| t.eq_ignore_ascii_case(path)) {
             return Ok(if saw_balance_pawn { TargetableKind::BalancePawn } else { TargetableKind::AlwaysFalse });
+        }
+        if !layout.is_defined() {
+            return Err(NotYet::not_read(
+                format!("TargetableAttributeValueResolver: class {path} layout is not defined"),
+                RECORD_GAPS,
+            )
+            .into());
         }
         if layout.super_class().is_none() && !path.eq_ignore_ascii_case("Core.Object") {
             return Err(NotYet::not_ported(
@@ -178,6 +188,13 @@ fn classify_balance(space: &ObjectSpace, balance_class: ClassId) -> Result<Balan
         if path.eq_ignore_ascii_case(BASE_BALANCE_CLASS) {
             return Ok(BalanceKind::AlwaysFalse);
         }
+        if !layout.is_defined() {
+            return Err(NotYet::not_read(
+                format!("TargetableAttributeValueResolver: class {path} layout is not defined"),
+                RECORD_GAPS,
+            )
+            .into());
+        }
         if layout.super_class().is_none() {
             if path.eq_ignore_ascii_case("Core.Object") {
                 let leaf = space
@@ -208,13 +225,26 @@ fn classify_balance(space: &ObjectSpace, balance_class: ClassId) -> Result<Balan
     )))
 }
 
-/// Scalar `name` of `o` with its declared kind (`BadData` when undeclared or fixed-array).
-fn field(space: &ObjectSpace, o: ObjRef, name: &str) -> Result<(Value, PropKind), AttrError> {
+/// Scalar `name` of `o` with its declared kind (`BadData` when undeclared or fixed-array; `NotYet { NotRead }` when
+/// skipped directly or inherited from an archetype/class default).
+fn field(
+    space: &ObjectSpace,
+    defs: Option<&ow_defs::DefStore>,
+    o: ObjRef,
+    name: &str,
+) -> Result<(Value, PropKind), AttrError> {
     let class = space.heap.get(o)?.class;
     let p = space.prop(class, name).ok_or_else(|| bad(format!("{} declares no {name}", class_path(space, o))))?;
     let decl = space.classes.decl(p).ok_or_else(|| bad(format!("{name} has no declaration")))?;
     if decl.array_dim != 1 {
         return Err(bad(format!("{name} is not a scalar property (array_dim == {})", decl.array_dim)));
+    }
+    if defs.is_some_and(|d| d.is_skipped_or_inherited(space, o, p)) {
+        return Err(NotYet::not_read(
+            format!("TargetableAttributeValueResolver: {}.{name} was skipped during decode", class_path(space, o)),
+            RECORD_GAPS,
+        )
+        .into());
     }
     Ok((space.read(o, PropAddr::scalar(p))?.clone(), decl.kind.clone()))
 }
@@ -241,31 +271,33 @@ pub fn is_champion_off(
     defs: Option<&ow_defs::DefStore>,
     context: ObjRef,
 ) -> Result<bool, AttrError> {
-    if not_resident(space, defs, context)? {
-        return Err(NotYet::not_ported(CONTEXT_NOT_LOADED, RECORD_GAPS).into());
-    }
     let class = space.heap.get(context)?.class;
     match classify_targetable(space, class)? {
         TargetableKind::NotTargetable | TargetableKind::AlwaysFalse => return Ok(false),
         TargetableKind::BalancePawn => {}
     }
-    let state = match field(space, context, "BalanceDefinitionState")? {
+    if not_resident(space, defs, context)? {
+        return Err(NotYet::not_ported(CONTEXT_NOT_LOADED, RECORD_GAPS).into());
+    }
+    let state = match field(space, defs, context, "BalanceDefinitionState")? {
         (v, PropKind::Struct(_)) => v,
         _ => return Err(bad("BalanceDefinitionState is not declared as a struct".into())),
     };
     let balance = struct_object_field(space, &state, "BalanceDefinition")
         .ok_or_else(|| bad("BalanceDefinitionState declares no scalar object BalanceDefinition".into()))?;
     let Some(balance) = balance else { return Ok(false) };
-    if not_resident(space, defs, balance)? {
-        return Err(NotYet::not_ported(BALANCE_NOT_LOADED, RECORD_GAPS).into());
-    }
     let balance_class = space.heap.get(balance)?.class;
     match classify_balance(space, balance_class)? {
         BalanceKind::AlwaysFalse => Ok(false),
-        BalanceKind::ReadsChampion => match field(space, balance, "Champion")? {
-            (Value::Bool(b), PropKind::Bool) => Ok(b),
-            _ => Err(bad("Champion is not declared as a bool".into())),
-        },
+        BalanceKind::ReadsChampion => {
+            if not_resident(space, defs, balance)? {
+                return Err(NotYet::not_ported(BALANCE_NOT_LOADED, RECORD_GAPS).into());
+            }
+            match field(space, defs, balance, "Champion")? {
+                (Value::Bool(b), PropKind::Bool) => Ok(b),
+                _ => Err(bad("Champion is not declared as a bool".into())),
+            }
+        }
     }
 }
 
@@ -277,7 +309,7 @@ pub(super) fn read_off(cx: &mut EvalCx<'_>, resolver: ObjRef, context: Option<Ob
     if not_resident(space, defs, resolver)? {
         return Err(NotYet::not_ported(RESOLVER_NOT_LOADED, RECORD_GAPS).into());
     }
-    match field(space, resolver, "ValueToResolve")? {
+    match field(space, defs, resolver, "ValueToResolve")? {
         (Value::Byte(0), PropKind::Byte { .. }) => {}
         (Value::Byte(_), PropKind::Byte { .. }) => return Ok(0.0),
         _ => return Err(bad("ValueToResolve is not declared as a byte".into())),
@@ -316,7 +348,7 @@ fn read(cx: &mut EvalCx<'_>, resolver: ObjRef, context: Option<ObjRef>) -> Resul
     let Some(attr) = attribute(cx, resolver)? else {
         let space = cx.world.parts().space;
         let owner = space.heap.get(resolver)?.outer;
-        return Err(NotYet::not_ported(
+        return Err(NotYet::not_read(
             format!(
                 "TargetableAttributeValueResolver (the C++ stand-in) whose outer {} is not an attribute definition \
                  listing it in its ValueResolverChain: the stand-in is keyed by the attribute",
@@ -331,7 +363,7 @@ fn read(cx: &mut EvalCx<'_>, resolver: ObjRef, context: Option<ObjRef>) -> Resul
     if space.names.text(name).as_ref() == CHAMPION {
         Ok(NOT_A_CHAMPION)
     } else {
-        Err(NotYet::not_ported(
+        Err(NotYet::not_read(
             format!(
                 "TargetableAttributeValueResolver for the attribute {}: the C++ stands in only {CHAMPION}",
                 space.names.text(name)

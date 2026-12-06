@@ -7,10 +7,11 @@ implemented here remains **UNVERIFIED** in the running game (no live `bl-sdk` se
 
 ### Decision
 
-Retire all 10 remaining `NotYet::not_read` sites in `crates/ow-attr/src/value_resolvers/targetable.rs` (and resolve
-`WillowVehicle.IsChampion()` in `ow-combat`, which delegates to `is_champion_off`), leaving **zero** `NotRead` stops
-in `targetable.rs` while keeping `ParityMode::Reference` `0.0` for `Targetable_Is_Champion`, Reference `NotPorted`
-writes, and `0 native_shadows()` unchanged:
+Retire all 10 remaining `NotYet::not_read` behavioral sites in `crates/ow-attr/src/value_resolvers/targetable.rs`
+(and resolve `WillowVehicle.IsChampion()` in `ow-combat`, which delegates to `is_champion_off`), keeping
+`ParityMode::Reference` 100% untouched (including its `NotRead` stand-in refusals and `NotPorted` writes), adding
+`0 native_shadows()`, and refusing skipped-decode properties (`DefStore::is_skipped_or_inherited`) and undefined
+class stubs in Off with typed `NotYet { NotRead }`:
 
 1. **Complete 37-class `ITargetable.IsChampion()` dispatch (`is_champion_off`):**
    - Replace the `first_native` allowlist and `IS_CHAMPION` `NotRead` with a single 256-capped class-chain walk
@@ -29,10 +30,14 @@ writes, and `0 native_shadows()` unchanged:
    - In `ParityMode::Off`, `Targetable::storage` returns `Ok(None)` (no storage; `add_modifier`, `remove_modifier`,
      and `set_base_value` return `false` / no-op with zero writes, loads, or RNG draws). `ParityMode::Reference`
      keeps `NotYet::not_ported`.
-4. **Reclassification of port-architecture boundaries (`NotRead` -> `NotPorted`):**
-   - Reclassify residency guards (`RESOLVER_NOT_LOADED`, `CONTEXT_NOT_LOADED`, `BALANCE_NOT_LOADED`), incomplete /
-     missing / >256-capped class-table walks (on both context and balance), and out-of-scope `ParityMode::Reference`
-     stand-in refusals (detached resolver and non-`Targetable_Is_Champion` attributes) from `NotRead` to `NotPorted`.
+4. **Reclassification of Off port-architecture boundaries (`NotRead` -> `NotPorted`) & pre-Sol hardening:**
+   - Reclassify Off residency guards (`RESOLVER_NOT_LOADED`, `CONTEXT_NOT_LOADED`, `BALANCE_NOT_LOADED`) and
+     incomplete / missing / >256-capped class-table walks (on both context and balance) from `NotRead` to `NotPorted`.
+   - Keep `ParityMode::Reference` untouched (`NotRead` for detached/non-`Targetable_Is_Champion`, `NotPorted` for
+     writes).
+   - Guard all Off property reads (`ValueToResolve`, `BalanceDefinitionState`, `Champion`) with
+     `DefStore::is_skipped_or_inherited` -> `NotYet { NotRead }`, order class ancestry checks before residency checks,
+     and check short slots in `not_resident` plus undefined class stubs -> `NotYet { NotRead }`.
 
 ### Verification
 

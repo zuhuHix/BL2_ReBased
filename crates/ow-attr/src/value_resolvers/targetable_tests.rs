@@ -101,12 +101,12 @@ fn reference_refuses_any_other_attribute_and_an_outer_that_does_not_list_it() {
         text(&e).contains("stands in only Targetable_Is_Champion"),
         "{e}"
     );
-    assert!(matches!(missing(e), Missing::NotPorted));
+    assert!(matches!(missing(e), Missing::NotRead));
     // Named as the champion attribute, but the resolver is not its subobject: not the installed shape.
     let loose = attr(&mut fx, "Targetable_Is_Champion", false);
     let e = value(&mut fx, loose, source).unwrap_err();
     assert!(text(&e).contains("is not an attribute definition"), "{e}");
-    assert!(matches!(missing(e), Missing::NotPorted));
+    assert!(matches!(missing(e), Missing::NotRead));
 }
 
 /// The Off rule (`NATIVE_TARGETABLE_RESOLVER.md` section 5 + `NATIVE_TARGETABLE_RESOLVER_GAPS.md` sections 1–5).
@@ -371,6 +371,12 @@ fn off_lazy_objects_are_not_ported_with_zero_loads() {
     assert_eq!(x.refused(pawn), super::targetable::BALANCE_NOT_LOADED);
     let lazy_pawn = x.lazy("WillowGame.WillowAIPawn");
     assert_eq!(x.refused(lazy_pawn), super::targetable::CONTEXT_NOT_LOADED);
+    // Ancestry precedes residency: unloaded AlwaysFalse context or balance returns 0.0 without failing residency.
+    let lazy_player = x.lazy("WillowGame.WillowPlayerPawn");
+    assert_eq!(x.ask(lazy_player).unwrap(), 0.0);
+    let lazy_io_bal = x.lazy("WillowGame.InteractiveObjectBalanceDefinition");
+    let ai_with_lazy_io_bal = x.with_balance("WillowGame.WillowAIPawn", Some(lazy_io_bal));
+    assert_eq!(x.ask(ai_with_lazy_io_bal).unwrap(), 0.0);
 
     // Unloaded resolver (step 0): NotPorted, zero loads.
     let player = x.make("WillowGame.WillowPlayerPawn");
@@ -475,4 +481,160 @@ fn off_incomplete_or_capped_class_chains_are_not_ported() {
     let pawn = x.with_balance("WillowGame.WillowAIPawn", Some(deep_bal));
     let what = x.refused(pawn);
     assert!(what.contains("longer than 256 classes"), "{what}");
+
+    // Undefined class stub -> NotYet(NotRead).
+    let stub_cls = x.fx.w.space.classes.declare("Toy.UndefinedStub").unwrap();
+    let e = super::targetable::targetable(&x.fx.w.space, stub_cls).unwrap_err();
+    assert!(matches!(e, AttrError::NotYet(ref n) if n.missing == Missing::NotRead && n.what.contains("not defined")));
+}
+
+// 8. Pre-Sol hardening: direct, inherited, and nested skipped properties refuse with NotYet(NotRead).
+#[test]
+fn off_skipped_direct_inherited_and_nested_properties_refuse_not_read() {
+    use ow_core::ObjectPath;
+    use ow_defs::identity::IdentityPolicy;
+    use ow_package::testkit::{Export, ints, reflect::Declarations, script::ScriptToy};
+
+    let dir = std::env::temp_dir().join(format!("ow-attr-targetable-skip-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let eng_pkg = {
+        let mut d = Declarations::new(&["Object", "Struct", "Bool"]);
+        let core = d.p.add_import("Core", "Package", 0, "Core");
+        let obj = d.p.add_import("Core", "Class", core, "Object");
+        let pawn = d.cls("Pawn", obj);
+        let _base_bal = d.cls("BaseBalanceDefinition", obj);
+        let bds = d.struct_("BalanceDefinitionState", None);
+        d.prop("Object", bds, "BalanceDefinition", obj);
+        d.prop("Struct", pawn, "BalanceDefinitionState", bds);
+        d.build()
+    };
+    let willow_pkg = {
+        let mut d = Declarations::new(&["Bool", "Byte"]);
+        let core = d.p.add_import("Core", "Package", 0, "Core");
+        let obj = d.p.add_import("Core", "Class", core, "Object");
+        let eng = d.p.add_import("Core", "Package", 0, "Engine");
+        let pawn = d.p.add_import("Core", "Class", eng, "Pawn");
+        let base_bal = d.p.add_import("Core", "Class", eng, "BaseBalanceDefinition");
+        let _ai_pawn = d.cls("WillowAIPawn", pawn);
+        let ai_bal = d.cls("AIPawnBalanceDefinition", base_bal);
+        d.prop("Bool", ai_bal, "Champion", 0);
+        let res = d.cls("TargetableAttributeValueResolver", obj);
+        d.prop("Byte", res, "ValueToResolve", 0);
+        d.build()
+    };
+    let data_pkg = {
+        let mut t = ScriptToy::with_imports(&["Class"]);
+        let wp = t.p.add_import("Core", "Package", 0, "WillowGame");
+        let ai_bal_imp = t.p.add_import("Core", "Class", wp, "AIPawnBalanceDefinition");
+        let ai_pawn_imp = t.p.add_import("Core", "Class", wp, "WillowAIPawn");
+        let res_imp = t.p.add_import("Core", "Class", wp, "TargetableAttributeValueResolver");
+
+        // 1. Direct skip on Champion + child inheriting that skip.
+        let mut b_arch_body = ints(&[0]);
+        b_arch_body.extend(t.p.tag("Champion", "IntProperty", &[0x01]));
+        b_arch_body.extend_from_slice(&t.none);
+        let b_arch = t.p.add_export(ai_bal_imp, "Bal_SkippedChamp", b_arch_body);
+
+        let mut b_child_body = ints(&[0]);
+        b_child_body.extend_from_slice(&t.none);
+        let mut b_child = Export::new(ai_bal_imp, "Bal_InheritsSkippedChamp", b_child_body);
+        b_child.archetype = b_arch;
+        t.p.add_export_with(b_child);
+
+        // 2. Nested struct skip inside BalanceDefinitionState.
+        let mut nested = t.p.tag("BalanceDefinition", "ObjectProperty", &[0x01]);
+        nested.extend_from_slice(&t.none);
+        let mut p_body = ints(&[0]);
+        p_body.extend(t.p.struct_tag("BalanceDefinitionState", "BalanceDefinitionState", &nested));
+        p_body.extend_from_slice(&t.none);
+        t.p.add_export(ai_pawn_imp, "Pawn_NestedSkippedState", p_body);
+
+        // 3. Direct skip on ValueToResolve.
+        let mut r_body = ints(&[0]);
+        r_body.extend(t.p.tag("ValueToResolve", "IntProperty", &[0x01]));
+        r_body.extend_from_slice(&t.none);
+        t.p.add_export(res_imp, "Res_SkippedValue", r_body);
+
+        t.build()
+    };
+
+    let core_pkg = {
+        let mut d = Declarations::new(&[]);
+        d.cls("Object", 0);
+        d.build()
+    };
+    let mut defs = DefStore::from_synthetic(
+        &dir,
+        &[
+            ("Core.upk", core_pkg.as_slice()),
+            ("Engine.upk", eng_pkg.as_slice()),
+            ("WillowGame.upk", willow_pkg.as_slice()),
+            ("GD_TargetableSkip.upk", data_pkg.as_slice()),
+        ],
+        IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+    )
+    .unwrap();
+    let mut space = ObjectSpace::new();
+
+    let bal_direct = defs
+        .find(&mut space, &ObjectPath::parse("GD_TargetableSkip.Bal_SkippedChamp").unwrap())
+        .unwrap()
+        .unwrap();
+    let bal_inh = defs
+        .find(
+            &mut space,
+            &ObjectPath::parse("GD_TargetableSkip.Bal_InheritsSkippedChamp").unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+    let pawn_nested = defs
+        .find(
+            &mut space,
+            &ObjectPath::parse("GD_TargetableSkip.Pawn_NestedSkippedState").unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+    let res_skipped = defs
+        .find(&mut space, &ObjectPath::parse("GD_TargetableSkip.Res_SkippedValue").unwrap())
+        .unwrap()
+        .unwrap();
+
+    // Nested struct skip on BalanceDefinitionState -> NotRead!
+    let err = super::targetable::is_champion_off(&space, Some(&defs), pawn_nested).unwrap_err();
+    assert!(
+        matches!(err, AttrError::NotYet(ref n) if n.missing == Missing::NotRead && n.what.contains("skipped")),
+        "nested BalanceDefinitionState skip must refuse NotRead, got {err:?}"
+    );
+
+    // Direct and inherited Champion skip on AIPawnBalanceDefinition -> NotRead!
+    let ai_pawn_c = space.classes.by_path("WillowGame.WillowAIPawn").unwrap();
+    let p_bds = space.prop(ai_pawn_c, "BalanceDefinitionState").unwrap();
+    let PropKind::Struct(bds_sid) = space.classes.decl(p_bds).unwrap().kind.clone() else {
+        panic!("BalanceDefinitionState must be struct");
+    };
+    for (label, bal) in [("direct Champion skip", bal_direct), ("inherited Champion skip", bal_inh)] {
+        let pawn = space.alloc(ai_pawn_c, "TestPawn", None, Origin::Runtime).unwrap();
+        *space.slot_mut(pawn, PropAddr::scalar(p_bds)).unwrap() =
+            Value::structure(bds_sid, vec![Value::Object(Some(bal))]);
+        let err = super::targetable::is_champion_off(&space, Some(&defs), pawn).unwrap_err();
+        assert!(
+            matches!(err, AttrError::NotYet(ref n) if n.missing == Missing::NotRead && n.what.contains("skipped")),
+            "{label}: expected NotRead, got {err:?}"
+        );
+    }
+
+    // Direct ValueToResolve skip on TargetableAttributeValueResolver -> NotRead!
+    let mut fx = Fx::new();
+    fx.w.space = space;
+    fx.w.defs = Some(defs);
+    let mut cx = EvalCx::new(&mut fx.w);
+    let err = super::targetable::read_off(&mut cx, res_skipped, None).unwrap_err();
+    assert!(
+        matches!(err, AttrError::NotYet(ref n) if n.missing == Missing::NotRead && n.what.contains("skipped")),
+        "ValueToResolve skip must refuse NotRead, got {err:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
