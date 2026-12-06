@@ -144,7 +144,7 @@ player at the region's game stage (below).
   evaluator (`AttributeInitializationDefinition.EvaluateInitializationData` family), the global level cap, the uncommon chest
   multiplier, `rand()`.
 - **Constants / formulas:** flat random `float(rand()) x (1.0 / 32767.0)` in single precision (reciprocal constant
-  `1/32767 = 3.0518509e-05`, `0x3800_0100`; see [NATIVE_ITEM_POOL_ROLL_GAPS.md](NATIVE_ITEM_POOL_ROLL_GAPS.md)
+  `1/32767 = 3.0518509e-05`; see [NATIVE_ITEM_POOL_ROLL_GAPS.md](NATIVE_ITEM_POOL_ROLL_GAPS.md)
   section 8); weight floor 1e-8; level cap 50 (below). Default `OuterPoolChance` 1.0.
 - **Edge cases:** `Quantity` <= 0 spawns nothing. A nested pool with an empty `BalancedItems` is treated as absent
   (46 of the 591 pool-to-pool entries in `Startup.upk` point at one). A pool whose every entry is a balance with no

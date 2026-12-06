@@ -29,8 +29,8 @@ unchanged and no production code modified in this lane:
    build indexes loaded `KeyedItemPoolDefinition` objects by `Key` and appends matching single-entry pools from
    `PlayerClassIdentifiers[*].CharacterCustomizations` and `LegacyPlayerClassIdentifiers[*].CharacterCustomizations`
    weighted by each class's `ClassDropInitializationDefinition` (`bDropOnDeath = true`). Unmatched keys stay empty
-   (gate fails, zero draws, zero share when nested). Legacy entries also populate per-class `AsterClassMods` and
-   `LobeliaClassMods`.
+   (gate fails, zero candidate-selection draws, zero share when nested). Legacy entries also populate per-class
+   `AsterClassMods` and `LobeliaClassMods`.
 2. **Class mod pool runtime fill:** `WillowGlobals` populates `PlayerClassIdentifiers`, `PlayerNameIdentifiers`, and
    `LegacyPlayerClassIdentifiers` by scanning all loaded instances in memory (4 base classes in `Startup.upk`, plus
    Mechromancer and Psycho in `Tulip_Startup_SF.upk` / `Lilac_Startup_SF.upk` / `Anemone_Startup_SF.upk` when loaded).

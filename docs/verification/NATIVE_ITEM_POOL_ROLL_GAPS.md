@@ -21,7 +21,7 @@ until implemented) and records how they relate to the VM loot natives (`crates/o
 
 | Gap | `pools.rs` site | Rule summary | Confidence | Status |
 |---|---|---|---|---|
-| 1 | Keyed pools (`pools.rs:1479`) | `KeyedItemPoolDefinition` has no roll-time special case; it rolls strictly over `BalancedItems`. During `WillowGlobals` initialization (`bClassDropsInitialized`), a build pass indexes loaded keyed pools by `Key` and appends matching entries from `PlayerClassIdentifiers[*].CharacterCustomizations` and `LegacyPlayerClassIdentifiers[*].CharacterCustomizations` weighted by each class's `ClassDropInitializationDefinition`. Unmatched keys leave `BalancedItems` empty (pool gate fails, zero draws, zero share when nested). | high | UNVERIFIED |
+| 1 | Keyed pools (`pools.rs:1479`) | `KeyedItemPoolDefinition` has no roll-time special case; it rolls strictly over `BalancedItems`. During `WillowGlobals` initialization (`bClassDropsInitialized`), a build pass indexes loaded keyed pools by `Key` and appends matching entries from `PlayerClassIdentifiers[*].CharacterCustomizations` and `LegacyPlayerClassIdentifiers[*].CharacterCustomizations` weighted by each class's `ClassDropInitializationDefinition`. Unmatched keys leave `BalancedItems` empty (pool gate fails, zero candidate-selection draws, zero share when nested). | high | UNVERIFIED |
 | 2 | Class mod pool runtime fill (`pools.rs:1495`, dec `2026-11-13-04`) | `WillowGlobals` populates `PlayerClassIdentifiers`, `PlayerNameIdentifiers`, and `LegacyPlayerClassIdentifiers` by scanning all loaded instances in memory (all loaded installed classes, not only active players: 4 in `Startup.upk`, plus Mechromancer and Psycho in `Tulip_Startup_SF.upk` / `Lilac_Startup_SF.upk` / `Anemone_Startup_SF.upk`). Triggered during `WillowGlobals` initialization (guarded by `bClassDropsInitialized`), undone by `WillowGlobals` teardown (clears guard so it can re-run on the next initialization cycle). DLC mount/unmount refreshes the identifier arrays and clears cached balance modifiers. | high | UNVERIFIED |
 | 3 | Uncommon chest multiplier (`pools.rs:1598`) | `BalanceModifierDefinition.GetUncommonChestItemPoolWeightMultiplier(GameStage)`: reads local player 0's 0-based playthrough index (`0` if no active world/player). For `playthrough >= 2`, scans `PlayThroughBasedBalanceModifiers[playthrough].BalanceModifiers` backwards for the first entry with `MinEffectiveLevel <= GameStage` and evaluates `ChestItemPool_Weight_2_Uncommon_PT3_Multiplier` with no context (`0.18` at 50, `0.075` at 61, `0.0375` at 73 in `BalanceMod_PT3`). For `playthrough == 0` or `1`, evaluates `ChestItemPool_Weight_2_Uncommon_PT1_Multiplier` (`1.0`) or `_PT2_Multiplier` (`0.45`) from index `2` (`BalanceMod_PT3`). Missing object, unmatched stage (`< 50` in PT3), negative or out-of-range playthrough, or `abs(result) < 1e-8` yields `1.0`. | high | UNVERIFIED |
 | 4 | Per-player ammo multiplier (`pools.rs:1801`) | `BalanceModifierDefinition.GetAmmoDropsPerPlayerMultiplier(Context, GameStage)`: returns `1.0` when no active world/player or `playthrough < 2` (including negative). For `playthrough >= 2`, looks up `PlayThroughBasedBalanceModifiers[playthrough]` directly (no clamping or wrapping; out-of-range `>= 4` returns `1.0`, and slot `3` is unpopulated on stock data so it also returns `1.0`), scans `BalanceModifiers` backwards for `MinEffectiveLevel <= GameStage`, and evaluates `AmmoDropsPerPlayerMultiplier` with `Context` (`3.0` for levels 50, 61, 73 in `BalanceMod_PT3`; no `1e-8` clamp; unmatched stage `< 50` returns `1.0`). | high | UNVERIFIED |
@@ -73,8 +73,10 @@ dedicated keyed-pool build pass runs:
 
 **Fallback when `Key` is missing (or before build / after teardown):** no entries are appended to `BalancedItems`, so
 the keyed pool stays empty. At roll time, an empty `KeyedItemPoolDefinition` fails the pool gate (no reachable entry),
-returns `false`, spawns nothing, and draws no random number. When referenced as a nested pool inside an outer pool, its
-empty `BalancedItems` causes the outer pool to treat it as absent and give it zero share (matching `NATIVE_LOOT.md`).
+returns `false`, spawns nothing, and performs zero candidate-selection draws (note that `Quantity` is evaluated before
+the gate per `NATIVE_LOOT.md` step 1, so a random `Quantity` can still consume a draw before the gate closes). When
+referenced as a nested pool inside an outer pool, its empty `BalancedItems` causes the outer pool to treat it as absent
+and give it zero share (matching `NATIVE_LOOT.md`).
 
 **Teardown:** during `WillowGlobals`'s class-drop teardown (section 3.2), the matching cleanup clears
 `InitializationDefinition` on single-entry `CharacterCustomizations` pools, clears `AsterClassMods` and
@@ -280,19 +282,19 @@ order: for every pool whose `bAutoReadyItems == false`, `FRand()` is drawn **bef
 Both `ItemPool.SpawnBalancedInventoryFromPool` and `ItemPool.SpawnBalancedInventoryFromInventoryBalanceDefinition` call
 matching single-precision weighted-pick helpers (reconciling [NATIVE_LOOT.md](NATIVE_LOOT.md)'s earlier `/ 32767`
 shorthand). Each draw computes `r = total_weight * (float(rand()) * (1.0 / 32767.0))` in single precision — multiplying
-by the single-precision reciprocal constant `3.0518509e-05` (`0x3800_0100`) rather than dividing by `32767.0` — and
-walks active candidates in list order with a single-precision accumulator `running` starting at `0.0`: candidate `i`
-with weight `w` matches when `running <= r <= running + w` (writing candidate `i` to the output parameter and returning
-`true`), otherwise `running` advances by `w`.
+by the single-precision reciprocal constant `3.0518509e-05` rather than dividing by `32767.0` — and walks active
+candidates in list order with a single-precision accumulator `running` starting at `0.0`: candidate `i` with weight `w`
+matches when `running <= r <= running + w` (writing candidate `i` to the output parameter and returning `true`),
+otherwise `running` advances by `w`.
 
 **IEEE-754 rounding note (reciprocal multiply vs division):** in IEEE-754 single precision, `32767.0 * (1.0 / 32767.0)`
-equals `1.0` exactly (`0x3f80_0000`), and `(total_weight * 32767.0) * (1.0 / 32767.0) <= total_weight` holds for every
-finite single-precision `total_weight`. When `total_weight` and `running` sum the same positive weights in the same
-order, the final interval endpoint equals `total_weight` bit-for-bit, so reciprocal multiplication lands on (or inside)
-the final closed interval rather than overshooting by 1 ULP the way single-precision division
-`(total_weight * float(rand())) / 32767.0` can (for example the `past = [0x4013_1c7f, 0x3fc6_4701]` pair at
-`rand = 32767` in `crates/ow-items/src/pools.rs:3200`, which overshoots under division but selects candidate `1` under
-reciprocal multiplication).
+equals `1.0` exactly, so right-associated `total_weight * (float(rand()) * (1.0 / 32767.0))` evaluates to
+`total_weight` at the maximum draw `rand() == 32767` (and stays at or below `total_weight` for every valid `rand()`
+value). When `total_weight` and `running` sum the same positive weights in the same order, the final interval endpoint
+equals `total_weight` bit-for-bit, so right-associated reciprocal multiplication lands on (or inside) the final closed
+interval rather than overshooting by 1 ULP the way single-precision division `(total_weight * float(rand())) / 32767.0`
+can (for example the existing two-weight fixture at `crates/ow-items/src/pools.rs:3199-3200` at `rand = 32767`, which
+overshoots under division but selects candidate `1` under right-associated reciprocal multiplication).
 
 **Past every interval (or empty list):** if no candidate matches — because the candidate list is empty, or because a
 draw value `r` falls strictly past the final accumulated `running` — the helper **returns `false`** without selecting
@@ -341,21 +343,27 @@ rules.
 **Code-path map on `origin/main` (`7292d79c`) and where mode-specific routing is required:**
 
 - **Standalone `ow-items` roller (`crates/ow-items/src/pools.rs`):** Owns all seven `NotRead` gaps (`pools.rs:364, 373,
-  391, 1346, 1479, 1495, 1598, 1801, 1830, 1885/1895`). In particular, `single_draw` (`pools.rs:1885`) currently divides
-  by `32_767.0` and returns `NotYet::NotRead` on an interval miss, `Listing::Readied` (`pools.rs:1829`) refuses with
-  `NotRead`, and `Listing::Death` (`pools.rs:1858-1863`) currently evaluates `PoolProbability` before drawing `FRand()`
-  and skips the draw at `chance <= 0.0`. Every change in `ow-items/src/pools.rs` **requires `ParityMode::Off` gating**
-  so `ParityMode::Reference` remains unchanged.
+  391, 1346, 1479, 1495, 1598, 1801, 1830, 1885/1895`). In `roll_pool` (`pools.rs:1222-1249`), `ParityMode::Reference`
+  already dispatches to `reference_drops` (rejecting `Listing::Death`, `Listing::Readied`, and `variance.is_some()` with
+  `ItemError::WrongMode`), so the `Off` roller (`single_draw`, `source`, `entries`, `has_entries`, multiplier queries)
+  is already Off-only; only shared `PoolData` / `DEFAULT_CHAIN` default-lookup changes need care to keep
+  `ParityMode::Reference` unchanged. Because `roll_pool` returns `Result<Vec<PoolDrop>, ItemError>` with no success
+  boolean, a pick miss in standalone `ow-items` skips spawning for that iteration and continues remaining `Quantity`
+  iterations (no `false` boolean is returned on the standalone API). On `origin/main` (`7292d79c`), `single_draw`
+  (`pools.rs:1885`) currently divides by `32_767.0` and returns `NotYet::NotRead` on an interval miss,
+  `Listing::Readied` (`pools.rs:1829`) refuses with `NotRead`, and `Listing::Death` (`pools.rs:1858-1863`) currently
+  evaluates `PoolProbability` before drawing `FRand()` and skips the draw at `chance <= 0.0`.
 - **VM `SpawnBalancedInventoryFromPool` Off native (`crates/ow-combat/src/loot.rs:1788-1800, 1881-1900`):** Runs only on
-  the `ParityMode::Off` path (`spawn_from_pool_off`), already records a failed pick (`Ok(false)`) and continues
-  remaining `Quantity` iterations on a pick miss (`loot.rs:1798-1800`), and currently computes
-  `total * f32::from(rand15) / 32_767.0` (`loot.rs:1788`, needing only the reciprocal-multiply update, with no new mode
-  branch).
+  the `ParityMode::Off` path (`spawn_from_pool_off`), already records a failed pick (`Ok(false)`) to mark the native's
+  boolean return `false` while continuing remaining `Quantity` iterations (`loot.rs:1798-1800`), and currently computes
+  `total * f32::from(rand15) / 32_767.0` (`loot.rs:1788`, needing only the right-associated reciprocal-multiply update,
+  with no new mode branch).
 - **VM `SpawnBalancedInventoryFromInventoryBalanceDefinition` native (`crates/ow-inventory/src/spawn.rs:375-398`):**
   Calls the shared double-precision `pick_candidate` helper with **no `ParityMode` branch at that call site**
   (`spawn.rs:375-398` serves both `Reference` and `Off`). Switching the VM balance-spawn native to the single-precision
-  reciprocal-multiply picker in `ParityMode::Off` **requires explicit mode-specific routing** (`vm.parity ==
-  ParityMode::Off`) so `ParityMode::Reference` stays unchanged.
+  reciprocal-multiply picker in `ParityMode::Off` (and marking its boolean return `false` on a miss while continuing
+  remaining `Quantity` iterations) **requires explicit `ParityMode::Off` routing** (`vm.parity == ParityMode::Off`) so
+  `ParityMode::Reference` stays unchanged.
 
 **Preflight, residency, and partial-write discipline:** read-only pool evaluation, balance-modifier queries, and default
 lookups perform zero mutations on refusal, checking residency of referenced pool, class-identifier, customization, and
@@ -375,41 +383,48 @@ count as observable side effects, so any `NotYet` raised after any of those coun
    - When no entry matches `Key` (or before initialization), treat `BalancedItems` as empty (gate fails, spawns
      nothing, zero share when nested).
    - **Synthetic tests:** keyed pool with matching `Key` rolls the associated class customization pool weighted by
-     `A * B`; keyed pool with unmatched `Key` returns empty with zero RNG draws; nested unmatched keyed pool takes zero
-     share in an outer pool.
+     `A * B`; keyed pool with unmatched `Key` (and constant `Quantity`) returns empty with zero candidate-selection RNG
+     draws (while a random `Quantity` still draws before the gate per `pools.rs:1682-1693`); nested unmatched keyed pool
+     takes zero share in an outer pool.
 2. **Class mod pools (`pools.rs:1495`, Off):**
    - Populate `PlayerClassIdentifiers` from all loaded `PlayerClassIdentifierDefinition` objects in the active package
      set (4 base classes when scanning `Startup.upk` alone; 6 when Tulip and Lilac startup packages are included).
    - Populate the six global class mod pools (`GlobalsDefinition.CommonClassMods`..`SlayerOfTerramorphousClassMods`),
      plus `Pool_ClassMod_00_Aster` and `Pool_ClassMod_Lobelia_All` when loaded, with one entry per qualifying class
-     weighted by `A * B` (`ClassDropChance[n - 1]` for `k >= 1`, `(1 - n * f) / C` for `k == 0`, `C =
-     PlayerClassIdentifiers.Length`, `bDropOnDeath = true`).
+     weighted by `A * B` (`k * f` = `k * ClassDropChance[n - 1]` for `k >= 1`, `(1 - n * f) / C` for `k == 0`, `C =
+     PlayerClassIdentifiers.Length`, `bDropOnDeath = true`, matching `NATIVE_ITEM_RULES.md` section 3).
    - **Synthetic tests:** solo Maya with 4 loaded classes yields weights `0.5` (Siren) and `0.125` (each other class)
-     under a non-controller context and `1 * 0.5` Siren-only under a controller context; 6 loaded classes changes
-     non-present class weight to `(1 - 0.5) / 6`; idempotent across teardown and re-init.
+     under a non-controller context and `1 * 0.5` Siren-only under a controller context; two Sirens in a 2-player party
+     (`k = 2, n = 2, f = 0.33`) yields `2 * 0.33 = 0.66` for Siren; 6 loaded classes changes non-present solo class
+     weight to `(1 - 0.5) / 6`; idempotent across teardown and re-init.
 3. **Uncommon chest multiplier (`pools.rs:1598`, Off):**
    - Implement section 5 directly against the loaded `BalanceModifierDefinition` table (indexed by
-     `PlaythroughToBalance - 1`, length 4, indices `0..=3`, no clamp/wrap). Without a loaded PT3
-     `BalanceModifierDefinition`, all playthroughs return `1.0`. With `BalanceMod_PT3` loaded: PT1 = `1.0`, PT2 =
-     `0.45`, PT3 = `1.0` (`stage < 50`), `0.18` (`50..=60`), `0.075` (`61..=72`), `0.0375` (`>= 73`); negative or
+     `PlaythroughToBalance - 1`, length 4, indices `0..=3`, no clamp/wrap). Without a loaded slot `2`
+     (`BalanceMod_PT3`) modifier, branches that consult slot `2` (PT1, PT2, and PT3) return `1.0`, while slot `3` is
+     still looked up independently at `PlayThroughBasedBalanceModifiers[3]`. With `BalanceMod_PT3` loaded: PT1 = `1.0`,
+     PT2 = `0.45`, PT3 = `1.0` (`stage < 50`), `0.18` (`50..=60`), `0.075` (`61..=72`), `0.0375` (`>= 73`); negative or
      out-of-range (`>= 4`) playthrough returns `1.0`; slot `3` is empty (`None`) in stock data (returning `1.0`), whereas
-     a populated synthetic slot `3` (`PlaythroughToBalance = 4`) is evaluated via section 4.2; `abs(v) < 1e-8` clamps to
-     `1.0`.
+     a populated synthetic slot `3` (`PlaythroughToBalance = 4`) is evaluated via section 4.2 regardless of whether slot
+     `2` is present; `abs(v) < 1e-8` clamps to `1.0`.
    - **Synthetic tests:** cover PT1, PT2, PT3 at stages `49`, `50`, `61`, `73`, playthrough `-1` and `4` (out of range),
-     unpopulated slot `3` (stock data -> `1.0`), a populated synthetic slot `3` (`PlaythroughToBalance = 4`), missing
-     PT3 modifier, and near-zero `< 1e-8` clamping to `1.0`.
+     unpopulated slot `3` (stock data -> `1.0`), a populated synthetic slot `3` (`PlaythroughToBalance = 4`) with slot
+     `2` (`BalanceMod_PT3`) **absent** returning a non-`1.0` stage multiplier, missing slot `2` modifier for PT1/PT2/PT3
+     (`1.0`), and near-zero `< 1e-8` clamping to `1.0`.
 4. **Per-player ammo multiplier (`pools.rs:1801`, Off):**
-   - Implement section 6 directly: `playthrough < 2`, out-of-range `playthrough >= 4`, unpopulated slot `3` on stock
-     data, missing `BalanceMod_PT3`, or `GameStage < MinEffectiveLevel` all return `1.0`. For `playthrough == 2` with
-     `BalanceMod_PT3` and `GameStage >= 50` (or a populated synthetic slot `3` with `PlaythroughToBalance = 4`),
-     evaluates `AmmoDropsPerPlayerMultiplier` (`3.0` in stock data, with no `1e-8` clamp).
+   - Implement section 6 directly: `playthrough < 2`, out-of-range `playthrough >= 4`, an unpopulated slot for the
+     queried playthrough (`slot 2` absent when `playthrough == 2`, or `slot 3` unpopulated on stock data when
+     `playthrough == 3`), or `GameStage < MinEffectiveLevel` all return `1.0`. For `playthrough == 2` with
+     `BalanceMod_PT3` and `GameStage >= 50` (or `playthrough == 3` with a populated synthetic slot `3`, independent of
+     whether slot `2` is present), evaluates `AmmoDropsPerPlayerMultiplier` (`3.0` in stock data, with no `1e-8` clamp).
    - **Synthetic tests:** PT1/PT2 return `1.0`; PT3 at stage `49` returns `1.0`; PT3 at stages `50`, `61`, `73` returns
      `3.0`; unpopulated slot `3`, `-1`, and `4` return `1.0`; a populated synthetic slot `3` (`PlaythroughToBalance =
-     4`) evaluates its stage entry; synthetic entry with `0.0` returns `0.0` (verifying no `1e-8` clamp).
+     4`) with slot `2` (`BalanceMod_PT3`) **absent** returns a non-`1.0` stage multiplier; synthetic entry with `0.0`
+     returns `0.0` (verifying no `1e-8` clamp).
 5. **Readied roll (`Listing::Readied`, `pools.rs:1829-1835`, proposed follow-up Off contract):**
    - *(Current `origin/main` `7292d79c`: `Listing::Readied` refuses with `NotRead` at `pools.rs:1829`, and the standalone
      `Listing::Death` path at `pools.rs:1858-1863` currently evaluates `PoolProbability` first and skips the `FRand()`
-     draw when `chance <= 0.0`. `ParityMode::Reference` keeps that behavior unchanged.)*
+     draw when `chance <= 0.0`. `ParityMode::Reference` rejects `Listing::Death` and `Listing::Readied` at
+     `pools.rs:1232` and remains unchanged.)*
    - In the proposed Off implementation, keep listed pools where `bAutoReadyItems == true` (class default `true`). For
      each matching entry, **unconditionally draw `r = FRand()` first**, then evaluate `PoolProbability` (no
      `AmmoDrops_PerPlayer` multiplier), and fire iff `chance > 0.0` and `r <= chance` (matching section 7's script
@@ -420,21 +435,24 @@ count as observable side effects, so any `NotYet` raised after any of those coun
      pool with `PoolProbability = 1.0` fires; `AmmoDrops_PerPlayer` initialization definition is NOT scaled by
      `GetAmmoDropsPerPlayerMultiplier` in `Listing::Readied`.
 6. **Single-precision draw past every interval (`pools.rs:1885,1895`, `loot.rs:1788`, `spawn.rs:375`, Off):**
-   - Use `r = total * (float(rand) * (1.0 / 32767.0))` in single precision (reciprocal constant `3.0518509e-05` /
-     `0x3800_0100`). Apply in Off mode in `ow-items/src/pools.rs:1885` (mode-gated), `ow-combat/src/loot.rs:1788`
-     (already Off-only), and `ow-inventory/src/spawn.rs:375` (requiring an explicit `vm.parity == ParityMode::Off`
-     branch so `Reference`'s double-precision picker stays unchanged).
+   - Use right-associated `r = total * (float(rand) * (1.0 / 32767.0))` in single precision (reciprocal constant
+     `3.0518509e-05`). Apply in Off mode in `ow-items/src/pools.rs:1885` (already Off-only),
+     `ow-combat/src/loot.rs:1788` (already Off-only), and `ow-inventory/src/spawn.rs:375` (requiring an explicit
+     `vm.parity == ParityMode::Off` branch so `Reference`'s double-precision picker stays unchanged).
    - Return an optional candidate index (`None` when the candidate list is empty or `r` falls strictly past every
-     accumulated closed interval). When `None`, skip spawning for that iteration, mark the pool roll's success boolean
-     `false`, and continue remaining `Quantity` iterations.
-   - **Synthetic tests:** (a) because single-precision reciprocal multiplication satisfies `(total * 32767.0) * (1.0 /
-     32767.0) <= total` and `total * (32767.0 * (1.0 / 32767.0)) == total`, test `pools.rs:3200`'s
-     `[0x4013_1c7f, 0x3fc6_4701]` weights at `rand = 32767` to confirm reciprocal multiplication lands on the final
-     closed endpoint (`Some(1)`) instead of overshooting by 1 ULP as division did; (b) test the miss path directly on
-     the interval-walk helper with `r` strictly past the final accumulated sum (for example `r = total.next_up()`) to
-     confirm it returns `None` without selecting the last candidate or retrying; and (c) test an empty-candidate pool /
-     balance roll with `Quantity = 2` to confirm zero spawns, overall boolean `false`, and all `Quantity` iterations
-     running cleanly.
+     accumulated closed interval). When `None`, skip spawning for that iteration and continue remaining `Quantity`
+     iterations; on the VM natives (`loot.rs` and `spawn.rs`), also mark the native's boolean return value `false`
+     (whereas standalone `ow-items::pools::roll_pool` returns `Result<Vec<PoolDrop>, ItemError>` with no boolean return).
+   - **Synthetic tests:** (a) because single-precision `32767.0 * (1.0 / 32767.0) == 1.0` makes right-associated
+     `total * (float(rand) * (1.0 / 32767.0))` land on `total` at `rand = 32767`, test the existing two-weight fixture at
+     `crates/ow-items/src/pools.rs:3199-3200` at `rand = 32767` to confirm right-associated reciprocal multiplication
+     lands on the final closed endpoint (`Some(1)`) instead of overshooting by 1 ULP as division did; (b) test the miss
+     path directly on the interval-walk helper with `r` strictly past the final accumulated sum (for example
+     `r = total.next_up()`) to confirm it returns `None` without selecting the last candidate or retrying; and (c) test
+     loop continuation with a **gate-passing** fixture (`Quantity = 2`, non-empty candidate list) where iteration 1
+     injects a picker miss (`None`) and iteration 2 returns a valid candidate hit, asserting iteration 1 spawns nothing,
+     iteration 2 spawns once, and the overall VM native boolean return stays `false` (and on standalone `ow-items`,
+     `roll_pool` returns the single drop from iteration 2).
 7. **Untagged class and struct defaults (`pools.rs:364,373,391,1346`, Off):**
    - Extend `DEFAULT_CHAIN` so `CrossDLCItemPoolDefinition` chains to `ItemPoolDefinition`.
    - Apply cooked struct defaults from section 9.3: untagged `AttributeInitializationData` = `(0.0, None, None, 1.0)`,
