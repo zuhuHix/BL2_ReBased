@@ -637,8 +637,8 @@ Goal: walk around any BL2 map in a modern 64-bit renderer. Ship publicly.
         retired UE5 host; automated test on Ash and Sanctuary)*
   - [ ] Placeholder character controller with collision *(done in the
         retired UE5 host with UE5 movement defaults, Sanctuary start only)*
-- [ ] Map coverage: **0 / 82** in the Rust host (3 / 82 loaded in the retired
-      UE5 host: `Ash_P`, `Sanctuary_P`, `SouthpawFactory_P`)
+- [ ] Map coverage: **1 / 82** in the Rust host (`Sanctuary_P`, H4-PLAY / H-WORLD;
+      3 / 82 loaded in the retired UE5 host: `Ash_P`, `Sanctuary_P`, `SouthpawFactory_P`)
       *Caveat: broadening past Sanctuary is deferred until the Phase 4
       vertical-slice gate is met; see the priority note above.*
   - [x] Command-line base-game map selector (`tools/viewer.py`)
