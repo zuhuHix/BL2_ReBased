@@ -2684,9 +2684,9 @@ fn a_set_up_list_refusal_is_answered_by_the_first_list_read() {
     let got = tracker_call(&mut env, "WillowGame.MissionTracker.GetAllMissions", vec![Value::array(Vec::new())]).unwrap_err();
     match got {
         VmError::NotYet(n) => {
-            assert_eq!(n.missing, ow_core::Missing::NotRead);
+            assert_eq!(n.missing, ow_core::Missing::NotPorted);
             assert_eq!(n.what, format!("stopped after partial writes: {}", crate::mission_list::NEEDS_LOAD), "after the set's loads");
-            assert_eq!(n.record, crate::mission_list::RECORD);
+            assert_eq!(n.record, crate::mission_list::RECORD_GAPS);
         }
         other => panic!("{other:?}"),
     }
