@@ -107,9 +107,9 @@ fn currency_reference_refuses_a_context_without_a_table_and_a_slot_past_it() {
     mode(&mut fx, ParityMode::Reference);
     let (_, _, a) = currency(&mut fx, &c, 0, 5, 0);
     let pool = fx.obj(c.pool, "Toy_NoTable", vec![]);
-    assert_eq!(not_yet(value(&mut fx, a, pool)), Missing::NotRead);
+    assert_eq!(not_yet(value(&mut fx, a, pool)), Missing::NotPorted);
     let (info, _, past) = currency(&mut fx, &c, 0, 5, 13);
-    assert_eq!(not_yet(value(&mut fx, past, info)), Missing::NotRead);
+    assert_eq!(not_yet(value(&mut fx, past, info)), Missing::NotPorted);
 }
 
 /// Off (decision 80): a replication info answers its `GetCurrencyOnHand(FormOfCurrency)`; anything else, a controller
@@ -170,28 +170,29 @@ fn random_reference_draws_once_from_the_variance_stream_and_replaces_the_value()
     assert_eq!(fx.w.streams.len(), 16, "one draw per read");
 }
 
-/// Off (decision 80), no lifetime: real `low + r / 32767 * (high - low)`; integer `trunc(low) + trunc(r / 32768 *
-/// span)` with `span = trunc(high) + 1 - trunc(low)`; a span below 1 draws nothing; a span past 512 is `NotYet`.
+/// Off (`NATIVE_MISSION_VENDORS_AND_ATTR_RESOLVER_GAPS.md` §5.1, UNVERIFIED in game), no lifetime:
+/// real `((r as f32) * (1/32767)) * (high - low) + low`; integer `trunc(low) + trunc(((r as f32) * (1/32768)) * (span as f32))`
+/// in single precision for every positive span including `span > 512`; `span <= 0` draws nothing.
 #[test]
 fn random_off_draws_as_the_note_reads() {
     let mut fx = Fx::new();
     let c = classes(&mut fx);
     mode(&mut fx, ParityMode::Off);
     let source = fx.obj(c.pool, "Toy_Source", vec![]);
-    // trunc(-2.7) = -2, trunc(1.9) = 1: span 4 (the stand-in's ceil and floor would give -2..1 too, so also check
-    // a case where they differ: trunc(-2.2) = -2 where ceil is -2, trunc(-0.5) = 0 where floor is -1).
     let int = random(&mut fx, &c, -2.7, 1.9, true);
     let neg = random(&mut fx, &c, -2.2, -0.5, true);
     let real = random(&mut fx, &c, 1.5, 3.5, false);
     fx.w.rng = Some(CrtRand::new(20_261_116));
     let mut expected = CrtRand::new(20_261_116);
+    const RECIP_32767: f32 = 1.0f32 / 32767.0f32;
+    const RECIP_32768: f32 = 1.0f32 / 32768.0f32;
     for _ in 0..8 {
-        let r = f64::from(expected.rand15());
-        assert_eq!(value(&mut fx, int, source).unwrap(), (-2.0 + (r / 32768.0 * 4.0).trunc()) as f32);
-        let r = f64::from(expected.rand15());
-        assert_eq!(value(&mut fx, neg, source).unwrap(), (-2.0 + (r / 32768.0 * 3.0).trunc()) as f32);
         let r = f32::from(expected.rand15());
-        assert_eq!(value(&mut fx, real, source).unwrap(), 1.5f32 + r / 32767.0 * (3.5 - 1.5));
+        assert_eq!(value(&mut fx, int, source).unwrap(), (-2 + ow_core::num::trunc_i32((r * RECIP_32768) * 4.0)) as f32);
+        let r = f32::from(expected.rand15());
+        assert_eq!(value(&mut fx, neg, source).unwrap(), (-2 + ow_core::num::trunc_i32((r * RECIP_32768) * 3.0)) as f32);
+        let r = f32::from(expected.rand15());
+        assert_eq!(value(&mut fx, real, source).unwrap(), (r * RECIP_32767) * (3.5f32 - 1.5f32) + 1.5f32);
     }
     assert!(fx.w.streams.iter().all(|s| *s == CrtStream::AttributeVariance));
     assert_eq!(fx.w.streams.len(), 24);
@@ -199,9 +200,13 @@ fn random_off_draws_as_the_note_reads() {
     let empty = random(&mut fx, &c, 3.9, 2.1, true);
     assert_eq!(value(&mut fx, empty, source).unwrap(), 3.0);
     assert_eq!(fx.w.streams.len(), 24, "no draw");
-    // A span of 1001: the product's precision would matter (decision 80), so NotYet.
-    let wide = random(&mut fx, &c, 0.0, 1000.0, true);
-    assert_eq!(not_yet(value(&mut fx, wide, source)), Missing::NotRead);
+    // Wide span > 512 (e.g. 0..=100_000): evaluated in single-precision f32 with no NotRead stop!
+    let wide = random(&mut fx, &c, 0.0, 100_000.0, true);
+    for _ in 0..8 {
+        let r = f32::from(expected.rand15());
+        let want = ow_core::num::trunc_i32((r * RECIP_32768) * 100_001.0f32) as f32;
+        assert_eq!(value(&mut fx, wide, source).unwrap(), want);
+    }
 }
 
 /// A random resolver with a lifetime (a constant), on the shared fixture.
@@ -523,5 +528,294 @@ fn constraint_off_preserves_nan_while_reference_keeps_its_stand_in() {
                 assert_eq!(got, reference);
             }
         }
+    }
+}
+
+fn make_modifier(fx: &mut Fx, kind: u8, val: f32) -> ObjRef {
+    let cls = match fx.w.space.classes.by_path("Core.AttributeModifier") {
+        Some(c) => c,
+        None => {
+            let object = fx.c.object;
+            let t = PropertyDecl::new(fx.w.space.names.intern("Type"), PropKind::Byte { enum_: None });
+            let v = PropertyDecl::new(fx.w.space.names.intern("Value"), PropKind::Float);
+            fx.w.space.classes.define("Core.AttributeModifier", Some(object), vec![t, v]).unwrap()
+        }
+    };
+    fx.obj(cls, "Toy_Mod", vec![("Type", Value::Byte(kind)), ("Value", Value::Float(val))])
+}
+
+#[test]
+fn currency_off_writes_via_set_currency_on_hand_and_remove_is_false_noop() {
+    use crate::api::{AddModifierOutcome, Refusal, RemoveModifierOutcome};
+    let mut fx = Fx::new();
+    let c = classes(&mut fx);
+    mode(&mut fx, ParityMode::Off);
+    let object = fx.c.object;
+    let pri = fx.w.space.classes.define("WillowGame.WillowPlayerReplicationInfo", Some(object), vec![]).unwrap();
+    let info = fx.obj(pri, "Toy_Pri", vec![]);
+    let other = fx.obj(c.pool, "Toy_NonPri", vec![]);
+    let r = fx.obj(c.currency, "Toy_Eridium", vec![("FormOfCurrency", Value::Byte(1))]);
+    let a = attr(&mut fx, r);
+    let m_add = make_modifier(&mut fx, 1, 25.9); // MT_PreAdd
+    let m_scale = make_modifier(&mut fx, 0, 2.5); // MT_Scale
+    let m_unknown = make_modifier(&mut fx, 9, 999.0);
+    fx.w.currency = Some(vec![(info, 1, 100)]);
+    let sys = system();
+
+    // Scale: trunc(100 * 2.5) = 250.
+    let out = sys.add_modifier(a, Some(info), m_scale, false, &mut EvalCx::new(&mut fx.w)).unwrap();
+    assert_eq!(out, AddModifierOutcome::AppliedInPlace);
+    assert_eq!(value(&mut fx, a, info).unwrap(), 250.0);
+
+    // PreAdd: trunc(250 + 25.9) = 275.
+    let out = sys.add_modifier(a, Some(info), m_add, false, &mut EvalCx::new(&mut fx.w)).unwrap();
+    assert_eq!(out, AddModifierOutcome::AppliedInPlace);
+    assert_eq!(value(&mut fx, a, info).unwrap(), 275.0);
+
+    // Unknown modifier type leaves amount unchanged and still succeeds.
+    let out = sys.add_modifier(a, Some(info), m_unknown, false, &mut EvalCx::new(&mut fx.w)).unwrap();
+    assert_eq!(out, AddModifierOutcome::AppliedInPlace);
+    assert_eq!(value(&mut fx, a, info).unwrap(), 275.0);
+
+    // RemoveAttributeModifier is the constant-false no-op stub and leaves currency unchanged.
+    let rem = sys.remove_modifier(a, Some(info), m_add, false, &mut EvalCx::new(&mut fx.w)).unwrap();
+    assert_eq!(rem, RemoveModifierOutcome::Refused(Refusal::NotWritable));
+    assert!(!rem.succeeded());
+    assert_eq!(value(&mut fx, a, info).unwrap(), 275.0);
+
+    // SetAttributeBaseValue truncates and caps above (Eridium cap 500), allows negative without clamping to 0.
+    assert_eq!(sys.set_base(a, Some(info), 999.9, false, &mut EvalCx::new(&mut fx.w)).unwrap(), true);
+    assert_eq!(value(&mut fx, a, info).unwrap(), 500.0);
+    assert_eq!(sys.set_base(a, Some(info), -12.9, false, &mut EvalCx::new(&mut fx.w)).unwrap(), true);
+    assert_eq!(value(&mut fx, a, info).unwrap(), -12.0);
+
+    // Non-PRI context answers false and writes nothing.
+    let out = sys.add_modifier(a, Some(other), m_add, false, &mut EvalCx::new(&mut fx.w)).unwrap();
+    assert_eq!(out, AddModifierOutcome::Refused(Refusal::NotWritable));
+    assert_eq!(sys.set_base(a, Some(other), 42.0, false, &mut EvalCx::new(&mut fx.w)).unwrap(), false);
+
+    // Reference mode stays unchanged (NotPorted).
+    mode(&mut fx, ParityMode::Reference);
+    let err = sys.add_modifier(a, Some(info), m_add, false, &mut EvalCx::new(&mut fx.w)).unwrap_err();
+    assert!(matches!(err, AttrError::NotYet(n) if n.missing == Missing::NotPorted));
+}
+
+#[test]
+fn random_ammo_constraint_off_writes_return_false_and_reference_stays_not_ported() {
+    use crate::api::{AddModifierOutcome, Refusal, RemoveModifierOutcome};
+    let mut fx = Fx::new();
+    let c = classes(&mut fx);
+    let source = fx.obj(c.pool, "Toy_Source", vec![]);
+    let m = make_modifier(&mut fx, 1, 5.0);
+    let a_rand = random(&mut fx, &c, 0.0, 10.0, false);
+    let ammo_r = fx.obj(c.ammo, "Toy_AmmoWrite", vec![]);
+    let a_ammo = attr(&mut fx, ammo_r);
+    let range = fx.range(Some(1.0), Some(5.0));
+    let constraint_cls = fx.by_path("GearboxFramework.ConstraintAttributeValueResolver");
+    let constraint_r = fx.obj(constraint_cls, "Toy_ConstraintWrite", vec![("Constraints", range)]);
+    let a_constraint = attr(&mut fx, constraint_r);
+    let sys = system();
+
+    for a in [a_rand, a_ammo, a_constraint] {
+        mode(&mut fx, ParityMode::Off);
+        assert_eq!(
+            sys.add_modifier(a, Some(source), m, false, &mut EvalCx::new(&mut fx.w)).unwrap(),
+            AddModifierOutcome::Refused(Refusal::NotWritable)
+        );
+        assert_eq!(
+            sys.remove_modifier(a, Some(source), m, false, &mut EvalCx::new(&mut fx.w)).unwrap(),
+            RemoveModifierOutcome::Refused(Refusal::NotWritable)
+        );
+        assert_eq!(sys.set_base(a, Some(source), 9.0, false, &mut EvalCx::new(&mut fx.w)).unwrap(), false);
+
+        mode(&mut fx, ParityMode::Reference);
+        let err = sys.add_modifier(a, Some(source), m, false, &mut EvalCx::new(&mut fx.w)).unwrap_err();
+        assert!(matches!(err, AttrError::NotYet(n) if n.missing == Missing::NotPorted));
+    }
+}
+
+#[test]
+fn pre_write_layer_absent_in_currency_and_random_is_not_marked_after_partial_writes() {
+    use ow_core::rand::{CrtStream, Rand15};
+    use ow_object::ids::PropId;
+
+    use crate::api::{AttrWorld, GlobalSlots, NumForms, WorldParts};
+    use crate::value_resolvers::testworld::World;
+    // Currency add_modifier & set_base when set_currency_on_hand returns LayerAbsent (zero writes performed).
+    struct ReadOnlyCurrencyWorld<'a>(&'a mut World);
+    impl AttrWorld for ReadOnlyCurrencyWorld<'_> {
+        fn parts(&mut self) -> WorldParts<'_> {
+            self.0.parts()
+        }
+        fn globals(&mut self) -> Result<ObjRef, AttrError> {
+            self.0.globals()
+        }
+        fn game_info(&mut self) -> Result<Option<ObjRef>, AttrError> {
+            self.0.game_info()
+        }
+        fn currency_on_hand(&mut self, _info: ObjRef, _form: u8) -> Result<i32, AttrError> {
+            Ok(50)
+        }
+        fn global_slots(&mut self) -> &mut GlobalSlots {
+            self.0.global_slots()
+        }
+        fn attribute_changed(
+            &mut self,
+            owner: ObjRef,
+            value_prop: PropId,
+            forms: NumForms,
+        ) -> Result<(), AttrError> {
+            self.0.attribute_changed(owner, value_prop, forms)
+        }
+        fn rng(&mut self, s: CrtStream) -> Result<&mut dyn Rand15, AttrError> {
+            self.0.rng(s)
+        }
+    }
+
+    let mut fx = Fx::new();
+    let c = classes(&mut fx);
+    let pri = fx
+        .w
+        .space
+        .classes
+        .define("WillowGame.WillowPlayerReplicationInfo", Some(fx.c.object), vec![])
+        .unwrap();
+    let info = fx.obj(pri, "Toy_PRI_NoSet", vec![]);
+    let r_cur = fx.obj(c.currency, "Toy_CurNoSet", vec![("FormOfCurrency", Value::Byte(0))]);
+    let a_cur = attr(&mut fx, r_cur);
+    let m = make_modifier(&mut fx, 1, 10.0);
+    let sys = system();
+    mode(&mut fx, ParityMode::Off);
+
+    {
+        let mut w = ReadOnlyCurrencyWorld(&mut fx.w);
+        let err = sys.add_modifier(a_cur, Some(info), m, false, &mut EvalCx::new(&mut w)).unwrap_err();
+        let AttrError::NotYet(n) = err else { panic!("expected NotYet, got {err:?}") };
+        assert_eq!(n.missing, Missing::LayerAbsent("ow-vm"));
+        assert!(!n.what.starts_with("stopped after partial writes"), "false partial-write prefix: {n}");
+
+        let err = sys.set_base(a_cur, Some(info), 25.0, false, &mut EvalCx::new(&mut w)).unwrap_err();
+        let AttrError::NotYet(n) = err else { panic!("expected NotYet, got {err:?}") };
+        assert_eq!(n.missing, Missing::LayerAbsent("ow-vm"));
+        assert!(!n.what.starts_with("stopped after partial writes"), "false partial-write prefix: {n}");
+    }
+
+    // Random real & integer draws when RNG layer is absent (zero draws performed).
+    fx.w.rng = None;
+    let source = fx.obj(c.pool, "Toy_Src_NoRng", vec![]);
+    for integer in [false, true] {
+        let a_rand = random(&mut fx, &c, 1.0, 100.0, integer);
+        let err = value(&mut fx, a_rand, source).unwrap_err();
+        let AttrError::NotYet(n) = err else { panic!("expected NotYet, got {err:?}") };
+        assert_eq!(n.missing, Missing::LayerAbsent("ow-world"));
+        assert!(
+            !n.what.starts_with("stopped after partial writes"),
+            "integer={integer} false partial-write prefix: {n}"
+        );
+    }
+}
+
+#[test]
+fn currency_and_random_refuse_direct_and_inherited_skipped_props_write_free() {
+    use crate::api::ValueResolver as _;
+    use ow_core::{Missing, ObjectPath};
+    use ow_defs::DefStore;
+    use ow_defs::identity::IdentityPolicy;
+    use ow_object::heap::ObjectSpace;
+    use ow_package::testkit::reflect::Declarations;
+    use ow_package::testkit::{Export, PackageBuilder, ints};
+
+    let core_bytes = {
+        let mut d = Declarations::new(&["Int"]);
+        let obj = d.cls("Object", 0);
+        d.default_object(obj, "Object");
+        d.build()
+    };
+    let wg_bytes = {
+        let mut d = Declarations::new(&["Int", "Byte", "Bool", "Float", "Object"]);
+        let core_imp = d.p.add_import("Core", "Package", 0, "Core");
+        let obj = d.p.add_import("Core", "Class", core_imp, "Object");
+        let pri = d.cls("WillowPlayerReplicationInfo", obj);
+        d.default_object(pri, "WillowPlayerReplicationInfo");
+        let cur = d.cls("CurrencyAttributeValueResolver", obj);
+        d.prop("Byte", cur, "FormOfCurrency", 0);
+        d.default_object(cur, "CurrencyAttributeValueResolver");
+        d.build()
+    };
+    let defs_bytes = {
+        let mut p = PackageBuilder::new_empty();
+        p.names(["None", "FormOfCurrency", "IntProperty"]);
+        let wg = p.add_import("Core", "Package", 0, "WillowGame");
+        let cur_cls = p.add_import("Core", "Class", wg, "CurrencyAttributeValueResolver");
+        let mut direct_body = vec![0u8; 4];
+        direct_body.extend(p.tag("FormOfCurrency", "IntProperty", &ints(&[0])));
+        direct_body.extend(p.none());
+        let direct_idx = p.add_export_with(Export::new(cur_cls, "DirectSkipCur", direct_body));
+        let mut child_body = vec![0u8; 4];
+        child_body.extend(p.none());
+        let mut child = Export::new(cur_cls, "InheritedSkipCur", child_body);
+        child.archetype = direct_idx;
+        p.add_export_with(child);
+        p.build()
+    };
+
+    for (label, path) in [
+        ("direct", "SkipAttr.DirectSkipCur"),
+        ("inherited", "SkipAttr.InheritedSkipCur"),
+    ] {
+        let dir = std::env::temp_dir().join(format!("ow-attr-skip-{}-{label}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let files: [(&str, &[u8]); 3] = [
+            ("Core.upk", &core_bytes),
+            ("WillowGame.upk", &wg_bytes),
+            ("SkipAttr.upk", &defs_bytes),
+        ];
+        let mut store = DefStore::from_synthetic(&dir, &files, IdentityPolicy::FirstInScanOrder, ParityMode::Off).unwrap();
+        let mut space = ObjectSpace::new();
+        let h = store.find(&mut space, &ObjectPath::parse(path).unwrap()).unwrap().unwrap();
+        let resolver = store.load(&mut space, h).unwrap();
+        let res_cls = space.heap.get(resolver).unwrap().class;
+        let prop = space.prop(res_cls, "FormOfCurrency").unwrap();
+        assert!(store.is_skipped_or_inherited(&space, resolver, prop), "{label}");
+        if label == "inherited" {
+            assert!(!store.is_skipped(&space, resolver, prop));
+        }
+        let pri_cls = store.class_id(&mut space, "WillowGame.WillowPlayerReplicationInfo").unwrap();
+        let pri = space.alloc(pri_cls, "PRI_0", None, ow_object::heap::Origin::Runtime).unwrap();
+        let mut w = crate::value_resolvers::testworld::World {
+            space,
+            defs: Some(store),
+            globals: pri,
+            rng: None,
+            slots: crate::api::GlobalSlots::default(),
+            streams: Vec::new(),
+            skills: None,
+            local_pools: None,
+            controllers: None,
+            controller_pools: None,
+            clock: None,
+            currency: None,
+            notified: 0,
+        };
+
+        let sys = system();
+        let vr = crate::value_resolvers::currency::Currency;
+        let writes = w.space.heap.committed_writes();
+        let loads = w.defs.as_ref().unwrap().load_transitions();
+        let err = vr.value(&sys, resolver, pri, 0.0, &mut EvalCx::new(&mut w)).unwrap_err();
+        assert!(
+            matches!(err, AttrError::NotYet(ref n) if n.missing == Missing::NotRead),
+            "{label}: value expected NotRead, got {err:?}"
+        );
+        let err = vr
+            .probe_storage(&sys, resolver, pri, crate::api::ProbeOp::Add, &mut EvalCx::new(&mut w))
+            .unwrap_err();
+        assert!(
+            matches!(err, AttrError::NotYet(ref n) if n.missing == Missing::NotRead),
+            "{label}: probe_storage expected NotRead, got {err:?}"
+        );
+        assert_eq!(w.space.heap.committed_writes(), writes);
+        assert_eq!(w.defs.as_ref().unwrap().load_transitions(), loads);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

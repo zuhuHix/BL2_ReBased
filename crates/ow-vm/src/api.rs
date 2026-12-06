@@ -1921,7 +1921,11 @@ impl AttrWorld for Vm {
             let o = self.space.heap.get(info)?;
             (o.class, o.state)
         };
-        let Some(function) = self.find_method(class, "GetCurrencyOnHand", state)? else {
+        let function = match self.find_loaded_method(class, "GetCurrencyOnHand", state) {
+            Some(found) => found,
+            None => self.find_method(class, "GetCurrencyOnHand", state)?,
+        };
+        let Some(function) = function else {
             return Err(NotYet::not_read(
                 "GetCurrencyOnHand: the replication info's class has no such function",
                 "NATIVE_ATTR_RESOLVERS.md section 2",
@@ -1934,6 +1938,95 @@ impl AttrWorld for Vm {
                 reason: format!("GetCurrencyOnHand returned a {}, not an int", other.kind_name()).into(),
             }),
         }
+    }
+
+    fn set_currency_on_hand(&mut self, info: ObjRef, form: u8, amount: i32) -> Result<(), AttrError> {
+        let (class, state) = {
+            let o = self.space.heap.get(info)?;
+            (o.class, o.state)
+        };
+        let function = match self.find_loaded_method(class, "SetCurrencyOnHand", state) {
+            Some(found) => found,
+            None => self.find_method(class, "SetCurrencyOnHand", state)?,
+        };
+        let Some(function) = function else {
+            return Err(AttrError::BadData {
+                reason: "SetCurrencyOnHand: the replication info's class has no such function".into(),
+            });
+        };
+        self.call(function, Some(info), vec![Value::Byte(form), Value::Int(amount)])
+            .map_err(|e| self.attr_boundary(e))?;
+        Ok(())
+    }
+
+    fn check_currency_write(&mut self, info: ObjRef, form: u8, needs_read: bool) -> Result<(), AttrError> {
+        if needs_read && self.parity != ParityMode::Reference && form == 3 {
+            return Err(NotYet::not_ported(
+                "GetCurrencyOnHand: the owner controller's golden-key count is not wired in AttrWorld",
+                "NATIVE_MISSION_VENDORS_AND_ATTR_RESOLVER_GAPS.md section 4.2",
+            )
+            .into());
+        }
+        let (class, state, slot_len) = {
+            let o = self.space.heap.get(info)?;
+            (o.class, o.state, o.slots.len())
+        };
+        let not_ready = match self.space.classes.get_layout(class) {
+            Some(l) => !l.is_defined() || slot_len < l.slot_count() as usize,
+            None => true,
+        };
+        if self.defs.is_unloaded(&self.space, info) || self.defs.is_failed(&self.space, info) || not_ready {
+            return Err(NotYet::not_ported(
+                "CurrencyAttributeValueResolver: replication info or class code is not loaded",
+                "NATIVE_MISSION_VENDORS_AND_ATTR_RESOLVER_GAPS.md section 4.2",
+            )
+            .into());
+        }
+        if self.parity == ParityMode::Off
+            && let Some(p) = self.space.prop(class, "Currency")
+            && self.defs.is_skipped_or_inherited(&self.space, info, p)
+        {
+            return Err(NotYet::not_read(
+                "CurrencyAttributeValueResolver: Currency was skipped when loading this object or its archetype",
+                "NATIVE_MISSION_VENDORS_AND_ATTR_RESOLVER_GAPS.md section 4.2",
+            )
+            .into());
+        }
+        if needs_read {
+            let f_get = match self.find_loaded_method(class, "GetCurrencyOnHand", state) {
+                Some(Some(f)) => f,
+                Some(None) => {
+                    return Err(AttrError::BadData {
+                        reason: "GetCurrencyOnHand: the replication info's class has no such function".into(),
+                    });
+                }
+                None => {
+                    return Err(NotYet::not_ported(
+                        "CurrencyAttributeValueResolver: replication info or class code is not loaded",
+                        "NATIVE_MISSION_VENDORS_AND_ATTR_RESOLVER_GAPS.md section 4.2",
+                    )
+                    .into());
+                }
+            };
+            self.check_call(f_get, vec![Value::Byte(form)]).map_err(|e| self.attr_boundary(e))?;
+        }
+        let f_set = match self.find_loaded_method(class, "SetCurrencyOnHand", state) {
+            Some(Some(f)) => f,
+            Some(None) => {
+                return Err(AttrError::BadData {
+                    reason: "SetCurrencyOnHand: the replication info's class has no such function".into(),
+                });
+            }
+            None => {
+                return Err(NotYet::not_ported(
+                    "CurrencyAttributeValueResolver: replication info or class code is not loaded",
+                    "NATIVE_MISSION_VENDORS_AND_ATTR_RESOLVER_GAPS.md section 4.2",
+                )
+                .into());
+            }
+        };
+        self.check_call(f_set, vec![Value::Byte(form), Value::Int(0)]).map_err(|e| self.attr_boundary(e))?;
+        Ok(())
     }
 
     /// The VM's own pair ([`Vm::global_slots`]).

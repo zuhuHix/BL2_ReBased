@@ -171,6 +171,68 @@ impl Senses for VmSenses<'_> {
         })
     }
 
+    fn targeted_by_if_countable(&mut self, actor: ObjRef) -> Result<Option<i32>, VmError> {
+        // NATIVE_MISSION_VENDORS_AND_ATTR_RESOLVER_GAPS.md §6.2 (UNVERIFIED in game): casts target to
+        // WillowPawn or WillowInteractiveObject; neither -> None (OnePriority = 1.0 directly).
+        let (class, slot_len) = {
+            let entry = self.vm.space.heap.get(actor)?;
+            (entry.class, entry.slots.len())
+        };
+        let (defined, expected_slots) = match self.vm.space.classes.get_layout(class) {
+            Some(l) => (l.is_defined(), l.slot_count() as usize),
+            None => (false, 0),
+        };
+        if !defined {
+            return Err(NotYet::not_read(
+                "WillowTI_PrioritizeIdle: target actor has an undefined class layout",
+                RECORD_MELEE,
+            )
+            .into());
+        }
+        let countable = is_a(self.vm, actor, "WillowGame.WillowPawn")?
+            || is_a(self.vm, actor, "WillowGame.WillowInteractiveObject")?;
+        if !countable {
+            return Ok(None);
+        }
+        let slotless = slot_len < expected_slots;
+        if self.vm.parity == ParityMode::Off
+            && (self.vm.defs.is_unloaded(&self.vm.space, actor)
+                || self.vm.defs.is_failed(&self.vm.space, actor)
+                || slotless)
+        {
+            return Err(NotYet::not_read(
+                "WillowTI_PrioritizeIdle: target actor is not loaded (a load is a write)",
+                RECORD_MELEE,
+            )
+            .into());
+        }
+        if let Some(p) = self.vm.space.prop(class, "NumAICurrentlyTargeting") {
+            if self.vm.parity == ParityMode::Off
+                && self.vm.defs.is_skipped_or_inherited(&self.vm.space, actor, p)
+            {
+                return Err(NotYet::not_read(
+                    "WillowTI_PrioritizeIdle: NumAICurrentlyTargeting was skipped when loading this object or its archetype",
+                    RECORD_MELEE,
+                )
+                .into());
+            }
+            if !self.vm.space.classes.decl(p).is_some_and(|d| d.array_dim == 1) {
+                return Err(VmError::Script {
+                    function: "ai awareness".to_string(),
+                    message: "NumAICurrentlyTargeting is not a scalar property (array_dim != 1)".to_string(),
+                });
+            }
+        }
+        match get(self.vm, actor, "NumAICurrentlyTargeting")? {
+            Some(Value::Int(i)) => Ok(Some(i)),
+            None => Ok(Some(0)),
+            Some(other) => Err(VmError::Script {
+                function: "ai awareness".to_string(),
+                message: format!("NumAICurrentlyTargeting holds {}, expected an int", other.kind_name()),
+            }),
+        }
+    }
+
     fn is_registered(&mut self, actor: ObjRef) -> Result<bool, VmError> {
         self.host.is_registered(self.vm, actor)
     }

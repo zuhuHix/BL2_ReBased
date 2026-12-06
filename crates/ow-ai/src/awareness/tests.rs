@@ -485,7 +485,8 @@ fn the_best_valid_record_is_chosen() {
     assert!(!effects.contains(&Effect::TimedStartsReArmed), "a switch is not an acquisition from none");
 }
 
-/// The cooked weights give Idle and Attacking a weight; their inputs are not read here, so `NotYet`.
+/// `WillowTI_PrioritizeAttacking` with a weight is `NotPorted`; `WillowTI_PrioritizeIdle` with unset
+/// `MaxAICurrentlyTargeting` defaults to `0` (`NATIVE_MISSION_VENDORS_AND_ATTR_RESOLVER_GAPS.md` §6.2).
 #[test]
 fn an_unread_prioritizer_with_a_weight_is_not_yet() {
     let mut w = world();
@@ -496,13 +497,73 @@ fn an_unread_prioritizer_with_a_weight_is_not_yet() {
     assert!(matches!(e, VmError::NotYet(n) if n.missing == Missing::NotPorted));
     c.settings.prioritization[1].1 = 0.0;
     c.settings.prioritization[0].1 = 0.5;
-    assert!(super::iterators::prioritize(&mut c, &mut w.toy, 0).is_err(), "Idle without a maximum");
+    // Unset max_targeting defaults to 0: count == 0 => 0/0 = NaN => ordered SSE clamp returns 1.0!
+    c.records[0].distance = 0.0;
+    super::iterators::prioritize(&mut c, &mut w.toy, 0).unwrap();
+    // (0.5 x 1.0 + 1 x 1 + 1 x 0 + 1 x 0) / 3.9
+    assert!((c.records[0].priority - 1.5 / 3.9).abs() < 1e-6, "{}", c.records[0].priority);
     c.settings.prioritization[0].0 = Prioritizer::Idle { max_targeting: Some(4.0) };
     w.toy.targeted.insert(w.player, 2);
-    c.records[0].distance = 0.0;
     super::iterators::prioritize(&mut c, &mut w.toy, 0).unwrap();
     // (0.5 x (1 - 2/4) + 1 x 1 + 1 x 0 + 1 x 0) / 3.9
     assert!((c.records[0].priority - 1.25 / 3.9).abs() < 1e-6, "{}", c.records[0].priority);
+}
+
+#[test]
+fn nearby_and_idle_ordered_sse_clamp_handles_non_positive_divisors_and_non_countable_targets() {
+    struct NonCountableSenses<'a, S>(&'a mut S);
+    impl<S: Senses> Senses for NonCountableSenses<'_, S> {
+        fn facts(&mut self, actor: ObjRef) -> Result<ActorFacts, VmError> { self.0.facts(actor) }
+        fn opinion(&mut self, pawn: ObjRef, other: ObjRef) -> Result<Opinion, VmError> { self.0.opinion(pawn, other) }
+        fn exposure(&mut self, viewer: ObjRef, target: ObjRef) -> Result<f32, VmError> { self.0.exposure(viewer, target) }
+        fn targetables(&mut self) -> Result<Vec<ObjRef>, VmError> { self.0.targetables() }
+        fn targeted_by(&mut self, actor: ObjRef) -> Result<i32, VmError> { self.0.targeted_by(actor) }
+        fn targeted_by_if_countable(&mut self, _actor: ObjRef) -> Result<Option<i32>, VmError> { Ok(None) }
+        fn tested_actor(&mut self, actor: ObjRef) -> Result<ObjRef, VmError> { self.0.tested_actor(actor) }
+        fn is_registered(&mut self, actor: ObjRef) -> Result<bool, VmError> { self.0.is_registered(actor) }
+    }
+
+    // 1. TargetIteratorPrioritizeNearbyTarget (§6.1): MaxDistance <= 0.0 cases.
+    let mut w = world();
+    let mut c = component(&w);
+    c.records.push(super::Record::new(w.player));
+    for (max_d, dist, want) in [
+        (0.0f32, 100.0f32, 0.0f32),  // +inf -> v=-inf -> 0.0
+        (0.0, 0.0, 1.0),             // 0/0 = NaN -> ordered clamp -> 1.0
+        (0.0, -10.0, 1.0),           // -inf -> v=+inf -> 1.0
+        (-100.0, 0.0, 1.0),          // v=1.0 -> 1.0
+        (-100.0, 50.0, 1.0),         // v=1.5 -> 1.0
+        (-100.0, -50.0, 0.5),        // 1 - (-50/-100) = 0.5
+        (-100.0, -200.0, 0.0),       // 1 - 2 = -1 -> 0.0
+    ] {
+        c.settings.prioritization = vec![(Prioritizer::Nearby { max_distance: max_d }, 1.0)];
+        c.records[0].distance = dist;
+        super::iterators::prioritize(&mut c, &mut w.toy, 0).unwrap();
+        assert_eq!(c.records[0].priority, want, "Nearby max={max_d} dist={dist}");
+    }
+
+    // 2. WillowTI_PrioritizeIdle (§6.2): MaxAICurrentlyTargeting <= 0 / None & signed count - 1.
+    for (max_t, count, is_current, want) in [
+        (None, 2, false, 0.0f32),        // max=0, count=2 -> v=-inf -> 0.0
+        (Some(0.0), 0, false, 1.0),      // max=0, count=0 -> 0/0 NaN -> 1.0
+        (Some(0.0), 0, true, 1.0),       // max=0, signed 0-1=-1 -> v=+inf -> 1.0
+        (Some(-4.0), 0, true, 0.75),     // max=-4, signed 0-1=-1 -> 1 - (-1/-4) = 0.75! (saturating would give 1.0)
+        (Some(-4.0), 2, false, 1.0),     // max=-4, count=2 -> v=1.5 -> 1.0
+    ] {
+        c.settings.prioritization = vec![(Prioritizer::Idle { max_targeting: max_t }, 1.0)];
+        c.current = is_current.then_some(w.player);
+        w.toy.targeted.insert(w.player, count);
+        super::iterators::prioritize(&mut c, &mut w.toy, 0).unwrap();
+        assert_eq!(c.records[0].priority, want, "Idle max={max_t:?} count={count} current={is_current}");
+    }
+
+    // 3. Non-WillowPawn / non-WillowInteractiveObject target -> OnePriority = 1.0 immediately.
+    c.settings.prioritization = vec![(Prioritizer::Idle { max_targeting: Some(0.0) }, 1.0)];
+    w.toy.targeted.insert(w.player, 99);
+    c.current = None;
+    let mut non_countable = NonCountableSenses(&mut w.toy);
+    super::iterators::prioritize(&mut c, &mut non_countable, 0).unwrap();
+    assert_eq!(c.records[0].priority, 1.0);
 }
 
 // ---------------------------------------------------------------------------------------------------------------

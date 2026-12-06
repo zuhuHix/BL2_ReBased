@@ -7,8 +7,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use ow_attr::registry::AttributeSystem;
-use ow_core::notyet::Missing;
-use ow_core::{NotYet, ParityMode};
+use ow_core::ParityMode;
 use ow_defs::DefStore;
 use ow_defs::identity::IdentityPolicy;
 use ow_object::heap::ObjectSpace;
@@ -124,13 +123,20 @@ fn the_cost_rules_compare_with_at_most_and_pay_by_negating() {
 }
 
 #[test]
-fn golden_keys_are_spent_one_by_one_and_their_count_is_not_read() {
+fn golden_keys_are_spent_one_by_one_and_profile_records_sum_signed() {
     let key = Some(UseCost::new(GOLDEN_KEYS, 2));
     assert_eq!(payment(key), Ok(Payment::SpendGoldenKeys(2)));
     assert_eq!(payment(Some(UseCost::new(GOLDEN_KEYS, -1))), Ok(Payment::SpendGoldenKeys(0)));
     assert!(payment(Some(UseCost::new(GOLDEN_KEYS, MAX_GOLDEN_KEY_COST + 1))).is_err());
-    let e = can_afford(key, 5).unwrap_err();
-    assert_eq!(e.missing, Missing::NotRead);
+    assert_eq!(can_afford(key, 5), Ok(true));
+    assert_eq!(can_afford(key, 2), Ok(true));
+    assert_eq!(can_afford(key, 1), Ok(false));
+    assert_eq!(golden_keys_available_from_profile(&[]), 0);
+    assert_eq!(golden_keys_available_from_profile(&[0, 5]), 0, "non-multiple of 3 returns 0");
+    // (source=0, acq=5, spent=2) => +3, (source=1, acq=1, spent=4) => -3 (no per-record clamp) => sum 0.
+    assert_eq!(golden_keys_available_from_profile(&[0, 5, 2, 1, 1, 4]), 0);
+    assert_eq!(golden_keys_available_from_profile(&[0, 10, 3, 2, 1, 0]), 8);
+    assert_eq!(golden_keys_available_from_profile(&[0, 0, 2]), -2, "no total clamp");
 }
 
 // ---- the natives on invented packages ---------------------------------------------------------------------------
@@ -148,7 +154,7 @@ struct Toy {
 impl Toy {
     fn new() -> Toy {
         Toy {
-            t: ScriptToy::new(&["Byte", "Object", "Int", "Bool", "Struct"]),
+            t: ScriptToy::new(&["Byte", "Object", "Int", "Bool", "Struct", "Array"]),
             root: 0,
         }
     }
@@ -224,11 +230,17 @@ fn engine() -> Vec<u8> {
     let mut e = Toy::new();
     e.root = e.t.class("Object", 0);
     let actor = e.cls("Actor", 0);
+    let wi = e.cls("WorldInfo", actor);
+    e.prop("Byte", wi, "NetMode");
+    e.prop("Object", actor, "WorldInfo");
+    let local_player = e.cls("LocalPlayer", 0);
+    let _ = local_player;
     let pawn = e.cls("Pawn", actor);
     e.prop("Object", pawn, "Controller");
     let controller = e.cls("Controller", actor);
     e.prop("Object", controller, "Pawn");
     e.prop("Object", controller, "PlayerReplicationInfo");
+    e.prop("Object", controller, "Player");
     e.t.build()
 }
 
@@ -249,12 +261,38 @@ fn willow_game() -> Vec<u8> {
     cost_fields(&mut w, ai_pawn);
     let object = w.cls("WillowInteractiveObject", actor);
     cost_fields(&mut w, object);
+    let cd_s = w.strukt(object, "ComponentData");
+    w.prop("Object", cd_s, "Component");
+    w.prop("Bool", cd_s, "bIsUsable");
+    w.prop("Bool", cd_s, "bIsSecondaryUsable");
+    let union_s = w.strukt(object, "InstanceDataUnion");
+    w.prop_dim("Struct", union_s, "ComponentData", 1, cd_s);
+    let set_s = w.strukt(object, "InstanceDataSet");
+    ow_package::testkit::reflect::toy_array_of(&mut w.t, set_s, "Data", "Struct", union_s);
+    w.prop_dim("Struct", object, "InstanceDataState", 1, set_s);
     w.function(object, "IsComponentUsable", &[("Object", "UsableComponent"), ("Byte", "UsedType")], Some("Bool"), NATIVE);
+    let proxy = w.cls("InteractionProxy", actor);
+    w.prop("Bool", proxy, "bCostsToUse");
+    w.prop("Byte", proxy, "CostsToUseType");
+    w.prop("Int", proxy, "CostsToUseAmount");
+    w.prop("Bool", proxy, "bCostsToSecondaryUse");
+    w.prop("Byte", proxy, "CostsToSecondaryUseType");
+    w.prop("Int", proxy, "CostsToSecondaryUseAmount");
+    let trigger = w.cls("WillowTrigger", actor);
+    w.prop("Bool", trigger, "bCostsToUse");
+    w.prop("Byte", trigger, "CostsToUseType");
+    w.prop("Int", trigger, "CostsToUseAmount");
+    let vehicle = w.cls("WillowVehicle", actor);
+    w.prop("Bool", vehicle, "bCostsToUse");
+    w.prop("Byte", vehicle, "CostsToUseType");
+    w.prop("Int", vehicle, "CostsToUseAmount");
     w.cls("ToyUsable", actor);
     let pc = w.cls("WillowPlayerController", controller);
+    w.prop("Int", pc, "RemoteNumGoldenKeysAvailable");
     let params = [("Object", "UsedObject"), ("Byte", "UsabilityType")];
     w.function(pc, "CanAffordToUseUsableObject", &params, Some("Bool"), NATIVE);
     w.function(pc, "PayForUsedObject", &params, None, NATIVE);
+    w.function(pc, "GetNumGoldenKeysAvailable", &[], Some("Int"), NATIVE);
     w.function(pc, "SpendGoldenKey", &[], None, NATIVE);
     let info = w.cls("WillowPlayerReplicationInfo", actor);
     let currency = w.strukt(info, "CurrencyState");
@@ -343,13 +381,6 @@ impl Env {
     }
 }
 
-fn not_yet(e: VmError) -> NotYet {
-    match e {
-        VmError::NotYet(n) => n,
-        other => panic!("expected NotYet, got {other:?}"),
-    }
-}
-
 #[test]
 fn a_free_or_absent_object_is_affordable_and_paying_for_it_changes_nothing() {
     let mut env = Env::new(ParityMode::Off);
@@ -390,38 +421,114 @@ fn an_ai_pawn_reads_the_same_three_fields() {
 }
 
 #[test]
-fn a_controller_without_a_willow_replication_info_can_afford_and_cannot_pay() {
+fn a_controller_without_a_willow_replication_info_can_afford_and_pay_is_noop() {
     let mut env = Env::new(ParityMode::Off);
     let pc = env.make("WillowGame.WillowPlayerController");
     let chest = env.costly(INTERACTIVE_OBJECT, 0, 0, 30);
     assert_eq!(env.call(CAN_AFFORD, pc, Some(chest), 0).unwrap(), Value::Bool(true));
-    let e = not_yet(env.call(PAY, pc, Some(chest), 0).unwrap_err());
-    assert_eq!(e.missing, Missing::NotRead);
+    let before = env.vm.space.heap.committed_writes();
+    assert_eq!(env.call(PAY, pc, Some(chest), 0).unwrap(), Value::None);
+    assert_eq!(env.vm.space.heap.committed_writes(), before, "PayForUsedObject without PRI is a silent no-op");
 }
 
 #[test]
-fn golden_keys_fire_spend_golden_key_per_unit_and_their_count_is_not_yet() {
+fn golden_keys_check_profile_and_remote_count_and_spend_per_unit() {
     let mut env = Env::new(ParityMode::Off);
     let (pc, info) = env.controller(100);
     let golden = env.costly(INTERACTIVE_OBJECT, 0, GOLDEN_KEYS, 2);
+
+    // No profile service -> 0 keys available -> cannot afford cost 2.
+    assert_eq!(env.call(CAN_AFFORD, pc, Some(golden), 0).unwrap(), Value::Bool(false));
+
+    // Local profile with (source=0, acq=3, spent=1) -> 2 keys available -> affordable!
+    let mut prof = GoldenKeyProfile::default();
+    prof.set_records(pc, vec![0, 3, 1]);
+    env.vm.add_service(prof).unwrap();
+    assert_eq!(env.call(CAN_AFFORD, pc, Some(golden), 0).unwrap(), Value::Bool(true));
+
+    // Remote controller (NetMode = 2, non-LocalPlayer) reads RemoteNumGoldenKeysAvailable.
+    let wi = env.make("Engine.WorldInfo");
+    env.write(wi, "NetMode", 0, Value::Byte(2));
+    env.write(pc, "WorldInfo", 0, Value::Object(Some(wi)));
+    env.write(pc, "RemoteNumGoldenKeysAvailable", 0, Value::Int(1));
+    assert_eq!(env.call(CAN_AFFORD, pc, Some(golden), 0).unwrap(), Value::Bool(false));
+    env.write(pc, "RemoteNumGoldenKeysAvailable", 0, Value::Int(2));
+    assert_eq!(env.call(CAN_AFFORD, pc, Some(golden), 0).unwrap(), Value::Bool(true));
+
+    // Pay spends 2 golden keys and leaves cash untouched.
     env.call(PAY, pc, Some(golden), 0).unwrap();
     assert_eq!(env.keys_spent.get(), 2);
     assert_eq!(ow_combat::down::currency_on_hand(&mut env.vm, info, 0).unwrap(), 100);
-    let e = not_yet(env.call(CAN_AFFORD, pc, Some(golden), 0).unwrap_err());
-    assert_eq!(e.missing, Missing::NotRead);
 }
 
 #[test]
-fn an_unread_class_and_an_unread_native_are_not_yet() {
+fn all_iusable_class_trees_and_is_component_usable_match_spec() {
     let mut env = Env::new(ParityMode::Off);
-    let (pc, _) = env.controller(1);
+    let (pc, _) = env.controller(10);
+
+    // 1. InteractionProxy: primary AND secondary scalar cost fields.
+    let proxy = env.make(INTERACTION_PROXY);
+    env.write(proxy, "bCostsToUse", 0, Value::Bool(true));
+    env.write(proxy, "CostsToUseType", 0, Value::Byte(0));
+    env.write(proxy, "CostsToUseAmount", 0, Value::Int(15));
+    env.write(proxy, "bCostsToSecondaryUse", 0, Value::Bool(true));
+    env.write(proxy, "CostsToSecondaryUseType", 0, Value::Byte(0));
+    env.write(proxy, "CostsToSecondaryUseAmount", 0, Value::Int(5));
+    assert_eq!(env.call(CAN_AFFORD, pc, Some(proxy), UT_PRIMARY).unwrap(), Value::Bool(false));
+    assert_eq!(env.call(CAN_AFFORD, pc, Some(proxy), UT_SECONDARY).unwrap(), Value::Bool(true));
+    assert_eq!(env.call(CAN_AFFORD, pc, Some(proxy), 2).unwrap(), Value::Bool(true));
+
+    // 2. WillowTrigger & WillowVehicle: primary cost only, secondary always free.
+    for cls in [WILLOW_TRIGGER, WILLOW_VEHICLE] {
+        let obj = env.make(cls);
+        env.write(obj, "bCostsToUse", 0, Value::Bool(true));
+        env.write(obj, "CostsToUseType", 0, Value::Byte(0));
+        env.write(obj, "CostsToUseAmount", 0, Value::Int(20));
+        assert_eq!(env.call(CAN_AFFORD, pc, Some(obj), UT_PRIMARY).unwrap(), Value::Bool(false), "{cls} primary");
+        assert_eq!(env.call(CAN_AFFORD, pc, Some(obj), UT_SECONDARY).unwrap(), Value::Bool(true), "{cls} secondary");
+    }
+
+    // 3. Other classes: no cost (affordable).
     let other = env.make("WillowGame.ToyUsable");
-    let e = not_yet(env.call(CAN_AFFORD, pc, Some(other), 0).unwrap_err());
-    assert_eq!(e.missing, Missing::NotRead);
+    assert_eq!(env.call(CAN_AFFORD, pc, Some(other), UT_PRIMARY).unwrap(), Value::Bool(true));
+
+    // 4. WillowInteractiveObject.IsComponentUsable: linear scan of InstanceDataState.Data by component identity.
     let chest = env.make(INTERACTIVE_OBJECT);
+    let comp_a = env.make("Engine.Actor");
+    let comp_b = env.make("Engine.Actor");
+    let cd_sid = env.vm.space.classes.struct_by_path("WillowGame.WillowInteractiveObject.ComponentData").unwrap();
+    let union_sid = env.vm.space.classes.struct_by_path("WillowGame.WillowInteractiveObject.InstanceDataUnion").unwrap();
+    let set_sid = env.vm.space.classes.struct_by_path("WillowGame.WillowInteractiveObject.InstanceDataSet").unwrap();
+    let make_cd = |vm: &Vm, comp: ObjRef, primary: bool, secondary: bool| {
+        let layout = vm.space.classes.struct_layout(cd_sid).unwrap();
+        let mut fields = vec![Value::None; layout.fields().count()];
+        for (name, val) in [
+            ("Component", Value::Object(Some(comp))),
+            ("bIsUsable", Value::Bool(primary)),
+            ("bIsSecondaryUsable", Value::Bool(secondary)),
+        ] {
+            let nid = vm.space.names.find(name).unwrap();
+            let (slot, _) = layout.field(nid).unwrap();
+            fields[slot as usize] = val;
+        }
+        Value::structure(cd_sid, fields)
+    };
+    let cd_a = make_cd(&env.vm, comp_a, true, false);
+    let cd_b = make_cd(&env.vm, comp_b, false, true);
+    let entries = Value::array(vec![
+        Value::structure(union_sid, vec![cd_a]),
+        Value::structure(union_sid, vec![cd_b]),
+    ]);
+    env.write(chest, "InstanceDataState", 0, Value::structure(set_sid, vec![entries]));
+
     let f = env.vm.find_function(IS_COMPONENT_USABLE).unwrap();
-    let e = not_yet(env.vm.call(f, Some(chest), vec![Value::Object(None), Value::Byte(0)]).unwrap_err());
-    assert_eq!(e.missing, Missing::NotRead);
+    assert_eq!(env.vm.call(f, Some(chest), vec![Value::Object(None), Value::Byte(UT_PRIMARY)]).unwrap().ret, Value::Bool(false));
+    assert_eq!(env.vm.call(f, Some(chest), vec![Value::Object(Some(comp_a)), Value::Byte(UT_PRIMARY)]).unwrap().ret, Value::Bool(true));
+    assert_eq!(env.vm.call(f, Some(chest), vec![Value::Object(Some(comp_a)), Value::Byte(UT_SECONDARY)]).unwrap().ret, Value::Bool(false));
+    assert_eq!(env.vm.call(f, Some(chest), vec![Value::Object(Some(comp_b)), Value::Byte(UT_PRIMARY)]).unwrap().ret, Value::Bool(false));
+    assert_eq!(env.vm.call(f, Some(chest), vec![Value::Object(Some(comp_b)), Value::Byte(UT_SECONDARY)]).unwrap().ret, Value::Bool(true));
+    assert_eq!(env.vm.call(f, Some(chest), vec![Value::Object(Some(comp_a)), Value::Byte(2)]).unwrap().ret, Value::Bool(false));
+    assert_eq!(env.vm.call(f, Some(chest), vec![Value::Object(Some(other)), Value::Byte(UT_PRIMARY)]).unwrap().ret, Value::Bool(false));
 }
 
 #[test]
@@ -439,4 +546,175 @@ fn reference_mode_binds_none_of_the_natives() {
     let chest = env.costly(INTERACTIVE_OBJECT, 0, 0, 30);
     // No binding: the stub policy refuses the unbound native, as before this pack existed.
     assert!(matches!(env.call(CAN_AFFORD, pc, Some(chest), 0), Err(VmError::UnboundNative(_))));
+}
+
+#[test]
+fn golden_keys_uses_actors_world_info_fallback_and_checks_player_residency() {
+    use ow_core::Missing;
+
+    let mut env = Env::new(ParityMode::Off);
+    let (pc, _) = env.controller(100);
+    let golden = env.costly(INTERACTIVE_OBJECT, 0, GOLDEN_KEYS, 2);
+
+    // Local profile has 5 keys, remote field has 1 key; controller.WorldInfo is None,
+    // while Actors service holds a networked WorldInfo (NetMode = 2) -> falls back to remote (1 < 2 -> false).
+    let mut prof = GoldenKeyProfile::default();
+    prof.set_records(pc, vec![0, 5, 0]);
+    env.vm.add_service(prof).unwrap();
+    env.write(pc, "RemoteNumGoldenKeysAvailable", 0, Value::Int(1));
+
+    let actor_cls = env.vm.space.classes.by_path("Engine.Actor").unwrap();
+    let actors = env.vm.add_service(ow_world::actors::Actors::new(actor_cls)).unwrap();
+    let wi = env.make("Engine.WorldInfo");
+    env.write(wi, "NetMode", 0, Value::Byte(2));
+    actors.borrow_mut().place_world_info(wi).unwrap();
+
+    assert_eq!(env.call(CAN_AFFORD, pc, Some(golden), 0).unwrap(), Value::Bool(false));
+    env.write(pc, "RemoteNumGoldenKeysAvailable", 0, Value::Int(3));
+    assert_eq!(env.call(CAN_AFFORD, pc, Some(golden), 0).unwrap(), Value::Bool(true));
+
+    // Unloaded / short-slot controller.Player refuses with NotYet { NotPorted } instead of reading unresident state.
+    let lp_cls = env
+        .vm
+        .space
+        .classes
+        .define(
+            "Engine.LocalPlayer",
+            Some(actor_cls),
+            vec![ow_object::layout::PropertyDecl::new(
+                env.vm.space.names.intern("DummySlot"),
+                PropKind::Int,
+            )],
+        )
+        .unwrap();
+    let short_player = env
+        .vm
+        .space
+        .alloc(lp_cls, "UnloadedLocalPlayer", None, ow_object::heap::Origin::Runtime)
+        .unwrap();
+    env.vm.space.heap.get_mut(short_player).unwrap().slots.clear();
+    env.write(pc, "Player", 0, Value::Object(Some(short_player)));
+    let err = env.call(CAN_AFFORD, pc, Some(golden), 0).unwrap_err();
+    assert!(
+        matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotPorted),
+        "expected NotPorted for unresident Player, got {err:?}"
+    );
+}
+
+#[test]
+fn query_cost_checks_residency_after_class_dispatch() {
+    use ow_core::Missing;
+
+    let mut env = Env::new(ParityMode::Off);
+    // Unloaded / slotless WillowVehicle: UT_PRIMARY reads cost fields -> NotPorted; UT_SECONDARY is always free -> None.
+    let veh = env.make(WILLOW_VEHICLE);
+    env.vm.space.heap.get_mut(veh).unwrap().slots.clear();
+    let err = query_cost(&mut env.vm, veh, UT_PRIMARY).unwrap_err();
+    assert!(
+        matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotPorted),
+        "expected NotPorted for unresident WillowVehicle on UT_PRIMARY, got {err:?}"
+    );
+    assert_eq!(query_cost(&mut env.vm, veh, UT_SECONDARY).unwrap(), None);
+
+    // Unloaded / slotless WillowPawn is always free -> None without requiring residency.
+    let pawn = env.make(WILLOW_PAWN);
+    env.vm.space.heap.get_mut(pawn).unwrap().slots.clear();
+    assert_eq!(query_cost(&mut env.vm, pawn, UT_PRIMARY).unwrap(), None);
+
+    // Unloaded / slotless InteractionProxy refuses on UT_PRIMARY and UT_SECONDARY, returns None on unknown ty.
+    let proxy = env.make(INTERACTION_PROXY);
+    env.vm.space.heap.get_mut(proxy).unwrap().slots.clear();
+    assert!(matches!(
+        query_cost(&mut env.vm, proxy, UT_PRIMARY),
+        Err(VmError::NotYet(ref n)) if n.missing == Missing::NotPorted
+    ));
+    assert!(matches!(
+        query_cost(&mut env.vm, proxy, UT_SECONDARY),
+        Err(VmError::NotYet(ref n)) if n.missing == Missing::NotPorted
+    ));
+    assert_eq!(query_cost(&mut env.vm, proxy, 2).unwrap(), None);
+}
+
+#[test]
+fn query_cost_refuses_direct_and_inherited_skipped_props_write_free_in_off() {
+    use ow_core::{Missing, ObjectPath};
+    use ow_defs::DefStore;
+    use ow_defs::identity::IdentityPolicy;
+    use ow_object::heap::ObjectSpace;
+    use ow_package::testkit::reflect::Declarations;
+    use ow_package::testkit::{Export, PackageBuilder, ints};
+
+    let core_bytes = {
+        let mut d = Declarations::new(&["Int"]);
+        let obj = d.cls("Object", 0);
+        d.default_object(obj, "Object");
+        d.build()
+    };
+    let wg_bytes = {
+        let mut d = Declarations::new(&["Int", "Byte", "Bool"]);
+        let core_imp = d.p.add_import("Core", "Package", 0, "Core");
+        let obj = d.p.add_import("Core", "Class", core_imp, "Object");
+        let trig = d.cls("WillowTrigger", obj);
+        d.prop("Bool", trig, "bCostsToUse", 0);
+        d.prop("Byte", trig, "CostsToUseType", 0);
+        d.prop("Int", trig, "CostsToUseAmount", 0);
+        d.default_object(trig, "WillowTrigger");
+        d.build()
+    };
+    let defs_bytes = {
+        let mut p = PackageBuilder::new_empty();
+        p.names(["None", "bCostsToUse", "IntProperty"]);
+        let wg = p.add_import("Core", "Package", 0, "WillowGame");
+        let trig_cls = p.add_import("Core", "Class", wg, "WillowTrigger");
+        // Direct skip: bCostsToUse declared as Bool, tagged as IntProperty.
+        let mut direct_body = vec![0u8; 4];
+        direct_body.extend(p.tag("bCostsToUse", "IntProperty", &ints(&[1])));
+        direct_body.extend(p.none());
+        let direct_idx = p.add_export_with(Export::new(trig_cls, "DirectSkipTrig", direct_body));
+        // Inherited skip: clean child whose archetype is DirectSkipTrig.
+        let mut child_body = vec![0u8; 4];
+        child_body.extend(p.none());
+        let mut child = Export::new(trig_cls, "InheritedSkipTrig", child_body);
+        child.archetype = direct_idx;
+        p.add_export_with(child);
+        p.build()
+    };
+
+    for (label, path) in [
+        ("direct", "SkipTrig.DirectSkipTrig"),
+        ("inherited", "SkipTrig.InheritedSkipTrig"),
+    ] {
+        let dir = std::env::temp_dir().join(format!("ow-mission-skip-{}-{label}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let files: [(&str, &[u8]); 3] = [
+            ("Core.upk", &core_bytes),
+            ("WillowGame.upk", &wg_bytes),
+            ("SkipTrig.upk", &defs_bytes),
+        ];
+        let store = DefStore::from_synthetic(&dir, &files, IdentityPolicy::FirstInScanOrder, ParityMode::Off).unwrap();
+        let mut vm = Vm::new(
+            ObjectSpace::new(),
+            store,
+            Rc::new(ow_attr::AttributeSystem::new_empty()),
+            ParityMode::Off,
+        );
+        let h = vm.defs.find(&mut vm.space, &ObjectPath::parse(path).unwrap()).unwrap().unwrap();
+        let trig = vm.defs.load(&mut vm.space, h).unwrap();
+        let trig_cls = vm.space.heap.get(trig).unwrap().class;
+        let prop = vm.space.prop(trig_cls, "bCostsToUse").unwrap();
+        assert!(vm.defs.is_skipped_or_inherited(&vm.space, trig, prop), "{label}");
+        if label == "inherited" {
+            assert!(!vm.defs.is_skipped(&vm.space, trig, prop));
+        }
+        let writes = vm.space.heap.committed_writes();
+        let loads = vm.defs.load_transitions();
+        let err = query_cost(&mut vm, trig, UT_PRIMARY).unwrap_err();
+        assert!(
+            matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead),
+            "{label}: expected NotRead on skipped bCostsToUse, got {err:?}"
+        );
+        assert_eq!((vm.space.heap.committed_writes(), vm.defs.load_transitions()), (writes, loads));
+        assert!(vm.native_shadows().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

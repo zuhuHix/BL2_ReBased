@@ -126,7 +126,8 @@ fn resolver_class_path<'a>(space: &'a ObjectSpace, r: ObjRef) -> Result<&'a str,
 ///
 /// - 29 read-only cooked classes (abstract base + 28 concrete) -> `WriteResolver::NotWritable` for all ops;
 /// - `BadassAttributeValueResolver`: `Add`/`Remove` -> `NotWritable`, `SetBase` -> `NotPorted`;
-/// - `CurrencyAttributeValueResolver`: `Remove` -> `NotWritable`, `Add`/`SetBase` -> `NotPorted`;
+/// - `CurrencyAttributeValueResolver`: `Remove` -> `NotWritable`, `Add`/`SetBase` -> `WriteResolver::Registered`
+///   (or `NotPorted` when unregistered);
 /// - `AmmoResourceUpgradeAttributeValueResolver`: `Remove` -> `PlainNoOp` (`true`), `Add`/`SetBase` -> `NotPorted`;
 /// - `ShopTimerRateValueResolver`: `SetBase` -> `NotWritable`, `Add`/`Remove` -> `NotPorted`;
 /// - `ObjectProperty`, `Noun`, or any custom registered test resolver -> `WriteResolver::Registered`;
@@ -172,16 +173,15 @@ pub(crate) fn check_write_resolver<'a>(
     if path.eq_ignore_ascii_case(CURRENCY_CLASS) {
         return match op {
             WriteOp::Remove => Ok(WriteResolver::NotWritable),
-            WriteOp::Add => Err(NotYet::not_ported(
-                "CurrencyAttributeValueResolver.AddAttributeModifier: WillowPlayerReplicationInfo currency setter is not ported",
-                RECORD_GAPS,
-            )
-            .into()),
-            WriteOp::SetBase => Err(NotYet::not_ported(
-                "CurrencyAttributeValueResolver.SetAttributeBaseValue: WillowPlayerReplicationInfo currency setter is not ported",
-                RECORD_GAPS,
-            )
-            .into()),
+            WriteOp::Add | WriteOp::SetBase => match sys.value_resolver(space, r) {
+                Ok(res) => Ok(WriteResolver::Registered(res)),
+                Err(AttrError::NotYet(_)) => Err(NotYet::not_ported(
+                    "CurrencyAttributeValueResolver: WillowPlayerReplicationInfo currency setter is not registered",
+                    RECORD_GAPS,
+                )
+                .into()),
+                Err(e) => Err(e),
+            },
         };
     }
     if path.eq_ignore_ascii_case(SHOP_TIMER_RATE_CLASS) {
@@ -2163,26 +2163,39 @@ mod tests {
         check_modifier_chain(&sys, badass, gun, ProbeOp::Remove(m), &mut EvalCx::new(&mut w)).unwrap();
         assert_eq!(w.space.heap.committed_writes(), w0);
 
-        // 4. Currency: Add -> NotPorted, Remove -> NotWritable, SetBase -> NotPorted.
+        // 4. Currency: Remove -> NotWritable; Add/SetBase delegate to registered Currency resolver (on non-PRI gun ->
+        // NotWritable/false; when unregistered -> NotPorted).
         let currency = make_attr(&mut w, CURRENCY_CLASS, "Currency");
         let w0 = w.space.heap.committed_writes();
         assert_eq!(
-            not_yet(sys.add_modifier(currency, Some(gun), m, false, &mut EvalCx::new(&mut w)).unwrap_err()),
-            Missing::NotPorted
+            sys.add_modifier(currency, Some(gun), m, false, &mut EvalCx::new(&mut w)).unwrap(),
+            AddModifierOutcome::Refused(Refusal::NotWritable)
         );
         assert_eq!(
             sys.remove_modifier(currency, Some(gun), m, false, &mut EvalCx::new(&mut w)).unwrap(),
             RemoveModifierOutcome::Refused(Refusal::NotWritable)
         );
-        assert_eq!(
-            not_yet(set_base_in(&sys, currency, &[gun], 50.0, false, &mut EvalCx::new(&mut w)).unwrap_err()),
-            Missing::NotPorted
-        );
-        assert_eq!(
-            not_yet(check_modifier_chain(&sys, currency, gun, ProbeOp::Add, &mut EvalCx::new(&mut w)).unwrap_err()),
-            Missing::NotPorted
-        );
+        assert!(!set_base_in(&sys, currency, &[gun], 50.0, false, &mut EvalCx::new(&mut w)).unwrap());
+        check_modifier_chain(&sys, currency, gun, ProbeOp::Add, &mut EvalCx::new(&mut w)).unwrap();
         check_modifier_chain(&sys, currency, gun, ProbeOp::Remove(m), &mut EvalCx::new(&mut w)).unwrap();
+        let empty_sys = AttributeSystem::new_empty();
+        assert_eq!(
+            not_yet(empty_sys.add_modifier(currency, Some(gun), m, false, &mut EvalCx::new(&mut w)).unwrap_err()),
+            Missing::NotPorted
+        );
+        assert_eq!(
+            empty_sys.remove_modifier(currency, Some(gun), m, false, &mut EvalCx::new(&mut w)).unwrap(),
+            RemoveModifierOutcome::Refused(Refusal::NotWritable)
+        );
+        assert_eq!(
+            not_yet(set_base_in(&empty_sys, currency, &[gun], 50.0, false, &mut EvalCx::new(&mut w)).unwrap_err()),
+            Missing::NotPorted
+        );
+        assert_eq!(
+            not_yet(check_modifier_chain(&empty_sys, currency, gun, ProbeOp::Add, &mut EvalCx::new(&mut w)).unwrap_err()),
+            Missing::NotPorted
+        );
+        check_modifier_chain(&empty_sys, currency, gun, ProbeOp::Remove(m), &mut EvalCx::new(&mut w)).unwrap();
         assert_eq!(w.space.heap.committed_writes(), w0);
 
         // 5. ShopTimerRate: Add -> NotPorted, Remove -> NotPorted, SetBase -> false.

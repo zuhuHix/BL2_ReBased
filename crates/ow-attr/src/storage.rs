@@ -256,7 +256,8 @@ fn notify_prop(s: Storage) -> Option<(ObjRef, PropId)> {
             Some((owner, prop))
         }
         // A noun is not a property: no notification (NATIVE_NOUN_ATTRIBUTES.md section 5).
-        Storage::Noun { .. } => None,
+        // Currency writes notify via `SetCurrencyOnHand` -> `NotifyCurrencyDelegates`.
+        Storage::Noun { .. } | Storage::Currency { .. } => None,
     }
 }
 
@@ -279,6 +280,19 @@ pub(crate) fn add_to(
     suppress_notify: bool,
     cx: &mut EvalCx<'_>,
 ) -> Result<AddModifierOutcome, AttrError> {
+    if let Storage::Currency { info, form } = s {
+        let m = read_modifier(cx.world.parts().space, modifier)?;
+        let mut amount = cx.world.currency_on_hand(info, form)?;
+        if let Some(m) = m {
+            amount = match m.kind {
+                ModifierType::Scale => ow_core::num::trunc_i32((amount as f32) * m.value),
+                ModifierType::PreAdd | ModifierType::PostAdd => ow_core::num::trunc_i32((amount as f32) + m.value),
+            };
+        }
+        cx.world.set_currency_on_hand(info, form, amount)?;
+        cx.note_writes();
+        return Ok(AddModifierOutcome::AppliedInPlace);
+    }
     let forms = cx.forms;
     let mut pending = None;
     let outcome = {
@@ -323,6 +337,7 @@ pub(crate) fn add_to(
                 pending = w;
                 outcome
             }
+            Storage::Currency { .. } => unreachable!("handled above"),
         }
     };
     // A noun write is planned and checked first, then signalled and made (NATIVE_NOUN_ATTRIBUTES.md section 10.5).
@@ -373,6 +388,11 @@ pub(crate) fn remove_from(
             }
             return Ok(outcome);
         }
+        // CurrencyAttributeValueResolver.RemoveAttributeModifier is the constant-false no-op stub
+        // (NATIVE_MISSION_VENDORS_AND_ATTR_RESOLVER_GAPS.md §4.2, UNVERIFIED in game).
+        Storage::Currency { .. } => {
+            return Ok(RemoveModifierOutcome::Refused(Refusal::NotWritable));
+        }
     };
     let count = {
         let space: &mut ObjectSpace = cx.world.parts().space;
@@ -401,6 +421,11 @@ pub(crate) fn set_base_of(
     suppress_notify: bool,
     cx: &mut EvalCx<'_>,
 ) -> Result<(), AttrError> {
+    if let Storage::Currency { info, form } = s {
+        cx.world.set_currency_on_hand(info, form, ow_core::num::trunc_i32(v))?;
+        cx.note_writes();
+        return Ok(());
+    }
     let forms = cx.forms;
     let mut pending = None;
     {
@@ -431,6 +456,7 @@ pub(crate) fn set_base_of(
                 state,
                 index,
             } => pending = Some(noun::set_base(space, owner, state, index, v)?),
+            Storage::Currency { .. } => unreachable!("handled above"),
         }
     }
     if let Some(w) = pending {
@@ -567,6 +593,7 @@ pub(crate) fn attribute_value_by_name(
             state,
             index,
         }) => noun::entry_number(space, owner, state, index, "Value"),
+        Some(Storage::Currency { info, form }) => cx.world.currency_on_hand(info, form).map(|n| n as f32),
         None => Ok(0.0),
     }
 }
