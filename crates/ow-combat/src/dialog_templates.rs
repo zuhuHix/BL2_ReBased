@@ -122,20 +122,28 @@ const DIALOG_COMPONENT_CLASS: &str = "GearboxFramework.GearboxDialogComponent";
 
 fn resident(vm: &Vm, o: ObjRef, record: &'static str) -> Result<(), VmError> {
     let x = vm.space.heap.get(o)?;
+    let undefined = vm.space.classes.get_layout(x.class).is_none_or(|l| !l.is_defined());
     let short = vm.space.classes.get_layout(x.class).is_some_and(|l| x.slots.len() < l.slot_count() as usize);
-    if vm.defs.is_unloaded(&vm.space, o) || vm.defs.is_failed(&vm.space, o) || short {
+    if vm.defs.is_unloaded(&vm.space, o) || vm.defs.is_failed(&vm.space, o) || undefined || short {
         let name = vm.defs.handle_path(o).unwrap_or_else(|| crate::combat_music::path(vm, o));
         return Err(NotYet::not_read(format!("{name}: an object the store has not loaded (a load is a write)"), record).into());
     }
     Ok(())
 }
 
-fn scalar_object(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<Option<ObjRef>, VmError> {
+fn scalar_object(vm: &Vm, o: ObjRef, name: &str, what: &str, record: &'static str) -> Result<Option<ObjRef>, VmError> {
     let class = vm.space.heap.get(o)?.class;
     let p = vm.space.prop(class, name).ok_or_else(|| bad(what, format!("declares no {name}")))?;
     match vm.space.classes.decl(p) {
         Some(d) if d.array_dim == 1 && matches!(d.kind, PropKind::Object { .. }) => {}
         other => return Err(bad(what, format!("{name} is declared as {other:?}, not a scalar object"))),
+    }
+    if vm.defs.is_skipped_or_inherited(&vm.space, o, p) {
+        return Err(NotYet::not_read(
+            format!("{what}: {}.{name} was skipped on decode (tainted default)", crate::combat_music::path(vm, o)),
+            record,
+        )
+        .into());
     }
     match vm.space.read(o, PropAddr::scalar(p))? {
         Value::Object(r) => Ok(*r),
@@ -143,12 +151,19 @@ fn scalar_object(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<Option<Ob
     }
 }
 
-fn scalar_bool(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<bool, VmError> {
+fn scalar_bool(vm: &Vm, o: ObjRef, name: &str, what: &str, record: &'static str) -> Result<bool, VmError> {
     let class = vm.space.heap.get(o)?.class;
     let p = vm.space.prop(class, name).ok_or_else(|| bad(what, format!("declares no {name}")))?;
     match vm.space.classes.decl(p) {
         Some(d) if d.array_dim == 1 && matches!(d.kind, PropKind::Bool) => {}
         other => return Err(bad(what, format!("{name} is declared as {other:?}, not a scalar bool"))),
+    }
+    if vm.defs.is_skipped_or_inherited(&vm.space, o, p) {
+        return Err(NotYet::not_read(
+            format!("{what}: {}.{name} was skipped on decode (tainted default)", crate::combat_music::path(vm, o)),
+            record,
+        )
+        .into());
     }
     match vm.space.read(o, PropAddr::scalar(p))? {
         Value::Bool(b) => Ok(*b),
@@ -208,7 +223,7 @@ pub fn trigger_template_event(vm: &mut Vm, dialog_globals: ObjRef, event_tag: Op
         return Err(bad(WHAT_INSTANCE, "receiver is not a WillowDialogGlobalsDefinition"));
     }
     resident(vm, tag, RECORD)?;
-    let Some(group) = scalar_object(vm, dialog_globals, "DefaultTemplateGroup", WHAT_INSTANCE)? else {
+    let Some(group) = scalar_object(vm, dialog_globals, "DefaultTemplateGroup", WHAT_INSTANCE, RECORD)? else {
         return Ok(());
     };
     resident(vm, group, RECORD)?;
@@ -216,7 +231,7 @@ pub fn trigger_template_event(vm: &mut Vm, dialog_globals: ObjRef, event_tag: Op
         return Ok(());
     };
     resident(vm, globals, RECORD)?;
-    let Some(manager) = scalar_object(vm, globals, "TheDialogManager", WHAT_INSTANCE)? else {
+    let Some(manager) = scalar_object(vm, globals, "TheDialogManager", WHAT_INSTANCE, RECORD)? else {
         return Ok(());
     };
     resident(vm, manager, RECORD)?;
@@ -240,11 +255,11 @@ pub fn static_trigger_template_event(vm: &mut Vm, event_tag: Option<ObjRef>) -> 
         return Ok(());
     };
     resident(vm, globals, RECORD)?;
-    let Some(definition) = scalar_object(vm, globals, "TheGlobalsDefinition", WHAT_STATIC)? else {
+    let Some(definition) = scalar_object(vm, globals, "TheGlobalsDefinition", WHAT_STATIC, RECORD)? else {
         return Ok(());
     };
     resident(vm, definition, RECORD)?;
-    let Some(dialog) = scalar_object(vm, definition, "Dialog", WHAT_STATIC)? else {
+    let Some(dialog) = scalar_object(vm, definition, "Dialog", WHAT_STATIC, RECORD)? else {
         return Ok(());
     };
     resident(vm, dialog, RECORD)?;
@@ -272,14 +287,14 @@ pub fn component_trigger_event(
         return Ok(None);
     };
     resident(vm, globals, RECORD_DIALOG)?;
-    let Some(manager) = scalar_object(vm, globals, "TheDialogManager", WHAT_COMPONENT_TRIGGER)? else {
+    let Some(manager) = scalar_object(vm, globals, "TheDialogManager", WHAT_COMPONENT_TRIGGER, RECORD_DIALOG)? else {
         return Ok(None);
     };
     resident(vm, manager, RECORD_DIALOG)?;
     if !is_a(vm, manager, BASE_DIALOG_MANAGER_CLASS)? {
         return Err(bad(WHAT_COMPONENT_TRIGGER, "TheDialogManager is not a GearboxDialogManager"));
     }
-    if !scalar_bool(vm, manager, "bEnabled", WHAT_COMPONENT_TRIGGER)? {
+    if !scalar_bool(vm, manager, "bEnabled", WHAT_COMPONENT_TRIGGER, RECORD_DIALOG)? {
         return Ok(None);
     }
     Err(NotYet::not_read(LIVE_COMPONENT_TRIGGER_EVENT, RECORD_DIALOG).into())

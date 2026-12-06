@@ -835,11 +835,23 @@ impl DialogSystem {
         let read = |vm: &Vm, name| prop(vm, o, name).map(|v| flag(vm, &v));
         let mut ancestors = Vec::new();
         if vm.parity == ParityMode::Off {
+            for name in [
+                "Priority",
+                "bIsEchoEvent",
+                "bDoesNotOverrideSamePriority",
+                "bGroupEvent",
+                "bSoundEffect",
+                "bOncePerSession",
+                "bMultiplayerOnly",
+            ] {
+                require_not_skipped_off(vm, o, name, "DialogSystem.tag_of")?;
+            }
             let mut seen = BTreeSet::new();
             seen.insert(o);
             let mut cursor = o;
             let mut terminated = false;
             for _ in 0..MAX_TAG_PARENT_DEPTH {
+                require_not_skipped_off(vm, cursor, "ParentTag", "DialogSystem.tag_of")?;
                 let Some(parent) = prop(vm, cursor, "ParentTag")? else {
                     terminated = true;
                     break;
@@ -997,6 +1009,9 @@ impl DialogSystem {
                 continue;
             }
             self.search.push(path_of(vm, &entry)?);
+            if vm.parity == ParityMode::Off {
+                require_not_skipped_off(vm, group, "DialogEvents", "DialogSystem.matching_group")?;
+            }
             for event in elements(&prop(vm, group, "DialogEvents")?) {
                 let event_tag = field(vm, &event, "Tag");
                 let entry_path = path_opt(vm, &event_tag)?;
@@ -1007,6 +1022,9 @@ impl DialogSystem {
                 if matched && flag(vm, &field(vm, &event, "bEnabled")) {
                     return Ok(Some(entry));
                 }
+            }
+            if vm.parity == ParityMode::Off {
+                require_not_skipped_off(vm, group, "ParentGroup", "DialogSystem.matching_group")?;
             }
             if let Some(parent) = prop(vm, group, "ParentGroup")?
                 && let Some(p) = object(vm, &parent)?
@@ -1249,6 +1267,9 @@ impl DialogSystem {
         tag: &Tag,
     ) -> Result<Option<Option<Act>>, DialogError> {
         let group = self.load(vm, group_ref)?;
+        if vm.parity == ParityMode::Off {
+            require_not_skipped_off(vm, group, "DialogEvents", "DialogSystem.find_act")?;
+        }
         let events = elements(&prop(vm, group, "DialogEvents")?);
         let mut found = 0usize;
         match vm.parity {
@@ -1830,15 +1851,31 @@ fn class_path_of(vm: &Vm, o: ObjRef) -> String {
 
 fn resident_off(vm: &Vm, o: ObjRef) -> Result<(), VmError> {
     let x = vm.space.heap.get(o)?;
+    let undefined = vm.space.classes.get_layout(x.class).is_none_or(|l| !l.is_defined());
     let short = vm
         .space
         .classes
         .get_layout(x.class)
         .is_some_and(|l| x.slots.len() < l.slot_count() as usize);
-    if vm.defs.is_unloaded(&vm.space, o) || vm.defs.is_failed(&vm.space, o) || short {
+    if vm.defs.is_unloaded(&vm.space, o) || vm.defs.is_failed(&vm.space, o) || undefined || short {
         let name = vm.defs.handle_path(o).unwrap_or_else(|| class_path_of(vm, o));
         return Err(NotYet::not_read(
             format!("{name}: an object the store has not loaded (a load is a write)"),
+            RECORD_GROUP_TRIGGER,
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn require_not_skipped_off(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<(), VmError> {
+    let class = vm.space.heap.get(o)?.class;
+    let Some(p) = vm.space.prop(class, name) else {
+        return Ok(());
+    };
+    if vm.defs.is_skipped_or_inherited(&vm.space, o, p) {
+        return Err(NotYet::not_read(
+            format!("{what}: {}.{name} was skipped on decode (tainted default)", class_path_of(vm, o)),
             RECORD_GROUP_TRIGGER,
         )
         .into());
@@ -1882,6 +1919,7 @@ fn scalar_bool_off(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<bool, V
     if !matches!(d.kind, PropKind::Bool) || d.array_dim != 1 {
         return Err(bad_group_trigger(what, format!("{name} is not declared as a scalar bool")));
     }
+    require_not_skipped_off(vm, o, name, what)?;
     match vm.space.read(o, PropAddr::scalar(p))? {
         Value::Bool(b) => Ok(*b),
         other => Err(bad_group_trigger(what, format!("{name} holds {}, not a bool", other.kind_name()))),
@@ -1893,6 +1931,7 @@ fn scalar_int_off(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<i32, VmE
     if !matches!(d.kind, PropKind::Int) || d.array_dim != 1 {
         return Err(bad_group_trigger(what, format!("{name} is not declared as a scalar int")));
     }
+    require_not_skipped_off(vm, o, name, what)?;
     match vm.space.read(o, PropAddr::scalar(p))? {
         Value::Int(n) => Ok(*n),
         other => Err(bad_group_trigger(what, format!("{name} holds {}, not an int", other.kind_name()))),
@@ -1904,6 +1943,7 @@ fn scalar_obj_off(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<Option<O
     if !matches!(d.kind, PropKind::Object { .. }) || d.array_dim != 1 {
         return Err(bad_group_trigger(what, format!("{name} is not declared as a scalar object")));
     }
+    require_not_skipped_off(vm, o, name, what)?;
     match vm.space.read(o, PropAddr::scalar(p))? {
         Value::Object(r) => Ok(*r),
         other => Err(bad_group_trigger(what, format!("{name} holds {}, not an object", other.kind_name()))),
@@ -1955,6 +1995,7 @@ fn is_net_mode_client_off(vm: &Vm, world_info: ObjRef, what: &str) -> Result<boo
     if !matches!(d.kind, PropKind::Byte { .. }) || d.array_dim != 1 {
         return Err(bad_group_trigger(what, "WorldInfo.NetMode is not declared as a scalar byte"));
     }
+    require_not_skipped_off(vm, world_info, "NetMode", what)?;
     let Value::Byte(mode) = vm.space.read(world_info, PropAddr::scalar(p))? else {
         return Err(bad_group_trigger(what, "WorldInfo.NetMode does not hold a byte"));
     };
@@ -2043,6 +2084,7 @@ pub fn find_event_match_off(vm: &Vm, group: ObjRef, tag: ObjRef) -> Result<Optio
 
     // Validate DialogEvents declaration and element struct fields even when empty.
     let (p_events, sid, idx_tag, idx_enabled) = validate_dialog_events_schema(vm, group, WHAT)?;
+    require_not_skipped_off(vm, group, "DialogEvents", WHAT)?;
 
     let Value::Array(items) = vm.space.read(group, PropAddr::scalar(p_events))? else {
         return Err(bad_group_trigger(WHAT, "DialogEvents does not hold an array"));

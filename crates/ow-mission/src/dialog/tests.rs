@@ -1881,3 +1881,126 @@ fn native_trigger_group_event_off_preflight_gates_and_strict_match_refusal_and_r
     assert!(matches!(err_ev, VmError::Script { .. }), "{err_ev:?}");
     assert_eq!(marks(&vm), m8);
 }
+
+/// Skipped-on-decode properties (direct `bMultiplayerOnly`, nested `DialogEvents` element field, and inherited
+/// archetype `ParentTag`) refuse write-free with `NotYet { NotRead }` in `TriggerGroupEvent` / `find_event_match_off`.
+#[test]
+fn off_trigger_group_event_refuses_skipped_properties_write_free() {
+    use ow_core::{Missing, ObjectPath};
+    use ow_defs::identity::IdentityPolicy;
+    use ow_package::testkit::reflect::{toy_array_of, toy_struct};
+    use ow_package::testkit::script::{FunctionSpec, Param, ScriptToy};
+    use ow_package::testkit::{Export, ints};
+
+    const IMP: [&str; 9] = [
+        "Class",
+        "Function",
+        "ScriptStruct",
+        "ObjectProperty",
+        "BoolProperty",
+        "IntProperty",
+        "FloatProperty",
+        "StructProperty",
+        "ArrayProperty",
+    ];
+    const NATIVE_F: u32 = 0x400 | 0x20000;
+
+    let mut gb = ScriptToy::with_imports(&IMP);
+    let obj = gb.class("Object", 0);
+    let tag_c = gb.class("GearboxDialogEventTag", obj);
+    gb.prop("Bool", tag_c, "bSoundEffect", 0, 0);
+    gb.prop("Object", tag_c, "ParentTag", 0, tag_c);
+    let grp_c = gb.class("GearboxDialogGroup", obj);
+    gb.prop("Object", grp_c, "SharedDialogEvent", 0, obj);
+    let ev_s = toy_struct(&mut gb, grp_c, "DialogEvent", None);
+    gb.prop("Object", ev_s, "Tag", 0, tag_c);
+    gb.prop("Bool", ev_s, "bEnabled", 0, 0);
+    toy_array_of(&mut gb, grp_c, "DialogEvents", "Struct", ev_s);
+    let mgr_c = gb.class("GearboxDialogManager", obj);
+    gb.function(
+        mgr_c,
+        "TriggerGroupEvent",
+        &[
+            Param { type_ref: grp_c, ..Param::new("Object", "Group") },
+            Param { type_ref: tag_c, ..Param::new("Object", "Tag") },
+        ],
+        Some(("Object", obj)),
+        &[],
+        &FunctionSpec::new(NATIVE_F, "TriggerGroupEvent"),
+        |_| None,
+    );
+    let gb_bytes = gb.build();
+
+    let mut wg = ScriptToy::with_imports(&IMP);
+    let gb_pkg = wg.p.add_import("Core", "Package", 0, "GearboxFramework");
+    let tag_imp = wg.p.add_import("Core", "Class", gb_pkg, "GearboxDialogEventTag");
+    let grp_imp = wg.p.add_import("Core", "Class", gb_pkg, "GearboxDialogGroup");
+    let mgr_imp = wg.p.add_import("Core", "Class", gb_pkg, "GearboxDialogManager");
+    let w_tag = wg.class("WillowDialogEventTag", tag_imp);
+    wg.prop("Bool", w_tag, "bOncePerSession", 0, 0);
+    wg.prop("Bool", w_tag, "bMultiplayerOnly", 0, 0);
+    let _ = wg.class("WillowDialogManager", mgr_imp);
+
+    // 1. Direct skip on bMultiplayerOnly (FloatProperty for BoolProperty).
+    let mut t_mp = ints(&[0]);
+    t_mp.extend(wg.p.tag("bMultiplayerOnly", "FloatProperty", &1.0f32.to_le_bytes()));
+    t_mp.extend_from_slice(&wg.none);
+    wg.p.add_export(w_tag, "TagSkippedMp", t_mp);
+
+    // 2. Inherited archetype skip on ParentTag (IntProperty for ObjectProperty).
+    let mut t_arch = ints(&[0]);
+    t_arch.extend(wg.p.tag("ParentTag", "IntProperty", &7i32.to_le_bytes()));
+    t_arch.extend_from_slice(&wg.none);
+    let arch = wg.p.add_export(w_tag, "TagArchSkippedParent", t_arch);
+    let mut t_child = ints(&[0]);
+    t_child.extend_from_slice(&wg.none);
+    let mut t_child_exp = Export::new(w_tag, "TagChildInheritParent", t_child);
+    t_child_exp.archetype = arch;
+    wg.p.add_export_with(t_child_exp);
+
+    // 3. Direct skip on Group.DialogEvents (IntProperty for ArrayProperty).
+    let mut g_skip = ints(&[0]);
+    g_skip.extend(wg.p.tag("DialogEvents", "IntProperty", &1i32.to_le_bytes()));
+    g_skip.extend_from_slice(&wg.none);
+    wg.p.add_export(grp_imp, "GrpSkippedEvents", g_skip);
+
+    let wg_bytes = wg.build();
+    let dir = std::env::temp_dir().join(format!("ow-mission-dialog-skip-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let defs = DefStore::from_synthetic(
+        &dir,
+        &[("GearboxFramework.upk", gb_bytes.as_slice()), ("WillowGame.upk", wg_bytes.as_slice())],
+        IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+    )
+    .unwrap();
+    let mut vm = Vm::new(ObjectSpace::new(), defs, Rc::new(AttributeSystem::new_empty()), ParityMode::Off);
+    for c in ["GearboxFramework.GearboxDialogGroup", "WillowGame.WillowDialogEventTag", "WillowGame.WillowDialogManager"] {
+        vm.find_class(c).unwrap();
+    }
+    register_trigger_group_event(&mut vm).unwrap();
+    let f = vm.find_function(TRIGGER_GROUP_EVENT_GEARBOX).unwrap();
+    let mgr_cls = vm.find_class("WillowGame.WillowDialogManager").unwrap();
+    let grp_cls = vm.find_class("GearboxFramework.GearboxDialogGroup").unwrap();
+    let wtag_cls = vm.find_class("WillowGame.WillowDialogEventTag").unwrap();
+    let mgr = vm.space.alloc(mgr_cls, "Mgr", None, Origin::Runtime).unwrap();
+    let clean_grp = vm.space.alloc(grp_cls, "CleanGrp", None, Origin::Runtime).unwrap();
+    let clean_tag = vm.space.alloc(wtag_cls, "CleanTag", None, Origin::Runtime).unwrap();
+
+    let t_skip_mp = vm.defs.find(&mut vm.space, &ObjectPath::parse("WillowGame.TagSkippedMp").unwrap()).unwrap().unwrap();
+    let t_inh_parent = vm.defs.find(&mut vm.space, &ObjectPath::parse("WillowGame.TagChildInheritParent").unwrap()).unwrap().unwrap();
+    let g_skip_ev = vm.defs.find(&mut vm.space, &ObjectPath::parse("WillowGame.GrpSkippedEvents").unwrap()).unwrap().unwrap();
+
+    for (label, g, t) in [
+        ("direct bMultiplayerOnly skip", clean_grp, t_skip_mp),
+        ("inherited ParentTag skip", clean_grp, t_inh_parent),
+        ("direct DialogEvents skip", g_skip_ev, clean_tag),
+    ] {
+        let w0 = vm.space.heap.committed_writes();
+        let err = vm.call(f, Some(mgr), vec![Value::Object(Some(g)), Value::Object(Some(t))]).unwrap_err();
+        assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead), "{label}: {err:?}");
+        assert_eq!(vm.space.heap.committed_writes(), w0, "{label}: write-free");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

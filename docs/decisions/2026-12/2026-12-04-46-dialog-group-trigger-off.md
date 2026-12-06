@@ -49,13 +49,17 @@ Two dialog behavior gaps remained in `ParityMode::Off`:
      null `Group`/`Tag`, invalid `bMultiplayerOnly` (`NumPlayers < 2`), `!bSoundEffect && NM_Client`, or no enabled
      matching entry return `None` with zero side effects; `bOncePerSession` returns typed `NotRead`; a matching enabled
      event returns typed `NotPorted` before mutating `SharedDialogEvent`, `EventDataPool`, or `CurrentEventContext`,
-     staying strict even if the template chatter stand-in is enabled.
+     staying strict even if the template chatter stand-in is enabled. Every semantic property read in `ParityMode::Off`
+     (direct, nested-struct, or inherited archetype/CDO) is guarded with `DefStore::is_skipped_or_inherited` (write-free
+     `NotYet { NotRead }`), and undefined class stubs refuse `NotRead` in `resident_off`.
 2. **`crates/ow-combat/src/dialog_templates.rs` (hub ruling `2026-12-04-23`, `ParityMode::Off` only):**
    - Add explicit Off opt-in `HeadlessTemplateDialogChatter` / `enable_headless_template_dialog_chatter` (also
      satisfied by `crate::bleed_natives::HeadlessPresentation` under `2026-12-04-05`; refuses in `Reference` or on
      duplicate registration).
    - Validate non-omitted `EventTag` and optional object arguments (`Instigator`, `Other`, `ObjectParameter`), plus
-     residency of `EventTag` and `DefaultTemplateGroup`, before dispatching.
+     residency (including undefined class stubs) of `EventTag` and `DefaultTemplateGroup` and
+     `DefStore::is_skipped_or_inherited` on all semantic reads (`DefaultTemplateGroup`, `TheDialogManager`,
+     `TheGlobalsDefinition`, `Dialog`, `bEnabled`), before dispatching.
    - When opted in, void `TriggerTemplateEvent` / `StaticTriggerTemplateEvent` over a live `WillowDialogManager` +
      non-None `DefaultTemplateGroup` logs `TRIGGER_TEMPLATE_HEADLESS_LINE` and returns `Ok(())` with zero heap writes,
      loads, or RNG draws; when opt-in is off (default), it continues to return typed `NotRead` (`LIVE_DIALOG_MANAGER`).

@@ -930,3 +930,96 @@ fn headless_template_chatter_opt_in_logs_and_skips_live_manager_while_default_st
     assert_eq!(x2.marks(), before);
     assert_eq!(x2.vm.log, vec![TRIGGER_TEMPLATE_HEADLESS_LINE.to_string()]);
 }
+
+/// Skipped-on-decode properties (direct `DefaultTemplateGroup` and inherited archetype `bEnabled`) refuse write-free
+/// with `NotYet { NotRead }` instead of silently returning no-op.
+#[test]
+fn skipped_properties_refuse_write_free_with_not_read() {
+    use ow_package::testkit::{Export, ints};
+
+    const IMP: [&str; 6] = ["Class", "ObjectProperty", "BoolProperty", "IntProperty", "FloatProperty", "Function"];
+    let mut gb = ScriptToy::with_imports(&IMP);
+    let obj = gb.class("Object", 0);
+    let comp = gb.class("GearboxDialogComponent", obj);
+    let mgr_base = gb.class("GearboxDialogManager", obj);
+    gb.prop("Bool", mgr_base, "bEnabled", 0, 0);
+    let _ = comp;
+    let gb_bytes = gb.build();
+
+    let mut wg = ScriptToy::with_imports(&IMP);
+    let gb_pkg = wg.p.add_import("Core", "Package", 0, "GearboxFramework");
+    let obj_imp = wg.p.add_import("Core", "Class", gb_pkg, "Object");
+    let mgr_imp = wg.p.add_import("Core", "Class", gb_pkg, "GearboxDialogManager");
+    let dlg_c = wg.class("WillowDialogGlobalsDefinition", obj_imp);
+    wg.prop("Object", dlg_c, "DefaultTemplateGroup", 0, obj_imp);
+    let wmgr_c = wg.class("WillowDialogManager", mgr_imp);
+    let globals_c = wg.class("WillowGlobals", obj_imp);
+    wg.prop("Object", globals_c, "TheDialogManager", 0, mgr_imp);
+
+    // 1. Direct skip on DefaultTemplateGroup (IntProperty for ObjectProperty).
+    let mut d_body = ints(&[0]);
+    d_body.extend(wg.p.tag("DefaultTemplateGroup", "IntProperty", &5i32.to_le_bytes()));
+    d_body.extend_from_slice(&wg.none);
+    wg.p.add_export(dlg_c, "DlgSkippedGroup", d_body);
+
+    // 2. Inherited archetype skip on bEnabled (FloatProperty for BoolProperty).
+    let mut m_arch = ints(&[0]);
+    m_arch.extend(wg.p.tag("bEnabled", "FloatProperty", &1.0f32.to_le_bytes()));
+    m_arch.extend_from_slice(&wg.none);
+    let arch = wg.p.add_export(wmgr_c, "MgrArchSkippedEnabled", m_arch);
+    let mut m_child = ints(&[0]);
+    m_child.extend_from_slice(&wg.none);
+    let mut m_child_exp = Export::new(wmgr_c, "MgrChildInheritEnabled", m_child);
+    m_child_exp.archetype = arch;
+    wg.p.add_export_with(m_child_exp);
+
+    let wg_bytes = wg.build();
+    let dir = std::env::temp_dir().join(format!(
+        "ow-combat-dialog-templates-skip-{}-{}",
+        std::process::id(),
+        NEXT_DIR.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let defs = DefStore::from_synthetic(
+        &dir,
+        &[("GearboxFramework.upk", gb_bytes.as_slice()), ("WillowGame.upk", wg_bytes.as_slice())],
+        IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+    )
+    .unwrap();
+    let mut vm = Vm::new(ObjectSpace::new(), defs, Rc::new(AttributeSystem::new_empty()), ParityMode::Off);
+    for c in [
+        "GearboxFramework.GearboxDialogComponent",
+        "WillowGame.WillowDialogGlobalsDefinition",
+        "WillowGame.WillowDialogManager",
+        "WillowGame.WillowGlobals",
+    ] {
+        vm.find_class(c).unwrap();
+    }
+    let obj_c = vm.find_class("GearboxFramework.Object").unwrap();
+    let comp_c = vm.find_class("GearboxFramework.GearboxDialogComponent").unwrap();
+    let glb_c = vm.find_class("WillowGame.WillowGlobals").unwrap();
+    let tag = vm.space.alloc(obj_c, "Tag", None, Origin::Runtime).unwrap();
+    let comp_obj = vm.space.alloc(comp_c, "Comp", None, Origin::Runtime).unwrap();
+    let globals = vm.space.alloc(glb_c, "Globals", None, Origin::Runtime).unwrap();
+    let q = ow_world::query::install(&mut vm).unwrap();
+    q.borrow_mut().set_globals(globals);
+
+    // Case 1: direct skip on DefaultTemplateGroup -> trigger_template_event refuses NotRead.
+    let dlg_skip = vm.defs.find(&mut vm.space, &ObjectPath::parse("WillowGame.DlgSkippedGroup").unwrap()).unwrap().unwrap();
+    let w0 = vm.space.heap.committed_writes();
+    let err = trigger_template_event(&mut vm, dlg_skip, Some(tag)).unwrap_err();
+    assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead), "DefaultTemplateGroup skip: {err:?}");
+    assert_eq!(vm.space.heap.committed_writes(), w0);
+
+    // Case 2: inherited archetype skip on TheDialogManager.bEnabled -> component_trigger_event refuses NotRead.
+    let mgr_skip = vm.defs.find(&mut vm.space, &ObjectPath::parse("WillowGame.MgrChildInheritEnabled").unwrap()).unwrap().unwrap();
+    let p_mgr = vm.space.prop(glb_c, "TheDialogManager").unwrap();
+    vm.space.write(globals, PropAddr::scalar(p_mgr), Value::Object(Some(mgr_skip))).unwrap();
+    let w0 = vm.space.heap.committed_writes();
+    let err = component_trigger_event(&vm, comp_obj, Some(tag)).unwrap_err();
+    assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead), "bEnabled skip: {err:?}");
+    assert_eq!(vm.space.heap.committed_writes(), w0);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
