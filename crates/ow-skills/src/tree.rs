@@ -27,7 +27,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use ow_attr::api::EvalCx;
-use ow_attr::eval::{elements, ensure_loaded, field, flag, object, required};
+use ow_attr::eval::{elements, ensure_loaded, field, flag, load_free, object, required};
 use ow_combat::hit::bind;
 use ow_core::{NotYet, ParityMode};
 use ow_object::ids::{ObjRef, PropAddr, StructId};
@@ -36,7 +36,7 @@ use ow_object::value::Value;
 use ow_vm::api::{IteratorResult, NativeCall, NativePack, Vm};
 use ow_vm::error::VmError;
 
-use crate::skills::{DEPTH_BUDGET, SkillError, SkillType, int, is_a, read_skill};
+use crate::skills::{DEPTH_BUDGET, SkillError, SkillType, int, is_a, prop_enum};
 
 /// `WillowPlayerController.InitPlayerSkillTree` and `ResetSkillTree` in Off (lane IMPL-INIT-PLAYER-SKILL-TREE,
 /// decision 2026-11-19-88; extended by IMPL-MAYA-SKILL-TREE-GAPS).
@@ -368,7 +368,7 @@ impl SkillTree {
         if !self.proficiencies_read {
             ensure_loaded(cx, skill)?;
             guard_skill_props(cx, skill, &["SkillType"], what)?;
-            if read_skill(cx, skill)?.skill_type == SkillType::Proficiency {
+            if read_skill_type(cx, skill)? == SkillType::Proficiency {
                 return Err(no_proficiencies(what));
             }
         }
@@ -753,6 +753,12 @@ fn guard_skill_props(
     Ok(())
 }
 
+fn read_skill_type(cx: &mut EvalCx<'_>, s: ObjRef) -> Result<SkillType, SkillError> {
+    let name = prop_enum(cx, s, "SkillType")?;
+    SkillType::from_name(&name)
+        .ok_or_else(|| SkillError::bad(format!("SkillType: unknown value {name}")))
+}
+
 fn tree_skill(
     cx: &mut EvalCx<'_>,
     s: ObjRef,
@@ -760,12 +766,17 @@ fn tree_skill(
 ) -> Result<TreeSkill, SkillError> {
     ensure_loaded(cx, s)?;
     guard_skill_props(cx, s, TREE_SKILL_PROPS, "PlayerSkillTree.Initialize")?;
-    let def = read_skill(cx, s)?;
+    let skill_type = read_skill_type(cx, s)?;
+    let max_grade = int("MaxGrade", &required(cx, s, "MaxGrade")?)?;
+    let default_grade = int(
+        "DefaultStartingGrade",
+        &required(cx, s, "DefaultStartingGrade")?,
+    )?;
     Ok(TreeSkill {
         definition: s,
-        skill_type: def.skill_type,
-        max_grade: def.max_grade,
-        default_grade: def.default_starting_grade,
+        skill_type,
+        max_grade,
+        default_grade,
         place,
         grade: 0,
     })
@@ -1012,19 +1023,7 @@ fn require_skill_def_not_skipped(vm: &Vm, skill_ref: ObjRef, what: &str) -> Resu
         return Ok(());
     }
     let class = vm.space.heap.get(skill_ref)?.class;
-    for name in [
-        "SkillName",
-        "SkillType",
-        "MaxGrade",
-        "bSubjectToGradeRules",
-        "InitialDuration",
-        "DefaultStartingGrade",
-        "bCanBeToggledOff",
-        "ActionSkillArchetype",
-        "SkillEffectDefinitions",
-        "SkillConstraints",
-        "SkillEffectPresentations",
-    ] {
+    for &name in TREE_SKILL_PROPS {
         if let Some(p) = vm.space.prop(class, name) {
             require_not_skipped(vm, skill_ref, p, name, what)?;
         }
@@ -1633,6 +1632,9 @@ pub fn register_initialize(vm: &mut Vm) -> Result<(), VmError> {
                 {
                     return Ok(Value::None);
                 }
+                let writes_before = c.vm.space.heap.committed_writes();
+                let loads_before = c.vm.defs.load_transitions();
+                let class_loads_before = c.vm.class_code_loads();
                 let def = obj_arg(c, 0)?;
                 if let Some(def_ref) = def {
                     require_class_defined(c.vm, def_ref, "PlayerSkillTree.Initialize: SkillTreeDefinition")?;
@@ -1647,13 +1649,25 @@ pub fn register_initialize(vm: &mut Vm) -> Result<(), VmError> {
                     preflight_tree_resident(c.vm, def_ref)?;
                 }
                 let profs = read_proficiencies_preflight(c.vm, init)?;
-                let tree = {
-                    let mut cx = EvalCx::new(&mut *c.vm);
-                    let d = match def {
-                        Some(def_ref) => read_tree(&mut cx, def_ref)?,
-                        None => TreeDef::empty(),
-                    };
-                    SkillTree::initialize(&mut cx, d, Some(&profs))?
+                let built: Result<SkillTree, VmError> =
+                    load_free("PlayerSkillTree.Initialize", || {
+                        let mut cx = EvalCx::new(&mut *c.vm);
+                        let d = match def {
+                            Some(def_ref) => read_tree(&mut cx, def_ref)?,
+                            None => TreeDef::empty(),
+                        };
+                        Ok(SkillTree::initialize(&mut cx, d, Some(&profs))?)
+                    });
+                let tree = match built {
+                    Ok(t) => t,
+                    Err(VmError::NotYet(n))
+                        if c.vm.space.heap.committed_writes() != writes_before
+                            || c.vm.defs.load_transitions() != loads_before
+                            || c.vm.class_code_loads() != class_loads_before =>
+                    {
+                        return Err(n.after_partial_writes().into());
+                    }
+                    Err(e) => return Err(e),
                 };
                 trees
                     .try_borrow_mut()

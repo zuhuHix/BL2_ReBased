@@ -3093,3 +3093,321 @@ fn initialize_off_cold_globals_refuses_without_loading_or_writing() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Hydrogen r1 review finding (#894): `PlayerSkillTree.Initialize` in `ParityMode::Off` reads only
+/// `SkillType`, `MaxGrade`, and `DefaultStartingGrade` on each `SkillDefinition` (under `load_free`), so an
+/// unloaded `SkillConstraints[*].EvaluatorDefinitions[*]` handle on either a tiered skill or a proficiency
+/// succeeds with zero lazy `DefStore` loads and leaves the evaluator definition handle unloaded.
+#[test]
+fn initialize_off_does_not_load_unloaded_skill_constraint_evaluator_definitions() {
+    use ow_core::ObjectPath;
+    use ow_defs::identity::IdentityPolicy;
+    use ow_object::heap::ObjectSpace;
+    use ow_package::testkit::reflect::{toy_array_of, toy_struct};
+    use ow_package::testkit::script::ScriptToy;
+    use ow_package::testkit::{Export, ints};
+    use ow_world::query::install as install_query;
+
+    let dir = std::env::temp_dir().join(format!(
+        "ow_skills_tree_unloaded_eval_def_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let engine_pkg = {
+        let mut t = ScriptToy::new(&["Object", "Byte", "Bool", "Int", "Float", "Str", "Array", "Struct"]);
+        let _obj = t.class("Object", 0);
+        t.build()
+    };
+    let willow_pkg = {
+        let mut t = ScriptToy::new(&["Object", "Byte", "Bool", "Int", "Float", "Str", "Array", "Struct"]);
+        let eng = t.p.add_import("Core", "Package", 0, "Engine");
+        let obj = t.p.add_import("Core", "Class", eng, "Object");
+        let enum_cls = t.p.add_import("Core", "Class", 0, "Enum");
+        let make_enum = |s: &mut ScriptToy, owner: i32, name: &str, vals: &[&str]| -> i32 {
+            let mut pl = Vec::new();
+            pl.extend_from_slice(&0i32.to_le_bytes());
+            pl.extend_from_slice(&s.p.fname("None", 0));
+            pl.extend_from_slice(&0i32.to_le_bytes());
+            pl.extend_from_slice(&i32::try_from(vals.len()).unwrap().to_le_bytes());
+            for v in vals {
+                pl.extend_from_slice(&s.p.fname(v, 0));
+            }
+            let mut e = Export::new(enum_cls, name, pl);
+            e.outer = owner;
+            s.p.add_export_with(e)
+        };
+
+        let eval_def_cls = t.class("SkillConstraintEvaluatorDefinition", obj);
+        t.prop("Object", eval_def_cls, "Evaluator", 0, obj);
+
+        let holder_cls = t.class("EvalHolder", obj);
+        t.prop("Object", holder_cls, "Target", 0, eval_def_cls);
+
+        let skill_def = t.class("SkillDefinition", obj);
+        let st_enum = make_enum(
+            &mut t,
+            skill_def,
+            "ESkillType",
+            &[
+                "SKILL_TYPE_Passive",
+                "SKILL_TYPE_Action",
+                "SKILL_TYPE_ActionAugment",
+                "SKILL_TYPE_Kill",
+                "SKILL_TYPE_Proficiency",
+            ],
+        );
+        let dur_enum = make_enum(
+            &mut t,
+            skill_def,
+            "EEffectDurationType",
+            &["DURATION_Infinite", "DURATION_Timed"],
+        );
+        let state_enum = make_enum(
+            &mut t,
+            skill_def,
+            "ESkillState",
+            &["SKILL_Deactivated", "SKILL_Active", "SKILL_Paused"],
+        );
+        let eff_struct = toy_struct(&mut t, skill_def, "SkillEffectData", None);
+        let constraint_struct = toy_struct(&mut t, skill_def, "SkillConstraintData", None);
+        t.prop("Object", constraint_struct, "Evaluator", 0, obj);
+        toy_array_of(&mut t, constraint_struct, "EvaluatorDefinitions", "Object", eval_def_cls);
+        t.prop("Bool", constraint_struct, "bApplyConstraintOnActivatation", 0, 0);
+        t.prop("Bool", constraint_struct, "bApplyConstraintWhileActive", 0, 0);
+        t.prop("Bool", constraint_struct, "bApplyConstraintWhilePaused", 0, 0);
+        t.prop("Byte", constraint_struct, "OnFailure", 0, state_enum);
+
+        t.prop("Str", skill_def, "SkillName", 0, 0);
+        t.prop("Byte", skill_def, "SkillType", 0, st_enum);
+        t.prop("Byte", skill_def, "DurationType", 0, dur_enum);
+        t.prop("Int", skill_def, "MaxGrade", 0, 0);
+        t.prop("Bool", skill_def, "bSubjectToGradeRules", 0, 0);
+        t.prop("Float", skill_def, "InitialDuration", 0, 0);
+        t.prop("Int", skill_def, "DefaultStartingGrade", 0, 0);
+        t.prop("Bool", skill_def, "bCanBeToggledOff", 0, 0);
+        t.prop("Object", skill_def, "ActionSkillArchetype", 0, obj);
+        toy_array_of(&mut t, skill_def, "SkillEffectDefinitions", "Struct", eff_struct);
+        toy_array_of(&mut t, skill_def, "SkillConstraints", "Struct", constraint_struct);
+        toy_array_of(&mut t, skill_def, "SkillEffectPresentations", "Object", obj);
+
+        let branch = t.class("SkillTreeBranchDefinition", obj);
+        let tier_struct = toy_struct(&mut t, branch, "SkillTreeTier", None);
+        toy_array_of(&mut t, tier_struct, "Skills", "Object", skill_def);
+        t.prop("Int", tier_struct, "PointsToUnlockNextTier", 0, 0);
+        toy_array_of(&mut t, branch, "Tiers", "Struct", tier_struct);
+        toy_array_of(&mut t, branch, "Children", "Object", branch);
+        t.prop("Object", branch, "Layout", 0, obj);
+
+        let tree_def = t.class("SkillTreeDefinition", obj);
+        t.prop("Object", tree_def, "Root", 0, branch);
+
+        let _pst = t.class("PlayerSkillTree", obj);
+
+        let gb_gdef = t.class("GearboxGlobalsDefinition", obj);
+        let gdef = t.class("GlobalsDefinition", gb_gdef);
+        toy_array_of(&mut t, gdef, "WeaponProficiencySkills", "Object", skill_def);
+
+        let wg = t.class("WillowGlobals", obj);
+        t.prop("Object", wg, "TheGlobalsDefinition", 0, gb_gdef);
+
+        t.build()
+    };
+    let data_pkg = {
+        let mut t = ScriptToy::with_imports(&["Class"]);
+        let wp = t.p.add_import("Core", "Package", 0, "WillowGame");
+        let eval_def_imp = t.p.add_import("Core", "Class", wp, "SkillConstraintEvaluatorDefinition");
+        let holder_imp = t.p.add_import("Core", "Class", wp, "EvalHolder");
+
+        let mut empty = ints(&[0]);
+        empty.extend_from_slice(&t.none);
+        let unloaded_eval_exp = t.p.add_export(eval_def_imp, "UnloadedEvalDef", empty);
+
+        let mut holder = ints(&[0]);
+        holder.extend(t.p.object_tag("Target", unloaded_eval_exp));
+        holder.extend_from_slice(&t.none);
+        t.p.add_export(holder_imp, "Holder", holder);
+
+        t.build()
+    };
+
+    let defs = DefStore::from_synthetic(
+        &dir,
+        &[
+            ("Engine.upk", engine_pkg.as_slice()),
+            ("WillowGame.upk", willow_pkg.as_slice()),
+            ("GD_TreeConstraint.upk", data_pkg.as_slice()),
+        ],
+        IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+    )
+    .unwrap();
+    let mut vm = Vm::new(
+        ObjectSpace::new(),
+        defs,
+        Rc::new(AttributeSystem::new_empty()),
+        ParityMode::Off,
+    );
+
+    let holder = vm
+        .defs
+        .find(&mut vm.space, &ObjectPath::parse("GD_TreeConstraint.Holder").unwrap())
+        .unwrap()
+        .unwrap();
+    let holder_c = vm.space.heap.get(holder).unwrap().class;
+    let p_target = vm.space.prop(holder_c, "Target").unwrap();
+    let unloaded_eval_def = match vm.space.read(holder, PropAddr::scalar(p_target)).unwrap() {
+        Value::Object(Some(o)) => *o,
+        other => panic!("expected unloaded EvaluatorDefinition handle, got {other:?}"),
+    };
+    assert!(
+        vm.defs.is_unloaded(&vm.space, unloaded_eval_def),
+        "EvaluatorDefinition handle must start unloaded"
+    );
+
+    let obj_c = vm.find_class("Engine.Object").unwrap();
+    let pst_c = vm.find_class("WillowGame.PlayerSkillTree").unwrap();
+    let td_c = vm.find_class("WillowGame.SkillTreeDefinition").unwrap();
+    let br_c = vm.find_class("WillowGame.SkillTreeBranchDefinition").unwrap();
+    let sd_c = vm.find_class("WillowGame.SkillDefinition").unwrap();
+    let gd_c = vm.find_class("WillowGame.GlobalsDefinition").unwrap();
+    let wg_c = vm.find_class("WillowGame.WillowGlobals").unwrap();
+
+    let p_def = PropertyDecl::new(vm.space.names.intern("Definition"), PropKind::Object { class: obj_c })
+        .with_flags(PropertyDecl::PARAM);
+    let f_init = vm
+        .declare_function(
+            FunctionDecl::native(
+                ObjectPath::parse(NATIVE_PATHS[0]).unwrap(),
+                "PlayerSkillTree.Initialize(object)",
+            )
+            .with_owner(pst_c)
+            .with_params(vec![p_def]),
+        )
+        .unwrap();
+    Pack.register(&mut vm).unwrap();
+
+    // Build a SkillConstraintData struct whose EvaluatorDefinitions contains the unloaded DefStore handle.
+    let p_constraints = vm.space.prop(sd_c, "SkillConstraints").unwrap();
+    let PropKind::Array(constraint_kind) = vm.space.classes.decl(p_constraints).unwrap().kind.clone() else {
+        panic!("expected SkillConstraints array");
+    };
+    let constraint_val = {
+        let zero = vm.space.classes.zero_value(&constraint_kind);
+        let s = zero.as_struct().unwrap();
+        let mut fields = s.fields.clone();
+        let layout = vm.space.classes.struct_layout(s.ty).unwrap();
+        let eval_defs_idx = layout
+            .field(vm.space.names.find("EvaluatorDefinitions").unwrap())
+            .unwrap()
+            .0 as usize;
+        fields[eval_defs_idx] = Value::array(vec![Value::Object(Some(unloaded_eval_def))]);
+        Value::Struct(Rc::new(ow_object::value::StructValue { ty: s.ty, fields }))
+    };
+
+    let make_skill_with_unloaded_constraint =
+        |vm: &mut Vm, name: &str, ty: u8, max_grade: i32, default_grade: i32| -> ObjRef {
+            let s = vm.instantiate(sd_c, name).unwrap();
+            let p_ty = vm.space.prop(sd_c, "SkillType").unwrap();
+            let p_mg = vm.space.prop(sd_c, "MaxGrade").unwrap();
+            let p_dg = vm.space.prop(sd_c, "DefaultStartingGrade").unwrap();
+            vm.space.write(s, PropAddr::scalar(p_ty), Value::Byte(ty)).unwrap();
+            vm.space.write(s, PropAddr::scalar(p_mg), Value::Int(max_grade)).unwrap();
+            vm.space.write(s, PropAddr::scalar(p_dg), Value::Int(default_grade)).unwrap();
+            vm.space
+                .write(s, PropAddr::scalar(p_constraints), Value::array(vec![constraint_val.clone()]))
+                .unwrap();
+            s
+        };
+    let tier_skill = make_skill_with_unloaded_constraint(&mut vm, "TierSkill", 0, 5, 1);
+    let prof_skill = make_skill_with_unloaded_constraint(&mut vm, "ProfSkill", 4, 3, 0);
+
+    let root = vm.instantiate(br_c, "RootBranch").unwrap();
+    let p_tiers = vm.space.prop(br_c, "Tiers").unwrap();
+    let PropKind::Array(tier_kind) = vm.space.classes.decl(p_tiers).unwrap().kind.clone() else {
+        panic!("expected Tiers array");
+    };
+    let tier_val = {
+        let zero = vm.space.classes.zero_value(&tier_kind);
+        let s = zero.as_struct().unwrap();
+        let mut fields = s.fields.clone();
+        let layout = vm.space.classes.struct_layout(s.ty).unwrap();
+        let skills_idx = layout.field(vm.space.names.find("Skills").unwrap()).unwrap().0 as usize;
+        fields[skills_idx] = Value::array(vec![Value::Object(Some(tier_skill))]);
+        Value::Struct(Rc::new(ow_object::value::StructValue { ty: s.ty, fields }))
+    };
+    vm.space
+        .write(root, PropAddr::scalar(p_tiers), Value::array(vec![tier_val]))
+        .unwrap();
+
+    let tree_def = vm.instantiate(td_c, "TreeDef").unwrap();
+    let p_root = vm.space.prop(td_c, "Root").unwrap();
+    vm.space
+        .write(tree_def, PropAddr::scalar(p_root), Value::Object(Some(root)))
+        .unwrap();
+
+    let gdef = vm.instantiate(gd_c, "GD_Globals").unwrap();
+    let p_profs = vm.space.prop(gd_c, "WeaponProficiencySkills").unwrap();
+    vm.space
+        .write(gdef, PropAddr::scalar(p_profs), Value::array(vec![Value::Object(Some(prof_skill))]))
+        .unwrap();
+    let globals = vm.instantiate(wg_c, "WillowGlobals_0").unwrap();
+    let p_the_gd = vm.space.prop(wg_c, "TheGlobalsDefinition").unwrap();
+    vm.space
+        .write(globals, PropAddr::scalar(p_the_gd), Value::Object(Some(gdef)))
+        .unwrap();
+    let q = install_query(&mut vm).unwrap();
+    q.borrow_mut().set_globals(globals);
+
+    let tree_obj = vm.instantiate(pst_c, "PlayerSkillTree_0").unwrap();
+
+    let loads_before = vm.defs.load_transitions();
+    let class_loads_before = vm.class_code_loads();
+    vm.call(f_init, Some(tree_obj), vec![Value::Object(Some(tree_def))])
+        .expect("Initialize must succeed without loading SkillConstraints[*].EvaluatorDefinitions[*]");
+
+    assert_eq!(
+        vm.defs.load_transitions(),
+        loads_before,
+        "Initialize must perform 0 lazy DefStore loads"
+    );
+    assert_eq!(
+        vm.class_code_loads(),
+        class_loads_before,
+        "Initialize must perform 0 class code loads"
+    );
+    assert!(
+        vm.defs.is_unloaded(&vm.space, unloaded_eval_def),
+        "SkillConstraints[*].EvaluatorDefinitions[*] handle must remain unloaded"
+    );
+
+    let trees = install(&mut vm).unwrap();
+    let guard = trees.borrow();
+    let st = guard.get(tree_obj).expect("tree should be initialized");
+    assert_eq!(st.skills().len(), 2);
+    assert_eq!(st.skills()[0].definition, tier_skill);
+    assert_eq!(st.skills()[0].skill_type, SkillType::Passive);
+    assert_eq!(st.skills()[0].max_grade, 5);
+    assert_eq!(st.skills()[0].grade, 1);
+    assert_eq!(st.skills()[0].place, Some((0, 0)));
+    assert_eq!(st.skills()[1].definition, prof_skill);
+    assert_eq!(st.skills()[1].skill_type, SkillType::Proficiency);
+    assert_eq!(st.skills()[1].max_grade, 3);
+    assert_eq!(st.skills()[1].grade, 0);
+    assert_eq!(st.skills()[1].place, None);
+    drop(guard);
+
+    // Confirm the fixture genuinely triggers load_free refusal if read_skill is called directly.
+    let err = ow_attr::eval::load_free("test", || {
+        let mut cx = EvalCx::new(&mut vm);
+        crate::skills::read_skill(&mut cx, tier_skill)
+    })
+    .unwrap_err();
+    assert!(
+        matches!(err, SkillError::NotYet(ref n) if n.missing == Missing::NotRead),
+        "read_skill under load_free must refuse on the unloaded EvaluatorDefinitions handle, got {err:?}"
+    );
+    assert!(vm.defs.is_unloaded(&vm.space, unloaded_eval_def));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
