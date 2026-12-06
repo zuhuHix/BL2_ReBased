@@ -1449,7 +1449,9 @@ fn call_evaluator_resident(
 ) -> Result<bool, VmError> {
     ensure_resident(vm, evaluator, what)?;
     with_require_resident_evaluators(vm, |vm| {
-        load_free(what, || call_bool_loaded(vm, evaluator, "Evaluate", vec![Value::Object(context)], what))
+        ow_attr::eval::no_rng_read_only_load_free(what, || {
+            call_bool_loaded(vm, evaluator, "Evaluate", vec![Value::Object(context)], what)
+        })
     })
 }
 

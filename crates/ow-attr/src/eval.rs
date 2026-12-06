@@ -173,6 +173,8 @@ thread_local! {
     static LOAD_FREE: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
     /// The unit of the innermost [`read_only_load_free`] scope (no loads and no script execution), or None outside one.
     static NO_SCRIPT: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+    /// The unit of the innermost [`no_rng_read_only_load_free`] scope (no loads, no script, no RNG draws), or None outside one.
+    static NO_RNG: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
 }
 
 /// Runs `f` with definition loads refused (lane IMPL-ADD-ATTRIBUTE-MODIFIER, NATIVE_ADD_ATTRIBUTE_MODIFIER.md section
@@ -245,6 +247,28 @@ pub fn read_only_load_free<T>(unit: &'static str, f: impl FnOnce() -> T) -> T {
 /// Whether a [`read_only_load_free`] no-script scope is open, and its unit.
 pub fn no_script_unit() -> Option<&'static str> {
     NO_SCRIPT.with(|s| s.get())
+}
+
+/// Runs `f` with definition loads, scripted context execution, and RNG draws refused (Sol r9 on #859).
+/// Commit-time paths that intentionally draw `RandomVariance` stay on [`read_only_load_free`]; preflight constraint
+/// and guarded evaluator paths use this scope so nested `RandomVariance` bounds/lifetimes/defaults cannot advance RNG.
+pub fn no_rng_read_only_load_free<T>(unit: &'static str, f: impl FnOnce() -> T) -> T {
+    read_only_load_free(unit, || {
+        let before = NO_RNG.with(|r| r.replace(Some(unit)));
+        struct Restore(Option<&'static str>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                NO_RNG.with(|r| r.set(self.0));
+            }
+        }
+        let _restore = Restore(before);
+        f()
+    })
+}
+
+/// Whether a [`no_rng_read_only_load_free`] no-RNG scope is open, and its unit.
+pub fn no_rng_unit() -> Option<&'static str> {
+    NO_RNG.with(|r| r.get())
 }
 
 /// Refuses scripted context resolution inside a [`read_only_load_free`] scope with `NotYet::not_ported` without
@@ -1485,6 +1509,13 @@ pub(crate) fn random_between(
     integer: bool,
     cx: &mut EvalCx<'_>,
 ) -> Result<f32, AttrError> {
+    if let Some(unit) = no_rng_unit() {
+        return Err(NotYet::not_read(
+            format!("{unit}: AttributeInitializationData RandomVariance RNG draw (a draw is a write)"),
+            "NATIVE_ATTR_RESOLVERS.md (RandomAttributeValueResolver)",
+        )
+        .into());
+    }
     // A draw is a write in Off (review r2 of #523, the hub's ruling).
     if parity(cx) == ow_core::ParityMode::Off {
         cx.note_writes();

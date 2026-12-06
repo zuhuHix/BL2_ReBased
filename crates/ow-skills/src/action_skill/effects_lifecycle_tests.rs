@@ -7159,8 +7159,9 @@ fn sol_r8_medium_attr_eval_require_resident_short_circuits_operand2_when_operand
     // Operand 2: uses an unsupported value resolver class -> preflight_read_resident refuses NotYet!
     let unknown_val_c = reg_class(&mut h.vm.space, "Test.UnsupportedValueResolver", Some(val_res_c), vec![]);
     let unknown_val = h.vm.instantiate(unknown_val_c, "UnknownVal").unwrap();
+    let op2_ctx = h.vm.instantiate(h.pawn_ctx_c, "Op2PawnCtx").unwrap();
     let op2_unsupported = h.vm.instantiate(h.attr_def_c, "Attr_Op2Unsupported").unwrap();
-    h.set(op2_unsupported, "ContextResolverChain", Value::array(vec![]));
+    h.set(op2_unsupported, "ContextResolverChain", Value::array(vec![Value::Object(Some(op2_ctx))]));
     h.set(op2_unsupported, "ValueResolverChain", Value::array(vec![Value::Object(Some(unknown_val))]));
 
     let make_expr = |space: &ObjectSpace, a1: Option<ObjRef>, a2: Option<ObjRef>| {
@@ -7212,4 +7213,405 @@ fn sol_r8_medium_attr_eval_require_resident_short_circuits_operand2_when_operand
         "resolved operand1 must still preflight operand2 and refuse unsupported resolver, got {err3:?}"
     );
     guard.borrow().0.set(0);
+}
+
+/// Sol r9 High #1 regression: nested `AttributeInitializationData` `RandomVariance` inside `ValueLifetime` or
+/// `LowerBound` of a `RandomAttributeValueResolver` constraint must be refused by `no_rng_read_only_load_free`
+/// with zero RNG draws and zero heap writes before `Skill.Activate` reaches an unsupported provider.
+#[test]
+fn sol_r9_high1_nested_random_variance_in_constraint_refuses_zero_rng_zero_writes() {
+    let mut h = Harness::new(ParityMode::Off);
+    let obj = PropKind::Object { class: h.object_c };
+    let init_s = h.init_data_s;
+
+    let formula_s = reg_struct(
+        &mut h.vm.space,
+        "Engine.AttributeValueFormula",
+        vec![
+            ("bEnabled", PropKind::Bool),
+            ("Multiplier", PropKind::Struct(init_s)),
+            ("Level", PropKind::Struct(init_s)),
+            ("Power", PropKind::Struct(init_s)),
+            ("Offset", PropKind::Struct(init_s)),
+        ],
+    );
+    let cond_s = reg_struct(
+        &mut h.vm.space,
+        "Engine.AttributeConditionalInitialization",
+        vec![
+            ("bEnabled", PropKind::Bool),
+            ("ConditionalExpressionList", PropKind::Array(Box::new(obj.clone()))),
+            ("ConditionalValue", PropKind::Struct(init_s)),
+        ],
+    );
+    let var_s = reg_struct(
+        &mut h.vm.space,
+        "Engine.AttributeRandomVariance",
+        vec![
+            ("bEnabled", PropKind::Bool),
+            ("LowerBound", PropKind::Struct(init_s)),
+            ("UpperBound", PropKind::Struct(init_s)),
+            ("bUseIntegerRandomization", PropKind::Bool),
+        ],
+    );
+    let range_s = reg_struct(
+        &mut h.vm.space,
+        "Engine.AttributeRangeRestriction",
+        vec![
+            ("bEnableMinValueRestriction", PropKind::Bool),
+            ("bEnableMaxValueRestriction", PropKind::Bool),
+            ("MinValue", PropKind::Struct(init_s)),
+            ("MaxValue", PropKind::Struct(init_s)),
+        ],
+    );
+    let init_def_c = reg_class(
+        &mut h.vm.space,
+        "Engine.AttributeInitializationDefinition",
+        Some(h.object_c),
+        vec![
+            ("ValueFormula", PropKind::Struct(formula_s)),
+            ("ConditionalInitialization", PropKind::Struct(cond_s)),
+            ("RandomVariance", PropKind::Struct(var_s)),
+            ("RangeRestriction", PropKind::Struct(range_s)),
+            ("BaseValueMode", PropKind::Byte { enum_: None }),
+            ("RoundingMode", PropKind::Byte { enum_: None }),
+        ],
+    );
+    let init_def = h.vm.instantiate(init_def_c, "InitDef_NestedVar").unwrap();
+    let mut var_val = h
+        .vm
+        .space
+        .classes
+        .struct_layout(var_s)
+        .unwrap()
+        .zero()
+        .as_struct()
+        .unwrap()
+        .clone();
+    var_val.fields[0] = Value::Bool(true);
+    var_val.fields[1] = h.init_const(1.0);
+    var_val.fields[2] = h.init_const(10.0);
+    var_val.fields[3] = Value::Bool(false);
+    h.set(init_def, "RandomVariance", Value::Struct(Rc::new(var_val)));
+
+    let init_with_var = {
+        let mut v = h.init_const(0.0);
+        v.struct_mut().unwrap().fields[2] = Value::Object(Some(init_def));
+        v
+    };
+
+    let expr_data_s = reg_struct(
+        &mut h.vm.space,
+        "GearboxFramework.AttributeExpressionData",
+        vec![
+            ("AttributeOperand1", obj.clone()),
+            ("ComparisonOperator", PropKind::Byte { enum_: None }),
+            ("Operand2Usage", PropKind::Byte { enum_: None }),
+            ("AttributeOperand2", obj.clone()),
+            ("ConstantOperand2", PropKind::Float),
+        ],
+    );
+    let saved_rand_s = reg_struct(
+        &mut h.vm.space,
+        "GearboxFramework.RandomAttributeValueResolver.SavedRandomValue",
+        vec![
+            ("ContextName", PropKind::Name),
+            ("SavedValue", PropKind::Float),
+            ("ExpirationTime", PropKind::Float),
+        ],
+    );
+    let eval_base_c = h.vm.find_class("GearboxFramework.ExpressionEvaluator").unwrap();
+    let ctx_res_c = h.vm.find_class("Engine.AttributeContextResolver").unwrap();
+    let val_res_c = h.vm.find_class("Engine.AttributeValueResolver").unwrap();
+    let ctrl_ctx_c = reg_class(
+        &mut h.vm.space,
+        "Engine.ControllerAttributeContextResolver",
+        Some(ctx_res_c),
+        vec![],
+    );
+    let attr_eval_c = reg_class(
+        &mut h.vm.space,
+        "GearboxFramework.AttributeExpressionEvaluator",
+        Some(eval_base_c),
+        vec![("Expression", PropKind::Struct(expr_data_s))],
+    );
+    let f_attr_eval = declare_native(
+        &mut h.vm,
+        "GearboxFramework.AttributeExpressionEvaluator.Evaluate",
+        vec![("ContextSource", obj.clone(), 0)],
+        Some(PropKind::Bool),
+    );
+    Pack.register(&mut h.vm).unwrap();
+
+    let rand_res_c = reg_class(
+        &mut h.vm.space,
+        "GearboxFramework.RandomAttributeValueResolver",
+        Some(val_res_c),
+        vec![
+            ("LowerBound", PropKind::Struct(init_s)),
+            ("UpperBound", PropKind::Struct(init_s)),
+            ("bUseIntegerRandomization", PropKind::Bool),
+            ("ValueLifetime", PropKind::Struct(init_s)),
+            ("SavedRandomValues", PropKind::Array(Box::new(PropKind::Struct(saved_rand_s)))),
+        ],
+    );
+    let bpd_c = reg_class(
+        &mut h.vm.space,
+        "GearboxFramework.BehaviorProviderDefinition",
+        Some(h.object_c),
+        vec![],
+    );
+
+    let ctrl_ctx = h.vm.instantiate(ctrl_ctx_c, "CtrlCtx").unwrap();
+    let rand_res = h.vm.instantiate(rand_res_c, "RandRes_Nested").unwrap();
+    let low_plain = h.init_const(1.0);
+    let high_plain = h.init_const(10.0);
+    let life_zero = h.init_const(0.0);
+    h.set(rand_res, "LowerBound", low_plain);
+    h.set(rand_res, "UpperBound", high_plain);
+    h.set(rand_res, "bUseIntegerRandomization", Value::Bool(false));
+    h.set(rand_res, "ValueLifetime", init_with_var.clone());
+    h.set(rand_res, "SavedRandomValues", Value::array(vec![]));
+
+    let attr_def = h.vm.instantiate(h.attr_def_c, "Attr_NestedVar").unwrap();
+    h.set(attr_def, "ContextResolverChain", Value::array(vec![Value::Object(Some(ctrl_ctx))]));
+    h.set(attr_def, "ValueResolverChain", Value::array(vec![Value::Object(Some(rand_res))]));
+
+    let expr_val = {
+        let layout = h.vm.space.classes.struct_layout(expr_data_s).unwrap();
+        let mut sv = layout.zero().as_struct().unwrap().clone();
+        sv.fields[0] = Value::Object(Some(attr_def));
+        sv.fields[1] = Value::Byte(0); // Equal
+        sv.fields[2] = Value::Byte(1); // Constant
+        sv.fields[3] = Value::Object(None);
+        sv.fields[4] = Value::Float(5.0);
+        Value::Struct(Rc::new(sv))
+    };
+    let attr_eval = h.vm.instantiate(attr_eval_c, "AttrEval_NestedVar").unwrap();
+    h.set(attr_eval, "Expression", expr_val);
+
+    let bpd = h.vm.instantiate(bpd_c, "UnsupportedBpd").unwrap();
+    let def = h.vm.instantiate(h.skill_def_c, "Def_NestedVar").unwrap();
+    h.set(def, "BehaviorProviderDefinition", Value::Object(Some(bpd)));
+    h.set(
+        def,
+        "SkillConstraints",
+        Value::array(vec![h.make_constraint(
+            Some(attr_eval),
+            vec![],
+            true,
+            false,
+            false,
+            SkillState::Deactivated,
+        )]),
+    );
+    let skill = h.vm.instantiate(h.skill_c, "Skill_NestedVar").unwrap();
+    h.set(skill, "Definition", Value::Object(Some(def)));
+    h.set(skill, "SkillInstigator", Value::Object(Some(h.controller)));
+
+    // 1. Nested RandomVariance in ValueLifetime -> refuses NotRead unmarked with 0 RNG draws & 0 heap writes.
+    let (w0, d0) = (h.vm.space.heap.committed_writes(), h.vm.rng.draws());
+    let err1 = skill_activate(&mut h.vm, skill).unwrap_err();
+    assert!(
+        matches!(
+            err1,
+            VmError::NotYet(ref n)
+                if n.missing == Missing::NotRead && !n.what.starts_with(ow_core::notyet::PARTIAL_WRITES_PREFIX)
+        ),
+        "nested RandomVariance in ValueLifetime must refuse NotRead unmarked, got {err1:?}"
+    );
+    assert_eq!(h.vm.space.heap.committed_writes(), w0, "0 heap writes");
+    assert_eq!(h.vm.rng.draws(), d0, "0 RNG draws");
+
+    // 2. Nested RandomVariance in LowerBound (with ValueLifetime = 0.0) -> refuses NotRead unmarked with 0 draws/writes.
+    h.set(rand_res, "ValueLifetime", life_zero);
+    h.set(rand_res, "LowerBound", init_with_var);
+    let (w1, d1) = (h.vm.space.heap.committed_writes(), h.vm.rng.draws());
+    let err2 = skill_activate(&mut h.vm, skill).unwrap_err();
+    assert!(
+        matches!(
+            err2,
+            VmError::NotYet(ref n)
+                if n.missing == Missing::NotRead && !n.what.starts_with(ow_core::notyet::PARTIAL_WRITES_PREFIX)
+        ),
+        "nested RandomVariance in LowerBound must refuse NotRead unmarked, got {err2:?}"
+    );
+    assert_eq!(h.vm.space.heap.committed_writes(), w1, "0 heap writes");
+    assert_eq!(h.vm.rng.draws(), d1, "0 RNG draws");
+
+    // 3. Control: outside RequireResidentEvaluators / Skill.Activate, direct Evaluate draws RNG (proving live path).
+    let d2 = h.vm.rng.draws();
+    let _ = h
+        .vm
+        .call(f_attr_eval, Some(attr_eval), vec![Value::Object(Some(h.controller))])
+        .unwrap();
+    assert!(h.vm.rng.draws() > d2, "un-guarded Evaluate should draw RNG");
+}
+
+/// Sol r9 High #2 regression: guarded `AttributeExpressionEvaluator.Evaluate` (under `RequireResidentEvaluators`
+/// and/or `Skill.Activate` constraints) must run under `no_rng_read_only_load_free` so an operand-1 scripted
+/// `GetAttributeContext` resolver is refused BEFORE executing script or mutating heap state even when operand 2
+/// is unsupported.
+#[test]
+fn sol_r9_high2_guarded_attr_eval_refuses_scripted_context_on_operand1_zero_writes() {
+    let mut h = Harness::new(ParityMode::Off);
+    let obj = PropKind::Object { class: h.object_c };
+
+    let expr_data_s = reg_struct(
+        &mut h.vm.space,
+        "GearboxFramework.AttributeExpressionData",
+        vec![
+            ("AttributeOperand1", obj.clone()),
+            ("ComparisonOperator", PropKind::Byte { enum_: None }),
+            ("Operand2Usage", PropKind::Byte { enum_: None }),
+            ("AttributeOperand2", obj.clone()),
+            ("ConstantOperand2", PropKind::Float),
+        ],
+    );
+    let eval_base_c = h.vm.find_class("GearboxFramework.ExpressionEvaluator").unwrap();
+    let val_res_c = h.vm.find_class("Engine.AttributeValueResolver").unwrap();
+    let attr_eval_c = reg_class(
+        &mut h.vm.space,
+        "GearboxFramework.AttributeExpressionEvaluator",
+        Some(eval_base_c),
+        vec![("Expression", PropKind::Struct(expr_data_s))],
+    );
+    let f_attr_eval = declare_native(
+        &mut h.vm,
+        "GearboxFramework.AttributeExpressionEvaluator.Evaluate",
+        vec![("ContextSource", obj.clone(), 0)],
+        Some(PropKind::Bool),
+    );
+    Pack.register(&mut h.vm).unwrap();
+
+    // Scripted context resolver (WillowGame.DesignerAttributeContextResolver) whose script GetAttributeContext mutates Flag!
+    let designer_c = reg_class(
+        &mut h.vm.space,
+        "WillowGame.DesignerAttributeContextResolver",
+        Some(h.object_c),
+        vec![("Flag", PropKind::Bool)],
+    );
+    let f_get_ctx_decl = ow_vm::api::FunctionDecl::script(
+        ObjectPath::parse("WillowGame.DesignerAttributeContextResolver.GetAttributeContext").unwrap(),
+    )
+    .with_owner(designer_c)
+    .with_params(vec![
+        PropertyDecl::new(h.vm.space.names.intern("Attribute"), obj.clone()),
+        PropertyDecl::new(h.vm.space.names.intern("AttributeContextSource"), obj.clone()),
+    ])
+    .with_result(PropertyDecl::new(h.vm.space.names.intern("ReturnValue"), obj.clone()));
+    let f_get_ctx = h.vm.declare_function(f_get_ctx_decl).unwrap();
+    h.vm.declare_method(designer_c, "GetAttributeContext", None, f_get_ctx).unwrap();
+    let p_flag = h.vm.space.prop(designer_c, "Flag").unwrap();
+    let target_pawn = h.pawn;
+    h.vm.override_script(
+        "WillowGame.DesignerAttributeContextResolver.GetAttributeContext",
+        Rc::new(move |c| {
+            let me = c.this.unwrap();
+            c.vm.space.write(me, PropAddr::scalar(p_flag), Value::Bool(true))?;
+            Ok(Value::Object(Some(target_pawn)))
+        }),
+    )
+    .unwrap();
+
+    let designer_r = h.vm.instantiate(designer_c, "DesignerCtx_Mut").unwrap();
+    let prop_val = h.vm.instantiate(h.prop_val_c, "MoveSpeedVal").unwrap();
+    let n_move = h.vm.space.names.intern("MoveSpeed");
+    h.set(prop_val, "PropertyName", Value::Name(n_move));
+    let op1 = h.vm.instantiate(h.attr_def_c, "Attr_ScriptedOp1").unwrap();
+    h.set(op1, "ContextResolverChain", Value::array(vec![Value::Object(Some(designer_r))]));
+    h.set(op1, "ValueResolverChain", Value::array(vec![Value::Object(Some(prop_val))]));
+
+    let unknown_val_c = reg_class(&mut h.vm.space, "Test.UnsupportedValueResolver", Some(val_res_c), vec![]);
+    let unknown_val = h.vm.instantiate(unknown_val_c, "UnknownVal").unwrap();
+    let op2_ctx = h.vm.instantiate(h.pawn_ctx_c, "Op2PawnCtx").unwrap();
+    let op2_unsupported = h.vm.instantiate(h.attr_def_c, "Attr_Op2Unsupported").unwrap();
+    h.set(op2_unsupported, "ContextResolverChain", Value::array(vec![Value::Object(Some(op2_ctx))]));
+    h.set(op2_unsupported, "ValueResolverChain", Value::array(vec![Value::Object(Some(unknown_val))]));
+
+    let expr_val = {
+        let layout = h.vm.space.classes.struct_layout(expr_data_s).unwrap();
+        let mut sv = layout.zero().as_struct().unwrap().clone();
+        sv.fields[0] = Value::Object(Some(op1));
+        sv.fields[1] = Value::Byte(0); // Equal
+        sv.fields[2] = Value::Byte(0); // PreferAttribute
+        sv.fields[3] = Value::Object(Some(op2_unsupported));
+        sv.fields[4] = Value::Float(1.0);
+        Value::Struct(Rc::new(sv))
+    };
+    let attr_eval = h.vm.instantiate(attr_eval_c, "AttrEval_ScriptedOp1").unwrap();
+    h.set(attr_eval, "Expression", expr_val);
+
+    // 1. Direct Evaluate with RequireResidentEvaluators active: refuses NotPorted with 0 writes (Flag stays false).
+    let guard = h
+        .vm
+        .add_service(ow_inventory::equip::particle_effect::RequireResidentEvaluators::default())
+        .unwrap();
+    guard.borrow().0.set(1);
+    let w0 = h.vm.space.heap.committed_writes();
+    let err1 = h
+        .vm
+        .call(f_attr_eval, Some(attr_eval), vec![Value::Object(Some(h.pawn))])
+        .unwrap_err();
+    assert!(
+        matches!(
+            err1,
+            VmError::NotYet(ref n)
+                if n.missing == Missing::NotPorted && !n.what.starts_with(ow_core::notyet::PARTIAL_WRITES_PREFIX)
+        ),
+        "guarded AttributeExpressionEvaluator must refuse scripted operand1 NotPorted unmarked, got {err1:?}"
+    );
+    assert_eq!(h.vm.space.heap.committed_writes(), w0, "0 heap writes");
+    assert_eq!(h.vm.space.read(designer_r, PropAddr::scalar(p_flag)).unwrap(), &Value::Bool(false));
+    guard.borrow().0.set(0);
+
+    // 2. Skill.Activate constraint with unsupported BehaviorProviderDefinition: also refuses NotPorted with 0 writes.
+    let bpd_c = reg_class(
+        &mut h.vm.space,
+        "GearboxFramework.BehaviorProviderDefinition",
+        Some(h.object_c),
+        vec![],
+    );
+    let bpd = h.vm.instantiate(bpd_c, "UnsupportedBpd").unwrap();
+    let def = h.vm.instantiate(h.skill_def_c, "Def_ScriptedOp1").unwrap();
+    h.set(def, "BehaviorProviderDefinition", Value::Object(Some(bpd)));
+    h.set(
+        def,
+        "SkillConstraints",
+        Value::array(vec![h.make_constraint(
+            Some(attr_eval),
+            vec![],
+            true,
+            false,
+            false,
+            SkillState::Deactivated,
+        )]),
+    );
+    let skill = h.vm.instantiate(h.skill_c, "Skill_ScriptedOp1").unwrap();
+    h.set(skill, "Definition", Value::Object(Some(def)));
+    h.set(skill, "SkillInstigator", Value::Object(Some(h.controller)));
+    let w1 = h.vm.space.heap.committed_writes();
+    let err2 = skill_activate(&mut h.vm, skill).unwrap_err();
+    assert!(
+        matches!(
+            err2,
+            VmError::NotYet(ref n)
+                if n.missing == Missing::NotPorted && !n.what.starts_with(ow_core::notyet::PARTIAL_WRITES_PREFIX)
+        ),
+        "Skill.Activate constraint must refuse scripted operand1 NotPorted unmarked, got {err2:?}"
+    );
+    assert_eq!(h.vm.space.heap.committed_writes(), w1, "0 heap writes");
+    assert_eq!(h.vm.space.read(designer_r, PropAddr::scalar(p_flag)).unwrap(), &Value::Bool(false));
+
+    // 3. Control: un-guarded direct Evaluate executes operand1's GetAttributeContext (sets Flag = true) before
+    //    operand2 refuses with partial writes, proving the guard blocked the mutation in cases 1-2.
+    let err3 = h
+        .vm
+        .call(f_attr_eval, Some(attr_eval), vec![Value::Object(Some(h.pawn))])
+        .unwrap_err();
+    assert!(
+        matches!(err3, VmError::NotYet(ref n) if n.what.starts_with(ow_core::notyet::PARTIAL_WRITES_PREFIX)),
+        "un-guarded Evaluate should mark partial writes after scripted operand1 ran, got {err3:?}"
+    );
+    assert_eq!(h.vm.space.read(designer_r, PropAddr::scalar(p_flag)).unwrap(), &Value::Bool(true));
 }

@@ -692,9 +692,11 @@ impl NativePack for Pack {
                         let data = expr_data(vm, &e)?;
                         let sys = vm.attrs.clone();
                         if require_resident {
-                            let unit = ow_attr::eval::load_free_unit()
+                            let unit = ow_attr::eval::no_rng_unit()
+                                .or_else(ow_attr::eval::no_script_unit)
+                                .or_else(ow_attr::eval::load_free_unit)
                                 .unwrap_or(ow_inventory::equip::particle_effect::GET_PARTICLE_EFFECT);
-                            let holds = ow_attr::eval::load_free(unit, || {
+                            let holds = ow_attr::eval::no_rng_read_only_load_free(unit, || {
                                 let mut cx = EvalCx::new(&mut *vm);
                                 sys.expressions_hold_resident(&[data], ExprMode::And, source, None, &mut cx)
                             })?;
@@ -719,9 +721,11 @@ impl NativePack for Pack {
                 let sys = c.vm.attrs.clone();
                 let mut cx = EvalCx::new(&mut *c.vm);
                 let holds = if require_resident {
-                    let unit = ow_attr::eval::load_free_unit()
+                    let unit = ow_attr::eval::no_rng_unit()
+                        .or_else(ow_attr::eval::no_script_unit)
+                        .or_else(ow_attr::eval::load_free_unit)
                         .unwrap_or(ow_inventory::equip::particle_effect::GET_PARTICLE_EFFECT);
-                    ow_attr::eval::load_free(unit, || {
+                    ow_attr::eval::no_rng_read_only_load_free(unit, || {
                         sys.expressions_hold_resident(&[data], ExprMode::And, source, None, &mut cx)
                     })?
                 } else {
