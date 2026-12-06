@@ -57,8 +57,16 @@ fn iterate(w: &mut World, f: FuncId, this: ObjRef, base: Value, readied: Option<
     let mut call = NativeCall::new(&mut w.vm, f, Some(this), args);
     let out = it(&mut call)?;
     assert_eq!(out.out_param, 1, "the out argument is Inv");
-    Ok(out
-        .items
+    let raw = if let Some(step) = out.step {
+        let mut collected = Vec::new();
+        while let Some(v) = step(&w.vm)? {
+            collected.push(v);
+        }
+        collected
+    } else {
+        out.items
+    };
+    Ok(raw
         .into_iter()
         .map(|v| match v {
             Value::Object(Some(o)) => o,
@@ -489,6 +497,49 @@ fn a_weapon_chain_that_does_not_deny_lets_the_query_go_on() {
     let denier = x.obj("ToyDenier", "Denier");
     x.chain(&[gun, denier]);
     assert_eq!(x.call("Query").unwrap(), Value::Bool(false));
+}
+
+/// Regression (Sol r1, spec section 2.3): `InventoryActors` steps lazily one entry at a time.
+/// - A resident match followed by an unloaded entry succeeds when the loop body returns early (`Query` with
+///   `ToyDenier` first), without dereferencing the unloaded entry.
+/// - Continuing past that first match (`Walk`) hits the unloaded entry on `IteratorNext` and marks the `NotYet` with
+///   `after_partial_writes`.
+/// - An unloaded first entry fails before any yield, without `after_partial_writes`.
+#[test]
+fn inventory_actors_steps_lazily_past_early_break_and_marks_post_yield_refusals() {
+    let mut x = fixture();
+    let denier = x.obj("ToyDenier", "Denier");
+    let unloaded = x.obj("ToyWeapon", "Unloaded");
+    x.vm.space.heap.get_mut(unloaded).unwrap().slots.clear();
+    x.chain(&[denier, unloaded]);
+
+    // Early return on `denier` never touches `unloaded`.
+    assert_eq!(x.call("Query").unwrap(), Value::Bool(false));
+
+    // Continuing past `denier` in `Walk` runs body on `denier`, then hits `unloaded` post-yield.
+    match x.call("Walk") {
+        Err(VmError::NotYet(n)) => {
+            assert_eq!(n.missing, Missing::NotRead);
+            assert!(ow_core::notyet::is_partial_writes(&n.what), "post-yield refusal must carry partial-writes mark: {}", n.what);
+            assert!(n.what.contains(NOT_LOADED), "{}", n.what);
+        }
+        other => panic!("expected post-yield NotYet, got {other:?}"),
+    }
+    assert_eq!(x.get(denier, "bReadied"), Value::Bool(true), "body ran on first match before post-yield refusal");
+
+    // Unloaded head fails before any yield -> write-free (no partial-writes mark).
+    let mut x = fixture();
+    let unloaded = x.obj("ToyWeapon", "Unloaded");
+    x.vm.space.heap.get_mut(unloaded).unwrap().slots.clear();
+    x.chain(&[unloaded]);
+    match x.call("Query") {
+        Err(VmError::NotYet(n)) => {
+            assert_eq!(n.missing, Missing::NotRead);
+            assert!(!ow_core::notyet::is_partial_writes(&n.what), "pre-yield refusal must not carry partial-writes mark: {}", n.what);
+            assert_eq!(n.what, NOT_LOADED);
+        }
+        other => panic!("expected pre-yield NotYet, got {other:?}"),
+    }
 }
 
 /// Lane IMPL-COMBAT-INVENTORY-ITERATORS: repeat `register_iterators` reuses our own binding without error, while an

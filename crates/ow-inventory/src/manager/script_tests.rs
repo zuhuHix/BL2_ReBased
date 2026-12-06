@@ -223,3 +223,47 @@ fn a_literal_none_base_class_through_the_vm_is_not_yet() {
         other => panic!("expected NotYet, got {other:?}"),
     }
 }
+
+/// Regression (Sol r1, spec section 2.3): `ItemActors` steps lazily one entry at a time.
+/// - A resident match followed by an unloaded entry succeeds when the loop body returns early (`FirstMatch` with
+///   `bOnly = false`), without dereferencing the unloaded entry.
+/// - Continuing past that first match (`bOnly = true` with `first.bReadied = false`) hits the unloaded entry on
+///   `IteratorNext` and marks the `NotYet` with `after_partial_writes`.
+/// - An unloaded first entry fails before any yield, without `after_partial_writes`.
+#[test]
+fn item_actors_steps_lazily_past_early_break_and_marks_post_yield_refusals() {
+    let mut x = fixture();
+    let first = x.obj("ToyItem", "First");
+    let unloaded = x.obj("ToyItem", "Unloaded");
+    x.vm.space.heap.get_mut(unloaded).unwrap().slots.clear();
+    x.set(first, "Inventory", Value::Object(Some(unloaded)));
+    let m = x.manager;
+    x.set(m, "ItemChain", Value::Object(Some(first)));
+    let item = x.vm.find_class("WillowGame.ToyItem").unwrap();
+    x.set(m, "ItemClass", Value::Class(Some(item)));
+
+    // Early return on `first` never touches `unloaded`.
+    assert_eq!(x.call("FirstMatch").unwrap(), Value::Object(Some(first)));
+
+    // Continuing past `first` hits `unloaded` post-yield -> marked after_partial_writes.
+    x.set(m, "bOnly", Value::Bool(true));
+    match x.call("FirstMatch") {
+        Err(VmError::NotYet(n)) => {
+            assert_eq!(n.missing, Missing::NotRead);
+            assert!(ow_core::notyet::is_partial_writes(&n.what), "post-yield refusal must carry partial-writes mark: {}", n.what);
+            assert!(n.what.contains(super::ITEM_ACTORS_NOT_LOADED), "{}", n.what);
+        }
+        other => panic!("expected post-yield NotYet, got {other:?}"),
+    }
+
+    // Unloaded head fails before any yield -> write-free (no partial-writes mark).
+    x.set(m, "ItemChain", Value::Object(Some(unloaded)));
+    match x.call("FirstMatch") {
+        Err(VmError::NotYet(n)) => {
+            assert_eq!(n.missing, Missing::NotRead);
+            assert!(!ow_core::notyet::is_partial_writes(&n.what), "pre-yield refusal must not carry partial-writes mark: {}", n.what);
+            assert_eq!(n.what, super::ITEM_ACTORS_NOT_LOADED);
+        }
+        other => panic!("expected pre-yield NotYet, got {other:?}"),
+    }
+}

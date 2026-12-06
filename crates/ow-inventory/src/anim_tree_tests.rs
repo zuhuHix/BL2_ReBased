@@ -28,12 +28,14 @@ const NATIVE: u32 = 0x400 | 0x20000;
 const EVENT_FLAGS: u32 = 0x1 | 0x2 | 0x800 | 0x20000;
 static NEXT: AtomicU32 = AtomicU32::new(0);
 
-const IMPORTS: [&str; 7] = [
+const IMPORTS: [&str; 9] = [
     "Class",
     "Function",
     "ObjectProperty",
     "BoolProperty",
     "IntProperty",
+    "FloatProperty",
+    "ByteProperty",
     "ArrayProperty",
     "MapProperty",
 ];
@@ -60,13 +62,32 @@ fn engine() -> Vec<u8> {
     t.prop("Object", mesh, "AnimTreeTemplate", 0, object);
     t.prop("Object", mesh, "Animations", 0, object);
     t.prop("Object", mesh, "SkeletalMesh", 0, object);
+    t.prop("Object", mesh, "ParentAnimComponent", 0, component);
     t.prop("Bool", mesh, "bAnimTreeInitialised", 0, 0);
     t.prop("Bool", mesh, "bForceNonThreadedSkelUpdate", 0, 0);
+    t.prop("Bool", mesh, "bUpdateComposeSkeletonPasses", 0, 0);
     t.prop("Int", mesh, "TickTag", 0, 0);
+    t.prop("Int", mesh, "InitTag", 0, 0);
     for name in LISTS {
         let array = t.p.next_export();
         t.prop("Array", mesh, name, 0, array + 1);
         t.prop("Object", array, name, 0, object);
+    }
+    for name in ["MorphSets", "AnimSets"] {
+        let array = t.p.next_export();
+        t.prop("Array", mesh, name, 0, array + 1);
+        t.prop("Object", array, name, 0, object);
+    }
+    let rel = t.p.next_export();
+    t.prop("Array", mesh, "AnimTickRelevancyArray", 0, rel + 1);
+    t.prop("Int", rel, "AnimTickRelevancyArray", 0, 0);
+    let wt = t.p.next_export();
+    t.prop("Array", mesh, "AnimTickWeightsArray", 0, wt + 1);
+    t.prop("Float", wt, "AnimTickWeightsArray", 0, 0);
+    for name in ["SkelControlIndex", "PostPhysSkelControlIndex"] {
+        let array = t.p.next_export();
+        t.prop("Array", mesh, name, 0, array + 1);
+        t.prop("Byte", array, name, 0, 0);
     }
     t.prop_tail("Map", mesh, "MorphTargetIndexMap", 0, &ow_package::testkit::ints(&[0, 0]));
     let template = Param { type_ref: object, ..Param::new("Object", "NewTemplate") };
@@ -143,6 +164,8 @@ fn define_anim_classes(space: &mut ObjectSpace) -> AnimClasses {
         pdecl(space, "Anim", obj.clone()),
         pdecl(space, "bMirrorSkeleton", PropKind::Bool),
         pdecl(space, "bIsAdditive", PropKind::Bool),
+        pdecl(space, "Weight", PropKind::Float),
+        pdecl(space, "AdditiveWeightScale", PropKind::Float),
     ];
     let anim_blend_child = space.classes.define_struct("Engine.AnimBlendChild", None, fields).unwrap();
 
@@ -153,16 +176,21 @@ fn define_anim_classes(space: &mut ObjectSpace) -> AnimClasses {
     ];
     let anim_group = space.classes.define_struct("Engine.AnimGroup", None, fields).unwrap();
 
-    let fields = vec![pdecl(space, "ControlHead", obj.clone())];
+    let fields = vec![
+        pdecl(space, "ControlHead", obj.clone()),
+        pdecl(space, "BoneName", PropKind::Name),
+    ];
     let skel_control_list_head = space.classes.define_struct("Engine.SkelControlListHead", None, fields).unwrap();
 
     let fields = vec![
         pdecl(space, "SkelComponent", obj.clone()),
         pdecl(space, "ParentNodes", arr_obj.clone()),
         pdecl(space, "NodeTickTag", PropKind::Int),
+        pdecl(space, "NodeInitTag", PropKind::Int),
         pdecl(space, "TickArrayIndex", PropKind::Int),
         pdecl(space, "bRelevant", PropKind::Bool),
         pdecl(space, "bJustBecameRelevant", PropKind::Bool),
+        pdecl(space, "bCallScriptEventOnInit", PropKind::Bool),
         pdecl(space, "NodeTotalWeight", PropKind::Float),
         pdecl(space, "bTickDuringPausedAnims", PropKind::Bool),
         pdecl(space, "bDisableCaching", PropKind::Bool),
@@ -172,6 +200,9 @@ fn define_anim_classes(space: &mut ObjectSpace) -> AnimClasses {
     let fields = vec![
         pdecl(space, "AnimSeqName", PropKind::Name),
         pdecl(space, "AnimSeq", obj.clone()),
+        pdecl(space, "AnimLinkupIndex", PropKind::Int),
+        pdecl(space, "CachedNumDesiredBones", PropKind::Int),
+        pdecl(space, "bIsIssuingNotifies", PropKind::Bool),
         pdecl(space, "MetaDataSkelControlList", arr_obj.clone()),
         pdecl(space, "bPlaying", PropKind::Bool),
         pdecl(space, "ActiveCameraAnimInstance", obj.clone()),
@@ -182,7 +213,11 @@ fn define_anim_classes(space: &mut ObjectSpace) -> AnimClasses {
 
     let fields = vec![pdecl(space, "Children", PropKind::Array(Box::new(PropKind::Struct(anim_blend_child))))];
     let anim_blend = space.classes.define("Engine.AnimNodeBlendBase", Some(anim_node), fields).unwrap();
-    let _anim_slot = space.classes.define("Engine.AnimNodeSlot", Some(anim_blend), vec![]).unwrap();
+    let slot_fields = vec![
+        pdecl(space, "TargetWeight", PropKind::Array(Box::new(PropKind::Float))),
+        pdecl(space, "SynchNode", obj.clone()),
+    ];
+    let _anim_slot = space.classes.define("Engine.AnimNodeSlot", Some(anim_blend), slot_fields).unwrap();
 
     let fields = vec![
         pdecl(space, "AnimGroups", PropKind::Array(Box::new(PropKind::Struct(anim_group)))),
@@ -196,8 +231,13 @@ fn define_anim_classes(space: &mut ObjectSpace) -> AnimClasses {
     ];
     let _anim_tree = space.classes.define("Engine.AnimTree", Some(anim_blend), fields).unwrap();
 
-    let fields = vec![pdecl(space, "NextControl", obj.clone())];
+    let fields = vec![
+        pdecl(space, "NextControl", obj.clone()),
+        pdecl(space, "ControlTickTag", PropKind::Int),
+        pdecl(space, "bPostPhysicsController", PropKind::Bool),
+    ];
     let _skel_ctrl = space.classes.define("Engine.SkelControlBase", Some(object), fields).unwrap();
+    let _skel_mesh = space.classes.define("Engine.SkeletalMesh", Some(object), vec![]).unwrap();
 
     let fields = vec![pdecl(space, "Group", obj.clone())];
     let _interp_group_inst = space.classes.define("Engine.InterpGroupInst", Some(object), fields).unwrap();
@@ -493,8 +533,8 @@ fn registry_entry_two_pass_unlinks_slot_and_resets_sequence() {
     // Only the FIRST matching slot child was cleared.
     let ch = x.get(slot, "Children");
     let elems = ch.elements().unwrap();
-    assert_eq!(struct_fields(&elems[0]), &[Value::Object(None), Value::Bool(false), Value::Bool(false)]);
-    assert_eq!(struct_fields(&elems[1]), &[Value::Object(Some(seq)), Value::Bool(true), Value::Bool(true)]);
+    assert_eq!(&struct_fields(&elems[0])[..3], &[Value::Object(None), Value::Bool(false), Value::Bool(false)]);
+    assert_eq!(&struct_fields(&elems[1])[..3], &[Value::Object(Some(seq)), Value::Bool(true), Value::Bool(true)]);
 
     // Sequence reset fields.
     assert_eq!(x.get(seq, "AnimSeqName"), Value::Name(NameId::NONE));
@@ -523,10 +563,30 @@ fn registry_entry_two_pass_unlinks_slot_and_resets_sequence() {
 /// `Owner.PostInitAnimTree` BEFORE `bAnimTreeInitialised = true`, and finally dispatches `Owner.AnimTreeUpdated`.
 #[test]
 fn with_template_duplicates_initializes_and_runs_events_in_order() {
+    use ow_world::world::skeletal::{ReferenceSkeleton, SkeletalMeshes, SkeletonBone, SkeletonSource};
+
+    struct ToySkeleton;
+    impl SkeletonSource for ToySkeleton {
+        fn skeleton(&self, _package: &str, _path: &str, _leaf: &str) -> Result<Option<ReferenceSkeleton>, String> {
+            Ok(Some(ReferenceSkeleton {
+                bones: vec![
+                    SkeletonBone { name: "RootBone".to_string(), parent: None, bind: None },
+                    SkeletonBone { name: "ChildBone".to_string(), parent: Some(0), bind: None },
+                ],
+            }))
+        }
+    }
+
     let mut x = fx(ParityMode::Off, true);
+    x.vm.add_service(SkeletalMeshes::new(Box::new(ToySkeleton))).unwrap();
     let mesh = x.dirty_mesh();
     let owner = x.obj("Engine.ToyOwner");
-    let skel_mesh = x.obj("Engine.Actor");
+    let skel_mesh_cls = x.vm.space.classes.by_path("Engine.SkeletalMesh").unwrap();
+    let skel_mesh = x
+        .vm
+        .space
+        .alloc(skel_mesh_cls, "ToyMesh", None, Origin::Export { package: 0, index: 1 })
+        .unwrap();
     x.set(mesh, "Owner", Value::Object(Some(owner)));
     x.set(mesh, "SkeletalMesh", Value::Object(Some(skel_mesh)));
 
@@ -544,7 +604,11 @@ fn with_template_duplicates_initializes_and_runs_events_in_order() {
     let root_ch = x.make_struct(ch_ty, vec![("Anim", Value::Object(Some(tmpl_slot)))]);
     x.set(tmpl, "Children", Value::array(vec![root_ch]));
     x.set(tmpl, "bRebuildAnimTickArray", Value::Bool(true));
-    let head = x.make_struct(sc_ty, vec![("ControlHead", Value::Object(Some(tmpl_ctrl)))]);
+    let root_bone = x.vm.space.names.intern("RootBone");
+    let head = x.make_struct(
+        sc_ty,
+        vec![("ControlHead", Value::Object(Some(tmpl_ctrl))), ("BoneName", Value::Name(root_bone))],
+    );
     x.set(tmpl, "SkelControlLists", Value::array(vec![head]));
 
     assert_eq!(x.call(mesh, Some(tmpl)).unwrap(), Value::None);
@@ -553,6 +617,10 @@ fn with_template_duplicates_initializes_and_runs_events_in_order() {
     assert_eq!(x.get(mesh, "AnimTreeTemplate"), Value::Object(Some(tmpl)));
     assert_eq!(x.get(mesh, "bForceNonThreadedSkelUpdate"), Value::Bool(false));
     assert_eq!(x.get(mesh, "bAnimTreeInitialised"), Value::Bool(true));
+    assert_eq!(x.get(mesh, "InitTag"), Value::Int(1));
+    assert_eq!(x.get(mesh, "AnimTickRelevancyArray"), Value::array(vec![Value::Int(0); 3]));
+    assert_eq!(x.get(mesh, "AnimTickWeightsArray"), Value::array(vec![Value::Float(0.0); 3]));
+    assert_eq!(x.get(mesh, "SkelControlIndex"), Value::array(vec![Value::Byte(0), Value::Byte(255)]));
     let inst_tree = match x.get(mesh, "Animations") {
         Value::Object(Some(t)) => t,
         other => panic!("expected instanced AnimTree, got {other:?}"),
@@ -574,6 +642,8 @@ fn with_template_duplicates_initializes_and_runs_events_in_order() {
         ref other => panic!("expected instanced seq0, got {other:?}"),
     };
     assert_ne!(inst_seq0, tmpl_seq0);
+    // Per-node InitAnim ran on inst_seq0 (Kind::D resets AnimLinkupIndex to -1).
+    assert_eq!(x.get(inst_seq0, "AnimLinkupIndex"), Value::Int(-1));
 
     // ParentNodes rebuilt on inst_slot and inst_seq0.
     assert_eq!(x.get(inst_slot, "ParentNodes"), Value::array(vec![Value::Object(Some(inst_tree))]));
@@ -984,4 +1054,100 @@ fn off_skipped_inventory_anim_tree_and_slot_properties_refuse_write_free() {
 
     drop(vm);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Regression (Sol r1, spec section 6.6): an unsupported `AnimNode` subclass override in the template refuses with
+/// narrow `NotPorted` BEFORE `bAnimTreeInitialised = true` and without dispatching `PostInitAnimTree` or
+/// `AnimTreeUpdated`.
+#[test]
+fn install_template_refuses_unsupported_anim_node_subclass_before_marking_initialised() {
+    let mut x = fx(ParityMode::Off, true);
+    let anim_node = x.vm.space.classes.by_path("Engine.AnimNode").unwrap();
+    x.vm.space.classes.define("Test.CustomAnimNode", Some(anim_node), vec![]).unwrap();
+
+    let mesh = x.dirty_mesh();
+    let owner = x.obj("Engine.ToyOwner");
+    x.set(mesh, "Owner", Value::Object(Some(owner)));
+
+    let tmpl = x.obj("Engine.AnimTree");
+    let custom = x.obj("Test.CustomAnimNode");
+    let ch_ty = x.anim.anim_blend_child;
+    let ch = x.make_struct(ch_ty, vec![("Anim", Value::Object(Some(custom)))]);
+    x.set(tmpl, "Children", Value::array(vec![ch]));
+
+    let n = not_yet(x.call(mesh, Some(tmpl)));
+    assert_eq!(n.missing, Missing::NotPorted);
+    assert!(ow_core::notyet::is_partial_writes(&n.what), "post-teardown refusal must be marked: {}", n.what);
+    assert!(n.what.contains("Test.CustomAnimNode"), "{}", n.what);
+    assert_eq!(x.get(mesh, "bAnimTreeInitialised"), Value::Bool(false), "must not mark initialized on refusal");
+    assert!(x.seen.borrow().events.is_empty(), "owner events must not run after InitAnim refusal");
+}
+
+/// Regression (Sol r1, spec section 6.6): non-empty `RootMorphNodes` and non-empty `component.MorphSets` both refuse
+/// with `NotPorted` BEFORE `bAnimTreeInitialised = true`, and stale control/relevancy arrays are cleared when
+/// installing a valid template without a mesh.
+#[test]
+fn install_template_refuses_morphs_and_clears_stale_control_and_relevancy_arrays() {
+    // 1. Non-empty RootMorphNodes refuses with NotPorted before bAnimTreeInitialised = true.
+    let mut x = fx(ParityMode::Off, true);
+    let mesh = x.dirty_mesh();
+    let owner = x.obj("Engine.ToyOwner");
+    x.set(mesh, "Owner", Value::Object(Some(owner)));
+    let tmpl = x.obj("Engine.AnimTree");
+    let morph = x.obj("Engine.Actor");
+    x.set(tmpl, "RootMorphNodes", Value::array(vec![Value::Object(Some(morph))]));
+    let n = not_yet(x.call(mesh, Some(tmpl)));
+    assert_eq!(n.missing, Missing::NotPorted);
+    assert!(n.what.contains(MORPH_NODE_INIT), "{}", n.what);
+    assert_eq!(x.get(mesh, "bAnimTreeInitialised"), Value::Bool(false));
+    assert!(x.seen.borrow().events.is_empty());
+
+    // 2. Non-empty component.MorphSets refuses with NotPorted before bAnimTreeInitialised = true.
+    let mut x = fx(ParityMode::Off, true);
+    let mesh = x.dirty_mesh();
+    let owner = x.obj("Engine.ToyOwner");
+    let mset = x.obj("Engine.Actor");
+    x.set(mesh, "Owner", Value::Object(Some(owner)));
+    x.set(mesh, "MorphSets", Value::array(vec![Value::Object(Some(mset))]));
+    let tmpl = x.obj("Engine.AnimTree");
+    let n = not_yet(x.call(mesh, Some(tmpl)));
+    assert_eq!(n.missing, Missing::NotPorted);
+    assert!(n.what.contains("MorphSets"), "{}", n.what);
+    assert_eq!(x.get(mesh, "bAnimTreeInitialised"), Value::Bool(false));
+    assert!(x.seen.borrow().events.is_empty());
+
+    // 3. Stale SkelControlIndex / PostPhysSkelControlIndex / relevancy / weights are cleared & resized on install,
+    //    and per-node InitAnim resets AnimNodeSequence.AnimLinkupIndex to -1.
+    let mut x = fx(ParityMode::Off, true);
+    let mesh = x.dirty_mesh();
+    x.set(mesh, "SkelControlIndex", Value::array(vec![Value::Byte(3), Value::Byte(4)]));
+    x.set(mesh, "PostPhysSkelControlIndex", Value::array(vec![Value::Byte(1)]));
+    x.set(mesh, "AnimTickRelevancyArray", Value::array(vec![Value::Int(9); 5]));
+    x.set(mesh, "AnimTickWeightsArray", Value::array(vec![Value::Float(1.0); 5]));
+    let tmpl = x.obj("Engine.AnimTree");
+    let seq = x.obj("Engine.AnimNodeSequence");
+    x.set(seq, "AnimLinkupIndex", Value::Int(7));
+    x.set(seq, "bRelevant", Value::Bool(true));
+    let ch_ty = x.anim.anim_blend_child;
+    let ch = x.make_struct(ch_ty, vec![("Anim", Value::Object(Some(seq)))]);
+    x.set(tmpl, "Children", Value::array(vec![ch]));
+
+    assert_eq!(x.call(mesh, Some(tmpl)).unwrap(), Value::None);
+    assert_eq!(x.get(mesh, "bAnimTreeInitialised"), Value::Bool(true));
+    assert_eq!(x.get(mesh, "InitTag"), Value::Int(1));
+    assert_eq!(x.get(mesh, "AnimTickRelevancyArray"), Value::array(vec![Value::Int(0); 2]));
+    assert_eq!(x.get(mesh, "AnimTickWeightsArray"), Value::array(vec![Value::Float(0.0); 2]));
+    assert_eq!(x.get(mesh, "SkelControlIndex"), Value::array(vec![]));
+    assert_eq!(x.get(mesh, "PostPhysSkelControlIndex"), Value::array(vec![]));
+    assert_eq!(x.get(mesh, "SkelControlTickArray"), Value::array(vec![]));
+    let inst_tree = match x.get(mesh, "Animations") {
+        Value::Object(Some(t)) => t,
+        other => panic!("expected instanced AnimTree, got {other:?}"),
+    };
+    let inst_seq = match struct_fields(&x.get(inst_tree, "Children").elements().unwrap()[0])[0] {
+        Value::Object(Some(s)) => s,
+        ref other => panic!("expected instanced seq, got {other:?}"),
+    };
+    assert_eq!(x.get(inst_seq, "AnimLinkupIndex"), Value::Int(-1));
+    assert_eq!(x.get(inst_seq, "bRelevant"), Value::Bool(false));
 }

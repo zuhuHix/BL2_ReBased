@@ -121,6 +121,61 @@ fn loaded(vm: &Vm, entry: ObjRef) -> Result<(), VmError> {
     Ok(())
 }
 
+/// Incremental state for `Engine.InventoryManager.InventoryActors` (`NATIVE_INVENTORY_EQUIP_AND_ANIM_TREE.md`
+/// section 2.3): dereferences one entry per step, advancing `cursor` to `entry.Inventory` before yielding `entry` so
+/// a body that breaks early never dereferences later unloaded entries, while a body that continues hits
+/// `after_partial_writes` on any later refusal.
+struct InventoryActorsStepper {
+    cursor: Option<ObjRef>,
+    base: ClassId,
+    only_readied: bool,
+    examined: usize,
+}
+
+impl InventoryActorsStepper {
+    fn new(
+        vm: &Vm,
+        manager: ObjRef,
+        base: Option<ClassId>,
+        only_readied: bool,
+    ) -> Result<Self, VmError> {
+        let base = match base {
+            Some(b) => b,
+            None => vm
+                .space
+                .classes
+                .by_path(FALLBACK)
+                .filter(|&c| vm.space.classes.get_layout(c).is_some_and(|l| l.is_defined()))
+                .ok_or_else(|| VmError::from(NotYet::not_read(NO_FALLBACK, RECORD)))?,
+        };
+        let class = vm.space.heap.get(manager)?.class;
+        let is_manager = vm.space.classes.by_path(MANAGER).is_some_and(|m| vm.space.classes.is_child_of(class, m));
+        if !is_manager {
+            return Err(bad(WHAT, format!("{} is not an {MANAGER}", ow_attr::eval::class_path(&vm.space, manager))));
+        }
+        let cursor = object_link(vm, manager, "InventoryChain")?;
+        Ok(Self { cursor, base, only_readied, examined: 0 })
+    }
+
+    fn step(&mut self, vm: &Vm) -> Result<Option<ObjRef>, VmError> {
+        while let Some(entry) = self.cursor {
+            if self.examined == EXAMINE_CAP {
+                self.cursor = None;
+                return Ok(None);
+            }
+            self.examined += 1;
+            loaded(vm, entry)?;
+            let class = vm.space.heap.get(entry)?.class;
+            let given = vm.space.classes.is_child_of(class, self.base) && (!self.only_readied || readied(vm, entry)?);
+            self.cursor = object_link(vm, entry, "Inventory")?;
+            if given {
+                return Ok(Some(entry));
+            }
+        }
+        Ok(None)
+    }
+}
+
 /// The entries `InventoryActors` gives on `manager` for `base` (None: `Engine.Inventory`) and `only_readied`
 /// (module documentation).
 pub fn inventory_actors(
@@ -129,40 +184,15 @@ pub fn inventory_actors(
     base: Option<ClassId>,
     only_readied: bool,
 ) -> Result<Vec<ObjRef>, VmError> {
-    let base = match base {
-        Some(b) => b,
-        None => vm
-            .space
-            .classes
-            .by_path(FALLBACK)
-            .filter(|&c| vm.space.classes.get_layout(c).is_some_and(|l| l.is_defined()))
-            .ok_or_else(|| VmError::from(NotYet::not_read(NO_FALLBACK, RECORD)))?,
-    };
-    let class = vm.space.heap.get(manager)?.class;
-    let is_manager = vm.space.classes.by_path(MANAGER).is_some_and(|m| vm.space.classes.is_child_of(class, m));
-    if !is_manager {
-        return Err(bad(WHAT, format!("{} is not an {MANAGER}", ow_attr::eval::class_path(&vm.space, manager))));
-    }
-    let mut cursor = object_link(vm, manager, "InventoryChain")?;
+    let mut stepper = InventoryActorsStepper::new(vm, manager, base, only_readied)?;
     let mut out = Vec::new();
-    let mut examined = 0usize;
-    while let Some(entry) = cursor {
-        if examined == EXAMINE_CAP {
-            break;
-        }
-        examined += 1;
-        loaded(vm, entry)?;
-        let class = vm.space.heap.get(entry)?.class;
-        let given = vm.space.classes.is_child_of(class, base) && (!only_readied || readied(vm, entry)?);
-        if given {
-            out.push(entry);
-        }
-        cursor = object_link(vm, entry, "Inventory")?;
+    while let Some(entry) = stepper.step(vm)? {
+        out.push(entry);
     }
     Ok(out)
 }
 
-/// The iterator body (the out argument is parameter 1).
+/// The iterator body (the out argument is parameter 1), stepped lazily one entry at a time.
 fn iterator() -> IteratorFn {
     Rc::new(|call: &mut NativeCall<'_>| {
         let m = call.this.ok_or_else(|| bad(WHAT, "called without an inventory manager"))?;
@@ -179,8 +209,12 @@ fn iterator() -> IteratorFn {
         } else {
             false
         };
-        let items = inventory_actors(call.vm, m, base, only_readied)?;
-        Ok(IteratorResult::new(1, items.into_iter().map(|o| Value::Object(Some(o))).collect()))
+        let stepper = std::cell::RefCell::new(InventoryActorsStepper::new(call.vm, m, base, only_readied)?);
+        let step: ow_vm::api::IteratorStep = Rc::new(move |vm: &Vm| {
+            let mut s = stepper.try_borrow_mut().map_err(|_| VmError::ServiceBorrowed("InventoryActors"))?;
+            Ok(s.step(vm)?.map(|o| Value::Object(Some(o))))
+        });
+        Ok(IteratorResult::lazy(1, step))
     })
 }
 

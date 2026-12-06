@@ -180,11 +180,11 @@ impl Toy {
         s.classes.define("Engine.Weapon", Some(inventory), vec![]).unwrap();
         let wf = vec![decl(&mut s, "DefinitionData", PropKind::Struct(wdata))];
         let weapon_c = s.classes.define("WillowGame.WillowWeapon", Some(inventory), wf).unwrap();
-        s.classes.define("WillowGame.WillowTurretWeapon", Some(weapon_c), vec![]).unwrap();
+        s.classes.define("Test.SubWeapon", Some(weapon_c), vec![]).unwrap();
         let itf = vec![decl(&mut s, "DefinitionData", PropKind::Struct(idata))];
         let item_c = s.classes.define("WillowGame.WillowItem", Some(inventory), itf).unwrap();
         let usable_c = s.classes.define("WillowGame.WillowUsableItem", Some(item_c), vec![]).unwrap();
-        s.classes.define("WillowGame.WillowMissionItem", Some(usable_c), vec![]).unwrap();
+        s.classes.define("Test.SubUsableItem", Some(usable_c), vec![]).unwrap();
         s.classes.define("Test.Thing", Some(object), vec![]).unwrap();
         struct SameContext;
         impl ow_attr::api::ContextResolver for SameContext {
@@ -755,14 +755,14 @@ fn runtime_skill_factory_builds_transient_skills_for_all_three_tiers() {
         (dur_type, init_dur, total_skills)
     };
 
-    // Tier 1: WillowWeapon / WillowTurretWeapon (Default mode leaves defaults 0 / 0.0; Timed mode sets 1 / 12.5).
+    // Tier 1: WillowWeapon / Test.SubWeapon (Default mode leaves defaults 0 / 0.0; Timed mode sets 1 / 12.5).
     assert_eq!(run_tier("WillowGame.WillowWeapon", 0, 0.0, false, false), (Value::Byte(0), Value::Float(0.0), 1));
-    assert_eq!(run_tier("WillowGame.WillowTurretWeapon", 1, 12.5, true, false), (Value::Byte(1), Value::Float(12.5), 1));
+    assert_eq!(run_tier("Test.SubWeapon", 1, 12.5, true, false), (Value::Byte(1), Value::Float(12.5), 1));
     // Tier 2: WillowItem (Default mode sets DURATION_Infinite = 0).
     assert_eq!(run_tier("WillowGame.WillowItem", 0, 0.0, false, false), (Value::Byte(0), Value::Float(0.0), 1));
-    // Tier 3: WillowUsableItem / WillowMissionItem (Default mode sets DURATION_Timed = 1, InitialDuration = 0.0).
+    // Tier 3: WillowUsableItem / Test.SubUsableItem (Default mode sets DURATION_Timed = 1, InitialDuration = 0.0).
     assert_eq!(run_tier("WillowGame.WillowUsableItem", 0, 0.0, false, false), (Value::Byte(1), Value::Float(0.0), 1));
-    assert_eq!(run_tier("WillowGame.WillowMissionItem", 0, 0.0, false, false), (Value::Byte(1), Value::Float(0.0), 1));
+    assert_eq!(run_tier("Test.SubUsableItem", 0, 0.0, false, false), (Value::Byte(1), Value::Float(0.0), 1));
     // InitializeAttributeSlots(true): constructs TWO distinct runtime skills (one per value pass).
     assert_eq!(run_tier("WillowGame.WillowWeapon", 0, 0.0, false, true).2, 2);
 }
@@ -866,4 +866,46 @@ fn incompatible_runtime_skill_field_class_refuses_write_free() {
         other => panic!("expected VmError::Script for incompatible RuntimeAttributeSlotSkill class, got {other:?}"),
     }
     assert_eq!(t.vm.space.heap.committed_writes(), before, "must refuse write-free");
+}
+
+/// Regression (Sol r1, spec sections 3.6-3.7): in timed mode (`AttributeSlotEffectMode == 1`),
+/// `AttributeSlotEffectSkillDuration` evaluates at the FIRST qualifying slot while `TempStatModifier` holds that
+/// slot's `EffectGrade` — not the pre-call `TempStatModifier`, a non-qualifying slot's grade, or a later slot's grade.
+#[test]
+fn timed_skill_duration_evaluates_against_first_qualifying_slot_temp_stat_modifier() {
+    let mut t = Toy::new(ParityMode::Off);
+    // Slot 0 ("NonQual"): grade 1 + 1 = 2, NOT run-as-skill.
+    // Slot 1 ("QualFirst"): grade 1 + 6 = 7, FIRST qualifying external run-as-skill slot.
+    // Slot 2 ("QualSecond"): grade 1 + 10 = 11, SECOND qualifying external run-as-skill slot.
+    let (u0, u1, u2) = (t.up("NonQual", 1, true), t.up("QualFirst", 6, true), t.up("QualSecond", 10, true));
+    let skill_flags = vec![("bExternalSlot", Value::Bool(true)), ("bRunEffectsAsSkill", Value::Bool(true))];
+    let e0 = t.effect("NonQual", 1.0, 0.0, vec![]);
+    let e1 = t.effect("QualFirst", 2.0, 0.0, skill_flags.clone());
+    let e2 = t.effect("QualSecond", 3.0, 0.0, skill_flags);
+    let d = t.definition(vec![u0, u1, u2], vec![e0, e1, e2], 19, 1.0);
+    t.set(d, "AttributeSlotEffectMode", Value::Byte(1)); // ATTRSLOTEFFECTMODE_Timed
+    // Duration reads item.TempStatModifier * 2.0 -> must observe 7.0 * 2.0 = 14.0 (NOT 99.0*2, 2.0*2, or 11.0*2).
+    let dur_init = t.init_prop_attr("TempStatModifier", 2.0);
+    t.set(d, "AttributeSlotEffectSkillDuration", dur_init);
+    let w = t.weapon(Some(d), &[], true);
+    t.set(w, "TempStatModifier", Value::Float(99.0));
+    t.set(w, "TempStatModifierBaseValue", Value::Float(99.0));
+
+    initialize(&mut t.vm, w, false, false).unwrap();
+
+    let skill = match t.get(w, "RuntimeAttributeSlotSkill") {
+        Value::Object(Some(s)) => s,
+        other => panic!("expected RuntimeAttributeSlotSkill, got {other:?}"),
+    };
+    assert_eq!(t.get(skill, "DurationType"), Value::Byte(1));
+    assert_eq!(
+        t.get(skill, "InitialDuration"),
+        Value::Float(14.0),
+        "must evaluate against first qualifying slot's grade (7 * 2.0 = 14.0)"
+    );
+    assert_eq!(
+        t.get(w, "TempStatModifier"),
+        Value::Float(11.0),
+        "after the value pass, TempStatModifier ends at the last activated slot's grade (11)"
+    );
 }

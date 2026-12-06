@@ -191,8 +191,16 @@ fn iterate(w: &mut World, f: ow_object::ids::FuncId, base: Value, readied: Optio
     let mut call = NativeCall::new(&mut w.vm, f, Some(m), args);
     let out = it(&mut call)?;
     assert_eq!(out.out_param, 1, "the out argument is Inv");
-    Ok(out
-        .items
+    let raw = if let Some(step) = out.step {
+        let mut collected = Vec::new();
+        while let Some(v) = step(&w.vm)? {
+            collected.push(v);
+        }
+        collected
+    } else {
+        out.items
+    };
+    Ok(raw
         .into_iter()
         .map(|v| match v {
             Value::Object(Some(o)) => o,

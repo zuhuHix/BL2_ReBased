@@ -1400,6 +1400,27 @@ fn a_key_bound_first_keeps_its_handler() {
     x.untouched();
 }
 
+/// Regression (Sol r1): `sort_entries` bounds stack depth to O(log n) by recursing only on the smaller partition and
+/// looping on the larger one, so large all-NaN slices never overflow the stack and finite+NaN inputs keep the exact
+/// reference permutation.
+#[test]
+fn sort_entries_handles_large_all_nan_slices_without_stack_overflow() {
+    let n = 4096usize;
+    let mut all_nan: Vec<(usize, f32)> = (0..n).map(|i| (i, f32::NAN)).collect();
+    sort_entries(&mut all_nan, |e| e.1);
+    assert_eq!(all_nan.len(), n);
+    let mut ids: Vec<usize> = all_nan.iter().map(|e| e.0).collect();
+    ids.sort_unstable();
+    assert_eq!(ids, (0..n).collect::<Vec<_>>(), "permutation preserved");
+
+    // Verify finite descending sort with > 8 elements (quicksort path).
+    let mut finite: Vec<f32> = (0..64).map(|i| ((i * 37) % 64) as f32).collect();
+    sort_entries(&mut finite, |&x| x);
+    for w in finite.windows(2) {
+        assert!(w[0] >= w[1], "descending order: {w:?}");
+    }
+}
+
 /// Items 1 and 4: the preflight is read-only. The schema meets a class a field declares that is only reserved, a
 /// subclass in another package, and refuses it without loading; the setup loads it with its parent, and the schema
 /// then goes on to its next refusal.

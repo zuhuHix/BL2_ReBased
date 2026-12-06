@@ -75,6 +75,22 @@ checks:
    - Strengthened residency and fallback-class checks against undefined class stubs (`!layout.is_defined()`), switched
      `anim_tree.rs` owner event lookups (`PostInitAnimTree`, `AnimTreeUpdated`) to `Vm::find_loaded_method` fast path
      before `Vm::find_method`, and tracked `vm.class_code_loads()` across `set_anim_tree_template`'s partial-write mark.
+7. **Sol `high` r1 review fixes (PR #869):**
+   - **`anim_tree.rs` & `ow-world` (`anim_tree_copy::tick_order`):** wired `SetAnimTreeTemplate`'s `install_template`
+     through `ow-world`'s `anim_tree_copy::{tick_order, build_tick_list}`, `anim_node_init::{plan, write_head, write_tail}`,
+     `control_arrays::{plan, write_init, write_arrays}`, and `tree_lookup::record_copy`, refusing unsupported `AnimNode`
+     subclass overrides, non-empty `RootMorphNodes`, and non-empty `MorphSets` with narrow `NotPorted` BEFORE
+     `bAnimTreeInitialised = true` and clearing/populating `InitTag`, `AnimTickRelevancyArray`, `AnimTickWeightsArray`,
+     `SkelControlIndex`, `PostPhysSkelControlIndex`, and `SkelControlTickArray`.
+   - **`equip/slots.rs`:** evaluated `AttributeSlotEffectSkillDuration` at the first qualifying external run-as-skill
+     slot inside `value_pass` while `TempStatModifier` holds that slot's `EffectGrade` (`evaluate_at_grade`).
+   - **`ow-vm` (`IteratorResult::lazy`, `Source::Lazy`) & `manager.rs` / `manager/inventory_actors.rs`:** converted
+     `ItemActors` and `InventoryActors` to incremental lazy steppers so a resident match followed by an unloaded entry
+     succeeds when the loop breaks/returns early and carries `after_partial_writes` if the loop continues past the yield.
+   - **`equip/card.rs`:** bounded `sort_entries` stack depth to `O(log n)` by recursing only on the smaller partition
+     and looping on the larger partition (preserving the exact native NaN permutation without stack overflow).
+   - **`equip/slots_tests.rs`:** replaced shipped subclass names (`WillowTurretWeapon`, `WillowMissionItem`) with
+     synthetic `Test.SubWeapon` / `Test.SubUsableItem` (Rule 9).
 
 ## Verification
 

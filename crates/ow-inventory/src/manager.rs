@@ -306,6 +306,109 @@ fn scalar_object_link(
     object_of(space.read(o, PropAddr::scalar(p))?, what)
 }
 
+/// Incremental state for `WillowInventoryManager.ItemActors` (`NATIVE_INVENTORY_EQUIP_AND_ANIM_TREE.md` section 2.3):
+/// dereferences one entry per step, advancing `cursor` to `entry.Inventory` before yielding `entry` so a body that
+/// breaks early never dereferences later unloaded entries, while a body that continues hits `after_partial_writes` on
+/// any later refusal.
+struct ItemActorsStepper {
+    cursor: Option<ObjRef>,
+    base: ow_object::ids::ClassId,
+    only_readied: bool,
+    seen: DetSet<ObjRef>,
+    skipped: usize,
+}
+
+impl ItemActorsStepper {
+    fn new(
+        space: &ObjectSpace,
+        defs: Option<&ow_defs::DefStore>,
+        off: bool,
+        manager: ObjRef,
+        base: Option<ow_object::ids::ClassId>,
+        only_readied: bool,
+    ) -> Result<Self, VmError> {
+        const WHAT: &str = "ItemActors";
+        let base = match base {
+            Some(b) => b,
+            None => space
+                .classes
+                .by_path("Engine.Inventory")
+                .filter(|&c| space.classes.get_layout(c).is_some_and(|l| l.is_defined()))
+                .ok_or_else(|| VmError::from(NotYet::not_read(ITEM_ACTORS_NO_FALLBACK, ITEM_ACTORS_RECORD)))?,
+        };
+        let cursor = scalar_object_link(space, defs, off, manager, "ItemChain", WHAT)?;
+        Ok(Self { cursor, base, only_readied, seen: DetSet::new(), skipped: 0 })
+    }
+
+    fn step(
+        &mut self,
+        space: &ObjectSpace,
+        defs: Option<&ow_defs::DefStore>,
+        off: bool,
+    ) -> Result<Option<ObjRef>, VmError> {
+        const WHAT: &str = "ItemActors";
+        while let Some(entry) = self.cursor {
+            if !self.seen.insert(entry) {
+                return Err(bad(WHAT, "the item chain comes back to an entry it already passed"));
+            }
+            if self.seen.len() > MAX_CHAIN {
+                return Err(bad(WHAT, format!("an item chain longer than {MAX_CHAIN} entries")));
+            }
+            let o = space.heap.get(entry)?;
+            let slotless = space
+                .classes
+                .get_layout(o.class)
+                .is_none_or(|l| !l.is_defined() || (l.slot_count() > 0 && o.slots.is_empty()));
+            if defs.is_some_and(|d| d.is_unloaded(space, entry) || d.is_failed(space, entry)) || slotless {
+                return Err(NotYet::not_read(ITEM_ACTORS_NOT_LOADED, ITEM_ACTORS_RECORD).into());
+            }
+            let class = o.class;
+            let mut given = space.classes.is_child_of(class, self.base);
+            if given && self.only_readied {
+                let p = space.prop(class, "bReadied").ok_or_else(|| {
+                    bad(WHAT, format!("{} declares no bReadied", ow_attr::eval::class_path(space, entry)))
+                })?;
+                let decl = space
+                    .classes
+                    .decl(p)
+                    .ok_or_else(|| bad(WHAT, "bReadied has no declaration"))?;
+                if !matches!(decl.kind, ow_object::layout::PropKind::Bool) || decl.array_dim != 1 {
+                    return Err(bad(
+                        WHAT,
+                        format!(
+                            "{} declares bReadied as something other than a scalar bool (array_dim {})",
+                            ow_attr::eval::class_path(space, entry),
+                            decl.array_dim
+                        ),
+                    ));
+                }
+                if off && defs.is_some_and(|d| d.is_skipped_or_inherited(space, entry, p)) {
+                    return Err(NotYet::not_read(
+                        format!("{WHAT}: {}.bReadied was skipped when decoded", ow_attr::eval::class_path(space, entry)),
+                        ITEM_ACTORS_RECORD,
+                    )
+                    .into());
+                }
+                given = match space.read(entry, PropAddr::scalar(p))? {
+                    Value::Bool(b) => *b,
+                    other => return Err(bad(WHAT, format!("bReadied holds {}, not a bool", other.kind_name()))),
+                };
+            }
+            if given {
+                self.cursor = scalar_object_link(space, defs, off, entry, "Inventory", WHAT)?;
+                return Ok(Some(entry));
+            }
+            self.skipped += 1;
+            if self.skipped > ITEM_ACTORS_SKIP_CAP {
+                self.cursor = None;
+                return Ok(None);
+            }
+            self.cursor = scalar_object_link(space, defs, off, entry, "Inventory", WHAT)?;
+        }
+        Ok(None)
+    }
+}
+
 fn item_actors_in(
     space: &ObjectSpace,
     defs: Option<&ow_defs::DefStore>,
@@ -314,75 +417,10 @@ fn item_actors_in(
     base: Option<ow_object::ids::ClassId>,
     only_readied: bool,
 ) -> Result<Vec<ObjRef>, VmError> {
-    const WHAT: &str = "ItemActors";
-    let base = match base {
-        Some(b) => b,
-        None => space
-            .classes
-            .by_path("Engine.Inventory")
-            .filter(|&c| space.classes.get_layout(c).is_some_and(|l| l.is_defined()))
-            .ok_or_else(|| VmError::from(NotYet::not_read(ITEM_ACTORS_NO_FALLBACK, ITEM_ACTORS_RECORD)))?,
-    };
-    let mut seen: DetSet<ObjRef> = DetSet::new();
+    let mut stepper = ItemActorsStepper::new(space, defs, off, manager, base, only_readied)?;
     let mut out = Vec::new();
-    let mut skipped = 0usize;
-    let mut cursor = scalar_object_link(space, defs, off, manager, "ItemChain", WHAT)?;
-    while let Some(entry) = cursor {
-        if !seen.insert(entry) {
-            return Err(bad(WHAT, "the item chain comes back to an entry it already passed"));
-        }
-        if seen.len() > MAX_CHAIN {
-            return Err(bad(WHAT, format!("an item chain longer than {MAX_CHAIN} entries")));
-        }
-        let o = space.heap.get(entry)?;
-        let slotless = space
-            .classes
-            .get_layout(o.class)
-            .is_none_or(|l| !l.is_defined() || (l.slot_count() > 0 && o.slots.is_empty()));
-        if defs.is_some_and(|d| d.is_unloaded(space, entry) || d.is_failed(space, entry)) || slotless {
-            return Err(NotYet::not_read(ITEM_ACTORS_NOT_LOADED, ITEM_ACTORS_RECORD).into());
-        }
-        let class = o.class;
-        let mut given = space.classes.is_child_of(class, base);
-        if given && only_readied {
-            let p = space.prop(class, "bReadied").ok_or_else(|| {
-                bad(WHAT, format!("{} declares no bReadied", ow_attr::eval::class_path(space, entry)))
-            })?;
-            let decl = space
-                .classes
-                .decl(p)
-                .ok_or_else(|| bad(WHAT, "bReadied has no declaration"))?;
-            if !matches!(decl.kind, ow_object::layout::PropKind::Bool) || decl.array_dim != 1 {
-                return Err(bad(
-                    WHAT,
-                    format!(
-                        "{} declares bReadied as something other than a scalar bool (array_dim {})",
-                        ow_attr::eval::class_path(space, entry),
-                        decl.array_dim
-                    ),
-                ));
-            }
-            if off && defs.is_some_and(|d| d.is_skipped_or_inherited(space, entry, p)) {
-                return Err(NotYet::not_read(
-                    format!("{WHAT}: {}.bReadied was skipped when decoded", ow_attr::eval::class_path(space, entry)),
-                    ITEM_ACTORS_RECORD,
-                )
-                .into());
-            }
-            given = match space.read(entry, PropAddr::scalar(p))? {
-                Value::Bool(b) => *b,
-                other => return Err(bad(WHAT, format!("bReadied holds {}, not a bool", other.kind_name()))),
-            };
-        }
-        if given {
-            out.push(entry);
-        } else {
-            skipped += 1;
-            if skipped > ITEM_ACTORS_SKIP_CAP {
-                break;
-            }
-        }
-        cursor = scalar_object_link(space, defs, off, entry, "Inventory", WHAT)?;
+    while let Some(entry) = stepper.step(space, defs, off)? {
+        out.push(entry);
     }
     Ok(out)
 }
@@ -398,7 +436,7 @@ pub fn item_actors(
     item_actors_in(space, None, false, manager, base, only_readied)
 }
 
-/// The `ItemActors` iterator body (the out argument is parameter 1).
+/// The `ItemActors` iterator body (the out argument is parameter 1), stepped lazily one entry at a time.
 fn item_actors_iterator() -> IteratorFn {
     Rc::new(|call: &mut NativeCall<'_>| {
         let m = manager_of(call.vm, call.this, "ItemActors")?;
@@ -410,15 +448,20 @@ fn item_actors_iterator() -> IteratorFn {
             other => return Err(bad("ItemActors", format!("BaseClass holds {}, not a class", other.kind_name()))),
         };
         let only_readied = bool_arg(call, 2)?;
-        let items = item_actors_in(
+        let off = call.vm.parity == ParityMode::Off;
+        let stepper = std::cell::RefCell::new(ItemActorsStepper::new(
             &call.vm.space,
             Some(&call.vm.defs),
-            call.vm.parity == ParityMode::Off,
+            off,
             m,
             base,
             only_readied,
-        )?;
-        Ok(IteratorResult::new(1, items.into_iter().map(|o| Value::Object(Some(o))).collect()))
+        )?);
+        let step: ow_vm::api::IteratorStep = Rc::new(move |vm: &Vm| {
+            let mut s = stepper.try_borrow_mut().map_err(|_| VmError::ServiceBorrowed("ItemActors"))?;
+            Ok(s.step(&vm.space, Some(&vm.defs), vm.parity == ParityMode::Off)?.map(|o| Value::Object(Some(o))))
+        });
+        Ok(IteratorResult::lazy(1, step))
     })
 }
 

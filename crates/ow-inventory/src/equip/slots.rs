@@ -243,6 +243,40 @@ fn evaluate(vm: &mut Vm, v: &Value, item: ObjRef, what: &'static str) -> Result<
     })
 }
 
+/// Evaluates an `AttributeInitializationData` value with `(item, None)` against the planned `TempStatModifier` state
+/// (`value = base = grade`, empty stack, zero notifications), restoring `TempStatModifier` immediately afterwards so
+/// planning leaves the heap unmodified on any error.
+fn evaluate_at_grade(
+    vm: &mut Vm,
+    item: ObjRef,
+    grade: f32,
+    v: &Value,
+    what: &'static str,
+) -> Result<f32, VmError> {
+    let data = ow_attr::eval::init_data(&vm.space, v)?;
+    if context_free(&data) {
+        return Ok(data.base_value_constant * data.base_value_scale_constant);
+    }
+    let c = stat_companions(vm, item, what)?;
+    let orig_val = vm.space.read(item, PropAddr::scalar(c.value))?.clone();
+    let orig_base = vm.space.read(item, PropAddr::scalar(c.base))?.clone();
+    let orig_stack = vm.space.read(item, PropAddr::scalar(c.stack))?.clone();
+    *vm.space.slot_mut(item, PropAddr::scalar(c.value))? = Value::Float(grade);
+    *vm.space.slot_mut(item, PropAddr::scalar(c.base))? = Value::Float(grade);
+    *vm.space.slot_mut(item, PropAddr::scalar(c.stack))? = Value::array(Vec::new());
+    let attrs = vm.attrs.clone();
+    let res = ow_attr::eval::load_free(what, || {
+        attrs
+            .evaluate_init(&data, Some(item), None, &mut EvalCx::new(vm))
+            .map_err(VmError::from)
+    });
+    // Always restore original TempStatModifier slots (slot_mut does not move committed_writes).
+    *vm.space.slot_mut(item, PropAddr::scalar(c.value))? = orig_val;
+    *vm.space.slot_mut(item, PropAddr::scalar(c.base))? = orig_base;
+    *vm.space.slot_mut(item, PropAddr::scalar(c.stack))? = orig_stack;
+    res
+}
+
 /// Evaluates slot `BaseModifierValue` and `PerGradeUpgrade` with `(item, None)` against the planned `TempStatModifier`
 /// state (`value = base = grade as f32`, empty stack, zero notifications), restoring `TempStatModifier` immediately
 /// afterwards so planning leaves the heap unmodified on any error.
@@ -682,6 +716,7 @@ impl State {
         &self,
         vm: &mut Vm,
         mode: u8,
+        timed_duration: Option<f32>,
         queued: Vec<QueuedSkillEffect>,
     ) -> Result<PlannedSkill, VmError> {
         let what = self.what;
@@ -753,8 +788,7 @@ impl State {
             _ => return Err(bad(what, "SkillEffectDefinitions is not an array of structs")),
         };
         let duration = if mode == ATTRSLOTEFFECTMODE_TIMED {
-            let dur_v = required(vm, self.definition, "AttributeSlotEffectSkillDuration", what)?;
-            let dur = evaluate(vm, &dur_v, self.item, what)?;
+            let dur = timed_duration.ok_or_else(|| bad(what, "missing evaluated AttributeSlotEffectSkillDuration"))?;
             Some((DURATION_TIMED, Some(dur)))
         } else if mode == ATTRSLOTEFFECTMODE_DEFAULT {
             match self.lists.skill {
@@ -807,6 +841,7 @@ impl State {
         let what = self.what;
         let authority = self.value_inputs(vm)?.authority;
         let mut skill_mode: Option<u8> = None;
+        let mut timed_duration: Option<f32> = None;
         let mut queued_effects: Vec<QueuedSkillEffect> = Vec::new();
         for i in 0..self.limit {
             if !authority {
@@ -853,6 +888,13 @@ impl State {
                     }
                 };
                 if mode != ATTRSLOTEFFECTMODE_CUSTOM {
+                    // Section 3.6-3.7: the runtime skill is created on the first qualifying slot, while
+                    // TempStatModifier still holds that slot's EffectGrade, so AttributeSlotEffectSkillDuration
+                    // evaluates against that slot's grade rather than the pre-call or final TempStatModifier.
+                    if queued_effects.is_empty() && mode == ATTRSLOTEFFECTMODE_TIMED {
+                        let dur_v = required(vm, self.definition, "AttributeSlotEffectSkillDuration", what)?;
+                        timed_duration = Some(evaluate_at_grade(vm, self.item, grade as f32, &dur_v, what)?);
+                    }
                     let target_name = match field(vm, &slot, "TargetInstanceDataName")? {
                         n @ Value::Name(_) => n,
                         other => {
@@ -875,7 +917,7 @@ impl State {
         }
         if !queued_effects.is_empty() {
             let mode = skill_mode.unwrap_or(ATTRSLOTEFFECTMODE_DEFAULT);
-            let planned = self.plan_runtime_skill(vm, mode, queued_effects)?;
+            let planned = self.plan_runtime_skill(vm, mode, timed_duration, queued_effects)?;
             self.ops.push(Op::RuntimeSkill(planned));
         }
         Ok(())

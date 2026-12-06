@@ -317,24 +317,37 @@ pub type ScriptBody<'b> = dyn FnMut(&mut Vm) -> Result<CallResult, VmError> + 'b
 /// function's own script, unchanged.
 pub type ScriptWrapFn = Rc<dyn Fn(&mut Vm, Option<ObjRef>, &mut ScriptBody<'_>) -> Result<CallResult, VmError>>;
 
-/// What an engine iterator native (`Actor.AllActors`, `Actor.DynamicActors`) gives a `foreach`: the values the loop
-/// visits, in order, each assigned to the call's out parameter `out_param` (C++ `IteratorResult`). An optional
-/// [`IteratorGuard`] runs at each `IteratorNext`, after the body and before the next element (lane
-/// IMPL-UPDATEAMMOCOUNTS: an iterator whose game counterpart re-reads its source can refuse when the body changed it).
+/// What an engine iterator native (`Actor.AllActors`, `Actor.DynamicActors`, `InventoryActors`, `ItemActors`) gives
+/// a `foreach`: either an upfront `items` list or an incremental [`IteratorStep`] pulled one element at a time, each
+/// value assigned to the call's out parameter `out_param` (C++ `IteratorResult`). An optional [`IteratorGuard`] runs
+/// at each `IteratorNext`, after the body and before the next element (lane IMPL-UPDATEAMMOCOUNTS: an iterator whose
+/// game counterpart re-reads its source can refuse when the body changed it).
 #[non_exhaustive]
 #[derive(Clone, Default)]
 pub struct IteratorResult {
     pub out_param: usize,
     pub items: Vec<Value>,
+    pub step: Option<IteratorStep>,
     pub guard: Option<IteratorGuard>,
 }
+
+/// One incremental pull of a lazy engine iterator: returns `Ok(Some(value))` for the next yielded item, `Ok(None)`
+/// when the sequence ends, or `Err(e)` if reading the next entry fails. Called once before the loop body starts (so
+/// failures before the first yield stay write-free) and once per `IteratorNext` (after the body has run, where a
+/// `NotYet` refusal is marked `after_partial_writes`).
+pub type IteratorStep = Rc<dyn Fn(&Vm) -> Result<Option<Value>, VmError>>;
 
 /// A check run after each body of an engine iterator's loop; an error ends the loop with it.
 pub type IteratorGuard = Rc<dyn Fn(&Vm) -> Result<(), VmError>>;
 
 impl IteratorResult {
     pub fn new(out_param: usize, items: Vec<Value>) -> Self {
-        IteratorResult { out_param, items, guard: None }
+        IteratorResult { out_param, items, step: None, guard: None }
+    }
+
+    /// An incremental engine iterator that pulls one entry per loop step through `step`.
+    pub fn lazy(out_param: usize, step: IteratorStep) -> Self {
+        IteratorResult { out_param, items: Vec::new(), step: Some(step), guard: None }
     }
 
     /// The result with `guard` run after each body.
@@ -349,16 +362,20 @@ impl std::fmt::Debug for IteratorResult {
         f.debug_struct("IteratorResult")
             .field("out_param", &self.out_param)
             .field("items", &self.items)
+            .field("step", &self.step.is_some())
             .field("guard", &self.guard.is_some())
             .finish()
     }
 }
 
-/// Compares the parameter and the items; any two guards count as equal (a closure has no equality), so only whether
-/// each result has one is compared.
+/// Compares the parameter and the items; any two steps or guards count as equal (a closure has no equality), so only
+/// whether each result has one is compared.
 impl PartialEq for IteratorResult {
     fn eq(&self, other: &Self) -> bool {
-        self.out_param == other.out_param && self.items == other.items && self.guard.is_none() == other.guard.is_none()
+        self.out_param == other.out_param
+            && self.items == other.items
+            && self.step.is_none() == other.step.is_none()
+            && self.guard.is_none() == other.guard.is_none()
     }
 }
 

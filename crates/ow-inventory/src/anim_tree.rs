@@ -55,6 +55,10 @@ pub const SET_ANIM_TREE_TEMPLATE: &str = "SkeletalMeshComponent.SetAnimTreeTempl
 /// Narrow `NotYet { LayerAbsent }` for an active `CameraAnimInst` carrying a non-`None` Matinee `InterpGroupInst.Group`.
 pub const CAMERA_INTERP_GROUP: &str =
     "SkeletalMeshComponent.SetAnimTreeTemplate: terminating CameraAnimInst.InterpGroupInst with a non-None Group requires Matinee teardown";
+/// Narrow `NotYet { NotPorted }` for `AnimTree.RootMorphNodes` initialization (`NATIVE_INVENTORY_EQUIP_AND_ANIM_TREE.md`
+/// section 6.6).
+pub const MORPH_NODE_INIT: &str =
+    "SkeletalMeshComponent.SetAnimTreeTemplate: morph node initialization (RootMorphNodes) is not ported";
 /// The absent layer the registry walk names, for a world without a [`ComponentRegistry`].
 pub const REGISTRY: &str = "the engine's registry of entries that name a skeletal mesh component";
 pub const REGISTRY_LAYER: &str = "an engine-wide registry of component entries (the port holds none)";
@@ -900,21 +904,21 @@ fn install_template(vm: &mut Vm, component: ObjRef, tp: TemplatePlan) -> Result<
     };
 
     // Re-gather reachable nodes if Step 2 truncated AnimNodeSlot.Children[1..] so detached nodes are excluded from
-    // ParentNodes and AnimTickArray (section 6.4).
-    let active_nodes = if rebuilding {
-        gather_tree(vm, tree)?.nodes
+    // ParentNodes, AnimTickArray, and per-node InitAnim (section 6.4).
+    let active = if rebuilding {
+        gather_tree(vm, tree)?
     } else {
-        copies.nodes.clone()
+        copies
     };
 
     // 3. Rebuild ParentNodes unless bParentNodeArrayBuilt is already true and not rebuilding.
     let parents_built = matches!(read(vm, tree, "bParentNodeArrayBuilt")?, Some(Value::Bool(true)));
     if rebuilding || !parents_built {
         let mut parent_map: DetMap<ObjRef, Vec<Value>> = DetMap::new();
-        for &n in &active_nodes {
+        for &n in &active.nodes {
             parent_map.insert(n, Vec::new());
         }
-        for &n in &active_nodes {
+        for &n in &active.nodes {
             for ch in child_anims(vm, n)? {
                 parent_map.entry(ch).or_default().push(Value::Object(Some(n)));
             }
@@ -929,53 +933,73 @@ fn install_template(vm: &mut Vm, component: ObjRef, tp: TemplatePlan) -> Result<
         }
     }
 
-    // 4. Rebuild component.AnimTickArray: increment TickTag, walk reachable nodes in tree order, set SkelComponent /
-    //    NodeTickTag / TickArrayIndex, cache on AnimTree.AnimTickArray, and run basic InitAnim flag reset.
-    let tag = match read(vm, component, "TickTag")? {
-        Some(Value::Int(t)) => {
-            let next = t.wrapping_add(1);
-            write(vm, component, "TickTag", Value::Int(next), WHAT)?;
-            next
-        }
-        _ => 1,
+    // 4. Plan full InitAnimTree (spec sections 6.4 and 6.6) before mutating TickTag, running per-node InitAnim,
+    //    dispatching PostInitAnimTree, or marking bAnimTreeInitialised = true.
+    //    Refuse morph-node initialization (RootMorphNodes) with NotPorted before marking initialized.
+    if !active.morphs.is_empty() {
+        return Err(NotYet::not_ported(MORPH_NODE_INIT, RECORD_GAPS).into());
+    }
+    let tick_tag = match required(vm, component, "TickTag", WHAT)? {
+        Value::Int(t) => t,
+        other => return Err(bad(WHAT, format!("TickTag holds {}, not an int", other.kind_name()))),
     };
-    let mut tick_list = Vec::with_capacity(active_nodes.len());
-    for (idx, &n) in active_nodes.iter().enumerate() {
-        if read(vm, n, "SkelComponent")?.is_some() {
-            write(vm, n, "SkelComponent", Value::Object(Some(component)), WHAT)?;
+    let tag = tick_tag.wrapping_add(1);
+    for &n in &active.nodes {
+        if let Some(Value::Int(nt)) = read(vm, n, "NodeTickTag")?
+            && nt == tag
+        {
+            return Err(NotYet::not_read(
+                ow_world::world::anim_tree_copy::TAG_COLLISION,
+                ow_world::world::anim_tree_copy::RECORD,
+            )
+            .into());
         }
-        if read(vm, n, "NodeTickTag")?.is_some() {
-            write(vm, n, "NodeTickTag", Value::Int(tag), WHAT)?;
-        }
-        if read(vm, n, "TickArrayIndex")?.is_some() {
-            let idx_i32 = i32::try_from(idx).map_err(|_| bad(WHAT, "AnimTickArray index past i32"))?;
-            write(vm, n, "TickArrayIndex", Value::Int(idx_i32), WHAT)?;
-        }
-        if read(vm, n, "bRelevant")?.is_some() {
-            write(vm, n, "bRelevant", Value::Bool(false), WHAT)?;
-        }
-        if read(vm, n, "bJustBecameRelevant")?.is_some() {
-            write(vm, n, "bJustBecameRelevant", Value::Bool(false), WHAT)?;
-        }
-        tick_list.push(Value::Object(Some(n)));
     }
-    write(vm, component, "AnimTickArray", Value::array(tick_list.clone()), WHAT)?;
-    if read(vm, tree, "AnimTickArray")?.is_some() {
-        write(vm, tree, "AnimTickArray", Value::array(tick_list), WHAT)?;
-    }
+    let tree_set: DetSet<ObjRef> = active.nodes.iter().copied().collect();
+    let order = ow_world::world::anim_tree_copy::tick_order(vm, tree, &tree_set, tag)?;
+    let owner = object_of(&required(vm, component, "Owner", WHAT)?, WHAT)?;
+    // Plan per-node InitAnim via ow-world; unsupported node subclass overrides refuse with spec section 6.6's narrow
+    // NotPorted before bAnimTreeInitialised is marked true.
+    let (steps, builds) = match ow_world::world::anim_node_init::plan(vm, component, &order, owner) {
+        Ok(planned) => planned,
+        Err(VmError::NotYet(n)) if n.what.starts_with("the per-node initialisation of ") => {
+            return Err(NotYet::not_ported(n.what, RECORD_GAPS).into());
+        }
+        Err(e) => return Err(e),
+    };
+    // Plan InitTag, AnimTickRelevancyArray, AnimTickWeightsArray, MorphSets (refuses non-empty with NotPorted), and
+    // per-bone control arrays (SkelControlIndex, PostPhysSkelControlIndex, SkelControlTickArray).
+    let arrays = ow_world::world::control_arrays::plan(vm, component, tree, tick_tag, order.len())?;
 
-    // 5. Rebuild SkelControlTickArray from SkelControlLists when SkeletalMesh != None.
-    let has_mesh = match read(vm, component, "SkeletalMesh")? {
-        Some(v) => object_of(&v, WHAT)?.is_some(),
-        None => false,
-    };
-    if has_mesh && !copies.controls.is_empty() {
-        let ctrl_vals: Vec<Value> = copies.controls.iter().map(|&c| Value::Object(Some(c))).collect();
-        write(vm, component, "SkelControlTickArray", Value::array(ctrl_vals), WHAT)?;
+    // 5. Rebuild component.AnimTickArray and tree.AnimTickArray in tick order, initialize relevancy/weight arrays,
+    //    replay per-node InitAnim steps, rebuild per-bone control arrays, and record copy membership for lookups.
+    write(vm, component, "TickTag", Value::Int(tag), WHAT)?;
+    write(vm, component, "AnimTickArray", Value::array(Vec::new()), WHAT)?;
+    let list = ow_world::world::anim_tree_copy::build_tick_list(vm, component, tree, tag)?;
+    let tick_vals: Vec<Value> = list.iter().map(|&n| Value::Object(Some(n))).collect();
+    write(vm, tree, "AnimTickArray", Value::array(tick_vals.clone()), WHAT)?;
+    write(vm, component, "AnimTickArray", Value::array(tick_vals), WHAT)?;
+    if list != order {
+        return Err(bad(WHAT, "the built tick list differs from the planned one"));
     }
+    ow_world::world::control_arrays::write_init(vm, component, &arrays)?;
+    use ow_world::world::anim_node_init::{Step, write_head, write_tail};
+    for step in &steps {
+        match *step {
+            Step::Tick(n) => {
+                write(vm, n, "SkelComponent", Value::Object(Some(component)), WHAT)?;
+                write(vm, n, "NodeTickTag", Value::Int(tag), WHAT)?;
+            }
+            Step::Child(n) => write(vm, n, "SkelComponent", Value::Object(Some(component)), WHAT)?,
+            Step::Head(n, b) => write_head(vm, component, n, b.map(|i| &builds[i]))?,
+            Step::Tail(n) => write_tail(vm, component, n)?,
+        }
+    }
+    ow_world::world::control_arrays::write_arrays(vm, component, &arrays, |c| c)?;
+    ow_world::world::tree_lookup::record_copy(vm, tree, active.nodes.iter().chain(&active.controls).copied())?;
 
     // 6. Dispatch Owner.PostInitAnimTree(component) when Owner != None (section 6.4 step 6).
-    if let Some(owner) = object_of(&required(vm, component, "Owner", WHAT)?, WHAT)? {
+    if let Some(owner) = owner {
         let (class, state) = {
             let x = vm.space.heap.get(owner)?;
             (x.class, x.state)

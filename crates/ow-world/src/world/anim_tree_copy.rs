@@ -800,7 +800,7 @@ fn copy(vm: &mut Vm, component: ObjRef, plan: &Plan) -> Result<(ObjRef, DetMap<O
 /// `tree` counts as listed once this walk lists it (its copy's tag is `next_tag` only then: the tag collision check
 /// rules out an earlier match); a parent outside `tree` is not copied, so the writes read its own tag, and it counts as
 /// listed exactly when that tag is `next_tag` (review r1 of #575, item 1).
-pub(crate) fn tick_order(vm: &Vm, root: ObjRef, tree: &DetSet<ObjRef>, next_tag: i32) -> Result<Vec<ObjRef>, VmError> {
+pub fn tick_order(vm: &Vm, root: ObjRef, tree: &DetSet<ObjRef>, next_tag: i32) -> Result<Vec<ObjRef>, VmError> {
     let mut list = vec![root];
     let mut listed = DetSet::new();
     listed.insert(root);

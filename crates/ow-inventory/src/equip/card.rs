@@ -874,42 +874,49 @@ pub fn passes_threshold(priority: f32) -> bool {
 /// - Quicksort partition (`n >= 9`), `diff = pivot - candidate` in single precision:
 ///   - left cursor advances while `!(diff > 0.0)` (skips `<= 0.0` and NaN);
 ///   - right cursor advances while `diff > 0.0` (strictly ordered; stops at NaN or `>= pivot`).
-pub fn sort_entries<T>(v: &mut [T], p: impl Fn(&T) -> f32 + Copy) {
-    let n = v.len();
-    if n <= 1 {
-        return;
-    }
-    if n <= 8 {
-        for last in (1..n).rev() {
-            let mut low = 0;
-            for i in 1..=last {
-                if p(&v[low]) - p(&v[i]) > 0.0 {
-                    low = i;
+pub fn sort_entries<T>(mut v: &mut [T], p: impl Fn(&T) -> f32 + Copy) {
+    while v.len() > 1 {
+        let n = v.len();
+        if n <= 8 {
+            for last in (1..n).rev() {
+                let mut low = 0;
+                for i in 1..=last {
+                    if p(&v[low]) - p(&v[i]) > 0.0 {
+                        low = i;
+                    }
                 }
+                v.swap(low, last);
             }
-            v.swap(low, last);
+            return;
         }
-        return;
+        v.swap(0, n / 2);
+        let pivot = p(&v[0]);
+        let (mut left, mut right) = (1, n - 1);
+        loop {
+            while left < n && !(pivot - p(&v[left]) > 0.0) {
+                left += 1;
+            }
+            while right > 0 && (pivot - p(&v[right]) > 0.0) {
+                right -= 1;
+            }
+            if left >= right {
+                break;
+            }
+            v.swap(left, right);
+        }
+        v.swap(0, right);
+        let (before, after) = v.split_at_mut(left);
+        let left_part = &mut before[..right];
+        // Recurse only on the smaller partition and loop on the larger one so stack depth stays O(log n) even on
+        // pathological inputs such as all-NaN slices (where left == n and right == n - 1).
+        if left_part.len() < after.len() {
+            sort_entries(left_part, p);
+            v = after;
+        } else {
+            sort_entries(after, p);
+            v = left_part;
+        }
     }
-    v.swap(0, n / 2);
-    let pivot = p(&v[0]);
-    let (mut left, mut right) = (1, n - 1);
-    loop {
-        while left < n && !(pivot - p(&v[left]) > 0.0) {
-            left += 1;
-        }
-        while right > 0 && (pivot - p(&v[right]) > 0.0) {
-            right -= 1;
-        }
-        if left >= right {
-            break;
-        }
-        v.swap(left, right);
-    }
-    v.swap(0, right);
-    let (before, after) = v.split_at_mut(left);
-    sort_entries(&mut before[..right], p);
-    sort_entries(after, p);
 }
 
 /// The value V of an entry with record `r` and base value `b` (body note section 3.3, step 2), in single precision:
