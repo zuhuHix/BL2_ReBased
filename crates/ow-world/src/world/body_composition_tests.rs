@@ -1193,19 +1193,60 @@ fn a_made_component_passes_the_rendering_hooks_when_none_acts() {
     assert_eq!(entries(&e, p).len(), 2, "switches and custom entries still write");
 }
 
-/// Review r1 of #542, item 7: the wrapper's root-motion check runs after the build's preflight succeeds and before any
-/// write; with a component the build refuses first.
+/// Review r1 of #542, item 7 & `NATIVE_WORLD_PAWN_MESHES_ONLINE_MISSION_NUMBERS_GAPS.md` §2.2 (PM3a/PM3b):
+/// - `UseRootMotion` writes `Pawn.Mesh.RootMotionMode = 3` (`RMM_Accel`) and `UseRootRotation` writes
+///   `Pawn.Mesh.RootMotionRotationMode = 1` (`RMRM_RotateActor`) after the body-composition build commits;
+/// - a missing/`None` `Pawn.Mesh` (or unloaded `Mesh`) refuses before the build's first write (write-free);
+/// - with a component whose own preflight refuses (`stop_at_light`), the build's preflight still comes first.
 #[test]
 fn the_root_motion_check_follows_the_preflight() {
+    // 1. Missing/None Mesh with UseRootMotion refuses write-free BEFORE body_composition writes anything.
     let mut e = env();
     let s = attachment(&mut e, A { ty: SWITCH, ..A::default() });
     let p = pawn_with(&mut e, vec![s]);
     let Value::Object(Some(body)) = prop(&e.vm, p, "BodyClass") else { panic!() };
     put(&mut e.vm, body, "UseRootMotion", Value::Bool(true));
-    let (missing, what) = refused(&mut e, p);
-    assert_eq!(missing, Missing::NotRead);
-    assert_eq!(what, crate::world::pawn_meshes::ROOT_MOTION);
+    let before = e.vm.space.heap.committed_writes();
+    let err = run(&mut e, p).unwrap_err();
+    assert!(matches!(err, VmError::Script { .. }), "None Mesh must fail with Script error, got {err:?}");
+    assert_eq!(e.vm.space.heap.committed_writes(), before, "write-free on None Mesh");
 
+    // 2. Non-resident Mesh (short slots) with UseRootRotation refuses NotPorted write-free BEFORE any write.
+    let rm_mesh_cls = class(&mut e.vm, "Test.RootMotionSkelMesh", e.skeletal, &[
+        ("RootMotionMode", PropKind::Byte { enum_: None }),
+        ("RootMotionRotationMode", PropKind::Byte { enum_: None }),
+    ]);
+    let cold_mesh = make(&mut e.vm, rm_mesh_cls, "ColdMesh");
+    e.vm.space.heap.get_mut(cold_mesh).unwrap().slots.clear();
+    put(&mut e.vm, p, "Mesh", Value::Object(Some(cold_mesh)));
+    put(&mut e.vm, body, "UseRootMotion", Value::Bool(false));
+    put(&mut e.vm, body, "UseRootRotation", Value::Bool(true));
+    let before = e.vm.space.heap.committed_writes();
+    let (missing, _) = refused(&mut e, p);
+    assert_eq!(missing, Missing::NotPorted);
+    assert_eq!(e.vm.space.heap.committed_writes(), before, "write-free on unloaded Mesh");
+
+    // 3. Resident Mesh declaring byte RootMotionMode & RootMotionRotationMode receives exact writes (3 and 1).
+    let live_mesh = make(&mut e.vm, rm_mesh_cls, "LiveMesh");
+    put(&mut e.vm, p, "Mesh", Value::Object(Some(live_mesh)));
+    put(&mut e.vm, body, "UseRootMotion", Value::Bool(true));
+    put(&mut e.vm, body, "UseRootRotation", Value::Bool(false));
+    run(&mut e, p).unwrap();
+    assert_eq!(prop(&e.vm, live_mesh, "RootMotionMode"), Value::Byte(crate::world::pawn_meshes::RMM_ACCEL));
+    assert_eq!(prop(&e.vm, live_mesh, "RootMotionRotationMode"), Value::Byte(0));
+
+    let s2 = attachment(&mut e, A { ty: SWITCH, ..A::default() });
+    let p2 = pawn_with(&mut e, vec![s2]);
+    let Value::Object(Some(body2)) = prop(&e.vm, p2, "BodyClass") else { panic!() };
+    let live_mesh2 = make(&mut e.vm, rm_mesh_cls, "LiveMesh2");
+    put(&mut e.vm, p2, "Mesh", Value::Object(Some(live_mesh2)));
+    put(&mut e.vm, body2, "UseRootMotion", Value::Bool(true));
+    put(&mut e.vm, body2, "UseRootRotation", Value::Bool(true));
+    run(&mut e, p2).unwrap();
+    assert_eq!(prop(&e.vm, live_mesh2, "RootMotionMode"), Value::Byte(crate::world::pawn_meshes::RMM_ACCEL));
+    assert_eq!(prop(&e.vm, live_mesh2, "RootMotionRotationMode"), Value::Byte(crate::world::pawn_meshes::RMRM_ROTATE_ACTOR));
+
+    // 4. Build preflight still runs BEFORE root-motion preflight.
     let mut e = env();
     let skel = make(&mut e.vm, e.skeletal, "Skel_Template");
     let a = attachment(&mut e, A { template: Some(skel), ..A::default() });
