@@ -475,16 +475,16 @@ fn bind_add_modifier_works_in_off_and_keeps_refusal_prefix_by_counters() {
     assert_eq!(x.marks(), before_empty);
     // Calling bind_add_modifier a second time keeps the first binding (first-wins).
     bind_add_modifier(&mut x.vm).unwrap();
-    // Unregistered resolver class in ValueResolverChain -> NotRead, no partial-writes prefix, zero writes.
+    // Unregistered resolver class in ValueResolverChain -> NotPorted, no partial-writes prefix, zero writes.
     let unknown_resolver = x.make("Core.Object");
     x.set(def, "ValueResolverChain", Value::array(vec![Value::Object(Some(unknown_resolver))]));
     let before_refusal = x.marks();
     match x.vm.call(f, Some(def), vec![Value::Object(Some(ctx)), Value::Object(Some(modifier)), Value::Bool(false)]) {
         Err(VmError::NotYet(n)) => {
-            assert_eq!(n.missing, Missing::NotRead);
+            assert_eq!(n.missing, Missing::NotPorted);
             assert!(!n.what.starts_with(PARTIAL_WRITES_PREFIX), "no partial-writes prefix when nothing wrote: {n}");
         }
-        other => panic!("expected NotRead, got {other:?}"),
+        other => panic!("expected NotPorted, got {other:?}"),
     }
     assert_eq!(x.marks(), before_refusal);
     // Non-object Context -> VmError::Script, zero writes.
