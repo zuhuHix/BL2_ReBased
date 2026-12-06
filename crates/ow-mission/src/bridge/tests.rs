@@ -3259,7 +3259,12 @@ fn place_marcus_mind_plan_refusal_marks_partial_writes_and_makes_no_mind() {
     let err = s.place_marcus(vm, &name, MARCUS_PAWN).unwrap_err();
     match err {
         BehaviorError::Vm(VmError::NotYet(n)) => {
-            assert_eq!(n.missing, ow_core::Missing::NotRead);
+            // `NotRead` before #976; `NotPorted` once #976 lands.
+            assert!(
+                matches!(n.missing, ow_core::Missing::NotRead | ow_core::Missing::NotPorted),
+                "expected NotRead or NotPorted, got {:?}",
+                n.missing
+            );
             assert!(
                 n.what.starts_with(ow_core::notyet::PARTIAL_WRITES_PREFIX),
                 "expected partial-writes prefix after director writes, got: {}",
