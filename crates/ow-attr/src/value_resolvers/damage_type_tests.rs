@@ -454,7 +454,7 @@ fn slotless_resolvers_and_contexts_keep_their_refusals() {
             let mut cx = EvalCx::new(&mut fx.w);
             let (missing, what) = not_yet(DamageType.value(&sys, r, ctx, 0.0, &mut cx).unwrap_err());
             if with_store {
-                assert_eq!(missing, Missing::NotRead, "{case}");
+                assert_eq!(missing, Missing::NotPorted, "{case}");
                 assert!(what.contains("stays a stand-in the definition store does not load"), "{case}: {what}");
             } else {
                 assert_eq!(missing, Missing::LayerAbsent("ow-defs"), "{case}: {what}");
