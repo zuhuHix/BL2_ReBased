@@ -40,7 +40,7 @@
 
 use std::rc::Rc;
 
-use ow_core::{NotYet, ObjectPath};
+use ow_core::{NotYet, ObjectPath, ParityMode};
 use ow_object::heap::{Object, Origin};
 use ow_object::ids::{ClassId, ObjRef};
 use ow_object::layout::PropKind;
@@ -92,8 +92,24 @@ fn is_resident(vm: &Vm, o: ObjRef) -> Result<bool, VmError> {
 }
 
 /// Whether `o` is marked pending-kill (`destroyed` or scalar `bDeleteMe == true`; `NATIVE_CLASS_ROUTE_GAPS.md` §1.1).
-fn is_pending_kill(vm: &Vm, o: ObjRef) -> bool {
-    is_resident(vm, o).unwrap_or(false) && crate::actors::is_destroyed(&vm.space, o).unwrap_or(false)
+/// Refuses with typed `NotRead` in `ParityMode::Off` when `bDeleteMe` was skipped (directly or inherited) on decode.
+fn is_pending_kill(vm: &Vm, o: ObjRef, what: &str) -> Result<bool, VmError> {
+    if !is_resident(vm, o)? {
+        return Ok(false);
+    }
+    if vm.parity == ParityMode::Off {
+        let class = vm.space.heap.get(o)?.class;
+        if let Some(p) = vm.space.prop(class, "bDeleteMe")
+            && vm.defs.is_skipped_or_inherited(&vm.space, o, p)
+        {
+            return Err(NotYet::not_read(
+                format!("{what}: bDeleteMe on {} was skipped when decoded", ow_attr::eval::class_path(&vm.space, o)),
+                GAPS_RECORD,
+            )
+            .into());
+        }
+    }
+    Ok(crate::actors::is_destroyed(&vm.space, o)?)
 }
 
 /// Strips an optional UE3 `Class'...'` wrapper around an object path.
@@ -171,7 +187,7 @@ fn get_definition(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     if !name.contains('.') {
         // Bare object name: in-memory ANY_PACKAGE scan of live IsA(class) objects (newest wins);
         // neither Step 2 nor Step 3 can load a bare-name GBXDefinition from disk.
-        return Ok(Value::Object(in_memory_bare(c.vm, name, class)));
+        return Ok(Value::Object(in_memory_bare(c.vm, name, class)?));
     }
     // Step 1: live IsA(class) object already in memory at that qualified path.
     if let Some(o) = in_memory_qualified(c.vm, name, class)? {
@@ -208,14 +224,13 @@ fn get_definition(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
 /// Bare-name in-memory lookup (`StaticFindObject` with `ANY_PACKAGE`, `ExactClass=false`):
 /// scans live, non-pending-kill `IsA(class)` instances in reverse allocation order (newest wins), skipping
 /// unloaded/failed handles.
-fn in_memory_bare(vm: &Vm, bare_name: &str, class: ClassId) -> Option<ObjRef> {
+fn in_memory_bare(vm: &Vm, bare_name: &str, class: ClassId) -> Result<Option<ObjRef>, VmError> {
     let candidates: Vec<ObjRef> = vm
         .space
         .live(class)
         .filter(|&o| {
             !vm.defs.is_unloaded(&vm.space, o)
                 && !vm.defs.is_failed(&vm.space, o)
-                && !is_pending_kill(vm, o)
                 && vm
                     .space
                     .heap
@@ -223,7 +238,12 @@ fn in_memory_bare(vm: &Vm, bare_name: &str, class: ClassId) -> Option<ObjRef> {
                     .is_ok_and(|x| vm.space.names.text(x.name).eq_ignore_ascii_case(bare_name))
         })
         .collect();
-    candidates.into_iter().rev().next()
+    for o in candidates.into_iter().rev() {
+        if !is_pending_kill(vm, o, GET_DEFINITION)? {
+            return Ok(Some(o));
+        }
+    }
+    Ok(None)
 }
 
 /// Whether `x` is a top-level object with no `Outer` (not a packaged export/resource or class default, which have
@@ -248,7 +268,6 @@ fn in_memory_qualified(vm: &mut Vm, path: &str, class: ClassId) -> Result<Option
         .filter(|&o| {
             !vm.defs.is_unloaded(&vm.space, o)
                 && !vm.defs.is_failed(&vm.space, o)
-                && !is_pending_kill(vm, o)
                 && vm.space.heap.get(o).is_ok_and(|x| {
                     !is_top_level(x) && vm.space.names.text(x.name).eq_ignore_ascii_case(leaf)
                 })
@@ -256,6 +275,9 @@ fn in_memory_qualified(vm: &mut Vm, path: &str, class: ClassId) -> Result<Option
         .collect();
     let mut unnamed = false;
     for o in candidates.into_iter().rev() {
+        if is_pending_kill(vm, o, GET_DEFINITION)? {
+            continue;
+        }
         match path_name(vm, o) {
             Ok(full) if full.eq_ignore_ascii_case(path) => return Ok(Some(o)),
             Ok(_) => continue,
@@ -293,13 +315,17 @@ fn in_memory_top_level(vm: &Vm, me: ObjRef, bare_name: &str) -> Result<Option<Ob
         .filter(|&o| {
             !vm.defs.is_unloaded(&vm.space, o)
                 && !vm.defs.is_failed(&vm.space, o)
-                && !is_pending_kill(vm, o)
                 && vm.space.heap.get(o).is_ok_and(|x| {
                     is_top_level(x) && vm.space.names.text(x.name).eq_ignore_ascii_case(bare_name)
                 })
         })
         .collect();
-    Ok(candidates.into_iter().rev().next())
+    for o in candidates.into_iter().rev() {
+        if !is_pending_kill(vm, o, LOAD_ASYNC)? {
+            return Ok(Some(o));
+        }
+    }
+    Ok(None)
 }
 
 /// Resolves `GearboxFramework.IStreamingDataEvent` into a defined `ClassId` without loading class code (so a cold
@@ -417,7 +443,19 @@ fn load_async(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
         let obj = c.vm.space.heap.get(target)?;
         (obj.class, obj.state)
     };
-    let Some(f) = c.vm.find_method(target_class, REPORT, target_state)? else {
+    let loads_before = c.vm.class_code_loads();
+    let writes_before = c.vm.space.heap.committed_writes();
+    let f = match c.vm.find_loaded_method(target_class, REPORT, target_state) {
+        Some(found) => found,
+        None => match c.vm.find_method(target_class, REPORT, target_state) {
+            Ok(found) => found,
+            Err(VmError::NotYet(n)) if c.vm.class_code_loads() != loads_before => {
+                return Err(n.after_partial_writes().into());
+            }
+            Err(e) => return Err(e),
+        },
+    };
+    let Some(f) = f else {
         return Err(bad(
             LOAD_ASYNC,
             "the IStreamingDataEvent target has no RunStreamingDataEvent",
@@ -473,8 +511,24 @@ fn load_async(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
         }
         args.push(checked_zero_value(c.vm, &p.kind, LOAD_ASYNC)?);
     }
-    c.vm.call(f, Some(target), args)?;
-    Ok(Value::None)
+    if let Err(e) = c.vm.check_call(f, args.clone()) {
+        return match e {
+            VmError::NotYet(n) if c.vm.class_code_loads() != loads_before => {
+                Err(n.after_partial_writes().into())
+            }
+            other => Err(other),
+        };
+    }
+    match c.vm.call(f, Some(target), args) {
+        Ok(_) => Ok(Value::None),
+        Err(VmError::NotYet(n))
+            if c.vm.class_code_loads() != loads_before
+                || c.vm.space.heap.committed_writes() != writes_before =>
+        {
+            Err(n.after_partial_writes().into())
+        }
+        Err(e) => Err(e),
+    }
 }
 
 fn check_struct_defined(

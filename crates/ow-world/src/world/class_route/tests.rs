@@ -997,3 +997,85 @@ fn run_streaming_data_event_rejects_non_scalar_trailing_param_write_free() {
     );
     assert_eq!(x.vm.space.heap.committed_writes(), before_writes);
 }
+
+/// Pre-Sol hardening (PR #939): direct and inherited skipped-decode tags (`DefStore::is_skipped_or_inherited`) on
+/// `bDeleteMe` refuse write-free with typed `NotRead` in `in_memory_bare` (while a clean child override succeeds).
+#[test]
+fn pre_sol_hardening_skipped_bdeleteme_refuses_not_read() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use ow_package::testkit::Export;
+    use ow_package::testkit::reflect::Declarations;
+
+    static SKIP_N: AtomicU32 = AtomicU32::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "ow_class_route_skip_{}_{}",
+        std::process::id(),
+        SKIP_N.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let core_pkg = {
+        let mut d = Declarations::new(&[]);
+        let obj = d.cls("Object", 0);
+        d.default_object(obj, "Object");
+        d.build()
+    };
+    let gbx_pkg = {
+        let mut d = Declarations::new(&["Bool"]);
+        let core_imp = d.p.add_import("Core", "Package", 0, "Core");
+        let obj_imp = d.p.add_import("Core", "Class", core_imp, "Object");
+        let def_cls = d.cls("GBXDefinition", obj_imp);
+        d.prop("Bool", def_cls, "bDeleteMe", 0);
+        d.default_object(def_cls, "GBXDefinition");
+        let none = d.none;
+
+        let mut arch_body = 0i32.to_le_bytes().to_vec();
+        // Type mismatch (`IntProperty` for declared `BoolProperty`) causes DefStore to skip bDeleteMe.
+        arch_body.extend(d.p.tag("bDeleteMe", "IntProperty", &1i32.to_le_bytes()));
+        arch_body.extend_from_slice(&none);
+        let arch_idx = d.p.add_export(def_cls, "ArchSkippedDef", arch_body);
+
+        let mut inh_body = 0i32.to_le_bytes().to_vec();
+        inh_body.extend_from_slice(&none);
+        let mut inh = Export::new(def_cls, "ChildInheritedDef", inh_body);
+        inh.archetype = arch_idx;
+        d.p.add_export_with(inh);
+
+        let mut clean_body = 0i32.to_le_bytes().to_vec();
+        clean_body.extend(d.p.bool_tag("bDeleteMe", false));
+        clean_body.extend_from_slice(&none);
+        let mut clean = Export::new(def_cls, "ChildCleanDef", clean_body);
+        clean.archetype = arch_idx;
+        d.p.add_export_with(clean);
+
+        d.build()
+    };
+    std::fs::write(dir.join("Core.upk"), core_pkg).unwrap();
+    std::fs::write(dir.join("GearboxFramework.upk"), gbx_pkg).unwrap();
+
+    let defs = DefStore::open(dir.clone(), IdentityPolicy::FirstInScanOrder, ParityMode::Off).unwrap();
+    let mut vm = Vm::new(
+        ObjectSpace::new(),
+        defs,
+        Rc::new(AttributeSystem::new_empty()),
+        ParityMode::Off,
+    );
+    let _direct = vm.defs.find(&mut vm.space, &ObjectPath::parse("GearboxFramework.ArchSkippedDef").unwrap()).unwrap().unwrap();
+    let _inherited = vm.defs.find(&mut vm.space, &ObjectPath::parse("GearboxFramework.ChildInheritedDef").unwrap()).unwrap().unwrap();
+    let clean = vm.defs.find(&mut vm.space, &ObjectPath::parse("GearboxFramework.ChildCleanDef").unwrap()).unwrap().unwrap();
+    let def_cls = vm.space.heap.get(clean).unwrap().class;
+
+    for (label, name) in [("direct skipped", "ArchSkippedDef"), ("inherited skipped", "ChildInheritedDef")] {
+        match in_memory_bare(&vm, name, def_cls) {
+            Err(VmError::NotYet(n)) => {
+                assert_eq!(n.missing, Missing::NotRead, "{label}: {n:?}");
+                assert!(n.what.contains("bDeleteMe"), "{label}: {n:?}");
+            }
+            other => panic!("{label}: expected NotRead, got {other:?}"),
+        }
+    }
+    assert_eq!(in_memory_bare(&vm, "ChildCleanDef", def_cls).unwrap(), Some(clean));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
