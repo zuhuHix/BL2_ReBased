@@ -4236,8 +4236,14 @@ fn the_route_natives_answer_what_the_note_settles() {
     let pawn = make(vm, "ToyRoute.ToyRoutePawn");
     let component = make(vm, "ToyRoute.ToySMComponent");
     set(vm, pawn, "SMComponent", Value::Object(Some(component))).unwrap();
-    let refused = set_default_physics(vm, pawn).unwrap_err();
-    assert!(matches!(&refused, VmError::NotYet(n) if n.missing == ow_core::Missing::NotRead), "{refused}");
+    // Missing archetype is an exact no-op (NATIVE_GAMEPLAY_BALANCE_SKILLS_AND_VM_GAPS.md §3.1).
+    set_default_physics(vm, pawn).unwrap();
+    // With an archetype recorded, going past the gates reaches default_physics (which reads `Physics`),
+    // while `bIsDead` still exits early before touching `past_the_gates`.
+    let arch = make(vm, "ToyRoute.ToyRoutePawn");
+    crate::hit::with_state(vm, |s| s.archetypes.insert(pawn, arch)).unwrap();
+    let past_gates = set_default_physics(vm, pawn).unwrap_err();
+    assert!(matches!(&past_gates, VmError::Script { .. }), "{past_gates}");
     set(vm, pawn, "bIsDead", Value::Bool(true)).unwrap();
     set_default_physics(vm, pawn).unwrap();
     let player = make(vm, "WillowGame.WillowPlayerPawn");
@@ -4338,10 +4344,14 @@ fn a_pawn_in_its_spawn_move_keeps_its_physics() {
         pawn
     };
     let spawning = with_move(vm, "WillowGame.SpecialMove_Spawned");
+    let arch_s = make(vm, "ToyRoute.ToyRoutePawn");
+    crate::hit::with_state(vm, |s| s.archetypes.insert(spawning, arch_s)).unwrap();
     set_default_physics(vm, spawning).unwrap();
     let other = with_move(vm, "ToyRoute.ToyOtherMove");
-    let refused = set_default_physics(vm, other).unwrap_err();
-    assert!(matches!(&refused, VmError::NotYet(n) if n.missing == ow_core::Missing::NotRead), "{refused}");
+    let arch_o = make(vm, "ToyRoute.ToyRoutePawn");
+    crate::hit::with_state(vm, |s| s.archetypes.insert(other, arch_o)).unwrap();
+    let past_gates = set_default_physics(vm, other).unwrap_err();
+    assert!(matches!(&past_gates, VmError::Script { .. }), "{past_gates}");
 }
 
 /// NATIVE_LINKS_13_14.md section 8, test 2 (lane IMPL-LINKS-13-14, the hub's rulings on #796): the Off AI adopt sets
