@@ -16,6 +16,15 @@ AI-assisted (Antigravity). Lane `IMPL-MAYA-ACTION-SKILL-TAIL`, clean-room implem
     - Updated completion callbacks to treat missing `CallbackName` as a silent no-op and zero-fill arbitrary parameter frames while writing `bInterrupted` into every non-return `Bool` `bInterrupted` parameter; reclassified missing definition script events on loaded classes to `VmError::Script`; added `ClientStarted` `out SMData` write-back into `CurrentSMData` before checking `duration <= 0.0`.
     - Separated `Owner` (`Role` checks and server-forward guards) from `SMI` (`GetSMDToPlay`, `IsLocalAuthority`, `AuthorityCanPlay`, `SetReplicatedSMData`, events, default callback) across `Play` and `Queue`; `Play` with `Owner == None` empties `SMDQueue` after gates pass and returns `0.0` without mutating `CurrentSMData`; `Queue` with `Owner == None` refuses write-free with `VmError::Script`, and `Queue` with `Owner.Role < ROLE_Authority` refuses with `NotYet { NotPorted }`.
     - Kept `special_move::register` untouched so concurrent `SpecialMoveBound` work (`#885`) merges cleanly.
+  - **Pre-Sol hardening (`ParityMode::Off` only; `ParityMode::Reference` unchanged):**
+    - Merged `origin/main` cleanly to bring in `DefStore::is_skipped_or_inherited`, and wired it to write-free
+      `NotYet { NotRead }` across Off semantic property reads in `flag_expression.rs` (`field`, `may_need_store`,
+      `resolve_flag_property`) and `special_move.rs` (`need`, `get`, `loaded_field`, `record_preflight`,
+      `write_record`), plus undefined class-stub guards (`!layout.is_defined()`).
+    - Extended `flag_expression::register`'s `after_partial_writes` check and `special_move::loaded_method`'s
+      load-free guard to include `Vm::class_code_loads()`.
+    - Added synthetic direct + inherited skipped-property regression tests in `flag_expression_tests.rs` and
+      `special_move_tests.rs`.
 - **Verification & status:**
   - Every rule above is **UNVERIFIED in the running game** until confirmed by the `bl-sdk` plan in `NATIVE_MAYA_ACTION_SKILL_TAIL.md` §5.
   - Verified with synthetic unit tests (`AGENTS.md` rule 9), `cargo build --workspace`, `cargo test --workspace`, `python tests/crate_edges_test.py`, cooked UPK symbol cross-check (`Core.upk`, `Engine.upk`, `GearboxFramework.upk`, `WillowGame.upk` via `ow-package --exports`), and `tools/leak_gate.py`.

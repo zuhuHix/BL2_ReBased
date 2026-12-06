@@ -97,7 +97,10 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
             };
             let start = WriteCounters::of(c.vm);
             let answer = evaluate(c.vm, me, context);
-            answer.map(Value::Bool).map_err(|e| start.mark(c.vm, e))
+            answer.map(Value::Bool).map_err(|e| match e {
+                VmError::NotYet(n) if !start.still(c.vm) => n.after_partial_writes().into(),
+                other => other,
+            })
         }),
     )
 }
@@ -215,9 +218,15 @@ fn load(vm: &mut Vm, o: ObjRef) -> Result<(), VmError> {
 
 fn field(vm: &Vm, o: ObjRef, name: &str) -> Result<Value, VmError> {
     let class = vm.space.heap.get(o)?.class;
+    if vm.space.classes.get_layout(class).is_some_and(|l| !l.is_defined()) {
+        return Err(not_read(format!("{} is not defined (reading {name})", path_of(vm, o))));
+    }
     let Some(p) = vm.space.prop(class, name) else {
         return Err(script(format!("{} declares no {name}", path_of(vm, o))));
     };
+    if vm.defs.is_skipped_or_inherited(&vm.space, o, p) {
+        return Err(not_read(format!("skipped property {name} on {}", path_of(vm, o))));
+    }
     let decl = vm.space.classes.decl(p).ok_or_else(|| script(format!("{name} has no declaration")))?;
     if decl.array_dim != 1 {
         return Err(script(format!("{name} has array_dim {}, expected scalar (1)", decl.array_dim)));
@@ -673,10 +682,16 @@ fn may_need_store(vm: &Vm, definition: ObjRef) -> Result<bool, VmError> {
         return Ok(true);
     }
     let class = vm.space.heap.get(definition)?.class;
+    if vm.space.classes.get_layout(class).is_some_and(|l| !l.is_defined()) {
+        return Err(not_read(format!("{} is not defined", path_of(vm, definition))));
+    }
     for name in ["ValueResolver", "EvaluationExpression"] {
         let Some(p) = vm.space.prop(class, name) else {
             return Ok(true);
         };
+        if vm.defs.is_skipped_or_inherited(&vm.space, definition, p) {
+            return Err(not_read(format!("skipped property {name} on {}", path_of(vm, definition))));
+        }
         let Some(decl) = vm.space.classes.decl(p) else {
             return Ok(true);
         };
@@ -995,6 +1010,9 @@ fn resolve_flag_property(
         return Ok(None);
     }
     let class = vm.space.heap.get(resolved)?.class;
+    if vm.space.classes.get_layout(class).is_some_and(|l| !l.is_defined()) {
+        return Err(not_read(format!("{} is not defined (reading {prop_name})", path_of(vm, resolved))));
+    }
     let Some(prop_id) = vm.space.prop(class, &prop_name) else {
         return Ok(None);
     };
@@ -1016,6 +1034,9 @@ fn resolve_flag_property(
         return Ok(None);
     }
     load(vm, resolved)?;
+    if vm.defs.is_skipped_or_inherited(&vm.space, resolved, prop_id) {
+        return Err(not_read(format!("skipped property {prop_name} on {}", path_of(vm, resolved))));
+    }
     Ok(Some(prop_id))
 }
 

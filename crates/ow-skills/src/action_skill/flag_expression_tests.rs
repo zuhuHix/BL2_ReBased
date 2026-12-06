@@ -1748,3 +1748,65 @@ fn class_and_schema_checks_precede_load_for_expression_resolver_and_property() {
     let ev3 = x.evaluator(&[(0, Some(def3))], 1);
     assert_eq!(x.eval(ev3, Some(bad_expr)).unwrap(), false);
 }
+
+#[test]
+fn off_flag_expression_refuses_direct_and_inherited_skipped_properties_write_free() {
+    use ow_core::ObjectPath;
+    use ow_defs::identity::IdentityPolicy;
+
+    let mut t = ScriptToy::with_imports(&["Class", "ByteProperty", "IntProperty", "ArrayProperty", "StructProperty", "ScriptStruct"]);
+    let object = t.class("Object", 0);
+    let evaluator = t.class("FlagExpressionEvaluator", object);
+    let cond = ow_package::testkit::reflect::toy_struct(&mut t, evaluator, "FlagEvalConditional", None);
+    t.prop("Byte", cond, "FlagEvalType", 0, 0);
+    ow_package::testkit::reflect::toy_array_of(&mut t, evaluator, "FlagChain", "Struct", cond);
+    t.prop("Byte", evaluator, "FlagChainOperator", 0, 0);
+
+    let mut skip_body = ints(&[0]);
+    skip_body.extend(t.p.int_tag("FlagChainOperator", 1));
+    skip_body.extend_from_slice(&t.none);
+    let skip_idx = t.p.add_export_with(Export::new(evaluator, "SkippedEval", skip_body));
+
+    let mut child_body = ints(&[0]);
+    child_body.extend_from_slice(&t.none);
+    let mut child_exp = Export::new(evaluator, "ChildSkippedEval", child_body);
+    child_exp.archetype = skip_idx;
+    t.p.add_export_with(child_exp);
+
+    let pkg = t.build();
+    let dir = std::env::temp_dir().join(format!(
+        "ow_flag_skip_{}_{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let defs = DefStore::from_synthetic(
+        &dir,
+        &[("GearboxFramework.upk", pkg.as_slice())],
+        IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+    )
+    .unwrap();
+    let mut vm = Vm::new(ObjectSpace::new(), defs, Rc::new(AttributeSystem::new_empty()), ParityMode::Off);
+    let direct = vm
+        .defs
+        .find(&mut vm.space, &ObjectPath::parse("GearboxFramework.SkippedEval").unwrap())
+        .unwrap()
+        .unwrap();
+    let child = vm
+        .defs
+        .find(&mut vm.space, &ObjectPath::parse("GearboxFramework.ChildSkippedEval").unwrap())
+        .unwrap()
+        .unwrap();
+
+    for ev in [direct, child] {
+        let before = WriteCounters::of(&vm);
+        let err = evaluate(&mut vm, Some(ev), None).unwrap_err();
+        assert!(
+            matches!(&err, VmError::NotYet(n) if n.missing == Missing::NotRead && n.what.contains("skipped property")),
+            "expected NotRead for skipped FlagChainOperator, got {err:?}"
+        );
+        assert!(before.still(&vm), "skipped property refusal must be write-free");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

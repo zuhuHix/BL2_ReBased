@@ -130,7 +130,42 @@ use ow_object::value::Value;
 use ow_vm::api::{NativeCall, NativeFn, Vm};
 use ow_vm::error::VmError;
 
-use super::{method_of, need, script_error};
+use super::{method_of, script_error};
+
+/// Reads required property `name` of `o` (loading first), refusing with `NotYet { NotRead }` if the property (or an
+/// inherited archetype/template copy) was skipped by the tag decoder.
+fn need(vm: &mut Vm, o: ObjRef, name: &str) -> Result<Value, VmError> {
+    let val = super::need(vm, o, name)?;
+    let class = vm.space.heap.get(o)?.class;
+    if let Some(p) = vm.space.prop(class, name)
+        && vm.defs.is_skipped_or_inherited(&vm.space, o, p)
+    {
+        return Err(NotYet::not_read(
+            format!("SpecialMoveComponent: skipped property {name} on {}", ow_attr::eval::class_path(&vm.space, o)),
+            RECORD_TAIL,
+        )
+        .into());
+    }
+    Ok(val)
+}
+
+/// Reads optional property `name` of `o` (loading first), refusing with `NotYet { NotRead }` if skipped.
+fn get(vm: &mut Vm, o: ObjRef, name: &str) -> Result<Option<Value>, VmError> {
+    let val = super::get(vm, o, name)?;
+    if val.is_some() {
+        let class = vm.space.heap.get(o)?.class;
+        if let Some(p) = vm.space.prop(class, name)
+            && vm.defs.is_skipped_or_inherited(&vm.space, o, p)
+        {
+            return Err(NotYet::not_read(
+                format!("SpecialMoveComponent: skipped property {name} on {}", ow_attr::eval::class_path(&vm.space, o)),
+                RECORD_TAIL,
+            )
+            .into());
+        }
+    }
+    Ok(val)
+}
 
 /// The record these natives follow.
 pub const RECORD: &str = "NATIVE_SPECIAL_MOVE_PLAY.md";
@@ -350,12 +385,12 @@ fn find_node(vm: &mut Vm, root: ObjRef, name: &str, what: &str) -> Result<Option
         }
         // A node the store has not loaded is refused before its fields are read (lane GETSMNODE-FIND-NODE-LAZY).
         sm_node_resident(vm, node)?;
-        if let Some(Value::Name(n)) = super::get(vm, node, "NodeName")?
+        if let Some(Value::Name(n)) = get(vm, node, "NodeName")?
             && vm.space.names.text(n).eq_ignore_ascii_case(name)
         {
             return Ok(Some(node));
         }
-        let children = match super::get(vm, node, "Children")? {
+        let children = match get(vm, node, "Children")? {
             Some(Value::Array(items)) => items,
             Some(other) => return Err(script_error(what, format!("Children is {}, not an array", other.kind_name()))),
             None => continue,
@@ -605,7 +640,21 @@ fn resident(vm: &Vm, o: ObjRef) -> Result<(), VmError> {
 /// Field `name` of the resident `o`, by name lookup only (no load); a class that declares none is `VmError::Script`.
 fn loaded_field(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<Value, VmError> {
     let class = vm.space.heap.get(o)?.class;
+    if vm.space.classes.get_layout(class).is_some_and(|l| !l.is_defined()) {
+        return Err(NotYet::not_read(
+            format!("{what}: class {} is not defined (reading {name})", ow_attr::eval::class_path(&vm.space, o)),
+            RECORD_TAIL,
+        )
+        .into());
+    }
     let p = vm.space.prop(class, name).ok_or_else(|| script_error(what, format!("the class declares no {name}")))?;
+    if vm.defs.is_skipped_or_inherited(&vm.space, o, p) {
+        return Err(NotYet::not_read(
+            format!("{what}: skipped property {name} on {}", ow_attr::eval::class_path(&vm.space, o)),
+            RECORD_TAIL,
+        )
+        .into());
+    }
     let decl = vm.space.classes.decl(p).ok_or_else(|| script_error(what, format!("{name} has no declaration")))?;
     if decl.array_dim != 1 {
         return Err(script_error(what, format!("{name} has array_dim {}, expected scalar (1)", decl.array_dim)));
@@ -639,11 +688,9 @@ fn loaded_method(vm: &mut Vm, o: ObjRef, name: &str) -> Result<Option<FuncId>, V
         if vm.defs.code().key_of(c).is_some() {
             continue;
         }
-        // Store loads and newly interned names only; not every class-code load (see the doc above). `Vm::class_code_loads`
-        // (#685) joins this check once on main.
-        let before = (vm.defs.load_transitions(), vm.space.names.len());
+        let before = (vm.defs.load_transitions(), vm.space.names.len(), vm.class_code_loads());
         let found = vm.find_function_if_any(&path)?;
-        if (vm.defs.load_transitions(), vm.space.names.len()) != before {
+        if (vm.defs.load_transitions(), vm.space.names.len(), vm.class_code_loads()) != before {
             return Err(script_error("SpecialMoveComponent.Play", format!("looking up {path} loaded code")));
         }
         if let Some(f) = found {
@@ -715,6 +762,13 @@ fn record_preflight(vm: &Vm, receiver: ObjRef) -> Result<Record, VmError> {
         return Err(NotYet::not_read(format!("SpecialMoveComponent: the replicated record of {path}"), RECORD_REPLICATED).into());
     }
     let replicated = vm.space.prop(class, "ReplicatedSMData").ok_or_else(|| bad("the owner declares no ReplicatedSMData".into()))?;
+    if vm.defs.is_skipped_or_inherited(&vm.space, receiver, replicated) {
+        return Err(NotYet::not_read(
+            format!("{WHAT}: skipped property ReplicatedSMData on {}", ow_attr::eval::class_path(&vm.space, receiver)),
+            RECORD_REPLICATED,
+        )
+        .into());
+    }
     let ty = match vm.space.classes.decl(replicated).map(|d| (&d.kind, d.array_dim)) {
         Some((PropKind::Struct(ty), 1)) => *ty,
         _ => return Err(bad("ReplicatedSMData is not declared as a struct".into())),
@@ -738,6 +792,13 @@ fn record_preflight(vm: &Vm, receiver: ObjRef) -> Result<Record, VmError> {
         }
     }
     let dirty = vm.space.prop(class, "bNetDirty").ok_or_else(|| bad("the owner declares no bNetDirty".into()))?;
+    if vm.defs.is_skipped_or_inherited(&vm.space, receiver, dirty) {
+        return Err(NotYet::not_read(
+            format!("{WHAT}: skipped property bNetDirty on {}", ow_attr::eval::class_path(&vm.space, receiver)),
+            RECORD_REPLICATED,
+        )
+        .into());
+    }
     if !matches!(vm.space.classes.decl(dirty).map(|d| (&d.kind, d.array_dim)), Some((PropKind::Bool, 1))) {
         return Err(bad("bNetDirty is not declared as a scalar bool".into()));
     }
@@ -749,6 +810,13 @@ fn write_record(vm: &mut Vm, record: &Record, data: &Value, what: &str) -> Resul
     let Record::Write { receiver, replicated, dirty } = *record else {
         return Ok(());
     };
+    if vm.defs.is_skipped_or_inherited(&vm.space, receiver, replicated) {
+        return Err(NotYet::not_read(
+            format!("{what}: skipped property ReplicatedSMData on {}", ow_attr::eval::class_path(&vm.space, receiver)),
+            RECORD_REPLICATED,
+        )
+        .into());
+    }
     let mut rep = vm.space.read(receiver, PropAddr::scalar(replicated))?.clone();
     for name in ["SMD", "Data", "PlayRateScale", "Duration"] {
         let v = field(vm, data, name, what)?;

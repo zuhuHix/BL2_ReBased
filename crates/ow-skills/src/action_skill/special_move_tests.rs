@@ -399,6 +399,17 @@ fn willow() -> Vec<u8> {
     let mut default = ints(&[0]);
     default.extend_from_slice(&t.none);
     t.p.add_export_with(Export::new(at, "Default__ToyMayaPawn", default));
+    // Direct + inherited skipped-property exports for `DefStore::is_skipped_or_inherited` tests.
+    let mut skipped_pawn = ints(&[0]);
+    skipped_pawn.extend(t.p.int_tag("ReplicatedSMData", 1));
+    skipped_pawn.extend(t.p.int_tag("bNetDirty", 1));
+    skipped_pawn.extend_from_slice(&t.none);
+    let skip_idx = t.p.add_export_with(Export::new(at, "SkippedMayaPawn", skipped_pawn));
+    let mut child_pawn_body = ints(&[0]);
+    child_pawn_body.extend_from_slice(&t.none);
+    let mut child_pawn = Export::new(at, "ChildSkippedMayaPawn", child_pawn_body);
+    child_pawn.archetype = skip_idx;
+    t.p.add_export_with(child_pawn);
     t.build()
 }
 
@@ -2510,4 +2521,32 @@ fn cooked_vehicle_subclass_replicated_record_and_stop_drain_depth_limit() {
         matches!(err, VmError::Script { ref message, .. } if message.contains("SMDQueue drain depth exceeded")),
         "{err:?}"
     );
+}
+
+#[test]
+fn tail_skipped_replicated_properties_refuse_write_free_direct_and_inherited() {
+    let mut x = fx(ParityMode::Off);
+    let direct = {
+        let vm = x.vm();
+        vm.defs
+            .find(&mut vm.space, &ow_core::ObjectPath::parse("WillowGame.SkippedMayaPawn").unwrap())
+            .unwrap()
+            .unwrap()
+    };
+    let child = {
+        let vm = x.vm();
+        vm.defs
+            .find(&mut vm.space, &ow_core::ObjectPath::parse("WillowGame.ChildSkippedMayaPawn").unwrap())
+            .unwrap()
+            .unwrap()
+    };
+    for pawn in [direct, child] {
+        let before = x.counters();
+        let err = record_preflight(x.vm(), pawn).unwrap_err();
+        assert!(
+            matches!(&err, VmError::NotYet(n) if n.missing == Missing::NotRead && n.what.contains("skipped property")),
+            "expected NotRead for skipped ReplicatedSMData, got {err:?}"
+        );
+        assert_eq!(x.counters(), before, "skipped property preflight must be write-free");
+    }
 }
