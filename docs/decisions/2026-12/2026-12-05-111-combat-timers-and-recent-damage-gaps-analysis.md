@@ -1,7 +1,8 @@
 ## 2026-12-05: Combat protection-timer, recent-damage dispatch, and actor-timer gaps analysis
 
-AI-assisted (Antigravity). Docs-only clean-room analyst lane `ANALYST-COMBAT-TIMERS-AND-RECENT-DAMAGE-GAPS` closing the
-14 listed literal `NotYet::not_read(...)` stops across three files on `origin/main` (`67c36a1af`):
+AI-assisted (Antigravity). Docs-only clean-room analyst lane `ANALYST-COMBAT-TIMERS-AND-RECENT-DAMAGE-GAPS` analyzing
+the 14 listed literal `NotYet::not_read(...)` stops across three files on `origin/main` (`67c36a1af`; Rust
+implementation and reclassification remain pending in follow-up implementer lanes):
 `crates/ow-combat/src/protection_timer.rs` (`L133`, `L144`, `L156`, `L201`, `L279`),
 `crates/ow-combat/src/recent_damage.rs` (`L254`, `L301`, `L306`, `L309`, `L314`), and
 `crates/ow-world/src/timers.rs` (`L212`, `L224`, `L258`, `L265`).
@@ -32,13 +33,14 @@ verification records, and hand implementation to separate clean-room implementer
    residency, return `Ok(NotifyAction::None)` at `L309`, dispatch `PlayerMaster` through the same cycle-guarded
    controller loop at `L301`, and return `VmError::Script` for non-`Controller` objects at `L306` and `L314`.
 3. **`timers.rs` (`L212`, `L224`, `L258`, `L265`):** Inspection of `Engine.Actor` timer updates confirms there is no
-   `Rate < 0.0` guard and `CallCount = trunc_i32(Count / Rate)` uses signed 32-bit float-to-int truncation toward zero
-   with signed loop check `CallCount > 0`. When `bLoop` is true and `CallCount <= 0` (either from `Rate < 0.0` or from
-   `Count / Rate >= 2147483648.0` producing `i32::MIN`), missing callbacks remove the entry silently, while found
-   callbacks still execute `Count -= (CallCount as f32) * Rate`, fire `0` callbacks, and keep the entry. Due non-loop
-   timers with `Rate < 0.0` fire once and remove unless destroyed or `Count == 0.0` afterwards. Preserve the base
-   preflight and `NotRead` refusals in `ParityMode::Reference`; in `ParityMode::Off`, remove the four `NotRead` guards
-   while keeping read-only initial target validation and tracking timer-table mutations for `after_partial_writes`.
+   `Rate < 0.0` guard (the due test is strictly `Count > Rate`) and the looping firing count uses signed 32-bit
+   truncation toward zero `trunc_i32(Count / Rate)`. For due looping entries whose truncated count is non-positive
+   (either from `Rate < 0.0` or from `Count / Rate >= 2147483648.0` producing `i32::MIN`), missing callbacks remove the
+   entry silently, while found callbacks still execute `Count -= (firings as f32) * Rate`, fire `0` callbacks, and keep
+   the entry. Due non-loop timers with `Rate < 0.0` fire once and remove unless destroyed or `Count == 0.0` afterwards.
+   Preserve the base preflight and `NotRead` refusals in `ParityMode::Reference`; in `ParityMode::Off`, remove the four
+   `NotRead` guards while keeping read-only initial target validation and tracking timer-table mutations for
+   `after_partial_writes`.
 
 ### Verification status
 

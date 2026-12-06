@@ -72,8 +72,9 @@ and real-game parity: not run (UNVERIFIED in the running game; the passing headl
 
 **ANALYST-COMBAT-TIMERS-AND-RECENT-DAMAGE-GAPS (2026-12-05, pc-hummer, docs only, on
 docs/native-combat-timers-and-recent-damage-gaps from main 67c36a1af):** AI-assisted (Antigravity). Decision
-`2026-12-05-111` and verification record `docs/verification/NATIVE_COMBAT_TIMERS_AND_RECENT_DAMAGE_GAPS.md` audit and
-close the 14 listed literal `NotYet::not_read(...)` stops across three files on `67c36a1af`:
+`2026-12-05-111` and verification record `docs/verification/NATIVE_COMBAT_TIMERS_AND_RECENT_DAMAGE_GAPS.md` analyze the
+14 listed literal `NotYet::not_read(...)` stops across three files on `67c36a1af` (docs only; Rust implementation and
+reclassification remain pending in follow-up implementer lanes):
 `crates/ow-combat/src/protection_timer.rs` (`L133`, `L144`, `L156`, `L201`, `L279`),
 `crates/ow-combat/src/recent_damage.rs` (`L254`, `L301`, `L306`, `L309`, `L314`), and
 `crates/ow-world/src/timers.rs` (`L212`, `L224`, `L258`, `L265`), plus 3 `NATIVE_INDEX.md` rows and cross-links in

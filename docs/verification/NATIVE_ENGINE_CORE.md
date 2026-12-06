@@ -5,8 +5,9 @@ words; no decompiler output, pseudo-code or listing structure is reproduced here
 running game** unless a line says how it was confirmed. Nothing in this note was confirmed in the running game.
 
 > **Read since (2026-12-05, decision `2026-12-05-111`):** [NATIVE_COMBAT_TIMERS_AND_RECENT_DAMAGE_GAPS.md](NATIVE_COMBAT_TIMERS_AND_RECENT_DAMAGE_GAPS.md)
-> section 3 closes the four listed `timers.rs` `NotRead` stops (`L212`, `L224`, `L258`, `L265`): `Engine.Actor` timer
-> update semantics for negative rates and looping timers due > `i32::MAX` times (`UNVERIFIED` in the running game).
+> section 3 analyzes the four listed `timers.rs` `NotRead` stops (`L212`, `L224`, `L258`, `L265`): `Engine.Actor` timer
+> update semantics for negative rates and looping timers due > `i32::MAX` times (implementation pending; `UNVERIFIED`
+> in the running game).
 
 Scope: the stock Core/Engine natives the script VM needs first to run gameplay script. Lane C1 owns MissionTracker, lane
 G1 loot and G2 behavior/population; where a native belongs to them it is only named. The existing VM (`src/natives_core.cpp`)
@@ -168,10 +169,12 @@ Runs once per actor tick with that tick's delta seconds (see the tick order sect
 - **Implementer checklist:** strict greater-than; loop catch-up fires several times per pass; non-loop entries disappear
   after their single firing unless the callback re-armed the same timer; clearing inside a callback removes at the next
   check without index shifts; callbacks run with zeroed arguments; the pass is stopped by actor destruction.
-- **Open:** negative rates (a negative rate makes the "due" test true on every pass, and the loop count is then the
-  integer part of a negative or infinite quotient; the code does not guard it, so a faithful port should not either, but
-  this was not traced); whether the delta handed to the actor tick has already been multiplied by `CustomTimeDilation`
-  and the world's `TimeDilation` was not located (see Open at the end).
+- **Open:** negative rates and loop-count truncation overflow were read in
+  [NATIVE_COMBAT_TIMERS_AND_RECENT_DAMAGE_GAPS.md](NATIVE_COMBAT_TIMERS_AND_RECENT_DAMAGE_GAPS.md) section 3 (decision
+  `2026-12-05-111`, `UNVERIFIED` in game): the due test is strictly `Count > Rate` (so `Count <= Rate` is not due),
+  and due looping timers with negative rates or `Count / Rate >= 2^31` compute a signed 32-bit truncated count `<= 0`
+  (firing `0` callbacks while updating `Count`); whether the delta handed to the actor tick has already been multiplied
+  by `CustomTimeDilation` and the world's `TimeDilation` remains open (see Open at the end).
 
 ### Actor tick order (authoritative actors) and where timers fit
 Read from the actor's tick routine and its authoritative branch. For an actor whose `RemoteRole` is not simulated proxy and
