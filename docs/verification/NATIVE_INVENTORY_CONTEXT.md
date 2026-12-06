@@ -7,8 +7,7 @@ the bl-sdk live reads that would confirm each rule.
 
 **Read since (2026-12-04):** [NATIVE_INVENTORY_EQUIP_AND_ANIM_TREE.md](NATIVE_INVENTORY_EQUIP_AND_ANIM_TREE.md)
 section 2 (decision `2026-12-04-42`) settles `ItemActors` with `BaseClass == None` (`Engine.Inventory`), skip cap vs
-cycles, and `AddInventory` insertion order; [NATIVE_ATTR_RESOLVER_GAPS.md](NATIVE_ATTR_RESOLVER_GAPS.md) section 2
-(decision `2026-12-04-38`) settles `EquippedInventoryAttributeContextResolver` (`IBodyPawn.GetAWillowPawn`).
+cycles, and `AddInventory` insertion order (`EquippedInventoryAttributeContextResolver` is tracked separately).
 
 Sources, in the order they were used:
 
