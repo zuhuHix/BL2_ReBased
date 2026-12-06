@@ -576,7 +576,7 @@ fn the_globals_refusal_comes_before_any_write() {
     let before = x.state();
     match x.call() {
         Err(VmError::NotYet(n)) => {
-            assert_eq!(n.missing, Missing::NotRead);
+            assert_eq!(n.missing, Missing::NotPorted);
             assert!(!ow_core::notyet::is_partial_writes(&n.what), "{n}");
         }
         other => panic!("{other:?}"),
@@ -601,7 +601,7 @@ fn a_cold_globals_definition_class_is_refused_and_stays_cold() {
     let before = x.state();
     match x.call() {
         Err(VmError::NotYet(n)) => {
-            assert_eq!(n.missing, Missing::NotRead);
+            assert_eq!(n.missing, Missing::NotPorted);
             assert!(n.what.contains("not loaded (a class load is a write)"), "{n}");
             assert!(!ow_core::notyet::is_partial_writes(&n.what), "{n}");
         }
