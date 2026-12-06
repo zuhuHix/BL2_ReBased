@@ -948,3 +948,42 @@ fn the_vm_wide_key_still_binds_every_package_and_refuses_an_overlap() {
         })
     ));
 }
+
+#[test]
+fn check_call_accepts_script_override_and_checks_step_limit() {
+    let mut fx = fixture(ParityMode::Off);
+    let vm = &mut fx.vm;
+    let f_script = vm
+        .declare_function(FunctionDecl::script(path("PackA.Widget.Overridden")))
+        .unwrap();
+
+    // Without an override, a hand-declared bytecode-less script function is refused by check_call.
+    assert!(matches!(
+        vm.check_call(f_script, vec![]),
+        Err(VmError::NotYet(ref n)) if n.missing == Missing::NotPorted
+    ));
+
+    // Once overridden via `override_script`, `check_call` follows `invoke`'s direct dispatch and succeeds.
+    vm.override_script("PackA.Widget.Overridden", native(|_| Ok(Value::Int(7))))
+        .unwrap();
+    vm.check_call(f_script, vec![]).unwrap();
+    assert_eq!(vm.call(f_script, None, vec![]).unwrap().ret, Value::Int(7));
+
+    // Top-level step_limit == 0 fails check_call with StepLimit.
+    vm.limits.step_limit = 0;
+    assert_eq!(vm.check_call(f_script, vec![]), Err(VmError::StepLimit));
+
+    // Nested check_call when the step budget is already exhausted fails with StepLimit.
+    vm.limits.step_limit = 1;
+    let f_outer = declare_ping(vm, "PackA.Widget.Outer");
+    vm.register_native_for(
+        f_outer,
+        native(move |c| {
+            // Outer consumed step 1 of 1; check_call for any nested call must report StepLimit.
+            assert_eq!(c.vm.check_call(f_script, vec![]), Err(VmError::StepLimit));
+            Ok(Value::Int(1))
+        }),
+    )
+    .unwrap();
+    assert_eq!(vm.call(f_outer, None, vec![]).unwrap().ret, Value::Int(1));
+}
