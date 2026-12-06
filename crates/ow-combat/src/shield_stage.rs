@@ -281,11 +281,33 @@ fn is_shield_pool(vm: &Vm, pool: ObjRef) -> Result<bool, VmError> {
     Ok(false)
 }
 
-fn pool_runs_post_stamp_hook(vm: &Vm, pool: Option<ObjRef>, write_pool: bool) -> Result<bool, VmError> {
-    match pool {
-        Some(p) if write_pool => Ok(scalar_bool(vm, p, "bIsAuthoritative", WHAT)? && is_shield_pool(vm, p)?),
-        _ => Ok(false),
+/// Whether `commit_shield` will actually dispatch a synchronous post-stamp callback (`ShieldPrimedStateChanged` or a
+/// custom `ShieldPostStampHookOff` hook). For the stock hook (whether installed via `ShieldPostStampHookOff` or called
+/// directly by `commit_shield`), returns `true` only when `crate::hit::pools::shield_plan` predicts a `bPrimed`
+/// transition so sub-threshold hits with no primed transition are not treated as callback-dispatching. Custom
+/// (non-stock) `ShieldPostStampHookOff` hooks are conservatively treated as able to dispatch whenever the pool write
+/// is authoritative on a `ShieldResourcePool`.
+fn pool_will_dispatch_callback(vm: &Vm, pool: Option<ObjRef>, stored_current: Option<f32>) -> Result<bool, VmError> {
+    let (Some(p), Some(stored)) = (pool, stored_current) else {
+        return Ok(false);
+    };
+    if !is_shield_pool(vm, p)? {
+        return Ok(false);
     }
+    if let Some(hook) = vm.service::<ow_world::pools::ShieldPostStampHookOff>() {
+        let hook_fn = hook
+            .try_borrow()
+            .map_err(|_| VmError::ServiceBorrowed("ShieldPostStampHookOff"))?
+            .0;
+        let stock_fn: fn(&mut Vm, ObjRef) -> Result<(), VmError> = crate::hit::pools::shield_post_stamp_hook;
+        if !std::ptr::fn_addr_eq(hook_fn, stock_fn) {
+            return Ok(true);
+        }
+    }
+    if !is_a(vm, p, "WillowGame.ShieldResourcePool")? {
+        return Ok(false);
+    }
+    Ok(crate::hit::pools::shield_plan(vm, p, Some(stored))?.is_some())
 }
 
 /// Validates [`commit_shield`]'s pool preconditions without writing or loading, and computes the exact `CurrentValue`
@@ -402,8 +424,8 @@ pub fn plan_shield(
     if let Some(p) = pool
         && shield <= 0.0
     {
-        preflight_commit(vm, p, shield)?;
-        let runs_post_stamp_hook = pool_runs_post_stamp_hook(vm, Some(p), true)?;
+        let stored_current = preflight_commit(vm, p, shield)?;
+        let runs_post_stamp_hook = pool_will_dispatch_callback(vm, Some(p), stored_current)?;
         return Ok(Some(ShieldPlan {
             pool: Some(p),
             new_value: shield,
@@ -430,14 +452,11 @@ pub fn plan_shield(
     // Shield-penetration roll (#831, section 2): on `true`, skip absorption, RecentDamage, NotifyRecentDamage, and
     // OnShieldDepleted, leave IncomingDamage unchanged, and still call SetShieldStrength(S_before) when a pool exists.
     if should_penetrate_shields(vm, source, instigator)? {
-        let write_pool = match pool {
-            Some(p) => {
-                preflight_commit(vm, p, shield)?;
-                true
-            }
-            None => false,
+        let (write_pool, stored_current) = match pool {
+            Some(p) => (true, preflight_commit(vm, p, shield)?),
+            None => (false, None),
         };
-        let runs_post_stamp_hook = pool_runs_post_stamp_hook(vm, pool, write_pool)?;
+        let runs_post_stamp_hook = pool_will_dispatch_callback(vm, pool, stored_current)?;
         return Ok(Some(ShieldPlan {
             pool,
             new_value: shield,
@@ -478,9 +497,12 @@ pub fn plan_shield(
     let new_value = finite(WHAT, "the new shield value", shield - absorbed)?;
     let carry = finite(WHAT, "the carried damage", if factor > 0.0 { (effective - absorbed) / factor } else { 0.0 })?;
     let write_pool = pool.is_some() && absorbed != 0.0;
+    let stored_current = match pool {
+        Some(p) if write_pool => preflight_commit(vm, p, new_value)?,
+        _ => None,
+    };
     let s_after = match pool {
-        Some(p) if write_pool => preflight_commit(vm, p, new_value)?.unwrap_or(shield),
-        Some(_) => shield,
+        Some(_) => stored_current.unwrap_or(shield),
         None => new_value,
     };
     // Pools derive feedback from actual stored delta `S_before - S_after` (review r1 of #834, finding 4); the
@@ -535,7 +557,7 @@ pub fn plan_shield(
     } else {
         (None, None, NotifyAction::None)
     };
-    let runs_post_stamp_hook = pool_runs_post_stamp_hook(vm, pool, write_pool)?;
+    let runs_post_stamp_hook = pool_will_dispatch_callback(vm, pool, stored_current)?;
     // Depletion is gated on requested `new_value <= 0.0` (#829, section 3), even if `MinValue > 0` clamps `s_after`
     // above 0; conversely, integer truncation storing 0 for a positive request does NOT fire depletion.
     let (depleted, depletion_input) = if new_value <= 0.0 {

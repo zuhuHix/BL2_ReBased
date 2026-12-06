@@ -897,11 +897,16 @@ fn adjust_damage_stages(
     // before committing any stage or drawing RNG (review r2 of #822, item 2).
     if vm.parity == ParityMode::Off {
         let shield_runs_hook = shield_plan.as_ref().is_some_and(|p| p.runs_post_stamp_hook);
-        // Spec §3.3 (HR2): when `commit_shield` will run a synchronous `ShieldPrimedStateChanged` callback while a
-        // matching `SeqEvent_TakeHitRegionDamage` listener with a `WorldInfo` is live, a nested hit during the
-        // callback can push `CurrentDamage` across `DamageThreshold` (requiring unported `CheckActivate`). Refuse
-        // BEFORE `commit_shield` and BEFORE `commit_protection` so no shield/protection writes or RNG draws occur.
-        if shield_runs_hook && cap_plan.as_ref().is_some_and(|p| p.has_live_kismet_with_world) {
+        // Spec §3.3 (HR2): when `commit_shield` will run a synchronous `ShieldPrimedStateChanged` (or custom)
+        // callback while any enabled `SeqEvent_TakeHitRegionDamage` listener with a `WorldInfo` exists on `victim`
+        // (independent of the outer hit's `MinDamageAmount`, damage type/definition, hit region, or `bPlayerOnly`
+        // filters, and even when `cap_plan` is `None`), a nested hit during the callback can push `CurrentDamage`
+        // across `DamageThreshold` (requiring unported `CheckActivate`). Refuse BEFORE `commit_shield` and BEFORE
+        // `commit_protection` so no shield/summary/protection writes or RNG draws occur.
+        if shield_runs_hook
+            && let Some(v) = victim
+            && crate::hit_region_cap::has_callback_reachable_kismet_with_world(vm, v)?
+        {
             return Err(NotYet::not_ported(
                 crate::hit_region_cap::KISMET,
                 crate::hit_region_cap::GAPS_RECORD,
