@@ -2805,15 +2805,23 @@ impl MissionScript {
             natives::route(vm, CONSUMER_OWNER, path, f.clone())?;
             natives::fallback(vm, CONSUMER_OWNER, path, f)?;
         }
-        const BOUND: [(&str, Body); 2] = [
-            (
+        bind(
+            vm,
+            "GearboxFramework.BehaviorHelpers.ResolveBehaviorProviderDefinitionReference",
+            self.native(
                 "GearboxFramework.BehaviorHelpers.ResolveBehaviorProviderDefinitionReference",
                 MissionScript::n_resolve_provider,
             ),
-            ("Engine.BehaviorBase.GetBehaviorContext", MissionScript::n_behavior_context),
-        ];
-        for (path, body) in BOUND {
-            bind(vm, path, self.native(path, body))?;
+        )?;
+        // `GetBehaviorContext` in Off requires ow-behavior's shared kernel resolver (`require_get_behavior_context`:
+        // idempotent with Off combat setup and zero shadows when kernel-bound, while refusing a foreign prebinding
+        // with a registration error); `ParityMode::Reference` keeps its legacy direct `MissionScript::n_behavior_context`
+        // binding untouched.
+        if vm.parity == ParityMode::Off {
+            ow_behavior::kernel::require_get_behavior_context(vm)?;
+        } else {
+            let get_ctx_path = "Engine.BehaviorBase.GetBehaviorContext";
+            bind(vm, get_ctx_path, self.native(get_ctx_path, MissionScript::n_behavior_context))?;
         }
         if self.inner.state.borrow().dialog_component.is_some() {
             // `Get` has one owner, ow-combat's (review r1 of #822, item 8): the bridge routes its body there, so a
