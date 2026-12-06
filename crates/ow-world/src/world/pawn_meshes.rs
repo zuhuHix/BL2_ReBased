@@ -106,8 +106,20 @@ fn class_path_of(vm: &Vm, o: ObjRef) -> Result<String, VmError> {
 
 fn is_non_resident(vm: &Vm, o: ObjRef) -> Result<bool, VmError> {
     let x = vm.space.heap.get(o)?;
+    let undefined = vm.space.classes.get_layout(x.class).is_none_or(|l| !l.is_defined());
     let short = vm.space.classes.get_layout(x.class).is_some_and(|l| x.slots.len() < l.slot_count() as usize);
-    Ok(short || vm.defs.is_unloaded(&vm.space, o) || vm.defs.is_failed(&vm.space, o))
+    Ok(undefined || short || vm.defs.is_unloaded(&vm.space, o) || vm.defs.is_failed(&vm.space, o))
+}
+
+fn require_not_skipped(vm: &Vm, o: ObjRef, p: PropId, name: &str) -> Result<(), VmError> {
+    if vm.defs.is_skipped_or_inherited(&vm.space, o, p) {
+        return Err(NotYet::not_read(
+            format!("{UNIT}: {}.{name} was skipped on decode (tainted default)", class_path_of(vm, o).unwrap_or_default()),
+            RECORD_GAPS,
+        )
+        .into());
+    }
+    Ok(())
 }
 
 fn scalar_prop(vm: &Vm, o: ObjRef, name: &str) -> Result<(PropId, PropKind), VmError> {
@@ -129,6 +141,7 @@ fn optional_body_flag(vm: &Vm, body: ObjRef, name: &str) -> Result<bool, VmError
     if decl.array_dim != 1 || !matches!(decl.kind, PropKind::Bool) {
         return Err(script(format!("{name} is not declared as a scalar bool")));
     }
+    require_not_skipped(vm, body, p, name)?;
     match vm.space.read(body, PropAddr::scalar(p))? {
         Value::Bool(b) => Ok(*b),
         other => Err(script(format!("{name} holds {}, not a bool", other.kind_name()))),
@@ -169,6 +182,7 @@ fn plan_root_motion(
     let (target_class, existing_mesh) = match planned_mesh_class {
         Some(cls) => (cls, None),
         None => {
+            require_not_skipped(vm, me, p_mesh, "Mesh")?;
             let mesh = match vm.space.read(me, PropAddr::scalar(p_mesh))? {
                 Value::Object(Some(m)) => *m,
                 Value::Object(None) | Value::None => {
@@ -272,6 +286,7 @@ pub fn initialize_pawn_meshes(c: &mut NativeCall<'_>) -> Result<Value, VmError> 
     if bc_decl.array_dim != 1 || !matches!(bc_decl.kind, PropKind::Object { .. }) {
         return Err(script("BodyClass is not declared as a scalar object".to_string()));
     }
+    require_not_skipped(vm, me, prop, "BodyClass")?;
     let body = match vm.space.read(me, PropAddr::scalar(prop))? {
         Value::Object(o) => *o,
         other => return Err(script(body_class_kind(other.kind_name()))),
@@ -296,6 +311,7 @@ pub fn initialize_pawn_meshes(c: &mut NativeCall<'_>) -> Result<Value, VmError> 
     if comp_decl.array_dim != 1 {
         return Err(bad()?);
     }
+    require_not_skipped(vm, body, comp, "BodyComposition")?;
     let composition = vm.space.read(body, PropAddr::scalar(comp))?;
     let Some(s) = composition.as_struct() else {
         return Err(bad()?);
@@ -326,6 +342,7 @@ pub fn initialize_pawn_meshes(c: &mut NativeCall<'_>) -> Result<Value, VmError> 
         if d.array_dim != 1 {
             return Err(script(format!("{name} has array_dim {}, expected 1", d.array_dim)));
         }
+        require_not_skipped(vm, me, p, name)?;
         Ok(vm.space.read(me, PropAddr::scalar(p))?.clone())
     };
     let inputs = crate::world::body_composition::Inputs {

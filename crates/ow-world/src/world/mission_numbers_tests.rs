@@ -1092,3 +1092,67 @@ fn playthrough_ancestry_precedes_residency_and_cyclic_focus_struct_is_rejected()
         "cyclic struct must fail as Script, got {err:?}"
     );
 }
+
+/// Skipped-on-decode properties (`WillowGameReplicationInfo.CurrentPlaythrough` direct skip,
+/// `MissionDefinition.bPlotCritical` inherited archetype skip, and `QuestAcceptGFxMovie.MissionTextList` direct skip)
+/// refuse with `NotYet { NotRead }`.
+#[test]
+fn skipped_properties_refuse_with_not_read() {
+    use ow_core::ObjectPath;
+    use ow_package::testkit::{Export, ints};
+
+    let mut s = ScriptToy::with_imports(&["Class", "IntProperty", "FloatProperty", "BoolProperty", "ObjectProperty"]);
+    let wg_pkg = s.p.add_import("Core", "Package", 0, "WillowGame");
+    let gri_cls = s.p.add_import("Core", "Class", wg_pkg, "WillowGameReplicationInfo");
+    let mis_cls = s.p.add_import("Core", "Class", wg_pkg, "MissionDefinition");
+    let mov_cls = s.p.add_import("Core", "Class", wg_pkg, "QuestAcceptGFxMovie");
+
+    // 1. Direct skip on WillowGameReplicationInfo.CurrentPlaythrough (FloatProperty for IntProperty).
+    let mut gri_body = ints(&[0]);
+    gri_body.extend(s.p.tag("CurrentPlaythrough", "FloatProperty", &1.0f32.to_le_bytes()));
+    gri_body.extend_from_slice(&s.none);
+    s.p.add_export(gri_cls, "GriSkippedPlaythrough", gri_body);
+
+    // 2. Inherited archetype skip on MissionDefinition.bPlotCritical (IntProperty for BoolProperty).
+    let mut m_arch = ints(&[0]);
+    m_arch.extend(s.p.tag("bPlotCritical", "IntProperty", &1i32.to_le_bytes()));
+    m_arch.extend_from_slice(&s.none);
+    let arch = s.p.add_export(mis_cls, "MissionArchSkippedPlot", m_arch);
+    let mut m_child = ints(&[0]);
+    m_child.extend_from_slice(&s.none);
+    let mut m_child_exp = Export::new(mis_cls, "MissionChildInheritPlot", m_child);
+    m_child_exp.archetype = arch;
+    s.p.add_export_with(m_child_exp);
+
+    // 3. Direct skip on QuestAcceptGFxMovie.MissionTextList (IntProperty for ObjectProperty).
+    let mut mov_body = ints(&[0]);
+    mov_body.extend(s.p.tag("MissionTextList", "IntProperty", &2i32.to_le_bytes()));
+    mov_body.extend_from_slice(&s.none);
+    s.p.add_export(mov_cls, "MovieSkippedList", mov_body);
+
+    let skip_bytes = s.build();
+    let mut t = toy_with(true, &[("SkipMission.upk", &skip_bytes)]);
+
+    // Case 1: skipped GRI.CurrentPlaythrough -> current_playthrough refuses write-free with NotRead.
+    let bad_gri = t.vm.defs.find(&mut t.vm.space, &ObjectPath::parse("SkipMission.GriSkippedPlaythrough").unwrap()).unwrap().unwrap();
+    let wi = t.world_info;
+    set(&mut t.vm, wi, "GRI", Value::Object(Some(bad_gri)));
+    let c0 = crate::pools::Counters::read(&t.vm);
+    let err = current_playthrough(&t.vm, t.pc).unwrap_err();
+    assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead), "CurrentPlaythrough skip: {err:?}");
+    assert!(!c0.moved(&t.vm));
+
+    // Case 2: inherited skip on MissionDefinition.bPlotCritical -> plot_critical_mission_number refuses NotRead.
+    let bad_mis = t.vm.defs.find(&mut t.vm.space, &ObjectPath::parse("SkipMission.MissionChildInheritPlot").unwrap()).unwrap().unwrap();
+    t.records(&[&[(Some(bad_mis), 1)]]);
+    let pc = t.pc;
+    let err = plot_critical_mission_number(&mut t.vm, pc, 0).unwrap_err();
+    assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead), "bPlotCritical skip: {err:?}");
+
+    // Case 3: skipped QuestAcceptGFxMovie.MissionTextList -> UpdateMissionTextList refuses write-free with NotRead.
+    let bad_mov = t.vm.defs.find(&mut t.vm.space, &ObjectPath::parse("SkipMission.MovieSkippedList").unwrap()).unwrap().unwrap();
+    let c0 = crate::pools::Counters::read(&t.vm);
+    let err = t.call(UPDATE_MISSION_TEXT_LIST, bad_mov, vec![]).unwrap_err();
+    assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead), "MissionTextList skip: {err:?}");
+    assert!(!c0.moved(&t.vm));
+}

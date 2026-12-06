@@ -5,10 +5,10 @@ AI-assisted (Antigravity). Lane `IMPL-WORLD-PAWN-MESHES-ONLINE-MISSION-NUMBERS-G
 `2026-12-05-97`) alone. No executable, `local/analysis/`, Ghidra, or REA output was read. No new dependency and no
 loosened bounds check. **Merge dependency:** docs PR `#970` (`2026-12-05-97`).
 
-- **Why:** Close all 15/15 remaining `NotRead` stops across `crates/ow-world/src/world/pawn_meshes.rs` (5),
+- **Why:** Close all 15/15 remaining rule-gap `NotRead` stops across `crates/ow-world/src/world/pawn_meshes.rs` (5),
   `crates/ow-world/src/world/online.rs` (5), and `crates/ow-world/src/world/mission_numbers.rs` (5) in `ParityMode::Off`,
-  reaching 0 remaining `NotRead` stops in all three modules while leaving `ParityMode::Reference` unchanged and adding
-  zero `native_shadows()`.
+  keeping only write-free `NotRead` guards via `DefStore::is_skipped_or_inherited` on skipped-on-decode tainted tags,
+  while leaving `ParityMode::Reference` unchanged and adding zero `native_shadows()`.
 - **What changed (`ParityMode::Off` only; `ParityMode::Reference` unchanged; every binary-derived rule is UNVERIFIED
   in the running game):**
   - `crates/ow-world/src/world/pawn_meshes.rs` & `crates/ow-world/src/world/body_composition.rs` (5/5 -> 0 `NotRead`):
@@ -32,9 +32,12 @@ loosened bounds check. **Merge dependency:** docs PR `#970` (`2026-12-05-97`).
       `OnlineSetUp.login_state` (`OnlineSubsystemSteamworks.Init`), and non-Steamworks `PlayerInterface` subclasses
       (`OnlineSubsystemSteamworks` is the sole concrete `OnlineSubsystem` in PC Borderlands 2) from `NotRead` to
       `NotPorted`.
-    - Enforced residency checks (`NotPorted`), scalar (`array_dim == 1`) + `PropKind` checks across `OnlineSubsystem`,
-      `PlayerInterface`, `LoggedInPlayerNum`, `LoggedInStatus`, `InputContextSelector`, `WorldInfo`, and `Game`, plus
-      `check_write_in` and `check_call` before `SetupInputDevices` clears `InputContextSelector`.
+    - Enforced residency checks (`NotPorted`, including undefined class stubs), scalar (`array_dim == 1`) + `PropKind`
+      checks and `DefStore::is_skipped_or_inherited` guards across `OnlineSubsystem`, `PlayerInterface`,
+      `LoggedInPlayerNum`, `LoggedInStatus`, `InputContextSelector`, `PlayerInput`, `WorldInfo`, and `Game`;
+      `SetupInputDevices` and `ServerChangeName` preflight already-loaded methods via `find_loaded_method` (+
+      `is_bound_unaudited` / `check_call`) before any cold `find_method`, and track `vm.class_code_loads()` via
+      `Counters::read` + `after_counted_writes`.
   - `crates/ow-world/src/world/mission_numbers.rs` (5/5 -> 0 `NotRead`):
     - `WillowPlayerController.GetCurrentPlaythrough`: replaced exact-class check (`CONTROLLER_OVERRIDE`) with
       `is_child_of(..., WillowPlayerController)` (`WillowPendingLevelPlayerController` is pure UnrealScript with no
@@ -47,7 +50,10 @@ loosened bounds check. **Merge dependency:** docs PR `#970` (`2026-12-05-97`).
       stage)` (`if y < -bound { -bound } else if y < bound { y } else { bound }`), handling negative bounds (`-bound >
       0.0`) and `NaN` bounds (`NaN`), with recursive `struct_layout` validation before `struct_defaults`, scalar
       (`array_dim == 1`) + `PropKind` checks, and `check_write_in` preflight before writes.
-  - Updated existing tests and added focused synthetic regression tests in `pawn_meshes_tests.rs`,
+    - Guarded semantic property reads in `pawn_meshes.rs` and `mission_numbers.rs` with `DefStore::is_skipped_or_inherited`
+      (write-free `NotYet { NotRead }`), refused undefined class stubs as non-resident (`NotPorted`), and tracked
+      `vm.class_code_loads()` in `mission_numbers::Cx`.
+    - Updated existing tests and added focused synthetic regression tests in `pawn_meshes_tests.rs`,
     `body_composition_tests.rs`, `online_tests.rs`, `mission_numbers_tests.rs`, and `crates/ow-mission/src/bridge/tests.rs`.
 - **Verification status:** Every binary-derived rule remains **UNVERIFIED** in the running game (confirmed only by
   synthetic Rust unit tests and static workspace gates; no live `bl-sdk` session was run).

@@ -96,10 +96,22 @@ pub const BASE_CHANGE_NAME: &str = "Engine.GameInfo.ChangeName";
 
 fn require_resident(vm: &Vm, o: ObjRef, what: &str) -> Result<(), VmError> {
     let x = vm.space.heap.get(o)?;
+    let undefined = vm.space.classes.get_layout(x.class).is_none_or(|l| !l.is_defined());
     let short = vm.space.classes.get_layout(x.class).is_some_and(|l| x.slots.len() < l.slot_count() as usize);
-    if short || vm.defs.is_unloaded(&vm.space, o) || vm.defs.is_failed(&vm.space, o) {
+    if undefined || short || vm.defs.is_unloaded(&vm.space, o) || vm.defs.is_failed(&vm.space, o) {
         return Err(NotYet::not_ported(
             format!("{what}: {} is not resident (a load is a write)", super::pawn_meshes::handle_path(vm, o)),
+            RECORD_GAPS,
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn require_not_skipped(vm: &Vm, o: ObjRef, p: PropId, name: &str, what: &str) -> Result<(), VmError> {
+    if vm.defs.is_skipped_or_inherited(&vm.space, o, p) {
+        return Err(NotYet::not_read(
+            format!("{what}: {}.{name} was skipped on decode (tainted default)", super::pawn_meshes::handle_path(vm, o)),
             RECORD_GAPS,
         )
         .into());
@@ -137,7 +149,7 @@ fn override_if_script(vm: &mut Vm, path: &str, f: ow_vm::api::NativeFn) -> Resul
 }
 
 /// The scalar object/interface property `name` of `o`; None when `o`'s class declares no such property or it holds None.
-fn object_prop(vm: &Vm, o: ObjRef, name: &str) -> Result<Option<ObjRef>, VmError> {
+fn object_prop(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<Option<ObjRef>, VmError> {
     let class = vm.space.heap.get(o)?.class;
     let Some(prop) = vm.space.prop(class, name) else {
         return Ok(None);
@@ -146,6 +158,7 @@ fn object_prop(vm: &Vm, o: ObjRef, name: &str) -> Result<Option<ObjRef>, VmError
     if decl.array_dim != 1 || !matches!(decl.kind, PropKind::Object { .. } | PropKind::Interface { .. }) {
         return Err(bad(&format!("{name} is not declared as a scalar object")));
     }
+    require_not_skipped(vm, o, prop, name, what)?;
     match vm.space.read(o, PropAddr::scalar(prop))? {
         Value::Object(v) | Value::Interface(v) => Ok(*v),
         Value::None => Ok(None),
@@ -153,27 +166,15 @@ fn object_prop(vm: &Vm, o: ObjRef, name: &str) -> Result<Option<ObjRef>, VmError
     }
 }
 
-/// Calls the method `name` on `o`, resolved on its class and state; a class without one is a data error.
-fn call_method(vm: &mut Vm, o: ObjRef, name: &str, args: Vec<Value>) -> Result<Value, VmError> {
-    let (class, state) = {
-        let obj = vm.space.heap.get(o)?;
-        (obj.class, obj.state)
-    };
-    let f = vm.find_method(class, name, state)?.ok_or_else(|| bad(&format!("no {name} to call")))?;
-    Ok(vm.call(f, Some(o), args)?.ret)
-}
-
 /// `WillowPlayerController.SetupInputDevices` in Off, the note's section 6.3 in order (review r1 of #479, item 1):
 /// 1. with a `WillowPlayerInput` in `PlayerInput`, its native `SetupInputDevices`. Nothing was written yet by this
-///    function, so its refusal passes unchanged;
+///    function, so its refusal passes unchanged unless a cold class-code load occurred;
 /// 2. the clear of `InputContextSelector`, in either case;
 /// 3. `UpdateInputContext`, in either case. Its refusal comes after the clear, so it is terminal here: "stopped after
 ///    partial writes: ", its kind and record kept, the clear left in place.
 fn setup_input_devices(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     let this = c.this.ok_or_else(|| bad("SetupInputDevices without a controller"))?;
     require_resident(c.vm, this, SETUP_INPUT_DEVICES)?;
-    // What the clear and step 3 need is looked up and preflighted first, before any call or write, so a controller
-    // class without them or with unwritable storage is refused unmarked (review r2 of #479, item 2).
     let (class, state) = {
         let o = c.vm.space.heap.get(this)?;
         (o.class, o.state)
@@ -182,21 +183,59 @@ fn setup_input_devices(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     if !matches!(prop_kind, PropKind::Object { .. }) {
         return Err(bad("InputContextSelector is not declared as an object"));
     }
-    let update =
-        c.vm.find_method(class, "UpdateInputContext", state)?.ok_or_else(|| bad("no UpdateInputContext to call"))?;
     c.vm.space
         .heap
         .check_write_in(&c.vm.space.classes, this, PropAddr::scalar(prop), &[], &Value::Object(None))?;
-    c.vm.check_call(update, vec![])?;
-    if let Some(input) = object_prop(c.vm, this, "PlayerInput")? {
-        let input_class = c.vm.space.heap.get(input)?.class;
+    // Preflight `UpdateInputContext` load-free when already loaded, so refusals on `InputContextSelector` or
+    // `PlayerInput` never trigger a cold class-code load of `UpdateInputContext`.
+    let loaded_update = match c.vm.find_loaded_method(class, "UpdateInputContext", state) {
+        Some(Some(f)) => {
+            c.vm.check_call(f, vec![])?;
+            Some(f)
+        }
+        Some(None) => return Err(bad("no UpdateInputContext to call")),
+        None => None,
+    };
+    let before = crate::pools::Counters::read(c.vm);
+    if let Some(input) = object_prop(c.vm, this, "PlayerInput", SETUP_INPUT_DEVICES)? {
+        let (input_class, input_state) = {
+            let obj = c.vm.space.heap.get(input)?;
+            (obj.class, obj.state)
+        };
         if descends_from(c.vm, input_class, "WillowGame.WillowPlayerInput")? {
             require_resident(c.vm, input, SETUP_INPUT_DEVICES)?;
-            call_method(c.vm, input, "SetupInputDevices", vec![])?;
+            let f_in = match c.vm.find_loaded_method(input_class, "SetupInputDevices", input_state) {
+                Some(Some(f)) if c.vm.is_bound_unaudited(f) => f,
+                Some(Some(f)) => f,
+                Some(None) => return Err(bad("no SetupInputDevices to call")),
+                None => c
+                    .vm
+                    .find_method(input_class, "SetupInputDevices", input_state)
+                    .map_err(|e| crate::pools::after_counted_writes(c.vm, before, e))?
+                    .ok_or_else(|| bad("no SetupInputDevices to call"))?,
+            };
+            c.vm.call(f_in, Some(input), vec![])
+                .map_err(|e| crate::pools::after_counted_writes(c.vm, before, e))?;
         }
     }
-    c.vm.space.write(this, PropAddr::scalar(prop), Value::Object(None))?;
-    c.vm.call(update, Some(this), vec![]).map_err(crate::pools::after_partial_writes)?;
+    let update = match loaded_update {
+        Some(f) => f,
+        None => {
+            let f = c
+                .vm
+                .find_method(class, "UpdateInputContext", state)
+                .map_err(|e| crate::pools::after_counted_writes(c.vm, before, e))?
+                .ok_or_else(|| bad("no UpdateInputContext to call"))?;
+            c.vm.check_call(f, vec![])
+                .map_err(|e| crate::pools::after_counted_writes(c.vm, before, e))?;
+            f
+        }
+    };
+    c.vm.space
+        .write(this, PropAddr::scalar(prop), Value::Object(None))
+        .map_err(|e| crate::pools::after_counted_writes(c.vm, before, e.into()))?;
+    c.vm.call(update, Some(this), vec![])
+        .map_err(|e| crate::pools::after_counted_writes(c.vm, before, e))?;
     Ok(Value::None)
 }
 
@@ -214,11 +253,11 @@ fn server_change_name(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     if name.is_empty() {
         return Ok(Value::None);
     }
-    let Some(world) = object_prop(c.vm, this, "WorldInfo")? else {
+    let Some(world) = object_prop(c.vm, this, "WorldInfo", SERVER_CHANGE_NAME)? else {
         return Ok(Value::None);
     };
     require_resident(c.vm, world, SERVER_CHANGE_NAME)?;
-    let Some(game) = object_prop(c.vm, world, "Game")? else {
+    let Some(game) = object_prop(c.vm, world, "Game", SERVER_CHANGE_NAME)? else {
         return Ok(Value::None);
     };
     require_resident(c.vm, game, SERVER_CHANGE_NAME)?;
@@ -226,10 +265,21 @@ fn server_change_name(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
         let g = c.vm.space.heap.get(game)?;
         (g.class, g.state)
     };
-    let resolved = c.vm.find_method(class, "ChangeName", state)?;
+    let args = vec![Value::Object(Some(this)), Value::Str(name), Value::Bool(true)];
+    let before = crate::pools::Counters::read(c.vm);
+    let resolved = match c.vm.find_loaded_method(class, "ChangeName", state) {
+        Some(found) => found,
+        None => c
+            .vm
+            .find_method(class, "ChangeName", state)
+            .map_err(|e| crate::pools::after_counted_writes(c.vm, before, e))?,
+    };
     match resolved {
         Some(f) => {
-            c.vm.call(f, Some(game), vec![Value::Object(Some(this)), Value::Str(name), Value::Bool(true)])?;
+            c.vm.check_call(f, args.clone())
+                .map_err(|e| crate::pools::after_counted_writes(c.vm, before, e))?;
+            c.vm.call(f, Some(game), args)
+                .map_err(|e| crate::pools::after_counted_writes(c.vm, before, e))?;
             Ok(Value::None)
         }
         None => {
@@ -345,6 +395,7 @@ pub fn subsystem(vm: &mut Vm) -> Result<Option<ObjRef>, VmError> {
     if !matches!(prop_kind, PropKind::Object { .. }) {
         return Err(bad("GameEngine.OnlineSubsystem is not declared as a scalar object"));
     }
+    require_not_skipped(vm, engine, prop, "OnlineSubsystem", GET_ONLINE_SUBSYSTEM)?;
     let sub = match vm.space.read(engine, PropAddr::scalar(prop))? {
         Value::Object(slot) => *slot,
         other => return Err(bad(&format!("GameEngine.OnlineSubsystem holds a {}, not an object", other.kind_name()))),
@@ -365,6 +416,7 @@ pub fn subsystem(vm: &mut Vm) -> Result<Option<ObjRef>, VmError> {
     if !matches!(pi_kind, PropKind::Object { .. } | PropKind::Interface { .. }) {
         return Err(bad("OnlineSubsystem.PlayerInterface is not declared as a scalar object or interface"));
     }
+    require_not_skipped(vm, s, p_pi, "PlayerInterface", GET_ONLINE_SUBSYSTEM)?;
     let receiver = match vm.space.read(s, PropAddr::scalar(p_pi))? {
         Value::Object(o) | Value::Interface(o) => *o,
         other => return Err(bad(&format!("OnlineSubsystem.PlayerInterface holds a {}", other.kind_name()))),
@@ -434,6 +486,7 @@ fn steamworks_login_status(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     if !matches!(player_kind, PropKind::Int) {
         return Err(bad("LoggedInPlayerNum is not declared as a scalar int"));
     }
+    require_not_skipped(c.vm, this, p_player, "LoggedInPlayerNum", STEAMWORKS_LOGIN_STATUS)?;
     let player = match c.vm.space.read(this, PropAddr::scalar(p_player))? {
         Value::Int(i) => *i,
         other => return Err(bad(&format!("LoggedInPlayerNum holds a {}, not an int", other.kind_name()))),
@@ -445,6 +498,7 @@ fn steamworks_login_status(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     if !matches!(status_kind, PropKind::Byte { .. }) {
         return Err(bad("LoggedInStatus is not declared as a scalar byte"));
     }
+    require_not_skipped(c.vm, this, p_status, "LoggedInStatus", STEAMWORKS_LOGIN_STATUS)?;
     match c.vm.space.read(this, PropAddr::scalar(p_status))? {
         Value::Byte(b) => Ok(Value::Byte(*b)),
         other => Err(bad(&format!("LoggedInStatus holds a {}, not a byte", other.kind_name()))),

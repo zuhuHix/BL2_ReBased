@@ -406,3 +406,110 @@ fn non_scalar_body_class_and_non_resident_receiver_refuse_write_free() {
     );
     assert_eq!(e.vm.space.heap.committed_writes(), before);
 }
+
+/// Skipped-on-decode properties (direct `BodyClass` and nested `BodyComposition.Attachments`) refuse write-free
+/// with `NotYet { NotRead }` instead of silently falling back to empty/default no-ops.
+#[test]
+fn skipped_properties_refuse_write_free_with_not_read() {
+    use ow_core::ObjectPath;
+    use ow_defs::identity::IdentityPolicy;
+    use ow_package::testkit::reflect::{toy_array_of, toy_struct};
+    use ow_package::testkit::script::{FunctionSpec, ScriptToy};
+    use ow_package::testkit::{Export, ints};
+
+    const IMP: [&str; 8] = [
+        "Class",
+        "Function",
+        "ScriptStruct",
+        "ObjectProperty",
+        "BoolProperty",
+        "IntProperty",
+        "StructProperty",
+        "ArrayProperty",
+    ];
+    const NATIVE_F: u32 = 0x400 | 0x20000;
+
+    let mut eng = ScriptToy::with_imports(&IMP);
+    let obj = eng.class("Object", 0);
+    let _helper = eng.class("InstanceDataHelper", obj);
+    let eng_bytes = eng.build();
+
+    let mut wg = ScriptToy::with_imports(&IMP);
+    let eng_pkg = wg.p.add_import("Core", "Package", 0, "Engine");
+    let obj_imp = wg.p.add_import("Core", "Class", eng_pkg, "Object");
+    let body_c = wg.class("BodyClassDefinition", obj_imp);
+    let comp_s = toy_struct(&mut wg, body_c, "BodyComp", None);
+    toy_array_of(&mut wg, comp_s, "Attachments", "Object", obj_imp);
+    wg.prop("Struct", body_c, "BodyComposition", 0, comp_s);
+    wg.prop("Bool", body_c, "UseRootMotion", 0, 0);
+    let pawn_c = wg.class("WillowPawn", obj_imp);
+    wg.prop("Object", pawn_c, "BodyClass", 0, body_c);
+    wg.function(
+        pawn_c,
+        "InitializePawnMeshes",
+        &[],
+        None,
+        &[],
+        &FunctionSpec::new(NATIVE_F, "InitializePawnMeshes"),
+        |_| None,
+    );
+
+    // 1. Direct skip on Pawn.BodyClass (IntProperty for ObjectProperty).
+    let mut p_skip = ints(&[0]);
+    p_skip.extend(wg.p.tag("BodyClass", "IntProperty", &9i32.to_le_bytes()));
+    p_skip.extend_from_slice(&wg.none);
+    wg.p.add_export(pawn_c, "PawnSkippedBody", p_skip);
+
+    // 2. Inherited archetype skip on BodyClass.BodyComposition (nested Attachments wrong type IntProperty).
+    let mut bc_inner = Vec::new();
+    bc_inner.extend(wg.p.tag("Attachments", "IntProperty", &3i32.to_le_bytes()));
+    bc_inner.extend_from_slice(&wg.none);
+    let mut b_arch = ints(&[0]);
+    b_arch.extend(wg.p.struct_tag("BodyComposition", "BodyComp", &bc_inner));
+    b_arch.extend_from_slice(&wg.none);
+    let arch = wg.p.add_export(body_c, "BodyArchSkippedComp", b_arch);
+    let mut b_child = ints(&[0]);
+    b_child.extend_from_slice(&wg.none);
+    let mut b_child_exp = Export::new(body_c, "BodyChildInheritComp", b_child);
+    b_child_exp.archetype = arch;
+    let bc_ref = wg.p.add_export_with(b_child_exp);
+
+    let mut p_clean = ints(&[0]);
+    p_clean.extend(wg.p.object_tag("BodyClass", bc_ref));
+    p_clean.extend_from_slice(&wg.none);
+    wg.p.add_export(pawn_c, "PawnWithSkippedComp", p_clean);
+
+    let wg_bytes = wg.build();
+    let dir = std::env::temp_dir().join(format!("ow-world-pawn-meshes-skip-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let defs = DefStore::from_synthetic(
+        &dir,
+        &[("Engine.upk", eng_bytes.as_slice()), ("WillowGame.upk", wg_bytes.as_slice())],
+        IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+    )
+    .unwrap();
+    let mut vm = Vm::new(ObjectSpace::new(), defs, Rc::new(AttributeSystem::new_empty()), ParityMode::Off);
+    for c in ["Engine.InstanceDataHelper", "WillowGame.WillowPawn", "WillowGame.BodyClassDefinition"] {
+        vm.find_class(c).unwrap();
+    }
+    register(&mut vm).unwrap();
+    let f = vm.find_function("WillowGame.WillowPawn.InitializePawnMeshes").unwrap();
+
+    // Case 1: direct skip on BodyClass.
+    let p1 = vm.defs.find(&mut vm.space, &ObjectPath::parse("WillowGame.PawnSkippedBody").unwrap()).unwrap().unwrap();
+    let w0 = vm.space.heap.committed_writes();
+    let err = vm.call(f, Some(p1), vec![]).unwrap_err();
+    assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead), "BodyClass skip: {err:?}");
+    assert_eq!(vm.space.heap.committed_writes(), w0);
+
+    // Case 2: inherited nested skip on BodyComposition.Attachments.
+    let _ = vm.defs.find(&mut vm.space, &ObjectPath::parse("WillowGame.BodyChildInheritComp").unwrap()).unwrap().unwrap();
+    let p2 = vm.defs.find(&mut vm.space, &ObjectPath::parse("WillowGame.PawnWithSkippedComp").unwrap()).unwrap().unwrap();
+    let w0 = vm.space.heap.committed_writes();
+    let err = vm.call(f, Some(p2), vec![]).unwrap_err();
+    assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead), "BodyComposition skip: {err:?}");
+    assert_eq!(vm.space.heap.committed_writes(), w0);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

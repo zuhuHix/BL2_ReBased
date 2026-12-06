@@ -163,15 +163,27 @@ pub const TEXT_LIST_LAYER: &str = "a hosted Flash movie (the port hosts none)";
 
 fn require_resident_not_ported(vm: &Vm, o: ObjRef, unit: &str) -> Result<(), VmError> {
     let x = vm.space.heap.get(o)?;
+    let undefined = vm.space.classes.get_layout(x.class).is_none_or(|l| !l.is_defined());
     let slotless = x.slots.is_empty()
         && vm
             .space
             .classes
             .get_layout(x.class)
             .is_some_and(|l| l.slot_count() > 0);
-    if vm.defs.is_unloaded(&vm.space, o) || vm.defs.is_failed(&vm.space, o) || slotless {
+    if undefined || vm.defs.is_unloaded(&vm.space, o) || vm.defs.is_failed(&vm.space, o) || slotless {
         return Err(NotYet::not_ported(
             format!("{unit}: {} is not resident (a load is a write)", super::pawn_meshes::handle_path(vm, o)),
+            RECORD_GAPS,
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn require_not_skipped(vm: &Vm, o: ObjRef, p: ow_object::ids::PropId, name: &str, unit: &str) -> Result<(), VmError> {
+    if vm.defs.is_skipped_or_inherited(&vm.space, o, p) {
+        return Err(NotYet::not_read(
+            format!("{unit}: {}.{name} was skipped on decode (tainted default)", super::pawn_meshes::handle_path(vm, o)),
             RECORD_GAPS,
         )
         .into());
@@ -234,6 +246,7 @@ fn plain_field(vm: &Vm, o: ObjRef, name: &str, unit: &str) -> Result<Value, VmEr
     if decl.array_dim != 1 {
         return Err(bad(unit, format!("{name} has array_dim {}, expected 1", decl.array_dim)));
     }
+    require_not_skipped(vm, o, p, name, unit)?;
     Ok(vm.space.read(o, PropAddr::scalar(p))?.clone())
 }
 
@@ -258,17 +271,18 @@ fn loads(vm: &Vm) -> u64 {
 #[derive(Debug)]
 struct Cx {
     start: u64,
+    code_loads: u64,
 }
 
 impl Cx {
     fn new(vm: &Vm) -> Self {
-        Cx { start: loads(vm) }
+        Cx { start: loads(vm), code_loads: vm.class_code_loads() }
     }
 
     /// The native's result: a `NotYet` after a load made during the call, its own or a callee's, is marked once, kind
     /// and record kept; other errors unchanged.
     fn finish<T>(&self, vm: &Vm, r: Result<T, VmError>) -> Result<T, VmError> {
-        let wrote = loads(vm) > self.start;
+        let wrote = loads(vm) > self.start || vm.class_code_loads() > self.code_loads;
         r.map_err(|e| if wrote { super::datastore::after_writes(e) } else { e })
     }
 }
@@ -299,6 +313,7 @@ fn field(vm: &mut Vm, _cx: &mut Cx, o: ObjRef, name: &str, unit: &str) -> Result
     if decl.array_dim != 1 {
         return Err(bad(unit, format!("{name} has array_dim {}, expected 1", decl.array_dim)));
     }
+    require_not_skipped(vm, o, p, name, unit)?;
     Ok(vm.space.read(o, PropAddr::scalar(p))?.clone())
 }
 
@@ -536,6 +551,7 @@ pub(crate) fn n_update_mission_text_list(c: &mut NativeCall<'_>) -> Result<Value
     if !matches!(decl.kind, PropKind::Object { .. }) {
         return Err(bad(UNIT, "MissionTextList is not declared as an object".to_string()));
     }
+    require_not_skipped(c.vm, movie, p, "MissionTextList", UNIT)?;
     let list = object_of(c.vm.space.read(movie, PropAddr::scalar(p))?.clone(), "MissionTextList", UNIT)?;
     match list {
         // The read None branch: nothing more is read, nothing is written (NATIVE_MISSION_TEXT_LIST.md section 2).

@@ -626,3 +626,94 @@ fn class_ancestry_checks_precede_residency_checks() {
         other => panic!("expected NotPorted unsupported non-Steamworks, got {other:?}"),
     }
 }
+
+/// Skipped-on-decode properties (`GameEngine.OnlineSubsystem` direct skip, `LoggedInPlayerNum` inherited archetype
+/// skip) refuse write-free with `NotYet { NotRead }`, and `SetupInputDevices` does not cold-load `UpdateInputContext`
+/// when `PlayerInput` is skipped or unwritable.
+#[test]
+fn skipped_properties_refuse_write_free_and_preflight_avoids_cold_code_load() {
+    use ow_core::ObjectPath;
+    use ow_package::testkit::{Export, ints};
+
+    let mut s = ScriptToy::with_imports(&["Class", "ObjectProperty", "IntProperty", "FloatProperty", "ByteProperty"]);
+    let eng_pkg = s.p.add_import("Core", "Package", 0, "Engine");
+    let ge_cls = s.p.add_import("Core", "Class", eng_pkg, "GameEngine");
+    let sw_pkg = s.p.add_import("Core", "Package", 0, "OnlineSubsystemSteamworks");
+    let sw_cls = s.p.add_import("Core", "Class", sw_pkg, "OnlineSubsystemSteamworks");
+    let wg_pkg = s.p.add_import("Core", "Package", 0, "WillowGame");
+    let wpc_cls = s.p.add_import("Core", "Class", wg_pkg, "WillowPlayerController");
+
+    // 1. Direct skip on GameEngine.OnlineSubsystem (IntProperty for ObjectProperty).
+    let mut ge_body = ints(&[0]);
+    ge_body.extend(s.p.tag("OnlineSubsystem", "IntProperty", &1i32.to_le_bytes()));
+    ge_body.extend_from_slice(&s.none);
+    s.p.add_export(ge_cls, "SkippedGameEngine", ge_body);
+
+    // 2. Inherited archetype skip on OnlineSubsystemSteamworks.LoggedInPlayerNum (FloatProperty for IntProperty).
+    let mut sw_arch = ints(&[0]);
+    sw_arch.extend(s.p.tag("LoggedInPlayerNum", "FloatProperty", &2.0f32.to_le_bytes()));
+    sw_arch.extend_from_slice(&s.none);
+    let arch = s.p.add_export(sw_cls, "SteamArchSkippedNum", sw_arch);
+    let mut sw_child = ints(&[0]);
+    sw_child.extend_from_slice(&s.none);
+    let mut sw_child_exp = Export::new(sw_cls, "SteamChildInheritNum", sw_child);
+    sw_child_exp.archetype = arch;
+    s.p.add_export_with(sw_child_exp);
+
+    // 3. Direct skip on WillowPlayerController.PlayerInput (IntProperty for ObjectProperty).
+    let mut pc_body = ints(&[0]);
+    pc_body.extend(s.p.tag("PlayerInput", "IntProperty", &3i32.to_le_bytes()));
+    pc_body.extend_from_slice(&s.none);
+    s.p.add_export(wpc_cls, "PcSkippedInput", pc_body);
+
+    let skip_bytes = s.build();
+    let dir = std::env::temp_dir().join(format!(
+        "ow-world-online-skip-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (e, sw, wg) = (engine(), steamworks(), willow());
+    let defs = DefStore::from_synthetic(
+        &dir,
+        &[
+            ("Engine.upk", e.as_slice()),
+            ("OnlineSubsystemSteamworks.upk", sw.as_slice()),
+            ("WillowGame.upk", wg.as_slice()),
+            ("SkipOnline.upk", skip_bytes.as_slice()),
+        ],
+        IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+    )
+    .unwrap();
+    let mut vm = Vm::new(ObjectSpace::new(), defs, Rc::new(AttributeSystem::new_empty()), ParityMode::Off);
+    register(&mut vm).unwrap();
+    vm.find_class(STEAMWORKS).unwrap();
+    let f_login = vm.find_function(STEAMWORKS_LOGIN_STATUS).unwrap();
+    let f_setup = vm.find_function(SETUP_INPUT_DEVICES).unwrap();
+
+    // Case 1: skipped GameEngine.OnlineSubsystem -> NotRead.
+    let bad_eng = vm.defs.find(&mut vm.space, &ObjectPath::parse("SkipOnline.SkippedGameEngine").unwrap()).unwrap().unwrap();
+    vm.add_service(EngineObject(bad_eng)).unwrap();
+    let c0 = crate::pools::Counters::read(&vm);
+    let err = subsystem(&mut vm).unwrap_err();
+    assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead), "OnlineSubsystem skip: {err:?}");
+    assert!(!c0.moved(&vm));
+
+    // Case 2: inherited archetype skip on LoggedInPlayerNum -> NotRead.
+    let bad_sw = vm.defs.find(&mut vm.space, &ObjectPath::parse("SkipOnline.SteamChildInheritNum").unwrap()).unwrap().unwrap();
+    vm.add_service(OnlineSetUp { interfaces: vec![bad_sw], login_state: vec![bad_sw] }).unwrap();
+    let c0 = crate::pools::Counters::read(&vm);
+    let err = vm.call(f_login, Some(bad_sw), vec![Value::Byte(0)]).unwrap_err();
+    assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead), "LoggedInPlayerNum skip: {err:?}");
+    assert!(!c0.moved(&vm));
+
+    // Case 3: skipped PlayerInput on SetupInputDevices -> NotRead with zero writes and zero cold code loads.
+    let bad_pc = vm.defs.find(&mut vm.space, &ObjectPath::parse("SkipOnline.PcSkippedInput").unwrap()).unwrap().unwrap();
+    let c0 = crate::pools::Counters::read(&vm);
+    let err = vm.call(f_setup, Some(bad_pc), vec![]).unwrap_err();
+    assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead), "PlayerInput skip: {err:?}");
+    assert!(!c0.moved(&vm));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
