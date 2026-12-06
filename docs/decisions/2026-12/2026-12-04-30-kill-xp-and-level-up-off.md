@@ -106,3 +106,12 @@ or REA output. No real-game session was run. Every Off rule is **UNVERIFIED** in
   side-effect-free `ProbeCapWorld` + `load_free` so telemetry refusals leave global slot 0, RNG, loads, and heap
   unchanged while remote at-cap still succeeds; and scoped `ApplyExpPointsToExpLevel` preflight of snapshot fields and
   `PRI.LevelUpCount` to the branches that actually touch them.
+- **Installed `--slice-gate` L3/L5 regression fix (Runner R JOB 159 `c106`):** Removed premature `resident(...)` calls
+  on `BaseEnemyExperienceFormula` / `VehicleVSCharacterExpModifier` (`eval_init_struct_off`) and
+  `ExpPointsRequiredForLevel` (`get_exp_points_required_for_level_off`) so `ow_attr::AttributeSystem::evaluate_init`
+  lazy-loads cold `Origin::Resource` formula/attribute handles (`Init_BaseEnemyExperience`, etc.) inside `XpMarks`
+  partial-write tracking (preserving `probe_exp_cap_side_effect_free_off`'s `load_free` guard, `slotless_refusal`, and
+  Off decode-skip checks); added Off set-up `resolve_balanced_actor_tables` in `ow-combat::xp` + `slice_gate.rs`
+  (matching `resolve_mind_tables` and `resolve_player_pawn_tables`) so `AwardCombatExperienceToParty`'s load-free
+  `Engine.IBalancedActor` preflight sees resolved interface tables and loaded `GetExpLevel` code on `WillowAIPawn` and
+  `WillowPlayerController`.

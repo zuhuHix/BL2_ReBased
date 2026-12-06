@@ -2568,3 +2568,358 @@ fn sol_r2_findings_2_3_and_5_clean_override_formula_skip_and_branch_scoped_level
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Installed `--slice-gate` L3/L5 regression (Runner R JOB 159 `c106`):
+/// - Cold (`Origin::Resource`) `AttributeInitializationDefinition` and `AttributeDefinitionBase` handles in
+///   `GlobalsDefinition.BaseEnemyExperienceFormula` and `GlobalsDefinition.ExpPointsRequiredForLevel` are lazy-loaded
+///   by `AttributeSystem::evaluate_init` inside `XpMarks` tracking rather than refused upfront as unloaded.
+/// - A cold formula whose decoded property was skipped still refuses `NotRead` once loaded.
+/// - `resolve_balanced_actor_tables` (Off only) loads `Engine.IBalancedActor`, resolves interface tables, and warms
+///   `GetExpLevel` on `WillowGame.WillowAIPawn` and `WillowGame.WillowPlayerController` so
+///   `preflight_balanced_exp_level_off` succeeds load-free at runtime.
+#[test]
+fn cold_formula_definitions_lazy_load_and_resolve_balanced_actor_tables() {
+    use ow_defs::identity::IdentityPolicy;
+    use ow_package::testkit::PackageBuilder;
+    use ow_package::testkit::reflect::{toy_array_of, toy_struct};
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let dir: PathBuf = std::env::temp_dir().join(format!(
+        "ow-combat-xp-cold-formula-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let float_bytes = |v: f32| v.to_le_bytes().to_vec();
+    let struct_tag = |p: &mut PackageBuilder, prop_name: &str, struct_name: &str, inner: &[u8]| -> Vec<u8> {
+        p.struct_tag(prop_name, struct_name, inner)
+    };
+    let init_struct_bytes = |p: &mut PackageBuilder,
+                             base_const: f32,
+                             base_attr: i32,
+                             init_def: i32,
+                             scale_const: f32,
+                             none: &[u8]|
+     -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend(p.tag("BaseValueConstant", "FloatProperty", &float_bytes(base_const)));
+        if base_attr != 0 {
+            body.extend(p.object_tag("BaseValueAttribute", base_attr));
+        }
+        if init_def != 0 {
+            body.extend(p.object_tag("InitializationDefinition", init_def));
+        }
+        body.extend(p.tag("BaseValueScaleConstant", "FloatProperty", &float_bytes(scale_const)));
+        body.extend_from_slice(none);
+        body
+    };
+
+    let (core_bytes, engine_bytes, gbx_bytes, wg_bytes) = {
+        let mut core = ScriptToy::with_imports(&["Class"]);
+        real_class(&mut core, "Object", 0, 1, 2, &[]);
+
+        let mut gbx = ScriptToy::with_imports(&["Class"]);
+        let core_pkg_g = gbx.p.add_import("Core", "Package", 0, "Core");
+        let g_obj = gbx.p.add_import("Core", "Class", core_pkg_g, "Object");
+        let no_ctx_c = gbx.class("NoContextNeededAttributeContextResolver", g_obj);
+        let none_g = gbx.none.clone();
+        let mut cr_body = ints(&[0]);
+        cr_body.extend_from_slice(&none_g);
+        gbx.p.add_export(no_ctx_c, "CR_NoCtx", cr_body);
+
+        let mut eng = ScriptToy::with_imports(&[
+            "Class",
+            "ScriptStruct",
+            "ObjectProperty",
+            "ArrayProperty",
+            "StructProperty",
+            "IntProperty",
+            "FloatProperty",
+            "ByteProperty",
+            "BoolProperty",
+            "Function",
+        ]);
+        let core_pkg_e = eng.p.add_import("Core", "Package", 0, "Core");
+        let obj_c = eng.p.add_import("Core", "Class", core_pkg_e, "Object");
+        let gbx_pkg_e = eng.p.add_import("Core", "Package", 0, "GearboxFramework");
+        let wg_pkg_e = eng.p.add_import("Core", "Package", 0, "WillowGame");
+
+        let init_s = toy_struct(&mut eng, 0, "AttributeInitializationData", None);
+        eng.prop("Float", init_s, "BaseValueConstant", 0, 0);
+        eng.prop("Object", init_s, "BaseValueAttribute", 0, obj_c);
+        eng.prop("Object", init_s, "InitializationDefinition", 0, obj_c);
+        eng.prop("Float", init_s, "BaseValueScaleConstant", 0, 0);
+
+        let formula_s = toy_struct(&mut eng, 0, "BalanceFormula", None);
+        eng.prop("Bool", formula_s, "bEnabled", 0, 0);
+        for n in ["Multiplier", "Level", "Power", "Offset"] {
+            eng.prop("Struct", formula_s, n, 0, init_s);
+        }
+        let cond_s = toy_struct(&mut eng, 0, "ConditionalInitializationExpressions", None);
+        eng.prop("Bool", cond_s, "bEnabled", 0, 0);
+        eng.prop("Struct", cond_s, "DefaultBaseValue", 0, init_s);
+
+        let var_s = toy_struct(&mut eng, 0, "Variance", None);
+        eng.prop("Bool", var_s, "bEnabled", 0, 0);
+        eng.prop("Struct", var_s, "LowerBound", 0, init_s);
+        eng.prop("Struct", var_s, "UpperBound", 0, init_s);
+        eng.prop("Bool", var_s, "bUseIntegerRandomization", 0, 0);
+
+        let range_s = toy_struct(&mut eng, 0, "Range", None);
+        eng.prop("Bool", range_s, "bEnableMinValueRestriction", 0, 0);
+        eng.prop("Struct", range_s, "MinValue", 0, init_s);
+        eng.prop("Bool", range_s, "bEnableMaxValueRestriction", 0, 0);
+        eng.prop("Struct", range_s, "MaxValue", 0, init_s);
+
+        let init_def_c = eng.class("AttributeInitializationDefinition", obj_c);
+        eng.prop("Struct", init_def_c, "ValueFormula", 0, formula_s);
+        eng.prop("Struct", init_def_c, "ConditionalInitialization", 0, cond_s);
+        eng.prop("Struct", init_def_c, "RandomVariance", 0, var_s);
+        eng.prop("Struct", init_def_c, "RangeRestriction", 0, range_s);
+        eng.prop("Byte", init_def_c, "BaseValueMode", 0, 0);
+        eng.prop("Byte", init_def_c, "RoundingMode", 0, 0);
+
+        let attr_c = eng.class("AttributeDefinitionBase", obj_c);
+        toy_array_of(&mut eng, attr_c, "ContextResolverChain", "Object", obj_c);
+        toy_array_of(&mut eng, attr_c, "ValueResolverChain", "Object", obj_c);
+
+        // Cold attribute reading global slot 0 via cross-package cold resolvers.
+        let imp_cr = eng.p.add_import(
+            "GearboxFramework",
+            "NoContextNeededAttributeContextResolver",
+            gbx_pkg_e,
+            "CR_NoCtx",
+        );
+        let imp_vr = eng.p.add_import("WillowGame", "GlobalAttributeValueResolver", wg_pkg_e, "VR_Slot0");
+        let none_e = eng.none.clone();
+        let mut attr_body = ints(&[0]);
+        attr_body.extend(eng.p.array_tag("ContextResolverChain", 1, &imp_cr.to_le_bytes()));
+        attr_body.extend(eng.p.array_tag("ValueResolverChain", 1, &imp_vr.to_le_bytes()));
+        attr_body.extend_from_slice(&none_e);
+        let attr_exp = eng.p.add_export(attr_c, "Attr_ColdSlot0", attr_body);
+
+        // Cold kill XP formula: 10.0 * (5.0^1.0 + 4.0) = 90.0 (BaseValueMode = 0 replaces base).
+        let mut kf_inner = Vec::new();
+        kf_inner.extend(eng.p.bool_tag("bEnabled", true));
+        let m_bytes = init_struct_bytes(&mut eng.p, 10.0, 0, 0, 1.0, &none_e);
+        let l_bytes = init_struct_bytes(&mut eng.p, 5.0, 0, 0, 1.0, &none_e);
+        let p_bytes = init_struct_bytes(&mut eng.p, 1.0, 0, 0, 1.0, &none_e);
+        let o_bytes = init_struct_bytes(&mut eng.p, 4.0, 0, 0, 1.0, &none_e);
+        kf_inner.extend(struct_tag(&mut eng.p, "Multiplier", "AttributeInitializationData", &m_bytes));
+        kf_inner.extend(struct_tag(&mut eng.p, "Level", "AttributeInitializationData", &l_bytes));
+        kf_inner.extend(struct_tag(&mut eng.p, "Power", "AttributeInitializationData", &p_bytes));
+        kf_inner.extend(struct_tag(&mut eng.p, "Offset", "AttributeInitializationData", &o_bytes));
+        kf_inner.extend_from_slice(&none_e);
+        let mut kill_def_body = ints(&[0]);
+        kill_def_body.extend(struct_tag(&mut eng.p, "ValueFormula", "BalanceFormula", &kf_inner));
+        kill_def_body.extend_from_slice(&none_e);
+        eng.p.add_export(init_def_c, "Init_ColdKillXp", kill_def_body);
+
+        // Cold level-requirement curve: 100.0 * (slot0^1.0 + 0.0) -> Level 1 = 100, Level 5 = 500 -> diff = 400.
+        let mut lf_inner = Vec::new();
+        lf_inner.extend(eng.p.bool_tag("bEnabled", true));
+        let lm_bytes = init_struct_bytes(&mut eng.p, 100.0, 0, 0, 1.0, &none_e);
+        let ll_bytes = init_struct_bytes(&mut eng.p, 0.0, attr_exp, 0, 1.0, &none_e);
+        let lp_bytes = init_struct_bytes(&mut eng.p, 1.0, 0, 0, 1.0, &none_e);
+        let lo_bytes = init_struct_bytes(&mut eng.p, 0.0, 0, 0, 1.0, &none_e);
+        lf_inner.extend(struct_tag(&mut eng.p, "Multiplier", "AttributeInitializationData", &lm_bytes));
+        lf_inner.extend(struct_tag(&mut eng.p, "Level", "AttributeInitializationData", &ll_bytes));
+        lf_inner.extend(struct_tag(&mut eng.p, "Power", "AttributeInitializationData", &lp_bytes));
+        lf_inner.extend(struct_tag(&mut eng.p, "Offset", "AttributeInitializationData", &lo_bytes));
+        lf_inner.extend_from_slice(&none_e);
+        let mut lvl_def_body = ints(&[0]);
+        lvl_def_body.extend(struct_tag(&mut eng.p, "ValueFormula", "BalanceFormula", &lf_inner));
+        lvl_def_body.extend_from_slice(&none_e);
+        eng.p.add_export(init_def_c, "Init_ColdLevelCurve", lvl_def_body);
+
+        // Cold formula with decode-skipped RandomVariance.
+        let mut skip_body = ints(&[0]);
+        skip_body.extend(eng.p.tag("RandomVariance", "IntProperty", &ints(&[1, 2])));
+        skip_body.extend_from_slice(&none_e);
+        eng.p.add_export(init_def_c, "Init_ColdSkipVariance", skip_body);
+
+        // Engine.IBalancedActor interface for resolve_balanced_actor_tables test.
+        let _iface = real_class(&mut eng, "IBalancedActor", obj_c, obj_c, INTERFACE_FLAG, &[]);
+
+        // Synthetic WillowGame.upk with GlobalsDefinition, WillowGlobals, GlobalAttributeValueResolver,
+        // WillowAIPawn, and WillowPlayerController.
+        let mut wg = ScriptToy::with_imports(&[
+            "Class",
+            "ScriptStruct",
+            "ObjectProperty",
+            "StructProperty",
+            "IntProperty",
+            "FloatProperty",
+            "ByteProperty",
+            "Function",
+        ]);
+        let core_pkg_w = wg.p.add_import("Core", "Package", 0, "Core");
+        let w_obj = wg.p.add_import("Core", "Class", core_pkg_w, "Object");
+        let eng_pkg_w = wg.p.add_import("Core", "Package", 0, "Engine");
+        let w_iface = wg.p.add_import("Core", "Class", eng_pkg_w, "IBalancedActor");
+        let w_init = toy_struct(&mut wg, 0, "AttributeInitializationData", None);
+        wg.prop("Float", w_init, "BaseValueConstant", 0, 0);
+        wg.prop("Object", w_init, "BaseValueAttribute", 0, w_obj);
+        wg.prop("Object", w_init, "InitializationDefinition", 0, w_obj);
+        wg.prop("Float", w_init, "BaseValueScaleConstant", 0, 0);
+
+        let vr_c = wg.class("GlobalAttributeValueResolver", w_obj);
+        wg.prop("Byte", vr_c, "GlobalAttribute", 0, 0);
+        let none_w = wg.none.clone();
+        let mut vr_body = ints(&[0]);
+        vr_body.extend_from_slice(&none_w);
+        wg.p.add_export(vr_c, "VR_Slot0", vr_body);
+
+        let gdef_c = wg.class("GlobalsDefinition", w_obj);
+        wg.prop("Struct", gdef_c, "BaseEnemyExperienceFormula", 0, w_init);
+        wg.prop("Struct", gdef_c, "ExpPointsRequiredForLevel", 0, w_init);
+
+        let wg_c = wg.class("WillowGlobals", w_obj);
+        wg.prop("Object", wg_c, "TheGlobalsDefinition", 0, w_obj);
+
+        let ai_c = real_class(&mut wg, "WillowAIPawn", w_obj, w_obj, 2, &[w_iface]);
+        let wpc_c = real_class(&mut wg, "WillowPlayerController", w_obj, w_obj, 2, &[w_iface]);
+        let spec = FunctionSpec::new(NATIVE_FN_FLAGS, "GetExpLevel");
+        wg.function(ai_c, "GetExpLevel", &[], Some(("Int", 0)), &[], &spec, |_| None);
+        wg.function(wpc_c, "GetExpLevel", &[], Some(("Int", 0)), &[], &spec, |_| None);
+
+        // Cooked GlobalsDefinition exports referencing Engine.Init_ColdKillXp / Init_ColdLevelCurve /
+        // Init_ColdSkipVariance as cross-package imports so loading GlobalsDefinition leaves all three formula
+        // objects as genuine cold (`Origin::Resource`) DefStore handles — exact replica of `--slice-gate`!
+        let imp_kill = wg.p.add_import("Engine", "AttributeInitializationDefinition", eng_pkg_w, "Init_ColdKillXp");
+        let imp_lvl = wg.p.add_import("Engine", "AttributeInitializationDefinition", eng_pkg_w, "Init_ColdLevelCurve");
+        let imp_skip = wg.p.add_import("Engine", "AttributeInitializationDefinition", eng_pkg_w, "Init_ColdSkipVariance");
+
+        let mut gd_body = ints(&[0]);
+        let kill_s = init_struct_bytes(&mut wg.p, 0.0, 0, imp_kill, 1.0, &none_w);
+        let lvl_s = init_struct_bytes(&mut wg.p, 0.0, 0, imp_lvl, 1.0, &none_w);
+        gd_body.extend(struct_tag(&mut wg.p, "BaseEnemyExperienceFormula", "AttributeInitializationData", &kill_s));
+        gd_body.extend(struct_tag(&mut wg.p, "ExpPointsRequiredForLevel", "AttributeInitializationData", &lvl_s));
+        gd_body.extend_from_slice(&none_w);
+        wg.p.add_export(gdef_c, "Globals_ColdTest", gd_body);
+
+        let mut gd_skip_body = ints(&[0]);
+        let skip_s = init_struct_bytes(&mut wg.p, 50.0, 0, imp_skip, 1.0, &none_w);
+        gd_skip_body.extend(struct_tag(&mut wg.p, "BaseEnemyExperienceFormula", "AttributeInitializationData", &skip_s));
+        gd_skip_body.extend_from_slice(&none_w);
+        wg.p.add_export(gdef_c, "Globals_ColdSkipTest", gd_skip_body);
+
+        (core.build(), eng.build(), gbx.build(), wg.build())
+    };
+
+    let open_vm = |mode: ParityMode| {
+        let defs = DefStore::from_synthetic(
+            &dir,
+            &[
+                ("Core.upk", core_bytes.as_slice()),
+                ("Engine.upk", engine_bytes.as_slice()),
+                ("GearboxFramework.upk", gbx_bytes.as_slice()),
+                ("WillowGame.upk", wg_bytes.as_slice()),
+            ],
+            IdentityPolicy::FirstInScanOrder,
+            mode,
+        )
+        .unwrap();
+        Vm::new(ObjectSpace::new(), defs, Rc::new(AttributeSystem::standard().unwrap()), mode)
+    };
+
+    let mut vm = open_vm(ParityMode::Off);
+    let wg_cls = vm.find_class("WillowGame.WillowGlobals").unwrap();
+    let wpc_cls = vm.find_class("WillowGame.WillowPlayerController").unwrap();
+    let ai_cls = vm.find_class("WillowGame.WillowAIPawn").unwrap();
+    let wg_o = vm.space.alloc(wg_cls, "WG", None, Origin::Runtime).unwrap();
+    let gdef_o = vm
+        .defs
+        .find(&mut vm.space, &ObjectPath::parse("WillowGame.Globals_ColdTest").unwrap())
+        .unwrap()
+        .unwrap();
+    let gdef_skip_o = vm
+        .defs
+        .find(&mut vm.space, &ObjectPath::parse("WillowGame.Globals_ColdSkipTest").unwrap())
+        .unwrap()
+        .unwrap();
+    let wpc_o = vm.space.alloc(wpc_cls, "Wpc", None, Origin::Runtime).unwrap();
+    let ai_o = vm.space.alloc(ai_cls, "Ai", None, Origin::Runtime).unwrap();
+    let q = ow_world::query::install(&mut vm).unwrap();
+    q.borrow_mut().set_globals(wg_o);
+    let set = |vm: &mut Vm, o: ObjRef, name: &str, v: Value| {
+        let cls = vm.space.heap.get(o).unwrap().class;
+        let p = vm.space.prop(cls, name).unwrap();
+        vm.space.write(o, PropAddr::scalar(p), v).unwrap();
+    };
+    let read_init_def = |vm: &Vm, gd: ObjRef, prop_name: &str| -> ObjRef {
+        let cls = vm.space.heap.get(gd).unwrap().class;
+        let p = vm.space.prop(cls, prop_name).unwrap();
+        let val = vm.space.read(gd, PropAddr::scalar(p)).unwrap();
+        ow_attr::eval::init_data(&vm.space, val)
+            .unwrap()
+            .initialization_definition
+            .expect("expected InitializationDefinition handle")
+    };
+    set(&mut vm, wg_o, "TheGlobalsDefinition", Value::Object(Some(gdef_o)));
+
+    // 1. Cold BaseEnemyExperienceFormula (unloaded Origin::Resource handle) lazy-loads and evaluates cleanly.
+    let cold_kill = read_init_def(&vm, gdef_o, "BaseEnemyExperienceFormula");
+    assert!(vm.defs.is_unloaded(&vm.space, cold_kill), "kill formula handle must start cold");
+    let xp = calculate_experience_points_for_kill_off(&mut vm, Some(wpc_o), Some(ai_o), false, None, None).unwrap();
+    assert!((xp - 90.0).abs() < 1e-5, "expected 90.0 from cold kill XP formula, got {xp}");
+    assert!(!vm.defs.is_unloaded(&vm.space, cold_kill), "kill formula handle must now be loaded");
+
+    // 2. Cold ExpPointsRequiredForLevel (with cold nested AttributeDefinitionBase) lazy-loads and evaluates cleanly.
+    let cold_lvl = read_init_def(&vm, gdef_o, "ExpPointsRequiredForLevel");
+    assert!(vm.defs.is_unloaded(&vm.space, cold_lvl), "level curve handle must start cold");
+    let req = get_exp_points_required_for_level_off(&mut vm, wpc_o, 5).unwrap();
+    assert_eq!(req, 400, "expected 500 - 100 = 400 from cold level curve");
+    assert!(!vm.defs.is_unloaded(&vm.space, cold_lvl), "level curve handle must now be loaded");
+
+    // 3. Cold formula with a decode-skipped property still refuses NotRead once loaded.
+    let cold_skip = read_init_def(&vm, gdef_skip_o, "BaseEnemyExperienceFormula");
+    assert!(vm.defs.is_unloaded(&vm.space, cold_skip), "skipped formula handle must start cold");
+    set(&mut vm, wg_o, "TheGlobalsDefinition", Value::Object(Some(gdef_skip_o)));
+    let err_skip = calculate_experience_points_for_kill_off(&mut vm, None, None, false, None, None).unwrap_err();
+    assert!(
+        matches!(err_skip, VmError::NotYet(ref n) if n.missing == Missing::NotRead && n.what.contains("RandomVariance")),
+        "cold decode-skipped formula must still refuse NotRead: {err_skip:?}"
+    );
+
+    // 4. resolve_balanced_actor_tables: before set-up -> NotRead (IBalancedActor not loaded / unresolved);
+    // after set-up -> preflight_balanced_exp_level_off succeeds load-free on both WillowAIPawn and WPC.
+    assert!(matches!(
+        preflight_balanced_exp_level_off(&vm, ai_o, WHAT_AWARD),
+        Err(VmError::NotYet(n)) if n.missing == Missing::NotRead
+    ));
+    let log_before = vm.log.len();
+    let resolved = resolve_balanced_actor_tables(&mut vm).unwrap();
+    assert!(resolved >= 2, "expected at least 2 interface entries resolved, got {resolved}");
+    assert!(
+        vm.log[log_before..].iter().any(|l| l.starts_with(BALANCED_ACTOR_TABLES_INPUT) && l.contains("WillowAIPawn")),
+        "expected WillowAIPawn harness log line: {:?}",
+        &vm.log[log_before..]
+    );
+    assert!(
+        vm.log[log_before..]
+            .iter()
+            .any(|l| l.starts_with(BALANCED_ACTOR_TABLES_INPUT) && l.contains("WillowPlayerController")),
+        "expected WillowPlayerController harness log line: {:?}",
+        &vm.log[log_before..]
+    );
+    let f_ai = vm.find_loaded_method(ai_cls, "GetExpLevel", None).unwrap().unwrap();
+    let f_wpc = vm.find_loaded_method(wpc_cls, "GetExpLevel", None).unwrap().unwrap();
+    vm.register_native_for(f_ai, Rc::new(|_| Ok(Value::Int(6)))).unwrap();
+    vm.register_native_for(f_wpc, Rc::new(|_| Ok(Value::Int(8)))).unwrap();
+    let got_ai = preflight_balanced_exp_level_off(&vm, ai_o, WHAT_AWARD).unwrap().unwrap();
+    let got_wpc = preflight_balanced_exp_level_off(&vm, wpc_o, WHAT_AWARD).unwrap().unwrap();
+    assert_eq!(call_balanced_exp_level_off(&mut vm, ai_o, got_ai, WHAT_AWARD).unwrap(), 6);
+    assert_eq!(call_balanced_exp_level_off(&mut vm, wpc_o, got_wpc, WHAT_AWARD).unwrap(), 8);
+
+    // Reference mode: resolve_balanced_actor_tables is a complete no-op.
+    let mut vm_ref = open_vm(ParityMode::Reference);
+    let ref_log = vm_ref.log.len();
+    assert_eq!(resolve_balanced_actor_tables(&mut vm_ref).unwrap(), 0);
+    assert_eq!(vm_ref.log.len(), ref_log);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

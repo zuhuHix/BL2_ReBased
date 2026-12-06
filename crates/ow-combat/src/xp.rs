@@ -90,6 +90,8 @@ pub const HEADLESS_LEVIATHAN_LEVEL_LINE: &str =
     "harness input: WillowLeviathanService.RecordPlayerCharacterGainedLevelEventForPlayer no-op (2026-12-04-26; UNVERIFIED)";
 pub const HEADLESS_LCD_EXP_LINE: &str =
     "harness input: WillowPlayerController.UpdateLcdExp no-op (2026-12-04-26; UNVERIFIED)";
+/// Harness log prefix for [`resolve_balanced_actor_tables`].
+pub const BALANCED_ACTOR_TABLES_INPUT: &str = "harness input: resolve IBalancedActor interface tables";
 
 /// Native function paths.
 pub const CALC_KILL_XP: &str = "WillowGame.WillowExperiencePipeline.CalculateExperiencePointsForKill";
@@ -238,6 +240,34 @@ pub fn enable_headless_xp_presentation_no_op(vm: &mut Vm) -> Result<(), VmError>
         vm.log.push(HEADLESS_ENABLE_LINE.into());
     }
     Ok(())
+}
+
+/// Set-up step for `AwardCombatExperienceToParty`'s load-free `Engine.IBalancedActor` check
+/// (`NATIVE_KILL_XP_AND_MAYA_RESOLVERS.md` section 2.3): loads `Engine.IBalancedActor` if present, resolves the
+/// interface-table entries of `WillowGame.WillowAIPawn` and `WillowGame.WillowPlayerController`
+/// ([`Vm::resolve_interface_tables`], a load), and warms their `GetExpLevel` method chain, logged as an UNVERIFIED
+/// harness input. Off only.
+pub fn resolve_balanced_actor_tables(vm: &mut Vm) -> Result<usize, VmError> {
+    if vm.parity != ParityMode::Off {
+        return Ok(0);
+    }
+    let _ = vm.find_class_if_present("Engine.IBalancedActor")?;
+    let mut total = 0usize;
+    for path in ["WillowGame.WillowAIPawn", "WillowGame.WillowPlayerController"] {
+        let Some(class) = vm.find_class_if_present(path)? else {
+            vm.log.push(format!("{BALANCED_ACTOR_TABLES_INPUT} ({path}): the class is not loaded, nothing resolved"));
+            continue;
+        };
+        let n = vm.resolve_interface_tables(class);
+        let left = vm.unresolved_interface_entries(class);
+        let _ = vm.find_method(class, "GetExpLevel", None)?;
+        total += n;
+        vm.log.push(format!(
+            "{BALANCED_ACTOR_TABLES_INPUT} ({path}): {n} entries resolved at set-up, {left} left unresolved (a load; \
+             UNVERIFIED stand-in for the game having them resolved)"
+        ));
+    }
+    Ok(total)
 }
 
 fn headless_xp_presentation_enabled(vm: &Vm) -> bool {
@@ -714,14 +744,12 @@ pub fn resolve_exp_pool_off(vm: &Vm, wpc: ObjRef) -> Result<Option<ObjRef>, VmEr
 }
 
 /// Evaluates an `AttributeInitializationData` struct value against `source` (override `None`), validating finiteness.
+/// Cold `Origin::Resource` handles on `base_value_attribute` / `initialization_definition` (such as
+/// `GD_Balance_Experience.Formulas.Init_BaseEnemyExperience` and `Attribute_ExperienceMultiplier`) are lazy-loaded by
+/// `AttributeSystem::evaluate_init` via `ow_attr::eval::ensure_loaded` (which still refuses failed handles, slotless
+/// stand-ins, and Off decode-skipped properties); callers wrap this in `XpMarks` partial-write tracking.
 fn eval_init_struct_off(vm: &mut Vm, init_val: &Value, source: Option<ObjRef>, what: &str) -> Result<f32, VmError> {
     let data = ow_attr::eval::init_data(&vm.space, init_val)?;
-    if let Some(a) = data.base_value_attribute {
-        resident(vm, a)?;
-    }
-    if let Some(d) = data.initialization_definition {
-        resident(vm, d)?;
-    }
     let sys = vm.attrs.clone();
     let v = sys.evaluate_init(&data, source, None, &mut EvalCx::new(vm))?;
     finite(what, "AttributeInitializationData result", v)
@@ -1238,19 +1266,14 @@ pub fn get_exp_points_required_for_level_off(vm: &mut Vm, wpc: ObjRef, level: i3
     };
     let init_val = scalar_struct(vm, g, "ExpPointsRequiredForLevel", WHAT_REQ)?;
     let data = ow_attr::eval::init_data(&vm.space, &init_val)?;
-    if let Some(a) = data.base_value_attribute {
-        resident(vm, a)?;
-    }
-    if let Some(d) = data.initialization_definition {
-        resident(vm, d)?;
-    }
     let world_info = world_info_off(vm)?;
     if let Some(wi) = world_info {
         resident(vm, wi)?;
     }
     let sys = vm.attrs.clone();
-    // Track side effects (including global slot 0 mutation!) before evaluating level 1 and target level so any
-    // subsequent NotYet carries `"stopped after partial writes: "`.
+    // Track side effects (global slot 0 mutation, lazy definition loads on cold ExpPointsRequiredForLevel handles,
+    // RNG draws, heap writes) before evaluating level 1 and target level so any subsequent NotYet carries
+    // `"stopped after partial writes: "`.
     let before = XpMarks::read(vm);
     let evaluated: Result<i32, VmError> = (|| {
         // Evaluate level-1 baseline first, then target level (leaving global slot 0 at `level as f32`).

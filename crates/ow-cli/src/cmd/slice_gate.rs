@@ -885,6 +885,11 @@ fn run_combat(cooked: &Path, grading: Grading, ran: &mut [Option<Ran>], map: Opt
         // (each a logged UNVERIFIED harness input).
         ow_combat::links5_13_14::resolve_mind_tables(&mut world.vm)?;
         ow_combat::shield_stage::resolve_player_pawn_tables(&mut world.vm)?;
+        // Lane IMPL-KILL-XP-AND-LEVEL-UP-OFF (decision 2026-12-04-30): load Engine.IBalancedActor and resolve the
+        // interface tables of WillowAIPawn and WillowPlayerController at set-up so AwardCombatExperienceToParty's
+        // load-free preflight can query IBalancedActor.GetExpLevel() without loading at runtime (logged UNVERIFIED
+        // harness input).
+        ow_combat::xp::resolve_balanced_actor_tables(&mut world.vm)?;
         ow_combat::links5_13_14::enable_down_telemetry_no_op(&mut world.vm)?;
         // Lane IMPL-PLAYER-PAWN-FLAG: the player set-up's Pawn, deferred until #805's three natives, is on (UNVERIFIED;
         // it logs its own set-up line).
