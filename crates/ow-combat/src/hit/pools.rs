@@ -137,9 +137,10 @@ fn shield_read(vm: &Vm, o: ObjRef, name: &str) -> Result<(Value, PropKind), VmEr
     Ok((vm.space.read(o, ow_object::ids::PropAddr::scalar(p))?.clone(), kind))
 }
 
-/// Slot 0 of `o`'s `name` (used for `WillowPawn.EquippedItems`, declared as a 4-slot fixed array in cooked
-/// `WillowGame.upk` and as a 1-slot dynamic array in synthetic fixtures), requiring `decl.array_dim >= 1`.
-fn shield_read_slot0(vm: &Vm, o: ObjRef, name: &str) -> Result<(Value, PropKind), VmError> {
+/// Slot 0 of an object-array property (`WillowPawn.EquippedItems`: declared as a fixed array of objects in cooked
+/// `WillowGame.upk`, or a 1-slot dynamic array of objects in synthetic fixtures). Validates both declaration and slot-0
+/// element type, returning `VmError::Script` on any mismatch, and refuses skipped-on-decode tags with `NotRead`.
+fn shield_object_slot0(vm: &Vm, o: ObjRef, name: &str) -> Result<Option<ObjRef>, VmError> {
     let class = vm.space.heap.get(o)?.class;
     let p = vm.space.prop(class, name).ok_or_else(|| shield_bad(format!("declares no {name}")))?;
     if vm.defs.is_skipped_or_inherited(&vm.space, o, p) {
@@ -150,11 +151,23 @@ fn shield_read_slot0(vm: &Vm, o: ObjRef, name: &str) -> Result<(Value, PropKind)
         .into());
     }
     let decl = vm.space.classes.decl(p).ok_or_else(|| shield_bad(format!("{name} undeclared")))?;
-    if decl.array_dim < 1 {
-        return Err(shield_bad(format!("{name} has array_dim {}, expected >= 1", decl.array_dim)));
+    if decl.array_dim > 1 && matches!(decl.kind, PropKind::Object { .. }) {
+        return match vm.space.read(o, ow_object::ids::PropAddr::element(p, 0))? {
+            Value::Object(r) => Ok(*r),
+            other => Err(shield_bad(format!("{name}[0] holds {}, not an object", other.kind_name()))),
+        };
     }
-    let kind = decl.kind.clone();
-    Ok((vm.space.read(o, ow_object::ids::PropAddr::scalar(p))?.clone(), kind))
+    if decl.array_dim == 1 && matches!(&decl.kind, PropKind::Array(inner) if matches!(**inner, PropKind::Object { .. })) {
+        return match vm.space.read(o, ow_object::ids::PropAddr::scalar(p))? {
+            Value::Array(items) => match items.first() {
+                None => Ok(None),
+                Some(Value::Object(r)) => Ok(*r),
+                Some(other) => Err(shield_bad(format!("{name}[0] holds {}, not an object", other.kind_name()))),
+            },
+            other => Err(shield_bad(format!("{name} holds {}, not an array", other.kind_name()))),
+        };
+    }
+    Err(shield_bad(format!("{name} is declared as {:?}[{}], not an object array", decl.kind, decl.array_dim)))
 }
 
 fn shield_object(vm: &Vm, o: ObjRef, name: &str) -> Result<Option<ObjRef>, VmError> {
@@ -247,14 +260,7 @@ pub(crate) fn shield_plan(vm: &Vm, pool: ObjRef, prospective_current: Option<f32
         return Ok(None);
     }
     shield_resident(vm, pawn)?;
-    let first = match shield_read_slot0(vm, pawn, "EquippedItems")? {
-        (Value::Object(o), _) => o,
-        (v, _) => v.elements().and_then(|e| e.first()).and_then(|v| match v {
-            Value::Object(o) => *o,
-            _ => None,
-        }),
-    };
-    let Some(shield) = first else { return Ok(None) };
+    let Some(shield) = shield_object_slot0(vm, pawn, "EquippedItems")? else { return Ok(None) };
     if !shield_is_a(vm, shield, "WillowGame.WillowShield")? {
         return Ok(None);
     }

@@ -6,8 +6,9 @@ AI-assisted (Antigravity / Gemini 4 Neon). Lane IMPL-SHIELD-PENETRATION-AND-DEPL
 `docs/verification/NATIVE_RESET_AI_AND_SHIELD_DEPLETED.md` (#829, section 3) and hub ruling `2026-12-04-07`, and
 `docs/verification/NATIVE_DIALOG_TEMPLATE_AND_LOOT_GAMESTAGE.md` (#833, section 3) alone; this lane did not read the
 executable, `local/analysis/`, Ghidra or REA output. No session was run. Every rule is UNVERIFIED in the running game.
-Off only; Reference mode is unchanged. Stage 15 of `shield_stage.rs`, `damage.rs`, `run.rs`, and link 13-14 bleed
-natives are untouched.
+Off only; Reference mode is unchanged. Stage 15 of `shield_stage.rs`, `run.rs`, and link 13-14 bleed natives are
+untouched; `damage.rs` in Off prepares the reset `DamageSummary` in memory so stage preflights (including stage 10
+`SHIELD_ABSORBED_AMMO`) remain write-free until commit.
 
 - **What was decided**, in `ow-combat` (`shield_depleted.rs`, `shield_stage.rs` stage 10, `skill_event.rs`, `go_down.rs`):
   - **Shield penetration (`ShouldDamageSourcePenetrateShields`, #831 section 2):**

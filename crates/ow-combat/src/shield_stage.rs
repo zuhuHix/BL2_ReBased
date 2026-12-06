@@ -80,7 +80,9 @@ const WHAT: &str = "WillowDamagePipeline.AdjustDamage";
 pub struct DepletionInput {
     pub victim: ObjRef,
     pub instigator: Option<ObjRef>,
-    pub damage_type: u8,
+    /// The hit's `WillowGame.WillowDamageTypeDefinition` (`None` for no damage type or base
+    /// `Engine.DamageTypeDefinition`), re-read for `DamageType` AFTER `ShieldPrimedStateChanged`.
+    pub type_definition: Option<ObjRef>,
 }
 
 /// Stage 10's numbers and preflighted writes: the optional resolved pool (`None` for the `ShieldVar` fallback), value
@@ -111,6 +113,28 @@ fn require_not_skipped(vm: &Vm, o: ObjRef, prop: PropId, name: &str, what: &str)
             RECORD,
         )
         .into());
+    }
+    Ok(())
+}
+
+/// Guards [`crate::damage::resistance`]'s property reads on `t` (`CharacterDamageTypeModifierAttribute`) and `victim`
+/// (the named attribute and its `BaseValue` companion) against skipped-on-decode tags in Stage 10 Off.
+fn check_resistance_not_skipped(vm: &Vm, victim: ObjRef, t: ObjRef) -> Result<(), VmError> {
+    let dt_class = vm.space.heap.get(t)?.class;
+    if let Some(p) = vm.space.prop(dt_class, "CharacterDamageTypeModifierAttribute") {
+        require_not_skipped(vm, t, p, "CharacterDamageTypeModifierAttribute", WHAT)?;
+        if let Value::Object(Some(named)) = vm.space.read(t, PropAddr::scalar(p))? {
+            let path = crate::hit::access::path_of(vm, Some(*named));
+            let leaf = path.rsplit_once('.').map_or(path.as_str(), |(_, l)| l);
+            let v_class = vm.space.heap.get(victim)?.class;
+            if let Some(vp) = vm.space.prop(v_class, leaf) {
+                require_not_skipped(vm, victim, vp, leaf, WHAT)?;
+            }
+            let base_name = format!("{leaf}BaseValue");
+            if let Some(bp) = vm.space.prop(v_class, &base_name) {
+                require_not_skipped(vm, victim, bp, &base_name, WHAT)?;
+            }
+        }
     }
     Ok(())
 }
@@ -340,6 +364,12 @@ pub fn plan_shield(
     let damage = finite(WHAT, "the damage", damage)?;
     if let Some(t) = type_definition {
         resident(vm, t)?;
+        if is_a(vm, t, "WillowGame.WillowDamageTypeDefinition")? {
+            let dt_class = vm.space.heap.get(t)?.class;
+            if let Some(p) = vm.space.prop(dt_class, "DamageType") {
+                require_not_skipped(vm, t, p, "DamageType", WHAT)?;
+            }
+        }
         if crate::link34::is_healing(vm, t)? {
             return Ok(None);
         }
@@ -409,7 +439,10 @@ pub fn plan_shield(
         None => 1.0,
     };
     let pawn_modifier = match type_definition {
-        Some(t) => finite(WHAT, "the pawn damage-type modifier", crate::damage::resistance(vm, victim, t)?)?,
+        Some(t) => {
+            check_resistance_not_skipped(vm, victim, t)?;
+            finite(WHAT, "the pawn damage-type modifier", crate::damage::resistance(vm, victim, t)?)?
+        }
         None => 1.0,
     };
     let combined_mult = finite(WHAT, "the shield surface-and-pawn multiplier", factor * pawn_modifier)?;
@@ -481,7 +514,7 @@ pub fn plan_shield(
         // `DamageType` lives on `WillowGame.WillowDamageTypeDefinition` (`willow_dt`), not base `Engine.DamageTypeDefinition`.
         let dt_byte = damage_type_byte(vm, willow_dt, WHAT)?;
         let plan = plan_on_shield_depleted(vm, victim, instigator, dt_byte, pool)?;
-        (Some(plan), Some(DepletionInput { victim, instigator, damage_type: dt_byte }))
+        (Some(plan), Some(DepletionInput { victim, instigator, type_definition: willow_dt }))
     } else {
         (None, None)
     };
@@ -532,12 +565,13 @@ pub fn commit_shield(vm: &mut Vm, plan: &ShieldPlan) -> Result<(), VmError> {
         }
         if let Some(dep) = plan.depletion_input {
             // Re-resolve and revalidate depletion after `ShieldPrimedStateChanged` so any skill activation or
-            // controller/shield/cloak mutation performed by the callback is honored.
+            // controller/shield/cloak/damage-type mutation performed by the callback is honored.
             resident(vm, dep.victim)?;
             let reference = scalar_struct(vm, dep.victim, "ShieldArmor", WHAT)?;
             let r = ow_world::pools::read_ref(&vm.space, &reference)?;
             let fresh_pool = resolve_resident(vm, r)?;
-            let fresh_plan = plan_on_shield_depleted(vm, dep.victim, dep.instigator, dep.damage_type, fresh_pool)?;
+            let fresh_dt = damage_type_byte(vm, dep.type_definition, WHAT)?;
+            let fresh_plan = plan_on_shield_depleted(vm, dep.victim, dep.instigator, fresh_dt, fresh_pool)?;
             commit_on_shield_depleted(vm, &fresh_plan)?;
         }
         Ok(())
