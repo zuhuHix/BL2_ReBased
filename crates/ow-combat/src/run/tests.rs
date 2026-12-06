@@ -2154,10 +2154,10 @@ fn a_victim_with_a_shield_pool_is_not_yet_in_off_mode_and_noted_in_reference_mod
     };
     match bare_hit(ParityMode::Off, "Pawn_Armored", None, shield) {
         Err(VmError::NotYet(n)) => {
-            // Since lane IMPL-LINKS-3-4-TAIL the stage is ported in Off: this toy shield would reach 0, so the plan refuses
-            // with the shield-depleted handler's NotRead.
+            // Stage 10's OnShieldDepleted now runs; this toy world has no GlobalSkillManager, so preflight refuses
+            // lazy GlobalSkillManager creation before any write.
             assert_eq!(n.missing, ow_core::Missing::NotRead);
-            assert!(n.to_string().contains(crate::shield_stage::DEPLETED), "{n}");
+            assert!(n.to_string().contains(crate::shield_depleted::LAZY_SKILL_MANAGER), "{n}");
         }
         other => panic!("{other:?}"),
     }
@@ -2586,7 +2586,8 @@ fn adjust_damage_end_to_end_schema_stage15_and_hit_region_cap() {
     let _ = player_body;
     set(vm, pipeline, "DamageTypeDef", Value::Object(None));
     // With DamageTypeDef = None, shield absorbs 10.0 (20.0 * 0.5 AI scale, factor 1.0, carry 0.0, RecentDamage skipped)
-    // and commits severity 0.1; a depleting hit (250.0 -> 125.0 >= 90.0) refuses at DEPLETED before committing the pool.
+    // and commits severity 0.1; a depleting hit (250.0 -> 125.0 >= 90.0) now runs OnShieldDepleted (#840), draining the
+    // pool to 0.0 and carrying 35.0 to health (below stage 15's threshold -> FinalDamage 35.0).
     set(vm, player, "HealthVar", Value::Float(40.0));
     set(vm, player, "bIsProtectionTimerActive", Value::Bool(false));
     let sum_sh = call_adjust(vm, pipeline, player, Some(ai), 20.0).unwrap().ret;
@@ -2595,13 +2596,11 @@ fn adjust_damage_end_to_end_schema_stage15_and_hit_region_cap() {
     assert_eq!(crate::hit::access::field(vm, &sum_sh, "FinalDamage"), Some(Value::Float(0.0)));
     assert_eq!(get(vm, shield_pool, "CurrentValue"), Value::Float(90.0));
     set(vm, shield_pool, "PoolIdleDelayStartTime", Value::Float(1.25));
-    let err = call_adjust(vm, pipeline, player, Some(ai), 250.0).unwrap_err();
-    assert!(
-        matches!(&err, VmError::NotYet(n) if n.missing == ow_core::Missing::NotRead && n.what.contains(crate::shield_stage::DEPLETED)),
-        "{err:?}"
-    );
-    assert_eq!(get(vm, shield_pool, "CurrentValue"), Value::Float(90.0), "shield pool unchanged on stage-10 refusal");
-    assert_eq!(get(vm, shield_pool, "PoolIdleDelayStartTime"), Value::Float(1.25), "shield pool idle time unchanged");
+    let sum_dep = call_adjust(vm, pipeline, player, Some(ai), 250.0).unwrap().ret;
+    assert_eq!(crate::hit::access::field(vm, &sum_dep, "DamageDealtToShields"), Some(Value::Float(90.0)));
+    assert_eq!(crate::hit::access::field(vm, &sum_dep, "DamageSeverityPercent"), Some(Value::Float(0.9)));
+    assert_eq!(crate::hit::access::field(vm, &sum_dep, "FinalDamage"), Some(Value::Float(35.0)));
+    assert_eq!(get(vm, shield_pool, "CurrentValue"), Value::Float(0.0), "depleting hit drains shield pool to 0");
 
     // 4. Stage-15 refusal (TIMER_START) with BOTH a tracked hit region AND a shield pool on a WillowPlayerPawn
     // inheriting WillowPawn: neither the shield pool nor `HitRegionDamageList` mutates.
@@ -3638,7 +3637,7 @@ fn the_class_starting_values_delete_then_create_in_class_order() {
     apply_class_starting_values(vm, enemy.mind, Some(two)).unwrap();
     assert_eq!(pool_definitions(vm, enemy.mind), [(0, "Pool_Health".to_string()), (1, "Pool_Ammo".to_string())]);
     // Duplicate resource in Class_Twice: CreatePool(bReinitializeExistingPool = false) keeps the first slot without
-    // reinitializing or creating a second pool (NATIVE_RESOURCE_POOL_GAPS.md section 2.3).
+    // reinitializing or creating a second pool (NATIVE_RESOURCE_POOL_GAPS.md §2.3 / NATIVE_AI_HOLDS_AND_SCRIPTED_MOVEMENT.md §3.1).
     apply_class_starting_values(vm, enemy.mind, Some(twice)).unwrap();
     assert_eq!(pool_definitions(vm, enemy.mind), [(0, "Pool_Health".to_string())], "duplicate skipped");
     // An accuracy pool on a controller lacking AccuracyPool: structural VmError::Script before any delete.
@@ -3658,7 +3657,7 @@ fn the_class_starting_values_delete_then_create_in_class_order() {
     assert!(pool_definitions(vm, enemy.mind).is_empty(), "no class: only the delete");
     let player = make(vm, "WillowGame.WillowPlayerController");
     // Not the authority and with no manager: CreatePool returns PoolRef::INVALID without spawning a manager
-    // (NATIVE_RESOURCE_POOL_GAPS.md section 2.4).
+    // (NATIVE_RESOURCE_POOL_GAPS.md section 2.4 / NATIVE_AI_HOLDS_AND_SCRIPTED_MOVEMENT.md §3.1).
     apply_class_starting_values(vm, player, Some(two)).unwrap();
     assert!(pool_definitions(vm, player).is_empty());
     assert_eq!(crate::hit::access::object(vm, player, "ResourcePoolManager").unwrap(), None);
@@ -3832,10 +3831,17 @@ fn the_player_override_handles_duplicate_resource_and_refuses_missing_player_cla
     set_player_class(vm, player, Some("ToyPlayerStarting.Class_Player"));
     apply(vm, player, Some(class)).unwrap();
     set_player_class(vm, player, Some("ToyPlayerStarting.Class_DupExp"));
+    // Duplicate resource across base ResourcePools and override ExperiencePoolDefinition (`bReinitializeExistingPool = false`,
+    // NATIVE_RESOURCE_POOL_GAPS.md §2.3 / NATIVE_AI_HOLDS_AND_SCRIPTED_MOVEMENT.md §3.1): keeps first pool intact,
+    // writes invalid ResourcePoolReference into ExpPool, and runs OnPlayerClassChange.
     apply(vm, player, Some(dup)).unwrap();
     assert_eq!(pool_definitions(vm, player), names(&[(0, "Pool_Health")]));
-    assert_eq!(reference(vm, player, "ExpPool").0, ow_world::pools::PoolRef::INVALID.index);
-    assert_eq!(*calls.borrow(), [6, 1], "event fires after duplicate no-op");
+    let exp_ref = reference(vm, player, "ExpPool").1;
+    assert_eq!(
+        ow_world::pools::read_ref(&vm.space, &exp_ref).unwrap(),
+        ow_world::pools::PoolRef::INVALID
+    );
+    assert_eq!(*calls.borrow(), [6, 1], "event ran after duplicate skip");
     set_role(vm, player, false);
     apply(vm, player, Some(dup)).unwrap();
     assert_eq!(pool_definitions(vm, player), names(&[(0, "Pool_Health")]));
@@ -3989,9 +3995,10 @@ fn a_refusal_after_the_first_delete_is_terminal() {
     assert_eq!(pool_definitions(vm, player).len(), 3, "the pools stay made");
 }
 
-/// Settled open question 3 (`NATIVE_RESOURCE_POOL_GAPS.md` section 2.4): making pools on a non-authoritative manager
-/// while the player controller IS authoritative deletes nothing, creates nothing, writes `PoolRef::INVALID` into set
-/// named fields (`AccuracyPool`), and still runs `OnPlayerClassChange`.
+/// Settled open question 3 (`NATIVE_RESOURCE_POOL_GAPS.md` §2.4 / `NATIVE_AI_HOLDS_AND_SCRIPTED_MOVEMENT.md` §3.1):
+/// making pools on a non-authoritative manager while the player controller IS authoritative deletes nothing, creates
+/// nothing, writes `PoolRef::INVALID` into set named fields (`AccuracyPool`), leaves unset fields untouched, and still
+/// runs `OnPlayerClassChange`.
 #[test]
 fn pools_to_make_on_a_non_authoritative_manager_store_invalid_refs_and_run_event_on_authoritative_controller() {
     let (mut run, _dir, player, calls, _s) = player_starting_hooked(ParityMode::Off);
@@ -4000,17 +4007,19 @@ fn pools_to_make_on_a_non_authoritative_manager_store_invalid_refs_and_run_event
     set_player_class(vm, player, None);
     let class = crate::hit::stock_object(vm, "ToyPlayerStarting.Class_Player").unwrap();
     crate::hit::pools::apply_class_starting_values(vm, player, Some(class)).unwrap();
-    let pools = pool_definitions(vm, player);
+    let (pools, off_hand_before) = (pool_definitions(vm, player), reference(vm, player, "OffHandAccuracyPool").1);
     let manager = crate::hit::access::object(vm, player, "ResourcePoolManager").unwrap().unwrap();
     set_role(vm, manager, false);
     crate::hit::pools::apply_class_starting_values(vm, player, Some(class)).unwrap();
-    assert_eq!(pool_definitions(vm, player), pools, "non-authoritative manager untouched");
+    assert_eq!(pool_definitions(vm, player), pools, "existing pools untouched");
+    let acc_ref = reference(vm, player, "AccuracyPool").1;
     assert_eq!(
-        reference(vm, player, "AccuracyPool").0,
-        ow_world::pools::PoolRef::INVALID.index,
-        "set definition stores invalid ref from CreatePool"
+        ow_world::pools::read_ref(&vm.space, &acc_ref).unwrap(),
+        ow_world::pools::PoolRef::INVALID,
+        "set definition receives invalid reference"
     );
-    assert_eq!(*calls.borrow(), [3, 3], "authoritative controller still runs OnPlayerClassChange");
+    assert_eq!(reference(vm, player, "OffHandAccuracyPool").1, off_hand_before, "unset definition untouched");
+    assert_eq!(*calls.borrow(), [3, 3], "event ran on authoritative controller");
 }
 
 /// Item 4: the override is decided from the controller after the base. A callback in the base's second pool sets
@@ -4180,9 +4189,9 @@ fn the_login_path_refusal_is_terminal_after_the_writes() {
     assert_eq!(pool_definitions(vm, skill), names(&[(0, "Pool_Health"), (1, "Pool_Exp")]), "the writes stay");
 }
 
-/// Settled open question 3 (`NATIVE_RESOURCE_POOL_GAPS.md` section 2.4): a callback in the base takes the manager's
-/// authority away; the override's `CreatePool` returns `PoolRef::INVALID`, stores it in `ExpPool` without creating a
-/// pool, and the authoritative controller still invokes `OnPlayerClassChange`.
+/// Settled open question 3 (`NATIVE_RESOURCE_POOL_GAPS.md` §2.4 / `NATIVE_AI_HOLDS_AND_SCRIPTED_MOVEMENT.md` §3.1):
+/// a callback in the base takes the manager's authority away; the override's `CreatePool` returns `PoolRef::INVALID`,
+/// stores it in `ExpPool` without creating a pool, keeps the base's pools, and runs `OnPlayerClassChange`.
 #[test]
 fn a_manager_that_loses_authority_during_the_base_stores_invalid_override_ref_and_fires_event() {
     let (mut run, _dir, player, calls, s) = player_starting_hooked(ParityMode::Off);
@@ -4193,8 +4202,12 @@ fn a_manager_that_loses_authority_during_the_base_stores_invalid_override_ref_an
     let hooked = crate::hit::stock_object(vm, "ToyPlayerStarting.Class_Hook").unwrap();
     crate::hit::pools::apply_class_starting_values(vm, player, Some(hooked)).unwrap();
     assert_eq!(pool_definitions(vm, player), names(&[(0, "Pool_Health"), (1, "Pool_Hook")]), "no experience pool");
-    assert_eq!(reference(vm, player, "ExpPool").0, ow_world::pools::PoolRef::INVALID.index);
-    assert_eq!(*calls.borrow(), [2], "event still runs on authoritative controller");
+    let exp_ref = reference(vm, player, "ExpPool").1;
+    assert_eq!(
+        ow_world::pools::read_ref(&vm.space, &exp_ref).unwrap(),
+        ow_world::pools::PoolRef::INVALID
+    );
+    assert_eq!(*calls.borrow(), [2], "event ran on authoritative controller");
 }
 
 /// Item 5: before anything is deleted, a `ResourcePools` declared with another element kind is refused even when the
@@ -4237,8 +4250,14 @@ fn the_route_natives_answer_what_the_note_settles() {
     let pawn = make(vm, "ToyRoute.ToyRoutePawn");
     let component = make(vm, "ToyRoute.ToySMComponent");
     set(vm, pawn, "SMComponent", Value::Object(Some(component))).unwrap();
-    let refused = set_default_physics(vm, pawn).unwrap_err();
-    assert!(matches!(&refused, VmError::NotYet(n) if n.missing == ow_core::Missing::NotRead), "{refused}");
+    // Missing archetype is an exact no-op (NATIVE_GAMEPLAY_BALANCE_SKILLS_AND_VM_GAPS.md §3.1).
+    set_default_physics(vm, pawn).unwrap();
+    // With an archetype recorded, going past the gates reaches default_physics (which reads `Physics`),
+    // while `bIsDead` still exits early before touching `past_the_gates`.
+    let arch = make(vm, "ToyRoute.ToyRoutePawn");
+    crate::hit::with_state(vm, |s| s.archetypes.insert(pawn, arch)).unwrap();
+    let past_gates = set_default_physics(vm, pawn).unwrap_err();
+    assert!(matches!(&past_gates, VmError::Script { .. }), "{past_gates}");
     set(vm, pawn, "bIsDead", Value::Bool(true)).unwrap();
     set_default_physics(vm, pawn).unwrap();
     let player = make(vm, "WillowGame.WillowPlayerPawn");
@@ -4339,10 +4358,14 @@ fn a_pawn_in_its_spawn_move_keeps_its_physics() {
         pawn
     };
     let spawning = with_move(vm, "WillowGame.SpecialMove_Spawned");
+    let arch_s = make(vm, "ToyRoute.ToyRoutePawn");
+    crate::hit::with_state(vm, |s| s.archetypes.insert(spawning, arch_s)).unwrap();
     set_default_physics(vm, spawning).unwrap();
     let other = with_move(vm, "ToyRoute.ToyOtherMove");
-    let refused = set_default_physics(vm, other).unwrap_err();
-    assert!(matches!(&refused, VmError::NotYet(n) if n.missing == ow_core::Missing::NotRead), "{refused}");
+    let arch_o = make(vm, "ToyRoute.ToyRoutePawn");
+    crate::hit::with_state(vm, |s| s.archetypes.insert(other, arch_o)).unwrap();
+    let past_gates = set_default_physics(vm, other).unwrap_err();
+    assert!(matches!(&past_gates, VmError::Script { .. }), "{past_gates}");
 }
 
 /// NATIVE_LINKS_13_14.md section 8, test 2 (lane IMPL-LINKS-13-14, the hub's rulings on #796): the Off AI adopt sets
