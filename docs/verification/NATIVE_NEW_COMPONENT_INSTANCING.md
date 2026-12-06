@@ -219,10 +219,13 @@ only while the pickup world lacks the mesh layer. With link 8's layer, the stop 
 
 1. **UNVERIFIED:** every rule above.
 2. **Not read:**
-   - the graph's engine-state branches (not needed on this side, editor and loading modes);
-   - the configuration and localisation readers behind bit 10;
+   - the graph's engine-state branches (not needed on this side, editor and loading modes) *(read since in
+     [NATIVE_VM_INTERP_EVAL_GAPS.md](NATIVE_VM_INTERP_EVAL_GAPS.md) section 5, decision `2026-12-05-76`)*;
+   - the configuration and localisation readers behind bit 10 *(read since in
+     [NATIVE_VM_INTERP_EVAL_GAPS.md](NATIVE_VM_INTERP_EVAL_GAPS.md) section 4, decision `2026-12-05-76`)*;
    - native constructors' writes;
-   - the header fields refreshed when a component is re-pointed.
+   - the header fields refreshed when a component is re-pointed *(read since in
+     [NATIVE_VM_INTERP_EVAL_GAPS.md](NATIVE_VM_INTERP_EVAL_GAPS.md) section 5.1, decision `2026-12-05-76`)*.
 3. **By fit:** bit 23 as "has components", bit 10 as "per-object config", and the native-field flag that the
    component method skips.
 4. **The census stand-in** holds for the shipped packages only. A field declared `ObjectProperty` of a component class

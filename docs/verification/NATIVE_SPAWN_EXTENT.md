@@ -11,6 +11,11 @@ It answers open question 3 of NATIVE_SPAWN_PLACEMENT.md, "the bounding-cylinder 
 cylinder collision component". Section 2 of that note gives the extent when the template's `CollisionComponent` is a
 cylinder.
 
+**Read since (2026-12-05, decision `2026-12-05-73`):** [NATIVE_PLACEMENT_AND_ENCROACHMENT_GAPS.md](NATIVE_PLACEMENT_AND_ENCROACHMENT_GAPS.md)
+section 1 confirms across all 322 `Actor` native class tables that only 3 `GetBoundingCylinder` implementations exist
+(`NavigationPoint` subtree, `Pawn` subtree, and `Actor` default), closing full-hierarchy dispatch beyond the earlier
+6-class allowlist. Every rule remains UNVERIFIED in the running game.
+
 **Why it matters.** Slice link 9 (`phaselock_enemy`) stops at its `spawn` step with "the actor's bounding-cylinder
 rule". The cast spawns `WillowPlayerPawn` from its class default, and that template's `CollisionComponent` is None (a
 local run showed it). So the spot search needs the other branch.

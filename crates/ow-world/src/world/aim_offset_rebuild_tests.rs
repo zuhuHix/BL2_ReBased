@@ -8,7 +8,6 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use ow_attr::AttributeSystem;
-use ow_core::notyet::Missing;
 use ow_core::{DetMap, ObjectPath, ParityMode};
 use ow_defs::DefStore;
 use ow_defs::identity::IdentityPolicy;
@@ -243,49 +242,56 @@ fn the_parent_pass_puts_an_ancestor_before_the_first_bone_needing_it() {
     assert_eq!(x.bytes(n, "RequiredBones"), [0, 3, 1, 4]);
 }
 
-/// Test 7: the limits and their order. 257 bones: the byte `NotRead`; 256 answered. 256 components: the byte
-/// `NotRead`; 255 answered. 257 bones with a malformed component list: the bone limit, so the components were not
-/// read yet. All refusals write-free.
+/// `NATIVE_TREE_TICKS_AND_AIM_OFFSET_GAPS.md` §3.1: no count limit exists for `> 256` bones or `> 255` components;
+/// `AimCpntIndexLUT` has full `RefSkeleton.Num()` length, bone and component indices truncate to low 8 bits (`mod 256`),
+/// and malformed component lists remain `VmError::Script` regardless of bone count.
 #[test]
 fn the_byte_limits_in_the_note_s_order() {
     let wide = |n: usize| skeleton(&(0..n).map(|i| if i == 0 { None } else { Some(0) }).collect::<Vec<_>>(), None);
     let mut x = fx(Some(vec![wide(257), wide(256), small()]));
     let a = x.profile("A", &[]);
-    let b = x.profile("B", &[Some("Bone1")]);
-    let n = x.node(vec![a.clone(), b.clone()], 0);
-    match x.refusal(n, 1) {
-        VmError::NotYet(e) => assert_eq!((e.missing, &*e.what), (Missing::NotRead, PAST_A_BYTE)),
-        other => panic!("{other:?}"),
-    }
-    let n = x.node(vec![a.clone(), b], 1);
+    let b = x.profile("B", &[Some("Bone256"), Some("Bone1")]);
+    let n = x.node(vec![a.clone(), b], 0);
+    x.by_index(n, 1).unwrap();
+    let lut = x.bytes(n, "AimCpntIndexLUT");
+    assert_eq!(lut.len(), 257, "AimCpntIndexLUT sized to full RefSkeleton.Num()");
+    assert_eq!(lut[256], 0, "component 0 stored at full bone index 256");
+    assert_eq!(lut[1], 1, "component 1 stored at bone index 1");
+    assert_eq!(x.bytes(n, "RequiredBones"), [0, 1], "bone 256 truncated to 0, sorted with bone 1");
+
+    // 256 bones: LUT length 256.
+    let b1 = x.profile("B1", &[Some("Bone1")]);
+    let n = x.node(vec![a.clone(), b1], 1);
     x.by_index(n, 1).unwrap();
     assert_eq!(x.bytes(n, "AimCpntIndexLUT").len(), 256, "256 bones answered");
-    let names: Vec<Option<&str>> = vec![Some("Bone1"); 256];
-    let c256 = x.profile("C", &names);
-    let n = x.node(vec![a.clone(), c256], 2);
-    match x.refusal(n, 1) {
-        VmError::NotYet(e) => assert_eq!(&*e.what, PAST_A_BYTE),
-        other => panic!("{other:?}"),
-    }
-    let c255 = x.profile("D", &names[..255]);
+
+    // 257 components (indices 0..=256): index 255 writes 255, index 256 wraps to 0.
+    let mut names257: Vec<Option<&str>> = vec![Some("Bone1"); 257];
+    names257[255] = Some("Bone2");
+    names257[256] = Some("Bone3");
+    let c257 = x.profile("C257", &names257);
+    let n = x.node(vec![a.clone(), c257], 2);
+    x.by_index(n, 1).unwrap();
+    let lut = x.bytes(n, "AimCpntIndexLUT");
+    assert_eq!(lut[2], 255, "component 255 stores 255 (aliases LUT_NONE)");
+    assert_eq!(lut[3], 0, "component 256 wraps mod 256 to 0");
+
+    // 255 components: last component writes 254.
+    let names255: Vec<Option<&str>> = vec![Some("Bone1"); 255];
+    let c255 = x.profile("D", &names255);
     let n = x.node(vec![a.clone(), c255], 2);
     x.by_index(n, 1).unwrap();
     assert_eq!(x.bytes(n, "AimCpntIndexLUT")[1], 254, "the last of 255 positions");
-    // Review of #745: the literal case, 257 bones with a 256-component profile, is refused past a byte. Both limits
-    // share one text, so this case does not show which one fired; the malformed-list case below proves the order.
-    let e256 = x.profile("E", &names);
-    let n = x.node(vec![a.clone(), e256], 0);
-    match x.refusal(n, 1) {
-        VmError::NotYet(e) => assert_eq!((e.missing, &*e.what), (Missing::NotRead, PAST_A_BYTE)),
-        other => panic!("{other:?}"),
-    }
-    // The order: 257 bones and a malformed list is the bone limit, not the list's script error.
+
+    // With no bone-count refusal, a malformed component list on a 257-bone mesh is a script error.
     let broken = Value::structure(x.profile, vec![Value::Name(ow_object::ids::NameId::NONE), Value::array(vec![Value::Int(1)])]);
     let n = x.node(vec![a, broken], 0);
-    match x.refusal(n, 1) {
-        VmError::NotYet(e) => assert_eq!(&*e.what, PAST_A_BYTE),
-        other => panic!("{other:?}"),
-    }
+    assert!(matches!(x.refusal(n, 1), VmError::Script { .. }));
+
+    // Parent-bone closure over byte indices terminates cleanly on a 260-bone chain with truncated byte indices.
+    let chain_parents: Vec<Option<usize>> = (0..260).map(|i| if i == 0 { None } else { Some(i - 1) }).collect();
+    let closed = with_parents_bytes(&[3], &chain_parents);
+    assert_eq!(closed, [0, 1, 2, 3]);
 }
 
 /// Test 8: the profiles layer's text names and the decoded name ids give the same lists, a numbered name included
