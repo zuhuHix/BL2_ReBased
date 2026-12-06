@@ -60,6 +60,110 @@ A lane adds its row directly under the next line, above the newest row, in the f
 
 Update this file in the commit that changes a number. Paste real output in reports; do not copy these numbers.
 
+**HEADLESS-OFF-SLICE-GATE-14-OF-14 (2026-12-05, pc-hummer, Runner R JOB 152, on main 1e0281e / PR #996):** AI-assisted
+(Antigravity). Baseline recorded on `main` (`1e0281e97a38858e1783f10b6a77bc98ed9d948c`, after 60 PRs landed through
+`#996`). Automated build and tests: `cargo build --workspace` and `cargo build --release -p ow-cli` exited 0 (0
+warnings); `cargo test --workspace --no-fail-fast`: 4,558 passed / 0 failed / 59 ignored; `tests/crate_edges_test.py`:
+19/19 OK; `tools/verify_packages.py --reader target/release/ow-package.exe`: 9/9 packages, 3,339/3,339 class bodies
+exact (verified on Runner R JOB 151 `#889`, unchanged in `#996`); `ctest` not run on Runner R (`build/` is not
+configured there). Runtime (headless host): installed Off strict `--slice-gate` x2 under `tools/ue_lock.ps1` exited 0 /
+0, 14/14 ok (`L1` to `L14`), 0 notyet, 0 errors, `X = 14.000/14 = 100.0%`, `dup/twice = 0`, `rerun diff = 0`. Visual
+and real-game parity: not run (UNVERIFIED in the running game; the passing headless host gate is not real-game parity).
+
+**ANALYST-COMPONENT-ATTACH-SKELETAL-AND-TREE-GAPS (2026-12-05, pc-hummer, docs only, on
+docs/native-component-attach-skeletal-and-tree-gaps from main 46d458852):** AI-assisted (Antigravity). Analyst Batch 2
+of 2: NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md documents the 44 listed literal `NotYet::not_read` sites across
+10 simulation-engine files (`ow-inventory` `attach_mesh.rs`, `particle_activation.rs`, `pickup_particles.rs`,
+`pickup_rb.rs`, `psc_color.rs`, `equip/particle_effect.rs`; `ow-world` `bone_transform.rs`, `collision_setters.rs`,
+`component_setters.rs`, `tree_lookup.rs`) on `origin/main` `46d458852` (analysis complete; runtime refusals remain on
+`main` awaiting Off implementer lanes): (1) `SkeletalMeshComponent.HideBoneByName` updates reflected
+`BoneVisibilityStates` (`2` explicit / `0` hidden-by-parent / `1` visible) and zeroes matching `SpaceBases` scale,
+touching PhysX only when `PhysBodyOption` is non-zero and `PhysicsAssetInstance` is present; `Actor.AttachComponent` on
+`bAttached` detaches first (removing from prior `Owner.Components` and handling nested `SkeletalMeshComponent.Attachments`
+plus `ParentAnimComponent` cleanup, or refusing nested skeletal detach as `LayerAbsent("scene detach")`); (2) immediate
+`conditional_update` reattach stops (`particle_activation.rs:362, 365`) run regardless of owner tick flags, while
+deferred `BeginDeferredReattach` (`REATTACH_OWNER`) and `BeginDeferredUpdateTransform` (`C2`) invoke
+`Owner.ForceUpdateComponents(false)` strictly on static or tick-disabled live non-template owners, and ownerless
+`REATTACH_SCENE` and `D` are pure scene/render proxy refreshes (`LayerAbsent` / `HeadlessPresentation`); (3)
+`ParticleSystemComponent` `StopAudio` requires non-null `SourceComponent`, non-zero `AkPlayingId`, and `IsPlaying`
+(`LOOPING_UNREAD` zero `AkPlayingId` is not playing), `PHYSX` is a rendering-tier config boundary, `SetTemplate(None)`
+resets and clears `bAcceptsLights` and `WarmupTime` without activate/reattach, and `ActivateSystem` with null `Template`
+skips delay/audio steps while updating `bIsActive`, `bHasBeenActivated`, and `LastRenderTime`; (4)
+`SpawnPickupParticles` calls `DestroyPickupParticles` when `PickupParticles` is null, loads
+`GD_AnemonePackageDef.ItemSetDef_Anemone` and reads `RainbowRarityLocatorStickOverride` on `RARITY_Rainbow`, and
+`InitializePickupForRBPhysics` `NO_ASSET` calls `InitializeRBPhysics` (`Actor.InitRBPhys`, default `LayerAbsent`, with
+the logged at-rest no-op strictly within decision `2026-12-04-32` R3's L5 `WillowItem` scope); (5) `ForceSkelUpdate`
+runs zero-dt `TickAnimNodes`, `TickMorphTargets`, `UpdateLOD`, `UpdateSkelPose`, and `ConditionalUpdateTransform` with
+temporary `LastRenderTime`, `SetActorCollision` `OWNER_STEP` calls `Owner.FindTouchingActors`
+(`LayerAbsent("spatial collision")`), and `FindAnimNode` (`GATHER`: depth-first pre-order `GetNodes`) and
+`FindSkelControl` (`FOREIGN`) perform zero `Outer` or copy-membership checks; (6) 16 pure residency/harness guards
+reclassify to `LayerAbsent`, and `FlagExpressionEvaluator` (`particle_effect.rs:222`, walking `FlagChain` /
+`FlagDefinition` / `TimeSeconds`) requires transitive residency and loaded-code preflight before reclassification.
+Workspace sanity census on `origin/main` `46d458852`: 1,114 non-comment `NotRead` calls across 204 production files. No
+code changed in this branch, so no measured number on `main` moved. Visual and real-game parity: not run (UNVERIFIED in
+the running game). Decision `2026-12-05-119`.
+
+**ANALYST-COMBAT-TIMERS-AND-RECENT-DAMAGE-GAPS (2026-12-05, pc-hummer, docs only, on
+docs/native-combat-timers-and-recent-damage-gaps from main 67c36a1af):** AI-assisted (Antigravity). Decision
+`2026-12-05-111` and verification record `docs/verification/NATIVE_COMBAT_TIMERS_AND_RECENT_DAMAGE_GAPS.md` analyze the
+14 listed literal `NotYet::not_read(...)` stops across three files on `67c36a1af` (docs only; Rust implementation and
+reclassification remain pending in follow-up implementer lanes):
+`crates/ow-combat/src/protection_timer.rs` (`L133`, `L144`, `L156`, `L201`, `L279`),
+`crates/ow-combat/src/recent_damage.rs` (`L254`, `L301`, `L306`, `L309`, `L314`), and
+`crates/ow-world/src/timers.rs` (`L212`, `L224`, `L258`, `L265`), plus 3 `NATIVE_INDEX.md` rows and cross-links in
+`NATIVE_DOWN_TIMERS.md`, `NATIVE_RECENT_DAMAGE_AND_LINK14_BLEED.md`, and `NATIVE_ENGINE_CORE.md`. Every binary-derived
+rule is `UNVERIFIED` in the running game (no bl-sdk session). No Rust code edited; docs gates (`decisions_index`,
+`leak_gate`, `git diff --check`, LF/BOM/7-pipe/hygiene, `merge-tree`) checked on `HEAD`.
+
+**ANALYST-AI-FACTORY-RETURN-AIDEF (2026-12-05, pc-hummer, docs only, on docs/native-ai-factory-return-aidef from main
+36afe723):** AI-assisted (Antigravity). Addendum in NATIVE_AI_CLEAR_STATE.md section 1.6 records the analysis for the
+pre-landing integration blocker observed when combining `#906` (`ClearState` `NodeList` guard) with an earlier revision
+of `#909` (before commit `4e12108`) that bound the shared cooked `AIDef` onto `AIComponent.AIDef`: (1)
+cooked `Ice_Dynamic.upk` census shows `AIDef_PrimalBeastAdult` carries 10 cooked `Action` templates (and 3 `Resource`
+entries) across 14 `NodeList` entries and `AIDef_PrimalBeastBaby` carries 5 cooked `Action` templates (0 `Resource`)
+across 7 entries; (2) in `Borderlands2.exe`, `AIFactoryBase.ReturnAIDef`, `AIDefinition.Reset`,
+`AIFactoryBase.ReturnActionSequence`, and `ActionSequence.Reset` run unconditionally (never skipping reset when absent
+from `AIDefinitionRecords`), wiping every `NodeList[*].Action` to `None`, running `ActionSequence.ScriptCleanUp` (empty
+on `ActionSequence` and `Action_Patrol`), returning `ParentSequence`/`ChildSequence`, calling `EndLatentAction`, and
+clearing flags/rule/factory pointers; (3) `Default__WillowAIComponent`, `WillowMind.Possess` /
+`InitializeCharacterClass`, and `WillowAIPawn.PostSpawn` all leave `AIComponent.AIDef == None` until `InitAI` binds a
+private per-AI runtime clone via `TheAIFactory.GetAIDef` / `GetActionSequence` (while the cooked asset stays on
+`AIClass.AIDef`). Commit `4e12108` on open PR `#909` already implements the fix (`adopt` preloads `AIClass.AIDef`
+without binding the shared cooked asset onto `AIComponent.AIDef`), pending landing on `main` and final gate measurement.
+No code changed in this PR, so no measured number on `main` moved. UNVERIFIED in game. Decision `2026-12-05-52`.
+
+**ANALYST-RESOURCE-POOL-GAPS (2026-12-05, pc-hummer, docs only, on docs/native-resource-pool-gaps from main
+ef0b55b3):** AI-assisted (Antigravity). NATIVE_RESOURCE_POOL_GAPS.md supplies clean-room evidence for a follow-up Off
+implementation closing all 16 behavioural `NotRead` gaps across `crates/ow-combat/src/hit/pools.rs` (14 total; 5
+loader/residency guards kept) and `crates/ow-world/src/pools.rs` (8 total; 1 service-wiring guard kept; runtime refusals
+remain on `main` awaiting implementation): (1) shared `ResourcePool` post-stamp hook across all 5 subclasses (4 empty
+no-ops; `ShieldResourcePool` runs the shield-primed hook on **both** `ResetIdleTimer` and `SetCurrentValue`,
+correcting `ow-world`'s `SetCurrentValue` assumption, and unchecked `ShieldDef` maps to `VmError::Script`); (2)
+`ResourcePoolManager.CreatePoolAtIndex` spawning when `Mgr` is `None` and `PoolDef` is non-`None`, cross-manager
+`DeletePool` deleting `PoolRef`'s `Resource` from `Mgr`, and `ApplyCharacterClassStartingValues` passing
+`bReinitializeExistingPool = false` with no upfront non-authority/unspawned-manager refusal (closing
+`NATIVE_CLASS_STARTING_VALUES.md` open question 3); (3) complete 3-tree `IResourcePoolProvider` census (`Controller`,
+`GameReplicationInfo`, `WillowVehicleBase`/`WillowVehicle`), generic `ResourceContextResolver` dispatch and `None` on
+non-providers in `query_pool`, and `Controller.GetResourcePoolForResourceDefinition` driven-`WillowVehicle` fallback;
+(4) complete 5-class `WillowPawn` census for `GetExpLevel`, `IsStaggered`, and 3-class `DropCombatPerch` (full drop
+body read; projectile init boundary maps to `LayerAbsent`). No code changed, so no measured number moved. UNVERIFIED in
+game. Decision `2026-12-05-44`.
+
+**ANALYST-L14-BLEED-OUT-RESPAWN (2026-12-05, pc-hummer, docs only, on docs/native-l14-bleed-out-respawn from main
+c4e7c3cd1):** AI-assisted (Antigravity / Gemini 4 Neon). [NATIVE_L14_BLEED_OUT_RESPAWN.md](NATIVE_L14_BLEED_OUT_RESPAWN.md)
+traces the full Link 14 (`bleed_out_respawn`, `bleed:50`) UnrealScript call graph and supplies clean-room evidence for
+future Off implementations of all 19 remaining unread/partial/unported Link 14 native functions (`Skill.GetSkillState`,
+`Skill.IsSkillForInstigator`, `Core.Object.NotEqual_InterfaceInterface`, `WillowPlayerController.GetInjuredDefinition`,
+`WillowHUD.GetHUDMovie`, `WillowHUD.StartFade`, `Pawn.SetAnchor` exact fields,
+`WillowGlobals.GetVehicleLifetimeManager` lazy spawn, `VehicleLifetimeManager.NotifySetCinematicMode`,
+`WorldInfo.GetStreamingPersistentMapName`, `SkeletalMeshComponent.GetBoneLocation`,
+`PrimitiveComponent.SetRBCollidesWithChannel`, `MaterialInterface.GetMaterial`,
+`ParticleSystemComponent.DeactivateSystem`, `Emitter.SetTemplate`, `EmitterPool.SpawnEmitter`,
+`WorldSoundManager.StaticPlayWorldAkEvent`, and `WillowEffectCoordinator.PushEffect` / `PopEffect`), plus
+`Actor.Trace`'s `WillowPlayerPawn` source virtual (`T3` analysis closed; runtime refusal remains on `origin/main`
+awaiting implementation) and approved Hub rulings L14-R1..L14-R3 (Option A) (including `Actor.SetLocation` in
+`ResurrectAtLocation`). No code changed, so no measured number moved. UNVERIFIED in game. Decision `2026-12-05-11`.
+
 **ANALYST-BLEND-SETTERS-AND-SKELMESH-GAPS (2026-12-05, pc-hummer, docs only, on
 docs/native-blend-setters-and-skelmesh-gaps from main ef0b55b3):** AI-assisted (Antigravity).
 NATIVE_BLEND_SETTERS_AND_SKELMESH_GAPS.md documents clean-room contracts for a follow-up implementation lane covering
@@ -221,6 +325,20 @@ reached native groups (`WillowPlayerController.SetupPostProcessOverlay`, `Update
 `SetBehindView` component setters, while R2 `WillowPlayerStats.IncrementIntStat` stays strict `NotRead` on non-None
 `PlayerStats` under either setting). No code changed, so no measured number moved. UNVERIFIED in game. Decision
 `2026-12-05-06`.
+
+**ANALYST-SHIELD-PENETRATION-AND-SETLOCATION (2026-12-04, pc-hummer, docs only, on
+docs/native-shield-penetration-and-setlocation from main fe092ee4, rebased onto ef0b55b3):** AI-assisted (Antigravity /
+Gemini 4 Neon). NATIVE_SHIELD_PENETRATION_AND_SETLOCATION.md supplies the evidence for future Off implementations of
+(1) the shield-penetration roll (`ShouldDamageSourcePenetrateShields`: `<= 0.001` no-RNG false guard, `rand() / 32767.0
+* 100.0 <= chance` roll, stage 10 bypass calling `SetShieldStrength(S_before)`); (2) `Actor.SetLocation` (`FarMoveActor`
+with shared `FindSpot`, `CheckEncroachment` `bTouch = false`, and `FindTouchingActors`, clarifying blocked,
+world-only, touch-only, and no-geometry `None`/`NoLevel` behavior for link 14's `ResurrectAtLocation`); (3) all
+remaining unread `Skill.NotifySkillEvent` switch cases (`11, 14, 17..=22, 27..=29, 32, 33, 35, 36, 40..=42`, constraint
+filter, and `Pipeline` `LastKillExcessDamageDealt` prelude preserving `NotRead` per
+`NATIVE_SKILL_EVENT_DISPATCH_AND_STATUS_CLEAR.md` section 1.4 until confirmed past `MapProperty`); and (4)
+`WillowPlayerController.PlayUIAkEvent` / `WillowPlayerPawn.PlayUIAkEvent` confirmed as pure Wwise audio presentation
+with zero gameplay writes, and records both approved Hub rulings (extending `2026-12-04-05`, Off only). No code
+changed, so no measured number moved. UNVERIFIED in game. Decision 2026-12-04-09.
 
 **ANALYST-MISSION-KILL-CREDIT-AND-SECOND-WIND (2026-12-04, pc-hummer, docs only, on
 docs/native-mission-kill-credit-and-second-wind from main 418bc967, rebased onto 75ea2cdd):** AI-assisted (Antigravity
