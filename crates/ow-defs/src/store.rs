@@ -2232,6 +2232,26 @@ impl DefStore {
             .is_some_and(|props| props.contains(&prop))
     }
 
+    /// Clears the skipped-decode taint for `(obj, prop)` in [`ParityMode::Off`] after a clean whole-slot overwrite
+    /// replaces the entire property value. Leaves [`DefStore::is_skipped`] ("as loaded") and [`ParityMode::Reference`]
+    /// untouched.
+    pub fn clear_skipped_taint(&mut self, obj: ObjRef, prop: PropId) {
+        if self.mode == ParityMode::Reference {
+            return;
+        }
+        let mut handles = self.handles.borrow_mut();
+        let remove_entry = match handles.tainted_skipped.get_mut(&obj) {
+            Some(props) => {
+                props.retain(|&p| p != prop);
+                props.is_empty()
+            }
+            None => false,
+        };
+        if remove_entry {
+            handles.tainted_skipped.remove(&obj);
+        }
+    }
+
     /// Whether `obj` is a handle whose load already failed: [`DefStore::ensure_loaded`] returns that error again and
     /// changes nothing (one of the [`DefStore::is_unloaded`] handles; review r2 of #480, L2).
     pub fn is_failed(&self, w: &ObjectSpace, obj: ObjRef) -> bool {

@@ -172,6 +172,14 @@ pub enum Native {
 
 /// F1 (the note's section 6): `o`'s `GestaltData` slot is held whole, read as it stands, with no decode and no load.
 pub fn held_whole(vm: &Vm, o: ObjRef, native: Native) -> Result<(), VmError> {
+    held_whole_checked(vm, o, native, true)
+}
+
+/// F1 check with optional skipped-decode refusal: callers that read `o`'s existing `GestaltData` (the fill, which
+/// preserves `GestaltAccessoryList` and `GestaltPartMatricesContainer`, and the copy's source) require a clean slot
+/// (`require_clean = true`), while the copy's destination replaces the entire slot and only needs layout, residency,
+/// and slot-completeness checks (`require_clean = false`).
+fn held_whole_checked(vm: &Vm, o: ObjRef, native: Native, require_clean: bool) -> Result<(), VmError> {
     let x = vm.space.heap.get(o)?;
     let slotless = u32::try_from(x.slots.len()).ok() != vm.space.classes.get_layout(x.class).map(|l| l.slot_count());
     if slotless {
@@ -191,7 +199,7 @@ pub fn held_whole(vm: &Vm, o: ObjRef, native: Native) -> Result<(), VmError> {
         Native::Init => (INIT, INIT_MISMATCH, INIT_RECORD),
     };
     let p = vm.space.prop(x.class, "GestaltData").ok_or_else(|| bad(what, text))?;
-    if vm.defs.is_skipped_or_inherited(&vm.space, o, p) {
+    if require_clean && vm.defs.is_skipped_or_inherited(&vm.space, o, p) {
         return Err(NotYet::not_read(
             format!("{what}: GestaltData was skipped on decode (tainted default)"),
             record,
@@ -441,35 +449,50 @@ pub fn fill_value(vm: &Vm, current: &Value, g: ObjRef, names: &[NameId]) -> Resu
     Ok(v)
 }
 
-/// A planned whole-slot write: the object, its `GestaltData` property and the new value.
+/// A planned whole-slot write: the object, its `GestaltData` property, the new value, and whether the write replaces
+/// every member of the slot from clean inputs (clearing any prior skipped-decode taint on `object.prop`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct SlotWrite {
     pub object: ObjRef,
     pub prop: ow_object::ids::PropId,
     pub value: Value,
+    pub clear_skipped: bool,
 }
 
 impl SlotWrite {
-    /// The single heap write.
+    /// The single heap write, clearing any skipped-decode taint when the write replaces the entire slot cleanly.
     pub fn apply(self, vm: &mut Vm) -> Result<(), VmError> {
         vm.space.write(self.object, PropAddr::scalar(self.prop), self.value)?;
+        if self.clear_skipped {
+            vm.defs.clear_skipped_taint(self.object, self.prop);
+        }
         Ok(())
     }
 }
 
 /// `value` checked against `o`'s `GestaltData` declaration with the heap's own write rules, as the planned write.
-fn checked(vm: &Vm, o: ObjRef, p: ow_object::ids::PropId, kind: &PropKind, value: Value, what: &str) -> Result<SlotWrite, VmError> {
+fn checked(
+    vm: &Vm,
+    o: ObjRef,
+    p: ow_object::ids::PropId,
+    kind: &PropKind,
+    value: Value,
+    what: &str,
+    clear_skipped: bool,
+) -> Result<SlotWrite, VmError> {
     vm.space
         .heap
         .check_value(&vm.space.classes, kind, &value)
         .map_err(|e| bad(what, format!("the GestaltData write would be refused: {e}")))?;
-    Ok(SlotWrite { object: o, prop: p, value })
+    Ok(SlotWrite { object: o, prop: p, value, clear_skipped })
 }
 
 /// The fill's preflight (module documentation, steps 1 to 5) for component `c`, definition `g` and names `names`:
 /// the planned write. Writes, loads and draws nothing.
 pub fn plan_fill(vm: &Vm, c: ObjRef, g: ObjRef, names: &[NameId]) -> Result<SlotWrite, VmError> {
     let (p, kind) = shaped(vm, c, "GestaltData", &CONTAINER, BUILD)?;
+    // `fill_value` clones `c`'s existing `GestaltData` and preserves `GestaltAccessoryList` and
+    // `GestaltPartMatricesContainer` untouched (NATIVE_GESTALT_DATA_LAYER.md section 2), so `c` must be clean.
     held_whole(vm, c, Native::Build)?;
     for (name, shape) in &DEFINITION {
         let (dp, dk) = shaped(vm, g, name, shape, BUILD)?;
@@ -494,21 +517,22 @@ pub fn plan_fill(vm: &Vm, c: ObjRef, g: ObjRef, names: &[NameId]) -> Result<Slot
     }
     let current = vm.space.read(c, PropAddr::scalar(p))?.clone();
     let value = fill_value(vm, &current, g, names)?;
-    checked(vm, c, p, &kind, value, BUILD)
+    checked(vm, c, p, &kind, value, BUILD, false)
 }
 
-/// The copy's check 4 and write plan (module documentation): F1 on `this` then on `from`, then `from`'s value checked
-/// against `this`'s declaration.
+/// The copy's check 4 and write plan (module documentation): F1 on `this` (destination only needs layout, residency,
+/// and slot-completeness checks because the copy replaces all seven members of `GestaltData`) then on `from` (source
+/// must also be free of skipped-decode taint), then `from`'s value checked against `this`'s declaration.
 pub fn plan_copy(vm: &Vm, this: ObjRef, from: ObjRef) -> Result<SlotWrite, VmError> {
-    held_whole(vm, this, Native::Init)?;
-    held_whole(vm, from, Native::Init)?;
+    held_whole_checked(vm, this, Native::Init, false)?;
+    held_whole_checked(vm, from, Native::Init, true)?;
     let class = vm.space.heap.get(this)?.class;
     let p = vm.space.prop(class, "GestaltData").ok_or_else(|| bad(INIT, INIT_MISMATCH))?;
     let kind = vm.space.classes.decl(p).ok_or_else(|| bad(INIT, INIT_MISMATCH))?.kind.clone();
     let from_class = vm.space.heap.get(from)?.class;
     let fp = vm.space.prop(from_class, "GestaltData").ok_or_else(|| bad(INIT, INIT_MISMATCH))?;
     let value = vm.space.read(from, PropAddr::scalar(fp))?.clone();
-    checked(vm, this, p, &kind, value, INIT)
+    checked(vm, this, p, &kind, value, INIT, true)
 }
 
 #[cfg(test)]

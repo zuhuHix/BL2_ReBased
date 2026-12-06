@@ -16,11 +16,12 @@
 //! 3. The path choice. When `GestaltMesh` is set, that definition must be resident ([`NOT_LOADED`], `NotPorted`) and its
 //!    `GestaltSkeletalMesh` a scalar object field. Both set: the gestalt path. Otherwise: the non-gestalt path.
 //! 4. The part walk: `D`'s slots in `AllParts` order ([`WEAPON_ALL_PARTS`] without the two name parts), empty slots
-//!    skipped. Each part must be resident ([`NOT_LOADED`], `NotPorted`). Then come `bIsGestaltMode` (a scalar bool) and
-//!    `NongestaltSkeletalMesh` (a scalar object), and on the gestalt path also `GestaltModeSkeletalMeshName` (a scalar
-//!    name) and `AdditionalGestaltModeSkeletalMeshNames` (a static array of names). A part not in gestalt mode is named
-//!    by its `NongestaltSkeletalMesh` handle's object name. The heap holds that name for an unloaded handle too, so it is
-//!    read without loading the mesh.
+//!    skipped. Each part must be resident ([`NOT_LOADED`], `NotPorted`). Then `bIsGestaltMode` (a scalar bool) is read,
+//!    followed lazily by only the branch-used fields: `GestaltModeSkeletalMeshName` (a scalar name) on the gestalt path
+//!    when `bIsGestaltMode` is true, `NongestaltSkeletalMesh` (a scalar object) when `bIsGestaltMode` is false, and
+//!    `AdditionalGestaltModeSkeletalMeshNames` (a static array of names) on the gestalt path when the resolved primary
+//!    name is not `None`. A part not in gestalt mode is named by its `NongestaltSkeletalMesh` handle's object name. The
+//!    heap holds that name for an unloaded handle too, so it is read without loading the mesh.
 //! 5. The component `C`, on the gestalt path only:
 //!    - None is a data error;
 //!    - so is a class that is not `Engine.SkeletalMeshComponent`, or that declares no scalar struct `GestaltData`;
@@ -327,24 +328,24 @@ pub fn composite_plan(vm: &Vm, data: &Value) -> Result<Option<CompositePlan>, Vm
         };
         resident_definition(vm, part)?;
         let gestalt_mode = bool_field(vm, part, "bIsGestaltMode", BUILD)?;
-        let mesh = object_field(vm, part, "NongestaltSkeletalMesh", BUILD)?;
         if gestalt.is_some() {
-            let own = name_field(vm, part, "GestaltModeSkeletalMeshName", BUILD)?;
-            let extra = names_field(vm, part, "AdditionalGestaltModeSkeletalMeshNames", BUILD)?;
             let name = if gestalt_mode {
-                own
+                name_field(vm, part, "GestaltModeSkeletalMeshName", BUILD)?
             } else {
-                match mesh {
+                match object_field(vm, part, "NongestaltSkeletalMesh", BUILD)? {
                     // The handle's own name: held by the heap for an unloaded handle too (no load).
                     Some(m) => vm.space.heap.get(m)?.name,
                     None => NameId::NONE,
                 }
             };
             if name != NameId::NONE {
+                let extra = names_field(vm, part, "AdditionalGestaltModeSkeletalMeshNames", BUILD)?;
                 names.push(name);
                 names.extend(extra.into_iter().filter(|n| *n != NameId::NONE));
             }
-        } else if let (false, Some(m)) = (gestalt_mode, mesh) {
+        } else if !gestalt_mode
+            && let Some(m) = object_field(vm, part, "NongestaltSkeletalMesh", BUILD)?
+        {
             meshes.push(m);
         }
     }
