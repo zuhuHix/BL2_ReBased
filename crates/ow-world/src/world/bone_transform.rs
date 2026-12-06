@@ -11,11 +11,13 @@
 //!    is `NotYet { LayerAbsent }` (`DEFS_LAYER`);
 //! 2. the field it reads declared with its kind, else `VmError::Script` naming it: `bAttached` a bool, `Animations` an
 //!    object;
-//! 3. `ForceSkelUpdate()`: `bAttached` clear is nothing; set is `NotYet { LayerAbsent }` (`BONE_RENDER_LAYER`), [`FORCE_ATTACHED`];
-//!    `UpdateAnimations()`: `Animations` None is nothing; set runs the per-node step of
-//!    NATIVE_UPDATEANIMATIONS_TREE_TICKS.md ([`super::tree_ticks`], lane IMPL-UPDATEANIMATIONS-TREE-TICKS): its
-//!    preflight first, then the tag and the sequence nodes' writes. It replaces the `NotYet { NotPorted }`
-//!    [`TREE_TICKS`], which no call raises any more (the constant stays for the records that name it).
+//! 3. `ForceSkelUpdate()`: `bAttached` clear is nothing; set is `NotYet { LayerAbsent }` (`BONE_RENDER_LAYER`),
+//!    [`FORCE_ATTACHED`];
+//!    `UpdateAnimations()`: routes receiver residency, `Animations` decode-skip / `None` checks, and the per-node step
+//!    through [`super::tree_ticks::plan`] and [`super::tree_ticks::commit`] (NATIVE_TREE_TICKS_AND_AIM_OFFSET_GAPS.md
+//!    section 2): its preflight first, then the tag and the sequence nodes' writes. It replaces the
+//!    `NotYet { NotPorted }` [`TREE_TICKS`], which no call raises any more (the constant stays for the records that
+//!    name it).
 
 use std::rc::Rc;
 
@@ -76,13 +78,9 @@ fn force_skel_update(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
 }
 
 fn update_animations(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
-    let o = receiver(c, "UpdateAnimations")?;
-    super::component_setters::check_not_skipped(c.vm, o, "Animations", "UpdateAnimations", RECORD)?;
-    if skeletal::read_kind(c.vm, o, "Animations", Kind::Object, "UpdateAnimations")?
-        == Value::Object(None)
-    {
-        return Ok(Value::None);
-    }
+    let o = c
+        .this
+        .ok_or_else(|| script("UpdateAnimations", "called with no component".to_string()))?;
     if let Some(plan) = super::tree_ticks::plan(c.vm, o)? {
         super::tree_ticks::commit(c.vm, o, plan)?;
     }

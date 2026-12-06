@@ -1288,6 +1288,179 @@ fn exp_earn_records_the_call() {
     assert_eq!((e[0].amount, e[0].source, e[0].exp_type), (5, 7, -1));
 }
 
+/// `WillowPlayerController.GetExpPointsRequiredForLevel` in `ParityMode::Off` reads
+/// `GlobalsDefinition.ExpPointsRequiredForLevel` against `WorldInfo` and reuses the warm level-1 baseline cache
+/// without extra RNG draws on warm calls (`NATIVE_GAMEPLAY_BALANCE_SKILLS_AND_VM_GAPS.md` §2.2).
+#[test]
+fn off_get_exp_points_required_for_level_uses_globals_world_info_and_warm_cache() {
+    use ow_object::heap::Origin;
+    use ow_object::layout::{PropKind, PropertyDecl};
+
+    let mut env = Env::new(false);
+    let c = Some(env.script.player_controller());
+    let object_cls = env.vm().find_class("Core.Object").unwrap();
+    let aid_ty = env
+        .vm()
+        .space
+        .classes
+        .struct_by_path("WillowGame.AttributeInitializationData")
+        .unwrap();
+    let d = |vm: &mut Vm, n: &str, k: PropKind| PropertyDecl::new(vm.space.names.intern(n), k);
+
+    // Define minimal runtime AttributeInitializationDefinition structs so RandomVariance runs through ow-attr.
+    let formula_ty = {
+        let vm = env.vm();
+        let fields = vec![d(vm, "bEnabled", PropKind::Bool)];
+        vm.space.classes.define_struct("Toy.Formula", None, fields).unwrap()
+    };
+    let cond_ty = {
+        let vm = env.vm();
+        let fields = vec![d(vm, "bEnabled", PropKind::Bool)];
+        vm.space.classes.define_struct("Toy.Cond", None, fields).unwrap()
+    };
+    let var_ty = {
+        let vm = env.vm();
+        let fields = vec![
+            d(vm, "bEnabled", PropKind::Bool),
+            d(vm, "LowerBound", PropKind::Struct(aid_ty)),
+            d(vm, "UpperBound", PropKind::Struct(aid_ty)),
+            d(vm, "bUseIntegerRandomization", PropKind::Bool),
+        ];
+        vm.space.classes.define_struct("Toy.Variance", None, fields).unwrap()
+    };
+    let range_ty = {
+        let vm = env.vm();
+        let fields = vec![
+            d(vm, "bEnableMinValueRestriction", PropKind::Bool),
+            d(vm, "bEnableMaxValueRestriction", PropKind::Bool),
+        ];
+        vm.space.classes.define_struct("Toy.Range", None, fields).unwrap()
+    };
+    let def_cls = {
+        let vm = env.vm();
+        let props = vec![
+            d(vm, "ValueFormula", PropKind::Struct(formula_ty)),
+            d(vm, "ConditionalInitialization", PropKind::Struct(cond_ty)),
+            d(vm, "BaseValueMode", PropKind::Byte { enum_: None }),
+            d(vm, "RandomVariance", PropKind::Struct(var_ty)),
+            d(vm, "RangeRestriction", PropKind::Struct(range_ty)),
+            d(vm, "RoundingMode", PropKind::Byte { enum_: None }),
+        ];
+        vm.space
+            .classes
+            .define("Toy.AttributeInitializationDefinition", Some(object_cls), props)
+            .unwrap()
+    };
+    let base_globals_cls = env.vm().find_class("WillowGame.GlobalsDefinition").unwrap();
+    let prop_name = env.vm().space.names.intern("ExpPointsRequiredForLevel");
+    let custom_globals_cls = env
+        .vm()
+        .space
+        .classes
+        .define(
+            "WillowGame.ToyXpGlobalsDefinition",
+            Some(base_globals_cls),
+            vec![PropertyDecl::new(prop_name, PropKind::Struct(aid_ty))],
+        )
+        .unwrap();
+    let custom_globals = env
+        .vm()
+        .space
+        .alloc(custom_globals_cls, "ToyXpGlobals", None, Origin::Runtime)
+        .unwrap();
+
+    // Build an AttributeInitializationDefinition with enabled RandomVariance so every evaluation draws 1 RNG value.
+    let rand_def = env
+        .vm()
+        .space
+        .alloc(def_cls, "ToyRandXpDef", None, Origin::Runtime)
+        .unwrap();
+    let var_layout = env.vm().space.classes.struct_layout(var_ty).unwrap().clone();
+    let mut lo_sv = env.vm().space.classes.struct_defaults(aid_ty).unwrap();
+    let mut hi_sv = env.vm().space.classes.struct_defaults(aid_ty).unwrap();
+    let aid_layout = env.vm().space.classes.struct_layout(aid_ty).unwrap().clone();
+    let (const_idx, _) = aid_layout
+        .field(env.vm().space.names.find("BaseValueConstant").unwrap())
+        .unwrap();
+    let (scale_idx, _) = aid_layout
+        .field(env.vm().space.names.find("BaseValueScaleConstant").unwrap())
+        .unwrap();
+    let (def_idx, _) = aid_layout
+        .field(env.vm().space.names.find("InitializationDefinition").unwrap())
+        .unwrap();
+    lo_sv.struct_mut().unwrap().fields[const_idx as usize] = Value::Float(10.0);
+    lo_sv.struct_mut().unwrap().fields[scale_idx as usize] = Value::Float(1.0);
+    hi_sv.struct_mut().unwrap().fields[const_idx as usize] = Value::Float(20.0);
+    hi_sv.struct_mut().unwrap().fields[scale_idx as usize] = Value::Float(1.0);
+    let mut var_sv = env.vm().space.classes.struct_defaults(var_ty).unwrap();
+    for (name, val) in [
+        ("bEnabled", Value::Bool(true)),
+        ("LowerBound", lo_sv),
+        ("UpperBound", hi_sv),
+        ("bUseIntegerRandomization", Value::Bool(false)),
+    ] {
+        let (idx, _) = var_layout
+            .field(env.vm().space.names.find(name).unwrap())
+            .unwrap();
+        var_sv.struct_mut().unwrap().fields[idx as usize] = val;
+    }
+    set(&mut env.vm().space, rand_def, "RandomVariance", var_sv).unwrap();
+
+    // Populate custom_globals.ExpPointsRequiredForLevel = { constant: 100.0, def: rand_def, scale: 2.0 }.
+    let mut xp_sv = env.vm().space.classes.struct_defaults(aid_ty).unwrap();
+    xp_sv.struct_mut().unwrap().fields[const_idx as usize] = Value::Float(100.0);
+    xp_sv.struct_mut().unwrap().fields[def_idx as usize] = Value::Object(Some(rand_def));
+    xp_sv.struct_mut().unwrap().fields[scale_idx as usize] = Value::Float(2.0);
+    set(&mut env.vm().space, custom_globals, "ExpPointsRequiredForLevel", xp_sv).unwrap();
+
+    // Point the mission bridge's cached globals definition to custom_globals.
+    env.script.inner.state.borrow_mut().globals_definition = Some(Some(custom_globals));
+
+    // Cold call: evaluates level 1 + level 2 = 2 RNG draws.
+    let draws0 = env.vm().rng.draws();
+    let v1 = env
+        .call(
+            "WillowGame.WillowPlayerController.GetExpPointsRequiredForLevel",
+            c,
+            vec![Value::Int(2)],
+            MissionScript::n_required,
+        )
+        .unwrap();
+    assert!(matches!(v1, Value::Int(_)));
+    assert_eq!(env.vm().rng.draws() - draws0, 2, "cold native call draws level 1 + level 2");
+
+    // Warm call: reuses cached level-1 baseline -> ONLY +1 RNG draw (total 3).
+    let v2 = env
+        .call(
+            "WillowGame.WillowPlayerController.GetExpPointsRequiredForLevel",
+            c,
+            vec![Value::Int(3)],
+            MissionScript::n_required,
+        )
+        .unwrap();
+    assert!(matches!(v2, Value::Int(_)));
+    assert_eq!(
+        env.vm().rng.draws() - draws0,
+        3,
+        "warm native call must reuse cached level-1 baseline with 0 extra RNG draws"
+    );
+
+    // Negative/zero level-1 baseline (constant -50.0, no def): returns -50 unchanged (proving full InitData path).
+    let mut neg_sv = env.vm().space.classes.struct_defaults(aid_ty).unwrap();
+    neg_sv.struct_mut().unwrap().fields[const_idx as usize] = Value::Float(-50.0);
+    neg_sv.struct_mut().unwrap().fields[scale_idx as usize] = Value::Float(1.0);
+    set(&mut env.vm().space, custom_globals, "ExpPointsRequiredForLevel", neg_sv).unwrap();
+    let neg_res = env
+        .call(
+            "WillowGame.WillowPlayerController.GetExpPointsRequiredForLevel",
+            c,
+            vec![Value::Int(5)],
+            MissionScript::n_required,
+        )
+        .unwrap();
+    assert_eq!(neg_res, Value::Int(-50), "non-positive level-1 baseline returns point unshifted");
+}
+
 /// The mission's reward natives: the game stage (0 without a region stage), the currency type of the reward, no
 /// currency for type 0 with a zero multiplier, and
 /// `GetExperienceReward` of a mission with an optional objective is `NotYet`.
