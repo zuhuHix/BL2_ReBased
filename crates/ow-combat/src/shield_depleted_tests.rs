@@ -17,7 +17,7 @@ use ow_world::actors::Actors;
 
 use crate::combat_music::enable_threat_model_no_op;
 use crate::recent_damage::{
-    HUD_FEEDBACK, TRACKER_STRUCT, enable_headless_recent_damage_hud_no_op,
+    HUD_FEEDBACK, HUD_LAYER, RECORD_GAPS, TRACKER_STRUCT, enable_headless_recent_damage_hud_no_op,
 };
 use crate::shield_stage::{check_commit, commit_shield, plan_shield};
 
@@ -720,10 +720,14 @@ fn shield_var_fallback_absorbs_tracks_depletes_and_never_writes_shield_var() {
     x.set(wi, "Game", Value::Object(Some(game)));
     x.set(victim, "ShieldMaxVar", Value::Int(100));
     // Verify NotifyRecentDamage still applies for a WillowPlayerController instigator.
-    assert_eq!(
-        not_read(plan_shield(&mut x.vm, Some(x.pipe), victim, Some(wpc), true, Some(x.melee_cls), Some(dt), 60.0)),
-        HUD_FEEDBACK
-    );
+    match plan_shield(&mut x.vm, Some(x.pipe), victim, Some(wpc), true, Some(x.melee_cls), Some(dt), 60.0) {
+        Err(VmError::NotYet(n)) => {
+            assert_eq!(n.missing, Missing::LayerAbsent(HUD_LAYER));
+            assert_eq!(n.what.as_ref(), HUD_FEEDBACK);
+            assert_eq!(n.record, RECORD_GAPS);
+        }
+        other => panic!("expected HUD LayerAbsent, got {other:?}"),
+    }
     enable_headless_recent_damage_hud_no_op(&mut x.vm).unwrap();
     let plan_dep = plan_shield(&mut x.vm, Some(x.pipe), victim, Some(wpc), true, Some(x.melee_cls), Some(dt), 60.0)
         .unwrap()
