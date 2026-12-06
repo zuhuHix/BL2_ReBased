@@ -72,104 +72,96 @@ All rules in this subsection are **UNVERIFIED in the running game.**
 
 **UNVERIFIED in the running game (high confidence from executable inspection).**
 
-In `WillowPawn.SetStance`, immediately after recomputing `bCanCrouch` (step 8 of
-[NATIVE_MAYA9_AND_AFTER.md](NATIVE_MAYA9_AND_AFTER.md) section 3.1), the routine checks the aim-test transition
-condition already documented in [NATIVE_MAYA9_AND_AFTER.md](NATIVE_MAYA9_AND_AFTER.md) section 3.1 (step 9):
-
-- Condition: `Pawn.Controller` is non-None **and** the aim test (`Physics != PHYS_Ladder && AimOffset != None && (Stance == None || Stance.bCanUseAimOffsets)`) passed before (`before == true`) and fails after (`after == false`).
-- When this condition holds, the native executes exactly two steps in order:
-  1. Copies all three rotator components of the pawn's current `Rotation` into the pawn's `DesiredRotation`
-     (`Pawn.DesiredRotation = Pawn.Rotation`: `Pitch`, `Yaw`, `Roll`).
-  2. Calls **`Pawn.Controller.SetRotation(Pawn.Rotation)`**—the exact same `Actor.SetRotation` routine bound for script
-     calls (`MoveActor` with zero translation delta and `NewRotation = Pawn.Rotation`).
-- **Behavior on `Controller`:**
-  - `Controller` defaults to non-colliding (`bCollideActors` false) and typically has no attached child actors requiring
-    a collision sweep. When `Controller` is non-colliding and unattached, `Actor.SetRotation(NewRotation)` simply
-    assigns `Controller.Rotation = Pawn.Rotation` (all three components `Pitch`, `Yaw`, `Roll`), updates transform/dirty
-    bookkeeping (`bNetDirty` / component transform update when rotation actually changes), and returns `true`.
-  - If the host does not yet wire general `MoveActor` collision or attachment sweeps on a colliding or attachment-bearing
-    `Controller`, refuse that narrow case as `NotPorted` (never `NotRead`) during preflight before the first write.
-- **Off preflight additions for ST2** (checked only when `Controller != None && before && !after` for the `aim_test`
-  transition, before the first write):
+- **Inputs:** the receiver pawn's `Rotation`, `DesiredRotation`, and `Controller` (`bCollideActors`, `Attached`, and
+  `Rotation`), together with the aim-eligibility predicate from
+  [NATIVE_MAYA9_AND_AFTER.md](NATIVE_MAYA9_AND_AFTER.md) section 3.1 (`Physics != PHYS_Ladder`, `AimOffset != None`,
+  and either `Stance == None` or `Stance.bCanUseAimOffsets == true`) evaluated before and after the stance switch.
+- **Observable results:** when `Pawn.Controller` is non-None and aim eligibility transitions from `true` before the
+  stance change to `false` after it, the pawn's `DesiredRotation` matches all three components (`Pitch`, `Yaw`, `Roll`)
+  of `Pawn.Rotation`, and the controller is rotated to `Pawn.Rotation` via `Actor.SetRotation`. For the standard
+  non-colliding, unattached `Controller` (`bCollideActors == false` and empty `Attached`), `Controller.Rotation`
+  equals `Pawn.Rotation` (all three components) and dirty/transform bookkeeping updates when the rotation changes. If
+  the stance transition does not disable aim eligibility or `Controller` is `None`, neither `Pawn.DesiredRotation` nor
+  `Controller.Rotation` changes.
+- **Side effects and observable ordering constraints:** the rotation synchronization happens after `bCanCrouch` is
+  recomputed during `WillowPawn.SetStance`, copying `Pawn.DesiredRotation` before invoking
+  `Controller.SetRotation(Pawn.Rotation)` so any transform/move callback observes the updated `DesiredRotation`.
+- **Host boundary and Off preflight (checked before the first write only when `Controller != None` and aim eligibility
+  transitions from `true` to `false`):**
   - `Controller` must be resident (else `NotPorted`);
   - `Pawn.Rotation`, `Pawn.DesiredRotation`, and `Controller.Rotation` must be declared rotator properties (else script
     error);
-  - if `Controller.bCollideActors` is true or `Controller.Attached` is non-empty and general `MoveActor` is not yet
-    wired into `stance.rs`, refuse `NotPorted` before any write.
+  - if `Controller.bCollideActors` is true or `Controller.Attached` is non-empty and general collision/attachment sweep
+    handling is not yet wired into `stance.rs`, refuse with `NotPorted` (never `NotRead`) before any write.
 
 ### 2.3 `WillowAIPawn.SetStance` and its four post-base AI hooks (ST4a & ST4b, `stance.rs:629`)
 
-**UNVERIFIED in the running game (high confidence for control flow, fields, and constants; medium-high confidence for
-the single navmesh refresh helper in Hook 4 whose internal navmesh state is non-reflected).**
+**UNVERIFIED in the running game (high confidence for behavioral contracts, fields, and constants; medium-high
+confidence for the single navmesh refresh helper in Hook 4 whose internal navmesh state is non-reflected).**
 
-All three AI pawn classes (`WillowAIPawn`, `WillowAICranePawn`, and `DeployableTurretActor`) share the exact same
-`WillowAIPawn.SetStance(NewStance)` override.
+All three AI pawn classes (`WillowAIPawn`, `WillowAICranePawn`, and `DeployableTurretActor`) share one
+`WillowAIPawn.SetStance(NewStance)` behavioral contract.
 
-**Entry sequence:**
-1. Calls `GetStance()` (reads `CurrentStance`; return value is unused).
-2. Calls the base `WillowPawn.SetStance(NewStance)` (all steps in
-   [NATIVE_MAYA9_AND_AFTER.md](NATIVE_MAYA9_AND_AFTER.md) section 3.1 plus ST2 above).
-3. If base `WillowPawn.SetStance` returns `false` (for example, `BodyClass == None`, `Mesh == None`, `NewStance == None`,
-   `Role != ROLE_Authority`, `OverrideStance != None`, or `NewStance == CurrentStance`), `WillowAIPawn.SetStance`
-   immediately returns `false` with zero further work.
-4. When base `WillowPawn.SetStance` returns `true`, `WillowAIPawn.SetStance` runs **four post-base hooks in strict
-   order**, then returns `true`:
+- **Inputs:** receiver AI pawn (`CurrentStance`, `BodyClass`, `Mesh`, `Role`, `OverrideStance`, `MyWillowMind`,
+  `SMComponent`, `Controller`, `ClientNavigationHandle`), requested `NewStance`, `WorldInfo.NetMode`, and the
+  `BodyClassDefinition` parent chain (`AnimationParentBody`, `bDodgeUseParent`, `MovementDodgeTime`).
+- **Observable results:** returns `false` with zero AI post-base side effects whenever the base `WillowPawn.SetStance`
+  returns `false` (for example, `BodyClass == None`, `Mesh == None`, `NewStance == None`, `Role != ROLE_Authority`,
+  `OverrideStance != None`, or `NewStance == CurrentStance`). When the base stance transition succeeds, returns `true`
+  after applying the four post-base AI contracts below.
+- **Side effects and observable ordering constraints:** the base `WillowPawn.SetStance` mutations (including section 2.2
+  when applicable) commit first, followed by the four AI post-base behaviors in order: movement-dodge timer arming
+  (Hook 1), mind facing-policy reset (Hook 2), active turn special-move interruption (Hook 3), and navigation-handle
+  refresh (Hook 4).
 
-#### Hook 1 — Movement-dodge timer arming (`CanMovementDodge` + `MovementDodgeTime`)
-1. Checks both `Pawn.CurrentStance != None && Pawn.CurrentStance.bAllowMovementDodges == true` **and**
-   `Pawn.BodyClass != None`. If either fails, Hook 1 is an **exact write-free, RNG-free no-op**.
-2. Walks `BodyClass` upward along `BodyClassDefinition.AnimationParentBody` while
-   `BodyClassDefinition.bDodgeUseParent` is `true` and `AnimationParentBody` is non-None (stopping at the first class
-   with `bDodgeUseParent == false` or `AnimationParentBody == None`; guard against cycles identically to the stance
-   parent walk).
-3. Reads `BodyClassDefinition.MovementDodgeTime` (an `AIComponent.AIRange` struct containing two floats, `Min` and
-   `Max`).
-4. Checks `Min > 0.0 && Max > 0.0 && Min <= Max`. If this check fails (for example, default `(0.0, 0.0)` or inverted
-   bounds), Hook 1 is an **exact write-free, RNG-free no-op**.
-5. Otherwise, draws one 15-bit C-runtime `rand()` value from the shared RNG stream, computes
-   `delay = Min + (Max - Min) * (rand() * (1.0 / 32767.0))` in single precision, and schedules a non-looping Actor timer
-   named `DoMovementDodge` for `delay` seconds (`Actor.SetTimer(delay, false, 'DoMovementDodge')`).
-   - **Host boundary:** if Actor timer scheduling is not yet wired into `ow-combat`'s stance path, preflight refuses
-     with `NotPorted` (never `NotRead`) **only** when step 1 passes and step 4's range check is valid (`Min > 0.0 &&
-     Max > 0.0 && Min <= Max`). Whenever `bAllowMovementDodges` is false, `BodyClass` is None, or `MovementDodgeTime` is
-     inactive/zero, Hook 1 executes as a complete no-op with zero writes and zero RNG draws.
+#### Hook 1 — Movement-dodge timer arming (`MovementDodgeTime`)
+- **Inputs:** `Pawn.CurrentStance.bAllowMovementDodges`, `Pawn.BodyClass`, the cycle-guarded `AnimationParentBody`
+  chain while `bDodgeUseParent` is `true` (stopping at the first definition with `bDodgeUseParent == false` or
+  `AnimationParentBody == None`), and that resolved definition's `MovementDodgeTime` (`AIComponent.AIRange` with float
+  fields `Min` and `Max`).
+- **Observable results:** exact write-free, RNG-free no-op whenever `CurrentStance == None`,
+  `CurrentStance.bAllowMovementDodges == false`, `BodyClass == None`, or the resolved range fails
+  `Min > 0.0 && Max > 0.0 && Min <= Max` (including default `(0.0, 0.0)` or inverted bounds).
+- **Side effects and observable ordering constraints:** when enabled with a valid positive range, draws one 15-bit
+  C-runtime `rand()` value from the shared RNG stream, computes
+  `delay = Min + (Max - Min) * (rand() * (1.0 / 32767.0))` in single precision, and schedules a non-looping Actor timer
+  named `DoMovementDodge` for `delay` seconds (`Actor.SetTimer(delay, false, 'DoMovementDodge')`).
+- **Host boundary:** if Actor timer scheduling is not yet wired into `ow-combat`'s stance path, preflight refuses with
+  `NotPorted` (never `NotRead`) only when the enable check and positive range check both pass; all disabled or
+  zero/invalid range cases execute as a clean no-op with zero writes and zero RNG draws.
 
-#### Hook 2 — Mind facing policy reset (`MyWillowMind.SetFacingPolicy`)
-1. Checks `Pawn.MyWillowMind != None`. If `None`, Hook 2 is an **exact no-op**.
-2. When non-None, calls `MyWillowMind.SetFacingPolicy(1, None, (0, 0, 0))` (defined on `GearboxMind`).
-3. Inside `GearboxMind.SetFacingPolicy(NewPolicy, NewTarget, NewLocation)`:
-   - Always writes **`MyWillowMind.FacingPolicy = NewPolicy`** (`EFacingPolicy` byte value `1`, `FP_MoveDirection` /
-     policy 1).
-   - Only overwrites `FacingActor` / `FacingVector` for policy values that take a target actor or target location; for
-     policy `1` with `None` and `(0, 0, 0)`, **no other reflected field is modified**.
-   - Therefore Hook 2 is a single reflected byte write: `MyWillowMind.FacingPolicy = 1` (requiring `MyWillowMind` to be
-     resident—else `NotPorted`—and to declare `FacingPolicy`—else script error).
+#### Hook 2 — Mind facing policy reset (`MyWillowMind.FacingPolicy`)
+- **Inputs:** `Pawn.MyWillowMind`.
+- **Observable results:** exact no-op when `MyWillowMind == None`. When non-None, `MyWillowMind.FacingPolicy` becomes
+  `1` (`EFacingPolicy` byte value `1`, move-direction policy) while `FacingActor` and `FacingVector` remain unchanged
+  (corresponding to `GearboxMind.SetFacingPolicy(1, None, (0, 0, 0))`, which only updates target actor/vector fields
+  for target-bearing policies).
+- **Side effects and observable ordering constraints:** single reflected byte write `MyWillowMind.FacingPolicy = 1`
+  (preflight requires `MyWillowMind` resident—else `NotPorted`—and `FacingPolicy` declared—else script error).
 
-#### Hook 3 — Interrupt active turn special move (`SMComponent.IsPlayingClass(SpecialMove_Turn)` -> `StopAny`)
-1. Checks `Pawn.SMComponent != None` (`GearboxPawn.SMComponent`, a `SpecialMoveComponent`). If `None`, Hook 3 is an
-   **exact no-op**.
-2. Inspects the active special move definition in `SMComponent.CurrentSMData` (`SpecialMoveData.SpecialMoveDef` or
-   active move state). Tests whether a special move is currently active **and** its `SpecialMoveDefinition` is an
-   instance of `WillowGame.SpecialMove_Turn` (`IsA(SpecialMove_Turn)`).
-3. If no special move is playing or the active definition is not a `SpecialMove_Turn`, Hook 3 is an **exact no-op**.
-4. If a `SpecialMove_Turn` is actively playing, calls `SMComponent.StopAny()` to terminate it.
-   - **Host boundary:** until `SpecialMoveComponent.StopAny()` is wired in the host, preflight refuses with `NotPorted`
-     (never `NotRead`) **only** when `SMComponent` is non-None and an active `SpecialMove_Turn` is playing. All idle or
-     non-turn special-move states complete cleanly with zero writes.
+#### Hook 3 — Interrupt active turn special move (`SpecialMove_Turn`)
+- **Inputs:** `Pawn.SMComponent` (`GearboxPawn.SMComponent`, a `SpecialMoveComponent`) and its active special-move
+  definition (`SMComponent.CurrentSMData.SpecialMoveDef` / active move state).
+- **Observable results:** exact no-op whenever `SMComponent == None`, no special move is actively playing, or the
+  active definition does not inherit from `WillowGame.SpecialMove_Turn`.
+- **Side effects and observable ordering constraints:** when a `SpecialMove_Turn` is actively playing, terminates it via
+  `SMComponent.StopAny()`.
+- **Host boundary:** until `SpecialMoveComponent.StopAny()` is wired in the host, preflight refuses with `NotPorted`
+  (never `NotRead`) only when `SMComponent` is non-None and an active `SpecialMove_Turn` is playing; all idle or
+  non-turn states complete cleanly with zero writes.
 
 #### Hook 4 — Navigation handle anchor/obstacle refresh (`GetNavigationHandle`)
-1. Resolves the pawn's navigation handle (`WillowPawn.GetNavigationHandle`):
-   - On `NM_Client` (`WorldInfo.NetMode == 3`): lazily creates `Pawn.ClientNavigationHandle` if `None` and returns it.
-   - On Standalone / Server (`NetMode != 3`, which includes Off's standalone world): reads `Pawn.Controller`; if
-     `Controller` is `None`, returns `None`; otherwise returns `Controller.NavigationHandle` (`WillowNavigationHandle`).
-2. If the returned handle is `None`, Hook 4 is an **exact no-op**.
-3. If a non-None navigation handle is returned, calls its internal navmesh anchor/obstacle refresh helper (updates
-   non-reflected navmesh subsystem obstacle/anchor caches from the pawn's current stance/collision state; writes no
-   reflected UnrealScript properties on the pawn or controller).
-   - **Host boundary:** when `GetNavigationHandle()` resolves to `None` (including any standalone AI pawn with
-     `Controller == None` or `Controller.NavigationHandle == None`), Hook 4 is a complete no-op. If `NetMode == 3`
-     (client) or `Controller.NavigationHandle != None` requires navmesh-subsystem refresh not yet wired into `ow-combat`,
-     preflight refuses with `NotPorted` (never `NotRead`).
+- **Inputs:** `WorldInfo.NetMode`, `Pawn.ClientNavigationHandle`, `Pawn.Controller`, and
+  `Controller.NavigationHandle` (`WillowNavigationHandle`).
+- **Observable results:** on `NM_Client` (`NetMode == 3`), resolves (lazily creating if absent)
+  `Pawn.ClientNavigationHandle`; on Standalone/Server (`NetMode != 3`), resolves `Controller.NavigationHandle` when
+  `Controller != None`, else `None`. When the resolved handle is `None`, Hook 4 is an exact no-op.
+- **Side effects and observable ordering constraints:** when a non-None navigation handle is present, refreshes its
+  non-reflected navmesh anchor/obstacle caches from the pawn's updated stance/collision state without modifying any
+  reflected UnrealScript properties on the pawn or controller.
+- **Host boundary:** standalone AI pawns with `Controller == None` or `Controller.NavigationHandle == None` complete as
+  a clean no-op; if `NetMode == 3` (client) or a non-None `Controller.NavigationHandle` requires navmesh-subsystem
+  refresh not yet wired into `ow-combat`, preflight refuses with `NotPorted` (never `NotRead`).
 
 #### Implementer summary for `WillowAIPawn.SetDefaultStance`
 With ST1–ST4 resolved, `WillowAIPawn.SetDefaultStance` no longer stops at `AI_STANCE_POST_BASE_HOOKS` when a
