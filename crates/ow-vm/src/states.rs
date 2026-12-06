@@ -21,41 +21,41 @@
 //! (`Vm::find_method`, W3-INTERP) looks a state up by name in each class of the chain and does not follow a parent
 //! state of another name; that gap is W3-INTERP's (decision 2026-11-15-27, open items).
 //!
-//! **Probes.** The record names ten of the 32 probe events (ids 300 to 331); those ten are probes here. The 22
-//! other names of the public UE3 table for those ids are `NotYet { NotRead }` where a probe answer is needed (this
-//! executable's names for them are not read); any other name is not a probe. The mask of a state frame is the set
-//! of probes the class chain or the active state chain defines a function for, as the record describes it (the
-//! serialized probe mask is read but not used).
+//! **Probes.** All 32 engine probe events (ids 300 to 331; `NATIVE_VM_STATES_GAPS.md` section 1) are mapped
+//! uniformly to bit `id - 300` (`All` at 331 has no wildcard behavior); any other name is not a probe. The mask of
+//! a state frame is the set of probes the class chain or the active state chain defines a function for, as the
+//! record describes it (the serialized probe mask is read but not used).
 //!
 //! **State code** runs through the interpreter (`interp::declare_state_code`): one frame with no locals per run,
 //! started by [`process_state`] as a top-level call, so each run has the VM's step budget. A label in the running
 //! state's code is a jump inside the run; a label in a parent state's code, a state change and a latent call end
 //! the run, and [`process_state`] continues at the new position (at most five restarts on a state change per step,
-//! the record's bound, and at most [`MAX_RUNS_PER_STEP`] runs in all, a Rust-only bound).
+//! the record's bound, and at most [`MAX_RUNS_PER_STEP`] runs in all, a Rust-only bound). A `foreach` loop runs
+//! synchronously inside one top-level statement; post-loop resume fixup and yield checks run when the outermost
+//! `IteratorPop` exits the loop (`NATIVE_VM_STATES_GAPS.md` section 4).
 //!
-//! Status: every rule here is the record's reading of the executable (Ghidra, lane G3) or, where marked, this
-//! port's; none is confirmed in the running game (UNVERIFIED).
+//! Status: every rule here is the records' reading of the executable (`NATIVE_ENGINE_CORE.md`,
+//! `NATIVE_AUTO_STATE.md`, `NATIVE_AI_MOVEMENT.md`, `NATIVE_VM_STATES_GAPS.md`) or, where marked, this port's;
+//! none is confirmed in the running game (UNVERIFIED).
 
 use std::cell::RefCell;
 use std::fmt;
 use std::rc::Rc;
 
-use ow_core::{FixedHashMap, NotYet, ParityMode};
+use ow_core::{FixedHashMap, FixedHashSet, NotYet, ParityMode};
 use ow_object::ids::{ClassId, FuncId, NameId, ObjRef, PropAddr, PropId};
+use ow_object::layout::PropKind;
 use ow_object::value::Value;
 use ow_package::PackageId;
 use ow_package::package::Package;
 use ow_package::reader::{ReadError, Reader};
 use ow_package::tables;
-use ow_script::function::FunctionInfo;
+use ow_script::function::{FunctionInfo, is_function_export};
 use ow_script::ops::op;
 
 use crate::api::{NativeCall, Vm};
 use crate::error::VmError;
 use crate::latent::LatentAction;
-
-/// The record this module follows.
-const RECORD: &str = "NATIVE_ENGINE_CORE.md (Object state machine)";
 
 // ---------------------------------------------------------------------------------------------------------------
 // The State export body
@@ -85,6 +85,8 @@ pub const NO_LABEL_TABLE: u16 = 0xFFFF;
 pub struct StateBody {
     /// The parent state (the export table's super reference, which the body repeats), 0 for none.
     pub super_ref: i32,
+    /// First child field export reference (head of the class's field chain), 0 for none.
+    pub first_child: i32,
     /// `ScriptBytecodeSize`: the in-memory size of the state code.
     pub memory_size: u32,
     /// Offset of the state code inside the package data.
@@ -97,8 +99,7 @@ pub struct StateBody {
     /// One past the in-memory offset of the state code's `LabelTable` token (where its entries start),
     /// [`NO_LABEL_TABLE`] for none.
     pub label_table: u16,
-    /// The state flags. Which bit marks an `auto` state, and which a state that runs for non-authority actors, is
-    /// not read (NotYet where needed).
+    /// The state flags ([`STATE_AUTO`] = 2, [`STATE_SIMULATED`] = 4; UNVERIFIED in the running game).
     pub flags: u16,
 }
 
@@ -202,7 +203,7 @@ fn read_body(package: &Package, index: i32, state_export: bool) -> Result<StateB
         return Err(StateBodyError::SuperDiffers);
     }
     reference(&mut r)?; // script-text slot
-    reference(&mut r)?; // first child
+    let first_child = reference(&mut r)?; // first child
     reference(&mut r)?; // C++-text slot
     r.i32()?; // source line
     r.i32()?; // text position
@@ -225,6 +226,7 @@ fn read_body(package: &Package, index: i32, state_export: bool) -> Result<StateB
     if !state_export {
         return Ok(StateBody {
             super_ref,
+            first_child,
             memory_size,
             script_offset,
             script_size,
@@ -247,6 +249,7 @@ fn read_body(package: &Package, index: i32, state_export: bool) -> Result<StateB
     }
     Ok(StateBody {
         super_ref,
+        first_child,
         memory_size,
         script_offset,
         script_size,
@@ -254,6 +257,32 @@ fn read_body(package: &Package, index: i32, state_export: bool) -> Result<StateB
         label_table,
         flags,
     })
+}
+
+/// Reads the `next_field` export reference of a field export in `package`, handling `Function`'s Gearbox
+/// hidden-local header prefix before the base-object header (`NATIVE_VM_STATES_GAPS.md` section 2; UNVERIFIED).
+fn read_next_field(package: &Package, index: i32) -> Result<i32, StateBodyError> {
+    let exported = usize::try_from(index)
+        .ok()
+        .filter(|&i| i >= 1)
+        .and_then(|i| package.exports.get(i - 1))
+        .ok_or(StateBodyError::IndexOutOfRange(index))?;
+    let (Ok(start), Ok(size)) = (usize::try_from(exported.offset), usize::try_from(exported.size)) else {
+        return Err(StateBodyError::NegativeOffsetOrSize);
+    };
+    let limit = start.checked_add(size).ok_or(ReadError::Truncated)?;
+    let mut r = Reader::new(&package.data).with_limit(limit);
+    r.set_pos(start);
+    let imports = i32::try_from(package.imports.len()).map_err(|_| ReadError::InvalidReference)?;
+    let exports = i32::try_from(package.exports.len()).map_err(|_| ReadError::InvalidReference)?;
+    if is_function_export(package, index) {
+        let count = usize::from(u16_le(&mut r)?);
+        let bytes = count.checked_mul(2).ok_or(ReadError::Truncated)?;
+        r.skip(bytes)?;
+    }
+    r.i32()?; // net index
+    r.skip(8)?; // empty tagged-properties None name
+    Ok(r.reference(imports, exports)?)
 }
 
 fn u16_le(r: &mut Reader<'_>) -> Result<u16, ReadError> {
@@ -265,75 +294,54 @@ fn u16_le(r: &mut Reader<'_>) -> Result<u16, ReadError> {
 // Probes
 // ---------------------------------------------------------------------------------------------------------------
 
-/// The probe events the record names, with their name ids (NATIVE_ENGINE_CORE.md, "Conventions used below"). A
-/// probe's bit in the mask is its id minus 300 (names 300 to 331 are the probes).
-const PROBES: [(&str, u32); 10] = [
+/// All 32 engine probe events with their hardcoded name ids (`300..=331`, `NATIVE_VM_STATES_GAPS.md` section 1;
+/// UNVERIFIED in the running game). A probe's bit in the mask is `1 << (id - 300)`; `All` (`331`) has no wildcard
+/// behavior.
+const PROBES: [(&str, u32); 32] = [
     ("Destroyed", 300),
     ("GainedChild", 301),
     ("LostChild", 302),
+    ("HitWall", 303),
+    ("Falling", 304),
+    ("Landed", 305),
     ("Touch", 306),
     ("UnTouch", 307),
+    ("Bump", 308),
     ("BeginState", 309),
     ("EndState", 310),
+    ("BaseChange", 311),
+    ("Attach", 312),
+    ("Detach", 313),
+    ("EncroachingOn", 314),
+    ("EncroachedBy", 315),
+    ("MayFall", 316),
     ("Tick", 317),
+    ("SeePlayer", 318),
+    ("EnemyNotVisible", 319),
+    ("HearNoise", 320),
+    ("UpdateEyeHeight", 321),
+    ("SeeMonster", 322),
+    ("SpecialHandling", 323),
+    ("BotDesireability", 324),
+    ("NotifyBump", 325),
+    ("NotifyLanded", 326),
+    ("NotifyHitWall", 327),
     ("PreBeginPlay", 328),
     ("PostBeginPlay", 329),
-];
-
-/// The public UE3 names of the 22 probe ids the record does not name (303-305, 308, 311-316, 318-327, 330, 331).
-/// Whether this executable gives those ids these names is not read, so a probe answer for one of them is `NotYet`.
-const UNREAD_PROBES: [&str; 22] = [
-    "HitWall",
-    "Falling",
-    "Landed",
-    "Bump",
-    "BaseChange",
-    "Attach",
-    "Detach",
-    "EncroachingOn",
-    "EncroachedBy",
-    "MayFall",
-    "SeePlayer",
-    "EnemyNotVisible",
-    "HearNoise",
-    "UpdateEyeHeight",
-    "SeeMonster",
-    "SpecialHandling",
-    "BotDesireability",
-    "NotifyBump",
-    "NotifyLanded",
-    "NotifyHitWall",
-    "UnusedProbe",
-    "All",
+    ("UnusedProbe", 330),
+    ("All", 331),
 ];
 
 const BEGIN_STATE_BIT: u32 = 1 << (309 - 300);
 const END_STATE_BIT: u32 = 1 << (310 - 300);
 
-/// What a name is to the probe mask.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Probe {
-    Bit(u32),
-    Unread,
-    Other,
-}
-
-fn probe(name: &str) -> Probe {
-    if let Some(&(_, id)) = PROBES.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)) {
-        return Probe::Bit(1 << (id - 300));
-    }
-    if UNREAD_PROBES.iter().any(|n| n.eq_ignore_ascii_case(name)) {
-        return Probe::Unread;
-    }
-    Probe::Other
-}
-
-fn unread_probe(name: &str) -> VmError {
-    NotYet::not_read(
-        format!("whether {name} is a probe event of this executable (a probe id the record does not name)"),
-        RECORD,
-    )
-    .into()
+/// Returns `Some(1 << (id - 300))` when `name` is one of the 32 engine probe events (case-insensitive), or `None`
+/// for any other function name.
+fn probe(name: &str) -> Option<u32> {
+    PROBES
+        .iter()
+        .find(|(n, _)| n.eq_ignore_ascii_case(name))
+        .map(|&(_, id)| 1u32 << (id - 300))
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -376,6 +384,8 @@ struct StateCode {
     labels: Vec<(NameId, usize)>,
     /// Lower-cased names of the functions the state itself declares.
     functions: Vec<String>,
+    /// The state's decoded state flags ([`STATE_AUTO`], [`STATE_SIMULATED`]).
+    flags: u16,
     /// The state's code as a function the interpreter runs; `None` when the state has no code.
     code: Option<FuncId>,
 }
@@ -401,7 +411,7 @@ struct StateFrame {
     node: Option<StateKey>,
     code: Option<CodePos>,
     latent: Option<LatentAction>,
-    /// Bit `id - 300` per probe event (only the ten the record names).
+    /// Bit `id - 300` per probe event (all 32 probe ids `300..=331`).
     probes: u32,
     stack: Vec<Pushed>,
     /// An `EndState` is being sent (the record's re-entrancy guard).
@@ -421,12 +431,19 @@ enum Stop {
     Gated,
 }
 
-/// The bounds of one state-code step: the restarts a state change gets, and the flag that must stay set for code to
-/// run (checked before each run and after each statement).
+/// The action-sequence gate flags (`bInitialized` required true, optional `bDoWorkFinished` required false).
+#[derive(Debug, Clone, Copy)]
+struct ActionGate {
+    initialized: PropId,
+    finished: Option<PropId>,
+}
+
+/// The bounds of one state-code step: the restarts a state change gets, and the action-sequence gate flags that
+/// must stay open for code to run (checked at entry, before each run, and after each top-level statement).
 #[derive(Debug, Clone, Copy)]
 struct StepRule {
     restarts: u32,
-    gate: Option<PropId>,
+    gate: Option<ActionGate>,
 }
 
 #[derive(Debug)]
@@ -434,10 +451,13 @@ struct Running {
     object: ObjRef,
     state: StateKey,
     stop: Option<Stop>,
-    /// A `PushState` ran on the object during this run (the position it saved may sit inside a loop).
-    pushed: bool,
-    /// The step's gate flag ([`StepRule`]).
-    gate: Option<PropId>,
+    /// Push-stack length at the start of the current top-level statement (for post-`foreach` resume fixup).
+    orig_stack_len: usize,
+    /// Frame code position recorded at the start of the current top-level statement (identifies whether
+    /// `stack[orig_stack_len]` was pushed from this `foreach` rather than after a mid-loop `GotoState`/`PopState`).
+    orig_code: Option<CodePos>,
+    /// The step's gate flags ([`StepRule`]).
+    gate: Option<ActionGate>,
 }
 
 /// The state frames, the states read so far and the state code running (a VM service, added on first use).
@@ -674,6 +694,7 @@ fn load_state(
         parent,
         labels,
         functions,
+        flags: body.flags,
         code,
     });
     with(vm, |m| m.states.insert(key, state.clone()))?;
@@ -850,9 +871,9 @@ pub fn find_loaded_event(vm: &Vm, o: ObjRef, name: &str) -> Result<Option<Option
 }
 
 /// Sends event `name` to `o` with `args` for the world (the destroy sequence, the actor tick); whether it was sent.
-/// Outside `ParityMode::Reference` it goes through [`find_event`] and, for a probe event, the frame's mask (a probe
-/// id the record does not name is `NotYet`). Under Reference it is the C++ lookup by the heap's state name, with no
-/// mask. A missing event is silent (`false`).
+/// Outside `ParityMode::Reference` it goes through [`find_event`] and, for a probe event (ids `300..=331`), the
+/// frame's mask. Under Reference it is the C++ lookup by the heap's state name, with no mask. A missing event is
+/// silent (`false`).
 pub fn send_world_event(
     vm: &mut Vm,
     o: ObjRef,
@@ -870,12 +891,7 @@ pub fn send_world_event(
         vm.call(f, Some(o), args)?;
         return Ok(true);
     }
-    let gate = match probe(name) {
-        Probe::Bit(bit) => Some(bit),
-        Probe::Unread => return Err(unread_probe(name)),
-        Probe::Other => None,
-    };
-    send_event(vm, o, name, args, gate)
+    send_event(vm, o, name, args, probe(name))
 }
 
 /// Sends event `name` to `o` with `args`, if the object defines it and, for a probe event (`gate`), its frame's mask
@@ -1029,153 +1045,113 @@ fn goto_state(
     }
 }
 
-/// The auto bit of the state flags (NATIVE_AUTO_STATE.md section 1: bit 1, value 2; the public UE3 `STATE_Auto`, a
-/// fit read from the packages and the executable, UNVERIFIED in the running game).
+/// The auto bit of the state flags (`NATIVE_AUTO_STATE.md` section 1, `NATIVE_VM_STATES_GAPS.md` section 2:
+/// value 2; UNVERIFIED in the running game).
 pub const STATE_AUTO: u16 = 2;
-/// The record of the Off rule of [`auto_state`].
-const AUTO_RECORD: &str = "NATIVE_AUTO_STATE.md";
+/// The simulated bit of the state flags (`NATIVE_VM_STATES_GAPS.md` section 3: value 4, allows non-authority
+/// actors with `Role < 3` to run state code and latent polls; UNVERIFIED in the running game).
+pub const STATE_SIMULATED: u16 = 4;
 
-/// What `Auto` resolves to for an object of `class`. In Off, the rule of NATIVE_AUTO_STATE.md section 5 ([`auto_state_off`],
-/// lane IMPL-AUTO-STATE). This module's `GotoState` is bound outside Reference only, and Off returns above, so the branch
-/// below is unreachable today (review r1 of #545: kept in this round, not removed). It is the earlier approximation, as
-/// it was: which state flag bit means auto is not
-/// read, but auto is a bit of the state flags (this port's reading, UNVERIFIED), so when the class's own state flags
-/// and those of every state its chain declares are all 0 the answer is no state, whatever the bit is (129 of the 166
-/// installed states have flags 0, decision 2026-11-15-27). Otherwise, or when the class body does not read,
-/// `NotYet { NotRead }`.
-fn auto_state(vm: &mut Vm, class: ClassId) -> Result<Option<StateKey>, VmError> {
-    if vm.parity == ParityMode::Off {
-        return auto_state_off(vm, class);
+/// Orders `declared` `State` exports of one class in engine field-list order (`first_child` through `next_field`
+/// when `first_child != 0`, handling `Function`'s hidden-local header prefix and guarding cycles), falling back to
+/// descending export-index order when `first_child == 0` (`NATIVE_VM_STATES_GAPS.md` section 2; UNVERIFIED).
+fn class_states_in_order(
+    pkg: &Package,
+    first_child: i32,
+    declared: &[i32],
+) -> Result<Vec<i32>, VmError> {
+    if declared.len() <= 1 {
+        return Ok(declared.to_vec());
     }
-    let not_read = |why: &str| -> VmError {
-        NotYet::not_read(
-            format!("GotoState('Auto'): which state flag bit marks an auto state ({why})"),
-            RECORD,
-        )
-        .into()
-    };
+    if first_child == 0 {
+        let mut out = declared.to_vec();
+        out.sort_unstable_by(|a, b| b.cmp(a));
+        return Ok(out);
+    }
+    let mut out = Vec::with_capacity(declared.len());
+    let mut seen = FixedHashSet::default();
+    let mut cur = first_child;
+    let max_steps = pkg.exports.len();
+    while cur > 0 && seen.len() < max_steps && seen.insert(cur) {
+        if declared.contains(&cur) {
+            out.push(cur);
+        }
+        cur = read_next_field(pkg, cur)
+            .map_err(|e| decode_error(&format!("{}:{cur}", pkg.name), &e))?;
+    }
+    if out.len() < declared.len() {
+        let mut rest: Vec<i32> = declared
+            .iter()
+            .copied()
+            .filter(|e| !out.contains(e))
+            .collect();
+        rest.sort_unstable_by(|a, b| b.cmp(a));
+        out.extend(rest);
+    }
+    Ok(out)
+}
+
+/// Total `GotoState('Auto')` resolution in `ParityMode::Off` (`NATIVE_VM_STATES_GAPS.md` section 2; UNVERIFIED in
+/// the running game):
+/// - Inspect the object's most-derived class first. If it has a package export, decode its class state part (a
+///   malformed class body returns `VmError::Decode` write-free). If its own state flags contain [`STATE_AUTO`],
+///   immediately return `Ok(None)` without walking child or inherited states. A synthetic runtime class without a
+///   package export treats its own auto flag as clear.
+/// - Otherwise walk the inheritance chain from most-derived to root, visiting each class's own declared `State`
+///   exports in engine field-list order (`first_child` through `next_field`, or descending export-index order when
+///   `first_child == 0`), and return the first `State` export whose flags contain [`STATE_AUTO`].
+/// - If no class in the chain declares an auto state, return `Ok(None)` silently.
+fn auto_state(vm: &mut Vm, class: ClassId) -> Result<Option<StateKey>, VmError> {
     // Loads the chain's code, so its states are listed.
     let auto = vm.space.names.intern("Auto");
     vm.class_declares_state(class, auto)?;
-    let Some((package, export)) = vm.defs.code().key_of(class).map(|k| {
+    let mut own_first_child = 0;
+    if let Some((package, export)) = vm.defs.code().key_of(class).map(|k| {
         let info = vm.defs.code().class(k);
         (info.package, info.export)
-    }) else {
-        return Err(not_read("the class has no package export"));
-    };
-    let pkg = vm.defs.packages().shared(package);
-    match read_class_state_part(&pkg, export) {
-        Ok(body) if body.flags == 0 => {}
-        Ok(_) => return Err(not_read("the class's own state flags are not 0")),
-        Err(_) => return Err(not_read("the class body's state flags do not read")),
+    }) {
+        let pkg = vm.defs.packages().shared(package);
+        let body = read_class_state_part(&pkg, export)
+            .map_err(|e| decode_error(&format!("{}:{export}", pkg.name), &e))?;
+        if body.flags & STATE_AUTO != 0 {
+            return Ok(None);
+        }
+        own_first_child = body.first_child;
     }
     for c in chain(vm, class) {
-        let states: Vec<(PackageId, i32)> = vm
-            .defs
-            .code()
-            .key_of(c)
-            .map(|k| {
-                let info = vm.defs.code().class(k);
-                info.states()
-                    .values()
-                    .map(|s| (info.package, s.export))
-                    .collect()
-            })
-            .unwrap_or_default();
-        for (package, export) in states {
-            let pkg = vm.defs.packages().shared(package);
-            match read_state_body(&pkg, export) {
-                Ok(body) if body.flags == 0 => {}
-                Ok(_) => {
-                    return Err(not_read(
-                        "a state of the class chain has state flags that are not 0",
-                    ));
-                }
-                Err(e) => return Err(decode_error(&format!("{}:{export}", pkg.name), &e)),
+        let Some((package, class_export, states)) = vm.defs.code().key_of(c).map(|k| {
+            let info = vm.defs.code().class(k);
+            let states: Vec<i32> = info.states().values().map(|s| s.export).collect();
+            (info.package, info.export, states)
+        }) else {
+            continue;
+        };
+        if states.is_empty() {
+            continue;
+        }
+        let pkg = vm.defs.packages().shared(package);
+        let first_child = if states.len() <= 1 {
+            0
+        } else if c == class {
+            own_first_child
+        } else {
+            read_class_state_part(&pkg, class_export)
+                .ok()
+                .map_or(0, |b| b.first_child)
+        };
+        let ordered = class_states_in_order(&pkg, first_child, &states)?;
+        for export in ordered {
+            let body = read_state_body(&pkg, export)
+                .map_err(|e| decode_error(&format!("{}:{export}", pkg.name), &e))?;
+            if body.flags & STATE_AUTO != 0 {
+                let key = StateKey { package, export };
+                load_state(vm, key, c, 0)?;
+                return Ok(Some(key));
             }
         }
     }
     Ok(None)
 }
-
-/// The Off rule of `Auto` (NATIVE_AUTO_STATE.md section 5, lane IMPL-AUTO-STATE; UNVERIFIED in the running game):
-/// - the class's own state flags have [`STATE_AUTO`] set: no state (`GotoState` then behaves as for `None`, silent);
-/// - otherwise the chain is walked from the class to the root, and in each class its own declared states are looked
-///   at: the first class holding a state with the bit set gives that state. None found: the census-oracle
-///   refusal [`AUTO_FLAGS_DISAGREE`] below (the class bit clear with no auto state in the chain).
-///
-/// The typed refusals (section 5 item 2), both `NotYet { NotRead }` with record NATIVE_AUTO_STATE.md, raised before any
-/// write (`goto_state` resolves `Auto` before it touches the object):
-/// - more than one auto state declared in one class of the chain: the engine takes the first in field-list order, and
-///   the port's state list does not keep that order ([`AUTO_TWO_IN_ONE_CLASS`]);
-/// - the census oracle broken: the class bit set with an auto state in the chain, or the class bit clear with none
-///   ([`AUTO_FLAGS_DISAGREE`]).
-///
-/// A class body or a state body that does not read keeps the existing errors. Every state of the chain is read, so the
-/// oracle is checked whatever the answer.
-fn auto_state_off(vm: &mut Vm, class: ClassId) -> Result<Option<StateKey>, VmError> {
-    let refuse = |what: &'static str| -> VmError { NotYet::not_read(what, AUTO_RECORD).into() };
-    // Loads the chain's code, so its states are listed.
-    let auto = vm.space.names.intern("Auto");
-    vm.class_declares_state(class, auto)?;
-    let Some((package, export)) = vm.defs.code().key_of(class).map(|k| {
-        let info = vm.defs.code().class(k);
-        (info.package, info.export)
-    }) else {
-        return Err(NotYet::not_read("GotoState('Auto'): the class has no package export", AUTO_RECORD).into());
-    };
-    let pkg = vm.defs.packages().shared(package);
-    let class_auto = match read_class_state_part(&pkg, export) {
-        Ok(body) => body.flags & STATE_AUTO != 0,
-        Err(_) => {
-            return Err(NotYet::not_read("GotoState('Auto'): the class body's state flags do not read", AUTO_RECORD).into());
-        }
-    };
-    // The first class of the chain (most derived first) that declares an auto state, with its owner.
-    let mut found: Option<(StateKey, ClassId)> = None;
-    for c in chain(vm, class) {
-        let states: Vec<(PackageId, i32)> = vm
-            .defs
-            .code()
-            .key_of(c)
-            .map(|k| {
-                let info = vm.defs.code().class(k);
-                info.states().values().map(|s| (info.package, s.export)).collect()
-            })
-            .unwrap_or_default();
-        let mut autos = Vec::new();
-        for (package, export) in states {
-            let pkg = vm.defs.packages().shared(package);
-            match read_state_body(&pkg, export) {
-                Ok(body) if body.flags & STATE_AUTO != 0 => autos.push(StateKey { package, export }),
-                Ok(_) => {}
-                Err(e) => return Err(decode_error(&format!("{}:{export}", pkg.name), &e)),
-            }
-        }
-        if autos.len() > 1 {
-            return Err(refuse(AUTO_TWO_IN_ONE_CLASS));
-        }
-        if found.is_none()
-            && let Some(key) = autos.pop()
-        {
-            found = Some((key, c));
-        }
-    }
-    match (class_auto, found) {
-        (true, None) => Ok(None),
-        (false, Some((key, owner))) => {
-            load_state(vm, key, owner, 0)?;
-            Ok(Some(key))
-        }
-        _ => Err(refuse(AUTO_FLAGS_DISAGREE)),
-    }
-}
-
-/// The refusal of a class of the chain declaring two auto states (NATIVE_AUTO_STATE.md section 5 item 2).
-pub const AUTO_TWO_IN_ONE_CLASS: &str =
-    "GotoState('Auto'): more than one auto state declared in one class (the engine takes the first in field-list order, which the port's state list does not keep)";
-/// The refusal of the census oracle broken (NATIVE_AUTO_STATE.md section 5 item 2).
-pub const AUTO_FLAGS_DISAGREE: &str = "GotoState('Auto'): class flags and state flags disagree";
 
 /// The state change routine (the record's steps 1 to 7; every object has a frame here, so step 1 never fails).
 fn change_state(
@@ -1302,14 +1278,8 @@ fn push_state(vm: &mut Vm, o: ObjRef, target: NameId, label: NameId) -> Result<(
         return Ok(());
     }
     send_event(vm, o, "PausedState", Vec::new(), None)?;
-    with(vm, |m| {
-        if let Some(r) = m.running.last_mut()
-            && r.object == o
-        {
-            r.pushed = true;
-        }
-    })?;
-    // When state code runs the PushState, its position is already the statement after it.
+    // When state code runs the PushState, its position is already the statement after it (or patched at `end_foreach`
+    // when inside a `foreach`).
     frame(vm, o, |fr| {
         let entry = Pushed {
             node: fr.node,
@@ -1318,7 +1288,11 @@ fn push_state(vm: &mut Vm, o: ObjRef, target: NameId, label: NameId) -> Result<(
         fr.stack.push(entry);
     })?;
     set_node(vm, o, Some(node), None)?;
+    let switched = changes(vm, o)?;
     send_event(vm, o, "PushedState", Vec::new(), None)?;
+    if changes(vm, o)? != switched {
+        return Ok(());
+    }
     let explicit = label != NameId::NONE;
     let label = if explicit { label } else { begin(vm) };
     apply_label(vm, o, label, explicit, "PushState")
@@ -1466,8 +1440,8 @@ pub(crate) fn is_in_state_native(c: &mut NativeCall<'_>) -> Result<Value, VmErro
 }
 
 /// `Object.Enable(ProbeFunc)` (`on`) and `Object.Disable(ProbeFunc)` outside Reference: set or clear the probe's
-/// bit; `Enable` only when the class or the active state defines the function. Another name is logged with the
-/// record's text; a probe id the record does not name is `NotYet`.
+/// bit (all 32 probe ids `300..=331`; `All` has no wildcard behavior); `Enable` only when the class or the active
+/// state defines the function. Another name is logged with the record's text.
 pub(crate) fn enable_native(c: &mut NativeCall<'_>, on: bool) -> Result<Value, VmError> {
     let name = name_arg(c, 0)?;
     let text = c.vm.space.names.text(name).into_owned();
@@ -1475,15 +1449,14 @@ pub(crate) fn enable_native(c: &mut NativeCall<'_>, on: bool) -> Result<Value, V
         return Ok(Value::None);
     };
     match probe(&text) {
-        Probe::Unread => Err(unread_probe(&text)),
-        Probe::Other => {
+        None => {
             let what = if on { "Enable" } else { "Disable" };
             c.vm
                 .log
                 .push(format!("{what}: '{text}' is not a probe function"));
             Ok(Value::None)
         }
-        Probe::Bit(bit) => {
+        Some(bit) => {
             let vm = &mut *c.vm;
             if on {
                 let class = vm.space.heap.get(this)?.class;
@@ -1499,17 +1472,15 @@ pub(crate) fn enable_native(c: &mut NativeCall<'_>, on: bool) -> Result<Value, V
 }
 
 /// Whether the engine sends event `name` to `object` now (the record's probe rule, for the world's events such as
-/// `Tick` and `Touch`): a probe only when the object has no state frame or its mask has the bit; any other event
-/// always. Under `ParityMode::Reference` always (the C++ has no probe mask). A probe id the record does not name is
-/// `NotYet`.
+/// `Tick` and `Touch`): a probe (ids `300..=331`) only when the object has no state frame or its mask has the bit;
+/// any other event always. Under `ParityMode::Reference` always (the C++ has no probe mask).
 pub fn probe_enabled(vm: &mut Vm, object: ObjRef, name: &str) -> Result<bool, VmError> {
     if vm.parity == ParityMode::Reference {
         return Ok(true);
     }
     match probe(name) {
-        Probe::Other => Ok(true),
-        Probe::Unread => Err(unread_probe(name)),
-        Probe::Bit(bit) => {
+        None => Ok(true),
+        Some(bit) => {
             let bits = with(vm, |m| m.frames.get(&object).map(|fr| fr.probes & bit))?;
             Ok(bits.is_none_or(|b| b != 0))
         }
@@ -1543,12 +1514,13 @@ fn name_arg(c: &mut NativeCall<'_>, i: usize) -> Result<NameId, VmError> {
 // State code
 // ---------------------------------------------------------------------------------------------------------------
 
-/// One state-code step of `object` with the tick's `delta` (the record's "State-code step"; the world calls it as
-/// step 2 of the actor tick). Nothing without a frame or code, or when the object is destroyed. A pending latent
-/// action is polled first and, still pending, ends the step. Then state code runs until it ends, a latent call
-/// yields, or the state changes more than [`MAX_STATE_RESTARTS`] times. An actor that is not the authority (`Role`
-/// is not 3) is `NotYet`: which state flag lets a state run there is not read. Under `ParityMode::Reference`
-/// nothing runs (the C++ runs no state code).
+/// One state-code step of `object` with the tick's `delta` (the record's "State-code step" and
+/// `NATIVE_VM_STATES_GAPS.md` section 3; the world calls it as step 2 of the actor tick). Nothing without a frame
+/// or code, when the object is destroyed (`destroyed` or `bDeleteMe`), or when an actor has `Role < 3` and its
+/// active state lacks [`STATE_SIMULATED`] (checked once at entry before latent polling). A pending latent action is
+/// polled first and, still pending, ends the step. Then state code runs until it ends, a latent call yields, or the
+/// state changes more than [`MAX_STATE_RESTARTS`] times. Under `ParityMode::Reference` nothing runs (the C++ runs
+/// no state code).
 ///
 /// Each run is a call through `Vm::call`: from the top level it gets a fresh step budget, and it shows in a call
 /// trace and the census as `<state path>.<state code>`.
@@ -1556,29 +1528,96 @@ pub fn process_state(vm: &mut Vm, object: ObjRef, delta: f32) -> Result<(), VmEr
     step(vm, object, delta, StepRule { restarts: MAX_STATE_RESTARTS, gate: None })
 }
 
-/// One action-sequence state step of `action` with `delta` (NATIVE_AI_MOVEMENT.md, "The action-sequence state step";
-/// lane W7-AI part 3, decision 2026-11-19-16): as [`process_state`], with two differences the note reads: the fifth
-/// state change in one step ends it ([`MAX_ACTION_SEQUENCE_RESTARTS`] restarts), and code runs only while the
-/// action's `bInitialized` stays set (checked before each run and after each statement; the pending latent poll
-/// still runs first). The note's guard (more than a million statements in one step clears the code and ends the step)
-/// is not that rule here: the VM's per-run step budget stands in for it, stricter, and ends the run with a step-limit
-/// error instead. The parent notice
-/// when the code runs out is the caller's. UNVERIFIED in the running game.
+/// One action-sequence state step of `action` with `delta` (`NATIVE_AI_MOVEMENT.md`, "The action-sequence state
+/// step", and `NATIVE_VM_STATES_GAPS.md` section 3; lane W7-AI part 3, decision 2026-11-19-16): as [`process_state`],
+/// with no `Role` check, the fifth state change in one step ending it ([`MAX_ACTION_SEQUENCE_RESTARTS`] restarts),
+/// and code (and latent polling) gated on `bInitialized` being true and `bDoWorkFinished` (when declared) being
+/// false (checked at entry, before each run, and after each top-level statement). The note's guard (more than a
+/// million statements in one step clears the code and ends the step) is not that rule here: the VM's per-run step
+/// budget stands in for it, stricter, and ends the run with a step-limit error instead. The parent notice when the
+/// code runs out is the caller's. UNVERIFIED in the running game.
 pub fn process_action_sequence(vm: &mut Vm, action: ObjRef, delta: f32) -> Result<(), VmError> {
     let class = vm.space.heap.get(action)?.class;
-    let gate = vm.space.prop(class, "bInitialized").ok_or_else(|| VmError::Script {
+    let initialized = vm.space.prop(class, "bInitialized").ok_or_else(|| VmError::Script {
         function: "action-sequence state step".to_string(),
         message: "the object declares no bInitialized (not an action sequence)".to_string(),
     })?;
-    step(vm, action, delta, StepRule { restarts: MAX_ACTION_SEQUENCE_RESTARTS, gate: Some(gate) })
+    let finished = vm.space.prop(class, "bDoWorkFinished");
+    if vm.parity != ParityMode::Reference {
+        require_scalar_bool(vm, initialized, "action-sequence bInitialized")?;
+        if let Some(fin) = finished {
+            require_scalar_bool(vm, fin, "action-sequence bDoWorkFinished")?;
+        }
+    }
+    step(
+        vm,
+        action,
+        delta,
+        StepRule {
+            restarts: MAX_ACTION_SEQUENCE_RESTARTS,
+            gate: Some(ActionGate {
+                initialized,
+                finished,
+            }),
+        },
+    )
 }
 
-/// Whether `o`'s gate flag is set (no gate: always).
-fn gate_open(vm: &Vm, o: ObjRef, gate: Option<PropId>) -> Result<bool, VmError> {
-    let Some(p) = gate else {
+fn require_scalar_bool(vm: &Vm, prop: PropId, label: &str) -> Result<(), VmError> {
+    let is_scalar_bool = vm
+        .space
+        .classes
+        .decl(prop)
+        .is_some_and(|decl| matches!(decl.kind, PropKind::Bool) && decl.array_dim == 1);
+    if !is_scalar_bool {
+        return Err(internal(&format!("{label} property is not a scalar bool")));
+    }
+    Ok(())
+}
+
+fn require_not_skipped(vm: &Vm, o: ObjRef, prop: PropId, label: &str) -> Result<(), VmError> {
+    if vm.defs.is_skipped_or_inherited(&vm.space, o, prop) {
+        return Err(NotYet::not_read(
+            format!("ow_vm::states: {label} was skipped on decode (tainted default)"),
+            "docs/verification/NATIVE_VM_STATES_GAPS.md",
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// Whether `o` is destroyed or marked `bDeleteMe`.
+fn is_destroyed(vm: &Vm, o: ObjRef) -> Result<bool, VmError> {
+    let obj = vm.space.heap.get(o)?;
+    if obj.destroyed {
+        return Ok(true);
+    }
+    if let Some(p) = vm.space.prop(obj.class, "bDeleteMe") {
+        require_scalar_bool(vm, p, "actor bDeleteMe")?;
+        require_not_skipped(vm, o, p, "actor bDeleteMe")?;
+        if matches!(vm.space.read(o, PropAddr::scalar(p))?, Value::Bool(true)) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether `o`'s action-sequence gate flags are open (no gate: always).
+fn gate_open(vm: &Vm, o: ObjRef, gate: Option<ActionGate>) -> Result<bool, VmError> {
+    let Some(g) = gate else {
         return Ok(true);
     };
-    Ok(matches!(vm.space.read(o, PropAddr::scalar(p))?, Value::Bool(true)))
+    require_not_skipped(vm, o, g.initialized, "action-sequence bInitialized")?;
+    if !matches!(vm.space.read(o, PropAddr::scalar(g.initialized))?, Value::Bool(true)) {
+        return Ok(false);
+    }
+    if let Some(fin) = g.finished {
+        require_not_skipped(vm, o, fin, "action-sequence bDoWorkFinished")?;
+        if matches!(vm.space.read(o, PropAddr::scalar(fin))?, Value::Bool(true)) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Whether `o` still has state code to run (a code position).
@@ -1587,31 +1626,36 @@ pub fn has_state_code(vm: &mut Vm, o: ObjRef) -> Result<bool, VmError> {
 }
 
 fn step(vm: &mut Vm, object: ObjRef, delta: f32, rule: StepRule) -> Result<(), VmError> {
-    if vm.parity == ParityMode::Reference || vm.space.heap.get(object)?.destroyed {
+    if vm.parity == ParityMode::Reference || is_destroyed(vm, object)? {
         return Ok(());
     }
-    let Some(code) = with(vm, |m| m.frames.get(&object).map(|fr| fr.code))? else {
+    let Some((node, code)) = with(vm, |m| m.frames.get(&object).map(|fr| (fr.node, fr.code)))? else {
         return Ok(());
     };
     if code.is_none() {
         return Ok(());
     }
-    authority(vm, object)?;
+    if rule.gate.is_none() && !authority_allows_step(vm, object, node)? {
+        return Ok(());
+    }
+    if !gate_open(vm, object, rule.gate)? {
+        return Ok(());
+    }
     if crate::latent::poll(vm, object, delta)? {
         return Ok(());
     }
     let mut restarts = 0;
     for _ in 0..MAX_RUNS_PER_STEP {
-        if vm.space.heap.get(object)?.destroyed || !gate_open(vm, object, rule.gate)? {
+        if is_destroyed(vm, object)? || !gate_open(vm, object, rule.gate)? {
             return Ok(());
         }
         let next = with(vm, |m| {
             m.frames.get_mut(&object).and_then(|fr| {
                 fr.moved = false;
-                fr.code.map(|c| (c, fr.changes))
+                fr.code.map(|c| (c, fr.changes, fr.stack.len()))
             })
         })?;
-        let Some((pos, before)) = next else {
+        let Some((pos, before, stack_len)) = next else {
             return Ok(());
         };
         let Some(function) = loaded(vm, pos.state)?.code else {
@@ -1623,7 +1667,8 @@ fn step(vm: &mut Vm, object: ObjRef, delta: f32, rule: StepRule) -> Result<(), V
                 object,
                 state: pos.state,
                 stop: None,
-                pushed: false,
+                orig_stack_len: stack_len,
+                orig_code: Some(pos),
                 gate: rule.gate,
             })
         })?;
@@ -1633,6 +1678,9 @@ fn step(vm: &mut Vm, object: ObjRef, delta: f32, rule: StepRule) -> Result<(), V
         match stop {
             Some(Stop::Latent | Stop::Gated) => return Ok(()),
             Some(Stop::Moved) => {
+                if latent_pending(vm, object)? {
+                    return Ok(());
+                }
                 if changes(vm, object)? != before {
                     if restarts == rule.restarts {
                         return Ok(());
@@ -1641,8 +1689,24 @@ fn step(vm: &mut Vm, object: ObjRef, delta: f32, rule: StepRule) -> Result<(), V
                 }
             }
             None => {
-                frame(vm, object, |fr| fr.code = None)?;
-                return Ok(());
+                let (moved, latent) = with(vm, |m| {
+                    m.frames
+                        .get(&object)
+                        .map_or((false, false), |fr| (fr.moved, fr.latent.is_some()))
+                })?;
+                if !moved && !latent {
+                    frame(vm, object, |fr| fr.code = None)?;
+                    return Ok(());
+                }
+                if latent {
+                    return Ok(());
+                }
+                if changes(vm, object)? != before {
+                    if restarts == rule.restarts {
+                        return Ok(());
+                    }
+                    restarts += 1;
+                }
             }
         }
     }
@@ -1657,21 +1721,38 @@ fn step(vm: &mut Vm, object: ObjRef, delta: f32, rule: StepRule) -> Result<(), V
     )))
 }
 
-/// The record's authority condition: an actor (an object with a `Role`) must be the authority (3) for its state
-/// code to run; the state flag that lets a state run elsewhere is not read.
-fn authority(vm: &mut Vm, o: ObjRef) -> Result<(), VmError> {
+/// Authority and simulated-state entry gate for `Actor.ProcessState` (`NATIVE_VM_STATES_GAPS.md` section 3;
+/// UNVERIFIED in the running game):
+/// - Objects declaring no `Role` property bypass this gate (`true`).
+/// - A `Role` property that is not a scalar byte fails write-free with a data error (`VmError::Script`).
+/// - `Role >= 3` (`ROLE_Authority`) allows execution (`true`).
+/// - `Role < 3` (`ROLE_None`, `ROLE_SimulatedProxy`, `ROLE_AutonomousProxy`) allows execution only when the active
+///   state node carries [`STATE_SIMULATED`] (`4`); otherwise returns `false` (silent no-op).
+fn authority_allows_step(vm: &mut Vm, o: ObjRef, node: Option<StateKey>) -> Result<bool, VmError> {
     let class = vm.space.heap.get(o)?.class;
     let Some(role) = vm.space.prop(class, "Role") else {
-        return Ok(());
+        return Ok(true);
     };
-    match vm.space.read(o, PropAddr::scalar(role))? {
-        Value::Byte(3) => Ok(()),
-        _ => Err(NotYet::not_read(
-            "state code of an actor that is not the authority: which state flag lets a state run there",
-            RECORD,
-        )
-        .into()),
+    let is_scalar_byte = vm
+        .space
+        .classes
+        .decl(role)
+        .is_some_and(|decl| matches!(decl.kind, PropKind::Byte { .. }) && decl.array_dim == 1);
+    if !is_scalar_byte {
+        return Err(internal("actor Role property is not a scalar byte"));
     }
+    require_not_skipped(vm, o, role, "actor Role")?;
+    let role_byte = match vm.space.read(o, PropAddr::scalar(role))? {
+        Value::Byte(b) => *b,
+        _ => return Err(internal("actor Role value is not a byte")),
+    };
+    if role_byte >= 3 {
+        return Ok(true);
+    }
+    let Some(key) = node else {
+        return Ok(false);
+    };
+    Ok(loaded(vm, key)?.flags & STATE_SIMULATED != 0)
 }
 
 /// The interpreter's seam: the statement `o`'s state code starts at (its frame's code position).
@@ -1684,60 +1765,80 @@ pub(crate) fn resume_at(vm: &mut Vm, o: ObjRef) -> Result<usize, VmError> {
     .ok_or_else(|| internal("state code started without a code position"))
 }
 
-/// The interpreter's seam: statement `pc` of `o`'s state code is about to run, so its code position becomes the next
-/// statement (where a latent call resumes, and what a `PushState` saves).
-pub(crate) fn at_statement(vm: &mut Vm, o: ObjRef, pc: usize) -> Result<(), VmError> {
+/// The interpreter's seam: statement `pc` of `o`'s state code is about to run. Outside a `foreach` (`no_loop`
+/// true), records the current push-stack length and advances the frame's code position to `pc + 1` (where a latent
+/// call resumes, and what a `PushState` saves). Inside a `foreach` (`no_loop` false), leaves both untouched until
+/// the outermost `IteratorPop` calls [`end_foreach`] (`NATIVE_VM_STATES_GAPS.md` section 4; UNVERIFIED).
+pub(crate) fn at_statement(vm: &mut Vm, o: ObjRef, pc: usize, no_loop: bool) -> Result<(), VmError> {
+    if !no_loop {
+        return Ok(());
+    }
     with(vm, |m| {
-        let Some(state) = m.running.last().filter(|r| r.object == o).map(|r| r.state) else {
+        let Some(running) = m.running.last_mut().filter(|r| r.object == o) else {
             return;
         };
         if let Some(fr) = m.frames.get_mut(&o) {
-            fr.code = Some(CodePos { state, pc: pc + 1 });
+            let next_pos = Some(CodePos {
+                state: running.state,
+                pc: pc + 1,
+            });
+            running.orig_stack_len = fr.stack.len();
+            running.orig_code = next_pos;
+            fr.code = next_pos;
         }
     })
 }
 
-/// The interpreter's seam, after each statement of `o`'s state code: whether the run ends here (the code position
-/// was set, the object was destroyed, or a latent action is pending). A latent call or a `PushState` inside a
-/// `foreach` (`no_loop` false) is `NotYet`: how the loop survives the wait or the push is not read.
+/// The interpreter's seam when the outermost `IteratorPop` empties the `foreach` stack and advances to `after_pc`
+/// (`NATIVE_VM_STATES_GAPS.md` section 4; UNVERIFIED):
+/// - If a `PushState` ran during the `foreach` from this loop's own state and remained on the stack
+///   (`stack.len() > orig_stack_len && stack[orig_stack_len].code == orig_code`), patches `stack[orig_stack_len].code`
+///   to `(running_state, after_pc)`.
+/// - If the state frame was not moved during the `foreach`, OR a `PushState` + `PopState` pair inside the `foreach`
+///   restored `fr.code` back to `orig_code` (`pc + 1`, the first statement inside the loop body), commits `fr.code` to
+///   `(running_state, after_pc)` so execution does not re-enter the loop body with an empty iterator stack.
+pub(crate) fn end_foreach(vm: &mut Vm, o: ObjRef, after_pc: usize) -> Result<(), VmError> {
+    with(vm, |m| {
+        let Some((state, orig_stack_len, orig_code)) = m
+            .running
+            .last()
+            .filter(|r| r.object == o)
+            .map(|r| (r.state, r.orig_stack_len, r.orig_code))
+        else {
+            return;
+        };
+        if let Some(fr) = m.frames.get_mut(&o) {
+            let after = Some(CodePos { state, pc: after_pc });
+            if fr.stack.len() > orig_stack_len && fr.stack[orig_stack_len].code == orig_code {
+                fr.stack[orig_stack_len].code = after;
+            }
+            if !fr.moved || (orig_code.is_some() && fr.code == orig_code) {
+                fr.code = after;
+            }
+        }
+    })
+}
+
+/// The interpreter's seam, after each statement of `o`'s state code: whether the run ends here (the object was
+/// destroyed, the action gate closed, the code position was moved, or a latent action is pending). While any
+/// `foreach` iterator is active (`no_loop` false), returns `false` so the loop runs synchronously to its outermost
+/// `IteratorPop` (`NATIVE_VM_STATES_GAPS.md` section 4; UNVERIFIED).
 pub(crate) fn yields(vm: &mut Vm, o: ObjRef, no_loop: bool) -> Result<bool, VmError> {
-    let pushed = with(vm, |m| {
-        m.running.last().is_some_and(|r| r.object == o && r.pushed)
-    })?;
-    if pushed && !no_loop {
-        return Err(NotYet::not_read(
-            "a PushState inside a foreach of state code: how the loop survives until the PopState",
-            RECORD,
-        )
-        .into());
+    if !no_loop {
+        return Ok(false);
     }
     let gate = with(vm, |m| m.running.last().filter(|r| r.object == o).and_then(|r| r.gate))?;
-    let destroyed = vm.space.heap.get(o).map_or(true, |x| x.destroyed);
+    let destroyed = is_destroyed(vm, o)?;
     let (moved, latent) = with(vm, |m| {
         m.frames
             .get(&o)
             .map_or((true, false), |fr| (fr.moved, fr.latent.is_some()))
     })?;
-    let stop = if destroyed || moved {
-        Stop::Moved
-    } else if !gate_open(vm, o, gate)? {
-        if !no_loop {
-            return Err(NotYet::not_read(
-                "an action's bInitialized cleared inside a foreach of its state code: how the loop survives the \
-                 stop",
-                RECORD,
-            )
-            .into());
-        }
+    let stop = if destroyed || !gate_open(vm, o, gate)? {
         Stop::Gated
+    } else if moved {
+        Stop::Moved
     } else if latent {
-        if !no_loop {
-            return Err(NotYet::not_read(
-                "a latent call inside a foreach of state code: how the loop survives the wait",
-                RECORD,
-            )
-            .into());
-        }
         Stop::Latent
     } else {
         return Ok(false);
@@ -1751,10 +1852,17 @@ pub(crate) fn yields(vm: &mut Vm, o: ObjRef, no_loop: bool) -> Result<bool, VmEr
 }
 
 /// The interpreter's seam for a `GotoLabel` in `o`'s state code: the label is looked up in the active state and its
-/// parents. In the running state's code it is a jump (`Some(statement)`); in another state's code the run ends and
-/// the step continues there (`None`). A label not found is logged (own wording, after the record's `GotoState`
-/// text) and leaves no code to run (UNVERIFIED).
-pub(crate) fn goto_label(vm: &mut Vm, o: ObjRef, label: &Value) -> Result<Option<usize>, VmError> {
+/// parents. Outside a `foreach` (`no_loop` true), a label in the running state's code is an immediate jump
+/// (`Some(statement)`); in another state's code or missing, the run ends and the step continues there (`None`).
+/// Inside a `foreach` (`no_loop` false), sets the state frame's `code` and `moved` flag without jumping out of the
+/// active loop; the label takes effect at the outermost `IteratorPop` (`NATIVE_VM_STATES_GAPS.md` section 4;
+/// UNVERIFIED). A label not found is logged and leaves no code to run (UNVERIFIED).
+pub(crate) fn goto_label(
+    vm: &mut Vm,
+    o: ObjRef,
+    label: &Value,
+    no_loop: bool,
+) -> Result<Option<usize>, VmError> {
     let label = match label {
         Value::Name(n) => *n,
         Value::Str(s) => {
@@ -1769,7 +1877,8 @@ pub(crate) fn goto_label(vm: &mut Vm, o: ObjRef, label: &Value) -> Result<Option
     .ok_or_else(|| internal("a GotoLabel outside running state code"))?;
     let node = frame(vm, o, |fr| fr.node)?;
     let found = find_label(vm, node, label)?;
-    if let Some(pos) = found
+    if no_loop
+        && let Some(pos) = found
         && pos.state == running
     {
         frame(vm, o, |fr| fr.code = Some(pos))?;
@@ -1783,17 +1892,65 @@ pub(crate) fn goto_label(vm: &mut Vm, o: ObjRef, label: &Value) -> Result<Option
         fr.code = found;
         fr.moved = true;
     })?;
-    with(vm, |m| {
-        if let Some(r) = m.running.last_mut() {
-            r.stop = Some(Stop::Moved);
-        }
-    })?;
+    if no_loop {
+        with(vm, |m| {
+            if let Some(r) = m.running.last_mut() {
+                r.stop = Some(Stop::Moved);
+            }
+        })?;
+    }
     Ok(None)
 }
 
 /// Whether `o`'s state code is the code running now (for latent natives).
 pub(crate) fn running_code_of(vm: &mut Vm, o: ObjRef) -> Result<bool, VmError> {
     with(vm, |m| m.running.last().is_some_and(|r| r.object == o))
+}
+
+/// `GotoLabel` executed from inside a regular (non-state) function on receiver `o`
+/// (`NATIVE_VM_INTERP_EVAL_GAPS.md` §2.2, UNVERIFIED): acts exclusively on `o`'s active `StateFrame`
+/// (repositioning on match, clearing code cursor on miss, clearing any pending latent action) without
+/// altering the calling function's cursor. A receiver without an active `StateFrame` is a no-op (logs
+/// `"GotoLabel (<label>): Label not found"`).
+pub(crate) fn goto_label_in_function(vm: &mut Vm, o: ObjRef, label: &Value) -> Result<(), VmError> {
+    let label = match label {
+        Value::Name(n) => *n,
+        Value::Str(s) => {
+            let s = s.clone();
+            vm.space.names.intern(&s)
+        }
+        Value::None => NameId::NONE,
+        _ => return Err(internal("a GotoLabel whose label is not a name")),
+    };
+    let text = vm.space.names.text(label).into_owned();
+    let Some(machine) = vm.service::<StateMachine>() else {
+        vm.log.push(format!("GotoLabel ({text}): Label not found"));
+        return Ok(());
+    };
+    let node = {
+        let m = machine
+            .try_borrow()
+            .map_err(|_| VmError::ServiceBorrowed("ow_vm::states::StateMachine"))?;
+        m.frames.get(&o).map(|fr| fr.node)
+    };
+    let Some(node) = node else {
+        vm.log.push(format!("GotoLabel ({text}): Label not found"));
+        return Ok(());
+    };
+    let found = if label == NameId::NONE || text.is_empty() || text.eq_ignore_ascii_case("none") {
+        None
+    } else {
+        find_label(vm, node, label)?
+    };
+    if found.is_none() {
+        vm.log.push(format!("GotoLabel ({text}): Label not found"));
+    }
+    frame(vm, o, |fr| {
+        fr.latent = None;
+        fr.code = found;
+        fr.moved = true;
+    })?;
+    Ok(())
 }
 
 /// `o`'s pending latent action (none without a state frame).
@@ -1836,7 +1993,6 @@ mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
 
     use ow_attr::AttributeSystem;
-    use ow_core::Missing;
     use ow_defs::DefStore;
     use ow_defs::identity::IdentityPolicy;
     use ow_object::heap::ObjectSpace;
@@ -1908,19 +2064,20 @@ mod tests {
         state_full(t, owner, name, parent, code, 0)
     }
 
-    /// [`state`] with state flags `flags`.
-    fn state_full(
+    /// [`state`] with state flags `flags` and optional `next_field` link (`0` for none).
+    fn state_linked(
         t: &mut ScriptToy,
         owner: i32,
         name: &str,
         parent: i32,
         code: Option<&(Asm, u16)>,
         flags: u16,
+        next_field: i32,
     ) -> i32 {
         let none = t.none;
         let mut payload = ints(&[0]);
         payload.extend_from_slice(&none);
-        payload.extend_from_slice(&ints(&[0, parent, 0, 0, 0, 0, 0]));
+        payload.extend_from_slice(&ints(&[next_field, parent, 0, 0, 0, 0, 0]));
         let (script, memory, label) = match code {
             Some((a, label)) => (a.bytes.clone(), a.memory_size(), *label),
             None => (Vec::new(), 0, NO_LABEL_TABLE),
@@ -1938,6 +2095,18 @@ mod tests {
         export.outer = owner;
         export.super_ = parent;
         t.p.add_export_with(export)
+    }
+
+    /// [`state`] with state flags `flags`.
+    fn state_full(
+        t: &mut ScriptToy,
+        owner: i32,
+        name: &str,
+        parent: i32,
+        code: Option<&(Asm, u16)>,
+        flags: u16,
+    ) -> i32 {
+        state_linked(t, owner, name, parent, code, flags, 0)
     }
 
     /// A State export of `owner` with no code and state flags `flags`.
@@ -2015,7 +2184,7 @@ mod tests {
             0,
         );
         let pop = native(&mut t, object, "PopState", &[param("Bool", "bPopAll", CPF_OPT)], None, 0);
-        native(
+        let is_in_state = native(
             &mut t,
             object,
             "IsInState",
@@ -2053,14 +2222,17 @@ mod tests {
         let items = t.prop("Array", mach, "Items", 0, inner);
         t.p.set_outer(inner, items);
         let item = t.prop("Int", mach, "Item", 0, 0);
-        // The action-sequence step's gate (review r1 of #397).
+        // The action-sequence step's gates and destruction flag.
         let initialized = t.prop("Bool", mach, "bInitialized", 0, 0);
+        let _finished = t.prop("Bool", mach, "bDoWorkFinished", 0, 0);
+        let _delete_me = t.prop("Bool", mach, "bDeleteMe", 0, 0);
         let ids = Ids { trace, arg };
         for (name, text) in [
             ("PausedState", "Pa;"),
             ("PushedState", "Pu;"),
             ("PoppedState", "Po;"),
             ("ContinuedState", "Co;"),
+            ("Bump", "Bp;"),
         ] {
             event(&mut t, ids, mach, name, text, None, false);
         }
@@ -2199,25 +2371,41 @@ mod tests {
         };
         state(&mut t, mach, "R", 0, Some(&code_r));
 
-        // F: Begin: foreach Items(Item) { PushState('Q'); } Stop.
+        // F: Begin: foreach Items(Item) { if (IsInState('Q')) Trace $= "Q"; else Trace $= "F"; PushState('Q'); }
+        //           Trace $= "after"; Stop.
         let code_f = {
             let mut a = Asm::new();
             let begin = a.here();
             a.stmt().raw(&[0x58]).instance(items).instance(item).raw(&[0]);
             a.instance(item);
-            let at = a.bytes.len();
+            let end_patch = a.bytes.len();
             a.w(0);
+            let else_patch = a.stmt().raw(&[0x07]);
+            let else_at = else_patch.bytes.len();
+            a.w(0).final_function(is_in_state, |a| {
+                a.raw(&[0x21]).i32(name_q).i32(0);
+            });
+            append(&mut a, trace, "Q");
+            a.stmt().raw(&[0x06]);
+            let after_if_at = a.bytes.len();
+            a.w(0);
+            let else_here = u16::try_from(a.here()).unwrap();
+            a.bytes[else_at..else_at + 2].copy_from_slice(&else_here.to_le_bytes());
+            append(&mut a, trace, "F");
+            let after_if_here = u16::try_from(a.here()).unwrap();
+            a.bytes[after_if_at..after_if_at + 2].copy_from_slice(&after_if_here.to_le_bytes());
             call_with_name(&mut a, push, name_q);
             a.stmt().raw(&[0x31]);
             let end = u16::try_from(a.here()).unwrap();
             a.stmt().raw(&[0x30]);
-            a.bytes[at..at + 2].copy_from_slice(&end.to_le_bytes());
+            a.bytes[end_patch..end_patch + 2].copy_from_slice(&end.to_le_bytes());
+            append(&mut a, trace, "after");
             a.stmt().raw(&[0x08]);
             finish(&mut t, a, &[("Begin", begin)])
         };
         state(&mut t, mach, "F", 0, Some(&code_f));
 
-        // G: Begin: foreach Items(Item) { bInitialized = false; } Stop.
+        // G: Begin: foreach Items(Item) { Trace $= "g"; bInitialized = false; } Trace $= "after"; Stop.
         let code_g = {
             let mut a = Asm::new();
             let begin = a.here();
@@ -2225,15 +2413,293 @@ mod tests {
             a.instance(item);
             let at = a.bytes.len();
             a.w(0);
+            append(&mut a, trace, "g");
             a.stmt().raw(&[0x14]).instance(initialized).raw(&[0x28]);
             a.stmt().raw(&[0x31]);
             let end = u16::try_from(a.here()).unwrap();
             a.stmt().raw(&[0x30]);
             a.bytes[at..at + 2].copy_from_slice(&end.to_le_bytes());
+            append(&mut a, trace, "after");
             a.stmt().raw(&[0x08]);
             finish(&mut t, a, &[("Begin", begin)])
         };
         state(&mut t, mach, "G", 0, Some(&code_g));
+
+        // FSleep: Begin: foreach Items(Item) { Trace $= "i"; Sleep(0.375); } Trace $= "after"; Stop.
+        let code_fsleep = {
+            let mut a = Asm::new();
+            let begin = a.here();
+            a.stmt().raw(&[0x58]).instance(items).instance(item).raw(&[0]);
+            a.instance(item);
+            let at = a.bytes.len();
+            a.w(0);
+            append(&mut a, trace, "i");
+            a.stmt().final_function(sleep, |a| {
+                a.float_const(0.375);
+            });
+            a.stmt().raw(&[0x31]);
+            let end = u16::try_from(a.here()).unwrap();
+            a.stmt().raw(&[0x30]);
+            a.bytes[at..at + 2].copy_from_slice(&end.to_le_bytes());
+            append(&mut a, trace, "after");
+            a.stmt().raw(&[0x08]);
+            finish(&mut t, a, &[("Begin", begin)])
+        };
+        state(&mut t, mach, "FSleep", 0, Some(&code_fsleep));
+
+        // RTarget: Begin: Trace $= "rt"; Stop.
+        let name_rtarget = t.p.name("RTarget");
+        let code_rtarget = {
+            let mut a = Asm::new();
+            let begin = a.here();
+            append(&mut a, trace, "rt");
+            a.stmt().raw(&[0x08]);
+            finish(&mut t, a, &[("Begin", begin)])
+        };
+        state(&mut t, mach, "RTarget", 0, Some(&code_rtarget));
+
+        // FPushGoto: Begin: foreach Items(Item) { PushState('Q'); GotoState('RTarget'); } Trace $= "never"; Stop.
+        let code_fpushgoto = {
+            let mut a = Asm::new();
+            let begin = a.here();
+            a.stmt().raw(&[0x58]).instance(items).instance(item).raw(&[0]);
+            a.instance(item);
+            let at = a.bytes.len();
+            a.w(0);
+            call_with_name(&mut a, push, name_q);
+            call_with_name(&mut a, goto, name_rtarget);
+            a.stmt().raw(&[0x31]);
+            let end = u16::try_from(a.here()).unwrap();
+            a.stmt().raw(&[0x30]);
+            a.bytes[at..at + 2].copy_from_slice(&end.to_le_bytes());
+            append(&mut a, trace, "never");
+            a.stmt().raw(&[0x08]);
+            finish(&mut t, a, &[("Begin", begin)])
+        };
+        state(&mut t, mach, "FPushGoto", 0, Some(&code_fpushgoto));
+
+        // FGotoPush: Begin: foreach Items(Item) { GotoState('RTarget'); PushState('Q'); } Trace $= "never"; Stop.
+        // Proves end_foreach does NOT overwrite RTarget's pushed resume position with FGotoPush's after_pc.
+        let code_fgotopush = {
+            let mut a = Asm::new();
+            let begin = a.here();
+            a.stmt().raw(&[0x58]).instance(items).instance(item).raw(&[0]);
+            a.instance(item);
+            let at = a.bytes.len();
+            a.w(0);
+            call_with_name(&mut a, goto, name_rtarget);
+            call_with_name(&mut a, push, name_q);
+            a.stmt().raw(&[0x31]);
+            let end = u16::try_from(a.here()).unwrap();
+            a.stmt().raw(&[0x30]);
+            a.bytes[at..at + 2].copy_from_slice(&end.to_le_bytes());
+            append(&mut a, trace, "never");
+            a.stmt().raw(&[0x08]);
+            finish(&mut t, a, &[("Begin", begin)])
+        };
+        state(&mut t, mach, "FGotoPush", 0, Some(&code_fgotopush));
+
+        // FGotoStop: Begin: foreach Items(Item) { GotoState('RTarget'); Stop; } Trace $= "never"; Stop.
+        // Proves Stop inside foreach after GotoState does not wipe the moved target's code position.
+        let code_fgotostop = {
+            let mut a = Asm::new();
+            let begin = a.here();
+            a.stmt().raw(&[0x58]).instance(items).instance(item).raw(&[0]);
+            a.instance(item);
+            let at = a.bytes.len();
+            a.w(0);
+            call_with_name(&mut a, goto, name_rtarget);
+            a.stmt().raw(&[0x08]);
+            a.stmt().raw(&[0x31]);
+            let end = u16::try_from(a.here()).unwrap();
+            a.stmt().raw(&[0x30]);
+            a.bytes[at..at + 2].copy_from_slice(&end.to_le_bytes());
+            append(&mut a, trace, "never");
+            a.stmt().raw(&[0x08]);
+            finish(&mut t, a, &[("Begin", begin)])
+        };
+        state(&mut t, mach, "FGotoStop", 0, Some(&code_fgotostop));
+
+        // FGotoLabel: Begin: foreach Items(Item) { Trace $= "l"; goto 'Target'; } Trace $= "skip"; Stop.
+        //             Target: Trace $= "T"; Stop.
+        let target_lbl = t.p.name("Target");
+        let code_fgotolabel = {
+            let mut a = Asm::new();
+            let begin = a.here();
+            a.stmt().raw(&[0x58]).instance(items).instance(item).raw(&[0]);
+            a.instance(item);
+            let at = a.bytes.len();
+            a.w(0);
+            append(&mut a, trace, "l");
+            a.stmt().raw(&[0x0D, 0x21]).i32(target_lbl).i32(0);
+            a.stmt().raw(&[0x31]);
+            let end = u16::try_from(a.here()).unwrap();
+            a.stmt().raw(&[0x30]);
+            a.bytes[at..at + 2].copy_from_slice(&end.to_le_bytes());
+            append(&mut a, trace, "skip");
+            a.stmt().raw(&[0x08]);
+            let target_at = a.here();
+            append(&mut a, trace, "T");
+            a.stmt().raw(&[0x08]);
+            finish(&mut t, a, &[("Begin", begin), ("Target", target_at)])
+        };
+        state(&mut t, mach, "FGotoLabel", 0, Some(&code_fgotolabel));
+
+        // FGotoParentLabel (extends A): Begin: foreach Items(Item) { Trace $= "p"; goto 'Next'; } Trace $= "skip"; Stop.
+        let code_fgotoparent = {
+            let mut a = Asm::new();
+            let begin = a.here();
+            a.stmt().raw(&[0x58]).instance(items).instance(item).raw(&[0]);
+            a.instance(item);
+            let at = a.bytes.len();
+            a.w(0);
+            append(&mut a, trace, "p");
+            a.stmt().raw(&[0x0D, 0x21]).i32(next).i32(0);
+            a.stmt().raw(&[0x31]);
+            let end = u16::try_from(a.here()).unwrap();
+            a.stmt().raw(&[0x30]);
+            a.bytes[at..at + 2].copy_from_slice(&end.to_le_bytes());
+            append(&mut a, trace, "skip");
+            a.stmt().raw(&[0x08]);
+            finish(&mut t, a, &[("Begin", begin)])
+        };
+        state(&mut t, mach, "FGotoParentLabel", state_a, Some(&code_fgotoparent));
+
+        // FBreakSleep: Begin: foreach Items(Item) { Trace $= "b"; Sleep(0.375); break; } Trace $= "after"; Stop.
+        let code_fbreaksleep = {
+            let mut a = Asm::new();
+            let begin = a.here();
+            a.stmt().raw(&[0x58]).instance(items).instance(item).raw(&[0]);
+            a.instance(item);
+            let at = a.bytes.len();
+            a.w(0);
+            append(&mut a, trace, "b");
+            a.stmt().final_function(sleep, |a| {
+                a.float_const(0.375);
+            });
+            a.stmt().raw(&[0x06]);
+            let brk = a.bytes.len();
+            a.w(0);
+            a.stmt().raw(&[0x31]);
+            let end = u16::try_from(a.here()).unwrap();
+            a.stmt().raw(&[0x30]);
+            a.bytes[at..at + 2].copy_from_slice(&end.to_le_bytes());
+            a.bytes[brk..brk + 2].copy_from_slice(&end.to_le_bytes());
+            append(&mut a, trace, "after");
+            a.stmt().raw(&[0x08]);
+            finish(&mut t, a, &[("Begin", begin)])
+        };
+        state(&mut t, mach, "FBreakSleep", 0, Some(&code_fbreaksleep));
+
+        // FBreakPush: Begin: foreach Items(Item) { Trace $= "b"; PushState('Q'); break; } Trace $= "after"; Stop.
+        let code_fbreakpush = {
+            let mut a = Asm::new();
+            let begin = a.here();
+            a.stmt().raw(&[0x58]).instance(items).instance(item).raw(&[0]);
+            a.instance(item);
+            let at = a.bytes.len();
+            a.w(0);
+            append(&mut a, trace, "b");
+            call_with_name(&mut a, push, name_q);
+            a.stmt().raw(&[0x06]);
+            let brk = a.bytes.len();
+            a.w(0);
+            a.stmt().raw(&[0x31]);
+            let end = u16::try_from(a.here()).unwrap();
+            a.stmt().raw(&[0x30]);
+            a.bytes[at..at + 2].copy_from_slice(&end.to_le_bytes());
+            a.bytes[brk..brk + 2].copy_from_slice(&end.to_le_bytes());
+            append(&mut a, trace, "after");
+            a.stmt().raw(&[0x08]);
+            finish(&mut t, a, &[("Begin", begin)])
+        };
+        state(&mut t, mach, "FBreakPush", 0, Some(&code_fbreakpush));
+
+        // PopOnPush: PushedState appends "pP;" and immediately calls PopState().
+        let name_pop_on_push = t.p.name("PopOnPush");
+        let s_pop_on_push = state(&mut t, mach, "PopOnPush", 0, None);
+        t.function(
+            s_pop_on_push,
+            "PushedState",
+            &[],
+            None,
+            &[],
+            &FunctionSpec::new(VIRTUAL, "PushedState"),
+            |_| {
+                let mut a = Asm::new();
+                append(&mut a, trace, "pP;");
+                a.stmt().final_function(pop, |_| {});
+                a.stmt().return_nothing();
+                a.end();
+                Some(a)
+            },
+        );
+
+        // FPushPopEvent: Begin: foreach Items(Item) { Trace $= "x"; PushState('PopOnPush'); } Trace $= "after"; Stop.
+        let code_fpushpopevent = {
+            let mut a = Asm::new();
+            let begin = a.here();
+            a.stmt().raw(&[0x58]).instance(items).instance(item).raw(&[0]);
+            a.instance(item);
+            let at = a.bytes.len();
+            a.w(0);
+            append(&mut a, trace, "x");
+            call_with_name(&mut a, push, name_pop_on_push);
+            a.stmt().raw(&[0x31]);
+            let end = u16::try_from(a.here()).unwrap();
+            a.stmt().raw(&[0x30]);
+            a.bytes[at..at + 2].copy_from_slice(&end.to_le_bytes());
+            append(&mut a, trace, "after");
+            a.stmt().raw(&[0x08]);
+            finish(&mut t, a, &[("Begin", begin)])
+        };
+        state(&mut t, mach, "FPushPopEvent", 0, Some(&code_fpushpopevent));
+
+        // FPushThenPop: Begin: foreach Items(Item) { Trace $= "i"; PushState('Q'); PopState(); } Trace $= "after"; Stop.
+        let code_fpushthenpop = {
+            let mut a = Asm::new();
+            let begin = a.here();
+            a.stmt().raw(&[0x58]).instance(items).instance(item).raw(&[0]);
+            a.instance(item);
+            let at = a.bytes.len();
+            a.w(0);
+            append(&mut a, trace, "i");
+            call_with_name(&mut a, push, name_q);
+            a.stmt().final_function(pop, |_| {});
+            a.stmt().raw(&[0x31]);
+            let end = u16::try_from(a.here()).unwrap();
+            a.stmt().raw(&[0x30]);
+            a.bytes[at..at + 2].copy_from_slice(&end.to_le_bytes());
+            append(&mut a, trace, "after");
+            a.stmt().raw(&[0x08]);
+            finish(&mut t, a, &[("Begin", begin)])
+        };
+        state(&mut t, mach, "FPushThenPop", 0, Some(&code_fpushthenpop));
+
+        // SimA (STATE_SIMULATED = 4): Begin: "s1"; Sleep(0.375); "s2"; Stop.
+        let code_sima = {
+            let mut a = Asm::new();
+            let begin = a.here();
+            append(&mut a, trace, "s1");
+            a.stmt().final_function(sleep, |a| {
+                a.float_const(0.375);
+            });
+            append(&mut a, trace, "s2");
+            a.stmt().raw(&[0x08]);
+            finish(&mut t, a, &[("Begin", begin)])
+        };
+        state_full(&mut t, mach, "SimA", 0, Some(&code_sima), STATE_SIMULATED);
+
+        // SimToPlain (STATE_SIMULATED = 4): Begin: "sp"; GotoState('A'); Stop.
+        let code_simtoplain = {
+            let mut a = Asm::new();
+            let begin = a.here();
+            append(&mut a, trace, "sp");
+            call_with_name(&mut a, goto, name_a);
+            a.stmt().raw(&[0x08]);
+            finish(&mut t, a, &[("Begin", begin)])
+        };
+        state_full(&mut t, mach, "SimToPlain", 0, Some(&code_simtoplain), STATE_SIMULATED);
 
         // X / Y: each one's BeginState goes to the other (no end).
         let (name_x, name_y) = (t.p.name("X"), t.p.name("Y"));
@@ -2302,16 +2768,63 @@ mod tests {
         let shadow = auto_class(&mut t, "ShadowZ", flagged, 0);
         let shadow_z = state_flags(&mut t, shadow, "Z", 0);
         event(&mut t, ids, shadow_z, "BeginState", "bShadow;", Some("PreviousStateName"), false);
-        // TwoAutos: two auto states in one class.
+        // TwoAutos: two auto states in one class with first_child == 0 (descending export order picks W).
         let two = auto_class(&mut t, "TwoAutos", mach, 0);
         state_flags(&mut t, two, "V", 2);
         state_flags(&mut t, two, "W", 2);
-        // AutoClassWithAuto: the class flagged auto and an auto state declared (the oracle broken).
+        // FieldOrderAutos: first_child -> Function (with hidden_locals) -> FirstAuto (lower export) -> SecondAuto
+        // (higher export), proving field-list order overrides descending export-index order.
+        let fo_class = auto_class(&mut t, "FieldOrderAutos", mach, 0);
+        let fo_second = state_linked(&mut t, fo_class, "SecondAuto", 0, None, 2, 0);
+        let fo_first = state_linked(&mut t, fo_class, "FirstAuto", 0, None, 2, fo_second);
+        let mut helper_spec = FunctionSpec::new(VIRTUAL, "FieldOrderHelper");
+        helper_spec.hidden_locals = vec![0x10, 0x20];
+        helper_spec.header_words[3] = fo_first; // next_field -> FirstAuto
+        let fo_fn = t
+            .function(fo_class, "FieldOrderHelper", &[], None, &[], &helper_spec, |_| {
+                let mut a = Asm::new();
+                a.stmt().return_nothing();
+                a.end();
+                Some(a)
+            })
+            .function;
+        let mut fo_body = class_body(
+            &mut t.p,
+            &ClassBodySpec {
+                first_child: fo_fn,
+                ..ClassBodySpec::new(mach, 0, 0)
+            },
+        );
+        fo_body[46..48].copy_from_slice(&0u16.to_le_bytes());
+        t.p.set_payload(fo_class, fo_body);
+        // AutoClassWithAuto: the class flagged auto and an auto state declared (class auto bit short-circuits).
         let both = auto_class(&mut t, "AutoClassWithAuto", mach, 2);
         state_flags(&mut t, both, "X", 2);
+        // AutoFlaggedChild: the class flagged auto, extending Flagged which declares auto state Z.
+        auto_class(&mut t, "AutoFlaggedChild", flagged, 2);
 
         let remote = t.class("Remote", mach);
         t.prop("Byte", remote, "Role", 0, 0);
+        // AutoOnly (STATE_AUTO = 2, non-simulated): Begin: "ao"; Stop.
+        let code_autoonly = {
+            let mut a = Asm::new();
+            let begin = a.here();
+            append(&mut a, trace, "ao");
+            a.stmt().raw(&[0x08]);
+            finish(&mut t, a, &[("Begin", begin)])
+        };
+        state_full(&mut t, remote, "AutoOnly", 0, Some(&code_autoonly), STATE_AUTO);
+        // AutoSim (STATE_AUTO | STATE_SIMULATED = 6) declared on Remote so Mach/Plain stay free of auto states.
+        let code_autosim = {
+            let mut a = Asm::new();
+            let begin = a.here();
+            append(&mut a, trace, "as");
+            a.stmt().raw(&[0x08]);
+            finish(&mut t, a, &[("Begin", begin)])
+        };
+        state_full(&mut t, remote, "AutoSim", 0, Some(&code_autosim), STATE_AUTO | STATE_SIMULATED);
+        let bad_role = t.class("BadRole", mach);
+        t.prop("Int", bad_role, "Role", 0, 0);
         t.build()
     }
 
@@ -2427,13 +2940,6 @@ mod tests {
                 Value::Name(n) => self.vm.space.names.text(n).into_owned(),
                 other => panic!("Arg is {other:?}"),
             }
-        }
-    }
-
-    fn not_yet(r: Result<impl fmt::Debug, VmError>) -> ow_core::NotYet {
-        match r {
-            Err(VmError::NotYet(n)) => n,
-            other => panic!("expected NotYet, got {other:?}"),
         }
     }
 
@@ -2602,7 +3108,7 @@ mod tests {
         assert_eq!(r.arg(d), "D");
     }
 
-    /// `GotoState('Auto')` in Off, the result and the trace, through the VM (lane IMPL-AUTO-STATE).
+    /// `GotoState('Auto')` in Off, the result and the trace, through the VM.
     fn goto_auto(r: &mut Run, class: &str) -> (Result<(), VmError>, String, String) {
         let o = r.object(class);
         let auto = r.name("Auto");
@@ -2613,19 +3119,8 @@ mod tests {
         (result, state, trace)
     }
 
-    fn refused(result: Result<(), VmError>) -> String {
-        match result {
-            Err(VmError::NotYet(n)) => {
-                assert_eq!(n.missing, Missing::NotRead);
-                assert_eq!(n.record, AUTO_RECORD);
-                n.what.to_string()
-            }
-            other => panic!("expected NotYet, got {other:?}"),
-        }
-    }
-
-    /// NATIVE_AUTO_STATE.md section 5 item 1: a class flagged auto gets no state, silently, and leaves a state it was
-    /// in with EndState(None) and no BeginState.
+    /// Class flagged auto gets no state silently, even if it or an ancestor also declares an auto state
+    /// (NATIVE_VM_STATES_GAPS.md section 2).
     #[test]
     fn goto_state_auto_is_no_state_for_a_class_flagged_auto() {
         let mut r = start(ParityMode::Off);
@@ -2636,10 +3131,17 @@ mod tests {
         assert_eq!(r.arg(o), "None");
         assert_eq!(r.state(o), "None");
         assert!(r.vm.log.is_empty(), "Auto is silent: {:?}", r.vm.log);
+        for class in ["Core.AutoClassWithAuto", "Core.AutoFlaggedChild"] {
+            let (result, state, trace) = goto_auto(&mut r, class);
+            result.unwrap();
+            assert_eq!((state.as_str(), trace.as_str()), ("None", ""), "{class}");
+            assert!(r.vm.log.is_empty(), "{class}: {:?}", r.vm.log);
+        }
     }
 
-    /// Item 1: the class's own auto state, a parent's for a child without one, the child's own over the parent's, and
-    /// the walk past a child's non-auto state of the same name to the parent's auto one.
+    /// Auto resolution picks the class's own auto state, a parent's for a child without one, the child's own over the
+    /// parent's, skips a child's non-auto state of the same name, resolves silently to None when no auto state exists,
+    /// and resolves multi-auto classes by field-list order (or descending export index when `first_child == 0`).
     #[test]
     fn goto_state_auto_takes_the_first_auto_state_of_the_chain() {
         let mut r = start(ParityMode::Off);
@@ -2656,27 +3158,48 @@ mod tests {
         result.unwrap();
         assert_eq!(state, "Z");
         assert_eq!(trace, "bZ;", "the parent's auto Z, not the child's non-auto Z");
+        // Plain: class auto bit clear, no auto state anywhere in chain -> silent None.
+        let (result, state, trace) = goto_auto(&mut r, "Core.Plain");
+        result.unwrap();
+        assert_eq!((state.as_str(), trace.as_str()), ("None", ""));
+        assert!(r.vm.log.is_empty(), "{:?}", r.vm.log);
+        // TwoAutos (first_child == 0): descending export-index fallback picks W (exported after V).
+        let (result, state, _) = goto_auto(&mut r, "Core.TwoAutos");
+        result.unwrap();
+        assert_eq!(state, "W", "descending export-index order when first_child == 0");
+        // FieldOrderAutos (first_child -> Function(hidden_locals) -> FirstAuto -> SecondAuto): picks FirstAuto.
+        let (result, state, _) = goto_auto(&mut r, "Core.FieldOrderAutos");
+        result.unwrap();
+        assert_eq!(state, "FirstAuto", "first_child -> next_field order wins over export index");
     }
 
-    /// Item 2: the two typed refusals, raised before any write (the object keeps no state and no trace).
+    /// Synthetic runtime class without a package export treats its own auto flag as clear and walks ancestors.
     #[test]
-    fn goto_state_auto_refuses_two_auto_states_and_a_broken_oracle() {
+    fn goto_state_auto_handles_synthetic_runtime_class_without_export() {
         let mut r = start(ParityMode::Off);
-        let (result, state, trace) = goto_auto(&mut r, "Core.TwoAutos");
-        assert_eq!(refused(result), AUTO_TWO_IN_ONE_CLASS);
-        assert_eq!((state.as_str(), trace.as_str()), ("None", ""));
-        for class in ["Core.Plain", "Core.AutoClassWithAuto"] {
-            let (result, state, trace) = goto_auto(&mut r, class);
-            assert_eq!(refused(result), AUTO_FLAGS_DISAGREE, "{class}");
-            assert_eq!((state.as_str(), trace.as_str()), ("None", ""), "{class}");
-        }
-        // The object was not touched: no frame made, no state name written.
-        let o = r.object("Core.Plain");
-        let auto = r.name("Auto");
-        let f = r.vm.find_function("Core.Object.GotoState").unwrap();
-        let before = format!("{:?}", r.vm.space.heap);
-        assert!(r.vm.call(f, Some(o), vec![auto]).is_err());
-        assert_eq!(format!("{:?}", r.vm.space.heap), before, "nothing written");
+        let flagged = r.vm.find_class("Core.Flagged").unwrap();
+        let synth_flagged = r
+            .vm
+            .space
+            .classes
+            .define("Core.SynthFlagged", Some(flagged), vec![])
+            .unwrap();
+        let o = r.vm.instantiate(synth_flagged, "").unwrap();
+        r.goto(o, &["Auto"]);
+        assert_eq!(r.state(o), "Z");
+        assert_eq!(r.trace(o), "bZ;");
+
+        let plain = r.vm.find_class("Core.Plain").unwrap();
+        let synth_plain = r
+            .vm
+            .space
+            .classes
+            .define("Core.SynthPlain", Some(plain), vec![])
+            .unwrap();
+        let p = r.vm.instantiate(synth_plain, "").unwrap();
+        r.goto(p, &["Auto"]);
+        assert_eq!(r.state(p), "None");
+        assert!(r.vm.log.is_empty(), "{:?}", r.vm.log);
     }
 
     /// Item 4: the auto state's BeginState is raised inside SetInitialState (after PostBeginPlay, the spawn's order),
@@ -2696,13 +3219,17 @@ mod tests {
     }
 
     #[test]
-    fn goto_state_auto_is_not_read_yet_when_the_class_body_does_not_read() {
+    fn goto_state_auto_returns_decode_error_write_free_when_class_body_is_unreadable() {
         // Mach has the testkit's 16-byte stand-in class body.
         let mut r = start(ParityMode::Off);
         let m = r.mach();
         let auto = r.name("Auto");
         let f = r.vm.find_function("Core.Object.GotoState").unwrap();
-        assert_eq!(not_yet(r.vm.call(f, Some(m), vec![auto])).missing, Missing::NotRead);
+        let writes = r.vm.space.heap.committed_writes();
+        let err = r.vm.call(f, Some(m), vec![auto]).unwrap_err();
+        assert!(matches!(err, VmError::Decode(_)), "expected Decode, got {err:?}");
+        assert_eq!(r.vm.space.heap.committed_writes(), writes, "write-free preflight");
+        assert_eq!(r.state(m), "None");
     }
 
     #[test]
@@ -2808,15 +3335,107 @@ mod tests {
     }
 
     #[test]
-    fn state_code_of_an_actor_that_is_not_the_authority_is_not_read_yet() {
+    fn non_authority_actor_runs_only_simulated_states_and_skips_non_simulated_silently() {
         let mut r = start(ParityMode::Off);
+        // Role 0, 1, 2 in non-simulated state A (flags 0): silent no-op, 0 writes, pending Sleep untouched.
+        for role_val in [0u8, 1, 2] {
+            let o = r.object("Core.Remote");
+            let class = r.vm.space.heap.get(o).unwrap().class;
+            let role = r.vm.space.prop(class, "Role").unwrap();
+            r.vm.space.write(o, PropAddr::scalar(role), Value::Byte(role_val)).unwrap();
+            r.goto(o, &["A"]);
+            let writes = r.vm.space.heap.committed_writes();
+            r.step(o);
+            assert_eq!(r.trace(o), "bA;", "role {role_val} skips non-simulated A");
+            assert_eq!(r.vm.space.heap.committed_writes(), writes, "0 heap writes");
+
+            // Non-simulated state AutoOnly (flags 2): silent no-op, 0 writes.
+            let o_auto = r.object("Core.Remote");
+            r.vm.space.write(o_auto, PropAddr::scalar(role), Value::Byte(role_val)).unwrap();
+            r.goto(o_auto, &["AutoOnly"]);
+            let writes = r.vm.space.heap.committed_writes();
+            r.step(o_auto);
+            assert_eq!(r.trace(o_auto), "", "role {role_val} skips non-simulated AutoOnly (flags=2)");
+            assert_eq!(r.vm.space.heap.committed_writes(), writes, "0 heap writes");
+
+            // Role 3 starts Sleep(0.375), then demoted to role_val: Sleep's LatentFloat is NOT decremented.
+            r.vm.space.write(o, PropAddr::scalar(role), Value::Byte(3)).unwrap();
+            r.step(o);
+            assert_eq!(r.trace(o), "bA;1");
+            assert_eq!(r.prop(o, "LatentFloat"), Value::Float(0.375));
+            r.vm.space.write(o, PropAddr::scalar(role), Value::Byte(role_val)).unwrap();
+            let writes = r.vm.space.heap.committed_writes();
+            r.step(o);
+            assert_eq!(r.prop(o, "LatentFloat"), Value::Float(0.375), "latent poll skipped");
+            assert_eq!(r.vm.space.heap.committed_writes(), writes, "0 heap writes");
+        }
+
+        // Role 0, 1, 2 in simulated states SimA (flags 4) and AutoSim (flags 6): poll Sleep and run normally.
+        for role_val in [0u8, 1, 2] {
+            let o = r.object("Core.Remote");
+            let class = r.vm.space.heap.get(o).unwrap().class;
+            let role = r.vm.space.prop(class, "Role").unwrap();
+            r.vm.space.write(o, PropAddr::scalar(role), Value::Byte(role_val)).unwrap();
+            r.goto(o, &["SimA"]);
+            r.step(o);
+            assert_eq!(r.trace(o), "s1", "role {role_val} runs simulated SimA");
+            assert_eq!(r.prop(o, "LatentFloat"), Value::Float(0.375));
+            r.step(o);
+            assert_eq!(r.prop(o, "LatentFloat"), Value::Float(0.125));
+            r.step(o);
+            assert_eq!(r.trace(o), "s1s2", "role {role_val} finishes Sleep in SimA");
+
+            let o2 = r.object("Core.Remote");
+            r.vm.space.write(o2, PropAddr::scalar(role), Value::Byte(role_val)).unwrap();
+            r.goto(o2, &["AutoSim"]);
+            r.step(o2);
+            assert_eq!(r.trace(o2), "as", "role {role_val} runs flags=6 AutoSim");
+        }
+
+        // Non-authority actor transitioning from simulated SimToPlain -> non-simulated A finishes this step's
+        // restart loop, then stops ticking on the next tick.
         let o = r.object("Core.Remote");
-        r.goto(o, &["A"]);
-        assert_eq!(not_yet(process_state(&mut r.vm, o, DT)).missing, Missing::NotRead);
-        let role = r.vm.space.prop(r.vm.space.heap.get(o).unwrap().class, "Role").unwrap();
-        r.vm.space.write(o, PropAddr::scalar(role), Value::Byte(3)).unwrap();
+        let class = r.vm.space.heap.get(o).unwrap().class;
+        let role = r.vm.space.prop(class, "Role").unwrap();
+        r.vm.space.write(o, PropAddr::scalar(role), Value::Byte(1)).unwrap();
+        r.goto(o, &["SimToPlain"]);
         r.step(o);
-        assert_eq!(r.trace(o), "bA;1");
+        assert_eq!(r.state(o), "A");
+        assert_eq!(r.trace(o), "spbA;1", "entry gate checked once per step");
+        assert_eq!(r.prop(o, "LatentFloat"), Value::Float(0.375));
+        let writes = r.vm.space.heap.committed_writes();
+        r.step(o);
+        assert_eq!(r.prop(o, "LatentFloat"), Value::Float(0.375), "next tick skips non-simulated A");
+        assert_eq!(r.vm.space.heap.committed_writes(), writes);
+
+        // Non-byte Role property returns a write-free data error (not NotRead).
+        let bad = r.object("Core.BadRole");
+        r.goto(bad, &["A"]);
+        let writes = r.vm.space.heap.committed_writes();
+        let err = process_state(&mut r.vm, bad, DT).unwrap_err();
+        assert!(matches!(err, VmError::Script { .. }), "expected Script data error, got {err:?}");
+        assert_eq!(r.vm.space.heap.committed_writes(), writes);
+    }
+
+    #[test]
+    fn delete_me_and_do_work_finished_gate_state_steps() {
+        let mut r = start(ParityMode::Off);
+        let m = r.mach();
+        let class = r.vm.space.heap.get(m).unwrap().class;
+        let del = r.vm.space.prop(class, "bDeleteMe").unwrap();
+        r.goto(m, &["A"]);
+        r.vm.space.write(m, PropAddr::scalar(del), Value::Bool(true)).unwrap();
+        r.step(m);
+        assert_eq!(r.trace(m), "bA;", "bDeleteMe skips state step");
+
+        let a = r.mach();
+        let init = r.vm.space.prop(class, "bInitialized").unwrap();
+        let fin = r.vm.space.prop(class, "bDoWorkFinished").unwrap();
+        r.vm.space.write(a, PropAddr::scalar(init), Value::Bool(true)).unwrap();
+        r.vm.space.write(a, PropAddr::scalar(fin), Value::Bool(true)).unwrap();
+        r.goto(a, &["A"]);
+        process_action_sequence(&mut r.vm, a, DT).unwrap();
+        assert_eq!(r.trace(a), "bA;", "bDoWorkFinished skips action-sequence step");
     }
 
     #[test]
@@ -2856,35 +3475,148 @@ mod tests {
     }
 
     #[test]
-    fn a_push_state_inside_a_foreach_of_state_code_is_not_read_yet() {
+    fn foreach_in_state_code_handles_push_sleep_gate_clear_goto_label_and_break() {
         let mut r = start(ParityMode::Off);
-        let m = r.mach();
-        let class = r.vm.space.heap.get(m).unwrap().class;
-        let items = r.vm.space.prop(class, "Items").unwrap();
-        r.vm.space
-            .write(m, PropAddr::scalar(items), Value::array(vec![Value::Int(1)]))
-            .unwrap();
-        r.goto(m, &["F"]);
-        assert_eq!(not_yet(process_state(&mut r.vm, m, DT)).missing, Missing::NotRead);
-    }
+        let set_items = |r: &mut Run, o: ObjRef, vals: &[i32]| {
+            let class = r.vm.space.heap.get(o).unwrap().class;
+            let items = r.vm.space.prop(class, "Items").unwrap();
+            r.vm.space
+                .write(
+                    o,
+                    PropAddr::scalar(items),
+                    Value::array(vals.iter().copied().map(Value::Int).collect()),
+                )
+                .unwrap();
+        };
 
-    /// Review r1 of #397: an action step whose `bInitialized` is cleared inside a `foreach` cannot leave the loop's
-    /// position behind without its iterator: `NotYet`, as a latent call or a `PushState` there is.
-    #[test]
-    fn a_gate_cleared_inside_a_foreach_of_an_action_step_is_not_read_yet() {
-        let mut r = start(ParityMode::Off);
-        let m = r.mach();
-        let class = r.vm.space.heap.get(m).unwrap().class;
-        let items = r.vm.space.prop(class, "Items").unwrap();
-        r.vm.space
-            .write(m, PropAddr::scalar(items), Value::array(vec![Value::Int(1), Value::Int(2)]))
-            .unwrap();
+        // 1. Sleep inside 2-element foreach: both iterations run synchronously in tick 1, sleep polls cleanly,
+        //    resumes at "after" (never re-running loop).
+        let o = r.mach();
+        set_items(&mut r, o, &[1, 2]);
+        r.goto(o, &["FSleep"]);
+        r.step(o);
+        assert_eq!(r.trace(o), "ii");
+        assert_eq!(r.prop(o, "LatentFloat"), Value::Float(0.375));
+        assert!(latent_pending(&mut r.vm, o).unwrap());
+        r.step(o);
+        assert_eq!(r.trace(o), "ii");
+        assert_eq!(r.prop(o, "LatentFloat"), Value::Float(0.125));
+        r.step(o);
+        assert_eq!(r.trace(o), "iiafter");
+        assert!(!has_state_code(&mut r.vm, o).unwrap());
+
+        // 2. PushState inside 2-element foreach: iteration 1 pushes Q, iteration 2 sees Q live, at loop exit
+        //    saved resume position is patched to "after", Q runs and PopState returns to "after".
+        let o = r.mach();
+        set_items(&mut r, o, &[1, 2]);
+        r.goto(o, &["F"]);
+        r.step(o);
+        assert_eq!(r.trace(o), "FPa;Pu;QqPo;Co;after");
+        assert_eq!(r.state(o), "F");
+        assert!(!has_state_code(&mut r.vm, o).unwrap());
+
+        // 3. PushState followed by GotoState (without bKeepStack) inside the same foreach: stack cleared,
+        //    no out-of-bounds patch, restarts cleanly in RTarget.
+        let o = r.mach();
+        set_items(&mut r, o, &[1, 2]);
+        r.goto(o, &["FPushGoto"]);
+        r.step(o);
+        assert_eq!(r.state(o), "RTarget");
+        assert!(r.trace(o).ends_with("rt"), "{}", r.trace(o));
+        assert!(!r.trace(o).contains("never"), "{}", r.trace(o));
+
+        // 4. bInitialized cleared inside 2-element foreach of process_action_sequence: both iterations complete,
+        //    step ends at "after", re-opening bInitialized resumes at "after".
+        let o = r.mach();
+        set_items(&mut r, o, &[1, 2]);
+        let class = r.vm.space.heap.get(o).unwrap().class;
         let gate = r.vm.space.prop(class, "bInitialized").unwrap();
-        r.vm.space.write(m, PropAddr::scalar(gate), Value::Bool(true)).unwrap();
-        r.goto(m, &["G"]);
-        let n = not_yet(process_action_sequence(&mut r.vm, m, DT));
-        assert_eq!(n.missing, Missing::NotRead);
-        assert!(n.what.contains("bInitialized cleared inside a foreach"), "{n}");
+        r.vm.space.write(o, PropAddr::scalar(gate), Value::Bool(true)).unwrap();
+        r.goto(o, &["G"]);
+        process_action_sequence(&mut r.vm, o, DT).unwrap();
+        assert_eq!(r.trace(o), "gg");
+        assert_eq!(r.prop(o, "bInitialized"), Value::Bool(false));
+        assert!(has_state_code(&mut r.vm, o).unwrap());
+        process_action_sequence(&mut r.vm, o, DT).unwrap();
+        assert_eq!(r.trace(o), "gg", "still gated");
+        r.vm.space.write(o, PropAddr::scalar(gate), Value::Bool(true)).unwrap();
+        process_action_sequence(&mut r.vm, o, DT).unwrap();
+        assert_eq!(r.trace(o), "ggafter");
+        assert!(!has_state_code(&mut r.vm, o).unwrap());
+
+        // 5. GotoLabel inside 2-element foreach (same state and parent state).
+        let o = r.mach();
+        set_items(&mut r, o, &[1, 2]);
+        r.goto(o, &["FGotoLabel"]);
+        r.step(o);
+        assert_eq!(r.trace(o), "llT");
+        assert!(!has_state_code(&mut r.vm, o).unwrap());
+
+        let o = r.mach();
+        set_items(&mut r, o, &[1, 2]);
+        r.goto(o, &["FGotoParentLabel"]);
+        r.step(o);
+        assert_eq!(r.trace(o), "bA;pp3");
+        assert!(!has_state_code(&mut r.vm, o).unwrap());
+
+        // 6. break (IteratorPop) after Sleep and after PushState inside foreach.
+        let o = r.mach();
+        set_items(&mut r, o, &[1, 2]);
+        r.goto(o, &["FBreakSleep"]);
+        r.step(o);
+        assert_eq!(r.trace(o), "b");
+        assert!(latent_pending(&mut r.vm, o).unwrap());
+        r.step(o);
+        r.step(o);
+        assert_eq!(r.trace(o), "bafter");
+
+        let o = r.mach();
+        set_items(&mut r, o, &[1, 2]);
+        r.goto(o, &["FBreakPush"]);
+        r.step(o);
+        assert_eq!(r.trace(o), "bPa;Pu;qPo;Co;after");
+        assert_eq!(r.state(o), "FBreakPush");
+
+        // 7. GotoState('RTarget') followed by PushState('Q') inside foreach: end_foreach must NOT overwrite
+        //    RTarget's pushed resume entry with FGotoPush's post-loop code position.
+        let o = r.mach();
+        set_items(&mut r, o, &[1]);
+        r.goto(o, &["FGotoPush"]);
+        r.step(o);
+        assert_eq!(r.state(o), "RTarget");
+        assert!(r.trace(o).contains("qPo;Co;rt"), "{}", r.trace(o));
+        assert!(!r.trace(o).contains("never"), "{}", r.trace(o));
+
+        // 8. GotoState('RTarget') followed by Stop inside foreach: step() must not wipe RTarget's code position.
+        let o = r.mach();
+        set_items(&mut r, o, &[1]);
+        r.goto(o, &["FGotoStop"]);
+        r.step(o);
+        assert_eq!(r.state(o), "RTarget");
+        assert!(r.trace(o).ends_with("rt"), "{}", r.trace(o));
+        assert!(!r.trace(o).contains("never"), "{}", r.trace(o));
+
+        // 9. Hydrogen r1 High: PushState + PopState inside foreach (both via PushedState calling PopState and via
+        //    explicit PushState + PopState in the loop body) restores fr.code to orig_code with fr.moved = true;
+        //    end_foreach must advance fr.code to `after` instead of re-entering the loop body with an empty iterator.
+        let o = r.mach();
+        set_items(&mut r, o, &[1, 2]);
+        r.goto(o, &["FPushPopEvent"]);
+        r.step(o);
+        assert_eq!(r.state(o), "FPushPopEvent");
+        assert_eq!(r.trace(o), "xPa;pP;Po;Co;xPa;pP;Po;Co;after");
+        // A second step must do nothing (Stop reached cleanly, never re-entering the loop body).
+        r.step(o);
+        assert_eq!(r.trace(o), "xPa;pP;Po;Co;xPa;pP;Po;Co;after");
+
+        let o = r.mach();
+        set_items(&mut r, o, &[1, 2]);
+        r.goto(o, &["FPushThenPop"]);
+        r.step(o);
+        assert_eq!(r.state(o), "FPushThenPop");
+        assert_eq!(r.trace(o), "iPa;Pu;Po;Co;iPa;Pu;Po;Co;after");
+        r.step(o);
+        assert_eq!(r.trace(o), "iPa;Pu;Po;Co;iPa;Pu;Po;Co;after");
     }
 
     /// `find_loaded_event` (review r1 of #570): in state B (extends A), `EndState` is A's, found through the parent
@@ -2920,7 +3652,7 @@ mod tests {
         r.step(m);
         assert!(latent_pending(&mut r.vm, m).unwrap());
         assert_eq!(latent_of(&mut r.vm, m).unwrap(), Some(LatentAction::Sleep));
-        // A state event through the state chain, a missing one, a gated probe, a probe the record does not name.
+        // A state event through the state chain, a missing one, a gated probe, and a newly settled probe (Bump).
         assert!(find_event(&mut r.vm, m, "EndState").unwrap().is_some());
         let b = r.name("B");
         assert!(send_world_event(&mut r.vm, m, "PausedState", vec![]).unwrap());
@@ -2928,11 +3660,13 @@ mod tests {
         let end = r.name("EndState");
         r.call("Core.Object.Disable", m, vec![end]).unwrap();
         assert!(!send_world_event(&mut r.vm, m, "EndState", vec![b]).unwrap());
-        assert_eq!(r.trace(m), "bA;1Pa;");
-        assert_eq!(
-            not_yet(send_world_event(&mut r.vm, m, "Bump", vec![])).missing,
-            Missing::NotRead
-        );
+        assert!(send_world_event(&mut r.vm, m, "Bump", vec![]).unwrap());
+        let bump = r.name("Bump");
+        r.call("Core.Object.Disable", m, vec![bump.clone()]).unwrap();
+        assert!(!send_world_event(&mut r.vm, m, "Bump", vec![]).unwrap());
+        r.call("Core.Object.Enable", m, vec![bump]).unwrap();
+        assert!(send_world_event(&mut r.vm, m, "Bump", vec![]).unwrap());
+        assert_eq!(r.trace(m), "bA;1Pa;Bp;Bp;");
         forget(&mut r.vm, m).unwrap();
         assert!(!latent_pending(&mut r.vm, m).unwrap());
     }
@@ -2998,7 +3732,7 @@ mod tests {
                     if e.outer != owner || !is_function_export(&pkg, i) {
                         continue;
                     }
-                    if let Probe::Bit(bit) = probe(&e.name) {
+                    if let Some(bit) = probe(&e.name) {
                         all |= bit;
                         if read_function(&pkg, i).is_ok_and(|f| f.has_script()) {
                             with_body |= bit;
@@ -3159,11 +3893,60 @@ mod tests {
         r.call("Core.Object.Enable", m, vec![foo]).unwrap();
         assert_eq!(r.vm.log, vec!["Enable: 'Foo' is not a probe function".to_string()]);
         assert!(probe_enabled(&mut r.vm, m, "Foo").unwrap());
-        // A probe id the record does not name.
-        let bump = r.name("Bump");
-        let f = r.vm.find_function("Core.Object.Disable").unwrap();
-        assert_eq!(not_yet(r.vm.call(f, Some(m), vec![bump])).missing, Missing::NotRead);
-        assert_eq!(not_yet(probe_enabled(&mut r.vm, m, "Bump")).missing, Missing::NotRead);
+        r.vm.log.clear();
+
+        // All 22 newly settled probe names (300..=331): accepted without NotRead and without warning log.
+        r.goto(m, &["A"]);
+        let newly_settled = [
+            "HitWall",
+            "Falling",
+            "Landed",
+            "Bump",
+            "BaseChange",
+            "Attach",
+            "Detach",
+            "EncroachingOn",
+            "EncroachedBy",
+            "MayFall",
+            "SeePlayer",
+            "EnemyNotVisible",
+            "HearNoise",
+            "UpdateEyeHeight",
+            "SeeMonster",
+            "SpecialHandling",
+            "BotDesireability",
+            "NotifyBump",
+            "NotifyLanded",
+            "NotifyHitWall",
+            "UnusedProbe",
+            "All",
+        ];
+        for name in newly_settled {
+            let v = r.name(name);
+            r.call("Core.Object.Disable", m, vec![v.clone()]).unwrap();
+            assert!(!probe_enabled(&mut r.vm, m, name).unwrap(), "{name} disabled");
+            r.call("Core.Object.Enable", m, vec![v]).unwrap();
+            let expected = name == "Bump"; // Mach declares Bump; the others are unimplemented on Mach/A.
+            assert_eq!(probe_enabled(&mut r.vm, m, name).unwrap(), expected, "{name} enable");
+            assert_eq!(send_world_event(&mut r.vm, m, name, vec![]).unwrap(), expected, "{name} send");
+        }
+        assert!(r.vm.log.is_empty(), "none of the 22 probes should log: {:?}", r.vm.log);
+
+        // All (331) has NO wildcard behavior: Disable('All') leaves Tick/EndState enabled, and Enable('All') does
+        // not re-enable Tick/EndState after they were disabled.
+        let all = r.name("All");
+        let tick = r.name("Tick");
+        let end = r.name("EndState");
+        assert!(probe_enabled(&mut r.vm, m, "Tick").unwrap());
+        assert!(probe_enabled(&mut r.vm, m, "EndState").unwrap());
+        r.call("Core.Object.Disable", m, vec![all.clone()]).unwrap();
+        assert!(probe_enabled(&mut r.vm, m, "Tick").unwrap(), "Disable('All') must not disable Tick");
+        assert!(probe_enabled(&mut r.vm, m, "EndState").unwrap(), "Disable('All') must not disable EndState");
+        r.call("Core.Object.Disable", m, vec![tick]).unwrap();
+        r.call("Core.Object.Disable", m, vec![end]).unwrap();
+        r.call("Core.Object.Enable", m, vec![all]).unwrap();
+        assert!(!probe_enabled(&mut r.vm, m, "Tick").unwrap(), "Enable('All') must not enable Tick");
+        assert!(!probe_enabled(&mut r.vm, m, "EndState").unwrap(), "Enable('All') must not enable EndState");
     }
 
     // ---- Reference mode keeps the C++ stand-in --------------------------------------------------------------
@@ -3185,5 +3968,215 @@ mod tests {
             Err(VmError::UnboundNative(_))
         ));
         assert!(probe_enabled(&mut r.vm, m, "Bump").unwrap(), "no probe mask in the C++");
+        assert!(probe_enabled(&mut r.vm, m, "All").unwrap(), "no probe mask in the C++");
+        let all = r.name("All");
+        r.call("Core.Object.Disable", m, vec![all]).unwrap();
+        assert!(send_world_event(&mut r.vm, m, "Bump", vec![]).unwrap(), "Reference ignores probe mask");
+    }
+
+    #[test]
+    fn is_destroyed_rejects_static_array_b_delete_me_write_free() {
+        use ow_object::layout::PropertyDecl;
+        let mut r = start(ParityMode::Off);
+        let obj_cls = r.vm.find_class("Core.Object").unwrap();
+        let mut decl = PropertyDecl::new(r.vm.space.names.intern("bDeleteMe"), PropKind::Bool);
+        decl.array_dim = 2;
+        let bad_cls = r
+            .vm
+            .space
+            .classes
+            .define("Test.StaticDeleteMeActor", Some(obj_cls), vec![decl])
+            .unwrap();
+        let obj = r
+            .vm
+            .space
+            .alloc(bad_cls, "BadActor", None, ow_object::heap::Origin::Runtime)
+            .unwrap();
+        let before = r.vm.space.heap.committed_writes();
+        match process_state(&mut r.vm, obj, DT) {
+            Err(VmError::Script { message, .. }) => assert!(message.contains("bDeleteMe"), "{message}"),
+            other => panic!("expected VmError::Script for static-array bDeleteMe, got {other:?}"),
+        }
+        assert_eq!(r.vm.space.heap.committed_writes(), before, "static-array refusal must be write-free");
+    }
+
+    #[test]
+    fn process_action_sequence_rejects_non_scalar_gate_flags_write_free() {
+        use ow_object::layout::PropertyDecl;
+        let mut r = start(ParityMode::Off);
+        let obj_cls = r.vm.find_class("Core.Object").unwrap();
+
+        // 1. Static-array bInitialized[2] must fail write-free.
+        let mut bad_init = PropertyDecl::new(r.vm.space.names.intern("bInitialized"), PropKind::Bool);
+        bad_init.array_dim = 2;
+        let bad_init_cls = r
+            .vm
+            .space
+            .classes
+            .define("Test.StaticInitAction", Some(obj_cls), vec![bad_init])
+            .unwrap();
+        let o_init = r
+            .vm
+            .space
+            .alloc(bad_init_cls, "BadInit", None, ow_object::heap::Origin::Runtime)
+            .unwrap();
+        let before = r.vm.space.heap.committed_writes();
+        match process_action_sequence(&mut r.vm, o_init, DT) {
+            Err(VmError::Script { message, .. }) => assert!(message.contains("bInitialized"), "{message}"),
+            other => panic!("expected VmError::Script for static-array bInitialized, got {other:?}"),
+        }
+        assert_eq!(r.vm.space.heap.committed_writes(), before, "bInitialized refusal must be write-free");
+
+        // 2. Static-array bDoWorkFinished[2] must fail write-free.
+        let good_init = PropertyDecl::new(r.vm.space.names.intern("bInitialized"), PropKind::Bool);
+        let mut bad_fin_arr = PropertyDecl::new(r.vm.space.names.intern("bDoWorkFinished"), PropKind::Bool);
+        bad_fin_arr.array_dim = 2;
+        let bad_fin_cls = r
+            .vm
+            .space
+            .classes
+            .define("Test.StaticFinishedAction", Some(obj_cls), vec![good_init, bad_fin_arr])
+            .unwrap();
+        let o_fin = r
+            .vm
+            .space
+            .alloc(bad_fin_cls, "BadFinArr", None, ow_object::heap::Origin::Runtime)
+            .unwrap();
+        let before = r.vm.space.heap.committed_writes();
+        match process_action_sequence(&mut r.vm, o_fin, DT) {
+            Err(VmError::Script { message, .. }) => assert!(message.contains("bDoWorkFinished"), "{message}"),
+            other => panic!("expected VmError::Script for static-array bDoWorkFinished, got {other:?}"),
+        }
+        assert_eq!(r.vm.space.heap.committed_writes(), before, "bDoWorkFinished array refusal must be write-free");
+
+        // 3. Non-bool bDoWorkFinished (Int) must fail write-free.
+        let good_init2 = PropertyDecl::new(r.vm.space.names.intern("bInitialized"), PropKind::Bool);
+        let bad_fin_int = PropertyDecl::new(r.vm.space.names.intern("bDoWorkFinished"), PropKind::Int);
+        let bad_fin_int_cls = r
+            .vm
+            .space
+            .classes
+            .define("Test.IntFinishedAction", Some(obj_cls), vec![good_init2, bad_fin_int])
+            .unwrap();
+        let o_fin_int = r
+            .vm
+            .space
+            .alloc(bad_fin_int_cls, "BadFinInt", None, ow_object::heap::Origin::Runtime)
+            .unwrap();
+        let before = r.vm.space.heap.committed_writes();
+        match process_action_sequence(&mut r.vm, o_fin_int, DT) {
+            Err(VmError::Script { message, .. }) => assert!(message.contains("bDoWorkFinished"), "{message}"),
+            other => panic!("expected VmError::Script for non-bool bDoWorkFinished, got {other:?}"),
+        }
+        assert_eq!(r.vm.space.heap.committed_writes(), before, "bDoWorkFinished kind refusal must be write-free");
+    }
+
+    #[test]
+    fn skipped_state_gate_properties_refuse_write_free_with_not_read() {
+        use ow_core::{Missing, ObjectPath};
+        use ow_package::testkit::{Export, ints};
+
+        let mut s = ScriptToy::with_imports(&["Class", "BoolProperty", "ByteProperty", "IntProperty", "FloatProperty"]);
+        let core_pkg = s.p.add_import("Core", "Package", 0, "Core");
+        let mach_cls = s.p.add_import("Core", "Class", core_pkg, "Remote");
+        let act_cls = s.class("SkipAction", mach_cls);
+        s.prop("Bool", act_cls, "bInitialized", 0, 0);
+        s.prop("Bool", act_cls, "bDoWorkFinished", 0, 0);
+
+        // 1. Direct skip on Role (FloatProperty for ByteProperty).
+        let mut role_body = ints(&[0]);
+        role_body.extend(s.p.tag("Role", "FloatProperty", &3.0f32.to_le_bytes()));
+        role_body.extend_from_slice(&s.none);
+        s.p.add_export(mach_cls, "MachSkippedRole", role_body);
+
+        // 2. Direct skip on bDeleteMe (IntProperty for BoolProperty).
+        let mut del_body = ints(&[0]);
+        del_body.extend(s.p.tag("bDeleteMe", "IntProperty", &1i32.to_le_bytes()));
+        del_body.extend_from_slice(&s.none);
+        s.p.add_export(mach_cls, "MachSkippedDeleteMe", del_body);
+
+        // 3. Inherited archetype skip on bInitialized (IntProperty for BoolProperty).
+        let mut arch_body = ints(&[0]);
+        arch_body.extend(s.p.tag("bInitialized", "IntProperty", &1i32.to_le_bytes()));
+        arch_body.extend_from_slice(&s.none);
+        let arch = s.p.add_export(act_cls, "ActArchSkippedInit", arch_body);
+        let mut child_body = ints(&[0]);
+        child_body.extend_from_slice(&s.none);
+        let mut child_exp = Export::new(act_cls, "ActChildInheritInit", child_body);
+        child_exp.archetype = arch;
+        s.p.add_export_with(child_exp);
+
+        let skip_bytes = s.build();
+        let core_bytes = package();
+        let dir = std::env::temp_dir().join(format!(
+            "ow-vm-states-skip-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let defs = DefStore::from_synthetic(
+            &dir,
+            &[("Core.upk", core_bytes.as_slice()), ("SkipStates.upk", skip_bytes.as_slice())],
+            IdentityPolicy::FirstInScanOrder,
+            ParityMode::Off,
+        )
+        .unwrap();
+        let mut vm = Vm::new(ObjectSpace::new(), defs, Rc::new(AttributeSystem::new_empty()), ParityMode::Off);
+        crate::natives_core::register(&mut vm).unwrap();
+        vm.find_class("Core.Remote").unwrap();
+        vm.find_class("SkipStates.SkipAction").unwrap();
+
+        // Case 1: skipped bDeleteMe refuses write-free on process_state.
+        let o_del = vm.defs.find(&mut vm.space, &ObjectPath::parse("SkipStates.MachSkippedDeleteMe").unwrap()).unwrap().unwrap();
+        let w0 = vm.space.heap.committed_writes();
+        let err = process_state(&mut vm, o_del, DT).unwrap_err();
+        assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead), "bDeleteMe skip: {err:?}");
+        assert_eq!(vm.space.heap.committed_writes(), w0);
+
+        // Case 2: skipped Role refuses write-free on process_state once state code is pending.
+        let o_role = vm.defs.find(&mut vm.space, &ObjectPath::parse("SkipStates.MachSkippedRole").unwrap()).unwrap().unwrap();
+        let a_name = vm.space.names.intern("A");
+        goto_state(&mut vm, o_role, Some(a_name), NameId::NONE, false, false).unwrap();
+        let w0 = vm.space.heap.committed_writes();
+        let err = process_state(&mut vm, o_role, DT).unwrap_err();
+        assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead), "Role skip: {err:?}");
+        assert_eq!(vm.space.heap.committed_writes(), w0);
+
+        // Case 3: inherited archetype skip on bInitialized refuses write-free on process_action_sequence.
+        let o_act = vm.defs.find(&mut vm.space, &ObjectPath::parse("SkipStates.ActChildInheritInit").unwrap()).unwrap().unwrap();
+        goto_state(&mut vm, o_act, Some(a_name), NameId::NONE, false, false).unwrap();
+        let w0 = vm.space.heap.committed_writes();
+        let err = process_action_sequence(&mut vm, o_act, DT).unwrap_err();
+        assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead), "bInitialized skip: {err:?}");
+        assert_eq!(vm.space.heap.committed_writes(), w0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn goto_label_in_function_moves_or_clears_active_state_frame() {
+        let mut r = start(ParityMode::Off);
+        let m = r.mach();
+        r.goto(m, &["A"]);
+        r.step(m);
+        // State A ran "1" and entered Sleep (latent action active).
+        assert_eq!(r.trace(m), "bA;1");
+        assert!(latent_of(&mut r.vm, m).unwrap().is_some());
+        // Match: clears pending latent and repositions StateFrame cursor to label "Next".
+        let next = r.name("Next");
+        goto_label_in_function(&mut r.vm, m, &next).unwrap();
+        assert!(latent_of(&mut r.vm, m).unwrap().is_none(), "pending latent cleared");
+        r.step(m);
+        assert_eq!(r.trace(m), "bA;13", "state stepped from label Next");
+        // Miss: clears StateFrame cursor and logs warning; next step executes nothing.
+        let missing = r.name("Missing");
+        goto_label_in_function(&mut r.vm, m, &missing).unwrap();
+        assert!(
+            r.vm.log.iter().any(|l| l == "GotoLabel (Missing): Label not found"),
+            "{:?}",
+            r.vm.log
+        );
+        r.step(m);
+        assert_eq!(r.trace(m), "bA;13", "state cursor cleared on miss");
     }
 }

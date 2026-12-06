@@ -404,20 +404,17 @@ fn target_on_hold_enforces_exact_class_residency_and_scalar_array_in_off() {
     let target_on = declare(&mut vm, base, "GearboxFramework.AIComponent.TargetOnHold", vec![], Some(PropKind::Bool));
     Pack.register(&mut vm).unwrap();
 
-    for cls in [base, wc, bb] {
+    for cls in [base, wc, bb, unknown] {
         let c = make(&mut vm, cls, "Admitted");
         assert_eq!(vm.call(target_on, Some(c), vec![]).unwrap().ret, Value::Bool(false));
     }
-    let unk = make(&mut vm, unknown, "Unknown");
-    assert!(matches!(
-        vm.call(target_on, Some(unk), vec![]),
-        Err(VmError::NotYet(ref n)) if n.missing == ow_core::Missing::NotRead
-    ));
+    let wrong = make(&mut vm, obj, "NotAIComponent");
+    assert!(matches!(vm.call(target_on, Some(wrong), vec![]), Err(VmError::Script { .. })));
     let cold = vm.space.alloc_stand_in(wc, "Cold", ow_object::heap::Origin::Default { class: wc }).unwrap();
     let loads = vm.defs.load_transitions();
     assert!(matches!(
         vm.call(target_on, Some(cold), vec![]),
-        Err(VmError::NotYet(ref n)) if n.missing == ow_core::Missing::NotRead
+        Err(VmError::NotYet(ref n)) if n.missing == ow_core::Missing::NotPorted
     ));
     assert_eq!(vm.defs.load_transitions(), loads);
 

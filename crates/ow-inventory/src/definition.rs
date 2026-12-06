@@ -1,323 +1,101 @@
-//! Owner: lane FIX-POOL-SPAWN-B (decision 2026-11-19-29). The three `WillowInventory` natives the installed
-//! `InitializeInventory` script calls on every spawned inventory, in `ParityMode::Off` only. AI-assisted (Claude Code).
+//! Owner: lane FIX-POOL-SPAWN-B (decision 2026-11-19-29), completed in lane IMPL-INVENTORY-DEFINITION-GAPS
+//! (decision 2026-12-05-55). The `Engine.WillowInventory` and `Engine.WillowInventoryDefinition` natives on Maya's
+//! weapon, item, drop, and pickup path, in `ParityMode::Off` only. AI-assisted (Antigravity).
 //!
-//! **Evidence.** NATIVE_LOOT_SPAWN.md, "The natives inside it" (analyst lane FIX-POOL-SPAWN-A, read from the
-//! executable; this lane implements from the note alone). **Every rule is UNVERIFIED in the running game.**
+//! **Evidence.** Clean-room implementation from `docs/verification/NATIVE_INVENTORY_DEFINITION_GAPS.md` (alongside
+//! `NATIVE_LOOT_SPAWN.md`, `NATIVE_INVENTORY_VALUE.md`, `NATIVE_INVENTORY_DEFINITION.md`, and
+//! `NATIVE_INVENTORY_EQUIP.md`). **Every rule is UNVERIFIED in the running game.**
 //!
-//! - `GenerateUniqueID()`: two C-runtime `rand()` draws, `first | (second << 16)`, and 0 becomes 1. The draws come
-//!   from the world's [`CrtStream::LootPool`], the stream the Off loot path already shares: the pool pick of
-//!   `ow_inventory::spawn` and `ow-combat`'s `OFF_STREAM`. Only the pool pick and these ID draws (and, once wired,
-//!   the toss) share that stream: the parts roll draws from `CrtStream::ItemRoll` (D5), so the note's per-pool
-//!   interleaving ("Draw order": the firing `FRand`; the pool's roll with each new inventory's two draws and its
-//!   parts roll; then the toss draws; then the next pool) is not reproduced on one generator (UNVERIFIED).
-//! - `ComputeMonetaryValue()`: 0 without an inventory definition; otherwise the definition's `MonetaryValue`
-//!   (attribute initialization data) evaluated with the inventory itself as context (NATIVE_INVENTORY_VALUE.md
-//!   section 3; decision 2026-11-19-45) and truncated toward zero, then capped by the definition's
-//!   `FormOfCurrency`: credits 99,999,999, Eridium 500, the other in-range values 999, and a value past the enum's last
-//!   entry 0. A negative value is not raised.
-//! - `GetManufacturer()`: the inventory's `DefinitionData.ManufacturerDefinition`, as it is.
+//! - `Engine.WillowInventory.GenerateUniqueID()`: two C-runtime `rand()` draws from [`CrtStream::LootPool`],
+//!   `first | (second << 16)`, with `0` becoming `1`.
+//! - `Engine.WillowInventory.GetInventoryDefinition()` and `Engine.WillowInventory.GetManufacturer()`: pure read-only
+//!   class-hierarchy dispatch across `Engine.WillowInventory` (no writes, no hydration, no RNG draws, no diagnostics):
+//!   - `WillowGame.WillowWeapon` or any descendant -> `DefinitionData.WeaponTypeDefinition` /
+//!     `DefinitionData.ManufacturerDefinition`, as stored (including `None`);
+//!   - `WillowGame.WillowItem` or any descendant -> `DefinitionData.ItemDefinition` /
+//!     `DefinitionData.ManufacturerDefinition`, as stored (including `None`);
+//!   - any other `Engine.WillowInventory` (including `Engine.WillowInventory`, `Engine.Weapon`, and non-weapon/non-item
+//!     descendants) -> `None`.
+//! - `Engine.WillowInventory.ComputeMonetaryValue()`: resolves the definition via `GetInventoryDefinition()` (`None` ->
+//!   `0` with zero hydration/writes/draws); validates `Engine.WillowInventoryDefinition` ancestry and `MonetaryValue` /
+//!   `FormOfCurrency` schema before any hydration or evaluation; hydrates an unloaded definition if needed; evaluates
+//!   `MonetaryValue` with the inventory (`this`) as context; truncates under the x86-32 SSE2 rule (`[-2^31, 2^31)` ->
+//!   toward zero, NaN / infinities / out-of-range -> `-2,147,483,648`); then caps using the raw `FormOfCurrency` byte
+//!   (`0` -> `99,999,999`, `1` -> `500`, `2..=12` -> `999`, `13..=255` -> `0` unconditionally; negative amounts stay
+//!   unchanged for `0..=12`).
+//! - `Engine.WillowInventory.GetCappedCurrencyAmount(FormOfCurrency, Amount)`: companion static native sharing the
+//!   exact 13-entry raw-byte currency cap table.
+//! - `Engine.WillowInventory.GetInventorySpaceRequirement()` and
+//!   `Engine.WillowInventoryDefinition.GetInventorySpaceRequirement()`: null definition -> `1` (zero hydration/writes);
+//!   `WillowGame.MissionItemDefinition` (or descendant) -> `0` (zero hydration/writes);
+//!   `WillowGame.UsableItemDefinition` (or non-`MissionItemDefinition` descendant, including
+//!   `WillowGame.UsableCustomizationItemDefinition`) -> preflights scalar bool `bPlayerUseItemOnPickup` and
+//!   `bAIUseItemOnPickup` before hydrating if unloaded, returns `0` iff either is true else `1` (`bUseCoopRange` is not
+//!   checked); any other `Engine.WillowInventoryDefinition` -> `1` (zero hydration/writes).
 //!
-//! **Choices where the note is silent, each UNVERIFIED.** "The inventory definition" is read as the one
-//! `WillowInventoryDefinition` the inventory's `DefinitionData` holds: `WeaponTypeDefinition` (a weapon's data) or
-//! `ItemDefinition` (an item's), the fields the installed `InitializeInventory` writes.
+//! All ten behavioral `NotRead` stops in this module are closed; direct or inherited skipped decode properties
+//! (`DefStore::is_skipped_or_inherited`) and undefined receiver/definition class stubs refuse write-free with
+//! `NotYet { NotRead }` (and attribute-evaluator `NotYet`s from `ow-attr` while evaluating `MonetaryValue` propagate
+//! with `after_partial_writes` when state mutated).
 //!
-//! **`NotYet { NotRead }`, each naming its question.** Whatever part of the `MonetaryValue` evaluation the attribute
-//! evaluator cannot do (its own `NotYet`); a truncation of a NaN or a value outside the `int` range; a `FormOfCurrency` enum that is not the
-//! note's 13 entries (credits, Eridium, Seraph crystals and ten reserved), or a byte on a trailing `_MAX` entry; an
-//! inventory whose class declares no `DefinitionData`, or whose data holds neither definition field.
-//!
-//! **Reference: unbound.** `src/` has no stand-in for any of the three, so the VM's stub policy answers.
-//!
-//! **`GetInventoryDefinition()`** (lane IMPL-INVENTORY-DEFINITION, decision 2026-11-19-75, from
-//! NATIVE_INVENTORY_DEFINITION.md section 3 alone; UNVERIFIED in the running game). It binds under
-//! `Engine.WillowInventory`, where the installed packages declare it, and answers by the inventory's exact class, not
-//! by which field is set: one of the four read weapon classes its `DefinitionData.WeaponTypeDefinition`, one of the
-//! nine read item classes its `DefinitionData.ItemDefinition`, each as stored (None included), and exactly
-//! `Engine.WillowInventory` None with no diagnostic. Any other class, a descendant beyond the thirteen included, is a
-//! `NotYet { NotRead }` naming it, and so is a read class without `DefinitionData` or without the selected field. It
-//! never writes, so no refusal can follow a write. `ComputeMonetaryValue` keeps its own choice (the first field its
-//! `DefinitionData` declares), unchanged.
-//!
-//! **`GetInventorySpaceRequirement()`** (lane IMPL-GETINVENTORYSPACEREQUIREMENT, decision 2026-11-25-48, from
-//! NATIVE_INVENTORY_EQUIP.md's "Inventory space" row alone; UNVERIFIED in the running game). The inventory "asks the
-//! definition" ([`inventory_definition_of`], so every refusal of `GetInventoryDefinition` comes first), and the
-//! answer goes by that definition's exact class, as the row reads it:
-//! - `WillowGame.WeaponTypeDefinition` and `WillowGame.EquipableItemDefinition` "use the default": **1**;
-//! - `WillowGame.MissionItemDefinition`: **0**;
-//! - `WillowGame.UsableItemDefinition`: 0 when either of "its two low flag bits" is set, else 1. The row does not name
-//!   the field that holds them, so this is a `NotYet { NotRead }` naming the gap;
-//! - no definition, or any other class: `NotYet { NotRead }`. The row gives the base's default (1) but does not say
-//!   which other classes override it, so a subclass of a read class (an artifact, a shield, a class mod) is not
-//!   assumed to inherit it.
-//!
-//! Reads only: nothing is written, loaded or drawn. Reference: unbound, as for the other four.
+//! **Reference: unbound.** `src/` has no stand-in for any of these natives, so `ParityMode::Reference` binds nothing.
 
 use std::rc::Rc;
 
 use ow_attr::api::EvalCx;
-use ow_core::rand::{CrtStream, Rand15};
 use ow_core::{NotYet, ParityMode};
-use ow_object::ids::{ObjRef, PropAddr};
+use ow_core::rand::{CrtStream, Rand15};
+use ow_object::ids::{ObjRef, PropAddr, PropId, StructId};
 use ow_object::layout::PropKind;
 use ow_object::value::Value;
 use ow_vm::api::{NativeCall, NativeFn, Vm};
 use ow_vm::error::VmError;
 
-use crate::equip::{bad, field, object_of};
+use crate::equip::{bad, field};
 
-/// The record this module follows.
+/// The record this module follows for `GenerateUniqueID` and `ComputeMonetaryValue` history.
 pub const RECORD: &str =
     "docs/verification/NATIVE_LOOT_SPAWN.md (InitializeInventory, the natives inside it)";
 
-/// The function paths this module binds (Off only). `WillowInventory` is an `Engine` class in the packages (its
-/// `Weapon` and `Item` subclasses are `WillowGame`'s); these were `WillowGame.` paths before lane IMPL-PICKUP, which bound
-/// nothing on the installed data (decision 2026-11-19-68).
+/// The record closing all ten remaining `NotRead` gaps in this module.
+pub const GAPS_RECORD: &str = "docs/verification/NATIVE_INVENTORY_DEFINITION_GAPS.md";
+
+/// The function paths this module binds (Off only). `WillowInventory` and `WillowInventoryDefinition` are `Engine`
+/// classes in the cooked packages (`Engine.upk`).
 pub const GENERATE_UNIQUE_ID: &str = "Engine.WillowInventory.GenerateUniqueID";
 pub const COMPUTE_MONETARY_VALUE: &str = "Engine.WillowInventory.ComputeMonetaryValue";
+pub const GET_CAPPED_CURRENCY_AMOUNT: &str = "Engine.WillowInventory.GetCappedCurrencyAmount";
 pub const GET_MANUFACTURER: &str = "Engine.WillowInventory.GetManufacturer";
-/// `GetInventorySpaceRequirement` (lane IMPL-GETINVENTORYSPACEREQUIREMENT), declared on `Engine.WillowInventory`.
-pub const GET_INVENTORY_SPACE_REQUIREMENT: &str = "Engine.WillowInventory.GetInventorySpaceRequirement";
+pub const GET_INVENTORY_DEFINITION: &str = "Engine.WillowInventory.GetInventoryDefinition";
+pub const GET_INVENTORY_SPACE_REQUIREMENT: &str =
+    "Engine.WillowInventory.GetInventorySpaceRequirement";
+pub const DEFINITION_GET_INVENTORY_SPACE_REQUIREMENT: &str =
+    "Engine.WillowInventoryDefinition.GetInventorySpaceRequirement";
+
 /// The record of `GetInventorySpaceRequirement`'s rule.
 pub const SPACE_RECORD: &str = "docs/verification/NATIVE_INVENTORY_EQUIP.md (Inventory space)";
-/// The definition classes that take the default requirement of 1, as the row names them.
-pub const DEFAULT_SPACE_CLASSES: [&str; 2] = ["WillowGame.WeaponTypeDefinition", "WillowGame.EquipableItemDefinition"];
-/// The definition class whose requirement is 0.
-pub const MISSION_ITEM_DEFINITION: &str = "WillowGame.MissionItemDefinition";
-/// The definition class whose requirement depends on two flag bits the row does not place.
-pub const USABLE_ITEM_DEFINITION: &str = "WillowGame.UsableItemDefinition";
-
-/// `GetInventoryDefinition` (NATIVE_INVENTORY_DEFINITION.md section 3): under `Engine`, not `WillowGame`.
-pub const GET_INVENTORY_DEFINITION: &str = "Engine.WillowInventory.GetInventoryDefinition";
-
-/// The record `GetInventoryDefinition` follows.
+/// The record `GetInventoryDefinition` originally followed.
 pub const DEFINITION_RECORD: &str =
     "docs/verification/NATIVE_INVENTORY_DEFINITION.md (GetInventoryDefinition, the Off answers)";
 
-/// The `FormOfCurrency` caps (the note's constants).
-pub const CREDITS_CAP: i32 = 99_999_999;
-pub const ERIDIUM_CAP: i32 = 500;
-pub const OTHER_CAP: i32 = 999;
-/// The currency enum's entries the note describes: three named and ten reserved.
-pub const CURRENCY_ENTRIES: usize = 13;
+/// Cooked `Engine.upk` base class paths.
+pub const INVENTORY_BASE: &str = "Engine.WillowInventory";
+pub const WEAPON_BASE: &str = "Engine.Weapon";
+pub const INVENTORY_DEFINITION_BASE: &str = "Engine.WillowInventoryDefinition";
 
-/// The stream the two `GenerateUniqueID` draws come from (module documentation).
-pub const ID_STREAM: CrtStream = CrtStream::LootPool;
+/// Cooked `WillowGame.upk` native branch roots.
+pub const WILLOW_WEAPON: &str = "WillowGame.WillowWeapon";
+pub const WILLOW_ITEM: &str = "WillowGame.WillowItem";
+pub const MISSION_ITEM_DEFINITION: &str = "WillowGame.MissionItemDefinition";
+pub const USABLE_ITEM_DEFINITION: &str = "WillowGame.UsableItemDefinition";
 
-/// Binds the four natives in Off, by function path: a function confirmed absent (no declaration, no code layer or no
-/// export there) is skipped, every other lookup failure is returned unchanged (review r2 of #462), and a key some
-/// other pack bound first is left alone.
-pub fn register(vm: &mut Vm) -> Result<(), VmError> {
-    if vm.parity != ParityMode::Off {
-        return Ok(());
-    }
-    let natives: [(&str, NativeFn); 5] = [
-        (
-            GENERATE_UNIQUE_ID,
-            Rc::new(|c: &mut NativeCall<'_>| Ok(Value::Int(unique_id(c.vm.rng.crt(ID_STREAM))))),
-        ),
-        (COMPUTE_MONETARY_VALUE, Rc::new(compute_monetary_value)),
-        (GET_MANUFACTURER, Rc::new(get_manufacturer)),
-        (GET_INVENTORY_DEFINITION, Rc::new(get_inventory_definition)),
-        (GET_INVENTORY_SPACE_REQUIREMENT, Rc::new(get_inventory_space_requirement)),
-    ];
-    for (path, f) in natives {
-        let Some(id) = vm.find_function_if_any(path)? else {
-            continue;
-        };
-        if !vm.function(id).is_some_and(|d| d.is_native()) {
-            continue;
-        }
-        if !vm.is_bound(id) {
-            vm.register_native_for(id, f)?;
-        }
-    }
-    Ok(())
-}
+/// The definition classes originally named as taking the default space requirement of 1.
+pub const DEFAULT_SPACE_CLASSES: [&str; 2] = [
+    "WillowGame.WeaponTypeDefinition",
+    "WillowGame.EquipableItemDefinition",
+];
 
-/// `GenerateUniqueID`'s rule on `r`: the first draw is the low half, the second the high half; 0 becomes 1.
-pub fn unique_id(r: &mut dyn Rand15) -> i32 {
-    let first = i32::from(r.rand15());
-    let second = i32::from(r.rand15());
-    match first | (second << 16) {
-        0 => 1,
-        id => id,
-    }
-}
-
-/// The cap for the `FormOfCurrency` value named `name` at position `index` of an enum whose entries are `names`
-/// (module documentation). `None` gives 0 (past the last entry); an `Err` is the `NotYet` question.
-pub fn currency_cap(names: &[String], index: usize) -> Result<Option<i32>, String> {
-    let real = match names.last() {
-        Some(last) if last.ends_with("_MAX") => &names[..names.len() - 1],
-        _ => names,
-    };
-    let named = [
-        "CURRENCY_Credits",
-        "CURRENCY_Eridium",
-        "CURRENCY_SeraphCrystals",
-    ];
-    if real.len() != CURRENCY_ENTRIES || real[..3].iter().zip(named).any(|(a, b)| a != b) {
-        return Err(format!(
-            "a FormOfCurrency enum of {} entries starting {:?} (the note describes 13: credits, Eridium, Seraph \
-             crystals and ten reserved)",
-            real.len(),
-            real.iter().take(3).collect::<Vec<_>>()
-        ));
-    }
-    if index >= names.len() {
-        return Ok(None);
-    }
-    if index >= real.len() {
-        return Err(
-            "a FormOfCurrency byte on the enum's _MAX entry (above the last entry or not)"
-                .to_string(),
-        );
-    }
-    Ok(Some(match index {
-        0 => CREDITS_CAP,
-        1 => ERIDIUM_CAP,
-        _ => OTHER_CAP,
-    }))
-}
-
-/// `ComputeMonetaryValue`'s last two steps: `value` truncated toward zero, then at most `cap` (`None`: 0).
-pub fn monetary_value(value: f32, cap: Option<i32>) -> Result<i32, String> {
-    if !(-2_147_483_648.0..2_147_483_648.0).contains(&value) {
-        return Err(format!(
-            "truncating a MonetaryValue of {value} (outside the int range, or NaN)"
-        ));
-    }
-    // In range: `as` truncates toward zero exactly.
-    let v = value as i32;
-    Ok(cap.map_or(0, |c| v.min(c)))
-}
-
-fn not_read(what: impl Into<String>) -> VmError {
-    NotYet::not_read(what.into(), RECORD).into()
-}
-
-/// The inventory's `DefinitionData` struct value, or the `NotYet` that its class declares none.
-fn definition_data(vm: &Vm, me: ObjRef, native: &str) -> Result<Value, VmError> {
-    crate::equip::read(vm, me, "DefinitionData")?.ok_or_else(|| {
-        not_read(format!(
-            "{native} on an inventory class that declares no DefinitionData"
-        ))
-    })
-}
-
-/// The one inventory definition `DefinitionData` holds (module documentation).
-fn inventory_definition(vm: &Vm, data: &Value) -> Result<Option<ObjRef>, VmError> {
-    let ty = data.as_struct().map(|s| s.ty).ok_or_else(|| {
-        bad(
-            "ComputeMonetaryValue",
-            format!("DefinitionData holds {}", data.kind_name()),
-        )
-    })?;
-    let has = |name: &str| {
-        vm.space.names.find(name).is_some_and(|id| {
-            vm.space
-                .classes
-                .struct_layout(ty)
-                .is_some_and(|l| l.field(id).is_some())
-        })
-    };
-    for name in ["WeaponTypeDefinition", "ItemDefinition"] {
-        if has(name) {
-            return object_of(&field(vm, data, name)?, name);
-        }
-    }
-    Err(not_read(
-        "ComputeMonetaryValue on a DefinitionData with neither WeaponTypeDefinition nor ItemDefinition",
-    ))
-}
-
-fn this(c: &NativeCall<'_>, native: &str) -> Result<ObjRef, VmError> {
-    c.this
-        .ok_or_else(|| bad(native, "called without an inventory"))
-}
-
-fn compute_monetary_value(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
-    let me = this(c, "ComputeMonetaryValue")?;
-    monetary_value_of(c.vm, me)
-}
-
-/// `ComputeMonetaryValue()`'s body on the inventory `me` (module documentation). `ComputeValueOfParts` ends with this
-/// same body (NATIVE_INVENTORY_VALUE.md section 3; `crate::equip::value`).
-pub fn monetary_value_of(vm: &mut Vm, me: ObjRef) -> Result<Value, VmError> {
-    const NATIVE: &str = "ComputeMonetaryValue";
-    let data = definition_data(vm, me, NATIVE)?;
-    let Some(definition) = inventory_definition(vm, &data)? else {
-        return Ok(Value::Int(0));
-    };
-    // The definition is a package object: load it before reading its properties.
-    if vm.defs.is_unloaded(&vm.space, definition) {
-        let r = vm.defs.ensure_loaded(&mut vm.space, definition);
-        let log = vm.defs.take_log();
-        vm.log.extend(log);
-        r.map_err(VmError::Def)?;
-    }
-    let raw = crate::equip::required(vm, definition, "MonetaryValue", NATIVE)?;
-    let init = ow_attr::eval::init_data(&vm.space, &raw)?;
-    // The context is the inventory itself (NATIVE_INVENTORY_VALUE.md section 3, which answers NATIVE_LOOT_SPAWN.md's
-    // open question 2; lane FIX-VALUE-B, decision 2026-11-19-45). Whatever the evaluator cannot do answers its own
-    // `NotYet`.
-    let sys = vm.attrs.clone();
-    let value = {
-        let mut cx = EvalCx::new(&mut *vm);
-        sys.evaluate_init(&init, Some(me), None, &mut cx)?
-    };
-    let cap = currency_cap_of(vm, definition)?;
-    monetary_value(value, cap).map(Value::Int).map_err(not_read)
-}
-
-/// The cap of `definition`'s `FormOfCurrency`, by the enum's value names.
-fn currency_cap_of(vm: &Vm, definition: ObjRef) -> Result<Option<i32>, VmError> {
-    const NATIVE: &str = "ComputeMonetaryValue";
-    let class = vm.space.heap.get(definition)?.class;
-    let prop = vm.space.prop(class, "FormOfCurrency").ok_or_else(|| {
-        bad(
-            NATIVE,
-            "the inventory definition declares no FormOfCurrency",
-        )
-    })?;
-    let kind = vm.space.classes.decl(prop).map(|d| d.kind.clone());
-    let e = match kind {
-        Some(PropKind::Byte { enum_: Some(e) })
-        | Some(PropKind::ByteAttribute { enum_: Some(e) }) => e,
-        _ => return Err(bad(NATIVE, "FormOfCurrency names no enum")),
-    };
-    let names: Vec<String> = vm
-        .space
-        .classes
-        .enum_layout(e)
-        .ok_or_else(|| bad(NATIVE, "FormOfCurrency's enum is not laid out"))?
-        .values()
-        .iter()
-        .map(|n| vm.space.names.text(*n).into_owned())
-        .collect();
-    let b = match crate::equip::required(vm, definition, "FormOfCurrency", NATIVE)? {
-        Value::Byte(b) => usize::from(b),
-        other => {
-            return Err(bad(
-                NATIVE,
-                format!("FormOfCurrency holds {}", other.kind_name()),
-            ));
-        }
-    };
-    currency_cap(&names, b).map_err(|q| not_read(format!("ComputeMonetaryValue with {q}")))
-}
-
-fn get_manufacturer(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
-    const NATIVE: &str = "GetManufacturer";
-    let me = this(c, NATIVE)?;
-    let data = definition_data(c.vm, me, NATIVE)?;
-    let m = field(c.vm, &data, "ManufacturerDefinition")?;
-    Ok(Value::Object(object_of(&m, "ManufacturerDefinition")?))
-}
-
-/// The weapon classes whose `GetInventoryDefinition` rule was read (NATIVE_INVENTORY_DEFINITION.md section 2): they
-/// answer `DefinitionData.WeaponTypeDefinition`. The note names them without a package; `WillowGame` is this
-/// module's reading (UNVERIFIED), and a class under another path answers the step-4 `NotYet`.
+/// The four native weapon classes under `WillowGame.WillowWeapon` (plus any script-only/DLC descendants).
 pub const READ_WEAPON_CLASSES: [&str; 4] = [
     "WillowGame.WillowWeapon",
     "WillowGame.WillowBuzzaxeWeapon",
@@ -325,7 +103,7 @@ pub const READ_WEAPON_CLASSES: [&str; 4] = [
     "WillowGame.WillowVehicleWeapon",
 ];
 
-/// The item classes whose rule was read (section 2): they answer `DefinitionData.ItemDefinition`. Packages as above.
+/// The nine native item classes under `WillowGame.WillowItem` (plus any script-only/DLC descendants).
 pub const READ_ITEM_CLASSES: [&str; 9] = [
     "WillowGame.WillowItem",
     "WillowGame.WillowEquipAbleItem",
@@ -338,84 +116,431 @@ pub const READ_ITEM_CLASSES: [&str; 9] = [
     "WillowGame.WillowUsableCustomizationItem",
 ];
 
-/// The exact base, which answers None (section 3, step 3).
-pub const INVENTORY_BASE: &str = "Engine.WillowInventory";
+/// The `FormOfCurrency` caps (raw byte 0 = credits, 1 = Eridium, 2..=12 = other, 13..=255 = 0).
+pub const CREDITS_CAP: i32 = 99_999_999;
+pub const ERIDIUM_CAP: i32 = 500;
+pub const OTHER_CAP: i32 = 999;
+/// Number of capped currency slots (`0..13`); bytes `13` (`CURRENCY_MAX`) and above yield `0`.
+pub const CURRENCY_ENTRIES: usize = 13;
 
-fn definition_not_read(what: String) -> VmError {
-    NotYet::not_read(what, DEFINITION_RECORD).into()
+/// The stream the two `GenerateUniqueID` draws come from (module documentation).
+pub const ID_STREAM: CrtStream = CrtStream::LootPool;
+
+/// Resolves `path` without masking real package load/corruption errors (`ow-combat/src/dialog_templates.rs` pattern):
+/// skips confirmed `PackageNotFound` while still binding manually declared in-memory functions and propagating real
+/// package corruption errors.
+fn find_optional_function_if_any(vm: &mut Vm, path: &str) -> Result<Option<ow_object::ids::FuncId>, VmError> {
+    if vm.defs.packages().root().as_os_str().is_empty() {
+        return vm.find_function_if_any(path);
+    }
+    let pkg_name = path.split('.').next().unwrap_or("");
+    let pkg = ow_core::PackageName::parse(pkg_name).map_err(|e| VmError::Script {
+        function: path.to_string(),
+        message: format!("invalid package name: {e}"),
+    })?;
+    let pkg_present = {
+        let (_, store) = vm.defs.code_mut();
+        match store.load(&pkg) {
+            Ok(_) => true,
+            Err(ow_package::store::StoreError::PackageNotFound(_)) => false,
+            Err(e) => {
+                return Err(VmError::Script {
+                    function: path.to_string(),
+                    message: format!("{e}"),
+                });
+            }
+        }
+    };
+    if pkg_present {
+        vm.find_function_if_any(path)
+    } else {
+        match vm.find_function_if_any(path) {
+            Ok(found) => Ok(found),
+            Err(_) => Ok(None),
+        }
+    }
 }
 
-/// `GetInventoryDefinition()`'s answer for the inventory `me` (NATIVE_INVENTORY_DEFINITION.md section 3): the field
-/// is chosen by `me`'s exact class, never by which field is set, and is answered as stored. It reads nothing else and
-/// writes nothing.
-pub fn inventory_definition_of(vm: &Vm, me: ObjRef) -> Result<Option<ObjRef>, VmError> {
-    const NATIVE: &str = "GetInventoryDefinition";
-    let class = vm.space.heap.get(me)?.class;
-    // Each allowlisted path resolves through the class table, under the VM's path rules, and the receiver's class
-    // must be that exact class (review r1 of #462): a stored spelling never decides.
-    let classes = &vm.space.classes;
-    let is = |paths: &[&str]| paths.iter().any(|p| classes.by_path(p) == Some(class));
-    let name = if is(&READ_WEAPON_CLASSES) {
-        "WeaponTypeDefinition"
-    } else if is(&READ_ITEM_CLASSES) {
-        "ItemDefinition"
-    } else if is(&[INVENTORY_BASE]) {
-        // Step 3: None, with no diagnostic (the game's log line changes no state script can see).
-        return Ok(None);
+/// Binds the seven `WillowInventory` / `WillowInventoryDefinition` natives in `ParityMode::Off` only (`Reference`
+/// binds nothing): a function confirmed absent (no declaration, no code layer, missing package file, or no export
+/// there) is skipped, every other lookup failure is returned unchanged (review r2 of #462), and a key some other pack
+/// bound first is left alone.
+pub fn register(vm: &mut Vm) -> Result<(), VmError> {
+    if vm.parity != ParityMode::Off {
+        return Ok(());
+    }
+    let natives: [(&str, NativeFn); 7] = [
+        (
+            GENERATE_UNIQUE_ID,
+            Rc::new(|c: &mut NativeCall<'_>| Ok(Value::Int(unique_id(c.vm.rng.crt(ID_STREAM))))),
+        ),
+        (COMPUTE_MONETARY_VALUE, Rc::new(compute_monetary_value)),
+        (GET_CAPPED_CURRENCY_AMOUNT, Rc::new(get_capped_currency_amount)),
+        (GET_MANUFACTURER, Rc::new(get_manufacturer)),
+        (GET_INVENTORY_DEFINITION, Rc::new(get_inventory_definition)),
+        (GET_INVENTORY_SPACE_REQUIREMENT, Rc::new(get_inventory_space_requirement)),
+        (
+            DEFINITION_GET_INVENTORY_SPACE_REQUIREMENT,
+            Rc::new(definition_get_inventory_space_requirement),
+        ),
+    ];
+    for (path, f) in natives {
+        let Some(id) = find_optional_function_if_any(vm, path)? else {
+            continue;
+        };
+        if !vm.function(id).is_some_and(|d| d.is_native()) {
+            continue;
+        }
+        if !vm.is_bound(id) {
+            vm.register_native_for(id, f)?;
+        }
+    }
+    Ok(())
+}
+
+/// `GenerateUniqueID`'s rule on `r`: the first draw is the low half, the second the high half; `0` becomes `1`.
+pub fn unique_id(r: &mut dyn Rand15) -> i32 {
+    let first = i32::from(r.rand15());
+    let second = i32::from(r.rand15());
+    match first | (second << 16) {
+        0 => 1,
+        id => id,
+    }
+}
+
+/// Fixed 13-entry currency cap lookup by raw unsigned byte (`NATIVE_INVENTORY_DEFINITION_GAPS.md` section 3,
+/// UNVERIFIED): `0` -> `Some(99_999_999)`, `1` -> `Some(500)`, `2..=12` -> `Some(999)`, `13..=255` -> `None` (which
+/// caps unconditionally to `0`). Independent of enum entry names or length.
+pub fn currency_cap(currency: u8) -> Option<i32> {
+    match currency {
+        0 => Some(CREDITS_CAP),
+        1 => Some(ERIDIUM_CAP),
+        2..=12 => Some(OTHER_CAP),
+        _ => None,
+    }
+}
+
+/// `Engine.WillowInventory.GetCappedCurrencyAmount(FormOfCurrency, Amount)` (`NATIVE_INVENTORY_DEFINITION_GAPS.md`
+/// section 3, UNVERIFIED): returns `0` for byte `13` (`CURRENCY_MAX`) and above, otherwise `amount.min(cap)` (leaving
+/// negative amounts unchanged).
+pub fn capped_currency_amount(currency: u8, amount: i32) -> i32 {
+    currency_cap(currency).map_or(0, |cap| amount.min(cap))
+}
+
+/// x86-32 PC SSE2 float-to-signed-i32 truncation toward zero (`NATIVE_INVENTORY_DEFINITION_GAPS.md` section 3,
+/// UNVERIFIED): finite values in `[-2_147_483_648.0, 2_147_483_648.0)` truncate toward zero; NaN, infinities, and
+/// out-of-range finite floats yield the signed 32-bit integer indefinite sentinel `i32::MIN` (`-2,147,483,648`).
+pub fn truncate_monetary_float(value: f32) -> i32 {
+    if (-2_147_483_648.0..2_147_483_648.0).contains(&value) {
+        value as i32
     } else {
-        // Step 4: a plain Engine.Weapon, a subclass outside the two trees, or a descendant beyond the thirteen read
-        // classes; its engine rule was not read.
-        let path = classes.layout(class).path().as_str().to_string();
-        return Err(definition_not_read(format!(
-            "{NATIVE} on a {path}: a class whose engine rule was not read"
-        )));
-    };
-    // Step 5: a missing layout is a named NotYet before anything is answered; a declared but malformed one is a
-    // data error (a scalar struct for DefinitionData, a scalar object reference for the field).
+        i32::MIN
+    }
+}
+
+/// `ComputeMonetaryValue`'s last two steps: SSE2 float-to-i32 truncation toward zero, then capped by raw
+/// `FormOfCurrency` byte (`13..=255` -> `0` unconditionally, even for `i32::MIN` or negative values).
+pub fn monetary_value(value: f32, currency: u8) -> i32 {
+    capped_currency_amount(currency, truncate_monetary_float(value))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InventoryBranch {
+    Weapon,
+    Item,
+    Base,
+}
+
+fn checked_skip(vm: &Vm, o: ObjRef, prop: PropId, name: &str, native: &str) -> Result<(), VmError> {
+    if vm.defs.is_skipped_or_inherited(&vm.space, o, prop) {
+        let class = vm
+            .space
+            .heap
+            .get(o)
+            .ok()
+            .and_then(|x| vm.space.classes.get_layout(x.class))
+            .map(|l| l.path().as_str().to_string())
+            .unwrap_or_default();
+        return Err(
+            NotYet::not_read(format!("{native}: {class}.{name} was skipped during decode"), GAPS_RECORD).into(),
+        );
+    }
+    Ok(())
+}
+
+/// Validates that `me` is a live `Engine.WillowInventory` (or subclass) and classifies it by most-specific native
+/// ancestor (`WillowGame.WillowWeapon`, `WillowGame.WillowItem`, or base `Engine.WillowInventory`). Read-only and
+/// load-free.
+fn inventory_branch(vm: &Vm, me: ObjRef, native: &str) -> Result<InventoryBranch, VmError> {
+    let class = vm.space.heap.get(me)?.class;
+    let classes = &vm.space.classes;
+    if !classes.get_layout(class).is_some_and(|l| l.is_defined()) {
+        let path = classes
+            .get_layout(class)
+            .map_or_else(|| format!("{class:?}"), |l| l.path().as_str().to_string());
+        return Err(NotYet::not_read(format!("{native}: {path} has an undefined class layout"), GAPS_RECORD).into());
+    }
+    let inv_base = classes
+        .by_path(INVENTORY_BASE)
+        .ok_or_else(|| bad(native, format!("{INVENTORY_BASE} is not in the class table")))?;
+    if !classes.is_child_of(class, inv_base) {
+        let path = classes
+            .get_layout(class)
+            .map_or_else(|| format!("{class:?}"), |l| l.path().as_str().to_string());
+        return Err(bad(native, format!("{path} is not a {INVENTORY_BASE}")));
+    }
+    if classes
+        .by_path(WILLOW_WEAPON)
+        .is_some_and(|w| classes.is_child_of(class, w))
+    {
+        Ok(InventoryBranch::Weapon)
+    } else if classes
+        .by_path(WILLOW_ITEM)
+        .is_some_and(|i| classes.is_child_of(class, i))
+    {
+        Ok(InventoryBranch::Item)
+    } else {
+        Ok(InventoryBranch::Base)
+    }
+}
+
+/// Reads scalar object-reference field `field_name` from `me`'s scalar struct property `DefinitionData` (data error on
+/// any missing or malformed schema; never writes or hydrates).
+fn read_definition_data_object(
+    vm: &Vm,
+    me: ObjRef,
+    field_name: &str,
+    native: &str,
+) -> Result<Option<ObjRef>, VmError> {
+    let class = vm.space.heap.get(me)?.class;
+    let classes = &vm.space.classes;
     let prop = vm
         .space
         .prop(class, "DefinitionData")
-        .ok_or_else(|| definition_not_read(format!("{NATIVE} on a class without DefinitionData")))?;
+        .ok_or_else(|| bad(native, "inventory class declares no DefinitionData"))?;
     let decl = classes
         .decl(prop)
-        .ok_or_else(|| bad(NATIVE, "DefinitionData has no declaration"))?;
+        .ok_or_else(|| bad(native, "DefinitionData has no declaration"))?;
     let ty = match (&decl.kind, decl.array_dim) {
         (PropKind::Struct(ty), 1) => *ty,
         (kind, dim) => {
             return Err(bad(
-                NATIVE,
+                native,
                 format!("DefinitionData is declared as {kind:?} x {dim}, not one struct"),
             ));
         }
     };
-    let field_decl = vm.space.names.find(name).and_then(|id| {
+    let field_decl = vm.space.names.find(field_name).and_then(|id| {
         classes
             .struct_layout(ty)
             .and_then(|l| l.field(id).map(|(_, d)| (d.kind.clone(), d.array_dim)))
     });
     match field_decl {
         None => {
-            return Err(definition_not_read(format!(
-                "{NATIVE} on a DefinitionData without {name}"
-            )));
+            return Err(bad(
+                native,
+                format!("DefinitionData declares no {field_name}"),
+            ));
         }
         Some((PropKind::Object { .. }, 1)) => {}
         Some((kind, dim)) => {
             return Err(bad(
-                NATIVE,
-                format!("DefinitionData.{name} is declared as {kind:?} x {dim}, not one object reference"),
+                native,
+                format!(
+                    "DefinitionData.{field_name} is declared as {kind:?} x {dim}, not one object reference"
+                ),
             ));
         }
     }
+    checked_skip(vm, me, prop, "DefinitionData", native)?;
     let data = vm.space.read(me, PropAddr::scalar(prop))?.clone();
-    // Step 6: the stored reference comes back unchanged, None included.
-    match field(vm, &data, name)? {
+    match data.as_struct() {
+        Some(s) if s.ty == ty => {}
+        Some(s) => {
+            return Err(bad(
+                native,
+                format!("DefinitionData holds struct {:?}, expected {ty:?}", s.ty),
+            ));
+        }
+        None => {
+            return Err(bad(
+                native,
+                format!("DefinitionData holds {}, expected a struct", data.kind_name()),
+            ));
+        }
+    }
+    match field(vm, &data, field_name)? {
         Value::Object(o) => Ok(o),
         other => Err(bad(
-            NATIVE,
-            format!("DefinitionData.{name} holds {}, not an object reference", other.kind_name()),
+            native,
+            format!(
+                "DefinitionData.{field_name} holds {}, not an object reference",
+                other.kind_name()
+            ),
         )),
     }
+}
+
+/// Validates that `definition` inherits from `Engine.WillowInventoryDefinition` (data error if the base class is
+/// absent from the class table or `definition` does not inherit from it). Read-only and load-free.
+fn require_inventory_definition_class(
+    vm: &Vm,
+    definition: ObjRef,
+    native: &str,
+) -> Result<(), VmError> {
+    let class = vm.space.heap.get(definition)?.class;
+    let classes = &vm.space.classes;
+    if !classes.get_layout(class).is_some_and(|l| l.is_defined()) {
+        let path = classes
+            .get_layout(class)
+            .map_or_else(|| format!("{class:?}"), |l| l.path().as_str().to_string());
+        return Err(NotYet::not_read(format!("{native}: {path} has an undefined class layout"), GAPS_RECORD).into());
+    }
+    let def_base = classes.by_path(INVENTORY_DEFINITION_BASE).ok_or_else(|| {
+        bad(
+            native,
+            format!("{INVENTORY_DEFINITION_BASE} is not in the class table"),
+        )
+    })?;
+    if !classes.is_child_of(class, def_base) {
+        let path = classes
+            .get_layout(class)
+            .map_or_else(|| format!("{class:?}"), |l| l.path().as_str().to_string());
+        return Err(bad(
+            native,
+            format!("{path} is not a {INVENTORY_DEFINITION_BASE}"),
+        ));
+    }
+    Ok(())
+}
+
+/// Hydrates `obj` from `vm.defs` if unloaded, or re-surfaces its cached load error if previously failed; returns
+/// `true` if a load ran.
+fn hydrate_if_unloaded(vm: &mut Vm, obj: ObjRef) -> Result<bool, VmError> {
+    let failed = vm.defs.is_failed(&vm.space, obj);
+    if !failed && !vm.defs.is_unloaded(&vm.space, obj) {
+        return Ok(false);
+    }
+    let r = vm.defs.ensure_loaded(&mut vm.space, obj);
+    let log = vm.defs.take_log();
+    vm.log.extend(log);
+    r?;
+    Ok(!failed)
+}
+
+fn require_scalar_bool_prop(vm: &Vm, obj: ObjRef, name: &str, native: &str) -> Result<PropId, VmError> {
+    let class = vm.space.heap.get(obj)?.class;
+    let prop = vm
+        .space
+        .prop(class, name)
+        .ok_or_else(|| bad(native, format!("definition class declares no {name}")))?;
+    let decl = vm
+        .space
+        .classes
+        .decl(prop)
+        .ok_or_else(|| bad(native, format!("{name} has no declaration")))?;
+    match (&decl.kind, decl.array_dim) {
+        (PropKind::Bool, 1) => Ok(prop),
+        (kind, dim) => Err(bad(
+            native,
+            format!("{name} is declared as {kind:?} x {dim}, not one bool"),
+        )),
+    }
+}
+
+fn require_form_of_currency_prop(vm: &Vm, definition: ObjRef, native: &str) -> Result<PropId, VmError> {
+    let class = vm.space.heap.get(definition)?.class;
+    let prop = vm
+        .space
+        .prop(class, "FormOfCurrency")
+        .ok_or_else(|| bad(native, "the inventory definition declares no FormOfCurrency"))?;
+    let decl = vm
+        .space
+        .classes
+        .decl(prop)
+        .ok_or_else(|| bad(native, "FormOfCurrency has no declaration"))?;
+    match (&decl.kind, decl.array_dim) {
+        (PropKind::Byte { .. } | PropKind::ByteAttribute { .. }, 1) => Ok(prop),
+        (kind, dim) => Err(bad(
+            native,
+            format!("FormOfCurrency is declared as {kind:?} x {dim}, not one byte"),
+        )),
+    }
+}
+
+fn require_monetary_value_prop(
+    vm: &Vm,
+    definition: ObjRef,
+    native: &str,
+) -> Result<(PropId, StructId), VmError> {
+    let class = vm.space.heap.get(definition)?.class;
+    let prop = vm
+        .space
+        .prop(class, "MonetaryValue")
+        .ok_or_else(|| bad(native, "the inventory definition declares no MonetaryValue"))?;
+    let decl = vm
+        .space
+        .classes
+        .decl(prop)
+        .ok_or_else(|| bad(native, "MonetaryValue has no declaration"))?;
+    let ty = match (&decl.kind, decl.array_dim) {
+        (PropKind::Struct(ty), 1) => *ty,
+        (kind, dim) => {
+            return Err(bad(
+                native,
+                format!("MonetaryValue is declared as {kind:?} x {dim}, not one struct"),
+            ));
+        }
+    };
+    let layout = vm
+        .space
+        .classes
+        .struct_layout(ty)
+        .ok_or_else(|| bad(native, "MonetaryValue struct is not laid out"))?;
+    for (fname, expect_obj) in [
+        ("BaseValueConstant", false),
+        ("BaseValueAttribute", true),
+        ("InitializationDefinition", true),
+        ("BaseValueScaleConstant", false),
+    ] {
+        let field_decl = vm
+            .space
+            .names
+            .find(fname)
+            .and_then(|id| layout.field(id).map(|(_, d)| (&d.kind, d.array_dim)));
+        match field_decl {
+            Some((PropKind::Object { .. }, 1)) if expect_obj => {}
+            Some((PropKind::Float | PropKind::Int, 1)) if !expect_obj => {}
+            other => {
+                return Err(bad(
+                    native,
+                    format!("MonetaryValue.{fname} has invalid declaration {other:?}"),
+                ));
+            }
+        }
+    }
+    Ok((prop, ty))
+}
+
+fn this(c: &NativeCall<'_>, native: &str) -> Result<ObjRef, VmError> {
+    c.this
+        .ok_or_else(|| bad(native, "called without an inventory"))
+}
+
+fn inventory_definition_of_for(vm: &Vm, me: ObjRef, native: &str) -> Result<Option<ObjRef>, VmError> {
+    let field_name = match inventory_branch(vm, me, native)? {
+        InventoryBranch::Weapon => "WeaponTypeDefinition",
+        InventoryBranch::Item => "ItemDefinition",
+        InventoryBranch::Base => return Ok(None),
+    };
+    read_definition_data_object(vm, me, field_name, native)
+}
+
+/// `GetInventoryDefinition()`'s answer for the inventory `me` (`NATIVE_INVENTORY_DEFINITION_GAPS.md` section 2,
+/// UNVERIFIED): dispatched by most-specific native ancestor (`WillowWeapon` -> `WeaponTypeDefinition`, `WillowItem` ->
+/// `ItemDefinition`, any other `Engine.WillowInventory` -> `None`), returned verbatim with no writes or hydration.
+pub fn inventory_definition_of(vm: &Vm, me: ObjRef) -> Result<Option<ObjRef>, VmError> {
+    inventory_definition_of_for(vm, me, "GetInventoryDefinition")
 }
 
 fn get_inventory_definition(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
@@ -423,37 +548,235 @@ fn get_inventory_definition(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     inventory_definition_of(c.vm, me).map(Value::Object)
 }
 
-fn space_not_read(what: String) -> VmError {
-    NotYet::not_read(what, SPACE_RECORD).into()
+/// `GetManufacturer()`'s answer for the inventory `me` (`NATIVE_INVENTORY_DEFINITION_GAPS.md` section 2, UNVERIFIED):
+/// `WillowWeapon` / `WillowItem` descendants return `DefinitionData.ManufacturerDefinition` verbatim; other
+/// `Engine.WillowInventory` receivers (including `Engine.WillowInventory` and `Engine.Weapon`) return `None`.
+pub fn manufacturer_of(vm: &Vm, me: ObjRef) -> Result<Option<ObjRef>, VmError> {
+    const NATIVE: &str = "GetManufacturer";
+    match inventory_branch(vm, me, NATIVE)? {
+        InventoryBranch::Weapon | InventoryBranch::Item => {
+            read_definition_data_object(vm, me, "ManufacturerDefinition", NATIVE)
+        }
+        InventoryBranch::Base => Ok(None),
+    }
 }
 
-/// `GetInventorySpaceRequirement()`'s answer for the inventory `me` (module documentation). Reads only.
-pub fn space_requirement_of(vm: &Vm, me: ObjRef) -> Result<i32, VmError> {
-    const NATIVE: &str = "GetInventorySpaceRequirement";
-    let Some(definition) = inventory_definition_of(vm, me)? else {
-        return Err(space_not_read(format!("{NATIVE} of an inventory with no definition (not read)")));
+fn get_manufacturer(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    let me = this(c, "GetManufacturer")?;
+    manufacturer_of(c.vm, me).map(Value::Object)
+}
+
+fn get_capped_currency_amount(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    const NATIVE: &str = "GetCappedCurrencyAmount";
+    let currency = match c.arg(0)? {
+        Value::Byte(b) => *b,
+        other => {
+            return Err(bad(
+                NATIVE,
+                format!("FormOfCurrency holds {}, expected Byte", other.kind_name()),
+            ));
+        }
     };
-    let classes = &vm.space.classes;
-    let class = vm.space.heap.get(definition)?.class;
-    let is = |path: &str| classes.by_path(path) == Some(class);
-    if DEFAULT_SPACE_CLASSES.iter().any(|p| is(p)) {
-        return Ok(1);
+    let amount = match c.arg(1)? {
+        Value::Int(i) => *i,
+        other => {
+            return Err(bad(
+                NATIVE,
+                format!("Amount holds {}, expected Int", other.kind_name()),
+            ));
+        }
+    };
+    Ok(Value::Int(capped_currency_amount(currency, amount)))
+}
+
+fn compute_monetary_value(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    let me = this(c, "ComputeMonetaryValue")?;
+    monetary_value_of(c.vm, me)
+}
+
+fn write_marks(vm: &Vm) -> (u64, u64, u64, u64) {
+    (
+        vm.space.heap.committed_writes(),
+        vm.rng.draws(),
+        vm.defs.load_transitions(),
+        vm.class_code_loads(),
+    )
+}
+
+fn mark_partial_not_yet(vm: &Vm, before: (u64, u64, u64, u64), err: VmError) -> VmError {
+    match err {
+        VmError::NotYet(n) if write_marks(vm) != before => n.after_partial_writes().into(),
+        other => other,
     }
-    if is(MISSION_ITEM_DEFINITION) {
+}
+
+/// `ComputeMonetaryValue()`'s body on the inventory `me` (`NATIVE_INVENTORY_DEFINITION_GAPS.md` section 3,
+/// UNVERIFIED). `ComputeValueOfParts` ends with this same body (`crate::equip::value`).
+pub fn monetary_value_of(vm: &mut Vm, me: ObjRef) -> Result<Value, VmError> {
+    const NATIVE: &str = "ComputeMonetaryValue";
+    let Some(definition) = inventory_definition_of_for(vm, me, NATIVE)? else {
+        return Ok(Value::Int(0));
+    };
+    // Write-free, load-free schema preflight before any hydration or evaluation.
+    require_inventory_definition_class(vm, definition, NATIVE)?;
+    let (monetary_prop, monetary_ty) = require_monetary_value_prop(vm, definition, NATIVE)?;
+    let currency_prop = require_form_of_currency_prop(vm, definition, NATIVE)?;
+
+    let before = write_marks(vm);
+    let hydrated = hydrate_if_unloaded(vm, definition).map_err(|e| mark_partial_not_yet(vm, before, e))?;
+    checked_skip(vm, definition, monetary_prop, "MonetaryValue", NATIVE)
+        .map_err(|e| mark_partial_not_yet(vm, before, e))?;
+    let raw = vm
+        .space
+        .read(definition, PropAddr::scalar(monetary_prop))?
+        .clone();
+    match raw.as_struct() {
+        Some(s) if s.ty == monetary_ty => {}
+        Some(s) => {
+            return Err(bad(
+                NATIVE,
+                format!("MonetaryValue holds struct {:?}, expected {monetary_ty:?}", s.ty),
+            ));
+        }
+        None => {
+            return Err(bad(
+                NATIVE,
+                format!("MonetaryValue holds {}, expected a struct", raw.kind_name()),
+            ));
+        }
+    }
+    let init = ow_attr::eval::init_data(&vm.space, &raw)?;
+    // Evaluate MonetaryValue before checking FormOfCurrency so any attribute-evaluator NotYet surfaces even when
+    // FormOfCurrency >= 13. Context is the inventory itself (NATIVE_INVENTORY_VALUE.md section 3).
+    // Note: `evaluate_init` does not wrap itself in `ow_attr::eval::tracked`, so a `NotYet` raised before `fold`
+    // (for example an unregistered context resolver or slotless initialization definition) after `definition` was
+    // hydrated or an earlier operand mutated state is marked with `after_partial_writes` here.
+    let sys = vm.attrs.clone();
+    let eval_res = {
+        let mut cx = EvalCx::new(&mut *vm);
+        if hydrated {
+            cx.note_writes();
+        }
+        sys.evaluate_init(&init, Some(me), None, &mut cx)
+    };
+    let value = eval_res.map_err(|e| mark_partial_not_yet(vm, before, e.into()))?;
+    let truncated = truncate_monetary_float(value);
+
+    // Re-read current inventory definition after evaluation (defaulting to byte 0 if it became None).
+    let currency = match inventory_definition_of_for(vm, me, NATIVE).map_err(|e| mark_partial_not_yet(vm, before, e))? {
+        None => 0u8,
+        Some(cur_def) => {
+            let prop = if cur_def == definition {
+                currency_prop
+            } else {
+                require_inventory_definition_class(vm, cur_def, NATIVE)
+                    .map_err(|e| mark_partial_not_yet(vm, before, e))?;
+                let p = require_form_of_currency_prop(vm, cur_def, NATIVE)?;
+                let _ = hydrate_if_unloaded(vm, cur_def).map_err(|e| mark_partial_not_yet(vm, before, e))?;
+                p
+            };
+            checked_skip(vm, cur_def, prop, "FormOfCurrency", NATIVE)
+                .map_err(|e| mark_partial_not_yet(vm, before, e))?;
+            match vm.space.read(cur_def, PropAddr::scalar(prop))? {
+                Value::Byte(b) => *b,
+                other => {
+                    return Err(bad(
+                        NATIVE,
+                        format!("FormOfCurrency holds {}", other.kind_name()),
+                    ));
+                }
+            }
+        }
+    };
+    Ok(Value::Int(capped_currency_amount(currency, truncated)))
+}
+
+/// Definition-side `GetInventorySpaceRequirement()` rule (`NATIVE_INVENTORY_DEFINITION_GAPS.md` section 4,
+/// UNVERIFIED):
+/// - `WillowGame.MissionItemDefinition` (or descendant) -> `0` (zero hydration/writes);
+/// - `WillowGame.UsableItemDefinition` (or non-`MissionItemDefinition` descendant, including
+///   `WillowGame.UsableCustomizationItemDefinition`) -> preflight scalar bool `bPlayerUseItemOnPickup` and
+///   `bAIUseItemOnPickup` before hydrating if unloaded, returning `0` iff either is true else `1`;
+/// - any other `Engine.WillowInventoryDefinition` -> `1` (zero hydration/writes).
+pub fn definition_space_requirement_of(
+    vm: &mut Vm,
+    definition: ObjRef,
+) -> Result<i32, VmError> {
+    definition_space_requirement_of_for(vm, definition, "GetInventorySpaceRequirement")
+}
+
+fn definition_space_requirement_of_for(
+    vm: &mut Vm,
+    definition: ObjRef,
+    native: &str,
+) -> Result<i32, VmError> {
+    require_inventory_definition_class(vm, definition, native)?;
+    let class = vm.space.heap.get(definition)?.class;
+    let classes = &vm.space.classes;
+    // MissionItemDefinition extends UsableItemDefinition in WillowGame.upk, so check MissionItemDefinition first.
+    if classes
+        .by_path(MISSION_ITEM_DEFINITION)
+        .is_some_and(|m| classes.is_child_of(class, m))
+    {
         return Ok(0);
     }
-    if is(USABLE_ITEM_DEFINITION) {
-        return Err(space_not_read(format!(
-            "{NATIVE} of a {USABLE_ITEM_DEFINITION}: which field holds its two low flag bits is not read"
-        )));
+    if classes
+        .by_path(USABLE_ITEM_DEFINITION)
+        .is_some_and(|u| classes.is_child_of(class, u))
+    {
+        // Schema preflight before any hydration.
+        let p_player = require_scalar_bool_prop(vm, definition, "bPlayerUseItemOnPickup", native)?;
+        let p_ai = require_scalar_bool_prop(vm, definition, "bAIUseItemOnPickup", native)?;
+        let before = write_marks(vm);
+        let _ = hydrate_if_unloaded(vm, definition).map_err(|e| mark_partial_not_yet(vm, before, e))?;
+        checked_skip(vm, definition, p_player, "bPlayerUseItemOnPickup", native)
+            .map_err(|e| mark_partial_not_yet(vm, before, e))?;
+        let player_use = match vm.space.read(definition, PropAddr::scalar(p_player))? {
+            Value::Bool(b) => *b,
+            other => {
+                return Err(bad(
+                    native,
+                    format!("bPlayerUseItemOnPickup holds {}", other.kind_name()),
+                ));
+            }
+        };
+        checked_skip(vm, definition, p_ai, "bAIUseItemOnPickup", native)
+            .map_err(|e| mark_partial_not_yet(vm, before, e))?;
+        let ai_use = match vm.space.read(definition, PropAddr::scalar(p_ai))? {
+            Value::Bool(b) => *b,
+            other => {
+                return Err(bad(
+                    native,
+                    format!("bAIUseItemOnPickup holds {}", other.kind_name()),
+                ));
+            }
+        };
+        return Ok(if player_use || ai_use { 0 } else { 1 });
     }
-    let path = classes.get_layout(class).map_or_else(|| format!("{class:?}"), |l| l.path().as_str().to_string());
-    Err(space_not_read(format!("{NATIVE} of a {path}: whether it overrides the default is not read")))
+    Ok(1)
+}
+
+/// Inventory-side `GetInventorySpaceRequirement()` (`NATIVE_INVENTORY_DEFINITION_GAPS.md` section 4, UNVERIFIED):
+/// null definition yields `1` with zero hydration/writes; otherwise delegates to [`definition_space_requirement_of`].
+pub fn space_requirement_of(vm: &mut Vm, me: ObjRef) -> Result<i32, VmError> {
+    const NATIVE: &str = "GetInventorySpaceRequirement";
+    let Some(definition) = inventory_definition_of_for(vm, me, NATIVE)? else {
+        return Ok(1);
+    };
+    definition_space_requirement_of_for(vm, definition, NATIVE)
 }
 
 fn get_inventory_space_requirement(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     let me = this(c, "GetInventorySpaceRequirement")?;
     space_requirement_of(c.vm, me).map(Value::Int)
+}
+
+fn definition_get_inventory_space_requirement(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    const NATIVE: &str = "GetInventorySpaceRequirement";
+    let def = c
+        .this
+        .ok_or_else(|| bad(NATIVE, "called without an inventory definition"))?;
+    definition_space_requirement_of_for(c.vm, def, NATIVE).map(Value::Int)
 }
 
 #[cfg(test)]

@@ -5,16 +5,17 @@
 //! this lane did not read the executable. **UNVERIFIED in the running game.** Reference binds nothing.
 //!
 //! The walk: the world info's `ControllerList` (by fit, the list head), then each controller's `NextController`, in
-//! order; both declared as objects, else `VmError::Script`. A None class, or exactly `Engine.Controller`, visits every
-//! entry; any other class the entries of that class or below. A controller the store has not loaded is [`NOT_LOADED`]
-//! (`NotRead`); a loop in the list is `VmError::Script`. The VM's iterators take their list at the call, the game reads
-//! the links live, so a copy of the chain is kept and compared after each body (#789's guard): a changed chain is
-//! [`CHANGED`] (`NotRead`, prefixed). The guard is stricter than the game, which tolerates unlinking the current
-//! controller.
+//! order; both declared as scalar objects (`array_dim == 1`), else `VmError::Script`. A None class, or exactly
+//! `Engine.Controller`, visits every entry; any other class the entries of that class or below. A world info or
+//! controller the store has not loaded is [`NOT_LOADED`] (`NotPorted`, `NATIVE_WORLD_LEVEL_CONTROL_AND_SPAWN_GAPS.md`
+//! section 3.1, UNVERIFIED in game); a loop in the list is `VmError::Script`. The VM's iterators take their list at
+//! the call, whereas the game holds a live cursor advanced pre-body (`Cursor = Current.NextController`, section 3.2,
+//! UNVERIFIED in game), so a copy of the chain is kept and compared after each body (#789's guard): a changed chain is
+//! [`CHANGED`] (`NotPorted`, prefixed — VM live-cursor stepping boundary).
 
 use std::rc::Rc;
 
-use ow_core::NotYet;
+use ow_core::{NotYet, ParityMode};
 use ow_object::ids::{ObjRef, PropAddr};
 use ow_object::layout::PropKind;
 use ow_object::value::Value;
@@ -23,6 +24,8 @@ use ow_vm::error::VmError;
 
 /// The record of the rule.
 pub const RECORD: &str = "docs/verification/NATIVE_LINK6_AFTER_TAKE.md (section 4.1)";
+/// The follow-up analyst record closing all remaining `NotRead` stops in this module (UNVERIFIED in game).
+pub const RECORD_GAPS: &str = "docs/verification/NATIVE_WORLD_LEVEL_CONTROL_AND_SPAWN_GAPS.md";
 /// The iterator's key.
 pub const KEY: &str = "WorldInfo.AllControllers(class,object)";
 pub const NOT_LOADED: &str = "AllControllers: a controller the store has not loaded (a load is a write)";
@@ -36,9 +39,16 @@ fn bad(message: impl Into<String>) -> VmError {
 fn link(vm: &Vm, o: ObjRef, name: &str) -> Result<Option<ObjRef>, VmError> {
     let class = vm.space.heap.get(o)?.class;
     let p = vm.space.prop(class, name).ok_or_else(|| bad(format!("declares no {name}")))?;
-    match (vm.space.classes.decl(p).map(|d| &d.kind), vm.space.read(o, PropAddr::scalar(p))?) {
-        (Some(PropKind::Object { .. }), Value::Object(x)) => Ok(*x),
-        _ => Err(bad(format!("{name} is not declared as an object"))),
+    let decl = vm.space.classes.decl(p).ok_or_else(|| bad(format!("{name} has no declaration")))?;
+    if decl.array_dim != 1 || !matches!(decl.kind, PropKind::Object { .. }) {
+        return Err(bad(format!("{name} is not declared as a scalar object (array_dim {})", decl.array_dim)));
+    }
+    if vm.parity == ParityMode::Off && vm.defs.is_skipped_or_inherited(&vm.space, o, p) {
+        return Err(NotYet::not_read(format!("{WHAT}: {name} was skipped when decoded"), RECORD_GAPS).into());
+    }
+    match vm.space.read(o, PropAddr::scalar(p))? {
+        Value::Object(x) => Ok(*x),
+        other => Err(bad(format!("{name} holds {}, not an object", other.kind_name()))),
     }
 }
 
@@ -46,13 +56,14 @@ fn resident(vm: &Vm, o: ObjRef) -> Result<(), VmError> {
     let x = vm.space.heap.get(o)?;
     let short = vm.space.classes.get_layout(x.class).is_some_and(|l| x.slots.len() < l.slot_count() as usize);
     if vm.defs.is_unloaded(&vm.space, o) || vm.defs.is_failed(&vm.space, o) || short {
-        return Err(NotYet::not_read(NOT_LOADED, RECORD).into());
+        return Err(NotYet::not_ported(NOT_LOADED, RECORD_GAPS).into());
     }
     Ok(())
 }
 
 /// The controller chain from `world`'s `ControllerList` (module documentation). Reads only.
 fn chain(vm: &Vm, world: ObjRef) -> Result<Vec<ObjRef>, VmError> {
+    resident(vm, world)?;
     let mut out = Vec::new();
     let mut cursor = link(vm, world, "ControllerList")?;
     while let Some(c) = cursor {
@@ -86,8 +97,13 @@ fn all_controllers() -> IteratorFn {
             }
         }
         let guard: ow_vm::api::IteratorGuard = Rc::new(move |vm: &Vm| {
-            if chain(vm, world)? != copy {
-                return Err(NotYet::not_read(CHANGED, RECORD).after_partial_writes().into());
+            let now = match chain(vm, world) {
+                Ok(now) => now,
+                Err(VmError::NotYet(n)) => return Err(n.after_partial_writes().into()),
+                Err(e) => return Err(e),
+            };
+            if now != copy {
+                return Err(NotYet::not_ported(CHANGED, RECORD_GAPS).after_partial_writes().into());
             }
             Ok(())
         });

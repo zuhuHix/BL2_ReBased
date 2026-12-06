@@ -73,6 +73,6 @@ path reaches.
 
 ## Not read
 
-- The name the skill-walk calls (see above).
+- The name the skill-walk calls (see above). **Read since (2026-12-05, decision `2026-12-05-118`):** [NATIVE_GAMEPLAY_BALANCE_SKILLS_AND_VM_GAPS.md](NATIVE_GAMEPLAY_BALANCE_SKILLS_AND_VM_GAPS.md) section 5 resolves the global name to `"Deactivate"` (`Skill.Deactivate()`, zero arguments, `UNVERIFIED` in game).
 - Which engine actor arguments the spawn passes beyond class, location, rotation and the game info.
 - The `SkillEffectManager` natives other than `DeactivateAllSkillsForInstigator`.

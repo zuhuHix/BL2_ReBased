@@ -1201,7 +1201,10 @@ fn spawn_from(
                     let _ = vm.space.free(actor);
                     return Err(e);
                 }
-                Ok(pairs) => attach = Some((attach_plan, pairs)),
+                Ok(pairs) => {
+                    vm.defs.inherit_skipped_taints(&vm.space, actor, source);
+                    attach = Some((attach_plan, pairs));
+                }
             }
             actor
         }

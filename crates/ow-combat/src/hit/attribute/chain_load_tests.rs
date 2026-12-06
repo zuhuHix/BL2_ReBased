@@ -144,7 +144,7 @@ fn a_resident_attribute_s_handle_is_refused_in_a_load_free_scope_and_loaded_outs
     });
     match got {
         Err(ow_attr::api::AttrError::NotYet(n)) => {
-            assert_eq!(n.missing, Missing::NotRead);
+            assert_eq!(n.missing, Missing::NotPorted);
             assert!(n.what.contains("is an unloaded handle (a load is a write)"), "{n:?}");
         }
         other => panic!("{other:?}"),

@@ -234,9 +234,9 @@ pub fn summary_schema(vm: &Vm, pipeline: ObjRef, what: &str) -> Result<(ow_objec
     Ok((ty, first))
 }
 
-/// `AdjustDamage`'s reset at entry (NATIVE_LINKS_13_14.md section 5; Off only, UNVERIFIED): the whole summary zeroed,
-/// then all eight bytes of both tag lists set to 255. One write; checked first.
-pub(crate) fn reset_summary(vm: &mut Vm, pipeline: ObjRef) -> Result<(), VmError> {
+/// Builds `AdjustDamage`'s freshly reset `DamageEventSummary` in memory (NATIVE_LINKS_13_14.md section 5; Off only,
+/// UNVERIFIED): zeroed, then all eight bytes of both tag lists set to 255. Reads only.
+fn fresh_summary(vm: &Vm, pipeline: ObjRef) -> Result<Value, VmError> {
     let (ty, first) = summary_schema(vm, pipeline, "WillowDamagePipeline.AdjustDamage")?;
     let mut v = vm.space.classes.zero_value(&ow_object::layout::PropKind::Struct(ty));
     let s = v.struct_mut().ok_or_else(|| error("combat hit: the summary's zero value is not a struct"))?;
@@ -245,6 +245,14 @@ pub(crate) fn reset_summary(vm: &mut Vm, pipeline: ObjRef) -> Result<(), VmError
             s.fields[i + k] = Value::Byte(TAG_END);
         }
     }
+    Ok(v)
+}
+
+/// `AdjustDamage`'s reset at entry (NATIVE_LINKS_13_14.md section 5; Off only, UNVERIFIED): the whole summary zeroed,
+/// then all eight bytes of both tag lists set to 255. One write; checked first.
+#[cfg(test)]
+pub(crate) fn reset_summary(vm: &mut Vm, pipeline: ObjRef) -> Result<(), VmError> {
+    let v = fresh_summary(vm, pipeline)?;
     crate::hit::access::set(vm, pipeline, "DamageSummary", v)?;
     Ok(())
 }
@@ -376,16 +384,25 @@ fn protection_applies(vm: &Vm, victim: ObjRef, instigator: Option<ObjRef>) -> Re
 
 /// `WillowDamagePipeline.AdjustDamage(out IncomingDamage, out DamageSeverityPercent, DamagedActor, DamageInstigator,
 /// HitLocation, DamageSource, out HitMomentum, out HitInfo)` returning the summary (module documentation). In Off the
-/// summary's declarations are checked ([`check_stage_fields`]) and the summary reset first ([`reset_summary`], lane
-/// IMPL-LINKS-13-14), so a later refusal carries the partial-writes prefix.
+/// summary's declarations are checked ([`check_stage_fields`]) and the freshly reset summary is built in memory
+/// ([`fresh_summary`]) so stage preflights (including stage 10 `SHIELD_ABSORBED_AMMO`, penetration, and depletion, plus
+/// stage 15) run before `pipeline.DamageSummary` is mutated; any refusal after an actual write/load/draw carries the
+/// partial-writes prefix via `after_counted_writes`.
 pub fn adjust_damage(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     if c.vm.parity != ParityMode::Off {
-        return adjust_damage_stages(c, None);
+        return adjust_damage_stages(c, None, None);
     }
     let pipeline = this(c, "AdjustDamage")?;
-    // Review of #824 (Sol, r1 + r2): enforce Off residency and read Off victim health BEFORE `reset_summary` so a
-    // cold victim, instigator, or health-pool manager/slot returns `NotRead` without erasing `DamageSummary`.
+    // Review of #824 (Sol, r1 + r2) and #840 (Sol, r2 + r3): enforce Off residency (including `pipeline.DamageTypeDef`
+    // before stage 4 can trigger a lazy load), read Off victim health, and build the reset `DamageSummary` in memory
+    // BEFORE stages run so preflight refusals (including stage 10 `SHIELD_ABSORBED_AMMO`) leave
+    // `pipeline.DamageSummary` untouched and unmarked.
     crate::links5_13_14::check_resident(c.vm, pipeline)?;
+    if let Some(p) = c.vm.space.prop(c.vm.space.heap.get(pipeline)?.class, "DamageTypeDef")
+        && let Value::Object(Some(dt)) = c.vm.space.read(pipeline, ow_object::ids::PropAddr::scalar(p))?
+    {
+        crate::links5_13_14::check_resident(c.vm, *dt)?;
+    }
     if let Some(v) = arg_object(c, 2)? {
         crate::links5_13_14::check_resident(c.vm, v)?;
     }
@@ -398,18 +415,34 @@ pub fn adjust_damage(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
         Some(v) => Some(crate::links5_13_14::victim_health_off(c.vm, v)?),
         None => Some((0.0, 0.0)),
     };
-    reset_summary(c.vm, pipeline)?;
-    adjust_damage_stages(c, pre_health).map_err(ow_world::pools::after_partial_writes)
+    let initial_summary = fresh_summary(c.vm, pipeline)?;
+    let before = ow_world::pools::Counters::read(c.vm);
+    adjust_damage_stages(c, pre_health, Some(initial_summary))
+        .map_err(|e| ow_world::pools::after_counted_writes(c.vm, before, e))
 }
 
 /// [`adjust_damage`]'s stages.
-fn adjust_damage_stages(c: &mut NativeCall<'_>, pre_health: Option<(f32, f32)>) -> Result<Value, VmError> {
+fn adjust_damage_stages(
+    c: &mut NativeCall<'_>,
+    pre_health: Option<(f32, f32)>,
+    initial_summary: Option<Value>,
+) -> Result<Value, VmError> {
     let pipeline = this(c, "AdjustDamage")?;
     let victim = arg_object(c, 2)?;
     let instigator = arg_object(c, 3)?;
+    let hit_location_val = if c.arg_count() > 4 {
+        Some(c.arg(4)?.clone())
+    } else {
+        None
+    };
     let source = match c.arg(5)? {
         Value::Class(k) => *k,
         _ => None,
+    };
+    let hit_momentum_val = if c.arg_count() > 6 {
+        Some(c.arg(6)?.clone())
+    } else {
+        None
     };
     let hit_info = if c.arg_count() > 7 {
         c.arg(7)?.clone()
@@ -418,11 +451,15 @@ fn adjust_damage_stages(c: &mut NativeCall<'_>, pre_health: Option<(f32, f32)>) 
     };
     let mut damage = to_f32(number(c.arg(0)?));
     let vm = &mut *c.vm;
-    let Some(mut summary) = get(vm, pipeline, "DamageSummary")? else {
-        return Err(error(format!(
-            "combat hit: {} has no property DamageSummary",
-            crate::hit::access::class_name(vm, pipeline)
-        )));
+    let reset_summary_val = initial_summary.clone();
+    let mut summary = match initial_summary {
+        Some(s) => s,
+        None => get(vm, pipeline, "DamageSummary")?.ok_or_else(|| {
+            error(format!(
+                "combat hit: {} has no property DamageSummary",
+                crate::hit::access::class_name(vm, pipeline)
+            ))
+        })?,
     };
     // A summary field the struct does not declare is left out, as the C++ `store` leaves it.
     let store = |vm: &Vm, summary: &mut Value, name: &str, v: Value| {
@@ -793,13 +830,39 @@ fn adjust_damage_stages(c: &mut NativeCall<'_>, pre_health: Option<(f32, f32)>) 
 
     // 13, Off: the hit-region cap's plan (lane IMPL-LINKS-3-4-TAIL, NATIVE_LINKS_3_4_TAIL.md section 4). Its
     // `HitRegionDamageList` write waits until after stage 15 succeeds, so a stage-15 refusal leaves the tracker
-    // unchanged too (review r1 of #822, items 2 and 9).
+    // unchanged too (review r1 of #822, items 2 and 9). Retain the stage-13 input so if `commit_shield` triggers a
+    // synchronous `ShieldPrimedStateChanged` callback that lands a nested hit, stage 13 replans against post-callback
+    // state before committing.
     let mut cap_plan = None;
+    let mut cap_input = None;
     if vm.parity == ParityMode::Off
         && let (Some(r), Some(v)) = (region, victim)
     {
         let before = damage;
-        cap_plan = crate::hit_region_cap::plan_cap(vm, v, r, instigator, type_definition, damage, health, max_health)?;
+        let opt_vec3 = |val: &Option<Value>| {
+            val.as_ref().and_then(|v| {
+                let x = field(vm, v, "X").map(|f| to_f32(number(&f)))?;
+                let y = field(vm, v, "Y").map(|f| to_f32(number(&f)))?;
+                let z = field(vm, v, "Z").map(|f| to_f32(number(&f)))?;
+                Some([x, y, z])
+            })
+        };
+        let hit_location = opt_vec3(&hit_location_val);
+        let hit_momentum = opt_vec3(&hit_momentum_val);
+        cap_input = Some((v, r, hit_location, hit_momentum, before));
+        cap_plan = crate::hit_region_cap::plan_cap_with(
+            vm,
+            v,
+            r,
+            instigator,
+            type_definition,
+            source,
+            hit_location,
+            hit_momentum,
+            damage,
+            health,
+            max_health,
+        )?;
         if let Some(p) = &cap_plan {
             damage = p.d;
         }
@@ -833,22 +896,44 @@ fn adjust_damage_stages(c: &mut NativeCall<'_>, pre_health: Option<(f32, f32)>) 
     // (shield pool, hit-region tracker, protection timer, and `pipeline.DamageSummary` with `FinalDamage` populated)
     // before committing any stage or drawing RNG (review r2 of #822, item 2).
     if vm.parity == ParityMode::Off {
-        let prot_before = damage;
+        let shield_runs_hook = match &shield_plan {
+            Some(p) => crate::shield_stage::will_dispatch_callback(vm, p)?,
+            None => false,
+        };
+        // Spec §3.3 (HR2): when `commit_shield` will run a synchronous `ShieldPrimedStateChanged` (or custom)
+        // callback while any enabled `SeqEvent_TakeHitRegionDamage` listener with a `WorldInfo` exists on `victim`
+        // (independent of the outer hit's `MinDamageAmount`, damage type/definition, hit region, or `bPlayerOnly`
+        // filters, and even when `cap_plan` is `None`), a nested hit during the callback can push `CurrentDamage`
+        // across `DamageThreshold` (requiring unported `CheckActivate`). Refuse BEFORE `commit_shield` and BEFORE
+        // `commit_protection` so no shield/summary/protection writes or RNG draws occur.
+        if shield_runs_hook
+            && let Some(v) = victim
+            && crate::hit_region_cap::has_callback_reachable_kismet_with_world(vm, v)?
+        {
+            return Err(NotYet::not_ported(
+                crate::hit_region_cap::KISMET,
+                crate::hit_region_cap::GAPS_RECORD,
+            )
+            .into());
+        }
+        let preflight_prot_before = damage;
         let prot_plan = if let Some(v) = victim
             && protection_applies(vm, v, instigator)?
         {
             let plan = crate::shield_stage::plan_protection(vm, v, damage, health, max_health)?;
-            if plan.start.is_none() {
-                damage = plan.damage;
-                store(vm, &mut summary, "ProtectionTimerReduction", Value::Float(prot_before - damage));
-            } else {
-                store(vm, &mut summary, "ProtectionTimerReduction", Value::Float(0.0));
-            }
+            let preview_damage = if plan.start.is_none() { plan.damage } else { damage };
+            store(
+                vm,
+                &mut summary,
+                "ProtectionTimerReduction",
+                Value::Float(if plan.start.is_none() { preflight_prot_before - preview_damage } else { 0.0 }),
+            );
+            store(vm, &mut summary, "FinalDamage", Value::Float(preview_damage));
             Some(plan)
         } else {
+            store(vm, &mut summary, "FinalDamage", Value::Float(damage));
             None
         };
-        store(vm, &mut summary, "FinalDamage", Value::Float(damage));
         if let Some(p) = &shield_plan {
             crate::shield_stage::check_commit(vm, p)?;
         }
@@ -866,17 +951,78 @@ fn adjust_damage_stages(c: &mut NativeCall<'_>, pre_health: Option<(f32, f32)>) 
         vm.space
             .heap
             .check_write_in(&vm.space.classes, pipeline, ow_object::ids::PropAddr::scalar(sum_prop), &[], &summary)?;
-        if let Some(p) = &prot_plan {
-            damage = crate::shield_stage::commit_protection(vm, p)?;
-            store(vm, &mut summary, "ProtectionTimerReduction", Value::Float(prot_before - damage));
-            store(vm, &mut summary, "FinalDamage", Value::Float(damage));
+        // Review of #840 (Sol, r3): publish the freshly reset `DamageSummary` after all preflights pass and before
+        // commit dispatches callbacks (e.g. `ShieldPrimedStateChanged`), while preflight refusals above leave
+        // `pipeline.DamageSummary` untouched.
+        if let Some(reset_val) = reset_summary_val {
+            crate::hit::access::set(vm, pipeline, "DamageSummary", reset_val)?;
         }
+        // Commit in native stage order: 10 (shield) -> 13 (hit-region cap) -> 15 (protection timer).
         if let Some(p) = &shield_plan {
             crate::shield_stage::commit_shield(vm, p)?;
         }
-        if let Some(p) = cap_plan {
-            crate::hit_region_cap::commit_cap(vm, p)?;
+        if let Some((v, r, hit_location, hit_momentum, cap_in)) = cap_input {
+            let cap_plan = if shield_runs_hook {
+                // `commit_shield` synchronously dispatched `ShieldPrimedStateChanged`, which may have landed a nested
+                // hit mutating `HitRegionDamageList`, Kismet `CurrentDamage`, `ReplicatedGoreEffect`, or health.
+                // Revalidate and replan stage 13 against post-callback state before committing.
+                let (post_health, post_max_health) = crate::links5_13_14::victim_health_off(vm, v)?;
+                let fresh = crate::hit_region_cap::plan_cap_with(
+                    vm,
+                    v,
+                    r,
+                    instigator,
+                    type_definition,
+                    source,
+                    hit_location,
+                    hit_momentum,
+                    cap_in,
+                    post_health,
+                    post_max_health,
+                )?;
+                if let Some(ref fp) = fresh {
+                    crate::hit_region_cap::check_commit(vm, fp)?;
+                }
+                fresh
+            } else {
+                cap_plan
+            };
+            if let Some(p) = cap_plan {
+                if shield_runs_hook {
+                    damage = p.d;
+                    store(vm, &mut summary, "HitRegionCapReduction", Value::Float(cap_in - damage));
+                }
+                crate::hit_region_cap::commit_cap(vm, p)?;
+            } else if shield_runs_hook {
+                damage = cap_in;
+                store(vm, &mut summary, "HitRegionCapReduction", Value::Float(0.0));
+            }
         }
+        // Stage 15 commits AFTER stage 13 settles final post-cap damage; when a shield callback ran, replan
+        // protection against the post-cap damage and post-callback health so `FinalDamage`, `HitRegionCapReduction`,
+        // and `ProtectionTimerReduction` stay consistent even when both `shield_plan` and `prot_plan` are present.
+        let prot_before = damage;
+        let prot_plan = if shield_runs_hook {
+            if let Some(v) = victim
+                && protection_applies(vm, v, instigator)?
+            {
+                let (post_health, post_max_health) = crate::links5_13_14::victim_health_off(vm, v)?;
+                let fresh = crate::shield_stage::plan_protection(vm, v, prot_before, post_health, post_max_health)?;
+                crate::shield_stage::check_protection_commit(vm, &fresh)?;
+                Some(fresh)
+            } else {
+                None
+            }
+        } else {
+            prot_plan
+        };
+        if let Some(p) = &prot_plan {
+            damage = crate::shield_stage::commit_protection(vm, p)?;
+            store(vm, &mut summary, "ProtectionTimerReduction", Value::Float(prot_before - damage));
+        } else if shield_runs_hook {
+            store(vm, &mut summary, "ProtectionTimerReduction", Value::Float(0.0));
+        }
+        store(vm, &mut summary, "FinalDamage", Value::Float(damage));
     }
     if vm.parity == ParityMode::Reference && is_player_controller(vm, victim_mind)? && instigator.is_some() && !player_instigator {
         left_out(

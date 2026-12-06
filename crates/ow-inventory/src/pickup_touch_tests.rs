@@ -22,7 +22,7 @@ use ow_vm::api::{StubPolicy, Vm};
 use ow_vm::error::VmError;
 use ow_world::placement::{Mode, SpawnCollision, Sweep, Test, install_collision};
 use ow_world::trace_filter::{HASH_ADMISSION, OWNER_CHAIN_LINK, PRIMITIVE_LINE_TEST, SOURCE_VOLUME_TEST};
-use ow_world::touch_trace::{AdmissionStandIn, LEVEL_PART, TOUCH_TRACE, ZERO_LENGTH};
+use ow_world::touch_trace::{AdmissionStandIn, LEVEL_PART, RECORD_GAPS, TOUCH_TRACE};
 
 use super::*;
 
@@ -308,22 +308,23 @@ fn script(r: Result<Value, VmError>) -> String {
     }
 }
 
-/// Test 1: no receiver and a non-vector argument are data errors; a receiver of another exact class, `Actor` or a
-/// `WillowPickup` subclass, is `NotRead` naming the class.
+/// Test 1: no receiver and a non-vector argument are data errors; a receiver outside `Engine.DroppedPickup` (`Actor`)
+/// is `NotRead` naming the class; a synthetic `WillowPickup` subclass inheriting the native declaration is accepted
+/// (NATIVE_INVENTORY_PICKUP_GAPS.md section 1.4-1.5, UNVERIFIED).
 #[test]
 fn the_receiver_its_class_and_the_arguments() {
     let mut x = fx(Some(Sweep::Clear));
     let args = vec![x.vector_of("Vector", START), x.vector_of("Vector", END)];
     assert!(script(x.call_with(None, args)).contains("without a pickup"));
-    for class in ["Engine.Actor", "WillowGame.ToyPickupSubclass"] {
-        let other = make(&mut x.vm, class);
-        let what = not_read(x.trace(other, START, END));
-        assert_eq!(what, format!("{TOUCH_TRACE_OF} {class}"));
-    }
+    let other = make(&mut x.vm, "Engine.Actor");
+    let what = not_read(x.trace(other, START, END));
+    assert_eq!(what, format!("{TOUCH_TRACE_OF} Engine.Actor"));
     let p = x.pickup;
     let args = vec![x.vector_of("ToyNotVector", START), x.vector_of("Vector", END)];
     assert!(script(x.call_with(Some(p), args)).contains("not a Vector"));
     assert!(x.service.as_ref().unwrap().asked.borrow().is_empty(), "nothing asked of the service");
+    let sub = make(&mut x.vm, "WillowGame.ToyPickupSubclass");
+    assert_eq!(x.trace(sub, START, END).unwrap(), Value::Bool(true));
 }
 
 /// Test 2: an unloaded `WillowPickup` handle is `NotRead`, and stays unloaded.
@@ -344,12 +345,25 @@ fn no_collision_service_is_layer_absent() {
     assert_eq!(n.what.as_ref(), TOUCH_TRACE);
 }
 
-/// Test 4: a zero-length segment is `NotRead`.
+/// Test 4: zero-length segments (`Start == End`) run through level BSP classification and (when open) the actor walk
+/// (gaps section 2.1, UNVERIFIED in game): open BSP with no blocking actor answers `true`; solid BSP answers `false`
+/// without reading actors; non-finite endpoints return `VmError::Script`.
 #[test]
 fn a_zero_length_segment_is_not_read() {
     let mut x = fx(Some(Sweep::Clear));
     let p = x.pickup;
-    assert_eq!(not_read(x.trace(p, END, END)), ZERO_LENGTH);
+    assert_eq!(x.trace(p, END, END).unwrap(), Value::Bool(true));
+    assert_eq!(*x.service.as_ref().unwrap().asked.borrow(), vec![(END, END)]);
+
+    let mut x_solid = fx(Some(Sweep::Hit { location: END, normal: [0.0, 0.0, 1.0], fraction: 0.0 }));
+    let p_solid = x_solid.pickup;
+    x_solid.blocker("WillowGame.ToyGameActor");
+    assert_eq!(x_solid.trace(p_solid, END, END).unwrap(), Value::Bool(false), "solid BSP blocks without reading actors");
+    assert_eq!(*x_solid.service.as_ref().unwrap().asked.borrow(), vec![(END, END)]);
+
+    let mut x_nan = fx(Some(Sweep::Clear));
+    let p_nan = x_nan.pickup;
+    assert!(matches!(x_nan.trace(p_nan, [f32::NAN, 0.0, 0.0], END), Err(VmError::Script { .. })));
 }
 
 /// Test 5: a level hit answers false; the service was asked from `EndLoc` to `StartLoc`, and no actor was read (a
@@ -362,11 +376,14 @@ fn a_level_hit_is_blocked_and_reads_no_actor() {
     assert_eq!(*x.service.as_ref().unwrap().asked.borrow(), vec![(END, START)], "from the touch point to the toucher");
 }
 
-/// Test 6: a level part the service cannot answer is `NotRead` naming it.
+/// Test 6: a level part the service cannot answer is `LayerAbsent` naming it (gaps section 2.2, UNVERIFIED in game).
 #[test]
 fn an_unsupported_level_part_is_not_read() {
     let mut x = fx(Some(Sweep::Unsupported));
-    assert_eq!(not_read(x.call()), LEVEL_PART);
+    let n = not_yet(x.call());
+    assert!(matches!(n.missing, Missing::LayerAbsent(_)), "{n}");
+    assert_eq!(n.what.as_ref(), LEVEL_PART);
+    assert_eq!(n.record, RECORD_GAPS);
 }
 
 /// Test 7: a clear level with no live primitive is a clear touch.
