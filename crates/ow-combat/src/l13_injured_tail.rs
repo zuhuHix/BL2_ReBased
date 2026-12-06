@@ -1779,14 +1779,16 @@ fn ai_force_remove_target(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     .into())
 }
 
-/// `WillowGame.WillowPlayerController.PlayUIAkEvent(AkEvent Event)` (`NATIVE_CONTROLLER_HELPERS.md`).
+/// `WillowGame.WillowPlayerController.PlayUIAkEvent(AkEvent Event)` (`NATIVE_SHIELD_PENETRATION_AND_SETLOCATION.md`
+/// §5, hub ruling `2026-12-04-09`). Shares the exact same `HeadlessPresentation` rule (without loading `Event`) as
+/// `WillowPlayerPawn.PlayUIAkEvent`.
 fn play_ui_ak_event(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     const WHAT: &str = "WillowPlayerController.PlayUIAkEvent";
     let me = this(c, WHAT)?;
     require_resident(c.vm, me, "receiver", WHAT, RECORD_CONTROLLER_HELPERS)?;
     require_is_a(c.vm, me, "WillowGame.WillowPlayerController", WHAT)?;
-    let _event = opt_arg_obj(c, 0, "Event", WHAT)?;
-    Ok(Value::None)
+    let event = crate::bleed_natives::req_opt_event_arg(c, WHAT)?;
+    crate::bleed_natives::apply_play_ui_ak_event_presentation(c.vm, event)
 }
 
 /// `WillowGame.WillowPlayerController.GetHUDMovie() -> WillowHUDGFxMovie` (`NATIVE_CONTROLLER_HELPERS.md`).

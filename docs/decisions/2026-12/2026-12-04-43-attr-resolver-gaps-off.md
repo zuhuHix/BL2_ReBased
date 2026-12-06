@@ -61,21 +61,13 @@ shared read-only, load-free validation helpers in `crates/ow-attr/src/eval.rs` (
      CurrentValue < MaxValue`), `RPS_Filled` (`1`: `f64::from((CurrentValue - effective_max).abs()) < 0.0001`), and
      `RPS_Regenerating` (`2`: `IsRegenerating != 0`). `base_value` forwards to `value`; `storage` returns `Ok(None)`.
    - `ParityMode::Reference` keeps its existing `NotRead` and `BadData` (`PoolState >= 3`) behavior unchanged.
-4. **`TargetableAttributeValueResolver` (`crates/ow-attr/src/value_resolvers/targetable.rs`):**
-   - Covers all 24 cooked `NEVER_CHAMPION` native classes (`Pawn`/`GamePawn`/`GearboxPawn`/`WillowPawn`/
-     `WillowPlayerPawn`, `Vehicle`/`SVehicle`/`WillowVehicleBase`/`WillowWeaponPawn`, all 13 `WillowInteractiveObject`
-     classes, and `WillowProjectile`/`WillowServerSideProjectile`) and all 8 cooked `BALANCE_CHAMPION` native classes
-     (`WillowAIPawn`, `WillowAICranePawn`, `DeployableTurretActor`, and `WillowVehicle` with its 4 native subclasses).
-   - Covers all 9 cooked balance classes: `AIPawnBalanceDefinition` and `VehicleBalanceDefinition` (`UNVERIFIED
-     (fitted)`) read scalar bool `Champion`; `InteractiveObjectBalanceDefinition`, `Engine.BaseBalanceDefinition`, and
-     the 5 inventory/item/weapon/class-mod balance subclasses return `Ok(false)` (Hub ruling R2). Unknown synthetic
-     native targetable and balance classes still refuse with `IS_CHAMPION` / `DOES_SPAWN_CHAMPION` `NotRead`.
-   - `storage()` returns `Ok(None)` in Off (writes answer `false`); `ParityMode::Reference` keeps `NotYet { NotPorted }`
-     and its existing read stand-in unchanged.
-   - Because `crates/ow-combat/src/l3_death_tail.rs` delegates `Pawn.IsChampion` to
-     `ow_attr::value_resolvers::targetable::is_champion_off`, its unit test
-     `l3_death_tail::tests::is_champion_delegates_to_targetable_rule_and_refuses_unread_vehicle` in
-     `crates/ow-combat/src/l3_death_tail_tests.rs` was synced to exercise the now-closed `WillowVehicle` rule.
+4. **`TargetableAttributeValueResolver` (`crates/ow-attr/src/value_resolvers/targetable.rs`, superseded on `main` by PR
+   #936 / decision `2026-12-05-64`):**
+   - Landed PR #936 (`IMPL-TARGETABLE-RESOLVER-GAPS`) already implemented the full `ITargetable` and
+     `BaseBalanceDefinition` class-chain dispatch (`WillowVehicle` / `WillowAIPawn`, `VehicleBalanceDefinition` /
+     `AIPawnBalanceDefinition`, `Targetable::storage` -> `Ok(None)` in Off, `DefStore::is_skipped_or_inherited` guards,
+     and `NotPorted` residency reclassifications) plus the synced `l3_death_tail_tests.rs`; this branch preserves
+     `origin/main`'s landed `targetable.rs`, `targetable_tests.rs`, and `l3_death_tail_tests.rs` intact.
 5. **`NounAttributeValueResolver` (`crates/ow-attr/src/value_resolvers/noun.rs`):**
    - Expands `READ_CLASSES` from 6 to all 12 cooked `INounAttributeProvider` classes across the four hierarchies:
      adding `WillowGame.WillowMind` (`Provider::Mind`, requiring `Role == 3` for `NounState`, no replicated array),
