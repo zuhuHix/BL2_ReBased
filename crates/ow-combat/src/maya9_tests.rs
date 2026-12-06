@@ -42,7 +42,14 @@ fn package() -> Vec<u8> {
     let mut p = ints(&[0]);
     p.extend(t.p.array_tag(FIELD, 2, &ints(&[5])));
     p.extend_from_slice(&none);
-    t.p.add_export(char_class, "Skipped_0", p);
+    let skipped = t.p.add_export(char_class, "Skipped_0", p);
+    // Cooked child inheriting from Skipped_0 without overriding the skipped property.
+    let mut p = ints(&[0]);
+    p.extend_from_slice(&none);
+    t.p.add_export_with(ow_package::testkit::Export {
+        archetype: skipped,
+        ..ow_package::testkit::Export::new(char_class, "SkippedChild_0", p)
+    });
     // Decoded empty.
     let mut p = ints(&[0]);
     p.extend(t.p.array_tag(FIELD, 0, &[]));
@@ -140,20 +147,31 @@ impl Fx {
     }
 }
 
-/// The note's test 8, third case: a source array the store skipped is `LayerAbsent`, not an empty array.
+/// The note's test 8, third case: a source array the store skipped (direct, cooked-archetype-inherited, or
+/// runtime-archetype-inherited) is `LayerAbsent`, not an empty array.
 #[test]
 fn a_skipped_source_array_is_layer_absent() {
     let mut x = fx();
     let skipped = x.export("Skipped_0");
+    let cooked_child = x.export("SkippedChild_0");
     let class = x.vm.space.heap.get(skipped).unwrap().class;
     let prop = x.vm.space.prop(class, FIELD).unwrap();
+    let runtime_child = x.vm.space.alloc(class, "RuntimeChild", None, Origin::Runtime).unwrap();
+    x.vm.space.heap.get_mut(runtime_child).unwrap().archetype = Some(skipped);
     assert!(x.vm.defs.is_skipped(&x.vm.space, skipped, prop), "the store marked it");
-    match x.call(Some(skipped), Value::None) {
-        Err(VmError::NotYet(n)) => {
-            assert!(matches!(n.missing, Missing::LayerAbsent(_)), "{n}");
-            assert_eq!(n.what.as_ref(), FLAG_SKIPPED);
+    assert!(x.vm.defs.is_skipped_or_inherited(&x.vm.space, cooked_child, prop), "cooked child inherits skip");
+    for (label, owner) in [
+        ("direct", skipped),
+        ("cooked archetype", cooked_child),
+        ("runtime archetype", runtime_child),
+    ] {
+        match x.call(Some(owner), Value::None) {
+            Err(VmError::NotYet(n)) => {
+                assert!(matches!(n.missing, Missing::LayerAbsent(_)), "{label}: {n}");
+                assert_eq!(n.what.as_ref(), FLAG_SKIPPED, "{label}");
+            }
+            other => panic!("{label}: {other:?}"),
         }
-        other => panic!("{other:?}"),
     }
 }
 
@@ -181,7 +199,7 @@ fn a_decoded_source_array_answers_as_before() {
 // ---------------------------------------------------------------------------------------------------------------
 
 #[test]
-fn apply_flag_initialization_registers_rule_engine_sets_fflag_and_ignores_probability_true() {
+fn apply_flag_initialization_registers_rule_engine_sets_flag_and_ignores_probability_true() {
     let mut sys = AttributeSystem::standard().unwrap();
     // Register a trivial identity context resolver for synthetic tests.
     struct SelfCtx;
@@ -204,7 +222,7 @@ fn apply_flag_initialization_registers_rule_engine_sets_fflag_and_ignores_probab
     let o_kind = PropKind::Object { class: obj };
     let d = |names: &mut ow_object::names::NameTable, n: &str, k: PropKind| PropertyDecl::new(names.intern(n), k);
 
-    // Core.Object.Flag (FFlag) & RuleEngine.DynamicFlagInstanceData.
+    // Core.Object.Flag & RuleEngine.DynamicFlagInstanceData.
     let fflag_st = vm
         .space
         .classes

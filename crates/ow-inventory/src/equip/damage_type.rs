@@ -31,7 +31,7 @@
 use std::rc::Rc;
 
 use ow_core::{NotYet, ParityMode};
-use ow_object::ids::ObjRef;
+use ow_object::ids::{ObjRef, PropId};
 use ow_object::layout::PropKind;
 use ow_object::value::Value;
 use ow_vm::api::{NativeCall, Vm};
@@ -84,6 +84,26 @@ fn struct_object(vm: &Vm, data: &Value, name: &str) -> Result<Option<ObjRef>, Vm
     }
 }
 
+fn check_not_skipped(vm: &Vm, o: ObjRef, prop: PropId, path: &str, name: &str) -> Result<(), VmError> {
+    let mut cur = Some(o);
+    let mut hops = 0usize;
+    while let Some(at) = cur {
+        if vm.defs.is_skipped_or_inherited(&vm.space, at, prop) {
+            return Err(NotYet::not_read(
+                format!("{NATIVE}: {path}.{name} was skipped when decoded"),
+                GAPS_RECORD,
+            )
+            .into());
+        }
+        hops += 1;
+        if hops >= 64 {
+            break;
+        }
+        cur = vm.space.heap.get(at).ok().and_then(|x| x.archetype);
+    }
+    Ok(())
+}
+
 /// Object property `name` of the loaded definition `o`; a class that does not declare it as an object is a data error.
 fn definition_object(vm: &Vm, o: ObjRef, name: &str) -> Result<Option<ObjRef>, VmError> {
     let class = vm.space.heap.get(o)?.class;
@@ -97,6 +117,7 @@ fn definition_object(vm: &Vm, o: ObjRef, name: &str) -> Result<Option<ObjRef>, V
     {
         return Err(bad(NATIVE, format!("{path}.{name} is not a scalar object property")));
     }
+    check_not_skipped(vm, o, p, &path, name)?;
     match vm.space.read(o, ow_object::ids::PropAddr::scalar(p))? {
         Value::Object(x) => Ok(*x),
         other => Err(bad(NATIVE, format!("{path}.{name} holds {}, not an object", other.kind_name()))),

@@ -243,16 +243,16 @@ fn logical_lines(text: &str) -> Vec<String> {
 
 /// Decodes a trimmed `.int` localization value (`NATIVE_LOOT_MAYA9_EQUIP_LOCALIZE_AND_BMU_GAPS.md` section 5.2 step 7;
 /// UNVERIFIED in game):
-/// - Quoted (`value` starts with `"`): `TrimQuotes` (strip leading `"` and optional single trailing `"` when len > 1),
-///   `ReplaceQuotesWithEscapedQuotes` (escape any unescaped interior `"` while skipping `\<ch>` pairs), then decode
-///   `\\` -> `\`, `\"` -> `"`, `\n` -> LF, and any other `\<c1><c2>` as a 2-hex-digit UTF-16 code unit.
+/// - Quoted (`value` starts with `"`): strips the leading `"` and optional single trailing `"` when len > 1, escapes
+///   any unescaped interior `"` while preserving `\<ch>` pairs, then decodes `\\` -> `\`, `\"` -> `"`, `\n` -> LF, and
+///   any other `\<c1><c2>` as a 2-hex-digit UTF-16 code unit.
 /// - Unquoted (`value` does not start with `"`): keeps trailing `"` literal and replaces `\n` -> LF, `\r` -> CR,
 ///   `\t` -> TAB in order (leaving `\\` and `\"` literal).
 fn decode_int_value(value: &str) -> String {
     if let Some(after_open) = value.strip_prefix('"') {
-        // 1. TrimQuotes: strip one leading `"`, and if len > 1 and ends with `"`, strip one trailing `"`.
+        // 1. Strip one leading `"`, and if len > 1 and ends with `"`, strip one trailing `"`.
         let inner = after_open.strip_suffix('"').unwrap_or(after_open);
-        // 2. ReplaceQuotesWithEscapedQuotes: skip `\<ch>` verbatim; escape unescaped interior `"`.
+        // 2. Preserve `\<ch>` pairs verbatim; escape unescaped interior `"`.
         let mut escaped = String::with_capacity(inner.len());
         let mut chars = inner.chars();
         while let Some(ch) = chars.next() {
@@ -302,16 +302,16 @@ fn decode_int_value(value: &str) -> String {
         }
         String::from_utf16_lossy(&out)
     } else {
-        // Unquoted branch on .int (is_loc == true): ReplaceEscapedCharWithChar (\n, \r, \t only).
+        // Unquoted branch on `.int` localization files: expand `\n`, `\r`, `\t` only.
         value.replace("\\n", "\n").replace("\\r", "\r").replace("\\t", "\t")
     }
 }
 
-/// Scans `text` (an `.int` localization file) using `FConfigFile.ProcessInputFileContents` rules
+/// Scans `text` (an `.int` localization file) using native localization `.int` parsing rules
 /// (`NATIVE_LOOT_MAYA9_EQUIP_LOCALIZE_AND_BMU_GAPS.md` sections 5.1–5.2; UNVERIFIED in game):
 /// - whole-file `%` -> `` ` `` replacement before line splitting;
 /// - trailing `\\` line continuation;
-/// - literal case-insensitive `FName` key match (no `[N]` array-index parsing) with last-occurrence-wins duplicates;
+/// - literal case-insensitive localization key match (no `[N]` array-index parsing) with last-occurrence-wins duplicates;
 /// - native quoted and unquoted value decoders.
 fn selected(text: &str, section: &str, key: &str) -> Result<Option<String>, VmError> {
     let preprocessed = text.replace('%', "`");

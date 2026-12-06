@@ -26,7 +26,7 @@
 use std::rc::Rc;
 
 use ow_core::{NotYet, ParityMode};
-use ow_object::ids::{ObjRef, PropAddr};
+use ow_object::ids::{ObjRef, PropAddr, PropId};
 use ow_object::layout::PropKind;
 use ow_object::value::Value;
 use ow_vm::api::{NativeCall, Vm};
@@ -70,6 +70,26 @@ impl Part {
     }
 }
 
+fn check_not_skipped(vm: &Vm, o: ObjRef, prop: PropId, name: &str) -> Result<(), VmError> {
+    let mut cur = Some(o);
+    let mut hops = 0usize;
+    while let Some(at) = cur {
+        if vm.defs.is_skipped_or_inherited(&vm.space, at, prop) {
+            return Err(NotYet::not_read(
+                format!("{WHAT}: {name} on {} was skipped when decoded", ow_world::world::pawn_meshes::handle_path(vm, o)),
+                GAPS_RECORD,
+            )
+            .into());
+        }
+        hops += 1;
+        if hops >= 64 {
+            break;
+        }
+        cur = vm.space.heap.get(at).ok().and_then(|x| x.archetype);
+    }
+    Ok(())
+}
+
 /// `o`'s mode field for `part`, declared as an object reference (else `VmError::Script` naming it).
 fn mode_of(vm: &Vm, part: Part, o: ObjRef) -> Result<Option<ObjRef>, VmError> {
     let name = part.field();
@@ -84,6 +104,7 @@ fn mode_of(vm: &Vm, part: Part, o: ObjRef) -> Result<Option<ObjRef>, VmError> {
     {
         return Err(bad(WHAT, format!("the {} {} declares {name} as something other than an object", part.label(), path())));
     }
+    check_not_skipped(vm, o, p, name)?;
     match vm.space.read(o, PropAddr::scalar(p))? {
         Value::Object(m) => Ok(*m),
         other => Err(bad(WHAT, format!("{name} holds {}, not an object", other.kind_name()))),
@@ -155,6 +176,7 @@ fn definition_data(vm: &Vm, weapon: ObjRef) -> Result<[Option<ObjRef>; 3], VmErr
         _ => return Err(bad(WHAT, format!("{} declares DefinitionData as something other than a {DEFINITION_DATA}", path()))),
     };
     let layout = vm.space.classes.struct_layout(ty).ok_or_else(|| bad(WHAT, "DefinitionData has no struct layout"))?;
+    check_not_skipped(vm, weapon, p, "DefinitionData")?;
     let data = vm.space.read(weapon, PropAddr::scalar(p))?;
     let s = data.as_struct().ok_or_else(|| bad(WHAT, format!("DefinitionData holds {}, not a struct", data.kind_name())))?;
     let mut out = [None; 3];

@@ -160,11 +160,46 @@ fn prop_of(space: &ObjectSpace, obj: ObjRef, name: &str, what: &str) -> Result<P
         .ok_or_else(|| bad(format!("{what} has no {name}")))
 }
 
+/// Refuses with a write-free `NotYet { NotRead }` if property `prop` was skipped when decoding `obj` or any object
+/// along its cooked or runtime archetype chain (up to 64 hops).
+fn check_not_skipped(
+    space: &ObjectSpace,
+    defs: Option<&ow_defs::DefStore>,
+    obj: ObjRef,
+    prop: PropId,
+    name: &str,
+) -> Result<(), AttrError> {
+    let Some(defs) = defs else {
+        return Ok(());
+    };
+    let mut cur = Some(obj);
+    let mut hops = 0usize;
+    while let Some(o) = cur {
+        if defs.is_skipped_or_inherited(space, o, prop) {
+            return Err(NotYet::not_read(
+                format!(
+                    "BlackMarketUpgradeAttributeValueResolver: property {name} on {} was skipped during store decode",
+                    crate::eval::class_path(space, obj)
+                ),
+                NOTE,
+            )
+            .into());
+        }
+        hops += 1;
+        if hops >= 64 {
+            break;
+        }
+        cur = space.heap.get(o).ok().and_then(|x| x.archetype);
+    }
+    Ok(())
+}
+
 /// The upgrade definition's `CachedUpgradeIndex` and its property (loaded first).
 fn cache_field(cx: &mut EvalCx<'_>, upgrade: ObjRef) -> Result<(PropId, i32), AttrError> {
     ensure_loaded(cx, upgrade)?;
-    let space = cx.world.parts().space;
+    let WorldParts { space, defs } = cx.world.parts();
     let p = prop_of(space, upgrade, "CachedUpgradeIndex", "an upgrade definition")?;
+    check_not_skipped(space, defs.as_deref(), upgrade, p, "CachedUpgradeIndex")?;
     match space.read(upgrade, PropAddr::scalar(p))? {
         Value::Int(i) => Ok((p, *i)),
         other => Err(bad(format!(
@@ -181,9 +216,10 @@ fn plan_cache(cx: &mut EvalCx<'_>) -> Result<Option<Vec<(ObjRef, PropId, i32)>>,
         return Ok(None);
     };
     ensure_loaded(cx, definition)?;
-    let space = cx.world.parts().space;
+    let WorldParts { space, defs } = cx.world.parts();
     let p = prop_of(space, definition, "BlackMarketUpgrades", "the globals definition")?;
     declared_array(space, p, Element::Object, "the globals definition's BlackMarketUpgrades")?;
+    check_not_skipped(space, defs.as_deref(), definition, p, "BlackMarketUpgrades")?;
     let list = match required(cx, definition, "BlackMarketUpgrades")? {
         Value::Array(items) => items,
         other => {
@@ -215,9 +251,14 @@ fn plan_cache(cx: &mut EvalCx<'_>) -> Result<Option<Vec<(ObjRef, PropId, i32)>>,
 }
 
 /// The controller's `BlackMarketUpgrades` (an int array) and its property.
-fn levels(space: &ObjectSpace, controller: ObjRef) -> Result<(PropId, Vec<i32>), AttrError> {
+fn levels(
+    space: &ObjectSpace,
+    defs: Option<&ow_defs::DefStore>,
+    controller: ObjRef,
+) -> Result<(PropId, Vec<i32>), AttrError> {
     let p = prop_of(space, controller, "BlackMarketUpgrades", "the player controller")?;
     declared_array(space, p, Element::Int, "the controller's BlackMarketUpgrades")?;
+    check_not_skipped(space, defs, controller, p, "BlackMarketUpgrades")?;
     let items = match space.read(controller, PropAddr::scalar(p))? {
         Value::Array(items) => items.clone(),
         other => {
@@ -255,6 +296,13 @@ fn native(cx: &mut EvalCx<'_>, resolver: ObjRef, context: ObjRef) -> Result<f32,
     // Step 1, read only.
     let controller = accepted(cx.world.parts().space, context)?;
     // Step 2: the index, and the cache assignments it needs.
+    ensure_loaded(cx, resolver)?;
+    {
+        let WorldParts { space, defs } = cx.world.parts();
+        if let Some(p) = space.prop(space.heap.get(resolver)?.class, "AssociatedBlackMarketUpgrade") {
+            check_not_skipped(space, defs.as_deref(), resolver, p, "AssociatedBlackMarketUpgrade")?;
+        }
+    }
     let Some(upgrade) = object(
         "AssociatedBlackMarketUpgrade",
         &required(cx, resolver, "AssociatedBlackMarketUpgrade")?,
@@ -285,12 +333,12 @@ fn native(cx: &mut EvalCx<'_>, resolver: ObjRef, context: ObjRef) -> Result<f32,
     let growth = if controller && index != COLD {
         let at = usize::try_from(index)
             .map_err(|_| bad(format!("CachedUpgradeIndex {index} is below -1")))?;
-        let space = cx.world.parts().space;
+        let WorldParts { space, defs } = cx.world.parts();
         if stand_in(space, context)? {
             // The controller holds no properties: its array cannot be grown (nor read). Refused before any write.
             return Err(NotYet::not_ported(ARRAY_WRITE, NOTE).into());
         }
-        let (p, items) = levels(space, context)?;
+        let (p, items) = levels(space, defs.as_deref(), context)?;
         if items.len() > at {
             Some((p, None, items[at]))
         } else {

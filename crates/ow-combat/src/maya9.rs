@@ -1,4 +1,4 @@
-//! Owner: lane IMPL-MAYA9-NATIVES (decision 2026-11-26-39; entry evaluation, resolver setup, FFlag setters, and
+//! Owner: lane IMPL-MAYA9-NATIVES (decision 2026-11-26-39; entry evaluation, resolver setup, flag setters, and
 //! playthrough balance modifier application completed by lane IMPL-LOOT-MAYA9-EQUIP-LOCALIZE-AND-BMU-GAPS, decision
 //! 2026-12-05-117). Two static natives `maya:8`'s class defaults reach, in `ParityMode::Off`. AI-assisted (Antigravity).
 //!
@@ -97,7 +97,7 @@ fn resident(vm: &Vm, o: ObjRef) -> Result<(), VmError> {
     Ok(())
 }
 
-fn is_a(vm: &Vm, o: ObjRef, path: &str) -> Result<bool, VmError> {
+fn is_a(vm: &Vm, o: ObjRef, path: &str, what: &str) -> Result<bool, VmError> {
     let mut cursor = Some(vm.space.heap.get(o)?.class);
     let mut steps = 0;
     while let Some(c) = cursor.filter(|_| steps < 256) {
@@ -108,9 +108,44 @@ fn is_a(vm: &Vm, o: ObjRef, path: &str) -> Result<bool, VmError> {
         if l.path().as_str().eq_ignore_ascii_case(path) {
             return Ok(true);
         }
+        if !l.is_defined() {
+            return Err(NotYet::layer_absent(
+                format!("{what}: class {} is not defined (ancestry cannot be resolved)", l.path().as_str()),
+                "ow-defs",
+                GAPS_RECORD,
+            )
+            .into());
+        }
         cursor = l.super_class();
     }
     Ok(false)
+}
+
+fn is_skipped_chain(vm: &Vm, o: ObjRef, prop: PropId) -> bool {
+    let mut cur = Some(o);
+    let mut hops = 0usize;
+    while let Some(at) = cur {
+        if vm.defs.is_skipped_or_inherited(&vm.space, at, prop) {
+            return true;
+        }
+        hops += 1;
+        if hops >= 64 {
+            break;
+        }
+        cur = vm.space.heap.get(at).ok().and_then(|x| x.archetype);
+    }
+    false
+}
+
+fn check_not_skipped(vm: &Vm, o: ObjRef, prop: PropId, name: &str, what: &str) -> Result<(), VmError> {
+    if is_skipped_chain(vm, o, prop) {
+        return Err(NotYet::not_read(
+            format!("{what}: {name} on {} was skipped when decoded", crate::combat_music::path(vm, o)),
+            GAPS_RECORD,
+        )
+        .into());
+    }
+    Ok(())
 }
 
 fn exact_class_is(vm: &Vm, o: ObjRef, path: &str) -> Result<bool, VmError> {
@@ -136,6 +171,7 @@ fn scalar_prop(
 
 fn scalar_int(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<i32, VmError> {
     let p = scalar_prop(vm, o, name, "int", |k| matches!(k, PropKind::Int), what)?;
+    check_not_skipped(vm, o, p, name, what)?;
     match vm.space.read(o, PropAddr::scalar(p))? {
         Value::Int(i) => Ok(*i),
         other => Err(bad(what, format!("{name} holds {}, not an int", other.kind_name()))),
@@ -151,6 +187,7 @@ fn optional_scalar_int(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<Opt
         Some(d) if d.array_dim == 1 && matches!(d.kind, PropKind::Int) => {}
         other => return Err(bad(what, format!("{name} is declared as {other:?}, not a scalar int"))),
     }
+    check_not_skipped(vm, o, p, name, what)?;
     match vm.space.read(o, PropAddr::scalar(p))? {
         Value::Int(i) => Ok(Some(*i)),
         other => Err(bad(what, format!("{name} holds {}, not an int", other.kind_name()))),
@@ -159,6 +196,7 @@ fn optional_scalar_int(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<Opt
 
 fn scalar_object(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<Option<ObjRef>, VmError> {
     let p = scalar_prop(vm, o, name, "object", |k| matches!(k, PropKind::Object { .. }), what)?;
+    check_not_skipped(vm, o, p, name, what)?;
     match vm.space.read(o, PropAddr::scalar(p))? {
         Value::Object(r) => Ok(*r),
         other => Err(bad(what, format!("{name} holds {}, not an object", other.kind_name()))),
@@ -174,6 +212,7 @@ fn optional_scalar_object(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<
         Some(d) if d.array_dim == 1 && matches!(d.kind, PropKind::Object { .. }) => {}
         other => return Err(bad(what, format!("{name} is declared as {other:?}, not a scalar object"))),
     }
+    check_not_skipped(vm, o, p, name, what)?;
     match vm.space.read(o, PropAddr::scalar(p))? {
         Value::Object(r) => Ok(*r),
         other => Err(bad(what, format!("{name} holds {}, not an object", other.kind_name()))),
@@ -189,6 +228,7 @@ fn object_array(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<(PropId, V
         |k| matches!(k, PropKind::Array(inner) if matches!(**inner, PropKind::Object { .. })),
         what,
     )?;
+    check_not_skipped(vm, o, p, name, what)?;
     let v = vm.space.read(o, PropAddr::scalar(p))?;
     let items = v.elements().ok_or_else(|| bad(what, format!("{name} holds {}, not an array", v.kind_name())))?;
     let mut out = Vec::with_capacity(items.len());
@@ -222,6 +262,7 @@ fn struct_array(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<(PropId, S
         },
         other => return Err(bad(what, format!("{name} is declared as {other:?}, not a scalar array of structs"))),
     };
+    check_not_skipped(vm, o, p, name, what)?;
     let v = vm.space.read(o, PropAddr::scalar(p))?;
     let items = v.elements().ok_or_else(|| bad(what, format!("{name} holds {}, not an array", v.kind_name())))?;
     Ok((p, sid, items.to_vec()))
@@ -311,20 +352,20 @@ enum ResolverKind {
 }
 
 fn classify_resolver(vm: &Vm, resolver: ObjRef) -> Result<ResolverKind, VmError> {
-    if is_a(vm, resolver, FLAG_RESOLVER_RULE_ENGINE)? {
+    if is_a(vm, resolver, FLAG_RESOLVER_RULE_ENGINE, WHAT_FLAG)? {
         Ok(ResolverKind::RuleEngine)
-    } else if is_a(vm, resolver, FLAG_RESOLVER_OBJECT_PROP)? {
+    } else if is_a(vm, resolver, FLAG_RESOLVER_OBJECT_PROP, WHAT_FLAG)? {
         Ok(ResolverKind::ObjectProperty)
-    } else if is_a(vm, resolver, FLAG_RESOLVER_OBJECT_FUNC)? {
+    } else if is_a(vm, resolver, FLAG_RESOLVER_OBJECT_FUNC, WHAT_FLAG)? {
         Ok(ResolverKind::ObjectFunction)
-    } else if is_a(vm, resolver, FLAG_RESOLVER_FROM_CONTEXT)? {
+    } else if is_a(vm, resolver, FLAG_RESOLVER_FROM_CONTEXT, WHAT_FLAG)? {
         Ok(ResolverKind::FromContext)
-    } else if is_a(vm, resolver, FLAG_RESOLVER_MULTIPLE)?
-        || is_a(vm, resolver, FLAG_RESOLVER_TRANSFORMED)?
+    } else if is_a(vm, resolver, FLAG_RESOLVER_MULTIPLE, WHAT_FLAG)?
+        || is_a(vm, resolver, FLAG_RESOLVER_TRANSFORMED, WHAT_FLAG)?
         || exact_class_is(vm, resolver, FLAG_RESOLVER_BASE)?
     {
         Ok(ResolverKind::NoOp)
-    } else if is_a(vm, resolver, FLAG_RESOLVER_BASE)? {
+    } else if is_a(vm, resolver, FLAG_RESOLVER_BASE, WHAT_FLAG)? {
         Err(NotYet::not_ported(
             format!("{WHAT_FLAG}: unknown FlagValueResolver subclass {}", crate::combat_music::path(vm, resolver)),
             GAPS_RECORD,
@@ -362,6 +403,7 @@ fn world_time_seconds(vm: &Vm) -> Result<f32, VmError> {
                     Some(d) if d.array_dim == 1 && matches!(d.kind, PropKind::Float) => {}
                     other => return Err(bad(WHAT_FLAG, format!("WorldInfo.TimeSeconds is declared as {other:?}, not a scalar float"))),
                 }
+                check_not_skipped(vm, wi, p, "TimeSeconds", WHAT_FLAG)?;
                 if let Value::Float(t) = vm.space.read(wi, PropAddr::scalar(p))? {
                     return finite_f32(WHAT_FLAG, "WorldInfo.TimeSeconds", *t);
                 }
@@ -427,21 +469,23 @@ fn implements_flag_provider(vm: &Vm, obj: ObjRef) -> Result<bool, VmError> {
 /// Resolves the `IFlagProvider` / `RuleEngine` from `resolved_ctx` (`NATIVE_LOOT_MAYA9_EQUIP_LOCALIZE_AND_BMU_GAPS.md`
 /// section 3.1, UNVERIFIED in game).
 fn resolve_rule_engine_provider(vm: &Vm, resolved_ctx: ObjRef) -> Result<Option<ObjRef>, VmError> {
-    resident(vm, resolved_ctx)?;
-    if is_a(vm, resolved_ctx, RULE_ENGINE)? || implements_flag_provider(vm, resolved_ctx)? {
+    if is_a(vm, resolved_ctx, RULE_ENGINE, WHAT_FLAG)? || implements_flag_provider(vm, resolved_ctx)? {
+        resident(vm, resolved_ctx)?;
         return Ok(Some(resolved_ctx));
     }
+    resident(vm, resolved_ctx)?;
     if let Some(re) = optional_scalar_object(vm, resolved_ctx, "MyRuleEngine", WHAT_FLAG)? {
         resident(vm, re)?;
         return Ok(Some(re));
     }
-    if is_a(vm, resolved_ctx, "Engine.Pawn")?
+    if is_a(vm, resolved_ctx, "Engine.Pawn", WHAT_FLAG)?
         && let Some(ctrl) = optional_scalar_object(vm, resolved_ctx, "Controller", WHAT_FLAG)?
     {
-        resident(vm, ctrl)?;
-        if is_a(vm, ctrl, RULE_ENGINE)? || implements_flag_provider(vm, ctrl)? {
+        if is_a(vm, ctrl, RULE_ENGINE, WHAT_FLAG)? || implements_flag_provider(vm, ctrl)? {
+            resident(vm, ctrl)?;
             return Ok(Some(ctrl));
         }
+        resident(vm, ctrl)?;
         if let Some(re) = optional_scalar_object(vm, ctrl, "MyRuleEngine", WHAT_FLAG)? {
             resident(vm, re)?;
             return Ok(Some(re));
@@ -450,10 +494,10 @@ fn resolve_rule_engine_provider(vm: &Vm, resolved_ctx: ObjRef) -> Result<Option<
     Ok(None)
 }
 
-/// Applies `FFlag.SetValue(val, bResetTimer = false)` or `FFlag.SetValueForDuration(dur)` in place on an `Object.Flag`
-/// struct value (supporting both canonical `Value`/`Raised`/`Lowered`/`RaisedTime`/`LoweredTime`/`Duration` and
+/// Applies `SetValue(val, bResetTimer = false)` or `SetValueForDuration(dur)` in place on an `Object.Flag` struct
+/// value (supporting both canonical `Value`/`Raised`/`Lowered`/`RaisedTime`/`LoweredTime`/`Duration` and
 /// `bValue`/`bChangedToTrue`/`bChangedToFalse`/`LastTrueTime`/`LastFalseTime`/`Duration` field spellings).
-fn apply_fflag_mutation(vm: &Vm, flag_struct: &mut Value, op: FlagSet, now: f32) -> Result<(), VmError> {
+fn apply_flag_mutation(vm: &Vm, flag_struct: &mut Value, op: FlagSet, now: f32) -> Result<(), VmError> {
     let read_flag_bool = |vm: &Vm, v: &Value, primary: &str, alias: &str| -> Result<(usize, bool, bool), VmError> {
         let (idx, decl, val) = match optional_struct_field(vm, v, primary, WHAT_FLAG)? {
             Some(found) => found,
@@ -462,7 +506,7 @@ fn apply_fflag_mutation(vm: &Vm, flag_struct: &mut Value, op: FlagSet, now: f32)
         match (&decl.kind, val) {
             (PropKind::Byte { .. } | PropKind::ByteAttribute { .. }, Value::Byte(b)) => Ok((idx, true, *b != 0)),
             (PropKind::Bool, Value::Bool(b)) => Ok((idx, false, *b)),
-            _ => Err(bad(WHAT_FLAG, format!("FFlag.{primary} holds {}, expected byte or bool", val.kind_name()))),
+            _ => Err(bad(WHAT_FLAG, format!("Object.Flag.{primary} holds {}, expected byte or bool", val.kind_name()))),
         }
     };
     let read_flag_float_idx = |vm: &Vm, v: &Value, primary: &str, alias: &str| -> Result<usize, VmError> {
@@ -471,7 +515,7 @@ fn apply_fflag_mutation(vm: &Vm, flag_struct: &mut Value, op: FlagSet, now: f32)
             None => struct_field(vm, v, alias, WHAT_FLAG)?,
         };
         if !matches!(decl.kind, PropKind::Float) || !matches!(val, Value::Float(_)) {
-            return Err(bad(WHAT_FLAG, format!("FFlag.{primary} is not a scalar float")));
+            return Err(bad(WHAT_FLAG, format!("Object.Flag.{primary} is not a scalar float")));
         }
         Ok(idx)
     };
@@ -486,7 +530,7 @@ fn apply_fflag_mutation(vm: &Vm, flag_struct: &mut Value, op: FlagSet, now: f32)
     let mk = |is_byte: bool, b: bool| if is_byte { Value::Byte(u8::from(b)) } else { Value::Bool(b) };
     let fields = &mut flag_struct
         .struct_mut()
-        .ok_or_else(|| bad(WHAT_FLAG, "FFlag is not a struct"))?
+        .ok_or_else(|| bad(WHAT_FLAG, "Object.Flag value is not a struct"))?
         .fields;
 
     match op {
@@ -570,20 +614,20 @@ fn rule_engine_set_flag(vm: &mut Vm, provider: ObjRef, flag_def: ObjRef, op: Fla
     let idx = rule_engine_add_flag(vm, provider, flag_def)?;
     let (p_flags, _, mut entries) = struct_array(vm, provider, "DynamicFlags", WHAT_FLAG)?;
     let entry = entries.get_mut(idx).ok_or_else(|| bad(WHAT_FLAG, "DynamicFlags entry index out of bounds"))?;
-    // DynamicFlags entries either wrap `DynamicFlag` (RuleEngine.DynamicFlagInstanceData) or are `FFlag` directly.
+    // DynamicFlags entries either wrap `DynamicFlag` (RuleEngine.DynamicFlagInstanceData) or are `Object.Flag` directly.
     if let Some((df_idx, _, _)) = optional_struct_field(vm, entry, "DynamicFlag", WHAT_FLAG)? {
         let mut updated_flag = entry
             .as_struct()
             .and_then(|s| s.fields.get(df_idx))
             .cloned()
             .ok_or_else(|| bad(WHAT_FLAG, "DynamicFlag slot out of bounds"))?;
-        apply_fflag_mutation(vm, &mut updated_flag, op, now)?;
+        apply_flag_mutation(vm, &mut updated_flag, op, now)?;
         entry
             .struct_mut()
             .ok_or_else(|| bad(WHAT_FLAG, "DynamicFlags entry is not a struct"))?
             .fields[df_idx] = updated_flag;
     } else {
-        apply_fflag_mutation(vm, entry, op, now)?;
+        apply_flag_mutation(vm, entry, op, now)?;
     }
     let arr_val = Value::array(entries);
     vm.space
@@ -603,17 +647,17 @@ fn preflight_flag_resolver(
     if !visited.insert(flag_def) {
         return Err(bad(WHAT_FLAG, "cyclic FromContextFlagValueResolver chain"));
     }
-    resident(vm, resolver)?;
     let kind = classify_resolver(vm, resolver)?;
     match kind {
         ResolverKind::ObjectFunction => {
             return Err(NotYet::not_ported(
-                format!("{WHAT_FLAG}: ObjectFunctionFlagValueResolver by-reference FFlag setter is not ported"),
+                format!("{WHAT_FLAG}: ObjectFunctionFlagValueResolver by-reference flag setter is not ported"),
                 GAPS_RECORD,
             )
             .into());
         }
         ResolverKind::FromContext => {
+            resident(vm, resolver)?;
             if let Some(inner_flag) = optional_scalar_object(vm, resolver, "InnerFlag", WHAT_FLAG)? {
                 resident(vm, inner_flag)?;
                 if let Some(chain) = optional_object_array(vm, resolver, "ContextResolverChain", WHAT_FLAG)? {
@@ -626,7 +670,10 @@ fn preflight_flag_resolver(
                 }
             }
         }
-        ResolverKind::NoOp | ResolverKind::RuleEngine | ResolverKind::ObjectProperty => {}
+        ResolverKind::ObjectProperty => {
+            resident(vm, resolver)?;
+        }
+        ResolverKind::NoOp | ResolverKind::RuleEngine => {}
     }
     Ok(kind)
 }
@@ -662,7 +709,6 @@ fn set_flag_on_value_resolver(
         return Err(bad(WHAT_FLAG, "cyclic FromContextFlagValueResolver chain"));
     }
     resident(vm, flag_def)?;
-    resident(vm, resolver)?;
     let kind = classify_resolver(vm, resolver)?;
     match kind {
         ResolverKind::NoOp => Ok(()),
@@ -673,6 +719,7 @@ fn set_flag_on_value_resolver(
             Ok(())
         }
         ResolverKind::ObjectProperty => {
+            resident(vm, resolver)?;
             let prop_name = {
                 let p = scalar_prop(
                     vm,
@@ -682,6 +729,7 @@ fn set_flag_on_value_resolver(
                     |k| matches!(k, PropKind::Name | PropKind::Str),
                     WHAT_FLAG,
                 )?;
+                check_not_skipped(vm, resolver, p, "PropertyName", WHAT_FLAG)?;
                 match vm.space.read(resolver, PropAddr::scalar(p))? {
                     Value::Name(id) => vm.space.names.text(*id).into_owned(),
                     Value::Str(s) => s.to_string(),
@@ -691,6 +739,7 @@ fn set_flag_on_value_resolver(
             if prop_name.is_empty() || prop_name.eq_ignore_ascii_case("None") {
                 return Ok(());
             }
+            resident(vm, resolved_ctx)?;
             let prop = scalar_prop(
                 vm,
                 resolved_ctx,
@@ -699,8 +748,9 @@ fn set_flag_on_value_resolver(
                 |k| matches!(k, PropKind::Struct(_)),
                 WHAT_FLAG,
             )?;
+            check_not_skipped(vm, resolved_ctx, prop, &prop_name, WHAT_FLAG)?;
             let mut flag_val = vm.space.read(resolved_ctx, PropAddr::scalar(prop))?.clone();
-            apply_fflag_mutation(vm, &mut flag_val, op, now)?;
+            apply_flag_mutation(vm, &mut flag_val, op, now)?;
             vm.space
                 .heap
                 .check_write_in(&vm.space.classes, resolved_ctx, PropAddr::scalar(prop), &[], &flag_val)
@@ -709,6 +759,7 @@ fn set_flag_on_value_resolver(
             Ok(())
         }
         ResolverKind::FromContext => {
+            resident(vm, resolver)?;
             let Some(inner_flag) = optional_scalar_object(vm, resolver, "InnerFlag", WHAT_FLAG)? else {
                 return Ok(());
             };
@@ -728,7 +779,7 @@ fn set_flag_on_value_resolver(
             set_flag_on_value_resolver(vm, inner_flag, inner_resolver, inner_ctx, op, now, visited_flags)
         }
         ResolverKind::ObjectFunction => Err(NotYet::not_ported(
-            format!("{WHAT_FLAG}: ObjectFunctionFlagValueResolver by-reference FFlag setter is not ported"),
+            format!("{WHAT_FLAG}: ObjectFunctionFlagValueResolver by-reference flag setter is not ported"),
             GAPS_RECORD,
         )
         .into()),
@@ -741,9 +792,10 @@ pub fn apply_flag_initialization(c: &mut NativeCall<'_>) -> Result<Value, VmErro
     if !matches!(&declared, Some(PropKind::Array(inner)) if matches!(**inner, PropKind::Struct(_))) {
         return Err(bad(WHAT_FLAG, "FlagsToSet is not declared as an array of a struct"));
     }
-    // A skipped source array (module documentation): asked of the store's mark, before the value is trusted.
+    // A skipped source array (module documentation): asked of the store's mark across cooked and runtime archetypes,
+    // before the value is trusted.
     if let Some((owner, at)) = c.arg_property(0)
-        && c.vm.defs.is_skipped(&c.vm.space, owner, at.prop)
+        && is_skipped_chain(c.vm, owner, at.prop)
     {
         return Err(NotYet::layer_absent(FLAG_SKIPPED, FLAG_SKIPPED_LAYER, RECORD).into());
     }
@@ -912,10 +964,10 @@ pub fn apply_playthrough_effects(c: &mut NativeCall<'_>) -> Result<Value, VmErro
     let Some(gri) = scalar_object(c.vm, world, "GRI", WHAT_PT)? else {
         return Ok(Value::None);
     };
-    resident(c.vm, gri)?;
-    if !is_a(c.vm, gri, WILLOW_GRI)? {
+    if !is_a(c.vm, gri, WILLOW_GRI, WHAT_PT)? {
         return Ok(Value::None);
     }
+    resident(c.vm, gri)?;
     let playthrough = scalar_int(c.vm, gri, "CurrentPlaythrough", WHAT_PT)?;
     if playthrough <= 1 {
         return Ok(Value::None);

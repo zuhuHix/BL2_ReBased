@@ -31,7 +31,7 @@ use ow_vm::api::{NativeCall, Vm};
 use ow_vm::error::VmError;
 use ow_world::actors::Actors;
 
-use crate::combat_music::{bad, is_a};
+use crate::combat_music::bad;
 use crate::hit::bind_fn;
 
 /// The record of the rules.
@@ -78,6 +78,50 @@ fn resident(vm: &Vm, o: ObjRef) -> Result<(), VmError> {
     Ok(())
 }
 
+fn is_a(vm: &Vm, o: ObjRef, wanted: &str, what: &str) -> Result<bool, VmError> {
+    let mut cursor = Some(vm.space.heap.get(o)?.class);
+    let mut steps = 0usize;
+    while let Some(c) = cursor.filter(|_| steps < 256) {
+        steps += 1;
+        let Some(l) = vm.space.classes.get_layout(c) else {
+            return Ok(false);
+        };
+        if l.path().as_str().eq_ignore_ascii_case(wanted) {
+            return Ok(true);
+        }
+        if !l.is_defined() {
+            return Err(NotYet::layer_absent(
+                format!("{what}: class {} is not defined (ancestry cannot be resolved)", l.path().as_str()),
+                "ow-defs",
+                GAPS_RECORD,
+            )
+            .into());
+        }
+        cursor = l.super_class();
+    }
+    Ok(false)
+}
+
+fn check_not_skipped(vm: &Vm, o: ObjRef, prop: PropId, name: &str, what: &str) -> Result<(), VmError> {
+    let mut cur = Some(o);
+    let mut hops = 0usize;
+    while let Some(at) = cur {
+        if vm.defs.is_skipped_or_inherited(&vm.space, at, prop) {
+            return Err(NotYet::not_read(
+                format!("{what}: {name} on {} was skipped when decoded", crate::combat_music::path(vm, o)),
+                GAPS_RECORD,
+            )
+            .into());
+        }
+        hops += 1;
+        if hops >= 64 {
+            break;
+        }
+        cur = vm.space.heap.get(at).ok().and_then(|x| x.archetype);
+    }
+    Ok(())
+}
+
 fn scalar_prop(vm: &Vm, o: ObjRef, name: &str, want: &str, fits: fn(&PropKind) -> bool, what: &str) -> Result<PropId, VmError> {
     let class = vm.space.heap.get(o)?.class;
     let p = vm.space.prop(class, name).ok_or_else(|| bad(what, format!("declares no {name}")))?;
@@ -89,6 +133,7 @@ fn scalar_prop(vm: &Vm, o: ObjRef, name: &str, want: &str, fits: fn(&PropKind) -
 
 fn scalar_int(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<i32, VmError> {
     let p = scalar_prop(vm, o, name, "int", |k| matches!(k, PropKind::Int), what)?;
+    check_not_skipped(vm, o, p, name, what)?;
     match vm.space.read(o, PropAddr::scalar(p))? {
         Value::Int(i) => Ok(*i),
         other => Err(bad(what, format!("{name} holds {}, not an int", other.kind_name()))),
@@ -97,6 +142,7 @@ fn scalar_int(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<i32, VmError
 
 fn scalar_object(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<Option<ObjRef>, VmError> {
     let p = scalar_prop(vm, o, name, "object", |k| matches!(k, PropKind::Object { .. }), what)?;
+    check_not_skipped(vm, o, p, name, what)?;
     match vm.space.read(o, PropAddr::scalar(p))? {
         Value::Object(r) => Ok(*r),
         other => Err(bad(what, format!("{name} holds {}, not an object", other.kind_name()))),
@@ -112,6 +158,7 @@ fn optional_scalar_object(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<
         Some(d) if d.array_dim == 1 && matches!(d.kind, PropKind::Object { .. }) => {}
         other => return Err(bad(what, format!("{name} is declared as {other:?}, not a scalar object"))),
     }
+    check_not_skipped(vm, o, p, name, what)?;
     match vm.space.read(o, PropAddr::scalar(p))? {
         Value::Object(r) => Ok(*r),
         other => Err(bad(what, format!("{name} holds {}, not an object", other.kind_name()))),
@@ -135,23 +182,23 @@ fn player_pawn_exp_level(vm: &Vm, pawn: ObjRef) -> Result<i32, VmError> {
     let Some(pri) = pri else {
         return Ok(0);
     };
-    resident(vm, pri)?;
-    if !is_a(vm, pri, WILLOW_PRI)? {
+    if !is_a(vm, pri, WILLOW_PRI, WHAT_GET)? {
         return Ok(0);
     }
+    resident(vm, pri)?;
     scalar_int(vm, pri, "ExpLevel", WHAT_GET)
 }
 
 /// Core Off rule for `GetGameStageForSpawnedInventory()` (module documentation). Strictly read-only and load-free.
 pub fn get_game_stage_for_spawned_inventory(vm: &Vm, pawn: ObjRef) -> Result<i32, VmError> {
-    resident(vm, pawn)?;
-    if !is_a(vm, pawn, WILLOW_PAWN)? {
+    if !is_a(vm, pawn, WILLOW_PAWN, WHAT_GET)? {
         return Err(bad(WHAT_GET, "receiver is not a WillowPawn"));
     }
-    if is_a(vm, pawn, WILLOW_AI_PAWN)? {
+    resident(vm, pawn)?;
+    if is_a(vm, pawn, WILLOW_AI_PAWN, WHAT_GET)? {
         return scalar_int(vm, pawn, "GameStageForSpawnedInventory", WHAT_GET);
     }
-    if is_a(vm, pawn, WILLOW_PLAYER_PAWN)? {
+    if is_a(vm, pawn, WILLOW_PLAYER_PAWN, WHAT_GET)? {
         let info = match vm.service::<Actors>() {
             Some(a) => a.try_borrow().map_err(|_| VmError::ServiceBorrowed("Actors"))?.world_info(),
             None => None,
@@ -159,15 +206,15 @@ pub fn get_game_stage_for_spawned_inventory(vm: &Vm, pawn: ObjRef) -> Result<i32
         if let Some(info) = info {
             resident(vm, info)?;
             if let Some(gri) = scalar_object(vm, info, "GRI", WHAT_GET)? {
-                resident(vm, gri)?;
-                if is_a(vm, gri, WILLOW_GRI)? {
+                if is_a(vm, gri, WILLOW_GRI, WHAT_GET)? {
+                    resident(vm, gri)?;
                     let playthrough = scalar_int(vm, gri, "CurrentPlaythrough", WHAT_GET)?;
-                    // 32-bit signed arithmetic matching C++ (`CurrentPlaythrough + 1 > 2`, excluding i32::MAX overflow).
+                    // 32-bit signed wrap-around arithmetic (`CurrentPlaythrough + 1 > 2`, excluding i32::MAX overflow).
                     if playthrough.wrapping_add(1) > 2
                         && let Some(ctrl) = scalar_object(vm, pawn, "Controller", WHAT_GET)?
                     {
-                        resident(vm, ctrl)?;
-                        if is_a(vm, ctrl, WILLOW_PLAYER_CONTROLLER)? {
+                        if is_a(vm, ctrl, WILLOW_PLAYER_CONTROLLER, WHAT_GET)? {
+                            resident(vm, ctrl)?;
                             let exp_level = player_pawn_exp_level(vm, pawn)?;
                             if exp_level == MAX_POSSIBLE_PLAYER_LEVEL_CAP {
                                 let op_mod = scalar_int(vm, gri, "OverpowerLevelModifier", WHAT_GET)?;
@@ -184,13 +231,13 @@ pub fn get_game_stage_for_spawned_inventory(vm: &Vm, pawn: ObjRef) -> Result<i32
 
 /// Core Off rule for `SetGameStageForSpawnedInventory(NewGameStage)` (module documentation). Write-free preflight.
 pub fn set_game_stage_for_spawned_inventory(vm: &mut Vm, pawn: ObjRef, new_stage: i32) -> Result<(), VmError> {
-    resident(vm, pawn)?;
-    if !is_a(vm, pawn, WILLOW_PAWN)? {
+    if !is_a(vm, pawn, WILLOW_PAWN, WHAT_SET)? {
         return Err(bad(WHAT_SET, "receiver is not a WillowPawn"));
     }
-    if !is_a(vm, pawn, WILLOW_AI_PAWN)? {
+    if !is_a(vm, pawn, WILLOW_AI_PAWN, WHAT_SET)? {
         return Ok(());
     }
+    resident(vm, pawn)?;
     let prop = scalar_prop(vm, pawn, "GameStageForSpawnedInventory", "int", |k| matches!(k, PropKind::Int), WHAT_SET)?;
     let clamped = if new_stage < 2 { 1 } else { new_stage };
     let val = Value::Int(clamped);

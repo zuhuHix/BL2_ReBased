@@ -56,6 +56,15 @@ fn package() -> Vec<u8> {
     let normal = { let v = with_none(&t, empty()); t.p.add_export(plain, "DmgType_Normal", v) };
     let shock = { let v = with_none(&t, empty()); t.p.add_export(plain, "DmgType_Shock", v) };
     let mut v = empty();
+    v.extend(t.p.tag("DefaultDamageTypeDefinition", "DelegateProperty", &[0; 12]));
+    let v = with_none(&t, v);
+    let ty_skipped = t.p.add_export(weapon_type, "WT_Skipped", v);
+    let v = with_none(&t, empty());
+    t.p.add_export_with(ow_package::testkit::Export {
+        archetype: ty_skipped,
+        ..ow_package::testkit::Export::new(weapon_type, "WT_SkippedChild", v)
+    });
+    let mut v = empty();
     v.extend(t.p.object_tag("DefaultDamageTypeDefinition", normal));
     let v = with_none(&t, v);
     let ty = t.p.add_export(weapon_type, "WT_Toy", v);
@@ -355,5 +364,56 @@ fn reference_does_not_answer_through_the_binding() {
             }
             other => panic!("{case}: expected the unbound-native error, got {other:?}"),
         }
+    }
+}
+
+/// Direct, cooked-archetype-inherited, and runtime-archetype-inherited decode-skipped damage-type properties refuse
+/// write-free with `NotYet::not_read`.
+#[test]
+fn skipped_damage_type_property_refuses_write_free() {
+    let mut x = packed(ParityMode::Off);
+    let direct = x.vm.defs.find(&mut x.vm.space, &ObjectPath::parse("WillowGame.WT_Skipped").unwrap()).unwrap().unwrap();
+    x.vm.defs.ensure_loaded(&mut x.vm.space, direct).unwrap();
+    let cooked_child = x
+        .vm
+        .defs
+        .find(&mut x.vm.space, &ObjectPath::parse("WillowGame.WT_SkippedChild").unwrap())
+        .unwrap()
+        .unwrap();
+    x.vm.defs.ensure_loaded(&mut x.vm.space, cooked_child).unwrap();
+    let cls = x.vm.space.heap.get(direct).unwrap().class;
+    let runtime_child = x
+        .vm
+        .space
+        .alloc(cls, "WT_RuntimeChild", None, ow_object::heap::Origin::Runtime)
+        .unwrap();
+    x.vm.space.heap.get_mut(runtime_child).unwrap().archetype = Some(direct);
+
+    for (label, wt) in [
+        ("direct", direct),
+        ("cooked archetype", cooked_child),
+        ("runtime archetype", runtime_child),
+    ] {
+        let data = package_data(&mut x, &[("WeaponTypeDefinition", Some(wt))]);
+        let before = (
+            x.vm.space.heap.committed_writes(),
+            x.vm.rng.draws(),
+            x.vm.defs.load_transitions(),
+            x.vm.class_code_loads(),
+        );
+        match call(&mut x, data) {
+            Err(VmError::NotYet(n)) => assert_eq!(n.missing, Missing::NotRead, "{label}: {n}"),
+            other => panic!("{label}: expected NotRead, got {other:?}"),
+        }
+        assert_eq!(
+            (
+                x.vm.space.heap.committed_writes(),
+                x.vm.rng.draws(),
+                x.vm.defs.load_transitions(),
+                x.vm.class_code_loads(),
+            ),
+            before,
+            "{label}: write-free"
+        );
     }
 }

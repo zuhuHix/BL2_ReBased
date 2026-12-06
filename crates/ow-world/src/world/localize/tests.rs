@@ -217,7 +217,7 @@ fn native_int_rules_literal_keys_duplicates_quotes_escapes_continuations_and_per
     f.file(2, "ToyText.int", content);
     let mut b = f.backend();
 
-    // Literal FName key matching: Key[0] does NOT match "Key" and DOES match "Key[0]".
+    // Literal key matching: Key[0] does NOT match "Key" and DOES match "Key[0]".
     assert_eq!(b.get("ToySection", "Key", "ToyText").unwrap(), "?INT?ToyText.ToySection.Key?");
     assert_eq!(b.get("ToySection", "Key[0]", "ToyText").unwrap(), "LiteralArrayVal");
     assert_eq!(b.get("ToySection", "key[0]", "ToyText").unwrap(), "LiteralArrayVal");
