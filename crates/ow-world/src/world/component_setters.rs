@@ -24,6 +24,10 @@ use ow_vm::error::VmError;
 
 /// The record the setters follow.
 pub const RECORD: &str = "docs/verification/NATIVE_ATTACH_MESH_TO_PICKUP.md";
+/// The absent layer named when an owner handle is not preloaded (NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md §6).
+pub const DEFS_LAYER: &str = "ow-defs (the owner must be preloaded; a load is a write)";
+/// The absent layer named for deferred reattach / scene proxy refresh (NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md §2).
+pub const SCENE_RENDER_LAYER: &str = "scene/render layer";
 /// The deferred reattach's two refusals.
 pub const REATTACH_OWNER: &str = "the deferred reattach: the owner's component update";
 pub const REATTACH_SCENE: &str = "the deferred reattach: the component's detach and reattach";
@@ -48,13 +52,28 @@ pub struct Slots<'a> {
     pub overrides: &'a [(&'a str, Value)],
 }
 
+/// Returns typed `NotYet::not_read` when declared property `name` on `o` carries an active skipped-decode taint
+/// (`DefStore::is_skipped_or_inherited`, covering direct skips, nested struct/array skips, and inherited un-overridden
+/// archetype/CDO skips while respecting clean overrides). Read-only.
+pub fn check_not_skipped(vm: &Vm, o: ObjRef, name: &str, what: &str, record: &'static str) -> Result<(), VmError> {
+    let class = vm.space.heap.get(o)?.class;
+    let Some(prop) = vm.space.prop(class, name) else {
+        return Ok(());
+    };
+    if vm.defs.is_skipped_or_inherited(&vm.space, o, prop) {
+        return Err(NotYet::not_read(format!("{what}: {name} was skipped during decode"), record).into());
+    }
+    Ok(())
+}
+
 impl<'a> Slots<'a> {
     /// The object as it stands.
     pub fn of(object: ObjRef) -> Slots<'static> {
         Slots { object, overrides: &[] }
     }
 
-    /// The value of `name`: its stand-in, else the object's slot. A class that declares no `name` is a data error.
+    /// The value of `name`: its stand-in, else the object's slot (refusing decode-skipped slots as typed `NotRead`).
+    /// A class that declares no `name` is a data error.
     pub fn required(&self, vm: &Vm, name: &str, what: &str) -> Result<Value, VmError> {
         let class = vm.space.heap.get(self.object)?.class;
         let Some(p) = vm.space.prop(class, name) else {
@@ -63,6 +82,7 @@ impl<'a> Slots<'a> {
         if let Some((_, v)) = self.overrides.iter().find(|(n, _)| *n == name) {
             return Ok(v.clone());
         }
+        check_not_skipped(vm, self.object, name, what, RECORD)?;
         Ok(vm.space.read(self.object, ow_object::ids::PropAddr::scalar(p))?.clone())
     }
 }
@@ -142,10 +162,10 @@ pub fn is_zero(v: &Value, what: &str) -> Result<bool, VmError> {
 /// The deferred reattach's owner rule (NATIVE_ATTACH_MESH_TO_PICKUP.md section 2.1.1, lane IMPL-DEFERRED-REATTACH-OWNER;
 /// UNVERIFIED in game), one rule for every caller:
 /// 1. the owner must be resident (not a store handle, not a stand-in with no slots), else
-///    [`REATTACH_OWNER_NOT_LOADED`] (`NotRead`), with nothing loaded;
+///    [`REATTACH_OWNER_NOT_LOADED`] (`LayerAbsent(DEFS_LAYER)`), with nothing loaded;
 /// 2. its `bStatic`, `bTickIsDisabled` and `bDeleteMe` are read by name from the **instance**, each declared as a bool,
 ///    else a data error naming it;
-/// 3. `bStatic` or `bTickIsDisabled` set, and `bDeleteMe` clear: [`REATTACH_OWNER`] (`NotRead`), whatever the owner's
+/// 3. `bStatic` or `bTickIsDisabled` set, and `bDeleteMe` clear: [`REATTACH_OWNER`] (`LayerAbsent(SCENE_RENDER_LAYER)`), whatever the owner's
 ///    pending-kill and template-object states, which the port does not model here (it refuses on the side where the
 ///    game may update);
 /// 4. otherwise: no refusal, and the caller writes as in the no-owner, no-scene case.
@@ -155,25 +175,25 @@ pub fn owner_rule(vm: &Vm, owner: ObjRef, what: &str) -> Result<(), VmError> {
     let obj = vm.space.heap.get(owner)?;
     let full = u32::try_from(obj.slots.len()).ok() == vm.space.classes.get_layout(obj.class).map(|l| l.slot_count());
     if vm.defs.is_unloaded(&vm.space, owner) || !full {
-        return Err(NotYet::not_read(REATTACH_OWNER_NOT_LOADED, RECORD).into());
+        return Err(NotYet::layer_absent(REATTACH_OWNER_NOT_LOADED, DEFS_LAYER, RECORD).into());
     }
     schemas(vm, owner, &OWNER_FLAGS, what)?;
     let flag = |name: &str| -> Result<bool, VmError> { bool_of(&Slots::of(owner).required(vm, name, what)?, name, what) };
     if (flag("bStatic")? || flag("bTickIsDisabled")?) && !flag("bDeleteMe")? {
-        return Err(NotYet::not_read(REATTACH_OWNER, RECORD).into());
+        return Err(NotYet::layer_absent(REATTACH_OWNER, SCENE_RENDER_LAYER, RECORD).into());
     }
     Ok(())
 }
 
 /// The deferred reattach's preflight: with `Owner` set, the [`owner_rule`]; with none, a `Scene` not zero is
-/// [`REATTACH_SCENE`] (`NotYet { NotRead }`). Reads only; `Owner` is read through the caller's slots, so a template
+/// [`REATTACH_SCENE`] (`NotYet { LayerAbsent }`). Reads only; `Owner` is read through the caller's slots, so a template
 /// plan sees the attach's stand-in.
 pub fn reattach_check(vm: &Vm, c: Slots<'_>, what: &str) -> Result<(), VmError> {
     if let Some(owner) = object_of(&c.required(vm, "Owner", what)?, what)? {
         return owner_rule(vm, owner, what);
     }
     if !is_zero(&c.required(vm, "Scene", what)?, what)? {
-        return Err(NotYet::not_read(REATTACH_SCENE, RECORD).into());
+        return Err(NotYet::layer_absent(REATTACH_SCENE, SCENE_RENDER_LAYER, RECORD).into());
     }
     Ok(())
 }
@@ -268,7 +288,7 @@ pub fn plan_light_environment(vm: &Vm, c: Slots<'_>, new: Option<ObjRef>) -> Res
     } else {
         schemas(vm, o, &[("Scene", Want::Struct)], LIGHT)?;
         if !is_zero(&c.required(vm, "Scene", LIGHT)?, LIGHT)? {
-            return Err(NotYet::not_read(REATTACH_SCENE, RECORD).into());
+            return Err(NotYet::layer_absent(REATTACH_SCENE, SCENE_RENDER_LAYER, RECORD).into());
         }
     }
     schemas(vm, o, &[("PreviousLightEnvironment", Want::Object), ("bNeedsReattach", Want::Bool)], LIGHT)?;
