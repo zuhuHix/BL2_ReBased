@@ -172,24 +172,40 @@ pub enum Native {
 
 /// F1 (the note's section 6): `o`'s `GestaltData` slot is held whole, read as it stands, with no decode and no load.
 pub fn held_whole(vm: &Vm, o: ObjRef, native: Native) -> Result<(), VmError> {
+    held_whole_checked(vm, o, native, true)
+}
+
+/// F1 check with optional skipped-decode refusal: callers that read `o`'s existing `GestaltData` (the fill, which
+/// preserves `GestaltAccessoryList` and `GestaltPartMatricesContainer`, and the copy's source) require a clean slot
+/// (`require_clean = true`), while the copy's destination replaces the entire slot and only needs layout, residency,
+/// and slot-completeness checks (`require_clean = false`).
+fn held_whole_checked(vm: &Vm, o: ObjRef, native: Native, require_clean: bool) -> Result<(), VmError> {
     let x = vm.space.heap.get(o)?;
     let slotless = u32::try_from(x.slots.len()).ok() != vm.space.classes.get_layout(x.class).map(|l| l.slot_count());
     if slotless {
         // F1(i): a store definition holds data it has not decoded. F1(ii): any other slotless object is a stand-in.
+        // Both are host decode/stand-in boundaries (`NotPorted`, NATIVE_GESTALT_AND_ACTOR_TAKE_GAPS.md section 2.1).
         let loaded = vm.defs.is_loaded(&vm.space, o);
         let e = match (native, loaded) {
-            (Native::Build, true) => NotYet::not_read(BUILD_NOT_DECODED, crate::gestalt::BUILD_RECORD),
-            (Native::Init, true) => NotYet::not_read(NOT_DECODED, INIT_RECORD),
-            (Native::Build, false) => NotYet::not_read(STAND_IN, DATA_RECORD),
-            (Native::Init, false) => NotYet::not_read(INIT_STAND_IN, DATA_RECORD),
+            (Native::Build, true) => NotYet::not_ported(BUILD_NOT_DECODED, crate::gestalt::BUILD_RECORD),
+            (Native::Init, true) => NotYet::not_ported(NOT_DECODED, INIT_RECORD),
+            (Native::Build, false) => NotYet::not_ported(STAND_IN, DATA_RECORD),
+            (Native::Init, false) => NotYet::not_ported(INIT_STAND_IN, DATA_RECORD),
         };
         return Err(e.into());
     }
-    let (what, text) = match native {
-        Native::Build => (BUILD, BUILD_MISMATCH),
-        Native::Init => (INIT, INIT_MISMATCH),
+    let (what, text, record) = match native {
+        Native::Build => (BUILD, BUILD_MISMATCH, crate::gestalt::BUILD_RECORD),
+        Native::Init => (INIT, INIT_MISMATCH, INIT_RECORD),
     };
     let p = vm.space.prop(x.class, "GestaltData").ok_or_else(|| bad(what, text))?;
+    if require_clean && vm.defs.is_skipped_or_inherited(&vm.space, o, p) {
+        return Err(NotYet::not_read(
+            format!("{what}: GestaltData was skipped on decode (tainted default)"),
+            record,
+        )
+        .into());
+    }
     let decl = vm.space.classes.decl(p).ok_or_else(|| bad(what, text))?;
     if crate::gestalt::complete(vm, vm.space.read(o, PropAddr::scalar(p))?, &decl.kind, decl.array_dim) {
         Ok(())
@@ -442,7 +458,8 @@ pub struct SlotWrite {
 }
 
 impl SlotWrite {
-    /// The single heap write.
+    /// The single heap write (a whole-slot `ObjectSpace::write` also supersedes any prior skipped-decode taint in
+    /// `DefStore::is_skipped_or_inherited` via the heap's whole-write counter).
     pub fn apply(self, vm: &mut Vm) -> Result<(), VmError> {
         vm.space.write(self.object, PropAddr::scalar(self.prop), self.value)?;
         Ok(())
@@ -462,6 +479,8 @@ fn checked(vm: &Vm, o: ObjRef, p: ow_object::ids::PropId, kind: &PropKind, value
 /// the planned write. Writes, loads and draws nothing.
 pub fn plan_fill(vm: &Vm, c: ObjRef, g: ObjRef, names: &[NameId]) -> Result<SlotWrite, VmError> {
     let (p, kind) = shaped(vm, c, "GestaltData", &CONTAINER, BUILD)?;
+    // `fill_value` clones `c`'s existing `GestaltData` and preserves `GestaltAccessoryList` and
+    // `GestaltPartMatricesContainer` untouched (NATIVE_GESTALT_DATA_LAYER.md section 2), so `c` must be clean.
     held_whole(vm, c, Native::Build)?;
     for (name, shape) in &DEFINITION {
         let (dp, dk) = shaped(vm, g, name, shape, BUILD)?;
@@ -470,18 +489,31 @@ pub fn plan_fill(vm: &Vm, c: ObjRef, g: ObjRef, names: &[NameId]) -> Result<Slot
         }
     }
     if !arrays_decoded(vm, g)? {
-        return Err(NotYet::not_read(ARRAYS_NOT_DECODED, DATA_RECORD).into());
+        return Err(NotYet::not_ported(ARRAYS_NOT_DECODED, DATA_RECORD).into());
+    }
+    for (name, _) in &DEFINITION {
+        let g_class = vm.space.heap.get(g)?.class;
+        if let Some(dp) = vm.space.prop(g_class, name)
+            && vm.defs.is_skipped_or_inherited(&vm.space, g, dp)
+        {
+            return Err(NotYet::not_read(
+                format!("{BUILD}: {name} was skipped on decode (tainted default)"),
+                DATA_RECORD,
+            )
+            .into());
+        }
     }
     let current = vm.space.read(c, PropAddr::scalar(p))?.clone();
     let value = fill_value(vm, &current, g, names)?;
     checked(vm, c, p, &kind, value, BUILD)
 }
 
-/// The copy's check 4 and write plan (module documentation): F1 on `this` then on `from`, then `from`'s value checked
-/// against `this`'s declaration.
+/// The copy's check 4 and write plan (module documentation): F1 on `this` (destination only needs layout, residency,
+/// and slot-completeness checks because the copy replaces all seven members of `GestaltData`) then on `from` (source
+/// must also be free of skipped-decode taint), then `from`'s value checked against `this`'s declaration.
 pub fn plan_copy(vm: &Vm, this: ObjRef, from: ObjRef) -> Result<SlotWrite, VmError> {
-    held_whole(vm, this, Native::Init)?;
-    held_whole(vm, from, Native::Init)?;
+    held_whole_checked(vm, this, Native::Init, false)?;
+    held_whole_checked(vm, from, Native::Init, true)?;
     let class = vm.space.heap.get(this)?.class;
     let p = vm.space.prop(class, "GestaltData").ok_or_else(|| bad(INIT, INIT_MISMATCH))?;
     let kind = vm.space.classes.decl(p).ok_or_else(|| bad(INIT, INIT_MISMATCH))?.kind.clone();
