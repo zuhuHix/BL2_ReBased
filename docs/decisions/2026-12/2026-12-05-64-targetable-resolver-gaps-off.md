@@ -7,11 +7,12 @@ implemented here remains **UNVERIFIED** in the running game (no live `bl-sdk` se
 
 ### Decision
 
-Retire all 10 remaining `NotYet::not_read` behavioral sites in `crates/ow-attr/src/value_resolvers/targetable.rs`
+Retire or reclassify all 10 pre-existing `NotYet::not_read` stops in `crates/ow-attr/src/value_resolvers/targetable.rs`
 (and resolve `WillowVehicle.IsChampion()` in `ow-combat`, which delegates to `is_champion_off`), keeping
-`ParityMode::Reference` 100% untouched (including its `NotRead` stand-in refusals and `NotPorted` writes), adding
-`0 native_shadows()`, and refusing skipped-decode properties (`DefStore::is_skipped_or_inherited`) and undefined
-class stubs in Off with typed `NotYet { NotRead }`:
+`ParityMode::Reference`'s `Targetable_Is_Champion -> 0.0` behavior and `NotPorted` writes intact while reclassifying its
+two out-of-scope stand-in refusals to `NotPorted`, adding `0 native_shadows()`, and keeping decode-skipped property
+guards (`DefStore::is_skipped_or_inherited` on `ValueToResolve`, `BalanceDefinitionState`, and `Champion`) as the only
+remaining `NotYet { NotRead }` refusals in `targetable.rs`:
 
 1. **Complete 37-class `ITargetable.IsChampion()` dispatch (`is_champion_off`):**
    - Replace the `first_native` allowlist and `IS_CHAMPION` `NotRead` with a single 256-capped class-chain walk
@@ -25,19 +26,22 @@ class stubs in Off with typed `NotYet { NotRead }`:
      `WillowGame.AIPawnBalanceDefinition` and `WillowGame.VehicleBalanceDefinition` read scalar bool `Champion`
      (`array_dim == 1`, else `BadData`); all other `Engine.BaseBalanceDefinition` subclasses (including
      `InteractiveObjectBalanceDefinition` and the 6 base/inventory/item/class-mod/weapon balance classes) return
-     `false`; non-`Engine.BaseBalanceDefinition` objects return `BadData`.
+     `false` silently (`ParityMode::Off` deliberately omits the native pure-virtual diagnostic warning on the 6
+     base-body balance classes because `ow-attr` value resolvers carry no log sink); non-`Engine.BaseBalanceDefinition`
+     objects return `BadData`.
 3. **Read-only Off writes (`Targetable::storage`):**
    - In `ParityMode::Off`, `Targetable::storage` returns `Ok(None)` (no storage; `add_modifier`, `remove_modifier`,
      and `set_base_value` return `false` / no-op with zero writes, loads, or RNG draws). `ParityMode::Reference`
      keeps `NotYet::not_ported`.
-4. **Reclassification of Off port-architecture boundaries (`NotRead` -> `NotPorted`) & pre-Sol hardening:**
-   - Reclassify Off residency guards (`RESOLVER_NOT_LOADED`, `CONTEXT_NOT_LOADED`, `BALANCE_NOT_LOADED`) and
-     incomplete / missing / >256-capped class-table walks (on both context and balance) from `NotRead` to `NotPorted`.
-   - Keep `ParityMode::Reference` untouched (`NotRead` for detached/non-`Targetable_Is_Champion`, `NotPorted` for
-     writes).
+4. **Reclassification of port-architecture boundaries (`NotRead` -> `NotPorted`) & decode-skip guards:**
+   - Reclassify Off residency guards (`RESOLVER_NOT_LOADED`, `CONTEXT_NOT_LOADED`, `BALANCE_NOT_LOADED`, checked before
+     class ancestry walks so any unloaded, failed, or slotless `resolver`, `context`, or `balance` refuses `NotPorted`),
+     incomplete / missing / undefined-stub / >256-capped class-table walks (checking `!layout.is_defined()` before path
+     matching on both context and balance), and the two `ParityMode::Reference` stand-in refusals (detached resolver and
+     attributes other than `Targetable_Is_Champion`) from `NotRead` to `NotPorted`.
    - Guard all Off property reads (`ValueToResolve`, `BalanceDefinitionState`, `Champion`) with
-     `DefStore::is_skipped_or_inherited` -> `NotYet { NotRead }`, order class ancestry checks before residency checks,
-     and check short slots in `not_resident` plus undefined class stubs -> `NotYet { NotRead }`.
+     `DefStore::is_skipped_or_inherited` -> write-free `NotYet { NotRead }` (the only remaining `NotRead` refusals in
+     `targetable.rs`).
 
 ### Verification
 
