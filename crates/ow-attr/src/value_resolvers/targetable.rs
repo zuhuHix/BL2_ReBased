@@ -48,8 +48,8 @@
 //! returning `false`) in `ParityMode::Off`, and keeps `NotYet { NotPorted }` in `ParityMode::Reference`.
 
 use ow_core::{NotYet, ParityMode};
-use ow_object::heap::ObjectSpace;
-use ow_object::ids::{ClassId, ObjRef, PropAddr};
+use ow_object::heap::{ObjectSpace, Origin};
+use ow_object::ids::{ClassId, ObjRef, PropAddr, StructId};
 use ow_object::layout::PropKind;
 use ow_object::value::Value;
 
@@ -88,14 +88,16 @@ fn bad(reason: String) -> AttrError {
     AttrError::BadData { reason: reason.into() }
 }
 
-/// Whether `o` is not resident: a store handle not loaded (or failed), or a stand-in with missing/short slots.
+/// Whether `o` is not resident: a store handle not loaded (or failed), an uninstantiated `Origin::Resource` stand-in
+/// (including zero-property classes), or an object with missing/short slots.
 fn not_resident(space: &ObjectSpace, defs: Option<&ow_defs::DefStore>, o: ObjRef) -> Result<bool, AttrError> {
     let x = space.heap.get(o)?;
     let short_slots = space
         .classes
         .get_layout(x.class)
         .map_or(true, |l| x.slots.len() < l.slot_count() as usize);
-    Ok(short_slots || defs.is_some_and(|d| d.is_unloaded(space, o) || d.is_failed(space, o)))
+    let resource_stand_in = matches!(x.origin, Origin::Resource { .. }) && !defs.is_some_and(|d| d.is_loaded(space, o));
+    Ok(short_slots || resource_stand_in || defs.is_some_and(|d| d.is_unloaded(space, o) || d.is_failed(space, o)))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -174,6 +176,7 @@ enum BalanceKind {
 fn classify_balance(space: &ObjectSpace, balance_class: ClassId) -> Result<BalanceKind, AttrError> {
     let mut cursor = Some(balance_class);
     let mut steps = 0;
+    let mut saw_champion_balance = false;
     let unknown = |what: String| -> AttrError {
         NotYet::not_ported(format!("TargetableAttributeValueResolver: DoesSpawnChampion over {what}"), RECORD_GAPS)
             .into()
@@ -195,10 +198,10 @@ fn classify_balance(space: &ObjectSpace, balance_class: ClassId) -> Result<Balan
             .into());
         }
         if CHAMPION_BALANCE_CLASSES.iter().any(|b| b.eq_ignore_ascii_case(path)) {
-            return Ok(BalanceKind::ReadsChampion);
+            saw_champion_balance = true;
         }
         if path.eq_ignore_ascii_case(BASE_BALANCE_CLASS) {
-            return Ok(BalanceKind::AlwaysFalse);
+            return Ok(if saw_champion_balance { BalanceKind::ReadsChampion } else { BalanceKind::AlwaysFalse });
         }
         if layout.super_class().is_none() {
             if path.eq_ignore_ascii_case("Core.Object") {
@@ -260,9 +263,18 @@ fn field(
     Ok((space.read(o, PropAddr::scalar(p))?.clone(), decl.kind.clone()))
 }
 
-/// Scalar object field `name` of the struct value `v`, by its layout (`None` when missing, non-object, or fixed-array).
-fn struct_object_field(space: &ObjectSpace, v: &Value, name: &str) -> Option<Option<ObjRef>> {
+/// Scalar object field `name` of the struct value `v` (whose runtime type must match `expected_ty`), by its layout
+/// (`None` when mismatched, missing, non-object, or fixed-array).
+fn struct_object_field(
+    space: &ObjectSpace,
+    v: &Value,
+    expected_ty: StructId,
+    name: &str,
+) -> Option<Option<ObjRef>> {
     let s = v.as_struct()?;
+    if s.ty != expected_ty {
+        return None;
+    }
     let id = space.names.find(name)?;
     let (i, decl) = space.classes.struct_layout(s.ty)?.field(id)?;
     if decl.array_dim != 1 || !matches!(decl.kind, PropKind::Object { .. }) {
@@ -290,12 +302,12 @@ pub fn is_champion_off(
         TargetableKind::NotTargetable | TargetableKind::AlwaysFalse => return Ok(false),
         TargetableKind::BalancePawn => {}
     }
-    let state = match field(space, defs, context, "BalanceDefinitionState")? {
-        (v, PropKind::Struct(_)) => v,
+    let (state, state_ty) = match field(space, defs, context, "BalanceDefinitionState")? {
+        (v, PropKind::Struct(ty)) => (v, ty),
         _ => return Err(bad("BalanceDefinitionState is not declared as a struct".into())),
     };
-    let balance = struct_object_field(space, &state, "BalanceDefinition")
-        .ok_or_else(|| bad("BalanceDefinitionState declares no scalar object BalanceDefinition".into()))?;
+    let balance = struct_object_field(space, &state, state_ty, "BalanceDefinition")
+        .ok_or_else(|| bad("BalanceDefinitionState does not hold its declared struct with scalar object BalanceDefinition".into()))?;
     let Some(balance) = balance else { return Ok(false) };
     if not_resident(space, defs, balance)? {
         return Err(NotYet::not_ported(BALANCE_NOT_LOADED, RECORD_GAPS).into());

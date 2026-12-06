@@ -165,7 +165,7 @@ impl Off {
         let controller = define(space, "Engine.Controller", actor, vec![], true);
         define(space, "WillowGame.WillowMind", controller, vec![], true);
 
-        let base = define(space, "Engine.BaseBalanceDefinition", object, vec![("ToyField", PropKind::Bool)], true);
+        let base = define(space, "Engine.BaseBalanceDefinition", object, vec![], true);
         define(space, "WillowGame.AIPawnBalanceDefinition", base, vec![("Champion", PropKind::Bool)], true);
         define(space, "WillowGame.VehicleBalanceDefinition", base, vec![("Champion", PropKind::Bool)], true);
         define(space, "WillowGame.InteractiveObjectBalanceDefinition", base, vec![], true);
@@ -185,7 +185,7 @@ impl Off {
 
     fn lazy(&mut self, path: &str) -> ObjRef {
         let c = self.fx.by_path(path);
-        self.fx.w.space.alloc_stand_in(c, "Lazy", Origin::Default { class: c }).unwrap()
+        self.fx.w.space.alloc_stand_in(c, "Lazy", Origin::Resource { package: 0, index: 1 }).unwrap()
     }
 
     /// A pawn or vehicle (of `class`) on `balance`.
@@ -378,6 +378,22 @@ fn off_other_base_balances_answer_zero_and_non_balance_or_bad_champion_is_bad_da
     let p = sp.prop(ai_cls, "BalanceDefinitionState").unwrap();
     *sp.slot_mut(ai_obj, PropAddr::scalar(p)).unwrap() = Value::structure(st, vec![Value::Object(Some(bal_obj))]);
     assert!(matches!(value(&mut fx2, champ_attr, ai_obj), Err(AttrError::BadData { .. })));
+
+    // Mismatched struct type inside BalanceDefinitionState (different StructId that also has a BalanceDefinition
+    // scalar object field) -> BadData.
+    let mut x = Off::new(true);
+    let obj = x.fx.c.object;
+    let fake_bdd = PropertyDecl::new(x.fx.w.space.names.intern("BalanceDefinition"), PropKind::Object { class: obj });
+    let fake_st = x.fx.w.space.classes.define_struct("Toy.FakeBalanceState", None, vec![fake_bdd]).unwrap();
+    let real_bal = x.balance("WillowGame.AIPawnBalanceDefinition", Some(true));
+    let pawn = x.make("WillowGame.WillowAIPawn");
+    let p = x.fx.w.space.prop(x.fx.w.space.heap.get(pawn).unwrap().class, "BalanceDefinitionState").unwrap();
+    *x.fx.w.space.slot_mut(pawn, PropAddr::scalar(p)).unwrap() =
+        Value::structure(fake_st, vec![Value::Object(Some(real_bal))]);
+    assert!(
+        matches!(x.ask(pawn), Err(AttrError::BadData { .. })),
+        "mismatched struct type in BalanceDefinitionState must be BadData"
+    );
 }
 
 // 5. Lazy / unloaded resolver, context, balance -> NotPorted with zero loads.
@@ -393,8 +409,30 @@ fn off_lazy_objects_are_not_ported_with_zero_loads() {
     let lazy_player = x.lazy("WillowGame.WillowPlayerPawn");
     assert_eq!(x.refused(lazy_player), super::targetable::CONTEXT_NOT_LOADED);
     let lazy_io_bal = x.lazy("WillowGame.InteractiveObjectBalanceDefinition");
+    assert_eq!(
+        x.fx.w.space.classes.get_layout(x.fx.by_path("WillowGame.InteractiveObjectBalanceDefinition")).unwrap().slot_count(),
+        0,
+        "zero-property Origin::Resource stand-in"
+    );
     let ai_with_lazy_io_bal = x.with_balance("WillowGame.WillowAIPawn", Some(lazy_io_bal));
     assert_eq!(x.refused(ai_with_lazy_io_bal), super::targetable::BALANCE_NOT_LOADED);
+    // Zero-property Origin::Resource context stand-in also refuses CONTEXT_NOT_LOADED (NotPorted).
+    let lazy_io_ctx = x.lazy("WillowGame.WillowInteractiveObject");
+    assert_eq!(
+        x.fx.w.space.classes.get_layout(x.fx.by_path("WillowGame.WillowInteractiveObject")).unwrap().slot_count(),
+        0,
+        "zero-property Origin::Resource context stand-in"
+    );
+    assert_eq!(x.refused(lazy_io_ctx), super::targetable::CONTEXT_NOT_LOADED);
+    // Short-slot Origin::Default stand-in also refuses CONTEXT_NOT_LOADED (NotPorted).
+    let ai_cls = x.fx.by_path("WillowGame.WillowAIPawn");
+    let short_default_pawn = x
+        .fx
+        .w
+        .space
+        .alloc_stand_in(ai_cls, "ShortDefault", Origin::Default { class: ai_cls })
+        .unwrap();
+    assert_eq!(x.refused(short_default_pawn), super::targetable::CONTEXT_NOT_LOADED);
 
     // Unloaded resolver (step 0): NotPorted, zero loads.
     let player = x.make("WillowGame.WillowPlayerPawn");
@@ -524,6 +562,31 @@ fn off_incomplete_or_capped_class_chains_are_not_ported() {
     assert!(
         matches!(e, AttrError::NotYet(ref n) if n.missing == Missing::NotPorted && n.what.contains("not defined")),
         "path-matching undefined balance stub must still refuse NotPorted, got {e:?}"
+    );
+
+    // Champion-balance override class MUST still verify Engine.BaseBalanceDefinition ancestry:
+    // - Complete chain directly under Core.Object -> BadData (not a BaseBalanceDefinition).
+    // - Incomplete chain with unknown super (None) -> NotPorted.
+    let mut bad_chain_space = ObjectSpace::new();
+    let core_obj = bad_chain_space.classes.define("Core.Object", None, vec![]).unwrap();
+    let champ_decl = PropertyDecl::new(bad_chain_space.names.intern("Champion"), PropKind::Bool);
+    let veh_under_obj = bad_chain_space
+        .classes
+        .define("WillowGame.VehicleBalanceDefinition", Some(core_obj), vec![champ_decl.clone()])
+        .unwrap();
+    let e = super::targetable::balance_reads_champion(&bad_chain_space, veh_under_obj).unwrap_err();
+    assert!(
+        matches!(e, AttrError::BadData { .. }),
+        "VehicleBalanceDefinition directly under Core.Object must be BadData, got {e:?}"
+    );
+    let ai_unknown_super = bad_chain_space
+        .classes
+        .define("WillowGame.AIPawnBalanceDefinition", None, vec![champ_decl])
+        .unwrap();
+    let e = super::targetable::balance_reads_champion(&bad_chain_space, ai_unknown_super).unwrap_err();
+    assert!(
+        matches!(e, AttrError::NotYet(ref n) if n.missing == Missing::NotPorted && n.what.contains("whose super class is not known")),
+        "AIPawnBalanceDefinition with unknown super must be NotPorted, got {e:?}"
     );
 }
 

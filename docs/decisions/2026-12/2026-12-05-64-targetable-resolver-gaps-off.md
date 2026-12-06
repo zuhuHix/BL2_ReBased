@@ -30,9 +30,11 @@ remaining `NotYet { NotRead }` refusals in `targetable.rs`:
      base-body balance classes because `ow-attr` value resolvers carry no log sink); non-`Engine.BaseBalanceDefinition`
      objects return `BadData`.
 3. **Read-only Off writes (`Targetable::storage`):**
-   - In `ParityMode::Off`, `Targetable::storage` returns `Ok(None)` (no storage; `add_modifier`, `remove_modifier`,
-     and `set_base_value` return `false` / no-op with zero writes, loads, or RNG draws). `ParityMode::Reference`
-     keeps `NotYet::not_ported`.
+   - In `ParityMode::Off`, `Targetable::storage` returns `Ok(None)` (no storage; `Targetable::storage` itself performs
+     zero writes, loads, or RNG draws, and with resident attribute/resolver/context fixtures where
+     `TargetableAttributeValueResolver` is the sole `ValueResolverChain` entry — avoiding caller-side pre-loads such as
+     `effects::storage_at` — `add_modifier`, `remove_modifier`, and `set_base_value` return `false` / no-op with zero
+     writes, loads, or RNG draws). `ParityMode::Reference` keeps `NotYet::not_ported`.
 4. **Reclassification of port-architecture boundaries (`NotRead` -> `NotPorted`) & decode-skip guards:**
    - Reclassify Off residency guards (`RESOLVER_NOT_LOADED`, `CONTEXT_NOT_LOADED`, `BALANCE_NOT_LOADED`, checked before
      class ancestry walks so any unloaded, failed, or slotless `resolver`, `context`, or `balance` refuses `NotPorted`),
