@@ -1,9 +1,11 @@
-//! Owner: lane IMPL-LOGIN-STATUS (decision 2026-11-19-95). The two natives on the login status path. AI-assisted
-//! (Claude Code).
+//! Owner: lane IMPL-LOGIN-STATUS (decision 2026-11-19-95; updated by lane
+//! IMPL-WORLD-PAWN-MESHES-ONLINE-MISSION-NUMBERS-GAPS, decision 2026-12-05-100). The natives on the login status path.
+//! AI-assisted (Claude Code / Antigravity).
 //!
-//! Coded from NATIVE_LOGIN_STATUS.md alone (analyst lane ANALYST-LOGIN-STATUS, decision 2026-11-19-89, as revised by
-//! the reviews of #474 at a2d70e4). No native code or analysis output was opened. **Every rule is UNVERIFIED in the
-//! running game.** Off only: under `ParityMode::Reference` the C++ binds neither, so the VM's stub policy answers (R3).
+//! Coded from `docs/verification/NATIVE_LOGIN_STATUS.md` and
+//! `docs/verification/NATIVE_WORLD_PAWN_MESHES_ONLINE_MISSION_NUMBERS_GAPS.md` §3 alone. No native code or analysis
+//! output was opened. **Every rule is UNVERIFIED in the running game.** Off only: under `ParityMode::Reference` the
+//! C++ binds neither, so the VM's stub policy answers (R3).
 //!
 //! **The note's section 7 is the contract.** Everything else on the path is installed script, which the VM runs as it
 //! is:
@@ -11,7 +13,7 @@
 //! - `WillowPlayerReplicationInfo.IsInvalidName` reaches it only for a local owner (`IsLocalPlayerController`, already
 //!   bound in Off, decision 2026-11-19-15). That gate is the script's own, and nothing here bypasses it.
 //!
-//! **`GameEngine.GetOnlineSubsystem()`** (section 3), with four answers that exclude each other:
+//! **`GameEngine.GetOnlineSubsystem()`** (section 3, gaps §3.3), with four answers that exclude each other:
 //! - **no engine object** (the world has registered no [`EngineObject`], the case of every headless world today): the
 //!   note's named `NotYet { LayerAbsent }` naming the engine object and its online subsystem, never None (open
 //!   question 1);
@@ -19,41 +21,40 @@
 //! - **a `GameEngine` whose `OnlineSubsystem` slot is empty:** None, the field as stored (a world that makes a
 //!   `GameEngine` and leaves the slot empty has chosen this);
 //! - **a `GameEngine` with a subsystem in the slot:** that object when the world's set-up record ([`OnlineSetUp`])
-//!   says its interfaces were initialised; otherwise the note's named `NotYet { NotRead }` for the player interface's
-//!   initialisation (open question 2). The script reads `PlayerInterface` as a plain field right after this call, which
-//!   no native sees, so the refusal is made here, the last native boundary before that read: an empty field is status 0
-//!   only when a set-up modelled it as empty.
+//!   says its interfaces were initialised; otherwise `NotYet { NotPorted }` for Steamworks SDK player-interface
+//!   initialisation (`OnlineSubsystemSteamworks.Init`). Any non-Steamworks `PlayerInterface` is `NotYet { NotPorted }`
+//!   (`OnlineSubsystemSteamworks` is the sole concrete `OnlineSubsystem` in PC Borderlands 2).
 //!
-//! A `GameEngine` that declares no object `OnlineSubsystem`, or a slot that holds another kind, is a data error. It
-//! reads and writes nothing.
+//! A `GameEngine` that declares no scalar object `OnlineSubsystem`, or a slot that holds another kind, is a data error.
+//! It reads and writes nothing.
 //!
-//! **`OnlineSubsystemSteamworks.GetLoginStatus(LocalUserNum)`** (section 4). The rule is `LoggedInStatus` when the
-//! number equals `LoggedInPlayerNum`, and 0 otherwise. The stored fields are used only for a subsystem whose login
-//! state the world's set-up has filled ([`OnlineSetUp`]); no world fills one yet (a later lane's set-up decision, open
-//! question 1). Any other Steamworks subsystem is the note's named `NotYet { NotRead }` naming its login state: its
-//! class defaults are not the game's state. It writes nothing.
+//! **`OnlineSubsystemSteamworks.GetLoginStatus(LocalUserNum)`** (section 4, gaps §3.3). The rule is `LoggedInStatus`
+//! when the number equals `LoggedInPlayerNum`, and 0 otherwise. The stored fields are used only for a subsystem whose
+//! login state the world's set-up has filled ([`OnlineSetUp`]); any other Steamworks subsystem is `NotYet { NotPorted }`
+//! naming Steamworks SDK login-state initialisation. It writes nothing.
 //!
-//! **The natives after the login status:** `WillowPlayerInput.SetupInputDevices` is a named `NotYet { NotRead }` when
-//! reached ([`UNREAD`]). `UpdateInputContext`, `UpdateURL` and `SaveConfig` follow NATIVE_LOGIN_URL_CONFIG_INPUT.md
-//! (`super::after_login`, lane IMPL-LINK1-AFTER-LOGIN). `SetName` and `ServerChangeName` are script and run as
-//! installed; with an empty name they return with no effects.
+//! **The natives after the login status:** `WillowPlayerInput.SetupInputDevices` is a named `NotYet { NotPorted }`
+//! (input-device binding table layer, [`UNPORTED`]). `UpdateInputContext`, `UpdateURL` and `SaveConfig` follow
+//! `NATIVE_LOGIN_URL_CONFIG_INPUT.md` (`super::after_login`, lane IMPL-LINK1-AFTER-LOGIN). `SetName` and
+//! `ServerChangeName` dispatch `GameInfo.ChangeName` through the VM as installed script (0 overrides exist across all
+//! nine cooked script packages); with an empty name they return with no effects.
 //!
-//! **Writes and the preflight.** Neither native writes. The note rules that the refusal is the **runtime check**, at
-//! the call: the gates that decide whether the script calls `GetOnlineSubsystem` are not proven stable between a
-//! caller's preflight and the call (open question 5). So no caller preflights it, and a caller that wrote before the
-//! call marks the refusal itself (`crate::pools::after_partial_writes`: "stopped after partial writes", the kind and
-//! record kept, the writes left in place).
+//! **Writes and the preflight.** Neither login-status native writes. `SetupInputDevices` preflights
+//! `InputContextSelector` (`check_write_in`) and `UpdateInputContext` (`check_call`) before clearing the selector.
 
 use std::rc::Rc;
 
 use ow_core::NotYet;
-use ow_object::ids::ObjRef;
+use ow_object::ids::{ObjRef, PropAddr, PropId};
+use ow_object::layout::PropKind;
 use ow_object::value::Value;
 use ow_vm::api::{NativeCall, Vm};
 use ow_vm::error::VmError;
 
 /// The record these rules come from.
 pub const RECORD: &str = "docs/verification/NATIVE_LOGIN_STATUS.md";
+/// The gaps note closing all `NotRead` stops in this module.
+pub const RECORD_GAPS: &str = "docs/verification/NATIVE_WORLD_PAWN_MESHES_ONLINE_MISSION_NUMBERS_GAPS.md";
 
 /// `GameEngine.GetOnlineSubsystem`.
 pub const GET_ONLINE_SUBSYSTEM: &str = "Engine.GameEngine.GetOnlineSubsystem";
@@ -79,8 +80,8 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), VmError> {
 pub(crate) fn register_core(vm: &mut Vm) -> Result<(), VmError> {
     vm.register_native(GET_ONLINE_SUBSYSTEM_KEY, Rc::new(get_online_subsystem))?;
     vm.register_native(STEAMWORKS_LOGIN_STATUS_KEY, Rc::new(steamworks_login_status))?;
-    for &(key, what) in UNREAD {
-        vm.register_native(key, Rc::new(move |_: &mut NativeCall<'_>| Err(unread(what))))?;
+    for &(key, what) in UNPORTED {
+        vm.register_native(key, Rc::new(move |_: &mut NativeCall<'_>| Err(unported(what))))?;
     }
     override_if_script(vm, SETUP_INPUT_DEVICES, Rc::new(setup_input_devices))?;
     override_if_script(vm, SERVER_CHANGE_NAME, Rc::new(server_change_name))
@@ -90,8 +91,43 @@ pub(crate) fn register_core(vm: &mut Vm) -> Result<(), VmError> {
 pub const SETUP_INPUT_DEVICES: &str = "WillowGame.WillowPlayerController.SetupInputDevices";
 /// The controller's script `ServerChangeName` (section 6.2), the boundary of the game info's `ChangeName` dispatch.
 pub const SERVER_CHANGE_NAME: &str = "Engine.PlayerController.ServerChangeName";
-/// The base `GameInfo.ChangeName` (script, read by the note); an override was not read.
+/// The base `GameInfo.ChangeName` (script; 0 overrides exist across all nine cooked packages).
 pub const BASE_CHANGE_NAME: &str = "Engine.GameInfo.ChangeName";
+
+fn require_resident(vm: &Vm, o: ObjRef, what: &str) -> Result<(), VmError> {
+    let x = vm.space.heap.get(o)?;
+    let undefined = vm.space.classes.get_layout(x.class).is_none_or(|l| !l.is_defined());
+    let short = vm.space.classes.get_layout(x.class).is_some_and(|l| x.slots.len() < l.slot_count() as usize);
+    if undefined || short || vm.defs.is_unloaded(&vm.space, o) || vm.defs.is_failed(&vm.space, o) {
+        return Err(NotYet::not_ported(
+            format!("{what}: {} is not resident (a load is a write)", super::pawn_meshes::handle_path(vm, o)),
+            RECORD_GAPS,
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn require_not_skipped(vm: &Vm, o: ObjRef, p: PropId, name: &str, what: &str) -> Result<(), VmError> {
+    if vm.defs.is_skipped_or_inherited(&vm.space, o, p) {
+        return Err(NotYet::not_read(
+            format!("{what}: {}.{name} was skipped on decode (tainted default)", super::pawn_meshes::handle_path(vm, o)),
+            RECORD_GAPS,
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn scalar_prop(vm: &Vm, o: ObjRef, name: &str, missing_msg: &str) -> Result<(PropId, PropKind), VmError> {
+    let class = vm.space.heap.get(o)?.class;
+    let prop = vm.space.prop(class, name).ok_or_else(|| bad(missing_msg))?;
+    let decl = vm.space.classes.decl(prop).ok_or_else(|| bad(&format!("{name} has no declaration")))?;
+    if decl.array_dim != 1 {
+        return Err(bad(&format!("{name} has array_dim {}, expected 1", decl.array_dim)));
+    }
+    Ok((prop, decl.kind.clone()))
+}
 
 /// Overrides the script function at `path` in Off when the package set declares it as script; otherwise nothing.
 fn override_if_script(vm: &mut Vm, path: &str, f: ow_vm::api::NativeFn) -> Result<(), VmError> {
@@ -112,62 +148,104 @@ fn override_if_script(vm: &mut Vm, path: &str, f: ow_vm::api::NativeFn) -> Resul
     Ok(())
 }
 
-/// The object property `name` of `o`; None when `o`'s class declares no such property or it holds None.
-fn object_prop(vm: &Vm, o: ObjRef, name: &str) -> Result<Option<ObjRef>, VmError> {
+/// The scalar object/interface property `name` of `o`; None when `o`'s class declares no such property or it holds None.
+fn object_prop(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<Option<ObjRef>, VmError> {
     let class = vm.space.heap.get(o)?.class;
     let Some(prop) = vm.space.prop(class, name) else {
         return Ok(None);
     };
-    Ok(match vm.space.read(o, prop.into())? {
-        Value::Object(v) | Value::Interface(v) => *v,
-        _ => None,
-    })
-}
-
-/// Calls the method `name` on `o`, resolved on its class and state; a class without one is a data error.
-fn call_method(vm: &mut Vm, o: ObjRef, name: &str, args: Vec<Value>) -> Result<Value, VmError> {
-    let (class, state) = {
-        let obj = vm.space.heap.get(o)?;
-        (obj.class, obj.state)
-    };
-    let f = vm.find_method(class, name, state)?.ok_or_else(|| bad(&format!("no {name} to call")))?;
-    Ok(vm.call(f, Some(o), args)?.ret)
+    let decl = vm.space.classes.decl(prop).ok_or_else(|| bad(&format!("{name} has no declaration")))?;
+    if decl.array_dim != 1 || !matches!(decl.kind, PropKind::Object { .. } | PropKind::Interface { .. }) {
+        return Err(bad(&format!("{name} is not declared as a scalar object")));
+    }
+    require_not_skipped(vm, o, prop, name, what)?;
+    match vm.space.read(o, PropAddr::scalar(prop))? {
+        Value::Object(v) | Value::Interface(v) => Ok(*v),
+        Value::None => Ok(None),
+        other => Err(bad(&format!("{name} holds a {}, not an object", other.kind_name()))),
+    }
 }
 
 /// `WillowPlayerController.SetupInputDevices` in Off, the note's section 6.3 in order (review r1 of #479, item 1):
 /// 1. with a `WillowPlayerInput` in `PlayerInput`, its native `SetupInputDevices`. Nothing was written yet by this
-///    function, so its refusal passes unchanged;
+///    function, so its refusal passes unchanged unless a cold class-code load occurred;
 /// 2. the clear of `InputContextSelector`, in either case;
 /// 3. `UpdateInputContext`, in either case. Its refusal comes after the clear, so it is terminal here: "stopped after
 ///    partial writes: ", its kind and record kept, the clear left in place.
 fn setup_input_devices(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     let this = c.this.ok_or_else(|| bad("SetupInputDevices without a controller"))?;
-    // What the clear and step 3 need is looked up first, before any call or write, so a controller class without
-    // them is refused unmarked (review r2 of #479, item 2).
+    require_resident(c.vm, this, SETUP_INPUT_DEVICES)?;
     let (class, state) = {
         let o = c.vm.space.heap.get(this)?;
         (o.class, o.state)
     };
-    let prop = c.vm.space.prop(class, "InputContextSelector").ok_or_else(|| bad("no InputContextSelector"))?;
-    let update =
-        c.vm.find_method(class, "UpdateInputContext", state)?.ok_or_else(|| bad("no UpdateInputContext to call"))?;
-    if let Some(input) = object_prop(c.vm, this, "PlayerInput")? {
-        let input_class = c.vm.space.heap.get(input)?.class;
+    let (prop, prop_kind) = scalar_prop(c.vm, this, "InputContextSelector", "no InputContextSelector")?;
+    if !matches!(prop_kind, PropKind::Object { .. }) {
+        return Err(bad("InputContextSelector is not declared as an object"));
+    }
+    c.vm.space
+        .heap
+        .check_write_in(&c.vm.space.classes, this, PropAddr::scalar(prop), &[], &Value::Object(None))?;
+    // Preflight `UpdateInputContext` load-free when already loaded, so refusals on `InputContextSelector` or
+    // `PlayerInput` never trigger a cold class-code load of `UpdateInputContext`.
+    let loaded_update = match c.vm.find_loaded_method(class, "UpdateInputContext", state) {
+        Some(Some(f)) => {
+            c.vm.check_call(f, vec![])?;
+            Some(f)
+        }
+        Some(None) => return Err(bad("no UpdateInputContext to call")),
+        None => None,
+    };
+    let before = crate::pools::Counters::read(c.vm);
+    if let Some(input) = object_prop(c.vm, this, "PlayerInput", SETUP_INPUT_DEVICES)? {
+        let (input_class, input_state) = {
+            let obj = c.vm.space.heap.get(input)?;
+            (obj.class, obj.state)
+        };
         if descends_from(c.vm, input_class, "WillowGame.WillowPlayerInput")? {
-            call_method(c.vm, input, "SetupInputDevices", vec![])?;
+            require_resident(c.vm, input, SETUP_INPUT_DEVICES)?;
+            let f_in = match c.vm.find_loaded_method(input_class, "SetupInputDevices", input_state) {
+                Some(Some(f)) if c.vm.is_bound_unaudited(f) => f,
+                Some(Some(f)) => f,
+                Some(None) => return Err(bad("no SetupInputDevices to call")),
+                None => c
+                    .vm
+                    .find_method(input_class, "SetupInputDevices", input_state)
+                    .map_err(|e| crate::pools::after_counted_writes(c.vm, before, e))?
+                    .ok_or_else(|| bad("no SetupInputDevices to call"))?,
+            };
+            c.vm.call(f_in, Some(input), vec![])
+                .map_err(|e| crate::pools::after_counted_writes(c.vm, before, e))?;
         }
     }
-    c.vm.space.write(this, ow_object::ids::PropAddr::scalar(prop), Value::Object(None))?;
-    c.vm.call(update, Some(this), vec![]).map_err(crate::pools::after_partial_writes)?;
+    let update = match loaded_update {
+        Some(f) => f,
+        None => {
+            let f = c
+                .vm
+                .find_method(class, "UpdateInputContext", state)
+                .map_err(|e| crate::pools::after_counted_writes(c.vm, before, e))?
+                .ok_or_else(|| bad("no UpdateInputContext to call"))?;
+            c.vm.check_call(f, vec![])
+                .map_err(|e| crate::pools::after_counted_writes(c.vm, before, e))?;
+            f
+        }
+    };
+    c.vm.space
+        .write(this, PropAddr::scalar(prop), Value::Object(None))
+        .map_err(|e| crate::pools::after_counted_writes(c.vm, before, e.into()))?;
+    c.vm.call(update, Some(this), vec![])
+        .map_err(|e| crate::pools::after_counted_writes(c.vm, before, e))?;
     Ok(Value::None)
 }
 
-/// `PlayerController.ServerChangeName(S)` in Off, the note's section 6.2 (review r1 of #479, item 4): an empty name
-/// returns with no effects; with no `WorldInfo` or no game info, the call is skipped (the accessed-None answer).
-/// Otherwise the game info's `ChangeName` is resolved first: the base `GameInfo.ChangeName` runs as installed with
-/// `(Self, S, true)`, and an override (not read) is a named `NotYet { NotRead }` before its body runs.
+/// `PlayerController.ServerChangeName(S)` in Off (section 6.2, gaps §3.1): an empty name returns with no effects; with
+/// no `WorldInfo` or no game info, the call is skipped (the accessed-None answer). Otherwise resolves `ChangeName` on
+/// `WorldInfo.Game` and dispatches it through the VM as installed script with `(Self, S, true)` (zero overrides of
+/// `Engine.GameInfo.ChangeName` exist across all nine cooked script packages).
 fn server_change_name(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     let this = c.this.ok_or_else(|| bad("ServerChangeName without a controller"))?;
+    require_resident(c.vm, this, SERVER_CHANGE_NAME)?;
     let name = match c.arg(0)? {
         Value::Str(s) => s.clone(),
         other => return Err(bad(&format!("ServerChangeName: S holds a {}, not a string", other.kind_name()))),
@@ -175,47 +253,55 @@ fn server_change_name(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     if name.is_empty() {
         return Ok(Value::None);
     }
-    let Some(world) = object_prop(c.vm, this, "WorldInfo")? else {
+    let Some(world) = object_prop(c.vm, this, "WorldInfo", SERVER_CHANGE_NAME)? else {
         return Ok(Value::None);
     };
-    let Some(game) = object_prop(c.vm, world, "Game")? else {
+    require_resident(c.vm, world, SERVER_CHANGE_NAME)?;
+    let Some(game) = object_prop(c.vm, world, "Game", SERVER_CHANGE_NAME)? else {
         return Ok(Value::None);
     };
+    require_resident(c.vm, game, SERVER_CHANGE_NAME)?;
     let (class, state) = {
         let g = c.vm.space.heap.get(game)?;
         (g.class, g.state)
     };
-    let resolved = c.vm.find_method(class, "ChangeName", state)?;
-    let base = c.vm.find_function(BASE_CHANGE_NAME).ok();
+    let args = vec![Value::Object(Some(this)), Value::Str(name), Value::Bool(true)];
+    let before = crate::pools::Counters::read(c.vm);
+    let resolved = match c.vm.find_loaded_method(class, "ChangeName", state) {
+        Some(found) => found,
+        None => c
+            .vm
+            .find_method(class, "ChangeName", state)
+            .map_err(|e| crate::pools::after_counted_writes(c.vm, before, e))?,
+    };
     match resolved {
-        Some(f) if Some(f) == base => {
-            c.vm.call(f, Some(game), vec![Value::Object(Some(this)), Value::Str(name), Value::Bool(true)])?;
+        Some(f) => {
+            c.vm.check_call(f, args.clone())
+                .map_err(|e| crate::pools::after_counted_writes(c.vm, before, e))?;
+            c.vm.call(f, Some(game), args)
+                .map_err(|e| crate::pools::after_counted_writes(c.vm, before, e))?;
             Ok(Value::None)
         }
-        _ => {
+        None => {
             let path = c.vm.space.classes.get_layout(class).map(|l| l.path().as_str().to_string()).unwrap_or_default();
-            Err(NotYet::not_read(
-                format!("PlayerController.ServerChangeName: the game info {path}'s ChangeName, an override not read (section 6.2, open question 3)"),
-                RECORD,
-            )
-            .into())
+            Err(bad(&format!("PlayerController.ServerChangeName: {path} declares no ChangeName")))
         }
     }
 }
 
-/// The native after the login status that is still unread (section 7): `WillowPlayerInput.SetupInputDevices`, bound in
-/// Off as a named `NotYet { NotRead }` with the key the installed declaration carries. The script calls it only with a
-/// `WillowPlayerInput`, so its refusal comes **before** the script's clear of `InputContextSelector`.
-/// `UpdateInputContext`, `UpdateURL` and `SaveConfig` follow NATIVE_LOGIN_URL_CONFIG_INPUT.md in `super::after_login`.
-pub const UNREAD: &[(&str, &str)] = &[
+/// The native after the login status whose native input-binding table rebuild is not ported (section 7, gaps §3.2):
+/// `WillowPlayerInput.SetupInputDevices`, bound in Off as a named `NotYet { NotPorted }`. The script calls it only
+/// with a `WillowPlayerInput`, so its refusal comes **before** the script's clear of `InputContextSelector`.
+/// `UpdateInputContext`, `UpdateURL` and `SaveConfig` follow `NATIVE_LOGIN_URL_CONFIG_INPUT.md` in `super::after_login`.
+pub const UNPORTED: &[(&str, &str)] = &[
     (
         "WillowPlayerInput.SetupInputDevices()",
-        "WillowPlayerInput.SetupInputDevices: the player input's device set-up (section 6.3, open question 4)",
+        "WillowPlayerInput.SetupInputDevices: the player input's native device binding tables (not ported)",
     ),
 ];
 
-fn unread(what: &'static str) -> VmError {
-    NotYet::not_read(what, RECORD).into()
+fn unported(what: &'static str) -> VmError {
+    NotYet::not_ported(what, RECORD).into()
 }
 
 /// The engine object, when a world has one (a VM service). The slice worlds register it in Off (`combat::world`, the
@@ -252,8 +338,12 @@ pub fn register_offline_engine(vm: &mut Vm) -> Result<Option<ObjRef>, VmError> {
     };
     // The declaration is checked before the object is made, so a refusal leaves nothing on the heap (review r1 of #501).
     let prop = vm.space.prop(class, "OnlineSubsystem").ok_or_else(|| bad("GameEngine declares no OnlineSubsystem"))?;
+    let decl = vm.space.classes.decl(prop).ok_or_else(|| bad("OnlineSubsystem has no declaration"))?;
+    if decl.array_dim != 1 || !matches!(decl.kind, PropKind::Object { .. }) {
+        return Err(bad("GameEngine.OnlineSubsystem is not declared as a scalar object"));
+    }
     let engine = ow_vm::interp::instantiate_from_defaults(vm, class)?;
-    vm.space.write(engine, ow_object::ids::PropAddr::scalar(prop), Value::Object(None))?;
+    vm.space.write(engine, PropAddr::scalar(prop), Value::Object(None))?;
     vm.add_service(EngineObject(engine))?;
     Ok(Some(engine))
 }
@@ -300,47 +390,56 @@ pub fn subsystem(vm: &mut Vm) -> Result<Option<ObjRef>, VmError> {
     if !descends_from(vm, class, GAME_ENGINE)? {
         return Ok(None);
     }
-    let Some(prop) = vm.space.prop(class, "OnlineSubsystem") else {
-        return Err(bad("GameEngine declares no OnlineSubsystem"));
-    };
-    let sub = match vm.space.read(engine, prop.into())? {
+    require_resident(vm, engine, GET_ONLINE_SUBSYSTEM)?;
+    let (prop, prop_kind) = scalar_prop(vm, engine, "OnlineSubsystem", "GameEngine declares no OnlineSubsystem")?;
+    if !matches!(prop_kind, PropKind::Object { .. }) {
+        return Err(bad("GameEngine.OnlineSubsystem is not declared as a scalar object"));
+    }
+    require_not_skipped(vm, engine, prop, "OnlineSubsystem", GET_ONLINE_SUBSYSTEM)?;
+    let sub = match vm.space.read(engine, PropAddr::scalar(prop))? {
         Value::Object(slot) => *slot,
         other => return Err(bad(&format!("GameEngine.OnlineSubsystem holds a {}, not an object", other.kind_name()))),
     };
     let Some(s) = sub else {
         return Ok(None);
     };
+    require_resident(vm, s, GET_ONLINE_SUBSYSTEM)?;
     if !set_up(vm, s, |r| &r.interfaces)? {
-        return Err(unread(
-            "GameEngine.GetOnlineSubsystem: the online subsystem's player interface initialisation, which no set-up \
-             step recorded (section 7, open question 2); an empty PlayerInterface is not taken as status 0",
+        return Err(unported(
+            "GameEngine.GetOnlineSubsystem: the online subsystem's player interface initialisation \
+             (OnlineSubsystemSteamworks.Init, not ported); an empty PlayerInterface is not taken as status 0",
         ));
     }
-    // The receiver every `PlayerInterface` dispatch on the login path will reach (review r1 of #479, item 3). Each
-    // such dispatch first asks this native for the subsystem, and nothing on the path writes the field in between
-    // (sections 2, 5 and 6.2), so the receiver is checked here: only the Steamworks rule was read.
-    let receiver = match field(vm, s, "PlayerInterface")? {
-        Value::Object(o) | Value::Interface(o) => o,
+    // OnlineSubsystemSteamworks is the sole concrete OnlineSubsystem in PC Borderlands 2 (gaps §3.3); any other
+    // PlayerInterface class is an unsupported/synthetic subsystem (`NotPorted`).
+    let (p_pi, pi_kind) = scalar_prop(vm, s, "PlayerInterface", "the subsystem declares no PlayerInterface")?;
+    if !matches!(pi_kind, PropKind::Object { .. } | PropKind::Interface { .. }) {
+        return Err(bad("OnlineSubsystem.PlayerInterface is not declared as a scalar object or interface"));
+    }
+    require_not_skipped(vm, s, p_pi, "PlayerInterface", GET_ONLINE_SUBSYSTEM)?;
+    let receiver = match vm.space.read(s, PropAddr::scalar(p_pi))? {
+        Value::Object(o) | Value::Interface(o) => *o,
         other => return Err(bad(&format!("OnlineSubsystem.PlayerInterface holds a {}", other.kind_name()))),
     };
     if let Some(r) = receiver {
         let class = vm.space.heap.get(r)?.class;
         if !descends_from(vm, class, STEAMWORKS)? {
             let name = vm.space.classes.get_layout(class).map(|l| l.path().as_str().to_string()).unwrap_or_default();
-            return Err(NotYet::not_read(
+            return Err(NotYet::not_ported(
                 format!(
-                    "GameEngine.GetOnlineSubsystem: a PlayerInterface of class {name}, whose GetLoginStatus was not \
-                     read (section 7; only the Steamworks rule was read)"
+                    "GameEngine.GetOnlineSubsystem: unsupported non-Steamworks PlayerInterface class {name} \
+                     (OnlineSubsystemSteamworks is the sole concrete OnlineSubsystem)"
                 ),
                 RECORD,
             )
             .into());
         }
+        require_resident(vm, r, GET_ONLINE_SUBSYSTEM)?;
     }
     Ok(Some(s))
 }
 
-/// The Steamworks subsystem class, the one receiver whose `GetLoginStatus` the note read.
+/// The Steamworks subsystem class, the sole concrete `OnlineSubsystem` in PC Borderlands 2.
 pub const STEAMWORKS: &str = "OnlineSubsystemSteamworks.OnlineSubsystemSteamworks";
 
 /// Whether `class`, or a class above it, has the path `path`, walking the chain already in the layout table. No class
@@ -367,40 +466,41 @@ fn get_online_subsystem(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     Ok(Value::Object(subsystem(c.vm)?))
 }
 
-/// The value of `this`'s property `name`; a data error when its class declares none.
-fn field(vm: &Vm, this: ObjRef, name: &str) -> Result<Value, VmError> {
-    let class = vm.space.heap.get(this)?.class;
-    let prop = vm.space.prop(class, name).ok_or_else(|| bad(&format!("the subsystem declares no {name}")))?;
-    Ok(vm.space.read(this, prop.into())?.clone())
-}
-
 /// `OnlineSubsystemSteamworks.GetLoginStatus(LocalUserNum)` (module documentation).
 fn steamworks_login_status(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
-    let filled = match c.this {
-        Some(this) => set_up(c.vm, this, |r| &r.login_state)?,
-        None => false,
-    };
-    let Some(this) = c.this.filter(|_| filled) else {
-        return Err(NotYet::not_read(
+    let this = c.this.ok_or_else(|| bad("GetLoginStatus without a subsystem"))?;
+    require_resident(c.vm, this, STEAMWORKS_LOGIN_STATUS)?;
+    if !set_up(c.vm, this, |r| &r.login_state)? {
+        return Err(NotYet::not_ported(
             "OnlineSubsystemSteamworks.GetLoginStatus: the subsystem's login state (LoggedInStatus, \
-             LoggedInPlayerNum), which the world's set-up has not filled (section 7, open question 1)",
+             LoggedInPlayerNum from OnlineSubsystemSteamworks.Init, not ported)",
             RECORD,
         )
         .into());
-    };
+    }
     let number = match c.arg(0)? {
         Value::Byte(b) => i32::from(*b),
         other => return Err(bad(&format!("GetLoginStatus: LocalUserNum holds a {}, not a byte", other.kind_name()))),
     };
-    let player = match field(c.vm, this, "LoggedInPlayerNum")? {
-        Value::Int(i) => i,
+    let (p_player, player_kind) = scalar_prop(c.vm, this, "LoggedInPlayerNum", "the subsystem declares no LoggedInPlayerNum")?;
+    if !matches!(player_kind, PropKind::Int) {
+        return Err(bad("LoggedInPlayerNum is not declared as a scalar int"));
+    }
+    require_not_skipped(c.vm, this, p_player, "LoggedInPlayerNum", STEAMWORKS_LOGIN_STATUS)?;
+    let player = match c.vm.space.read(this, PropAddr::scalar(p_player))? {
+        Value::Int(i) => *i,
         other => return Err(bad(&format!("LoggedInPlayerNum holds a {}, not an int", other.kind_name()))),
     };
     if number != player {
         return Ok(Value::Byte(0));
     }
-    match field(c.vm, this, "LoggedInStatus")? {
-        Value::Byte(b) => Ok(Value::Byte(b)),
+    let (p_status, status_kind) = scalar_prop(c.vm, this, "LoggedInStatus", "the subsystem declares no LoggedInStatus")?;
+    if !matches!(status_kind, PropKind::Byte { .. }) {
+        return Err(bad("LoggedInStatus is not declared as a scalar byte"));
+    }
+    require_not_skipped(c.vm, this, p_status, "LoggedInStatus", STEAMWORKS_LOGIN_STATUS)?;
+    match c.vm.space.read(this, PropAddr::scalar(p_status))? {
+        Value::Byte(b) => Ok(Value::Byte(*b)),
         other => Err(bad(&format!("LoggedInStatus holds a {}, not a byte", other.kind_name()))),
     }
 }

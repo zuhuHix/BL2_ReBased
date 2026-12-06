@@ -2523,16 +2523,11 @@ fn the_current_playthrough_is_the_world_s_on_any_controller_in_off() {
     let path = "WillowGame.WillowPlayerController.GetCurrentPlaythrough";
     assert_eq!(env.call(path, Some(mine), vec![], MissionScript::n_playthrough).unwrap(), Value::Int(2));
     assert_eq!(env.call(path, Some(other), vec![], MissionScript::n_playthrough).unwrap(), Value::Int(2), "another controller");
-    // A strict subclass of the controller: the unread override, NotYet NotRead.
+    // A strict subclass of WillowPlayerController inherits the exact native GetCurrentPlaythrough virtual
+    // (NATIVE_WORLD_PAWN_MESHES_ONLINE_MISSION_NUMBERS_GAPS.md §4.1: WillowPendingLevelPlayerController is pure script).
     let sub = env.vm().find_class("WillowGame.ToySubPlayerController").unwrap();
     let sub = ow_vm::interp::instantiate_from_defaults(env.vm(), sub).unwrap();
-    match env.call(path, Some(sub), vec![], MissionScript::n_playthrough).unwrap_err() {
-        BehaviorError::Vm(VmError::NotYet(n)) => {
-            assert_eq!(n.missing, ow_core::Missing::NotRead, "{n}");
-            assert_eq!(n.what, ow_world::world::mission_numbers::CONTROLLER_OVERRIDE);
-        }
-        other => panic!("{other:?}"),
-    }
+    assert_eq!(env.call(path, Some(sub), vec![], MissionScript::n_playthrough).unwrap(), Value::Int(2));
     // Reference: another controller is outside the binding (the C++ stub line and zero).
     let mut env = Env::with_mode(false, ParityMode::Reference);
     let class = env.vm().find_class("WillowGame.WillowPlayerController").unwrap();
