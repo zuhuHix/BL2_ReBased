@@ -2,7 +2,7 @@
 //! `docs/verification/NATIVE_GUN_SHOTS_AND_DIALOG_GROUP.md` (PR #845, decision `2026-12-04-23`).
 //! Every package, class, and value is invented (AGENTS.md rule 9). AI-assisted (Antigravity / Gemini 4 Neon).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -1273,6 +1273,72 @@ fn sol_r1_finding1_fire_instant_shot_pellet_loop_spread_and_hitscan_trace_before
     assert_eq!(fired_hs.pellets_fired, 2);
     assert_eq!(fired_hs.outcomes.len(), 1);
     assert_eq!(*order.borrow(), vec!["trace:0", "trace:1", "damage:1:77"]);
+}
+
+/// Sol r2 finding 1: ALL pellet traces complete BEFORE the first damage / impact call runs, for both `HitScan`
+/// (`fire_type == 3`) and `Bullet` (`fire_type == 0`), so damage or impact behaviors from pellet 0 cannot change what
+/// pellet 1's trace observes.
+#[test]
+fn sol_r2_finding1_all_pellet_traces_complete_before_first_damage_call() {
+    let mut x = ShotFx::new(ParityMode::Off);
+    let player = x.make("WillowGame.WillowPlayerPawn");
+    let target = x.make("Engine.ToyPlainActor");
+    let hitscan_mode = x.firing_mode_obj(3, None);
+    let bullet_mode = x.firing_mode_obj(0, None);
+
+    // 1. Two-hit HitScan: BOTH trace:0 and trace:1 execute before damage:0 or damage:1, and trace:1 does NOT see
+    //    mutations written by damage:0.
+    let w_hs = x.weapon(2, 10.0, 77.0, &[], 1, 10);
+    let order_hs: RefCell<Vec<String>> = RefCell::new(Vec::new());
+    let damaged_yet = Cell::new(false);
+    let fired_hs = fire_instant_shot(
+        &mut x.vm,
+        w_hs,
+        Some(hitscan_mode),
+        Some(player),
+        Some(w_hs),
+        Some(player),
+        None,
+        |_vm, idx| {
+            assert!(!damaged_yet.get(), "trace:{idx} must run BEFORE any damage call");
+            order_hs.borrow_mut().push(format!("trace:{idx}"));
+            Ok(Some(ImpactRecord::new(Some(target), None, None)))
+        },
+        |_vm, idx, s| {
+            damaged_yet.set(true);
+            order_hs.borrow_mut().push(format!("damage:{idx}:{}", s.damage));
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(fired_hs.pellets_fired, 2);
+    assert_eq!(fired_hs.outcomes.len(), 2);
+    assert_eq!(*order_hs.borrow(), vec!["trace:0", "trace:1", "damage:0:77", "damage:1:77"]);
+
+    // 2. Two-hit Bullet: BOTH traces also complete before damage:0 and damage:1.
+    let w_b = x.weapon(2, 100.0, 100.0, &[], 1, 10);
+    let order_b: RefCell<Vec<String>> = RefCell::new(Vec::new());
+    let fired_b = fire_instant_shot(
+        &mut x.vm,
+        w_b,
+        Some(bullet_mode),
+        Some(player),
+        Some(w_b),
+        Some(player),
+        None,
+        |_vm, idx| {
+            order_b.borrow_mut().push(format!("trace:{idx}"));
+            Ok(Some(ImpactRecord::new(Some(target), None, None)))
+        },
+        |_vm, idx, s| {
+            order_b.borrow_mut().push(format!("damage:{idx}:{}", s.damage));
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(fired_b.pellets_fired, 2);
+    assert_eq!(fired_b.outcomes.len(), 2);
+    assert_eq!(*order_b.borrow(), vec!["trace:0", "trace:1", "damage:0:100", "damage:1:100"]);
 }
 
 /// Sol r1 finding 2: mid-flight removal of an amp modifier (or mutation of `InstantHitDamage`) does NOT alter the

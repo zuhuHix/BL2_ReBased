@@ -2661,16 +2661,52 @@ impl Run {
         level_before: i32,
         row: &str,
     ) -> Result<String, VmError> {
+        let pawn = self.pawns[index].enemy.pawn;
+        let kills = with_state(&self.world.vm, |s| {
+            s.kills.get(self.kills_seen..).map(<[crate::xp::Kill]>::to_vec).unwrap_or_default()
+        })?;
+        self.kills_seen += kills.len();
+        if self.world.vm.parity == ow_core::ParityMode::Off {
+            let _ = crate::loot::observe_off_drop(&mut self.world.vm, pawn)?;
+        }
+        let drops = crate::loot::drops_from(&self.world.vm, self.drops_seen)?;
+        self.drops_seen += drops.len();
+        let pool_after = match &self.bridge {
+            Some(b) => b.experience_pool(),
+            None => 0.0,
+        };
+        let (json, _) = self.record_player_hit_with(
+            index,
+            report,
+            &kills,
+            &drops,
+            pool_before,
+            pool_after,
+            level_before,
+            row,
+        )?;
+        Ok(json)
+    }
+
+    /// Records one player hit's pre-captured `kills` and `drops` under its own hit counter, returning `(hit_json, loot_json)`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn record_player_hit_with(
+        &mut self,
+        index: usize,
+        report: HitReport,
+        kills: &[crate::xp::Kill],
+        drops: &[crate::loot::LootDrop],
+        pool_before: f32,
+        pool_after: f32,
+        level_before: i32,
+        row: &str,
+    ) -> Result<(String, Option<String>), VmError> {
         let (pawn, row_class, level) = {
             let s = &self.pawns[index];
             (s.enemy.pawn, s.row_class.clone(), s.level)
         };
         let bridge = self.bridge.clone();
-        let vm = &mut self.world.vm;
-        // The kills this hit made (the experience natives record them): one row per kill, the credit being what the
-        // bridge player's pool gained.
-        let kills = with_state(vm, |s| s.kills.clone())?;
-        for kill in kills.iter().skip(self.kills_seen) {
+        for kill in kills {
             if kill.killed != Some(pawn) {
                 continue;
             }
@@ -2680,9 +2716,7 @@ impl Run {
                 let _ = write!(id, ".{}", self.kill_tag);
             }
             let credit = match &bridge {
-                Some(b) if !kill.credits.is_empty() => {
-                    Some(player::credit(pool_before, b.experience_pool())?)
-                }
+                Some(_) if !kill.credits.is_empty() => Some(player::credit(pool_before, pool_after)?),
                 _ => None,
             };
             self.kill_rows.push(KillRow {
@@ -2691,7 +2725,6 @@ impl Run {
                 credit,
             });
         }
-        self.kills_seen = kills.len();
         // A shot counts apart from the scripted hits, so a `hit` row keeps its number whatever `fire` steps run.
         let key = if row == "hit" {
             format!("{row_class}{level}")
@@ -2706,7 +2739,8 @@ impl Run {
         self.row(&format!("{id}.health_after"), report.health_after);
         let mut result = hit_json(&report);
         let key = id.strip_prefix("hit.").unwrap_or(&id).to_string();
-        if let Some(loot) = self.loot_after(pawn, &key)? {
+        let loot_json = self.record_loot_drops(pawn, &key, drops);
+        if let Some(ref loot) = loot_json {
             result.pop();
             let _ = write!(result, ",\"loot\":{loot}}}");
         }
@@ -2715,17 +2749,10 @@ impl Run {
             result.pop();
             let _ = write!(result, ",\"down\":{}}}", self.down_json()?);
         }
-        Ok(result)
+        Ok((result, loot_json))
     }
 
-    /// The death roll(s) a hit on `pawn` made since the last report (C++ `lootAfter`): rows `loot.<key>.*` and the
-    /// last roll as JSON.
-    fn loot_after(&mut self, pawn: ObjRef, key: &str) -> Result<Option<String>, VmError> {
-        if self.world.vm.parity == ow_core::ParityMode::Off {
-            let _ = crate::loot::observe_off_drop(&mut self.world.vm, pawn)?;
-        }
-        let drops = crate::loot::drops_from(&self.world.vm, self.drops_seen)?;
-        self.drops_seen += drops.len();
+    fn record_loot_drops(&mut self, pawn: ObjRef, key: &str, drops: &[crate::loot::LootDrop]) -> Option<String> {
         let mut text = None;
         for drop in drops.iter().filter(|d| d.pawn == pawn) {
             for (k, v) in crate::loot::loot_rows(drop, key) {
@@ -2733,7 +2760,7 @@ impl Run {
             }
             text = Some(crate::loot::loot_json(drop));
         }
-        Ok(text)
+        text
     }
 
     /// `rollpool:<pawn>:<pool path>[:<stage>[:<count>]]` (C++ `rollPoolSteps`): `ItemPool.SpawnBalancedInventoryFromPool`

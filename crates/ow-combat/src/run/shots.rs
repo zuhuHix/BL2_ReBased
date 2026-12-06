@@ -160,8 +160,8 @@ impl Run {
                 "fire",
             );
         }
-        // Off (Sol r1 finding 1): route `fire:<pawn>` through the full Off multi-pellet / no-firing-mode /
-        // HitScan trace-before-damage / ImpactResponses + RunBehaviorsForImpact pipeline.
+        // Off (Sol r1 finding 1 + Sol r2 findings 2, 3, 5): route `fire:<pawn>` through the full Off multi-pellet /
+        // no-firing-mode / HitScan trace-before-damage / ImpactResponses + RunBehaviorsForImpact pipeline.
         let mode = match mode {
             Some(m) => Some(crate::hit::access::loaded(&mut self.world.vm, m)?),
             None => None,
@@ -172,11 +172,21 @@ impl Run {
             Some(b) => (b.player_controller(), self.bridge_pawn(&**b)?),
             None => (self.players[0].controller, self.players[0].pawn),
         };
-        let (pool_before, level_before) = match &bridge {
-            Some(b) => (b.experience_pool(), b.player_level(&self.world.vm)?),
-            None => (0.0, 0),
-        };
-        let mut pellet_reports: Vec<Result<HitReport, VmError>> = Vec::new();
+        // Sol r2 finding 2: resolve `IDamageSurface` table and build typed harness `HitInfo` + `ImpactInfo` payload
+        // when the fixture/cooked packages declare them, so parameterized `GetDamageSurfaceTypeFromHit` and impact
+        // behaviors receive typed hit data instead of `None`.
+        let harness_impact = harness_impact_record(&mut self.world.vm, target_pawn)?;
+        struct PelletHit {
+            result: Result<HitReport, VmError>,
+            kills: Vec<crate::xp::Kill>,
+            drops: Vec<crate::loot::LootDrop>,
+            pool_before: f32,
+            pool_after: f32,
+            level_before: i32,
+        }
+        let mut pellet_hits: Vec<PelletHit> = Vec::new();
+        let mut drops_cursor = self.drops_seen;
+        let mut kills_cursor = self.kills_seen;
         let fired = shot::fire_instant_shot(
             &mut self.world.vm,
             weapon,
@@ -185,8 +195,12 @@ impl Run {
             Some(weapon),
             Some(shooter_controller),
             None,
-            |_vm, _pellet_idx| Ok(Some(ImpactRecord::new(Some(target_pawn), None, None))),
+            |_vm, _pellet_idx| Ok(Some(harness_impact.clone())),
             |vm, _pellet_idx, s| {
+                let (pool_before, level_before) = match &bridge {
+                    Some(b) => (b.experience_pool(), b.player_level(vm)?),
+                    None => (0.0, 0),
+                };
                 let res = match &bridge {
                     Some(_) => player::with_player_pawn(vm, shooter_controller, shooter_pawn, |vm, _| {
                         hit::hit_with(
@@ -209,36 +223,94 @@ impl Run {
                         s.parts,
                     ),
                 };
-                match res {
-                    Ok(report) => {
-                        pellet_reports.push(Ok(report));
-                        Ok(())
-                    }
-                    Err(VmError::NotYet(n)) => Err(VmError::NotYet(n)),
-                    Err(e) if bridge.is_some() => {
-                        pellet_reports.push(Err(e));
-                        Ok(())
-                    }
-                    Err(e) => Err(e),
+                // Sol r2 finding 3: propagate any latched terminal combat stop (e.g. `StepLimit`) IMMEDIATELY before
+                // impact behaviors or additional pellets can run, even for bridged runs!
+                if let Some(stop) = hit::partial_commit_stop(vm) {
+                    return Err(stop);
                 }
+                let entry_res = match res {
+                    Ok(report) => Ok(report),
+                    Err(VmError::NotYet(n)) => return Err(VmError::NotYet(n)),
+                    Err(e @ VmError::StepLimit { .. }) => return Err(e),
+                    Err(e) if bridge.is_some() => Err(e),
+                    Err(e) => return Err(e),
+                };
+                // Sol r2 finding 5: drain kills & loot immediately per pellet so later pellets' drops are attributed
+                // to the pellet that produced them rather than pellet 0.
+                let _ = crate::loot::observe_off_drop(vm, target_pawn)?;
+                let pellet_drops = crate::loot::drops_from(vm, drops_cursor)?;
+                drops_cursor += pellet_drops.len();
+                let pellet_kills = hit::with_state(vm, |st| {
+                    st.kills.get(kills_cursor..).map(<[crate::xp::Kill]>::to_vec).unwrap_or_default()
+                })?;
+                kills_cursor += pellet_kills.len();
+                let pool_after = match &bridge {
+                    Some(b) => b.experience_pool(),
+                    None => 0.0,
+                };
+                pellet_hits.push(PelletHit {
+                    result: entry_res,
+                    kills: pellet_kills,
+                    drops: pellet_drops,
+                    pool_before,
+                    pool_after,
+                    level_before,
+                });
+                Ok(())
             },
         )?;
         self.check_partial_commit_stop()?;
+        self.drops_seen = drops_cursor;
+        self.kills_seen = kills_cursor;
+        // Capture any trailing drops/kills produced by post-damage impact behaviors after the last pellet's TakeDamage.
+        let _ = crate::loot::observe_off_drop(&mut self.world.vm, target_pawn)?;
+        let trailing_drops = crate::loot::drops_from(&self.world.vm, self.drops_seen)?;
+        self.drops_seen += trailing_drops.len();
+        let trailing_kills = hit::with_state(&self.world.vm, |st| {
+            st.kills.get(self.kills_seen..).map(<[crate::xp::Kill]>::to_vec).unwrap_or_default()
+        })?;
+        self.kills_seen += trailing_kills.len();
+        if let Some(last) = pellet_hits.last_mut() {
+            last.drops.extend(trailing_drops);
+            last.kills.extend(trailing_kills);
+        }
         if fired.pellets_fired == 0 {
             return Ok(r#"{"pellets":0}"#.to_string());
         }
         let mut last_json: Option<String> = None;
-        for entry in pellet_reports {
-            let report = match entry {
+        let mut last_loot_json: Option<String> = None;
+        let mut last_had_loot = false;
+        for entry in pellet_hits {
+            let report = match entry.result {
                 Ok(r) => r,
                 Err(e) => {
                     self.script_error(&e);
                     HitReport::default()
                 }
             };
-            last_json = Some(self.record_player_hit(index, report, pool_before, level_before, "fire")?);
+            let (json, loot_json) = self.record_player_hit_with(
+                index,
+                report,
+                &entry.kills,
+                &entry.drops,
+                entry.pool_before,
+                entry.pool_after,
+                entry.level_before,
+                "fire",
+            )?;
+            last_had_loot = loot_json.is_some();
+            if loot_json.is_some() {
+                last_loot_json = loot_json;
+            }
+            last_json = Some(json);
         }
-        if let Some(json) = last_json {
+        if let Some(mut json) = last_json {
+            // Retain the last pellet's loot JSON in the fire result if an earlier pellet dropped loot and the final
+            // pellet hit an already-dead pawn without dropping new loot.
+            if !last_had_loot && let Some(loot) = last_loot_json {
+                json.pop();
+                let _ = write!(json, ",\"loot\":{loot}}}");
+            }
             Ok(json)
         } else {
             let batches: usize = fired.outcomes.iter().map(|o| o.behavior_batches_run).sum();
@@ -248,6 +320,96 @@ impl Run {
             ))
         }
     }
+}
+
+/// Builds a typed harness [`ImpactRecord`] for `fire:<pawn>` (Sol r2 finding 2): resolves `WillowGame.IDamageSurface`
+/// when present, instantiates `HitInfo` matching `GetDamageSurfaceTypeFromHit`'s parameter struct (or
+/// `Engine.Actor.TraceHitInfo`), and instantiates `ImpactInfo` matching `BehaviorParameterUnion.ImpactInfoData` (or
+/// `Engine.Weapon.ImpactInfo`) with `HitActor = target_pawn` and `HitInfo` populated.
+fn harness_impact_record(vm: &mut ow_vm::api::Vm, target_pawn: ObjRef) -> Result<ImpactRecord, VmError> {
+    use ow_object::layout::PropKind;
+    use ow_object::value::Value;
+
+    let (target_class, target_state) = {
+        let obj = vm.space.heap.get(target_pawn)?;
+        (obj.class, obj.state)
+    };
+    if let Ok(iface) = vm.find_class("WillowGame.IDamageSurface") {
+        let _ = vm.implements_checked(target_class, iface)?;
+    }
+
+    let mut hit_info_ty = None;
+    if let Some(f) = vm.find_method(target_class, "GetDamageSurfaceTypeFromHit", target_state)?
+        && let Some(PropKind::Struct(ty)) = vm.function(f).and_then(|d| d.params.first()).map(|p| &p.kind)
+    {
+        hit_info_ty = Some(*ty);
+    }
+    if hit_info_ty.is_none() {
+        hit_info_ty = vm.space.classes.struct_by_path("Engine.Actor.TraceHitInfo");
+    }
+    let mut hit_info = match hit_info_ty {
+        Some(ty) => Some(
+            vm.space
+                .classes
+                .struct_defaults(ty)
+                .map_err(|e| VmError::from(ow_object::heap::HeapError::Layout(e)))?,
+        ),
+        None => None,
+    };
+
+    let mut impact_ty = None;
+    if let Ok(run_fn) = vm.find_function("Engine.BehaviorBase.RunBehaviors")
+        && let Some(PropKind::Struct(event_ty)) = vm.function(run_fn).and_then(|d| d.params.get(4)).map(|p| &p.kind)
+        && let Some(ev_layout) = vm.space.classes.struct_layout(*event_ty)
+        && let Some((_, params_decl)) = vm.space.names.find("Parameters").and_then(|id| ev_layout.field(id))
+        && let PropKind::Array(inner) = &params_decl.kind
+        && let PropKind::Struct(union_ty) = **inner
+        && let Some(u_layout) = vm.space.classes.struct_layout(union_ty)
+        && let Some((_, imp_decl)) = vm.space.names.find("ImpactInfoData").and_then(|id| u_layout.field(id))
+        && let PropKind::Struct(ty) = imp_decl.kind
+    {
+        impact_ty = Some(ty);
+    }
+    if impact_ty.is_none() {
+        impact_ty = vm.space.classes.struct_by_path("Engine.Weapon.ImpactInfo");
+    }
+
+    let impact_value = match impact_ty {
+        Some(ty) => {
+            let mut val = vm
+                .space
+                .classes
+                .struct_defaults(ty)
+                .map_err(|e| VmError::from(ow_object::heap::HeapError::Layout(e)))?;
+            if let Some(layout) = vm.space.classes.struct_layout(ty).cloned() {
+                if let Some((idx, decl)) = vm.space.names.find("HitActor").and_then(|id| layout.field(id))
+                    && matches!(decl.kind, PropKind::Object { .. })
+                    && let Some(s) = val.struct_mut()
+                    && let Some(slot) = s.fields.get_mut(idx as usize)
+                {
+                    *slot = Value::Object(Some(target_pawn));
+                }
+                if let Some((idx, decl)) = vm.space.names.find("HitInfo").and_then(|id| layout.field(id))
+                    && let PropKind::Struct(expected_hi_ty) = decl.kind
+                {
+                    if let Some(ref hi) = hit_info {
+                        if hi.as_struct().is_some_and(|s| s.ty == expected_hi_ty)
+                            && let Some(s) = val.struct_mut()
+                            && let Some(slot) = s.fields.get_mut(idx as usize)
+                        {
+                            *slot = hi.clone();
+                        }
+                    } else if let Some(default_hi) = val.as_struct().and_then(|s| s.fields.get(idx as usize)).cloned() {
+                        hit_info = Some(default_hi);
+                    }
+                }
+            }
+            Some(val)
+        }
+        None => None,
+    };
+
+    Ok(ImpactRecord::new(Some(target_pawn), hit_info, impact_value))
 }
 
 #[cfg(test)]

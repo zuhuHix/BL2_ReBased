@@ -1054,18 +1054,27 @@ pub fn fire_instant_shot(
 
     let before = Counters::read(vm);
     let mut spread_draws = 0usize;
-    let mut outcomes = Vec::with_capacity(tpl.pellets as usize);
+    // Phase 1 (Sol r2 finding 1): trace ALL pellets BEFORE applying any damage or impact behaviors, so damage/impact
+    // side effects from earlier pellets cannot alter what later pellet traces observe.
+    let mut traced: Vec<(i32, ImpactRecord)> = Vec::with_capacity(tpl.pellets as usize);
     for pellet_idx in 0..tpl.pellets {
         spread_draws += draw_pellet_spread(vm, tpl.spread);
-        let Some(impact) = trace_pellet(vm, pellet_idx)
+        if let Some(impact) = trace_pellet(vm, pellet_idx)
             .map_err(|e| after_counted_writes(vm, before, e))?
-        else {
-            continue;
-        };
+        {
+            traced.push((pellet_idx, impact));
+        }
+    }
+    // Phase 2: process traced impacts/damage in pellet order.
+    let mut outcomes = Vec::with_capacity(traced.len());
+    for (pellet_idx, impact) in traced {
+        if let Some(stop) = super::partial_commit_stop(vm) {
+            return Err(stop);
+        }
         let pellet_shot = match &bullet_shot {
             Some(s) => s.clone(),
             None => {
-                // HitScan (fire_type == 3): trace ran FIRST; now read full InstantHitDamage after the hit.
+                // HitScan (fire_type == 3): all traces ran FIRST; now read full InstantHitDamage for each hit.
                 let damage = pellet_damage(vm, weapon, tpl.fire_type, tpl.pellets, shooter)
                     .map_err(|e| after_counted_writes(vm, before, e))?;
                 Shot {
@@ -1092,6 +1101,9 @@ pub fn fire_instant_shot(
         )
         .map_err(|e| after_counted_writes(vm, before, e))?;
         outcomes.push(out);
+        if let Some(stop) = super::partial_commit_stop(vm) {
+            return Err(stop);
+        }
     }
     Ok(FiredInstantShot {
         pellets_fired: tpl.pellets,
@@ -1924,6 +1936,9 @@ pub fn process_instant_hit_bullet(
 
     let regular_damage_applied = if let Some(s) = shot_to_apply {
         take_damage(vm, s).map_err(|e| after_counted_writes(vm, before, e))?;
+        if let Some(stop) = super::partial_commit_stop(vm) {
+            return Err(stop);
+        }
         true
     } else {
         false

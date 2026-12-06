@@ -43,9 +43,19 @@ enum Shape {
 /// `ToyNativeAIPawn` (listed as native by the test that needs it), `ToyPlainPawn` (a `WillowPawn` that is not an AI
 /// pawn) and `ProjectileDefinition`.
 fn willow(shape: Shape) -> Vec<u8> {
-    let mut t = ScriptToy::with_imports(&["Class", "Function", "BoolProperty", "ByteProperty", "IntProperty", "ObjectProperty"]);
+    let mut t = ScriptToy::with_imports(&[
+        "Class",
+        "Function",
+        "BoolProperty",
+        "ByteProperty",
+        "IntProperty",
+        "ObjectProperty",
+        "ClassProperty",
+    ]);
     let object = t.class("Object", 0);
+    let proj = t.class("WillowProjectile", object);
     let definition = t.class("ProjectileDefinition", object);
+    t.prop_tail("Class", definition, "ProjectileClass", 0, &ow_package::testkit::ints(&[object, proj]));
     let pawn = t.class("WillowPawn", object);
     match shape {
         Shape::NoRole => {}
@@ -125,7 +135,15 @@ fn fx_with(mode: ParityMode, shape: Shape) -> Fx {
     let defs = DefStore::from_synthetic(&dir, &files, IdentityPolicy::FirstInScanOrder, mode).unwrap();
     let mut vm = Vm::new(ObjectSpace::new(), defs, Rc::new(AttributeSystem::new_empty()), mode);
     // The classes are loaded by the fixture, so no answer below is the first to load one.
-    for c in ["ProjectileDefinition", "WillowPawn", "WillowAIPawn", "ToyAIPawnChild", "ToyNativeAIPawn", "ToyPlainPawn"] {
+    for c in [
+        "WillowProjectile",
+        "ProjectileDefinition",
+        "WillowPawn",
+        "WillowAIPawn",
+        "ToyAIPawnChild",
+        "ToyNativeAIPawn",
+        "ToyPlainPawn",
+    ] {
         vm.find_class(&format!("WillowGame.{c}")).unwrap();
     }
     Fx { vm, dir }
@@ -153,6 +171,8 @@ impl Fx {
         self.set(pawn, "Role", Value::Byte(role));
         if projectile {
             let d = self.make("ProjectileDefinition");
+            let proj_cls = self.vm.find_class("WillowGame.WillowProjectile").unwrap();
+            self.set(d, "ProjectileClass", Value::Class(Some(proj_cls)));
             self.set(pawn, "PerchProjectile", Value::Object(Some(d)));
         }
         self.set(pawn, "bPerchAttached", Value::Bool(attached));
@@ -199,15 +219,16 @@ impl Fx {
         self.refuses_with(pawn, &[], what);
     }
 
-    /// D3 without opt-in [`HeadlessPerchDropVisuals`] refuses with `NotYet { NotPorted }`, zero writes/loads/draws.
+    /// D3 in default Off (`NATIVE_RESOURCE_POOL_GAPS.md` §4.3 + Sol r2 finding 4): active drop refuses write-free
+    /// with `Missing::LayerAbsent("projectile initialization")` WITHOUT requiring `HeadlessPerchDropVisuals`.
     fn refuses_d3_default_off(&mut self, pawn: ObjRef) {
         let before = self.counters();
         match drop_combat_perch(&mut self.vm, pawn) {
             Err(VmError::NotYet(n)) => {
-                assert_eq!((n.missing, n.record), (Missing::NotPorted, RECORD_POOL_PERCH_CLOSURES), "{n}");
-                assert!(n.what.contains("HeadlessPerchDropVisuals"), "{n}");
+                assert_eq!((n.missing, n.record), (Missing::LayerAbsent(PERCH_INIT_LAYER), GAPS_RECORD), "{n}");
+                assert!(!ow_core::notyet::is_partial_writes(&n.what), "must be write-free: {n}");
             }
-            other => panic!("expected D3 NotPorted refusal, got {other:?}"),
+            other => panic!("expected D3 LayerAbsent refusal, got {other:?}"),
         }
         assert_eq!(self.counters(), before, "a refusal writes, loads and draws nothing");
     }
@@ -342,7 +363,10 @@ fn both_registration_orders_and_reference() {
     let pawn = x.pawn("WillowAIPawn", 3, true, true);
     let f = x.vm.find_function(DROP_COMBAT_PERCH).unwrap();
     assert!(
-        matches!(x.vm.call(f, Some(pawn), vec![]), Err(VmError::NotYet(ref n)) if n.what == PERCH_DROP_VISUALS_REFUSAL),
+        matches!(
+            x.vm.call(f, Some(pawn), vec![]),
+            Err(VmError::NotYet(ref n)) if n.missing == Missing::LayerAbsent(PERCH_INIT_LAYER) && n.record == GAPS_RECORD
+        ),
         "the rule kept"
     );
 
@@ -372,8 +396,12 @@ fn died_reaches_the_rule_in_off_and_the_no_op_in_reference() {
         let perched = x.pawn("WillowAIPawn", 3, true, true);
         let before = x.counters();
         match x.vm.call(f, Some(perched), vec![Value::Object(None)]) {
-            Err(VmError::NotYet(n)) => assert!(n.what.contains("HeadlessPerchDropVisuals"), "death first {death_first}: {n}"),
-            other => panic!("death first {death_first}: expected D3, got {other:?}"),
+            Err(VmError::NotYet(n)) => assert_eq!(
+                (n.missing, n.record),
+                (Missing::LayerAbsent(PERCH_INIT_LAYER), GAPS_RECORD),
+                "death first {death_first}: {n}"
+            ),
+            other => panic!("death first {death_first}: expected D3 LayerAbsent, got {other:?}"),
         }
         assert_eq!(x.counters(), before, "death first {death_first}: #518's counters");
         let slice = x.pawn("WillowAIPawn", 3, false, false);
@@ -604,9 +632,9 @@ mod d3_tests {
         }
     }
 
-    /// Sol r1 Finding 4 (`NATIVE_RESOURCE_POOL_GAPS.md` §4.3): active D3 perch drop refuses write-free with
-    /// `LayerAbsent("projectile initialization")` BEFORE spawning any actor, mutating pawn fields, or firing
-    /// `PreBeginPlay` (so incomplete projectile gameplay state and inherited `Instigator` cannot leak).
+    /// Sol r1 Finding 4 + Sol r2 Finding 4 (`NATIVE_RESOURCE_POOL_GAPS.md` §4.3): active D3 perch drop refuses
+    /// write-free with `LayerAbsent("projectile initialization")` in DEFAULT Off (WITHOUT enabling
+    /// `HeadlessPerchDropVisuals`), BEFORE spawning any actor, mutating pawn fields, or firing `PreBeginPlay`.
     #[test]
     fn d3_active_drop_refuses_layer_absent_write_free_without_spawning_or_begin_play() {
         use std::cell::RefCell;
@@ -617,7 +645,6 @@ mod d3_tests {
             "WillowGame.DeployableTurretActor",
         ] {
             let mut x = D3Fx::new(ParityMode::Off);
-            enable_headless_perch_drop_visuals(&mut x.world.vm).unwrap();
             let pre_calls = Rc::new(RefCell::new(0u32));
             let pre_calls_cb = pre_calls.clone();
             let pre_fn = x.world.vm.find_function("WillowGame.WillowProjectile.PreBeginPlay").unwrap();
@@ -659,10 +686,11 @@ mod d3_tests {
         }
     }
 
+    /// Sol r2 Finding 4 (`NATIVE_RESOURCE_POOL_GAPS.md` §4.3): null `ProjectileClass` returns `Ok(())` cleanly
+    /// write-free in DEFAULT Off WITHOUT requiring `HeadlessPerchDropVisuals`.
     #[test]
     fn d3_null_projectile_class_returns_without_modifying_pawn() {
         let mut x = D3Fx::new(ParityMode::Off);
-        enable_headless_perch_drop_visuals(&mut x.world.vm).unwrap();
         let (pawn, def) = x.setup_perched("WillowGame.WillowAIPawn", true, false, 5, 0);
         let before_writes = x.world.vm.space.heap.committed_writes();
         let before_actors = x.world.actors().borrow().list().len();
@@ -676,7 +704,6 @@ mod d3_tests {
     #[test]
     fn d3_stale_world_info_propagates_heap_error_with_zero_writes() {
         let mut x = D3Fx::new(ParityMode::Off);
-        enable_headless_perch_drop_visuals(&mut x.world.vm).unwrap();
         let (pawn, def) = x.setup_perched("WillowGame.WillowAIPawn", true, true, 5, 0);
         let wi = x.world.actors().borrow().world_info().unwrap();
         x.world.vm.space.free(wi).unwrap();
