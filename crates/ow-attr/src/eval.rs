@@ -215,8 +215,10 @@ pub fn load_free<T>(unit: &'static str, f: impl FnOnce() -> T) -> T {
 }
 
 /// The load-free scope's check, shared by every load path that honours it ([`load_free`]): inside a scope, an unloaded
-/// handle `obj` is `NotYet { NotPorted }`, "<unit>: <role> <name> is an unloaded handle (a load is a write)";
-/// otherwise, or for any other object, nothing.
+/// handle `obj` is `NotYet { NotPorted }` (host residency boundary; binary audit confirms zero lazy package loads in
+/// `AddAttributeModifier` / `EvaluateInitializationData`, `NATIVE_ATTR_EFFECTS_AND_ADD_NATIVE_GAPS.md` §3 and
+/// `NATIVE_ATTR_EVAL_GAPS.md` §3), "<unit>: <role> <name> is an unloaded handle (a load is a write)"; otherwise, or
+/// for any other object, nothing.
 pub(crate) fn load_free_refusal(
     space: &ObjectSpace,
     defs: &ow_defs::DefStore,

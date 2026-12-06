@@ -1144,7 +1144,7 @@ fn no_globals_is_layer_absent_and_an_unset_definition_is_not_read() {
     let mut x = Fx::new();
     let g = x.globals;
     x.set(g, "TheGlobalsDefinition", Value::Object(None));
-    assert_eq!(not_yet(x.run().unwrap_err()).missing, Missing::NotRead);
+    assert_eq!(not_yet(x.run().unwrap_err()).missing, Missing::NotPorted);
     x.untouched();
 }
 
@@ -1165,7 +1165,7 @@ fn the_preflight_refuses_globals_of_another_class_and_an_unset_definition() {
     let mut x = Fx::new();
     let g = x.globals;
     x.set(g, "TheGlobalsDefinition", Value::Object(None));
-    assert_eq!(not_yet(preflight(&mut x.vm).unwrap_err()).missing, Missing::NotRead);
+    assert_eq!(not_yet(preflight(&mut x.vm).unwrap_err()).missing, Missing::NotPorted);
 }
 
 #[test]

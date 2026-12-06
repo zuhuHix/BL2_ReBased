@@ -115,7 +115,7 @@ pub fn build(cooked: &Path, map: &str, notes: &mut Vec<String>) -> Result<(World
         .bring_up
         .failures
         .iter()
-        .filter(|f| f.actor == game)
+        .filter(|f| Some(f.actor) == game)
         .map(|f| format!("{}: {}", f.step, f.text.chars().take(160).collect::<String>()))
         .collect();
     note(&mut world, notes, format!(

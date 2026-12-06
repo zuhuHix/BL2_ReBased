@@ -574,7 +574,7 @@ fn adjust_momentum_review_of_798() {
             assert_eq!(n.missing, Missing::NotPorted, "{n}");
             n.what.to_string()
         }
-        other => panic!("{other:?}"),
+        other => panic!("expected NotPorted, got {other:?}"),
     };
     assert!(what.contains("is an unloaded handle (a load is a write)"), "{what}");
     assert!(x.world.vm.defs.is_unloaded(&x.world.vm.space, cold), "nothing loaded");

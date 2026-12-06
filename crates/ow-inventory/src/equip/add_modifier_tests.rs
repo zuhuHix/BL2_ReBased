@@ -204,10 +204,10 @@ impl Fx {
     }
 }
 
-fn not_read(r: Result<Value, VmError>) -> String {
+fn not_ported(r: Result<Value, VmError>) -> String {
     match r {
         Err(VmError::NotYet(n)) => {
-            assert_eq!(n.missing, Missing::NotRead, "{n}");
+            assert_eq!(n.missing, Missing::NotPorted, "{n}");
             n.to_string()
         }
         other => panic!("expected a NotYet, got {other:?}"),
@@ -269,7 +269,7 @@ fn unloaded_definition_context_and_resolver_refuse_before_any_write() {
     ];
     for (this, context, want, handle) in cases {
         let before = Counters::read(&fx.vm);
-        let text = not_read(fx.add(this, context, Some(m)));
+        let text = not_ported(fx.add(this, context, Some(m)));
         assert!(text.contains(want) && text.contains(UNLOADED) && !text.contains("partial writes"), "{text}");
         assert_eq!(Counters::read(&fx.vm), before, "{want}: nothing counted");
         assert!(fx.vm.defs.is_unloaded(&fx.vm.space, handle), "{want}: still unloaded");
@@ -295,13 +295,7 @@ fn an_unloaded_default_is_refused_in_the_probe_and_not_loaded() {
     let mind = fx.obj("Engine.ToyMind");
     let m = fx.modifier();
     let before = Counters::read(&fx.vm);
-    let text = match fx.add(d, Some(mind), Some(m)) {
-        Err(VmError::NotYet(n)) => {
-            assert_eq!(n.missing, Missing::NotPorted, "{n}");
-            n.to_string()
-        }
-        other => panic!("expected a NotYet, got {other:?}"),
-    };
+    let text = not_ported(fx.add(d, Some(mind), Some(m)));
     assert!(text.contains("a default value's handle") && text.contains(UNLOADED), "{text}");
     assert_eq!(Counters::read(&fx.vm), before, "nothing counted");
     assert!(fx.vm.defs.is_unloaded(&fx.vm.space, lazy_init), "not loaded");
