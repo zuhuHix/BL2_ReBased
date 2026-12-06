@@ -30,7 +30,7 @@ use ow_vm::api::Vm;
 use ow_vm::error::VmError;
 
 use super::additive_override::{self, Reads, resident};
-use super::anim_tree_copy::{class_of, class_path, elements, object_of, truth, write};
+use super::anim_tree_copy::{class_of, class_path, elements, object_of, truth, write, write_fixup};
 use super::body_composition::{field, set_field};
 use super::per_bone_weights::{self, Build, MAX_BONES, too_many_bones};
 use super::skeletal::{self, ReferenceSkeleton};
@@ -319,9 +319,11 @@ fn runs_d(k: Kind) -> bool {
     matches!(k, Kind::D | Kind::SequenceBlendBase)
 }
 
-/// The child slots of `node` (its `Children`).
+/// The child slots of `node` (its `Children`). Uses `anim_tree_copy::read` directly so inherited skipped-decode taint
+/// on untouched `AnimBlendChild` fields (e.g. `Name`, preserved via `write_fixup` in `anim_tree_copy`) does not abort
+/// partial child-slot fix-ups during tree instancing.
 fn slots(vm: &Vm, node: ObjRef) -> Result<Vec<Value>, VmError> {
-    elements(&read(vm, node, "Children")?, "Children")
+    elements(&super::anim_tree_copy::read(vm, node, "Children")?, "Children")
 }
 
 /// The sum of the child weights of the slots not marked `bIsAdditive`, over `slots`.
@@ -1932,7 +1934,7 @@ fn write_head_inner(vm: &mut Vm, component: ObjRef, node: ObjRef, build: Option<
             }
         }
         if changed {
-            write(vm, node, "Children", Value::array(list))?;
+            write_fixup(vm, node, "Children", Value::array(list))?;
         }
     }
     match k {
@@ -1956,7 +1958,7 @@ fn write_head_inner(vm: &mut Vm, component: ObjRef, node: ObjRef, build: Option<
                 && float(&field(vm, first, "Weight", "AnimBlendChild")?) != 1.0
             {
                 set_field(vm, first, "Weight", Value::Float(1.0), "AnimBlendChild")?;
-                write(vm, node, "Children", Value::array(list))?;
+                write_fixup(vm, node, "Children", Value::array(list))?;
             }
         }
         Kind::AddCameraBone => {
@@ -2357,7 +2359,7 @@ fn write_tail_inner(vm: &mut Vm, component: ObjRef, node: ObjRef) -> Result<(), 
             let w = first_weight(vm, &list)?;
             if let Some(first) = list.first_mut() {
                 set_field(vm, first, "Weight", Value::Float(w), "AnimBlendChild")?;
-                write(vm, node, "Children", Value::array(list.clone()))?;
+                write_fixup(vm, node, "Children", Value::array(list.clone()))?;
             }
             // Section 5.2 (`set_active_child`): when non-additive weights sum to <= 1e-5, call SetTargetAnim.
             if non_additive_sum(vm, &list)? <= 1e-5 {

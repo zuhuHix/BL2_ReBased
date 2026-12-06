@@ -10,9 +10,10 @@
 //! 1. **Arguments:** each an object reference or None, else `VmError::Script`; a set expansion that is not a
 //!    `WillowGame.DownloadableExpansionDefinition` is `VmError::Script`.
 //! 2. **A None controller:** false.
-//! 3. **The controller:** not a `WillowPlayerController`: `VmError::Script`. A strict subclass: [`SUBCLASS`],
-//!    `NotYet { NotRead }` (whether it overrides the current-playthrough virtual is not read). Otherwise the index is
-//!    the bridge's current playthrough (the caller passes it).
+//! 3. **The controller:** not a `WillowPlayerController` (or subclass): `VmError::Script`. Otherwise the index is the
+//!    bridge's current playthrough (the caller passes it). `WillowPendingLevelPlayerController` is the sole subclass in
+//!    the nine core packages and inherits `GetCurrentPlaythrough` unmodified
+//!    (`docs/verification/NATIVE_GAMEPLAY_BALANCE_SKILLS_AND_VM_GAPS.md` §4, UNVERIFIED in game).
 //! 4. **The index** outside the controller's `MissionPlaythroughs`: false.
 //! 5. **The tracker's list** (the caller's step, `crate::bridge`): the set-up build's refusal replayed, then
 //!    `NotYet { LayerAbsent }` while no list was built, as `GetAllMissions` answers.
@@ -72,7 +73,21 @@ fn is_a(vm: &Vm, class: ClassId, path: &str) -> bool {
 /// Property `name` of `o`, or bad data.
 fn prop(vm: &Vm, o: ObjRef, name: &str) -> Result<Value, VmError> {
     let class = vm.space.heap.get(o)?.class;
+    if vm.space.classes.get_layout(class).is_some_and(|l| !l.is_defined()) {
+        return Err(NotYet::not_read(
+            format!("{UNIT}: class {} is not defined (reading {name})", class_path(vm, class)),
+            RECORD,
+        )
+        .into());
+    }
     let p = vm.space.prop(class, name).ok_or_else(|| script(format!("{} has no {name}", class_path(vm, class))))?;
+    if vm.defs.is_skipped_or_inherited(&vm.space, o, p) {
+        return Err(NotYet::not_read(
+            format!("{UNIT}: skipped property {name} on {}", class_path(vm, class)),
+            RECORD,
+        )
+        .into());
+    }
     Ok(vm.space.read(o, ow_object::ids::PropAddr::scalar(p))?.clone())
 }
 
@@ -133,9 +148,6 @@ pub fn prepare(vm: &Vm, controller: &Value, expansion: &Value, playthrough: impl
     };
     if !vm.space.classes.is_child_of(class, base) {
         return Err(script(format!("{} is not a WillowPlayerController", class_path(vm, class))));
-    }
-    if class != base {
-        return Err(NotYet::not_read(SUBCLASS, RECORD).into());
     }
     let index = playthrough(vm)?;
     let all = prop(vm, controller, "MissionPlaythroughs")?;
