@@ -2928,7 +2928,13 @@ mod mind_part {
             let before = x.vm().space.heap.committed_writes();
             let e = recalc(&mut x, mind).unwrap_err();
             let VmError::NotYet(n) = &e else { panic!("{e:?}") };
-            assert_eq!((n.missing.clone(), n.what.as_ref()), (Missing::NotRead, "the spawn's pawn balance: none (an invented refusal)"));
+            assert_eq!(
+                (n.missing.clone(), n.what.as_ref()),
+                (
+                    Missing::LayerAbsent(crate::spawn_balance::FACTORY_LAYER),
+                    "the spawn's pawn balance: none (an invented refusal)"
+                )
+            );
             assert_eq!(x.vm().space.heap.committed_writes(), before);
             assert_eq!(x.noted(pool), rebased);
             let balance = x.new_obj("Thing");
@@ -3000,7 +3006,7 @@ mod mind_order {
             let before = x.vm().space.heap.committed_writes();
             let e = x.call("WillowMind.RecalculateAttributeInitializedState", Some(mind), vec![]).unwrap_err();
             let VmError::NotYet(n) = &e else { panic!("{e:?}") };
-            assert_eq!((n.missing.clone(), n.what.as_ref()), (Missing::NotRead, crate::spawn_balance::NOT_LOADED));
+            assert_eq!((n.missing.clone(), n.what.as_ref()), (Missing::NotPorted, crate::spawn_balance::NOT_LOADED));
             assert_eq!(x.vm().space.heap.committed_writes(), before, "nothing written");
         });
     }
