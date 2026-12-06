@@ -7,7 +7,9 @@
 //! `docs/verification/NATIVE_GEARBOXMIND_QUERYINTERFACE.md`, and `docs/verification/NATIVE_PAWN_AI_INTERFACE.md`
 //! alone; this lane did not read the executable. **Every behavioral rule here is UNVERIFIED in the running game.**
 //!
-//! Zero `NotRead` stops remain in this module:
+//! Behavioral and residency stops in this module (direct or inherited skipped decode properties via
+//! `DefStore::is_skipped_or_inherited` and undefined receiver/target class stubs refuse write-free with
+//! `NotYet { NotRead }`):
 //! - Every rule takes `&Vm` and writes, loads, and draws nothing.
 //! - Each rule (`ActorComponent`, `Controller`, `WillowPlayerController`, `Pawn`, `WillowAIPawn`, `WillowVehicle`,
 //!   `WillowWeaponPawn`) carries its own distinct per-object repeat guard tag on `InterfaceAsking.marks`, so a
@@ -28,8 +30,8 @@ use ow_vm::error::VmError;
 use super::{
     ACTOR_COMPONENT, AI_COMPONENT, AI_INTERFACE, AI_INTERFACE_LEAF, ANIM_BEHAVIOR_LEAF, BALANCED_ACTOR_INTERFACE,
     COMPONENT_UNIT, GAPS_RECORD, PLAYER_MASTER_INTERFACE, VEHICLE, WEATHER_BEHAVIOR_INTERFACE,
-    WILLOW_PLAYER_CONTROLLER, WILLOW_VEHICLE, WILLOW_WEAPON_PAWN, class_derives_from, is_unloaded_obj, object_path,
-    owner_declaration_read_only, read_component_owner, unowned_ai_component,
+    WILLOW_PLAYER_CONTROLLER, WILLOW_VEHICLE, WILLOW_WEAPON_PAWN, check_skipped, class_derives_from, is_unloaded_obj,
+    object_path, owner_declaration_read_only, read_component_owner, require_defined_class, unowned_ai_component,
 };
 
 /// The original controller-query analyst note.
@@ -152,6 +154,7 @@ pub fn willow_player_controller_read_only(
             .into());
         }
         let pawn_class = vm.space.heap.get(pawn)?.class;
+        require_defined_class(vm, pawn_class, GUARD_WILLOW_PC)?;
         if class_derives_from(vm, pawn_class, VEHICLE) {
             let Some(driver) = field(vm, pawn, "Driver", who)? else {
                 return Ok(None);
@@ -239,6 +242,7 @@ pub fn field(vm: &Vm, o: ObjRef, name: &str, who: &str) -> Result<Option<ObjRef>
         .into());
     }
     let script = |message: String| VmError::Script { function: "Object.QueryInterface".into(), message };
+    require_defined_class(vm, class, who)?;
     let Some(p) = vm.space.prop(class, name) else {
         return Err(script(format!("{who}'s QueryInterface: {} does not declare {name}", class_path(vm, class))));
     };
@@ -251,6 +255,7 @@ pub fn field(vm: &Vm, o: ObjRef, name: &str, who: &str) -> Result<Option<ObjRef>
             class_path(vm, class)
         )));
     }
+    check_skipped(vm, o, p, name, who)?;
     match vm.space.read(o, PropAddr::scalar(p))? {
         Value::Object(x) | Value::Interface(x) => Ok(*x),
         Value::None => Ok(None),
@@ -274,6 +279,7 @@ fn bool_field(vm: &Vm, o: ObjRef, name: &str, who: &str) -> Result<bool, VmError
         .into());
     }
     let script = |message: String| VmError::Script { function: "Object.QueryInterface".into(), message };
+    require_defined_class(vm, class, who)?;
     let Some(p) = vm.space.prop(class, name) else {
         return Err(script(format!("{who}'s QueryInterface: {} does not declare {name}", class_path(vm, class))));
     };
@@ -286,6 +292,7 @@ fn bool_field(vm: &Vm, o: ObjRef, name: &str, who: &str) -> Result<bool, VmError
             class_path(vm, class)
         )));
     }
+    check_skipped(vm, o, p, name, who)?;
     match vm.space.read(o, PropAddr::scalar(p))? {
         Value::Bool(b) => Ok(*b),
         other => Err(script(format!(
@@ -358,6 +365,7 @@ pub fn component_read_only(
             .into());
         }
         let class = vm.space.heap.get(component)?.class;
+        require_defined_class(vm, class, COMPONENT_UNIT)?;
         let declaration = owner_declaration_read_only(vm, class);
         let owner = read_component_owner(vm, component, class, declaration)?;
         let Some(owner) = owner else {

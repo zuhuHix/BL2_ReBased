@@ -7,7 +7,9 @@
 //! `docs/verification/NATIVE_WILLOWAICOMPONENT_QUERYINTERFACE.md` alone; this lane did not read the executable.
 //! **Every behavioral rule here is UNVERIFIED in the running game.**
 //!
-//! Zero `NotRead` stops remain in this module or [`read_only`]: every native `QueryInterface` implementation across
+//! All behavioral/residency `NotRead` stops in this module and [`read_only`] are closed (direct or inherited skipped
+//! decode properties via `DefStore::is_skipped_or_inherited` and undefined receiver/target class stubs refuse
+//! write-free with `NotYet { NotRead }`): every native `QueryInterface` implementation across
 //! `Engine.ActorComponent` (160 classes), `Engine.Controller` (12 classes), and `Engine.Pawn` (21 classes) is
 //! implemented in `ParityMode::Off`:
 //! - **`Engine.ActorComponent`** ([`component_answer`] / [`read_only::component_read_only`]): single rule inherited by
@@ -173,6 +175,27 @@ pub(crate) fn class_leaf(vm: &Vm, class: ClassId) -> String {
     path.rsplit_once('.').map_or(path.clone(), |(_, leaf)| leaf.to_string())
 }
 
+/// Refuses write-free with `NotYet { NotRead }` when `class` is an undefined stub layout.
+pub(crate) fn require_defined_class(vm: &Vm, class: ClassId, unit: &str) -> Result<(), VmError> {
+    if !vm.space.classes.get_layout(class).is_some_and(|l| l.is_defined()) {
+        return Err(
+            NotYet::not_read(format!("{unit}: {} has an undefined class layout", class_path(vm, class)), GAPS_RECORD)
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+/// Refuses write-free with `NotYet { NotRead }` when property `prop` on `o` was skipped during package decode
+/// (directly or via archetype/CDO inheritance).
+pub(crate) fn check_skipped(vm: &Vm, o: ObjRef, prop: PropId, name: &str, unit: &str) -> Result<(), VmError> {
+    if vm.defs.is_skipped_or_inherited(&vm.space, o, prop) {
+        let class = vm.space.heap.get(o).map(|x| class_path(vm, x.class)).unwrap_or_default();
+        return Err(NotYet::not_read(format!("{unit}: {class}.{name} was skipped during decode"), GAPS_RECORD).into());
+    }
+    Ok(())
+}
+
 /// Scalar object property `name` of `o`, which its class must declare as an object or interface reference (a
 /// `VmError::Script` otherwise). Loads nothing: an unloaded handle is `NotYet { NotPorted }`.
 fn field(vm: &Vm, o: ObjRef, name: &str) -> Result<Option<ObjRef>, VmError> {
@@ -185,6 +208,7 @@ fn field(vm: &Vm, o: ObjRef, name: &str) -> Result<Option<ObjRef>, VmError> {
         .into());
     }
     let class = vm.space.heap.get(o)?.class;
+    require_defined_class(vm, class, UNIT)?;
     let Some(p) = vm.space.prop(class, name) else {
         return Err(crate::hit::access::error(format!(
             "{UNIT}: {} has no property {name}",
@@ -203,6 +227,7 @@ fn field(vm: &Vm, o: ObjRef, name: &str) -> Result<Option<ObjRef>, VmError> {
             crate::hit::access::class_name(vm, o)
         )));
     }
+    check_skipped(vm, o, p, name, UNIT)?;
     match vm.space.read(o, PropAddr::scalar(p))? {
         Value::Object(x) | Value::Interface(x) => Ok(*x),
         Value::None => Ok(None),
@@ -226,6 +251,7 @@ fn bool_field(vm: &Vm, o: ObjRef, name: &str) -> Result<bool, VmError> {
         .into());
     }
     let class = vm.space.heap.get(o)?.class;
+    require_defined_class(vm, class, UNIT)?;
     let Some(p) = vm.space.prop(class, name) else {
         return Err(crate::hit::access::error(format!(
             "{UNIT}: {} has no property {name}",
@@ -244,6 +270,7 @@ fn bool_field(vm: &Vm, o: ObjRef, name: &str) -> Result<bool, VmError> {
             crate::hit::access::class_name(vm, o)
         )));
     }
+    check_skipped(vm, o, p, name, UNIT)?;
     match vm.space.read(o, PropAddr::scalar(p))? {
         Value::Bool(b) => Ok(*b),
         other => Err(crate::hit::access::error(format!(
@@ -488,6 +515,7 @@ pub fn component_answer(vm: &mut Vm, component: ObjRef, iface: ClassId) -> Resul
         .into());
     }
     let class = vm.space.heap.get(component)?.class;
+    require_defined_class(vm, class, COMPONENT_UNIT)?;
     let declaration = owner_declaration(vm, class)?;
     let owner = read_component_owner(vm, component, class, declaration)?;
     let Some(owner) = owner else {
@@ -531,6 +559,7 @@ pub(crate) fn read_component_owner(
             )));
         }
     };
+    check_skipped(vm, component, prop, "Owner", COMPONENT_UNIT)?;
     match vm.space.read(component, PropAddr::scalar(prop))? {
         Value::Object(o) => Ok(*o),
         Value::None => Ok(None),
@@ -555,6 +584,7 @@ pub(crate) fn unowned_ai_component(
     let Some(p) = attached_declaration(vm, class) else {
         return Err(script(format!("{COMPONENT_UNIT}: {path}.bAttached is not declared as a bool")));
     };
+    check_skipped(vm, component, p, "bAttached", COMPONENT_UNIT)?;
     match vm.space.read(component, PropAddr::scalar(p))? {
         Value::Bool(true) => Ok(None),
         Value::Bool(false) => Err(NotYet::not_ported(

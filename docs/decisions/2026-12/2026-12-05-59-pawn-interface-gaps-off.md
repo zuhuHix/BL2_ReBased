@@ -42,10 +42,12 @@ unchanged (`register` registers nothing in `Reference`) and introducing zero nat
    - `WillowGame.WillowWeaponPawn`: for exact `Engine.IBalancedActor` when `MyVehicle` is set, delegate directly to
      `MyVehicle` and return its answer (none included, without falling through to `Pawn`'s rule); otherwise run `Pawn`'s
      rule (ordinary + read-only).
-4. **Residency / set-up boundaries (`NotPorted`) and harness set-up:**
+4. **Residency / set-up boundaries (`NotPorted`), skipped-decode / undefined-stub guards (`NotRead`), and harness set-up:**
    - Reclassify unloaded definition-handle and undefined/unresolved interface-layout refusals in `pawn_interface.rs` and
-     `read_only.rs` from `NotRead` to `NotPorted` (zero `NotRead` stops remain in either file; `ow-vm`'s
-     `interface_read_only.rs` is untouched).
+     `read_only.rs` from `NotRead` to `NotPorted` (`ow-vm`'s `interface_read_only.rs` is untouched).
+   - Guard all semantic property reads (`field`, `bool_field`, `read_component_owner`, `unowned_ai_component`) in
+     `pawn_interface.rs` and `read_only.rs` with `DefStore::is_skipped_or_inherited` -> write-free `NotYet { NotRead }`,
+     and refuse undefined receiver/target class stubs (`!layout.is_defined()`) write-free with `NotYet { NotRead }`.
    - Update `read_only::SETUP_CLASSES` (14 classes), `read_only::SETUP_FIELDS` (11 fields), and
      `crates/ow-cli/src/cmd/slice_gate.rs::phaselock_setup_classes` (replacing retired `OPEN_ANSWERS` with
      `WILLOW_WEAPON_PAWN` and `WILLOW_PLAYER_CONTROLLER`).

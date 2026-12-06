@@ -970,3 +970,144 @@ fn a_reserved_interface_is_not_ported_on_both_paths() {
     assert_eq!(counters(&e.vm), before);
 }
 
+/// Direct and inherited skipped properties (`DefStore::is_skipped_or_inherited`) refuse write-free with
+/// `NotYet { NotRead }` across both ordinary and read-only `QueryInterface` rules (`Controller.Pawn`,
+/// `Pawn.Controller`, and `ActorComponent.Owner`), and undefined receiver class stubs refuse with `NotYet { NotRead }`.
+#[test]
+fn skipped_direct_and_inherited_props_and_undefined_stubs_refuse_not_read() {
+    use ow_defs::identity::IdentityPolicy;
+    use ow_package::testkit::reflect::Declarations;
+    use ow_package::testkit::{Export, PackageBuilder};
+
+    let mut d = Declarations::new(&["Object", "Bool"]);
+    let object = d.cls("Object", 0);
+    d.default_object(object, "Object");
+    let iface = d.cls("IOther", object);
+    d.default_object(iface, "IOther");
+    let actor = d.cls("Actor", object);
+    d.default_object(actor, "Actor");
+    let comp = d.cls("ActorComponent", object);
+    d.prop("Object", comp, "Owner", actor);
+    d.default_object(comp, "ActorComponent");
+    let ctrl = d.cls("Controller", actor);
+    d.prop("Object", ctrl, "Pawn", actor);
+    d.prop("Object", ctrl, "PlayerReplicationInfo", actor);
+    d.default_object(ctrl, "Controller");
+    let pawn = d.cls("Pawn", actor);
+    d.prop("Object", pawn, "Controller", ctrl);
+    d.prop("Object", pawn, "DrivenVehicle", actor);
+    d.prop("Object", pawn, "Mesh", comp);
+    d.default_object(pawn, "Pawn");
+    let engine = d.build();
+
+    let mut p = PackageBuilder::new_empty();
+    let pkg_engine = p.add_import("Core", "Package", 0, "Engine");
+    let cls_ctrl = p.add_import("Core", "Class", pkg_engine, "Controller");
+    let cls_pawn = p.add_import("Core", "Class", pkg_engine, "Pawn");
+    let cls_comp = p.add_import("Core", "Class", pkg_engine, "ActorComponent");
+    let none = p.none();
+
+    let mut c_arch_body = 0i32.to_le_bytes().to_vec();
+    c_arch_body.extend(p.tag("Pawn", "IntProperty", &[0u8; 8]));
+    c_arch_body.extend_from_slice(&none);
+    let c_arch = p.add_export(cls_ctrl, "Ctrl_DirectSkip", c_arch_body);
+    let mut c_child_body = 0i32.to_le_bytes().to_vec();
+    c_child_body.extend_from_slice(&none);
+    let mut c_child = Export::new(cls_ctrl, "Ctrl_InheritedSkip", c_child_body);
+    c_child.archetype = c_arch;
+    p.add_export_with(c_child);
+
+    let mut p_arch_body = 0i32.to_le_bytes().to_vec();
+    p_arch_body.extend(p.tag("Controller", "IntProperty", &[0u8; 8]));
+    p_arch_body.extend_from_slice(&none);
+    let p_arch = p.add_export(cls_pawn, "Pawn_DirectSkip", p_arch_body);
+    let mut p_child_body = 0i32.to_le_bytes().to_vec();
+    p_child_body.extend_from_slice(&none);
+    let mut p_child = Export::new(cls_pawn, "Pawn_InheritedSkip", p_child_body);
+    p_child.archetype = p_arch;
+    p.add_export_with(p_child);
+
+    let mut m_arch_body = vec![0u8; 8];
+    m_arch_body.extend(p.tag("Owner", "IntProperty", &[0u8; 8]));
+    m_arch_body.extend_from_slice(&none);
+    let m_arch = p.add_export(cls_comp, "Comp_DirectSkip", m_arch_body);
+    let mut m_child_body = vec![0u8; 8];
+    m_child_body.extend_from_slice(&none);
+    let mut m_child = Export::new(cls_comp, "Comp_InheritedSkip", m_child_body);
+    m_child.archetype = m_arch;
+    p.add_export_with(m_child);
+    let gd = p.build();
+
+    let dir = std::env::temp_dir().join(format!("ow-combat-pi-skip-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let defs = DefStore::from_synthetic(
+        &dir,
+        &[("Engine.upk", engine.as_slice()), ("GD_SkipPI.upk", gd.as_slice())],
+        IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+    )
+    .unwrap();
+    let mut vm = Vm::new(
+        ObjectSpace::new(),
+        defs,
+        Rc::new(AttributeSystem::new_empty()),
+        ParityMode::Off,
+    );
+    crate::pawn_interface::register(&mut vm).unwrap();
+    let io = vm.find_class("Engine.IOther").unwrap();
+    let load = |vm: &mut Vm, path: &str| {
+        let h = vm
+            .defs
+            .find(&mut vm.space, &ow_core::ObjectPath::parse(path).unwrap())
+            .unwrap()
+            .unwrap();
+        vm.defs.load(&mut vm.space, h).unwrap()
+    };
+    let ctrl_direct = load(&mut vm, "GD_SkipPI.Ctrl_DirectSkip");
+    let ctrl_inherited = load(&mut vm, "GD_SkipPI.Ctrl_InheritedSkip");
+    let pawn_direct = load(&mut vm, "GD_SkipPI.Pawn_DirectSkip");
+    let pawn_inherited = load(&mut vm, "GD_SkipPI.Pawn_InheritedSkip");
+    let comp_direct = load(&mut vm, "GD_SkipPI.Comp_DirectSkip");
+    let comp_inherited = load(&mut vm, "GD_SkipPI.Comp_InheritedSkip");
+
+    for (label, obj) in [
+        ("ctrl direct", ctrl_direct),
+        ("ctrl inherited", ctrl_inherited),
+        ("pawn direct", pawn_direct),
+        ("pawn inherited", pawn_inherited),
+        ("comp direct", comp_direct),
+        ("comp inherited", comp_inherited),
+    ] {
+        let before = counters(&vm);
+        let ro_err = query_read_only(&vm, obj, Some(io)).unwrap_err();
+        assert!(
+            matches!(ro_err, VmError::NotYet(ref n) if n.missing == Missing::NotRead),
+            "read_only {label}: {ro_err:?}"
+        );
+        let ord_err = vm.query_interface(obj, io).unwrap_err();
+        assert!(
+            matches!(ord_err, VmError::NotYet(ref n) if n.missing == Missing::NotRead),
+            "ordinary {label}: {ord_err:?}"
+        );
+        assert_eq!(counters(&vm), before, "{label}: 0 writes/loads");
+    }
+
+    // Undefined class stub refuses write-free with NotYet { NotRead } in field & component helpers.
+    let stub_cls = vm.space.classes.declare("Test.UndefinedPIStub").unwrap();
+    let p_cls = vm.find_class("Engine.Pawn").unwrap();
+    let stub_obj = vm.space.alloc(p_cls, "StubObj", None, ow_object::heap::Origin::Runtime).unwrap();
+    vm.space.heap.get_mut(stub_obj).unwrap().class = stub_cls;
+    let before = counters(&vm);
+    assert!(matches!(
+        field(&vm, stub_obj, "Controller", "a pawn").unwrap_err(),
+        VmError::NotYet(ref n) if n.missing == Missing::NotRead
+    ));
+    assert!(matches!(
+        component_read_only(&vm, &mut InterfaceAsking::default(), stub_obj, io).unwrap_err(),
+        VmError::NotYet(ref n) if n.missing == Missing::NotRead
+    ));
+    assert_eq!(counters(&vm), before);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
