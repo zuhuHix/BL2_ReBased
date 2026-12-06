@@ -49,6 +49,10 @@ session was run. **Every rule is UNVERIFIED in the running game.** `ParityMode::
        `ItemPoolInfo.PoolProbability = (0, None, None, 1)`, `BalancedInventoryData.Probability = (1, None, None, 1)`
        and `bDropOnDeath = true`). Unknown classes outside `DEFAULT_CHAIN` still refuse with `NotYet { NotRead }`,
        and tagged-but-undecoded values still refuse with `BadData`.
+    7. **Pre-Sol hardening (`ParityMode::Off` only; `ParityMode::Reference` unchanged):** merged `origin/main` cleanly
+       for `DefStore::is_skipped_or_inherited`, upgraded `pools.rs`'s `is_skipped` helper to `is_skipped_or_inherited`,
+       added `!layout.is_defined()` guards on `WillowGlobals` and `BalanceModifierDefinition` reads, and added a
+       synthetic direct + archetype-inherited skip regression test in `pools_gaps_tests.rs`.
 - **Tests (synthetic fixtures):**
   - Updated existing Off-mode tests in `crates/ow-items/src/pools.rs` for retired `NotRead` paths.
   - Added `crates/ow-items/src/pools_gaps_tests.rs` (8 dedicated suites covering all 7 gaps plus CDO filtering,

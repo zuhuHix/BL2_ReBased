@@ -1244,3 +1244,119 @@ fn add_candidate_ignores_non_finite_and_candidates_rejects_nan_weight() {
     assert!(matches!(err, ItemError::BadData(_)), "expected BadData for NaN weight, got {err:?}");
     assert_eq!(rng, expected, "RNG untouched when candidates rejects NaN weight");
 }
+
+/// Pre-Sol hardening (#875): direct and archetype-inherited skipped `PlayThroughBasedBalanceModifiers`
+/// on `WillowGlobals` refuse write-free with `NotYet { NotRead }` via `DefStore::is_skipped_or_inherited`.
+#[test]
+fn off_balance_modifier_refuses_direct_and_inherited_skipped_properties_write_free() {
+    use ow_defs::DefStore;
+    use ow_defs::identity::IdentityPolicy;
+    use ow_package::testkit::Export;
+    use ow_package::testkit::reflect::toy_array_of;
+    use ow_package::testkit::script::ScriptToy;
+
+    struct DefWorld {
+        space: ObjectSpace,
+        defs: DefStore,
+        slots: GlobalSlots,
+        globals: ObjRef,
+        rng: CrtRand,
+    }
+
+    impl AttrWorld for DefWorld {
+        fn parts(&mut self) -> WorldParts<'_> {
+            WorldParts::new(&mut self.space, Some(&mut self.defs))
+        }
+        fn globals(&mut self) -> Result<ObjRef, AttrError> {
+            Ok(self.globals)
+        }
+        fn globals_object(&mut self) -> Result<Option<ObjRef>, AttrError> {
+            Ok(Some(self.globals))
+        }
+        fn game_info(&mut self) -> Result<Option<ObjRef>, AttrError> {
+            Ok(None)
+        }
+        fn global_slots(&mut self) -> &mut GlobalSlots {
+            &mut self.slots
+        }
+        fn attribute_changed(
+            &mut self,
+            _: ObjRef,
+            _: PropId,
+            _: NumForms,
+        ) -> Result<(), AttrError> {
+            Ok(())
+        }
+        fn rng(&mut self, _: ow_core::rand::CrtStream) -> Result<&mut dyn ow_core::rand::Rand15, AttrError> {
+            Ok(&mut self.rng)
+        }
+    }
+
+    let mut t = ScriptToy::with_imports(&["Class", "IntProperty", "ObjectProperty", "ArrayProperty"]);
+    let object = t.class("Object", 0);
+    let wg_cls = t.class("WillowGlobals", object);
+    toy_array_of(&mut t, wg_cls, "PlayThroughBasedBalanceModifiers", "Object", object);
+
+    let mut skip_body = 0i32.to_le_bytes().to_vec();
+    skip_body.extend(t.p.int_tag("PlayThroughBasedBalanceModifiers", 1));
+    skip_body.extend_from_slice(&t.none);
+    let skip_idx = t
+        .p
+        .add_export_with(Export::new(wg_cls, "SkippedGlobals", skip_body));
+
+    let mut child_body = 0i32.to_le_bytes().to_vec();
+    child_body.extend_from_slice(&t.none);
+    let mut child_exp = Export::new(wg_cls, "ChildSkippedGlobals", child_body);
+    child_exp.archetype = skip_idx;
+    t.p.add_export_with(child_exp);
+
+    let pkg = t.build();
+    let dir = std::env::temp_dir().join(format!("ow_items_skip_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut defs = DefStore::from_synthetic(
+        &dir,
+        &[("WillowGame.upk", pkg.as_slice())],
+        IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+    )
+    .unwrap();
+    let mut space = ObjectSpace::new();
+    let direct = defs
+        .find(&mut space, &ObjectPath::parse("WillowGame.SkippedGlobals").unwrap())
+        .unwrap()
+        .unwrap();
+    let child = defs
+        .find(&mut space, &ObjectPath::parse("WillowGame.ChildSkippedGlobals").unwrap())
+        .unwrap()
+        .unwrap();
+
+    let (_d, _in, _pools, _reg, data) = build_pkg("audit-skip-globals", |_| {});
+    let mut world = DefWorld {
+        space,
+        defs,
+        slots: GlobalSlots::default(),
+        globals: direct,
+        rng: CrtRand::new(1),
+    };
+    let sys = AttributeSystem::standard().unwrap();
+    let snap = snap_pt(Playthrough::UVHM, 50);
+    let mut rng = CrtRand::new(7);
+    let expected_rng = rng.clone();
+
+    for target in [direct, child] {
+        world.globals = target;
+        let writes_before = world.space.heap.committed_writes();
+        let err = {
+            let mut rw = RollWorld::new(&mut world, &mut rng, false);
+            let mut cx = RollCx::new(&snap, EvalCx::new(&mut rw), &sys, &data, ParityMode::Off);
+            balance_modifier_for_playthrough(&mut cx, 2).unwrap_err()
+        };
+        assert!(
+            matches!(&err, ItemError::NotYet(n) if n.missing == Missing::NotRead),
+            "expected NotRead for skipped PlayThroughBasedBalanceModifiers, got {err:?}"
+        );
+        assert_eq!(world.space.heap.committed_writes(), writes_before);
+        assert_eq!(rng, expected_rng);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

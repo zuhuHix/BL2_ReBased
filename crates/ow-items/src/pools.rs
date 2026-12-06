@@ -1896,7 +1896,7 @@ fn entry_drop_on_death(entry: &Pv, pool: &str) -> Result<Option<bool>, ItemError
 }
 
 fn is_skipped(defs: Option<&DefStore>, space: &ObjectSpace, obj: ObjRef, prop: PropId) -> bool {
-    defs.is_some_and(|d| d.is_skipped(space, obj, prop))
+    defs.is_some_and(|d| d.is_skipped_or_inherited(space, obj, prop))
 }
 
 /// `WillowGlobals` playthrough modifier table lookup (`NATIVE_ITEM_POOL_ROLL_GAPS.md` section 4.1, UNVERIFIED):
@@ -1923,6 +1923,13 @@ fn balance_modifier_for_playthrough(
     let bm = {
         let WorldParts { space, defs, .. } = cx.eval.world.parts();
         let class = space.heap.get(wg).map_err(AttrError::from)?.class;
+        if space.classes.get_layout(class).is_some_and(|l| !l.is_defined()) {
+            return Err(NotYet::not_read(
+                "WillowGlobals class is not defined (reading PlayThroughBasedBalanceModifiers)",
+                RECORD_GAPS,
+            )
+            .into());
+        }
         let Some(prop) = space.prop(class, "PlayThroughBasedBalanceModifiers") else {
             return Ok(None);
         };
@@ -2070,6 +2077,13 @@ fn eval_balance_mod_prop(
     let data = {
         let WorldParts { space, defs, .. } = cx.eval.world.parts();
         let class = space.heap.get(bm).map_err(AttrError::from)?.class;
+        if space.classes.get_layout(class).is_some_and(|l| !l.is_defined()) {
+            return Err(NotYet::not_read(
+                format!("BalanceModifierDefinition class is not defined (reading {field_name})"),
+                RECORD_GAPS,
+            )
+            .into());
+        }
         let Some(prop) = space.prop(class, field_name) else {
             return Err(bad(format!(
                 "BalanceModifierDefinition declares no {field_name}"
@@ -2116,6 +2130,13 @@ fn eval_balance_mod_stage_entry(
     let data = {
         let WorldParts { space, defs, .. } = cx.eval.world.parts();
         let class = space.heap.get(bm).map_err(AttrError::from)?.class;
+        if space.classes.get_layout(class).is_some_and(|l| !l.is_defined()) {
+            return Err(NotYet::not_read(
+                "BalanceModifierDefinition class is not defined (reading BalanceModifiers)",
+                RECORD_GAPS,
+            )
+            .into());
+        }
         let Some(prop) = space.prop(class, "BalanceModifiers") else {
             return Err(bad(
                 "BalanceModifierDefinition declares no BalanceModifiers",
