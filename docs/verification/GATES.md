@@ -135,7 +135,7 @@ confidence, Reference-only `refused` reclassification, and correction to `NATIVE
 `RemoveAttributeModifier` is a false no-op), plus `RandomAttributeValueResolver` integer `span > 512` single-precision
 `f32` multiply and constant-false write stubs across `Random`, `AmmoDropWeight`, and `Constraint` resolvers; and
 (4) `TargetIteratorPrioritizeNearbyTarget` (`MaxDistance <= 0.0`) and `WillowTI_PrioritizeIdle`
-(`MaxAICurrentlyTargeting <= 0` / absent) unguarded `f32` division with ordered SSE clamping (`0/0` `NaN` -> `1.0`)
+(`MaxAICurrentlyTargeting <= 0` / absent) unguarded `f32` division with ordered IEEE-754 comparison clamping (`0/0` `NaN` -> `1.0`)
 and direct `OnePriority = 1.0` for non-`WillowPawn` / non-`WillowInteractiveObject` targets. No code changed in this
 PR, so no measured number on `main` moved. UNVERIFIED in game. Decision `2026-12-05-113`.
 
