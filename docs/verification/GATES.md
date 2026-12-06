@@ -175,7 +175,7 @@ read `DefinitionData.WeaponTypeDefinition`/`ManufacturerDefinition`, `WillowItem
 other non-weapon/non-item descendant return null with no diagnostic in Off; missing weapon/item `DefinitionData`
 layout is a schema data error); (2) `ComputeMonetaryValue` delegates definition lookup to `GetInventoryDefinition`
 (null yields `0`), validates `Engine.WillowInventoryDefinition` and scalar `MonetaryValue`/`FormOfCurrency` schema
-before hydration or evaluation, truncates via the x86-32 SSE2 signed 32-bit rule (NaN, infinities, and out-of-range
+before hydration or evaluation, truncates via the PC x86-32 signed 32-bit float-to-int rule (NaN, infinities, and out-of-range
 floats yield `-2,147,483,648`), and applies the fixed 13-entry currency cap directly to the raw `FormOfCurrency`
 byte (`0` caps at `99,999,999`, `1` at `500`, `2` through `12` at `999`, and `13` including `CURRENCY_MAX` through
 `255` return `0` unconditionally, shared with `GetCappedCurrencyAmount`); (3) `GetInventorySpaceRequirement` returns

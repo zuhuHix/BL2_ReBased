@@ -35,7 +35,7 @@ Record clean-room native rules settling all ten remaining `NotRead` error sites 
    - Validates `Engine.WillowInventoryDefinition` ancestry and scalar `MonetaryValue` / byte `FormOfCurrency`
      class declarations before hydrating an unloaded definition or evaluating `MonetaryValue` with `this` as
      context (attribute-evaluator errors or refusals propagate before currency capping).
-   - Truncates single-precision floats toward zero via the x86-32 SSE2 signed 32-bit integer rule, mapping NaN,
+   - Truncates single-precision floats toward zero via the PC x86-32 signed 32-bit integer rule, mapping NaN,
      positive or negative infinity, values at or above `2,147,483,648.0`, and values strictly below
      `-2,147,483,648.0` to the indefinite sentinel `-2,147,483,648`.
    - Applies the fixed 13-entry currency cap directly to the raw `FormOfCurrency` unsigned byte without

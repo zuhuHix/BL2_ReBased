@@ -33,7 +33,7 @@ unread `WillowInventoryDefinition` subclasses. This note settles all ten sites, 
 |---|---|---|---|
 | `Engine.WillowInventory.GetInventoryDefinition` | Complete class-hierarchy dispatch across all 15 native `WillowInventory` classes (including `Engine.Weapon`) and all script-only or DLC descendants; missing weapon/item `DefinitionData` layout is a schema data error | high | UNVERIFIED |
 | `Engine.WillowInventory.GetManufacturer` | Complete class-hierarchy dispatch across all 15 native `WillowInventory` classes (including `Engine.WillowInventory` and `Engine.Weapon`, returning null) and all script-only or DLC descendants | high | UNVERIFIED |
-| `Engine.WillowInventory.ComputeMonetaryValue` | Delegates definition lookup to `GetInventoryDefinition` (null yields `0`); raw byte currency cap table (`0` to `99,999,999`, `1` to `500`, `2` through `12` to `999`, `13` including `CURRENCY_MAX` and above to `0`, independent of enum name tables); SSE2 x86 float-to-int indefinite sentinel (`-2,147,483,648`) for NaN, infinities, and out-of-range floats | high | UNVERIFIED |
+| `Engine.WillowInventory.ComputeMonetaryValue` | Delegates definition lookup to `GetInventoryDefinition` (null yields `0`); raw byte currency cap table (`0` to `99,999,999`, `1` to `500`, `2` through `12` to `999`, `13` including `CURRENCY_MAX` and above to `0`, independent of enum name tables); signed 32-bit float-to-int indefinite sentinel (`-2,147,483,648`) for NaN, infinities, and out-of-range floats | high | UNVERIFIED |
 | `Engine.WillowInventory.GetCappedCurrencyAmount` | Companion static currency capper sharing the exact 13-entry byte cap table (`13` and above to `0`, negative amounts unchanged) | high | UNVERIFIED |
 | `Engine.WillowInventory.GetInventorySpaceRequirement` | Null definition yields `1`; `MissionItemDefinition` yields `0`; `UsableItemDefinition` (including `UsableCustomizationItemDefinition`) checks `bPlayerUseItemOnPickup` and `bAIUseItemOnPickup` (`0` if either is true, else `1`); all other `Engine.WillowInventoryDefinition` classes yield `1` | high | UNVERIFIED |
 | `Engine.WillowInventoryDefinition.GetInventorySpaceRequirement` | Definition-side native sharing the exact same definition-class space rule | high | UNVERIFIED |
@@ -147,11 +147,11 @@ Any error or unread-resolver refusal raised by the attribute evaluator propagate
 always runs **before** checking `FormOfCurrency` (so an attribute-evaluator refusal surfaces even when
 `FormOfCurrency` is `13` or above).
 
-The evaluated single-precision float is converted to a signed 32-bit integer by truncation toward zero under the
-x86-32 PC SSE2 rule: finite values from `-2,147,483,648.0` inclusive up to `2,147,483,648.0` exclusive (the
-largest representable single-precision float strictly below `2,147,483,648.0` is `2,147,483,520.0`) truncate
-toward zero to the matching signed 32-bit integer; NaN, positive infinity, negative infinity, finite values at or
-above `2,147,483,648.0`, and finite values strictly below `-2,147,483,648.0` yield the signed 32-bit integer
+The evaluated single-precision float is converted to a signed 32-bit integer by truncation toward zero under the PC
+x86-32 signed 32-bit float-to-int rule: finite values from `-2,147,483,648.0` inclusive up to `2,147,483,648.0`
+exclusive (the largest representable single-precision float strictly below `2,147,483,648.0` is `2,147,483,520.0`)
+truncate toward zero to the matching signed 32-bit integer; NaN, positive infinity, negative infinity, finite values
+at or above `2,147,483,648.0`, and finite values strictly below `-2,147,483,648.0` yield the signed 32-bit integer
 indefinite sentinel **`-2,147,483,648`**. This closes the float-truncation `NotRead` site.
 
 **Currency cap table and precedence.** After truncation, the currency byte is read from the current inventory
