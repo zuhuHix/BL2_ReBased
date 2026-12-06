@@ -39,7 +39,8 @@ const WHO: &str = "BalancedActorAttributeContextResolver";
 /// - A genuine native-only stand-in class (not exported by its indexed code package) implements no UnrealScript
 ///   interface (9-package census of all 3,339 classes: zero native-only stand-ins implement `Engine.IBalancedActor`,
 ///   `WillowGame.IPlayerBehavior`, or `WillowGame.IPlayerMaster`) and answers `false`.
-/// - For non-implementer `ActorComponent` (`Owner`), `Controller` (`Pawn`, then `PlayerReplicationInfo`), and `Pawn`
+/// - For non-implementer `ActorComponent` (`Owner`), `Controller` (`MyWillowPawn` on `WillowMind` /
+///   `WillowPlayerController`, else `Pawn`; if set and that pawn declines, then `PlayerReplicationInfo`), and `Pawn`
 ///   (`Controller` or `DrivenVehicle.Controller`, then `Mesh`) sources, delegates under a cycle guard.
 ///
 /// The C++ evaluator refuses the class ("unsupported attribute context resolver", `src/progression.cpp`), so there is
@@ -133,6 +134,19 @@ fn is_class_or_subclass(space: &ObjectSpace, o: ObjRef, base_path: &str) -> Resu
     Ok(space.classes.by_path(base_path).is_some_and(|base| space.classes.is_child_of(class, base)))
 }
 
+/// Pawn accessor property for `Controller.QueryInterface` (`NATIVE_GEARBOXMIND_QUERYINTERFACE.md` section 3,
+/// `NATIVE_PAWN_INTERFACE_GAPS.md` section 3.1, UNVERIFIED in game): `WillowMind` and `WillowPlayerController` (and
+/// their subclasses) read `MyWillowPawn`; other `Controller` subclasses read `Pawn`.
+fn controller_pawn_prop(space: &ObjectSpace, o: ObjRef) -> Result<&'static str, AttrError> {
+    if is_class_or_subclass(space, o, "WillowGame.WillowMind")?
+        || is_class_or_subclass(space, o, "WillowGame.WillowPlayerController")?
+    {
+        Ok("MyWillowPawn")
+    } else {
+        Ok("Pawn")
+    }
+}
+
 /// Virtual `Object.QueryInterface(Engine.IBalancedActor)` dispatch (NATIVE_ATTR_BALANCED_AND_WORLD_MISC_GAPS.md
 /// section 2.1, UNVERIFIED in game), guarded against reference cycles and excessive depth.
 fn query_balanced_actor(
@@ -161,13 +175,15 @@ fn query_balanced_actor(
         return Ok(None);
     }
     if is_class_or_subclass(&parts.space, o, "Engine.Controller")? {
-        if let Some(pawn) = scalar_object_prop(&parts.space, parts.defs.as_deref(), o, "Pawn")?
-            && let Some(hit) = query_balanced_actor(
-                WorldParts::new(&mut *parts.space, parts.defs.as_deref_mut()),
-                pawn,
-                visited,
-            )?
-        {
+        let pawn_prop = controller_pawn_prop(&parts.space, o)?;
+        let Some(pawn) = scalar_object_prop(&parts.space, parts.defs.as_deref(), o, pawn_prop)? else {
+            return Ok(None);
+        };
+        if let Some(hit) = query_balanced_actor(
+            WorldParts::new(&mut *parts.space, parts.defs.as_deref_mut()),
+            pawn,
+            visited,
+        )? {
             return Ok(Some(hit));
         }
         if let Some(pri) = scalar_object_prop(&parts.space, parts.defs.as_deref(), o, "PlayerReplicationInfo")? {
@@ -220,9 +236,11 @@ fn query_balanced_actor_read_only(
         return Ok(None);
     }
     if is_class_or_subclass(space, o, "Engine.Controller")? {
-        if let Some(pawn) = scalar_object_prop(space, defs, o, "Pawn")?
-            && let Some(hit) = query_balanced_actor_read_only(space, defs, pawn, visited)?
-        {
+        let pawn_prop = controller_pawn_prop(space, o)?;
+        let Some(pawn) = scalar_object_prop(space, defs, o, pawn_prop)? else {
+            return Ok(None);
+        };
+        if let Some(hit) = query_balanced_actor_read_only(space, defs, pawn, visited)? {
             return Ok(Some(hit));
         }
         if let Some(pri) = scalar_object_prop(space, defs, o, "PlayerReplicationInfo")? {

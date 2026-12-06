@@ -194,6 +194,26 @@ fn balanced_actor_delegates_via_query_interface_and_guards_cycles() {
         .classes
         .define("Engine.Controller", Some(base), vec![pawn_prop, pri_prop])
         .unwrap();
+    let my_pawn_prop_mind = ow_object::layout::PropertyDecl::new(
+        space.names.intern("MyWillowPawn"),
+        ow_object::layout::PropKind::Object { class: base },
+    );
+    let mind_cls = space
+        .classes
+        .define("WillowGame.WillowMind", Some(ctrl_cls), vec![my_pawn_prop_mind])
+        .unwrap();
+    let my_pawn_prop_wpc = ow_object::layout::PropertyDecl::new(
+        space.names.intern("MyWillowPawn"),
+        ow_object::layout::PropKind::Object { class: base },
+    );
+    let wpc_cls = space
+        .classes
+        .define("WillowGame.WillowPlayerController", Some(ctrl_cls), vec![my_pawn_prop_wpc])
+        .unwrap();
+    let wpc_sub_cls = space
+        .classes
+        .define("WillowGame.TestSubPlayerController", Some(wpc_cls), vec![])
+        .unwrap();
     let owner_prop = ow_object::layout::PropertyDecl::new(
         space.names.intern("Owner"),
         ow_object::layout::PropKind::Object { class: base },
@@ -218,6 +238,12 @@ fn balanced_actor_delegates_via_query_interface_and_guards_cycles() {
     let balanced_pawn = space.alloc(balanced_cls, "BalancedPawn", None, Origin::Runtime).unwrap();
     let plain = space.alloc(plain_cls, "Plain", None, Origin::Runtime).unwrap();
     let ctrl = space.alloc(ctrl_cls, "Ctrl", None, Origin::Runtime).unwrap();
+    let mind = space.alloc(mind_cls, "Mind", None, Origin::Runtime).unwrap();
+    let wpc = space.alloc(wpc_cls, "Wpc", None, Origin::Runtime).unwrap();
+    let wpc_sub = space.alloc(wpc_sub_cls, "WpcSub", None, Origin::Runtime).unwrap();
+    let unloaded_pri = space
+        .alloc_stand_in(ctrl_cls, "UnloadedPri", Origin::Resource { package: 0, index: 1 })
+        .unwrap();
     let comp = space.alloc(comp_cls, "Comp", None, Origin::Runtime).unwrap();
     let plain_pawn = space.alloc(pawn_cls, "PlainPawn", None, Origin::Runtime).unwrap();
     let r = space.alloc(resolver_cls, "Res", None, Origin::Runtime).unwrap();
@@ -288,10 +314,78 @@ fn balanced_actor_delegates_via_query_interface_and_guards_cycles() {
     }
     // ActorComponent -> Owner -> balanced implementer.
     assert_eq!(walk(&sys, &[Some(r)], Some(comp), &mut w), Ok(Some(balanced_pawn)));
-    // Controller -> None Pawn, PRI -> balanced implementer.
+
+    // Controller with Pawn == None does NOT consult PlayerReplicationInfo (even if PRI implements IBalancedActor
+    // or is an unloaded stand-in).
     set(&mut w.space, ctrl, "Pawn", Value::Object(None));
     set(&mut w.space, ctrl, "PlayerReplicationInfo", Value::Object(Some(balanced_pawn)));
+    assert_eq!(walk(&sys, &[Some(r)], Some(ctrl), &mut w), Ok(None));
+    {
+        let ro = RoWorld(&w.space, w.defs.as_ref());
+        use crate::api::ContextResolver;
+        assert_eq!(BalancedActor.resolve_read_only(&sys, r, attr, Some(ctrl), &ro), Ok(None));
+    }
+    set(&mut w.space, ctrl, "PlayerReplicationInfo", Value::Object(Some(unloaded_pri)));
+    assert_eq!(walk(&sys, &[Some(r)], Some(ctrl), &mut w), Ok(None));
+    {
+        let ro = RoWorld(&w.space, w.defs.as_ref());
+        use crate::api::ContextResolver;
+        assert_eq!(BalancedActor.resolve_read_only(&sys, r, attr, Some(ctrl), &ro), Ok(None));
+    }
+
+    // Controller with Pawn == Some(plain_pawn) that declines DOES consult PlayerReplicationInfo.
+    set(&mut w.space, ctrl, "Pawn", Value::Object(Some(plain_pawn)));
+    set(&mut w.space, ctrl, "PlayerReplicationInfo", Value::Object(Some(balanced_pawn)));
     assert_eq!(walk(&sys, &[Some(r)], Some(ctrl), &mut w), Ok(Some(balanced_pawn)));
+    {
+        let ro = RoWorld(&w.space, w.defs.as_ref());
+        use crate::api::ContextResolver;
+        assert_eq!(
+            BalancedActor.resolve_read_only(&sys, r, attr, Some(ctrl), &ro),
+            Ok(Some(balanced_pawn))
+        );
+    }
+
+    // WillowMind, WillowPlayerController, and subclasses read MyWillowPawn (not Pawn) and apply the same PRI gate.
+    for willow_ctrl in [mind, wpc, wpc_sub] {
+        // MyWillowPawn == Some(balanced_pawn), Pawn == None -> resolves balanced_pawn.
+        set(&mut w.space, willow_ctrl, "Pawn", Value::Object(None));
+        set(&mut w.space, willow_ctrl, "MyWillowPawn", Value::Object(Some(balanced_pawn)));
+        set(&mut w.space, willow_ctrl, "PlayerReplicationInfo", Value::Object(None));
+        assert_eq!(walk(&sys, &[Some(r)], Some(willow_ctrl), &mut w), Ok(Some(balanced_pawn)));
+        {
+            let ro = RoWorld(&w.space, w.defs.as_ref());
+            use crate::api::ContextResolver;
+            assert_eq!(
+                BalancedActor.resolve_read_only(&sys, r, attr, Some(willow_ctrl), &ro),
+                Ok(Some(balanced_pawn))
+            );
+        }
+
+        // MyWillowPawn == None, Pawn == Some(balanced_pawn), PRI == Some(balanced_pawn) -> Ok(None) (ignores Pawn and PRI).
+        set(&mut w.space, willow_ctrl, "Pawn", Value::Object(Some(balanced_pawn)));
+        set(&mut w.space, willow_ctrl, "MyWillowPawn", Value::Object(None));
+        set(&mut w.space, willow_ctrl, "PlayerReplicationInfo", Value::Object(Some(balanced_pawn)));
+        assert_eq!(walk(&sys, &[Some(r)], Some(willow_ctrl), &mut w), Ok(None));
+        {
+            let ro = RoWorld(&w.space, w.defs.as_ref());
+            use crate::api::ContextResolver;
+            assert_eq!(BalancedActor.resolve_read_only(&sys, r, attr, Some(willow_ctrl), &ro), Ok(None));
+        }
+
+        // MyWillowPawn == Some(plain_pawn) (declines), PRI == Some(balanced_pawn) -> delegates to PRI.
+        set(&mut w.space, willow_ctrl, "MyWillowPawn", Value::Object(Some(plain_pawn)));
+        assert_eq!(walk(&sys, &[Some(r)], Some(willow_ctrl), &mut w), Ok(Some(balanced_pawn)));
+        {
+            let ro = RoWorld(&w.space, w.defs.as_ref());
+            use crate::api::ContextResolver;
+            assert_eq!(
+                BalancedActor.resolve_read_only(&sys, r, attr, Some(willow_ctrl), &ro),
+                Ok(Some(balanced_pawn))
+            );
+        }
+    }
+
     // Cyclic Controller <-> Pawn without IBalancedActor terminates cleanly with None.
     set(&mut w.space, ctrl, "Pawn", Value::Object(Some(plain_pawn)));
     set(&mut w.space, ctrl, "PlayerReplicationInfo", Value::Object(Some(plain)));
