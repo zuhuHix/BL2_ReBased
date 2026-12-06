@@ -243,7 +243,11 @@ fn class_path(vm: &Vm, class: ClassId) -> String {
 pub fn field(vm: &Vm, o: ObjRef, name: &str, who: &str) -> Result<Option<ObjRef>, VmError> {
     let entry = vm.space.heap.get(o)?;
     let class = entry.class;
-    let slotless = vm.space.classes.get_layout(class).is_some_and(|l| l.slot_count() > 0 && entry.slots.is_empty());
+    let slotless = vm
+        .space
+        .classes
+        .get_layout(class)
+        .is_none_or(|l| !l.is_defined() || entry.slots.len() < l.slot_count() as usize);
     if vm.defs.is_unloaded(&vm.space, o) || vm.defs.is_failed(&vm.space, o) || slotless {
         return Err(NotYet::not_read(
             format!("{who}'s QueryInterface reads {name} of an unloaded {}: reading it is a load", class_path(vm, class)),
@@ -266,6 +270,13 @@ pub fn field(vm: &Vm, o: ObjRef, name: &str, who: &str) -> Result<Option<ObjRef>
             "{who}'s QueryInterface: {}.{name} is not a scalar object property",
             class_path(vm, class)
         )));
+    }
+    if vm.parity == ow_core::ParityMode::Off && vm.defs.is_skipped_or_inherited(&vm.space, o, p) {
+        return Err(NotYet::not_read(
+            format!("{who}'s QueryInterface: {}.{name} was skipped when decoded", class_path(vm, class)),
+            RECORD,
+        )
+        .into());
     }
     match vm.space.read(o, PropAddr::scalar(p))? {
         Value::Object(x) | Value::Interface(x) => Ok(*x),

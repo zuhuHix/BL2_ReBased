@@ -104,6 +104,25 @@ pub(crate) fn path(vm: &Vm, o: ObjRef) -> String {
     vm.space.heap.get(o).ok().and_then(|x| vm.space.classes.get_layout(x.class)).map_or_else(String::new, |l| l.path().to_string())
 }
 
+/// In `ParityMode::Off`, refuses write-free with typed `NotYet::NotRead` when property `p` on `o` (or inherited from
+/// its CDO/archetype chain) was skipped during decode.
+pub(crate) fn check_not_skipped(
+    vm: &Vm,
+    o: ObjRef,
+    p: ow_object::ids::PropId,
+    field: &str,
+    what: &str,
+) -> Result<(), VmError> {
+    if vm.parity == ParityMode::Off && vm.defs.is_skipped_or_inherited(&vm.space, o, p) {
+        return Err(NotYet::not_read(
+            format!("{what}: {}.{field} was skipped when decoded", path(vm, o)),
+            RECORD_GAPS,
+        )
+        .into());
+    }
+    Ok(())
+}
+
 pub(crate) fn read(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<(Value, PropKind), VmError> {
     let class = vm.space.heap.get(o)?.class;
     let p = vm.space.prop(class, name).ok_or_else(|| bad(what, format!("{} declares no {name}", path(vm, o))))?;
@@ -111,6 +130,7 @@ pub(crate) fn read(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<(Value,
     if decl.array_dim != 1 {
         return Err(bad(what, format!("{name} has array_dim {}, expected scalar (1)", decl.array_dim)));
     }
+    check_not_skipped(vm, o, p, name, what)?;
     Ok((vm.space.read(o, PropAddr::scalar(p))?.clone(), decl.kind.clone()))
 }
 
@@ -130,7 +150,11 @@ pub(crate) fn array(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<Vec<Va
 
 pub(crate) fn resident(vm: &Vm, o: ObjRef) -> Result<(), VmError> {
     let x = vm.space.heap.get(o)?;
-    let short = vm.space.classes.get_layout(x.class).is_some_and(|l| x.slots.len() < l.slot_count() as usize);
+    let short = vm
+        .space
+        .classes
+        .get_layout(x.class)
+        .is_none_or(|l| !l.is_defined() || x.slots.len() < l.slot_count() as usize);
     if vm.defs.is_unloaded(&vm.space, o) || vm.defs.is_failed(&vm.space, o) || short {
         return Err(NotYet::not_read(format!("{}: an object the store has not loaded (a load is a write)", path(vm, o)), RECORD)
             .into());
@@ -143,9 +167,22 @@ pub(crate) fn is_a(vm: &Vm, o: ObjRef, wanted: &str) -> Result<bool, VmError> {
     let mut steps = 0;
     while let Some(c) = cursor.filter(|_| steps < 256) {
         steps += 1;
-        let Some(l) = vm.space.classes.get_layout(c) else { return Ok(false) };
+        let Some(l) = vm.space.classes.get_layout(c) else {
+            return Err(NotYet::not_read(
+                format!("class hierarchy of {} contains an unloaded class stub", path(vm, o)),
+                RECORD_GAPS,
+            )
+            .into());
+        };
         if l.path().as_str().eq_ignore_ascii_case(wanted) {
             return Ok(true);
+        }
+        if !l.is_defined() {
+            return Err(NotYet::not_read(
+                format!("class {} is an undefined stub (cannot prove ancestry)", l.path().as_str()),
+                RECORD_GAPS,
+            )
+            .into());
         }
         cursor = l.super_class();
     }
@@ -211,10 +248,10 @@ pub fn playthrough_index(vm: &Vm) -> Result<i32, VmError> {
     };
     resident(vm, info)?;
     let Some(gri) = object(vm, info, "GRI", WHAT)? else { return Ok(0) };
-    resident(vm, gri)?;
     if !is_a(vm, gri, "WillowGame.WillowGameReplicationInfo")? {
         return Ok(0);
     }
+    resident(vm, gri)?;
     let playthrough = match read(vm, gri, "CurrentPlaythrough", WHAT)? {
         (Value::Int(i), PropKind::Int) => i,
         (Value::Byte(b), PropKind::Byte { .. }) => i32::from(b),
@@ -503,6 +540,7 @@ fn scalar_read(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<(ow_object:
     if decl.array_dim != 1 {
         return Err(bad(what, format!("{name} has array_dim {}, expected 1", decl.array_dim)));
     }
+    check_not_skipped(vm, o, p, name, what)?;
     Ok((p, vm.space.read(o, PropAddr::scalar(p))?.clone(), decl.kind.clone()))
 }
 
@@ -555,8 +593,12 @@ fn damage_caused_by_world_prop(vm: &Vm, class: ClassId, what: &str) -> Result<ow
 /// in any package, walks superclasses to the nearest built CDO (defaulting to `false` if none exists). A package class
 /// whose CDO is not built yet returns `NotRead` (`DAMAGE_DEFAULT`) on the read-only path.
 fn caused_by_world_read_only(vm: &Vm, class: ClassId, what: &str) -> Result<bool, VmError> {
+    if !vm.space.classes.get_layout(class).is_some_and(|l| l.is_defined()) {
+        return Err(NotYet::not_read(DAMAGE_DEFAULT, RECORD).into());
+    }
     let p = damage_caused_by_world_prop(vm, class, what)?;
     if let Some(default) = built_default(vm, class) {
+        check_not_skipped(vm, default, p, "bCausedByWorld", what)?;
         return Ok(matches!(vm.space.read(default, PropAddr::scalar(p))?, Value::Bool(true)));
     }
     if vm.defs.code().key_of(class).is_some() {
@@ -571,6 +613,7 @@ fn caused_by_world_read_only(vm: &Vm, class: ClassId, what: &str) -> Result<bool
         }
         if let Some(default) = built_default(vm, c) {
             let sup_p = damage_caused_by_world_prop(vm, c, what)?;
+            check_not_skipped(vm, default, sup_p, "bCausedByWorld", what)?;
             return Ok(matches!(vm.space.read(default, PropAddr::scalar(sup_p))?, Value::Bool(true)));
         }
         if vm.defs.code().key_of(c).is_some() {
@@ -585,8 +628,12 @@ fn caused_by_world_read_only(vm: &Vm, class: ClassId, what: &str) -> Result<bool
 /// package class's CDO via `DefStore::class_default` (matching native `Class.GetDefaultObject(false)`), or walks
 /// superclasses for purely synthetic classes not backed by a package.
 fn caused_by_world_materialize(vm: &mut Vm, class: ClassId, what: &str) -> Result<bool, VmError> {
+    if !vm.space.classes.get_layout(class).is_some_and(|l| l.is_defined()) {
+        return Err(NotYet::not_read(DAMAGE_DEFAULT, RECORD).into());
+    }
     let p = damage_caused_by_world_prop(vm, class, what)?;
     if let Some(default) = built_default(vm, class) {
+        check_not_skipped(vm, default, p, "bCausedByWorld", what)?;
         return Ok(matches!(vm.space.read(default, PropAddr::scalar(p))?, Value::Bool(true)));
     }
     if vm.defs.code().key_of(class).is_some() {
@@ -599,6 +646,7 @@ fn caused_by_world_materialize(vm: &mut Vm, class: ClassId, what: &str) -> Resul
         let r = vm.defs.class_default(&mut vm.space, &cls_path);
         vm.log.extend(vm.defs.take_log());
         let default = r?;
+        check_not_skipped(vm, default, p, "bCausedByWorld", what)?;
         return Ok(matches!(vm.space.read(default, PropAddr::scalar(p))?, Value::Bool(true)));
     }
     let mut cursor = vm.space.classes.get_layout(class).and_then(|l| l.super_class());
@@ -610,6 +658,7 @@ fn caused_by_world_materialize(vm: &mut Vm, class: ClassId, what: &str) -> Resul
         }
         if let Some(default) = built_default(vm, c) {
             let sup_p = damage_caused_by_world_prop(vm, c, what)?;
+            check_not_skipped(vm, default, sup_p, "bCausedByWorld", what)?;
             return Ok(matches!(vm.space.read(default, PropAddr::scalar(sup_p))?, Value::Bool(true)));
         }
         if vm.defs.code().key_of(c).is_some() {
@@ -623,6 +672,7 @@ fn caused_by_world_materialize(vm: &mut Vm, class: ClassId, what: &str) -> Resul
             let r = vm.defs.class_default(&mut vm.space, &cls_path);
             vm.log.extend(vm.defs.take_log());
             let default = r?;
+            check_not_skipped(vm, default, sup_p, "bCausedByWorld", what)?;
             return Ok(matches!(vm.space.read(default, PropAddr::scalar(sup_p))?, Value::Bool(true)));
         }
         cursor = vm.space.classes.get_layout(c).and_then(|l| l.super_class());
@@ -674,6 +724,7 @@ fn balanced_exp_level(vm: &Vm, actor: ObjRef, what: &str) -> Result<Option<i32>,
         if decl.array_dim != 1 {
             return Err(bad(what, format!("ExpLevel has array_dim {}, expected 1", decl.array_dim)));
         }
+        check_not_skipped(vm, actor, p, "ExpLevel", what)?;
         return match (vm.space.read(actor, PropAddr::scalar(p))?, &decl.kind) {
             (Value::Int(i), PropKind::Int) => Ok(Some(*i)),
             (Value::Int(i), PropKind::IntAttribute) => Ok(Some(*i)),

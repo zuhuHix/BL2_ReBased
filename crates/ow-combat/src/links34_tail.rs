@@ -45,7 +45,7 @@ use ow_object::value::Value;
 use ow_vm::api::Vm;
 use ow_vm::error::VmError;
 
-use crate::combat_music::{bad, is_a, member, object, path, read, this};
+use crate::combat_music::{bad, check_not_skipped, is_a, member, object, path, read, this};
 use crate::hit::bind_fn;
 
 /// The record of the rules.
@@ -105,7 +105,11 @@ pub const DIALOG_GLOBALS_GET: &str = "WillowGame.WillowDialogGlobalsDefinition.G
 /// `o` usable without a load: an unloaded or failed handle, or an object short of its slots, is `NotRead` naming it.
 pub(crate) fn resident(vm: &Vm, o: ObjRef) -> Result<(), VmError> {
     let x = vm.space.heap.get(o)?;
-    let short = vm.space.classes.get_layout(x.class).is_some_and(|l| x.slots.len() < l.slot_count() as usize);
+    let short = vm
+        .space
+        .classes
+        .get_layout(x.class)
+        .is_none_or(|l| !l.is_defined() || x.slots.len() < l.slot_count() as usize);
     if vm.defs.is_unloaded(&vm.space, o) || vm.defs.is_failed(&vm.space, o) || short {
         let name = vm.defs.handle_path(o).unwrap_or_else(|| path(vm, o));
         return Err(NotYet::not_read(format!("{name}: an object the store has not loaded (a load is a write)"), RECORD).into());
@@ -181,10 +185,10 @@ pub fn display_playthrough(vm: &Vm) -> Result<i32, VmError> {
     let Some(info) = info else { return Ok(0) };
     resident(vm, info)?;
     let Some(gri) = object(vm, info, "GRI", WHAT)? else { return Ok(0) };
-    resident(vm, gri)?;
     if !is_a(vm, gri, "WillowGame.WillowGameReplicationInfo")? {
         return Ok(0);
     }
+    resident(vm, gri)?;
     let playthrough = match read(vm, gri, "CurrentPlaythrough", WHAT)? {
         (Value::Int(i), PropKind::Int) => i,
         _ => return Err(bad(WHAT, "CurrentPlaythrough is not declared as an int")),
@@ -209,6 +213,7 @@ fn scalar_read(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<(PropId, Va
     if decl.array_dim != 1 {
         return Err(bad(what, format!("{name} has array_dim {}, expected 1", decl.array_dim)));
     }
+    check_not_skipped(vm, o, p, name, what)?;
     Ok((p, vm.space.read(o, PropAddr::scalar(p))?.clone(), decl.kind.clone()))
 }
 
@@ -504,6 +509,7 @@ fn read_stat_storage_schema(vm: &Vm, stats: ObjRef, what: &str) -> Result<StatSt
         Ok((_, k)) => return Err(bad(what, format!("SettingsData.Type is declared as {k:?}, not a scalar byte"))),
         Err(_) => None,
     };
+    check_not_skipped(vm, stats, prop, "StatProperties", what)?;
     let entries = match vm.space.read(stats, PropAddr::scalar(prop))? {
         Value::Array(items) => (**items).clone(),
         other => return Err(bad(what, format!("StatProperties holds {}, not an array", other.kind_name()))),
@@ -624,15 +630,19 @@ struct AchievementRow {
     int_data: i32,
 }
 
-/// Resolves `PlayerSkillTree.GetActionSkill()` (via VM dispatch when declared, else direct `ActionSkill` field on
-/// synthetic fixtures without the method).
+/// Resolves `PlayerSkillTree.GetActionSkill()` (via `find_loaded_method` fast path before `find_method`, `check_call`,
+/// and VM dispatch when declared, else direct `ActionSkill` field on synthetic fixtures without the method).
 fn resolve_action_skill(vm: &mut Vm, tree: ObjRef, what: &str) -> Result<Option<ObjRef>, VmError> {
     let (class, state) = {
         let h = vm.space.heap.get(tree)?;
         (h.class, h.state)
     };
-    if let Some(f) = vm.find_method(class, "GetActionSkill", state)? {
-        if let Err(e) = vm.prepare_call(f) {
+    let found = match vm.find_loaded_method(class, "GetActionSkill", state) {
+        Some(f) => f,
+        None => vm.find_method(class, "GetActionSkill", state)?,
+    };
+    if let Some(f) = found {
+        if let Err(e) = vm.check_call(f, Vec::new()) {
             return Err(NotYet::not_ported(
                 format!("{what}: PlayerSkillTree.GetActionSkill cannot run here ({e})"),
                 RECORD_GAPS,
@@ -969,8 +979,11 @@ pub fn dialog_globals(vm: &Vm) -> Result<Option<ObjRef>, VmError> {
     let Some(definition) = object(vm, globals, "TheGlobalsDefinition", WHAT)? else { return Ok(None) };
     resident(vm, definition)?;
     let Some(dialog) = object(vm, definition, "Dialog", WHAT)? else { return Ok(None) };
+    if !is_a(vm, dialog, "WillowGame.WillowDialogGlobalsDefinition")? {
+        return Ok(None);
+    }
     resident(vm, dialog)?;
-    Ok(is_a(vm, dialog, "WillowGame.WillowDialogGlobalsDefinition")?.then_some(dialog))
+    Ok(Some(dialog))
 }
 
 /// The harness line of [`preload_dialog_globals`].

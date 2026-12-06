@@ -891,3 +891,115 @@ fn damage_gates_stops_superclass_cdo_walk_above_damage_type() {
 
     assert!(damage_gates(&x.vm, mgr, Some(enemy), Some(sub_dmg_cls)).unwrap());
 }
+
+#[test]
+fn off_skipped_properties_and_gri_ancestry_before_residency() {
+    use ow_package::testkit::Export;
+    use ow_package::testkit::reflect::Declarations;
+
+    // 1. Unloaded non-WillowGameReplicationInfo GRI checks ancestry before residency and returns 0 (not NotRead).
+    let mut x = fx();
+    let actor_cls = x.class("Engine.Actor");
+    let wi = x.make("Engine.WorldInfo");
+    let lazy_plain_gri = x.lazy("Core.Object");
+    x.set(wi, "GRI", Value::Object(Some(lazy_plain_gri)));
+    let mut actors = ow_world::actors::Actors::new(actor_cls);
+    actors.place_world_info(wi).unwrap();
+    x.vm.add_service(actors).unwrap();
+    assert_eq!(playthrough_index(&x.vm).unwrap(), 0);
+
+    // 2. Direct and inherited skipped-decode tags refuse with typed NotRead across combat_music, opinion, and
+    // pawn_interface::read_only, while a clean whole-slot override succeeds.
+    let dir = std::env::temp_dir().join(format!("ow-combat-music-skipped-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let pkg = {
+        let mut d = Declarations::new(&["Object", "Int"]);
+        let object = d.cls("Object", 0);
+        let mgr_cls = d.cls("CombatMusicManager", object);
+        d.prop("Object", mgr_cls, "CombatMusicParams", object);
+        let pawn_cls = d.cls("WillowAIPawn", object);
+        d.prop("Object", pawn_cls, "PlayerMaster", object);
+        d.prop("Object", pawn_cls, "Allegiance", object);
+
+        // CombatMusicManager CDO with skipped CombatMusicParams + inherited child + clean override child.
+        let mut bad_mgr = 0i32.to_le_bytes().to_vec();
+        bad_mgr.extend_from_slice(&d.p.tag("CombatMusicParams", "IntProperty", &1i32.to_le_bytes()));
+        bad_mgr.extend_from_slice(&d.none);
+        let bad_mgr_id = d.p.add_export(mgr_cls, "Default__CombatMusicManager", bad_mgr);
+
+        let mut inh_mgr = 0i32.to_le_bytes().to_vec();
+        inh_mgr.extend_from_slice(&d.none);
+        let mut inh_mgr_exp = Export::new(mgr_cls, "Mgr_Inherited", inh_mgr);
+        inh_mgr_exp.archetype = bad_mgr_id;
+        d.p.add_export_with(inh_mgr_exp);
+
+        let mut clean_mgr = 0i32.to_le_bytes().to_vec();
+        clean_mgr.extend_from_slice(&d.p.tag("CombatMusicParams", "ObjectProperty", &0i32.to_le_bytes()));
+        clean_mgr.extend_from_slice(&d.none);
+        let mut clean_mgr_exp = Export::new(mgr_cls, "Mgr_CleanOverride", clean_mgr);
+        clean_mgr_exp.archetype = bad_mgr_id;
+        d.p.add_export_with(clean_mgr_exp);
+
+        // WillowAIPawn CDO with skipped PlayerMaster and Allegiance + inherited child.
+        let mut bad_pawn = 0i32.to_le_bytes().to_vec();
+        bad_pawn.extend_from_slice(&d.p.tag("PlayerMaster", "IntProperty", &1i32.to_le_bytes()));
+        bad_pawn.extend_from_slice(&d.p.tag("Allegiance", "IntProperty", &1i32.to_le_bytes()));
+        bad_pawn.extend_from_slice(&d.none);
+        let bad_pawn_id = d.p.add_export(pawn_cls, "Default__WillowAIPawn", bad_pawn);
+
+        let mut inh_pawn = 0i32.to_le_bytes().to_vec();
+        inh_pawn.extend_from_slice(&d.none);
+        let mut inh_pawn_exp = Export::new(pawn_cls, "Pawn_Inherited", inh_pawn);
+        inh_pawn_exp.archetype = bad_pawn_id;
+        d.p.add_export_with(inh_pawn_exp);
+
+        d.p.build()
+    };
+    let defs = DefStore::from_synthetic(
+        &dir,
+        &[("WillowGame.upk", pkg.as_slice())],
+        ow_defs::identity::IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+    )
+    .unwrap();
+    let mut vm = Vm::new(
+        ObjectSpace::new(),
+        defs,
+        Rc::new(AttributeSystem::new_empty()),
+        ParityMode::Off,
+    );
+    let mgr_cdo = vm
+        .defs
+        .find(&mut vm.space, &ow_core::ObjectPath::parse("WillowGame.Default__CombatMusicManager").unwrap())
+        .unwrap()
+        .unwrap();
+    let mgr_inh = vm
+        .defs
+        .find(&mut vm.space, &ow_core::ObjectPath::parse("WillowGame.Mgr_Inherited").unwrap())
+        .unwrap()
+        .unwrap();
+    let mgr_clean = vm
+        .defs
+        .find(&mut vm.space, &ow_core::ObjectPath::parse("WillowGame.Mgr_CleanOverride").unwrap())
+        .unwrap()
+        .unwrap();
+    let pawn_inh = vm
+        .defs
+        .find(&mut vm.space, &ow_core::ObjectPath::parse("WillowGame.Pawn_Inherited").unwrap())
+        .unwrap()
+        .unwrap();
+
+    let err_mgr_cdo = damage_gates(&vm, mgr_cdo, None, None).unwrap_err();
+    assert!(matches!(&err_mgr_cdo, VmError::NotYet(n) if n.missing == Missing::NotRead), "{err_mgr_cdo:?}");
+    let err_mgr_inh = damage_gates(&vm, mgr_inh, None, None).unwrap_err();
+    assert!(matches!(&err_mgr_inh, VmError::NotYet(n) if n.missing == Missing::NotRead), "{err_mgr_inh:?}");
+    assert!(!damage_gates(&vm, mgr_clean, None, None).unwrap());
+
+    let err_pm = crate::pawn_interface::read_only::field(&vm, pawn_inh, "PlayerMaster", "a pawn").unwrap_err();
+    assert!(matches!(&err_pm, VmError::NotYet(n) if n.missing == Missing::NotRead), "{err_pm:?}");
+    let err_op = crate::hit::opinion::generic_opinion(&mut vm, pawn_inh, None).unwrap_err();
+    assert!(matches!(&err_op, VmError::NotYet(n) if n.missing == Missing::NotRead), "{err_op:?}");
+
+    drop(vm);
+    let _ = std::fs::remove_dir_all(&dir);
+}

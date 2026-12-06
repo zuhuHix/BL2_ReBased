@@ -199,7 +199,11 @@ fn field(vm: &mut Vm, o: ObjRef, name: &str) -> Result<Option<ObjRef>, VmError> 
     const UNIT: &str = "the pawn QueryInterface rule";
     let entry = vm.space.heap.get(o)?;
     let class = entry.class;
-    let slotless = vm.space.classes.get_layout(class).is_some_and(|l| l.slot_count() > 0 && entry.slots.is_empty());
+    let slotless = vm
+        .space
+        .classes
+        .get_layout(class)
+        .is_none_or(|l| !l.is_defined() || entry.slots.len() < l.slot_count() as usize);
     if vm.defs.is_unloaded(&vm.space, o) || vm.defs.is_failed(&vm.space, o) || slotless {
         return Err(NotYet::not_read(
             format!("{UNIT}: reading {name} of {}, an unloaded definition handle", object_path(vm, o)),
@@ -226,6 +230,13 @@ fn field(vm: &mut Vm, o: ObjRef, name: &str) -> Result<Option<ObjRef>, VmError> 
             "{UNIT}: {}.{name} is not a scalar object property",
             crate::hit::access::class_name(vm, o)
         )));
+    }
+    if vm.parity == ParityMode::Off && vm.defs.is_skipped_or_inherited(&vm.space, o, p) {
+        return Err(NotYet::not_read(
+            format!("{UNIT}: {}.{name} was skipped when decoded", crate::hit::access::class_name(vm, o)),
+            RECORD,
+        )
+        .into());
     }
     match vm.space.read(o, ow_object::ids::PropAddr::scalar(p))? {
         Value::Object(x) | Value::Interface(x) => Ok(*x),
@@ -448,6 +459,13 @@ pub fn component_answer(
             )));
         }
     };
+    if vm.parity == ParityMode::Off && vm.defs.is_skipped_or_inherited(&vm.space, component, prop) {
+        return Err(NotYet::not_read(
+            format!("{COMPONENT_UNIT}: {}.Owner was skipped when decoded", class_path(vm, class)),
+            RECORD,
+        )
+        .into());
+    }
     let owner = match vm.space.read(component, ow_object::ids::PropAddr::scalar(prop))? {
         Value::Object(o) => *o,
         _ => {
@@ -492,6 +510,13 @@ fn unowned(
     let Some(p) = attached else {
         return Err(script(format!("{COMPONENT_UNIT}: {path}.bAttached is not declared as a bool")));
     };
+    if vm.parity == ParityMode::Off && vm.defs.is_skipped_or_inherited(&vm.space, component, p) {
+        return Err(NotYet::not_read(
+            format!("{COMPONENT_UNIT}: {path}.bAttached was skipped when decoded"),
+            AI_COMPONENT_RECORD,
+        )
+        .into());
+    }
     match vm.space.read(component, ow_object::ids::PropAddr::scalar(p))? {
         Value::Bool(true) => Ok(None),
         Value::Bool(false) => Err(NotYet::not_read(

@@ -64,6 +64,15 @@ Approved Hub Rulings R1 and R2 extending `2026-12-04-05`); this lane did not rea
        any interface, run `Pawn`'s rule first, and only when that declines and the asked class is exact
        `WillowGame.IPlayerMaster`, read `WillowAIPawn.PlayerMaster` (`UNVERIFIED (fitted)`) and forward through
        `QueryInterface`.
+  - **Pre-Sol skipped-decode, residency, stub, and method-lookup hardening (Off only):**
+    1. Guarded Off semantic property reads across `combat_music.rs`, `links34_tail.rs`, `hit/opinion.rs`,
+       `pawn_interface.rs`, and `pawn_interface/read_only.rs` with `DefStore::is_skipped_or_inherited` -> write-free
+       typed `NotYet::NotRead`.
+    2. Strengthened residency and `is_a` helpers across `combat_music.rs`, `links34_tail.rs`, `pawn_interface.rs`, and
+       `pawn_interface/read_only.rs` to reject undefined class stubs (`!layout.is_defined()`), and checked class
+       ancestry before residency on `GRI` (`playthrough_index`, `display_playthrough`) and `Dialog` (`dialog_globals`).
+    3. Used `Vm::find_loaded_method` fast path before `Vm::find_method` in `links34_tail.rs::resolve_action_skill` (with
+       `Vm::check_call` under `outer_entry = marks(vm)` tracking `vm.class_code_loads()`) and `hit/opinion.rs::call_virtual`.
 - **Verification:** Automated synthetic unit tests across `combat_music_tests.rs`, `links34_tail_tests.rs`,
   `opinion_tests.rs`, `pawn_interface/tests.rs`, `pawn_interface/read_only_tests.rs`, and the downstream plain-`Pawn`
   expectation in `crates/ow-skills/src/action_skill/special_move_tests.rs`; `cargo build --workspace` (0 warnings),

@@ -95,6 +95,9 @@ fn object_field(vm: &mut Vm, o: ObjRef, name: &str, what: &str) -> Result<Option
     {
         return Err(error(format!("{what}: {}.{name} is not a scalar object property", class_name(vm, o))));
     }
+    if vm.parity == ParityMode::Off && vm.defs.is_skipped_or_inherited(&vm.space, o, p) {
+        return Err(not_read(format!("{what}: {}.{name} was skipped when decoded", class_name(vm, o))));
+    }
     match vm.space.read(o, ow_object::ids::PropAddr::scalar(p))? {
         Value::Object(x) | Value::Interface(x) => Ok(*x),
         Value::None => Ok(None),
@@ -129,7 +132,11 @@ fn call_virtual(vm: &mut Vm, me: ObjRef, name: &str, other: Option<ObjRef>) -> R
         let h = vm.space.heap.get(me)?;
         (h.class, h.state)
     };
-    let Some(f) = vm.find_method(class, name, state)? else {
+    let found = match vm.find_loaded_method(class, name, state) {
+        Some(f) => f,
+        None => vm.find_method(class, name, state)?,
+    };
+    let Some(f) = found else {
         return Err(not_read(format!("{name} on a {} (its class declares none)", class_name(vm, me))));
     };
     // An override that resolves but cannot run (an unbound native, under any stub policy, or a script that does not
@@ -145,6 +152,13 @@ fn call_virtual(vm: &mut Vm, me: ObjRef, name: &str, other: Option<ObjRef>) -> R
 /// A definition's field, the definition loaded first (it may be an unloaded handle read from data).
 fn field_of(vm: &mut Vm, o: ObjRef, name: &str, what: &str) -> Result<Value, VmError> {
     let o = super::access::loaded(vm, o)?;
+    let class = vm.space.heap.get(o)?.class;
+    if let Some(p) = vm.space.prop(class, name)
+        && vm.parity == ParityMode::Off
+        && vm.defs.is_skipped_or_inherited(&vm.space, o, p)
+    {
+        return Err(not_read(format!("{what}: {}.{name} was skipped when decoded", class_name(vm, o))));
+    }
     required(vm, o, name, what)
 }
 
