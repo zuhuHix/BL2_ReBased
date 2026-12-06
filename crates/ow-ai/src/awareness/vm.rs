@@ -365,6 +365,18 @@ pub fn state(vm: &Vm, mind: ObjRef) -> Option<Component> {
     vm.service::<Minds>()?.try_borrow().ok()?.minds.get(&mind).cloned()
 }
 
+/// Records the timestamp of a forced state update (e.g., trailing `InitAI` state update) on any cached
+/// `Minds` entry for `mind`, without creating a new entry when absent.
+pub(super) fn note_state_update(vm: &mut Vm, mind: ObjRef, now: f32) -> Result<(), VmError> {
+    let Some(m) = vm.service::<Minds>() else {
+        return Ok(());
+    };
+    if let Some(c) = borrow(&m)?.minds.get_mut(&mind) {
+        c.last_state_update = now;
+    }
+    Ok(())
+}
+
 /// Builds a working copy of `mind`'s state (made from its settings on first use, or cloned from the service when
 /// already held), with script-mutable fields read back from the VM. Never removes or mutates the cached entry in
 /// `Minds`, so a refused `ParityMode::Off` call leaves cached awareness completely untouched.

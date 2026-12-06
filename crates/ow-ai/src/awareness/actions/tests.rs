@@ -34,6 +34,7 @@ struct Script {
     start_enters: bool,
     stop_resets: bool,
     stop_errors: bool,
+    stop_not_yet: bool,
     query_init: bool,
     init_answers: Vec<(String, Result<Value, VmError>)>,
     query_start: bool,
@@ -211,6 +212,9 @@ fn world(mode: ParityMode) -> World {
             }
             if name == "Patrol" && what == "Stop" && s.borrow().stop_errors {
                 return Err(error("invented Stop failure".to_string()));
+            }
+            if name == "Patrol" && what == "Stop" && s.borrow().stop_not_yet {
+                return Err(NotYet::not_ported("invented Stop NotYet", RECORD_HOLDS_AND_MOVEMENT).into());
             }
             if name == "Patrol" && what == "Start" && s.borrow().query_start {
                 let f = c.vm.find_function(READ_AS_ANALYST[3])?;
@@ -1829,4 +1833,427 @@ fn off_on_hold_refuses_direct_and_inherited_skipped_holds_write_free() {
         assert_eq!(marks(&vm), before, "skipped Holds refusal must be write-free and load-free");
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Hydrogen r1 (High #1a): in `ParityMode::Off`, `StopState` (`VmTree::stop`) snapshots `marks(vm)` before
+/// `sync_current_state_dummy(..., 0)`, `Stop()`, and the `bInAtomicSection = false` write, so any subsequent
+/// `NotYet` refusal (from `Stop()` or `goto_state_auto`) carries `after_partial_writes`.
+#[test]
+fn stop_state_post_write_not_yet_carries_after_partial_writes() {
+    // 1. Stop() raises NotYet after CurrentState.Dummy = 0 was written.
+    let mut w = world(ParityMode::Off);
+    let mut h = host(&w.e, 1.0);
+    {
+        let vm = &mut w.e.vm;
+        let dummy = decl(vm, "Dummy", PropKind::Int);
+        let pointer = vm.space.classes.define_struct("Toy.ToyObject.StopPtr", None, vec![dummy]).unwrap();
+        let base_comp = vm.find_class("WillowGame.WillowAIComponent").unwrap();
+        let comp_cls = class(vm, "Toy.StopStateComp", base_comp, &[("CurrentState", PropKind::Struct(pointer))]);
+        let comp = make(vm, comp_cls, "StopComp_0");
+        set(vm, comp, "UpdateRate", Value::Float(0.2)).unwrap();
+        set(vm, comp, "AIDef", Value::Object(Some(w.e.aidef))).unwrap();
+        set(vm, comp, "TargetingDef", Value::Object(Some(w.e.targeting))).unwrap();
+        set(vm, w.e.mind, "AIComponent", Value::Object(Some(comp))).unwrap();
+        w.e.component = comp;
+    }
+    brain_at(&mut w, &mut h, 0.25).unwrap();
+    assert_eq!(brain(&w.e.vm, w.e.mind).unwrap().tree.current, Some(2));
+    let cur_state = get(&mut w.e.vm, w.e.component, "CurrentState").unwrap().unwrap();
+    assert_eq!(field(&w.e.vm, &cur_state, "Dummy"), Some(Value::Int(1)));
+
+    w.script.borrow_mut().patrol_done = true;
+    w.script.borrow_mut().stop_not_yet = true;
+    let err = brain_at(&mut w, &mut h, 0.3125).unwrap_err();
+    match &err {
+        VmError::NotYet(n) => {
+            assert_eq!(n.missing, Missing::NotPorted);
+            assert!(
+                n.what.starts_with("stopped after partial writes: "),
+                "Stop() NotYet after CurrentState.Dummy=0 write must carry after_partial_writes: {}",
+                n.what
+            );
+        }
+        other => panic!("expected NotYet after partial writes, got {other:?}"),
+    }
+    assert_eq!(brain(&w.e.vm, w.e.mind).unwrap().tree.current, Some(2));
+    let restored = get(&mut w.e.vm, w.e.component, "CurrentState").unwrap().unwrap();
+    assert_eq!(field(&w.e.vm, &restored, "Dummy"), Some(Value::Int(1)));
+
+    // 2. goto_state_auto raises NotYet after Stop() and bInAtomicSection = false write.
+    let mut w2 = world(ParityMode::Off);
+    let mut h2 = host(&w2.e, 1.0);
+    {
+        let vm = &mut w2.e.vm;
+        let core_obj = vm.find_class("Core.Object").unwrap();
+        let gs_params = vec![
+            decl(vm, "NewState", PropKind::Name).with_flags(PropertyDecl::OPTIONAL),
+            decl(vm, "Label", PropKind::Name).with_flags(PropertyDecl::OPTIONAL),
+            decl(vm, "bForceEvents", PropKind::Bool).with_flags(PropertyDecl::OPTIONAL),
+            decl(vm, "bKeepStack", PropKind::Bool).with_flags(PropertyDecl::OPTIONAL),
+        ];
+        let gs = declare(vm, core_obj, "Core.Object.GotoState", gs_params, None);
+        vm.register_native_for(
+            gs,
+            Rc::new(|_| Err(NotYet::not_read("invented GotoState NotYet", RECORD_HOLDS_AND_MOVEMENT).into())),
+        )
+        .unwrap();
+    }
+    brain_at(&mut w2, &mut h2, 0.25).unwrap();
+    let patrol = brain(&w2.e.vm, w2.e.mind).unwrap().actions[2].unwrap();
+    set(&mut w2.e.vm, patrol, "bInAtomicSection", Value::Bool(true)).unwrap();
+    w2.script.borrow_mut().patrol_done = true;
+    let err2 = brain_at(&mut w2, &mut h2, 0.3125).unwrap_err();
+    match &err2 {
+        VmError::NotYet(n) => {
+            assert_eq!(n.missing, Missing::NotRead);
+            assert!(
+                n.what.starts_with("stopped after partial writes: "),
+                "goto_state_auto NotYet after bInAtomicSection=false must carry after_partial_writes: {}",
+                n.what
+            );
+        }
+        other => panic!("expected NotYet after partial writes, got {other:?}"),
+    }
+    assert_eq!(get(&mut w2.e.vm, patrol, "bInAtomicSection").unwrap(), Some(Value::Bool(false)));
+}
+
+/// Hydrogen r1 (High #1b): `preflight_aidef_for_init` inspects `tdef.TargetingDef` (refusing skipped
+/// `TargetingDef` write-free in preflight), and post-write `NotYet` refusals in `init_ai` (including skipped
+/// `TargetingDef` returned by `GetAIDefinition` and trailing forced `state_update` refusals) carry
+/// `after_partial_writes`.
+#[test]
+fn init_ai_preflights_skipped_targeting_def_write_free_and_marks_post_write_refusals() {
+    use ow_defs::DefStore;
+    use ow_defs::identity::IdentityPolicy;
+    use ow_package::testkit::Export;
+    use ow_package::testkit::reflect::{toy_array_of, toy_struct};
+    use ow_package::testkit::script::ScriptToy;
+
+    let mut t = ScriptToy::with_imports(&[
+        "Class",
+        "ScriptStruct",
+        "IntProperty",
+        "BoolProperty",
+        "ObjectProperty",
+        "ArrayProperty",
+        "StructProperty",
+    ]);
+    let object = t.class("Object", 0);
+    let node_struct = toy_struct(&mut t, object, "InitNode", None);
+    t.prop("Object", node_struct, "Action", 0, object);
+    let aidef_cls = t.class("AIDefinition", object);
+    t.prop("Object", aidef_cls, "TargetingDef", 0, object);
+    toy_array_of(&mut t, aidef_cls, "NodeList", "Struct", node_struct);
+
+    // Direct skipped TargetingDef (written as IntProperty instead of ObjectProperty).
+    let mut skip_body = 0i32.to_le_bytes().to_vec();
+    skip_body.extend(t.p.int_tag("TargetingDef", 1));
+    skip_body.extend_from_slice(&t.none);
+    let skip_idx = t.p.add_export_with(Export::new(aidef_cls, "SkippedTargetingDef", skip_body));
+
+    // Inherited skipped TargetingDef via archetype chain.
+    let mut child_body = 0i32.to_le_bytes().to_vec();
+    child_body.extend_from_slice(&t.none);
+    let mut child_exp = Export::new(aidef_cls, "ChildSkippedTargetingDef", child_body);
+    child_exp.archetype = skip_idx;
+    t.p.add_export_with(child_exp);
+
+    let pkg = t.build();
+    let dir = std::env::temp_dir().join(format!("ow_ai_init_skip_tdef_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let defs = DefStore::from_synthetic(
+        &dir,
+        &[("WillowGame.upk", pkg.as_slice())],
+        IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+    )
+    .unwrap();
+    let mut vm = Vm::new(
+        ow_object::heap::ObjectSpace::new(),
+        defs,
+        Rc::new(ow_attr::AttributeSystem::new_empty()),
+        ParityMode::Off,
+    );
+    let root = vm.find_class("WillowGame.Object").unwrap();
+    let o_root = PropKind::Object { class: root };
+    let ai_cls = class(&mut vm, "Toy.PreflightAI", root, &[("Pawn", o_root.clone()), ("AIComponent", o_root.clone())]);
+    let comp_cls = class(
+        &mut vm,
+        "GearboxFramework.AIComponent",
+        root,
+        &[
+            ("bInitialized", PropKind::Bool),
+            ("AI", o_root.clone()),
+            ("AIDef", o_root.clone()),
+            ("TargetingDef", o_root.clone()),
+        ],
+    );
+    let direct_def = vm
+        .defs
+        .find(&mut vm.space, &ObjectPath::parse("WillowGame.SkippedTargetingDef").unwrap())
+        .unwrap()
+        .unwrap();
+    let child_def = vm
+        .defs
+        .find(&mut vm.space, &ObjectPath::parse("WillowGame.ChildSkippedTargetingDef").unwrap())
+        .unwrap()
+        .unwrap();
+
+    // 1. Write-free preflight refusal when template_def is known up front (direct + inherited skip).
+    for skipped in [direct_def, child_def] {
+        let ai = make(&mut vm, ai_cls, "AI_Pre");
+        let comp = make(&mut vm, comp_cls, "Comp_Pre");
+        set(&mut vm, ai, "AIComponent", Value::Object(Some(comp))).unwrap();
+        set(&mut vm, comp, "AI", Value::Object(Some(ai))).unwrap();
+        set(&mut vm, comp, "AIDef", Value::Object(Some(skipped))).unwrap();
+        let before = marks(&vm);
+        let err = init_ai(&mut vm, comp).unwrap_err();
+        match &err {
+            VmError::NotYet(n) => {
+                assert_eq!(n.missing, Missing::NotRead);
+                assert!(n.what.contains("skipped property TargetingDef"), "{}", n.what);
+                assert!(
+                    !n.what.starts_with("stopped after partial writes: "),
+                    "preflight refusal must be write-free: {}",
+                    n.what
+                );
+            }
+            other => panic!("expected write-free NotRead, got {other:?}"),
+        }
+        assert_eq!(marks(&vm), before, "preflight must not commit any write or load");
+        assert_eq!(get(&mut vm, comp, "bInitialized").unwrap(), Some(Value::Bool(false)));
+    }
+
+    // 2. Post-write refusal when GetAIDefinition() returns the skipped-TargetingDef AIDef after bInitialized=true.
+    let get_def_ai_cls = class(
+        &mut vm,
+        "Toy.GetDefAI",
+        ai_cls,
+        &[],
+    );
+    let get_def_f = declare(&mut vm, get_def_ai_cls, "Toy.GetDefAI.GetAIDefinition", vec![], Some(o_root.clone()));
+    vm.register_native_for(get_def_f, Rc::new(move |_| Ok(Value::Object(Some(direct_def))))).unwrap();
+    let ai_post = make(&mut vm, get_def_ai_cls, "AI_Post");
+    let comp_post = make(&mut vm, comp_cls, "Comp_Post");
+    set(&mut vm, ai_post, "AIComponent", Value::Object(Some(comp_post))).unwrap();
+    set(&mut vm, comp_post, "AI", Value::Object(Some(ai_post))).unwrap();
+    let err_post = init_ai(&mut vm, comp_post).unwrap_err();
+    match &err_post {
+        VmError::NotYet(n) => {
+            assert_eq!(n.missing, Missing::NotRead);
+            assert!(
+                n.what.starts_with("stopped after partial writes: "),
+                "post-write GetAIDefinition refusal must carry after_partial_writes: {}",
+                n.what
+            );
+            assert!(n.what.contains("skipped property TargetingDef"), "{}", n.what);
+        }
+        other => panic!("expected post-write NotRead, got {other:?}"),
+    }
+    assert_eq!(get(&mut vm, comp_post, "bInitialized").unwrap(), Some(Value::Bool(true)));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // 3. Post-write refusal from trailing forced state_update (node with Resource -> NotRead) carries after_partial_writes.
+    let mut w = world(ParityMode::Off);
+    let vm = &mut w.e.vm;
+    let core_obj = vm.find_class("Core.Object").unwrap();
+    let o_core = PropKind::Object { class: core_obj };
+    let base_comp = vm.find_class("GearboxFramework.AIComponent").unwrap_or_else(|_| {
+        class(vm, "GearboxFramework.AIComponent", w.e.object, &[])
+    });
+    let comp_cls2 = class(
+        vm,
+        "Toy.ResourceInitComp",
+        base_comp,
+        &[
+            ("bInitialized", PropKind::Bool),
+            ("AI", PropKind::Interface { class: core_obj }),
+            ("AIDef", o_core.clone()),
+            ("TargetingDef", o_core.clone()),
+        ],
+    );
+    let comp2 = make(vm, comp_cls2, "ResComp");
+    let res_obj = make(vm, w.e.object, "ToyResource");
+    let mut nodes = array(vm, w.e.aidef, "NodeList").unwrap();
+    set_field(vm, &mut nodes[0], "Resource", Value::Object(Some(res_obj)));
+    set(vm, w.e.aidef, "NodeList", Value::Array(Rc::new(nodes))).unwrap();
+    set(vm, comp2, "AI", Value::Interface(Some(w.e.mind))).unwrap();
+    set(vm, comp2, "AIDef", Value::Object(Some(w.e.aidef))).unwrap();
+    set(vm, w.e.mind, "AIComponent", Value::Object(Some(comp2))).unwrap();
+    let err_res = init_ai(vm, comp2).unwrap_err();
+    match &err_res {
+        VmError::NotYet(n) => {
+            assert_eq!(n.missing, Missing::NotRead);
+            assert!(
+                n.what.starts_with("stopped after partial writes: "),
+                "trailing forced state_update refusal must carry after_partial_writes: {}",
+                n.what
+            );
+            assert!(n.what.contains("Resource"), "{}", n.what);
+        }
+        other => panic!("expected post-write NotRead from trailing forced state_update, got {other:?}"),
+    }
+}
+
+/// Hydrogen r1 (High #2): `InitAI` (dispatched via script native `WillowAIComponent.InitAI` sharing `Brains` with
+/// `tick_brain`) registers the `Brain`, runs the trailing forced periodic state update (`bForce = true`, even when
+/// `now < UpdateRate`), and a subsequent `tick_brain` does NOT double-clone `AIDef` or double-call `Action.Init()`;
+/// additionally, if `InitAI` ran before `Pawn` was bound (so `Brains` does not yet hold `mind`), `tick_brain` adopts
+/// the already-initialized `AIComponent` cleanly without double-cloning or double-`Init()`ing.
+#[test]
+fn init_ai_runs_forced_state_update_and_tick_brain_does_not_double_clone_or_init() {
+    // Part 1: WillowAIComponent.InitAI via script native dispatch -> forced state update + subsequent tick_brain.
+    let mut w = world(ParityMode::Off);
+    let (init_ai_f, comp, template_def) = {
+        let vm = &mut w.e.vm;
+        let core_obj = vm.find_class("Core.Object").unwrap();
+        let o_core = PropKind::Object { class: core_obj };
+        let wi_cls = class(vm, "Engine.WorldInfo", w.e.object, &[("Game", o_core.clone())]);
+        let game_cls = class(vm, "WillowGame.WillowGameInfo", w.e.object, &[]);
+        let dummy = decl(vm, "Dummy", PropKind::Int);
+        let ptr_struct = vm.space.classes.define_struct("Toy.ToyObject.InitStatePtr", None, vec![dummy]).unwrap();
+        let (hn, tg) = (decl(vm, "HoldName", PropKind::Name), decl(vm, "Tag", o_core.clone()));
+        let hold_struct =
+            vm.space.classes.define_struct("WillowGame.AIComponent.InitAIHoldData", None, vec![hn, tg]).unwrap();
+        let base_pawn = vm.find_class("Engine.Pawn").unwrap();
+        let hard_pawn_cls = class(vm, "Toy.InitAIPawn", base_pawn, &[("bHardAttach", PropKind::Bool)]);
+        let hard_pawn = make(vm, hard_pawn_cls, "InitBeast_0");
+        set(vm, hard_pawn, "Controller", Value::Object(Some(w.e.mind))).unwrap();
+        let alleg = get(vm, w.e.ai, "Allegiance").unwrap().unwrap();
+        let cyl = get(vm, w.e.ai, "CylinderComponent").unwrap().unwrap();
+        set(vm, hard_pawn, "Allegiance", alleg).unwrap();
+        set(vm, hard_pawn, "CylinderComponent", cyl).unwrap();
+        set(vm, w.e.mind, "Pawn", Value::Object(Some(hard_pawn))).unwrap();
+        set(vm, w.e.mind, "MyWillowPawn", Value::Object(Some(hard_pawn))).unwrap();
+        w.e.ai = hard_pawn;
+        let base_willow_comp = vm.find_class("WillowGame.WillowAIComponent").unwrap();
+        let full_comp_cls = class(
+            vm,
+            "Toy.FullInitWillowComp",
+            base_willow_comp,
+            &[
+                ("bInitialized", PropKind::Bool),
+                ("AI", PropKind::Interface { class: core_obj }),
+                ("Owner", o_core.clone()),
+                ("CurrentState", PropKind::Struct(ptr_struct)),
+                ("Holds", PropKind::Array(Box::new(PropKind::Struct(hold_struct)))),
+                ("MyBlackboard", o_core.clone()),
+            ],
+        );
+        let init_ai_f = declare(vm, base_willow_comp, INIT_AI_PATHS[1], vec![], None);
+        Pack.register(vm).unwrap();
+
+        let wi = make(vm, wi_cls, "WI_0");
+        let game = make(vm, game_cls, "Game_0");
+        set(vm, wi, "Game", Value::Object(Some(game))).unwrap();
+        set(vm, w.e.mind, "WorldInfo", Value::Object(Some(wi))).unwrap();
+
+        let comp = make(vm, full_comp_cls, "FullComp_0");
+        set(vm, comp, "UpdateRate", Value::Float(0.2)).unwrap();
+        set(vm, comp, "AI", Value::Interface(Some(w.e.mind))).unwrap();
+        set(vm, comp, "Owner", Value::Object(Some(w.e.mind))).unwrap();
+        set(vm, comp, "AIDef", Value::Object(Some(w.e.aidef))).unwrap();
+        set(vm, comp, "TargetingDef", Value::Object(Some(w.e.targeting))).unwrap();
+        set(vm, w.e.mind, "AIComponent", Value::Object(Some(comp))).unwrap();
+        w.e.component = comp;
+        (init_ai_f, comp, w.e.aidef)
+    };
+    let mut h = host(&w.e, 1.0);
+
+    // Clock is at t = 0.0 (< UpdateRate 0.2): forced state update (bForce = true) MUST still run.
+    assert_eq!(w.e.vm.clock.time_seconds(), 0.0);
+    w.e.vm.call(init_ai_f, Some(comp), vec![]).unwrap();
+
+    assert_eq!(get(&mut w.e.vm, comp, "bInitialized").unwrap(), Some(Value::Bool(true)));
+    let cloned_def = object(&mut w.e.vm, comp, "AIDef").unwrap().unwrap();
+    assert_ne!(cloned_def, template_def, "InitAI cloned AIDef");
+    assert_eq!(
+        *w.script.borrow().log,
+        ["Init Attack", "Init Patrol", "Start Patrol"],
+        "InitAI must Init() actions and immediately run the forced state update starting Patrol"
+    );
+    let b_after_init = brain(&w.e.vm, w.e.mind).expect("InitAI registered Brain in shared Brains service");
+    assert_eq!(b_after_init.tree.current, Some(2), "forced state update started Patrol");
+    let patrol = b_after_init.actions[2].unwrap();
+    let attack = b_after_init.actions[1].unwrap();
+    assert_eq!(call(&mut w, 3, patrol, vec![]).unwrap(), Value::Bool(true), "Patrol IsRunning after InitAI");
+    assert_eq!(call(&mut w, 3, attack, vec![]).unwrap(), Value::Bool(false), "Attack not running after InitAI");
+    let cur_state = get(&mut w.e.vm, comp, "CurrentState").unwrap().unwrap();
+    assert_eq!(field(&w.e.vm, &cur_state, "Dummy"), Some(Value::Int(1)));
+
+    // Subsequent tick_brain (before and after UpdateRate) must reuse the registered Brain without double-cloning or double-Init().
+    let r1 = brain_at(&mut w, &mut h, 0.05).unwrap();
+    assert!(!r1.built, "tick_brain must reuse Brain registered by InitAI");
+    let r2 = brain_at(&mut w, &mut h, 0.25).unwrap();
+    assert!(!r2.built);
+
+    assert_eq!(object(&mut w.e.vm, comp, "AIDef").unwrap(), Some(cloned_def), "AIDef must not be double-cloned");
+    let b_after_tick = brain(&w.e.vm, w.e.mind).unwrap();
+    assert_eq!(b_after_tick.actions, b_after_init.actions, "Actions must not be double-cloned");
+    let log = w.script.borrow().log.clone();
+    assert_eq!(log.iter().filter(|l| *l == "Init Attack").count(), 1, "Attack.Init called once: {log:?}");
+    assert_eq!(log.iter().filter(|l| *l == "Init Patrol").count(), 1, "Patrol.Init called once: {log:?}");
+    assert!(log.iter().any(|l| l == "Update Patrol"), "Patrol ticked cleanly: {log:?}");
+
+    // Part 2: Adoption path — InitAI runs before Pawn is bound (Brains has no entry yet), then Pawn is bound
+    // and tick_brain adopts the already-initialized AIComponent without double-cloning or double-Init().
+    let mut w2 = world(ParityMode::Off);
+    let mut h2 = host(&w2.e, 1.0);
+    let (comp2, template_def2, saved_pawn) = {
+        let vm = &mut w2.e.vm;
+        let core_obj = vm.find_class("Core.Object").unwrap();
+        let o_core = PropKind::Object { class: core_obj };
+        let base_comp = class(vm, "GearboxFramework.AIComponent", w2.e.object, &[]);
+        let comp_cls = class(
+            vm,
+            "Toy.AdoptBaseComp",
+            base_comp,
+            &[
+                ("bInitialized", PropKind::Bool),
+                ("AI", PropKind::Interface { class: core_obj }),
+                ("AIDef", o_core.clone()),
+                ("TargetingDef", o_core.clone()),
+                ("UpdateRate", PropKind::Float),
+                ("CurrentTarget", o_core.clone()),
+                ("ScriptedTarget", o_core.clone()),
+                ("Holds", PropKind::Array(Box::new(o_core.clone()))),
+                ("LastStateUpdateTime", PropKind::Float),
+                ("LastTargetUpdateTime", PropKind::Float),
+            ],
+        );
+        let comp2 = make(vm, comp_cls, "AdoptComp_0");
+        set(vm, comp2, "UpdateRate", Value::Float(0.2)).unwrap();
+        set(vm, comp2, "AI", Value::Interface(Some(w2.e.mind))).unwrap();
+        set(vm, comp2, "AIDef", Value::Object(Some(w2.e.aidef))).unwrap();
+        set(vm, comp2, "TargetingDef", Value::Object(Some(w2.e.targeting))).unwrap();
+        set(vm, w2.e.mind, "AIComponent", Value::Object(Some(comp2))).unwrap();
+        let saved_pawn = w2.e.ai;
+        set(vm, w2.e.mind, "Pawn", Value::Object(None)).unwrap();
+        w2.e.component = comp2;
+        (comp2, w2.e.aidef, saved_pawn)
+    };
+
+    assert!(init_ai(&mut w2.e.vm, comp2).unwrap());
+    assert!(brain(&w2.e.vm, w2.e.mind).is_none(), "no Brain yet while Pawn is None");
+    let cloned_def2 = object(&mut w2.e.vm, comp2, "AIDef").unwrap().unwrap();
+    assert_ne!(cloned_def2, template_def2);
+    let init_nodes = array(&mut w2.e.vm, cloned_def2, "NodeList").unwrap();
+    let init_actions = vec![
+        None,
+        object_of(field(&w2.e.vm, &init_nodes[1], "Action")),
+        object_of(field(&w2.e.vm, &init_nodes[2], "Action")),
+    ];
+    assert_eq!(*w2.script.borrow().log, ["Init Attack", "Init Patrol"]);
+
+    // Now bind Pawn and tick_brain: must adopt cloned_def2 and init_actions without double-cloning or double-Init().
+    set(&mut w2.e.vm, w2.e.mind, "Pawn", Value::Object(Some(saved_pawn))).unwrap();
+    let report = brain_at(&mut w2, &mut h2, 0.25).unwrap();
+    assert!(report.built, "Brain was adopted on first tick after Pawn bound");
+    assert_eq!(object(&mut w2.e.vm, comp2, "AIDef").unwrap(), Some(cloned_def2), "AIDef not double-cloned");
+    let adopted = brain(&w2.e.vm, w2.e.mind).unwrap();
+    assert_eq!(adopted.actions, init_actions, "Actions not double-cloned");
+    assert_eq!(adopted.tree.current, Some(2), "Patrol selected and started on tick");
+    let log2 = w2.script.borrow().log.clone();
+    assert_eq!(log2.iter().filter(|l| *l == "Init Attack").count(), 1, "Attack.Init not called twice: {log2:?}");
+    assert_eq!(log2.iter().filter(|l| *l == "Init Patrol").count(), 1, "Patrol.Init not called twice: {log2:?}");
 }

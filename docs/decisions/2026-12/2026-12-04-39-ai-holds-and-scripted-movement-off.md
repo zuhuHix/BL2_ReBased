@@ -93,6 +93,18 @@ rule is UNVERIFIED in the running game.** `ParityMode::Reference` is unchanged.
   `preflight.rs` (`is_a`, `prop_decl`, `has_prop`, and all `read_*` helpers) and `movement.rs` (`flag`, `float`,
   `enum_name`), extended `preflight::marks` to track `Vm::class_code_loads()` for `after_partial_writes`, and added
   synthetic direct + archetype-inherited skip regression tests in `actions/tests.rs`.
+- **Hydrogen r1 fixes (`ParityMode::Off` only; `ParityMode::Reference` unchanged):**
+  1. Snapshotted `marks(vm)` before `sync_current_state_dummy` / `Stop()` / `bInAtomicSection` clear / `goto_state_auto`
+     in `VmTree::stop` (and `VmTree::start`), preflighted `tdef.TargetingDef` in `preflight_aidef_for_init`, and wrapped
+     the entire commit phase of `init_ai` in `map_partial_writes` so post-write `NotYet` refusals always carry
+     `after_partial_writes`.
+  2. Completed `init_ai` by populating `Brains::owners` / `in_flight` before `Init()`, registering `Brain` in the shared
+     `Brains` service, and running the trailing forced periodic state update (`bForce = true`) when `component` belongs
+     to a `Mind` with a `Pawn` and valid `Tree`; updated `build` / `read_tree_of` to adopt an already-initialized
+     `AIComponent` (`bInitialized == true`) without double-cloning `AIDef` or double-calling `Action.Init()`.
+  3. Added synthetic regression tests in `crates/ow-ai/src/awareness/actions/tests.rs` covering `StopState` post-write
+     `after_partial_writes`, `init_ai` skipped `TargetingDef` preflight & post-write refusals, and `InitAI` forced state
+     update + non-double-cloning / non-double-`Init()` `tick_brain` and adoption paths.
 - **Not verified:** every rule and fitted field remains UNVERIFIED in the running game; `FollowPath` / `FinishPath`
   nav-mesh waits, `WillowPawn.GetParent` `DrivenVehicle` live-driver virtuals, `bArbitraryOrientation &&
   bUseLikeHeadLookAt` skeletal socket transforms, `!bFoundPerches` spatial actor query, and non-empty

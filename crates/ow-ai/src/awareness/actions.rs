@@ -77,8 +77,8 @@ use ow_vm::error::VmError;
 
 use super::preflight::{
     RECORD_HOLDS_AND_MOVEMENT, bad, find_loaded_method_ro, has_prop, is_a, map_partial_writes, marks, path_of,
-    read_array, read_bool, read_obj, read_obj_or_iface, read_opt_bool, read_opt_obj, read_struct, resident,
-    struct_field_decl, struct_int, struct_obj,
+    read_array, read_bool, read_finite_float, read_obj, read_obj_or_iface, read_opt_bool, read_opt_obj, read_struct,
+    resident, struct_field_decl, struct_int, struct_obj,
 };
 use super::targets::Effect;
 use super::tick::TickReport;
@@ -443,6 +443,11 @@ pub fn init_ai(vm: &mut Vm, component: ObjRef) -> Result<bool, VmError> {
     let (_, _, ai) = read_obj_or_iface(vm, component, "AI", WHAT)?;
     let (aidef_prop, existing_aidef) = read_obj(vm, component, "AIDef", WHAT)?;
     let targeting_prop = read_opt_obj(vm, component, "TargetingDef", WHAT)?.map(|(p, _)| p);
+    let last_state_update_prop = if has_prop(vm, component, "LastStateUpdateTime")? {
+        Some(read_finite_float(vm, component, "LastStateUpdateTime", WHAT)?.0)
+    } else {
+        None
+    };
 
     // WillowAIComponent gate: requires AI, Owner, Owner.WorldInfo, and WorldInfo.Game is WillowGameInfo.
     let mut willow_game: Option<ObjRef> = None;
@@ -564,141 +569,226 @@ pub fn init_ai(vm: &mut Vm, component: ObjRef) -> Result<bool, VmError> {
 
     // --- Commit phase ---
     let entry = marks(vm);
-
-    // WillowAIComponent prefix: MyBlackboard and MyWillowMind before base InitAI.
-    if is_willow {
-        if let (Some(game_obj), Some(bb_prop), Some((bb_fn, alleg_fn, fallback_alleg)), Some(ai_obj)) =
-            (willow_game, my_blackboard_prop, blackboard_fn, ai)
-        {
-            let allegiance = if let Some(af) = alleg_fn {
-                vm.call(af, Some(ai_obj), vec![])
-                    .map_err(|e| map_partial_writes(vm, entry, e))?
-                    .ret
-            } else {
-                Value::Object(fallback_alleg)
-            };
-            let bb = vm
-                .call(bb_fn, Some(game_obj), vec![allegiance])
-                .map_err(|e| map_partial_writes(vm, entry, e))?
-                .ret;
-            vm.space.write(component, PropAddr::scalar(bb_prop), bb)?;
-        }
-        if let (Some(m_prop), Some(owner_obj)) = (my_willow_mind_prop, willow_owner) {
-            let wm = is_a(vm, owner_obj, "WillowGame.WillowMind")?.then_some(owner_obj);
-            vm.space.write(component, PropAddr::scalar(m_prop), Value::Object(wm))?;
-        }
-    }
-
-    // Base AIComponent.InitAI step 1: bInitialized = true.
-    vm.space.write(component, PropAddr::scalar(init_prop), Value::Bool(true))?;
-
-    // Step 2: require AI bound and templateDef non-None.
-    let Some(ai_obj) = ai else {
-        return Ok(true);
-    };
-    let template_def = if let Some(f) = get_aidef_fn {
-        match vm.call(f, Some(ai_obj), vec![]).map_err(|e| map_partial_writes(vm, entry, e))?.ret {
-            Value::Object(o) => o,
-            other => {
-                return Err(bad(
-                    WHAT,
-                    format!("GetAIDefinition returned {}, not an object", other.kind_name()),
-                ));
-            }
-        }
-    } else {
-        template_def_pre
-    };
-
-    if let Some(tdef) = template_def {
-        preflight_aidef_for_init(vm, tdef, WHAT).map_err(|e| map_partial_writes(vm, entry, e))?;
-
-        // Step 3: per-AI copy of templateDef stored in AIComponent.AIDef.
-        let cloned_def = ow_combat::hit::copy_of(vm, tdef).map_err(|e| map_partial_writes(vm, entry, e))?;
-        vm.space.write(component, PropAddr::scalar(aidef_prop), Value::Object(Some(cloned_def)))?;
-
-        // Step 4: copy templateDef.TargetingDef into AIComponent.TargetingDef.
-        if let Some(tp) = targeting_prop
-            && let Some((_, t_target)) = read_opt_obj(vm, tdef, "TargetingDef", WHAT)?
-        {
-            vm.space.write(component, PropAddr::scalar(tp), Value::Object(t_target))?;
-        }
-
-        // Step 5: walk NodeList in index order, cloning actions, setting fields, calling InitSequence and Init().
-        let (nl_prop, _, mut nodes) = read_array(vm, cloned_def, "NodeList", WHAT)?;
-        let mut created_actions: Vec<ObjRef> = Vec::new();
-        for node in &mut nodes {
-            // Write node.AI if present in node struct.
-            if let Ok((ai_decl, _)) = struct_field_decl(vm, node, "AI", WHAT) {
-                let ai_val = match ai_decl.kind {
-                    PropKind::Interface { .. } => Value::Interface(Some(ai_obj)),
-                    _ => Value::Object(Some(ai_obj)),
+    (|| -> Result<bool, VmError> {
+        // WillowAIComponent prefix: MyBlackboard and MyWillowMind before base InitAI.
+        if is_willow {
+            if let (Some(game_obj), Some(bb_prop), Some((bb_fn, alleg_fn, fallback_alleg)), Some(ai_obj)) =
+                (willow_game, my_blackboard_prop, blackboard_fn, ai)
+            {
+                let allegiance = if let Some(af) = alleg_fn {
+                    vm.call(af, Some(ai_obj), vec![])?.ret
+                } else {
+                    Value::Object(fallback_alleg)
                 };
-                set_field(vm, node, "AI", ai_val);
+                let bb = vm.call(bb_fn, Some(game_obj), vec![allegiance])?.ret;
+                vm.space.write(component, PropAddr::scalar(bb_prop), bb)?;
             }
-            // Reset per-node tree fields.
-            for (fname, val) in [
-                ("ActiveChild", -1),
-                ("NextActiveChild", -1),
-                ("LastRandomChild", -1),
-                ("NextSequentialChild", 0),
-            ] {
-                if struct_field_decl(vm, node, fname, WHAT).is_ok() {
-                    set_field(vm, node, fname, Value::Int(val));
+            if let (Some(m_prop), Some(owner_obj)) = (my_willow_mind_prop, willow_owner) {
+                let wm = is_a(vm, owner_obj, "WillowGame.WillowMind")?.then_some(owner_obj);
+                vm.space.write(component, PropAddr::scalar(m_prop), Value::Object(wm))?;
+            }
+        }
+
+        // Base AIComponent.InitAI step 1: bInitialized = true.
+        vm.space.write(component, PropAddr::scalar(init_prop), Value::Bool(true))?;
+
+        // Step 2: require AI bound and templateDef non-None.
+        let Some(ai_obj) = ai else {
+            return Ok(true);
+        };
+        let template_def = if let Some(f) = get_aidef_fn {
+            match vm.call(f, Some(ai_obj), vec![])?.ret {
+                Value::Object(o) => o,
+                other => {
+                    return Err(bad(
+                        WHAT,
+                        format!("GetAIDefinition returned {}, not an object", other.kind_name()),
+                    ));
                 }
             }
-            if let Some(arch) = struct_obj(vm, node, "Action", WHAT)? {
-                let action = ow_combat::hit::copy_of(vm, arch).map_err(|e| map_partial_writes(vm, entry, e))?;
-                set_field(vm, node, "Action", Value::Object(Some(action)));
-                let (a_init_prop, _) = read_bool(vm, action, "bInitialized", WHAT)?;
-                vm.space.write(action, PropAddr::scalar(a_init_prop), Value::Bool(true))?;
-                set_ai_field(vm, action, "AI", Some(ai_obj))?;
-                init_sequence(vm, ai_obj, action).map_err(|e| map_partial_writes(vm, entry, e))?;
-                created_actions.push(action);
+        } else {
+            template_def_pre
+        };
+
+        if let Some(tdef) = template_def {
+            preflight_aidef_for_init(vm, tdef, WHAT)?;
+
+            // Step 3: per-AI copy of templateDef stored in AIComponent.AIDef.
+            let cloned_def = ow_combat::hit::copy_of(vm, tdef)?;
+            vm.space.write(component, PropAddr::scalar(aidef_prop), Value::Object(Some(cloned_def)))?;
+
+            // Step 4: copy templateDef.TargetingDef into AIComponent.TargetingDef.
+            if let Some(tp) = targeting_prop
+                && let Some((_, t_target)) = read_opt_obj(vm, tdef, "TargetingDef", WHAT)?
+            {
+                vm.space.write(component, PropAddr::scalar(tp), Value::Object(t_target))?;
             }
-        }
-        vm.space.write(cloned_def, PropAddr::scalar(nl_prop), Value::Array(Rc::new(nodes)))?;
 
-        // Raise Init() on each created action in node order.
-        for action in created_actions {
-            let init_fn = find_loaded_method_ro(vm, action, "Init")
-                .map_err(|e| map_partial_writes(vm, entry, e))?
-                .ok_or_else(|| bad(WHAT, format!("{} declares no Init", path_of(vm, action))))?;
-            vm.call(init_fn, Some(action), vec![]).map_err(|e| map_partial_writes(vm, entry, e))?;
-        }
-    }
+            // Step 5: walk NodeList in index order, cloning actions, setting fields, calling InitSequence and Init().
+            let (nl_prop, _, mut nodes) = read_array(vm, cloned_def, "NodeList", WHAT)?;
+            let parsed_tree = if let Some(first) = nodes.first()
+                && struct_field_decl(vm, first, "Type", WHAT).is_ok()
+            {
+                Some(parse_tree_nodes(vm, &nodes)?)
+            } else {
+                None
+            };
+            let mut node_actions: Vec<Option<ObjRef>> = Vec::with_capacity(nodes.len());
+            let mut created_actions: Vec<ObjRef> = Vec::new();
+            for node in &mut nodes {
+                // Write node.AI if present in node struct.
+                if let Ok((ai_decl, _)) = struct_field_decl(vm, node, "AI", WHAT) {
+                    let ai_val = match ai_decl.kind {
+                        PropKind::Interface { .. } => Value::Interface(Some(ai_obj)),
+                        _ => Value::Object(Some(ai_obj)),
+                    };
+                    set_field(vm, node, "AI", ai_val);
+                }
+                // Reset per-node tree fields.
+                for (fname, val) in [
+                    ("ActiveChild", -1),
+                    ("NextActiveChild", -1),
+                    ("LastRandomChild", -1),
+                    ("NextSequentialChild", 0),
+                ] {
+                    if struct_field_decl(vm, node, fname, WHAT).is_ok() {
+                        set_field(vm, node, fname, Value::Int(val));
+                    }
+                }
+                if let Some(arch) = struct_obj(vm, node, "Action", WHAT)? {
+                    let action = ow_combat::hit::copy_of(vm, arch)?;
+                    set_field(vm, node, "Action", Value::Object(Some(action)));
+                    let (a_init_prop, _) = read_bool(vm, action, "bInitialized", WHAT)?;
+                    vm.space.write(action, PropAddr::scalar(a_init_prop), Value::Bool(true))?;
+                    set_ai_field(vm, action, "AI", Some(ai_obj))?;
+                    init_sequence(vm, ai_obj, action)?;
+                    created_actions.push(action);
+                    node_actions.push(Some(action));
+                } else {
+                    node_actions.push(None);
+                }
+            }
+            vm.space.write(cloned_def, PropAddr::scalar(nl_prop), Value::Array(Rc::new(nodes)))?;
 
-    // WillowAIDenComponent: bind ParentDenAI (and side-table den-group) to an already-initialized SharedThreatDens
-    // entry or self.
-    if owner_is_den {
-        let mut group_root = component;
-        for shared_den in den_shared {
-            if let Some((_, Some(sc))) = read_opt_obj(vm, shared_den, "AIComponent", WHAT)? {
-                let initialized = read_opt_bool(vm, sc, "bInitialized", WHAT)?.is_some_and(|(_, b)| b);
-                if initialized
-                    && let Some(existing) = read_opt_obj(vm, sc, "ParentDenAI", WHAT)?
-                        .and_then(|(_, o)| o)
-                        .or_else(|| den_group(vm, sc))
+            // Register owners and in_flight BEFORE raising Init() (matching build()), so Init() and the trailing
+            // forced state update share the exact Brains service used by tick_brain.
+            let inserted_in_flight = {
+                let service = brains(vm)?;
+                let mut s = borrow(&service)?;
+                for &action in &created_actions {
+                    s.owners.insert(action, ai_obj);
+                }
+                s.in_flight.insert(ai_obj)
+            };
+
+            let init_and_update = (|| -> Result<(), VmError> {
+                // Raise Init() on each created action in node order.
+                for &action in &created_actions {
+                    let init_fn = find_loaded_method_ro(vm, action, "Init")?
+                        .ok_or_else(|| bad(WHAT, format!("{} declares no Init", path_of(vm, action))))?;
+                    vm.call(init_fn, Some(action), vec![])?;
+                }
+
+                // Step 6: register Brain and run one forced periodic state update (`bForce = true`, sections 1.2 & 5.2)
+                // when `component` belongs to a Mind with a Pawn and a valid Tree.
+                let init_pawn = read_opt_obj(vm, ai_obj, "Pawn", WHAT)?.and_then(|(_, o)| o);
+                let comp_matches_mind = match read_opt_obj(vm, ai_obj, "AIComponent", WHAT)? {
+                    Some((_, Some(c))) => c == component,
+                    _ => true,
+                };
+                if comp_matches_mind
+                    && let (Some(pawn), Some(parsed)) = (init_pawn, parsed_tree)
                 {
-                    group_root = existing;
-                    break;
+                    let mut actions = Vec::with_capacity(parsed.archetypes.len());
+                    let mut rest_states = Vec::with_capacity(parsed.archetypes.len());
+                    for (i, (kind, _)) in parsed.archetypes.into_iter().enumerate() {
+                        let act = if kind == NodeKind::Action { node_actions[i] } else { None };
+                        let rest = match act {
+                            Some(a) => vm.space.heap.get(a)?.state,
+                            None => None,
+                        };
+                        actions.push(act);
+                        rest_states.push(rest);
+                    }
+                    let mut brain = Brain {
+                        tree: parsed.tree,
+                        actions,
+                        can_run_if: parsed.can_run_if,
+                        conditions: parsed.conditions,
+                        rest_states,
+                        last_tick_time: None,
+                        pawn,
+                        mind: ai_obj,
+                    };
+                    {
+                        let service = brains(vm)?;
+                        let mut s = borrow(&service)?;
+                        s.failed_builds.remove(&ai_obj);
+                        s.running.remove(&ai_obj);
+                    }
+                    let now = vm.clock.time_seconds();
+                    let update_result = (|| -> Result<(), VmError> {
+                        let snapshot = brain.clone();
+                        brain.tree.state_update(&mut VmTree { vm, brain: &snapshot }, now)?;
+                        let mut changes = Vec::new();
+                        apply_finishes(vm, &mut brain, now, &mut changes)?;
+                        if let Some(lsu_prop) = last_state_update_prop {
+                            vm.space.write(component, PropAddr::scalar(lsu_prop), Value::Float(now))?;
+                        }
+                        super::vm::note_state_update(vm, ai_obj, now)?;
+                        Ok(())
+                    })();
+                    put(vm, ai_obj, brain)?;
+                    update_result?;
+                }
+                Ok(())
+            })();
+
+            if inserted_in_flight {
+                borrow(&brains(vm)?)?.in_flight.remove(&ai_obj);
+            }
+            init_and_update?;
+        }
+
+        // WillowAIDenComponent: bind ParentDenAI (and side-table den-group) to an already-initialized SharedThreatDens
+        // entry or self.
+        if owner_is_den {
+            let mut group_root = component;
+            for shared_den in den_shared {
+                if let Some((_, Some(sc))) = read_opt_obj(vm, shared_den, "AIComponent", WHAT)? {
+                    let initialized = read_opt_bool(vm, sc, "bInitialized", WHAT)?.is_some_and(|(_, b)| b);
+                    if initialized
+                        && let Some(existing) = read_opt_obj(vm, sc, "ParentDenAI", WHAT)?
+                            .and_then(|(_, o)| o)
+                            .or_else(|| den_group(vm, sc))
+                    {
+                        group_root = existing;
+                        break;
+                    }
                 }
             }
+            if let Some(p) = parent_den_prop {
+                vm.space.write(component, PropAddr::scalar(p), Value::Object(Some(group_root)))?;
+            }
+            let b = brains(vm)?;
+            borrow(&b)?.den_groups.insert(component, group_root);
         }
-        if let Some(p) = parent_den_prop {
-            vm.space.write(component, PropAddr::scalar(p), Value::Object(Some(group_root)))?;
-        }
-        let b = brains(vm)?;
-        borrow(&b)?.den_groups.insert(component, group_root);
-    }
 
-    Ok(true)
+        Ok(true)
+    })()
+    .map_err(|e| map_partial_writes(vm, entry, e))
 }
 
 /// Write-free, load-free preflight of `template_def` and all of its `NodeList[i].Action` archetypes.
 fn preflight_aidef_for_init(vm: &Vm, template_def: ObjRef, what: &str) -> Result<(), VmError> {
     resident(vm, template_def)?;
+    let _ = read_opt_obj(vm, template_def, "TargetingDef", what)?;
     let (_, _, nodes) = read_array(vm, template_def, "NodeList", what)?;
+    if let Some(first) = nodes.first()
+        && struct_field_decl(vm, first, "Type", what).is_ok()
+    {
+        let _ = parse_tree_nodes(vm, &nodes)?;
+    }
     for node in &nodes {
         if let Some(arch) = struct_obj(vm, node, "Action", what)? {
             resident(vm, arch)?;
@@ -716,11 +806,17 @@ fn preflight_aidef_for_init(vm: &Vm, template_def: ObjRef, what: &str) -> Result
     Ok(())
 }
 
-fn read_tree_of(vm: &mut Vm, mind: ObjRef, pawn: ObjRef, aidef: ObjRef) -> Result<Brain, VmError> {
-    let list = array(vm, aidef, "NodeList")?;
+/// Parsed structure of an `AIDefinition.NodeList` (read-only, load-free).
+struct ParsedTree {
+    tree: Tree,
+    archetypes: Vec<(NodeKind, Option<ObjRef>)>,
+    can_run_if: Vec<Option<ObjRef>>,
+    conditions: Vec<Vec<Option<ObjRef>>>,
+}
+
+fn parse_tree_nodes(vm: &Vm, list: &[Value]) -> Result<ParsedTree, VmError> {
     let mut nodes = Vec::new();
     let (mut archetypes, mut can_run_if, mut conditions) = (Vec::new(), Vec::new(), Vec::new());
-    // Parse and validate every node BEFORE allocating any clone (keeps failed builds write-free).
     for (i, data) in list.iter().enumerate() {
         let kind_byte = field(vm, data, "Type").map_or(0, |v| ow_combat::hit::access::integer(&v));
         let kind = u8::try_from(kind_byte)
@@ -763,8 +859,46 @@ fn read_tree_of(vm: &mut Vm, mind: ObjRef, pawn: ObjRef, aidef: ObjRef) -> Resul
         conditions.push(conds);
     }
     let tree = Tree::new(nodes)?;
+    Ok(ParsedTree { tree, archetypes, can_run_if, conditions })
+}
+
+/// Whether `mind`'s `AIComponent` has already been initialized (`bInitialized == true`) in `ParityMode::Off`.
+fn is_component_initialized_off(vm: &Vm, mind: ObjRef) -> Result<bool, VmError> {
+    if vm.parity != ParityMode::Off {
+        return Ok(false);
+    }
+    Ok(match read_opt_obj(vm, mind, "AIComponent", "InitAI")? {
+        Some((_, Some(comp))) => {
+            resident(vm, comp)?;
+            read_opt_bool(vm, comp, "bInitialized", "InitAI")?.is_some_and(|(_, b)| b)
+        }
+        _ => false,
+    })
+}
+
+fn read_tree_of(vm: &mut Vm, mind: ObjRef, pawn: ObjRef, aidef: ObjRef) -> Result<Brain, VmError> {
+    let already_initialized = is_component_initialized_off(vm, mind)?;
+    read_tree_of_inner(vm, mind, pawn, aidef, already_initialized)
+}
+
+fn read_tree_of_inner(
+    vm: &mut Vm,
+    mind: ObjRef,
+    pawn: ObjRef,
+    aidef: ObjRef,
+    already_initialized: bool,
+) -> Result<Brain, VmError> {
+    let list = array(vm, aidef, "NodeList")?;
+    // Parse and validate every node BEFORE allocating any clone (keeps failed builds write-free).
+    let ParsedTree { tree, archetypes, can_run_if, conditions } = parse_tree_nodes(vm, &list)?;
     let mut actions = Vec::with_capacity(archetypes.len());
-    if vm.parity == ParityMode::Off {
+    if already_initialized {
+        // Off: AIComponent is already initialized (`bInitialized == true`, per-AI AIDef and Actions already
+        // cloned and Init()ed by `init_ai`). Adopt the existing per-AI actions without double-cloning.
+        for (kind, action) in archetypes {
+            actions.push(if kind == NodeKind::Action { action } else { None });
+        }
+    } else if vm.parity == ParityMode::Off {
         // Off (NATIVE_AI_HOLDS_AND_SCRIPTED_MOVEMENT.md section 1.2, UNVERIFIED):
         // clone AIDef into a per-AI copy, populate per-AI Action copies in place in NodeList,
         // and initialize bInitialized, AI, and InitSequence fields.
@@ -901,13 +1035,17 @@ impl TreeWorld for VmTree<'_> {
         if self.vm.parity == ParityMode::Off {
             // Off (section 1.2): clear bDoWorkFinished and set CurrentState before raising Start,
             // so IsRunning() is true during Start().
+            let entry = marks(self.vm);
             if has_prop(self.vm, action, "bDoWorkFinished")? {
                 let (p, _) = read_bool(self.vm, action, "bDoWorkFinished", "StartState")?;
                 self.vm.space.write(action, PropAddr::scalar(p), Value::Bool(false))?;
             }
             set_running(self.vm, self.brain.mind, Some(Running::Action(action)))?;
-            sync_current_state_dummy(self.vm, self.brain.mind, 1)?;
-            self.event(node, "Start", vec![]).map(|_| ())
+            sync_current_state_dummy(self.vm, self.brain.mind, 1)
+                .map_err(|e| map_partial_writes(self.vm, entry, e))?;
+            self.event(node, "Start", vec![])
+                .map(|_| ())
+                .map_err(|e| map_partial_writes(self.vm, entry, e))
         } else {
             set_running(self.vm, self.brain.mind, Some(Running::Changing(action)))?;
             let result = self.event(node, "Start", vec![]).map(|_| ());
@@ -921,9 +1059,12 @@ impl TreeWorld for VmTree<'_> {
         let service = brains(self.vm)?;
         if self.vm.parity == ParityMode::Off {
             // Off (section 1.3): clear CurrentState before calling Stop (so IsRunning() is false during Stop).
+            let entry = marks(self.vm);
             set_running(self.vm, self.brain.mind, None)?;
-            sync_current_state_dummy(self.vm, self.brain.mind, 0)?;
-            let result = (|| {
+            let mut cleared_dummy = false;
+            let result = (|| -> Result<(), VmError> {
+                sync_current_state_dummy(self.vm, self.brain.mind, 0)?;
+                cleared_dummy = true;
                 self.event(node, "Stop", vec![])?;
                 if owner_is_live(self.vm, self.brain.mind)? {
                     if has_prop(self.vm, action, "bInitialized")?
@@ -936,10 +1077,13 @@ impl TreeWorld for VmTree<'_> {
                     goto_state_auto(self.vm, action)?;
                 }
                 Ok(())
-            })();
+            })()
+            .map_err(|e| map_partial_writes(self.vm, entry, e));
             if result.is_err() {
                 // Keep adapter bookkeeping in sync with tree.current when Stop errored.
-                let _ = sync_current_state_dummy(self.vm, self.brain.mind, 1);
+                if cleared_dummy {
+                    let _ = sync_current_state_dummy(self.vm, self.brain.mind, 1);
+                }
                 match borrow(&service) {
                     Ok(mut s) => {
                         s.running.insert(self.brain.mind, Running::Action(action));
@@ -1300,7 +1444,8 @@ fn tick_brain_held(
 /// noted. A failure is kept by [`tick_brain`] with the pawn and `AIDef`, so the archetypes are not copied again each
 /// tick.
 fn build(vm: &mut Vm, mind: ObjRef, pawn: ObjRef, aidef: ObjRef) -> Result<Brain, VmError> {
-    let mut b = read_tree_of(vm, mind, pawn, aidef)?;
+    let already_initialized = is_component_initialized_off(vm, mind)?;
+    let mut b = read_tree_of_inner(vm, mind, pawn, aidef, already_initialized)?;
     {
         let service = brains(vm)?;
         let mut s = borrow(&service)?;
@@ -1310,8 +1455,10 @@ fn build(vm: &mut Vm, mind: ObjRef, pawn: ObjRef, aidef: ObjRef) -> Result<Brain
             s.owners.insert(*action, mind);
         }
     }
-    for action in b.actions.iter().flatten() {
-        event(vm, *action, "Init", vec![])?;
+    if !already_initialized {
+        for action in b.actions.iter().flatten() {
+            event(vm, *action, "Init", vec![])?;
+        }
     }
     for (i, action) in b.actions.iter().enumerate() {
         if let Some(a) = action {
