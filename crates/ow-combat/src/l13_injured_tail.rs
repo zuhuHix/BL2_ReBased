@@ -72,7 +72,6 @@ pub const TICK_POST_PROCESS_CHAIN_MODIFIERS: &str = "WillowGame.WillowPlayerCont
 pub const WEAPON_B_ZOOMED: &str = "WillowGame.WillowWeapon.bZoomed";
 pub const SET_INSTANCE_DATA_OWNER_VISIBILITY: &str = "WillowGame.WillowPawn.SetInstanceDataOwnerVisibility";
 pub const UPDATE_INJURED_OVERRIDE_ANIM_NODE: &str = "WillowGame.WillowPlayerPawn.UpdateInjuredOverrideAnimNode";
-pub const NOTIFY_INSTINCT_SKILL_ACTION: &str = "WillowGame.WillowPlayerController.NotifyInstinctSkillAction";
 pub const ON_PLAYER_EVENT: &str = "WillowGame.PlayerEventProviderDefinition.OnPlayerEvent";
 pub const INCREMENT_INT_STAT: &str = "WillowGame.WillowBaseStats.IncrementIntStat";
 pub const SET_TICK_GROUP: &str = "Engine.ActorComponent.SetTickGroup";
@@ -128,7 +127,6 @@ const PP_HOLD_DEFAULT: u8 = 2;
 const PP_OUT_DEFAULT: u8 = 3;
 const ZST_NOT_ZOOMED_DEFAULT: u8 = 0;
 const IDT_ACTOR_COMPONENT_DEFAULT: u8 = 5;
-const ISA_KILLED_ENEMY_DEFAULT: u8 = 2;
 const PSPT_SCALAR_DEFAULT: u8 = 1;
 const PSPT_MATERIAL_DEFAULT: u8 = 7;
 
@@ -1045,33 +1043,7 @@ fn update_injured_override_anim_node(c: &mut NativeCall<'_>) -> Result<Value, Vm
     Ok(Value::None)
 }
 
-// ---------------------------------------------------------------------------------------------------------------
-// §4.1 WillowPlayerController.NotifyInstinctSkillAction(EInstinctSkillActions SkillAction)
-// ---------------------------------------------------------------------------------------------------------------
-
-fn notify_instinct_skill_action(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
-    const WHAT: &str = "WillowPlayerController.NotifyInstinctSkillAction";
-    let me = this(c, WHAT)?;
-    require_resident(c.vm, me, "receiver", WHAT, RECORD)?;
-    require_is_a(c.vm, me, "WillowGame.WillowPlayerController", WHAT)?;
-    let action = req_arg_byte(c, 0, "SkillAction", WHAT)?;
-
-    let isa_killed_enemy = match c.vm.function(c.function).and_then(|f| f.params.first()) {
-        Some(param) => resolve_enum_byte(c.vm, &param.kind, "ISA_KilledEnemy", ISA_KILLED_ENEMY_DEFAULT, WHAT)?,
-        None => ISA_KILLED_ENEMY_DEFAULT,
-    };
-
-    if action != isa_killed_enemy {
-        return Ok(Value::None);
-    }
-
-    Err(NotYet::not_read(
-        "WillowPlayerController.NotifyInstinctSkillAction(ISA_KilledEnemy): kill-skill timer activation and refresh",
-        RECORD,
-    )
-    .into())
-}
-
+// `WillowPlayerController.NotifyInstinctSkillAction` is owned by `crate::second_wind` (full `ISA_KilledEnemy` rule).
 // ---------------------------------------------------------------------------------------------------------------
 // §4.2 PlayerEventProviderDefinition.OnPlayerEvent(out Handle, byte EventOutput, opt Object, opt Object)
 // ---------------------------------------------------------------------------------------------------------------
@@ -1982,7 +1954,6 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
     bind_fn(vm, WEAPON_B_ZOOMED, weapon_b_zoomed)?;
     bind_fn(vm, SET_INSTANCE_DATA_OWNER_VISIBILITY, set_instance_data_owner_visibility)?;
     bind_fn(vm, UPDATE_INJURED_OVERRIDE_ANIM_NODE, update_injured_override_anim_node)?;
-    bind_fn(vm, NOTIFY_INSTINCT_SKILL_ACTION, notify_instinct_skill_action)?;
     bind_fn(vm, ON_PLAYER_EVENT, on_player_event)?;
     bind_fn(vm, INCREMENT_INT_STAT, increment_int_stat)?;
     bind_fn(vm, SET_TICK_GROUP, set_tick_group)?;
