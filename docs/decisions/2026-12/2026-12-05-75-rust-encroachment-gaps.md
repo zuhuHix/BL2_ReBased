@@ -7,9 +7,10 @@ behavioral rule implemented here remains **UNVERIFIED** in the running game (no 
 
 ### Decision
 
-Close all 6 remaining runtime `Missing::NotRead` stops in `crates/ow-world/src/placement_encroachment.rs` in
-`ParityMode::Off` without touching `crates/ow-world/src/placement.rs`, leaving **`0` `NotRead` stops** in
-`placement_encroachment.rs`, **`ParityMode::Reference` unchanged**, and zero new native shadows:
+Close all 6 previously-tracked runtime `Missing::NotRead` stops in `crates/ow-world/src/placement_encroachment.rs` in
+`ParityMode::Off` without touching `crates/ow-world/src/placement.rs`, while guarding every semantic property read
+with `DefStore::is_skipped_or_inherited` (typed `NotRead` on skipped/tainted package decodes) and checking `actor`
+residency at entry (`ParityMode::Reference` unchanged, zero new native shadows):
 
 1. **Per-component `ConditionalBeginPlay` (§5, closing `ATTACH_STEP` and unloaded component stop):**
    - Check residency (`is_unloaded || is_failed || short`) on every non-null component in `CollisionComponent` and

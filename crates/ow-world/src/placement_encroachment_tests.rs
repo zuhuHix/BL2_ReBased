@@ -349,14 +349,14 @@ fn move_step_gated_by_is_encroacher_and_never_queries_bsp() {
 
     // Non-encroacher (PHYS_Walking = 1, !bCollideAsEncroacher): skips MOVE_STEP cleanly even when moved.
     fx.set(actor, "Physics", Value::Byte(1));
-    assert!(!is_encroacher(&fx.vm.space, actor).unwrap());
+    assert!(!is_encroacher(&fx.vm, actor).unwrap());
     check(&fx.vm, actor, &loc1, &rot1).unwrap();
 
     // Encroacher via PHYS_Interpolating (7), PHYS_RigidBody (10), or bCollideAsEncroacher:
     for (phys, flag_enc) in [(7u8, false), (10u8, false), (1u8, true)] {
         fx.set(actor, "Physics", Value::Byte(phys));
         fx.set(actor, "bCollideAsEncroacher", Value::Bool(flag_enc));
-        assert!(is_encroacher(&fx.vm.space, actor).unwrap());
+        assert!(is_encroacher(&fx.vm, actor).unwrap());
         check(&fx.vm, actor, &loc0, &rot0).unwrap();
         expect_not_ported(check(&fx.vm, actor, &loc1, &rot0), MOVE_STEP);
         expect_not_ported(check(&fx.vm, actor, &loc0, &rot1), MOVE_STEP);
@@ -364,7 +364,7 @@ fn move_step_gated_by_is_encroacher_and_never_queries_bsp() {
 
     // !bCollideActors disables IsEncroacher even with PHYS_Interpolating & bCollideAsEncroacher.
     fx.set(actor, "bCollideActors", Value::Bool(false));
-    assert!(!is_encroacher(&fx.vm.space, actor).unwrap());
+    assert!(!is_encroacher(&fx.vm, actor).unwrap());
 
     // §7: box_test was NEVER called across any of those checks.
     assert_eq!(*fx.collision.box_tests_called.borrow(), 0);
@@ -433,34 +433,34 @@ fn default_is_blocked_by_matches_spec_matrix() {
     fx.set(comp, "BlockActors", Value::Bool(true));
 
     // Normal pair, HitComp.BlockActors == true -> blocked; BlockActors == false -> not blocked.
-    assert!(default_is_blocked_by(&fx.vm.space, a, Some(b), Some(comp)).unwrap());
+    assert!(default_is_blocked_by(&fx.vm, a, Some(b), Some(comp)).unwrap());
     fx.set(comp, "BlockActors", Value::Bool(false));
-    assert!(!default_is_blocked_by(&fx.vm.space, a, Some(b), Some(comp)).unwrap());
+    assert!(!default_is_blocked_by(&fx.vm, a, Some(b), Some(comp)).unwrap());
     fx.set(comp, "BlockActors", Value::Bool(true));
 
     // None or bIsBlockingMesh -> false.
-    assert!(!default_is_blocked_by(&fx.vm.space, a, None, Some(comp)).unwrap());
+    assert!(!default_is_blocked_by(&fx.vm, a, None, Some(comp)).unwrap());
     fx.set(b, "bIsBlockingMesh", Value::Bool(true));
-    assert!(!default_is_blocked_by(&fx.vm.space, a, Some(b), Some(comp)).unwrap());
+    assert!(!default_is_blocked_by(&fx.vm, a, Some(b), Some(comp)).unwrap());
     fx.set(b, "bIsBlockingMesh", Value::Bool(false));
 
     // bIgnoreEncroachers suppresses blocking against an encroacher.
     fx.set(a, "bCollideAsEncroacher", Value::Bool(true));
     fx.set(b, "bCollideWorld", Value::Bool(true));
-    assert!(default_is_blocked_by(&fx.vm.space, a, Some(b), Some(comp)).unwrap());
+    assert!(default_is_blocked_by(&fx.vm, a, Some(b), Some(comp)).unwrap());
     fx.set(b, "bIgnoreEncroachers", Value::Bool(true));
-    assert!(!default_is_blocked_by(&fx.vm.space, a, Some(b), Some(comp)).unwrap());
+    assert!(!default_is_blocked_by(&fx.vm, a, Some(b), Some(comp)).unwrap());
     fx.set(b, "bIgnoreEncroachers", Value::Bool(false));
     fx.set(b, "bCollideWorld", Value::Bool(false));
-    assert!(!default_is_blocked_by(&fx.vm.space, a, Some(b), Some(comp)).unwrap());
+    assert!(!default_is_blocked_by(&fx.vm, a, Some(b), Some(comp)).unwrap());
 
     // Other.bWorldGeometry -> Actor.bCollideWorld && Other.bBlockActors.
     fx.set(a, "bCollideAsEncroacher", Value::Bool(false));
     fx.set(b, "bWorldGeometry", Value::Bool(true));
     fx.set(a, "bCollideWorld", Value::Bool(false));
-    assert!(!default_is_blocked_by(&fx.vm.space, a, Some(b), Some(comp)).unwrap());
+    assert!(!default_is_blocked_by(&fx.vm, a, Some(b), Some(comp)).unwrap());
     fx.set(a, "bCollideWorld", Value::Bool(true));
-    assert!(default_is_blocked_by(&fx.vm.space, a, Some(b), Some(comp)).unwrap());
+    assert!(default_is_blocked_by(&fx.vm, a, Some(b), Some(comp)).unwrap());
 }
 
 /// Pre-Sol audit regressions (#947):
@@ -525,4 +525,91 @@ fn audit_unsound_bounds_cyclic_base_and_actor_bullet_listener() {
     let loc = fx_bl.vec3(0.0, 0.0, 0.0);
     let rot = fx_bl.rot(0, 0, 0);
     expect_not_ported(check(&fx_bl.vm, a_bl, &loc, &rot), PER_CLASS_TEST);
+}
+
+/// Pre-Sol hardening (PR #947): direct and inherited skipped-decode tags (`DefStore::is_skipped_or_inherited`) on
+/// `bCollideActors` refuse write-free with typed `NotRead` in `is_encroacher` (while a clean child override succeeds).
+#[test]
+fn pre_sol_hardening_skipped_tags_refuse_not_read() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use ow_core::{Missing, ObjectPath, ParityMode};
+    use ow_defs::DefStore;
+    use ow_defs::identity::IdentityPolicy;
+    use ow_object::heap::ObjectSpace;
+    use ow_package::testkit::Export;
+    use ow_package::testkit::reflect::Declarations;
+
+    static SKIP_N: AtomicU32 = AtomicU32::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "ow_encroach_skip_{}_{}",
+        std::process::id(),
+        SKIP_N.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let core_pkg = {
+        let mut d = Declarations::new(&[]);
+        let obj = d.cls("Object", 0);
+        d.default_object(obj, "Object");
+        d.build()
+    };
+    let eng_pkg = {
+        let mut d = Declarations::new(&["Bool"]);
+        let core_imp = d.p.add_import("Core", "Package", 0, "Core");
+        let obj_imp = d.p.add_import("Core", "Class", core_imp, "Object");
+        let actor_cls = d.cls("Actor", obj_imp);
+        d.prop("Bool", actor_cls, "bCollideActors", 0);
+        d.prop("Bool", actor_cls, "bCollideAsEncroacher", 0);
+        d.default_object(actor_cls, "Actor");
+        let none = d.none;
+
+        let mut arch_body = 0i32.to_le_bytes().to_vec();
+        // Type mismatch (`IntProperty` for declared `BoolProperty`) causes DefStore to skip bCollideActors.
+        arch_body.extend(d.p.tag("bCollideActors", "IntProperty", &1i32.to_le_bytes()));
+        arch_body.extend_from_slice(&none);
+        let arch_idx = d.p.add_export(actor_cls, "ArchSkippedActor", arch_body);
+
+        let mut inh_body = 0i32.to_le_bytes().to_vec();
+        inh_body.extend_from_slice(&none);
+        let mut inh = Export::new(actor_cls, "ChildInheritedActor", inh_body);
+        inh.archetype = arch_idx;
+        d.p.add_export_with(inh);
+
+        let mut clean_body = 0i32.to_le_bytes().to_vec();
+        clean_body.extend(d.p.bool_tag("bCollideActors", true));
+        clean_body.extend(d.p.bool_tag("bCollideAsEncroacher", true));
+        clean_body.extend_from_slice(&none);
+        let mut clean = Export::new(actor_cls, "ChildCleanActor", clean_body);
+        clean.archetype = arch_idx;
+        d.p.add_export_with(clean);
+
+        d.build()
+    };
+    std::fs::write(dir.join("Core.upk"), core_pkg).unwrap();
+    std::fs::write(dir.join("Engine.upk"), eng_pkg).unwrap();
+
+    let defs = DefStore::open(dir.clone(), IdentityPolicy::FirstInScanOrder, ParityMode::Off).unwrap();
+    let mut vm = Vm::new(
+        ObjectSpace::new(),
+        defs,
+        std::rc::Rc::new(ow_attr::registry::AttributeSystem::new_empty()),
+        ParityMode::Off,
+    );
+    let direct = vm.defs.find(&mut vm.space, &ObjectPath::parse("Engine.ArchSkippedActor").unwrap()).unwrap().unwrap();
+    let inherited = vm.defs.find(&mut vm.space, &ObjectPath::parse("Engine.ChildInheritedActor").unwrap()).unwrap().unwrap();
+    let clean = vm.defs.find(&mut vm.space, &ObjectPath::parse("Engine.ChildCleanActor").unwrap()).unwrap().unwrap();
+
+    for (label, obj) in [("direct skipped", direct), ("inherited skipped", inherited)] {
+        match is_encroacher(&vm, obj) {
+            Err(VmError::NotYet(n)) => {
+                assert_eq!(n.missing, Missing::NotRead, "{label}: {n:?}");
+                assert!(n.what.contains("bCollideActors"), "{label}: {n:?}");
+            }
+            other => panic!("{label}: expected NotRead, got {other:?}"),
+        }
+    }
+    assert!(is_encroacher(&vm, clean).unwrap(), "clean child override succeeds");
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
