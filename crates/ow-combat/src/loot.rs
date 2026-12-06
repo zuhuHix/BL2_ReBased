@@ -1226,8 +1226,8 @@ fn spawn_from_pool(
     Ok(ok)
 }
 
-/// The world's item stage cap in Off mode (`ow_balance::cap::item_stage_cap`, NATIVE_LOOT.md "Level cap").
-/// Preserves `BalanceError::NotYet` (such as UVHM with incomplete level-cap packs) as typed `VmError::NotYet`.
+/// The world's item stage cap in Off mode (`ow_balance::cap::item_stage_cap`, NATIVE_LOOT.md "Level cap",
+/// `NATIVE_GAMEPLAY_BALANCE_SKILLS_AND_VM_GAPS.md` §2.1). Preserves any `BalanceError::NotYet` as typed `VmError::NotYet`.
 fn off_level_cap(vm: &Vm) -> Result<i32, VmError> {
     let state = vm.service::<BalanceState>().ok_or_else(|| {
         VmError::from(NotYet::layer_absent(

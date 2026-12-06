@@ -5,7 +5,9 @@ words; no decompiler output, pseudo-code or listing structure is reproduced here
 running game** unless a line says how it was confirmed. Script signatures come from the packages
 (`tools/ghidra/class_layout.py` machinery), enum names from the package enums, and script behaviour from the local
 `research/script_disasm.py` listings. Field offsets were named with `tools/ghidra/class_layout.py` and are given as
-field names.
+field names. **Read since (2026-12-05):** null entries in `ValueResolverChain` on reads,
+`AttributeDefinitionMultiContext.ResolveContexts` / `WeaponAttributeMultiContextResolver`, and `eval.rs` residency
+reclassifications are recorded in [NATIVE_ATTR_EVAL_GAPS.md](NATIVE_ATTR_EVAL_GAPS.md) (decision `2026-12-05-63`).
 
 Already covered elsewhere and not repeated: the stack formula `(base + PreAdd) * (1 + up) / (1 - down) + PostAdd`
 and the weapon effect order ([NATIVE_WEAPON_RULES.md](NATIVE_WEAPON_RULES.md) section 1), the
@@ -262,12 +264,12 @@ Default get-base calls get; default add / remove / set-base answer false.
 | `SimpleMathValueResolver` | the previous value, or the `Arg1Attribute` init data when `Arg1Option` is `FromAttribute`, combined with `Argument` by `Operand`: Add `arg + prev`, Sub `prev - arg`, Mul `arg * prev`, Div `prev / arg` (0 when `abs(arg)` is below 1e-8) | no | high |
 | `ConditionalAttributeValueResolver` | the conditional-initialization result of `ValueExpressions`, ignoring the previous value | no | medium |
 | `GlobalAttributeValueResolver` | global slot `GlobalAttribute` (0 `ExperiencePointTestLevel`, 1 `BadassTokenTestRank`; other values 0) | no | high |
-| `PlayerSkillAttributeValueResolver` | the grade of `AssociatedSkill` in the player's skill tree (0 when the player or tree is missing) | no | medium |
+| `PlayerSkillAttributeValueResolver` | the grade of `AssociatedSkill` in the player's skill tree (0 when the player, tree, or `AssociatedSkill` is missing; read since 2026-12-05, decision `2026-12-05-118`: [NATIVE_GAMEPLAY_BALANCE_SKILLS_AND_VM_GAPS.md](NATIVE_GAMEPLAY_BALANCE_SKILLS_AND_VM_GAPS.md) section 1.2) | no | high |
 | `ResourcePoolStateAttributeValueResolver` | 1.0 if the pool is in `PoolState` (Depleted, Filled, Regenerating), else 0 | no | high |
 | `AttributeSlotEffectAttributeValueResolver` | the item's slot named `SlotName`: grade (`SlotProperty` Grade) or its computed modifier value (`ComputedModifierValue`); needs the item's slot-provider interface, else 0 | no | high |
 | `BadassAttributeValueResolver` | reads the profile's badass reward rank / token state for `AssociatedBadassReward`; **its set-base writes the rank (rounded half up)** | set only | low |
-| `ManufacturerAttributeValueResolver` | `ValueIfNotMatched` unless the item's manufacturer matches a `Manufacturers` entry, then that entry's init data | no | medium |
-| `WeaponTypeAttributeValueResolver` | as above keyed by the weapon type byte | no | medium |
+| `ManufacturerAttributeValueResolver` | evaluates `ValueIfNotMatched` eagerly **first** (even on a hit, so randomized fallback data affects RNG draw order on hits as well as misses), then returns that saved fallback unless the context is a `WillowInventory` whose `GetManufacturer()` matches a `Manufacturers` entry, in which case it evaluates and returns that entry's init data (read since 2026-12-05, decision `2026-12-05-118`: [NATIVE_GAMEPLAY_BALANCE_SKILLS_AND_VM_GAPS.md](NATIVE_GAMEPLAY_BALANCE_SKILLS_AND_VM_GAPS.md) section 1.1) | no | high |
+| `WeaponTypeAttributeValueResolver` | evaluates `ValueIfNotMatched` eagerly **first** (even on a hit, affecting RNG draw order on hits as well as misses), then as above for a `WillowWeapon` context keyed by `DefinitionData.WeaponTypeDefinition.WeaponType` (read since 2026-12-05, decision `2026-12-05-118`: [NATIVE_GAMEPLAY_BALANCE_SKILLS_AND_VM_GAPS.md](NATIVE_GAMEPLAY_BALANCE_SKILLS_AND_VM_GAPS.md) section 1.1) | no | high |
 
 Natives on these classes: `GlobalAttributeValueResolver.GetGlobalAttributeValue(Attribute)` returns the slot (0 for an
 index at or beyond 2, 0.0 default); `SetGlobalAttributeValue(Attribute, Value)` stores it; the XP curve sets slot 0 to the
@@ -405,6 +407,16 @@ context to the object that carries the attributes. Confidence low (the helper's 
 Currency, Random, AmmoDropWeight and Constraint are now read in
 [NATIVE_ATTR_RESOLVERS.md](NATIVE_ATTR_RESOLVERS.md). Their Off rules await a fresh implementer; the readings remain
 **UNVERIFIED** in the running game.
+
+**Read since (2026-12-04, [NATIVE_ATTR_RESOLVER_GAPS.md](NATIVE_ATTR_RESOLVER_GAPS.md), decision `2026-12-04-38`):**
+`EquippedInventoryAttributeContextResolver`'s `IBodyPawn.GetAWillowPawn` call and every `IBodyPawn` implementation;
+`AttributeSlotEffectAttributeValueResolver` and `WillowInventory`'s `IAttributeSlotEffectProvider` /
+`GetInventoryDefinition` slot selection; `ResourcePoolStateAttributeValueResolver` and
+`ResourcePool.IsResourcePoolInState` (all states and `bIntegerOnlyUpdates`); `TargetableAttributeValueResolver`'s
+refuse-false write virtuals, remaining `ITargetable.IsChampion` classes, and all nine `DoesSpawnChampion` bodies;
+`WillowMind` and every remaining subclass's `INounAttributeProvider` implementation; and
+`ObjectPropertyAttributeValueResolver` / `ReadOnlyObjectPropertyAttributeValueResolver` superclass lookup, missing
+property fallback, and plain (non-attribute) property rules. Every rule remains **UNVERIFIED** in the running game.
 
 ## Not read yet
 - Bodies of `AttributeDefinitionMultiContext.StaticGetAttributeValues`, `GetDescriptors`, `GetDescriptorFromContext`, `UObject.GetAttributeModiferDescriptor`
