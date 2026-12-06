@@ -19,7 +19,7 @@ contract:
    `None`).
 2. On a standalone AI component (no parent):
    - active `CurrentTarget` teardown (`CurrentTarget == Target`, including when `Targets` has no matching entry),
-     vehicle/occupant/minion threat transfer in `WillowAIComponent::OnTargetRemoved`, and `GearboxGlobals.TheAIFactory`
+     vehicle/occupant/minion threat transfer in `WillowAIComponent.OnTargetRemoved`, and `GearboxGlobals.TheAIFactory`
      pooling remain typed `NotRead` with zero writes;
    - when `CurrentTarget != Target`, `TheAIFactory` is absent, and the first matching `MindTargetInfo` entry in
      `Targets` refers to a resident, unmounted `WillowPlayerPawn` with no vehicle/occupant/`Targetable` replacement
@@ -35,8 +35,10 @@ Updated `ai_force_remove_target` in `crates/ow-combat/src/l13_injured_tail.rs` (
    - `WillowAIDenComponent.ParentDenAI` (refusing self-cycles as `VmError::Script`);
    - `WillowAIComponent.MyDen` -> `PopulationOpportunityDen.AIComponent` (when distinct from `self`);
    - `AIComponent.AI` / `WillowAIComponent.MyWillowMind` / `ActorComponent.Owner` -> `PopulationOpportunityIndex` via
-     `PopulationMaster` -> `PopulationOpportunityDen.AIComponent`, and `PopulationOpportunityDen.ParentEncounter` ->
-     `AIComponent` (each distinct from `self`, checking residency only when a field is dereferenced).
+     reflected `GearboxGlobals.ThePopulationMaster.OpportunityList` (and Rust `PopulationMaster` service) ->
+     `PopulationOpportunityDen.AIComponent`, non-den ancestor `AIComponent`s distinct from `self`, and
+     `PopulationOpportunityDen.ParentEncounter` -> `AIComponent` (refusing cyclic `Owner` chains and skipped decoded
+     properties write-free with typed `NotRead`).
    Whenever a parent AI component is present, refuses write-free with typed `NotRead`.
 2. **Standalone local guards & residency-only-on-dereference:**
    - Validates `CurrentTarget` and `Targets` declarations; returns `Ok(None)` with zero writes when `Target` is `None`.
@@ -48,8 +50,9 @@ Updated `ai_force_remove_target` in `crates/ow-combat/src/l13_injured_tail.rs` (
 3. **Matched-entry transfer, pooling, and removal gates:**
    - Refuses write-free with typed `NotRead` for non-`WillowPlayerPawn` targets, unloaded matching `WillowPlayerPawn`
      targets, mounted `WillowPlayerPawn`s (`DrivenVehicle != None` or `Base` is an `Engine.Vehicle` /
-     `WillowGame.WillowVehicleBase`), distinct `WillowMindTargetInfo.Targetable` replacement references
-     (`Targetable != Target`), or present/unloaded `GearboxGlobals.TheAIFactory` (checked via `WorldQuery`).
+     `WillowGame.WillowVehicleBase`), any non-`None` `WillowMindTargetInfo.Targetable` replacement interface (since
+     `ITargetable`'s replacement-actor virtual is unread in `NATIVE_AI_AWARENESS.md`), or present/unloaded/skipped
+     `GearboxGlobals.TheAIFactory` (checked via `WorldQuery`).
    - Otherwise dry-runs (`Heap::check_write_in`) and commits removal of the first matching `MindTargetInfo` from
      `Targets`, preserving neighbor order and leaving `CurrentTarget` untouched.
 4. **Synthetic tests (`AGENTS.md` rule 9):** added `force_remove_target_reconciled_off_contract_and_parent_precedence`

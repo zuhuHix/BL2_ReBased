@@ -2318,7 +2318,7 @@ fn force_remove_target_reconciled_off_contract_and_parent_precedence() {
     set_prop(&mut vm, rec_other, "Target", Value::Object(Some(other_actor)));
     let rec_maya = vm.instantiate(wmti_cls, "RecMaya").unwrap();
     set_prop(&mut vm, rec_maya, "Target", Value::Object(Some(maya)));
-    set_prop(&mut vm, rec_maya, "Targetable", Value::Object(Some(maya)));
+    set_prop(&mut vm, rec_maya, "Targetable", Value::Object(None));
     let rec_minion = vm.instantiate(wmti_cls, "RecMinion").unwrap();
     set_prop(&mut vm, rec_minion, "Target", Value::Object(Some(ai_minion)));
 
@@ -2498,17 +2498,23 @@ fn force_remove_target_reconciled_off_contract_and_parent_precedence() {
     expect_not_yet(vm.call(f_rm, Some(comp), vec![Value::Object(Some(maya))]).unwrap_err(), Missing::NotRead);
     assert_eq!(vm.space.heap.committed_writes(), w0);
 
-    // 5d. Distinct Targetable replacement proxy on WillowMindTargetInfo -> NotRead, zero writes.
+    // 5d. Any non-None Targetable interface on WillowMindTargetInfo (both distinct AND handle-equal to maya,
+    //     because ITargetable's replacement-actor virtual is unread) -> NotRead, zero writes.
     set_prop(&mut vm, maya, "Base", Value::Object(Some(floor_actor)));
     set_prop(&mut vm, rec_maya, "Targetable", Value::Object(Some(other_actor)));
     let w0 = vm.space.heap.committed_writes();
     expect_not_yet(vm.call(f_rm, Some(comp), vec![Value::Object(Some(maya))]).unwrap_err(), Missing::NotRead);
     assert_eq!(vm.space.heap.committed_writes(), w0);
 
-    // 6. Clean removal: unmounted WillowPlayerPawn (non-vehicle Base, Targetable == maya, TheAIFactory == None,
+    set_prop(&mut vm, rec_maya, "Targetable", Value::Object(Some(maya)));
+    let w0 = vm.space.heap.committed_writes();
+    expect_not_yet(vm.call(f_rm, Some(comp), vec![Value::Object(Some(maya))]).unwrap_err(), Missing::NotRead);
+    assert_eq!(vm.space.heap.committed_writes(), w0);
+
+    // 6. Clean removal: unmounted WillowPlayerPawn (non-vehicle Base, Targetable == None, TheAIFactory == None,
     //    CurrentTarget != maya) removes ONLY the matching entry, preserves neighbors, and does NOT load a trailing
     //    unloaded MindTargetInfo entry after the first match!
-    set_prop(&mut vm, rec_maya, "Targetable", Value::Object(Some(maya)));
+    set_prop(&mut vm, rec_maya, "Targetable", Value::Object(None));
     set_prop(
         &mut vm,
         comp,
@@ -2527,4 +2533,262 @@ fn force_remove_target_reconciled_off_contract_and_parent_precedence() {
         Value::array(vec![Value::Object(Some(rec_other)), Value::Object(Some(cold_mti))])
     );
     assert_eq!(get_prop(&vm, comp, "CurrentTarget"), Value::Object(Some(other_actor)));
+}
+
+/// Sol r1 regression suite for `AIComponent.ForceRemoveTarget` (`PR #927`):
+/// 1. Reflected `GearboxGlobals.ThePopulationMaster.OpportunityList` (struct `LoadedOpportunity`) resolves a parent
+///    den component WITHOUT the Rust `PopulationMaster` test service.
+/// 2. Skipped `Owner` tag on an owning mind AND skipped `TheAIFactory` tag on `GearboxGlobals` refuse write-free with
+///    typed `NotRead` instead of falling back to `None`.
+/// 3. Non-den ancestor `GearboxMind` holding a distinct `AIComponent` (when the first mind's `AIComponent` points back
+///    to `me` and its `Owner` points to a parent mind with a distinct `AIComponent`) refuses write-free with `NotRead`.
+/// 4. A two-node `Owner` cycle (`mind_a <-> mind_b`) refuses write-free with `NotRead` instead of falling through to
+///    local removal.
+#[test]
+fn force_remove_target_sol_r1_reflected_pop_skipped_tags_non_den_ancestor_and_cycle() {
+    use ow_package::testkit::ints;
+
+    let dir = temp_dir("force-remove-target-sol-r1");
+
+    let eng = {
+        let mut t = ScriptToy::with_imports(&["Class", "ObjectProperty"]);
+        let obj = t.class("Object", 0);
+        let actor = t.class("Actor", obj);
+        t.prop("Object", actor, "Owner", 0, actor);
+        t.prop("Object", actor, "Base", 0, actor);
+        let comp = t.class("ActorComponent", obj);
+        t.prop("Object", comp, "Owner", 0, actor);
+        let pawn = t.class("Pawn", actor);
+        t.prop("Object", pawn, "DrivenVehicle", 0, actor);
+        t.build()
+    };
+    let gbx = {
+        let mut t = ScriptToy::with_imports(&[
+            "Class",
+            "Function",
+            "ScriptStruct",
+            "ObjectProperty",
+            "ArrayProperty",
+            "StructProperty",
+            "IntProperty",
+        ]);
+        let eng_pkg = t.p.add_import("Core", "Package", 0, "Engine");
+        let obj = t.p.add_import("Core", "Class", eng_pkg, "Object");
+        let actor = t.p.add_import("Core", "Class", eng_pkg, "Actor");
+        let actor_comp = t.p.add_import("Core", "Class", eng_pkg, "ActorComponent");
+
+        let mti = t.class("MindTargetInfo", obj);
+        t.prop("Object", mti, "Target", 0, actor);
+
+        let ai_comp = t.class("AIComponent", actor_comp);
+        t.prop("Object", ai_comp, "AI", 0, obj);
+        t.prop("Object", ai_comp, "CurrentTarget", 0, actor);
+        ow_package::testkit::reflect::toy_array_of(&mut t, ai_comp, "Targets", "Object", mti);
+        native_fn(&mut t, ai_comp, "ForceRemoveTarget", &[("Object", "Target", 0, actor)], None);
+
+        let mind = t.class("GearboxMind", actor);
+        t.prop("Object", mind, "AIComponent", 0, ai_comp);
+        t.prop("Int", mind, "PopulationOpportunityIndex", 0, 0);
+
+        let tracker_st = {
+            let mut e = Export::new(t.import("ScriptStruct"), "PopulationOpportunityTracker", vec![0u8; 16]);
+            e.outer = obj;
+            t.p.add_export_with(e)
+        };
+        t.prop("Object", tracker_st, "LoadedOpportunity", 0, actor);
+
+        let pop_master = t.class("PopulationMaster", obj);
+        ow_package::testkit::reflect::toy_array_of(&mut t, pop_master, "OpportunityList", "Struct", tracker_st);
+
+        let ai_factory = t.class("AIFactoryBase", obj);
+        let globals = t.class("GearboxGlobals", obj);
+        t.prop("Object", globals, "TheAIFactory", 0, ai_factory);
+        t.prop("Object", globals, "ThePopulationMaster", 0, pop_master);
+        t.build()
+    };
+    let willow = {
+        let mut t = ScriptToy::with_imports(&["Class", "ObjectProperty"]);
+        let eng_pkg = t.p.add_import("Core", "Package", 0, "Engine");
+        let gbx_pkg = t.p.add_import("Core", "Package", 0, "GearboxFramework");
+        let pawn = t.p.add_import("Core", "Class", eng_pkg, "Pawn");
+        let actor = t.p.add_import("Core", "Class", eng_pkg, "Actor");
+        let ai_comp = t.p.add_import("Core", "Class", gbx_pkg, "AIComponent");
+        let wpp = t.class("WillowPlayerPawn", pawn);
+        let _ = wpp;
+        let den = t.class("PopulationOpportunityDen", actor);
+        t.prop("Object", den, "AIComponent", 0, ai_comp);
+        t.build()
+    };
+    let data = {
+        let mut t = ScriptToy::with_imports(&["Class"]);
+        let gbx_pkg = t.p.add_import("Core", "Package", 0, "GearboxFramework");
+        let mind_imp = t.p.add_import("Core", "Class", gbx_pkg, "GearboxMind");
+        let globals_imp = t.p.add_import("Core", "Class", gbx_pkg, "GearboxGlobals");
+
+        // Malformed 1-byte ObjectProperty tags so DefStore records them as skipped and leaves None in the slot.
+        let mut mind_body = ints(&[0]);
+        mind_body.extend(t.p.tag("Owner", "ObjectProperty", &[0x01]));
+        mind_body.extend_from_slice(&t.none);
+        t.p.add_export(mind_imp, "Mind_SkippedOwner", mind_body);
+
+        let mut globals_body = ints(&[0]);
+        globals_body.extend(t.p.tag("TheAIFactory", "ObjectProperty", &[0x01]));
+        globals_body.extend_from_slice(&t.none);
+        t.p.add_export(globals_imp, "Globals_SkippedFactory", globals_body);
+        t.build()
+    };
+
+    let defs = DefStore::from_synthetic(
+        &dir,
+        &[
+            ("Engine.upk", eng.as_slice()),
+            ("GearboxFramework.upk", gbx.as_slice()),
+            ("WillowGame.upk", willow.as_slice()),
+            ("GD_FrtSolR1.upk", data.as_slice()),
+        ],
+        IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+    )
+    .unwrap();
+
+    let mut vm = Vm::new(
+        ObjectSpace::new(),
+        defs,
+        Rc::new(AttributeSystem::new_empty()),
+        ParityMode::Off,
+    );
+    // Intentionally do NOT register the Rust `PopulationMaster` service!
+    let wq = vm.add_service(WorldQuery::default()).unwrap();
+    register(&mut vm).unwrap();
+
+    let ai_cls = vm.find_class("GearboxFramework.AIComponent").unwrap();
+    let mind_cls = vm.find_class("GearboxFramework.GearboxMind").unwrap();
+    let mti_cls = vm.find_class("GearboxFramework.MindTargetInfo").unwrap();
+    let pop_cls = vm.find_class("GearboxFramework.PopulationMaster").unwrap();
+    let globals_cls = vm.find_class("GearboxFramework.GearboxGlobals").unwrap();
+    let wpp_cls = vm.find_class("WillowGame.WillowPlayerPawn").unwrap();
+    let den_cls = vm.find_class("WillowGame.PopulationOpportunityDen").unwrap();
+    let f_rm = vm.find_method(ai_cls, "ForceRemoveTarget", None).unwrap().unwrap();
+
+    let maya = vm.instantiate(wpp_cls, "Maya").unwrap();
+    let make_comp_with_maya = |vm: &mut Vm, name: &str| {
+        let c = vm.instantiate(ai_cls, name).unwrap();
+        let rec = vm.instantiate(mti_cls, &format!("{name}_Rec")).unwrap();
+        set_prop(vm, rec, "Target", Value::Object(Some(maya)));
+        set_prop(vm, c, "Targets", Value::array(vec![Value::Object(Some(rec))]));
+        c
+    };
+
+    // 1. Reflected GearboxGlobals.ThePopulationMaster.OpportunityList (without Rust PopulationMaster service).
+    let globals = vm.instantiate(globals_cls, "GbxGlobals").unwrap();
+    let pm = vm.instantiate(pop_cls, "PopMaster").unwrap();
+    let den = vm.instantiate(den_cls, "Den0").unwrap();
+    let den_comp = vm.instantiate(ai_cls, "DenComp").unwrap();
+    set_prop(&mut vm, den, "AIComponent", Value::Object(Some(den_comp)));
+    let p_opps = vm.space.prop(pop_cls, "OpportunityList").unwrap();
+    let PropKind::Array(inner) = &vm.space.classes.decl(p_opps).unwrap().kind else {
+        panic!("OpportunityList must be an array");
+    };
+    let PropKind::Struct(tracker_sid) = **inner else {
+        panic!("OpportunityList inner must be a struct");
+    };
+    let mut tracker_val = vm.space.classes.struct_layout(tracker_sid).unwrap().zero().clone();
+    if let Some(sv) = tracker_val.struct_mut() {
+        sv.fields[0] = Value::Object(Some(den));
+    }
+    set_prop(&mut vm, pm, "OpportunityList", Value::array(vec![tracker_val]));
+    set_prop(&mut vm, globals, "ThePopulationMaster", Value::Object(Some(pm)));
+    wq.borrow_mut().set_globals(globals);
+
+    let child_reflected_pop = make_comp_with_maya(&mut vm, "ChildReflectedPop");
+    let mind_reflected_pop = vm.instantiate(mind_cls, "MindReflectedPop").unwrap();
+    set_prop(&mut vm, mind_reflected_pop, "AIComponent", Value::Object(Some(child_reflected_pop)));
+    set_prop(&mut vm, mind_reflected_pop, "PopulationOpportunityIndex", Value::Int(0));
+    set_prop(&mut vm, child_reflected_pop, "AI", Value::Object(Some(mind_reflected_pop)));
+    let w0 = vm.space.heap.committed_writes();
+    expect_not_yet(
+        vm.call(f_rm, Some(child_reflected_pop), vec![Value::Object(Some(maya))]).unwrap_err(),
+        Missing::NotRead,
+    );
+    assert_eq!(vm.space.heap.committed_writes(), w0);
+
+    // Clear ThePopulationMaster for remaining subcases.
+    set_prop(&mut vm, globals, "ThePopulationMaster", Value::Object(None));
+
+    // 2a. Skipped `Owner` tag on owning mind -> NotRead, zero writes.
+    let mind_skipped_owner = vm
+        .defs
+        .find(&mut vm.space, &ow_core::ObjectPath::parse("GD_FrtSolR1.Mind_SkippedOwner").unwrap())
+        .unwrap()
+        .unwrap();
+    let child_skipped_owner = make_comp_with_maya(&mut vm, "ChildSkippedOwner");
+    set_prop(&mut vm, child_skipped_owner, "AI", Value::Object(Some(mind_skipped_owner)));
+    let w0 = vm.space.heap.committed_writes();
+    let n = expect_not_yet(
+        vm.call(f_rm, Some(child_skipped_owner), vec![Value::Object(Some(maya))]).unwrap_err(),
+        Missing::NotRead,
+    );
+    assert!(n.what.contains("skipped"), "expected skipped-property refusal, got {}", n.what);
+    assert_eq!(vm.space.heap.committed_writes(), w0);
+
+    // 2b. Skipped `TheAIFactory` tag on GearboxGlobals -> NotRead, zero writes.
+    let globals_skipped_factory = vm
+        .defs
+        .find(
+            &mut vm.space,
+            &ow_core::ObjectPath::parse("GD_FrtSolR1.Globals_SkippedFactory").unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+    wq.borrow_mut().set_globals(globals_skipped_factory);
+    let comp_skipped_factory = make_comp_with_maya(&mut vm, "CompSkippedFactory");
+    let w0 = vm.space.heap.committed_writes();
+    let n = expect_not_yet(
+        vm.call(f_rm, Some(comp_skipped_factory), vec![Value::Object(Some(maya))]).unwrap_err(),
+        Missing::NotRead,
+    );
+    assert!(n.what.contains("skipped"), "expected skipped TheAIFactory refusal, got {}", n.what);
+    assert_eq!(vm.space.heap.committed_writes(), w0);
+
+    // Restore clean globals (TheAIFactory == None).
+    wq.borrow_mut().set_globals(globals);
+
+    // 3. Non-den ancestor GearboxMind holding a distinct AIComponent (child mind.AIComponent == me,
+    //    child mind.Owner == parent_mind, parent_mind.AIComponent == parent_comp != me) -> NotRead, zero writes.
+    let child_non_den = make_comp_with_maya(&mut vm, "ChildNonDen");
+    let parent_comp = vm.instantiate(ai_cls, "ParentMindComp").unwrap();
+    let parent_mind = vm.instantiate(mind_cls, "ParentMind").unwrap();
+    let child_mind = vm.instantiate(mind_cls, "ChildMind").unwrap();
+    set_prop(&mut vm, parent_mind, "AIComponent", Value::Object(Some(parent_comp)));
+    set_prop(&mut vm, parent_mind, "PopulationOpportunityIndex", Value::Int(-1));
+    set_prop(&mut vm, child_mind, "AIComponent", Value::Object(Some(child_non_den)));
+    set_prop(&mut vm, child_mind, "PopulationOpportunityIndex", Value::Int(-1));
+    set_prop(&mut vm, child_mind, "Owner", Value::Object(Some(parent_mind)));
+    set_prop(&mut vm, child_non_den, "AI", Value::Object(Some(child_mind)));
+    let w0 = vm.space.heap.committed_writes();
+    expect_not_yet(
+        vm.call(f_rm, Some(child_non_den), vec![Value::Object(Some(maya))]).unwrap_err(),
+        Missing::NotRead,
+    );
+    assert_eq!(vm.space.heap.committed_writes(), w0);
+
+    // 4. Two-node Owner cycle (mind_a <-> mind_b) -> NotRead, zero writes (never falls through to local removal).
+    let child_cycle = make_comp_with_maya(&mut vm, "ChildCycle");
+    let mind_a = vm.instantiate(mind_cls, "MindCycleA").unwrap();
+    let mind_b = vm.instantiate(mind_cls, "MindCycleB").unwrap();
+    set_prop(&mut vm, mind_a, "AIComponent", Value::Object(Some(child_cycle)));
+    set_prop(&mut vm, mind_a, "PopulationOpportunityIndex", Value::Int(-1));
+    set_prop(&mut vm, mind_b, "PopulationOpportunityIndex", Value::Int(-1));
+    set_prop(&mut vm, mind_a, "Owner", Value::Object(Some(mind_b)));
+    set_prop(&mut vm, mind_b, "Owner", Value::Object(Some(mind_a)));
+    set_prop(&mut vm, child_cycle, "AI", Value::Object(Some(mind_a)));
+    let w0 = vm.space.heap.committed_writes();
+    let n = expect_not_yet(
+        vm.call(f_rm, Some(child_cycle), vec![Value::Object(Some(maya))]).unwrap_err(),
+        Missing::NotRead,
+    );
+    assert!(n.what.contains("cyclic Owner chain"), "expected cyclic Owner chain refusal, got {}", n.what);
+    assert_eq!(vm.space.heap.committed_writes(), w0);
+    drop(vm);
+    let _ = std::fs::remove_dir_all(&dir);
 }
