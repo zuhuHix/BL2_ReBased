@@ -301,7 +301,7 @@ fn a_lazy_receiver_is_not_loaded_unless_the_name_is_none() {
     let before = x.marks();
     match x.call(lazy, "Glow", [1, 2, 3, 4]) {
         Err(VmError::NotYet(n)) => {
-            assert_eq!((n.missing, &*n.what, n.record), (Missing::NotRead, NOT_LOADED, RECORD));
+            assert_eq!((n.missing, &*n.what, n.record), (Missing::LayerAbsent(DEFS_LAYER), NOT_LOADED, RECORD));
         }
         other => panic!("{other:?}"),
     }

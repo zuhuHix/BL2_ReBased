@@ -1602,3 +1602,82 @@ fn implements_declared_is_strict_order_free_and_keeps_its_errors() {
     assert_eq!(ask(keys[6]), Ok(None), "the target's chain is incomplete");
     assert_eq!(ask(keys[7]), Ok(None), "the source's chain is incomplete");
 }
+
+/// PR #995 Sol r4 High: `implements_declared_read_only` preserves strict `Unreadable` / `Unresolved` refusals with
+/// no structural fallback and no lazy resolution, and never accepts a cached match while another entry is unresolved.
+#[test]
+fn implements_declared_read_only_matches_strict_semantics_without_loading() {
+    let (mut d, _) = interface_fixture();
+    let obj = 1;
+    let missing = d.p.add_import("Core", "Package", 0, "MissingPkg");
+    let gone = d.p.add_import("Core", "Class", missing, "Gone");
+    let not_a_class = d.p.add_export(obj, "NotAClassThing", ints(&[0, 0, 0, 0]));
+    let tree = Tree::new("implements-declared-ro");
+    let bytes_probe = d.build();
+    tree.write("Core.upk", &bytes_probe);
+    let iface_ref = {
+        let mut store = tree.store();
+        let id = store.load_path(&tree.0.join("Core.upk")).unwrap();
+        CodeIndex::new().find_export(&store, id, "IThing")
+    };
+    let second_iface = d.real_class("IOther", obj, obj, 2 | CLASS_INTERFACE, &[], None);
+    d.real_class("TwoIfaces", obj, obj, 2, &[iface_ref, second_iface], None);
+    d.real_class("Forward", obj, obj, 2, &[iface_ref, gone], None);
+    d.real_class("BadEntry", obj, obj, 2, &[not_a_class], None);
+    let orphan = d.real_class("Orphan", gone, obj, 2, &[], None);
+    d.real_class("ViaOrphan", obj, obj, 2, &[orphan], None);
+    d.real_class("LostParent", gone, obj, 2, &[], None);
+    d.p.add_export(0, "OpaqueClass", vec![0u8; 16]);
+    tree.write("Core.upk", &d.build());
+
+    let mut store = tree.store();
+    let mut index = CodeIndex::new();
+    let mut key = |path: &str| index.find_class(&mut store, path).unwrap();
+    let thing = key("Core.IThing");
+    let plain = key("Core.Plain");
+    let opaque = key("Core.OpaqueClass");
+    let two = key("Core.TwoIfaces");
+    let forward = key("Core.Forward");
+    let bad_entry = key("Core.BadEntry");
+    let via_orphan = key("Core.ViaOrphan");
+    let lost_parent = key("Core.LostParent");
+
+    // Undecoded body -> Unreadable (never structural No).
+    assert_eq!(index.implements_declared_read_only(opaque, thing), Ok(DeclaredReadOnly::Unreadable(opaque)));
+    // Incomplete source ancestry -> Unreadable.
+    assert_eq!(index.implements_declared_read_only(lost_parent, thing), Ok(DeclaredReadOnly::Unreadable(lost_parent)));
+    // Clean class with 0 interface entries -> No.
+    assert_eq!(index.implements_declared_read_only(plain, thing), Ok(DeclaredReadOnly::No));
+    // Unresolved entry -> Unresolved.
+    assert_eq!(index.implements_declared_read_only(two, thing), Ok(DeclaredReadOnly::Unresolved(two)));
+
+    // Lenient `implements` resolves ONLY entry 0 (IThing) and stops before entry 1 (IOther)!
+    // `implements_declared_read_only` MUST still report Unresolved(two) rather than accepting the cached match!
+    assert!(index.implements(&mut store, two, thing));
+    assert_eq!(index.unresolved_interfaces(two), 1, "entry 1 remains unresolved");
+    assert_eq!(
+        index.implements_declared_read_only(two, thing),
+        Ok(DeclaredReadOnly::Unresolved(two)),
+        "cached match on entry 0 must NOT win while entry 1 is unresolved"
+    );
+
+    // Once all entries are resolved strictly -> Yes.
+    assert_eq!(index.implements_declared(&mut store, two, thing), Ok(Some(true)));
+    assert_eq!(index.implements_declared_read_only(two, thing), Ok(DeclaredReadOnly::Yes));
+
+    // Missing target (`[IThing, Gone]`) and incomplete target ancestry (`ViaOrphan`) -> Unreadable.
+    assert_eq!(index.implements_declared(&mut store, forward, thing), Ok(None));
+    assert_eq!(index.implements_declared_read_only(forward, thing), Ok(DeclaredReadOnly::Unreadable(forward)));
+    assert_eq!(index.implements_declared(&mut store, via_orphan, thing), Ok(None));
+    assert!(matches!(
+        index.implements_declared_read_only(via_orphan, thing),
+        Ok(DeclaredReadOnly::Unreadable(_))
+    ));
+
+    // Cached strict lookup error is preserved read-only.
+    assert!(matches!(index.implements_declared(&mut store, bad_entry, thing), Err(ReflectError::NotAClass(_))));
+    assert!(matches!(
+        index.implements_declared_read_only(bad_entry, thing),
+        Err(ReflectError::NotAClass(_))
+    ));
+}

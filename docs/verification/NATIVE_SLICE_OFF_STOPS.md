@@ -59,5 +59,8 @@ Reference, until a fresh implementer codes them from this note alone (decision 2
 ## Not read
 
 - The copy of the record's progress, and the objective's "is complete" test, in `GetObjectivesProgress`.
-- What the running action's first delivery in `ActivateEvent` does beyond the event.
+- What the running action's first delivery in `ActivateEvent` does beyond the event. *Read since (2026-12-04) in
+  [NATIVE_AI_HOLDS_AND_SCRIPTED_MOVEMENT.md](NATIVE_AI_HOLDS_AND_SCRIPTED_MOVEMENT.md) sections 1.2 and 1.6: it only
+  raises `ActivateEvent(EventName)` on `CurrentState.Action`, and `AIComponent.InitAI` clones `AIDef` with per-AI
+  action copies directly in `AIDef.NodeList[i].Action`. UNVERIFIED in game.*
 - The trigger's virtual.
