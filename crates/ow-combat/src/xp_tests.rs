@@ -64,10 +64,13 @@ fn real_class(
 
 struct Fx {
     vm: Vm,
+    actors: Rc<RefCell<ow_world::actors::Actors>>,
     pool_ref: StructId,
     dt_mod_st: StructId,
     seat_st: StructId,
     bm_entry_st: StructId,
+    init_data: StructId,
+    var_st: StructId,
     game: ObjRef,
     gri: ObjRef,
     wg: ObjRef,
@@ -99,7 +102,8 @@ fn fx_in(mode: ParityMode) -> Fx {
     let o = PropKind::Object { class: object };
     let byte = PropKind::Byte { enum_: None };
     let cls_prop = PropKind::Class { meta: object };
-    let actor = vm.space.classes.define("Engine.Actor", Some(object), vec![]).unwrap();
+    let actor_p = vec![decl(&mut vm, "bDeleteMe", PropKind::Bool)];
+    let actor = vm.space.classes.define("Engine.Actor", Some(object), actor_p).unwrap();
     // On DefStore::new_empty(), implements_read_only uses is_child_of; balanced classes inherit from this interface
     // here, while the dedicated `balanced_actor_interface_table_exercises_implements_read_only_and_get_exp_level` test
     // exercises real UClass interface tables via ScriptToy.
@@ -225,9 +229,8 @@ fn fx_in(mode: ParityMode) -> Fx {
         decl(&mut vm, "BalanceModifiers", PropKind::Array(Box::new(PropKind::Struct(bm_entry_st)))),
         decl(&mut vm, "ModifierToXPGainedTowardsNewLevelsInEarlierPlaythroughs", PropKind::Float).with_array_dim(2),
     ];
-    vm.space.classes.define("WillowGame.BalanceModifierDefinition", Some(object), bm_props).unwrap();
-    // Minimal BalanceModifierDefinition missing both BalanceModifiers and ModifierToXPGained... (HIGH-1 test).
-    vm.space.classes.define("Test.EmptyBalanceModifierDefinition", Some(object), vec![]).unwrap();
+    let bm_cls = vm.space.classes.define("WillowGame.BalanceModifierDefinition", Some(object), bm_props).unwrap();
+    let bm_obj = PropKind::Object { class: bm_cls };
 
     // GlobalsDefinition + WillowGlobals.
     let gdef_props = vec![
@@ -241,14 +244,9 @@ fn fx_in(mode: ParityMode) -> Fx {
     vm.space.classes.define("WillowGame.GlobalsDefinition", Some(object), gdef_props).unwrap();
     let wg_props = vec![
         decl(&mut vm, "TheGlobalsDefinition", o.clone()),
-        decl(&mut vm, "PlayThroughBasedBalanceModifiers", PropKind::Array(Box::new(o.clone()))),
+        decl(&mut vm, "PlayThroughBasedBalanceModifiers", PropKind::Array(Box::new(bm_obj))),
     ];
     vm.space.classes.define("WillowGame.WillowGlobals", Some(object), wg_props).unwrap();
-    let no_mods_wg_props = vec![decl(&mut vm, "TheGlobalsDefinition", o.clone())];
-    vm.space
-        .classes
-        .define("Test.NoModsWillowGlobals", Some(object), no_mods_wg_props)
-        .unwrap();
 
     // WorldInfo, GameInfo, GRI, PRI, Controllers, Pawns, Vehicles.
     let wi_props = vec![
@@ -307,7 +305,8 @@ fn fx_in(mode: ParityMode) -> Fx {
         decl(&mut vm, "PlayerReplicationInfo", o.clone()),
     ];
     let ctrl_cls = vm.space.classes.define("Engine.Controller", Some(balanced_iface), ctrl_props).unwrap();
-    let pc_cls = vm.space.classes.define("Engine.PlayerController", Some(ctrl_cls), vec![]).unwrap();
+    let pc_p = vec![decl(&mut vm, "Player", o.clone())];
+    let pc_cls = vm.space.classes.define("Engine.PlayerController", Some(ctrl_cls), pc_p).unwrap();
     let wpc_props = vec![
         decl(&mut vm, "ExpScaleForCriticalHitKills", PropKind::Float),
         decl(&mut vm, "ExpPool", PropKind::Struct(pool_ref)),
@@ -568,6 +567,9 @@ fn fx_in(mode: ParityMode) -> Fx {
     ];
     set_obj(&mut vm, gdef, "ExpScaleByLevelDifference", Value::array(diffs));
 
+    let mut actors_svc = ow_world::actors::Actors::new(actor);
+    actors_svc.place_world_info(world).unwrap();
+    let actors = vm.add_service(actors_svc).unwrap();
     let q = ow_world::query::install(&mut vm).unwrap();
     q.borrow_mut().set_globals(wg);
     with_state(&vm, |s| {
@@ -578,10 +580,13 @@ fn fx_in(mode: ParityMode) -> Fx {
 
     Fx {
         vm,
+        actors,
         pool_ref,
         dt_mod_st,
         seat_st,
         bm_entry_st,
+        init_data,
+        var_st,
         game,
         gri,
         wg,
@@ -638,8 +643,14 @@ impl Fx {
     fn marks(&self) -> (u64, u64, u64) {
         (self.vm.space.heap.committed_writes(), self.vm.rng.draws(), self.vm.defs.load_transitions())
     }
-    /// Creates a player `(wpc, pri, pawn, exp_pool)` at `level`, slotted into `pool_mgr` at `slot`.
+    /// Creates a local player `(wpc, pri, pawn, exp_pool)` at `level`, slotted into `pool_mgr` at `slot`.
     fn player(&mut self, level: i32, slot: u8) -> (ObjRef, ObjRef, ObjRef, ObjRef) {
+        let (wpc, pri, pawn, pool) = self.remote_player(level, slot);
+        self.actors.borrow_mut().add_local_player(wpc).unwrap();
+        (wpc, pri, pawn, pool)
+    }
+    /// Creates a remote (non-local) player `(wpc, pri, pawn, exp_pool)` at `level`, slotted into `pool_mgr` at `slot`.
+    fn remote_player(&mut self, level: i32, slot: u8) -> (ObjRef, ObjRef, ObjRef, ObjRef) {
         let wpc = self.make("WillowGame.WillowPlayerController");
         let pri = self.make("WillowGame.WillowPlayerReplicationInfo");
         let pawn = self.make("WillowGame.WillowPawn");
@@ -751,8 +762,19 @@ fn calculate_kill_xp_covers_vehicles_crit_and_independent_damage_type_modifiers(
     x.set(seat_pawn, "Controller", Value::Object(Some(driver_ctrl)));
     assert_eq!(x.calc(Some(wpc), Some(veh), true, Some(x.dmg_src_sniper), Some(dt_fire)).unwrap(), 375.0);
 
-    // 6. Killer in vehicle killing on-foot enemy applies VehicleVSCharacterExpModifier (0.4): 100 * 0.4 * 1.25 = 50.0.
+    // 6a. Ordinary pawn with only DrivenVehicle set does NOT count as in-vehicle (`bCheckBase = false`, §2.2 & §4.3):
+    //     crit kill stays 100 * 1.25 = 125.0 (NOT 50.0!), and an ordinary victim pawn with DrivenVehicle set does NOT
+    //     trigger the unoccupied-vehicle 0.0 short-circuit.
     x.set(pawn, "DrivenVehicle", Value::Object(Some(veh)));
+    assert_eq!(x.calc(Some(wpc), Some(enemy), true, None, None).unwrap(), 125.0);
+    let unoccupied_veh = x.make("WillowGame.WillowVehicle");
+    x.set(enemy, "DrivenVehicle", Value::Object(Some(unoccupied_veh)));
+    assert_eq!(x.calc(Some(wpc), Some(enemy), true, None, None).unwrap(), 125.0);
+    x.set(enemy, "DrivenVehicle", Value::Object(None));
+
+    // 6b. Actual Engine.Vehicle / WillowVehicle as KillerWPC.Pawn killing an on-foot enemy applies
+    //     VehicleVSCharacterExpModifier (0.4): 100 * 0.4 * 1.25 = 50.0.
+    x.set(wpc, "Pawn", Value::Object(Some(veh)));
     assert_eq!(x.calc(Some(wpc), Some(enemy), true, None, None).unwrap(), 50.0);
 }
 
@@ -855,40 +877,82 @@ fn high1_playthrough_multiplier_refuses_negative_and_missing_balance_modifiers()
     ));
     assert_eq!(x.marks(), before);
 
-    // 3. pt = 2 with slot 2 pointing to BalanceModifierDefinition declaring no BalanceModifiers -> NotRead.
-    let empty_bm = x.make("Test.EmptyBalanceModifierDefinition");
+    // 3. pt = 2 with slot 2 == None -> NotRead.
+    x.set(x.gri, "CurrentPlaythrough", Value::Int(2));
     x.set(
         x.wg,
         "PlayThroughBasedBalanceModifiers",
-        Value::array(vec![Value::Object(None), Value::Object(None), Value::Object(Some(empty_bm))]),
+        Value::array(vec![Value::Object(None), Value::Object(None), Value::Object(None)]),
     );
     assert!(matches!(
         x.vm.call(x.fn_award, None, vec![Value::Float(100.0), Value::Object(Some(wpc)), Value::Object(Some(enemy))]),
         Err(VmError::NotYet(n)) if n.missing == Missing::NotRead
     ));
 
-    // 4. pt = 0 with player_level = 50 and empty_bm missing ModifierToXPGainedTowardsNewLevelsInEarlierPlaythroughs -> NotRead.
-    x.set(x.gri, "CurrentPlaythrough", Value::Int(0));
-    x.set(pri, "ExpLevel", Value::Int(50));
-    assert!(matches!(
-        x.vm.call(x.fn_award, None, vec![Value::Float(100.0), Value::Object(Some(wpc)), Value::Object(Some(enemy))]),
-        Err(VmError::NotYet(n)) if n.missing == Missing::NotRead
-    ));
-
-    // 5. pt = 1 with player_level = 50 and slot 2 == None -> NotRead.
+    // 4. pt = 1 with player_level = 50 and slot 2 out of bounds -> NotRead.
     x.set(x.gri, "CurrentPlaythrough", Value::Int(1));
+    x.set(pri, "ExpLevel", Value::Int(50));
     x.set(x.wg, "PlayThroughBasedBalanceModifiers", Value::array(vec![Value::Object(None)]));
     assert!(matches!(
         x.vm.call(x.fn_award, None, vec![Value::Float(100.0), Value::Object(Some(wpc)), Value::Object(Some(enemy))]),
         Err(VmError::NotYet(n)) if n.missing == Missing::NotRead
     ));
 
-    // 6. WillowGlobals declares no PlayThroughBasedBalanceModifiers -> NotRead.
-    let no_mods_wg = x.make("Test.NoModsWillowGlobals");
-    x.set(no_mods_wg, "TheGlobalsDefinition", Value::Object(Some(x.gdef)));
-    x.vm.service::<ow_world::query::WorldQuery>().unwrap().borrow_mut().set_globals(no_mods_wg);
+    // 5. Minimal VM: WillowGlobals declaring no PlayThroughBasedBalanceModifiers and BalanceModifierDefinition
+    //    declaring no BalanceModifiers / ModifierToXPGainedTowardsNewLevelsInEarlierPlaythroughs -> NotRead.
+    let mut vm_min = Vm::new(
+        ObjectSpace::new(),
+        DefStore::new_empty(),
+        Rc::new(AttributeSystem::standard().unwrap()),
+        ParityMode::Off,
+    );
+    let obj_c = vm_min.space.classes.define("Core.Object", None, vec![]).unwrap();
+    let wg_no_mods_c = vm_min.space.classes.define("WillowGame.WillowGlobals", Some(obj_c), vec![]).unwrap();
+    let wg_no_mods = vm_min.space.alloc(wg_no_mods_c, "WG", None, Origin::Runtime).unwrap();
     assert!(matches!(
-        x.vm.call(x.fn_award, None, vec![Value::Float(100.0), Value::Object(Some(wpc)), Value::Object(Some(enemy))]),
+        combat_playthrough_multiplier_off(&vm_min, Some(wg_no_mods), 2, 5, WHAT_AWARD),
+        Err(VmError::NotYet(n)) if n.missing == Missing::NotRead
+    ));
+
+    let mut vm_min_bm = Vm::new(
+        ObjectSpace::new(),
+        DefStore::new_empty(),
+        Rc::new(AttributeSystem::standard().unwrap()),
+        ParityMode::Off,
+    );
+    let obj_c2 = vm_min_bm.space.classes.define("Core.Object", None, vec![]).unwrap();
+    let bm_empty_c = vm_min_bm
+        .space
+        .classes
+        .define("WillowGame.BalanceModifierDefinition", Some(obj_c2), vec![])
+        .unwrap();
+    let wg_c2_p = vec![decl(
+        &mut vm_min_bm,
+        "PlayThroughBasedBalanceModifiers",
+        PropKind::Array(Box::new(PropKind::Object { class: bm_empty_c })),
+    )];
+    let wg_c2 = vm_min_bm
+        .space
+        .classes
+        .define("WillowGame.WillowGlobals", Some(obj_c2), wg_c2_p)
+        .unwrap();
+    let bm_empty = vm_min_bm.space.alloc(bm_empty_c, "BM", None, Origin::Runtime).unwrap();
+    let wg2 = vm_min_bm.space.alloc(wg_c2, "WG", None, Origin::Runtime).unwrap();
+    let p_mods = vm_min_bm.space.prop(wg_c2, "PlayThroughBasedBalanceModifiers").unwrap();
+    vm_min_bm
+        .space
+        .write(
+            wg2,
+            PropAddr::scalar(p_mods),
+            Value::array(vec![Value::Object(None), Value::Object(None), Value::Object(Some(bm_empty))]),
+        )
+        .unwrap();
+    assert!(matches!(
+        combat_playthrough_multiplier_off(&vm_min_bm, Some(wg2), 2, 5, WHAT_AWARD),
+        Err(VmError::NotYet(n)) if n.missing == Missing::NotRead
+    ));
+    assert!(matches!(
+        combat_playthrough_multiplier_off(&vm_min_bm, Some(wg2), 0, 50, WHAT_AWARD),
         Err(VmError::NotYet(n)) if n.missing == Missing::NotRead
     ));
     assert_eq!(x.get(pool, "CurrentValue"), Value::Float(0.0));
@@ -925,19 +989,31 @@ fn exp_earn_and_apply_exp_handle_clamping_scales_snapshot_tail_and_multi_level_u
     assert_eq!(x.get(pool, "CurrentValue"), Value::Float(1100.0));
     assert_eq!(x.vm.call(x.fn_pts, Some(wpc), vec![]).unwrap().ret, Value::Int(1100));
 
-    // MED-4: ApplyExpPointsToExpLevel(false) runs multi-level loop: 1 -> 2 -> 3, updates next-at to 1500, LevelUpCount += 1,
-    // NEVER writes MaxValue (stays 42.0!), clears bCreatedAndNotModified, and snapshots Last*Value!
-    x.vm.call(x.fn_apply, Some(pool), vec![Value::Bool(false)]).unwrap();
+    // Finding 1 (Sol r1): Unsuppressed multi-level ApplyExpPointsToExpLevel(false) runs 1 -> 2 -> 3, increments
+    // LevelUpCount ONCE, and stops immediately with typed NotRead (prefixed `"stopped after partial writes: "`) at
+    // the unread post-LevelUpCount HUD/replication notification helper (excluded from hub ruling 2026-12-04-26),
+    // leaving MaxValue and the pool snapshot fields untouched!
+    match x.vm.call(x.fn_apply, Some(pool), vec![Value::Bool(false)]) {
+        Err(VmError::NotYet(n)) => {
+            assert_eq!(n.missing, Missing::NotRead);
+            assert!(
+                n.what.starts_with("stopped after partial writes: "),
+                "post-LevelUpCount NotRead must carry partial-write prefix: {n}"
+            );
+            assert!(n.what.contains(POST_LEVEL_UP_NOTIFICATION), "{n}");
+        }
+        other => panic!("expected NotRead after LevelUpCount increment, got {other:?}"),
+    }
     assert_eq!(x.get(pri, "ExpLevel"), Value::Int(3));
     assert_eq!(x.get(pri, "GeneralSkillPoints"), Value::Int(2));
     assert_eq!(x.get(pri, "SpecialistSkillPoints"), Value::Int(2));
     assert_eq!(x.get(pri, "ExpPointsNextLevelAt"), Value::Int(1500));
     assert_eq!(x.get(pri, "LevelUpCount"), Value::Int(1));
-    assert_eq!(x.get(pool, "MaxValue"), Value::Float(42.0), "MED-4: MaxValue must NOT be written");
-    assert_eq!(x.get(pool, "bCreatedAndNotModified"), Value::Bool(false));
-    assert_eq!(x.get(pool, "LastCurrentValue"), Value::Float(1100.0));
-    assert_eq!(x.get(pool, "LastMinValue"), Value::Float(0.0));
-    assert_eq!(x.get(pool, "LastMaxValue"), Value::Float(42.0));
+    assert_eq!(x.get(pool, "MaxValue"), Value::Float(42.0), "MaxValue must NOT be written");
+    assert_eq!(x.get(pool, "bCreatedAndNotModified"), Value::Bool(true), "snapshot tail must NOT run after NotRead");
+    assert_eq!(x.get(pool, "LastCurrentValue"), Value::Float(0.0), "snapshot tail must NOT run after NotRead");
+    assert_eq!(x.get(pool, "LastMinValue"), Value::Float(-1.0), "snapshot tail must NOT run after NotRead");
+    assert_eq!(x.get(pool, "LastMaxValue"), Value::Float(-1.0), "snapshot tail must NOT run after NotRead");
     assert_eq!(x.get(pawn, "SecondWindReason"), Value::Byte(2));
     assert_eq!(x.get(pawn, "GameStage"), Value::Int(3));
     assert_eq!(*x.level_up_log.borrow(), vec![(2, 1, 800, 2), (3, 2, 1500, 2)]);
@@ -970,16 +1046,24 @@ fn exp_earn_and_apply_exp_handle_clamping_scales_snapshot_tail_and_multi_level_u
     assert_eq!(x.get(wpc, "bSuppressCoopLevelUpDing"), Value::Bool(false));
     assert_eq!(x.get(pool, "bCreatedAndNotModified"), Value::Bool(true), "delta <= 0.0001 keeps bCreatedAndNotModified");
 
-    // Cap clamping: huge ExpEarn clamps CurrentValue at req(50) = 249900; ApplyExpPointsToExpLevel stops at level 50.
+    // Cap clamping: huge ExpEarn clamps CurrentValue at req(50) = 249900; unsuppressed ApplyExpPointsToExpLevel stops
+    // at level 50, increments LevelUpCount once (1 -> 2), and stops with NotRead at the unread notification helper.
     let cap = get_exp_points_required_for_level_off(&mut x.vm, wpc, 50).unwrap();
     assert_eq!(cap, 249_900);
     x.set(pool, "ExpAllPointsScale", Value::Float(1.0));
     x.set(pool, "ExpCombatPointsScale", Value::Float(1.0));
     x.vm.call(x.fn_earn, Some(wpc), vec![Value::Int(1_000_000), Value::Byte(0), Value::Byte(EXPERIENCE_GENERIC)]).unwrap();
     assert_eq!(x.get(pool, "CurrentValue"), Value::Float(cap as f32));
-    x.vm.call(x.fn_apply, Some(pool), vec![Value::Bool(false)]).unwrap();
+    assert!(matches!(
+        x.vm.call(x.fn_apply, Some(pool), vec![Value::Bool(false)]),
+        Err(VmError::NotYet(n))
+            if n.missing == Missing::NotRead
+                && n.what.starts_with("stopped after partial writes: ")
+                && n.what.contains(POST_LEVEL_UP_NOTIFICATION)
+    ));
     assert_eq!(x.get(pri, "ExpLevel"), Value::Int(50));
     assert_eq!(x.get(pri, "LevelUpCount"), Value::Int(2));
+    assert_eq!(x.get(pool, "LastCurrentValue"), Value::Float(1600.00005), "snapshot tail untouched after NotRead");
 
     // ExpPointsNextLevelAt < 1 stops loop immediately without calling ExpLevelUp, clears bSuppressCoopLevelUpDing,
     // and still runs snapshot tail.
@@ -1300,13 +1384,42 @@ fn cooked_upk_associated_provider_idle_time_and_byte_min_effective_level() {
         .classes
         .define_struct("WillowGame.BalanceModifierDefinition.BalanceModification", None, bm_p)
         .unwrap();
+    let bm_def_p = vec![decl(
+        &mut vm,
+        "BalanceModifiers",
+        PropKind::Array(Box::new(PropKind::Struct(bm_struct))),
+    )];
+    let bm_def_c = vm
+        .space
+        .classes
+        .define("WillowGame.BalanceModifierDefinition", Some(obj_c), bm_def_p)
+        .unwrap();
+    let wg_p = vec![decl(
+        &mut vm,
+        "PlayThroughBasedBalanceModifiers",
+        PropKind::Array(Box::new(PropKind::Object { class: bm_def_c })),
+    )];
+    let wg_c = vm.space.classes.define("WillowGame.WillowGlobals", Some(obj_c), wg_p).unwrap();
 
-    // 1. Byte MinEffectiveLevel reads cleanly via struct_scalar_int.
+    // 1. Byte MinEffectiveLevel reads cleanly via shared ow-balance playthrough validator.
     let bm_val = Value::Struct(Rc::new(ow_object::value::StructValue {
         ty: bm_struct,
         fields: vec![Value::Byte(50), Value::Float(1.5)],
     }));
-    assert_eq!(struct_scalar_int(&vm, &bm_val, "MinEffectiveLevel", WHAT_AWARD).unwrap(), 50);
+    let bm_o = vm.space.alloc(bm_def_c, "BM", None, Origin::Runtime).unwrap();
+    let p_bm_mods = vm.space.prop(bm_def_c, "BalanceModifiers").unwrap();
+    vm.space.write(bm_o, PropAddr::scalar(p_bm_mods), Value::array(vec![bm_val])).unwrap();
+    let wg_o = vm.space.alloc(wg_c, "WG", None, Origin::Runtime).unwrap();
+    let p_wg_mods = vm.space.prop(wg_c, "PlayThroughBasedBalanceModifiers").unwrap();
+    vm.space
+        .write(
+            wg_o,
+            PropAddr::scalar(p_wg_mods),
+            Value::array(vec![Value::Object(None), Value::Object(None), Value::Object(Some(bm_o))]),
+        )
+        .unwrap();
+    assert_eq!(combat_playthrough_multiplier_off(&vm, Some(wg_o), 2, 50, WHAT_AWARD).unwrap(), 1.5);
+    assert_eq!(combat_playthrough_multiplier_off(&vm, Some(wg_o), 2, 49, WHAT_AWARD).unwrap(), 1.0);
 
     // 2. Pool with AssociatedProvider (and no Owner) resolves owner and passes preflight up to ExpLevelUp.
     let def_o = vm.space.alloc(obj_c, "Def", None, Origin::Runtime).unwrap();
@@ -1496,4 +1609,552 @@ fn award_combat_experience_empty_level_diff_table_does_not_panic() {
         .call(x.fn_award, None, vec![Value::Float(100.0), Value::Object(Some(wpc)), Value::Object(Some(enemy))])
         .unwrap();
     assert_eq!(x.get(pool, "CurrentValue"), Value::Float(100.0));
+}
+
+/// Sol r1 finding 3:
+/// - Shared `ow-balance` playthrough validation checks `BalanceModifierDefinition` class ancestry strictly BEFORE
+///   residency (a cold wrong-class handle refuses as bad data, never `NotRead`).
+/// - Direct and archetype-inherited decode skips (`DefStore::is_skipped_or_inherited`) on `BalanceModifiers`,
+///   `DamageTypeExpModifiers`, `ExpAwardWeights`, `ExpPool`, and `PlayerClass` refuse with typed
+///   `NotYet { LayerAbsent("ow-defs") }` rather than looking like empty tables or missing fields.
+/// - `resolve_exp_pool_off` checks `ExperienceResourcePool` ancestry strictly before residency.
+#[test]
+fn sol_r1_finding3_shared_playthrough_ancestry_before_residency_and_decode_skips() {
+    // Part A: Ancestry strictly before residency for cold wrong-class BalanceModifierDefinition and non-XP pool.
+    let mut x = fx();
+    enable_headless_xp_presentation_no_op(&mut x.vm).unwrap();
+    let (wpc, pri, _pawn, pool) = x.player(5, 0);
+    let enemy = x.enemy(5);
+    x.set(x.gri, "PRIArray", Value::array(vec![Value::Object(Some(pri))]));
+    x.set(x.gri, "CurrentPlaythrough", Value::Int(2));
+    // Cold (unloaded) Engine.Actor placed in PlayThroughBasedBalanceModifiers[2] -> Attr BadData, NOT NotRead!
+    let cold_wrong_bm = x.lazy("Engine.Actor");
+    let wg_cls = x.vm.space.heap.get(x.wg).unwrap().class;
+    let p_mods = x.vm.space.prop(wg_cls, "PlayThroughBasedBalanceModifiers").unwrap();
+    // Bypass PropKind::Object class check on Heap::write by setting slot directly on a wider-typed synthetic WG, OR
+    // via a subclass / direct slot mutation; here we test directly on the resident_off helper via a test WG.
+    let _ = p_mods;
+    let mut vm_anc = Vm::new(
+        ObjectSpace::new(),
+        DefStore::new_empty(),
+        Rc::new(AttributeSystem::standard().unwrap()),
+        ParityMode::Off,
+    );
+    let obj_c = vm_anc.space.classes.define("Core.Object", None, vec![]).unwrap();
+    let actor_c = vm_anc.space.classes.define("Engine.Actor", Some(obj_c), vec![]).unwrap();
+    let bm_c = vm_anc.space.classes.define("WillowGame.BalanceModifierDefinition", Some(obj_c), vec![]).unwrap();
+    let wg_c_p = vec![decl(
+        &mut vm_anc,
+        "PlayThroughBasedBalanceModifiers",
+        PropKind::Array(Box::new(PropKind::Object { class: bm_c })),
+    )];
+    let wg_c = vm_anc
+        .space
+        .classes
+        .define("WillowGame.WillowGlobals", Some(obj_c), wg_c_p)
+        .unwrap();
+    let wg_o = vm_anc.space.alloc(wg_c, "WG", None, Origin::Runtime).unwrap();
+    let cold_actor = vm_anc.space.alloc_stand_in(actor_c, "ColdActor", Origin::Default { class: actor_c }).unwrap();
+    // Place cold_actor into slot 0 directly (simulating a malformed cooked reference) to verify ancestry runs before residency.
+    vm_anc.space.heap.get_mut(wg_o).unwrap().slots[0] =
+        Value::array(vec![Value::Object(None), Value::Object(None), Value::Object(Some(cold_actor))]);
+    let err = combat_playthrough_multiplier_off(&vm_anc, Some(wg_o), 2, 5, WHAT_AWARD).unwrap_err();
+    assert!(
+        matches!(err, VmError::Attr(ow_attr::api::AttrError::BadData { .. })),
+        "cold wrong-class BalanceModifierDefinition must fail ancestry as BadData before residency: {err:?}"
+    );
+    let _ = cold_wrong_bm;
+
+    // Non-ExperienceResourcePool cold stand-in in ResourcePools slot -> resolve_exp_pool_off returns Ok(None) (ancestry before residency).
+    let cold_non_xp_pool = x.lazy("Engine.ResourcePool");
+    let mgr = x.pool_mgr;
+    x.set_at(mgr, "ResourcePools", 0, Value::Object(Some(cold_non_xp_pool)));
+    assert_eq!(resolve_exp_pool_off(&x.vm, wpc).unwrap(), None);
+    x.set_at(mgr, "ResourcePools", 0, Value::Object(Some(pool)));
+    assert_eq!(resolve_exp_pool_off(&x.vm, wpc).unwrap(), Some(pool));
+    let _ = enemy;
+
+    // Part B: Real cooked synthetic DefStore testing BOTH direct and archetype-inherited decode skips on:
+    // BalanceModifiers, DamageTypeExpModifiers, ExpAwardWeights, ExpPool, and PlayerClass.
+    let dir: PathBuf = std::env::temp_dir().join(format!(
+        "ow-combat-xp-skips-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let pkg_bytes = {
+        use ow_package::testkit::reflect::{toy_array_of, toy_struct};
+        let mut t = ScriptToy::with_imports(&[
+            "Class",
+            "ScriptStruct",
+            "ObjectProperty",
+            "ArrayProperty",
+            "StructProperty",
+            "IntProperty",
+            "FloatProperty",
+            "ByteProperty",
+            "BoolProperty",
+            "ClassProperty",
+        ]);
+        let obj_c = t.class("Object", 0);
+        let pool_ref_s = toy_struct(&mut t, 0, "ResourcePoolReference", None);
+        let dt_mod_s = toy_struct(&mut t, 0, "DamageTypeExpModifier", None);
+        let weight_s = toy_struct(&mut t, 0, "ExpAwardWeight", None);
+        let bm_entry_s = toy_struct(&mut t, 0, "BalanceModification", None);
+        let init_s = toy_struct(&mut t, 0, "AttributeInitializationData", None);
+        t.prop("Float", init_s, "BaseValueConstant", 0, 0);
+        t.prop("Object", init_s, "BaseValueAttribute", 0, obj_c);
+        t.prop("Object", init_s, "InitializationDefinition", 0, obj_c);
+        t.prop("Float", init_s, "BaseValueScaleConstant", 0, 0);
+        t.prop("Int", bm_entry_s, "MinEffectiveLevel", 0, 0);
+        t.prop("Float", bm_entry_s, "XPGainedFromCombatMultiplier", 0, 0);
+        t.prop_tail("Class", dt_mod_s, "DamageSource", 0, &ints(&[obj_c, obj_c]));
+        t.prop("Object", dt_mod_s, "TypeDefinition", 0, obj_c);
+        t.prop("Float", dt_mod_s, "Multiplier", 0, 0);
+        t.prop("Float", weight_s, "KillerExpBonus", 0, 0);
+        t.prop("Float", weight_s, "ExpWeight", 0, 0);
+
+        let bm_c = t.class("BalanceModifierDefinition", obj_c);
+        toy_array_of(&mut t, bm_c, "BalanceModifiers", "Struct", bm_entry_s);
+
+        let gdef_c = t.class("GlobalsDefinition", obj_c);
+        t.prop("Struct", gdef_c, "BaseEnemyExperienceFormula", 0, init_s);
+        toy_array_of(&mut t, gdef_c, "DamageTypeExpModifiers", "Struct", dt_mod_s);
+        toy_array_of(&mut t, gdef_c, "ExpAwardWeights", "Struct", weight_s);
+
+        let wg_c = t.class("WillowGlobals", obj_c);
+        t.prop("Object", wg_c, "TheGlobalsDefinition", 0, obj_c);
+        toy_array_of(&mut t, wg_c, "PlayThroughBasedBalanceModifiers", "Object", bm_c);
+
+        let wpc_c = t.class("WillowPlayerController", obj_c);
+        t.prop("Struct", wpc_c, "ExpPool", 0, pool_ref_s);
+        t.prop("Object", wpc_c, "PlayerClass", 0, obj_c);
+        t.prop("Object", wpc_c, "PlayerReplicationInfo", 0, obj_c);
+        t.prop("Bool", wpc_c, "bSuppressCoopLevelUpDing", 0, 0);
+
+        // Helper to emit an export with a malformed (skipped) property tag + an archetype child inheriting the skip.
+        let mut add_skip_pair = |class_ref: i32, base_name: &str, prop_name: &str| {
+            let mut body = ints(&[0]);
+            body.extend(t.p.tag(prop_name, "IntProperty", &ints(&[1, 2]))); // 8 bytes for IntProperty -> decode skip!
+            body.extend_from_slice(&t.none);
+            let arch = t.p.add_export(class_ref, &format!("{base_name}_Direct"), body);
+            let mut child_body = ints(&[0]);
+            child_body.extend_from_slice(&t.none);
+            let mut child = Export::new(class_ref, &format!("{base_name}_Inherited"), child_body);
+            child.archetype = arch;
+            t.p.add_export_with(child);
+        };
+        add_skip_pair(bm_c, "BM_SkipMods", "BalanceModifiers");
+        add_skip_pair(gdef_c, "GD_SkipDtMods", "DamageTypeExpModifiers");
+        add_skip_pair(gdef_c, "GD_SkipWeights", "ExpAwardWeights");
+        add_skip_pair(wpc_c, "WPC_SkipPool", "ExpPool");
+        add_skip_pair(wpc_c, "WPC_SkipClass", "PlayerClass");
+
+        t.build()
+    };
+
+    let defs = DefStore::from_synthetic(
+        &dir,
+        &[("WillowGame.upk", pkg_bytes.as_slice())],
+        IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+    )
+    .unwrap();
+    let mut vm = Vm::new(
+        ObjectSpace::new(),
+        defs,
+        Rc::new(AttributeSystem::standard().unwrap()),
+        ParityMode::Off,
+    );
+    let load = |vm: &mut Vm, path: &str| -> ObjRef {
+        let p = ObjectPath::parse(path).unwrap();
+        let h = vm.defs.find(&mut vm.space, &p).unwrap().unwrap();
+        vm.defs.ensure_loaded(&mut vm.space, h).unwrap();
+        h
+    };
+
+    // 1. Direct & inherited skip on BalanceModifierDefinition.BalanceModifiers -> LayerAbsent("ow-defs")!
+    let wg_cls = vm.find_class("WillowGame.WillowGlobals").unwrap();
+    let wg_o = vm.space.alloc(wg_cls, "WG", None, Origin::Runtime).unwrap();
+    let p_mods = vm.space.prop(wg_cls, "PlayThroughBasedBalanceModifiers").unwrap();
+    for suffix in ["Direct", "Inherited"] {
+        let bm = load(&mut vm, &format!("WillowGame.BM_SkipMods_{suffix}"));
+        vm.space
+            .write(wg_o, PropAddr::scalar(p_mods), Value::array(vec![Value::Object(None), Value::Object(None), Value::Object(Some(bm))]))
+            .unwrap();
+        let err = combat_playthrough_multiplier_off(&vm, Some(wg_o), 2, 5, WHAT_AWARD).unwrap_err();
+        assert!(
+            matches!(err, VmError::NotYet(ref n) if n.missing == Missing::LayerAbsent("ow-defs")),
+            "BalanceModifiers {suffix} skip must refuse LayerAbsent(\"ow-defs\"): {err:?}"
+        );
+    }
+
+    // 2. Direct & inherited skip on GlobalsDefinition.DamageTypeExpModifiers -> LayerAbsent("ow-defs")!
+    let obj_cls = vm.find_class("WillowGame.Object").unwrap();
+    let dt_obj = vm.space.alloc(obj_cls, "DT", None, Origin::Runtime).unwrap();
+    let q = ow_world::query::install(&mut vm).unwrap();
+    q.borrow_mut().set_globals(wg_o);
+    let p_gdef = vm.space.prop(wg_cls, "TheGlobalsDefinition").unwrap();
+    for suffix in ["Direct", "Inherited"] {
+        let gdef = load(&mut vm, &format!("WillowGame.GD_SkipDtMods_{suffix}"));
+        vm.space.write(wg_o, PropAddr::scalar(p_gdef), Value::Object(Some(gdef))).unwrap();
+        let err = calculate_experience_points_for_kill_off(&mut vm, None, None, false, None, Some(dt_obj)).unwrap_err();
+        assert!(
+            matches!(err, VmError::NotYet(ref n) if n.missing == Missing::LayerAbsent("ow-defs")),
+            "DamageTypeExpModifiers {suffix} skip must refuse LayerAbsent(\"ow-defs\"): {err:?}"
+        );
+    }
+
+    // 3. Direct & inherited skip on GlobalsDefinition.ExpAwardWeights -> LayerAbsent("ow-defs")!
+    let wi_p = vec![
+        decl(&mut vm, "GRI", PropKind::Object { class: obj_cls }),
+        decl(&mut vm, "Game", PropKind::Object { class: obj_cls }),
+    ];
+    let wi_cls = vm.space.classes.define("Engine.WorldInfo", Some(obj_cls), wi_p).unwrap();
+    let wi = vm.space.alloc(wi_cls, "WI", None, Origin::Runtime).unwrap();
+    let gri = vm.space.alloc(obj_cls, "GRI", None, Origin::Runtime).unwrap();
+    let p_gri = vm.space.prop(wi_cls, "GRI").unwrap();
+    vm.space.write(wi, PropAddr::scalar(p_gri), Value::Object(Some(gri))).unwrap();
+    vm.add_service(crate::hit::CombatState::default()).unwrap();
+    with_state(&vm, |s| s.world = Some(wi)).unwrap();
+    for suffix in ["Direct", "Inherited"] {
+        let gdef = load(&mut vm, &format!("WillowGame.GD_SkipWeights_{suffix}"));
+        vm.space.write(wg_o, PropAddr::scalar(p_gdef), Value::Object(Some(gdef))).unwrap();
+        let err = award_combat_experience_to_party_off(&mut vm, 50.0, None, None).unwrap_err();
+        assert!(
+            matches!(err, VmError::NotYet(ref n) if n.missing == Missing::LayerAbsent("ow-defs")),
+            "ExpAwardWeights {suffix} skip must refuse LayerAbsent(\"ow-defs\"): {err:?}"
+        );
+    }
+
+    // 4. Direct & inherited skip on WillowPlayerController.ExpPool -> LayerAbsent("ow-defs")!
+    for suffix in ["Direct", "Inherited"] {
+        let wpc = load(&mut vm, &format!("WillowGame.WPC_SkipPool_{suffix}"));
+        let err = resolve_exp_pool_off(&vm, wpc).unwrap_err();
+        assert!(
+            matches!(err, VmError::NotYet(ref n) if n.missing == Missing::LayerAbsent("ow-defs")),
+            "ExpPool {suffix} skip must refuse LayerAbsent(\"ow-defs\"): {err:?}"
+        );
+    }
+
+    // 5. Direct & inherited skip on WillowPlayerController.PlayerClass -> LayerAbsent("ow-defs")!
+    let pri_cls = vm
+        .space
+        .classes
+        .define("WillowGame.WillowPlayerReplicationInfo", Some(obj_cls), vec![])
+        .unwrap();
+    let pri_o = vm.space.alloc(pri_cls, "PRI", None, Origin::Runtime).unwrap();
+    let pool_p = vec![
+        decl(&mut vm, "Definition", PropKind::Object { class: obj_cls }),
+        decl(&mut vm, "Owner", PropKind::Object { class: obj_cls }),
+    ];
+    let pool_cls = vm
+        .space
+        .classes
+        .define("WillowGame.ExperienceResourcePool", Some(obj_cls), pool_p)
+        .unwrap();
+    let pool_o = vm.space.alloc(pool_cls, "Pool", None, Origin::Runtime).unwrap();
+    let p_def = vm.space.prop(pool_cls, "Definition").unwrap();
+    let p_owner = vm.space.prop(pool_cls, "Owner").unwrap();
+    vm.space.write(pool_o, PropAddr::scalar(p_def), Value::Object(Some(dt_obj))).unwrap();
+    let wpc_cls = vm.find_class("WillowGame.WillowPlayerController").unwrap();
+    let p_pri = vm.space.prop(wpc_cls, "PlayerReplicationInfo").unwrap();
+    for suffix in ["Direct", "Inherited"] {
+        let wpc = load(&mut vm, &format!("WillowGame.WPC_SkipClass_{suffix}"));
+        vm.space.write(wpc, PropAddr::scalar(p_pri), Value::Object(Some(pri_o))).unwrap();
+        vm.space.write(pool_o, PropAddr::scalar(p_owner), Value::Object(Some(wpc))).unwrap();
+        let err = apply_exp_points_to_exp_level_off(&mut vm, pool_o, false).unwrap_err();
+        assert!(
+            matches!(err, VmError::NotYet(ref n) if n.missing == Missing::LayerAbsent("ow-defs")),
+            "PlayerClass {suffix} skip must refuse LayerAbsent(\"ow-defs\"): {err:?}"
+        );
+    }
+
+    drop(vm);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Sol r1 finding 4: Party preflight catches failures detectable before the first grant:
+/// - Player 2's finite scale overflowing when multiplied by player 2's computed award leaves player 1 untouched.
+/// - Player 2's unwritable / malformed timestamp slot (`LastModifiedTime`) leaves player 1 untouched.
+/// - A failing `ExpEarn` (e.g. observer error) does NOT record a phantom `Credit` in `CombatState.kills`.
+#[test]
+fn sol_r1_finding4_party_preflight_catches_second_player_scale_overflow_and_timestamp_write_and_defers_credits() {
+    // Case A: Player 2's finite scale overflows when multiplied by computed award -> player 1 gets ZERO XP and ZERO credits!
+    let mut x = fx();
+    enable_headless_xp_presentation_no_op(&mut x.vm).unwrap();
+    let (wpc1, pri1, _p1, pool1) = x.player(5, 0);
+    let (_wpc2, pri2, _p2, pool2) = x.player(5, 1);
+    let enemy = x.enemy(5);
+    x.set(x.gri, "PRIArray", Value::array(vec![Value::Object(Some(pri1)), Value::Object(Some(pri2))]));
+    x.set(pool2, "ExpAllPointsScale", Value::Float(1e38));
+    // Record a pending Kill entry so we can verify no phantom credit is pushed.
+    let _ = x.calc(Some(wpc1), Some(enemy), false, None, None).unwrap();
+    let writes_before = x.vm.space.heap.committed_writes();
+    let err = x
+        .vm
+        .call(x.fn_award, None, vec![Value::Float(100.0), Value::Object(Some(wpc1)), Value::Object(Some(enemy))])
+        .unwrap_err();
+    assert!(matches!(err, VmError::Script { ref message, .. } if message.contains("not finite")), "{err:?}");
+    assert_eq!(x.vm.space.heap.committed_writes(), writes_before, "player 1 must have zero writes on player 2 scale overflow");
+    assert_eq!(x.get(pool1, "CurrentValue"), Value::Float(0.0));
+    assert_eq!(x.get(pool2, "CurrentValue"), Value::Float(0.0));
+    let credits_len = with_state(&x.vm, |s| s.kills.last().unwrap().credits.len()).unwrap();
+    assert_eq!(credits_len, 0, "no credit recorded when party preflight fails");
+
+    // Case B: Player 2 has a bad (non-float) LastModifiedTime timestamp slot -> player 1 gets ZERO XP!
+    let mut x = fx();
+    enable_headless_xp_presentation_no_op(&mut x.vm).unwrap();
+    let (wpc1, pri1, _p1, pool1) = x.player(5, 0);
+    let (wpc2, pri2, _p2, _pool2) = x.player(5, 1);
+    let enemy = x.enemy(5);
+    let exp_pool_cls = x.vm.space.classes.by_path("WillowGame.ExperienceResourcePool").unwrap();
+    let bad_ts_p = vec![decl(&mut x.vm, "PoolIdleDelayStartTime", PropKind::Int)];
+    let bad_ts_pool_cls = x
+        .vm
+        .space
+        .classes
+        .define("Test.BadTimestampExpPool", Some(exp_pool_cls), bad_ts_p)
+        .unwrap();
+    let bad_pool2 = x.vm.space.alloc(bad_ts_pool_cls, "BadPool2", None, Origin::Runtime).unwrap();
+    x.set(bad_pool2, "PoolGUID", Value::Byte(2));
+    x.set(bad_pool2, "CurrentValue", Value::Float(0.0));
+    x.set(bad_pool2, "Owner", Value::Object(Some(wpc2)));
+    x.set(bad_pool2, "ExpAllPointsScale", Value::Float(1.0));
+    x.set(bad_pool2, "ExpCombatPointsScale", Value::Float(1.0));
+    let mgr = x.pool_mgr;
+    x.set_at(mgr, "ResourcePools", 1, Value::Object(Some(bad_pool2)));
+    x.set(x.gri, "PRIArray", Value::array(vec![Value::Object(Some(pri1)), Value::Object(Some(pri2))]));
+    let _ = x.calc(Some(wpc1), Some(enemy), false, None, None).unwrap();
+    let writes_before = x.vm.space.heap.committed_writes();
+    let err = x
+        .vm
+        .call(x.fn_award, None, vec![Value::Float(100.0), Value::Object(Some(wpc1)), Value::Object(Some(enemy))])
+        .unwrap_err();
+    assert!(
+        matches!(err, VmError::Script { ref message, .. } if message.contains("PoolIdleDelayStartTime")),
+        "{err:?}"
+    );
+    assert_eq!(x.vm.space.heap.committed_writes(), writes_before, "player 1 must have zero writes on player 2 bad timestamp slot");
+    assert_eq!(x.get(pool1, "CurrentValue"), Value::Float(0.0));
+    let credits_len = with_state(&x.vm, |s| s.kills.last().unwrap().credits.len()).unwrap();
+    assert_eq!(credits_len, 0, "no credit recorded when player 2 timestamp preflight fails");
+
+    // Case C: If WPC.ExpEarn fails during execution, CombatState.kills records NO credit for that player!
+    let mut x = fx_in(ParityMode::Off);
+    enable_headless_xp_presentation_no_op(&mut x.vm).unwrap();
+    x.vm.register_native_for(
+        x.fn_earn,
+        Rc::new(|_| Err(bad(WHAT_EARN, "synthetic ExpEarn failure"))),
+    )
+    .unwrap();
+    let (wpc1, pri1, _p1, _pool1) = x.player(5, 0);
+    let enemy = x.enemy(5);
+    x.set(x.gri, "PRIArray", Value::array(vec![Value::Object(Some(pri1))]));
+    with_state(&x.vm, |s| {
+        s.kills.push(Kill { killed: Some(enemy), killed_level: 0, award: 100.0, credits: Vec::new() });
+    })
+    .unwrap();
+    let err = award_combat_experience_to_party_off(&mut x.vm, 100.0, Some(wpc1), Some(enemy)).unwrap_err();
+    assert!(matches!(err, VmError::Script { ref message, .. } if message.contains("synthetic ExpEarn failure")), "{err:?}");
+    let credits_len = with_state(&x.vm, |s| s.kills.last().unwrap().credits.len()).unwrap();
+    assert_eq!(credits_len, 0, "failed ExpEarn must not push a Credit");
+}
+
+/// Sol r1 finding 5:
+/// - In `CalculateExperiencePointsForKill`, if `BaseEnemyExperienceFormula` draws RNG (or loads a nested def) before
+///   a cold `WillowVehicle` seat refuses with `NotRead`, the refusal carries `"stopped after partial writes: "`.
+/// - In `GetExpPointsRequiredForLevel`, if mutating global slot 0 precedes a `NotYet` refusal during curve evaluation,
+///   the refusal carries `"stopped after partial writes: "`.
+#[test]
+fn sol_r1_finding5_formula_side_effects_mark_subsequent_not_yet_after_partial_writes() {
+    // Case A: BaseEnemyExperienceFormula draws RNG (RandomVariance), then killed WillowVehicle hits a cold SeatPawn.
+    let mut x = fx();
+    let (wpc, _pri, _pawn, _pool) = x.player(5, 0);
+    let init_data = x.init_data;
+    let var_st = x.var_st;
+    let const_init = |c: f32| {
+        Value::structure(init_data, vec![Value::Float(c), Value::Object(None), Value::Object(None), Value::Float(1.0)])
+    };
+    let rng_def = x.make("Engine.AttributeInitializationDefinition");
+    let var_val = Value::structure(var_st, vec![Value::Bool(true), Value::Bool(false), const_init(10.0), const_init(20.0)]);
+    x.set(rng_def, "RandomVariance", var_val);
+    let rng_init = Value::structure(
+        x.init_data,
+        vec![Value::Float(50.0), Value::Object(None), Value::Object(Some(rng_def)), Value::Float(1.0)],
+    );
+    x.set(x.gdef, "BaseEnemyExperienceFormula", rng_init);
+
+    let veh = x.make("WillowGame.WillowVehicle");
+    let cold_seat_pawn = x.lazy("Engine.Pawn");
+    let seat_val = Value::structure(x.seat_st, vec![Value::Object(Some(cold_seat_pawn))]);
+    x.set(veh, "Seats", Value::array(vec![seat_val]));
+
+    let draws_before = x.vm.rng.draws();
+    let err = x.calc(Some(wpc), Some(veh), false, None, None).unwrap_err();
+    assert!(x.vm.rng.draws() > draws_before, "base formula must have drawn RNG");
+    match err {
+        VmError::NotYet(n) => {
+            assert_eq!(n.missing, Missing::NotRead);
+            assert!(
+                n.what.starts_with("stopped after partial writes: "),
+                "cold seat refusal after RNG draw must carry partial-write prefix: {n}"
+            );
+        }
+        other => panic!("expected NotRead after partial writes, got {other:?}"),
+    }
+
+    // Case B: GetExpPointsRequiredForLevel mutates global slot 0 (777.0 -> 1.0) before curve evaluation refuses NotYet.
+    let mut x = fx();
+    let (wpc, _pri, _pawn, _pool) = x.player(1, 0);
+    // Point ExpPointsRequiredForLevel at a resident AttributeDefinitionBase with an unknown/unregistered resolver so
+    // evaluate_init refuses with NotYet AFTER global slot 0 has been overwritten from 777.0 to 1.0.
+    let obj_c = x.vm.space.classes.by_path("Core.Object").unwrap();
+    let bad_vr_cls = x
+        .vm
+        .space
+        .classes
+        .define("WillowGame.ToyUnreadValueResolver", Some(obj_c), vec![])
+        .unwrap();
+    let bad_vr = x.vm.space.alloc(bad_vr_cls, "UnreadVR", None, Origin::Runtime).unwrap();
+    let ctx_o = x.make("GearboxFramework.NoContextNeededAttributeContextResolver");
+    let bad_attr = x.make("Engine.AttributeDefinitionBase");
+    x.set(bad_attr, "ContextResolverChain", Value::array(vec![Value::Object(Some(ctx_o))]));
+    x.set(bad_attr, "ValueResolverChain", Value::array(vec![Value::Object(Some(bad_vr))]));
+    let bad_curve = Value::structure(
+        x.init_data,
+        vec![Value::Float(0.0), Value::Object(Some(bad_attr)), Value::Object(None), Value::Float(1.0)],
+    );
+    x.set(x.gdef, "ExpPointsRequiredForLevel", bad_curve);
+    x.vm.global_slots.set(0, 777.0).unwrap();
+
+    let err = get_exp_points_required_for_level_off(&mut x.vm, wpc, 10).unwrap_err();
+    assert_eq!(x.vm.global_slots.get(0), 1.0, "slot 0 was mutated before refusal");
+    match err {
+        VmError::NotYet(n) => {
+            assert!(
+                n.what.starts_with("stopped after partial writes: "),
+                "refusal after slot-0 mutation must carry partial-write prefix: {n}"
+            );
+        }
+        other => panic!("expected NotYet after slot-0 mutation, got {other:?}"),
+    }
+}
+
+/// Sol r1 finding 6: `ExpEarn` and `AwardCombatExperienceToParty` gate LCD on `ow_world::world::is_local_player`
+/// and gate telemetry opt-in on whether the grant actually raises the pool:
+/// - Remote controller at cap succeeds with headless presentation DISABLED (no telemetry, no LCD).
+/// - Remote controller below cap refuses `NotRead` when disabled, and emits telemetry ONLY (no LCD) when enabled.
+/// - Local controller at cap refuses `NotRead` write-free when disabled, and emits LCD ONLY (no telemetry) when enabled.
+/// - Party preflight mirrors both predicates.
+#[test]
+fn sol_r1_finding6_remote_controller_at_cap_and_telemetry_gating() {
+    let mut x = fx();
+    let (local_wpc, local_pri, _lp, local_pool) = x.player(5, 0);
+    let (remote_wpc, remote_pri, _rp, remote_pool) = x.remote_player(5, 1);
+    let (remote2_wpc, remote2_pri, _rp2, remote2_pool) = x.remote_player(5, 2);
+    let cap = get_exp_points_required_for_level_off(&mut x.vm, remote_wpc, 50).unwrap() as f32;
+    x.set(local_pool, "CurrentValue", Value::Float(cap));
+    x.set(remote_pool, "CurrentValue", Value::Float(cap));
+    x.set(remote2_pool, "CurrentValue", Value::Float(0.0));
+
+    // 1. Remote controller at cap with headless presentation DISABLED -> succeeds with 0 gained, zero telemetry/LCD logs!
+    let log_start = x.vm.log.len();
+    let gained = exp_earn_off(&mut x.vm, remote_wpc, 500, EES_XP_COMBAT, Some(EXPERIENCE_COMBAT)).unwrap();
+    assert_eq!(gained, 0);
+    assert_eq!(x.vm.log.len(), log_start, "remote at-cap ExpEarn must emit neither telemetry nor LCD");
+
+    // 2. Local controller at cap with headless presentation DISABLED -> refuses NotRead write-free (LCD branch!).
+    x.vm.global_slots.set(0, 777.0).unwrap();
+    let before = x.marks();
+    match exp_earn_off(&mut x.vm, local_wpc, 500, EES_XP_COMBAT, Some(EXPERIENCE_COMBAT)) {
+        Err(VmError::NotYet(n)) => assert_eq!((n.missing, &*n.what), (Missing::NotRead, XP_PRESENTATION)),
+        other => panic!("expected NotRead for local controller LCD, got {other:?}"),
+    }
+    assert_eq!(x.marks(), before);
+    assert_eq!(x.vm.global_slots.get(0), 777.0);
+
+    // 3. Remote controller below cap (will raise pool) with headless presentation DISABLED -> refuses NotRead for telemetry!
+    let writes_before = x.vm.space.heap.committed_writes();
+    match exp_earn_off(&mut x.vm, remote2_wpc, 50, EES_XP_COMBAT, Some(EXPERIENCE_COMBAT)) {
+        Err(VmError::NotYet(n)) => {
+            assert_eq!(n.missing, Missing::NotRead);
+            assert!(n.what.contains(XP_PRESENTATION), "{n}");
+        }
+        other => panic!("expected NotRead for remote telemetry, got {other:?}"),
+    }
+    assert_eq!(x.vm.space.heap.committed_writes(), writes_before);
+    assert_eq!(x.get(remote2_pool, "CurrentValue"), Value::Float(0.0));
+
+    // 4. Party award with non-IBalancedActor victim (no party-level telemetry) and ONLY remote at-cap player,
+    //    headless presentation DISABLED -> succeeds cleanly!
+    let plain_actor = x.make("Engine.Actor");
+    x.set(x.gri, "PRIArray", Value::array(vec![Value::Object(Some(remote_pri))]));
+    let log_start = x.vm.log.len();
+    x.vm
+        .call(x.fn_award, None, vec![Value::Float(100.0), Value::Object(Some(remote_wpc)), Value::Object(Some(plain_actor))])
+        .unwrap();
+    assert_eq!(x.vm.log.len(), log_start);
+
+    // 5. Party award with remote at-cap player 1 + remote below-cap player 2, headless presentation DISABLED ->
+    //    fails in preflight for player 2's telemetry with zero heap writes to either player!
+    x.set(x.gri, "PRIArray", Value::array(vec![Value::Object(Some(remote_pri)), Value::Object(Some(remote2_pri))]));
+    let writes_before = x.vm.space.heap.committed_writes();
+    assert!(matches!(
+        x.vm.call(x.fn_award, None, vec![Value::Float(100.0), Value::Object(Some(remote_wpc)), Value::Object(Some(plain_actor))]),
+        Err(VmError::NotYet(n)) if n.missing == Missing::NotRead && n.what.contains(XP_PRESENTATION)
+    ));
+    assert_eq!(x.vm.space.heap.committed_writes(), writes_before);
+    assert_eq!(x.get(remote2_pool, "CurrentValue"), Value::Float(0.0));
+
+    // 6. Party award with remote at-cap player 1 + local at-cap player 2, headless presentation DISABLED ->
+    //    fails in static preflight (zero slot-0 writes!) for local player 2's LCD!
+    x.set(x.gri, "PRIArray", Value::array(vec![Value::Object(Some(remote_pri)), Value::Object(Some(local_pri))]));
+    x.vm.global_slots.set(0, 777.0).unwrap();
+    let before = x.marks();
+    assert!(matches!(
+        x.vm.call(x.fn_award, None, vec![Value::Float(100.0), Value::Object(Some(remote_wpc)), Value::Object(Some(plain_actor))]),
+        Err(VmError::NotYet(n)) if n.missing == Missing::NotRead && &*n.what == XP_PRESENTATION
+    ));
+    assert_eq!(x.marks(), before);
+    assert_eq!(x.vm.global_slots.get(0), 777.0);
+
+    // 7. With headless presentation ENABLED:
+    //    - local at cap emits LCD ONLY (no Leviathan);
+    //    - remote below cap emits Leviathan ONLY (no LCD).
+    enable_headless_xp_presentation_no_op(&mut x.vm).unwrap();
+    let log_start = x.vm.log.len();
+    assert_eq!(exp_earn_off(&mut x.vm, local_wpc, 100, EES_XP_COMBAT, Some(EXPERIENCE_COMBAT)).unwrap(), 0);
+    assert_eq!(&x.vm.log[log_start..], &[HEADLESS_LCD_EXP_LINE]);
+
+    let log_start = x.vm.log.len();
+    assert_eq!(exp_earn_off(&mut x.vm, remote2_wpc, 50, EES_XP_COMBAT, Some(EXPERIENCE_COMBAT)).unwrap(), 50);
+    assert_eq!(x.get(remote2_pool, "CurrentValue"), Value::Float(50.0));
+    assert_eq!(&x.vm.log[log_start..], &[HEADLESS_LEVIATHAN_XP_LINE]);
+}
+
+/// Sol r1 finding 7: A finite negative experience cap (e.g. curve returning `-1.0` with pool `CurrentValue = -2.0`)
+/// must refuse with a typed `VmError::Script` error instead of panicking in `f32::clamp(0.0, cap)`.
+#[test]
+fn sol_r1_finding7_negative_experience_cap_refuses_without_panicking() {
+    let mut x = fx();
+    enable_headless_xp_presentation_no_op(&mut x.vm).unwrap();
+    let (wpc, _pri, _pawn, pool) = x.player(1, 0);
+    // Constant curve returning -1.0 -> base_level1 = -1 <= 0 -> GetExpPointsRequiredForLevel(50) = -1 -> cap = -1.0.
+    let neg_curve = Value::structure(
+        x.init_data,
+        vec![Value::Float(-1.0), Value::Object(None), Value::Object(None), Value::Float(1.0)],
+    );
+    x.set(x.gdef, "ExpPointsRequiredForLevel", neg_curve);
+    x.set(pool, "CurrentValue", Value::Float(-2.0));
+
+    let writes_before = x.vm.space.heap.committed_writes();
+    let err = exp_earn_off(&mut x.vm, wpc, 10, EES_XP_COMBAT, Some(EXPERIENCE_COMBAT)).unwrap_err();
+    assert!(
+        matches!(err, VmError::Script { ref message, .. } if message.contains("experience cap") && message.contains("negative")),
+        "expected typed negative-cap error, got {err:?}"
+    );
+    assert_eq!(x.vm.space.heap.committed_writes(), writes_before);
+    assert_eq!(x.get(pool, "CurrentValue"), Value::Float(-2.0));
 }

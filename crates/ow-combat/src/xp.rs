@@ -20,9 +20,12 @@
 //! **Presentation stand-in (`2026-12-04-26`, Off only):** True native telemetry/LCD hooks
 //! (`WillowLeviathanService.RecordPointsEarnedEventForPlayer`,
 //! `WillowLeviathanService.RecordPlayerCharacterGainedLevelEventForPlayer`, `WillowPlayerController.UpdateLcdExp`) plus
-//! the inline telemetry/HUD calls inside `AwardCombatExperienceToParty`, `ExpEarn`, and `ApplyExpPointsToExpLevel`
+//! the inline Leviathan XP telemetry and local-player HUD/LCD calls inside `AwardCombatExperienceToParty` and `ExpEarn`
 //! refuse with typed `NotRead` (writing nothing) unless the harness explicitly calls
 //! [`enable_headless_xp_presentation_no_op`]; when enabled, each logs a labelled UNVERIFIED harness-input line.
+//! `ExperienceResourcePool`'s unread post-`LevelUpCount` HUD/replication notification helper inside
+//! `ApplyExpPointsToExpLevel` is explicitly excluded from hub ruling `2026-12-04-26` (`NATIVE_KILL_XP_AND_MAYA_RESOLVERS.md`
+//! sections 5.1 and 7 item 2) and always stops with typed `NotRead` immediately after incrementing `PRI.LevelUpCount`.
 //! `Engine.Actor.BroadcastLocalizedMessage`, `WillowPlayerController.ClientOnExpLevelChange`, and
 //! `WillowPlayerController.SetNeedsUpdateOnlineGameSettings` are UnrealScript (not native) in `Engine.upk` /
 //! `WillowGame.upk`, so the VM executes their script bodies rather than binding them as natives.
@@ -30,11 +33,12 @@
 use std::rc::Rc;
 
 use ow_attr::api::EvalCx;
+use ow_balance::playthrough::XpKind;
 use ow_balance::types::{BalanceError, ExpLevel, PlayerCount, Playthrough};
 use ow_balance::xp::{KillCredit, KillEvent, kill_xp, kill_xp_award};
 use ow_core::fmt::fmt_f;
 use ow_core::{NotYet, ParityMode};
-use ow_object::ids::{ClassId, FuncId, ObjRef, PropAddr};
+use ow_object::ids::{ClassId, FuncId, ObjRef, PropAddr, PropId};
 use ow_object::layout::PropKind;
 use ow_object::value::Value;
 use ow_vm::api::{NativeCall, Vm};
@@ -70,6 +74,12 @@ pub const EXPERIENCE_MISSION: u8 = 2;
 pub const XP_PRESENTATION: &str =
     "XP/level-up presentation or Leviathan telemetry hook (enable headless presentation stand-in per 2026-12-04-26)";
 
+/// Typed `NotRead` reason when an unsuppressed level-up reaches `ExperienceResourcePool`'s unread post-`LevelUpCount`
+/// HUD/replication notification helper (explicitly excluded from hub ruling `2026-12-04-26`,
+/// `NATIVE_KILL_XP_AND_MAYA_RESOLVERS.md` sections 5.1 and 7 item 2).
+pub const POST_LEVEL_UP_NOTIFICATION: &str =
+    "ExperienceResourcePool post-LevelUpCount HUD/replication notification helper";
+
 /// Harness log lines emitted when [`enable_headless_xp_presentation_no_op`] is enabled in Off (UNVERIFIED).
 pub const HEADLESS_ENABLE_LINE: &str =
     "harness input: headless XP/level-up presentation stand-in enabled (2026-12-04-26; UNVERIFIED)";
@@ -79,8 +89,6 @@ pub const HEADLESS_LEVIATHAN_LEVEL_LINE: &str =
     "harness input: WillowLeviathanService.RecordPlayerCharacterGainedLevelEventForPlayer no-op (2026-12-04-26; UNVERIFIED)";
 pub const HEADLESS_LCD_EXP_LINE: &str =
     "harness input: WillowPlayerController.UpdateLcdExp no-op (2026-12-04-26; UNVERIFIED)";
-pub const HEADLESS_LEVEL_REPLICATION_LINE: &str =
-    "harness input: ExperienceResourcePool level-up HUD notification no-op (2026-12-04-26; UNVERIFIED)";
 
 /// Native function paths.
 pub const CALC_KILL_XP: &str = "WillowGame.WillowExperiencePipeline.CalculateExperiencePointsForKill";
@@ -293,8 +301,80 @@ fn player_count(vm: &mut Vm, g: ObjRef, n: i64) -> Result<PlayerCount, VmError> 
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Off strict read-only / load-free scalar & struct helpers
+// Off strict read-only / load-free scalar, skip-check, side-effect & struct helpers
 // ---------------------------------------------------------------------------------------------------------------
+
+/// Side-effect marks tracked across Off XP evaluations: heap writes, RNG draws, definition loads, and global formula
+/// parameter slots (0 and 1). Any `NotYet` returned after any mark moves is prefixed once with
+/// `"stopped after partial writes: "`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct XpMarks {
+    counters: ow_world::pools::Counters,
+    slot0: u32,
+    slot1: u32,
+}
+
+impl XpMarks {
+    fn read(vm: &Vm) -> Self {
+        Self {
+            counters: ow_world::pools::Counters::read(vm),
+            slot0: vm.global_slots.get(0).to_bits(),
+            slot1: vm.global_slots.get(1).to_bits(),
+        }
+    }
+
+    fn moved(self, vm: &Vm) -> bool {
+        self.counters.moved(vm)
+            || vm.global_slots.get(0).to_bits() != self.slot0
+            || vm.global_slots.get(1).to_bits() != self.slot1
+    }
+}
+
+fn after_xp_marks(vm: &Vm, before: XpMarks, e: VmError) -> VmError {
+    if before.moved(vm) {
+        ow_world::pools::after_partial_writes(e)
+    } else {
+        e
+    }
+}
+
+fn is_prop_skipped(vm: &Vm, o: ObjRef, p: PropId) -> bool {
+    let mut cur = Some(o);
+    for _ in 0..64 {
+        let Some(handle) = cur else {
+            break;
+        };
+        if vm.defs.is_skipped_or_inherited(&vm.space, handle, p) {
+            return true;
+        }
+        cur = vm.space.heap.get(handle).ok().and_then(|e| e.archetype);
+    }
+    false
+}
+
+fn check_not_skipped(vm: &Vm, o: ObjRef, p: PropId, name: &str, what: &str) -> Result<(), VmError> {
+    if is_prop_skipped(vm, o, p) {
+        return Err(NotYet::layer_absent(
+            format!("{what}: {name} was skipped during decode"),
+            "ow-defs",
+            RECORD_OFF,
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// Read-only local-player predicate (`ow_world::world::is_local_player`), refusing decode-skipped `bDeleteMe` or
+/// `Player` slots as `LayerAbsent("ow-defs")` first.
+fn is_local_player_off(vm: &Vm, wpc: ObjRef, what: &str) -> Result<bool, VmError> {
+    let class = vm.space.heap.get(wpc)?.class;
+    for name in ["bDeleteMe", "Player"] {
+        if let Some(p) = vm.space.prop(class, name) {
+            check_not_skipped(vm, wpc, p, name, what)?;
+        }
+    }
+    ow_world::world::is_local_player(vm, wpc)
+}
 
 fn trunc_to_i32(what: &str, label: &str, value: f32) -> Result<i32, VmError> {
     let v = finite(what, label, value)?;
@@ -312,6 +392,7 @@ fn scalar_float(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<f32, VmErr
         Some(d) if d.array_dim == 1 && matches!(d.kind, PropKind::Float | PropKind::FloatAttribute) => {}
         other => return Err(bad(what, format!("{name} is declared as {other:?}, not a scalar float"))),
     }
+    check_not_skipped(vm, o, p, name, what)?;
     match vm.space.read(o, PropAddr::scalar(p))? {
         Value::Float(f) => finite(what, name, *f),
         other => Err(bad(what, format!("{name} holds {}, not a float", other.kind_name()))),
@@ -327,6 +408,7 @@ fn scalar_float_opt(vm: &Vm, o: ObjRef, name: &str, default: f32, what: &str) ->
         Some(d) if d.array_dim == 1 && matches!(d.kind, PropKind::Float | PropKind::FloatAttribute) => {}
         other => return Err(bad(what, format!("{name} is declared as {other:?}, not a scalar float"))),
     }
+    check_not_skipped(vm, o, p, name, what)?;
     match vm.space.read(o, PropAddr::scalar(p))? {
         Value::Float(f) => finite(what, name, *f),
         other => Err(bad(what, format!("{name} holds {}, not a float", other.kind_name()))),
@@ -340,6 +422,7 @@ fn scalar_int(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<i32, VmError
         Some(d) if d.array_dim == 1 && matches!(d.kind, PropKind::Int | PropKind::IntAttribute) => {}
         other => return Err(bad(what, format!("{name} is declared as {other:?}, not a scalar int"))),
     }
+    check_not_skipped(vm, o, p, name, what)?;
     match vm.space.read(o, PropAddr::scalar(p))? {
         Value::Int(i) => Ok(*i),
         other => Err(bad(what, format!("{name} holds {}, not an int", other.kind_name()))),
@@ -355,6 +438,7 @@ fn scalar_int_opt(vm: &Vm, o: ObjRef, name: &str, default: i32, what: &str) -> R
         Some(d) if d.array_dim == 1 && matches!(d.kind, PropKind::Int | PropKind::IntAttribute) => {}
         other => return Err(bad(what, format!("{name} is declared as {other:?}, not a scalar int"))),
     }
+    check_not_skipped(vm, o, p, name, what)?;
     match vm.space.read(o, PropAddr::scalar(p))? {
         Value::Int(i) => Ok(*i),
         other => Err(bad(what, format!("{name} holds {}, not an int", other.kind_name()))),
@@ -368,6 +452,7 @@ fn scalar_bool(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<bool, VmErr
         Some(d) if d.array_dim == 1 && matches!(d.kind, PropKind::Bool) => {}
         other => return Err(bad(what, format!("{name} is declared as {other:?}, not a scalar bool"))),
     }
+    check_not_skipped(vm, o, p, name, what)?;
     match vm.space.read(o, PropAddr::scalar(p))? {
         Value::Bool(b) => Ok(*b),
         other => Err(bad(what, format!("{name} holds {}, not a bool", other.kind_name()))),
@@ -383,6 +468,7 @@ fn scalar_object_opt(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<Optio
         Some(d) if d.array_dim == 1 && matches!(d.kind, PropKind::Object { .. }) => {}
         other => return Err(bad(what, format!("{name} is declared as {other:?}, not a scalar object"))),
     }
+    check_not_skipped(vm, o, p, name, what)?;
     match vm.space.read(o, PropAddr::scalar(p))? {
         Value::Object(r) => Ok(*r),
         other => Err(bad(what, format!("{name} holds {}, not an object", other.kind_name()))),
@@ -396,6 +482,7 @@ fn scalar_struct(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<Value, Vm
         Some(d) if d.array_dim == 1 && matches!(d.kind, PropKind::Struct(_)) => {}
         other => return Err(bad(what, format!("{name} is declared as {other:?}, not a scalar struct"))),
     }
+    check_not_skipped(vm, o, p, name, what)?;
     Ok(vm.space.read(o, PropAddr::scalar(p))?.clone())
 }
 
@@ -410,6 +497,7 @@ fn struct_array_opt(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<Option
                 && matches!(&d.kind, PropKind::Array(inner) if matches!(**inner, PropKind::Struct(_))) => {}
         other => return Err(bad(what, format!("{name} is declared as {other:?}, not an array of structs"))),
     }
+    check_not_skipped(vm, o, p, name, what)?;
     let v = vm.space.read(o, PropAddr::scalar(p))?;
     Ok(Some(v.elements().unwrap_or(&[]).to_vec()))
 }
@@ -425,6 +513,7 @@ fn object_array_opt(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<Option
                 && matches!(&d.kind, PropKind::Array(inner) if matches!(**inner, PropKind::Object { .. })) => {}
         other => return Err(bad(what, format!("{name} is declared as {other:?}, not an array of objects"))),
     }
+    check_not_skipped(vm, o, p, name, what)?;
     let v = vm.space.read(o, PropAddr::scalar(p))?;
     let mut out = Vec::new();
     for item in v.elements().unwrap_or(&[]) {
@@ -447,26 +536,6 @@ fn struct_scalar_float(vm: &Vm, v: &Value, name: &str, what: &str) -> Result<f32
     match s.fields.get(idx as usize) {
         Some(Value::Float(f)) => finite(what, name, *f),
         other => Err(bad(what, format!("{name} holds {other:?}, not a float"))),
-    }
-}
-
-fn struct_scalar_int(vm: &Vm, v: &Value, name: &str, what: &str) -> Result<i32, VmError> {
-    let s = v.as_struct().ok_or_else(|| bad(what, format!("expected struct for {name}")))?;
-    let layout = vm.space.classes.struct_layout(s.ty).ok_or_else(|| bad(what, "struct has no layout"))?;
-    let id = vm.space.names.find(name).ok_or_else(|| bad(what, format!("struct declares no {name}")))?;
-    let (idx, d) = layout.field(id).ok_or_else(|| bad(what, format!("struct declares no {name}")))?;
-    if d.array_dim != 1
-        || !matches!(
-            d.kind,
-            PropKind::Int | PropKind::IntAttribute | PropKind::Byte { .. } | PropKind::ByteAttribute { .. }
-        )
-    {
-        return Err(bad(what, format!("{name} is declared as {:?}[{}], not a scalar int/byte", d.kind, d.array_dim)));
-    }
-    match s.fields.get(idx as usize) {
-        Some(Value::Int(i)) => Ok(*i),
-        Some(Value::Byte(b)) => Ok(i32::from(*b)),
-        other => Err(bad(what, format!("{name} holds {other:?}, not an int/byte"))),
     }
 }
 
@@ -556,7 +625,7 @@ fn world_info_off(vm: &Vm) -> Result<Option<ObjRef>, VmError> {
 }
 
 /// Resolves `wpc.ExpPool` to a resident `WillowGame.ExperienceResourcePool`, or `Ok(None)` if unresolved or not an
-/// `ExperienceResourcePool` (load-free; refuses cold objects as `NotRead`).
+/// `ExperienceResourcePool` (load-free; checks decode skips and class ancestry strictly before residency).
 pub fn resolve_exp_pool_off(vm: &Vm, wpc: ObjRef) -> Result<Option<ObjRef>, VmError> {
     resident(vm, wpc)?;
     let class = vm.space.heap.get(wpc)?.class;
@@ -564,14 +633,41 @@ pub fn resolve_exp_pool_off(vm: &Vm, wpc: ObjRef) -> Result<Option<ObjRef>, VmEr
         return Ok(None);
     }
     let pool_ref_val = scalar_struct(vm, wpc, "ExpPool", WHAT_EARN)?;
-    let pool_ref = ow_world::pools::read_ref(&vm.space, &pool_ref_val)?;
-    let Some(pool) = crate::shield_stage::resolve_resident(vm, pool_ref)? else {
+    let r = ow_world::pools::read_ref(&vm.space, &pool_ref_val)?;
+    let Some(manager) = r.manager else {
         return Ok(None);
     };
+    if r.index >= ow_world::pools::POOL_SLOTS {
+        return Ok(None);
+    }
+    resident(vm, manager)?;
+    let mgr_class = vm.space.heap.get(manager)?.class;
+    if let Some(p_pools) = vm.space.prop(mgr_class, "ResourcePools") {
+        check_not_skipped(vm, manager, p_pools, "ResourcePools", WHAT_EARN)?;
+    }
+    let Some(pool) = ow_world::pools::slot(&vm.space, manager, r.index)? else {
+        return Ok(None);
+    };
+    // Check ExperienceResourcePool class ancestry strictly BEFORE residency so non-XP pools return Ok(None).
     if !is_a(vm, pool, "WillowGame.ExperienceResourcePool")? {
         return Ok(None);
     }
-    Ok(Some(pool))
+    resident(vm, pool)?;
+    let pool_class = vm.space.heap.get(pool)?.class;
+    let p_guid = vm
+        .space
+        .prop(pool_class, "PoolGUID")
+        .ok_or_else(|| bad(WHAT_EARN, "ExperienceResourcePool declares no PoolGUID"))?;
+    match vm.space.classes.decl(p_guid) {
+        Some(d) if d.array_dim == 1 && matches!(d.kind, PropKind::Byte { .. }) => {}
+        other => return Err(bad(WHAT_EARN, format!("PoolGUID is declared as {other:?}, not a byte"))),
+    }
+    check_not_skipped(vm, pool, p_guid, "PoolGUID", WHAT_EARN)?;
+    let guid = match vm.space.read(pool, PropAddr::scalar(p_guid))? {
+        Value::Byte(b) => *b,
+        other => return Err(bad(WHAT_EARN, format!("PoolGUID holds {}, not a byte", other.kind_name()))),
+    };
+    Ok((guid == r.guid).then_some(pool))
 }
 
 /// Evaluates an `AttributeInitializationData` struct value against `source` (override `None`), validating finiteness.
@@ -588,17 +684,15 @@ fn eval_init_struct_off(vm: &mut Vm, init_val: &Value, source: Option<ObjRef>, w
     finite(what, "AttributeInitializationData result", v)
 }
 
-/// Whether `pawn` is a vehicle or is driving one (`Pawn.GetVehicle() != None`).
-fn pawn_vehicle_off(vm: &Vm, pawn: ObjRef, what: &str) -> Result<Option<ObjRef>, VmError> {
-    resident(vm, pawn)?;
+/// `Pawn.GetVehicle()` (`NATIVE_KILL_XP_AND_MAYA_RESOLVERS.md` section 2.2 step 3 & section 4.3): returns `Some(pawn)`
+/// iff `pawn` is an `Engine.Vehicle`. Does NOT fall back to `DrivenVehicle` (reserved for `bCheckBase = true`).
+fn pawn_vehicle_off(vm: &Vm, pawn: ObjRef) -> Result<Option<ObjRef>, VmError> {
     if is_a(vm, pawn, "Engine.Vehicle")? {
-        return Ok(Some(pawn));
+        resident(vm, pawn)?;
+        Ok(Some(pawn))
+    } else {
+        Ok(None)
     }
-    if let Some(v) = scalar_object_opt(vm, pawn, "DrivenVehicle", what)? {
-        resident(vm, v)?;
-        return Ok(Some(v));
-    }
-    Ok(None)
 }
 
 /// Whether a `WillowGame.WillowVehicle` has any seat whose `SeatPawn` is non-None with a non-None `Controller`
@@ -645,71 +739,78 @@ pub fn calculate_experience_points_for_kill_off(
     }
     let (_, globals_def) = resident_globals_off(vm, WHAT_CALC)?;
 
-    // Step 2: base_xp from GlobalsDefinition.BaseEnemyExperienceFormula against KilledPawn.
-    let base_xp = if let Some(g) = globals_def {
-        let formula = scalar_struct(vm, g, "BaseEnemyExperienceFormula", WHAT_CALC)?;
-        eval_init_struct_off(vm, &formula, killed_pawn, WHAT_CALC)?
-    } else {
-        0.0
-    };
-
-    // Step 3: vehicle adjustment.
-    let mut step_b_xp = base_xp;
-    if let (Some(killer), Some(killed), Some(g)) = (killer_wpc, killed_pawn, globals_def) {
-        let killer_in_vehicle = match scalar_object_opt(vm, killer, "Pawn", WHAT_CALC)? {
-            Some(kp) => pawn_vehicle_off(vm, kp, WHAT_CALC)?.is_some(),
-            None => false,
+    // Track side effects (heap writes, RNG draws, lazy definition loads, global slots) from the first formula
+    // evaluation so any subsequent NotYet (e.g. cold vehicle seat, cold modifier def, skipped table) carries
+    // `"stopped after partial writes: "`.
+    let before = XpMarks::read(vm);
+    let computed: Result<f32, VmError> = (|| {
+        // Step 2: base_xp from GlobalsDefinition.BaseEnemyExperienceFormula against KilledPawn.
+        let base_xp = if let Some(g) = globals_def {
+            let formula = scalar_struct(vm, g, "BaseEnemyExperienceFormula", WHAT_CALC)?;
+            eval_init_struct_off(vm, &formula, killed_pawn, WHAT_CALC)?
+        } else {
+            0.0
         };
-        let killed_is_vehicle = pawn_vehicle_off(vm, killed, WHAT_CALC)?.is_some();
-        if killed_is_vehicle {
-            if is_a(vm, killed, "WillowGame.WillowVehicle")?
-                && !willow_vehicle_is_occupied_off(vm, killed, WHAT_CALC)?
-            {
-                // Unoccupied WillowVehicle: return 0.0 immediately, skipping step 4.
-                return Ok(0.0);
-            }
-        } else if killer_in_vehicle {
-            let mod_init = scalar_struct(vm, g, "VehicleVSCharacterExpModifier", WHAT_CALC)?;
-            let mult = eval_init_struct_off(vm, &mod_init, Some(killed), WHAT_CALC)?;
-            step_b_xp = finite(WHAT_CALC, "VehicleVSCharacterExpModifier * base_xp", mult * base_xp)?;
-        }
-    }
 
-    // Step 4: critical-hit and independent DamageTypeExpModifiers scans.
-    let crit_mult = if critical_hit && let Some(killer) = killer_wpc {
-        scalar_float(vm, killer, "ExpScaleForCriticalHitKills", WHAT_CALC)?
-    } else {
-        1.0
-    };
-    let mut source_mult = 1.0f32;
-    let mut type_mult = 1.0f32;
-    if let Some(g) = globals_def
-        && (damage_source.is_some() || damage_type_def.is_some())
-        && let Some(rows) = struct_array_opt(vm, g, "DamageTypeExpModifiers", WHAT_CALC)?
-    {
-        if let Some(src_cls) = damage_source {
-            for row in &rows {
-                if let Some(entry_cls) = struct_scalar_class_opt(vm, row, "DamageSource", WHAT_CALC)?
-                    && vm.space.classes.is_child_of(src_cls, entry_cls)
+        // Step 3: vehicle adjustment (`IsInVehicle(bCheckBase = false)` and `KilledPawn.GetVehicle()`).
+        let mut step_b_xp = base_xp;
+        if let (Some(killer), Some(killed), Some(g)) = (killer_wpc, killed_pawn, globals_def) {
+            let killer_in_vehicle = match scalar_object_opt(vm, killer, "Pawn", WHAT_CALC)? {
+                Some(kp) => pawn_vehicle_off(vm, kp)?.is_some(),
+                None => false,
+            };
+            let killed_is_vehicle = pawn_vehicle_off(vm, killed)?.is_some();
+            if killed_is_vehicle {
+                if is_a(vm, killed, "WillowGame.WillowVehicle")?
+                    && !willow_vehicle_is_occupied_off(vm, killed, WHAT_CALC)?
                 {
-                    source_mult = struct_scalar_float(vm, row, "Multiplier", WHAT_CALC)?;
-                    break;
+                    // Unoccupied WillowVehicle: return 0.0 immediately, skipping step 4.
+                    return Ok(0.0);
                 }
+            } else if killer_in_vehicle {
+                let mod_init = scalar_struct(vm, g, "VehicleVSCharacterExpModifier", WHAT_CALC)?;
+                let mult = eval_init_struct_off(vm, &mod_init, Some(killed), WHAT_CALC)?;
+                step_b_xp = finite(WHAT_CALC, "VehicleVSCharacterExpModifier * base_xp", mult * base_xp)?;
             }
         }
-        if let Some(dt_obj) = damage_type_def {
-            for row in &rows {
-                if struct_scalar_object_opt(vm, row, "TypeDefinition", WHAT_CALC)? == Some(dt_obj) {
-                    type_mult = struct_scalar_float(vm, row, "Multiplier", WHAT_CALC)?;
-                    break;
-                }
-            }
-        }
-    }
 
-    // Step 5: wide-precision product narrowed to f32.
-    let result = (f64::from(crit_mult) * f64::from(step_b_xp) * f64::from(source_mult) * f64::from(type_mult)) as f32;
-    finite(WHAT_CALC, "CalculateExperiencePointsForKill result", result)
+        // Step 4: critical-hit and independent DamageTypeExpModifiers scans.
+        let crit_mult = if critical_hit && let Some(killer) = killer_wpc {
+            scalar_float(vm, killer, "ExpScaleForCriticalHitKills", WHAT_CALC)?
+        } else {
+            1.0
+        };
+        let mut source_mult = 1.0f32;
+        let mut type_mult = 1.0f32;
+        if let Some(g) = globals_def
+            && (damage_source.is_some() || damage_type_def.is_some())
+            && let Some(rows) = struct_array_opt(vm, g, "DamageTypeExpModifiers", WHAT_CALC)?
+        {
+            if let Some(src_cls) = damage_source {
+                for row in &rows {
+                    if let Some(entry_cls) = struct_scalar_class_opt(vm, row, "DamageSource", WHAT_CALC)?
+                        && vm.space.classes.is_child_of(src_cls, entry_cls)
+                    {
+                        source_mult = struct_scalar_float(vm, row, "Multiplier", WHAT_CALC)?;
+                        break;
+                    }
+                }
+            }
+            if let Some(dt_obj) = damage_type_def {
+                for row in &rows {
+                    if struct_scalar_object_opt(vm, row, "TypeDefinition", WHAT_CALC)? == Some(dt_obj) {
+                        type_mult = struct_scalar_float(vm, row, "Multiplier", WHAT_CALC)?;
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Step 5: wide-precision product narrowed to f32.
+        let result = (f64::from(crit_mult) * f64::from(step_b_xp) * f64::from(source_mult) * f64::from(type_mult)) as f32;
+        finite(WHAT_CALC, "CalculateExperiencePointsForKill result", result)
+    })();
+    computed.map_err(|e| after_xp_marks(vm, before, e))
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -773,7 +874,7 @@ fn call_balanced_exp_level_off(vm: &mut Vm, actor: ObjRef, f: FuncId, what: &str
 }
 
 /// Reads the current 0-based playthrough index from `WillowGameReplicationInfo.CurrentPlaythrough` (defaulting to
-/// `BalanceState` or `0`), refusing negative playthrough values.
+/// `BalanceState` or `0`), refusing negative playthrough values or decode-skipped `CurrentPlaythrough`.
 fn current_playthrough_off(vm: &Vm, gri: ObjRef, what: &str) -> Result<i32, VmError> {
     let pt = if is_a(vm, gri, "WillowGame.WillowGameReplicationInfo")? {
         let class = vm.space.heap.get(gri)?.class;
@@ -782,6 +883,7 @@ fn current_playthrough_off(vm: &Vm, gri: ObjRef, what: &str) -> Result<i32, VmEr
                 Some(d) if d.array_dim == 1 && matches!(d.kind, PropKind::Int | PropKind::Byte { .. }) => {}
                 other => return Err(bad(what, format!("CurrentPlaythrough is declared as {other:?}, not a scalar int/byte"))),
             }
+            check_not_skipped(vm, gri, p, "CurrentPlaythrough", what)?;
             match vm.space.read(gri, PropAddr::scalar(p))? {
                 Value::Int(i) => *i,
                 Value::Byte(b) => i32::from(*b),
@@ -799,17 +901,11 @@ fn current_playthrough_off(vm: &Vm, gri: ObjRef, what: &str) -> Result<i32, VmEr
     Ok(pt)
 }
 
-/// Reads the `BalanceModifierDefinition` combat XP multiplier (reconciled #848 @ `081f626` §2.3 step 3; review r1 of
-/// #852 HIGH-1):
-/// - `pt < 0`: refused (`VmError::Script`).
-/// - `pt == 0 || pt == 1` with `player_level < 50`: `1.0`.
-/// - `pt >= 2` (UVHM+): looks up `PlayThroughBasedBalanceModifiers[pt]` (populated at `PlaythroughToBalance - 1`) and
-///   scans `BalanceModifiers` backward from last to 0 for first `MinEffectiveLevel <= player_level`, returning plain
-///   `FloatProperty` `XPGainedFromCombatMultiplier` (or `1.0` if no entry matches). Refuses typed `NotRead` if
-///   `WillowGlobals`, `PlayThroughBasedBalanceModifiers`, slot `pt`, or `BalanceModifiers` is missing/unpopulated.
-/// - `pt == 0 || pt == 1` with `player_level >= 50`: looks up `PlayThroughBasedBalanceModifiers[2]` and returns plain
-///   `FloatProperty` `ModifierToXPGainedTowardsNewLevelsInEarlierPlaythroughs[pt]`. Refuses typed `NotRead` if
-///   `WillowGlobals`, `PlayThroughBasedBalanceModifiers`, slot `2`, or the field/index is missing/unpopulated.
+/// Reads the `BalanceModifierDefinition` combat XP multiplier via `ow-balance`'s shared resident-only validator
+/// (`ow_balance::playthrough::xp_multiplier_resident_off`, #872): validates `WillowGlobals` and
+/// `BalanceModifierDefinition` class ancestry strictly before residency, checks `DefStore::is_skipped_or_inherited` on
+/// `PlayThroughBasedBalanceModifiers`, `BalanceModifiers`, and `ModifierToXPGainedTowardsNewLevelsInEarlierPlaythroughs`,
+/// and validates struct field layouts even on empty tables.
 fn combat_playthrough_multiplier_off(
     vm: &Vm,
     willow_globals: Option<ObjRef>,
@@ -817,118 +913,21 @@ fn combat_playthrough_multiplier_off(
     player_level: i32,
     what: &str,
 ) -> Result<f32, VmError> {
-    if pt < 0 {
-        return Err(bad(what, format!("CurrentPlaythrough ({pt}) is negative")));
-    }
-    if pt <= 1 && player_level < BASE_MAX_EXP_LEVEL {
-        return Ok(1.0);
-    }
-    let Some(wg) = willow_globals else {
-        return Err(NotYet::not_read(
-            format!("{what}: WillowGlobals is absent for playthrough {pt} / level {player_level} combat XP modifier"),
-            RECORD_OFF,
-        )
-        .into());
-    };
-    let Some(mods) = object_array_opt(vm, wg, "PlayThroughBasedBalanceModifiers", what)? else {
-        return Err(NotYet::not_read(
-            format!("{what}: WillowGlobals declares no PlayThroughBasedBalanceModifiers"),
-            RECORD_OFF,
-        )
-        .into());
-    };
-    if pt >= 2 {
-        let slot = pt as usize;
-        let Some(bm) = mods.get(slot).copied().flatten() else {
-            return Err(NotYet::not_read(
-                format!("{what}: PlayThroughBasedBalanceModifiers[{slot}] is absent or None (unpopulated)"),
-                RECORD_OFF,
-            )
-            .into());
-        };
-        resident(vm, bm)?;
-        let Some(entries) = struct_array_opt(vm, bm, "BalanceModifiers", what)? else {
-            return Err(NotYet::not_read(
-                format!("{what}: BalanceModifierDefinition declares no BalanceModifiers"),
-                RECORD_OFF,
-            )
-            .into());
-        };
-        for entry in entries.iter().rev() {
-            let min_level = struct_scalar_int(vm, entry, "MinEffectiveLevel", what)?;
-            if min_level <= player_level {
-                return struct_scalar_float(vm, entry, "XPGainedFromCombatMultiplier", what);
-            }
-        }
-        Ok(1.0)
-    } else {
-        // pt == 0 || pt == 1 with player_level >= 50: over-50 attenuation from PlayThroughBasedBalanceModifiers[2].
-        let Some(bm) = mods.get(2).copied().flatten() else {
-            return Err(NotYet::not_read(
-                format!("{what}: PlayThroughBasedBalanceModifiers[2] is absent or None for over-50 attenuation"),
-                RECORD_OFF,
-            )
-            .into());
-        };
-        resident(vm, bm)?;
-        let class = vm.space.heap.get(bm)?.class;
-        let Some(p) = vm.space.prop(class, "ModifierToXPGainedTowardsNewLevelsInEarlierPlaythroughs") else {
-            return Err(NotYet::not_read(
-                format!(
-                    "{what}: BalanceModifierDefinition declares no ModifierToXPGainedTowardsNewLevelsInEarlierPlaythroughs"
-                ),
-                RECORD_OFF,
-            )
-            .into());
-        };
-        let decl = vm.space.classes.decl(p);
-        let idx = pt as usize;
-        match decl {
-            Some(d) if d.array_dim > 1 && matches!(d.kind, PropKind::Float) => {
-                if idx >= usize::try_from(d.array_dim).unwrap_or(0) {
-                    return Err(NotYet::not_read(
-                        format!(
-                            "{what}: ModifierToXPGainedTowardsNewLevelsInEarlierPlaythroughs[{idx}] is out of bounds"
-                        ),
-                        RECORD_OFF,
-                    )
-                    .into());
-                }
-                match vm.space.read(bm, PropAddr::element(p, pt as u32))? {
-                    Value::Float(f) => finite(what, "ModifierToXPGainedTowardsNewLevelsInEarlierPlaythroughs", *f),
-                    other => Err(bad(
-                        what,
-                        format!("ModifierToXPGainedTowardsNewLevelsInEarlierPlaythroughs[{idx}] holds {}", other.kind_name()),
-                    )),
-                }
-            }
-            Some(d) if d.array_dim == 1 && matches!(&d.kind, PropKind::Array(inner) if matches!(**inner, PropKind::Float)) => {
-                let v = vm.space.read(bm, PropAddr::scalar(p))?;
-                match v.elements().unwrap_or(&[]).get(idx) {
-                    Some(Value::Float(f)) => finite(what, "ModifierToXPGainedTowardsNewLevelsInEarlierPlaythroughs", *f),
-                    Some(other) => Err(bad(
-                        what,
-                        format!("ModifierToXPGainedTowardsNewLevelsInEarlierPlaythroughs[{idx}] holds {}", other.kind_name()),
-                    )),
-                    None => Err(NotYet::not_read(
-                        format!(
-                            "{what}: ModifierToXPGainedTowardsNewLevelsInEarlierPlaythroughs[{idx}] is missing"
-                        ),
-                        RECORD_OFF,
-                    )
-                    .into()),
-                }
-            }
-            other => Err(bad(
-                what,
-                format!("ModifierToXPGainedTowardsNewLevelsInEarlierPlaythroughs has invalid layout {other:?}"),
-            )),
-        }
-    }
+    ow_balance::playthrough::xp_multiplier_resident_off(
+        &vm.space,
+        Some(&vm.defs),
+        willow_globals,
+        XpKind::Combat,
+        pt,
+        player_level,
+        what,
+    )
+    .map_err(balance_error)
 }
 
-/// Preflights a party player's `ExpEarn` target and `ExpPool` residency before any party member receives XP (LOW-8).
-fn preflight_player_exp_earn_off(vm: &Vm, wpc: ObjRef, what: &str) -> Result<FuncId, VmError> {
+/// Preflights a party player's `ExpEarn` target, `ExpPool` residency/layout, and read-only local-player status before
+/// any party member runs `GetExpLevel()` or receives XP. Returns `(earn_fn, has_exp_pool, is_local)`.
+fn preflight_player_exp_earn_off(vm: &Vm, wpc: ObjRef, what: &str) -> Result<(FuncId, bool, bool), VmError> {
     let obj = vm.space.heap.get(wpc)?;
     let (class, state) = (obj.class, obj.state);
     let f = match vm.find_loaded_method(class, "ExpEarn", state) {
@@ -943,15 +942,19 @@ fn preflight_player_exp_earn_off(vm: &Vm, wpc: ObjRef, what: &str) -> Result<Fun
         }
     };
     vm.check_call(f, vec![Value::Int(0), Value::Byte(EES_XP_COMBAT), Value::Byte(EXPERIENCE_COMBAT)])?;
-    if let Some(pool) = resolve_exp_pool_off(vm, wpc)? {
-        let _ = scalar_float(vm, pool, "CurrentValue", what)?;
-        let _ = scalar_float_opt(vm, pool, "ExpAllPointsScale", 1.0, what)?;
-        let _ = scalar_float_opt(vm, pool, "ExpCombatPointsScale", 1.0, what)?;
-        if let Some(owner) = pool_owner_off(vm, pool, what)? {
-            resident(vm, owner)?;
-        }
+    let Some(pool) = resolve_exp_pool_off(vm, wpc)? else {
+        return Ok((f, false, false));
+    };
+    let is_local = is_local_player_off(vm, wpc, what)?;
+    let _ = scalar_float(vm, pool, "CurrentValue", what)?;
+    let _ = scalar_float_opt(vm, pool, "ExpAllPointsScale", 1.0, what)?;
+    let _ = scalar_float_opt(vm, pool, "ExpCombatPointsScale", 1.0, what)?;
+    if let Some(owner) = pool_owner_off(vm, pool, what)?
+        && is_a(vm, owner, "WillowGame.WillowPlayerController")?
+    {
+        resident(vm, owner)?;
     }
-    Ok(f)
+    Ok((f, true, is_local))
 }
 
 /// `WillowExperiencePipeline.AwardCombatExperienceToParty` in `ParityMode::Off`
@@ -1003,7 +1006,7 @@ pub fn award_combat_experience_to_party_off(
     let party_share = finite(WHAT_AWARD, "party_share", weight * total_exp_points)?;
 
     // Preflight PRIArray, level-diff table, playthrough index, IBalancedActor.GetExpLevel, and every party player's
-    // ExpEarn / ExpPool BEFORE executing any GetExpLevel call or crediting any player (LOW-8).
+    // ExpEarn / ExpPool / local-player status BEFORE executing any GetExpLevel call or crediting any player.
     let Some(pri_array) = object_array_opt(vm, gri, "PRIArray", WHAT_AWARD)? else {
         return Ok(());
     };
@@ -1024,6 +1027,8 @@ pub fn award_combat_experience_to_party_off(
         pt_mult: f32,
         balanced_fn: Option<FuncId>,
         earn_fn: FuncId,
+        has_pool: bool,
+        is_local: bool,
     }
     let mut targets: Vec<PartyTarget> = Vec::new();
     for pri in pri_array.into_iter().flatten() {
@@ -1050,29 +1055,28 @@ pub fn award_combat_experience_to_party_off(
             _ => 0,
         };
         let pt_mult = combat_playthrough_multiplier_off(vm, willow_globals, pt, player_level, WHAT_AWARD)?;
-        let earn_fn = preflight_player_exp_earn_off(vm, owner, WHAT_AWARD)?;
+        let (earn_fn, has_pool, is_local) = preflight_player_exp_earn_off(vm, owner, WHAT_AWARD)?;
         let base_share = if Some(owner) == killer_wpc { killer_share } else { party_share };
-        targets.push(PartyTarget { wpc: owner, base_share, player_level, pt_mult, balanced_fn, earn_fn });
+        targets.push(PartyTarget { wpc: owner, base_share, player_level, pt_mult, balanced_fn, earn_fn, has_pool, is_local });
     }
 
-    // Preflight headless presentation opt-in and every target's ExpPool before crediting any player.
+    // Statically known headless presentation opt-in checks (strictly write-free & slot-0-free):
+    // - party-level Leviathan telemetry runs whenever KilledActor implements IBalancedActor and there is a target;
+    // - ExpEarn LCD update runs whenever a target has an ExpPool and is a local player controller.
+    // Remote controllers with an ExpPool only need opt-in if their computed grant actually raises the pool
+    // (checked in `plan_exp_earn_off` below before crediting anyone).
     if !targets.is_empty() && enemy_level_fn.is_some() {
         require_headless_presentation(vm)?;
     }
-    let mut any_exp_pool = false;
-    for t in &targets {
-        if resolve_exp_pool_off(vm, t.wpc)?.is_some() {
-            any_exp_pool = true;
-        }
-    }
-    if any_exp_pool {
+    if targets.iter().any(|t| t.has_pool && t.is_local) {
         require_headless_presentation(vm)?;
     }
 
-    // Resolve balanced enemy/player levels via IBalancedActor.GetExpLevel() and compute every player's final integer
-    // award before committing any ExpEarn (LOW-8). Wrap post-preflight calls and party commits with
-    // `after_counted_writes` so any `NotYet` after a heap write/draw/load carries `"stopped after partial writes: "`.
-    let before = ow_world::pools::Counters::read(vm);
+    // Resolve balanced enemy/player levels via IBalancedActor.GetExpLevel(), compute every player's final integer
+    // award, and preflight every player's computed ExpEarn grant (including scale overflow, negative cap, timestamp
+    // write check, and remote telemetry opt-in) BEFORE crediting player 1. Wrap with `after_xp_marks` so any `NotYet`
+    // after a heap write, RNG draw, definition load, or global-slot mutation carries `"stopped after partial writes: "`.
+    let before = XpMarks::read(vm);
     let committed: Result<(), VmError> = (|| {
         let enemy_level = match (killed_actor, enemy_level_fn) {
             (Some(k), Some(f)) => Some(call_balanced_exp_level_off(vm, k, f, WHAT_AWARD)?),
@@ -1102,7 +1106,17 @@ pub fn award_combat_experience_to_party_off(
             planned.push((target.wpc, target.player_level, awarded, target.earn_fn));
         }
 
+        // Preflight EVERY party player's computed grant (scale overflow, negative cap, CurrentValue/timestamp write
+        // checks, and telemetry opt-in when raising the pool) BEFORE crediting the first player.
+        for &(controller, _, amount, _) in &planned {
+            let _ = plan_exp_earn_off(vm, controller, amount, Some(EXPERIENCE_COMBAT), WHAT_AWARD)?;
+        }
+
         for (controller, player_level, amount, earn_fn) in planned {
+            // Reconciled #848 §2.3: WPC.ExpEarn(awarded, EES_XPCombat (1), EXPERIENCE_Combat (1)).
+            let args = vec![Value::Int(amount), Value::Byte(EES_XP_COMBAT), Value::Byte(EXPERIENCE_COMBAT)];
+            vm.call(earn_fn, Some(controller), args)?;
+            // Record each credit only AFTER its ExpEarn succeeds.
             with_state(vm, |s| {
                 if let Some(last) = s.kills.last_mut()
                     && last.killed == killed_actor
@@ -1120,16 +1134,13 @@ pub fn award_combat_experience_to_party_off(
                     enemy_level.unwrap_or(0)
                 ),
             )?;
-            // Reconciled #848 §2.3: WPC.ExpEarn(awarded, EES_XPCombat (1), EXPERIENCE_Combat (1)).
-            let args = vec![Value::Int(amount), Value::Byte(EES_XP_COMBAT), Value::Byte(EXPERIENCE_COMBAT)];
-            vm.call(earn_fn, Some(controller), args)?;
             if enemy_level.is_some() {
                 vm.log.push(HEADLESS_LEVIATHAN_XP_LINE.into());
             }
         }
         Ok(())
     })();
-    committed.map_err(|e| ow_world::pools::after_counted_writes(vm, before, e))
+    committed.map_err(|e| after_xp_marks(vm, before, e))
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1165,44 +1176,173 @@ pub fn get_exp_points_required_for_level_off(vm: &mut Vm, wpc: ObjRef, level: i3
         resident(vm, wi)?;
     }
     let sys = vm.attrs.clone();
-    // Evaluate level-1 baseline first, then target level (leaving global slot 0 at `level as f32`).
-    let base_raw = {
-        let mut cx = EvalCx::new(vm);
-        cx.world.global_slots().set(0, 1.0f32)?;
-        sys.evaluate_init(&data, world_info, None, &mut cx)?
-    };
-    let base_level1 = trunc_to_i32(WHAT_REQ, "ExpPointsRequiredForLevel(1)", base_raw)?;
-    let level_raw = {
-        let mut cx = EvalCx::new(vm);
-        cx.world.global_slots().set(0, level as f32)?;
-        sys.evaluate_init(&data, world_info, None, &mut cx)?
-    };
-    let raw = trunc_to_i32(WHAT_REQ, "ExpPointsRequiredForLevel(Level)", level_raw)?;
-    if base_level1 > 0 {
-        let diff = raw.checked_sub(base_level1).ok_or_else(|| {
-            bad(WHAT_REQ, format!("ExpPointsRequiredForLevel({level}) subtraction overflow ({raw} - {base_level1})"))
-        })?;
-        Ok(diff.max(0))
-    } else {
-        Ok(raw)
-    }
+    // Track side effects (including global slot 0 mutation!) before evaluating level 1 and target level so any
+    // subsequent NotYet carries `"stopped after partial writes: "`.
+    let before = XpMarks::read(vm);
+    let evaluated: Result<i32, VmError> = (|| {
+        // Evaluate level-1 baseline first, then target level (leaving global slot 0 at `level as f32`).
+        let base_raw = {
+            let mut cx = EvalCx::new(vm);
+            cx.world.global_slots().set(0, 1.0f32)?;
+            sys.evaluate_init(&data, world_info, None, &mut cx)?
+        };
+        let base_level1 = trunc_to_i32(WHAT_REQ, "ExpPointsRequiredForLevel(1)", base_raw)?;
+        let level_raw = {
+            let mut cx = EvalCx::new(vm);
+            cx.world.global_slots().set(0, level as f32)?;
+            sys.evaluate_init(&data, world_info, None, &mut cx)?
+        };
+        let raw = trunc_to_i32(WHAT_REQ, "ExpPointsRequiredForLevel(Level)", level_raw)?;
+        if base_level1 > 0 {
+            let diff = raw.checked_sub(base_level1).ok_or_else(|| {
+                bad(WHAT_REQ, format!("ExpPointsRequiredForLevel({level}) subtraction overflow ({raw} - {base_level1})"))
+            })?;
+            Ok(diff.max(0))
+        } else {
+            Ok(raw)
+        }
+    })();
+    evaluated.map_err(|e| after_xp_marks(vm, before, e))
 }
 
 /// `WillowPlayerController.GetExpPoints()` in `ParityMode::Off` (`NATIVE_KILL_XP_AND_MAYA_RESOLVERS.md` section 2.4 step 4).
 pub fn get_exp_points_off(vm: &mut Vm, wpc: ObjRef) -> Result<i32, VmError> {
     resident(vm, wpc)?;
     let max_level = get_max_exp_level_off(vm, wpc)?;
-    let cap = get_exp_points_required_for_level_off(vm, wpc, max_level)?;
-    let loaded_from_save = scalar_int_opt(vm, wpc, "ExpPointsLoadedFromSavedGame", 0, WHAT_PTS)?;
-    if loaded_from_save > cap {
-        return Ok(loaded_from_save);
-    }
+    let before = XpMarks::read(vm);
+    let computed: Result<i32, VmError> = (|| {
+        let cap = get_exp_points_required_for_level_off(vm, wpc, max_level)?;
+        let loaded_from_save = scalar_int_opt(vm, wpc, "ExpPointsLoadedFromSavedGame", 0, WHAT_PTS)?;
+        if loaded_from_save > cap {
+            return Ok(loaded_from_save);
+        }
+        let Some(pool) = resolve_exp_pool_off(vm, wpc)? else {
+            return Ok(0);
+        };
+        let cur = scalar_float(vm, pool, "CurrentValue", WHAT_PTS)?;
+        let cur_i32 = trunc_to_i32(WHAT_PTS, "ExpPool.CurrentValue", cur)?;
+        Ok(cur_i32.min(cap))
+    })();
+    computed.map_err(|e| after_xp_marks(vm, before, e))
+}
+
+/// Validated, preflighted `ExpEarn` plan computed before any heap write to the experience pool.
+struct ExpEarnPlan {
+    pool: ObjRef,
+    is_local: bool,
+    cur_prop: PropId,
+    last_mod: Option<PropId>,
+    world_time: Option<f32>,
+    new_val: f32,
+    will_update: bool,
+    gained: i32,
+}
+
+/// Computes and validates an `ExpEarn` grant (local-player predicate, cap >= 0, scaled delta finiteness, pool
+/// `CurrentValue` and timestamp write checks, and telemetry/LCD headless opt-in) without mutating the pool.
+/// Returns `Ok(None)` when `wpc.ExpPool` is absent or not an `ExperienceResourcePool`.
+fn plan_exp_earn_off(
+    vm: &mut Vm,
+    wpc: ObjRef,
+    exp: i32,
+    exp_type_arg: Option<u8>,
+    what: &str,
+) -> Result<Option<ExpEarnPlan>, VmError> {
+    resident(vm, wpc)?;
     let Some(pool) = resolve_exp_pool_off(vm, wpc)? else {
-        return Ok(0);
+        return Ok(None);
     };
-    let cur = scalar_float(vm, pool, "CurrentValue", WHAT_PTS)?;
-    let cur_i32 = trunc_to_i32(WHAT_PTS, "ExpPool.CurrentValue", cur)?;
-    Ok(cur_i32.min(cap))
+
+    // Check read-only local-player predicate BEFORE evaluating cap (which writes global slot 0):
+    // - local player controllers always reach the LCD update, so require headless opt-in write-free upfront;
+    // - remote player controllers never reach the LCD update and only require headless opt-in if the grant raises the pool.
+    let is_local = is_local_player_off(vm, wpc, what)?;
+    if is_local {
+        require_headless_presentation(vm)?;
+    }
+
+    // Read-only preflight before computing cap or mutating the pool.
+    let exp_type = exp_type_arg.unwrap_or(EXPERIENCE_GENERIC);
+    let current = scalar_float(vm, pool, "CurrentValue", what)?;
+    let all_scale = scalar_float_opt(vm, pool, "ExpAllPointsScale", 1.0, what)?;
+    let type_scale = match exp_type {
+        EXPERIENCE_COMBAT => scalar_float_opt(vm, pool, "ExpCombatPointsScale", 1.0, what)?,
+        EXPERIENCE_MISSION => scalar_float_opt(vm, pool, "ExpMissionPointsScale", 1.0, what)?,
+        _ => 1.0,
+    };
+    let pool_owner = pool_owner_off(vm, pool, what)?;
+    let pool_class = vm.space.heap.get(pool)?.class;
+    let cur_prop = vm.space.prop(pool_class, "CurrentValue").ok_or_else(|| bad(what, "pool declares no CurrentValue"))?;
+    let (last_mod_name, last_mod) = if let Some(p) = vm.space.prop(pool_class, "PoolIdleDelayStartTime") {
+        ("PoolIdleDelayStartTime", Some(p))
+    } else {
+        ("LastModifiedTime", vm.space.prop(pool_class, "LastModifiedTime"))
+    };
+    let world_time = if let Some(info) = world_info_off(vm)? {
+        resident(vm, info)?;
+        Some(scalar_float_opt(vm, info, "TimeSeconds", 0.0, what)?)
+    } else {
+        None
+    };
+
+    let before = XpMarks::read(vm);
+    let planned: Result<ExpEarnPlan, VmError> = (|| {
+        let cap: f32 = if let Some(owner) = pool_owner
+            && is_a(vm, owner, "WillowGame.WillowPlayerController")?
+        {
+            resident(vm, owner)?;
+            let max_level = get_max_exp_level_off(vm, owner)?;
+            get_exp_points_required_for_level_off(vm, owner, max_level)? as f32
+        } else {
+            i32::MAX as f32
+        };
+        let cap = finite(what, "experience cap", cap)?;
+        if cap < 0.0 {
+            return Err(bad(what, format!("experience cap ({cap}) is negative")));
+        }
+
+        let mut new_val = current;
+        let mut will_update = false;
+        if current < cap {
+            let delta = finite(what, "scaled XP delta", (exp as f32) * type_scale * all_scale)?;
+            let raw_next = finite(what, "new experience total", delta + current)?;
+            new_val = raw_next.clamp(0.0, cap);
+            will_update = new_val > current;
+        }
+
+        let mut gained = 0i32;
+        if will_update {
+            gained = trunc_to_i32(what, "gained experience", finite(what, "new_val - current", new_val - current)?)?;
+            // Telemetry runs only when the grant actually raises the pool.
+            require_headless_presentation(vm)?;
+            vm.space
+                .heap
+                .check_write_in(&vm.space.classes, pool, PropAddr::scalar(cur_prop), &[], &Value::Float(new_val))
+                .map_err(|e| bad(what, e.to_string()))?;
+            if let (Some(lm), Some(t)) = (last_mod, world_time) {
+                match vm.space.classes.decl(lm) {
+                    Some(d) if d.array_dim == 1 && matches!(d.kind, PropKind::Float) => {}
+                    other => return Err(bad(what, format!("{last_mod_name} is declared as {other:?}, not a scalar float"))),
+                }
+                vm.space
+                    .heap
+                    .check_write_in(&vm.space.classes, pool, PropAddr::scalar(lm), &[], &Value::Float(t))
+                    .map_err(|e| bad(what, e.to_string()))?;
+            }
+        }
+
+        Ok(ExpEarnPlan {
+            pool,
+            is_local,
+            cur_prop,
+            last_mod,
+            world_time,
+            new_val,
+            will_update,
+            gained,
+        })
+    })();
+    planned.map(Some).map_err(|e| after_xp_marks(vm, before, e))
 }
 
 /// `WillowPlayerController.ExpEarn(int Exp, EExperienceSource Source, optional EExperienceType ExpType)` in
@@ -1215,87 +1355,25 @@ pub fn exp_earn_off(
     source: u8,
     exp_type_arg: Option<u8>,
 ) -> Result<i32, VmError> {
-    resident(vm, wpc)?;
-    let Some(pool) = resolve_exp_pool_off(vm, wpc)? else {
+    let before = XpMarks::read(vm);
+    let Some(plan) = plan_exp_earn_off(vm, wpc, exp, exp_type_arg, WHAT_EARN)? else {
         return Ok(0);
     };
 
-    // LOW-7: Headless presentation check BEFORE computing cap (which writes global slot 0), ensuring true zero writes
-    // on refusal (hub ruling 2026-12-04-26).
-    require_headless_presentation(vm)?;
-
-    // Read-only preflight before computing cap or mutating the pool.
-    let exp_type = exp_type_arg.unwrap_or(EXPERIENCE_GENERIC);
-    let current = scalar_float(vm, pool, "CurrentValue", WHAT_EARN)?;
-    let all_scale = scalar_float_opt(vm, pool, "ExpAllPointsScale", 1.0, WHAT_EARN)?;
-    let type_scale = match exp_type {
-        EXPERIENCE_COMBAT => scalar_float_opt(vm, pool, "ExpCombatPointsScale", 1.0, WHAT_EARN)?,
-        EXPERIENCE_MISSION => scalar_float_opt(vm, pool, "ExpMissionPointsScale", 1.0, WHAT_EARN)?,
-        _ => 1.0,
-    };
-    let pool_owner = pool_owner_off(vm, pool, WHAT_EARN)?;
-    let pool_class = vm.space.heap.get(pool)?.class;
-    let cur_prop = vm.space.prop(pool_class, "CurrentValue").ok_or_else(|| bad(WHAT_EARN, "pool declares no CurrentValue"))?;
-    let (last_mod_name, last_mod) = if let Some(p) = vm.space.prop(pool_class, "PoolIdleDelayStartTime") {
-        ("PoolIdleDelayStartTime", Some(p))
-    } else {
-        ("LastModifiedTime", vm.space.prop(pool_class, "LastModifiedTime"))
-    };
-    let world_time = if let Some(info) = world_info_off(vm)? {
-        resident(vm, info)?;
-        Some(scalar_float_opt(vm, info, "TimeSeconds", 0.0, WHAT_EARN)?)
-    } else {
-        None
-    };
-
-    let cap: f32 = if let Some(owner) = pool_owner
-        && is_a(vm, owner, "WillowGame.WillowPlayerController")?
-    {
-        resident(vm, owner)?;
-        let max_level = get_max_exp_level_off(vm, owner)?;
-        get_exp_points_required_for_level_off(vm, owner, max_level)? as f32
-    } else {
-        i32::MAX as f32
-    };
-    let cap = finite(WHAT_EARN, "experience cap", cap)?;
-    let mut new_val = current;
-    let mut will_update = false;
-    if current < cap {
-        let delta = finite(WHAT_EARN, "scaled XP delta", (exp as f32) * type_scale * all_scale)?;
-        let raw_next = finite(WHAT_EARN, "new experience total", delta + current)?;
-        new_val = raw_next.clamp(0.0, cap);
-        will_update = new_val > current;
-    }
-
-    let mut gained = 0i32;
-    let before = ow_world::pools::Counters::read(vm);
-    if will_update {
-        gained = trunc_to_i32(WHAT_EARN, "gained experience", finite(WHAT_EARN, "new_val - current", new_val - current)?)?;
-        vm.space
-            .heap
-            .check_write_in(&vm.space.classes, pool, PropAddr::scalar(cur_prop), &[], &Value::Float(new_val))
-            .map_err(|e| bad(WHAT_EARN, e.to_string()))?;
-        if let (Some(lm), Some(t)) = (last_mod, world_time) {
-            match vm.space.classes.decl(lm) {
-                Some(d) if d.array_dim == 1 && matches!(d.kind, PropKind::Float) => {}
-                other => return Err(bad(WHAT_EARN, format!("{last_mod_name} is declared as {other:?}, not a scalar float"))),
-            }
-            vm.space
-                .heap
-                .check_write_in(&vm.space.classes, pool, PropAddr::scalar(lm), &[], &Value::Float(t))
-                .map_err(|e| bad(WHAT_EARN, e.to_string()))?;
-        }
-        vm.space.write(pool, PropAddr::scalar(cur_prop), Value::Float(new_val))?;
-        if let (Some(lm), Some(t)) = (last_mod, world_time) {
-            vm.space.write(pool, PropAddr::scalar(lm), Value::Float(t))?;
+    if plan.will_update {
+        vm.space.write(plan.pool, PropAddr::scalar(plan.cur_prop), Value::Float(plan.new_val))?;
+        if let (Some(lm), Some(t)) = (plan.last_mod, plan.world_time) {
+            vm.space.write(plan.pool, PropAddr::scalar(lm), Value::Float(t))?;
         }
         vm.log.push(HEADLESS_LEVIATHAN_XP_LINE.into());
     }
-    // Local player controller HUD/LCD XP bar update.
-    vm.log.push(HEADLESS_LCD_EXP_LINE.into());
-    notify_exp_earn_observer(vm, wpc, exp, source, exp_type_arg, gained, new_val)
-        .map_err(|e| ow_world::pools::after_counted_writes(vm, before, e))?;
-    Ok(gained)
+    if plan.is_local {
+        // Local player controller HUD/LCD XP bar update only (section 2.4 step 1).
+        vm.log.push(HEADLESS_LCD_EXP_LINE.into());
+    }
+    notify_exp_earn_observer(vm, wpc, exp, source, exp_type_arg, plan.gained, plan.new_val)
+        .map_err(|e| after_xp_marks(vm, before, e))?;
+    Ok(plan.gained)
 }
 
 /// Validates and runs the reconciled `ApplyExpPointsToExpLevel` pool snapshot tail (reconciled #848 @ `081f626` §2.4
@@ -1421,7 +1499,6 @@ pub fn apply_exp_points_to_exp_level_off(vm: &mut Vm, pool: ObjRef, cheated: boo
 
     if (next_at as f32) <= current {
         if next_at >= 1 && exp_level < max_level {
-            require_headless_presentation(vm)?;
             let wpc_obj = vm.space.heap.get(wpc)?;
             let (wpc_class, wpc_state) = (wpc_obj.class, wpc_obj.state);
             match vm.find_loaded_method(wpc_class, "ExpLevelUp", wpc_state) {
@@ -1451,7 +1528,7 @@ pub fn apply_exp_points_to_exp_level_off(vm: &mut Vm, pool: ObjRef, cheated: boo
                     .map_err(|e| bad(WHAT_APPLY, e.to_string()))?;
             }
         }
-        let before = ow_world::pools::Counters::read(vm);
+        let before = XpMarks::read(vm);
         let committed: Result<(), VmError> = (|| {
             let mut did_level_up = false;
             let bound = usize::try_from(max_level.max(0)).unwrap_or(0).saturating_add(1);
@@ -1498,7 +1575,10 @@ pub fn apply_exp_points_to_exp_level_off(vm: &mut Vm, pool: ObjRef, cheated: boo
                     .checked_add(1)
                     .ok_or_else(|| bad(WHAT_APPLY, "PRI.LevelUpCount overflow"))?;
                 vm.space.write(pri, PropAddr::scalar(p), Value::Int(next_count))?;
-                vm.log.push(HEADLESS_LEVEL_REPLICATION_LINE.into());
+                // Sections 5.1 & 7 item 2: the unread post-LevelUpCount notification helper is explicitly NOT covered
+                // by hub ruling 2026-12-04-26; stop immediately with typed NotRead (marked after_partial_writes by
+                // the enclosing tracker), leaving the pool snapshot tail untouched.
+                return Err(NotYet::not_read(POST_LEVEL_UP_NOTIFICATION, RECORD_OFF).into());
             } else {
                 // Reconciled #848 §2.4 step 5: cap/non-positive stop on entry or all-suppressed loop clears
                 // WPC.bSuppressCoopLevelUpDing = false before running the pool snapshot tail.
@@ -1508,12 +1588,12 @@ pub fn apply_exp_points_to_exp_level_off(vm: &mut Vm, pool: ObjRef, cheated: boo
             snapshot_exp_pool_off(vm, pool)?;
             Ok(())
         })();
-        committed.map_err(|e| ow_world::pools::after_counted_writes(vm, before, e))?;
+        committed.map_err(|e| after_xp_marks(vm, before, e))?;
     } else {
         // Clear fitted suppress flag (UNVERIFIED (fitted)), then run the pool snapshot tail.
-        let before = ow_world::pools::Counters::read(vm);
+        let before = XpMarks::read(vm);
         vm.space.write(wpc, PropAddr::scalar(p_suppress), Value::Bool(false))?;
-        snapshot_exp_pool_off(vm, pool).map_err(|e| ow_world::pools::after_counted_writes(vm, before, e))?;
+        snapshot_exp_pool_off(vm, pool).map_err(|e| after_xp_marks(vm, before, e))?;
     }
     Ok(())
 }

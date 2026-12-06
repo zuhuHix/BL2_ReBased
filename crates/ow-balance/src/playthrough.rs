@@ -113,7 +113,43 @@ fn is_class_child_of(space: &ObjectSpace, class: ClassId, path: &str) -> bool {
 }
 
 fn is_skipped(defs: Option<&DefStore>, space: &ObjectSpace, obj: ObjRef, prop: PropId) -> bool {
-    defs.is_some_and(|d| d.is_skipped_or_inherited(space, obj, prop))
+    let Some(defs) = defs else {
+        return false;
+    };
+    let mut cur = Some(obj);
+    for _ in 0..64 {
+        let Some(handle) = cur else {
+            break;
+        };
+        if defs.is_skipped_or_inherited(space, handle, prop) {
+            return true;
+        }
+        cur = space.heap.get(handle).ok().and_then(|e| e.archetype);
+    }
+    false
+}
+
+fn require_resident(
+    space: &ObjectSpace,
+    defs: Option<&DefStore>,
+    obj: ObjRef,
+    what: &str,
+) -> Result<(), BalanceError> {
+    let entry = space.heap.get(obj).map_err(AttrError::from)?;
+    let slotless = space
+        .classes
+        .get_layout(entry.class)
+        .is_some_and(|l| entry.slots.len() < l.slot_count() as usize);
+    let unloaded_or_failed =
+        defs.is_some_and(|d| d.is_unloaded(space, obj) || d.is_failed(space, obj));
+    if unloaded_or_failed || slotless {
+        return Err(NotYet::not_read(
+            format!("{what}: unloaded or slotless object"),
+            RECORD_OFF,
+        )
+        .into());
+    }
+    Ok(())
 }
 
 fn counters(cx: &mut EvalCx<'_>) -> (u64, u64) {
@@ -295,6 +331,324 @@ fn struct_scalar_float(space: &ObjectSpace, v: &Value, name: &str) -> Result<f32
     }
 }
 
+/// Validates `wg` class ancestry (`WillowGame.WillowGlobals`) and `PlayThroughBasedBalanceModifiers` declaration
+/// metadata strictly BEFORE residency or lazy loading.
+fn validate_willow_globals_mods_prop(
+    space: &ObjectSpace,
+    wg: ObjRef,
+    what: &str,
+) -> Result<PropId, BalanceError> {
+    let class = space.heap.get(wg).map_err(AttrError::from)?.class;
+    if !is_class_child_of(space, class, WILLOW_GLOBALS_CLASS) {
+        let path = space
+            .classes
+            .get_layout(class)
+            .map_or("<unknown>", |l| l.path().as_str());
+        return Err(bad(format!(
+            "{what}: globals object is {path}, not a {WILLOW_GLOBALS_CLASS}"
+        )));
+    }
+    let Some(prop) = space.prop(class, "PlayThroughBasedBalanceModifiers") else {
+        return Err(NotYet::not_read(
+            format!("{what}: WillowGlobals declares no PlayThroughBasedBalanceModifiers"),
+            RECORD_OFF,
+        )
+        .into());
+    };
+    match space.classes.decl(prop) {
+        Some(d)
+            if d.array_dim == 1
+                && matches!(
+                    &d.kind,
+                    PropKind::Array(inner)
+                        if matches!(**inner, PropKind::Object { class: elem_cls } if is_class_child_of(space, elem_cls, BALANCE_MODIFIER_CLASS))
+                ) => {}
+        other => {
+            return Err(bad(format!(
+                "WillowGlobals.PlayThroughBasedBalanceModifiers has invalid layout {other:?}"
+            )));
+        }
+    }
+    Ok(prop)
+}
+
+/// Reads slot `slot` from a resident `WillowGlobals.PlayThroughBasedBalanceModifiers`, checking decode skips and
+/// validating `WillowGame.BalanceModifierDefinition` class ancestry BEFORE loading or residency checks on the element.
+fn read_playthrough_modifier_slot(
+    space: &ObjectSpace,
+    defs: Option<&DefStore>,
+    wg: ObjRef,
+    prop: PropId,
+    slot: usize,
+    what: &str,
+) -> Result<Option<ObjRef>, BalanceError> {
+    if is_skipped(defs, space, wg, prop) {
+        return Err(NotYet::layer_absent(
+            format!("{what}: WillowGlobals.PlayThroughBasedBalanceModifiers was skipped during decode"),
+            "ow-defs",
+            RECORD_OFF,
+        )
+        .into());
+    }
+    let val = space
+        .read(wg, PropAddr::scalar(prop))
+        .map_err(AttrError::from)?;
+    let Some(elems) = val.elements() else {
+        return Err(bad(format!(
+            "WillowGlobals.PlayThroughBasedBalanceModifiers holds {}, not an array",
+            val.kind_name()
+        )));
+    };
+    if elems.is_empty() {
+        return Err(NotYet::not_read(
+            format!("{what}: WillowGlobals.PlayThroughBasedBalanceModifiers is empty (unpopulated)"),
+            RECORD_OFF,
+        )
+        .into());
+    }
+    let selected = match elems.get(slot) {
+        None | Some(Value::Object(None)) => None,
+        Some(Value::Object(Some(obj))) => Some(*obj),
+        Some(other) => {
+            return Err(bad(format!(
+                "WillowGlobals.PlayThroughBasedBalanceModifiers[{slot}] holds {}, not an object",
+                other.kind_name()
+            )));
+        }
+    };
+    if let Some(bm) = selected {
+        let bm_class = space.heap.get(bm).map_err(AttrError::from)?.class;
+        if !is_class_child_of(space, bm_class, BALANCE_MODIFIER_CLASS) {
+            let path = space
+                .classes
+                .get_layout(bm_class)
+                .map_or("<unknown>", |l| l.path().as_str());
+            return Err(bad(format!(
+                "WillowGlobals.PlayThroughBasedBalanceModifiers[{slot}] is {path}, not a {BALANCE_MODIFIER_CLASS}"
+            )));
+        }
+    }
+    Ok(selected)
+}
+
+fn read_uvhm_multiplier(
+    space: &ObjectSpace,
+    defs: Option<&DefStore>,
+    bm: ObjRef,
+    kind: XpKind,
+    player_level: i32,
+    what: &str,
+) -> Result<f32, BalanceError> {
+    let class = space.heap.get(bm).map_err(AttrError::from)?.class;
+    let Some(prop) = space.prop(class, "BalanceModifiers") else {
+        return Err(NotYet::not_read(
+            format!("{what}: BalanceModifierDefinition declares no BalanceModifiers"),
+            RECORD_OFF,
+        )
+        .into());
+    };
+    if is_skipped(defs, space, bm, prop) {
+        return Err(NotYet::layer_absent(
+            format!("{what}: BalanceModifierDefinition.BalanceModifiers was skipped during decode"),
+            "ow-defs",
+            RECORD_OFF,
+        )
+        .into());
+    }
+    let entry_st = match space.classes.decl(prop) {
+        Some(d) if d.array_dim == 1 => match &d.kind {
+            PropKind::Array(inner) => match **inner {
+                PropKind::Struct(st) => st,
+                _ => {
+                    return Err(bad(format!(
+                        "BalanceModifierDefinition.BalanceModifiers has invalid layout {:?}",
+                        Some(d)
+                    )));
+                }
+            },
+            _ => {
+                return Err(bad(format!(
+                    "BalanceModifierDefinition.BalanceModifiers has invalid layout {:?}",
+                    Some(d)
+                )));
+            }
+        },
+        other => {
+            return Err(bad(format!(
+                "BalanceModifierDefinition.BalanceModifiers has invalid layout {other:?}"
+            )));
+        }
+    };
+    let mult_field = match kind {
+        XpKind::Combat => "XPGainedFromCombatMultiplier",
+        XpKind::Quests => "XPGainedFromQuestsMultiplier",
+    };
+    validate_balance_mod_struct(space, entry_st, mult_field)?;
+    let val = space
+        .read(bm, PropAddr::scalar(prop))
+        .map_err(AttrError::from)?;
+    let Some(entries) = val.elements() else {
+        return Err(bad(format!(
+            "BalanceModifierDefinition.BalanceModifiers holds {}, not an array",
+            val.kind_name()
+        )));
+    };
+    for entry in entries.iter().rev() {
+        let min_level = struct_scalar_level(space, entry, "MinEffectiveLevel")?;
+        if min_level <= player_level {
+            return struct_scalar_float(space, entry, mult_field);
+        }
+    }
+    Ok(1.0)
+}
+
+fn read_earlier_pt_multiplier(
+    space: &ObjectSpace,
+    defs: Option<&DefStore>,
+    bm: ObjRef,
+    idx: usize,
+    what: &str,
+) -> Result<f32, BalanceError> {
+    let class = space.heap.get(bm).map_err(AttrError::from)?.class;
+    let Some(prop) = space.prop(
+        class,
+        "ModifierToXPGainedTowardsNewLevelsInEarlierPlaythroughs",
+    ) else {
+        return Err(NotYet::not_read(
+            format!(
+                "{what}: BalanceModifierDefinition declares no ModifierToXPGainedTowardsNewLevelsInEarlierPlaythroughs"
+            ),
+            RECORD_OFF,
+        )
+        .into());
+    };
+    if is_skipped(defs, space, bm, prop) {
+        return Err(NotYet::layer_absent(
+            format!(
+                "{what}: BalanceModifierDefinition.ModifierToXPGainedTowardsNewLevelsInEarlierPlaythroughs was skipped during decode"
+            ),
+            "ow-defs",
+            RECORD_OFF,
+        )
+        .into());
+    }
+    match space.classes.decl(prop) {
+        Some(d) if d.array_dim > 1 && matches!(d.kind, PropKind::Float) => {
+            if idx >= usize::try_from(d.array_dim).unwrap_or(0) {
+                return Err(NotYet::not_read(
+                    format!(
+                        "{what}: ModifierToXPGainedTowardsNewLevelsInEarlierPlaythroughs[{idx}] is out of bounds"
+                    ),
+                    RECORD_OFF,
+                )
+                .into());
+            }
+            match space
+                .read(bm, PropAddr::element(prop, idx as u32))
+                .map_err(AttrError::from)?
+            {
+                Value::Float(f) => {
+                    finite("ModifierToXPGainedTowardsNewLevelsInEarlierPlaythroughs", *f)
+                }
+                other => Err(bad(format!(
+                    "ModifierToXPGainedTowardsNewLevelsInEarlierPlaythroughs[{idx}] holds {}, not a float",
+                    other.kind_name()
+                ))),
+            }
+        }
+        Some(d)
+            if d.array_dim == 1
+                && matches!(
+                    &d.kind,
+                    PropKind::Array(inner) if matches!(**inner, PropKind::Float)
+                ) =>
+        {
+            let v = space
+                .read(bm, PropAddr::scalar(prop))
+                .map_err(AttrError::from)?;
+            let Some(elems) = v.elements() else {
+                return Err(bad(format!(
+                    "ModifierToXPGainedTowardsNewLevelsInEarlierPlaythroughs holds {}, not an array",
+                    v.kind_name()
+                )));
+            };
+            match elems.get(idx) {
+                Some(Value::Float(f)) => {
+                    finite("ModifierToXPGainedTowardsNewLevelsInEarlierPlaythroughs", *f)
+                }
+                Some(other) => Err(bad(format!(
+                    "ModifierToXPGainedTowardsNewLevelsInEarlierPlaythroughs[{idx}] holds {}, not a float",
+                    other.kind_name()
+                ))),
+                None => Err(NotYet::not_read(
+                    format!(
+                        "{what}: ModifierToXPGainedTowardsNewLevelsInEarlierPlaythroughs[{idx}] is missing"
+                    ),
+                    RECORD_OFF,
+                )
+                .into()),
+            }
+        }
+        other => Err(bad(format!(
+            "ModifierToXPGainedTowardsNewLevelsInEarlierPlaythroughs has invalid layout {other:?}"
+        ))),
+    }
+}
+
+/// Load-free, write-free Off lookup of the playthrough XP multiplier sharing [`playthrough_modifier`] and
+/// [`xp_multiplier`]'s class-ancestry, layout, and `DefStore::is_skipped_or_inherited` checks.
+///
+/// Validates class ancestry (`WillowGame.WillowGlobals` and `WillowGame.BalanceModifierDefinition`) strictly BEFORE
+/// residency so wrong-class handles refuse as bad data rather than `NotRead`. Accepts any non-negative 0-based
+/// playthrough index `pt` (negative `pt` refuses as bad data). **UNVERIFIED** in the running game.
+pub fn xp_multiplier_resident_off(
+    space: &ObjectSpace,
+    defs: Option<&DefStore>,
+    willow_globals: Option<ObjRef>,
+    kind: XpKind,
+    pt: i32,
+    player_level: i32,
+    what: &str,
+) -> Result<f32, BalanceError> {
+    if pt < 0 {
+        return Err(bad(format!("CurrentPlaythrough ({pt}) is negative")));
+    }
+    if pt <= 1 && player_level < EARLIER_PLAYTHROUGH_LEVEL {
+        return Ok(1.0);
+    }
+    let Some(wg) = willow_globals else {
+        return Err(NotYet::not_read(
+            format!("{what}: WillowGlobals is absent for playthrough {pt} / level {player_level} XP modifier"),
+            RECORD_OFF,
+        )
+        .into());
+    };
+    let prop = validate_willow_globals_mods_prop(space, wg, what)?;
+    require_resident(space, defs, wg, what)?;
+    if pt >= 2 {
+        let slot = pt as usize;
+        let Some(bm) = read_playthrough_modifier_slot(space, defs, wg, prop, slot, what)? else {
+            return Err(NotYet::not_read(
+                format!("{what}: PlayThroughBasedBalanceModifiers[{slot}] is absent or None (unpopulated)"),
+                RECORD_OFF,
+            )
+            .into());
+        };
+        require_resident(space, defs, bm, what)?;
+        read_uvhm_multiplier(space, defs, bm, kind, player_level, what)
+    } else {
+        let Some(bm) = read_playthrough_modifier_slot(space, defs, wg, prop, 2, what)? else {
+            return Err(NotYet::not_read(
+                format!("{what}: PlayThroughBasedBalanceModifiers[2] is absent or None for over-50 attenuation"),
+                RECORD_OFF,
+            )
+            .into());
+        };
+        require_resident(space, defs, bm, what)?;
+        read_earlier_pt_multiplier(space, defs, bm, pt as usize, what)
+    }
+}
+
 /// The `PlayThroughBasedBalanceModifiers` entry (a `BalanceModifierDefinition`) of playthrough `pt`, read from the
 /// world's `WillowGlobals` object at 0-based slot `pt.index()` (populated at `PlaythroughToBalance - 1`: Normal = 1 ->
 /// 0, TVHM = 2 -> 1, UVHM = 3 -> 2; `NATIVE_KILL_XP_AND_MAYA_RESOLVERS.md` section 2.3, **UNVERIFIED** in game).
@@ -334,92 +688,20 @@ pub fn playthrough_modifier(
         // strictly BEFORE calling `ensure_loaded` so malformed/lookalike handles never trigger a lazy load.
         let prop = {
             let WorldParts { space, .. } = cx.world.parts();
-            let class = space.heap.get(wg).map_err(AttrError::from)?.class;
-            if !is_class_child_of(space, class, WILLOW_GLOBALS_CLASS) {
-                let path = space
-                    .classes
-                    .get_layout(class)
-                    .map_or("<unknown>", |l| l.path().as_str());
-                return Err(bad(format!(
-                    "playthrough_modifier: globals object is {path}, not a {WILLOW_GLOBALS_CLASS}"
-                )));
-            }
-            let Some(prop) = space.prop(class, "PlayThroughBasedBalanceModifiers") else {
-                return Err(NotYet::not_read(
-                    "playthrough_modifier: WillowGlobals declares no PlayThroughBasedBalanceModifiers",
-                    RECORD_OFF,
-                )
-                .into());
-            };
-            match space.classes.decl(prop) {
-                Some(d)
-                    if d.array_dim == 1
-                        && matches!(
-                            &d.kind,
-                            PropKind::Array(inner)
-                                if matches!(**inner, PropKind::Object { class: elem_cls } if is_class_child_of(space, elem_cls, BALANCE_MODIFIER_CLASS))
-                        ) => {}
-                other => {
-                    return Err(bad(format!(
-                        "WillowGlobals.PlayThroughBasedBalanceModifiers has invalid layout {other:?}"
-                    )));
-                }
-            }
-            prop
+            validate_willow_globals_mods_prop(space, wg, "playthrough_modifier")?
         };
         ensure_loaded(cx, wg)?;
 
         let bm = {
             let WorldParts { space, defs, .. } = cx.world.parts();
-            if is_skipped(defs.as_deref(), space, wg, prop) {
-                return Err(NotYet::layer_absent(
-                    "playthrough_modifier: WillowGlobals.PlayThroughBasedBalanceModifiers was skipped during decode",
-                    "ow-defs",
-                    RECORD_OFF,
-                )
-                .into());
-            }
-            let val = space
-                .read(wg, PropAddr::scalar(prop))
-                .map_err(AttrError::from)?;
-            let Some(elems) = val.elements() else {
-                return Err(bad(format!(
-                    "WillowGlobals.PlayThroughBasedBalanceModifiers holds {}, not an array",
-                    val.kind_name()
-                )));
-            };
-            if elems.is_empty() {
-                return Err(NotYet::not_read(
-                    "playthrough_modifier: WillowGlobals.PlayThroughBasedBalanceModifiers is empty (unpopulated)",
-                    RECORD_OFF,
-                )
-                .into());
-            }
-            let slot = usize::from(pt.index());
-            let selected = match elems.get(slot) {
-                None | Some(Value::Object(None)) => None,
-                Some(Value::Object(Some(obj))) => Some(*obj),
-                Some(other) => {
-                    return Err(bad(format!(
-                        "WillowGlobals.PlayThroughBasedBalanceModifiers[{slot}] holds {}, not an object",
-                        other.kind_name()
-                    )));
-                }
-            };
-            // Validate BalanceModifierDefinition class ancestry BEFORE calling `ensure_loaded` on the selected handle.
-            if let Some(bm) = selected {
-                let bm_class = space.heap.get(bm).map_err(AttrError::from)?.class;
-                if !is_class_child_of(space, bm_class, BALANCE_MODIFIER_CLASS) {
-                    let path = space
-                        .classes
-                        .get_layout(bm_class)
-                        .map_or("<unknown>", |l| l.path().as_str());
-                    return Err(bad(format!(
-                        "WillowGlobals.PlayThroughBasedBalanceModifiers[{slot}] is {path}, not a {BALANCE_MODIFIER_CLASS}"
-                    )));
-                }
-            }
-            selected
+            read_playthrough_modifier_slot(
+                space,
+                defs.as_deref(),
+                wg,
+                prop,
+                usize::from(pt.index()),
+                "playthrough_modifier",
+            )?
         };
 
         if let Some(bm) = bm {
@@ -496,67 +778,14 @@ pub fn xp_multiplier(
                 .into());
             };
             let WorldParts { space, defs, .. } = cx.world.parts();
-            let class = space.heap.get(bm).map_err(AttrError::from)?.class;
-            let Some(prop) = space.prop(class, "BalanceModifiers") else {
-                return Err(NotYet::not_read(
-                    "xp_multiplier: BalanceModifierDefinition declares no BalanceModifiers",
-                    RECORD_OFF,
-                )
-                .into());
-            };
-            if is_skipped(defs.as_deref(), space, bm, prop) {
-                return Err(NotYet::layer_absent(
-                    "xp_multiplier: BalanceModifierDefinition.BalanceModifiers was skipped during decode",
-                    "ow-defs",
-                    RECORD_OFF,
-                )
-                .into());
-            }
-            let entry_st = match space.classes.decl(prop) {
-                Some(d) if d.array_dim == 1 => match &d.kind {
-                    PropKind::Array(inner) => match **inner {
-                        PropKind::Struct(st) => st,
-                        _ => {
-                            return Err(bad(format!(
-                                "BalanceModifierDefinition.BalanceModifiers has invalid layout {:?}",
-                                Some(d)
-                            )));
-                        }
-                    },
-                    _ => {
-                        return Err(bad(format!(
-                            "BalanceModifierDefinition.BalanceModifiers has invalid layout {:?}",
-                            Some(d)
-                        )));
-                    }
-                },
-                other => {
-                    return Err(bad(format!(
-                        "BalanceModifierDefinition.BalanceModifiers has invalid layout {other:?}"
-                    )));
-                }
-            };
-            let mult_field = match kind {
-                XpKind::Combat => "XPGainedFromCombatMultiplier",
-                XpKind::Quests => "XPGainedFromQuestsMultiplier",
-            };
-            validate_balance_mod_struct(space, entry_st, mult_field)?;
-            let val = space
-                .read(bm, PropAddr::scalar(prop))
-                .map_err(AttrError::from)?;
-            let Some(entries) = val.elements() else {
-                return Err(bad(format!(
-                    "BalanceModifierDefinition.BalanceModifiers holds {}, not an array",
-                    val.kind_name()
-                )));
-            };
-            for entry in entries.iter().rev() {
-                let min_level = struct_scalar_level(space, entry, "MinEffectiveLevel")?;
-                if min_level <= player_level.get() {
-                    return struct_scalar_float(space, entry, mult_field);
-                }
-            }
-            Ok(1.0)
+            read_uvhm_multiplier(
+                space,
+                defs.as_deref(),
+                bm,
+                kind,
+                player_level.get(),
+                "xp_multiplier",
+            )
         } else {
             // pt == 0 || pt == 1 with player_level >= 50: over-50 attenuation from PlayThroughBasedBalanceModifiers[2].
             let Some(bm) = playthrough_modifier(cx, Playthrough::UVHM)? else {
@@ -567,87 +796,13 @@ pub fn xp_multiplier(
                 .into());
             };
             let WorldParts { space, defs, .. } = cx.world.parts();
-            let class = space.heap.get(bm).map_err(AttrError::from)?.class;
-            let Some(prop) = space.prop(
-                class,
-                "ModifierToXPGainedTowardsNewLevelsInEarlierPlaythroughs",
-            ) else {
-                return Err(NotYet::not_read(
-                    "xp_multiplier: BalanceModifierDefinition declares no ModifierToXPGainedTowardsNewLevelsInEarlierPlaythroughs",
-                    RECORD_OFF,
-                )
-                .into());
-            };
-            if is_skipped(defs.as_deref(), space, bm, prop) {
-                return Err(NotYet::layer_absent(
-                    "xp_multiplier: BalanceModifierDefinition.ModifierToXPGainedTowardsNewLevelsInEarlierPlaythroughs was skipped during decode",
-                    "ow-defs",
-                    RECORD_OFF,
-                )
-                .into());
-            }
-            let idx = usize::from(pt.index());
-            match space.classes.decl(prop) {
-                Some(d) if d.array_dim > 1 && matches!(d.kind, PropKind::Float) => {
-                    if idx >= usize::try_from(d.array_dim).unwrap_or(0) {
-                        return Err(NotYet::not_read(
-                            format!(
-                                "xp_multiplier: ModifierToXPGainedTowardsNewLevelsInEarlierPlaythroughs[{idx}] is out of bounds"
-                            ),
-                            RECORD_OFF,
-                        )
-                        .into());
-                    }
-                    match space
-                        .read(bm, PropAddr::element(prop, u32::from(pt.index())))
-                        .map_err(AttrError::from)?
-                    {
-                        Value::Float(f) => {
-                            finite("ModifierToXPGainedTowardsNewLevelsInEarlierPlaythroughs", *f)
-                        }
-                        other => Err(bad(format!(
-                            "ModifierToXPGainedTowardsNewLevelsInEarlierPlaythroughs[{idx}] holds {}, not a float",
-                            other.kind_name()
-                        ))),
-                    }
-                }
-                Some(d)
-                    if d.array_dim == 1
-                        && matches!(
-                            &d.kind,
-                            PropKind::Array(inner) if matches!(**inner, PropKind::Float)
-                        ) =>
-                {
-                    let v = space
-                        .read(bm, PropAddr::scalar(prop))
-                        .map_err(AttrError::from)?;
-                    let Some(elems) = v.elements() else {
-                        return Err(bad(format!(
-                            "ModifierToXPGainedTowardsNewLevelsInEarlierPlaythroughs holds {}, not an array",
-                            v.kind_name()
-                        )));
-                    };
-                    match elems.get(idx) {
-                        Some(Value::Float(f)) => {
-                            finite("ModifierToXPGainedTowardsNewLevelsInEarlierPlaythroughs", *f)
-                        }
-                        Some(other) => Err(bad(format!(
-                            "ModifierToXPGainedTowardsNewLevelsInEarlierPlaythroughs[{idx}] holds {}, not a float",
-                            other.kind_name()
-                        ))),
-                        None => Err(NotYet::not_read(
-                            format!(
-                                "xp_multiplier: ModifierToXPGainedTowardsNewLevelsInEarlierPlaythroughs[{idx}] is missing"
-                            ),
-                            RECORD_OFF,
-                        )
-                        .into()),
-                    }
-                }
-                other => Err(bad(format!(
-                    "ModifierToXPGainedTowardsNewLevelsInEarlierPlaythroughs has invalid layout {other:?}"
-                ))),
-            }
+            read_earlier_pt_multiplier(
+                space,
+                defs.as_deref(),
+                bm,
+                usize::from(pt.index()),
+                "xp_multiplier",
+            )
         }
     })
 }
