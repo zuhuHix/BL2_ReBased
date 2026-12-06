@@ -669,6 +669,24 @@ outer (matching only top-level objects with absent `Outer`, else exact no-op), q
 parameter shapes as `VmError::Script`. Zero code changed, so no measured number moved. UNVERIFIED in game. Decision
 `2026-12-05-65`.
 
+**ANALYST-PARTICLE-ACTIVATION-GAPS (2026-12-05, pc-hummer, docs only, on docs/native-particle-activation-gaps from
+main 36afe7232):** AI-assisted (Antigravity). `NATIVE_PARTICLE_ACTIVATION_GAPS.md` analyzes the 14 listed `NotRead`
+stops in `crates/ow-inventory/src/attach_mesh/particle_activation.rs` (docs-only; runtime refusals remain on `main`
+until an implementer PR lands; `ParityMode::Reference` remains unbound): (1) `StopAudio` `LoopingAkPlayingInfo` playing
+test requires both `SourceComponent != None` and `AkPlayingId != 0` before querying the audio component (retiring
+`LOOPING_UNREAD`; either half alone is not playing, `StopLoopingAudioEvent` only posts when playing, and `destroyed`
+skips reading `Template`); (2) `SetTemplate` PhysX swap calls single-hop `EffectiveParticleSystemAfterPhysXMutator()`
+against `EngineObject.PhysXLevel` (0, 1, or 2, reusing `ow-world`'s `physx_level`; `LayerAbsent` when `EngineObject` is
+absent); (3) `ConditionalUpdateComponent` (`bAttached && bNeedsReattach`), `BeginDeferredReattach` /
+`BeginDeferredUpdateTransform` owned static/tick-disabled update (excluding `destroyed` and template/CDO owners),
+ownerless `BeginDeferredReattach` (no-op when `!bAttached && !destroyed` even with non-zero `Scene`), and
+`ParticleSystemComponent.UpdateTransform` (no-op when `!bIsActive`) are specified as behavioral contracts and
+reclassified to `NotPorted` where unported; (4) unloaded/failed/stand-in residency guards reclassify to `NotPorted`, and
+missing `ParticleEngineFlags` reclassifies to `LayerAbsent` (with all nine engine session/render settings and
+`ParticleSystemLODMethod` / `EDetailMode` enum values verified); (5) `SetTemplate(None)` and `ActivateSystem` with
+`Template == None` are specified in full. No code changed, so no measured number moved. UNVERIFIED in game. Decision
+`2026-12-05-68`.
+
 **ANALYST-ADD-HIT-LOCATION (2026-12-05, pc-hummer, docs only, on docs/native-add-hit-location from main ef0b55b3):**
 AI-assisted (Antigravity). NATIVE_ADD_HIT_LOCATION.md supplies clean-room evidence for follow-up Off implementations on
 the final tails of Links 3/5 and Link 14: (1) `WillowAIPawn.AddHitLocation(vector)` resolves the root
