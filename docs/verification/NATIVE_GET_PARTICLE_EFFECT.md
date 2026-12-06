@@ -161,6 +161,7 @@ that both `EffectCollectionDefinition.GetParticleEffect` and `FlagExpressionEval
 `LoadObject` calls in native (`FlagExpressionEvaluator.Evaluate` walks `FlagChain` / `FlagDefinition` / `TimeSeconds`
 with `FlagChainOperator` short-circuiting per `NATIVE_FLAG_EXPRESSION_EVALUATE.md`); the 5 pure residency/code-load
 guards in `equip/particle_effect.rs` reclassify to `LayerAbsent`, while `particle_effect.rs:222`
-(`EVALUATOR_CHILDREN_NOT_PROVEN`) requires transitive residency and loaded-code preflight over reachable flag-chain
-definitions, nested evaluators, resolvers, and context flag providers before reclassification (analysis complete; runtime
-refusals remain on `main` awaiting implementation, `UNVERIFIED` in game).
+(`EVALUATOR_CHILDREN_NOT_PROVEN`) requires transitive residency and loaded-code preflight covering reachable flag-chain
+definitions, nested evaluators, context-resolver output objects, `ObjectFunctionFlagValueResolver` `FunctionCall` class
+code, and context flag providers — retaining the refusal wherever load-freedom cannot be established (analysis complete;
+runtime refusals remain on `main` awaiting implementation, `UNVERIFIED` in game).

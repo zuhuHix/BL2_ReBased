@@ -21,18 +21,22 @@ complete; runtime refusals remain on `main` awaiting Off implementer lanes), doc
      `ParentAnimComponent` cleanup per `NATIVE_L5_LOOT_TOSS_AND_PICKUP_SPAWN.md` section 4.5 (or refuses nested skeletal
      detach write-free with `LayerAbsent("scene detach")`), clears `bAttached`, prior `Owner`, and `Scene`, then
      proceeds with the attach.
-2. **Immediate component updates vs deferred reattach and deferred transform updates (`component_setters.rs:163, 176, 271`, `particle_activation.rs:362, 365, 509, 513, 523, 525, 621`, `pickup_rb.rs:245, 252`):**
+2. **Immediate component/activation updates vs deferred reattach and deferred transform updates (`component_setters.rs:163, 176, 271`, `particle_activation.rs:362, 365, 509, 513, 523, 525, 621`, `pickup_rb.rs:245, 252`):**
    - Immediate `conditional_update` reattach stops (`particle_activation.rs:362, 365`) run whenever an attached
-     component has `bNeedsReattach` set, regardless of owner tick flags (clearing `bNeedsReattach` and
-     `bNeedsUpdateTransform` under `HeadlessPresentation` or refusing with `LayerAbsent("scene/render layer")`).
+     component has `bNeedsReattach` set, regardless of owner tick flags (both current callers pass an existing `Owner`,
+     so `L365` is unreachable through them); separately, `particle_activation.rs:621` is `ActivateSystem`'s later
+     ownerless transform update (reached only when attached and previously deactivated, distinct from
+     `BeginDeferredUpdateTransform` at `L525`).
    - Strictly on the deferred paths (`component_setters.rs:163`, `particle_activation.rs:509, 523`, `pickup_rb.rs:245`),
      both `BeginDeferredReattach` (`REATTACH_OWNER`) and `BeginDeferredUpdateTransform` (`C2`) invoke
      `Owner.ForceUpdateComponents(false)` whenever `Owner` is static (`bStatic`) or has ticking disabled
      (`bTickIsDisabled`) while remaining live and non-template (neither marked `bDeleteMe`, pending kill, nor a template
      object), walking `Owner.Components` to clear `bNeedsReattach` and `bNeedsUpdateTransform` and refresh proxies.
-   - Ownerless deferred reattach (`REATTACH_SCENE` with non-zero `Scene`) performs a scoped proxy detach and immediate
-     reattach with zero gameplay writes; ownerless attached transform updates (`D`) refresh bounds/transforms and clear
-     `bNeedsUpdateTransform`. Both are pure scene/render layer boundaries (`LayerAbsent` or `HeadlessPresentation`).
+   - Ownerless deferred reattach (`REATTACH_SCENE` with non-zero `Scene`, `component_setters.rs:176`,
+     `particle_activation.rs:513`, `pickup_rb.rs:252`) performs a scoped proxy detach and immediate reattach with zero
+     gameplay writes; ownerless attached `BeginDeferredUpdateTransform` (`D`, `component_setters.rs:271`,
+     `particle_activation.rs:525`) refreshes bounds/transforms and clears `bNeedsUpdateTransform`. Both are pure
+     scene/render layer boundaries (`LayerAbsent` or `HeadlessPresentation`).
 3. **`ParticleSystemComponent` branches (`particle_activation.rs:423, 450, 703, 756`):**
    - `LOOPING_UNREAD`: `StopAudio` requires a non-null `SourceComponent`, a non-zero `AkPlayingId`, and an active
      playback confirmation from `SourceComponent.IsPlaying`, so a zero `AkPlayingId` is immediately treated as not
@@ -72,8 +76,9 @@ complete; runtime refusals remain on `main` awaiting Off implementer lanes), doc
      `FlagExpressionEvaluator.Evaluate` (`FlagChain` / `FlagDefinition` / `TimeSeconds`, `NATIVE_FLAG_EXPRESSION_EVALUATE.md`).
    - Reclassify the 16 pure residency/harness guards from `NotRead` to `LayerAbsent("ow-defs")` / harness setup; for
      `particle_effect.rs:222`, require transitive residency and loaded-code preflight over reachable `FlagChain`
-     definitions, nested `EvaluationExpression` evaluators, resolvers, `TimeSeconds` operands, and context flag-provider
-     objects before reclassifying to `LayerAbsent("ow-defs")`.
+     definitions, nested `EvaluationExpression` evaluators, resolvers (including objects returned by context resolvers),
+     `ObjectFunctionFlagValueResolver`'s `FunctionCall` class code, `TimeSeconds` operands, and context flag-provider
+     objects, retaining the write-free refusal wherever load-freedom cannot be established.
 
 ### Verification
 
