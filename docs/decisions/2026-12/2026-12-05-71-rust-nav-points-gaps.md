@@ -8,8 +8,8 @@ UNVERIFIED in the running game** until confirmed via `bl-sdk`.
 
 ### Decision
 
-Close all 7 remaining `NotRead` stops in `crates/ow-world/src/world/nav_points.rs` in `ParityMode::Off`, leaving
-**zero `NotRead` stops** in `nav_points.rs`, while keeping `ParityMode::Reference` unbound and `0 native_shadows()`:
+Close all 7 remaining rule-gap `NotRead` stops in `crates/ow-world/src/world/nav_points.rs` in `ParityMode::Off`, while
+keeping `ParityMode::Reference` unbound and `0 native_shadows()`:
 
 1. **Unfiltered fast path (`NONE_BASE` retired):** `BaseClass == None` (or `Engine.NavigationPoint`) yields every
    entry in `WorldInfo.NavigationPointList` in list order; any other `BaseClass` filters by `is_child_of(class,
@@ -20,12 +20,16 @@ Close all 7 remaining `NotRead` stops in `crates/ow-world/src/world/nav_points.r
      and unplaced live `NavigationPoint`s linked in `NavigationPointList` are visited.
    - Removed all `bDeleteMe`, `bPendingDelete`, and heap `destroyed` refusals: entries linked in `NavigationPointList`
      are kept in the walk regardless of deletion flags.
-3. **Corrupt list invariants and residency boundaries (`LOOP`, dangling `UNPLACED`, `NOT_A_POINT` retired):**
-   - Cycles (tracked via `DetSet`), dangling handles (`!space.heap.contains(o)`), non-`NavigationPoint` entries, and
-     missing or non-scalar/wrong-kind `NavigationPointList`/`nextNavigationPoint` declarations (`PropKind::Object`,
+3. **Corrupt list invariants, residency, and skipped-decode boundaries (`LOOP`, dangling `UNPLACED`, `NOT_A_POINT` retired):**
+   - Cycles (tracked via `DetSet`), dangling handles (`!space.heap.contains(o)`), non-`NavigationPoint` entries
+     (checked before residency, with unloaded/undefined class stubs returning `NotYet { NotPorted }`), and missing or
+     non-scalar/wrong-kind `NavigationPointList`/`nextNavigationPoint` declarations (`PropKind::Object`,
      `array_dim == 1`) return `VmError::Script` before yielding anything or modifying the cursor.
    - Unloaded or failed `DefStore` handles and short/slotless stand-ins on `WorldInfo` or any visited list node return
      `NotYet { NotPorted }` (write-free and load-free) before yielding anything.
+   - Skipped-on-decode `NavigationPointList` / `nextNavigationPoint` tags (direct or inherited via
+     `DefStore::is_skipped_or_inherited`) refuse write-free with `NotYet { NotRead }` instead of silently returning
+     `None`.
 
 ### Verification
 

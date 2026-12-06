@@ -507,3 +507,108 @@ fn reference_leaves_the_iterator_unbound() {
     let r = x.walk(Some("PlayerStart"));
     assert!(matches!(&r, Err(VmError::UnboundNative(k)) if k == super::KEY), "the stub policy refuses: {r:?}");
 }
+
+/// Pre-Sol hardening: direct and inherited skipped `NavigationPointList` / `nextNavigationPoint` tags refuse
+/// write-free with `NotRead`, ancestry runs before residency, and undefined class stubs refuse with `NotPorted`.
+#[test]
+fn skipped_list_fields_and_ancestry_before_residency_with_class_stub() {
+    use ow_package::testkit::{Export, ints};
+
+    let dir = std::env::temp_dir().join(format!(
+        "ow-nav-skip-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let engine = {
+        let mut t = ScriptToy::with_imports(&["Class", "ObjectProperty"]);
+        let object = t.class("Object", 0);
+        let actor = t.class("Actor", object);
+        let nav = t.class("NavigationPoint", actor);
+        t.prop("Object", nav, "nextNavigationPoint", 0, nav);
+        let wi = t.class("WorldInfo", actor);
+        t.prop("Object", wi, "NavigationPointList", 0, nav);
+
+        // 1. Direct skip on WorldInfo.NavigationPointList.
+        let mut body_wi = ints(&[0]);
+        body_wi.extend(t.p.tag("NavigationPointList", "ObjectProperty", &[0x01]));
+        body_wi.extend_from_slice(&t.none);
+        t.p.add_export(wi, "WI_SkippedList", body_wi);
+
+        // 2. Inherited archetype skip on NavigationPoint.nextNavigationPoint.
+        let mut body_nav_base = ints(&[0]);
+        body_nav_base.extend(t.p.tag("nextNavigationPoint", "ObjectProperty", &[0x01]));
+        body_nav_base.extend_from_slice(&t.none);
+        let base_idx = t.p.add_export(nav, "Nav_SkippedNext", body_nav_base);
+        let mut body_nav_child = ints(&[0]);
+        body_nav_child.extend_from_slice(&t.none);
+        let mut exp_child = Export::new(nav, "Nav_InheritedSkippedNext", body_nav_child);
+        exp_child.archetype = base_idx;
+        t.p.add_export_with(exp_child);
+
+        t.build()
+    };
+
+    let defs = DefStore::from_synthetic(
+        &dir,
+        &[("Engine.upk", engine.as_slice())],
+        IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+    )
+    .unwrap();
+    let mut vm = Vm::new(ObjectSpace::new(), defs, Rc::new(AttributeSystem::new_empty()), ParityMode::Off);
+    let wi_cls = vm.find_class("Engine.WorldInfo").unwrap();
+    let _ = vm.find_class("Engine.NavigationPoint").unwrap();
+
+    let wi_skip = vm.defs.find(&mut vm.space, &ObjectPath::parse("Engine.WI_SkippedList").unwrap()).unwrap().unwrap();
+    let nav_inh = vm
+        .defs
+        .find(&mut vm.space, &ObjectPath::parse("Engine.Nav_InheritedSkippedNext").unwrap())
+        .unwrap()
+        .unwrap();
+
+    // 1. Direct skipped NavigationPointList -> NotRead, 0 writes.
+    let before1 = vm.space.heap.committed_writes();
+    match super::navigation_points_in(&vm.space, Some(&vm.defs), wi_skip) {
+        Err(VmError::NotYet(n)) => {
+            assert_eq!(n.missing, Missing::NotRead, "{n:?}");
+            assert!(n.what.contains("NavigationPointList"), "{n:?}");
+        }
+        other => panic!("expected NotRead on skipped NavigationPointList, got {other:?}"),
+    }
+    assert_eq!(vm.space.heap.committed_writes(), before1);
+
+    // 2. Inherited skipped nextNavigationPoint -> NotRead, 0 writes.
+    let wi_clean = vm.instantiate(wi_cls, "WI_Clean").unwrap();
+    let p_list = vm.space.prop(wi_cls, "NavigationPointList").unwrap();
+    vm.space.write(wi_clean, PropAddr::scalar(p_list), Value::Object(Some(nav_inh))).unwrap();
+    let before2 = vm.space.heap.committed_writes();
+    match super::navigation_points_in(&vm.space, Some(&vm.defs), wi_clean) {
+        Err(VmError::NotYet(n)) => {
+            assert_eq!(n.missing, Missing::NotRead, "{n:?}");
+            assert!(n.what.contains("nextNavigationPoint"), "{n:?}");
+        }
+        other => panic!("expected NotRead on inherited skipped nextNavigationPoint, got {other:?}"),
+    }
+    assert_eq!(vm.space.heap.committed_writes(), before2);
+
+    // 3. Ancestry before residency (slotless non-NavigationPoint -> Script) & undefined class stub -> NotPorted.
+    let mut x = fixture();
+    let prop_cls = x.vm.find_class("Engine.Prop").unwrap();
+    let slotless_prop = x
+        .vm
+        .space
+        .alloc_stand_in(prop_cls, "SlotlessProp", Origin::Resource { package: 0, index: 88 })
+        .unwrap();
+    let wi_c = x.vm.space.heap.get(x.wi).unwrap().class;
+    let p_l = x.vm.space.prop(wi_c, "NavigationPointList").unwrap();
+    *x.vm.space.slot_mut(x.wi, PropAddr::scalar(p_l)).unwrap() = Value::Object(Some(slotless_prop));
+    expect_script(x.walk(None), "non-NavigationPoint");
+
+    let stub_cls = x.vm.space.classes.declare("Test.UnloadedNavSub").unwrap();
+    x.vm.space.heap.get_mut(slotless_prop).unwrap().class = stub_cls;
+    expect_not_ported(x.walk(None), "not loaded");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

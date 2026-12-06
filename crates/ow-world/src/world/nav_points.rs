@@ -8,7 +8,7 @@
 //! executable. **Every behavioral rule is UNVERIFIED in the running game.** Off only: `World::new` binds it outside
 //! `ParityMode::Reference`, and `ParityMode::Reference` remains unbound.
 //!
-//! **Zero `NotRead` stops remain in this module:**
+//! **Behavior and boundaries (`ParityMode::Off`):**
 //! - Start at `WorldInfo.NavigationPointList` and follow `NavigationPoint.nextNavigationPoint` in list order, without
 //!   consulting `Level.Actors` or actor deletion flags (`bDeleteMe`, `bPendingDelete`, or the heap destroyed bit):
 //!   placed points outside `NavigationPointList` are ignored, unplaced points linked in the list are visited, and
@@ -17,8 +17,10 @@
 //!   otherwise yields entries satisfying `is_child_of(class, BaseClass)` in list order.
 //! - Corrupt list invariants (cycles, dangling references, non-`NavigationPoint` entries, missing or non-scalar/wrong-
 //!   kind `NavigationPointList`/`nextNavigationPoint` declarations) return `VmError::Script` before yielding anything.
-//! - Unloaded, failed, or short/slotless stand-in `WorldInfo` or list nodes return `NotYet { NotPorted }` (write-free
-//!   and load-free residency boundary) before yielding anything.
+//! - Unloaded, failed, or short/slotless stand-in `WorldInfo` or list nodes (or undefined class stubs) return
+//!   `NotYet { NotPorted }` (write-free and load-free residency boundary) before yielding anything; skipped-on-decode
+//!   `NavigationPointList` / `nextNavigationPoint` tags (`DefStore::is_skipped_or_inherited`) refuse write-free with
+//!   `NotYet { NotRead }`.
 
 use std::rc::Rc;
 
@@ -93,9 +95,7 @@ fn navigation_points_in(
         return Err(bad(format!("dangling WorldInfo reference ({world_info:?})")));
     }
     require_resident(space, defs, world_info, "WorldInfo")?;
-    let nav = space.classes.by_path(NAVIGATION_POINT);
-    let is_point = |class: ClassId| nav.is_some_and(|n| space.classes.is_child_of(class, n));
-    let mut cur = object_field(space, world_info, "NavigationPointList")?;
+    let mut cur = object_field(space, defs, world_info, "NavigationPointList")?;
     let mut visited: DetSet<ObjRef> = DetSet::new();
     let mut out: Vec<(ObjRef, ClassId)> = Vec::new();
     while let Some(o) = cur {
@@ -105,18 +105,47 @@ fn navigation_points_in(
         if !space.heap.contains(o) {
             return Err(bad(format!("dangling reference in NavigationPointList ({o:?})")));
         }
-        require_resident(space, defs, o, "a NavigationPointList entry")?;
         let class = space.heap.get(o)?.class;
-        if !is_point(class) {
+        if !is_navigation_point_class(space, class)? {
             return Err(bad(format!(
                 "corrupt non-NavigationPoint entry in NavigationPointList ({})",
                 ow_attr::eval::class_path(space, o)
             )));
         }
+        require_resident(space, defs, o, "a NavigationPointList entry")?;
         out.push((o, class));
-        cur = object_field(space, o, "nextNavigationPoint")?;
+        cur = object_field(space, defs, o, "nextNavigationPoint")?;
     }
     Ok(out)
+}
+
+/// Checks whether `class` derives from `Engine.NavigationPoint` without loading; refuses unloaded/undefined class
+/// stubs (`!is_defined()`) with `NotYet { NotPorted }` so an unloaded subclass is never misclassified.
+fn is_navigation_point_class(space: &ObjectSpace, class: ClassId) -> Result<bool, VmError> {
+    let mut cur = Some(class);
+    let mut steps = 0usize;
+    while let Some(c) = cur {
+        steps += 1;
+        if steps > 256 {
+            return Err(bad("cyclic class inheritance chain in NavigationPointList".to_string()));
+        }
+        let Some(layout) = space.classes.get_layout(c) else {
+            return Err(not_ported(format!(
+                "{UNIT}: a NavigationPointList entry's class ({c:?}) is not loaded (a load is a write)"
+            )));
+        };
+        if layout.path().as_str().eq_ignore_ascii_case(NAVIGATION_POINT) {
+            return Ok(true);
+        }
+        if !layout.is_defined() {
+            return Err(not_ported(format!(
+                "{UNIT}: a NavigationPointList entry's class ({}) is not loaded (a load is a write)",
+                layout.path().as_str()
+            )));
+        }
+        cur = layout.super_class();
+    }
+    Ok(false)
 }
 
 /// Write-free, load-free residency check: refuses unloaded/failed `DefStore` handles and short/slotless stand-ins
@@ -145,12 +174,25 @@ fn require_resident(
 }
 
 /// Scalar object field of `o`; missing, non-object, or fixed-array (`array_dim != 1`) declaration, or a non-object
-/// slot value, is a script data error.
-fn object_field(space: &ObjectSpace, o: ObjRef, name: &str) -> Result<Option<ObjRef>, VmError> {
+/// slot value, is a script data error. Refuses skipped-on-decode tags (`DefStore::is_skipped_or_inherited`) with
+/// `NotYet { NotRead }`.
+fn object_field(
+    space: &ObjectSpace,
+    defs: Option<&DefStore>,
+    o: ObjRef,
+    name: &str,
+) -> Result<Option<ObjRef>, VmError> {
     let class = space.heap.get(o)?.class;
     let p = space
         .prop(class, name)
         .ok_or_else(|| bad(format!("{} declares no {name}", ow_attr::eval::class_path(space, o))))?;
+    if defs.is_some_and(|d| d.is_skipped_or_inherited(space, o, p)) {
+        return Err(NotYet::not_read(
+            format!("{UNIT}: {}.{name} was skipped on decode (tainted default)", ow_attr::eval::class_path(space, o)),
+            GAPS_RECORD,
+        )
+        .into());
+    }
     let decl = space
         .classes
         .decl(p)
