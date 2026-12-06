@@ -10,18 +10,21 @@ AI-assisted (Antigravity).
 
 ### Decision
 
-Implement all 12 closures from `NATIVE_ATTR_DAMAGE_TYPE_AND_STORAGE_GAPS.md` in `ow-attr`, leaving **0** `NotRead`
-stops in both `damage_type.rs` and `storage.rs`:
+Implement all 12 closures from `NATIVE_ATTR_DAMAGE_TYPE_AND_STORAGE_GAPS.md` in `ow-attr`, retiring all 12 prior
+`NotRead` stops in `damage_type.rs` and `storage.rs` while adding a typed `NotRead` decode-skip guard via
+`DefStore::is_skipped_or_inherited` in `damage_type.rs`:
 
 1. **`crates/ow-attr/src/value_resolvers/damage_type.rs` (DT1–DT6):**
    - Evaluate `ValueIfNotMatched` first (unconditionally, before inspecting `Context` or `DamageTypes`), matching
      native evaluation order so a non-constant or malformed fallback refuses before any match check.
-   - Check `IsA(WillowWeapon)` over `Context`'s class inheritance chain; any non-weapon context (including
-     `WillowItem`, `Pawn`, `Controller`, or `Object`) returns `ValueIfNotMatched` cleanly without error.
+   - Check `IsA(WillowWeapon)` over `Context`'s class inheritance chain (bounded at 256 hops; refusing undefined
+     class stubs with `NotPorted`); any defined non-weapon context (including `WillowItem`, `Pawn`, `Controller`, or
+     `Object`) returns `ValueIfNotMatched` cleanly without error.
    - Reclassify the `ParityMode::Reference` parity-policy gate (`DT1`), all four unloaded-handle checks (`DT3`–`DT6`:
      resolver, context, `WeaponTypeDefinition`, `ElementalPartDefinition`), and the slotless stand-in boundary from
      `NotRead` to `NotPorted`, keeping `ParityMode::Reference` unchanged and preserving zero-load, zero-write behavior.
-   - Validate scalar (`array_dim == 1`) declarations on resolver, weapon, and struct fields read by the resolver.
+   - Validate scalar (`array_dim == 1`) declarations and `DefStore::is_skipped_or_inherited` decode-skip guards on
+     resolver, weapon, and struct fields read by the resolver.
 2. **`crates/ow-attr/src/storage.rs` & `crates/ow-attr/src/api.rs` (STG1–STG6):**
    - Add additive `Storage::NonNumeric { owner, prop }` (`Storage` is `#[non_exhaustive]`): non-numeric properties
      carrying attribute flags (such as the four plain-flagged `Core.Object.Flag` struct properties, or synthetic

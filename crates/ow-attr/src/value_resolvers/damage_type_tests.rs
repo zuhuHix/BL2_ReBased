@@ -585,3 +585,98 @@ fn non_scalar_array_dim_is_bad_data() {
         .unwrap_err();
     assert!(matches!(e, AttrError::BadData { .. }), "{e:?}");
 }
+
+/// Skip-guard hardening (#969): direct, cooked-archetype-inherited, and runtime-archetype-inherited decode skips on
+/// `DefaultDamageTypeDefinition` refuse write-free with `Missing::NotRead`, and an undefined context class stub
+/// refuses write-free with `Missing::NotPorted`.
+#[test]
+fn decode_skipped_properties_and_undefined_context_refuse_write_free() {
+    use ow_package::testkit::script::ScriptToy;
+    use ow_package::testkit::{Export, ints};
+
+    // 1. Undefined context class stub refuses write-free with `NotPorted`.
+    {
+        let mut fx = Fx::new();
+        let r = resolver(&mut fx, &[("TestDmg_Acid", 1.0)]);
+        let undef_cls = fx.w.space.classes.declare("Test.UndefinedContextClass").unwrap();
+        let gun = weapon(&mut fx, None, None);
+        fx.w.space.heap.get_mut(gun).unwrap().class = undef_cls;
+        let writes = fx.w.space.heap.committed_writes();
+        let what = not_ported(
+            DamageType
+                .value(&system(), r, gun, 0.0, &mut EvalCx::new(&mut fx.w))
+                .unwrap_err(),
+        );
+        assert!(what.contains("is not defined"), "{what}");
+        assert_eq!(fx.w.space.heap.committed_writes(), writes);
+    }
+
+    // 2. Direct, cooked-archetype-inherited, and runtime-archetype-inherited decode skips via a synthetic UPK.
+    let mut t = ScriptToy::with_imports(&["Class", "ObjectProperty"]);
+    let object = t.class("Object", 0);
+    let wt = t.class("WeaponTypeDefinition", object);
+    t.prop("Object", wt, "DefaultDamageTypeDefinition", 0, object);
+
+    let mut bad_wt = ints(&[0]);
+    bad_wt.extend_from_slice(&t.p.str_tag("DefaultDamageTypeDefinition", "bad-type"));
+    bad_wt.extend_from_slice(&t.none);
+    let skipped_wt = t.p.add_export(wt, "SkippedWT", bad_wt);
+    let mut inh_wt_pl = ints(&[0]);
+    inh_wt_pl.extend_from_slice(&t.none);
+    let mut inh_wt = Export::new(wt, "InheritedSkippedWT", inh_wt_pl);
+    inh_wt.archetype = skipped_wt;
+    t.p.add_export_with(inh_wt);
+
+    let bytes = t.build();
+    let dir = std::env::temp_dir().join(format!("ow-attr-dt-skip-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut fx = Fx::new();
+    fx.w.defs = Some(
+        DefStore::from_synthetic(&dir, &[("GD_Skip.upk", &bytes)], IdentityPolicy::FirstInScanOrder, ParityMode::Off)
+            .unwrap(),
+    );
+    let wt_d = fx
+        .w
+        .defs
+        .as_mut()
+        .unwrap()
+        .find(&mut fx.w.space, &ow_core::ObjectPath::parse("GD_Skip.SkippedWT").unwrap())
+        .unwrap()
+        .unwrap();
+    let wt_i = fx
+        .w
+        .defs
+        .as_mut()
+        .unwrap()
+        .find(&mut fx.w.space, &ow_core::ObjectPath::parse("GD_Skip.InheritedSkippedWT").unwrap())
+        .unwrap()
+        .unwrap();
+    let wt_cls = fx.w.space.heap.get(wt_d).unwrap().class;
+    let wt_rt = fx.w.space.alloc(wt_cls, "RuntimeWT", None, Origin::Runtime).unwrap();
+    fx.w.space.heap.get_mut(wt_rt).unwrap().archetype = Some(wt_d);
+
+    let r = resolver(&mut fx, &[("TestDmg_Acid", 1.0)]);
+    let sys = system();
+    for wt_ref in [wt_d, wt_i, wt_rt] {
+        let gun = weapon(&mut fx, Some(wt_ref), None);
+        let before = (
+            fx.w.space.heap.committed_writes(),
+            fx.w.defs.as_ref().unwrap().load_transitions(),
+        );
+        match DamageType.value(&sys, r, gun, 0.0, &mut EvalCx::new(&mut fx.w)).unwrap_err() {
+            AttrError::NotYet(ny) => {
+                assert_eq!(ny.missing, Missing::NotRead);
+                assert!(ny.what.contains("DefaultDamageTypeDefinition"), "{ny:?}");
+            }
+            other => panic!("expected NotRead on skipped DefaultDamageTypeDefinition, got {other:?}"),
+        }
+        assert_eq!(
+            (
+                fx.w.space.heap.committed_writes(),
+                fx.w.defs.as_ref().unwrap().load_transitions(),
+            ),
+            before
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

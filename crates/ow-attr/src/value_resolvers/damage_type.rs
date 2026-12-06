@@ -11,7 +11,7 @@
 //!   otherwise the type's `DefaultDamageTypeDefinition`, replaced by the `DefinitionData.ElementalPartDefinition`'s
 //!   `CustomDamageTypeDefinition` when that part and its custom type are set.
 //! - Scans `DamageTypes` in ascending order for the first entry whose `AssociatedDamageTypeName` equals the damage
-//!   type's exact `FName`, returning that entry's `ValueIfMatched` (else `ValueIfNotMatched`). The damage type handle
+//!   type's exact object name, returning that entry's `ValueIfMatched` (else `ValueIfNotMatched`). The damage type handle
 //!   itself is never loaded: only its object name is compared.
 //! - `GetBaseValue` delegates to `GetValue`; `Add`/`Remove`/`SetBase` return false (`storage` answers `Ok(None)`).
 //!
@@ -101,24 +101,36 @@ fn loaded(cx: &mut EvalCx<'_>, obj: ObjRef, what: &str) -> Result<(), AttrError>
 }
 
 /// Whether `obj`'s class chain contains `WillowWeapon` (case-insensitive on class name, matching `storage.rs`).
+/// Refuses with `NotPorted` if any hop along the chain is an undefined class stub or the chain exceeds 256 links.
 fn is_willow_weapon(space: &ObjectSpace, obj: ObjRef) -> Result<bool, AttrError> {
     let mut cursor = Some(space.heap.get(obj)?.class);
-    while let Some(c) = cursor {
-        let Some(layout) = space.classes.get_layout(c) else {
-            break;
+    for _ in 0..256 {
+        let Some(c) = cursor else {
+            return Ok(false);
+        };
+        let Some(layout) = space.classes.get_layout(c).filter(|l| l.is_defined()) else {
+            return Err(NotYet::not_ported(
+                format!("{RESOLVER}: context class {} is not defined (a load is a write)", class_path(space, obj)),
+                DAMAGE_TYPE_RECORD,
+            )
+            .into());
         };
         if layout.path().name().eq_ignore_ascii_case("WillowWeapon") {
             return Ok(true);
         }
         cursor = layout.super_class();
     }
-    Ok(false)
+    Err(NotYet::not_ported(
+        format!("{RESOLVER}: context class chain for {} exceeded 256 links", class_path(space, obj)),
+        DAMAGE_TYPE_RECORD,
+    )
+    .into())
 }
 
 /// Scalar property `prop_name` (`array_dim == 1`) of the resident `obj`, read without a load (`BadData` when missing
-/// or a fixed-size array).
+/// or a fixed-size array; `NotRead` when skipped during package decode on `obj` or any archetype/CDO ancestor).
 fn resident_scalar_field(cx: &mut EvalCx<'_>, obj: ObjRef, prop_name: &str) -> Result<Value, AttrError> {
-    let space = cx.world.parts().space;
+    let WorldParts { space, defs, .. } = cx.world.parts();
     let class = space.heap.get(obj)?.class;
     let Some(p) = space.prop(class, prop_name) else {
         return Err(AttrError::BadData {
@@ -137,6 +149,22 @@ fn resident_scalar_field(cx: &mut EvalCx<'_>, obj: ObjRef, prop_name: &str) -> R
             )
             .into(),
         });
+    }
+    if let Some(defs) = defs {
+        let mut cur = Some(obj);
+        for _ in 0..64 {
+            let Some(h) = cur else {
+                break;
+            };
+            if defs.is_skipped_or_inherited(space, h, p) {
+                return Err(NotYet::not_read(
+                    format!("{RESOLVER}: {prop_name} was skipped during decode"),
+                    RECORD,
+                )
+                .into());
+            }
+            cur = space.heap.get(h).ok().and_then(|o| o.archetype);
+        }
     }
     Ok(space.read(obj, PropAddr::scalar(p))?.clone())
 }
@@ -229,7 +257,7 @@ fn read(cx: &mut EvalCx<'_>, resolver: ObjRef, context: ObjRef) -> Result<f32, A
     }
     // Step 3: resolve the weapon's damage type via `StaticGetWeaponDamageType`.
     let damage_type = weapon_damage_type(cx, context)?;
-    // Step 4: validate and scan `DamageTypes` in ascending index order; first exact FName match wins.
+    // Step 4: validate and scan `DamageTypes` in ascending index order; first exact object-name match wins.
     let entries = resident_scalar_field(cx, resolver, "DamageTypes")?;
     let space = cx.world.parts().space;
     let mut names = Vec::new();

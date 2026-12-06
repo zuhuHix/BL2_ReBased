@@ -688,10 +688,13 @@ pub enum Notified {
     NoEffect,
 }
 
-/// Whether a class in `o`'s class chain (its own included) is named `name`, any case.
+/// Whether a class in `o`'s class chain (its own included) is named `name`, any case (bounded at 256 hops).
 fn class_chain_has(space: &ObjectSpace, o: ObjRef, name: &str) -> Result<bool, AttrError> {
     let mut cursor = Some(space.heap.get(o)?.class);
-    while let Some(c) = cursor {
+    for _ in 0..256 {
+        let Some(c) = cursor else {
+            break;
+        };
         let Some(layout) = space.classes.get_layout(c) else {
             break;
         };
