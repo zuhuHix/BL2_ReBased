@@ -135,6 +135,7 @@ context in order; the optional second array receives the contexts. Not used in t
 - **Edge cases:** a second add of the same modifier object: false; removing a modifier that is not there: false.
 - **Implementer checklist:** return false for non-property attributes; apply section 3 for property attributes; fire the
   notification (section 4) after a successful change unless `bSuppressNotify`.
+- **Correction (2026-12-05, decision `2026-12-05-95`):** [NATIVE_ATTR_EFFECTS_AND_ADD_NATIVE_GAPS.md](NATIVE_ATTR_EFFECTS_AND_ADD_NATIVE_GAPS.md) section 2 exhaustively sweeps all 35 `AttributeValueResolver` subclasses and shows that six (not only `ObjectProperty`) override at least one write virtual: `ObjectProperty`, `Noun`, `AmmoResourceUpgrade` (`Add`/`Remove`-true-no-op/`SetBase`), `Badass` (`SetBase`), `Currency` (`Add`/`SetBase`), and `ShopTimerRate` (`Add`/`Remove`), while all other 28 concrete subclasses return `false` across all three (UNVERIFIED in game).
 
 ### AttributeDefinitionBase.SetAttributeBaseValue(ContextSource, BaseValue, bSuppressNotify)
 Resolves the context list (as `ResolveContexts`), then for each value resolver and each context sets the base value
