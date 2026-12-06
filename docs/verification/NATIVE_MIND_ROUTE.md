@@ -89,6 +89,8 @@ What script sees: the pawn's damage-modifier and status-effect resistance attrib
 
 ## Not read
 
+> **Read since (2026-12-05, decision `2026-12-05-103`):** The skill call of section 3 step 1 (direct non-virtual `Skill` update: constraints, timed expiry, state transition, stack-modifier detach/re-attach, target rebuild, and grade + `BonusUpgradeList` formula) and the 10 exact `StatusEffectsComponent` destination properties of section 3 step 3 are now recorded in [NATIVE_WORLD_NAV_DATASTORE_LEVELUP_AND_PATH_NAME_GAPS.md](NATIVE_WORLD_NAV_DATASTORE_LEVELUP_AND_PATH_NAME_GAPS.md) sections 3.3–3.4 (UNVERIFIED in game).
+
 - The two collision-gate queries of section 1, the navigation handle's query, the physics setter's navigation step.
 - The skill call of section 3 step 1.
 - Which `WillowPawn` field the layout tool misplaces.

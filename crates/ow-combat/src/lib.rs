@@ -26,6 +26,7 @@ pub mod l13_injured_tail;
 pub mod l3_l5_tail;
 pub mod l5_pickup_spawn;
 pub mod l14_respawn_tail;
+pub mod shield_depleted;
 pub mod shield_stage;
 pub mod links34_tail;
 pub mod links5_13_14;

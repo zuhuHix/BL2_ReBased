@@ -1347,6 +1347,7 @@ fn make_component(vm: &mut Vm, owner: ObjRef, template: ObjRef) -> Result<ObjRef
     let made = vm.space.alloc(class, &name, Some(owner), Origin::Runtime)?;
     vm.space.heap.get_mut(made)?.slots = slots;
     vm.space.heap.note_write();
+    vm.defs.inherit_skipped_taints(&vm.space, made, template);
     Ok(made)
 }
 

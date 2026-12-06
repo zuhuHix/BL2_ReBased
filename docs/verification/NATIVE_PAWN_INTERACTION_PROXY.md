@@ -224,6 +224,13 @@ Without the touch-update stand-in, the first stop is section 3's `LayerAbsent`.
 4. **Ruled by the hub on #802:** the touch update's "nothing touched" stand-in, behind an Off-only harness setting
    (section 3).
 
+**Read since (2026-12-05, decision `2026-12-05-107`):** [NATIVE_ATTR_BALANCED_AND_WORLD_MISC_GAPS.md](NATIVE_ATTR_BALANCED_AND_WORLD_MISC_GAPS.md)
+section 4 decodes `SetCollisionSize` step 2 (`Actor.FindTouchingActors`, closing open question 2), audits all 322 native
+`Actor` vtables for `SetHardAttach` (only 2 bodies: `Actor` for 303 non-`Pawn` actors and `Pawn` for 19 `Pawn` classes,
+preserving `Floor`), and **corrects section 4**: both internal `SetBase` calls inside `SetHardAttach` pass
+`bNotifyActor = false`, so `BaseChange()` never fires during `SetHardAttach` and neither `SetHardAttach` nor `SetBase`
+checks `this.bDeleteMe` (all `UNVERIFIED` in the running game).
+
 ## Live checks that would confirm the rules (bl-sdk, the RTSE way; none run, no session granted)
 
 1. After the player spawns, read `TradeInteractionProxy`: its `Base`, `RelativeLocation`, `RelativeRotation`,
