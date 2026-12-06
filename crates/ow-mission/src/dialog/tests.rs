@@ -1749,7 +1749,7 @@ fn native_trigger_group_event_off_preflight_gates_and_strict_match_refusal_and_r
         let bad_ev_grp = vm.space.classes.define("Test.BadDialogEventsGroup", Some(obj), bad_ev_props).unwrap();
 
         let mk_fn = |vm: &mut Vm, path: &str, owner| {
-            let params = ["Group", "Tag", "Instigator", "Other", "ObjectParameter", "Reuse"]
+            let params = ["Arg0", "Arg1", "Arg2", "Arg3", "Arg4", "Arg5"]
                 .iter()
                 .map(|n| PropertyDecl::new(vm.space.names.intern(n), o.clone()))
                 .collect();
@@ -1921,8 +1921,8 @@ fn off_trigger_group_event_refuses_skipped_properties_write_free() {
         mgr_c,
         "TriggerGroupEvent",
         &[
-            Param { type_ref: grp_c, ..Param::new("Object", "Group") },
-            Param { type_ref: tag_c, ..Param::new("Object", "Tag") },
+            Param { type_ref: grp_c, ..Param::new("Object", "Arg0") },
+            Param { type_ref: tag_c, ..Param::new("Object", "Arg1") },
         ],
         Some(("Object", obj)),
         &[],
@@ -2003,4 +2003,86 @@ fn off_trigger_group_event_refuses_skipped_properties_write_free() {
     }
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Sol r1 finding 1: grouped Off `Behavior_TriggerDialogEvent` routes through strict preflight so an ancestor-only
+/// enabled match returns typed `NotYet { NotPorted }` BEFORE allocating `EventDataPool` state or selecting `Finished`
+/// (both latent and `bForcePlayImmediate`).
+#[test]
+fn off_behavior_trigger_dialog_event_ancestor_only_match_refuses_before_pool_or_finished() {
+    use ow_core::Missing;
+
+    let set_obj = |vm: &mut Vm, obj: ObjRef, field: &str, val: ObjRef| {
+        let cls = vm.space.heap.get(obj).unwrap().class;
+        let p = vm.space.prop(cls, field).unwrap();
+        vm.space.write(obj, PropAddr::scalar(p), Value::Object(Some(val))).unwrap();
+    };
+
+    // 1. Latent Behavior_TriggerDialogEvent (OnTalk -> TalkMain): Out fires on run 1; run 2 refuses NotPorted
+    //    without allocating EventDataPool or selecting Finished.
+    //    `Tag_Parent` is a real package export NOT present in `Group_Main`; linking `Tag_Parent.ParentTag = Tag_Low`
+    //    creates an ancestor-only enabled match on `Group_Main`.
+    let (mut f, dialog, mut provider) = kernel_fx();
+    marcus(&f, &mut dialog.borrow_mut());
+    dialog.borrow_mut().set_test_line_length(1.0);
+    let tag_low = f.object(f.ids.tag_low);
+    let tag_child = f.object(f.ids.tag_parent);
+    set_obj(&mut f.vm, tag_child, "ParentTag", tag_low);
+    let talk_main = f
+        .vm
+        .defs
+        .find(&mut f.vm.space, &ow_core::ObjectPath::parse("TestBpd.Provider.TalkMain").unwrap())
+        .unwrap()
+        .unwrap();
+    set_obj(&mut f.vm, talk_main, "EventTag", tag_child);
+
+    fire(&mut f, &mut provider, "OnTalk", &[]).unwrap();
+    assert_eq!(provider.boundary, [boundary("OnTalk", kernel::OUT, "OutMain")]);
+    assert_eq!(dialog.borrow().pool_len(), 0);
+
+    let err = provider.tick(&mut f.vm, 0.05).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            BehaviorError::Vm(VmError::NotYet(ref n))
+                if n.missing == Missing::NotPorted && n.what == LIVE_GROUP_EVENT_MATCH
+        ),
+        "expected typed NotPorted refusal on ancestor-only Behavior_TriggerDialogEvent, got {err:?}"
+    );
+    assert_eq!(dialog.borrow().pool_len(), 0, "no EventDataPool slot allocated before refusal");
+    assert!(f.lines.borrow().is_empty(), "no dialog line started");
+    assert_eq!(
+        provider.boundary,
+        [boundary("OnTalk", kernel::OUT, "OutMain")],
+        "Finished must NOT be selected on refusal"
+    );
+
+    // 2. Immediate Behavior_TriggerDialogEvent (OnNow -> TalkNow, bForcePlayImmediate = true): refuses on run 1
+    //    before allocating pool state or selecting Finished / Out.
+    let (mut f2, dialog2, mut provider2) = kernel_fx();
+    marcus(&f2, &mut dialog2.borrow_mut());
+    dialog2.borrow_mut().set_test_line_length(1.0);
+    let tag_low2 = f2.object(f2.ids.tag_low);
+    let tag_child2 = f2.object(f2.ids.tag_parent);
+    set_obj(&mut f2.vm, tag_child2, "ParentTag", tag_low2);
+    let talk_now = f2
+        .vm
+        .defs
+        .find(&mut f2.vm.space, &ow_core::ObjectPath::parse("TestBpd.Provider.TalkNow").unwrap())
+        .unwrap()
+        .unwrap();
+    set_obj(&mut f2.vm, talk_now, "EventTag", tag_child2);
+
+    let err2 = fire(&mut f2, &mut provider2, "OnNow", &[]).unwrap_err();
+    assert!(
+        matches!(
+            err2,
+            BehaviorError::Vm(VmError::NotYet(ref n))
+                if n.missing == Missing::NotPorted && n.what == LIVE_GROUP_EVENT_MATCH
+        ),
+        "expected typed NotPorted refusal on immediate ancestor-only Behavior_TriggerDialogEvent, got {err2:?}"
+    );
+    assert_eq!(dialog2.borrow().pool_len(), 0, "no EventDataPool slot allocated before refusal");
+    assert!(f2.lines.borrow().is_empty(), "no dialog line started");
+    assert!(provider2.boundary.is_empty(), "neither Finished nor Out selected on immediate refusal");
 }

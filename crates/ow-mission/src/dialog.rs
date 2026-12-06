@@ -1796,14 +1796,37 @@ impl DialogSystem {
                     provider.run_info().wait = FIRST_WAKE; // latent for one kernel wake; Out is selected below
                 } else {
                     if state.handle.index < 0 || immediate {
-                        let saved = self.instigator;
-                        // TriggerGroupEvent: Instigator := the behavior's context object.
-                        self.instigator = state.instigator;
-                        let triggered =
-                            self.trigger(vm, &group.clone().unwrap_or(Value::None), tag);
-                        self.instigator = saved;
-                        state.handle = triggered?;
-                        set_state(provider, Some(state));
+                        let group_val = group.clone().unwrap_or(Value::None);
+                        if vm.parity == ParityMode::Off && matches!(group_val, Value::Object(Some(_))) {
+                            match self.preflight_grouped_mission_event_off(vm, &group_val, tag)? {
+                                GroupEventMatchOff::None => {
+                                    state.handle = Handle::default();
+                                    set_state(provider, Some(state));
+                                }
+                                GroupEventMatchOff::Exact(_) => {
+                                    let saved = self.instigator;
+                                    // TriggerGroupEvent: Instigator := the behavior's context object.
+                                    self.instigator = state.instigator;
+                                    let triggered = self.trigger(vm, &group_val, tag);
+                                    self.instigator = saved;
+                                    state.handle = triggered?;
+                                    set_state(provider, Some(state));
+                                }
+                                GroupEventMatchOff::Ancestor(_) => {
+                                    return Err(DialogError::Vm(
+                                        NotYet::not_ported(LIVE_GROUP_EVENT_MATCH, RECORD_GROUP_TRIGGER).into(),
+                                    ));
+                                }
+                            }
+                        } else {
+                            let saved = self.instigator;
+                            // TriggerGroupEvent: Instigator := the behavior's context object.
+                            self.instigator = state.instigator;
+                            let triggered = self.trigger(vm, &group_val, tag);
+                            self.instigator = saved;
+                            state.handle = triggered?;
+                            set_state(provider, Some(state));
+                        }
                     }
                     if state.handle.index < 0
                         || !self.active(state.handle)
@@ -1825,6 +1848,97 @@ impl DialogSystem {
             ids.push(0); // Out, at the end of the first run
         }
         Ok(ids)
+    }
+    /// Strict Off preflight for grouped `Behavior_TriggerDialogEvent` mission events
+    /// (`NATIVE_GUN_SHOTS_AND_DIALOG_GROUP.md` §6 item 4 + §8; Sol r1 finding 1): validates schema, skipped
+    /// properties, `WillowDialogEventTag.IsValid()` gates, `NM_Client` gate, and `Group.DialogEvents` matching
+    /// (exact-first / ancestor-last) BEFORE allocating pool state or selecting `Finished`.
+    fn preflight_grouped_mission_event_off(
+        &mut self,
+        vm: &mut Vm,
+        group: &Value,
+        tag: &Value,
+    ) -> Result<GroupEventMatchOff, DialogError> {
+        const WHAT: &str = "Behavior_TriggerDialogEvent";
+        let group_obj = self.load(vm, group)?;
+        let tag_obj = self.load(vm, tag)?;
+        resident_off(vm, group_obj)?;
+        resident_off(vm, tag_obj)?;
+
+        // Validate DialogEvents schema + skipped guard; check SharedDialogEvent if declared.
+        let _ = validate_dialog_events_schema(vm, group_obj, WHAT)?;
+        require_not_skipped_off(vm, group_obj, "DialogEvents", WHAT)?;
+        let group_cls = vm.space.heap.get(group_obj)?.class;
+        if vm.space.prop(group_cls, "SharedDialogEvent").is_some() {
+            let _ = scalar_obj_off(vm, group_obj, "SharedDialogEvent", WHAT)?;
+        }
+        let tag_cls = vm.space.heap.get(tag_obj)?.class;
+        let sound_effect = if vm.space.prop(tag_cls, "bSoundEffect").is_some() {
+            scalar_bool_off(vm, tag_obj, "bSoundEffect", WHAT)?
+        } else {
+            false
+        };
+
+        // Load any ParentTag ancestors on demand (keeping cycle, depth, and skipped-property checks strict).
+        let mut seen = BTreeSet::new();
+        seen.insert(tag_obj);
+        let mut cursor = tag_obj;
+        for _ in 0..MAX_TAG_PARENT_DEPTH {
+            let c = vm.space.heap.get(cursor)?.class;
+            if vm.space.prop(c, "ParentTag").is_none() {
+                break;
+            }
+            let Some(parent) = scalar_obj_off(vm, cursor, "ParentTag", WHAT)? else {
+                break;
+            };
+            let parent = self.load(vm, &Value::Object(Some(parent)))?;
+            if !seen.insert(parent) {
+                return Err(bad_group_trigger(WHAT, "dialog tag ParentTag cycle").into());
+            }
+            cursor = parent;
+        }
+
+        // Evaluate WillowDialogEventTag.IsValid() gates read-only.
+        if is_a_path(vm, tag_obj, "WillowGame.WillowDialogEventTag")? {
+            let once_per_session = scalar_bool_off(vm, tag_obj, "bOncePerSession", WHAT)?;
+            let multiplayer_only = scalar_bool_off(vm, tag_obj, "bMultiplayerOnly", WHAT)?;
+            if multiplayer_only
+                && let Some(actors) = vm.service::<ow_world::actors::Actors>()
+                && let Some(wi) = actors
+                    .try_borrow()
+                    .map_err(|_| VmError::ServiceBorrowed("Actors"))?
+                    .world_info()
+            {
+                resident_off(vm, wi)?;
+                if let Some(game) = scalar_obj_off(vm, wi, "Game", WHAT)? {
+                    resident_off(vm, game)?;
+                    if scalar_int_off(vm, game, "NumPlayers", WHAT)? < 2 {
+                        return Ok(GroupEventMatchOff::None);
+                    }
+                }
+            }
+            if once_per_session {
+                return Err(DialogError::Vm(
+                    NotYet::not_read(ONCE_PER_SESSION_LIST, RECORD_GROUP_TRIGGER).into(),
+                ));
+            }
+        }
+
+        // Network-client gate for non-sound-effect tags.
+        if !sound_effect
+            && let Some(actors) = vm.service::<ow_world::actors::Actors>()
+            && let Some(wi) = actors
+                .try_borrow()
+                .map_err(|_| VmError::ServiceBorrowed("Actors"))?
+                .world_info()
+        {
+            resident_off(vm, wi)?;
+            if is_net_mode_client_off(vm, wi, WHAT)? {
+                return Ok(GroupEventMatchOff::None);
+            }
+        }
+
+        Ok(find_event_match_kind_off(vm, group_obj, tag_obj, false)?)
     }
 }
 
@@ -2043,6 +2157,13 @@ fn validate_dialog_events_schema(
     Ok((p_events, sid, idx_tag, idx_enabled))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GroupEventMatchOff {
+    None,
+    Exact(usize),
+    Ancestor(usize),
+}
+
 /// Strictly load-free, write-free `Group.FindEvent(Tag, bAllowDisabled = false)` scan in `ParityMode::Off`
 /// (NATIVE_SKILL_EVENT_DISPATCH_AND_STATUS_CLEAR.md section 3.1-3.2; UNVERIFIED).
 ///
@@ -2051,6 +2172,18 @@ fn validate_dialog_events_schema(
 /// enabled entry matches. Every non-None `entry.Tag` and `ParentTag` link must be resident (else typed `NotRead`),
 /// and every scalar declaration must have `array_dim == 1` (else `VmError::Script`).
 pub fn find_event_match_off(vm: &Vm, group: ObjRef, tag: ObjRef) -> Result<Option<usize>, VmError> {
+    match find_event_match_kind_off(vm, group, tag, true)? {
+        GroupEventMatchOff::None => Ok(None),
+        GroupEventMatchOff::Exact(i) | GroupEventMatchOff::Ancestor(i) => Ok(Some(i)),
+    }
+}
+
+fn find_event_match_kind_off(
+    vm: &Vm,
+    group: ObjRef,
+    tag: ObjRef,
+    require_entry_residency: bool,
+) -> Result<GroupEventMatchOff, VmError> {
     const WHAT: &str = "GearboxDialogGroup.FindEvent";
     resident_off(vm, group)?;
     resident_off(vm, tag)?;
@@ -2121,7 +2254,7 @@ pub fn find_event_match_off(vm: &Vm, group: ObjRef, tag: ObjRef) -> Result<Optio
                 ));
             }
         };
-        if let Some(et) = entry_tag {
+        if require_entry_residency && let Some(et) = entry_tag {
             resident_off(vm, et)?;
         }
         if enabled && let Some(et) = entry_tag {
@@ -2135,7 +2268,11 @@ pub fn find_event_match_off(vm: &Vm, group: ObjRef, tag: ObjRef) -> Result<Optio
         }
     }
 
-    Ok(exact.or(last_ancestor))
+    Ok(match (exact, last_ancestor) {
+        (Some(i), _) => GroupEventMatchOff::Exact(i),
+        (None, Some(i)) => GroupEventMatchOff::Ancestor(i),
+        (None, None) => GroupEventMatchOff::None,
+    })
 }
 
 fn opt_obj_arg_off(c: &NativeCall<'_>, i: usize, what: &str) -> Result<Option<ObjRef>, VmError> {

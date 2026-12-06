@@ -2033,8 +2033,8 @@ fn dialog_vocabulary(t: &mut ScriptToy, object: i32) {
         mgr,
         "TriggerGroupEvent",
         &[
-            Param { type_ref: object, ..Param::new("Object", "Group") },
-            Param { type_ref: object, ..Param::new("Object", "EventTag") },
+            Param { type_ref: object, ..Param::new("Object", "Arg0") },
+            Param { type_ref: object, ..Param::new("Object", "Arg1") },
         ],
         Some(("Object", object)),
         NATIVE,

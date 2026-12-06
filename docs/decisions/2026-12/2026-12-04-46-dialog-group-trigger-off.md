@@ -40,7 +40,8 @@ Two dialog behavior gaps remained in `ParityMode::Off`:
      `ActivateOutput(0)` without an audio device returns the handle with `is_active == false` without marking
      `bOncePerSession` played. Add public `trigger_group_event`, `pool_len`, `is_active`, and `Handle::{index,
      use_count}` accessors.
-   - **Strict Off native `TriggerGroupEvent` (`register_trigger_group_event` and `find_event_match_off`):** binds
+   - **Strict Off native `TriggerGroupEvent` and grouped `Behavior_TriggerDialogEvent` preflight
+     (`register_trigger_group_event`, `find_event_match_off`, `preflight_grouped_mission_event_off`):** binds
      `GearboxFramework.GearboxDialogManager.TriggerGroupEvent` and `WillowGame.WillowDialogManager.TriggerGroupEvent`
      in `ParityMode::Off` (keep-existing; `ParityMode::Reference` binds nothing), wired into production via
      `MissionScript::bind_natives` in `crates/ow-mission/src/bridge.rs`. Enforces strictly load-free, write-free,
@@ -49,9 +50,12 @@ Two dialog behavior gaps remained in `ParityMode::Off`:
      null `Group`/`Tag`, invalid `bMultiplayerOnly` (`NumPlayers < 2`), `!bSoundEffect && NM_Client`, or no enabled
      matching entry return `None` with zero side effects; `bOncePerSession` returns typed `NotRead`; a matching enabled
      event returns typed `NotPorted` before mutating `SharedDialogEvent`, `EventDataPool`, or `CurrentEventContext`,
-     staying strict even if the template chatter stand-in is enabled. Every semantic property read in `ParityMode::Off`
-     (direct, nested-struct, or inherited archetype/CDO) is guarded with `DefStore::is_skipped_or_inherited` (write-free
-     `NotYet { NotRead }`), and undefined class stubs refuse `NotRead` in `resident_off`.
+     staying strict even if the template chatter stand-in is enabled. Grouped Off mission `Behavior_TriggerDialogEvent`
+     requests also route through strict preflight so an ancestor-only enabled match propagates typed `NotPorted` BEFORE
+     allocating `EventDataPool` state or selecting `Finished` (while exact-match mission Talk acts stay handled by the
+     existing mission runner). Every semantic property read in `ParityMode::Off` (direct, nested-struct, or inherited
+     archetype/CDO) is guarded with `DefStore::is_skipped_or_inherited` (write-free `NotYet { NotRead }`), and
+     undefined class stubs refuse `NotRead` in `resident_off`.
 2. **`crates/ow-combat/src/dialog_templates.rs` (hub ruling `2026-12-04-23`, `ParityMode::Off` only):**
    - Add explicit Off opt-in `HeadlessTemplateDialogChatter` / `enable_headless_template_dialog_chatter` (also
      satisfied by `crate::bleed_natives::HeadlessPresentation` under `2026-12-04-05`; refuses in `Reference` or on
@@ -77,12 +81,10 @@ Two dialog behavior gaps remained in `ParityMode::Off`:
 
 ## Verification
 
-- **Automated tests (synthetic fixtures only; `UNVERIFIED` in the running game; rebased onto `origin/main` `ef0b55b3e`):**
-  - `cargo build --workspace -j 8`: succeeded with 0 warnings.
-  - `cargo test --workspace -j 8 --no-fail-fast`: all green (`ow-mission`, `ow-combat`, and full workspace).
+- **Automated tests (synthetic fixtures only; `UNVERIFIED` in the running game; Sol `high` r1 fixes on top of `19ab1e525`):**
+  - `cargo test -p ow-mission -p ow-combat -j 2`: 0 warnings, 0 failures (`ow-mission` 261 passed / 1 ignored, `ow-combat` 684 passed / 2 ignored; 945 passed / 0 failed / 3 ignored total).
   - `python tests/crate_edges_test.py`: 19/19 OK.
-  - `python tools/decisions_index.py --check --baseline origin/main`: OK.
-  - `python -I -S tools/leak_gate.py --range origin/main..HEAD`: 0 errors, 0 warnings.
+  - `git diff --check`, `python tools/decisions_index.py --check`, and `python -I -S tools/leak_gate.py`: all green.
 - **Visual validation:** not applicable (headless dialog/combat logic).
 - **Runtime / real-game validation:** not run; every rule stays `UNVERIFIED` in the running game pending the live
   bl-sdk checks in `NATIVE_SKILL_EVENT_DISPATCH_AND_STATUS_CLEAR.md` §5 and `NATIVE_GUN_SHOTS_AND_DIALOG_GROUP.md` §7.
