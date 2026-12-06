@@ -204,6 +204,26 @@ future Off implementations of all 19 remaining unread/partial/unported Link 14 n
 awaiting implementation) and approved Hub rulings L14-R1..L14-R3 (Option A) (including `Actor.SetLocation` in
 `ResurrectAtLocation`). No code changed, so no measured number moved. UNVERIFIED in game. Decision `2026-12-05-11`.
 
+**ANALYST-NAV-POINTS-AND-WEAPON-MATERIAL-GAPS (2026-12-05, pc-hummer, docs only, on
+docs/native-nav-points-and-weapon-material-gaps from main 36afe7232, merged with main 06c4f866):** AI-assisted (Antigravity).
+`NATIVE_NAV_POINTS_AND_WEAPON_MATERIAL_GAPS.md` closes all 15 remaining `NotRead` stops across
+`crates/ow-world/src/world/nav_points.rs` (7 sites) and `crates/ow-inventory/src/equip/weapon_material.rs` (8 sites;
+zero `NotRead`s remain in either file; `ParityMode::Reference` remains unbound for both): (1)
+`WorldInfo.AllNavigationPoints` yields every entry in `WorldInfo.NavigationPointList` when `BaseClass == None`
+(`NONE_BASE`), walks only `NavigationPointList` -> `nextNavigationPoint` without consulting `Level.Actors` or deletion
+flags (`DELETED`, live `UNPLACED`, and `UNREACHED` checks removed; matching `NATIVE_MAP_LOAD.md` section 5.1 where
+placed points such as `WillowAIMoveNode` legitimately sit outside the saved chain), and turns cyclic, dangling, or
+non-`NavigationPoint` entries into `VmError::Script` (unloaded/short entries -> `NotPorted`); (2)
+`WillowWeapon.BuildWeaponMaterial` reclassifies lazy residency and class/CDO readiness guards (`NOT_LOADED`,
+`class_not_ready`) to `NotPorted`, returns `None` write-free when `Weapon == None` (`NO_WEAPON`, via the non-`Package`
+null-outer allocation refusal) or when `MaterialClass` is abstract (`Engine.MaterialInstance`, via the non-editor
+abstract-class allocation refusal), rejects `MaterialClass == None` (`NO_CLASS`) and non-`MaterialInstance` classes as `VmError::Script`,
+implements `FallbackMeshComp.GetMaterial(0)` across all concrete `SkeletalMeshComponent` subclasses (`MESH_MATERIAL`),
+and folds all 9 non-name parts' `MaterialVectorParameterValues` onto `VectorParameterValues` for both
+`MaterialInstanceConstant` and `MaterialInstanceTimeVarying` (and base `MaterialInstance` no-op, retiring
+`outside_family` and `VECTOR_SETTER`). No code changed, so no measured number moved. UNVERIFIED in game. Decision
+`2026-12-05-70`.
+
 **ANALYST-TREE-TICKS-AND-AIM-OFFSET-GAPS (2026-12-05, pc-hummer, docs only, on
 docs/native-tree-ticks-and-aim-offset-gaps from main 36afe723):** AI-assisted (Antigravity).
 NATIVE_TREE_TICKS_AND_AIM_OFFSET_GAPS.md closes the **15** listed `NotRead` stops across
