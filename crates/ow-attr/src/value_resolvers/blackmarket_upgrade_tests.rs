@@ -553,7 +553,9 @@ fn no_globals_object_is_none_found_and_no_support_is_its_not_yet() {
 // Review r3 of #458
 // ---------------------------------------------------------------------------------------------------------------
 
-/// Item 1: a chain [BlackMarket, None] commits the writes, then the None entry's `NotYet` leaves the fold prefixed.
+/// Item 1 (updated for NATIVE_ATTR_EVAL_GAPS.md section 1): a None entry in a value chain is now skipped, so
+/// `[BlackMarket, None]` commits the writes and returns the BlackMarket value; an unread resolver after the writes
+/// (`[BlackMarket, Unread]`) still leaves the fold prefixed with `stopped after partial writes: ` and the writes stay.
 #[test]
 fn a_none_entry_after_the_writes_is_prefixed() {
     let mut fx = Fx::new();
@@ -564,16 +566,25 @@ fn a_none_entry_after_the_writes_is_prefixed() {
     let r = fx.obj(bm, "BM", vec![("AssociatedBlackMarketUpgrade", Value::Object(Some(b)))]);
     let ctx = fx.target(Some(pc));
     let at = fx.attr("Att_BM_Then_None", vec![ctx], vec![r]);
-    // Append a None entry to the value chain.
+    // Append a None entry to the value chain: None is skipped and the read returns BM's value (0.0).
     let p = fx.w.space.prop(fx.w.space.heap.get(at).unwrap().class, "ValueResolverChain").unwrap();
     fx.w.space
         .write(at, PropAddr::scalar(p), Value::array(vec![Value::Object(Some(r)), Value::Object(None)]))
         .unwrap();
-    let e = read(&mut fx, at, Ok(Some(def)), false).0.unwrap_err();
+    assert_eq!(read(&mut fx, at, Ok(Some(def)), false).0.unwrap(), 0.0);
+    assert_eq!((cache(&fx, b), array(&fx, pc)), (2, vec![0, 0, 0]), "the writes stay");
+
+    // An unregistered resolver after the writes still leaves the fold prefixed.
+    let pc2 = holder(&mut fx, c.controller, "PC2", &[]);
+    let ctx2 = fx.target(Some(pc2));
+    let unread_class = fx.by_path("Test.UnreadValueResolver");
+    let unread = fx.obj(unread_class, "UnreadAfterBM", vec![]);
+    let at2 = fx.attr("Att_BM_Then_Unread", vec![ctx2], vec![r, unread]);
+    let e = read(&mut fx, at2, Ok(Some(def)), false).0.unwrap_err();
     let n = not_yet(&e).expect("a NotYet");
     assert_eq!(n.missing, Missing::NotRead);
-    assert!(n.what.starts_with("stopped after partial writes: a None entry"), "{n:?}");
-    assert_eq!((cache(&fx, b), array(&fx, pc)), (2, vec![0, 0, 0]), "the writes stay");
+    assert!(n.what.starts_with("stopped after partial writes: "), "{n:?}");
+    assert_eq!(array(&fx, pc2), vec![0, 0, 0], "the writes stay");
 }
 
 /// Item 2: two independent reads on one context: the first commits writes and succeeds; the second refuses plainly.
