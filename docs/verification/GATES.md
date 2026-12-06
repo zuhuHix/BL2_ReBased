@@ -119,7 +119,7 @@ rule is `UNVERIFIED` in the running game (no bl-sdk session). No Rust code edite
 AI-assisted (Antigravity). Decision `2026-12-05-97` and `NATIVE_WORLD_PAWN_MESHES_ONLINE_MISSION_NUMBERS_GAPS.md` close
 all 15 remaining `NotRead` paths across `crates/ow-world/src/world/pawn_meshes.rs` (5), `online.rs` (5), and
 `mission_numbers.rs` (5) for follow-up implementer lanes (all binary-derived rules UNVERIFIED in the running game):
-(1) `pawn_meshes.rs`: cooked `SkeletalMeshComponent` property spacing confirms `Mesh.RootMotionMode = 3` (`RMM_Accel`)
+(1) `pawn_meshes.rs`: cooked `SkeletalMeshComponent` property order confirms `Mesh.RootMotionMode = 3` (`RMM_Accel`)
 and `Mesh.RootMotionRotationMode = 1` (`RMRM_RotateActor`) with zero lazy loads (`NO_HELPER` and unloaded/failed
 `BodyClass` -> `NotPorted`); (2) `online.rs`: 9-package census confirms `Engine.GameInfo.ChangeName` has 0 subclass
 overrides and `OnlineSubsystemSteamworks` is the sole concrete `OnlineSubsystem` in PC BL2, `WillowPlayerInput.SetupInputDevices`

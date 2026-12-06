@@ -20,8 +20,8 @@ Record the clean-room analysis closing all 15 remaining `NotRead` stops in
 so a separate implementer lane can close every `NotRead` across all three files:
 
 1. **`pawn_meshes.rs` (PM1–PM3b):**
-   - Exact cooked `Engine.SkeletalMeshComponent` property order confirms `RootMotionMode` and `RootMotionRotationMode`
-     are separated by exactly 8 bytes (`PreviousRMM`, `PendingRMM`, `OldPendingRMM`, `bRMMOneFrameDelay`), matching
+   - Exact cooked `Engine.SkeletalMeshComponent` property order (`RootMotionMode`, `PreviousRMM`, `PendingRMM`,
+     `OldPendingRMM`, `bRMMOneFrameDelay`, `RootMotionRotationMode`) confirms the two root-motion writes in
      `WillowPawn.InitializePawnMeshes`: write `Mesh.RootMotionMode = 3` (`RMM_Accel`) when `BodyClass.UseRootMotion` and
      `Mesh.RootMotionRotationMode = 1` (`RMRM_RotateActor`) when `BodyClass.UseRootRotation` (preflighting `Mesh`
      non-None and resident before the build's first write).
@@ -38,8 +38,8 @@ so a separate implementer lane can close every `NotRead` across all three files:
      (`L330`), reclassify from `NotRead` to `NotPorted` / `LayerAbsent`.
 3. **`mission_numbers.rs` (MN1–MN4b):**
    - Cooked + binary census confirms `WillowGameReplicationInfo` has zero strict subclasses and `WillowPlayerController`
-     has only one subclass (`WillowPendingLevelPlayerController`), a pure UnrealScript class with no C++ vtable and no
-     `GetCurrentPlaythrough` override—retiring `CONTROLLER_OVERRIDE` (`L182`) and `GRI_OVERRIDE` (`L198`).
+     has only one subclass (`WillowPendingLevelPlayerController`), a pure UnrealScript class with no native class
+     override for `GetCurrentPlaythrough`—retiring `CONTROLLER_OVERRIDE` (`L182`) and `GRI_OVERRIDE` (`L198`).
    - `WillowPlayerController.GetActiveMissionNumber` dereferences `GetAllMissions` entries unchecked -> `NONE_ENTRY`
      (`L391`) is malformed data (`Script` error), not `NotRead`.
    - `WillowGFxMovie3D.FocusOn`'s Y-clamp helper uses exact IEEE 754 branch order `if y < -bound { -bound } else if y <

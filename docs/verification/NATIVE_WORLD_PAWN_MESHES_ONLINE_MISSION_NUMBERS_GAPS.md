@@ -44,14 +44,14 @@ All remaining `NotRead` stops across `crates/ow-world/src/world/pawn_meshes.rs` 
 | PM1 | `crates/ow-world/src/world/pawn_meshes.rs:138` | `NO_HELPER` (`NotRead`) | `Engine.InstanceDataHelper` is always compiled into `Engine` in the real game; missing class-table entry is purely a host state | Reclassify from `NotRead` to `NotPorted` |
 | PM2a | `crates/ow-world/src/world/pawn_meshes.rs:151` (unloaded `BodyClass`) | `lazy_body_class` (`NotRead`) | `WillowPawn.InitializePawnMeshes` performs zero lazy object loads | Reclassify unloaded handle from `NotRead` to `NotPorted` (host residency boundary) |
 | PM2b | `crates/ow-world/src/world/pawn_meshes.rs:151` (failed `BodyClass`) | `lazy_body_class` (`NotRead`) | Failed definition load is a host store error, not unread native logic | Reclassify failed handle from `NotRead` to `NotPorted` (or `BadData`) |
-| PM3a | `crates/ow-world/src/world/pawn_meshes.rs:197` (`BodyClass.UseRootMotion`) | `ROOT_MOTION` (`NotRead`) | **Confirmed by exact layout spacing:** writes `Pawn.Mesh.RootMotionMode = 3` (`RMM_Accel`) right after `InitializeBodyComposition` | Preflight `Pawn.Mesh` non-None, resident, and declaring byte `RootMotionMode`; write `3` after build |
-| PM3b | `crates/ow-world/src/world/pawn_meshes.rs:197` (`BodyClass.UseRootRotation`) | `ROOT_MOTION` (`NotRead`) | **Confirmed by exact layout spacing:** writes `Pawn.Mesh.RootMotionRotationMode = 1` (`RMRM_RotateActor`) right after `InitializeBodyComposition` | Preflight `Pawn.Mesh` non-None, resident, and declaring byte `RootMotionRotationMode`; write `1` after build |
+| PM3a | `crates/ow-world/src/world/pawn_meshes.rs:197` (`BodyClass.UseRootMotion`) | `ROOT_MOTION` (`NotRead`) | **Confirmed by cooked `SkeletalMeshComponent` property order:** writes `Pawn.Mesh.RootMotionMode = 3` (`RMM_Accel`) right after `InitializeBodyComposition` | Preflight `Pawn.Mesh` non-None, resident, and declaring byte `RootMotionMode`; write `3` after build |
+| PM3b | `crates/ow-world/src/world/pawn_meshes.rs:197` (`BodyClass.UseRootRotation`) | `ROOT_MOTION` (`NotRead`) | **Confirmed by cooked `SkeletalMeshComponent` property order:** writes `Pawn.Mesh.RootMotionRotationMode = 1` (`RMRM_RotateActor`) right after `InitializeBodyComposition` | Preflight `Pawn.Mesh` non-None, resident, and declaring byte `RootMotionRotationMode`; write `1` after build |
 | ON1 | `crates/ow-world/src/world/online.rs:197` (`server_change_name`) | unread `GameInfo.ChangeName` subclass override (`NotRead`) | **Cooked census:** `Engine.GameInfo.ChangeName` is the ONLY `ChangeName` export in all 9 packages (0 of 4 subclasses override it) | Remove `NotRead` gate; dispatch any resolved `ChangeName` through the VM (or refuse unknown synthetic override as `NotPorted`) |
 | ON2 | `crates/ow-world/src/world/online.rs:212`, `L218` (`UNREAD`) | `WillowPlayerInput.SetupInputDevices()` (`NotRead`) | **Decoded:** clears and rebuilds `WillowPlayerInput`'s native key-action, dual-axis, and axis binding tables/maps from `WillowGlobals` and character-class `InputDeviceDefinition` lists; zero writes outside input-binding tables | Reclassify from `NotRead` to `NotPorted` / `LayerAbsent` (input-device binding layer) |
-| ON3 | `crates/ow-world/src/world/online.rs:314` (`subsystem`) | uninitialized `OnlineSubsystem.PlayerInterface` (`NotRead`) | **Decoded (`OnlineSubsystemSteamworks.Init`):** binds `PlayerInterface` to `this` (`OnlineSubsystemSteamworks`) during Steamworks SDK initialization; `GetOnlineSubsystem` only reads `GEngine.OnlineSubsystem` | Reclassify missing host `OnlineSetUp.interfaces` from `NotRead` to `NotPorted` / `LayerAbsent` |
+| ON3 | `crates/ow-world/src/world/online.rs:314` (`subsystem`) | uninitialized `OnlineSubsystem.PlayerInterface` (`NotRead`) | **Decoded (`OnlineSubsystemSteamworks.Init`):** binds `PlayerInterface` to `this` (`OnlineSubsystemSteamworks`) during Steamworks SDK initialization; `GetOnlineSubsystem` only reads `GameEngine.OnlineSubsystem` on the engine singleton | Reclassify missing host `OnlineSetUp.interfaces` from `NotRead` to `NotPorted` / `LayerAbsent` |
 | ON4 | `crates/ow-world/src/world/online.rs:330` (`subsystem`) | non-Steamworks `PlayerInterface` class (`NotRead`) | **Cooked census:** `OnlineSubsystemSteamworks` is the SOLE concrete `OnlineSubsystem` / `OnlinePlayerInterface` in PC Borderlands 2 (3 `OnlineSubsystem` classes total: 2 abstract + Steamworks) | Reclassify non-Steamworks `PlayerInterface` from `NotRead` to `NotPorted` (unsupported platform/synthetic class) |
 | ON5 | `crates/ow-world/src/world/online.rs:384` (`steamworks_login_status`) | unfilled Steamworks login state (`NotRead`) | `GetLoginStatus` rule is already read (`L391-405`); `LoggedInPlayerNum` / `LoggedInStatus` are initialized by external Steamworks SDK inside `OnlineSubsystemSteamworks.Init` | Reclassify missing host `OnlineSetUp.login_state` from `NotRead` to `NotPorted` / `LayerAbsent` |
-| MN1 | `crates/ow-world/src/world/mission_numbers.rs:182` (`current_playthrough`) | `CONTROLLER_OVERRIDE` (`NotRead`) | **Cooked + binary census:** `WillowPlayerController` has only 1 subclass (`WillowPendingLevelPlayerController`), which is pure UnrealScript with zero C++ vtable and no `GetCurrentPlaythrough` override | Replace exact-class check with `is_child_of(..., WillowPlayerController)` (`Script` error for non-`WillowPlayerController`) |
+| MN1 | `crates/ow-world/src/world/mission_numbers.rs:182` (`current_playthrough`) | `CONTROLLER_OVERRIDE` (`NotRead`) | **Cooked + binary census:** `WillowPlayerController` has only 1 subclass (`WillowPendingLevelPlayerController`), which is pure UnrealScript with no native class override for `GetCurrentPlaythrough` | Replace exact-class check with `is_child_of(..., WillowPlayerController)` (`Script` error for non-`WillowPlayerController`) |
 | MN2 | `crates/ow-world/src/world/mission_numbers.rs:198` (`current_playthrough`) | `GRI_OVERRIDE` (`NotRead`) | **Cooked census:** `WillowGame.WillowGameReplicationInfo` has **0** strict subclasses in all 9 packages | Remove strict-subclass `NotRead` at `L197-199`; read `CurrentPlaythrough` on any `WillowGameReplicationInfo` |
 | MN3 | `crates/ow-world/src/world/mission_numbers.rs:391` (`from_tracker`) | `NONE_ENTRY` (`NotRead`) | **Decoded:** `GetActiveMissionNumber` dereferences each `GetAllMissions` element unchecked (null-pointer crash in C++); `GetAllMissions` copies `MissionList[i].MissionDef` | Reclassify `None` entry from `NotRead` to `Script` / bad data error |
 | MN4a | `crates/ow-world/src/world/mission_numbers.rs:561` (`y_bound`, negative bound) | `FOCUS_BOUND` (`NotRead`) | **Decoded (`WillowGFxMovie3D` clamp helper):** exact IEEE 754 `if y < -bound { -bound } else if y < bound { y } else { bound }`; for `y == 0.0` and `bound < 0.0`, writes `-bound > 0.0` | Implement exact native clamp branch order (removing `NotRead`) |
@@ -70,23 +70,22 @@ cooked `Engine.upk` property-chain verification).**
   `Engine.InstanceDataHelper` and checks that it is an instance of `InstanceDataHelper`. In the real game that class is
   always compiled into `Engine`; its absence from the host class table is a host state (`NotPorted`, not `NotRead`).
 - **PM2a & PM2b (`pawn_meshes.rs:151`, `lazy_body_class`):** the native reads `Pawn.BodyClass` directly as a resident
-  object pointer with zero lazy `LoadObject` calls. Refusing an unloaded or failed `BodyClass` handle so the call stays
-  load-free is purely a host residency / store boundary (`NotPorted` for unloaded; `NotPorted` or `BadData` for failed).
+  object reference with zero lazy object or package loads. Refusing an unloaded or failed `BodyClass` handle so the call
+  stays load-free is purely a host residency / store boundary (`NotPorted` for unloaded; `NotPorted` or `BadData` for
+  failed).
 
 ### 2.2 Exact root-motion field writes on `Pawn.Mesh` (PM3a, PM3b, `pawn_meshes.rs:197`)
 - [NATIVE_INIT_PAWN_MESHES.md](NATIVE_INIT_PAWN_MESHES.md) section 2 step 4 previously left `RootMotionMode` and
   `RootMotionRotationMode` labeled "named by fit only" because `class_layout.py` stopped on a `MapProperty` in
   `SkeletalMeshComponent`.
-- Direct inspection of `Engine.SkeletalMeshComponent`'s cooked property chain in `Engine.upk` resolves this completely:
-  `RootMotionMode` (`ByteProperty`), `PreviousRMM` (`ByteProperty`), `PendingRMM` (`ByteProperty`), `OldPendingRMM`
-  (`ByteProperty`), `bRMMOneFrameDelay` (`IntProperty`), and `RootMotionRotationMode` (`ByteProperty`) sit
-  consecutively with an exact 8-byte separation (`1 + 1 + 1 + 1 + 4 = 8` bytes), matching the exact two 1-byte writes
-  separated by 8 bytes on `Pawn.Mesh` in `WillowPawn.InitializePawnMeshes`:
+- Direct inspection of `Engine.SkeletalMeshComponent`'s cooked property chain in `Engine.upk` (`RootMotionMode`,
+  `PreviousRMM`, `PendingRMM`, `OldPendingRMM`, `bRMMOneFrameDelay`, `RootMotionRotationMode`) confirms that the two
+  byte writes on `Pawn.Mesh` in `WillowPawn.InitializePawnMeshes` target those two reflected properties:
   - **PM3a (`BodyClass.UseRootMotion == true`):** writes `Pawn.Mesh.RootMotionMode = 3` (`ERootMotionMode.RMM_Accel`).
   - **PM3b (`BodyClass.UseRootRotation == true`):** writes `Pawn.Mesh.RootMotionRotationMode = 1`
     (`ERootMotionRotationMode.RMRM_RotateActor`).
-- **Null-mesh behavior and Off preflight:** native C++ dereferences `Pawn.Mesh` without a null check inside both `if`
-  blocks (only reached when `BodyComposition.Attachments` is non-empty and at least one of `UseRootMotion` or
+- **Null-mesh behavior and Off preflight:** native code dereferences `Pawn.Mesh` without a null check when either flag is
+  set (only reached when `BodyComposition.Attachments` is non-empty and at least one of `UseRootMotion` or
   `UseRootRotation` is true). Before `body_composition` commits its first write:
   - if either flag is true, preflight that `Pawn.Mesh` is declared and non-None (else script error), resident (else
     `NotPorted`), and declares byte property `RootMotionMode` (when `UseRootMotion`) and/or `RootMotionRotationMode`
@@ -111,21 +110,19 @@ executable inspection).**
   installed script (matching UnrealScript virtual dispatch; if a synthetic test subclass overrides `ChangeName` with an
   unmodeled body, treat any policy refusal as `NotPorted`, never `NotRead`).
 
-### 3.2 `WillowPlayerInput.SetupInputDevices()` decoded (ON2, `online.rs:212`, `L218`)
-- `WillowPlayerInput.SetupInputDevices()` is a native virtual that rebuilds the player input object's internal
-  controller/keyboard binding tables:
-  1. Clears `WillowPlayerInput`'s internal native binding arrays and `FName`-keyed lookup maps (action bindings,
-     dual-axis pairs, axis bindings, and cached binding maps).
-  2. Gathers `InputDeviceDefinition` lists from `WillowGlobals` (global default input devices) and, when `Outer` is a
-     `WillowPlayerController` with a character class carrying extra input devices, appends the character-class device
-     definitions.
-  3. Iterates each device definition's action bindings and axis bindings, substituting custom keybinds when the
-     controller's local user index is non-negative, and rebuilds the native lookup maps.
-- It writes **zero** gameplay state outside `WillowPlayerInput`'s native input-binding tables, and
-  `WillowPlayerController.SetupInputDevices` skips it completely when `PlayerInput` is None or not a
-  `WillowPlayerInput`.
-- Reclassify `WillowPlayerInput.SetupInputDevices()` (`online.rs:212`, `L218`) from `NotRead` to **`NotPorted` /
-  `LayerAbsent`** (input-device binding layer).
+### 3.2 `WillowPlayerInput.SetupInputDevices()` behavioral contract (ON2, `online.rs:212`, `L218`)
+- **Inputs:** receiver `WillowPlayerInput` (and its `Outer` when it is a `WillowPlayerController`), `WillowGlobals`
+  default `InputDeviceDefinition` lists, character-class `InputDeviceDefinition` lists (when present on the outer
+  `WillowPlayerController`), and the controller's local user custom keybinds (when its local user index is non-negative).
+- **Observable results & side effects:**
+  - Clears and rebuilds `WillowPlayerInput`'s internal native binding tables and name-keyed lookup maps (action
+    bindings, dual-axis pairs, axis bindings, and cached binding maps) from global defaults plus character-class device
+    definitions, substituting any custom keybinds for a non-negative local user index.
+  - Writes **zero** gameplay state outside `WillowPlayerInput`'s internal input-binding tables, and
+    `WillowPlayerController.SetupInputDevices` skips the call completely when `PlayerInput` is `None` or not a
+    `WillowPlayerInput`.
+- **Implementer action:** reclassify `WillowPlayerInput.SetupInputDevices()` (`online.rs:212`, `L218`) from `NotRead` to
+  **`NotPorted` / `LayerAbsent`** (input-device binding layer).
 
 ### 3.3 `OnlineSubsystemSteamworks` initialization and sole concrete class census (ON3–ON5)
 - **ON4 (`online.rs:330`):** full class census across all nine script packages finds **three** `Engine.OnlineSubsystem`
@@ -134,17 +131,19 @@ executable inspection).**
   `OnlinePlayerInterface` implementation in PC Borderlands 2; `GearboxFramework.SparkInterfaceImpl.GetLoginStatus` is
   the SHiFT Spark service, not `OnlineSubsystem.PlayerInterface`). Any non-Steamworks `PlayerInterface` is therefore an
   unsupported platform / synthetic class -> reclassify from `NotRead` to **`NotPorted`**.
-- **ON3 (`online.rs:314`) and ON5 (`online.rs:384`):** direct inspection of `OnlineSubsystemSteamworks.Init()` confirms:
-  1. Resets `LoggedInPlayerNum = -1` and `LoggedInStatus = 0` (`LS_NotLoggedIn`).
-  2. Calls Steamworks SDK initialization (`InitSteamworks`), which populates `LoggedInPlayerNum` and `LoggedInStatus`
-     from Steam user state.
-  3. Dispatches the subsystem's interface-setter script events (`SetPlayerInterface(this)`, `SetPlayerInterfaceEx(this)`,
-     `SetSystemInterface(this)`, `SetGameInterface(...)`, etc.), binding `OnlineSubsystem.PlayerInterface` to `this`
-     (`OnlineSubsystemSteamworks`).
-  4. `GameEngine.GetOnlineSubsystem()` itself simply casts `GEngine` to `GameEngine` and returns
-     `GameEngine.OnlineSubsystem` with zero side effects.
-- Both `OnlineSetUp.interfaces` (`L314`) and `OnlineSetUp.login_state` (`L384`) therefore guard external Steamworks SDK
-  initialization state, not unread native logic -> reclassify both from `NotRead` to **`NotPorted` / `LayerAbsent`**.
+- **ON3 (`online.rs:314`) and ON5 (`online.rs:384`) behavioral contract:**
+  - **Inputs:** receiver `OnlineSubsystemSteamworks` (for `Init`), engine singleton (for `GameEngine.GetOnlineSubsystem`).
+  - **Observable results & side effects:**
+    - `OnlineSubsystemSteamworks.Init()` resets `LoggedInPlayerNum = -1` and `LoggedInStatus = 0` (`LS_NotLoggedIn`),
+      runs Steamworks SDK initialization to populate `LoggedInPlayerNum` and `LoggedInStatus` from Steam user state, and
+      dispatches the subsystem's interface-setter script events (`SetPlayerInterface(this)`,
+      `SetPlayerInterfaceEx(this)`, `SetSystemInterface(this)`, `SetGameInterface(...)`, etc.) so
+      `OnlineSubsystem.PlayerInterface` points to `this` (`OnlineSubsystemSteamworks`).
+    - `GameEngine.GetOnlineSubsystem()` returns `GameEngine.OnlineSubsystem` when the engine singleton is a `GameEngine`
+      (else `None`) with zero side effects.
+  - **Implementer action:** both `OnlineSetUp.interfaces` (`L314`) and `OnlineSetUp.login_state` (`L384`) guard external
+    Steamworks SDK initialization state, not unread native logic -> reclassify both from `NotRead` to **`NotPorted` /
+    `LayerAbsent`**.
 
 ---
 
@@ -157,7 +156,7 @@ executable inspection).**
 - **MN1 (`mission_numbers.rs:182`, `CONTROLLER_OVERRIDE`):**
   - Across all nine script packages, `WillowGame.WillowPlayerController` has **only one** strict subclass:
     `WillowGame.WillowPendingLevelPlayerController`.
-  - `WillowPendingLevelPlayerController` has **no** C++ class or vtable in `Borderlands2.exe` (pure UnrealScript
+  - `WillowPendingLevelPlayerController` has **no** native class or override in `Borderlands2.exe` (pure UnrealScript
     subclass declaring only `PostBeginPlay`, `Destroyed`, `GenericPlayerInitialization`, `GetPlayerStandIn`,
     `ClearPlayerStandIn`, `GetLoginStatus`, and `HandleSignInChange`—no `GetCurrentPlaythrough`).
   - Therefore every `WillowPlayerController` subclass in the game inherits `WillowPlayerController`'s exact native
@@ -178,25 +177,25 @@ executable inspection).**
 - Therefore a `None` entry in `GetAllMissions` is malformed data, not unread native logic -> reclassify `L391` from
   `NotRead` to a **`Script` / bad-data error** (matching every other malformed field in `mission_numbers.rs`).
 
-### 4.3 `WillowGFxMovie3D.FocusOn` Y-offset clamp for negative and NaN bounds (MN4a, MN4b, `mission_numbers.rs:561`)
-- Direct inspection of `WillowGFxMovie3D.FocusOn` and its offset/clamp virtuals confirms the exact single-precision
-  floating-point sequence:
-  1. `FocusOn(Thing)` runs the chain step on `Thing`, stores `FocusObject = Thing`, and calls the offset update.
-  2. The offset update zeroes `FocusOffset` (`X = 0.0`, `Y = 0.0`, `Z = 0.0`), centers `X`/`Y` when `FocusObject !=
-     None`, resets `FocusOffset.X = 0.0` and `FocusOffset.Z = 0.0`, and calls the Y-clamp helper.
-  3. The Y-clamp helper reads `stage_height` and `stage_scale`, reads `y = FocusOffset.Y`, computes
-     `bound = (stage_height - stage_scale * stage_height) * 0.5` in `f32`, and assigns `FocusOffset.Y` by exact IEEE
-     754 branch order:
-     - if `y < -bound` -> writes **`-bound`**;
-     - else if `y < bound` -> writes **`y`**;
-     - else -> writes **`bound`**.
-- Exact consequences for `FocusOn(None)` (`y == 0.0`):
-  - **Valid non-negative bound (`bound >= 0.0`, including `FocusStage.NO_PLAYER` `(0.0, 0.0)`):** writes **`0.0`**.
-  - **Negative bound (`MN4a`, `bound < 0.0`, e.g. `scale > 1.0`):** `0.0 < -bound` is true -> writes **`-bound`** (a
-    positive float).
-  - **NaN bound (`MN4b`, `bound.is_nan()`):** both `<` comparisons evaluate false (IEEE 754 unordered) -> falls through
-    to `else` and writes **`bound` (`NaN`)**.
-- Implementer action: replace `y_bound`'s `NotRead` (`L561`) with the exact native clamp function
+### 4.3 `WillowGFxMovie3D.FocusOn` Y-offset clamp behavioral contract (MN4a, MN4b, `mission_numbers.rs:561`)
+- **Inputs:** receiver `WillowGFxMovie3D`, target `Thing` (`GFxObject` or `None`), and single-precision movie stage
+  parameters (`stage_height`, `stage_scale`).
+- **Observable results:**
+  - `FocusObject` is updated to `Thing`, `FocusOffset.X` and `FocusOffset.Z` end at `0.0`, and `FocusOffset.Y` is
+    clamped using `bound = (stage_height - stage_scale * stage_height) * 0.5` (`f32`) with exact IEEE 754 branch order:
+    - if `y < -bound` -> **`-bound`**;
+    - else if `y < bound` -> **`y`**;
+    - else -> **`bound`**.
+  - For `FocusOn(None)` (where `y == 0.0`):
+    - **Non-negative bound (`bound >= 0.0`, including `FocusStage.NO_PLAYER` `(0.0, 0.0)`):** writes **`0.0`**.
+    - **Negative bound (`MN4a`, `bound < 0.0`, e.g. `scale > 1.0`):** `0.0 < -bound` holds -> writes **`-bound`** (a
+      positive float).
+    - **NaN bound (`MN4b`, `bound.is_nan()`):** both `<` comparisons evaluate false (IEEE 754 unordered) -> falls through
+      to `else` and writes **`bound` (`NaN`)**.
+- **Side effects and observable ordering constraints:** `FocusOn(Thing)` runs the chain step on `Thing` and writes
+  `FocusObject = Thing` before recomputing `FocusOffset` (zeroing `FocusOffset`, centering `X`/`Y` when `FocusObject !=
+  None`, resetting `X = 0.0` and `Z = 0.0`, and applying the Y clamp).
+- **Implementer action:** replace `y_bound`'s `NotRead` (`L561`) with the exact native clamp function
   `clamp_focus_y(y, stage)` (or if the host forbids storing `NaN` in `FocusOffset`, refuse `NaN` as `Script` /
   `NotPorted`, never `NotRead`).
 
