@@ -412,6 +412,22 @@ to `AllSkillsOfType` and `HasTrainedASkillOfType`); and (3) remaining L3/L5 deat
 `WillowPlayerController.GetWillowPlayerPawn`), plus a full audit of the L5 `DropLootOnDeath` -> `WillowPickup` chain.
 No code changed, so no measured number moved. UNVERIFIED in game. Decision `2026-12-05-13`.
 
+**ANALYST-INVENTORY-EQUIP-AND-ANIM-TREE (2026-12-04, pc-hummer, docs only, on
+docs/native-inventory-equip-and-anim-tree from main 0c70b77e, rebased onto ef0b55b3):** AI-assisted (Antigravity /
+Gemini 4 Neon). NATIVE_INVENTORY_EQUIP_AND_ANIM_TREE.md supplies clean-room evidence and contracts for the remaining
+unread native rules behind `NotRead` guards in `crates/ow-inventory/`: (1) `InventoryActors` / `ItemActors`
+(`BaseClass == None` resolves `Engine.Inventory` for both; 100-examined vs 100-skipped caps; no `bDeleteMe` check; FIFO
+vs LIFO `AddInventory`); (2) `InitializeAttributeSlots` / `InitializeAttributeSlotsForNameParts` across all 15
+`WillowInventory` classes (`(item, None)` eval context after silent `TempStatModifier` update, unpacked/duplicate slot
+write and last-slot name-part seeding, 3-tier transient runtime `SkillDefinition` factory, unguarded null
+definition and 32-bit wrap/indefinite); (3) `RecomputeNormalizedDamageValues` (unguarded null `WeaponTypeDefinition`,
+zero notifications, single-accum / double-final stack combine); (4) `CacheWeaponCard` (`VISIT` retired, `REMAP_CONTEXT`
+corrected to `WorldInfo.GRI`, single-precision modes 0-3 rounding and `1e-8f` cutoff, NaN left-cursor skip and filter
+pass); and (5) `SkeletalMeshComponent.SetAnimTreeTemplate` (`AnimNodeSequence.StopCameraAnim`, pooled `AnimNodeSlot`
+registry passes 1-2, no-op `GetAnimTree` hook, `bForceNonThreadedSkelUpdate` clear, `AnimTreePool`/duplication,
+`InitAnimTree(true)` + `Owner.PostInitAnimTree` + `Owner.AnimTreeUpdated`). Records approved Hub rulings R1-R3. No code
+changed, so no measured number moved. UNVERIFIED in game. Decision 2026-12-04-42.
+
 **ANALYST-GUN-SHOTS-AND-DIALOG-GROUP (2026-12-04, pc-hummer, docs only, on docs/native-gun-shots-and-dialog-group from
 main 8bda5b94, rebased onto ef0b55b3):** AI-assisted (Antigravity / Gemini 4 Neon). NATIVE_GUN_SHOTS_AND_DIALOG_GROUP.md
 supplies evidence for future implementation of (1) multi-pellet weapon shots (`SharedFireAmmunition` spends `ShotCost`
