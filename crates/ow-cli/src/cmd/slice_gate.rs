@@ -685,6 +685,99 @@ pub const COMBAT_COLLISION_SETUP: &str = "harness input: the combat world's coll
      UNVERIFIED stand-in, the hub's ruling for lane IMPL-COMBAT-WORLD-COLLISION: this world loads no level, so no \
      level geometry answers a trace or a box test)";
 
+/// Per-call harness input line when [`CombatAwarenessHost::exposure`] answers `1.0` in a mapless `NoLevel` world
+/// (approved hub ruling L3-R1; UNVERIFIED).
+pub const AWARENESS_EXPOSURE_NO_LEVEL_LINE: &str = "harness input: CombatAwarenessHost answered AI line-of-sight \
+     exposure = 1.0 (mapless NoLevel holds no occluding level geometry; hub ruling L3-R1, UNVERIFIED)";
+
+/// The Off combat slice world's [`ow_ai::awareness::vm::Host`] (lane `IMPL-COMBAT-AWARENESS-WIRING`, hub ruling L3-R1;
+/// UNVERIFIED). Reads `TargetableList` via `ow_combat::reset_ai::targetables`, reads cooked `Actor.bCanTarget`, and
+/// answers `exposure = 1.0` (logged) ONLY when the installed collision model holds no geometry (`NoLevel`); on `--map`
+/// worlds with geometry it refuses honestly with `NotYet { LayerAbsent }`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CombatAwarenessHost;
+
+impl ow_ai::awareness::vm::Host for CombatAwarenessHost {
+    fn exposure(
+        &mut self,
+        vm: &mut ow_vm::api::Vm,
+        _viewer: ow_object::ids::ObjRef,
+        _target: ow_object::ids::ObjRef,
+    ) -> Result<f32, ow_vm::error::VmError> {
+        if vm.parity == ParityMode::Off
+            && ow_world::placement::collision_model(vm)?.is_some_and(|m| m.holds_no_geometry())
+        {
+            vm.log.push(AWARENESS_EXPOSURE_NO_LEVEL_LINE.to_string());
+            return Ok(1.0);
+        }
+        Err(ow_core::NotYet::layer_absent(
+            "AI line-of-sight exposure",
+            "level visibility raycast",
+            "NATIVE_AI_AWARENESS.md",
+        )
+        .into())
+    }
+
+    fn targetables(&mut self, vm: &mut ow_vm::api::Vm) -> Result<Vec<ow_object::ids::ObjRef>, ow_vm::error::VmError> {
+        ow_combat::reset_ai::targetables(vm)
+    }
+
+    fn can_be_targeted(
+        &mut self,
+        vm: &mut ow_vm::api::Vm,
+        actor: ow_object::ids::ObjRef,
+    ) -> Result<bool, ow_vm::error::VmError> {
+        let entry = vm.space.heap.get(actor)?;
+        let slotless = vm
+            .space
+            .classes
+            .get_layout(entry.class)
+            .is_some_and(|l| entry.slots.len() < l.slot_count() as usize);
+        if vm.defs.is_unloaded(&vm.space, actor) || vm.defs.is_failed(&vm.space, actor) || slotless {
+            return Err(ow_core::NotYet::not_read(
+                "CombatAwarenessHost.can_be_targeted: unloaded actor",
+                "NATIVE_AI_AWARENESS.md",
+            )
+            .into());
+        }
+        let class = entry.class;
+        let Some(prop) = vm.space.prop(class, "bCanTarget") else {
+            return Ok(false);
+        };
+        let decl = vm.space.classes.decl(prop).ok_or_else(|| ow_vm::error::VmError::Script {
+            function: "CombatAwarenessHost.can_be_targeted".to_string(),
+            message: "bCanTarget has no declaration".to_string(),
+        })?;
+        if !matches!(decl.kind, ow_object::layout::PropKind::Bool) || decl.array_dim != 1 {
+            return Err(ow_vm::error::VmError::Script {
+                function: "CombatAwarenessHost.can_be_targeted".to_string(),
+                message: "bCanTarget is not declared as a scalar bool".to_string(),
+            });
+        }
+        match vm.space.read(actor, ow_object::ids::PropAddr::scalar(prop))? {
+            ow_object::value::Value::Bool(b) => Ok(*b),
+            other => Err(ow_vm::error::VmError::Script {
+                function: "CombatAwarenessHost.can_be_targeted".to_string(),
+                message: format!("bCanTarget holds {}, not a bool", other.kind_name()),
+            }),
+        }
+    }
+}
+
+/// Installs [`CombatAwarenessHost`] on `vm` over `globals_def` (`GD_Globals.General.Globals`), Off only.
+pub(crate) fn install_combat_awareness_host(
+    vm: &mut ow_vm::api::Vm,
+    globals_def: ow_object::ids::ObjRef,
+) -> Result<(), ow_vm::error::VmError> {
+    if vm.parity != ParityMode::Off {
+        return Err(ow_vm::error::VmError::Registration {
+            key: "CombatAwarenessHost".to_string(),
+            reason: "CombatAwarenessHost is an Off harness setting; Reference installs nothing",
+        });
+    }
+    ow_ai::awareness::vm::install(vm, Rc::new(std::cell::RefCell::new(CombatAwarenessHost)), globals_def)
+}
+
 /// The slice's combat world without a map (lane IMPL-COMBAT-WORLD-COLLISION, the hub's ruling): link 9's `NoLevel`
 /// collision service, logged as [`COMBAT_COLLISION_SETUP`], then `SetPhysics`' no-floor base search under its harness
 /// setting (review of #798, R1), which logs its own line, then the combat run's spawn positions
@@ -716,6 +809,9 @@ fn run_combat(cooked: &Path, grading: Grading, ran: &mut [Option<Ran>], map: Opt
                 // Hub ruling 2026-12-04-05 (lane IMPL-LINK14-BLEED-NATIVES): no-geometry teleport stand-in is limited
                 // to the mapless combat world (`NoLevel` holds no collision geometry; UNVERIFIED).
                 ow_combat::bleed_natives::enable_headless_no_geometry_teleport(&mut world.vm)?;
+                // Hub ruling L14-R5: mapless `NoLevel` world-geometry `Actor.Trace` (`bTraceActors=false`) returns a
+                // logged miss because `NoLevel` holds no level geometry or component bounds (Off only; UNVERIFIED).
+                ow_world::world::actor_trace::enable_no_level_world_geometry_trace_miss(&mut world.vm)?;
                 let bridge = combat::MissionBridge::new(&mut world)?;
                 (world, bridge)
             }
@@ -735,11 +831,49 @@ fn run_combat(cooked: &Path, grading: Grading, ran: &mut [Option<Ran>], map: Opt
         // Hub ruling 2026-12-04-05 (lane IMPL-LINK14-BLEED-NATIVES): headless presentation stand-ins for link 13-14
         // bleed-out natives (Off only; logs its own set-up line; UNVERIFIED).
         ow_combat::bleed_natives::enable_headless_presentation(&mut world.vm)?;
+        // Hub ruling 1 on #597 (NATIVE_PARTICLE_ACTIVATION.md section 7; PR #881 r1 finding 5): supply the approved
+        // slice particle engine flags for link 13-14 screen-particle SetTemplate / ActivateSystem (Off only; UNVERIFIED).
+        {
+            let flags = ow_inventory::attach_mesh::particle_activation::ParticleEngineFlags::SLICE;
+            ow_inventory::attach_mesh::particle_activation::add_particle_engine_flags(&mut world.vm, flags)?;
+            world.vm.log.push(format!(
+                "{}: GIsGame {}, GIsEditor {}, particles allowed {}, game-thread LOD {}, force lowest LOD {}, LOD bias {}, system detail mode {} (UNVERIFIED)",
+                crate::cmd::inventory::equip_run::PARTICLE_FLAGS,
+                flags.is_game,
+                flags.is_editor,
+                flags.particles_allowed,
+                flags.game_thread_lod,
+                flags.force_lowest,
+                flags.lod_bias,
+                flags.system_detail_mode
+            ));
+        }
+        // Hub ruling on NATIVE_ACTOR_SETBASE.md §4.2: headless audio stand-in for `Actor.PlayAkEvent` in Off
+        // (logs `AUDIO_INPUT`; UNVERIFIED).
+        ow_inventory::link6::enable_audio_stand_in(&mut world.vm)?;
         // The manager's inputs (review r2 of #808, item 1): the default route leaves the globals' TheGlobalsDefinition
         // unset (the mission bridge caches its own), so it is preloaded once (idempotently with `MissionBridge::new`);
         // then the definition and its CombatMusicProperties are loaded when they are handles. Each a logged,
         // UNVERIFIED harness input.
         combat::preload_globals_definition(&mut world)?;
+        // Lane IMPL-COMBAT-AWARENESS-WIRING (hub ruling L3-R1; UNVERIFIED): install CombatAwarenessHost over the
+        // preloaded GlobalsDefinition so `WillowMind.NotifyAttackedBy` has targetables, `bCanTarget`, and mapless
+        // `NoLevel` exposure = 1.0 (while `--map` routes with geometry still refuse with `LayerAbsent`).
+        let willow_globals = world
+            .query()
+            .try_borrow()
+            .map_err(|_| ow_vm::error::VmError::ServiceBorrowed("WorldQuery"))?
+            .globals();
+        if let Some(wg) = willow_globals
+            && let Some(ow_object::value::Value::Object(Some(gdef))) =
+                ow_inventory::equip::read_prop(&world.vm, wg, "TheGlobalsDefinition")
+        {
+            if world.vm.defs.is_unloaded(&world.vm.space, gdef) {
+                world.vm.defs.ensure_loaded(&mut world.vm.space, gdef)?;
+                world.vm.log.extend(world.vm.defs.take_log());
+            }
+            install_combat_awareness_host(&mut world.vm, gdef)?;
+        }
         ow_combat::combat_music::preload_manager_inputs(&mut world.vm)?;
         // The dialog globals `AddKillStreakScore` reads (lane IMPL-LINKS-3-4-TAIL; a logged UNVERIFIED harness input).
         ow_combat::links34_tail::preload_dialog_globals(&mut world.vm)?;
@@ -789,7 +923,21 @@ fn run_combat(cooked: &Path, grading: Grading, ran: &mut [Option<Ran>], map: Opt
         let mut r = Ran::default();
         let rows_before: Vec<String> = run.row_ids().map(str::to_string).collect();
         let log_before = run.world().vm.log.len();
+        if LINKS[i].name == "bleed_out_respawn" {
+            // Link 14-only setup (PR #887 Sol r2 finding 4): preload `WillowGame.ICoordinatedEffectTargetProxy`
+            // (logged UNVERIFIED harness input) so Link 14's load-free `PushEffect`/`PopEffect` proxy check has a
+            // proven negative on `WillowPlayerPawn` without allowing a load error to block L1-L13.
+            let (line, outcome) =
+                preload_class(&mut run.world().vm, ow_combat::l14_respawn_tail::COORDINATOR_TARGET_PROXY_INTERFACE);
+            run.world().vm.log.push(line);
+            if let Err(e) = outcome {
+                r.stop = Some(typed_stop("setup", &e));
+            }
+        }
         for step in LINKS[i].steps {
+            if r.stop.is_some() {
+                break;
+            }
             let step = match bind(step, &bound) {
                 Ok(s) => s,
                 Err(text) => {
