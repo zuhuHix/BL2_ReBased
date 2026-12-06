@@ -47,29 +47,28 @@ package metadata and is **UNVERIFIED** in the running game (no live `bl-sdk` ses
 
 ### 2.1 Additive auto-name while issuing notifies (`tree_ticks.rs:241`, `AUTO_NAME_ISSUING`)
 
-Inspection of `WillowGame.WillowAnimNodeSequenceAdditiveBlend.SetAnim(NewSeqName)` settles the exact name source when
-`bAutoGenerateAdditiveSeqName` is true (`UNVERIFIED` in game):
+Behavioral contract for `WillowGame.WillowAnimNodeSequenceAdditiveBlend.SetAnim(NewSeqName)` during `UpdateAnimations`
+(where `NewSeqName` is `None`, `UNVERIFIED` in game):
 
-1. It first calls the parent `Engine.AnimNodeSequence.SetAnim(NewSeqName)` (during `UpdateAnimations`, `NewSeqName` is
-   `None`).
-   - If `bIsIssuingNotifies` is false **or** the node's `AnimSeqName` already equals `NewSeqName`, the base call writes
-     `AnimSeqName = NewSeqName` (`None`), clears `AnimSeq = None`, and sets `AnimLinkupIndex = -1`.
-   - If `bIsIssuingNotifies` is true **and** the node's `AnimSeqName` differs from `NewSeqName` (the notify guard
-     holds), the base call returns early without modifying `AnimSeqName`, `AnimSeq`, or `AnimLinkupIndex`.
-2. Immediately afterward, if `bAutoGenerateAdditiveSeqName` is set, the override converts the node's current
-   **`AnimSeqName`** (NOT the `NewSeqName` parameter) to text, prepends `"Add_"`, interns the resulting name, writes it
-   to `AddAnimSeqName`, and calls `SetAddAnim(AddAnimSeqName)`.
-3. Therefore, during `UpdateAnimations` (which invokes `SetAnim(None)`):
-   - When the notify guard does **not** hold: the node's `AnimSeqName` has just been set to `None`, so the built name
-     is `"Add_None"`.
-   - When the notify guard **does** hold (`bIsIssuingNotifies == true` and `AnimSeqName` is a non-`None` name `X`):
-     the node's `AnimSeqName` still holds `X`, so the built name is **`"Add_" + X`**.
+- **Inputs:** the sequence node's `bIsIssuingNotifies`, `bAutoGenerateAdditiveSeqName`, and current `AnimSeqName`, plus
+  the requested `NewSeqName` (`None`).
+- **Observable results:**
+  - **Notify guard inactive (`!bIsIssuingNotifies` or `AnimSeqName == NewSeqName`):** `AnimSeqName` becomes `None`,
+    `AnimSeq` clears to `None`, and `AnimLinkupIndex` becomes `-1`. When `bAutoGenerateAdditiveSeqName` is set,
+    `AddAnimSeqName` becomes `"Add_None"`.
+  - **Notify guard active (`bIsIssuingNotifies` and `AnimSeqName == X != None`):** `AnimSeqName`, `AnimSeq`, and
+    `AnimLinkupIndex` remain unchanged. When `bAutoGenerateAdditiveSeqName` is set, `AddAnimSeqName` becomes
+    **`"Add_" + X`** (formatted from the node's post-base `AnimSeqName`, not from the `NewSeqName` parameter).
+- **Side effects and observable ordering constraints:**
+  - The base `AnimNodeSequence.SetAnim` update (or notify-guard early exit) resolves before the additive name is
+    formatted, so `AddAnimSeqName` always reflects the node's resulting `AnimSeqName` and is then passed to `SetAddAnim`.
+  - In Off preflight, look up `"Add_None"` or `"Add_" + kept_name_text` without interning; intern and write
+    `AddAnimSeqName` only during commit.
 
 **Clean-room Off contract (`tree_ticks.rs:241`):**
 - Remove the `AUTO_NAME_ISSUING` refusal completely.
-- When `bAutoGenerateAdditiveSeqName` is set: build the target additive name text as `"Add_None"` when the notify guard
-  does not hold, or `"Add_" + kept_name_text` when the notify guard holds.
-- Look up that exact text in preflight (without interning), and intern and write it to `AddAnimSeqName` during commit.
+- Compute the target additive name text from the post-base `AnimSeqName` (`"Add_None"` when unguarded, `"Add_" +
+  kept_name_text` when guarded), preflight without interning, and intern/write `AddAnimSeqName` on commit.
 
 ### 2.2 Exhaustive scan of all 57 `Engine.AnimNode` classes (`tree_ticks.rs:288`, `per_node_step`)
 
@@ -107,64 +106,42 @@ the entire engine** (`UNVERIFIED` in game):
 
 ### 2.3 Sequence-change cache clear and `MetaData` pass (`tree_ticks.rs:297`, `SEQUENCE_CHANGES`)
 
-When `Engine.AnimNodeSequence.SetAnim(None)` runs (notify guard does not hold) and the node's previous `AnimSeq` was
-non-null (`old_AnimSeq != None`), `SetAnim` performs two steps (`UNVERIFIED` in game):
+Behavioral contract when `Engine.AnimNodeSequence.SetAnim(None)` runs unguarded on a node whose previous `AnimSeq` is
+non-null (`UNVERIFIED` in game):
 
-1. **Clear pose caches:** empties the node's native-only `CachedBoneAtoms` and `CachedCurveKeys` buffers and writes
-   `CachedNumDesiredBones = 0` (which `UpdateAnimations` also writes at the end of the node step).
-2. **Walk `old_AnimSeq.MetaData`:** iterates `old_AnimSeq.MetaData` and calls the metadata `AnimUnset(node)` hook on
-   each non-null entry. An exhaustive scan of all `Engine.AnimMetaData` classes registered in `Borderlands2.exe` finds
-   **only three classes**:
-   - **`Engine.AnimMetaData`:** empty **no-op**.
-   - **`Engine.AnimMetaData_SkelControl`** and **`Engine.AnimMetaData_SkelControlKeyFrame`:** share one body. When
-     `node.SkelComponent != None`, iterates `SkelControlNameList`; for each non-`None` name, calls
-     `SkelComponent.FindSkelControl(name)` and, if a control is found, removes this sequence node from that skel
-     control's active sequence list. When `node.SkelComponent == None` or `SkelControlNameList` has no non-`None`
-     entries, it is a **no-op**.
-
-**Clean-room Off contract (`tree_ticks.rs:297`):**
-- When `old_AnimSeq` is non-null and the reset runs:
-  - Require `old_AnimSeq` to be resident (else **`NotPorted`**).
-  - Read `old_AnimSeq.MetaData`. For each non-null entry:
-    - Require the entry to be resident (else **`NotPorted`**).
-    - If its class is `Engine.AnimMetaData` (base class): **no-op**.
-    - If its class is `Engine.AnimMetaData_SkelControl` or `Engine.AnimMetaData_SkelControlKeyFrame`: if
-      `node.SkelComponent == None` or `SkelControlNameList` contains no non-`None` name, **no-op**; otherwise refuse
-      with **`NotPorted`** (native `SkelControlBase` lookup/detach is not yet ported).
-    - Any other / stand-in metadata class: **`NotPorted`**.
-  - When all metadata entries are no-ops (including an empty `MetaData` array), proceed with the sequence reset
-    without refusal. (The native-only `CachedBoneAtoms` and `CachedCurveKeys` buffers do not exist as reflected slots
-    in the headless VM; `CachedNumDesiredBones` is written to `0`.)
+- **Inputs:** the node (`SkelComponent`), the previous sequence `old_AnimSeq`, and `old_AnimSeq.MetaData`.
+- **Observable results (exhaustive 3-class `Engine.AnimMetaData` census in `Borderlands2.exe`):**
+  - `CachedNumDesiredBones` becomes `0` and native-only pose/curve caches (`CachedBoneAtoms`, `CachedCurveKeys`) are
+    emptied.
+  - Each non-null entry in `old_AnimSeq.MetaData` receives its `AnimUnset(node)` notification:
+    - **`Engine.AnimMetaData`:** exact no-op.
+    - **`Engine.AnimMetaData_SkelControl`** and **`Engine.AnimMetaData_SkelControlKeyFrame`:** exact no-op when
+      `node.SkelComponent == None` or `SkelControlNameList` contains no non-`None` name; otherwise detaches this sequence
+      node from each named `SkelControlBase` resolved through `SkelComponent.FindSkelControl`.
+- **Side effects and observable ordering constraints:**
+  - Pose-cache clearing precedes `MetaData` unset notifications; `MetaData` entries are notified in array order.
+  - In Off preflight, require `old_AnimSeq` and each non-null `MetaData` entry to be resident (else `NotPorted`), treat
+    empty `MetaData`, base `AnimMetaData`, and inactive `AnimMetaData_SkelControl*` entries (no `SkelComponent` or no
+    non-`None` control names) as no-ops, and refuse active `SkelControlBase` detach or unknown metadata classes with
+    `NotPorted`.
 
 ### 2.4 Additive sequence mesh link-up (`tree_ticks.rs:263`, `LINKUP`)
 
-Full inspection of `WillowGame.WillowAnimNodeSequenceAdditiveBlend.SetAddAnim`, `Engine.AnimSet` mesh link-up index
-lookup, and mesh link-up table construction settles the mesh link-up step (`UNVERIFIED` in game):
+Behavioral contract when `WillowGame.WillowAnimNodeSequenceAdditiveBlend.SetAddAnim` finds a resident matching
+`AnimSequence` (`FoundSeq`) via `FindAnimSequence` (`UNVERIFIED` in game):
 
-1. When `FindAnimSequence` matches a resident `AnimSequence` (`FoundSeq`):
-   - Writes `node.AddAnimSeq = FoundSeq`.
-   - Fetches `AnimSet = FoundSeq.Outer`.
-   - Resolves the mesh link-up index for `SkelComponent.SkeletalMesh` on `AnimSet`:
-     - Ensures the mesh's full pathname is cached as an interned name on `SkeletalMesh`.
-     - Looks up that name in `AnimSet`'s native-only `SkelMesh2LinkupCache` map (from mesh name to index).
-     - On cache hit: returns the stored index into `AnimSet.LinkupCache`.
-     - On cache miss: appends a new mesh link-up entry at `idx = AnimSet.LinkupCache.Length`, records
-       `MeshPathName` mapping to `idx` in `SkelMesh2LinkupCache`, and builds the link-up entry for
-       `(SkeletalMesh, AnimSet)`, which:
-       - builds `BoneToTrackTable` (one int per `RefSkeleton` bone, giving its matching track index in
-         `AnimSet.TrackBoneNames`, or `-1` if absent);
-       - when `AnimSet`'s cached translation-flag byte arrays do not yet match `TrackBoneNames.Length`, populates them
-         from `AnimSet.UseTranslationBoneNames` and `AnimSet.ForceMeshTranslationBoneNames`;
-       - validates duplicate track mappings and returns `idx`.
-   - Writes `node.AddAnimLinkupIndex = idx`.
-   - When an internal tracking global is non-zero, sets a tracking bit on `FoundSeq`.
-
-**Clean-room Off contract (`tree_ticks.rs:263`):**
-- Because `AnimSet.LinkupCache` and `AnimSet.SkelMesh2LinkupCache` are native-only transient caches not modelled as
-  reflected properties on `AnimSet` (and require the `SkeletalMesh` reference-skeleton asset), refusing when an
-  additive sequence lookup finds a match is a **host native-cache port boundary (`NotPorted`)**, not `NotRead`. (If a
-  future implementer adds a host link-up cache service, the exact algorithm above can populate `AddAnimSeq` and
-  `AddAnimLinkupIndex` directly.)
+- **Inputs:** the matched `FoundSeq` (and its owning `AnimSet = FoundSeq.Outer`), `SkelComponent.SkeletalMesh`, and the
+  `AnimSet`'s native transient link-up caches (`LinkupCache`, `SkelMesh2LinkupCache`).
+- **Observable results:**
+  - `node.AddAnimSeq` is set to `FoundSeq` and `node.AddAnimLinkupIndex` is set to the `AnimSet.LinkupCache` entry index
+    for `SkeletalMesh` (reusing an existing cached entry keyed by `SkeletalMesh`'s full pathname, or appending a new
+    link-up entry mapping each `RefSkeleton` bone to its `AnimSet.TrackBoneNames` index or `-1`, while initializing
+    `AnimSet`'s translation-flag arrays from `UseTranslationBoneNames` and `ForceMeshTranslationBoneNames` if unsized).
+- **Side effects and observable ordering constraints:**
+  - `AnimSet.LinkupCache` and `AnimSet.SkelMesh2LinkupCache` are native-only transient caches not exposed as reflected
+    properties on `AnimSet` and depend on the `SkeletalMesh` reference-skeleton asset.
+  - Because those native caches are not modelled in the headless VM, matching an additive `AnimSequence` reclassifies
+    from `NotRead` to a host native-cache port boundary (`NotPorted`).
 
 ### 2.5 Host residency boundaries (`tree_ticks.rs:118, 200, 280` and callers `228, 254, 273`)
 
@@ -179,37 +156,26 @@ lookup, and mesh link-up table construction settles the mesh link-up step (`UNVE
 
 ### 3.1 Bone and component counts past a byte (`aim_offset.rs:203, 207, 220, 228`, `PAST_A_BYTE`)
 
-Inspection of `Engine.AnimNodeAimOffset` required-bones list rebuilding and parent-bone insertion settles all four
-`PAST_A_BYTE` sites completely (`UNVERIFIED` in game):
+Behavioral contract for `Engine.AnimNodeAimOffset` required-bones list rebuilding and parent-bone closure (`UNVERIFIED`
+in game):
 
-1. **No count limit exists in the executable** for either `RefSkeleton.Num() > 256` or `AimComponents.Num() > 255`.
-2. `AimCpntIndexLUT` is allocated to the full 32-bit `RefSkeleton.Num()` byte count (even when greater than 256) and
-   filled with `255`.
-3. For each component index `i` in `0 .. AimComponents.Num()`:
-   - Looks up `BoneName` in `RefSkeleton`, yielding full 32-bit bone index `b` (or `-1` if absent, skipping the
-     component).
-   - Appends **`(b & 255)`** (the low 8 bits of `b`, wrapping modulo 256) to `RequiredBones`.
-   - Writes **`(i & 255)`** (the low 8 bits of `i`, wrapping modulo 256; note `i == 255` writes `255` which aliases the
-     unset sentinel, and `i == 256` wraps to `0`) into `AimCpntIndexLUT[b]` using the full untruncated `b` as the
-     table index.
-4. Sorts `RequiredBones` in ascending unsigned-byte order (`0..=255`).
-5. Runs parent-bone insertion over `RequiredBones` as a byte array:
-   - At cursor `k`, reads `b = RequiredBones[k]` (an unsigned byte `0..=255`).
-   - When `b == 0` or `b >= RefSkeleton.Num()`, advances `k += 1`.
-   - Otherwise reads `parent_byte = (RefSkeleton[b].ParentIndex & 255)` (low 8 bits of the parent bone index).
-   - When `parent_byte` is not already present anywhere in `RequiredBones`, inserts `parent_byte` at `k` and
-     re-evaluates index `k`; otherwise advances `k += 1`.
-
-**Clean-room Off contract (`aim_offset.rs:203, 207, 220, 228`):**
-- Remove all four `PAST_A_BYTE` `NotRead` refusals and implement the exact byte-truncating native rule above:
-  - Allocate `AimCpntIndexLUT` with `skeleton.len()` entries initialized to `255`.
-  - On match at full bone index `b` for component `i`: push `(b & 255) as u8` to `RequiredBones` and set
-    `AimCpntIndexLUT[b] = (i & 255) as u8`.
-  - Sort `RequiredBones` ascending and run `with_parents` on byte indices (skipping `b == 0` or `b >= skeleton.len()`
-    and truncating parent indices to low 8 bits; for all valid skeletons with `<= 256` bones and `<= 255` components,
-    behaviour is identical to before).
-  - If a pathological synthetic skeleton with `> 256` bones had a truncated parent index forming a cycle in
-    `with_parents` (the native loop has no cycle guard), stop with a host safety refusal (`NotPorted`), not `NotRead`.
+- **Inputs:** the mesh reference skeleton (`RefSkeleton`, arbitrary 32-bit length with no `<= 256` cap) and the active
+  profile's `AimComponents` list (arbitrary length with no `<= 255` cap).
+- **Observable results:**
+  - `AimCpntIndexLUT` has length `RefSkeleton.Num()`, initialized to the unset sentinel `255`. For every component index
+    `i` whose `BoneName` matches bone index `b` in `RefSkeleton`, `AimCpntIndexLUT[b]` (indexed by full untruncated `b`)
+    stores `(i & 255)` as a byte (so component `255` aliases sentinel `255`, and `256` wraps to `0`).
+  - `RequiredBones` is a byte array containing `(b & 255)` for every matched component bone `b`, sorted in ascending
+    unsigned-byte order (`0..=255`), and then closed under parent bones using byte indices: for every non-root byte bone
+    index `b` (`0 < b < RefSkeleton.Num()`), its truncated parent byte `(RefSkeleton[b].ParentIndex & 255)` is inserted
+    directly ahead of `b` whenever not already present anywhere in `RequiredBones` (and recursively closed before moving
+    past `b`).
+- **Side effects and observable ordering constraints:**
+  - Writes only `AimCpntIndexLUT` and `RequiredBones`; for valid skeletons with `<= 256` bones and `<= 255` components,
+    the result matches untruncated indices exactly.
+  - Because native parent-bone closure has no cycle guard if truncated parent bytes on a synthetic `> 256`-bone skeleton
+    form a cycle, the Off host adds a cycle-safety refusal typed as `NotPorted` (not `NotRead`).
+  - Retire all four `PAST_A_BYTE` `NotRead` refusals (`aim_offset.rs:203, 207, 220, 228`).
 
 ### 3.2 Host residency boundaries (`aim_offset.rs:298, 317, 341`)
 
