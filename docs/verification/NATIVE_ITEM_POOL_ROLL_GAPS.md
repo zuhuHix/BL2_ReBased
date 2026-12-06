@@ -4,7 +4,7 @@ AI-assisted (Antigravity), analyst lane `ANALYST-ITEM-POOL-ROLL-GAPS`, decision
 `docs/decisions/2026-12/2026-12-04-49-record-item-pool-roll-gaps.md`. Read from the game executable with Ghidra
 (`tools/ghidra/run.ps1 -ReadOnly` under the machine lock), from UnrealScript bytecode with `research/script_disasm.py`,
 and from cooked packages (`WillowGame.upk`, `Engine.upk`, `Startup.upk`, and installed DLC packages) with `ow-package`
-and `tools/ghidra/class_layout.py`. Written in our own words: no decompiler output, pseudo-code, addresses, or listing
+and `tools/ghidra/class_layout.py`. Written in our own words: no listings, pseudo-code, addresses, or listing
 structure is reproduced here, and raw output stays under ignored `local/analysis/itempools/`. **Every rule is UNVERIFIED
 in the running game.** Section 11 gives the bl-sdk checks that would confirm them.
 
@@ -46,33 +46,28 @@ During `WillowGlobals`'s guarded class-drop build (section 3.2), immediately aft
 its runtime `ClassDropInitializationDefinition` and immediately before the global class mod pools are populated, a
 dedicated keyed-pool build pass runs:
 
-1. **Index loaded keyed pools:** scans every currently loaded `KeyedItemPoolDefinition` object in memory and inserts
-   `(pool.Key -> pool)` into a temporary map.
-2. **Pass 1 — Base `WillowGlobals.PlayerClassIdentifiers`:** for each non-None `PlayerClassIdentifierDefinition` in
-   `WillowGlobals.PlayerClassIdentifiers`, iterates its `CharacterCustomizations` array (`CustomizationItemData`:
-   `ItemPoolKey`, `CustomizationItemPool`):
-   - Skips any entry whose `CustomizationItemPool` is `None`, or whose `CustomizationItemPool.BalancedItems.Length != 1`,
-     or whose `ItemPoolKey` is not present in the keyed-pool map.
-   - On a match (`keyed_pool`):
-     - Writes `BaseValueConstant = 1.0` and `BaseValueScaleConstant = 1.0` on `CustomizationItemPool.BalancedItems[0].Probability`.
-     - Appends a new `BalancedInventoryData` entry to `keyed_pool.BalancedItems`:
-       - `ItmPoolDefinition = CustomizationItemPool`
-       - `InvBalanceDefinition = None`
-       - `Probability`: `BaseValueConstant = 1.0`, `BaseValueAttribute = None`,
-         `InitializationDefinition = class_id.ClassDropInitializationDefinition`, `BaseValueScaleConstant = 1.0`
-       - `bDropOnDeath = true`
-3. **Pass 2 — DLC `WillowGlobals.LegacyPlayerClassIdentifiers`:** for each non-None
-   `DLCLegacyPlayerClassIdentifierDefinition` in `WillowGlobals.LegacyPlayerClassIdentifiers`:
-   - Resolves `AssociatedPlayerClassIdentifierPath` to a loaded `PlayerClassIdentifierDefinition`. If not loaded,
-     skips the legacy entry.
-   - Iterates `CharacterCustomizations` (`LegacyCustomizationItemData`: `ItemPoolDefPath`, `ItemPoolKey`,
-     `CustomizationItemPool`) with the exact same `BalancedItems.Length == 1` check, inner probability write
-     (`BaseValueConstant = 1.0`, `BaseValueScaleConstant = 1.0`), and append to `keyed_pool.BalancedItems` using the
-     associated `PlayerClassIdentifierDefinition.ClassDropInitializationDefinition`.
-   - Afterwards, if the legacy object has a non-None `AsterClassMods`, copies it onto
-     `associated_class.AsterClassMods`; if it has a non-None `LobeliaClassMods`, copies it onto
-     `associated_class.LobeliaClassMods`. (This supplies the per-class `LobeliaClassMods` references left open in
-     `NATIVE_ITEM_RULES.md` section 3.)
+- **Inputs:** All resident `KeyedItemPoolDefinition` objects (indexed by `Key`), `WillowGlobals.PlayerClassIdentifiers`
+  (each with `CharacterCustomizations` and `ClassDropInitializationDefinition`), and
+  `WillowGlobals.LegacyPlayerClassIdentifiers` (each with `AssociatedPlayerClassIdentifierPath`,
+  `CharacterCustomizations`, `AsterClassMods`, and `LobeliaClassMods`).
+- **Observable results:** Populates `BalancedItems` on every matched `KeyedItemPoolDefinition` and attaches legacy
+  `AsterClassMods` / `LobeliaClassMods` onto each resolved base `PlayerClassIdentifierDefinition`.
+- **Side effects and observable ordering constraints:**
+  - **Base pass (`WillowGlobals.PlayerClassIdentifiers`):** For each non-None `PlayerClassIdentifierDefinition` and each
+    `CustomizationItemData` entry in `CharacterCustomizations` whose `CustomizationItemPool` is non-None with
+    `BalancedItems.Length == 1` and whose `ItemPoolKey` matches a resident `KeyedItemPoolDefinition` (`keyed_pool`),
+    sets `BaseValueConstant = 1.0` and `BaseValueScaleConstant = 1.0` on
+    `CustomizationItemPool.BalancedItems[0].Probability`, and appends a `BalancedInventoryData` entry to
+    `keyed_pool.BalancedItems` (`ItmPoolDefinition = CustomizationItemPool`, `InvBalanceDefinition = None`,
+    `Probability = { BaseValueConstant: 1.0, BaseValueAttribute: None, InitializationDefinition:
+    class_id.ClassDropInitializationDefinition, BaseValueScaleConstant: 1.0 }`, `bDropOnDeath = true`).
+  - **Legacy DLC pass (`WillowGlobals.LegacyPlayerClassIdentifiers`, strictly after the base pass):** For each non-None
+    `DLCLegacyPlayerClassIdentifierDefinition` whose `AssociatedPlayerClassIdentifierPath` resolves to a resident
+    `PlayerClassIdentifierDefinition`, applies the exact same `BalancedItems.Length == 1` check, inner probability write,
+    and keyed-pool append using the associated class's `ClassDropInitializationDefinition`. Afterwards copies any
+    non-None `AsterClassMods` onto `associated_class.AsterClassMods` and any non-None `LobeliaClassMods` onto
+    `associated_class.LobeliaClassMods` (supplying the per-class `LobeliaClassMods` references left open in
+    `NATIVE_ITEM_RULES.md` section 3).
 
 **Fallback when `Key` is missing (or before build / after teardown):** no entries are appended to `BalancedItems`, so
 the keyed pool stays empty. At roll time, an empty `KeyedItemPoolDefinition` fails the pool gate (no reachable entry),
@@ -124,38 +119,48 @@ current party:
 
 ### 3.2 Lifecycle triggers and re-entrancy
 
-1. **`WillowGlobals` initialization (overrides `GearboxGlobals` initialization):**
-   - Outside editor-only mode, calls the identifier-array refresh (section 3.1), populating `PlayerClassIdentifiers`,
-     `PlayerNameIdentifiers`, and `LegacyPlayerClassIdentifiers` from all currently loaded packages.
-   - Ensures `GlobalsDefinition` is loaded; then, if `WillowGlobals.bClassDropsInitialized` is `false`:
-     1. Allocates each `PlayerClassIdentifiers[i].ClassDropInitializationDefinition` (`A * B`, where `A` uses
-        `PlayerControllerAttributeContextResolver` + `PlayerClassAttributeValueResolver` and `B` uses
-        `ClassDropWeightValueResolver`, as recorded in `NATIVE_ITEM_RULES.md` section 3).
-     2. Runs the keyed customization pool build and legacy `AsterClassMods`/`LobeliaClassMods` attachment (section 2.2).
-     3. Runs the class mod pool build: empties and repopulates the six global class mod pools referenced on
-        `GlobalsDefinition` (`CommonClassMods` through `SlayerOfTerramorphousClassMods`), plus
-        `GD_Aster_ItemPools.ClassModPools.Pool_ClassMod_00_Aster` (first associating the 6 per-class Aster pools onto
-        each class's `AsterClassMods` via each pool's single class mod balance) and
-        `GD_Lobelia_Itempools.ClassModPools.Pool_ClassMod_Lobelia_All` when loaded. Each appended entry sets
-        `ItmPoolDefinition = per_class_pool`, `InvBalanceDefinition = None`, `Probability = (BaseValueConstant = 0.0,
-        BaseValueAttribute = None, InitializationDefinition = class_id.ClassDropInitializationDefinition,
-        BaseValueScaleConstant = 1.0)`, `bDropOnDeath = true`. (Only classes with all six base per-class pools non-None
-        are added to the six base pools; Aster and Lobelia entries require the corresponding per-class pool to be
-        non-None.)
-     4. Sets `WillowGlobals.bClassDropsInitialized = true`.
-2. **`WillowGlobals` cleanup / teardown (overrides `GearboxGlobals` cleanup):**
-   - If `WillowGlobals.bClassDropsInitialized` is `true`, runs the matching teardown (clears
-     `ClassDropInitializationDefinition`, empties the 6 global class mod pools + Aster/Lobelia pools, empties all loaded
-     `KeyedItemPoolDefinition` pools) and resets `WillowGlobals.bClassDropsInitialized = false`.
-   - Also clears `WillowGlobals.PlayThroughBasedBalanceModifiers`.
-   - Because teardown clears `bClassDropsInitialized`, the build **can run again** on a subsequent initialization cycle
-     (for example after teardown and reload), and cannot double-populate within one cycle because the build first
-     empties each global pool and is guarded by `bClassDropsInitialized`.
-3. **DLC mount / unmount refresh callback:**
-   - When the DLC manager mounts or refreshes downloadable content, its refresh callback invokes `WillowGlobals` helpers
-     that re-run the identifier-array refresh (`PlayerClassIdentifiers`, `PlayerNameIdentifiers`,
-     `LegacyPlayerClassIdentifiers`) and clear `PlayThroughBasedBalanceModifiers` (so playthrough balance modifiers are
-     lazily re-indexed on next query). It does not itself re-run the guarded `bClassDropsInitialized` pool fill.
+#### `WillowGlobals` initialization (overrides `GearboxGlobals` initialization)
+
+- **Inputs:** Resident `WillowGlobals` (`bClassDropsInitialized`, `GlobalsDefinition`), all resident class/name/legacy
+  identifier definitions, and resident global class-mod and keyed pools.
+- **Observable results:** Populates the identifier arrays and, when `bClassDropsInitialized` was `false`, builds all
+  class-drop weights, keyed customization pools, and global class mod pools and sets `bClassDropsInitialized = true`.
+- **Side effects and observable ordering constraints:**
+  - Outside editor-only mode, first refreshes `PlayerClassIdentifiers`, `PlayerNameIdentifiers`, and
+    `LegacyPlayerClassIdentifiers` from all resident packages (section 3.1) and ensures `GlobalsDefinition` is loaded.
+  - When `WillowGlobals.bClassDropsInitialized` is `false`, executes three build stages in order before setting
+    `WillowGlobals.bClassDropsInitialized = true`:
+    - Allocates each `PlayerClassIdentifiers[i].ClassDropInitializationDefinition` (`A * B`, where `A` uses
+      `PlayerControllerAttributeContextResolver` + `PlayerClassAttributeValueResolver` and `B` uses
+      `ClassDropWeightValueResolver`, as recorded in `NATIVE_ITEM_RULES.md` section 3).
+    - Runs the keyed customization pool build and legacy `AsterClassMods`/`LobeliaClassMods` attachment (section 2.2).
+    - Empties and repopulates the six global class mod pools referenced on `GlobalsDefinition` (`CommonClassMods`
+      through `SlayerOfTerramorphousClassMods`), plus `GD_Aster_ItemPools.ClassModPools.Pool_ClassMod_00_Aster` (first
+      associating the 6 per-class Aster pools onto each class's `AsterClassMods` via each pool's single class mod
+      balance) and `GD_Lobelia_Itempools.ClassModPools.Pool_ClassMod_Lobelia_All` when loaded. Each appended entry sets
+      `ItmPoolDefinition = per_class_pool`, `InvBalanceDefinition = None`, `Probability = (BaseValueConstant = 0.0,
+      BaseValueAttribute = None, InitializationDefinition = class_id.ClassDropInitializationDefinition,
+      BaseValueScaleConstant = 1.0)`, `bDropOnDeath = true`. (Only classes with all six base per-class pools non-None
+      are added to the six base pools; Aster and Lobelia entries require the corresponding per-class pool to be
+      non-None.)
+
+#### `WillowGlobals` cleanup / teardown (overrides `GearboxGlobals` cleanup)
+
+- **Inputs:** Resident `WillowGlobals` (`bClassDropsInitialized`, `PlayThroughBasedBalanceModifiers`).
+- **Observable results:** Clears cached playthrough balance modifiers and, when `bClassDropsInitialized` is `true`,
+  reverses the class-drop build and resets `bClassDropsInitialized = false`.
+- **Side effects and observable ordering constraints:** When `bClassDropsInitialized` is `true`, clears
+  `ClassDropInitializationDefinition`, empties the 6 global class mod pools plus Aster/Lobelia pools, empties all
+  resident `KeyedItemPoolDefinition` pools, and sets `bClassDropsInitialized = false`; also clears
+  `WillowGlobals.PlayThroughBasedBalanceModifiers`. Because teardown clears `bClassDropsInitialized`, the build **can
+  run again** on a subsequent initialization cycle and cannot double-populate within one cycle.
+
+#### DLC mount / unmount refresh callback
+
+- **Inputs:** DLC manager mount/refresh event.
+- **Observable results:** Re-runs the identifier-array refresh (`PlayerClassIdentifiers`, `PlayerNameIdentifiers`,
+  `LegacyPlayerClassIdentifiers`) and clears `PlayThroughBasedBalanceModifiers` so playthrough balance modifiers are
+  lazily re-indexed on next query. Does **not** re-run the guarded `bClassDropsInitialized` pool fill.
 
 ## 4. Shared playthrough balance-modifier lookup (`BalanceModifierDefinition`)
 
@@ -246,7 +251,7 @@ and multiplies the evaluated `PoolProbability` by that cached float.
 
 ## 7. `bAutoReadyItems` readied roll (`WillowPawn.AddPoolItems`, `pools.rs:1830`)
 
-Disassembling `WillowPawn.AddDefaultInventory` and `WillowPawn.AddPoolItems(out array<ItemPoolInfo> ItemsToAdd, bool
+Inspecting `WillowPawn.AddDefaultInventory` and `WillowPawn.AddPoolItems(out array<ItemPoolInfo> ItemsToAdd, bool
 bReadiedItems)` from `WillowGame.upk` settles the readied roll completely:
 
 - **`WillowPawn.AddDefaultInventory`** invokes `AddPoolItems(ItemPoolList, true)`, then calls `AddDefaultWeapon()` when
@@ -263,8 +268,8 @@ bReadiedItems)` from `WillowGame.upk` settles the readied roll completely:
   `OuterPoolChance = 1.0`, default `bInventoryMayDropOnDeath = true`), calls `inv.GiveTo(Self, pool.bAutoReadyItems)`
   for each spawned item, and clears `SpawnedInventory`.
 
-**Draw-order detail shared with `DropLootOnDeath`:** disassembling `WillowPawn.DropLootOnDeath` shows the exact same
-instruction order: for every pool whose `bAutoReadyItems == false`, `FRand()` is drawn **before** evaluating
+**Draw-order detail shared with `DropLootOnDeath`:** inspecting `WillowPawn.DropLootOnDeath` shows the exact same
+order: for every pool whose `bAutoReadyItems == false`, `FRand()` is drawn **before** evaluating
 `PoolProbability` and **before** checking `chance > 0.0`. Thus in stock UnrealScript, a listed pool whose
 `bAutoReadyItems` matches the pass still consumes one `FRand()` draw even when `chance <= 0.0`.
 
@@ -302,10 +307,10 @@ the `ItemPoolInfo` struct).
 | `Default__AIPawnBalanceDefinition` | `DefaultExpLevel = (0.0, None, None, 1.0)`, `BaseItemGameStage = IGSS_GameStageOfBalancedActor`, `ItemGameStageOffset = (0.0, None, None, 1.0)` | `DefaultItemPoolIncludedLists = []`, `DefaultItemPoolList = []`, `PlayThroughs = []` |
 | `Default__BalanceModifierDefinition` | `ModifierToXPGainedTowardsNewLevelsInEarlierPlaythroughs = [0.075, 0.1]`, `GearDrops_CommonWeightModifier_PT1_BaseValueOverride = (1.0, None, None, 1.0)`, `..._PT2_... = (0.35, None, None, 1.0)`, `ChestItemPool_Weight_2_Uncommon_PT1_Multiplier = (1.0, None, None, 1.0)`, `..._PT2_... = (1.0, None, None, 1.0)` | `PlaythroughToBalance = 0`, `BalanceModifiers = []` |
 
-### 9.3 Cooked `UScriptStruct` default property streams (`WillowGame.upk`, `Engine.upk`)
+### 9.3 Cooked `Core.ScriptStruct` default property streams (`WillowGame.upk`, `Engine.upk`)
 
 In UE3, an untagged struct property or an untagged field inside a struct element takes its default from the cooked
-`UScriptStruct` default-property stream:
+`Core.ScriptStruct` default-property stream:
 
 | Struct | Default field values | Impact on `pools.rs` |
 |---|---|---|

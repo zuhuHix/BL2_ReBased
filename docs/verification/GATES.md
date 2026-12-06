@@ -289,7 +289,7 @@ Mechromancer/Psycho, and DLC mount/unmount refresh); (3) `GetUncommonChestItemPo
 `GetAmmoDropsPerPlayerMultiplier` bounds (no clamp/wrap, `3.0` from level 50 in PT3, no `1e-8` clamp); (5)
 `WillowPawn.AddPoolItems` readied roll (`PoolProbability` tested via `chance > 0.0` and `FRand() <= chance`, no ammo
 multiplier); (6) single-precision draw past every interval (returns `false`, skips spawn for that iteration, sets
-overall return `false`, no retry or last-entry fallback); and (7) cooked class and `UScriptStruct` defaults
+overall return `false`, no retry or last-entry fallback); and (7) cooked class and `Core.ScriptStruct` defaults
 (`ItemPoolInfo.PoolProbability = 0.0`, `BalancedInventoryData.Probability = 1.0`, `bDropOnDeath = true`,
 `Default__ItemPoolDefinition.Quantity = 1.0`). No Hub rulings required; no code changed, so no measured number moved.
 UNVERIFIED in game. Decision 2026-12-04-49.

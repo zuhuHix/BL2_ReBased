@@ -55,7 +55,7 @@ unchanged and no production code modified in this lane:
    `SpawnBalancedInventoryFromInventoryBalanceDefinition` use `r = total * float(rand()) * (1.0 / 32767.0)` in single
    precision and return `false` on a miss (neither selecting the last entry nor retrying); the iteration spawns nothing,
    marks the overall return value `false`, and continues remaining `Quantity` iterations.
-7. **Untagged defaults:** cooked class and `UScriptStruct` defaults settle all untagged struct/field cases:
+7. **Untagged defaults:** cooked class and `Core.ScriptStruct` defaults settle all untagged struct/field cases:
    `AttributeInitializationData = (0.0, None, None, 1.0)`, `ItemPoolInfo.PoolProbability = (0.0, None, None, 1.0)`,
    `BalancedInventoryData.Probability = (1.0, None, None, 1.0)` and `bDropOnDeath = true`, `Default__ItemPoolDefinition`
    `Quantity = (1.0, None, None, 1.0)` / `bAutoReadyItems = true` / `bSupportsGameStageVariance = true`, and
