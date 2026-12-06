@@ -84,23 +84,27 @@ non-matching contexts, and `PlayerSkillAttributeValueResolver` hashes `Associate
 `PlayerSkillTree.SkillDefinitionToIndex` -> miss -> `0.0` (reading `PlayerSkillTreeSkillData.Grade`); (2) UVHM item
 stage cap adds `min(OverpowerLevelModifier, 10)` only when `GetMaxExpLevel == 80` and returns the cap directly with zero
 Overpower bonus for partial pack subsets, `GetExpPointsRequiredForLevel` evaluates the full
-`GlobalsDefinition.ExpPointsRequiredForLevel` `AttributeInitializationData` against `WorldInfo` for the requested level
-(including level `1`) on warm calls and refreshes cached level-1 first on cold/dirty calls before evaluating requested
-levels above `1` (shifting/clamping only when cached level-1 `> 0`; whether a cold level-1 call runs a second evaluation
-or reuses the freshly cached baseline and full dirty-flag triggers remain open/`UNVERIFIED`), and
+`GlobalsDefinition.ExpPointsRequiredForLevel` `AttributeInitializationData` against `WorldInfo` for positive requested
+levels (including level `1`) on warm calls and refreshes cached level-1 first on cold/dirty calls before evaluating
+requested levels above `1` (shifting/clamping only when cached level-1 `> 0`; non-positive requests `level <= 0`, cold
+level-1 reuse vs second evaluation, and full dirty-flag triggers remain open/`UNVERIFIED`), and
 `WillowRegionDefinition.GetRegionGameStage` reads `DownloadableExpansionDefinition.RegionBalanceData` (clamped against
 `GlobalsDefinition.RegionBalanceData.Num() - 1`); (3) `default_physics.rs:105` is load-free (`LayerAbsent("ow-defs")`),
 5-class `WillowPawn.GetDefaultPhysics` census gives `ObjectArchetype.Physics` (or `PHYS_Falling`) for
 `WillowPawn`/`WillowPlayerPawn` and shared AI logic for `WillowAIPawn`/`WillowAICranePawn`/`DeployableTurretActor`,
-null/non-`Pawn` `ObjectArchetype` is an exact no-op in `SetDefaultPhysics`, `Actor.SetCollision` runs reciprocal untouch
-when disabling collision, writes the three collision booleans, refreshes live components, runs the spatial overlap query
-when enabling collision, fires `CollisionChanged`, and marks `bNetDirty` true, and `AttributeStartingValuesNew` is pure
-script (`WillowPawn.GetAttributeStartingValuesFromCharacterClass` walking `AttributeCategory.Attributes`); (4)
+null/non-`Pawn` `ObjectArchetype` is an exact no-op in `SetDefaultPhysics`, `Actor.SetCollision` clears `Touching` and
+delivers `UnTouch` to both the initiating actor and touching neighbors before storing new flags when disabling collision
+(one-sided/null `Touching` entries and Kismet touch events remain open/`UNVERIFIED`), writes the three collision
+booleans, refreshes live components, runs the spatial overlap query when enabling collision, fires `CollisionChanged`,
+and marks `bNetDirty` true, and `AttributeStartingValuesNew` is pure script
+(`WillowPawn.GetAttributeStartingValuesFromCharacterClass` applying `AttributeCategory.Attributes` after each class's
+`AttributeStartingValues` in parent-first order); (4)
 `WillowPendingLevelPlayerController` is the sole `WillowPlayerController` subclass (pure script, 7 functions, zero
 `GetCurrentPlaythrough` overrides) and `SkillEffectManager.DeactivateAllSkillsForInstigator` calls `Skill.Deactivate` in
 a live-index traversal over `ActiveSkills`; (5) string-to-float calls `MSVCR100.DLL::_wtof` (returns `0.0` on C99
 hex-float strings) and opcode 66 decimal `DelegateFunction` runs one unified dispatch path for local and instance
-delegates (clearing pending-kill slots in place and preserving `ow-vm`'s decoded operand roles). No code changed in this
+delegates (clearing pending-kill slots in place, preserving `ow-vm`'s decoded operand roles, and noting the source-linked
+unbound argument-skip case explicitly as required or open/`UNVERIFIED`). No code changed in this
 branch, so no measured number on `main` moved. UNVERIFIED in game. Decision `2026-12-05-118`.
 
 **ANALYST-AI-FACTORY-RETURN-AIDEF (2026-12-05, pc-hummer, docs only, on docs/native-ai-factory-return-aidef from main

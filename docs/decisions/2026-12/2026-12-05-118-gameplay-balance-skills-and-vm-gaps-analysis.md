@@ -31,14 +31,15 @@ as `crates/ow-balance/src/playthrough.rs:58`) remain open.
    - UVHM item stage cap calls `cap = GetMaxExpLevel(local_pc)` (`clamp(50 + sum(owned DLC LevelCapIncrease), 50, 80)`).
      Only when `cap == 80` (all three level-cap packs) does it add `min(OverpowerLevelModifier, 10)` (when non-negative);
      every partial pack subset (`50`, `58`, `61`, `69`, `72`) returns `cap` directly with zero Overpower bonus.
-   - `WillowPlayerController.GetExpPointsRequiredForLevel` evaluates the requested level (including level `1`) on a
+   - `WillowPlayerController.GetExpPointsRequiredForLevel` evaluates positive requested levels (including level `1`) on a
      **warm** call (writing the requested level to global slot `0` and evaluating the full
      `GlobalsDefinition.ExpPointsRequiredForLevel` initialization data against `WorldInfo`), truncates toward zero to a
      32-bit signed integer, and subtracts cached level-1 (clamping `< 0` to `0`) only when cached level-1 is greater than
      `0`. On a **cold or dirty** call, it refreshes the cached level-1 baseline first (writing `1.0` to global slot `0`
-     and evaluating level `1`), and for requested levels above `1` proceeds to evaluate the requested level; whether a
-     cold call specifically requesting level `1` performs a second evaluation or reuses the freshly cached baseline (and
-     full dirty-flag triggers beyond globals reloads) remains open/`UNVERIFIED`.
+     and evaluating level `1`), and for requested levels above `1` proceeds to evaluate the requested level; behavior for
+     non-positive requests (`level <= 0`, cold or warm), whether a cold call specifically requesting level `1` performs a
+     second evaluation or reuses the freshly cached baseline, and full dirty-flag triggers beyond globals reloads remain
+     open/`UNVERIFIED`.
    - `WillowRegionDefinition.GetRegionGameStage` (outside UVHM) clamps the 0-based playthrough index against
      `GlobalsDefinition.RegionBalanceData.Num() - 1`, then reads `region.DlcExpansion.RegionBalanceData` (identical
      `Array<PlayThroughData>` layout) when `DlcExpansion != None`, bounds-checks the chosen table, and scans
@@ -50,11 +51,12 @@ as `crates/ow-balance/src/playthrough.rs:58`) remain open.
      `DeployableTurretActor` all share the existing `WillowAIPawn` rule.
    - `WillowPawn.SetDefaultPhysics` casts `ObjectArchetype` to `Pawn` and returns immediately as an exact no-op when null
      or not a `Pawn`.
-   - `Actor.SetCollision` exits early when all three flags match; otherwise drains `Touching` via reciprocal untouch when
-     `bCollideActors` transitions from enabled to disabled, clears component collision state, stores the three flags,
-     refreshes components on live actors when `bCollideActors` changed, runs the spatial overlap query when
-     `bCollideActors` transitions from disabled to enabled (`LayerAbsent("spatial collision")` when headless), fires
-     `CollisionChanged`, and marks `bNetDirty` true.
+   - `Actor.SetCollision` is an exact no-op when all three requested flags match; otherwise updates `bCollideActors`,
+     `bBlockActors`, and `bIgnoreEncroachers`, fires `CollisionChanged`, and marks `bNetDirty` true. Disabling
+     `bCollideActors` drains `Touching` and delivers `UnTouch` to both the initiating actor and touching neighbors before
+     storing the new flags (one-sided/null `Touching` entries and Kismet touch events remain open/`UNVERIFIED`), changing
+     `bCollideActors` clears cached collidable-component state and refreshes live-actor components, and enabling
+     `bCollideActors` runs the spatial overlap query (`LayerAbsent("spatial collision")` when headless).
    - `AttributeStartingValuesNew` is pure UnrealScript (`WillowPawn.GetAttributeStartingValuesFromCharacterClass`): each
      `WillowCharacterClassDefinition.AttributeCategory` holds a `Category` string (ignored at runtime) and an `Attributes`
      array of `AttributeBaseValueData`, walked per class in parent-first order right after `AttributeStartingValues`.
@@ -75,7 +77,9 @@ as `crates/ow-balance/src/playthrough.rs:58`) remain open.
      bound object logs a warning, clears the stored slot in place, and falls through; an unbound delegate invokes its
      stored function name on the context object when non-empty, else logs a warning and skips arguments (when linked to a
      source delegate) or invokes the declared fallback function on the context object. `ParityMode::Off` can drop
-     `delegate.rs:183`'s `NotRead` and dispatch bound local delegates identically to instance delegates.
+     `delegate.rs:183`'s `NotRead` for live bound local delegates, align pending-kill clearing and unbound non-empty
+     function-name dispatch, and either skip argument evaluation (returning zero/default) on source-linked unbound
+     delegates or keep source-linked unbound delegates explicitly refused/open (`NotPorted`/`UNVERIFIED`).
 
 ### Verification
 

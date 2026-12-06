@@ -36,17 +36,17 @@ All recommendations in sections 1-5 and section 6.2 apply to `ParityMode::Off` o
 | `crates/ow-attr/src/value_resolvers/manufacturer.rs:37` (shared by `weapon_type.rs:31`) | `ManufacturerAttributeValueResolver` (and `WeaponTypeAttributeValueResolver`) on a context without `DefinitionData` | `ManufacturerAttributeValueResolver` evaluates `ValueIfNotMatched` first, then checks whether the context is a `WillowInventory` and calls `GetManufacturer()` (the abstract base triggers a pure-virtual fatal error and yields no manufacturer; `WillowWeapon` and `WillowItem` return `DefinitionData.ManufacturerDefinition`). If the context is not a `WillowInventory`, `GetManufacturer()` yields nothing, or no `Manufacturers` entry matches the manufacturer's name, it returns the saved `ValueIfNotMatched` value. `WeaponTypeAttributeValueResolver` likewise evaluates `ValueIfNotMatched` first, checks whether the context is a `WillowWeapon`, reads `DefinitionData.WeaponTypeDefinition.WeaponType`, and returns the saved `ValueIfNotMatched` value on non-weapon contexts, missing type definitions, or table misses. | Evaluate `ValueIfNotMatched` once before checking the context class or table entries, then return `Ok(None)` from `definition_data_object` when the context is not a `WillowInventory` (manufacturer) or `WillowWeapon` (weapon type) or lacks `DefinitionData`, returning the saved fallback value on a miss and the matched entry's value on a hit. | high | UNVERIFIED |
 | `crates/ow-attr/src/value_resolvers/player_skill.rs:34` | `PlayerSkillAttributeValueResolver` with `AssociatedSkill == None` | Checks whether the context is a `WillowPlayerController` with a non-null `PlayerSkillTree`; if so, queries `PlayerSkillTree.GetSkillState` for `AssociatedSkill` and returns the skill's `SkillGrade` as a float when found, else `0.0`. `GetSkillState` looks up `AssociatedSkill` directly in `SkillDefinitionToIndex` with no special `None` branch; a null key matches no entry, `GetSkillState` returns `false`, and the resolver returns `0.0`. | Replace `NotRead` on `AssociatedSkill == None` with `Ok(0.0)`. (Also note `GetSkillState` reads `PlayerSkillTreeSkillData.Grade` from the tree's `Skills` array.) | high | UNVERIFIED |
 | `crates/ow-balance/src/cap.rs:73` | UVHM item stage cap with partial level-cap packs (`upgrades != LevelCapUpgrades::ALL`) | Outside UVHM (`CurrentPlaythrough != 2`) or without a local `WillowPlayerController` at `GamePlayers[0]`, returns `50`. In UVHM, computes `GetMaxExpLevel` as `50` plus the sum of owned DLC `LevelCapIncrease` values clamped to `[50, 80]` (missing packs contribute `0`). **Only when that cap equals `80`** (all three packs: `+11`, `+11`, `+8`) does it add `min(OverpowerLevelModifier, 10)` (when non-negative). For every partial subset (`50`, `58`, `61`, `69`, or `72`), it returns the cap directly with zero Overpower bonus. | Replace `NotRead` with: when `max_exp_level(upgrades)` is `80`, return `80 + min(op, 10)`; otherwise return `max_exp_level(upgrades)` with no Overpower bonus. | high | UNVERIFIED |
-| `crates/ow-balance/src/curve.rs:52` | `ExpPointsRequiredForLevel` with constant, attribute, scale != 1, or no `InitializationDefinition` | On a **warm** call, `WillowPlayerController.GetExpPointsRequiredForLevel` writes the requested level (including level `1`) to global slot `0`, evaluates the full `GlobalsDefinition.ExpPointsRequiredForLevel` initialization data against `WorldInfo` (constant, attribute, formula/conditional, variance, scale, clamp, rounding), truncates toward zero to a 32-bit signed integer, and subtracts the cached level-1 baseline (clamping negatives to `0`) **only when cached level-1 is greater than `0`**. On a **cold or dirty** call, it refreshes the cached level-1 baseline first (writing `1.0` to global slot `0` and evaluating level `1`); for requested levels above `1` it then runs the warm evaluation for the requested level, whereas on a cold call specifically requesting level `1` whether a second evaluation runs or the freshly cached baseline is reused (and full dirty-flag triggers beyond globals reloads) remains open/`UNVERIFIED`. | Drop the narrow `curve_definition` gate and evaluate the full `InitData` from `GlobalsDefinition.ExpPointsRequiredForLevel` through `ow_attr::AttributeSystem::evaluate_init` (with `WorldInfo` as context), evaluating the requested level (including level `1`) on warm calls, refreshing level `1` first on cold/dirty calls (and evaluating requested levels above `1`; cold level-1 reuse vs second evaluation remains open/`UNVERIFIED`), and preserving the cached-level-1 greater-than-zero shift-and-clamp rule. | high | UNVERIFIED |
+| `crates/ow-balance/src/curve.rs:52` | `ExpPointsRequiredForLevel` with constant, attribute, scale != 1, or no `InitializationDefinition` | On a **warm** call for a positive level (including level `1`), `WillowPlayerController.GetExpPointsRequiredForLevel` writes the requested level to global slot `0`, evaluates the full `GlobalsDefinition.ExpPointsRequiredForLevel` initialization data against `WorldInfo` (constant, attribute, formula/conditional, variance, scale, clamp, rounding), truncates toward zero to a 32-bit signed integer, and subtracts the cached level-1 baseline (clamping negatives to `0`) **only when cached level-1 is greater than `0`**. On a **cold or dirty** call, it refreshes the cached level-1 baseline first (writing `1.0` to global slot `0` and evaluating level `1`) and, for requested levels above `1`, runs the warm evaluation for the requested level; behavior for non-positive requests (`level <= 0`, cold or warm) and whether a cold call requesting level `1` runs a second evaluation or reuses the freshly cached baseline (plus full dirty-flag triggers beyond globals reloads) remain open/`UNVERIFIED`. | Drop the narrow `curve_definition` gate and evaluate the full `InitData` from `GlobalsDefinition.ExpPointsRequiredForLevel` through `ow_attr::AttributeSystem::evaluate_init` (with `WorldInfo` as context), evaluating positive levels (including level `1`) on warm calls, refreshing level `1` first on cold/dirty calls before evaluating levels above `1` (leaving cold `level == 1` reuse vs second evaluation and all non-positive `level <= 0` requests explicitly open/`UNVERIFIED`), and preserving the cached-level-1 greater-than-zero shift-and-clamp rule. | high | UNVERIFIED |
 | `crates/ow-balance/src/stage.rs:200` | DLC expansion region game stage table (`DownloadableExpansionDefinition`) | Outside UVHM, `WillowRegionDefinition.GetRegionGameStage` (and `GetDefaultRegionGameStage`) clamps the 0-based playthrough index to `[0, GlobalsDefinition.RegionBalanceData.Num() - 1]` (even for DLC regions), then chooses `GlobalsDefinition.RegionBalanceData` if `DlcExpansion == None` or **`DlcExpansion.RegionBalanceData`** (`Array<PlayThroughData>`, identical layout) if `DlcExpansion != None`. Bounds-checks the clamped index against the chosen table (falling back to default stage 1 / awesome 1 if out of bounds), then scans that playthrough's `BalanceDefinitions` identically to base-game regions. | Replace `NotRead` by reading `RegionBalanceData` from `region.DlcExpansion` (refusing an unloaded expansion definition as `LayerAbsent("ow-defs")`), clamping against `GlobalsDefinition.RegionBalanceData.len()`, bounds-checking the chosen table, and running the shared scan. | high | UNVERIFIED |
 | `crates/ow-combat/src/default_physics.rs:105` | Residency guard (`NOT_LOADED`) | Confirmed **load-free**: neither `WillowPawn.SetDefaultPhysics` nor `Actor.SetCollision` triggers package or object loading; all referenced objects are expected to be resident. | Reclassify from `NotYet::not_read` to `NotYet::layer_absent("ow-defs", ...)`. | high | UNVERIFIED |
 | `crates/ow-combat/src/default_physics.rs:142` | `WillowPawn.GetDefaultPhysics` on non-`WillowAIPawn` | Complete 9-UPK 5-class `WillowPawn` census: `WillowPawn` and `WillowPlayerPawn` share one implementation (check `ObjectArchetype` as a `Pawn`; if present and its `Physics` is not `PHYS_None`, return it, else return `PHYS_Falling`); `WillowAIPawn`, `WillowAICranePawn`, and `DeployableTurretActor` all share the existing `WillowAIPawn` implementation. | Replace `NotRead` for non-`WillowAIPawn` with the archetype-physics fallback (`archetype.Physics` when non-`PHYS_None`, else `PHYS_Falling`). | high | UNVERIFIED |
 | `crates/ow-combat/src/default_physics.rs:219` | `WillowPawn.SetDefaultPhysics` with missing / non-`Pawn` `ObjectArchetype` | `WillowPawn.SetDefaultPhysics` checks whether `ObjectArchetype` is a `Pawn` at entry; if missing or not a `Pawn`, it returns immediately as an **exact no-op** (writes nothing). | Replace `NotRead` with returning `Ok(())` (no-op) when no `Pawn` archetype is available. | high | UNVERIFIED |
-| `crates/ow-combat/src/default_physics.rs:230` | `Actor.SetCollision` when any collision flag changes | Exits early with no writes or events when all three requested flags match the actor's current `bCollideActors`, `bBlockActors`, and `bIgnoreEncroachers`. Otherwise, in order: (1) if actor collision is turned off, drains the actor's `Touching` list with reciprocal untouch notifications; (2) if actor collision changed, clears cached collision state on attached collidable primitive components; (3) stores all three updated booleans; (4) if actor collision changed on a live actor (not deleted, pending kill, or a class default object), refreshes its components; (5) if actor collision is turned on, runs the spatial touching-actor overlap query; (6) dispatches the actor's `CollisionChanged` script notification; (7) marks `bNetDirty` true. | Implement steps 1, 3, 6 (`CollisionChanged`), and 7 directly in Off; map enabling actor collision (spatial overlap query and component physics re-registration) to `NotYet::layer_absent("spatial collision")` when no collision service is present. | high | UNVERIFIED |
+| `crates/ow-combat/src/default_physics.rs:230` | `Actor.SetCollision` when any collision flag changes | Exact no-op when all three requested booleans match `bCollideActors`, `bBlockActors`, and `bIgnoreEncroachers`. When any flag changes, updates those three booleans, fires `CollisionChanged`, and marks `bNetDirty` true; toggling `bCollideActors` off drains `Touching` and delivers `UnTouch` callbacks to both the actor and touching neighbors before storing the new flags (one-sided/null `Touching` entries and Kismet touch events remain open/`UNVERIFIED`), toggling `bCollideActors` clears cached collidable-component state and refreshes components on live actors, and toggling `bCollideActors` on runs the spatial overlap query after storing the flags. | Implement unchanged no-op, flag updates, collision-disable `Touching` drain + `UnTouch` notifications, `CollisionChanged`, and `bNetDirty = true` directly in Off; map enabling `bCollideActors` (spatial overlap query and physics re-registration) to `NotYet::layer_absent("spatial collision")` when no collision service is present. | high | UNVERIFIED |
 | `crates/ow-combat/src/starting_values.rs:196` | `AttributeStartingValuesNew` starting-value categories layout | Pure UnrealScript (`WillowGame.WillowPawn.GetAttributeStartingValuesFromCharacterClass`; only `WillowCharacterClassDefinition` declares `AttributeStartingValuesNew` across all 9 UPKs). Each `AttributeCategory` element holds a `Category` string (ignored at runtime) and an `Attributes` array of `AttributeBaseValueData`. For each class in parent-first order, walks `AttributeStartingValues`, then walks each category's `Attributes` array and calls `AttributeInitializationDefinition.SetBaseValue` on every entry. | Replace `NotRead` by walking each category's `Attributes` array (`AttributeBaseValueData`: `Attribute`, `BaseValue`) right after `AttributeStartingValues` per class in parent-first order and preloading its definitions. | high | UNVERIFIED |
 | `crates/ow-mission/src/side_missions.rs:138` | `MissionTracker.AllExpansionSideMissionsComplete` on `WillowPlayerController` subclass | Complete 9-UPK census: `WillowPendingLevelPlayerController` is the **only** subclass of `WillowPlayerController` in the game; it is pure UnrealScript (no native C++ class) with 7 script functions and **zero** overrides of `GetCurrentPlaythrough`. `AllExpansionSideMissionsComplete` invokes `WillowPlayerController`'s virtual `GetCurrentPlaythrough`, which every subclass inherits unchanged. | Remove the `if class != base` `NotRead` while keeping the `is_child_of(class, base)` type check. | high | UNVERIFIED |
 | `crates/ow-skills/src/action_skill/manager.rs:126` | `SkillEffectManager.DeactivateAllSkillsForInstigator`: script function called on matching skills | Walks `ActiveSkills` from index 0 upward while re-reading the live array length and current slot on each step. For every non-null skill whose `SkillInstigator` matches the passed controller (including `None == None`), invokes the script function named **`Deactivate`** (`Skill.Deactivate()`) with zero arguments. | Replace `NotRead` by calling `Skill.Deactivate()` (zero arguments) in a live-index pass over `ActiveSkills`. | high | UNVERIFIED |
 | `crates/ow-vm/src/interp/convert.rs:174` | String-to-float cast (`c_strtod`) on hexadecimal float strings | The VM's string-to-float primitive cast calls **`MSVCR100.DLL::_wtof`** (Visual Studio 2010 CRT, not modern UCRT). VS2010 `_wtof` does **not** parse C99 hexadecimal floats or `inf`/`nan`: on a C99 hex-float string starting with zero-x, it stops at `'x'`, parses `"0"`, and returns **`0.0`**. | In `ParityMode::Off`, parse decimal prefixes only (hex-prefixed strings yield `0.0`, no hex float or `inf`/`nan`), removing `NotRead`. In `ParityMode::Reference` (matching C++ `src/` under UCRT `strtod`), implement standard IEEE-754 hex-float parsing or reclassify to `NotYet::not_ported`. | high | UNVERIFIED |
-| `crates/ow-vm/src/interp/delegate.rs:183` | Calling a bound delegate held in a local variable (`DelegateFunction`, opcode 66) | Opcode 66 (`DelegateFunction`) selects either the current frame's local delegate slot or the context object's instance delegate slot, then executes **one shared dispatch path** identical for local and instance delegates: a bound live object invokes the stored function name on that object in its class and current state; a pending-kill bound object logs a warning, clears the stored slot in place, and falls through; an unbound delegate invokes its stored function name on the context object when non-empty, else logs and skips arguments (when linked to a source delegate) or invokes the declared fallback function on the context object. | In `ParityMode::Off`, return `Ok(value)` from `local_delegate` unconditionally (removing line 183's `NotRead`) so bound local delegates use the exact same `bound(vm, &held)` dispatch as instance delegates. | high | UNVERIFIED |
+| `crates/ow-vm/src/interp/delegate.rs:183` | Calling a bound delegate held in a local variable (`DelegateFunction`, opcode 66) | Opcode 66 (`DelegateFunction`) selects either the current frame's local delegate slot or the context object's instance delegate slot, then executes **one shared dispatch path** identical for local and instance delegates: a bound live object invokes the stored function name on that object in its class and current state; a pending-kill bound object logs a warning, clears the stored slot in place, and falls through; an unbound delegate invokes its stored function name on the context object when non-empty, else logs and skips arguments (when linked to a source delegate) or invokes the declared fallback function on the context object. | In `ParityMode::Off`, return `Ok(value)` from `local_delegate` (removing line 183's `NotRead`) so bound live local delegates share the instance-delegate dispatch path, align pending-kill slot clearing and unbound non-empty function-name dispatch, and either skip argument evaluation (returning zero/default) on source-linked unbound delegates or keep source-linked unbound delegates explicitly refused/open (`NotPorted`/`UNVERIFIED`) rather than falling through to the declared fallback with argument evaluation. | high | UNVERIFIED |
 
 ---
 
@@ -159,12 +159,17 @@ the shared loot stage helper) call one internal cap routine (UNVERIFIED in game)
   3. Stores that truncated integer as the cached level-1 baseline and clears the dirty state; for requested levels above
      `1`, proceeds immediately through the warm path below for the requested level (leaving global attribute slot `0`
      holding the requested level afterward).
-  - *Open / UNVERIFIED static detail:* on a **cold** call specifically requesting level `1`, whether a second evaluation
-    runs or the freshly cached baseline is reused (for deterministic formulas both yield the same integer result; randomized
-    variance or custom resolvers could differ), and the complete set of triggers that mark the cache dirty beyond globals
-    reloads, remain open and `UNVERIFIED`.
+  - *Open / UNVERIFIED static detail:*
+    - On a **cold** call specifically requesting level `1`, whether a second evaluation runs or the freshly cached baseline
+      is reused (for deterministic formulas both yield the same integer result; randomized variance or custom resolvers
+      could differ) remains open and `UNVERIFIED`.
+    - For **non-positive requested levels (`level <= 0`: level `0` and negative levels)** — on both cold/dirty calls and
+      warm calls, noting that `ow_balance::types::ExpLevel` accepts any `i32` — whether the game runs the warm evaluation
+      with the non-positive level written to global slot `0` or treats `level <= 1` specially on a cold call was not
+      separately confirmed and remains open and `UNVERIFIED`.
+    - The complete set of triggers that mark the cache dirty beyond globals reloads also remains open and `UNVERIFIED`.
 
-- **Warm path (once the cached level-1 baseline is populated and clean):**
+- **Warm path (once the cached level-1 baseline is populated and clean; positive requested levels including level `1`):**
   1. Writes the requested level — **including level `1`** — (converted to float) into global attribute slot `0`
      (`ExperiencePointTestLevel`).
   2. Evaluates the full `GlobalsDefinition.ExpPointsRequiredForLevel` `AttributeInitializationData` with `WorldInfo` as
@@ -179,10 +184,10 @@ the shared loot stage helper) call one internal cap routine (UNVERIFIED in game)
   - Replace `curve_definition`'s narrow shape check and `NotRead` with reading the full `InitData` of
     `GlobalsDefinition.ExpPointsRequiredForLevel` and evaluating it directly through
     `ow_attr::AttributeSystem::evaluate_init` with `WorldInfo` as context.
-  - On warm calls, evaluate the requested level (including level `1`); on cold or dirty calls, refresh the level-1 baseline
-    first and then run the warm path for requested levels above `1` (whether a cold call requesting level `1` performs a
-    second evaluation or reuses the freshly cached baseline remains open/`UNVERIFIED`). Subtract and clamp to `0` only when
-    the cached level-1 integer is greater than `0`.
+  - On warm calls for positive levels (including level `1`), evaluate the requested level; on cold or dirty calls, refresh
+    the level-1 baseline first and then run the warm path for requested levels above `1`. Leave cold `level == 1` reuse vs
+    second evaluation and all non-positive requests (`level <= 0`, cold or warm) explicitly noted as open/`UNVERIFIED`.
+    Subtract and clamp to `0` only when the cached level-1 integer is greater than `0`.
 
 ### 2.3 DLC expansion region game stage table (`stage.rs:200`)
 
@@ -259,33 +264,40 @@ Four sites in `crates/ow-combat/src/default_physics.rs` were investigated (all U
      `archetype_of(vm, pawn)` is `None` or not a `Pawn`.
 
 4. **`Actor.SetCollision` (`default_physics.rs:230`):**
-   - Takes three requested booleans for `bCollideActors`, `bBlockActors`, and `bIgnoreEncroachers` and executes in this
-     order:
-     1. **Unchanged fast-exit:** compares the three requested flags against the actor's current `bCollideActors`,
-        `bBlockActors`, and `bIgnoreEncroachers`. If all three already match, returns immediately with zero writes and
-        zero events.
-     2. **Disable collision untouch:** when `bCollideActors` transitions from enabled to disabled, drains the actor's
-        `Touching` list by performing a non-forced reciprocal untouch for every touching actor (removing each pair from
-        both actors' `Touching` arrays and firing `UnTouch` notifications, matching
-        `NATIVE_ACTOR_DESTROY_ENGINE_NOTIFICATION.md` section 4).
-     3. **Clear component collision state:** whenever `bCollideActors` changes, clears cached collision state on attached
-        `PrimitiveComponent`s that have `CollideActors` enabled.
-     4. **Write the three flags:** stores the updated `bCollideActors`, `bBlockActors`, and `bIgnoreEncroachers` booleans
-        on the actor.
-     5. **Refresh components:** whenever `bCollideActors` changed and the actor is live (not `bDeleteMe`, not pending
-        kill, and not a class default object), updates its attached components with collision-only refresh disabled.
-     6. **Enable collision overlap query:** when `bCollideActors` transitions from disabled to enabled, runs the spatial
-        collision-hash touching-actor query to register overlapping actors in `Touching` and deliver touch/untouch
-        notifications.
-     7. **Script notification:** dispatches the actor's `CollisionChanged` script notification.
-     8. **Replication flag:** sets `bNetDirty` to true.
+   - **Inputs:** three requested booleans (`bCollideActors`, `bBlockActors`, `bIgnoreEncroachers`), together with the
+     actor's current collision flags, `Touching` list, attached primitive components, and lifecycle flags (`bDeleteMe`,
+     pending-kill state, class-default-object status).
+   - **Observable results:**
+     - **No-op when unchanged:** if all three requested booleans already equal the actor's current `bCollideActors`,
+       `bBlockActors`, and `bIgnoreEncroachers`, no properties are modified, no components are updated, and no callbacks
+       run.
+     - **Updated state when any flag changes:** `bCollideActors`, `bBlockActors`, and `bIgnoreEncroachers` take the
+       requested values, and `bNetDirty` becomes `true`.
+   - **Side effects and observable ordering constraints:**
+     - **Disabling actor collision (`bCollideActors` true -> false):** untouch cleanup happens *before* the updated
+       collision flags are written to the actor. The actor's `Touching` list is cleared, the actor is removed from each
+       touching neighbor's `Touching` list, and `UnTouch` callbacks are delivered to **both** the initiating actor and each
+       touching neighbor. (This differs from `DestroyActor` in `NATIVE_ACTOR_DESTROY_ENGINE_NOTIFICATION.md`, which
+       suppresses the destroyed actor's own `UnTouch` and skips non-reciprocal entries.) Exact handling of one-sided /
+       non-reciprocal `Touching` entries (where a neighbor's `Touching` list does not contain the initiating actor), null
+       `Touching` entries, probe-disabled state frames, and `SeqEvent_Touch` Kismet callbacks during `SetCollision` was not
+       separately verified and remains **open / `UNVERIFIED`**.
+     - **Component collision teardown and refresh (`bCollideActors` changed):** cached collision state on attached
+       collidable `PrimitiveComponent`s is cleared before the new flags are stored; after the flags are stored, live actors
+       (neither `bDeleteMe`, pending kill, nor a class default object) refresh their attached components.
+     - **Enabling actor collision (`bCollideActors` false -> true):** after the new flags are stored and live components
+       are refreshed, the spatial collision-hash overlap query runs to register overlapping actors in `Touching` and
+       deliver touch/untouch notifications.
+     - **Notification and replication:** the actor's `CollisionChanged` script callback runs after the collision flags are
+       written and any enable/disable collision work completes, and `bNetDirty` is set to `true`.
    - **Recommended Off action (`default_physics.rs:230`):**
      - Remove `NotRead` and bind/invoke `Actor.SetCollision`:
        - When `bCollideActors` does not change (only `bBlockActors` and/or `bIgnoreEncroachers` change): write the flags,
          dispatch `CollisionChanged`, and set `bNetDirty` to true (zero spatial queries needed).
-       - When `bCollideActors` transitions from enabled to disabled: drain `Touching` via reciprocal untouch, write the
-         flags, dispatch `CollisionChanged`, and set `bNetDirty` to true (component physics-scene teardown is a headless
-         no-op or wired to the collision layer).
+       - When `bCollideActors` transitions from enabled to disabled: clear `Touching` and deliver `UnTouch` to both the
+         initiating actor and each touching neighbor *before* writing the new flags, then write the flags, dispatch
+         `CollisionChanged`, and set `bNetDirty` to true (component physics-scene teardown is a headless no-op or wired to
+         the collision layer; keep one-sided/Kismet edge behavior marked `UNVERIFIED`).
        - When `bCollideActors` transitions from disabled to enabled and no spatial collision hash service is present:
          refuse with `NotYet::layer_absent("spatial collision", ...)` (not `NotRead`), or run the spatial overlap query
          when the collision service is active.
@@ -305,16 +317,20 @@ a full 9-UPK property census (UNVERIFIED in live game execution):
     - `Attributes`: `ArrayProperty` of `Engine.AttributeInitializationDefinition.AttributeBaseValueData` (the exact same
       struct holding `Attribute` (`AttributeDefinition`) and `BaseValue` (`AttributeInitializationData`) used by
       `AttributeStartingValues`).
-- **Exact runtime behavior (`WillowPawn.GetAttributeStartingValuesFromCharacterClass`):**
-  1. Returns immediately if the character-class definition is absent.
-  2. Recurses on `AttributeParentClass` first so inherited definitions apply in parent-first order.
-  3. Walks each entry in `AttributeStartingValues` in order and applies its `BaseValue` initialization data to its
-     `Attribute` via `AttributeInitializationDefinition.SetBaseValue`, passing the pawn as both target and context.
-  4. Walks each `AttributeCategory` in `AttributeStartingValuesNew` in order (ignoring the `Category` label), and for
-     every entry in its `Attributes` array applies `BaseValue` to `Attribute` via
-     `AttributeInitializationDefinition.SetBaseValue` with the pawn as both target and context.
-  5. Applies `DesignerFlagStartingValues` via `FlagDefinition.ApplyFlagInitializationData` against the pawn's
-     `Controller`.
+- **Behavioral contract (`WillowPawn.GetAttributeStartingValuesFromCharacterClass`):**
+  - **Inputs:** the target pawn, a `WillowCharacterClassDefinition` (with its optional `AttributeParentClass` ancestry
+    chain), and the pawn's `Controller`.
+  - **Observable results:** when the character-class definition is absent, the call is a no-op. Otherwise, every
+    `AttributeBaseValueData` entry across the class ancestry — from both `AttributeStartingValues` and each category's
+    `Attributes` list in `AttributeStartingValuesNew` (with `AttributeCategory.Category` labels ignored) — sets the base
+    value of its `Attribute` from its `BaseValue` initialization data using the pawn as both target and context, and each
+    class's `DesignerFlagStartingValues` are applied against the pawn's `Controller`.
+  - **Side effects and observable ordering constraints:**
+    - Ancestor definitions apply **parent-first**, so a child class's entries override a parent class's entries for the
+      same attribute.
+    - Within each character-class definition, all entries of `AttributeStartingValues` apply **before** that class's
+      categorized `AttributeStartingValuesNew` entries (preserving category order and per-category entry order), followed
+      by that class's `DesignerFlagStartingValues`.
 
 - **Recommended `ParityMode::Off` implementation (`crates/ow-combat/src/starting_values.rs:196`):**
   - Remove the non-empty `NotRead` stop at `starting_values.rs:196`.
@@ -415,15 +431,24 @@ a full 9-UPK property census (UNVERIFIED in live game execution):
 - **Recommended `ParityMode::Off` implementation (`crates/ow-vm/src/interp/delegate.rs:183`):**
   - Keep the existing decoded operand roles (`e.bytes[0]` local flag, `e.names[0]` delegate slot/property name, `e.refs[0]`
     declared fallback function reference) unchanged, and remove the `if bound(vm, &value).is_some()` `NotRead` guard at
-    `delegate.rs:182-188` so `local_delegate` returns `Ok(value)` in `ParityMode::Off`. `call()` then dispatches a bound
-    local delegate through the exact same bound-delegate path already used for instance delegate properties (resolving the
-    delegate's function name on the bound object's class in its current state and invoking it on that object).
+    `delegate.rs:182-188` so `local_delegate` returns `Ok(value)` in `ParityMode::Off`. `call()` then dispatches a live
+    bound local delegate through the exact same bound-delegate path already used for instance delegate properties
+    (resolving the delegate's function name on the bound object's class in its current state and invoking it on that
+    object).
   - Keep `ParityMode::Reference` returning `Ok(Value::None)` (reproducing the C++ reference interpreter).
-  - Additional edge details worth aligning when touching `delegate.rs`:
-    1. If the bound object is pending-kill/destroyed, clear the stored local or instance delegate slot to unbound and fall
-       through.
-    2. If the bound object is `None` and the delegate's function name is non-empty, dispatch that function name on the
-       current context object rather than falling back to the declared fallback function.
+  - Additional edge details required for full alignment when touching `delegate.rs`:
+    1. **Pending-kill / destroyed bound object:** clear the stored local or instance delegate slot to unbound and fall
+       through to the unbound rules below.
+    2. **Unbound with non-empty function name (`Object == None`, `FunctionName != ""`):** dispatch that function name on
+       the current context object rather than falling back to the declared fallback function.
+    3. **Source-linked unbound delegate (`FunctionName == ""` and the delegate property links to a source delegate):**
+       because native behavior logs an unbound-delegate warning, **skips evaluating the call's argument expressions** (so
+       argument side effects do not run), and returns the zero/default value rather than invoking the declared fallback
+       function, either implement this source-delegate check and argument-skip path in `ParityMode::Off` or explicitly
+       guard/leave source-linked unbound delegates open (`NotYet::not_ported` / `UNVERIFIED`) rather than silently
+       resolving `declared` and evaluating arguments. (When no source-delegate link metadata is carried yet in `ow-object`
+       / `ow-vm`, this case remains open/`UNVERIFIED` and the unconditional fallback applies only to non-source-linked
+       delegates.)
 
 ---
 
