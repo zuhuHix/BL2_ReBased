@@ -156,6 +156,68 @@ fn engine() -> Vec<u8> {
         a.end();
         Some(a)
     });
+    // Review r1 of #898, item 4: malformed bytecode aliasing out arg 0 to a whole local array and out arg 1 to its
+    // element `Arr[0]` (and vice versa), plus both outs aliasing the exact same scalar float `X`.
+    t.function(
+        actor,
+        "ToyAskCylinderOverlap",
+        &[],
+        None,
+        &[("Float", "Arr")],
+        &FunctionSpec::new(0x1 | 0x2 | 0x20000, "ToyAskCylinderOverlap"),
+        |ids| {
+            let arr = ids.get("Arr");
+            let mut a = ow_package::testkit::script::Asm::new();
+            // Arr[0] = 7.0 (promotes untyped local `Arr` into a 1-element dynamic array).
+            a.stmt().raw(&[0x0f, 0x10]).int_const(0).local(arr).float_const(7.0);
+            a.stmt().final_function(native, |a| {
+                a.local(arr);
+                a.raw(&[0x10]).int_const(0).local(arr);
+            });
+            a.stmt().return_nothing();
+            a.end();
+            Some(a)
+        },
+    );
+    t.function(
+        actor,
+        "ToyAskCylinderOverlapRev",
+        &[],
+        None,
+        &[("Float", "Arr")],
+        &FunctionSpec::new(0x1 | 0x2 | 0x20000, "ToyAskCylinderOverlapRev"),
+        |ids| {
+            let arr = ids.get("Arr");
+            let mut a = ow_package::testkit::script::Asm::new();
+            a.stmt().raw(&[0x0f, 0x10]).int_const(0).local(arr).float_const(7.0);
+            a.stmt().final_function(native, |a| {
+                a.raw(&[0x10]).int_const(0).local(arr);
+                a.local(arr);
+            });
+            a.stmt().return_nothing();
+            a.end();
+            Some(a)
+        },
+    );
+    t.function(
+        actor,
+        "ToyAskCylinderSameFloat",
+        &[],
+        Some(("Float", 0)),
+        &[("Float", "X")],
+        &FunctionSpec::new(0x1 | 0x2 | 0x20000, "ToyAskCylinderSameFloat"),
+        |ids| {
+            let x = ids.get("X");
+            let mut a = ow_package::testkit::script::Asm::new();
+            a.stmt().final_function(native, |a| {
+                a.local(x);
+                a.local(x);
+            });
+            a.stmt().raw(&[0x04]).local(x);
+            a.end();
+            Some(a)
+        },
+    );
     t.p.build()
 }
 
@@ -181,6 +243,8 @@ fn definitions() -> Vec<u8> {
     let cylinder = t.p.add_import("Core", "Class", engine, "CylinderComponent");
     let light = t.p.add_import("Core", "Class", engine, "DynamicLightEnvironmentComponent");
     let actor = t.p.add_import("Core", "Class", engine, "Actor");
+    let willow = t.p.add_import("Core", "Package", 0, "WillowGame");
+    let player_pawn = t.p.add_import("Core", "Class", willow, "WillowPlayerPawn");
     let empty = |t: &ScriptToy| {
         let mut body = ow_package::testkit::ints(&[0]);
         body.extend_from_slice(&t.none);
@@ -194,7 +258,33 @@ fn definitions() -> Vec<u8> {
     let lamp = t.p.add_export(light, "Lamp", b);
     let b = empty(&t);
     let peer = t.p.add_export(actor, "Peer", b);
-    for (name, target) in [("HolderCyl", cyl), ("HolderLight", lamp), ("HolderActor", peer)] {
+    // Synthetic exports for NATIVE_IS_TEMPLATE_FLAGS.md: placed level pawn (`flags = 0` under `TheWorld.PersistentLevel`),
+    // CDO (`0x200`), archetype pawn (`0x400`), and a two-hop subobject chain (`ArchLeaf -> ArchMid -> ArchPawn`).
+    let the_world = t.p.add_export(actor, "TheWorld", empty(&t));
+    let mut persistent_level = ow_package::testkit::Export::new(actor, "PersistentLevel", empty(&t));
+    persistent_level.outer = the_world;
+    let persistent_level = t.p.add_export_with(persistent_level);
+    let mut placed_pawn = ow_package::testkit::Export::new(player_pawn, "PlacedPawn", empty(&t));
+    placed_pawn.outer = persistent_level;
+    t.p.add_export_with(placed_pawn);
+    let mut cdo_actor = ow_package::testkit::Export::new(actor, "CdoActor", empty(&t));
+    cdo_actor.flags = ow_package::tables::RF_CLASS_DEFAULT_OBJECT;
+    t.p.add_export_with(cdo_actor);
+    let mut arch_pawn = ow_package::testkit::Export::new(player_pawn, "ArchPawn", empty(&t));
+    arch_pawn.flags = ow_package::tables::RF_ARCHETYPE_OBJECT;
+    let arch_pawn = t.p.add_export_with(arch_pawn);
+    let mut arch_mid = ow_package::testkit::Export::new(actor, "ArchMid", empty(&t));
+    arch_mid.outer = arch_pawn;
+    let arch_mid = t.p.add_export_with(arch_mid);
+    let mut arch_leaf = ow_package::testkit::Export::new(player_pawn, "ArchLeaf", empty(&t));
+    arch_leaf.outer = arch_mid;
+    t.p.add_export_with(arch_leaf);
+    for (name, target) in [
+        ("HolderCyl", cyl),
+        ("HolderLight", lamp),
+        ("HolderActor", peer),
+        ("HolderArchMid", arch_mid),
+    ] {
         let mut holder = ow_package::testkit::ints(&[0]);
         holder.extend(t.p.tag("CollisionComponent", "ObjectProperty", &ow_package::testkit::ints(&[target])));
         holder.extend_from_slice(&t.none);
@@ -652,9 +742,10 @@ fn an_exported_non_pawn_with_a_resident_primitive_is_t() {
     }
 }
 
-/// Review r1 of #627: a really lazy outer, a store handle not yet loaded, on a run-time object's chain is refusal T,
-/// and the walk neither loads it nor tries to (it stays unloaded and not failed; [`Fx::refuses`] also checks every
-/// object and the name table).
+/// Review r1 of #627 + NATIVE_IS_TEMPLATE_FLAGS.md: a lazy export outer (`GD_ToyCylinders.Peer`, `object_flags = 0`,
+/// `outer = 0`) resolves as live without loading or trying to load it (`actor` reaches refusal L and `pawn` skips the
+/// template cylinder shortcut), whereas an unloaded stand-in without export flags (such as an unresolved import) still
+/// hits refusal T. In both cases the lazy handle stays unloaded and not failed.
 #[test]
 fn a_lazy_outer_is_t_and_never_loaded_or_tried() {
     let mut x = fx();
@@ -662,13 +753,19 @@ fn a_lazy_outer_is_t_and_never_loaded_or_tried() {
     let actor = x.newed("Engine.Actor", outer);
     let mesh = x.primitive(true, true);
     x.components(actor, vec![Some(mesh)]);
-    x.refuses(actor, Missing::NotRead, REFUSAL_T, RECORD);
+    x.refuses(actor, l(), REFUSAL_L, RECORD);
     let pawn = x.newed("Engine.Pawn", outer);
     let c = x.cylinder(22.0, 44.0);
     x.set(pawn, "CylinderComponent", Value::Object(Some(c)));
-    x.refuses(pawn, Missing::NotRead, REFUSAL_T, RECORD);
+    x.answers(pawn, (0.0, 0.0), "lazy non-template export outer is live");
     assert!(x.vm.defs.is_unloaded(&x.vm.space, outer), "still unloaded");
     assert!(!x.vm.defs.is_failed(&x.vm.space, outer), "no load was tried");
+    // Unresolved import stand-in (`object_flags = None`): still refusal T.
+    let class = x.vm.find_class("Engine.Actor").unwrap();
+    let unknown_outer = x.vm.space.alloc_stand_in(class, "UnresolvedOuter", Origin::Resource { package: 0, index: -1 }).unwrap();
+    let unknown_pawn = x.newed("Engine.Pawn", unknown_outer);
+    x.set(unknown_pawn, "CylinderComponent", Value::Object(Some(c)));
+    x.refuses(unknown_pawn, Missing::NotRead, REFUSAL_T, RECORD);
 }
 
 // ---- Lane IMPL-COMPONENT-BOUNDS (NATIVE_COMPONENT_BOUNDS.md section 7 tests, #639 r1) ----------------------------
@@ -1508,4 +1605,442 @@ fn a_translated_cylinder_under_unit_scale_moves_by_its_translation() {
     x.set(c, "AbsoluteTranslation", Value::Bool(false));
     x.set(c, "Owner", Value::Object(None));
     assert!(matches!(entry_box(&x.vm, pickup, c), Err(VmError::NotYet(n)) if n.what.as_ref() == WORLD_TRANSFORM), "Owner");
+}
+
+// ---- Lane IMPL-GET-BOUNDING-CYLINDER-TEMPLATE (NATIVE_IS_TEMPLATE_FLAGS.md section 5 tests) -----------------------
+
+/// Section 5, tests 2 and 3: `template()` resolves direct CDO/archetype/placed exports and multi-hop outer chains
+/// (including unloaded `Origin::Resource` outers whose package outer chain reaches an archetype or root), keeps
+/// refusal T when flags or package outer chain are unknown, and lets a template ancestor win over an unknown child.
+#[test]
+fn template_flags_direct_and_outer_chain_from_exports() {
+    let mut x = fx();
+    let load = |x: &mut Fx, path: &str| {
+        let p = ow_core::ObjectPath::parse(path).unwrap();
+        x.vm.defs.find(&mut x.vm.space, &p).unwrap().unwrap()
+    };
+
+    // Origin::Default -> true.
+    let cdo = x.template("Engine.Actor");
+    assert_eq!(template(&x.vm, cdo).unwrap(), true);
+
+    // Export with RF_ClassDefaultObject (0x200) -> true.
+    let cdo_export = load(&mut x, "GD_ToyCylinders.CdoActor");
+    assert_eq!(x.vm.space.heap.get(cdo_export).unwrap().object_flags, Some(ow_package::tables::RF_CLASS_DEFAULT_OBJECT));
+    assert_eq!(template(&x.vm, cdo_export).unwrap(), true);
+
+    // Export with RF_ArchetypeObject (0x400) -> true.
+    let arch_pawn = load(&mut x, "GD_ToyCylinders.ArchPawn");
+    assert_eq!(x.vm.space.heap.get(arch_pawn).unwrap().object_flags, Some(ow_package::tables::RF_ARCHETYPE_OBJECT));
+    assert_eq!(template(&x.vm, arch_pawn).unwrap(), true);
+
+    // Placed export (`flags = 0`) whose heap outer is the unloaded `TheWorld.PersistentLevel` -> false, without
+    // loading `PersistentLevel`.
+    let placed_pawn = load(&mut x, "GD_ToyCylinders.TheWorld.PersistentLevel.PlacedPawn");
+    let placed_outer = x.vm.space.heap.get(placed_pawn).unwrap().outer.expect("PersistentLevel outer");
+    assert!(x.vm.defs.is_unloaded(&x.vm.space, placed_outer), "PersistentLevel starts unloaded");
+    assert_eq!(template(&x.vm, placed_pawn).unwrap(), false);
+    assert!(x.vm.defs.is_unloaded(&x.vm.space, placed_outer), "PersistentLevel stays unloaded");
+
+    // Multi-hop `Runtime -> PlacedPawn (Export, 0) -> PersistentLevel (Resource, 0) -> TheWorld (0) -> 0` -> false.
+    let runtime_under_placed = x.newed("Engine.Actor", placed_pawn);
+    assert_eq!(template(&x.vm, runtime_under_placed).unwrap(), false);
+
+    // Export (`flags = 0`) whose unloaded heap outer `ArchMid` (`flags = 0`) has package outer `ArchPawn` (`0x400`) ->
+    // true, without loading `ArchMid`.
+    let arch_leaf = load(&mut x, "GD_ToyCylinders.ArchPawn.ArchMid.ArchLeaf");
+    let leaf_outer = x.vm.space.heap.get(arch_leaf).unwrap().outer.expect("ArchMid outer");
+    assert!(x.vm.defs.is_unloaded(&x.vm.space, leaf_outer), "ArchMid starts unloaded");
+    assert_eq!(template(&x.vm, arch_leaf).unwrap(), true);
+    assert!(x.vm.defs.is_unloaded(&x.vm.space, leaf_outer), "ArchMid stays unloaded");
+
+    // Runtime child of unloaded `ArchMid` -> true, without loading `ArchMid`.
+    let lazy_arch_mid = x.lazy("HolderArchMid");
+    let runtime_under_arch_mid = x.newed("Engine.Actor", lazy_arch_mid);
+    assert_eq!(template(&x.vm, runtime_under_arch_mid).unwrap(), true);
+    assert!(x.vm.defs.is_unloaded(&x.vm.space, lazy_arch_mid), "lazy ArchMid stays unloaded");
+
+    // Runtime child of `ArchPawn` -> true.
+    let runtime_under_arch = x.newed("Engine.Actor", arch_pawn);
+    assert_eq!(template(&x.vm, runtime_under_arch).unwrap(), true);
+
+    // Synthetic export without recorded flags (`object_flags = None`): refusal T, unless a template ancestor wins.
+    let unknown_export = x.export("Engine.Actor");
+    assert!(matches!(template(&x.vm, unknown_export), Err(VmError::NotYet(n)) if n.what.as_ref() == REFUSAL_T));
+    let actor_cls = x.vm.find_class("Engine.Actor").unwrap();
+    for ancestor in [cdo, arch_pawn] {
+        let child = x.vm.space.alloc(actor_cls, "UnknownChild", Some(ancestor), Origin::Export { package: 0, index: 1 }).unwrap();
+        assert_eq!(template(&x.vm, child).unwrap(), true, "template ancestor wins over unknown child");
+    }
+
+    // Export with `object_flags = Some(0)` but `outer = None` and `package_outer_template = None` -> refusal T.
+    let unknown_outer_export = x.export("Engine.Actor");
+    x.vm.space.heap.get_mut(unknown_outer_export).unwrap().object_flags = Some(0);
+    assert!(matches!(template(&x.vm, unknown_outer_export), Err(VmError::NotYet(n)) if n.what.as_ref() == REFUSAL_T));
+}
+
+/// Section 5, test 4: end-to-end `Pawn.GetBoundingCylinder` on a placed `WillowPlayerPawn` export (`flags = 0`) vs
+/// archetype (`flags = 0x400`) and archetype-descendant (`ArchLeaf`) exports, plus `ParityMode::Reference` unchanged
+/// (both native registration and direct `answer()` refusal T).
+#[test]
+fn pawn_get_bounding_cylinder_placed_vs_archetype_export() {
+    let mut x = fx();
+    let load = |x: &mut Fx, path: &str| {
+        let p = ow_core::ObjectPath::parse(path).unwrap();
+        x.vm.defs.find(&mut x.vm.space, &p).unwrap().unwrap()
+    };
+
+    // Live placed pawn (`Origin::Export`, `flags = 0`, outer = `TheWorld.PersistentLevel`): `CylinderComponent !=
+    // CollisionComponent` does NOT refuse with T and does NOT take the template shortcut.
+    let placed = load(&mut x, "GD_ToyCylinders.TheWorld.PersistentLevel.PlacedPawn");
+    let cyl = x.cylinder(22.0, 44.0);
+    x.set(placed, "CylinderComponent", Value::Object(Some(cyl)));
+    x.answers(placed, (0.0, 0.0), "placed pawn takes live actor_default (empty Components -> 0, 0)");
+    let attached_cyl = x.cylinder(30.0, 60.0);
+    x.set(attached_cyl, "CollideActors", Value::Bool(true));
+    x.attach(placed, attached_cyl);
+    x.components(placed, vec![Some(attached_cyl)]);
+    x.answers(placed, cylinder_box(30.0, 60.0), "placed pawn uses attached colliding component bounds");
+
+    // Archetype pawn (`Origin::Export`, `flags = 0x400`): takes the template `CylinderComponent` shortcut directly.
+    let arch = load(&mut x, "GD_ToyCylinders.ArchPawn");
+    x.set(arch, "CylinderComponent", Value::Object(Some(cyl)));
+    x.answers(arch, (22.0, 44.0), "archetype pawn takes CylinderComponent shortcut");
+
+    // Subobject of archetype (`ArchLeaf -> unloaded ArchMid -> ArchPawn(0x400)`): inherits template status and takes
+    // the shortcut without loading `ArchMid`.
+    let leaf = load(&mut x, "GD_ToyCylinders.ArchPawn.ArchMid.ArchLeaf");
+    let leaf_outer = x.vm.space.heap.get(leaf).unwrap().outer.unwrap();
+    x.set(leaf, "CylinderComponent", Value::Object(Some(cyl)));
+    x.answers(leaf, (22.0, 44.0), "archetype descendant takes CylinderComponent shortcut");
+    assert!(x.vm.defs.is_unloaded(&x.vm.space, leaf_outer), "intermediate outer stays unloaded");
+
+    // `ParityMode::Reference` remains unchanged: GetBoundingCylinder stays unbound AND a direct `answer()` call on
+    // an archetype pawn with a separate cylinder still returns refusal T (review r1 of #898, item 2).
+    let mut reference = fx_mode(ParityMode::Reference);
+    for class in ["Actor", "Pawn", "NavigationPoint"] {
+        let f = reference.vm.find_function(&format!("Engine.{class}.GetBoundingCylinder")).unwrap();
+        assert!(!reference.vm.is_bound_unaudited(f), "Reference leaves Engine.{class}.GetBoundingCylinder unbound");
+    }
+    let ref_arch = load(&mut reference, "GD_ToyCylinders.ArchPawn");
+    let ref_cyl = reference.cylinder(22.0, 44.0);
+    reference.set(ref_arch, "CylinderComponent", Value::Object(Some(ref_cyl)));
+    assert!(
+        matches!(answer(&reference.vm, ref_arch), Err(VmError::NotYet(n)) if n.what.as_ref() == REFUSAL_T),
+        "Reference mode direct answer() keeps refusal T on archetype pawn"
+    );
+}
+
+/// Review r1 of #898, item 1: two-package `IdentityPolicy::Loaded` fixture verifying that a lazy handle's
+/// `package_outer_template` agrees with the store's identity-policy selected outer chain after loading — both when
+/// the local ancestor is flagged `RF_ArchetypeObject` while the policy-selected ancestor is clear, when the reverse
+/// holds, and when a non-code ancestor is unresolved (keeping refusal T before and after load).
+#[test]
+fn lazy_outer_template_matches_identity_policy_loaded_outer_chain() {
+    let build_pkg = |anc_clear_flags: u64, anc_arch_flags: u64, with_pawns: bool| -> Vec<u8> {
+        let mut t = ScriptToy::with_imports(&["Class", "Package"]);
+        let engine = t.p.add_import("Core", "Package", 0, "Engine");
+        let actor = t.p.add_import("Core", "Class", engine, "Actor");
+        let willow = t.p.add_import("Core", "Package", 0, "WillowGame");
+        let player_pawn = t.p.add_import("Core", "Class", willow, "WillowPlayerPawn");
+        let empty = |t: &ScriptToy| {
+            let mut body = ow_package::testkit::ints(&[0]);
+            body.extend_from_slice(&t.none);
+            body
+        };
+        let group = t.p.add_export(t.import("Package"), "SharedGroup", empty(&t));
+        let mut anc_clear = ow_package::testkit::Export::new(actor, "AncClearInA", empty(&t));
+        anc_clear.outer = group;
+        anc_clear.flags = anc_clear_flags;
+        let anc_clear = t.p.add_export_with(anc_clear);
+        let mut anc_arch = ow_package::testkit::Export::new(actor, "AncArchInA", empty(&t));
+        anc_arch.outer = group;
+        anc_arch.flags = anc_arch_flags;
+        let anc_arch = t.p.add_export_with(anc_arch);
+        let mut anc_repoint = ow_package::testkit::Export::new(actor, "AncRepoint", empty(&t));
+        anc_repoint.outer = group;
+        anc_repoint.flags = anc_clear_flags;
+        let anc_repoint = t.p.add_export_with(anc_repoint);
+        if with_pawns {
+            let mut pawn_under_clear = ow_package::testkit::Export::new(player_pawn, "PawnUnderClear", empty(&t));
+            pawn_under_clear.outer = anc_clear;
+            let pawn_under_clear = t.p.add_export_with(pawn_under_clear);
+
+            let mut pawn_under_arch = ow_package::testkit::Export::new(player_pawn, "PawnUnderArch", empty(&t));
+            pawn_under_arch.outer = anc_arch;
+            let pawn_under_arch = t.p.add_export_with(pawn_under_arch);
+
+            let missing_pkg = t.p.add_import("Core", "Package", 0, "MissingPkg");
+            let missing_anc = t.p.add_import("Engine", "Actor", missing_pkg, "MissingAnc");
+            let mut pawn_under_missing = ow_package::testkit::Export::new(player_pawn, "PawnUnderMissing", empty(&t));
+            pawn_under_missing.outer = missing_anc;
+            let pawn_under_missing = t.p.add_export_with(pawn_under_missing);
+
+            // Review r2 of #898, item 1: child under `AncRepoint` (clear in PkgA, RF_ArchetypeObject in PkgB), plus
+            // Review r3 of #898, item 1: a child under `AncRepoint` whose payload is truncated so its load fails and
+            // caches `Entry::Failed` while keeping its slotless `Origin::Resource` handle.
+            let mut pawn_under_repoint = ow_package::testkit::Export::new(player_pawn, "PawnUnderRepoint", empty(&t));
+            pawn_under_repoint.outer = anc_repoint;
+            let pawn_under_repoint = t.p.add_export_with(pawn_under_repoint);
+            let mut failed_under_repoint =
+                ow_package::testkit::Export::new(player_pawn, "FailedUnderRepoint", vec![0xff, 0xff]);
+            failed_under_repoint.outer = anc_repoint;
+            let failed_under_repoint = t.p.add_export_with(failed_under_repoint);
+
+            // Review r2 of #898, item 2: ancestor flagged RF_ArchetypeObject whose class ref points to a non-class
+            // local export (`group`), so `handle_for_target` cannot link it.
+            let mut broken_grand = ow_package::testkit::Export::new(group, "BrokenGrand", empty(&t));
+            broken_grand.outer = group;
+            broken_grand.flags = ow_package::tables::RF_ARCHETYPE_OBJECT;
+            let broken_grand = t.p.add_export_with(broken_grand);
+            let mut mid_under_broken = ow_package::testkit::Export::new(actor, "MidUnderBroken", empty(&t));
+            mid_under_broken.outer = broken_grand;
+            let mid_under_broken = t.p.add_export_with(mid_under_broken);
+            let mut pawn_under_broken = ow_package::testkit::Export::new(player_pawn, "PawnUnderBroken", empty(&t));
+            pawn_under_broken.outer = mid_under_broken;
+            let pawn_under_broken = t.p.add_export_with(pawn_under_broken);
+
+            // Review r3 of #898, item 2: absent native class paths with `Core.Object` defined — a valid path
+            // (`MissingPkg.ValidNativeActor`) is linkable as a native stand-in, whereas a malformed path
+            // (`MissingPkg.Bad..Name`) is rejected by `ClassTable::define` and must keep refusal T.
+            let valid_native_cls = t.p.add_import("Core", "Class", missing_pkg, "ValidNativeActor");
+            let mut valid_native_grand = ow_package::testkit::Export::new(valid_native_cls, "ValidNativeGrand", empty(&t));
+            valid_native_grand.outer = group;
+            valid_native_grand.flags = ow_package::tables::RF_ARCHETYPE_OBJECT;
+            let valid_native_grand = t.p.add_export_with(valid_native_grand);
+            let mut mid_under_valid_native = ow_package::testkit::Export::new(actor, "MidUnderValidNative", empty(&t));
+            mid_under_valid_native.outer = valid_native_grand;
+            let mid_under_valid_native = t.p.add_export_with(mid_under_valid_native);
+
+            let bad_native_cls = t.p.add_import("Core", "Class", missing_pkg, "Bad..Name");
+            let mut bad_native_grand = ow_package::testkit::Export::new(bad_native_cls, "BadNativeGrand", empty(&t));
+            bad_native_grand.outer = group;
+            bad_native_grand.flags = ow_package::tables::RF_ARCHETYPE_OBJECT;
+            let bad_native_grand = t.p.add_export_with(bad_native_grand);
+            let mut mid_under_bad_native = ow_package::testkit::Export::new(actor, "MidUnderBadNative", empty(&t));
+            mid_under_bad_native.outer = bad_native_grand;
+            let mid_under_bad_native = t.p.add_export_with(mid_under_bad_native);
+
+            for (name, target) in [
+                ("HolderClear", pawn_under_clear),
+                ("HolderArch", pawn_under_arch),
+                ("HolderMissing", pawn_under_missing),
+                ("HolderRepointOuter", anc_repoint),
+                ("HolderRepointChild", pawn_under_repoint),
+                ("HolderRepointFailedChild", failed_under_repoint),
+                ("HolderMidBroken", mid_under_broken),
+                ("HolderPawnBroken", pawn_under_broken),
+                ("HolderMidValidNative", mid_under_valid_native),
+                ("HolderMidBadNative", mid_under_bad_native),
+            ] {
+                let mut holder = ow_package::testkit::ints(&[0]);
+                holder.extend(t.p.tag("CollisionComponent", "ObjectProperty", &ow_package::testkit::ints(&[target])));
+                holder.extend_from_slice(&t.none);
+                let mut e = ow_package::testkit::Export::new(actor, name, holder);
+                e.outer = group;
+                t.p.add_export_with(e);
+            }
+        }
+        t.p.build()
+    };
+
+    let dir = std::env::temp_dir().join(format!(
+        "ow-world-gbc-policy-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (e, w) = (engine(), willow());
+    // PkgA wins identity policy for `SharedGroup.AncClearInA` (clear) and `SharedGroup.AncArchInA` (archetype).
+    // PkgB carries disagreeing local flags on both ancestors.
+    let pkg_a = build_pkg(0, ow_package::tables::RF_ARCHETYPE_OBJECT, false);
+    let pkg_b = build_pkg(ow_package::tables::RF_ARCHETYPE_OBJECT, 0, true);
+    let set = ow_defs::identity::LoadSet::new(
+        ["Engine", "WillowGame", "PkgA", "PkgB"]
+            .into_iter()
+            .map(|n| ow_core::PackageName::parse(n).unwrap())
+            .collect(),
+    );
+    let files: [(&str, &[u8]); 4] = [
+        ("Engine.upk", &e),
+        ("WillowGame.upk", &w),
+        ("PkgA.upk", &pkg_a),
+        ("PkgB.upk", &pkg_b),
+    ];
+    let defs = DefStore::from_synthetic(&dir, &files, IdentityPolicy::Loaded(set), ParityMode::Off).unwrap();
+    let mut vm = Vm::new(ObjectSpace::new(), defs, Rc::new(AttributeSystem::new_empty()), ParityMode::Off);
+    register(&mut vm).unwrap();
+    for class in ["Engine.Actor", "Engine.Pawn", "Engine.CylinderComponent", "WillowGame.WillowPlayerPawn"] {
+        vm.find_class(class).unwrap();
+    }
+    let mut x = Fx { vm, dir };
+
+    let lazy_from = |x: &mut Fx, holder: &str| -> ObjRef {
+        let p = ow_core::ObjectPath::parse(holder).unwrap();
+        let h = x.vm.defs.find(&mut x.vm.space, &p).unwrap().unwrap();
+        let c = x.vm.space.heap.get(h).unwrap().class;
+        let prop = x.vm.space.prop(c, "CollisionComponent").unwrap();
+        let Value::Object(Some(target)) = *x.vm.space.read(h, PropAddr::scalar(prop)).unwrap() else {
+            panic!("holder {holder} had no target");
+        };
+        assert!(x.vm.defs.is_unloaded(&x.vm.space, target), "{holder} target starts unloaded");
+        target
+    };
+
+    let cyl = x.cylinder(22.0, 44.0);
+
+    // Case 1: local ancestor in PkgB is RF_ArchetypeObject, policy-selected ancestor in PkgA is clear -> live both
+    // before and after load (never template shortcut before load, live bounds after load).
+    let pawn_clear = lazy_from(&mut x, "SharedGroup.HolderClear");
+    assert_eq!(x.vm.space.heap.get(pawn_clear).unwrap().package_outer_template, Some(false));
+    assert_eq!(template(&x.vm, pawn_clear).unwrap(), false);
+    assert!(x.vm.defs.is_unloaded(&x.vm.space, pawn_clear), "template() must not load pawn_clear");
+    x.vm.defs.load(&mut x.vm.space, pawn_clear).unwrap();
+    assert_eq!(template(&x.vm, pawn_clear).unwrap(), false);
+    x.set(pawn_clear, "CylinderComponent", Value::Object(Some(cyl)));
+    x.answers(pawn_clear, (0.0, 0.0), "policy-clear ancestor takes live actor_default after load");
+
+    // Case 2: local ancestor in PkgB is clear, policy-selected ancestor in PkgA is RF_ArchetypeObject -> template
+    // both before and after load.
+    let pawn_arch = lazy_from(&mut x, "SharedGroup.HolderArch");
+    assert_eq!(x.vm.space.heap.get(pawn_arch).unwrap().package_outer_template, Some(true));
+    assert_eq!(template(&x.vm, pawn_arch).unwrap(), true);
+    assert!(x.vm.defs.is_unloaded(&x.vm.space, pawn_arch), "template() must not load pawn_arch");
+    x.vm.defs.load(&mut x.vm.space, pawn_arch).unwrap();
+    assert_eq!(template(&x.vm, pawn_arch).unwrap(), true);
+    x.set(pawn_arch, "CylinderComponent", Value::Object(Some(cyl)));
+    x.answers(pawn_arch, (22.0, 44.0), "policy-archetype ancestor takes CylinderComponent shortcut after load");
+
+    // Case 3: non-code ancestor is unresolved under identity policy -> refusal T both before and after load.
+    let pawn_missing = lazy_from(&mut x, "SharedGroup.HolderMissing");
+    assert_eq!(x.vm.space.heap.get(pawn_missing).unwrap().package_outer_template, None);
+    assert!(matches!(template(&x.vm, pawn_missing), Err(VmError::NotYet(n)) if n.what.as_ref() == REFUSAL_T));
+    assert!(x.vm.defs.is_unloaded(&x.vm.space, pawn_missing), "template() must not load pawn_missing");
+    x.vm.defs.load(&mut x.vm.space, pawn_missing).unwrap();
+    assert!(matches!(template(&x.vm, pawn_missing), Err(VmError::NotYet(n)) if n.what.as_ref() == REFUSAL_T));
+    x.set(pawn_missing, "CylinderComponent", Value::Object(Some(cyl)));
+    assert!(matches!(answer(&x.vm, pawn_missing), Err(VmError::NotYet(n)) if n.what.as_ref() == REFUSAL_T));
+
+    // Case 4 (review r2 of #898, item 1 & review r3 of #898, item 1): re-pointing `AncRepoint` via
+    // `load_export_of_file` from PkgA's clear copy to PkgB's RF_ArchetypeObject copy refreshes
+    // `package_outer_template` on BOTH a still-lazy child AND a failed slotless descendant handle (`Entry::Failed`),
+    // while preserving the cached load error.
+    let anc_repoint = lazy_from(&mut x, "SharedGroup.HolderRepointOuter");
+    let pawn_repoint = lazy_from(&mut x, "SharedGroup.HolderRepointChild");
+    let failed_repoint = lazy_from(&mut x, "SharedGroup.HolderRepointFailedChild");
+    let rt_under_repoint = x.newed("WillowGame.WillowPlayerPawn", pawn_repoint);
+    let rt_under_failed = x.newed("WillowGame.WillowPlayerPawn", failed_repoint);
+    assert_eq!(x.vm.space.heap.get(pawn_repoint).unwrap().package_outer_template, Some(false));
+    assert_eq!(x.vm.space.heap.get(failed_repoint).unwrap().package_outer_template, Some(false));
+    assert_eq!(template(&x.vm, rt_under_repoint).unwrap(), false);
+    assert_eq!(template(&x.vm, rt_under_failed).unwrap(), false);
+    let first_load_err = x
+        .vm
+        .defs
+        .load(&mut x.vm.space, failed_repoint)
+        .expect_err("truncated payload must fail to load and cache Entry::Failed");
+    assert_eq!(x.vm.space.heap.get(failed_repoint).unwrap().outer, None);
+    assert_eq!(x.vm.space.heap.get(failed_repoint).unwrap().package_outer_template, Some(false));
+    let pkg_b_id = x
+        .vm
+        .defs
+        .code_mut()
+        .1
+        .load(&ow_core::PackageName::parse("PkgB").unwrap())
+        .unwrap();
+    assert_eq!(
+        x.vm.defs.load_export_of_file(&mut x.vm.space, anc_repoint, pkg_b_id).unwrap(),
+        ow_defs::store::FileCopy::Loaded
+    );
+    assert!(x.vm.defs.is_unloaded(&x.vm.space, pawn_repoint), "child stays unloaded after outer repoint");
+    assert_eq!(
+        x.vm.space.heap.get(pawn_repoint).unwrap().package_outer_template,
+        Some(true),
+        "still-lazy child reflects re-pointed outer's template flag"
+    );
+    assert_eq!(
+        x.vm.space.heap.get(failed_repoint).unwrap().package_outer_template,
+        Some(true),
+        "failed slotless child reflects re-pointed outer's template flag"
+    );
+    assert_eq!(template(&x.vm, rt_under_repoint).unwrap(), true);
+    assert_eq!(template(&x.vm, rt_under_failed).unwrap(), true);
+    let cached_load_err = x
+        .vm
+        .defs
+        .load(&mut x.vm.space, failed_repoint)
+        .expect_err("cached Entry::Failed error must be preserved after repoint refresh");
+    assert_eq!(cached_load_err.to_string(), first_load_err.to_string());
+    x.vm.defs.load(&mut x.vm.space, pawn_repoint).unwrap();
+    assert_eq!(template(&x.vm, rt_under_repoint).unwrap(), true);
+    x.set(pawn_repoint, "CylinderComponent", Value::Object(Some(cyl)));
+    x.answers(pawn_repoint, (22.0, 44.0), "loaded child matches re-pointed archetype outer");
+
+    // Case 5 (review r2 of #898, item 2): an RF_ArchetypeObject ancestor whose class fails to resolve cannot be
+    // linked by `handle_for_target`, so lazy descendants keep `package_outer_template = None` (refusal T) both
+    // before and after loading.
+    let mid_broken = lazy_from(&mut x, "SharedGroup.HolderMidBroken");
+    let pawn_broken = lazy_from(&mut x, "SharedGroup.HolderPawnBroken");
+    assert_eq!(x.vm.space.heap.get(mid_broken).unwrap().package_outer_template, None);
+    assert_eq!(x.vm.space.heap.get(pawn_broken).unwrap().package_outer_template, None);
+    assert!(matches!(template(&x.vm, mid_broken), Err(VmError::NotYet(n)) if n.what.as_ref() == REFUSAL_T));
+    assert!(matches!(template(&x.vm, pawn_broken), Err(VmError::NotYet(n)) if n.what.as_ref() == REFUSAL_T));
+    x.vm.defs.load(&mut x.vm.space, mid_broken).unwrap();
+    assert_eq!(x.vm.space.heap.get(mid_broken).unwrap().outer, None);
+    assert!(matches!(template(&x.vm, mid_broken), Err(VmError::NotYet(n)) if n.what.as_ref() == REFUSAL_T));
+    x.vm.defs.load(&mut x.vm.space, pawn_broken).unwrap();
+    assert!(matches!(template(&x.vm, pawn_broken), Err(VmError::NotYet(n)) if n.what.as_ref() == REFUSAL_T));
+    x.set(pawn_broken, "CylinderComponent", Value::Object(Some(cyl)));
+    assert!(matches!(answer(&x.vm, pawn_broken), Err(VmError::NotYet(n)) if n.what.as_ref() == REFUSAL_T));
+
+    // Case 6 (review r3 of #898, item 2): with `Core.Object` defined, an RF_ArchetypeObject ancestor of a valid
+    // absent native class (`MissingPkg.ValidNativeActor`) IS linkable (`Some(true)`), whereas one with a malformed
+    // native class path (`MissingPkg.Bad..Name`) is rejected by `ClassTable::define` and must keep refusal T (`None`)
+    // both before and after loading.
+    if x.vm.space.classes.by_path("Core.Object").is_none() {
+        x.vm.space.classes.define("Core.Object", None, Vec::new()).unwrap();
+    }
+    let mid_valid_native = lazy_from(&mut x, "SharedGroup.HolderMidValidNative");
+    assert_eq!(
+        x.vm.space.heap.get(mid_valid_native).unwrap().package_outer_template,
+        Some(true),
+        "valid absent native class ancestor is linkable when Core.Object is defined"
+    );
+    let mid_bad_native = lazy_from(&mut x, "SharedGroup.HolderMidBadNative");
+    assert_eq!(
+        x.vm.space.heap.get(mid_bad_native).unwrap().package_outer_template,
+        None,
+        "malformed native class path must not pass can_link_target"
+    );
+    assert!(matches!(template(&x.vm, mid_bad_native), Err(VmError::NotYet(n)) if n.what.as_ref() == REFUSAL_T));
+    x.vm.defs.load(&mut x.vm.space, mid_bad_native).unwrap();
+    assert_eq!(x.vm.space.heap.get(mid_bad_native).unwrap().outer, None);
+    assert!(matches!(template(&x.vm, mid_bad_native), Err(VmError::NotYet(n)) if n.what.as_ref() == REFUSAL_T));
+}
+
+/// Review r1 of #898, item 4: strict parent-child out-alias overlap (`GetBoundingCylinder(Arr, Arr[0])` and
+/// `(Arr[0], Arr)`) is rejected write-free before either `set_out`, while aliasing both outs to the exact same scalar
+/// float (`GetBoundingCylinder(X, X)`) is allowed with `height` winning last.
+#[test]
+fn overlapping_out_aliases_reject_parent_child_and_allow_same_scalar_float() {
+    let mut x = fx();
+    let nav = x.live("Engine.NavigationPoint");
+    let cyl = x.cylinder(15.0, 42.0);
+    x.set(nav, "CylinderComponent", Value::Object(Some(cyl)));
+    x.answers(nav, (15.0, 42.0), "distinct radius and height");
+
+    // Strict ancestor/descendant overlap (both orders): rejected before either write (no heap/RNG/load changes).
+    for name in ["Engine.Actor.ToyAskCylinderOverlap", "Engine.Actor.ToyAskCylinderOverlapRev"] {
+        let f = x.vm.find_function(name).unwrap();
+        let err = x.same(name, |x| x.vm.call(f, Some(nav), vec![]).unwrap_err());
+        assert!(
+            matches!(&err, VmError::Script { message, .. } if message.contains("overlapping out arguments")),
+            "{name}: expected overlap refusal before write, got {err:?}"
+        );
+    }
+
+    // Exact same scalar float aliased by both outs: allowed, and `height` (42.0) wins last.
+    let same_f = x.vm.find_function("Engine.Actor.ToyAskCylinderSameFloat").unwrap();
+    let ret = x.same("same scalar float out", |x| x.vm.call(same_f, Some(nav), vec![]).unwrap().ret);
+    assert_eq!(ret, Value::Float(42.0), "height must overwrite radius when both outs alias the same float");
 }
