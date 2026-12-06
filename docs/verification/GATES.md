@@ -60,6 +60,23 @@ A lane adds its row directly under the next line, above the newest row, in the f
 
 Update this file in the commit that changes a number. Paste real output in reports; do not copy these numbers.
 
+**ANALYST-INVENTORY-PICKUP-TAKE-AND-HUD-HARNESS-GAPS (2026-12-05, pc-hummer, docs only, on
+docs/native-inventory-pickup-take-and-hud-harness-gaps from main 67c36a1a):** AI-assisted (Antigravity). New native
+verification note `NATIVE_INVENTORY_PICKUP_TAKE_AND_HUD_HARNESS_GAPS.md` closes all 18 remaining literal `NotRead`
+stops across `crates/ow-inventory/src/pickup_take.rs` (4 sites plus delegated `VEHICLE_POOL` already closed by
+`2026-12-05-44`) and `crates/ow-inventory/src/hud_harness.rs` (14 sites across headless HUD setup and the
+pickup-targeting line walk) from read-only Ghidra 12.1.4 inspection of `Borderlands2.exe` and all 9 cooked script
+packages: complete 15-class `Engine.WillowInventory.IsDLCRequirementMet` census (base/Weapon true, 4-class
+`WillowWeapon` and 9-class `WillowItem` share `DefinitionData.BalanceDefinition.DlcItemSet`), full
+`DownloadableItemSetDefinition.CanUse` -> `CanConsume` -> `IsInstalled && IsLicensed` chain through
+`WillowDownloadableContentManager` (pure-data false on missing `PackageDef` or zero `LicenseMask`, else typed DLC
+entitlement `LayerAbsent`), zero lazy loads for `AMMO_NOT_LOADED` / `BALANCE_NOT_LOADED` / `HUD_DEFINITION` /
+`LINE_UNLOADED` (`NotPorted`), complete `ClientSetHUD` / `WillowHUD.Destroyed` / `CreateHUDMovie` inspection, exact
+IEEE 754 octree and slab rules for `LINE_MALFORMED`, complete 5-class `WillowPawn` trace-filter census (adding
+`WillowAICranePawn` and `DeployableTurretActor`), `Volume.bPawnsOnly` pawn-cast rejection for `WillowHUD`, and
+`Terrain.ShouldTrace` (`TraceFlags & 8192` on resolved primitive `Owner` only). No code changed in this branch, so no
+measured number on `main` moved. UNVERIFIED in game. Decision `2026-12-05-99`.
+
 **ANALYST-ATTR-EFFECTS-AND-ADD-NATIVE-GAPS (2026-12-05, pc-hummer, docs only, on docs/native-attr-effects-and-add-native-gaps from main 67c36a1af):**
 AI-assisted (Antigravity). Decision `2026-12-05-95` and `NATIVE_ATTR_EFFECTS_AND_ADD_NATIVE_GAPS.md` close all 10
 remaining `NotRead` paths across `crates/ow-attr/src/effects.rs` (5) and `crates/ow-attr/src/add_native.rs` (5) for

@@ -298,7 +298,10 @@ Link 7 is unchanged (the HUD `LayerAbsent` in `look`).
 1. **UNVERIFIED:** every rule above.
 2. **Not read:**
    - a vehicle's answer to 3.5;
-   - the DLC item set's check (3.6);
+   - the DLC item set's check (3.6) — **read since (2026-12-05, decision `2026-12-05-99`):** closed in
+     `NATIVE_INVENTORY_PICKUP_TAKE_AND_HUD_HARNESS_GAPS.md` section 1 (complete 15-class `WillowInventory` census,
+     full `DownloadableItemSetDefinition.CanUse` / `CanConsume` / `WillowDownloadableContentManager` chain, and
+     `NotPorted` residency classification for `AMMO_NOT_LOADED` and `BALANCE_NOT_LOADED`; UNVERIFIED in game);
    - `Actor.SetBase` (the next stop);
    - whether the game's dropped gun keeps an `Instigator`;
    - 3.2's body pose for a moving body.
