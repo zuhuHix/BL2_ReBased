@@ -95,7 +95,9 @@ UNVERIFIED, Reference unchanged). No movie native is called:
 - spawn that class owned by the controller into `myHUD`, as `ClientSetHUD` does;
 - **a second set-up** (`myHUD` already set): `NotRead`, "the harness HUD: a second set-up", before any write. The
   game's `PlayerController.ClientSetHUD` destroys the old HUD first and then spawns the new one; the old HUD's
-  destroy events were not read, so the harness does not run them;
+  destroy events were not read, so the harness does not run them (**read since (2026-12-05, decision `2026-12-05-99`):**
+  `WillowHUD.Destroyed`, `ClientSetHUD`, and all 7 `hud_harness.rs` HUD-setup `NotRead` sites are closed in
+  `NATIVE_INVENTORY_PICKUP_TAKE_AND_HUD_HARNESS_GAPS.md` section 2; UNVERIFIED in game);
 - set `PlayerOwner` := the controller (HUD's `PostBeginPlay`), `WPlayerOwner` := the controller (`WillowHUD`'s), and
   `HUDDef` := the globals definition's `HUDDefinition` (`CreateHUDMovie`'s first step);
 - skip the presentation steps: `InitHud`, `LoadBuildInfo`, the timer and the movies, and the material instances;

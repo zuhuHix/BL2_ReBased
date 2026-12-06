@@ -41,6 +41,7 @@ No parameters; returns an int. The native body only reads, and writes nothing.
    - Complete (4): it is kept when its `MissionNumber` is larger than the largest kept so far.
    - The answer after the list is the largest kept, else 0.
    - A definition that is not plot-critical, or has a `DlcExpansion`, is skipped whatever its status.
+   - **Read since (2026-12-05, decision `2026-12-05-97`):** [NATIVE_WORLD_PAWN_MESHES_ONLINE_MISSION_NUMBERS_GAPS.md](NATIVE_WORLD_PAWN_MESHES_ONLINE_MISSION_NUMBERS_GAPS.md) section 4.2 confirms the native loop dereferences each `GetAllMissions` element unchecked, reclassifying a `None` entry from `NotRead` to a `Script` bad-data error (UNVERIFIED in game).
 4. **The fallback** is `GetActivePlotCriticalMissionNumber` for the current playthrough (section 2). It is taken when
    step 1 fails. It is also taken when steps 2 and 3 answer -1, which only a `MissionNumber` of -1 can give.
    - **Correction:** NATIVE_CONTROLLER_HELPERS.md named the local active-mission function as the fallback. The body

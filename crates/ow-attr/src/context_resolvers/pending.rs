@@ -100,6 +100,7 @@ impl ContextResolver for Designer {
         let Some(source) = source else {
             return Ok(None);
         };
+        crate::eval::no_script_refusal(cx.world.parts().space, resolver)?;
         cx.world.script_context(resolver, attr, Some(source))
     }
 }
@@ -123,6 +124,7 @@ impl ContextResolver for Script {
         source: Option<ObjRef>,
         cx: &mut EvalCx<'_>,
     ) -> Result<Option<ObjRef>, AttrError> {
+        crate::eval::no_script_refusal(cx.world.parts().space, resolver)?;
         cx.world.script_context(resolver, attr, source)
     }
 }

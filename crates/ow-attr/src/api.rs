@@ -397,6 +397,9 @@ pub trait AttrWorld {
             return Ok(None);
         };
         let WorldParts { space, defs } = self.parts();
+        if let Some(store) = defs.as_deref() {
+            crate::eval::load_free_refusal(space, store, globals, "the engine globals object")?;
+        }
         let class = space.heap.get(globals)?.class;
         let bad = |what: String| AttrError::BadData {
             reason: format!("the engine globals object: {what}").into(),
@@ -419,7 +422,19 @@ pub trait AttrWorld {
         let path = ow_core::ObjectPath::parse(&text)
             .map_err(|e| bad(format!("DefaultGlobalsDefinitionName {text:?} is not an object path: {e}")))?;
         match defs {
-            Some(store) => Ok(store.find(space, &path)?),
+            Some(store) => {
+                if let Some(unit) = crate::eval::load_free_unit() {
+                    return match store.find_loaded(space, &path) {
+                        Some(obj) => Ok(Some(obj)),
+                        None => Err(NotYet::not_read(
+                            format!("{unit}: globals definition {text} is not loaded (a load is a write)"),
+                            "NATIVE_BLACKMARKET_UPGRADE.md section 3",
+                        )
+                        .into()),
+                    };
+                }
+                Ok(store.find(space, &path)?)
+            }
             None => Err(NotYet::layer_absent(
                 "the definition store of this world",
                 "ow-defs",
@@ -662,6 +677,20 @@ pub trait ValueResolver {
     /// the other, as an unregistered class would.
     fn availability(&self, space: &ObjectSpace, resolver: ObjRef, mode: ow_core::ParityMode) -> Result<(), AttrError> {
         let _ = (space, resolver, mode);
+        Ok(())
+    }
+
+    /// Read-only, load-free check of resolver-specific data (including any nested `AttributeInitializationData`
+    /// arguments) on a resolved `context` before mutating or detaching modifiers
+    /// ([`AttributeSystem::preflight_init_resident_on`]). Implementations must not load, write, or draw RNG. Defaults
+    /// to `Ok(())`.
+    fn preflight_read_on(
+        &self,
+        _sys: &AttributeSystem,
+        _resolver: ObjRef,
+        _context: ObjRef,
+        _cx: &mut EvalCx<'_>,
+    ) -> Result<(), AttrError> {
         Ok(())
     }
 

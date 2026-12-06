@@ -317,6 +317,8 @@ maxima are above the base 212/240/271); not confirmed: the numbers for a modifie
 
 ## Not read yet
 
+> **Read since (2026-12-05, decision `2026-12-05-103`):** All 10 destination `StatusEffectsComponent` status-effect resistance stack properties for section 1 step 3 (shared with `WillowMind`) and the `WillowMind` skill-refresh `Skill` update pass are now named and recorded in [NATIVE_WORLD_NAV_DATASTORE_LEVELUP_AND_PATH_NAME_GAPS.md](NATIVE_WORLD_NAV_DATASTORE_LEVELUP_AND_PATH_NAME_GAPS.md) section 3 (UNVERIFIED in game).
+
 - The `WillowMind` and `WillowVehicle` overrides of the same virtual (AI level scaling and vehicles).
 - The pool "current value changed" hooks of the experience, ammo and other pool subclasses, and the per-frame pool update that
   also records the last values.

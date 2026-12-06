@@ -37,7 +37,10 @@ use ow_core::{NotYet, ParityMode};
 use ow_object::ids::ObjRef;
 
 use crate::api::{AttrError, EngineQuery, EvalCx, Storage, ValueResolver};
-use crate::eval::{evaluate_init, flag, init_data, number, object, parity, property, required};
+use crate::eval::{
+    evaluate_init, flag, init_data, number, object, parity, preflight_value_on, property, required,
+    resident_field_strict,
+};
 use crate::registry::AttributeSystem;
 
 const CPP: &str = "src/progression.cpp (ammoDropWeight)";
@@ -161,6 +164,26 @@ fn read(sys: &AttributeSystem, cx: &mut EvalCx<'_>, resolver: ObjRef, context: O
 }
 
 impl ValueResolver for AmmoDropWeight {
+    fn preflight_read_on(
+        &self,
+        sys: &AttributeSystem,
+        resolver: ObjRef,
+        context: ObjRef,
+        cx: &mut EvalCx<'_>,
+    ) -> Result<(), AttrError> {
+        for term_name in [
+            "ResourceThreshold",
+            "AboveThresholdWeight",
+            "MinBelowThresholdWeight",
+            "MaxBelowThresholdWeight",
+            "NoPoolWeight",
+        ] {
+            let term = resident_field_strict(cx, resolver, term_name)?;
+            preflight_value_on(sys, &term, context, cx)?;
+        }
+        Ok(())
+    }
+
     fn value(
         &self,
         sys: &AttributeSystem,

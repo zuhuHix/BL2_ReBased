@@ -207,6 +207,7 @@ impl ContextResolver for Inventory {
         cx: &mut EvalCx<'_>,
     ) -> Result<Option<ObjRef>, AttrError> {
         if crate::eval::parity(cx) == ParityMode::Off {
+            crate::eval::no_script_refusal(cx.world.parts().space, resolver)?;
             return cx.world.script_context(resolver, attr, source);
         }
         match source {

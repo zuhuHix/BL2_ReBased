@@ -131,7 +131,11 @@ causes no class-code load:
 5. no type either: None;
 6. an unloaded barrel, elemental part or type **on the rule's path**: the `NotRead` naming it, nothing loaded. The
    same handle off the path (an unloaded elemental part behind a barrel with a mode, an unloaded type behind any part
-   with a mode): no refusal;
+   with a mode): no refusal; *(Read since, 2026-12-05, decision `2026-12-05-115`:
+   [NATIVE_LOOT_MAYA9_EQUIP_LOCALIZE_AND_BMU_GAPS.md](NATIVE_LOOT_MAYA9_EQUIP_LOCALIZE_AND_BMU_GAPS.md) section 4
+   re-confirms `GetFiringModeDefinition` performs pure load-free field reads, so the load-failed/unloaded stops in
+   `crates/ow-inventory/src/equip/firing_mode.rs:117,122` should be reclassified from `NotRead` to
+   `LayerAbsent("ow-defs")`.)*
 7. a mode that is an unloaded store handle: returned as the same handle, still unloaded;
 8. `DefinitionData`, a part's `CustomFiringModeDefinition` or the type's `DefaultFiringModeDefinition` declared as
    something else: `VmError::Script` naming it;
