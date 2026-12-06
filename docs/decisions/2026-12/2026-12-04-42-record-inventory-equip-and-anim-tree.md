@@ -44,8 +44,8 @@ confirmation checks in
    zero notifications) strictly before `BaseModifierValue`/`PerGradeUpgrade`. Unpacked/duplicate activated slots set
    write destination `dest` to the count of distinct activated `SlotName`s in `0..limit` and overwrite
    `AttributeSlots[dest]`; name-part seeding overwrites duplicate keys so the highest-index activated slot is updated in
-   place without re-clamping. Runtime skills construct a fresh `RF_Transient` `WillowGame.SkillDefinition` outered to
-   the item with `NAME_None`, `BaseRange = 1,000,000,000.0`, and populated `SkillEffectDefinitions` (skipped on
+   place without re-clamping. Runtime skills construct a fresh transient `WillowGame.SkillDefinition` outered to
+   the item with auto-generated naming, `BaseRange = 1,000,000,000.0`, and populated `SkillEffectDefinitions` (skipped on
    `ATTRSLOTEFFECTMODE_Custom`). Base-grade rounding and grade arithmetic use signed 32-bit wrap / integer-indefinite
    `-2147483648` shifted right by 1 to `-1073741824` (Hub ruling R2).
 3. **`RecomputeNormalizedDamageValues`:** `WeaponTypeDefinition == None` is an unguarded null dereference after copying
@@ -70,7 +70,7 @@ confirmation checks in
    playback): Pass 1 (`state == 2`) detaches matching nodes from `AnimNodeSlot.Children` (first matching child) and
    moves `state` to `3`; Pass 2 (`state == 3`) frees `state = 0`, resets the sequence node, and clears matching
    `AnimGroups` `SynchMaster`/`NotifyMaster` with `SynchPctPosition = 0.0`. After teardown,
-   `bForceNonThreadedSkelUpdate` is cleared; a non-`None` `NewTemplate` checks `UWorld`'s `AnimTreePool` when
+   `bForceNonThreadedSkelUpdate` is cleared; a non-`None` `NewTemplate` checks the world's `AnimTreePool` when
    `bEnablePooling` is set or instantiates a fresh tree duplicating reachable nodes/morphs/skel-controls, runs
    `InitAnimTree(true)` (including `Owner.PostInitAnimTree(component)`, overridden by `WillowPlayerPawn`), sets
    `bAnimTreeInitialised = true`, and finishes with `Owner.AnimTreeUpdated(component)` (empty on `Engine.Actor`, zero

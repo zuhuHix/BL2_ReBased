@@ -22,8 +22,8 @@ session was run).
 | 5. Anim-tree template | `anim_tree.rs` | `TICK_NODES`, `REGISTRY_ENTRY`, `CURRENT_TREE`, `WITH_TEMPLATE`, `Owner` event overrides | UNVERIFIED |
 
 Note: `crates/ow-inventory/src/manager.rs` also holds an `EquippedInventoryAttributeContextResolver` `NotRead` guard
-for non-controller/non-pawn sources; that resolver and all native `IBodyPawn` implementations were settled in
-[NATIVE_ATTR_RESOLVER_GAPS.md](NATIVE_ATTR_RESOLVER_GAPS.md) section 2 (decision `2026-12-04-38`).
+for non-controller/non-pawn sources; that resolver and native `IBodyPawn` implementations are tracked separately in the
+attribute-resolver analysis lane.
 
 ## 1. Evidence and provenance
 
@@ -138,7 +138,7 @@ No valid game result exists when `GetInventoryDefinition()` is `None` (approved 
 
 ### 3.3 `IAS-BASE-GRADE-CONTEXT` and `IAS-VALUE-CONTEXT`: exact evaluation contexts
 
-Instruction-level verification confirms the exact context arguments for every `AttributeInitializationData` evaluation
+Static native inspection confirms the exact context arguments for every `AttributeInitializationData` evaluation
 in the slot pipeline:
 
 1. **`AttributeSlotBaseGrade`** (during definition, regular-part, and name-part upgrade passes): evaluated with
@@ -212,7 +212,7 @@ During `UpdateAttributeSlotValues`, when `Role == ROLE_Authority`, `def` is non-
 ascending index order with a local `SkillDefinition` reference initially `None`. For each slot whose `bActivated`,
 `bExternalSlot`, and `bRunEffectsAsSkill` flags are all true, it lazily constructs a fresh `WillowGame.SkillDefinition`
 on the first qualifying slot via the class's virtual runtime-skill factory (outered to the inventory item `this`, with
-`NAME_None` auto-generated naming, `RF_Transient` flag, and class defaults rather than a template), then appends a
+auto-generated naming, the transient object flag, and class defaults rather than a template), then appends a
 populated `SkillEffectData` entry to `skill.SkillEffectDefinitions`:
 
 - **Factory class behaviour:** The base factory (`WillowInventory`, `Weapon`, and all 4 `WillowWeapon` subclasses) sets
@@ -245,7 +245,7 @@ populated `SkillEffectData` entry to `skill.SkillEffectDefinitions`:
 - Keep all planning write-free before the first heap mutation: check `GetInventoryDefinition()` first (`None` ->
   `VmError::Script` per R1), check residency of referenced definitions/parts/name-parts only as each is dereferenced,
   evaluate context-dependent `AttributeInitializationData` against the planned `TempStatModifier` state in memory
-  (refusing unloaded lazy handles write-free before writing), and construct the fresh `RF_Transient` `SkillDefinition`
+  (refusing unloaded lazy handles write-free before writing), and construct the fresh transient `SkillDefinition`
   (with outer = item) only in the commit phase once all planned reads and schema checks succeed.
 - Keep `IAS-NO-DEFINITION` and `IAS-ROUNDING-RANGE` aligned with Hub rulings R1 and R2 (section 9).
   `ParityMode::Reference` is unchanged.
@@ -324,7 +324,7 @@ nor a `WeaponPartDefinition` / `WeaponNamePartDefinition` (for the part/name-par
 
 ### 5.3 `UNORDERED`: exact NaN behaviour in the sort and threshold filter
 
-Instruction-level inspection of the card sort and threshold filter corrects `NATIVE_CARD_BODY_REST.md` section 2.3:
+Static native inspection of the card sort and threshold filter corrects `NATIVE_CARD_BODY_REST.md` section 2.3:
 
 - **Sort comparison (`diff = pivot - candidate` in single precision):**
   - **Left cursor** advances while `diff <= 0.0` **or `diff` is NaN** (unordered). That is, the left cursor **skips
@@ -363,7 +363,7 @@ Exact remap arithmetic (with evaluated bounds `a`, `b`, `c`, `d` in single preci
 
 ### 5.5 `PRECISION`, `RANGE`, and `CUTOFF`: exact display rounding and cutoff test
 
-Instruction-level inspection settles all three remaining `NotRead` guards in `NATIVE_CARD_BODY_REST.md` section 3:
+Static native inspection settles all three remaining `NotRead` guards in `NATIVE_CARD_BODY_REST.md` section 3:
 
 1. **Percentage scaling:** when `bDisplayAsPercentage` is true, `w = v * 100.0` in **single precision** (not double).
 2. **Rounding modes (`EAttributeRoundingMode`):** all intermediate rounding arithmetic is **single precision**, with
@@ -428,7 +428,7 @@ During `ClearAnimTree`, two sequential passes scan the registry in ascending ind
   transitions the registry entry's `State` from `2` to `3`.
 - **Pass 2 (`State == 3`, detached slots — runs immediately after Pass 1, so entries moved `2 -> 3` also run Pass 2):**
   For every entry with `State == 3` whose `Node.SkelComponent == component`, teardown sets `State = 0` (free), resets
-  `entry.Node` (invoking `SetAnim(NAME_None)` to clear `AnimSeqName` and cached `AnimSeq`, clearing `SkelComponent`,
+  `entry.Node` (invoking `SetAnim(None)` to clear `AnimSeqName` and cached `AnimSeq`, clearing `SkelComponent`,
   `ActiveCameraAnimInstance`, `ParentNodes`, `MetaDataSkelControlList`, playback state, `bPlaying`, `bRelevant`,
   `bJustBecameRelevant`, `bTickDuringPausedAnims`, and `bDisableCaching`, and zeroing `CurrentTime`, `PreviousTime`,
   and `NodeTotalWeight`), and — when `component` is non-`None` and `component.Animations` is an `Engine.AnimTree` (or
@@ -451,7 +451,7 @@ Once `ClearAnimTree` completes, `SetAnimTreeTemplate` unconditionally clears
 
 - **When `NewTemplate` is `None`:** sets `component.AnimTreeTemplate = None` and proceeds directly to the final
   `Owner.AnimTreeUpdated(component)` event (when `component.Owner` is non-`None`).
-- **When `NewTemplate` is non-`None`:** chooses the instantiation outer (`UWorld` when `NewTemplate.bEnablePooling` is
+- **When `NewTemplate` is non-`None`:** chooses the instantiation outer (the world object when `NewTemplate.bEnablePooling` is
   true, else `component`) and obtains an `AnimTree` instance:
   - *Pool hit path (`bEnablePooling == true`):* searches the world's `AnimTreePool` for a pooled `AnimTree` whose
     `AnimTreeTemplate == NewTemplate`. When found, pops it and checks that its node, morph-node, and skel-control
@@ -533,7 +533,7 @@ Census across all nine cooked script packages:
    - Unpacked/duplicate activated slots: `dest` starts at count of distinct activated `SlotName`s in `0..limit` and
      overwrites `AttributeSlots[dest]`; name-part seeding overwrites duplicate keys so the highest-index activated
      slot is updated in place without re-clamping.
-   - Runtime skill: fresh `RF_Transient` `SkillDefinition` outered to `item` with `NAME_None`; `SkillEffectData` fields
+   - Runtime skill: fresh transient `SkillDefinition` outered to `item` with auto-generated name; `SkillEffectData` fields
      match section 3.6; `ATTRSLOTEFFECTMODE_Custom` creates nothing; `InitializeAttributeSlots(true)` constructs a
      fresh skill on each of its two value passes.
 3. **`RecomputeNormalizedDamageValues`:**
@@ -574,7 +574,7 @@ None of the rules above have been confirmed in the running game (no live session
    `BaseClass = None` and confirm returned classes (`Engine.Inventory` filter), compare `InventoryChain` (FIFO) vs
    `ItemChain` (LIFO) order after picking up two items, and verify `out` after natural end vs `break`.
 2. **`InitializeAttributeSlots` / runtime skill:** inspect a spawned `WillowWeapon`, `WillowShield`/`WillowClassMod`,
-   and `WillowUsableItem` with external run-as-skill slots; verify `RuntimeAttributeSlotSkill`'s `Outer`, `RF_Transient`
+   and `WillowUsableItem` with external run-as-skill slots; verify `RuntimeAttributeSlotSkill`'s `Outer`, transient
    flag, `BaseRange`, `DurationType`, `InitialDuration`, and `SkillEffectDefinitions` entries, plus `TempStatModifier`
    value and stack state during `UpdateAttributeSlotValues`.
 3. **`RecomputeNormalizedDamageValues`:** read a spawned weapon's `InstantHitDamageModifierStack` /

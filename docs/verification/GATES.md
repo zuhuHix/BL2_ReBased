@@ -284,7 +284,7 @@ unread native rules behind `NotRead` guards in `crates/ow-inventory/`: (1) `Inve
 (`BaseClass == None` resolves `Engine.Inventory` for both; 100-examined vs 100-skipped caps; no `bDeleteMe` check; FIFO
 vs LIFO `AddInventory`); (2) `InitializeAttributeSlots` / `InitializeAttributeSlotsForNameParts` across all 15
 `WillowInventory` classes (`(item, None)` eval context after silent `TempStatModifier` update, unpacked/duplicate slot
-write and last-slot name-part seeding, 3-tier `RF_Transient` runtime `SkillDefinition` factory, unguarded null
+write and last-slot name-part seeding, 3-tier transient runtime `SkillDefinition` factory, unguarded null
 definition and 32-bit wrap/indefinite); (3) `RecomputeNormalizedDamageValues` (unguarded null `WeaponTypeDefinition`,
 zero notifications, single-accum / double-final stack combine); (4) `CacheWeaponCard` (`VISIT` retired, `REMAP_CONTEXT`
 corrected to `WorldInfo.GRI`, single-precision modes 0-3 rounding and `1e-8f` cutoff, NaN left-cursor skip and filter

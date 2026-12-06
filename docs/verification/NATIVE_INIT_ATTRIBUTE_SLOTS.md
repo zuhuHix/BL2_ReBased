@@ -13,7 +13,7 @@ the running game.** The last section lists the live observations that would conf
 **Read since (2026-12-04):** [NATIVE_INVENTORY_EQUIP_AND_ANIM_TREE.md](NATIVE_INVENTORY_EQUIP_AND_ANIM_TREE.md)
 section 3 (decision `2026-12-04-42`) settles every section 7 `NotRead` and section 9 open question (all 15 classes,
 `(item, None)` eval context after silent `TempStatModifier` update, unpacked/duplicate slot write and name-part
-seeding, wrap/indefinite rounding, and the 3-tier `RF_Transient` runtime `SkillDefinition` factory).
+seeding, wrap/indefinite rounding, and the 3-tier transient runtime `SkillDefinition` factory).
 
 **Clean room.** This lane implements nothing. Everything here stays unbound or `NotYet` in Off until a fresh
 implementer codes it from this note alone.
