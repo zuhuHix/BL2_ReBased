@@ -378,8 +378,28 @@ fn remove_pickup_removes_every_copy_and_refuses_before_any_write() {
 fn reference_binds_none_of_them() {
     let mut x = fx(ParityMode::Reference);
     crate::pickup::register(&mut x.vm).unwrap();
+    register_play_ak_event(&mut x.vm).unwrap();
     for path in [GET_AMMO_COUNT, SELECT_AK_EVENT, PLAY_AK_EVENT, REMOVE_PICKUP] {
         let f = x.vm.find_function(path).unwrap();
         assert!(!x.vm.is_bound(f), "{path}");
     }
+}
+
+/// Standalone `register_play_ak_event` binds `Actor.PlayAkEvent` in Off, is idempotent with `link6::register`
+/// (zero native shadows), and binds nothing in Reference.
+#[test]
+fn register_play_ak_event_is_off_only_and_idempotent_with_zero_shadows() {
+    let mut x = fx(ParityMode::Off);
+    x.vm.audit_native_shadows();
+    register_play_ak_event(&mut x.vm).unwrap();
+    register_play_ak_event(&mut x.vm).unwrap();
+    register(&mut x.vm).unwrap();
+    assert!(x.vm.native_shadows().is_empty(), "expected zero shadows, got {:?}", x.vm.native_shadows());
+    let f = x.vm.find_function(PLAY_AK_EVENT).unwrap();
+    assert!(x.vm.is_bound(f));
+
+    let mut r = fx(ParityMode::Reference);
+    register_play_ak_event(&mut r.vm).unwrap();
+    let rf = r.vm.find_function(PLAY_AK_EVENT).unwrap();
+    assert!(!r.vm.is_bound(rf));
 }

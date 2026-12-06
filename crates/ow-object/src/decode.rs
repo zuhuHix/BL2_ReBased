@@ -102,6 +102,7 @@
 //! Status: parity with the C++ VM's loading half. The tag formats are the C++ ones, observations of 832/46 packages;
 //! none is confirmed against the running game (UNVERIFIED).
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -402,17 +403,46 @@ impl From<LayoutError> for DecodeError {
     }
 }
 
-/// Where a struct's default values stand: being read, or read with this outcome.
+/// Skipped-field state for a struct's cached defaults (in `ParityMode::Off` only):
+/// - `slots`: individual field-slot indices whose default tag failed/skipped (or inherited a skipped nested field);
+///   an element tag that cleanly decodes that slot clears it from the element's copy of `slots`. Uses a deterministic
+///   `BTreeSet` for O(log n) seeding/clearing on large fixed arrays.
+/// - `unindexed`: an out-of-range static-array index skip or a rejected non-empty default stream (`read.is_err()` or
+///   trailing bytes) that cannot be cleared by element field tags.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct DefaultSkips {
+    slots: BTreeSet<u32>,
+    unindexed: bool,
+}
+
+impl DefaultSkips {
+    fn is_empty(&self) -> bool {
+        self.slots.is_empty() && !self.unindexed
+    }
+
+    fn mark_slot(&mut self, slot: u32) {
+        self.slots.insert(slot);
+    }
+
+    fn clear_slot(&mut self, slot: u32) {
+        self.slots.remove(&slot);
+    }
+}
+
+/// Where a struct's default values stand: being read, or read with this outcome and skipped-field state.
 #[derive(Debug, Clone, PartialEq)]
 enum Defaults {
     Reading,
-    Done(Result<(), DecodeError>),
+    Done {
+        outcome: Result<(), DecodeError>,
+        skips: DefaultSkips,
+    },
 }
 
 /// What decoding keeps between calls (the C++ `Runtime`'s caches and log): one stand-in object per referenced
 /// object, the structs whose defaults are read, the class default objects, a per-package export-name index and the
 /// log.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct DecodeState {
     resources: FixedHashMap<(PackageId, i32), ObjRef>,
     struct_defaults: FixedHashMap<StructId, Defaults>,
@@ -432,6 +462,16 @@ pub struct DecodeState {
     /// IMPL-AIMOFFSET-PROFILES). Undeclared tags (`dropped`) and fields skipped inside a struct are not listed. The
     /// definition store drains it per load (`ow_defs::DefStore::is_skipped`).
     pub skipped: Vec<(ObjRef, PropId)>,
+    /// In `ParityMode::Off`, ordered taint transitions recorded by [`ValueCx::apply_tags`] for each `(object, prop)`:
+    /// - `true` (tainted): the top-level tag failed/skipped, OR decoding its struct/array value skipped a declared
+    ///   nested field.
+    /// - `false` (clean): a whole-slot tag (scalar or dynamic array) decoded cleanly with zero skipped nested fields,
+    ///   clearing any earlier taint on `object` (base CDO layer, earlier tag, or inherited archetype/CDO).
+    /// Drained per load by `ow_defs::DefStore` (`DefStore::is_skipped_or_inherited`).
+    pub prop_taints: Vec<(ObjRef, PropId, bool)>,
+    /// Tracks whether the top-level property currently being decoded in [`ValueCx::apply_tags`] skipped any declared
+    /// nested struct field (non-default streams in `ParityMode::Off`). Saved/restored per tag.
+    nested_field_skipped: bool,
     /// The engine-native classes defined for stand-ins, by path, in order ([`ValueCx::resource`]).
     pub native_classes: Vec<String>,
     /// How many [`ReferenceResolver`] calls are under way ([`MAX_RESOLVE_DEPTH`]).
@@ -475,6 +515,8 @@ impl Default for DecodeState {
             log: Vec::new(),
             dropped: Vec::new(),
             skipped: Vec::new(),
+            prop_taints: Vec::new(),
+            nested_field_skipped: false,
             native_classes: Vec::new(),
             resolve_depth: 0,
             resolve_budget: MAX_RESOLVES_PER_LOAD,
@@ -837,7 +879,7 @@ impl<'a> ValueCx<'a> {
                 .names
                 .find(&h.name)
                 .and_then(|n| self.space.classes.prop(class_id, n));
-            let outcome = match prop {
+            let (outcome, nested_skipped, whole_slot) = match prop {
                 Some(prop) => {
                     let decl = self
                         .space
@@ -845,7 +887,10 @@ impl<'a> ValueCx<'a> {
                         .decl(prop)
                         .cloned()
                         .ok_or(LayoutError::NotAProperty(prop))?;
-                    self.value(&mut r, &pkg, package, &h, &decl, stream)
+                    let whole_slot = decl.array_dim <= 1 || matches!(decl.kind, PropKind::Array(_));
+                    let prev_nested = std::mem::replace(&mut self.state.nested_field_skipped, false);
+                    let res = self
+                        .value(&mut r, &pkg, package, &h, &decl, stream)
                         .and_then(|v| {
                             if r.pos() == end {
                                 Ok(v)
@@ -853,7 +898,9 @@ impl<'a> ValueCx<'a> {
                                 Err(DecodeError::SizeMismatch)
                             }
                         })
-                        .and_then(|v| self.store_slot(object, prop, &decl, h.index, v))
+                        .and_then(|v| self.store_slot(object, prop, &decl, h.index, v));
+                    let nested = std::mem::replace(&mut self.state.nested_field_skipped, prev_nested);
+                    (res, nested, whole_slot)
                 }
                 None => {
                     let skimmed = skim(&mut r, &pkg, &h).and_then(|()| {
@@ -863,14 +910,15 @@ impl<'a> ValueCx<'a> {
                             Err(DecodeError::SizeMismatch)
                         }
                     });
-                    if skimmed.is_ok() {
+                    let res = if skimmed.is_ok() {
                         self.state
                             .dropped
                             .push(format!("{class_name}.{} ({})", h.name, h.ty));
                         Ok(())
                     } else {
                         skimmed
-                    }
+                    };
+                    (res, false, false)
                 }
             };
             r.set_limit(saved);
@@ -887,6 +935,17 @@ impl<'a> ValueCx<'a> {
                 ));
                 if let Some(prop) = prop {
                     self.state.skipped.push((object, prop));
+                    if self.mode == ParityMode::Off {
+                        self.state.prop_taints.push((object, prop, true));
+                    }
+                }
+            } else if self.mode == ParityMode::Off
+                && let Some(prop) = prop
+            {
+                if nested_skipped {
+                    self.state.prop_taints.push((object, prop, true));
+                } else if whole_slot {
+                    self.state.prop_taints.push((object, prop, false));
                 }
             }
         }
@@ -1131,7 +1190,13 @@ impl<'a> ValueCx<'a> {
         }
         self.ensure_struct_defaults(s)?;
         let mut value = self.space.classes.struct_defaults(s)?;
-        self.tagged(
+        let mut elem_skips = if self.mode == ParityMode::Off {
+            self.struct_default_skips(s).cloned().unwrap_or_default()
+        } else {
+            DefaultSkips::default()
+        };
+        let prev_nested = std::mem::replace(&mut self.state.nested_field_skipped, false);
+        let res = self.tagged(
             r,
             pkg,
             package,
@@ -1142,7 +1207,13 @@ impl<'a> ValueCx<'a> {
                 defaults,
                 depth: depth + 1,
             },
-        )?;
+            (self.mode == ParityMode::Off).then_some(&mut elem_skips),
+        );
+        self.state.nested_field_skipped = prev_nested;
+        res?;
+        if self.mode == ParityMode::Off && !elem_skips.is_empty() {
+            self.state.nested_field_skipped = true;
+        }
         Ok(value)
     }
 
@@ -1155,6 +1226,11 @@ impl<'a> ValueCx<'a> {
 
     /// A nested tag stream into struct value `value` of struct `s` (the C++ `tagged`): a field that fails, or that
     /// the struct does not declare, is skipped silently; a header that fails fails the stream.
+    ///
+    /// When `skips` is `Some` (`ParityMode::Off`), tracks declared field slots whose tags failed/skipped or whose
+    /// decoded value still carries an unresolved nested skip, and clears a slot only when a tag explicitly decodes
+    /// that slot cleanly (zero unresolved nested skips).
+    #[allow(clippy::too_many_arguments)]
     fn tagged(
         &mut self,
         r: &mut Reader<'_>,
@@ -1163,6 +1239,7 @@ impl<'a> ValueCx<'a> {
         value: &mut Value,
         s: StructId,
         stream: Stream,
+        mut skips: Option<&mut DefaultSkips>,
     ) -> Result<(), DecodeError> {
         if stream.depth > MAX_STRUCT_DEPTH {
             return Err(DecodeError::StructTooDeep);
@@ -1177,15 +1254,20 @@ impl<'a> ValueCx<'a> {
                 .find(&h.name)
                 .and_then(|n| self.space.classes.struct_layout(s)?.field(n))
                 .map(|(entry, decl)| (entry, decl.clone()));
-            let decoded = match &field {
-                Some((_, decl)) => self.value(r, pkg, package, &h, decl, stream).and_then(|v| {
-                    if r.pos() == end {
-                        Ok(v)
-                    } else {
-                        Err(DecodeError::SizeMismatch)
-                    }
-                }),
-                None => Err(DecodeError::Undeclared(h.name.clone())),
+            let (decoded, child_nested) = match &field {
+                Some((_, decl)) => {
+                    let prev_nested = std::mem::replace(&mut self.state.nested_field_skipped, false);
+                    let res = self.value(r, pkg, package, &h, decl, stream).and_then(|v| {
+                        if r.pos() == end {
+                            Ok(v)
+                        } else {
+                            Err(DecodeError::SizeMismatch)
+                        }
+                    });
+                    let nested = std::mem::replace(&mut self.state.nested_field_skipped, prev_nested);
+                    (res, nested)
+                }
+                None => (Err(DecodeError::Undeclared(h.name.clone())), false),
             };
             r.set_limit(saved);
             r.set_pos(end);
@@ -1194,8 +1276,34 @@ impl<'a> ValueCx<'a> {
             {
                 return Err(e.clone());
             }
-            let (Ok(v), Some((entry, decl))) = (decoded, field) else {
+            let Some((entry, decl)) = field else {
                 continue;
+            };
+            let is_static_array = decl.array_dim > 1 && !matches!(decl.kind, PropKind::Array(_));
+            let Ok(v) = decoded else {
+                if let Some(skips) = skips.as_deref_mut() {
+                    if is_static_array {
+                        if h.index < decl.array_dim {
+                            skips.mark_slot(entry + h.index as u32);
+                        } else {
+                            skips.unindexed = true;
+                        }
+                    } else {
+                        skips.mark_slot(entry);
+                    }
+                }
+                continue;
+            };
+            if is_static_array && h.index >= decl.array_dim {
+                if let Some(skips) = skips.as_deref_mut() {
+                    skips.unindexed = true;
+                }
+                continue;
+            }
+            let slot_entry = if is_static_array {
+                entry + h.index as u32
+            } else {
+                entry
             };
             if self
                 .space
@@ -1203,25 +1311,35 @@ impl<'a> ValueCx<'a> {
                 .check_value(&self.space.classes, &decl.kind, &v)
                 .is_err()
             {
+                if let Some(skips) = skips.as_deref_mut() {
+                    skips.mark_slot(slot_entry);
+                }
                 continue;
             }
-            let entry = if decl.array_dim > 1 && !matches!(decl.kind, PropKind::Array(_)) {
-                if h.index >= decl.array_dim {
-                    continue;
-                }
-                entry + h.index as u32
-            } else {
-                entry
-            };
             let sv = value.struct_mut().ok_or(LayoutError::StructNotDefined(s))?;
-            if let Some(slot) = sv.fields.get_mut(entry as usize) {
+            if let Some(slot) = sv.fields.get_mut(slot_entry as usize) {
                 *slot = v;
+                if let Some(skips) = skips.as_deref_mut() {
+                    if child_nested {
+                        skips.mark_slot(slot_entry);
+                    } else {
+                        skips.clear_slot(slot_entry);
+                    }
+                }
             }
         }
         Ok(())
     }
 
     // ------------------------------------------------------------------------------------------- struct defaults
+
+    /// Cached skipped-field state of struct `s`'s defaults (in `ParityMode::Off`).
+    fn struct_default_skips(&self, s: StructId) -> Option<&DefaultSkips> {
+        match self.state.struct_defaults.get(&s) {
+            Some(Defaults::Done { skips, .. }) => Some(skips),
+            _ => None,
+        }
+    }
 
     /// Reads struct `s`'s default tags once and stores them in the class table, after the defaults of the structs it
     /// holds by value (the C++ `applyStructDefaults`, which the C++ reruns on every zero value). A stream that fails,
@@ -1234,7 +1352,7 @@ impl<'a> ValueCx<'a> {
     /// asked first (a straight chain longer than the bound does; module documentation).
     pub fn ensure_struct_defaults(&mut self, s: StructId) -> Result<(), DecodeError> {
         let outcome = match self.state.struct_defaults.get(&s) {
-            Some(Defaults::Done(outcome)) => outcome.clone(),
+            Some(Defaults::Done { outcome, .. }) => outcome.clone(),
             Some(Defaults::Reading) => Err(DecodeError::StructDefaultsCycle(self.struct_path(s))),
             None => return self.read_struct_defaults_once(s),
         };
@@ -1274,13 +1392,21 @@ impl<'a> ValueCx<'a> {
         if outcome.as_ref().is_err_and(DecodeError::aborts) {
             // An aborted load caches nothing: the next load reads these defaults again.
             self.state.struct_defaults.remove(&s);
-            return outcome;
+            return outcome.map(|_| ());
         }
-        self.state
-            .struct_defaults
-            .insert(s, Defaults::Done(outcome.clone()));
-        self.count_refusal(&outcome);
-        outcome
+        let (res, skips) = match outcome {
+            Ok(skips) => (Ok(()), skips),
+            Err(e) => (Err(e), DefaultSkips::default()),
+        };
+        self.state.struct_defaults.insert(
+            s,
+            Defaults::Done {
+                outcome: res.clone(),
+                skips,
+            },
+        );
+        self.count_refusal(&res);
+        res
     }
 
     fn struct_path(&self, s: StructId) -> String {
@@ -1291,49 +1417,71 @@ impl<'a> ValueCx<'a> {
             .unwrap_or_default()
     }
 
-    fn read_struct_defaults(&mut self, s: StructId) -> Result<(), DecodeError> {
+    fn read_struct_defaults(&mut self, s: StructId) -> Result<DefaultSkips, DecodeError> {
         let layout = self
             .space
             .classes
             .struct_layout(s)
             .ok_or(LayoutError::StructNotDefined(s))?;
-        let inner: Vec<StructId> = layout
+        let inner: Vec<(u32, i32, StructId)> = layout
             .fields()
-            .filter_map(|(_, d)| match d.kind {
-                PropKind::Struct(t) => Some(t),
+            .filter_map(|(entry, d)| match d.kind {
+                PropKind::Struct(t) => Some((entry, d.array_dim, t)),
                 _ => None,
             })
             .collect();
         let path = layout.path().clone();
-        for t in inner {
+        for &(_, _, t) in &inner {
             self.ensure_struct_defaults(t)?;
         }
+        let mut skips = DefaultSkips::default();
+        if self.mode == ParityMode::Off {
+            for &(entry, dim, t) in &inner {
+                if self.struct_default_skips(t).is_some_and(|sk| !sk.is_empty()) {
+                    let count = dim.max(1) as u32;
+                    for offset in 0..count {
+                        skips.mark_slot(entry + offset);
+                    }
+                }
+            }
+        }
         if native_layout(path.name()).is_some() {
-            return Ok(());
+            return Ok(skips);
         }
         let (package, index) = self.struct_export(s, path.as_str())?;
         let pkg = self.store.shared(package);
         let exported = pkg.object(index)?;
-        if exported.size < STRUCT_DEFAULTS_START as i32 {
-            return Ok(());
+        if exported.size <= STRUCT_DEFAULTS_START as i32 {
+            return Ok(skips);
         }
         let start = exported.offset as usize;
         let end = start + exported.size as usize;
         let mut r = pkg.reader();
         r.set_pos(start + STRUCT_DEFAULTS_ZERO_WORD);
         if r.u32()? != 0 {
-            return Ok(());
+            return Ok(skips);
         }
         r.set_pos(start + STRUCT_DEFAULTS_START);
         r.set_limit(end);
         let (refusals_before, depth_before) = (self.state.refusals, self.state.depth_refusals);
         let mut candidate = self.space.classes.struct_defaults(s)?;
+        let mut candidate_skips = skips.clone();
         let stream = Stream {
             top: false,
             defaults: true,
             depth: 1,
         };
-        let read = self.tagged(&mut r, &pkg, package, &mut candidate, s, stream);
+        let prev_nested = std::mem::replace(&mut self.state.nested_field_skipped, false);
+        let read = self.tagged(
+            &mut r,
+            &pkg,
+            package,
+            &mut candidate,
+            s,
+            stream,
+            (self.mode == ParityMode::Off).then_some(&mut candidate_skips),
+        );
+        self.state.nested_field_skipped = prev_nested;
         if self.state.depth_refusals != depth_before {
             return Err(DecodeError::DefaultsTooDeep);
         }
@@ -1346,9 +1494,13 @@ impl<'a> ValueCx<'a> {
             return Err(e.clone());
         }
         if read.is_err() || r.pos() != end {
-            return Ok(());
+            if self.mode == ParityMode::Off {
+                skips.unindexed = true;
+            }
+            return Ok(skips);
         }
-        Ok(self.space.set_struct_defaults(s, candidate)?)
+        self.space.set_struct_defaults(s, candidate)?;
+        Ok(candidate_skips)
     }
 
     /// The ScriptStruct export a class-table struct was defined from: the source recorded from its declaring property
@@ -1444,8 +1596,15 @@ impl<'a> ValueCx<'a> {
             return Ok(Some(o));
         }
         let pkg = self.store.shared(owner);
-        let (name, class) = match pkg.object(index) {
-            Ok(entry) => (entry.name.clone(), self.object_class(owner, &pkg, index)?),
+        let (name, class, flags, outer_template) = match pkg.object(index) {
+            Ok(entry) => (
+                entry.name.clone(),
+                self.object_class(owner, &pkg, index)?,
+                (index > 0).then_some(entry.object_flags),
+                (index > 0)
+                    .then(|| ow_package::tables::export_outer_template(&pkg.exports, index))
+                    .flatten(),
+            ),
             Err(_) if self.mode == ParityMode::Reference => {
                 let object = self
                     .space
@@ -1460,7 +1619,7 @@ impl<'a> ValueCx<'a> {
                     .ok_or_else(|| DecodeError::NoClass {
                         object: "?".to_string(),
                     })?;
-                ("?".to_string(), object)
+                ("?".to_string(), object, None, None)
             }
             Err(e) => return Err(e.into()),
         };
@@ -1472,6 +1631,11 @@ impl<'a> ValueCx<'a> {
                 index,
             },
         )?;
+        {
+            let h = self.space.heap.get_mut(o)?;
+            h.object_flags = flags;
+            h.package_outer_template = outer_template;
+        }
         self.state.resources.insert((owner, index), o);
         self.allocated(o);
         Ok(Some(o))
