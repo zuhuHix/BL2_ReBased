@@ -17,8 +17,10 @@ Record clean-room native rules and host-boundary classifications closing the **1
      the parent `SetAnim` (or notify-guard early exit) first and then formats `"Add_"` + the node's post-base
      `AnimSeqName` (not the `NewSeqName` argument). When `bIsIssuingNotifies` is set and `AnimSeqName` is a non-`None`
      name `X`, the notify guard preserves `AnimSeqName == X`, so the built additive name is `"Add_" + X` (otherwise
-     `"Add_None"`). Implement directly, retiring `AUTO_NAME_ISSUING` (the same additive lookup can still hit `LINKUP`,
-     now `NotPorted`).
+     `"Add_None"`). Implement directly, retiring `AUTO_NAME_ISSUING`; in additive preflight (`tree_ticks.rs:251`),
+     check `DefStore::is_skipped_or_inherited` on `SkelComponent` before accepting null (refusing decode-skipped
+     `SkelComponent` write-free with `NotRead` rather than committing `InitTag` when the real component could hit
+     `LINKUP`, now `NotPorted`).
    - **`per_node_step` (`tree_ticks.rs:288`):** exhaustive scan of all 57 native `AnimNode` / `AnimTree` classes in
      `Borderlands2.exe` confirms exactly three bodies for the per-node `UpdateAnimations` hook: 52 classes share the
      empty no-op stub, 3 classes are the sequence family (`AnimNodeSequence`, `WillowAnimNodeSequence`,
@@ -32,11 +34,12 @@ Record clean-room native rules and host-boundary classifications closing the **1
      `SetAnim(None)` clears native pose caches (`CachedNumDesiredBones = 0`) and notifies each non-null entry of
      `old_AnimSeq.MetaData`. Exhaustive scan of all `Engine.AnimMetaData` classes finds only 3 classes: base
      `AnimMetaData` (no-op) and `AnimMetaData_SkelControl` / `AnimMetaData_SkelControlKeyFrame` (shared body: looks up
-     each non-`None` name in `SkelControlNameList` on `SkelComponent` and detaches the sequence node). Implement
-     non-skipped empty / base-`AnimMetaData` / no-`SkelComponent` / empty-list cases directly in preflight (keeping the
-     notify guard around metadata reads); active `AnimMetaData_SkelControl` detach reclassifies as `NotPorted`, while
-     decode-skipped `MetaData` / `SkelControlNameList` / `SkelComponent` slots refuse write-free in preflight with
-     `NotRead` via `DefStore::is_skipped_or_inherited`.
+     each non-`None` name in `SkelControlNameList` on `SkelComponent` and detaches the sequence node). Preflight
+     validates and plans the sequence reset for non-skipped empty / base-`AnimMetaData` / no-`SkelComponent` /
+     empty-list cases (keeping the notify guard around metadata reads), and commit applies the reset; active
+     `AnimMetaData_SkelControl` detach reclassifies as `NotPorted`, while decode-skipped `MetaData` /
+     `SkelControlNameList` / `SkelComponent` slots refuse write-free in preflight with `NotRead` via
+     `DefStore::is_skipped_or_inherited`.
    - **`LINKUP` (`tree_ticks.rs:263`):** full `Engine.AnimSet` mesh link-up index lookup and link-up table builder read
      (caches mesh pathname as an interned name, resolves or appends an entry in native-only `AnimSet.LinkupCache` /
      `SkelMesh2LinkupCache`, maps `RefSkeleton` bones to `TrackBoneNames`, writes `AddAnimSeq` and

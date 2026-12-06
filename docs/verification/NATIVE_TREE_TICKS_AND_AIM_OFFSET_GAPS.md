@@ -26,7 +26,7 @@ package metadata and is **UNVERIFIED** in the running game (no live `bl-sdk` ses
 
 | # | Site in `tree_ticks.rs` | Previous stop | Disposition in Off mode |
 |---|---|---|---|
-| 1 | `tree_ticks.rs:241` (`additive`) | `AUTO_NAME_ISSUING` (`bAutoGenerateAdditiveSeqName` set while `bIsIssuingNotifies` and `AnimSeqName != None`) | **Implement directly (retires `AUTO_NAME_ISSUING`)** — `WillowGame.WillowAnimNodeSequenceAdditiveBlend.SetAnim` formats `"Add_"` + the node's post-base `AnimSeqName`, yielding `"Add_" + kept_name` when the notify guard holds and `"Add_None"` otherwise; the subsequent additive sequence lookup can still hit `LINKUP`, now `NotPorted` (section 2.1) |
+| 1 | `tree_ticks.rs:241` (`additive`) | `AUTO_NAME_ISSUING` (`bAutoGenerateAdditiveSeqName` set while `bIsIssuingNotifies` and `AnimSeqName != None`) | **Implement directly (retires `AUTO_NAME_ISSUING`)** — `WillowGame.WillowAnimNodeSequenceAdditiveBlend.SetAnim` formats `"Add_"` + the node's post-base `AnimSeqName`, yielding `"Add_" + kept_name` when the notify guard holds and `"Add_None"` otherwise; additive preflight checks `DefStore::is_skipped_or_inherited` on `SkelComponent` before accepting null (refusing skipped `SkelComponent` write-free with `NotRead`), and the subsequent additive sequence lookup can still hit `LINKUP`, now `NotPorted` (section 2.1) |
 | 2 | `tree_ticks.rs:288` (`plan`) | `per_node_step` (tick-list node outside the 28-class `EMPTY_STEP` allowlist or sequence family) | **Implement across all 57 `AnimNode` classes** — 52 are empty no-ops, 3 are the sequence family, and 2 (`AnimNodeSequenceBlendBase`, `AnimNodeSequenceBlendByAim`) run the sequence reset plus clearing each `Anims[i].AnimInfo` (all `Anims` / `AnimInfo` validation and decode-skip checks run in preflight before `InitTag` is written); non-`AnimNode` / stand-in classes reclassify as **`NotPorted`** (section 2.2) |
 | 3 | `tree_ticks.rs:297` (`plan`) | `SEQUENCE_CHANGES` (`AnimSeq` non-null when reset runs) | **Implement** when unguarded `old_AnimSeq.MetaData` is not decode-skipped and is empty or holds only base `AnimMetaData` (or `AnimMetaData_SkelControl` with no `SkelComponent` / empty `SkelControlNameList`); active `AnimMetaData_SkelControl` unlink reclassifies as **`NotPorted`**, while decode-skipped `MetaData` / `SkelControlNameList` / `SkelComponent` slots refuse write-free in preflight with **`NotRead`** via `DefStore::is_skipped_or_inherited` (section 2.3) |
 | 4 | `tree_ticks.rs:263` (`additive`) | `LINKUP` (additive sequence lookup found a matching `AnimSequence`) | **Full algorithm read** (animation-set mesh link-up lookup and table builder); native-only `LinkupCache` / `SkelMesh2LinkupCache` boundary reclassifies as **`NotPorted`** (section 2.4) |
@@ -69,6 +69,13 @@ Behavioral contract for `WillowGame.WillowAnimNodeSequenceAdditiveBlend.SetAnim(
 - Remove the `AUTO_NAME_ISSUING` refusal completely.
 - Compute the target additive name text from the post-base `AnimSeqName` (`"Add_None"` when unguarded, `"Add_" +
   kept_name_text` when guarded), preflight without interning, and intern/write `AddAnimSeqName` on commit.
+- **Guard the additive lookup's `SkelComponent` read in preflight (`tree_ticks.rs:251`):** the notify guard only
+  bypasses `old_AnimSeq` / `MetaData`, whereas the newly reachable guarded auto-name path still reads
+  `node.SkelComponent` for the additive lookup (`tree_ticks.rs:251`). Check `DefStore::is_skipped_or_inherited`
+  (`crates/ow-defs/src/store.rs:2216`) on `node.SkelComponent` **before** accepting `None` (and on
+  `component.SkeletalMesh` / `component.AnimSets` before accepting null/empty when `SkelComponent` is non-null), so a
+  decode-skipped `SkelComponent` refuses write-free in preflight with **`NotRead`** instead of letting preflight
+  succeed and commit `InitTag` when the real component could hit `LINKUP`.
 
 ### 2.2 Exhaustive scan of all 57 `Engine.AnimNode` classes (`tree_ticks.rs:288`, `per_node_step`)
 
@@ -139,7 +146,10 @@ non-null (`UNVERIFIED` in game):
 - **Side effects and observable ordering constraints:**
   - Pose-cache clearing precedes `MetaData` unset notifications; `MetaData` entries are notified in array order.
   - **Retain the notify guard around metadata reads:** when `bIsIssuingNotifies` is set and `AnimSeqName != None`,
-    `AnimSeq` does not change and `old_AnimSeq` / `MetaData` are never inspected.
+    `AnimSeq` does not change and `old_AnimSeq` / `MetaData` are never inspected. (Note: on
+    `WillowAnimNodeSequenceAdditiveBlend`, the separate additive lookup in `additive` at `tree_ticks.rs:251` still runs
+    under the notify guard and independently checks `DefStore::is_skipped_or_inherited` on `SkelComponent` before
+    accepting null; see section 2.1.)
   - **All validation and refusals run in `plan` (preflight) before `commit` writes `InitTag` (`tree_ticks.rs:313`):**
     keep class checks load-free, require `old_AnimSeq` and each non-null `MetaData` entry to be resident (else
     `NotPorted`), and check `DefStore::is_skipped_or_inherited` (`crates/ow-defs/src/store.rs:2216`) on
@@ -219,11 +229,12 @@ When separate clean-room implementer lanes apply sections 2 and 3, the following
 `NotRead` will need to be updated to match the new implemented behaviours and `NotPorted` reclassifications:
 
 - `crates/ow-world/src/world/tree_ticks_tests.rs` (lines 66 and 273–528): `AUTO_NAME_ISSUING` (now retired — implemented
-  as `"Add_" + kept_name`, with `LINKUP` still possible as `NotPorted`), `SEQUENCE_CHANGES` (now implemented for clean
+  as `"Add_" + kept_name`, with `LINKUP` still possible as `NotPorted` and decode-skipped `SkelComponent` in additive
+  preflight refusing write-free with `NotRead` before accepting null), `SEQUENCE_CHANGES` (now implemented for clean
   empty / base `AnimMetaData`; `NotPorted` for active `AnimMetaData_SkelControl`; `NotRead` for decode-skipped
   `MetaData` / `SkelControlNameList` / `SkelComponent` via `is_skipped_or_inherited`), `per_node_step` (note that
   `ToyUnknownNode` at `tree_ticks_tests.rs:66` inherits `Engine.AnimNode` and therefore becomes a successful no-op
-  under full `AnimNode` hierarchy dispatch; add a separate non-`AnimNode` fixture extending `Engine.Object` for the
+  under full `AnimNode` hierarchy dispatch; add a separate non-`AnimNode` fixture extending `Core.Object` for the
   `NotPorted` test, plus `AnimNodeSequenceBlendBase` / `AnimNodeSequenceBlendByAim` success and decode-skipped `Anims`
   preflight `NotRead` tests asserting zero `InitTag` writes), `LINKUP` (`NotPorted`), `NOT_LOADED` (`NotPorted`), and
   `TICK_NODE_NOT_LOADED` (`NotPorted`).
