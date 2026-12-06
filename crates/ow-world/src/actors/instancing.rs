@@ -437,6 +437,11 @@ pub fn apply_plan(vm: &mut Vm, plan: &Plan, actor: ObjRef) -> Result<Vec<(ObjRef
         let _ = vm.space.free_many(&copies);
         return Err(e);
     }
+    if vm.parity != ow_core::ParityMode::Reference {
+        for &(original, copy) in &pairs {
+            vm.defs.inherit_skipped_taints(&vm.space, copy, original);
+        }
+    }
     Ok(pairs)
 }
 

@@ -1,35 +1,38 @@
-//! Owner: lane IMPL-LINKS-3-4-TAIL (decision 2026-11-26-NNN). `AdjustDamage`'s shield stage (10) and protection timer
-//! (15), in `ParityMode::Off`. AI-assisted (Claude Code).
+//! Owner: lane IMPL-LINKS-3-4-TAIL (decision 2026-11-26-NNN), extended by lane IMPL-RECENT-DAMAGE-SHIELD
+//! (decision 2026-12-04-12) and lane IMPL-SHIELD-PENETRATION-AND-DEPLETED (decision 2026-12-04-18). `AdjustDamage`'s
+//! shield stage (10) and protection timer (15), in `ParityMode::Off`. AI-assisted (Claude Code; Antigravity / Gemini 4
+//! Neon).
 //!
 //! **Clean room.** Implemented from docs/verification/NATIVE_LINKS_3_4_TAIL.md section 9 (#812 as landed),
 //! docs/verification/NATIVE_RECENT_DAMAGE_AND_LINK14_BLEED.md section 3 (#827, decision 2026-12-04-05),
+//! docs/verification/NATIVE_SHIELD_PENETRATION_AND_SETLOCATION.md section 2 (#831, decision 2026-12-04-09),
+//! docs/verification/NATIVE_RESET_AI_AND_SHIELD_DEPLETED.md section 3 (#829, decision 2026-12-04-07),
+//! docs/verification/NATIVE_DIALOG_TEMPLATE_AND_LOOT_GAMESTAGE.md section 3 (#833, decision 2026-12-04-11),
 //! NATIVE_DAMAGE_DEATH.md section 1 (stages 10 and 15), and NATIVE_DOWN_TIMERS.md (the protection timer's fields),
 //! alone; this lane did not read the executable. **UNVERIFIED in the running game.**
 //!
-//! **Stage 10** ([`plan_shield`], reads only, loads nothing): a victim whose `ShieldArmor` (a pool reference, declared)
-//! resolves to a resident pool with `CurrentValue` above 0, and a damage that is not healing. The resolve is the pools
-//! rule's with the residency checks first ([`resolve_resident`]: the manager, then the slot's pool before its `PoolGUID`
-//! is read). A reference that resolves to no pool falls back to the victim's `ShieldVar` (an int, declared): above 0 is
-//! [`SHIELD_VAR`] (`NotRead`), else the stage does not apply. An unresolved shield-penetration roll on a player
-//! instigator's bullet hit is refused up front ([`SHIELD_PENETRATION`], never bypassed by the headless HUD flag). The
-//! effective shield damage is the damage times the damage type's `ShieldDamageModifier` times the pawn damage-type
-//! modifier (`damage::resistance`, with its own Off refusal). The modifier is an initialization data value, taken here
-//! only as a constant (`BaseValueConstant` × `BaseValueScaleConstant`, no attribute, no initialization definition);
-//! anything else is [`SHIELD_FACTOR`] (`NotRead`), because evaluating it may load, write a resolver or draw. The shield
-//! absorbs `min(effective, shield)`; `DamageDealtToShields` is that; the damage that carries on is
-//! `(effective - absorbed) / factor` (0 for a factor not above 0); `ShieldReduction` is the difference. Every input and
-//! computed number must be finite, else `VmError::Script`. With anything absorbed:
-//! - the pool write is checked here too ([`commit_shield`]'s preflight: the slots it writes declared, the current-value
-//!   hook, the resource definition and the world time readable without a load);
-//! - a shield that would reach 0 is [`DEPLETED`] (`OnShieldDepleted`);
-//! - for a positive non-depleting shield hit (`absorbed > 0` and `new_value > 0`): validates finite positive
-//!   `max_shield` (`> 0`) and finite `DamageSeverityPercent = absorbed / max_shield`, validates and dry-runs
-//!   `DamagedPawn.RecentDamage` (`TotalDamage += absorbed`, `ShieldDamage += absorbed`) when `WillowDamageTypeDef` is
-//!   non-None, and preflights `Controller.NotifyRecentDamage` ([`crate::recent_damage::plan_notify_recent_damage`]).
+//! **Stage 10** ([`plan_shield`], reads only, loads nothing): a victim whose `ShieldArmor` (a scalar pool reference,
+//! declared) resolves to a resident pool with `CurrentValue` above 0, or whose `ShieldArmor` resolves to no pool and
+//! scalar `ShieldVar > 0` (the fallback: identical absorption math, no pool write, `ShieldMaxVar` as severity divisor),
+//! and a damage that is not healing. The resolve is the pools rule's with residency checks first ([`resolve_resident`]).
+//! Shield penetration ([`crate::shield_depleted::should_penetrate_shields`]) runs before absorption:
+//! - non-`WillowPlayerController` instigator, non-`WillowDmgSource_Bullet` damage source, or
+//!   `PercentChanceInstigatedBulletDmgIgnoresShields <= 0.001` (field identity **UNVERIFIED (fitted)**) -> `false`
+//!   (zero RNG);
+//! - `chance >= 100.0` -> `true` (skips absorption, `RecentDamage`, `NotifyRecentDamage`, and `OnShieldDepleted`, leaves
+//!   `IncomingDamage` unchanged, and still writes `SetShieldStrength(S_before)` + primed-state hook when a pool is valid);
+//! - `0.001 < chance < 100.0` -> typed `NotPorted` (`PENETRATION_ROLL`) before any write or RNG draw.
+//! Otherwise effective shield damage is `damage * ShieldDamageModifier * pawn_modifier`; `absorbed = min(effective,
+//! shield)`; `new_value = shield - absorbed`; `carry = (effective - absorbed) / factor` (0 for `factor <= 0`). Every
+//! input and computed number must be finite, else `VmError::Script`. With a valid pool and `absorbed != 0`, preflights
+//! the pool write and `ShieldResourcePool` primed-state hook; with `absorbed > 0`, preflights `DamageSeverityPercent`,
+//! `DamagedPawn.RecentDamage` (when `WillowDamageTypeDef` is non-None), and `Controller.NotifyRecentDamage`; when
+//! `s_after <= 0`, preflights `OnShieldDepleted` ([`crate::shield_depleted::plan_on_shield_depleted`]).
 //!
-//! The pool's new value, `DamagedPawn.RecentDamage` (when `WillowDamageTypeDef` is non-None), and any headless HUD log
-//! line are committed by [`commit_shield`] at the end of the pass, after stage 15's decision and after every pending
-//! write has passed dry-run validation.
+//! [`commit_shield`] commits in native order at the end of the pass, after stage 15 and after every dry-run passes:
+//! optional resist-flag `NotifyRecentDamage`, `DamagedPawn.RecentDamage`, optional post-absorption
+//! `NotifyRecentDamage`, `SetShieldStrength` (`set_current` + `ShieldResourcePool` `bPrimed` /
+//! `ShieldPrimedStateChanged`), and `OnShieldDepleted`.
 //!
 //! **Stage 15** ([`protection`], reads only): a `WillowPlayerPawn` victim hit by an AI instigator. The globals
 //! definition resident (else `NotRead`), its three protection-timer fields declared as floats. With the timer not active
@@ -45,11 +48,16 @@ use ow_vm::api::Vm;
 use ow_vm::error::VmError;
 use ow_world::pools::PoolRef;
 
-use crate::combat_music::{bad, is_a, object, read};
-use crate::links34_tail::{boolean, finite, float, resident};
+use crate::combat_music::{bad, is_a, object};
+use crate::links34_tail::{finite, resident};
 use crate::recent_damage::{
     NotifyAction, commit_notify_recent_damage, commit_resist_notify_recent_damage, plan_notify_recent_damage,
     plan_pawn_recent_damage,
+};
+use crate::shield_depleted::{
+    DepletedPlan, PENETRATION_RECORD, SHIELD_ABSORBED_AMMO, SHIELD_VAR_NON_POSITIVE_MAX, SHIELD_VAR_RECORD,
+    can_source_be_absorbed_by_shields, check_depleted_commit, commit_on_shield_depleted, damage_type_byte,
+    plan_on_shield_depleted, should_penetrate_shields,
 };
 
 /// The record of the rules.
@@ -62,23 +70,31 @@ pub const PLAYER_PAWN_CLASS: &str = "WillowGame.WillowPlayerPawn";
 pub const PLAYER_PAWN_TABLES_INPUT: &str = "harness input: stage 15 interface tables";
 pub const PROTECTION_INTERFACE_UNRESOLVED: &str =
     "AdjustDamage stage 15: the victim's IProtectionTimer interface table is not resolved (resolving it is a load)";
-pub const SHIELD_PENETRATION: &str =
-    "AdjustDamage stage 10: a player instigator's bullet shield-penetration roll (ShouldDamageSourcePenetrateShields)";
-pub const DEPLETED: &str = "AdjustDamage stage 10: the shield-depleted handler (OnShieldDepleted)";
 pub const TIMER_START: &str = "AdjustDamage stage 15: the protection timer's start (EnableProtectionTimer)";
 pub const SHIELD_FACTOR: &str = "AdjustDamage stage 10: the damage type's ShieldDamageModifier beyond a constant (an \
      attribute or initialization definition, whose evaluation may load, write a resolver or draw)";
-pub const SHIELD_VAR: &str =
-    "AdjustDamage stage 10: a shield held in ShieldVar with no pool (the stage's rule for it is not read)";
 const WHAT: &str = "WillowDamagePipeline.AdjustDamage";
 
-/// Stage 10's numbers and preflighted writes: the pool, its requested new value, nominal absorbed damage, actual
-/// stored shield delta (`dealt = S_before - S_after`), carried damage, optional `DamageSeverityPercent`, optional
-/// `DamagedPawn.RecentDamage` write, and planned resist-then-absorption `Controller.NotifyRecentDamage` actions.
+/// Inputs needed to re-resolve and revalidate `OnShieldDepleted` after `ShieldPrimedStateChanged` runs.
+#[derive(Debug, Clone, Copy)]
+pub struct DepletionInput {
+    pub victim: ObjRef,
+    pub instigator: Option<ObjRef>,
+    /// The hit's `WillowGame.WillowDamageTypeDefinition` (`None` for no damage type or base
+    /// `Engine.DamageTypeDefinition`), re-read for `DamageType` AFTER `ShieldPrimedStateChanged`.
+    pub type_definition: Option<ObjRef>,
+}
+
+/// Stage 10's numbers and preflighted writes: the optional resolved pool (`None` for the `ShieldVar` fallback), value
+/// passed to `SetShieldStrength`, whether the pool write runs, nominal absorbed damage, actual shield delta
+/// (`S_before - S_after` on pools; nominal `absorbed` on `ShieldVar`), carried damage, optional
+/// `DamageSeverityPercent`, optional `DamagedPawn.RecentDamage` write, planned resist-then-absorption
+/// `Controller.NotifyRecentDamage` actions, and optional `OnShieldDepleted` preflight plan + re-validation inputs.
 #[derive(Debug)]
 pub struct ShieldPlan {
-    pub pool: ObjRef,
+    pub pool: Option<ObjRef>,
     pub new_value: f32,
+    pub write_pool: bool,
     pub absorbed: f32,
     pub dealt: f32,
     pub carry: f32,
@@ -88,6 +104,41 @@ pub struct ShieldPlan {
     pub recent_damage: Option<(ObjRef, PropId, Value)>,
     pub resist_notify: NotifyAction,
     pub absorb_notify: NotifyAction,
+    pub depleted: Option<DepletedPlan>,
+    pub depletion_input: Option<DepletionInput>,
+}
+
+fn require_not_skipped(vm: &Vm, o: ObjRef, prop: PropId, name: &str, what: &str) -> Result<(), VmError> {
+    if vm.defs.is_skipped_or_inherited(&vm.space, o, prop) {
+        return Err(NotYet::not_read(
+            format!("{what}: {name} was skipped on decode (tainted default)"),
+            RECORD,
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// Guards [`crate::damage::resistance`]'s property reads on `t` (`CharacterDamageTypeModifierAttribute`) and `victim`
+/// (the named attribute and its `BaseValue` companion) against skipped-on-decode tags in Stage 10 Off.
+fn check_resistance_not_skipped(vm: &Vm, victim: ObjRef, t: ObjRef) -> Result<(), VmError> {
+    let dt_class = vm.space.heap.get(t)?.class;
+    if let Some(p) = vm.space.prop(dt_class, "CharacterDamageTypeModifierAttribute") {
+        require_not_skipped(vm, t, p, "CharacterDamageTypeModifierAttribute", WHAT)?;
+        if let Value::Object(Some(named)) = vm.space.read(t, PropAddr::scalar(p))? {
+            let path = crate::hit::access::path_of(vm, Some(*named));
+            let leaf = path.rsplit_once('.').map_or(path.as_str(), |(_, l)| l);
+            let v_class = vm.space.heap.get(victim)?.class;
+            if let Some(vp) = vm.space.prop(v_class, leaf) {
+                require_not_skipped(vm, victim, vp, leaf, WHAT)?;
+            }
+            let base_name = format!("{leaf}BaseValue");
+            if let Some(bp) = vm.space.prop(v_class, &base_name) {
+                require_not_skipped(vm, victim, bp, &base_name, WHAT)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The pool a reference names, resolved loading nothing (review r1 of #822, item 1): the pools rule's resolve
@@ -100,22 +151,20 @@ pub(crate) fn resolve_resident(vm: &Vm, r: PoolRef) -> Result<Option<ObjRef>, Vm
         return Ok(None);
     }
     resident(vm, manager)?;
+    let m_class = vm.space.heap.get(manager)?.class;
+    if let Some(p_pools) = vm.space.prop(m_class, "ResourcePools") {
+        require_not_skipped(vm, manager, p_pools, "ResourcePools", WHAT)?;
+    }
     let Some(pool) = ow_world::pools::slot(&vm.space, manager, r.index)? else { return Ok(None) };
     resident(vm, pool)?;
-    let guid = match read(vm, pool, "PoolGUID", WHAT)? {
-        (Value::Byte(b), PropKind::Byte { .. }) => b,
-        (_, kind) => return Err(bad(WHAT, format!("PoolGUID is declared as {kind:?}, not a byte"))),
-    };
+    let guid = scalar_byte(vm, pool, "PoolGUID", WHAT)?;
     Ok((guid == r.guid).then_some(pool))
 }
 
-/// The damage type's `ShieldDamageModifier` as a constant (module documentation): declared as a struct, else
+/// The damage type's `ShieldDamageModifier` as a constant (module documentation): declared as a scalar struct, else
 /// `VmError::Script`; an attribute or initialization definition in it is [`SHIELD_FACTOR`]. Reads only, loads nothing.
 fn shield_factor(vm: &Vm, t: ObjRef) -> Result<f32, VmError> {
-    let (data, kind) = read(vm, t, "ShieldDamageModifier", WHAT)?;
-    if !matches!(kind, PropKind::Struct(_)) {
-        return Err(bad(WHAT, "ShieldDamageModifier is not declared as a struct"));
-    }
+    let data = scalar_struct(vm, t, "ShieldDamageModifier", WHAT)?;
     let init = ow_attr::eval::init_data(&vm.space, &data)?;
     if init.base_value_attribute.is_some() || init.initialization_definition.is_some() {
         return Err(NotYet::not_read(SHIELD_FACTOR, RECORD).into());
@@ -123,14 +172,52 @@ fn shield_factor(vm: &Vm, t: ObjRef) -> Result<f32, VmError> {
     finite(WHAT, "ShieldDamageModifier", init.base_value_constant * init.base_value_scale_constant)
 }
 
-/// What [`commit_shield`] needs, checked before anything is written (review r1 of #822, item 2; review r2, item 3):
-/// the pool's slots it reads and writes declared with their kinds and finite; for an authoritative pool, its
-/// current-value hook (`ow_world::pools::current_hook_refusal`), its resource definition and that definition's resource
-/// resident (the setter reads `bIntegerOnlyUpdates` through them, loading what is cold), `RateRemainder` declared and
-/// finite for an integer-only resource, and the world info resident with its `TimeSeconds` a finite float. Reads only.
+fn scalar_bool(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<bool, VmError> {
+    let class = vm.space.heap.get(o)?.class;
+    let p = vm.space.prop(class, name).ok_or_else(|| bad(what, format!("declares no {name}")))?;
+    require_not_skipped(vm, o, p, name, what)?;
+    match vm.space.classes.decl(p) {
+        Some(d) if d.array_dim == 1 && matches!(d.kind, PropKind::Bool) => {}
+        other => return Err(bad(what, format!("{name} is declared as {other:?}, not a scalar bool"))),
+    }
+    match vm.space.read(o, PropAddr::scalar(p))? {
+        Value::Bool(b) => Ok(*b),
+        other => Err(bad(what, format!("{name} holds {}, not a bool", other.kind_name()))),
+    }
+}
+
+fn scalar_byte(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<u8, VmError> {
+    let class = vm.space.heap.get(o)?.class;
+    let p = vm.space.prop(class, name).ok_or_else(|| bad(what, format!("declares no {name}")))?;
+    require_not_skipped(vm, o, p, name, what)?;
+    match vm.space.classes.decl(p) {
+        Some(d) if d.array_dim == 1 && matches!(d.kind, PropKind::Byte { .. }) => {}
+        other => return Err(bad(what, format!("{name} is declared as {other:?}, not a scalar byte"))),
+    }
+    match vm.space.read(o, PropAddr::scalar(p))? {
+        Value::Byte(b) => Ok(*b),
+        other => Err(bad(what, format!("{name} holds {}, not a byte", other.kind_name()))),
+    }
+}
+
+fn scalar_object(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<Option<ObjRef>, VmError> {
+    let class = vm.space.heap.get(o)?.class;
+    let p = vm.space.prop(class, name).ok_or_else(|| bad(what, format!("declares no {name}")))?;
+    require_not_skipped(vm, o, p, name, what)?;
+    match vm.space.classes.decl(p) {
+        Some(d) if d.array_dim == 1 && matches!(d.kind, PropKind::Object { .. }) => {}
+        other => return Err(bad(what, format!("{name} is declared as {other:?}, not a scalar object"))),
+    }
+    match vm.space.read(o, PropAddr::scalar(p))? {
+        Value::Object(r) => Ok(*r),
+        other => Err(bad(what, format!("{name} holds {}, not an object", other.kind_name()))),
+    }
+}
+
 fn scalar_float_or_attr(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<f32, VmError> {
     let class = vm.space.heap.get(o)?.class;
     let p = vm.space.prop(class, name).ok_or_else(|| bad(what, format!("declares no {name}")))?;
+    require_not_skipped(vm, o, p, name, what)?;
     match vm.space.classes.decl(p) {
         Some(d) if d.array_dim == 1 && matches!(d.kind, PropKind::Float | PropKind::FloatAttribute) => {}
         other => return Err(bad(what, format!("{name} is declared as {other:?}, not a scalar float"))),
@@ -144,6 +231,7 @@ fn scalar_float_or_attr(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<f3
 fn scalar_float(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<f32, VmError> {
     let class = vm.space.heap.get(o)?.class;
     let p = vm.space.prop(class, name).ok_or_else(|| bad(what, format!("declares no {name}")))?;
+    require_not_skipped(vm, o, p, name, what)?;
     match vm.space.classes.decl(p) {
         Some(d) if d.array_dim == 1 && matches!(d.kind, PropKind::Float) => {}
         other => return Err(bad(what, format!("{name} is declared as {other:?}, not a scalar float"))),
@@ -154,12 +242,29 @@ fn scalar_float(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<f32, VmErr
     }
 }
 
-fn is_bullet_source(vm: &Vm, source: Option<ClassId>) -> bool {
-    let Some(cls) = source else { return false };
-    vm.space
-        .classes
-        .by_path("WillowGame.WillowDmgSource_Bullet")
-        .is_some_and(|bullet| vm.space.classes.is_child_of(cls, bullet))
+fn scalar_int(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<i32, VmError> {
+    let class = vm.space.heap.get(o)?.class;
+    let p = vm.space.prop(class, name).ok_or_else(|| bad(what, format!("declares no {name}")))?;
+    require_not_skipped(vm, o, p, name, what)?;
+    match vm.space.classes.decl(p) {
+        Some(d) if d.array_dim == 1 && matches!(d.kind, PropKind::Int) => {}
+        other => return Err(bad(what, format!("{name} is declared as {other:?}, not a scalar int"))),
+    }
+    match vm.space.read(o, PropAddr::scalar(p))? {
+        Value::Int(i) => Ok(*i),
+        other => Err(bad(what, format!("{name} holds {}, not an int", other.kind_name()))),
+    }
+}
+
+fn scalar_struct(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<Value, VmError> {
+    let class = vm.space.heap.get(o)?.class;
+    let p = vm.space.prop(class, name).ok_or_else(|| bad(what, format!("declares no {name}")))?;
+    require_not_skipped(vm, o, p, name, what)?;
+    match vm.space.classes.decl(p) {
+        Some(d) if d.array_dim == 1 && matches!(d.kind, PropKind::Struct(_)) => {}
+        other => return Err(bad(what, format!("{name} is declared as {other:?}, not a scalar struct"))),
+    }
+    Ok(vm.space.read(o, PropAddr::scalar(p))?.clone())
 }
 
 fn is_shield_pool(vm: &Vm, pool: ObjRef) -> Result<bool, VmError> {
@@ -176,6 +281,13 @@ fn is_shield_pool(vm: &Vm, pool: ObjRef) -> Result<bool, VmError> {
     Ok(false)
 }
 
+fn pool_runs_post_stamp_hook(vm: &Vm, pool: Option<ObjRef>, write_pool: bool) -> Result<bool, VmError> {
+    match pool {
+        Some(p) if write_pool => Ok(scalar_bool(vm, p, "bIsAuthoritative", WHAT)? && is_shield_pool(vm, p)?),
+        _ => Ok(false),
+    }
+}
+
 /// Validates [`commit_shield`]'s pool preconditions without writing or loading, and computes the exact `CurrentValue`
 /// that `ow_world::pools::set_current(vm, pool, new_value)` will store (`None` when `!bIsAuthoritative`, else the
 /// clamped / integer-truncated stored value matching `ow_world::pools::stored_value`; review r1 of #834, finding 4).
@@ -184,15 +296,15 @@ fn preflight_commit(vm: &Vm, pool: ObjRef, new_value: f32) -> Result<Option<f32>
     let mut maximum = scalar_float_or_attr(vm, pool, "MaxValue", WHAT)?;
     let minimum = scalar_float_or_attr(vm, pool, "MinValue", WHAT)?;
     let _idle = scalar_float_or_attr(vm, pool, "PoolIdleDelayStartTime", WHAT)?;
-    if !boolean(vm, pool, "bIsAuthoritative", WHAT)? {
+    if !scalar_bool(vm, pool, "bIsAuthoritative", WHAT)? {
         return Ok(None);
     }
     let mut integer_only = false;
-    if let Some(definition) = object(vm, pool, "Definition", WHAT)? {
+    if let Some(definition) = scalar_object(vm, pool, "Definition", WHAT)? {
         resident(vm, definition)?;
-        if let Some(resource) = object(vm, definition, "Resource", WHAT)? {
+        if let Some(resource) = scalar_object(vm, definition, "Resource", WHAT)? {
             resident(vm, resource)?;
-            if boolean(vm, resource, "bIntegerOnlyUpdates", WHAT)? {
+            if scalar_bool(vm, resource, "bIntegerOnlyUpdates", WHAT)? {
                 scalar_float_or_attr(vm, pool, "RateRemainder", WHAT)?;
                 integer_only = true;
             }
@@ -204,7 +316,7 @@ fn preflight_commit(vm: &Vm, pool: ObjRef, new_value: f32) -> Result<Option<f32>
     };
     if let Some(info) = info {
         resident(vm, info)?;
-        finite(WHAT, "TimeSeconds", float(vm, info, "TimeSeconds", WHAT)?)?;
+        scalar_float(vm, info, "TimeSeconds", WHAT)?;
     }
     let mut val = new_value;
     if integer_only {
@@ -216,13 +328,19 @@ fn preflight_commit(vm: &Vm, pool: ObjRef, new_value: f32) -> Result<Option<f32>
     let stored_current = if minimum < low { low } else { minimum };
     let stored_current = finite(WHAT, "the stored shield value", stored_current)?;
     ow_world::pools::current_hook_refusal_for(vm, pool, Some(stored_current))?;
+    if vm.service::<ow_world::pools::ShieldHookPreflightOff>().is_none() {
+        crate::hit::pools::shield_hook_preflight(vm, pool, Some(stored_current))?;
+    }
     Ok(Some(stored_current))
 }
 
-/// Dry-runs [`commit_shield`]'s preconditions before any stage commits (review r2 of #822, item 2; #827 section 3.2).
+/// Dry-runs [`commit_shield`]'s preconditions before any stage commits (review r2 of #822, item 2; #827; #829; #831;
+/// #833).
 pub fn check_commit(vm: &Vm, plan: &ShieldPlan) -> Result<(), VmError> {
-    if plan.absorbed != 0.0 {
-        preflight_commit(vm, plan.pool, plan.new_value)?;
+    if plan.write_pool
+        && let Some(pool) = plan.pool
+    {
+        preflight_commit(vm, pool, plan.new_value)?;
     }
     if let Some((victim, prop, ref updated)) = plan.recent_damage {
         vm.space
@@ -230,48 +348,77 @@ pub fn check_commit(vm: &Vm, plan: &ShieldPlan) -> Result<(), VmError> {
             .check_write_in(&vm.space.classes, victim, PropAddr::scalar(prop), &[], updated)
             .map_err(|e| bad(WHAT, e.to_string()))?;
     }
+    if let Some(ref depleted) = plan.depleted {
+        check_depleted_commit(vm, depleted)?;
+    }
     Ok(())
 }
 
-/// Stage 10's plan (module documentation; review r1 of #834): `Ok(None)` when the stage does not apply. Reads only.
+/// Stage 10's plan (module documentation; review r1 of #834; #840): `Ok(None)` when the stage does not apply. Reads
+/// only, loads nothing, draws nothing.
 #[allow(clippy::too_many_arguments)]
 pub fn plan_shield(
     vm: &mut Vm,
     pipeline: Option<ObjRef>,
     victim: ObjRef,
     instigator: Option<ObjRef>,
-    player_instigator: bool,
+    _player_instigator: bool,
     source: Option<ClassId>,
     type_definition: Option<ObjRef>,
     damage: f32,
 ) -> Result<Option<ShieldPlan>, VmError> {
     resident(vm, victim)?;
-    let (reference, kind) = read(vm, victim, "ShieldArmor", WHAT)?;
-    if !matches!(kind, PropKind::Struct(_)) {
-        return Err(bad(WHAT, "ShieldArmor is not declared as a struct"));
-    }
+    let reference = scalar_struct(vm, victim, "ShieldArmor", WHAT)?;
     let r = ow_world::pools::read_ref(&vm.space, &reference)?;
-    let Some(pool) = resolve_resident(vm, r)? else {
-        // The plain field the shield getters fall back to (review r1 of #822, item 4).
-        let var = match read(vm, victim, "ShieldVar", WHAT)? {
-            (Value::Int(i), PropKind::Int) => i,
-            (_, kind) => return Err(bad(WHAT, format!("ShieldVar is declared as {kind:?}, not an int"))),
-        };
-        if var > 0 {
-            return Err(NotYet::not_read(SHIELD_VAR, RECORD).into());
+    let (pool, shield) = match resolve_resident(vm, r)? {
+        Some(pool) => {
+            let s = scalar_float_or_attr(vm, pool, "CurrentValue", WHAT)?;
+            (Some(pool), s)
         }
-        return Ok(None);
+        None => {
+            // Stage 10 ShieldVar fallback (#833, section 3): no valid pool -> read ShieldVar; <= 0 means no shield.
+            let var = scalar_int(vm, victim, "ShieldVar", WHAT)?;
+            if var <= 0 {
+                return Ok(None);
+            }
+            (None, var as f32)
+        }
     };
-    let shield = scalar_float_or_attr(vm, pool, "CurrentValue", WHAT)?;
-    if shield <= 0.0 {
-        return Ok(None);
-    }
     let damage = finite(WHAT, "the damage", damage)?;
     if let Some(t) = type_definition {
         resident(vm, t)?;
+        if is_a(vm, t, "WillowGame.WillowDamageTypeDefinition")? {
+            let dt_class = vm.space.heap.get(t)?.class;
+            if let Some(p) = vm.space.prop(dt_class, "DamageType") {
+                require_not_skipped(vm, t, p, "DamageType", WHAT)?;
+            }
+        }
         if crate::link34::is_healing(vm, t)? {
             return Ok(None);
         }
+    }
+    // Empty valid pool (#831, section 2.1): still calls SetShieldStrength(S_before) (stamping idle delay and running
+    // the shared primed-state hook) with zero absorption and no depletion notification.
+    if let Some(p) = pool
+        && shield <= 0.0
+    {
+        preflight_commit(vm, p, shield)?;
+        let runs_post_stamp_hook = pool_runs_post_stamp_hook(vm, Some(p), true)?;
+        return Ok(Some(ShieldPlan {
+            pool: Some(p),
+            new_value: shield,
+            write_pool: true,
+            absorbed: 0.0,
+            dealt: 0.0,
+            carry: damage,
+            runs_post_stamp_hook,
+            severity_percent: None,
+            recent_damage: None,
+            resist_notify: NotifyAction::None,
+            absorb_notify: NotifyAction::None,
+            depleted: None,
+            depletion_input: None,
+        }));
     }
     // Cast `DamageTypeDef` to `WillowGame.WillowDamageTypeDefinition` (`WillowDamageTypeDef` in §2.3 / §3.2; review r1
     // of #834, finding 2): a base `Engine.DamageTypeDefinition` produces None and never updates `RecentDamage` or
@@ -280,10 +427,37 @@ pub fn plan_shield(
         Some(t) if is_a(vm, t, "WillowGame.WillowDamageTypeDefinition")? => Some(t),
         _ => None,
     };
-    // Preserve #822's unresolved shield-penetration refusal for player bullet hits before any shield-stage write;
-    // the headless HUD presentation flag never bypasses it (NATIVE_RECENT_DAMAGE_AND_LINK14_BLEED.md section 3.2).
-    if player_instigator && is_bullet_source(vm, source) {
-        return Err(NotYet::not_read(SHIELD_PENETRATION, RECORD).into());
+    // Shield-penetration roll (#831, section 2): on `true`, skip absorption, RecentDamage, NotifyRecentDamage, and
+    // OnShieldDepleted, leave IncomingDamage unchanged, and still call SetShieldStrength(S_before) when a pool exists.
+    if should_penetrate_shields(vm, source, instigator)? {
+        let write_pool = match pool {
+            Some(p) => {
+                preflight_commit(vm, p, shield)?;
+                true
+            }
+            None => false,
+        };
+        let runs_post_stamp_hook = pool_runs_post_stamp_hook(vm, pool, write_pool)?;
+        return Ok(Some(ShieldPlan {
+            pool,
+            new_value: shield,
+            write_pool,
+            absorbed: 0.0,
+            dealt: 0.0,
+            carry: damage,
+            runs_post_stamp_hook,
+            severity_percent: None,
+            recent_damage: None,
+            resist_notify: NotifyAction::None,
+            absorb_notify: NotifyAction::None,
+            depleted: None,
+            depletion_input: None,
+        }));
+    }
+    // Non-penetrating path (#831, section 2.1): strict WillowDmgSource_Bullet subclasses and exact
+    // WillowDmgSource_Rocket invoke DamageableInt.ShieldAbsorbedAmmo (unread).
+    if can_source_be_absorbed_by_shields(vm, source)? {
+        return Err(NotYet::not_read(SHIELD_ABSORBED_AMMO, PENETRATION_RECORD).into());
     }
     // `ShieldDamageModifier` is declared on `WillowGame.WillowDamageTypeDefinition` (not base
     // `Engine.DamageTypeDefinition`; review r2 of #834): a base `DamageTypeDefinition` uses 1.0.
@@ -292,7 +466,10 @@ pub fn plan_shield(
         None => 1.0,
     };
     let pawn_modifier = match type_definition {
-        Some(t) => finite(WHAT, "the pawn damage-type modifier", crate::damage::resistance(vm, victim, t)?)?,
+        Some(t) => {
+            check_resistance_not_skipped(vm, victim, t)?;
+            finite(WHAT, "the pawn damage-type modifier", crate::damage::resistance(vm, victim, t)?)?
+        }
         None => 1.0,
     };
     let combined_mult = finite(WHAT, "the shield surface-and-pawn multiplier", factor * pawn_modifier)?;
@@ -300,24 +477,19 @@ pub fn plan_shield(
     let absorbed = effective.min(shield);
     let new_value = finite(WHAT, "the new shield value", shield - absorbed)?;
     let carry = finite(WHAT, "the carried damage", if factor > 0.0 { (effective - absorbed) / factor } else { 0.0 })?;
-    let s_after = if absorbed != 0.0 {
-        preflight_commit(vm, pool, new_value)?.unwrap_or(shield)
-    } else {
-        shield
+    let write_pool = pool.is_some() && absorbed != 0.0;
+    let s_after = match pool {
+        Some(p) if write_pool => preflight_commit(vm, p, new_value)?.unwrap_or(shield),
+        Some(_) => shield,
+        None => new_value,
     };
-    let dealt = finite(WHAT, "the actual shield damage", shield - s_after)?;
-    let max_shield = if dealt > 0.0 {
-        let m = scalar_float_or_attr(vm, pool, "MaxValue", WHAT)?;
-        if m <= 0.0 {
-            return Err(bad(WHAT, format!("shield pool MaxValue must be positive ({m})")));
-        }
-        Some(m)
-    } else {
-        None
+    // Pools derive feedback from actual stored delta `S_before - S_after` (review r1 of #834, finding 4); the
+    // `ShieldVar` fallback has no pool round-trip and uses nominal `absorbed` directly so small hits on large
+    // `ShieldVar` values do not round to 0 in `f32` (#833, section 3).
+    let dealt = match pool {
+        Some(_) => finite(WHAT, "the actual shield damage", shield - s_after)?,
+        None => absorbed,
     };
-    if s_after <= 0.0 {
-        return Err(NotYet::not_read(DEPLETED, RECORD).into());
-    }
     // Review r1 of #834 (finding 3): compare `combined_mult` against `WillowDamagePipeline.ResistDamageReductionThreshold`
     // independently of whether positive absorption occurred; emitted before absorption feedback on commit.
     let resist_notify = if willow_dt.is_some() && instigator.is_some() {
@@ -333,9 +505,23 @@ pub fn plan_shield(
     } else {
         NotifyAction::None
     };
-    // Review r1 of #834 (finding 4): derive severity, RecentDamage, and post-absorption notify from the actual stored
-    // shield delta `dealt = S_before - S_after` rather than nominal `absorbed`.
-    let (severity_percent, recent_damage, absorb_notify) = if let Some(max_shield) = max_shield {
+    let (severity_percent, recent_damage, absorb_notify) = if dealt > 0.0 {
+        let max_shield = match pool {
+            Some(p) => {
+                let m = scalar_float_or_attr(vm, p, "MaxValue", WHAT)?;
+                if m <= 0.0 {
+                    return Err(bad(WHAT, format!("shield pool MaxValue must be positive ({m})")));
+                }
+                m
+            }
+            None => {
+                let max_var = scalar_int(vm, victim, "ShieldMaxVar", WHAT)?;
+                if max_var <= 0 {
+                    return Err(NotYet::not_read(SHIELD_VAR_NON_POSITIVE_MAX, SHIELD_VAR_RECORD).into());
+                }
+                max_var as f32
+            }
+        };
         let severity = finite(WHAT, "DamageSeverityPercent", dealt / max_shield)?;
         let recent = match willow_dt {
             Some(_) => {
@@ -349,11 +535,21 @@ pub fn plan_shield(
     } else {
         (None, None, NotifyAction::None)
     };
-    let runs_post_stamp_hook =
-        absorbed != 0.0 && boolean(vm, pool, "bIsAuthoritative", WHAT)? && is_shield_pool(vm, pool)?;
+    let runs_post_stamp_hook = pool_runs_post_stamp_hook(vm, pool, write_pool)?;
+    // Depletion is gated on requested `new_value <= 0.0` (#829, section 3), even if `MinValue > 0` clamps `s_after`
+    // above 0; conversely, integer truncation storing 0 for a positive request does NOT fire depletion.
+    let (depleted, depletion_input) = if new_value <= 0.0 {
+        // `DamageType` lives on `WillowGame.WillowDamageTypeDefinition` (`willow_dt`), not base `Engine.DamageTypeDefinition`.
+        let dt_byte = damage_type_byte(vm, willow_dt, WHAT)?;
+        let plan = plan_on_shield_depleted(vm, victim, instigator, dt_byte, pool)?;
+        (Some(plan), Some(DepletionInput { victim, instigator, type_definition: willow_dt }))
+    } else {
+        (None, None)
+    };
     Ok(Some(ShieldPlan {
         pool,
         new_value,
+        write_pool,
         absorbed,
         dealt,
         carry,
@@ -362,25 +558,54 @@ pub fn plan_shield(
         recent_damage,
         resist_notify,
         absorb_notify,
+        depleted,
+        depletion_input,
     }))
 }
 
-/// Stage 10's writes: optional resist-flag headless log, the pool's new value, `DamagedPawn.RecentDamage` (when
-/// `WillowDamageTypeDef` was non-None and `dealt > 0`), and optional post-absorption headless log (in exact
-/// resist-then-absorption order), checked by [`plan_shield`] and [`check_commit`] before anything commits.
+/// Stage 10's writes in native order (#829, section 3.1 & 3.3): optional resist-flag headless log,
+/// `DamagedPawn.RecentDamage` (when `WillowDamageTypeDef` was non-None and `dealt > 0`), optional post-absorption
+/// `Controller.NotifyRecentDamage`, `SetShieldStrength` (`set_current` + shared `ShieldResourcePool` primed-state
+/// hook), and `OnShieldDepleted` (re-resolved and revalidated AFTER `ShieldPrimedStateChanged` so callback mutations
+/// are observed). Any escaping `NotYet` after the first counted write carries the partial-writes mark.
 pub fn commit_shield(vm: &mut Vm, plan: &ShieldPlan) -> Result<(), VmError> {
-    if plan.absorbed != 0.0 {
-        preflight_commit(vm, plan.pool, plan.new_value)?;
+    if plan.write_pool
+        && let Some(pool) = plan.pool
+    {
+        preflight_commit(vm, pool, plan.new_value)?;
     }
-    commit_resist_notify_recent_damage(vm, plan.resist_notify);
-    if plan.absorbed != 0.0 {
-        ow_world::pools::set_current(vm, plan.pool, plan.new_value)?;
-    }
-    if let Some((victim, prop, ref updated)) = plan.recent_damage {
-        vm.space.write(victim, PropAddr::scalar(prop), updated.clone())?;
-    }
-    commit_notify_recent_damage(vm, plan.absorb_notify);
-    Ok(())
+    let before = ow_world::pools::Counters::read(vm);
+    let committed = (|| -> Result<(), VmError> {
+        commit_resist_notify_recent_damage(vm, plan.resist_notify);
+        if let Some((victim, prop, ref updated)) = plan.recent_damage {
+            vm.space.write(victim, PropAddr::scalar(prop), updated.clone())?;
+        }
+        commit_notify_recent_damage(vm, plan.absorb_notify);
+        if plan.write_pool
+            && let Some(pool) = plan.pool
+        {
+            let has_hook = vm.parity == ow_core::ParityMode::Off
+                && vm.service::<ow_world::pools::ShieldPostStampHookOff>().is_some();
+            let auth = scalar_bool(vm, pool, "bIsAuthoritative", WHAT)?;
+            ow_world::pools::set_current(vm, pool, plan.new_value)?;
+            if !has_hook && auth {
+                crate::hit::pools::shield_post_stamp_hook(vm, pool)?;
+            }
+        }
+        if let Some(dep) = plan.depletion_input {
+            // Re-resolve and revalidate depletion after `ShieldPrimedStateChanged` so any skill activation or
+            // controller/shield/cloak/damage-type mutation performed by the callback is honored.
+            resident(vm, dep.victim)?;
+            let reference = scalar_struct(vm, dep.victim, "ShieldArmor", WHAT)?;
+            let r = ow_world::pools::read_ref(&vm.space, &reference)?;
+            let fresh_pool = resolve_resident(vm, r)?;
+            let fresh_dt = damage_type_byte(vm, dep.type_definition, WHAT)?;
+            let fresh_plan = plan_on_shield_depleted(vm, dep.victim, dep.instigator, fresh_dt, fresh_pool)?;
+            commit_on_shield_depleted(vm, &fresh_plan)?;
+        }
+        Ok(())
+    })();
+    committed.map_err(|e| ow_world::pools::after_counted_writes(vm, before, e))
 }
 
 /// The world's globals definition, resident (else `NotRead`). Reads only.
@@ -395,6 +620,7 @@ fn globals_definition(vm: &Vm) -> Result<ObjRef, VmError> {
     resident(vm, globals)?;
     let class = vm.space.heap.get(globals)?.class;
     let prop = vm.space.prop(class, "TheGlobalsDefinition").ok_or_else(|| bad(WHAT, "declares no TheGlobalsDefinition"))?;
+    require_not_skipped(vm, globals, prop, "TheGlobalsDefinition", WHAT)?;
     match vm.space.classes.decl(prop) {
         Some(d) if d.array_dim == 1 && matches!(d.kind, PropKind::Object { .. }) => {}
         other => return Err(bad(WHAT, format!("TheGlobalsDefinition is declared as {other:?}, not a scalar object"))),
@@ -465,6 +691,7 @@ pub(crate) fn has_protection_timer_victim(vm: &Vm, victim: ObjRef) -> Result<boo
 fn stage15_scalar_float(vm: &Vm, o: ObjRef, name: &str) -> Result<f32, VmError> {
     let class = vm.space.heap.get(o)?.class;
     let p = vm.space.prop(class, name).ok_or_else(|| bad(WHAT, format!("declares no {name}")))?;
+    require_not_skipped(vm, o, p, name, WHAT)?;
     match vm.space.classes.decl(p) {
         Some(d) if d.array_dim == 1 && matches!(d.kind, PropKind::Float) => {}
         other => return Err(bad(WHAT, format!("{name} is declared as {other:?}, not a scalar float"))),

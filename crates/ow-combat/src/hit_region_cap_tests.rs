@@ -1069,7 +1069,13 @@ fn adjust_damage_replans_stage13_after_shield_callback_nested_hit() {
         decl(&mut x.vm, "Definition", o.clone()),
     ];
     let base_pool_cls = x.vm.space.classes.define("Engine.ResourcePool", Some(object), pool_props).unwrap();
-    let pool_cls = x.vm.space.classes.define("WillowGame.ShieldResourcePool", Some(base_pool_cls), vec![]).unwrap();
+    let shield_pool_props = vec![decl(&mut x.vm, "bHasPoolBeenFullSinceLastBeingDepleted", PropKind::Bool)];
+    let pool_cls = x
+        .vm
+        .space
+        .classes
+        .define("WillowGame.ShieldResourcePool", Some(base_pool_cls), shield_pool_props)
+        .unwrap();
     let mgr_props = vec![decl_arr(&mut x.vm, "ResourcePools", o.clone(), 16)];
     x.vm.space.classes.define("Engine.ResourcePoolManager", Some(object), mgr_props).unwrap();
 
@@ -1092,6 +1098,7 @@ fn adjust_damage_replans_stage13_after_shield_callback_nested_hit() {
         decl(&mut x.vm, "IntrinsicArmor", PropKind::Float),
         decl(&mut x.vm, "PlayerAvertDeathChance", PropKind::Float),
         decl(&mut x.vm, "BodyClass", o.clone()),
+        decl(&mut x.vm, "bCloaked", byte.clone()),
     ];
     x.vm.space.classes.define("Test.ShieldedHitPawn", Some(wpawn), shielded_props).unwrap();
 
@@ -1303,7 +1310,13 @@ fn adjust_damage_post_shield_cap_replan_updates_final_damage_with_protection_tim
         decl(&mut x.vm, "Definition", o.clone()),
     ];
     let base_pool_cls = x.vm.space.classes.define("Engine.ResourcePool", Some(object), pool_props).unwrap();
-    let pool_cls = x.vm.space.classes.define("WillowGame.ShieldResourcePool", Some(base_pool_cls), vec![]).unwrap();
+    let shield_pool_props = vec![decl(&mut x.vm, "bHasPoolBeenFullSinceLastBeingDepleted", PropKind::Bool)];
+    let pool_cls = x
+        .vm
+        .space
+        .classes
+        .define("WillowGame.ShieldResourcePool", Some(base_pool_cls), shield_pool_props)
+        .unwrap();
     let mgr_props = vec![decl_arr(&mut x.vm, "ResourcePools", o.clone(), 16)];
     x.vm.space.classes.define("Engine.ResourcePoolManager", Some(object), mgr_props).unwrap();
 
@@ -1338,6 +1351,7 @@ fn adjust_damage_post_shield_cap_replan_updates_final_damage_with_protection_tim
         decl(&mut x.vm, "IntrinsicArmor", PropKind::Float),
         decl(&mut x.vm, "PlayerAvertDeathChance", PropKind::Float),
         decl(&mut x.vm, "BodyClass", o.clone()),
+        decl(&mut x.vm, "bCloaked", byte.clone()),
         decl(&mut x.vm, "bStatic", PropKind::Bool),
         decl(&mut x.vm, "bIsProtectionTimerActive", PropKind::Bool),
         decl(&mut x.vm, "MinimumHealthMaintainedByProtectionTimer", PropKind::Float),
