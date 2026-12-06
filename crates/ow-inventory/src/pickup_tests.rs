@@ -49,7 +49,8 @@ fn engine() -> Vec<u8> {
     let actor = t.class("Actor", object);
     let pawn = t.class("Pawn", actor);
     t.prop("Object", pawn, "InvManager", 0, actor);
-    t.class("Vehicle", pawn);
+    let vehicle = t.class("Vehicle", pawn);
+    t.prop("Object", vehicle, "Driver", 0, pawn);
     let controller = t.class("Controller", actor);
     t.prop("Object", controller, "Pawn", 0, pawn);
     let dropped = t.class("DroppedPickup", actor);
@@ -60,12 +61,14 @@ fn engine() -> Vec<u8> {
     native(&mut t, dropped, "GetPickupableInventory", &[], Some(("Object", actor)));
     native(&mut t, dropped, "GetPickupableInventoryDefinition", &[], Some(("Object", object)));
     native(&mut t, dropped, "Pickupable_IsEnabled", &[], Some(("Bool", 0)));
+    t.class("ToyDroppedPickupSubclass", dropped);
     // The packages' WillowInventory is an Engine class (lane IMPL-PICKUP found `definition` binding WillowGame paths).
     let inventory = t.class("WillowInventory", actor);
     native(&mut t, inventory, "GetManufacturer", &[], Some(("Object", object)));
     native(&mut t, inventory, "ComputeMonetaryValue", &[], Some(("Int", 0)));
     native(&mut t, inventory, "GenerateUniqueID", &[], Some(("Int", 0)));
     native(&mut t, inventory, "GetInventoryDefinition", &[], Some(("Object", object)));
+    t.class("Weapon", inventory);
     // Invented: a subclass that inherits the native query, and one that overrides it in script (review r1 of #487).
     t.class("ToyInheritingInventory", inventory);
     let scripted = t.class("ToyScriptedInventory", inventory);
@@ -78,10 +81,6 @@ fn engine() -> Vec<u8> {
     t.build()
 }
 
-fn willow_game() -> Vec<u8> {
-    willow_game_with(Some("Bool"))
-}
-
 /// `WillowGame` with `WillowPickup`'s `bPickupable` declared of kind `field`, or not at all for `None` (invented, for
 /// the declaration checks of review of #765, item 1).
 fn willow_game_with(field: Option<&str>) -> Vec<u8> {
@@ -90,11 +89,16 @@ fn willow_game_with(field: Option<&str>) -> Vec<u8> {
     let object = t.p.add_import("Core", "Class", engine, "Object");
     let controller = t.p.add_import("Core", "Class", engine, "Controller");
     let pawn = t.p.add_import("Core", "Class", engine, "Pawn");
+    let vehicle = t.p.add_import("Core", "Class", engine, "Vehicle");
     let dropped = t.p.add_import("Core", "Class", engine, "DroppedPickup");
     // `WillowPawn` between, as in the game (review of #778: the on-foot rule's other class).
     let willow_pawn = t.class("WillowPawn", pawn);
+    t.class("WillowAIPawn", willow_pawn);
     let player = t.class("WillowPlayerPawn", willow_pawn);
     t.class("ToyPlayerPawnSubclass", player);
+    let willow_vehicle = t.class("WillowVehicle", vehicle);
+    t.class("WillowVehicle_WheeledVehicle", willow_vehicle);
+    t.class("WillowWeaponPawn", vehicle);
     let player = t.class("WillowPlayerController", controller);
     native(&mut t, player, "GetInventoryPawn", &[], Some(("Object", pawn)));
     native(&mut t, player, "GetPawnInventoryManager", &[], Some(("Object", object)));
@@ -173,33 +177,62 @@ impl Fx {
     }
 }
 
-fn not_read(r: Result<Value, VmError>) -> String {
-    match r {
-        Err(VmError::NotYet(n)) => {
-            assert_eq!((n.missing.clone(), n.record), (Missing::NotRead, RECORD), "{n}");
-            n.to_string()
-        }
-        other => panic!("expected NotYet, got {other:?}"),
-    }
-}
-
-/// `GetInventoryPawn` (the Off contract): the controller's plain player pawn, None without one; any other pawn, a
-/// vehicle, a plain `Pawn` or a subclass of the player pawn (review r2 of #452), is `NotYet { NotRead }` (open
-/// question 4).
+/// `GetInventoryPawn` (NATIVE_INVENTORY_PICKUP_GAPS.md section 1.1, UNVERIFIED):
+/// - no pawn -> `None`;
+/// - non-vehicle `Pawn` classes (`WillowPlayerPawn`, `WillowPawn`, `WillowAIPawn`, `Engine.Pawn`, subclasses) -> `Pawn`;
+/// - `Engine.Vehicle` and subclasses (`WillowVehicle`, `WillowWeaponPawn`, `WillowVehicle_WheeledVehicle`) -> `Driver`
+///   (`None` when `Driver == None`);
+/// - an unloaded pawn -> `NotRead` (`INVENTORY_PAWN_UNLOADED`).
 #[test]
-fn get_inventory_pawn_supports_only_a_plain_player_pawn() {
+fn get_inventory_pawn_resolves_on_foot_and_vehicle_pawns() {
     let mut x = fx(ParityMode::Off);
     let controller = x.obj("WillowGame.WillowPlayerController");
     let path = "WillowGame.WillowPlayerController.GetInventoryPawn";
     assert_eq!(x.call(path, controller, vec![]).unwrap(), Value::Object(None));
-    let maya = x.obj("WillowGame.WillowPlayerPawn");
-    x.set(controller, "Pawn", Value::Object(Some(maya)));
-    assert_eq!(x.call(path, controller, vec![]).unwrap(), Value::Object(Some(maya)));
-    for class in ["Engine.Vehicle", "Engine.Pawn", "WillowGame.ToyPlayerPawnSubclass"] {
-        let other = x.obj(class);
-        x.set(controller, "Pawn", Value::Object(Some(other)));
-        assert!(not_read(x.call(path, controller, vec![])).contains("open question 4"), "{class}");
+    for class in [
+        "WillowGame.WillowPlayerPawn",
+        "WillowGame.WillowPawn",
+        "WillowGame.WillowAIPawn",
+        "Engine.Pawn",
+        "WillowGame.ToyPlayerPawnSubclass",
+    ] {
+        let on_foot = x.obj(class);
+        x.set(controller, "Pawn", Value::Object(Some(on_foot)));
+        let before = marks(&x.vm);
+        assert_eq!(x.call(path, controller, vec![]).unwrap(), Value::Object(Some(on_foot)), "{class}");
+        assert_eq!(marks(&x.vm), before, "{class}: no writes/loads");
     }
+    let driver = x.obj("WillowGame.WillowPlayerPawn");
+    for vclass in [
+        "Engine.Vehicle",
+        "WillowGame.WillowVehicle",
+        "WillowGame.WillowWeaponPawn",
+        "WillowGame.WillowVehicle_WheeledVehicle",
+    ] {
+        let car = x.obj(vclass);
+        x.set(controller, "Pawn", Value::Object(Some(car)));
+        assert_eq!(x.call(path, controller, vec![]).unwrap(), Value::Object(None), "{vclass} driverless");
+        x.set(car, "Driver", Value::Object(Some(driver)));
+        let before = marks(&x.vm);
+        assert_eq!(x.call(path, controller, vec![]).unwrap(), Value::Object(Some(driver)), "{vclass} driven");
+        assert_eq!(marks(&x.vm), before, "{vclass}: no writes/loads");
+    }
+    let pawn_cls = x.vm.find_class("WillowGame.WillowPlayerPawn").unwrap();
+    let lazy_pawn = x
+        .vm
+        .space
+        .alloc_stand_in(pawn_cls, "LazyPawn", ow_object::heap::Origin::Default { class: pawn_cls })
+        .unwrap();
+    x.set(controller, "Pawn", Value::Object(Some(lazy_pawn)));
+    let before = marks(&x.vm);
+    match x.call(path, controller, vec![]) {
+        Err(VmError::NotYet(n)) => {
+            assert_eq!((n.missing, n.record), (Missing::NotRead, RECORD_GAPS), "{n}");
+            assert_eq!(n.what.as_ref(), INVENTORY_PAWN_UNLOADED);
+        }
+        other => panic!("expected NotYet, got {other:?}"),
+    }
+    assert_eq!(marks(&x.vm), before, "unloaded pawn: read-only");
 }
 
 /// `TouchPickupTrace` in a world with no collision service (lane IMPL-TOUCH-PICKUP-TRACE; the full cases are in
@@ -252,7 +285,8 @@ fn the_pickup_accessors_read_the_inventory_and_ask_its_definition() {
         .unwrap();
     let pickup = x.obj("WillowGame.WillowPickup");
     assert_eq!(x.call(INVENTORY_OF, pickup, vec![]).unwrap(), Value::Object(None));
-    expect_not_read(x.call(DEFINITION_OF, pickup, vec![]), NO_INVENTORY);
+    // NATIVE_INVENTORY_PICKUP_GAPS.md section 1.2: `Inventory == None` returns `None` directly.
+    assert_eq!(x.call(DEFINITION_OF, pickup, vec![]).unwrap(), Value::Object(None));
     for class in ["Engine.WillowInventory", "Engine.ToyInheritingInventory"] {
         let item = x.obj(class);
         x.set(pickup, "Inventory", Value::Object(Some(item)));
@@ -263,6 +297,24 @@ fn the_pickup_accessors_read_the_inventory_and_ask_its_definition() {
     x.set(pickup, "Inventory", Value::Object(Some(plain)));
     expect_not_read(x.call(DEFINITION_OF, pickup, vec![]), NO_DEFINITION_QUERY);
     assert_eq!(inventory_of(&x, pickup), Some(plain), "nothing written");
+}
+
+/// `DroppedPickup.GetPickupableInventoryDefinition` with real `crate::definition` bound: `Engine.Weapon` and
+/// `Engine.WillowInventory` both answer `None` (completing all 15 `WillowInventory` classes;
+/// NATIVE_INVENTORY_PICKUP_GAPS.md section 1.2, UNVERIFIED).
+#[test]
+fn pickup_definition_on_engine_weapon_answers_none() {
+    let mut x = fx(ParityMode::Off);
+    x.vm.find_class("Engine.WillowInventory").unwrap();
+    crate::definition::register(&mut x.vm).unwrap();
+    let pickup = x.obj("WillowGame.WillowPickup");
+    for class in ["Engine.WillowInventory", "Engine.Weapon"] {
+        let item = x.obj(class);
+        x.set(pickup, "Inventory", Value::Object(Some(item)));
+        let before = marks(&x.vm);
+        assert_eq!(x.call(DEFINITION_OF, pickup, vec![]).unwrap(), Value::Object(None), "{class}");
+        assert_eq!(marks(&x.vm), before, "{class}: read-only");
+    }
 }
 
 /// Review r1 of #487, item 1: with nothing registered under the native's key, a subclass that inherits it is the
@@ -358,8 +410,8 @@ fn marks(vm: &Vm) -> (u64, u64, u64, u64, usize) {
     (vm.class_code_loads(), vm.space.heap.committed_writes(), vm.rng.draws(), vm.defs.load_transitions(), vm.space.names.len())
 }
 
-/// `GetInventoryPawn` with a pawn whose class's code is cold (and the player pawn class not warmed): the refusal for
-/// a player pawn subclass, with no class code loaded (lane COLD-LOAD-FIXES: the class table by path, not `find_class`).
+/// `GetInventoryPawn` with a pawn whose class's code is cold (and `WillowPlayerPawn` not warmed): answers the
+/// on-foot pawn directly via the class table, loading no class code and writing/interning nothing.
 #[test]
 fn get_inventory_pawn_on_a_cold_pawn_loads_no_code() {
     let mut x = fx(ParityMode::Off);
@@ -367,8 +419,8 @@ fn get_inventory_pawn_on_a_cold_pawn_loads_no_code() {
     let (pawn, _) = cold(&mut x, "WillowGame.ToyPlayerPawnSubclass");
     x.set(controller, "Pawn", Value::Object(Some(pawn)));
     let before = marks(&x.vm);
-    let r = x.call("WillowGame.WillowPlayerController.GetInventoryPawn", controller, vec![]);
-    assert!(not_read(r).contains("open question 4"));
+    let r = x.call("WillowGame.WillowPlayerController.GetInventoryPawn", controller, vec![]).unwrap();
+    assert_eq!(r, Value::Object(Some(pawn)));
     assert_eq!(marks(&x.vm), before, "no code load, write, draw, store load or name");
 }
 
@@ -423,15 +475,19 @@ fn a_willow_pickup_answers_its_b_pickupable() {
     }
 }
 
-/// Section 5's second test: a toy `DroppedPickup` that is not a `WillowPickup` is the `NotRead` (its own answer was not
-/// read), and nothing is counted.
+/// `Engine.DroppedPickup.Pickupable_IsEnabled()` returns `true` unconditionally (NATIVE_INVENTORY_PICKUP_GAPS.md
+/// section 1.3, UNVERIFIED); a synthetic non-`WillowPickup` subclass of `DroppedPickup` stays `PICKUPABLE_OTHER`.
 #[test]
-fn a_dropped_pickup_that_is_not_a_willow_pickup_is_not_read() {
+fn a_dropped_pickup_is_enabled_and_unknown_subclass_is_not_read() {
     let mut x = fx(ParityMode::Off);
     let dropped = x.obj("Engine.DroppedPickup");
     let before = marks(&x.vm);
-    let what = enabled_not_read(x.call(ENABLED_DROPPED, dropped, vec![]));
-    assert_eq!(what, format!("{PICKUPABLE_OTHER} Engine.DroppedPickup: its own answer is not read"));
+    assert_eq!(x.call(ENABLED_DROPPED, dropped, vec![]).unwrap(), Value::Bool(true));
+    assert_eq!(marks(&x.vm), before);
+    let other = x.obj("Engine.ToyDroppedPickupSubclass");
+    let before = marks(&x.vm);
+    let what = enabled_not_read(x.call(ENABLED_DROPPED, other, vec![]));
+    assert_eq!(what, format!("{PICKUPABLE_OTHER} Engine.ToyDroppedPickupSubclass: its own answer is not read"));
     assert_eq!(marks(&x.vm), before);
 }
 
@@ -543,10 +599,10 @@ fn get_pawn_inventory_manager_answers_a_willow_pawn_s_manager() {
     assert_eq!(marks(&x.vm), before, "nothing written, drawn, loaded or interned");
 }
 
-/// Review of #778: an on-foot pawn whose `InvManager` the store has not loaded is the not-loaded `NotRead`, nothing
-/// counted.
+/// `NATIVE_INVENTORY_PICKUP_GAPS.md` §1.5: no fields of `InvManager` are read, so a cold `WillowInventoryManager`
+/// handle is returned without loading.
 #[test]
-fn get_pawn_inventory_manager_refuses_a_cold_manager() {
+fn get_pawn_inventory_manager_returns_cold_willow_manager_without_loading() {
     let mut x = fx(ParityMode::Off);
     let controller = x.obj("WillowGame.WillowPlayerController");
     let maya = x.obj("WillowGame.WillowPlayerPawn");
@@ -555,36 +611,66 @@ fn get_pawn_inventory_manager_refuses_a_cold_manager() {
     x.set(controller, "Pawn", Value::Object(Some(maya)));
     x.set(maya, "InvManager", Value::Object(Some(manager)));
     let before = marks(&x.vm);
-    match x.call(PAWN_MANAGER, controller, vec![]) {
-        Err(VmError::NotYet(n)) => {
-            assert_eq!((n.missing, n.record), (Missing::NotRead, RECORD_HELPERS), "{n}");
-            assert_eq!(n.what.as_ref(), INVENTORY_MANAGER_UNLOADED);
-        }
-        other => panic!("{other:?}"),
-    }
+    assert_eq!(
+        x.call(PAWN_MANAGER, controller, vec![]).unwrap(),
+        Value::Object(Some(manager)),
+        "no fields on InvManager are read; residency is not required (NATIVE_INVENTORY_PICKUP_GAPS.md §1.5)"
+    );
     assert_eq!(marks(&x.vm), before);
 }
 
-/// The note's refusals: a vehicle (or any pawn whose first native class is not an on-foot Willow pawn) is the
-/// `NotRead` naming it; a pawn the store has not loaded is the not-loaded `NotRead`. Nothing is counted.
+/// Vehicles (`Engine.Vehicle`, `WillowVehicle`, `WillowWeaponPawn`, `WillowVehicle_WheeledVehicle`) resolve via
+/// `Vehicle.Driver.InvManager` cast to `WillowInventoryManager` (NATIVE_INVENTORY_PICKUP_GAPS.md section 1.1,
+/// UNVERIFIED); a non-`Pawn` class stays `INVENTORY_MANAGER_OTHER` and a cold/unloaded pawn stays
+/// `INVENTORY_MANAGER_UNLOADED`. Nothing is written, drawn, loaded or interned.
 #[test]
-fn get_pawn_inventory_manager_refuses_a_vehicle_and_a_cold_pawn() {
+fn get_pawn_inventory_manager_handles_vehicles_and_refuses_cold_or_non_pawn() {
     let mut x = fx(ParityMode::Off);
     let controller = x.obj("WillowGame.WillowPlayerController");
-    let car = x.obj("Engine.Vehicle");
+    let driver = x.obj("WillowGame.WillowPlayerPawn");
+    let manager = x.obj("WillowGame.WillowInventoryManager");
+    let plain_mgr = x.obj("Engine.Actor");
+    for vclass in [
+        "Engine.Vehicle",
+        "WillowGame.WillowVehicle",
+        "WillowGame.WillowWeaponPawn",
+        "WillowGame.WillowVehicle_WheeledVehicle",
+    ] {
+        let car = x.obj(vclass);
+        x.set(controller, "Pawn", Value::Object(Some(car)));
+        assert_eq!(x.call(PAWN_MANAGER, controller, vec![]).unwrap(), Value::Object(None), "{vclass} no driver");
+        x.set(car, "Driver", Value::Object(Some(driver)));
+        x.set(driver, "InvManager", Value::Object(Some(plain_mgr)));
+        assert_eq!(x.call(PAWN_MANAGER, controller, vec![]).unwrap(), Value::Object(None), "{vclass} non-WillowInvMgr");
+        x.set(driver, "InvManager", Value::Object(Some(manager)));
+        let before = marks(&x.vm);
+        assert_eq!(x.call(PAWN_MANAGER, controller, vec![]).unwrap(), Value::Object(Some(manager)), "{vclass} driven");
+        assert_eq!(marks(&x.vm), before, "{vclass}: read-only");
+    }
+    let pawn_cls = x.vm.find_class("WillowGame.WillowPlayerPawn").unwrap();
+    let lazy_driver = x
+        .vm
+        .space
+        .alloc_stand_in(pawn_cls, "LazyDriver", ow_object::heap::Origin::Default { class: pawn_cls })
+        .unwrap();
+    let car = x.obj("WillowGame.WillowVehicle");
+    x.set(car, "Driver", Value::Object(Some(lazy_driver)));
     x.set(controller, "Pawn", Value::Object(Some(car)));
     let before = marks(&x.vm);
     match x.call(PAWN_MANAGER, controller, vec![]) {
         Err(VmError::NotYet(n)) => {
             assert_eq!(marks(&x.vm), before);
             assert_eq!((n.missing, n.record), (Missing::NotRead, RECORD_HELPERS), "{n}");
-            assert!(n.what.starts_with(&format!("{INVENTORY_MANAGER_OTHER} Engine.Vehicle ")), "{}", n.what);
+            assert_eq!(n.what.as_ref(), INVENTORY_MANAGER_UNLOADED);
         }
         other => panic!("{other:?}"),
     }
-    let (cold_pawn, _) = cold(&mut x, "WillowGame.WillowPlayerPawn");
-    x.vm.space.heap.get_mut(cold_pawn).unwrap().slots.clear();
-    x.set(controller, "Pawn", Value::Object(Some(cold_pawn)));
+    let lazy_pawn = x
+        .vm
+        .space
+        .alloc_stand_in(pawn_cls, "LazyPawn", ow_object::heap::Origin::Default { class: pawn_cls })
+        .unwrap();
+    x.set(controller, "Pawn", Value::Object(Some(lazy_pawn)));
     let before_cold = marks(&x.vm);
     match x.call(PAWN_MANAGER, controller, vec![]) {
         Err(VmError::NotYet(n)) => assert_eq!(n.what.as_ref(), INVENTORY_MANAGER_UNLOADED),
@@ -604,7 +690,7 @@ fn register_get_inventory_pawn_is_idempotent_in_both_orders_and_reference_invari
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         let _ = std::fs::remove_dir_all(&dir);
-        let (e, w) = (engine(), willow_game());
+        let (e, w) = (engine(), willow_game_with(Some("Bool")));
         let defs = DefStore::from_synthetic(
             &dir,
             &[("Engine.upk", e.as_slice()), ("WillowGame.upk", w.as_slice())],
@@ -664,4 +750,213 @@ fn register_get_inventory_pawn_is_idempotent_in_both_orders_and_reference_invari
         assert!(x.vm.native_shadows().is_empty());
         assert_eq!(marks(&x.vm), before);
     }
+}
+
+#[test]
+fn pickupable_is_enabled_rejects_fixed_array_b_pickupable() {
+    let mut x = fx(ParityMode::Off);
+    let base_cls = x.vm.find_class(WILLOW_PICKUP).unwrap();
+    let p_bad = ow_object::layout::PropertyDecl::new(
+        x.vm.space.names.intern("bPickupable"),
+        ow_object::layout::PropKind::Bool,
+    )
+    .with_array_dim(2);
+    let bad_cls = x
+        .vm
+        .space
+        .classes
+        .define("Test.BadArrayPickup", Some(base_cls), vec![p_bad])
+        .unwrap();
+    let pickup = x
+        .vm
+        .space
+        .alloc(bad_cls, "BadPickup", None, ow_object::heap::Origin::Runtime)
+        .unwrap();
+    let before = marks(&x.vm);
+    let err = x.call(PICKUPABLE_IS_ENABLED[0], pickup, vec![]).unwrap_err();
+    assert!(matches!(err, VmError::Script { .. }), "expected Script error for array_dim=2 bPickupable, got {err:?}");
+    assert_eq!(marks(&x.vm), before);
+}
+
+#[test]
+fn decode_skipped_pickup_and_globals_properties_refuse_write_free() {
+    use ow_core::ObjectPath;
+    use ow_defs::identity::IdentityPolicy;
+    use ow_object::layout::{PropKind, PropertyDecl};
+    use ow_package::testkit::script::ScriptToy;
+    use ow_package::testkit::{Export, ints};
+    use ow_vm::api::FunctionDecl;
+
+    let mut t = ScriptToy::with_imports(&[
+        "Class",
+        "BoolProperty",
+        "ByteProperty",
+        "IntProperty",
+        "StrProperty",
+        "ObjectProperty",
+    ]);
+    let object = t.class("Object", 0);
+    let actor = t.class("Actor", object);
+    let pawn = t.class("Pawn", actor);
+    let ctrl = t.class("WillowPlayerController", actor);
+    t.prop("Object", ctrl, "Pawn", 0, pawn);
+    let dropped = t.class("DroppedPickup", actor);
+    t.prop("Object", dropped, "Inventory", 0, object);
+    let wp = t.class("WillowPickup", dropped);
+    t.prop("Bool", wp, "bPickupable", 0, 0);
+    t.prop("Bool", wp, "bCostsToPickUp", 0, 0);
+    t.prop("Byte", wp, "CostsToPickUpType", 0, 0);
+    t.prop("Int", wp, "CostsToPickUpAmount", 0, 0);
+    let gd = t.class("GlobalsDefinition", object);
+    let globals = t.class("WillowGlobals", object);
+    t.prop("Object", globals, "TheGlobalsDefinition", 0, gd);
+    t.prop("Str", globals, "DefaultGlobalsDefinitionName", 0, 0);
+
+    // Direct + cooked-archetype-inherited skipped `bPickupable` & `bCostsToPickUp` on WillowPickup.
+    let mut bad_wp = ints(&[0]);
+    bad_wp.extend_from_slice(&t.p.str_tag("bPickupable", "bad-type"));
+    bad_wp.extend_from_slice(&t.p.str_tag("bCostsToPickUp", "bad-type"));
+    bad_wp.extend_from_slice(&t.none);
+    let skipped_wp = t.p.add_export(wp, "SkippedWP", bad_wp);
+    let mut inh_wp_pl = ints(&[0]);
+    inh_wp_pl.extend_from_slice(&t.none);
+    let mut inh_wp = Export::new(wp, "InheritedSkippedWP", inh_wp_pl);
+    inh_wp.archetype = skipped_wp;
+    t.p.add_export_with(inh_wp);
+    let mut clean_ov_pl = ints(&[0]);
+    clean_ov_pl.extend_from_slice(&t.p.bool_tag("bPickupable", true));
+    clean_ov_pl.extend_from_slice(&t.p.bool_tag("bCostsToPickUp", false));
+    clean_ov_pl.extend_from_slice(&t.none);
+    let mut clean_ov_wp = Export::new(wp, "CleanOverrideWP", clean_ov_pl);
+    clean_ov_wp.archetype = skipped_wp;
+    t.p.add_export_with(clean_ov_wp);
+
+    // Direct + cooked-archetype-inherited skipped `Pawn` on WillowPlayerController.
+    let mut bad_ctrl = ints(&[0]);
+    bad_ctrl.extend_from_slice(&t.p.str_tag("Pawn", "bad-type"));
+    bad_ctrl.extend_from_slice(&t.none);
+    let skipped_ctrl = t.p.add_export(ctrl, "SkippedCtrl", bad_ctrl);
+    let mut inh_ctrl_pl = ints(&[0]);
+    inh_ctrl_pl.extend_from_slice(&t.none);
+    let mut inh_ctrl = Export::new(ctrl, "InheritedSkippedCtrl", inh_ctrl_pl);
+    inh_ctrl.archetype = skipped_ctrl;
+    t.p.add_export_with(inh_ctrl);
+
+    // Direct + cooked-archetype-inherited skipped `DefaultGlobalsDefinitionName` on WillowGlobals.
+    let mut bad_g = ints(&[0]);
+    bad_g.extend_from_slice(&t.p.int_tag("DefaultGlobalsDefinitionName", 42));
+    bad_g.extend_from_slice(&t.none);
+    let skipped_g = t.p.add_export(globals, "SkippedGlobals", bad_g);
+    let mut inh_g_pl = ints(&[0]);
+    inh_g_pl.extend_from_slice(&t.none);
+    let mut inh_g = Export::new(globals, "InheritedSkippedGlobals", inh_g_pl);
+    inh_g.archetype = skipped_g;
+    t.p.add_export_with(inh_g);
+
+    let bytes = t.build();
+    let dir = std::env::temp_dir().join(format!("ow-inv-pickup-skip-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let defs = DefStore::from_synthetic(&dir, &[("WillowGame.upk", &bytes)], IdentityPolicy::FirstInScanOrder, ParityMode::Off).unwrap();
+    let mut vm = Vm::new(ObjectSpace::new(), defs, Rc::new(AttributeSystem::new_empty()), ParityMode::Off);
+    register(&mut vm).unwrap();
+    let obj_cls = vm.find_class("WillowGame.Object").unwrap();
+    let pawn_cls = vm.find_class("WillowGame.Pawn").unwrap();
+    let wp_cls = vm.find_class("WillowGame.WillowPickup").unwrap();
+    let ctrl_cls = vm.find_class("WillowGame.WillowPlayerController").unwrap();
+    let _ = vm.find_class("WillowGame.GlobalsDefinition").unwrap();
+    let _ = vm.find_class("WillowGame.WillowGlobals").unwrap();
+
+    let ret_name = vm.space.names.intern("ReturnValue");
+    let p_name = vm.space.names.intern("Pickupable");
+    let f_en = vm
+        .declare_function(
+            FunctionDecl::native(
+                ObjectPath::parse("WillowGame.WillowPickup.Pickupable_IsEnabled").unwrap(),
+                PICKUPABLE_IS_ENABLED[0],
+            )
+            .with_owner(wp_cls)
+            .with_result(PropertyDecl::new(ret_name, PropKind::Bool)),
+        )
+        .unwrap();
+    let f_pawn = vm
+        .declare_function(
+            FunctionDecl::native(
+                ObjectPath::parse("WillowGame.WillowPlayerController.GetInventoryPawn").unwrap(),
+                GET_INVENTORY_PAWN,
+            )
+            .with_owner(ctrl_cls)
+            .with_result(PropertyDecl::new(ret_name, PropKind::Object { class: pawn_cls })),
+        )
+        .unwrap();
+    let f_aff = vm
+        .declare_function(
+            FunctionDecl::native(
+                ObjectPath::parse("WillowGame.WillowPlayerController.CanAffordToPickUpPickupable").unwrap(),
+                crate::pickup_cost::CAN_AFFORD,
+            )
+            .with_owner(ctrl_cls)
+            .with_params(vec![
+                PropertyDecl::new(p_name, PropKind::Interface { class: obj_cls }).with_flags(PropertyDecl::PARAM),
+            ])
+            .with_result(PropertyDecl::new(ret_name, PropKind::Bool)),
+        )
+        .unwrap();
+
+    let wp_d = vm.defs.find(&mut vm.space, &ObjectPath::parse("WillowGame.SkippedWP").unwrap()).unwrap().unwrap();
+    let wp_i = vm.defs.find(&mut vm.space, &ObjectPath::parse("WillowGame.InheritedSkippedWP").unwrap()).unwrap().unwrap();
+    let wp_ov = vm.defs.find(&mut vm.space, &ObjectPath::parse("WillowGame.CleanOverrideWP").unwrap()).unwrap().unwrap();
+    let clean_ctrl = vm.instantiate(ctrl_cls, "CleanCtrl").unwrap();
+    for p in [wp_d, wp_i] {
+        let before = marks(&vm);
+        match vm.call(f_en, Some(p), vec![]).unwrap_err() {
+            VmError::NotYet(ny) => {
+                assert_eq!(ny.missing, Missing::NotRead);
+                assert!(ny.what.contains("bPickupable"), "{ny:?}");
+            }
+            other => panic!("expected NotRead on skipped bPickupable, got {other:?}"),
+        }
+        match vm.call(f_aff, Some(clean_ctrl), vec![Value::Interface(Some(p))]).unwrap_err() {
+            VmError::NotYet(ny) => {
+                assert_eq!(ny.missing, Missing::NotRead);
+                assert!(ny.what.contains("bCostsToPickUp"), "{ny:?}");
+            }
+            other => panic!("expected NotRead on skipped bCostsToPickUp, got {other:?}"),
+        }
+        assert_eq!(marks(&vm), before);
+    }
+    // A derived export with clean whole-slot overrides clears ancestor taint and must NOT be falsely rejected.
+    assert_eq!(vm.call(f_en, Some(wp_ov), vec![]).unwrap().ret, Value::Bool(true));
+    assert_eq!(
+        vm.call(f_aff, Some(clean_ctrl), vec![Value::Interface(Some(wp_ov))]).unwrap().ret,
+        Value::Bool(true)
+    );
+
+    let c_d = vm.defs.find(&mut vm.space, &ObjectPath::parse("WillowGame.SkippedCtrl").unwrap()).unwrap().unwrap();
+    let c_i = vm.defs.find(&mut vm.space, &ObjectPath::parse("WillowGame.InheritedSkippedCtrl").unwrap()).unwrap().unwrap();
+    for c in [c_d, c_i] {
+        let before = marks(&vm);
+        match vm.call(f_pawn, Some(c), vec![]).unwrap_err() {
+            VmError::NotYet(ny) => {
+                assert_eq!(ny.missing, Missing::NotRead);
+                assert!(ny.what.contains("Pawn"), "{ny:?}");
+            }
+            other => panic!("expected NotRead on skipped Pawn, got {other:?}"),
+        }
+        assert_eq!(marks(&vm), before);
+    }
+
+    let g_d = vm.defs.find(&mut vm.space, &ObjectPath::parse("WillowGame.SkippedGlobals").unwrap()).unwrap().unwrap();
+    let g_i = vm.defs.find(&mut vm.space, &ObjectPath::parse("WillowGame.InheritedSkippedGlobals").unwrap()).unwrap().unwrap();
+    for g in [g_d, g_i] {
+        let before = marks(&vm);
+        match crate::pickup_targeting::load_globals_definition(&mut vm, g).unwrap_err() {
+            VmError::NotYet(ny) => {
+                assert_eq!(ny.missing, Missing::NotRead);
+                assert!(ny.what.contains("DefaultGlobalsDefinitionName"), "{ny:?}");
+            }
+            other => panic!("expected NotRead on skipped DefaultGlobalsDefinitionName, got {other:?}"),
+        }
+        assert_eq!(marks(&vm), before);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }

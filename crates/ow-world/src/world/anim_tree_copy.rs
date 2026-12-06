@@ -216,6 +216,19 @@ pub(crate) fn write(vm: &mut Vm, o: ObjRef, name: &str, v: Value) -> Result<(), 
     Ok(())
 }
 
+/// Writes a partial or remapped fix-up value into `o.name`, keeping the address/value checks and write count of
+/// [`write`] without advancing `Heap`'s whole-property write watermark so inherited skipped-decode taint on untouched
+/// fields or remapped defaults is preserved.
+pub(crate) fn write_fixup(vm: &mut Vm, o: ObjRef, name: &str, v: Value) -> Result<(), VmError> {
+    let class = class_of(vm, o)?;
+    let p = vm.space.prop(class, name).ok_or_else(|| script(format!("{} has no {name}", class_path(vm, class))))?;
+    let addr = PropAddr::scalar(p);
+    vm.space.heap.check_write_in(&vm.space.classes, o, addr, &[], &v)?;
+    *vm.space.slot_mut(o, addr)? = v;
+    vm.space.heap.note_write();
+    Ok(())
+}
+
 pub(crate) fn elements(v: &Value, what: &str) -> Result<Vec<Value>, VmError> {
     Ok(v.elements().ok_or_else(|| script(format!("{what} is not an array")))?.to_vec())
 }
@@ -670,6 +683,7 @@ fn duplicate(vm: &mut Vm, t: ObjRef, outer: ObjRef) -> Result<ObjRef, VmError> {
     let made = vm.space.alloc(class, &name, Some(outer), Origin::Runtime)?;
     vm.space.heap.get_mut(made)?.slots = slots;
     vm.space.heap.note_write();
+    vm.defs.inherit_skipped_taints(&vm.space, made, t);
     Ok(made)
 }
 
@@ -689,7 +703,7 @@ fn map_array(vm: &mut Vm, o: ObjRef, name: &str, map: &DetMap<ObjRef, ObjRef>, f
     } else {
         return Err(script(format!("{name} is not an array")));
     }
-    write(vm, o, name, v)
+    write_fixup(vm, o, name, v)
 }
 
 /// The `Children[i].Anim` links of `o` mapped; with `first_only`, only slot 0's.
@@ -707,7 +721,7 @@ fn map_children(vm: &mut Vm, o: ObjRef, map: &DetMap<ObjRef, ObjRef>, first_only
         set_field(vm, slot, "Anim", mapped(map, &a), "AnimBlendChild")?;
     }
     *v.array_mut().expect("checked") = slots;
-    write(vm, o, "Children", v)
+    write_fixup(vm, o, "Children", v)
 }
 
 /// The copy (module documentation, write step 1): the new tree.
@@ -716,7 +730,7 @@ fn copy(vm: &mut Vm, component: ObjRef, plan: &Plan) -> Result<(ObjRef, DetMap<O
     // 1. The root, and the original it names.
     let root = duplicate(vm, t, component)?;
     let original = object_of(&read(vm, t, "AnimTreeTemplate")?).unwrap_or(t);
-    write(vm, root, "AnimTreeTemplate", Value::Object(Some(original)))?;
+    write_fixup(vm, root, "AnimTreeTemplate", Value::Object(Some(original)))?;
     let mut map = DetMap::new();
     map.insert(t, root);
     // 2. The nodes, then the blend nodes' child links.
@@ -757,14 +771,14 @@ fn copy(vm: &mut Vm, component: ObjRef, plan: &Plan) -> Result<(ObjRef, DetMap<O
         }
         *groups.array_mut().expect("checked") = list;
     }
-    write(vm, root, "AnimGroups", groups)?;
+    write_fixup(vm, root, "AnimGroups", groups)?;
     if !truth(&read(vm, root, "bRebuildAnimTickArray")?) {
         let cached = read(vm, t, "AnimTickArray")?;
         map_array(vm, root, "AnimTickArray", &map, cached)?;
     }
     // 6. The flag.
     let flag = read(vm, t, "bRebuildAnimTickArray")?;
-    write(vm, root, "bRebuildAnimTickArray", flag)?;
+    write_fixup(vm, root, "bRebuildAnimTickArray", flag)?;
     // The controls (section 1.4), their chain, and the list heads.
     let mut cmap = DetMap::new();
     let mut cmade = Vec::with_capacity(plan.controls.len());
@@ -775,7 +789,7 @@ fn copy(vm: &mut Vm, component: ObjRef, plan: &Plan) -> Result<(ObjRef, DetMap<O
     }
     for &n in &cmade {
         let next = read(vm, n, "NextControl")?;
-        write(vm, n, "NextControl", mapped(&cmap, &next))?;
+        write_fixup(vm, n, "NextControl", mapped(&cmap, &next))?;
     }
     let mut lists = read(vm, root, "SkelControlLists")?;
     if let Some(items) = lists.array_mut() {
@@ -786,7 +800,7 @@ fn copy(vm: &mut Vm, component: ObjRef, plan: &Plan) -> Result<(ObjRef, DetMap<O
         }
         *lists.array_mut().expect("checked") = list;
     }
-    write(vm, root, "SkelControlLists", lists)?;
+    write_fixup(vm, root, "SkelControlLists", lists)?;
     // The controls' copies join the map, so the initialisation's step 5 writes them (lane IMPL-COPY-COMPONENT-PASS).
     for (t, c) in cmap {
         map.insert(t, c);
@@ -800,7 +814,7 @@ fn copy(vm: &mut Vm, component: ObjRef, plan: &Plan) -> Result<(ObjRef, DetMap<O
 /// `tree` counts as listed once this walk lists it (its copy's tag is `next_tag` only then: the tag collision check
 /// rules out an earlier match); a parent outside `tree` is not copied, so the writes read its own tag, and it counts as
 /// listed exactly when that tag is `next_tag` (review r1 of #575, item 1).
-pub(crate) fn tick_order(vm: &Vm, root: ObjRef, tree: &DetSet<ObjRef>, next_tag: i32) -> Result<Vec<ObjRef>, VmError> {
+pub fn tick_order(vm: &Vm, root: ObjRef, tree: &DetSet<ObjRef>, next_tag: i32) -> Result<Vec<ObjRef>, VmError> {
     let mut list = vec![root];
     let mut listed = DetSet::new();
     listed.insert(root);

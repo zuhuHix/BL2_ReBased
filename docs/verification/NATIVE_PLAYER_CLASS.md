@@ -3,8 +3,7 @@
 AI-assisted (Claude Code). Lane LINK-1-NEXT, analyst only (clean room, docs/LANE_BRIEF.md; decision 2026-11-19-31). Script
 read with `research/script_disasm.py` / `ow-package --disasm`; natives read locally from `Borderlands2.exe` with the project's
 Ghidra tooling (read-only queries and a local read-only table reader; raw output only under ignored `local/analysis/`), in
-our own words. Nothing here was observed in the running game: **UNVERIFIED** until it is. The lane that wrote this note does
-not implement it; the natives below stay `NotYet` in Off until a fresh implementer codes them.
+our own words. Nothing here was observed in the running game: **UNVERIFIED** until it is. **Clean room.** The lane that wrote this note does not implement it; the natives below stay `NotYet` in Off until a fresh implementer codes them. **Read since (2026-12-05):** `GetDefinition`'s `IsA` class filter, bare-name lookup, and `"."` package-split retry, plus `LoadPlayerPawnDataAsync`'s bare-path rule, `QueryInterface(IStreamingDataEvent)` dispatch, and shipping asynchronous package-loading path are recorded in [NATIVE_CLASS_ROUTE_GAPS.md](NATIVE_CLASS_ROUTE_GAPS.md) (decision `2026-12-05-65`).
 
 ## Why: link 1's stop
 

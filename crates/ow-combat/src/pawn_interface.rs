@@ -86,10 +86,14 @@ pub const ATTACH_CHECKED_CLASSES: [&str; 2] = [AI_COMPONENT, WILLOW_AI_COMPONENT
 pub const AI_COMPONENT_RECORD: &str = "docs/verification/NATIVE_WILLOWAICOMPONENT_QUERYINTERFACE.md";
 pub const WILLOW_AI_PAWN: &str = "WillowGame.WillowAIPawn";
 pub const WILLOW_VEHICLE: &str = "WillowGame.WillowVehicle";
+pub const ACTION_SKILL: &str = "WillowGame.ActionSkill";
 
-/// The interface `Behavior_AIHold` asks for, and the one `WillowAIPawn` adds a step for.
+/// The interface `Behavior_AIHold` asks for, the one `WillowAIPawn` adds a step for, and `IWorldBody` for `ActionSkill`.
 pub const AI_INTERFACE: &str = "GearboxFramework.IAIInterface";
 pub const PLAYER_MASTER_INTERFACE: &str = "WillowGame.IPlayerMaster";
+pub const WORLD_BODY_INTERFACE: &str = "Engine.IWorldBody";
+/// The analyst note for `ActionSkill.QueryInterface` (`PR #932`, decision `2026-12-05-60`).
+pub const ACTION_SKILL_RECORD: &str = "docs/verification/NATIVE_HOLDS_AND_FUNC_NAME_GAPS.md";
 
 /// The classes whose own answer the note leaves open, with how it names them, and whether the open item is the
 /// `IAIInterface` question only (module notes). `GearboxMind`'s answer is no longer open: it is `Controller`'s
@@ -117,6 +121,7 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
         (PAWN, Rc::new(pawn_answer), Some(Rc::new(read_only::pawn_read_only))),
         (WILLOW_AI_PAWN, Rc::new(willow_ai_pawn_answer), Some(Rc::new(read_only::willow_ai_pawn_read_only))),
         (WILLOW_VEHICLE, Rc::new(vehicle_answer), Some(vehicle_read_only)),
+        (ACTION_SKILL, Rc::new(action_skill_answer), Some(Rc::new(read_only::action_skill_read_only))),
     ];
     // The component rule's `Owner` declarations, judged once here from the class metadata (review r1 of #524, item
     // 3): a declared target the class table has only reserved (its superclass not filled in) is defined now, so its
@@ -340,6 +345,138 @@ pub fn willow_ai_pawn_answer(vm: &mut Vm, pawn: ObjRef, iface: ClassId) -> Resul
         return ask(vm, master, iface, "its PlayerMaster");
     }
     Ok(None)
+}
+
+/// Whether `o` is an unloaded definition handle, a failed load, or a short-slot stand-in.
+pub(crate) fn is_unloaded_obj(vm: &Vm, o: ObjRef) -> Result<bool, VmError> {
+    let x = vm.space.heap.get(o)?;
+    let short = vm
+        .space
+        .classes
+        .get_layout(x.class)
+        .is_some_and(|l| x.slots.len() < l.slot_count() as usize);
+    Ok(vm.defs.is_unloaded(&vm.space, o) || vm.defs.is_failed(&vm.space, o) || short)
+}
+
+/// Whether `class` is or derives from `base_path` (checked purely from already-loaded class layouts; load-free).
+pub(crate) fn class_derives_from(vm: &Vm, class: ClassId, base_path: &str) -> bool {
+    if let Some(base) = vm.space.classes.by_path(base_path)
+        && vm.space.classes.is_child_of(class, base)
+    {
+        return true;
+    }
+    let mut cursor = Some(class);
+    let mut steps = 0usize;
+    while let Some(c) = cursor {
+        if steps >= 256 {
+            break;
+        }
+        steps += 1;
+        let Some(layout) = vm.space.classes.get_layout(c) else {
+            break;
+        };
+        if layout.path().as_str().eq_ignore_ascii_case(base_path) {
+            return true;
+        }
+        cursor = layout.super_class();
+    }
+    false
+}
+
+/// Reads scalar object field `MyWillowPawn` on `skill` (load-free: unloaded `skill` is `NotYet { NotPorted }`,
+/// undeclared or non-object `MyWillowPawn` is `VmError::Script`).
+pub(crate) fn action_skill_pawn_field(vm: &Vm, skill: ObjRef) -> Result<Option<ObjRef>, VmError> {
+    const UNIT: &str = "ActionSkill.QueryInterface";
+    if is_unloaded_obj(vm, skill)? {
+        return Err(NotYet::not_ported(
+            format!("{UNIT}: reading MyWillowPawn of {}, an unloaded definition handle", object_path(vm, skill)),
+            ACTION_SKILL_RECORD,
+        )
+        .into());
+    }
+    let class = vm.space.heap.get(skill)?.class;
+    let Some(p) = vm.space.prop(class, "MyWillowPawn") else {
+        return Err(crate::hit::access::error(format!(
+            "{UNIT}: {} has no property MyWillowPawn",
+            crate::hit::access::class_name(vm, skill)
+        )));
+    };
+    let Some(decl) = vm.space.classes.decl(p) else {
+        return Err(crate::hit::access::error(format!(
+            "{UNIT}: {}.MyWillowPawn has no declaration",
+            crate::hit::access::class_name(vm, skill)
+        )));
+    };
+    if decl.array_dim != 1
+        || !matches!(
+            decl.kind,
+            ow_object::layout::PropKind::Object { .. } | ow_object::layout::PropKind::Interface { .. }
+        )
+    {
+        return Err(crate::hit::access::error(format!(
+            "{UNIT}: {}.MyWillowPawn is not declared as a scalar object reference",
+            crate::hit::access::class_name(vm, skill)
+        )));
+    }
+    if vm.parity == ParityMode::Off && vm.defs.is_skipped_or_inherited(&vm.space, skill, p) {
+        return Err(NotYet::not_read(
+            format!("{UNIT}: {}.MyWillowPawn was skipped when decoded", crate::hit::access::class_name(vm, skill)),
+            ACTION_SKILL_RECORD,
+        )
+        .into());
+    }
+    match vm.space.read(skill, ow_object::ids::PropAddr::scalar(p))? {
+        Value::Object(x) | Value::Interface(x) => Ok(*x),
+        Value::None => Ok(None),
+        other => Err(crate::hit::access::error(format!(
+            "{UNIT}: {}.MyWillowPawn holds {}, not an object",
+            crate::hit::access::class_name(vm, skill),
+            other.kind_name()
+        ))),
+    }
+}
+
+/// `WillowGame.ActionSkill`'s answer (`NATIVE_HOLDS_AND_FUNC_NAME_GAPS.md` §3.2, UNVERIFIED in game; shared by all 7
+/// `ActionSkill` classes):
+/// 1. plain `Object` answer (`own_answer`);
+/// 2. if `iface` is or derives from `Engine.IWorldBody`, OR `own_answer` is none: reads `MyWillowPawn` (unloaded is
+///    `NotPorted`, missing/mistyped is `VmError::Script`); when set, checks residency (`NotPorted` if unloaded) and
+///    delegates to `MyWillowPawn` (returning its answer, none included, overriding `own_answer`); when absent, returns
+///    `own_answer`;
+/// 3. otherwise returns `own_answer` without reading `MyWillowPawn`.
+pub fn action_skill_answer(vm: &mut Vm, skill: ObjRef, iface: ClassId) -> Result<Option<ObjRef>, VmError> {
+    let own_answer = vm.plain_interface(skill, iface)?;
+    let is_world_body = class_derives_from(vm, iface, WORLD_BODY_INTERFACE);
+    if !is_world_body && own_answer.is_some() {
+        return Ok(own_answer);
+    }
+    let Some(pawn) = action_skill_pawn_field(vm, skill)? else {
+        return Ok(own_answer);
+    };
+    if is_unloaded_obj(vm, pawn)? {
+        let p_class = class_path(vm, vm.space.heap.get(pawn)?.class);
+        return Err(NotYet::not_ported(
+            format!(
+                "ActionSkill.QueryInterface({}) goes to its MyWillowPawn, an unloaded {p_class} ({})",
+                class_path(vm, iface),
+                object_path(vm, pawn)
+            ),
+            ACTION_SKILL_RECORD,
+        )
+        .into());
+    }
+    match vm.query_interface(pawn, iface) {
+        Err(VmError::NotYet(n)) => {
+            let p_class = class_path(vm, vm.space.heap.get(pawn)?.class);
+            let text = format!(
+                "ActionSkill.QueryInterface({}) goes to its MyWillowPawn, a {p_class}: {}",
+                class_path(vm, iface),
+                n.what
+            );
+            Err(NotYet::new(text, n.missing, n.record).into())
+        }
+        other => other,
+    }
 }
 
 /// How an exact component class declares `Owner` (judged at registration, [`owner_declaration`]).

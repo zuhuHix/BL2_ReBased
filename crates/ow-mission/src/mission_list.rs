@@ -1,32 +1,38 @@
-//! Owner: lane IMPL-MISSIONLIST-BUILD (decision 2026-11-19-108, number pending). The mission tracker's `MissionList`
-//! build and the mission numbering, in Off. AI-assisted (Claude Code).
+//! Owner: lane IMPL-MISSIONLIST-BUILD (decision 2026-11-19-108), extended by lane IMPL-MISSION-AND-EQUIP-GAPS
+//! (decision 2026-12-05-108). The mission tracker's `MissionList` build and the mission numbering, in Off.
+//! AI-assisted (Claude Code, Antigravity).
 //!
-//! Coded from NATIVE_MISSION_LIST_BUILD.md alone (analyst lane ANALYST-MISSIONLIST-BUILD, not this thread), with the
-//! hub's three rulings of 2026-11-19 (port Off answers, UNVERIFIED). No native code or analysis output was opened.
-//! **Every rule is UNVERIFIED in the running game.** Reference builds nothing (the C++ has no list).
+//! Coded from `docs/verification/NATIVE_MISSION_LIST_BUILD.md` and `docs/verification/NATIVE_MISSION_AND_EQUIP_GAPS.md`
+//! (section 1) alone, with the hub's three rulings of 2026-11-19 (port Off answers, UNVERIFIED). No native code or
+//! analysis output was opened. **Every rule is UNVERIFIED in the running game.** Reference builds nothing (the C++ has
+//! no list).
 //!
-//! **When** (hub ruling 1): once, at the mission bridge's world set-up, right after the tracker is made and before any
-//! script runs or reads the list. A second build request is `NotYet { NotRead }` ([`SECOND_BUILD`]).
+//! **When** (`NATIVE_MISSION_AND_EQUIP_GAPS.md` section 1.1, UNVERIFIED): `MissionTracker` overrides `Actor.Spawned`,
+//! invoked once per spawned tracker by `World.SpawnActor` (after `InitExecution`, before `PreBeginPlay`). The bridge
+//! runs it once at world set-up; a second build request in one world is `NotYet { NotPorted }` ([`SECOND_BUILD`],
+//! host lifecycle invariant: native `BuildMissionList` does not clear `MissionList` and would insert duplicate records).
 //!
-//! **Which definitions** (hub ruling 2, the port's stand-in for "every `MissionDefinition` in memory"): every export
-//! whose class is exactly `WillowGame.MissionDefinition` (no subclass is declared in the installed packages),
-//! `Default__` objects left out, in every package the store has loaded when the build starts, each loaded there as its
-//! own definition (`DefStore::find`). That load is part of set-up, before any script runs, and counts as a write (the
-//! hub's ruling on review r1 of #496): the equal-key check comes before it, and every `NotYet` after the first load
-//! is marked "stopped after partial writes". A definition the build reads that is still an unloaded handle after that
-//! (a dependency, a chain member, an expansion) is `NotYet { NotRead }` ([`NEEDS_LOAD`]), marked so, before any field
-//! write. A loaded `Dependencies` or `NextMissionInChain` target that is not a `MissionDefinition` is bad data.
+//! **Which definitions** (hub ruling 2; section 1.2, UNVERIFIED): native `BuildMissionList` iterates resident
+//! `MissionDefinition` objects in memory with zero lazy package loads. The port collects every export
+//! whose class is exactly `WillowGame.MissionDefinition`, `Default__` objects left out, in every package the store has
+//! loaded when the build starts, each loaded there as its own definition (`DefStore::find`). That load is part of
+//! set-up, before any script runs, and counts as a write: the equal-key check comes before it, and every `NotYet`
+//! after the first load is marked "stopped after partial writes". A definition the build reads that is still an
+//! unloaded/failed/slotless handle after that (a dependency, a chain member, an expansion) is `NotYet { NotPorted }`
+//! ([`NEEDS_LOAD`], host preload boundary), marked so, before any field write. A loaded `Dependencies` or
+//! `NextMissionInChain` target that is not a `MissionDefinition` is bad data.
 //!
-//! **The order** (hub ruling 3, fitted, not proven: UNVERIFIED): the engine's name-table order is approximated by
-//! first insertion. Each name text gets the index of its first appearance when the loaded packages' name tables are
-//! read in load order, each table in its own order. Names the engine registers itself come before any package name in
-//! the game; the port has no list of them, and none is taken to name a mission. Then the instance number. Two
-//! definitions with the same name and number are `NotYet { NotRead }` ([`TIE`]): where the game's binary search puts
-//! the second was not read.
+//! **The order** (hub ruling 3; section 1.3, UNVERIFIED): native binary search compares object name
+//! `(ComparisonIndex, Number)` and steps left on `<= 0`, inserting equal keys in reverse global object-array visit
+//! order. Because cross-package global object-array slot order is unmodelled in the host, two definitions with the same
+//! name and number refuse with `NotYet { NotPorted }` ([`TIE`]).
 //!
 //! **The build** (section 2), for each definition in list order: `bGameStageLocked` cleared, `MissionNumber` -1,
 //! `GameStage` 0 (on the shared definition objects), then one record (every field zero or None, `Status` 0) with its
-//! `MissionDef`. **The numbering** (section 3) writes `MissionNumber` only.
+//! `MissionDef`. **The numbering** (section 3; section 1.4, UNVERIFIED) writes `MissionNumber` only; when a candidate
+//! dependency in the step-6 reorder pass stands after its mission (`cand > target`, where native executes an
+//! unadjusted-index `insert(target) + remove(cand)` defect), the port refuses with `VmError::Script` ([`EDGE`]) before
+//! any field write.
 //!
 //! **A world without a list:** a tracker class that declares no `MissionList` builds nothing (the installed packages
 //! declare it; invented package sets may not), and the bridge keeps answering `GetAllMissions` with its not-built
@@ -52,15 +58,17 @@ use ow_vm::error::VmError;
 
 /// The record these rules come from.
 pub const RECORD: &str = "docs/verification/NATIVE_MISSION_LIST_BUILD.md";
+/// The analyst record closing all remaining `NotRead` stops in this module (UNVERIFIED in the running game).
+pub const RECORD_GAPS: &str = "docs/verification/NATIVE_MISSION_AND_EQUIP_GAPS.md";
 /// The definition class the build collects.
 pub const DEFINITION_CLASS: &str = "WillowGame.MissionDefinition";
-/// The `NotYet` of a second build in one world.
+/// The `NotYet` (`NotPorted`) of a second build in one world.
 pub const SECOND_BUILD: &str = "a second run of the tracker's list build";
-/// The `NotYet` of a definition that would still need loading after set-up.
+/// The `NotYet` (`NotPorted`) of a definition that would still need loading after set-up.
 pub const NEEDS_LOAD: &str = "a reference the set-up did not load";
-/// The `NotYet` of two definitions with the same name and number.
+/// The `NotYet` (`NotPorted`) of two definitions with the same name and number.
 pub const TIE: &str = "the visit order of equal mission names";
-/// The `NotYet` of the reorder pass's edge (section 3, step 6).
+/// The `VmError::Script` message of the reorder pass's game-defect edge (section 1.4).
 pub const EDGE: &str = "a dependency that stands after its mission in the tracker's reorder pass";
 
 const UNIT: &str = "MissionTracker list build";
@@ -69,21 +77,38 @@ fn bad(message: String) -> VmError {
     VmError::Script { function: UNIT.to_string(), message }
 }
 
-fn field(vm: &Vm, o: ObjRef, name: &str) -> Result<Value, VmError> {
+fn scalar_prop(vm: &Vm, o: ObjRef, name: &str) -> Result<ow_object::ids::PropId, VmError> {
     let class = vm.space.heap.get(o)?.class;
     let p = vm
         .space
         .prop(class, name)
         .ok_or_else(|| bad(format!("{} declares no {name}", ow_attr::eval::class_path(&vm.space, o))))?;
+    let decl = vm
+        .space
+        .classes
+        .decl(p)
+        .ok_or_else(|| bad(format!("{name} has no declaration")))?;
+    if decl.array_dim != 1 {
+        return Err(bad(format!("{name} has array_dim {}, expected scalar (1)", decl.array_dim)));
+    }
+    Ok(p)
+}
+
+fn check_not_skipped(vm: &Vm, o: ObjRef, prop: ow_object::ids::PropId, name: &str) -> Result<(), VmError> {
+    if vm.defs.is_skipped_or_inherited(&vm.space, o, prop) {
+        return Err(NotYet::not_read(format!("{UNIT}: {name} was skipped during decode"), RECORD_GAPS).into());
+    }
+    Ok(())
+}
+
+fn field(vm: &Vm, o: ObjRef, name: &str) -> Result<Value, VmError> {
+    let p = scalar_prop(vm, o, name)?;
+    check_not_skipped(vm, o, p, name)?;
     Ok(vm.space.read(o, PropAddr::scalar(p))?.clone())
 }
 
 fn write(vm: &mut Vm, o: ObjRef, name: &str, v: Value) -> Result<(), VmError> {
-    let class = vm.space.heap.get(o)?.class;
-    let p = vm
-        .space
-        .prop(class, name)
-        .ok_or_else(|| bad(format!("{} declares no {name}", ow_attr::eval::class_path(&vm.space, o))))?;
+    let p = scalar_prop(vm, o, name)?;
     vm.space.write(o, PropAddr::scalar(p), v)?;
     Ok(())
 }
@@ -163,8 +188,12 @@ fn object(v: Value, what: &str) -> Result<Option<ObjRef>, VmError> {
 }
 
 fn loaded(vm: &Vm, o: ObjRef) -> Result<(), VmError> {
-    if vm.defs.is_unloaded(&vm.space, o) {
-        return Err(NotYet::not_read(NEEDS_LOAD, RECORD).into());
+    let obj = vm.space.heap.get(o)?;
+    let slotless_resource = matches!(obj.origin, ow_object::heap::Origin::Resource { .. })
+        && obj.slots.is_empty()
+        && vm.space.classes.get_layout(obj.class).is_some_and(|l| l.slot_count() > 0);
+    if vm.defs.is_unloaded(&vm.space, o) || vm.defs.is_failed(&vm.space, o) || slotless_resource {
+        return Err(NotYet::not_ported(NEEDS_LOAD, RECORD_GAPS).into());
     }
     Ok(())
 }
@@ -338,7 +367,7 @@ fn numbering(vm: &Vm, defs: &[Def]) -> Result<Vec<i32>, VmError> {
                 let pos = |b: &Vec<usize>, x: usize| b.iter().position(|&y| y == x).unwrap_or(usize::MAX);
                 let at_m = pos(bucket, m);
                 if cands.iter().any(|&c| pos(bucket, c) > at_m) {
-                    return Err(NotYet::not_read(EDGE, RECORD).into());
+                    return Err(bad(EDGE.to_string()));
                 }
                 cands.sort_by_key(|&c| pos(bucket, c));
                 bucket.retain(|x| !cands.contains(x));
@@ -417,7 +446,7 @@ fn depends_on(
 /// r1 of #496).
 pub fn build(vm: &mut Vm, tracker: ObjRef, ran: &mut bool) -> Result<(), VmError> {
     if *ran {
-        return Err(NotYet::not_read(SECOND_BUILD, RECORD).into());
+        return Err(NotYet::not_ported(SECOND_BUILD, RECORD_GAPS).into());
     }
     *ran = true;
     // The list's declaration, before anything is loaded.
@@ -427,7 +456,15 @@ pub fn build(vm: &mut Vm, tracker: ObjRef, ran: &mut bool) -> Result<(), VmError
     let Some(p) = vm.space.prop(class, "MissionList") else {
         return Ok(());
     };
-    let PropKind::Array(inner) = vm.space.classes.decl(p).map(|d| d.kind.clone()).ok_or_else(|| bad("MissionList has no declaration".to_string()))? else {
+    let decl = vm
+        .space
+        .classes
+        .decl(p)
+        .ok_or_else(|| bad("MissionList has no declaration".to_string()))?;
+    if decl.array_dim != 1 {
+        return Err(bad(format!("MissionList has array_dim {}, expected scalar (1)", decl.array_dim)));
+    }
+    let PropKind::Array(inner) = decl.kind.clone() else {
         return Err(bad("MissionList is not an array".to_string()));
     };
     let PropKind::Struct(record_ty) = *inner else {
@@ -438,7 +475,7 @@ pub fn build(vm: &mut Vm, tracker: ObjRef, ran: &mut bool) -> Result<(), VmError
     let mut found = dedupe(candidates(vm)?);
     found.sort_by_key(|c| c.key);
     if found.windows(2).any(|w| w[0].key == w[1].key) {
-        return Err(NotYet::not_read(TIE, RECORD).into());
+        return Err(NotYet::not_ported(TIE, RECORD_GAPS).into());
     }
     if found.is_empty() {
         return writes(vm, tracker, &[], &[], &record_zero(vm, record_ty)?, 0).map(|_| ());
@@ -503,14 +540,18 @@ fn writes(
 ) -> Result<(), VmError> {
     let mut records = Vec::with_capacity(defs.len());
     for d in defs {
+        let mut r = zero.clone();
+        let slot = r
+            .struct_mut()
+            .and_then(|s| s.fields.get_mut(def_field))
+            .ok_or_else(|| bad("MissionDef field index out of range on MissionList record".to_string()))?;
+        *slot = Value::Object(Some(d.obj));
+        records.push(r);
+    }
+    for d in defs {
         write(vm, d.obj, "bGameStageLocked", Value::Bool(false))?;
         write(vm, d.obj, "MissionNumber", Value::Int(-1))?;
         write(vm, d.obj, "GameStage", Value::Int(0))?;
-        let mut r = zero.clone();
-        if let Some(s) = r.struct_mut() {
-            s.fields[def_field] = Value::Object(Some(d.obj));
-        }
-        records.push(r);
     }
     write(vm, tracker, "MissionList", Value::array(records))?;
     for (d, n) in defs.iter().zip(numbers) {
@@ -525,7 +566,10 @@ fn record_field(vm: &Vm, v: &Value, name: &str) -> Result<usize, VmError> {
     let missing = || bad(format!("the record struct declares no {name}"));
     let ty = v.as_struct().map(|s| s.ty).ok_or_else(missing)?;
     let id = vm.space.names.find(name).ok_or_else(missing)?;
-    let (index, _) = vm.space.classes.struct_layout(ty).and_then(|l| l.field(id)).ok_or_else(missing)?;
+    let (index, decl) = vm.space.classes.struct_layout(ty).and_then(|l| l.field(id)).ok_or_else(missing)?;
+    if decl.array_dim != 1 {
+        return Err(bad(format!("the record struct field {name} has array_dim {}, expected scalar (1)", decl.array_dim)));
+    }
     usize::try_from(index).map_err(|_| missing())
 }
 

@@ -108,7 +108,7 @@ returns the stored `GameStage`. The Fire mission has `GameStageRegion = GD_GameS
 2. Playthrough 3 (UVHM): the stage is a player-level-based value of at least 50 (overpower-aware; not read in detail).
 3. Otherwise the table is the region's `DlcExpansion` table if it has one, else `GlobalsDefinition.RegionBalanceData`
    (entry chosen by playthrough index, clamped to the table), whose `BalanceDefinitions` are searched in order for the
-   region.
+   region. (**Read since (2026-12-05, decision `2026-12-05-118`):** [NATIVE_GAMEPLAY_BALANCE_SKILLS_AND_VM_GAPS.md](NATIVE_GAMEPLAY_BALANCE_SKILLS_AND_VM_GAPS.md) section 2.3 confirms the DLC table is `DownloadableExpansionDefinition.RegionBalanceData`, with the same `PlayThroughData` layout and the playthrough index clamped against `GlobalsDefinition.RegionBalanceData.Num() - 1`, `UNVERIFIED` in game.)
 4. **Stored stage first.** If the local player controller already holds a stage for this region and this playthrough,
    that stage is returned unchanged. A computed stage is stored on the player controller, so a region's stage is
    **fixed per player and playthrough by the first time it is asked** (`AWillowPlayerController.ResetGameStageForRegion`
@@ -171,7 +171,10 @@ R(n)  = max(0, trunc(f(n)) - trunc(f(1)))           trunc(f(1)) = trunc(499.8) =
 
 The level is passed to the formula through a global attribute slot (`Attribute_ExperienceLevelForExpPointCalculation`
 is a `GlobalAttributeValueResolver` reading slot 0, which the routine sets to `n`); the level-1 value is cached and
-refreshed when the globals change. Values: R(2) 358, R(3) 1,241, R(5) 5,376, R(8) 20,208, R(9) 28,126, R(46) 2,715,586
+refreshed when the globals change. (**Read since (2026-12-05, decision `2026-12-05-118`):**
+[NATIVE_GAMEPLAY_BALANCE_SKILLS_AND_VM_GAPS.md](NATIVE_GAMEPLAY_BALANCE_SKILLS_AND_VM_GAPS.md) section 2.2 confirms the
+routine evaluates the full `GlobalsDefinition.ExpPointsRequiredForLevel` `AttributeInitializationData` against
+`WorldInfo`, and subtracts/clamps by cached level-1 only when cached level-1 `> 0`, `UNVERIFIED` in game.) Values: R(2) 358, R(3) 1,241, R(5) 5,376, R(8) 20,208, R(9) 28,126, R(46) 2,715,586
 (the one real-game threshold the host already cites; it matches).
 
 **Level cap.** `WillowPlayerController.GetMaxExpLevel` = 50, plus each licensed level-cap DLC's increment, clamped to

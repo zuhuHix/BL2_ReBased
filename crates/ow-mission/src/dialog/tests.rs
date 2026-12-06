@@ -88,6 +88,7 @@ impl Pkg {
 
         let tag = t.class("GearboxDialogEventTag", object);
         t.prop("Object", tag, "Priority", 0, object);
+        t.prop("Object", tag, "ParentTag", 0, tag);
         for b in [
             "bIsEchoEvent",
             "bDoesNotOverrideSamePriority",
@@ -1467,4 +1468,842 @@ fn a_dialog_error_keeps_its_kind_in_the_kernel() {
     assert!(matches!(e, BehaviorError::Vm(VmError::StepLimit)));
     let e: BehaviorError = DialogError::Unresolved(None).into();
     assert_eq!(e.to_string(), "dialog: unresolved object reference");
+}
+
+// ===============================================================================================================
+// IMPL-DIALOG-GROUP-TRIGGER-OFF tests (NATIVE_SKILL_EVENT_DISPATCH_AND_STATUS_CLEAR.md §3;
+// NATIVE_GUN_SHOTS_AND_DIALOG_GROUP.md §§5-6, §8; UNVERIFIED)
+// ===============================================================================================================
+
+fn hierarchy_fixture(mode: ParityMode) -> (PathBuf, Vm, DialogSystem, Rc<RefCell<Vec<(Line, String)>>>, [i32; 8], PackageId) {
+    let mut k = Pkg::new();
+    let p_low = k.add(k.object, "P_Low", 0, &[]);
+    let marcus_tag = k.add(k.object, "Tag_Marcus", 0, &[]);
+    let ak_a = k.add(k.object, "Ak_A", 0, &[]);
+    let ak_b = k.add(k.object, "Ak_B", 0, &[]);
+    let ak_c = k.add(k.object, "Ak_C", 0, &[]);
+
+    let act_a = k.talk_act("Act_A", &[(marcus_tag, ak_a)], 0.0, vec![]);
+    let act_b = k.talk_act("Act_B", &[(marcus_tag, ak_b)], 0.0, vec![]);
+    let act_c = k.talk_act("Act_C", &[(marcus_tag, ak_c)], 0.0, vec![]);
+
+    let tag_grand = k.tag_object("Tag_GrandParent", p_low, &[]);
+    let p_tag1 = k.t.p.object_tag("Priority", p_low);
+    let par_tag1 = k.t.p.object_tag("ParentTag", tag_grand);
+    let tag_parent = k.add(k.tag, "Tag_Parent", 0, &[p_tag1, par_tag1]);
+    let p_tag2 = k.t.p.object_tag("Priority", p_low);
+    let par_tag2 = k.t.p.object_tag("ParentTag", tag_parent);
+    let tag_child = k.add(k.tag, "Tag_Child", 0, &[p_tag2, par_tag2]);
+
+    // Group 1: two enabled exact matches for Tag_Child -> Off picks first (Act_A); Reference picks last (Act_B).
+    let g_dup_exact = k.group_object(
+        k.group,
+        "Group_DupExact",
+        &[
+            Event { tag: tag_child, enabled: true, action: act_a },
+            Event { tag: tag_child, enabled: true, action: act_b },
+        ],
+        vec![],
+    );
+    // Group 2: ancestor, then exact, then ancestor -> Off picks exact (Act_B) even though ancestor Act_C comes after.
+    let g_exact_beats_ancestor = k.group_object(
+        k.group,
+        "Group_ExactBeatsAncestor",
+        &[
+            Event { tag: tag_parent, enabled: true, action: act_a },
+            Event { tag: tag_child, enabled: true, action: act_b },
+            Event { tag: tag_parent, enabled: true, action: act_c },
+        ],
+        vec![],
+    );
+    // Group 3: only ancestors (grandparent, parent1, parent2) -> Off picks last enabled ancestor (Act_C); Reference misses.
+    let g_ancestors_only = k.group_object(
+        k.group,
+        "Group_AncestorsOnly",
+        &[
+            Event { tag: tag_grand, enabled: true, action: act_a },
+            Event { tag: tag_parent, enabled: true, action: act_b },
+            Event { tag: tag_parent, enabled: true, action: act_c },
+        ],
+        vec![],
+    );
+    // Group 4: disabled exact match followed by enabled ancestor -> Off skips disabled exact and picks ancestor (Act_B).
+    let g_disabled_exact = k.group_object(
+        k.group,
+        "Group_DisabledExact",
+        &[
+            Event { tag: tag_child, enabled: false, action: act_a },
+            Event { tag: tag_parent, enabled: true, action: act_b },
+        ],
+        vec![],
+    );
+
+    let bytes = k.t.build();
+    let dir = std::env::temp_dir().join(format!(
+        "ow_dialog_group_hier_{}_{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let defs = DefStore::from_synthetic(&dir, &[("DialogPkg.upk", bytes.as_slice())], IdentityPolicy::FirstInScanOrder, mode).unwrap();
+    let mut vm = Vm::new(ObjectSpace::new(), defs, Rc::new(AttributeSystem::new_empty()), mode);
+    let pkg = {
+        let (code, store) = vm.defs.code_mut();
+        code.package(store, PACKAGE).unwrap()
+    };
+    let mut d = DialogSystem::new(Some(pkg));
+    let lines = Rc::new(RefCell::new(Vec::new()));
+    let sink = lines.clone();
+    d.on_line = Some(Box::new(move |line, outcome| {
+        sink.borrow_mut().push((line.clone(), outcome.to_string()));
+    }));
+    let marcus_path = vm.defs.packages().get(pkg).path_of(marcus_tag).unwrap();
+    d.register_talker(&marcus_path, None);
+    d.set_test_line_length(1.0);
+    let ids = [tag_child, g_dup_exact, g_exact_beats_ancestor, g_ancestors_only, g_disabled_exact, act_a, act_b, act_c];
+    (dir, vm, d, lines, ids, pkg)
+}
+
+#[test]
+fn off_exact_match_first_and_ancestor_match_last_vs_reference_last_match() {
+    // 1. ParityMode::Off: first exact wins; exact beats later ancestor; last ancestor wins when no exact; disabled exact skipped.
+    let (dir_off, mut vm_off, mut d_off, lines_off, ids, pkg_off) = hierarchy_fixture(ParityMode::Off);
+    let [tag_child, g_dup, g_exact_vs_anc, g_anc_only, g_dis_exact, act_a, act_b, act_c] = ids;
+    let val = |vm: &mut Vm, idx: i32| Value::Object(vm.defs.resolve_ref(&mut vm.space, pkg_off, idx).unwrap());
+    let path = |vm: &Vm, idx: i32| vm.defs.packages().get(pkg_off).path_of(idx).unwrap();
+    let tag_v = val(&mut vm_off, tag_child);
+
+    let g1 = val(&mut vm_off, g_dup);
+    d_off.trigger_group_event(&mut vm_off, &g1, &tag_v, Handle::default()).unwrap();
+    assert_eq!(lines_off.borrow().last().unwrap().0.talk_act, path(&vm_off, act_a), "Off: first enabled exact wins");
+
+    d_off.tick(2.0);
+    let g2 = val(&mut vm_off, g_exact_vs_anc);
+    d_off.trigger_group_event(&mut vm_off, &g2, &tag_v, Handle::default()).unwrap();
+    assert_eq!(lines_off.borrow().last().unwrap().0.talk_act, path(&vm_off, act_b), "Off: exact beats later ancestor");
+
+    d_off.tick(2.0);
+    let g3 = val(&mut vm_off, g_anc_only);
+    d_off.trigger_group_event(&mut vm_off, &g3, &tag_v, Handle::default()).unwrap();
+    assert_eq!(lines_off.borrow().last().unwrap().0.talk_act, path(&vm_off, act_c), "Off: last enabled ancestor wins");
+
+    d_off.tick(2.0);
+    let g4 = val(&mut vm_off, g_dis_exact);
+    d_off.trigger_group_event(&mut vm_off, &g4, &tag_v, Handle::default()).unwrap();
+    assert_eq!(lines_off.borrow().last().unwrap().0.talk_act, path(&vm_off, act_b), "Off: disabled exact skipped");
+    let _ = std::fs::remove_dir_all(&dir_off);
+
+    // 2. ParityMode::Reference: byte-for-byte src/dialog.cpp (last enabled exact match wins; ancestors do NOT match).
+    let (dir_ref, mut vm_ref, mut d_ref, lines_ref, ids_r, pkg_ref) = hierarchy_fixture(ParityMode::Reference);
+    let [tag_child_r, g_dup_r, _, g_anc_only_r, _, _, act_b_r, _] = ids_r;
+    let val_r = |vm: &mut Vm, idx: i32| Value::Object(vm.defs.resolve_ref(&mut vm.space, pkg_ref, idx).unwrap());
+    let path_r = |vm: &Vm, idx: i32| vm.defs.packages().get(pkg_ref).path_of(idx).unwrap();
+    let tag_vr = val_r(&mut vm_ref, tag_child_r);
+
+    let g1_r = val_r(&mut vm_ref, g_dup_r);
+    d_ref.trigger_group_event(&mut vm_ref, &g1_r, &tag_vr, Handle::default()).unwrap();
+    assert_eq!(lines_ref.borrow().last().unwrap().0.talk_act, path_r(&vm_ref, act_b_r), "Reference: last enabled exact wins");
+
+    d_ref.tick(2.0);
+    let g3_r = val_r(&mut vm_ref, g_anc_only_r);
+    let h_miss = d_ref.trigger_group_event(&mut vm_ref, &g3_r, &tag_vr, Handle::default()).unwrap();
+    assert_eq!(h_miss.index(), -1, "Reference: ParentTag ancestor does not match");
+    let _ = std::fs::remove_dir_all(&dir_ref);
+}
+
+#[test]
+fn off_event_data_pool_use_count_20bit_wrap_and_reuse_and_no_audio_activate_output() {
+    // Off pool semantics: fresh entry starts at UseCount 0; reuse increments modulo 2^20; Reuse preserves identity;
+    // no audio device still runs ActivateOutput(0) returning handle with is_active=false and does not record once-per-session.
+    let (mut f, mut d) = fx(ParityMode::Off);
+    marcus(&f, &mut d);
+    d.set_test_line_length(1.0);
+    let g = f.value(f.ids.group);
+    let t_low = f.value(f.ids.tag_low);
+    let t_high = f.value(f.ids.tag_high);
+    let t_once = f.value(f.ids.tag_once);
+
+    // Null group or null tag -> Handle::default(), pool untouched.
+    assert_eq!(d.trigger_group_event(&mut f.vm, &Value::Object(None), &t_low, Handle::default()).unwrap(), Handle::default());
+    assert_eq!(d.trigger_group_event(&mut f.vm, &g, &Value::Object(None), Handle::default()).unwrap(), Handle::default());
+    assert_eq!(d.pool_len(), 0);
+
+    // First fresh slot: index 0, use_count == 0.
+    let h0 = d.trigger_group_event(&mut f.vm, &g, &t_low, Handle::default()).unwrap();
+    assert_eq!(h0.index(), 0);
+    assert_eq!(h0.use_count(), 0);
+    assert_eq!(d.pool_len(), 1);
+    assert!(d.is_active(h0));
+
+    // While slot 0 is active, higher-priority event allocates slot 1 (use_count == 0) and interrupts slot 0.
+    let h1 = d.trigger_group_event(&mut f.vm, &g, &t_high, Handle::default()).unwrap();
+    assert_eq!(h1.index(), 1);
+    assert_eq!(h1.use_count(), 0);
+    assert_eq!(d.pool_len(), 2);
+
+    // Slot 0 is now inactive -> next trigger reuses slot 0 with use_count == 1.
+    d.tick(2.0);
+    let h2 = d.trigger_group_event(&mut f.vm, &g, &t_low, Handle::default()).unwrap();
+    assert_eq!(h2.index(), 0);
+    assert_eq!(h2.use_count(), 1);
+    assert_eq!(d.pool_len(), 2);
+
+    // 20-bit wrap: UseCount == 1_048_575 wraps to 0 on next reuse (tick past test_length + OutputDelay).
+    d.tick(2.0);
+    d.tick(1.0);
+    d.set_pool_use_count(0, USE_COUNT_MASK);
+    let h_wrap = d.trigger_group_event(&mut f.vm, &g, &t_low, Handle::default()).unwrap();
+    assert_eq!(h_wrap.index(), 0);
+    assert_eq!(h_wrap.use_count(), 0);
+
+    // Explicit Reuse preserves handle identity without allocating another slot.
+    let h_reuse = d.trigger_group_event(&mut f.vm, &g, &t_high, h_wrap).unwrap();
+    assert_eq!(h_reuse, h_wrap);
+    assert_eq!(d.pool_len(), 2);
+
+    // Without audio device: ActivateOutput(0) returns a valid handle, leaves is_active == false, and does NOT record bOncePerSession.
+    let (mut f_no_audio, mut d_no_audio) = fx(ParityMode::Off);
+    marcus(&f_no_audio, &mut d_no_audio);
+    let g_na = f_no_audio.value(f_no_audio.ids.group);
+    let t_once_na = f_no_audio.value(f_no_audio.ids.tag_once);
+    let h_na = d_no_audio.trigger_group_event(&mut f_no_audio.vm, &g_na, &t_once_na, Handle::default()).unwrap();
+    assert!(h_na.index() >= 0);
+    assert!(!d_no_audio.is_active(h_na));
+    // Triggering bOncePerSession again AFTER adding audio device still plays because no-audio run did NOT mark it played!
+    d_no_audio.set_test_line_length(1.0);
+    let h_played = d_no_audio.trigger_group_event(&mut f_no_audio.vm, &g_na, &t_once_na, Handle::default()).unwrap();
+    assert!(d_no_audio.is_active(h_played));
+    let _ = t_once;
+
+    // ParityMode::Reference invariance: fresh entry starts at use_count == 1 (src/dialog.cpp).
+    let (mut f_ref, mut d_ref) = fx(ParityMode::Reference);
+    marcus(&f_ref, &mut d_ref);
+    d_ref.set_test_line_length(1.0);
+    let g_r = f_ref.value(f_ref.ids.group);
+    let t_r = f_ref.value(f_ref.ids.tag_low);
+    let h_r = d_ref.trigger_group_event(&mut f_ref.vm, &g_r, &t_r, Handle::default()).unwrap();
+    assert_eq!(h_r.index(), 0);
+    assert_eq!(h_r.use_count(), 1);
+}
+
+#[test]
+fn native_trigger_group_event_off_preflight_gates_and_strict_match_refusal_and_reference_unbound() {
+    use ow_core::{Missing, ObjectPath};
+    use ow_vm::api::FunctionDecl;
+
+    let build_vm = |mode: ParityMode| {
+        let mut vm = Vm::new(ObjectSpace::new(), DefStore::new_empty(), Rc::new(AttributeSystem::new_empty()), mode);
+        let obj = vm.space.classes.define("Core.Object", None, vec![]).unwrap();
+        let o = PropKind::Object { class: obj };
+        let nm_names = ["NM_Standalone", "NM_DedicatedServer", "NM_ListenServer", "NM_Client"]
+            .map(|n| vm.space.names.intern(n))
+            .to_vec();
+        let nm_enum = vm.space.classes.define_enum("Engine.WorldInfo.ENetMode", nm_names).unwrap();
+
+        let gi_props = vec![PropertyDecl::new(vm.space.names.intern("NumPlayers"), PropKind::Int)];
+        let gi = vm.space.classes.define("WillowGame.WillowGameInfo", Some(obj), gi_props).unwrap();
+        let wi_props = vec![
+            PropertyDecl::new(vm.space.names.intern("Game"), o.clone()),
+            PropertyDecl::new(vm.space.names.intern("NetMode"), PropKind::Byte { enum_: Some(nm_enum) }),
+        ];
+        let wi = vm.space.classes.define("Engine.WorldInfo", Some(obj), wi_props).unwrap();
+
+        let mgr_props = vec![PropertyDecl::new(vm.space.names.intern("WorldInfo"), o.clone())];
+        let gdm = vm.space.classes.define("GearboxFramework.GearboxDialogManager", Some(obj), mgr_props).unwrap();
+        let wdm = vm.space.classes.define("WillowGame.WillowDialogManager", Some(gdm), vec![]).unwrap();
+
+        let tag_props = vec![
+            PropertyDecl::new(vm.space.names.intern("bSoundEffect"), PropKind::Bool),
+            PropertyDecl::new(vm.space.names.intern("ParentTag"), o.clone()),
+        ];
+        let g_tag = vm.space.classes.define("GearboxFramework.GearboxDialogEventTag", Some(obj), tag_props).unwrap();
+        let w_tag_props = vec![
+            PropertyDecl::new(vm.space.names.intern("bOncePerSession"), PropKind::Bool),
+            PropertyDecl::new(vm.space.names.intern("bMultiplayerOnly"), PropKind::Bool),
+        ];
+        let w_tag = vm.space.classes.define("WillowGame.WillowDialogEventTag", Some(g_tag), w_tag_props).unwrap();
+
+        let ev_fields = vec![
+            PropertyDecl::new(vm.space.names.intern("Tag"), o.clone()),
+            PropertyDecl::new(vm.space.names.intern("bEnabled"), PropKind::Bool),
+        ];
+        let ev_sid = vm.space.classes.define_struct("GearboxFramework.GearboxDialogGroup.DialogEvent", None, ev_fields).unwrap();
+        let grp_props = vec![
+            PropertyDecl::new(vm.space.names.intern("SharedDialogEvent"), o.clone()),
+            PropertyDecl::new(vm.space.names.intern("DialogEvents"), PropKind::Array(Box::new(PropKind::Struct(ev_sid)))),
+        ];
+        let grp = vm.space.classes.define("GearboxFramework.GearboxDialogGroup", Some(obj), grp_props).unwrap();
+
+        // Bad array_dim != 1 group class for strict scalar preflight check.
+        let bad_grp_props = vec![
+            PropertyDecl::new(vm.space.names.intern("SharedDialogEvent"), o.clone()).with_array_dim(2),
+            PropertyDecl::new(vm.space.names.intern("DialogEvents"), PropKind::Array(Box::new(PropKind::Struct(ev_sid)))),
+        ];
+        let bad_grp = vm.space.classes.define("Test.BadSharedEventGroup", Some(obj), bad_grp_props).unwrap();
+
+        // Bad DialogEvents kind group class for step-3 schema preflight check before step 4/5 short-circuits.
+        let bad_ev_props = vec![
+            PropertyDecl::new(vm.space.names.intern("SharedDialogEvent"), o.clone()),
+            PropertyDecl::new(vm.space.names.intern("DialogEvents"), PropKind::Int),
+        ];
+        let bad_ev_grp = vm.space.classes.define("Test.BadDialogEventsGroup", Some(obj), bad_ev_props).unwrap();
+
+        let mk_fn = |vm: &mut Vm, path: &str, owner| {
+            let params = ["Arg0", "Arg1", "Arg2", "Arg3", "Arg4", "Arg5"]
+                .iter()
+                .map(|n| PropertyDecl::new(vm.space.names.intern(n), o.clone()))
+                .collect();
+            let d = FunctionDecl::native(ObjectPath::parse(path).unwrap(), path)
+                .with_owner(owner)
+                .with_params(params)
+                .with_result(PropertyDecl::new(vm.space.names.intern("ReturnValue"), o.clone()));
+            vm.declare_function(d).unwrap()
+        };
+        let f_g = mk_fn(&mut vm, TRIGGER_GROUP_EVENT_GEARBOX, gdm);
+        let f_w = mk_fn(&mut vm, TRIGGER_GROUP_EVENT_WILLOW, wdm);
+        register_trigger_group_event(&mut vm).unwrap();
+        (vm, wi, gi, wdm, w_tag, grp, bad_grp, bad_ev_grp, ev_sid, f_g, f_w)
+    };
+
+    // 1. ParityMode::Reference binds nothing.
+    let (vm_ref, _, _, _, _, _, _, _, _, fg_r, fw_r) = build_vm(ParityMode::Reference);
+    assert!(!vm_ref.is_bound(fg_r));
+    assert!(!vm_ref.is_bound(fw_r));
+
+    // 2. ParityMode::Off binds both and enforces strict preflight & gates.
+    let (mut vm, wi_c, gi_c, wdm_c, w_tag_c, grp_c, bad_grp_c, bad_ev_grp_c, ev_sid, f_g, f_w) =
+        build_vm(ParityMode::Off);
+    assert!(vm.is_bound(f_g));
+    assert!(vm.is_bound(f_w));
+
+    let set_p = |vm: &mut Vm, o: ObjRef, name: &str, v: Value| {
+        let c = vm.space.heap.get(o).unwrap().class;
+        let p = vm.space.prop(c, name).unwrap();
+        vm.space.write(o, PropAddr::scalar(p), v).unwrap();
+    };
+    let marks = |vm: &Vm| {
+        (vm.space.heap.committed_writes(), vm.defs.load_transitions(), vm.class_code_loads(), vm.rng.draws(), vm.space.names.len())
+    };
+    let ev = |tag: Option<ObjRef>, enabled: bool| Value::structure(ev_sid, vec![Value::Object(tag), Value::Bool(enabled)]);
+
+    let gi = vm.space.alloc(gi_c, "GI", None, Origin::Runtime).unwrap();
+    set_p(&mut vm, gi, "NumPlayers", Value::Int(1));
+    let wi = vm.space.alloc(wi_c, "WI", None, Origin::Runtime).unwrap();
+    set_p(&mut vm, wi, "Game", Value::Object(Some(gi)));
+    set_p(&mut vm, wi, "NetMode", Value::Byte(0)); // NM_Standalone
+    let mgr = vm.space.alloc(wdm_c, "Mgr", None, Origin::Runtime).unwrap();
+    set_p(&mut vm, mgr, "WorldInfo", Value::Object(Some(wi)));
+
+    let tag_parent = vm.space.alloc(w_tag_c, "TagParent", None, Origin::Runtime).unwrap();
+    let tag_child = vm.space.alloc(w_tag_c, "TagChild", None, Origin::Runtime).unwrap();
+    set_p(&mut vm, tag_child, "ParentTag", Value::Object(Some(tag_parent)));
+    let grp = vm.space.alloc(grp_c, "Grp", None, Origin::Runtime).unwrap();
+
+    // Null group / null tag -> None, zero side effects.
+    let m0 = marks(&vm);
+    assert_eq!(vm.call(f_w, Some(mgr), vec![Value::Object(None), Value::Object(Some(tag_child))]).unwrap().ret, Value::Object(None));
+    assert_eq!(vm.call(f_w, Some(mgr), vec![Value::Object(Some(grp)), Value::Object(None)]).unwrap().ret, Value::Object(None));
+    assert_eq!(marks(&vm), m0);
+
+    // bMultiplayerOnly with NumPlayers == 1 -> None, zero side effects.
+    set_p(&mut vm, tag_child, "bMultiplayerOnly", Value::Bool(true));
+    let m1 = marks(&vm);
+    assert_eq!(vm.call(f_w, Some(mgr), vec![Value::Object(Some(grp)), Value::Object(Some(tag_child))]).unwrap().ret, Value::Object(None));
+    assert_eq!(marks(&vm), m1);
+    set_p(&mut vm, tag_child, "bMultiplayerOnly", Value::Bool(false));
+
+    // bOncePerSession -> NotRead, zero side effects.
+    set_p(&mut vm, tag_child, "bOncePerSession", Value::Bool(true));
+    let m2 = marks(&vm);
+    let err = vm.call(f_w, Some(mgr), vec![Value::Object(Some(grp)), Value::Object(Some(tag_child))]).unwrap_err();
+    assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead && n.what == ONCE_PER_SESSION_LIST), "{err:?}");
+    assert_eq!(marks(&vm), m2);
+    set_p(&mut vm, tag_child, "bOncePerSession", Value::Bool(false));
+
+    // NM_Client with !bSoundEffect -> None, zero side effects.
+    set_p(&mut vm, grp, "DialogEvents", Value::array(vec![ev(Some(tag_child), true)]));
+    set_p(&mut vm, wi, "NetMode", Value::Byte(3)); // NM_Client
+    let m3 = marks(&vm);
+    assert_eq!(vm.call(f_w, Some(mgr), vec![Value::Object(Some(grp)), Value::Object(Some(tag_child))]).unwrap().ret, Value::Object(None));
+    assert_eq!(marks(&vm), m3);
+    set_p(&mut vm, wi, "NetMode", Value::Byte(0));
+
+    // Disabled match only -> None, zero side effects.
+    set_p(&mut vm, grp, "DialogEvents", Value::array(vec![ev(Some(tag_child), false)]));
+    let m4 = marks(&vm);
+    assert_eq!(vm.call(f_w, Some(mgr), vec![Value::Object(Some(grp)), Value::Object(Some(tag_child))]).unwrap().ret, Value::Object(None));
+    assert_eq!(marks(&vm), m4);
+
+    // Exact-first / ancestor-last matching via find_event_match_off + strict NotPorted on match even with template chatter opt-in ON!
+    set_p(&mut vm, grp, "DialogEvents", Value::array(vec![
+        ev(Some(tag_parent), true),
+        ev(Some(tag_child), true),
+        ev(Some(tag_parent), true),
+    ]));
+    assert_eq!(find_event_match_off(&vm, grp, tag_child).unwrap(), Some(1), "exact index 1 beats later ancestor index 2");
+    set_p(&mut vm, grp, "DialogEvents", Value::array(vec![
+        ev(Some(tag_parent), true),
+        ev(Some(tag_child), false),
+        ev(Some(tag_parent), true),
+    ]));
+    assert_eq!(find_event_match_off(&vm, grp, tag_child).unwrap(), Some(2), "last enabled ancestor index 2 wins");
+
+    // Enabling template chatter stand-in must NOT relax general TriggerGroupEvent!
+    ow_combat::dialog_templates::enable_headless_template_dialog_chatter(&mut vm).unwrap();
+    let m5 = marks(&vm);
+    let err_live = vm.call(f_w, Some(mgr), vec![Value::Object(Some(grp)), Value::Object(Some(tag_child))]).unwrap_err();
+    assert!(matches!(err_live, VmError::NotYet(ref n) if n.missing == Missing::NotPorted && n.what == LIVE_GROUP_EVENT_MATCH), "{err_live:?}");
+    assert_eq!(marks(&vm), m5);
+
+    // Residency & array_dim != 1 & ParentTag cycle rejections (zero side effects).
+    let cold_grp = vm.space.alloc_stand_in(grp_c, "ColdGrp", Origin::Default { class: grp_c }).unwrap();
+    let bad_grp = vm.space.alloc(bad_grp_c, "BadGrp", None, Origin::Runtime).unwrap();
+    let m6 = marks(&vm);
+    let err_cold = vm.call(f_w, Some(mgr), vec![Value::Object(Some(cold_grp)), Value::Object(Some(tag_child))]).unwrap_err();
+    assert!(matches!(err_cold, VmError::NotYet(ref n) if n.missing == Missing::NotRead), "{err_cold:?}");
+    let err_dim = vm.call(f_w, Some(mgr), vec![Value::Object(Some(bad_grp)), Value::Object(Some(tag_child))]).unwrap_err();
+    assert!(matches!(err_dim, VmError::Script { .. }), "{err_dim:?}");
+    assert_eq!(marks(&vm), m6);
+
+    // ParentTag cycle -> VmError::Script, zero side effects.
+    set_p(&mut vm, tag_parent, "ParentTag", Value::Object(Some(tag_child)));
+    let m7 = marks(&vm);
+    let err_cyc = find_event_match_off(&vm, grp, tag_child).unwrap_err();
+    assert!(matches!(err_cyc, VmError::Script { .. }), "{err_cyc:?}");
+    assert_eq!(marks(&vm), m7);
+
+    // Step-3 DialogEvents schema preflight catches malformed DialogEvents BEFORE bMultiplayerOnly / NM_Client short-circuits!
+    set_p(&mut vm, tag_parent, "ParentTag", Value::Object(None));
+    set_p(&mut vm, tag_child, "bMultiplayerOnly", Value::Bool(true));
+    let bad_ev_grp = vm.space.alloc(bad_ev_grp_c, "BadEvGrp", None, Origin::Runtime).unwrap();
+    let m8 = marks(&vm);
+    let err_ev = vm.call(f_w, Some(mgr), vec![Value::Object(Some(bad_ev_grp)), Value::Object(Some(tag_child))]).unwrap_err();
+    assert!(matches!(err_ev, VmError::Script { .. }), "{err_ev:?}");
+    assert_eq!(marks(&vm), m8);
+}
+
+/// Skipped-on-decode properties (direct `bMultiplayerOnly`, nested `DialogEvents` element field, and inherited
+/// archetype `ParentTag`) refuse write-free with `NotYet { NotRead }` in `TriggerGroupEvent` / `find_event_match_off`.
+#[test]
+fn off_trigger_group_event_refuses_skipped_properties_write_free() {
+    use ow_core::{Missing, ObjectPath};
+    use ow_defs::identity::IdentityPolicy;
+    use ow_package::testkit::reflect::{toy_array_of, toy_struct};
+    use ow_package::testkit::script::{FunctionSpec, Param, ScriptToy};
+    use ow_package::testkit::{Export, ints};
+
+    const IMP: [&str; 9] = [
+        "Class",
+        "Function",
+        "ScriptStruct",
+        "ObjectProperty",
+        "BoolProperty",
+        "IntProperty",
+        "FloatProperty",
+        "StructProperty",
+        "ArrayProperty",
+    ];
+    const NATIVE_F: u32 = 0x400 | 0x20000;
+
+    let mut gb = ScriptToy::with_imports(&IMP);
+    let obj = gb.class("Object", 0);
+    let tag_c = gb.class("GearboxDialogEventTag", obj);
+    gb.prop("Bool", tag_c, "bSoundEffect", 0, 0);
+    gb.prop("Object", tag_c, "ParentTag", 0, tag_c);
+    let grp_c = gb.class("GearboxDialogGroup", obj);
+    gb.prop("Object", grp_c, "SharedDialogEvent", 0, obj);
+    let ev_s = toy_struct(&mut gb, grp_c, "DialogEvent", None);
+    gb.prop("Object", ev_s, "Tag", 0, tag_c);
+    gb.prop("Bool", ev_s, "bEnabled", 0, 0);
+    toy_array_of(&mut gb, grp_c, "DialogEvents", "Struct", ev_s);
+    let mgr_c = gb.class("GearboxDialogManager", obj);
+    gb.function(
+        mgr_c,
+        "TriggerGroupEvent",
+        &[
+            Param { type_ref: grp_c, ..Param::new("Object", "Arg0") },
+            Param { type_ref: tag_c, ..Param::new("Object", "Arg1") },
+        ],
+        Some(("Object", obj)),
+        &[],
+        &FunctionSpec::new(NATIVE_F, "TriggerGroupEvent"),
+        |_| None,
+    );
+    let gb_bytes = gb.build();
+
+    let mut wg = ScriptToy::with_imports(&IMP);
+    let gb_pkg = wg.p.add_import("Core", "Package", 0, "GearboxFramework");
+    let tag_imp = wg.p.add_import("Core", "Class", gb_pkg, "GearboxDialogEventTag");
+    let grp_imp = wg.p.add_import("Core", "Class", gb_pkg, "GearboxDialogGroup");
+    let mgr_imp = wg.p.add_import("Core", "Class", gb_pkg, "GearboxDialogManager");
+    let w_tag = wg.class("WillowDialogEventTag", tag_imp);
+    wg.prop("Bool", w_tag, "bOncePerSession", 0, 0);
+    wg.prop("Bool", w_tag, "bMultiplayerOnly", 0, 0);
+    let _ = wg.class("WillowDialogManager", mgr_imp);
+
+    // 1. Direct skip on bMultiplayerOnly (FloatProperty for BoolProperty).
+    let mut t_mp = ints(&[0]);
+    t_mp.extend(wg.p.tag("bMultiplayerOnly", "FloatProperty", &1.0f32.to_le_bytes()));
+    t_mp.extend_from_slice(&wg.none);
+    wg.p.add_export(w_tag, "TagSkippedMp", t_mp);
+
+    // 2. Inherited archetype skip on ParentTag (IntProperty for ObjectProperty).
+    let mut t_arch = ints(&[0]);
+    t_arch.extend(wg.p.tag("ParentTag", "IntProperty", &7i32.to_le_bytes()));
+    t_arch.extend_from_slice(&wg.none);
+    let arch = wg.p.add_export(w_tag, "TagArchSkippedParent", t_arch);
+    let mut t_child = ints(&[0]);
+    t_child.extend_from_slice(&wg.none);
+    let mut t_child_exp = Export::new(w_tag, "TagChildInheritParent", t_child);
+    t_child_exp.archetype = arch;
+    wg.p.add_export_with(t_child_exp);
+
+    // 3. Direct skip on Group.DialogEvents (IntProperty for ArrayProperty).
+    let mut g_skip = ints(&[0]);
+    g_skip.extend(wg.p.tag("DialogEvents", "IntProperty", &1i32.to_le_bytes()));
+    g_skip.extend_from_slice(&wg.none);
+    wg.p.add_export(grp_imp, "GrpSkippedEvents", g_skip);
+
+    let wg_bytes = wg.build();
+    let dir = std::env::temp_dir().join(format!("ow-mission-dialog-skip-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let defs = DefStore::from_synthetic(
+        &dir,
+        &[("GearboxFramework.upk", gb_bytes.as_slice()), ("WillowGame.upk", wg_bytes.as_slice())],
+        IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+    )
+    .unwrap();
+    let mut vm = Vm::new(ObjectSpace::new(), defs, Rc::new(AttributeSystem::new_empty()), ParityMode::Off);
+    for c in ["GearboxFramework.GearboxDialogGroup", "WillowGame.WillowDialogEventTag", "WillowGame.WillowDialogManager"] {
+        vm.find_class(c).unwrap();
+    }
+    register_trigger_group_event(&mut vm).unwrap();
+    let f = vm.find_function(TRIGGER_GROUP_EVENT_GEARBOX).unwrap();
+    let mgr_cls = vm.find_class("WillowGame.WillowDialogManager").unwrap();
+    let grp_cls = vm.find_class("GearboxFramework.GearboxDialogGroup").unwrap();
+    let wtag_cls = vm.find_class("WillowGame.WillowDialogEventTag").unwrap();
+    let mgr = vm.space.alloc(mgr_cls, "Mgr", None, Origin::Runtime).unwrap();
+    let clean_grp = vm.space.alloc(grp_cls, "CleanGrp", None, Origin::Runtime).unwrap();
+    let clean_tag = vm.space.alloc(wtag_cls, "CleanTag", None, Origin::Runtime).unwrap();
+
+    let t_skip_mp = vm.defs.find(&mut vm.space, &ObjectPath::parse("WillowGame.TagSkippedMp").unwrap()).unwrap().unwrap();
+    let t_inh_parent = vm.defs.find(&mut vm.space, &ObjectPath::parse("WillowGame.TagChildInheritParent").unwrap()).unwrap().unwrap();
+    let g_skip_ev = vm.defs.find(&mut vm.space, &ObjectPath::parse("WillowGame.GrpSkippedEvents").unwrap()).unwrap().unwrap();
+
+    for (label, g, t) in [
+        ("direct bMultiplayerOnly skip", clean_grp, t_skip_mp),
+        ("inherited ParentTag skip", clean_grp, t_inh_parent),
+        ("direct DialogEvents skip", g_skip_ev, clean_tag),
+    ] {
+        let w0 = vm.space.heap.committed_writes();
+        let err = vm.call(f, Some(mgr), vec![Value::Object(Some(g)), Value::Object(Some(t))]).unwrap_err();
+        assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead), "{label}: {err:?}");
+        assert_eq!(vm.space.heap.committed_writes(), w0, "{label}: write-free");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Sol r1 finding 1: grouped Off `Behavior_TriggerDialogEvent` routes through strict preflight so an ancestor-only
+/// enabled match returns typed `NotYet { NotPorted }` BEFORE allocating `EventDataPool` state or selecting `Finished`
+/// (both latent and `bForcePlayImmediate`).
+#[test]
+fn off_behavior_trigger_dialog_event_ancestor_only_match_refuses_before_pool_or_finished() {
+    use ow_core::Missing;
+
+    let set_obj = |vm: &mut Vm, obj: ObjRef, field: &str, val: ObjRef| {
+        let cls = vm.space.heap.get(obj).unwrap().class;
+        let p = vm.space.prop(cls, field).unwrap();
+        vm.space.write(obj, PropAddr::scalar(p), Value::Object(Some(val))).unwrap();
+    };
+
+    // 1. Latent Behavior_TriggerDialogEvent (OnTalk -> TalkMain): Out fires on run 1; run 2 refuses NotPorted
+    //    without allocating EventDataPool or selecting Finished.
+    //    `Tag_Parent` is a real package export NOT present in `Group_Main`; linking `Tag_Parent.ParentTag = Tag_Low`
+    //    creates an ancestor-only enabled match on `Group_Main`.
+    let (mut f, dialog, mut provider) = kernel_fx();
+    marcus(&f, &mut dialog.borrow_mut());
+    dialog.borrow_mut().set_test_line_length(1.0);
+    let tag_low = f.object(f.ids.tag_low);
+    let tag_child = f.object(f.ids.tag_parent);
+    set_obj(&mut f.vm, tag_child, "ParentTag", tag_low);
+    let talk_main = f
+        .vm
+        .defs
+        .find(&mut f.vm.space, &ow_core::ObjectPath::parse("TestBpd.Provider.TalkMain").unwrap())
+        .unwrap()
+        .unwrap();
+    set_obj(&mut f.vm, talk_main, "EventTag", tag_child);
+
+    fire(&mut f, &mut provider, "OnTalk", &[]).unwrap();
+    assert_eq!(provider.boundary, [boundary("OnTalk", kernel::OUT, "OutMain")]);
+    assert_eq!(dialog.borrow().pool_len(), 0);
+
+    let err = provider.tick(&mut f.vm, 0.05).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            BehaviorError::Vm(VmError::NotYet(ref n))
+                if n.missing == Missing::NotPorted && n.what == LIVE_GROUP_EVENT_MATCH
+        ),
+        "expected typed NotPorted refusal on ancestor-only Behavior_TriggerDialogEvent, got {err:?}"
+    );
+    assert_eq!(dialog.borrow().pool_len(), 0, "no EventDataPool slot allocated before refusal");
+    assert!(f.lines.borrow().is_empty(), "no dialog line started");
+    assert_eq!(
+        provider.boundary,
+        [boundary("OnTalk", kernel::OUT, "OutMain")],
+        "Finished must NOT be selected on refusal"
+    );
+
+    // 2. Immediate Behavior_TriggerDialogEvent (OnNow -> TalkNow, bForcePlayImmediate = true): refuses on run 1
+    //    before allocating pool state or selecting Finished / Out.
+    let (mut f2, dialog2, mut provider2) = kernel_fx();
+    marcus(&f2, &mut dialog2.borrow_mut());
+    dialog2.borrow_mut().set_test_line_length(1.0);
+    let tag_low2 = f2.object(f2.ids.tag_low);
+    let tag_child2 = f2.object(f2.ids.tag_parent);
+    set_obj(&mut f2.vm, tag_child2, "ParentTag", tag_low2);
+    let talk_now = f2
+        .vm
+        .defs
+        .find(&mut f2.vm.space, &ow_core::ObjectPath::parse("TestBpd.Provider.TalkNow").unwrap())
+        .unwrap()
+        .unwrap();
+    set_obj(&mut f2.vm, talk_now, "EventTag", tag_child2);
+
+    let err2 = fire(&mut f2, &mut provider2, "OnNow", &[]).unwrap_err();
+    assert!(
+        matches!(
+            err2,
+            BehaviorError::Vm(VmError::NotYet(ref n))
+                if n.missing == Missing::NotPorted && n.what == LIVE_GROUP_EVENT_MATCH
+        ),
+        "expected typed NotPorted refusal on immediate ancestor-only Behavior_TriggerDialogEvent, got {err2:?}"
+    );
+    assert_eq!(dialog2.borrow().pool_len(), 0, "no EventDataPool slot allocated before refusal");
+    assert!(f2.lines.borrow().is_empty(), "no dialog line started");
+    assert!(provider2.boundary.is_empty(), "neither Finished nor Out selected on immediate refusal");
+}
+
+/// Sol r2 finding 1 (#868): `DialogSystem::preflight_grouped_mission_event_off` uses `DialogSystem::played` for
+/// `WillowDialogEventTag.bOncePerSession` instead of refusing `NotRead(ONCE_PER_SESSION_LIST)`:
+/// - An unplayed `WillowGame.WillowDialogEventTag` (`bOncePerSession = true`) on an exact-match grouped mission line
+///   plays cleanly on first trigger and fires `Finished`.
+/// - A repeat trigger of the same tag completes cleanly (`Finished`) without replaying or returning `NotRead`.
+/// - The standalone native `TriggerGroupEvent` entry point still preserves `NotRead(ONCE_PER_SESSION_LIST)`.
+#[test]
+fn off_behavior_trigger_dialog_event_willow_once_per_session_plays_once_and_completes_on_repeat() {
+    use ow_core::Missing;
+    use ow_package::testkit::ints;
+    use ow_package::testkit::script::ScriptToy;
+
+    let dir = std::env::temp_dir().join(format!(
+        "ow-dialog-willow-once-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (bytes, ids) = fixture();
+    let file = format!("{PACKAGE}.upk");
+    let (gearbox, provider_pkg) = (kernel::gearbox(), kernel::provider_package());
+
+    // Synthetic WillowGame.upk defining WillowGame.WillowDialogEventTag (subclass of TestDialog.GearboxDialogEventTag)
+    // and exporting `WillowGame.Tag_WillowOnce` with `Priority = Priority_Low` and `bOncePerSession = true`.
+    let wg_bytes = {
+        let mut wg = ScriptToy::with_imports(&["Class", "ObjectProperty", "BoolProperty"]);
+        let dlg_pkg = wg.p.add_import("Core", "Package", 0, PACKAGE);
+        let base_tag = wg.p.add_import("Core", "Class", dlg_pkg, "GearboxDialogEventTag");
+        let p_low_imp = wg.p.add_import(PACKAGE, "Object", dlg_pkg, "Priority_Low");
+        let w_tag = wg.class("WillowDialogEventTag", base_tag);
+        let mut body = ints(&[0]);
+        body.extend(wg.p.object_tag("Priority", p_low_imp));
+        body.extend(wg.p.bool_tag("bOncePerSession", true));
+        body.extend_from_slice(&wg.none);
+        wg.p.add_export(w_tag, "Tag_WillowOnce", body);
+        wg.build()
+    };
+
+    let defs = DefStore::from_synthetic(
+        &dir,
+        &[
+            (file.as_str(), &bytes),
+            ("GearboxFramework.upk", &gearbox),
+            ("TestBpd.upk", &provider_pkg),
+            ("WillowGame.upk", &wg_bytes),
+        ],
+        IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+    )
+    .unwrap();
+    let mut vm = Vm::new(
+        ObjectSpace::new(),
+        defs,
+        Rc::new(AttributeSystem::new_empty()),
+        ParityMode::Off,
+    );
+    let (code, store) = vm.defs.code_mut();
+    let package = code.package(store, PACKAGE).unwrap();
+    let mut d = DialogSystem::new(Some(package));
+    let lines = Rc::new(RefCell::new(Vec::new()));
+    let sink = lines.clone();
+    d.on_line = Some(Box::new(move |line: &Line, outcome: &str| {
+        sink.borrow_mut().push((line.clone(), outcome.to_string()));
+    }));
+    let stopped = Rc::new(RefCell::new(Vec::new()));
+    let sink = stopped.clone();
+    d.on_line_stopped = Some(Box::new(move |id| sink.borrow_mut().push(id)));
+    let mut f = Fx { vm, package, ids, dir, lines, stopped };
+
+    let dialog = Rc::new(RefCell::new(d));
+    register(&mut f.vm, Rc::clone(&dialog)).unwrap();
+    marcus(&f, &mut dialog.borrow_mut());
+    dialog.borrow_mut().set_test_line_length(1.0);
+
+    let definition = {
+        let name = ow_core::PackageName::parse("TestBpd").unwrap();
+        let (_, store) = f.vm.defs.code_mut();
+        let id = store.load(&name).unwrap();
+        let index = store.get(id).find_export("Provider").unwrap().unwrap();
+        f.vm.defs
+            .load_export(&mut f.vm.space, id, index, ow_object::prefix::PropertyPrefix::Ordinary)
+            .unwrap()
+    };
+    let mut provider = Provider::new(&mut f.vm, definition).unwrap();
+    for class in [kernel::OUT, kernel::FINISHED] {
+        provider.report_at_boundary(class, None, Vec::new());
+    }
+
+    // Load `WillowGame.Tag_WillowOnce` and bind it as an exact-match entry in `Group_Main.DialogEvents` and on `TalkMain`.
+    let tag_willow_once = f
+        .vm
+        .defs
+        .find(&mut f.vm.space, &ow_core::ObjectPath::parse("WillowGame.Tag_WillowOnce").unwrap())
+        .unwrap()
+        .unwrap();
+    let group_main = f.object(f.ids.group);
+    let act_marcus = f.object(f.ids.act);
+    {
+        let g_cls = f.vm.space.heap.get(group_main).unwrap().class;
+        let p_ev = f.vm.space.prop(g_cls, "DialogEvents").unwrap();
+        let mut events = f.vm.space.read(group_main, PropAddr::scalar(p_ev)).unwrap().elements().unwrap().to_vec();
+        let mut entry = events[0].as_struct().unwrap().clone();
+        let layout = f.vm.space.classes.struct_layout(entry.ty).unwrap();
+        let tag_idx = layout.field(f.vm.space.names.find("Tag").unwrap()).unwrap().0 as usize;
+        let en_idx = layout.field(f.vm.space.names.find("bEnabled").unwrap()).unwrap().0 as usize;
+        let act_idx = layout.field(f.vm.space.names.find("OutputAction").unwrap()).unwrap().0 as usize;
+        entry.fields[tag_idx] = Value::Object(Some(tag_willow_once));
+        entry.fields[en_idx] = Value::Bool(true);
+        entry.fields[act_idx] = Value::Object(Some(act_marcus));
+        events.push(Value::Struct(Rc::new(entry)));
+        f.vm.space.write(group_main, PropAddr::scalar(p_ev), Value::array(events)).unwrap();
+    }
+    let talk_main = f
+        .vm
+        .defs
+        .find(&mut f.vm.space, &ow_core::ObjectPath::parse("TestBpd.Provider.TalkMain").unwrap())
+        .unwrap()
+        .unwrap();
+    {
+        let cls = f.vm.space.heap.get(talk_main).unwrap().class;
+        let p = f.vm.space.prop(cls, "EventTag").unwrap();
+        f.vm.space.write(talk_main, PropAddr::scalar(p), Value::Object(Some(tag_willow_once))).unwrap();
+    }
+
+    // 1. First trigger: plays cleanly and fires Finished once the line ends.
+    fire(&mut f, &mut provider, "OnTalk", &[]).unwrap();
+    assert_eq!(provider.boundary, [boundary("OnTalk", kernel::OUT, "OutMain")]);
+    provider.tick(&mut f.vm, 0.05).unwrap();
+    assert_eq!(f.outcomes(), ["started"], "first trigger must play cleanly");
+    assert_eq!(dialog.borrow().pool_len(), 1);
+    dialog.borrow_mut().tick(2.0);
+    dialog.borrow_mut().tick(0.5);
+    provider.tick(&mut f.vm, 0.5).unwrap();
+    assert_eq!(
+        provider.boundary,
+        [
+            boundary("OnTalk", kernel::OUT, "OutMain"),
+            boundary("OnTalk", kernel::FINISHED, "FinishedMain"),
+        ]
+    );
+
+    // 2. Repeat trigger: does NOT replay and completes cleanly with Finished (no NotRead).
+    let pool_before_repeat = dialog.borrow().pool_len();
+    fire(&mut f, &mut provider, "OnTalk", &[]).unwrap();
+    provider.tick(&mut f.vm, 0.05).unwrap();
+    assert_eq!(f.outcomes(), ["started"], "repeat trigger must NOT replay bOncePerSession tag");
+    assert_eq!(dialog.borrow().pool_len(), pool_before_repeat, "repeat trigger allocates no new pool slot");
+    assert_eq!(
+        provider.boundary,
+        [
+            boundary("OnTalk", kernel::OUT, "OutMain"),
+            boundary("OnTalk", kernel::FINISHED, "FinishedMain"),
+            boundary("OnTalk", kernel::OUT, "OutMain"),
+            boundary("OnTalk", kernel::FINISHED, "FinishedMain"),
+        ]
+    );
+
+    // 3. Native TriggerGroupEvent entry point still preserves NotRead(ONCE_PER_SESSION_LIST).
+    let obj_cls = f.vm.defs.class_id(&mut f.vm.space, &format!("{PACKAGE}.Object")).unwrap();
+    let gb_mgr_cls = f
+        .vm
+        .space
+        .classes
+        .define("GearboxFramework.GearboxDialogManager", Some(obj_cls), vec![])
+        .unwrap();
+    let w_mgr_cls = f
+        .vm
+        .space
+        .classes
+        .define("WillowGame.WillowDialogManager", Some(gb_mgr_cls), vec![])
+        .unwrap();
+    let obj_k = ow_object::layout::PropKind::Object { class: obj_cls };
+    let p_decl = |vm: &mut Vm, name: &str| ow_object::layout::PropertyDecl::new(vm.space.names.intern(name), obj_k.clone());
+    let params = vec![
+        p_decl(&mut f.vm, "Group"),
+        p_decl(&mut f.vm, "Tag"),
+        p_decl(&mut f.vm, "Instigator"),
+        p_decl(&mut f.vm, "Other"),
+        p_decl(&mut f.vm, "ObjParam"),
+        p_decl(&mut f.vm, "Reuse"),
+    ];
+    let ret = p_decl(&mut f.vm, "ReturnValue");
+    let f_native = f
+        .vm
+        .declare_function(
+            ow_vm::api::FunctionDecl::native(
+                ow_core::ObjectPath::parse(TRIGGER_GROUP_EVENT_WILLOW).unwrap(),
+                TRIGGER_GROUP_EVENT_WILLOW,
+            )
+            .with_owner(w_mgr_cls)
+            .with_params(params)
+            .with_result(ret),
+        )
+        .unwrap();
+    register_trigger_group_event(&mut f.vm).unwrap();
+    let mgr = f.vm.space.alloc(w_mgr_cls, "Mgr_Once", None, Origin::Runtime).unwrap();
+    let g_cls = f.vm.space.heap.get(group_main).unwrap().class;
+    let grp_cls = f
+        .vm
+        .space
+        .classes
+        .define(
+            "Test.NativeGroup",
+            Some(g_cls),
+            vec![ow_object::layout::PropertyDecl::new(
+                f.vm.space.names.intern("SharedDialogEvent"),
+                ow_object::layout::PropKind::Object { class: obj_cls },
+            )],
+        )
+        .unwrap();
+    let nat_grp = f.vm.space.alloc(grp_cls, "NatGrp", None, Origin::Runtime).unwrap();
+    let err = f
+        .vm
+        .call(f_native, Some(mgr), vec![Value::Object(Some(nat_grp)), Value::Object(Some(tag_willow_once))])
+        .unwrap_err();
+    assert!(
+        matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead && n.what == ONCE_PER_SESSION_LIST),
+        "native TriggerGroupEvent must preserve NotRead(ONCE_PER_SESSION_LIST), got {err:?}"
+    );
 }

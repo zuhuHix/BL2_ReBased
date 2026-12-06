@@ -163,6 +163,11 @@ Synthetic, with `package()` / `tag()`. Each refusal leaves #518's three counters
 3. **The hub's call:** a harness preload of the body class's hold definitions and its parent, if they are store
    handles at `UpdateAnimSets`.
 
+**Read since (2026-12-05, decision `2026-12-05-107`):** [NATIVE_ATTR_BALANCED_AND_WORLD_MISC_GAPS.md](NATIVE_ATTR_BALANCED_AND_WORLD_MISC_GAPS.md)
+section 3 confirms zero lazy package loads in both `GetWeaponHoldDef` and `GetFirstPersonWeaponHoldDef` (reclassifying
+`weapon_hold.rs` `L68` to a host residency boundary) and proves from binary inspection that both recursive parent
+calls pass `WeaponActionParentClass` as the receiver (settling open question 1's fit caveat; still `UNVERIFIED` in game).
+
 ## Live checks that would confirm the rules (bl-sdk, the RTSE way; none run, no session granted)
 
 1. Call `Maya.BodyClass.GetWeaponHoldDef('Unarmed', None, true, true)`. Expect `WeaponHold_Siren_Unarmed`. Ask

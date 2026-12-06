@@ -620,7 +620,7 @@ fn a_not_yet_from_the_plain_answer_passes_through() {
     match e.ask(mesh).unwrap_err() {
         VmError::NotYet(n) => {
             // Unchanged: the VM's own kind, record and text, with no step prefix of this rule's.
-            assert_eq!(n.missing, Missing::NotRead);
+            assert_eq!(n.missing, Missing::NotPorted);
             assert_eq!(n.record, "decision 2026-11-15-08 (engine-native stand-in classes)");
             assert!(n.what.starts_with("whether a class derives from another through the engine-native class"), "{n}");
         }

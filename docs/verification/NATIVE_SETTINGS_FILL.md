@@ -120,6 +120,8 @@ not reached on this path.
 
 ## Open questions
 
+> **Read since (2026-12-05, decision `2026-12-05-103`):** `WillowDownloadableContentManager.HasCompatibilityData`, `StaticGetDlcContentIdForCurrentMap`, `UIDataProvider_Settings`'s two-pass `SettingsArrayProviders` build (section 1 step 3 and section 4), and all 4 native `PROVIDER_FUNCTIONS` (`ParseArrayDelimiter`, `BindProviderInstance`, `UnbindProviderInstance`, `GetProviderFieldType`) are now recorded in [NATIVE_WORLD_NAV_DATASTORE_LEVELUP_AND_PATH_NAME_GAPS.md](NATIVE_WORLD_NAV_DATASTORE_LEVELUP_AND_PATH_NAME_GAPS.md) section 2 (UNVERIFIED in game).
+
 1. **UNVERIFIED:** when the client initialises its global stores in this executable (at engine start, as in public
    UE3, or later), and whether `Registered` runs for a global store with no player.
 2. **UNVERIFIED, separate from the hub's ruling:** whether the shipped game's engine always has a `DLCManager` in

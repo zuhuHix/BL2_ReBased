@@ -1,16 +1,17 @@
-//! Owner: lane IMPL-REFRESH-BALANCE-DATA (decision 2026-11-19-179, number pending).
-//! `WillowPlayerController.RefreshBalanceDataFromMissionCompletion(Mission)` in `ParityMode::Off`. AI-assisted (Claude
-//! Code).
+//! Owner: lane IMPL-REFRESH-BALANCE-DATA (decision 2026-11-19-179), extended by lane IMPL-MISSION-AND-EQUIP-GAPS
+//! (decision 2026-12-05-108). `WillowPlayerController.RefreshBalanceDataFromMissionCompletion(Mission)` in
+//! `ParityMode::Off`. AI-assisted (Claude Code, Antigravity).
 //!
-//! **Clean room.** Implemented from `docs/verification/NATIVE_REFRESH_BALANCE_DATA_FROM_MISSION_COMPLETION.md` alone
-//! (analyst lane ANALYST-REFRESH-BALANCE-DATA, #559, accepted at be877676) and the hub's ruling on its residency
-//! question; this lane did not read the executable. **Every rule is UNVERIFIED in the running
-//! game.** Off only; Reference keeps the C++ stub.
+//! **Clean room.** Implemented from `docs/verification/NATIVE_REFRESH_BALANCE_DATA_FROM_MISSION_COMPLETION.md` and
+//! `docs/verification/NATIVE_MISSION_AND_EQUIP_GAPS.md` (section 2) alone; this lane did not read the executable.
+//! **Every rule is UNVERIFIED in the running game.** Off only; Reference keeps the C++ stub.
 //!
-//! **The rule** ([`plan`], the note's section 5), reading only and loading nothing; the caller writes the plan:
-//! 1. **The receiver:** a `WillowPlayerController`, else `VmError::Script`; a strict subclass is [`SUBCLASS`],
-//!    `NotYet { NotRead }` (as #554 answers it). The playthrough index is the bridge's current playthrough (the
-//!    caller passes it). A negative index is [`NEGATIVE`], `NotYet { NotRead }`.
+//! **The rule** ([`plan`], section 5 + `NATIVE_MISSION_AND_EQUIP_GAPS.md` section 2), reading only and loading nothing;
+//! the caller writes the plan:
+//! 1. **The receiver:** a `WillowPlayerController` (including subclasses — `WillowPendingLevelPlayerController` is the
+//!    only cooked subclass, pure UnrealScript with no native override of the playthrough getter), else `VmError::Script`.
+//!    The playthrough index is the bridge's current playthrough (the caller passes it). A negative index is
+//!    `VmError::Script` ([`NEGATIVE`]; native uses a signed `<` check and trips a fatal dynamic-array bounds check).
 //! 2. **The mission:** an object reference to a `MissionDefinition`; None or another class is `VmError::Script`; an
 //!    unloaded handle is `NotYet { LayerAbsent }` (the store's load).
 //! 3. **The globals definition** (the caller passes the bridge's answer to `GetGlobalsDefinition`): None answers false
@@ -39,13 +40,13 @@ use ow_vm::error::VmError;
 
 /// The analyst note.
 pub const RECORD: &str = "docs/verification/NATIVE_REFRESH_BALANCE_DATA_FROM_MISSION_COMPLETION.md";
+/// The follow-up analyst record closing all `NotRead` stops in this module (UNVERIFIED in the running game).
+pub const RECORD_GAPS: &str = "docs/verification/NATIVE_MISSION_AND_EQUIP_GAPS.md";
 /// The function named in `VmError::Script` errors.
 pub const UNIT: &str = "WillowPlayerController.RefreshBalanceDataFromMissionCompletion";
 pub const CONTROLLER_CLASS: &str = "WillowGame.WillowPlayerController";
 pub const MISSION_CLASS: &str = "WillowGame.MissionDefinition";
-/// Step 1's `NotRead`s.
-pub const SUBCLASS: &str = "RefreshBalanceDataFromMissionCompletion on a controller of a WillowPlayerController subclass \
-                            (whether it overrides the current-playthrough virtual is not read)";
+/// Negative playthrough index error text (now `VmError::Script`: trips fatal dynamic-array bounds check in native).
 pub const NEGATIVE: &str = "RefreshBalanceDataFromMissionCompletion: a negative playthrough index";
 /// The layer of every unloaded-handle refusal: the native loads nothing.
 pub const BALANCE_LAYER: &str = "the definition store's load of a region balance definition (the native loads nothing)";
@@ -76,9 +77,21 @@ fn object_of(v: &Value, what: &str) -> Result<Option<ObjRef>, VmError> {
     }
 }
 
+fn check_not_skipped(vm: &Vm, o: ObjRef, prop: ow_object::ids::PropId, name: &str) -> Result<(), VmError> {
+    if vm.defs.is_skipped_or_inherited(&vm.space, o, prop) {
+        return Err(NotYet::not_read(format!("{UNIT}: {name} was skipped during decode"), RECORD_GAPS).into());
+    }
+    Ok(())
+}
+
 fn prop(vm: &Vm, o: ObjRef, name: &str) -> Result<Value, VmError> {
     let class = vm.space.heap.get(o)?.class;
     let p = vm.space.prop(class, name).ok_or_else(|| script(format!("{} has no {name}", class_path(vm, class))))?;
+    let decl = vm.space.classes.decl(p).ok_or_else(|| script(format!("{name} has no declaration")))?;
+    if decl.array_dim != 1 {
+        return Err(script(format!("{name} has array_dim {}, expected scalar (1)", decl.array_dim)));
+    }
+    check_not_skipped(vm, o, p, name)?;
     Ok(vm.space.read(o, PropAddr::scalar(p))?.clone())
 }
 
@@ -86,7 +99,10 @@ fn field(vm: &Vm, v: &Value, name: &str) -> Result<Value, VmError> {
     let missing = || script(format!("a record without the field {name}"));
     let s = v.as_struct().ok_or_else(missing)?;
     let id = vm.space.names.find(name).ok_or_else(missing)?;
-    let (index, _) = vm.space.classes.struct_layout(s.ty).and_then(|l| l.field(id)).ok_or_else(missing)?;
+    let (index, decl) = vm.space.classes.struct_layout(s.ty).and_then(|l| l.field(id)).ok_or_else(missing)?;
+    if decl.array_dim != 1 {
+        return Err(script(format!("record field {name} has array_dim {}, expected scalar (1)", decl.array_dim)));
+    }
     s.fields.get(usize::try_from(index).map_err(|_| missing())?).cloned().ok_or_else(missing)
 }
 
@@ -105,8 +121,16 @@ fn handle_path(vm: &Vm, o: ObjRef) -> String {
     format!("{o:?}")
 }
 
+fn is_unresident(vm: &Vm, o: ObjRef) -> Result<bool, VmError> {
+    let obj = vm.space.heap.get(o)?;
+    let slotless_resource = matches!(obj.origin, ow_object::heap::Origin::Resource { .. })
+        && obj.slots.is_empty()
+        && vm.space.classes.get_layout(obj.class).is_some_and(|l| l.slot_count() > 0);
+    Ok(vm.defs.is_unloaded(&vm.space, o) || vm.defs.is_failed(&vm.space, o) || slotless_resource)
+}
+
 fn loaded(vm: &Vm, o: ObjRef, what: &str) -> Result<(), VmError> {
-    if vm.defs.is_unloaded(&vm.space, o) {
+    if is_unresident(vm, o)? {
         let text = format!("RefreshBalanceDataFromMissionCompletion: the unloaded {what} {}", handle_path(vm, o));
         return Err(NotYet::layer_absent(text, LOAD_LAYER, RECORD).into());
     }
@@ -131,14 +155,11 @@ impl Outcome {
 pub fn plan(vm: &Vm, controller: ObjRef, mission: &Value, definition: Option<ObjRef>, playthrough: i32) -> Result<Outcome, VmError> {
     // 1. The receiver and the index.
     let class = vm.space.heap.get(controller)?.class;
-    let Some(base) = vm.space.classes.by_path(CONTROLLER_CLASS).filter(|&b| vm.space.classes.is_child_of(class, b)) else {
+    if !vm.space.classes.by_path(CONTROLLER_CLASS).is_some_and(|b| vm.space.classes.is_child_of(class, b)) {
         return Err(script(format!("{} is not a WillowPlayerController", class_path(vm, class))));
-    };
-    if class != base {
-        return Err(NotYet::not_read(SUBCLASS, RECORD).into());
     }
     if playthrough < 0 {
-        return Err(NotYet::not_read(NEGATIVE, RECORD).into());
+        return Err(script(format!("{NEGATIVE} ({playthrough})")));
     }
     // 2. The mission.
     let Some(mission) = object_of(mission, "the mission")? else {
@@ -172,7 +193,7 @@ pub fn plan(vm: &Vm, controller: ObjRef, mission: &Value, definition: Option<Obj
         let Some(balance) = object_of(&b, "a BalanceDefinitions entry")? else {
             return Err(script("a None BalanceDefinitions entry".to_string()));
         };
-        if vm.defs.is_unloaded(&vm.space, balance) {
+        if is_unresident(vm, balance)? {
             return Err(NotYet::layer_absent(unloaded_balance(&handle_path(vm, balance)), BALANCE_LAYER, RECORD).into());
         }
         for region in array(prop(vm, balance, "BalanceByRegion")?, "BalanceByRegion")? {

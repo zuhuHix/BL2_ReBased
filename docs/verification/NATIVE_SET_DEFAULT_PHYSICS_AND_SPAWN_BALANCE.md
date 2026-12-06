@@ -5,6 +5,10 @@ analyst half of the clean room: **another lane implements this note.** Raw outpu
 `local/analysis/sdp/` and, for review r1 of #788, `local/analysis/l34/`. This note is in our own words: no decompiler output, pseudo-code, addresses, offsets or listing
 structure. **Every rule here is UNVERIFIED in the running game.**
 
+> **Read since (2026-12-05, decision `2026-12-05-109`):** [NATIVE_WORLD_LEVEL_CONTROL_AND_SPAWN_GAPS.md](NATIVE_WORLD_LEVEL_CONTROL_AND_SPAWN_GAPS.md)
+> section 1 closes the remaining `spawn_balance.rs` `NotRead` stops (`L62` harness balance scan and `L68` unloaded
+> handle -> `LayerAbsent` / `NotPorted`; `UNVERIFIED` in the running game).
+
 **Why.** NATIVE_TARGETABLE_RESOLVER.md (#783) predicts that, once the resolver is bound, links 3 and 4's spawn stops at
 `WillowPawn.SetDefaultPhysics` past its gates. That is NATIVE_MIND_ROUTE.md section 1's open part: two unnamed pawn
 queries and an unnamed navigation-handle query. #783 also found that the port's spawn never fills the pawn's
@@ -328,6 +332,7 @@ In the slice gate these links start where link 1 ends (NATIVE_MAYA9_AND_AFTER.md
 3. **Fitted:** `AIClass` and `MyWillowMind` places on `WillowAIPawn` (the layout gap); the stack fold's rounding form
    (4.1).
 4. **Ruled by the hub on #788:** the spawn's balance input (section 3).
+5. **Read since (2026-12-05, decision `2026-12-05-118`):** [NATIVE_GAMEPLAY_BALANCE_SKILLS_AND_VM_GAPS.md](NATIVE_GAMEPLAY_BALANCE_SKILLS_AND_VM_GAPS.md) section 3.1 analyzes `default_physics.rs:105, 142, 219, 230` (runtime stops still present on `main` until implemented): confirms load-free residency (`LayerAbsent("ow-defs")`), completes the 5-class `WillowPawn.GetDefaultPhysics` census (`WillowPawn`/`WillowPlayerPawn` use `ObjectArchetype.Physics` when non-`PHYS_None` else `PHYS_Falling`; `WillowAIPawn`/`WillowAICranePawn`/`DeployableTurretActor` share the AI rule), confirms null/non-`Pawn` `ObjectArchetype` is an exact no-op in `SetDefaultPhysics`, and reads `Actor.SetCollision` in full (`UNVERIFIED` in game).
 
 ## Live checks that would confirm the rules (bl-sdk, the RTSE way; none run, no session granted)
 

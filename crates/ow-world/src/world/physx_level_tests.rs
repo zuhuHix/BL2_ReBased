@@ -38,7 +38,11 @@ fn fx_in(mode: ParityMode) -> Fx {
     vm.space.classes.define("Test.EngineWithNoLevel", Some(object), vec![]).unwrap();
     let props = vec![decl(&mut vm, "PhysXLevel", PropKind::Float)];
     vm.space.classes.define("Test.EngineWithAFloatLevel", Some(object), props).unwrap();
-    let props = vec![decl(&mut vm, "bHasPhysicsAssetInstance", PropKind::Bool), decl(&mut vm, "bSkelCompFixed", PropKind::Bool)];
+    let props = vec![
+        decl(&mut vm, "bHasPhysicsAssetInstance", PropKind::Bool),
+        decl(&mut vm, "bSkelCompFixed", PropKind::Bool),
+        decl(&mut vm, "PhysicsAssetInstance", PropKind::Object { class: object }),
+    ];
     let skeletal = vm.space.classes.define("Engine.SkeletalMeshComponent", Some(object), props).unwrap();
     let field = vm.space.classes.define("Engine.NxForceFieldComponent", Some(object), vec![]).unwrap();
     let declare = |vm: &mut Vm, path: &str, key: &str, owner: ClassId, params: Vec<PropertyDecl>, result: Option<PropertyDecl>| {
@@ -204,8 +208,10 @@ fn the_harness_setting_writes_0_to_2_and_logs_it() {
 }
 
 /// Test 8: `SetHasPhysicsAssetInstance(true)` with the flag set writes nothing; with it clear, the physics
-/// `LayerAbsent`, the flag still clear. True to false is the tear-down `NotRead`; an unloaded component the not-loaded
-/// `NotRead`.
+/// `LayerAbsent`, the flag still clear. True to false checks `PhysicsAssetInstance` (gaps section 6.2): when `None`,
+/// `TermArticulated(NULL)` is a no-op so `bHasPhysicsAssetInstance` clears directly (leaving `bSkelCompFixed`
+/// untouched); when non-`None`, tearing down live PhysX state is `LayerAbsent(RIGID_LAYER)` write-free. An unloaded
+/// component is `NotPorted`.
 #[test]
 fn set_has_physics_asset_instance_refuses_the_instance() {
     let mut x = fx();
@@ -216,11 +222,39 @@ fn set_has_physics_asset_instance_refuses_the_instance() {
     assert_eq!(x.get(c, "bHasPhysicsAssetInstance"), Value::Bool(false));
     assert_eq!(x.set_has(c, false).unwrap(), Value::None, "clear and asked clear: nothing");
     x.set(c, "bHasPhysicsAssetInstance", Value::Bool(true));
+    x.set(c, "bSkelCompFixed", Value::Bool(true));
     assert_eq!(x.set_has(c, true).unwrap(), Value::None, "set and asked set: nothing");
-    assert_eq!(not_yet(x.set_has(c, false)), (Missing::NotRead, TEAR_DOWN.to_string()));
+    // True -> false with PhysicsAssetInstance == None: TermArticulated(NULL) no-op, flag cleared, bSkelCompFixed kept.
+    let f = x.set_has;
+    assert_eq!(x.vm.call(f, Some(c), vec![Value::Bool(false), Value::Bool(false)]).unwrap().ret, Value::None);
+    assert_eq!(x.get(c, "bHasPhysicsAssetInstance"), Value::Bool(false));
+    assert_eq!(x.get(c, "bSkelCompFixed"), Value::Bool(true), "bSkelCompFixed untouched");
+    // True -> false with PhysicsAssetInstance != None: LayerAbsent(RIGID_LAYER) write-free.
+    let phys_inst = x.make("Core.Object");
+    x.set(c, "bHasPhysicsAssetInstance", Value::Bool(true));
+    x.set(c, "PhysicsAssetInstance", Value::Object(Some(phys_inst)));
+    let before = x.marks();
+    match x.set_has(c, false) {
+        Err(VmError::NotYet(n)) => {
+            assert!(matches!(&n.missing, Missing::LayerAbsent(l) if *l == RIGID_LAYER), "{n:?}");
+            assert_eq!(n.what.as_ref(), TEAR_DOWN);
+            assert_eq!(n.record, RECORD_GAPS);
+        }
+        other => panic!("expected LayerAbsent, got {other:?}"),
+    }
+    assert_eq!(x.marks(), before, "tear-down with live instance must be write-free");
+    assert_eq!(x.get(c, "bHasPhysicsAssetInstance"), Value::Bool(true));
+    // Unloaded/lazy component: NotPorted (gaps section 6.1).
     let skeletal = x.skeletal;
     let lazy = x.vm.space.alloc_stand_in(skeletal, "Lazy", Origin::Default { class: skeletal }).unwrap();
-    assert_eq!(not_yet(x.set_has(lazy, true)), (Missing::NotRead, NOT_LOADED.to_string()));
+    match x.set_has(lazy, true) {
+        Err(VmError::NotYet(n)) => {
+            assert_eq!(n.missing, Missing::NotPorted);
+            assert_eq!(n.what.as_ref(), NOT_LOADED);
+            assert_eq!(n.record, RECORD_GAPS);
+        }
+        other => panic!("expected NotPorted, got {other:?}"),
+    }
 }
 
 /// 2.C: `DoInitRBPhys` is the physics `LayerAbsent`, nothing written.
@@ -232,4 +266,175 @@ fn do_init_rb_phys_is_the_physics_layer() {
     let (missing, what) = not_yet(x.call(f, Some(c), vec![]));
     assert!(matches!(missing, Missing::LayerAbsent(l) if l == RIGID_LAYER), "{missing:?}");
     assert_eq!(what, FORCE_FIELD);
+}
+
+/// Pre-Sol hardening (PR #984):
+/// 1. Direct and inherited skipped-decode tags (`DefStore::is_skipped_or_inherited`) on `bHasPhysicsAssetInstance`
+///    and `PhysXLevel` refuse write-free with typed `NotRead` (while a clean child override succeeds).
+/// 2. `spawn_balance::run_step` marks a `NotYet` returned by `InitializeBalanceDefinitionState` with
+///    `after_partial_writes` once `PendingBalances` has spent the pawn's record.
+#[test]
+fn pre_sol_hardening_skipped_tags_and_spawn_balance_partial_writes() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use ow_package::testkit::Export;
+    use ow_package::testkit::reflect::Declarations;
+
+    static SKIP_N: AtomicU32 = AtomicU32::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "ow_physx_skip_{}_{}",
+        std::process::id(),
+        SKIP_N.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let core_pkg = {
+        let mut d = Declarations::new(&[]);
+        let obj = d.cls("Object", 0);
+        d.default_object(obj, "Object");
+        d.build()
+    };
+    let eng_pkg = {
+        let mut d = Declarations::new(&["Bool", "Int", "Object"]);
+        let core_imp = d.p.add_import("Core", "Package", 0, "Core");
+        let obj_imp = d.p.add_import("Core", "Class", core_imp, "Object");
+        let skel = d.cls("SkeletalMeshComponent", obj_imp);
+        d.prop("Bool", skel, "bHasPhysicsAssetInstance", 0);
+        d.prop("Bool", skel, "bSkelCompFixed", 0);
+        d.prop("Object", skel, "PhysicsAssetInstance", obj_imp);
+        d.default_object(skel, "SkeletalMeshComponent");
+        let none = d.none;
+
+        let mut arch_body = 0i32.to_le_bytes().to_vec();
+        // Type mismatch (`IntProperty` for declared `BoolProperty`) causes DefStore to skip `bHasPhysicsAssetInstance`.
+        arch_body.extend(d.p.tag("bHasPhysicsAssetInstance", "IntProperty", &1i32.to_le_bytes()));
+        arch_body.extend_from_slice(&none);
+        let arch_idx = d.p.add_export(skel, "ArchSkippedSkel", arch_body);
+
+        let mut inh_body = 0i32.to_le_bytes().to_vec();
+        inh_body.extend_from_slice(&none);
+        let mut inh = Export::new(skel, "ChildInheritedSkel", inh_body);
+        inh.archetype = arch_idx;
+        d.p.add_export_with(inh);
+
+        let mut clean_body = 0i32.to_le_bytes().to_vec();
+        clean_body.extend(d.p.bool_tag("bHasPhysicsAssetInstance", false));
+        clean_body.extend_from_slice(&none);
+        let mut clean = Export::new(skel, "ChildCleanSkel", clean_body);
+        clean.archetype = arch_idx;
+        d.p.add_export_with(clean);
+
+        d.build()
+    };
+    std::fs::write(dir.join("Core.upk"), core_pkg).unwrap();
+    std::fs::write(dir.join("Engine.upk"), eng_pkg).unwrap();
+
+    let defs = DefStore::open(dir.clone(), ow_defs::identity::IdentityPolicy::FirstInScanOrder, ParityMode::Off).unwrap();
+    let mut vm = Vm::new(ObjectSpace::new(), defs, Rc::new(AttributeSystem::new_empty()), ParityMode::Off);
+    let direct = vm
+        .defs
+        .find(&mut vm.space, &ObjectPath::parse("Engine.ArchSkippedSkel").unwrap())
+        .unwrap()
+        .unwrap();
+    let inherited = vm
+        .defs
+        .find(&mut vm.space, &ObjectPath::parse("Engine.ChildInheritedSkel").unwrap())
+        .unwrap()
+        .unwrap();
+    let clean = vm
+        .defs
+        .find(&mut vm.space, &ObjectPath::parse("Engine.ChildCleanSkel").unwrap())
+        .unwrap()
+        .unwrap();
+    let skel_cls = vm.space.heap.get(direct).unwrap().class;
+    let set_params = vec![
+        PropertyDecl::new(vm.space.names.intern("bHasInstance"), PropKind::Bool),
+        PropertyDecl::new(vm.space.names.intern("bUseCurrentPosition"), PropKind::Bool),
+    ];
+    let f_set = vm
+        .declare_function(
+            FunctionDecl::native(
+                ObjectPath::parse("Engine.SkeletalMeshComponent.SetHasPhysicsAssetInstance").unwrap(),
+                SET_HAS_PHYSICS_ASSET_INSTANCE,
+            )
+            .with_owner(skel_cls)
+            .with_params(set_params),
+        )
+        .unwrap();
+    register(&mut vm).unwrap();
+
+    for (label, obj) in [("direct skipped", direct), ("inherited skipped", inherited)] {
+        let writes = vm.space.heap.committed_writes();
+        let err = vm
+            .call(f_set, Some(obj), vec![Value::Bool(false), Value::Bool(false)])
+            .unwrap_err();
+        match err {
+            VmError::NotYet(n) => {
+                assert_eq!(n.missing, Missing::NotRead, "{label}: {n:?}");
+                assert!(n.what.contains("bHasPhysicsAssetInstance"), "{label}: {n:?}");
+                assert!(!n.what.starts_with("stopped after partial writes"), "{label}: {n:?}");
+            }
+            other => panic!("{label}: expected NotRead, got {other:?}"),
+        }
+        assert_eq!(vm.space.heap.committed_writes(), writes, "{label}: write-free");
+    }
+    // Clean child override succeeds (false -> false no-op).
+    assert_eq!(
+        vm.call(f_set, Some(clean), vec![Value::Bool(false), Value::Bool(false)])
+            .unwrap()
+            .ret,
+        Value::None
+    );
+
+    // 2. spawn_balance::run_step marks NotYet after_partial_writes once PendingBalances spends the entry.
+    let obj_cls = vm.space.classes.by_path("Core.Object").unwrap();
+    let mind_cls = vm
+        .space
+        .classes
+        .define(
+            "WillowGame.ToyMind",
+            Some(obj_cls),
+            vec![PropertyDecl::new(vm.space.names.intern("MyWillowPawn"), PropKind::Object { class: obj_cls })],
+        )
+        .unwrap();
+    let pawn_cls = vm.space.classes.define("WillowGame.ToyPawn", Some(obj_cls), vec![]).unwrap();
+    let init_params = vec![
+        PropertyDecl::new(vm.space.names.intern("Balance"), PropKind::Object { class: obj_cls }),
+        PropertyDecl::new(vm.space.names.intern("Level"), PropKind::Int),
+    ];
+    let f_init = vm
+        .declare_function(
+            FunctionDecl::native(
+                ObjectPath::parse("WillowGame.ToyPawn.InitializeBalanceDefinitionState").unwrap(),
+                "WillowPawn.InitializeBalanceDefinitionState(object,int)",
+            )
+            .with_owner(pawn_cls)
+            .with_params(init_params),
+        )
+        .unwrap();
+    vm.register_native_for(
+        f_init,
+        Rc::new(|_| Err(ow_core::NotYet::not_ported("synthetic balance init refusal", RECORD_GAPS).into())),
+    )
+    .unwrap();
+    vm.declare_method(pawn_cls, "InitializeBalanceDefinitionState", None, f_init).unwrap();
+
+    let mind = vm.space.alloc(mind_cls, "Mind", None, Origin::Default { class: mind_cls }).unwrap();
+    let pawn = vm.space.alloc(pawn_cls, "Pawn", None, Origin::Default { class: pawn_cls }).unwrap();
+    let balance = vm.space.alloc(obj_cls, "Balance", None, Origin::Default { class: obj_cls }).unwrap();
+    let p_pawn = vm.space.prop(mind_cls, "MyWillowPawn").unwrap();
+    vm.space.write(mind, PropAddr::scalar(p_pawn), Value::Object(Some(pawn))).unwrap();
+    crate::spawn_balance::record(&mut vm, pawn, Ok(balance)).unwrap();
+
+    let err = crate::spawn_balance::run_step(&mut vm, mind).unwrap_err();
+    match err {
+        VmError::NotYet(n) => {
+            assert_eq!(n.missing, Missing::NotPorted, "{n:?}");
+            assert!(n.what.starts_with("stopped after partial writes"), "expected partial-writes prefix, got {n:?}");
+        }
+        other => panic!("expected NotYet after partial writes, got {other:?}"),
+    }
+    assert_eq!(crate::spawn_balance::pending(&vm, pawn).unwrap(), None);
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
