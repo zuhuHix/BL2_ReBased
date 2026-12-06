@@ -16,6 +16,12 @@ lookup, `SeqEvent_TakeHitRegionDamage.HandleDamage`, `GoreTriggerData` (`DamageT
 `ReplicateDamageEffect`, `RegionDeathBehaviors` / `OnRegionDeath`, and exhaustive 12-class `Controller` damage-number
 dispatch (all UNVERIFIED in game).
 
+**Read since (2026-12-04, UNVERIFIED in game):** [NATIVE_COMBAT_MUSIC_KILL_BOOKKEEPING_AND_OPINION.md](NATIVE_COMBAT_MUSIC_KILL_BOOKKEEPING_AND_OPINION.md)
+section 3 supplies clean-room contracts for all three remaining `links34_tail.rs` `NotRead` gaps (`OTHER_BALANCE` across all 8
+`BaseBalanceDefinition` subclasses, `NAME_FIXUP` via `BalanceModifierDefinition.GetNewAIPawnNamesForThisPlayThrough()`
+and cached `FixupAIPawnNameIndex` lookup, and `KILL_BOOKKEEPING` in `WillowPlayerController.NotifyKilledEnemy` with
+approved Hub ruling R2 (decision `2026-12-05-04`) for headless `ClientUnlockAchievement`).
+
 ## 1. Evidence
 
 - **bl-sdk live reads:** none. No session was granted.
