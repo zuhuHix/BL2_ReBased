@@ -41,6 +41,8 @@ No other part is consulted. The native reads two fields of two definitions and w
 loads anything of its own: a definition it reads must already be readable, and the damage type is returned as a
 reference, loaded or not.
 
+- **Read since (2026-12-05, decision `2026-12-05-93`):** [NATIVE_ATTR_DAMAGE_TYPE_AND_STORAGE_GAPS.md](NATIVE_ATTR_DAMAGE_TYPE_AND_STORAGE_GAPS.md) section 2 reads `WillowGame.DamageTypeAttributeValueResolver` in full (confirming `IsA(WillowWeapon)` fallback to `ValueIfNotMatched` and zero lazy loads, reclassifying residency/stand-in/Reference stops in `crates/ow-attr/src/value_resolvers/damage_type.rs` from `NotRead` to `NotPorted`, UNVERIFIED in game).
+
 ## 3. The slice gun (names only)
 
 Link 8's weapon (`EQUIP_WEAPON`, the Bandit assault rifle) has no elemental part, so the answer is the type's

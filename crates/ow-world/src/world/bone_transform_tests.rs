@@ -687,7 +687,7 @@ fn the_two_natives() {
     let slots = x.vm.space.heap.get(c).unwrap().slots.clone();
     assert_eq!(
         refusal(x.call(c, FORCE)),
-        (Missing::NotRead, FORCE_ATTACHED.to_string())
+        (Missing::LayerAbsent(BONE_RENDER_LAYER), FORCE_ATTACHED.to_string())
     );
     let e = script(x.call(c, UPDATE));
     assert!(e.contains("declares no NodeInitTag"), "{e}");
@@ -699,13 +699,12 @@ fn the_two_natives() {
     let ints = x.component_of("Engine.ToyIntAnimationsComponent", Some(mesh));
     let e = script(x.call(ints, UPDATE));
     assert!(
-        e.contains(".Animations is not declared as an object"),
+        e.contains(".Animations is not declared as Object"),
         "{e}"
     );
     let lazy = x.lazy();
-    for path in [FORCE, UPDATE] {
-        assert_eq!(refusal(x.call(lazy, path)).0, Missing::NotRead, "{path}");
-    }
+    assert_eq!(refusal(x.call(lazy, FORCE)).0, Missing::LayerAbsent(DEFS_LAYER), "{FORCE}");
+    assert_eq!(refusal(x.call(lazy, UPDATE)).0, Missing::NotPorted, "{UPDATE}");
     assert!(x.vm.defs.is_unloaded(&x.vm.space, lazy));
 }
 

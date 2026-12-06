@@ -3,7 +3,11 @@
 AI-assisted (Claude Code, Opus 5.5). Lane ANALYST-TARGETABLE-RESOLVER (decision 2026-11-26-41), the analyst half of
 the clean room: **another lane implements this note.** Raw output stays under ignored `local/analysis/targetable/`.
 This note is in our own words: no decompiler output, pseudo-code, addresses, offsets or listing structure. **Every rule
-here is UNVERIFIED in the running game.**
+here is UNVERIFIED in the running game.** **Read since (2026-12-05):** the remaining open `IsChampion` classes
+(including `WillowVehicle`, `WillowProjectile`, and `WillowInteractiveObject`), all 9 `BaseBalanceDefinition`
+`DoesSpawnChampion` bodies (including `VehicleBalanceDefinition.Champion`), the resolver's read-only write slots, and
+`NotPorted` boundary reclassifications are recorded in [NATIVE_TARGETABLE_RESOLVER_GAPS.md](NATIVE_TARGETABLE_RESOLVER_GAPS.md)
+(decision `2026-12-05-61`).
 
 **Why.** NATIVE_MAYA9_AND_AFTER.md predicts that once link 1 passes, links 3, 4, 13 and 14 reach their own spawn steps
 and stop at `TargetableAttributeValueResolver`'s Off get, which no record had read (NATIVE_ATTRIBUTES.md, "Not read
@@ -88,6 +92,13 @@ code does. A pawn context would therefore always read a None balance and answer 
 balances, but only by their data.
 
 ## 5. Proposed Off answer (for the implementer)
+
+> **Historical resolver contract (steps 0–5 and writes superseded by
+> [NATIVE_TARGETABLE_RESOLVER_GAPS.md](NATIVE_TARGETABLE_RESOLVER_GAPS.md), decision `2026-12-05-61`):** the old
+> `first_native` allowlist, the `IsChampion` / `DoesSpawnChampion` / write `NotRead` rules, and the residency
+> `NotRead` classifications below are historical; follow
+> [NATIVE_TARGETABLE_RESOLVER_GAPS.md](NATIVE_TARGETABLE_RESOLVER_GAPS.md) for the current resolver contract.
+> **Section 5.1 below (the caller-side chain-load rule) remains current.**
 
 In `ow-attr`'s `value_resolvers::targetable`, for the value and the base value alike. Reference keeps its C++ stand-in.
 
@@ -198,12 +209,10 @@ stays as it is; the fix belongs in the evaluator's walk.
 2. `WillowPlayerPawn`, `WillowPawn` and plain `Pawn` contexts: 0.0.
 3. A toy `WillowMind` (a controller class with no native `ITargetable`): 0.0. A None context: 0.0.
 4. `ValueToResolve` 1 (`TARGETABLE_MAX`) on a champion AI pawn: 0.0.
-5. A `WillowVehicle`, `WillowProjectile` and `WillowInteractiveObject` context: the `IsChampion` `NotRead` naming the
-   class.
-6. Not loaded or not read:
-   - a balance of another class (`InventoryBalanceDefinition`): the `DoesSpawnChampion` `NotRead`;
-   - a lazy balance: its not-loaded `NotRead`;
-   - a lazy context: its not-loaded `NotRead`.
+5. *(Historical — superseded by [NATIVE_TARGETABLE_RESOLVER_GAPS.md](NATIVE_TARGETABLE_RESOLVER_GAPS.md), decision `2026-12-05-61`)* A `WillowVehicle`, `WillowProjectile` and `WillowInteractiveObject` context: previously tested for the `IsChampion` `NotRead`; use the full 37-class contract in [NATIVE_TARGETABLE_RESOLVER_GAPS.md](NATIVE_TARGETABLE_RESOLVER_GAPS.md) section 5 instead.
+6. *(Historical — superseded by [NATIVE_TARGETABLE_RESOLVER_GAPS.md](NATIVE_TARGETABLE_RESOLVER_GAPS.md), decision `2026-12-05-61`)* Previously tested as `NotRead`:
+   - a balance of another class (`InventoryBalanceDefinition`): now returns `0.0` (`false`) under the 9-class `DoesSpawnChampion` rule;
+   - a lazy balance (`BALANCE_NOT_LOADED`) and lazy context (`CONTEXT_NOT_LOADED`): now reclassified to `NotPorted`.
 7. The base value equals the value in each case.
 
    Every case leaves #518's three counters, the class-code loads and the name table unchanged.
@@ -226,11 +235,10 @@ stays as it is; the fix belongs in the evaluator's walk.
 ## Open questions
 
 1. **UNVERIFIED:** every rule above.
-2. **Not read:**
-   - `IsChampion` on `WillowVehicle`, `WillowProjectile`, `WillowInteractiveObject` and the other pawn classes with their
-     own table;
-   - `DoesSpawnChampion` on the other balance classes;
-   - the resolver's add, remove and set-base;
+2. **Not read (historical — first three bullets superseded by [NATIVE_TARGETABLE_RESOLVER_GAPS.md](NATIVE_TARGETABLE_RESOLVER_GAPS.md), decision `2026-12-05-61`):**
+   - *(resolved in `NATIVE_TARGETABLE_RESOLVER_GAPS.md`)* `IsChampion` on `WillowVehicle`, `WillowProjectile`, `WillowInteractiveObject` and the other pawn classes with their own table;
+   - *(resolved in `NATIVE_TARGETABLE_RESOLVER_GAPS.md`)* `DoesSpawnChampion` on the other balance classes;
+   - *(resolved in `NATIVE_TARGETABLE_RESOLVER_GAPS.md`)* the resolver's add, remove and set-base;
    - which spawn step evaluates the attribute on the mind.
 3. **For the hub:** the port's spawn does not fill `BalanceDefinitionState`. A later lane may need it for any rule that
    reads a pawn's balance.

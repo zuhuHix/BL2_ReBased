@@ -11,11 +11,11 @@
 //! stored, loaded or not; the native never loads it.
 //!
 //! **The preflight** (section 4; write-free, loads nothing, since under #518 a lazy load is a write):
-//! 1. the collection is an unloaded handle: `NotYet { NotRead }`, [`COLLECTION_NOT_LOADED`];
+//! 1. the collection is an unloaded handle: `NotYet { LayerAbsent }`, [`COLLECTION_NOT_LOADED`];
 //! 2. `ParticleEffects` is declared as a dynamic array of a struct whose `Expression` and `ParticleEffect` are object
 //!    references, else a `VmError::Script` naming the field;
 //! 3. the entries are checked in array order up to and including the first with no `Expression` (later ones can never
-//!    be reached): an `Expression` there that is an unloaded handle is `NotYet { NotRead }`, [`EVALUATOR_NOT_LOADED`].
+//!    be reached): an `Expression` there that is an unloaded handle is `NotYet { LayerAbsent }`, [`EVALUATOR_NOT_LOADED`].
 //!    That is a **port convention, not game behaviour**: the game evaluates on demand and stops at the first entry
 //!    that passes, so this check is stricter than the game's. It keeps the preflight free of evaluator calls.
 //!
@@ -25,7 +25,7 @@
 //!    `RootChild`, a `CompoundExpressionEvaluator`'s `Expression1` and `Expression2`, whose `Evaluate` bindings, in
 //!    `ow-combat`, evaluate those children; review r1 of #686), every node must be resident (else
 //!    [`EVALUATOR_NOT_LOADED`]) and its `Evaluate` must resolve with the class code already loaded
-//!    (`Vm::find_loaded_method`), else `NotYet { NotRead }`, [`EVALUATOR_CODE_NOT_LOADED`] (lane
+//!    (`Vm::find_loaded_method`), else `NotYet { LayerAbsent }`, [`EVALUATOR_CODE_NOT_LOADED`] (lane
 //!    PARTICLE-EFFECT-CODE-LOAD: looking it up would load the class's code, which registers functions and can intern
 //!    names, a write under #518's rule). Only the cold outcome is refused here: a class with no `Evaluate` stays the
 //!    walk's script error when the walk reaches it, so an earlier entry that passes still answers (review r1 of #686).
@@ -33,7 +33,7 @@
 //!    look their children up with `find_method`, which, with every node checked warm here, loads nothing. This is a
 //!    loading discipline, not a rule change: with the code loaded, the answer is the same. Composite evaluator classes
 //!    other than these two are not walked (their children, if any, are not known to this preflight). A
-//!    `FlagExpressionEvaluator` node is refused, `NotYet { NotRead }`, [`EVALUATOR_CHILDREN_NOT_PROVEN`] (review r2 of
+//!    `FlagExpressionEvaluator` node is refused, `NotYet { LayerAbsent }`, [`EVALUATOR_CHILDREN_NOT_PROVEN`] (review r2 of
 //!    #686): its binding (`ow-skills` `action_skill::flag_expression`) loads the definitions, expressions and resolvers
 //!    it reaches and dispatches a nested expression through a lookup that can load class code, a graph this preflight
 //!    cannot prove load-free.
@@ -60,9 +60,12 @@ use ow_vm::api::{NativeCall, NativeFn, Vm};
 use ow_vm::error::VmError;
 
 use super::bad;
+use ow_world::world::component_setters::check_not_skipped;
 
 /// The record this native follows.
 pub const RECORD: &str = "NATIVE_GET_PARTICLE_EFFECT.md";
+/// The absent layer named for load-free residency guards (NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md §6).
+pub const DEFS_LAYER: &str = "ow-defs (definitions and evaluator class code must be preloaded; a load is a write)";
 
 /// The native key [`register`] binds in Off.
 pub const GET_PARTICLE_EFFECT: &str = "EffectCollectionDefinition.GetParticleEffect(object)";
@@ -81,15 +84,31 @@ pub const EVALUATOR_CODE_NOT_LOADED: &str =
 pub const EVALUATOR_CHILDREN_NOT_PROVEN: &str = "GetParticleEffect: an evaluator whose children this native cannot \
      dispatch without a load (a FlagExpressionEvaluator; a load is a write)";
 
-/// The evaluator class whose children rule 5 cannot follow read-only (review r2 of #686).
+/// The evaluator class whose children rule 5 transitively preflights (and refuses write-free wherever load-freedom
+/// cannot be established; `NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md` §6).
 const FLAG_EVALUATOR: &str = "GearboxFramework.FlagExpressionEvaluator";
+const OBJECT_FUNCTION_FLAG_RESOLVER: &str = "GearboxFramework.ObjectFunctionFlagValueResolver";
 
 /// The collection's one field.
 const EFFECTS: &str = "ParticleEffects";
 
-/// The #518 counters: committed writes, random draws, load transitions.
-fn counters(vm: &Vm) -> (u64, u64, u64) {
-    (vm.space.heap.committed_writes(), vm.rng.draws(), vm.defs.load_transitions())
+/// Scoped guard set by [`get_particle_effect`] while dispatching evaluators so downstream evaluators (such as
+/// `FlagExpressionEvaluator` and `AttributeExpressionEvaluator`) refuse cold handles or unloaded class code instead of
+/// lazily loading them if an earlier callback mutated a later evaluator's references.
+#[derive(Debug, Default)]
+pub struct RequireResidentEvaluators(pub std::cell::Cell<usize>);
+
+impl RequireResidentEvaluators {
+    /// Whether an active [`get_particle_effect`] dispatch currently requires load-free residency.
+    pub fn is_active(vm: &Vm) -> bool {
+        vm.service::<Self>()
+            .is_some_and(|s| s.try_borrow().is_ok_and(|g| g.0.get() > 0))
+    }
+}
+
+/// The #518 counters: committed writes, random draws, load transitions, and class-code loads.
+fn counters(vm: &Vm) -> (u64, u64, u64, u64) {
+    (vm.space.heap.committed_writes(), vm.rng.draws(), vm.defs.load_transitions(), vm.class_code_loads())
 }
 
 /// One entry as the walk reads it: `(Expression, ParticleEffect)`.
@@ -103,7 +122,7 @@ fn plan(vm: &Vm, collection: ObjRef) -> Result<Vec<Entry>, VmError> {
         return Err(bad(what, "the collection's load failed"));
     }
     if vm.defs.is_unloaded(&vm.space, collection) {
-        return Err(NotYet::not_read(COLLECTION_NOT_LOADED, RECORD).into());
+        return Err(NotYet::layer_absent(COLLECTION_NOT_LOADED, DEFS_LAYER, RECORD).into());
     }
     let class = vm.space.heap.get(collection)?.class;
     let classes = &vm.space.classes;
@@ -125,6 +144,7 @@ fn plan(vm: &Vm, collection: ObjRef) -> Result<Vec<Entry>, VmError> {
         }
     };
     let (expression, effect) = (index("Expression")?, index("ParticleEffect")?);
+    check_not_skipped(vm, collection, EFFECTS, what, RECORD)?;
     let value = vm.space.read(collection, PropAddr::scalar(p))?;
     let entries = value.elements().ok_or_else(|| bad(what, format!("{EFFECTS} holds {}", value.kind_name())))?;
     let mut reachable = Vec::new();
@@ -141,7 +161,7 @@ fn plan(vm: &Vm, collection: ObjRef) -> Result<Vec<Entry>, VmError> {
                 return Err(bad(what, "an entry's evaluator failed to load"));
             }
             if vm.defs.is_unloaded(&vm.space, e) {
-                return Err(NotYet::not_read(EVALUATOR_NOT_LOADED, RECORD).into());
+                return Err(NotYet::layer_absent(EVALUATOR_NOT_LOADED, DEFS_LAYER, RECORD).into());
             }
         }
         reachable.push((e, fx));
@@ -155,34 +175,33 @@ fn plan(vm: &Vm, collection: ObjRef) -> Result<Vec<Entry>, VmError> {
 /// The attribute evaluator class whose operands the preflight checks (review r1 of #573, item 2).
 pub const ATTRIBUTE_EVALUATOR: &str = "GearboxFramework.AttributeExpressionEvaluator";
 
-/// Preflight rule 4 (review r1 of #573, item 2; a port convention, not game behaviour): for each reachable evaluator
-/// that is an [`ATTRIBUTE_EVALUATOR`], each set operand of its `Expression` goes through
-/// [`ow_attr::AttributeSystem::preflight_read_resident`]. A cold operand or resolver is `NotYet { NotRead }` before any
-/// load, and a value resolver class nothing implements is refused by its name before any evaluation. Loads and writes
-/// nothing. A refusal only an evaluation can find stays the walk's, under the partial-writes rule.
-fn check_operands(vm: &mut Vm, entries: &[Entry]) -> Result<(), VmError> {
+/// Preflight rule 4 (review r1 of #573, item 2; a port convention, not game behaviour): for an evaluator node that is
+/// an [`ATTRIBUTE_EVALUATOR`] (top-level or nested inside a composite or `FlagExpressionEvaluator`), each set operand
+/// of its `Expression` goes through [`ow_attr::AttributeSystem::preflight_read_resident`]. A cold operand or resolver
+/// is `NotYet { NotRead }` before any load, and a value resolver class nothing implements is refused by its name before
+/// any evaluation. Loads and writes nothing. A refusal only an evaluation can find stays the walk's, under the
+/// partial-writes rule.
+fn check_attribute_operands(vm: &mut Vm, node: ObjRef) -> Result<(), VmError> {
     let Some(class) = vm.space.classes.by_path(ATTRIBUTE_EVALUATOR) else {
         return Ok(());
     };
-    for &(e, _) in entries {
-        let Some(e) = e else { continue };
-        if !vm.space.classes.is_child_of(vm.space.heap.get(e)?.class, class) {
-            continue;
+    if !vm.space.classes.is_child_of(vm.space.heap.get(node)?.class, class) {
+        return Ok(());
+    }
+    check_not_skipped(vm, node, "Expression", GET_PARTICLE_EFFECT, RECORD)?;
+    let expression = crate::equip::read_prop(vm, node, "Expression")
+        .ok_or_else(|| bad(GET_PARTICLE_EFFECT, "an attribute evaluator has no Expression"))?;
+    let mut operands = Vec::new();
+    for name in ["AttributeOperand1", "AttributeOperand2"] {
+        match ow_attr::eval::field(&vm.space, &expression, name)? {
+            Value::Object(Some(o)) => operands.push(*o),
+            Value::Object(None) => {}
+            other => return Err(bad(GET_PARTICLE_EFFECT, format!("{name} holds {}", other.kind_name()))),
         }
-        let expression = crate::equip::read_prop(vm, e, "Expression")
-            .ok_or_else(|| bad(GET_PARTICLE_EFFECT, "an attribute evaluator has no Expression"))?;
-        let mut operands = Vec::new();
-        for name in ["AttributeOperand1", "AttributeOperand2"] {
-            match ow_attr::eval::field(&vm.space, &expression, name)? {
-                Value::Object(Some(o)) => operands.push(*o),
-                Value::Object(None) => {}
-                other => return Err(bad(GET_PARTICLE_EFFECT, format!("{name} holds {}", other.kind_name()))),
-            }
-        }
-        let sys = vm.attrs.clone();
-        for o in operands {
-            sys.preflight_read_resident(o, &mut ow_attr::api::EvalCx::new(&mut *vm))?;
-        }
+    }
+    let sys = vm.attrs.clone();
+    for o in operands {
+        sys.preflight_read_resident(o, &mut ow_attr::api::EvalCx::new(&mut *vm))?;
     }
     Ok(())
 }
@@ -196,40 +215,197 @@ const COMPOSITES: [(&str, &[&str]); 2] = [
 /// How many evaluator nodes rule 5 walks at most from one entry (more is a data error).
 const NODE_LIMIT: usize = 1024;
 
-/// Preflight rule 5 over `root` and the composite children it reaches (module documentation), reading resident
-/// objects only. Refuses only what would need a load; a node with no `Evaluate` is left to the walk.
-fn check_dispatch(vm: &Vm, root: ObjRef) -> Result<(), VmError> {
+fn check_handle_resident(vm: &Vm, handle: ObjRef, what_failed: &str) -> Result<(), VmError> {
+    if vm.defs.is_failed(&vm.space, handle) {
+        return Err(bad(GET_PARTICLE_EFFECT, what_failed));
+    }
+    if vm.defs.is_unloaded(&vm.space, handle) {
+        return Err(NotYet::layer_absent(EVALUATOR_NOT_LOADED, DEFS_LAYER, RECORD).into());
+    }
+    Ok(())
+}
+
+/// Transitive load-free preflight for a `GearboxFramework.FlagExpressionEvaluator`
+/// (`NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md` §6; UNVERIFIED):
+/// - Verifies `FlagChain` (refusing decode-skipped fields as `NotRead`), each entry's `TimeSeconds` initialization
+///   operands, `FlagDefinition` residency, and pushes nested `EvaluationExpression` evaluators onto `stack` so their
+///   residency and `Evaluate` class code are verified transitively.
+/// - Checks `ContextResolverChain` and `ValueResolver` residency, plus `ObjectFunctionFlagValueResolver`'s
+///   `FunctionCall` class code on `context` when resolvable without running resolvers.
+/// - Retains the write-free [`EVALUATOR_CHILDREN_NOT_PROVEN`] refusal whenever load-freedom cannot be established
+///   statically (non-empty `ContextResolverChain` whose runtime output handle cannot be proven resident without running
+///   the resolver, non-constant `TimeSeconds` operands, or `ValueResolver` whose runtime target/class code cannot be
+///   proven warm).
+fn check_flag_evaluator(
+    vm: &Vm,
+    node: ObjRef,
+    context: Option<ObjRef>,
+    stack: &mut Vec<ObjRef>,
+) -> Result<(), VmError> {
+    if let Some(ctx) = context {
+        check_handle_resident(vm, ctx, "the context object failed to load")?;
+    }
+    let node_cls = vm.space.heap.get(node)?.class;
+    let Some(chain_p) = vm.space.prop(node_cls, "FlagChain") else {
+        return Err(NotYet::layer_absent(EVALUATOR_CHILDREN_NOT_PROVEN, DEFS_LAYER, RECORD).into());
+    };
+    check_not_skipped(vm, node, "FlagChain", GET_PARTICLE_EFFECT, RECORD)?;
+    let chain_val = vm.space.read(node, PropAddr::scalar(chain_p))?;
+    let Some(entries) = chain_val.elements() else {
+        return Err(NotYet::layer_absent(EVALUATOR_CHILDREN_NOT_PROVEN, DEFS_LAYER, RECORD).into());
+    };
+    let obj_fn_cls = vm.space.classes.by_path(OBJECT_FUNCTION_FLAG_RESOLVER);
+    for entry in entries {
+        let Some(s) = entry.as_struct() else {
+            return Err(NotYet::layer_absent(EVALUATOR_CHILDREN_NOT_PROVEN, DEFS_LAYER, RECORD).into());
+        };
+        let Some(layout) = vm.space.classes.struct_layout(s.ty) else {
+            return Err(NotYet::layer_absent(EVALUATOR_CHILDREN_NOT_PROVEN, DEFS_LAYER, RECORD).into());
+        };
+        // 1. Check `TimeSeconds` initialization operands if present on the conditional struct.
+        if let Some((ti, _)) = vm.space.names.find("TimeSeconds").and_then(|id| layout.field(id))
+            && let Some(ts_val) = s.fields.get(ti as usize)
+            && ts_val.as_struct().is_some()
+        {
+            let data = ow_attr::eval::init_data(&vm.space, ts_val)?;
+            if let Some(attr) = data.base_value_attribute {
+                check_handle_resident(vm, attr, "a TimeSeconds BaseValueAttribute failed to load")?;
+                return Err(NotYet::layer_absent(EVALUATOR_CHILDREN_NOT_PROVEN, DEFS_LAYER, RECORD).into());
+            }
+            if let Some(init_def) = data.initialization_definition {
+                check_handle_resident(vm, init_def, "a TimeSeconds InitializationDefinition failed to load")?;
+                return Err(NotYet::layer_absent(EVALUATOR_CHILDREN_NOT_PROVEN, DEFS_LAYER, RECORD).into());
+            }
+        }
+        // 2. Check `FlagDefinition` residency and its nested expression / resolver graph.
+        let Some((di, _)) = vm.space.names.find("FlagDefinition").and_then(|id| layout.field(id)) else {
+            return Err(NotYet::layer_absent(EVALUATOR_CHILDREN_NOT_PROVEN, DEFS_LAYER, RECORD).into());
+        };
+        let def = match s.fields.get(di as usize) {
+            Some(Value::Object(Some(d))) => *d,
+            Some(Value::Object(None)) | Some(Value::None) => continue,
+            _ => return Err(NotYet::layer_absent(EVALUATOR_CHILDREN_NOT_PROVEN, DEFS_LAYER, RECORD).into()),
+        };
+        check_handle_resident(vm, def, "a FlagDefinition failed to load")?;
+        let def_cls = vm.space.heap.get(def)?.class;
+
+        // 2a. Nested `EvaluationExpression`: check residency, `Evaluate` class code, and children transitively.
+        if let Some(ep) = vm.space.prop(def_cls, "EvaluationExpression") {
+            check_not_skipped(vm, def, "EvaluationExpression", GET_PARTICLE_EFFECT, RECORD)?;
+            if let Value::Object(Some(expr)) = vm.space.read(def, PropAddr::scalar(ep))? {
+                stack.push(*expr);
+            }
+        }
+
+        // 2b. `ContextResolverChain`: verify every resolver is resident; if any resolver is set, retain the write-free
+        // refusal because its runtime output object cannot be proven resident without invoking the resolver.
+        let mut has_context_resolver = false;
+        if let Some(cp) = vm.space.prop(def_cls, "ContextResolverChain") {
+            check_not_skipped(vm, def, "ContextResolverChain", GET_PARTICLE_EFFECT, RECORD)?;
+            if let Some(resolvers) = vm.space.read(def, PropAddr::scalar(cp))?.elements() {
+                for r in resolvers {
+                    if let Value::Object(Some(res)) = *r {
+                        check_handle_resident(vm, res, "a ContextResolverChain entry failed to load")?;
+                        has_context_resolver = true;
+                    }
+                }
+            }
+        }
+        if has_context_resolver {
+            return Err(NotYet::layer_absent(EVALUATOR_CHILDREN_NOT_PROVEN, DEFS_LAYER, RECORD).into());
+        }
+
+        // 2c. `ValueResolver`: check residency and `ObjectFunctionFlagValueResolver.FunctionCall` class code on
+        // `context` (retaining write-free refusal wherever load-freedom cannot be established statically).
+        if let Some(vp) = vm.space.prop(def_cls, "ValueResolver") {
+            check_not_skipped(vm, def, "ValueResolver", GET_PARTICLE_EFFECT, RECORD)?;
+            if let Value::Object(Some(vr)) = *vm.space.read(def, PropAddr::scalar(vp))? {
+                check_handle_resident(vm, vr, "a FlagDefinition ValueResolver failed to load")?;
+                let vr_cls = vm.space.heap.get(vr)?.class;
+                if obj_fn_cls.is_some_and(|c| vm.space.classes.is_child_of(vr_cls, c)) {
+                    check_not_skipped(vm, vr, "FunctionCall", GET_PARTICLE_EFFECT, RECORD)?;
+                    let Some(ctx) = context else {
+                        return Err(NotYet::layer_absent(EVALUATOR_CHILDREN_NOT_PROVEN, DEFS_LAYER, RECORD).into());
+                    };
+                    let ctx_o = vm.space.heap.get(ctx)?;
+                    if let Some(fp) = vm.space.prop(vr_cls, "FunctionCall")
+                        && let Value::Str(fn_name) = vm.space.read(vr, PropAddr::scalar(fp))?
+                        && !fn_name.is_empty()
+                        && vm.find_loaded_method(ctx_o.class, fn_name, ctx_o.state).is_none()
+                    {
+                        return Err(NotYet::layer_absent(EVALUATOR_CODE_NOT_LOADED, DEFS_LAYER, RECORD).into());
+                    }
+                }
+                return Err(NotYet::layer_absent(EVALUATOR_CHILDREN_NOT_PROVEN, DEFS_LAYER, RECORD).into());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Preflight rule 5 over `root` and the composite/flag children it reaches (module documentation), reading resident
+/// objects only. Uses 3-color iterative DFS to reject cycles before dispatch, verifies attribute operands on every
+/// visited `AttributeExpressionEvaluator` (top-level and nested), and refuses only what would need a load; a node with
+/// no `Evaluate` is left to the walk.
+fn check_dispatch(vm: &mut Vm, root: ObjRef, context: Option<ObjRef>) -> Result<(), VmError> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Color {
+        Active,
+        Done,
+    }
+    enum Visit {
+        Enter(ObjRef),
+        Exit(ObjRef),
+    }
+
     let composites: Vec<(ow_object::ids::ClassId, &[&str])> =
         COMPOSITES.iter().filter_map(|(path, fields)| vm.space.classes.by_path(path).map(|c| (c, *fields))).collect();
     let flag = vm.space.classes.by_path(FLAG_EVALUATOR);
-    let mut seen = std::collections::BTreeSet::new();
-    let mut stack = vec![root];
-    while let Some(node) = stack.pop() {
-        if !seen.insert(node) {
-            continue;
-        }
-        if seen.len() > NODE_LIMIT {
-            return Err(bad(GET_PARTICLE_EFFECT, format!("an evaluator graph of more than {NODE_LIMIT} nodes")));
-        }
-        if vm.defs.is_failed(&vm.space, node) {
-            return Err(bad(GET_PARTICLE_EFFECT, "an entry's evaluator failed to load"));
-        }
-        if vm.defs.is_unloaded(&vm.space, node) {
-            return Err(NotYet::not_read(EVALUATOR_NOT_LOADED, RECORD).into());
-        }
-        let o = vm.space.heap.get(node)?;
-        if flag.is_some_and(|f| vm.space.classes.is_child_of(o.class, f)) {
-            return Err(NotYet::not_read(EVALUATOR_CHILDREN_NOT_PROVEN, RECORD).into());
-        }
-        if vm.find_loaded_method(o.class, "Evaluate", o.state).is_none() {
-            return Err(NotYet::not_read(EVALUATOR_CODE_NOT_LOADED, RECORD).into());
-        }
-        for &(class, fields) in &composites {
-            if vm.space.classes.is_child_of(o.class, class) {
-                for f in fields {
-                    if let Some(Value::Object(Some(child))) = crate::equip::read_prop(vm, node, f) {
-                        stack.push(child);
+    let mut colors = std::collections::BTreeMap::<ObjRef, Color>::new();
+    let mut stack = vec![Visit::Enter(root)];
+    while let Some(step) = stack.pop() {
+        match step {
+            Visit::Exit(node) => {
+                colors.insert(node, Color::Done);
+            }
+            Visit::Enter(node) => {
+                match colors.get(&node).copied() {
+                    Some(Color::Active) => {
+                        return Err(bad(GET_PARTICLE_EFFECT, "an evaluator graph that loops back on itself"));
                     }
+                    Some(Color::Done) => continue,
+                    None => {}
+                }
+                colors.insert(node, Color::Active);
+                if colors.len() > NODE_LIMIT {
+                    return Err(bad(GET_PARTICLE_EFFECT, format!("an evaluator graph of more than {NODE_LIMIT} nodes")));
+                }
+                stack.push(Visit::Exit(node));
+                check_handle_resident(vm, node, "an entry's evaluator failed to load")?;
+                let (node_class, node_state) = {
+                    let o = vm.space.heap.get(node)?;
+                    (o.class, o.state)
+                };
+                if vm.find_loaded_method(node_class, "Evaluate", node_state).is_none() {
+                    return Err(NotYet::layer_absent(EVALUATOR_CODE_NOT_LOADED, DEFS_LAYER, RECORD).into());
+                }
+                check_attribute_operands(vm, node)?;
+                let mut children = Vec::new();
+                if flag.is_some_and(|f| vm.space.classes.is_child_of(node_class, f)) {
+                    check_flag_evaluator(vm, node, context, &mut children)?;
+                }
+                for &(class, fields) in &composites {
+                    if vm.space.classes.is_child_of(node_class, class) {
+                        for f in fields {
+                            check_not_skipped(vm, node, f, GET_PARTICLE_EFFECT, RECORD)?;
+                            if let Some(Value::Object(Some(child))) = crate::equip::read_prop(vm, node, f) {
+                                children.push(child);
+                            }
+                        }
+                    }
+                }
+                for child in children.into_iter().rev() {
+                    stack.push(Visit::Enter(child));
                 }
             }
         }
@@ -242,7 +418,7 @@ fn check_dispatch(vm: &Vm, root: ObjRef) -> Result<(), VmError> {
 fn evaluate_fn(vm: &Vm, evaluator: ObjRef) -> Result<ow_object::ids::FuncId, VmError> {
     let o = vm.space.heap.get(evaluator)?;
     match vm.find_loaded_method(o.class, "Evaluate", o.state) {
-        None => Err(NotYet::not_read(EVALUATOR_CODE_NOT_LOADED, RECORD).into()),
+        None => Err(NotYet::layer_absent(EVALUATOR_CODE_NOT_LOADED, DEFS_LAYER, RECORD).into()),
         Some(None) => Err(bad(GET_PARTICLE_EFFECT, "an entry's evaluator has no Evaluate")),
         Some(Some(f)) => Ok(f),
     }
@@ -257,21 +433,48 @@ fn evaluate(vm: &mut Vm, evaluator: ObjRef, context: Option<ObjRef>) -> Result<b
     }
 }
 
+/// Dispatches `evaluate` with [`RequireResidentEvaluators`] active so nested evaluators refuse cold handles/code
+/// instead of lazily loading if an earlier callback mutated their references.
+fn evaluate_guarded(vm: &mut Vm, evaluator: ObjRef, context: Option<ObjRef>) -> Result<bool, VmError> {
+    let guard = match vm.service::<RequireResidentEvaluators>() {
+        Some(g) => g,
+        None => vm.add_service(RequireResidentEvaluators::default())?,
+    };
+    let prev = {
+        let g = guard.try_borrow().map_err(|_| VmError::ServiceBorrowed("RequireResidentEvaluators"))?;
+        let prev = g.0.get();
+        g.0.set(prev + 1);
+        prev
+    };
+    let outcome = ow_attr::eval::load_free(GET_PARTICLE_EFFECT, || evaluate(vm, evaluator, context));
+    if let Ok(g) = guard.try_borrow() {
+        g.0.set(prev);
+    }
+    outcome
+}
+
 /// The native's body (module documentation).
 pub fn get_particle_effect(vm: &mut Vm, collection: ObjRef, context: Option<ObjRef>) -> Result<Option<ObjRef>, VmError> {
     let start = counters(vm);
     let entries = plan(vm, collection)?;
-    check_operands(vm, &entries)?;
     for &(e, _) in &entries {
         if let Some(e) = e {
-            check_dispatch(vm, e)?;
+            check_dispatch(vm, e, context)?;
         }
     }
     for (expression, effect) in entries {
         let Some(evaluator) = expression else {
             return Ok(effect);
         };
-        match evaluate(vm, evaluator, context) {
+        if counters(vm) != start
+            && let Err(e) = check_dispatch(vm, evaluator, context)
+        {
+            return Err(match e {
+                VmError::NotYet(n) => n.after_partial_writes().into(),
+                other => other,
+            });
+        }
+        match evaluate_guarded(vm, evaluator, context) {
             Ok(true) => return Ok(effect),
             Ok(false) => {}
             Err(VmError::NotYet(n)) if counters(vm) != start => return Err(n.after_partial_writes().into()),
