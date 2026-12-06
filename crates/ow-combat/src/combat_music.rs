@@ -419,6 +419,7 @@ pub fn combat_music_manager(vm: &mut Vm, game: ObjRef) -> Result<ObjRef, VmError
                 let slots = vm.space.heap.get(default)?.slots.clone();
                 let m = vm.space.alloc(class, "CombatMusicManager", Some(game), Origin::Runtime)?;
                 vm.space.heap.get_mut(m)?.slots = slots;
+                vm.defs.inherit_skipped_taints(&vm.space, m, default);
                 m
             }
             None => ow_vm::interp::instantiate_from_defaults(vm, class)?,

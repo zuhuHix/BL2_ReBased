@@ -63,7 +63,7 @@ use crate::ids::{ClassId, NameId, ObjRef, PropAddr, PropId, StructId};
 use crate::layout::{ClassTable, LayoutError, PropKind};
 use crate::names::NameTable;
 use crate::value::{DelegateValue, Value, clear_refs, mentions};
-use ow_core::FixedHashSet;
+use ow_core::{FixedHashMap, FixedHashSet};
 
 /// Where an object came from.
 #[non_exhaustive]
@@ -264,12 +264,24 @@ impl std::fmt::Debug for Watched {
     }
 }
 
+/// Per-object latest write counter of committed whole-property writes ([`Heap::write`] or empty-path
+/// [`Heap::write_in`] on a scalar or dynamic-array property). Its `Debug` form is constant, as [`Writes`]'s is.
+#[derive(Clone, Default)]
+struct WholeWrites(FixedHashMap<(ObjRef, PropId), u64>);
+
+impl std::fmt::Debug for WholeWrites {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("_")
+    }
+}
+
 /// The arena. See the module documentation.
 #[derive(Debug, Clone, Default)]
 pub struct Heap {
     entries: Vec<Entry>,
     writes: Writes,
     watched: Watched,
+    whole_writes: WholeWrites,
     /// Freed slots to reuse, last freed first.
     free: Vec<u32>,
     /// Every allocation in creation order; freed handles are skipped and compacted away now and then.
@@ -427,6 +439,21 @@ impl Heap {
         }
     }
 
+    /// The [`Heap::committed_writes`] counter at which `(o, prop)` last received a committed whole-property write
+    /// ([`Heap::write`] or empty-path [`Heap::write_in`] on a single-slot declaration, i.e. `array_dim <= 1`), or
+    /// `None` if no such write has committed on `o`.
+    pub fn last_whole_write(&self, o: ObjRef, prop: PropId) -> Option<u64> {
+        self.contains(o)
+            .then(|| self.whole_writes.0.get(&(o, prop)).copied())
+            .flatten()
+    }
+
+    fn record_whole_write(&mut self, classes: &ClassTable, o: ObjRef, a: PropAddr) {
+        if a.index == 0 && classes.decl(a.prop).is_some_and(|d| d.array_dim <= 1) {
+            self.whole_writes.0.insert((o, a.prop), self.writes.0);
+        }
+    }
+
     /// Reports a write committed in place through [`Heap::get_mut`] or [`Heap::slot_mut`], for
     /// [`Heap::committed_writes`].
     pub fn note_write(&mut self) {
@@ -483,6 +510,7 @@ impl Heap {
         *self.slot_mut(classes, o, a)? = v;
         self.writes.0 += 1;
         self.count_watched(o, a.prop);
+        self.record_whole_write(classes, o, a);
         Ok(())
     }
 
@@ -569,6 +597,9 @@ impl Heap {
         *target = v;
         self.writes.0 += 1;
         self.count_watched(o, a.prop);
+        if path.is_empty() {
+            self.record_whole_write(classes, o, a);
+        }
         Ok(())
     }
 
@@ -766,6 +797,9 @@ impl Heap {
         if self.stale_in_order > 32 && self.stale_in_order * 2 > self.order.len() {
             let entries = &self.entries;
             self.order.retain(|r| Self::is_current(entries, *r));
+            self.whole_writes
+                .0
+                .retain(|&(r, _), _| Self::is_current(entries, r));
             self.stale_in_order = 0;
         }
     }
