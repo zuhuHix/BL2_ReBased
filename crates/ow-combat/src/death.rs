@@ -35,8 +35,20 @@ pub const RECORD: &str = "COMBAT_DEATH.md; NATIVE_COMBAT_GROUNDWORK.md section 4
 /// This crate's name as the owner of the consumer handles it gives out (`ow_behavior::kernel::natives`).
 pub const CONSUMER_OWNER: &str = "ow-combat";
 
+/// Which provider family a [`BehaviorEvent`] targets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BehaviorTarget {
+    /// Death definition's provider (plus class provider when `broadcast` is true).
+    #[default]
+    Death,
+    /// AI definition's own provider (`AIDefinition` / `WillowAIDefinition`), never colliding with a pawn's cached
+    /// death provider.
+    AiDefinition,
+}
+
 /// A behavior event the death chain raises on a pawn's providers (`BodyClassDeathDefinition.OnKilledBy`,
-/// `OnPlayDeathPizazz`, `OnDeathNonGib`, `OnDeathGib`, and a custom event a script behavior broadcasts). The owner of
+/// `OnPlayDeathPizazz`, `OnDeathNonGib`, `OnDeathGib`, a custom event a script behavior broadcasts, or an AI
+/// definition event such as `AIDefinition.OnKilledPawn` / `WillowAIDefinition.OnRevivedPlayerMaster`). The owner of
 /// the providers raises it ([`crate::hit::CombatState::on_behavior_event`]).
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,6 +59,10 @@ pub struct BehaviorEvent {
     pub name: String,
     /// `BehaviorKernel.BroadcastBehaviorEventFromScript`: every provider of the consumer, not the death definition's.
     pub broadcast: bool,
+    /// Which provider family the event targets (`Death` vs `AiDefinition`).
+    pub target: BehaviorTarget,
+    /// Optional typed payload (`OnKilledPawn`: `[PayloadElement::object(killed)]`); `None` for payload-less events.
+    pub payload: Option<Vec<ow_behavior::kernel::PayloadElement>>,
 }
 
 /// The death definition events the natives raise.
@@ -86,6 +102,16 @@ pub(crate) fn bind_presentation_no_ops(vm: &mut Vm) -> Result<(), VmError> {
         // In Off, StopSounds has its own rule (crate::bleed_natives, NATIVE_RECENT_DAMAGE_AND_LINK14_BLEED.md §5.6;
         // lane IMPL-LINK14-BLEED-NATIVES); Reference keeps this no-op.
         if path == crate::bleed_natives::STOP_SOUNDS && vm.parity == ow_core::ParityMode::Off {
+            continue;
+        }
+        // In Off, SetVehicleRBActorEnabled has its own rule (crate::l3_l5_tail, NATIVE_L3_L5_TAIL.md §4.5; lane
+        // IMPL-L3-L5-TAIL-AND-UNINIT-SKILL-TREE); Reference keeps this no-op.
+        if path == crate::l3_l5_tail::SET_VEHICLE_RB_ACTOR_ENABLED && vm.parity == ow_core::ParityMode::Off {
+            continue;
+        }
+        // In Off, SetRBCollidesWithChannel has its own rule (crate::l14_respawn_tail,
+        // NATIVE_L14_BLEED_OUT_RESPAWN.md §3.3; lane IMPL-L14-BLEED-OUT-RESPAWN); Reference keeps this no-op.
+        if path == crate::l14_respawn_tail::SET_RB_COLLIDES_WITH_CHANNEL && vm.parity == ow_core::ParityMode::Off {
             continue;
         }
         bind_fn(vm, path, |_| Ok(Value::None))?;
@@ -161,6 +187,46 @@ pub fn enable_deaths(vm: &mut Vm) -> Result<(), VmError> {
     with_state(vm, |s| s.deaths = true)
 }
 
+/// Preloads `pawn.BodyClass`, its `AnimationParentBody` ancestor chain (in `ParityMode::Off`, logging any unloaded
+/// ancestor), and `BodyClass.DeathDef` without mutating `pawn`. Called ahead of adoption writes in Off so a failed
+/// body/ancestor preload never leaves a partially adopted pawn with `MyWillowMind` set.
+pub(crate) fn preload_body_for_death(vm: &mut Vm, pawn: ObjRef) -> Result<Option<(ObjRef, Option<ObjRef>)>, VmError> {
+    let Some(body) = object(vm, pawn, "BodyClass")? else {
+        return Ok(None);
+    };
+    let body = loaded(vm, body)?;
+    if vm.parity == ow_core::ParityMode::Off {
+        let mut seen = std::collections::BTreeSet::new();
+        seen.insert(body);
+        let mut cur = body;
+        while seen.len() <= 64
+            && let Some(parent) = object(vm, cur, "AnimationParentBody")?
+        {
+            if !seen.insert(parent) {
+                break;
+            }
+            let was_unloaded = vm.defs.is_unloaded(&vm.space, parent);
+            let parent = loaded(vm, parent)?;
+            if was_unloaded {
+                let label = vm
+                    .defs
+                    .handle_path(parent)
+                    .unwrap_or_else(|| name_of(vm, parent));
+                vm.log.push(format!(
+                    "harness input: set-up preload: AnimationParentBody {label} (UNVERIFIED: streamed with the character)"
+                ));
+            }
+            cur = parent;
+        }
+    }
+    let death_def = if let Some(definition) = object(vm, body, "DeathDef")? {
+        Some(loaded(vm, definition)?)
+    } else {
+        None
+    };
+    Ok(Some((body, death_def)))
+}
+
 /// What the stock spawn gives a pawn that its death needs (C++ `prepareForDeath`; the rest of that path is not run):
 /// an inventory manager of its `InventoryManagerClass` (`WillowPawn.Died` drops loot only for a pawn that has one;
 /// the inventory stays empty), its own copies of its `StatusEffectComp` and `SMComponent` (the archetype holds them
@@ -192,18 +258,14 @@ pub fn prepare_for_death(vm: &mut Vm, pawn: ObjRef) -> Result<(), VmError> {
             set(vm, pawn, name, Value::Object(Some(own)))?;
         }
     }
-    if let Some(body) = object(vm, pawn, "BodyClass")? {
-        let body = loaded(vm, body)?;
-        if let Some(definition) = object(vm, body, "DeathDef")? {
-            let definition = loaded(vm, definition)?;
-            set_required(
-                vm,
-                pawn,
-                "MyDeathDef",
-                Value::Object(Some(definition)),
-                unit,
-            )?;
-        }
+    if let Some((_, Some(definition))) = preload_body_for_death(vm, pawn)? {
+        set_required(
+            vm,
+            pawn,
+            "MyDeathDef",
+            Value::Object(Some(definition)),
+            unit,
+        )?;
     }
     if let Some(mut handle) = get(vm, pawn, "ConsumerHandle")?
         && field(vm, &handle, "PID").is_some_and(|pid| integer(&pid) == -1)
@@ -333,6 +395,8 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), VmError> {
                             killer,
                             name: name.to_string(),
                             broadcast: false,
+                            target: BehaviorTarget::Death,
+                            payload: None,
                         },
                     )?;
                 }
@@ -365,6 +429,8 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), VmError> {
                     killer: None,
                     name: event,
                     broadcast: true,
+                    target: BehaviorTarget::Death,
+                    payload: None,
                 },
             )?;
         }
