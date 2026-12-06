@@ -1317,6 +1317,9 @@ fn after_insertion(
         // On the live actor, after the destroyed check (crate::placement): its refusals are unmarked here and marked
         // by the spawn's post-insertion boundary; no encroachment goes on to PostBeginPlay.
         crate::placement::after_pre_begin_play(vm, actor, req.no_collision_fail, &placed, &rotated)?;
+        if is_destroyed(&vm.space, actor)? {
+            return Ok(None);
+        }
     }
     // The world's pawn list (decision 2026-11-19-92; NATIVE_ACTOR_DESTROY_CONTROLLER.md section 4): the pawn's join
     // step is not read in NATIVE_CONTROLLER_LIST_AND_SKILL_EVENT.md, so it stays here, after PreBeginPlay and the
