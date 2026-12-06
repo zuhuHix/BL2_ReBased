@@ -348,7 +348,10 @@ impl Session {
         let census = defs.census().map_err(ItemError::from)?;
         let root = defs.packages().root().to_path_buf();
         let package = line.package.as_deref().unwrap_or(PARITY_PACKAGE);
-        let pools = PoolData::new(PoolData::one_file(&census, &root, package))?;
+        let mut pools = PoolData::new(PoolData::one_file(&census, &root, package))?;
+        if mode != ParityMode::Reference {
+            pools.initialize_class_drops(None)?;
+        }
         let (reg, data) = if mode == ParityMode::Reference {
             // The oracle reads no registry and no balance values.
             (None, RollData::new(&CensusInput::new(root.clone()))?)
@@ -392,6 +395,13 @@ impl Session {
         let mut request = PoolRequest::for_mode(self.mode);
         if let Some(rule) = line.python_sum {
             request = request.with_python_sum(rule);
+        }
+        if self.mode != ParityMode::Reference
+            && let Some(class_drops) = self
+                .pools
+                .default_class_drop_context(usize::from(snap.players.get()))
+        {
+            request = request.with_class_drops(class_drops);
         }
         let drops = roll_pool(&self.pools, self.reg.as_ref(), &path, &request, &mut cx)?;
         if self.mode == ParityMode::Reference {
@@ -625,6 +635,127 @@ mod tests {
         );
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "");
         let _ = std::fs::remove_dir_all(&out);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Sol r1 Finding #1: `Session::open` initializes runtime class drops in Off mode (and `Session::line` supplies
+    /// `ClassDropContext`) so a stock-shaped empty global class mod pool drops items in Off while Reference stays empty.
+    #[test]
+    fn off_session_initializes_class_drops_and_rolls_stock_empty_class_mod_pool() {
+        use ow_package::testkit::{Export, PackageBuilder, ints};
+
+        let dir = std::env::temp_dir().join(format!("ow-cli-items-pools-cm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cooked = dir.join("WillowGame/CookedPCConsole");
+        std::fs::create_dir_all(&cooked).unwrap();
+
+        // Build a minimal Startup.upk with an empty global CommonClassMods pool, a Siren PlayerClassIdentifierDefinition,
+        // a GlobalsDefinition referencing all 6 base class mod pools, and a rollable Shield balance inside Siren's pool.
+        let mut p = PackageBuilder::new_empty();
+        let none = p.none();
+        let core = p.add_import("Core", "Package", 0, "Core");
+        let wg_pkg = p.add_import("Core", "Package", 0, "WillowGame");
+        let cls_mfr = p.add_import("Core", "Class", wg_pkg, "ManufacturerDefinition");
+        let cls_def = p.add_import("Core", "Class", wg_pkg, "ShieldDefinition");
+        let cls_bal = p.add_import("Core", "Class", wg_pkg, "InventoryBalanceDefinition");
+        let cls_ip = p.add_import("Core", "Class", wg_pkg, "ItemPoolDefinition");
+        let cls_gd = p.add_import("Core", "Class", wg_pkg, "GlobalsDefinition");
+        let cls_pc = p.add_import("Core", "Class", wg_pkg, "PlayerClassIdentifierDefinition");
+        let _ = core;
+
+        let empty_body = || {
+            let mut b = ints(&[0]);
+            b.extend_from_slice(&none);
+            b
+        };
+        let init_struct = |p: &mut PackageBuilder, c: f32| -> Vec<u8> {
+            let mut b = Vec::new();
+            b.extend(p.float_tag("BaseValueConstant", c));
+            b.extend(p.float_tag("BaseValueScaleConstant", 1.0));
+            b.extend_from_slice(&none);
+            b
+        };
+        let mfr = p.add_export(cls_mfr, "ToyMfr", empty_body());
+        let def = p.add_export(cls_def, "ToyShieldDef", empty_body());
+        let bal = {
+            let mut need = Vec::new();
+            need.extend(p.int_tag("MinGameStage", 1));
+            need.extend(p.int_tag("MaxGameStage", 50));
+            need.extend_from_slice(&none);
+            let mut grade = Vec::new();
+            grade.extend(p.struct_tag("GameStageRequirement", "GameStageRequirement", &need));
+            let sp = init_struct(&mut p, 1.0);
+            grade.extend(p.struct_tag("MinSpawnProbabilityModifier", "AttributeInitializationData", &sp));
+            grade.extend(p.struct_tag("MaxSpawnProbabilityModifier", "AttributeInitializationData", &sp));
+            grade.extend_from_slice(&none);
+            let mut mgd = Vec::new();
+            mgd.extend(p.object_tag("Manufacturer", mfr));
+            mgd.extend(p.array_tag("Grades", 1, &grade));
+            mgd.extend_from_slice(&none);
+            let mut body = ints(&[0]);
+            body.extend(p.object_tag("InventoryDefinition", def));
+            body.extend(p.array_tag("Manufacturers", 1, &mgd));
+            body.extend_from_slice(&none);
+            p.add_export(cls_bal, "ToyCMBal", body)
+        };
+        let cm_fields = [
+            ("CommonClassMods", "Siren_01", "Pool_ClassMod_01_Common"),
+            ("UncommonClassMods", "Siren_02", "Pool_ClassMod_02_Uncommon"),
+            ("RareClassMods", "Siren_03", "Pool_ClassMod_04_Rare"),
+            ("VeryRareClassMods", "Siren_04", "Pool_ClassMod_05_VeryRare"),
+            ("LegendaryClassMods", "Siren_05", "Pool_ClassMod_06_Legendary"),
+            ("SlayerOfTerramorphousClassMods", "Siren_06", "Pool_ClassMod_06_SlayerOfTerramorphous"),
+        ];
+        let mut gd_body = ints(&[0]);
+        let mut pc_body = ints(&[0]);
+        for (field, per_name, glob_name) in cm_fields {
+            let mut bid = Vec::new();
+            bid.extend(p.object_tag("InvBalanceDefinition", bal));
+            let pr = init_struct(&mut p, 1.0);
+            bid.extend(p.struct_tag("Probability", "AttributeInitializationData", &pr));
+            bid.extend(p.bool_tag("bDropOnDeath", true));
+            bid.extend_from_slice(&none);
+            let mut sub_body = ints(&[0]);
+            let qty = init_struct(&mut p, 1.0);
+            sub_body.extend(p.struct_tag("Quantity", "AttributeInitializationData", &qty));
+            sub_body.extend(p.array_tag("BalancedItems", 1, &bid));
+            sub_body.extend_from_slice(&none);
+            let sub = p.add_export(cls_ip, per_name, sub_body);
+            // Stock global pool is EMPTY (no BalancedItems in package).
+            let mut g_body = ints(&[0]);
+            let qty2 = init_struct(&mut p, 1.0);
+            g_body.extend(p.struct_tag("Quantity", "AttributeInitializationData", &qty2));
+            g_body.extend_from_slice(&none);
+            let glob = p.add_export(cls_ip, glob_name, g_body);
+            gd_body.extend(p.object_tag(field, glob));
+            pc_body.extend(p.object_tag(field, sub));
+        }
+        gd_body.extend_from_slice(&none);
+        pc_body.extend_from_slice(&none);
+        p.add_export_with(Export::new(cls_gd, "Globals", gd_body));
+        p.add_export_with(Export::new(cls_pc, "Siren", pc_body));
+        std::fs::write(cooked.join("Startup.upk"), p.build()).unwrap();
+
+        let line = Line {
+            count: 1,
+            seeds: 1,
+            ..Line::default()
+        };
+        let mut off = Session::open(&dir, &line, ParityMode::Off).unwrap();
+        assert!(off.pools.class_drops_initialized());
+        let out_off = off.line(&line, "Pool_ClassMod_01_Common", 8, 1).unwrap();
+        assert!(
+            out_off.contains("ToyCMBal"),
+            "Off CLI session must populate and roll stock empty class mod pool: {out_off}"
+        );
+
+        let mut ref_sess = Session::open(&dir, &line, ParityMode::Reference).unwrap();
+        assert!(!ref_sess.pools.class_drops_initialized());
+        let out_ref = ref_sess.line(&line, "Pool_ClassMod_01_Common", 8, 1).unwrap();
+        assert!(
+            out_ref.contains("\"drops\":[]"),
+            "Reference CLI session must stay unchanged on raw empty package pool: {out_ref}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

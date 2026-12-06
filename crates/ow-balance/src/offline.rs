@@ -25,7 +25,7 @@ pub(crate) mod fixture;
 use ow_attr::AttributeSystem;
 use ow_attr::api::{AttrError, AttrWorld, EngineQuery, EvalCx, GlobalSlots, NumForms, WorldParts};
 use ow_core::rand::{CrtRand, CrtStream, Rand15};
-use ow_core::{NotYet, ObjectPath};
+use ow_core::{NotYet, ObjectPath, ParityMode};
 use ow_defs::DefStore;
 use ow_object::heap::{ObjectSpace, Origin};
 use ow_object::ids::{ClassId, ObjRef, PropAddr, PropId};
@@ -128,6 +128,111 @@ fn write_integer(
     Ok(())
 }
 
+/// Lazily populates `WillowGlobals.PlayThroughBasedBalanceModifiers` (4 slots, indices `0..=3`, indexed by
+/// `PlaythroughToBalance - 1`) from active DLC `DownloadableBalanceModifierDefinition` exports in `defs` (falling back
+/// to direct `BalanceModifierDefinition` exports when none are wrapped in a DLC definition;
+/// `NATIVE_ITEM_POOL_ROLL_GAPS.md` section 4.1, UNVERIFIED). Leaves the table untouched when no modifiers exist in the
+/// store.
+fn populate_playthrough_modifiers(
+    space: &mut ObjectSpace,
+    defs: &mut DefStore,
+    globals: ObjRef,
+) -> Result<(), BalanceError> {
+    let Some(prop) = declared(space, globals, "PlayThroughBasedBalanceModifiers")? else {
+        return Ok(());
+    };
+    let valid_layout = space.classes.decl(prop).is_some_and(|d| {
+        d.array_dim == 1
+            && matches!(&d.kind, PropKind::Array(inner) if matches!(**inner, PropKind::Object { .. }))
+    });
+    if !valid_layout {
+        return Ok(());
+    }
+    let census = match defs.census() {
+        Ok(c) => c,
+        Err(_) => return Ok(()),
+    };
+    fn short_class(c: &str) -> &str {
+        c.rsplit('.').next().unwrap_or(c)
+    }
+    let is_cdo = |p: &str| p.rsplit('.').next().is_some_and(|n| n.starts_with("Default__"));
+    let mut dl_paths: Vec<String> = Vec::new();
+    let mut bm_paths: Vec<String> = Vec::new();
+    for entry in &census.entries {
+        if is_cdo(&entry.path) {
+            continue;
+        }
+        let Some(holder) = entry.holders.first() else {
+            continue;
+        };
+        match short_class(&holder.class) {
+            "DownloadableBalanceModifierDefinition" => dl_paths.push(entry.path.clone()),
+            "BalanceModifierDefinition" => bm_paths.push(entry.path.clone()),
+            _ => {}
+        }
+    }
+    if dl_paths.is_empty() && bm_paths.is_empty() {
+        return Ok(());
+    }
+
+    let place_bm = |space: &mut ObjectSpace,
+                    defs: &mut DefStore,
+                    bm: ObjRef,
+                    slots: &mut [Option<ObjRef>; 4]| {
+        if defs.is_unloaded(space, bm) && defs.load(space, bm).is_err() {
+            return;
+        }
+        let Ok(obj) = space.heap.get(bm) else {
+            return;
+        };
+        let Some(p_pt) = space.prop(obj.class, "PlaythroughToBalance") else {
+            return;
+        };
+        if let Ok(Value::Int(pt)) = space.read(bm, PropAddr::scalar(p_pt))
+            && (1..=4).contains(pt)
+        {
+            slots[(*pt - 1) as usize] = Some(bm);
+        }
+    };
+
+    let mut slots: [Option<ObjRef>; 4] = [None; 4];
+    for path in &dl_paths {
+        let Ok(parsed) = ObjectPath::parse(path) else {
+            continue;
+        };
+        let Ok(Some(dl)) = defs.find(space, &parsed) else {
+            continue;
+        };
+        let Ok(obj) = space.heap.get(dl) else {
+            continue;
+        };
+        let Some(p_bm) = space.prop(obj.class, "BalanceModifier") else {
+            continue;
+        };
+        if let Ok(Value::Object(Some(bm))) = space.read(dl, PropAddr::scalar(p_bm)).cloned() {
+            place_bm(space, defs, bm, &mut slots);
+        }
+    }
+    if slots.iter().all(Option::is_none) {
+        for path in &bm_paths {
+            let Ok(parsed) = ObjectPath::parse(path) else {
+                continue;
+            };
+            let Ok(Some(bm)) = defs.find(space, &parsed) else {
+                continue;
+            };
+            place_bm(space, defs, bm, &mut slots);
+        }
+    }
+    if slots.iter().any(Option::is_some) {
+        let arr = Value::array(slots.into_iter().map(Value::Object).collect());
+        space
+            .write(globals, PropAddr::scalar(prop), arr)
+            .map_err(AttrError::from)?;
+    }
+    Ok(())
+}
+
 impl OfflineWorld {
     /// Builds the world's objects in `space` from `snapshot` (module documentation). The space must lay out
     /// [`PLAYER_CONTROLLER_CLASS`], [`REPLICATION_INFO_CLASS`], [`GAME_REPLICATION_INFO_CLASS`] and
@@ -136,7 +241,7 @@ impl OfflineWorld {
     /// otherwise). More than one player is `NotYet` (D12).
     pub fn new(
         mut space: ObjectSpace,
-        defs: Option<DefStore>,
+        mut defs: Option<DefStore>,
         snapshot: BalanceSnapshot,
     ) -> Result<Self, BalanceError> {
         snapshot.validate()?;
@@ -198,6 +303,11 @@ impl OfflineWorld {
                     Value::Object(Some(controller)),
                 )
                 .map_err(AttrError::from)?;
+        }
+        if let Some(store) = defs.as_mut()
+            && store.mode() != ParityMode::Reference
+        {
+            populate_playthrough_modifiers(&mut space, store, globals)?;
         }
         Ok(OfflineWorld {
             space,
@@ -670,6 +780,88 @@ mod tests {
             .map_err(|e| BalanceError::from(AttrError::from(e)));
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(got, want);
+    }
+
+    #[test]
+    fn offline_world_populates_cold_playthrough_modifiers_from_dlc_store() {
+        use ow_package::testkit::reflect::Declarations;
+
+        let dir = std::env::temp_dir().join(format!(
+            "ow-balance-offline-cold-mods-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let core_pkg = {
+            let mut d = Declarations::new(&[]);
+            let obj = d.cls("Object", 0);
+            d.default_object(obj, "Object");
+            d.build()
+        };
+        let willow_pkg = {
+            let mut d = Declarations::new(&["Array", "Int", "Object"]);
+            let core = d.p.add_import("Core", "Package", 0, "Core");
+            let obj = d.p.add_import("Core", "Class", core, "Object");
+            let bm_cls = d.cls("BalanceModifierDefinition", obj);
+            d.prop("Int", bm_cls, "PlaythroughToBalance", 0);
+            d.default_object(bm_cls, "BalanceModifierDefinition");
+            let dl_cls = d.cls("DownloadableBalanceModifierDefinition", obj);
+            d.prop("Object", dl_cls, "BalanceModifier", bm_cls);
+            d.default_object(dl_cls, "DownloadableBalanceModifierDefinition");
+            let wg_cls = d.cls("WillowGlobals", obj);
+            d.array_of(wg_cls, "PlayThroughBasedBalanceModifiers", "Object", bm_cls);
+            d.default_object(wg_cls, "WillowGlobals");
+            let pri_cls = d.cls("WillowPlayerReplicationInfo", obj);
+            d.prop("Int", pri_cls, "ExpLevel", 0);
+            d.default_object(pri_cls, "WillowPlayerReplicationInfo");
+            let pc_cls = d.cls("WillowPlayerController", obj);
+            d.prop("Object", pc_cls, "PlayerReplicationInfo", pri_cls);
+            d.default_object(pc_cls, "WillowPlayerController");
+            let gri_cls = d.cls("WillowGameReplicationInfo", obj);
+            d.prop("Int", gri_cls, "CurrentPlaythrough", 0);
+            d.default_object(gri_cls, "WillowGameReplicationInfo");
+            let none = d.none;
+            let mut bm_body = 0i32.to_le_bytes().to_vec();
+            bm_body.extend(d.p.int_tag("PlaythroughToBalance", 3));
+            bm_body.extend_from_slice(&none);
+            let bm_idx = d.p.add_export(bm_cls, "BalanceMod_PT3", bm_body);
+
+            let mut dl_body = 0i32.to_le_bytes().to_vec();
+            dl_body.extend(d.p.object_tag("BalanceModifier", bm_idx));
+            dl_body.extend_from_slice(&none);
+            d.p.add_export(dl_cls, "DownloadBalanceModDef_Gladiolus", dl_body);
+            d.build()
+        };
+        let mut defs = DefStore::from_synthetic(
+            &dir,
+            &[
+                ("Core.upk", core_pkg.as_slice()),
+                ("WillowGame.upk", willow_pkg.as_slice()),
+            ],
+            IdentityPolicy::FirstInScanOrder,
+            ParityMode::Off,
+        )
+        .unwrap();
+        let mut space = ObjectSpace::new();
+        for c in [
+            PLAYER_CONTROLLER_CLASS,
+            REPLICATION_INFO_CLASS,
+            GAME_REPLICATION_INFO_CLASS,
+            GLOBALS_CLASS,
+        ] {
+            defs.class_id(&mut space, c).unwrap();
+        }
+        let world = OfflineWorld::new(space, Some(defs), snapshot()).unwrap();
+        let wg = world.globals_object();
+        let wg_cls = world.space().heap.get(wg).unwrap().class;
+        let prop = world.space().prop(wg_cls, "PlayThroughBasedBalanceModifiers").unwrap();
+        let val = world.space().read(wg, PropAddr::scalar(prop)).unwrap();
+        let elems = val.elements().unwrap();
+        assert_eq!(elems.len(), 4, "4 playthrough slots (0..=3)");
+        assert_eq!(elems[0], Value::Object(None));
+        assert_eq!(elems[1], Value::Object(None));
+        assert!(matches!(elems[2], Value::Object(Some(_))), "slot 2 populated with BalanceMod_PT3");
+        assert_eq!(elems[3], Value::Object(None));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

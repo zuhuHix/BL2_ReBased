@@ -17,6 +17,7 @@ use super::*;
 #[derive(Clone)]
 pub(crate) enum V {
     Bool(bool),
+    Int(i32),
     Float(f32),
     Name(&'static str),
     Ref(&'static str),
@@ -95,6 +96,7 @@ impl Syn {
     fn value(&mut self, b: &mut PackageBuilder, name: &str, v: &V) -> Vec<u8> {
         match v {
             V::Bool(x) => b.bool_tag(name, *x),
+            V::Int(x) => b.int_tag(name, *x),
             V::Float(x) => b.float_tag(name, *x),
             V::Name(s) => b.name_tag(name, s),
             V::Ref(p) => {
@@ -511,4 +513,167 @@ fn a_repeated_configuration_name_keeps_the_last_one() {
     let MachineRead::Machine(m) = &found[0].1 else { panic!("{:?}", found[0]) };
     assert_eq!(m.inventory.len(), 1);
     assert_eq!(m.inventory[0].pool, "Pool.Featured");
+}
+
+/// Sol r1 Finding #1: `MapView::open` initializes `LevelView.pools` runtime class drops, and `vendors::roll_attachment`
+/// supplies a `ClassDropContext` so rolling a stock-shaped empty global class mod pool produces drops in Off mode
+/// while keeping `ParityMode::Reference` unchanged.
+#[test]
+fn level_view_initializes_class_drops_for_vendor_off_rolls() {
+    const PCID: &str = "WillowGame.PlayerClassIdentifierDefinition";
+    const GLOBALS_DEF: &str = "WillowGame.GlobalsDefinition";
+    const SHIELD_BAL: &str = "WillowGame.InventoryBalanceDefinition";
+    const SHIELD_DEF: &str = "WillowGame.ShieldDefinition";
+    const MFR: &str = "WillowGame.ManufacturerDefinition";
+
+    let mut s = Syn::default();
+    s.add("TheWorld.PersistentLevel.WorldInfo_0", "Engine.WorldInfo", vec![]);
+    s.add("Mfr.Toy", MFR, vec![]);
+    s.add("Def.ToyShield", SHIELD_DEF, vec![]);
+    s.add(
+        "Bal.ToyCM",
+        SHIELD_BAL,
+        vec![
+            ("InventoryDefinition", V::Ref("Def.ToyShield")),
+            (
+                "Manufacturers",
+                V::Array(vec![V::Struct(
+                    "ManufacturerGradeData",
+                    vec![
+                        ("Manufacturer", V::Ref("Mfr.Toy")),
+                        (
+                            "Grades",
+                            V::Array(vec![V::Struct(
+                                "GradeData",
+                                vec![
+                                    (
+                                        "GameStageRequirement",
+                                        V::Struct(
+                                            "GameStageRequirement",
+                                            vec![
+                                                ("MinGameStage", V::Int(1)),
+                                                ("MaxGameStage", V::Int(50)),
+                                            ],
+                                        ),
+                                    ),
+                                    ("MinSpawnProbabilityModifier", konst(1.0)),
+                                    ("MaxSpawnProbabilityModifier", konst(1.0)),
+                                ],
+                            )]),
+                        ),
+                    ],
+                )]),
+            ),
+        ],
+    );
+    let cm_fields = [
+        ("CommonClassMods", "CM.Siren_01", "GD_Itempools.ClassModPools.Pool_ClassMod_01_Common"),
+        ("UncommonClassMods", "CM.Siren_02", "GD_Itempools.ClassModPools.Pool_ClassMod_02_Uncommon"),
+        ("RareClassMods", "CM.Siren_03", "GD_Itempools.ClassModPools.Pool_ClassMod_04_Rare"),
+        ("VeryRareClassMods", "CM.Siren_04", "GD_Itempools.ClassModPools.Pool_ClassMod_05_VeryRare"),
+        ("LegendaryClassMods", "CM.Siren_05", "GD_Itempools.ClassModPools.Pool_ClassMod_06_Legendary"),
+        ("SlayerOfTerramorphousClassMods", "CM.Siren_06", "GD_Itempools.ClassModPools.Pool_ClassMod_06_SlayerOfTerramorphous"),
+    ];
+    let mut gd_fields = Vec::new();
+    let mut siren_fields = Vec::new();
+    for (field, per_class, global_pool) in cm_fields {
+        s.add(
+            per_class,
+            "WillowGame.ItemPoolDefinition",
+            vec![
+                ("Quantity", konst(1.0)),
+                (
+                    "BalancedItems",
+                    V::Array(vec![V::Struct(
+                        "BalancedInventoryData",
+                        vec![
+                            ("InvBalanceDefinition", V::Ref("Bal.ToyCM")),
+                            ("Probability", konst(1.0)),
+                            ("bDropOnDeath", V::Bool(true)),
+                        ],
+                    )]),
+                ),
+            ],
+        );
+        // Stock global class mod pool starts EMPTY in the package!
+        s.add(global_pool, "WillowGame.ItemPoolDefinition", vec![("Quantity", konst(1.0))]);
+        gd_fields.push((field, V::Ref(global_pool)));
+        siren_fields.push((field, V::Ref(per_class)));
+    }
+    s.add("GD_Globals.General.Globals", GLOBALS_DEF, gd_fields);
+    s.add("GD_PlayerClassId.Siren", PCID, siren_fields);
+
+    let map = open_map(ParityMode::Off, s.build());
+    let pools = &map.view.levels[0].pools;
+    assert!(
+        pools.class_drops_initialized(),
+        "LevelView::level must initialize runtime class drops"
+    );
+    assert_eq!(pools.player_class_identifiers(), ["GD_PlayerClassId.Siren"]);
+    // Reference listing still sees the raw empty package pool unchanged!
+    let mut values = map.view.values(0).unwrap();
+    let att = Attachment {
+        pool: "GD_Itempools.ClassModPools.Pool_ClassMod_01_Common".to_string(),
+        probability: Pv::Null,
+    };
+    let rows = listing(pools, &mut values, std::slice::from_ref(&att), 8, ParityMode::Reference).unwrap();
+    assert!(rows[0].items.is_empty(), "Reference listing must remain unchanged on raw empty package pool");
+
+    // End-to-end Off roll via vendors::roll_attachment supplies ClassDropContext and drops Bal.ToyCM!
+    let mut defs = DefStore::open(map.dir.clone(), IdentityPolicy::FirstInScanOrder, ParityMode::Off).unwrap();
+    let census = defs.census().unwrap();
+    let root = defs.packages().root().to_path_buf();
+    let input = CensusInput::from_store(census, &root);
+    let data = ow_items::merge::RollData::new(&input).unwrap();
+    let reg = ow_items::registry::build_from_census(input, &root.to_string_lossy());
+    let sys = ow_attr::AttributeSystem::standard().unwrap();
+    let snap = ow_balance::types::BalanceSnapshot::new(
+        ow_balance::types::Playthrough::NORMAL,
+        ow_balance::types::OpLevel::NONE,
+        ow_balance::types::PlayerCount::SINGLE,
+        ow_balance::types::ExpLevel::new(8),
+        ow_balance::types::GameStage(8),
+        ow_balance::types::AwesomeLevel::new(0),
+        ow_balance::types::LevelCapUpgrades::ALL,
+    )
+    .unwrap();
+    struct BareTestWorld {
+        space: ow_object::heap::ObjectSpace,
+        slots: ow_attr::api::GlobalSlots,
+    }
+    impl ow_attr::api::AttrWorld for BareTestWorld {
+        fn parts(&mut self) -> ow_attr::api::WorldParts<'_> {
+            ow_attr::api::WorldParts::new(&mut self.space, None)
+        }
+        fn globals(&mut self) -> Result<ow_object::ids::ObjRef, ow_attr::api::AttrError> {
+            Err(ow_core::NotYet::layer_absent("globals", "test", "test").into())
+        }
+        fn game_info(&mut self) -> Result<Option<ow_object::ids::ObjRef>, ow_attr::api::AttrError> {
+            Ok(None)
+        }
+        fn global_slots(&mut self) -> &mut ow_attr::api::GlobalSlots {
+            &mut self.slots
+        }
+        fn attribute_changed(
+            &mut self,
+            _: ow_object::ids::ObjRef,
+            _: ow_object::ids::PropId,
+            _: ow_attr::api::NumForms,
+        ) -> Result<(), ow_attr::api::AttrError> {
+            Ok(())
+        }
+        fn rng(&mut self, _: ow_core::rand::CrtStream) -> Result<&mut dyn ow_core::rand::Rand15, ow_attr::api::AttrError> {
+            Err(ow_core::NotYet::layer_absent("rng", "test", "test").into())
+        }
+    }
+    let mut world = BareTestWorld {
+        space: ow_object::heap::ObjectSpace::new(),
+        slots: ow_attr::api::GlobalSlots::default(),
+    };
+    let mut rng = ow_core::rand::CrtRand::new(1);
+    let mut rw = ow_items::roll::RollWorld::new(&mut world, &mut rng, false);
+    let mut cx = ow_items::roll::RollCx::new(&snap, ow_attr::api::EvalCx::new(&mut rw), &sys, &data, ParityMode::Off);
+    let drops = roll_attachment(pools, &reg, &att, &mut cx).unwrap();
+    assert_eq!(drops.len(), 1);
+    assert_eq!(drops[0].balance, "Bal.ToyCM");
 }

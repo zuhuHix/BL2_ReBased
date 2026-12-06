@@ -479,7 +479,13 @@ pub fn roll_attachment(
     }
     let path = ow_core::ObjectPath::parse(&attachment.pool)
         .map_err(|e| VendorError::Data(format!("{}: {e}", attachment.pool)))?;
-    Ok(roll_pool(pools, Some(reg), &path, &PoolRequest::for_mode(cx.mode), cx)?)
+    let mut request = PoolRequest::for_mode(cx.mode);
+    if let Some(class_drops) =
+        pools.default_class_drop_context(usize::from(cx.balance.players.get()))
+    {
+        request = request.with_class_drops(class_drops);
+    }
+    Ok(roll_pool(pools, Some(reg), &path, &request, cx)?)
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -740,7 +746,8 @@ impl MapView {
             .add_text(&schema().join("\n"))
             .map_err(|e| VendorError::Data(format!("the map schema lines: {e}")))?;
         let lookup = TagLookup::new(input.clone(), &schema()).map_err(VendorError::Data)?;
-        let pools = PoolData::new(input)?;
+        let mut pools = PoolData::new(input)?;
+        pools.initialize_class_drops(None)?;
         Ok(LevelView {
             name: name.to_string(),
             exports,

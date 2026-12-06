@@ -12,47 +12,56 @@ session was run. **Every rule is UNVERIFIED in the running game.** `ParityMode::
   `Listing::Readied` (`WillowPawn.AddPoolItems`), single-precision draws past every interval, and untagged cooked
   class/struct defaults (`CrossDLCItemPoolDefinition`, missing `Default__*` scan entries, untagged
   `AttributeInitializationData` / `BalancedInventoryData` / `ItemPoolInfo`).
-- **What changed (`crates/ow-items/` only; `ParityMode::Off` only; `ParityMode::Reference` unchanged):**
+- **What changed (`ParityMode::Off` only; `ParityMode::Reference` unchanged):**
+  - **`crates/ow-balance/src/offline.rs`:** `OfflineWorld::new` populates cold `WillowGlobals.PlayThroughBasedBalanceModifiers`
+    (4 slots `0..=3`, indexed by `PlaythroughToBalance - 1`) from active DLC `DownloadableBalanceModifierDefinition`
+    exports in `DefStore` (falling back to `BalanceModifierDefinition` exports) when `mode != ParityMode::Reference`
+    and modifier exports are present, leaving empty stores untouched.
+  - **`crates/ow-cli/src/cmd/items_pools.rs` & `crates/ow-mission/src/vendors.rs`:** wired `PoolData::initialize_class_drops`
+    and `PoolData::default_class_drop_context` into `Session::open` / `Session::line` (Off mode only) and
+    `LevelView::level` / `vendors::roll_attachment` so stock empty class mod and keyed pools populate and drop cleanly
+    in Off while keeping `ParityMode::Reference` unchanged.
   - **`crates/ow-items/src/roll.rs`:** forwarded `AttrWorld::globals_object` through `RollWorld` so Off-mode pool
     rolls reach `WillowGlobals` without breaking worlds that return `Ok(None)`.
   - **`crates/ow-items/src/pools.rs`:**
     1. **Keyed pools & class mod pool runtime fill (`PoolData::refresh_class_identifiers`,
-       `PoolData::initialize_class_drops`, `PoolData::teardown_class_drops`, `ClassDropContext`,
-       `class_drop_weight`):** models `WillowGlobals`'s guarded (`bClassDropsInitialized`) initialization and
-       re-runnable teardown over all loaded `PlayerClassIdentifierDefinition`, `PlayerNameIdentifierDefinition`, and
-       `DLCLegacyPlayerClassIdentifierDefinition` exports; populates matching `KeyedItemPoolDefinition` pools from
-       single-entry `CharacterCustomizations` (with inner `Probability` forced to `(1.0, 1.0)` and `bDropOnDeath =
-       true`), attaches legacy `AsterClassMods` / `LobeliaClassMods`, and fills the six `GlobalsDefinition` class mod
-       pools (requiring all six per-class pools non-None) plus `ASTER_CLASS_MOD_POOL` and `LOBELIA_CLASS_MOD_POOL`.
-       At roll time, keyed pools and class mod pools roll strictly over `BalancedItems` (unmatched or unfilled pools
-       fail the gate with 0 draws and 0 nested share).
-    2. **Uncommon chest multiplier (`GetUncommonChestItemPoolWeightMultiplier`):** reads
-       `WillowGlobals.PlayThroughBasedBalanceModifiers` directly by playthrough index (no clamp/wrap; PT1/PT2 read
-       hardcoded index `2`, PT3 scans `BalanceModifiers` backwards by `MinEffectiveLevel <= stage`), evaluates the
-       `AttributeInitializationData` multiplier with no context, applies the `abs(result) < 1e-8 -> 1.0` guard, and
-       returns `1.0` when missing, unmatched, negative, or out of range (refusing malformed layouts and non-finite
-       values with `BadData`, and skipped-decode properties with `NotRead`).
-    3. **Per-player ammo multiplier (`GetAmmoDropsPerPlayerMultiplier`):** returns `1.0` for `playthrough < 2`,
-       missing/unpopulated slots, out-of-range indices, or unmatched `stage`; for `playthrough >= 2` scans
-       `BalanceModifiers` backwards by `MinEffectiveLevel <= stage` and evaluates `AmmoDropsPerPlayerMultiplier` with
-       no `1e-8` clamp.
-    4. **Readied roll (`Listing::Readied`, `WillowPawn.AddPoolItems`):** keeps pools with `bAutoReadyItems == true`,
-       draws `FRand()` before evaluating `PoolProbability` and testing `chance > 0.0` (matching script bytecode draw
-       order shared with `DropLootOnDeath`), skips `GetAmmoDropsPerPlayerMultiplier`, and fires iff
-       `chance > 0.0 && r <= chance`.
-    5. **Single-precision draw past every interval (`single_draw`):** uses `total * (rand as f32) * (1.0f32 /
-       32_767.0f32)` and returns `Option<usize>`; `None` skips spawning for that `Quantity` iteration (no last-entry
-       fallback, no retry) and continues remaining iterations.
-    6. **Untagged class & struct defaults:** extended `DEFAULT_CHAIN` with `CrossDLCItemPoolDefinition ->
+       `PoolData::initialize_class_drops`, `PoolData::teardown_class_drops`, `PoolData::default_class_drop_context`,
+       `ClassDropContext`, `class_drop_weight`):** models `WillowGlobals`'s guarded (`bClassDropsInitialized`)
+       initialization and re-runnable teardown over all loaded `PlayerClassIdentifierDefinition`,
+       `PlayerNameIdentifierDefinition`, and `DLCLegacyPlayerClassIdentifierDefinition` exports; populates matching
+       `KeyedItemPoolDefinition` pools from single-entry `CharacterCustomizations` (with inner `Probability` forced to
+       `(1.0, 1.0)` and `bDropOnDeath = true`), attaches legacy `AsterClassMods` / `LobeliaClassMods`, associates
+       loaded per-class Aster sub-pools under `GD_Aster_ItemPools.ClassModPools.*` onto each class via each sub-pool's
+       single `ClassModBalanceDefinition` (`BaseDefinition` -> `ClassModDefinitions` / `InventoryDefinition` ->
+       `RequiredPlayerClass`), and fills the six `GlobalsDefinition` class mod pools (requiring all six per-class pools
+       non-None) plus `ASTER_CLASS_MOD_POOL` and `LOBELIA_CLASS_MOD_POOL`. At roll time, keyed pools and class mod
+       pools roll strictly over `BalancedItems` (unmatched or unfilled pools fail the gate with 0 draws and 0 nested
+       share).
+    2. **Uncommon chest & per-player ammo multipliers (`GetUncommonChestItemPoolWeightMultiplier`,
+       `GetAmmoDropsPerPlayerMultiplier`):** validates `WillowGlobals` and `BalanceModifierDefinition` class layouts
+       and ancestry strictly BEFORE calling `ensure_loaded`; indexes `PlayThroughBasedBalanceModifiers` directly by
+       playthrough index (no clamp/wrap; cold empty tables resolve the 4 slots `0..=3` read-only from resident
+       `DownloadableBalanceModifierDefinition` / `BalanceModifierDefinition` objects by `PlaythroughToBalance - 1`);
+       scans `BalanceModifiers` backwards by `MinEffectiveLevel <= stage`; applies the `abs(result) < 1e-8 -> 1.0`
+       guard to uncommon chest only (no clamp on ammo); passes `PoolRequest::pawn_game_stage` (`GetGameStage()`,
+       distinct from spawn stage) and `PoolRequest::controller_context` (`Controller`) into ammo scaling; aligns
+       decode-skip refusals with `ow-balance/src/playthrough.rs` (`NotYet { LayerAbsent("ow-defs") }`).
+    3. **Readied & death listed-roll RNG order (`Listing::Readied`, `Listing::OnDeath`):** preflights static list
+       structure and `bAutoReadyItems` flags before the first draw; draws `FRand()` strictly BEFORE evaluating
+       `PoolProbability` (with `controller_context`) and testing `chance > 0.0` so randomized probabilities consume
+       draw #2 after `FRand()` consumes draw #1; skips `GetAmmoDropsPerPlayerMultiplier` in `Listing::Readied`; tags
+       any `NotYet` refusal occurring after committed RNG draws, package loads, or heap writes with
+       `NotYet::after_partial_writes`.
+    4. **Single-precision draw past every interval (`single_draw`):** validates finite aggregate candidate weight total
+       and finite `total * rand` / `r` draw products (returning `BadData` on overflow so `+inf <= +inf` can never pick
+       a bogus interval or masquerade as a finite rounding miss), while returning `Ok(None)` when finite rounding
+       leaves `r` strictly past every interval (skipping spawning for that `Quantity` iteration and continuing).
+    5. **Untagged class & struct defaults:** extended `DEFAULT_CHAIN` with `CrossDLCItemPoolDefinition ->
        ItemPoolDefinition`, applied cooked `WillowGame.upk` class defaults when `Default__<Class>` is absent from the
        scan, and applied cooked struct defaults (`AttributeInitializationData = (0, None, None, 1)`,
        `ItemPoolInfo.PoolProbability = (0, None, None, 1)`, `BalancedInventoryData.Probability = (1, None, None, 1)`
        and `bDropOnDeath = true`). Unknown classes outside `DEFAULT_CHAIN` still refuse with `NotYet { NotRead }`,
        and tagged-but-undecoded values still refuse with `BadData`.
-    7. **Pre-Sol hardening (`ParityMode::Off` only; `ParityMode::Reference` unchanged):** merged `origin/main` cleanly
-       for `DefStore::is_skipped_or_inherited`, upgraded `pools.rs`'s `is_skipped` helper to `is_skipped_or_inherited`,
-       added `!layout.is_defined()` guards on `WillowGlobals` and `BalanceModifierDefinition` reads, and added a
-       synthetic direct + archetype-inherited skip regression test in `pools_gaps_tests.rs`.
 - **Tests (synthetic fixtures):**
   - Updated existing Off-mode tests in `crates/ow-items/src/pools.rs` for retired `NotRead` paths.
   - Added `crates/ow-items/src/pools_gaps_tests.rs` (8 dedicated suites covering all 7 gaps plus CDO filtering,

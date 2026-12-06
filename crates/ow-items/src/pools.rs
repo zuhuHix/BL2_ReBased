@@ -87,7 +87,9 @@
 //! file's exports in export order, which orders the resolver subobjects the tool scans. Reference mode never reads
 //! the class default objects (the oracle does not).
 
-use ow_attr::api::{AttrError, InitData, WorldParts};
+use ow_attr::api::{
+    AttrError, AttrWorld, EngineQuery, EvalCx, GlobalSlots, InitData, NumForms, WorldParts,
+};
 use ow_attr::eval::{ensure_loaded, init_data as eval_init_data};
 use ow_core::notyet::Missing;
 use ow_core::num::{f32r, pow_f64, round_half_even, trunc_i32};
@@ -95,7 +97,7 @@ use ow_core::rand::{CrtStream, Rand15, frand_f32, frand_f64, weighted_draw};
 use ow_core::{DetMap, DetSet, NotYet, ObjectPath, ParityMode};
 use ow_defs::DefStore;
 use ow_object::heap::ObjectSpace;
-use ow_object::ids::{ObjRef, PropAddr, PropId};
+use ow_object::ids::{ClassId, ObjRef, PropAddr, PropId};
 use ow_object::layout::PropKind;
 use ow_object::value::Value;
 use std::path::Path;
@@ -137,10 +139,11 @@ pub const SCHEMA_LINES: [&str; 17] = [
     "ItemPoolIncludedLists=ObjectProperty",
 ];
 
-/// Internal superset of [`SCHEMA_LINES`] adding struct-array lines needed by Off-mode class-drop initialization and
-/// DLC mirror resolution (`CharacterCustomizations`, `BalanceModifiers`, `BalancedItemsMirror`). Because each line
-/// types only the array of its own name, no property Reference mode reads changes.
-const POOL_SCHEMA_LINES: [&str; 20] = [
+/// Internal superset of [`SCHEMA_LINES`] adding struct-array / object-array lines needed by Off-mode class-drop
+/// initialization and DLC mirror resolution (`CharacterCustomizations`, `BalanceModifiers`, `BalancedItemsMirror`,
+/// `ClassModDefinitions`). Because each line types only the array of its own name, no property Reference mode reads
+/// changes.
+const POOL_SCHEMA_LINES: [&str; 21] = [
     "WeightedParts=StructProperty:WeightedPart",
     "ConsolidatedAttributeInitData=StructProperty:AttributeInitializationData",
     "Manufacturers=StructProperty:ManufacturerGradeData",
@@ -161,6 +164,7 @@ const POOL_SCHEMA_LINES: [&str; 20] = [
     "CharacterCustomizations=StructProperty:CustomizationItemData",
     "BalanceModifiers=StructProperty:BalanceModification",
     "BalancedItemsMirror=StructProperty:BalancedInventoryDataMirror",
+    "ClassModDefinitions=ObjectProperty",
 ];
 
 /// `loot_pools.NUMBER_OF_PLAYERS`.
@@ -432,6 +436,69 @@ impl PoolData {
         &self.legacy_player_class_identifiers
     }
 
+    /// Associated per-class Aster class mod pool path for `class_id`, populated by [`PoolData::initialize_class_drops`]
+    /// (from legacy `AsterClassMods` or from Aster sub-pool single-balance association).
+    pub fn aster_class_mods(&self, class_id: &str) -> Option<&str> {
+        self.runtime_legacy_class_mods
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(class_id))
+            .and_then(|(_, (aster, _))| aster.as_deref())
+    }
+
+    /// Builds a default offline [`ClassDropContext`] for `players` (`1..=4`) from the loaded
+    /// [`PoolData::player_class_identifiers`] when runtime class-drop initialization has populated at least one player
+    /// class identifier. Returns `None` if no class identifiers are loaded or `players` is outside `1..=4`.
+    pub fn default_class_drop_context(&self, players: usize) -> Option<ClassDropContext> {
+        if !self.class_drops_initialized
+            || self.player_class_identifiers.is_empty()
+            || !(1..=4).contains(&players)
+        {
+            return None;
+        }
+        let party: Vec<String> = (0..players)
+            .map(|i| self.player_class_identifiers[i % self.player_class_identifiers.len()].clone())
+            .collect();
+        Some(ClassDropContext::new(party))
+    }
+
+    /// Resolves the `RequiredPlayerClass` of a class mod balance by walking its `BaseDefinition` chain (leaf-first,
+    /// capped at `MAX_DEPTH`) to the first `ClassModDefinitions` entry or `InventoryDefinition`.
+    fn required_class_of_class_mod_balance(&self, balance: &str) -> Result<Option<String>, ItemError> {
+        let mut cursor = Some(balance.to_string());
+        let mut seen: Vec<String> = Vec::new();
+        while let Some(path) = cursor {
+            if !self.classes.contains_key(&path) || is_class_default(&path) {
+                return Ok(None);
+            }
+            refuse_cycle(&seen, &path, "class mod balance chain")?;
+            seen.push(path.clone());
+            let props = self.props(&path)?;
+            let mut def_path: Option<String> = None;
+            if let Some(arr) = tagged(&props, "ClassModDefinitions", Kind::Array, &path)? {
+                for item in arr.items() {
+                    if let Some(p) = item.as_str()
+                        && !p.is_empty()
+                    {
+                        def_path = Some(p.to_string());
+                        break;
+                    }
+                }
+            }
+            if def_path.is_none() {
+                def_path = entry_path(&props, "InventoryDefinition", &path)?;
+            }
+            if let Some(def) = def_path {
+                if !self.classes.contains_key(&def) {
+                    return Ok(None);
+                }
+                let def_props = self.props(&def)?;
+                return entry_path(&def_props, "RequiredPlayerClass", &def);
+            }
+            cursor = entry_path(&props, "BaseDefinition", &path)?;
+        }
+        Ok(None)
+    }
+
     fn collect_class_identifiers(&self) -> (Vec<String>, Vec<String>, Vec<String>) {
         let mut class_ids = Vec::new();
         let mut name_ids = Vec::new();
@@ -656,6 +723,50 @@ impl PoolData {
                             .or_default()
                             .push(make_runtime_entry(sub_pool, class_id, 0.0));
                     }
+                }
+            }
+        }
+
+        // Aster sub-pool association (§3.2): before populating `Pool_ClassMod_00_Aster`, associate loaded per-class
+        // Aster sub-pools (`GD_Aster_ItemPools.ClassModPools.*`) onto each class's `AsterClassMods` through each
+        // sub-pool's single class mod balance (`ClassModBalanceDefinition` -> `RequiredPlayerClass`).
+        const ASTER_POOL_PREFIX: &str = "GD_Aster_ItemPools.ClassModPools.";
+        if self.classes.contains_key(ASTER_CLASS_MOD_POOL) {
+            for (pool_path, class) in &self.exports {
+                if is_class_default(pool_path)
+                    || pool_path.eq_ignore_ascii_case(ASTER_CLASS_MOD_POOL)
+                    || !pool_path
+                        .get(..ASTER_POOL_PREFIX.len())
+                        .is_some_and(|p| p.eq_ignore_ascii_case(ASTER_POOL_PREFIX))
+                    || !class.contains("ItemPoolDefinition")
+                {
+                    continue;
+                }
+                let inner_items = self.field(pool_path, "BalancedItems", Kind::Array)?;
+                if inner_items.items().len() != 1 {
+                    continue;
+                }
+                let Some(bal_path) =
+                    entry_path(&inner_items.items()[0], "InvBalanceDefinition", pool_path)?
+                else {
+                    continue;
+                };
+                if short(self.class_of(&bal_path)) != "ClassModBalanceDefinition" {
+                    continue;
+                }
+                let Some(req_class) = self.required_class_of_class_mod_balance(&bal_path)? else {
+                    continue;
+                };
+                let Some(assoc_class) = class_ids
+                    .iter()
+                    .find(|c| c.eq_ignore_ascii_case(&req_class))
+                    .cloned()
+                else {
+                    continue;
+                };
+                let slot = legacy_mods.entry(assoc_class).or_insert((None, None));
+                if slot.0.is_none() {
+                    slot.0 = Some(pool_path.clone());
                 }
             }
         }
@@ -1709,6 +1820,13 @@ pub struct PoolRequest {
     /// Optional party/controller context for runtime `ClassDropInitializationDefinition` entries created by
     /// [`PoolData::initialize_class_drops`] (Off mode only).
     pub class_drops: Option<ClassDropContext>,
+    /// Optional pawn game stage (`Pawn.GetGameStage()`) passed to `GetAmmoDropsPerPlayerMultiplier` during death
+    /// rolls when distinct from the spawned-inventory stage (`GetGameStageForSpawnedInventory()`, `cx.balance.stage`;
+    /// `NATIVE_ITEM_POOL_ROLL_GAPS.md` section 6, UNVERIFIED). Off mode only; defaults to `cx.balance.stage`.
+    pub pawn_game_stage: Option<i32>,
+    /// Optional controller context (`Pawn.Controller`) passed to `GetAmmoDropsPerPlayerMultiplier` and listed-pool
+    /// `PoolProbability` evaluation (`NATIVE_ITEM_POOL_ROLL_GAPS.md` sections 6–7, UNVERIFIED). Off mode only.
+    pub controller_context: Option<ObjRef>,
 }
 
 impl PoolRequest {
@@ -1723,6 +1841,8 @@ impl PoolRequest {
             variance: None,
             python_sum: PySum::Py314,
             class_drops: None,
+            pawn_game_stage: None,
+            controller_context: None,
         }
     }
 
@@ -1745,6 +1865,87 @@ impl PoolRequest {
         self.class_drops = Some(class_drops);
         self
     }
+
+    pub fn with_pawn_game_stage(mut self, stage: i32) -> Self {
+        self.pawn_game_stage = Some(stage);
+        self
+    }
+
+    pub fn with_controller_context(mut self, controller: ObjRef) -> Self {
+        self.controller_context = Some(controller);
+        self
+    }
+}
+
+/// Counting wrapper over an [`AttrWorld`] used during Off-mode pool rolls to detect whether any RNG stream was
+/// accessed before a later refusal, so `NotYet` refusals after committed draws/loads/writes are tagged with
+/// [`NotYet::after_partial_writes`].
+struct CountingWorld<'a> {
+    inner: &'a mut dyn AttrWorld,
+    rng_calls: u64,
+}
+
+impl AttrWorld for CountingWorld<'_> {
+    fn parts(&mut self) -> WorldParts<'_> {
+        self.inner.parts()
+    }
+    fn globals(&mut self) -> Result<ObjRef, AttrError> {
+        self.inner.globals()
+    }
+    fn game_info(&mut self) -> Result<Option<ObjRef>, AttrError> {
+        self.inner.game_info()
+    }
+    fn engine_query(
+        &mut self,
+        q: EngineQuery,
+        source: ObjRef,
+    ) -> Result<Option<ObjRef>, AttrError> {
+        self.inner.engine_query(q, source)
+    }
+    fn script_context(
+        &mut self,
+        resolver: ObjRef,
+        attribute: ObjRef,
+        source: Option<ObjRef>,
+    ) -> Result<Option<ObjRef>, AttrError> {
+        self.inner.script_context(resolver, attribute, source)
+    }
+    fn time_seconds(&mut self) -> Result<Option<f32>, AttrError> {
+        self.inner.time_seconds()
+    }
+    fn currency_on_hand(&mut self, info: ObjRef, form: u8) -> Result<i32, AttrError> {
+        self.inner.currency_on_hand(info, form)
+    }
+    fn globals_object(&mut self) -> Result<Option<ObjRef>, AttrError> {
+        self.inner.globals_object()
+    }
+    fn globals_definition(&mut self) -> Result<Option<ObjRef>, AttrError> {
+        self.inner.globals_definition()
+    }
+    fn global_slots(&mut self) -> &mut GlobalSlots {
+        self.inner.global_slots()
+    }
+    fn attribute_changed(
+        &mut self,
+        owner: ObjRef,
+        value_prop: PropId,
+        forms: NumForms,
+    ) -> Result<(), AttrError> {
+        self.inner.attribute_changed(owner, value_prop, forms)
+    }
+    fn rng(&mut self, s: CrtStream) -> Result<&mut dyn Rand15, AttrError> {
+        let r = self.inner.rng(s)?;
+        self.rng_calls = self.rng_calls.saturating_add(1);
+        Ok(r)
+    }
+}
+
+fn world_counters(world: &mut dyn AttrWorld) -> (u64, u64) {
+    let WorldParts { space, defs, .. } = world.parts();
+    (
+        space.heap.committed_writes(),
+        defs.as_ref().map_or(0, |d| d.load_transitions()),
+    )
 }
 
 /// The pool roll (module documentation): `source` is a pool, an `ItemPoolListDefinition` or an
@@ -1763,9 +1964,12 @@ pub fn roll_pool(
             if request.listing != Listing::Every
                 || request.variance.is_some()
                 || request.class_drops.is_some()
+                || request.pawn_game_stage.is_some()
+                || request.controller_context.is_some()
             {
                 return Err(ItemError::WrongMode {
-                    call: "roll_pool with a death or readied listing, variance formula, or class drop context",
+                    call: "roll_pool with a death or readied listing, variance formula, class drop context, pawn \
+                           stage, or controller context",
                     mode: cx.mode,
                 });
             }
@@ -1792,14 +1996,40 @@ pub fn roll_pool(
             let snap = cx.balance;
             let cap =
                 ow_balance::cap::item_stage_cap(snap.playthrough, snap.op, snap.level_cap_packs)?.0;
-            let mut off = Off {
-                pools,
-                reg,
-                cx,
-                cap,
-                class_drops: request.class_drops.as_ref(),
+            let before = world_counters(cx.eval.world);
+            let forms = cx.eval.forms;
+            let mut counting = CountingWorld {
+                inner: cx.eval.world,
+                rng_calls: 0,
             };
-            off.source(source.as_str(), stage, request)
+            let result = {
+                let mut inner_cx = RollCx {
+                    balance: cx.balance,
+                    eval: EvalCx::new(&mut counting).with_forms(forms),
+                    sys: cx.sys,
+                    data: cx.data,
+                    mode: cx.mode,
+                    item: cx.item,
+                    manufacturer: cx.manufacturer.clone(),
+                    known: cx.known.clone(),
+                };
+                let mut off = Off {
+                    pools,
+                    reg,
+                    cx: &mut inner_cx,
+                    cap,
+                    class_drops: request.class_drops.as_ref(),
+                };
+                off.source(source.as_str(), stage, request)
+            };
+            let rng_calls = counting.rng_calls;
+            let after = world_counters(cx.eval.world);
+            match result {
+                Err(ItemError::NotYet(n)) if after != before || rng_calls > 0 => {
+                    Err(ItemError::NotYet(n.after_partial_writes()))
+                }
+                other => other,
+            }
         }
     }
 }
@@ -1895,14 +2125,123 @@ fn entry_drop_on_death(entry: &Pv, pool: &str) -> Result<Option<bool>, ItemError
     }
 }
 
+const WILLOW_GLOBALS_CLASS: &str = "WillowGame.WillowGlobals";
+const BALANCE_MODIFIER_CLASS: &str = "WillowGame.BalanceModifierDefinition";
+const DOWNLOADABLE_BALANCE_MODIFIER_CLASS: &str = "WillowGame.DownloadableBalanceModifierDefinition";
+
 fn is_skipped(defs: Option<&DefStore>, space: &ObjectSpace, obj: ObjRef, prop: PropId) -> bool {
     defs.is_some_and(|d| d.is_skipped_or_inherited(space, obj, prop))
 }
 
+fn is_class_child_of(space: &ObjectSpace, class: ClassId, ancestor_path: &str) -> bool {
+    let mut cursor = Some(class);
+    let mut steps = 0usize;
+    while let Some(c) = cursor {
+        if steps >= 256 {
+            return false;
+        }
+        steps += 1;
+        let Some(layout) = space.classes.get_layout(c) else {
+            return false;
+        };
+        if !layout.is_defined() {
+            return false;
+        }
+        if layout.path().as_str().eq_ignore_ascii_case(ancestor_path) {
+            return true;
+        }
+        cursor = layout.super_class();
+    }
+    false
+}
+
+fn with_partial_writes<T>(
+    cx: &mut RollCx<'_>,
+    f: impl FnOnce(&mut RollCx<'_>) -> Result<T, ItemError>,
+) -> Result<T, ItemError> {
+    let before = world_counters(cx.eval.world);
+    let res = f(cx);
+    let after = world_counters(cx.eval.world);
+    match res {
+        Err(ItemError::NotYet(n)) if after != before => {
+            Err(ItemError::NotYet(n.after_partial_writes()))
+        }
+        other => other,
+    }
+}
+
+/// Resolves the 4-slot playthrough balance modifier table (`0..=3`, indexed by `PlaythroughToBalance - 1`) read-only
+/// from resident objects on the heap when `WillowGlobals.PlayThroughBasedBalanceModifiers` is cold/empty
+/// (`NATIVE_ITEM_POOL_ROLL_GAPS.md` section 4.1, UNVERIFIED): walks resident `DownloadableBalanceModifierDefinition`
+/// entries first, then falls back to resident `BalanceModifierDefinition` entries. Performs zero loads and zero writes.
+fn resolve_cold_balance_modifiers(space: &ObjectSpace, defs: Option<&DefStore>) -> [Option<ObjRef>; 4] {
+    let mut slots: [Option<ObjRef>; 4] = [None; 4];
+    let is_resident = |o: ObjRef| -> bool {
+        let Ok(obj) = space.heap.get(o) else {
+            return false;
+        };
+        let short_slots = space
+            .classes
+            .get_layout(obj.class)
+            .map_or(true, |l| obj.slots.len() < l.slot_count() as usize);
+        !short_slots && !defs.is_some_and(|d| d.is_unloaded(space, o) || d.is_failed(space, o))
+    };
+    let place_bm = |bm: ObjRef, slots: &mut [Option<ObjRef>; 4]| {
+        if !is_resident(bm) {
+            return;
+        }
+        let Ok(obj) = space.heap.get(bm) else {
+            return;
+        };
+        if !is_class_child_of(space, obj.class, BALANCE_MODIFIER_CLASS) {
+            return;
+        }
+        let Some(p_pt) = space.prop(obj.class, "PlaythroughToBalance") else {
+            return;
+        };
+        if is_skipped(defs, space, bm, p_pt) {
+            return;
+        }
+        if let Ok(Value::Int(pt)) = space.read(bm, PropAddr::scalar(p_pt))
+            && (1..=4).contains(pt)
+        {
+            slots[(*pt - 1) as usize] = Some(bm);
+        }
+    };
+    if let Some(dl_cls) = space.classes.by_path(DOWNLOADABLE_BALANCE_MODIFIER_CLASS) {
+        for o in space.heap.live(&space.classes, dl_cls) {
+            if !is_resident(o) {
+                continue;
+            }
+            let Ok(obj) = space.heap.get(o) else {
+                continue;
+            };
+            let Some(p_bm) = space.prop(obj.class, "BalanceModifier") else {
+                continue;
+            };
+            if is_skipped(defs, space, o, p_bm) {
+                continue;
+            }
+            if let Ok(Value::Object(Some(bm))) = space.read(o, PropAddr::scalar(p_bm)) {
+                place_bm(*bm, &mut slots);
+            }
+        }
+    }
+    if slots.iter().all(Option::is_none)
+        && let Some(bm_cls) = space.classes.by_path(BALANCE_MODIFIER_CLASS)
+    {
+        for o in space.heap.live(&space.classes, bm_cls) {
+            place_bm(o, &mut slots);
+        }
+    }
+    slots
+}
+
 /// `WillowGlobals` playthrough modifier table lookup (`NATIVE_ITEM_POOL_ROLL_GAPS.md` section 4.1, UNVERIFIED):
-/// indexes `WillowGlobals.PlayThroughBasedBalanceModifiers[playthrough]` directly with no clamping and no wrapping.
-/// Returns `Ok(None)` when `playthrough < 0`, when the world has no `WillowGlobals`, when `WillowGlobals` declares no
-/// `PlayThroughBasedBalanceModifiers`, or when the slot is absent / `None`.
+/// validates `WillowGlobals` and `PlayThroughBasedBalanceModifiers` layout BEFORE loading; indexes
+/// `WillowGlobals.PlayThroughBasedBalanceModifiers[playthrough]` directly (or resolves the 4 cold slots by
+/// `PlaythroughToBalance - 1` when empty) with no clamping and no wrapping; validates the selected
+/// `BalanceModifierDefinition` BEFORE loading it.
 fn balance_modifier_for_playthrough(
     cx: &mut RollCx<'_>,
     playthrough: i32,
@@ -1910,75 +2249,121 @@ fn balance_modifier_for_playthrough(
     if playthrough < 0 {
         return Ok(None);
     }
-    let wg = match cx.eval.world.globals_object() {
-        Ok(Some(wg)) => wg,
-        Ok(None) => return Ok(None),
-        Err(AttrError::NotYet(n)) if matches!(n.missing, Missing::LayerAbsent(_)) => {
-            return Ok(None);
-        }
-        Err(e) => return Err(e.into()),
-    };
-    ensure_loaded(&mut cx.eval, wg)?;
-
-    let bm = {
-        let WorldParts { space, defs, .. } = cx.eval.world.parts();
-        let class = space.heap.get(wg).map_err(AttrError::from)?.class;
-        if space.classes.get_layout(class).is_some_and(|l| !l.is_defined()) {
-            return Err(NotYet::not_read(
-                "WillowGlobals class is not defined (reading PlayThroughBasedBalanceModifiers)",
-                RECORD_GAPS,
-            )
-            .into());
-        }
-        let Some(prop) = space.prop(class, "PlayThroughBasedBalanceModifiers") else {
-            return Ok(None);
+    with_partial_writes(cx, |cx| {
+        let wg = match cx.eval.world.globals_object() {
+            Ok(Some(wg)) => wg,
+            Ok(None) => return Ok(None),
+            Err(AttrError::NotYet(n)) if matches!(n.missing, Missing::LayerAbsent(_)) => {
+                return Ok(None);
+            }
+            Err(e) => return Err(e.into()),
         };
-        if is_skipped(defs.as_deref(), space, wg, prop) {
-            return Err(NotYet::not_read(
-                "WillowGlobals.PlayThroughBasedBalanceModifiers was skipped during decode",
-                RECORD_GAPS,
-            )
-            .into());
-        }
-        match space.classes.decl(prop) {
-            Some(d)
-                if d.array_dim == 1
-                    && matches!(
-                        &d.kind,
-                        PropKind::Array(inner) if matches!(**inner, PropKind::Object { .. })
-                    ) => {}
-            other => {
+
+        // Validate WillowGlobals class ancestry and PlayThroughBasedBalanceModifiers layout BEFORE loading `wg`.
+        let prop = {
+            let WorldParts { space, .. } = cx.eval.world.parts();
+            let class = space.heap.get(wg).map_err(AttrError::from)?.class;
+            if space.classes.get_layout(class).is_some_and(|l| !l.is_defined()) {
+                return Err(NotYet::not_read(
+                    "WillowGlobals class is not defined (reading PlayThroughBasedBalanceModifiers)",
+                    RECORD_GAPS,
+                )
+                .into());
+            }
+            if !is_class_child_of(space, class, WILLOW_GLOBALS_CLASS) {
+                let path = space
+                    .classes
+                    .get_layout(class)
+                    .map_or("<unknown>", |l| l.path().as_str());
                 return Err(bad(format!(
-                    "WillowGlobals.PlayThroughBasedBalanceModifiers has invalid layout {other:?}"
+                    "globals object is {path}, not a {WILLOW_GLOBALS_CLASS}"
                 )));
             }
-        }
-        let val = space
-            .read(wg, PropAddr::scalar(prop))
-            .map_err(AttrError::from)?;
-        let Some(elems) = val.elements() else {
-            return Err(bad(format!(
-                "WillowGlobals.PlayThroughBasedBalanceModifiers holds {}, not an array",
-                val.kind_name()
-            )));
-        };
-        let slot = usize::try_from(playthrough).ok();
-        match slot.and_then(|i| elems.get(i)) {
-            None | Some(Value::Object(None)) => None,
-            Some(Value::Object(Some(obj))) => Some(*obj),
-            Some(other) => {
-                return Err(bad(format!(
-                    "WillowGlobals.PlayThroughBasedBalanceModifiers[{playthrough}] holds {}, not an object",
-                    other.kind_name()
-                )));
+            let Some(prop) = space.prop(class, "PlayThroughBasedBalanceModifiers") else {
+                return Ok(None);
+            };
+            match space.classes.decl(prop) {
+                Some(d)
+                    if d.array_dim == 1
+                        && matches!(
+                            &d.kind,
+                            PropKind::Array(inner) if matches!(**inner, PropKind::Object { .. })
+                        ) => {}
+                other => {
+                    return Err(bad(format!(
+                        "WillowGlobals.PlayThroughBasedBalanceModifiers has invalid layout {other:?}"
+                    )));
+                }
             }
-        }
-    };
+            prop
+        };
+        ensure_loaded(&mut cx.eval, wg)?;
 
-    if let Some(bm) = bm {
-        ensure_loaded(&mut cx.eval, bm)?;
-    }
-    Ok(bm)
+        let bm = {
+            let WorldParts { space, defs, .. } = cx.eval.world.parts();
+            if is_skipped(defs.as_deref(), space, wg, prop) {
+                return Err(NotYet::layer_absent(
+                    "WillowGlobals.PlayThroughBasedBalanceModifiers was skipped during decode",
+                    "ow-defs",
+                    RECORD_GAPS,
+                )
+                .into());
+            }
+            let val = space
+                .read(wg, PropAddr::scalar(prop))
+                .map_err(AttrError::from)?;
+            let Some(elems) = val.elements() else {
+                return Err(bad(format!(
+                    "WillowGlobals.PlayThroughBasedBalanceModifiers holds {}, not an array",
+                    val.kind_name()
+                )));
+            };
+            let slot = usize::try_from(playthrough).ok();
+            let selected = if elems.is_empty() {
+                // Cold table (§4.1): resolve the 4 slots (0..=3) by PlaythroughToBalance - 1 without writing or loading.
+                let cold = resolve_cold_balance_modifiers(space, defs.as_deref());
+                slot.and_then(|i| cold.get(i).copied().flatten())
+            } else {
+                match slot.and_then(|i| elems.get(i)) {
+                    None | Some(Value::Object(None)) => None,
+                    Some(Value::Object(Some(obj))) => Some(*obj),
+                    Some(other) => {
+                        return Err(bad(format!(
+                            "WillowGlobals.PlayThroughBasedBalanceModifiers[{playthrough}] holds {}, not an object",
+                            other.kind_name()
+                        )));
+                    }
+                }
+            };
+            // Validate BalanceModifierDefinition class layout & ancestry BEFORE calling `ensure_loaded` on `bm`.
+            if let Some(bm) = selected {
+                let bm_class = space.heap.get(bm).map_err(AttrError::from)?.class;
+                if space.classes.get_layout(bm_class).is_some_and(|l| !l.is_defined()) {
+                    return Err(NotYet::not_read(
+                        "BalanceModifierDefinition class is not defined",
+                        RECORD_GAPS,
+                    )
+                    .into());
+                }
+                if !is_class_child_of(space, bm_class, BALANCE_MODIFIER_CLASS) {
+                    let path = space
+                        .classes
+                        .get_layout(bm_class)
+                        .map_or("<unknown>", |l| l.path().as_str());
+                    return Err(bad(format!(
+                        "WillowGlobals.PlayThroughBasedBalanceModifiers[{playthrough}] is {path}, not a \
+                         {BALANCE_MODIFIER_CLASS}"
+                    )));
+                }
+            }
+            selected
+        };
+
+        if let Some(bm) = bm {
+            ensure_loaded(&mut cx.eval, bm)?;
+        }
+        Ok(bm)
+    })
 }
 
 /// Reads a `BalanceModification.MinEffectiveLevel` field (`Core.ByteProperty` in cooked `WillowGame.upk`).
@@ -2090,8 +2475,9 @@ fn eval_balance_mod_prop(
             )));
         };
         if is_skipped(defs.as_deref(), space, bm, prop) {
-            return Err(NotYet::not_read(
+            return Err(NotYet::layer_absent(
                 format!("BalanceModifierDefinition.{field_name} was skipped during decode"),
+                "ow-defs",
                 RECORD_GAPS,
             )
             .into());
@@ -2143,8 +2529,9 @@ fn eval_balance_mod_stage_entry(
             ));
         };
         if is_skipped(defs.as_deref(), space, bm, prop) {
-            return Err(NotYet::not_read(
+            return Err(NotYet::layer_absent(
                 "BalanceModifierDefinition.BalanceModifiers was skipped during decode",
+                "ow-defs",
                 RECORD_GAPS,
             )
             .into());
@@ -2205,33 +2592,35 @@ fn uncommon_chest_multiplier_for(
     playthrough: i32,
     stage: i32,
 ) -> Result<f32, ItemError> {
-    let mut result = 1.0f32;
-    if playthrough >= 2 {
-        if let Some(bm) = balance_modifier_for_playthrough(cx, playthrough)?
-            && let Some(v) = eval_balance_mod_stage_entry(
-                cx,
-                bm,
-                stage,
-                "ChestItemPool_Weight_2_Uncommon_PT3_Multiplier",
-                None,
-            )?
-        {
-            result = v;
+    with_partial_writes(cx, |cx| {
+        let mut result = 1.0f32;
+        if playthrough >= 2 {
+            if let Some(bm) = balance_modifier_for_playthrough(cx, playthrough)?
+                && let Some(v) = eval_balance_mod_stage_entry(
+                    cx,
+                    bm,
+                    stage,
+                    "ChestItemPool_Weight_2_Uncommon_PT3_Multiplier",
+                    None,
+                )?
+            {
+                result = v;
+            }
+        } else if playthrough == 0 || playthrough == 1 {
+            if let Some(bm) = balance_modifier_for_playthrough(cx, 2)? {
+                let field = if playthrough == 0 {
+                    "ChestItemPool_Weight_2_Uncommon_PT1_Multiplier"
+                } else {
+                    "ChestItemPool_Weight_2_Uncommon_PT2_Multiplier"
+                };
+                result = eval_balance_mod_prop(cx, bm, field, None)?;
+            }
         }
-    } else if playthrough == 0 || playthrough == 1 {
-        if let Some(bm) = balance_modifier_for_playthrough(cx, 2)? {
-            let field = if playthrough == 0 {
-                "ChestItemPool_Weight_2_Uncommon_PT1_Multiplier"
-            } else {
-                "ChestItemPool_Weight_2_Uncommon_PT2_Multiplier"
-            };
-            result = eval_balance_mod_prop(cx, bm, field, None)?;
+        if result.abs() < 1e-8 {
+            result = 1.0;
         }
-    }
-    if result.abs() < 1e-8 {
-        result = 1.0;
-    }
-    Ok(result)
+        Ok(result)
+    })
 }
 
 /// `BalanceModifierDefinition.GetAmmoDropsPerPlayerMultiplier(Context, GameStage)`
@@ -2250,13 +2639,15 @@ fn ammo_multiplier_for(
     if playthrough < 2 {
         return Ok(1.0);
     }
-    if let Some(bm) = balance_modifier_for_playthrough(cx, playthrough)?
-        && let Some(v) =
-            eval_balance_mod_stage_entry(cx, bm, stage, "AmmoDropsPerPlayerMultiplier", context)?
-    {
-        return Ok(v);
-    }
-    Ok(1.0)
+    with_partial_writes(cx, |cx| {
+        if let Some(bm) = balance_modifier_for_playthrough(cx, playthrough)?
+            && let Some(v) =
+                eval_balance_mod_stage_entry(cx, bm, stage, "AmmoDropsPerPlayerMultiplier", context)?
+        {
+            return Ok(v);
+        }
+        Ok(1.0)
+    })
 }
 
 /// An entry's object path, `None` when untagged, null or empty.
@@ -2320,6 +2711,10 @@ impl Off<'_, '_, '_> {
     /// when [`PoolRequest::class_drops`] is provided (or fall back to the class's `ClassDropInitializationDefinition`
     /// object in `cx.known` / `DefStore`).
     fn init(&mut self, init: &Pv) -> Result<f32, ItemError> {
+        self.init_with_context(init, None)
+    }
+
+    fn init_with_context(&mut self, init: &Pv, context: Option<ObjRef>) -> Result<f32, ItemError> {
         let number = |v: &Pv, default: f32| -> Result<f32, ItemError> {
             match v {
                 Pv::Null => Ok(default),
@@ -2348,16 +2743,17 @@ impl Off<'_, '_, '_> {
             if let Some(def_path) =
                 entry_path(&props, "ClassDropInitializationDefinition", class_id)?
             {
+                let base_const = number(init.at("BaseValueConstant"), 0.0)?;
                 match self.find(&def_path) {
                     Ok(def_obj) => {
                         let data = InitData {
-                            base_value_constant: number(init.at("BaseValueConstant"), 0.0)?,
+                            base_value_constant: base_const,
                             base_value_attribute: None,
                             initialization_definition: Some(def_obj),
                             base_value_scale_constant: scale,
                         };
                         let sys = self.cx.sys;
-                        return Ok(sys.evaluate_init(&data, None, None, &mut self.cx.eval)?);
+                        return Ok(sys.evaluate_init(&data, context, None, &mut self.cx.eval)?);
                     }
                     Err(ItemError::NotYet(n))
                         if matches!(n.missing, Missing::LayerAbsent(_)) => {}
@@ -2373,14 +2769,17 @@ impl Off<'_, '_, '_> {
             )
             .into());
         }
+        // Validate numeric fields BEFORE calling `find_opt` so malformed init data never triggers a package load.
+        let base_value_constant = number(init.at("BaseValueConstant"), 0.0)?;
+        let base_value_scale_constant = number(init.at("BaseValueScaleConstant"), 1.0)?;
         let data = InitData {
-            base_value_constant: number(init.at("BaseValueConstant"), 0.0)?,
+            base_value_constant,
             base_value_attribute: self.find_opt(init.at("BaseValueAttribute"))?,
             initialization_definition: self.find_opt(init.at("InitializationDefinition"))?,
-            base_value_scale_constant: number(init.at("BaseValueScaleConstant"), 1.0)?,
+            base_value_scale_constant,
         };
         let sys = self.cx.sys;
-        Ok(sys.evaluate_init(&data, None, None, &mut self.cx.eval)?)
+        Ok(sys.evaluate_init(&data, context, None, &mut self.cx.eval)?)
     }
 
     /// An attribute's value through the evaluator, truncated; an unset requirement is 0.
@@ -2620,11 +3019,18 @@ impl Off<'_, '_, '_> {
         }
     }
 
-    /// One draw over the list in single precision: the first closed interval holding `r`, or `None` when rounding
-    /// leaves `r` strictly past every interval (`NATIVE_ITEM_POOL_ROLL_GAPS.md` section 8, UNVERIFIED).
+    /// One draw over the list in single precision: the first closed interval holding `r`, or `None` when finite
+    /// rounding leaves `r` strictly past every interval (`NATIVE_ITEM_POOL_ROLL_GAPS.md` section 8, UNVERIFIED).
+    /// Returns `Err(BadData)` if the aggregate weight sum or scaled draw overflows single precision.
     fn draw(&mut self, list: &[(Candidate, f32)]) -> Result<Option<usize>, ItemError> {
+        let total = list.iter().fold(0.0f32, |t, (_, w)| t + *w);
+        if !total.is_finite() {
+            return Err(bad(format!(
+                "pool candidate weights overflowed single-precision total ({total})"
+            )));
+        }
         let rng = self.cx.eval.world.rng(CrtStream::LootPool)?;
-        Ok(single_draw(list.iter().map(|(_, w)| *w), rng.rand15()))
+        single_draw(list.iter().map(|(_, w)| *w), rng.rand15())
     }
 
     /// `SpawnBalancedInventoryFromPool` on `pool`. `chain` is the spawn path above it; a pool already on it is a
@@ -2758,10 +3164,10 @@ impl Off<'_, '_, '_> {
 
     /// `GetAmmoDropsPerPlayerMultiplier` (`NATIVE_ITEM_POOL_ROLL_GAPS.md` section 6, UNVERIFIED): 1.0 below
     /// playthrough index 2, when no matching `BalanceModifierDefinition` / stage entry exists, or when out of range;
-    /// otherwise `AmmoDropsPerPlayerMultiplier` with no `1e-8` clamp.
-    fn ammo_multiplier(&mut self, stage: i32) -> Result<f32, ItemError> {
+    /// otherwise `AmmoDropsPerPlayerMultiplier` with `context` and no `1e-8` clamp.
+    fn ammo_multiplier(&mut self, stage: i32, context: Option<ObjRef>) -> Result<f32, ItemError> {
         let pt = i32::from(self.cx.balance.playthrough.index());
-        ammo_multiplier_for(self.cx, pt, stage, None)
+        ammo_multiplier_for(self.cx, pt, stage, context)
     }
 
     fn source(
@@ -2792,26 +3198,37 @@ impl Off<'_, '_, '_> {
                 });
             }
         };
-        let mut cached_ammo_mult: Option<f32> = None;
+        // Preflight static list entries and `bAutoReadyItems` flags before committing any RNG draw.
+        let mut eligible_entries: Vec<(String, Pv)> = Vec::new();
         for (pool, probability) in self.listed(source)? {
             // bAutoReadyItems: class default true; AddPoolItems keeps true, DropLootOnDeath keeps false.
             let auto_ready = self
                 .pools
                 .field(&pool, "bAutoReadyItems", Kind::Flag)?
                 .truthy();
-            if auto_ready != want_readied {
-                continue;
+            if auto_ready == want_readied {
+                eligible_entries.push((pool, probability));
             }
+        }
+        let ammo_stage = request.pawn_game_stage.unwrap_or(stage);
+        let controller_ctx = request.controller_context;
+        let mut cached_ammo_mult: Option<f32> = None;
+        for (pool, probability) in eligible_entries {
             let probability = if matches!(probability, Pv::Null) {
                 // Cooked ItemPoolInfo.PoolProbability struct default: (0.0, None, None, 1.0) (section 9.3).
                 cooked_init_data(0.0)
             } else {
                 probability
             };
-            // Evaluate and validate chance/multiplier before drawing FRand() so any refusal/error leaves the
-            // LootPool RNG stream untouched; on valid inputs FRand() still runs unconditionally before checking
-            // `effective > 0.0` (matching AddPoolItems / DropLootOnDeath bytecode order, section 7).
-            let chance = self.init(&probability)?;
+            // Draw FRand() BEFORE evaluating PoolProbability and checking `effective > 0.0` (matching
+            // WillowPawn.AddPoolItems / DropLootOnDeath script bytecode order, section 7). Because attribute variance
+            // and LootPool share one RNG stream in RollWorld, drawing first preserves exact RNG ordering when
+            // PoolProbability is randomized.
+            let r = {
+                let rng = self.cx.eval.world.rng(CrtStream::LootPool)?;
+                frand_f32(rng)
+            };
+            let chance = self.init_with_context(&probability, controller_ctx)?;
             let multiplier = if !want_readied {
                 let def = probability
                     .at("InitializationDefinition")
@@ -2821,7 +3238,7 @@ impl Off<'_, '_, '_> {
                     match cached_ammo_mult {
                         Some(m) => m,
                         None => {
-                            let m = self.ammo_multiplier(stage)?;
+                            let m = self.ammo_multiplier(ammo_stage, controller_ctx)?;
                             cached_ammo_mult = Some(m);
                             m
                         }
@@ -2839,10 +3256,6 @@ impl Off<'_, '_, '_> {
                     "{pool}: effective pool probability is non-finite ({effective})"
                 )));
             }
-            let r = {
-                let rng = self.cx.eval.world.rng(CrtStream::LootPool)?;
-                frand_f32(rng)
-            };
             if effective > 0.0 && r <= effective {
                 self.pool(&pool, stage, variance, Some(true), &[], &mut drops)?;
             }
@@ -2864,12 +3277,24 @@ fn add_candidate(list: &mut Vec<(Candidate, f32)>, c: Candidate, w: f32) {
 }
 
 /// The single-precision pool draw: `r = total * (float)rand() * (1.0f / 32767.0f)`, the first closed interval
-/// holding `r`; returns `None` when rounding leaves `r` strictly past every interval or the candidate list is empty
-/// (`NATIVE_ITEM_POOL_ROLL_GAPS.md` section 8, UNVERIFIED: no last-entry fallback and no retry).
-fn single_draw(weights: impl Iterator<Item = f32> + Clone, rand: u16) -> Option<usize> {
+/// holding `r`; returns `Ok(None)` when finite rounding leaves `r` strictly past every interval or the candidate list
+/// is empty (`NATIVE_ITEM_POOL_ROLL_GAPS.md` section 8, UNVERIFIED: no last-entry fallback and no retry), and
+/// `Err(BadData)` if the weight total or scaled draw overflows single precision to non-finite.
+fn single_draw(weights: impl Iterator<Item = f32> + Clone, rand: u16) -> Result<Option<usize>, ItemError> {
     let total = weights.clone().fold(0.0f32, |t, w| t + w);
-    let r = total * f32::from(rand) * (1.0f32 / 32_767.0f32);
-    single_draw_at(weights, r)
+    if !total.is_finite() {
+        return Err(bad(format!(
+            "pool candidate weights overflowed single-precision total ({total})"
+        )));
+    }
+    let scaled = total * f32::from(rand);
+    let r = scaled * (1.0f32 / 32_767.0f32);
+    if !scaled.is_finite() || !r.is_finite() {
+        return Err(bad(format!(
+            "pool weighted draw overflowed single precision (total={total}, rand={rand}, draw={r})"
+        )));
+    }
+    Ok(single_draw_at(weights, r))
 }
 
 fn single_draw_at(weights: impl Iterator<Item = f32>, r: f32) -> Option<usize> {
@@ -4185,7 +4610,7 @@ mod tests {
             cap: 50,
             class_drops: None,
         };
-        assert_eq!(off.ammo_multiplier(8).unwrap(), 1.0);
+        assert_eq!(off.ammo_multiplier(8, None).unwrap(), 1.0);
 
         // UVHM without BalanceMod_PT3 also yields 1.0 and fires Off.AmmoList.
         let mut cx_uvhm = RollCx::new(
@@ -4228,15 +4653,17 @@ mod tests {
         assert_eq!(shown, [("A".to_string(), 5.0), ("C".to_string(), 1.0)]);
         // The draw: total 6, rand 0 -> A, rand 32767 -> C (the closed last interval).
         let ws = [5.0f32, 1.0];
-        assert_eq!(single_draw(ws.iter().copied(), 0), Some(0));
-        assert_eq!(single_draw(ws.iter().copied(), 32_767), Some(1));
-        // Empty list or r strictly past every accumulated interval returns None (no last-entry fallback, no error).
-        assert_eq!(single_draw(std::iter::empty(), 0), None);
+        assert_eq!(single_draw(ws.iter().copied(), 0), Ok(Some(0)));
+        assert_eq!(single_draw(ws.iter().copied(), 32_767), Ok(Some(1)));
+        // Empty list or r strictly past every accumulated interval returns Ok(None) (no last-entry fallback).
+        assert_eq!(single_draw(std::iter::empty(), 0), Ok(None));
         assert_eq!(single_draw_at(ws.iter().copied(), 6.001), None);
-        // Single-precision overflow on total * rand puts r past every interval -> None.
+        // Single-precision overflow on total or total * rand is rejected as BadData (never picks a bogus interval).
         let big = [1.0e35f32, 1.0e35f32];
-        assert_eq!(single_draw(big.iter().copied(), 32_767), None);
-        assert_eq!(single_draw(big.iter().copied(), 0), Some(0));
+        assert!(matches!(single_draw(big.iter().copied(), 32_767), Err(ItemError::BadData(_))));
+        assert_eq!(single_draw(big.iter().copied(), 0), Ok(Some(0)));
+        let sum_overflow = [2.0e38f32, 2.0e38f32];
+        assert!(matches!(single_draw(sum_overflow.iter().copied(), 1), Err(ItemError::BadData(_))));
     }
 
     // ---- review r2 ----

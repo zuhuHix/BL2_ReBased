@@ -937,10 +937,10 @@ fn gap5_readied_roll_tests_probability_draws_frand_first_and_skips_ammo_mult() {
 
 #[test]
 fn gap6_single_precision_interval_miss_skips_iteration_and_continues_quantity() {
-    // Pool with Quantity = 2 and a 1e36-weighted SHIELD entry: total = 1e36, so rand >= 341 overflows
-    // total * (rand as f32) to +inf (strictly past every interval -> single_draw returns None), while
-    // rand <= 340 hits cleanly.
-    let (_dir, _input, pools, reg, data) = build_pkg("gap6-miss", |p| {
+    // 1. Finite weights whose total overflows f32 ([2e38, 2e38] -> +inf) or whose `total * rand` overflows f32
+    //    ([1e36] with rand >= 341 -> +inf) are rejected as BadData — never picking a bogus interval (`+inf <= +inf`)
+    //    and never silently masquerading as a finite rounding miss.
+    let (_dir, _input, pools, reg, data) = build_pkg("gap6-overflow", |p| {
         p.add(
             "Pool.HugeWeight",
             IP,
@@ -949,40 +949,73 @@ fn gap6_single_precision_interval_miss_skips_iteration_and_continues_quantity() 
                 items(vec![off_entry(SHIELD, 1.0e36, Some(true))]),
             ],
         );
+        p.add(
+            "Pool.SumOverflow",
+            IP,
+            vec![
+                ("Quantity", konst(1.0)),
+                items(vec![
+                    off_entry(SHIELD, 2.0e38, Some(true)),
+                    off_entry(GRENADE, 2.0e38, Some(true)),
+                ]),
+            ],
+        );
     });
-    // Find a seed where iteration 1 misses (rand >= 341) and iteration 2 hits (rand <= 340).
     let seed = crate::roll::spread_seeds(2_000)
         .into_iter()
-        .find(|&s| {
-            let mut r = CrtRand::new(s);
-            let a = r.rand15();
-            let b = r.rand15();
-            a >= 341 && b <= 340
-        })
+        .find(|&s| CrtRand::new(s).rand15() >= 341)
         .unwrap();
     let sys = AttributeSystem::standard().unwrap();
     let snap = snap_pt(Playthrough::NORMAL, 8);
     let mut world = TestWorld::new();
-    let mut rng = CrtRand::new(seed);
-    let drops = {
+    // total * rand overflow -> BadData.
+    {
+        let mut rng = CrtRand::new(seed);
         let mut rw = RollWorld::new(&mut world, &mut rng, false);
         let mut cx = RollCx::new(&snap, EvalCx::new(&mut rw), &sys, &data, ParityMode::Off);
-        roll_pool(
+        let err = roll_pool(
             &pools,
             Some(&reg),
             &ObjectPath::parse("Pool.HugeWeight").unwrap(),
             &PoolRequest::for_mode(ParityMode::Off),
             &mut cx,
         )
-        .unwrap()
-    };
-    // Iteration 1 missed (no drop, no error, no fallback); iteration 2 still ran and dropped 1 item.
-    assert_eq!(drops.len(), 1);
-    assert_eq!(drops[0].balance, SHIELD);
-    let mut expected_rng = CrtRand::new(seed);
-    expected_rng.rand15();
-    expected_rng.rand15();
-    assert_eq!(rng, expected_rng);
+        .unwrap_err();
+        assert!(matches!(err, ItemError::BadData(_)), "expected BadData on draw overflow, got {err:?}");
+    }
+    // Aggregate total overflow -> BadData with zero RNG draws!
+    {
+        let mut rng = CrtRand::new(1);
+        let expected_rng = rng.clone();
+        let mut rw = RollWorld::new(&mut world, &mut rng, false);
+        let mut cx = RollCx::new(&snap, EvalCx::new(&mut rw), &sys, &data, ParityMode::Off);
+        let err = roll_pool(
+            &pools,
+            Some(&reg),
+            &ObjectPath::parse("Pool.SumOverflow").unwrap(),
+            &PoolRequest::for_mode(ParityMode::Off),
+            &mut cx,
+        )
+        .unwrap_err();
+        assert!(matches!(err, ItemError::BadData(_)), "expected BadData on total overflow, got {err:?}");
+        assert_eq!(rng, expected_rng, "total overflow must refuse before drawing RNG");
+    }
+    // 2. Direct single_draw / single_draw_at checks:
+    //    - Sum overflow [2e38, 2e38] refuses BadData (never selects index 1 via +inf <= +inf).
+    assert!(matches!(
+        single_draw([2.0e38f32, 2.0e38f32].into_iter(), 1),
+        Err(ItemError::BadData(_))
+    ));
+    //    - Product overflow [1e36] at rand = 341 refuses BadData, while finite rand = 1 picks index 0.
+    assert!(matches!(
+        single_draw([1.0e36f32].into_iter(), 341),
+        Err(ItemError::BadData(_))
+    ));
+    assert_eq!(single_draw([1.0e36f32].into_iter(), 1), Ok(Some(0)));
+    //    - Finite rounding miss strictly past every interval returns None (no last-entry fallback).
+    assert_eq!(single_draw_at([1.0f32, 2.0f32].into_iter(), 3.0001), None);
+    assert_eq!(single_draw_at([1.0f32, 2.0f32].into_iter(), 3.0), Some(1));
+    assert_eq!(single_draw(std::iter::empty(), 0), Ok(None));
 }
 
 #[test]
@@ -1197,7 +1230,10 @@ fn source_error_does_not_advance_loot_pool_rng() {
         .unwrap_err()
     };
     assert!(matches!(err, ItemError::BadData(_)), "expected BadData, got {err:?}");
-    assert_eq!(rng, expected, "LootPool RNG must not advance on error/refusal");
+    // Per §7, FRand() is drawn BEFORE evaluating PoolProbability / AmmoDropsPerPlayerMultiplier, so one draw occurred.
+    let mut once = expected;
+    once.rand15();
+    assert_eq!(rng, once, "FRand() runs before evaluating PoolProbability / ammo multiplier");
 }
 
 /// Pre-Sol audit (#875): `add_candidate` skips `NaN` / `±inf`, and `Off::candidates` rejects non-finite entry
@@ -1352,11 +1388,747 @@ fn off_balance_modifier_refuses_direct_and_inherited_skipped_properties_write_fr
             balance_modifier_for_playthrough(&mut cx, 2).unwrap_err()
         };
         assert!(
-            matches!(&err, ItemError::NotYet(n) if n.missing == Missing::NotRead),
-            "expected NotRead for skipped PlayThroughBasedBalanceModifiers, got {err:?}"
+            matches!(&err, ItemError::NotYet(n) if matches!(n.missing, Missing::LayerAbsent("ow-defs"))),
+            "expected LayerAbsent(\"ow-defs\") for skipped PlayThroughBasedBalanceModifiers, got {err:?}"
         );
         assert_eq!(world.space.heap.committed_writes(), writes_before);
         assert_eq!(rng, expected_rng);
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Sol r1 Finding #1: Aster per-class sub-pools under `GD_Aster_ItemPools.ClassModPools.*` associate onto each
+/// class's `AsterClassMods` through each sub-pool's single `ClassModBalanceDefinition` (`BaseDefinition` chain ->
+/// `ClassModDefinitions` -> `ClassModDefinition.RequiredPlayerClass`), even when neither
+/// `PlayerClassIdentifierDefinition` nor `DLCLegacyPlayerClassIdentifierDefinition` tags `AsterClassMods`.
+#[test]
+fn sol_r1_aster_subpool_associates_via_single_class_mod_balance() {
+    const CM_BAL: &str = "WillowGame.ClassModBalanceDefinition";
+    const CM_DEF: &str = "WillowGame.ClassModDefinition";
+    let (_dir, _input, mut pools, reg, data) = build_pkg("sol-r1-aster-assoc", |p| {
+        // Siren has NO AsterClassMods tagged on itself and NO legacy identifier at all.
+        p.add("GD_PlayerClassId.Siren", PCID, vec![]);
+        p.add("GD_PlayerClassId.Soldier", PCID, vec![]);
+        // Shared base balance + Aster Siren class mod balance -> ClassModDefinition.RequiredPlayerClass = Siren.
+        p.add(
+            "CM.Def_Siren_Aster",
+            CM_DEF,
+            vec![("RequiredPlayerClass", r("GD_PlayerClassId.Siren"))],
+        );
+        p.add(
+            "CM.BalBase_Siren",
+            CM_BAL,
+            vec![("ClassModDefinitions", V::Array(vec![r("CM.Def_Siren_Aster")]))],
+        );
+        p.add(
+            "CM.Bal_Siren_Aster",
+            CM_BAL,
+            vec![("BaseDefinition", r("CM.BalBase_Siren"))],
+        );
+        // Aster Siren sub-pool with single ClassModBalanceDefinition entry (backed by SHIELD for rollability in registry).
+        // Wait: test association directly AND test rolling through a balance in the registry!
+        p.add(
+            "GD_Aster_ItemPools.ClassModPools.Pool_ClassMod_Siren_Aster",
+            IP,
+            vec![
+                ("Quantity", konst(1.0)),
+                items(vec![off_entry("CM.Bal_Siren_Aster", 1.0, Some(true))]),
+            ],
+        );
+        // Multi-entry Aster pool must NOT associate (spec requires single class mod balance).
+        p.add(
+            "GD_Aster_ItemPools.ClassModPools.Pool_ClassMod_Multi_Aster",
+            IP,
+            vec![
+                ("Quantity", konst(1.0)),
+                items(vec![
+                    off_entry("CM.Bal_Siren_Aster", 1.0, Some(true)),
+                    off_entry("CM.Bal_Siren_Aster", 1.0, Some(true)),
+                ]),
+            ],
+        );
+        p.add(ASTER_CLASS_MOD_POOL, IP, vec![("Quantity", konst(1.0))]);
+    });
+
+    pools.initialize_class_drops(None).unwrap();
+    assert_eq!(
+        pools.aster_class_mods("GD_PlayerClassId.Siren"),
+        Some("GD_Aster_ItemPools.ClassModPools.Pool_ClassMod_Siren_Aster"),
+        "Aster sub-pool must associate via its single ClassModBalanceDefinition -> RequiredPlayerClass"
+    );
+    assert_eq!(pools.aster_class_mods("GD_PlayerClassId.Soldier"), None);
+    // Verify Pool_ClassMod_00_Aster now holds exactly 1 runtime entry pointing to Pool_ClassMod_Siren_Aster.
+    let runtime = pools.runtime_entries.get(ASTER_CLASS_MOD_POOL).unwrap();
+    assert_eq!(runtime.len(), 1);
+    assert_eq!(
+        runtime[0].at("ItmPoolDefinition").as_str(),
+        Some("GD_Aster_ItemPools.ClassModPools.Pool_ClassMod_Siren_Aster")
+    );
+    let _ = (&reg, &data);
+}
+
+/// Sol r1 Finding #2: cold `WillowGlobals.PlayThroughBasedBalanceModifiers` (`[]`) resolves the 4 slots (`0..=3`)
+/// from resident `DownloadableBalanceModifierDefinition` -> `BalanceModifier` by `PlaythroughToBalance - 1`, so both
+/// `GetUncommonChestItemPoolWeightMultiplier` and `GetAmmoDropsPerPlayerMultiplier` apply installed UVHM modifiers.
+#[test]
+fn sol_r1_cold_modifier_table_populates_from_downloadable_balance_modifier() {
+    let fx = build_pkg("sol-r1-cold-mods", |_| {});
+    let mut world = BalanceModWorld::new(true);
+    let wg = world
+        .space
+        .alloc(world.wg_cls, "WillowGlobals_Cold", None, Origin::Runtime)
+        .unwrap();
+    world.globals = Some(wg);
+    // Leave WillowGlobals.PlayThroughBasedBalanceModifiers EMPTY (`[]`)!
+    // Allocate a BalanceModifierDefinition (PlaythroughToBalance = 3) wrapped by DownloadableBalanceModifierDefinition.
+    let bm = world
+        .space
+        .alloc(world.bm_cls, "BalanceMod_PT3", None, Origin::Runtime)
+        .unwrap();
+    let p_pt = world.space.prop(world.bm_cls, "PlaythroughToBalance").unwrap();
+    world.space.write(bm, PropAddr::scalar(p_pt), Value::Int(3)).unwrap();
+    let p_pt1 = world
+        .space
+        .prop(world.bm_cls, "ChestItemPool_Weight_2_Uncommon_PT1_Multiplier")
+        .unwrap();
+    let p_pt2 = world
+        .space
+        .prop(world.bm_cls, "ChestItemPool_Weight_2_Uncommon_PT2_Multiplier")
+        .unwrap();
+    let p_rows = world.space.prop(world.bm_cls, "BalanceModifiers").unwrap();
+    let row50 = set_struct_fields(
+        &world.space,
+        world.entry_st,
+        vec![
+            ("MinEffectiveLevel", Value::Byte(50)),
+            ("ChestItemPool_Weight_2_Uncommon_PT3_Multiplier", world.aid_val(0.18)),
+            ("AmmoDropsPerPlayerMultiplier", world.aid_val(3.0)),
+        ],
+    );
+    world.space.write(bm, PropAddr::scalar(p_pt1), world.aid_val(1.0)).unwrap();
+    world.space.write(bm, PropAddr::scalar(p_pt2), world.aid_val(0.45)).unwrap();
+    world.space.write(bm, PropAddr::scalar(p_rows), Value::array(vec![row50])).unwrap();
+
+    let object = world.space.classes.by_path("Core.Object").unwrap();
+    let dl_decls = vec![PropertyDecl::new(
+        world.space.names.intern("BalanceModifier"),
+        PropKind::Object { class: world.bm_cls },
+    )];
+    let dl_cls = world
+        .space
+        .classes
+        .define("WillowGame.DownloadableBalanceModifierDefinition", Some(object), dl_decls)
+        .unwrap();
+    let dl = world
+        .space
+        .alloc(dl_cls, "DownloadBalanceModDef_Gladiolus", None, Origin::Runtime)
+        .unwrap();
+    let p_bm = world.space.prop(dl_cls, "BalanceModifier").unwrap();
+    world.space.write(dl, PropAddr::scalar(p_bm), Value::Object(Some(bm))).unwrap();
+
+    let sys = AttributeSystem::standard().unwrap();
+    let snap = snap_pt(Playthrough::UVHM, 50);
+    let mut rng = CrtRand::new(1);
+    let writes_before = world.space.heap.committed_writes();
+    let mut rw = RollWorld::new(&mut world, &mut rng, false);
+    let mut cx = RollCx::new(&snap, EvalCx::new(&mut rw), &sys, &fx.4, ParityMode::Off);
+    assert!((uncommon_chest_multiplier_for(&mut cx, 0, 10).unwrap() - 1.0).abs() < 1e-6);
+    assert!((uncommon_chest_multiplier_for(&mut cx, 1, 35).unwrap() - 0.45).abs() < 1e-6);
+    assert!((uncommon_chest_multiplier_for(&mut cx, 2, 50).unwrap() - 0.18).abs() < 1e-6);
+    assert!((ammo_multiplier_for(&mut cx, 2, 50, None).unwrap() - 3.0).abs() < 1e-6);
+    assert_eq!(ammo_multiplier_for(&mut cx, 3, 50, None).unwrap(), 1.0);
+    drop(cx);
+    drop(rw);
+    assert_eq!(
+        world.space.heap.committed_writes(),
+        writes_before,
+        "cold modifier resolution in pools.rs must remain read-only"
+    );
+}
+
+/// Sol r1 Finding #3: listed rolls (`DropLootOnDeath` and `AddPoolItems`) draw `FRand()` BEFORE evaluating
+/// `PoolProbability`. When `PoolProbability` itself draws from `RandomVariance` on the shared RNG stream, draw #1 is
+/// `r` and draw #2 is `chance` — verified with a seed where reversing the order flips whether the pool fires!
+#[test]
+fn sol_r1_listed_rolls_draw_frand_before_randomized_pool_probability() {
+    let (_dir, _input, pools, reg, data) = build_pkg("sol-r1-rng-order", |p| {
+        p.add(
+            "Pool.RandProb",
+            IP,
+            vec![
+                ("bAutoReadyItems", V::Bool(false)),
+                ("Quantity", konst(1.0)),
+                items(vec![off_entry(SHIELD, 1.0, Some(true))]),
+            ],
+        );
+        p.add(
+            "List.RandProb",
+            LIST_CLASS,
+            vec![(
+                "ItemPools",
+                V::Array(vec![listed("Pool.RandProb", by_def("GD_Test.RandProbDef"))]),
+            )],
+        );
+    });
+    // Build an AttributeInitializationDefinition whose RandomVariance draws uniformly in [0.0, 1.0] (r2 / 32768.0).
+    let mut world = BalanceModWorld::new(true);
+    let prefix = "Engine.AttributeInitializationDefinition.";
+    let rand_var_st = world
+        .space
+        .classes
+        .define_struct(
+            "Test.RandVariance",
+            None,
+            vec![
+                PropertyDecl::new(world.space.names.intern("bEnabled"), PropKind::Bool),
+                PropertyDecl::new(world.space.names.intern("LowerBound"), PropKind::Struct(world.aid)),
+                PropertyDecl::new(world.space.names.intern("UpperBound"), PropKind::Struct(world.aid)),
+                PropertyDecl::new(world.space.names.intern("bUseIntegerRandomization"), PropKind::Bool),
+            ],
+        )
+        .unwrap();
+    let formula_st = world.space.classes.struct_by_path(&format!("{prefix}BalanceFormula")).unwrap();
+    let range_st = world.space.classes.struct_by_path(&format!("{prefix}Range")).unwrap();
+    let object = world.space.classes.by_path("Core.Object").unwrap();
+    let rand_def_cls = world
+        .space
+        .classes
+        .define(
+            "Test.RandInitDef",
+            Some(object),
+            vec![
+                PropertyDecl::new(world.space.names.intern("ValueFormula"), PropKind::Struct(formula_st)),
+                PropertyDecl::new(world.space.names.intern("ConditionalInitialization"), PropKind::Struct(world.cond_st)),
+                PropertyDecl::new(world.space.names.intern("BaseValueMode"), PropKind::Byte { enum_: None }),
+                PropertyDecl::new(world.space.names.intern("RandomVariance"), PropKind::Struct(rand_var_st)),
+                PropertyDecl::new(world.space.names.intern("RangeRestriction"), PropKind::Struct(range_st)),
+                PropertyDecl::new(world.space.names.intern("RoundingMode"), PropKind::Byte { enum_: None }),
+            ],
+        )
+        .unwrap();
+    let rand_def = world
+        .space
+        .alloc(rand_def_cls, "RandProbDef", None, Origin::Runtime)
+        .unwrap();
+    let rv = set_struct_fields(
+        &world.space,
+        rand_var_st,
+        vec![
+            ("bEnabled", Value::Bool(true)),
+            ("LowerBound", world.aid_val(0.0)),
+            ("UpperBound", world.aid_val(1.0)),
+            ("bUseIntegerRandomization", Value::Bool(false)),
+        ],
+    );
+    let p_rv = world.space.prop(rand_def_cls, "RandomVariance").unwrap();
+    world.space.write(rand_def, PropAddr::scalar(p_rv), rv).unwrap();
+
+    // Find two seeds:
+    // - `fire_seed`: draw1 (r) < draw2 (chance) -> fires ONLY when FRand() runs BEFORE PoolProbability!
+    // - `skip_seed`: draw1 (r) > draw2 (chance) -> skips ONLY when FRand() runs BEFORE PoolProbability!
+    let fire_seed = crate::roll::spread_seeds(500)
+        .into_iter()
+        .find(|&s| {
+            let mut g = CrtRand::new(s);
+            let r1 = frand_f32(&mut g);
+            let c2 = (f64::from(g.rand15()) / 32_768.0) as f32;
+            c2 > 0.0 && r1 < c2 - 0.1
+        })
+        .unwrap();
+    let skip_seed = crate::roll::spread_seeds(500)
+        .into_iter()
+        .find(|&s| {
+            let mut g = CrtRand::new(s);
+            let r1 = frand_f32(&mut g);
+            let c2 = (f64::from(g.rand15()) / 32_768.0) as f32;
+            r1 > c2 + 0.1
+        })
+        .unwrap();
+
+    let sys = AttributeSystem::standard().unwrap();
+    let snap = snap_pt(Playthrough::NORMAL, 8);
+    let req = PoolRequest::for_mode(ParityMode::Off).with_listing(Listing::OnDeath);
+
+    // fire_seed must fire (1 drop).
+    {
+        let mut rng = CrtRand::new(fire_seed);
+        let mut rw = RollWorld::new(&mut world, &mut rng, false);
+        let mut cx = RollCx::new(&snap, EvalCx::new(&mut rw), &sys, &data, ParityMode::Off)
+            .with_known("GD_Test.RandProbDef", rand_def);
+        let drops = roll_pool(
+            &pools,
+            Some(&reg),
+            &ObjectPath::parse("List.RandProb").unwrap(),
+            &req,
+            &mut cx,
+        )
+        .unwrap();
+        assert_eq!(drops.len(), 1, "FRand() must consume draw #1 before randomized PoolProbability consumes draw #2");
+    }
+    // skip_seed must skip (0 drops) and consume exactly 2 draws (draw #1 = r, draw #2 = variance).
+    {
+        let mut rng = CrtRand::new(skip_seed);
+        let mut rw = RollWorld::new(&mut world, &mut rng, false);
+        let mut cx = RollCx::new(&snap, EvalCx::new(&mut rw), &sys, &data, ParityMode::Off)
+            .with_known("GD_Test.RandProbDef", rand_def);
+        let drops = roll_pool(
+            &pools,
+            Some(&reg),
+            &ObjectPath::parse("List.RandProb").unwrap(),
+            &req,
+            &mut cx,
+        )
+        .unwrap();
+        assert!(drops.is_empty(), "reversed order would have falsely fired on skip_seed");
+        let mut two = CrtRand::new(skip_seed);
+        two.rand15();
+        two.rand15();
+        assert_eq!(rng, two);
+    }
+}
+
+/// Sol r1 Finding #4: death-roll ammo scaling uses the pawn's `GetGameStage()` (`pawn_game_stage`) and its
+/// `Controller` (`controller_context`) distinctly from the spawned-inventory stage (`cx.balance.stage`).
+#[test]
+fn sol_r1_ammo_scaling_uses_pawn_game_stage_and_controller_context() {
+    use ow_attr::api::{Storage, ValueResolver};
+
+    struct ControllerBonusResolver;
+    impl ValueResolver for ControllerBonusResolver {
+        fn value(
+            &self,
+            _sys: &AttributeSystem,
+            _resolver: ObjRef,
+            context: ObjRef,
+            _previous: f32,
+            cx: &mut EvalCx<'_>,
+        ) -> Result<f32, AttrError> {
+            let WorldParts { space, .. } = cx.world.parts();
+            let cls = space.heap.get(context)?.class;
+            let Some(p) = space.prop(cls, "AmmoBonus") else {
+                return Ok(0.0);
+            };
+            match space.read(context, PropAddr::scalar(p))? {
+                Value::Float(f) => Ok(*f),
+                _ => Ok(0.0),
+            }
+        }
+        fn base_value(
+            &self,
+            sys: &AttributeSystem,
+            resolver: ObjRef,
+            context: ObjRef,
+            previous: f32,
+            cx: &mut EvalCx<'_>,
+        ) -> Result<f32, AttrError> {
+            self.value(sys, resolver, context, previous, cx)
+        }
+        fn storage(
+            &self,
+            _sys: &AttributeSystem,
+            _resolver: ObjRef,
+            _context: ObjRef,
+            _cx: &mut EvalCx<'_>,
+        ) -> Result<Option<Storage>, AttrError> {
+            Ok(None)
+        }
+    }
+
+    let (_dir, _input, pools, reg, data) = build_pkg("sol-r1-ammo-ctx", |p| {
+        p.add(
+            "Pool.AmmoDeath",
+            IP,
+            vec![
+                ("bAutoReadyItems", V::Bool(false)),
+                ("Quantity", konst(1.0)),
+                items(vec![off_entry(SHIELD, 1.0, Some(true))]),
+            ],
+        );
+        p.add(
+            "List.AmmoDeath",
+            LIST_CLASS,
+            vec![(
+                "ItemPools",
+                V::Array(vec![listed("Pool.AmmoDeath", by_def("GD_Test.AmmoDrops_PerPlayer"))]),
+            )],
+        );
+    });
+    let mut world = BalanceModWorld::new(true);
+    let object = world.space.classes.by_path("Core.Object").unwrap();
+    // Register NoContextNeededAttributeContextResolver + custom ControllerBonusResolver on an AttributeDefinition.
+    let no_ctx_cls = world
+        .space
+        .classes
+        .define("GearboxFramework.NoContextNeededAttributeContextResolver", Some(object), vec![])
+        .unwrap();
+    let bonus_vr_cls = world
+        .space
+        .classes
+        .define("Test.ControllerBonusResolver", Some(object), vec![])
+        .unwrap();
+    let attr_cls = world
+        .space
+        .classes
+        .define(
+            "Engine.AttributeDefinition",
+            Some(object),
+            vec![
+                PropertyDecl::new(
+                    world.space.names.intern("ContextResolverChain"),
+                    PropKind::Array(Box::new(PropKind::Object { class: object })),
+                ),
+                PropertyDecl::new(
+                    world.space.names.intern("ValueResolverChain"),
+                    PropKind::Array(Box::new(PropKind::Object { class: object })),
+                ),
+                PropertyDecl::new(
+                    world.space.names.intern("bIsSimple"),
+                    PropKind::Bool,
+                ),
+            ],
+        )
+        .unwrap();
+    let ctrl_cls = world
+        .space
+        .classes
+        .define(
+            "Test.ToyController",
+            Some(object),
+            vec![PropertyDecl::new(world.space.names.intern("AmmoBonus"), PropKind::Float)],
+        )
+        .unwrap();
+    let ctrl = world.space.alloc(ctrl_cls, "Controller_0", None, Origin::Runtime).unwrap();
+    let p_bonus = world.space.prop(ctrl_cls, "AmmoBonus").unwrap();
+    world.space.write(ctrl, PropAddr::scalar(p_bonus), Value::Float(3.0)).unwrap();
+
+    let no_ctx = world.space.alloc(no_ctx_cls, "NoCtx", None, Origin::Runtime).unwrap();
+    let bonus_vr = world.space.alloc(bonus_vr_cls, "BonusVr", None, Origin::Runtime).unwrap();
+    let bonus_attr = world.space.alloc(attr_cls, "CtrlAmmoBonusAttr", None, Origin::Runtime).unwrap();
+    let p_crc = world.space.prop(attr_cls, "ContextResolverChain").unwrap();
+    let p_vrc = world.space.prop(attr_cls, "ValueResolverChain").unwrap();
+    world
+        .space
+        .write(bonus_attr, PropAddr::scalar(p_crc), Value::array(vec![Value::Object(Some(no_ctx))]))
+        .unwrap();
+    world
+        .space
+        .write(bonus_attr, PropAddr::scalar(p_vrc), Value::array(vec![Value::Object(Some(bonus_vr))]))
+        .unwrap();
+
+    // BalanceMod_PT3 row at MinEffectiveLevel = 50 whose AmmoDropsPerPlayerMultiplier reads `bonus_attr` on context!
+    let bm = world.space.alloc(world.bm_cls, "BalanceMod_PT3", None, Origin::Runtime).unwrap();
+    let p_pt = world.space.prop(world.bm_cls, "PlaythroughToBalance").unwrap();
+    world.space.write(bm, PropAddr::scalar(p_pt), Value::Int(3)).unwrap();
+    let attr_aid = set_struct_fields(
+        &world.space,
+        world.aid,
+        vec![
+            ("BaseValueConstant", Value::Float(0.0)),
+            ("BaseValueAttribute", Value::Object(Some(bonus_attr))),
+            ("BaseValueScaleConstant", Value::Float(1.0)),
+        ],
+    );
+    let row50 = set_struct_fields(
+        &world.space,
+        world.entry_st,
+        vec![
+            ("MinEffectiveLevel", Value::Byte(50)),
+            ("ChestItemPool_Weight_2_Uncommon_PT3_Multiplier", world.aid_val(0.18)),
+            ("AmmoDropsPerPlayerMultiplier", attr_aid),
+        ],
+    );
+    let p_rows = world.space.prop(world.bm_cls, "BalanceModifiers").unwrap();
+    world.space.write(bm, PropAddr::scalar(p_rows), Value::array(vec![row50])).unwrap();
+    let wg = world.space.alloc(world.wg_cls, "WillowGlobals_0", None, Origin::Runtime).unwrap();
+    let p_mods = world.space.prop(world.wg_cls, "PlayThroughBasedBalanceModifiers").unwrap();
+    world
+        .space
+        .write(
+            wg,
+            PropAddr::scalar(p_mods),
+            Value::array(vec![
+                Value::Object(None),
+                Value::Object(None),
+                Value::Object(Some(bm)),
+                Value::Object(None),
+            ]),
+        )
+        .unwrap();
+    world.globals = Some(wg);
+
+    let ammo_def = world.const_def("AmmoDrops_PerPlayer", 0.2);
+    let sys = AttributeSystem::standard()
+        .unwrap()
+        .with_value_resolver("Test.ControllerBonusResolver", ControllerBonusResolver)
+        .unwrap();
+
+    // Pick a seed with first FRand() in (0.2, 0.6]: fires iff ammo multiplier is 3.0 (stage 50 + controller)!
+    let seed = crate::roll::spread_seeds(500)
+        .into_iter()
+        .find(|&s| {
+            let r = frand_f32(&mut CrtRand::new(s));
+            r > 0.2 && r <= 0.6
+        })
+        .unwrap();
+
+    // Spawn stage = 49 (< 50), pawn_game_stage = 50 (>= 50), controller_context = ctrl (AmmoBonus = 3.0):
+    // -> ammo multiplier evaluates at stage 50 with ctrl -> 3.0 -> 0.2 * 3.0 = 0.6 >= r -> fires!
+    // -> dropped candidate stage is spawn stage 49 (distinct from pawn_game_stage 50)!
+    let snap_spawn49 = snap_pt(Playthrough::UVHM, 49);
+    {
+        let mut rng = CrtRand::new(seed);
+        let mut rw = RollWorld::new(&mut world, &mut rng, false);
+        let mut cx = RollCx::new(&snap_spawn49, EvalCx::new(&mut rw), &sys, &data, ParityMode::Off)
+            .with_known("GD_Test.AmmoDrops_PerPlayer", ammo_def);
+        let req = PoolRequest::for_mode(ParityMode::Off)
+            .with_listing(Listing::OnDeath)
+            .with_pawn_game_stage(50)
+            .with_controller_context(ctrl);
+        let drops = roll_pool(
+            &pools,
+            Some(&reg),
+            &ObjectPath::parse("List.AmmoDeath").unwrap(),
+            &req,
+            &mut cx,
+        )
+        .unwrap();
+        assert_eq!(drops.len(), 1);
+        assert_eq!(drops[0].candidate.as_ref().unwrap().stage, 49, "spawn stage stays 49");
+    }
+    // Without pawn_game_stage override (falls back to spawn stage 49 < 50): multiplier is 1.0 -> 0.2 < r -> no drop.
+    {
+        let mut rng = CrtRand::new(seed);
+        let mut rw = RollWorld::new(&mut world, &mut rng, false);
+        let mut cx = RollCx::new(&snap_spawn49, EvalCx::new(&mut rw), &sys, &data, ParityMode::Off)
+            .with_known("GD_Test.AmmoDrops_PerPlayer", ammo_def);
+        let req = PoolRequest::for_mode(ParityMode::Off)
+            .with_listing(Listing::OnDeath)
+            .with_controller_context(ctrl);
+        let drops = roll_pool(
+            &pools,
+            Some(&reg),
+            &ObjectPath::parse("List.AmmoDeath").unwrap(),
+            &req,
+            &mut cx,
+        )
+        .unwrap();
+        assert!(drops.is_empty(), "stage 49 does not match MinEffectiveLevel 50");
+    }
+    // With pawn_game_stage = 50 but NO controller_context: AmmoBonus reads 0.0 -> 0.2 * 0.0 = 0.0 -> no drop.
+    {
+        let mut rng = CrtRand::new(seed);
+        let mut rw = RollWorld::new(&mut world, &mut rng, false);
+        let mut cx = RollCx::new(&snap_spawn49, EvalCx::new(&mut rw), &sys, &data, ParityMode::Off)
+            .with_known("GD_Test.AmmoDrops_PerPlayer", ammo_def);
+        let req = PoolRequest::for_mode(ParityMode::Off)
+            .with_listing(Listing::OnDeath)
+            .with_pawn_game_stage(50);
+        let drops = roll_pool(
+            &pools,
+            Some(&reg),
+            &ObjectPath::parse("List.AmmoDeath").unwrap(),
+            &req,
+            &mut cx,
+        )
+        .unwrap();
+        assert!(drops.is_empty(), "empty controller context yields 0.0 multiplier");
+    }
+}
+
+/// Sol r1 Finding #5:
+/// 1. Unloaded non-`WillowGlobals` and unloaded non-`BalanceModifierDefinition` handles are rejected BEFORE calling
+///    `ensure_loaded`, leaving `load_transitions() == 0`.
+/// 2. A post-draw `NotYet` refusal inside a listed roll is tagged with `after_partial_writes`.
+#[test]
+fn sol_r1_validate_before_load_and_after_partial_writes_on_post_draw_refusal() {
+    use ow_defs::DefStore;
+    use ow_defs::identity::IdentityPolicy;
+    use ow_package::testkit::reflect::Declarations;
+
+    // Part 1: unloaded wrong-class handles must fail BadData with ZERO load transitions.
+    let dir = std::env::temp_dir().join(format!("ow-items-sol-r1-loadguard-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let core_pkg = {
+        let mut d = Declarations::new(&[]);
+        let obj = d.cls("Object", 0);
+        d.default_object(obj, "Object");
+        d.build()
+    };
+    let wg_pkg = {
+        let mut d = Declarations::new(&["Array", "Object"]);
+        let core = d.p.add_import("Core", "Package", 0, "Core");
+        let obj = d.p.add_import("Core", "Class", core, "Object");
+        let bm_cls = d.cls("BalanceModifierDefinition", obj);
+        d.default_object(bm_cls, "BalanceModifierDefinition");
+        let wg_cls = d.cls("WillowGlobals", obj);
+        d.array_of(wg_cls, "PlayThroughBasedBalanceModifiers", "Object", bm_cls);
+        d.default_object(wg_cls, "WillowGlobals");
+        let decoy_cls = d.cls("DecoyObject", obj);
+        d.default_object(decoy_cls, "DecoyObject");
+        let none = d.none;
+        let mut decoy_body = 0i32.to_le_bytes().to_vec();
+        decoy_body.extend_from_slice(&none);
+        d.p.add_export(decoy_cls, "UnloadedDecoy", decoy_body);
+        d.build()
+    };
+    let mut defs = DefStore::from_synthetic(
+        &dir,
+        &[("Core.upk", core_pkg.as_slice()), ("WillowGame.upk", wg_pkg.as_slice())],
+        IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+    )
+    .unwrap();
+    let mut space = ObjectSpace::new();
+    let decoy_cls = defs.class_id(&mut space, "WillowGame.DecoyObject").unwrap();
+    let wg_cls = defs.class_id(&mut space, "WillowGame.WillowGlobals").unwrap();
+    let _bm_cls = defs.class_id(&mut space, "WillowGame.BalanceModifierDefinition").unwrap();
+    // Create an unloaded stand-in decoy (Origin::Resource) and a resident WillowGlobals holding it in slot 2.
+    let unloaded_decoy = space
+        .alloc_stand_in(decoy_cls, "UnloadedDecoy", Origin::Resource { package: 0, index: 1 })
+        .unwrap();
+    let wg_with_bad_bm = space.alloc(wg_cls, "WG", None, Origin::Runtime).unwrap();
+    let p_mods = space.prop(wg_cls, "PlayThroughBasedBalanceModifiers").unwrap();
+    *space
+        .slot_mut(wg_with_bad_bm, PropAddr::scalar(p_mods))
+        .unwrap() = Value::array(vec![
+        Value::Object(None),
+        Value::Object(None),
+        Value::Object(Some(unloaded_decoy)),
+    ]);
+
+    struct LoadGuardWorld {
+        space: ObjectSpace,
+        defs: DefStore,
+        slots: GlobalSlots,
+        globals: ObjRef,
+        rng: CrtRand,
+    }
+    impl AttrWorld for LoadGuardWorld {
+        fn parts(&mut self) -> WorldParts<'_> {
+            WorldParts::new(&mut self.space, Some(&mut self.defs))
+        }
+        fn globals(&mut self) -> Result<ObjRef, AttrError> {
+            Ok(self.globals)
+        }
+        fn globals_object(&mut self) -> Result<Option<ObjRef>, AttrError> {
+            Ok(Some(self.globals))
+        }
+        fn game_info(&mut self) -> Result<Option<ObjRef>, AttrError> {
+            Ok(None)
+        }
+        fn global_slots(&mut self) -> &mut GlobalSlots {
+            &mut self.slots
+        }
+        fn attribute_changed(&mut self, _: ObjRef, _: PropId, _: NumForms) -> Result<(), AttrError> {
+            Ok(())
+        }
+        fn rng(&mut self, _: CrtStream) -> Result<&mut dyn Rand15, AttrError> {
+            Ok(&mut self.rng)
+        }
+    }
+
+    let fx = build_pkg("sol-r1-loadguard-data", |_| {});
+    let mut world = LoadGuardWorld {
+        space,
+        defs,
+        slots: GlobalSlots::default(),
+        globals: unloaded_decoy,
+        rng: CrtRand::new(1),
+    };
+    let sys = AttributeSystem::standard().unwrap();
+    let snap = snap_pt(Playthrough::UVHM, 50);
+    let mut rng = CrtRand::new(1);
+    let loads_before = world.defs.load_transitions();
+    // 1a: Non-WillowGlobals handle in globals_object -> BadData, 0 loads.
+    {
+        let mut rw = RollWorld::new(&mut world, &mut rng, false);
+        let mut cx = RollCx::new(&snap, EvalCx::new(&mut rw), &sys, &fx.4, ParityMode::Off);
+        let err = balance_modifier_for_playthrough(&mut cx, 2).unwrap_err();
+        assert!(matches!(err, ItemError::BadData(_)), "expected BadData for wrong globals class, got {err:?}");
+    }
+    assert_eq!(world.defs.load_transitions(), loads_before, "wrong globals must not load");
+
+    // 1b: Non-BalanceModifierDefinition handle in slot 2 -> BadData, 0 loads.
+    world.globals = wg_with_bad_bm;
+    {
+        let mut rw = RollWorld::new(&mut world, &mut rng, false);
+        let mut cx = RollCx::new(&snap, EvalCx::new(&mut rw), &sys, &fx.4, ParityMode::Off);
+        let err = balance_modifier_for_playthrough(&mut cx, 2).unwrap_err();
+        assert!(matches!(err, ItemError::BadData(_)), "expected BadData for wrong modifier class, got {err:?}");
+    }
+    assert_eq!(world.defs.load_transitions(), loads_before, "wrong modifier must not load");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Part 2: Post-draw NotYet refusal in a 2-entry listed roll carries `after_partial_writes`.
+    let (_d2, _i2, mut pools2, reg2, data2) = build_pkg("sol-r1-partial", |p| {
+        p.add(
+            "Pool.First",
+            IP,
+            vec![
+                ("bAutoReadyItems", V::Bool(false)),
+                ("Quantity", konst(1.0)),
+                items(vec![off_entry(SHIELD, 1.0, Some(true))]),
+            ],
+        );
+        p.add(
+            "Pool.Keyed",
+            "WillowGame.KeyedItemPoolDefinition",
+            vec![("bAutoReadyItems", V::Bool(false)), ("Key", V::Int(9))],
+        );
+        p.add(
+            "Pool.Custom",
+            IP,
+            vec![items(vec![off_entry(GRENADE, 1.0, Some(true))])],
+        );
+        p.add(
+            "GD_PlayerClassId.Siren",
+            PCID,
+            vec![(
+                "CharacterCustomizations",
+                V::Array(vec![V::Struct(
+                    "CustomizationItemData",
+                    vec![
+                        ("CustomizationItemPool", r("Pool.Custom")),
+                        ("ItemPoolKey", V::Int(9)),
+                    ],
+                )]),
+            )],
+        );
+        p.add(
+            "List.Two",
+            LIST_CLASS,
+            vec![(
+                "ItemPools",
+                V::Array(vec![
+                    listed("Pool.First", konst(1.0)),
+                    listed("Pool.Keyed", konst(1.0)),
+                ]),
+            )],
+        );
+    });
+    pools2.initialize_class_drops(None).unwrap();
+    let mut tw = TestWorld::new();
+    let mut rng = CrtRand::new(5);
+    let err = {
+        let mut rw = RollWorld::new(&mut tw, &mut rng, false);
+        let mut cx = RollCx::new(&snap, EvalCx::new(&mut rw), &sys, &data2, ParityMode::Off);
+        // No ClassDropContext -> entry 1 rolls & draws RNG, entry 2 refuses LayerAbsent -> must be after_partial_writes!
+        roll_pool(
+            &pools2,
+            Some(&reg2),
+            &ObjectPath::parse("List.Two").unwrap(),
+            &PoolRequest::for_mode(ParityMode::Off).with_listing(Listing::OnDeath),
+            &mut cx,
+        )
+        .unwrap_err()
+    };
+    match err {
+        ItemError::NotYet(n) => {
+            assert!(
+                ow_core::notyet::is_partial_writes(&n.what),
+                "post-draw refusal must be tagged after_partial_writes: {n:?}"
+            );
+        }
+        other => panic!("expected NotYet after partial writes, got {other:?}"),
+    }
 }
