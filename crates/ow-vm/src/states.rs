@@ -1288,7 +1288,11 @@ fn push_state(vm: &mut Vm, o: ObjRef, target: NameId, label: NameId) -> Result<(
         fr.stack.push(entry);
     })?;
     set_node(vm, o, Some(node), None)?;
+    let switched = changes(vm, o)?;
     send_event(vm, o, "PushedState", Vec::new(), None)?;
+    if changes(vm, o)? != switched {
+        return Ok(());
+    }
     let explicit = label != NameId::NONE;
     let label = if explicit { label } else { begin(vm) };
     apply_label(vm, o, label, explicit, "PushState")
@@ -1790,7 +1794,9 @@ pub(crate) fn at_statement(vm: &mut Vm, o: ObjRef, pc: usize, no_loop: bool) -> 
 /// - If a `PushState` ran during the `foreach` from this loop's own state and remained on the stack
 ///   (`stack.len() > orig_stack_len && stack[orig_stack_len].code == orig_code`), patches `stack[orig_stack_len].code`
 ///   to `(running_state, after_pc)`.
-/// - If the state frame was not moved during the `foreach`, commits `fr.code` to `(running_state, after_pc)`.
+/// - If the state frame was not moved during the `foreach`, OR a `PushState` + `PopState` pair inside the `foreach`
+///   restored `fr.code` back to `orig_code` (`pc + 1`, the first statement inside the loop body), commits `fr.code` to
+///   `(running_state, after_pc)` so execution does not re-enter the loop body with an empty iterator stack.
 pub(crate) fn end_foreach(vm: &mut Vm, o: ObjRef, after_pc: usize) -> Result<(), VmError> {
     with(vm, |m| {
         let Some((state, orig_stack_len, orig_code)) = m
@@ -1806,7 +1812,7 @@ pub(crate) fn end_foreach(vm: &mut Vm, o: ObjRef, after_pc: usize) -> Result<(),
             if fr.stack.len() > orig_stack_len && fr.stack[orig_stack_len].code == orig_code {
                 fr.stack[orig_stack_len].code = after;
             }
-            if !fr.moved {
+            if !fr.moved || (orig_code.is_some() && fr.code == orig_code) {
                 fr.code = after;
             }
         }
@@ -2608,6 +2614,67 @@ mod tests {
             finish(&mut t, a, &[("Begin", begin)])
         };
         state(&mut t, mach, "FBreakPush", 0, Some(&code_fbreakpush));
+
+        // PopOnPush: PushedState appends "pP;" and immediately calls PopState().
+        let name_pop_on_push = t.p.name("PopOnPush");
+        let s_pop_on_push = state(&mut t, mach, "PopOnPush", 0, None);
+        t.function(
+            s_pop_on_push,
+            "PushedState",
+            &[],
+            None,
+            &[],
+            &FunctionSpec::new(VIRTUAL, "PushedState"),
+            |_| {
+                let mut a = Asm::new();
+                append(&mut a, trace, "pP;");
+                a.stmt().final_function(pop, |_| {});
+                a.stmt().return_nothing();
+                a.end();
+                Some(a)
+            },
+        );
+
+        // FPushPopEvent: Begin: foreach Items(Item) { Trace $= "x"; PushState('PopOnPush'); } Trace $= "after"; Stop.
+        let code_fpushpopevent = {
+            let mut a = Asm::new();
+            let begin = a.here();
+            a.stmt().raw(&[0x58]).instance(items).instance(item).raw(&[0]);
+            a.instance(item);
+            let at = a.bytes.len();
+            a.w(0);
+            append(&mut a, trace, "x");
+            call_with_name(&mut a, push, name_pop_on_push);
+            a.stmt().raw(&[0x31]);
+            let end = u16::try_from(a.here()).unwrap();
+            a.stmt().raw(&[0x30]);
+            a.bytes[at..at + 2].copy_from_slice(&end.to_le_bytes());
+            append(&mut a, trace, "after");
+            a.stmt().raw(&[0x08]);
+            finish(&mut t, a, &[("Begin", begin)])
+        };
+        state(&mut t, mach, "FPushPopEvent", 0, Some(&code_fpushpopevent));
+
+        // FPushThenPop: Begin: foreach Items(Item) { Trace $= "i"; PushState('Q'); PopState(); } Trace $= "after"; Stop.
+        let code_fpushthenpop = {
+            let mut a = Asm::new();
+            let begin = a.here();
+            a.stmt().raw(&[0x58]).instance(items).instance(item).raw(&[0]);
+            a.instance(item);
+            let at = a.bytes.len();
+            a.w(0);
+            append(&mut a, trace, "i");
+            call_with_name(&mut a, push, name_q);
+            a.stmt().final_function(pop, |_| {});
+            a.stmt().raw(&[0x31]);
+            let end = u16::try_from(a.here()).unwrap();
+            a.stmt().raw(&[0x30]);
+            a.bytes[at..at + 2].copy_from_slice(&end.to_le_bytes());
+            append(&mut a, trace, "after");
+            a.stmt().raw(&[0x08]);
+            finish(&mut t, a, &[("Begin", begin)])
+        };
+        state(&mut t, mach, "FPushThenPop", 0, Some(&code_fpushthenpop));
 
         // SimA (STATE_SIMULATED = 4): Begin: "s1"; Sleep(0.375); "s2"; Stop.
         let code_sima = {
@@ -3528,6 +3595,28 @@ mod tests {
         assert_eq!(r.state(o), "RTarget");
         assert!(r.trace(o).ends_with("rt"), "{}", r.trace(o));
         assert!(!r.trace(o).contains("never"), "{}", r.trace(o));
+
+        // 9. Hydrogen r1 High: PushState + PopState inside foreach (both via PushedState calling PopState and via
+        //    explicit PushState + PopState in the loop body) restores fr.code to orig_code with fr.moved = true;
+        //    end_foreach must advance fr.code to `after` instead of re-entering the loop body with an empty iterator.
+        let o = r.mach();
+        set_items(&mut r, o, &[1, 2]);
+        r.goto(o, &["FPushPopEvent"]);
+        r.step(o);
+        assert_eq!(r.state(o), "FPushPopEvent");
+        assert_eq!(r.trace(o), "xPa;pP;Po;Co;xPa;pP;Po;Co;after");
+        // A second step must do nothing (Stop reached cleanly, never re-entering the loop body).
+        r.step(o);
+        assert_eq!(r.trace(o), "xPa;pP;Po;Co;xPa;pP;Po;Co;after");
+
+        let o = r.mach();
+        set_items(&mut r, o, &[1, 2]);
+        r.goto(o, &["FPushThenPop"]);
+        r.step(o);
+        assert_eq!(r.state(o), "FPushThenPop");
+        assert_eq!(r.trace(o), "iPa;Pu;Po;Co;iPa;Pu;Po;Co;after");
+        r.step(o);
+        assert_eq!(r.trace(o), "iPa;Pu;Po;Co;iPa;Pu;Po;Co;after");
     }
 
     /// `find_loaded_event` (review r1 of #570): in state B (extends A), `EndState` is A's, found through the parent
