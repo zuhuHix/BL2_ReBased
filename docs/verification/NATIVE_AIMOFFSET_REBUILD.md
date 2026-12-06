@@ -68,6 +68,12 @@ parent pass inserts 2 ancestors, so `RequiredBones` holds 13 bones, and here it 
 
 ## 3. Proposed Off answer (for the implementer)
 
+> **Partially superseded by [NATIVE_TREE_TICKS_AND_AIM_OFFSET_GAPS.md](NATIVE_TREE_TICKS_AND_AIM_OFFSET_GAPS.md)
+> section 3 (decision `2026-12-05-81`):** the `> 256` bone limit (step 3) and `> 255` component limit (step 4)
+> `NotRead` refusals below are retired (the native rebuild has no count cap and stores low-8-bit truncated indices),
+> and `NODE_NOT_LOADED`, `TEMPLATE_NOT_LOADED`, and `COMPONENT_NOT_LOADED` (step 1) are reclassified from `NotRead` to
+> `NotPorted`.
+
 This replaces the `REBUILD` refusal in `ow_world::world::aim_offset` (NATIVE_AIMOFFSET_SET_PROFILE.md step 5). It stays
 in the preflight, **write-free and load-free** (no store load, no class-code load, nothing interned). The writes come
 after it: `CurrentProfileIndex`, then `RequiredBones`, then `AimCpntIndexLUT`. **Every refusal below is raised before
@@ -147,6 +153,8 @@ class-code loads and the name table unchanged:
 1. **UNVERIFIED:** every rule above.
 2. **By fit:** the mesh's native fields (its reference skeleton, the bone count, each bone's parent, the bone-name
    table).
-3. **Not read:** what the game does with bone indices past 255 or component positions past 254 (the port refuses);
+3. **Not read:** what the game does with bone indices past 255 or component positions past 254 (the port refuses)
+   *(read since in [NATIVE_TREE_TICKS_AND_AIM_OFFSET_GAPS.md](NATIVE_TREE_TICKS_AND_AIM_OFFSET_GAPS.md) section 3.1,
+   decision `2026-12-05-81`)*;
    which bone the game's name table gives for a duplicated bone name (the port refuses such a skeleton; Maya's has
    none).
