@@ -5,8 +5,8 @@ AI-assisted (Antigravity).
 ### Context
 
 `crates/ow-world/src/actors/component_attach.rs` implements the `ParityMode::Off` post-spawn component update
-(`AActor::ForceUpdateComponents(false, false)` -> `MarkComponentsAsDirty(false)` + `UpdateComponentsInternal(false)` ->
-`UActorComponent::ConditionalAttach`). Previously it had 6 `NotYet { NotRead }` stops (`PRE_PASS`, `NOT_A_COPY`,
+(`Actor.ForceUpdateComponents(false, false)` -> `MarkComponentsAsDirty(false)` + `UpdateComponentsInternal(false)` ->
+`ActorComponent.ConditionalAttach`). Previously it had 6 `NotYet { NotRead }` stops (`PRE_PASS`, `NOT_A_COPY`,
 `LISTED_TWICE`, unloaded/short-slot components, `ATTACHED`, and `OTHER_AI_CLASS`).
 
 Clean-room specification `docs/verification/NATIVE_COMPONENT_ATTACH_AND_HIT_REGION_CAP_GAPS.md` section 2 (decision
@@ -45,12 +45,14 @@ Implement all 6 closures in `crates/ow-world/src/actors/component_attach.rs` (`P
    covering all 5 cooked classes (`AIComponent`, `WillowAIComponent`, `WillowAIBlackboardComponent`,
    `WillowAIDenComponent`, `WillowAIEncounterComponent`) and any script subclass.
 
-Additionally, `declared(...)` and `optional_bool(...)` enforce `array_dim == 1` on scalar property lookups.
+Additionally, `declared(...)` and `optional_bool(...)` enforce `array_dim == 1` on scalar property lookups, `read(...)`
+refuses skipped-decode properties (`DefStore::is_skipped_or_inherited`) with `NotYet { NotRead }`, and
+`is_ai_component_checked` refuses undefined class stubs with `NotYet { NotRead }`.
 
 ### Verification Status
 
 - **UNVERIFIED in the running game:** Every native behavior rule above comes from binary inspection recorded in
   `NATIVE_COMPONENT_ATTACH_AND_HIT_REGION_CAP_GAPS.md` section 2 and has not been confirmed in a live bl-sdk session.
 - **Automated tests:** Synthetic unit tests in `crates/ow-world/src/actors/component_attach_tests.rs` and spawn/bridge
-  integration tests in `ow-world`, `ow-combat`, and `ow-mission` verify all 6 closed stops, write-free preflight
-  refusals, `0` remaining runtime `NotRead` in `component_attach.rs`, and full workspace compilation and tests.
+  integration tests in `ow-world`, `ow-combat`, and `ow-mission` verify all 6 closed stops, skipped-decode `NotRead`
+  refusals, write-free preflight refusals, and full workspace compilation and tests.

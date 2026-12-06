@@ -227,7 +227,7 @@ pub struct PrePassWrite {
     reattach: PropId,
 }
 
-/// Which `UActorComponent::ConditionalAttach` branch applies to a component copy.
+/// Which `ActorComponent.ConditionalAttach` branch applies to a component copy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AttachAction {
     /// `bAttached == false`: full attach; `attached` is `Some(bAttached)` for every `GearboxFramework.AIComponent`
@@ -283,7 +283,53 @@ fn declared(vm: &Vm, o: ObjRef, name: &str, want: &str, ok: impl Fn(&PropKind) -
 }
 
 fn read(vm: &Vm, o: ObjRef, p: PropId) -> Result<&Value, VmError> {
+    if vm.defs.is_skipped_or_inherited(&vm.space, o, p) {
+        let prop_name = vm
+            .space
+            .classes
+            .decl(p)
+            .map(|d| vm.space.names.text(d.name).into_owned())
+            .unwrap_or_else(|| format!("{p:?}"));
+        return Err(NotYet::not_read(
+            format!(
+                "the spawn's component update: {}.{prop_name} was skipped during decode",
+                class_path(vm, o)
+            ),
+            GAPS_RECORD,
+        )
+        .into());
+    }
     Ok(vm.space.read(o, PropAddr::scalar(p))?)
+}
+
+fn is_ai_component_checked(vm: &Vm, class: ow_object::ids::ClassId, ai_base: Option<ow_object::ids::ClassId>) -> Result<bool, VmError> {
+    if ai_base.is_some_and(|b| vm.space.classes.is_child_of(class, b)) {
+        return Ok(true);
+    }
+    let mut cursor = Some(class);
+    let mut steps = 0usize;
+    while let Some(c) = cursor.filter(|_| steps < 256) {
+        steps += 1;
+        let Some(layout) = vm.space.classes.get_layout(c) else {
+            return Err(NotYet::not_read(
+                format!("the spawn's component update: class {c:?} has no layout"),
+                GAPS_RECORD,
+            )
+            .into());
+        };
+        if !layout.is_defined() {
+            return Err(NotYet::not_read(
+                format!(
+                    "the spawn's component update: class {} layout is not defined",
+                    layout.path().as_str()
+                ),
+                GAPS_RECORD,
+            )
+            .into());
+        }
+        cursor = layout.super_class();
+    }
+    Ok(false)
 }
 
 fn read_bool(vm: &Vm, o: ObjRef, p: PropId, name: &str) -> Result<bool, VmError> {
@@ -459,7 +505,7 @@ pub fn plan(vm: &Vm, source: ObjRef, instancing: &super::instancing::Plan) -> Re
         let needs_transform = read_bool(vm, original, transform, "bNeedsUpdateTransform")?;
         let cur_owner = read_object(vm, original, owner, "Owner")?;
         let effective_needs_reattach = needs_reattach || pre_pass.iter().any(|p| p.original == original);
-        let is_ai = ai_base.is_some_and(|b| vm.space.classes.is_child_of(class, b));
+        let is_ai = is_ai_component_checked(vm, class, ai_base)?;
 
         let action = if !is_attached {
             AttachAction::Attach { attached: is_ai.then_some(attached) }

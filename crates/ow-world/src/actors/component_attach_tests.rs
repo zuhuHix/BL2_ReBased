@@ -579,3 +579,102 @@ fn undeclared_and_fixed_array_fields_are_script_errors() {
     assert!(matches!(&e, VmError::Script { message, .. } if message.contains("bAttached is not a bool")), "{e:?}");
     assert_eq!(x.counters(), before);
 }
+
+#[test]
+fn plan_refuses_direct_and_inherited_skipped_properties_with_not_read() {
+    use ow_core::{ObjectPath, ParityMode};
+    use ow_defs::DefStore;
+    use ow_defs::identity::IdentityPolicy;
+    use ow_package::testkit::{Export, ints, reflect::toy_array_of, script::ScriptToy};
+
+    let dir = std::env::temp_dir().join(format!("ow-world-comp-attach-skip-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let eng_pkg = {
+        let mut t = ScriptToy::new(&["Object", "Bool", "Array"]);
+        let obj = t.class("Object", 0);
+        let actor = t.class("Actor", obj);
+        toy_array_of(&mut t, actor, "Components", "Object", obj);
+        toy_array_of(&mut t, actor, "AllComponents", "Object", obj);
+        let comp = t.class("ToyAttachComp", obj);
+        t.prop("Object", comp, "Owner", 0, actor);
+        t.prop("Object", comp, "Scene", 0, obj);
+        t.prop("Bool", comp, "bAttached", 0, 0);
+        t.prop("Bool", comp, "bNeedsReattach", 0, 0);
+        t.prop("Bool", comp, "bNeedsUpdateTransform", 0, 0);
+        t.prop("Bool", comp, "bSkipChildComponentUpdate", 0, 0);
+        t.build()
+    };
+    let data_pkg = {
+        let mut t = ScriptToy::with_imports(&["Class"]);
+        let eng = t.p.add_import("Core", "Package", 0, "Engine");
+        let comp_imp = t.p.add_import("Core", "Class", eng, "ToyAttachComp");
+
+        // Direct skip on ActorComponent.bAttached + child inheriting that skip.
+        let mut arch_body = ints(&[0]);
+        arch_body.extend(t.p.tag("bAttached", "IntProperty", &[0x01]));
+        arch_body.extend_from_slice(&t.none);
+        let arch = t.p.add_export(comp_imp, "Comp_SkippedAttached", arch_body);
+
+        let mut child_body = ints(&[0]);
+        child_body.extend_from_slice(&t.none);
+        let mut child = Export::new(comp_imp, "Comp_InheritsSkippedAttached", child_body);
+        child.archetype = arch;
+        t.p.add_export_with(child);
+
+        t.build()
+    };
+
+    let defs = DefStore::from_synthetic(
+        &dir,
+        &[("Engine.upk", eng_pkg.as_slice()), ("GD_CompAttachSkip.upk", data_pkg.as_slice())],
+        IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+    )
+    .unwrap();
+    let mut vm = Vm::new(
+        ObjectSpace::new(),
+        defs,
+        std::rc::Rc::new(ow_attr::AttributeSystem::new_empty()),
+        ParityMode::Off,
+    );
+    add_empty_scene(&mut vm).unwrap();
+    let actor_c = vm.find_class("Engine.Actor").unwrap();
+    let _comp_c = vm.find_class("Engine.ToyAttachComp").unwrap();
+    let comp_direct = vm
+        .defs
+        .find(&mut vm.space, &ObjectPath::parse("GD_CompAttachSkip.Comp_SkippedAttached").unwrap())
+        .unwrap()
+        .unwrap();
+    let comp_inh = vm
+        .defs
+        .find(
+            &mut vm.space,
+            &ObjectPath::parse("GD_CompAttachSkip.Comp_InheritsSkippedAttached").unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+
+    let source = vm.space.alloc(actor_c, "SrcActor", None, ow_object::heap::Origin::Runtime).unwrap();
+    let p_comps = vm.space.prop(actor_c, "Components").unwrap();
+
+    for (label, comp) in [("direct bAttached skip", comp_direct), ("inherited bAttached skip", comp_inh)] {
+        vm.space
+            .write(source, PropAddr::scalar(p_comps), Value::array(vec![Value::Object(Some(comp))]))
+            .unwrap();
+        let inst = super::super::instancing::Plan {
+            template: source,
+            originals: vec![comp],
+            inherited: Vec::new(),
+        };
+        let before = vm.space.heap.committed_writes();
+        let err = plan(&vm, source, &inst).unwrap_err();
+        assert!(
+            matches!(err, VmError::NotYet(ref n) if n.missing == ow_core::notyet::Missing::NotRead && n.what.contains("skipped")),
+            "{label}: expected NotRead, got {err:?}"
+        );
+        assert_eq!(vm.space.heap.committed_writes(), before);
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
