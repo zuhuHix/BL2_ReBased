@@ -146,3 +146,22 @@ Rebased onto `origin/main` (`ef0b55b3e`) and audited against landed PR #851
   false`) in the reset pass; `GetCurrencyReward` tracks `vm.class_code_loads()` for partial-write marking and
   bounds-checks Off rewards against `i32::MIN..=i32::MAX` without wrap; `Reference` skips `StatId` reads and never
   populates Off kill listeners during `load_state`.
+
+### Review r2 hardening (2026-12-06)
+
+- **Branching & collection completion (`NATIVE_MISSION_DISPATCH.md` B2/B3):** branching sets complete when all primary
+  `ObjectiveDefinitions` are complete OR when every `BranchedObjectiveDefinitions` entry is complete; collection sets
+  require every active sub-set complete with `bCanCompleteMission == true`, restart evaluation when an auto-advanced
+  sub-set's `NextSet` has `bCanCompleteMission`, activate sub-sets with id 4 only when count `<= 4`, and fire the
+  collection event with link id 6 (`link::COLLECTION_COMPLETED`).
+- **`ObjectiveDefs` membership (`NATIVE_MISSION_DISPATCH.md` B1):** `CanStartMission` validates `ObjectiveDefs` element
+  kinds, and direct `NotifyPawnDied` / queued `UpdateObjective` paths require membership in live `ObjectiveDefs` in Off.
+- **Bridge activation guards & rollback:** `MissionScript::n_activate` strictly requires `MissionTracker.Role` (no
+  authority fallback) and reads live `MissionTracker.ActiveMission` / tracker state into `has_tracked_mission`;
+  `ow_combat::death::route_notify_pawn_died` installs `mission_handler` only after `register_native_for` succeeds.
+- **Listener revalidation, live activation data, reentrant progress, and `Reference` restore:** `NotifyPawnDied`
+  retains all listeners in snapshot order across callbacks (re-evaluating initially failing listeners when their turn
+  arrives); `new` and `validate_sets_for_activation` check `is_skipped_or_inherited` on `MissionDialogGroup` and
+  `MissionWeapon.MissionObjective` and activate live `InitialObjectiveSet`; `active_incomplete_objective_refs` treats
+  objectives whose progress already meets `ObjectiveCount` as complete for reentrant `GetObjectivesProgress`;
+  `Reference` `load_state` rejects Off-only `status=4` and `subset=` lines.

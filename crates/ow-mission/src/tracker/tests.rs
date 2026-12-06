@@ -379,6 +379,11 @@ fn mission_package(m: &Mission) -> Vec<u8> {
         set_refs.extend(r.to_le_bytes());
     }
     mission_tags.extend(p.array_tag("ObjectiveSetDefs", sets.len() as i32, &set_refs));
+    let mut obj_refs = Vec::new();
+    for (_, r) in &objectives {
+        obj_refs.extend(r.to_le_bytes());
+    }
+    mission_tags.extend(p.array_tag("ObjectiveDefs", objectives.len() as i32, &obj_refs));
     mission_tags.extend(p.object_tag("InitialObjectiveSet", lookup(m.initial)));
     mission_tags.extend(p.bool_tag("bActivateInitialObjectiveSet", m.activate_initial));
     mission_tags.extend(p.str_tag("MissionName", "Toy mission"));

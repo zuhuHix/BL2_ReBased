@@ -2002,15 +2002,15 @@ impl MissionScript {
                 } else {
                     None
                 };
-                let tracker_cls = c.vm.space.heap.get(self.inner.o.tracker)?.class;
-                let is_authority = if c.vm.space.prop(tracker_cls, "Role").is_some() {
-                    kill_credit::scalar_byte(c.vm, self.inner.o.tracker, "Role", WHAT)? == self.inner.o.authority
-                } else {
-                    true
-                };
+                kill_credit::resident(c.vm, self.inner.o.tracker, WHAT, RECORD_KILL_CREDIT)?;
+                let is_authority =
+                    kill_credit::scalar_byte(c.vm, self.inner.o.tracker, "Role", WHAT)? == self.inner.o.authority;
+                let vm_tracked =
+                    kill_credit::optional_scalar_object(c.vm, self.inner.o.tracker, "ActiveMission", WHAT)?.is_some();
+                let has_tracked_mission = vm_tracked || self.inner.mission.has_tracked_mission();
                 let guards = tracker::ActiveMissionGuards {
                     is_authority,
-                    has_tracked_mission: false,
+                    has_tracked_mission,
                     player_level_early_exit: None,
                 };
                 self.inner

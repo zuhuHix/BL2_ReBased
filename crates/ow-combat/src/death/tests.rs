@@ -543,3 +543,44 @@ fn route_notify_pawn_died_composes_without_shadows_and_preserves_reference() {
     ref_vm.call(rf, Some(rtrk), vec![Value::Object(None)]).unwrap();
     assert_eq!(ref_hits.get(), 0, "Reference stays on the combat placeholder");
 }
+
+/// Sol r2 Finding 6: if `vm.register_native_for` fails because another native already owns
+/// `WillowGame.MissionTracker.NotifyPawnDied`, `route_notify_pawn_died` must NOT retain `mission_handler` so a retry
+/// does not falsely report a duplicate mission handler.
+#[test]
+fn route_notify_pawn_died_does_not_retain_handler_on_registration_failure() {
+    use std::rc::Rc;
+
+    let space = ow_object::heap::ObjectSpace::new();
+    let store = ow_defs::store::DefStore::new_empty();
+    let mut vm = ow_vm::api::Vm::new(
+        space,
+        store,
+        Rc::new(ow_attr::AttributeSystem::new_empty()),
+        ParityMode::Off,
+    );
+    let obj_cls = vm.space.classes.define("Core.Object", None, vec![]).unwrap();
+    let trk_cls = vm
+        .space
+        .classes
+        .define("WillowGame.MissionTracker", Some(obj_cls), vec![])
+        .unwrap();
+    let path = ow_core::ObjectPath::parse(NOTIFY_PAWN_DIED_PATH).unwrap();
+    let decl = ow_vm::api::FunctionDecl::native(path, "MissionTracker.NotifyPawnDied()")
+        .with_owner(trk_cls);
+    let fid = vm.declare_function(decl).unwrap();
+    // Pre-bind an unrelated native directly on the VM so `route_notify_pawn_died`'s `register_native_for` fails.
+    vm.register_native_for(fid, Rc::new(|_| Ok(Value::None))).unwrap();
+
+    for attempt in 1..=2 {
+        match route_notify_pawn_died(&mut vm, Rc::new(|_| Ok(Value::None))) {
+            Err(VmError::Registration { reason, .. }) => {
+                assert!(
+                    !reason.contains("duplicate mission"),
+                    "attempt {attempt}: handler must not be retained after failed registration (got: {reason})"
+                );
+            }
+            other => panic!("attempt {attempt}: expected existing-owner Registration error, got {other:?}"),
+        }
+    }
+}

@@ -114,6 +114,7 @@ pub mod link {
     pub const OBJECTIVE_PROGRESS: i32 = 3;
     pub const SET_ACTIVATED: i32 = 4;
     pub const SET_COMPLETED: i32 = 5;
+    pub const COLLECTION_COMPLETED: i32 = 6;
     pub const STATUS_BASE: i32 = 6;
     pub const KICKOFF: i32 = 12;
     pub const KICKOFF_DIALOG_ONLY: i32 = 13;
@@ -344,6 +345,7 @@ struct ObjectiveSet {
     branched_objective_paths: Vec<String>,
     branched_objective_refs: Vec<ObjRef>,
     sub_sets: Vec<String>,
+    raw_sub_set_count: usize,
 }
 
 impl ObjectiveSet {
@@ -629,6 +631,8 @@ impl MissionSystem {
                 "Dependencies",
                 "ObjectiveDependency",
                 "ObjectiveSetDefs",
+                "ObjectiveDefs",
+                "MissionDialogGroup",
                 "MissionWeapon",
                 "GameStageRegion",
             ] {
@@ -661,6 +665,9 @@ impl MissionSystem {
         }
         // The lent mission weapon is tied to one objective by its definition.
         if let Some(definition) = load_ref(vm, weapon.as_ref())? {
+            if vm.parity == ParityMode::Off {
+                kill_credit::check_not_skipped(vm, definition, "MissionObjective", "MissionSystem::new")?;
+            }
             d.weapon_objective = ref_path(vm, prop(&vm.space, definition, "MissionObjective")?.as_ref())?;
         }
         d.stage_region = matches!(prop(&vm.space, mission, "GameStageRegion")?, Some(Value::Object(Some(_))));
@@ -967,6 +974,7 @@ fn read_set(
         branched_objective_paths: Vec::new(),
         branched_objective_refs: Vec::new(),
         sub_sets: Vec::new(),
+        raw_sub_set_count: 0,
     };
     if set.name.is_empty() {
         set.name = object_name(vm, object)?;
@@ -1001,6 +1009,7 @@ fn read_set(
         && set.cls == COLLECTION_SET_CLASS
         && let Some(Value::Array(list)) = prop(&vm.space, object, "ObjectiveSetDefinitions")?
     {
+        set.raw_sub_set_count = list.len();
         for sub_ref in list.iter().take(kill_credit::MAX_COLLECTION_SUB_SETS) {
             if matches!(sub_ref, Value::Object(None) | Value::None) {
                 continue;
@@ -1048,6 +1057,13 @@ impl MissionSystem {
     /// Whether this tracker has an allocated mission record (false on a fresh tracker before `accept` / `load_state`).
     pub fn has_record(&self) -> bool {
         self.inner.state.borrow().status.is_some()
+    }
+
+    /// Whether this tracker currently tracks an active/ready mission or has a pending kickoff (`SetActiveMission`
+    /// tracked-mission guard).
+    pub fn has_tracked_mission(&self) -> bool {
+        let s = self.inner.state.borrow();
+        matches!(s.status, Some(Status::Active | Status::ReadyToTurnIn)) || s.kickoff_pending
     }
 
     /// Marks `mission_path` as blocked/unblocked in this tracker's `BlockedMissions` set (Off `IsMissionBlocked`,
@@ -1184,8 +1200,9 @@ impl MissionSystem {
     }
 
     /// Active incomplete primary and sub-set objectives as `(path, ObjRef)` in deterministic order (`bIncludeCompleted =
-    /// false`, used by Off `GetObjectivesProgress` reset pass; section 2.4.3, UNVERIFIED). Skips already-completed
-    /// objectives so completed objectives are never preflighted or reset.
+    /// false`, used by Off `GetObjectivesProgress` reset pass; section 2.4.3, UNVERIFIED). Skips objectives already
+    /// marked complete OR whose recorded progress already meets `ObjectiveCount` (so reentrant progress queries during
+    /// `apply_update`'s callback window never preflight or reset a newly completed objective).
     pub(crate) fn active_incomplete_objective_refs(&self) -> Vec<(String, ObjRef)> {
         if self.status() != Status::Active {
             return Vec::new();
@@ -1197,7 +1214,9 @@ impl MissionSystem {
         let mut collect = |set_path: &str| {
             if let Some(set) = d.find_set(set_path) {
                 for (name, path, obj) in set.all_objective_entries() {
-                    if !s.completed_objectives.contains(name) && seen.insert(obj) {
+                    let already_complete = s.completed_objectives.contains(name)
+                        || d.objectives.get(name).is_some_and(|o| progress_of(d, &s, name) >= o.count);
+                    if !already_complete && seen.insert(obj) {
                         out.push((path.to_string(), obj));
                     }
                 }
@@ -1212,12 +1231,32 @@ impl MissionSystem {
         out
     }
 
+    /// Whether `obj` is listed in `MissionDefinition.ObjectiveDefs` (NATIVE_MISSION_DISPATCH.md B1, UNVERIFIED).
+    /// Checked live in `ParityMode::Off`; `Reference` keeps the C++ behavior (true).
+    fn objective_in_live_defs(&self, vm: &Vm, obj: ObjRef, what: &str) -> Result<bool, VmError> {
+        if vm.parity != ParityMode::Off {
+            return Ok(true);
+        }
+        let def = self.inner.definition;
+        kill_credit::resident(vm, def, what, kill_credit::RECORD)?;
+        let defs = kill_credit::scalar_array(vm, def, "ObjectiveDefs", what)?;
+        for d in &defs {
+            if !matches!(d, Value::Object(_)) {
+                return Err(kill_credit::script_err(
+                    what,
+                    format!("ObjectiveDefs element holds {}, expected Object", d.kind_name()),
+                ));
+            }
+        }
+        Ok(defs.iter().any(|d| matches!(d, Value::Object(Some(o)) if *o == obj)))
+    }
+
     /// Whether `obj` can be updated now (`CanUpdateObjective`: mission Active, objective in active primary/sub-set or
-    /// active branching set, translated progress strictly below `ObjectiveCount`; B1 / section 2.2, UNVERIFIED).
-    /// Returns its path if so.
-    pub(crate) fn can_update_objective_object(&self, obj: ObjRef) -> Option<String> {
+    /// active branching set AND in `MissionDefinition.ObjectiveDefs`, translated progress strictly below
+    /// `ObjectiveCount`; B1 / section 2.2, UNVERIFIED). Returns its path if so.
+    pub(crate) fn can_update_objective_object(&self, vm: &Vm, obj: ObjRef) -> Result<Option<String>, VmError> {
         if self.status() != Status::Active {
-            return None;
+            return Ok(None);
         }
         let d = self.data();
         let s = self.inner.state.borrow();
@@ -1231,13 +1270,21 @@ impl MissionSystem {
             None
         };
         let found = active_name(&s.active_set).or_else(|| s.active_sub_sets.iter().find_map(|sub| active_name(sub)));
-        let (name, path) = found?;
-        let objective = d.objectives.get(name)?;
-        if progress_of(d, &s, name) < objective.count {
-            Some(path.to_string())
-        } else {
-            None
+        let Some((name, path)) = found else {
+            return Ok(None);
+        };
+        let Some(objective) = d.objectives.get(name) else {
+            return Ok(None);
+        };
+        if progress_of(d, &s, name) >= objective.count {
+            return Ok(None);
         }
+        let path = path.to_string();
+        drop(s);
+        if !self.objective_in_live_defs(vm, obj, "MissionTracker.NotifyPawnDied")? {
+            return Ok(None);
+        }
+        Ok(Some(path))
     }
 
     /// Whether this set (by path) is the active primary set or one of the active collection sub-sets.
@@ -1277,7 +1324,16 @@ impl MissionSystem {
             kill_credit::resident(vm, def, WHAT, kill_credit::RECORD)?;
             let repeatable = kill_credit::scalar_bool(vm, def, "bRepeatable", WHAT)?;
             let deps_vals = kill_credit::scalar_array(vm, def, "Dependencies", WHAT)?;
-            let _ = kill_credit::scalar_array(vm, def, "ObjectiveDefs", WHAT)?;
+            let obj_defs = kill_credit::scalar_array(vm, def, "ObjectiveDefs", WHAT)?;
+            for entry in &obj_defs {
+                if !matches!(entry, Value::Object(_)) {
+                    return Err(kill_credit::script_err(
+                        WHAT,
+                        format!("ObjectiveDefs element holds {}, expected Object", entry.kind_name()),
+                    )
+                    .into());
+                }
+            }
             let _ = kill_credit::scalar_object(vm, def, "InitialObjectiveSet", WHAT)?;
             let mut live_deps_met = true;
             for dep in &deps_vals {
@@ -1481,6 +1537,27 @@ fn progress_of(d: &Data, state: &State, name: &str) -> i32 {
     };
     let mask = d.objectives.get(name).is_some_and(|o| o.mask);
     translate_objective_count(value, mask)
+}
+
+/// Whether `set` is complete per `NATIVE_MISSION_DISPATCH.md` B2 (UNVERIFIED): all primary `ObjectiveDefinitions`
+/// complete, OR (for a `MissionObjectiveSetBranchingDefinition` with non-empty `BranchedObjectiveDefinitions`)
+/// **every** entry in `BranchedObjectiveDefinitions` complete.
+fn set_is_complete(s: &State, set: &ObjectiveSet) -> bool {
+    let primary_all = if set.cls == BRANCHING_SET_CLASS
+        && set.objectives.is_empty()
+        && !set.branched_objectives.is_empty()
+    {
+        false
+    } else {
+        set.objectives.iter().all(|o| s.completed_objectives.contains(o))
+    };
+    let branch_all = set.cls == BRANCHING_SET_CLASS
+        && !set.branched_objectives.is_empty()
+        && set
+            .branched_objectives
+            .iter()
+            .all(|o| s.completed_objectives.contains(o));
+    primary_all || branch_all
 }
 
 fn register_parsed_set(d: &Data, s: &mut State, set_path: &str) {
@@ -1701,10 +1778,12 @@ impl MissionSystem {
     }
 
     /// Off-only write-free, load-free preflight of consumed mission, set, and objective properties before accepting or
-    /// restarting a mission (`is_skipped_or_inherited`, allowing clean instance overrides; UNVERIFIED).
-    fn validate_sets_for_activation(&self, vm: &Vm) -> Result<(), MissionError> {
+    /// restarting a mission (`is_skipped_or_inherited`, allowing clean instance overrides; UNVERIFIED). Returns the
+    /// live `(bActivateInitialObjectiveSet, initial_set_path)` to activate in Off mode.
+    fn validate_sets_for_activation(&self, vm: &Vm) -> Result<(bool, String), MissionError> {
+        let d = self.data();
         if vm.parity != ParityMode::Off {
-            return Ok(());
+            return Ok((d.activate_initial_set, d.initial_set.clone()));
         }
         const WHAT: &str = "MissionTracker.SetMissionStatus";
         let def = self.inner.definition;
@@ -1717,12 +1796,62 @@ impl MissionSystem {
             "Dependencies",
             "ObjectiveDependency",
             "ObjectiveSetDefs",
+            "ObjectiveDefs",
+            "MissionDialogGroup",
             "MissionWeapon",
             "GameStageRegion",
         ] {
             kill_credit::check_not_skipped(vm, def, name, WHAT)?;
         }
-        let d = self.data();
+        if let Some(weapon_def) = kill_credit::optional_scalar_object(vm, def, "MissionWeapon", WHAT)? {
+            kill_credit::resident(vm, weapon_def, WHAT, kill_credit::RECORD)?;
+            kill_credit::check_not_skipped(vm, weapon_def, "MissionObjective", WHAT)?;
+        }
+        let live_activate_initial = match kill_credit::optional_scalar_prop(vm, def, "bActivateInitialObjectiveSet", WHAT)? {
+            None => true,
+            Some((Value::Bool(b), ow_object::layout::PropKind::Bool)) => b,
+            Some(_) => {
+                return Err(kill_credit::script_err(
+                    WHAT,
+                    "MissionDefinition.bActivateInitialObjectiveSet is not a scalar Bool",
+                )
+                .into());
+            }
+        };
+        let live_initial_obj = kill_credit::scalar_object(vm, def, "InitialObjectiveSet", WHAT)?;
+        let live_initial_path = match live_initial_obj {
+            None => String::new(),
+            Some(init_obj) => {
+                kill_credit::resident(vm, init_obj, WHAT, kill_credit::RECORD)?;
+                for name in [
+                    "ObjectiveSetName",
+                    "NextSet",
+                    "bCanCompleteMission",
+                    "bAutoEnableNextSet",
+                    "ObjectiveDefinitions",
+                ] {
+                    kill_credit::check_not_skipped(vm, init_obj, name, WHAT)?;
+                }
+                let init_cls = class_path_of(vm, init_obj)?;
+                if init_cls == BRANCHING_SET_CLASS {
+                    kill_credit::check_not_skipped(vm, init_obj, "BranchedObjectiveDefinitions", WHAT)?;
+                }
+                if init_cls == COLLECTION_SET_CLASS {
+                    kill_credit::check_not_skipped(vm, init_obj, "ObjectiveSetDefinitions", WHAT)?;
+                }
+                if let Some(parsed) = d.sets.iter().find(|s| s.obj == init_obj) {
+                    parsed.path.clone()
+                } else if live_activate_initial {
+                    return Err(NotYet::not_read(
+                        format!("{WHAT}: live InitialObjectiveSet {} was not parsed in MissionDefinition", init_cls),
+                        kill_credit::RECORD,
+                    )
+                    .into());
+                } else {
+                    String::new()
+                }
+            }
+        };
         for set in &d.sets {
             kill_credit::resident(vm, set.obj, WHAT, kill_credit::RECORD)?;
             for name in [
@@ -1754,7 +1883,7 @@ impl MissionSystem {
                 }
             }
         }
-        Ok(())
+        Ok((live_activate_initial, live_initial_path))
     }
 
     /// B4 (UNVERIFIED): ReadyToTurnIn only from Active, Complete only from ReadyToTurnIn; in `ParityMode::Off`, Active
@@ -1775,7 +1904,7 @@ impl MissionSystem {
         // Off-only write-free, load-free preflight before any mutation (section 4.1(1)/(2)).
         let off_repeatable = if vm.parity == ParityMode::Off && status == Status::Active {
             const WHAT: &str = "MissionTracker.SetMissionStatus";
-            self.validate_sets_for_activation(vm)?;
+            let _ = self.validate_sets_for_activation(vm)?;
             let def = self.inner.definition;
             let rep = kill_credit::scalar_bool(vm, def, "bRepeatable", WHAT)?;
             let plot = kill_credit::scalar_bool(vm, def, "bPlotCritical", WHAT)?;
@@ -1984,7 +2113,7 @@ impl MissionSystem {
         if let Some(direct_path) = kill_credit::preflight_pawn_died_entry(
             vm,
             tracker_obj,
-            |obj| self.can_update_objective_object(obj),
+            |obj| self.can_update_objective_object(vm, obj),
             event,
         )? {
             let step = self
@@ -1996,29 +2125,30 @@ impl MissionSystem {
         }
 
         // Helper for stat-keyed passes (3A: KilledStatID, 3B: AllegianceKilledStat):
-        // snapshots the live multimap when the pass is reached, preflights all entries before mutating inside the pass,
-        // and re-validates after any callback/update that ran earlier in the pass.
+        // snapshots the live multimap when the pass is reached, preflights all entries before mutating inside the pass
+        // while RETAINING every listener in snapshot order, and re-evaluates each listener's restrictions when its turn
+        // arrives after any earlier callback ran (catching both failing->passing and passing->failing transitions).
         let run_stat_pass = |vm: &mut Vm, stat_id: &str, count: &mut usize| -> Result<(), MissionError> {
             let snapshot = self.inner.state.borrow().kill_stats.snapshot(stat_id);
             if snapshot.is_empty() {
                 return Ok(());
             }
-            let mut candidates = Vec::with_capacity(snapshot.len());
+            let mut entries = Vec::with_capacity(snapshot.len());
             for entry in snapshot {
                 let passed = kill_credit::passes_kill_restrictions(vm, entry.object, event)
                     .map_err(|e| mark_if_mutated(vm, *count, e.into()))?;
-                if passed {
-                    candidates.push(entry);
-                }
+                entries.push((entry, passed));
             }
             let mut pass_ran_callback = false;
-            for entry in candidates {
-                if pass_ran_callback {
-                    let still_ok = kill_credit::passes_kill_restrictions(vm, entry.object, event)
-                        .map_err(|e| mark_if_mutated(vm, *count, e.into()))?;
-                    if !still_ok {
-                        continue;
-                    }
+            for (entry, initial_passed) in entries {
+                let passed = if pass_ran_callback {
+                    kill_credit::passes_kill_restrictions(vm, entry.object, event)
+                        .map_err(|e| mark_if_mutated(vm, *count, e.into()))?
+                } else {
+                    initial_passed
+                };
+                if !passed {
+                    continue;
                 }
                 let step = self
                     .update_objective_by_path(vm, &entry.path, 0)
@@ -2093,27 +2223,39 @@ impl MissionSystem {
                 .push(format!("unsupported objective set class {} ({})", set.cls, set.name));
             return Ok(false);
         }
-        {
+        let activated_subs: Vec<String> = {
             let mut s = self.inner.state.borrow_mut();
+            let mut subs_out = Vec::new();
             if vm.parity == ParityMode::Off {
                 clear_active_sets_and_stats(d, &mut s);
                 s.active_set = path.to_string();
                 if set.cls == COLLECTION_SET_CLASS {
-                    for sub in set.sub_sets.iter().take(kill_credit::MAX_COLLECTION_SUB_SETS) {
-                        s.active_sub_sets.push(sub.clone());
-                        register_parsed_set(d, &mut s, sub);
+                    // B3 (NATIVE_MISSION_DISPATCH.md:179): at most 4 sub-sets become active and get id 4; more than 4
+                    // stores the set and activates no sub-sets.
+                    if set.raw_sub_set_count <= kill_credit::MAX_COLLECTION_SUB_SETS {
+                        for sub in &set.sub_sets {
+                            s.active_sub_sets.push(sub.clone());
+                            register_parsed_set(d, &mut s, sub);
+                            if let Some(sub_set) = d.find_set(sub) {
+                                subs_out.push(sub_set.name.clone());
+                            }
+                        }
                     }
                 }
                 register_parsed_set(d, &mut s, path);
             } else {
                 s.active_set = path.to_string();
             }
+            subs_out
+        };
+        for sub_name in activated_subs {
+            self.fire(vm, &sub_name, link::SET_ACTIVATED)?;
         }
         self.emit(EffectKind::ObjectiveSetActive, set.name.clone(), String::new(), String::new());
         self.notify(vm, Notification::ObjectiveSetChanged)?;
         self.fire(vm, &set.name, link::SET_ACTIVATED)?;
         if set.can_complete && self.active_set() == path {
-            self.evaluate_set(vm)?;
+            self.evaluate_set(vm, None)?;
         }
         Ok(true)
     }
@@ -2156,84 +2298,96 @@ impl MissionSystem {
         Ok(true)
     }
 
-    /// B2 (UNVERIFIED): a complete set fires id 5 once, then `bCanCompleteMission` -> ReadyToTurnIn, else
-    /// `bAutoEnableNextSet` -> `NextSet`, else nothing (a behavior must advance it). Only optional objectives left in a
-    /// `bCanCompleteMission` set: ReadyToTurnIn. In Off mode, collection sub-sets evaluate and auto-advance their own
-    /// `NextSet` chains before checking parent collection completion.
-    fn evaluate_set(&self, vm: &mut Vm) -> Result<(), MissionError> {
+    /// B2 (NATIVE_MISSION_DISPATCH.md:149-169, UNVERIFIED):
+    /// - Standard set: complete when all `ObjectiveDefinitions` are complete; only optional objectives left in a
+    ///   `bCanCompleteMission` set transitions to `ReadyToTurnIn`.
+    /// - Branching set (`MissionObjectiveSetBranchingDefinition`): complete when all `ObjectiveDefinitions` are
+    ///   complete OR when **every** objective in `BranchedObjectiveDefinitions` is complete (separate completion path).
+    /// - Collection set (`MissionObjectiveSetCollectionDefinition`): a completed sub-set containing the just-finished
+    ///   objective fires id 5; if `bAutoEnableNextSet` + `NextSet`, advances that sub-set (restarting evaluation if
+    ///   `NextSet.bCanCompleteMission`). The collection completes when every active sub-set is complete **and** has
+    ///   `bCanCompleteMission`, firing the collection's own event with **id 6** (`link::COLLECTION_COMPLETED`), then
+    ///   `bCanCompleteMission` -> `ReadyToTurnIn` else `bAutoEnableNextSet` -> `NextSet`.
+    fn evaluate_set(&self, vm: &mut Vm, just_completed: Option<&str>) -> Result<(), MissionError> {
         let d = self.data();
-        // In Off mode, evaluate active collection sub-sets first.
-        if vm.parity == ParityMode::Off {
-            let subs = self.inner.state.borrow().active_sub_sets.clone();
-            for sub_path in subs {
-                let Some(sub) = d.find_set(&sub_path) else {
-                    continue;
-                };
-                let sub_complete = {
-                    let s = self.inner.state.borrow();
-                    if sub.cls == BRANCHING_SET_CLASS && sub.objectives.is_empty() && !sub.branched_objectives.is_empty() {
-                        sub.branched_objectives.iter().any(|o| s.completed_objectives.contains(o))
-                    } else {
-                        sub.objectives.iter().all(|o| s.completed_objectives.contains(o))
-                    }
-                };
-                if sub_complete && self.inner.state.borrow_mut().completed_sets.insert(sub.path.clone()) {
-                    self.fire(vm, &sub.name, link::SET_COMPLETED)?;
-                    if sub.auto_next && !sub.next.is_empty() {
-                        let _ = self.advance_sub_set(vm, &sub_path)?;
-                    }
-                }
-            }
-        }
         let active = self.active_set();
         let Some(set) = d.find_set(&active) else {
             return Ok(());
         };
-        let (mut all, mut required) = (true, true);
-        {
+        if vm.parity == ParityMode::Off && set.cls == COLLECTION_SET_CLASS {
+            let mut finished_obj = just_completed;
+            for _ in 0..64 {
+                let subs = self.inner.state.borrow().active_sub_sets.clone();
+                let mut restarted = false;
+                for sub_path in subs {
+                    let Some(sub) = d.find_set(&sub_path) else {
+                        continue;
+                    };
+                    let sub_complete = {
+                        let s = self.inner.state.borrow();
+                        set_is_complete(&s, sub)
+                    };
+                    if !sub_complete {
+                        continue;
+                    }
+                    let contains_finished = finished_obj
+                        .is_none_or(|n| sub.all_objective_entries().any(|(on, _, _)| on == n));
+                    if contains_finished && self.inner.state.borrow_mut().completed_sets.insert(sub.path.clone()) {
+                        self.fire(vm, &sub.name, link::SET_COMPLETED)?;
+                    }
+                    if sub.auto_next && !sub.next.is_empty() {
+                        let next_can_complete = d.find_set(&sub.next).is_some_and(|n| n.can_complete);
+                        let _ = self.advance_sub_set(vm, &sub_path)?;
+                        if next_can_complete {
+                            finished_obj = None;
+                            restarted = true;
+                            break;
+                        }
+                    }
+                }
+                if !restarted {
+                    break;
+                }
+            }
+            let collection_complete = {
+                let s = self.inner.state.borrow();
+                !s.active_sub_sets.is_empty()
+                    && s.active_sub_sets.iter().all(|sp| {
+                        d.find_set(sp)
+                            .is_some_and(|sub| sub.can_complete && set_is_complete(&s, sub))
+                    })
+            };
+            if collection_complete {
+                if !self.inner.state.borrow_mut().completed_sets.insert(set.path.clone()) {
+                    return Ok(());
+                }
+                self.fire(vm, &set.name, link::COLLECTION_COMPLETED)?;
+                if set.can_complete {
+                    self.set_status(vm, Status::ReadyToTurnIn, None, ActiveMissionGuards::default())?;
+                } else if set.auto_next && !set.next.is_empty() {
+                    self.activate_set(vm, &set.next)?;
+                }
+            }
+            return Ok(());
+        }
+        let (all, required) = {
             let s = self.inner.state.borrow();
-            if set.cls == BRANCHING_SET_CLASS && set.objectives.is_empty() && !set.branched_objectives.is_empty() {
-                let any_branch = set.branched_objectives.iter().any(|o| s.completed_objectives.contains(o));
-                all = any_branch;
-                required = any_branch;
-            } else {
+            let all = set_is_complete(&s, set);
+            let mut required = !set.objectives.is_empty() && set.can_complete;
+            if required {
                 for objective in &set.objectives {
                     if s.completed_objectives.contains(objective) {
                         continue;
                     }
-                    all = false;
                     let optional = d.objectives.get(objective).is_some_and(|o| o.optional);
-                    if !set.can_complete || !optional {
+                    if !optional {
                         required = false;
+                        break;
                     }
                 }
             }
-            if set.cls == COLLECTION_SET_CLASS {
-                for sub_path in &s.active_sub_sets {
-                    let Some(sub) = d.find_set(sub_path) else {
-                        continue;
-                    };
-                    for objective in &sub.objectives {
-                        if s.completed_objectives.contains(objective) {
-                            continue;
-                        }
-                        all = false;
-                        let optional = d.objectives.get(objective).is_some_and(|o| o.optional);
-                        if !set.can_complete || !optional {
-                            required = false;
-                        }
-                    }
-                    if sub.cls == BRANCHING_SET_CLASS
-                        && sub.objectives.is_empty()
-                        && !sub.branched_objectives.is_empty()
-                        && !sub.branched_objectives.iter().any(|o| s.completed_objectives.contains(o))
-                    {
-                        all = false;
-                        required = false;
-                    }
-                }
-            }
-        }
+            (all, required)
+        };
         if all {
             if !self.inner.state.borrow_mut().completed_sets.insert(set.path.clone()) {
                 return Ok(());
@@ -2271,10 +2425,10 @@ impl MissionSystem {
         if !self.can_start(completed, vm)? {
             return Ok(false);
         }
+        let (activate_initial, initial_set) = self.validate_sets_for_activation(vm)?;
         self.set_status(vm, Status::Active, activating_player, kickoff_guards)?;
-        let d = self.data();
-        if d.activate_initial_set && self.active_set().is_empty() && !d.initial_set.is_empty() {
-            self.activate_set(vm, &d.initial_set)?;
+        if activate_initial && self.active_set().is_empty() && !initial_set.is_empty() {
+            self.activate_set(vm, &initial_set)?;
         }
         self.collect();
         Ok(true)
@@ -2395,15 +2549,18 @@ impl MissionSystem {
             return Ok(false);
         }
         let d = self.data();
-        let in_active = {
+        let active_obj_ref = {
             let s = self.inner.state.borrow();
-            let set_has = |set_path: &str| {
+            let find_in = |set_path: &str| {
                 d.find_set(set_path)
-                    .is_some_and(|set| set.all_objective_entries().any(|(n, _, _)| n == name))
+                    .and_then(|set| set.all_objective_entries().find(|(n, _, _)| *n == name).map(|(_, _, r)| r))
             };
-            set_has(&s.active_set) || s.active_sub_sets.iter().any(|sub| set_has(sub))
+            find_in(&s.active_set).or_else(|| s.active_sub_sets.iter().find_map(|sub| find_in(sub)))
         };
-        if !in_active {
+        let Some(active_obj_ref) = active_obj_ref else {
+            return Ok(false);
+        };
+        if !self.objective_in_live_defs(vm, active_obj_ref, "MissionTracker.UpdateObjective")? {
             return Ok(false);
         }
         let Some(objective) = d.objectives.get(name) else {
@@ -2440,7 +2597,7 @@ impl MissionSystem {
         self.inner.state.borrow_mut().completed_objectives.insert(name.to_string());
         self.emit(EffectKind::ObjectiveComplete, name.to_string(), String::new(), String::new());
         self.notify(vm, Notification::ObjectiveComplete)?;
-        self.evaluate_set(vm)?;
+        self.evaluate_set(vm, Some(name))?;
         self.fire(vm, name, link::OBJECTIVE_COMPLETED)?;
         Ok(true)
     }
@@ -2553,13 +2710,14 @@ impl MissionSystem {
             match key {
                 "status" => {
                     let b = value.as_bytes();
-                    if b.len() != 1 || !(b'0'..=b'4').contains(&b[0]) {
+                    let max_status = if self.inner.parity == ParityMode::Off { b'4' } else { b'3' };
+                    if b.len() != 1 || !(b'0'..=max_status).contains(&b[0]) {
                         return false;
                     }
                     status = Status::from_index(b[0] - b'0');
                 }
                 "active" => active = value.to_string(),
-                "subset" => sub_sets.push(value.to_string()),
+                "subset" if self.inner.parity == ParityMode::Off => sub_sets.push(value.to_string()),
                 "objective" => {
                     objectives.insert(value.to_string());
                 }

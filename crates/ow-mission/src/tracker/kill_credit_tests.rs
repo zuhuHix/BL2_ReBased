@@ -998,6 +998,7 @@ fn build_closure_env(parity: ParityMode, cyclic_next_set: bool) -> ClosureEnv {
 
         let tracker = t.class("MissionTracker", actor);
         t.prop("Bool", tracker, "bDataValidated", 0, 0);
+        t.prop("Object", tracker, "ActiveMission", 0, obj);
         toy_array_of(&mut t, tracker, "DefendMissions", "Object", obj);
         toy_array_of(&mut t, tracker, "BlockedMissions", "Object", obj);
         t.prop("Object", tracker, "GlobalBlockerMission", 0, obj);
@@ -2370,11 +2371,11 @@ fn sol_r1_f1_collection_and_branching_kill_credit_end_to_end_through_mission_sys
             pay
         };
 
-        let pay = set_payload(&mut p, &[o_sub1_next], 0, false, false);
+        let pay = set_payload(&mut p, &[o_sub1_next], 0, true, false);
         p.set_payload(sub1_next, pay);
         let pay = set_payload(&mut p, &[o_sub1], sub1_next, false, true);
         p.set_payload(sub1, pay);
-        let pay = set_payload(&mut p, &[o_sub2], 0, false, false);
+        let pay = set_payload(&mut p, &[o_sub2], 0, true, false);
         p.set_payload(sub2, pay);
 
         // Collection set referencing Sub1 and Sub2, auto-advancing to BranchSet once all sub-sets finish.
@@ -2488,14 +2489,10 @@ fn sol_r1_f1_collection_and_branching_kill_credit_end_to_end_through_mission_sys
     assert_eq!(mission.kill_stat_snapshot("STAT_BMAIN").len(), 1);
     assert_eq!(mission.kill_stat_snapshot("STAT_BALT").len(), 1);
 
-    // Kill STAT_BALT -> branched objective receives kill credit through MissionSystem!
+    // Kill STAT_BALT -> branched objective completes the branching set (only 1 branch objective in BranchSet) -> ReadyToTurnIn!
     let ev_balt = make_kill(&mut vm, "STAT_BALT");
     assert_eq!(mission.notify_pawn_died(&mut vm, tracker, &ev_balt).unwrap(), 1);
     assert!(mission.objective_complete("BranchAltObj"));
-
-    // Kill STAT_BMAIN -> branching set completes mission to ReadyToTurnIn.
-    let ev_bmain = make_kill(&mut vm, "STAT_BMAIN");
-    assert_eq!(mission.notify_pawn_died(&mut vm, tracker, &ev_bmain).unwrap(), 1);
     assert_eq!(mission.status(), crate::tracker::Status::ReadyToTurnIn);
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -3440,4 +3437,847 @@ fn sol_r1_f12_reference_load_state_does_not_populate_off_kill_listeners() {
         1,
         "Off load_state restores active set kill listeners"
     );
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Sol r2 regression tests (all 8 confirmed findings)
+// ---------------------------------------------------------------------------------------------------------------
+
+/// Sol r2 Finding 1: branching set completion requires EVERY `BranchedObjectiveDefinitions` entry on the branch path
+/// (both with and without ordinary objectives), and collection completion requires EVERY active sub-set complete AND
+/// `bCanCompleteMission == true`, firing the collection event with link id 6 (`COLLECTION_COMPLETED`).
+#[test]
+fn sol_r2_f1_branching_and_collection_b2_completion_and_link6() {
+    use ow_package::testkit::PackageBuilder;
+    use ow_package::testkit::reflect::Declarations;
+    const VARIABLE_TYPES: [&str; 3] = ["BVAR_None", "BVAR_Object", "BVAR_Int"];
+    const LINK_TYPES: [&str; 3] = ["BVARLINK_Unknown", "BVARLINK_Input", "BVARLINK_Output"];
+
+    let dir = r1_temp_dir("r2_f1_b2");
+    let core = {
+        let mut d = Declarations::new(&[]);
+        let object = d.cls("Object", 0);
+        d.cls("Package", object);
+        d.build()
+    };
+    let engine = {
+        let mut d = Declarations::new(&[]);
+        let object = object_import(&mut d.p);
+        let targetable = d.cls("ITargetable", object);
+        d.enum_(targetable, "EChangeStatus", &["CHANGE_Toggle", "CHANGE_Enable", "CHANGE_Disable"]);
+        d.build()
+    };
+    let gearbox = {
+        let mut d = Declarations::new(&["Int", "Float", "Bool", "Name", "Object", "Array", "Struct", "Byte"]);
+        let object = object_import(&mut d.p);
+        let bpd = d.cls("BehaviorProviderDefinition", object);
+        let var_types = d.enum_(bpd, "EBehaviorVariableType", &VARIABLE_TYPES);
+        let link_types = d.enum_(bpd, "EBehaviorVariableLinkType", &LINK_TYPES);
+        let sub = d.struct_("SubarrayData", None);
+        d.prop("Int", sub, "ArrayIndexAndLength", 0);
+        let defaults = {
+            let mut t = d.p.bool_tag("bEnabled", true);
+            t.extend_from_slice(&d.none);
+            t
+        };
+        let user = d.struct_("BehaviorEventUserData", Some(&defaults));
+        d.prop("Name", user, "EventName", 0);
+        d.prop("Bool", user, "bEnabled", 0);
+        d.prop("Int", user, "MaxTriggerCount", 0);
+        d.prop("Float", user, "ReTriggerDelay", 0);
+        let event = d.struct_("BehaviorEventData2", None);
+        d.prop("Struct", event, "UserData", user);
+        d.prop("Struct", event, "OutputVariables", sub);
+        d.prop("Struct", event, "OutputLinks", sub);
+        let data = d.struct_("BehaviorData2", None);
+        d.prop("Object", data, "Behavior", object);
+        d.prop("Struct", data, "LinkedVariables", sub);
+        d.prop("Struct", data, "OutputLinks", sub);
+        let link = d.struct_("BehaviorOutputLinkData", None);
+        d.prop("Int", link, "LinkIdAndLinkedBehavior", 0);
+        d.prop("Float", link, "ActivateDelay", 0);
+        let var = d.struct_("BehaviorVariableData", None);
+        d.prop("Name", var, "Name", 0);
+        d.prop("Byte", var, "Type", var_types);
+        let vlink = d.struct_("BehaviorVariableLinkData2", None);
+        d.prop("Name", vlink, "PropertyName", 0);
+        d.prop("Byte", vlink, "VariableLinkType", link_types);
+        d.prop("Byte", vlink, "ConnectionIndex", 0);
+        d.prop("Struct", vlink, "LinkedVariables", sub);
+        let seq = d.struct_("BehaviorSequenceData", None);
+        d.prop("Name", seq, "BehaviorSequenceName", 0);
+        d.prop("Bool", seq, "bEnabledOnSpawn", 0);
+        d.prop("Bool", seq, "bSequenceEnabledMutex", 0);
+        d.prop("Object", seq, "CustomEnableCondition", object);
+        d.array_of(seq, "EventData2", "Struct", event);
+        d.array_of(seq, "BehaviorData2", "Struct", data);
+        d.array_of(seq, "VariableData", "Struct", var);
+        d.array_of(seq, "ConsolidatedOutputLinkData", "Struct", link);
+        d.array_of(seq, "ConsolidatedVariableLinkData", "Struct", vlink);
+        d.array_of(seq, "ConsolidatedLinkedVariables", "Int", 0);
+        d.array_of(bpd, "BehaviorSequences", "Struct", seq);
+        d.build()
+    };
+    let willow = {
+        let mut t = ScriptToy::new(&["Object", "Array", "Int", "Name", "Str", "Bool", "Byte", "Float", "Struct"]);
+        let obj = object_import(&mut t.p);
+        let mission = t.class("MissionDefinition", obj);
+        toy_array_of(&mut t, mission, "ObjectiveSetDefs", "Object", obj);
+        toy_array_of(&mut t, mission, "ObjectiveDefs", "Object", obj);
+        toy_array_of(&mut t, mission, "Dependencies", "Object", obj);
+        t.prop("Object", mission, "InitialObjectiveSet", 0, obj);
+        t.prop("Object", mission, "BehaviorProvider", 0, obj);
+        t.prop("Bool", mission, "bActivateInitialObjectiveSet", 0, 0);
+        t.prop("Bool", mission, "bRepeatable", 0, 0);
+        t.prop("Bool", mission, "bPlotCritical", 0, 0);
+
+        let set = t.class("MissionObjectiveSetDefinition", obj);
+        toy_array_of(&mut t, set, "ObjectiveDefinitions", "Object", obj);
+        t.prop("Object", set, "NextSet", 0, obj);
+        t.prop("Bool", set, "bCanCompleteMission", 0, 0);
+        t.prop("Bool", set, "bAutoEnableNextSet", 0, 0);
+
+        let coll = t.class("MissionObjectiveSetCollectionDefinition", set);
+        toy_array_of(&mut t, coll, "ObjectiveSetDefinitions", "Object", obj);
+        let branch = t.class("MissionObjectiveSetBranchingDefinition", set);
+        toy_array_of(&mut t, branch, "BranchedObjectiveDefinitions", "Object", obj);
+
+        let objective = t.class("MissionObjectiveDefinition", obj);
+        t.prop("Int", objective, "ObjectiveCount", 0, 0);
+        t.prop("Bool", objective, "bRememberItemsWithinObjective", 0, 0);
+        t.prop("Bool", objective, "bObjectiveIsOptional", 0, 0);
+
+        let remote = t.class("Behavior_MissionRemoteEvent", obj);
+        t.prop("Name", remote, "EventName", 0, 0);
+        t.build()
+    };
+
+    let mpkg = {
+        let mut p = PackageBuilder::new_empty();
+        let none = p.none();
+        let wg = p.add_import("Core", "Package", 0, "WillowGame");
+        let gb = p.add_import("Core", "Package", 0, "GearboxFramework");
+        let c_mission = p.add_import("Core", "Class", wg, "MissionDefinition");
+        let c_set = p.add_import("Core", "Class", wg, "MissionObjectiveSetDefinition");
+        let c_coll = p.add_import("Core", "Class", wg, "MissionObjectiveSetCollectionDefinition");
+        let c_branch = p.add_import("Core", "Class", wg, "MissionObjectiveSetBranchingDefinition");
+        let c_obj = p.add_import("Core", "Class", wg, "MissionObjectiveDefinition");
+        let c_remote = p.add_import("Core", "Class", wg, "Behavior_MissionRemoteEvent");
+        let c_bpd = p.add_import("Core", "Class", gb, "BehaviorProviderDefinition");
+
+        let make_obj = |p: &mut PackageBuilder, outer: i32, name: &str| {
+            let mut pay = 0i32.to_le_bytes().to_vec();
+            pay.extend(p.int_tag("ObjectiveCount", 1));
+            pay.extend_from_slice(&none);
+            let e = p.add_export(c_obj, name, pay);
+            p.set_outer(e, outer);
+            e
+        };
+
+        // --- Mission A (non-completing sub-set) ---
+        let ma = p.add_export(c_mission, "NoCompColl", Vec::new());
+        let oa = make_obj(&mut p, ma, "SubNoCompObj");
+        let mut sa_pay = 0i32.to_le_bytes().to_vec();
+        sa_pay.extend(p.array_tag("ObjectiveDefinitions", 1, &oa.to_le_bytes()));
+        sa_pay.extend(p.bool_tag("bCanCompleteMission", false));
+        sa_pay.extend_from_slice(&none);
+        let sa = p.add_export(c_set, "SubNoComp", sa_pay);
+        p.set_outer(sa, ma);
+        let mut ca_pay = 0i32.to_le_bytes().to_vec();
+        ca_pay.extend(p.array_tag("ObjectiveSetDefinitions", 1, &sa.to_le_bytes()));
+        ca_pay.extend(p.bool_tag("bCanCompleteMission", true));
+        ca_pay.extend_from_slice(&none);
+        let ca = p.add_export(c_coll, "CollNoComp", ca_pay);
+        p.set_outer(ca, ma);
+        let mut ma_pay = 0i32.to_le_bytes().to_vec();
+        ma_pay.extend(p.array_tag("ObjectiveSetDefs", 1, &ca.to_le_bytes()));
+        ma_pay.extend(p.array_tag("ObjectiveDefs", 1, &oa.to_le_bytes()));
+        ma_pay.extend(p.object_tag("InitialObjectiveSet", ca));
+        ma_pay.extend(p.bool_tag("bActivateInitialObjectiveSet", true));
+        ma_pay.extend_from_slice(&none);
+        p.set_payload(ma, ma_pay);
+
+        // --- Mission B (completing collection with link 6 event -> branching set with 2 branch objectives + 1 main objective) ---
+        let mb = p.add_export(c_mission, "Link6AndBranch", Vec::new());
+        let ob_sub = make_obj(&mut p, mb, "SubCompObj");
+        let ob_main = make_obj(&mut p, mb, "MainObj");
+        let ob_br1 = make_obj(&mut p, mb, "Branch1");
+        let ob_br2 = make_obj(&mut p, mb, "Branch2");
+        let mut sb_pay = 0i32.to_le_bytes().to_vec();
+        sb_pay.extend(p.array_tag("ObjectiveDefinitions", 1, &ob_sub.to_le_bytes()));
+        sb_pay.extend(p.bool_tag("bCanCompleteMission", true));
+        sb_pay.extend_from_slice(&none);
+        let sb = p.add_export(c_set, "SubComp", sb_pay);
+        p.set_outer(sb, mb);
+
+        let mut br_pay = 0i32.to_le_bytes().to_vec();
+        br_pay.extend(p.array_tag("ObjectiveDefinitions", 1, &ob_main.to_le_bytes()));
+        let mut br_refs = Vec::new();
+        br_refs.extend(ob_br1.to_le_bytes());
+        br_refs.extend(ob_br2.to_le_bytes());
+        br_pay.extend(p.array_tag("BranchedObjectiveDefinitions", 2, &br_refs));
+        br_pay.extend(p.bool_tag("bCanCompleteMission", true));
+        br_pay.extend_from_slice(&none);
+        let br = p.add_export(c_branch, "Branch2Set", br_pay);
+        p.set_outer(br, mb);
+
+        let mut cb_pay = 0i32.to_le_bytes().to_vec();
+        cb_pay.extend(p.array_tag("ObjectiveSetDefinitions", 1, &sb.to_le_bytes()));
+        cb_pay.extend(p.object_tag("NextSet", br));
+        cb_pay.extend(p.bool_tag("bCanCompleteMission", false));
+        cb_pay.extend(p.bool_tag("bAutoEnableNextSet", true));
+        cb_pay.extend_from_slice(&none);
+        let cb = p.add_export(c_coll, "Coll6", cb_pay);
+        p.set_outer(cb, mb);
+
+        // Behavior provider with event `Coll6` link id 6 -> Behavior_MissionRemoteEvent("CollDone6").
+        let bpd = p.add_export(c_bpd, "Bpd", Vec::new());
+        p.set_outer(bpd, mb);
+        let mut rem_pay = 0i32.to_le_bytes().to_vec();
+        rem_pay.extend(p.name_tag("EventName", "CollDone6"));
+        rem_pay.extend_from_slice(&none);
+        let rem = p.add_export(c_remote, "RemColl6", rem_pay);
+        p.set_outer(rem, bpd);
+
+        let sub_tag = |p: &mut PackageBuilder, name: &str, idx: usize, len: usize| {
+            let packed = ((idx as i32) << 16) | (len as i32);
+            let mut body = p.int_tag("ArrayIndexAndLength", packed);
+            body.extend_from_slice(&none);
+            p.struct_tag(name, "SubarrayData", &body)
+        };
+        let mut user_body = p.name_tag("EventName", "Coll6");
+        user_body.extend(p.bool_tag("bEnabled", true));
+        user_body.extend_from_slice(&none);
+        let mut ev_body = p.struct_tag("UserData", "BehaviorEventUserData", &user_body);
+        ev_body.extend(sub_tag(&mut p, "OutputVariables", 0, 0));
+        ev_body.extend(sub_tag(&mut p, "OutputLinks", 0, 1));
+        ev_body.extend_from_slice(&none);
+        let mut bd_body = p.object_tag("Behavior", rem);
+        bd_body.extend(sub_tag(&mut p, "LinkedVariables", 0, 0));
+        bd_body.extend(sub_tag(&mut p, "OutputLinks", 0, 0));
+        bd_body.extend_from_slice(&none);
+        let mut lk_body = p.int_tag("LinkIdAndLinkedBehavior", 6 << 24);
+        lk_body.extend(p.float_tag("ActivateDelay", 0.0));
+        lk_body.extend_from_slice(&none);
+        let mut seq_body = p.name_tag("BehaviorSequenceName", "Main");
+        seq_body.extend(p.bool_tag("bEnabledOnSpawn", true));
+        seq_body.extend(p.array_tag("EventData2", 1, &ev_body));
+        seq_body.extend(p.array_tag("BehaviorData2", 1, &bd_body));
+        seq_body.extend(p.array_tag("ConsolidatedOutputLinkData", 1, &lk_body));
+        seq_body.extend_from_slice(&none);
+        let mut bpd_pay = 0i32.to_le_bytes().to_vec();
+        bpd_pay.extend(p.array_tag("BehaviorSequences", 1, &seq_body));
+        bpd_pay.extend_from_slice(&none);
+        p.set_payload(bpd, bpd_pay);
+
+        let mut mb_pay = 0i32.to_le_bytes().to_vec();
+        let mut srefs = Vec::new();
+        srefs.extend(cb.to_le_bytes());
+        srefs.extend(br.to_le_bytes());
+        mb_pay.extend(p.array_tag("ObjectiveSetDefs", 2, &srefs));
+        let mut orefs = Vec::new();
+        for o in [ob_sub, ob_main, ob_br1, ob_br2] {
+            orefs.extend(o.to_le_bytes());
+        }
+        mb_pay.extend(p.array_tag("ObjectiveDefs", 4, &orefs));
+        mb_pay.extend(p.object_tag("InitialObjectiveSet", cb));
+        mb_pay.extend(p.object_tag("BehaviorProvider", bpd));
+        mb_pay.extend(p.bool_tag("bActivateInitialObjectiveSet", true));
+        mb_pay.extend_from_slice(&none);
+        p.set_payload(mb, mb_pay);
+
+        p.build()
+    };
+
+    let store = ow_defs::store::DefStore::from_synthetic(
+        &dir,
+        &[
+            ("Core.upk", core.as_slice()),
+            ("Engine.upk", engine.as_slice()),
+            ("GearboxFramework.upk", gearbox.as_slice()),
+            ("WillowGame.upk", willow.as_slice()),
+            ("B2Test.upk", mpkg.as_slice()),
+        ],
+        ow_defs::identity::IdentityPolicy::default(),
+        ParityMode::Off,
+    )
+    .unwrap();
+    let mut vm = Vm::new(
+        ow_object::heap::ObjectSpace::new(),
+        store,
+        std::rc::Rc::new(ow_attr::AttributeSystem::new_empty()),
+        ParityMode::Off,
+    );
+    let pkg = ow_core::PackageName::parse("B2Test").unwrap();
+
+    // 1. Sub-set with bCanCompleteMission == false does NOT complete the collection.
+    let ma = crate::tracker::MissionSystem::new(&mut vm, &pkg, "NoCompColl").unwrap();
+    assert!(ma.accept(&mut vm, &DetSet::new()).unwrap());
+    assert!(ma.update_objective(&mut vm, "SubNoCompObj", 0).unwrap());
+    assert_eq!(ma.status(), crate::tracker::Status::Active, "sub-set without bCanCompleteMission must not complete collection");
+
+    // 2. Completing sub-set with bCanCompleteMission == true fires link id 6 ("CollDone6") and advances to Branch2Set.
+    let mb = crate::tracker::MissionSystem::new(&mut vm, &pkg, "Link6AndBranch").unwrap();
+    assert!(mb.accept(&mut vm, &DetSet::new()).unwrap());
+    mb.drain();
+    assert!(mb.update_objective(&mut vm, "SubCompObj", 0).unwrap());
+    let effects = mb.drain();
+    assert!(
+        effects
+            .iter()
+            .any(|e| e.kind == crate::tracker::EffectKind::RemoteEvent && e.a == "CollDone6"),
+        "collection completion must fire link id 6: {effects:?}"
+    );
+    assert_eq!(mb.active_set(), "Link6AndBranch.Branch2Set");
+
+    // 3. Branching set requires EVERY branch objective (1 of 2 does NOT complete; 2 of 2 DOES complete even while MainObj is incomplete).
+    assert!(mb.update_objective(&mut vm, "Branch1", 0).unwrap());
+    assert_eq!(mb.status(), crate::tracker::Status::Active, "1 of 2 branch objectives must not complete branching set");
+    assert!(mb.update_objective(&mut vm, "Branch2", 0).unwrap());
+    assert_eq!(
+        mb.status(),
+        crate::tracker::Status::ReadyToTurnIn,
+        "all branch objectives complete must complete branching set even with ordinary MainObj incomplete"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Sol r2 Finding 2: an active-set member absent from `MissionDefinition.ObjectiveDefs` receives NO progress via
+/// direct `MissionObjectiveToUpdateOnDeath`, stat-keyed `NotifyPawnDied`, or `update_objective`.
+#[test]
+fn sol_r2_f2_active_set_member_absent_from_objective_defs_gets_no_progress() {
+    let mut env = build_closure_env(ParityMode::Off, false);
+    assert!(env.mission.accept(&mut env.world.vm, &DetSet::new()).unwrap());
+    let def = env.mission.definition();
+    let m_cls = env.world.vm.space.heap.get(def).unwrap().class;
+    let p_defs = env.world.vm.space.prop(m_cls, "ObjectiveDefs").unwrap();
+    let old_defs = match env.world.vm.space.read(def, PropAddr::scalar(p_defs)).unwrap() {
+        Value::Array(items) => items.as_ref().clone(),
+        other => panic!("{other:?}"),
+    };
+    let kill_obj = match old_defs[0] {
+        Value::Object(Some(o)) => o,
+        ref other => panic!("{other:?}"),
+    };
+    // Remove KillStatObj (index 0) from MissionDefinition.ObjectiveDefs while leaving it in active SetA!
+    env.world
+        .vm
+        .space
+        .write(def, PropAddr::scalar(p_defs), Value::array(old_defs[1..].to_vec()))
+        .unwrap();
+
+    // Queued update_objective is ignored.
+    assert!(!env.mission.update_objective(&mut env.world.vm, "KillStatObj", 0).unwrap());
+    assert_eq!(env.mission.objective_progress("KillStatObj"), 0);
+
+    // Direct MissionObjectiveToUpdateOnDeath AND stat-keyed NotifyPawnDied are both ignored.
+    let ai_cls = env.world.vm.find_class("WillowGame.WillowAIPawn").unwrap();
+    let ctrl_cls = env.world.vm.find_class("Engine.Controller").unwrap();
+    let cc_cls = env.world.vm.find_class("WillowGame.WillowCharacterClassDefinition").unwrap();
+    let pawn = env.world.vm.space.alloc(ai_cls, "Bandit", None, Origin::Runtime).unwrap();
+    let ctrl = env.world.vm.space.alloc(ctrl_cls, "Ctrl", None, Origin::Runtime).unwrap();
+    let cc = env.world.vm.space.alloc(cc_cls, "CC", None, Origin::Runtime).unwrap();
+    let p_direct = env.world.vm.space.prop(ai_cls, "MissionObjectiveToUpdateOnDeath").unwrap();
+    env.world
+        .vm
+        .space
+        .write(pawn, PropAddr::scalar(p_direct), Value::Object(Some(kill_obj)))
+        .unwrap();
+    let stat = Value::Name(env.world.vm.space.names.intern("STAT_TEST"));
+    let p_stat = env.world.vm.space.prop(cc_cls, "KilledStatID").unwrap();
+    env.world.vm.space.write(cc, PropAddr::scalar(p_stat), stat).unwrap();
+    let p_cc = env.world.vm.space.prop(ctrl_cls, "CharacterClass").unwrap();
+    env.world.vm.space.write(ctrl, PropAddr::scalar(p_cc), Value::Object(Some(cc))).unwrap();
+    let p_ctrl = env.world.vm.space.prop(ai_cls, "Controller").unwrap();
+    env.world.vm.space.write(pawn, PropAddr::scalar(p_ctrl), Value::Object(Some(ctrl))).unwrap();
+
+    let ev = KillEvent {
+        killed_pawn: pawn,
+        instigated_by: None,
+        damage_type_class: Value::Class(None),
+        damage_type_def: None,
+        damage_causer: None,
+        killed_by_critical: false,
+        hit_info: None,
+    };
+    assert_eq!(env.script.notify_pawn_died(&mut env.world.vm, &ev).unwrap(), 0);
+    assert_eq!(env.mission.objective_progress("KillStatObj"), 0);
+}
+
+/// Sol r2 Finding 3: bridge `n_activate` wires live `MissionTracker.ActiveMission` into `has_tracked_mission` (hitting
+/// the player-level early-exit gate on non-plot-critical missions and bypassing it on `bPlotCritical` missions).
+#[test]
+fn sol_r2_f3_bridge_activate_wires_live_tracked_mission_guard() {
+    let mut env = build_closure_env(ParityMode::Off, false);
+    let def = env.mission.definition();
+    let pc = env.script.player_controller();
+    let tracker = {
+        let wi = env.world.actors().borrow().world_info().unwrap();
+        let cls = env.world.vm.space.heap.get(wi).unwrap().class;
+        let p = env.world.vm.space.prop(cls, "GRI").unwrap();
+        let gri = match env.world.vm.space.read(wi, PropAddr::scalar(p)).unwrap() {
+            Value::Object(Some(o)) => *o,
+            other => panic!("{other:?}"),
+        };
+        let gcls = env.world.vm.space.heap.get(gri).unwrap().class;
+        let pt = env.world.vm.space.prop(gcls, "MissionTracker").unwrap();
+        match env.world.vm.space.read(gri, PropAddr::scalar(pt)).unwrap() {
+            Value::Object(Some(o)) => *o,
+            other => panic!("{other:?}"),
+        }
+    };
+    let m_cls = env.world.vm.space.heap.get(def).unwrap().class;
+    let other_m = env.world.vm.space.alloc(m_cls, "TrackedOther", None, Origin::Runtime).unwrap();
+    let t_cls = env.world.vm.space.heap.get(tracker).unwrap().class;
+    let p_active = env.world.vm.space.prop(t_cls, "ActiveMission").unwrap();
+    env.world
+        .vm
+        .space
+        .write(tracker, PropAddr::scalar(p_active), Value::Object(Some(other_m)))
+        .unwrap();
+
+    // Non-plot-critical mission with an already tracked mission hits the unread player-level early-exit gate write-free!
+    let err = call_native(
+        &mut env.world.vm,
+        "WillowGame.MissionTracker.ActivateMission",
+        Some(tracker),
+        vec![Value::Object(Some(def)), Value::Object(Some(pc))],
+    )
+    .unwrap_err();
+    assert!(matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead), "{err}");
+    assert_eq!(env.mission.status(), crate::tracker::Status::NotStarted);
+
+    // Setting bPlotCritical = true bypasses the player-level early-exit gate on activation and propagates pc!
+    let p_plot = env.world.vm.space.prop(m_cls, "bPlotCritical").unwrap();
+    env.world.vm.space.write(def, PropAddr::scalar(p_plot), Value::Bool(true)).unwrap();
+    call_native(
+        &mut env.world.vm,
+        "WillowGame.MissionTracker.ActivateMission",
+        Some(tracker),
+        vec![Value::Object(Some(def)), Value::Object(Some(pc))],
+    )
+    .unwrap();
+    assert_eq!(env.mission.status(), crate::tracker::Status::Active);
+    assert_eq!(
+        env.mission.pending_kickoff(),
+        Some(crate::tracker::PendingKickoff {
+            mission: Some(def),
+            player: Some(pc),
+            from_activation: true,
+        })
+    );
+}
+
+/// Sol r2 Finding 4: `NotifyPawnDied` retains initially-failing listeners in snapshot order and re-evaluates them
+/// when their turn arrives after earlier listener callbacks run.
+#[test]
+fn sol_r2_f4_stat_pass_revalidates_initially_failing_listener_after_callback() {
+    use ow_package::testkit::{Export, PackageBuilder};
+
+    let dir = r1_temp_dir("r2_f4_reval");
+    let core = {
+        let mut p = PackageBuilder::new_empty();
+        p.add_export(0, "Object", Vec::new());
+        p.build()
+    };
+    let engine = {
+        let mut t = ScriptToy::new(&["Object", "Array", "Int", "Name", "Str", "Bool", "Byte", "Float", "Struct"]);
+        let obj = object_import(&mut t.p);
+        let actor = t.class("Actor", obj);
+        let ctrl = t.class("Controller", actor);
+        t.prop("Object", ctrl, "CharacterClass", 0, obj);
+        let pawn = t.class("Pawn", actor);
+        t.prop("Object", pawn, "Controller", 0, obj);
+        t.prop("Object", pawn, "Allegiance", 0, obj);
+        t.prop("Object", pawn, "MissionObjectiveToUpdateOnDeath", 0, obj);
+        t.build()
+    };
+    let willow = {
+        let mut t = ScriptToy::new(&["Object", "Array", "Int", "Name", "Str", "Bool", "Byte", "Float", "Struct"]);
+        let obj = object_import(&mut t.p);
+        let eng = t.p.add_import("Core", "Package", 0, "Engine");
+        let actor = t.p.add_import("Core", "Class", eng, "Actor");
+        let pawn = t.p.add_import("Core", "Class", eng, "Pawn");
+
+        let kr = t.p.add_export_with(Export::new(
+            t.import("ScriptStruct"),
+            "MissionObjectiveKillRestrictions",
+            vec![0u8; 16],
+        ));
+        t.prop("Bool", kr, "bUseKillRestrictions", 0, 0);
+        t.prop("Byte", kr, "DamageCauserType", 0, 0);
+        t.prop("Byte", kr, "DamageType", 0, 0);
+        t.prop("Bool", kr, "bCriticalHit", 0, 0);
+        t.prop("Bool", kr, "bNotCriticalHit", 0, 0);
+        t.prop("Name", kr, "HitRegionName", 0, 0);
+        t.prop("Bool", kr, "bNotHitRegion", 0, 0);
+        t.prop("Bool", kr, "bMissionWeapon", 0, 0);
+
+        let mission = t.class("MissionDefinition", obj);
+        toy_array_of(&mut t, mission, "ObjectiveSetDefs", "Object", obj);
+        toy_array_of(&mut t, mission, "ObjectiveDefs", "Object", obj);
+        toy_array_of(&mut t, mission, "Dependencies", "Object", obj);
+        t.prop("Object", mission, "InitialObjectiveSet", 0, obj);
+        t.prop("Bool", mission, "bActivateInitialObjectiveSet", 0, 0);
+        t.prop("Bool", mission, "bRepeatable", 0, 0);
+        t.prop("Bool", mission, "bPlotCritical", 0, 0);
+
+        let set = t.class("MissionObjectiveSetDefinition", obj);
+        toy_array_of(&mut t, set, "ObjectiveDefinitions", "Object", obj);
+        t.prop("Object", set, "NextSet", 0, obj);
+        t.prop("Bool", set, "bCanCompleteMission", 0, 0);
+        t.prop("Bool", set, "bAutoEnableNextSet", 0, 0);
+
+        let objective = t.class("MissionObjectiveDefinition", obj);
+        t.prop("Int", objective, "ObjectiveCount", 0, 0);
+        t.prop("Name", objective, "StatId", 0, 0);
+        t.prop("Struct", objective, "KillRestrictions", 0, kr);
+
+        let tracker = t.class("MissionTracker", actor);
+        toy_array_of(&mut t, tracker, "DefendMissions", "Object", obj);
+        let wpawn = t.class("WillowPawn", pawn);
+        t.class("WillowAIPawn", wpawn);
+        let cc = t.class("WillowCharacterClassDefinition", obj);
+        t.prop("Name", cc, "KilledStatID", 0, 0);
+        t.build()
+    };
+    let mpkg = {
+        let mut p = PackageBuilder::new_empty();
+        let none = p.none();
+        let wg = p.add_import("Core", "Package", 0, "WillowGame");
+        let c_m = p.add_import("Core", "Class", wg, "MissionDefinition");
+        let c_s = p.add_import("Core", "Class", wg, "MissionObjectiveSetDefinition");
+        let c_o = p.add_import("Core", "Class", wg, "MissionObjectiveDefinition");
+        let m = p.add_export(c_m, "RevalM", Vec::new());
+
+        let mut oa_pay = 0i32.to_le_bytes().to_vec();
+        oa_pay.extend(p.int_tag("ObjectiveCount", 2));
+        oa_pay.extend(p.name_tag("StatId", "STAT_SHARED"));
+        oa_pay.extend_from_slice(&none);
+        let oa = p.add_export(c_o, "ListenerA", oa_pay);
+        p.set_outer(oa, m);
+
+        let mut kr_body = p.bool_tag("bUseKillRestrictions", true);
+        kr_body.extend(p.bool_tag("bCriticalHit", true));
+        kr_body.extend_from_slice(&none);
+        let mut ob_pay = 0i32.to_le_bytes().to_vec();
+        ob_pay.extend(p.int_tag("ObjectiveCount", 2));
+        ob_pay.extend(p.name_tag("StatId", "STAT_SHARED"));
+        ob_pay.extend(p.struct_tag("KillRestrictions", "MissionObjectiveKillRestrictions", &kr_body));
+        ob_pay.extend_from_slice(&none);
+        let ob = p.add_export(c_o, "ListenerB", ob_pay);
+        p.set_outer(ob, m);
+
+        let mut s_pay = 0i32.to_le_bytes().to_vec();
+        let mut refs = Vec::new();
+        refs.extend(oa.to_le_bytes());
+        refs.extend(ob.to_le_bytes());
+        s_pay.extend(p.array_tag("ObjectiveDefinitions", 2, &refs));
+        s_pay.extend(p.bool_tag("bCanCompleteMission", true));
+        s_pay.extend_from_slice(&none);
+        let s = p.add_export(c_s, "SetA", s_pay);
+        p.set_outer(s, m);
+
+        let mut m_pay = 0i32.to_le_bytes().to_vec();
+        m_pay.extend(p.array_tag("ObjectiveSetDefs", 1, &s.to_le_bytes()));
+        m_pay.extend(p.array_tag("ObjectiveDefs", 2, &refs));
+        m_pay.extend(p.object_tag("InitialObjectiveSet", s));
+        m_pay.extend(p.bool_tag("bActivateInitialObjectiveSet", true));
+        m_pay.extend_from_slice(&none);
+        p.set_payload(m, m_pay);
+        p.build()
+    };
+
+    let store = ow_defs::store::DefStore::from_synthetic(
+        &dir,
+        &[
+            ("Core.upk", core.as_slice()),
+            ("Engine.upk", engine.as_slice()),
+            ("WillowGame.upk", willow.as_slice()),
+            ("RevalM.upk", mpkg.as_slice()),
+        ],
+        ow_defs::identity::IdentityPolicy::default(),
+        ParityMode::Off,
+    )
+    .unwrap();
+    let mut vm = Vm::new(
+        ow_object::heap::ObjectSpace::new(),
+        store,
+        std::rc::Rc::new(ow_attr::AttributeSystem::new_empty()),
+        ParityMode::Off,
+    );
+    let pkg = ow_core::PackageName::parse("RevalM").unwrap();
+    let mission = crate::tracker::MissionSystem::new(&mut vm, &pkg, "RevalM").unwrap();
+    assert!(mission.accept(&mut vm, &DetSet::new()).unwrap());
+
+    let ob_ref = {
+        let m_cls = vm.space.heap.get(mission.definition()).unwrap().class;
+        let p_defs = vm.space.prop(m_cls, "ObjectiveDefs").unwrap();
+        match vm.space.read(mission.definition(), PropAddr::scalar(p_defs)).unwrap() {
+            Value::Array(items) => match items[1] {
+                Value::Object(Some(o)) => o,
+                ref other => panic!("{other:?}"),
+            },
+            other => panic!("{other:?}"),
+        }
+    };
+    // Callback on ListenerA flips ListenerB.KillRestrictions.bCriticalHit from true -> false!
+    mission.set_objective_hook(Some(std::rc::Rc::new(move |vm, path, _| {
+        if path.ends_with("ListenerA") {
+            let o_cls = vm.space.heap.get(ob_ref)?.class;
+            let p_kr = vm.space.prop(o_cls, "KillRestrictions").unwrap();
+            let mut s = vm.space.read(ob_ref, PropAddr::scalar(p_kr))?.as_struct().unwrap().clone();
+            let layout = vm.space.classes.struct_layout(s.ty).unwrap();
+            let f_crit = layout.field(vm.space.names.find("bCriticalHit").unwrap()).unwrap().0 as usize;
+            s.fields[f_crit] = Value::Bool(false);
+            vm.space.write(ob_ref, PropAddr::scalar(p_kr), Value::Struct(std::rc::Rc::new(s)))?;
+        }
+        Ok(())
+    })));
+
+    let trk_cls = vm.find_class("WillowGame.MissionTracker").unwrap();
+    let trk = vm.space.alloc(trk_cls, "Trk", None, Origin::Runtime).unwrap();
+    let ai_cls = vm.find_class("WillowGame.WillowAIPawn").unwrap();
+    let ctrl_cls = vm.find_class("Engine.Controller").unwrap();
+    let cc_cls = vm.find_class("WillowGame.WillowCharacterClassDefinition").unwrap();
+    let pawn = vm.space.alloc(ai_cls, "Bandit", None, Origin::Runtime).unwrap();
+    let ctrl = vm.space.alloc(ctrl_cls, "Ctrl", None, Origin::Runtime).unwrap();
+    let cc = vm.space.alloc(cc_cls, "CC", None, Origin::Runtime).unwrap();
+    let stat = Value::Name(vm.space.names.intern("STAT_SHARED"));
+    let p_stat = vm.space.prop(cc_cls, "KilledStatID").unwrap();
+    vm.space.write(cc, PropAddr::scalar(p_stat), stat).unwrap();
+    let p_cc = vm.space.prop(ctrl_cls, "CharacterClass").unwrap();
+    vm.space.write(ctrl, PropAddr::scalar(p_cc), Value::Object(Some(cc))).unwrap();
+    let p_ctrl = vm.space.prop(ai_cls, "Controller").unwrap();
+    vm.space.write(pawn, PropAddr::scalar(p_ctrl), Value::Object(Some(ctrl))).unwrap();
+
+    let ev = KillEvent {
+        killed_pawn: pawn,
+        instigated_by: None,
+        damage_type_class: Value::Class(None),
+        damage_type_def: None,
+        damage_causer: None,
+        killed_by_critical: false,
+        hit_info: None,
+    };
+    assert_eq!(mission.notify_pawn_died(&mut vm, trk, &ev).unwrap(), 2);
+    assert_eq!(mission.objective_progress("ListenerA"), 1);
+    assert_eq!(mission.objective_progress("ListenerB"), 1);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Sol r2 Finding 5: `is_skipped_or_inherited` checks `MissionDialogGroup` and `MissionWeapon.MissionObjective`, and
+/// activation validates and uses live `InitialObjectiveSet` (never activating stale cached `initial_set`).
+#[test]
+fn sol_r2_f5_activation_checks_dialog_group_weapon_objective_and_live_initial_set() {
+    use ow_package::testkit::PackageBuilder;
+
+    let dir = r1_temp_dir("r2_f5_live_init");
+    let core = {
+        let mut p = PackageBuilder::new_empty();
+        p.add_export(0, "Object", Vec::new());
+        p.build()
+    };
+    let willow = {
+        let mut t = ScriptToy::new(&["Object", "Array", "Int", "Name", "Str", "Bool", "Byte"]);
+        let obj = object_import(&mut t.p);
+        let mission = t.class("MissionDefinition", obj);
+        toy_array_of(&mut t, mission, "ObjectiveSetDefs", "Object", obj);
+        toy_array_of(&mut t, mission, "ObjectiveDefs", "Object", obj);
+        toy_array_of(&mut t, mission, "Dependencies", "Object", obj);
+        t.prop("Object", mission, "InitialObjectiveSet", 0, obj);
+        t.prop("Bool", mission, "bActivateInitialObjectiveSet", 0, 0);
+        t.prop("Bool", mission, "bRepeatable", 0, 0);
+        t.prop("Bool", mission, "bPlotCritical", 0, 0);
+        t.prop("Object", mission, "MissionDialogGroup", 0, obj);
+        t.prop("Object", mission, "MissionWeapon", 0, obj);
+
+        let set = t.class("MissionObjectiveSetDefinition", obj);
+        toy_array_of(&mut t, set, "ObjectiveDefinitions", "Object", obj);
+        t.prop("Object", set, "NextSet", 0, obj);
+        t.prop("Bool", set, "bCanCompleteMission", 0, 0);
+
+        let objective = t.class("MissionObjectiveDefinition", obj);
+        t.prop("Int", objective, "ObjectiveCount", 0, 0);
+        let wep = t.class("MissionWeaponBalanceDefinition", obj);
+        t.prop("Object", wep, "MissionObjective", 0, obj);
+        t.build()
+    };
+    let mpkg = {
+        let mut p = PackageBuilder::new_empty();
+        let none = p.none();
+        let wg = p.add_import("Core", "Package", 0, "WillowGame");
+        let c_m = p.add_import("Core", "Class", wg, "MissionDefinition");
+        let c_w = p.add_import("Core", "Class", wg, "MissionWeaponBalanceDefinition");
+
+        // Mission with skipped MissionDialogGroup
+        let mut m1 = 0i32.to_le_bytes().to_vec();
+        m1.extend(p.tag("MissionDialogGroup", "ObjectProperty", &[0x01]));
+        m1.extend_from_slice(&none);
+        p.add_export(c_m, "SkippedDialogMission", m1);
+
+        // Mission whose weapon has skipped MissionObjective
+        let mut w_pay = 0i32.to_le_bytes().to_vec();
+        w_pay.extend(p.tag("MissionObjective", "ObjectProperty", &[0x01]));
+        w_pay.extend_from_slice(&none);
+        let w = p.add_export(c_w, "SkippedWep", w_pay);
+        let mut m2 = 0i32.to_le_bytes().to_vec();
+        m2.extend(p.object_tag("MissionWeapon", w));
+        m2.extend_from_slice(&none);
+        p.add_export(c_m, "SkippedWepMission", m2);
+        p.build()
+    };
+    let store = ow_defs::store::DefStore::from_synthetic(
+        &dir,
+        &[("Core.upk", core.as_slice()), ("WillowGame.upk", willow.as_slice()), ("SkipM.upk", mpkg.as_slice())],
+        ow_defs::identity::IdentityPolicy::default(),
+        ParityMode::Off,
+    )
+    .unwrap();
+    let mut vm = Vm::new(
+        ow_object::heap::ObjectSpace::new(),
+        store,
+        std::rc::Rc::new(ow_attr::AttributeSystem::new_empty()),
+        ParityMode::Off,
+    );
+    let pkg = ow_core::PackageName::parse("SkipM").unwrap();
+
+    for (name, field) in [("SkippedDialogMission", "MissionDialogGroup"), ("SkippedWepMission", "MissionObjective")] {
+        match crate::tracker::MissionSystem::new(&mut vm, &pkg, name) {
+            Err(ow_behavior::provider::BehaviorError::Vm(VmError::NotYet(n))) => {
+                assert_eq!(n.missing, Missing::NotRead, "{name}: {n}");
+                assert!(n.what.contains(field), "{name}: {n}");
+            }
+            other => panic!("{name}: expected NotRead on {field}, got {other:?}"),
+        }
+    }
+
+    // Live InitialObjectiveSet: mutating InitialObjectiveSet to SetB activates SetB (not stale SetA);
+    // mutating to an unloaded stand-in refuses write-free before changing status.
+    let mut env = build_closure_env(ParityMode::Off, false);
+    let def = env.mission.definition();
+    let m_cls = env.world.vm.space.heap.get(def).unwrap().class;
+    let p_sets = env.world.vm.space.prop(m_cls, "ObjectiveSetDefs").unwrap();
+    let set_b = match env.world.vm.space.read(def, PropAddr::scalar(p_sets)).unwrap() {
+        Value::Array(items) => match items[1] {
+            Value::Object(Some(o)) => o,
+            ref other => panic!("{other:?}"),
+        },
+        other => panic!("{other:?}"),
+    };
+    let p_init = env.world.vm.space.prop(m_cls, "InitialObjectiveSet").unwrap();
+    let set_cls = env.world.vm.space.heap.get(set_b).unwrap().class;
+    let cold_set = env
+        .world
+        .vm
+        .space
+        .alloc_stand_in(set_cls, "ColdInit", Origin::Resource { package: 0, index: 88 })
+        .unwrap();
+    env.world
+        .vm
+        .space
+        .write(def, PropAddr::scalar(p_init), Value::Object(Some(cold_set)))
+        .unwrap();
+    let err = env.mission.accept(&mut env.world.vm, &DetSet::new()).unwrap_err();
+    assert!(matches!(
+        err,
+        ow_behavior::provider::BehaviorError::Vm(VmError::NotYet(ref n)) if n.missing == Missing::NotRead
+    ));
+    assert_eq!(env.mission.status(), crate::tracker::Status::NotStarted);
+
+    env.world
+        .vm
+        .space
+        .write(def, PropAddr::scalar(p_init), Value::Object(Some(set_b)))
+        .unwrap();
+    assert!(env.mission.accept(&mut env.world.vm, &DetSet::new()).unwrap());
+    assert_eq!(env.mission.active_set(), "ClosureMission.SetB", "must activate live InitialObjectiveSet");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Sol r2 Finding 7: a reentrant `GetObjectivesProgress(..., true)` invoked inside `apply_update`'s callback window
+/// (when recorded progress already meets `ObjectiveCount`, before `completed_objectives.insert`) treats the objective
+/// as completed and neither preflights nor zeroes it.
+#[test]
+fn sol_r2_f7_reentrant_objectives_progress_skips_newly_completed_objective() {
+    let mut env = build_closure_env(ParityMode::Off, false);
+    assert!(env.mission.accept(&mut env.world.vm, &DetSet::new()).unwrap());
+    let def = env.mission.definition();
+    let tracker = {
+        let wi = env.world.actors().borrow().world_info().unwrap();
+        let cls = env.world.vm.space.heap.get(wi).unwrap().class;
+        let p = env.world.vm.space.prop(cls, "GRI").unwrap();
+        let gri = match env.world.vm.space.read(wi, PropAddr::scalar(p)).unwrap() {
+            Value::Object(Some(o)) => *o,
+            other => panic!("{other:?}"),
+        };
+        let gcls = env.world.vm.space.heap.get(gri).unwrap().class;
+        let pt = env.world.vm.space.prop(gcls, "MissionTracker").unwrap();
+        match env.world.vm.space.read(gri, PropAddr::scalar(pt)).unwrap() {
+            Value::Object(Some(o)) => *o,
+            other => panic!("{other:?}"),
+        }
+    };
+    env.mission.update_objective(&mut env.world.vm, "KillStatObj", 0).unwrap();
+    env.mission.update_objective(&mut env.world.vm, "KillStatObj", 0).unwrap();
+
+    let seen_out: std::rc::Rc<std::cell::RefCell<Option<Value>>> = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let seen_clone = seen_out.clone();
+    let mission_clone = env.mission.clone();
+    env.mission.set_objective_hook(Some(std::rc::Rc::new(move |vm, _, _| {
+        // Inside apply_update's callback on the 3rd update: KillStatObj already has progress == 3 == ObjectiveCount.
+        assert!(
+            !mission_clone
+                .active_incomplete_objective_refs()
+                .iter()
+                .any(|(p, _)| p == "ClosureMission.KillStatObj"),
+            "newly completed objective must already be excluded from active_incomplete_objective_refs"
+        );
+        let f = vm.find_function("WillowGame.MissionTracker.GetObjectivesProgress")?;
+        let res = vm.call(
+            f,
+            Some(tracker),
+            vec![Value::Object(Some(def)), Value::array(Vec::new()), Value::Bool(true)],
+        )?;
+        *seen_clone.borrow_mut() = Some(res.outs[1].clone());
+        Ok(())
+    })));
+    env.mission.update_objective(&mut env.world.vm, "KillStatObj", 0).unwrap();
+    assert_eq!(
+        *seen_out.borrow(),
+        Some(Value::array(vec![Value::Int(3), Value::Int(0), Value::Int(0), Value::Int(0)])),
+        "reentrant GetObjectivesProgress(..., true) must preserve completed KillStatObj count 3"
+    );
+}
+
+/// Sol r2 Finding 8: `ParityMode::Reference` `load_state` rejects Off-only `status=4` (`Failed`) and `subset=` lines,
+/// while `ParityMode::Off` accepts them.
+#[test]
+fn sol_r2_f8_reference_load_state_rejects_failed_status_and_subset_lines() {
+    let ref_env = build_closure_env(ParityMode::Reference, false);
+    assert!(
+        !ref_env.mission.load_state("status=4\nactive=\n"),
+        "Reference load_state must reject Off-only status=4 (Failed)"
+    );
+    assert!(!ref_env.mission.has_record());
+    assert!(
+        !ref_env
+            .mission
+            .load_state("status=1\nactive=ClosureMission.SetA\nsubset=ClosureMission.SetB\n"),
+        "Reference load_state must reject Off-only subset= lines"
+    );
+    assert!(!ref_env.mission.has_record());
+
+    let off_env = build_closure_env(ParityMode::Off, false);
+    assert!(off_env.mission.load_state("status=4\nactive=\n"));
+    assert_eq!(off_env.mission.status(), crate::tracker::Status::Failed);
+    assert!(
+        off_env
+            .mission
+            .load_state("status=1\nactive=ClosureMission.SetA\nsubset=ClosureMission.SetB\n")
+    );
+    assert_eq!(off_env.mission.active_sub_sets(), vec!["ClosureMission.SetB"]);
 }

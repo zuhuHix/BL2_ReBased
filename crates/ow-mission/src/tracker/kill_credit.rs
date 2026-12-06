@@ -1080,7 +1080,7 @@ fn check_mission_weapon(vm: &Vm, objective: ObjRef, event: &KillEvent, what: &st
 pub(crate) fn preflight_pawn_died_entry(
     vm: &Vm,
     tracker_obj: ObjRef,
-    can_update_death_objective: impl Fn(ObjRef) -> Option<String>,
+    can_update_death_objective: impl Fn(ObjRef) -> Result<Option<String>, VmError>,
     event: &KillEvent,
 ) -> Result<Option<String>, VmError> {
     const WHAT: &str = "MissionTracker.NotifyPawnDied";
@@ -1096,7 +1096,7 @@ pub(crate) fn preflight_pawn_died_entry(
 
     // Step 2: dead pawn's own MissionObjectiveToUpdateOnDeath (pre-checks CanUpdateObjective).
     if let Some(death_obj) = optional_scalar_object(vm, event.killed_pawn, "MissionObjectiveToUpdateOnDeath", WHAT)?
-        && let Some(path) = can_update_death_objective(death_obj)
+        && let Some(path) = can_update_death_objective(death_obj)?
         && passes_kill_restrictions(vm, death_obj, event)?
     {
         return Ok(Some(path));
@@ -1156,7 +1156,7 @@ pub(crate) fn plan_pawn_died(
     event: &KillEvent,
 ) -> Result<Vec<String>, VmError> {
     let mut to_enqueue: Vec<String> = Vec::new();
-    if let Some(path) = preflight_pawn_died_entry(vm, tracker_obj, can_update_death_objective, event)? {
+    if let Some(path) = preflight_pawn_died_entry(vm, tracker_obj, |o| Ok(can_update_death_objective(o)), event)? {
         to_enqueue.push(path);
     }
     if let Some(stat_id) = killed_stat_id_for_pawn(vm, event.killed_pawn)? {

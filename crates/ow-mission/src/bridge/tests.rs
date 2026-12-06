@@ -302,8 +302,9 @@ fn willowgame() -> Vec<u8> {
     t.prop("Bool", objective, "bAllOrNothing", 0, 0);
 
     // The tracker and the replication info.
-    let tracker = t.class("MissionTracker", object);
+    let tracker = t.class("MissionTracker", actor);
     t.prop("Bool", tracker, "bDataValidated", 0, 0);
+    t.prop("Object", tracker, "ActiveMission", 0, object);
     // The tracker's list (an invented record struct with the two fields the bridge reads).
     let mission_data = toy_struct(&mut t, tracker, "MissionData", None);
     t.prop("Object", mission_data, "MissionDef", 0, object);
@@ -678,6 +679,8 @@ fn mission_package_with(optional: bool, multiplier: f32, items: bool, progress: 
     if progress {
         let defs: Vec<u8> = [extra[0], only, extra[1]].iter().flat_map(|o| o.to_le_bytes()).collect();
         tags.extend(p.array_tag("ObjectiveDefs", 3, &defs));
+    } else {
+        tags.extend(p.array_tag("ObjectiveDefs", 1, &only.to_le_bytes()));
     }
     let c = class(&mut p, "MissionDefinition");
     let mut other = 0i32.to_le_bytes().to_vec();

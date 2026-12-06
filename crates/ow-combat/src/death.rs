@@ -403,8 +403,8 @@ pub fn route_notify_pawn_died(vm: &mut Vm, mission_handler: NativeFn) -> Result<
     }
     let svc = ensure_notify_pawn_died_route(vm)?;
     let owned = {
-        let mut g = svc
-            .try_borrow_mut()
+        let g = svc
+            .try_borrow()
             .map_err(|_| VmError::ServiceBorrowed("NotifyPawnDiedRoute"))?;
         if g.mission_handler.is_some() {
             return Err(VmError::Registration {
@@ -412,15 +412,16 @@ pub fn route_notify_pawn_died(vm: &mut Vm, mission_handler: NativeFn) -> Result<
                 reason: "duplicate mission NotifyPawnDied handler registration",
             });
         }
-        g.mission_handler = Some(mission_handler);
         g.owned
     };
     if !owned {
         vm.register_native_for(id, Rc::new(notify_pawn_died_dispatch))?;
-        svc.try_borrow_mut()
-            .map_err(|_| VmError::ServiceBorrowed("NotifyPawnDiedRoute"))?
-            .owned = true;
     }
+    let mut g = svc
+        .try_borrow_mut()
+        .map_err(|_| VmError::ServiceBorrowed("NotifyPawnDiedRoute"))?;
+    g.owned = true;
+    g.mission_handler = Some(mission_handler);
     Ok(())
 }
 
