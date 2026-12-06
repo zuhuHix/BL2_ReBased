@@ -93,6 +93,13 @@ balances, but only by their data.
 
 ## 5. Proposed Off answer (for the implementer)
 
+> **Historical resolver contract (steps 0–5 and writes superseded by
+> [NATIVE_TARGETABLE_RESOLVER_GAPS.md](NATIVE_TARGETABLE_RESOLVER_GAPS.md), decision `2026-12-05-61`):** the old
+> `first_native` allowlist, the `IsChampion` / `DoesSpawnChampion` / write `NotRead` rules, and the residency
+> `NotRead` classifications below are historical; follow
+> [NATIVE_TARGETABLE_RESOLVER_GAPS.md](NATIVE_TARGETABLE_RESOLVER_GAPS.md) for the current resolver contract.
+> **Section 5.1 below (the caller-side chain-load rule) remains current.**
+
 In `ow-attr`'s `value_resolvers::targetable`, for the value and the base value alike. Reference keeps its C++ stand-in.
 
 **Preflight**, write-free and load-free; the first refusal met is the answer:

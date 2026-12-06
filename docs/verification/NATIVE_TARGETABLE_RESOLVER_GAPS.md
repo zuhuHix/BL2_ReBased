@@ -109,10 +109,16 @@ All tests use synthetic classes and objects (no game data):
    - Non-`BaseBalanceDefinition` object in `BalanceDefinitionState.BalanceDefinition`: returns `BadData`.
    - Balance with an import-only class stopping short of `Core.Object` (or missing layout / > 256 chain): returns `NotPorted`.
 3. **Off writes (`storage`):**
-   - In `ParityMode::Off`, with **resident** attribute, resolver, and context fixtures (so caller-side `effects::storage_at` performs no pre-load before `Targetable::storage` runs), `add_modifier`, `remove_modifier`, and `set_base_value` through `TargetableAttributeValueResolver` return `false` (no storage) with zero heap writes, zero load transitions, and zero RNG draws.
+   - In `ParityMode::Off`, with **resident** attribute, resolver, and context fixtures and with
+     `TargetableAttributeValueResolver` as the **sole `ValueResolverChain` entry** (so neither caller-side
+     `effects::storage_at` pre-loading nor an earlier writable resolver in the same chain can commit a write or load
+     before `Targetable::storage` runs), `add_modifier`, `remove_modifier`, and `set_base_value` return `false` (no
+     storage) with zero heap writes, zero load transitions, and zero RNG draws.
    - In `ParityMode::Reference`, writes still refuse with `NotPorted`.
 4. **Decode-skipped property guards (`DefStore::is_skipped_or_inherited`, `NotRead` vs valid false/absent):**
-   - Direct skipped `ValueToResolve` on a resident resolver refuses write-free with `NotRead` (distinct from a valid `0` or non-zero byte returning `0.0` / `1.0`).
+   - Direct skipped `ValueToResolve` on a resident resolver refuses write-free with `NotRead` (distinct from a valid
+     non-zero byte returning `0.0` without inspecting `context` and a valid `0` byte returning `1.0` with a champion
+     `context`).
    - Direct skipped `Champion` on a resident `AIPawnBalanceDefinition` or `VehicleBalanceDefinition` refuses write-free with `NotRead` (distinct from a valid `Champion == false` returning `0.0`).
    - Direct skipped, archetype/CDO-inherited tainted, and nested-field-tainted `BalanceDefinitionState` on a resident `WillowAIPawn` or `WillowVehicle` each refuse write-free with `NotRead` (distinct from a clean absent `BalanceDefinition` returning `0.0`).
 5. **Residency, class-table, and `Reference` `NotPorted` checks:**
