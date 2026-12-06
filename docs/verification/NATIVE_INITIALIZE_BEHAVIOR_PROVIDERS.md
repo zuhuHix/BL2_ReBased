@@ -11,6 +11,13 @@ listing structure. **Every rule here is UNVERIFIED in the running game.**
 `LayerAbsent`) answers. This note reads it in full, together with the material natives the player part reaches before
 `ApplyBodyClassStartingValues` ends.
 
+**Read since (2026-12-05, decision `2026-12-05-83`):** `docs/verification/NATIVE_INVENTORY_GLOBALS_AND_MATERIAL_INSTANCES_GAPS.md`
+addresses the 6 recorded `NotRead` stops in `crates/ow-inventory/src/equip/material_instances.rs`, recording the
+exhaustive `MeshComponent.GetMaterial` dispatch across all 20 subclasses, the exhaustive `MaterialInstance.SetParent`
+and `SetVectorParameterValue` dispatch across all 3 `MaterialInstance` classes (including
+`MaterialInstanceTimeVarying`), and the `NotPorted` reclassification of the 3 host residency / class-load / stand-in
+boundaries (all UNVERIFIED in game).
+
 ## 1. Evidence
 
 - **bl-sdk live reads:** none. No session was granted.
@@ -358,14 +365,24 @@ Neither is changed by this note. Whether to align the kernel rule is the hub's c
 
 1. **UNVERIFIED:** every rule above.
 2. **Not read:**
-   - the provider step's second branch (the deferred registrations), and the definition property that picks it;
-   - the replicated-state apply step;
-   - the stance's interface method;
-   - the game's handling of a definition handed over twice;
+   - the provider step's second branch (the deferred registrations), and the definition property that picks it (read
+     since 2026-12-04:
+     [NATIVE_BEHAVIOR_KERNEL_PASS2_AND_INSTANCEDATA.md](NATIVE_BEHAVIOR_KERNEL_PASS2_AND_INSTANCEDATA.md), section 4.2
+     — branches on whether the provider is already registered on this consumer);
+   - the replicated-state apply step (read since 2026-12-04:
+     [NATIVE_BEHAVIOR_KERNEL_PASS2_AND_INSTANCEDATA.md](NATIVE_BEHAVIOR_KERNEL_PASS2_AND_INSTANCEDATA.md),
+     section 4.3);
+   - the stance's interface method (confirmed since 2026-12-04:
+     [NATIVE_BEHAVIOR_KERNEL_PASS2_AND_INSTANCEDATA.md](NATIVE_BEHAVIOR_KERNEL_PASS2_AND_INSTANCEDATA.md),
+     section 4.4);
+   - the game's handling of a definition handed over twice (read since 2026-12-04:
+     [NATIVE_BEHAVIOR_KERNEL_PASS2_AND_INSTANCEDATA.md](NATIVE_BEHAVIOR_KERNEL_PASS2_AND_INSTANCEDATA.md),
+     section 4.2);
    - the material update after `SetParent` and `SetVectorParameterValue`;
    - the flags of the made instance;
    - `GetMaterial` for non-skeletal mesh components.
-3. **The membership test** of 2.1 (a) was read by fit (medium).
+3. **The membership test** of 2.1 (a) was read by fit (medium; confirmed since 2026-12-04:
+   [NATIVE_BEHAVIOR_KERNEL_PASS2_AND_INSTANCEDATA.md](NATIVE_BEHAVIOR_KERNEL_PASS2_AND_INSTANCEDATA.md), section 4.4).
 4. **Maya's mesh materials:** whether `Hands_Siren` and `Skel_SirenBody` have an empty `Materials` list or the
    decoder misses it.
 

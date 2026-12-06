@@ -23,7 +23,10 @@ use ow_vm::api::{StubPolicy, WorldTimeQuery};
 
 use super::*;
 use crate::attach_mesh::particle_activation::*;
-use crate::attach_mesh::{ATTACH, ATTACH_DETACH, REATTACH_OWNER, REATTACH_SCENE, SCENE_LAYER, SPAWN_PICKUP_PARTICLES, add_empty_scene, register};
+use crate::attach_mesh::{
+    ATTACH, RECORD, REATTACH_OWNER, REATTACH_SCENE, SCENE_LAYER, SCENE_RENDER_LAYER, SPAWN_PICKUP_PARTICLES,
+    add_empty_scene, register,
+};
 
 const NATIVE: u32 = 0x400 | 0x20000;
 static NEXT: AtomicU32 = AtomicU32::new(0);
@@ -431,10 +434,12 @@ impl Fx {
     /// The names of the planned writes, in order (the preflight, nothing applied).
     fn plan(&mut self) -> Vec<&'static str> {
         let p = self.pickup;
-        let plan = preflight(&mut self.vm, p).unwrap();
-        let mut names: Vec<&'static str> = plan.before.iter().map(|w| w.1).collect();
+        let Plan::Spawn { before, after, .. } = preflight(&mut self.vm, p).unwrap() else {
+            panic!("expected Plan::Spawn");
+        };
+        let mut names: Vec<&'static str> = before.iter().map(|w| w.1).collect();
         names.push("InstanceParameters");
-        names.extend(plan.after.iter().map(|w| w.1));
+        names.extend(after.iter().map(|w| w.1));
         names
     }
 }
@@ -465,13 +470,31 @@ fn data_error(x: &mut Fx, needle: &str) {
 const PARTICLE: Missing = Missing::LayerAbsent(PARTICLE_LAYER);
 const AUDIO: Missing = Missing::LayerAbsent(AUDIO_LAYER);
 
-/// Step 1: no particle system is #520's removal refusal.
+/// Step 1 (`NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md` §4.1): no `PickupParticles` runs
+/// `DestroyPickupParticles` — no-op when `PickupParticleComponent` is `None`, or detaches it from `Components`, clears
+/// `bAttached`/`Owner`/`PickupParticleComponent`, and forgets it from `SceneLayer`.
 #[test]
-fn no_particle_system_is_the_removal_refusal() {
-    let mut x = fx();
+fn no_particle_system_destroys_pickup_particles() {
+    let mut x = slice();
     let p = x.pickup;
     x.set(p, "PickupParticles", Value::Object(None));
-    refused(&mut x, Missing::NotRead, PARTICLES_REMOVAL, RECORD);
+    let before = x.state();
+    x.call().unwrap();
+    assert_eq!(x.state(), before, "None component is a no-op");
+
+    // Spawn a component, then clear PickupParticles and call again to destroy it.
+    let mut x = slice();
+    let p = x.pickup;
+    x.call().unwrap();
+    let c = x.component();
+    assert!(ow_world::actors::attached_to(&x.vm, c, p).unwrap());
+    x.set(p, "PickupParticles", Value::Object(None));
+    x.call().unwrap();
+    assert_eq!(x.get(p, "PickupParticleComponent"), Value::Object(None));
+    assert_eq!(x.get(p, "Components"), Value::array(Vec::new()));
+    assert_eq!(x.get(c, "Owner"), Value::Object(None));
+    assert_eq!(x.get(c, "bAttached"), Value::Bool(false));
+    assert!(!ow_world::actors::attached_to(&x.vm, c, p).unwrap());
 }
 
 /// The note's test 1, the slice's case: a new component, made with the pickup as outer and attached by part 1, is
@@ -542,7 +565,7 @@ fn the_slice_case_activates_a_new_component_in_order() {
     // A second call finds the reattach the first requested still pending (the port runs no end-of-frame reattach):
     // part 1's refusal, before any write. With it cleared, as the engine's reattach would, the component is reused and
     // the parameter updated in place.
-    refused(&mut x, Missing::NotRead, REATTACH_OWNER, RECORD);
+    refused(&mut x, Missing::LayerAbsent(SCENE_RENDER_LAYER), REATTACH_OWNER, RECORD);
     x.set(c, "bNeedsReattach", Value::Bool(false));
     x.call().unwrap();
     assert_eq!(x.component(), c);
@@ -608,7 +631,7 @@ fn the_templates_refusals_come_before_any_write() {
     let (t, other) = (x.template, make(&mut x.vm, "Engine.ParticleSystem"));
     x.set(t, "PhysxParticleSystemRef", Value::Object(Some(other)));
     x.set(t, "bLoadIfPhysXLevel1", Value::Bool(true));
-    refused(&mut x, Missing::NotRead, PHYSX, RECORD_ACTIVATION);
+    refused(&mut x, Missing::LayerAbsent(PHYSX_LAYER), PHYSX, RECORD_ACTIVATION);
     // A reference with no level flag is no swap.
     x.set(t, "bLoadIfPhysXLevel1", Value::Bool(false));
     x.call().unwrap();
@@ -659,13 +682,18 @@ fn the_held_components_refusals_come_before_any_write() {
     // it is not loaded (review r1 of #609, item a).
     let u = x.unloaded;
     x.set(c, "Template", Value::Object(Some(u)));
-    refused(&mut x, Missing::NotRead, OLD_NOT_LOADED, RECORD_ACTIVATION);
+    refused(&mut x, Missing::LayerAbsent(DEFS_LAYER), OLD_NOT_LOADED, RECORD_ACTIVATION);
     assert!(x.vm.defs.is_unloaded(&x.vm.space, u));
-    // A looping sound recorded is the audio layer too.
+    // A looping sound recorded (SourceComponent != None && AkPlayingId != 0) is the audio layer too.
     let mut x = slice();
     let c = x.held();
     x.set(c, "AudioEnabled", Value::Bool(true));
-    let info = with(&x.vm, &x.get(c, "LoopingAkPlayingInfo"), &[("AkPlayingId", Value::Int(4))]);
+    let source = make(&mut x.vm, "Engine.AkComponent");
+    let info = with(
+        &x.vm,
+        &x.get(c, "LoopingAkPlayingInfo"),
+        &[("SourceComponent", Value::Object(Some(source))), ("AkPlayingId", Value::Int(4))],
+    );
     x.set(c, "LoopingAkPlayingInfo", info);
     refused(&mut x, AUDIO, OLD_AUDIO, RECORD_ACTIVATION);
     // An LOD level that would change.
@@ -684,7 +712,7 @@ fn the_owner_and_attach_refusals_come_before_any_write() {
     let mut x = slice();
     let p = x.pickup;
     x.set(p, "bStatic", Value::Bool(true));
-    refused(&mut x, Missing::NotRead, C2, RECORD_PARTICLES);
+    refused(&mut x, Missing::LayerAbsent(SCENE_RENDER_LAYER), C2, RECORD_PARTICLES);
     // ... unless it is being deleted: then part 1 attaches nothing, and the component has no owner.
     x.set(p, "bDeleteMe", Value::Bool(true));
     x.call().unwrap();
@@ -693,7 +721,7 @@ fn the_owner_and_attach_refusals_come_before_any_write() {
     let c = x.held();
     x.set(c, "bAutoActivate", Value::Bool(true));
     x.set(c, "bAttached", Value::Bool(true));
-    refused(&mut x, Missing::NotRead, D, RECORD_PARTICLES);
+    refused(&mut x, Missing::LayerAbsent(SCENE_RENDER_LAYER), D, RECORD_PARTICLES);
     // ATTACH: an owner whose Components lack the component, not bAttached, and no scene layer.
     let mut x = slice_with(Opts { scene: false, ..OPTS });
     let c = x.held();
@@ -707,7 +735,7 @@ fn the_owner_and_attach_refusals_come_before_any_write() {
     x.set(c, "Owner", Value::Object(Some(p)));
     x.set(p, "Components", Value::array(vec![Value::Object(Some(c))]));
     x.set(c, "bNeedsReattach", Value::Bool(true));
-    refused(&mut x, Missing::NotRead, REATTACH_OWNER, RECORD);
+    refused(&mut x, Missing::LayerAbsent(SCENE_RENDER_LAYER), REATTACH_OWNER, RECORD);
     // C1: the initialisation branch, then SetTemplate's reattach request with a static owner.
     let mut x = fx();
     let c = x.held();
@@ -715,21 +743,21 @@ fn the_owner_and_attach_refusals_come_before_any_write() {
     x.set(c, "Owner", Value::Object(Some(p)));
     x.set(p, "Components", Value::array(vec![Value::Object(Some(c))]));
     x.set(p, "bTickIsDisabled", Value::Bool(true));
-    refused(&mut x, Missing::NotRead, REATTACH_OWNER, RECORD);
+    refused(&mut x, Missing::LayerAbsent(SCENE_RENDER_LAYER), REATTACH_OWNER, RECORD);
     // REATTACH_SCENE: no owner, a scene.
     let mut x = fx();
     let c = x.held();
     let scene = with(&x.vm, &x.get(c, "Scene"), &[("Dummy", Value::Int(1))]);
     x.set(c, "Scene", scene);
-    refused(&mut x, Missing::NotRead, REATTACH_SCENE, RECORD);
+    refused(&mut x, Missing::LayerAbsent(SCENE_RENDER_LAYER), REATTACH_SCENE, RECORD);
 }
 
-/// The note's test 4, part four: the engine flags (hub ruling 1): none supplied is NotRead, a non-game session
-/// NotPorted (the implementer's guard).
+/// The note's test 4, part four: the engine flags (hub ruling 1): none supplied is LayerAbsent(HARNESS_LAYER), a
+/// non-game session NotPorted (the implementer's guard).
 #[test]
 fn the_engine_flags_are_a_harness_input() {
     let mut x = slice_with(Opts { flags: None, ..OPTS });
-    refused(&mut x, Missing::NotRead, FLAGS, RECORD_ACTIVATION);
+    refused(&mut x, Missing::LayerAbsent(HARNESS_LAYER), FLAGS, RECORD_ACTIVATION);
     let outside = ParticleEngineFlags { is_game: false, ..ParticleEngineFlags::SLICE };
     let mut x = slice_with(Opts { flags: Some(outside), ..OPTS });
     refused(&mut x, Missing::NotPorted, OUTSIDE_SESSION, RECORD_ACTIVATION);
@@ -800,26 +828,45 @@ fn step_11_sets_the_forced_lowest_level() {
     }
 }
 
-/// Review r1 of #609, item c, and review r1 of #617, item 1: a non-zero `AkPlayingId` counts as a recorded looping
-/// sound (the audio layer is absent); a `SourceComponent` with a zero playing id is the test the note did not read,
-/// `NotYet { NotRead }`, before any write; and that refusal interns no parameter name (item 3).
+/// `NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md` §3.1: `StopAudio`'s looping-sound predicate is
+/// `SourceComponent != None && AkPlayingId != 0`. Either field zero/None clears `LoopingAkPlayingInfo` without
+/// touching the audio layer; both set triggers `LayerAbsent(AUDIO_LAYER)` before any write (no name interned).
 #[test]
-fn a_looping_sound_is_recorded_by_its_playing_id_only() {
+fn a_looping_sound_requires_both_source_and_playing_id() {
+    // SourceComponent set, AkPlayingId == 0 -> clears cleanly, no audio refusal.
     let mut x = slice();
     let c = x.held();
     x.set(c, "AudioEnabled", Value::Bool(true));
     let source = make(&mut x.vm, "Engine.AkComponent");
     let info = with(&x.vm, &x.get(c, "LoopingAkPlayingInfo"), &[("SourceComponent", Value::Object(Some(source)))]);
     x.set(c, "LoopingAkPlayingInfo", info);
-    assert_eq!(x.vm.space.names.find(COLOR_PARAMETER), None, "the fixture has no RColor name");
-    refused(&mut x, Missing::NotRead, LOOPING_UNREAD, RECORD_ACTIVATION);
-    assert_eq!(x.vm.space.names.find(COLOR_PARAMETER), None, "not interned by a refusal");
+    x.call().unwrap();
+    let after = x.get(c, "LoopingAkPlayingInfo");
+    assert_eq!(field(&x.vm, &after, "SourceComponent").unwrap(), Value::Object(None));
+    assert_eq!(field(&x.vm, &after, "AkPlayingId").unwrap(), Value::Int(0));
+    // SourceComponent None, AkPlayingId != 0 -> clears cleanly, no audio refusal.
     let mut x = slice();
     let c = x.held();
     x.set(c, "AudioEnabled", Value::Bool(true));
     let info = with(&x.vm, &x.get(c, "LoopingAkPlayingInfo"), &[("AkPlayingId", Value::Int(7))]);
     x.set(c, "LoopingAkPlayingInfo", info);
+    x.call().unwrap();
+    let after = x.get(c, "LoopingAkPlayingInfo");
+    assert_eq!(field(&x.vm, &after, "AkPlayingId").unwrap(), Value::Int(0));
+    // Both SourceComponent != None and AkPlayingId != 0 -> LayerAbsent(AUDIO_LAYER), no name interned.
+    let mut x = slice();
+    let c = x.held();
+    x.set(c, "AudioEnabled", Value::Bool(true));
+    let source = make(&mut x.vm, "Engine.AkComponent");
+    let info = with(
+        &x.vm,
+        &x.get(c, "LoopingAkPlayingInfo"),
+        &[("SourceComponent", Value::Object(Some(source))), ("AkPlayingId", Value::Int(7))],
+    );
+    x.set(c, "LoopingAkPlayingInfo", info);
+    assert_eq!(x.vm.space.names.find(COLOR_PARAMETER), None, "the fixture has no RColor name");
     refused(&mut x, Missing::LayerAbsent(AUDIO_LAYER), OLD_AUDIO, RECORD_ACTIVATION);
+    assert_eq!(x.vm.space.names.find(COLOR_PARAMETER), None, "not interned by a refusal");
 }
 
 /// Review r1 of #609, item d: the plan holds the whole `InstanceParameters` value (the "RColor" entry built), and the
@@ -828,8 +875,10 @@ fn a_looping_sound_is_recorded_by_its_playing_id_only() {
 fn the_parameter_value_is_built_in_the_plan() {
     let mut x = slice();
     let p = x.pickup;
-    let plan = preflight(&mut x.vm, p).unwrap();
-    let (planned, patch) = plan.parameter.clone().expect("a parameter value");
+    let Plan::Spawn { parameter, .. } = preflight(&mut x.vm, p).unwrap() else {
+        panic!("expected Plan::Spawn");
+    };
+    let (planned, patch) = parameter.clone().expect("a parameter value");
     assert_eq!(patch, Some(0), "the appended entry waits for its name");
     let items = planned.elements().expect("an array").to_vec();
     // The preflight interns nothing (review r2 of #617): the appended entry holds the placeholder name.
@@ -912,15 +961,16 @@ fn a_world_without_a_clock_refuses_last_render_time() {
     refused(&mut x, Missing::LayerAbsent(CLOCK_LAYER), WORLD_TIME, RECORD_ACTIVATION);
 }
 
-/// Refusal G: a new component with no preload in the world.
+/// Refusal G: a new component with no preload in the world (`LayerAbsent(HARNESS_LAYER)`).
 #[test]
 fn a_new_component_without_the_preload_is_refusal_g() {
     let mut x = fx_with(ParityMode::Off, false, true);
-    refused(&mut x, Missing::NotRead, G, RECORD_PARTICLES);
+    refused(&mut x, Missing::LayerAbsent(HARNESS_LAYER), G, RECORD_PARTICLES);
 }
 
-/// The attach plan from the default's values: no scene layer is #520's `ATTACH`; the default `bAttached` is
-/// `ATTACH_DETACH`; a pickup being destroyed attaches nothing, so neither applies.
+/// The attach plan from the default's values: no scene layer is #520's `ATTACH`; a default with `bAttached` set now
+/// detaches before attaching (`NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md` §2.2); a pickup being destroyed
+/// attaches nothing, so neither applies.
 #[test]
 fn the_attach_plan_uses_part_1s_guards_and_refusals() {
     let mut x = fx_with(ParityMode::Off, true, false);
@@ -931,24 +981,33 @@ fn the_attach_plan_uses_part_1s_guards_and_refusals() {
     let mut x = fx();
     let d = x.defaults;
     x.set(d, "bAttached", Value::Bool(true));
-    refused(&mut x, Missing::NotRead, ATTACH_DETACH, RECORD);
+    x.call().unwrap();
+    let c = x.component();
+    assert_eq!(x.get(c, "bAttached"), Value::Bool(false));
+    assert_eq!(x.get(c, "Owner"), Value::Object(Some(x.pickup)));
 }
 
-/// Refusal A: the band holding the level rates `RARITY_Rainbow` (by name; 1 in this toy's enum). It comes after G and
-/// the attach plan, and before B. With no globals definition held, nothing is read (review r1 of #593).
+/// `NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md` §4.1: `RARITY_Rainbow` checks `GD_AnemonePackageDef.ItemSetDef_Anemone`.
+/// When the DLC package is absent, it falls back to `this.PickupParticles` (and still checks `G` before it and `B`
+/// for an unloaded `PickupParticles`).
 #[test]
-fn a_rainbow_rating_is_refusal_a_in_its_place() {
+fn a_rainbow_rating_falls_back_when_anemone_dlc_is_absent() {
     let mut x = fx();
     let p = x.pickup;
     x.set(p, "InventoryRarityLevel", Value::Int(12));
-    refused(&mut x, Missing::NotRead, A, RECORD_PARTICLES);
-    let u = x.unloaded;
-    x.set(p, "PickupParticles", Value::Object(Some(u)));
-    refused(&mut x, Missing::NotRead, A, RECORD_PARTICLES);
+    x.call().unwrap();
+    let c = x.component();
+    assert_eq!(x.get(c, "Template"), Value::Object(Some(x.template)), "falls back to PickupParticles");
+    let mut x2 = fx();
+    let p2 = x2.pickup;
+    let u = x2.unloaded;
+    x2.set(p2, "InventoryRarityLevel", Value::Int(12));
+    x2.set(p2, "PickupParticles", Value::Object(Some(u)));
+    refused(&mut x2, Missing::LayerAbsent(DEFS_LAYER), B, RECORD_PARTICLES);
     let mut y = fx_with(ParityMode::Off, false, true);
     let p = y.pickup;
     y.set(p, "InventoryRarityLevel", Value::Int(12));
-    refused(&mut y, Missing::NotRead, G, RECORD_PARTICLES);
+    refused(&mut y, Missing::LayerAbsent(HARNESS_LAYER), G, RECORD_PARTICLES);
     // A level no band holds is RARITY_Unknown: not Rainbow, and opaque white.
     let mut z = fx();
     let p = z.pickup;
@@ -981,13 +1040,13 @@ fn a_loot_beam_override_replaces_the_colour() {
     assert_eq!((axis("X"), axis("Y")), (Value::Float(1.0), Value::Float(0.0)));
 }
 
-/// Refusal B: a template the store has not loaded, refused without loading it.
+/// Refusal B: a template the store has not loaded, refused as `LayerAbsent(DEFS_LAYER)` without loading it.
 #[test]
 fn an_unloaded_template_is_refusal_b_and_stays_unloaded() {
     let mut x = slice();
     let (p, u) = (x.pickup, x.unloaded);
     x.set(p, "PickupParticles", Value::Object(Some(u)));
-    refused(&mut x, Missing::NotRead, B, RECORD_PARTICLES);
+    refused(&mut x, Missing::LayerAbsent(DEFS_LAYER), B, RECORD_PARTICLES);
     assert!(x.vm.defs.is_unloaded(&x.vm.space, u), "not loaded");
 }
 
@@ -1036,4 +1095,446 @@ fn malformed_inputs_are_data_errors_naming_the_field() {
 fn reference_binds_nothing() {
     let x = fx_with(ParityMode::Reference, true, true);
     assert!(!x.vm.has_native(SPAWN_PICKUP_PARTICLES));
+}
+
+/// `NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md` §3.3: `SetTemplate(None)` clears `Template`, `bAcceptsLights`,
+/// `WarmupTime`, resets particles/audio when not a template object, and skips activation/initialisation/reattach.
+#[test]
+fn set_template_none_clears_state_without_activating() {
+    // 1. Normal component with an existing template.
+    let mut x = slice();
+    let c = x.held();
+    let old_t = x.template;
+    x.set(c, "Template", Value::Object(Some(old_t)));
+    x.set(c, "bAcceptsLights", Value::Bool(true));
+    x.set(c, "WarmupTime", Value::Float(2.5));
+    x.set(c, "bIsActive", Value::Bool(true));
+    x.set(c, "bWasCompleted", Value::Bool(true));
+    x.set(c, "bAutoActivate", Value::Bool(true));
+    x.set(c, "SMComponents", Value::array(vec![Value::Object(Some(old_t))]));
+    x.set(c, "bNeedsReattach", Value::Bool(false));
+    run_set_template(&mut x.vm, c, None).unwrap();
+    assert_eq!(x.get(c, "Template"), Value::Object(None));
+    assert_eq!(x.get(c, "bAcceptsLights"), Value::Bool(false));
+    assert_eq!(x.get(c, "WarmupTime"), Value::Float(0.0));
+    assert_eq!(x.get(c, "bIsActive"), Value::Bool(false));
+    assert_eq!(x.get(c, "bWasCompleted"), Value::Bool(false));
+    assert_eq!(x.get(c, "bIsViewRelevanceDirty"), Value::Bool(true));
+    assert_eq!(x.get(c, "SMComponents"), Value::array(Vec::new()));
+    assert_eq!(x.get(c, "bNeedsReattach"), Value::Bool(false), "skips BeginDeferredReattach");
+
+    // 2. particles_allowed == false: writes only Template = None.
+    let off = ParticleEngineFlags { particles_allowed: false, ..ParticleEngineFlags::SLICE };
+    let mut x = slice_with(Opts { flags: Some(off), ..OPTS });
+    let c = x.held();
+    let old_t = x.template;
+    x.set(c, "Template", Value::Object(Some(old_t)));
+    x.set(c, "bAcceptsLights", Value::Bool(true));
+    x.set(c, "bIsViewRelevanceDirty", Value::Bool(false));
+    run_set_template(&mut x.vm, c, None).unwrap();
+    assert_eq!(x.get(c, "Template"), Value::Object(None));
+    assert_eq!(x.get(c, "bAcceptsLights"), Value::Bool(true), "returns after Template = None");
+    assert_eq!(x.get(c, "bIsViewRelevanceDirty"), Value::Bool(false));
+
+    // 3. Template object (`defaults`): skips ResetParticles (leaves bIsActive / SMComponents untouched).
+    let mut x = slice();
+    let d = x.defaults;
+    let old_t = x.template;
+    x.set(d, "Template", Value::Object(Some(old_t)));
+    x.set(d, "bAcceptsLights", Value::Bool(true));
+    x.set(d, "WarmupTime", Value::Float(1.5));
+    x.set(d, "bIsActive", Value::Bool(true));
+    run_set_template(&mut x.vm, d, None).unwrap();
+    assert_eq!(x.get(d, "Template"), Value::Object(None));
+    assert_eq!(x.get(d, "bAcceptsLights"), Value::Bool(false));
+    assert_eq!(x.get(d, "WarmupTime"), Value::Float(0.0));
+    assert_eq!(x.get(d, "bIsActive"), Value::Bool(true), "ResetParticles skipped for template object");
+
+    // 4. Non-empty EmitterInstances on normal component refuses write-free with LayerAbsent(PARTICLE_LAYER).
+    let mut x = slice();
+    let c = x.held();
+    let old_t = x.template;
+    x.set(c, "Template", Value::Object(Some(old_t)));
+    let ptr = x.element(c, "EmitterInstances", &[]);
+    x.set(c, "EmitterInstances", Value::array(vec![ptr]));
+    let w0 = x.vm.space.heap.committed_writes();
+    match run_set_template(&mut x.vm, c, None) {
+        Err(VmError::NotYet(n)) => assert_eq!((n.missing, &*n.what), (PARTICLE, INSTANCES_RESET)),
+        other => panic!("expected INSTANCES_RESET, got {other:?}"),
+    }
+    assert_eq!(x.vm.space.heap.committed_writes(), w0, "write-free");
+}
+
+/// `NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md` §3.4: `ActivateSystem` with `Template == None` skips
+/// template-only delay/audio reads, sets activation flags and `LastRenderTime`, and handles `force_lowest` and
+/// automatic LOD with level 0.
+#[test]
+fn activate_system_with_none_template_runs_without_template_reads() {
+    // 1. Normal component with Template == None.
+    let mut x = slice();
+    let c = x.held();
+    x.set(c, "Template", Value::Object(None));
+    x.set(c, "EmitterDelay", Value::Float(9.0));
+    x.set(c, "AudioEventDelay", Value::Float(8.0));
+    x.set(c, "bWasCompleted", Value::Bool(true));
+    x.set(c, "bSuppressSpawning", Value::Bool(true));
+    x.set(c, "bWasDeactivated", Value::Bool(true));
+    x.set(c, "AccumTickTime", Value::Float(3.0));
+    x.set(c, "LastRenderTime", Value::Float(7.0));
+    run_activate_system(&mut x.vm, c, true).unwrap();
+    assert_eq!(x.get(c, "EmitterDelay"), Value::Float(9.0), "Template == None skips EmitterDelay");
+    assert_eq!(x.get(c, "AudioEventDelay"), Value::Float(8.0), "Template == None skips AudioEventDelay");
+    assert_eq!(x.get(c, "bJustAttached"), Value::Bool(true));
+    assert_eq!(x.get(c, "bIsActive"), Value::Bool(true));
+    assert_eq!(x.get(c, "bHasBeenActivated"), Value::Bool(true));
+    assert_eq!(x.get(c, "bWasCompleted"), Value::Bool(false));
+    assert_eq!(x.get(c, "bSuppressSpawning"), Value::Bool(false));
+    assert_eq!(x.get(c, "bWasDeactivated"), Value::Bool(false));
+    assert_eq!(x.get(c, "AccumTickTime"), Value::Float(0.0));
+    assert_eq!(x.get(c, "LastRenderTime"), Value::Float(0.0));
+
+    // 2. force_lowest = true with Template == None applies LOD level 0 cleanly (even when LODLevel starts non-zero),
+    //    writing bOverrideLODMethod = true, LODMethod = 1, and LODLevel = 0 (`NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md` §3.4).
+    let lowest = ParticleEngineFlags { force_lowest: true, ..ParticleEngineFlags::SLICE };
+    let mut x = slice_with(Opts { flags: Some(lowest), ..OPTS });
+    let c = x.held();
+    x.set(c, "Template", Value::Object(None));
+    x.set(c, "LODLevel", Value::Int(3));
+    run_activate_system(&mut x.vm, c, false).unwrap();
+    assert_eq!(x.get(c, "bOverrideLODMethod"), Value::Bool(true));
+    assert_eq!(x.get(c, "LODMethod"), Value::Byte(1));
+    assert_eq!(x.get(c, "LODLevel"), Value::Int(0), "force_lowest with Template == None applies LOD 0");
+
+    // 3. Automatic LOD (`bOverrideLODMethod = true`, `LODMethod = 0`, `game_thread_lod = true`) with Template == None
+    //    applies LOD level 0 cleanly (without reading a player view or refusing LOD_CHANGE).
+    let mut x = slice();
+    let c = x.held();
+    x.set(c, "Template", Value::Object(None));
+    x.set(c, "bOverrideLODMethod", Value::Bool(true));
+    x.set(c, "LODMethod", Value::Byte(0));
+    x.set(c, "LODLevel", Value::Int(2));
+    run_activate_system(&mut x.vm, c, false).unwrap();
+    assert_eq!(x.get(c, "LODLevel"), Value::Int(0), "automatic LOD with Template == None applies LOD 0");
+
+    // 4. WarmupTime != 0.0 refuses write-free with LayerAbsent(PARTICLE_LAYER).
+    let mut x = slice();
+    let c = x.held();
+    x.set(c, "Template", Value::Object(None));
+    x.set(c, "WarmupTime", Value::Float(0.25));
+    let w0 = x.vm.space.heap.committed_writes();
+    match run_activate_system(&mut x.vm, c, false) {
+        Err(VmError::NotYet(n)) => assert_eq!((n.missing, &*n.what), (PARTICLE, WARM_UP)),
+        other => panic!("expected WARM_UP, got {other:?}"),
+    }
+    assert_eq!(x.vm.space.heap.committed_writes(), w0, "write-free");
+}
+
+/// `NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md` §4.1: when `GD_AnemonePackageDef.upk` is present in the store,
+/// `RARITY_Rainbow` refuses `LayerAbsent(DEFS_LAYER)` (`A`) if `ItemSetDef_Anemone` is unloaded; once preloaded it
+/// uses `RainbowRarityLocatorStickOverride` when set (refusing `B` if that override is unloaded) or falls back to
+/// `PickupParticles` when the override is `None`.
+#[test]
+fn rainbow_rarity_uses_anemone_override_or_refuses_unloaded_dlc() {
+    fn anemone_pkg() -> Vec<u8> {
+        let mut t = ScriptToy::with_imports(&IMPORTS);
+        let engine = t.p.add_import("Core", "Package", 0, "Engine");
+        let object = t.p.add_import("Core", "Class", engine, "Object");
+        let system = t.p.add_import("Core", "Class", engine, "ParticleSystem");
+        let item_set = t.class("DownloadableItemSetDefinition", object);
+        t.prop("Object", item_set, "RainbowRarityLocatorStickOverride", 0, system);
+        let override_ps = t.p.add_export(system, "RainbowBeam", {
+            let mut p = ints(&[0]);
+            p.extend_from_slice(&t.none);
+            p
+        });
+        let mut def = ints(&[0]);
+        def.extend(t.p.object_tag("RainbowRarityLocatorStickOverride", override_ps));
+        def.extend_from_slice(&t.none);
+        t.p.add_export(item_set, "ItemSetDef_Anemone", def);
+        t.build()
+    }
+
+    let dir = std::env::temp_dir().join(format!(
+        "ow-inventory-pickup-particles-anemone-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (e, g, w, a) = (engine(), gearbox(), willow_game(), anemone_pkg());
+    let files = [
+        ("Engine.upk", e.as_slice()),
+        ("GearboxFramework.upk", g.as_slice()),
+        ("WillowGame.upk", w.as_slice()),
+        ("GD_AnemonePackageDef.upk", a.as_slice()),
+    ];
+    let defs = DefStore::from_synthetic(&dir, &files, IdentityPolicy::FirstInScanOrder, ParityMode::Off).unwrap();
+    let mut vm = Vm::new(ObjectSpace::new(), defs, Rc::new(AttributeSystem::new_empty()), ParityMode::Off)
+        .with_stub_policy(StubPolicy::refuse_all());
+    for c in ["Engine.ParticleSystemComponent", "WillowGame.WillowPickup", "WillowGame.GlobalsDefinition"] {
+        vm.find_class(c).unwrap();
+    }
+    register(&mut vm).unwrap();
+    add_empty_scene(&mut vm).unwrap();
+    add_particle_engine_flags(&mut vm, ParticleEngineFlags::SLICE).unwrap();
+    vm.add_service(WorldTimeQuery(|_| Ok(None))).unwrap();
+    let class = vm.find_class(COMPONENT_CLASS).unwrap();
+    let defaults = vm.defs.class_default(&mut vm.space, COMPONENT_CLASS).unwrap();
+    add_particle_preload(&mut vm, ParticlePreload { class, defaults }).unwrap();
+    let holder = vm.defs.find(&mut vm.space, &ObjectPath::parse("Engine.ToyHolderObject").unwrap()).unwrap().unwrap();
+    let Value::Object(Some(unloaded)) = get(&vm, holder, "Target") else { panic!() };
+    let template = make(&mut vm, "Engine.ParticleSystem");
+    let pickup = make(&mut vm, "WillowGame.WillowPickup");
+    set(&mut vm, pickup, "PickupParticles", Value::Object(Some(template)));
+    set(&mut vm, pickup, "InventoryRarityLevel", Value::Int(12)); // RARITY_Rainbow band
+    let definition = make(&mut vm, "WillowGame.WeaponTypeDefinition");
+    let weapon = make(&mut vm, "WillowGame.WillowWeapon");
+    let data = with(&vm, &get(&vm, weapon, "DefinitionData"), &[("WeaponTypeDefinition", Value::Object(Some(definition)))]);
+    set(&mut vm, weapon, "DefinitionData", data);
+    set(&mut vm, pickup, "Inventory", Value::Object(Some(weapon)));
+    let globals = make(&mut vm, "WillowGame.WillowGlobals");
+    let gd = make(&mut vm, "WillowGame.GlobalsDefinition");
+    set(&mut vm, globals, "TheGlobalsDefinition", Value::Object(Some(gd)));
+    let q = ow_world::query::install(&mut vm).unwrap();
+    q.borrow_mut().set_globals(globals);
+    let mut x = Fx { vm, dir, pickup, template, unloaded, defaults, gd, globals, definition };
+    x.bands(&[(0, 9, 2), (10, 19, 1)]);
+
+    // 1. DLC package installed, ItemSetDef_Anemone NOT preloaded -> refuses LayerAbsent(DEFS_LAYER) (`A`), zero loads.
+    refused(&mut x, Missing::LayerAbsent(DEFS_LAYER), A, RECORD_PARTICLES);
+
+    // 2. Preload ItemSetDef_Anemone, leaving RainbowBeam unloaded -> refuses LayerAbsent(DEFS_LAYER) (`B`), zero loads.
+    let anemone = x
+        .vm
+        .defs
+        .find(&mut x.vm.space, &ObjectPath::parse("GD_AnemonePackageDef.ItemSetDef_Anemone").unwrap())
+        .unwrap()
+        .unwrap();
+    let Value::Object(Some(rainbow_beam)) = x.get(anemone, "RainbowRarityLocatorStickOverride") else { panic!() };
+    assert!(x.vm.defs.is_unloaded(&x.vm.space, rainbow_beam));
+    refused(&mut x, Missing::LayerAbsent(DEFS_LAYER), B, RECORD_PARTICLES);
+
+    // 3. Preload RainbowBeam too -> SpawnPickupParticles activates with RainbowBeam instead of PickupParticles!
+    x.vm.defs.ensure_loaded(&mut x.vm.space, rainbow_beam).unwrap();
+    x.call().unwrap();
+    let c = x.component();
+    assert_eq!(x.get(c, "Template"), Value::Object(Some(rainbow_beam)), "uses RainbowRarityLocatorStickOverride");
+
+    // 4. Null RainbowRarityLocatorStickOverride -> falls back to this.PickupParticles.
+    x.set(c, "bNeedsReattach", Value::Bool(false));
+    x.set(anemone, "RainbowRarityLocatorStickOverride", Value::Object(None));
+    x.call().unwrap();
+    assert_eq!(x.get(c, "Template"), Value::Object(Some(x.template)), "falls back when override is None");
+}
+
+/// Sol r1 Finding 3: `SpawnPickupParticles` with `PickupParticles == None` uses the shared `Actor.DetachComponent`
+/// contract (`preflight_actor_detach`):
+/// 1. When `comp` is NOT in `pickup.Components` (even if owned by another actor `other`), `other.Components`,
+///    `comp.Owner`, and `comp.bAttached` stay untouched and only `pickup.PickupParticleComponent` clears to `None`.
+/// 2. When `comp` IS in `pickup.Components` and `bAttached == true` OR `Scene != 0`, refuses write-free with
+///    `LayerAbsent(ACTOR_DETACH_ATTACHED, SCENE_DETACH_LAYER)`.
+/// 3. When `comp` IS in `pickup.Components` and `!bAttached && is_zero(Scene)`, checks borrowed `SceneLayer`
+///    write-free before detaching `comp` from `pickup.Components`, clearing `Owner`/`Scene`/`PickupParticleComponent`,
+///    and forgetting `comp` from `SceneLayer`.
+#[test]
+fn destroy_pickup_particles_checks_scene_borrow_and_detaches_other_owner() {
+    // 1. Absent from `pickup.Components`: unrelated `other` owner is left completely untouched.
+    let mut x = slice();
+    let comp = x.held();
+    let other = make(&mut x.vm, "WillowGame.WillowPickup");
+    let sibling = make(&mut x.vm, COMPONENT_CLASS);
+    x.set(x.pickup, "PickupParticles", Value::Object(None));
+    x.set(x.pickup, "PickupParticleComponent", Value::Object(Some(comp)));
+    x.set(x.pickup, "Components", Value::array(Vec::new()));
+    x.set(other, "Components", Value::array(vec![Value::Object(Some(comp)), Value::Object(Some(sibling))]));
+    x.set(comp, "bAttached", Value::Bool(true));
+    x.set(comp, "Owner", Value::Object(Some(other)));
+    x.call().unwrap();
+    assert_eq!(x.get(x.pickup, "PickupParticleComponent"), Value::Object(None));
+    assert_eq!(
+        x.get(other, "Components"),
+        Value::array(vec![Value::Object(Some(comp)), Value::Object(Some(sibling))]),
+        "absent component must leave unrelated owner untouched"
+    );
+    assert_eq!(x.get(comp, "Owner"), Value::Object(Some(other)));
+    assert_eq!(x.get(comp, "bAttached"), Value::Bool(true));
+
+    // 2. Present in `pickup.Components` with `bAttached == true` OR non-zero `Scene` -> refuses write-free!
+    for case in ["attached", "nonzero_scene"] {
+        let mut x = slice();
+        let comp = x.held();
+        x.set(x.pickup, "PickupParticles", Value::Object(None));
+        x.set(x.pickup, "PickupParticleComponent", Value::Object(Some(comp)));
+        x.set(x.pickup, "Components", Value::array(vec![Value::Object(Some(comp))]));
+        x.set(comp, "Owner", Value::Object(Some(x.pickup)));
+        if case == "attached" {
+            x.set(comp, "bAttached", Value::Bool(true));
+        } else {
+            let mut scene = x.get(comp, "Scene");
+            if let Some(sv) = scene.struct_mut() {
+                sv.fields[0] = Value::Int(7);
+            }
+            x.set(comp, "Scene", scene);
+        }
+        let w0 = x.vm.space.heap.committed_writes();
+        match x.call() {
+            Err(VmError::NotYet(n)) => assert_eq!(
+                (n.missing, &*n.what),
+                (Missing::LayerAbsent(super::super::SCENE_DETACH_LAYER), super::super::ACTOR_DETACH_ATTACHED),
+                "{case}: {n:?}"
+            ),
+            other => panic!("{case}: expected SCENE_DETACH_LAYER refusal, got {other:?}"),
+        }
+        assert_eq!(x.vm.space.heap.committed_writes(), w0, "{case}: refusal must be write-free");
+        assert_eq!(x.get(x.pickup, "PickupParticleComponent"), Value::Object(Some(comp)));
+        assert_eq!(x.get(x.pickup, "Components"), Value::array(vec![Value::Object(Some(comp))]));
+    }
+
+    // 3. Present in `pickup.Components` with `!bAttached && is_zero(Scene)`: borrowed SceneLayer fails write-free,
+    //    then once unborrowed detaches from `pickup.Components`, clears `Owner`/`PickupParticleComponent`, and forgets.
+    let mut x = slice();
+    let comp = x.held();
+    x.set(x.pickup, "PickupParticles", Value::Object(None));
+    x.set(x.pickup, "PickupParticleComponent", Value::Object(Some(comp)));
+    x.set(x.pickup, "Components", Value::array(vec![Value::Object(Some(comp))]));
+    x.set(comp, "bAttached", Value::Bool(false));
+    x.set(comp, "Owner", Value::Object(Some(x.pickup)));
+    ow_world::actors::publish_attach(&mut x.vm, comp, x.pickup).unwrap();
+
+    let w0 = x.vm.space.heap.committed_writes();
+    {
+        let layer = x.vm.service::<ow_world::actors::SceneLayer>().unwrap();
+        let _hold = layer.borrow();
+        let err = super::spawn_pickup_particles(&mut x.vm, x.pickup).unwrap_err();
+        assert!(matches!(err, VmError::ServiceBorrowed("SceneLayer")), "{err:?}");
+    }
+    assert_eq!(x.vm.space.heap.committed_writes(), w0, "borrowed SceneLayer must write nothing");
+    assert_eq!(x.get(x.pickup, "PickupParticleComponent"), Value::Object(Some(comp)));
+
+    x.call().unwrap();
+    assert_eq!(x.get(x.pickup, "PickupParticleComponent"), Value::Object(None));
+    assert_eq!(x.get(x.pickup, "Components"), Value::array(Vec::new()));
+    assert_eq!(x.get(comp, "Owner"), Value::Object(None));
+    assert_eq!(x.vm.service::<ow_world::actors::SceneLayer>().unwrap().borrow().recorded_owner(comp), None);
+}
+
+/// Pre-Sol fixes on `RARITY_Rainbow` Anemone lookup:
+/// 1. Skipped `RainbowRarityLocatorStickOverride` tag (`DefStore::is_skipped`) refuses write-free as `NotRead`;
+/// 2. Failed load (`Entry::Failed`) on `ItemSetDef_Anemone` surfaces the `DefError` rather than `LayerAbsent`.
+#[test]
+fn rainbow_rarity_refuses_skipped_override_and_failed_anemone_load() {
+    fn anemone_with_body(body: impl FnOnce(&mut ScriptToy, i32) -> Vec<u8>) -> Vec<u8> {
+        let mut t = ScriptToy::with_imports(&IMPORTS);
+        let engine = t.p.add_import("Core", "Package", 0, "Engine");
+        let object = t.p.add_import("Core", "Class", engine, "Object");
+        let system = t.p.add_import("Core", "Class", engine, "ParticleSystem");
+        let item_set = t.class("DownloadableItemSetDefinition", object);
+        t.prop("Object", item_set, "RainbowRarityLocatorStickOverride", 0, system);
+        let def = body(&mut t, item_set);
+        t.p.add_export(item_set, "ItemSetDef_Anemone", def);
+        t.build()
+    }
+
+    let make_fx = |a: Vec<u8>| -> Fx {
+        let dir = std::env::temp_dir().join(format!(
+            "ow-inventory-pickup-particles-anemone-edge-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (e, g, w) = (engine(), gearbox(), willow_game());
+        let files = [
+            ("Engine.upk", e.as_slice()),
+            ("GearboxFramework.upk", g.as_slice()),
+            ("WillowGame.upk", w.as_slice()),
+            ("GD_AnemonePackageDef.upk", a.as_slice()),
+        ];
+        let defs = DefStore::from_synthetic(&dir, &files, IdentityPolicy::FirstInScanOrder, ParityMode::Off).unwrap();
+        let mut vm = Vm::new(ObjectSpace::new(), defs, Rc::new(AttributeSystem::new_empty()), ParityMode::Off)
+            .with_stub_policy(StubPolicy::refuse_all());
+        for c in ["Engine.ParticleSystemComponent", "WillowGame.WillowPickup", "WillowGame.GlobalsDefinition"] {
+            vm.find_class(c).unwrap();
+        }
+        register(&mut vm).unwrap();
+        add_empty_scene(&mut vm).unwrap();
+        add_particle_engine_flags(&mut vm, ParticleEngineFlags::SLICE).unwrap();
+        vm.add_service(WorldTimeQuery(|_| Ok(None))).unwrap();
+        let class = vm.find_class(COMPONENT_CLASS).unwrap();
+        let defaults = vm.defs.class_default(&mut vm.space, COMPONENT_CLASS).unwrap();
+        add_particle_preload(&mut vm, ParticlePreload { class, defaults }).unwrap();
+        let holder = vm.defs.find(&mut vm.space, &ObjectPath::parse("Engine.ToyHolderObject").unwrap()).unwrap().unwrap();
+        let Value::Object(Some(unloaded)) = get(&vm, holder, "Target") else { panic!() };
+        let template = make(&mut vm, "Engine.ParticleSystem");
+        let pickup = make(&mut vm, "WillowGame.WillowPickup");
+        set(&mut vm, pickup, "PickupParticles", Value::Object(Some(template)));
+        set(&mut vm, pickup, "InventoryRarityLevel", Value::Int(12));
+        let definition = make(&mut vm, "WillowGame.WeaponTypeDefinition");
+        let weapon = make(&mut vm, "WillowGame.WillowWeapon");
+        let data = with(&vm, &get(&vm, weapon, "DefinitionData"), &[("WeaponTypeDefinition", Value::Object(Some(definition)))]);
+        set(&mut vm, weapon, "DefinitionData", data);
+        set(&mut vm, pickup, "Inventory", Value::Object(Some(weapon)));
+        let globals = make(&mut vm, "WillowGame.WillowGlobals");
+        let gd = make(&mut vm, "WillowGame.GlobalsDefinition");
+        set(&mut vm, globals, "TheGlobalsDefinition", Value::Object(Some(gd)));
+        let q = ow_world::query::install(&mut vm).unwrap();
+        q.borrow_mut().set_globals(globals);
+        let mut x = Fx { vm, dir, pickup, template, unloaded, defaults, gd, globals, definition };
+        x.bands(&[(0, 9, 2), (10, 19, 1)]);
+        x
+    };
+
+    // 1. Skipped `RainbowRarityLocatorStickOverride` tag (int tag for object property) -> NotRead, 0 writes.
+    let skipped_pkg = anemone_with_body(|t, _| {
+        let mut def = ints(&[0]);
+        def.extend(t.p.int_tag("RainbowRarityLocatorStickOverride", 7));
+        def.extend_from_slice(&t.none);
+        def
+    });
+    let mut x = make_fx(skipped_pkg);
+    let anemone_path = ObjectPath::parse("GD_AnemonePackageDef.ItemSetDef_Anemone").unwrap();
+    let anemone = x.vm.defs.find(&mut x.vm.space, &anemone_path).unwrap().unwrap();
+    let prop = x.vm.space.prop(x.vm.space.heap.get(anemone).unwrap().class, "RainbowRarityLocatorStickOverride").unwrap();
+    assert!(x.vm.defs.is_skipped(&x.vm.space, anemone, prop), "store marked property skipped");
+    let w0 = x.vm.space.heap.committed_writes();
+    match x.call() {
+        Err(VmError::NotYet(n)) => {
+            assert_eq!(n.missing, Missing::NotRead, "{n}");
+            assert!(n.what.contains("RainbowRarityLocatorStickOverride"), "{n}");
+        }
+        other => panic!("expected NotRead for skipped override, got {other:?}"),
+    }
+    assert_eq!(x.vm.space.heap.committed_writes(), w0);
+
+    // 2. Failed load (`Entry::Failed`) on `ItemSetDef_Anemone` (truncated export) -> surfaces DefError, not LayerAbsent.
+    let failed_pkg = anemone_with_body(|_, _| vec![0u8; 2]);
+    let mut x = make_fx(failed_pkg);
+    assert!(x.vm.defs.find(&mut x.vm.space, &anemone_path).is_err(), "truncated export fails load");
+    assert!(x.vm.defs.failed_error_at(&x.vm.space, &anemone_path).is_some(), "Entry::Failed recorded");
+    let w0 = x.vm.space.heap.committed_writes();
+    match x.call() {
+        Err(VmError::Def(_)) => {}
+        other => panic!("expected VmError::Def for Entry::Failed Anemone, got {other:?}"),
+    }
+    assert_eq!(x.vm.space.heap.committed_writes(), w0);
+}
+
+/// Sol r2 Finding 4 (M3): `preflight_actor_detach` preserves L5's short-slot residency check (`slots.len() <
+/// layout.slot_count()`), refusing a slot-short component in `Components` write-free with `LayerAbsent(DEFS_LAYER)`
+/// instead of hitting a heap read error (`HeapError::SlotMissing`).
+#[test]
+fn sol_r2_preflight_actor_detach_refuses_slot_short_component_write_free() {
+    let mut x = slice();
+    let short_comp = make(&mut x.vm, COMPONENT_CLASS);
+    x.vm.space.heap.get_mut(short_comp).unwrap().slots.clear();
+    x.set(x.pickup, "PickupParticles", Value::Object(None));
+    x.set(x.pickup, "PickupParticleComponent", Value::Object(Some(short_comp)));
+    x.set(x.pickup, "Components", Value::array(vec![Value::Object(Some(short_comp))]));
+
+    let w0 = x.vm.space.heap.committed_writes();
+    match x.call() {
+        Err(VmError::NotYet(n)) => assert_eq!(n.missing, Missing::LayerAbsent(DEFS_LAYER), "{n:?}"),
+        other => panic!("expected LayerAbsent(DEFS_LAYER) for slot-short component, got {other:?}"),
+    }
+    assert_eq!(x.vm.space.heap.committed_writes(), w0, "refusal must be write-free");
+    assert_eq!(x.get(x.pickup, "PickupParticleComponent"), Value::Object(Some(short_comp)));
+    assert_eq!(x.get(x.pickup, "Components"), Value::array(vec![Value::Object(Some(short_comp))]));
 }

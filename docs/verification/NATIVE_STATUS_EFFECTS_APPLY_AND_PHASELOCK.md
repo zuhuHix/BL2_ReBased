@@ -396,6 +396,9 @@ continuing to refuse any unknown future subclass.
    while keeping the unread static socket `FName` lookup refused (`NotRead`) whenever both `Mesh` and `BodyClass` are
    non-None.
 3. **Unread items left intentionally out of scope:** the static cached socket `FName` global read by `WillowPawn`'s
-   LOS aim point when `Mesh` and `BodyClass` are both non-None; `Vehicle` virtual auto-aim checks when
-   `DrivenVehicle` is non-None; inter-actor status spreading (`SpreadCap` / `SpreadRadius` neighbor walk); and
+   LOS aim point when `Mesh` and `BodyClass` are both non-None *(read since in
+   [NATIVE_PHASELOCK_TARGET_AND_ACTOR_TRACE_GAPS.md](NATIVE_PHASELOCK_TARGET_AND_ACTOR_TRACE_GAPS.md) section 2.5,
+   decision `2026-12-05-78`)*; `Vehicle` virtual auto-aim checks when `DrivenVehicle` is non-None *(read since in
+   [NATIVE_PHASELOCK_TARGET_AND_ACTOR_TRACE_GAPS.md](NATIVE_PHASELOCK_TARGET_AND_ACTOR_TRACE_GAPS.md) section 2.3,
+   decision `2026-12-05-78`)*; inter-actor status spreading (`SpreadCap` / `SpreadRadius` neighbor walk); and
    `OwnerTarget.ReactToPrimaryStatusEffect` receiver overrides.

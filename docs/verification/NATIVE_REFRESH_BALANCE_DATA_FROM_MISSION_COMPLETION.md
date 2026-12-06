@@ -156,6 +156,12 @@ section 4).
 3. **UNVERIFIED:** a None `Region` in a matching override resets the first record with a None `RegionDef` for that
    playthrough (the routine compares identities and does not test for None).
 
+**Read since (2026-12-05, decision `2026-12-05-105`):** [NATIVE_MISSION_AND_EQUIP_GAPS.md](NATIVE_MISSION_AND_EQUIP_GAPS.md)
+section 2 settles open question 2 (the 9-package census shows `WillowPendingLevelPlayerController` is the only
+`WillowPlayerController` subclass and is pure UnrealScript inheriting the same current-playthrough virtual) and confirms
+that a negative playthrough index passes the signed length test and trips the dynamic array's bounds assertion (all `UNVERIFIED`
+in the running game).
+
 ## Live checks that would confirm the rules (bl-sdk, the RTSE way; none run, no session granted)
 
 1. Before and after turning in the Fire mission on a fresh first playthrough, read `PC.RegionGameStages`. Expect it

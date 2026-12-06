@@ -151,6 +151,7 @@ The exec only calls the pawn's virtual:
 - every object read must be resident (the body classes, the stance, the current stance, the archetype), else
   `NotYet { NotRead }`;
 - the rotation branch, when it would run: `NotYet { NotRead }` ("the controller's rotation set");
+- **Read since (2026-12-05, decision `2026-12-05-90`):** [NATIVE_STANCE_AND_DEATH_TOSS_GAPS.md](NATIVE_STANCE_AND_DEATH_TOSS_GAPS.md) section 2 closes the aim-disable rotation branch (`Pawn.DesiredRotation = Pawn.Rotation` followed by `Controller.SetRotation(Pawn.Rotation)`, preserving all landed `Actor.SetRotation` guards) and reclassifies residency, missing CDO, and cross-crate consumer stops from `NotRead` to `LayerAbsent` (UNVERIFIED in game).
 - the event firings by the kernel rule, with its own refusals. An event on a provider the consumer has not registered
   answers **nothing**, with no write (the hub's ruling; UNVERIFIED, by fit);
 - the node lookup and `SetSkelControlActive` by the rules above, planned before the first write.
