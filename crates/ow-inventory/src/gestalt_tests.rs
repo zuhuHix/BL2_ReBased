@@ -869,3 +869,149 @@ fn non_scalar_and_wrong_declared_kind_fields_are_script_errors() {
     assert!(complete(&x.vm, &Value::array(vec![]), &PropKind::Array(Box::new(PropKind::Int)), 1));
     assert!(!complete(&x.vm, &Value::array(vec![]), &PropKind::Array(Box::new(PropKind::Int)), 2));
 }
+
+/// Pre-Sol hardening: direct and inherited skipped decode tags refuse write-free with `NotRead` via
+/// `DefStore::is_skipped_or_inherited`, and unloaded class stubs refuse with `NotPorted` in `is_component`.
+#[test]
+fn skipped_decode_tags_and_unloaded_component_stub_refuse_write_free() {
+    let dir = std::env::temp_dir().join(format!(
+        "ow-gestalt-skip-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let engine = {
+        let mut t = ScriptToy::with_imports(&[
+            "Class",
+            "ScriptStruct",
+            "BoolProperty",
+            "NameProperty",
+            "ObjectProperty",
+            "StructProperty",
+            "IntProperty",
+        ]);
+        let object = t.class("Object", 0);
+        let gd = t.p.add_export_with(Export::new(t.import("ScriptStruct"), "GestaltMeshData", vec![0u8; 16]));
+        t.prop("Int", gd, "Dummy", 0, 0);
+        let smc = t.class("SkeletalMeshComponent", object);
+        t.prop("Struct", smc, "GestaltData", 0, gd);
+
+        let wtype = t.class("WeaponTypeDefinition", object);
+        t.prop("Object", wtype, "GestaltMesh", 0, object);
+
+        let part = t.class("WeaponPartDefinition", object);
+        t.prop("Bool", part, "bIsGestaltMode", 0, 0);
+        t.prop("Object", part, "NongestaltSkeletalMesh", 0, object);
+        t.prop("Name", part, "GestaltModeSkeletalMeshName", 0, 0);
+        t.prop("Name", part, "AdditionalGestaltModeSkeletalMeshNames", 0, 0);
+
+        let data_st = t.p.add_export_with(Export::new(t.import("ScriptStruct"), "WeaponDefinitionData", vec![0u8; 16]));
+        t.prop("Object", data_st, "WeaponTypeDefinition", 0, object);
+        for slot in &WEAPON_ALL_PARTS[..WEAPON_ALL_PARTS.len() - 2] {
+            t.prop("Object", data_st, slot, 0, object);
+        }
+        t.prop("Struct", wtype, "DummyData", 0, data_st);
+
+        // 1. Direct skip: WeaponTypeDefinition with malformed GestaltMesh tag (defaults to None -> would take non-gestalt).
+        let mut body_ty = ints(&[0]);
+        body_ty.extend(t.p.tag("GestaltMesh", "ObjectProperty", &[0x01]));
+        body_ty.extend_from_slice(&t.none);
+        t.p.add_export(wtype, "Type_SkippedGestaltMesh", body_ty);
+
+        // Clean WeaponTypeDefinition (GestaltMesh = None -> non-gestalt path reaches part walk).
+        let mut body_clean_ty = ints(&[0]);
+        body_clean_ty.extend_from_slice(&t.none);
+        t.p.add_export(wtype, "Type_Clean", body_clean_ty);
+
+        // 2. Inherited archetype skip: base part has malformed bIsGestaltMode tag, derived part inherits it.
+        let mut body_part_base = ints(&[0]);
+        body_part_base.extend(t.p.tag("bIsGestaltMode", "ObjectProperty", &[0x01]));
+        body_part_base.extend_from_slice(&t.none);
+        let base_part_idx = t.p.add_export(part, "Part_SkippedGestaltMode", body_part_base);
+        let mut body_part_child = ints(&[0]);
+        body_part_child.extend_from_slice(&t.none);
+        let mut exp_part_child = Export::new(part, "Part_InheritedSkippedGestaltMode", body_part_child);
+        exp_part_child.archetype = base_part_idx;
+        t.p.add_export_with(exp_part_child);
+
+        // 3. Direct skip on SkeletalMeshComponent.GestaltData.
+        let mut body_comp_skip = ints(&[0]);
+        body_comp_skip.extend(t.p.tag("GestaltData", "ObjectProperty", &[0x01]));
+        body_comp_skip.extend_from_slice(&t.none);
+        t.p.add_export(smc, "Comp_SkippedGestaltData", body_comp_skip);
+
+        let mut body_comp_clean = ints(&[0]);
+        body_comp_clean.extend_from_slice(&t.none);
+        t.p.add_export(smc, "Comp_Clean", body_comp_clean);
+
+        t.build()
+    };
+
+    let defs = DefStore::from_synthetic(
+        &dir,
+        &[("Engine.upk", engine.as_slice())],
+        IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+    )
+    .unwrap();
+    let mut vm = Vm::new(ObjectSpace::new(), defs, Rc::new(AttributeSystem::new_empty()), ParityMode::Off);
+    let _ = vm.find_class("Engine.SkeletalMeshComponent").unwrap();
+    let _ = vm.find_class("Engine.WeaponTypeDefinition").unwrap();
+    let _ = vm.find_class("Engine.WeaponPartDefinition").unwrap();
+
+    let ty_skip = vm.defs.find(&mut vm.space, &ObjectPath::parse("Engine.Type_SkippedGestaltMesh").unwrap()).unwrap().unwrap();
+    let ty_clean = vm.defs.find(&mut vm.space, &ObjectPath::parse("Engine.Type_Clean").unwrap()).unwrap().unwrap();
+    let part_inh = vm.defs.find(&mut vm.space, &ObjectPath::parse("Engine.Part_InheritedSkippedGestaltMode").unwrap()).unwrap().unwrap();
+    let comp_skip = vm.defs.find(&mut vm.space, &ObjectPath::parse("Engine.Comp_SkippedGestaltData").unwrap()).unwrap().unwrap();
+    let comp_clean = vm.defs.find(&mut vm.space, &ObjectPath::parse("Engine.Comp_Clean").unwrap()).unwrap().unwrap();
+
+    let data_ty = vm.space.classes.struct_by_path("Engine.WeaponDefinitionData").unwrap();
+    let make_data = |vm: &Vm, ty: ObjRef, body: Option<ObjRef>| -> Value {
+        let mut v = vm.space.classes.zero_value(&PropKind::Struct(data_ty));
+        let layout = vm.space.classes.struct_layout(data_ty).unwrap();
+        let sv = v.struct_mut().unwrap();
+        let (ti, _) = layout.field(vm.space.names.find("WeaponTypeDefinition").unwrap()).unwrap();
+        sv.fields[ti as usize] = Value::Object(Some(ty));
+        if let Some(b) = body {
+            let (bi, _) = layout.field(vm.space.names.find("BodyPartDefinition").unwrap()).unwrap();
+            sv.fields[bi as usize] = Value::Object(Some(b));
+        }
+        v
+    };
+
+    // 1. Direct skipped GestaltMesh refuses write-free with NotRead.
+    let d1 = make_data(&vm, ty_skip, None);
+    let n1 = not_yet(quiet(&mut vm, |vm| build_composite_mesh(vm, None, &d1)));
+    assert_eq!(n1.missing, Missing::NotRead, "{n1:?}");
+    assert!(n1.what.contains("GestaltMesh"), "{n1:?}");
+
+    // 2. Inherited skipped bIsGestaltMode refuses write-free with NotRead.
+    let d2 = make_data(&vm, ty_clean, Some(part_inh));
+    let n2 = not_yet(quiet(&mut vm, |vm| build_composite_mesh(vm, None, &d2)));
+    assert_eq!(n2.missing, Missing::NotRead, "{n2:?}");
+    assert!(n2.what.contains("bIsGestaltMode"), "{n2:?}");
+
+    // 3. Direct skipped GestaltData refuses write-free with NotRead in InitGestaltMeshDataFromOther.
+    let n3 = not_yet(quiet(&mut vm, |vm| init_gestalt_mesh_data(vm, Some(comp_clean), Some(comp_skip))));
+    assert_eq!(n3.missing, Missing::NotRead, "{n3:?}");
+    assert!(n3.what.contains("GestaltData"), "{n3:?}");
+
+    // 4. Unloaded/undefined component class stub in is_component refuses write-free with NotPorted.
+    let mut x = fx();
+    let stub_cls = x.vm.space.classes.declare("Test.UnloadedSkeletalSub").unwrap();
+    let obj_cls = x.vm.space.classes.by_path("Engine.Object").unwrap();
+    let stub_comp = x
+        .vm
+        .space
+        .alloc_stand_in(obj_cls, "StubComp", ow_object::heap::Origin::Resource { package: 0, index: 1 })
+        .unwrap();
+    x.vm.space.heap.get_mut(stub_comp).unwrap().class = stub_cls;
+    let ty = x.gestalt_type();
+    let d4 = x.data(vec![("WeaponTypeDefinition", some(ty))]);
+    let n4 = not_yet(quiet(&mut x.vm, |vm| build_composite_mesh(vm, Some(stub_comp), &d4)));
+    assert_eq!(n4.missing, Missing::NotPorted, "{n4:?}");
+    assert!(n4.what.contains("not loaded"), "{n4:?}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

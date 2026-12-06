@@ -33,6 +33,11 @@ Close all 8 remaining `NotRead` paths in `crates/ow-inventory/src/gestalt.rs` (a
 4. **Scalar and dimension hardening:** Enforce `array_dim == 1` and declared `PropKind` on scalar field reads in
    `gestalt.rs` (`scalar_of`, `object_field`, `bool_field`, `name_field`) and enforce `dim == 1` uniformly across
    structs, arrays, and primitives in `complete(...)`.
+5. **Pre-Sol skip & class-stub guards:** Guard `gestalt.rs` (`scalar_of`, `names_field`) and `gestalt_data.rs`
+   (`held_whole` `GestaltData`, `plan_fill` definition arrays after `arrays_decoded`) with
+   `DefStore::is_skipped_or_inherited`, refusing direct, nested-struct, and inherited CDO/archetype skipped tags
+   write-free with typed `NotYet { NotRead }` instead of silently reading default values; refuse unloaded/undefined
+   class stubs in `is_component` with `NotYet { NotPorted }`.
 
 ### Verification Status
 
@@ -41,5 +46,5 @@ Close all 8 remaining `NotRead` paths in `crates/ow-inventory/src/gestalt.rs` (a
   `NATIVE_GESTALT_AND_ACTOR_TAKE_GAPS.md` section 2 and has not been confirmed in a live bl-sdk session.
 - **Automated tests:** Synthetic unit tests in `crates/ow-inventory/src/gestalt_tests.rs` and
   `crates/ow-inventory/src/gestalt_data_tests.rs` verify all 8 reclassified `NotPorted` paths (write-free, load-free,
-  draw-free), self-copy no-op, scalar/`array_dim == 1` script errors, `0` remaining `NotRead` in `gestalt.rs` and
-  `gestalt_data.rs`, and full workspace build and tests.
+  draw-free), self-copy no-op, scalar/`array_dim == 1` script errors, direct and inherited skipped-decode `NotRead`
+  guards, unloaded class-stub `NotPorted` refusal, and `ow-inventory`/`ow-cli` tests.

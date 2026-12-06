@@ -186,11 +186,18 @@ pub fn held_whole(vm: &Vm, o: ObjRef, native: Native) -> Result<(), VmError> {
         };
         return Err(e.into());
     }
-    let (what, text) = match native {
-        Native::Build => (BUILD, BUILD_MISMATCH),
-        Native::Init => (INIT, INIT_MISMATCH),
+    let (what, text, record) = match native {
+        Native::Build => (BUILD, BUILD_MISMATCH, crate::gestalt::BUILD_RECORD),
+        Native::Init => (INIT, INIT_MISMATCH, INIT_RECORD),
     };
     let p = vm.space.prop(x.class, "GestaltData").ok_or_else(|| bad(what, text))?;
+    if vm.defs.is_skipped_or_inherited(&vm.space, o, p) {
+        return Err(NotYet::not_read(
+            format!("{what}: GestaltData was skipped on decode (tainted default)"),
+            record,
+        )
+        .into());
+    }
     let decl = vm.space.classes.decl(p).ok_or_else(|| bad(what, text))?;
     if crate::gestalt::complete(vm, vm.space.read(o, PropAddr::scalar(p))?, &decl.kind, decl.array_dim) {
         Ok(())
@@ -472,6 +479,18 @@ pub fn plan_fill(vm: &Vm, c: ObjRef, g: ObjRef, names: &[NameId]) -> Result<Slot
     }
     if !arrays_decoded(vm, g)? {
         return Err(NotYet::not_ported(ARRAYS_NOT_DECODED, DATA_RECORD).into());
+    }
+    for (name, _) in &DEFINITION {
+        let g_class = vm.space.heap.get(g)?.class;
+        if let Some(dp) = vm.space.prop(g_class, name)
+            && vm.defs.is_skipped_or_inherited(&vm.space, g, dp)
+        {
+            return Err(NotYet::not_read(
+                format!("{BUILD}: {name} was skipped on decode (tainted default)"),
+                DATA_RECORD,
+            )
+            .into());
+        }
     }
     let current = vm.space.read(c, PropAddr::scalar(p))?.clone();
     let value = fill_value(vm, &current, g, names)?;

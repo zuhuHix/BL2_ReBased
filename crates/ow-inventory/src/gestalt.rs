@@ -128,6 +128,24 @@ fn declared(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<(ow_object::id
     Ok((p, d.kind.clone(), d.array_dim))
 }
 
+fn require_not_skipped(
+    vm: &Vm,
+    o: ObjRef,
+    p: ow_object::ids::PropId,
+    name: &str,
+    what: &str,
+    record: &'static str,
+) -> Result<(), VmError> {
+    if vm.defs.is_skipped_or_inherited(&vm.space, o, p) {
+        return Err(NotYet::not_read(
+            format!("{what}: {name} was skipped on decode (tainted default)"),
+            record,
+        )
+        .into());
+    }
+    Ok(())
+}
+
 /// `o`'s scalar property `name` (`array_dim == 1`) with a declared kind accepted by `ok`.
 fn scalar_of(
     vm: &Vm,
@@ -138,6 +156,7 @@ fn scalar_of(
     what: &str,
 ) -> Result<Value, VmError> {
     let (p, kind, dim) = declared(vm, o, name, what)?;
+    require_not_skipped(vm, o, p, name, what, BUILD_RECORD)?;
     if dim != 1 {
         return Err(bad(what, format!("{name} is a static array (dimension {dim}), not {want}")));
     }
@@ -174,6 +193,7 @@ fn name_value(v: &Value, name: &str, what: &str) -> Result<NameId, VmError> {
 /// Every element of `o`'s static name array `name` (declared as names, else a data error).
 fn names_field(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<Vec<NameId>, VmError> {
     let (p, kind, dim) = declared(vm, o, name, what)?;
+    require_not_skipped(vm, o, p, name, what, BUILD_RECORD)?;
     if kind != PropKind::Name {
         return Err(bad(what, format!("{name} is declared as {kind:?}, not names")));
     }
@@ -212,15 +232,37 @@ fn resident(vm: &Vm, o: ObjRef, text: &'static str, record: &'static str) -> Res
     Ok(())
 }
 
-/// `o`'s class is a `SkeletalMeshComponent`, else a data error.
+/// `o`'s class is a `SkeletalMeshComponent`, else a data error (refuses unloaded/undefined class stubs with
+/// `NotPorted` so an unloaded subclass is never misclassified).
 fn is_component(vm: &Vm, o: ObjRef, role: &str, what: &str) -> Result<(), VmError> {
     let class = vm.space.heap.get(o)?.class;
-    let ok = vm.space.classes.by_path(COMPONENT_CLASS).is_some_and(|c| vm.space.classes.is_child_of(class, c));
-    if ok {
-        Ok(())
-    } else {
-        Err(bad(what, format!("{role} is a {}, not a {COMPONENT_CLASS}", ow_attr::eval::class_path(&vm.space, o))))
+    let mut cur = Some(class);
+    let mut steps = 0usize;
+    while let Some(c) = cur {
+        steps += 1;
+        if steps > 256 {
+            return Err(bad(what, format!("{role} has a cyclic class inheritance chain")));
+        }
+        let Some(layout) = vm.space.classes.get_layout(c) else {
+            return Err(NotYet::not_ported(
+                format!("{what}: {role}'s class {c:?} is not loaded (a load is a write)"),
+                GAPS_RECORD,
+            )
+            .into());
+        };
+        if layout.path().as_str().eq_ignore_ascii_case(COMPONENT_CLASS) {
+            return Ok(());
+        }
+        if !layout.is_defined() {
+            return Err(NotYet::not_ported(
+                format!("{what}: {role}'s class {} is not loaded (a load is a write)", layout.path().as_str()),
+                GAPS_RECORD,
+            )
+            .into());
+        }
+        cur = layout.super_class();
     }
+    Err(bad(what, format!("{role} is a {}, not a {COMPONENT_CLASS}", ow_attr::eval::class_path(&vm.space, o))))
 }
 
 /// `o`'s class declares `GestaltData` as a struct, else a data error.
