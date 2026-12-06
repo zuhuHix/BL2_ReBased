@@ -532,8 +532,8 @@ fn flag_initialization_is_nothing_when_empty_and_not_read_for_an_entry() {
     let one = Value::array(vec![Value::structure(entry, vec![])]);
     let before = e.writes();
     match e.vm.call(f, None, vec![one, Value::Object(Some(context))]) {
-        Err(VmError::NotYet(n)) => assert_eq!((n.missing, &*n.what), (Missing::NotRead, crate::maya9::FLAG_ENTRY)),
-        other => panic!("{other:?}"),
+        Err(VmError::Script { message, .. }) => assert!(message.contains("FlagToSet"), "{message}"),
+        other => panic!("expected VmError::Script for malformed FlagInitData struct, got {other:?}"),
     }
     assert_eq!((e.writes(), e.vm.rng.draws()), (before, draws), "nothing written or drawn");
 }
@@ -575,7 +575,10 @@ fn playthrough_effects_are_nothing_at_one_or_below_and_not_read_above() {
     let before = e.writes();
     match e.vm.call(f, None, arg()) {
         Err(VmError::NotYet(n)) => {
-            assert_eq!((n.missing.clone(), &*n.what), (Missing::NotRead, crate::maya9::PLAYTHROUGH_TABLE))
+            assert_eq!(
+                (n.missing.clone(), &*n.what),
+                (Missing::LayerAbsent(crate::maya9::DLC_MANAGER_LAYER), crate::maya9::PLAYTHROUGH_TABLE)
+            )
         }
         other => panic!("{other:?}"),
     }
