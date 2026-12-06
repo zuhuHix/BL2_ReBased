@@ -102,29 +102,28 @@ No fourth implementation exists anywhere in `Borderlands2.exe`.
 Single-line sweep checks delegate directly to the world multi-line sweep check with the single-result trace flag set,
 and return the first hit of the sorted list (or a clear result with `Time = 1.0` and `Actor = None` when empty).
 
-Inside the world multi-line sweep check for `(Start, End, Extent, TraceFlags, SourceActor)`:
-1. **Level BSP pass (when the world trace flag is set):** tests each loaded level's BSP model, keeping the earliest hit
-   (smallest `Time`). When a BSP hit is found at `t_bsp` and world point `HitLocation`:
-   - Records it as slot 0 of a local 64-entry hit array, with `Actor = WorldInfo`.
-   - Computes `dist = |HitLocation - Start|` and `scale = min(1.0, ((dist + 5.0) * t_bsp) / (dist + 0.0001))`.
-   - Shortens the actor-trace endpoint to `Start + (End - Start) * scale`.
-2. **Actor octree pass (when `scale > 1e-8`, the stop-at-any-hit flag did not short-circuit on a BSP hit, actor trace
-   flags are set, and the collision octree is present):**
-   - Runs the collision-octree actor line check over the shortened segment.
-   - Multiplies each returned actor hit's `Time` by `scale` and appends it to the local hit array, stopping once 64
-     total hits are collected.
-3. **Sorting (two-key sweep-hit comparator via an unstable sort):**
-   - Sorts all collected hits (both the optional BSP hit and every actor hit together) with a two-key comparator:
-     1. **Primary key:** `Time` strictly ascending (smaller `Time` comes first).
-     2. **Secondary key (when `Time` values are equal):** `bStartPenetrating` true sorts strictly **before**
-        `bStartPenetrating` false.
-     3. **Tie:** when both `Time` and `bStartPenetrating` are equal, the comparator treats the two hits as equal (`0`).
-   - For reference, `bStartPenetrating` starts false on every hit result and is set to true when a convex sweep begins
-     already penetrating a hull (`Time = 0.0`, `bStartPenetrating = true`). Level BSP sweeps and cylinder line checks
-     leave `bStartPenetrating` false.
-   - Because the engine sorts hits with an unstable library sort, exact ties on `(Time, bStartPenetrating)` with
-     distinct locations or normals depend on octree traversal order and sort partitioning (for a two-element list with
-     BSP first and one actor hit second, insertion sort keeps the BSP hit first).
+Behavioral contract for multi-line (and single-line) sweep hit selection (`UNVERIFIED` in game):
+
+- **Inputs:** sweep segment `(Start, End)`, box `Extent`, `TraceFlags`, optional `SourceActor`, loaded level BSP models,
+  and the actor collision octree.
+- **Observable results:**
+  - Single-line sweeps return the earliest sorted hit (or a clear result with `Time = 1.0` and `Actor = None` when no
+    hits occur).
+  - **BSP reach shortening:** when the world trace flag is set and a level BSP hit occurs at earliest fraction `t_bsp`
+    and point `HitLocation` (`dist = |HitLocation - Start|`), the BSP hit (`Actor = WorldInfo`, `bStartPenetrating =
+    false`) joins the hit list and actor-octree sweeps only search the shortened segment up to
+    `scale = min(1.0, ((dist + 5.0) * t_bsp) / (dist + 0.0001))` (scaling returned actor hit `Time` values back by
+    `scale`, up to a 64-hit cap, skipped when `scale <= 1e-8` or stop-at-any-hit short-circuits on BSP).
+  - **Hit ordering (two-key comparator across BSP and actor hits together):**
+    - Primary key: `Time` strictly ascending.
+    - Secondary key (equal `Time`): `bStartPenetrating == true` sorts strictly before `bStartPenetrating == false`
+      (convex sweeps starting inside a hull set `Time = 0.0`, `bStartPenetrating = true`; BSP and cylinder sweeps keep
+      `bStartPenetrating = false`).
+    - Equal `(Time, bStartPenetrating)` compares equal (`0`), leaving distinct-hit ties dependent on octree traversal
+      order and unstable sort partitioning.
+- **Side effects and observable ordering constraints:**
+  - Pure spatial read (zero actor mutations); BSP shortening constrains which actor hits can appear in the combined
+    result.
 
 **Off contract for `placement.rs:491` and `trace_filter::choose_sweep_hit`:**
 - Remove the `NotRead` refusal on `BSP_ACTOR_COMPARATOR`: combine the optional BSP hit (with `start_penetrating = false`)
@@ -181,32 +180,30 @@ Earlier notes ([NATIVE_SPAWN_PLACEMENT.md](NATIVE_SPAWN_PLACEMENT.md) section 5 
 step". Reading actor spawn and its callee shows that it is **not relocation**: it is an **actor touch-overlap scan**
 (`FindTouchingActors`), followed immediately by a `bDeleteMe` check:
 
-1. **Gate during actor spawn:** when `bNoCollisionFail` is true and the spawned actor's `bCollideActors` is true (after
-   `PreBeginPlay` and the per-component conditional begin-play loop), actor spawn runs the touch-overlap scan instead
-   of the encroachment check.
-2. **What the touch-overlap scan does:**
-   - Queries `GetBoundingCylinder` on the actor and sets `bZeroExtent` true when both radius and height are `0.0`.
-   - When the world's collision octree exists, runs a collision-octree actor encroachment query at the actor's current
-     `Location` and `Rotation` with trace flags combining pawns, movers, world, volumes, others, world-geometry, and
-     terrain (without the blocking-only or projectile-targets flags).
-   - Loops through every overlapping hit:
-     - skips self (`other == actor`);
-     - skips any `other` whose `Base` chain reaches `actor`;
-     - skips `WorldInfo`;
-     - skips any `other` for which `actor`'s blocking test against `(other, hitComp)` returns true (blocking pairs do
-       not touch here);
-     - when `hitComp` is non-null, skips unless `hitComp.BlockZeroExtent` (when `bZeroExtent` is true) or
-       `hitComp.BlockNonZeroExtent` (when non-zero extent) is set;
-     - computes `HitLocation` (the hit's location if non-zero, else `actor.Location`) and normalized `HitNormal` (the
-       hit's normal if non-zero, else `actor.Location - HitLocation`, falling back to `(0, 0, 1)` when zero);
-     - records `other` in a local new-touching set and begins touch on `actor` with `(other, hitComp, HitLocation,
-       HitNormal)` (appending to `actor.Touching`, notifying Kismet `GeneratedEvents`, and dispatching script
-       `event Touch`; if `other` remains in `actor.Touching`, symmetrically begins touch on `other` with
-       `(actor, sourceComp_or_CollisionComponent, HitLocation, HitNormal)`).
-   - After the overlap loop, walks `actor.Touching` and ends touch (without force) for every non-null entry absent from
-     the new-touching set (dispatching `UnTouch` and removing from both `Touching` arrays).
-3. **Post-call destruction check during actor spawn:** when `actor.bDeleteMe` is set (for instance, because a `Touch`
-   script handler destroyed the actor) and the spawn is not forced, actor spawn returns `None`.
+Behavioral contract for the post-`PreBeginPlay` touch-overlap scan when `bNoCollisionFail` and `bCollideActors` are both
+true (`UNVERIFIED` in game):
+
+- **Inputs:** the spawned actor (`Location`, `Rotation`, `Touching`, `bDeleteMe`, `GetBoundingCylinder` extent where
+  radius and height both `0.0` sets `bZeroExtent`), whether the spawn is forced, and overlapping collision-octree
+  actors (queried with pawn/mover/world/volume/other/world-geometry/terrain flags, without blocking-only or
+  projectile-target flags).
+- **Observable results:**
+  - **Eligible non-blocking overlaps:** excluding self, `WorldInfo`, actors whose `Base` chain reaches `actor`, blocking
+    pairs (`IsBlockedBy == true`), and components failing `BlockZeroExtent` (when `bZeroExtent`) or
+    `BlockNonZeroExtent` (otherwise), each overlapping actor `other` receives symmetric touch registration (`BeginTouch`
+    on `actor` and, if `other` remains in `actor.Touching`, on `other`) with `HitLocation` (hit location if non-zero,
+    else `actor.Location`) and normalized `HitNormal` (hit normal if non-zero, else `actor.Location - HitLocation`,
+    falling back to `(0, 0, 1)`).
+  - **Stale touches:** any non-null entry in `actor.Touching` absent from the new overlap set receives a non-forced
+    `EndTouch` (`UnTouch` + reciprocal `Touching` removal).
+  - **Empty/non-overlapping fast path:** when no eligible actor overlaps and `actor.Touching` is empty, zero writes and
+    zero touch callbacks occur.
+  - **Destruction outcome:** if `actor.bDeleteMe` is set after the scan (e.g. destroyed inside `Touch`) and the spawn is
+    not forced, spawn returns `None`.
+- **Side effects and observable ordering constraints:**
+  - Runs after `PreBeginPlay` and per-component conditional begin-play, instead of the encroachment check; `BeginTouch`
+    callbacks (which may mutate `Touching` or destroy `actor`) precede stale-touch `EndTouch` cleanup, and the
+    `bDeleteMe` spawn-abort check runs afterward.
 
 **Off contract for `placement.rs:838`:**
 - When no other colliding actor in the world overlaps the spawned actor's bounds (including an empty world or a world
@@ -263,21 +260,23 @@ tests, overlap tests, and actor teleport/relocation:
   - `Physics == PHYS_RigidBody` (enum value `10` in `Engine.Actor.EPhysics`);
   - `bCollideAsEncroacher` is true.
 
-Inside world encroachment checking for `(Actor, TestLocation, TestRotation, bTouch)`:
-1. When `Actor.bCollideActors` is false, returns `false` immediately.
-2. Saves `OldLocation = Actor.Location` and `OldRotation = Actor.Rotation`.
-3. **Move block (`MOVE_STEP`):** runs **only when the encroacher predicate is true for `Actor`**:
-   - Captures the actor's pre-move local-to-world transform.
-   - Whenever `Actor.Location` differs from `TestLocation` or `Actor.Rotation` differs from `TestRotation`, writes
-     `TestLocation` and `TestRotation` to `Actor` and calls `ForceUpdateComponents` (collision-only update enabled).
-   - Captures the actor's post-move world-to-local transform (used to compute rotational push deltas for pushed actors).
-4. **For every non-encroacher actor** (`Physics` neither `PHYS_Interpolating` nor `PHYS_RigidBody`, and
-   `bCollideAsEncroacher` false — covering `PHYS_None`, `PHYS_Walking`, `PHYS_Falling`, `PHYS_Flying`,
-   `PHYS_Projectile`, etc.): **the move block is skipped completely**, even when `TestLocation` differs from
-   `Actor.Location` or `TestRotation` differs from `Actor.Rotation`. (Inside the collision-octree encroachment query,
-   the query still shifts the actor's component bounding box by `TestLocation - Actor.Location`, temporarily writes
-   `(TestLocation, TestRotation)` for the query, and unconditionally restores the original `(Location, Rotation)`
-   before returning.)
+Behavioral contract for the `MOVE_STEP` gate in world encroachment checking for `(Actor, TestLocation, TestRotation,
+bTouch)` (`UNVERIFIED` in game):
+
+- **Inputs:** `Actor` (`bCollideActors`, `Physics`, `bCollideAsEncroacher`, `Location`, `Rotation`) and proposed
+  `(TestLocation, TestRotation)`.
+- **Observable results:**
+  - When `Actor.bCollideActors` is false, encroachment checking returns `false` with zero writes.
+  - **Non-encroachers (`IsEncroacher == false`):** the move and collision-only `ForceUpdateComponents` block is skipped
+    completely even when `(TestLocation, TestRotation)` differs from `(Actor.Location, Actor.Rotation)`. (The octree
+    encroachment query still shifts the query box by `TestLocation - Actor.Location` and restores the original
+    `(Location, Rotation)` before returning.)
+  - **Encroachers (`IsEncroacher == true`):** when `TestLocation` or `TestRotation` differs from the saved original
+    transform, updates `Actor.Location`/`Actor.Rotation`, runs collision-only `ForceUpdateComponents`, and captures pre-
+    and post-move transforms for rotational push deltas.
+- **Side effects and observable ordering constraints:**
+  - Original `(OldLocation, OldRotation)` is captured prior to any encroacher move so an `EncroachingOn == true` result
+    can restore the prior transform.
 
 **Off contract for `placement_encroachment.rs:103`:**
 - Evaluate the encroacher predicate from `bCollideActors`, `Physics` (`PHYS_Interpolating` = 7, `PHYS_RigidBody` = 10),
@@ -363,36 +362,30 @@ blocking test for `(actor, Other, HitComp)` exist in `Borderlands2.exe`:
    blocking-mesh flags, interactive-object allegiance, projectile-specific mesh/blocking flags, and a post-spawn
    self-ignore window before delegating to the default `Engine.Actor` blocking test.
 
-### 8.3 Two-pass walk inside world encroachment checking
+### 8.3 Encroachment resolution behavioral contract (`UNVERIFIED` in game)
 
-After the collision-octree actor encroachment query returns the list of overlapping hits (and `bZeroExtent` is computed
-as true when both `GetBoundingCylinder` radius and height equal `0.0`):
-
-1. **Pass 1 (blocking, encroacher push, `EncroachingOn`, `RanInto`):**
-   - For each hit `(other, hitComp)`:
-     - Skips when `other == actor`, when `other.bWorldGeometry` is true, or when `actor` is in `other`'s `Base` chain.
-     - When `hitComp` is non-None, skips unless `hitComp.BlockZeroExtent` (when `bZeroExtent` is true) or
-       `hitComp.BlockNonZeroExtent` (when non-zero extent) is set.
-     - Evaluates `actor`'s blocking test against `(other, hitComp)`. When false, continues to the next hit.
-     - When blocked:
-       - When `actor` is an encroacher, `other` is not an encroacher, and `other.bPushedByEncroachers` is true:
-         attempts to push `other` out of the way (using translation and rotational sweep delta, temporarily clearing
-         `bBlockActors`, retrying a pawn step-up if still overlapping, and moving back if cleared); if still
-         overlapping, proceeds to `EncroachingOn`.
-       - Calls script event **`actor.EncroachingOn(other)`**: when it returns `true`, restores `OldLocation` and
-         `OldRotation`, calls `ForceUpdateComponents`, and returns **`true`** (encroached, causing actor spawn to
-         destroy `actor` and return `None`).
-       - When `EncroachingOn` returns `false`, dispatches script event `actor.RanInto(other)`.
-2. **Middle step (when `bTouch` is true):**
-   - Runs the untouch cleanup pass: walks `actor.Touching` and ends touch (without force) for every entry no longer
-     overlapping `actor`. (No-op when `actor.Touching` is empty.)
-3. **Pass 2 (`BeginTouch` and `EncroachedBy`):**
-   - For each hit `(other, hitComp)` (same filters as Pass 1, plus skipping `other == WorldInfo`):
-     - When `actor`'s blocking test against `(other, hitComp)` is false: if `bTouch` is true, computes `HitLocation`
-       and normalized `HitNormal` and begins touch symmetrically on `actor` and `other`.
-     - When `actor`'s blocking test against `(other, hitComp)` is true: dispatches script event
-       **`other.EncroachedBy(actor)`** (unless `other` is ineligible).
-4. Returns **`false`** (not encroached).
+- **Inputs:** the overlapping actor-hit list from section 8.1, `bZeroExtent` (`true` when `GetBoundingCylinder` radius
+  and height are both `0.0`), `bTouch`, saved `(OldLocation, OldRotation)`, and each candidate hit `(other, hitComp)`.
+- **Observable results:**
+  - **Filtered-out hits:** hits with `other == actor`, `other.bWorldGeometry == true`, `actor` in `other`'s `Base`
+    chain, or `hitComp` failing `BlockZeroExtent` (when `bZeroExtent`) / `BlockNonZeroExtent` (otherwise) are ignored.
+  - **Blocking hits (`IsBlockedBy == true`):**
+    - When `actor` is an encroacher, `other` is not an encroacher, and `other.bPushedByEncroachers` is true, the engine
+      attempts to push `other` clear (using translation/rotational push delta and pawn step-up if needed); only if
+      still overlapping does it proceed to `EncroachingOn`.
+    - `actor.EncroachingOn(other)` decides encroachment: returning `true` aborts the check immediately, restores
+      `(OldLocation, OldRotation)` with `ForceUpdateComponents`, and returns **`true`** (causing actor spawn to
+      destroy `actor` and return `None`); returning `false` dispatches `actor.RanInto(other)` and later notifies
+      `other.EncroachedBy(actor)` (for eligible non-`WorldInfo` `other`).
+  - **Non-blocking hits (`IsBlockedBy == false`, `other != WorldInfo`):** when `bTouch` is true, symmetric `BeginTouch`
+    runs on `actor` and `other` using computed `HitLocation` and normalized `HitNormal`.
+  - **Stale touches:** when `bTouch` is true and no hit aborted via `EncroachingOn`, non-overlapping entries in
+    `actor.Touching` receive non-forced `EndTouch` (no-op when `actor.Touching` is empty).
+  - If no blocking hit caused `EncroachingOn` to return `true`, encroachment checking returns **`false`**.
+- **Side effects and observable ordering constraints:**
+  - Blocking push / `EncroachingOn` / `RanInto` resolution completes across all hits *before* stale-touch `EndTouch`
+    cleanup runs, and stale-touch cleanup completes *before* `BeginTouch` / `EncroachedBy` dispatch runs; an
+    `EncroachingOn == true` abort suppresses all subsequent `EndTouch`, `BeginTouch`, and `EncroachedBy` notifications.
 
 **Off contract for `placement_encroachment.rs:159, 162`:**
 - When `actor_bounds` returns none (line 162): host collision-service capability boundary, reclassifying as
