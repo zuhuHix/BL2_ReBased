@@ -332,12 +332,16 @@ stop is not known.
 
 1. **UNVERIFIED:** every rule above.
 2. **Not read:** what the game's `DynamicCast` to an interface leaves in an interface variable (section 3); the
-   SeqEvent's activation check, the reaction's behaviour and play calls, the region-death impulse, and the censorship
-   query (section 4); the name-fixup list's source (section 5); `NotifyKilledEnemy` past its gates (section 6); the
-   shield
-   stage's controller notification (section 9).
-3. **By fit:** the owner's health pair the hit-region routine reads; the game check in `NotifyKilledEnemy`; the dialog
-   globals field.
+   region-death impulse and the censorship query `ShouldCensorContent()` (section 4 — the `SeqEvent` 6-gate filter and
+   activation contract, reaction `DamageTriggers` / `PlayDamageReaction` / `ReplicateDamageEffect` rules,
+   `RegionDeathBehaviors` null-skipping, `OnRegionDeath`, and 12-class `Controller` damage-number dispatch are now
+   documented in [NATIVE_COMPONENT_ATTACH_AND_HIT_REGION_CAP_GAPS.md](NATIVE_COMPONENT_ATTACH_AND_HIT_REGION_CAP_GAPS.md)
+   section 3, decision `2026-12-05-86`); the name-fixup list's source (section 5); `NotifyKilledEnemy` past its gates
+   (section 6); the shield stage's controller notification (section 9).
+3. **By fit:** the game check in `NotifyKilledEnemy`; the dialog globals field *(the owner's health pair in section 4
+   is now resolved by `HitRegionHelper.GetHealthValuesForOwner` in
+   [NATIVE_COMPONENT_ATTACH_AND_HIT_REGION_CAP_GAPS.md](NATIVE_COMPONENT_ATTACH_AND_HIT_REGION_CAP_GAPS.md) section 3.2,
+   decision `2026-12-05-86`)*.
 
 ## Live checks that would confirm the rules (bl-sdk, the RTSE way; none run, no session granted)
 

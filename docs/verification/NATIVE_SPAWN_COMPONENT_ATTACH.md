@@ -213,10 +213,10 @@ Installed Off strict `--slice-gate`, under the machine lock: 3 ok / 8 NotYet / 3
 
 ## Open (each UNVERIFIED)
 
-- The engine-wide setting that turns on the pre-pass over `AllComponents`.
+- *(Superseded by [NATIVE_COMPONENT_ATTACH_AND_HIT_REGION_CAP_GAPS.md](NATIVE_COMPONENT_ATTACH_AND_HIT_REGION_CAP_GAPS.md) section 2.2, decision `2026-12-05-86`)* The engine-wide setting that turns on the pre-pass over `AllComponents` (active gameplay-mode flag; `MarkComponentsAsDirty` pre-pass rules).
 - The two object flags of the guard (fitted as the class-default and archetype marks).
-- The own attach entry of every class other than the two AI component classes, and the child-component update entry.
-- Whether `AllComponents` is empty on every freshly spawned actor.
+- *(Partially superseded by [NATIVE_COMPONENT_ATTACH_AND_HIT_REGION_CAP_GAPS.md](NATIVE_COMPONENT_ATTACH_AND_HIT_REGION_CAP_GAPS.md) section 2.6, decision `2026-12-05-86`)* All 5 `AIComponent` classes share identical attach/detach/transform/validity entries; non-`AIComponent` own attach entries and the child-component update entry remain outside that census.
+- *(Superseded for pre-pass handling by [NATIVE_COMPONENT_ATTACH_AND_HIT_REGION_CAP_GAPS.md](NATIVE_COMPONENT_ATTACH_AND_HIT_REGION_CAP_GAPS.md) section 2.2, decision `2026-12-05-86`)* Whether `AllComponents` is empty on every freshly spawned actor.
 - **Map-placed actors** never go through `actors::spawn`, so this step does not reach them: a placed mind's AI component
   keeps `Owner` None, and #600's NotRead stays reachable for it. How the map load attaches placed actors' components
   was not read.

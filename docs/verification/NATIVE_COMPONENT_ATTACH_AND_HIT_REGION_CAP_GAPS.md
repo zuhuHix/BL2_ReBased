@@ -10,23 +10,29 @@ confirmed by live checks. Another lane implements this note from the behavior sp
 
 ## 1. Scope and Closure Summary
 
-This note closes all **12** remaining `NotRead` stops across two native modules:
+This note closes **six explicit `NotRead` sites per module** (**12 explicit sites** total; shared helper
+`links34_tail::resident` at `crates/ow-combat/src/links34_tail.rs:67` and decode-skip guards via
+`DefStore::is_skipped_or_inherited` at `crates/ow-defs/src/store.rs:2216` can still return `NotRead`):
 
-- **`crates/ow-world/src/actors/component_attach.rs`** (6 `NotRead` sites):
-  - 4 sites closed with exact native behavior rules (`AllComponents` pre-pass in `Actor.ForceUpdateComponents` /
-    `MarkComponentsAsDirty`, duplicate entries in `Components`, already-attached components in
-    `ActorComponent.ConditionalAttach`, and all 5 `AIComponent` classes sharing one identical attach/detach/transform
-    implementation).
+- **`crates/ow-world/src/actors/component_attach.rs`** (six explicit `NotRead` sites):
+  - 4 sites closed with native behavior rules (`AllComponents` pre-pass in `Actor.ForceUpdateComponents` /
+    `MarkComponentsAsDirty` reconciled with `NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md`, duplicate entries in
+    `Components`, already-attached components in `ActorComponent.ConditionalAttach`, and all 5 `AIComponent` classes
+    sharing one identical attach/detach/transform implementation), with unsupported pre-pass/duplicate/scene paths
+    refused in `plan` before actor instantiation (`crates/ow-world/src/actors.rs:1193`).
   - 2 sites reclassified as host instancing / residency boundaries (`NotPorted`, not `NotRead`).
-- **`crates/ow-combat/src/hit_region_cap.rs`** (6 `NotRead` sites):
-  - All 6 sites closed with exact native behavior rules: complete 3-family `IHitRegionConsumer` dispatch (`WillowPawn`,
-    `WillowVehicle`, `WillowInteractiveObject` — plus exact no-op for all other actor classes), `SeqEvent_TakeHitRegionDamage`
-    6-gate filtering and `CurrentDamage` accumulation, `DamageTriggers` (`GoreTriggerData`) matching and `PlayDamage` /
-    `ReplicateDamageEffect` rules, `RegionDeathBehaviors` (`RunBehaviors`) null-skipping rule, `OnRegionDeath` event
-    raising, and exhaustive 12-class `Controller` damage-number dispatch (exact no-op on all non-Willow controllers,
-    `PlayerMaster` forwarding on `WillowMind`, and `RecentDamageEvents` ring-buffer update on `WillowPlayerController`).
-  - Unported subsystem callbacks (Kismet `CheckActivate`, behavior-sequence / `BehaviorBase` / `DamageSpecialMove`
-    execution, and optional `WillowPlayerController` HUD damage-number replication) reclassify cleanly to `NotPorted`.
+- **`crates/ow-combat/src/hit_region_cap.rs`** (six explicit `NotRead` sites):
+  - All six explicit sites closed with native behavior rules: complete 3-family `IHitRegionConsumer` dispatch
+    (`WillowPawn`, `WillowVehicle`, `WillowInteractiveObject` — plus exact no-op for all other actor classes),
+    `SeqEvent_TakeHitRegionDamage` 6-gate filtering and `CurrentDamage` accumulation (evaluated after allowed-damage
+    and cap rules), `DamageTriggers` (`GoreTriggerData`) matching and `PlayDamage` / `ReplicateDamageEffect` reaction
+    boundaries, `RegionDeathBehaviors` (`RunBehaviors`) null-skipping rule, `OnRegionDeath` event raising, and
+    exhaustive 12-class `Controller` damage-number dispatch (exact no-op on all 9 non-Willow controllers and unmastered
+    `WillowMind`, with `WillowPlayerController` / mastered `WillowMind` marked `NotPorted` until target eligibility and
+    multi-match slot selection are established).
+  - Unported subsystem callbacks (Kismet `CheckActivate`, behavior-sequence / `BehaviorBase` / `DamageSpecialMove` /
+    `WillowInteractiveObject` effect hook / dying `WillowPawn` death-animation fallback / unmodeled `bCensored`
+    suppression, and `WillowPlayerController` HUD damage-number replication) reclassify cleanly to `NotPorted`.
 
 ### Sources used
 
@@ -44,9 +50,9 @@ This note closes all **12** remaining `NotRead` stops across two native modules:
 
 | # | Current site | Condition | Disposition |
 |---|---|---|---|
-| CA1 | `plan` (line 274, `PRE_PASS`) | Source's `AllComponents` is non-empty | Implement `MarkComponentsAsDirty` pre-pass rule (section 2.2); shared/unowned entries or unmodeled `bStatic`/non-`AIComponent` detach reclassify to `NotPorted` |
+| CA1 | `plan` (line 274, `PRE_PASS`) | Source's `AllComponents` is non-empty | Implement `MarkComponentsAsDirty` pre-pass rule for supported dynamic self-owned copies (section 2.2, reconciled with `NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md:155`); ownerless deferred-scene (`REATTACH_SCENE`), shared/external-owner, `bStatic`/`bTickIsDisabled`, or non-`AIComponent` detach paths refuse in `plan` with `NotPorted` before actor creation |
 | CA2 | `plan` (line 286, `NOT_A_COPY`) | A `Components` entry is not one of this spawn's template-instanced copies | Native performs no copy guard (section 2.3); host shared-object protection reclassifies from `NotRead` to `NotPorted` |
-| CA3 | `plan` (line 295, `LISTED_TWICE`) | Same component appears more than once in `Components` | Implement directly (section 2.4): second visit enters the `bAttached == true` path with both dirty bits clear, yielding a reflected no-op (no duplicate append to `AllComponents`) |
+| CA3 | `plan` (line 295, `LISTED_TWICE`) | Same component appears more than once in `Components` | Track first-visit explicitly in `plan` (section 2.4): for `AIComponent` subclasses (where Off sets `bAttached = true` and appends once to `AllComponents`), second visit clears `bSkipChildComponentUpdate = false` with no duplicate `AllComponents` append or `publish_attach`; for non-`AIComponent` classes (where base Off leaves `bAttached == false` under the empty-scene rule), refuse duplicate entries in `plan` with `NotPorted` before actor creation |
 | CA4 | `plan` (line 300, unloaded / short-slot component) | Template component is an unloaded definition handle or short-slot stand-in | Reclassify to `NotPorted` (host residency / lazy-load boundary) |
 | CA5 | `plan` (line 319, `ATTACHED`) | Component already has `bAttached == true` | Implement `ConditionalAttach` already-attached branches (section 2.5); unmodeled non-`AIComponent` scene detach/transform refresh reclassifies to `NotPorted` |
 | CA6 | `plan` (line 324, `OTHER_AI_CLASS`) | `AIComponent` subclass other than `GearboxFramework.AIComponent` and `WillowGame.WillowAIComponent` | Implement directly for ALL `AIComponent` subclasses (section 2.6): all 5 classes share identical native attach/detach/transform/validity entries |
@@ -63,9 +69,14 @@ actor spawn (after `Location` and `Rotation` are set):
   gameplay-mode flag (true during gameplay, false in editor commandlets).
 - **Observable results:**
   - **Dynamic actors (`bStatic == false`, active gameplay):** every non-null component in `AllComponents` receives
-    `bNeedsReattach = true`. Unowned components (`Owner == None`) enqueue onto the world's global deferred-reattach
-    list; owned components whose live non-template `Owner` has `bStatic` or `bTickIsDisabled` trigger an immediate
-    `Owner.UpdateComponentsInternal(false)`.
+    `bNeedsReattach = true` via `BeginDeferredReattach()`. Per the landed sibling analysis
+    ([NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md](NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md) section
+    2.2, line 155):
+    - **Ownerless (`Owner == None`):** performs a scoped deferred scene reattach (`REATTACH_SCENE`) whenever the
+      component is attached (or recreates proxies) and holds a non-zero `Scene` — this is a deferred scene effect, not
+      merely a reflected flag write.
+    - **Owned (`Owner != None`):** whenever a live, non-template `Owner` has `bStatic` or `bTickIsDisabled`, triggers
+      an immediate `Owner.ForceUpdateComponents(false)`.
   - **Static actors (`bStatic == true`, active gameplay):** attached entries in `AllComponents` are detached (clearing
     `bAttached = false` and removing them from `Owner.AllComponents`), have `Scene` and `Owner` cleared to `None`, and
     the actor runs `UpdateComponentsInternal(false)` if live and non-template.
@@ -77,16 +88,33 @@ actor spawn (after `Location` and `Rotation` are set):
     `bNeedsReattach == true` (which causes attach or detach-then-reattach to clear `bNeedsReattach` back to `false`).
   - `bTransformOnly = true` (outside spawn) marks `BeginDeferredUpdateTransform` instead of `BeginDeferredReattach`.
 
-**Host implementation guidance:**
+**Host implementation guidance (reconciled with `NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md:155`, planned in `component_attach::plan` before actor creation at `crates/ow-world/src/actors.rs:1193`):**
 
-- When a spawned actor's source has non-empty `AllComponents` and `this.bStatic` is false:
-  - If every non-null entry of `AllComponents` is one of this spawn's own template-instanced copies (and its `Owner` is
-    either the new actor with `bTickIsDisabled == false`, or not triggering a recursive external-owner update), the
-    pre-pass sets `bNeedsReattach = true` on each such copy before the `Components` attach loop runs.
-  - Any copy that also appears in `Components` then has `bNeedsReattach` cleared back to `false` by `Attach` (or
-    triggers detach + reattach if `bAttached` was true; section 2.5).
-  - Any entry in `AllComponents` that is not one of this spawn's own copies, or a `bStatic` / `bTickIsDisabled`
-    recursive update / unmodeled non-`AIComponent` detach, stops with `NotPorted` (not `NotRead`).
+- **All unsupported pre-pass cases MUST refuse in `component_attach::plan` before `actors.rs:1194` instantiates the
+  actor**, so no partial actor or component copies are left behind:
+  - **Supported:** `source.bStatic == false`, `source.bTickIsDisabled == false`, and every non-null entry in
+    `source.AllComponents` is one of this spawn's own template-instanced copies whose `Owner` is `source` (mapped to
+    the spawned actor on copy, with no recursive external-owner update and no `REATTACH_SCENE` effect) — OR an
+    unattached `AIComponent` copy with `Owner == None` (which carries no render scene proxy and therefore has no
+    deferred `REATTACH_SCENE` effect). In these supported cases, the pre-pass marks `bNeedsReattach = true` on each
+    such copy before the `Components` loop runs; any copy also listed in `Components` then clears `bNeedsReattach`
+    back to `false` on attach (or detaches and reattaches if `bAttached` was true; section 2.5).
+  - **Unsupported (refuse in `plan` with `NotPorted`, never `NotRead`):**
+    - `source.bStatic == true` with non-empty `AllComponents`;
+    - any entry in `AllComponents` that is not one of this spawn's own template-instanced copies;
+    - any entry with `Owner == None` that has a deferred scene effect (`REATTACH_SCENE`: any attached ownerless entry,
+      or any ownerless non-`AIComponent` component when scene-proxy recreation is unmodeled — reconciling with
+      `NATIVE_COMPONENT_ATTACH_SKELETAL_AND_TREE_GAPS.md:155`);
+    - any owned entry whose `Owner` is an external actor (not `source`) or whose `Owner` has `bStatic` or
+      `bTickIsDisabled`;
+    - any non-`AIComponent` entry requiring scene detach/reattach.
+- **Preserving `AllComponents` membership and scene bookkeeping in `apply` (`crates/ow-world/src/actors/component_attach.rs:346`):**
+  - `component_attach::apply` currently initializes an empty `Vec` and overwrites `actor.AllComponents` from scratch.
+    When pre-existing `AllComponents` entries are supported, `apply` MUST start from `actor`'s existing `AllComponents`
+    list (already remapped to this spawn's copies by `apply_plan`), removing an entry only on explicit detach and
+    appending only on fresh attach, so pre-existing entries not detached are never silently dropped.
+  - Likewise preserve scene attach-record bookkeeping (`publish_attach` called once per attached copy; never duplicating
+    or dropping attach records on already-attached or pre-existing entries).
 
 ### 2.3 Non-copy entries in `Components` (closes CA2)
 
@@ -120,11 +148,19 @@ Behavioral contract when the same component `c` appears more than once in `Actor
   order determines which occurrence performs the attach, and later visits only clear `bSkipChildComponentUpdate = false`
   and run the child-component update hook.
 
-**Host implementation guidance:**
+**Host implementation guidance (explicit first-visit tracking in `plan`, before actor creation at `actors.rs:1193`):**
 
-- Handle duplicate references to the same template component in `Components` directly: process the first occurrence in
-  array order and treat every subsequent occurrence of the same component in that spawn pass as a reflected no-op
-  (zero duplicate writes, zero duplicate `AllComponents` entries).
+- Base Off leaves generic non-`AIComponent` components with `bAttached == false` under the empty-scene rule
+  (`component_attach.rs:356`), so the host **cannot** infer native second-visit state from `bAttached` alone:
+  - **For `AIComponent` subclasses** (where Off models `bAttached = true` and `AllComponents` membership): track
+    visited template components explicitly in `plan`. The first occurrence in `Components` runs the normal attach
+    (setting `Owner`, `bAttached = true`, appending once to `AllComponents`, and publishing one attach record); every
+    subsequent occurrence of that same component in the same spawn pass writes only `bSkipChildComponentUpdate = false`
+    (zero duplicate `Owner`/`bAttached` writes, zero duplicate `AllComponents` entries, and zero duplicate
+    `publish_attach` calls).
+  - **For non-`AIComponent` classes** (where base Off leaves `bAttached == false` and does not model `Scene` or
+    `IsValidComponent()`): refuse duplicate entries in `plan` with **`NotPorted`** before the actor is created, rather
+    than guessing whether native `ConditionalAttach` took the attached no-op path or re-ran scene attachment.
 
 ### 2.5 Already-attached components (`bAttached == true`, closes CA5)
 
@@ -205,37 +241,35 @@ and any script subclass) share the **exact same** virtual entries for `SetParent
 | HR3 | `plan_cap` (line 276, `BEHAVIORS` — firing reaction) | A `DamageTriggeredReactions` entry passes threshold/repeat checks | Implement exact `DamageTriggers` (`GoreTriggerData`) filter + `PlayDamage` / `ReplicateDamageEffect` rules (section 3.4); unported behavior-sequence / `DamageSpecialMove` execution reclassifies to `NotPorted` |
 | HR4 | `plan_cap` (line 284, `BEHAVIORS` — `RegionDeathBehaviors`) | `RegionDeathBehaviors` is non-empty on region death | Implement null-element skipping (`RunBehaviors` skips null entries; section 3.5); non-null `BehaviorBase` execution when behavior runner is not wired reclassifies to `NotPorted` |
 | HR5 | `plan_cap` (line 290, `BEHAVIORS` — `OnRegionDeath`) | Region's `BehaviorProviderDefinition` has non-empty `BehaviorSequences` on region death | Record full `OnRegionDeath` event contract (section 3.5); unported behavior-provider event dispatch reclassifies to `NotPorted` |
-| HR6 | `plan_cap` (line 304, `DAMAGE_NUMBERS`) | Independent region with non-null instigator and `bShowDamageNumbers` true | Implement exhaustive 12-class `Controller` dispatch (section 3.6): exact no-op on non-Willow controllers and unmastered `WillowMind`; `WillowPlayerController` `RecentDamageEvents` ring-buffer write implemented or reclassified to `NotPorted` |
+| HR6 | `plan_cap` (line 304, `DAMAGE_NUMBERS`) | Independent region with non-null instigator and `bShowDamageNumbers` true | Implement exhaustive 12-class `Controller` dispatch (section 3.6): exact no-op on all 9 non-Willow controllers and unmastered `WillowMind`; `WillowPlayerController` (and mastered `WillowMind`) reclassifies to `NotPorted` until target eligibility and multi-match slot selection are established |
 
 ### 3.2 Complete `IHitRegionConsumer` dispatch and owner health lookup (closes HR1)
 
 Status: **UNVERIFIED** in the running game (high confidence from binary inspection).
 
-Across all 9 cooked script packages, **exactly 3** native class families implement `WillowGame.IHitRegionConsumer`:
+Behavioral contract for `IHitRegionConsumer` across all 9 cooked script packages:
 
-1. **`WillowGame.WillowPawn`** (and all subclasses, 5 native dispatch tables):
-   - Checks `this.MyHitRegionHelper != None`; if null, returns immediately (no-op).
-   - Calls `MyHitRegionHelper.AddDamageToHitRegion` passing `this`, `this.ReplicatedBehaviorConsumerState`,
-     `DamageSummary`, `InstigatedBy`, `DamageType`, `DamageTypeDefinition`, `HitRegion`,
-     `this.HitRegionHealthScaleAttribute`, `HitLocation`, and `HitMomentum`.
-2. **`WillowGame.WillowVehicle`** (and all subclasses, 5 native dispatch tables):
-   - Identical: checks `this.MyHitRegionHelper != None`; if null, returns immediately (no-op).
-   - Calls `MyHitRegionHelper.AddDamageToHitRegion` with `this`, `this.ReplicatedBehaviorConsumerState`, and
-     `this.HitRegionHealthScaleAttribute`.
-3. **`WillowGame.WillowInteractiveObject`** (and all subclasses, 13 native dispatch tables):
-   - Identical: checks `this.MyHitRegionHelper != None`; if null, returns immediately (no-op).
-   - Calls `MyHitRegionHelper.AddDamageToHitRegion` with `this`, `this.ConsumerHandle`, and
-     `this.HitRegionHealthScaleAttribute`.
-
-**Any other actor class** does not implement `IHitRegionConsumer`. In `WillowDamagePipeline.AdjustDamage`, the
-interface cast to `IHitRegionConsumer` yields null and stage 13 does nothing (`D` unchanged, zero writes).
-
-**Owner health lookup (`HitRegionHelper.GetHealthValuesForOwner`):**
-This also resolves the previously "by fit" health pair in `NATIVE_LINKS_3_4_TAIL.md`:
-- If `Owner` is a `Pawn` (covering both `WillowPawn` and `WillowVehicle`, since `Vehicle` extends `Pawn`): reads
-  `Owner.GetMaxHealth()` and `Owner.GetHealth()`.
-- Else if `Owner` is non-null and `Owner.bIsWillowInteractiveObject` is true (casting to `WillowInteractiveObject`):
-  reads `WillowInteractiveObject.GetMaxHealth()` and `WillowInteractiveObject.GetHealth()`.
+- **Inputs:** the damaged victim actor (`Owner`), its `MyHitRegionHelper` object, its `HitRegionHealthScaleAttribute`,
+  and its behavior-consumer state (`ReplicatedBehaviorConsumerState` on pawns and vehicles, or `ConsumerHandle` on
+  interactive objects), together with the damage summary, instigator, damage type/definition, hit region, hit location,
+  and hit momentum.
+- **Observable results:**
+  - **Consumer families (3 native families):** `WillowGame.WillowPawn` (5 native dispatch tables),
+    `WillowGame.WillowVehicle` (5 native dispatch tables), and `WillowGame.WillowInteractiveObject` (13 native dispatch
+    tables) are the only classes in the cooked packages implementing `WillowGame.IHitRegionConsumer`. On every class in
+    these three families, an absent `MyHitRegionHelper` is an exact write-free no-op; when `MyHitRegionHelper` is
+    present, hit-region damage tracking routes through `MyHitRegionHelper` using the consumer's
+    `HitRegionHealthScaleAttribute` and its behavior-consumer state (`ReplicatedBehaviorConsumerState` for pawns and
+    vehicles, `ConsumerHandle` for interactive objects).
+  - **Non-consumers (all other actor classes):** do not implement `WillowGame.IHitRegionConsumer`; stage 13 does
+    nothing (`FinalDamage` unchanged, zero reads/writes on hit-region state).
+  - **Owner health lookup (`HitRegionHelper.GetHealthValuesForOwner`):** resolves the previously "by fit" health pair
+    in `NATIVE_LINKS_3_4_TAIL.md`: for any `Engine.Pawn` subclass (which covers both `WillowPawn` and `WillowVehicle`,
+    since `Vehicle` extends `Pawn`), reads the pawn's max health and current health; otherwise, when `Owner` is
+    non-null and `Owner.bIsWillowInteractiveObject` is true (casting to `WillowInteractiveObject`), reads the
+    interactive object's max health and current health.
+- **Side effects and observable ordering constraints:** non-consumers and consumers with `MyHitRegionHelper == None`
+  perform zero heap writes, zero loads, and zero random draws.
 
 **Host implementation guidance:**
 
@@ -275,14 +309,34 @@ subclasses exist) notified by `HitRegionHelper.AddDamageToHitRegion`:
   - Entries in `Owner.GeneratedEvents` are processed in array order; all six filter gates are pure reads preceding any
     write to `CurrentDamage`, and `CurrentDamage` updates before `CheckActivate` runs.
 
-**Host implementation guidance:**
+**Host implementation guidance (write-free, load-free preflight in `plan_cap` + dry-run in `hit_region_cap::check_commit` before `damage.rs:859` commits any stage):**
 
-- Evaluate all 6 write-free filter gates in `plan_cap`. If any gate filters out the event, skip it cleanly with zero
-  writes and no refusal.
-- If all 6 gates pass and `CurrentDamage + (int)D < target - 0.001`, either update `event.CurrentDamage` in the commit
-  or stop with `NotPorted` if `hit_region_cap` does not write to Kismet event objects.
-- If `CurrentDamage + (int)D >= target - 0.001`, stop with `NotPorted` (Kismet `SequenceEvent.CheckActivate` graph
-  execution not ported), never `NotRead`.
+- **Evaluation order (MUST run AFTER `AllowedDamageTypes` and health-cap reduction):** move the `GeneratedEvents` /
+  `SeqEvent_TakeHitRegionDamage` planning in `hit_region_cap::plan_cap` (`crates/ow-combat/src/hit_region_cap.rs:176`)
+  **after** the region's `AllowedDamageTypes` check and health-cap calculation (matching `NATIVE_LINKS_3_4_TAIL.md:118`).
+  Evaluate the 6 filter gates against the post-cap, allowed `FinalDamage` (`D` truncated toward zero to `i32` and cast
+  back to `f32`) so blocked or zeroed damage is never accumulated into `CurrentDamage`.
+- **Residency and decode-skip taint checks (write-free, load-free):** for every `SeqEvent_TakeHitRegionDamage` entry
+  (and any referenced filter/instigator object read during gating), verify residency without loading (note shared
+  helper `links34_tail::resident` at `crates/ow-combat/src/links34_tail.rs:67` currently returns `NotRead`; either
+  reclassify residency to `NotPorted` or document that `links34_tail::resident` remains outside the 6 explicit sites),
+  and check `DefStore::is_skipped_or_inherited` (`crates/ow-defs/src/store.rs:2216`) on every read property
+  (`GeneratedEvents`, `bEnabled`, `MinDamageAmount`, `DamageTypes`, `IgnoreDamageTypes`, `DamageTypeDefinitions`,
+  `IgnoreDamageTypeDefinitions`, `DamageHitRegion`, `bPlayerOnly`, `UsePercentOfMaxHealthLimit`, `DamageThreshold`,
+  `CurrentDamage`), refusing write-free with `NotRead` if any slot was skipped during decode.
+- **Outcome planning and missing-`WorldInfo` branch:**
+  - If any of the 6 filter gates rejects the event, skip it with zero writes and no refusal.
+  - If all 6 gates pass and `CurrentDamage + (int)D < target - 0.001`: plan the `event.CurrentDamage` update in
+    `CapPlan` (or stop with `NotPorted` if `hit_region_cap` declines to mutate Kismet event objects).
+  - If all 6 gates pass and `CurrentDamage + (int)D >= target - 0.001`:
+    - **When `WorldInfo` is absent:** native updates `event.CurrentDamage` without calling `CheckActivate`; plan that
+      `CurrentDamage` write in `CapPlan` (or stop with `NotPorted` if Kismet event writes are not enabled).
+    - **When `WorldInfo` is present:** stop in `plan_cap` with **`NotPorted`** (Kismet `SequenceEvent.CheckActivate`
+      graph execution not ported), never `NotRead`.
+- **Dry-run every planned write before commit:** validate every planned write (including any planned Kismet
+  `CurrentDamage` update, `ReplicatedGoreEffect` / `bNetDirty` write, and `HitRegionDamageList` write) inside
+  `hit_region_cap::check_commit` (`crates/ow-combat/src/damage.rs:883`) before `AdjustDamage` commits any stage or
+  draws RNG, so no failure can happen mid-commit.
 
 ### 3.4 `DamageTriggeredReactions`: `DamageTriggers` filter and `PlayDamage` (closes HR3)
 
@@ -312,11 +366,14 @@ Behavioral contract for each `DamageReactionData` entry `i` in `HitRegion.Damage
     - Raises the specialized behavior event `reaction.EventName` on `HitRegion.BehaviorProviderDefinition` through the
       consumer handle with 5 arguments `(InstigatedBy, local_hit_location, HitMomentum, DamageType,
       DamageTypeDefinition)` where `local_hit_location` is `HitLocation` transformed into `Owner`'s local space.
-    - Invokes `IHitRegionConsumer.PlayDamageReaction`: on `WillowPawn`, a null `DamageSpecialMove` is a no-op, while a
-      non-null `DamageSpecialMove` plays at rate `1.0` via `SpecialMoveComponent` (or sets `CurrentDeathAnimation` and
-      updates `bShouldRagdollAfterDeathAnim` from `MyDeathDef` when dying without an override); on
-      `WillowInteractiveObject`, notifies its effect hook and plays `DamageSpecialMove` when non-null; on
-      `WillowVehicle`, exact no-op.
+    - Invokes `IHitRegionConsumer.PlayDamageReaction`:
+      - on `WillowVehicle`: exact no-op;
+      - on `WillowPawn`: plays `DamageSpecialMove` at rate `1.0` via `SpecialMoveComponent` when non-null; when dying
+        (`dies == true`), can also update `CurrentDeathAnimation` and `bShouldRagdollAfterDeathAnim` from `MyDeathDef`
+        (the pawn death-animation fallback); only when non-dying (or without a death-animation fallback) AND
+        `DamageSpecialMove == None` is it a pure no-op;
+      - on `WillowInteractiveObject`: invokes its interactive-object effect hook **even when `DamageSpecialMove` is
+        null**, and also plays `DamageSpecialMove` when non-null.
   - **Replication (`IHitRegionConsumer.ReplicateDamageEffect`):** exact no-op on `WillowInteractiveObject` and
     `WillowVehicle` (and non-authority `WillowPawn`). On authority `WillowPawn` (`Role == ROLE_Authority`, enum value 3),
     resets `ReplicatedGoreEffect.HitRegion = HitRegion` and `GoreDataIndex = 0` whenever `HitRegion`, `InstigatedBy`,
@@ -329,14 +386,32 @@ Behavioral contract for each `DamageReactionData` entry `i` in `HitRegion.Damage
     `ReplicateDamageEffect`, and `LastPctHealthForRunDamageTriggeredBehaviors[i]` is written afterward by re-locating the
     hit-region record (tolerating list mutations during callbacks).
 
-**Host implementation guidance:**
+**Host implementation guidance (explicit reaction boundary — safe commits vs preflight `NotPorted`):**
 
 - Implement the exact `DamageTriggers` filter (and the `bOnlyTriggeredOnOwnerDeath` interaction with
-  `bDamageThreshold`) directly in `plan_cap` so non-matching reactions never stop.
-- When a reaction does fire: if `HitRegion.BehaviorProviderDefinition` is null (or has no sequences) AND
-  `reaction.DamageSpecialMove` is null, the remaining reflected writes (`ReplicatedGoreEffect` + `bNetDirty` on
-  authority `WillowPawn`, and `LastPctHealthForRunDamageTriggeredBehaviors[i] = after`) can be applied directly.
-  Otherwise, reclassify unported behavior-sequence / `DamageSpecialMove` dispatch from `NotRead` to `NotPorted`.
+  `bDamageThreshold`) directly in `plan_cap` (checking `DefStore::is_skipped_or_inherited` on read properties ->
+  `NotRead` if decode-skipped) so non-matching reactions skip cleanly with zero writes.
+- When a reaction **does** fire, classify by which side effects can actually run — **do NOT treat `DamageSpecialMove ==
+  None` as a blanket no-op across all consumers**:
+  - **Proven safe to commit directly (all writes planned in `CapPlan` and dry-run in `check_commit` before
+    `damage.rs:859` commits):**
+    1. `reaction.bCensored == false` (so `ShouldCensorContent()` cannot suppress behavior/`PlayDamageReaction`; if
+       `bCensored == true` and censorship state is unmodeled, refuse in `plan_cap` with `NotPorted`);
+    2. `HitRegion.BehaviorProviderDefinition` is null or has empty `BehaviorSequences` (no behavior event runs); AND
+    3. `PlayDamageReaction` is proven no-op for this consumer:
+       - `WillowVehicle`: always a no-op; OR
+       - `WillowPawn`: `reaction.DamageSpecialMove == None` AND `!dies` (no death-animation fallback from `MyDeathDef`).
+    - Under those conditions, the only remaining observable effects are `ReplicateDamageEffect` (`ReplicatedGoreEffect`
+      + `bNetDirty` on authority `WillowPawn`; no-op on `WillowVehicle` and non-authority `WillowPawn`) and
+      `LastPctHealthForRunDamageTriggeredBehaviors[i] = after`.
+  - **MUST refuse in `plan_cap` with `NotPorted` (never `NotRead`):**
+    - `reaction.bCensored == true` (when `ShouldCensorContent()` is not modeled);
+    - non-empty `HitRegion.BehaviorProviderDefinition.BehaviorSequences` (behavior event dispatch not ported);
+    - non-null `reaction.DamageSpecialMove` on any consumer;
+    - any uncensored firing reaction on `WillowInteractiveObject` (interactive-object effect hook runs even when
+      `DamageSpecialMove` is null);
+    - any uncensored firing reaction on a dying `WillowPawn` (`dies == true`, where the `CurrentDeathAnimation` /
+      `MyDeathDef` death-animation fallback applies).
 
 ### 3.5 Region death: `RegionDeathBehaviors` and `OnRegionDeath` (closes HR4, HR5)
 
@@ -382,31 +457,32 @@ Flags = 0)` before `FinalDamage` is zeroed):
   - **`WillowGame.WillowMind` (1 class):** forwards identically to `MyWillowPawn.PlayerMaster` when `MyWillowPawn` is a
     `WillowAIPawn` with a non-null `PlayerMaster`; otherwise an exact write-free no-op.
   - **`WillowGame.WillowPlayerController` and `WillowGame.WillowPendingLevelPlayerController` (2 classes):**
-    - Substitutes `Owner.Location` when `HitLocation == (0, 0, 0)` and `Owner` is non-null; performs zero writes if
-      targetability/display eligibility on `Owner` fails. (Because `Flags == 0`, bit 2 resist-feedback cooldown entries
-      do not run.)
-    - **Coalesce:** if any of the 6 `RecentDamageEvents` slots has `bDirty == true`, matching `DamageTypeDefinition` and
-      `DamagedActor == Owner`, and `WorldInfo.TimeSeconds - DamageTime <= 0.2`, adds `FinalDamage` to
-      `TotalDamageForDamageType`, updates `DamageEventFlags`, and marks `bNetDirty = true`.
-    - **Insert (when no slot coalesces):** at `idx = CurrentPlayerRecentDamageEventIndex`, if
-      `RecentDamageEvents[idx].bDirty` is false, populates that slot (`DamageTypeDefinition` cast to
-      `WillowDamageTypeDefinition`, `DamageLocation`, `TotalDamageForDamageType = FinalDamage`,
-      `DamageTime = WorldInfo.TimeSeconds`, `DamagedActor = Owner`, `DamageEventFlags = 0`, `bDirty = true`), marks
-      `bNetDirty = true`, and advances `CurrentPlayerRecentDamageEventIndex = (idx + 1) % 6`; if `bDirty` is already
-      true, drops the event with a diagnostic log and writes nothing.
+    - Records HUD damage-number events in a fixed **6-slot** replicated ring buffer (`RecentDamageEvents`, indexed by
+      `CurrentPlayerRecentDamageEventIndex`) using a **`0.2`-second** coalescing window (`WorldInfo.TimeSeconds`),
+      substituting `Owner.Location` when `HitLocation` is the zero vector and suppressing writes entirely if target
+      display eligibility on `Owner` fails (with `Flags == 0`, resist-feedback cooldown entries do not apply).
+    - **Observable coalesce outcome:** when an active (`bDirty`) entry for the same `Owner` and `DamageTypeDefinition`
+      falls within `0.2` seconds of `WorldInfo.TimeSeconds`, the new damage is summed into that existing slot and
+      replication is marked dirty without advancing the ring index.
+    - **Observable insert outcome:** when no active slot coalesces and the current ring slot is free (`!bDirty`), that
+      slot records the new damage event (timestamped at `WorldInfo.TimeSeconds` and marked dirty), replication is
+      marked dirty, and the ring index advances modulo **6**.
+    - **Observable drop outcome:** when no slot coalesces and the current ring slot is already dirty, the event is
+      dropped with a diagnostic log and no buffer slot or ring index changes.
 - **Side effects and observable ordering constraints:**
   - Notification runs while `FinalDamage` still holds its positive independent-region value, before `AddDamageToHitRegion`
     zeroes `FinalDamage`. Coalescing takes precedence over ring-buffer insertion.
+  - **Open details (preventing direct write port today):** `Owner` target/display eligibility rules and tie-breaking
+    when multiple slots could match a coalesce query are not yet fully specified here.
 
 **Host implementation guidance:**
 
 - For any instigator outside `WillowPlayerController` (including `WillowPendingLevelPlayerController`) and `WillowMind`
   — or for a `WillowMind` whose `MyWillowPawn` is null, not a `WillowAIPawn`, or has `PlayerMaster == None` — this step
-  is an **exact write-free no-op**!
-- For a `WillowPlayerController` (or a `WillowMind` forwarding to a non-null `PlayerMaster`), either implement the
-  exact `RecentDamageEvents[6]` / `CurrentPlayerRecentDamageEventIndex` / `bNetDirty` write when `WorldInfo` and
-  targetability are available, or stop with `NotPorted` (HUD damage-number replication ring buffer not wired), never
-  `NotRead`.
+  is an **exact write-free no-op**.
+- For a `WillowPlayerController` (or a `WillowMind` forwarding to a non-null `PlayerMaster`), stop in `plan_cap` with
+  **`NotPorted`** (HUD damage-number replication write path withheld until target eligibility and multi-match
+  slot-selection rules are established), never `NotRead`.
 
 ---
 
@@ -422,14 +498,19 @@ assertions that currently expect `NotRead`:
     clear / `AIComponent` reattach, or `NotPorted` for unmodeled non-`AIComponent` scene detach).
   - Line 275 (unloaded / short-slot stand-in): reclassifies to `NotPorted`.
   - Line 281 (`OTHER_AI_CLASS`): now attaches cleanly for all `AIComponent` subclasses.
-  - Lines 292, 299 (`LISTED_TWICE`): now succeeds with zero duplicate writes and a single `AllComponents` entry.
+  - Lines 292, 299 (`LISTED_TWICE`): now succeeds for `AIComponent` duplicates (zero duplicate writes, single
+    `AllComponents` entry, single `publish_attach`) and refuses non-`AIComponent` duplicates in `plan` with `NotPorted`.
 - **`crates/ow-combat/src/hit_region_cap_tests.rs`:**
-  - Line 132 / line 183 (`DAMAGE_NUMBERS`): no-op for non-`WillowPlayerController` / unmastered `WillowMind` instigator;
-    implemented or `NotPorted` for `WillowPlayerController`.
-  - Lines 206, 215, 244 (`BEHAVIORS`): `DamageTriggers` non-match now succeeds; non-null `RegionDeathBehaviors` /
-    `OnRegionDeath` sequences / firing behavior-or-special-move reactions reclassify to `NotPorted`.
-  - Line 254 (`KISMET`): filtered-out `SeqEvent_TakeHitRegionDamage` now succeeds; threshold-met Kismet activation
-    reclassifies to `NotPorted`.
+  - Line 132 is the shared `not_read` assertion helper; line 183 (`DAMAGE_NUMBERS`) uses an `Engine.Actor` instigator
+    fixture, which is neither `WillowPlayerController` nor `WillowMind` and therefore becomes a write-free no-op under
+    the 12-class rule (add a `WillowPlayerController` and mastered `WillowMind` fixture to test the `NotPorted`
+    refusal).
+  - Lines 206, 215, 244 (`BEHAVIORS`): `DamageTriggers` non-match now succeeds; non-null `RegionDeathBehaviors`,
+    `OnRegionDeath` sequences, non-null `DamageSpecialMove`, unmodeled `bCensored` reactions, `WillowInteractiveObject`
+    uncensored reactions, and dying `WillowPawn` death-animation fallback reactions reclassify to `NotPorted`.
+  - Line 254 (`KISMET`): filtered-out `SeqEvent_TakeHitRegionDamage` (evaluated after `AllowedDamageTypes` and cap) now
+    succeeds; threshold-met Kismet activation with `WorldInfo` present reclassifies to `NotPorted` (and add a
+    missing-`WorldInfo` accumulation case plus decode-skip `NotRead` tests).
   - Line 258 (`CONSUMER`): `WillowVehicle` and `WillowInteractiveObject` are now accepted consumers, and non-consumer
     classes return no-op instead of `NotRead`.
 
