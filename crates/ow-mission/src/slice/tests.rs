@@ -1293,11 +1293,11 @@ fn the_ai_hold_by_mode() {
     }
 }
 
-/// A dummy whose pawn's controller has an open answer (a `WillowPlayerController`, for `IAIInterface`), with the hold
-/// OnTakeDamage's first behavior and no variable links (reviews r1 and r2 of #456): in Off the hold is checked before
-/// the event fires, so its `NotYet { NotRead }` names that open answer, is not a partial-writes stop, and leaves the event untriggered, `Hit` unraised and
-/// the script not run. Reference keeps the no-op. A controller of a class with no open answer answers by its plain
-/// table, none here, so the script runs.
+/// A dummy whose pawn's controller is an unloaded handle (a `WillowPlayerController` export not loaded), with the hold
+/// OnTakeDamage's first behavior and no variable links (reviews r1 and r2 of #456; decision `2026-12-05-59`): in Off
+/// the hold is checked before the event fires, so its `NotYet { NotPorted }` names that unloaded controller, is not a
+/// partial-writes stop, and leaves the event untriggered, `Hit` unraised and the script not run. Reference keeps the
+/// no-op. A loaded controller with no answer answers none, so the script runs.
 #[test]
 fn the_first_hold_of_a_pawn_with_a_mind_is_refused_before_the_event_fires() {
     for mode in [ParityMode::Off, ParityMode::Reference] {
@@ -1312,8 +1312,8 @@ fn the_first_hold_of_a_pawn_with_a_mind_is_refused_before_the_event_fires() {
             ParityMode::Off => {
                 let e = r.unwrap_err();
                 let n = e.not_yet().expect("a NotYet");
-                assert_eq!(n.missing, Missing::NotRead, "{e:?}");
-                assert!(n.what.contains("goes to its Controller, a WillowGame.WillowPlayerController"), "{e:?}");
+                assert_eq!(n.missing, Missing::NotPorted, "{e:?}");
+                assert!(n.what.contains("goes to its Controller, an unloaded WillowGame.WillowPlayerController"), "{e:?}");
                 assert!(!n.what.contains("stopped after partial writes"), "{e:?}");
                 assert_eq!(s.dummy_event_triggers("OnTakeDamage"), 0, "the event state is untouched");
                 assert_eq!(env.remotes(), Vec::<String>::new(), "Hit was not raised");
@@ -1328,14 +1328,20 @@ fn the_first_hold_of_a_pawn_with_a_mind_is_refused_before_the_event_fires() {
     let mut env = Env::new(Map { hold: true, pawn: true, pawn_reference: true, ..Map::default() }, ParityMode::Off);
     let seen = hold_seen(env.vm());
     env.spawn();
+    {
+        let vm = env.vm();
+        let path = ow_core::ObjectPath::parse("GD_TargetDummy.Character.Pawn_Note").unwrap();
+        let note = vm.defs.find(&mut vm.space, &path).unwrap().unwrap();
+        vm.defs.ensure_loaded(&mut vm.space, note).unwrap();
+    }
     let s = env.slice.clone();
     assert!(s.hit_dummy(env.vm(), false).unwrap());
-    assert_eq!(*seen.borrow(), vec![env.slice.dummy_pawn().unwrap()], "a plain controller: the script ran");
+    assert_eq!(*seen.borrow(), vec![env.slice.dummy_pawn().unwrap()], "a loaded plain controller: the script ran");
 }
 
-/// The same pawn with the hold after `Hit` (review r2 of #456): what runs before the hold can change whether it is
-/// reached, so it is not checked ahead. The firing finds the refusal after the event triggered and `Hit` was raised,
-/// so the `NotYet` is terminal, prefixed "stopped after partial writes", its kind kept.
+/// The same pawn with the hold after `Hit` (review r2 of #456; decision `2026-12-05-59`): what runs before the hold
+/// can change whether it is reached, so it is not checked ahead. The firing finds the refusal after the event
+/// triggered and `Hit` was raised, so the `NotYet` is terminal, prefixed "stopped after partial writes", its kind kept.
 #[test]
 fn a_later_hold_is_refused_by_the_firing_as_a_terminal_stop() {
     let map = Map { hold: true, pawn: true, pawn_mind: true, ..Map::default() };
@@ -1346,9 +1352,9 @@ fn a_later_hold_is_refused_by_the_firing_as_a_terminal_stop() {
     let s = env.slice.clone();
     let e = s.hit_dummy(env.vm(), false).unwrap_err();
     let n = e.not_yet().expect("a NotYet");
-    assert_eq!(n.missing, Missing::NotRead, "the kind is kept: {e:?}");
+    assert_eq!(n.missing, Missing::NotPorted, "the kind is kept: {e:?}");
     assert!(n.what.starts_with("stopped after partial writes: "), "{e:?}");
-    assert!(n.what.contains("WillowPlayerController's QueryInterface answer for IAIInterface"), "{e:?}");
+    assert!(n.what.contains("an unloaded WillowGame.WillowPlayerController"), "{e:?}");
     assert_eq!(s.dummy_event_triggers("OnTakeDamage"), 1, "the event had triggered");
     assert_eq!(env.remotes(), vec!["Hit".to_string()], "Hit, ahead of the hold, was raised");
     assert!(seen.borrow().is_empty());

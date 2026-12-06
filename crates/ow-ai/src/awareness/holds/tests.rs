@@ -68,12 +68,20 @@ fn world_where(mode: ParityMode, refuse: Rc<dyn Fn(ObjRef) -> Option<VmError>>) 
     let vm = &mut e.vm;
     let root = vm.find_class("Core.Object").unwrap();
     vm.space.classes.define("GearboxFramework.IAIInterface", Some(root), vec![]).unwrap();
-    // A player controller, whose own QueryInterface answer for IAIInterface is still open (a `NotYet`): the AI pawn's
-    // `Controller` in the tests that need a context whose answer is not read. The mind's answer is read now (lane
-    // IMPL-GEARBOXMIND-QUERYINTERFACE), and a skeletal mesh component answers by #524's rule (review r1 of #602,
-    // item 2).
+    // A synthetic controller class whose QueryInterface answer is intentionally refused with `NotYet { NotRead }` in
+    // Off mode: every real controller rule is closed now (decision `2026-12-05-59`), so the tests use this synthetic
+    // stand-in to verify that Off pre-judges every context before running any script.
     let toy_root = vm.space.classes.by_path("Toy.ToyObject").unwrap();
-    vm.space.classes.define("WillowGame.WillowPlayerController", Some(toy_root), vec![]).unwrap();
+    let open_ctrl = vm.space.classes.define("Toy.ToyOpenController", Some(toy_root), vec![]).unwrap();
+    if mode == ParityMode::Off {
+        vm.register_interface_rule(
+            open_ctrl,
+            Rc::new(|_vm, _this, _iface| {
+                Err(ow_core::NotYet::not_read("Toy.ToyOpenController's synthetic QueryInterface refusal", "invented").into())
+            }),
+        )
+        .unwrap();
+    }
     let class = vm.find_class("ToyHolds.ToyHoldBehavior").unwrap();
     let behavior = make(vm, class, "Hold_57");
     let seen = Rc::new(RefCell::new(Vec::new()));
@@ -122,7 +130,7 @@ fn the_script_runs_unless_the_context_has_an_ai() {
         let err = apply(vm, behavior, &[e.ai]).unwrap_err();
         assert!(matches!(&err, VmError::NotYet(n) if n.missing == Missing::NotRead), "{mode:?}: {err}");
         let words = if mode == ParityMode::Off {
-            "goes to its Controller, a WillowGame.WillowPlayerController"
+            "goes to its Controller, a Toy.ToyOpenController"
         } else {
             "Pawn IAIInterface"
         };
@@ -134,10 +142,10 @@ fn the_script_runs_unless_the_context_has_an_ai() {
     }
 }
 
-/// Gives `pawn` a player controller as its `Controller` (see [`world_where`]).
+/// Gives `pawn` the synthetic refusing controller as its `Controller` (see [`world_where`]).
 fn with_open_controller(vm: &mut Vm, pawn: ObjRef) {
-    let class = vm.find_class("WillowGame.WillowPlayerController").unwrap();
-    let controller = make(vm, class, "ToyPlayer_0");
+    let class = vm.find_class("Toy.ToyOpenController").unwrap();
+    let controller = make(vm, class, "ToyOpen_0");
     let p = vm.space.prop(vm.space.heap.get(pawn).unwrap().class, "Controller").unwrap();
     vm.space.write(pawn, ow_object::ids::PropAddr::scalar(p), Value::Object(Some(controller))).unwrap();
 }
@@ -194,7 +202,7 @@ fn off_judges_every_context_first_and_reference_keeps_its_order() {
         assert!(!err.to_string().contains(ow_combat::holds::PARTIAL_WRITES), "{mode:?}: {err}");
         match mode {
             ParityMode::Off => {
-                assert!(err.to_string().contains("goes to its Controller, a WillowGame.WillowPlayerController"), "{err}");
+                assert!(err.to_string().contains("goes to its Controller, a Toy.ToyOpenController"), "{err}");
                 assert_eq!(*seen.borrow(), [], "no script call");
             }
             _ => assert_eq!(*seen.borrow(), [first], "Reference: the first context ran"),

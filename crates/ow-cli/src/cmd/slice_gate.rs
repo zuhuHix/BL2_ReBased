@@ -1876,8 +1876,12 @@ pub fn phaselock_setup_classes() -> Vec<&'static str> {
         pi::PLAYER_MASTER_INTERFACE,
     ];
     classes.push(pi::PAWN);
-    classes.extend([pi::WILLOW_AI_PAWN, pi::WILLOW_VEHICLE]);
-    classes.extend(pi::OPEN_ANSWERS.iter().map(|(path, _, _)| *path));
+    classes.extend([
+        pi::WILLOW_AI_PAWN,
+        pi::WILLOW_VEHICLE,
+        pi::WILLOW_WEAPON_PAWN,
+        pi::WILLOW_PLAYER_CONTROLLER,
+    ]);
     classes
 }
 
