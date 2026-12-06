@@ -4,7 +4,7 @@ AI-assisted (Antigravity / Gemini 4 Neon), analyst lane ANALYST-GUN-SHOTS-AND-DI
 `docs/decisions/2026-12/2026-12-04-23-record-gun-shots-and-dialog-group.md`. Read from the game executable with Ghidra
 (`tools/ghidra/run.ps1 -ReadOnly` and local read-only scripts under the machine lock). Field names and UnrealScript
 bytecode come from the cooked packages (`tools/ghidra/class_layout.py` and `research/script_disasm.py`). Written in our
-own words: no decompiler output, pseudo-code, addresses, offsets, or listing structure is reproduced here, and raw
+own words: no raw listings, pseudo-code, addresses, offsets, or listing structure is reproduced here, and raw
 output stays under ignored `local/analysis/`. **Every rule is UNVERIFIED in the running game.** Section 7 gives the
 bl-sdk checks that would confirm them.
 
@@ -21,67 +21,63 @@ implemented:
 |---|---|---|---|---|
 | 1 | Multi-pellet shots (`shot.rs:51`) | `SharedFireAmmunition` spends `ShotCost` ONCE per trigger pull before `InstantFire` loops `0..ProjectilesPerShot`; in `WillowLightProjectileManager.AddProj`, the previously unidentified shooter check is `Pawn.IsPlayerPawn()` (`WillowPlayerPawn`: always true; other pawns: `Controller != None` and `Controller.bIsPlayer`). Player multi-pellet `Bullet` shots store `GetMultiProjectileDamage()` (splitting ONLY `MT_PreAdd`/`MT_PostAdd` bonus damage by `ProjectilesPerShot`, NOT base weapon damage); AI, single-pellet, and `HitScan` shots store full `InstantHitDamage` | high | UNVERIFIED |
 | 2 | Firing-mode selection and `DamageTypeDefinition` (`shot.rs:29,46,57`) | Settles `shot.rs:46`: `InstantFire` returns immediately when `GetFiringModeDefinition()` is None (ammo already spent), while `FiringModeDefinitionFire` defensively treats None as HitScan only if invoked directly. Matches `GetFiringModeDefinition` priority (barrel, else elemental, else type). `GetDamageTypeDefinitionForFiringMode` is a **pure override**: `FiringModeDef.DamageTypeDefinition` if non-None, else `InstantHitDamageTypeDefinitions[0]`, else None | high | UNVERIFIED |
-| 3 | `ImpactResponses` and `RunBehaviorsForImpact` (`shot.rs:54-56`) | `GetDamageSurfaceTypeFromImpact` queries `WillowGame.IDamageSurface.GetDamageSurfaceTypeFromHit(Impact.HitInfo)` on `HitActor` (else 0). `GetImpactResponseIndex` scans `ImpactResponses` for the first matching `DamageSurfaceType` (-1 if none). `ProcessInstantHitBullet` skips `TakeDamage` when `bDisableRegularBulletDamage` is true, then always calls `RunBehaviorsForImpact`, which packs `"ImpactData"` into `Engine.BehaviorBase.BehaviorParameters` (`Parameters` entries of `BehaviorParameterUnion` using fields `ParameterName` and `ImpactInfoData`), brackets `WillowGame.Behavior_Explode` entries with `FiringModeDef.ExplosionOverrideDefinition` (target field is not a cooked UProperty on `Behavior_Explode`; non-None override stays `NotRead` in Off), and runs `OnAnyImpact` then `ImpactResponses[idx].Behaviors` via `BehaviorBase.RunBehaviors` (gameplay-capable, not presentation-only) | high | UNVERIFIED |
+| 3 | `ImpactResponses` and `RunBehaviorsForImpact` (`shot.rs:54-56`) | `GetDamageSurfaceTypeFromImpact` queries `WillowGame.IDamageSurface.GetDamageSurfaceTypeFromHit(Impact.HitInfo)` on `HitActor` (else 0). `GetImpactResponseIndex` scans `ImpactResponses` for the first matching `DamageSurfaceType` (-1 if none). `ProcessInstantHitBullet` skips `TakeDamage` when `bDisableRegularBulletDamage` is true, then always calls `RunBehaviorsForImpact`, which packs `"ImpactData"` into `Engine.BehaviorBase.BehaviorParameters` (`Parameters` entries of `BehaviorParameterUnion` using fields `ParameterName` and `ImpactInfoData`), brackets `WillowGame.Behavior_Explode` entries with `FiringModeDef.ExplosionOverrideDefinition` (target field is not a cooked property on `Behavior_Explode`; non-None override stays `NotRead` in Off), and runs `OnAnyImpact` then `ImpactResponses[idx].Behaviors` via `BehaviorBase.RunBehaviors` (gameplay-capable, not presentation-only) | high | UNVERIFIED |
 | 4 | `WillowDialogManager.TriggerGroupEvent` (PR #833) | `WillowDialogManager` inherits `GearboxDialogManager.TriggerGroupEvent` unchanged (no override). Mutates `EventDataPool` (`UseCount`, `EventInfo`, `Instigator`, `Other`, `ObjectParameter`, `LastTalker = None`) and synchronously calls `EventNode.ActivateOutput(0)`. Hub ruling (2026-12-04, decision `2026-12-04-23`, extending `2026-12-04-05`, Off only) keeps general `TriggerGroupEvent` strict while approving a logged Off headless presentation stand-in specifically for void fire-and-forget `TriggerTemplateEvent` / `StaticTriggerTemplateEvent` chatter | high | UNVERIFIED |
 
 ## 2. Multi-pellet weapon shots (`shot.rs:51`)
 
 ### 2.1 Trigger pull, ammo consumption, and pellet loop
 
-1. **Ammo is consumed once per trigger pull:** script `WillowWeapon.SharedFireAmmunition` calls
-   `ConsumeAmmo(CurrentFireMode)` (which calls `AddAmmo(-ShotCost)`, where `WillowWeapon.ShotCost` is a cooked
-   `IntAttributeProperty`, unless `InvManager.bInfiniteAmmo` is true), and only then calls `InstantFire()`.
-   `ConsumeAmmo` never runs inside the `ProjectilesPerShot` loop.
-2. **Pellet loop in `FiringModeDefinitionFire` (`Bullet`, `HitScan`, `Beam`):** advances `UpdateFiredStats(1)` and
-   `IncrementFlashCount()` once, computes `StartTrace = InstantFireStartTrace()` and `AimAdjustment =
-   GetAdjustedAim(StartTrace)`, then loops `i` from `0` to `ProjectilesPerShot - 1`:
-   - Calls `FiringModeDefinition.GetFiringPatternAdjustments(AimAdjustment, Spread, out FiringPatternAimAdjustment, out
-     CustomWaveMotion, NextFiringPatternIndex)`.
-   - Applies `AddSpread(FiringPatternAimAdjustment)` unless `FiringModeDefinition.bSuppressWeaponSpread` is true.
-   - For `HitScan` (`FireType == 3`): traces and appends hits to `ImpactList`; after the loop finishes, calls
-     `ProcessInstantHitBullet(CurrentFireMode, ImpactList[j], InstantHitDamage, FiringModeDefinition, ...,
-     IsOvercharged())` for each collected impact, passing full **`InstantHitDamage`** (never calls
-     `GetMultiProjectileDamage`).
-   - For `Bullet` (`FireType == 0`): calls `WillowLightProjectileManager.AddProj(StartTrace, HitLocation, Instigator,
-     FiringModeDefinition, true, IsOvercharged(), ShouldBulletRicochetTowardsEnemy())` once per pellet.
-   - After the loop, when `AutomaticBurstCount == 0` or `CurrentBurstShotCount >= AutomaticBurstCount`, calls
-     `FiringModeDefinition.NotifyFiringPatternWhenShotComplete(NextFiringPatternIndex)`.
-3. **Pellet loop in `ProjectileDefinitionFire` (`Rocket`, `FireType == 2`):** advances `UpdateFiredStats(1)` and
-   `IncrementFlashCount()` once, then loops `0..ProjectilesPerShot - 1` running the same pattern/spread calculation and
-   spawning one `ProjectileDefinition.ProjectileClass` actor per pellet (initialized via `InitializeFromDefinition`,
-   `WeaponTypeDefinition.ProjectileBaseValues`, `InitWithWaveMotion`, and `InitStats`).
+- **Inputs:** receiver `WillowWeapon` (`CurrentFireMode`, `ShotCost`, `ProjectilesPerShot`, `InstantHitDamage`,
+  `Spread`, `AutomaticBurstCount`, `CurrentBurstShotCount`, `NextFiringPatternIndex`, `Instigator`, `InvManager`),
+  resolved `FiringModeDefinition` (`FireType`, `bSuppressWeaponSpread`), and `WillowLightProjectileManager`.
+- **Observable results:**
+  - **Ammo consumption:** `SharedFireAmmunition` invokes `ConsumeAmmo(CurrentFireMode)` (calling `AddAmmo(-ShotCost)`
+    unless `InvManager.bInfiniteAmmo` is true) **once per trigger pull**, never inside the pellet loop.
+  - **`FiringModeDefinitionFire` (`Bullet` (`0`), `Beam` (`1`), `HitScan` (`3`)):** calls `UpdateFiredStats(1)` and
+    `IncrementFlashCount()` once, computes `StartTrace = InstantFireStartTrace()` and
+    `AimAdjustment = GetAdjustedAim(StartTrace)`, and executes `ProjectilesPerShot` iterations (`0 .. ProjectilesPerShot - 1`):
+    - Each iteration resolves `FiringModeDefinition.GetFiringPatternAdjustments(...)` and applies `AddSpread(...)`
+      unless `FiringModeDefinition.bSuppressWeaponSpread` is true.
+    - **`HitScan` (`3`):** traces each pellet into `ImpactList`; after all pellets trace, invokes
+      `ProcessInstantHitBullet` for each collected impact passing full **`InstantHitDamage`** (never calls
+      `GetMultiProjectileDamage`).
+    - **`Bullet` (`0`):** calls `WillowLightProjectileManager.AddProj(StartTrace, HitLocation, Instigator,
+      FiringModeDefinition, true, IsOvercharged(), ShouldBulletRicochetTowardsEnemy())` once per pellet.
+    - After the loop finishes, calls `NotifyFiringPatternWhenShotComplete(NextFiringPatternIndex)` when
+      `AutomaticBurstCount == 0` or `CurrentBurstShotCount >= AutomaticBurstCount`.
+  - **`ProjectileDefinitionFire` (`Rocket` (`2`)):** calls `UpdateFiredStats(1)` and `IncrementFlashCount()` once,
+    then runs `ProjectilesPerShot` iterations with the same pattern/spread adjustment, spawning one
+    `ProjectileDefinition.ProjectileClass` actor per pellet (initialized via `InitializeFromDefinition`,
+    `WeaponTypeDefinition.ProjectileBaseValues`, `InitWithWaveMotion`, and `InitStats`).
+- **Side effects and observable ordering constraints:** `ConsumeAmmo` commits before `InstantFire()` runs (so ammo is
+  already spent even if `GetFiringModeDefinition()` is `None`); for `HitScan`, all pellet traces collect into
+  `ImpactList` before any `ProcessInstantHitBullet` damage call fires.
 
 ### 2.2 Per-pellet damage in `AddProj` and `GetMultiProjectileDamage`
 
-In `WillowLightProjectileManager.AddProj`, the previously unidentified virtual check on the `Shooter` pawn (the
-`Instigator` argument) is **`Pawn.IsPlayerPawn()`**:
+In `WillowLightProjectileManager.AddProj`, the shooter check on the `Shooter` (`Instigator`) pawn is
+**`Pawn.IsPlayerPawn()`** (`WillowPlayerPawn` always returns `true`; `Pawn`, `GearboxPawn`, `WillowPawn`, and
+`WillowAIPawn` return `true` iff `Controller != None` and `Controller.bIsPlayer` is true):
 
-- `WillowPlayerPawn`: unconditionally returns `true` (`1`).
-- `Pawn`, `GearboxPawn`, `WillowPawn`, `WillowAIPawn`: returns `true` when `Controller` is non-None and
-  `Controller.bIsPlayer` is true; otherwise `false`.
+- **Inputs:** `Weapon` (`ProjectilesPerShot`, `InstantHitDamage`, `InstantHitDamageBaseValue`,
+  `InstantHitDamageModifierStack`) and `Shooter` (`Instigator`).
+- **Observable results:**
+  - When `Weapon.ProjectilesPerShot == 1`, `Shooter == None`, or `Shooter.IsPlayerPawn()` is false: `AddProj` stores
+    full **`Weapon.InstantHitDamage`**.
+  - When `Weapon.ProjectilesPerShot > 1` and `Shooter.IsPlayerPawn()` is true: `AddProj` stores
+    **`Weapon.GetMultiProjectileDamage()`**, which aggregates `Weapon.InstantHitDamageModifierStack` into
+    `scale_pos` (`MT_Scale` (`0`) values `> 0.0`), `scale_neg` (`MT_Scale` values `<= 0.0`),
+    `scale_factor = (1.0 + scale_pos) / (1.0 - scale_neg)`, `pre_add` (`MT_PreAdd` (`1`)), and `post_add`
+    (`MT_PostAdd` (`2`), such as amp shield bonuses), returning:
 
-`AddProj` picks the pellet's stored damage using that check:
+    `per_pellet = (pre_add * scale_factor + post_add) / ProjectilesPerShot + InstantHitDamageBaseValue * scale_factor`
 
-- When `Weapon.ProjectilesPerShot == 1`, or `Shooter` is None, or `Shooter.IsPlayerPawn()` is false: stores full
-  **`Weapon.InstantHitDamage`**.
-- Otherwise (`Weapon.ProjectilesPerShot > 1` and `Shooter.IsPlayerPawn()` is true): stores
-  **`Weapon.GetMultiProjectileDamage()`**.
-
-`WillowWeapon.GetMultiProjectileDamage()` walks `Weapon.InstantHitDamageModifierStack`:
-
-1. Sums `MT_Scale` (type 0) modifiers: values `> 0.0` into `scale_pos`, values `<= 0.0` into `scale_neg`, yielding
-   `scale_factor = (1.0 + scale_pos) / (1.0 - scale_neg)`.
-2. Sums `MT_PreAdd` (type 1) modifiers into `pre_add`, and `MT_PostAdd` (type 2, such as amp shield bonuses) into
-   `post_add`.
-3. Returns:
-
-   `per_pellet = (pre_add * scale_factor + post_add) / ProjectilesPerShot + InstantHitDamageBaseValue * scale_factor`
-
-**Key consequence:** base weapon damage (`InstantHitDamageBaseValue * scale_factor`) is **never** divided by
-`ProjectilesPerShot`: every pellet carries full scaled base damage! Only `MT_PreAdd` and `MT_PostAdd` bonus damage is
-divided across the `ProjectilesPerShot` pellets. When `pre_add == 0.0` and `post_add == 0.0`,
-`GetMultiProjectileDamage()` equals `InstantHitDamage` exactly, matching the live bullymong shotgun observations in
-`PROJECTILE_FIRING_PATTERNS_LIVE.md`.
+- **Side effects and observable ordering constraints:** read-only damage calculation. Base weapon damage
+  (`InstantHitDamageBaseValue * scale_factor`) is **never** divided by `ProjectilesPerShot`; only `MT_PreAdd` and
+  `MT_PostAdd` bonus damage splits across pellets. When `pre_add == 0.0` and `post_add == 0.0`,
+  `GetMultiProjectileDamage()` equals `InstantHitDamage` exactly, matching the live bullymong shotgun observations in
+  `PROJECTILE_FIRING_PATTERNS_LIVE.md`.
 
 ## 3. Firing-mode selection and `DamageTypeDefinition` (`shot.rs:29,46,57`)
 
@@ -106,13 +102,9 @@ hits are produced).
 ### 3.2 Elemental part `FiringMode` priority (`shot.rs:29`)
 
 Static inspection of `WillowWeapon.GetFiringModeDefinition` matches `NATIVE_WEAPON_GET_FIRING_MODE.md` section 2
-unchanged (`UNVERIFIED` in game):
-
-1. `DefinitionData.BarrelPartDefinition.CustomFiringModeDefinition` (when barrel part and its field are non-None);
-2. else `DefinitionData.ElementalPartDefinition.CustomFiringModeDefinition` (when elemental part and its field are
-   non-None);
-3. else `DefinitionData.WeaponTypeDefinition.DefaultFiringModeDefinition` (when weapon type is non-None);
-4. else `None`.
+unchanged (`UNVERIFIED` in game): selects `DefinitionData.BarrelPartDefinition.CustomFiringModeDefinition` if non-None,
+else `DefinitionData.ElementalPartDefinition.CustomFiringModeDefinition` if non-None, else
+`DefinitionData.WeaponTypeDefinition.DefaultFiringModeDefinition` if non-None, else `None`.
 
 ### 3.3 Firing-mode `DamageTypeDefinition` override (`shot.rs:57`)
 
@@ -120,53 +112,49 @@ unchanged (`UNVERIFIED` in game):
   `ElementalPartDefinition.CustomDamageTypeDefinition` when set, else
   `WeaponTypeDefinition.DefaultDamageTypeDefinition`. `ClientInitializeFromWeaponTypeDefinition` stores that result in
   `InstantHitDamageTypeDefinitions[0]`.
-- `WillowWeapon.GetDamageTypeDefinitionForFiringMode(FiringModeDef)` (called directly by `ProcessInstantHitBullet` when
-  configuring the damage pipeline) is a **pure override**, not a merge:
-  1. If `FiringModeDef` is non-None and `FiringModeDef.DamageTypeDefinition` is non-None: returns
-     `FiringModeDef.DamageTypeDefinition`.
-  2. Else if `InstantHitDamageTypeDefinitions.Length > 0`: returns `InstantHitDamageTypeDefinitions[0]`.
-  3. Else returns `None`.
-  *(Note: `GetDamageTypeDefinitionForFiringMode` always indexes element `0` of `InstantHitDamageTypeDefinitions`, not
-  `CurrentFireMode`.)*
+- `WillowWeapon.GetDamageTypeDefinitionForFiringMode(FiringModeDef)` (called by `ProcessInstantHitBullet` when
+  configuring the damage pipeline) is a **pure override**, not a merge: returns `FiringModeDef.DamageTypeDefinition`
+  when `FiringModeDef` and its field are non-None, else `InstantHitDamageTypeDefinitions[0]` when
+  `InstantHitDamageTypeDefinitions.Length > 0`, else `None`. *(Always indexes element `0` of
+  `InstantHitDamageTypeDefinitions`, not `CurrentFireMode`.)*
 
 ## 4. `ImpactResponses` and `RunBehaviorsForImpact` (`shot.rs:54-56`)
 
-### 4.1 Surface lookup and response selection
+### 4.1 Surface lookup, response selection, and `ProcessInstantHitBullet` / `RunBehaviorsForImpact` contract
 
-1. **`WillowWeapon.GetDamageSurfaceTypeFromImpact(Impact)`:** when `Impact.HitActor` is non-None, queries
-   `Impact.HitActor` for `WillowGame.IDamageSurface` (declared in cooked `WillowGame.upk`) via `QueryInterface` and
-   calls `GetDamageSurfaceTypeFromHit` with `Impact.HitInfo`, returning the resulting `EDamageSurfaceType` value. When
-   `HitActor` is None or does not implement `WillowGame.IDamageSurface`, returns `0` (`SURFACE_Default`).
-2. **`FiringModeDefinition.GetImpactResponseIndex(SurfaceType)`:** linearly scans
-   `FiringModeDefinition.ImpactResponses` (array of `BulletImpactEventData`: `DamageSurfaceType`,
-   `bDisableRegularBulletDamage`, `Behaviors`) from index `0` and returns the first index whose `DamageSurfaceType`
-   equals `SurfaceType`, or `-1` when no entry matches.
-
-### 4.2 Execution order in `ProcessInstantHitBullet` and `RunBehaviorsForImpact`
-
-For a direct hit with non-None `FiringModeDef`, `ProcessInstantHitBullet` runs:
-
-1. Computes `surface = GetDamageSurfaceTypeFromImpact(Impact)` and `idx =
-   FiringModeDef.GetImpactResponseIndex(surface)`.
-2. Notifies the hit-tracking helper, then checks `idx`: if `0 <= idx < FiringModeDef.ImpactResponses.Length` and
-   `FiringModeDef.ImpactResponses[idx].bDisableRegularBulletDamage` is true, **skips the entire `TakeDamage` block**
-   and jumps straight to step 4.
-3. Otherwise builds/uses the `DamagePipeline` with `DamageTypeDef =
-   GetDamageTypeDefinitionForFiringMode(FiringModeDef)`, sets `ImpactDef = InstantHitImpactDefinitions[FireMode]`
-   unless `FiringModeDef.bSuppressImpactEffects` is true, and calls `HitActor.TakeDamage(Damage, InstigatorController,
-   HitLocation, Momentum, InstantHitDamageTypes[FireMode], HitInfo, Self, Pipeline)`.
-4. Unconditionally invokes `FiringModeDef.RunBehaviorsForImpact(idx, Impact, ...)`:
-   - Packs `Impact` into cooked `Engine.BehaviorBase.BehaviorParameters` (`Parameters` array of `BehaviorParameterUnion`
-     with `ParameterName = 'ImpactData'` and `ImpactInfoData = Impact`) and appends it to the caller's parameter list.
-   - Runs `FiringModeDef.OnAnyImpact` via `BehaviorBase.RunBehaviors`, bracketing the call with a helper that scans the
-     behavior array and temporarily writes `FiringModeDef.ExplosionOverrideDefinition` onto any
-     `WillowGame.Behavior_Explode` element (clearing it back to `None` afterwards). *(Cooked UPK check:
-     `WillowGame.Behavior_Explode` declares `Definition`, `SelfActor`, `OverrideActor`, `OverrideName`, and
-     `OverrideContext`, and has no UProperty named `ExplosionOverrideDefinition`; whether the helper writes a native
-     override member or `Definition` is unconfirmed here, so Off leaves a non-None `ExplosionOverrideDefinition` on a
-     `Behavior_Explode` entry as write-free `NotRead`.)*
-   - If `0 <= idx < FiringModeDef.ImpactResponses.Length`, runs `FiringModeDef.ImpactResponses[idx].Behaviors` via
-     `BehaviorBase.RunBehaviors` with the exact same `Behavior_Explode` override bracket.
+- **Inputs:** direct-hit `Impact` (`HitActor`, `HitInfo`, `HitLocation`), non-None `FiringModeDef` (`ImpactResponses`,
+  `OnAnyImpact`, `bSuppressImpactEffects`, `ExplosionOverrideDefinition`), `FireMode`, `Damage`, `Momentum`,
+  `InstigatorController`, `InstantHitDamageTypes`, and `InstantHitImpactDefinitions`.
+- **Observable results:**
+  - **Surface lookup (`WillowWeapon.GetDamageSurfaceTypeFromImpact`):** queries `Impact.HitActor` for
+    `WillowGame.IDamageSurface` (declared in cooked `WillowGame.upk`) and returns
+    `GetDamageSurfaceTypeFromHit(Impact.HitInfo)`; returns `0` (`SURFACE_Default`) if `HitActor` is `None` or does not
+    implement `WillowGame.IDamageSurface`.
+  - **Response index (`FiringModeDefinition.GetImpactResponseIndex`):** returns the first index (`0..`) in
+    `FiringModeDef.ImpactResponses` (`BulletImpactEventData`: `DamageSurfaceType`, `bDisableRegularBulletDamage`,
+    `Behaviors`) whose `DamageSurfaceType` equals `surface`, or `-1` if none matches.
+  - **Damage dispatch:** if `0 <= idx < ImpactResponses.Length` and
+    `ImpactResponses[idx].bDisableRegularBulletDamage` is true, **skips `TakeDamage` entirely**. Otherwise configures
+    `DamagePipeline` with `DamageTypeDef = GetDamageTypeDefinitionForFiringMode(FiringModeDef)` and
+    `ImpactDef = InstantHitImpactDefinitions[FireMode]` (unless `FiringModeDef.bSuppressImpactEffects` is true), and
+    invokes `HitActor.TakeDamage(Damage, InstigatorController, HitLocation, Momentum, InstantHitDamageTypes[FireMode],
+    HitInfo, Self, Pipeline)`.
+  - **Impact behaviors (`FiringModeDef.RunBehaviorsForImpact`):** runs unconditionally (even when `TakeDamage` was
+    skipped):
+    - Packs `Impact` into cooked `Engine.BehaviorBase.BehaviorParameters` (`Parameters` array of `BehaviorParameterUnion`
+      with `ParameterName = 'ImpactData'` and `ImpactInfoData = Impact`) appended to the caller's parameter list.
+    - Runs `FiringModeDef.OnAnyImpact` via `BehaviorBase.RunBehaviors`, then (if `0 <= idx < ImpactResponses.Length`)
+      runs `FiringModeDef.ImpactResponses[idx].Behaviors` via `BehaviorBase.RunBehaviors`.
+    - Each `BehaviorBase.RunBehaviors` call is bracketed by an override helper that temporarily applies
+      `FiringModeDef.ExplosionOverrideDefinition` to any `WillowGame.Behavior_Explode` entries in the array and clears
+      it back to `None` afterward. *(Cooked UPK check: `WillowGame.Behavior_Explode` declares `Definition`, `SelfActor`,
+      `OverrideActor`, `OverrideName`, and `OverrideContext`, and has no cooked property named
+      `ExplosionOverrideDefinition`; whether the helper writes a native override member or `Definition` is unconfirmed
+      here, so Off leaves a non-None `ExplosionOverrideDefinition` on a `Behavior_Explode` entry as write-free
+      `NotRead`.)*
+- **Side effects and observable ordering constraints:** hit-tracking notification runs before `TakeDamage`; `TakeDamage`
+  (when not disabled) completes before `RunBehaviorsForImpact`; and `OnAnyImpact` executes before
+  `ImpactResponses[idx].Behaviors`.
 
 **Presentation vs gameplay separation in headless Off:** `RunBehaviorsForImpact` is a **gameplay-capable behavior
 dispatcher** (explicitly supporting `Behavior_Explode` for explosive bullets, as well as status-effect or projectile
@@ -179,19 +167,20 @@ contract or `NotRead`).
 ## 5. `WillowDialogManager.TriggerGroupEvent` (PR #833)
 
 Static inspection shows that **`WillowDialogManager` inherits `GearboxDialogManager.TriggerGroupEvent` unchanged with
-no override**: both classes share the exact same native body documented in `NATIVE_DIALOG.md` (`UNVERIFIED` in game):
+no override**, sharing the body documented in `NATIVE_DIALOG.md` (`UNVERIFIED` in game):
 
-1. **No-op guards (return `None`, zero writes):** returns `None` when `this`, `Group`, or `Tag` is None; when
-   `Tag.IsValid()` returns false; when `Tag.bSoundEffect` is false and `WorldInfo.NetMode == NM_Client`; or when
-   `Group.FindEvent(Tag)` finds no enabled `DialogEvents` entry matching `Tag`.
-2. **State mutations (when a matching enabled event is found):**
-   - Acquires a `GearboxDialogEventData` from `EventDataPool` (or binds the caller's `Reuse` object), setting
-     `EventInfo`, incrementing `UseCount` on pool reuse, writing `Instigator`, `Other`, `ObjectParameter`, and clearing
-     `LastTalker = None`.
-   - Synchronously invokes `EventNode.ActivateOutput(0)`, which traverses the dialog graph (`Chance`, `Compare`,
-     `ObjectParameterSwitch`, `RandomBranch`, `MissionSwitch`, `Trigger`, `Talk` acts) and starts Wwise audio /
-     talker live-line state.
-   - Returns the `GearboxDialogEventData`.
+- **Inputs:** receiver dialog manager (`EventDataPool`), `Group`, `Tag` (`IsValid()`, `bSoundEffect`), `WorldInfo.NetMode`,
+  `Instigator`, `Other`, `ObjectParameter`, and optional `Reuse` object.
+- **Observable results:**
+  - **No-op guards (return `None`, zero writes):** returns `None` when `this`, `Group`, or `Tag` is `None`; when
+    `Tag.IsValid()` is false; when `Tag.bSoundEffect` is false and `WorldInfo.NetMode == NM_Client`; or when
+    `Group.FindEvent(Tag)` finds no enabled `DialogEvents` entry matching `Tag`.
+  - **Matched enabled event:** acquires a `GearboxDialogEventData` from `EventDataPool` (or binds `Reuse`), sets
+    `EventInfo`, increments `UseCount` on pool reuse, writes `Instigator`, `Other`, `ObjectParameter`, clears
+    `LastTalker = None`, synchronously triggers `EventNode.ActivateOutput(0)` (traversing the dialog graph and starting
+    Wwise audio / talker live-line state), and returns the `GearboxDialogEventData`.
+- **Side effects and observable ordering constraints:** `GearboxDialogEventData` fields are populated before
+  `EventNode.ActivateOutput(0)` runs synchronously.
 
 **Implications for `NATIVE_DIALOG_TEMPLATE_AND_LOOT_GAMESTAGE.md` (PR #833:
 `WillowDialogGlobalsDefinition.TriggerTemplateEvent` / `StaticTriggerTemplateEvent`):**
@@ -250,7 +239,7 @@ no override**: both classes share the exact same native body documented in `NATI
    - **Preflight and partial-write safety:** before invoking `TakeDamage` or any impact behavior, preflight
      `FiringModeDef`, `ExplosionOverrideDefinition`, `OnAnyImpact`, `ImpactResponses`, and `HitActor` so that a
      non-None `FiringModeDef.ExplosionOverrideDefinition` targeting a `WillowGame.Behavior_Explode` element (no cooked
-     override UProperty) or an unmodelled `IDamageSurface` hit-info read refuses write-free `NotRead`. If a behavior
+     override property) or an unmodelled `IDamageSurface` hit-info read refuses write-free `NotRead`. If a behavior
      inside `OnAnyImpact` or `ImpactResponses[idx].Behaviors` refuses *after* `TakeDamage` (or an earlier impact
      behavior) has already mutated state, surface the refusal with `after_partial_writes`.
    - **Synthetic tests:** (a) non-empty `ImpactResponses` with no matching surface runs `TakeDamage` normally and runs

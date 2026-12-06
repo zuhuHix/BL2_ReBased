@@ -42,7 +42,7 @@ Record the clean-room analysis and `ParityMode::Off` implementer contracts in
    `bDisableRegularBulletDamage` is true, then always calls `RunBehaviorsForImpact`, which packs `"ImpactData"` into
    cooked `Engine.BehaviorBase.BehaviorParameters.Parameters` (`BehaviorParameterUnion` fields `ParameterName` and
    `ImpactInfoData`), brackets `WillowGame.Behavior_Explode` entries with `FiringModeDef.ExplosionOverrideDefinition`
-   (kept write-free `NotRead` in Off when non-None since cooked `Behavior_Explode` declares no override UProperty), and
+   (kept write-free `NotRead` in Off when non-None since cooked `Behavior_Explode` declares no override property), and
    runs `OnAnyImpact` then `ImpactResponses[idx].Behaviors` via `BehaviorBase.RunBehaviors` (gameplay-capable, not
    presentation-only).
 4. **`WillowDialogManager.TriggerGroupEvent`:** inherits `GearboxDialogManager.TriggerGroupEvent` unchanged (no
@@ -63,5 +63,5 @@ Record the clean-room analysis and `ParityMode::Off` implementer contracts in
   `NATIVE_GUN_SHOTS_AND_DIALOG_GROUP.md`, `NATIVE_INDEX.md`, `NATIVE_DIALOG.md`, and `GATES.md`, removed low-level
   implementation and draft wording across all touched notes, aligned cooked UPK names (`WillowGame.IDamageSurface`,
   `Engine.BehaviorBase.BehaviorParameters.Parameters` (`BehaviorParameterUnion` fields `ParameterName` and
-  `ImpactInfoData`), `WillowGame.Behavior_Explode` non-UProperty override note, `WillowWeapon.ShotCost`), and tightened
+  `ImpactInfoData`), `WillowGame.Behavior_Explode` non-reflected override note, `WillowWeapon.ShotCost`), and tightened
   static-read phrasing so every rule remains explicitly `UNVERIFIED` in game.

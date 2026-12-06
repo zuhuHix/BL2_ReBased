@@ -345,8 +345,8 @@ actor and a proxy interface) the proxy is used. For an actor that takes the dire
 2. `GetImpactResponseIndex`: the first `ImpactResponses` entry whose `DamageSurfaceType` equals it (-1 when none).
 3. If that entry has `bDisableRegularBulletDamage`, no damage; else the damage is applied with the damage type and,
    unless `bSuppressImpactEffects`, `InstantHitImpactDefinitions[fire mode]` as the impact definition.
-4. `RunBehaviorsForImpact` runs the entry's `Behaviors` and `OnAnyImpact` (decompiled, not worked through). *(Read
-   since, 2026-12-04, UNVERIFIED in game: [NATIVE_GUN_SHOTS_AND_DIALOG_GROUP.md](NATIVE_GUN_SHOTS_AND_DIALOG_GROUP.md)
+4. `RunBehaviorsForImpact` runs the entry's `Behaviors` and `OnAnyImpact` (decompiled, not worked through).
+   *(Read since, 2026-12-04, UNVERIFIED in game: [NATIVE_GUN_SHOTS_AND_DIALOG_GROUP.md](NATIVE_GUN_SHOTS_AND_DIALOG_GROUP.md)
    sections 3.3 and 4 record `GetDamageTypeDefinitionForFiringMode` as a pure override, `GetDamageSurfaceTypeFromImpact`
    via `WillowGame.IDamageSurface`, and `RunBehaviorsForImpact`'s `BehaviorParameters.Parameters` `"ImpactData"` payload
    plus `WillowGame.Behavior_Explode` override note.)*
