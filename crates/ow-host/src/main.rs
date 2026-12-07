@@ -95,6 +95,29 @@ fn main() -> ExitCode {
             Ok(()) => play(&game, &map, Some(&script), weapon.as_deref(), world, &ui_swfs, None),
             Err(code) => code,
         },
+        Command::SliceGate { game, cooked, windowed, past_errors, ui_swfs, vsync, size } => {
+            let mode = match ow_core::parity::init_parity_mode() {
+                Ok(m) => m,
+                Err(e) => {
+                    eprintln!("ow-host: {e}");
+                    return ExitCode::from(1);
+                }
+            };
+            let config = ow_host::slice_gate::Config {
+                game,
+                cooked,
+                windowed,
+                grading: if past_errors {
+                    ow_host::slice_gate::Grading::PastErrors
+                } else {
+                    ow_host::slice_gate::Grading::Strict
+                },
+                ui_swfs,
+                vsync,
+                size,
+            };
+            ow_host::slice_gate::run(&config, mode)
+        }
         Command::Window { game, frames, vsync, time_limit } => match check(&game) {
             Ok(()) => window(RunOptions {
                 frames,

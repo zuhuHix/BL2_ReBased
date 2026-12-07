@@ -93,6 +93,7 @@ pub mod movement;
 pub mod nav;
 pub mod overlay;
 pub mod play;
+pub mod slice_gate;
 pub mod weapon;
 pub mod world;
 

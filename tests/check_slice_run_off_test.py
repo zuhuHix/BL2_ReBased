@@ -208,6 +208,51 @@ class Parse(unittest.TestCase):
         with self.assertRaises(chk.Malformed):
             chk.parse(lines(rows))
 
+    def test_host_play_passes_14_of_14_and_enforces_strict_steps(self):
+        rows = all_ok()
+        for r in rows:
+            r['driver'] = 'host-play'
+            r['harness'] = ['harness input: synthetic host fixture (PORT FIXTURE; UNVERIFIED)']
+        parsed = chk.parse(lines(rows))
+        self.assertEqual(chk.counts(parsed), {'ok': 14, 'notyet': 0, 'error': 0})
+        self.assertTrue(chk.passes(parsed))
+
+        # Link 2 (reach_fight_area) under host-play still requires exact ARRIVAL_STEPS.
+        for bad_steps in (['load', 'spawn', 'walk'], ['fight_area'], ['load', 'spawn', 'walk', 'fight_area', 'extra']):
+            broken = list(rows)
+            broken[1] = dict(rows[1], steps=bad_steps)
+            with self.assertRaises(chk.Malformed, msg=f'host-play link 2 steps {bad_steps!r}'):
+                chk.parse(lines(broken))
+
+        # Link 9 (phaselock_enemy) under host-play still requires exact CAST_STEPS.
+        for bad_steps in (['spawn'], ['cast'], ['cast', 'spawn'], ['spawn', 'cast', 'extra']):
+            broken = list(rows)
+            broken[8] = dict(rows[8], steps=bad_steps)
+            with self.assertRaises(chk.Malformed, msg=f'host-play link 9 steps {bad_steps!r}'):
+                chk.parse(lines(broken))
+
+        # Malformed harness field is rejected.
+        broken = list(rows)
+        broken[0] = dict(rows[0], harness='not-a-list')
+        with self.assertRaises(chk.Malformed):
+            chk.parse(lines(broken))
+        broken[0] = dict(rows[0], harness=[123])
+        with self.assertRaises(chk.Malformed):
+            chk.parse(lines(broken))
+
+        # Failures and notyet under host-play fail the gate and are counted.
+        failed = list(rows)
+        failed[2] = row(3, 'notyet', driver='host-play', stop=stop('synthetic notyet', 'Native.X', 'SLICE_GATE.md'))
+        failed[4] = row(5, 'notyet', driver='host-play', blocked_by='kill_enemy',
+                        stop=stop('synthetic notyet', 'Native.X', 'SLICE_GATE.md'))
+        parsed_fail = chk.parse(lines(failed))
+        self.assertEqual(chk.counts(parsed_fail), {'ok': 12, 'notyet': 2, 'error': 0})
+        self.assertFalse(chk.passes(parsed_fail))
+
+        # past-errors grading never passes even with 14 ok host-play rows.
+        past = [dict(r, grading='past-errors') for r in rows]
+        self.assertFalse(chk.passes(chk.parse(lines(past))))
+
 
 class Main(unittest.TestCase):
     def run_main(self, rows, *extra):

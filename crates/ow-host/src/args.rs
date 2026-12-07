@@ -48,6 +48,7 @@ pub const USAGE: &str = "usage: ow-host --game <Borderlands 2 install folder> [-
                          ow-host --game <Borderlands 2 install folder> --walk\n       \
                          ow-host --game <Borderlands 2 install folder> --map NAME --play [--play-script FILE] [--weapon FILE] [--arms DIR] [--pawn NAME DIR X Y Z YAW]... [--world-pawns DIR]... [--ui-swf FILE]... [--no-world] [--size WxH] [--screenshot PATH] [--no-vsync]\n       \
                          ow-host --game <Borderlands 2 install folder> --map NAME --play-script FILE [--weapon FILE] [--ui-swf FILE]... [--no-world]\n       \
+                         ow-host --slice-gate [--cooked DIR | --game DIR] [--windowed [--size WxH] [--no-vsync]] [--past-errors] [--ui-swf FILE]...\n       \
                          ow-host --headless-probe";
 
 /// One `--pawn NAME DIR X Y Z YAW` (lane H-PAWNS): a pawn kind (`anim::pawns::KINDS`), the UModel export folder of
@@ -113,6 +114,17 @@ pub enum Command {
         world: bool,
         ui_swfs: Vec<PathBuf>,
     },
+    /// The 14-link vertical slice gate in `ParityMode::Off` through `ow-host`'s playable host stack
+    /// (lane SLICE-GATE-HOST), headless or in a live `winit` + `wgpu` window (`--windowed`).
+    SliceGate {
+        game: Option<PathBuf>,
+        cooked: Option<PathBuf>,
+        windowed: bool,
+        past_errors: bool,
+        ui_swfs: Vec<PathBuf>,
+        vsync: bool,
+        size: Option<(u32, u32)>,
+    },
 }
 
 /// `WxH` with both parts positive whole numbers.
@@ -142,6 +154,10 @@ pub fn parse(args: &[OsString]) -> Result<Command, String> {
     let mut no_world = false;
     let mut world_pawns: Vec<PathBuf> = Vec::new();
     let mut ui_swfs: Vec<PathBuf> = Vec::new();
+    let mut slice_gate = false;
+    let mut cooked: Option<PathBuf> = None;
+    let mut windowed = false;
+    let mut past_errors = false;
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         let Some(flag) = arg.to_str() else {
@@ -229,6 +245,15 @@ pub fn parse(args: &[OsString]) -> Result<Command, String> {
             }
             "--world-pawns" => world_pawns.push(PathBuf::from(it.next().ok_or("--world-pawns needs a folder")?)),
             "--ui-swf" => ui_swfs.push(PathBuf::from(it.next().ok_or("--ui-swf needs a file")?)),
+            "--cooked" => {
+                let path = it.next().ok_or("--cooked needs a folder")?;
+                if cooked.replace(PathBuf::from(path)).is_some() {
+                    return Err("--cooked given twice".into());
+                }
+            }
+            "--slice-gate" => slice_gate = set_once(slice_gate, "--slice-gate")?,
+            "--windowed" => windowed = set_once(windowed, "--windowed")?,
+            "--past-errors" => past_errors = set_once(past_errors, "--past-errors")?,
             "--no-world" => no_world = set_once(no_world, "--no-world")?,
             "--play" => play = set_once(play, "--play")?,
             "--window" => window = set_once(window, "--window")?,
@@ -250,14 +275,18 @@ pub fn parse(args: &[OsString]) -> Result<Command, String> {
     if !world_pawns.is_empty() && (!play || no_world) {
         return Err("--world-pawns needs --play on the world (not with --no-world)".into());
     }
-    if !ui_swfs.is_empty() && !(play || play_script.is_some()) {
-        return Err("--ui-swf needs --play or --play-script".into());
+    if !ui_swfs.is_empty() && !(play || play_script.is_some() || slice_gate) {
+        return Err("--ui-swf needs --play, --play-script or --slice-gate".into());
     }
-    if map.is_none() && (size.is_some() || screenshot.is_some()) {
+    if !slice_gate && (cooked.is_some() || windowed || past_errors) {
+        return Err("--cooked, --windowed and --past-errors need --slice-gate".into());
+    }
+    if map.is_none() && (screenshot.is_some() || (size.is_some() && !slice_gate)) {
         return Err("--size and --screenshot need --map".into());
     }
     if probe {
         if game.is_some()
+            || cooked.is_some()
             || window
             || frames.is_some()
             || time_limit.is_some()
@@ -266,10 +295,46 @@ pub fn parse(args: &[OsString]) -> Result<Command, String> {
             || map.is_some()
             || play
             || play_script.is_some()
+            || slice_gate
+            || windowed
+            || past_errors
         {
             return Err("--headless-probe takes no other argument".into());
         }
         return Ok(Command::HeadlessProbe);
+    }
+    if slice_gate {
+        if window
+            || frames.is_some()
+            || time_limit.is_some()
+            || walk
+            || map.is_some()
+            || play
+            || play_script.is_some()
+            || weapon.is_some()
+            || arms.is_some()
+            || !pawns.is_empty()
+            || no_world
+            || !world_pawns.is_empty()
+            || screenshot.is_some()
+        {
+            return Err("--slice-gate takes only --cooked/--game, --windowed, --past-errors, --ui-swf, --size and --no-vsync".into());
+        }
+        if game.is_some() && cooked.is_some() {
+            return Err("--game and --cooked exclude each other".into());
+        }
+        if !windowed && (no_vsync || size.is_some()) {
+            return Err("--no-vsync and --size with --slice-gate need --windowed".into());
+        }
+        return Ok(Command::SliceGate {
+            game,
+            cooked,
+            windowed,
+            past_errors,
+            ui_swfs,
+            vsync: !no_vsync,
+            size,
+        });
     }
     let game = game.ok_or("--game is required")?;
     if walk {
