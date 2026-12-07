@@ -27,6 +27,7 @@ pub mod material;
 pub mod lighting;
 pub mod lightmap;
 pub mod bsp_draw;
+pub mod loadout;
 
 /// The code packages every Borderlands 2 install holds in its cooked folder. Only their presence is checked; nothing
 /// is read from them here.

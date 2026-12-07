@@ -1,0 +1,771 @@
+//! Synthetic unit tests for [`super`] (`crates/ow-host/src/loadout.rs`).
+//!
+//! Invented objects, names, stats, and coordinates only (AGENTS.md rule 9): zero game data.
+//! AI-assisted (Antigravity / Gemini 4 Neon).
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use ow_core::units::Rotator;
+use ow_package::package::Package;
+use ow_package::testkit::{PackageBuilder, ints};
+
+use super::*;
+use crate::movement::collide::{Brush, CollisionWorld};
+
+static NEXT_TMP: AtomicU32 = AtomicU32::new(0);
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        let id = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("ow_host_loadout_{tag}_{}_{id}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        TempDir(dir)
+    }
+
+    fn write(&self, name: &str, bytes: &[u8]) -> PathBuf {
+        let path = self.0.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn empty_world() -> CollisionWorld {
+    CollisionWorld::new(Vec::new())
+}
+
+fn wall_world(x: f64) -> CollisionWorld {
+    let (lo, hi) = ([x, -500.0, -500.0], [x + 40.0, 500.0, 500.0]);
+    let mut pts = Vec::new();
+    for i in 0..8 {
+        pts.push([
+            if i & 4 == 0 { lo[0] } else { hi[0] },
+            if i & 2 == 0 { lo[1] } else { hi[1] },
+            if i & 1 == 0 { lo[2] } else { hi[2] },
+        ]);
+    }
+    CollisionWorld::new(vec![Brush::from_hull(&pts, &[], 3).unwrap()])
+}
+
+fn toy_stats(damage: f64, fire_interval: f64, clip_size: i32, reload_time: f64) -> WeaponStats {
+    let mut ws = WeaponStats::new(damage, fire_interval, Some(1.0), Some(4000.0));
+    ws.clip_size = Some(clip_size);
+    ws.initial_clip = Some(clip_size);
+    ws.shot_cost = 1;
+    ws.reload_time = Some(reload_time);
+    ws
+}
+
+fn toy_loadout() -> PlayLoadout {
+    let slots = vec![
+        LoadoutSlot::new(
+            "ToySidearm",
+            "Acme",
+            WeaponFamily::Pistol,
+            "Rare",
+            8,
+            toy_stats(25.0, 0.20, 12, 1.8),
+            GestaltParts::default(),
+        ),
+        LoadoutSlot::new(
+            "ToySub",
+            "Boreal",
+            WeaponFamily::Smg,
+            "Uncommon",
+            8,
+            toy_stats(14.0, 0.10, 28, 2.0),
+            GestaltParts::default(),
+        ),
+        LoadoutSlot::new(
+            "ToyCarbine",
+            "Cobalt",
+            WeaponFamily::AssaultRifle,
+            "Epic",
+            8,
+            toy_stats(30.0, 0.16, 24, 2.4),
+            GestaltParts::default(),
+        ),
+        LoadoutSlot::new(
+            "ToyScatter",
+            "Dune",
+            WeaponFamily::Shotgun,
+            "Legendary",
+            8,
+            toy_stats(18.0, 0.60, 6, 2.8),
+            GestaltParts::default(),
+        ),
+    ];
+    PlayLoadout::new(slots)
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// 1. Slot switching, wrap-around cycling, out-of-range clamp, reload abort & per-slot magazine preservation
+// ---------------------------------------------------------------------------------------------------------------
+
+#[test]
+fn slot_switching_clamps_cycles_and_preserves_magazines_and_aborts_reload() {
+    let mut loadout = toy_loadout();
+    let world = wall_world(500.0);
+    let dt = 1.0 / 60.0;
+
+    assert_eq!(loadout.len(), 4);
+    assert_eq!(loadout.active_index(), 0);
+    assert!(!loadout.select_slot(0), "re-selecting active slot is a no-op");
+    assert!(!loadout.select_key(0), "1-based key 0 is ignored");
+
+    // Fire 2 rounds from slot 0 (12 -> 10), then start reloading.
+    let mut step = 1u64;
+    let slot0 = loadout.active_slot_mut().unwrap();
+    assert!(slot0.gun.step(&world, true, [0.0; 3], Rotator::default(), dt, step).is_some());
+    for _ in 0..15 {
+        step += 1;
+        slot0.gun.step(&world, true, [0.0; 3], Rotator::default(), dt, step);
+    }
+    assert_eq!(slot0.gun.ammo().unwrap().in_clip, 10);
+    assert!(slot0.gun.begin_reload(), "manual reload should start on partial clip");
+    assert!(slot0.gun.is_reloading());
+
+    // Re-selecting slot 0 while reloading must NOT abort reload.
+    assert!(!loadout.select_slot(0));
+    assert!(loadout.active_slot().unwrap().gun.is_reloading());
+
+    // Switching to slot 2 via 1-based key '2' aborts slot 0's reload and preserves its 10/12 rounds.
+    assert!(loadout.select_key(2));
+    assert_eq!(loadout.active_index(), 1);
+    assert!(!loadout.slots[0].gun.is_reloading(), "outgoing slot reload must abort cleanly");
+    assert_eq!(loadout.slots[0].gun.ammo().unwrap().in_clip, 10, "slot 0 magazine preserved");
+    assert_eq!(loadout.slots[1].gun.ammo().unwrap().in_clip, 28, "slot 1 magazine untouched");
+
+    // Fire 1 round from slot 1 (28 -> 27).
+    let slot1 = loadout.active_slot_mut().unwrap();
+    assert!(slot1.gun.step(&world, true, [0.0; 3], Rotator::default(), dt, 100).is_some());
+    assert_eq!(slot1.gun.ammo().unwrap().in_clip, 27);
+
+    // Out-of-range clamp: index 99 clamps to the last valid slot (index 3).
+    assert!(loadout.select_slot(99));
+    assert_eq!(loadout.active_index(), 3);
+    assert!(!loadout.select_slot(42), "clamping to already-active last slot is a no-op");
+
+    // Wrap-around cycling: +1 from slot 3 wraps to 0; -1 from slot 0 wraps to 3.
+    assert!(loadout.cycle(1));
+    assert_eq!(loadout.active_index(), 0);
+    assert_eq!(loadout.active_slot().unwrap().gun.ammo().unwrap().in_clip, 10);
+    assert!(loadout.cycle(-1));
+    assert_eq!(loadout.active_index(), 3);
+    assert!(!loadout.cycle(0));
+
+    // Switch back to slot 1 and verify its 27/28 magazine survived round-trip.
+    assert!(loadout.select_slot(1));
+    assert_eq!(loadout.active_slot().unwrap().gun.ammo().unwrap().in_clip, 27);
+}
+
+#[test]
+fn empty_and_single_slot_loadout_edge_cases_and_hud_summary() {
+    let mut empty = PlayLoadout::empty();
+    assert!(empty.is_empty());
+    assert!(!empty.select_slot(0));
+    assert!(!empty.cycle(1));
+    assert_eq!(empty.hud_summary(), "[--] Unarmed");
+
+    let mut loadout = toy_loadout();
+    let pl = PhaselockPlayState::new();
+    assert_eq!(
+        loadout.hud_summary_with_phaselock(&pl),
+        "[1] Acme ToySidearm (Rare) | 12/12 | Phaselock READY"
+    );
+
+    // Triggering reload surfaces [RELOAD] in HUD summary.
+    let world = empty_world();
+    loadout.active_slot_mut().unwrap().gun.step(&world, true, [0.0; 3], Rotator::default(), 1.0 / 60.0, 1);
+    assert!(loadout.active_slot_mut().unwrap().gun.begin_reload());
+    assert_eq!(loadout.hud_summary(), "[1] Acme ToySidearm (Rare) | 11/12 [RELOAD]");
+
+    // Single-slot cycle is a no-op.
+    let mut single = PlayLoadout::new(vec![loadout.slots[0].clone()]);
+    assert!(!single.cycle(1));
+    assert!(!single.cycle(-1));
+}
+
+#[test]
+fn weapon_family_and_rarity_palette_helpers() {
+    assert_eq!(WeaponFamily::infer_from_path("Syn.Weap_Pistol.Bal_A"), WeaponFamily::Pistol);
+    assert_eq!(WeaponFamily::infer_from_path("Syn.Weap_SMG.Bal_B"), WeaponFamily::Smg);
+    assert_eq!(WeaponFamily::infer_from_path("Syn.Weap_AssaultRifle.Bal_C"), WeaponFamily::AssaultRifle);
+    assert_eq!(WeaponFamily::infer_from_path("Syn.Weap_Shotgun.Bal_D"), WeaponFamily::Shotgun);
+    assert_eq!(WeaponFamily::infer_from_path("Syn.Weap_SniperRifle.Bal_E"), WeaponFamily::SniperRifle);
+    assert_eq!(WeaponFamily::infer_from_path("Syn.Weap_Launcher.Bal_F"), WeaponFamily::Launcher);
+
+    assert_eq!(normalize_rarity_name(Some("RARITY_VeryRare")), "Epic");
+    assert_eq!(normalize_rarity_name(Some("Legendary")), "Legendary");
+    assert_eq!(normalize_rarity_name(None), "Common");
+
+    // Distinct non-black display colours for the 5 primary tiers.
+    let common = rarity_color_for_band("Common");
+    let uncommon = rarity_color_for_band("Uncommon");
+    let rare = rarity_color_for_band("Rare");
+    let epic = rarity_color_for_band("Epic");
+    let legendary = rarity_color_for_band("Legendary");
+    assert_ne!(common, uncommon);
+    assert_ne!(uncommon, rare);
+    assert_ne!(rare, epic);
+    assert_ne!(epic, legendary);
+    for c in [common, uncommon, rare, epic, legendary] {
+        assert!(c.iter().all(|ch| ch.is_finite() && (0.0..=1.0).contains(ch)));
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// 2. Gestalt fragment & skin material extraction from synthetic PackageBuilder packages
+// ---------------------------------------------------------------------------------------------------------------
+
+fn tagged_payload(p: &mut PackageBuilder, chunks: &[Vec<u8>]) -> Vec<u8> {
+    // 4-byte NetIndex prefix followed by tagged property stream and None terminator.
+    let mut body = ints(&[0]);
+    for c in chunks {
+        body.extend_from_slice(c);
+    }
+    body.extend_from_slice(&p.none());
+    body
+}
+
+fn add_child_export(p: &mut PackageBuilder, class: i32, outer: i32, name: &str, payload: Vec<u8>) -> i32 {
+    let mut exp = ow_package::testkit::Export::new(class, name, payload);
+    exp.outer = outer;
+    p.add_export_with(exp)
+}
+
+fn build_synthetic_gestalt_package() -> Vec<u8> {
+    let mut p = PackageBuilder::new_empty();
+    let core_pkg = p.add_import("Core", "Package", 0, "Core");
+    let willow_pkg = p.add_import("Core", "Package", 0, "WillowGame");
+    let engine_pkg = p.add_import("Core", "Package", 0, "Engine");
+
+    let cls_package = p.add_import("Core", "Class", core_pkg, "Package");
+    let cls_wtype = p.add_import("Core", "Class", willow_pkg, "WeaponTypeDefinition");
+    let cls_wpart = p.add_import("Core", "Class", willow_pkg, "WeaponPartDefinition");
+    let cls_gestalt = p.add_import("Core", "Class", willow_pkg, "GestaltSkeletalMeshDefinition");
+    let cls_skel = p.add_import("Core", "Class", engine_pkg, "SkeletalMesh");
+    let cls_mic = p.add_import("Core", "Class", engine_pkg, "MaterialInstanceConstant");
+
+    let empty = tagged_payload(&mut p, &[]);
+    let root = p.add_export(cls_package, "SynWeap", empty.clone());
+
+    let gestalt_def = add_child_export(&mut p, cls_gestalt, root, "GestaltDef_ToyPistol", empty.clone());
+    let nongestalt_mesh = add_child_export(&mut p, cls_skel, root, "Mesh_Grip_NG", empty.clone());
+    let mic_gestalt = add_child_export(&mut p, cls_mic, root, "MIC_ToySkin_Gestalt", empty.clone());
+    let mic_fallback = add_child_export(&mut p, cls_mic, root, "MIC_ToySkin_Fallback", empty);
+
+    // WeaponTypeDefinition pointing to GestaltDef_ToyPistol.
+    let wt_tags = [p.object_tag("GestaltMesh", gestalt_def)];
+    let wt_body = tagged_payload(&mut p, &wt_tags);
+    let _wt = add_child_export(&mut p, cls_wtype, root, "ToyType_Pistol", wt_body);
+
+    // Body part: bIsGestaltMode = true, primary + static array AdditionalGestaltModeSkeletalMeshNames (with a "None").
+    let extra0 = p.fname("Body_A_Rail", 0);
+    let extra1 = p.fname("None", 0);
+    let extra2 = p.fname("Body_A_Bolt", 0);
+    let body_tags = [
+        p.bool_tag("bIsGestaltMode", true),
+        p.name_tag("GestaltModeSkeletalMeshName", "Body_A"),
+        p.tag_full("AdditionalGestaltModeSkeletalMeshNames", 0, "NameProperty", 8, &[], &extra0),
+        p.tag_full("AdditionalGestaltModeSkeletalMeshNames", 1, "NameProperty", 8, &[], &extra1),
+        p.tag_full("AdditionalGestaltModeSkeletalMeshNames", 2, "NameProperty", 8, &[], &extra2),
+    ];
+    let body_payload = tagged_payload(&mut p, &body_tags);
+    let _part_body = add_child_export(&mut p, cls_wpart, root, "Part_Body_A", body_payload);
+
+    // Grip part: bIsGestaltMode = false -> must ignore GestaltModeSkeletalMeshName and use NongestaltSkeletalMesh name.
+    let grip_tags = [
+        p.bool_tag("bIsGestaltMode", false),
+        p.name_tag("GestaltModeSkeletalMeshName", "ShouldBeIgnored"),
+        p.object_tag("NongestaltSkeletalMesh", nongestalt_mesh),
+    ];
+    let grip_payload = tagged_payload(&mut p, &grip_tags);
+    let _part_grip = add_child_export(&mut p, cls_wpart, root, "Part_Grip_NonGestalt", grip_payload);
+
+    // Barrel part: bIsGestaltMode untagged (defaults to true), primary + duplicate extra fragment.
+    let dup_extra = p.fname("Body_A_Rail", 0);
+    let unique_extra = p.fname("Barrel_B_Tip", 0);
+    let barrel_tags = [
+        p.name_tag("GestaltModeSkeletalMeshName", "Barrel_B"),
+        p.tag_full("AdditionalGestaltModeSkeletalMeshNames", 0, "NameProperty", 8, &[], &dup_extra),
+        p.tag_full("AdditionalGestaltModeSkeletalMeshNames", 1, "NameProperty", 8, &[], &unique_extra),
+    ];
+    let barrel_payload = tagged_payload(&mut p, &barrel_tags);
+    let _part_barrel = add_child_export(&mut p, cls_wpart, root, "Part_Barrel_B", barrel_payload);
+
+    // Sight part ending in _None: must be skipped even if it carries a name tag.
+    let none_sight_tags = [p.name_tag("GestaltModeSkeletalMeshName", "Sight_Skipped")];
+    let none_sight_payload = tagged_payload(&mut p, &none_sight_tags);
+    let _part_sight_none = add_child_export(&mut p, cls_wpart, root, "Part_Sight_None", none_sight_payload);
+
+    // Material part 1: both GestaltModeMaterial and Material set -> GestaltModeMaterial wins.
+    let mat1_tags = [
+        p.object_tag("GestaltModeMaterial", mic_gestalt),
+        p.object_tag("Material", mic_fallback),
+    ];
+    let mat1_payload = tagged_payload(&mut p, &mat1_tags);
+    let _part_mat1 = add_child_export(&mut p, cls_wpart, root, "Part_Mat_Primary", mat1_payload);
+
+    // Material part 2: only Material set -> fallback works.
+    let mat2_tags = [p.object_tag("Material", mic_fallback)];
+    let mat2_payload = tagged_payload(&mut p, &mat2_tags);
+    let _part_mat2 = add_child_export(&mut p, cls_wpart, root, "Part_Mat_Fallback", mat2_payload);
+
+    p.build()
+}
+
+#[test]
+fn gestalt_fragments_and_skin_material_extract_from_synthetic_package_and_rolldata() {
+    let bytes = build_synthetic_gestalt_package();
+    let pkg = Package::from_bytes(PathBuf::from("SynWeap.upk"), "SynWeap".to_string(), &bytes).unwrap();
+
+    // Pass parts intentionally out of order to prove extraction enforces WEAPON_ALL_PARTS walk order:
+    // Body -> Grip -> Barrel -> Sight(_None) -> Material.
+    let parts_primary = vec![
+        (WeaponSlot::Material, "SynWeap.Part_Mat_Primary".to_string()),
+        (WeaponSlot::Barrel, "SynWeap.Part_Barrel_B".to_string()),
+        (WeaponSlot::Sight, "SynWeap.Part_Sight_None".to_string()),
+        (WeaponSlot::Grip, "SynWeap.Part_Grip_NonGestalt".to_string()),
+        (WeaponSlot::Body, "SynWeap.Part_Body_A".to_string()),
+    ];
+
+    let extracted = extract_gestalt_parts_from_package(&pkg, "SynWeap.ToyType_Pistol", &parts_primary);
+    assert_eq!(extracted.gestalt_def_path.as_deref(), Some("SynWeap.GestaltDef_ToyPistol"));
+    assert_eq!(
+        extracted.gestalt_fragments,
+        vec![
+            "Body_A",
+            "Body_A_Rail",
+            "Body_A_Bolt",
+            "Mesh_Grip_NG",
+            "Barrel_B",
+            "Barrel_B_Tip",
+        ]
+    );
+    assert_eq!(extracted.skin_material_path.as_deref(), Some("SynWeap.MIC_ToySkin_Gestalt"));
+
+    // Material fallback when GestaltModeMaterial is absent.
+    let parts_fallback = vec![
+        (WeaponSlot::Body, "SynWeap.Part_Body_A".to_string()),
+        (WeaponSlot::Material, "SynWeap.Part_Mat_Fallback".to_string()),
+    ];
+    let extracted_fb = extract_gestalt_parts_from_package(&pkg, "SynWeap.ToyType_Pistol", &parts_fallback);
+    assert_eq!(extracted_fb.skin_material_path.as_deref(), Some("SynWeap.MIC_ToySkin_Fallback"));
+
+    // Verify RollData path (the same path roll_starter_loadout uses) gives identical results on disk.
+    let tmp = TempDir::new("gestalt");
+    tmp.write("SynWeap.upk", &bytes);
+    let (census, notes) = build_fast_weapon_census(&tmp.0);
+    assert!(notes.is_empty(), "unexpected census diagnostics: {notes:?}");
+    let data = RollData::new(&census).unwrap();
+    let from_data = extract_gestalt_parts_from_data(&data, "SynWeap.ToyType_Pistol", &parts_primary);
+    assert_eq!(from_data, extracted);
+    let from_data_fb = extract_gestalt_parts_from_data(&data, "SynWeap.ToyType_Pistol", &parts_fallback);
+    assert_eq!(from_data_fb, extracted_fb);
+}
+
+#[test]
+fn roll_starter_loadout_degrades_gracefully_on_empty_folder_and_is_deterministic() {
+    let tmp = TempDir::new("empty_roll");
+    let cfg = LoadoutConfig::default();
+    let (loadout_a, notes_a) = roll_starter_loadout_with_report(&tmp.0, &cfg, None);
+    let (loadout_b, notes_b) = roll_starter_loadout_with_report(&tmp.0, &cfg, None);
+    assert!(loadout_a.is_empty());
+    assert_eq!(loadout_a, loadout_b);
+    assert_eq!(notes_a, notes_b);
+    assert!(!notes_a.is_empty(), "empty cooked folder should report a diagnostic note");
+}
+
+fn build_synthetic_rollable_weapons_package() -> Vec<u8> {
+    let mut p = PackageBuilder::new_empty();
+    let core_pkg = p.add_import("Core", "Package", 0, "Core");
+    let willow_pkg = p.add_import("Core", "Package", 0, "WillowGame");
+    let engine_pkg = p.add_import("Core", "Package", 0, "Engine");
+
+    let cls_package = p.add_import("Core", "Class", core_pkg, "Package");
+    let cls_wbal = p.add_import("Core", "Class", willow_pkg, "WeaponBalanceDefinition");
+    let cls_wcoll = p.add_import("Core", "Class", willow_pkg, "WeaponPartListCollectionDefinition");
+    let cls_wtype = p.add_import("Core", "Class", willow_pkg, "WeaponTypeDefinition");
+    let cls_wpart = p.add_import("Core", "Class", willow_pkg, "WeaponPartDefinition");
+    let cls_wname = p.add_import("Core", "Class", willow_pkg, "WeaponNamePartDefinition");
+    let cls_mfg = p.add_import("Core", "Class", willow_pkg, "ManufacturerDefinition");
+    let cls_gestalt = p.add_import("Core", "Class", willow_pkg, "GestaltSkeletalMeshDefinition");
+    let cls_mic = p.add_import("Core", "Class", engine_pkg, "MaterialInstanceConstant");
+
+    let empty = tagged_payload(&mut p, &[]);
+    let root = p.add_export(cls_package, "SynRoll", empty.clone());
+
+    let mfg_tags = [p.str_tag("ManufacturerName", "Acme")];
+    let mfg_payload = tagged_payload(&mut p, &mfg_tags);
+    let mfg = add_child_export(&mut p, cls_mfg, root, "Mfg_Acme", mfg_payload);
+
+    let title_pistol_tags = [p.str_tag("PartName", "Viper")];
+    let title_pistol_payload = tagged_payload(&mut p, &title_pistol_tags);
+    let title_pistol = add_child_export(&mut p, cls_wname, root, "Title_Viper", title_pistol_payload);
+
+    let title_smg_tags = [p.str_tag("PartName", "Hornet")];
+    let title_smg_payload = tagged_payload(&mut p, &title_smg_tags);
+    let title_smg = add_child_export(&mut p, cls_wname, root, "Title_Hornet", title_smg_payload);
+
+    let gestalt_pistol = add_child_export(&mut p, cls_gestalt, root, "GestaltDef_SynPistol", empty.clone());
+    let gestalt_smg = add_child_export(&mut p, cls_gestalt, root, "GestaltDef_SynSMG", empty.clone());
+    let mic_pistol = add_child_export(&mut p, cls_mic, root, "MIC_SynPistol_Skin", empty.clone());
+    let mic_smg = add_child_export(&mut p, cls_mic, root, "MIC_SynSMG_Skin", empty);
+
+    // Helper: WeaponPartListData struct holding one flat-weighted part.
+    let make_part_data = |p: &mut PackageBuilder, slot_prop: &str, part_ref: i32| -> Vec<u8> {
+        let mut wp = Vec::new();
+        wp.extend_from_slice(&p.object_tag("Part", part_ref));
+        wp.extend_from_slice(&p.none());
+        let weighted_arr = p.array_tag("WeightedParts", 1, &wp);
+        let mut list_body = Vec::new();
+        list_body.extend_from_slice(&p.bool_tag("bEnabled", true));
+        list_body.extend_from_slice(&weighted_arr);
+        list_body.extend_from_slice(&p.none());
+        p.struct_tag(slot_prop, "WeaponPartListData", &list_body)
+    };
+
+    // Helper: Manufacturers array with 1 grade covering levels 1..100.
+    let make_manufacturers = |p: &mut PackageBuilder, mfg_ref: i32| -> Vec<u8> {
+        let mut grade = Vec::new();
+        grade.extend_from_slice(&p.int_tag("MinGameStage", 1));
+        grade.extend_from_slice(&p.int_tag("MaxGameStage", 100));
+        grade.extend_from_slice(&p.int_tag("ExpLevel", 1));
+        grade.extend_from_slice(&p.none());
+        let grades_arr = p.array_tag("Grades", 1, &grade);
+        let mut entry = Vec::new();
+        entry.extend_from_slice(&p.object_tag("Manufacturer", mfg_ref));
+        entry.extend_from_slice(&grades_arr);
+        entry.extend_from_slice(&p.none());
+        p.array_tag("Manufacturers", 1, &entry)
+    };
+
+    // --- Pistol family ---
+    let pistol_body_tags = [p.name_tag("GestaltModeSkeletalMeshName", "SynPistol_Body")];
+    let pistol_body_payload = tagged_payload(&mut p, &pistol_body_tags);
+    let pistol_body = add_child_export(&mut p, cls_wpart, root, "Part_SynPistol_Body", pistol_body_payload);
+
+    let pistol_mat_tags = [p.object_tag("GestaltModeMaterial", mic_pistol)];
+    let pistol_mat_payload = tagged_payload(&mut p, &pistol_mat_tags);
+    let pistol_mat = add_child_export(&mut p, cls_wpart, root, "Part_SynPistol_Mat", pistol_mat_payload);
+
+    let title_pistol_arr = p.array_tag("TitleList", 1, &title_pistol.to_le_bytes());
+    let wt_pistol_tags = [
+        p.object_tag("GestaltMesh", gestalt_pistol),
+        p.float_tag("InstantHitDamage", 42.0),
+        p.float_tag("FireRate", 0.25),
+        p.int_tag("ClipSize", 14),
+        p.float_tag("ReloadTime", 1.9),
+        p.float_tag("WeaponRange", 3500.0),
+        title_pistol_arr,
+    ];
+    let wt_pistol_payload = tagged_payload(&mut p, &wt_pistol_tags);
+    let wt_pistol = add_child_export(&mut p, cls_wtype, root, "Weap_Pistol_Type", wt_pistol_payload);
+
+    let coll_pistol_tags = [
+        make_part_data(&mut p, "BodyPartData", pistol_body),
+        make_part_data(&mut p, "MaterialPartData", pistol_mat),
+    ];
+    let coll_pistol_payload = tagged_payload(&mut p, &coll_pistol_tags);
+    let coll_pistol = add_child_export(&mut p, cls_wcoll, root, "Weap_Pistol_Coll", coll_pistol_payload);
+
+    let bal_pistol_tags = [
+        p.object_tag("InventoryDefinition", wt_pistol),
+        make_manufacturers(&mut p, mfg),
+        p.object_tag("WeaponPartListCollection", coll_pistol),
+    ];
+    let bal_pistol_payload = tagged_payload(&mut p, &bal_pistol_tags);
+    let _bal_pistol = add_child_export(&mut p, cls_wbal, root, "Weap_Pistol_Bal", bal_pistol_payload);
+
+    // --- SMG family ---
+    let smg_body_tags = [p.name_tag("GestaltModeSkeletalMeshName", "SynSMG_Body")];
+    let smg_body_payload = tagged_payload(&mut p, &smg_body_tags);
+    let smg_body = add_child_export(&mut p, cls_wpart, root, "Part_SynSMG_Body", smg_body_payload);
+
+    let smg_mat_tags = [p.object_tag("Material", mic_smg)];
+    let smg_mat_payload = tagged_payload(&mut p, &smg_mat_tags);
+    let smg_mat = add_child_export(&mut p, cls_wpart, root, "Part_SynSMG_Mat", smg_mat_payload);
+
+    let title_smg_arr = p.array_tag("TitleList", 1, &title_smg.to_le_bytes());
+    let wt_smg_tags = [
+        p.object_tag("GestaltMesh", gestalt_smg),
+        p.float_tag("InstantHitDamage", 19.0),
+        p.float_tag("FireRate", 0.11),
+        p.int_tag("ClipSize", 30),
+        p.float_tag("ReloadTime", 2.2),
+        p.float_tag("WeaponRange", 3200.0),
+        title_smg_arr,
+    ];
+    let wt_smg_payload = tagged_payload(&mut p, &wt_smg_tags);
+    let wt_smg = add_child_export(&mut p, cls_wtype, root, "Weap_SMG_Type", wt_smg_payload);
+
+    let coll_smg_tags = [
+        make_part_data(&mut p, "BodyPartData", smg_body),
+        make_part_data(&mut p, "MaterialPartData", smg_mat),
+    ];
+    let coll_smg_payload = tagged_payload(&mut p, &coll_smg_tags);
+    let coll_smg = add_child_export(&mut p, cls_wcoll, root, "Weap_SMG_Coll", coll_smg_payload);
+
+    let bal_smg_tags = [
+        p.object_tag("InventoryDefinition", wt_smg),
+        make_manufacturers(&mut p, mfg),
+        p.object_tag("WeaponPartListCollection", coll_smg),
+    ];
+    let bal_smg_payload = tagged_payload(&mut p, &bal_smg_tags);
+    let _bal_smg = add_child_export(&mut p, cls_wbal, root, "Weap_SMG_Bal", bal_smg_payload);
+
+    p.build()
+}
+
+#[test]
+fn roll_starter_loadout_rolls_distinct_families_and_honors_slot0_override() {
+    let tmp = TempDir::new("syn_roll");
+    let bytes = build_synthetic_rollable_weapons_package();
+    tmp.write("SynRoll.upk", &bytes);
+
+    let loadout = roll_starter_loadout(&tmp.0, 42, 8, None);
+    assert_eq!(loadout.len(), 2, "both synthetic families should roll: {loadout:?}");
+    assert_eq!(loadout.slots[0].weapon_type, WeaponFamily::Pistol);
+    assert_eq!(loadout.slots[0].display_name, "Viper");
+    assert_eq!(loadout.slots[0].manufacturer, "Acme");
+    assert_eq!(loadout.slots[0].gestalt_def_path.as_deref(), Some("SynRoll.GestaltDef_SynPistol"));
+    assert_eq!(loadout.slots[0].gestalt_fragments, vec!["SynPistol_Body"]);
+    assert_eq!(loadout.slots[0].skin_material_path.as_deref(), Some("SynRoll.MIC_SynPistol_Skin"));
+    assert_eq!(loadout.slots[0].stats.clip_size, Some(14));
+    assert_eq!(loadout.slots[0].gun.ammo().unwrap().in_clip, 14);
+
+    assert_eq!(loadout.slots[1].weapon_type, WeaponFamily::Smg);
+    assert_eq!(loadout.slots[1].display_name, "Hornet");
+    assert_eq!(loadout.slots[1].gestalt_def_path.as_deref(), Some("SynRoll.GestaltDef_SynSMG"));
+    assert_eq!(loadout.slots[1].gestalt_fragments, vec!["SynSMG_Body"]);
+    assert_eq!(loadout.slots[1].skin_material_path.as_deref(), Some("SynRoll.MIC_SynSMG_Skin"));
+    assert_eq!(loadout.slots[1].stats.clip_size, Some(30));
+
+    // Providing a --weapon override puts the SMG spec into slot 0 and rolls the remaining Pistol family in slot 1.
+    let mut override_spec = WeaponSpec::default();
+    override_spec.definition = "SynRoll.Weap_SMG_Type".to_string();
+    override_spec.manufacturer = Some("SynRoll.Mfg_Acme".to_string());
+    override_spec.parts = vec![
+        ("Body".to_string(), "SynRoll.Part_SynSMG_Body".to_string()),
+        ("Material".to_string(), "SynRoll.Part_SynSMG_Mat".to_string()),
+    ];
+    override_spec.title = Some("SynRoll.Title_Hornet".to_string());
+    override_spec.level = 12;
+
+    let with_override = roll_starter_loadout(&tmp.0, 42, 8, Some(&override_spec));
+    assert_eq!(with_override.len(), 2);
+    assert_eq!(with_override.slots[0].weapon_type, WeaponFamily::Smg);
+    assert_eq!(with_override.slots[0].level, 12);
+    assert_eq!(with_override.slots[0].display_name, "Hornet");
+    assert_eq!(with_override.slots[1].weapon_type, WeaponFamily::Pistol);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// 3. WeaponFeel: deterministic recoil kick, equip dip, walk bob, reload offset & finite convergence
+// ---------------------------------------------------------------------------------------------------------------
+
+#[test]
+fn weapon_feel_fire_kick_is_deterministic_scales_by_family_and_recovers_to_rest() {
+    let mut pistol_a = WeaponFeel::new();
+    let mut pistol_b = WeaponFeel::new();
+    let mut shotgun = WeaponFeel::new();
+    let mut smg = WeaponFeel::new();
+
+    pistol_a.kick_fire(WeaponFamily::Pistol);
+    pistol_b.kick_fire(WeaponFamily::Pistol);
+    shotgun.kick_fire(WeaponFamily::Shotgun);
+    smg.kick_fire(WeaponFamily::Smg);
+
+    pistol_a.step(1.0 / 60.0, 0.0, true, false);
+    pistol_b.step(1.0 / 60.0, 0.0, true, false);
+    shotgun.step(1.0 / 60.0, 0.0, true, false);
+    smg.step(1.0 / 60.0, 0.0, true, false);
+
+    assert_eq!(pistol_a.local_offset(), pistol_b.local_offset());
+    let (p_pos, p_rot) = pistol_a.local_offset();
+    let (sg_pos, sg_rot) = shotgun.local_offset();
+    let (smg_pos, smg_rot) = smg.local_offset();
+
+    // Kickback pushes -X and pitches upward (+pitch), scaling SMG < Pistol < Shotgun.
+    assert!(smg_pos[0] < 0.0 && p_pos[0] < smg_pos[0] && sg_pos[0] < p_pos[0]);
+    assert!(smg_rot[0] > 0.0 && p_rot[0] > smg_rot[0] && sg_rot[0] > p_rot[0]);
+
+    // Second shot flips roll kick sign deterministically.
+    let mut alternating = WeaponFeel::new();
+    alternating.kick_fire(WeaponFamily::Pistol);
+    let (_, r1) = alternating.local_offset();
+    let mut second = WeaponFeel::new();
+    second.kick_fire(WeaponFamily::Pistol);
+    for _ in 0..180 {
+        second.step(1.0 / 60.0, 0.0, true, false);
+    }
+    assert!(second.is_at_rest(), "fire kick must converge cleanly to rest");
+    second.kick_fire(WeaponFamily::Pistol);
+    let (_, r2) = second.local_offset();
+    assert!(r1[2] > 0.0 && r2[2] < 0.0, "roll sign alternates across shots: r1={r1:?} r2={r2:?}");
+}
+
+#[test]
+fn weapon_feel_equip_dip_walk_bob_reload_and_non_finite_clamping() {
+    let mut feel = WeaponFeel::new();
+    feel.kick_equip();
+    let (pos0, rot0) = feel.local_offset();
+    assert!(pos0[2] < -5.0 && rot0[0] < -0.2, "equip kick starts dipped: pos={pos0:?} rot={rot0:?}");
+    for _ in 0..180 {
+        feel.step(1.0 / 60.0, 0.0, true, false);
+    }
+    assert!(feel.is_at_rest(), "equip dip must converge back to rest");
+
+    // Walk bob when grounded & moving vs aiming attenuation vs airborne decay.
+    let mut hip = WeaponFeel::new();
+    let mut ads = WeaponFeel::new();
+    for _ in 0..30 {
+        hip.step(1.0 / 60.0, 440.0, true, false);
+        ads.step(1.0 / 60.0, 440.0, true, true);
+    }
+    let hip_mag = hip.bob_offset[1].abs() + hip.bob_offset[2].abs();
+    let ads_mag = ads.bob_offset[1].abs() + ads.bob_offset[2].abs();
+    assert!(hip_mag > 0.1, "grounded movement should produce walk bob: {:?}", hip.bob_offset);
+    assert!(ads_mag < hip_mag, "aiming should damp walk bob: ads={ads_mag} hip={hip_mag}");
+    for _ in 0..180 {
+        hip.step(1.0 / 60.0, 440.0, false, false);
+    }
+    assert_eq!(hip.bob_offset, [0.0; 3], "airborne walk bob must decay to zero");
+
+    // Reload offset endpoints and peak.
+    assert_eq!(WeaponFeel::reload_offset(0.0), ([0.0; 3], [0.0; 3]));
+    assert_eq!(WeaponFeel::reload_offset(1.0), ([0.0; 3], [0.0; 3]));
+    assert_eq!(WeaponFeel::reload_offset(f32::NAN), ([0.0; 3], [0.0; 3]));
+    let (mid_p, mid_r) = WeaponFeel::reload_offset(0.5);
+    assert!(mid_p[2] < -4.0 && mid_r[2] > 0.25, "mid-reload should tilt/dip: {mid_p:?} {mid_r:?}");
+
+    // Stress test: 100 rapid launcher kicks + NaN/Inf/huge dt stay strictly finite and clamped.
+    let mut stress = WeaponFeel::new();
+    for _ in 0..100 {
+        stress.kick_fire(WeaponFamily::Launcher);
+    }
+    stress.step(f32::NAN, f32::INFINITY, true, false);
+    stress.step(-0.5, f32::NEG_INFINITY, true, false);
+    let (sp, sr) = stress.local_offset();
+    assert!(sp.iter().all(|v| v.is_finite() && v.abs() <= MAX_FEEL_POS_UU as f32));
+    assert!(sr.iter().all(|v| v.is_finite() && v.abs() <= MAX_FEEL_ROT_RAD as f32));
+    stress.step(10.0, 0.0, true, false);
+    assert!(stress.is_at_rest(), "large dt must decay stably to rest");
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// 4. PhaselockPlayState: target lock, free-orb fallback, duration, cooldown & refusal rules
+// ---------------------------------------------------------------------------------------------------------------
+
+#[test]
+fn phaselock_locks_aimed_target_tracks_duration_and_cooldown_and_refuses_until_ready() {
+    let mut pl = PhaselockPlayState::new();
+    assert!(pl.is_ready());
+    assert_eq!(pl.duration, PHASELOCK_DURATION_SECONDS);
+    assert_eq!(pl.cooldown, PHASELOCK_COOLDOWN_SECONDS);
+    assert_eq!(pl.range, PHASELOCK_RANGE_UU);
+    assert_eq!(pl.hud_label(), "Phaselock READY");
+
+    let eye = [0.0, 0.0, 70.0];
+    let fwd = [1.0, 0.0, 0.0];
+    let targets = [
+        PhaselockTargetCandidate::new([600.0, 0.0, 70.0], 42.0, false), // dead -> ignored
+        PhaselockTargetCandidate::new([900.0, 20.0, 70.0], 42.0, true), // aimed alive -> chosen
+        PhaselockTargetCandidate::new([400.0, 350.0, 70.0], 42.0, true), // outside cone -> ignored
+        PhaselockTargetCandidate::new([3000.0, 0.0, 70.0], 42.0, true), // beyond range -> ignored
+    ];
+
+    let res = pl.try_cast(eye, fwd, Some([1500.0, 0.0, 70.0]), &targets);
+    assert_eq!(
+        res,
+        PhaselockCastResult::LockedTarget {
+            target_index: 1,
+            orb_position: [900.0, 20.0, 70.0 + PHASELOCK_LIFT_HEIGHT_UU],
+        }
+    );
+    assert!(pl.is_active());
+    assert_eq!(pl.locked_target_index, Some(1));
+    assert_eq!(pl.orb_position, Some([900.0, 20.0, 70.0 + PHASELOCK_LIFT_HEIGHT_UU]));
+    assert_eq!(pl.try_cast(eye, fwd, None, &targets), PhaselockCastResult::AlreadyActive);
+
+    let hud_active = pl.to_hud_state();
+    assert!(hud_active.lifted && !hud_active.on_cooldown);
+    assert_eq!(hud_active.active_target.as_deref(), Some("target#1"));
+
+    // Step 2.0 s into active duration -> still active with 3.0 s remaining.
+    pl.step(2.0);
+    assert!(pl.is_active());
+    assert!((pl.active_remaining - 3.0).abs() < 1e-4);
+    assert_eq!(pl.hud_label(), "Phaselock ACTIVE (3.0s)");
+
+    // Step 3.5 s -> active expires with 0.5 s overflow carried into 13.0 s cooldown -> 12.5 s cooldown left.
+    pl.step(3.5);
+    assert!(!pl.is_active());
+    assert!(pl.is_on_cooldown());
+    assert_eq!(pl.orb_position, None);
+    assert_eq!(pl.locked_target_index, None);
+    assert!((pl.cooldown_remaining - 12.5).abs() < 1e-4);
+    assert_eq!(pl.hud_label(), "Phaselock CD (12.5s)");
+
+    // Casting while on cooldown is refused with remaining time.
+    match pl.try_cast(eye, fwd, None, &targets) {
+        PhaselockCastResult::OnCooldown { remaining } => assert!((remaining - 12.5).abs() < 1e-4),
+        other => panic!("expected OnCooldown, got {other:?}"),
+    }
+
+    // Step remaining cooldown -> ready again.
+    pl.step(12.5);
+    assert!(pl.is_ready());
+    assert_eq!(pl.cooldown_remaining, 0.0);
+    assert_eq!(pl.hud_label(), "Phaselock READY");
+}
+
+#[test]
+fn phaselock_free_orb_fallback_occlusion_cancel_and_invalid_input() {
+    let mut pl = PhaselockPlayState::new();
+    let eye = [0.0, 0.0, 70.0];
+    let fwd = [1.0, 0.0, 0.0];
+
+    // Non-finite or zero forward direction refused without mutating state.
+    assert_eq!(pl.try_cast([f32::NAN, 0.0, 0.0], fwd, None, &[]), PhaselockCastResult::InvalidInput);
+    assert_eq!(pl.try_cast(eye, [0.0, 0.0, 0.0], None, &[]), PhaselockCastResult::InvalidInput);
+    assert!(pl.is_ready());
+
+    // Target behind a closer world wall is occluded -> falls back to free orb at aimed wall point.
+    let behind_wall = [PhaselockTargetCandidate::new([1000.0, 0.0, 70.0], 42.0, true)];
+    let res = pl.try_cast(eye, fwd, Some([500.0, 0.0, 70.0]), &behind_wall);
+    assert_eq!(
+        res,
+        PhaselockCastResult::OrbAtPoint {
+            orb_position: [500.0 - 36.0, 0.0, 70.0 + PHASELOCK_FREE_ORB_LIFT_UU],
+        }
+    );
+    assert_eq!(pl.locked_target_index, None);
+    assert!(pl.orb_position.is_some());
+
+    // Early cancel clears orb and starts cooldown immediately.
+    pl.cancel();
+    assert!(!pl.is_active() && pl.is_on_cooldown());
+    assert_eq!(pl.orb_position, None);
+    assert!((pl.cooldown_remaining - PHASELOCK_COOLDOWN_SECONDS).abs() < 1e-4);
+
+    // After cooldown expires, casting into open sky (no world hit) places orb at max range.
+    pl.step(PHASELOCK_COOLDOWN_SECONDS);
+    let sky = pl.try_cast(eye, fwd, None, &[]);
+    assert_eq!(
+        sky,
+        PhaselockCastResult::OrbAtPoint {
+            orb_position: [PHASELOCK_RANGE_UU, 0.0, 70.0],
+        }
+    );
+}
